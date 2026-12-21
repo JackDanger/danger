@@ -1,0 +1,202 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a `Layouts` finds its answers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.layout.specs.Handles use Meaning, value_of
+from Rattle.layout.specs.Internal.Lookups use
+    elements_within, entry_for, handle_for, kind_in, layout_with, scalar_at, scalar_extent,
+    shape_in, value_at
+from Rattle.layout.specs.Internal.Memos use HasAll, IsValid, Records, behind
+from Rattle.layout.specs.Internal.Nodes use Explains
+from Rattle.layout.specs.Shape use as_extent, at_field, types_in
+from Rattle.layout.specs.Soundness use Answers
+from Rattle.layout.specs.Types.Item use Item
+from Rattle.layout.specs.Types.ItemRoot use Root
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Memo use Memo
+from Rattle.layout.specs.Types.MemoContents use Contents
+from Rattle.layout.specs.Types.MemoEntry use Entry
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.layout.specs.Types.ShapeElements use Elements
+from Rattle.layout.types use
+    concrete-Concrete as Concrete, error-Error as Error, layouts-Home as Home, layouts-Kind as Kind,
+    memo-Contents as Contents-variants
+from Rattle.mir.specs.Meaning use term_of
+from Rattle.mir.specs.Types.TyTerm use Term
+from Rattle.mir.types use ty-Ty as Ty
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Options use is_some
+use RattleLanguage.Types
+from RattleLanguage.Types use Declarations, instantiate, lookup
+from RattleLemmas.Options use IfSome, and_then, or_else
+from RattleLemmas.Results use result_ok
+from RattleOwnership.References use RefValue as Bor
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use List, [], map
+from std.Option use Option, map as option_map, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub first_found : {A : Type 0} → (ℕ → Option A) → (count : ℕ) → Option A
+first_found _ zero = None
+first_found f (suc count) = or_else (first_found f count) (f count)
+
+unfoldable pub extent_of_id : ShapeId → Extent
+extent_of_id id = as_extent id.layout
+
+unfoldable pub kind_of_id : ShapeId → Kind
+kind_of_id id = id.kind
+
+mod _ (layouts : Layouts) where
+  unfoldable pub memo_at : (owner : Option ℕ) → Option Memo
+  memo_at None = Some layouts.table.kept.memo
+  memo_at (Some index) =
+      option_map (λ (item : Bor Item). item.now.memo) (get_elem? layouts.table.kept.shared index)
+
+  -- The owner is the function, or an item that it has borrowed.
+  abbrev pub HasMemo : (owner : Option ℕ) → Type 0
+  HasMemo owner = IfSome owner λ index. index < length layouts.table.kept.shared
+
+  unfoldable pub entry_at : Home → Option Entry
+  entry_at home = and_then (λ memo. entry_for memo home.ty) (memo_at home.owner)
+
+  abbrev pub id_of_entry : Home → Entry → Option ShapeId
+  id_of_entry home entry =
+      option_map {B = ShapeId}
+        (λ kind. record { home = home; kind = kind; layout = entry.measured.layout })
+        (kind_in entry.contents)
+
+  -- The id of a type whose shape is kept here.
+  unfoldable pub id_at : Home → Option ShapeId
+  id_at home = elim (scalar_at home.ty) [
+    | Some ty ↦
+        Some
+          (record { home = home; kind = Kind.Scalar ty; layout = layout_with (scalar_extent ty) })
+    | None ↦ and_then (id_of_entry home) (entry_at home)
+  ]
+
+  unfoldable pub shape_at : Home → Option Shape
+  shape_at home = and_then (λ (entry : Entry). shape_in entry.contents) (entry_at home)
+
+  unfoldable pub root_at : (id place : ℕ) → Option Home
+  root_at id place = elim (get_elem? layouts.table.kept.shared place) [
+    | Some item ↦
+        cond (eqb item.now.id id)
+          (option_map {B = Home} (λ (root : Root). record { owner = Some place; ty = root.ty })
+            item.now.root)
+          None
+    | None ↦ None
+  ]
+
+  abbrev pub root_in : (id : ℕ) → Contents → Option Home
+  root_in id (Contents-variants.Shared _ place) = root_at id place
+  root_in _ _ = None
+
+  unfoldable pub root_of_term : (id index : ℕ) → Option Home
+  root_of_term id index =
+      and_then (λ (entry : Entry). root_in id entry.contents)
+        (and_then (entry_for layouts.table.kept.memo)
+          (result_ok (value_at layouts.environment index)))
+
+  abbrev pub root_for : (owner : Option ℕ) (id place : ℕ) → Option Home
+  root_for None id place = root_at id place
+  root_for (Some _) id _ = first_found (root_of_term id) (length layouts.environment)
+
+  abbrev pub home_in : Home → Contents → Option Home
+  home_in seen (Contents-variants.Shared item place) = root_for seen.owner item place
+  home_in seen _ = Some seen
+
+  -- Where the type's shape is kept, from where the type was seen.
+  unfoldable pub home_of : Home → Option Home
+  home_of seen =
+      cond (is_some (scalar_at seen.ty)) (Some seen)
+        (elim (entry_at seen) [ Some entry ↦ home_in seen entry.contents | None ↦ Some seen ])
+
+  unfoldable pub id_for : (owner : Option ℕ) → Concrete → Option ShapeId
+  id_for owner ty = and_then id_at (home_of (record { owner = owner; ty = ty }))
+
+  abbrev pub id_of_handle : Result Concrete Error → Option ShapeId
+  id_of_handle (Ok handle) = id_for None handle
+  id_of_handle (Err _) = None
+
+  unfoldable pub id_of_type : Ty → Option ShapeId
+  id_of_type ty = id_of_handle (handle_for layouts.environment ty)
+
+  unfoldable pub id_of_field : ShapeId → (variant index : ℕ) → Option ShapeId
+  id_of_field id variant index = elim (shape_at id.home) [
+    | Some shape ↦ elim (at_field (types_in shape.parts) variant index) [
+      | some ty ↦ id_for id.home.owner ty
+      | none ↦ None
+    ]
+    | None ↦ None
+  ]
+
+  unfoldable pub id_of_element : ShapeId → Option ShapeId
+  id_of_element id =
+      and_then (λ (it : Elements). id_for id.home.owner it.ty)
+        (and_then (λ (entry : Entry). elements_within entry.contents) (entry_at id.home))
+
+  abbrev pub answers_of : Answers
+  answers_of = record {
+    terms_have_values = layouts.terms_have_values;
+    shape = id_of_type;
+    layout = extent_of_id;
+    kind = kind_of_id;
+    get = λ id. shape_at id.home;
+    field = id_of_field;
+    element = id_of_element;
+  }
+
+pub record Reaches (layouts : Layouts) (program : Declarations) (home : Home) (ty : Types.Concrete)
+    : Type 0 where
+  pub items : HasAll program layouts.table.kept.shared
+  pub memo : Memo
+  pub has_memo : memo_at layouts home.owner ≡ Some memo
+  pub records : Records program memo.entries home.ty ty
+
+-- The id is what these layouts give for its type.
+abbrev pub IsCurrent : Layouts → ShapeId → Type 0
+IsCurrent layouts id = id_at layouts id.home ≡ Some id
+
+abbrev pub StandsFor : Layouts → Declarations → ShapeId → Types.Concrete → Type 0
+StandsFor layouts program id ty = Reaches layouts program id.home ty × IsCurrent layouts id
+
+abbrev pub IsRightIn : Layouts → Declarations → Type 0
+IsRightIn layouts program =
+    (m : Meaning)
+    → m.program ≡ program
+    → Explains m layouts.table.nodes
+    → IsValid behind m layouts.table.kept.memo.entries layouts.table.kept.shared
+
+-- The handle stands for this type, however the table grows.
+abbrev pub Denotes : Layouts → Declarations → Concrete → Types.Concrete → Type 0
+Denotes layouts program handle ty =
+    (m : Meaning) → m.program ≡ program → Explains m layouts.table.nodes → value_of m handle ≡ ty
+
+abbrev pub StillDenote : (old new : Layouts) → Declarations → Type 0
+StillDenote old new program =
+    (handle : Concrete) (ty : Types.Concrete)
+    → Denotes old program handle ty
+    → Denotes new program handle ty
+
+-- It is what these layouts give for the handle.
+abbrev pub Finds : Layouts → Concrete → ShapeId → Type 0
+Finds layouts handle id = id_for layouts None handle ≡ Some id
+
+pub record StillFind (old new : Layouts) : Type 0 where
+  pub at : (handle : Concrete) (id : ShapeId) → Finds old handle id → Finds new handle id
+
+-- Each term of an item with no parameters has a handle for its value.
+pub record HasHandles (layouts : Layouts) (program : Declarations) (terms : List Term)
+    : Type 0 where
+  pub each : (environment : Types.Environment) (index : ℕ) (handle : Concrete) (ty : Types.Concrete)
+      → instantiate program (record { parameter_count = 0; terms = map term_of terms }) []
+        ≡ some environment
+      → value_at layouts.environment index ≡ Ok handle
+      → lookup environment index ≡ some ty
+      → Denotes layouts program handle ty

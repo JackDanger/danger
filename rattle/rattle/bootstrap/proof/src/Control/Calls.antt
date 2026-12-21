@@ -1,0 +1,438 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calling a function.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Instructions use Rsp
+from Rattle.assembler.specs.Lemmas.Running use
+    after_an_instruction, assume_valid, forget_step, from_state, same_address, take_step, world_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Running use From, Goal, state_of, the_processor
+from Rattle.x64_refinement.specs.Convention use
+    by_address, in_word, padded, result_place, type_size, word_passing
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use Flow, finish_with, normally, or_fault
+from RattleDenotation.Expressions use Locals, read, read_callee, update
+use RattleDenotation.Operations
+from RattleDenotation.Operations use Invocation, Op
+from RattleFunction.Agreement use lies_on, own_part
+use RattleFunction.Frames as Stack
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use CallsThen
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use function, program_in
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, callers_stay_private, frame_after_others, whose_block
+from RattleFunction.Simulation use Reaches, State, arrives
+from RattleInstances.Program use enter
+from RattleInstances.Thread use calls, returns
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use FunctionRef, Local, Operand, Ty, call, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Callee, Value
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use Block, Memory
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Commands use command_code
+from RattleMini.Control use call_statement
+from RattleMini.Frames use Home
+from RattleMini.Operands use callee_code
+from RattleMini.Statements.Calls use Laid, call_code, function_call, is_word, lay
+from RattleMiniProof.Activation.Assigning use Poised, poised
+from RattleMiniProof.Activation.Changes use
+    IsOwn, home_address, home_facts, homes_are_apart, is_ordered, is_unreachable, still_has_value,
+    still_laid_out, with_others_changes
+from RattleMiniProof.Activation.Trees use along, at_address, at_root, unless_fault, world_on
+from RattleMiniProof.Control.Arguments.Calling use call_runs
+from RattleMiniProof.Control.Arguments.Laying use lay_runs
+from RattleMiniProof.Control.Arguments.Starting use
+    HasCalled, called_as, has_top, is_start, signature_with
+from RattleMiniProof.Control.Claims use GoesOn, IsAt, statement_tree
+from RattleMiniProof.Control.Passing use keeps_typed, passing_of, same_kind
+from RattleMiniProof.Control.Returned use HasReturned, Made, after_return, caller_of, site_of
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, At, Described, HasRegisters, HasValue, Heap, IsFrame, IsLaidOut, Ready, Scope,
+    frame_pointer, stack_pointer, the_start, world_at
+from RattleMiniProof.Machine.Placed use first_of, past, rest_of, size_of-join, size_of-nothing
+from RattleMiniProof.Objects.Layouts use is_type_size
+from RattleMiniProof.Operands.Callees use code_found
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use Tree, node, trigger, ◌>>=◌
+from native.Bool use eqb
+from native.List use drop, get_elem?
+from std.Bool use cond, false, true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, fun_ext, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+passing_cases : (ty : Concrete)
+    → ((is_word ty ≡ true) × (word_passing ty ≡ in_word))
+      ⊎ ((is_word ty ≡ false) × (word_passing ty ≡ by_address))
+passing_cases ty =
+    by_test (is_word ty) (λ is. inl (is, passing_of ty ∙ rw is))
+      λ is_not. inr (is_not, passing_of ty ∙ rw is_not)
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} where
+  blocks_are_above : {memory : Memory} {bytes : ℕ → ℕ}
+      → IsLaidOut this scope memory bytes
+      → (top : ℕ) → this.host.setting.stack.start ≤ top
+      → top + this.plan.limit ≤ frame_pointer this
+      → (id : BlockId) (block : Block) → own_part this.host.setting memory id ≡ some block
+      → lies_on (range top (end_of this.host.setting.stack - top)) block.addresses ≡ true
+  blocks_are_above frame top is_inside is_low id block found =
+      let order = is_ordered this in
+      elim (whose_block frame.in_frame id block found) [
+        | inl is_slot ↦ grind_qf only (scope.has_blocks id block is_slot, scope.has_top, is_low,
+            order.has_return, order.is_inside)
+        | inr is_old ↦ grind_qf only ((the_start this).stack_is_free id block is_old, is_low,
+            is_inside, order.has_return, order.is_inside)
+      ]
+
+  -- The callee has written its result in the local's home.
+  with_result : {locals : Locals} {memory : Memory} {bytes : ℕ → ℕ}
+      → IsFrame this scope locals memory bytes
+      → (target : Local) (value : Value) (later : Memory) (new : ℕ → ℕ)
+        (has : HasValue this later new target value)
+      → Grows this.host.setting memory later
+      → InFrame (the_start this) (Described this) scope.blocks later new
+      → ((a : ℕ)
+          → IsOwn this a
+          → (a < home_address this has.home)
+            ⊎ (home_address this has.home + padded has.home.size ≤ a)
+          → new a ≡ bytes a)
+      → IsFrame this scope (update locals target value) later new
+  with_result {locals} frame target value later new has grows in_frame same =
+      let order = is_ordered this in
+      let facts = home_facts this target has.home has.is_home in
+      record {
+        is_laid_out = still_laid_out frame.is_laid_out later new in_frame λ a low high.
+            same a (inr (low, omega only (high, order.has_return)))
+              (inr (omega only (low, facts.is_inside)));
+        has_values = λ local found is_set.
+            by_test (eqb local target)
+              (λ test.
+                let is_target : local ≡ target = grind_qf only test in
+                let is_value : value ≡ found =
+                  some-injective _ _
+                    (sym (ap (λ b. cond b (some value) (locals local)) test) ∙ is_set) in
+                rw (is_target, ← is_value) has)
+              λ test.
+                let old =
+                  frame.has_values local found
+                    (sym (ap (λ b. cond b (some value) (locals local)) test) ∙ is_set) in
+                let place = home_facts this local old.home old.is_home in
+                let apart =
+                  homes_are_apart this local target old.home has.home (grind_qf only test)
+                    old.is_home has.is_home in
+                still_has_value this new old grows λ a low high.
+                  same a (inl (omega only (place.is_inside, low, high)))
+                    (omega only (apart, low, high));
+      }
+
+  finishing :
+      {goal : Goal (runner_of this.host)} {frames : List Stack.Frame} {locals : Locals} {h : Heap}
+      {pc : ℕ} {s : Core} (target : Local) (home : Home) (value : Value) (rest : Flow → Computation)
+      → this.plan.home target ≡ some home
+      → ((ty : Ty)
+          → get_elem? (local_types this.f) target ≡ some ty
+          → has_type this.context value ty ≡ true
+          → At this goal frames (rest (normally (update locals target value))) h pc s)
+      → At this goal frames
+          (finish_with this.context (local_types this.f) locals target value >>= rest)
+          h pc s
+  finishing {locals} target _ value _ _ next = unless_fault _ λ flow gives.
+      let (changed, writes, is_flow) = bind_found _ _ gives in
+      let (ty, listed, passes) = bind_found _ _ writes in
+      let (typed, is_changed) = only_if_found _ _ passes in
+      let same : flow ≡ normally (update locals target value) =
+        sym (some-injective _ _ is_flow) ∙ ap normally (sym is_changed) in
+      rw same (next ty listed typed)
+
+mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.host))
+    (scope : Scope this) (rest : Flow → Computation) where
+  enters :
+      (target : Local) (home : Home) (locals : Locals) (callee : Callee) (values : List Value)
+      (h : Heap) (address back to : ℕ) (s : Core)
+      → this.plan.home target ≡ some home
+      → this.host.setting.image.entry (function callee home.type 1) ≡ some address
+      → HasCalled this scope locals h.memory values home back s
+      → IsAt this (after_return home) back
+      → past (after_return home) back ≡ to
+      → ((next : State (the_processor (runner_of this.host)))
+          → (goal.steps < next.steps) × (goal.instructions < next.instructions)
+          → CallsThen
+              (the_processor (runner_of this.host))
+              this.host.setting
+              (HasReturned this scope to rest)
+              next
+          → goal.Holds next)
+      → From
+          (after_an_instruction goal)
+          (world_on this scope.frames
+            (at_node
+              (op
+                (inr (Invocation.call callee values home.type))
+                (caller_of this scope to rest locals target))
+              this.site.callers)
+            h)
+          address s
+  enters target home locals callee values h _ back to s is_home is_entry called code ends arrived =
+      let caller = caller_of this scope to rest locals target in
+      let invocation = Invocation.call callee values home.type in
+      let order = is_ordered this in
+      take_step _ (calls invocation caller this.site.callers) (
+        assume_valid λ valid. record {
+          reaches = λ registers steps count shows counts.
+              let start =
+                state_of
+                  (world_on this (call_frame ∷ scope.frames)
+                    (resumed (enter (program_in this.host.setting) invocation)
+                      (caller ∷ this.site.callers))
+                    h)
+                  registers s.bytes steps count in
+              let made : Made this scope to rest = record {
+                target = target;
+                home = home;
+                locals = locals;
+                callee = callee;
+                values = values;
+                entry = start;
+                back = back;
+                is_home = is_home;
+                has_frames = refl;
+                well_formed = valid.well_formed;
+                called = called_as called (core_of this.host.chip start.cpu) shows.register refl;
+                code = code;
+                ends = ends;
+              } in
+              let top = has_top made.called (word_passing home.type) in
+              arrives (
+                arrived start counts (site_of this scope to rest made,
+                  record {
+                    has_entered = refl;
+                    is_call = record {
+                      is_at = is_entry ∙ ap some (sym shows.is_at);
+                      in_sync = called.frame.is_laid_out.in_frame.agree;
+                      passes =
+                          is_start made.called (word_passing home.type) home.type callee
+                            valid.well_formed (home_facts this target home is_home)
+                            (elim (passing_cases home.type) [
+                              | inl it ↦ inl it.1
+                              | inr it ↦ inr (it.1, refl)
+                            ]);
+                      stack_is_free = λ id block found.
+                          blocks_are_above called.frame.is_laid_out _
+                            (omega only (top, order.has_reserve)) top.1 id block found;
+                    };
+                    has_frame = refl;
+                  },
+                  λ _ exit. (made, exit)));
+        })
+
+  pub before_call :
+      (target : Local) (name : FunctionRef) (arguments : List Operand) (code : Code)
+      (locals : Locals) (h : Heap) (from : ℕ) (s : Core)
+      → call_statement this.host.places this.context this.plan this.site.result_type target name
+          arguments scope.top
+        ≡ some code
+      → IsAt this code from
+      → Ready this scope locals h.memory s
+      → ((next : State (the_processor (runner_of this.host)))
+          → (goal.steps < next.steps) × (goal.instructions < next.instructions)
+          → CallsThen
+              (the_processor (runner_of this.host))
+              this.host.setting
+              (HasReturned this scope (past code from) rest)
+              next
+          → goal.Holds next)
+      → At this goal scope.frames
+          (statement_tree this (call target name arguments) locals >>= rest)
+          h from s
+  unfolding call_statement function_call
+  before_call target name arguments code locals h from s found at ready arrived =
+      let context = this.context in
+      let types = local_types this.f in
+      let (home, is_home, second) = bind_found (this.plan.home target) _ found in
+      let (word, is_word_code, third) =
+        bind_found (callee_code context this.plan this.host.places name) _ second in
+      let (laid, is_laid, fourth) =
+        bind_found (lay context this.plan this.host.places arguments scope.top)
+          (λ (it : Laid). some (
+            command_code this.host.places it.command
+            ++ call_code this.host.places this.plan word it.passed home
+            ++ after_return home))
+          third in
+      let first = command_code this.host.places laid.command in
+      let call_part = call_code this.host.places this.plan word laid.passed home in
+      let is_code : first ++ call_part ++ after_return home ≡ code = some-injective _ _ fourth in
+      let whole : IsAt this (first ++ call_part ++ after_return home) from = rw is_code at in
+      let facts = home_facts this target home is_home in
+      let with_callee : Callee → Tree (Op ⊕ Operations.Call) Flow = λ callee.
+        or_fault (traverse (read context locals) arguments) >>= λ values.
+        or_fault (bind (get_elem? types target) (concrete context)) >>= λ result.
+        trigger (inr (Invocation.call callee values result))
+        >>= finish_with context types locals target in
+      along (bind_assoc _ with_callee rest) (
+        poised ready.registers ready.frame λ now. rw (code_found now name word is_word_code).1 (
+          unless_fault (read_callee context locals name) λ callee finds.
+            along (bind_assoc _ _ rest) (
+              unless_fault (traverse (read context locals) arguments) λ values are_read.
+                along (bind_assoc _ _ rest) (
+                  unless_fault (bind (get_elem? types target) (concrete context)) λ result typed.
+                    let (_, _, listed, is_concrete, _, _, _, _) =
+                      this.is_planned.is_home target home is_home in
+                    let same : result ≡ home.type =
+                      some-injective _ _ (sym typed ∙ rw listed is_concrete) in
+                    let caller = caller_of this scope (past code from) rest locals target in
+                    rw same (
+                      along
+                        (bind_assoc _ _ rest
+                          ∙ node-bind _ caller
+                          ∙ ap
+                              (λ next.
+                                node (op (inr (Invocation.call callee values home.type)) next))
+                              (fun_ext λ value. pure-bind value caller))
+                        (at_root (op (inr (Invocation.call callee values home.type)) caller) (
+                          lay_runs arguments scope.top laid values is_laid omega are_read
+                            (first_of whole) ready
+                            λ t still are_passed. assume_valid λ valid.
+                              let later : Poised this scope locals h t = record {
+                                registers = still.registers;
+                                frame = still.frame;
+                                well_formed = valid.well_formed;
+                              } in
+                              let (address, placed, is_address, is_entry) =
+                                (code_found later name word is_word_code).2 callee finds in
+                              call_runs word laid.passed home values address
+                                (first_of (rest_of whole)) still are_passed facts
+                                is_address.can_compute is_address.has_value
+                                (omega only (placed.2, this.host.places_fit _ placed.0 placed.1))
+                                λ u called.
+                                  enters target home locals callee values h address _ _ u is_home
+                                    (is_entry home.type) called (rest_of (rest_of whole))
+                                    (omega only (ap size_of is_code,
+                                      size_of-join first (call_part ++ after_return home),
+                                      size_of-join call_part (after_return home)))
+                                    arrived)))))))
+
+  pub after_call : (to : ℕ) (now : State (the_processor (runner_of this.host)))
+      → HasReturned this scope to rest now
+      → (goal.steps ≤ now.steps) × (goal.instructions ≤ now.instructions)
+      → GoesOn this goal scope to rest
+      → Reaches (the_processor (runner_of this.host)) this.host.setting goal.Holds now
+  after_call to now (it, exit) counts goes_on =
+      let order = is_ordered this in
+      let h : Heap = record { memory = now.memory; touched = now.touched } in
+      let s = core_of this.host.chip now.cpu in
+      let first = core_of this.host.chip it.entry.cpu in
+      let caller = caller_of this scope to rest it.locals it.target in
+      let returned = exit.is_return.returns in
+      let facts = home_facts this it.target it.home it.is_home in
+      let passing = word_passing it.home.type in
+      let top = has_top it.called passing in
+      let place = home_address this it.home in
+      let sized : type_size this.host.setting.program.declarations it.home.type ≡ it.home.size =
+        rw (← this.same_declarations)
+          (is_type_size this.context.declarations it.home.type it.home.size facts.has_size) in
+      let is_lent =
+        in_range
+          (result_place this.host.setting (signature_with it.values passing) first it.home.type) in
+      let lent : (a : ℕ)
+          → is_lent a ≡ true
+          → (passing ≡ by_address) × (place ≤ a) × (a < place + padded it.home.size) =
+        λ a is. elim (passing_cases it.home.type) [
+          | inl (_, same) ↦ absurd (grind_qf only (rw same at is))
+          | inr (_, same) ↦
+              let inside : (place ≤ a) × (a < place + padded it.home.size) =
+                grind_qf only (rw same at is, it.called.has_place, sized) in
+              (same, inside.0, inside.1)
+        ] in
+      let old = it.called.frame in
+      let grows : Grows this.host.setting it.entry.memory now.memory = record {
+        keeps = exit.is_return.memory.same_addresses;
+      } in
+      let in_frame =
+        frame_after_others old.is_laid_out.in_frame (Described this)
+          (callers_stay_private old.is_laid_out.in_frame it.well_formed) exit.is_return.memory
+          (λ a above _.
+            by_test (is_lent a)
+              (λ is. absurd (omega only (lent a is, above, facts.is_inside, order.has_return)))
+              λ is_not. grind_qf only (is_not, above, top, order.has_return))
+          exit.is_return.in_sync in
+      let kept : (a : ℕ) → IsOwn this a → is_lent a ≡ false → s.bytes a ≡ first.bytes a =
+        λ a is_own is_not.
+          let above : frame_pointer this ≤ a + this.plan.limit =
+            omega only (is_own, order.has_plan) in
+          exit.is_return.memory.same_private_bytes a (grind_qf only (is_not, above, top))
+            (is_unreachable old.is_laid_out it.well_formed a (inl is_own)) in
+      let unless_lent : (a : ℕ)
+          → IsOwn this a
+          → (a < place) ⊎ (place + padded it.home.size ≤ a)
+          → s.bytes a ≡ first.bytes a =
+        λ a is_own apart.
+          by_test (is_lent a) (λ is. absurd (omega only (lent a is, apart))) (kept a is_own) in
+      let registers : HasRegisters this s = record {
+        rsp = returned.is_back.1 ∙ it.called.has_stack;
+        rbp = (cc only returned.keeps_registers) ∙ it.called.registers.rbp;
+        others = (cc only returned.keeps_registers) ∙ it.called.registers.others;
+      } in
+      let at_back : it.back ≡ this.host.chip.program_counter now.cpu.registers =
+        let rsp : first.register Rsp ≡ stack_pointer this - 8 = omega only it.called.has_stack in
+        sym (returned.is_back.0 ∙ rw rsp it.called.returns_to) in
+      let resumes : At this goal scope.frames (caller exit.result) h it.back s =
+        elim (passing_cases it.home.type) [
+          | inl (is, same) ↦
+              keeps_typed it.target it.home exit.result rest it.is_home (rw is at it.code)
+                (record {
+                  registers = registers;
+                  frame = with_others_changes old now.memory s.bytes grows in_frame λ a is_own.
+                      by_test (is_lent a) (λ has. absurd (cc only ((lent a has).0, same)))
+                        (kept a is_own);
+                })
+                (rw this.same_declarations (rw same at returned.has_result))
+                (λ is_typed. same_kind this.context.declarations exit.result _ is_typed ∙ is)
+                (subst⁻¹ (λ end. GoesOn this goal scope end rest) (rw is at it.ends) goes_on)
+          | inr (is_not, same) ↦
+              finishing {scope = scope} it.target it.home exit.result rest it.is_home
+                λ ty listed typed. at_address (omega only (rw is_not at it.ends, size_of-nothing)) (
+                  goes_on _ h s (record {
+                    registers = registers;
+                    frame =
+                        with_result old it.target exit.result now.memory s.bytes
+                          (record {
+                            type = ty;
+                            home = it.home;
+                            has_type_listed = listed;
+                            is_home = it.is_home;
+                            is_typed = typed;
+                            holds =
+                                rw (this.same_declarations, ← it.called.has_place)
+                                  (rw same at returned.has_result);
+                          })
+                          grows in_frame unless_lent;
+                  }))
+        ] in
+      let w = world_of (runner_of this.host) now in
+      from_state goal now counts (
+        subst⁻¹
+          (λ thread.
+            From goal (record w { thread = thread })
+              (this.host.chip.program_counter now.cpu.registers) s)
+          exit.is_returning
+          (take_step _ (returns exit.result caller this.site.callers) (
+            forget_step (
+              subst⁻¹
+                (λ frames.
+                  From goal (world_at this frames (caller exit.result) h)
+                    (this.host.chip.program_counter now.cpu.registers) s)
+                (ap (drop 1) (exit.same_frames ∙ it.has_frames))
+                (same_address at_back resumes.from)))))

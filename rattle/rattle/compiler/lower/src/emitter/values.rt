@@ -1,0 +1,266 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Lowers operands and rvalues.
+
+ghost { use Rattle.body.specs.Lowering as Lower };
+ghost { from Rattle.body.specs.Lowering use ◌≔◌ };
+ghost { use Rattle.body.specs.Meaning as body };
+ghost { from Rattle.body.specs.Storage use stored };
+ghost { from Rattle.body.specs.Syntax use assign };
+ghost { from Rattle.body.types use statement-Statement as Statement };
+ghost {
+  from Rattle.lower.specs.Internal.Emitting use
+    Emits, IsKnown, IsNarrow, IsTypeOf, Keeps, Uses, Writes
+};
+ghost { from Rattle.lower.specs.Internal.Placing use CanUse };
+ghost { from Rattle.lower.specs.Internal.Ready use IsInBody, IsReady };
+ghost {
+  from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang as lang_in, number, tables, typed
+};
+ghost { from Rattle.lower.specs.Order use rvalue_uses };
+ghost { use Rattle.mir.specs.Meaning as mir };
+ghost { from Rattle.mir.specs.Meaning use operand_of, ty_of };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IsOk, OnOk };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use super::{Emitter, calls, places};
+use crate::Error;
+use body::{BinaryOp, Operand, Rvalue, UnaryOp, Variable};
+use mir::{Intrinsic, List, Local, Mode};
+
+#[inline]
+pub(super) fn operand(emitter: &Emitter<'_, '_, '_>, operand: Operand) -> mir::Operand
+    requires ready { IsReady emitter.now }
+    requires usable { CanUse emitter.now operand }
+    ensures is_known { IsKnown emitter.now operand }
+    ensures is_narrow { IsNarrow result }
+    ensures value {
+        (s : Scene)
+        → Fits s emitter.now
+        → operand_of result
+          ≡ Lower.lower_operand
+              (lang_in s)
+              (typed s)
+              s.convention
+              (body.operand_of (number s) (tables s) operand)
+    }
+{
+    match operand {
+        Operand::Copy(variable) | Operand::Move(variable) => mir::Operand::Copy(emitter.local(
+            variable,
+        )),
+        Operand::Constant(ty, bits) => mir::Operand::Constant(emitter.erasure.ty(ty), bits),
+    }
+}
+
+pub(super) fn gather(emitter: &mut Emitter<'_, '_, '_>, operands: &[Operand])
+    requires ready { IsReady emitter.old }
+    requires usable { All (CanUse emitter.old) operands.now }
+    ensures count { length emitter.new.work.operands ≡ length operands.now }
+    ensures keeps { Keeps emitter.old emitter.new }
+    ensures out { emitter.new.work.out ≡ emitter.old.work.out }
+    ensures are_known { All (IsKnown emitter.old) operands.now }
+    ensures operands {
+        (s : Scene)
+        → Fits s emitter.old
+        → map operand_of emitter.new.work.operands
+          ≡ map
+              (λ it.
+                Lower.lower_operand
+                  (lang_in s)
+                  (typed s)
+                  s.convention
+                  (body.operand_of (number s) (tables s) it))
+              operands.now
+    }
+{
+    emitter.work.operands.clear();
+    for &each in operands {
+        let lowered = operand(emitter, each);
+        emitter.work.operands.push(lowered);
+    }
+}
+
+pub(super) fn assign(
+    emitter: &mut Emitter<'_, '_, '_>,
+    variable: Variable,
+    rvalue: Rvalue,
+) -> Result<(), Error>
+    requires ready { IsReady emitter.old }
+    requires in_body { IsInBody emitter.old (Statement.Assign variable rvalue) }
+    ensures keeps { OnOk result (Keeps emitter.old emitter.new) }
+    ensures emits {
+        Uses emitter.old (rvalue_uses (stored emitter.old.function.function.now.tables) rvalue)
+        → Emits emitter.old emitter.new result (λ s.
+          Lower.lower_statement
+            (lang_in s)
+            (typed s)
+            s.convention
+            (assign variable.field-0 (body.rvalue_of (number s) (tables s) variable rvalue)))
+    }
+    ensures is_ok { IsOk result }
+{
+    let function = emitter.function;
+    let declared = function.declaration(variable).ty;
+    let (to, ty) = (emitter.local(variable), emitter.erasure.ty(declared));
+
+    match rvalue {
+        Rvalue::Operand(a) => emitter.set(to, mir::Rvalue::Operand(operand(emitter, a))),
+        Rvalue::Read(place) | Rvalue::Take(place) => {
+            let source = places::locate(emitter, place)?;
+            places::load(emitter, to, source);
+        }
+        Rvalue::Borrow(_, place) | Rvalue::Address(place) => places::point_at(emitter, to, place)?,
+        Rvalue::Reborrow(place) => places::reborrow(emitter, to, declared, place)?,
+        Rvalue::VariantOf(place) => places::load_tag(emitter, to, place)?,
+        Rvalue::ConstValue(it) => {
+            emitter.set(to, mir::Rvalue::ConstValue(emitter.erasure.term(it)))
+        }
+        Rvalue::BorrowStatic(id) => {
+            if let Some(item) = emitter.items.find(id)
+                && item.is_foreign_static()
+            {
+                emitter.set(to, mir::Rvalue::CFunctionPointer(object::foreign_id(item.name())));
+            } else {
+                emitter.set(to, mir::Rvalue::StaticPointer(id));
+            }
+        }
+        Rvalue::ThreadLocal(id) => emitter.set(to, mir::Rvalue::ThreadLocalPointer(id)),
+
+        Rvalue::Unary(op, a) => emitter.set(
+            to,
+            mir::Rvalue::Unary(unary_op(op), type_of(emitter, a), operand(emitter, a)),
+        ),
+        Rvalue::Binary(op, a, b) => emitter.set(
+            to,
+            mir::Rvalue::Binary(
+                binary_op(op),
+                type_of(emitter, a),
+                operand(emitter, a),
+                operand(emitter, b),
+            ),
+        ),
+        Rvalue::WideConstant(bits) => emitter.set(
+            to,
+            mir::Rvalue::Operand(mir::Operand::constant(ty, bits.get())),
+        ),
+        Rvalue::Cast(a) => cast(emitter, to, type_of(emitter, a), ty, operand(emitter, a)),
+
+        Rvalue::Construct(variant, fields) => {
+            gather(emitter, function.operands(fields));
+            construct(emitter, to, ty, variant);
+        }
+        Rvalue::Repeat(a, _) => {
+            gather(emitter, &[a]);
+            calls::perform(emitter, to, Intrinsic::Repeat(ty));
+        }
+        Rvalue::ToSlice(a, length) => {
+            emitter.set(
+                emitter.temporaries.count,
+                mir::Rvalue::ConstValue(emitter.erasure.term(length)),
+            );
+            gather(emitter, &[a]);
+            emitter
+                .work
+                .operands
+                .push(mir::Operand::Copy(emitter.temporaries.count));
+            construct(emitter, to, ty, 0);
+        }
+        Rvalue::ToTable(witness, _) => {
+            emitter.set(to, mir::Rvalue::TablePointer(emitter.erasure.term(witness)))
+        }
+        Rvalue::ToPointer(callee) => calls::point_to_function(emitter, to, function.callee(callee)),
+    }
+    Ok(())
+}
+
+fn cast(
+    emitter: &mut Emitter<'_, '_, '_>,
+    to: Local,
+    from: mir::Ty,
+    ty: mir::Ty,
+    value: mir::Operand,
+)
+    requires narrow { IsNarrow value }
+    ensures {
+        Writes emitter.old emitter.new
+          (λ _. some (to ≔ Lower.lower_cast (ty_of from) (ty_of ty) (operand_of value)))
+    }
+{
+    let operands = [value];
+    let rvalue = match (from, ty, value) {
+        (mir::Ty::RawPointer | mir::Ty::NonNull, mir::Ty::RawPointer, _) => mir::Rvalue::Operand(value),
+        (mir::Ty::RawPointer | mir::Ty::NonNull, _, _) => mir::Rvalue::Intrinsic(
+            Intrinsic::ExposeProvenance,
+            List::new(&operands),
+        ),
+        (_, mir::Ty::RawPointer, mir::Operand::Constant(_, address)) => mir::Rvalue::Operand(
+            mir::Operand::Constant(ty, address),
+        ),
+        (_, mir::Ty::RawPointer, _) => mir::Rvalue::Intrinsic(
+            Intrinsic::WithExposedProvenance,
+            List::new(&operands),
+        ),
+        _ => mir::Rvalue::Cast(from, ty, value),
+    };
+    emitter.set(to, rvalue);
+}
+
+/// From the gathered operands.
+pub(super) fn construct(emitter: &mut Emitter<'_, '_, '_>, to: Local, ty: mir::Ty, variant: u32)
+    ensures {
+        Writes emitter.old emitter.new (λ _.
+          some (
+            to ≔ Mir.construct (ty_of ty) variant (map operand_of emitter.old.work.operands)))
+    }
+{
+    emitter.work.out.push(&mir::Statement::Assign(
+        to,
+        mir::Rvalue::Construct(ty, variant, List::new(&emitter.work.operands)),
+    ));
+}
+
+fn type_of(emitter: &Emitter<'_, '_, '_>, operand: Operand) -> mir::Ty
+    requires ready { IsReady emitter.now }
+    requires usable { CanUse emitter.now operand }
+    ensures { (s : Scene) → Fits s emitter.now → IsTypeOf s operand result }
+{
+    emitter.erasure.ty(emitter.function.operand_type(operand))
+}
+
+fn unary_op(op: UnaryOp) -> mir::UnaryOp
+    ensures { mir.unary_op_of result ≡ body.unary_op_of op }
+{
+    match op {
+        UnaryOp::Neg => mir::UnaryOp::Neg,
+        UnaryOp::Not => mir::UnaryOp::Not,
+    }
+}
+
+fn binary_op(op: BinaryOp) -> mir::BinaryOp
+    ensures { mir.binary_op_of result ≡ body.binary_op_of op }
+{
+    match op {
+        BinaryOp::Add => mir::BinaryOp::Add(Mode::Strict),
+        BinaryOp::Sub => mir::BinaryOp::Sub(Mode::Strict),
+        BinaryOp::Mul => mir::BinaryOp::Mul(Mode::Strict),
+        BinaryOp::Div => mir::BinaryOp::Div(Mode::Strict),
+        BinaryOp::Rem => mir::BinaryOp::Rem(Mode::Strict),
+        BinaryOp::BitAnd => mir::BinaryOp::BitAnd,
+        BinaryOp::BitOr => mir::BinaryOp::BitOr,
+        BinaryOp::BitXor => mir::BinaryOp::BitXor,
+        BinaryOp::Shl => mir::BinaryOp::Shl(Mode::Strict),
+        BinaryOp::Shr => mir::BinaryOp::Shr(Mode::Strict),
+        BinaryOp::Eq => mir::BinaryOp::Eq,
+        BinaryOp::Ne => mir::BinaryOp::Ne,
+        BinaryOp::Lt => mir::BinaryOp::Lt,
+        BinaryOp::Le => mir::BinaryOp::Le,
+        BinaryOp::Gt => mir::BinaryOp::Gt,
+        BinaryOp::Ge => mir::BinaryOp::Ge,
+    }
+}

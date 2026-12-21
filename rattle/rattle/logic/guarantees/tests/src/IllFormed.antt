@@ -1,0 +1,151 @@
+-- Programs that abort at once, which any `ensures` allows, and one whose ids collide.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleGuarantees.Crates use CrateCode
+from RattleGuarantees.Guarantee use Claim, main_call
+from RattleGuarantees.Typed use
+    AreTyped, CrateHeaders, ProgramIsTyped, declarations_seen, header_index, headers_seen,
+    next_crate, no_crates, own_headers
+from RattleGuarantees.Verified use IsVerified
+from RattleGuaranteesTests.Endings use crate_of, on_linux
+from RattleLanguage.Options use all, bind, is_some, only_if
+from RattleLanguage.Syntax use
+    AbortKind, Function, Ty, abort, call, constant, copy, function, heap_overflow, int, known,
+    return, skip, stack_overflow, type_overflow, type_term, u8, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations
+from RattleLinux.SystemCalls use linux_calls
+from RattleLinuxInputs.Inputs use Inputs, linux_loader
+from RattleMachine.Machine use MayEnd, aborted
+from RattleMachineTests.Build use fn, generic_fn, over, usual_limits
+from RattleMachineTests.Run use by_running
+from RattleMachineTests.Script use no_scripts
+from RattleTypeCheck.Headers use Headers, Kind, Signature, Trait, a_type
+from RattleTypeCheck.Items use function_is_typed, trait_ok, types_in
+from RattleTypeCheck.Kinds use are_arguments, checked_type, kind_ok, terms_ok
+from RattleTypeCheck.OpenTerms use Site, holds_of, own_parameters, pairwise, same, terms_of
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌≡◌
+
+abbrev giving_up : AbortKind → CrateCode
+giving_up kind = crate_of [ (0, fn [] (int u8) [] (abort kind ⨾ skip)) ]
+
+fails_last : (a b : Bool) → is_some (only_if {A = ℕ} (a && b && false) 0) ≡ false
+fails_last _ _ = grind_qf
+
+fails_within : (a b c rest : Bool) → rest ≡ false → (a && b && c && rest) ≡ false
+fails_within _ _ _ _ fails = grind_qf only fails
+
+fails_after : {A : Type 0} (found : Option A) (next : A → Option ℕ)
+    → ((a : A) → is_some (next a) ≡ false)
+    → is_some (bind found next) ≡ false
+fails_after (some a) _ each = each a
+fails_after none _ _ = refl
+
+holds_of_none : {A : Type 0} (found : Option A) (test : A → Bool)
+    → ((a : A) → test a ≡ false)
+    → holds_of found test ≡ false
+holds_of_none (some a) _ each = each a
+holds_of_none none _ _ = refl
+
+abbrev forged : Function
+forged = fn [] (int u8) [] (abort stack_overflow ⨾ skip)
+
+is_refused : (D : Declarations) (H : Headers) → function_is_typed D H 0 forged ≡ false
+is_refused D H = holds_of_none (H.functions 0) _ λ it.
+    let site : Site = record { declarations = D; headers = H; scope = it.scope } in
+    let generics = it.scope.generics in
+    let own = own_parameters site in
+    fails_within (terms_ok site generics own)
+      (all (kind_ok site (terms_of site generics own)) it.scope.kinds)
+      (are_arguments site generics it.scope.kinds own) _
+      (fails_after (checked_type site (terms_of site forged.generics own) (int u8)) _ λ result.
+        fails_after (types_in site it own) _ λ declared.
+          fails_last (terms_ok site forged.generics own) (pairwise same declared [ result ]))
+
+never_both : (b : Bool) → ¬ ((b && true && true && false) ≡ true)
+never_both _ both = grind_qf only both
+
+under_no_headers : ¬ (AreTyped x86_64 usual_limits [ giving_up stack_overflow ])
+under_no_headers (next_crate _ headers typed _) =
+    let seen = header_index (own_headers (giving_up stack_overflow) headers ++ headers.imported) in
+    let D = declarations_seen x86_64 usual_limits seen in
+    let H = headers_seen seen in
+    let traits = all (λ (one : ℕ × Trait). trait_ok D H one.0 one.1) headers.traits in
+    never_both traits
+      (subst (λ b. (traits && true && true && (b && true && true)) ≡ true) (is_refused D H) typed)
+
+a_forged_overflow : (claim : Inputs → Claim {0, 0})
+    → ¬ (
+        IsVerified x86_64 usual_limits linux_calls linux_loader
+          [ giving_up stack_overflow ]
+          0 claim)
+a_forged_overflow _ verified = under_no_headers verified.typed.each
+
+abbrev pub taking : List Kind → Signature
+taking kinds = record {
+  scope = record { generics = over (length kinds) []; kinds = kinds };
+  parameters = [];
+  result = int u8;
+}
+
+abbrev pub declaring : List Signature → CrateHeaders
+declaring signatures = record {
+  type_kinds = [];
+  impl_kinds = [];
+  signatures = signatures;
+  traits = [];
+  imported = [];
+}
+
+-- ---- Ids are hashes, so two functions could share one.
+
+abbrev pub returning : (status : ℕ) → Function
+returning status = fn [] (int u8) [] (return (constant (int u8) status) ⨾ skip)
+
+abbrev one_and_two : (second_id : ℕ) → List CrateCode
+one_and_two second_id = [ crate_of [ (1, returning 1), (second_id, returning 2) ] ]
+
+two_ids : ProgramIsTyped x86_64 usual_limits [] (one_and_two 2)
+two_ids = record {
+  each = next_crate _ (declaring [ taking [], taking [] ]) refl no_crates;
+  agree = refl;
+}
+
+one_id : ¬ (ProgramIsTyped x86_64 usual_limits [] (one_and_two 1))
+one_id typed = let clash : false ≡ true = λ i. (typed.agree i).1 in cc only clash
+
+-- ---- Two that the type checker accepts
+
+-- An allocator is a library, so MIR can say that the heap is full.
+a_full_heap : ProgramIsTyped x86_64 usual_limits [] [ giving_up heap_overflow ]
+a_full_heap = record { each = next_crate _ (declaring [ taking [] ]) refl no_crates; agree = refl }
+
+abbrev nested : Ty → (depth : ℕ) → Ty
+nested inner zero = inner
+nested inner (suc depth) = Ty.array (nested inner depth) 1
+
+-- Each nests a one-byte type 65 deep, and together they pass the limit of 128.
+abbrev too_deep : List (ℕ × Function)
+too_deep = [
+  (0,
+      generic_fn (over 0 [ type_term (nested (int u8) 65) ]) [] (int u8) [ int u8 ]
+        λ x. call x (function 1 [ known 0 ]) [] ⨾ return (copy x) ⨾ skip),
+  (1,
+      generic_fn (over 1 []) [] (int u8) [ nested (Ty.generic 0) 65 ]
+        λ _. return (constant (int u8) 7) ⨾ skip),
+]
+
+it_is_typed : ProgramIsTyped x86_64 usual_limits [] [ crate_of too_deep ]
+it_is_typed = record {
+  each = next_crate _ (declaring [ taking [], taking [ a_type ] ]) refl no_crates;
+  agree = refl;
+}
+
+it_overflows : MayEnd (on_linux too_deep) (main_call 0) (aborted type_overflow) []
+it_overflows =
+    by_running (on_linux too_deep) (no_scripts (on_linux too_deep)) (main_call 0) []
+      (aborted type_overflow, []) refl

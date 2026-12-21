@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Memory keeps the bytes of a store until something writes over them.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from RattleLanguage.Bytes use Bytes, Range, end_of, overlap, overwrite, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Bytes use overwrite_outside
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Value use BlockId, Byte, Pointer, to_block
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, allocate, block_id, deallocate, find_block,
+    holds_static, is_clear_of, is_pages, is_stack, is_thread_local, load_bytes, mark_exposed,
+    mark_read_only, perform_memory, pointer_into, store_bytes, unmap
+from RattleMemory.Result use
+    Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleMemory.ThreadLocals use is_copy_of, own_copy
+from RattleMirOptimizer.Proofs.Hiding.Between use reads_alike, reads_nothing
+from RattleMirOptimizer.Proofs.Hiding.Extending use same_or_not
+from RattleMirOptimizer.Proofs.Hiding.Memories use
+    IfDone, after_access, after_check, either_done, if_done, set_other, set_same, snoc_old
+from RattleMirOptimizer.Proofs.Hiding.Relation use Agrees, Recalls, Stored, read_private, stored_by
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub HasBytes : BlockId → Stored → Memory → Type 0
+HasBytes id it memory =
+    (block : Block) × (get_elem? memory id ≡ some block) × Agrees it.part block.contents it.contents
+
+abbrev pub Misses : BlockId → Range → MemoryOp → Type 0
+Misses id part (store pointer size _ _) =
+    pointer.provenance ≡ to_block id → overlap part (range pointer.address size) ≡ false
+Misses _ _ _ = Unit
+
+mod _ (id : BlockId) (it : Stored) (memory : Memory) (has : HasBytes id it memory) where
+  after_set : (other : BlockId) (old new : Block)
+      → get_elem? memory other ≡ some old
+      → (id ≡ other → Agrees it.part new.contents old.contents)
+      → HasBytes id it (set memory other new)
+  after_set other old new found same =
+      let (block, p, agrees) = has in
+      elim (same_or_not id other) [
+        | inl is ↦
+            let equal = some-injective old block (sym found ∙ ap (get_elem? memory) (sym is) ∙ p) in
+            (new, ap (get_elem? (set memory other new)) is ∙ set_same memory other old new found,
+              λ at inside. same is at inside ∙ (λ i. (equal i).contents at) ∙ agrees at inside)
+        | inr differs ↦ (block, set_other memory other id new differs ∙ p, agrees)
+      ]
+
+  after_allocating : (chip : Target) (new : Block) (align : ℕ)
+      → IfDone
+          (λ (after : Pointer × Memory). HasBytes id it after.1)
+          (allocate chip new align memory)
+  after_allocating chip new align =
+      let last : Result (Pointer × Memory) =
+        done (pointer_into (length memory) new.addresses.start, memory ++ [ new ]) in
+      let clear = assume (all (is_clear_of new.addresses) memory) in
+      let fits = assume (ltb (end_of new.addresses) (address_space chip)) in
+      after_check (assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0))
+        {r = fits >> (clear >> last)}
+        λ _. after_check fits {r = clear >> last} λ _.
+          after_check clear {r = last}
+            λ _. record { out = (has.0, snoc_old memory id has.0 new has.1, has.2) }
+
+  after_test : (test : Bool) (own : BlockId) (old new : Block)
+      → get_elem? memory own ≡ some old
+      → new.contents ≡ old.contents
+      → IfDone (HasBytes id it) (require test >> done (set memory own new))
+  after_test true own old new found same = record {
+    out = after_set own old new found λ _ at _ i. same i at;
+  }
+  after_test false _ _ _ _ _ = record { out = tt }
+
+  after_storing : (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+      → Misses id it.part (store pointer size align bytes)
+      → IfDone (HasBytes id it) (store_bytes memory pointer size align bytes)
+  after_storing pointer size align bytes misses =
+      after_check (require (eqb (pointer.address % align) 0)) λ _.
+        either_done (eqb size 0) _ (λ _. has)
+          λ _. after_access memory pointer size _ λ own old is found.
+            after_check (require old.writable) λ _. record {
+              out = after_set own old _ found λ same at inside.
+                  let apart = misses (is ∙ ap to_block (sym same)) in
+                  overwrite_outside (range pointer.address size) bytes old.contents at
+                    (grind_qf only (apart, inside));
+            }
+
+  after_freeing : (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+      → IfDone (HasBytes id it) (deallocate memory pointer size may_free)
+  after_freeing pointer size may_free = after_access memory pointer size _ λ own old _ found.
+      after_test (eqb size old.addresses.size && may_free old.kind) own old
+        (record old { live = false }) found refl
+
+  after_unmapping :
+      (pointer : Pointer) (page size : ℕ) → IfDone (HasBytes id it) (unmap memory pointer page size)
+  after_unmapping pointer page size = after_access memory pointer size _ λ own old _ found.
+      let hole = range pointer.address size in
+      let ends_a_page = eqb (size % page) 0 || eqb (end_of hole) (end_of old.addresses) in
+      after_test (is_pages old.kind && eqb (hole.start % page) 0 && ends_a_page) own old
+        (record old { holes = hole ∷ old.holes; live = old.live && ltb size old.addresses.size })
+        found refl
+
+  after_exposing : (found : Option BlockId) → HasBytes id it (mark_exposed found memory)
+  after_exposing none = has
+  after_exposing (some own) = by_block _ refl
+    where
+      by_block : (found : Option Block)
+          → get_elem? memory own ≡ found
+          → HasBytes id it (elim found [
+            | some block ↦ set memory own (record block { exposed = true })
+            | none ↦ memory
+          ])
+      by_block none _ = has
+      by_block (some old) p = after_set own old _ p λ _ _ _. refl
+
+  pub after_read_only : (found : Option BlockId) → HasBytes id it (mark_read_only found memory)
+  after_read_only none = has
+  after_read_only (some own) = by_block _ refl
+    where
+      by_block : (found : Option Block)
+          → get_elem? memory own ≡ found
+          → HasBytes id it (elim found [
+            | some block ↦ set memory own (record block { writable = false })
+            | none ↦ memory
+          ])
+      by_block none _ = has
+      by_block (some old) p = after_set own old _ p λ _ _ _. refl
+
+  abbrev Kept : {A : Type 0} → Result (A × Memory) → Type 0
+  Kept {A} = IfDone λ (after : A × Memory). HasBytes id it after.1
+
+  mapped : {A B : Type 0} {P : A → Type 0} (r : Result A) (f : A → B × Memory)
+      → IfDone P r
+      → ((a : A) → P a → HasBytes id it (f a).1)
+      → Kept (r >>= λ a. done (f a))
+  mapped (done a) _ p next = record { out = next a p.out }
+  mapped undefined _ _ _ = record { out = tt }
+  mapped impossible _ _ _ = record { out = tt }
+
+  unchanged : {A B : Type 0} (r : Result A) (f : A → B) → Kept (r >>= λ a. done (f a, memory))
+  unchanged (done _) _ = record { out = has }
+  unchanged undefined _ = record { out = tt }
+  unchanged impossible _ = record { out = tt }
+
+  after_operation : (chip : Target) (o : MemoryOp) (choice : MemoryChoice o)
+      → Misses id it.part o
+      → Kept (perform_memory chip o choice memory)
+  after_operation _ (load pointer size align) _ _ =
+      unchanged (load_bytes memory pointer size align) λ bytes. bytes
+  after_operation _ (store pointer size align bytes) _ misses =
+      mapped _ (λ m. (tt, m)) (after_storing pointer size align bytes misses) λ _ p. p
+  after_operation chip (allocate_stack _ align) _ _ = after_allocating chip _ align
+  after_operation _ (free_stack pointer size) _ _ =
+      mapped _ (λ m. (tt, m)) (after_freeing pointer size is_stack) λ _ p. p
+  after_operation _ (free_thread_local pointer size) _ _ =
+      mapped _ (λ m. (tt, m)) (after_freeing pointer size is_thread_local) λ _ p. p
+  after_operation _ (map_pages _) none _ = record { out = has }
+  after_operation chip (map_pages _) (some _) _ =
+      mapped _ (λ (x : Pointer × Memory). (some x.0, x.1)) (after_allocating chip _ chip.page_size)
+        λ _ p. p
+  after_operation chip (unmap_pages pointer size) _ _ =
+      mapped _ (λ m. (tt, m)) (after_unmapping pointer chip.page_size size) λ _ p. p
+  after_operation _ (expose pointer) _ _ = record { out = after_exposing (block_id pointer) }
+  after_operation _ (find_exposed _) _ _ = record { out = has }
+  after_operation _ (find_static own) _ _ =
+      unchanged (required (find_block (holds_static own) 0 memory))
+        λ (found : BlockId × Block). pointer_into found.0 found.1.addresses.start
+
+  pub kept_by_operation :
+      (chip : Target) (o : MemoryOp) (choice : MemoryChoice o) (after : MemoryAnswer o × Memory)
+      → Misses id it.part o
+      → perform_memory chip o choice memory ≡ done after
+      → HasBytes id it after.1
+  kept_by_operation chip o choice _ misses = if_done (after_operation chip o choice misses)
+
+  pub kept_by_store : (pointer : Pointer) (size align : ℕ) (bytes : Bytes) (after : Memory)
+      → Misses id it.part (store pointer size align bytes)
+      → store_bytes memory pointer size align bytes ≡ done after
+      → HasBytes id it after
+  kept_by_store pointer size align bytes _ misses =
+      if_done (after_storing pointer size align bytes misses)
+
+  pub kept_by_copy : (chip : Target) (me static size align address : ℕ) (after : Pointer × Memory)
+      → own_copy chip me static size align address memory ≡ done after
+      → HasBytes id it after.1
+  kept_by_copy chip me static _ align _ _ =
+      if_done (by_copy (find_block (is_copy_of static me) 0 memory) _)
+    where
+      by_copy : (found : Option (BlockId × Block)) (new : Block)
+          → Kept (elim found [
+            | some own ↦ done (pointer_into own.0 own.1.addresses.start, memory)
+            | none ↦ allocate chip new align memory
+          ])
+      by_copy (some _) _ = record { out = has }
+      by_copy none new = after_allocating chip new align
+
+pub loads_stored :
+    (memory : Memory) (pointer : Pointer) (size align : ℕ) (stored : Option Stored)
+    (contents : ℕ → Byte) (bytes : Bytes)
+    → ((it : Stored) (id : BlockId)
+        → stored ≡ some it
+        → it.provenance ≡ to_block id
+        → HasBytes id it memory)
+    → Recalls stored pointer size contents
+    → load_bytes memory pointer size align ≡ done bytes
+    → bytes ≡ read_private contents pointer.address size
+loads_stored memory pointer size align _ contents _ has recalls =
+    if_done {P = λ it. it ≡ read_private contents pointer.address size} (
+      after_check (require (eqb (pointer.address % align) 0)) λ _.
+        either_done (eqb size 0) _
+          (λ empty. sym (reads_nothing contents pointer.address size (grind_qf only empty)))
+          λ full. after_access memory pointer size _ λ id old is found. record {
+            out = elim recalls [
+              | inl empty ↦ absurd (grind_qf only (empty, full))
+              | inr (it, p, same, inside, equal) ↦
+                  let (block, here, agrees) = has it id p (sym same ∙ is) in
+                  ap (λ (b : Block). read_private b.contents pointer.address size)
+                    (some-injective old block (sym found ∙ here))
+                  ∙ reads_alike it.part block.contents it.contents pointer.address size inside
+                      agrees
+                  ∙ ap (λ own. read_private own pointer.address size) (sym equal)
+            ];
+          })
+
+pub stores_bytes :
+    (memory after : Memory) (pointer : Pointer) (size align : ℕ) (bytes : Bytes) (id : BlockId)
+    → eqb size 0 ≡ false
+    → pointer.provenance ≡ to_block id
+    → store_bytes memory pointer size align bytes ≡ done after
+    → HasBytes id (stored_by pointer size bytes) after
+stores_bytes memory _ pointer size align bytes id full is =
+    if_done {P = HasBytes id (stored_by pointer size bytes)} (
+      after_check (require (eqb (pointer.address % align) 0)) λ _.
+        either_done (eqb size 0) _ (λ empty. absurd (false≢true (sym full ∙ empty)))
+          λ _. after_access memory pointer size _ λ own old also found.
+            after_check (require old.writable) λ _.
+              let same : id ≡ own = cc only (is, also) in
+              let part = range pointer.address size in
+              let new = record old { contents = overwrite part bytes old.contents } in
+              record {
+                out =
+                    (new, rw same (set_same memory own old new found), λ _ inside. rw inside refl);
+              })

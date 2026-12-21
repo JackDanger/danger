@@ -1,0 +1,497 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The test that a body has the structure that lowering needs.
+
+mod bounds;
+mod layouts;
+mod places;
+mod plans;
+mod shapes;
+
+ghost {
+  from Rattle.body.specs.Internal.Structuring use
+    HasDrops, NamesBuiltIn, NodePasses, Passes, PlacePasses, lang_of, mark_of, marks_of
+};
+ghost {
+  from Rattle.body.specs.Ranges use
+    CalleeIn, CanStart, HasPlace, HasType, OperandIn, RvalueIn, StatementIn
+};
+ghost { from Rattle.body.specs.Reading use read };
+ghost {
+  from Rattle.body.specs.Structure use
+    IsCallee, IsErased, IsOperand, IsReadable, IsRvalue, IsStatement, IsStored, IsStructured,
+    IsWritable, ShowsLang, is_indexed, is_number, is_of_place
+};
+ghost { from Rattle.body.specs.Typing use IsScoped, OfPlace, head_of };
+ghost { from Rattle.body.types use function-Home as Home };
+ghost { from Rattle.types.specs.Internal.Viewing use seen };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use super::{scopes, typing};
+use crate::function::Node;
+use crate::{Callee, Declaration, Home, Operand, Place, Point, Ranged, Rvalue, Statement};
+use base::ItemId;
+use layouts::is_laid_out;
+use places::{Mark, is_in_memory, is_whole, mark_places};
+pub use plans::is_planned;
+use types::{Head, In, LangItem, Table, Ty, View, fits_families};
+
+/// `may_await` is for the function of a coroutine.
+pub fn is_structured(view: View<'_>, of: Ranged<'_>, may_await: bool) -> bool
+    ensures {
+        IsTrue result
+        ↔ IsStructured (seen view) (lang_of view) (read of) may_await
+    }
+{
+    passes(view, of, may_await, false)
+}
+
+/// If `types` is true, it also tests the types of the places and statements, as it comes to them,
+/// and the exits and scopes.
+pub(super) fn passes(view: View<'_>, of: Ranged<'_>, may_await: bool, types: bool) -> bool
+    ensures {
+        IsTrue result
+        ↔ Passes (seen view) (lang_of view) (read of) types may_await
+    }
+{
+    let Some(marks) = mark_places(view, of, types) else {
+        return false;
+    };
+    let test = Test {
+        view,
+        of,
+        marks: marks.as_slice(),
+    };
+    test.passes(may_await, types)
+}
+
+/// A body, with the items that it sees and a mark for each place.
+#[derive(Clone, Copy)]
+struct Test<'a> {
+    view: View<'a>,
+    of: Ranged<'a>,
+    marks: &'a [Mark],
+    ghost are_marks: { marks.now ≡ marks_of view of },
+}
+
+impl<'a> Test<'a> {
+    fn passes(self, may_await: bool, types: bool) -> bool
+        requires {
+            All
+              (PlacePasses (seen self.view) (lang_of self.view) (read self.of) types)
+              (read self.of).tables.places.entries
+        }
+        ensures {
+            IsTrue result
+            ↔ Passes
+                (seen self.view)
+                (lang_of self.view)
+                (read self.of)
+                types may_await
+        }
+    {
+        let tables = self.of.function.tables();
+        if !self.scope().is_settled(self.view.lang(LangItem::Drop)) || !self.has_drop_impls() {
+            return false;
+        }
+        if !fits_families(self.scope(), false) || !self.is_erased(self.of.result()) {
+            return false;
+        }
+        if !self.are_operands(&tables.operands) || !self.are_callees(&tables.callees) {
+            return false;
+        }
+        if !self.are_flags(self.of.flagged()) || !have_homes(&tables.declarations, may_await) {
+            return false;
+        }
+        self.statements_pass(may_await, types)
+    }
+
+    #[inline]
+    fn scope(self) -> In<'a>
+        ensures view { result.view ≡ self.view }
+        ensures table { result.table.now ≡ (read self.of).table }
+        ensures generics { result.generics.now ≡ (read self.of).generics }
+    {
+        In::new(self.view, self.of.table(), self.of.generics())
+    }
+
+    // Types
+
+    #[inline]
+    fn is_erased(self, ty: Ty) -> bool
+        requires { HasType (read self.of) ty }
+        ensures {
+            IsTrue result
+            ↔ IsErased (seen self.view) (lang_of self.view) (read self.of) ty
+        }
+    {
+        self.scope().has_term(ty)
+    }
+
+    fn shows_lang(self, item: LangItem, methods: usize, witness: Ty) -> bool
+        requires { HasType (read self.of) witness }
+        ensures {
+            IsTrue result
+            ↔ ShowsLang
+                (seen self.view)
+                (lang_of self.view)
+                (read self.of)
+                item methods witness
+        }
+    {
+        self.is_erased(witness)
+            && match self.view.lang(item) {
+                Some(id) => {
+                    self.scope().shows(witness) == Some(id) && self.view.has_methods(methods, id)
+                }
+                None => true,
+            }
+    }
+
+    fn has_drop_impls(self) -> bool
+        ensures {
+            IsTrue result
+            ↔ HasDrops (seen self.view) (lang_of self.view) (read self.of)
+        }
+    {
+        match self.view.lang(LangItem::Drop) {
+            Some(drop) => !names_built_in(self.of.table(), drop) || self.view.has_drop_impls(drop),
+            None => true,
+        }
+    }
+
+    // Places
+
+    #[inline]
+    fn mark(self, place: Place) -> Mark
+        requires { HasPlace (read self.of) place }
+        ensures { result ≡ mark_of self.view self.of place }
+    {
+        self.marks[place.0 as usize]
+    }
+
+    #[inline]
+    fn is_readable(self, place: Place) -> bool
+        requires { HasPlace (read self.of) place }
+        ensures {
+            IsTrue result
+            ↔ IsReadable (seen self.view) (lang_of self.view) (read self.of) place
+        }
+    {
+        self.mark(place).is_readable
+    }
+
+    #[inline]
+    fn is_writable(self, place: Place) -> bool
+        requires { HasPlace (read self.of) place }
+        ensures {
+            IsTrue result
+            ↔ IsWritable (seen self.view) (lang_of self.view) (read self.of) place
+        }
+    {
+        let mark = self.mark(place);
+        mark.is_readable && (mark.has_address || is_whole(self.view, self.of, place))
+    }
+
+    #[inline]
+    fn is_stored(self, place: Place) -> bool
+        requires { HasPlace (read self.of) place }
+        ensures {
+            IsTrue result
+            ↔ IsStored (seen self.view) (lang_of self.view) (read self.of) place
+        }
+    {
+        let mark = self.mark(place);
+        mark.is_readable && mark.has_address
+    }
+
+    fn are_flags(self, flagged: &[Place]) -> bool
+        requires { All (HasPlace (read self.of)) flagged.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (λ place.
+                  is_indexed
+                    (seen self.view)
+                    (lang_of self.view)
+                    (read self.of)
+                    place
+                  ≡ false)
+                flagged.now
+        }
+    {
+        for it in flagged {
+            if self.mark(*it).is_indexed {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Statements
+
+    #[inline]
+    fn is_operand(self, operand: Operand) -> bool
+        requires { OperandIn (read self.of) operand }
+        ensures {
+            IsTrue result
+            ↔ IsOperand
+                (seen self.view)
+                (lang_of self.view)
+                (read self.of)
+                operand
+        }
+    {
+        match operand {
+            Operand::Constant(ty, _) => matches!(
+                    self.of.table().head_at(ty),
+                    Head::Scalar(_) | Head::Reference(_) | Head::Pointer { .. }
+                )
+                || self.is_of_place(ty),
+            _ => true,
+        }
+    }
+
+    #[cold]
+    fn is_of_place(self, ty: Ty) -> bool
+        ensures {
+            result ≡ is_of_place
+              (seen self.view)
+              (lang_of self.view)
+              (read self.of)
+              ty
+        }
+    {
+        for it in self.of.function.places().entries.as_slice() {
+            if it.ty.index() == ty.index() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn are_operands(self, operands: &[Operand]) -> bool
+        requires { All (OperandIn (read self.of)) operands.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (IsOperand (seen self.view) (lang_of self.view) (read self.of))
+                operands.now
+        }
+    {
+        for it in operands {
+            if !self.is_operand(*it) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn is_callee(self, callee: Callee) -> bool
+        requires { CalleeIn (read self.of) callee }
+        ensures {
+            IsTrue result
+            ↔ IsCallee (seen self.view) (lang_of self.view) (read self.of) callee
+        }
+    {
+        match callee {
+            Callee::Method { witness, .. } => self.is_erased(witness),
+            _ => true,
+        }
+    }
+
+    fn are_callees(self, callees: &[Callee]) -> bool
+        requires { All (CalleeIn (read self.of)) callees.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (IsCallee (seen self.view) (lang_of self.view) (read self.of))
+                callees.now
+        }
+    {
+        for it in callees {
+            if !self.is_callee(*it) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn is_rvalue(self, value: Rvalue) -> bool
+        requires { RvalueIn (read self.of) value }
+        ensures {
+            IsTrue result
+            ↔ IsRvalue (seen self.view) (lang_of self.view) (read self.of) value
+        }
+    {
+        match value {
+            Rvalue::Operand(a) | Rvalue::Unary(_, a) | Rvalue::Cast(a) | Rvalue::Repeat(a, _) => {
+                self.is_operand(a)
+            }
+            Rvalue::Binary(_, a, b) => self.is_operand(a) && self.is_operand(b),
+            Rvalue::Read(place) | Rvalue::Take(place) => self.is_readable(place),
+            Rvalue::Borrow(_, place) | Rvalue::Address(place) => self.is_stored(place),
+            Rvalue::VariantOf(place) | Rvalue::Reborrow(place) => self.is_writable(place),
+            Rvalue::ConstValue(ty) | Rvalue::ToTable(ty, _) => self.is_erased(ty),
+            Rvalue::ToSlice(a, count) => self.is_operand(a) && self.is_erased(count),
+            _ => true,
+        }
+    }
+
+    fn can_switch_on(self, place: Place) -> bool
+        requires { HasPlace (read self.of) place }
+        ensures {
+            IsTrue result
+            ↔ OfPlace (seen self.view) (read self.of) place λ ty.
+              is_number (head_of (seen self.view) (read self.of) ty) ≡ false
+              → IsWritable
+                  (seen self.view)
+                  (lang_of self.view)
+                  (read self.of)
+                  place
+        }
+    {
+        let head = self.of.table().head_at(self.of.places().ty(place));
+        matches!(head, Head::Scalar(_)) || self.is_writable(place)
+    }
+
+    #[inline(always)]
+    fn is_statement(self, may_await: bool, statement: &Statement) -> bool
+        requires { StatementIn (read self.of) statement.now }
+        ensures {
+            IsTrue result
+            ↔ IsStatement
+                (seen self.view)
+                (lang_of self.view)
+                (read self.of)
+                may_await statement.now
+        }
+    {
+        match *statement {
+            Statement::Assign(_, value) => self.is_rvalue(value),
+            Statement::Write(place, value) => self.is_writable(place) && self.is_operand(value),
+            Statement::Replace(place, value, witness) => {
+                self.is_stored(place)
+                    && self.is_operand(value)
+                    && self.shows_lang(LangItem::Drop, 1, witness)
+            }
+            Statement::Drop(place, witness) => {
+                self.is_stored(place) && self.shows_lang(LangItem::Drop, 1, witness)
+            }
+            Statement::Branch(value, _, _) | Statement::Return(value) => self.is_operand(value),
+            Statement::Switch(place, _, _) => self.can_switch_on(place),
+            Statement::Await(it, _) => {
+                may_await
+                    && is_in_memory(self.view, self.of, it.future)
+                    && self.shows_lang(LangItem::Future, 2, it.witness)
+            }
+            _ => true,
+        }
+    }
+
+    #[inline(always)]
+    fn node_passes(self, may_await: bool, types: bool, node: &Node) -> bool
+        requires { StatementIn (read self.of) node.now.statement }
+        ensures {
+            IsTrue result
+            ↔ NodePasses
+                (seen self.view)
+                (lang_of self.view)
+                (read self.of)
+                types may_await node.now
+        }
+    {
+        if types && !typing::is_typed(self.view, self.of, &node.statement) {
+            return false;
+        }
+        self.is_statement(may_await, &node.statement)
+            && is_laid_out(self.view, self.of, &node.statement)
+    }
+
+    fn statements_pass(self, may_await: bool, types: bool) -> bool
+        ensures {
+            let it = read self.of in
+            IsTrue result
+            ↔ All
+                (NodePasses (seen self.view) (lang_of self.view) it types may_await)
+                it.tables.nodes
+              × (IsTrue types → CanStart it × IsScoped (seen self.view) it)
+        }
+    {
+        if !types {
+            return self.nodes_pass(may_await, types);
+        }
+        let lowering = Lowering {
+            test: self,
+            may_await,
+        };
+        scopes::is_nested(self.of, Some(lowering))
+    }
+
+    fn nodes_pass(self, may_await: bool, types: bool) -> bool
+        ensures {
+            IsTrue result
+            ↔ All
+                (NodePasses
+                  (seen self.view)
+                  (lang_of self.view)
+                  (read self.of)
+                  types may_await)
+                (read self.of).tables.nodes
+        }
+    {
+        for index in 0..self.of.on_cancel().end().index() {
+            if !self.node_passes(may_await, types, self.of.node(Point::from_index(index))) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// What the walk of a body's scopes tests of each statement, if the body is to be lowered.
+#[derive(Clone, Copy)]
+pub(super) struct Lowering<'a> {
+    test: Test<'a>,
+    may_await: bool,
+}
+
+impl Lowering<'_> {
+    ghost { from Rattle.body.specs.Internal.Covering use CanLower };
+
+    #[inline(always)]
+    pub(super) fn fits(self, node: &Node) -> bool
+        requires { StatementIn (read self.test.of) node.now.statement }
+        ensures { IsTrue result ↔ CanLower self node.now }
+    {
+        self.test.node_passes(self.may_await, true, node)
+    }
+}
+
+fn names_built_in(table: &Table, trait_id: ItemId) -> bool
+    ensures { IsTrue result ↔ NamesBuiltIn table.now trait_id }
+{
+    for index in 0..table.len() {
+        if matches!(table.head_at(Ty::from_index(index)), Head::BuiltIn(id) if id == trait_id) {
+            return true;
+        }
+    }
+    false
+}
+
+fn have_homes(declarations: &[Declaration], may_await: bool) -> bool
+    ensures {
+        IsTrue result ↔ All (λ its. its.home ≡ Home.InFrame → IsTrue may_await) declarations.now
+    }
+{
+    for it in declarations {
+        if matches!(it.home, Home::InFrame) && !may_await {
+            return false;
+        }
+    }
+    true
+}

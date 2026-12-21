@@ -1,0 +1,386 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A load, a store or a copy, in memory or in a hidden object.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Equations use address_result, load_step, store_step
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Meaning use
+    State, address, changed, computed, extended, fits_vector, giving, has_class, having_loaded,
+    is_float_value, mark_of, only, onward, value, word
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use address_of
+from Rattle.flat_ir.specs.Words use
+    Word, digit, is_marked, low_part, number_in, plain, pointing, settled, target_of, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Accesses use
+    StandsFor, digit-load_le, loaded_stands, may_read, settled_stands
+from Rattle.flat_rules.specs.Lemmas.Pointing use marked_everywhere, target_of-pointing
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use
+    falling, here_after, in_state, is_at, moves_by_steps, symbol
+from Rattle.flat_rules.specs.Lemmas.Reading.Operations use changes_values, is_given, still_quiet
+from Rattle.flat_rules.specs.Lemmas.Shadow use hidden_is_high, hidden_offset_is
+use Rattle.flat_rules.specs.Lemmas.Stepping
+from Rattle.flat_rules.specs.Lemmas.Stepping use gives, only_passes, passes
+from Rattle.flat_rules.specs.Lemmas.Steps use arrived, at_copy, at_load, at_store
+from Rattle.flat_rules.specs.Lemmas.Words use number_in-pointing
+from Rattle.flat_rules.specs.Reading.Data use IsUnder, MayPut, Points, Regs
+from Rattle.flat_rules.specs.Reading.Known use IsHere, Run, base, this
+from Rattle.flat_rules.specs.Reading.Moving use Changes, Made, Moves, behind, nothing
+from Rattle.flat_rules.specs.Running use ground
+from Rattle.flat_stages.specs.Building use falls_through
+from Rattle.o3_interface.specs.Lowered use MirState, held_at
+use Rattle.o3_tracking.specs.Activation as Shared
+from Rattle.o3_tracking.specs.Activation use setting
+from Rattle.o3_tracking.specs.Builtins.Memory use MayWrite
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from RattleFunction.Agreement use is_outside_mir
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
+from RattleLemmas.Memory use can_write, load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes_inside, store_bytes_outside
+from native.Bool use eqb, leb, ltb, of_all_below
+from native.List use get_elem?
+from std.Bool use cond, false, not, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub pointer_is_marked :
+    (it : Word) (object : ℕ) → target_of it ≡ some object → is_marked 8 it ≡ true
+pointer_is_marked it object found =
+    by_test (is_marked 8 it) (λ marked. marked)
+      λ is_plain.
+        let each = of_all_below 8 (λ i. not (is_some (it i).mark)) (grind_qf only is_plain) in
+        absurd (cc only (rw (marked_everywhere it object 0 found omega) at (each 0 omega)))
+
+mod _ (bytes : Bytes) (size start n : ℕ) where
+  stored_byte : (i : ℕ) → i < size → store_bytes bytes size start n (start + i) ≡ digit n i
+  stored_byte i inside = store_bytes_inside bytes size start n i inside
+
+  stored_elsewhere : (other : ℕ)
+      → (store_bytes bytes size start n other ≡ bytes other)
+        ⊎ (in_range (range start size) other ≡ true)
+  stored_elsewhere other =
+      by_test (in_range (range start size) other) (λ inside. inr inside)
+        λ outside. inl (store_bytes_outside bytes size start n other (grind_qf only outside))
+
+  stored_are_bytes : AreBytes bytes → AreBytes (store_bytes bytes size start n)
+  stored_are_bytes are_bytes other = elim (stored_elsewhere other) [
+    | inl same ↦ omega only (same, are_bytes other)
+    | inr inside ↦
+        let place : (other - start < size) × (start + (other - start) ≡ other) =
+          grind_qf only inside in
+        omega only (rw place.1 at (stored_byte (other - start) place.0))
+  ]
+
+mod _ (it : Run) where
+  -- The operation's address, and at least this mark.
+  abbrev pub IsAimed : Op → (mark : Option ℕ) (start : ℕ) → State → Type 0
+  IsAimed op mark start now =
+      (address it.program it.placement now op ≡ some start)
+      × ((object : ℕ) → mark ≡ some object → mark_of it.program it.placement now op.a ≡ some object)
+
+  pub aimed_by :
+      (op : Op) (mark : Option ℕ) (start : ℕ) (now : MirState) (regs : Regs) (bytes : Bytes)
+      → op.kind ≡ Kind.Address
+      → Points
+          (this it)
+          it.program it.placement now regs bytes
+          (computed it.program it.placement regs.state (symbol it) op)
+          mark start
+      → IsAimed op mark start regs.state
+  aimed_by op _ start _ regs _ kind (own, found, reads, marks) =
+      let s = regs.state in
+      let (at, has, is_own) =
+        bind_found (address it.program it.placement s op) _
+          (sym (address_result it.program it.placement s (symbol it) op kind) ∙ found) in
+      let same = some-injective (pointing (mark_of it.program it.placement s op.a) at) own is_own in
+      let small : at < 2 ^ 64 = grind_qf only has in
+      let equal : at ≡ start = omega only (small,
+        some-injective (at % 256 ^ 8) start (
+          sym (number_in-pointing 8 at (mark_of it.program it.placement s op.a))
+          ∙ ap (number_in 8) same
+          ∙ reads)) in
+      (has ∙ ap some equal,
+        λ object marked.
+          sym (target_of-pointing (mark_of it.program it.placement s op.a) at)
+          ∙ ap target_of same
+          ∙ marks object marked)
+
+  abbrev pub loaded_as : Op → State → (raw : Word) → Word
+  loaded_as op now raw =
+      cond (eqb op.class 16) (low_part op.width raw unknown)
+        (extended it.program it.placement now op (not (eqb op.c 0)) raw)
+
+  may_write : (now : MirState) (start size : ℕ)
+      → ((i : ℕ)
+          → i < size
+          → (can_write (held_at it.call.frame now (start + i)) ≡ true)
+            × (start + i + 4096 < 2 ^ 47)
+            × (is_outside_mir (setting it.call) (start + i) ≡ false))
+      → MayWrite
+          (ground it.call.frame it.program it.placement (held_at it.call.frame now))
+          start size
+  may_write _ _ _ each i inside = (grind_qf only (each i inside), (each i inside).1)
+
+  passed : {position : ℕ} {s : State} (op : Op)
+      → get_elem? it.program.ops position ≡ some op
+      → IsHere it position s
+      → (only_passes op.kind ≡ true) × (falls_through op ≡ true)
+      → IsHere it (suc position) (onward it.program it.placement s)
+  passed {s} op found here passing =
+      let same = op_found it.program s.position op (is_at it here op found).has_op in
+      here_after it here (onward it.program it.placement s)
+        (passes (rw same passing) refl (record { base = refl; values = refl; variables = refl }))
+        (refl, rw same passing.1) refl (still_quiet it _ here (refl, refl, refl))
+
+  -- Only these bytes of memory differ.
+  changes_memory : (made : Made) (regs : Regs) (bytes : Bytes) (mark : Option ℕ) (start size n : ℕ)
+      → regs.state.base ≡ base it
+      → Changes it made
+          (behind it mark start size)
+          regs bytes
+          (in_state it regs (onward it.program it.placement regs.state))
+          (store_bytes bytes size start n)
+  changes_memory _ _ bytes _ start size n has_base = record {
+    values = λ _ _. refl;
+    variables = λ _ _. inl refl;
+    hidden = λ _ _. inl refl;
+    same = (refl, refl);
+    has_base = has_base;
+    memory = λ other _. elim (stored_elsewhere bytes size start n other) [
+      | inl same ↦ inl same
+      | inr inside ↦ inr (inl inside)
+    ];
+    are_bytes = stored_are_bytes bytes size start n;
+  }
+
+  mod _ {made : Made} {known : Known} {now : MirState} (op : Op)
+      (found : get_elem? it.program.ops made.position ≡ some op) where
+    pub moves_load : (start : ℕ) (image : Mir.Bytes)
+        → op.kind ≡ Kind.Load
+        → cond (eqb op.class 16) (fits_vector op.width) (is_width op.width) ≡ true
+        → ((s : State) (raw : Word)
+            → has_class it.program it.placement s op (loaded_as op s raw) ≡ true)
+        → Moves it made
+            (some (suc made.position))
+            known now nothing
+            (λ regs bytes.
+              (mark : Option ℕ) × IsAimed op mark start regs.state
+              × IsUnder (this it) it.program it.placement now regs bytes mark start op.width image)
+            λ old bytes new after.
+              (after ≡ bytes)
+              × (raw : Word) × StandsFor (this it) old.hiding now op.width image raw
+              × (value it.program it.placement new.state made.position
+                  ≡ some (loaded_as op old.state raw))
+    moves_load start image kind fits class =
+        moves_by_steps it λ regs bytes here (are_bytes, (_, (aimed, marks), under)).
+          let s = regs.state in
+          let at = is_at it here op found in
+          let same = op_found it.program s.position op at.has_op in
+          let later = λ (raw : Word).
+            giving it.program it.placement s (onward it.program it.placement s)
+              (loaded_as op s raw) in
+          let loads : (raw : Word)
+              → having_loaded it.program it.placement s op raw ≡ some (later raw) =
+            λ raw. ap (λ test. only_if test (later raw)) (class s raw) in
+          let quiet = λ (raw : Word). still_quiet it (later raw) here (refl, refl, refl) in
+          let changes = λ (raw : Word).
+            changes_values it made regs (later raw) bytes (loaded_as op s raw) here
+              (refl, refl, refl, refl) in
+          let has = λ (raw : Word).
+            is_given it op found s (later raw) (loaded_as op s raw) here.position (rw kind) refl in
+          elim under [
+            | inl (may, shared) ↦
+                let raw = plain (load_bytes bytes op.width start) in
+                at_load it.is_running op at start (later raw) kind fits aimed
+                  (may_read (this it) it.program it.placement now start op.width may) (loads raw)
+                  (arrived it.is_running (in_state it regs (later raw), (_, refl, refl,
+                      here_after it here (later raw)
+                        (gives refl (record {
+                          word = loaded_as op s raw;
+                          is_inside = index_in_bounds it.program.ops s.position op at.has_op;
+                          gives_value = rw (same, kind);
+                          base = refl;
+                          values = refl;
+                          variables = refl;
+                          is_computed = λ never. absurd (grind_qf only (rw (same, kind) at never));
+                          has_class = rw same (class s raw);
+                        }))
+                        (refl, rw (same, kind)) refl (quiet raw)),
+                    changes raw, (refl, raw,
+                    loaded_stands (this it) regs.hiding now op.width start image bytes are_bytes
+                      shared.spells,
+                    has raw)))
+            | inr (object, marked, hidden) ↦
+                let reaches = hidden.reaches in
+                let offset = start - address_of it.placement s.base object in
+                let raw : Word = λ index. s.hidden object (offset + index) in
+                let is_high : leb (2 ^ 63) start ≡ true =
+                  grind_qf only (hidden_is_high it.placement s.base object reaches.is_hidden,
+                    reaches.is_inside) in
+                falling it here op (later raw) found
+                  (load_step it.program it.placement s (symbol it) op kind
+                    ∙ rw (fits, aimed, is_high,
+                        hidden_offset_is it.program it.placement s op.a start op.width object
+                          reaches.room (marks object marked) reaches.exists reaches.is_hidden
+                          reaches.is_inside,
+                        loads raw))
+                  (refl, rw kind, refl) (quiet raw)
+                  λ there. (in_state it regs (later raw), (_, refl, refl, there), changes raw,
+                    (refl, raw, hidden.spells, has raw))
+          ]
+
+    pub moves_store : (mark : Option ℕ) (start : ℕ) (image : Mir.Bytes)
+        → op.kind ≡ Kind.Store
+        → cond
+            (is_float_value it.program it.placement op.c)
+            (fits_vector op.width)
+            (is_width op.width)
+          ≡ true
+        → Moves it made
+            (some (suc made.position))
+            known now
+            (behind it mark start op.width)
+            (λ regs bytes.
+              IsAimed op mark start regs.state
+              × MayPut (this it) it.program it.placement now regs bytes mark start op.width
+              × (own : Word) × (value it.program it.placement regs.state op.c ≡ some own)
+              × StandsFor (this it) regs.hiding now op.width image own)
+            λ _ _ new after.
+              IsUnder (this it) it.program it.placement now new after mark start op.width image
+    moves_store mark start image kind fits =
+        moves_by_steps it λ regs bytes here (_, ((aimed, marks), may, own, has, stands)).
+          let s = regs.state in
+          elim may [
+            | inl (is_low, each) ↦
+                at_store it.is_running op (is_at it here op found) here.is_quiet.has_nothing.1 start
+                  own kind fits aimed has (may_write now start op.width each)
+                  λ is_plain fill.
+                    let n = settled op.width own fill in
+                    arrived it.is_running (in_state it regs (onward it.program it.placement s),
+                      (_, refl, refl, passed op found here (rw kind (refl, refl))),
+                      changes_memory made regs bytes mark start op.width n here.base,
+                      inl (λ i inside. (grind_qf only (each i inside).0, (each i inside).1),
+                        record {
+                          is_real = is_low;
+                          spells = λ i inside. rw (stored_byte bytes op.width start n i inside) (
+                              settled_stands (this it) regs.hiding now op.width image own fill i
+                                stands is_plain inside);
+                        }))
+            | inr (object, marked, reaches) ↦
+                let first = address_of it.placement s.base object in
+                let offset = start - first in
+                let contents : Word = λ other.
+                  cond (leb offset other && ltb other (offset + op.width)) (own (other - offset))
+                    (s.hidden object other) in
+                let later = record (onward it.program it.placement s) {
+                  hidden = changed s.hidden object contents;
+                } in
+                let is_high : leb (2 ^ 63) start ≡ true =
+                  grind_qf only (hidden_is_high it.placement s.base object reaches.is_hidden,
+                    reaches.is_inside) in
+                let is_own : eqb object object ≡ true = grind_qf only in
+                falling it here op later found
+                  (store_step it.program it.placement s (symbol it) op kind
+                    ∙ rw (fits, aimed, has, is_high,
+                        hidden_offset_is it.program it.placement s op.a start op.width object
+                          reaches.room (marks object marked) reaches.exists reaches.is_hidden
+                          reaches.is_inside))
+                  (refl, rw kind, refl) (still_quiet it later here (refl, refl, refl))
+                  λ there. (in_state it regs later, (_, refl, refl, there),
+                    record {
+                      values = λ _ _. refl;
+                      variables = λ _ _. inl refl;
+                      hidden = λ other at.
+                          by_test (eqb other object)
+                            (λ is_it.
+                              let same : other ≡ object = grind_qf only is_it in
+                              by_test (leb offset at && ltb at (offset + op.width))
+                                (λ inside. inr (
+                                  inl (rw same marked,
+                                    rw (same, ← here.base)
+                                      (grind_qf only (inside, reaches.is_inside)))))
+                                λ outside. inl (rw (is_it, outside, same)))
+                            λ differs. inl (rw differs);
+                      same = (refl, refl);
+                      has_base = here.base;
+                      memory = λ _ _. inl refl;
+                      are_bytes = λ are. are;
+                    },
+                    inr (object, marked,
+                      record {
+                        reaches = reaches;
+                        spells = λ i inside.
+                            let is_in : leb offset (offset + i)
+                                  && ltb (offset + i) (offset + op.width)
+                                ≡ true =
+                              grind_qf only inside in
+                            let back : offset + i - offset ≡ i = omega only in
+                            rw (is_own, is_in, back) (stands i inside);
+                      }))
+          ]
+
+    -- A run that copies through a marked pointer is dropped.
+    pub moves_copy : (mark : Option ℕ) (target source : ℕ) (image : Mir.Bytes)
+        → (op.kind ≡ Kind.Copy) × (16 ≤ op.d)
+        → (target ≡ source) ⊎ (target + op.d ≤ source) ⊎ (source + op.d ≤ target)
+        → Moves it made
+            (some (suc made.position))
+            known now
+            (behind it mark target op.d)
+            (λ regs bytes.
+              Points
+                (this it)
+                it.program it.placement now regs bytes
+                (word it.program it.placement regs.state op.a)
+                mark target
+              × MayPut (this it) it.program it.placement now regs bytes mark target op.d
+              × (from : Option ℕ) × Points
+                  (this it)
+                  it.program it.placement now regs bytes
+                  (word it.program it.placement regs.state op.b)
+                  from source
+              × IsUnder (this it) it.program it.placement now regs bytes from source op.d image)
+            λ _ _ new after.
+              IsUnder (this it) it.program it.placement now new after mark target op.d image
+    moves_copy mark target source _ (kind, is_long) apart =
+        moves_by_steps it λ regs bytes here (are_bytes, (to, may, _, from, under)).
+          let (first, has_first, is_target, marks) = to in
+          let (second, has_second, is_source, others) = from in
+          let n = load_bytes bytes op.d source in
+          at_copy it.is_running op (is_at it here op found) here.is_quiet.has_nothing.1 first second
+            target source kind (has_first, is_target) (has_second, is_source)
+            λ are_plain. elim may [
+              | inr (object, marked, _) ↦
+                  absurd (
+                    grind_qf only (are_plain, pointer_is_marked first object (marks object marked)))
+              | inl (is_low, each) ↦ elim under [
+                | inr (object, marked, _) ↦ absurd (
+                    grind_qf only
+                      (are_plain, pointer_is_marked second object (others object marked)))
+                | inl (readable, shared) ↦
+                    (grind_qf only (is_long, apart, is_low (omega only is_long),
+                        shared.is_real (omega only is_long)),
+                      may_read (this it) it.program it.placement now source op.d readable,
+                      may_write now target op.d each,
+                      arrived it.is_running
+                        (in_state it regs (onward it.program it.placement regs.state),
+                          (_, refl, refl, passed op found here (rw kind (refl, refl))),
+                          changes_memory made regs bytes mark target op.d n here.base,
+                          inl (λ i inside. (grind_qf only (each i inside).0, (each i inside).1),
+                            record {
+                              is_real = is_low;
+                              spells = λ i inside.
+                                  rw (stored_byte bytes op.d target n i inside,
+                                      digit-load_le op.d source i bytes are_bytes inside)
+                                    (shared.spells i inside);
+                            })))
+              ]
+            ]

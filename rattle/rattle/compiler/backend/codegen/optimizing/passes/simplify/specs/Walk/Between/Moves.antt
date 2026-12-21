@@ -1,0 +1,359 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the steps do to the tables, and how a block ends.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Class, Label
+from Rattle.mid.specs.Edges use edge_at, edge_count, no_case
+from Rattle.mid.specs.Graph use End, Line, end_of, line_of, return, stuck
+from Rattle.mid.specs.Grown use block_row, with_blocks
+from Rattle.mid.specs.Shape use InstRuns, TermRuns, end_regs
+from Rattle.mid.types use Func, Inst, Operand, Term
+from Rattle.mid_flow.specs.Flow use len_at
+from Rattle.simplify.specs.Checks.Forming use Listed, count_to
+from Rattle.simplify.specs.Walk.Between.Block use
+    Ended, NthOf, Point, Setting, Steadied, block_at, claimed_in, entered_at, facts_of, input_at,
+    open_lines, opens_at, parent_in, said_of, source_end, source_of
+from Rattle.simplify.specs.Walk.Between.Inside use
+    CountedTo, EndedAt, Ledger, Opened, Tied, live_above, live_in
+from Rattle.simplify.specs.Walk.Table use row
+from Rattle.simplify.specs.Walk.Told use
+    Remembers, TermRead, TermWords, ToldAt, out_of, roles_of, table_of, tables_of, values_of, widen,
+    written_by
+from Rattle.simplify.specs.Walk.Values use home_at, known_at, log_at, name_at, writer_at
+from Rattle.simplify.types use
+    ssa-roles-Role as Role, values-known-Known as Known, walk-memory-Version as Version,
+    walk-state-Walk as Walker, walk-tables-edges-Entered as Entered,
+    walk-tables-phis-Inputs as Inputs, walk-tables-values-Values as Values
+from Rattle.simplify_theory.specs.Blocks use Leaves
+from Rattle.simplify_theory.specs.Uses use All
+from Rattle.walk_theory.specs.Defined use block_lines, sames, source_names
+from Rattle.walk_theory.specs.Facts use Fact, Stable, never, same
+from Rattle.walk_theory.specs.Formed use skeleton
+from Rattle.walk_theory.specs.Leaves use Arrives, Passes, SameWay
+from Rattle.walk_theory.specs.Running use Due, Log
+from Rattle.walk_theory.specs.Walked use Leads, NameFree, ◌∈◌
+from RattleLemmas.Tests use Passes as T
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- only the values changed
+pub record ValuesMoved (w w' : Walker) : Type 0 where
+  pub source : w'.f.now ≡ w.f.now
+  pub analyses : w'.analyses.now ≡ w.analyses.now
+  pub block : w'.block ≡ w.block
+  pub out : out_of w' ≡ out_of w
+  pub roles : roles_of w' ≡ roles_of w
+  pub table : table_of w' ≡ table_of w
+  pub phis : (tables_of w').phis ≡ (tables_of w).phis
+  pub edges : (tables_of w').edges ≡ (tables_of w).edges
+  pub version : w'.version ≡ w.version
+  pub versions : w'.versions ≡ w.versions
+  pub threading : (tables_of w').threading ≡ (tables_of w).threading
+
+-- what edges::enter does before it looks at the edges
+pub record Flagged (w w' : Walker) : Type 0 where
+  pub source : w'.f.now ≡ w.f.now
+  pub analyses : w'.analyses.now ≡ w.analyses.now
+  pub block : w'.block ≡ w.block
+  pub out : out_of w' ≡ out_of w
+  pub roles : roles_of w' ≡ roles_of w
+  pub values : values_of w' ≡ values_of w
+  pub table : table_of w' ≡ table_of w
+  pub phis : (tables_of w').phis ≡ (tables_of w).phis
+  pub entered : (tables_of w').edges.entered ≡ (tables_of w).edges.entered
+  pub walked : (x : ℕ)
+      → get_or (tables_of w).edges.walked x false ≡ true
+      → get_or (tables_of w').edges.walked x false ≡ true
+  pub walked_here : get_or (tables_of w').edges.walked w.block.id false ≡ true
+  pub open_is :
+      (tables_of w').edges.open
+      ≡ ltb (entered_at w w.block.id).passed (len_at w.analyses.now.graph w.block.id)
+  pub walked_others : (x : ℕ)
+      → ¬ (x ≡ w.block.id)
+      → get_or (tables_of w').edges.walked x false ≡ get_or (tables_of w).edges.walked x false
+
+-- memory has a new name, the number of the walk's versions
+abbrev pub Forgot : Walker → Walker → Type 0
+Forgot w w' = (w'.versions ≡ w.versions + 1) × (w'.version.nth ≡ w'.versions)
+
+-- the dues of the first k edges of a term
+unfoldable pub dues_of : Func → Term → List Fact → End → ℕ → List Due
+dues_of f t fs e zero = []
+dues_of f t fs e (suc k) = record { facts = fs; end = e; to = edge_at f t k } ∷ dues_of f t fs e k
+
+-- a row of edges::Tables after c kept edges more, from block b at memory v
+abbrev pub left_row : Entered → ℕ → Label → Version → Entered
+left_row e c b v = cond (eqb c 0) e (record {
+  passed = e.passed;
+  kept = e.kept + c;
+  from = cond (eqb e.kept 0) b e.from;
+  version = cond (eqb e.kept 0) v e.version;
+  mixed = e.mixed || not (eqb (cond (eqb e.kept 0) v e.version).nth v.nth);
+})
+
+-- what a step fixes, but the memory's name
+pub record Fixed₁ (w w' : Walker) : Type 0 where
+  pub source : w'.f ≡ w.f
+  pub analyses : w'.analyses ≡ w.analyses
+  pub stage : w'.stage ≡ w.stage
+  pub block : w'.block ≡ w.block
+  pub out_name : w'.out.new ≡ w.out.new
+  pub roles_name : w'.roles.new ≡ w.roles.new
+  pub t_name : w'.t.new ≡ w.t.new
+  pub phis : (tables_of w').phis ≡ (tables_of w).phis
+  pub edges : (tables_of w').edges ≡ (tables_of w).edges
+  pub threading : (tables_of w').threading ≡ (tables_of w).threading
+  pub depths : (values_of w').log_at_depth ≡ (values_of w).log_at_depth
+
+-- what one step leaves of the output: its rows stay, a call adds operands and results beside its
+-- row, and the runs of the old rows and ends lie in their tables
+pub record Grew (f f' : Func) : Type 0 where
+  pub ninsts : f.ninsts ≤ f'.ninsts
+  pub kept : (i : ℕ) → i < f.ninsts → get_or f'.insts i Inst.Nop ≡ get_or f.insts i Inst.Nop
+  pub classes : (r : ℕ) → r < f.nregs → get_or f'.classes r Class.Int ≡ get_or f.classes r Class.Int
+  pub blocks : f'.blocks ≡ f.blocks
+  pub nblocks : f'.nblocks ≡ f.nblocks
+  pub operands : (i : ℕ)
+      → i < f.noperands
+      → get_or f'.operands i (Operand.Imm 0) ≡ get_or f.operands i (Operand.Imm 0)
+  pub operand_rows : length f'.operands ≡ length f.operands
+  pub noperands : f.noperands ≤ f'.noperands
+  pub results : (i : ℕ)
+      → i < f.nresults
+      → get_or f'.results i (record { id = 0 }) ≡ get_or f.results i (record { id = 0 })
+  pub result_rows : length f'.results ≡ length f.results
+  pub nresults : f.nresults ≤ f'.nresults
+  pub cases : (i : ℕ) → i < f.ncases → get_or f'.cases i no_case ≡ get_or f.cases i no_case
+  pub case_rows : length f'.cases ≡ length f.cases
+  pub ncases : f.ncases ≤ f'.ncases
+  pub params : f'.params ≡ f.params
+  pub param_rows : rows f'.results f'.params ≡ rows f.results f.params
+  pub runs : (i : ℕ) → i < f.ninsts → InstRuns f (get_or f.insts i Inst.Nop)
+  pub ends : (b : ℕ) → b < f.nblocks → TermRuns f (block_row f b).term
+
+-- what a step of a line leaves of the tables
+pub record Moved (keep : ℕ → Type 0) (sc : ℕ → Bool) (w w' : Walker) (ys : List Line) : Type 0 where
+  pub fixed : Fixed₁ w w'
+  pub versions_up : w.versions ≤ w'.versions
+  pub version_up : w'.version.nth ≤ w'.versions
+  pub nlog : (values_of w).nlog ≤ (values_of w').nlog
+  pub log : (i : ℕ) → i < (values_of w).nlog → log_at (values_of w') i ≡ log_at (values_of w) i
+  pub entries : (table_of w).nentries ≤ (table_of w').nentries
+  pub kept : (i : ℕ) → i < (table_of w).nentries → row (table_of w') i ≡ row (table_of w) i
+  pub added : (i : ℕ)
+      → (table_of w).nentries ≤ i
+      → i < (table_of w').nentries
+      → (row (table_of w') i).block ≡ w.block
+  pub regs : (out_of w).nregs ≤ (out_of w').nregs
+  pub area : (out_of w').area ≡ (out_of w).area
+  pub names :
+      (r : ℕ) → keep r → r < (out_of w).nregs → name_at (values_of w') r ≡ name_at (values_of w) r
+  pub roles : (r : ℕ)
+      → r < (out_of w).nregs
+      → get_or (roles_of w').of r Role.Value ≡ get_or (roles_of w).of r Role.Value
+  pub grown : Grew (out_of w) (out_of w')
+  pub history : Remembers sc (values_of w) (values_of w')
+  pub stays : (x : ℕ)
+      → T (sc x)
+      → (writer_at (values_of w') x ≡ writer_at (values_of w) x)
+        × (home_at (values_of w') x ≡ home_at (values_of w) x)
+  pub clean : (x : ℕ)
+      → ¬ T (widen sc ys x)
+      → (known_at (values_of w') x ≡ known_at (values_of w) x)
+        × (writer_at (values_of w') x ≡ writer_at (values_of w) x)
+        × (home_at (values_of w') x ≡ home_at (values_of w) x)
+  pub homes : (x : ℕ) → T (written_by ys x) → home_at (values_of w') x ≡ w.block
+
+-- only the row of one block may change
+pub record OutStays (f f' : Func) (b : ℕ) : Type 0 where
+  pub same : f' ≡ with_blocks f f'.blocks f.nblocks
+  pub others : (x : ℕ) → ¬ (x ≡ b) → block_row f' x ≡ block_row f x
+
+-- what build::end and edges::leave do
+pub record Closes (w w' : Walker) (term : Term) : Type 0 where
+  pub source : w'.f.now ≡ w.f.now
+  pub analyses : w'.analyses.now ≡ w.analyses.now
+  pub block : w'.block ≡ w.block
+  pub version : w'.version ≡ w.version
+  pub versions : w'.versions ≡ w.versions
+  pub out : OutStays (out_of w) (out_of w') w.block.id
+  pub ended : (block_row (out_of w') w.block.id).term ≡ term
+  pub roles : roles_of w' ≡ roles_of w
+  pub values : values_of w' ≡ values_of w
+  pub table : table_of w' ≡ table_of w
+  pub phis : (tables_of w').phis ≡ (tables_of w).phis
+  pub walked : (tables_of w').edges.walked ≡ (tables_of w).edges.walked
+  pub rows : (l : ℕ)
+      → l < w.f.now.nblocks
+      → entered_at w' l
+        ≡ left_row (entered_at w l) (count_to (out_of w) term l (edge_count term)) w.block w.version
+
+-- the log's length, stored as the mark of a block at depth d
+abbrev pub marking : Values → ℕ → Values
+marking v d = record {
+  names = v.names;
+  known = v.known;
+  writer = v.writer;
+  home = v.home;
+  log = v.log;
+  nlog = v.nlog;
+  log_at_depth = set v.log_at_depth d v.nlog;
+  keeps_extensions = v.keeps_extensions;
+}
+
+abbrev pub passed_row : Entered → ℕ → Entered
+passed_row e c = record {
+  passed = e.passed + c;
+  kept = e.kept;
+  from = e.from;
+  version = e.version;
+  mixed = e.mixed;
+}
+
+-- what edges::pass and the store of the mark do
+pub record Passing (w w' : Walker) (d : ℕ) : Type 0 where
+  pub source : w'.f.now ≡ w.f.now
+  pub analyses : w'.analyses.now ≡ w.analyses.now
+  pub block : w'.block ≡ w.block
+  pub version : w'.version ≡ w.version
+  pub versions : w'.versions ≡ w.versions
+  pub out : out_of w' ≡ out_of w
+  pub roles : roles_of w' ≡ roles_of w
+  pub values : values_of w' ≡ marking (values_of w) d
+  pub table : table_of w' ≡ table_of w
+  pub phis : (tables_of w').phis ≡ (tables_of w).phis
+  pub walked : (tables_of w').edges.walked ≡ (tables_of w).edges.walked
+  pub rows : (l : ℕ)
+      → l < w.f.now.nblocks
+      → entered_at w' l
+        ≡ passed_row (entered_at w l) (
+            count_to w.f.now
+              (block_row w.f.now w.block.id).term
+              l
+              (edge_count (block_row w.f.now w.block.id).term))
+
+-- what an edge carried: the tables speak of gs, which hold at the start of block l
+pub record Carried (fs : List Fact) (sc : ℕ → Bool) (w w' : Walker) (gs : List Fact) (e : End)
+    (l : ℕ) : Type 0 where
+  pub moved : Moved (λ r. Unit {0}) sc w w' []
+  pub same_version : w'.version ≡ w.version
+  pub same_versions : w'.versions ≡ w.versions
+  pub stable : All Stable gs
+  pub told : ToldAt (gs ++ fs) sc w'
+  pub arrives : Arrives fs e l gs
+  pub sourceless : All (λ f. source_names f ≡ []) gs
+  pub real : All (λ f. ¬ (f ≡ never)) gs
+  pub named : All (λ f. (x : ℕ) → NameFree x f) gs
+
+-- ---- how a block ends
+pub data EndWay (fs : List Fact) : End → End → Type 0 where
+  returned : {vs vs' : List Operand} → Passes fs vs vs' → EndWay fs (return vs) (return vs')
+  stopped : {e' : End} → EndWay fs stuck e'
+  went : {e e' : End} → Leaves e → SameWay fs e e' → EndWay fs e e'
+
+abbrev pub all_facts : Point → List Fact
+all_facts g = g.local ++ g.up
+
+-- the block's end, and all that its phi moves owe each edge, before the log settles it
+pub record Ending (S : Setting) (i : ℕ) (w : Walker) (g : Point) (term : Term) : Type 0 where
+  pub opened : Opened S i (length (block_lines (source_of S) (block_at S i))) w g
+  pub way :
+      EndWay (facts_of g) (source_end S (block_at S i)) (end_of (out_of w) term) ⊎ (never ∈ g.local)
+  pub kept : (l : ℕ)
+      → Leads (skeleton (parent_in S)) (block_at S i) (end_of (out_of w) term) l
+      → Leads (skeleton (parent_in S)) (block_at S i) (source_end S (block_at S i)) l
+  pub reads : (r : ℕ) → r ∈ end_regs (end_of (out_of w) term) → T (g.sc r)
+  pub live : (k : ℕ) → k < edge_count term → ¬ (never ∈ g.log.entry (block_at S i))
+  pub leads : (k : ℕ)
+      → k < edge_count term
+      → Leads
+          (skeleton (parent_in S))
+          (block_at S i)
+          (end_of (out_of w) term)
+          (edge_at (out_of w) term k)
+
+pub record Closing (S : Setting) (i : ℕ) (w : Walker) (g : Point) (term : Term) : Type 0 where
+  pub ending : Ending S i w g term
+  pub reads : TermRead (out_of w) term
+  pub words : TermWords term
+  pub lines : g.out ≡ open_lines (out_of w) (block_at S i)
+  pub live : ¬ (never ∈ g.log.entry (block_at S i))
+  pub low : (block_row (out_of w) (block_at S i)).insts.first ≤ (out_of w).ninsts
+  pub ended : EndedAt S (block_at S i) (length (block_lines (source_of S) (block_at S i))) g
+
+pub record OwingInputs (S : Setting) (w : Walker) (g : Point) (b : ℕ) (e' : End) : Type 0 where
+  pub sames : (l : ℕ)
+      → Leads (skeleton (parent_in S)) b e' l
+      → All (λ r. same r (Operand.Reg record { id = r }) ∈ g.local) (opens_at S l)
+  pub said : (l r n : ℕ)
+      → Leads (skeleton (parent_in S)) b e' l
+      → NthOf S r n
+      → r ∈ opens_at S l
+      → Arrives (all_facts g) e' l (said_of r (input_at w n))
+  pub written : (l r n : ℕ)
+      → Leads (skeleton (parent_in S)) b e' l
+      → NthOf S r n
+      → r ∈ opens_at S l
+      → ¬ (input_at w n ≡ Inputs.None)
+  pub bound : (l r n : ℕ)
+      → Leads (skeleton (parent_in S)) b e' l
+      → NthOf S r n
+      → r ∈ opens_at S l
+      → Arrives (all_facts g) e' l (said_of r (claimed_in S n))
+
+pub record Owing (S : Setting) (w : Walker) (g : Point) (b : ℕ) (e' : End) : Type 0 where
+  pub sames : (l : ℕ)
+      → Leads (skeleton (parent_in S)) b e' l
+      → All (λ r. same r (Operand.Reg record { id = r }) ∈ g.local) (opens_at S l)
+  pub said : (l r n : ℕ)
+      → Leads (skeleton (parent_in S)) b e' l
+      → NthOf S r n
+      → r ∈ opens_at S l
+      → Arrives (all_facts g) e' l (said_of r (input_at w n))
+  pub written : (l r n : ℕ)
+      → Leads (skeleton (parent_in S)) b e' l
+      → NthOf S r n
+      → r ∈ opens_at S l
+      → ¬ (input_at w n ≡ Inputs.None)
+  pub bound : (l r n : ℕ)
+      → Leads (skeleton (parent_in S)) b e' l
+      → NthOf S r n
+      → r ∈ opens_at S l
+      → Arrives (all_facts g) e' l (said_of r (claimed_in S n))
+  pub memory : (l : ℕ) → Leads (skeleton (parent_in S)) b e' l → Steadied w l
+
+-- the block is settled, and the log has what its edges owe; its edges are not counted yet
+pub record Left (S : Setting) (i : ℕ) (w : Walker) : Type 0 where
+  pub block : w.block.id ≡ block_at S i
+  pub log : Log
+  pub ended : ℕ → Ended
+  pub history : ℕ → ℕ → Known
+  pub ever : ℕ → Bool
+  pub ledger : Ledger S (i + 1) log ended
+  pub tied :
+      Tied S
+        (i + 1)
+        0
+        (live_above S (block_at S i))
+        (live_in S (block_at S i))
+        w log ended history ever
+  pub rows_walked :
+      (j : ℕ) → j < (table_of w).nentries → Listed S.a.dom (i + 1) (row (table_of w) j).block.id
+  pub ended_here : (values_of w).nlog ≡ (ended (block_at S i)).values.nlog
+  pub entered_only : (x : ℕ) → T (log.entered x) → T (log.settled x)
+  pub homes_settled : (x : ℕ) → T (ever x) → T (log.settled (home_at (values_of w) x).id)
+  pub counted : CountedTo S i w
+
+abbrev pub Whole : Walker → Type 0
+Whole w = (out_of w).full ≡ false
+
+-- a line of the block, as the code reads it
+abbrev pub LineIs : Setting → ℕ → ℕ → Inst → Type 0
+LineIs S b k x = get_elem? (block_lines (source_of S) b) k ≡ some (line_of S.f x)

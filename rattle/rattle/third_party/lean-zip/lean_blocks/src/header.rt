@@ -1,0 +1,213 @@
+// Modified by Anthropic, 2026-12-13
+
+//! The header of a dynamic block (RFC 1951, 3.2.7).
+
+use common::order;
+use crate::codes::assign;
+use crate::lengths::code_lengths;
+use crate::sink::Sink;
+
+/// The most lengths that both codes have together.
+pub(crate) const BOTH: usize = 286 + 30;
+
+/// The lengths of a block's two codes as runs, and the code for those.
+#[derive(Drop)]
+pub(crate) struct Header<'a> {
+    pub(crate) lengths: &'a [u8],
+    /// How many bits it takes.
+    pub(crate) cost: u32,
+    // A symbol of the code length alphabet in five bits, and its extra bits above them.
+    runs: [u16; BOTH],
+    count: usize,
+    // The lengths of the code length code as they are written, how many, and by their symbols.
+    triples: [u8; 19],
+    sent: usize,
+    code: [u8; 19],
+    words: [u16; 19],
+    ghost unrolls: { (count ≤ types.header-BOTH) × specs.Unrolls (take count runs) lengths.now },
+    ghost placed: { specs.AreTriples triples sent × (code ≡ specs.length_code (take sent triples)) },
+    ghost coded: { specs.Assigns code words × specs.All (specs.HasWord code) (take count runs) },
+    ghost whole: { specs.whole code ≡ true },
+}
+
+/// How many lengths from `at` on are `value`, up to `most`.
+fn same_run(lengths: &[u8], at: usize, value: u8, most: usize) -> usize
+    requires { at ≤ length lengths.now }
+    ensures within { (result ≤ most) × (at + result ≤ length lengths.now) }
+    ensures same { take (at + result) lengths.now ≡ take at lengths.now ++ specs.replicate result value }
+{
+    let mut n = 0;
+    'same: while n < most && n < lengths.len() - at && lengths[at + n] == value {
+        n += 1;
+    }
+    n
+}
+
+/// The run that starts at `at`, and how many lengths it stands for.
+fn next_run(lengths: &[u8], at: usize, may_repeat: bool) -> (u16, usize)
+    requires inside { at < length lengths.now }
+    requires short { specs.at lengths.now at ≤ 15 }
+    ensures run { specs.IsRun (take at lengths.now) result.0 (take (at + result.1) lengths.now) }
+    ensures within { (1 ≤ result.1) × (at + result.1 ≤ length lengths.now) }
+{
+    let value = lengths[at];
+    if value == 0 {
+        let n = same_run(lengths, at, 0, 138);
+        if n >= 11 {
+            return (18 + (n as u16 - 11) * 32, n);
+        }
+        if n >= 3 {
+            return (17 + (n as u16 - 3) * 32, n);
+        }
+    } else if may_repeat && at > 0 && lengths[at - 1] == value {
+        let n = same_run(lengths, at, value, 6);
+        if n >= 3 {
+            return (16 + (n as u16 - 3) * 32, n);
+        }
+    }
+    (value as u16, 1)
+}
+
+/// Returns how many runs there are, or `None` if a length is over 15.
+fn all_runs(lengths: &[u8], runs: &mut [u16; BOTH], seen: &mut [u32; 32]) -> Option<usize>
+    requires { length lengths.now ≤ types.header-BOTH }
+    ensures { specs.IfSome result (λ n. (n ≤ types.header-BOTH) × specs.Unrolls (take n runs.new) lengths.now) }
+{
+    let (mut at, mut count, mut symbol) = (0, 0, 0);
+    'runs: while at < lengths.len() {
+        if lengths[at] > 15 {
+            return None;
+        }
+        let (run, n) = next_run(lengths, at, symbol != 16);
+        runs[count] = run;
+        symbol = (run % 32) as usize;
+        seen[symbol] = seen[symbol].wrapping_add(1);
+        count += 1;
+        at += n;
+    }
+    Some(count)
+}
+
+/// The lengths of a good code for symbols that occur so often, in the order in which they are written,
+/// and how many have to be written.
+fn triples_for(seen: &[u32; 32]) -> ([u8; 19], usize)
+    ensures { specs.AreTriples result.0 result.1 }
+{
+    let (mut lengths, mut triples) = ([0u8; 19], [0u8; 19]);
+    code_lengths(&seen[..19], true, &mut lengths);
+    let (mut i, mut sent) = (0, 4);
+    'places: while i < 19 {
+        triples[i] = lengths[order(i)] % 8;
+        if triples[i] > 0 && i >= 4 {
+            sent = i + 1;
+        }
+        i += 1;
+    }
+    (triples, sent)
+}
+
+/// The lengths by their symbols, as a reader finds them.
+fn placed(triples: &[u8]) -> [u8; 19]
+    requires { length triples.now ≤ 19 }
+    ensures { result ≡ specs.length_code triples.now }
+{
+    let (mut lengths, mut i) = ([0u8; 19], 0);
+    'triples: while i < triples.len() {
+        lengths[order(i)] = triples[i];
+        i += 1;
+    }
+    lengths
+}
+
+/// How many bits the runs take, if each has a code.
+fn cost_of(runs: &[u16], code: &[u8; 19]) -> Option<u32>
+    ensures { specs.IfSome result (λ _. specs.All (specs.HasWord code.now) runs.now) }
+{
+    let (mut i, mut bits) = (0, 0u32);
+    'runs: while i < runs.len() {
+        let symbol = (runs[i] % 32) as usize;
+        if symbol > 18 || code[symbol] == 0 {
+            return None;
+        }
+        bits = bits.wrapping_add(code[symbol] as u32 + run_extra(symbol) as u32);
+        i += 1;
+    }
+    Some(bits)
+}
+
+#[inline(always)]
+fn run_extra(symbol: usize) -> usize
+    ensures value { result ≡ specs.run_extra symbol }
+    ensures bound { result ≤ 7 }
+{
+    if symbol < 16 {
+        0
+    } else if symbol == 16 {
+        2
+    } else if symbol == 17 {
+        3
+    } else {
+        7
+    }
+}
+
+impl<'a> Header<'a> {
+    /// The header for these lengths of the two codes, one after the other.
+    pub(crate) fn new(lengths: &'a [u8]) -> Option<Header<'a>>
+        requires { length lengths.now ≤ types.header-BOTH }
+        ensures { specs.IfSome result (λ h. h.lengths.now ≡ lengths.now) }
+    {
+        let (mut runs, mut seen, mut words) = ([0u16; BOTH], [0u32; 32], [0u16; 19]);
+        let Some(count) = all_runs(lengths, &mut runs, &mut seen) else {
+            return None
+        };
+        let (triples, sent) = triples_for(&seen);
+        let code = placed(&triples[..sent]);
+        let Some(cost) = cost_of(&runs[..count], &code) else {
+            return None
+        };
+        if !assign(&code, false, &mut words) {
+            return None;
+        }
+        let cost = cost.wrapping_add(14 + 3 * sent as u32);
+        Some(Header {
+            lengths,
+            cost,
+            runs,
+            count,
+            triples,
+            sent,
+            code,
+            words,
+        })
+    }
+
+    /// The first `near` lengths are those of the literal/length code.
+    pub(crate) fn write(&self, near: usize, sink: &mut Sink)
+        requires counts { specs.IsSplit near (length self.now.lengths.now) }
+        requires codes { specs.WillDo (take near self.now.lengths.now) (drop near self.now.lengths.now) }
+        ensures {
+            (head : List ℕ) × (sink.new ≡ specs.and sink.old head)
+            × specs.IsHeader head (take near self.now.lengths.now) (drop near self.now.lengths.now)
+        }
+    {
+        sink.put((near - 257) as u64, 5);
+        sink.put((self.lengths.len() - near - 1) as u64, 5);
+        sink.put((self.sent - 4) as u64, 4);
+        let mut i = 0;
+        'triples: while i < self.sent {
+            sink.put(self.triples[i] as u64, 3);
+            i += 1;
+        }
+        i = 0;
+        'runs: while i < self.count {
+            let symbol = (self.runs[i] % 32) as usize;
+            let len = self.code[symbol] as usize;
+            sink.put(
+                self.words[symbol] as u64 | ((self.runs[i] / 32) as u64) << len,
+                (len + run_extra(symbol)) as u64,
+            );
+            i += 1;
+        }
+    }
+}

@@ -1,0 +1,400 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Marks that follow what is in scope give a walk that sees its variables.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.body.specs.Internal.Scoping use
+    Declares, IsClear, IsMarked, Marks, SeesFrom, SeesInside, parameter_marks, unmarked
+from Rattle.body.specs.Lemmas.Ranges use EachOf, none_of, of_arms, one_more
+from Rattle.body.specs.Ranges use arrives, bodies_in, steps, variables_of
+from Rattle.body.specs.Storage use within
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Typing use
+    IsInScope, Sees, declared_by, entry_of, named_by, on_path, on_path_within
+from Rattle.body.types use
+    function-Node as Node, handle-Arm as Arm, handle-Body as Body, handle-Variable as Variable,
+    place-Entry as Entry, place-Place as Place, place-Step as Step, statement-Statement as Statement
+from Rattle.types.specs.Checks.Kinds use World
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Proofs.Lists.Appending use get_elem?-append_from
+from RattleLemmas.Proofs.Lists.Parts use drop_next
+from RattleLemmas.Proofs.Quantifiers use
+    All-append, All-cons, All-head, All-nil, All-tail, AllPairs-cons, All_weaken, Any-cons, Any-head
+from RattleLemmas.Quantifiers use All, AllPairs, Any
+from RattleLists.Cases use below_or_beyond, same_or_not
+from RattleLists.Elements use at_front, at_other, at_set, is_below, or_is
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-replicate, length, length-replicate,
+    replicate, set, set-get_or, set-set, set_comm
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use none as None, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists
+
+mod _ {A : Type 0} where
+  pub any_cases : (P : A → Type 0) (x : A) (rest : List A) → Any P (x ∷ rest) → P x ⊎ Any P rest
+  any_cases P x rest (zero, y, _, same, holds) = inl (subst P (sym same) holds)
+  any_cases P x rest (suc index, y, below, same, holds) = inr (index, y, omega, same, holds)
+
+  pub any_parts :
+      (P : A → Type 0) (front back : List A) → Any P (front ++ back) → Any P front ⊎ Any P back
+  any_parts _ [] _ found = inr found
+  any_parts P (x ∷ rest) back found = elim (any_cases P x (rest ++ back) found) [
+    | inl here ↦ inl (Any-head P x rest here)
+    | inr later ↦ elim (any_parts P rest back later) [
+      | inl in_front ↦ inl (Any-cons P x rest in_front)
+      | inr in_back ↦ inr in_back
+    ]
+  ]
+
+  pub any_in_front : (P : A → Type 0) (front back : List A) → Any P front → Any P (front ++ back)
+  any_in_front _ [] _ (_, _, below, _, _) = absurd (omega only below)
+  any_in_front P (x ∷ rest) back found = elim (any_cases P x rest found) [
+    | inl here ↦ Any-head P x (rest ++ back) here
+    | inr later ↦ Any-cons P x (rest ++ back) (any_in_front P rest back later)
+  ]
+
+  pub any_in_back : (P : A → Type 0) (front back : List A) → Any P back → Any P (front ++ back)
+  any_in_back _ [] _ found = found
+  any_in_back P (x ∷ rest) back found = Any-cons P x (rest ++ back) (any_in_back P rest back found)
+
+  pub all_flat : {B : Type 0} (P : B → Type 0) (f : A → List B) (items : List A)
+      → All (λ item. All P (f item)) items
+      → All P (flat_map f items)
+  all_flat P _ [] _ = All-nil P
+  all_flat P f (first ∷ rest) all =
+      All-append P (f first) (flat_map f rest) (All-head (λ item. All P (f item)) first rest all)
+        (all_flat P f rest (All-tail (λ item. All P (f item)) first rest all))
+
+-- ## Marks
+
+abbrev pub IsIn : List Variable → Variable → Type 0
+IsIn variables x = Any (λ other. other ≡ x) variables
+
+pub same_variable : (x y : Variable) → x.field-0 ≡ y.field-0 → x ≡ y
+same_variable _ _ same = ap (λ (number : ℕ). record { field-0 = number }) same
+
+marks_same : {P Q : Variable → Type 0} {marks : List Bool}
+    → ((x : Variable) → P x → Q x)
+    → ((x : Variable) → Q x → P x)
+    → Marks P marks
+    → Marks Q marks
+marks_same forth back old = record {
+  marked = λ x is. forth x (old.marked x is);
+  clear = λ x is holds. old.clear x is (back x holds);
+}
+
+one_marked : {P : Variable → Type 0} {marks : List Bool} (x : Variable)
+    → IsClear marks x
+    → Marks P marks
+    → Marks (λ y. (x ≡ y) ⊎ P y) (set marks x.field-0 true)
+one_marked {marks} x was old = record {
+  marked = λ y is. elim (same_or_not y.field-0 x.field-0) [
+    | inl same ↦ inl (same_variable x y (sym same))
+    | inr other ↦ inr (old.marked y (sym (at_other marks x.field-0 y.field-0 true other) ∙ is))
+  ];
+  clear = λ y is holds. elim (same_or_not y.field-0 x.field-0) [
+    | inl same ↦
+        let now = at_set marks x.field-0 true (is_below marks x.field-0 {a = false} was) in cc
+    | inr other ↦ elim holds [
+      | inl same ↦ other (ap (λ (it : Variable). it.field-0) (sym same))
+      | inr held ↦ old.clear y (sym (at_other marks x.field-0 y.field-0 true other) ∙ is) held
+    ]
+  ];
+}
+
+record Opens (P : Variable → Type 0) (variables : List Variable) (inside : List Bool) : Type 0 where
+  fresh : All (λ x. P x → ⊥) variables
+  distinct : AllPairs (λ x y. x ≢ y) variables
+  marks : Marks (λ x. IsIn variables x ⊎ P x) inside
+
+opens : (P : Variable → Type 0) (variables : List Variable) (marks inside : List Bool)
+    → Marks P marks
+    → Declares marks variables inside
+    → Opens P variables inside
+opens P [] marks inside old same = record {
+  fresh = All-nil λ x. P x → ⊥;
+  distinct = λ _ _ _ _ below. absurd (omega only below);
+  marks =
+      marks_same (λ _ held. inr held)
+        (λ _ either. elim either [
+          | inl (_, _, below, _, _) ↦ absurd (omega only below)
+          | inr held ↦ held
+        ])
+        (subst (Marks P) (sym same) old);
+}
+opens P (x ∷ rest) marks inside old (was, later) =
+    let next =
+      opens (λ y. (x ≡ y) ⊎ P y) rest (set marks x.field-0 true) inside (one_marked x was old)
+        later in
+    record {
+      fresh =
+          All-cons (λ y. P y → ⊥) x rest (old.clear x was)
+            λ index other below held. next.fresh index other below (inr held);
+      distinct =
+          AllPairs-cons (λ y z. y ≢ z) x rest
+            (λ index other below same. next.fresh index other below (inl same)) next.distinct;
+      marks =
+          marks_same
+            (λ y either. elim either [
+              | inl found ↦ inl (Any-cons (λ other. other ≡ y) x rest found)
+              | inr (inl same) ↦ inl (Any-head (λ other. other ≡ y) x rest same)
+              | inr (inr held) ↦ inr held
+            ])
+            (λ y either. elim either [
+              | inl found ↦ elim (any_cases (λ other. other ≡ y) x rest found) [
+                | inl same ↦ inr (inl same)
+                | inr further ↦ inl further
+              ]
+              | inr held ↦ inr (inr held)
+            ])
+            next.marks;
+    }
+
+clears_commute : (marks : List Bool) (i j : ℕ)
+    → set (set marks i false) j false ≡ set (set marks j false) i false
+clears_commute marks i j = elim (same_or_not i j) [
+  | inl same ↦ rw same
+  | inr other ↦ set_comm marks i j false false other
+]
+
+unmarked-set : (variables : List Variable) (marks : List Bool) (index : ℕ)
+    → unmarked (set marks index false) variables ≡ set (unmarked marks variables) index false
+unmarked-set [] _ _ = refl
+unmarked-set (x ∷ rest) marks index =
+    ap (λ (it : List Bool). unmarked it rest) (clears_commute marks index x.field-0)
+    ∙ unmarked-set rest (set marks x.field-0 false) index
+
+pub restores : (variables : List Variable) (marks inside : List Bool)
+    → Declares marks variables inside
+    → unmarked inside variables ≡ marks
+restores [] _ _ same = same
+restores (x ∷ rest) marks inside (was, later) =
+    unmarked-set rest inside x.field-0
+    ∙ ap (λ (it : List Bool). set it x.field-0 false)
+        (restores rest (set marks x.field-0 true) inside later)
+    ∙ set-set marks x.field-0 true false
+    ∙ ap (set marks x.field-0) (sym (or_is marks x.field-0 false {a = false} was))
+    ∙ set-get_or marks x.field-0 false
+
+pub declares_next :
+    (variables : List Variable) (marks new : List Bool) (index : ℕ) (none : Variable)
+    → index < length variables
+    → All (λ (x : Variable). x.field-0 < length marks) variables
+    → get_or marks (get_or variables index none).field-0 false ≡ false
+    → Declares
+        (set marks (get_or variables index none).field-0 true)
+        (drop (index + 1) variables)
+        new
+    → Declares marks (drop index variables) new
+declares_next variables marks new index none below inside clear later =
+    let x = get_or variables index none in
+    let was : IsClear marks x =
+      get_elem?-eq-get_or marks false {n = x.field-0} (inside index none below) ∙ ap Some clear in
+    subst (λ (left : List Variable). Declares marks left new)
+      (sym (drop_next variables index none below)) (was, later)
+
+-- ## Walks
+
+mod _ (it : Function) where
+  pub parameters_marked : (world : World) → Marks (IsInScope world it []) (parameter_marks it)
+  parameters_marked world =
+      let count = it.parameter_count in
+      let front = replicate count true in
+      let back = replicate (variables_of it - count) false in
+      let long : length front ≡ count = length-replicate count true in
+      record {
+        marked = λ x is. elim (below_or_beyond x.field-0 count) [
+          | inl below ↦ inl below
+          | inr above ↦
+              let there = sym (get_elem?-append_from front back count x.field-0 long above) ∙ is in
+              let inside : x.field-0 - count < variables_of it - count =
+                omega (is_below back (x.field-0 - count) {a = true} there,
+                  length-replicate (variables_of it - count) false) in
+              let value =
+                get_or-replicate false true {i = x.field-0 - count} (variables_of it - count)
+                  inside in
+              let found = or_is back (x.field-0 - count) true {a = true} there in absurd cc
+        ];
+        clear = λ x is holds. elim holds [
+          | inl below ↦
+              let there = sym (at_front front back x.field-0 omega) ∙ is in
+              let value = get_or-replicate true false {i = x.field-0} count below in
+              let found = or_is front x.field-0 false {a = false} there in cc
+          | inr (_, _, below, _, _) ↦ omega only below
+        ];
+      }
+
+  mod _ (world : World) (in_scope : List Variable) where
+    record Enters (statement : Statement) : Type 0 where
+      fresh : All (λ x. IsInScope world it in_scope x → ⊥) (declared_by world it statement)
+      distinct : AllPairs (λ x y. x ≢ y) (declared_by world it statement)
+      inner : EachOf (bodies_in it statement) λ body.
+          Sees world it
+            (declared_by world it statement ++ in_scope)
+            body.field-0.start body.field-0.end
+
+    abbrev IsSeen : Body → Type 0
+    IsSeen body = Sees world it in_scope body.field-0.start body.field-0.end
+
+    none_fresh : All (λ x. IsInScope world it in_scope x → ⊥) []
+    none_fresh = All-nil λ x. IsInScope world it in_scope x → ⊥
+
+    no_pairs : AllPairs (λ (x y : Variable). x ≢ y) []
+    no_pairs _ _ _ _ below = absurd (omega only below)
+
+    only : (body : Body) → IsSeen body → EachOf [ body ] IsSeen
+    only body seen = one_more IsSeen body [] seen (none_of IsSeen)
+
+    with_declared : (variables : List Variable) (inside : List Bool)
+        → Marks (λ x. IsIn variables x ⊎ IsInScope world it in_scope x) inside
+        → Marks (IsInScope world it (variables ++ in_scope)) inside
+    with_declared variables _ =
+        marks_same
+          (λ x either. elim either [
+            | inl found ↦ inr (any_in_front (λ other. other ≡ x) variables in_scope found)
+            | inr (inl below) ↦ inl below
+            | inr (inr found) ↦ inr (any_in_back (λ other. other ≡ x) variables in_scope found)
+          ])
+          λ x either. elim either [
+            | inl below ↦ inr (inl below)
+            | inr found ↦ elim (any_parts (λ other. other ≡ x) variables in_scope found) [
+              | inl in_front ↦ inl in_front
+              | inr in_back ↦ inr (inr in_back)
+            ]
+          ]
+
+    enters : (marks : List Bool) (statement : Statement)
+        → Marks (IsInScope world it in_scope) marks
+        → SeesInside it marks statement
+        → Enters statement
+    enters marks (Statement.Scope its body) tied scope =
+        let variables = within it.tables.variables its.field-0 in
+        let opened =
+          opens (IsInScope world it in_scope) variables marks scope.inside tied scope.declares in
+        let Inside = λ (inner : Body).
+          Sees world it (variables ++ in_scope) inner.field-0.start inner.field-0.end in
+        record {
+          fresh = opened.fresh;
+          distinct = opened.distinct;
+          inner =
+              one_more Inside body []
+                (scope.sees.under world (variables ++ in_scope)
+                  (with_declared variables scope.inside opened.marks))
+                (none_of Inside);
+        }
+    enters _ (Statement.Branch _ on_true on_false) tied both = record {
+      fresh = none_fresh;
+      distinct = no_pairs;
+      inner =
+          one_more IsSeen on_true [ on_false ] (both.0.under world in_scope tied)
+            (only on_false (both.1.under world in_scope tied));
+    }
+    enters _ (Statement.Switch _ arms otherwise) tied both =
+        let listed = within it.tables.arms arms.field-0 in
+        record {
+          fresh = none_fresh;
+          distinct = no_pairs;
+          inner =
+              one_more IsSeen otherwise (map (λ (arm : Arm). arm.body) listed)
+                (both.1.under world in_scope tied)
+                (of_arms IsSeen listed
+                  λ index other below. (both.0 index other below).under world in_scope tied);
+        }
+    enters _ (Statement.Block body) tied seen = record {
+      fresh = none_fresh;
+      distinct = no_pairs;
+      inner = only body (seen.under world in_scope tied);
+    }
+    enters _ (Statement.Loop body) tied seen = record {
+      fresh = none_fresh;
+      distinct = no_pairs;
+      inner = only body (seen.under world in_scope tied);
+    }
+    enters _ (Statement.Await _ body) tied seen = record {
+      fresh = none_fresh;
+      distinct = no_pairs;
+      inner = only body (seen.under world in_scope tied);
+    }
+    enters _ _ _ _ = record { fresh = none_fresh; distinct = no_pairs; inner = none_of IsSeen }
+
+  pub sees_none : (marks : List Bool) (start end : ℕ) → start ≡ end → SeesFrom it marks start end
+  sees_none _ _ _ same = record { under = λ _ _ _. rw same arrives }
+
+  pub sees_from : (marks : List Bool) (start end : ℕ) (node : Node)
+      → get_elem? it.tables.nodes start ≡ Some node
+      → ((world : World) → All (IsMarked marks) (named_by world it node.statement))
+      → SeesInside it marks node.statement
+      → SeesFrom it marks node.end.field-0 end
+      → SeesFrom it marks start end
+  sees_from marks _ _ node is_there named inside rest = record {
+    under = λ world in_scope tied.
+        let entered = enters world in_scope marks node.statement tied inside in
+        steps node is_there
+          (All_weaken (IsMarked marks) (IsInScope world it in_scope) tied.marked
+              (named_by world it node.statement) (named world),
+            entered.fresh, entered.distinct)
+          entered.inner (rest.under world in_scope tied);
+  }
+
+-- ## Paths
+
+mod _ (it : Function) (marks : List Bool) where
+  pub record HasMarkedPath (entry : Entry) : Type 0 where
+    pub at : (world : World) (fuel : ℕ) (place : Place)
+        → entry_of world it place ≡ Some entry
+        → All (IsMarked marks) (on_path_within world it fuel place)
+
+  pub root_is_marked :
+      (entry : Entry) → entry.from ≡ None → IsMarked marks entry.root → HasMarkedPath entry
+  root_is_marked entry is_root marked = record {
+    at = λ world fuel place is_there.
+        elim fuel as (λ its. All (IsMarked marks) (on_path_within world it its place)) [
+          | zero ↦ All-nil (IsMarked marks)
+          | suc _ ↦
+              rw (is_there, is_root)
+                (All-cons (IsMarked marks) entry.root [] marked (All-nil (IsMarked marks)))
+        ];
+  }
+
+  abbrev pub HasMarkedIndex : Step → Type 0
+  HasMarkedIndex step = (index : Variable) → step ≡ Step.Element index → IsMarked marks index
+
+  one_step : (world : World) (fuel : ℕ) (place parent : Place) (step : Step) (entry : Entry)
+      → entry_of world it place ≡ Some entry
+      → entry.from ≡ Some (parent, step)
+      → HasMarkedIndex step
+      → All (IsMarked marks) (on_path_within world it fuel parent)
+      → All (IsMarked marks) (on_path_within world it (suc fuel) place)
+  one_step world fuel _ parent (Step.Element index) _ is_there from marked above =
+      rw (is_there, from)
+        (All-cons (IsMarked marks) index (on_path_within world it fuel parent) (marked index refl)
+          above)
+  one_step _ _ _ _ _ _ is_there from _ above = rw (is_there, from) above
+
+  pub child_is_marked : (entry above : Entry) (parent : Place) (step : Step)
+      → entry.from ≡ Some (parent, step)
+      → get_elem? it.tables.places.entries parent.field-0 ≡ Some above
+      → HasMarkedIndex step
+      → HasMarkedPath above
+      → HasMarkedPath entry
+  child_is_marked entry _ parent step from has_parent marked path = record {
+    at = λ world fuel place is_there.
+        elim fuel as (λ its. All (IsMarked marks) (on_path_within world it its place)) [
+          | zero ↦ All-nil (IsMarked marks)
+          | suc less ↦
+              one_step world less place parent step entry is_there from marked
+                (path.at world less parent has_parent)
+        ];
+  }
+
+  pub path_is_marked : (place : Place) (entry : Entry)
+      → get_elem? it.tables.places.entries place.field-0 ≡ Some entry
+      → HasMarkedPath entry
+      → (world : World) → All (IsMarked marks) (on_path world it place)
+  unfolding on_path
+  path_is_marked place _ is_there path world = path.at world (suc place.field-0) place is_there

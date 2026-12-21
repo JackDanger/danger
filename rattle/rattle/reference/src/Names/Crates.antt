@@ -1,0 +1,277 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A crate's source gives its items.
+
+from Rattle.syntax.specs.Ast use Ast
+use Rattle.syntax.specs.Grammar as Grammar
+from Rattle.syntax.specs.Input use from_source, front
+from RattleReference.Checks.Names use check_names
+from RattleReference.Macros.Expansion use output_of
+from RattleReference.Names.Arguments use parameter_named
+from RattleReference.Names.Bindings use the_one
+from RattleReference.Names.Declarations use
+    Files, Pending, a_call, an_allocator, an_import, call_to, declare_crate, declare_text, parsed
+from RattleReference.Names.Headers use with_header
+from RattleReference.Names.Imports use resolve_imports
+from RattleReference.Names.Items use
+    Generic, Id, Item, Items, NameBinding, Parameter, a_data_type, a_function, an_impl, attribute,
+    block_of, derived, each, highest, is_module_or_enum, is_trait, item, lang, maybe_named, members,
+    no_item, oldest_first, own_arguments, push, put, since, types, values, written
+from RattleReference.Names.Macros use macro_named
+from RattleReference.Names.Queries use declaration_of, has_written_body, impls_for, trait_of
+from RattleReference.Names.Scopes use item_of, lookup_here
+from RattleReference.Prelude use
+    Action, Bool, List, Option, Result, String, Text, [], all, any, count_from, distinct, done,
+    expect, false, filter, filter_map, find, flat_map, for_each, get, get_or, invalid, is_empty,
+    is_some, last_or, length, lift, list_of, map, modify, no_fuel, none, not, only_if, pure, repeat,
+    require, same_text, skip, some, spells, starting_from, suc, text, true, try_flat_map, try_map,
+    unwrap_or, when, zero, zip, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Types use
+    Bound, Ty, has_head, head, implements, leaf, of_named, of_parameter, part, parts, same, shape,
+    substitute
+
+pub record Crate : Type 0 where
+  pub name : Text
+  pub dependencies : List Text  -- besides `core`, which is the first crate
+  pub files : List (List Text × Text)  -- each module's path from the root, and its source
+
+abbrev pub root_of : (earlier : Items) → Crate → Result Item
+root_of earlier crate = do
+  let id = earlier.count
+  let names = if id == 0 then [] else text "core" ∷ crate.dependencies
+  dependencies ← try_map (distinct same_text names) λ name. do
+    pure
+        (← the_one (
+          filter (λ it. it.id == it.crate && same_text it.name name)
+            (oldest_first earlier earlier.roots))).id
+  pure (record no_item {
+    id = id;
+    name = crate.name;
+    parent = id;
+    crate = id;
+    address = [ id ];
+    syntax = Ast.module_item crate.name Ast.none;
+    dependencies = dependencies;
+    tier = highest (map (λ it. (item earlier it).tier) dependencies);
+  })
+
+-- Each of the trait's parameters is `self`.
+abbrev derived_method : (id : ℕ) (impl : Item) (self : Ty) (declared : Item) → Option Item
+derived_method id impl self declared = elim declared.kind [
+  | a_function f ↦
+      let count = length impl.generics.parameters in
+      let own = skip declared.generics.inherited declared.generics.parameters in
+      let at_self = substitute (
+        repeat declared.generics.inherited self
+        ++ map (λ index. leaf (of_parameter index)) (count_from count (length own))) in
+      only_if (not (has_written_body declared)) (record impl {
+        id = id;
+        attributes = [];
+        name = declared.name;
+        parent = impl.id;
+        generics = record {
+          parameters = impl.generics.parameters ++ own;
+          inherited = count;
+          bounds = impl.generics.bounds ++ map at_self (skip 1 declared.generics.bounds);
+          levels = [];
+        };
+        kind = a_function (record f {
+          parameters = map (λ (it : Parameter). record it { type = at_self it.type }) f.parameters;
+          result = at_self f.result;
+          body = derived;
+        });
+      })
+  | _ ↦ none
+]
+
+abbrev derivable : List String
+derivable = [ "Clone", "Copy", "Default", "Drop", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd" ]
+
+-- A derive is an impl that bounds each type parameter, but for `derive_where` and an enum's `Default`.
+abbrev derive : (has_bounds : Bool) (type : Item) (trait : Text) → Action Items Unit
+derive has_bounds type name = do
+  items ← get
+  require (any (λ it. spells it name) derivable) "an unknown derive"
+  let is_wanted = λ (it : Item). it.crate == 0 && is_trait it && same_text it.name name
+  trait ← expect "core lacks a trait" (find is_wanted (maybe_named items name))
+  require (elim type.kind [ a_data_type _ _ ↦ true | _ ↦ false ]) "only a type can derive"
+  let self = shape (of_named type.id) (own_arguments type)
+  let bound = λ (τ : Ty). implements trait.id (map (λ _. τ) trait.generics.parameters)
+  let names = map (λ (it : Generic). it.name) type.generics.parameters
+  let is_unbounded = not has_bounds || (spells "Default" name && is_module_or_enum type)
+  let bounds =
+      if is_unbounded then [] else map bound (filter_map (parameter_named type types) names)
+  let impl = record type {
+    id = items.count;
+    name = [];
+    attributes = [];
+    uses = [];
+    is_extern = false;
+    generics.bounds = type.generics.bounds ++ bounds;
+    kind = an_impl (record { self = self; implements = some (bound self); is_negative = false });
+  }
+  let methods = filter_map (derived_method (impl.id + 1) impl self) (members items trait.id)
+  modify (each push (impl ∷ methods))
+
+-- A tuple has no declaration to take a `derive`, so `#[derived]` on an empty impl asks for one.
+abbrev fill_in : (impl : Item) → Action Items Unit
+fill_in impl = elim impl.kind [
+  | an_impl it ↦ do
+    items ← get
+    bound ← expect "only an impl of a trait is derived" it.implements
+    let declared = members items (trait_of items bound).id
+    modify (each push (filter_map (derived_method items.count impl it.self) declared))
+  | _ ↦ invalid "only an impl of a trait is derived"
+]
+
+-- A bound may spell its arguments another way, as by an associated type's value.
+abbrev are_alike : Bound → Bound → Bool
+are_alike a b = has_head (head a) b && same (part a 0) (part b 0)
+
+abbrev are_reordered : (own declared : List Bound) → Bool
+are_reordered own declared =
+    let is_in_place : Bound × Bound → Bool =
+      λ (a, b). same a b || (are_alike a b && not (any (same a) declared)) in
+    all (λ a. any (are_alike a) declared) own && not (all is_in_place (zip own declared))
+
+-- A caller passes the tables of the trait's bounds, so a method that leaves some out, or has them in
+-- another order, gets the trait's.
+abbrev with_declared_bounds : Item → Action Items Unit
+with_declared_bounds method = do
+  items ← get
+  let impl = item items method.parent
+  elim [ impl.kind, method.kind ] [
+    | [ an_impl record { implements = some bound; .. }, a_function _ ] ↦
+        let declared = declaration_of items method in
+        let at_impl =
+          substitute (parts bound ++ skip method.generics.inherited (own_arguments method)) in
+        let bounds =
+          impl.generics.bounds
+          ++ map at_impl (
+              skip (length (item items declared.parent).generics.bounds)
+                declared.generics.bounds) in
+        let own = method.generics.bounds in
+        when (length own < length bounds || are_reordered own bounds)
+          (modify λ old. put old (record method { generics.bounds = bounds }))
+    | _ ↦ done
+  ]
+
+abbrev derive_all : Item → Action Items Unit
+derive_all type = do
+  for_each type.attributes λ (name, word). do
+    when (spells "derive" name) (derive true type word)
+    when (spells "derive_where" name) (derive false type word)
+    when (spells "derived" name) (fill_in type)
+  when (elim type.kind [ a_data_type _ _ ↦ type.is_rust | _ ↦ false ])
+      do
+        items ← get
+        let drops = impls_for items (lang items "drop") (shape (of_named type.id) [])
+        when (is_empty drops && not (is_some (attribute type "linear")))
+            (derive true type (text "Drop"))
+
+-- A crate with `main` and no `#[global_allocator]` calls this.
+abbrev default_allocator : Items → (root : Item) → List Pending
+default_allocator items root =
+    let is_main : Item → Bool = λ it. elim it.syntax [
+      | Ast.function_item _ _ _ _ _ _ _ _ ↦ spells "main" it.name
+      | _ ↦ false
+    ] in
+    if any is_main (members items root.id)
+      && not (any (λ it. is_some (attribute it "global_allocator")) (since root.id items))
+    then [ call_to "std" root "default_allocator" [] ]
+    else []
+
+-- An import may name what a macro writes, and a call may need an import. So they take turns.
+abbrev resolve_from :
+    Files → (known : List (List NameBinding)) (fuel : ℕ) → List Pending × Items → Result Items
+resolve_from _ _ zero _ = no_fuel
+resolve_from files known (suc fuel) (pending, declared) = do
+  let imports = filter_map (elim [ an_import it ↦ some it | _ ↦ none ]) pending
+  (resolved, brought, checks) ← resolve_imports declared imports known
+  let is_ready : Pending → Bool = elim [
+    | a_call parent path _ ↦ is_some (macro_named resolved true parent path)
+    | _ ↦ false
+  ]
+  let expand_all = try_flat_map pending (elim [
+    | a_call parent path call ↦ elim (macro_named resolved true parent path) [
+      | some macro ↦ lift (output_of macro call) >>= declare_text files parent
+      | none ↦ pure [ a_call parent path call ]
+    ]
+    | an_import _ ↦ pure []
+    | an_allocator root ↦ pure [ an_allocator root ]
+  ])
+  let last =
+      filter is_ready
+        (flat_map (elim [ an_allocator root ↦ default_allocator resolved root | _ ↦ [] ]) pending)
+  if any is_ready pending
+      then (starting_from declared expand_all >>= λ (later, items).
+          resolve_from files brought fuel (map an_import imports ++ later, items))
+      else if any (elim [ a_call _ _ _ ↦ true | _ ↦ false ]) pending then invalid "no such macro"
+      else if is_empty last then checks >> pure resolved
+      else resolve_from files brought fuel (map an_import imports ++ last, declared)
+
+-- An extern type is a tier above the crates that its own depends on.
+abbrev with_tier : List Item → List Item
+with_tier [] = []
+with_tier (root ∷ rest) =
+    let is_extern_type : Item → Bool =
+      λ it. elim it.kind [ a_data_type _ _ ↦ it.is_extern | _ ↦ false ] in
+    (if any is_extern_type rest then record root { tier = root.tier + 1 } else root) ∷ rest
+
+abbrev pub resolve_all : Files → (fuel : ℕ) → List Pending × Items → Result Items
+resolve_all files = resolve_from files []
+
+abbrev pub add_headers :
+    (read : Items → Item → Result Item) (earlier : Items) (root : Id) (resolved : Items)
+    → Result Items
+add_headers read earlier root resolved = do
+  own ← try_map (since root resolved) (read resolved)
+  pure
+      (← starting_from (each push (with_tier own) earlier)
+        (for_each own λ it. derive_all it >> with_declared_bounds it)).1
+
+abbrev add_scope :
+    Items → Files → (root : Item) (declare : Action Items (List Pending)) → Result Items
+add_scope earlier files root declare = do
+  resolved ←
+      starting_from earlier declare >>= resolve_all files (suc earlier.effort.max_macro_depth)
+  for_each (since root.id resolved) (check_names resolved)
+  add_headers with_header earlier root.id resolved
+
+abbrev pub add_crate : Items → Crate → Result Items
+add_crate earlier crate = do
+  root ← root_of earlier crate
+  let files = parsed crate.files
+  add_scope earlier files root (declare_crate files root)
+
+abbrev items_in : Item → List Text
+items_in it = elim it.kind [
+  | a_function record { body = written source; .. } ↦
+      filter_map (elim [ Ast.item_statement own ↦ some (front own) | _ ↦ none ])
+        (list_of (unwrap_or (Grammar.body (from_source source)) Ast.nil))
+  | _ ↦ []
+]
+
+-- Adds the items in a function's outermost block, and lists them. Only that function sees them.
+abbrev pub add_body : Items → (function : Item) → Result (Items × List Item)
+add_body items function = if is_empty (items_in function) then pure (items, []) else do
+  let id = block_of function.id
+  let inside : Item = record function { blocks = [ id ] }
+  let root : Item = record inside {
+    id = id;
+    name = [];
+    parent = last_or function.crate function.address;
+    syntax = Ast.module_item [] Ast.none;
+    defines = none;
+    generics = no_item.generics;
+  }
+  extended ←
+      add_scope (record (put items inside) { count = id }) [] root
+        (modify (λ old. push old root) >> try_flat_map (items_in function) (declare_text [] root))
+  pure (extended, since id extended)
+
+abbrev pub main_of : Items → Result Item
+main_of items = do
+  let root = item items (get_or items.roots 0 0)
+  pure (item_of items (← the_one (lookup_here items root values (text "main"))))

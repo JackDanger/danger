@@ -1,0 +1,510 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A tree of blocks and the registers that its facts name: what the lines below a block can write,
+-- from a function written once.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code, End, Graph, Line, call, plain
+from Rattle.mid.specs.Meaning use Regs, address, effect, operand, set
+from Rattle.mid.types use Addr, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Uses use All, end_inputs, inputs, lhs, line_inputs, rhs
+from Rattle.walk_theory.specs.Facts use
+    AllHold, Fact, Names, Sound, Stable, current, is, loaded, never, same, tested, within
+from Rattle.walk_theory.specs.Formed use
+    Ends as FormedEnds, LineAt, Names as FormedNames, Starts, StartsFrom, WrittenAt, skeleton
+from Rattle.walk_theory.specs.Leaves use Adds, Passes, Rule, Under, Writes
+from Rattle.walk_theory.specs.Walked use
+    Above, Ends, Leads, NameFree, SourceFree, Strict, TargetFree, Tree, Visible, Walk, Wordy,
+    writes, ◌∈◌
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Words use truncate
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Each register but a join register is written once, by a line or as a parameter. This is Formed's
+-- `once` of a function by itself, so that the target of a walk can have it.
+abbrev pub Once : Graph → (ℕ → Option (ℕ × ℕ)) → List ℕ → Type 0
+Once G join order =
+    (r b b' : ℕ) (i i' : Option ℕ)
+    → join r ≡ none
+    → WrittenAt G join order r b i
+    → WrittenAt G join order r b' i'
+    → (b ≡ b') × (i ≡ i')
+
+-- The part of Formed that a walk along the tree uses, which each rewrite keeps.
+pub record Scoped (G : Graph) (join : ℕ → Option (ℕ × ℕ)) (order : List ℕ) (parent : ℕ → Option ℕ)
+    : Type 0 where
+  pub first : get_elem? order 0 ≡ some 0
+  pub parents : (i b p : ℕ)
+      → get_elem? order i ≡ some b
+      → parent b ≡ some p
+      → (j : ℕ) × (j < i) × (get_elem? order j ≡ some p)
+  pub edges : (i b l : ℕ) (c : Code)
+      → get_elem? order i ≡ some b
+      → get_elem? G.blocks b ≡ some c
+      → Leads (skeleton parent) b c.1 l
+      → ¬ (l ≡ 0)
+        × ((j : ℕ) × (get_elem? order j ≡ some l) × ((i < j) ⊎ Above (skeleton parent) l b))
+        × ((p : ℕ) → parent l ≡ some p → Above (skeleton parent) p b)
+  pub feeds : (b l r h i : ℕ) (c : Code) (x : Line)
+      → b ∈ order
+      → get_elem? G.blocks b ≡ some c
+      → Leads (skeleton parent) b c.1 l
+      → join r ≡ some (l, h)
+      → LineAt G l i x
+      → StartsFrom G join l x r
+      → (k : ℕ) × (y : Line) × LineAt G b k y × FormedEnds G join y r
+  pub once : Once G join order
+  pub join-writes : (b i r : ℕ) (x : Line) (a : ℕ × ℕ)
+      → b ∈ order
+      → LineAt G b i x
+      → r ∈ writes x
+      → join r ≡ some a
+      → FormedEnds G join x r
+  pub reads : (b i r : ℕ) (x : Line) (o : Operand)
+      → b ∈ order
+      → LineAt G b i x
+      → ¬ Starts G join b x
+      → o ∈ line_inputs x
+      → FormedNames o r
+      → (join r ≡ none)
+        × ((a : ℕ) × (j : Option ℕ) × WrittenAt G join order r a j
+            × Above (skeleton parent) a b
+            × (a ≡ b → (k : ℕ) → j ≡ some k → k < i))
+  pub end_reads : (b r : ℕ) (c : Code) (o : Operand)
+      → b ∈ order
+      → get_elem? G.blocks b ≡ some c
+      → o ∈ end_inputs c.1
+      → FormedNames o r
+      → (join r ≡ none)
+        × ((a : ℕ) × (j : Option ℕ) × WrittenAt G join order r a j × Above (skeleton parent) a b)
+  pub no_self : (b i : ℕ) (d s : Reg) (a : ℕ × ℕ)
+      → b ∈ order
+      → LineAt G b i (plain (Inst.Move d (Operand.Reg s)))
+      → join s.id ≡ some a
+      → ¬ (s.id ≡ d.id)
+
+-- r is written once, at or above the block a
+abbrev pub Standing : Graph → (ℕ → Option (ℕ × ℕ)) → List ℕ → (ℕ → Option ℕ) → ℕ → ℕ → Type 0
+Standing G join order parent a r =
+    (join r ≡ none)
+    × ((a₀ : ℕ) × (j : Option ℕ) × WrittenAt G join order r a₀ j × Above (skeleton parent) a₀ a)
+
+-- the registers of an operand
+abbrev pub regs_of : Operand → List ℕ
+regs_of (Operand.Reg r) = [ r.id ]
+regs_of (Operand.Imm n) = []
+
+abbrev pub regs_of_all : List Operand → List ℕ
+regs_of_all [] = []
+regs_of_all (o ∷ os) = regs_of o ++ regs_of_all os
+
+-- the registers that a fact names on each side
+abbrev pub source_names : Fact → List ℕ
+source_names (same s o) = [ s ]
+source_names (is d i) = []
+source_names (within o k) = []
+source_names (tested t b) = []
+source_names never = []
+source_names (current e) = []
+source_names (loaded e o w a) = []
+
+abbrev pub target_names : Fact → List ℕ
+target_names (same s o) = regs_of o
+target_names (is d i) = d ∷ regs_of_all (inputs i)
+target_names (within o k) = regs_of o
+target_names (tested t b) = regs_of (lhs t) ++ regs_of (rhs t)
+target_names never = []
+target_names (current e) = []
+target_names (loaded e o w a) = regs_of o ++ regs_of_all (inputs (Inst.Lea record { id = 0 } a))
+
+-- r is written once, above the block b or in it before its row k
+abbrev pub Before : Graph → (ℕ → Option (ℕ × ℕ)) → List ℕ → (ℕ → Option ℕ) → ℕ → ℕ → ℕ → Type 0
+Before G join order parent b k r =
+    (join r ≡ none)
+    × ((a : ℕ) × (j : Option ℕ) × WrittenAt G join order r a j
+        × (Strict (skeleton parent) a b ⊎ ((a ≡ b) × ((i : ℕ) → j ≡ some i → i < k))))
+
+-- a join register that holds the same on both sides
+abbrev pub JoinFact : (ℕ → Option (ℕ × ℕ)) → Fact → Type 0
+JoinFact join (same s o) = (o ≡ Operand.Reg record { id = s }) × ((a : ℕ × ℕ) × (join s ≡ some a))
+JoinFact join (is d i) = ⊥
+JoinFact join (within o k) = ⊥
+JoinFact join (tested t b) = ⊥
+JoinFact join never = ⊥
+JoinFact join (current e) = ⊥
+JoinFact join (loaded e o w a) = ⊥
+
+mod _ (G G' : Graph) (join : ℕ → Option (ℕ × ℕ)) (order : List ℕ) (parent : ℕ → Option ℕ) (T : Tree)
+    (b : ℕ) where
+  -- what a fact names, where the source stands at row k of b and the target at row k'
+  abbrev pub Fine : ℕ → ℕ → Fact → Type 0
+  Fine k k' f =
+      (All (Before G join order parent b k) (source_names f)
+        × All (Before G' join order parent b k') (target_names f))
+      ⊎ JoinFact join f
+
+  -- a register that the line writes is no join register, or no fact here names it
+  abbrev pub WritesSource : List Fact → Line → Type 0
+  WritesSource local x = All (λ r. (join r ≡ none) ⊎ All (SourceFree r) local) (writes x)
+
+  abbrev pub WritesTarget : List Fact → List Line → Type 0
+  WritesTarget local ys =
+      All (λ y. All (λ r. (join r ≡ none) ⊎ All (TargetFree r) local) (writes y)) ys
+
+  -- A walk of a block in which each fact is told by what it names: the clear obligations of Walk
+  -- follow from the function being written once.
+  pub data DefWalk (e' : End) : End → ℕ → ℕ → List Fact → List Line → List Line → Type 0 where
+    dforgets : {e : End} {k k' : ℕ} {local kept : List Fact} {xs ys : List Line}
+        → All (λ f. f ∈ local) kept
+        → DefWalk e' e k k' kept xs ys
+        → DefWalk e' e k k' local xs ys
+    dline :
+        {e : End} {k k' : ℕ} {local : List Fact} {x : Inst} {xs ls : List Line} (fs gs : List Fact)
+        (ys : List Line)
+        → All (Visible T b local) fs
+        → Rule fs x ys gs
+        → All (Fine (k + 1) (k' + length ys)) gs
+        → WritesSource local (plain x)
+        → WritesTarget local ys
+        → DefWalk e' e (k + 1) (k' + length ys) (gs ++ local) xs ls
+        → DefWalk e' e k k' local (plain x ∷ xs) (ys ++ ls)
+    dgone :
+        {e : End} {k k' : ℕ} {local : List Fact} {x : Inst} {xs ls : List Line} (fs gs : List Fact)
+        → All (Visible T b local) fs
+        → Rule fs x [] gs
+        → All (Fine (k + 1) k') gs
+        → WritesSource local (plain x)
+        → DefWalk e' e (k + 1) k' (gs ++ local) xs ls
+        → DefWalk e' e k k' local (plain x ∷ xs) ls
+    dadds :
+        {e : End} {k k' : ℕ} {local : List Fact} {xs ls : List Line} (fs gs : List Fact)
+        (ys : List Line)
+        → All (Visible T b local) fs
+        → Adds fs ys gs
+        → All (Fine k (k' + length ys)) gs
+        → WritesTarget local ys
+        → DefWalk e' e k (k' + length ys) (gs ++ local) xs ls
+        → DefWalk e' e k k' local xs (ys ++ ls)
+    dstores :
+        {e : End} {k k' : ℕ} {local : List Fact} {x y : Inst} {xs ls : List Line}
+        (fs gs kept : List Fact) (n : ℕ)
+        → n ∈ T.names b
+        → All (Visible T b local) fs
+        → Writes fs x y n gs
+        → All (λ f. f ∈ local) kept
+        → All Stable kept
+        → All (NameFree n) kept
+        → All (Fine (k + 1) (k' + 1)) gs
+        → DefWalk e' e (k + 1) (k' + 1) (current n ∷ gs ++ kept) xs ls
+        → DefWalk e' e k k' local (plain x ∷ xs) (plain y ∷ ls)
+    dtakes : {e : End} {k k' : ℕ} {local : List Fact} {xs ys : List Line} (n : ℕ)
+        → n ∈ T.names b
+        → All (NameFree n) local
+        → DefWalk e' e k k' (current n ∷ local) xs ys
+        → DefWalk e' e k k' local xs ys
+    dcalls :
+        {e : End} {k k' : ℕ} {local : List Fact} {xs ls : List Line} (g : ℕ)
+        (args args' : List Operand) (rs : List ℕ) (fs : List Fact)
+        → All (Visible T b local) fs
+        → Passes fs args args'
+        → All Stable local
+        → WritesSource local (call g args rs)
+        → WritesTarget local (call g args' rs ∷ [])
+        → All (Before G join order parent b (k + 1)) rs
+        → All (Before G' join order parent b (k' + 1)) rs
+        → DefWalk e' e
+            (k + 1)
+            (k' + 1)
+            (map (λ r. same r (Operand.Reg record { id = r })) rs ++ local)
+            xs ls
+        → DefWalk e' e k k' local (call g args rs ∷ xs) (call g args' rs ∷ ls)
+    dends : {e : End} {k k' : ℕ} {local : List Fact}
+        → All (λ f. f ∈ local) (T.facts b)
+        → Ends T b local e e'
+        → DefWalk e' e k k' local [] []
+    dunreached : {e : End} {k k' : ℕ} {local : List Fact} {xs ys : List Line}
+        → never ∈ local
+        → DefWalk e' e k k' local xs ys
+    -- the rest of the block is walked by hand, with its clear obligations shown
+    dwalk : {e : End} {k k' : ℕ} {local : List Fact} {xs ys : List Line}
+        → Walk T b G e' e local xs ys
+        → DefWalk e' e k k' local xs ys
+
+-- the register holds the same on both sides
+abbrev pub same_fact : ℕ → Fact
+same_fact r = same r (Operand.Reg record { id = r })
+
+abbrev pub sames : List ℕ → List Fact
+sames rs = map same_fact rs
+
+-- ---- the tree of a function: each block lists what its lines write, and a block's entry is what
+-- its start moves read
+abbrev pub unjoined : (ℕ → Option (ℕ × ℕ)) → List ℕ → List ℕ
+unjoined join [] = []
+unjoined join (r ∷ rs) = elim (join r) [ none ↦ r ∷ unjoined join rs | some a ↦ unjoined join rs ]
+
+-- the register that a line moves to its holder, if it starts block b
+abbrev pub start_of : (ℕ → Option (ℕ × ℕ)) → ℕ → Line → List ℕ
+start_of join b (plain (Inst.Move d (Operand.Reg s))) = elim (join s.id) [
+  | none ↦ []
+  | some a ↦ cond (eqb a.0 b) (cond (eqb a.1 d.id) [ s.id ] []) []
+]
+start_of join b (plain (Inst.Move d (Operand.Imm n))) = []
+start_of join b (plain Inst.Nop) = []
+start_of join b (plain (Inst.Bin v₁ v₂ v₃ v₄ v₅)) = []
+start_of join b (plain (Inst.Div v₁ v₂ v₃ v₄ v₅)) = []
+start_of join b (plain (Inst.Un v₁ v₂ v₃ v₄)) = []
+start_of join b (plain (Inst.Zext v₁ v₂ v₃)) = []
+start_of join b (plain (Inst.Sext v₁ v₂ v₃ v₄)) = []
+start_of join b (plain (Inst.AssumeFits v₁ v₂ v₃)) = []
+start_of join b (plain (Inst.AssumeIs v₂ v₃ v₁)) = []
+start_of join b (plain (Inst.Set v₁ v₂)) = []
+start_of join b (plain (Inst.Select v₁ v₂ v₃ v₄)) = []
+start_of join b (plain (Inst.Lea v₁ v₂)) = []
+start_of join b (plain (Inst.Load v₁ v₂ v₃)) = []
+start_of join b (plain (Inst.Store v₁ v₂ v₃)) = []
+start_of join b (plain (Inst.Copy v₁ v₂ v₃ v₄)) = []
+start_of join b (plain (Inst.Bulk v₁ v₂ v₃ v₄)) = []
+start_of join b (plain (Inst.FloatBin v₁ v₂ v₃ v₄ v₅)) = []
+start_of join b (plain (Inst.Three v₁ v₃ v₄ v₅ v₂)) = []
+start_of join b (plain (Inst.Block v₁ hi v₃ v₄ v₅ v₂)) = []
+start_of join b (plain (Inst.Lanes v₁ v₂ v₃ v₄ v₅)) = []
+start_of join b (plain (Inst.Address v₃ v₂)) = []
+start_of join b (plain (Inst.FloatNeg v₁ v₂ v₃)) = []
+start_of join b (plain (Inst.IntToFloat v₁ v₂ v₃ v₄)) = []
+start_of join b (plain (Inst.FloatToInt v₁ v₂ v₃ v₄)) = []
+start_of join b (plain (Inst.FloatToFloat v₁ v₂ v₃)) = []
+start_of join b (plain (Inst.Call v₁ v₂ v₃)) = []
+start_of join b (plain (Inst.Havoc v₁)) = []
+start_of join b (call g args results) = []
+
+-- the register of a line that computes a word that turns on registers alone
+abbrev pub pure_out : Inst → Option ℕ
+pure_out Inst.Nop = none
+pure_out (Inst.Move v₁ v₂) = some v₁.id
+pure_out (Inst.Bin v₁ v₂ v₃ v₄ v₅) = some v₃.id
+pure_out (Inst.Div v₁ v₂ v₃ v₄ v₅) = some v₃.id
+pure_out (Inst.Un v₁ v₂ v₃ v₄) = some v₃.id
+pure_out (Inst.Zext v₁ v₂ v₃) = some v₂.id
+pure_out (Inst.Sext v₁ v₂ v₃ v₄) = some v₃.id
+pure_out (Inst.AssumeFits v₁ v₂ v₃) = some v₂.id
+pure_out (Inst.AssumeIs v₂ v₃ v₁) = some v₂.id
+pure_out (Inst.Set v₁ v₂) = some v₂.id
+pure_out (Inst.Select v₁ v₂ v₃ v₄) = some v₂.id
+pure_out (Inst.Lea v₁ v₂) = some v₁.id
+pure_out (Inst.Load v₁ v₂ v₃) = none
+pure_out (Inst.Store v₁ v₂ v₃) = none
+pure_out (Inst.Copy v₁ v₂ v₃ v₄) = none
+pure_out (Inst.Bulk v₁ v₂ v₃ v₄) = none
+pure_out (Inst.FloatBin v₁ v₂ v₃ v₄ v₅) = some v₃.id
+pure_out (Inst.Three v₁ v₃ v₄ v₅ v₂) = some v₃.id
+pure_out (Inst.Block v₁ hi v₃ v₄ v₅ v₂) = some v₃.id
+pure_out (Inst.Lanes v₁ v₂ v₃ v₄ v₅) = some v₃.id
+pure_out (Inst.Address v₃ v₂) = some v₃.id
+pure_out (Inst.FloatNeg v₁ v₂ v₃) = some v₂.id
+pure_out (Inst.IntToFloat v₁ v₂ v₃ v₄) = some v₃.id
+pure_out (Inst.FloatToInt v₁ v₂ v₃ v₄) = some v₃.id
+pure_out (Inst.FloatToFloat v₁ v₂ v₃) = some v₂.id
+pure_out (Inst.Call v₁ v₂ v₃) = none
+pure_out (Inst.Havoc v₁) = none
+
+-- what such a line tells below it: the line's value, unless the line reads a join register
+abbrev pub is_line : (ℕ → Option (ℕ × ℕ)) → ℕ → Line → List Fact
+is_line join b (call g args results) = []
+is_line join b (plain x) = elim (pure_out x) [
+  | none ↦ []
+  | some d ↦ elim (join d) [
+    | some a ↦ []
+    | none ↦ elim (start_of join b (plain x)) [ [] ↦ [ is d x ] | r ∷ rs ↦ [] ]
+  ]
+]
+
+-- what a line of the source lists in the tree, and what a line of the target does
+abbrev pub line_sames : (ℕ → Option (ℕ × ℕ)) → Line → List Fact
+line_sames join y = sames (unjoined join (writes y))
+
+abbrev pub lines_sames : (ℕ → Option (ℕ × ℕ)) → List Line → List Fact
+lines_sames join [] = []
+lines_sames join (l ∷ ls) = line_sames join l ++ lines_sames join ls
+
+abbrev pub lines_told : (ℕ → Option (ℕ × ℕ)) → ℕ → List Line → List Fact
+lines_told join b [] = []
+lines_told join b (l ∷ ls) = is_line join b l ++ lines_told join b ls
+
+-- what a line that stays lists
+abbrev pub line_facts : (ℕ → Option (ℕ × ℕ)) → ℕ → Line → List Fact
+line_facts join b y = line_sames join y ++ is_line join b y
+
+abbrev pub opens_of : (ℕ → Option (ℕ × ℕ)) → ℕ → List Line → List ℕ
+opens_of join b [] = []
+opens_of join b (l ∷ ls) = start_of join b l ++ opens_of join b ls
+
+abbrev pub block_lines : Graph → ℕ → List Line
+block_lines G b = elim (get_elem? G.blocks b) [ none ↦ [] | some c ↦ c.0 ]
+
+abbrev pub params_at : Graph → ℕ → List ℕ
+params_at G b = cond (eqb b 0) G.params []
+
+-- what a block of G lists, and what G has where the block starts
+abbrev pub listed_of : Graph → Graph → (ℕ → Option (ℕ × ℕ)) → ℕ → List Fact
+listed_of G G' join b =
+    sames (unjoined join (params_at G b))
+    ++ (lines_sames join (block_lines G b) ++ lines_told join b (block_lines G' b))
+
+abbrev pub entered_of : Graph → (ℕ → Option (ℕ × ℕ)) → ℕ → List Fact
+entered_of G join b = sames (params_at G b ++ opens_of join b (block_lines G b))
+
+-- whether the block is one of the walk
+abbrev pub has : List ℕ → ℕ → Bool
+has [] b = false
+has (x ∷ xs) b = cond (eqb x b) true (has xs b)
+
+-- The tree of a walk: a block outside the order has no parent and no facts, and no run comes there.
+abbrev pub tree_of :
+    List ℕ → (ℕ → Option ℕ) → (ℕ → List Fact) → (ℕ → List Fact) → (ℕ → List ℕ) → Tree
+tree_of order parent facts entry names = record {
+  parent = λ b. cond (has order b) (parent b) none;
+  facts = λ b. cond (has order b) (facts b) [];
+  entry = λ b. cond (has order b) (entry b) [ never ];
+  names = names;
+}
+
+-- G' rewrites G along the tree: each fact of a block names what stands there, and each block's
+-- lines walk to its new lines.
+pub record Defined (G G' : Graph) (join : ℕ → Option (ℕ × ℕ)) (order : List ℕ)
+    (parent : ℕ → Option ℕ) : Type 0 where
+  pub area : G'.area ≡ G.area
+  pub params : G'.params ≡ G.params
+  pub formed : Scoped G join order parent
+  pub target_once : Once G' join order
+  pub facts : ℕ → List Fact
+  pub entry : ℕ → List Fact
+  pub names : ℕ → List ℕ
+  pub first : (area : ℕ) (ρ : Regs) (m : Mem)
+      → Sound area ρ m
+      → (ε : Names) × AllHold area ρ ρ ε m (entry 0)
+  pub stable : (b : ℕ) → All Stable (facts b)
+  pub told : (a : ℕ) (f : Fact)
+      → a ∈ order
+      → f ∈ facts a
+      → All (Standing G join order parent a) (source_names f)
+        × All (Standing G' join order parent a) (target_names f)
+  pub nameless : (a b : ℕ) → All (λ f. All (λ x. NameFree x f) (names b)) (facts a)
+  pub starts : (b : ℕ) (c : Code)
+      → b ∈ order
+      → get_elem? G.blocks b ≡ some c
+      → All (Fine G G' join order parent (tree_of order parent facts entry names) b 0 0) (entry b)
+  pub blocks : (b : ℕ) (c : Code)
+      → b ∈ order
+      → get_elem? G.blocks b ≡ some c
+      → (c' : Code) × (get_elem? G'.blocks b ≡ some c')
+        × DefWalk G G' join order parent
+            (tree_of order parent facts entry names)
+            b c'.1 c.1 0 0
+            (entry b)
+            c.0 c'.0
+  pub others : (b : ℕ) (c : Code)
+      → has order b ≡ false
+      → get_elem? G.blocks b ≡ some c
+      → (c' : Code) × (get_elem? G'.blocks b ≡ some c')
+  pub wordy : (b : ℕ) (c' : Code) → get_elem? G'.blocks b ≡ some c' → All Wordy c'.0
+
+-- the tree of G and G': what each block lists, and one name for memory
+abbrev pub tree_for : Graph → Graph → (ℕ → Option (ℕ × ℕ)) → List ℕ → (ℕ → Option ℕ) → Tree
+tree_for G G' join order parent =
+    tree_of order parent (listed_of G G' join) (entered_of G join) λ b. [ 0 ]
+
+-- ---- lines that move up the tree
+mod _ (G G' : Graph) (join : ℕ → Option (ℕ × ℕ)) (order : List ℕ) (parent : ℕ → Option ℕ) (T : Tree)
+    (b : ℕ) (c' : Code) where
+  -- what lets the line go from this block: its word stands in the block above
+  pub record Gone (x : Inst) (d : ℕ) : Type 0 where
+    pub h : ℕ
+    pub above : Strict T h b
+    pub tells : is d x ∈ T.facts h
+    pub stands : (k' : ℕ) → Before G' join order parent b k' d
+    pub free : join d ≡ none
+    pub pure : pure_out x ≡ some d
+
+  -- what lets a line come to this block: it runs wherever its inputs stand, and reads what stands
+  -- before its row
+  pub record Comes (y : Inst) (d : ℕ) : Type 0 where
+    pub total : (area : ℕ) (ρ' : Regs) (m : Mem)
+        → Sound area ρ' m
+        → (v : ℕ) × (effect area ρ' m y ≡ some (set d v))
+    pub pure : pure_out y ≡ some d
+    pub free : join d ≡ none
+    pub no_start : start_of join b (plain y) ≡ []
+    pub reads : (k' : ℕ)
+        → get_elem? c'.0 k' ≡ some (plain y)
+        → All (Before G' join order parent b k') (regs_of_all (inputs y))
+
+  -- a fact told in a block above, or in this block before row k'
+  abbrev pub ToldBefore : ℕ → ℕ × Inst → Type 0
+  ToldBefore k' p =
+      ((h : ℕ) × Strict T h b × (is p.0 p.1 ∈ T.facts h))
+      ⊎ ((is p.0 p.1 ∈ T.facts b)
+          × ((i : ℕ) × (z : Line) × (i < k')
+              × (get_elem? c'.0 i ≡ some z)
+              × (is p.0 p.1 ∈ is_line join b z)))
+
+  -- what lets a store take another operand: lines told here or above, and under them one address
+  -- and the same bytes
+  pub record Restored (w : Width) (a : Addr) (s s' : Operand) (ls : List Line) : Type 0 where
+    pub lines : List (ℕ × Inst)
+    pub alike : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+        → Under
+            (sames (regs_of_all (inputs (Inst.Store w a s)))
+              ++ map (λ (p : ℕ × Inst). is p.0 p.1) lines)
+            area ρ ρ' ε m
+        → (address area ρ a ≡ address area ρ' a)
+          × (truncate (width w) (operand ρ s) ≡ truncate (width w) (operand ρ' s'))
+    pub stands : (done' : List Line)
+        → c'.0 ≡ done' ++ (plain (Inst.Store w a s') ∷ ls)
+        → All (ToldBefore (length done')) lines
+
+  pub data Raised : List Line → List Line → Type 0 where
+    ends : Raised [] []
+    stays : (xs : List Line) {ys ls : List Line} → Raised ys ls → Raised (xs ++ ys) (xs ++ ls)
+    leaves :
+        (x : Inst) (d : ℕ) {ys ls : List Line} → Gone x d → Raised ys ls → Raised (plain x ∷ ys) ls
+    comes :
+        (y : Inst) (d : ℕ) {ys ls : List Line} → Comes y d → Raised ys ls → Raised ys (plain y ∷ ls)
+    skips : {ys ls : List Line} → Raised ys ls → Raised (plain Inst.Nop ∷ ys) ls
+    restores : (w : Width) (a : Addr) (s s' : Operand) {ys ls : List Line}
+        → Restored w a s s' ls
+        → Raised ys ls
+        → Raised (plain (Inst.Store w a s) ∷ ys) (plain (Inst.Store w a s') ∷ ls)
+
+pub record Hoisted (G G' : Graph) (join : ℕ → Option (ℕ × ℕ)) (order : List ℕ)
+    (parent : ℕ → Option ℕ) : Type 0 where
+  pub scoped : Scoped G join order parent
+  pub target_once : Once G' join order
+  pub area : G'.area ≡ G.area
+  pub params : G'.params ≡ G.params
+  -- what stands above a block in G stands above it in G'
+  pub mirror : (b : ℕ)
+      → b ∈ order
+      → (r : ℕ) → Before G join order parent b 0 r
+      → Before G' join order parent b 0 r
+  pub told : (a : ℕ) (f : Fact)
+      → a ∈ order
+      → f ∈ listed_of G G' join a
+      → All (Standing G' join order parent a) (target_names f)
+  pub blocks : (b : ℕ) (c : Code) (inside : b ∈ order) (at : get_elem? G.blocks b ≡ some c)
+      → (c' : Code) × (get_elem? G'.blocks b ≡ some c')
+        × (c'.1 ≡ c.1)
+        × Raised G G' join order parent (tree_for G G' join order parent) b c' c.0 c'.0
+  pub others : (b : ℕ) (c : Code)
+      → has order b ≡ false
+      → get_elem? G.blocks b ≡ some c
+      → (c' : Code) × (get_elem? G'.blocks b ≡ some c')
+  pub wordy : (b : ℕ) (c' : Code) → get_elem? G'.blocks b ≡ some c' → All Wordy c'.0

@@ -1,0 +1,293 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Checked jobs and their results make a rewrite.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Internal.Index use Every, IsDeclaredBy
+from Rattle.layout.specs.Internal.Memos use Has
+from Rattle.mir_optimizer.specs.Lemmas.Calls use has_callee, source_at
+from Rattle.mir_optimizer.specs.Lemmas.OnJobs.Results use in_slice
+from Rattle.mir_optimizer.specs.Lemmas.TermTables.Terms use callee_of-instance
+from Rattle.mir_optimizer.specs.Steps.Resolving use KnowsAmong
+from Rattle.mir_optimizer.specs.Terms use Fits, HasContext, IsInstance, callee_of
+from Rattle.mir_optimizer.specs.Types.WavesJobs use Jobs
+from Rattle.mir_optimizer.specs.Valid.Jobs use IsValidJobs, of_Jobs
+from Rattle.mir_optimizer.specs.Waves.Calls use StartsFrom
+from Rattle.mir_optimizer.specs.Waves.Jobs use HasJob, HasJobs, IsDone, IsJob, World
+from Rattle.mir_optimizer.specs.Waves.Results use
+    AreChecked, AreIds, DescribesJob, Gathers, LeavesOut
+from Rattle.mir_optimizer.types use waves-jobs-Job as Job, waves-node-Done as Done
+from Rattle.rewrite.specs.Internal.Rewrite use
+    Includes, IsChanged, IsDescribed, IsRewrite, Item, Rewrites, Suits, has_id
+from Rattle.rewrite.specs.Lemmas.Ids use has_own_id, item_with
+from Rattle.rewrite.specs.Rewrite use Rewrite
+from Rattle.std_lemmas.specs.Maps use get
+from RattleDenotation.Context use Context
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use Declarations, Environment
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Copying use Instances
+from RattleMirOptimizer.Inlined use origin
+from RattleTables.Table use IsIn
+from RattleUsable.Conditions use Each
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, Option as Maybe, none, none as None, some, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+by_test : {Goal : Type 0} (test : Bool) → (test ≡ true → Goal) → (test ≡ false → Goal) → Goal
+by_test true holds _ = holds refl
+by_test false _ fails = fails refl
+
+abbrev instance_job : FunctionId → Option (Option Job) → Maybe Job
+instance_job id (Some (Some job)) = cond (eqb job.id id && job.is_instance) (some job) none
+instance_job _ _ = none
+
+abbrev job_at : Jobs → FunctionId → (node : Option ℕ) → Maybe Job
+job_at jobs id (Some node) = instance_job id (get_elem? jobs.jobs node)
+job_at _ _ None = none
+
+abbrev callee_in : Context → Maybe Job → Maybe Callee
+callee_in c (some job) = callee_of c job.instance
+callee_in _ none = none
+
+abbrev instances_of : Jobs → Context → Instances
+instances_of jobs c id = callee_in c (job_at jobs id (get eqb jobs.nodes.now id))
+
+record IsMade (jobs : Jobs) (id : FunctionId) : Type 0 where
+  node : ℕ
+  job : Job
+  is_job : IsJob jobs node job
+  has_id : job.id ≡ id
+  is_instance : job.is_instance ≡ true
+
+is_made : (jobs : Jobs) (c : Context) (id : FunctionId) (node : Option ℕ)
+    → is_some (callee_in c (job_at jobs id node)) ≡ true
+    → IsMade jobs id
+is_made _ _ _ None never = absurd (cc only never)
+is_made jobs c id (Some node) exists = by_job _ refl exists
+  where
+    by_job : (found : Option (Option Job))
+        → get_elem? jobs.jobs node ≡ found
+        → is_some (callee_in c (instance_job id found)) ≡ true
+        → IsMade jobs id
+    by_job (Some (Some job)) is_job has =
+        by_test (eqb job.id id && job.is_instance)
+          (λ both. record {
+            node = node;
+            job = job;
+            is_job = is_job;
+            has_id = grind_qf only both;
+            is_instance = grind_qf only both;
+          })
+          λ neither. absurd (cc only (rw neither at has))
+    by_job (Some None) _ never = absurd (cc only never)
+    by_job None _ never = absurd (cc only never)
+
+-- What `rewrite_from` has seen.
+pub record IsMadeOf (jobs : Jobs) (done : List Done) (it : Rewrite) : Type 0 where
+  pub knows_statics : KnowsAmong jobs.statics jobs.declarations.now.list
+  pub are_done : (w : World) → HasJobs w jobs → Every (IsDone w jobs) done
+  pub has_limits : it.limits ≡ jobs.terms.now.0.0
+  pub has_sources : it.sources ≡ jobs.sources
+  pub has_declarations : it.declarations ≡ jobs.declarations.now.list
+  pub named : List ℕ
+  pub gathers : Gathers done it.changed named
+  pub changed_ids : ℕ → Bool
+  pub are_changed : AreIds it.changed changed_ids
+  pub are_checked : AreChecked jobs changed_ids
+  pub mentions : LeavesOut changed_ids named it.mentioned
+  pub has_items : (declarations : Declarations)
+      → Every (IsDeclaredBy declarations) jobs.declarations.now.list
+      → Each (Has declarations) jobs.terms.now.0.1
+  pub has_context : HasContext jobs.terms.now
+  pub are_described : Every (DescribesJob jobs) it.exposed
+
+mod _ {jobs : Jobs} ⦃valid : IsValidJobs jobs⦄ {done : List Done} {it : Rewrite}
+    (made : IsMadeOf jobs done it) {source : Program} (suits : Suits it source) where
+  are_declared : Every (IsDeclaredBy source.declarations) jobs.declarations.now.list
+  are_declared = rw (← made.has_declarations) suits.has_declarations
+
+  mod _ (values : Environment)
+      (fits : Fits
+        (record { declarations = source.declarations; environment = values })
+        jobs.terms.now) where
+    abbrev context : Context
+    context = record { declarations = source.declarations; environment = values }
+
+    abbrev own : Instances
+    own = instances_of jobs context
+
+    are_defined : (id : FunctionId) → is_some (own id) ≡ true → has_id it.changed id ≡ true
+    are_defined id exists =
+        let maker = is_made jobs context id _ exists in
+        let new = made.are_checked maker.node maker.job maker.is_job maker.is_instance in
+        sym (made.are_changed id) ∙ rw maker.has_id at new.1
+
+    is_new : (id : FunctionId) → is_some (own id) ≡ true → source.functions id ≡ none
+    is_new id exists =
+        let maker = is_made jobs context id _ exists in
+        let new = made.are_checked maker.node maker.job maker.is_job maker.is_instance in
+        let (item, listed, same) = item_with it.changed id (are_defined id exists) in
+        rw (← same)
+          (suits.are_new item listed (rw (same, made.has_sources) (rw maker.has_id at new.0)))
+
+    includes_own : Includes it source own own
+    includes_own = (λ _ _ same. same, λ id exists. by_instance id exists (own id) (is_new id))
+      where
+        by_instance : (id : FunctionId)
+            → is_some (source.functions id) ≡ true
+            → (found : Maybe Callee) → (is_some found ≡ true → source.functions id ≡ none)
+            → found ≡ none
+        by_instance _ _ none _ = refl
+        by_instance _ exists (some _) missing = absurd (cc only (rw (missing refl) at exists))
+
+    abbrev world : Instances → World
+    world all = record { source = source; instances = all; values = values }
+
+    record IsFor (job : Job) (callee : Callee) : Type 0 where
+      has_term : IsInstance context job.instance callee
+      is_own : (all : Instances)
+          → Includes it source all own
+          → all job.id ≡ cond job.is_instance (some callee) none
+      is_origin : origin (cond job.is_instance (some callee) none) job.id ≡ callee
+      is_old : job.is_instance ≡ cond (has_id it.sources job.id) false true
+
+    mod _ (node : ℕ) (job : Job) (is_job : IsJob jobs node job) where
+      start :
+          (first : Item) × (get_elem? jobs.sources job.source ≡ Some first)
+          × StartsFrom jobs.terms.now job first
+      start = source_at _ job.source jobs.sources (valid.has_sources node job is_job)
+
+      abbrev callee : Callee
+      callee = (has_callee start.2.has_callee context fits).0
+
+      source_is_listed : IsIn start.0 it.sources
+      source_is_listed = rw made.has_sources (in_slice _ job.source start.1)
+
+      is_for : IsFor job callee
+      is_for =
+          let (_, has_term, same_id, no_arguments) = has_callee start.2.has_callee context fits in
+          by_test job.is_instance
+            (λ is_instance.
+              let both : eqb job.id job.id && job.is_instance ≡ true = grind_qf only is_instance in
+              let is_own : own job.id ≡ some callee =
+                rw ((of_Jobs jobs).are_found node job is_job, is_job, both)
+                  (callee_of-instance context job.instance callee has_term) in
+              record {
+                has_term = has_term;
+                is_own = λ _ includes. rw is_instance (includes.0 job.id callee is_own);
+                is_origin = rw is_instance refl;
+                is_old =
+                    rw (made.has_sources, (made.are_checked node job is_job is_instance).0)
+                      is_instance;
+              })
+            λ is_plain.
+              let kept = start.2.keeps_id is_plain in
+              record {
+                has_term = has_term;
+                is_own = λ _ includes. rw is_plain (
+                    includes.1 job.id
+                      (rw kept (ap is_some (suits.has_sources.each start.0 source_is_listed))));
+                is_origin = rw is_plain λ i. record {
+                  id = (kept ∙ sym same_id) i;
+                  generic_args = sym (no_arguments is_plain) i;
+                };
+                is_old = rw (kept, has_own_id it.sources start.0 source_is_listed) is_plain;
+              }
+
+      is_origin :
+          (all : Instances) → Includes it source all own → origin (all job.id) job.id ≡ callee
+      is_origin all includes = rw (is_for.is_own all includes) is_for.is_origin
+
+      has_job : (all : Instances) → Includes it source all own → HasJob (world all) jobs job
+      has_job all includes =
+          let same_id = (has_callee start.2.has_callee context fits).2 in
+          record {
+            has_term = rw (is_origin all includes) is_for.has_term;
+            is_instance =
+                rw (is_for.is_own all includes)
+                  (by_test job.is_instance (λ holds. rw holds refl) λ fails. rw fails refl);
+            has_source = λ item found.
+                let same : item ≡ start.0 = cc only (found, start.1) in
+                rw (is_origin all includes, same_id, same)
+                  (suits.has_sources.each start.0 source_is_listed);
+          }
+
+    has_jobs : (all : Instances) → Includes it source all own → HasJobs (world all) jobs
+    has_jobs all includes = record {
+      has_terms = fits;
+      has_declarations = are_declared;
+      has_statics =
+          made.knows_statics source.statics (rw (← made.has_declarations) suits.has_statics);
+      each = λ node job is_job. has_job node job is_job all includes;
+    }
+
+    is_done : (all : Instances) (result : Done)
+        → Includes it source all own
+        → IsIn result done
+        → IsDone (world all) jobs result
+    is_done all result includes = (made.are_done (world all) (has_jobs all includes)).each result
+
+    is_changed : (new : Item) → IsIn new it.changed → IsChanged it source own new
+    is_changed new listed =
+        let kept = made.gathers.are_kept.each new listed in
+        let mine = is_done own kept.result includes_own kept.is_listed in
+        let same : mine.job.id ≡ new.id = mine.has_id ∙ kept.has_id in
+        record {
+          is_instance = rw (← same) (
+              (has_job _ mine.job mine.is_job own includes_own).is_instance
+              ∙ (is_for _ mine.job mine.is_job).is_old);
+          derived = λ all includes.
+              let alike : origin (own new.id) new.id ≡ origin (all new.id) new.id = rw (← same) (
+                is_origin _ mine.job mine.is_job own includes_own
+                ∙ sym (is_origin _ mine.job mine.is_job all includes)) in
+              rw (alike, ← kept.has_id, ← kept.has_function)
+                (is_done all kept.result includes kept.is_listed).stands;
+          names = λ functions (has_changed, has_others). rw (← kept.has_function) (
+              mine.names functions (record {
+                each = λ id named. elim (made.mentions id (kept.has_names.each id named)) [
+                  | inl known ↦
+                      let (item, is_in, has_it) =
+                        item_with it.changed id (sym (made.are_changed id) ∙ known) in
+                      rw (← has_it) (ap is_some (has_changed.each item is_in))
+                  | inr mentioned ↦ has_others id (suits.has_mentioned.each id mentioned)
+                ];
+              }));
+        }
+
+    is_described : (new : Item) → IsIn new it.exposed → IsDescribed source own new
+    is_described new listed =
+        let mine = made.are_described.each new listed in
+        let first = start mine.node mine.job mine.is_job in
+        let known = is_for mine.node mine.job mine.is_job in
+        (callee mine.node mine.job mine.is_job,
+          rw (mine.has_id, mine.is_instance) at (known.is_own own includes_own),
+          rw (has_callee first.2.has_callee context fits).2
+            (ap is_some (suits.has_sources.each first.0 (source_is_listed _ _ mine.is_job))),
+          mine.describes context fits _ known.has_term)
+
+    rewrites : Rewrites it source
+    rewrites = record {
+      own = own;
+      are_defined = are_defined;
+      each = record { each = is_changed };
+      are_described = record { each = is_described };
+    }
+
+pub is_rewrite : {jobs : Jobs} ⦃valid-jobs : IsValidJobs jobs⦄ {done : List Done} {it : Rewrite}
+    → IsMadeOf jobs done it
+    → IsRewrite it
+is_rewrite made = record {
+  within = λ source suits.
+      let (values, (fits, _)) =
+        made.has_context source.declarations suits.is_for_x86 (suits.has_limits ∙ made.has_limits,
+          made.has_items source.declarations (are_declared made suits)) in
+      rewrites made suits values fits;
+}

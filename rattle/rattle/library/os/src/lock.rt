@@ -1,0 +1,99 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The lock of `std`'s mutex. Running threads may go first, and still none starves (proved only with a level).
+//!
+//! A thread that can't barge in, by spinning or yielding, joins a queue. At its head it takes the seat and leaves the
+//! queue, and only the thread in the seat sleeps on the lock. Once that one has lost too often, it is handed the lock.
+//! So no node outlives `acquire`, and `release` never waits.
+//!
+//! Putting a word in front of a queue follows Dice and Kogan's Fissile Locks.
+
+pub(crate) mod queue;
+pub(crate) mod word;
+
+/// How often a thread tries to barge in. With its pauses, that should outlast a wake-up, which a holder makes
+/// when it leaves the seat.
+const TRIES: usize = 16;
+
+/// How often it may then yield instead of joining the queue, which takes three wake-ups a step.
+const YIELDS: usize = 16;
+
+/// How many races the thread in the seat will lose.
+const PATIENCE: usize = 16;
+
+#[derive(Drop)]
+#[repr(C)]
+pub struct RawLock {
+    pub(crate) word: u32,
+    pub(crate) seat: u32,
+    pub(crate) tail: *mut u32,
+}
+
+pub const fn unlocked<level l>() -> RawLock
+    logic l
+    ensures* { specs.fact (result-mir ≡ specs.lock.unlocked_lock {l}) }
+{
+    RawLock { word: 0, seat: 0, tail: 0 as *mut u32 }
+}
+
+pub unsafe fn acquire(lock: *mut RawLock)
+    spec rows { specs.locking.Acquires }
+{
+    unsafe {
+        if !word::try_lock(&raw mut (*lock).word) {
+            contend(lock, TRIES);
+        }
+    }
+}
+
+/// The same, for a thread that the holder may just have woken. It doesn't spin, since it may have taken the
+/// holder's core.
+pub unsafe fn reacquire(lock: *mut RawLock)
+    spec rows { specs.locking.Acquires }
+{
+    unsafe {
+        if !word::try_lock(&raw mut (*lock).word) {
+            contend(lock, 0);
+        }
+    }
+}
+
+/// Takes a lock that has no level, unless that would mean waiting.
+pub unsafe fn try_acquire(lock: *mut RawLock) -> bool
+    spec rows { specs.locking.Tries }
+{
+    unsafe { word::try_lock(&raw mut (*lock).word) }
+}
+
+pub unsafe fn release(lock: *mut RawLock)
+    spec rows { specs.locking.Releases }
+{
+    unsafe { word::give(&raw mut (*lock).word) }
+}
+
+unsafe fn contend(lock: *mut RawLock, tries: usize)
+    spec rows { specs.locking.Contends }
+{
+    unsafe {
+        let word = &raw mut (*lock).word;
+        if word::barge(word, tries) {
+            return;
+        }
+
+        let seat = &raw mut (*lock).seat;
+        if word::stand_by(word, seat, YIELDS) {
+            return;
+        }
+
+        let tail = &raw mut (*lock).tail;
+        let mut flags: [u32; 2] = [0, 0];
+        let node = &raw mut flags as *mut u32;
+
+        queue::enqueue(tail, node);
+        word::demand(seat);
+        queue::dequeue(tail, node);
+        word::claim(word, PATIENCE);
+        word::give(seat);
+    }
+}

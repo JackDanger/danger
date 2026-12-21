@@ -1,0 +1,658 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks that nothing disturbs a place while it is borrowed.
+//!
+//! A loan is alive where an origin that it flows to is live. It is out from its borrow on, for as long
+//! as it stays alive and its path still leads to what was borrowed.
+
+pub mod escapes;
+pub mod liveness;
+pub mod paths;
+mod threats;
+mod wide;
+
+ghost { from Rattle.borrowck.specs.Ids.Body use AreOf, body_of };
+ghost {
+  from Rattle.borrowck.specs.Ids.Facts use
+    HasPlace, HasStep, IsAccess, IsControl, IsLoan, IsSearch, IsStep
+};
+ghost { from Rattle.borrowck.specs.Ids.Tables use Grows };
+ghost { from Rattle.borrowck.specs.Ids.Walk use Agree };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::context::Context;
+use crate::facts::Facts;
+use crate::facts::graph::{Access, Action, Control, Step};
+use crate::facts::places::Projection;
+use crate::ids::{LoanId, LocalId, OriginId, PlaceId, StepId, key};
+use crate::loans::liveness::{Liveness, StepSet};
+use crate::loans::paths::{Flows, alive_by_path};
+use crate::loans::threats::Threats;
+use crate::loans::wide::Wide;
+use crate::origins::Holder;
+use crate::range::IdRange;
+use crate::regions::unheld::Unheld;
+use crate::tables::Tables;
+use crate::tables::table::Table;
+use crate::{Error, LoanKind, Use};
+use base::{Id, Span};
+use limits::{CONFLICTS_TO_REPORT, ORIGINS_TO_SHARE_A_SEARCH, STEPS_TO_LIST_THREATS};
+
+#[derive(Clone, Copy)]
+pub struct Loan {
+    pub kind: LoanKind,
+    pub place: PlaceId,
+    pub local: LocalId,
+    pub origin: OriginId,
+    pub issued: StepId,
+}
+
+#[derive(Drop)]
+pub struct Loans {
+    liveness: Liveness,
+    /// Those that had to be followed path by path.
+    pub by_path: Vec<LoanId>,
+    /// Made for the first of those.
+    flows: Option<Flows>,
+
+    /// The current loan is alive at each step of these, or everywhere if the caller gets it.
+    alive: Vec<StepSet>,
+    /// Which of those had the step that was last looked up, or 0. The next lookup starts there.
+    last_alive: usize,
+    reaches_caller: bool,
+    wide: Wide,
+    threats: Threats,
+
+    /// The last search that came to each label. A loan has three searches, which count from 1.
+    visitors: Table<key::Label, u64>,
+
+    pending: Table<key::Row, StepId>,
+}
+
+/// Those that are written after `first` and before `end`.
+#[inline]
+fn steps_after(first: StepId, end: StepId) -> IdRange<key::Step>
+    ensures { result.end ≡ end }
+{
+    if first.index() < end.index() {
+        IdRange::new(Id::new(first.index() + 1), end)
+    } else {
+        IdRange::new(end, end)
+    }
+}
+
+/// Whether the loan stays in one local, which is moved before any jump or other access to the
+/// lender. Most loans are like that.
+#[inline]
+fn is_brief(facts: &Facts, tables: &Tables, loan: Loan) -> bool
+    requires agree { Agree facts.now tables.now }
+    requires loan { IsLoan facts.now loan }
+{
+    let (Holder::Local { local, .. }, None) = (
+        tables.holder(loan.origin),
+        tables.last_flow_from(loan.origin),
+    ) else {
+        return false;
+    };
+
+    let mut steps = steps_after(loan.issued, facts.next_step());
+    while let Some(at) = steps.pop_front() {
+        let Step {
+            mut accesses,
+            control,
+            ..
+        } = facts.step(at);
+        match control {
+            Control::Next | Control::Define(_) => {}
+            Control::Leave { outermost } if outermost.index() > loan.local.index() => {}
+            _ => return false,
+        }
+
+        let mut is_consumed = false;
+        while let Some(next) = accesses.pop_front() {
+            let access = facts.access(next);
+            if access.local == loan.local && use_of(access.action).is_some() {
+                return false;
+            }
+            is_consumed |= matches!(access.action, Action::Move)
+                && access.local == local
+                && facts.place(access.place).projection == Projection::Root;
+        }
+        if is_consumed {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the loan is of what a pointer points to, and only giving that pointer its value leads to
+/// any use of it. Nothing can then disturb the loan, however long it lasts. A chain of calls is like that.
+fn is_last_reborrow(facts: &Facts, loan: Loan) -> bool
+    requires { IsLoan facts.now loan }
+{
+    let local = facts.local(loan.local);
+    let Some(last) = local.last_access else {
+        return false;
+    };
+    let mut access = facts.access(last);
+    if access.step != loan.issued || is_stored_in(facts, local.root, loan.place) {
+        return false;
+    }
+
+    while let Some(earlier) = access.earlier {
+        access = facts.access(earlier);
+    }
+    matches!(access.action, Action::Write)
+        && access.place == local.root
+        && is_straight(facts, access.step, loan.issued)
+}
+
+/// Whether control gets to `last` only by falling through from `first`.
+fn is_straight(facts: &Facts, first: StepId, last: StepId) -> bool
+    requires { HasStep facts.now last }
+{
+    let steps = steps_after(first, last);
+    for offset in 0..steps.len() {
+        if matches!(facts.step(steps.at(offset)).control, Control::Label(_)) {
+            return false;
+        }
+    }
+    first != last
+}
+
+/// A matched place is frozen in all of its guard, even on a path that never gets to the guard's end. That
+/// end is where the holder is mentioned, or else, if nothing gets there, where the holder's scope ends.
+#[inline]
+fn change_in_guard(
+    context: &Context<'_>,
+    facts: &Facts,
+    tables: &Tables,
+    loan: Loan,
+) -> Option<(StepId, Use)>
+    requires body { AreOf (body_of context.now) facts.now }
+    requires agree { Agree facts.now tables.now }
+    requires loan { IsLoan facts.now loan }
+    ensures { IfSome result (λ it. HasStep facts.now it.0) }
+{
+    let (LoanKind::Matched, Holder::Local { local, .. }) = (loan.kind, tables.holder(loan.origin))
+    else {
+        return None;
+    };
+
+    let mut steps = steps_after(loan.issued, facts.local(local).scope.end());
+    while let Some(at) = steps.pop_front() {
+        let step = facts.step(at);
+        let mut accesses = step.accesses;
+        while let Some(next) = accesses.pop_front() {
+            let access = facts.access(next);
+            if access.local == local && matches!(access.action, Action::Mention) {
+                return None;
+            }
+        }
+
+        // A jump out of the guard may drop the place.
+        if let Some(attempt @ (Use::BorrowMut | Use::Move | Use::Write)) = conflict_at(
+            context, facts, loan, step,
+        ) {
+            return Some((at, attempt));
+        }
+    }
+    None
+}
+
+impl Loans {
+    pub fn new() -> Self {
+        Loans {
+            liveness: Liveness::new(),
+            by_path: Vec::new(),
+            flows: None,
+            alive: Vec::new(),
+            last_alive: 0,
+            reaches_caller: false,
+            wide: Wide::new(),
+            threats: Threats::new(),
+            visitors: Table::new(),
+            pending: Table::new(),
+        }
+    }
+
+    /// Reports the first conflict of each loan, until there are enough.
+    pub fn run(
+        &mut self,
+        context: &Context<'_>,
+        facts: &Facts,
+        tables: &mut Tables,
+        unheld: &Unheld,
+        errors: &mut Vec<(Span, Error)>,
+    )
+        requires body { AreOf (body_of context.now) facts.now }
+        requires ready { Agree facts.now tables.old }
+        ensures { Grows tables.old tables.new }
+    {
+        self.by_path.clear();
+        self.flows = None;
+        self.liveness.clear();
+        self.wide.clear();
+        self.threats.clear();
+        self.visitors.clear();
+
+        let enough = errors.len().saturating_add(CONFLICTS_TO_REPORT);
+        for index in 0..facts.loan_count() {
+            if errors.len() >= enough {
+                return;
+            }
+            let id = Id::new(index);
+            let loan = facts.loan(id);
+            let conflict = self.first_conflict(context, facts, tables, unheld, id, loan);
+            if let Some((step, attempt)) = conflict {
+                let borrow = facts.span_of(context, loan.issued);
+                errors.push((
+                    facts.span_of(context, step),
+                    Error::Conflict {
+                        attempt,
+                        kind: loan.kind,
+                        borrow,
+                    },
+                ));
+            }
+        }
+    }
+
+    #[inline]
+    fn first_conflict(
+        &mut self,
+        context: &Context<'_>,
+        facts: &Facts,
+        tables: &mut Tables,
+        unheld: &Unheld,
+        id: LoanId,
+        loan: Loan,
+    ) -> Option<(StepId, Use)>
+        requires body { AreOf (body_of context.now) facts.now }
+        requires agree { Agree facts.now tables.old }
+        requires loan { IsLoan facts.now loan }
+        ensures grows { Grows tables.old tables.new }
+        ensures valid { IfSome result (λ it. HasStep facts.now it.0) }
+    {
+        if let Some(change) = change_in_guard(context, facts, tables, loan) {
+            return Some(change);
+        }
+        if is_brief(facts, tables, loan) || is_last_reborrow(facts, loan) {
+            return None;
+        }
+        self.check(context, facts, tables, unheld, id, loan)
+    }
+
+    fn check(
+        &mut self,
+        context: &Context<'_>,
+        facts: &Facts,
+        tables: &mut Tables,
+        unheld: &Unheld,
+        id: LoanId,
+        loan: Loan,
+    ) -> Option<(StepId, Use)>
+        requires body { AreOf (body_of context.now) facts.now }
+        requires agree { Agree facts.now tables.old }
+        requires loan { IsLoan facts.now loan }
+        ensures grows { Grows tables.old tables.new }
+        ensures valid { IfSome result (λ it. HasStep facts.now it.0) }
+    {
+        // Ignoring where each flow happens is fast, and clears nearly every loan.
+        let search = 3 * id.index() as u64;
+        if !self.find_holders(facts, tables, loan, ORIGINS_TO_SHARE_A_SEARCH) {
+            if let Some(alive) = self.wide.add(facts, tables, &mut self.liveness, loan) {
+                self.set_alive(alive);
+                self.find_conflict(context, facts, loan, search + 1)?;
+            }
+            self.find_holders(facts, tables, loan, u32::MAX);
+        }
+        self.find_conflict(context, facts, loan, search + 2)?;
+
+        self.follow_by_path(facts, tables, unheld, id, loan);
+        self.find_conflict(context, facts, loan, search + 3)
+    }
+
+    #[cold]
+    fn follow_by_path(
+        &mut self,
+        facts: &Facts,
+        tables: &Tables,
+        unheld: &Unheld,
+        id: LoanId,
+        loan: Loan,
+    )
+        requires agree { Agree facts.now tables.now }
+        requires loan { IsLoan facts.now loan }
+    {
+        let flows = match self.flows.take() {
+            Some(known) => known,
+            None => Flows::new(tables),
+        };
+        let alive = alive_by_path(facts, tables, &flows, unheld, &mut self.liveness, loan);
+        self.flows = Some(flows);
+        self.by_path.push(id);
+        self.set_alive(alive);
+    }
+
+    fn set_alive(&mut self, alive: StepSet) {
+        self.alive.clear();
+        self.alive.push(alive);
+        self.reaches_caller = false;
+    }
+
+    /// Gives `false` if it stopped because the loan flows to more than `most` origins.
+    fn find_holders(&mut self, facts: &Facts, tables: &mut Tables, loan: Loan, most: u32) -> bool
+        requires agree { Agree facts.now tables.old }
+        requires loan { IsLoan facts.now loan }
+        ensures { Grows tables.old tables.new }
+    {
+        self.alive.clear();
+        self.reaches_caller = false;
+
+        let mut left = most;
+        tables.start_search(loan.origin);
+        while let Some(origin) = tables.next_found() {
+            if left == 0 {
+                return false;
+            }
+            left -= 1;
+            match tables.holder(origin) {
+                Holder::Caller => {
+                    self.reaches_caller = true;
+                    return true;
+                }
+                Holder::Local {
+                    local,
+                    is_used_by_drop,
+                    ..
+                } => {
+                    let live = self.liveness.of(facts, local, is_used_by_drop);
+                    self.alive.push(live);
+                }
+                Holder::Statement | Holder::Placeholder => {}
+            }
+            tables.search_forward();
+        }
+        true
+    }
+
+    #[inline]
+    fn is_alive(&mut self, step: StepId) -> bool
+        ensures { self.new ≡ record self.old { last_alive = self.new.last_alive } }
+    {
+        if self.reaches_caller {
+            return true;
+        }
+        let mut found = self.find_alive(self.last_alive, usize::MAX, step);
+        if found.is_none() {
+            found = self.find_alive(0, self.last_alive, step);
+        }
+        self.last_alive = found.unwrap_or(0);
+        found.is_some()
+    }
+
+    /// The first of the sets from `start` up to `end` that has the step.
+    #[inline]
+    fn find_alive(&self, start: usize, end: usize, step: StepId) -> Option<usize> {
+        for index in start..end.min(self.alive.len()) {
+            if self.liveness.contains(self.alive[index], step) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    fn find_conflict(
+        &mut self,
+        context: &Context<'_>,
+        facts: &Facts,
+        loan: Loan,
+        search: u64,
+    ) -> Option<(StepId, Use)>
+        requires body { AreOf (body_of context.now) facts.now }
+        requires ready { IsLoan facts.now loan }
+        ensures { IfSome result (λ it. HasStep facts.now it.0) }
+    {
+        if self.visitors.len() != facts.label_count() {
+            self.visitors.refill(facts.label_count(), 0);
+        }
+        self.pending.clear();
+
+        let mut next = if kills(facts, loan, facts.step(loan.issued)) {
+            None
+        } else {
+            facts.after(loan.issued)
+        };
+        let (mut searched, mut long) = (0usize, STEPS_TO_LIST_THREATS);
+        while let Some(step) = next {
+            if searched == long {
+                if !self.is_threatened(context, facts, loan, long) {
+                    return None;
+                }
+                long = long.saturating_mul(2);
+            }
+            searched = searched.saturating_add(1);
+            next = None;
+            if self.is_alive(step) {
+                let here = facts.step(step);
+                if let Some(attempt) = conflict_at(context, facts, loan, here) {
+                    return Some((step, attempt));
+                }
+                if step != loan.issued && !kills(facts, loan, here) {
+                    next = self.follow(facts, step, here.control, search);
+                }
+            }
+            if next.is_none() {
+                next = self.pending.pop();
+            }
+        }
+        None
+    }
+
+    /// Whether it may be alive at a step that conflicts with it. This takes about `most` looks.
+    #[cold]
+    fn is_threatened(
+        &mut self,
+        context: &Context<'_>,
+        facts: &Facts,
+        loan: Loan,
+        most: usize,
+    ) -> bool
+        requires body { AreOf (body_of context.now) facts.now }
+        requires ready { IsLoan facts.now loan }
+        ensures { self.new ≡ record self.old { threats = self.new.threats } }
+    {
+        self.threats.list(context, facts, loan, most);
+        let Some(steps) = self.threats.of(loan) else {
+            return true;
+        };
+        let first = self.threats.earliest_after(loan.issued);
+        steps.len() > most
+            || steps
+                .iter()
+                .any(|it| it.index() >= first && self.is_alive_at(*it))
+    }
+
+    fn is_alive_at(&self, step: StepId) -> bool {
+        self.reaches_caller || self.find_alive(0, usize::MAX, step).is_some()
+    }
+
+    /// Gives one successor that is still to be searched, and keeps any other for later.
+    #[inline]
+    fn follow(
+        &mut self,
+        facts: &Facts,
+        step: StepId,
+        control: Control,
+        search: u64,
+    ) -> Option<StepId>
+        requires step { HasStep facts.now step }
+        requires control { IsControl facts.now control }
+        requires ready { IsSearch facts.now self.old.visitors self.old.pending }
+        ensures valid { IfSome result (HasStep facts.now) }
+        ensures ready { IsSearch facts.now self.new.visitors self.new.pending }
+    {
+        match control {
+            Control::Stop => return None,
+            Control::Goto(label) => return Some(facts.label(label).step),
+            Control::Fork(label) => {
+                self.pending.push(facts.label(label).step);
+            }
+            Control::Label(label) => {
+                if self.visitors.get(label) == search {
+                    return None;
+                }
+                self.visitors.set(label, search);
+            }
+            _ => {}
+        }
+        facts.after(step)
+    }
+}
+
+/// Whether the loan's path leads somewhere else after this step, as `*p` does after `p = q`.
+#[inline]
+fn kills(facts: &Facts, loan: Loan, step: Step) -> bool
+    requires loan { IsLoan facts.now loan }
+    requires step { IsStep facts.now step }
+{
+    if let Control::Leave { outermost } = step.control {
+        return loan.local.index() >= outermost.index();
+    }
+
+    let mut accesses = step.accesses;
+    while let Some(id) = accesses.pop_front() {
+        let access = facts.access(id);
+        if access.local == loan.local
+            && matches!(access.action, Action::Write | Action::EndStorage)
+            && facts.is_prefix(access.place, loan.place)
+            && !is_in_element(facts, access.place)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_in_element(facts: &Facts, inner: PlaceId) -> bool
+    requires { HasPlace facts.now inner }
+{
+    let mut place = inner;
+    loop {
+        match facts.place(place).projection {
+            Projection::Root => return false,
+            Projection::Element => return true,
+            _ => place = facts.place(place).parent,
+        }
+    }
+}
+
+#[inline]
+fn conflict_at(context: &Context<'_>, facts: &Facts, loan: Loan, step: Step) -> Option<Use>
+    requires body { AreOf (body_of context.now) facts.now }
+    requires loan { IsLoan facts.now loan }
+    requires step { IsStep facts.now step }
+{
+    if let Control::Leave { outermost } = step.control {
+        return is_ended(facts, loan, outermost).then_some(Use::EndStorage);
+    }
+
+    let mut accesses = step.accesses;
+    while let Some(next) = accesses.pop_front() {
+        let access = facts.access(next);
+        if access.local == loan.local
+            && let Some(attempt) = use_of(access.action)
+            && (loan.kind == LoanKind::Unique || !matches!(attempt, Use::Read | Use::Borrow))
+            && reaches(context, facts, access, loan)
+        {
+            return Some(attempt);
+        }
+    }
+    None
+}
+
+/// Whether leaving the locals from `outermost` on ends the storage that is lent.
+#[inline]
+fn is_ended(facts: &Facts, loan: Loan, outermost: LocalId) -> bool
+    requires { IsLoan facts.now loan }
+{
+    let root = facts.local(loan.local).root;
+    loan.local.index() >= outermost.index() && is_stored_in(facts, root, loan.place)
+}
+
+fn use_of(action: Action) -> Option<Use> {
+    match action {
+        Action::Mention => None,
+        Action::ReadTag | Action::Read => Some(Use::Read),
+        Action::Borrow => Some(Use::Borrow),
+        Action::BorrowMut | Action::Pin => Some(Use::BorrowMut),
+        Action::Move | Action::MoveInPlace => Some(Use::Move),
+        Action::Write | Action::DropOldValue => Some(Use::Write),
+        Action::Drop => Some(Use::Drop),
+        Action::EndStorage => Some(Use::EndStorage),
+    }
+}
+
+/// Whether the access touches what the loan borrows.
+fn reaches(context: &Context<'_>, facts: &Facts, access: Access, loan: Loan) -> bool
+    requires body { AreOf (body_of context.now) facts.now }
+    requires access { IsAccess facts.now access }
+    requires loan { IsLoan facts.now loan }
+{
+    if !facts.is_prefix(access.place, loan.place) {
+        return loan.kind != LoanKind::Matched
+            && (facts.is_prefix(loan.place, access.place)
+                || is_length_of(facts, access.place, loan.place));
+    }
+
+    match access.action {
+        Action::Drop | Action::DropOldValue => {
+            drop_reaches(context, facts, access.place, loan.place)
+        }
+        Action::ReadTag | Action::Write | Action::EndStorage => {
+            is_stored_in(facts, access.place, loan.place)
+        }
+        _ => true,
+    }
+}
+
+/// A slice's length is a field of its pointer, but is lent with all of its contents.
+fn is_length_of(facts: &Facts, read: PlaceId, contents: PlaceId) -> bool
+    requires read { HasPlace facts.now read }
+    requires contents { HasPlace facts.now contents }
+{
+    let (field, lent) = (facts.place(read), facts.place(contents));
+    field.projection == Projection::Field(1)
+        && matches!(lent.projection, Projection::Deref(_))
+        && field.parent == lent.parent
+}
+
+/// Whether the path from `outer` to `inner` follows no borrow.
+fn is_stored_in(facts: &Facts, outer: PlaceId, inner: PlaceId) -> bool
+    requires { HasPlace facts.now inner }
+{
+    let mut place = inner;
+    while place != outer {
+        if facts.place(place).projection.is_indirect() {
+            return false;
+        }
+        place = facts.place(place).parent;
+    }
+    true
+}
+
+/// A drop follows a borrow only from inside a type with a written `Drop`.
+fn drop_reaches(context: &Context<'_>, facts: &Facts, outer: PlaceId, inner: PlaceId) -> bool
+    requires body { AreOf (body_of context.now) facts.now }
+    requires ready { HasPlace facts.now inner }
+{
+    let (mut place, mut is_reached) = (inner, true);
+    while place != outer {
+        is_reached &= !facts.place(place).projection.is_indirect();
+        place = facts.place(place).parent;
+        is_reached = is_reached || context.has_written_drop(facts.place(place).source);
+    }
+    is_reached
+}

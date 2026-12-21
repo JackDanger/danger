@@ -1,0 +1,251 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What splitting writes follows the rules of `Split`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.types use rvalue-Operand as MirOperand, ty-Ty as MirTy
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Knowledge use drop_one
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Operands use
+    callee_by, each_of_pairs, new_cond_lem, new_switch_lem, place_by, rvalue_by
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Separating use
+    either_arm, in_prefix, just_added, own_prefix
+from Rattle.mir_optimizer.specs.Lemmas.Vectors use vector_by
+from Rattle.mir_optimizer.specs.Locals.Keeping use Spares
+from Rattle.mir_optimizer.specs.Locals.Splitting use
+    AssignsWhole, CanStore, Defines, Gathering, IsUnsplit, IsWhole, MapsWholes, SplitAreFirst,
+    parts_in, split_rules, splitting_by
+from Rattle.mir_optimizer.specs.Propagating.Facts use Among, onto
+from Rattle.mir_optimizer.specs.Propagating.Separating use IsPrefix
+from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    Everywhere, InEachArm, Rewrites, RewritesArms, RewritesStatement, Same, Within, maps_abort,
+    maps_assign, maps_bulk, maps_call, maps_exit, maps_label, maps_return, maps_store,
+    maps_unreachable, maps_vector, rewrite_arm, rewrite_block, rewrite_cond, rewrite_leaf,
+    rewrite_loop, rewrite_next, rewrite_nothing, rewrite_otherwise, rewrite_storage, rewrite_switch
+from Rattle.mir_optimizer.specs.Traversal.Writing use numbered_arms
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPlan use Plan
+from RattleDenotation.Context use Context
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Place, Statement, constant, copy, skip, store, with_storage, ◌⨾◌
+from RattleMirOptimizer.Operands use
+    DefinitionBy, EachBy, arm_for, both_empty, both_next, in_assign, in_bulk, in_call, in_vector
+from RattleMirOptimizer.Split use
+    Part, ReadsFirst, Scatters, Split, SplitLeaf, Splitting, Whole, Wholes, into_part, into_whole,
+    no_label, none_gathered, not_split, same_abort, same_exit, same_unreachable, split_block,
+    split_both, split_cond, split_loop, split_skip, split_storage, split_switch, to_store,
+    whole_constant, whole_return, whole_store
+from native.List use drop, get_elem?, get_elem? as slice_get, length, length-map
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some, some as Some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub in_onto : {A : Type 0} (item : A) (items stack : List A) (index : ℕ)
+    → (slice_get items index ≡ Some item) ⊎ (get_elem? stack index ≡ some item)
+    → (position : ℕ) × (get_elem? (onto items stack) position ≡ some item)
+in_onto _ [] _ _ (inl h) = absurd (grind_qf only h)
+in_onto _ [] _ index (inr h) = (index, h)
+in_onto item (first ∷ rest) stack zero (inl h) =
+    in_onto item rest (first ∷ stack) 0 (inr (cc only h))
+in_onto item (first ∷ rest) stack (suc index) (inl h) =
+    in_onto item rest (first ∷ stack) index (inl h)
+in_onto item (first ∷ rest) stack index (inr h) =
+    in_onto item rest (first ∷ stack) (suc index) (inr h)
+
+pub numbered_arm : (last body : Body) (key : ℕ) (arms : List Body) (first index : ℕ)
+    → first + index ≡ key
+    → get_elem? arms index ≡ some body
+    → arm_for (numbered_arms first arms last) key ≡ body
+numbered_arm _ body _ [] _ _ _ found = absurd (none-ne-some body found)
+numbered_arm _ _ _ (_ ∷ _) _ zero same found = grind_qf only (same, found)
+numbered_arm last body key (_ ∷ rest) first (suc index) same found =
+    grind_qf only (same, numbered_arm last body key rest (suc first) index (omega only same) found)
+
+mod _ (c : Context) (plan : Plan) (last : List MirTy) (reads : Wholes) where
+  abbrev pub IsSplitLeaf : Statement → Body → Type 0
+  IsSplitLeaf = SplitLeaf (splitting_by c plan last) (onto reads [])
+
+  here : (a b : Operand)
+      → IsWhole plan reads a b
+      → Whole (splitting_by c plan last) (onto reads []) a b
+  here _ _ h = h c last
+
+  pub wholes_here : {old new : List Operand}
+      → EachBy (IsWhole plan reads) old new
+      → EachBy (Whole (splitting_by c plan last) (onto reads [])) old new
+  wholes_here both_empty = both_empty
+  wholes_here (both_next first rest) = both_next (first c last) (wholes_here rest)
+
+  pub leaf_to_whole : {leaf : Statement} {new : Body}
+      → MapsWholes plan reads Same leaf new
+      → AssignsWhole plan leaf
+      → Spares (IsUnsplit plan) leaf
+      → IsSplitLeaf leaf new
+  leaf_to_whole = by_cases
+    where
+      defines : {old new : Local → Statement} (x y : Local)
+          → x ≡ y
+          → parts_in plan.parts x ≡ none
+          → DefinitionBy (Whole (splitting_by c plan last) (onto reads [])) old new
+          → IsSplitLeaf (old x) (new y ⨾ skip)
+      defines {old} {new} x _ same is_whole definition =
+          subst (λ it. IsSplitLeaf (old x) (new it ⨾ skip)) same (into_whole x is_whole definition)
+
+      by_cases : {leaf : Statement} {new : Body}
+          → MapsWholes plan reads Same leaf new
+          → AssignsWhole plan leaf
+          → Spares (IsUnsplit plan) leaf
+          → IsSplitLeaf leaf new
+      by_cases (maps_assign {x} {y} local e) is_whole _ =
+          defines x y local is_whole (in_assign (rvalue_by _ _ here e))
+      by_cases (maps_call {x} {y} local callee operands) is_whole _ =
+          defines x y local is_whole
+            (in_call (callee_by _ _ here callee) (each_of_pairs here operands))
+      by_cases (maps_vector {x} {y} local works same) _ spares =
+          defines x y local spares.0.0.1
+            (in_vector (vector_by here (λ _ _. rvalue_by _ _ here) same works))
+      by_cases (maps_bulk {x} {y} {op} local operands) _ spares =
+          defines x y local spares.0.0.1 (in_bulk op (each_of_pairs here operands))
+      by_cases (maps_store place value) _ _ = whole_store (place_by _ _ here place) (value c last)
+      by_cases (maps_return value) _ _ = whole_return (value c last)
+      by_cases maps_exit _ _ = same_exit _
+      by_cases maps_abort _ _ = same_abort _
+      by_cases maps_unreachable _ _ = same_unreachable
+      by_cases maps_label _ _ = no_label _
+
+  pub leaf_to_part : (target temporary : Local) (part : Part) (body : Body)
+      → parts_in plan.parts target ≡ some part
+      → plan.first_temporary ≤ temporary
+      → get_elem? (map ty_of last) temporary ≡ some part.ty
+      → Scatters part (copy temporary) body
+      → {leaf : Statement} {new : Body} → MapsWholes plan reads (λ _ y. temporary ≡ y) leaf new
+      → Defines target leaf
+      → IsSplitLeaf leaf (append new body)
+  leaf_to_part target temporary part body found is_late has_its_type code = by_cases
+    where
+      defines : {old new : Local → Statement} (x y : Local)
+          → (target ≡ x) × (temporary ≡ y)
+          → DefinitionBy (Whole (splitting_by c plan last) (onto reads [])) old new
+          → IsSplitLeaf (old x) (new y ⨾ body)
+      defines {old} {new} _ _ h definition =
+          subst₂ (λ a b. IsSplitLeaf (old a) (new b ⨾ body)) h.0 h.1
+            (into_part target temporary part found definition is_late has_its_type code)
+
+      by_cases : {leaf : Statement} {new : Body}
+          → MapsWholes plan reads (λ _ y. temporary ≡ y) leaf new
+          → Defines target leaf
+          → IsSplitLeaf leaf (append new body)
+      by_cases (maps_assign {x} {y} local e) is =
+          defines x y (is, local) (in_assign (rvalue_by _ _ here e))
+      by_cases (maps_call {x} {y} local callee operands) is =
+          defines x y (is, local)
+            (in_call (callee_by _ _ here callee) (each_of_pairs here operands))
+      by_cases _ h = absurd h
+
+pub stays_whole : (plan : Plan) (reads : Wholes) (it : Operand)
+    → IsAllowed (IsUnsplit plan) it
+    → IsWhole plan reads it it
+stays_whole _ _ (constant _ _) _ _ _ = whole_constant _ _
+stays_whole plan _ (copy x) h _ _ =
+    not_split x (omega only (h.0.0, length-map plan.types ty_of)) h.1
+
+mod _ (s : Splitting) where
+  abbrev Can : Statement → Type 0
+  Can = CanStore s.context s.parts
+
+  mutual
+    pub split_of_rewrites : {depth : ℕ} {old new : Body}
+        → Rewrites (split_rules s) depth old new
+        → Everywhere (CanStore s.context s.parts) old
+        → Split s old new
+    split_of_rewrites rewrite_nothing _ = split_skip
+    split_of_rewrites (rewrite_next first rest) h =
+        split_both (split_statement first h.0 h.1) (split_of_rewrites rest h.2)
+
+    split_statement : {depth : ℕ} {old : Statement} {new : Body}
+        → RewritesStatement (split_rules s) depth old new
+        → Can old
+        → Within Can old
+        → Split s (old ⨾ skip) new
+    split_statement (rewrite_leaf _ leaf) can _ = leaf can
+    split_statement (rewrite_block inner) _ h = split_block (split_of_rewrites inner h)
+    split_statement (rewrite_loop inner) _ h = split_loop (split_of_rewrites inner h)
+    split_statement (rewrite_storage {x} {ty} {old = body} {new = written} kept inner) _ h =
+        subst (Split s (with_storage x ty body ⨾ skip)) (sym (kept.1 written))
+          (split_storage x ty kept.0 (split_of_rewrites inner h))
+    split_statement (rewrite_cond {b} {new = first} {new' = second} test on_true on_false) _ h =
+        split_cond test (split_of_rewrites on_true h.0) (split_of_rewrites on_false h.1)
+          (new_cond_lem b first second)
+    split_statement (rewrite_switch {b} {new = arms} test each) _ h =
+        split_switch test (split_arms each h) (new_switch_lem b arms)
+
+    split_arms : {depth : ℕ} {old new : Arms}
+        → RewritesArms (split_rules s) depth old new
+        → InEachArm Can old
+        → (bits : ℕ) → Split s (arm_for old bits) (arm_for new bits)
+    split_arms (rewrite_arm {keys} first rest) h bits =
+        either_arm (Split s) keys bits (split_of_rewrites first h.0) (split_arms rest h.1 bits)
+    split_arms (rewrite_otherwise body) h _ = split_of_rewrites body h
+
+pub drop_next : {A : Type 0} (items : List A) (index : ℕ) {item : A}
+    → slice_get items index ≡ Some item
+    → drop index items ≡ item ∷ drop (index + 1) items
+drop_next {A} items index {item} found =
+    let same : suc index ≡ index + 1 = omega in
+    drop_one items index _ found ∙ ap (λ it. let rest : List A = item ∷ drop it items in rest) same
+
+pub drop_all :
+    {A : Type 0} (items : List A) (index : ℕ) → length items ≤ index → drop index items ≡ []
+drop_all [] zero _ = refl
+drop_all [] (suc _) _ = refl
+drop_all (_ ∷ _) zero h = absurd (omega only h)
+drop_all (_ ∷ rest) (suc index) h = drop_all rest index (omega only h)
+
+pub only_operand : (P : Local → Operand → Type 0) (a : MirOperand)
+    → ((x : Local) → P x (copy x))
+    → (x : Local) → Among (MirOperand.Copy x) [ a ]
+    → P x (operand_of a)
+only_operand P _ each x (inl same) = subst (P x) (ap operand_of (sym same)) (each x)
+only_operand _ _ _ _ (inr h) = absurd h
+
+pub operand_at : (x : Local) (operands : List MirOperand)
+    → Among (MirOperand.Copy x) operands
+    → (index : ℕ) × (get_elem? (map operand_of operands) index ≡ some (copy x))
+operand_at _ [] h = absurd h
+operand_at _ (_ ∷ _) (inl same) = (0, ap (λ it. some (operand_of it)) same)
+operand_at x (_ ∷ rest) (inr h) = let it = operand_at x rest h in (suc it.0, it.1)
+
+pub stores_first : (c : Context) (plan : Plan) (place : Place) (value : MirOperand)
+    → CanStore c (parts_in plan.parts) (store place (operand_of value))
+    → SplitAreFirst c plan (store place (operand_of value)) [ value ]
+stores_first _ _ _ _ _ _ _ (inr never) = absurd never
+stores_first c plan place _ can x is_split (inl same) =
+    subst
+      (λ a.
+        CanStore c (parts_in plan.parts) (store place (operand_of a))
+        → ReadsFirst c x (store place (operand_of a)))
+      (sym same) (λ laid. to_store place (laid is_split)) can
+
+pub new_local : (ty : MirTy) (old last new : List MirTy) (x : Local)
+    → x ≡ length old
+    → new ≡ old ++ [ ty ]
+    → IsPrefix new last
+    → get_elem? (map ty_of last) x ≡ some (ty_of ty)
+new_local ty old last _ _ is_next is_added prefix =
+    ap (get_elem? (map ty_of last)) is_next
+    ∙ in_prefix (subst (λ it. IsPrefix it last) is_added prefix) (length old) (ty_of ty)
+        (just_added ty old)
+
+pub nothing_gathered : (plan : Plan) (locals : List MirTy) (operands : List MirOperand)
+    → plan.first_temporary ≤ length locals
+    → Gathering plan locals locals operands [] skip
+nothing_gathered plan _ _ is_added = record {
+  prefix = own_prefix;
+  laid = λ _ _ it. it;
+  next = plan.first_temporary;
+  is_added = is_added;
+  holds = λ _ _ _ _ _. none_gathered;
+}

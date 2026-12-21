@@ -1,0 +1,617 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each operation on general registers does on the backend's machine what it does on ours.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembly_theory.specs.Lemmas.Bits use
+    and_not-eq, constant-eq, deposit-eq, extract-eq, lowest-eq, reversed-eq, signed-eq, updated-eq
+from Rattle.assembly_theory.specs.Lemmas.Numbers use
+    Fits, bytes-eq, count-eq, extend-eq, fits_theirs, of_z-to_z, rotate-eq, shift-eq, shift_by-eq,
+    to_w
+from Rattle.assembly_theory.specs.Lemmas.States use
+    Agrees, Ends, Has, IsSound, Matches, address-eq, agrees_result, agrees_unknown, answers,
+    load_le-lt, seen, stores
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.assembly_theory.specs.Translation use
+    is_translated, moving, scalar_op, to_alu, to_constant, to_inst, to_lowest, to_mem, to_pick,
+    to_reg, to_rm, to_three, to_width, updating
+from Rattle.x64.specs.Bitwise use bit_flags, bits_flags, bits_val, no_parity, three_flags, three_val
+from Rattle.x64.specs.Exec use exec
+use Rattle.x64.specs.Flags as Status
+from Rattle.x64.specs.Meaning use alu, alu_writes, meaning
+use Rattle.x64.specs.Places
+use Rattle.x64.specs.State as Backend
+use Rattle.x64.specs.Values
+from Rattle.x64.specs.Values use alu_flags, alu_val
+from Rattle.x64.specs.Wide use high_half, low_half
+from Rattle.x64_theory.specs.Lemmas.Alu use
+    alu_flags_is, alu_number, alu_val_is, by_number, by_result_is, flags_number, taken
+from Rattle.x64_theory.specs.Lemmas.Product use high_half_eq, low_half_eq
+from Rattle.x64_theory.specs.Lemmas.Shifts use bit_set
+from Rattle.x64_theory.specs.Lemmas.Unary use extend_is, not_is, swap32_is, swap64_is
+from RattleAssembly.Forms use is_address, is_place, place_of, updates
+from RattleAssembly.Operands use
+    Address, Operand, Shift, Width, effective, imm, left, low_part, mem, read, reg, shifted,
+    signed_less, size_of, width32, width64, wrap
+from RattleAssembly.Operations use scalar
+use RattleAssembly.Scalar as S
+from RattleAssembly.State use
+    Flags, Register, Registers, Size, Step, bytes, number, rax, rdx, set_flags, set_general, size32,
+    size64, size8, unknown_flags
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use
+    perform, read as Row-read, to_gpr, to_mem as Row-to_mem, write_all
+from RattleLemmas.Memory use load_bytes, update
+from RattleLemmas.Processor use at, load, set_flags as Core-set_flags, set_gpr, set_high
+from RattleLemmas.Widths use
+    Width as Widths-Width, bits, bytes as Widths-bytes, of_bool, w32, w64, w8
+from RattleLemmas.Words use low_part as low, replace_low
+from RattleX86Words.Proofs.Bits use bit-eq-test_bit
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from X86.Base.Bits use Bits, toNat
+from X86.Syntax.General use Sign
+from native.Bits use test_bit_def
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt, mod-mod
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+low-fits : (size : Size) (n : ℕ) → n < 2 ^ 64 → Fits size (low (to_w size) n)
+low-fits size64 _ is_word = is_word
+low-fits _ _ _given = omega
+
+low-same : (size : Size) (n : ℕ) → n < 256 ^ bytes size → (low (to_w size) n ≡ n) × n < 2 ^ 64
+low-same size64 _ _given = omega
+low-same _ _ _given = omega
+
+agrees_compared : (size : Size) (a b : ℕ)
+    → Fits size a
+    → Fits size b
+    → Agrees (taken (to_w size) a b b) (record unknown_flags {
+      carry = some (ltb a b);
+      zero = some (eqb a b);
+      less = some (signed_less size a b);
+    })
+agrees_compared size8 a b _first _second = record {
+  carry = refl;
+  zero = ap some grind_qf;
+  sign = tt;
+  less = ap some grind_qf;
+}
+agrees_compared _ a b _first _second = record {
+  carry = refl;
+  zero = ap some grind_qf;
+  sign = tt;
+  less = ap some grind_qf;
+}
+
+bool_byte-eq : (b : Bool) → of_bool b ≡ cond b 1 0
+bool_byte-eq true = refl
+bool_byte-eq false = refl
+
+sets_byte : (word : ℕ) (b : Bool) → replace_low w8 word (of_bool b) ≡ word / 256 * 256 + cond b 1 0
+sets_byte _ true = omega
+sets_byte _ false = omega
+
+high-eq : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → high_half Sign.unsigned 64 a b ≡ a * b / 2 ^ 64
+high-eq a b first second = high_half_eq 64 a b ∙ rw (mod-eq_of_lt first, mod-eq_of_lt second)
+
+agrees_bits :
+    (size : Size) (x : Bits (bits (to_w size))) (n : ℕ) (ours : Option Bool) (carry : Bool)
+    → toNat x ≡ n
+    → Has ours (some carry)
+    → Agrees (no_parity x carry) (S.flags_of size n ours)
+agrees_bits size x n ours carry same has =
+    let it =
+      subst⁻¹ (λ status. Agrees status (S.flags_of size n ours))
+        (by_result_is (to_w size) x (some carry) (some false) same)
+        (agrees_result size n ours (some carry) (some false) has) in
+    record { carry = it.carry; zero = it.zero; sign = it.sign; less = tt }
+
+agrees_bit : (size : Size) (n k : ℕ)
+    → Fits size n
+    → Agrees
+        (bit_flags (to_w size) n k)
+        (record unknown_flags { carry = some (eqb (n / 2 ^ k % 2) 1) })
+agrees_bit size n k small = record {
+  carry =
+      ap some
+        (bit-eq-test_bit _ k ∙ rw (test_bit_def, toNat-ofNat_of_lt _ n (fits_theirs size small)));
+  zero = tt;
+  sign = tt;
+  less = tt;
+}
+
+low-constant : (size : Size) (n : ℕ)
+    → (low (to_w size) (Places.imm_val (to_constant size (wrap size n))) ≡ wrap size n)
+      × Fits size (wrap size n)
+low-constant size64 n = (constant-eq size64 n, omega)
+low-constant _ _ = omega
+
+mod _ (c : Backend.Core) (v : ℕ → ℕ) (f : Flags) (next : ℕ) (ok : IsSound c v f) where
+  abbrev s : Registers
+  s = seen c v f
+
+  abbrev Does : Option Backend.State → Step → Type 0
+  Does result step = Matches c.perm next result step c.mem
+
+  abbrev run : X.Op → Option Backend.State
+  run op = exec (X.Inst.Op X.Coding.Plain op) next c
+
+  abbrev with_result : Register → ℕ → Status.Flags → Backend.State
+  with_result to n status = at next (set_gpr (Core-set_flags c status) (number to) n)
+
+  pub sets : (to : Register) {a b : ℕ} {status : Status.Flags} (flags : Flags)
+      → a ≡ b
+      → Agrees status flags
+      → Ends next (with_result to a status) (set_flags flags (set_general to b s)) c.mem
+  unfolding update
+  sets to _ same agrees = record {
+    is_next = refl;
+    has_general = λ r. ap (λ n. cond (eqb (number r) (number to)) n (c.gpr (number r))) same;
+    has_vectors = ok.has_vectors;
+    has_masks = ok.has_masks;
+    agrees = agrees;
+    has_memory = refl;
+  }
+
+  sets_flags : {status : Status.Flags} {flags : Flags}
+      → Agrees status flags
+      → Ends next (at next (Core-set_flags c status)) (set_flags flags s) c.mem
+  sets_flags agrees = record {
+    is_next = refl;
+    has_general = λ _. refl;
+    has_vectors = ok.has_vectors;
+    has_masks = ok.has_masks;
+    agrees = agrees;
+    has_memory = refl;
+  }
+
+  sets_product : (upper lower : Register) (a b : ℕ) {status : Status.Flags} (flags : Flags)
+      → a < 2 ^ 64
+      → b < 2 ^ 64
+      → Agrees status flags
+      → Ends next
+          (at next (
+            set_gpr
+              (with_result lower (low_half Sign.unsigned 64 a b) status).core
+              (number upper)
+              (high_half Sign.unsigned 64 a b)))
+          (set_flags flags (S.set_product upper lower (a * b) s))
+          c.mem
+  unfolding update
+  sets_product _ _ a b _ first second agrees = record {
+    is_next = refl;
+    has_general = λ _. rw (high-eq a b first second, low_half_eq Sign.unsigned 64 a b);
+    has_vectors = ok.has_vectors;
+    has_masks = ok.has_masks;
+    agrees = agrees;
+    has_memory = refl;
+  }
+
+  low_part-fits : (size : Size) (r : Register) → Fits size (low (to_w size) (s.general r))
+  low_part-fits size r = low-fits size _ (ok.words r)
+
+  pub reading : (size : Size) (from : Operand) (result : Option Backend.State) (rest : ℕ → Step)
+      → is_place from ≡ true
+      → ((raw : ℕ)
+          → Row-read c (Places.rm (to_w size) (to_rm (place_of from))) ≡ some raw
+          → Fits size (low (to_w size) raw)
+          → Does result (rest (low (to_w size) raw)))
+      → Does result (read size from s rest)
+  reading size8 (reg r) _ _ _ goes_on = goes_on _ refl (low_part-fits size8 r)
+  reading size (reg r) _ _ _ goes_on = goes_on _ refl (low_part-fits size r)
+  reading size (mem a) result rest is_valid goes_on = λ may.
+      let n = load_bytes c.mem (bytes size) (effective a s) in
+      let small = low-same size n (load_le-lt c.mem ok.are_bytes (bytes size) (effective a s)) in
+      subst (λ it. Does result (rest it)) small.0
+        (goes_on n (rw (address-eq c v f a is_valid, bytes-eq size, may.0))
+          (low-fits size n small.1))
+  reading _ (imm _) _ _ is_valid _ = absurd (cc only is_valid)
+
+  knowing : (ours theirs : Option Bool) (result : Option Backend.State) (rest : Bool → Step)
+      → Has ours theirs
+      → ((it : Bool) → theirs ≡ some it → Does result (rest it))
+      → Does result (S.if_known ours s rest)
+  knowing none _ _ _ _ _ = λ never. absurd (cc only never)
+  knowing (some it) _ _ _ has goes_on = goes_on it has
+
+  -- ## Arithmetic
+
+  computes :
+      (size : Size) (to : Register) (op : X.AluOp) (carry_in : Bool) (a b n : ℕ) (carry : Bool)
+      {overflow : Option Bool}
+      → Fits size a
+      → Fits size b
+      → alu_number op (of_bool carry_in) (to_w size) a b ≡ n
+      → flags_number op (of_bool carry_in) (to_w size) a b
+        ≡ by_number
+            (to_w size)
+            (alu_number op (of_bool carry_in) (to_w size) a b)
+            (some carry)
+            overflow
+      → Does
+          (some (
+            with_result to
+              (alu_val op (of_bool carry_in) (to_w size) a b)
+              (alu_flags op (of_bool carry_in) (to_w size) a b)))
+          (S.give size to s n (some carry))
+  computes size to op carry_in a b n carry {overflow} first second is_result has_flags =
+      sets to (S.flags_of size n (some carry))
+        (alu_val_is op carry_in (to_w size) a b (fits_theirs size first) (fits_theirs size second)
+          ∙ is_result)
+        (rw
+          (alu_flags_is op carry_in (to_w size) a b (fits_theirs size first)
+              (fits_theirs size second),
+            has_flags, is_result)
+          (agrees_result size n (some carry) (some carry) overflow refl))
+
+  abbrev combined : Width → S.Binary → Register → (raw : ℕ) → Option Backend.State
+  combined w o to raw =
+      (alu (to_alu o) (to_w (size_of w)) (s.general to) raw c.flags >>= λ it.
+      write_all c.gpr (alu_writes (to_alu o) (to_gpr (number to))) it.0 (Core-set_flags c it.1))
+      >>= λ after. some (at next (set_high after c.high))
+
+  combines : (w : Width) (o : S.Binary) (to : Register) (raw : ℕ)
+      → Fits (size_of w) (low (to_w (size_of w)) (s.general to))
+      → Fits (size_of w) (low (to_w (size_of w)) raw)
+      → Does (combined w o to raw) (
+          S.combine
+            (size_of w)
+            to s o
+            (low (to_w (size_of w)) (s.general to))
+            (low (to_w (size_of w)) raw))
+  combines width32 S.plus to _ a b = computes size32 to X.AluOp.Add false _ _ _ _ a b refl refl
+  combines width64 S.plus to _ a b = computes size64 to X.AluOp.Add false _ _ _ _ a b refl refl
+  combines width32 S.minus to _ a b = computes size32 to X.AluOp.Sub false _ _ _ _ a b refl refl
+  combines width64 S.minus to _ a b = computes size64 to X.AluOp.Sub false _ _ _ _ a b refl refl
+  combines width32 S.plus_carry to _ a b = knowing f.carry _ _ _ ok.agrees.carry λ carry has.
+      rw (has, ← bool_byte-eq carry) (computes size32 to X.AluOp.Adc carry _ _ _ _ a b refl refl)
+  combines width64 S.plus_carry to _ a b = knowing f.carry _ _ _ ok.agrees.carry λ carry has.
+      rw (has, ← bool_byte-eq carry) (computes size64 to X.AluOp.Adc carry _ _ _ _ a b refl refl)
+  combines width32 S.minus_carry to _ a b = knowing f.carry _ _ _ ok.agrees.carry λ carry has.
+      rw (has, ← bool_byte-eq carry) (computes size32 to X.AluOp.Sbb carry _ _ _ _ a b refl refl)
+  combines width64 S.minus_carry to _ a b = knowing f.carry _ _ _ ok.agrees.carry λ carry has.
+      rw (has, ← bool_byte-eq carry) (computes size64 to X.AluOp.Sbb carry _ _ _ _ a b refl refl)
+  combines width32 S.compare _ _ a b =
+      sets_flags (rw (alu_flags_is X.AluOp.Cmp false w32 _ _ a b) (agrees_compared size32 _ _ a b))
+  combines width64 S.compare _ _ a b =
+      sets_flags (rw (alu_flags_is X.AluOp.Cmp false w64 _ _ a b) (agrees_compared size64 _ _ a b))
+  combines width32 S.and_bits to _ a b =
+      computes size32 to X.AluOp.And false _ _ _ false a b refl refl
+  combines width64 S.and_bits to _ a b =
+      computes size64 to X.AluOp.And false _ _ _ false a b refl refl
+  combines width32 S.or_bits to _ a b =
+      computes size32 to X.AluOp.Or false _ _ _ false a b refl refl
+  combines width64 S.or_bits to _ a b =
+      computes size64 to X.AluOp.Or false _ _ _ false a b refl refl
+  combines width32 S.xor_bits to _ a b =
+      computes size32 to X.AluOp.Xor false _ _ _ false a b refl refl
+  combines width64 S.xor_bits to _ a b =
+      computes size64 to X.AluOp.Xor false _ _ _ false a b refl refl
+
+  combines_place : (w : Width) (o : S.Binary) (to : Register) (from : Operand)
+      → is_place from ≡ true
+      → Does
+          (run (X.Op.Alu (to_alu o) (to_width (size_of w)) (to_reg to) (to_rm (place_of from))))
+          (S.scalar_step (S.binary o w to from) s)
+  unfolding exec meaning perform
+  combines_place width32 o to from is_valid =
+      reading size32 from _ _ is_valid
+        λ raw reads small. rw reads (combines width32 o to raw (low_part-fits size32 to) small)
+  combines_place width64 o to from is_valid =
+      reading size64 from _ _ is_valid
+        λ raw reads small. rw reads (combines width64 o to raw (ok.words to) small)
+
+  steps_by_one : (size : Size) (to : Register) (op : X.AluOp) (a : ℕ) {carry overflow : Option Bool}
+      → Fits size a
+      → Fits size 1
+      → flags_number op 0 (to_w size) a 1
+        ≡ by_number (to_w size) (alu_number op 0 (to_w size) a 1) carry overflow
+      → Does
+          (some (
+            with_result to
+              (alu_val op 0 (to_w size) a 1)
+              (Values.keeping_carry c.flags (alu_flags op 0 (to_w size) a 1))))
+          (S.give size to s (alu_number op 0 (to_w size) a 1) f.carry)
+  steps_by_one size to op a {overflow} first second has_flags =
+      sets to (S.flags_of size (alu_number op 0 (to_w size) a 1) f.carry)
+        (alu_val_is op false (to_w size) a 1 (fits_theirs size first) (fits_theirs size second))
+        (rw
+          (alu_flags_is op false (to_w size) a 1 (fits_theirs size first) (fits_theirs size second),
+            has_flags)
+          (agrees_result size _ f.carry c.flags.cf overflow ok.agrees.carry))
+
+  changes : (w : Width) (o : S.Unary) (r : Register)
+      → Fits (size_of w) (low (to_w (size_of w)) (s.general r))
+      → Does (run (scalar_op (S.unary o w r))) (S.scalar_step (S.unary o w r) s)
+  unfolding exec meaning perform
+  changes width32 S.increment r small = steps_by_one size32 r X.AluOp.Add _ small omega refl
+  changes width64 S.increment r small = steps_by_one size64 r X.AluOp.Add _ small omega refl
+  changes width32 S.decrement r small = steps_by_one size32 r X.AluOp.Sub _ small omega refl
+  changes width64 S.decrement r small = steps_by_one size64 r X.AluOp.Sub _ small omega refl
+  changes width32 S.negate r small =
+      computes size32 r X.AluOp.Sub false 0 _ _ _ omega small refl refl
+  changes width64 S.negate r small =
+      computes size64 r X.AluOp.Sub false 0 _ _ _ omega small refl refl
+  changes width32 S.complement r small = sets r f (not_is w32 _ small) ok.agrees
+  changes width64 S.complement r small = sets r f (not_is w64 _ small) ok.agrees
+
+  moves : (size : Size) (to : Register) (from : Operand)
+      → is_place from ≡ true
+      → Does
+          (run (moving size (to_reg to) (to_rm (place_of from))))
+          (S.scalar_step (S.move size to from) s)
+  unfolding exec meaning perform
+  moves size8 to from is_valid =
+      reading size8 from _ _ is_valid λ _ reads _. rw reads (sets to f refl ok.agrees)
+  moves size to from is_valid =
+      reading size from _ _ is_valid λ _ reads _. rw reads (sets to f refl ok.agrees)
+
+  tests : (size : Size) (a b : ℕ)
+      → Fits size a
+      → Fits size b
+      → Agrees
+          (alu_flags X.AluOp.And 0 (to_w size) a b)
+          (S.flags_of size (bit_and a b) (some false))
+  tests size a b first second =
+      rw
+        (alu_flags_is X.AluOp.And false (to_w size) a b (fits_theirs size first)
+          (fits_theirs size second))
+        (agrees_result size _ (some false) (some false) (some false) refl)
+
+  keeps_flags :
+      (o : Shift) {w : Widths-Width} {a b : ℕ} → Agrees (three_flags (to_three o) w a b c.flags) f
+  unfolding three_flags
+  keeps_flags left = ok.agrees
+  keeps_flags _ = ok.agrees
+
+  -- ## Bits, parts and memory
+
+  picks : (o : S.Pick) (size : Size) (to : Register) (mask n : ℕ)
+      → Fits size mask
+      → Fits size n
+      → Does
+          (some (
+            with_result to
+              (three_val (to_pick o) (to_w size) mask n)
+              (three_flags (to_pick o) (to_w size) mask n c.flags)))
+          (S.pick size to s o n mask)
+  unfolding three_flags three_val
+  picks S.and_not size to mask n a b =
+      let same = and_not-eq size mask n a b in
+      sets to _ same (agrees_bits size _ _ (some false) false same refl)
+  picks S.extract size to mask n a b = sets to f (extract-eq size mask n a b) ok.agrees
+  picks S.deposit size to mask n a b = sets to f (deposit-eq size mask n a b) ok.agrees
+
+  finds_lowest : (keeps_it : Bool) (size : Size) (to : Register) (n : ℕ)
+      → Fits size n
+      → Does
+          (some (
+            with_result to
+              (bits_val (to_lowest keeps_it) (to_w size) n)
+              (bits_flags (to_lowest keeps_it) (to_w size) n)))
+          (S.give size to s (S.by_lowest_one keeps_it size n) none)
+  unfolding bits_flags bits_val
+  finds_lowest true size to n small =
+      let same = lowest-eq true size n small in sets to _ same (agrees_bits size _ _ none _ same tt)
+  finds_lowest false size to n small =
+      let same = lowest-eq false size n small in
+      sets to _ same (agrees_bits size _ _ none _ same tt)
+
+  compares : (size : Size) (a b : ℕ)
+      → Fits size a
+      → Fits size b
+      → Does
+          (some (at next (Core-set_flags c (alu_flags X.AluOp.Cmp 0 (to_w size) a b))))
+          (S.combine size rax s S.compare a b)
+  compares size a b first second = sets_flags (
+      rw
+        (alu_flags_is X.AluOp.Cmp false (to_w size) a b (fits_theirs size first)
+          (fits_theirs size second))
+        (agrees_compared size a b first second))
+
+  abbrev rewritten : Size → S.Binary → Address → (old raw : ℕ) → Option Backend.State
+  rewritten size o a old raw =
+      (alu (to_alu o) (to_w size) old raw c.flags >>= λ it.
+      write_all c.gpr (alu_writes (to_alu o) (Row-to_mem (to_mem a) (Widths-bytes (to_w size))))
+        it.0 (Core-set_flags c it.1))
+      >>= λ after. some (at next (set_high after c.high))
+
+  writes_back : (o : S.Binary) (size : Size) (a : Address) (old raw b : ℕ)
+      → updates o size (reg rax) ≡ true
+      → is_address a ≡ true
+      → (low (to_w size) old ≡ old) × Fits size old
+      → (low (to_w size) raw ≡ b) × Fits size b
+      → Does (rewritten size o a old raw) (S.write_back size a s o old b)
+  writes_back S.plus_carry _ _ _ _ _ never _ _ _ = absurd (cc only never)
+  writes_back S.minus_carry _ _ _ _ _ never _ _ _ = absurd (cc only never)
+  writes_back S.compare size _ old _ b _ _ first second =
+      rw (first.0, second.0) (compares size old b first.1 second.1)
+  writes_back o size a old _ b _ is_valid first second = λ may.
+      rw (first.0, second.0, address-eq c v f a is_valid, bytes-eq size, may.0,
+          updated-eq o size old b refl first.1 second.1)
+        (record {
+          is_next = refl;
+          has_general = λ _. refl;
+          has_vectors = ok.has_vectors;
+          has_masks = ok.has_masks;
+          agrees = agrees_unknown;
+          has_memory = refl;
+        })
+
+  loaded : (size : Size) (a : Address)
+      → let n = load_bytes c.mem (bytes size) (effective a s) in
+        (low (to_w size) n ≡ n) × Fits size n
+  loaded size a =
+      let small = low-same size _ (load_le-lt c.mem ok.are_bytes (bytes size) (effective a s)) in
+      (small.0, subst (Fits size) small.0 (low-fits size _ small.1))
+
+  updates_memory : (from : Operand) (size : Size) (o : S.Binary) (a : Address)
+      → updates o size from ≡ true
+      → is_address a ≡ true
+      → Does
+          (run (updating (to_alu o) size (to_mem a) from))
+          (S.scalar_step (S.update o size a from) s)
+  unfolding exec meaning perform
+  updates_memory (reg r) size8 o a exists is_valid = λ may.
+      rw (ap (load c (bytes size8)) (address-eq c v f a is_valid), may.0)
+        (writes_back o size8 a _ _ _ (grind_qf only exists) is_valid (loaded size8 a)
+          (refl, low_part-fits size8 r))
+  updates_memory (reg r) size o a exists is_valid = λ may.
+      rw (ap (load c (bytes size)) (address-eq c v f a is_valid), may.0)
+        (writes_back o size a _ _ _ (grind_qf only exists) is_valid (loaded size a)
+          (refl, low_part-fits size r))
+  updates_memory (imm n) size8 o a exists is_valid = λ may.
+      rw (ap (load c (bytes size8)) (address-eq c v f a is_valid), may.0)
+        (writes_back o size8 a _ _ _ (grind_qf only exists) is_valid (loaded size8 a)
+          (low-constant size8 n))
+  updates_memory (imm n) size o a exists is_valid = λ may.
+      rw (ap (load c (bytes size)) (address-eq c v f a is_valid), may.0)
+        (writes_back o size a _ _ _ (grind_qf only exists) is_valid (loaded size a)
+          (low-constant size n))
+  updates_memory (mem _) _ _ _ never _ = absurd (grind_qf only never)
+
+  pub scalar_matches : (it : S.Scalar)
+      → is_translated (scalar it) ≡ true
+      → Matches c.perm next
+          (exec (to_inst (scalar it)) next c)
+          (S.scalar_step it (seen c v f))
+          c.mem
+  unfolding exec meaning perform
+  scalar_matches (S.move size8 to (imm _)) _given = sets to f omega ok.agrees
+  scalar_matches (S.move _ to (imm _)) _given = sets to f omega ok.agrees
+  scalar_matches (S.move size to from) is_valid = moves size to from is_valid
+  scalar_matches (S.move_signed size64 to from) is_valid =
+      reading size64 from _ _ is_valid λ _ reads _. rw reads (sets to f grind_qf ok.agrees)
+  scalar_matches (S.move_signed size to from) is_valid =
+      reading size from _ _ is_valid λ _ reads small. rw reads (
+        sets to f (extend_is (to_w size) w64 _ omega small ∙ extend-eq size size64 _ omega small)
+          ok.agrees)
+  scalar_matches (S.move_if k width32 to from) is_valid =
+      reading size32 from _ _ is_valid λ _ reads _.
+        knowing _ _ _ _ (answers ok.agrees k)
+          λ _ passes. rw (reads, passes) (sets to f grind_qf ok.agrees)
+  scalar_matches (S.move_if k width64 to from) is_valid =
+      reading size64 from _ _ is_valid λ _ reads _.
+        knowing _ _ _ _ (answers ok.agrees k)
+          λ _ passes. rw (reads, passes) (sets to f grind_qf ok.agrees)
+  scalar_matches (S.move_address to a) is_valid = sets to f (address-eq c v f a is_valid) ok.agrees
+  scalar_matches (S.put size8 a _) is_valid =
+      λ may. rw (address-eq c v f a is_valid, may.0) (stores ok)
+  scalar_matches (S.put _ a _) is_valid = λ may. rw (address-eq c v f a is_valid, may.0) (stores ok)
+  scalar_matches (S.set_if k r) _ =
+      knowing _ _ _ _ (answers ok.agrees k)
+        λ it passes. rw passes (sets r f (sets_byte (s.general r) it) ok.agrees)
+  scalar_matches (S.binary o width32 to (imm n)) _given =
+      subst
+        (λ it.
+          Does (combined width32 o to (wrap size32 n))
+            (S.combine size32 to s o (low_part size32 to s) it))
+        (mod-mod n (2 ^ 32)) (combines width32 o to (wrap size32 n) omega omega)
+  scalar_matches (S.binary o width64 to (imm n)) _given =
+      rw (of_z-to_z (wrap size64 n) omega, mod-mod n (2 ^ 64))
+        (combines width64 o to (wrap size64 n) (ok.words to) omega)
+  scalar_matches (S.binary o w to from) is_valid = combines_place w o to from is_valid
+  scalar_matches (S.test_bits width32 a b) _ =
+      sets_flags (tests size32 _ _ (low_part-fits size32 a) (low_part-fits size32 b))
+  scalar_matches (S.test_bits width64 a b) _ =
+      sets_flags (tests size64 _ _ (low_part-fits size64 a) (low_part-fits size64 b))
+  scalar_matches (S.unary o w r) _ = changes w o r (low_part-fits (size_of w) r)
+  scalar_matches (S.multiply width32 to from) is_valid =
+      reading size32 from _ _ is_valid λ _ reads _.
+        rw reads (sets to unknown_flags (low_half_eq Sign.signed 32 _ _) agrees_unknown)
+  scalar_matches (S.multiply width64 to from) is_valid =
+      reading size64 from _ _ is_valid λ _ reads _.
+        rw reads (sets to unknown_flags (low_half_eq Sign.signed 64 _ _) agrees_unknown)
+  scalar_matches (S.multiply_rax from) is_valid =
+      reading size64 from _ _ is_valid λ raw reads small.
+        rw reads (sets_product rdx rax _ raw unknown_flags (ok.words rax) small agrees_unknown)
+  scalar_matches (S.multiply_rdx upper lower from) is_valid =
+      reading size64 from _ _ is_valid λ raw reads small.
+        rw reads (sets_product upper lower _ raw f (ok.words rdx) small ok.agrees)
+  scalar_matches (S.shift o width32 r _) _ =
+      sets r unknown_flags (shift-eq o size32 _ _ (low_part-fits size32 r)) agrees_unknown
+  scalar_matches (S.shift o width64 r _) _ =
+      sets r unknown_flags (shift-eq o size64 _ _ (low_part-fits size64 r)) agrees_unknown
+  scalar_matches (S.shift_by o width32 to from count) is_valid =
+      reading size32 from _ _ is_valid λ raw reads small. rw reads (
+        sets to f
+          (shift_by-eq o size32 _ _ small (low_part-fits size32 count)
+            ∙ ap (shifted o size32 (low w32 raw)) omega)
+          (keeps_flags o))
+  scalar_matches (S.shift_by o width64 to from count) is_valid =
+      reading size64 from _ _ is_valid λ raw reads small. rw reads (
+        sets to f
+          (shift_by-eq o size64 _ _ small (low_part-fits size64 count)
+            ∙ ap (shifted o size64 (low w64 raw)) omega)
+          (keeps_flags o))
+  scalar_matches (S.rotate_right width32 to from count) is_valid =
+      reading size32 from _ _ (grind_qf only is_valid)
+        λ _ reads small. rw reads (sets to f (rotate-eq width32 _ count small) ok.agrees)
+  scalar_matches (S.rotate_right width64 to from count) is_valid =
+      reading size64 from _ _ (grind_qf only is_valid)
+        λ _ reads small. rw reads (sets to f (rotate-eq width64 _ count small) ok.agrees)
+  scalar_matches (S.keep_low_bits _ _ _ _) never = absurd (cc only never)
+  scalar_matches (S.count_bits o width32 to from) is_valid =
+      reading size32 from _ _ is_valid
+        λ _ reads small. rw reads (sets to unknown_flags (count-eq o size32 _ small) agrees_unknown)
+  scalar_matches (S.count_bits o width64 to from) is_valid =
+      reading size64 from _ _ is_valid
+        λ _ reads small. rw reads (sets to unknown_flags (count-eq o size64 _ small) agrees_unknown)
+  scalar_matches (S.pick_bits o width32 to from mask) is_valid =
+      reading size32 mask _ _ is_valid
+        λ _ reads small. rw reads (picks o size32 to _ _ small (low_part-fits size32 from))
+  scalar_matches (S.pick_bits o width64 to from mask) is_valid =
+      reading size64 mask _ _ is_valid
+        λ _ reads small. rw reads (picks o size64 to _ _ small (low_part-fits size64 from))
+  scalar_matches (S.lowest_one keeps_it width32 to from) is_valid =
+      reading size32 from _ _ is_valid
+        λ _ reads small. rw reads (finds_lowest keeps_it size32 to _ small)
+  scalar_matches (S.lowest_one keeps_it width64 to from) is_valid =
+      reading size64 from _ _ is_valid
+        λ _ reads small. rw reads (finds_lowest keeps_it size64 to _ small)
+  scalar_matches (S.test_bit true width32 r _) _ =
+      sets r _ (bit_set w32 _ (low_part-fits size32 r) _ omega)
+        (agrees_bit size32 _ _ (low_part-fits size32 r))
+  scalar_matches (S.test_bit true width64 r _) _ =
+      sets r _ (bit_set w64 _ (low_part-fits size64 r) _ omega)
+        (agrees_bit size64 _ _ (low_part-fits size64 r))
+  scalar_matches (S.test_bit false width32 r _) _ =
+      sets_flags (agrees_bit size32 _ _ (low_part-fits size32 r))
+  scalar_matches (S.test_bit false width64 r _) _ =
+      sets_flags (agrees_bit size64 _ _ (low_part-fits size64 r))
+  scalar_matches (S.reverse_bytes width32 r) _ = sets r f (swap32_is _ ∙ reversed-eq 4 _) ok.agrees
+  scalar_matches (S.reverse_bytes width64 r) _ =
+      sets r f (swap64_is _ ∙ reversed-eq 8 _ ∙ rw (mod-eq_of_lt (ok.words r))) ok.agrees
+  scalar_matches (S.compare_part size8 r from) is_valid =
+      reading size8 from _ _ is_valid
+        λ _ reads small. rw reads (compares size8 _ _ (low_part-fits size8 r) small)
+  scalar_matches (S.compare_part size r from) is_valid =
+      reading size from _ _ is_valid
+        λ _ reads small. rw reads (compares size _ _ (low_part-fits size r) small)
+  scalar_matches (S.test_constant size8 from n) is_valid =
+      reading size8 from _ _ (grind_qf only is_valid) λ _ reads small.
+        rw (reads, (low-constant size8 n).0)
+          (sets_flags (tests size8 _ _ small (low-constant size8 n).1))
+  scalar_matches (S.test_constant size from n) is_valid =
+      reading size from _ _ (grind_qf only is_valid) λ _ reads small.
+        rw (reads, (low-constant size n).0)
+          (sets_flags (tests size _ _ small (low-constant size n).1))
+  scalar_matches (S.multiply_constant width32 to from n) is_valid =
+      reading size32 from _ _ (grind_qf only is_valid) λ _ reads _.
+        rw (reads, signed-eq width32 (wrap size32 n) omega)
+          (sets to unknown_flags (low_half_eq Sign.signed 32 _ _) agrees_unknown)
+  scalar_matches (S.multiply_constant width64 to from n) is_valid =
+      reading size64 from _ _ (grind_qf only is_valid) λ _ reads _.
+        rw (reads, signed-eq width64 (wrap size64 n) omega)
+          (sets to unknown_flags (low_half_eq Sign.signed 64 _ _) agrees_unknown)
+  scalar_matches (S.put_constant size64 a n) is_valid = λ may.
+      rw (address-eq c v f a (grind_qf only is_valid), may.0, constant-eq size64 n) (stores ok)
+  scalar_matches (S.put_constant _ a _) is_valid =
+      λ may. rw (address-eq c v f a (grind_qf only is_valid), may.0) (stores ok)
+  scalar_matches (S.update o size a from) is_valid =
+      updates_memory from size o a (grind_qf only is_valid) (grind_qf only is_valid)
+  scalar_matches (S.prefetch _) _ = sets_flags ok.agrees

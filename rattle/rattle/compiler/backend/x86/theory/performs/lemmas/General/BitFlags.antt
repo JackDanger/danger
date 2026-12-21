@@ -1,0 +1,213 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The flags that shifts, bit tests, counts and BMI leave.
+from Prim.Native.Nat use suc, suc as the-suc, zero, ℕ
+from Rattle.x64.specs.Bitwise use moved_out, no_parity, shifted
+from Rattle.x64.specs.Flags use Flags, Is, by_result, undefined
+from Rattle.x64.specs.Instr use shift_op
+from Rattle.x64.specs.State use Core
+use Rattle.x64.specs.Syntax as S
+from Rattle.x64.types use ShiftOp
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use view
+from RattleLanguage.Options use only_if
+from RattleLemmas.Processor use set_flags
+from RattleLemmas.Proofs.Tests use leb_of_le, not-eqb_of_ne
+from RattleLemmas.Tests use differ
+from RattleX86Execution.Environment use Environment, ForAnyFlags, Post, Wp
+from RattleX86Execution.Proofs.Representation use Represents-with_flags
+from RattleX86Execution.Proofs.Rules use
+    Wp-anyBool, Wp-bind, Wp-pure, Wp-quirk, Wp-setFlag, Wp-setFlags, Wp-shows, Wp-undefine, Wp-when
+from RattleX86Execution.Representation use Represents
+from RattleX86Execution.User use with_flags
+from RattleX86Words.Proofs.Equality use bne-Bool
+from X86.Arith.Scalar use ShiftOp-apply, ShiftOp-carry, resultFlags
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, msb, ofNat
+from X86.Config.ChipResult use ChipResult
+from X86.Init use if◌then◌else◌, ◌&&◌, ◌++◌
+from X86.Insn.General.BitOps use setBitTestFlags
+from X86.Insn.General.FlagChange use FlagEffect-write, exact, leaving, write as FlagChange-write
+from X86.Insn.General.Shift use ShiftOp-flags, ShiftOp-loose, movedFlags, rotateFlags, shiftFlags
+from X86.Sem.Registers use setFlags, undefine
+from X86.Sem.Sem use Sem, when, whenShown, ◌>>=◌
+from X86.State.Control use Flag, Flags-set
+from X86.State.Regs use Regs
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub Ends : Environment → Core → ℕ → Post Unit
+Ends E c pc _ r m = Represents view E c pc r m
+
+abbrev pub shift_sets : {n : ℕ} → ShiftOp → Bits n → ℕ → Flags → Flags
+shift_sets op a zero f = f
+shift_sets op a (suc k) f = shifted op a (suc k) f
+
+abbrev pub flagging : {n : ℕ} → Bool → S.ShiftOp → Bits n → ℕ → Sem Unit
+flagging {n} direct op a k =
+    let x = ShiftOp-apply a k op in
+    ◌>>=◌ (ShiftOp-loose n k op) λ y.
+      FlagEffect-write (ShiftOp-flags a x k (ShiftOp-carry a x k op) direct y op) S.FlagEffect.set
+
+is_given : (t : Bool) {b v : Bool} → b ≡ v → Is b (only_if t v)
+is_given true e = e
+is_given false e = tt
+
+is_when : (t : Bool) {b v : Bool} → (t ≡ true → b ≡ v) → Is b (only_if t v)
+is_when true e = e refl
+is_when false e = tt
+
+carried : {n : ℕ} (op : ShiftOp) (a x : Bits n) (k : ℕ)
+    → Is (ShiftOp-carry a x k (shift_op op)) (moved_out op a x k)
+unfolding ShiftOp-carry moved_out
+carried {n} ShiftOp.Shl a x k = is_when (ltb k n) λ e. rw (leb_of_le k n grind_qf)
+carried {n} ShiftOp.Shr a x k = is_given (ltb k n) refl
+carried _ a x k = refl
+
+pub W-rotate :
+    {E : Environment} {r : Regs} {m : Contents} {n : ℕ} (w : ChipResult) (a x : Bits n) (k : ℕ)
+    (b : Bool) {Q : Post Unit}
+    → ((o : Bool)
+        → Is o (only_if (eqb k 1) (differ (msb a) (msb x)))
+        → Q tt (with_flags r (record r.flags { cf = b; of = o })) m)
+    → Wp E (FlagChange-write (rotateFlags w a x k b)) r m Q
+unfolding rotateFlags FlagChange-write movedFlags Flags-set
+W-rotate {E} {r} {m} {n} w a x k b {Q} = go (eqb k 1)
+  where
+    go : (t : Bool)
+        → ((o : Bool)
+            → Is o (only_if t (differ (msb a) (msb x)))
+            → Q tt (with_flags r (record r.flags { cf = b; of = o })) m)
+        → Wp E
+            (FlagChange-write (
+              if t
+              then exact (movedFlags a x b)
+              else leaving (movedFlags a x b) [ Flag.of ] w [ a, x, ofNat n k ]))
+            r m Q
+    go true h = Wp-setFlags _ (h _ (bne-Bool (msb a) (msb x)))
+    go false h = Wp-bind (Wp-setFlags _ (Wp-undefine _ _ _ λ o. h o tt))
+
+pub W-shifted :
+    {E : Environment} {r : Regs} {m : Contents} {n : ℕ} (w : ChipResult) (a x : Bits n) (k : ℕ)
+    (b cf of : Bool) {Q : Post Unit}
+    → ((z o u : Bool)
+        → (cf ≡ false → z ≡ b)
+        → Is o (only_if (eqb k 1) (differ (msb a) (msb x)))
+        → Q tt (with_flags r (record (resultFlags x r.flags) { cf = z; af = u; of = o })) m)
+    → Wp E (FlagChange-write (shiftFlags w a x k b cf of)) r m Q
+unfolding shiftFlags FlagChange-write movedFlags resultFlags Flags-set
+W-shifted {r} {m} w a x k b cf of {Q} h =
+    Wp-bind (Wp-setFlags _ (Wp-undefine _ _ _ (left cf of (eqb k 1) h)))
+  where
+    left : (cf of t : Bool)
+        → ((z o u : Bool)
+            → (cf ≡ false → z ≡ b)
+            → Is o (only_if t (differ (msb a) (msb x)))
+            → Q tt (with_flags r (record (resultFlags x r.flags) { cf = z; af = u; of = o })) m)
+        → ForAnyFlags
+            (Flag.af ∷ (if cf then Flag.cf ∷ [] else [])
+              ++ (if of && not t then Flag.of ∷ [] else []))
+            (with_flags r (resultFlags x (movedFlags a x b r.flags)))
+            λ r'. Q tt r' m
+    left false true false h = λ u o. h b o u (λ _. refl) tt
+    left true true false h = λ u z o. h z o u (λ e. absurd cc) tt
+    left false _ t h = λ u. h b _ u (λ _. refl) (is_given t (bne-Bool (msb a) (msb x)))
+    left true _ t h = λ u z. h z _ u (λ e. absurd cc) (is_given t (bne-Bool (msb a) (msb x)))
+
+kept : (k n : ℕ) (y v : Bool) {z b : Bool}
+    → ((leb n k && y) ≡ false → z ≡ b)
+    → Is b (only_if (ltb k n) v)
+    → Is z (only_if (ltb k n) v)
+kept k n y v e p = is_when (ltb k n) λ l. e grind_qf ∙ (rw l at p)
+
+mod _ {E : Environment} {c : Core} {pc : ℕ} {r : Regs} {m : Contents}
+    (h : Represents view E c pc r m) where
+  R-result : {n : ℕ} (x : Bits n) (b u o : Bool) (f : Flags)
+      → Is b f.cf
+      → Is o f.of
+      → Represents view E
+          (set_flags c (by_result x f.cf f.of))
+          pc
+          (with_flags r (record (resultFlags x r.flags) { cf = b; af = u; of = o }))
+          m
+  unfolding resultFlags
+  R-result x b u o f p q =
+      Represents-with_flags h refl (record { cf = p; pf = refl; zf = refl; sf = refl; of = q })
+
+  pub W-flagging : {n : ℕ} (d : Bool) (op : ShiftOp) (a : Bits n) (k : ℕ)
+      → Wp E (flagging d (shift_op op) a k) r m (Ends E (set_flags c (shifted op a k c.flags)) pc)
+  unfolding ShiftOp-flags ShiftOp-loose FlagEffect-write Flags-set moved_out
+  W-flagging d ShiftOp.Rol a k =
+      let p = carried ShiftOp.Rol a (ShiftOp-apply a k S.rol) k in
+      Wp-bind (
+        Wp-pure _ (
+          W-rotate _ a _ k _ λ o q.
+            Represents-with_flags h refl
+              (record { cf = p; pf = h.flags.pf; zf = h.flags.zf; sf = h.flags.sf; of = q })))
+  W-flagging d ShiftOp.Sar a k =
+      let f = shifted ShiftOp.Sar a k c.flags in
+      let p = carried ShiftOp.Sar a (ShiftOp-apply a k S.sar) k in
+      Wp-bind
+        (Wp-shows _ λ y. W-shifted _ a _ k _ _ y λ z o u e q. R-result _ z u o f (rw (e refl) p) q)
+  W-flagging {n} d op a k = Wp-bind (Wp-bind (
+        Wp-quirk _ λ y. Wp-pure _ (
+          W-shifted _ a _ k _ _ _ λ z o u e q.
+            R-result _ z u o (shifted op a k c.flags)
+              (kept k n y _ e (carried op a (ShiftOp-apply a k (shift_op op)) k)) q)))
+
+  pub W-shiftFlags : {n : ℕ} (d : Bool) (op : ShiftOp) (a : Bits n) (k : ℕ)
+      → Wp E
+          (when (not (eqb k 0)) (flagging d (shift_op op) a k))
+          r m
+          (Ends E (set_flags c (shift_sets op a k c.flags)) pc)
+  unfolding when
+  W-shiftFlags d op a zero = Wp-pure tt h
+  W-shiftFlags d op a (suc k) = rw (not-eqb_of_ne (the-suc k) 0 omega) (W-flagging d op a (suc k))
+
+  pub W-bitFlags : (b : Bool)
+      → Wp E (setBitTestFlags b) r m (Ends E (set_flags c (record undefined { cf = some b })) pc)
+  unfolding setBitTestFlags whenShown Flags-set
+  W-bitFlags b = Wp-bind (
+      Wp-setFlag _ _ (
+        Wp-bind (
+          Wp-undefine _ _ _ λ p u s o. Wp-bind (
+            Wp-shows _ λ y.
+              Wp-when y
+                (λ _. Wp-bind (
+                  Wp-anyBool λ z. Wp-setFlag _ z (
+                    Represents-with_flags h refl
+                      (record { cf = refl; pf = tt; zf = tt; sf = tt; of = tt }))))
+                λ _.
+                  Represents-with_flags h refl
+                    (record { cf = refl; pf = tt; zf = tt; sf = tt; of = tt })))))
+
+  pub W-countFlags : {n : ℕ} (w : ChipResult) (from : List (Bits n)) (b z : Bool)
+      → Wp E
+          (◌>>=◌
+            (setFlags λ f. record f { cf = b; zf = z })
+            λ _. undefine w from [ Flag.pf, Flag.af, Flag.sf, Flag.of ])
+          r m
+          (Ends E (set_flags c (record undefined { cf = some b; zf = some z })) pc)
+  unfolding Flags-set
+  W-countFlags w from b z = Wp-bind (
+      Wp-setFlags _ (
+        Wp-undefine _ _ _ λ p u s o.
+          Represents-with_flags h refl
+            (record { cf = refl; pf = tt; zf = refl; sf = tt; of = tt })))
+
+  pub W-noParity : {n : ℕ} (w : ChipResult) (x : Bits n) (b : Bool)
+      → Wp E
+          (◌>>=◌
+            (setFlags λ f. record (resultFlags x f) { cf = b; of = false })
+            λ _. undefine w [ x ] [ Flag.pf, Flag.af ])
+          r m
+          (Ends E (set_flags c (no_parity x b)) pc)
+  unfolding Flags-set resultFlags
+  W-noParity w x b = Wp-bind (
+      Wp-setFlags _ (
+        Wp-undefine _ _ _ λ p u.
+          Represents-with_flags h refl
+            (record { cf = refl; pf = tt; zf = refl; sf = refl; of = refl })))

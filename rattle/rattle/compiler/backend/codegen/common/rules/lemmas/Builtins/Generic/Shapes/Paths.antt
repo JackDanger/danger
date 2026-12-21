@@ -1,0 +1,150 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The path of fields that the code for a place gathers, and the offsets in a type's own table.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Shapes.Words use
+    HasWord, slot_is_found, table_is_low
+from Rattle.x64_refinement.specs.Convention use type_size
+from Rattle.x64_refinement.specs.Internal.Shapes use IsArrayOf, field_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use element_at, field_has_layout
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use HasLayout
+from Rattle.x64_refinement.specs.Lemmas.Places.Paths use
+    along_nothing, as_field_in, has_element, is_whole, no_steps, one_field, one_more_step,
+    split_steps
+from RattleIntegers.Integer use negsuc
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use TypeId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, GenericArgs, instance_of, variants_of
+from RattleTables.Executable use Executable
+from RattleTables.Metadata use first_field
+from RattleTables.Prepared use IsLaidOut
+from RattleTables.Reads use AreTables
+from RattleTables.Requests use FieldPath, along
+from RattleTables.View use View
+from native.List use get_elem?, length, length-append, take, take-append_of_le, take-length
+from native.Nat use add-zero
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The path leads to this type. Past its first `moving` steps it only takes first elements.
+pub record Leads (declarations : Declarations) (root : Concrete) (path : FieldPath)
+    (moving offset : ℕ) (ty : Concrete) : Type 0 where
+  pub is_within : moving ≤ length path
+  pub whole : along declarations path root ≡ some (offset, ty)
+  pub reached : Concrete
+  pub moved : along declarations (take moving path) root ≡ some (offset, reached)
+
+ends_in_layout :
+    (declarations : Declarations) (path : FieldPath) (root : Concrete) (last : ℕ × Concrete)
+    → along declarations path root ≡ some last
+    → HasLayout declarations last.1
+ends_in_layout declarations [] root last found =
+    subst (HasLayout declarations) (along_nothing declarations root last found)
+      (ap is_some (bind_found (layout_of declarations root) _ found).1)
+ends_in_layout declarations (first ∷ rest) root last found =
+    let (field, inner, _, _, is_inner, _, same) =
+      split_steps declarations first rest root last found in
+    subst (HasLayout declarations) same (ends_in_layout declarations rest field.1 inner is_inner)
+
+mod _ {declarations : Declarations} {root : Concrete} where
+  pub leads_to_root : HasLayout declarations root → Leads declarations root [] 0 0 root
+  leads_to_root exists = record {
+    is_within = omega only;
+    whole = no_steps declarations root exists;
+    reached = root;
+    moved = no_steps declarations root exists;
+  }
+
+  mod _ {path : FieldPath} {moving offset : ℕ} {ty : Concrete}
+      (it : Leads declarations root path moving offset ty) where
+    pub end_has_layout : HasLayout declarations ty
+    end_has_layout = ends_in_layout declarations path root (offset, ty) it.whole
+
+    pub has_not_moved : moving ≡ 0 → offset ≡ 0
+    has_not_moved is_zero =
+        let found = ap (λ n. along declarations (take n path) root) (sym is_zero) ∙ it.moved in
+        sym (ap (λ (last : ℕ × Concrete). last.0) (is_whole declarations root _ found))
+
+    mod _ (is_for_x86 : declarations.target ≡ x86_64) where
+      pub leads_to_field : (variant index distance : ℕ) (own : Concrete)
+          → field_at declarations ty variant index ≡ some (distance, own)
+          → let longer = path ++ [ (variant, index) ] in
+            Leads declarations root longer (length longer) (offset + distance) own
+      leads_to_field variant index distance own found =
+          let longer = path ++ [ (variant, index) ] in
+          let whole =
+            one_more_step declarations path root (offset, ty) (distance, own) variant index it.whole
+              (as_field_in declarations is_for_x86 ty variant index _ end_has_layout found)
+              (field_has_layout declarations is_for_x86 ty own variant index distance end_has_layout
+                found).0 in
+          record {
+            is_within = omega only;
+            whole = whole;
+            reached = own;
+            moved = ap (λ steps. along declarations steps root) (take-length longer) ∙ whole;
+          }
+
+      pub leads_to_element : (element own : Concrete) (count index distance : ℕ)
+          → IsArrayOf ty element count
+          → field_at declarations ty 0 index ≡ some (distance, own)
+          → Leads declarations root (path ++ [ (0, 0) ]) moving offset own
+            × (distance ≡ index * type_size declarations own)
+      leads_to_element element own count index distance is_array found =
+          let (is_element, has_distance, _) =
+            element_at declarations is_for_x86 ty element own count index distance end_has_layout
+              is_array found in
+          let exists =
+            (field_has_layout declarations is_for_x86 ty own 0 index distance end_has_layout
+              found).0 in
+          let first =
+            has_element declarations ty own count 0 0
+              (subst⁻¹ (λ inner. IsArrayOf ty inner count) is_element is_array) exists
+              (omega only) in
+          (record {
+            is_within = omega only (it.is_within, length-append path [ (0, 0) ]);
+            whole =
+                one_more_step declarations path root (offset, ty) (0, own) 0 0 it.whole
+                  (end_has_layout, first) exists
+                ∙ ap (λ (n : ℕ). some (n, own)) (add-zero offset);
+            reached = it.reached;
+            moved =
+                ap (λ steps. along declarations steps root)
+                  (take-append_of_le moving path [ (0, 0) ] it.is_within)
+                ∙ it.moved;
+          },
+            has_distance ∙ ap (λ inner. index * type_size declarations inner) (sym is_element))
+
+mod _ {executable : Executable} {view : View} where
+  -- A named type's own table has the offsets of its first variant's fields.
+  pub offset_in_table :
+      AreTables executable view
+      → (table : ℕ) (id : TypeId) (arguments : GenericArgs) (index : ℕ) (last : ℕ × Concrete)
+      → IsLaidOut executable view table (instance_of id arguments)
+      → along executable.program.declarations [ (0, index) ] (instance_of id arguments) ≡ some last
+      → HasWord view table (negsuc (47 + 8 * index)) last.0
+  offset_in_table tables table id arguments index last it found =
+      let declarations = executable.program.declarations in
+      let ty = instance_of id arguments in
+      let (shape, has_shape, first) =
+        bind_found (shape_of declarations ty) _ (one_field declarations ty 0 index last found).1 in
+      let (field, has_field, second) =
+        bind_found (bind (get_elem? shape.variants 0) λ fields. get_elem? fields index) _ first in
+      let (types, has_types, third) =
+        bind_found (bind (variants_of declarations ty) λ variants. get_elem? variants 0) _ second in
+      let (own, _, same) = bind_found (get_elem? types index) _ third in
+      let (_, has_variants, _) = bind_found (variants_of declarations ty) _ has_types in
+      let (definition, is_declared, _) = bind_found (declarations.types id) _ has_variants in
+      let is_first : first_field definition.variants 0 ≡ 0 =
+        elim definition.variants as (λ variants. first_field variants 0 ≡ 0) [
+          | [] ↦ refl
+          | _ ∷ _ ↦ refl
+        ] in
+      slot_is_found tables table _ _ _ (omega only is_first) (omega only (table_is_low tables it)) (
+        (it.1.members definition shape is_declared has_shape).offsets 0 index field has_field
+        ∙ ap (λ (one : ℕ × Concrete). some one.0) (some-injective (field.offset, own) last same))

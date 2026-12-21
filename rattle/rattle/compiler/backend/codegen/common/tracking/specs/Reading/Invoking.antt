@@ -1,0 +1,315 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code around a call of a function for MIR.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.o3_interface.specs.Boundary use IsReadyFor, destination
+from Rattle.o3_interface.specs.Lowered use IsFrom, MirState, Points, may_read
+from Rattle.o3_interface.specs.Names use
+    Action, Callee, gives_up, is_jump, is_trap, to_descriptor, to_pointer, to_symbol
+from Rattle.o3_tracking.specs.Activation use
+    Activation, AreAboveFrame, AreInFrame, Ends, Goes, Passed, Public, Sees, setting
+from Rattle.o3_tracking.specs.Known use Known, Scope, lending, with_loans, without
+from Rattle.o3_tracking.specs.Reading.Reader use
+    Facts, IsLater, IsMore, Leaves, Reader, Shows, Taken, types
+from Rattle.o3_tracking.specs.Reading.Statements use At, ContinuesWith
+from Rattle.o3_tracking.specs.Reading.Within use Finds, Lasts, Sets, ShowsAlso
+from Rattle.o3_tracking.specs.Shared.Loans use Loans
+from Rattle.o3_tracking.specs.Words use
+    IsDirect, IsResult, Received, Sends, Some, many_bytes, may_change
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+use Rattle.wide_run.specs.Run
+from Rattle.wide_run.specs.Run use AreWords, Bytes, Junk
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, bytes_from, in_many_words, in_two_words, word_bytes
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use Flow, aborting, finish_with, or_fault, reserving
+from RattleDenotation.Expressions use callee_too_deep, read, read_callee
+from RattleDenotation.Operations use call, for_tables
+from RattleDenotation.Tables use if_late
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Routine, function
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Syntax use FunctionRef, Local, Operand, type_overflow
+from RattleLanguage.Types use Concrete
+use RattleLanguage.Value as Values
+from RattleLanguage.Value use Value, to_c_function, to_function
+from RattleMachine.Thread use Computation
+from RattleTables.Table use descriptor
+from RattleTrees.Tree use trigger, ◌>>=◌
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub result_bytes : Passing → (address : ℕ) (words : List ℕ) → Bytes → ℕ → ℕ
+result_bytes by_address address _ bytes = bytes_from address bytes
+result_bytes in_two_words _ words _ = word_bytes (get_or words 0 0 + 2 ^ 64 * get_or words 1 0)
+result_bytes (in_many_words _) _ words _ = many_bytes words
+result_bytes _ _ words _ = word_bytes (get_or words 0 0)
+
+abbrev pub above : (floor : ℕ) → Scope
+above floor = record { depth = floor; given = []; owned = λ _. none; loans = [] }
+
+-- It holds from here on, while the statement leaves what it has taken above `floor`.
+pub record Stays (it : Reader) (known : Known) (floor : ℕ) (taken : Taken)
+    (Fact : MirState → Facts it) (now : MirState) (regs : it.Regs) (bytes : Bytes) : Type 0 where
+  pub then : (scope : Scope) (later : MirState) (new_regs : it.Regs) (new any_bytes : Bytes)
+      → (scope.depth ≤ floor) × (taken.depth ≤ it.limit)
+      → it.IsSettled scope known later
+      → IsWellFormed (setting it.call) later.memory any_bytes
+      → Leaves it (above floor) taken now regs bytes later new_regs new
+      → Shows it known later new_regs new
+      → Fact later new_regs new
+
+-- A call of this kind gets to the callee, by this way in.
+pub data Reaches (it : Activation) (now : MirState) (action : Action) (has_pointer : Bool)
+    (pointer : ℕ) (callee : Values.Callee) (way : ℕ) : Type 0 where
+  by_symbol :
+      (action ≡ to_symbol (Symbol.Function callee.id)) × (way ≡ 0)
+      → (0 < length callee.generic_args
+          → (has_pointer ≡ true) × (now.tables.view.table_at pointer ≡ some (descriptor callee)))
+      → Reaches it now action has_pointer pointer callee way
+  by_pointer :
+      (action ≡ to_pointer) × (way ≡ 0) × (has_pointer ≡ true) × (callee.generic_args ≡ [])
+      → Public it now (to_c_function pointer callee.id)
+      → Reaches it now action has_pointer pointer callee way
+  by_descriptor :
+      (action ≡ to_descriptor) × (way ≡ 1) × (has_pointer ≡ true)
+      → Public it now (to_function pointer callee)
+      → Reaches it now action has_pointer pointer callee way
+
+-- A descriptor may lead to the callee or to any of its instances, which are all called alike.
+abbrev pub way_to : (way choice : ℕ) → ℕ
+way_to zero _ = 0
+way_to (suc _) choice = suc choice
+
+abbrev pub with_choice : Routine → ℕ → Routine
+with_choice (function callee result way) choice = function callee result (way_to way choice)
+with_choice other _ = other
+
+mod _ (it : Activation) (routine : Routine) (arguments : List Value) where
+  abbrev pub result_passing : Passing
+  result_passing = (signature_in it.scene.host.linking (setting it) routine arguments).result
+
+  -- These words may go to the callee of this row.
+  pub record AreReady (row : Callee) (words : List ℕ) (address : ℕ) (now : MirState) (bytes : Bytes)
+      : Type 0 where
+    pub count : length words ≡ length row.parameters
+    pub is_no_trap : is_trap row.action ≡ false
+    pub is_ready : IsReadyFor it.frame row words row.action (may_read it.scene now) bytes
+    -- A descriptor with the wrong number of arguments leads to the routine for an overflow.
+    pub gets_in :
+        ((choice : ℕ) × ((setting it).image.entry (with_choice routine choice)
+            ≡ some (destination it.frame row words row.action bytes))
+          × Sends it now bytes routine arguments row.parameters words address)
+        ⊎ (destination it.frame row words row.action bytes
+            ≡ it.scene.linked.address (Symbol.Runtime Runtime.Overflow))
+
+  -- The callee gave these words back.
+  pub record AreReturned (row : Callee) (words : List ℕ) (address : ℕ) (value : Value)
+      (now : MirState) (bytes : Bytes) : Type 0 where
+    pub are_words : AreWords words × (length words ≡ length row.results)
+    pub is_result :
+        IsResult it now bytes (Received row.results words) Some result_passing address value
+
+-- The target has no value while the callee runs.
+abbrev pub waiting : Known → Loans → Local → Known
+waiting known fewer = without (with_loans known fewer)
+
+-- How the code sends words and takes them back.
+pub record Line (it : Reader) : Type 1 where
+  pub number : ℕ
+  pub start : it.Code
+  pub back : it.Code
+  pub Sends : it.Regs → (words : List ℕ) → Type 0
+  pub Got : (old : it.Regs) (results : List ℕ) (new : it.Regs) → Type 0
+
+mod _ (it : Reader) (scope : Scope) (target : Local) (fewer : Loans) where
+  mod _ (line : Line it) where
+    abbrev pub row : Callee
+    row = it.call.scene.names.callee line.number
+
+    abbrev pub ShowsBack :
+        Known → (later : MirState) (regs : it.Regs) (results : List ℕ) (new : Bytes) → Facts it
+    ShowsBack known later regs results new own last =
+        Shows it (waiting known fewer target) later own last
+        × (line.Got regs results own × (last ≡ new))
+
+    mod _ (known : Known) (now : MirState) (lent : ℕ → Bool) where
+      -- What is left to show once the callee is back.
+      abbrev pub Resumes :
+          Points it.call.mid → it.Regs → Bytes → (next : List ℕ → Junk → it.call.mid.S) → Type 1
+      Resumes points regs bytes next =
+          (results : List ℕ) (later : MirState) (new : Bytes) (tree : Computation)
+          → later.thread ≡ resumed tree it.call.site.callers
+          → Passed it.call known.slots lent now bytes later new
+          → AreWords results × (length results ≡ length row.results)
+          → (IsLater it known now (waiting known fewer target) later
+              → it.IsSettled (lending scope fewer) (waiting known fewer target) later
+              → At it points tree later line.back (ShowsBack known later regs results new))
+          → Goes it.call points true true later (IsFrom (next results) new)
+
+      -- The code sends its words and calls. The callee may change the lent bytes, and only the
+      -- `fewer` loans outlast it.
+      pub record IsInvocation (Given : Facts it) : Type 1 where
+        pub calls : (points : Points it.call.mid) (tree : Computation) (any_bytes : Bytes)
+            → it.IsSettled scope known now
+            → IsWellFormed (setting it.call) now.memory any_bytes
+            → ((regs : it.Regs) (bytes : Bytes) (words : List ℕ)
+                  (next : List ℕ → Junk → it.call.mid.S)
+                → Shows it known now regs bytes × Given regs bytes
+                → line.Sends regs words
+                → AreInFrame it.call known.slots
+                  × (gives_up row ≡ true → AreAboveFrame it.call known.slots)
+                → now.thread ≡ resumed tree it.call.site.callers
+                → Resumes points regs bytes next
+                → Ends it.call points false now bytes (Run.call line.number words next))
+            → At it points tree now line.start
+                λ regs bytes. Shows it known now regs bytes × Given regs bytes
+
+    -- The code gets ready and calls.
+    pub record Calls (before : Taken) (from : it.Code) (known : Known) (now : MirState)
+        (Given : MirState → Facts it) (routine : Routine) (arguments : List Value) : Type 1 where
+      pub address : ℕ
+      pub jumps : is_jump row.action ≡ true
+      pub is_direct :
+          gives_up row ≡ true
+          → IsDirect (signature_in it.call.scene.host.linking (setting it.call) routine arguments)
+      pub Prepared : MirState → Facts it
+      pub prepares : (tree : Computation)
+          → Finds it before from line.start known now tree
+              (Given now)
+              {Answer = Unit {0}}
+              (λ _. tree)
+              (λ _ _. Unit)
+              λ _. Prepared
+      pub invokes : (later : MirState)
+          → IsLater it known now known later
+          → IsInvocation known later
+              (may_change it.call later (λ _. 0) row routine arguments address)
+              λ regs bytes. Given later regs bytes × Prepared later regs bytes
+      pub is_ready : (later : MirState) (regs : it.Regs) (bytes any_bytes : Bytes) (words : List ℕ)
+          → it.IsSettled scope known later
+          → IsWellFormed (setting it.call) later.memory any_bytes
+          → Sees it.call later
+          → Shows it known later regs bytes
+          → Given later regs bytes × Prepared later regs bytes
+          → line.Sends regs words
+          → AreReady it.call routine arguments row words address later bytes
+
+    -- Then it gives the result to the target.
+    pub record Invokes (before after : Taken) (from to : it.Code) (known : Known) (now : MirState)
+        (Given : MirState → Facts it) (routine : Routine) (arguments : List Value) : Type 1 where
+      pub calls : Calls before from known now Given routine arguments
+      pub receives :
+          (ready : MirState) (regs : it.Regs) (bytes : Bytes) (value : Value) (words : List ℕ)
+          (later : MirState) (new : Bytes)
+          → Given ready regs bytes × calls.Prepared ready regs bytes
+          → AreReturned it.call routine arguments row words calls.address value later new
+          → Sets it after line.back to
+              (waiting known fewer target)
+              later
+              (λ own last. line.Got regs words own × (last ≡ new))
+              target value
+
+  -- The code passes the arguments, and then calls. `Found` is what it knows of the callee.
+  pub record Completes (first : Taken) (from to : it.Code) (known : Known) (now : MirState)
+      (Found : MirState → Facts it) (routine : Routine) (arguments : List Value) : Type 1 where
+    pub line : Line it
+    pub before : Taken
+    pub after : Taken
+    pub passed : it.Code
+    pub Handed : MirState → Facts it
+    pub grows : IsMore it first before
+    pub fits : (scope.depth ≤ after.depth) × (after.depth ≤ it.limit)
+    pub lasts : Lasts it scope before Handed
+    pub passes : (tree : Computation)
+        → Finds it first from passed known now tree
+            (Found now)
+            {Answer = Unit {0}}
+            (λ _. tree)
+            (λ _ _. Unit)
+            λ _. Handed
+    pub invokes : (later : MirState)
+        → IsLater it known now known later
+        → it.IsSettled scope known later
+        → Invokes line before after passed to known later
+            (λ state regs bytes. Found state regs bytes × Handed state regs bytes)
+            routine arguments
+
+-- MIR finds the callee. Only a method may wait for a table, or abort.
+abbrev pub naming :
+    Reader → Known → FunctionRef → (next : Values.Callee → Computation) → Computation
+naming it known name next = reserving (is_some (if_late name)) for_tables (
+    cond (callee_too_deep it.context known.locals name) (aborting type_overflow)
+      (or_fault (read_callee it.context known.locals name))
+    >>= next)
+
+abbrev pub OnceFound :
+    (it : Reader) (scope : Scope) {Answer : Type 0} (IsFound : Known → Answer → MirState → Type 0)
+    (target : Local) (sources : List Operand)
+    (Then : Known → Answer → MirState → List Value → Concrete → Type 1)
+    → Type 1
+OnceFound it scope {Answer} IsFound target sources Then =
+    (known : Known) (answer : Answer) (now : MirState) (values : List Value) (ty : Concrete)
+    → it.IsSettled scope known now
+    → IsFound known answer now
+    → traverse (read it.context known.locals) sources ≡ some values
+    → bind (get_elem? (types it) target) (concrete it.context) ≡ some ty
+    → Then known answer now values ty
+
+abbrev pub invoking :
+    Reader
+    → Known
+    → Local
+    → Values.Callee
+    → (arguments : List Value) → Concrete
+    → (Flow → Computation)
+    → Computation
+invoking it known target callee arguments ty rest =
+    trigger (inr (call callee arguments ty)) >>= λ value.
+    finish_with it.context (types it) known.locals target value >>= rest
+
+mod _ (it : Reader) (scope : Scope) (targets : List ℕ) (left : Flow → Loans) (target : Local) where
+  -- The code calls, and the target gets the result. The loans are then `left`.
+  abbrev pub Lands : (before : Taken) (from to : it.Code)
+      → Known
+      → MirState
+      → (Given : MirState → Facts it) → Values.Callee
+      → (arguments : List Value) → Concrete
+      → Type 1
+  Lands before from to known now Given callee arguments ty =
+      (points : Points it.call.mid) (rest : Flow → Computation) (first : Known) (start : MirState)
+      → Lasts it scope before Given
+      → IsLater it first start known now
+      → it.IsSettled scope known now
+      → ContinuesWith it scope targets left points rest first start to
+      → At it points (invoking it known target callee arguments ty rest) now from
+          (ShowsAlso it known Given now)
+
+  pub record PassesAndLands (first : Taken) (from to : it.Code) (known : Known) (now : MirState)
+      (Found : MirState → Facts it) (callee : Values.Callee) (arguments : List Value)
+      (ty : Concrete) : Type 1 where
+    pub before : Taken
+    pub passed : it.Code
+    pub Handed : MirState → Facts it
+    pub grows : IsMore it first before
+    pub lasts : Lasts it scope before Handed
+    pub passes : (tree : Computation)
+        → Finds it first from passed known now tree
+            (Found now)
+            {Answer = Unit {0}}
+            (λ _. tree)
+            (λ _ _. Unit)
+            λ _. Handed
+    pub lands : (later : MirState)
+        → IsLater it known now known later
+        → Lands before passed to known later
+            (λ state regs bytes. Found state regs bytes × Handed state regs bytes)
+            callee arguments ty

@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine as adequacy sees it. After a wait a thread dozes, and getting up is a step of its own,
+-- at which its proof goes on. `Mirror.antt` turns each run of the real machine into one of these.
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    Call, Invocation, Op, Request, RequestAnswer, await_reply, on_memory, on_world, spawn,
+    system_call, wait
+from RattleDenotation.Platform use Event, OpenCall, spawn_refused
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Fairness use passed_over
+from RattleMachine.History use Message, learn
+from RattleMachine.Machine use
+    Outcome, aborted, awaken, ending, faulted, is_asleep, runs_out, stopped
+from RattleMachine.Proofs.Messages use NoneBelow
+from RattleMachine.Thread use Caller, Computation, Thread as RealThread, ThreadStep
+from RattleMachine.World use RequestChoice, World, perform, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Tree use Node, op, pure, ret, root, ◌⊕◌
+from RattleTriples.Outside use Outside, is_setback
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Root : Type 0
+Root = Node (Op ⊕ Call) Value Computation
+
+pub data Thread : Type 0 where
+  at_node : Root → List Caller → Thread
+  dozing : (has_timeout : Bool) → Root → List Caller → Thread
+
+abbrev pub awake : RealThread → Thread
+awake (RealThread.at_node n callers) = at_node n callers
+
+abbrev pub as_real : Thread → RealThread
+as_real (at_node n callers) = RealThread.at_node n callers
+as_real (dozing _ n callers) = RealThread.at_node n callers
+
+abbrev pub new_thread : Invocation → Thread
+new_thread invocation = at_node (op (inr invocation) pure) []
+
+abbrev pub awaiting : OpenCall → (next : ℤ → Computation) → List Caller → Thread
+awaiting it next = at_node (op (inl (on_world (await_reply it))) next)
+
+abbrev pub after_request : Request → Root → List Caller → Thread
+after_request (wait _ _ has_timeout) = dozing has_timeout
+after_request _ = at_node
+
+pub data State : Type 0 where
+  live : List Thread → World → State
+  halted : Outcome → List Event → State
+
+abbrev pub trace_of : State → List Event
+trace_of (live _ w) = w.trace
+trace_of (halted _ trace) = trace
+
+-- All but the last two are the real machine's.
+pub data StepBy (program : Program) (threads : List Thread) (w : World) (me : ThreadId)
+    : Thread → State → Type 0 where
+  moves : {before after : RealThread}
+      → ThreadStep program before after
+      → StepBy program threads w me (awake before) (live (set threads me (awake after)) w)
+  halts : (thread : RealThread) (how : Outcome)
+      → ending me thread ≡ some how
+      → StepBy program threads w me (awake thread) (halted how w.trace)
+  performs_request :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request) (answer : RequestAnswer request) (after : World)
+      → perform program.declarations.target me request choice w ≡ done (answer, after)
+      → StepBy program threads w me
+          (at_node (op (inl (on_world request)) next) callers)
+          (live (set threads me (after_request request (root (next answer)) callers)) after)
+  violates :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request)
+      → perform program.declarations.target me request choice w ≡ undefined
+      → StepBy program threads w me
+          (at_node (op (inl (on_world request)) next) callers)
+          (halted faulted w.trace)
+  calls_platform :
+      (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+      (junk : ℕ → ℕ) (it : OpenCall) (after : World)
+      → start_call program.declarations.target me (program.system_calls name) name operands junk w
+        ≡ done (it, after)
+      → it.row.exits ≡ false
+      → StepBy program threads w me
+          (at_node (op (inl (system_call name operands)) next) callers)
+          (live (set threads me (awaiting it next callers)) after)
+  is_stopped :
+      (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+      (junk : ℕ → ℕ) (it : OpenCall) (after : World)
+      → start_call program.declarations.target me (program.system_calls name) name operands junk w
+        ≡ done (it, after)
+      → it.row.exits ≡ true
+      → StepBy program threads w me
+          (at_node (op (inl (system_call name operands)) next) callers)
+          (halted stopped after.trace)
+  misuses_platform :
+      (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+      (junk : ℕ → ℕ)
+      → start_call program.declarations.target me (program.system_calls name) name operands junk w
+        ≡ undefined
+      → StepBy program threads w me
+          (at_node (op (inl (system_call name operands)) next) callers)
+          (halted faulted w.trace)
+  exhausts : {kind : AbortKind} (thread : RealThread)
+      → runs_out thread ≡ some kind
+      → StepBy program threads w me (awake thread) (halted (aborted kind) w.trace)
+  cleans_up : (value : Value) (id : BlockId) (o : MemoryOp)
+      → bind (get_elem? w.memory id) (cleanup me id) ≡ some o
+      → StepBy program threads w me
+          (at_node (ret value) [])
+          (live (set threads me (at_node (op (inl (on_memory o)) λ _. pure value) [])) w)
+  spawns_thread :
+      {stack_size : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      → StepBy program threads w me
+          (at_node (op (inl (spawn invocation stack_size)) next) callers)
+          (live
+            (set threads me (at_node (root (next true)) callers) ++ [ new_thread invocation ])
+            (record w { history = learn (length threads) (w.history.views me) w.history }))
+  spawn_fails :
+      {stack_size : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      → StepBy program threads w me
+          (at_node (op (inl (spawn invocation stack_size)) next) callers)
+          (live
+            (set threads me (at_node (root (next false)) callers))
+            (record w { trace = w.trace ++ [ spawn_refused stack_size ] }))
+  gets_up : (has_timeout : Bool) (n : Root) (callers : List Caller) (after : World)
+      → awaken me w ≡ after
+      → StepBy program threads w me
+          (dozing has_timeout n callers)
+          (live (set threads me (at_node n callers)) after)
+  stays : (thread : Thread) → StepBy program threads w me thread (live threads w)
+
+pub data Step (program : Program) : State → State → Type 0 where
+  schedules : (threads : List Thread) (w : World) (me : ThreadId) (thread : Thread) {after : State}
+      → get_elem? threads me ≡ some thread
+      → StepBy program threads w me thread after
+      → Step program (live threads w) after
+
+pub data Steps (program : Program) : State → State → Type 0 where
+  no_steps : (a : State) → Steps program a a
+  first_step : {a b c : State} → Step program a b → Steps program b c → Steps program a c
+
+-- ---- The notions of `Conclusion.antt`, for this machine
+
+mod _ {program : Program} {threads : List Thread} {w : World} {me : ThreadId} where
+  abbrev pub sets_back :
+      {thread : Thread} {after : State} → Outside → StepBy program threads w me thread after → Bool
+  sets_back outside (performs_request request _ _ choice _ _ _) = is_setback outside request choice
+  sets_back _ _ = false
+
+  abbrev pub missed_by :
+      {thread : Thread} {after : State} → StepBy program threads w me thread after → List Message
+  missed_by (performs_request request _ _ choice _ _ _) = passed_over w request choice
+  missed_by _ = []
+
+  abbrev pub only_sleeps :
+      {thread : Thread} {after : State} → StepBy program threads w me thread after → Bool
+  only_sleeps (stays _) = true
+  only_sleeps _ = false
+
+-- The scheduler owes it no turn. On a run that lingers, that includes a `main` that has returned.
+abbrev pub is_over : (lingers : Bool) → ThreadId → Thread → Bool
+is_over lingers id (at_node (ret _) []) = lingers || not (eqb id 0)
+is_over _ _ _ = false
+
+pub main_goes_on : (thread : Thread) → is_over false 0 thread ≡ false
+main_goes_on (at_node (ret _) []) = refl
+main_goes_on _ = refl
+
+abbrev pub is_blocked : World → ThreadId → Thread → Bool
+is_blocked w id (dozing has_timeout _ _) = not has_timeout && is_asleep w id
+is_blocked _ _ (at_node _ _) = false
+
+abbrev pub is_idle : Outside → Thread → Bool
+is_idle outside (at_node (op (inl (on_world (await_reply it))) _) _) = outside.may_hang it.request
+is_idle _ _ = false
+
+pub record EndlessRun (program : Program) : Type 0 where
+  pub threads : (time : ℕ) → List Thread
+  pub world : (time : ℕ) → World
+  pub who : (time : ℕ) → ThreadId
+  pub thread : (time : ℕ) → Thread
+  pub found : (k : ℕ) → get_elem? (threads k) (who k) ≡ some (thread k)
+  pub step : (k : ℕ)
+      → StepBy program
+          (threads k)
+          (world k)
+          (who k)
+          (thread k)
+          (live (threads (suc k)) (world (suc k)))
+
+abbrev pub CanMove : Outside → (lingers : Bool) → List Thread → World → ThreadId → Type 0
+CanMove outside lingers threads w t =
+    (thread : Thread) × (get_elem? threads t ≡ some thread)
+    × (is_idle outside thread ≡ false)
+    × (is_over lingers t thread ≡ false)
+    × (is_blocked w t thread ≡ false)
+
+mod _ {program : Program} (outside : Outside) (run : EndlessRun program) where
+  pub record IsFair (lingers : Bool) : Type 0 where
+    pub scheduler : (t : ThreadId) (k : ℕ)
+        → (j : ℕ) × k ≤ j
+          × (CanMove outside lingers (run.threads j) (run.world j) t
+              → (run.who j ≡ t) × (only_sleeps (run.step j) ≡ false))
+    pub memory :
+        (n : ℕ) → ¬ (¬ ((k : ℕ) × ((j : ℕ) → k ≤ j → NoneBelow n (missed_by (run.step j)))))
+
+  abbrev pub GoesQuiet : Type 0
+  GoesQuiet =
+      (left : ℕ → ℕ) × ((k : ℕ)
+        → left k ≡ cond (sets_back outside (run.step k)) (suc (left (suc k))) (left (suc k)))

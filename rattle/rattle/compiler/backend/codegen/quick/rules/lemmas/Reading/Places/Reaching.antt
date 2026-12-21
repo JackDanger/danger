@@ -1,0 +1,406 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a pointer leads that MIR follows.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_ir.types use Room
+from Rattle.flat_rules.specs.Lemmas.Reading.Keeping use IsLike, held_again
+from Rattle.flat_rules.specs.Lemmas.Reading.Lasting use aside_is_own
+from Rattle.flat_rules.specs.Lemmas.Reading.Obeying use flat_obeys
+from Rattle.flat_rules.specs.Lemmas.Reading.Objects use
+    Has, aside_is_clear, has_byte_of, real_is_shown, share_nothing, unslotted_is_private
+from Rattle.flat_rules.specs.Lemmas.Shadow use hidden_is_high, object_is_word
+use Rattle.flat_rules.specs.Reading.Data
+from Rattle.flat_rules.specs.Reading.Data use Datum, Holds, IsReached, IsUnder, MayGet, Regs
+from Rattle.flat_rules.specs.Reading.Evaluating use Follows
+from Rattle.flat_rules.specs.Reading.Known use
+    Code, HasLocals, IsAside, IsSettled, LiesIn, Run, base, reader_of, start_of, this
+from Rattle.flat_rules.specs.Reading.Moving use Facts
+from Rattle.o3_interface.specs.Held use ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points, held_at
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use IsLive
+from Rattle.o3_rules.specs.Lemmas.Machine.Moving use by_local
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Serving use either_way
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use learning
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics.Synchronizing use still_public
+from Rattle.o3_tracking.specs.Activation use Activation, Describes, Goes, IsLaidOut, setting
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Statements use At
+use Rattle.o3_tracking.specs.Shared.Loans
+from Rattle.o3_tracking.specs.Shared.Loans use Loans
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use
+    IsWellFormed, block_is, has_byte, is_own, is_real, is_visible, own_part
+from RattleFunction.Operations use IsShared, MayFollow, at_builtin
+from RattleFunction.Proofs.Blocks use
+    PointsInto, by_test, load_is_possible, load_reads, store_is_possible, store_writes
+from RattleFunction.Proofs.Frame use Grows, Slots, or_else, own_at, own_found, same_place
+from RattleFunction.Proofs.Moves use
+    has_reached_bytes, mapped_done, may_follow_shared, public_is_shared
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, is_inside, range
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use BlockId, Pointer
+from RattleMachine.Thread use Caller, Computation
+from RattleMemory.Memory use Block, Memory, block_id, load_bytes, store_bytes
+from RattleTables.Proofs.View use same_view
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from std.Bool use false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## MIR's side
+
+-- The pointer's block is this call's, in the shadow.
+pub record IsShadowed (call : Activation) (now : MirState) (pointer : Pointer) : Type 0 where
+  pub id : BlockId
+  pub has_id : block_id pointer ≡ some id
+  pub is_visible : block_is (is_visible (setting call)) now.memory id ≡ true
+  pub is_unreal : block_is is_real now.memory id ≡ false
+  pub is_new : own_part (setting call) call.start.memory id ≡ none
+
+mod _ (call : Activation) {slots : Slots} {now : MirState} (laid_out : IsLaidOut call slots now)
+    (pointer : Pointer) (it : IsShadowed call now pointer) where
+  pub slot_is_unreal : (part : Block) → slots it.id ≡ some part → is_real part ≡ false
+  slot_is_unreal part is_slot =
+      let (own, found, _, erased) = own_found (setting call) now.memory it.id part (
+        laid_out.blocks it.id
+        ∙ ap (λ slot. or_else slot (own_part (setting call) call.start.memory it.id)) is_slot) in
+      ap (λ place. is_real (record part { addresses = place }))
+        (sym (same_place (setting call) (is_real own) own part erased).0)
+      ∙ rw found at it.is_unreal
+
+  may_follow : MayFollow (setting call) now.memory pointer
+  may_follow other is_it = rw (some-injective other it.id (sym is_it ∙ it.has_id)) it.is_visible
+
+  mod _ (is_gone : slots it.id ≡ none) (size align : ℕ) (has_bytes : 0 < size) where
+    is_dead :
+        (other : BlockId) (block : Block) → ¬ (PointsInto now.memory pointer size (other, block))
+    is_dead other block points =
+        let same : other ≡ it.id = some-injective other it.id (sym points.0 ∙ it.has_id) in
+        let found : get_elem? now.memory it.id ≡ some block = rw (← same) points.1 in
+        let is_live : block.live && is_own (setting call) block ≡ true =
+          grind_qf only (points.2, rw found at it.is_visible, rw found at it.is_unreal) in
+        let (part, is_part, _, _) = own_at (setting call) now.memory it.id block found is_live in
+        none-ne-some part (sym (rw (is_gone, it.is_new) at (laid_out.blocks it.id)) ∙ is_part)
+
+    mod _ {points : Points call.mid} {Holds : call.mid.S → Bytes → Type 0}
+        (callers : List Caller) where
+      pub by_dead_load : (next : Mir.Bytes → Computation)
+          → now.thread ≡ at_builtin (on_memory (load pointer size align)) next callers
+          → Goes call points false false now Holds
+      by_dead_load next is_at =
+          by_local call (load pointer size align) next callers tt (λ _. ⊥) is_at
+            (λ _ _. (may_follow, λ _. load_is_possible now.memory pointer size align,
+              λ _ answer memory performed.
+                let (loaded, went, _) =
+                  mapped_done (load_bytes now.memory pointer size align) (λ own. (own, now.memory))
+                    (answer, memory) performed in
+                let (other, block, reached, _) =
+                  load_reads now.memory pointer size align loaded has_bytes went in
+                absurd (is_dead other block reached)))
+            λ _ never. absurd never
+
+      pub by_dead_store : (bytes : Mir.Bytes) (next : Unit {0} → Computation)
+          → now.thread ≡ at_builtin (on_memory (store pointer size align bytes)) next callers
+          → Goes call points false false now Holds
+      by_dead_store bytes next is_at =
+          by_local call (store pointer size align bytes) next callers tt (λ _. ⊥) is_at
+            (λ _ _. (may_follow, λ _. store_is_possible now.memory pointer size align bytes,
+              λ _ answer memory performed.
+                let (changed, went, _) =
+                  mapped_done (store_bytes now.memory pointer size align bytes) (λ own. (tt, own))
+                    (answer, memory) performed in
+                let (other, block, reached, _) =
+                  store_writes now.memory pointer size align bytes changed has_bytes went in
+                absurd (is_dead other block reached)))
+            λ _ never. absurd never
+
+-- ## The program's side
+
+mod _ (it : Run) where
+  -- The word has the pointer's address, and may be followed where the pointer is.
+  abbrev pub Aims : (aim : State → Option Word) → Pointer → MirState → Facts
+  Aims aim pointer now regs bytes =
+      (mark : Option ℕ) × Data.Points (this it) it.program it.placement now regs bytes
+        (aim regs.state) mark (pointer.address % 2 ^ 64)
+      × Follows it now regs mark pointer.provenance
+
+  pub still_aims : (aim : State → Option Word) (pointer : Pointer) (now later : MirState)
+      → Grows (setting it.call) now.memory later.memory × (later.tables ≡ now.tables)
+      → (regs : Regs) (bytes : Bytes) → Aims aim pointer now regs bytes
+      → Aims aim pointer later regs bytes
+  still_aims _ pointer now later (grows, tables) _ _ (mark, points, follows) = (mark, points,
+      elim follows [
+        | inl is_public ↦ inl (
+            still_public (this it) now later grows (rw tables (same_view now.tables.view))
+              pointer.provenance is_public)
+        | inr hidden ↦ inr hidden
+      ])
+
+  is_hidden_if_unreal :
+      (now : MirState) (regs : Regs) (mark : Option ℕ) (pointer : Pointer) (id : BlockId)
+      → (block_id pointer ≡ some id) × (block_is is_real now.memory id ≡ false)
+      → Follows it now regs mark pointer.provenance
+      → (object : ℕ) × (regs.hiding id ≡ some object) × (mark ≡ some object)
+  is_hidden_if_unreal now _ _ pointer id (has_id, unreal) (inl is_public) = absurd (false≢true (
+        sym unreal
+        ∙ public_is_shared (Describes (this it) now) now.memory pointer is_public id has_id))
+  is_hidden_if_unreal _ _ _ _ id (has_id, _) (inr (other, object, is_block, hides, marked)) =
+      (object, rw (← some-injective other id (rw is_block at has_id)) hides, marked)
+
+  -- Where an access through the pointer goes.
+  pub following :
+      {points : Points (this it).mid} {tree : Computation} {now : MirState} {code : Code it}
+      {Holds : Facts} (known : Known) (pointer : Pointer) (size : ℕ)
+      → ((regs : Regs) (bytes : Bytes)
+          → Holds regs bytes
+          → HasLocals it known now regs bytes
+            × (mark : Option ℕ) × Follows it now regs mark pointer.provenance)
+      → (MayFollow (setting it.call) now.memory pointer × (0 < size → IsShared now.memory pointer)
+          → At (reader_of it) points tree now code Holds)
+      → (0 < size → IsShadowed (this it) now pointer → At (reader_of it) points tree now code Holds)
+      → At (reader_of it) points tree now code Holds
+  following {points} {tree} {now} {code} {Holds} _ pointer size shown shared hidden =
+      by_block (block_id pointer) refl
+    where
+      is_none : (found : Option Block) → is_some found ≡ false → found ≡ none
+      is_none none _ = refl
+      is_none (some _) never = absurd (cc only never)
+
+      by_block : (found : Option BlockId)
+          → block_id pointer ≡ found
+          → At (reader_of it) points tree now code Holds
+      by_block none lacks = shared (λ _ has_id. absurd (cc only (lacks, has_id)),
+          λ _ _ has_id. absurd (cc only (lacks, has_id)))
+      by_block (some id) has_id =
+          let same = λ (other : BlockId) (is_it : block_id pointer ≡ some other).
+            some-injective other id (sym is_it ∙ has_id) in
+          let old = own_part (setting it.call) it.call.start.memory id in
+          either_way (block_is is_real now.memory id)
+            (λ real.
+              let is_shared : IsShared now.memory pointer =
+                λ other is_it. rw (same other is_it) real in
+              shared
+                (may_follow_shared (setting it.call) now.memory pointer is_shared, λ _. is_shared))
+            λ unreal.
+              learning (block_is (is_visible (setting it.call)) now.memory id && not (is_some old))
+                (λ regs bytes holds.
+                  let (has, mark, follows) = shown regs bytes holds in
+                  let (object, hides, _) =
+                    is_hidden_if_unreal now regs mark pointer id (has_id, unreal) follows in
+                  let (visible, is_new) = has.hides_old id object hides in rw (visible, is_new))
+                λ learned.
+                  let visible : block_is (is_visible (setting it.call)) now.memory id ≡ true =
+                    grind_qf only learned in
+                  either_way (eqb size 0)
+                    (λ empty. shared (λ other is_it. rw (same other is_it) visible,
+                      λ never. absurd (grind_qf only (empty, never))))
+                    λ full. hidden (grind_qf only full) (record {
+                      id = id;
+                      has_id = has_id;
+                      is_visible = visible;
+                      is_unreal = unreal;
+                      is_new = is_none old (grind_qf only learned);
+                    })
+
+  -- ## A live block in the shadow
+
+  mod _ {scope : Scope} {known : Known} {now : MirState} {memory : Memory} {any_bytes : Bytes}
+      (valid : IsWellFormed (setting it.call) memory any_bytes)
+      (settled : IsSettled it scope known now) (id : BlockId) (part : Block)
+      (is_slot : known.slots id ≡ some part) (unreal : is_real part ≡ false) where
+    pub slot_is_hidden : it.placement.is_hidden (known.named id) ≡ true
+    slot_is_hidden =
+        let (_, _, (room, found, above, below)) = settled.rest.slots_are_open id part is_slot in
+        let word = object_is_word it.is_running (known.named id) room found valid in
+        by_test (it.placement.is_hidden (known.named id)) (λ hidden. hidden)
+          λ shown. absurd (grind_qf only (unreal, above, below, word.0, word.2 shown))
+
+    pub slot_hides : {later : MirState} {regs : Regs} {bytes : Bytes}
+        → HasLocals it known later regs bytes
+        → regs.hiding id ≡ some (known.named id)
+    slot_hides has = has.hidden_fit id part is_slot ∙ rw slot_is_hidden
+
+    pub slot_is_marked :
+        (later : MirState) (regs : Regs) (bytes : Bytes) (mark : Option ℕ) (pointer : Pointer)
+        → (block_id pointer ≡ some id) × (block_is is_real later.memory id ≡ false)
+        → HasLocals it known later regs bytes
+        → Follows it later regs mark pointer.provenance
+        → mark ≡ some (known.named id)
+    slot_is_marked later regs _ mark pointer is_block has follows =
+        let (_, hides, marked) = is_hidden_if_unreal later regs mark pointer id is_block follows in
+        marked ∙ sym hides ∙ slot_hides has
+
+    mod _ (address size : ℕ) (inside : is_inside (range address size) part.addresses ≡ true) where
+      pub slot_is_reached :
+          IsReached it.program it.placement (base it) (known.named id) address size
+      slot_is_reached =
+          let (_, _, (room, found, above, below)) = settled.rest.slots_are_open id part is_slot in
+          record {
+            room = room;
+            exists = found;
+            is_hidden = slot_is_hidden;
+            is_inside = grind_qf only (inside, above, below);
+          }
+
+      pub slot_is_high : (2 ^ 63 ≤ part.addresses.start) × (address + size < 2 ^ 64)
+      slot_is_high =
+          let reached = slot_is_reached in
+          omega only ((settled.rest.slots_are_open id part is_slot).1.0 slot_is_hidden,
+            reached.is_inside, hidden_is_high it.placement (base it) _ slot_is_hidden,
+            (object_is_word it.is_running _ reached.room reached.exists valid).1)
+
+  -- ## The program's memory
+
+  -- These bytes are in a block that MIR has accessed, or in a hidden one.
+  abbrev pub IsInBlock : Known → MirState → (address size : ℕ) → Type 0
+  IsInBlock known now address size = LiesIn it known now 0 (range address size) Loans.memory
+
+  pub in_block_at : (known : Known) (now : MirState) (address size : ℕ)
+      → (0 < size → address < 2 ^ 64)
+      → IsInBlock known now address size
+      → IsInBlock known now (address % 2 ^ 64) size
+  in_block_at _ _ address size is_near lies =
+      by_test (eqb size 0) (λ empty. inl λ _ inside. absurd (grind_qf only (empty, inside)))
+        λ full.
+          let same : address % 2 ^ 64 ≡ address = omega only (is_near (grind_qf only full)) in
+          rw same lies
+
+  -- A block that shares a byte with a slot is the slot's.
+  pub within_slot :
+      {slots : Slots} {now : MirState} {any_bytes : Bytes} (pointer : Pointer) (size address : ℕ)
+      → IsWellFormed (setting it.call) now.memory any_bytes × IsLaidOut (this it) slots now
+      → (0 < size → IsShared now.memory pointer) × IsLive now.memory pointer size
+      → in_range (range pointer.address size) address ≡ true
+      → (id : BlockId) (part : Block) → slots id ≡ some part
+      → has_byte address part ≡ true
+      → is_inside (range pointer.address size) part.addresses ≡ true
+  within_slot {now} pointer size address (valid, laid_out) (shared, is_live) inside id part is_slot
+        has =
+      let has_bytes : 0 < size = grind_qf only inside in
+      let (own, block, points) = is_live has_bytes in
+      let reached = has_reached_bytes now.memory pointer size own block (shared has_bytes) points in
+      let (other, found, _, is_part) =
+        own_found (setting it.call) now.memory id part (laid_out.blocks id ∙ rw is_slot) in
+      let (same, bytes) = same_place (setting it.call) (is_real other) other part is_part in
+      let equal : own ≡ id =
+        valid.are_disjoint own id address
+          (rw (points.1, found, reached.1 address inside, bytes address, has) refl) in
+      let is_it = some-injective block other (sym points.1 ∙ rw equal found) in
+      rw (← same, ← is_it) (grind_qf only points.2)
+
+  pub under_at :
+      (now : MirState) (regs : Regs) (bytes : Bytes) (mark : Option ℕ) (address other size : ℕ)
+      (image : Mir.Bytes)
+      → (0 < size → other ≡ address)
+      → IsUnder (this it) it.program it.placement now regs bytes mark address size image
+      → IsUnder (this it) it.program it.placement now regs bytes mark other size image
+  under_at _ _ _ _ _ _ size _ same under =
+      by_test (eqb size 0)
+        (λ empty. inl (λ _ inside. absurd (grind_qf only (empty, inside)),
+          record {
+            is_real = λ never. absurd (grind_qf only (empty, never));
+            spells = λ _ inside. absurd (grind_qf only (empty, inside));
+          }))
+        λ full. rw (same (grind_qf only full)) under
+
+  -- No room or temporary is there.
+  pub block_is_apart :
+      {scope : Scope} {known : Known} {now : MirState} {any_bytes : Bytes}
+      (address size object other : ℕ)
+      → IsWellFormed (setting it.call) now.memory any_bytes
+      → IsSettled it scope known now
+      → IsInBlock known now address size
+      → IsAside it object
+      → in_range (range address size) other ≡ true
+      → ¬ (Has it object other)
+  block_is_apart _ _ object other valid settled (inl each) lasts inside has =
+      let taken = (each other inside).0 in
+      let low = (valid.is_mapped other (grind_qf only taken)).1 in
+      grind_qf only
+        (taken, (aside_is_own it valid settled object other lasts has (omega only low)).is_hidden)
+  block_is_apart _ _ object other valid settled (inr (id, part, is_slot, above, below)) lasts inside
+        has =
+      aside_is_clear it valid settled object lasts id part other is_slot
+        (grind_qf only (above, below, inside)) has
+
+  -- Bytes of one block are all of an open storage of their size, or none of it.
+  pub whole_or_apart :
+      {scope : Scope} {known : Known} {now : MirState} {any_bytes : Bytes} (address object : ℕ)
+      (room : Room)
+      → IsWellFormed (setting it.call) now.memory any_bytes × IsSettled it scope known now
+      → IsIn object scope.given × (get_elem? it.program.objects object ≡ some room)
+      → IsInBlock known now address room.size
+      → (address ≡ start_of it object)
+        ⊎ (address + room.size ≤ start_of it object)
+        ⊎ (start_of it object + room.size ≤ address)
+  whole_or_apart {known} address object room (valid, settled) (is_open, exists) lies =
+      let start = start_of it object in
+      let size = room.size in
+      by_test (eqb address start || leb (address + size) start || leb (start + size) address)
+        (λ is. grind_qf only is)
+        λ near.
+          let shared = max address start in
+          let inside : in_range (range address size) shared ≡ true = grind_qf only near in
+          let has : Has it object shared = (room, exists, omega only, grind_qf only near) in
+          let in_no_slot =
+            λ (id : BlockId) (part : Block) (is_slot : known.slots id ≡ some part)
+                (holds : is_inside (range address size) part.addresses ≡ true).
+              let (listed, _, within) = settled.rest.slots_are_open id part is_slot in
+              let also =
+                has_byte_of it part.addresses _ shared within (grind_qf only (holds, inside)) in
+              let never : ⊥ = elim (settled.rest.are_nested _ _ listed is_open) [
+                | inl same ↦
+                    let (other, found, above, below) = rw same at within in
+                    let equal = some-injective other room (sym found ∙ exists) in
+                    grind_qf only (near, holds, above, rw equal at below)
+                | inr (inl encloses) ↦ share_nothing it valid _ _ shared (inl encloses) also has
+                | inr (inr encloses) ↦ share_nothing it valid _ _ shared (inl encloses) has also
+              ] in
+              never in
+          absurd (elim lies [
+            | inl each ↦
+                let (taken, _, whole) = each shared inside in
+                let low = (valid.is_mapped shared (grind_qf only taken)).1 in
+                grind_qf only (taken,
+                  unslotted_is_private it valid settled object shared has
+                    (real_is_shown it object shared has (omega only low))
+                    λ id part is_slot holds.
+                      in_no_slot id part is_slot (whole id part is_slot holds))
+            | inr (id, part, is_slot, above, below) ↦
+                in_no_slot id part is_slot (grind_qf only (above, below))
+          ])
+
+  -- MIR has moved on, and the code hasn't.
+  pub still_holds :
+      (now later : MirState) (regs : Regs) (bytes : Bytes) (place : Datum) (address size : ℕ)
+      (image : Mir.Bytes)
+      → Grows (setting it.call) now.memory later.memory × (later.tables ≡ now.tables)
+      → held_at it.call.frame now ≼ held_at it.call.frame later
+      → regs.state.base ≡ base it
+      → Holds (this it) it.program it.placement now regs bytes place address size image
+      → Holds (this it) it.program it.placement later regs bytes place address size image
+  still_holds now later regs bytes place address size image (grows, tables) more has_base =
+      let like : IsLike it now later regs regs = record {
+        memory = grows;
+        tables = rw tables (same_view now.tables.view);
+        hiding = λ _ _ hides. hides;
+        bases = (has_base, has_base);
+      } in
+      held_again it like bytes bytes address size
+        (MayGet (this it) it.program it.placement now regs bytes)
+        (MayGet (this it) it.program it.placement later regs bytes) image place (λ _ _ _ word. word)
+        λ _ _. (λ _ word. word,
+          λ may _ i inside.
+            (grind_qf only ((may i inside).0, more (address + i)), (may i inside).1),
+          λ _ _. record { shared = λ _ _ _. refl; hidden = λ _ _ _ _ _. refl })

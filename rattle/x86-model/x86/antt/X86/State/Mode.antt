@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The mode of a processor, and other facts read from its registers.
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size16Up, Size32Up}
+use X86.Base.Size.Size16Up.{b16, b32, b64}
+use X86.Base.Size.Size32Up.{b32, b64}
+use X86.Init.{
+  Bool, DecidableEq, Nat, eqBits, eqBool, false, ofDiscrete, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌,
+  ◌&&&◌, ◌&&◌, ◌==◌, ◌|||◌, ◌||◌,
+}
+use X86.State.Cet.{CetControl, Tracker, eqTracker}
+use X86.State.Control.{Cr4-linearBits, Flags-toBits, SystemFlags-toBits}
+use X86.State.Debug.{Dr7-enabled, PendingBreakpoint, PendingBreakpoint-hits, eqPendingBreakpoint}
+use X86.State.Paging.{Paging}
+use X86.State.Regs.{Regs}
+use X86.State.Segment
+use X86.State.Segment.{CodeSize, Segment, eqCodeSize, ring0, ring3}
+use X86.State.Segment.CodeSize.{code16, code32, code64, reserved}
+use X86.State.Virt
+
+-- ## Modes
+
+-- `compat16` and `compat32` are in long mode. `wideV86` is 32-bit code in virtual-8086 mode.
+pub data Mode : Type 0 where
+  real16 real32 v86 wideV86 protected16 protected32 compat16 compat32 : Mode
+  long64 : Mode
+
+instance abbrev pub eqMode : DecidableEq Mode
+eqMode = ofDiscrete hlevel
+
+unfoldable pub is64Bit : (m : Mode) → Bool
+is64Bit m = m == long64
+
+unfoldable pub codeSize : Mode → Size16Up
+codeSize long64 = b64
+codeSize real32 = b32
+codeSize wideV86 = b32
+codeSize protected32 = b32
+codeSize compat32 = b32
+codeSize real16 = b16
+codeSize v86 = b16
+codeSize protected16 = b16
+codeSize compat16 = b16
+
+-- How many of the first 16 vector registers the mode can name.
+unfoldable pub lowVectors : (m : Mode) → Nat
+lowVectors m = if is64Bit m then 16 else 8
+
+unfoldable pub hasVex : Mode → Bool
+hasVex real16 = false
+hasVex real32 = false
+hasVex v86 = false
+hasVex wideV86 = false
+hasVex _ = true
+
+-- Outside long mode the 64-bit flag is ignored, so the 32-bit flag alone gives the size.
+unfoldable pub CodeSize-mode : (longModeActive : Bool) → CodeSize → Mode
+CodeSize-mode longModeActive code16 = if longModeActive then compat16 else protected16
+CodeSize-mode longModeActive code32 = if longModeActive then compat32 else protected32
+CodeSize-mode longModeActive code64 = if longModeActive then long64 else protected16
+CodeSize-mode longModeActive reserved = if longModeActive then long64 else protected32
+
+-- Real mode ignores the 64-bit flag.
+unfoldable pub CodeSize-realMode : CodeSize → Mode
+CodeSize-realMode code16 = real16
+CodeSize-realMode code64 = real16
+CodeSize-realMode code32 = real32
+CodeSize-realMode reserved = real32
+
+-- Only VMRUN starts 32-bit code in virtual-8086 mode. APM 2 15.5.1.
+unfoldable pub CodeSize-v86Mode : CodeSize → Mode
+CodeSize-v86Mode code16 = v86
+CodeSize-v86Mode code64 = v86
+CodeSize-v86Mode code32 = wideV86
+CodeSize-v86Mode reserved = wideV86
+
+unfoldable pub Regs-mode : (r : Regs) → Mode
+Regs-mode r =
+    if ! r.cr0.pe then CodeSize-realMode (Segment.codeSize r.cs)
+    else if r.systemFlags.vm && ! r.efer.lma then CodeSize-v86Mode (Segment.codeSize r.cs)
+    else CodeSize-mode r.efer.lma (Segment.codeSize r.cs)
+
+-- The bits that select the mode agree, as they do when a processor starts an instruction. An
+-- SVM guest may page in real mode (APM 2 15.19).
+unfoldable pub Regs-consistent : (r : Regs) → Bool
+Regs-consistent r =
+    r.efer.lma == (r.efer.lme && r.cr0.pg)
+    && (if r.efer.lma then r.cr4.pae else ! r.cr4.pcide)
+    && (r.cr0.pe || ((! r.cr0.pg || Virt.inSvmGuest r.virt) && r.cpl == ring0))
+    && (! r.systemFlags.vm || (! r.efer.lma && r.cpl == ring3))
+
+unfoldable pub Regs-in64BitMode : (r : Regs) → Bool
+Regs-in64BitMode r = is64Bit (Regs-mode r)
+
+unfoldable pub Regs-inRealMode : (r : Regs) → Bool
+Regs-inRealMode r = ! r.cr0.pe
+
+unfoldable pub Regs-inV86Mode : (r : Regs) → Bool
+Regs-inV86Mode r = Regs-mode r == v86 || Regs-mode r == wideV86
+
+-- The two modes in which selectors are addresses.
+unfoldable pub Regs-in8086Mode : (r : Regs) → Bool
+Regs-in8086Mode r = Regs-inRealMode r || Regs-inV86Mode r
+
+-- ## Privilege
+
+unfoldable pub Regs-inUserMode : (r : Regs) → Bool
+Regs-inUserMode r = r.cpl == ring3
+
+unfoldable pub Regs-ioPrivileged : (r : Regs) → Bool
+Regs-ioPrivileged r = Bits.ule r.cpl r.systemFlags.iopl
+
+-- Whether the program is kept from the real interrupt flag.
+unfoldable pub Regs-ioplSensitive : (r : Regs) → Bool
+Regs-ioplSensitive r = Regs-inV86Mode r && ! Regs-ioPrivileged r
+
+-- Whether VIF can stand in for IF. SDM 3B 23.3.2 and 23.4, APM 2 8.10.
+unfoldable pub Regs-virtualInterrupts : (r : Regs) → Bool
+Regs-virtualInterrupts r = if Regs-inV86Mode r then r.cr4.vme else r.cr4.pvi && Regs-inUserMode r
+
+-- The flags as PUSHF shows them.
+unfoldable pub Regs-pushfImage : (r : Regs) → Bits 64
+Regs-pushfImage r =
+    let f = record r.systemFlags { vm = false; rf = false } in
+    Flags-toBits r.flags
+    ||| SystemFlags-toBits
+        (if Regs-ioplSensitive r then record f { ie = f.vif; iopl = ring3 } else f)
+
+-- A code segment of a size that can run: not `reserved` in long mode, and 64-bit for the kernel
+-- with FRED. SDM 3A 8.5.2.
+unfoldable pub Segment-runnable : (d : Segment) (r : Regs) → Bool
+Segment-runnable d r =
+    Segment.isCode d
+    && ! (r.efer.lma && Segment.codeSize d == reserved)
+    && (! r.cr4.fred || Regs-inUserMode r || Segment.codeSize d == code64)
+
+-- ## Addresses
+
+-- The width of linear addresses and of the registers that hold them.
+unfoldable pub Regs-addressWidth : (r : Regs) → Size32Up
+Regs-addressWidth r = if Regs-in64BitMode r then b64 else b32
+
+-- The width of the addresses of system tables.
+unfoldable pub Regs-systemWidth : (r : Regs) → Size32Up
+Regs-systemWidth r = if r.efer.lma then b64 else b32
+
+abbrev pub Regs-paging : (r : Regs) → Paging
+Regs-paging r = record {
+  cr0 = r.cr0;
+  cr3 = r.cr3;
+  cr4 = r.cr4;
+  efer = r.efer;
+  pat = r.pat;
+  pkru = r.pkru;
+  pkrs = r.pkrs;
+  inGuest = Virt.inGuest r.virt;
+  guest = r.virt.space;
+}
+
+-- The lowest bit of the tag in a data address. A tag ends at bit 62, so 63 means there is none.
+-- SDM 3A 4.4.
+unfoldable pub Regs-tagStart : (r : Regs) (la : Bits 64) → Nat
+Regs-tagStart r la =
+    if Bits.msb la then (if r.cr4.lamSup then Cr4-linearBits r.cr4 else 63)
+    else if r.cr3.lamU57 then 57
+    else if r.cr3.lamU48 then 48
+    else 63
+
+unfoldable pub Regs-ignoresTags : (r : Regs) → Bool
+Regs-ignoresTags r = r.cr4.lamSup || r.cr3.lamU57 || r.cr3.lamU48 || r.efer.uaie
+
+-- ## Control-flow enforcement
+
+unfoldable pub Regs-cetControl : (r : Regs) → CetControl
+Regs-cetControl r = if Regs-inUserMode r then r.cet.user else r.cet.kernel
+
+unfoldable pub Regs-shadowEnabled : (r : Regs) → Bool
+Regs-shadowEnabled r = r.cr4.cet && (Regs-cetControl r).shStkEn
+
+unfoldable pub Regs-shadowActive : (r : Regs) → Bool
+Regs-shadowActive r = Regs-shadowEnabled r && ! Regs-in8086Mode r
+
+-- Outside 64-bit mode the shadow stack must lie below 4 GB.
+unfoldable pub Regs-sspTooHigh : (r : Regs) → Bool
+Regs-sspTooHigh r = Regs-shadowActive r && Size32Up-wrap (Regs-addressWidth r) r.ssp != r.ssp
+
+unfoldable pub Regs-tracking : (r : Regs) → Bool
+Regs-tracking r = r.cr4.cet && (Regs-cetControl r).endbrEn && ! Regs-in8086Mode r
+
+unfoldable pub Regs-awaitsEndbranch : (r : Regs) → Bool
+Regs-awaitsEndbranch r = Regs-tracking r && (Regs-cetControl r).tracker == Tracker.waiting
+
+unfoldable pub Regs-withTracker : (r : Regs) (t : Tracker) → Regs
+Regs-withTracker r t =
+    let e = record (Regs-cetControl r) { tracker = t } in
+    record r {
+      cet = if Regs-inUserMode r then record r.cet { user = e } else record r.cet { kernel = e };
+    }
+
+-- Virtual-8086 mode cannot be entered while this holds.
+unfoldable pub Regs-userCetEnabled : (r : Regs) → Bool
+Regs-userCetEnabled r = r.cr4.cet && (r.cet.user.shStkEn || r.cet.user.endbrEn)
+
+-- ## Debug traps
+
+-- TF asks for a trap after every instruction, not only after branches.
+unfoldable pub Regs-stepsInstructions : (r : Regs) → Bool
+Regs-stepsInstructions r = r.systemFlags.tf && ! r.debug.debugCtl.btf
+
+-- A debug trap is due, or perhaps due.
+unfoldable pub Regs-trapPending : (r : Regs) → Bool
+Regs-trapPending r = r.breakpointDue != PendingBreakpoint.no || r.busLockDue
+
+-- A debug trap is surely due, so interrupts wait.
+unfoldable pub Regs-trapDue : (r : Regs) → Bool
+Regs-trapDue r =
+    PendingBreakpoint-hits r.breakpointDue &&& Dr7-enabled r.debug.dr7 != 0 # 4
+    || r.breakpointDue == PendingBreakpoint.unnamed
+    || r.busLockDue
+
+-- Breakpoints are enabled, but GIF turns them off. APM 2 15.17.
+unfoldable pub Regs-mutesBreakpoints : (r : Regs) → Bool
+Regs-mutesBreakpoints r = ! r.virt.gif && r.debug.dr7.enables != 0 # 8
+
+-- ## Hosts and guests
+
+-- Not a guest, nor kernel code that has turned on virtual machines, and breakpoints act as
+-- usual.
+unfoldable pub Regs-runsPlainly : (r : Regs) → Bool
+Regs-runsPlainly r =
+    let off = Virt.isBare r.virt && r.virt.gif && ! r.cr4.vmxe && ! r.efer.svme in
+    (off || (! Virt.inGuest r.virt && r.cpl != ring0)) && ! Regs-mutesBreakpoints r

@@ -1,0 +1,153 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- What a `Mutex<T>` and its guard mean.
+from Prim.Native.Nat use suc, zero, ℕ
+use Rattle.core.specs.Objects.DynGuard as dyn_guard
+from Rattle.core.specs.Threads.Guarded use guarded
+from Rattle.core.specs.Threads.Levels use Level
+from Rattle.os.specs.Guarded use definition_by, lock_at
+pub from Rattle.os.specs.Lock.Promising use level_or_zero
+from Rattle.os.specs.Lock.Whole use Hold, LockNames, holding, is_lock, raw_lock_type
+use Rattle.std.types as types
+from RattleDescriptions.Locking use Debt, MayTake
+from RattleDescriptions.Mode use Effects, allocations, keeping_to, no_effects
+pub from RattleLanguage.Options use is_some
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Builtin use fmut, freadable
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula use Definition, Formula, fincluded, fshared, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome, ftruth
+from RattleOwnership.Lifetime use Lifetime, meet
+from RattleOwnership.Model use Model, left_of, model_at, number_of, right_of, unlisted
+from RattleOwnership.Name use Name, item
+from RattleOwnership.References use mut
+from RattleOwnership.Values use field_pointer
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use [], ◌∷◌
+from std.Logic use Lift
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub MaybeLevel : Type 0
+MaybeLevel = Option Level
+
+-- For a `total_if`.
+abbrev pub MayLock : MaybeLevel → (lock_limit : ℕ) → Type 0
+MayLock none _ = ⊥
+MayLock (some level) lock_limit = MayTake level lock_limit
+
+-- The limit `allocations` with no panic, for a triple in a `spec`.
+abbrev pub only_allocations {𝓁} : Effects {𝓁}
+only_allocations = keeping_to {𝓁} allocations (no_effects {𝓁}) (Lift {0, 𝓁} ⊥)
+
+-- A mutex's model is the level of its `RawLock`, or 0 for none, since only the heap's is that low.
+abbrev pub raw_level : ℕ → Option ℕ
+raw_level zero = none
+raw_level (suc level) = some (suc level)
+
+abbrev pub level_by : ℕ → MaybeLevel
+level_by zero = none
+level_by (suc level) = some level
+
+abbrev pub decode : Ends → Model → MaybeLevel
+decode _ m = level_by (number_of m)
+
+-- The model counts only if the mutex's second argument is `Leveled`.
+abbrev pub number_in {𝓁} : (L : Name {𝓁}) → Model → ℕ
+number_in (item _ id _) m = cond (eqb id types.sync-mutex-Leveled-head.id) (number_of m) 0
+number_in _ _ = 0
+
+abbrev pub definition {𝓁} : ⦃D : Declarations⦄ → Concrete → (T L : Name {𝓁}) → Definition {𝓁}
+definition c T L = definition_by (λ m. raw_level (number_in L m)) c T
+
+abbrev pub no_values {𝓁} : Definition {𝓁}
+no_values = record { owned = λ _ _. ftruth ⊥; lent = λ _ _ _. ftruth ⊥; pinned = none }
+
+-- ---- The guard. Its model has the value's on its left, and these on its right.
+
+pub record Held : Type 0 where
+  pub mutex : ℕ
+  pub address : ℕ
+  pub hold : Hold
+
+abbrev pub held_in : Model → Held
+held_in m =
+    let part = λ (i : ℕ). number_of (model_at (unlisted m) i) in
+    record { mutex = part 0; address = part 1; hold = (part 2, part 3) }
+
+-- The wake-up that the guard's thread owes until it unlocks.
+abbrev pub debt_for : Held → Debt
+debt_for it = record {
+  is_owed = is_some (level_by it.mutex);
+  level = level_or_zero (level_by it.mutex);
+  promise = record {
+    name = it.hold.0;
+    futex = record {
+      address = it.address;
+      level = it.mutex;
+      credits = suc it.hold.1;
+      place = 0;
+      sole = none;
+    };
+  };
+}
+
+pub record Guard (A : Type 0) : Type 0 where
+  pub value : A
+  pub debt : Debt
+
+abbrev pub decode_guard : {A : Type 0} → (Ends → Model → A) → Ends → Model → Guard A
+decode_guard decode_value π m = record {
+  value = decode_value π (left_of m);
+  debt = debt_for (held_in (right_of m));
+}
+
+abbrev pub guard_value : Concrete → (lock value : Pointer) → Value
+guard_value c lock value = aggregate c 0 (to_values [ ptr lock, ptr value ])
+
+-- What a guard has of its lock, beside the `&mut` named δ.
+abbrev pub Holding {𝓁} : Type (𝓁 + 1)
+Holding = Held → Lifetime → (δ : ℕ) (lock value : Pointer) → Formula {𝓁}
+
+mod _ {𝓁} ⦃D : Declarations⦄ where
+  abbrev pub held_by : Held → Lifetime → Pointer → Formula {𝓁} → Formula {𝓁}
+  held_by it β p P =
+      fsome (LockNames × ((field_pointer (raw_lock_type {𝓁}) 0 0 p).address ≡ it.address))
+        λ z. let l = lock_at (raw_level it.mutex) β p z.0 in is_lock l P ⋆ holding l P it.hold
+
+  abbrev pub mutex_holds : Name {𝓁} → Holding {𝓁}
+  mutex_holds T it β δ lock value = held_by it β lock (guarded T β δ value)
+
+  abbrev pub guard_owned : Holding {𝓁} → Concrete → Name {𝓁} → Lifetime → Model → Value → Formula {𝓁}
+  guard_owned H c T κ m v =
+      fsome (Lifetime × ℕ × (lock value : Pointer) × (guard_value c lock value ≡ v))
+        λ (β, δ, lock, value, _).
+          fincluded κ β
+          ⋆ fmut β T (mut δ (left_of m)) value
+          ⋆ H (held_in (right_of m)) β δ lock value
+
+  abbrev pub guard_lent : Concrete → Name {𝓁} → Lifetime → Lifetime → Model → Pointer → Formula {𝓁}
+  guard_lent c T κ γ m p = fsome (Pointer × Pointer) λ (lock, value).
+      freadable c γ p (guard_value c lock value) ⋆ fshared T (meet γ κ) (left_of m) value
+
+  abbrev pub definition_with : Holding {𝓁} → Concrete → Name {𝓁} → Lifetime → Definition {𝓁}
+  definition_with H c T κ = record {
+    owned = guard_owned H c T κ;
+    lent = guard_lent c T κ;
+    pinned = none;
+  }
+
+  abbrev pub guard_definition : Concrete → Name {𝓁} → Lifetime → Definition {𝓁}
+  guard_definition c T = definition_with (mutex_holds T) c T
+
+  -- ---- The guard of a `dyn`. Its mutex has no level, so there is no debt.
+
+  abbrev pub dyn_guard_holds : (δ : ℕ) → dyn_guard.Guarding {𝓁}
+  dyn_guard_holds δ β T lock value = fsome (LockNames × Hold) λ z.
+      let l = lock_at none β lock z.0 in
+      is_lock l (guarded T β δ value) ⋆ holding l (guarded T β δ value) z.1
+
+  abbrev pub dyn_guard_definition : Concrete → Name {𝓁} → Lifetime → Definition {𝓁}
+  dyn_guard_definition = dyn_guard.guard_definition (dyn_guard.a_writer dyn_guard_holds)

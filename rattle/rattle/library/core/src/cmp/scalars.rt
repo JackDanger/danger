@@ -1,0 +1,394 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Comparing scalars.
+
+use super::Ordering;
+use super::blocks::{self, InLanes, STEP, Scalar};
+use crate::hash::{Hash, Hasher};
+use crate::intrinsics::{simd_eq, simd_from_array, simd_splat, simd_to_bitmask};
+use crate::num::MaybeNan;
+use crate::simd::Simd;
+use crate::slice::comparing::{are_equal, order};
+use crate::slice::read_array;
+
+/// Comparisons of long runs. They aren't generic, so they are compiled once, with this crate.
+trait Runs: Scalar {
+    fn are_equal(left: &[Self], right: &[Self]) -> bool
+        requires { 16 ≤ length left.now × (length left.now ≡ length right.now) }
+        ensures { result ≡ specs.cmp.list_eq Self-Scalar.same left.now right.now };
+
+    fn partial_order(left: &[Self], right: &[Self]) -> Option<Ordering>
+        requires { 16 ≤ length left.now × 16 ≤ length right.now }
+        ensures { result ≡ specs.cmp.list_partial_cmp Self-Scalar.order left.now right.now };
+}
+
+macro_rules! in_runs {
+    ($($scalar:ty),*) => {$(
+        impl Scalar for $scalar {
+            #[inline]
+            fn same(&self, other: &Self) -> bool {
+                *self == *other
+            }
+
+            #[inline]
+            fn order(&self, other: &Self) -> Option<Ordering> {
+                let (left, right) = (*self, *other);
+                if left < right {
+                    Some(Ordering::Less)
+                } else if right < left {
+                    Some(Ordering::Greater)
+                } else if left == right {
+                    Some(Ordering::Equal)
+                } else {
+                    None
+                }
+            }
+        }
+
+        impl Runs for $scalar {
+            #[inline(never)]
+            fn are_equal(left: &[Self], right: &[Self]) -> bool {
+                blocks::are_equal(left, right)
+            }
+
+            #[inline(never)]
+            fn partial_order(left: &[Self], right: &[Self]) -> Option<Ordering> {
+                blocks::partial_order(left, right)
+            }
+        }
+    )*};
+}
+
+in_runs!(bool, char, u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64);
+
+/// Searches of long runs, likewise.
+trait Searched: Scalar {
+    fn has(items: &[Self], item: &Self) -> bool
+        requires { 16 ≤ length items.now }
+        ensures { (result ≡ true) ↔ specs.search.HasAny (λ x. Self-Scalar.same x item.now) items.now };
+}
+
+macro_rules! in_blocks {
+    ($($scalar:ty),*) => {$(
+        impl Searched for $scalar {
+            #[inline(never)]
+            fn has(items: &[Self], item: &Self) -> bool {
+                blocks::has(items, item)
+            }
+        }
+    )*};
+}
+
+in_blocks!(bool, char, u16, u32, u64, usize, i16, i32, i64, isize, f32, f64);
+
+macro_rules! in_lanes {
+    ($($scalar:ty),*) => {$(
+        impl InLanes for $scalar {
+            #[inline]
+            fn marks_of_step(items: &[Self], item: &Self, end: usize) -> u64 {
+                let lanes: Simd<$scalar, 16> = simd_from_array(read_array(&items[end - 16..end]));
+                let matches: Simd<i8, 16> = simd_eq(lanes, simd_splat(*item));
+                simd_to_bitmask(matches)
+            }
+
+            #[inline]
+            fn marks_of_two(items: &[Self], item: &Self, end: usize) -> u64 {
+                let lanes: Simd<$scalar, 32> = simd_from_array(read_array(&items[end - 32..end]));
+                let matches: Simd<i8, 32> = simd_eq(lanes, simd_splat(*item));
+                simd_to_bitmask(matches)
+            }
+        }
+
+        impl Searched for $scalar {
+            #[inline(never)]
+            fn has(items: &[Self], item: &Self) -> bool {
+                blocks::has_in_lanes(items, item)
+            }
+        }
+    )*};
+}
+
+in_lanes!(u8, i8);
+
+#[inline]
+fn eq_by_blocks<A: Runs>(left: &[A], right: &[A]) -> Result<bool, bool>
+    ensures { (it : Bool) → result ≡ Ok it → it ≡ specs.cmp.list_eq A-Scalar.same left.now right.now }
+{
+    if left.len() < STEP || left.len() != right.len() {
+        return Err(true);
+    }
+    Ok(A::are_equal(left, right))
+}
+
+#[inline]
+fn find_by_blocks<A: Searched>(items: &[A], item: &A) -> Option<bool>
+    ensures {
+        (it : Bool)
+          → result ≡ Some it
+          → ((it ≡ true) ↔ specs.search.HasAny (λ x. A-Scalar.same x item.now) items.now)
+    }
+{
+    if items.len() < STEP {
+        return None;
+    }
+    Some(A::has(items, item))
+}
+
+#[inline]
+fn find_in_turn<A>(_items: &[A], _item: &A) -> Option<bool>
+    ensures { result ≡ None }
+{
+    None
+}
+
+#[inline]
+fn partial_cmp_by_blocks<A: Runs>(left: &[A], right: &[A]) -> Result<Option<Ordering>, bool>
+    ensures {
+        (it : Option specs.cmp.Ordering)
+          → result ≡ Ok it
+          → it ≡ specs.cmp.list_partial_cmp A-Scalar.order left.now right.now
+    }
+{
+    if left.len() < STEP || right.len() < STEP {
+        return Err(true);
+    }
+    Ok(A::partial_order(left, right))
+}
+
+#[inline]
+fn cmp_by_blocks<A: Runs>(left: &[A], right: &[A]) -> Result<Ordering, bool>
+    ensures {
+        (it : specs.cmp.Ordering)
+          → result ≡ Ok it
+          → Some it ≡ specs.cmp.list_partial_cmp A-Scalar.order left.now right.now
+    }
+{
+    match partial_cmp_by_blocks(left, right) {
+        Ok(Some(answer)) => Ok(answer),
+        _ => Err(true),
+    }
+}
+
+#[inline]
+fn in_turn<A, T>(_left: &[A], _right: &[A]) -> Result<T, bool>
+    ensures { result ≡ Err false }
+{
+    Err(false)
+}
+
+macro_rules! equatable {
+    ($scalar:ty, $in_bulk:ident, $find:ident) => {
+        impl PartialEq for $scalar {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                *self == *other
+            }
+
+            #[inline]
+            fn eq_in_bulk(left: &[Self], right: &[Self]) -> Result<bool, bool> {
+                $in_bulk(left, right)
+            }
+
+            #[inline]
+            fn contains_in_bulk(items: &[Self], item: &Self) -> Option<bool> {
+                $find(items, item)
+            }
+        }
+    };
+}
+
+macro_rules! partially_ordered {
+    ($eq:ident, $find:ident, $partial_cmp:ident: $($scalar:ty),*) => {$(
+        equatable!($scalar, $eq, $find);
+
+        impl PartialOrd for $scalar {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                let (left, right) = (*self, *other);
+                if left < right {
+                    Some(Ordering::Less)
+                } else if right < left {
+                    Some(Ordering::Greater)
+                } else if left == right {
+                    Some(Ordering::Equal)
+                } else {
+                    None
+                }
+            }
+
+            #[inline]
+            fn partial_cmp_in_bulk(left: &[Self], right: &[Self]) -> Result<Option<Ordering>, bool> {
+                $partial_cmp(left, right)
+            }
+        }
+    )*};
+}
+
+macro_rules! totally_ordered {
+    ($eq:ident, $find:ident, $partial_cmp:ident, $cmp:ident: $($scalar:ty),*) => {$(
+        equatable!($scalar, $eq, $find);
+
+        impl Eq for $scalar {}
+
+        impl PartialOrd for $scalar {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                let (left, right) = (*self, *other);
+                if left < right {
+                    Some(Ordering::Less)
+                } else if right < left {
+                    Some(Ordering::Greater)
+                } else {
+                    Some(Ordering::Equal)
+                }
+            }
+
+            #[inline]
+            fn partial_cmp_in_bulk(left: &[Self], right: &[Self]) -> Result<Option<Ordering>, bool> {
+                $partial_cmp(left, right)
+            }
+        }
+
+        impl Ord for $scalar {
+            #[inline]
+            fn cmp(&self, other: &Self) -> Ordering {
+                // Neither test depends on the other, so an optimizer needs no branch for them.
+                let (left, right) = (*self, *other);
+                let unless_equal = if left < right { Ordering::Less } else { Ordering::Greater };
+                if left == right { Ordering::Equal } else { unless_equal }
+            }
+
+            #[inline]
+            fn cmp_in_bulk(left: &[Self], right: &[Self]) -> Result<Ordering, bool> {
+                $cmp(left, right)
+            }
+        }
+    )*};
+}
+
+partially_ordered!(eq_by_blocks, find_by_blocks, partial_cmp_by_blocks: f32, f64);
+partially_ordered!(in_turn, find_in_turn, in_turn: MaybeNan<f32>, MaybeNan<f64>);
+totally_ordered!(
+    eq_by_blocks, find_by_blocks, partial_cmp_by_blocks, cmp_by_blocks: bool, char, isize
+);
+totally_ordered!(
+    eq_by_blocks, find_by_blocks, partial_cmp_by_blocks, cmp_by_blocks:
+    u16, u32, u64, usize, i8, i16, i32, i64
+);
+totally_ordered!(in_turn, find_in_turn, in_turn, in_turn: u128, i128);
+
+// ---- Bytes, whose slices are compared in one operation
+
+/// That operation goes by words, so blocks are faster on runs of this length.
+const LONG: usize = 256;
+
+#[inline]
+fn are_long(left: &[u8], right: &[u8]) -> bool {
+    LONG <= left.len() && LONG <= right.len()
+}
+
+impl PartialEq for u8 {
+    #[inline]
+    fn eq(&self, other: &u8) -> bool {
+        *self == *other
+    }
+
+    #[inline(always)]
+    fn eq_in_bulk(left: &[u8], right: &[u8]) -> Result<bool, bool> {
+        if are_long(left, right) {
+            return eq_by_blocks(left, right);
+        }
+        Ok(are_equal(left, right))
+    }
+
+    #[inline]
+    fn contains_in_bulk(items: &[u8], item: &u8) -> Option<bool> {
+        find_by_blocks(items, item)
+    }
+}
+
+impl Eq for u8 {}
+
+impl PartialOrd for u8 {
+    #[inline]
+    fn partial_cmp(&self, other: &u8) -> Option<Ordering> {
+        let (left, right) = (*self, *other);
+        if left < right {
+            Some(Ordering::Less)
+        } else if right < left {
+            Some(Ordering::Greater)
+        } else {
+            Some(Ordering::Equal)
+        }
+    }
+
+    #[inline]
+    fn partial_cmp_in_bulk(left: &[u8], right: &[u8]) -> Result<Option<Ordering>, bool> {
+        if are_long(left, right) {
+            return partial_cmp_by_blocks(left, right);
+        }
+        Ok(Some(order(left, right)))
+    }
+}
+
+impl Ord for u8 {
+    #[inline]
+    fn cmp(&self, other: &u8) -> Ordering {
+        let (left, right) = (*self, *other);
+        let unless_equal = if left < right { Ordering::Less } else { Ordering::Greater };
+        if left == right { Ordering::Equal } else { unless_equal }
+    }
+
+    #[inline]
+    fn cmp_in_bulk(left: &[u8], right: &[u8]) -> Result<Ordering, bool> {
+        if are_long(left, right) {
+            return cmp_by_blocks(left, right);
+        }
+        Ok(order(left, right))
+    }
+}
+
+// ---- `Ordering`, which can't derive these since it has a model
+
+#[inline]
+fn rank(order: Ordering) -> u32
+    ensures { result ≡ specs.cmp.rank order }
+{
+    match order {
+        Ordering::Less => 0,
+        Ordering::Equal => 1,
+        Ordering::Greater => 2,
+    }
+}
+
+impl PartialEq for Ordering {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        rank(*self) == rank(*other)
+    }
+}
+
+impl PartialOrd for Ordering {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        rank(*self).partial_cmp(&rank(*other))
+    }
+}
+
+impl Eq for Ordering {}
+
+impl Ord for Ordering {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        rank(*self).cmp(&rank(*other))
+    }
+}
+
+impl Hash for Ordering {
+    ghost hash = { λ x. specs.hash.unsigned 4 (specs.cmp.rank x) };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        rank(*self).hash(state);
+    }
+}

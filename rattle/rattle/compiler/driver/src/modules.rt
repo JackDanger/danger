@@ -1,0 +1,745 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Finding a crate's files. The module `a::b` is in `a/b.rt`, `a/b.rs` or `a/b/mod.rs`, beside the root,
+//! unless a `#[path]` says otherwise.
+//!
+//! The files are read before any macro runs. So a `mod name;` in a macro's text is *uncertain*, as is all
+//! below it. Its file is read if it can be, and counts only if an expansion declares it. Where a macro
+//! puts the name or a `#[path]` in place, the expansion asks for the file, and the crate is loaded again.
+
+mod again;
+mod asked;
+pub(crate) mod findings;
+mod included;
+mod paths;
+pub(crate) mod rs_files;
+
+use crate::Session;
+use crate::error::Error;
+pub use again::Change;
+use base::{ItemId, SourceFile, Span};
+use expansion::{Conditions, Configuration, ErasedFile, SourceMap};
+use files::Files;
+pub(crate) use paths::Asked;
+use paths::{Declared, children_of};
+use pool::Pool;
+use resolve::{Extension, Surroundings};
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::Arc;
+use syntax::{Input, ParsedFile};
+
+/// A module that has a file of its own.
+#[derive(Drop)]
+pub struct Module {
+    place: Place,
+    contents: Contents,
+    surroundings: Arc<Surroundings>,
+}
+
+#[derive(Clone, Drop)]
+struct Place {
+    id: ItemId,
+    path: String,
+    /// Where its submodules' files are.
+    folder: String,
+    /// Full module path from crate root (e.g. `my_crate` or `my_crate::scheduler`).
+    module_path: String,
+    is_root: bool,
+    route: Route,
+    /// The `#[path]` that led to it, as it is written.
+    named: Option<String>,
+    is_asked: bool,
+    is_certain: bool,
+}
+
+/// How a module's file is found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    ByName,
+    /// A `#[path]` may depend on a condition, so it leads to no `.rt` file.
+    ByPath,
+    /// By its name, below a `#[path]`.
+    BelowPath,
+}
+
+type Errors = Vec<(Span, Error)>;
+
+#[derive(Clone, Drop)]
+struct Contents {
+    file: Arc<ParsedFile>,
+    /// The text as it was read, if the file's may differ.
+    original: Option<Arc<SourceFile>>,
+    extension: Extension,
+    is_left_out: bool,
+    errors: Arc<Errors>,
+    /// Where a lowered `.dg` file's text came from, or a `.rs` file's that a `union` moved.
+    lowering: Option<Arc<SourceMap>>,
+}
+
+impl Module {
+    pub fn id(&self) -> ItemId {
+        self.place.id
+    }
+
+    pub fn path(&self) -> &str {
+        self.place.path.as_str()
+    }
+
+    /// Of the files that it names in an `include_str!`.
+    pub fn included_paths(&self) -> &[String] {
+        self.surroundings.included_paths.as_slice()
+    }
+
+    /// The texts of those, as they were read.
+    pub fn included_texts(&self) -> Vec<&str> {
+        let included = self.surroundings.included.iter();
+        included.map(|it| it.1.as_str()).collect()
+    }
+
+    /// The text to show a span of the module in, and the span there: a lowered `.dg` file, or a
+    /// `.rs` file with a `union`, shows the text as read.
+    pub fn shown(&self, span: Span) -> (&SourceFile, Span) {
+        if let Some(map) = &self.contents.lowering
+            && let Some(original) = &self.contents.original
+            && let Some(found) = map.original(span)
+        {
+            return (original.as_ref(), found);
+        }
+        (self.source(), span)
+    }
+
+    pub fn text_as_read(&self) -> &str {
+        match &self.contents.original {
+            Some(original) => original.as_str(),
+            None => self.source().as_str(),
+        }
+    }
+
+    /// The other names that a submodule's file could have. A load fails if one is taken.
+    pub fn rival_paths(&self) -> Vec<String> {
+        let (rt, rs, inner, dg, dg_inner) = names_in(self.place.folder.as_str());
+        let mut names = vec![rt, rs, inner, dg, dg_inner];
+        if self.place.route == Route::ByPath || !names.contains(&self.place.path) {
+            return Vec::new();
+        }
+        names.retain(|it| *it != self.place.path);
+        names
+    }
+
+    pub fn file(&self) -> &Arc<ParsedFile> {
+        &self.contents.file
+    }
+
+    pub fn source(&self) -> &SourceFile {
+        self.contents.file.source()
+    }
+
+    pub(crate) fn extension(&self) -> Extension {
+        self.contents.extension
+    }
+
+    /// Whether it starts with a false `#![cfg(..)]`.
+    pub(crate) fn is_left_out(&self) -> bool {
+        self.contents.is_left_out
+    }
+
+    pub(crate) fn is_certain(&self) -> bool {
+        self.place.is_certain
+    }
+
+    pub(crate) fn named(&self) -> Option<&str> {
+        self.place.named.as_deref()
+    }
+
+    pub(crate) fn is_asked(&self) -> bool {
+        self.place.is_asked
+    }
+
+    pub(crate) fn surroundings(&self) -> &Arc<Surroundings> {
+        &self.surroundings
+    }
+
+    /// Whether only its text could differ.
+    fn is_like(&self, other: &Module) -> bool {
+        self.id() == other.id()
+            && self.extension() == other.extension()
+            && self.is_certain() == other.is_certain()
+            && self.named() == other.named()
+            && self.is_asked() == other.is_asked()
+            && *self.surroundings == *other.surroundings
+            && ((!self.is_left_out() && !other.is_left_out())
+                || Arc::ptr_eq(self.file(), other.file()))
+    }
+
+    /// Those in its syntax and its conditions.
+    pub(crate) fn errors(&self) -> &[(Span, Error)] {
+        self.contents.errors.as_slice()
+    }
+}
+
+impl Contents {
+    fn parse_with_files<F: Files>(
+        files: &F,
+        top: &str,
+        source: SourceFile,
+        place: &Place,
+        configuration: &Configuration,
+    ) -> Self {
+        let extension = place.extension();
+        if extension == Extension::Dg {
+            return Contents::parse_danger(source, place.module_path.as_str(), place.is_root, configuration);
+        }
+        let path = place.path.as_str();
+        if extension == Extension::Rs
+            && let Some(code) = rs_files::without_preamble(source.as_str())
+        {
+            let mut contents = Contents::parse_code_with(code, extension, configuration, |s| {
+                included::expand_includes(files, top, path, s)
+            });
+            contents.original = Some(Arc::new(source));
+            return contents;
+        }
+        Contents::parse_code_with(source, extension, configuration, |s| {
+            included::expand_includes(files, top, path, s)
+        })
+    }
+
+    fn parse(source: SourceFile, place: &Place, configuration: &Configuration) -> Self {
+        let extension = place.extension();
+        if extension == Extension::Dg {
+            return Contents::parse_danger(source, place.module_path.as_str(), place.is_root, configuration);
+        }
+        if extension == Extension::Rs
+            && let Some(code) = rs_files::without_preamble(source.as_str())
+        {
+            let mut contents = Contents::parse_code(code, extension, configuration);
+            contents.original = Some(Arc::new(source));
+            return contents;
+        }
+        Contents::parse_code(source, extension, configuration)
+    }
+
+    fn parse_danger(source: SourceFile, module_path: &str, is_root: bool, configuration: &Configuration) -> Self {
+        let is_model = configuration.features.iter().any(|it| it.as_str() == expansion::DANGER_MODEL);
+        match expansion::lower_danger_in(source.as_str(), module_path, is_model, &configuration.features, is_root) {
+            Ok(Some(lowered)) => match SourceFile::new(lowered.text) {
+                Ok(text) => {
+                    let mut contents = Contents::parse_code(text, Extension::Dg, configuration);
+                    contents.original = Some(Arc::new(source));
+                    contents.lowering = Some(Arc::new(lowered.map));
+                    contents
+                }
+                Err(_) => Contents::refused(
+                    source,
+                    vec![(Span::new(0, 0), Error::Syntax(syntax::Error::TooLong))],
+                ),
+            },
+            Ok(None) => Contents::parse_code(source, Extension::Dg, configuration),
+            Err(found) => Contents::refused(source, erasing_errors(&found)),
+        }
+    }
+
+    fn refused(source: SourceFile, errors: Errors) -> Self {
+        Contents {
+            file: Arc::new(syntax::parse_source(source)),
+            original: None,
+            extension: Extension::Dg,
+            is_left_out: false,
+            errors: Arc::new(errors),
+            lowering: None,
+        }
+    }
+
+    fn parse_code(source: SourceFile, extension: Extension, configuration: &Configuration) -> Self {
+        Contents::parse_code_with(source, extension, configuration, |s| s)
+    }
+
+    fn parse_code_with<E: FnOnce(SourceFile) -> SourceFile + Drop>(
+        source: SourceFile,
+        extension: Extension,
+        configuration: &Configuration,
+        expand_inc: E,
+    ) -> Self {
+        let (tokens, map) = match extension {
+            Extension::Rs => match expansion::rs_tokens_mapped(source.as_str()) {
+                Some((tokens, map)) => (Some(tokens), map),
+                None => (None, None),
+            },
+            Extension::Rt | Extension::Dg => (None, None),
+        };
+        let input = match &tokens {
+            Some(it) => it.input(),
+            None => Input::source(source.as_str()),
+        };
+        let (mut text, mut original, is_left_out, mut errors) = match erased(
+            input,
+            extension.conditions(configuration),
+        ) {
+            Ok(None) => (source, None, false, Vec::new()),
+            Ok(Some((text, is_left_out))) => {
+                (text, Some(Arc::new(source)), is_left_out, Vec::new())
+            }
+            Err(errors) => (source, None, false, errors),
+        };
+        let mut had_include = false;
+        if errors.is_empty()
+            && !is_left_out
+            && extension == Extension::Rs
+            && text.as_str().contains("include")
+        {
+            let before_len = text.as_str().len();
+            let expanded = expand_inc(text);
+            if expanded.as_str().len() != before_len {
+                had_include = true;
+                if let Ok(Some((re_erased, _))) = erased(
+                    Input::source(expanded.as_str()),
+                    extension.conditions(configuration),
+                ) {
+                    text = re_erased;
+                } else {
+                    text = expanded;
+                }
+            } else {
+                text = expanded;
+            }
+        }
+
+        let file = if tokens.is_some() || had_include {
+            // Its tokens may be spelled otherwise.
+            if original.is_none() {
+                original = SourceFile::new(String::from(text.as_str()))
+                    .ok()
+                    .map(Arc::new);
+            }
+            rs_files::parse(text)
+        } else {
+            syntax::parse_source(text)
+        };
+        if errors.is_empty() && extension == Extension::Rs {
+            errors = rs_files::errors_in(&file);
+        }
+        if errors.is_empty() {
+            errors = syntax_errors(&file);
+        }
+        Contents {
+            file: Arc::new(file),
+            original,
+            extension,
+            is_left_out,
+            errors: Arc::new(errors),
+            lowering: map.map(Arc::new),
+        }
+    }
+
+    fn is_from(&self, source: &SourceFile) -> bool {
+        match &self.original {
+            Some(original) => original.as_str() == source.as_str(),
+            None => self.file.source().as_str() == source.as_str(),
+        }
+    }
+}
+
+fn syntax_errors(file: &ParsedFile) -> Errors {
+    let mut errors = Vec::new();
+    for (span, error) in file.file().errors() {
+        errors.push((*span, Error::Syntax(*error)));
+    }
+    errors
+}
+
+/// The file's text without what the build leaves out, if there is any of that, and whether that is
+/// the whole module.
+fn erased(
+    source: Input<'_>,
+    conditions: Conditions<'_>,
+) -> Result<Option<(SourceFile, bool)>, Errors> {
+    match expansion::erase_in_file(conditions, source) {
+        Ok(None) => Ok(None),
+        Ok(Some(ErasedFile { text, is_left_out })) => match SourceFile::new(text) {
+            Ok(source) => Ok(Some((source, is_left_out))),
+            Err(_) => Err(vec![(
+                Span::new(0, 0),
+                Error::Syntax(syntax::Error::TooLong)
+            )]),
+        },
+        Err(found) => Err(erasing_errors(&found)),
+    }
+}
+
+fn erasing_errors(found: &[(Span, expansion::Error)]) -> Errors {
+    let mut errors = Vec::new();
+    for &(span, error) in found {
+        errors.push(match error {
+            expansion::Error::Syntax(it) => (span, Error::Syntax(it)),
+            _ => (span, Error::Resolve(resolve::Error::Macro(error))),
+        });
+    }
+    errors
+}
+
+impl Place {
+    fn extension(&self) -> Extension {
+        if self.path.as_str().ends_with(".dg") {
+            Extension::Dg
+        } else if self.route != Route::ByName || self.path.as_str().ends_with(".rs") {
+            Extension::Rs
+        } else {
+            Extension::Rt
+        }
+    }
+
+    fn stem(&self) -> &str {
+        let path = self.path.as_str();
+        let name = match path.rfind('/') {
+            Some(slash) => &path[slash + 1..],
+            None => path,
+        };
+        match name.find('.') {
+            Some(dot) => &name[..dot],
+            None => name,
+        }
+    }
+}
+
+/// A module, and where its submodules' files are.
+#[derive(Drop)]
+struct Child {
+    id: ItemId,
+    folder: String,
+    module_path: String,
+    route: Route,
+    /// Its file, if a `#[path]` names that.
+    file: Option<String>,
+    /// That `#[path]`, if an expansion has it.
+    named: Option<String>,
+    is_asked: bool,
+    /// The module whose file declares it.
+    declared_in: ItemId,
+    is_certain: bool,
+}
+
+#[derive(Debug, Drop)]
+pub enum LoadError {
+    Io(io::Error),
+    NotUtf8,
+    TooLarge,
+    /// Its module is declared twice, or has the same hash as another.
+    RepeatedId,
+    /// Its module has a `.rs` file too.
+    TwoFiles,
+    /// It has a `#[path]` that isn't a plain string, or that leaves the folder of the crate's root.
+    PathOutside,
+    /// It is a `.rt` file, and a `#[path]` leads to it.
+    PathToContracts,
+    /// It is the file of a module inside its own.
+    CyclicPath,
+    TooManyFiles,
+}
+
+impl Session {
+    /// Call this before the first [`Self::load`].
+    pub fn set_features(&mut self, features: Vec<String>) {
+        self.configuration.features = features;
+    }
+
+    /// The same holds here.
+    pub fn set_debug_assertions(&mut self, are_on: bool) {
+        self.configuration.has_debug_assertions = are_on;
+    }
+
+    /// And here: whether `cfg(panic = "unwind")` holds, and a crate may be `#![panic(unwind)]`.
+    pub fn set_unwinds(&mut self, unwinds: bool) {
+        self.configuration.unwinds = unwinds;
+    }
+
+    /// And here.
+    pub fn set_edition(&mut self, year: Option<u16>) {
+        if let Some(year) = year {
+            self.configuration.edition = year;
+        }
+    }
+
+    /// And here.
+    pub fn set_variables(&mut self, variables: Vec<(String, String)>) {
+        self.configuration.variables = variables;
+    }
+
+    /// And here: the names that `cfg(name)` finds set, and the pairs that `cfg(name = "value")` does.
+    pub fn set_options(&mut self, options: Vec<String>, valued_options: Vec<(String, String)>) {
+        self.configuration.options = options;
+        self.configuration.valued_options = valued_options;
+    }
+
+    /// And here: each other name by which the source calls a dependency, with the dependency's name.
+    pub fn set_aliases(&mut self, aliases: Vec<(String, String)>) {
+        self.configuration.aliases = aliases;
+    }
+
+    /// Reads the root and every file that it leads to. An error comes with its file's path, and leaves
+    /// the session as it was.
+    pub fn load<F: Files + Send + Sync>(
+        &mut self,
+        files: &F,
+        root: &str,
+        pool: &Pool,
+    ) -> Result<(), (String, LoadError)>
+        requires never_panics { (call : _) (it : _) (path : _) → F-Files.read-allows call it path panic → ⊥ }
+    {
+        let folder = root.rsplit_once('/').map_or(".", |(folder, _)| folder);
+        let mut next = vec![Place {
+            id: ItemId::root(self.name.as_str()),
+            path: String::from(root),
+            folder: String::from(folder),
+            module_path: String::from(self.name.as_str()),
+            is_root: true,
+            route: Route::ByName,
+            named: None,
+            is_asked: false,
+            is_certain: true,
+        }];
+        let (old, configuration) = (contents_by_id(&self.modules), self.configuration.clone());
+        let (mut loaded, mut edited, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
+        let (mut declared, mut wanted, asked) = (Declared::new(), 1usize, &self.asked_modules);
+
+        while !next.is_empty() {
+            for place in &next {
+                if !ids.insert(place.id) {
+                    return Err((place.path.clone(), LoadError::RepeatedId));
+                }
+                if ids.len() > limits::MAX_MODULE_FILES {
+                    return Err((place.path.clone(), LoadError::TooManyFiles));
+                }
+            }
+
+            let mut level = Vec::new();
+            for outcome in pool.map(&next, |place| {
+                excused(
+                    place.is_certain,
+                    read(files, folder, place, &configuration, &old),
+                )
+            }) {
+                let Some((module, is_new)) = outcome? else {
+                    continue;
+                };
+                if is_new {
+                    edited.push(module.id());
+                }
+                level.push(module);
+            }
+
+            let mut children = Vec::new();
+            for found in pool.map(&level, |parent| {
+                let all = children_of(folder, parent, asked)?;
+                Ok(declared.without_cycles(parent, all))
+            }) {
+                children.append(&mut found?);
+            }
+            wanted = wanted.saturating_add(children.len());
+            declared.add(&level, &children)?;
+            loaded.append(&mut level);
+            next.clear();
+            for child in pool.map(
+                &children,
+                |child| excused(child.is_certain, locate(files, child)),
+            ) {
+                next.extend(child?);
+            }
+        }
+
+        self.has_every_file = loaded.len() == wanted;
+        self.set_modules(loaded, &edited);
+        Ok(())
+    }
+
+    /// If not, an uncertain module's couldn't be read, and only loading again would find it.
+    pub fn has_every_file(&self) -> bool {
+        self.has_every_file
+    }
+
+    /// Whether any module has changed since this was last asked.
+    pub fn take_news(&mut self) -> bool {
+        std::mem::replace(&mut self.has_news, false)
+    }
+
+    /// Whether the module at this position is a part of the crate, as that last resolved.
+    pub fn is_declared(&self, position: usize) -> bool {
+        matches!(self.modules.get(position), Some(it) if it.is_certain())
+            || self.passes.scope.definitions.has_source(position)
+    }
+
+    /// For an edit that adds, removes or leaves out no module's file. After any other, load the crate again.
+    pub fn set_source(&mut self, module: ItemId, source: SourceFile) {
+        let configuration = self.configuration.clone();
+        for it in &mut self.modules {
+            if it.id() == module {
+                it.contents = Contents::parse(source, &it.place, &configuration);
+                break;
+            }
+        }
+        self.note_edit(module);
+    }
+
+    fn set_modules(&mut self, modules: Vec<Module>, edited: &[ItemId]) {
+        // A file's extension can change its submodules' settings too.
+        if modules.len() != self.modules.len()
+            || modules
+                .iter()
+                .zip(self.modules.iter())
+                .any(|(new, old)| !new.is_like(old) || new.path() != old.path())
+        {
+            self.edited = None;
+            self.has_news = true;
+        }
+        self.modules = modules;
+        for &module in edited {
+            self.note_edit(module);
+        }
+    }
+
+    fn note_edit(&mut self, module: ItemId) {
+        self.has_news = true;
+        if self
+            .modules
+            .iter()
+            .any(|it| it.id() == module && !it.is_certain())
+        {
+            self.edited = None;
+        }
+        if let Some(edited) = &mut self.edited
+            && !edited.contains(&module)
+        {
+            edited.push(module);
+        }
+    }
+}
+
+/// An uncertain module may be no part of the crate, so failing to load it is no error yet.
+fn excused<T>(
+    is_certain: bool,
+    outcome: Result<T, (String, LoadError)>,
+) -> Result<Option<T>, (String, LoadError)> {
+    match outcome {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_certain => Err(error),
+        Err(_error) => Ok(None),
+    }
+}
+
+fn locate<F: Files>(files: &F, child: &Child) -> Result<Place, (String, LoadError)> {
+    let path = match &child.file {
+        Some(path) => path.clone(),
+        None => file_in(files, child.folder.as_str())?,
+    };
+    // A macro could lose a module's contracts, just as it could those in its arguments.
+    if (child.route != Route::ByName || !child.is_certain) && path.as_str().ends_with(".rt") {
+        return Err((path, LoadError::PathToContracts));
+    }
+    Ok(Place {
+        id: child.id,
+        path,
+        folder: child.folder.clone(),
+        module_path: child.module_path.clone(),
+        is_root: false,
+        route: child.route,
+        named: child.named.clone(),
+        is_asked: child.is_asked,
+        is_certain: child.is_certain,
+    })
+}
+
+fn names_in(folder: &str) -> (String, String, String, String, String) {
+    (
+        format!("{folder}.rt"),
+        format!("{folder}.rs"),
+        format!("{folder}/mod.rs"),
+        format!("{folder}.dg"),
+        format!("{folder}/mod.dg"),
+    )
+}
+
+/// A submodule is in a `.rt`, `.rs`, or `.dg` file (or `mod.rs` / `mod.dg`).
+fn file_in<F: Files>(files: &F, folder: &str) -> Result<String, (String, LoadError)> {
+    let (rt, rs, inner, dg, dg_inner) = names_in(folder);
+    let has_rs = exists(files, &rs)?;
+    let has_inner = files.read(&inner).is_ok();
+    let has_dg = exists(files, &dg)?;
+    let has_dg_inner = files.read(&dg_inner).is_ok();
+    let mut found: Vec<String> = Vec::new();
+    if has_rs {
+        found.push(rs);
+    }
+    if has_inner {
+        found.push(inner);
+    }
+    if has_dg {
+        found.push(dg);
+    }
+    if has_dg_inner {
+        found.push(dg_inner);
+    }
+    if found.len() > 1 {
+        return Err((found[1].clone(), LoadError::TwoFiles));
+    }
+    if let Some(only) = found.pop() {
+        if exists(files, &rt)? {
+            return Err((rt, LoadError::TwoFiles));
+        }
+        Ok(only)
+    } else {
+        Ok(rt)
+    }
+}
+
+fn exists<F: Files>(files: &F, path: &str) -> Result<bool, (String, LoadError)> {
+    match files.read(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err((String::from(path), LoadError::Io(error))),
+    }
+}
+
+fn contents_by_id(modules: &[Module]) -> HashMap<ItemId, Contents> {
+    let mut all = HashMap::new();
+    for module in modules {
+        all.insert(module.id(), module.contents.clone());
+    }
+    all
+}
+
+/// Also says whether its text is new.
+fn read<F: Files>(
+    files: &F,
+    top: &str,
+    place: &Place,
+    configuration: &Configuration,
+    old: &HashMap<ItemId, Contents>,
+) -> Result<(Module, bool), (String, LoadError)> {
+    let source = match read_source(files, place.path.as_str()) {
+        Ok(source) => source,
+        Err(error) => return Err((place.path.clone(), error)),
+    };
+    let surroundings = included::surroundings(files, top, place.path.as_str(), source.as_str());
+    let extension = place.extension();
+    let (contents, is_new) = match old.get(&place.id) {
+        Some(old) if old.extension == extension && old.is_from(&source) => (old.clone(), false),
+        _ => (Contents::parse_with_files(files, top, source, place, configuration), true),
+    };
+    Ok((
+        Module {
+            place: place.clone(),
+            contents,
+            surroundings: Arc::new(surroundings),
+        },
+        is_new,
+    ))
+}
+
+fn read_source<F: Files>(files: &F, path: &str) -> Result<SourceFile, LoadError> {
+    let text = String::from_utf8(files.read(path).map_err(LoadError::Io)?).map_err(
+        |_| LoadError::NotUtf8,
+    )?;
+    SourceFile::new(text).map_err(|_| LoadError::TooLarge)
+}

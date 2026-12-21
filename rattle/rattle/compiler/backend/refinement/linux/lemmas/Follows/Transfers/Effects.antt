@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Checking that a row of the model and our table agree on what a call does to descriptors.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Ask use with_reply
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Gather use
+    WereRead, as_output, as_polled, as_updated, next_operand, no_operands
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Grants use
+    IsWhole, Suits, room_at, rooms_in, shown_by
+from Rattle.linux.specs.Lemmas.Operands use Operand, filling, rooms_of, updating
+from Rattle.linux.specs.Observe use numbers, received_for, received_in, takes_list
+use RattleCallTable.Linux.External.Signature as Listed
+from RattleDenotation.Platform use SystemRequest
+from RattleLinux.SystemCalls use kinds_named
+from RattleLinuxDescriptors.Table use
+    argument, fills_two, is_among, may_remove, numbers_in, returns_one
+from RattleLists.Cases use both_true, both_true as and_right
+from X86.Base.Bits use toNat
+use X86.Std.List
+from X86User.Linux.External.Marshal use Marshalled, OutBuffer-fits, Result-allows, argNat, totalSize
+from X86User.Linux.External.Signature use FdUse, Mark, Result
+from X86User.Linux.Interface use SyscallReply
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use U64
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Verbs : Type 0
+Verbs = Bool × Bool × Bool × Bool
+
+abbrev pub verbs_of : SystemRequest → Verbs
+verbs_of it =
+    (returns_one it, is_among it [ "dup2", "dup3" ], fills_two it, is_among it [ "close" ])
+
+abbrev pub verbs_for : FdUse → Verbs
+verbs_for (FdUse.returns _ _ _) = (true, false, false, false)
+verbs_for (FdUse.replaces _ _) = (false, true, false, false)
+verbs_for (FdUse.fills _ _ _ _) = (false, false, true, false)
+verbs_for (FdUse.closes _ _) = (false, false, false, true)
+verbs_for _ = (false, false, false, false)
+
+-- The arguments that decide which number a call removes.
+abbrev pub removed_at : FdUse → List ℕ
+removed_at (FdUse.closes _ _) = [ 0 ]
+removed_at (FdUse.replaces _ _) = [ 0, 1 ]
+removed_at _ = []
+
+abbrev pub is_whole : (size : ℕ) → Option (Operand U64) → Bool
+is_whole size (some (filling _ (Listed.Extent.fixed own) true _)) = eqb own size
+is_whole _ (some (filling _ _ _ _)) = false
+is_whole _ (some (updating _ _ _ _)) = false
+is_whole _ _ = true
+
+abbrev pub has_places : List (Operand U64) → FdUse → Bool
+has_places _ (FdUse.closes first last) = eqb first 0 && eqb last 0
+has_places _ (FdUse.replaces index _) = eqb index 1
+has_places operands (FdUse.fills index count _ _) =
+    List.isEmpty (rooms_of toNat (List.eraseIdx operands index))
+    && is_whole (4 * count) (List.get? operands index)
+has_places _ FdUse.setsLimit = false
+has_places _ _ = true
+
+abbrev pub returns_replaced : FdUse → Result → Bool
+returns_replaced (FdUse.replaces index _) (Result.cutWith [] (Result.same own)) = eqb own index
+returns_replaced (FdUse.replaces _ _) _ = false
+returns_replaced _ _ = true
+
+is_replaced : (words : List U64) (index : ℕ) (mark : Mark) (result : Result)
+    → returns_replaced (FdUse.replaces index mark) result ≡ true
+    → (it : U64) → Result-allows words it result ≡ true
+    → isErrno it ≡ false
+    → toNat it ≡ argNat words index
+unfolding Result-allows
+is_replaced _ _ _ (Result.cutWith [] (Result.same _)) same _ allowed passed =
+    grind_qf only (same, allowed, passed)
+is_replaced _ _ _ _ never _ _ _ = absurd (false≢true never)
+
+abbrev pub Showing : Type 0
+Showing = (sent outputs : List (List ℕ)) → List (List ℕ)
+
+abbrev pub if_fills : FdUse → Showing → Showing
+if_fills (FdUse.fills _ _ _ _) it = it
+if_fills _ _ = λ _ outputs. outputs
+
+mod _ {memory : ℕ → ℕ} where
+  without_one : {operands : List (Operand U64)} {args : List Marshalled}
+      → WereRead memory operands args
+      → (index : ℕ) → WereRead memory (List.eraseIdx operands index) (List.eraseIdx args index)
+  without_one no_operands _ = no_operands
+  without_one (next_operand _ rest) zero = rest
+  without_one (next_operand it rest) (suc index) = next_operand it (without_one rest index)
+
+  same_rooms : {operands : List (Operand U64)} {args : List Marshalled}
+      → WereRead memory operands args
+      → List.isEmpty (rooms_in args) ≡ List.isEmpty (rooms_of toNat operands)
+  same_rooms no_operands = refl
+  same_rooms (next_operand (as_output _ _ _ _ _) _) = refl
+  same_rooms (next_operand (as_updated _ _ _ _ _ _ _ _) _) = refl
+  same_rooms (next_operand (as_polled _ _ _ _ _) _) = refl
+  same_rooms (next_operand _ rest) = same_rooms rest
+
+  was_whole : {operands : List (Operand U64)} {args : List Marshalled}
+      → WereRead memory operands args
+      → (size index : ℕ) → is_whole size (List.get? operands index) ≡ true
+      → IsWhole size (room_at args index)
+  unfolding OutBuffer-fits totalSize
+  was_whole no_operands _ zero _ = tt
+  was_whole no_operands _ (suc _) _ = tt
+  was_whole (next_operand _ rest) size (suc index) it = was_whole rest size index it
+  was_whole (next_operand (as_output _ (Listed.Extent.fixed _) true _ _) _) _ zero it =
+      λ _ _ passed fits. grind_qf only (it, passed, fits)
+  was_whole (next_operand (as_output _ _ _ _ _) _) _ zero never = absurd (false≢true never)
+  was_whole (next_operand (as_updated _ _ _ _ _ _ _ _) _) _ zero never = absurd (false≢true never)
+  was_whole (next_operand (as_polled _ _ _ _ _) _) _ zero never = absurd (false≢true never)
+  was_whole (next_operand _ _) _ zero _ = tt
+
+mod _ (asked : SystemRequest) (verbs : Verbs) (same : verbs_of asked ≡ verbs) where
+  abbrev differs : Bool
+  differs = not (eqb (argument asked 0) (argument asked 1))
+
+  shows : (reply : SyscallReply)
+      → shown_by reply asked
+        ≡ cond verbs.0 [ toNat reply.result ] (
+            cond
+              (verbs.1 && differs)
+              [ argument asked 1 ]
+              (cond verbs.2 (numbers_in (get_or (with_reply reply asked).received 0 [])) []))
+  shows reply i = cond (same i).0 [ toNat reply.result ] (
+      cond ((same i).1 && differs) [ argument asked 1 ]
+        (cond (same i).2 (numbers_in (get_or (with_reply reply asked).received 0 [])) []))
+
+  removes : (number : ℕ)
+      → verbs.3 && eqb (argument asked 0) number
+          || (verbs.1 && differs) && eqb (argument asked 1) number
+        ≡ true
+      → may_remove asked number ≡ true
+  removes number holds =
+      (λ i.
+        (same i).3 && eqb (argument asked 0) number
+        || ((same i).1 && differs) && eqb (argument asked 1) number)
+      ∙ holds
+
+only_item : {a b : ℕ} → [ a ] ≡ [ b ] → a ≡ b
+only_item same i = get_or (same i) 0 0
+
+pub does_suit :
+    {memory : ℕ → ℕ} {operands : List (Operand U64)} {args : List Marshalled}
+    (asked : SystemRequest) (words : List U64) (result : Result) (allowed : U64 → Bool)
+    (effect : FdUse)
+    → WereRead memory operands args
+    → verbs_of asked ≡ verbs_for effect
+    → has_places operands effect ≡ true
+    → map (argument asked) (removed_at effect) ≡ map (argNat words) (removed_at effect)
+    → if_fills effect (received_in (kinds_named asked.name)) ≡ (λ _ outputs. outputs)
+    → takes_list asked.name ≡ false
+    → (returns_replaced effect result ≡ true)
+      × ((it : U64) → allowed it ≡ true → isErrno it ≡ false → Result-allows words it result ≡ true)
+    → Suits asked words allowed args effect
+does_suit _ _ _ _ (FdUse.returns _ _ _) _ verbs _ _ _ _ _ = λ i. (verbs i).0
+does_suit _ _ _ _ FdUse.setsLimit _ _ never _ _ _ _ = false≢true never
+does_suit {operands} asked _ _ _ (FdUse.fills index count _ _) were_read verbs places _ as_given
+      no_list _ =
+    (λ i. (verbs i).0,
+      same_rooms (without_one were_read index)
+        ∙ (both_true _ (is_whole (4 * count) (List.get? operands index)) places).0,
+      λ reply.
+        let outputs = map numbers reply.outputs in
+        let is_same : received_for asked outputs ≡ outputs =
+          rw no_list λ i. as_given i asked.sent outputs in
+        shows asked _ verbs reply ∙ λ i. numbers_in (get_or (is_same i) 0 []),
+      was_whole were_read (4 * count) index
+        ((and_right (List.isEmpty (rooms_of toNat (List.eraseIdx operands index))) _ places).1))
+does_suit asked words result _ (FdUse.replaces index mark) _ verbs places same _ _ echoes =
+    let is_one : 1 ≡ index = grind_qf only places in
+    let is_old : argument asked 0 ≡ argNat words 0 = λ i. get_or (same i) 0 0 in
+    let is_own : argument asked 1 ≡ argNat words index =
+      (λ i. get_or (same i) 1 0) ∙ ap (argNat words) is_one in
+    let shown = λ (test : Bool) (is : differs asked _ verbs ≡ test) (reply : SyscallReply).
+      shows asked _ verbs reply ∙ λ i. cond (is i) [ is_own i ] [] in
+    (λ it fits passed.
+        is_replaced words index mark result echoes.0 it (echoes.1 it fits passed) passed,
+      λ in_place. shown false (grind_qf only (in_place, is_old, is_own)),
+      λ other. (removes asked _ verbs (argNat words index) (grind_qf only (other, is_old, is_own)),
+        shown true (grind_qf only (other, is_old, is_own))))
+does_suit asked words _ _ (FdUse.closes first _) _ verbs places same _ _ _ =
+    let is_zero : 0 ≡ first = grind_qf only places in
+    let is_own = only_item same ∙ ap (argNat words) is_zero in
+    (grind_qf only places,
+      (λ i. (verbs i).3 && eqb (argument asked 0) (argNat words first)) ∙ grind_qf only is_own)
+does_suit asked _ _ _ _ _ verbs _ _ _ _ _ = (λ i. (verbs i).0, shows asked _ verbs)

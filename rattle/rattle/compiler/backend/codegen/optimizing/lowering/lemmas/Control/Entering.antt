@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Walking a compound statement's bodies and finishing its scopes walks the statement.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.ids.types use Label
+from Rattle.machine.types use Width
+from Rattle.mid.types use Cond, Operand as Word, Otherwise, Test-Type as Test
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, Loans
+from Rattle.to_mid.specs.Internal.Code use Binds, SkipsUnless, Writes
+from Rattle.to_mid.specs.Internal.Control.Scopes use
+    Adds, BeginsArm, EndsArm, EndsOnTrue, Enters, Goes, Leaves, Next, Outcome, TakesOther
+from Rattle.to_mid.specs.Internal.Control.Switches use WalksArm
+from Rattle.to_mid.specs.Internal.Control.Walking use
+    CoversNames, IsClosed, Joins, MayLend, Nesting, WalksBody, WalksFront, WalksInside,
+    WalksStatement
+from Rattle.to_mid.specs.Internal.Shared.Lending use loans_of
+from Rattle.to_mid.specs.Internal.Statements use IsWordFor, loans_in
+from Rattle.to_mid.specs.Lemmas.Building.Structures use with_out
+from Rattle.to_mid.specs.Lemmas.Control.Structures use
+    stands_alone, walks_cond, walks_inside, walks_when
+from Rattle.to_mid.specs.Lemmas.Control.Switching use walks_arm
+from Rattle.to_mid.specs.Lemmas.Control.Walking use only_hints
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Exit as Exit, function-Lowering as Lowering,
+    shared-Shared as Shared, statement-scope-Switch as Switch
+use RattleLanguage.Syntax as Mir
+from native.List use length, take
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none as None, some as Some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub goes_so : (Strong Weak : Outcome) (pass : Lowering) (shared : Shared) (next : Next)
+    → Goes Strong pass shared next
+    → ((last : Lowering) (after : Shared) → Strong last after → Weak last after)
+    → Goes Weak pass shared next
+goes_so _ _ pass shared None goes implies = implies pass shared goes
+goes_so _ _ _ _ (Some _) goes implies = λ ended between walks last after finishes.
+    implies last after (goes ended between walks last after finishes)
+
+pub goes_alone :
+    (old new : Lowering) (before after : Shared) (statement : Mir.Statement) (rest : Mir.Body)
+    (next : Next)
+    → Goes (λ last final. WalksStatement old last before final statement) new after next
+    → Goes (λ last final. WalksFront old last before final statement rest rest) new after next
+goes_alone old new before after statement rest next goes =
+    goes_so (λ last final. WalksStatement old last before final statement)
+      (λ last final. WalksFront old last before final statement rest rest) new after next goes
+      λ last final. stands_alone old last before final statement rest
+
+without_last : {A : Type 0} (list : List A) (last : A)
+    → take (length (list ++ [ last ]) - 1) (list ++ [ last ]) ≡ list
+without_last [] _ = refl
+without_last [ first ] _ = refl
+without_last (first ∷ second ∷ rest) last =
+    let total = length ((second ∷ rest) ++ [ last ]) in
+    let shift : suc total - 1 ≡ suc (total - 1) = omega in
+    ap (λ n. take n (first ∷ (second ∷ rest) ++ [ last ])) shift
+    ∙ ap (λ it. first ∷ it) (without_last (second ∷ rest) last)
+
+pub popped : {A : Type 0} (list longer shorter : List A) (last : A) (total : ℕ)
+    → longer ≡ list ++ [ last ]
+    → shorter ≡ take (total - 1) longer
+    → total ≡ length longer
+    → shorter ≡ list
+popped list _ _ last _ pushed taken counted = taken ∙ rw (counted, pushed) (without_last list last)
+
+map_take : {A B : Type 0} (f : A → B) (count : ℕ) (list : List A)
+    → (map f (take count list) ≡ take count (map f list)) × (length list ≡ length (map f list))
+map_take _ zero [] = (refl, refl)
+map_take _ (suc _) [] = (refl, refl)
+map_take f zero (_ ∷ rest) = (refl, ap suc (map_take f zero rest).1)
+map_take f (suc count) (first ∷ rest) =
+    let (taken, counted) = map_take f count rest in (ap (λ it. f first ∷ it) taken, ap suc counted)
+
+popped_as :
+    {A B : Type 0} (f : A → B) (longer shorter : List A) (list : List B) (last : B) (total : ℕ)
+    → map f longer ≡ list ++ [ last ]
+    → shorter ≡ take (total - 1) longer
+    → total ≡ length longer
+    → map f shorter ≡ list
+popped_as f longer _ list last total pushed taken counted =
+    let (mapped, same) = map_take f (total - 1) longer in
+    popped list (map f longer) _ last total pushed (ap (map f) taken ∙ mapped) (counted ∙ same)
+
+pub enters_and_leaves :
+    (old entered ended new : Lowering) (before after : Shared) (target : Label) (there : Loans)
+    (body : Mir.Body)
+    → Enters old entered target there
+    → WalksBody entered ended before after body
+    → Leaves ended new there
+    → WalksInside old new before after target there body
+enters_and_leaves old entered ended new before after target there body (same, targets, exits) walks
+      (left, pops, joins) =
+    walks_inside old entered ended left new before after target there body (targets, exits)
+      (subst (λ first. WalksBody first ended before after body) same walks)
+      (λ nests.
+        (popped_as (λ (it : Exit). it.target) ended.exits _ _ target _
+            (ap (λ (it : Nesting). it.targets) nests ∙ targets) pops refl,
+          popped_as (λ (it : Exit). loans_of it.loans) ended.exits _ _ there _
+            (ap (λ (it : Nesting). it.exits) nests ∙ exits) pops refl))
+      joins
+
+pub begins_and_ends_arm :
+    (old entered ended new : Lowering) (before after : Shared) (label : Label) (switch : Switch)
+    (body : Mir.Body)
+    → BeginsArm old entered label
+    → WalksBody entered ended before after body
+    → EndsArm ended new switch (loans_in old)
+    → WalksArm old new before after switch.done (loans_of switch.after) body (Otherwise.Goto label)
+begins_and_ends_arm old entered ended new before after label switch body (same, binds) walks
+      (joined, joins, is_lent, (is_new, jumps)) =
+    let there = loans_of switch.after in
+    subst⁻¹ (λ last. WalksArm old last before after switch.done there body (Otherwise.Goto label))
+      is_new
+      (walks_arm old ended joined new entered.out new.out before after label switch.done there body
+        binds (subst (λ first. WalksBody first ended before after body) same walks) joins is_lent
+        jumps)
+
+mod _ (old ended last : Lowering) (tested : Builder) (before between after : Shared)
+    (otherwise : Label) (there : Loans) (condition : Mir.Operand) (flag : Word)
+    (on_true on_false : Mir.Body)
+    (closed : CoversNames old before (Mir.cond condition Mir.skip Mir.skip)
+      → IsClosed old before condition)
+    (is_word : IsWordFor condition flag)
+    (skips : Writes old.out tested
+      (SkipsUnless (Test.Int Cond.Ne Width.W8 flag (Word.Imm 0)) otherwise))
+    (walks : WalksBody (with_out old tested) ended before between on_true)
+    (may_lend : MayLend before.is_generic there)
+    (among : on_false ≡ Mir.skip → AreAmong there (loans_in old)) where
+  abbrev Walked : Type 1
+  Walked = WalksStatement old last before after (Mir.cond condition on_true on_false)
+
+  has_one_branch : (joined : Lowering)
+      → Joins ended joined there
+      → on_false ≡ Mir.skip
+      → after ≡ between
+      → Adds joined last (λ from to. Writes from to (Binds otherwise))
+      → Walked
+  has_one_branch joined joins is_empty kept (is_last, binds) =
+      rw (is_empty, kept)
+        (subst⁻¹ (λ it. WalksStatement old it before between (Mir.cond condition on_true Mir.skip))
+          is_last
+          (walks_when old ended joined tested before before between otherwise there condition flag
+            on_true closed (only_hints _ _ _ refl) is_word skips walks joins may_lend _
+            (among is_empty) binds))
+
+  has_two_branches : (joined : Lowering)
+      → Joins ended joined there
+      → TakesOther otherwise (loans_in old) there on_false joined between last after
+      → Walked
+  has_two_branches joined joins other =
+      let (rejoined, rejoins, (is_last, binds)) = other.ends in
+      subst⁻¹ (λ it. WalksStatement old it before after (Mir.cond condition on_true on_false))
+        is_last
+        (walks_cond old ended joined tested before before between otherwise there condition flag
+          on_true closed (only_hints _ _ _ refl) is_word skips walks joins may_lend other.crossed
+          other.second rejoined _ _ _ other.done on_false other.crosses.1 other.is_lent
+          (subst (λ first. WalksBody first other.second between after on_false) other.crosses.0
+            other.walks)
+          rejoins binds)
+
+  pub tests_and_ends :
+      EndsOnTrue otherwise (loans_in old) there on_false ended between last after
+      → WalksStatement old last before after (Mir.cond condition on_true on_false)
+  tests_and_ends (joined, joins, either) = elim either [
+    | inl one ↦ has_one_branch joined joins one.0 one.1 one.2
+    | inr two ↦ has_two_branches joined joins two
+  ]

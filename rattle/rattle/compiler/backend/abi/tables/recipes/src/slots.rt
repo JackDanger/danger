@@ -1,0 +1,459 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a function's code reads from its table. A backend asks for each value as it meets a use.
+
+mod lists;
+
+ghost { from Rattle.recipes.types use slots-Owner as Owner };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost {
+  from RattleTables.Requests use
+    callee_request, constant_request, field_request, in_slot, method_request, offset_request,
+    term_request, vtable_request
+};
+ghost { from RattleTables.Table use IsIn };
+ghost { from native.List use get_elem? as get_elem__ };
+ghost { from std.Option use some };
+
+use crate::Error;
+use crate::chains::Chains;
+use crate::few::Few;
+use base::ItemId;
+use limits::MAX_TERMS;
+use lists::{
+    any_may_fail, argument_offset, copy_indices, copy_terms, find, find_or_add, has_term,
+    link_terms, slot_offset,
+};
+pub(crate) use lists::{known_terms, may_fail};
+use mir::{GenericArg, Generics, List, Term, TermBuf, TermIndex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    /// For slot 0, if nothing else can have it.
+    Nothing,
+    Term(TermIndex),
+    Offset(TermIndex),
+    Field(TermIndex),
+    Callee(ItemId),
+    Method(TermIndex, u32),
+    Vtable(TermIndex),
+    Constant(TermIndex, u32),
+}
+
+/// What one slot holds.
+#[derive(Drop)]
+pub struct Ask {
+    pub(crate) wanted: Wanted,
+    pub(crate) arguments: Few<TermIndex, 8>,
+    pub(crate) path: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    Function,
+    Scope(ItemId),
+}
+
+/// A function's own table, or that of a `with_witness`.
+#[derive(Drop)]
+pub struct Wants {
+    pub(crate) owner: Owner,
+    /// Only a scope has these two.
+    pub(crate) within: Owner,
+    pub(crate) terms: TermBuf,
+    /// A scope has none.
+    pub(crate) parameter_count: u32,
+    /// Whether it has to be started even if it asks for nothing.
+    pub(crate) must_start: bool,
+    pub(crate) asks: Vec<Ask>,
+    /// It aborts as it starts if one of these has no layout.
+    pub(crate) required: Vec<TermIndex>,
+}
+
+/// Each request gives an offset from the table, or from a plain function's `Symbol::Shortcut`.
+#[derive(Drop)]
+pub struct Slots {
+    pub(crate) own: Wants,
+    pub(crate) scopes: Vec<Wants>,
+    /// What finds an entry of `own.asks`, and one of `own.required`.
+    asks: Chains,
+    required: Chains,
+    ghost links_asks: { asks ≤ length own.asks },
+    ghost links_required: { required ≤ length own.required },
+}
+
+/// The id of the recipe for a function's scope with this number. A verdict relies on these following
+/// the function's own.
+pub fn scope_id(function: ItemId, number: usize) -> ItemId {
+    ItemId::from_bits(
+        function
+            .to_bits()
+            .wrapping_add(1)
+            .wrapping_add(number as u64),
+    )
+}
+
+impl Slots {
+    ghost {
+      from Rattle.recipes.specs.Slots use
+        AddsOnly, Asks, AsksIfAny, AsksWith, Grows, HasSlot, IsFresh, IsFreshScope, IsScopeId,
+        is_plain, offset_of, request_for, required, slot_count
+    };
+
+    /// Those of a plain function that reads nothing.
+    pub fn new() -> Slots
+        ensures { IsFresh result 0 }
+    {
+        Slots {
+            own: Wants {
+                owner: Owner::Function,
+                within: Owner::Function,
+                terms: TermBuf::new(),
+                parameter_count: 0,
+                must_start: false,
+                asks: Vec::new(),
+                required: Vec::new(),
+            },
+            scopes: Vec::new(),
+            asks: Chains::new(),
+            required: Chains::new(),
+        }
+    }
+
+    pub fn start(&mut self, generics: &Generics<'_>) -> Result<(), Error>
+        ensures { OnOk result (IsFresh self.new generics.now.parameter_count) }
+    {
+        let count = generics.parameter_count;
+        if count > MAX_TERMS {
+            return Err(Error::TooManyTerms);
+        }
+
+        // The compiler has already worked out a plain function's terms.
+        self.own.must_start = count > 0 && any_may_fail(generics.terms.clone());
+        self.own.owner = Owner::Function;
+        self.own.parameter_count = count;
+        self.asks.clear();
+        self.required.clear();
+        self.own.asks.clear();
+        self.own.required.clear();
+        self.scopes.clear();
+        Ok(())
+    }
+
+    /// The scope's terms are `outer`'s, then the opened witness, and then these.
+    pub fn start_scope(
+        &mut self,
+        outer: &Slots,
+        id: ItemId,
+        terms: List<'_, Term<'_>>,
+    ) -> Result<(), Error>
+        ensures { OnOk result (IsFreshScope self.new outer.now id terms) }
+    {
+        if terms.len() > MAX_TERMS as usize {
+            return Err(Error::TooManyTerms);
+        }
+
+        self.own.terms = copy_terms(terms);
+        self.own.must_start = true;
+        self.own.owner = Owner::Scope(id);
+        self.own.within = outer.own.owner;
+        self.own.parameter_count = 0;
+        self.asks.clear();
+        self.required.clear();
+        self.own.asks.clear();
+        self.own.required.clear();
+        self.scopes.clear();
+        Ok(())
+    }
+
+    /// These have to be the function's own slots, even for a scope within another.
+    pub fn add_scope(&mut self, scope: Slots)
+        ensures same { self.new.own ≡ self.old.own }
+        ensures adds { self.new.scopes ≡ self.old.scopes ++ [ scope.own ] }
+    {
+        let Slots { own, .. } = scope;
+        self.scopes.push(own);
+    }
+
+    pub fn is_scope(&self) -> bool
+        ensures { result ≡ false → self.now.own.owner ≡ Owner.Function }
+    {
+        match self.own.owner {
+            Owner::Function => false,
+            Owner::Scope(_) => true,
+        }
+    }
+
+    pub fn scope_count(&self) -> usize
+        ensures { result ≡ length self.now.scopes }
+    {
+        self.scopes.len()
+    }
+
+    /// The id of the recipe for the scope with this position.
+    pub fn scope_id(&self, index: usize) -> Result<ItemId, Error>
+        requires { index < length self.now.scopes }
+        ensures { IfOk result (IsScopeId self.now index) }
+    {
+        match self.scope(index).owner {
+            Owner::Function => Err(Error::Inconsistent),
+            Owner::Scope(id) => Ok(id),
+        }
+    }
+
+    pub(crate) fn scope(&self, index: usize) -> &Wants
+        requires { index < length self.now.scopes }
+        ensures { get_elem__ self.now.scopes index ≡ some result.now }
+    {
+        &self.scopes.as_slice()[index]
+    }
+
+    pub fn required(&self) -> &[TermIndex]
+        ensures { result.now ≡ required self.now }
+    {
+        &self.own.required
+    }
+
+    pub fn is_plain(&self) -> bool
+        ensures { result ≡ is_plain self.now }
+    {
+        self.own.is_plain()
+    }
+
+    /// Like `term`, but it adds no slot.
+    pub fn find_term(&self, term: TermIndex) -> Option<i32>
+        ensures { IfSome result (Asks self.now (term_request term)) }
+    {
+        if term < self.own.parameter_count && term < MAX_TERMS {
+            return Some(argument_offset(term));
+        }
+
+        let ask = Ask {
+            wanted: Wanted::Term(term),
+            arguments: Few::new(0),
+            path: Vec::new(),
+        };
+        let index = find(self.own.asks.as_slice(), &self.asks, &ask)?;
+
+        if index >= MAX_TERMS as usize {
+            return None;
+        }
+        Some(slot_offset(self.own.is_plain(), index))
+    }
+
+    pub fn term(&mut self, term: TermIndex) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures asks { IfOk result (Asks self.new (term_request term)) }
+    {
+        if term < self.own.parameter_count && term < MAX_TERMS {
+            return Ok(argument_offset(term));
+        }
+        self.ask(Wanted::Term(term), Few::new(0), Vec::new())
+    }
+
+    /// The type is laid out, or the function aborts as it starts.
+    pub fn local(&mut self, term: TermIndex) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { AddsOnly term (required self.old) (required self.new) }
+        ensures asks { IfOk result (Asks self.new (term_request term)) }
+        ensures is_required { IsIn term (required self.new) }
+    {
+        self.note_required(term);
+        self.term(term)
+    }
+
+    /// The same, with no slot.
+    pub fn require(&mut self, term: TermIndex) -> Result<(), Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { AddsOnly term (required self.old) (required self.new) }
+        ensures is_required { IsIn term (required self.new) }
+    {
+        self.note_required(term);
+        Ok(())
+    }
+
+    fn note_required(&mut self, term: TermIndex)
+        ensures grows { Grows self.old self.new }
+        ensures only { AddsOnly term (required self.old) (required self.new) }
+        ensures is_required { IsIn term (required self.new) }
+    {
+        if !self.is_required(term) {
+            self.own.required.push(term);
+            link_terms(&self.own.required, &mut self.required);
+        }
+    }
+
+    pub fn is_required(&self, term: TermIndex) -> bool
+        ensures { result ≡ true → IsIn term (required self.now) }
+    {
+        has_term(self.required(), &self.required, term)
+    }
+
+    /// The type if it has a layout, and otherwise a table whose info is zero.
+    pub fn layout(&mut self, term: TermIndex) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures asks { IfOk result (Asks self.new (field_request term [])) }
+    {
+        self.ask(Wanted::Field(term), Few::new(0), Vec::new())
+    }
+
+    /// Each field in the path is a variant and a number.
+    pub fn offset(&mut self, term: TermIndex, path: &[(u32, u32)]) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures asks { IfOk result (Asks self.new (offset_request term path.now)) }
+    {
+        self.ask(Wanted::Offset(term), Few::new(0), path.to_vec())
+    }
+
+    pub fn field_type(&mut self, term: TermIndex, path: &[(u32, u32)]) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures asks { IfOk result (Asks self.new (field_request term path.now)) }
+    {
+        self.ask(Wanted::Field(term), Few::new(0), path.to_vec())
+    }
+
+    pub fn callee(&mut self, id: ItemId, arguments: List<'_, GenericArg>) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures asks { IfOk result (AsksWith self.new arguments (callee_request id)) }
+    {
+        let terms = known_terms(arguments)?;
+        self.ask(Wanted::Callee(id), terms, Vec::new())
+    }
+
+    pub fn method(
+        &mut self,
+        witness: TermIndex,
+        index: u32,
+        more: List<'_, GenericArg>,
+    ) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures asks { IfOk result (AsksWith self.new more (method_request witness index)) }
+    {
+        let terms = known_terms(more)?;
+        self.ask(Wanted::Method(witness, index), terms, Vec::new())
+    }
+
+    pub fn vtable(&mut self, witness: TermIndex) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures asks { IfOk result (Asks self.new (vtable_request witness)) }
+    {
+        self.ask(Wanted::Vtable(witness), Few::new(0), Vec::new())
+    }
+
+    /// Like `callee`, for a function whose generic arguments are these terms.
+    pub fn instance(&mut self, id: ItemId, terms: List<'_, TermIndex>) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+    {
+        self.ask(Wanted::Callee(id), copy_indices(terms), Vec::new())
+    }
+
+    /// The number of the slot that `vtable` added.
+    pub fn find_vtable(&self, witness: TermIndex) -> Option<usize>
+        ensures { IfSome result (HasSlot self.now (some (vtable_request witness))) }
+    {
+        self.find_slot(Wanted::Vtable(witness), Few::new(0))
+    }
+
+    /// The number of the slot that `instance` added.
+    pub fn find_instance(&self, id: ItemId, terms: List<'_, TermIndex>) -> Option<usize>
+        ensures { IfSome result (HasSlot self.now (some (callee_request id terms))) }
+    {
+        self.find_slot(Wanted::Callee(id), copy_indices(terms))
+    }
+
+    fn find_slot(&self, wanted: Wanted, arguments: Few<TermIndex, 8>) -> Option<usize>
+        ensures { IfSome result (HasSlot self.now (request_for wanted arguments.items [])) }
+    {
+        let ask = Ask {
+            wanted,
+            arguments,
+            path: Vec::new(),
+        };
+        find(self.own.asks.as_slice(), &self.asks, &ask)
+    }
+
+    /// The slot has the value's address.
+    pub fn constant(&mut self, witness: TermIndex, index: u32) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures asks { IfOk result (Asks self.new (constant_request witness index)) }
+    {
+        self.ask(Wanted::Constant(witness, index), Few::new(0), Vec::new())
+    }
+
+    /// Makes `has_steps` true. The first request can still have slot 0.
+    pub fn reserve_ready(&mut self)
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures has_slot { 0 < slot_count self.new }
+    {
+        self.own.must_start = true;
+    }
+
+    /// If so, the function has to call `Routine::Start` while the slot at `ready` is zero.
+    pub fn has_steps(&self) -> bool
+        ensures { result ≡ ltb 0 (slot_count self.now) }
+    {
+        self.own.has_steps()
+    }
+
+    pub fn ready(&self) -> i32
+        ensures { result ≡ offset_of (is_plain self.now) (in_slot 0) }
+    {
+        slot_offset(self.own.is_plain(), 0)
+    }
+
+    fn ask(
+        &mut self,
+        wanted: Wanted,
+        arguments: Few<TermIndex, 8>,
+        path: Vec<(u32, u32)>,
+    ) -> Result<i32, Error>
+        ensures grows { Grows self.old self.new }
+        ensures only { required self.new ≡ required self.old }
+        ensures asks {
+            IfOk result (AsksIfAny self.new (request_for wanted arguments.items path))
+        }
+    {
+        let ask = Ask {
+            wanted,
+            arguments,
+            path,
+        };
+        let index = find_or_add(&mut self.own.asks, &mut self.asks, ask);
+
+        if index >= MAX_TERMS as usize {
+            return Err(Error::TooManySites);
+        }
+        Ok(slot_offset(self.own.is_plain(), index))
+    }
+}
+
+impl Wants {
+    ghost { from Rattle.recipes.specs.Slots use counts_up, slot_count_of };
+
+    pub(crate) fn has_steps(&self) -> bool
+        ensures { result ≡ ltb 0 (slot_count_of self.now) }
+    {
+        self.must_start || self.asks.len() > 0 || self.required.len() > 0
+    }
+
+    pub(crate) fn is_plain(&self) -> bool
+        ensures { result ≡ counts_up self.now }
+    {
+        match self.owner {
+            Owner::Function => self.parameter_count == 0,
+            Owner::Scope(_) => false,
+        }
+    }
+}

@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas that a definition of this library is built from. They aren't trusted.
+
+use Prim.Native.Char as Chars
+from Prim.Native.Nat use ℕ
+use Prim.Native.Nat as Nat
+use Prim.Native.String as Text
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Codec use Codec
+from RattleDescriptions.Io.Sessions use Log, Step, a_step, no_calls, then_call
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleOwnership.Model use Model, left_of, nil, number, number_of, pair, right_of
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+number_codec : Codec ℕ
+number_codec = record { to_model = number; from_model = number_of; round_trip = λ _. refl }
+
+pair_codec : {A C : Type 0} → Codec A → Codec C → Codec (A × C)
+pair_codec a c = record {
+  to_model = λ it. pair (a.to_model it.0) (c.to_model it.1);
+  from_model = λ m. (a.from_model (left_of m), c.from_model (right_of m));
+  round_trip = λ it i. (a.round_trip it.0 i, c.round_trip it.1 i);
+}
+
+sum_codec : {A C : Type 0} → Codec A → Codec C → Codec (A ⊎ C)
+sum_codec {A} {C} a c = record {
+  to_model = elim [
+    | inl it ↦ pair (number 0) (a.to_model it)
+    | inr it ↦ pair (number 1) (c.to_model it)
+  ];
+  from_model = λ m.
+      cond {A = A ⊎ C} (eqb (number_of (left_of m)) 0) (inl (a.from_model (right_of m)))
+        (inr (c.from_model (right_of m)));
+  round_trip = elim [
+    | inl it ↦ λ i. inl (a.round_trip it i)
+    | inr it ↦ λ i. inr (c.round_trip it i)
+  ];
+}
+
+pub list_codec : {A : Type 0} → Codec A → Codec (List A)
+list_codec {A} a = record {
+  to_model = all_to_model;
+  from_model = all_from_model;
+  round_trip = all_return;
+}
+  where
+    all_to_model : List A → Model
+    all_to_model [] = nil
+    all_to_model (it ∷ rest) = pair (a.to_model it) (all_to_model rest)
+
+    all_from_model : Model → List A
+    all_from_model (number _) = []
+    all_from_model (pair it rest) = a.from_model it ∷ all_from_model rest
+
+    all_return : (all : List A) → all_from_model (all_to_model all) ≡ all
+    all_return [] = refl
+    all_return (it ∷ rest) = λ i. a.round_trip it i ∷ all_return rest i
+
+codec_through :
+    {A C : Type 0} → Codec C → (to : A → C) (back : C → A) → ((a : A) → back (to a) ≡ a) → Codec A
+codec_through c to back e = record {
+  to_model = λ a. c.to_model (to a);
+  from_model = λ m. back (c.from_model m);
+  round_trip = λ a. ap back (c.round_trip (to a)) ∙ e a;
+}
+
+integer_codec : Codec ℤ
+integer_codec =
+    codec_through {A = ℤ} (sum_codec number_codec number_codec)
+      (elim [ pos n ↦ inl n | negsuc n ↦ inr n ]) (elim [ inl n ↦ pos n | inr n ↦ negsuc n ])
+      (elim [ pos _ ↦ refl | negsuc _ ↦ refl ])
+
+-- It has exactly one proof, or none.
+abbrev IsSettled : Type 0 → Type 0
+IsSettled P = ((only : P) × ((other : P) → only ≡ other)) ⊎ (P → ⊥)
+
+-- `IsScalar`, in terms of its three comparisons.
+abbrev BothLess : (a b : Nat.Ordering) → Type 0
+BothLess Nat.lt Nat.lt = Unit {0}
+BothLess _ _ = ⊥
+
+abbrev ScalarBy : (a b c : Nat.Ordering) → Type 0
+ScalarBy Nat.lt _ _ = Unit {0}
+ScalarBy _ b c = BothLess b c
+
+scalar_is_settled : (a b c : Nat.Ordering) → IsSettled (ScalarBy a b c)
+scalar_is_settled Nat.lt _ _ = inl (tt, λ _. refl)
+scalar_is_settled Nat.eq Nat.lt Nat.lt = inl (tt, λ _. refl)
+scalar_is_settled Nat.gt Nat.lt Nat.lt = inl (tt, λ _. refl)
+scalar_is_settled _ _ _ = inr λ h. h
+
+decided : (n : ℕ) → IsSettled (Chars.IsScalar n)
+decided n = scalar_is_settled (Nat.compare n 0xD800) (Nat.compare 0xDFFF n) (Nat.compare n 0x110000)
+
+char_codec : Codec Chars.Char
+char_codec =
+    codec_through {A = Chars.Char} number_codec (elim [ Chars.char n _ ↦ n ])
+      (λ n. char_if n (decided n))
+      (elim [ Chars.char n is_scalar ↦ is_that n is_scalar (decided n) ])
+  where
+    char_if : (n : ℕ) → IsSettled (Chars.IsScalar n) → Chars.Char
+    char_if n (inl it) = Chars.char n it.0
+    char_if _ (inr _) = Chars.char 0 tt
+
+    is_that : (n : ℕ) (is_scalar : Chars.IsScalar n) (it : IsSettled (Chars.IsScalar n))
+        → char_if n it ≡ Chars.char n is_scalar
+    is_that n is_scalar (inl it) = λ i. Chars.char n (it.1 is_scalar i)
+    is_that _ is_scalar (inr never) = absurd (never is_scalar)
+
+text_codec : Codec Text.String
+text_codec = codec_through (list_codec char_codec) characters from_characters same_text
+  where
+    characters : Text.String → List Chars.Char
+    characters (Text.◌∷◌ it rest) = it ∷ characters rest
+    characters _ = []
+
+    from_characters : List Chars.Char → Text.String
+    from_characters [] = ""
+    from_characters (it ∷ rest) = Text.◌∷◌ it (from_characters rest)
+
+    same_text : (text : Text.String) → from_characters (characters text) ≡ text
+    same_text (Text.◌∷◌ it rest) = λ i. Text.◌∷◌ it (same_text rest i)
+    same_text _ = refl
+
+pub exchange_codec : Codec Exchange
+exchange_codec =
+    let numbers = list_codec number_codec in
+    codec_through {A = Exchange}
+      (pair_codec (pair_codec text_codec numbers)
+        (pair_codec (pair_codec (list_codec numbers) (list_codec numbers)) integer_codec))
+      (λ it. ((it.request.name, it.request.arguments), ((it.request.sent, it.received), it.result)))
+      (λ it. record {
+        request = record { name = it.0.0; arguments = it.0.1; sent = it.1.0.0 };
+        received = it.1.0.1;
+        result = it.1.1;
+      })
+      λ _. refl
+
+pub log_codec : Codec Log
+log_codec =
+    codec_through (list_codec (pair_codec number_codec exchange_codec)) entries from_entries
+      same_log
+  where
+    entries : Log → List (ℕ × Exchange)
+    entries no_calls = []
+    entries (then_call earlier session call) = (session, call) ∷ entries earlier
+
+    from_entries : List (ℕ × Exchange) → Log
+    from_entries [] = no_calls
+    from_entries (last ∷ earlier) = then_call (from_entries earlier) last.0 last.1
+
+    same_log : (log : Log) → from_entries (entries log) ≡ log
+    same_log no_calls = refl
+    same_log (then_call earlier session call) = λ i. then_call (same_log earlier i) session call
+
+pub step_codec : Codec Step
+step_codec =
+    codec_through {A = Step} (pair_codec log_codec (pair_codec number_codec exchange_codec))
+      (λ it. (it.before, (it.session, it.call))) (λ it. a_step it.0 (it.1).0 (it.1).1) λ _. refl
+
+pub strings_codec : Codec (List (List ℕ))
+strings_codec = list_codec (list_codec number_codec)

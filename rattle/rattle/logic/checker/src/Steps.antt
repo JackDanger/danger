@@ -1,0 +1,479 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A derivation, as data: the rules that prove a body, in the order of its statements.
+--
+-- It speaks of places and lifetimes. `Lowering` gives its MIR, and `Goals` what it leaves to prove.
+mod Steps {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleChecker.Operators {𝓁} use Operator
+from RattleChecker.Rules.Keyed use Keyed, keyed
+from RattleChecker.Tables {𝓁} use Kind, Length, Region, Tables
+use RattleLanguage.Syntax as Mir
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Stored.World {𝓁} use loans
+from RattleTyping.Loans {𝓁} use Key, Loans
+from RattleTyping.Rules.Marks {𝓁} use guarded
+from RattleTyping.Scalars {𝓁} use Wide
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A variable's number is that of its local.
+abbrev pub Variable : Type 0
+Variable = ℕ
+
+-- ---- What a function has at one point
+
+-- A drop flag that differs between paths that have joined, and what is known if it is set.
+pub record Tie : Type 0 where
+  pub flag : ℕ
+  -- These flags are clear.
+  pub excluded : List ℕ
+  -- Only what this has as moved or broken is so. Its other marks mean nothing.
+  pub damage : Loans
+
+-- A variable has several cases only after a rule has needed its ties apart, until the next join.
+pub record Case : Type 0 where
+  pub flags : List (ℕ × Bool)
+  pub ties : List Tie
+  pub loans : Loans
+
+pub record Binding : Type 0 where
+  pub kind : Kind
+  pub is_in_memory : Bool
+  pub cases : List Case
+
+pub data Housing : Type 0 where
+  in_slot : (slot : ℕ) → Housing
+  passed_in : Housing  -- its memory is the caller's
+
+-- A variable in memory that isn't on the stack.
+pub record Resident : Type 0 where
+  pub variable : Variable
+  pub type : ℕ
+  pub housing : Housing
+
+abbrev pub resident : Variable → (type : ℕ) → Housing → Resident
+resident x type housing = record { variable = x; type = type; housing = housing }
+
+pub record State : Type 0 where
+  -- The lifetimes that the function has begun and not ended.
+  pub alive : List Key
+  pub variables : Keyed Binding
+  -- The keys of each guard in the variables' loans. Every case of a variable has the same guards.
+  pub guards : List (List Key)
+  pub residents : List Resident
+  -- The last one on the way here, for a refusal.
+  pub step_number : ℕ
+
+abbrev pub a_tie : (flag : ℕ) (excluded : List ℕ) (damage : Loans) → Tie
+a_tie flag excluded damage = record { flag = flag; excluded = excluded; damage = damage }
+
+abbrev pub tied_case : List (ℕ × Bool) → List Tie → Loans → Case
+tied_case flags ties loans = record { flags = flags; ties = ties; loans = loans }
+
+abbrev pub a_case : List (ℕ × Bool) → Loans → Case
+a_case flags = tied_case flags []
+
+abbrev pub binding : Kind → (is_in_memory : Bool) → List Case → Binding
+binding it is_in_memory cases = record { kind = it; is_in_memory = is_in_memory; cases = cases }
+
+abbrev pub state : List Key → List (Variable × Binding) → State
+state alive variables = record {
+  alive = alive;
+  variables = keyed variables;
+  guards = [];
+  residents = [];
+  step_number = 0;
+}
+
+abbrev pub guarded_with : List Key → Loans → Loans
+guarded_with keys = guarded (some keys)
+
+-- In a function that takes its receiver in place, which is variable 0.
+abbrev pub receiver_state : (type : ℕ) → State → State
+receiver_state type s = record s { residents = [ resident 0 type passed_in ] }
+
+abbrev pub guarded_state : List (List Key) → State → State
+guarded_state guards s = record s { guards = guards }
+
+-- ---- Places
+
+pub data Field : Type 0 where
+  of_struct : (index : ℕ) → Field
+  of_variant : (variant index : ℕ) → Field
+
+abbrev pub variant_of_field : Field → ℕ
+variant_of_field (of_struct _) = 0
+variant_of_field (of_variant k _) = k
+
+abbrev pub index_of_field : Field → ℕ
+index_of_field (of_struct i) = i
+index_of_field (of_variant _ i) = i
+
+-- The locals that get a `&mut [T]`'s length and start. An array has none.
+abbrev pub WordLocals : Type 0
+WordLocals = Option (ℕ × ℕ)
+
+pub data Projection : Type 0 where
+  in_field : Field → Projection  -- of a value in memory
+  extracted : Field → (to : ℕ) → Projection  -- of a value in a local
+  loaded : (to : ℕ) → Projection  -- a `&mut` in memory, before going behind it
+  behind_mut : (referent_type : ℕ) → Projection
+  -- All elements have the same loans. If there is a local, it gets this one's address.
+  indexed : WordLocals → (index : Variable) (element_type : ℕ) (to : Option ℕ) → Projection
+
+-- Toward the same part of every element.
+pub data Inward : Type 0 where
+  each_one : Inward
+  its_field : (index : ℕ) → Inward  -- of a struct
+
+pub record Where : Type 0 where
+  pub variable : Variable
+  -- Its type, if it is in memory.
+  pub stored : Option ℕ
+  pub path : List Projection
+
+abbrev pub in_local : Variable → List Projection → Where
+in_local x path = record { variable = x; stored = none; path = path }
+
+abbrev pub on_stack : Variable → (type : ℕ) → List Projection → Where
+on_stack x type path = record { variable = x; stored = some type; path = path }
+
+-- A place that can only be read.
+pub data Seen : Type 0 where
+  -- The variable is a `&`, and the path has only fields.
+  behind_shared : Variable → (referent_type : ℕ) → List Field → Seen
+  -- Other loans may be out on it. The key is one that was begun for just this step.
+  under_loan : Key → Where → Seen
+
+-- A place that is whole, with its type and one of that type's laws for releasing `&mut`s.
+pub record WholePart : Type 0 where
+  pub path : List Projection
+  pub type : ℕ
+  pub law : ℕ
+
+abbrev pub whole_part : List Projection → (type law : ℕ) → WholePart
+whole_part path type law = record { path = path; type = type; law = law }
+
+pub record Release : Type 0 where
+  pub variable : Variable
+  pub parts : List WholePart
+  -- The retired key that takes the ending one's place in its type.
+  pub alias : Key
+
+abbrev pub release_of : Variable → List WholePart → (alias : Key) → Release
+release_of x parts alias = record { variable = x; parts = parts; alias = alias }
+
+-- Elements that can only be read.
+pub data Elements : Type 0 where
+  of_seen_array : (reference : Variable) (referent_type : ℕ) → List Field → Elements
+  -- A `&[T]` in a local, which is copied at this kind. The cursor gets its start.
+  of_slice : Variable → Kind → (count cursor : ℕ) → Elements
+  -- A `&[T]` in memory, or a `&mut [T]` behind a `&`.
+  of_seen_slice : (is_mut : Bool) → Seen → (element_type count cursor : ℕ) → Elements
+
+-- A slice whose length is read.
+pub data Measured : Type 0 where
+  -- A `&[T]` in a local, at this kind.
+  copied_slice : Variable → Kind → Measured
+  -- A `&[T]` in memory, or a `&mut [T]` behind a `&`. Its elements last for the region.
+  seen_slice : (is_mut : Bool) → Region → Seen → Measured
+  -- Any other `&mut [T]`. Parts of its elements may be lent.
+  lent_slice : Where → Measured
+
+pub data Argument : Type 0 where
+  copy_of move_of : Variable → Argument
+  literal : Mir.Ty → (bits : ℕ) → Argument
+
+-- The call of a drop. Its first local gets the place's address, and its second the unit.
+pub record DropCall : Type 0 where
+  pub address : ℕ
+  pub result : ℕ
+  pub callee : ℕ
+  pub regions : List Region
+
+abbrev pub drop_call : (address result callee : ℕ) → List Region → DropCall
+drop_call address result callee regions = record {
+  address = address;
+  result = result;
+  callee = callee;
+  regions = regions;
+}
+
+-- ---- Steps
+
+pub data PinStep : Type 0 where
+  -- A ghost step, after which a variable in memory can only be lent by `&pin mut`, or dropped.
+  pin_variable : Variable → (pinned_type : ℕ) → PinStep
+  -- The reverse, for a type that is `Unpin`.
+  unpin_variable : Variable → (type : ℕ) → PinStep
+  borrow_pinned : Variable → Kind → Key → (pinned : Variable) → PinStep
+  -- `&pin mut *place`, where the place has a `&pin mut` and is lent whole. The cursor gets that pointer.
+  reborrow_pinned : Variable → Kind → Key → Where → (cursor : ℕ) → PinStep
+  -- The same, as a move of `old`.
+  pass_on_pinned : Variable → Kind → (old : Variable) → PinStep
+  -- These leave it empty and unpinned. The second passes the variable's own local.
+  drop_pinned : Variable → (type : ℕ) → DropCall → PinStep
+  finish_pinned : DropCall → PinStep
+  -- A ghost step between `&mut` and `&pin mut` of an `Unpin` type, in either direction.
+  convert_pin : Variable → Kind → PinStep
+  -- `&pin mut` and `&` of a pinned struct, or of its `pin` field.
+  borrow_pinned_place share_pinned_place : Variable → Kind → Key → Where → PinStep
+  -- As `release_part`, for a `&pin mut` to such a struct.
+  release_pinning : Variable → PinStep
+  drop_pin_field : Where → DropCall → PinStep
+  -- The same call, whose result is a variable of this kind. It has to be `()`.
+  finish_pin_field : Where → DropCall → Kind → PinStep
+  -- A ghost step, once each `pin` field has been dropped. It leaves the variable empty and unpinned.
+  unpin_emptied : Variable → (type : ℕ) (enums_variant : Option ℕ) → PinStep
+  -- As `recall_shape`, `read_tag` and `replace_place`. The old value is dropped where it lies.
+  recall_pinned_shape : Where → PinStep
+  read_pinned_tag : Variable → Kind → Where → (counts : List ℕ) → PinStep
+  replace_pinned : Where → Kind → Argument → DropCall → PinStep
+
+pub data Step : Type 0 where
+  with_pin : PinStep → Step
+  -- These set a variable, to a value of that kind.
+  read take : Variable → Kind → Where → Step
+  -- The key is the loan's, and is 0 if it reaches the caller.
+  borrow : Variable → Kind → Key → Where → Step
+  assign : Variable → Kind → Argument → Step
+  call : Variable → Kind → (callee : ℕ) → List Region → List Argument → Step
+  operate : Variable → Kind → Operator → List Argument → Step
+  -- Its result is a struct of two fields.
+  operate_wide : Variable → Kind → Wide → Mir.Ty → List Argument → Step
+  -- A branch to a step that never ends normally, such as a call that panics. So it has no join.
+  fail_if : (condition : Argument) (failure : Step) → Step
+  construct : Variable → Kind → (variant : ℕ) → List Argument → Step
+  -- The same, for a type with an invariant, which is a goal.
+  construct_valid : Variable → Kind → (variant : ℕ) → List Argument → Step
+  -- An enum's variant, as a `u32`. The list has each variant's number of fields.
+  read_tag : Variable → Kind → Where → (counts : List ℕ) → Step
+  -- The kind is the place's.
+  write : Where → Kind → Argument → Step
+  -- The same over a `&mut`, which first gives its last value.
+  release_and_write : Where → Kind → Argument → Step
+  -- `&mut *old`, as a move of `old`.
+  pass_on : Variable → Kind → (old : Variable) → Step
+  set_flag : (owner : Variable) (flag : ℕ) → Bool → Step
+  -- A step under a flag that is known to have this value.
+  under_flag : (owner : Variable) (flag : ℕ) → Bool → Step → Step
+  -- The place is full.
+  drop_place : Where → DropCall → Step
+  replace_place : Where → Kind → Argument → DropCall → Step
+  -- A call that takes a ghost variable and gives it back, such as the thread's account.
+  call_with :
+      (ghost : Variable) → Variable → Kind → (callee : ℕ) → List Region → List Argument → Step
+  -- As `drop_place` and `replace_place`, where the drop takes a ghost variable and gives it back.
+  drop_with : (ghost : Variable) → Where → DropCall → Step
+  replace_with : (ghost : Variable) → Where → Kind → Argument → DropCall → Step
+  -- The callee takes its receiver out of the place, whose address goes in a scratch local.
+  call_in_place :
+      Where → (address : ℕ) → Variable → Kind → (callee : ℕ) → List Region → List Argument → Step
+  -- From here the loan is the caller's, so its key never ends. These variables' types lose the key.
+  leave_to_caller : Key → (lengthened : List Variable) → Step
+  by_hand : (number : ℕ) → List Region → Step
+  -- Ghost steps, which have no code.
+  -- A beginning empties each variable in memory whose type has the key from before.
+  begin_lifetime end_lifetime : Key → Step
+  -- In a variable's type, a retired key takes the place of one that is about to end. The
+  -- variable can then be dropped at any later time, but nothing goes behind that lifetime's `&mut`s.
+  retire : Variable → (old new : Key) → Step
+  -- A `&mut` in a local gives its last value.
+  release : Variable → Step
+  discard : Variable → Step
+  -- A reborrow of a `&[T]` in memory.
+  read_slice : Variable → Kind → Seen → (count cursor : ℕ) → Step
+  -- The same of a `&mut [T]` that is behind a `&`.
+  follow_slice :
+      Variable
+      → Kind
+      → (reference : Variable) (referent_type : ℕ) → List Field
+      → (count cursor : ℕ) → Step
+  release_slice : Where → Step
+  -- A reference to one element. The count is an array's length.
+  reach_element : Variable → Kind → (index : Variable) (count : Length) → Elements → Step
+  read_length : Variable → Kind → Measured → Step
+  -- An array of these elements.
+  list_values : Variable → Kind → List Argument → Step
+  -- A const argument, by its term in the MIR.
+  read_constant : Variable → Kind → (term : ℕ) → Step
+  repeat_value : Variable → Kind → Argument → (count : Length) → Step
+  -- A reference to an array, of the second kind, becomes a slice. The local gets the length.
+  to_slice : Variable → Kind → (is_mut : Bool) (reference : Variable) → Kind → (count : ℕ) → Step
+  -- A reborrow of a slice in a local, which copies a shared one and moves any other.
+  copy_slice : Variable → Kind → (is_mut : Bool) (slice : Variable) (count cursor : ℕ) → Step
+  -- A reborrow, unique or shared, of the `&mut [T]` at a place, which has it back when the key ends.
+  lend_slice : Variable → Kind → (is_mut : Bool) → Key → Where → (count cursor : ℕ) → Step
+  -- A reference to a `dyn` has the same steps as a slice, with a table in place of the count.
+  copy_dyn : Variable → Kind → (is_mut : Bool) (object : Variable) (table cursor : ℕ) → Step
+  lend_dyn : Variable → Kind → (is_mut : Bool) → Key → Where → (table cursor : ℕ) → Step
+  read_dyn : Variable → Kind → Seen → (table cursor : ℕ) → Step
+  follow_dyn :
+      Variable
+      → Kind
+      → (reference : Variable) (referent_type : ℕ) → List Field
+      → (table cursor : ℕ) → Step
+  release_dyn : Where → Step
+  -- Every `&mut` in a value that is never dropped gives its last value, by one of the type's laws.
+  give_up_all : (type law : ℕ) → Where → Step
+  -- The same for variables that outlast the lifetime, and can still be dropped.
+  end_releasing : Key → List Release → Step
+  shorten : Variable → List Region → Step
+  -- Ghost steps. Their paths have no code, and one that ends at a `&mut` in memory ends with `loaded`.
+  break_invariant : Where → Step
+  recall_invariant restore_invariant : (type : ℕ) → Where → Step
+  -- Its goal may assume the invariants of these fields, each with its type. The place is then lent for good.
+  seal_invariant : (type : ℕ) → Where → (fields : List (ℕ × ℕ)) → Step
+  -- Each `&mut` above a broken invariant needs a guard, with the keys of its lifetime and those above it.
+  guard_reference unguard_reference : List Key → Where → Step
+  guard_slice unguard_slice : List Key → Where → Step
+  -- An invariant that may be broken in one element may be in any, so these are about all of them.
+  recall_in_each restore_in_each : (type : ℕ) (is_slice : Bool) → Where → List Inward → Step
+  -- It asks once that an index is in bounds, as paths then need. A slice has no count.
+  show_index : (index : Variable) (count : Option Length) → Where → Step
+  release_part : Where → Step
+  -- Each of these sets a variable. A `&` that is only on the way to a place may use an address's local.
+  share : Variable → Kind → Key → Where → Step
+  read_seen : Variable → Kind → Seen → Step
+  seen_tag : Variable → Kind → Seen → (counts : List ℕ) → Step
+  -- The second loads a `&mut`, and gives a `&` to what is behind it.
+  reborrow follow_mut :
+      Variable → Kind → (reference : Variable) (referent_type : ℕ) → List Field → Step
+  -- A ghost step, which gives the invariant of the place's type.
+  recall_behind : (type : ℕ) (reference : Variable) (referent_type : ℕ) → List Field → Step
+  -- Two more, which give that a struct's model is a pair.
+  recall_shape : (type : ℕ) → Where → Step
+  shape_behind : (type : ℕ) (reference : Variable) (referent_type : ℕ) → List Field → Step
+  -- What a value's type says of it. It is a whole variable, or in memory.
+  recall_facts : (type : ℕ) → Where → Step
+
+-- Goals are cut at each label, where the builder says what is known.
+abbrev pub Label : Type 0
+Label = ℕ
+
+pub record Jump : Type 0 where
+  pub label : Label
+  -- How many loops it leaves. A jump to a loop's head doesn't leave that loop.
+  pub loops : ℕ
+  pub is_to_head : Bool
+
+abbrev pub to_join : Label → (loops : ℕ) → Jump
+to_join label loops = record { label = label; loops = loops; is_to_head = false }
+
+abbrev pub to_head : Label → (loops : ℕ) → Jump
+to_head label loops = record { label = label; loops = loops; is_to_head = true }
+
+-- A box's type mentions the hidden one, so it is built inside the scope, from the pointer.
+pub record Boxing : Type 0 where
+  pub owner : Variable
+  pub allocator : Argument
+  pub allocator_kind : Kind
+
+-- A `with_witness`, whose body has a reference to the type that a `dyn` hides.
+pub record Opening : Type 0 where
+  pub source : Argument
+  pub source_kind : Kind
+  pub variable : Variable
+  pub kind : Kind
+  -- With one, `variable` is a scratch local, and `kind` is the owner's.
+  pub boxing : Option Boxing
+  pub fixed_keys : List Key
+  -- A scratch local.
+  pub table : ℕ
+  pub trait : Mir.TraitId
+  pub terms : List Mir.Term
+  pub variables : List Mir.Ty
+  -- The body's. Only their types, callees, locals and hands are read.
+  pub tables : Tables
+  -- The types and labels that mean the same inside and outside.
+  pub types : List ℕ
+  pub labels : List Label
+  -- What is known as it starts.
+  pub start : Label
+
+abbrev pub tables_inside : Tables → Opening → Tables
+tables_inside P it = record P {
+  types = it.tables.types;
+  callees = it.tables.callees;
+  local_count = it.tables.local_count;
+  locals = it.tables.locals;
+  hands = it.tables.hands;
+  fixed_keys = it.fixed_keys ++ P.fixed_keys;
+}
+
+abbrev pub opened_variable : Opening → Variable
+opened_variable it = elim it.boxing [ none ↦ it.variable | some box ↦ box.owner ]
+
+-- A local that outlasts an `await`.
+pub data Kept : Type 0 where
+  copied : (local slot : ℕ) → Kept
+  pointing : (local slot : ℕ) → Kept  -- to the variable in that slot
+
+abbrev pub kept_local : Kept → ℕ
+kept_local (copied x _) = x
+kept_local (pointing x _) = x
+
+pub record Await : Type 0 where
+  pub state : ℕ
+  pub label : Label
+  pub kept : List Kept
+  -- It is pinned.
+  pub future : Variable
+  -- Its `poll`. The first three regions are that method's own, and are ignored.
+  pub callee : ℕ
+  pub regions : List Region
+  pub polled : ℕ
+  pub destination : Variable
+  pub output : Kind
+
+mutual
+  pub data Steps : Type 0 where
+    next : Step → (rest : Steps) → Steps
+    -- A refusal gives the last of these numbers that came before it.
+    numbered : ℕ → (rest : Steps) → Steps
+    cut : Label → (rest : Steps) → Steps
+    -- Each of these is followed by a join, whose state the checker works out.
+    branch : (condition : Argument) (on_true on_false : Steps) → Label → (rest : Steps) → Steps
+    branch_on_flag :
+        (owner : Variable) (flag : ℕ) (if_set if_clear : Steps) → Label → (rest : Steps) → Steps
+    switch : Argument → Mir.Ty → Arms → Label → (rest : Steps) → Steps
+    block : (body : Steps) → Label → (rest : Steps) → Steps
+    scope : Variable → Kind → (body : Steps) → Label → (rest : Steps) → Steps
+    opening : Opening → (body : Steps) → Label → (rest : Steps) → Steps
+    loop : (head : State) → Label → (body : Steps) → Steps
+    in_task : TaskStep → (rest : Steps) → Steps
+    -- These end a body. The rest of a statement that control can't get through is `unreachable`.
+    close : Jump → Steps
+    exit : (depth : ℕ) → Jump → Steps
+    return : Argument → Steps
+    panic unreachable : Steps
+
+  pub data Arms : Type 0 where
+    arm : (keys : List ℕ) (body : Steps) (others : Arms) → Arms
+    otherwise : (body : Steps) → Arms
+
+  -- Only an `async fn` has these. `Async/Steps` puts them together.
+  pub data TaskStep : Type 0 where
+    -- The variable starts empty, and has to vacate before control leaves these steps.
+    reside : Resident → List Region → TaskStep
+    vacate : Resident → TaskStep
+    -- Its local gets the address that it already has.
+    find_again : Variable → (slot : ℕ) → TaskStep
+    await : Await → (on_cancel : Steps) → TaskStep
+    -- It stands for an `await` in the goals after that one's label, and is in no derivation.
+    keep_polling : Await → TaskStep
+    -- A poll that is ready sets the last state, and a drop doesn't.
+    leave_frame : (is_ready : Bool) → TaskStep
+
+abbrev pub is_await : TaskStep → Bool
+is_await = elim [ await _ _ ↦ true | _ ↦ false ]
+
+abbrev pub new_resident : TaskStep → Option Variable
+new_resident = elim [ reside it _ ↦ some it.variable | _ ↦ none ]
+
+abbrev pub keys_of : Arms → List ℕ
+keys_of (arm keys _ others) = keys ++ keys_of others
+keys_of (otherwise _) = []

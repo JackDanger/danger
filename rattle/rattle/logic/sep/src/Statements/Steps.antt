@@ -1,0 +1,782 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A script step for each MIR statement that leaves memory alone. `Accesses.antt` has the others.
+--
+-- An equation about the frame or the locals is proved by `refl`. Sequences, blocks and exits need no step.
+mod Steps {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use given
+from RattleDenotation.Context use gives, with_layout
+from RattleDenotation.Denotation use Flow, denotation
+from RattleDenotation.Expressions use Locals, as_witness, part_too_deep, unless_too_deep
+from RattleDenotation.Operations use Builtin, Call, Invocation, Op
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-from_bits
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, Function, FunctionRef, GenericArg, IntTy, Operand, Rvalue, Statement, Ty,
+    align_from, align_of, arm, assign, copy, heap_overflow, is_same, loop, return, size_from,
+    size_of, switch, table_part, u8
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, concrete_type, instantiate, lookup, part_of, same_type
+from RattleLanguage.Value use Callee, Value, fits, from_bits, to_bits, width
+from RattleOwnership.Values use
+    HasLayout, HasType, IsValidTarget, a_usize, bool_type, int_type, integer_of, layout_for,
+    layout_if_any, type_align, type_size
+from RattleSep.Places.Typing use align_fits, bool_typed, size_fits
+from RattleSep.Proofs.Fold use may_abort_allows
+from RattleSep.Proofs.OneStep use IsOneStep, unless_a_fetch
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Cut, Knows, Position, Stack, about, before_body, before_join, context_for,
+    executing, execution_laws, in_function, in_loop, post_of, settled, to_assign, to_go_on,
+    to_return, to_run
+from RattleSep.Statements.Expressions {𝓁} use assigned_value
+from RattleSep.Statements.Known use Known
+from RattleSep.Statements.Operands {𝓁} use
+    AllRead, ReadsTable, all_values, bind_as, by_layout, callee_read, operands_read, part_not_deep,
+    part_read, same_bits, when_some
+from RattleSep.Statements.Rules {𝓁} use
+    HasValues, abort_statement_rule, arrive, as_parameters, call_rule, cond_rule, executes_given,
+    frame_of, function_rule, join_rule, knows_more, loop_statement_rule, receive_rule, return_rule,
+    run_out_rule, switch_rule, value_rule, with_operand
+from RattleSep.Statements.Scalars use bool_of, typed_int, usize_type, usize_typed
+from RattleSep.Statements.Symbolic use
+    AllTyped, Assigned, CallTarget, Frame, IsAnyWitness, Resolves, Typed, as_any, assignment,
+    chosen_arm, is_pointer, local_type, local_value, operand_in, target_in, type_in, types_of,
+    untouched_by, values_of, with_types
+from RattleSep.Triple {𝓁} use Descends, every_next, frame, pure_rule, running
+from RattleSpecs.Proofs.SepAssertion {𝓁} use first, forget, itself, mono, same, second, ◌⨾◌
+from RattleSpecs.Proofs.SepMilestones {𝓁} use free_beside
+from RattleSpecs.Proofs.SepQuantifiers use for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    Hypotheses, Plain, Proof, entailing, held, hypothesis, others, remove, taken, taking, ◌==◌
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen, weaken
+from RattleTrees.Tree use trigger, ◌⊕◌
+from RattleTriples.Fold use Allows, IsTotal, MayAbort
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Milestones {𝓁} use free
+from RattleTriples.Rule {𝓁} use Claim, Logic
+from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+small_key : (t : IntTy) (key : ℕ) → key < 128 → (fits t (pos key) ≡ true) × key < 2 ^ width t
+small_key u8 key h = (grind_qf, omega)
+small_key _ key h = (grind_qf, omega)
+
+equal_test : (m n : ℕ) → m ≡ n → eqb m n ≡ true
+equal_test m n h = grind_qf
+
+unequal_test : (m n : ℕ) → ¬ (m ≡ n) → eqb m n ≡ false
+unequal_test m n h = grind_qf
+
+mod _ ⦃R : Resources⦄ where
+  -- What holds at a loop's top or at a join. Locals that the statement leaves alone are kept.
+  pub record Invariant : Type (𝓁 + 2) where
+    pub Ghost : Type 0
+    pub locals : Ghost → List (ℕ × Value)
+    pub holds : Ghost → Assertion
+    -- It has to shrink, unless the loop is free to run for good.
+    pub size : Ghost → ℕ
+
+  abbrev pub unchanging : Invariant
+  unchanging = record { Ghost = Unit {0}; locals = λ _. []; holds = λ _. emp; size = λ _. 0 }
+
+  abbrev pub worth_keeping : Hypotheses → Hypotheses
+  worth_keeping [] = []
+  worth_keeping (h ∷ Γ) = let rest = worth_keeping Γ in cond ("_" == h.0) rest (h ∷ rest)
+
+  -- The hypotheses of Γ that have the names of `kept`.
+  abbrev pub by_names : (kept Γ : Hypotheses) → Assertion
+  by_names [] Γ = emp
+  by_names (h ∷ kept) Γ = hypothesis h.0 Γ ∗ by_names kept (remove h.0 Γ)
+
+  pub taken_out : (ins : List String) (Γ : Hypotheses) → held Γ ⊢ taken ins Γ ∗ held (others ins Γ)
+  taken_out ins Γ =
+      (taking {M = entailing} {g = taken ins Γ ∗ held (others ins Γ)} {Γ = Γ} ins
+        (record { lower = itself })).it.lower
+
+  pub keeping : (Γ : Hypotheses) → held Γ ⊢ held (worth_keeping Γ)
+  keeping [] = itself
+  keeping (h ∷ Γ) =
+      elim ("_" == h.0)
+        as (λ b. held (h ∷ Γ) ⊢ held (cond b (worth_keeping Γ) (h ∷ worth_keeping Γ))) [
+          | true ↦ second _ ⨾ keeping Γ
+          | false ↦ mono itself (keeping Γ)
+        ]
+
+  named_ones : (kept Γ : Hypotheses) → held Γ ⊢ by_names kept Γ
+  named_ones [] Γ = forget
+  named_ones (h ∷ kept) Γ = taken_out [ h.0 ] Γ ⨾ mono itself (named_ones kept (remove h.0 Γ))
+
+pub by_size : {G : Type 0} (Next : G → G → Type 0) (size : G → ℕ)
+    → ((g h : G) → Next g h → size h < size g)
+    → (bound : ℕ) (g : G) → size g < bound
+    → Descends Next g
+by_size Next size shrinks zero g below = absurd omega
+by_size Next size shrinks (suc bound) g below =
+    every_next λ h next. by_size Next size shrinks bound h (omega (shrinks g h next))
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  -- A proof that stands at a statement, and one that has just finished it.
+  abbrev pub At : Activation → Hypotheses → Assigned → Statement → Stack → Type (𝓁 + 2)
+  At X Γ A statement s = Proof (executing X) Γ (A, about (to_run statement) s)
+
+  abbrev pub After : Activation → Hypotheses → Assigned → Stack → Type (𝓁 + 2)
+  After X Γ A s = Proof (executing X) Γ (A, settled to_go_on s)
+
+  -- A call's result type, what it names, and its arguments.
+  abbrev pub Prepared :
+      Frame
+      → Assigned
+      → Option (ℕ × Concrete)
+      → ℕ
+      → FunctionRef
+      → List Operand
+      → Concrete
+      → CallTarget
+      → List Typed
+      → Type 0
+  Prepared F A table x name sources c target found =
+      ◌≡◌ {A = Option Concrete × Option CallTarget × Option (List Typed)}
+        (local_type F x, target_in F A table name, traverse (operand_in A) sources)
+        (some c, some target, some found)
+
+  -- A caller shows that the arguments have their types, and a callee that the result has.
+  abbrev pub Invokes :
+      Claim → Assertion → Callee → List Typed → Concrete → (Value → Assertion) → Type (𝓁 + 2)
+  Invokes claim P f found c Q =
+      AllTyped (types_of found) (values_of found)
+      → Triple claim P (trigger {E = Op ⊕ Call} (inr (Invocation.call f (values_of found) c)))
+          λ v. given (HasType c v) (Q v)
+
+  -- ---- A function's start and end
+
+  pub entering :
+      {Γ : Hypotheses} {claim : Claim} {environment : Environment} {parameters : List Concrete}
+      (valid : IsValidTarget D.target) (f : Function) (generic_args : List Concrete)
+      (arguments : List Value) (result : Concrete) (Q : Value → Assertion) (K : Known)
+      → instantiate D f.generics generic_args ≡ some environment
+      → ◌≡◌ {A = Option (List Concrete) × Option Concrete}
+          (traverse (concrete_type D.target environment) f.parameters,
+            concrete_type D.target environment f.result)
+          (some parameters, some result)
+      → AllTyped parameters arguments
+      → Plain
+          (After
+            (record { frame = frame_of valid K f environment result; claim = claim; post = Q })
+            Γ
+            (as_parameters arguments (λ i. i) parameters)
+            (before_body f.body in_function))
+          (Proof
+            (running claim Value)
+            Γ
+            (denotation D f generic_args arguments result, λ v. given (HasType result v) (Q v)))
+  entering {claim} {environment} {parameters} valid f generic_args arguments result Q K is e typed =
+      record {
+        run = λ body. record {
+          it =
+              function_rule valid claim Q K f generic_args arguments result environment parameters
+                is (λ i. (e i).0) (λ i. (e i).1) typed body.it;
+        };
+      }
+
+  pub finishing : {X : Activation} {Γ : Hypotheses} {A : Assigned} {v : Value} (ins : List String)
+      → taken ins Γ ⊢ X.post v
+      → Proof (executing X) Γ (A, about (to_return v) in_function)
+  finishing {X} {v} ins e = taking ins (record {
+    it = λ _ _ _ typed.
+        strengthen (first _ ⨾ e ⨾ give typed)
+          (pure_rule (Flow.returning v) (post_of X in_function));
+  })
+
+  -- ---- What is known of a local. These take no step.
+
+  mod _ {X : Activation} {Γ : Hypotheses} {A : Assigned} {position : Position} where
+    pub typing : {c : Concrete} {v : Value} (x : ℕ)
+        → local_value A x ≡ some (c, v)
+        → (HasType c v → Proof (executing X) Γ (A, position))
+        → Proof (executing X) Γ (A, position)
+    typing {c} {v} x e rest = record {
+      it = record { it = λ begun l knows. (rest (knows.each x (c, v) e).1).it.it begun l knows };
+    }
+
+    pub laid_out : {c : Concrete} (x : ℕ)
+        → local_type X.frame x ≡ some c
+        → (HasLayout c → Proof (executing X) Γ (A, position))
+        → Proof (executing X) Γ (A, position)
+    laid_out {c} x e rest = record {
+      it = record { it = λ begun. (rest (begun.each x c e)).it.it begun };
+    }
+
+    pub rewriting : {c : Concrete} {v w : Value} (x : ℕ)
+        → local_value A x ≡ some (c, v)
+        → v ≡ w
+        → Plain
+            (Proof (executing X) Γ ((x, (c, w)) ∷ A, position))
+            (Proof (executing X) Γ (A, position))
+    rewriting {c} {v} {w} x e same = record {
+      run = λ rest. record {
+        it = record {
+          it = λ begun l knows.
+              let old = knows.each x (c, v) e in
+              rest.it.it begun l
+                (knows_more x (c, w) (old.0 ∙ ap some same) (subst (HasType c) same old.1) knows);
+        };
+      };
+    }
+
+    -- With `as_raw` or `as_non_null`, before a pointer is used at the other pointer type.
+    pub retyping : {c d : Concrete} {v : Value} (x : ℕ)
+        → local_value A x ≡ some (c, v)
+        → (HasType c v → HasType d v)
+        → Plain
+            (Proof (executing X) Γ ((x, (d, v)) ∷ A, position))
+            (Proof (executing X) Γ (A, position))
+    retyping {c} {d} {v} x e convert = record {
+      run = λ rest. record {
+        it = record {
+          it = λ begun l knows.
+              let old = knows.each x (c, v) e in
+              rest.it.it begun l (knows_more x (d, v) old.0 (convert old.1) knows);
+        };
+      };
+    }
+
+  mod _ {X : Activation} {Γ : Hypotheses} {A : Assigned} {s : Stack} where
+    -- ---- Expressions
+
+    -- The second equation says that an operator is defined here, as `usize_result` and `in_range_if` do.
+    pub computing :
+        {x : ℕ} {r : Rvalue} {types : List Concrete} {c : Concrete} {result : Option Value}
+        {v : Value}
+        → assignment X.frame A x r ≡ some ((types, c), ((types, c), result))
+        → result ≡ some v
+        → Plain (After X Γ ((x, (c, v)) ∷ A) s) (At X Γ A (assign x r) s)
+    computing {x} {r} {types} {c} {result} {v} e defined = record {
+      run = λ rest. record {
+        it = record {
+          it = λ begun l knows.
+              let right =
+                assigned_value X.frame l begun knows x r types c v
+                  (e ∙ λ i. some ((types, c), ((types, c), defined i))) in
+              let one =
+                unless_a_fetch
+                  (λ other. assignment X.frame A x other ≡ some ((types, c), ((types, c), result)))
+                  (λ _ _ _ sources is.
+                    let (_, _, typed) = bind_found (local_type X.frame x) _ is in
+                    let (_, _, clash) = bind_found (traverse (operand_in A) sources) _ typed in
+                    std.Option.none-ne-some _ clash)
+                  r e in
+              (value_rule {X = X} {A = A} {s = s} {x = x} {r = r} ⦃one = one⦄ v
+                  (λ again now known.
+                    inl
+                      (assigned_value X.frame now again known x r types c v
+                        (e ∙ λ i. some ((types, c), ((types, c), defined i)))).1)
+                  (receive_rule c v right.0 refl right.2 rest.it)).it
+                begun l knows;
+        };
+      };
+    }
+
+    -- A copy, an operator, a cast, a constructor, a field or variant of a value, `addr`, `with_addr` or a const.
+    pub assigning : {x : ℕ} {r : Rvalue} {types : List Concrete} {c : Concrete} {v : Value}
+        → assignment X.frame A x r ≡ some ((types, c), ((types, c), some v))
+        → Plain (After X Γ ((x, (c, v)) ∷ A) s) (At X Γ A (assign x r) s)
+    assigning e = computing e refl
+
+    pub comparing_types : {x i j : ℕ} {a b : Concrete}
+        → lookup X.frame.environment i ≡ some a
+        → lookup X.frame.environment j ≡ some b
+        → IsAnyWitness a
+        → IsAnyWitness b
+        → local_type X.frame x ≡ some bool_type
+        → Plain
+            (After X Γ ((x, (bool_type, Value.bool (same_type a b))) ∷ A) s)
+            (At X Γ A (assign x (is_same (GenericArg.known i) (GenericArg.known j))) s)
+    comparing_types {x} {i} {j} {a} {b} is_a is_b left right e = record {
+      run = λ rest. record {
+        it =
+            let compared = λ (first second : Option Concrete).
+              bind first λ u. bind second λ v. gives (Value.bool (same_type u v)) in
+            value_rule {X = X} {A = A} {s = s} {x = x}
+              {r = is_same (GenericArg.known i) (GenericArg.known j)} (Value.bool (same_type a b))
+              (λ _ _ _. inl (
+                (λ n. compared (bind (is_a n) as_any) (bind (is_b n) as_any)) ∙ λ n.
+                compared (left n) (right n)))
+              (receive_rule bool_type _ e refl (bool_typed (same_type a b)) rest.it);
+      };
+    }
+
+    -- The end of an operation with an effect.
+    pub receiving : {x : ℕ} {result : Option Value} {c : Concrete} {v : Value}
+        → local_type X.frame x ≡ some c
+        → result ≡ some v
+        → HasType c v
+        → Plain
+            (After X Γ ((x, (c, v)) ∷ A) s)
+            (Proof (executing X) Γ (A, about (to_assign x result) s))
+    receiving {c} {v} is e typed = record {
+      run = λ rest. record { it = receive_rule c v is e typed rest.it };
+    }
+
+    of_layout :
+        {x : ℕ} {r : Rvalue} ⦃one : IsOneStep r⦄ (type : Option Concrete) (c : Concrete)
+        (part : Layout → ℕ)
+        → ((l : Locals)
+            → Knows A l
+            → RattleDenotation.Expressions.evaluate (context_for X.frame) l r
+              ≡ bind type
+                  λ d. with_layout (context_for X.frame) d λ layout. gives (a_usize (part layout)))
+        → (HasLayout c → part (layout_for c) < address_space D.target)
+        → ◌≡◌ {A = Option Concrete × Option Concrete}
+            (local_type X.frame x, type)
+            (some usize_type, some c)
+        → (HasLayout c → After X Γ ((x, (usize_type, a_usize (part (layout_for c)))) ∷ A) s)
+        → At X Γ A (assign x r) s
+    of_layout {x} {r} type c part means small e rest =
+        let next = λ (layout : Layout). gives (a_usize (part layout)) in
+        let found =
+          bind_as {o = type} {a = c} (λ d. with_layout (context_for X.frame) d next) λ i. (e i).1 in
+        elim (by_layout (context_for X.frame) c next refl) [
+          | inl h ↦ record {
+            it =
+                value_rule (a_usize (part (layout_for c)))
+                  (λ _ l knows. inl (means l knows ∙ found ∙ h.1))
+                  (receive_rule usize_type _ (λ i. (e i).0) refl (usize_typed (small h.0))
+                    (rest h.0).it);
+          }
+          | inr h ↦ record { it = run_out_rule λ l knows. means l knows ∙ found ∙ h }
+        ]
+
+    pub sizing : {x : ℕ} {ty : Ty} {c : Concrete}
+        → ◌≡◌ {A = Option Concrete × Option Concrete}
+            (local_type X.frame x, type_in X.frame ty)
+            (some usize_type, some c)
+        → (HasLayout c → After X Γ ((x, (usize_type, a_usize (type_size c))) ∷ A) s)
+        → At X Γ A (assign x (size_of ty)) s
+    sizing {ty} {c} =
+        of_layout (type_in X.frame ty) c (λ layout. layout.size) (λ _ _. refl)
+          λ h. omega only (size_fits h)
+
+    pub aligning : {x : ℕ} {ty : Ty} {c : Concrete}
+        → ◌≡◌ {A = Option Concrete × Option Concrete}
+            (local_type X.frame x, type_in X.frame ty)
+            (some usize_type, some c)
+        → (HasLayout c → After X Γ ((x, (usize_type, a_usize (type_align c))) ∷ A) s)
+        → At X Γ A (assign x (align_of ty)) s
+    aligning {ty} {c} =
+        of_layout (type_in X.frame ty) c (λ layout. layout.align) (λ _ _. refl)
+          λ h. omega only (align_fits X.frame.valid h)
+
+    -- A `dyn Any`'s own table.
+    pub comparing_table : {x table index : ℕ} {pointer : Typed} {w other : Concrete}
+        → local_value A table ≡ some pointer
+        → as_witness pointer.1 ≡ some w
+        → lookup X.frame.environment index ≡ some other
+        → IsAnyWitness w
+        → IsAnyWitness other
+        → local_type X.frame x ≡ some bool_type
+        → Plain (After X Γ ((x, (bool_type, Value.bool (same_type w other))) ∷ A) s) (
+            At X Γ A
+              (assign x (is_same (GenericArg.from_table (copy table)) (GenericArg.known index)))
+              s)
+    comparing_table {x} {table} {index} {pointer} {w} {other} is_pointer is_table found left right
+          e =
+        record {
+          run = λ rest. record {
+            it =
+                value_rule {X = X} {A = A} {s = s} {x = x}
+                  {r = is_same (GenericArg.from_table (copy table)) (GenericArg.known index)}
+                  (Value.bool (same_type w other))
+                  (λ _ l knows.
+                    let reads =
+                      ap (λ v. bind v as_witness) (knows.each table pointer is_pointer).0
+                      ∙ is_table in
+                    let compared = λ (a : Concrete) (b : Option Concrete).
+                      bind b λ it. gives (Value.bool (same_type a it)) in
+                    inl (
+                      (λ i. bind (bind (reads i) as_any) λ a. compared a (bind (found i) as_any))
+                      ∙ λ i. bind (left i) λ a. compared a (right i)))
+                  (receive_rule bool_type _ e refl (bool_typed (same_type w other)) rest.it);
+          };
+        }
+
+    -- Two `TypeId`s.
+    pub comparing_tables : {x one other : ℕ} {p q : Typed} {a b : Concrete}
+        → local_value A one ≡ some p
+        → local_value A other ≡ some q
+        → (as_witness p.1 ≡ some a) × IsAnyWitness a
+        → (as_witness q.1 ≡ some b) × IsAnyWitness b
+        → local_type X.frame x ≡ some bool_type
+        → Plain (After X Γ ((x, (bool_type, Value.bool (same_type a b))) ∷ A) s) (
+            At X Γ A
+              (assign x
+                (is_same (GenericArg.from_table (copy one)) (GenericArg.from_table (copy other))))
+              s)
+    comparing_tables {x} {one} {other} {p} {q} {a} {b} is_p is_q left right e = record {
+      run = λ rest. record {
+        it =
+          value_rule {X = X} {A = A} {s = s} {x = x}
+            {r = is_same (GenericArg.from_table (copy one)) (GenericArg.from_table (copy other))}
+            (Value.bool (same_type a b))
+            (λ _ l knows.
+              let reads_a = ap (λ v. bind v as_witness) (knows.each one p is_p).0 ∙ left.0 in
+              let reads_b = ap (λ v. bind v as_witness) (knows.each other q is_q).0 ∙ right.0 in
+              let compared = λ (first second : Option Concrete).
+                bind first λ u. bind second λ w. gives (Value.bool (same_type u w)) in
+              inl (
+                (λ i. compared (bind (reads_a i) as_any) (bind (reads_b i) as_any))
+                ∙ λ i. compared (left.1 i) (right.1 i)))
+            (receive_rule bool_type _ e refl (bool_typed (same_type a b)) rest.it);
+      };
+    }
+
+    -- ---- The type that a table hides, which is one of its parts
+
+    mod _ {x table k : ℕ} {pointer : Typed} {w c : Concrete}
+        (is_pointer : local_value A table ≡ some pointer) (is_table : as_witness pointer.1 ≡ some w)
+        (is_part : part_of D D.limits.max_type_depth w k ≡ some c) where
+      of_hidden :
+          (from : GenericArg → Rvalue) ⦃one : IsOneStep (from (table_part (copy table) k))⦄
+          (part : Layout → ℕ)
+          → ((l : Locals)
+              → RattleDenotation.Expressions.evaluate
+                  (context_for X.frame)
+                  l
+                  (from (table_part (copy table) k))
+                ≡ unless_too_deep
+                    (part_too_deep (context_for X.frame) l (table_part (copy table) k))
+                    (bind
+                      (bind
+                        (RattleDenotation.Expressions.read_generic
+                          (context_for X.frame)
+                          l
+                          (table_part (copy table) k))
+                        (layout_of D))
+                      λ layout. gives (a_usize (part layout))))
+          → HasLayout c
+          → part (layout_for c) < address_space D.target
+          → local_type X.frame x ≡ some usize_type
+          → Plain
+              (After X Γ ((x, (usize_type, a_usize (part (layout_for c)))) ∷ A) s)
+              (At X Γ A (assign x (from (table_part (copy table) k))) s)
+      unfolding layout_if_any
+      of_hidden _ part means h small e =
+          let next = λ (layout : Layout). gives (a_usize (part layout)) in
+          record {
+            run = λ rest. record {
+              it =
+                  value_rule (a_usize (part (layout_for c)))
+                    (λ _ l knows.
+                      let reads = part_read X.frame l knows table k is_pointer is_table is_part in
+                      let shallow =
+                        part_not_deep (context_for X.frame) l (table_part (copy table) k) reads in
+                      let laid = bind_as (layout_of D) reads ∙ h.found in
+                      inl (means l ∙ λ i. unless_too_deep (shallow i) (bind (laid i) next)))
+                    (receive_rule usize_type _ e refl (usize_typed small) rest.it);
+            };
+          }
+
+      pub sizing_hidden :
+          HasLayout c
+          → local_type X.frame x ≡ some usize_type
+          → Plain
+              (After X Γ ((x, (usize_type, a_usize (type_size c))) ∷ A) s)
+              (At X Γ A (assign x (size_from (table_part (copy table) k))) s)
+      sizing_hidden h =
+          of_hidden size_from (λ layout. layout.size) (λ _. refl) h (omega only (size_fits h))
+
+      pub aligning_hidden :
+          HasLayout c
+          → local_type X.frame x ≡ some usize_type
+          → Plain
+              (After X Γ ((x, (usize_type, a_usize (type_align c))) ∷ A) s)
+              (At X Γ A (assign x (align_from (table_part (copy table) k))) s)
+      aligning_hidden h =
+          of_hidden align_from (λ layout. layout.align) (λ _. refl) h
+            (omega only (align_fits X.frame.valid h))
+
+      pub comparing_hidden : {index : ℕ} {other : Concrete}
+          → lookup X.frame.environment index ≡ some other
+          → IsAnyWitness c
+          → IsAnyWitness other
+          → local_type X.frame x ≡ some bool_type
+          → Plain
+              (After X Γ ((x, (bool_type, Value.bool (same_type c other))) ∷ A) s)
+              (At X Γ A (assign x (is_same (table_part (copy table) k) (GenericArg.known index))) s)
+      comparing_hidden {index} {other} found left right e = record {
+        run = λ rest. record {
+          it =
+              value_rule {X = X} {A = A} {s = s} {x = x}
+                {r = is_same (table_part (copy table) k) (GenericArg.known index)}
+                (Value.bool (same_type c other))
+                (λ _ l knows.
+                  let reads = part_read X.frame l knows table k is_pointer is_table is_part in
+                  let shallow =
+                    part_not_deep (context_for X.frame) l (table_part (copy table) k) reads in
+                  let compared = λ (a : Concrete) (b : Option Concrete).
+                    bind b λ it. gives (Value.bool (same_type a it)) in
+                  inl (
+                    (λ i.
+                      unless_too_deep (shallow i)
+                        (bind (bind (reads i) as_any) λ a. compared a (bind (found i) as_any)))
+                    ∙ λ i. bind (left i) λ a. compared a (right i)))
+                (receive_rule bool_type _ e refl (bool_typed (same_type c other)) rest.it);
+        };
+      }
+
+    -- ---- Calls
+
+    calling_with :
+        {x : ℕ} {name : FunctionRef} {sources : List Operand} {target : CallTarget} {f : Callee}
+        (table : Option (ℕ × Concrete)) (c : Concrete) (found : List Typed) (Q : Value → Assertion)
+        (ins : List String) (out : String)
+        → ((l : Locals) → Knows A l → ReadsTable X.frame l table)
+        → Prepared X.frame A table x name sources c target found
+        → Resolves X.frame.known target f
+        → Invokes X.claim (taken ins Γ) f found c Q
+        → ((v : Value) → After X ((out, Q v) ∷ others ins Γ) ((x, (c, v)) ∷ A) s)
+        → At X Γ A (Statement.call x name sources) s
+    calling_with {name} {sources} {f} table c found Q ins out has_table e resolves rule rest =
+        let F = held (others ins Γ) in
+        taking ins (
+          call_rule f (values_of found) c (λ v. given (HasType c v) (Q v ∗ F)) (λ i. (e i).0)
+            (λ l knows.
+              let values = all_values X.frame l (
+                when_some {o = traverse (operand_in A) sources} {a = found}
+                  (AllRead X.frame l sources) (λ i. (e i).2)
+                  (operands_read X.frame l knows sources)) in
+              (callee_read X.frame l knows table (has_table l knows) name (λ i. (e i).1) resolves,
+                values.0,
+                weaken (frame F (rule values.1)) λ v. for_each_beside _ _ λ typed. give typed))
+            λ v. executes_given λ typed. receive_rule c v (λ i. (e i).0) refl typed (rest v).it)
+
+    -- The callee is found `directly`, or `by_impl refl`, `by_witness` or `by_pointer`.
+    pub calling :
+        {x : ℕ} {name : FunctionRef} {sources : List Operand} {c : Concrete} {target : CallTarget}
+        {found : List Typed} {f : Callee} (Q : Value → Assertion) (ins : List String) (out : String)
+        → Prepared X.frame A none x name sources c target found
+        → Resolves X.frame.known target f
+        → Invokes X.claim (taken ins Γ) f found c Q
+        → ((v : Value) → After X ((out, Q v) ∷ others ins Γ) ((x, (c, v)) ∷ A) s)
+        → At X Γ A (Statement.call x name sources) s
+    calling {c} {found} Q ins out = calling_with none c found Q ins out λ _ _. tt
+
+    -- The same, where the local `table` points to a witness's table.
+    pub calling_by_table :
+        {x : ℕ} {name : FunctionRef} {sources : List Operand} {c : Concrete} {target : CallTarget}
+        {found : List Typed} {f : Callee} {pointer : Typed} {witness : Concrete}
+        (Q : Value → Assertion) (table : ℕ)
+        → local_value A table ≡ some pointer
+        → as_witness pointer.1 ≡ some witness
+        → (ins : List String) (out : String)
+        → Prepared X.frame A (some (table, witness)) x name sources c target found
+        → Resolves X.frame.known target f
+        → Invokes X.claim (taken ins Γ) f found c Q
+        → ((v : Value) → After X ((out, Q v) ∷ others ins Γ) ((x, (c, v)) ∷ A) s)
+        → At X Γ A (Statement.call x name sources) s
+    calling_by_table {c} {found} {pointer} {witness} Q table is_pointer is_table ins out =
+        calling_with (some (table, witness)) c found Q ins out
+          λ l knows. bind_as as_witness (knows.each table pointer is_pointer).0 ∙ is_table
+
+    -- ---- Branches
+
+    pub branching : {source : Operand} {on_true on_false : Body} {v : Value}
+        → operand_in A source ≡ some (bool_type, v)
+        → (bool_of v ≡ true → After X Γ A (before_body on_true s))
+        → (bool_of v ≡ false → After X Γ A (before_body on_false s))
+        → At X Γ A (Statement.cond source on_true on_false) s
+    branching {source} {on_true} {on_false} {v} e if_true if_false =
+        (elim (bool_of v)
+            as (λ b. bool_of v ≡ b → At X Γ A (Statement.cond source on_true on_false) s) [
+              | true ↦ λ is. record { it = cond_rule v true e is (if_true is).it }
+              | false ↦ λ is. record { it = cond_rule v false e is (if_false is).it }
+            ])
+          refl
+
+    -- A condition whose value is known.
+    pub deciding : {source : Operand} {on_true on_false : Body} {v : Value} (b : Bool)
+        → operand_in A source ≡ some (bool_type, v)
+        → bool_of v ≡ b
+        → Plain
+            (After X Γ A (before_body (cond b on_true on_false) s))
+            (At X Γ A (Statement.cond source on_true on_false) s)
+    deciding {v} b e is = record { run = λ rest. record { it = cond_rule v b e is rest.it } }
+
+    -- A switch on a number that is known.
+    pub switching : {source : Operand} {arms : Arms} {t : IntTy} {v : Value}
+        → operand_in A source ≡ some (int_type t, v)
+        → Plain
+            (After X Γ A (before_body (chosen_arm (to_bits t (integer_of v)) arms) s))
+            (At X Γ A (switch source arms) s)
+    switching {t} {v} e = record { run = λ rest. record { it = switch_rule t v _ e refl rest.it } }
+
+    -- A switch that tests for one small number.
+    pub comparing : {source : Operand} {key : ℕ} {body other : Body} {t : IntTy} {v : Value}
+        → ◌≡◌ {A = Option Typed × Bool}
+            (operand_in A source, ltb key 128)
+            (some (int_type t, v), true)
+        → (integer_of v ≡ pos key → After X Γ A (before_body body s))
+        → (¬ (integer_of v ≡ pos key) → After X Γ A (before_body other s))
+        → At X Γ A (switch source (arm [ key ] body (Arms.otherwise other))) s
+    comparing {source} {key} {body} {other} {t} {v} e if_equal if_not =
+        let n = integer_of v in
+        let reads : operand_in A source ≡ some (int_type t, v) = λ i. (e i).0 in
+        let test : ltb key 128 ≡ true = λ i. (e i).1 in
+        let small = small_key t key (grind_qf only test) in
+        let picked =
+          λ (b : Bool). cond (is_some (cond {A = Option ℕ} b (some key) none)) body other in
+        record {
+          it =
+              with_operand source (int_type t, v) reads
+                λ typed. elim (ℕ_discrete (to_bits t n) key) [
+                  | yes same ↦
+                      let is : eqb (to_bits t n) key ≡ true = equal_test (to_bits t n) key same in
+                      switch_rule t v body reads (ap picked is)
+                        (if_equal (
+                          sym (from_bits-to_bits t n (typed_int typed).1)
+                          ∙ ap (from_bits t) same
+                          ∙ same_bits t key small.0)).it
+                  | no differ ↦
+                      let is : eqb (to_bits t n) key ≡ false =
+                        unequal_test (to_bits t n) key differ in
+                      switch_rule t v other reads (ap picked is)
+                        (if_not λ same. differ (
+                          ap (to_bits t) (same ∙ sym (same_bits t key small.0))
+                          ∙ to_bits-from_bits t key small.1)).it
+                ];
+        }
+
+    pub returning : {source : Operand} {v : Value}
+        → operand_in A source ≡ some (X.frame.result, v)
+        → Plain (Proof (executing X) Γ (A, settled (to_return v) s)) (At X Γ A (return source) s)
+    returning {v} e = record { run = λ rest. record { it = return_rule v e rest.it } }
+
+    pub aborting :
+        {kind : AbortKind} → MayAbort X.claim.fold kind → At X Γ A (Statement.abort kind) s
+    aborting {kind} allowed = record {
+      it =
+          abort_statement_rule {kind = kind} ⦃allowed = may_abort_allows X.claim.fold kind allowed⦄
+            (forget ⨾ give allowed);
+    }
+
+    pub giving_up : ⦃allowed : Allows X.claim.fold (Builtin.abort heap_overflow)⦄
+        → At X Γ A (Statement.abort heap_overflow) s
+    giving_up ⦃allowed⦄ = aborting {kind = heap_overflow} allowed
+
+  -- ---- Loops and joins. `ins` are the hypotheses that may change, and the others are kept as they are.
+
+  abbrev pub cut_for :
+      Frame → (I : Invariant) → (I.Ghost → Type 0) → Statement → Assigned → Hypotheses → Cut
+  cut_for F I Allowed statement A Γ = record {
+    Ghost = I.Ghost;
+    Allowed = Allowed;
+    assigned = λ g. with_types F (I.locals g) ++ untouched_by statement A;
+    holds = I.holds;
+    kept = worth_keeping Γ;
+  }
+
+  abbrev pub Shrinks : (I : Invariant) (before after : I.Ghost) → Type 0
+  Shrinks I g h = I.size h < I.size g
+
+  mod _ {X : Activation} {Γ : Hypotheses} {A : Assigned} {s : Stack} where
+    pub looping : {body : Body} (I : Invariant) (g : I.Ghost) (ins : List String) (out : String)
+        → HasValues A (with_types X.frame (I.locals g) ++ untouched_by (loop body) A)
+        → taken ins Γ ⊢ I.holds g
+        → ((h : I.Ghost)
+            → After X
+                ((out, I.holds h) ∷ worth_keeping (others ins Γ))
+                (with_types X.frame (I.locals h) ++ untouched_by (loop body) A)
+                (before_body body
+                  (in_loop (cut_for X.frame I (Shrinks I h) (loop body) A (others ins Γ)) s)))
+        → At X Γ A (loop body) s
+    looping {body} I g ins out same e each = record {
+      it =
+          (execution_laws X).weaken _ _ (A, about (to_run (loop body)) s)
+            (taken_out ins Γ ⨾ mono e (keeping (others ins Γ)))
+            (loop_statement_rule (cut_for X.frame I (λ _. Unit {0}) (loop body) A (others ins Γ))
+              (Shrinks I)
+              (inl λ h. by_size (Shrinks I) I.size (λ _ _ next. next) (suc (I.size h)) h omega)
+              (λ h. (each h).it) g same);
+    }
+
+    -- A loop that need never end, in code that isn't total. Its thread owes nothing between rounds.
+    pub looping_freely : {body : Body}
+        → ¬ (IsTotal X.claim.fold)
+        → (I : Invariant) → ((h : I.Ghost) → I.holds h ⊢ free X.claim.thread (I.holds h))
+        → (g : I.Ghost) (ins : List String) (out : String)
+        → HasValues A (with_types X.frame (I.locals g) ++ untouched_by (loop body) A)
+        → taken ins Γ ⊢ I.holds g
+        → ((h : I.Ghost)
+            → After X
+                ((out, I.holds h) ∷ worth_keeping (others ins Γ))
+                (with_types X.frame (I.locals h) ++ untouched_by (loop body) A)
+                (before_body body
+                  (in_loop (cut_for X.frame I (λ _. Unit {0}) (loop body) A (others ins Γ)) s)))
+        → At X Γ A (loop body) s
+    looping_freely {body} partly I frees g ins out same e each = record {
+      it =
+          (execution_laws X).weaken _ _ (A, about (to_run (loop body)) s)
+            (taken_out ins Γ ⨾ mono e (keeping (others ins Γ)))
+            (loop_statement_rule (cut_for X.frame I (λ _. Unit {0}) (loop body) A (others ins Γ))
+              (λ _ _. Unit {0})
+              (inr (partly, λ h. mono (frees h) itself ⨾ free_beside _ _ _ itself))
+              (λ h. (each h).it) g same);
+    }
+
+    -- The end of an iteration. The entailment for the kept hypotheses is `itself`.
+    pub repeating : {cut : Cut} (g : cut.Ghost) (ins : List String)
+        → HasValues A (cut.assigned g)
+        → taken ins Γ ⊢ cut.holds g
+        → by_names cut.kept (others ins Γ) ⊢ held cut.kept
+        → cut.Allowed g
+        → Proof (executing X) Γ (A, about to_go_on (in_loop cut s))
+    repeating {cut} g ins same e kept allowed = taking ins (record {
+      it = λ _ l knows _.
+          strengthen
+            (mono e (named_ones cut.kept (others ins Γ) ⨾ kept) ⨾ arrive cut g allowed same knows)
+            (pure_rule (inl l) (post_of X (in_loop cut s)));
+    })
+
+    -- Proves a statement's paths up to one invariant, so that what follows is proved once.
+    pub joining : {statement : Statement} (I : Invariant) (ins : List String) (out : String)
+        → Proof (executing X) Γ (A,
+            settled
+              (to_run statement)
+              (before_join (cut_for X.frame I (λ _. Unit {0}) statement A (others ins Γ)) s))
+        → ((g : I.Ghost)
+            → After X
+                ((out, I.holds g) ∷ worth_keeping (others ins Γ))
+                (with_types X.frame (I.locals g) ++ untouched_by statement A)
+                s)
+        → At X Γ A statement s
+    joining {statement} I ins out inside rest = record {
+      it =
+          join_rule (cut_for X.frame I (λ _. Unit {0}) statement A (others ins Γ)) inside.it
+            λ g. (rest g).it;
+    }
+
+    pub arriving : {cut : Cut} (g : cut.Ghost) (ins : List String)
+        → HasValues A (cut.assigned g)
+        → taken ins Γ ⊢ cut.holds g
+        → by_names cut.kept (others ins Γ) ⊢ held cut.kept
+        → cut.Allowed g
+        → Proof (executing X) Γ (A, about to_go_on (before_join cut s))
+    arriving {cut} g ins same e kept allowed = taking ins (record {
+      it = λ _ l knows _.
+          strengthen
+            (mono e (named_ones cut.kept (others ins Γ) ⨾ kept) ⨾ arrive cut g allowed same knows)
+            (pure_rule (inl l) (post_of X (before_join cut s)));
+    })

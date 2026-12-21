@@ -1,0 +1,766 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The generic parameters and bounds that are in scope at some place in a crate.
+//!
+//! Headers and bodies resolve their types the same way, into an [`Inference`]. A header has no
+//! unknowns, and its types are then copied into its item's table.
+
+ghost { from Rattle.resolve.specs.Scopes use IsReady, items_of };
+ghost { from Rattle.resolve.specs.Terms use HasTrait, IsBound, IsFact };
+ghost { from Rattle.types.specs.Ranges use HasAll };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+
+mod binders;
+mod bound;
+mod bound_of;
+mod capture;
+mod family;
+pub(crate) mod generics;
+mod impl_trait;
+mod implicit;
+mod level;
+mod lifetime;
+mod named_impl;
+mod object;
+mod path;
+mod projection;
+mod reduce;
+mod returned;
+mod search;
+pub(crate) mod sizes;
+mod twins;
+mod ty;
+mod witness;
+mod written;
+
+ghost {
+  from Rattle.resolve.specs.Terms use
+    AddsGoalsAmong, HasImpl, HasTrait, IsAmong, IsBound, IsFact, IsOneOf, parameter_needs
+};
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTraits, HasTraits };
+ghost { from Rattle.types.specs.Known use AddsNothing };
+ghost { from Rattle.types.specs.Closure.Mentions use outliving };
+ghost { from Rattle.types.specs.Ranges use Grows, HasAll, count, given, sought };
+ghost { from Rattle.types.specs.Table use Has, entries_needed };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::names::{Found, Namespace};
+use crate::resolver::waiting::short_hash;
+use crate::scope::bound_of::{Frame, Next};
+use crate::terms::{Arguments, TraitBound};
+use crate::{Definitions, Error};
+use base::{ItemId, SmallVec, checked};
+use binders::Binders;
+use impl_trait::ImplType;
+use level::Levels;
+use search::OpenGoals;
+use stack::Machine;
+use types::proved::Inference;
+use types::{Goal, Head, Item, ItemKind, Items, Lifetime, Outlives, Scalar, Settings, Ty};
+pub(crate) use crate::scope::generics::from_trait::own_count;
+pub use crate::scope::returned::promised::promised_lifetimes;
+pub(crate) use crate::scope::returned::promised::record_promised;
+pub(crate) use bound::{Subject, with_bindings_sorted};
+pub(crate) use capture::{fits_named_lifetimes, written_instance, written_method};
+pub(crate) use family::has_same;
+pub(crate) use generics::{Bounds, push_all, push_bound, push_bounds};
+pub(crate) use impl_trait::{impl_types_in, is_outermost};
+pub(crate) use level::declared_levels;
+pub(crate) use lifetime::{Elision, Preset};
+pub(crate) use named_impl::{ImplName, NamedArgument, bounds_of, is_self};
+pub(crate) use path::{Omitted, last_segment, no_arguments};
+pub(crate) use returned::Promise;
+pub(crate) use ty::{access_of, primitive};
+
+/// A bound that is known to hold.
+#[derive(Clone, Copy)]
+pub(crate) struct Fact {
+    pub(crate) trait_id: ItemId,
+    pub(crate) bound: Ty,
+    pub(crate) witness: Ty,
+}
+
+impl Fact {
+    pub(crate) fn new(bound: TraitBound, witness: Ty) -> Self
+        ensures {
+            (result.trait_id ≡ bound.trait_id)
+            × (result.bound ≡ bound.ty)
+            × (result.witness ≡ witness)
+        }
+    {
+        Fact {
+            trait_id: bound.trait_id,
+            bound: bound.ty,
+            witness,
+        }
+    }
+
+    pub(crate) fn shown(&self) -> TraitBound
+        ensures { (result.trait_id ≡ self.now.trait_id) × (result.ty ≡ self.now.bound) }
+    {
+        TraitBound {
+            trait_id: self.trait_id,
+            ty: self.bound,
+        }
+    }
+}
+
+/// A generic parameter in scope.
+#[derive(Clone, Copy)]
+pub(crate) enum Generic<'a> {
+    Type(&'a str),
+    Const(&'a str, Scalar),
+    /// An index among the scope's witnesses.
+    Witness(usize),
+    /// A trait's own, which may not be defined yet. Its item gets this one last.
+    OwnWitness,
+}
+
+#[derive(Drop)]
+pub(crate) struct Scope<'a> {
+    definitions: &'a Definitions,
+    module: ItemId,
+    /// The module's.
+    settings: Settings,
+    latest_name: Option<Found<'a>>,
+    /// The parameters whose names an item of the body has taken.
+    pub(crate) hidden_parameters: Vec<u32>,
+    self_ty: Option<Ty>,
+    /// Whether an impl's type needs some of its bounds, so that those which name `Self` wait.
+    pub(crate) awaits_self: bool,
+    /// In an impl for `str` or `[T]`, where `self_ty` is the shared reference.
+    pub(crate) has_unsized_self: bool,
+    /// It is a `dyn`.
+    pub(crate) has_dyn_self: bool,
+    /// Inside a named impl.
+    pub(crate) own_name: Option<ImplName>,
+
+    lifetimes: SmallVec<&'a str>,
+    levels: Levels<'a>,
+    parameters: SmallVec<Generic<'a>>,
+    witnesses: SmallVec<TraitBound>,
+    impl_types: Vec<ImplType>,
+    /// The types that its result hides. They aren't defined yet, so `facts` has their impls.
+    returned: Vec<Head>,
+    outlives: Vec<Outlives>,
+    defaults: Vec<(u32, Ty)>,
+    maybe_sized: Vec<u32>,
+    inherited: u32,
+    /// Whether its own parameters are a trait's method's, whose names its impl may use too.
+    is_copied: bool,
+    /// Whether it is a method that has to take the same witnesses in its trait and in each impl.
+    pub(crate) is_in_table: bool,
+    /// Whether a bound with `S = N` waits for a later `N: L`, which its trait asks of `S`.
+    awaits_witness: bool,
+    /// Why the bound at hand found no such witness.
+    missing_witness: Option<Error>,
+    /// The witnesses that it takes only for that reason.
+    pub(crate) unwritten: Vec<u32>,
+    /// Whether a type's needs become bounds, as in an alias.
+    assumes_needs: bool,
+    facts: SmallVec<Fact>,
+
+    /// In a trait's header, where a bound becomes a part and not a parameter.
+    open_trait: Option<OpenTrait>,
+    /// Those parts.
+    open_bounds: Vec<TraitBound>,
+    /// For each of those that is written, whether a `where` clause has it.
+    in_where_clause: Vec<bool>,
+    /// A body leaves witnesses to the trait solver.
+    is_body: bool,
+    goals: Vec<Goal>,
+    /// If a body's lookups are recorded, the list and where they start in it.
+    reads: Option<(Vec<ItemId>, usize)>,
+
+    binders: Binders<'a>,
+    /// In the item's own signature.
+    elision: Elision,
+    /// With preset lifetimes, a stack that gives each elided one its meaning.
+    stand_ins: Option<Vec<Lifetime>>,
+    tied_count: u32,
+
+    /// The item that is being resolved, and where in its file the spans count from.
+    pub(crate) site: Option<(ItemId, u32)>,
+    /// The impl whose member the body's item is nested in, unless it has an impl of its own.
+    pub(crate) outer_impl: Option<ItemId>,
+    /// Traits that the type whose member is sought is known not to implement.
+    pub(crate) ruled_out: Vec<ItemId>,
+    /// In a body whose caller computes constants.
+    pub(crate) numbers: Option<Numbers>,
+    inert: ty::Inert,
+    /// If a body's latest path was `Type::member`, the member's own impl and that type.
+    latest_self: Option<(ItemId, Ty)>,
+    /// Those that it wrote for a function, after a blank for each that the function inherits.
+    latest_lifetimes: Vec<Lifetime>,
+    /// Each type that the scope holds is among this many.
+    type_count: u32,
+    ghost has_latest_self: {
+        (it : _)
+        → latest_self ≡ Some it
+        → HasImpl definitions.now.items it.0 × (it.1.index < type_count)
+    },
+    ghost has_traits: { HasTraits definitions.now.items },
+    ghost has_witnesses: { All (IsAmong definitions.now.items type_count) witnesses },
+    ghost has_self: { entries_needed self_ty ≤ type_count },
+    ghost has_own_name: { (it : _) → own_name ≡ Some it → it.term.index < type_count },
+    ghost has_parameters: { All (λ it. parameter_needs it ≤ length witnesses) parameters },
+
+    ghost has_impl_types: { All (λ it. it.ty.index < type_count) impl_types },
+    ghost has_outlives: { All (λ it. entries_needed (outliving it) ≤ type_count) outlives },
+    ghost has_defaults: { All (λ it. it.1.index < type_count) defaults },
+    ghost has_facts: {
+        All
+          (λ it.
+            HasTrait definitions.now.items it.trait_id
+            × (it.bound.index < type_count)
+            × (it.witness.index < type_count))
+          facts
+    },
+    ghost has_open_trait: {
+        (it : _)
+        → open_trait ≡ Some it
+        → HasTrait definitions.now.items it.id × (it.witness.index < type_count)
+    },
+    ghost has_open_bounds: { All (IsAmong definitions.now.items type_count) open_bounds },
+    ghost has_goals: {
+        All (λ it. ((given it).index < type_count) × ((sought it).index < type_count)) goals
+    },
+}
+
+/// Each `Head::Uncomputed` that a body has had, with its value once that is computed, and the
+/// module or block that it is written in.
+pub type Numbers = Vec<(Head, Option<u64>, ItemId)>;
+
+/// The state of a machine that resolves types.
+#[derive(Drop)]
+struct Resolving<'s, 'a> {
+    scope: &'s mut Scope<'a>,
+    types: &'s mut Inference,
+}
+
+/// The state of a machine that leaves the scope as it is.
+#[derive(Drop)]
+struct Searching<'s, 'a> {
+    scope: &'s Scope<'a>,
+    types: &'s mut Inference,
+    /// `types.spent()` when the search began, and what it has since spent for free.
+    first_type: u64,
+    open: OpenGoals,
+}
+
+impl Machine<Ty> for Searching<'_, '_> {
+    ghost { from Rattle.resolve.specs.Steps.BoundOf use bound_of as finds_bound };
+
+    type Frame = Frame;
+
+    type Value = Option<TraitBound>;
+
+    ghost contract = { finds_bound };
+
+    fn start(&mut self, witness: Ty) -> Next {
+        self.scope.start_bound_of(self.types, witness)
+    }
+
+    fn resume(&mut self, frame: Frame, found: Option<TraitBound>) -> Next {
+        self.scope.resume_bound_of(self.types, frame, found)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OpenTrait {
+    id: ItemId,
+    witness: Ty,
+}
+
+impl<'a> Scope<'a> {
+    ghost {
+      from Rattle.resolve.specs.Scopes use Continues, Declares, IsOver, IsReady, Stays, items_of
+    };
+
+    pub(crate) fn new(definitions: &'a Definitions, module: ItemId) -> Self
+        requires { HasTraits definitions.now.items }
+        ensures keeps { (items_of result ≡ definitions.now.items) × (result.type_count ≡ 0) }
+        ensures empty { (result.latest_self ≡ None) × (result.open_trait ≡ None) }
+    {
+        Scope {
+            definitions,
+            module,
+            settings: definitions.settings_of(module),
+            latest_name: None,
+            hidden_parameters: Vec::new(),
+            self_ty: None,
+            awaits_self: false,
+            has_unsized_self: false,
+            has_dyn_self: false,
+            own_name: None,
+            lifetimes: SmallVec::new(),
+            levels: Levels::new(),
+            parameters: SmallVec::new(),
+            witnesses: SmallVec::new(),
+            impl_types: Vec::new(),
+            returned: Vec::new(),
+            outlives: Vec::new(),
+            defaults: Vec::new(),
+            maybe_sized: Vec::new(),
+            inherited: 0,
+            is_copied: false,
+            facts: SmallVec::new(),
+            open_trait: None,
+            open_bounds: Vec::new(),
+            in_where_clause: Vec::new(),
+            is_body: false,
+            goals: Vec::new(),
+            reads: None,
+            binders: Binders::new(),
+            elision: Elision::Forbidden,
+            stand_ins: None,
+            tied_count: 0,
+            is_in_table: false,
+            awaits_witness: false,
+            missing_witness: None,
+            unwritten: Vec::new(),
+            assumes_needs: false,
+            site: None,
+            outer_impl: None,
+            ruled_out: Vec::new(),
+            numbers: None,
+            inert: ty::Inert::Never,
+            latest_self: None,
+            latest_lifetimes: Vec::new(),
+            type_count: 0,
+        }
+    }
+
+    pub(crate) fn has_parameters(&self) -> bool {
+        !self.parameters.is_empty()
+    }
+
+    /// Gives `Self` its meaning inside a type, a trait or an impl, whose parameters are in scope.
+    pub(crate) fn enter(&mut self, types: &mut Inference, item: &Item)
+        requires ready { IsReady self.old types.old }
+        requires item { IsOneOf (items_of self.old) item.now }
+        requires names { HasItsTraits (items_of self.old) item.now }
+        ensures { Continues self.old self.new types.old types.new }
+    {
+        let own = identity(
+            types,
+            item.generics().lifetimes().len(),
+            item.generics().levels().len(),
+            item.generics().parameters().len(),
+        );
+        let self_ty = match item.kind() {
+            ItemKind::Type(_) => Some(own.make(types, Head::Named(item.id()))),
+            ItemKind::Trait(_) => {
+                self.assume_conditions(types, item);
+                Some(types.leaf(Head::Parameter(0)))
+            }
+            ItemKind::Impl(it) => {
+                self.has_unsized_self = it.unsized_trait().is_some();
+                self.has_dyn_self = item.is_impl_for_dyn();
+                if let Some(declared) = self.items().header_bound(item) {
+                    let bound = own.apply_bound(types, item.table(), declared);
+                    let witness = own.make(types, Head::Impl(item.id()));
+                    self.push_fact(types, Fact::new(bound, witness));
+                }
+                if let Some(&first) = item.namesakes().first() {
+                    self.set_own_name(types, first, &own);
+                }
+                Some(own.apply(types, item.own_table(), it.self_ty()))
+            }
+            _ => None,
+        };
+        self.cover(types);
+        self.self_ty = self_ty;
+    }
+
+    /// The same for a type, by its id. Its parameters have to be all that is in scope.
+    pub(crate) fn enter_type(&mut self, types: &mut Inference, id: ItemId)
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        let own = self.own_arguments(types);
+        let self_ty = own.make(types, Head::Named(id));
+        self.set_self(types, self_ty);
+    }
+
+    /// This comes before the scope takes a type to hold.
+    #[inline]
+    fn cover(&mut self, types: &Inference)
+        requires { IsReady self.old types.now }
+        ensures keeps { IsOver (items_of self.old) self.new types.now }
+        ensures count { self.new.type_count ≡ count types.now.table }
+    {
+        self.type_count = types.count();
+    }
+
+    fn push_fact(&mut self, types: &Inference, fact: Fact)
+        requires ready { IsReady self.old types.now }
+        requires fact { IsFact (items_of self.old) types.now.table fact }
+        ensures { IsOver (items_of self.old) self.new types.now }
+    {
+        self.cover(types);
+        self.facts.push(fact);
+    }
+
+    pub(crate) fn set_self(&mut self, types: &Inference, ty: Ty)
+        requires ready { IsReady self.old types.now }
+        requires has { Has types.now.table ty }
+        ensures { IsOver (items_of self.old) self.new types.now }
+    {
+        self.cover(types);
+        self.self_ty = Some(ty);
+    }
+
+    pub(crate) fn add_fact(&mut self, types: &Inference, fact: Fact)
+        requires ready { IsReady self.old types.now }
+        requires fact { IsFact (items_of self.old) types.now.table fact }
+        ensures { IsOver (items_of self.old) self.new types.now }
+    {
+        let mut facts = SmallVec::from_slice(&[fact]);
+        facts.extend_from_slice(self.facts());
+        self.cover(types);
+        self.facts = facts;
+    }
+
+    /// From here on, each bound is a part of this trait, whose witness this returns.
+    pub(crate) fn open_trait(&mut self, types: &mut Inference, id: ItemId) -> Ty
+        requires ready { IsReady self.old types.old }
+        requires is_trait { HasTrait (items_of self.old) id }
+        ensures keeps { Declares self.old self.new types.old types.new }
+        ensures has { Has types.new.table result }
+    {
+        let witness = types.leaf(Head::Parameter(checked::to_u32(
+            self.parameters.len().saturating_sub(1),
+        )));
+        self.cover(types);
+        self.open_trait = Some(OpenTrait { id, witness });
+        witness
+    }
+
+    pub(crate) fn close_trait(&mut self) -> Vec<TraitBound>
+        ensures keeps { Stays self.old self.new }
+        ensures has {
+            All
+              (λ it. (it.ty.index < self.old.type_count) × HasTrait (items_of self.old) it.trait_id)
+              result
+        }
+    {
+        self.open_trait = None;
+        std::mem::replace(&mut self.open_bounds, Vec::new())
+    }
+
+    pub(crate) fn set_latest_self(&mut self, types: &Inference, latest: Option<(ItemId, Ty)>)
+        requires ready { IsReady self.old types.now }
+        requires latest { IfSome latest (λ it. Has types.now.table it.1) }
+        requires is_impl { IfSome latest (λ it. HasImpl (items_of self.old) it.0) }
+        ensures { IsOver (items_of self.old) self.new types.now }
+    {
+        self.cover(types);
+        self.latest_self = latest;
+    }
+
+    pub(crate) fn set_latest_lifetimes(&mut self, latest: Vec<Lifetime>)
+        ensures { Stays self.old self.new }
+    {
+        self.latest_lifetimes = latest;
+    }
+
+    pub(crate) fn latest_lifetimes(&self) -> &[Lifetime] {
+        &self.latest_lifetimes
+    }
+
+    pub(crate) fn latest_self(&self) -> Option<(ItemId, Ty)>
+        ensures {
+            IfSome result
+              (λ it. HasImpl (items_of self.now) it.0 × (it.1.index < self.now.type_count))
+        }
+    {
+        self.latest_self
+    }
+
+    pub(crate) fn take_numbers(&mut self) -> Numbers
+        ensures { Stays self.old self.new }
+    {
+        self.numbers.take().unwrap_or(Vec::new())
+    }
+
+    pub(crate) fn start_alias(&mut self)
+        ensures { Stays self.old self.new }
+    {
+        self.assumes_needs = self.settings().implicit_alias_bounds;
+    }
+
+    pub(crate) fn start_body(&mut self)
+        ensures { Stays self.old self.new }
+    {
+        self.is_body = true;
+
+        self.elision = Elision::Always(Lifetime::Inferred);
+    }
+
+    pub(crate) fn take_goals(&mut self, goals: &mut Vec<Goal>)
+        ensures keeps { Stays self.old self.new }
+        ensures goals { AddsGoalsAmong self.old.type_count goals.old goals.new }
+    {
+        goals.append(&mut self.goals);
+    }
+
+    pub(crate) fn definitions(&self) -> &'a Definitions
+        ensures { result.now.items ≡ (items_of self.now) }
+    {
+        self.definitions
+    }
+
+    pub(crate) fn items(&self) -> &'a Items
+        ensures { result.now ≡ (items_of self.now) }
+    {
+        self.definitions.items()
+    }
+
+    pub(crate) fn rule_out(&mut self, traits: Vec<ItemId>)
+        ensures { Stays self.old self.new }
+    {
+        self.ruled_out = traits;
+    }
+
+    pub(crate) fn item(&self, id: ItemId) -> Result<&'a Item, Error>
+        ensures has { IfOk result (λ it. IsOneOf (items_of self.now) it.now) }
+        ensures id { IfOk result (λ it. it.now.path.id ≡ id) }
+    {
+        match self.items().find_known(id) {
+            Some(item) if !self.definitions.is_stale(id) => Ok(item),
+            _ => Err(Error::Awaits(short_hash(id))),
+        }
+    }
+
+    pub(crate) fn module(&self) -> ItemId {
+        self.module
+    }
+
+    /// Whether the module has this name itself, or by a glob.
+    pub(crate) fn has_own_name(&mut self, name: &str, namespace: Namespace) -> bool
+        ensures { Stays self.old self.new }
+    {
+        self.note_name(self.module, name);
+        !matches!(
+            self.definitions
+                .names()
+                .member(self.module, name, namespace),
+            Ok(None)
+        )
+    }
+
+    /// The names of a block hide its function's parameters.
+    pub(crate) fn hide_parameters(&mut self)
+        ensures { Stays self.old self.new }
+    {
+        let mut index = 0u32;
+        while let Some(&parameter) = self.parameters.as_slice().get(index as usize) {
+            if self.is_hidden_here(parameter) {
+                self.hidden_parameters.push(index);
+            }
+            index = index.saturating_add(1);
+        }
+    }
+
+    /// Goes back to when this many were hidden.
+    pub(crate) fn show_parameters(&mut self, hidden: usize)
+        ensures { Stays self.old self.new }
+    {
+        self.hidden_parameters.truncate(hidden);
+    }
+
+    fn is_hidden_here(&mut self, parameter: Generic<'a>) -> bool
+        ensures { Stays self.old self.new }
+    {
+        match parameter {
+            Generic::Type(name) => self.has_own_name(name, Namespace::Types),
+            Generic::Const(name, _) => self.has_own_name(name, Namespace::Values),
+            Generic::Witness(..) | Generic::OwnWitness => false,
+        }
+    }
+
+    pub(crate) fn facts(&self) -> &[Fact]
+        ensures { result.now ≡ self.now.facts }
+    {
+        self.facts.as_slice()
+    }
+
+    /// What a parameter shows, if it is a witness.
+    fn fact_of_parameter(&self, types: &Inference, index: u32) -> Option<Fact>
+        requires { IsReady self.now types.now }
+        ensures { IfSome result (IsFact (items_of self.now) types.now.table) }
+    {
+        for &fact in self.facts() {
+            if types.head(fact.witness) == Head::Parameter(index) {
+                return Some(fact);
+            }
+        }
+        None
+    }
+
+    /// How many parameters the item has, besides those of its trait or impl.
+    pub(crate) fn own_count(&self) -> usize {
+        self.parameters
+            .len()
+            .saturating_sub(self.inherited as usize)
+    }
+
+    pub(crate) fn generic_count(&self) -> usize {
+        self.lifetimes.len().saturating_add(self.parameters.len())
+    }
+
+    pub(crate) fn lifetime_count(&self) -> usize {
+        self.lifetimes.len()
+    }
+
+    pub(crate) fn own_arguments(&self, types: &mut Inference) -> Arguments
+        requires { IsReady self.now types.old }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures has { HasAll types.new.table result.terms }
+    {
+        identity(
+            types,
+            self.lifetimes.len(),
+            self.levels.count(),
+            self.parameters.len(),
+        )
+    }
+
+    pub(crate) fn add_lifetime(&mut self, name: &'a str) -> Lifetime
+        ensures { Stays self.old self.new }
+    {
+        let index = checked::to_u32(self.lifetimes.len());
+        self.lifetimes.push(name);
+        Lifetime::Declared(index)
+    }
+
+    pub(crate) fn add_witness(&mut self, types: &mut Inference, bound: TraitBound) -> Ty
+        requires ready { IsReady self.old types.old }
+        requires bound { IsBound (items_of self.old) types.old.table bound }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { Has types.new.table result }
+    {
+        self.cover(types);
+        let index = self.witnesses.len();
+        self.witnesses.push(bound);
+        self.add_parameter(types, Generic::Witness(index))
+    }
+
+    pub(crate) fn add_parameter(&mut self, types: &mut Inference, parameter: Generic<'a>) -> Ty
+        requires ready { IsReady self.old types.old }
+        requires has { parameter_needs parameter ≤ length self.old.witnesses }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { Has types.new.table result }
+    {
+        let index = checked::to_u32(self.parameters.len());
+
+        self.parameters.push(parameter);
+        types.leaf(Head::Parameter(index))
+    }
+
+    pub(crate) fn assume(&mut self, types: &mut Inference, bound: TraitBound)
+        requires ready { IsReady self.old types.old }
+        requires bound { IsBound (items_of self.old) types.old.table bound }
+        ensures { Continues self.old self.new types.old types.new }
+    {
+        let items = self.items();
+        let witness = match self.open_trait {
+            Some(open) => {
+                let index = items
+                    .present_trait(open.id)
+                    .parts()
+                    .len()
+                    .saturating_add(self.open_bounds.len());
+                self.cover(types);
+                self.open_bounds.push(bound);
+                types.make(Head::Part(checked::to_u32(index)), &[], &[open.witness])
+            }
+            None => self.add_witness(types, bound),
+        };
+        self.push_fact(types, Fact::new(bound, witness));
+    }
+
+    #[inline(always)]
+    pub(crate) fn note_read(&mut self, key: ItemId)
+        ensures { Stays self.old self.new }
+    {
+        match &mut self.reads {
+            Some((list, start)) if !is_listed_from(list, *start, key) => list.push(key),
+            Some(_) => {}
+            None => self.definitions.header_reads.note(key),
+        }
+    }
+
+    /// The same for a name in a module, which is hashed only if reads are recorded.
+    #[inline]
+    pub(crate) fn note_name(&mut self, module: ItemId, name: &str)
+        ensures { Stays self.old self.new }
+    {
+        if self.records_reads() {
+            self.note_read(module.child(name));
+        }
+    }
+
+    /// The same for a name that is looked for from here outward.
+    #[inline(always)]
+    pub(crate) fn note_first_name(&mut self, name: &str)
+        ensures { Stays self.old self.new }
+    {
+        let mut scope = Some(self.module);
+        while self.records_reads()
+            && let Some(module) = scope
+        {
+            self.note_read(module.child(name));
+            scope = self.definitions.names().around_block(module);
+        }
+    }
+
+    pub(crate) fn record_reads(&mut self, list: Vec<ItemId>)
+        ensures { Stays self.old self.new }
+    {
+        let start = list.len();
+        self.reads = Some((list, start));
+    }
+
+    pub(crate) fn take_reads(&mut self) -> Option<Vec<ItemId>>
+        ensures { Stays self.old self.new }
+    {
+        Some(self.reads.take()?.0)
+    }
+}
+
+pub(crate) fn identity(
+    types: &mut Inference,
+    lifetime_count: usize,
+    level_count: usize,
+    parameter_count: usize,
+) -> Arguments
+    ensures keeps { AddsNothing types.old.table types.new.table }
+    ensures has { HasAll types.new.table result.terms }
+    ensures count { parameter_count ≤ length result.terms }
+{
+    let mut own = Arguments::new();
+    own.levels = declared_levels(level_count);
+    for index in 0..checked::to_u32(lifetime_count) {
+        own.lifetimes.push(Lifetime::Declared(index));
+    }
+    for index in 0..checked::to_u32(parameter_count) {
+        own.terms.push(types.leaf(Head::Parameter(index)));
+    }
+    own
+}
+
+fn is_listed_from(list: &[ItemId], start: usize, key: ItemId) -> bool {
+    for index in start..list.len() {
+        if list[index] == key {
+            return true;
+        }
+    }
+    false
+}

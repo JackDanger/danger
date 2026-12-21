@@ -1,0 +1,557 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads from columns in place of a switch keep what a function does. Past the switch the source
+-- walks an arm while the target walks the loads, with a Nop of the source as no step of the target
+-- and a number as one, and the two sides meet at the jump to the join.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.columns_theory.specs.Columned use
+    Column, Columned, Gives, Has, bound, done, load_of, loads_of, number, skips
+from Rattle.machine.specs.Sizes use factor, size, width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Graph use Code, End, Graph, Line, call, jump, plain, switch
+from Rattle.mid.specs.Lemmas.Pauses use at_lines
+from Rattle.mid.specs.Meaning use
+    Regs, State, address, apply, assign, effect, finish, meaning, nothing, operand, set, state,
+    step, target, test
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use
+    Addr, Base, BinOp, Cond, Index, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.simplify_theory.specs.Blocks use mem_after, next, regs_after
+from Rattle.simplify_theory.specs.Carried use Low, Reads
+from Rattle.simplify_theory.specs.Joined use Agree
+from Rattle.simplify_theory.specs.Lemmas.Blocks use Goes-to
+from Rattle.simplify_theory.specs.Lemmas.Fused use
+    apply_go, apply_no_call, apply_no_ret, apply_some, finish_go, finish_no_call, goto_no_ret
+from Rattle.simplify_theory.specs.Lemmas.Joined use
+    Agree-after, Agree-assign, Agree-update, same_Reads
+from Rattle.simplify_theory.specs.Lemmas.Lying use
+    Lie-grant, Lie-still, effect_Still, ends_ret, load_lying, sets_to, source_does
+from Rattle.simplify_theory.specs.Lemmas.Uses use same_effect, same_next, same_words
+from Rattle.simplify_theory.specs.Pooled use Lie
+from Rattle.simplify_theory.specs.Uses use All, end_inputs
+from Rattle.wide_run.specs.Calls use Calls, EachLeavesRom
+from Rattle.wide_run.specs.Lemmas.Acts use acts_differ, call_same
+from Rattle.wide_run.specs.Lemmas.Lagging use
+    Goal, Lags, Lags-refines-given, MayPause, Phase, Replies, calls, has_lines, moves as goes,
+    only_at_lines, returns, stands_still
+from Rattle.wide_run.specs.Run use
+    AreBytes, AreWords, Around, Bytes, Junk, Mem, Refinement, call as calling, go, grant, refill,
+    ret
+from RattleIntegers.Integer use pos
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use
+    Passes-ltb, eq_of_Passes-eqb, false_unless_Passes, lt_of_Passes-ltb, true_of_Passes
+from RattleLemmas.Widths use bytes
+from RattleLemmas.Words use truncate
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, length
+from native.Nat use mul_comm
+from std.Bool use Bool, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the keys
+target_outside : (lo rows : ℕ) (cases : List (ℕ × ℕ)) (o : Option ℕ) (x : ℕ)
+    → All (λ (c : ℕ × ℕ). (lo ≤ c.0) × (c.0 < lo + rows)) cases
+    → ¬ ((lo ≤ x) × (x < lo + rows))
+    → target cases o x ≡ o
+target_outside lo rows [] o x h out = refl
+target_outside lo rows (c ∷ cs) o x h out =
+    rw (false_unless_Passes (eqb c.0 x) λ t. out (rw (← eq_of_Passes-eqb c.0 x t) h.0))
+      (target_outside lo rows cs o x h.1 out)
+
+row_is : (x lo : ℕ)
+    → bin BinOp.Sub (size Size.S64) (truncate (size Size.S64) x) (truncate (size Size.S64) lo)
+      ≡ (x % 2 ^ 64 + 2 ^ 64 - lo % 2 ^ 64) % 2 ^ 64
+unfolding bin
+row_is x lo = refl
+
+below_is : (ρ : Regs) (row : Reg) (rows : ℕ)
+    → test ρ (Test.Int Cond.Ult Width.W64 (Operand.Reg row) (Operand.Imm rows))
+      ≡ ltb (ρ row.id % 2 ^ 64) (rows % 2 ^ 64)
+unfolding compare
+below_is ρ row rows = refl
+
+bound_in : (o : Option ℕ) (row : Reg) (rows loads : ℕ) (ρ : Regs)
+    → ρ row.id < rows
+    → rows < 2 ^ 64
+    → next (bound o row rows loads) ρ ≡ some loads
+bound_in none row rows loads ρ l w = refl
+bound_in (some x) row rows loads ρ l w =
+    rw (below_is ρ row rows,
+        true_of_Passes (ltb (ρ row.id % 2 ^ 64) (rows % 2 ^ 64)) (Passes-ltb _ _ omega))
+      refl
+
+bound_out : (o : Option ℕ) (row : Reg) (rows loads l : ℕ) (ρ : Regs)
+    → o ≡ some l
+    → rows ≤ ρ row.id
+    → ρ row.id < 2 ^ 64
+    → rows < 2 ^ 64
+    → next (bound o row rows loads) ρ ≡ some l
+bound_out none row rows loads l ρ e f v w = absurd (none-ne-some l e)
+bound_out (some x) row rows loads l ρ e f v w =
+    rw (below_is ρ row rows,
+        false_unless_Passes (ltb (ρ row.id % 2 ^ 64) (rows % 2 ^ 64))
+          λ t. let u = lt_of_Passes-ltb _ _ t in omega)
+      e
+
+-- ---- the loads
+abbrev at_row : Reg → Reg → Column → Addr
+at_row image row c = record {
+  base = Base.Reg image;
+  index = Index.Scaled row c.by;
+  disp = pos (16 + c.start);
+}
+
+row_address : (area : ℕ) (ρ : Regs) (image row : Reg) (c : Column)
+    → address area ρ (at_row image row c)
+      ≡ (ρ image.id + ρ row.id * factor c.by + (16 + c.start)) % 2 ^ 64
+unfolding address
+row_address area ρ image row c = refl
+
+-- row k of a column that lies among the numbers loads what it holds
+load_row : (ns : List ℕ) (image row : Reg) (area : ℕ) (ρ : Regs) (m : Mem) (c : Column) (k v : ℕ)
+    → Lie ns m
+    → Has ns c k v
+    → ρ image.id ≡ m.space.symbol 0 % 2 ^ 64
+    → ρ row.id ≡ k
+    → effect area ρ m (load_of image row c) ≡ some (set c.dst.id v)
+load_row ns image row area ρ m c k v L h hi hr =
+    let lies : m.space.symbol 0 + 16 + 8 * length ns < 2 ^ 63 = L.0 in
+    let ends : c.start + bytes (width c.w) * k + bytes (width c.w) ≤ 8 * length ns = h.1 in
+    let swap : k * bytes (width c.w) ≡ bytes (width c.w) * k = mul_comm _ _ in
+    let at_p : address area ρ (at_row image row c)
+        ≡ m.space.symbol 0 + 16 + (c.start + bytes (width c.w) * k) =
+      row_address area ρ image row c ∙ rw (hi, hr, h.0) omega in
+    load_lying ns area ρ m c.w c.dst (at_row image row c) (c.start + bytes (width c.w) * k) L ends
+      at_p
+    ∙ ap (λ (x : ℕ). some (set c.dst.id x)) (sym h.2)
+
+jump_no_ret : (G : Graph) (l : ℕ) (ρ : Regs) (area : ℕ) (m : Mem) (rs : List ℕ)
+    → ¬ (finish G (jump l) ρ area m ≡ ret rs)
+unfolding finish
+jump_no_ret G l ρ area m = goto_no_ret G ρ area m (some l)
+
+mod _ (ns : List ℕ) (G G' : Graph) (H : Columned ns G G') where
+  abbrev n₀ : ℕ
+  n₀ = H.n
+
+  abbrev edge : End
+  edge = bound H.otherwise H.row H.rows H.loads
+
+  abbrev less_lo : Inst
+  less_lo = Inst.Bin BinOp.Sub Size.S64 H.row (Operand.Reg H.on) (Operand.Imm H.lo)
+
+  abbrev row_value : Regs → ℕ
+  row_value ρ' =
+      bin BinOp.Sub (size Size.S64) (truncate (size Size.S64) (ρ' H.on.id))
+        (truncate (size Size.S64) H.lo)
+
+  -- where the source has the switch, the target has the jump to the check
+  data Ended : End → End → Type 0 where
+    alike : (e : End) → Reads n₀ (end_inputs e) → Ended e e
+    turned : Ended (switch H.on.id H.cases H.otherwise) (jump H.check)
+
+  -- both sides run the same lines, or the source is in an arm and the target at the loads for the
+  -- same row
+  data Stands (m : Mem) (ρ' : Regs) : List Line → End → List Line → End → Type 0 where
+    equal : {e e' : End} (xs : List Line) → All (Low n₀) xs → Ended e e' → Stands m ρ' xs e xs e'
+    arm : {cs : List Column} {xs : List Line} (k : ℕ)
+        → Gives ns k cs xs
+        → All (Low n₀) xs
+        → ρ' H.image.id ≡ m.space.symbol 0 % 2 ^ 64
+        → ρ' H.row.id ≡ k
+        → Stands m ρ' xs (jump H.join) (loads_of H.image H.row cs) (jump H.join)
+
+  record Related (s : State) (m : Mem) (t : State) (n : Mem) : Type 0 where
+    lines : List Line
+    end : End
+    regs : Regs
+    is : t ≡ state (lines, end) regs s.area
+    same : n ≡ m
+    lie : Lie ns m
+    agree : Agree n₀ s.regs regs
+    stands : Stands m regs s.lines s.end lines end
+
+  moved_to : {s s' t : State} {m m' n : Mem} → s ≡ s' → m ≡ m' → Related s' m' t n → Related s m t n
+  moved_to p q r = rw (p, q) r
+
+  -- a block of the source, and what the target has there
+  arrive : (m : Mem) (ρ' : Regs) (l : ℕ) (c : Code)
+      → get_elem? G.blocks l ≡ some c
+      → (c' : Code) × (get_elem? G'.blocks l ≡ some c') × Stands m ρ' c.0 c.1 c'.0 c'.1
+  arrive m ρ' l c q =
+      let used = H.low l c q in
+      elim (ℕ_discrete l H.b) [
+        | yes e ↦
+            let is : (H.lines, switch H.on.id H.cases H.otherwise) ≡ c =
+              some-injective _ c (sym H.source ∙ rw (← e) q) in
+            ((H.lines, jump H.check), rw e H.turned,
+              subst (λ (d : Code). Stands m ρ' d.0 d.1 H.lines (jump H.check)) is
+                (equal H.lines (H.low H.b _ H.source).0 turned))
+        | no ne ↦ (c, H.others l c ne q, equal c.0 used.0 (alike c.1 used.1))
+      ]
+
+  mod _ (X : Calls) (stills : EachLeavesRom X) (Q : Goal State) (may_stop : Bool) where
+    abbrev Target : State → Mem → Type 0
+    Target = Replies X (meaning G') Q (Phase.before may_stop)
+
+    abbrev Later : State → Mem → Type 0
+    Later = Replies X (meaning G') Q (Phase.before true)
+
+    abbrev Onward : (Junk → State) → Mem → Type 0
+    Onward k m' = (z : Junk) (t' : State) (n' : Mem) → Related (k z) m' t' n' → Later t' n'
+
+    -- the target's jump to the check and its Sub
+    into_check : (ρ' : Regs) (area : ℕ) (m : Mem)
+        → Later (state ([], edge) (update ρ' H.row.id (row_value ρ')) area) m
+        → Target (state ([], jump H.check) ρ' area) m
+    unfolding step effect
+    into_check ρ' area m r =
+        goes (λ z. state ([ plain less_lo ], edge) ρ' area) m
+          (Goes-to G' ρ' area m (jump H.check) H.check _ refl H.checks)
+          λ z. sets_to X G' Q [] edge ρ' area m less_lo H.row.id (row_value ρ') refl r
+
+    mod _ (ρ ρ' : Regs) (area : ℕ) (m : Mem) (lie : Lie ns m) (agree : Agree n₀ ρ ρ') where
+      abbrev z₀ : Junk
+      z₀ n = 0
+
+      on_same : (e : End)
+          → Reads n₀ (end_inputs e)
+          → (k : Junk → State) (m' : Mem) → step G [] e ρ area m ≡ go k m'
+          → Onward k m'
+          → Target (state ([], e) ρ' area) m
+      unfolding step
+      on_same e used k m' act on =
+          let (l, c, p, q, same_m, ks) = finish_go G e ρ area m k m' act in
+          let (c', q', stands) = arrive m ρ' l c q in
+          let p' : next e ρ' ≡ some l =
+            sym (same_next area ρ ρ' e (same_Reads n₀ area ρ ρ' (end_inputs e) agree used)) ∙ p in
+          goes (λ z. state c' ρ' area) m (Goes-to G' ρ' area m e l c' p' q')
+            λ z. on z _ m (
+              moved_to (ks z) same_m record {
+                lines = c'.0;
+                end = c'.1;
+                regs = ρ';
+                is = refl;
+                same = refl;
+                lie = lie;
+                agree = agree;
+                stands = stands;
+              })
+
+      -- a key outside the rows: both sides go the default way
+      outside : (l : ℕ) (c : Code) (k : Junk → State) (m' : Mem)
+          → H.otherwise ≡ some l
+          → get_elem? G.blocks l ≡ some c
+          → H.rows ≤ row_value ρ'
+          → row_value ρ' < 2 ^ 64
+          → m' ≡ m
+          → ((z : Junk) → k z ≡ state c ρ area)
+          → Onward k m'
+          → Target (state ([], jump H.check) ρ' area) m
+      outside l c k m' to q far small same_m ks on =
+          let words : H.lo + H.rows < 2 ^ 64 = H.words in
+          let high : n₀ ≤ H.row.id = H.fresh.1 in
+          let ρ₁ = update ρ' H.row.id (row_value ρ') in
+          let is_v : ρ₁ H.row.id ≡ row_value ρ' = update_same ρ' H.row.id _ in
+          let (c', q', stands) = arrive m ρ₁ l c q in
+          let p₁ : next edge ρ₁ ≡ some l =
+            bound_out H.otherwise H.row H.rows H.loads l ρ₁ to (rw is_v far) (rw is_v small)
+              omega in
+          into_check ρ' area m (
+            goes (λ z. state c' ρ₁ area) m (Goes-to G' ρ₁ area m edge l c' p₁ q')
+              λ z. on z _ m (
+                moved_to (ks z) same_m record {
+                  lines = c'.0;
+                  end = c'.1;
+                  regs = ρ₁;
+                  is = refl;
+                  same = refl;
+                  lie = lie;
+                  agree = λ r l₁. agree r l₁ ∙ sym (update_other ρ' H.row.id _ r λ e. omega);
+                  stands = stands;
+                }))
+
+      -- a key with a row: the source enters its arm, and the target the loads
+      inside : (k₀ l : ℕ) (c : Code) (k : Junk → State) (m' : Mem)
+          → k₀ < H.rows
+          → target H.cases H.otherwise (H.lo + k₀) ≡ some l
+          → get_elem? G.blocks l ≡ some c
+          → row_value ρ' ≡ k₀
+          → m' ≡ m
+          → ((z : Junk) → k z ≡ state c ρ area)
+          → Onward k m'
+          → Target (state ([], jump H.check) ρ' area) m
+      unfolding effect
+      inside k₀ l c k m' small hit q v_is same_m ks on =
+          let words : H.lo + H.rows < 2 ^ 64 = H.words in
+          let high₁ : n₀ ≤ H.image.id = H.fresh.0 in
+          let high₂ : n₀ ≤ H.row.id = H.fresh.1 in
+          let (xs, block, gives) = H.arms k₀ l small hit in
+          let c_is : c ≡ (xs, jump H.join) = some-injective c _ (sym q ∙ block) in
+          let ρ₁ = update ρ' H.row.id (row_value ρ') in
+          let start = m.space.symbol 0 % 2 ^ 64 in
+          let ρ₂ = update ρ₁ H.image.id start in
+          let is_k : ρ₁ H.row.id ≡ k₀ = update_same ρ' H.row.id _ ∙ v_is in
+          let p₁ : next edge ρ₁ ≡ some H.loads =
+            bound_in H.otherwise H.row H.rows H.loads ρ₁ (rw is_k small) omega in
+          into_check ρ' area m (
+            goes
+              (λ z.
+                state
+                  (plain (Inst.Address H.image 0) ∷ loads_of H.image H.row H.columns, jump H.join)
+                  ρ₁ area)
+              m (Goes-to G' ρ₁ area m edge H.loads _ p₁ H.loaded)
+              λ z. sets_to X G' Q _ _ ρ₁ area m (Inst.Address H.image 0) H.image.id start refl (
+                on z₀ _ m (
+                  moved_to (ks z₀ ∙ ap (λ (d : Code). state d ρ area) c_is) same_m record {
+                    lines = loads_of H.image H.row H.columns;
+                    end = jump H.join;
+                    regs = ρ₂;
+                    is = refl;
+                    same = refl;
+                    lie = lie;
+                    agree = λ r l₁.
+                        agree r l₁
+                        ∙ sym (
+                            update_other ρ₁ H.image.id _ r (λ e. omega)
+                            ∙ update_other ρ' H.row.id _ r λ e. omega);
+                    stands =
+                        arm k₀ gives (H.low l _ block).0 (update_same ρ₁ H.image.id start) (
+                          update_other ρ₁ H.image.id start H.row.id (λ e. H.fresh.2 (sym e))
+                          ∙ is_k);
+                  })))
+
+      on_switch : (k : Junk → State) (m' : Mem)
+          → step G [] (switch H.on.id H.cases H.otherwise) ρ area m ≡ go k m'
+          → Onward k m'
+          → Target (state ([], jump H.check) ρ' area) m
+      unfolding step
+      on_switch k m' act on =
+          let (l, c, p, q, same_m, ks) =
+            finish_go G (switch H.on.id H.cases H.otherwise) ρ area m k m' act in
+          let on_low : H.on.id < n₀ = (H.low H.b _ H.source).1.0 in
+          let same_on : ρ H.on.id ≡ ρ' H.on.id = agree H.on.id on_low in
+          let words : H.lo + H.rows < 2 ^ 64 = H.words in
+          let v : row_value ρ' ≡ (ρ' H.on.id % 2 ^ 64 + 2 ^ 64 - H.lo % 2 ^ 64) % 2 ^ 64 =
+            row_is (ρ' H.on.id) H.lo in
+          let away : ¬ ((H.lo ≤ ρ H.on.id % 2 ^ 64) × (ρ H.on.id % 2 ^ 64 < H.lo + H.rows))
+              → H.rows ≤ row_value ρ'
+              → Target (state ([], jump H.check) ρ' area) m =
+            λ out far.
+              outside l c k m'
+                (sym (target_outside H.lo H.rows H.cases H.otherwise _ H.keys out) ∙ p) q far omega
+                same_m ks on in
+          elim (dec_lt (ρ H.on.id % 2 ^ 64) H.lo) [
+            | yes under ↦ away (λ x. omega x.0) omega
+            | no above ↦ elim (dec_lt (ρ H.on.id % 2 ^ 64) (H.lo + H.rows)) [
+              | yes within ↦
+                  let at : H.lo + (ρ H.on.id % 2 ^ 64 - H.lo) ≡ ρ H.on.id % 2 ^ 64 = omega in
+                  inside (ρ H.on.id % 2 ^ 64 - H.lo) l c k m' omega (rw at p) q omega same_m ks on
+              | no past ↦ away (λ x. omega x.1) omega
+            ]
+          ]
+
+      on_arm : {cs : List Column} {xs : List Line} ⦃may : MayPause (has_lines xs) may_stop⦄ (k₀ : ℕ)
+          → Gives ns k₀ cs xs
+          → All (Low n₀) xs
+          → ρ' H.image.id ≡ m.space.symbol 0 % 2 ^ 64
+          → ρ' H.row.id ≡ k₀
+          → (k : Junk → State) (m' : Mem) → step G xs (jump H.join) ρ area m ≡ go k m'
+          → Onward k m'
+          → Target (state (loads_of H.image H.row cs, jump H.join) ρ' area) m
+      unfolding effect
+      on_arm k₀ done low hi hr k m' act on = on_same (jump H.join) tt k m' act on
+      on_arm k₀ (skips {cs} {xs} g) low hi hr k m' act on =
+          let (same_m, ks) =
+            source_does G ρ area m xs (jump H.join) Inst.Nop nothing k m' refl act in
+          stands_still (
+            on z₀ _ m (
+              moved_to (ks z₀) same_m record {
+                lines = loads_of H.image H.row cs;
+                end = jump H.join;
+                regs = ρ';
+                is = refl;
+                same = refl;
+                lie = lie;
+                agree = agree;
+                stands = arm k₀ g low.1 hi hr;
+              }))
+      on_arm k₀ (number {cs} {xs} c v has g) low hi hr k m' act on =
+          let (same_m, ks) =
+            source_does G ρ area m xs (jump H.join) (Inst.Move c.dst (Operand.Imm v))
+              (set c.dst.id v) k m' refl act in
+          let under : c.dst.id < n₀ = low.0.1 c.dst.id refl in
+          let high₁ : n₀ ≤ H.image.id = H.fresh.0 in
+          let high₂ : n₀ ≤ H.row.id = H.fresh.1 in
+          let ρ₁ = update ρ' c.dst.id v in
+          sets_to X G' Q _ _ ρ' area m (load_of H.image H.row c) c.dst.id v
+            (load_row ns H.image H.row area ρ' m c k₀ v lie has hi hr)
+            (on z₀ _ m (
+              moved_to (ks z₀) same_m record {
+                lines = loads_of H.image H.row cs;
+                end = jump H.join;
+                regs = ρ₁;
+                is = refl;
+                same = refl;
+                lie = lie;
+                agree = Agree-update n₀ ρ ρ' c.dst.id v agree;
+                stands =
+                    arm k₀ g low.1 (update_other ρ' c.dst.id v H.image.id (λ e. omega) ∙ hi)
+                      (update_other ρ' c.dst.id v H.row.id (λ e. omega) ∙ hr);
+              }))
+
+      on_go : (e e' : End) {xs ys : List Line} ⦃may : MayPause (has_lines xs) may_stop⦄
+          → Stands m ρ' xs e ys e'
+          → (k : Junk → State) (m' : Mem) → step G xs e ρ area m ≡ go k m'
+          → Onward k m'
+          → Target (state (ys, e') ρ' area) m
+      unfolding step
+      on_go _ _ (equal [] low (alike e used)) k m' act on = on_same e used k m' act on
+      on_go _ _ (equal [] low turned) k m' act on = on_switch k m' act on
+      on_go e e' (equal (plain i ∷ xs) low ended) k m' act on =
+          let same = same_effect area ρ ρ' m i (same_Reads n₀ area ρ ρ' _ agree low.0.0) in
+          let (ef, is, same_m, ks) = apply_go (xs, e) ρ area m (effect area ρ m i) k m' act in
+          let moved : step G' (plain i ∷ xs) e' ρ' area m
+              ≡ go (λ z. state (xs, e') (regs_after ρ' (z 0) ef) area) (mem_after m ef) =
+            ap (apply (xs, e') ρ' area m) (sym same ∙ is) ∙ apply_some (xs, e') ρ' area m ef in
+          goes (λ z. state (xs, e') (regs_after ρ' (z 0) ef) area) (mem_after m ef) moved
+            λ z. on z _ (mem_after m ef) (
+              moved_to (ks z) same_m record {
+                lines = xs;
+                end = e';
+                regs = regs_after ρ' (z 0) ef;
+                is = refl;
+                same = refl;
+                lie = Lie-still ns m (mem_after m ef) (effect_Still area ρ m i ef is) lie;
+                agree = Agree-after n₀ ρ ρ' (z 0) ef agree;
+                stands = equal xs low.1 ended;
+              })
+      on_go e e' (equal (call g args results ∷ xs) low ended) k m' act on =
+          absurd (acts_differ act tt)
+      on_go _ _ (arm k₀ g low hi hr) k m' act on = on_arm k₀ g low hi hr k m' act on
+
+      -- lines of an arm make no call and no return
+      arm_no_call : {cs : List Column} {xs : List Line} (k₀ : ℕ)
+          → Gives ns k₀ cs xs
+          → (g : ℕ) (ws : List ℕ) (k : List ℕ → Junk → State)
+          → ¬ (step G xs (jump H.join) ρ area m ≡ calling g ws k)
+      unfolding step
+      arm_no_call k₀ done g ws k act = finish_no_call G (jump H.join) ρ area m g ws k act
+      arm_no_call k₀ (skips {cs} {xs} r) g ws k act =
+          apply_no_call (xs, jump H.join) ρ area m _ g ws k act
+      arm_no_call k₀ (number {cs} {xs} c v has r) g ws k act =
+          apply_no_call (xs, jump H.join) ρ area m _ g ws k act
+
+      arm_no_ret : {cs : List Column} {xs : List Line} (k₀ : ℕ)
+          → Gives ns k₀ cs xs
+          → (rs : List ℕ) → ¬ (step G xs (jump H.join) ρ area m ≡ ret rs)
+      unfolding step
+      arm_no_ret k₀ done rs act = jump_no_ret G H.join ρ area m rs act
+      arm_no_ret k₀ (skips {cs} {xs} r) rs act = apply_no_ret (xs, jump H.join) ρ area m _ rs act
+      arm_no_ret k₀ (number {cs} {xs} c v has r) rs act =
+          apply_no_ret (xs, jump H.join) ρ area m _ rs act
+
+      on_call : (e e' : End) {xs ys : List Line}
+          → Stands m ρ' xs e ys e'
+          → (g : ℕ) (ws : List ℕ) (k : List ℕ → Junk → State)
+          → step G xs e ρ area m ≡ calling g ws k
+          → (need : X.Need g ws m)
+          → ((rs : List ℕ) (at : Bytes) (w : Around) (z : Junk) (t' : State) (n' : Mem)
+              → AreWords rs
+              → AreBytes at
+              → X.Gives g ws m need rs at w
+              → Related (k rs z) (refill m at w) t' n'
+              → Replies X (meaning G') Q (Phase.answered rs at w) t' n')
+          → Target (state (ys, e') ρ' area) m
+      unfolding step
+      on_call e e' (equal [] low ended) g ws k act need then =
+          absurd (finish_no_call G e ρ area m g ws k act)
+      on_call e e' (equal (plain i ∷ xs) low ended) g ws k act need then =
+          absurd (apply_no_call (xs, e) ρ area m (effect area ρ m i) g ws k act)
+      on_call e e' (equal (call g₀ args rs₀ ∷ xs) low ended) g ws k act need then =
+          let same = call_same act in
+          let is_g : g₀ ≡ g = same.0 in
+          let is_ws : map (operand ρ) args ≡ ws = same.1 in
+          let is_k : (λ (r : List ℕ) (z : Junk). state (xs, e) (assign ρ rs₀ r) area) ≡ k =
+            same.2 in
+          let words : map (operand ρ') args ≡ ws =
+            sym (same_words area ρ ρ' args (same_Reads n₀ area ρ ρ' args agree low.0)) ∙ is_ws in
+          let k' : List ℕ → Junk → State = λ r z. state (xs, e') (assign ρ' rs₀ r) area in
+          calls g ws k' (ap₂ (λ (h : ℕ) (v : List ℕ). calling h v k') is_g words) need
+            λ r at w z are_words are_bytes gives. then r at w z _ _ are_words are_bytes gives (
+              subst (λ (s : State). Related s (refill m at w) (k' r z) (refill m at w))
+                (ap (λ f. f r z) is_k)
+                record {
+                  lines = xs;
+                  end = e';
+                  regs = assign ρ' rs₀ r;
+                  is = refl;
+                  same = refl;
+                  lie = Lie-still ns m (refill m at w) (refl, stills g ws m need r at w gives) lie;
+                  agree = Agree-assign n₀ ρ ρ' rs₀ r agree;
+                  stands = equal xs low.1 ended;
+                })
+      on_call _ _ (arm k₀ r low hi hr) g ws k act need then = absurd (arm_no_call k₀ r g ws k act)
+
+      on_ret : (e e' : End) {xs ys : List Line}
+          → Stands m ρ' xs e ys e'
+          → (rs : List ℕ) → step G xs e ρ area m ≡ ret rs
+          → Q.Returned rs m
+          → Target (state (ys, e') ρ' area) m
+      unfolding step finish
+      on_ret _ _ (equal [] low (alike e used)) rs act q =
+          returns rs
+            (ends_ret G G' ρ ρ' area m e (same_Reads n₀ area ρ ρ' (end_inputs e) agree used) rs act)
+            q
+      on_ret _ _ (equal [] low turned) rs act q =
+          absurd (goto_no_ret G ρ area m (target H.cases H.otherwise (ρ H.on.id % 2 ^ 64)) rs act)
+      on_ret e e' (equal (plain i ∷ xs) low ended) rs act q =
+          absurd (apply_no_ret (xs, e) ρ area m (effect area ρ m i) rs act)
+      on_ret e e' (equal (call g args results ∷ xs) low ended) rs act q =
+          absurd (acts_differ act tt)
+      on_ret _ _ (arm k₀ r low hi hr) rs act q = absurd (arm_no_ret k₀ r rs act)
+
+  mod _ (X : Calls) (stills : EachLeavesRom X) (Q : Goal State) where
+    lags : Lags (meaning G) (meaning G') (at_lines G) Related X Q
+    lags = record {
+      on_go = λ s m m' t n k r act on _.
+          rw (r.is, r.same)
+            (on_go X stills Q (has_lines s.lines) s.regs r.regs s.area m r.lie r.agree s.end r.end
+              ⦃may = only_at_lines⦄ r.stands k m' act on);
+      on_call = λ s m t n g ws k r act need then.
+          rw (r.is, r.same)
+            (on_call X stills Q (has_lines s.lines) s.regs r.regs s.area m r.lie r.agree s.end r.end
+              r.stands g ws k act need then);
+      on_ret = λ s m t n rs r act q.
+          rw (r.is, r.same)
+            (on_ret X stills Q (has_lines s.lines) s.regs r.regs s.area m r.lie r.agree s.end r.end
+              r.stands rs act q);
+    }
+
+pub columned_refines :
+    (ns : List ℕ) (G G' : Graph) → Columned ns G G' → Refinement (Lie ns) (meaning G) (meaning G')
+columned_refines ns G G' H =
+    Lags-refines-given (meaning G) (meaning G') (at_lines G) (Related ns G G' H) (lags ns G G' H)
+      (Lie ns) H.area
+      λ base ws m at z lie _ fresh.
+        let m₀ = grant m base G.area at in
+        let j : Regs = λ r. z r % 2 ^ 64 in
+        let start : Related ns G G' H (state ([], jump 0) (assign j G.params ws) base) m₀
+            (state ([], jump 0) (assign j G'.params ws) base) m₀ =
+          record {
+            lines = [];
+            end = jump 0;
+            regs = assign j G'.params ws;
+            is = refl;
+            same = refl;
+            lie = Lie-grant ns m base G.area at fresh lie;
+            agree = λ r l. ap (λ ps. assign j ps ws r) (sym H.params);
+            stands = equal [] tt (alike (jump 0) tt);
+          } in
+        (z, start)

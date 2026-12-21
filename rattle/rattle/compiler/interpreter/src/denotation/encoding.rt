@@ -1,0 +1,382 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! How values are represented as bytes. See `encode` and `decode` in `Layout.antt`.
+
+ghost {
+  from Rattle.interpreter.specs.Encoding use
+    BeginsDecoding, BeginsEncoding, IsDecoding, IsEncoding, decoding, encoding
+};
+ghost {
+  from Rattle.interpreter.specs.Holding use
+    Fits, Gives, Grows, HasCount, HasShape, IsLaidOut, IsPlain, IsSettled, Owns, Sized
+};
+ghost { from Rattle.stack.specs.Machine use Goes, lifted };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+
+use crate::denotation::context::Evaluator;
+use crate::language::bytes::{self, Byte};
+use crate::language::casts::constant_value;
+use crate::language::value::{Begun, Pointer, Provenance, Value, count_held};
+use crate::machine::memory::Memory;
+use crate::outcome::{Fault, Outcome, require};
+use layout::{Concrete, View};
+use mir::Ty;
+use stack::{Machine, Step};
+
+/// A variant whose fields before `index` are in `encoded`.
+#[derive(Drop)]
+struct Encoding<'v> {
+    ty: Concrete,
+    variant: u32,
+    fields: &'v [Value],
+    repeats: u64,
+    index: usize,
+    encoded: Vec<Byte>,
+}
+
+/// The `u64` is the offset of the field that is being encoded.
+type EncodeStep<'v> = Step<Encoding<'v>, (Encoding<'v>, u64), Result<Vec<Byte>, Outcome>>;
+
+impl<'v, level l> Machine<l, Encoding<'v>> for Evaluator<'_> {
+    type Frame = (Encoding<'v>, u64);
+
+    type Value = Result<Vec<Byte>, Outcome>;
+
+    ghost contract = { lifted (encoding {l}) };
+
+    fn start(&mut self, whole: Encoding<'v>) -> EncodeStep<'v> {
+        Step::or_error(self.encode_fields(whole))
+    }
+
+    fn resume(&mut self, frame: Self::Frame, part: Self::Value) -> EncodeStep<'v> {
+        let (mut whole, offset) = frame;
+        match part {
+            Ok(part) => {
+                bytes::overwrite(&mut whole.encoded, offset, &part);
+                whole.index += 1;
+                Step::Tail(whole)
+            }
+            Err(outcome) => Step::Done(Err(outcome)),
+        }
+    }
+}
+
+/// A variant, with the fields decoded so far.
+#[derive(Drop)]
+#[partial]
+struct Decoding<'b> {
+    ty: Concrete,
+    variant: u32,
+    encoded: &'b [Byte],
+    fields: Vec<Value>,
+    /// How many fields come before the repeats.
+    listed: u64,
+    repeats: u64,
+}
+
+type DecodeStep<'b> = Step<Decoding<'b>, Decoding<'b>, Result<Value, Outcome>>;
+
+impl<'b, level l> Machine<l, Decoding<'b>> for Evaluator<'_> {
+    type Frame = Decoding<'b>;
+
+    type Value = Result<Value, Outcome>;
+
+    ghost contract = { lifted (decoding {l}) };
+
+    fn start(&mut self, whole: Decoding<'b>) -> DecodeStep<'b> {
+        Step::or_error(self.decode_fields(whole))
+    }
+
+    fn resume(&mut self, mut whole: Decoding<'b>, field: Self::Value) -> DecodeStep<'b> {
+        match field {
+            Ok(field) => {
+                whole.fields.push(field);
+                Step::Tail(whole)
+            }
+            Err(outcome) => Step::Done(Err(outcome)),
+        }
+    }
+}
+
+impl Evaluator<'_> {
+    /// A NaN with no bits gets them here. Padding is uninitialized.
+    pub(crate) fn encode<level l>(
+        &mut self,
+        ty: Concrete,
+        value: &Value,
+    ) -> Result<Vec<Byte>, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types ty × (Fits {l}) self.old.types value.now }
+        ensures {
+            (Gives {l}) self.old.types self.new.types
+              (λ known it. (Sized {l}) known ty (length it))
+              result
+        }
+    {
+        match self.begin_encoding(ty, value)? {
+            Begun::Done(encoded) => Ok(encoded),
+            Begun::Fields(whole) => stack::run(self, whole),
+        }
+    }
+
+    #[inline(always)]
+    fn begin_encoding<'v, level l>(
+        &mut self,
+        ty: Concrete,
+        value: &'v Value,
+    ) -> Result<Begun<Vec<Byte>, Encoding<'v>>, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types ty × (Fits {l}) self.old.types value.now }
+        ensures { (Gives {l}) self.old.types self.new.types ((BeginsEncoding {l}) ty) result }
+    {
+        self.check_type(value, ty)?;
+        let size = self.layout(ty)?.size();
+        self.types.has_shape(ty);
+
+        let (number, provenance) = match value {
+            Value::Unit => (0, Provenance::None),
+            Value::Bool(holds) => (*holds as u128, Provenance::None),
+            Value::Int(own, integer) => (integer.to_bits(*own), Provenance::None),
+            Value::Float(float) => (
+                float.choose_bits(&mut self.world.choices) as u128,
+                Provenance::None,
+            ),
+            Value::Pointer(pointer) => (pointer.address as u128, pointer.provenance),
+            Value::AnyBytes(_, bytes) => {
+                check_size(&mut self.world.memory, size)?;
+                let mut encoded = bytes.to_vec();
+                encoded.resize(size as usize, Byte::Uninit);
+                return Ok(Begun::Done(encoded));
+            }
+            Value::Aggregate(_, variant, fields, repeats, _) => {
+                self.check_room(value, size)?;
+                check_size(&mut self.world.memory, size)?;
+                return Ok(Begun::Fields(Encoding {
+                    ty,
+                    variant: *variant,
+                    fields,
+                    repeats: *repeats,
+                    index: 0,
+                    encoded: vec![Byte::Uninit; size as usize],
+                }));
+            }
+        };
+        Ok(Begun::Done(bytes::number_bytes(size, number, provenance)))
+    }
+
+    /// Repeats take no room in a value, but they do in its bytes.
+    fn check_room(&self, value: &Value, size: u64) -> Result<(), Outcome> {
+        let limit = self.types.max_elements();
+        if size > limit && value.count_repeated() > limit {
+            return Err(Outcome::NoRoomForArray);
+        }
+        Ok(())
+    }
+
+    fn encode_fields<'v, level l>(
+        &mut self,
+        mut whole: Encoding<'v>,
+    ) -> Result<EncodeStep<'v>, Outcome>
+        logic l
+        requires { (IsEncoding {l}) self.old.types whole }
+        ensures { IfOk result (Goes (encoding {l}) self.old whole self.new) }
+    {
+        let (ty, variant) = (whole.ty, whole.variant);
+        while let Some(value) = whole.fields.get(whole.index) {
+            let (offset, field) = self.types.field(ty, variant, whole.index as u64).unwrap();
+            match self.begin_encoding(field, value)? {
+                Begun::Done(part) => bytes::overwrite(&mut whole.encoded, offset, &part),
+                Begun::Fields(inner) => return Ok(Step::Call(inner, (whole, offset))),
+            }
+            whole.index = whole.index.saturating_add(1);
+        }
+
+        if let Some(number) = self.types.shape(ty).tag_of_variant(variant) {
+            let tag = self.types.tag(ty);
+            let part = bytes::number_bytes(tag.size(), number as u128, Provenance::None);
+            bytes::overwrite(&mut whole.encoded, tag.offset(), &part);
+        }
+        if whole.repeats > 0 {
+            bytes::write_repeats(&mut whole.encoded, whole.index, whole.repeats);
+        }
+        Ok(Step::Done(Ok(whole.encoded)))
+    }
+
+    pub(crate) fn decode<level l>(
+        &mut self,
+        ty: Concrete,
+        encoded: &[Byte],
+    ) -> Result<Value, Outcome>
+        logic l
+        requires {
+            (Owns {l}) self.old.types ty
+            × (IsLaidOut {l}) self.old.types ty
+            × (Sized {l}) self.old.types ty (length encoded.now)
+        }
+        ensures value { (Gives {l}) self.old.types self.new.types (Fits {l}) result }
+        ensures settled { IfOk result ((IsSettled {l}) self.new.types) }
+    {
+        self.decoded = 0;
+        match self.begin_decoding(ty, encoded)? {
+            Begun::Done(value) => Ok(value),
+            Begun::Fields(whole) => stack::run(self, whole),
+        }
+    }
+
+    #[inline(always)]
+    fn begin_decoding<'b, level l>(
+        &self,
+        ty: Concrete,
+        encoded: &'b [Byte],
+    ) -> Result<Begun<Value, Decoding<'b>>, Outcome>
+        logic l
+        requires {
+            (Owns {l}) self.now.types ty
+            × (IsLaidOut {l}) self.now.types ty
+            × (Sized {l}) self.now.types ty (length encoded.now)
+        }
+        ensures { IfOk result ((BeginsDecoding {l}) self.now.types) }
+    {
+        match self.types.view(ty) {
+            View::Scalar(scalar) => Ok(Begun::Done(self.read_scalar(scalar, encoded)?)),
+            View::MaybeUninit(_) => Ok(Begun::Done(Value::AnyBytes(ty, encoded.to_vec()))),
+            View::Instance(_) if self.types.is_overlaid(ty) => {
+                Ok(Begun::Done(Value::AnyBytes(ty, encoded.to_vec())))
+            }
+            View::Array(_, length) => {
+                let repeats = bytes::count_repeats(encoded, length).min(length);
+                Ok(Begun::Fields(Decoding {
+                    ty,
+                    variant: 0,
+                    encoded,
+                    fields: Vec::new(),
+                    listed: length - repeats,
+                    repeats,
+                }))
+            }
+            _ => {
+                let tag = self.types.tag(ty);
+                let tag_bytes = bytes::part(encoded, tag.offset(), tag.size());
+                let variant = self.read_variant(ty, tag_bytes)?;
+                let count = self.types.field_count(ty, variant).unwrap();
+                let omitted = if self.omits_fields(encoded.len() as u64) {
+                    count
+                } else {
+                    0
+                };
+                Ok(Begun::Fields(Decoding {
+                    ty,
+                    variant,
+                    encoded,
+                    fields: Vec::new(),
+                    listed: count - omitted,
+                    repeats: omitted,
+                }))
+            }
+        }
+    }
+
+    fn decode_fields<'b, level l>(
+        &mut self,
+        mut whole: Decoding<'b>,
+    ) -> Result<DecodeStep<'b>, Outcome>
+        logic l
+        requires { (IsDecoding {l}) self.old.types whole }
+        ensures { IfOk result (Goes (decoding {l}) self.old whole self.new) }
+    {
+        let (ty, variant) = (whole.ty, whole.variant);
+        self.check_start(&whole)?;
+        while (whole.fields.len() as u64) < whole.listed {
+            let found = self.types.field(ty, variant, whole.fields.len() as u64);
+            let (offset, field) = found.unwrap();
+            let size = self.layout(field)?.size();
+            match self.begin_decoding(field, bytes::part(whole.encoded, offset, size))? {
+                Begun::Done(value) => whole.fields.push(value),
+                Begun::Fields(inner) => return Ok(Step::Call(inner, whole)),
+            }
+        }
+        require(self.is_in_range(ty, &whole.fields)?, Fault::InvalidValue)?;
+
+        let held = count_held(&whole.fields);
+        Ok(Step::Done(Ok(Value::Aggregate(ty, variant, whole.fields, whole.repeats, held))))
+    }
+
+    /// Before the first field, there has to be room for all of them. Omitted ones have to have values.
+    fn check_start<level l>(&mut self, whole: &Decoding<'_>) -> Result<(), Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types whole.now.ty }
+        ensures { OnOk result ((Grows {l}) self.old.types self.new.types) }
+    {
+        if !whole.fields.is_empty() {
+            return Ok(());
+        }
+        self.decoded = self.decoded.saturating_add(whole.listed);
+        self.check_held(self.decoded)?;
+        if !whole.encoded.is_empty() {
+            return Ok(());
+        }
+        Ok(require(self.layout(whole.ty)?.is_inhabited(), Fault::InvalidValue)?)
+    }
+
+    fn read_scalar<level l>(&self, ty: Ty, encoded: &[Byte]) -> Result<Value, Fault>
+        logic l
+        ensures { IfOk result (IsPlain {l}) }
+    {
+        if ty == Ty::RawPointer || ty == Ty::NonNull {
+            self.world.check_pointer(encoded)?;
+        } else {
+            self.world.check_numbers(encoded)?;
+        }
+        decode_scalar(ty, encoded)
+    }
+
+    /// The variant that the tag's own bytes stand for.
+    pub(crate) fn read_variant<level l>(&self, ty: Concrete, tag: &[Byte]) -> Result<u32, Fault>
+        logic l
+        requires { (HasShape {l}) self.now.types ty }
+        ensures { IfOk result λ variant. (count : ℕ) × (HasCount {l}) self.now.types ty variant count }
+    {
+        self.world.check_pointer(tag)?;
+        let number = u64::try_from(bytes::read_number(tag)?)
+            .ok()
+            .ok_or(Fault::InvalidValue)?;
+        let variant = self
+            .types
+            .variant_of_tag(ty, number)
+            .ok_or(Fault::InvalidValue)?;
+
+        // A pointer may only show that its variant is the one with no tag.
+        if self.types.shape(ty).tag_of_variant(variant).is_some() {
+            self.world.check_numbers(tag)?;
+        }
+        Ok(variant)
+    }
+}
+
+/// A value that is mostly uninitialized may be larger than any block.
+fn check_size(memory: &mut Memory, size: u64) -> Result<(), Outcome> {
+    if memory.admits(size) {
+        Ok(())
+    } else {
+        Err(Outcome::NoRoomForArray)
+    }
+}
+
+pub(crate) fn decode_scalar<level l>(ty: Ty, encoded: &[Byte]) -> Result<Value, Fault>
+    logic l
+    ensures { IfOk result (IsPlain {l}) }
+{
+    let number = bytes::read_number(encoded)?;
+    if ty != Ty::RawPointer && ty != Ty::NonNull {
+        return constant_value(ty, number).ok_or(Fault::InvalidValue);
+    }
+
+    require(ty == Ty::RawPointer || number != 0, Fault::InvalidValue)?;
+    let address = u64::try_from(number).ok().ok_or(Fault::InvalidValue)?;
+    Ok(Value::Pointer(Pointer {
+        address,
+        provenance: bytes::read_provenance(encoded),
+    }))
+}

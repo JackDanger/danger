@@ -1,0 +1,183 @@
+// Modified by Anthropic, 2026-12-14
+
+//! An impl's header has to decide its parameters, or one associated type could have two values.
+
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTypes };
+ghost { from Rattle.types.specs.Table use Has };
+
+use crate::Error;
+use crate::bounds::is_fixed;
+use crate::built_in::Rule;
+use crate::impls::{Impls, implemented};
+use base::{SmallVec, checked};
+use types::{Head, Item, ItemKind, Lifetime, Parameter, Table, Ty};
+use walk::Preorder;
+
+/// One of an impl's parameters, by its index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Generic {
+    Lifetime(u32),
+    Other(u32),
+}
+
+type Known = SmallVec<Generic>;
+
+/// A parameter appears in the trait's arguments, or is an associated type of one that does. A
+/// lifetime has to only if one of the impl's associated types depends on it.
+pub(crate) fn check_constrained(impls: &Impls, item: &Item) -> Result<(), Error>
+    requires { HasItsTypes item.now }
+{
+    let ItemKind::Impl(header) = item.kind() else {
+        return Ok(());
+    };
+    // The solver picks this one's other arguments.
+    if let Some((trait_id, _)) = implemented(item)
+        && impls.rule(trait_id) == Some(Rule::Spelled)
+    {
+        return Ok(());
+    }
+
+    let (table, parameters) = (item.table(), item.generics().parameters());
+    let mut known = SmallVec::new();
+    match header.implements() {
+        Some(bound) => mark_arguments(table, bound, &mut known),
+        None => mark_parameters(table, header.self_ty(), &mut known),
+    }
+
+    for _ in parameters {
+        let marked = known.len();
+        for index in 0..parameters.len() {
+            if let Parameter::Witness(bound) = &parameters[index]
+                && has_known_arguments(table, *bound, &known)
+            {
+                mark(Generic::Other(checked::to_u32(index)), &mut known);
+                for &part in table.children_at(*bound) {
+                    mark_value(table, part, &mut known);
+                }
+            }
+        }
+        // The next round would mark nothing either.
+        if known.len() == marked {
+            break;
+        }
+    }
+
+    for index in 0..parameters.len() {
+        if !known
+            .as_slice()
+            .contains(&Generic::Other(checked::to_u32(index)))
+            && !matches!(&parameters[index], Parameter::Witness(_))
+        {
+            return Err(Error::UnconstrainedParameter(checked::to_u32(index)));
+        }
+    }
+
+    if let Some(bound) = header.implements() {
+        for &part in table.children_at(bound) {
+            if is_fixed(table.head_at(part)) && !is_known(table, part, &known) {
+                return Err(Error::UnconstrainedLifetime);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mark(generic: Generic, known: &mut Known) {
+    if !known.as_slice().contains(&generic) {
+        known.push(generic);
+    }
+}
+
+fn mark_head(table: &Table, ty: Ty, known: &mut Known)
+    requires { Has table.now ty }
+{
+    match table.head_at(ty) {
+        Head::Parameter(index) => mark(Generic::Other(index), known),
+        _ => mark_lifetimes(table, ty, known),
+    }
+}
+
+fn mark_lifetimes(table: &Table, ty: Ty, known: &mut Known)
+    requires { Has table.now ty }
+{
+    for &lifetime in table.lifetimes_at(ty) {
+        if let Lifetime::Declared(index) = lifetime {
+            mark(Generic::Lifetime(index), known);
+        }
+    }
+}
+
+/// A projection decides nothing about what it is taken from.
+fn mark_parameters(table: &Table, ty: Ty, known: &mut Known)
+    requires { Has table.now ty }
+{
+    let mut walk = Preorder::new(ty);
+    while let Some(part) = walk.next() {
+        if !matches!(table.head_at(part), Head::Part(_)) {
+            mark_head(table, part, known);
+            walk.enter(table.children_at(part));
+        }
+    }
+}
+
+/// A binding decides its value, once its own lifetimes are known.
+fn mark_value(table: &Table, ty: Ty, known: &mut Known)
+    requires { Has table.now ty }
+{
+    let mut binding = ty;
+    while let (Head::Binding(_), &[value]) = (table.head_at(binding), table.children_at(binding)) {
+        if !has_known_lifetimes(table, binding, known) {
+            return;
+        }
+        binding = value;
+    }
+    mark_parameters(table, binding, known);
+}
+
+/// One of a family's arguments is the outer impl's witness, which decides nothing.
+fn mark_arguments(table: &Table, bound: Ty, known: &mut Known)
+    requires { Has table.now bound }
+{
+    mark_lifetimes(table, bound, known);
+    for &argument in table.children_at(bound) {
+        if !matches!(table.head_at(argument), Head::Binding(_) | Head::Impl(_)) {
+            mark_parameters(table, argument, known);
+        }
+    }
+}
+
+/// A projection among them is known once its witness and its lifetimes are.
+fn has_known_arguments(table: &Table, bound: Ty, known: &Known) -> bool
+    requires { Has table.now bound }
+{
+    for &argument in table.children_at(bound) {
+        if !matches!(table.head_at(argument), Head::Binding(_) | Head::Impl(_))
+            && !is_known(table, argument, known)
+        {
+            return false;
+        }
+    }
+    has_known_lifetimes(table, bound, known)
+}
+
+fn is_known(table: &Table, ty: Ty, known: &Known) -> bool
+    requires { Has table.now ty }
+{
+    !table.any_part(ty, |part| match table.head_at(part) {
+        Head::Parameter(index) => !known.as_slice().contains(&Generic::Other(index)),
+        _ => !has_known_lifetimes(table, part, known),
+    })
+}
+
+fn has_known_lifetimes(table: &Table, ty: Ty, known: &Known) -> bool
+    requires { Has table.now ty }
+{
+    for &lifetime in table.lifetimes_at(ty) {
+        if let Lifetime::Declared(index) = lifetime
+            && !known.as_slice().contains(&Generic::Lifetime(index))
+        {
+            return false;
+        }
+    }
+    true
+}

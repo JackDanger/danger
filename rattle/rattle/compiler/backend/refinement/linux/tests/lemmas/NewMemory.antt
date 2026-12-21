@@ -1,0 +1,211 @@
+-- A thread that guesses where another's `mmap` will go, and stores there before the call returns.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.linux.specs.Executable use IsExecutableOf, Process, outside
+from Rattle.linux.specs.NewMemory use Avoids, IsInKernel, IsNew, WaitsForReturn, opens, stays
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, advance, advance_steps, elf_with, host, in_world, loaded, main_thread, proceed, turns,
+    turns_are_reached
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use WhenLoaded, compiled, runs_as, when_loaded
+from RattleBehaviorTests.OneCall use HarmlessCall, never_hangs
+from RattleLanguage.Options use is_some
+from X86.Base.Bits use toNat
+from X86.Base.Lts use Reachable
+from X86.Isa use x86Isa
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.State.Interrupt use Exception
+from X86.State.Translation use AccessKind, PageFaultCause, Translation
+from X86User.Abi.Elf use File
+from X86User.Linux.Interface use interface
+from X86User.Linux.Kernel use linux
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use AddressSpace, lookup
+use X86User.Machine.Closed
+from X86User.Machine.Closed use Label, ofMachine
+from X86User.Machine.Step use Activity, Step, UserStep
+from X86User.Machine.UserMachine use Thread, Threads-get, seenBy, setThread, space
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use all_below, eqb, of_all_below
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- clone(the usual flags, rsp). The parent maps a page at 0x500000, and the child stores there.
+abbrev guesses : File
+guesses = elf_with [ 0xb0, 0x38, 0xbf, 0, 0x0f, 5, 0, 0x48, 0x89, 0xe6, 0x0f, 5, 0x85, 0xc0, 0x74,
+    0x1e, 0xb8, 9, 0, 0, 0, 0xbf, 0, 0, 0x50, 0, 0xbe, 0, 0x10, 0, 0, 0xba, 3, 0, 0, 0, 0x41, 0xba,
+    0x32, 0, 0, 0, 0x0f, 5, 0xeb, 0xfe, 0x88, 4, 0x25, 0, 0, 0x50, 0, 0xeb, 0xfe ]
+
+abbrev child : ℕ
+child = 1
+
+abbrev guessed_page : ℕ
+guessed_page = 0x500
+
+abbrev place_in : Process → Option ℕ
+place_in now =
+    lookup (space linux (seenBy linux now.machine main_thread)) AccessKind.write
+      (guessed_page * 4096)
+
+abbrev steps_to_grant : Process → (most : ℕ) → ℕ
+steps_to_grant _ zero = 0
+steps_to_grant now (suc most) =
+    cond (is_some (place_in now)) 0 (suc (steps_to_grant (proceed true main_thread now) most))
+
+abbrev before_grant : Machine → Process
+before_grant first =
+    turns true main_thread (in_world first) (steps_to_grant (in_world first) 200 - 1)
+
+abbrev stepped : (slot : ℕ) → Process → Process
+stepped slot now = record now { machine = (advance slot now.machine).1 }
+
+abbrev child_steps : Process → ℕ → Process
+child_steps now zero = now
+child_steps now (suc n) = stepped child (child_steps now n)
+
+abbrev is_in_kernel : Thread interface State → Bool
+is_in_kernel (Thread.inKernel _ _) = true
+is_in_kernel _ = false
+
+abbrev has_window : Process → Bool
+has_window now = is_in_kernel (Threads-get now.threads main_thread) && is_some (place_in now)
+
+abbrev translates_there : Thread interface State → Bool
+translates_there (Thread.running _ _ (Prog.ask (Req.translate address _) _)) =
+    eqb (toNat address / 4096) guessed_page
+translates_there _ = false
+
+abbrev steps_to_store : Process → (most : ℕ) → ℕ
+steps_to_store _ zero = 0
+steps_to_store now (suc most) =
+    cond (translates_there (Threads-get now.threads child)) 0
+      (suc (steps_to_store (stepped child now) most))
+
+abbrev granted : Machine → Process
+granted first = stepped main_thread (before_grant first)
+
+abbrev at_store : Machine → Process
+at_store first = child_steps (granted first) (steps_to_store (granted first) 60)
+
+abbrev after_fault : Thread interface State → Thread interface State
+after_fault (Thread.running saved _ (Prog.ask (Req.translate _ _) next)) =
+    Thread.running saved true (next (Translation.pageFault PageFaultCause.notPresent))
+after_fault thread = thread
+
+abbrev faulted : Process → Process
+faulted now = record now {
+  machine = setThread now.machine child (after_fault (Threads-get now.threads child));
+}
+
+abbrev faults_there : Thread interface State → Bool
+faults_there (Thread.running _ _ (Prog.exit (Exit.raise (Exception.pageFault address _ _)))) =
+    eqb (toNat address / 4096) guessed_page
+faults_there _ = false
+
+record Guesses (first : Machine) : Type 0 where
+  was_free : place_in (before_grant first) ≡ none
+  was_inside : is_in_kernel (Threads-get (before_grant first).threads main_thread) ≡ true
+  is_own : (advance main_thread (before_grant first).machine).0 ≡ Activity.progress main_thread
+  lasts :
+      all_below
+        (suc (steps_to_store (granted first) 60))
+        (λ n. has_window (child_steps (granted first) n))
+      ≡ true
+  translates : translates_there (Threads-get (at_store first).threads child) ≡ true
+  still_lasts : has_window (faulted (at_store first)) ≡ true
+  faults : faults_there (Threads-get (faulted (at_store first)).threads child) ≡ true
+
+does_guess : WhenLoaded (loaded guesses) Guesses
+unfolding x86_user-specs-Proofs-Unfold-all proceed advance
+does_guess = record {
+  was_free = refl;
+  was_inside = refl;
+  is_own = refl;
+  lasts = refl;
+  translates = refl;
+  still_lasts = refl;
+  faults = refl;
+}
+
+inside : (thread : Thread interface State) → is_in_kernel thread ≡ true → IsInKernel thread
+inside (Thread.inKernel _ _) _ = tt
+inside _ never = absurd (false≢true never)
+
+found_at : (it : Option ℕ) → is_some it ≡ true → (place : ℕ) × (it ≡ some place)
+found_at (some place) _ = (place, refl)
+found_at none never = absurd (false≢true never)
+
+may_fault : (now : Process) (thread : Thread interface State)
+    → Threads-get now.threads child ≡ thread
+    → translates_there thread ≡ true
+    → (label : Label) × Closed.Step x86Isa host linux
+        (outside never_hangs)
+        now label
+        (record now { machine = setThread now.machine child (after_fault thread) })
+unfolding setThread seenBy
+may_fault _ (Thread.running _ _ (Prog.ask (Req.translate _ _) _)) same _ =
+    (_, ofMachine (Step.user same (UserStep.pageFault PageFaultCause.notPresent)))
+may_fault _ _ _ never = absurd (false≢true never)
+
+does_not_avoid : (space : AddressSpace) (thread : Thread interface State)
+    → faults_there thread ≡ true
+    → ¬ Avoids space guessed_page thread
+does_not_avoid _ (Thread.running _ _ (Prog.exit (Exit.raise (Exception.pageFault _ _ _)))) there
+      avoids =
+    avoids (grind_qf only there)
+does_not_avoid _ _ never _ = false≢true never
+
+translates_into : (space : AddressSpace) (thread : Thread interface State)
+    → translates_there thread ≡ true
+    → ¬ Avoids space guessed_page thread
+translates_into _ (Thread.running _ _ (Prog.ask (Req.translate _ _) _)) there avoids =
+    avoids (grind_qf only there)
+translates_into _ _ never _ = false≢true never
+
+mod _ (first : Machine) (it : Guesses first) where
+  abbrev IsStillNew : Process → Type 0
+  IsStillNew = IsNew host linux (outside never_hangs) (in_world first) main_thread guessed_page
+
+  stays_new : {before now : Process} {label : Label}
+      → IsStillNew before
+      → Closed.Step x86Isa host linux (outside never_hangs) before label now
+      → has_window now ≡ true
+      → IsStillNew now
+  stays_new was step window = stays was step (inside _ (grind_qf only window))
+
+  is_new : (n : ℕ)
+      → n < suc (steps_to_store (granted first) 60)
+      → IsStillNew (child_steps (granted first) n)
+  is_new zero within =
+      let window =
+        of_all_below _ (λ n. has_window (child_steps (granted first) n)) it.lasts 0 within in
+      let (place, found) = found_at (place_in (granted first)) (grind_qf only window) in
+      opens
+        (turns_are_reached true main_thread never_hangs (in_world first) (in_world first)
+          Reachable.start _)
+        (ofMachine (advance_steps main_thread (before_grant first).machine)) it.is_own
+        (inside _ it.was_inside) (AccessKind.write, guessed_page * 4096, place, refl, found,
+          λ had. cc only (had, it.was_free))
+        (inside _ (grind_qf only window))
+  is_new (suc n) within =
+      stays_new (is_new n (omega within))
+        (ofMachine (advance_steps child (child_steps (granted first) n).machine))
+        (of_all_below _ (λ n. has_window (child_steps (granted first) n)) it.lasts (suc n) within)
+
+  does_not_wait : ¬ WaitsForReturn host linux (outside never_hangs) (in_world first)
+  does_not_wait waits = does_not_avoid _ _ it.faults (
+      waits (faulted (at_store first)) child main_thread guessed_page (λ same. omega same)
+        (stays_new (is_new _ omega) (may_fault (at_store first) _ refl it.translates).1
+          it.still_lasts))
+
+  translates_too_soon : ¬ WaitsForReturn host linux (outside never_hangs) (in_world first)
+  translates_too_soon waits =
+      translates_into _ _ it.translates (
+        waits (at_store first) child main_thread guessed_page (λ same. omega same) (is_new _ omega))
+
+guessing_is_wrong : (call : HarmlessCall) → ¬ IsExecutableOf (compiled call) guesses
+guessing_is_wrong call claim =
+    let (first, found, it) = when_loaded (loaded guesses) Guesses does_guess in
+    does_not_wait first it (runs_as call guesses first found claim).waits_for_return

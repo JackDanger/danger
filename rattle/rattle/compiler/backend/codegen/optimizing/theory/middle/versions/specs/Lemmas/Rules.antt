@@ -1,0 +1,517 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the target's code keeps up with the source's, line by line.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Graph use Code, End, Graph, Line, branch, call, jump, plain, return, stuck
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, address, assign, base_of, effect, havoc, index_of, nothing, operand, set, test,
+    write
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use
+    Addr, Base, BinOp, Cond, Index, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.simplify_theory.specs.Blocks use Assert, From, Leaves, mem_after, next, regs_after
+from Rattle.simplify_theory.specs.Carried use Low, Reads
+from Rattle.simplify_theory.specs.Lemmas.Blocks use
+    end_returns, go_both, go_right, source_does, source_goes, step_both, step_call, step_left,
+    step_right
+from Rattle.simplify_theory.specs.Lemmas.Uses use
+    All-map, Same, same_address, same_effect, same_next, same_words
+from Rattle.simplify_theory.specs.Uses use All, base, end_inputs, index, inputs, of_addr
+from Rattle.versions_theory.specs.Lemmas.Alike use Matched
+from Rattle.versions_theory.specs.Lemmas.Facts use
+    After, Called, Covers, Holds-called, address_short, read-effect, stored_read
+from Rattle.versions_theory.specs.Lemmas.Room use Decides
+from Rattle.versions_theory.specs.Versioned use
+    Agree, At, Fact, Holds, Known, Knows, apart, held, reach, read, readable, tested
+from Rattle.walk_theory.specs.Lemmas.Frames use write_bytes
+from Rattle.wide_run.specs.Run use AreBytes, Mem
+from RattleIntegers.Integer use pos, ℤ
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use le_of_Passes-leb
+from RattleLemmas.Widths use of_ℤ, w64
+from RattleLemmas.Words use truncate
+from native.Bool use leb
+from native.Decide use ℕ_discrete as dec_eq
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+Knows-after : (K K' : Known) (i : Inst) (area : ℕ) (ρ : Regs) (m : Mem) (e : Effect) (z : ℕ)
+    → After K i K'
+    → Knows K area ρ m
+    → effect area ρ m i ≡ some e
+    → Knows K' area (regs_after ρ z e) (mem_after m e)
+Knows-after K K' i area ρ m e z after knows p =
+    (λ k x at. after k x at area ρ m e z knows p, bytes e p)
+  where
+    bytes : (y : Effect) → effect area ρ m i ≡ some y → AreBytes (mem_after m y).at
+    bytes nothing q = knows.1
+    bytes (set d v) q = knows.1
+    bytes (havoc d) q = knows.1
+    bytes (write m') q = write_bytes area ρ m m' i knows.1 q
+
+Knows-covered : (K K' : Known) (area : ℕ) (ρ : Regs) (m : Mem)
+    → Covers K K'
+    → Knows K area ρ m
+    → Knows K' area ρ m
+Knows-covered K K' area ρ m covers knows = (λ k x e. knows.0 k x (covers k x e), knows.1)
+
+-- ---- the lines that measure how far a write lies from the words that are held
+abbrev pub start_of : Base → Addr
+start_of b = record { base = b; index = Index.None; disp = pos 0 }
+
+abbrev pub from_gap : Reg → Index → ℤ → Addr
+from_gap d i z = record { base = Base.Reg d; index = i; disp = z }
+
+abbrev pub is_far : Reg → ℕ → Test
+is_far t most = Test.Int Cond.Uge Width.W64 (Operand.Reg t) (Operand.Imm most)
+
+measured : (b i da c dz len : ℕ)
+    → c < 2 ^ 64
+    → dz ≡ (da + (len - 1)) % 2 ^ 64
+    → ((b % 2 ^ 64 + 2 ^ 64 - c) % 2 ^ 64 + i + dz) % 2 ^ 64 ≡ reach ((b + i + da) % 2 ^ 64) len c
+measured b i da c dz len low is = omega
+
+mod _ (n : ℕ) where
+  same_Reads : (area : ℕ) (ρ ρ' : Regs) (xs : List Operand)
+      → Agree n ρ ρ'
+      → Reads n xs
+      → All (Same area ρ ρ') xs
+  same_Reads area ρ ρ' xs h =
+      All-map _ (Same area ρ ρ') xs (elim [ Operand.Reg r ↦ h r.id | Operand.Imm k ↦ λ u. refl ])
+
+  Agree-update : (ρ ρ' : Regs) (d v : ℕ) → Agree n ρ ρ' → Agree n (update ρ d v) (update ρ' d v)
+  unfolding update
+  Agree-update ρ ρ' d v h r l = rw (h r l)
+
+  Agree-after : (ρ ρ' : Regs) (k : ℕ) (e : Effect)
+      → Agree n ρ ρ'
+      → Agree n (regs_after ρ k e) (regs_after ρ' k e)
+  Agree-after ρ ρ' k nothing h = h
+  Agree-after ρ ρ' k (set d v) h = Agree-update ρ ρ' d v h
+  Agree-after ρ ρ' k (havoc d) h = Agree-update ρ ρ' d _ h
+  Agree-after ρ ρ' k (write m) h = h
+
+  Agree-assign :
+      (ρ ρ' : Regs) (rs ws : List ℕ) → Agree n ρ ρ' → Agree n (assign ρ rs ws) (assign ρ' rs ws)
+  Agree-assign ρ ρ' [] ws h = h
+  Agree-assign ρ ρ' (r ∷ rs) [] h =
+      Agree-assign (update ρ r 0) (update ρ' r 0) rs [] (Agree-update ρ ρ' r 0 h)
+  Agree-assign ρ ρ' (r ∷ rs) (w ∷ ws) h =
+      Agree-assign (update ρ r w) (update ρ' r w) rs ws (Agree-update ρ ρ' r w h)
+
+  Agree-taken : (ρ ρ' : Regs) (d : ℕ) → Agree n ρ ρ' → Agree n (update ρ d (ρ' d)) ρ'
+  Agree-taken ρ ρ' d h r l = elim (dec_eq r d) [
+    | yes is ↦ rw is (update_same ρ d (ρ' d))
+    | no other ↦ update_other ρ d (ρ' d) r other ∙ h r l
+  ]
+
+  Agree-high : (ρ ρ' : Regs) (d v : ℕ) → n ≤ d → Agree n ρ ρ' → Agree n ρ (update ρ' d v)
+  Agree-high ρ ρ' d v high h r l = h r l ∙ sym (update_other ρ' d v r λ e. omega)
+
+same_base : (area : ℕ) (ρ ρ' : Regs) (b : Base)
+    → Same area ρ ρ' (base b)
+    → base_of area ρ b ≡ base_of area ρ' b
+same_base area ρ ρ' (Base.Reg r) e = e
+same_base area ρ ρ' Base.Area e = refl
+
+same_index : (area : ℕ) (ρ ρ' : Regs) (i : Index)
+    → Same area ρ ρ' (index i)
+    → index_of area ρ i ≡ index_of area ρ' i
+same_index area ρ ρ' Index.None e = refl
+same_index area ρ ρ' (Index.Scaled r k) e = rw e refl
+
+-- what the last of the four lines gives
+gap_is : (n area : ℕ) (ρ₀ ρ₁ ρ₃ ρ₄ : Regs) (a c : Addr) (len : ℕ) (d : Reg) (z : ℤ) (x y : ℕ)
+    → Reads n (of_addr a (of_addr c []))
+    → Agree n ρ₀ ρ₁
+    → Agree n ρ₀ ρ₃
+    → Agree n ρ₀ ρ₄
+    → of_ℤ w64 z ≡ (of_ℤ w64 a.disp + (len - 1)) % 2 ^ 64
+    → x ≡ address area ρ₀ (start_of a.base)
+    → y ≡ address area ρ₁ c
+    → ρ₃ d.id ≡ bin BinOp.Sub w64 (x % 2 ^ 64) (y % 2 ^ 64)
+    → address area ρ₃ (from_gap d a.index z) ≡ reach (address area ρ₄ a) len (address area ρ₄ c)
+unfolding address bin
+gap_is n area ρ₀ ρ₁ ρ₃ ρ₄ a c len d z x y low g₁ g₃ g₄ shift ex ey ed =
+    let all = of_addr a (of_addr c []) in
+    let s₁ = same_Reads n area ρ₀ ρ₁ all g₁ low in
+    let s₃ = same_Reads n area ρ₀ ρ₃ all g₃ low in
+    let s₄ = same_Reads n area ρ₀ ρ₄ all g₄ low in
+    let C = address area ρ₀ c in
+    let at₁ : y ≡ C = ey ∙ sym (same_address area ρ₀ ρ₁ c s₁.1.1.0 s₁.1.1.1.0) in
+    let at₄ : address area ρ₄ c ≡ C = sym (same_address area ρ₀ ρ₄ c s₄.1.1.0 s₄.1.1.1.0) in
+    let b = base_of area ρ₀ a.base in
+    let i = index_of area ρ₀ a.index in
+    let short = address_short area ρ₀ c in
+    let sub : ρ₃ d.id ≡ (b % 2 ^ 64 + 2 ^ 64 - C) % 2 ^ 64 = omega in
+    rw (at₄, ← same_base area ρ₀ ρ₄ a.base s₄.0, ← same_index area ρ₀ ρ₄ a.index s₄.1.0,
+        ← same_index area ρ₀ ρ₃ a.index s₃.1.0, sub)
+      (measured b i (of_ℤ w64 a.disp) C (of_ℤ w64 z) len short shift)
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+far_enough :
+    (ρ : Regs) (t : Reg) (most : ℕ) → most < 2 ^ 64 → test ρ (is_far t most) ≡ true → most ≤ ρ t.id
+unfolding compare
+far_enough ρ t most short is =
+    let low = le_of_Passes-leb (most % 2 ^ 64) (ρ t.id % 2 ^ 64) (rw is tt) in omega
+
+-- where the source stands, by its registers
+abbrev pub Where : Type 1
+Where = Regs → Code → Type 0
+
+abbrev pub Here : Code → Where
+Here c ρ x = x ≡ c
+
+-- at the end of a block, about to go to l
+abbrev pub Bound : Graph → ℕ → Where
+Bound G l ρ x =
+    (e : End) × (x ≡ ([], e)) × (next e ρ ≡ some l) × ((c : Code) × (get_elem? G.blocks l ≡ some c))
+
+-- the line sets d to what v says
+abbrev pub Sets : Inst → Reg → (Regs → ℕ) → Type 0
+Sets j d v = (area : ℕ) (ρ : Regs) (m : Mem) → effect area ρ m j ≡ some (set d.id (v ρ))
+
+-- what is known once h has taken the word that the store wrote
+abbrev pub Renews : Known → Width → Addr → Reg → Known → Type 0
+Renews K w a h K' =
+    (area : ℕ) (ρ : Regs) (m : Mem) (v : ℕ)
+    → Knows K area ρ m
+    → read area ρ m w a ≡ some v
+    → Knows K' area (update ρ h.id v) m
+
+mod _ (G G' : Graph) (n : ℕ) (from : ℕ → Option ℕ) (known : ℕ → Known) where
+  abbrev A : ℕ → ℕ → Assert
+  A = At n from known
+
+  abbrev pub Meets : Where → Known → Code → Type 0
+  Meets P K c' =
+      (area : ℕ) (ρ ρ' : Regs) (m : Mem) (c : Code)
+      → P ρ c
+      → Agree n ρ ρ'
+      → Knows K area ρ' m
+      → From G G' A c c' area ρ ρ' m
+
+  -- the target may go to l'
+  abbrev pub Arm : Where → Known → ℕ → Type 0
+  Arm P K l' =
+      (e' : End) (area : ℕ) (ρ ρ' : Regs) (m : Mem) (c : Code)
+      → next e' ρ' ≡ some l'
+      → P ρ c
+      → Agree n ρ ρ'
+      → Knows K area ρ' m
+      → From G G' A c ([], e') area ρ ρ' m
+
+  pub Meets-covered :
+      (P : Where) (K K' : Known) (c' : Code) → Covers K K' → Meets P K' c' → Meets P K c'
+  Meets-covered P K K' c' covers meets area ρ ρ' m c at agree knows =
+      meets area ρ ρ' m c at agree (Knows-covered K K' area ρ' m covers knows)
+
+  pub Arm-onward : (P : Where) (K K' : Known) (l' : ℕ) (c' : Code)
+      → get_elem? G'.blocks l' ≡ some c'
+      → Covers K K'
+      → Meets P K' c'
+      → Arm P K l'
+  Arm-onward P K K' l' c' found covers meets e' area ρ ρ' m c goes at agree knows =
+      go_right G G' A area ρ ρ' m e' l' c c' goes found
+        (meets area ρ ρ' m c at agree (Knows-covered K K' area ρ' m covers knows))
+
+  pub Arm-lands : (K : Known) (l l' : ℕ) (c' : Code)
+      → get_elem? G'.blocks l' ≡ some c'
+      → from l' ≡ some l
+      → Covers K (known l')
+      → Arm (Bound G l) K l'
+  Arm-lands K l l' c' found is covers e' area ρ ρ' m c goes (e, at, source, (b, there)) agree
+        knows =
+      rw at (
+        go_both G G' A area ρ ρ' m e e' l l' b c' source there goes found
+          (is, agree, Knows-covered K (known l') area ρ' m covers knows))
+
+  -- each arm knows how the test came out
+  pub Meets-tests : (P : Where) (K K₁ K₂ : Known) (t : Test) (y o : ℕ)
+      → ((k : ℕ) (x : Fact) → K₁ k ≡ some x → (K k ≡ some x) ⊎ (x ≡ tested t true))
+      → ((k : ℕ) (x : Fact) → K₂ k ≡ some x → (K k ≡ some x) ⊎ (x ≡ tested t false))
+      → Arm P K₁ y
+      → Arm P K₂ o
+      → Meets P K ([], branch t y o)
+  Meets-tests P K K₁ K₂ t y o more less first second area ρ ρ' m c here agree knows =
+      elim (either (test ρ' t)) [
+        | inl is ↦
+            first (branch t y o) area ρ ρ' m c (rw is refl) here agree
+              (λ k x at. elim (more k x at) [ inl old ↦ knows.0 k x old | inr new ↦ rw new is ],
+                knows.1)
+        | inr is ↦
+            second (branch t y o) area ρ ρ' m c (rw is refl) here agree
+              (λ k x at. elim (less k x at) [ inl old ↦ knows.0 k x old | inr new ↦ rw new is ],
+                knows.1)
+      ]
+
+  -- ---- lines of both sides
+  pub Meets-same : (K K' : Known) (i : Inst) (c c' : Code)
+      → Low n (plain i)
+      → After K i K'
+      → Meets (Here c) K' c'
+      → Meets (Here (plain i ∷ c.0, c.1)) K (plain i ∷ c'.0, c'.1)
+  Meets-same K K' i c c' low after rest area ρ ρ' m x at agree knows = rw at (
+      source_does G G' A area ρ ρ' m i c _ λ e p.
+        let p' =
+          sym (same_effect area ρ ρ' m i (same_Reads n area ρ ρ' (inputs i) agree low.0)) ∙ p in
+        step_both G G' A area ρ ρ' m i i c c' e e p p' refl λ z. (z,
+          rest area _ _ _ c refl (Agree-after n ρ ρ' z e agree)
+            (Knows-after K K' i area ρ' m e z after knows p')))
+
+  pub Meets-Nop : (K : Known) (c c' : Code)
+      → Meets (Here c) K c'
+      → Meets (Here (plain Inst.Nop ∷ c.0, c.1)) K c'
+  unfolding effect
+  Meets-Nop K c c' rest area ρ ρ' m x at agree knows = rw at (
+      step_left G G' A area ρ ρ' m Inst.Nop c c' nothing 0 refl refl
+        (rest area ρ ρ' m c refl agree knows))
+
+  pub Meets-call : (K K' : Known) (g : ℕ) (args : List Operand) (results : List ℕ) (c c' : Code)
+      → Low n (call g args results)
+      → Called K results K'
+      → Meets (Here c) K' c'
+      → Meets (Here (call g args results ∷ c.0, c.1)) K (call g args results ∷ c'.0, c'.1)
+  Meets-call K K' g args results c c' low left rest area ρ ρ' m x at agree knows = rw at (
+      step_call G G' A area ρ ρ' m g args args results results c c'
+        (sym (same_words area ρ ρ' args (same_Reads n area ρ ρ' args agree low)))
+        λ ws bytes z words small.
+          rest area _ _ _ c refl (Agree-assign n ρ ρ' results ws agree)
+            (λ k y e.
+                Holds-called area ρ' m _ y results ws (left k y e).1 (knows.0 k y (left k y e).0),
+              small))
+
+  -- the target moves what the source loads
+  pub Meets-held : (K K' : Known) (k : ℕ) (w : Width) (d h : Reg) (a : Addr) (c c' : Code)
+      → Low n (plain (Inst.Load w d a))
+      → K k ≡ some (held w a h)
+      → After K (Inst.Load w d a) K'
+      → Meets (Here c) K' c'
+      → Meets
+          (Here (plain (Inst.Load w d a) ∷ c.0, c.1))
+          K
+          (plain (Inst.Move d (Operand.Reg h)) ∷ c'.0, c'.1)
+  unfolding effect
+  Meets-held K K' k w d h a c c' low at after rest area ρ ρ' m x here agree knows =
+      let i = Inst.Load w d a in
+      let e = set d.id (ρ' h.id) in
+      let p' : effect area ρ' m i ≡ some e = read-effect area ρ' m w d a _ (knows.0 k _ at) in
+      let p = same_effect area ρ ρ' m i (same_Reads n area ρ ρ' (inputs i) agree low.0) ∙ p' in
+      rw here (
+        step_both G G' A area ρ ρ' m i (Inst.Move d (Operand.Reg h)) c c' e e p refl refl λ z. (z,
+          rest area _ _ _ c refl (Agree-after n ρ ρ' z e agree)
+            (Knows-after K K' i area ρ' m e z after knows p')))
+
+  -- the target moves from another register, which holds the same
+  pub Meets-moved : (K K' : Known) (d r h : Reg) (c c' : Code)
+      → Low n (plain (Inst.Move d (Operand.Reg r)))
+      → Matched K r h
+      → After K (Inst.Move d (Operand.Reg r)) K'
+      → Meets (Here c) K' c'
+      → Meets
+          (Here (plain (Inst.Move d (Operand.Reg r)) ∷ c.0, c.1))
+          K
+          (plain (Inst.Move d (Operand.Reg h)) ∷ c'.0, c'.1)
+  unfolding effect
+  Meets-moved K K' d r h c c' low alike after rest area ρ ρ' m x here agree knows =
+      let i = Inst.Move d (Operand.Reg r) in
+      let e = set d.id (ρ' h.id) in
+      let p' : effect area ρ' m i ≡ some e = rw (← alike area ρ' m knows) refl in
+      let p = same_effect area ρ ρ' m i (same_Reads n area ρ ρ' (inputs i) agree low.0) ∙ p' in
+      rw here (
+        step_both G G' A area ρ ρ' m i (Inst.Move d (Operand.Reg h)) c c' e e p refl refl λ z. (z,
+          rest area _ _ _ c refl (Agree-after n ρ ρ' z e agree)
+            (Knows-after K K' i area ρ' m e z after knows p')))
+
+  -- the target leaves out a load of what the register holds
+  pub Meets-kept : (K : Known) (k : ℕ) (w : Width) (d : Reg) (a : Addr) (c c' : Code)
+      → Low n (plain (Inst.Load w d a))
+      → K k ≡ some (held w a d)
+      → Meets (Here c) K c'
+      → Meets (Here (plain (Inst.Load w d a) ∷ c.0, c.1)) K c'
+  Meets-kept K k w d a c c' low at rest area ρ ρ' m x here agree knows =
+      let i = Inst.Load w d a in
+      let e = set d.id (ρ' d.id) in
+      let p' : effect area ρ' m i ≡ some e = read-effect area ρ' m w d a _ (knows.0 k _ at) in
+      let p = same_effect area ρ ρ' m i (same_Reads n area ρ ρ' (inputs i) agree low.0) ∙ p' in
+      rw here (
+        step_left G G' A area ρ ρ' m i c c' e 0 p refl
+          (rest area _ ρ' m c refl (Agree-taken n ρ ρ' d.id agree) knows))
+
+  -- ---- lines of the target alone
+  pub Meets-renewed :
+      (K K₁ K' : Known) (w : Width) (a : Addr) (v : Operand) (j : Inst) (h : Reg) (c c' : Code)
+      → Low n (plain (Inst.Store w a v))
+      → n ≤ h.id
+      → Sets j h (λ ρ. truncate (width w) (operand ρ v))
+      → After K (Inst.Store w a v) K₁
+      → Renews K₁ w a h K'
+      → Meets (Here c) K' c'
+      → Meets
+          (Here (plain (Inst.Store w a v) ∷ c.0, c.1))
+          K
+          (plain (Inst.Store w a v) ∷ plain j ∷ c'.0, c'.1)
+  Meets-renewed K K₁ K' w a v j h c c' low high sets after renews rest area ρ ρ' m x at agree
+        knows =
+      let i = Inst.Store w a v in
+      rw at (
+        source_does G G' A area ρ ρ' m i c _ λ e p.
+          let p' =
+            sym (same_effect area ρ ρ' m i (same_Reads n area ρ ρ' (inputs i) agree low.0)) ∙ p in
+          let (is, gives) = stored_read area ρ' m w a v e p' in
+          let m₁ = mem_after m e in
+          let u = truncate (width w) (operand ρ' v) in
+          let q : effect area ρ' m i ≡ some (write m₁) = p' ∙ ap some is in
+          step_both G G' A area ρ ρ' m i i c (plain j ∷ c'.0, c'.1) (write m₁) (write m₁)
+            (p ∙ ap some is) q refl
+            λ z. (z,
+              step_right G G' A area ρ ρ' m₁ j c c' (set h.id u) (sets area ρ' m₁) refl λ y.
+                rest area ρ _ m₁ c refl (Agree-high n ρ ρ' h.id u high agree) (
+                  renews area ρ' m₁ u (Knows-after K K₁ i area ρ' m (write m₁) z after knows q)
+                    gives)))
+
+  pub Meets-loads : (P : Where) (K K' : Known) (k : ℕ) (w : Width) (h : Reg) (a : Addr) (c' : Code)
+      → n ≤ h.id
+      → K k ≡ some (readable w a)
+      → After K (Inst.Load w h a) K'
+      → Meets P K' c'
+      → Meets P K (plain (Inst.Load w h a) ∷ c'.0, c'.1)
+  Meets-loads P K K' k w h a c' high at after rest area ρ ρ' m c here agree knows =
+      let (v, gives) = knows.0 k _ at in
+      let p = read-effect area ρ' m w h a v gives in
+      step_right G G' A area ρ ρ' m (Inst.Load w h a) c c' (set h.id v) p refl λ z.
+        rest area ρ _ m c here (Agree-high n ρ ρ' h.id v high agree)
+          (Knows-after K K' (Inst.Load w h a) area ρ' m (set h.id v) z after knows p)
+
+  pub Meets-sets : (P : Where) (K K' : Known) (j : Inst) (d : Reg) (v : Regs → ℕ) (c' : Code)
+      → n ≤ d.id
+      → Sets j d v
+      → After K j K'
+      → Meets P K' c'
+      → Meets P K (plain j ∷ c'.0, c'.1)
+  Meets-sets P K K' j d v c' high sets after rest area ρ ρ' m c here agree knows =
+      step_right G G' A area ρ ρ' m j c c' (set d.id (v ρ')) (sets area ρ' m) refl λ z.
+        rest area ρ _ m c here (Agree-high n ρ ρ' d.id (v ρ') high agree)
+          (Knows-after K K' j area ρ' m (set d.id (v ρ')) z after knows (sets area ρ' m))
+
+  -- The target measures how far the write at a lies from c, and goes to y if that is far enough.
+  -- There it knows K₄ and that, and else K₄.
+  pub Meets-measured :
+      (P : Where) (K K₁ K₂ K₃ K₄ K₅ : Known) (a c : Addr) (len span : ℕ) (r s d t : Reg) (z : ℤ)
+      (y o : ℕ)
+      → (n ≤ r.id) × (n ≤ s.id) × (n ≤ d.id) × (n ≤ t.id)
+      → ¬ (r.id ≡ s.id)
+      → Reads n (of_addr a (of_addr c []))
+      → of_ℤ w64 z ≡ (of_ℤ w64 a.disp + (len - 1)) % 2 ^ 64
+      → span + (len - 1) < 2 ^ 64
+      → After K (Inst.Lea r (start_of a.base)) K₁
+      → After K₁ (Inst.Lea s c) K₂
+      → After K₂ (Inst.Bin BinOp.Sub Size.S64 d (Operand.Reg r) (Operand.Reg s)) K₃
+      → After K₃ (Inst.Lea t (from_gap d a.index z)) K₄
+      → ((k : ℕ) (x : Fact) → K₅ k ≡ some x → (K₄ k ≡ some x) ⊎ (x ≡ apart a len c span))
+      → Arm P K₅ y
+      → Arm P K₄ o
+      → Meets P K ([ plain (Inst.Lea r (start_of a.base)), plain (Inst.Lea s c),
+            plain (Inst.Bin BinOp.Sub Size.S64 d (Operand.Reg r) (Operand.Reg s)),
+            plain (Inst.Lea t (from_gap d a.index z)) ],
+          branch (is_far t (span + (len - 1))) y o)
+  unfolding effect
+  Meets-measured P K K₁ K₂ K₃ K₄ K₅ a c len span r s d t z y o high other low shift short a₁ a₂ a₃
+        a₄ more far near area ρ ρ₀ m x here agree knows =
+      let e = branch (is_far t (span + (len - 1))) y o in
+      let i₁ = Inst.Lea r (start_of a.base) in
+      let i₂ = Inst.Lea s c in
+      let i₃ = Inst.Bin BinOp.Sub Size.S64 d (Operand.Reg r) (Operand.Reg s) in
+      let i₄ = Inst.Lea t (from_gap d a.index z) in
+      let v₁ = address area ρ₀ (start_of a.base) in
+      let ρ₁ = update ρ₀ r.id v₁ in
+      let v₂ = address area ρ₁ c in
+      let ρ₂ = update ρ₁ s.id v₂ in
+      let v₃ = bin BinOp.Sub w64 (ρ₂ r.id % 2 ^ 64) (ρ₂ s.id % 2 ^ 64) in
+      let ρ₃ = update ρ₂ d.id v₃ in
+      let v₄ = address area ρ₃ (from_gap d a.index z) in
+      let ρ₄ = update ρ₃ t.id v₄ in
+      let g₁ = Agree-high n ρ₀ ρ₀ r.id v₁ high.0 λ q l. refl in
+      let g₂ = Agree-high n ρ₀ ρ₁ s.id v₂ high.1 g₁ in
+      let g₃ = Agree-high n ρ₀ ρ₂ d.id v₃ high.2 g₂ in
+      let g₄ = Agree-high n ρ₀ ρ₃ t.id v₄ high.3 g₃ in
+      let agree₄ : Agree n ρ ρ₄ = λ q l. agree q l ∙ g₄ q l in
+      let k₄ =
+        Knows-after K₃ K₄ i₄ area ρ₃ m (set t.id v₄) 0 a₄
+          (Knows-after K₂ K₃ i₃ area ρ₂ m (set d.id v₃) 0 a₃
+            (Knows-after K₁ K₂ i₂ area ρ₁ m (set s.id v₂) 0 a₂
+              (Knows-after K K₁ i₁ area ρ₀ m (set r.id v₁) 0 a₁ knows refl) refl)
+            refl)
+          refl in
+      let length : ρ₄ t.id ≡ reach (address area ρ₄ a) len (address area ρ₄ c) =
+        update_same ρ₃ t.id v₄
+        ∙ gap_is n area ρ₀ ρ₁ ρ₃ ρ₄ a c len d z (ρ₂ r.id) (ρ₂ s.id) low g₁ g₃ g₄ shift
+            (update_other ρ₁ s.id v₂ r.id other ∙ update_same ρ₀ r.id v₁) (update_same ρ₁ s.id v₂)
+            (update_same ρ₂ d.id v₃) in
+      let goes : From G G' A x ([], e) area ρ ρ₄ m =
+        elim (either (test ρ₄ (is_far t (span + (len - 1))))) [
+          | inl is ↦
+              far e area ρ ρ₄ m x (rw is refl) here agree₄
+                (λ k f at. elim (more k f at) [
+                  | inl old ↦ k₄.0 k f old
+                  | inr new ↦ rw (new, ← length) (far_enough ρ₄ t _ short is)
+                ],
+                  k₄.1)
+          | inr is ↦ near e area ρ ρ₄ m x (rw is refl) here agree₄ k₄
+        ] in
+      step_right G G' A area ρ ρ₀ m i₁ x ([ plain i₂, plain i₃, plain i₄ ], e) (set r.id v₁) refl
+        refl
+        λ z₁.
+          step_right G G' A area ρ ρ₁ m i₂ x ([ plain i₃, plain i₄ ], e) (set s.id v₂) refl refl
+            λ z₂.
+              step_right G G' A area ρ ρ₂ m i₃ x ([ plain i₄ ], e) (set d.id v₃) refl refl
+                λ z₃. step_right G G' A area ρ ρ₃ m i₄ x ([], e) (set t.id v₄) refl refl λ z₄. goes
+
+  -- ---- ends
+  pub Meets-ends : (K : Known) (e e' : End)
+      → Leaves e
+      → Reads n (end_inputs e)
+      → ((ρ' : Regs) (l : ℕ)
+          → next e ρ' ≡ some l
+          → (l' : ℕ) × (next e' ρ' ≡ some l') × Arm (Bound G l) K l')
+      → Meets (Here ([], e)) K ([], e')
+  Meets-ends K e e' leaves low alike area ρ ρ' m x at agree knows = rw at (
+      source_goes G G' A area ρ ρ' m e _ leaves λ l c p q.
+        let p' =
+          sym (same_next area ρ ρ' e (same_Reads n area ρ ρ' (end_inputs e) agree low)) ∙ p in
+        let (l', goes, arm) = alike ρ' l p' in
+        arm e' area ρ ρ' m ([], e) goes (e, refl, p, (c, q)) agree knows)
+
+  -- the target leaves out a test whose outcome is known
+  pub Meets-decided : (K : Known) (t : Test) (out : Bool) (y o l' : ℕ)
+      → Reads n (end_inputs (branch t y o))
+      → Decides K t out
+      → Arm (Bound G (cond out y o)) K l'
+      → Meets (Here ([], branch t y o)) K ([], jump l')
+  Meets-decided K t out y o l' low decides arm area ρ ρ' m x at agree knows = rw at (
+      source_goes G G' A area ρ ρ' m (branch t y o) _ tt λ l c p q.
+        let there =
+          same_next area ρ ρ' (branch t y o)
+            (same_Reads n area ρ ρ' (end_inputs (branch t y o)) agree low) in
+        let goes : next (branch t y o) ρ ≡ some (cond out y o) =
+          there ∙ rw (decides area ρ' m knows) refl in
+        let is : l ≡ cond out y o = some-injective _ _ (sym p ∙ goes) in
+        arm (jump l') area ρ ρ' m ([], branch t y o) refl
+          (branch t y o, refl, goes, (c, rw (← is) q)) agree knows)
+
+  pub Meets-returns :
+      (K : Known) (vs : List Operand) → Reads n vs → Meets (Here ([], return vs)) K ([], return vs)
+  Meets-returns K vs low area ρ ρ' m x at agree knows = rw at (
+      end_returns G G' A area ρ ρ' m vs vs
+        (sym (same_words area ρ ρ' vs (same_Reads n area ρ ρ' vs agree low))))

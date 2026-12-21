@@ -1,0 +1,125 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel's simple loops, where `hlevel` needs the induction hypothesis. Those that run a
+-- call's own code are in `Calls`.
+
+from Prim.Native.Nat use ℕ
+from RattleX86Process.Proofs.Rules use
+    Proceeds-if_applied, Proceeds_then, kernel_operations, structure_rules
+from RattleX86Process.Replies use Anything, Proceeds
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat
+from X86.Init use List, [], addNat, eqBits, eqList, eqNat, eqOption, suc, zero, ◌==◌, ◌∷◌
+from X86.Machine.Memory use eqAgent
+from X86.State.Regs use Gpr, UserRegs
+from X86.State.Translation use AccessKind
+from X86User.Abi.Sysno use eqSysno
+from X86User.Linux.Execve.Call use countPointers, pinStrings, readPointer
+from X86User.Linux.External.Marshal use pinIovecs, pinString, readNow, rereadTime, scatter
+from X86User.Linux.Interface use SyscallReply, eqArg
+from X86User.Linux.Mm.Freed use borrowFreed, reuseFreed
+from X86User.Linux.Mm.PageRange use address
+from X86User.Linux.Monad use M, inAnyOrder, mapM, pinRead, storeEach
+use X86User.Linux.Robust
+from X86User.Linux.Robust use loadWord, walkRobustList
+from X86User.Linux.Vdso use clobberRegs, takeFreed
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+
+mod _ {Good : SyscallReply → Type 0} where
+  pub Proceeds-inAnyOrder : (visit : ℕ → M Unit) (left : ℕ) (threads : List ℕ)
+      → ((thread : ℕ) → Proceeds Good Anything (visit thread))
+      → Proceeds Good Anything (inAnyOrder visit threads left)
+  unfolding kernel_operations inAnyOrder
+  Proceeds-inAnyOrder _ zero _ _ = Proceeds.returns tt
+  Proceeds-inAnyOrder visit (suc left) _ each =
+      hlevel (λ (rest : List ℕ). Proceeds-inAnyOrder visit left rest each, structure_rules)
+
+  pub Proceeds-mapM : {A B : Type 0} (convert : A → M B) (items : List A)
+      → ((item : A) → Proceeds Good Anything (convert item))
+      → Proceeds Good Anything (mapM convert items)
+  unfolding kernel_operations mapM
+  Proceeds-mapM _ [] _ = Proceeds.returns tt
+  Proceeds-mapM convert (_ ∷ rest) each = hlevel (Proceeds-mapM convert rest each, structure_rules)
+
+  pub Proceeds-storeEach : (byte : M Byte) (address : U64) (size : ℕ)
+      → Proceeds Good Anything byte
+      → Proceeds Good Anything (storeEach byte address size)
+  unfolding kernel_operations storeEach
+  Proceeds-storeEach _ _ zero _ = Proceeds.returns tt
+  Proceeds-storeEach byte address (suc size) each =
+      hlevel (Proceeds-storeEach byte address size each, structure_rules)
+
+  pub Proceeds-scatter :
+      (buffers : List Buffer) (bytes : List Byte) → Proceeds Good Anything (scatter bytes buffers)
+  unfolding kernel_operations scatter
+  Proceeds-scatter [] _ = Proceeds.returns tt
+  Proceeds-scatter (_ ∷ rest) _ = hlevel (Proceeds-scatter rest, structure_rules)
+
+  pub Proceeds-pinString : (left : ℕ) (address : U64) (seen : List Byte)
+      → Proceeds Good Anything (pinString address seen left)
+  unfolding kernel_operations pinString
+  Proceeds-pinString zero _ _ = Proceeds.returns tt
+  Proceeds-pinString (suc left) _ _ = hlevel (Proceeds-pinString left, structure_rules)
+
+  pub Proceeds-pinIovecs : (left : ℕ) (address : U64) (kind : AccessKind)
+      → Proceeds Good Anything (pinIovecs address kind left)
+  unfolding kernel_operations pinIovecs
+  Proceeds-pinIovecs zero _ _ = Proceeds.returns tt
+  Proceeds-pinIovecs (suc left) _ _ = hlevel (Proceeds-pinIovecs left, structure_rules)
+
+  pub Proceeds-rereadTime : (left : ℕ) (address : U64) (time : List Byte)
+      → Proceeds Good Anything (rereadTime address time left)
+  unfolding kernel_operations rereadTime readNow
+  Proceeds-rereadTime zero _ _ = Proceeds.returns tt
+  Proceeds-rereadTime (suc left) _ _ = hlevel (Proceeds-rereadTime left, structure_rules)
+
+  pub Proceeds-readPointer :
+      (address : U64) (index : ℕ) → Proceeds Good Anything (readPointer address index)
+  unfolding kernel_operations readPointer readNow
+  Proceeds-readPointer address _ =
+      Proceeds_then
+        (Proceeds-if_applied (Bits.field address 0 3 == 0) readNow pinRead _ 8
+          (hlevel structure_rules) (hlevel structure_rules))
+        (hlevel structure_rules)
+
+  pub Proceeds-countPointers : (left : ℕ) (address : U64) (seen : ℕ)
+      → Proceeds Good Anything (countPointers address seen left)
+  unfolding kernel_operations countPointers
+  Proceeds-countPointers zero _ _ = Proceeds.returns tt
+  Proceeds-countPointers (suc left) _ _ =
+      hlevel (Proceeds-countPointers left, Proceeds-readPointer, structure_rules)
+
+  pub Proceeds-pinStrings : (count : ℕ) (address : U64) (later : List (List Byte))
+      → Proceeds Good Anything (pinStrings address later count)
+  unfolding kernel_operations pinStrings
+  Proceeds-pinStrings zero _ _ = Proceeds.returns tt
+  Proceeds-pinStrings (suc count) _ _ =
+      hlevel (Proceeds-pinStrings count, Proceeds-readPointer, Proceeds-pinString, structure_rules)
+
+  pub Proceeds-walkRobustList : (visit : U64 → M Unit) (left : ℕ) (entry head : U64)
+      → ((entry : U64) → Proceeds Good Anything (visit entry))
+      → Proceeds Good Anything (walkRobustList entry head visit left)
+  unfolding kernel_operations walkRobustList loadWord Robust.probe
+  Proceeds-walkRobustList _ zero _ _ _ = Proceeds.returns tt
+  Proceeds-walkRobustList visit (suc left) _ head each =
+      hlevel (λ (next : U64). Proceeds-walkRobustList visit left next head each, structure_rules)
+
+  pub Proceeds-clobberRegs : (registers : List Gpr) (context : UserRegs)
+      → Proceeds Good Anything (clobberRegs context registers)
+  unfolding kernel_operations clobberRegs
+  Proceeds-clobberRegs [] _ = Proceeds.returns tt
+  Proceeds-clobberRegs (_ ∷ rest) _ = hlevel (Proceeds-clobberRegs rest, structure_rules)
+
+  pub Proceeds-takeFreed :
+      (left : ℕ) (pages : List ℕ) → Proceeds Good Anything (takeFreed pages left)
+  unfolding kernel_operations takeFreed borrowFreed reuseFreed
+  Proceeds-takeFreed zero _ = Proceeds.returns tt
+  Proceeds-takeFreed (suc left) _ = hlevel (Proceeds-takeFreed left, structure_rules)
+
+pub ruleset loop_rules = (structure_rules, Proceeds-inAnyOrder, Proceeds-mapM, Proceeds-storeEach,
+    Proceeds-scatter, Proceeds-pinString, Proceeds-pinIovecs, Proceeds-rereadTime,
+    Proceeds-readPointer, Proceeds-countPointers, Proceeds-pinStrings, Proceeds-walkRobustList,
+    Proceeds-clobberRegs, Proceeds-takeFreed)

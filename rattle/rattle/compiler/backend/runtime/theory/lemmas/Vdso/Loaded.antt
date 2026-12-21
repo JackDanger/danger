@@ -1,0 +1,229 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where Linux has mapped the vDSO, if anywhere.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use wrap
+from Rattle.linux.specs.Vdso use ListsClock
+from Rattle.runtime_theory.specs.Lemmas.Bridge use Implies
+from Rattle.runtime_theory.specs.Lemmas.Environment use byte_or_zero, ram_of
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Page use HasLibrary
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Search use clock_name
+from RattleLanguage.Bytes use Range, in_range, range
+from X86.Base.Bits use ofNat, toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Init use eqBits, eqNat, eqOption, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use eq_of_beq
+use X86.Std.BitVec
+from X86.Std.List use all, filter, lookup, map
+from X86User.Abi.Elf use File, File-get, findSymbol
+from X86User.Abi.ElfNumbers use AT_SYSINFO_EHDR
+from X86User.Abi.Sysno use Sysno, clock_gettime, eqSysno
+from X86User.Abi.Vdso use vdsoNames, vdsoPrefix
+from X86User.Linux.Execve.Loaded use
+    Launch, ProcessImage, ProcessImage-HasVdso, ProcessImage-MappedAs, ProcessImage-Valid,
+    ProcessImage-VdsoAt, ProcessImage-machine, ProcessImage-state, State-pageIn, Vdso-entriesAt,
+    WellFormed
+from X86User.Linux.Host use Vdso-valid, vdsoSymbol
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.State
+from X86User.Linux.State use Boot, Vdso, Vdso-image
+from X86User.Machine.Interface use U64
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_clock_call : Option Sysno → Bool
+is_clock_call (some clock_gettime) = true
+is_clock_call _ = false
+
+pub which_call : (it : Option Sysno) → is_clock_call it ≡ true → it ≡ some clock_gettime
+which_call (some clock_gettime) _ = refl
+which_call _ never = cc only never
+
+mod _ (process : ProcessImage) (bytes : Range) where
+  abbrev pub is_entry_in : (address : ℕ) → Bool
+  is_entry_in address =
+      in_range bytes address && is_clock_call (lookup (ofNat 64 address) process.vdsoEntries)
+
+  abbrev pub IsClockIf : (Needed : Type 0) (address : ℕ) → Type 0
+  IsClockIf Needed address = Needed → eqb address 0 || is_entry_in address ≡ true
+
+pub record MappedVdso (process : ProcessImage) : Type 0 where
+  pub bytes : Range
+  pub is_mapped : (address : ℕ)
+      → in_range bytes address ≡ true
+      → (PageRange.contains process.vdso (address / 4096) ≡ true)
+        × ProcessImage-MappedAs process address false false
+  pub is_low :
+      (address : ℕ) → in_range bytes address ≡ true → 4096 ≤ address × address + 4096 < 2 ^ 47
+
+abbrev pub IsAnnounced : (process : ProcessImage) (bytes : Range) (Needed : Type 0) → Type 0
+IsAnnounced process bytes Needed =
+    (fixed : ℕ → Bool)
+    → Implies (in_range bytes) fixed
+    → (it : U64 × U64) → it ∈ process.auxv
+    → toNat it.0 ≡ 33
+    → HasLibrary fixed (ram_of process) (IsClockIf process bytes Needed) (toNat it.1)
+
+is_the_key : (key : U64) → toNat key ≡ 33 → key ≡ AT_SYSINFO_EHDR
+is_the_key key same = BitVec.ext key _ (same ∙ sym (BitVec.toNat_ofNat 64 33))
+
+stays_in : {A : Type 0} {it : A} (test : A → Bool) (items : List A)
+    → it ∈ items
+    → test it ≡ true
+    → it ∈ filter test items
+stays_in _ _ ◌∈◌.head passes = rw passes ◌∈◌.head
+stays_in {it} test (first ∷ rest) (◌∈◌.tail member) passes =
+    let later = stays_in test rest member passes in
+    let either : (b : Bool) → test first ≡ b → it ∈ filter test (first ∷ rest) = elim [
+      | true ↦ λ kept. rw kept (◌∈◌.tail later)
+      | false ↦ λ dropped. rw dropped later
+    ] in
+    either _ refl
+
+is_the_one : {A : Type 0} {it only : A} → it ∈ [ only ] → it ≡ only
+is_the_one ◌∈◌.head = refl
+is_the_one (◌∈◌.tail never) = elim never [ ]
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both _ _ it = grind_qf only it
+
+abbrev is_tied : Vdso → (entry : ℕ × Sysno) → Bool
+is_tied vdso it =
+    vdsoSymbol (Vdso-image vdso) it.1 == some it.0
+    && it.0 <ᵇ toNat vdso.size
+    && lookup it.0 vdso.entries == some it.1
+
+is_valid : (vdso : Vdso)
+    → Vdso-valid vdso ≡ true
+    → 4096 ≤ toNat vdso.size × (all vdso.entries (is_tied vdso) ≡ true)
+unfolding Vdso-valid Vdso-image
+is_valid _ valid = grind_qf only valid
+
+of_entry : (vdso : Vdso) {it : ℕ × Sysno} (entries : List (ℕ × Sysno))
+    → it ∈ entries
+    → all entries (is_tied vdso) ≡ true
+    → it.0 < toNat vdso.size × (lookup it.0 vdso.entries ≡ some it.1)
+of_entry _ [] never _ = elim never [ ]
+of_entry vdso {it} (_ ∷ rest) ◌∈◌.head each =
+    let own = (both (is_tied vdso it) (all rest (is_tied vdso)) each).0 in
+    (grind_qf only own,
+      eq_of_beq _ _
+        (both (vdsoSymbol (Vdso-image vdso) it.1 == some it.0 && it.0 <ᵇ toNat vdso.size)
+          (lookup it.0 vdso.entries == some it.1) own).1)
+of_entry vdso (first ∷ rest) (◌∈◌.tail member) each =
+    of_entry vdso rest member (both (is_tied vdso first) (all rest (is_tied vdso)) each).1
+
+same_entry : (vdso : Vdso) (start offset : ℕ) (entries : List (ℕ × Sysno))
+    → offset < toNat vdso.size
+    → all entries (is_tied vdso) ≡ true
+    → lookup
+        (ofNat 64 (start + offset))
+        (map {B = U64 × Sysno} (λ (it : ℕ × Sysno). (ofNat 64 (start + it.0), it.1)) entries)
+      ≡ lookup offset entries
+same_entry _ _ _ [] _ _ = refl
+same_entry vdso start offset (first ∷ rest) is_inside each =
+    let same : (ofNat 64 (start + offset) == ofNat 64 (start + first.0)) ≡ (offset == first.0) =
+      grind_qf only (BitVec.toNat_ofNat 64 (start + offset),
+        BitVec.toNat_ofNat 64 (start + first.0), is_inside,
+        (of_entry vdso (first ∷ rest) ◌∈◌.head each).0, BitVec.toNat_lt vdso.size) in
+    rw (same,
+      same_entry vdso start offset rest is_inside
+        (both (is_tied vdso first) (all rest (is_tied vdso)) each).1)
+
+same_name : (file : File) → vdsoSymbol file clock_gettime ≡ findSymbol file clock_name
+unfolding vdsoSymbol vdsoNames vdsoPrefix
+same_name _ = refl
+
+mod _ {process : ProcessImage} {boot : Boot} {file : File} {launch : Launch}
+    (valid : ProcessImage-Valid process boot file launch)
+    (formed : WellFormed (ProcessImage-machine process boot launch)) (Needed : Type 0) where
+  mapped_is_low : (address : ℕ)
+      → ProcessImage-MappedAs process address false false
+      → 4096 ≤ address × address + 4096 < 2 ^ 47
+  unfolding ProcessImage-machine ProcessImage-state State-pageIn State.spaces PageRange.valid
+  mapped_is_low address (_, found) =
+      let is_above : 0 < address / 4096 =
+        grind_qf only (formed.pages 0 (address / 4096) _ found).0 in
+      omega only (is_above, valid.low (address / 4096) (rw found))
+
+  mod _ (vdso : Vdso) (page : ℕ) (at : ProcessImage-VdsoAt process boot vdso page) where
+    abbrev bytes : Range
+    bytes = range (page * 4096) (toNat vdso.size)
+
+    is_mapped : (address : ℕ)
+        → in_range bytes address ≡ true
+        → (PageRange.contains process.vdso (address / 4096) ≡ true)
+          × ProcessImage-MappedAs process address false false
+    unfolding PageRange.contains PageRange.pagesFor Vdso-image
+    is_mapped address inside =
+        let same : page * 4096 + (address - page * 4096) ≡ address = grind_qf only inside in
+        (grind_qf only (inside, at.pages),
+          subst (λ it. ProcessImage-MappedAs process it false false) same
+            (at.image (address - page * 4096) (grind_qf only inside)).0)
+
+    is_low :
+        (address : ℕ) → in_range bytes address ≡ true → 4096 ≤ address × address + 4096 < 2 ^ 47
+    is_low address inside = mapped_is_low address (is_mapped address inside).1
+
+    is_announced :
+        Vdso-valid vdso ≡ true → (Needed → ListsClock vdso) → IsAnnounced process bytes Needed
+    unfolding File-get Vdso-entriesAt Vdso-image
+    is_announced is_modeled lists fixed may_read it member has_key =
+        let (has_page, are_tied) = is_valid vdso is_modeled in
+        let base = page * 4096 in
+        let ends = is_low (base + 4095) (grind_qf only has_page) in
+        let is_told : it ≡ (AT_SYSINFO_EHDR, ofNat 64 base) = is_the_one (
+          subst (it ∈◌) at.told
+            (stays_in _ process.auxv member (grind_qf only (is_the_key it.0 has_key)))) in
+        let is_base : base ≡ toNat it.1 =
+          omega only
+            (ap (λ (pair : U64 × U64). toNat pair.1) is_told, BitVec.toNat_ofNat 64 base, ends) in
+        subst (HasLibrary fixed (ram_of process) (IsClockIf process bytes Needed)) is_base (record {
+          file = Vdso-image vdso;
+          has_page = has_page;
+          may_read = record {
+            each = λ address above below. may_read address (grind_qf only (above, below, has_page));
+            is_low = omega only ends;
+          };
+          has_bytes = λ i below.
+              ap byte_or_zero (at.image i (omega only (below, has_page))).1
+              ∙ grind_qf only (below, has_page);
+          if_found = λ offset exported needed.
+              let (is_inside, is_listed) =
+                of_entry vdso vdso.entries (lists needed offset (same_name _ ∙ exported))
+                  are_tied in
+              let inside : in_range bytes (base + offset) ≡ true = grind_qf only is_inside in
+              let same : wrap (base + offset) ≡ base + offset = omega only (is_low _ inside) in
+              let is_entry : is_entry_in process bytes (base + offset) ≡ true = λ i.
+                inside i
+                && is_clock_call (
+                    (ap (lookup (ofNat 64 (base + offset))) at.entries
+                        ∙ same_entry vdso base offset vdso.entries is_inside are_tied
+                        ∙ is_listed)
+                      i) in
+              grind_qf only (ap (is_entry_in process bytes) same ∙ is_entry);
+        })
+
+  pub mapped_vdso : (vdso : Option Vdso)
+      → ProcessImage-HasVdso process boot vdso
+      → ((it : Vdso) → vdso ≡ some it → (Vdso-valid it ≡ true) × (Needed → ListsClock it))
+      → (it : MappedVdso process) × IsAnnounced process it.bytes Needed
+  mapped_vdso none absent _ =
+      (record {
+        bytes = range 0 0;
+        is_mapped = λ _ never. absurd (grind_qf only never);
+        is_low = λ _ never. absurd (grind_qf only never);
+      },
+        λ _ _ it member has_key. absurd (absent.0 it member (is_the_key it.0 has_key)))
+  mapped_vdso (some vdso) (page, at) assumed =
+      (record {
+        bytes = bytes vdso page at;
+        is_mapped = is_mapped vdso page at;
+        is_low = is_low vdso page at;
+      },
+        is_announced vdso page at (assumed vdso refl).0 (assumed vdso refl).1)

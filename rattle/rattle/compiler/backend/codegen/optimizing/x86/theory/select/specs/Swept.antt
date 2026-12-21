@@ -1,0 +1,326 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a sweep of the flags is held to: a line of Low may become a Nop where it is a comparison
+-- whose answer the flags hold already, for all that the lines after it read, and an operation may
+-- become another that differs in flags which those lines do not read.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.wide_low.specs.Graph use either, jcc, jmp, ret, table, trap
+from Rattle.wide_low.specs.Meaning use core, from_core, get, put
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use Graph, LowEnd, LowInst, Regs
+from Rattle.x64.specs.Flags use Flags
+from Rattle.x64.specs.Meaning use exec_op
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags, logic_flags
+from Rattle.x64.types use AluOp, Cond, Op-Type as Op, ThreeOp, UnaryOp
+from RattleLanguage.Bits use bit_at
+from RattleLemmas.Processor use set_flags
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Words use low_part
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ---- which flags are read: CF, ZF, SF, and the rest, which are OF and PF
+pub record Reads : Type 0 where
+  pub carry : Bool
+  pub zero : Bool
+  pub sign : Bool
+  pub rest : Bool
+
+abbrev pub these : Bool → Bool → Bool → Bool → Reads
+these c z s r = record { carry = c; zero = z; sign = s; rest = r }
+
+abbrev pub nothing : Reads
+nothing = these false false false false
+
+abbrev pub most : Reads → Reads → Reads
+most a b = these (a.carry || b.carry) (a.zero || b.zero) (a.sign || b.sign) (a.rest || b.rest)
+
+abbrev pub Covers : Reads → Reads → Type 0
+Covers a b =
+    (Passes b.carry → Passes a.carry)
+    × (Passes b.zero → Passes a.zero)
+    × (Passes b.sign → Passes a.sign)
+    × (Passes b.rest → Passes a.rest)
+
+-- two sets of flags that are the same as far as is read
+abbrev pub Agree : Reads → Flags → Flags → Type 0
+Agree n f g =
+    (Passes n.carry → f.cf ≡ g.cf)
+    × (Passes n.zero → f.zf ≡ g.zf)
+    × (Passes n.sign → f.sf ≡ g.sf)
+    × (Passes n.rest → f.of ≡ g.of)
+    × (Passes n.rest → f.pf ≡ g.pf)
+
+abbrev pub read_by : Cond → Reads
+read_by Cond.O = these false false false true
+read_by Cond.No = these false false false true
+read_by Cond.B = these true false false false
+read_by Cond.Ae = these true false false false
+read_by Cond.E = these false true false false
+read_by Cond.Ne = these false true false false
+read_by Cond.Be = these true true false false
+read_by Cond.A = these true true false false
+read_by Cond.S = these false false true false
+read_by Cond.Ns = these false false true false
+read_by Cond.P = these false false false true
+read_by Cond.Np = these false false false true
+read_by Cond.L = these false false true true
+read_by Cond.Ge = these false false true true
+read_by Cond.Le = these false true true true
+read_by Cond.G = these false true true true
+
+-- what an operation reads of the flags, where n is read after it. Some write them all whatever they
+-- were, and a shift may leave them.
+abbrev pub unary_reads : UnaryOp → Reads → Reads
+unary_reads UnaryOp.Not n = n
+unary_reads UnaryOp.Neg n = nothing
+unary_reads UnaryOp.Swap n = n
+unary_reads UnaryOp.Inc n = these n.carry false false false
+unary_reads UnaryOp.Dec n = these n.carry false false false
+
+abbrev pub alu_reads : AluOp → Reads
+alu_reads AluOp.Add = nothing
+alu_reads AluOp.Or = nothing
+alu_reads AluOp.And = nothing
+alu_reads AluOp.Sub = nothing
+alu_reads AluOp.Xor = nothing
+alu_reads AluOp.Cmp = nothing
+alu_reads AluOp.Adc = these true false false false
+alu_reads AluOp.Sbb = these true false false false
+
+abbrev pub three_reads : ThreeOp → Reads → Reads
+three_reads ThreeOp.Andn n = nothing
+three_reads ThreeOp.Pdep n = n
+three_reads ThreeOp.Pext n = n
+three_reads ThreeOp.Shlx n = n
+three_reads ThreeOp.Shrx n = n
+three_reads ThreeOp.Sarx n = n
+
+abbrev pub op_reads : Op → Reads → Reads
+op_reads (Op.Mov s d p) n = n
+op_reads (Op.Const d v) n = n
+op_reads (Op.Store w m r) n = n
+op_reads (Op.StoreImm m i) n = n
+op_reads (Op.Movzx w d p) n = n
+op_reads (Op.Movsx w s d p) n = n
+op_reads (Op.Movsxd d p) n = n
+op_reads (Op.Lea s d m) n = n
+op_reads (Op.Prefetch m) n = n
+op_reads (Op.Alu op w d p) n = alu_reads op
+op_reads (Op.AluTo op w p r) n = alu_reads op
+op_reads (Op.AluImm op p i) n = alu_reads op
+op_reads (Op.Test w p r) n = nothing
+op_reads (Op.Unary op w p) n = unary_reads op n
+op_reads (Op.Shift op s p c) n = n
+op_reads (Op.ShiftCl op s p) n = n
+op_reads (Op.Imul s d p) n = nothing
+op_reads (Op.ImulImm s d p z) n = nothing
+op_reads (Op.Wide op s p) n = nothing
+op_reads (Op.Cdq s) n = n
+op_reads (Op.Bits op s d p) n = nothing
+op_reads (Op.Three op s d p b) n = three_reads op n
+op_reads (Op.Rorx s d p c) n = n
+op_reads (Op.Mulx s h l p) n = n
+op_reads (Op.Set k p) n = most (read_by k) n
+op_reads (Op.Cmov k s d p) n = most (read_by k) n
+op_reads (Op.FloatLoad t d m) n = n
+op_reads (Op.FloatStore t m x) n = n
+op_reads (Op.Movaps d x) n = n
+op_reads (Op.VecLoad d m) n = n
+op_reads (Op.VecStore m x) n = n
+op_reads (Op.ToXmm s d r) n = n
+op_reads (Op.FromXmm s d x) n = n
+op_reads (Op.FloatArith op t d x p) n = n
+op_reads (Op.Fma t d x p) n = n
+op_reads (Op.MixLanes t d x p) n = n
+op_reads (Op.Ucomis t x p) n = nothing
+op_reads (Op.IntToFloat t s d x p) n = n
+op_reads (Op.FloatToInt t s d p) n = n
+op_reads (Op.FloatToFloat t d x p) n = n
+op_reads (Op.Vector by d x p) n = n
+op_reads (Op.ShiftLanes op l d x count) n = n
+op_reads (Op.Pshufd d x order) n = n
+op_reads (Op.Signs l d x) n = n
+op_reads (Op.TestImm p i) n = nothing
+op_reads (Op.Bit op s d r) n = nothing
+op_reads (Op.Long l) n = n
+
+abbrev pub end_reads : LowEnd → Reads
+end_reads (jmp l) = nothing
+end_reads (jcc c a b) = read_by c
+end_reads (either c d a b) = most (read_by c) (read_by d)
+end_reads (table i b t ls) = nothing
+end_reads ret = nothing
+end_reads trap = nothing
+
+-- A call leaves any flags.
+abbrev pub inst_reads : LowInst → Reads → Reads
+inst_reads Inst.Nop n = n
+inst_reads (Inst.Op op) n = op_reads op n
+inst_reads (Inst.Move d s) n = n
+inst_reads (Inst.Call g) n = nothing
+inst_reads (Inst.Havoc d) n = n
+inst_reads (Inst.Address d at) n = n
+
+-- what the lines read of the flags that they start with, where n is read after them
+abbrev pub reads_to : Reads → List LowInst → Reads
+reads_to n [] = n
+reads_to n (i ∷ ls) = inst_reads i (reads_to n ls)
+
+abbrev pub reads : List LowInst → LowEnd → Reads
+reads ls e = reads_to (end_reads e) ls
+
+-- ---- what the flags are known to say of the registers as they are
+pub data Side : Type 0 where
+  in_reg : ℕ → Side
+  constant : ℕ → Side
+
+pub data Known : Type 0 where
+  unknown : Known
+  compared : Width → ℕ → Side → Known  -- they are those of cmp a, b
+  -- ZF and SF are those of test r, r, and so are the others if the first is set. If the second is,
+  -- at 32 bits the register has zeros above them
+  tested : Width → ℕ → Bool → Bool → Known
+  copied : ℕ → ℕ → Known  -- the two registers hold the same
+  subtracted : Width → ℕ → ℕ → ℕ → Known  -- r took a - b
+  added : Width → ℕ → ℕ → ℕ → Known  -- r took a + b
+  held : ℕ → Known  -- CF is the low bit of r
+  raised : ℕ → ℕ → Known  -- the same, and the second register holds 0
+
+abbrev pub side_of : Regs → Side → ℕ
+side_of t (in_reg r) = t.gpr r
+side_of t (constant n) = n
+
+abbrev pub Compares : Width → ℕ → Side → Regs → Type 0
+Compares w a b t =
+    t.flags ≡ alu_flags AluOp.Cmp 0 (width w) (low_part (width w) (t.gpr a))
+      (low_part (width w) (side_of t b))
+
+abbrev pub Tests : Width → ℕ → Bool → Bool → Regs → Type 0
+Tests w r wholly written t =
+    (t.flags.zf ≡ (logic_flags (width w) (low_part (width w) (t.gpr r))).zf)
+    × (t.flags.sf ≡ (logic_flags (width w) (low_part (width w) (t.gpr r))).sf)
+    × (Passes wholly → t.flags ≡ logic_flags (width w) (low_part (width w) (t.gpr r)))
+    × (Passes written → w ≡ Width.W32 → t.gpr r < 2 ^ 32)
+
+-- CF is that of cmp r, a
+abbrev pub Below : Width → ℕ → ℕ → Regs → Type 0
+Below w r a t =
+    t.flags.cf ≡ (alu_flags AluOp.Cmp 0 (width w) (low_part (width w) (t.gpr r))
+      (low_part (width w) (t.gpr a))).cf
+
+abbrev pub Says : Known → Regs → Type 0
+Says unknown t = Unit {0}
+Says (compared w a b) t = Compares w a b t
+Says (tested w r wholly written) t = Tests w r wholly written t
+Says (copied a b) t = t.gpr a ≡ t.gpr b
+Says (subtracted w r a b) t = Tests w r false true t × Compares w a (in_reg b) t
+Says (added w r a b) t =
+    Tests w r false true t × (t.gpr a < 2 ^ 64 → t.gpr b < 2 ^ 64 → Below w r a t × Below w r b t)
+Says (held r) t = t.flags.cf ≡ some (bit_at (t.gpr r) 0)
+Says (raised r z) t = (t.flags.cf ≡ some (bit_at (t.gpr r) 0)) × (t.gpr z ≡ 0)
+
+-- the second is known after the line where the first was before it
+abbrev pub Follows : Known → LowInst → Known → Type 0
+Follows k Inst.Nop k' = (t : Regs) → Says k t → Says k' t
+Follows k (Inst.Op op) k' =
+    (t : Regs) (m : Mem) (c : Core)
+    → Says k t
+    → exec_op op (core t m) ≡ some c
+    → Says k' (from_core t c)
+Follows k (Inst.Move d s) k' = (t : Regs) → Says k t → Says k' (put t d (get t s))
+Follows k (Inst.Call g) k' = k' ≡ unknown
+Follows k (Inst.Havoc d) k' = (t : Regs) (v : ℕ) → Says k t → Says k' (put t d v)
+Follows k (Inst.Address d at) k' = (t : Regs) (v : ℕ) → Says k t → Says k' (put t (Loc.Gpr d) v)
+
+-- what is known of the flags says that the operation changes no register or byte, and nothing of
+-- them that is read
+abbrev pub Answered : Known → Op → Reads → Type 0
+Answered k op n =
+    (t : Regs) (m : Mem) (c : Core)
+    → ((r : ℕ) → t.gpr r < 2 ^ 64)
+    → Says k t
+    → exec_op op (core t m) ≡ some c
+    → (c.gpr ≡ t.gpr)
+      × ((c.vec ≡ t.vec) × (c.high ≡ t.high) × (c.mask ≡ t.mask))
+      × (c.mem ≡ m.at)
+      × Agree n c.flags t.flags
+
+-- the second operation does what the first does, but for flags that are not read
+abbrev pub Replaces : Op → Op → Reads → Type 0
+Replaces op op' n =
+    (t : Regs) (m : Mem) (c : Core)
+    → exec_op op (core t m) ≡ some c
+    → (g : Flags) × (exec_op op' (core t m) ≡ some (set_flags c g)) × Agree n c.flags g
+
+-- ---- a block: the lines before, the lines after, and what is known at their ends, where n is read
+-- after them
+pub data Walk (n : Reads) : Known → List LowInst → List LowInst → Known → Type 0 where
+  done : {k : Known} → Walk n k [] [] k
+  same : {k k₁ k' : Known} {ls ls' : List LowInst} (i : LowInst)
+      → Follows k i k₁
+      → Walk n k₁ ls ls' k'
+      → Walk n k (i ∷ ls) (i ∷ ls') k'
+  gone : {k k' : Known} {ls ls' : List LowInst} (op : Op)
+      → Answered k op (reads_to n ls)
+      → Walk n k ls ls' k'
+      → Walk n k (Inst.Op op ∷ ls) (Inst.Nop ∷ ls') k'
+  swap : {k k' : Known} {ls ls' : List LowInst} (op op' : Op)
+      → Replaces op op' (reads_to n ls)
+      → Walk n unknown ls ls' k'
+      → Walk n k (Inst.Op op ∷ ls) (Inst.Op op' ∷ ls') k'
+
+-- what a block's end leaves known at a block that it goes to
+abbrev pub Leaves : LowEnd → Known → Known → Type 0
+Leaves (jmp l) k k' = (t : Regs) → Says k t → Says k' t
+Leaves (jcc c a b) k k' = (t : Regs) → Says k t → Says k' t
+Leaves (either c d a b) k k' = (t : Regs) → Says k t → Says k' t
+Leaves (table i b t ls) k k' = k' ≡ unknown
+Leaves ret k k' = Unit {0}
+Leaves trap k k' = Unit {0}
+
+-- n covers what a block that the end goes to reads. The jump by a table leaves any flags.
+abbrev pub Hands : LowEnd → Reads → Reads → Type 0
+Hands (jmp l) n m = Covers n m
+Hands (jcc c a b) n m = Covers n m
+Hands (either c d a b) n m = Covers n m
+Hands (table i b t ls) n m = Unit {0}
+Hands ret n m = Unit {0}
+Hands trap n m = Unit {0}
+
+-- the blocks that an end goes to
+abbrev pub Goes : LowEnd → ℕ → Type 0
+Goes (jmp l) x = x ≡ l
+Goes (jcc c a b) x = (x ≡ a) ⊎ (x ≡ b)
+Goes (either c d a b) x = (x ≡ a) ⊎ (x ≡ b)
+Goes (table i b t ls) x = (k : ℕ) × (get_elem? ls k ≡ some x)
+Goes ret x = ⊥
+Goes trap x = ⊥
+
+-- ---- the whole function
+pub record Swept (L L' : Graph) : Type 0 where
+  pub id : L'.id ≡ L.id
+  pub outgoing : L'.outgoing ≡ L.outgoing
+  pub area : L'.area ≡ L.area
+  pub entry : ℕ → Known  -- what is known at the start of each block
+  pub first : entry 0 ≡ unknown
+  pub needs : ℕ → Reads  -- what each block may read of the flags that it starts with
+  pub block : (b : ℕ) (ls : List LowInst) (e : LowEnd)
+      → get_elem? L.blocks b ≡ some (ls, e)
+      → (ls' : List LowInst) × (k : Known) × (n : Reads) × (get_elem? L'.blocks b ≡ some (ls', e))
+        × Walk n (entry b) ls ls' k
+        × Covers (needs b) (reads_to n ls)
+        × Covers n (end_reads e)
+        × ((x : ℕ) → Goes e x → Leaves e k (entry x) × Hands e n (needs x))
+
+abbrev pub SweptOrSame : (before after : Graph) → Type 0
+SweptOrSame before after = (after ≡ before) ⊎ Swept before after

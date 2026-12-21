@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel's one answer, to the bit.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.kernel.specs.Tests use Numbers, ball_time, bits, box_time, float, meets_ball, meets_box
+from Rattle.lanes.specs.Lanes use fold, lt
+pub from Rattle.width.specs use LANES
+from RattleIeee.Float use Float, canonical_nan, canonicalize
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, []
+
+abbrev pub PARTS : ℕ
+PARTS = LANES / 8
+
+-- ---- Arrays
+
+abbrev pub Words : Type 0
+Words = ℕ → ℕ
+
+abbrev pub words : List ℕ → Words
+words list i = get_or list i 0
+
+abbrev pub grid : List (List ℕ) → ℕ → Words
+grid lists n = words (get_or lists n [])
+
+unfoldable pub plane : List Float → Numbers
+plane list lane = canonicalize (get_or list lane canonical_nan)
+
+abbrev pub column : List (List (List Float)) → (n lane : ℕ) → Numbers
+column all n lane k = plane (get_or (get_or all n []) k []) lane
+
+unfoldable pub put : {A : Type 0} (index : ℕ) → A → (ℕ → A) → ℕ → A
+put index new old i = cond (eqb i index) new (old i)
+
+unfoldable pub put_lanes : (start : ℕ) (new old : Words) → Words
+put_lanes start new old i = cond (leb start i && ltb i (start + LANES)) (new (i - start)) (old i)
+
+pub record Tables : Type 0 where
+  pub boxes : List (List (List Float))
+  pub links : List (List ℕ)
+  pub balls : List (List (List Float))
+
+abbrev pub tables : List (List (List Float)) → List (List ℕ) → List (List (List Float)) → Tables
+tables boxes links balls = record { boxes = boxes; links = links; balls = balls }
+
+-- ---- A walker is a ray and then these words, which src/lib.rt explains.
+
+abbrev pub END : ℕ
+END = 12
+
+abbrev pub LINK : ℕ
+LINK = 13
+
+abbrev pub DEPTH : ℕ
+DEPTH = 14
+
+abbrev pub CAUSE : ℕ
+CAUSE = 15
+
+abbrev pub TIME : ℕ
+TIME = 16
+
+abbrev pub PLACE : ℕ
+PLACE = 17
+
+abbrev pub NODES : ℕ
+NODES = 18
+
+abbrev pub KEYS : ℕ
+KEYS = 32 + LANES
+
+abbrev pub WORDS : ℕ
+WORDS = 16 + 20 * LANES
+
+abbrev pub DEAD : ℕ
+DEAD = 0xffff_ffff
+
+abbrev pub ray_of : Words → Numbers
+ray_of w k = float (w k)
+
+abbrev pub keys_of : Words → (depth : ℕ) → Words
+keys_of w depth lane = w (KEYS + LANES * depth + lane)
+
+-- ---- All lanes
+
+abbrev pub across : {A : Type 0} → (A → A → A) → (ℕ → A) → A
+across f a = fold f (λ k. cond (eqb PARTS 1) (a k) (f (a k) (a (k + 8)))) 0
+
+unfoldable pub count : (ℕ → Bool) → ℕ
+count f = across ◌+◌ λ lane. cond (f lane) 1 0
+
+unfoldable pub least : Words → ℕ
+least keys = across (λ a b. cond (ltb a b) a b) keys
+
+unfoldable pub search : (ℕ → Bool) → (lane later : ℕ) → ℕ
+search _ lane zero = lane
+search f lane (suc later) = cond (f lane) lane (search f (lane + 1) later)
+
+abbrev pub first : (ℕ → Bool) → ℕ
+first f = search f 0 (LANES - 1)
+
+abbrev pub nearest : (keys : Words) → ℕ
+nearest keys = first λ lane. eqb (least keys) (keys lane)
+
+-- An end and its cause.
+abbrev pub Hit : Type 0
+Hit = ℕ × ℕ
+
+unfoldable pub sooner : Hit → Hit → Hit
+sooner a b = let swaps = lt (float b.0) (float a.0) in (cond swaps b.0 a.0, cond swaps b.1 a.1)
+
+-- ---- One step gives the walker, and whether it asks for another.
+
+abbrev pub Outcome : Type 0
+Outcome = Words × Bool
+
+mod _ (it : Tables) where
+  -- It takes the nearest lane of a frame, and drops the frame unless another is in reach.
+  unfoldable pub pop : (depth : ℕ) → Words → Outcome
+  pop depth w =
+      let keys = keys_of w depth in
+      let live = count λ lane. lt (float (keys lane)) (float (w END)) in
+      let place = (nearest keys + PARTS * w (NODES + depth)) % 2 ^ 32 in
+      let link = cond (eqb live 0) 7 (grid it.links (place / LANES) (place % LANES) % 2 ^ 32) in
+      let taken = put (KEYS + LANES * depth + nearest keys) DEAD (put TIME (least keys) w) in
+      cond (ltb place (LANES * length it.links))
+        (put LINK link (put DEPTH (depth - cond (ltb live 2) 1 0) (put PLACE place taken)), true)
+        (w, false)
+
+  unfoldable pub at_node : Words → Outcome
+  at_node w =
+      let box = column it.boxes (w LINK / 8) in
+      let met = λ (lane : ℕ). meets_box (ray_of w) (box lane) (float (w END)) in
+      let keys = λ (lane : ℕ). cond (met lane) (bits (box_time (ray_of w) (box lane))) DEAD in
+      let top = w DEPTH + 1 in
+      pop (w DEPTH + cond (eqb (count met) 0) 0 1)
+        (put (NODES + top) (w LINK) (put_lanes (KEYS + LANES * top) keys w))
+
+  unfoldable pub in_rows : Words → (rows lane : ℕ) → Hit
+  in_rows w zero _ = (w END, w CAUSE)
+  in_rows w (suc n) lane =
+      let old = in_rows w n lane in
+      let row = w LINK / 8 + n in
+      let ball = column it.balls row lane in
+      let met = meets_ball (ray_of w) ball (float old.0) in
+      (cond met (bits (ball_time (ray_of w) ball)) old.0,
+        cond met ((2 * LANES * row + 2 * lane) % 2 ^ 32) old.1)
+
+  unfoldable pub stop : (enough : ℕ) → Hit → Words → Outcome
+  stop enough hit w =
+      let new = put END hit.0 (put CAUSE hit.1 w) in
+      cond (ltb hit.0 enough) (new, false) (pop (w DEPTH) new)
+
+  unfoldable pub step : (enough : ℕ) → Words → Outcome
+  step enough w =
+      let kind = w LINK % 8 in
+      let if_so = λ (test : Bool) (next : Outcome). cond test next (w, false) in
+      if_so (ltb (w DEPTH) 16) (
+        cond (eqb kind 0) (if_so (ltb (w LINK) (8 * length it.links)) (at_node w)) (
+          cond (ltb kind 5)
+            (if_so (leb (w LINK / 8 + kind) (length it.balls))
+              (stop enough (across sooner (in_rows w kind)) w))
+            (cond (eqb kind 5) (stop enough (w TIME, w LINK) w)
+              (if_so (eqb kind 7 && ltb 0 (w DEPTH)) (pop (w DEPTH) w)))))
+
+-- ---- All of them
+
+pub record Crowd : Type 0 where
+  pub walkers : ℕ → Words
+  pub queues : ℕ → Words
+
+abbrev pub crowd : (walkers queues : List (List ℕ)) → Crowd
+crowd walkers queues = record { walkers = grid walkers; queues = grid queues }
+
+unfoldable pub enqueue : (kind walker : ℕ) (queues : ℕ → Words) → ℕ → Words
+enqueue kind walker queues =
+    let n = queues kind 255 in
+    put kind (put 255 ((n + 1) % 256) (put n walker (queues kind))) queues
+
+abbrev pub moved : (walker : ℕ) → Outcome → Crowd → Crowd
+moved walker next old = record {
+  walkers = put walker next.0 old.walkers;
+  queues = cond next.1 (enqueue (next.0 LINK % 8) walker old.queues) old.queues;
+}
+
+unfoldable pub advanced : Tables → (enough : ℕ) (order : Words) → Crowd → (turns : ℕ) → Crowd
+advanced _ _ _ start zero = start
+advanced it enough order start (suc n) =
+    let old = advanced it enough order start n in
+    moved (order n) (step it enough (old.walkers (order n))) old

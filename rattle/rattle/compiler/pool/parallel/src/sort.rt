@@ -1,0 +1,80 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sorting by a hash, whose top bits share the entries out evenly.
+
+use crate::{Job, run_all};
+use limits::CHEAP_STEPS_PER_TASK;
+use pool::Pool;
+
+/// A hash, and what breaks a tie. No two entries may have the same.
+pub type SortKey = (u64, u64);
+
+/// Gives the values in order, in several lists.
+#[never_panics]
+pub fn sort_by_hash<T: Send + Drop>(pool: &Pool, lists: Vec<Vec<(SortKey, T)>>) -> Vec<Vec<T>>
+    requires drop_never_panics { (call : _) (it : _) → T-Drop.drop-allows call it panic → ⊥ }
+{
+    let mut total = 0usize;
+    for list in &lists {
+        total = total.saturating_add(list.len());
+    }
+
+    let mut buckets = Vec::new();
+    for _index in 0..(total / CHEAP_STEPS_PER_TASK).min(0x100).max(1) {
+        buckets.push(Bucket {
+            entries: Vec::with_capacity(total.min(2 * CHEAP_STEPS_PER_TASK)),
+        });
+    }
+    for list in lists {
+        deal(list, &mut buckets);
+    }
+    run_all(pool, buckets)
+}
+
+#[never_panics]
+fn deal<T: Drop>(list: Vec<(SortKey, T)>, buckets: &mut Vec<Bucket<T>>)
+    requires { 0 < length buckets.old }
+    ensures { length buckets.new ≡ length buckets.old }
+{
+    for (key, value) in list {
+        let index = bucket_of(key.0, buckets.len());
+        buckets[index].entries.push((key, value));
+    }
+}
+
+#[inline]
+#[total]
+fn bucket_of(hash: u64, count: usize) -> usize
+    requires { 0 < count }
+    ensures { result < count }
+{
+    ((hash / 0x1_0000_0000_0000) as usize).wrapping_mul(count) / 0x1_0000
+}
+
+struct Bucket<T> {
+    entries: Vec<(SortKey, T)>,
+}
+
+// TODO(derived-drop): derive it, once the generated proof checks.
+impl<T: Drop> Drop for Bucket<T> {
+    #[partial]
+    #[never_panics]
+    fn drop(&mut self);
+}
+
+impl<T: Send + Drop> Job for Bucket<T> {
+    type Output = Vec<T>;
+
+    #[never_panics]
+    fn run(self) -> Vec<T> {
+        let Bucket { mut entries } = self;
+        entries.sort_unstable_by_key(|it| it.0);
+
+        let mut values = Vec::with_capacity(entries.len());
+        for (_, value) in entries {
+            values.push(value);
+        }
+        values
+    }
+}

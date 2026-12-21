@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model rounds an exact result straight to a pattern, where `RattleIeee` rounds it to a value
+-- and then encodes that. The patterns are the same.
+
+from Prim.Native.Nat use compare, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Arithmetic use closest
+from RattleIeee.Bits use hid, ones, to_bits
+from RattleIeee.Float use Float, Format, binary32, binary64, emax, fin, is_nan, low, prec
+from RattleIeee.Round use round, size, units
+from RattleIntegers.Integer use pos
+from RattleLemmas.Proofs.Numbers use mul-two-pow-lt
+from RattleLists.Cases use below_or_beyond, by_test
+from RattleSep.Proofs.Ieee.Bits use odd_no_nan
+from RattleSep.Proofs.Ieee.Digits use size-le, size_reaches
+from RattleSep.Proofs.Ieee.Exact use HasValue, odd_sign
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleSep.Proofs.Ieee.Kept use kept-lt
+from RattleSep.Proofs.Ieee.Nearest use closest_same, div_same, nearest-ge, nearest-le
+from RattleX86Floats.Formats use controls_for, default_controls, infinity_bits, layout_of, sign_bits
+from RattleX86Floats.Proofs.Numbers use log2-size, lt-size, roundDiv-nearest, roundDiv_exact
+from RattleX86Floats.Proofs.Patterns use
+    format_sizes, infinityCode-layout_of, smallestNormal-layout_of, toNat-defaultNan, toNat-pack
+from RattleX86Floats.Results use result_bits
+from RattleX86Floats.Values use IsRepresentable, dropped, nearest_float, one, round_units
+from RattleX86Words.Proofs.Numbers use mul-two-pow-mod_of_le
+use X86.Arith.Ieee as Model
+from X86.Arith.Ieee use ExactResult, excess, finish, overflowCode, pack, ratio, roundDiv
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.State.Mxcsr use FloatException, Mxcsr, RoundMode
+from native.Bits use two-pow-pos
+from native.Bool use leb, leb-eq-false_iff, ltb
+from native.Nat use
+    div-div-eq-div-mul, div-one, le-div_iff_mul-le, mul-div_cancel, mul-le-mul_right, mul-pos,
+    one-mul, pow-add
+from std.Bool use Bool, cond, false
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ## Rounding depends only on the quotient
+
+pub round_units_same : (format : Format) (sign : Bool) (a b c d : ℕ)
+    → 0 < b
+    → 0 < d
+    → a * d ≡ c * b
+    → round_units format sign a b ≡ round_units format sign c d
+unfolding round_units
+round_units_same format sign a b c d b_positive d_positive same =
+    let scale = 2 ^ dropped format (c / d) in
+    let is_positive = two-pow-pos (dropped format (c / d)) in
+    rw (div_same a b c d b_positive d_positive same,
+      closest_same a (b * scale) c (d * scale) (mul-pos b_positive is_positive)
+        (mul-pos d_positive is_positive) (omega (ap (◌* scale) same)))
+
+pub round_units-eq-round : (format : Format) (sign : Bool) (a b c d : ℕ)
+    → 0 < b
+    → 0 < d
+    → a * d ≡ c * one format * b
+    → round_units format sign a b ≡ round format sign c d
+unfolding round_units
+round_units-eq-round format sign a b c = round_units_same format sign a b (c * one format)
+
+pub round_units-zero : (format : Format) (sign : Bool) (b : ℕ)
+    → 0 < b
+    → round_units format sign 0 b ≡ fin sign 0 (pos 0)
+unfolding round_units
+round_units-zero binary32 sign b positive =
+    round_units_same binary32 sign 0 b 0 1 positive omega omega
+round_units-zero binary64 sign b positive =
+    round_units_same binary64 sign 0 b 0 1 positive omega omega
+
+-- ## Encoding
+
+-- The pattern of `significand * 2 ^ shift` units. A normal number's exponent field is `shift + 1`
+-- and its fraction is `significand - hid`, which add up to this sum. The sum is also right for a
+-- subnormal, and for a significand that was rounded up to `2 * hid`.
+abbrev encoded : Format → (significand shift : ℕ) → ℕ
+encoded format significand shift = min (shift * hid format + significand) (infinity_bits format)
+
+-- What `to_bits` makes of a count of units, without the sign.
+abbrev count_bits : Format → (count : ℕ) → ℕ
+count_bits format count =
+    let shift = dropped format count in
+    cond (ltb count (2 ^ (low format + suc (emax format)))) (shift * hid format + count / 2 ^ shift)
+      (infinity_bits format)
+
+to_bits-units : (format : Format) (sign : Bool) (significand shift : ℕ)
+    → to_bits format (units format sign significand shift)
+      ≡ sign_bits format sign + count_bits format (significand * 2 ^ shift)
+to_bits-units format sign significand shift =
+    by_test (ltb (significand * 2 ^ shift) (2 ^ (low format + suc (emax format))))
+      (λ fits.
+        rw fits (of_value _ _ (odd_sign (suc (prec format)) sign significand shift (low format))))
+      λ overflows. rw overflows
+  where
+    of_value : (x : Float) (count : ℕ)
+        → HasValue x sign count (one format)
+        → let low_digits = dropped format count in
+          to_bits format x
+          ≡ sign_bits format sign + (low_digits * hid format + count / 2 ^ low_digits)
+    of_value (fin _ _ exponent) count (same_sign, same_size) =
+        rw (same_sign, same_size, mul-div_cancel count (down_pos exponent)) omega
+    of_value _ _ never = absurd never
+
+dropped-le : (format : Format) (significand shift : ℕ)
+    → significand < 2 ^ prec format
+    → dropped format (significand * 2 ^ shift) ≤ shift
+dropped-le format significand shift is_short =
+    omega (size-le _ (prec format + shift) (mul-two-pow-lt (prec format) shift is_short))
+
+-- A count is finite if it has at most `low + emax + 1` digits, which is 277 or 2098.
+fits_by_dropped : (format : Format) (count : ℕ)
+    → ltb count (2 ^ (low format + suc (emax format)))
+      ≡ leb (dropped format count + 2) (ones format)
+fits_by_dropped binary32 count = grind_qf (size-le count 277, lt-size count 277)
+fits_by_dropped binary64 count = grind_qf (size-le count 2098, lt-size count 2098)
+
+count_bits_normal : (format : Format) (significand shift : ℕ)
+    → significand < 2 ^ prec format
+    → (0 < shift → hid format ≤ significand)
+    → count_bits format (significand * 2 ^ shift) ≡ encoded format significand shift
+count_bits_normal format significand shift is_short is_full =
+    let count = significand * 2 ^ shift in
+    let is_long : 0 < shift → prec format - 1 + shift < size count = λ shifts.
+      lt-size count _
+        (rw (pow-add 2 (prec format - 1) shift) (mul-le-mul_right (2 ^ shift) (is_full shifts))) in
+    let same_shift : dropped format count ≡ shift =
+      grind_qf only (is_long, dropped-le format significand shift is_short) in
+    rw (fits_by_dropped format count, same_shift, mul-div_cancel significand (two-pow-pos shift))
+      (saturates format is_short is_full)
+  where
+    saturates : (format : Format)
+        → significand < 2 ^ prec format
+        → (0 < shift → hid format ≤ significand)
+        → cond
+            (leb (shift + 2) (ones format))
+            (shift * hid format + significand)
+            (infinity_bits format)
+          ≡ encoded format significand shift
+    saturates binary32 below above = grind_qf only (below, above)
+    saturates binary64 below above = grind_qf only (below, above)
+
+count_bits_carried : (format : Format) (significand shift : ℕ)
+    → significand ≤ 2 ^ prec format
+    → (0 < shift → hid format ≤ significand)
+    → count_bits format (significand * 2 ^ shift) ≡ encoded format significand shift
+count_bits_carried format significand shift is_bounded is_full =
+    elim (below_or_beyond significand (2 ^ prec format)) [
+      | inl is_short ↦ count_bits_normal format significand shift is_short is_full
+      | inr carried ↦
+          let sizes = format_sizes format in
+          let is_double : significand ≡ 2 * hid format = omega in
+          let same : significand * 2 ^ shift ≡ hid format * 2 ^ suc shift = rw is_double omega in
+          ap (count_bits format) same
+          ∙ count_bits_normal format (hid format) (suc shift) omega (λ _. omega)
+          ∙ omega
+    ]
+
+to_bits-round_units : (format : Format) (sign : Bool) (a b : ℕ)
+    → let shift = dropped format (a / b) in
+      to_bits format (round_units format sign a b)
+      ≡ sign_bits format sign + encoded format (closest a (b * 2 ^ shift)) shift
+unfolding round_units
+to_bits-round_units format sign a b =
+    let shift = dropped format (a / b) in
+    let step = b * 2 ^ shift in
+    let half = compare (a % step * 2) step in
+    let kept : a / b / 2 ^ shift ≡ a / step = div-div-eq-div-mul a b (2 ^ shift) in
+    let is_full : 0 < shift → hid format ≤ a / b / 2 ^ shift = λ shifts.
+      (le-div_iff_mul-le (two-pow-pos shift)).1 (
+        rw (← pow-add 2 (prec format - 1) shift)
+          (size_reaches (a / b) _ (omega (format_sizes format)))) in
+    to_bits-units format sign (closest a step) shift
+    ∙ ap (sign_bits format sign +◌) (
+        count_bits_carried format (closest a step) shift
+          (omega (nearest-le (a / step) half, kept-lt (prec format) (a / b)))
+          λ shifts. omega (is_full shifts, nearest-ge (a / step) half))
+
+is_nan-round_units :
+    (format : Format) (sign : Bool) (a b : ℕ) → is_nan (round_units format sign a b) ≡ false
+unfolding round_units
+is_nan-round_units format sign a b =
+    let shift = dropped format (a / b) in of_units (closest a (b * 2 ^ shift)) shift
+  where
+    of_units : (significand shift : ℕ) → is_nan (units format sign significand shift) ≡ false
+    of_units significand shift =
+        grind_qf (odd_no_nan (suc (prec format)) sign significand shift (low format))
+
+-- ## The model's side
+
+excess-layout_of :
+    (format : Format) (a b : ℕ) → excess (layout_of format) a b ≡ dropped format (a / b)
+unfolding excess
+excess-layout_of binary32 a b = omega (log2-size (a / b))
+excess-layout_of binary64 a b = omega (log2-size (a / b))
+
+-- With underflow masked and no flushing, a tiny result is like any other.
+round_value :
+    (layout : Model.FloatFormat) (mode : RoundMode) (mxcsr : Mxcsr) (sign : Bool) (a b : ℕ)
+    → let shift = excess layout a b in
+      let code = shift * Model.smallestNormal layout + roundDiv mode sign a (b * 2 ^ shift) in
+      (Model.round layout (controls_for mode mxcsr) sign a b).value
+      ≡ pack layout sign
+          (cond (leb (Model.infinityCode layout) code) (overflowCode layout sign mode) code)
+unfolding Model.round Table.get Table.const
+round_value layout mode mxcsr sign a b = grind_qf
+
+mod _ (format : Format) (mxcsr : Mxcsr) where
+  pub toNat-round : (sign : Bool) (a b : ℕ)
+      → toNat (Model.round (layout_of format) (default_controls mxcsr) sign a b).value
+        ≡ to_bits format (round_units format sign a b)
+  unfolding overflowCode
+  toNat-round sign a b =
+      rw (round_value (layout_of format) RoundMode.nearest mxcsr sign a b, to_bits-round_units,
+          as_min, roundDiv-nearest, excess-layout_of format a b, smallestNormal-layout_of format,
+          infinityCode-layout_of format)
+        (toNat-pack format sign _ (omega (format_sizes format)))
+    where
+      as_min : (limit n : ℕ) → cond (leb limit n) limit n ≡ min n limit
+      as_min _ _ = grind_qf
+
+  pub toNat-finish : (raised : List FloatException) (exact : ExactResult)
+      → toNat (finish (layout_of format) (default_controls mxcsr) raised exact).value
+        ≡ result_bits format (nearest_float format exact)
+  unfolding finish result_bits
+  toNat-finish _ (ratio sign a b) = rw (is_nan-round_units format sign a b) (toNat-round sign a b)
+  toNat-finish _ ExactResult.invalid = toNat-defaultNan format
+  toNat-finish _ _ =
+      rw (infinityCode-layout_of format)
+        (toNat-pack format _ (infinity_bits format) (omega (format_sizes format)))
+
+  -- No mode changes a value of the format.
+  round_representable : (mode : RoundMode) (sign : Bool) (count : ℕ)
+      → IsRepresentable format count
+      → let shift = dropped format count in
+        (Model.round (layout_of format) (controls_for mode mxcsr) sign count 1).value
+        ≡ pack (layout_of format) sign (shift * hid format + count / 2 ^ shift)
+  round_representable mode sign count it =
+      let shift = dropped format count in
+      let is_within : shift ≤ it.shift =
+        rw it.is_product (dropped-le format _ it.shift it.is_short) in
+      let is_exact : count % 2 ^ shift ≡ 0 =
+        ap (◌% 2 ^ shift) it.is_product ∙ mul-two-pow-mod_of_le _ is_within in
+      let is_finite : shift + 2 ≤ ones format = omega it.is_finite in
+      let fits : leb (infinity_bits format) (shift * hid format + count / 2 ^ shift) ≡ false =
+        (leb-eq-false_iff _ _).1 (
+          omega (mul-le-mul_right (hid format) is_finite, kept-lt (prec format) count,
+            format_sizes format)) in
+      rw (round_value (layout_of format) mode mxcsr sign count 1, excess-layout_of format count 1,
+        div-one count, one-mul (2 ^ shift),
+        roundDiv_exact mode sign count _ (two-pow-pos shift) is_exact,
+        smallestNormal-layout_of format, infinityCode-layout_of format, fits)
+
+  pub finish_representable :
+      (mode : RoundMode) (raised : List FloatException) (sign : Bool) (count : ℕ)
+      → IsRepresentable format count
+      → (finish (layout_of format) (controls_for mode mxcsr) raised (ratio sign count 1)).value
+        ≡ (finish (layout_of format) (default_controls mxcsr) raised (ratio sign count 1)).value
+  unfolding finish
+  finish_representable mode _ sign count it =
+      round_representable mode sign count it
+      ∙ sym (round_representable RoundMode.nearest sign count it)

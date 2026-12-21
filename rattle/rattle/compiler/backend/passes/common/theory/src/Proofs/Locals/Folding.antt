@@ -1,0 +1,388 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Computing on bits gives what the operators do.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type
+from RattleDenotation.Expressions use Locals, cast_by, gives_in, read, read_as, scalar_value
+from RattleIntegers.Integer use neg_ℤ, negative_part, pos, positive_part, ℤ
+from RattleIntegers.Proofs.Modulo use modulo-neg
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, int_result, truncated_value, unary_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, Operand, Ty, UnaryOp, add, any_nan, binary, bool, cast, constant, int,
+    mul, neg, strict, sub, truncating_cast, unary, wrapping
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value, bool, fits, from_bits, int, width
+from RattleMirOptimizer.Folding use
+    Computes, IsScalar, Scalar, a_bool, an_int, compared, extended, is_identity, may_wrap, rank,
+    scalar_of
+from RattleMirOptimizer.Proofs.Locals.Bits use
+    after_any, bit_cases, bool_constant, compares_bool, compares_int, computes_bool, computes_int,
+    count_is_positive, extension, flag, flag_extends, keeps_int, rank_of, with_bits, with_bool,
+    with_int, wraps
+from RattleMirOptimizer.Proofs.Locals.Numbers use
+    HasBits, constant_bits, int_constant, int_of_type, is_of
+from RattleMirOptimizer.Proofs.Locals.Partial use
+    AtMost, at_most_equal, at_most_first, at_most_none, at_most_refl, at_most_trans
+from RattleMirOptimizer.Propagate use FoldsTo
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+mod _ (context : Context) where
+  -- A proof about an operand of a scalar type may assume that it reads a Boolean or an integer.
+  by_kind :
+      (ty : Ty) {more : Option Action} (locals : Locals) (a : Operand)
+      (rest : Value → Option Action) (P : Scalar → Type 0) (own : Option Concrete) (it : Scalar)
+      → IsScalar own it
+      → concrete context ty ≡ own
+      → P it
+      → ((x : Bool)
+          → concrete context ty ≡ some (scalar bool)
+          → read context locals a ≡ some (bool x)
+          → P flag
+          → AtMost (rest (bool x)) more)
+      → ((int_ty : IntTy) (x : ℤ)
+          → width int_ty ≤ 64
+          → fits int_ty x ≡ true
+          → concrete context ty ≡ some (scalar (int int_ty))
+          → read context locals a ≡ some (int int_ty x)
+          → P (scalar_of int_ty)
+          → AtMost (rest (int int_ty x)) more)
+      → AtMost (bind (read_as context locals ty a) rest) more
+  by_kind ty {more} locals a rest P own it kind is_own holds of_bool of_int =
+      after_any (read_as context locals ty a) rest λ value found.
+        let (first, has_first, checked) =
+          bind_found (read context locals a) (λ v. only_if (has_type context v ty) v) found in
+        let (typed, same) = only_if_found (has_type context first ty) first checked in
+        subst (λ v. AtMost (rest v) more) same
+          (by_cases first has_first typed own it kind is_own holds)
+    where
+      as_flag : (value : Value)
+          → is_of context.declarations value (some (scalar bool)) ≡ true
+          → (x : Bool) × (value ≡ bool x)
+      as_flag (bool x) _ = (x, refl)
+      as_flag _ h = absurd (std.Bool.false≢true h)
+
+      by_cases : (value : Value)
+          → read context locals a ≡ some value
+          → has_type context value ty ≡ true
+          → (c : Option Concrete) (s : Scalar) → IsScalar c s
+          → concrete context ty ≡ c
+          → P s
+          → AtMost (rest value) more
+      by_cases value reads typed _ _ a_bool same p =
+          let (x, is_x) =
+            as_flag value (sym (ap (is_of context.declarations value) same) ∙ typed) in
+          subst (λ v. AtMost (rest v) more) (sym is_x) (of_bool x same (reads ∙ ap some is_x) p)
+      by_cases value reads typed _ _ (an_int int_ty is_narrow) same p =
+          let (x, is_x, is_small) = int_of_type context ty int_ty same value typed in
+          subst (λ v. AtMost (rest v) more) (sym is_x)
+            (of_int int_ty x is_narrow is_small same (reads ∙ ap some is_x) p)
+
+  -- Only a float has bits to choose.
+  in_any_mode : (mode : Mode) {found : Option Value} {value : Value}
+      → AtMost found (some value)
+      → RattleDenotation.Expressions.with_bits value ≡ none
+      → AtMost (bind found (gives_in mode)) (gives value)
+  in_any_mode any_nan h faults =
+      at_most_trans (at_most_first RattleDenotation.Expressions.with_bits h)
+        (at_most_trans (at_most_equal faults) at_most_none)
+  in_any_mode _ h _ = at_most_first gives h
+
+  -- The same for a binary operator whose right operand is a constant.
+  pub by_operands :
+      (operator : BinaryOp) (ty right_ty : Ty) (a result : Operand) (b : ℕ) (P : Scalar → Type 0)
+      (it : Scalar)
+      → IsScalar (concrete context ty) it
+      → P it
+      → ((locals : Locals) (x : Bool)
+          → concrete context ty ≡ some (scalar bool)
+          → read context locals a ≡ some (bool x)
+          → b < 2
+          → P flag
+          → (r : Bool) × AtMost (binary_value operator (bool x) (bool (eqb b 1))) (some (bool r))
+            × (read context locals result ≡ some (bool r)))
+      → ((locals : Locals) (own other : IntTy) (x y : ℤ)
+          → width own ≤ 64
+          → fits own x ≡ true
+          → concrete context ty ≡ some (scalar (int own))
+          → read context locals a ≡ some (int own x)
+          → HasBits b (int other y)
+          → P (scalar_of own)
+          → (r : Value) × AtMost (binary_value operator (int own x) (int other y)) (some r)
+            × (read context locals result ≡ some r)
+            × (RattleDenotation.Expressions.with_bits r ≡ none))
+      → FoldsTo context (binary operator ty a (constant right_ty b)) result
+  by_operands operator ty right_ty a result b P it kind holds of_bool of_int = record {
+    always = λ locals.
+        let applied = λ (left right : Value).
+          bind (binary_value operator left right) (gives_in (binary_mode operator)) in
+        let goal = bind (read context locals result) gives in
+        let finish =
+          λ (left right r : Value) (h : AtMost (binary_value operator left right) (some r))
+              (reads : read context locals result ≡ some r)
+              (no_bits : RattleDenotation.Expressions.with_bits r ≡ none).
+            at_most_trans (in_any_mode (binary_mode operator) h no_bits)
+              (at_most_equal (ap (λ (v : Option Value). bind v gives) (sym reads))) in
+        let mismatch = λ (left right : Value) (h : binary_value operator left right ≡ none).
+          at_most_trans
+            (at_most_equal (ap (λ (v : Option Value). bind v (gives_in (binary_mode operator))) h))
+            (at_most_none {it = goal}) in
+        (by_kind ty {more = goal} locals a
+          (λ left. bind (scalar_value context right_ty b) (applied left)) P _ it kind refl holds
+          (λ x is_bool reads p.
+            after_any (scalar_value context right_ty b) (applied (bool x)) λ right found.
+              elim (with_bool operator x right) [
+                | inl (y, is_y) ↦
+                    let has =
+                      subst (HasBits b) is_y (constant_bits context right_ty b right found) in
+                    let (r, h, has_r) = of_bool locals x is_bool reads has.1 p in
+                    subst (λ v. AtMost (applied (bool x) v) goal) (sym (is_y ∙ ap Value.bool has.0))
+                      (finish (bool x) (bool (eqb b 1)) (bool r) h has_r refl)
+                | inr h ↦ mismatch (bool x) right h
+              ])
+          λ own x is_narrow is_small is_int reads p.
+            after_any (scalar_value context right_ty b) (applied (int own x)) λ right found.
+              elim (with_int operator own x right) [
+                | inl (other, y, is_y) ↦
+                    let (r, h, has_r, no_bits) =
+                      of_int locals own other x y is_narrow is_small is_int reads
+                        (subst (HasBits b) is_y (constant_bits context right_ty b right found)) p in
+                    subst (λ v. AtMost (applied (int own x) v) goal) (sym is_y)
+                      (finish (int own x) (int other y) r h has_r no_bits)
+                | inr h ↦ mismatch (int own x) right h
+              ]).keeps;
+  }
+
+  mod _ (ty : Ty) (it : Scalar) (kind : IsScalar (concrete context ty) it) where
+    pub arithmetic_folds : (operator : BinaryOp) (left right : Ty) (a b bits : ℕ)
+        → Computes it a b operator bits
+        → bits < it.count
+        → FoldsTo context
+            (binary operator ty (constant left a) (constant right b))
+            (constant ty bits)
+    arithmetic_folds operator left right a b bits computes bound =
+        by_operands operator ty right (constant left a) (constant ty bits) b
+          (λ s. Computes s a b operator bits × (bits < s.count)) it kind (computes, bound)
+          (λ _ x is_bool reads is_small p.
+            let has = constant_bits context left a (bool x) reads in
+            (eqb bits 1,
+              subst
+                (λ v.
+                  AtMost (binary_value operator (bool v) (bool (eqb b 1)))
+                    (some (bool (eqb bits 1))))
+                (sym has.0) (computes_bool a b p.0 has.1 is_small),
+              bool_constant context ty is_bool bits p.1))
+          λ _ own other x y is_narrow is_small is_int reads has p. (int own (from_bits own bits),
+            computes_int own is_narrow x is_small other y b
+              (subst (λ v. Computes (scalar_of own) v b operator bits)
+                (sym (constant_bits context left a (int own x) reads).0) p.0)
+              has p.1,
+            int_constant context ty own is_int bits p.1, refl)
+
+    pub comparison_folds : (operator : BinaryOp) (left right : Ty) (a b : ℕ) (holds : Bool)
+        → compared operator (rank it a) (rank it b) ≡ some holds
+        → FoldsTo context
+            (binary operator ty (constant left a) (constant right b))
+            (constant bool (cond holds 1 0))
+    comparison_folds operator left right a b holds found =
+        let is_read : scalar_value context bool (cond holds 1 0) ≡ some (bool holds) =
+          elim holds as (λ v. scalar_value context bool (cond v 1 0) ≡ some (bool v)) [
+            | true ↦ refl
+            | false ↦ refl
+          ] in
+        by_operands operator ty right (constant left a) (constant bool (cond holds 1 0)) b
+          (λ s. compared operator (rank s a) (rank s b) ≡ some holds) it kind found
+          (λ _ x _ reads is_small p.
+            let has = constant_bits context left a (bool x) reads in
+            (holds,
+              at_most_equal (
+                ap (λ v. binary_value operator (bool v) (bool (eqb b 1))) has.0
+                ∙ (compares_bool operator a b has.1 is_small).keeps _
+                    (ap (λ (v : Option Bool). bind v λ r. some (Value.bool r)) p)),
+              is_read))
+          λ _ own other x y is_narrow is_small _ reads has p. (bool holds,
+            compares_int own is_narrow x is_small operator other y b holds
+              (ap (λ v. compared operator (rank (scalar_of own) v) (rank (scalar_of own) b))
+                  (constant_bits context left a (int own x) reads).0
+                ∙ p)
+              has,
+            is_read, refl)
+
+    pub identity_folds : (operator : BinaryOp) (a : Operand) (right : Ty) (b : ℕ)
+        → is_identity operator b ≡ true
+        → FoldsTo context (binary operator ty a (constant right b)) a
+    identity_folds operator a right b is_it =
+        by_operands operator ty right a a b (λ _. Unit) it kind tt
+          (λ _ x _ reads _ _. (x, on_bools x (eqb b 1) operator is_it, reads))
+          λ _ own other x y is_narrow is_small _ reads has _. (int own x,
+            keeps_int own is_narrow x is_small operator other y b is_it has, reads, refl)
+      where
+        on_bools : (x y : Bool) (o : BinaryOp)
+            → is_identity o b ≡ true
+            → AtMost (binary_value o (bool x) (bool y)) (some (bool x))
+        on_bools _ _ (add _) _ = at_most_none
+        on_bools _ _ (sub _) _ = at_most_none
+        on_bools _ _ (mul _) _ = at_most_none
+        on_bools _ _ _ h = absurd (std.Bool.false≢true h)
+
+    -- For an operator of one constant.
+    by_operand : (own : Ty) (a : ℕ) (f : Value → Option Value) (result : Scalar → Option Value)
+        → (concrete context ty ≡ some (scalar bool)
+            → a < 2
+            → AtMost (f (bool (eqb a 1))) (result flag))
+        → ((int_ty : IntTy) (x : ℤ)
+            → width int_ty ≤ 64
+            → concrete context ty ≡ some (scalar (int int_ty))
+            → HasBits a (int int_ty x)
+            → AtMost (f (int int_ty x)) (result (scalar_of int_ty)))
+        → (locals : Locals)
+        → AtMost
+            (bind (bind (read_as context locals ty (constant own a)) f) gives)
+            (bind (result it) gives)
+    by_operand own a f result of_bool of_int locals =
+        at_most_trans (regroup (read_as context locals ty (constant own a))) (
+          by_kind ty {more = bind (result it) gives} locals (constant own a) (λ v. bind (f v) gives)
+            (λ s. s ≡ it) _ it kind refl refl
+            (λ x is_bool reads same.
+              let has = constant_bits context own a (bool x) reads in
+              at_most_first gives (
+                subst₂ (λ v s. AtMost (f (bool v)) (result s)) (sym has.0) same
+                  (of_bool is_bool has.1)))
+            λ int_ty x is_narrow _ is_int reads same. at_most_first gives (
+              subst (λ s. AtMost (f (int int_ty x)) (result s)) same
+                (of_int int_ty x is_narrow is_int
+                  (constant_bits context own a (int int_ty x) reads))))
+      where
+        regroup : (found : Option Value)
+            → AtMost (bind (bind found f) gives) (bind found λ v. bind (f v) gives)
+        regroup none = at_most_none
+        regroup (some _) = at_most_refl
+
+    pub negation_folds : (own : Ty) (a : ℕ)
+        → FoldsTo context (unary neg ty (constant own a)) (constant ty ((it.count - a) % it.count))
+    negation_folds own a = record {
+      always = λ locals.
+          (by_operand own a (unary_value neg)
+            (λ s. scalar_value context ty ((s.count - a) % s.count)) (λ _ _. at_most_none)
+            (λ int_ty x _ is_int has.
+              let count = 2 ^ width int_ty in
+              at_most_trans
+                (wraps strict int_ty (neg_ℤ x) _ refl (
+                  modulo-neg count (count_is_positive int_ty) x
+                  ∙ ap (λ v. (count - v) % count) has.0))
+                (at_most_equal (sym (
+                    int_constant context ty int_ty is_int ((count - a) % count)
+                      (to_bits-lt int_ty (pos (count - a)))))))
+            locals).keeps;
+    }
+
+    pub complement_folds : (own : Ty) (a : ℕ)
+        → FoldsTo context (unary UnaryOp.not ty (constant own a)) (constant ty (it.count - 1 - a))
+    complement_folds own a = record {
+      always = λ locals.
+          (by_operand own a (unary_value UnaryOp.not)
+            (λ s. scalar_value context ty (s.count - 1 - a))
+            (λ is_bool.
+              bit_cases
+                (λ v. AtMost (some (Value.bool (not (eqb v 1)))) (scalar_value context ty (1 - v)))
+                (at_most_equal (sym (bool_constant context ty is_bool 1 omega)))
+                (at_most_equal (sym (bool_constant context ty is_bool 0 omega))) a)
+            (λ int_ty _ _ is_int has. at_most_equal (
+              ap (λ v. with_bits int_ty (2 ^ width int_ty - 1 - v)) has.0
+              ∙ sym (
+                  int_constant context ty int_ty is_int (2 ^ width int_ty - 1 - a)
+                    (omega only (count_is_positive int_ty)))))
+            locals).keeps;
+    }
+
+    mod _ (to : Ty) (target : Scalar) (target_kind : IsScalar (concrete context to) target)
+        (own : Ty) (a : ℕ) where
+      converts : (is_exact : Bool) (locals : Locals)
+          → AtMost
+              (bind
+                (cast_by context locals
+                  (cond is_exact cast_value truncated_value)
+                  ty to
+                  (constant own a))
+                gives)
+              (bind (scalar_value context to (extended it target a)) gives)
+      converts is_exact =
+          by_operand own a (applied is_exact (concrete context to))
+            (λ s. scalar_value context to (extended s target a))
+            (λ _. from_bool is_exact _ target target_kind refl)
+            λ int_ty x is_narrow _. from_int is_exact _ target target_kind refl int_ty x is_narrow
+        where
+          applied : Bool → Option Concrete → Value → Option Value
+          applied how c value =
+              bind c (elim [ scalar t ↦ cond how cast_value truncated_value t value | _ ↦ none ])
+
+          from_bool : (how : Bool) (c : Option Concrete) (s : Scalar)
+              → IsScalar c s
+              → concrete context to ≡ c
+              → a < 2
+              → AtMost
+                  (applied how c (bool (eqb a 1)))
+                  (scalar_value context to (extended flag s a))
+          from_bool true _ _ a_bool _ _ = at_most_none
+          from_bool false _ _ a_bool _ _ = at_most_none
+          from_bool true _ _ (an_int t is_narrow) is_int is_small = at_most_equal (
+              ap (λ v. some (Value.int t v)) (flag_extends t is_narrow a is_small)
+              ∙ sym
+                  (int_constant context to t is_int _ (to_bits-lt t (pos (rank flag a + 2 ^ 64)))))
+          from_bool false _ _ (an_int t is_narrow) is_int is_small = at_most_equal (
+              ap (λ v. some (Value.int t v)) (flag_extends t is_narrow a is_small)
+              ∙ sym
+                  (int_constant context to t is_int _ (to_bits-lt t (pos (rank flag a + 2 ^ 64)))))
+
+          wrapped : (mode : Mode)
+              → may_wrap mode ≡ true
+              → (t : IntTy) → width t ≤ 64
+              → concrete context to ≡ some (scalar (int t))
+              → (from : IntTy) (x : ℤ) → width from ≤ 64
+              → HasBits a (int from x)
+              → AtMost
+                  (int_result mode t x)
+                  (scalar_value context to (extended (scalar_of from) (scalar_of t) a))
+          wrapped mode ok t second is_int from x first has =
+              let same = extension from t x (rank (scalar_of from) a) first second (
+                subst
+                  (λ v.
+                    rank (scalar_of from) v + negative_part x
+                    ≡ positive_part x + (scalar_of from).sign)
+                  has.0 (rank_of from x has.1)) in
+              at_most_trans (wraps mode t x _ ok refl) (
+                at_most_equal (
+                  sym (int_constant context to t is_int _ (to_bits-lt t x))
+                  ∙ ap (scalar_value context to) same))
+
+          from_int : (how : Bool) (c : Option Concrete) (s : Scalar)
+              → IsScalar c s
+              → concrete context to ≡ c
+              → (from : IntTy) (x : ℤ) → width from ≤ 64
+              → HasBits a (int from x)
+              → AtMost
+                  (applied how c (int from x))
+                  (scalar_value context to (extended (scalar_of from) s a))
+          from_int true _ _ (an_int t is_narrow) is_int = wrapped strict refl t is_narrow is_int
+          from_int false _ _ (an_int t is_narrow) is_int = wrapped wrapping refl t is_narrow is_int
+          from_int true _ _ a_bool _ = λ _ _ _ _. at_most_none
+          from_int false _ _ a_bool _ = λ _ _ _ _. at_most_none
+
+      pub cast_folds :
+          FoldsTo context (cast ty to (constant own a)) (constant to (extended it target a))
+      cast_folds = record { always = λ locals. (converts true locals).keeps }
+
+      pub truncation_folds :
+          FoldsTo context
+            (truncating_cast ty to (constant own a))
+            (constant to (extended it target a))
+      truncation_folds = record { always = λ locals. (converts false locals).keeps }

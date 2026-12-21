@@ -1,0 +1,241 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds at each point of an evaluation. `old` is the table when the term was begun.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.limits.specs.TheConstants use MAX_EVALUATION_DEPTH
+from Rattle.specializer.specs.Internal.Terms.Evaluating use
+    AreFound, Binds, IsEntry, IsFound, IsReduced, IsWorkedOut, Sorts
+from Rattle.specializer.specs.Internal.Terms.Meaning use is_reduced
+from Rattle.specializer.specs.Internal.Terms.Steps use
+    AreTermsFrom, Counts, Deepens, HasMore, IfFound, IsBefore, IsDeep, IsTermIfFound, Lasts, Leaves,
+    Steps, StepsIn
+from Rattle.specializer.specs.Internal.Terms.Table use HasBound, IsTable, graph_of, head_of
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    table-Span as Span, terms-Kind as Kind, terms-Node as Node, terms-effort-Meter as Meter,
+    terms-evaluate-Begun as Begun, terms-evaluate-Frame as Frame,
+    terms-evaluate-Reducing as Reducing, terms-evaluate-Wanted as Wanted
+from Rattle.stack.specs.Machine use Contract, Goes
+from Rattle.stack.types use step-Step as Step
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Types use Declarations
+from native.List use get_elem?, get_elem? as slice_get, length
+from std.Bool use true
+from std.Logic use ◌⊎◌
+from std.Option use some, some as Some
+from std.Path use ◌≡◌
+
+-- ## Outcomes
+
+pub record Passes (old new : Terms) : Type 0 where
+  pub steps : Steps old new λ _. ⊤
+  pub leaves : Leaves old new
+  pub pending : new.pending ≡ old.pending
+  pub more : HasMore old new
+
+pub record Settles (depth : ℕ) (old new : Terms) (value : ℕ) : Type 0 where
+  pub deepens : IfFound value (Deepens old.meter new.meter)
+  pub counts : IfFound value (Counts depth old.meter new.meter)
+  pub leaves : Leaves old new
+  pub pending : new.pending ≡ old.pending
+  pub more : HasMore old new
+  pub is_term : IsTermIfFound new value
+
+mod _ (old : Terms) (wanted : Wanted) (new : Terms) (value : ℕ) where
+  pub record Finds : Type 0 where
+    pub steps : StepsIn wanted.environment.stamp old new λ declarations.
+        IfFound value
+          (IsFound declarations new wanted.environment.stamp wanted.depth wanted.term value)
+    pub sort : Sorts (wanted.environment.stamp < length old.nodes) old new wanted.term value
+    pub given : Binds (HasBound (graph_of old) wanted.environment.stamp) old new value
+    pub settles : Settles wanted.depth old new value
+
+  pub record WorksOut : Type 0 where
+    pub steps : StepsIn wanted.environment.stamp old new λ declarations.
+        IfFound value
+          (IsWorkedOut declarations new wanted.environment.stamp wanted.depth wanted.term value)
+    pub sort : Sorts (wanted.environment.stamp < length old.nodes) old new wanted.term value
+    pub given : Binds (wanted.environment.stamp < length old.nodes) old new value
+    pub settles : Settles (wanted.depth + 1) old new value
+
+pub record Reduces (old : Terms) (call depth : ℕ) (new : Terms) (value : ℕ) : Type 0 where
+  pub steps :
+      Steps old new λ declarations. IfFound value (IsReduced declarations new depth call value)
+  pub sort : Sorts ⊤ old new call value
+  pub given : Binds (HasBound (graph_of old) call) old new value
+  pub settles : Settles (depth + 1) old new value
+
+pub record Enters (old : Terms) (witness : ℕ) (node : Node) (depth : ℕ) (new : Terms) (value : ℕ)
+    : Type 0 where
+  pub steps : Steps old new λ declarations.
+      IfFound value (IsEntry declarations new depth witness node.kind node.payload value)
+  pub given : Binds (HasBound (graph_of old) witness) old new value
+  pub settles : Settles depth old new value
+
+-- ## Pushing values
+
+abbrev pub first_of_span : Span → (count : ℕ) → Span
+first_of_span span count = record { start = span.start; len = count }
+
+pub record Pushing (stamp depth : ℕ) (done : Span) (old new : Terms) : Type 0 where
+  pub steps :
+      StepsIn stamp old new λ declarations. AreFound declarations old.pending new stamp depth done
+  pub deepens : Deepens old.meter new.meter
+  pub counts : Counts depth old.meter new.meter
+  pub leaves : Leaves old new
+  pub grows : IsBefore old.pending new.pending
+  pub more : HasMore old new
+  pub terms : AreTermsFrom new (length old.pending)
+
+-- The next term of the span has been evaluated.
+pub record HasNext (stamp depth : ℕ) (span : Span) (index : ℕ) (old now : Terms) (value : ℕ)
+    : Type 0 where
+  pub listed : stamp < length old.nodes
+  pub middle : Terms
+  pub pushing : Pushing stamp depth (first_of_span span index) old middle
+  pub inside : index < span.len
+  pub term : ℕ
+  pub read : slice_get middle.arguments (span.start + index) ≡ Some term
+  pub finds :
+      Finds middle
+        (record { term = term; environment = record { stamp = stamp }; depth = depth })
+        now value
+
+-- ## A term
+
+abbrev pub CanFind : Terms → Wanted → Type 0
+CanFind terms wanted =
+    (wanted.term < length terms.nodes)
+    × (wanted.environment.stamp < length terms.nodes)
+    × IsDeep terms wanted.depth
+
+pub record CanBegin (terms : Terms) (wanted : Wanted) : Type 0 where
+  pub node : Node
+  pub there : slice_get terms.nodes wanted.term ≡ Some node
+  pub is_open : node.is_open ≡ true
+  pub other : ¬ (node.kind ≡ Kind.Parameter)
+  pub listed : wanted.environment.stamp < length terms.nodes
+  pub deep : IsDeep terms wanted.depth
+
+abbrev pub with_meter : Terms → Meter → Terms
+with_meter terms meter = record terms { meter = meter }
+
+pub record IsBegun (begun : Begun) (old : Terms) : Type 0 where
+  pub ready : CanBegin old begun.wanted
+  -- Once the term's step was counted.
+  pub meter : Meter
+  pub deepest :
+      (begun.outer.deepest ≡ old.meter.deepest)
+      × (meter.deepest ≡ begun.wanted.depth)
+      × (begun.wanted.depth < MAX_EVALUATION_DEPTH)
+  pub steps :
+      (0 < begun.wanted.depth → begun.outer.steps ≡ old.meter.steps)
+      × (begun.outer.steps ≤ meter.steps)
+      × (meter.steps ≤ 2 ^ 14)
+  pub start : begun.start ≡ length old.pending
+
+mod _ (begun : Begun) where
+  abbrev pub HasPushed : {old : Terms} → IsBegun begun old → (count : ℕ) → Terms → Type 0
+  HasPushed {old} it count =
+      Pushing begun.wanted.environment.stamp (begun.wanted.depth + 1)
+        (first_of_span it.ready.node.arguments count) (with_meter old it.meter)
+
+  pub record CanPush (from : ℕ) (now old : Terms) : Type 0 where
+    pub is_begun : IsBegun begun old
+    pub pushed : HasPushed is_begun from now
+    pub inside : from ≤ is_begun.ready.node.arguments.len
+
+  pub record GotArgument (index : ℕ) (now : Terms) (value : ℕ) (old : Terms) : Type 0 where
+    pub is_begun : IsBegun begun old
+    pub next :
+        HasNext begun.wanted.environment.stamp
+          (begun.wanted.depth + 1)
+          is_begun.ready.node.arguments index
+          (with_meter old is_begun.meter)
+          now value
+
+  pub record CanBuild (node : Node) (now old : Terms) : Type 0 where
+    pub is_begun : IsBegun begun old
+    pub pushed : HasPushed is_begun is_begun.ready.node.arguments.len now
+    pub lasts : Lasts is_begun.ready.node node
+
+  pub record IsWorkedOutFor (now : Terms) (value : ℕ) (old : Terms) : Type 0 where
+    pub is_begun : IsBegun begun old
+    pub works : WorksOut (with_meter old is_begun.meter) begun.wanted now value
+
+  pub record CanReduce (call : ℕ) (now old : Terms) : Type 0 where
+    pub shallow :
+        (begun.wanted.depth < MAX_EVALUATION_DEPTH) × (now.meter.deepest < MAX_EVALUATION_DEPTH)
+    pub few : now.meter.steps ≤ 2 ^ 14
+    pub inside : call < length now.nodes
+    pub deep : IsDeep now begun.wanted.depth
+    pub bound : HasBound (graph_of now) call
+    pub then : (new : Terms) (value : ℕ)
+        → Reduces now call begun.wanted.depth new value
+        → IsWorkedOutFor new value old
+
+-- ## A call
+
+pub record IsCallOf (terms : Terms) (call witness : ℕ) (node : Node) : Type 0 where
+  pub there : get_elem? (graph_of terms) call ≡ some (head_of terms node)
+  pub first : (declarations : Declarations)
+      → IsTable declarations terms
+      → get_elem? (head_of terms node).arguments 0 ≡ some witness
+  pub has_bound : (declarations : Declarations)
+      → IsTable declarations terms
+      → HasBound (graph_of terms) call
+      → HasBound (graph_of terms) witness
+
+mod _ (reducing : Reducing) where
+  pub record IsLooking (now old : Terms) : Type 0 where
+    pub can : CanReduce reducing.begun reducing.call (with_meter now reducing.before) old
+    pub deepest : now.meter.deepest ≡ reducing.begun.wanted.depth
+    pub steps : now.meter.steps ≡ reducing.before.steps
+    pub node : Node
+    pub there : slice_get now.nodes reducing.call ≡ Some node
+    pub is_call : is_reduced node.kind ≡ true
+
+  pub record CanEnter (witness : ℕ) (node : Node) (now old : Terms) : Type 0 where
+    pub looking : IsLooking now old
+    pub there : slice_get now.nodes reducing.call ≡ Some node
+    pub is_call : IsCallOf now reducing.call witness node
+    pub kind : (node.kind ≡ Kind.Part) ⊎ (node.kind ≡ Kind.Method)
+    pub is_impl : (own : Node) × (slice_get now.nodes witness ≡ Some own) × (own.kind ≡ Kind.Impl)
+
+  pub record GotEntry (kind : Kind) (now : Terms) (value : ℕ) (old : Terms) : Type 0 where
+    pub earlier : Terms
+    pub witness : ℕ
+    pub node : Node
+    pub can : CanEnter witness node earlier old
+    pub is : node.kind ≡ kind
+    pub enters : Enters earlier witness node (reducing.begun.wanted.depth + 1) now value
+
+  pub record ReducedFor (now : Terms) (value : ℕ) (old : Terms) : Type 0 where
+    pub earlier : Terms
+    pub looking : IsLooking earlier old
+    pub reduces : Reduces earlier reducing.call reducing.begun.wanted.depth now value
+
+-- ## The machine
+
+abbrev pub Got : Frame → (now : Terms) (value : ℕ) (old : Terms) (wanted : Wanted) → Type 0
+Got (Frame.Argument begun index) now value old wanted =
+    (wanted ≡ begun.wanted) × GotArgument begun index now value old
+Got (Frame.Entry reducing kind) now value old wanted =
+    (wanted ≡ reducing.begun.wanted) × GotEntry reducing kind now value old
+
+abbrev pub evaluation : Contract {0} Terms Wanted Frame ℕ
+evaluation = record {
+  Pre = CanBegin;
+  Post = Finds;
+  Awaits = λ frame old wanted middle inner.
+      (now : Terms) (value : ℕ) → Finds middle inner now value → Got frame now value old wanted;
+}
+
+abbrev pub Continues : (Holds : Terms → Type 0) → Begun → Terms → Step Wanted Frame ℕ → Type 0
+Continues Holds begun new step =
+    (old : Terms) → Holds old → Goes evaluation old begun.wanted new step
+
+abbrev pub Closes : (Holds : Terms → Type 0) → Begun → Terms → (value : ℕ) → Type 0
+Closes Holds begun new value = (old : Terms) → Holds old → Finds old begun.wanted new value

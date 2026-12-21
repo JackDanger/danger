@@ -1,0 +1,573 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a way computes in a lane is what the operator gives there.
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lemmas.Bits use negative
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.specs.Ops use bin, compare, un
+from Rattle.mid.types use BinOp, Cond, LaneOp, Operand as Word, VectorOp
+from Rattle.mir.specs.Meaning use binary_op_of, mode_of, operand_of, rvalue_of, ty_of
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-UnaryOp as UnaryOp,
+    rvalue-Operand as Operand, rvalue-Rvalue as Rvalue-variants, ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_lanes.specs.Lanes use IsLane
+from Rattle.o3_lanes.specs.Lemmas.Clamping use
+    adds_clamped, adds_clamped_signed, subtracts_clamped, subtracts_clamped_signed
+from Rattle.o3_lanes.specs.Lemmas.Operators use
+    adds, ands, multiplies, ors, picks_least, picks_most, same_width, subtracts, xors
+from Rattle.o3_lanes.specs.Lemmas.Shifting use shifts_left, shifts_right, shifts_right_signed
+from Rattle.o3_lanes.specs.Operators use Computes, Shifts
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use IsWordOf, evaluates_binary
+from Rattle.o3_rules.specs.Lemmas.Values.Lanes use gives_less
+from Rattle.o3_tracking.specs.Known use Run
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, IsResult, UnlessNone, int_type
+from Rattle.o3_tracking.specs.Operations use bytes_in, condition
+from Rattle.o3_tracking.specs.Reading.Vectors use lane_inputs
+from Rattle.o3_words.types use Int
+from Rattle.to_mid.specs.Internal.Statements use Fits
+from Rattle.to_mid.specs.Internal.Temporaries use World
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Internal.Words.Resizing use halved, widened
+from Rattle.to_mid.specs.Internal.Words.Scalars use IsKindOf
+from Rattle.to_mid.specs.Internal.Words.Vectors use
+    Inputs, IsRecipeFor, ShowAll, ShowsRecipe, cooked, ones_unless_zero, width_in
+from Rattle.to_mid.specs.Internal.Words.Ways use
+    IsLineFor, IsTestWay, IsValueWay, ShowsWay, direct, each_shift, lane_in, on_lane, shift, shifted
+from Rattle.to_mid.specs.Lemmas.Moving.Words use bits_of_bytes
+from Rattle.to_mid.specs.Lemmas.Statements.Evaluated use has_kind
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.InLanes use
+    Gave, GivesBy, by_evaluating, cooks, input_at, reads_as, when_read
+from Rattle.to_mid.specs.Lemmas.Values.Words.Resizing use casts_down, casts_up
+from Rattle.to_mid.specs.Lemmas.Values.Words.Scalars use IsOfKind
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, scalar-Scalar as Scalar, vector-Lanes as Lanes,
+    vector-Side as Side, vector-lanes-Recipe as Recipe, vector-words-Way as Way
+from Rattle.wide_run.specs.Run use Floats
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use operands_of
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Renaming use LackOne
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Operators use binary_value, comparison, is_shift
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, to_bits-lt
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Value use Value, eqb_IntTy, to_bits, width as width_in_bits
+from RattleLemmas.Lanes use ones_if
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Proofs.Tests use le_of_leb
+from RattleLemmas.Widths use bits, of_bool, sign_place, w64
+from RattleLemmas.Words use shift_left, shift_right, shift_right_signed, sign_bit, truncate
+from native.Bits use bit_and-two-pow-sub-one, bit_xor-add-bit_and
+from native.Nat use mod-eq_of_lt, mod-mod, pow-le-pow_right, zero-mod
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some as Some
+from std.Path use ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Two integers
+
+abbrev IsLine : BinaryOp → Int → LaneOp → Type 0
+IsLine operator int line =
+    (is_shift (binary_op_of operator) ≡ false)
+    × ((a b : ℤ) → comparison (binary_op_of operator) a b ≡ none)
+    × (f : ℕ → ℕ → ℕ) × Computes int.width int.signed (binary_op_of operator) f
+    × ((x y : ℕ)
+        → (x < 2 ^ bits (width int.width)) × (y < 2 ^ bits (width int.width))
+        → truncate (width int.width) (f x y) ≡ on_lane line int.width x y)
+
+either_fits : (w : Width) (test : Bool) (x y : ℕ)
+    → (x < 2 ^ bits (width w)) × (y < 2 ^ bits (width w))
+    → truncate (width w) (cond test x y) ≡ cond test x y
+either_fits _ true _ _ fit = mod-eq_of_lt fit.0
+either_fits _ false _ _ fit = mod-eq_of_lt fit.1
+
+is_line : (operator : BinaryOp) (w : Width) (signed : Bool)
+    → let int : Int = record { width = w; signed = signed } in
+      IfSome (direct operator int) (IsLine operator int)
+unfolding bin compare
+is_line (BinaryOp.Add Mode.Saturating) w true =
+    (refl, λ _ _. refl, _, adds_clamped_signed w, λ _ _ _. refl)
+is_line (BinaryOp.Sub Mode.Saturating) w true =
+    (refl, λ _ _. refl, _, subtracts_clamped_signed w, λ _ _ _. refl)
+is_line (BinaryOp.Add Mode.Saturating) w false =
+    (refl, λ _ _. refl, _, adds_clamped w, λ _ _ fit. mod-eq_of_lt (omega only fit))
+is_line (BinaryOp.Sub Mode.Saturating) w false =
+    (refl, λ _ _. refl, _, subtracts_clamped w, λ _ _ fit. mod-eq_of_lt (omega only fit))
+is_line (BinaryOp.Add Mode.Strict) w signed =
+    (refl, λ _ _. refl, _, adds w signed Mir.strict λ never. cc only never, λ _ _ _. refl)
+is_line (BinaryOp.Sub Mode.Strict) w signed =
+    (refl, λ _ _. refl, _, subtracts w signed Mir.strict λ never. cc only never, λ _ _ _. refl)
+is_line (BinaryOp.Mul Mode.Strict) w signed = (refl, λ _ _. refl, _,
+    multiplies w signed Mir.strict λ never. cc only never, λ _ _ _. sym (mod-mod _ _))
+is_line (BinaryOp.Add Mode.Wrapping) w signed =
+    (refl, λ _ _. refl, _, adds w signed Mir.wrapping λ never. cc only never, λ _ _ _. refl)
+is_line (BinaryOp.Sub Mode.Wrapping) w signed =
+    (refl, λ _ _. refl, _, subtracts w signed Mir.wrapping λ never. cc only never, λ _ _ _. refl)
+is_line (BinaryOp.Mul Mode.Wrapping) w signed = (refl, λ _ _. refl, _,
+    multiplies w signed Mir.wrapping λ never. cc only never, λ _ _ _. sym (mod-mod _ _))
+is_line BinaryOp.BitAnd w signed = (refl, λ _ _. refl, _, ands w signed, λ _ _ _. refl)
+is_line BinaryOp.BitOr w signed = (refl, λ _ _. refl, _, ors w signed, λ _ _ _. refl)
+is_line BinaryOp.BitXor w signed = (refl, λ _ _. refl, _, xors w signed, λ _ _ _. refl)
+is_line (BinaryOp.Min mode) w true =
+    (refl, λ _ _. refl, _, picks_least w true (mode_of mode), λ x y fit. either_fits w _ x y fit)
+is_line (BinaryOp.Min mode) w false =
+    (refl, λ _ _. refl, _, picks_least w false (mode_of mode), λ x y fit. either_fits w _ x y fit)
+is_line (BinaryOp.Max mode) w true =
+    (refl, λ _ _. refl, _, picks_most w true (mode_of mode), λ x y fit. either_fits w _ x y fit)
+is_line (BinaryOp.Max mode) w false =
+    (refl, λ _ _. refl, _, picks_most w false (mode_of mode), λ x y fit. either_fits w _ x y fit)
+is_line (BinaryOp.Add Mode.AnyNan) _ _ = tt
+is_line (BinaryOp.Sub Mode.AnyNan) _ _ = tt
+is_line (BinaryOp.Mul _) _ _ = tt
+is_line _ _ _ = tt
+
+int_word : (ty : IntTy) (n : ℤ) (x : ℕ)
+    → width_in_bits ty ≤ 64
+    → IsWordOf x (Value.int ty n)
+    → x ≡ to_bits ty n
+int_word ty n _ short it =
+    let below : 2 ^ width_in_bits ty ≤ 2 ^ 64 = pow-le-pow_right omega {j = 64} short in
+    it.is_all (omega only (it.is_number, to_bits-lt ty n, below)) ∙ it.is_number
+
+is_short : (w : Width) (signed : Bool) → width_in_bits (int_type w signed) ≤ 64
+is_short Width.W8 true = omega only
+is_short Width.W8 false = omega only
+is_short _ true = omega only
+is_short _ false = omega only
+
+of_lane : (ty : IntTy) (n : ℕ) (result : Option Value)
+    → UnlessNone (IsLane (Mir.int ty) n) result
+    → IsResult true n result
+of_lane _ _ none _ = tt
+of_lane _ _ (some _) (_, is, _, same) = (refl, rw is same)
+
+gives_line : (operator : BinaryOp) (int : Int) (line : LaneOp) (a b : Value) (x y : ℕ)
+    → IsLine operator int line
+    → IsOfKind (Scalar.Int int) a
+    → IsWordOf x a
+    → IsWordOf y b
+    → IsResult true (on_lane line int.width x y) (binary_value (binary_op_of operator) a b)
+gives_line operator int line (Value.int ty m) (Value.int other n) x y (plain, _, _, computes, same)
+      kind first second =
+    let own = int_type int.width int.signed in
+    rw plain (
+      by_test (eqb_IntTy ty other)
+        (λ alike.
+          let is_other : other ≡ own = sym (eq_of_eqb_IntTy ty other alike) ∙ kind in
+          let is_first = rw kind at first in
+          let is_second = rw is_other at second in
+          let fit : (k : ℤ) → to_bits own k < 2 ^ bits (width int.width) =
+            λ k. rw (same_width int.width int.signed) (to_bits-lt own k) in
+          rw (alike, kind, int_word own m x (is_short _ _) is_first,
+              int_word own n y (is_short _ _) is_second, ← same _ _ (fit m, fit n))
+            (of_lane own _ _ (computes m n is_first.is_valid is_second.is_valid)))
+        λ unlike. rw unlike tt)
+gives_line _ _ _ (Value.ptr p) (Value.ptr q) _ _ (_, none_here, _, _, _) _ _ _ =
+    rw (none_here (pos p.address) (pos q.address)) tt
+gives_line BinaryOp.CopySign _ _ (Value.int _ _) (Value.float _ _) _ _ _ _ _ _ = tt
+gives_line _ _ _ (Value.int _ _) _ _ _ _ _ _ _ = tt
+gives_line BinaryOp.CopySign _ _ (Value.ptr _) (Value.float _ _) _ _ _ _ _ _ = tt
+gives_line _ _ _ (Value.ptr _) _ _ _ _ _ _ _ = tt
+gives_line _ _ _ _ _ _ _ _ never _ _ = absurd never
+
+-- ## Shifts
+
+abbrev IsShift : BinaryOp → Int → VectorOp → Type 0
+IsShift operator int by =
+    ((a b : ℤ) → comparison (binary_op_of operator) a b ≡ none)
+    × (f : ℕ → ℕ → ℕ) × Shifts int.width int.signed (binary_op_of operator) f
+    × ((x amount : ℕ)
+        → shifted by int.width x amount ≡ truncate (width int.width) (f x (truncate w64 amount)))
+
+is_a_shift : (operator : BinaryOp) (w : Width) (signed : Bool)
+    → let int : Int = record { width = w; signed = signed } in
+      IfSome (shift operator int) (IsShift operator int)
+is_a_shift (BinaryOp.Shl Mode.Strict) w signed =
+    (λ _ _. refl, shift_left (width w), shifts_left w signed Mir.strict, λ _ _. refl)
+is_a_shift (BinaryOp.Shr Mode.Strict) w true =
+    (λ _ _. refl, shift_right_signed (width w), shifts_right_signed w Mir.strict, λ _ _. refl)
+is_a_shift (BinaryOp.Shr Mode.Strict) w false =
+    (λ _ _. refl, shift_right (width w), shifts_right w Mir.strict, λ _ _. refl)
+is_a_shift (BinaryOp.Shl Mode.Wrapping) w signed =
+    (λ _ _. refl, shift_left (width w), shifts_left w signed Mir.wrapping, λ _ _. refl)
+is_a_shift (BinaryOp.Shr Mode.Wrapping) w true =
+    (λ _ _. refl, shift_right_signed (width w), shifts_right_signed w Mir.wrapping, λ _ _. refl)
+is_a_shift (BinaryOp.Shr Mode.Wrapping) w false =
+    (λ _ _. refl, shift_right (width w), shifts_right w Mir.wrapping, λ _ _. refl)
+is_a_shift (BinaryOp.Shl _) _ _ = tt
+is_a_shift (BinaryOp.Shr _) _ _ = tt
+is_a_shift _ _ _ = tt
+
+counted : (w : Width) (y number : ℕ)
+    → y % 2 ^ 64 ≡ number % 2 ^ 64
+    → truncate w64 (Words.binary BinOp.And Size.S32 y (sign_place (width w)))
+      ≡ number % bits (width w)
+unfolding bin
+counted Width.W8 y _ low = omega only (low, bit_and-two-pow-sub-one 3 (y % 2 ^ 32))
+counted Width.W16 y _ low = omega only (low, bit_and-two-pow-sub-one 4 (y % 2 ^ 32))
+counted Width.W32 y _ low = omega only (low, bit_and-two-pow-sub-one 5 (y % 2 ^ 32))
+counted Width.W64 y _ low = omega only (low, bit_and-two-pow-sub-one 6 (y % 2 ^ 32))
+
+gives_shift : (operator : BinaryOp) (int : Int) (by : VectorOp) (a b : Value) (x y : ℕ)
+    → IsShift operator int by
+    → IsOfKind (Scalar.Int int) a
+    → IsWordOf x a
+    → IsWordOf y b
+    → IsResult true
+        (shifted by int.width x (Words.binary BinOp.And Size.S32 y (sign_place (width int.width))))
+        (binary_value (binary_op_of operator) a b)
+gives_shift _ int _ (Value.int ty m) (Value.int other n) x y (_, _, (is, shifts), same) kind first
+      second =
+    let own = int_type int.width int.signed in
+    let is_first = rw kind at first in
+    rw (is, kind, same x _, counted int.width y _ (rw second.is_number at second.is_low),
+        int_word own m x (is_short _ _) is_first)
+      (of_lane own _ _ (shifts other m n is_first.is_valid second.is_valid))
+gives_shift _ _ _ (Value.ptr p) (Value.ptr q) _ _ (none_here, _, _, _) _ _ _ =
+    rw (none_here (pos p.address) (pos q.address)) tt
+gives_shift BinaryOp.CopySign _ _ (Value.int _ _) (Value.float _ _) _ _ _ _ _ _ = tt
+gives_shift _ _ _ (Value.int _ _) _ _ _ _ _ _ _ = tt
+gives_shift BinaryOp.CopySign _ _ (Value.ptr _) (Value.float _ _) _ _ _ _ _ _ = tt
+gives_shift _ _ _ (Value.ptr _) _ _ _ _ _ _ _ = tt
+gives_shift _ _ _ _ _ _ _ _ never _ _ = absurd never
+
+abbrev IsShiftByLane : BinaryOp → Int → BinOp → Type 0
+IsShiftByLane operator int by =
+    ((a b : ℤ) → comparison (binary_op_of operator) a b ≡ none)
+    × (f : ℕ → ℕ → ℕ) × Shifts int.width int.signed (binary_op_of operator) f
+    × ((x y : ℕ) → bin by (width int.width) x y ≡ f x (y % bits (width int.width)))
+
+is_shift_by_lane : (operator : BinaryOp) (w : Width) (signed : Bool)
+    → let int : Int = record { width = w; signed = signed } in
+      IfSome (each_shift operator int) (IsShiftByLane operator int)
+unfolding bin
+is_shift_by_lane (BinaryOp.Shl Mode.Strict) w signed =
+    (λ _ _. refl, shift_left (width w), shifts_left w signed Mir.strict, λ _ _. refl)
+is_shift_by_lane (BinaryOp.Shr Mode.Strict) w true =
+    (λ _ _. refl, shift_right_signed (width w), shifts_right_signed w Mir.strict, λ _ _. refl)
+is_shift_by_lane (BinaryOp.Shr Mode.Strict) w false =
+    (λ _ _. refl, shift_right (width w), shifts_right w Mir.strict, λ _ _. refl)
+is_shift_by_lane (BinaryOp.Shl Mode.Wrapping) w signed =
+    (λ _ _. refl, shift_left (width w), shifts_left w signed Mir.wrapping, λ _ _. refl)
+is_shift_by_lane (BinaryOp.Shr Mode.Wrapping) w true =
+    (λ _ _. refl, shift_right_signed (width w), shifts_right_signed w Mir.wrapping, λ _ _. refl)
+is_shift_by_lane (BinaryOp.Shr Mode.Wrapping) w false =
+    (λ _ _. refl, shift_right (width w), shifts_right w Mir.wrapping, λ _ _. refl)
+is_shift_by_lane (BinaryOp.Shl _) _ _ = tt
+is_shift_by_lane (BinaryOp.Shr _) _ _ = tt
+is_shift_by_lane _ _ _ = tt
+
+same_count : (w : Width) (y number : ℕ)
+    → y % 2 ^ 64 ≡ number % 2 ^ 64
+    → y % bits (width w) ≡ number % bits (width w)
+same_count Width.W8 _ _ low = omega only low
+same_count _ _ _ low = omega only low
+
+gives_shift_by_lane : (operator : BinaryOp) (int : Int) (by : BinOp) (a b : Value) (x y : ℕ)
+    → IsShiftByLane operator int by
+    → IsOfKind (Scalar.Int int) a
+    → IsWordOf x a
+    → IsWordOf y b
+    → IsResult true
+        (on_lane (LaneOp.Each by) int.width x y)
+        (binary_value (binary_op_of operator) a b)
+gives_shift_by_lane _ int _ (Value.int ty m) (Value.int other n) x y (_, _, (is, shifts), same) kind
+      first second =
+    let own = int_type int.width int.signed in
+    let is_first = rw kind at first in
+    rw (is, kind, same x y, same_count int.width y _ (rw second.is_number at second.is_low),
+        int_word own m x (is_short _ _) is_first)
+      (of_lane own _ _ (shifts other m n is_first.is_valid second.is_valid))
+gives_shift_by_lane _ _ _ (Value.ptr p) (Value.ptr q) _ _ (none_here, _, _, _) _ _ _ =
+    rw (none_here (pos p.address) (pos q.address)) tt
+gives_shift_by_lane BinaryOp.CopySign _ _ (Value.int _ _) (Value.float _ _) _ _ _ _ _ _ = tt
+gives_shift_by_lane _ _ _ (Value.int _ _) _ _ _ _ _ _ _ = tt
+gives_shift_by_lane BinaryOp.CopySign _ _ (Value.ptr _) (Value.float _ _) _ _ _ _ _ _ = tt
+gives_shift_by_lane _ _ _ (Value.ptr _) _ _ _ _ _ _ _ = tt
+gives_shift_by_lane _ _ _ _ _ _ _ _ never _ _ = absurd never
+
+gives_line_for : (operator : BinaryOp) (int : Int) (line : LaneOp) (a b : Value) (x y : ℕ)
+    → IsLineFor operator int line
+    → IsOfKind (Scalar.Int int) a
+    → IsWordOf x a
+    → IsWordOf y b
+    → IsResult true (on_lane line int.width x y) (binary_value (binary_op_of operator) a b)
+gives_line_for operator int line a b x y (inl found) =
+    gives_line operator int line a b x y (
+      subst (λ own. IfSome own (IsLine operator int)) found (is_line operator int.width int.signed))
+gives_line_for operator int _ a b x y (inr (by, found, is)) = rw is (
+    gives_shift_by_lane operator int by a b x y (
+      subst (λ own. IfSome own (IsShiftByLane operator int)) found
+        (is_shift_by_lane operator int.width int.signed)))
+
+-- ## The others follow from the code for one lane
+
+all_flipped : (places x : ℕ) → x < 2 ^ places → bit_xor x (2 ^ places - 1) ≡ 2 ^ places - 1 - x
+all_flipped places x small = omega only (small, bit_xor-add-bit_and x (2 ^ places - 1),
+    bit_and-two-pow-sub-one places x, mod-eq_of_lt small)
+
+flips : (w : Width) (signed : Bool) (x : ℕ)
+    → x < 256 ^ bytes_in w
+    → Words.flip (record { width = w; signed = signed }) x ≡ bit_xor x (2 ^ bits (width w) - 1)
+unfolding un
+flips Width.W8 _ x small = omega only (small, all_flipped 8 x (omega only small))
+flips Width.W16 _ x small = omega only (small, all_flipped 16 x (omega only small))
+flips Width.W32 _ x small = omega only (small, all_flipped 32 x (omega only small))
+flips Width.W64 _ x small = omega only (small, all_flipped 64 x (omega only small))
+
+uncut : (w : Width) (x : ℕ) → x < 256 ^ bytes_in w → truncate (width w) x ≡ x
+uncut Width.W8 _ small = omega only small
+uncut _ _ small = omega only small
+
+below_zero : (w : Width) (x : ℕ) → compare Cond.Slt (width w) x 0 ≡ compare Cond.Sgt (width w) 0 x
+unfolding compare
+below_zero _ _ = refl
+
+negated : (w : Width) (signed : Bool) (x : ℕ)
+    → x < 256 ^ bytes_in w
+    → 2 ^ sign_place (width w) ≤ x
+    → Words.wrapping (record { width = w; signed = signed }) BinOp.Sub 0 x ≡ 2 ^ bits (width w) - x
+unfolding bin
+negated Width.W8 _ x small large = omega only (small, large)
+negated Width.W16 _ x small large = omega only (small, large)
+negated Width.W32 _ x small large = omega only (small, large)
+negated Width.W64 _ x small large = omega only (small, large)
+
+alike_if : (t : Bool) (a b c : ℕ) → (t ≡ true → a ≡ b) → cond t a c ≡ cond t b c
+alike_if true _ _ _ same = same refl
+alike_if false _ _ _ _ = refl
+
+takes_magnitude : (w : Width) (signed : Bool) (x : ℕ)
+    → signed ≡ true
+    → x < 256 ^ bytes_in w
+    → Words.absolute (record { width = w; signed = signed }) Mode.Wrapping x
+      ≡ cond (sign_bit (width w) x) (2 ^ bits (width w) - x) x
+takes_magnitude w signed x is small =
+    let int : Int = record { width = w; signed = true } in
+    let tested : Words.is_less int x 0 ≡ sign_bit (width w) x =
+      ap₂ (compare Cond.Slt (width w)) (uncut w x small) (zero-mod _)
+      ∙ below_zero w x
+      ∙ negative w x (rw (bits_of_bytes w) small) in
+    rw (is, tested) (alike_if _ _ _ x λ e. negated w true x small (le_of_leb _ _ e))
+
+ones_of : (w : Width) (holds : Bool) → ones_unless_zero w (of_bool holds) ≡ ones_if (width w) holds
+unfolding compare
+ones_of _ true = refl
+ones_of _ false = refl
+
+is_test : (operator : BinaryOp) (int : Int) (test : Cond) (x y : ℕ)
+    → condition operator int.signed ≡ Some test
+    → Words.operate int operator x y ≡ of_bool (Words.test test int.width x y)
+is_test BinaryOp.Eq _ _ _ _ found = grind_qf only found
+is_test BinaryOp.Ne _ _ _ _ found = grind_qf only found
+is_test BinaryOp.Lt _ _ _ _ found = grind_qf only found
+is_test BinaryOp.Le _ _ _ _ found = grind_qf only found
+is_test BinaryOp.Gt _ _ _ _ found = grind_qf only found
+is_test BinaryOp.Ge _ _ _ _ found = grind_qf only found
+is_test _ _ _ _ _ never = absurd (cc only never)
+
+tests : (operator : BinaryOp) (int : Int) (test : Cond) (x y : ℕ)
+    → condition operator int.signed ≡ Some test
+    → (x < 256 ^ bytes_in int.width) × (y < 256 ^ bytes_in int.width)
+    → ones_unless_zero int.width (Words.operate int operator x y)
+      ≡ on_lane (LaneOp.Test test) int.width x y
+tests operator int test x y found fit =
+    rw (is_test operator int test x y found, uncut int.width x fit.0, uncut int.width y fit.1)
+      (ones_of int.width _)
+
+-- ## Ways
+
+abbrev pub sides_of : Recipe → Side × Side × Side
+sides_of (Recipe.Same a) = (a, a, a)
+sides_of (Recipe.Unary _ _ a) = (a, a, a)
+sides_of (Recipe.Binary _ _ a b) = (a, b, a)
+sides_of (Recipe.Cast _ _ _ a) = (a, a, a)
+sides_of (Recipe.MulAdd _ a b c) = (a, b, c)
+
+pub shows_recipe : (world : World) (regs : Regs) (recipe : Recipe) (inputs : Inputs)
+    → let sides = sides_of recipe in
+      ShowAll world regs sides.0 sides.1 sides.2 inputs → ShowsRecipe world regs recipe inputs
+shows_recipe _ _ (Recipe.Same _) _ shown = shown
+shows_recipe _ _ _ _ shown = shown
+
+pub shows_value_way :
+    (world : World) (regs : Regs) (made : Lanes) (recipe : Recipe) (way : Way) (inputs : Inputs)
+    → IsValueWay made recipe way
+    → ShowsRecipe world regs recipe inputs
+    → ShowsWay world regs way inputs
+shows_value_way _ _ _ (Recipe.Same _) _ _ is shown = rw is.0 shown
+shows_value_way _ _ _ (Recipe.Unary UnaryOp.Not (Scalar.Int _) _) _ _ is shown = rw is.0 shown
+shows_value_way _ _ _ (Recipe.Unary (UnaryOp.Abs Mode.Wrapping) (Scalar.Int _) _) _ _ is shown =
+    rw is.0 shown
+shows_value_way _ _ _ (Recipe.Binary _ (Scalar.Int _) _ _) (Way.Line _ _ _) _ is shown =
+    rw (is.1, is.2) shown
+shows_value_way _ _ _ (Recipe.Binary _ (Scalar.Int _) _ _) (Way.Shift _ _ _ _ _) _ is shown =
+    rw is.1 (rw is.2 at shown)
+shows_value_way _ _ _ (Recipe.Cast _ (Scalar.Int _) (Scalar.Int _) _) (Way.Widen _ _ _) _ is shown =
+    rw is.0 at shown
+shows_value_way _ _ _ (Recipe.Cast _ (Scalar.Int _) (Scalar.Int _) _) (Way.Halve _ _ _) _ is shown =
+    rw is.0 at shown
+shows_value_way _ _ _ _ _ _ never _ = absurd never
+
+mod _ {pass : Lowering} {it : Run} {graph : Graph} (fits : Fits it graph pass) (made : Lanes)
+    (target : ℕ) where
+  abbrev pub Follows : Rvalue → Recipe → (value : (x y z : ℕ) → ℕ) → Type 0
+  Follows rvalue recipe value =
+      let at = λ (index : ℕ). input_at (lane_inputs target (rvalue_of rvalue)) index in
+      let sides = sides_of recipe in
+      GivesBy it.context (rvalue_of rvalue) (at 0) (at 1) (at 2) (width_in sides.0)
+        (width_in sides.1) (width_in sides.2) (λ _ _ _. true) value
+
+  cast_source :
+      (context : Context) (locals : Locals) (rvalue : Rvalue) (mode : Mode) (from to : Int)
+      (side : Side)
+      → IsRecipeFor pass made.count rvalue (Recipe.Cast mode (Scalar.Int from) (Scalar.Int to) side)
+      → (source : Mir.Operand) × (input_at (lane_inputs target (rvalue_of rvalue)) 0 ≡ source)
+        × (read context locals source ≡ none
+            → LackOne context locals (operands_of (rvalue_of rvalue)))
+  cast_source _ _ (Rvalue-variants.Cast _ _ source) _ _ _ _ _ = (operand_of source, refl, inl)
+  cast_source _ _ (Rvalue-variants.RoundingCast _ _ _ source) _ _ _ _ _ =
+      (operand_of source, refl, inl)
+  cast_source _ _ (Rvalue-variants.TruncatingCast _ _ source) _ _ _ _ _ =
+      (operand_of source, refl, inl)
+  cast_source _ _ (Rvalue-variants.SaturatingCast _ _ source) _ _ _ _ _ =
+      (operand_of source, refl, inl)
+  cast_source _ _ _ _ _ _ _ never = absurd never
+
+  by_operator :
+      (operator : BinaryOp) (ty : Ty) (left right : Operand) (int : Int) (first second : Side)
+      (value : ℕ → ℕ → ℕ)
+      → IsKindOf pass.layouts.now ty (Scalar.Int int)
+      → ((a b : Value) (x y : ℕ)
+          → IsOfKind (Scalar.Int int) a
+          → IsWordOf x a
+          → IsWordOf y b
+          → IsResult true (value x y) (binary_value (binary_op_of operator) a b))
+      → Follows
+          (Rvalue-variants.Binary operator ty left right)
+          (Recipe.Binary operator (Scalar.Int int) first second)
+          λ x y _. value x y
+  by_operator operator ty left right int first second value is_kind gives locals x y _ reads =
+      by_evaluating it.context locals (rvalue_of (Rvalue-variants.Binary operator ty left right))
+        true (value x y)
+        (evaluates_binary it.context locals (λ _. Unit) (binary_op_of operator) (ty_of ty)
+          (operand_of left) (operand_of right) (Word.Imm x) (Word.Imm y) (λ _ _. true) value
+          (reads_as it.context locals (operand_of left) (width_in first) x reads.0)
+          (reads_as it.context locals (operand_of right) (width_in second) y reads.1)
+          λ a b m n is_typed _.
+            gives a b m n (has_kind fits ty (Scalar.Int int) a is_kind is_typed))
+
+  by_cast : (rvalue : Rvalue) (mode : Mode) (from to : Int) (side : Side) (value : ℕ → ℕ)
+      → let recipe = Recipe.Cast mode (Scalar.Int from) (Scalar.Int to) side in
+        IsRecipeFor pass made.count rvalue recipe
+        → width_in side ≡ from.width
+        → ((x : ℕ)
+            → x < 256 ^ bytes_in from.width
+            → Words.can_cast from to mode x ≡ true
+            → Words.cast from to mode x ≡ value x)
+        → Follows rvalue recipe λ x _ _. value x
+  by_cast rvalue mode from to side value is_for fitting same locals x y z reads =
+      let recipe = Recipe.Cast mode (Scalar.Int from) (Scalar.Int to) side in
+      let (source, is_first, lacks) =
+        cast_source it.context locals rvalue mode from to side is_for in
+      when_read it.context locals (rvalue_of rvalue) source (Gave true (value x)) lacks λ own found.
+        let (_, has_width, word) = reads.0 own (rw is_first found) in
+        let small = rw fitting at (word.fits _ has_width) in
+        gives_less {Less = Gave true (value x)} (evaluate it.context locals (rvalue_of rvalue))
+          (λ made (can, number). (refl, subst (λ n. IsNumberOf n made) (same x small can) number))
+          (cooks fits made.count target _ _ _ rvalue recipe is_for locals x y z reads)
+
+  pub follows_value : (rvalue : Rvalue) (recipe : Recipe) (way : Way)
+      → IsRecipeFor pass made.count rvalue recipe
+      → IsValueWay made recipe way
+      → Follows rvalue recipe (lane_in way made.width)
+  follows_value rvalue (Recipe.Same a) _ is_for is =
+      rw is.0 (cooks fits made.count target _ _ _ rvalue (Recipe.Same a) is_for)
+  follows_value (Rvalue-variants.Unary operator ty source)
+        (Recipe.Unary UnaryOp.Not (Scalar.Int int) a) _ is_for (is_flip, fitting, is_width) =
+      rw is_flip λ locals x y z reads.
+        let rvalue = Rvalue-variants.Unary operator ty source in
+        let recipe = Recipe.Unary UnaryOp.Not (Scalar.Int int) a in
+        when_read it.context locals (rvalue_of rvalue) (operand_of source)
+          (Gave true (bit_xor x (2 ^ bits (width made.width) - 1))) inl
+          λ value found.
+            let (_, has_width, word) = reads.0 value found in
+            let small = rw (fitting, ← is_width) at (word.fits _ has_width) in
+            rw (← is_width, ← flips int.width int.signed x small)
+              (cooks fits made.count target _ _ _ rvalue recipe is_for locals x y z reads)
+  follows_value (Rvalue-variants.Unary operator ty source)
+        (Recipe.Unary (UnaryOp.Abs Mode.Wrapping) (Scalar.Int int) a) _ is_for
+        (is_line, fitting, is_width, signed) =
+      rw is_line λ locals x y z reads.
+        let rvalue = Rvalue-variants.Unary operator ty source in
+        let recipe = Recipe.Unary (UnaryOp.Abs Mode.Wrapping) (Scalar.Int int) a in
+        when_read it.context locals (rvalue_of rvalue) (operand_of source)
+          (Gave true (on_lane (LaneOp.Vector VectorOp.Magnitude) made.width x y)) inl
+          λ value found.
+            let (_, has_width, word) = reads.1 value found in
+            let small = rw (fitting, ← is_width) at (word.fits _ has_width) in
+            rw (← is_width, ← takes_magnitude int.width int.signed y signed small)
+              (cooks fits made.count target _ _ _ rvalue recipe is_for locals y y z
+                (reads.1, reads.1, reads.2))
+  follows_value (Rvalue-variants.Binary operator ty left right)
+        (Recipe.Binary _ (Scalar.Int int) a b) (Way.Line line _ _) (same, (is_kind, _), _, _)
+        (found, _, _, _, _, is_width) =
+      rw (← is_width) (
+        by_operator operator ty left right int a b (on_lane line int.width) is_kind.0
+          λ p q x y. gives_line_for operator int line p q x y (rw same at found))
+  follows_value (Rvalue-variants.Binary operator ty left right)
+        (Recipe.Binary _ (Scalar.Int int) a b) (Way.Shift by _ _ _ _) (same, (is_kind, _), _, _)
+        (found, _, _, _, mask, is_width) =
+      rw (mask, ← is_width)
+        (by_operator operator ty left right int a b
+          (λ x y.
+            shifted by int.width x
+              (Words.binary BinOp.And Size.S32 y (sign_place (width int.width))))
+          is_kind.0
+          λ p q x y. gives_shift operator int by p q x y (
+            subst (λ own. IfSome own (IsShift operator int)) (rw same at found)
+              (is_a_shift operator int.width int.signed)))
+  follows_value rvalue (Recipe.Cast mode (Scalar.Int from) (Scalar.Int to) a) (Way.Widen signs _ _)
+        is_for (is, (narrow, wide), twice, how, _) =
+      rw (narrow, wide)
+        (by_cast rvalue mode from to a (widened signs from.width to.width) is_for (rw is narrow)
+          λ x small _. casts_up mode from to signs x twice how small)
+  follows_value rvalue (Recipe.Cast mode (Scalar.Int from) (Scalar.Int to) a) (Way.Halve how _ _)
+        is_for (is, (wide, narrow), twice, is_how, _) =
+      rw narrow (
+        by_cast rvalue mode from to a (halved how to.width) is_for (rw is wide)
+          λ x. casts_down mode from to how x twice is_how)
+  follows_value _ (Recipe.Unary UnaryOp.Not (Scalar.Int _) _) _ never _ = absurd never
+  follows_value _ (Recipe.Unary (UnaryOp.Abs Mode.Wrapping) (Scalar.Int _) _) _ never _ =
+      absurd never
+  follows_value _ (Recipe.Binary _ (Scalar.Int _) _ _) (Way.Line _ _ _) never _ = absurd never
+  follows_value _ (Recipe.Binary _ (Scalar.Int _) _ _) (Way.Shift _ _ _ _ _) never _ = absurd never
+  follows_value _ _ _ _ never = absurd never
+
+-- A test's way gives what the flag of the code for one lane spreads to.
+pub spreads_flag : (floats : Floats) (made : Lanes) (recipe : Recipe) (way : Way) (x y z : ℕ)
+    → IsTestWay made recipe way
+    → let sides = sides_of recipe in
+      (x < 256 ^ bytes_in (width_in sides.0)) × (y < 256 ^ bytes_in (width_in sides.1))
+      → ones_unless_zero made.width (cooked floats recipe x y z) ≡ lane_in way made.width x y z
+spreads_flag _ _ (Recipe.Binary operator (Scalar.Int int) _ _) _ x y _
+      (test, found, is_line, first, second, is_width) fit =
+    rw (is_line, ← is_width)
+      (tests operator int test x y found (rw is_width (rw (first, second) at fit)))
+spreads_flag _ _ _ _ _ _ _ never _ = absurd never
+
+pub shows_test_way :
+    (world : World) (regs : Regs) (made : Lanes) (recipe : Recipe) (way : Way) (inputs : Inputs)
+    → IsTestWay made recipe way
+    → ShowsRecipe world regs recipe inputs
+    → ShowsWay world regs way inputs
+shows_test_way _ _ _ (Recipe.Binary _ (Scalar.Int _) _ _) _ _ is shown = rw is.2 shown
+shows_test_way _ _ _ _ _ _ never _ = absurd never

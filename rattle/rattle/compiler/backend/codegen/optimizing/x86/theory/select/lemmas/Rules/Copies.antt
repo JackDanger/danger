@@ -1,0 +1,450 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A copy, in pieces: memory as it stands partway, and what is true of it when every byte has gone.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cells_theory.specs.Lemmas.Bytes use bytes_of_load
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg as XReg, Vreg, Width
+from Rattle.mid.specs.Graph use Graph as MidGraph, Line
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.specs.Meaning use Effect, effect
+from Rattle.mid.types use Addr, Inst as MidInst
+from Rattle.selected.specs.Lemmas.Edges use weaker
+from Rattle.selected.specs.Lemmas.Facts use Each
+from Rattle.selected.specs.Lemmas.Kit use
+    Keeps, Keeps-here, Keeps-then, Runs-Fit, Runs-append, Runs-map, StaysGeneral, StaysVector,
+    runs-op, stood
+from Rattle.selected.specs.Lemmas.Memory use
+    Bytes_of, Copied, Copied-all, Copied-none, Copied-store, Copy-gave, perm_same
+from Rattle.selected.specs.Lemmas.Registers use Only-Keeps, put-Only
+from Rattle.selected.specs.Selected use After, Becomes, Live, Moment, Runs
+from Rattle.wide_low.specs.Meaning use core, put
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Little use bytes_of
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use AreBytes, Mem, load, perm_of, refill
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst, Regs
+from Rattle.x64.specs.Meaning use exec_op, meaning as row
+use Rattle.x64.specs.State as X
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Mem-Type as Address, Op-Type as Op, Rm
+from Rattle.x64_select_theory.specs.At use Choice
+from Rattle.x64_select_theory.specs.Chip use chip
+from Rattle.x64_select_theory.specs.Lemmas.Loads use load_word, read-load
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Ints use exec_zext, zext_op
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Stores use bind-some, exec-store
+from RattleLemmas.Instructions use mem, perform, read
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Processor use set_flags, set_gpr, set_mem, set_vec, store
+from RattleLemmas.Proofs.Memory use
+    allowed_at, allowed_of_each, load_bytes-lt, update_other, update_same
+from RattleLemmas.Proofs.Tests use Passes-ltb, true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from RattleLemmas.Words use low_part
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the pieces of a copy
+-- where a piece waits between its load and its store
+pub data Chunk : Type 0 where
+  word : Width → XReg → Chunk
+  vector : Vreg → Chunk
+
+abbrev pub chunk_bytes : Chunk → ℕ
+chunk_bytes (word w g) = bytes (width w)
+chunk_bytes (vector x) = 16
+
+abbrev pub load_chunk : Chunk → Address → LowInst
+load_chunk (word w g) a = Inst.Op (zext_op w g (Rm.Mem a))
+load_chunk (vector x) a = Inst.Op (Op.VecLoad x a)
+
+abbrev pub store_chunk : Chunk → Address → LowInst
+store_chunk (word w g) a = Inst.Op (Op.Store w a g)
+store_chunk (vector x) a = Inst.Op (Op.VecStore a x)
+
+-- t with the word in the chunk
+abbrev pub filled : Regs → Chunk → ℕ → Regs
+filled t (word w g) v = put t (Loc.Gpr g) v
+filled t (vector x) v = put t (Loc.Xmm x) v
+
+pub exec_vec_load : (x : Vreg) (a : Address) (c : Core) (v : ℕ)
+    → X.address c.gpr a + 16 < 2 ^ 64
+    → read c (mem a 16) ≡ some v
+    → exec_op (Op.VecLoad x a) c ≡ some (set_vec (set_flags c c.flags) x.n v)
+unfolding perform row
+exec_vec_load x a c v g e =
+    rw (e, true_of_Passes (ltb (X.address c.gpr a + 16) (2 ^ 64)) (Passes-ltb _ _ g))
+
+pub load-Chunk :
+    (k : Chunk) (a : Address) (ls : List LowInst) (t : Regs) (m : Mem) (P : Regs → Mem → Type 0)
+    (v : ℕ)
+    → X.address t.gpr a + chunk_bytes k < 2 ^ 64
+    → load m (chunk_bytes k) (X.address t.gpr a) ≡ some v
+    → AreBytes m.at
+    → Runs ls (filled t k v) m P
+    → Runs (load_chunk k a ∷ ls) t m P
+load-Chunk (word w g) a ls t m P v f e b r =
+    runs-op (zext_op w g (Rm.Mem a)) ls t m P _
+      (exec_zext w g (Rm.Mem a) (core t m) v (read-load t m a _ ∙ e)
+        ∙ ap (λ (n : ℕ). some (set_gpr (set_flags (core t m) t.flags) g.n n))
+            (load_word w m _ v b e))
+      r
+load-Chunk (vector x) a ls t m P v f e b r =
+    runs-op (Op.VecLoad x a) ls t m P _ (exec_vec_load x a (core t m) v f (read-load t m a 16 ∙ e))
+      r
+
+-- what a store of the chunk writes
+abbrev pub stored : Regs → Chunk → ℕ
+stored t (word w g) = low_part (width w) (t.gpr g.n)
+stored t (vector x) = t.vec x.n
+
+pub exec_vec-store : (a : Address) (x : Vreg) (c : Core)
+    → X.address c.gpr a + 16 < 2 ^ 64
+    → exec_op (Op.VecStore a x) c ≡ store (set_flags c c.flags) 16 (X.address c.gpr a) (c.vec x.n)
+unfolding perform row
+exec_vec-store a x c g =
+    rw (true_of_Passes (ltb (X.address c.gpr a + 16) (2 ^ 64)) (Passes-ltb _ _ g)) (bind-some _)
+
+allowed-some : (c : Core) (n a v : ℕ)
+    → Passes (allowed can_write c.perm n a)
+    → store c n a v ≡ some (set_mem c (store_bytes c.mem n a v))
+allowed-some c n a v h = rw (true_of_Passes (allowed can_write c.perm n a) h)
+
+pub store_Chunk :
+    (k : Chunk) (a : Address) (ls : List LowInst) (t : Regs) (m : Mem) (P : Regs → Mem → Type 0)
+    → X.address t.gpr a + chunk_bytes k < 2 ^ 64
+    → Passes (allowed can_write (perm_of m) (chunk_bytes k) (X.address t.gpr a))
+    → Runs ls t
+        (refill m (store_bytes m.at (chunk_bytes k) (X.address t.gpr a) (stored t k)) m.world)
+        P
+    → Runs (store_chunk k a ∷ ls) t m P
+store_Chunk (word w g) a ls t m P f h r =
+    let c = set_flags (core t m) t.flags in
+    runs-op (Op.Store w a g) ls t m P _
+      (exec-store w a g (core t m) ∙ allowed-some c (bytes (width w)) _ _ h) r
+store_Chunk (vector x) a ls t m P f h r =
+    let c = set_flags (core t m) t.flags in
+    runs-op (Op.VecStore a x) ls t m P _ (exec_vec-store a x (core t m) f ∙ allowed-some c 16 _ _ h)
+      r
+
+-- a filled chunk has its word, where the word fits its bytes
+pub stored-filled :
+    (k : Chunk) (t : Regs) (v : ℕ) → v < 256 ^ chunk_bytes k → stored (filled t k v) k ≡ v
+stored-filled (word Width.W8 g) t v h = rw (update_same t.gpr g.n v) (mod-eq_of_lt h)
+stored-filled (word Width.W16 g) t v h = rw (update_same t.gpr g.n v) (mod-eq_of_lt h)
+stored-filled (word Width.W32 g) t v h = rw (update_same t.gpr g.n v) (mod-eq_of_lt h)
+stored-filled (word Width.W64 g) t v h = update_same t.gpr g.n v
+stored-filled (vector x) t v h = update_same t.vec x.n v
+
+-- two chunks in two registers
+abbrev pub Differ : Chunk → Chunk → Type 0
+Differ (word w g) (word u h) = g.n ≢ h.n
+Differ (word w g) (vector x) = Unit {0}
+Differ (vector x) (word u h) = Unit {0}
+Differ (vector x) (vector y) = x.n ≢ y.n
+
+pub stored_other :
+    (k j : Chunk) (t : Regs) (v : ℕ) → Differ k j → stored (filled t k v) j ≡ stored t j
+stored_other (word w g) (word u h) t v n =
+    ap (low_part (width u)) (update_other t.gpr g.n v h.n λ e. n (sym e))
+stored_other (word w g) (vector x) t v n = refl
+stored_other (vector x) (word u h) t v n = refl
+stored_other (vector x) (vector y) t v n = update_other t.vec x.n v y.n λ e. n (sym e)
+
+pub record Move : Type 0 where
+  pub chunk : Chunk
+  pub from : Address
+  pub to : Address
+  pub off : ℕ
+
+-- a load of every piece, then a store of each
+abbrev pub batch_code : List Move → List LowInst
+batch_code ms = map (λ v. load_chunk v.chunk v.from) ms ++ map (λ v. store_chunk v.chunk v.to) ms
+
+abbrev pub plan_code : List (List Move) → List LowInst
+plan_code [] = []
+plan_code (b ∷ bs) = batch_code b ++ plan_code bs
+
+-- no two pieces of a batch share a register
+abbrev pub Apart_chunks : List Move → Type 0
+Apart_chunks [] = Unit {0}
+Apart_chunks (v ∷ ms) = Each (λ u. Differ u.chunk v.chunk) ms × Apart_chunks ms
+
+-- each piece starts no later than the bytes that have gone
+abbrev pub Covers : ℕ → List Move → ℕ → Type 0
+Covers c [] c' = c ≡ c'
+Covers c (v ∷ ms) c' = (v.off ≤ c) × Covers (c + (v.off + chunk_bytes v.chunk - c)) ms c'
+
+abbrev pub CoversAll : ℕ → List (List Move) → ℕ → Type 0
+CoversAll c [] c' = c ≡ c'
+CoversAll c (b ∷ bs) c' = (e : ℕ) × Covers c b e × CoversAll e bs c'
+
+mod _ (κ : Choice) (after : Live) (d : ℕ) (m₀ : Mem) (A D n : ℕ) (t₀ : Regs) where
+  -- a register that the piece may take
+  abbrev pub Free : Chunk → Type 0
+  Free (word w g) = ¬ (StaysGeneral κ after d g.n)
+  Free (vector x) = ¬ (StaysVector κ after d x.n)
+
+  pub filled-Keeps : (k : Chunk) (t : Regs) (v : ℕ) → Free k → Keeps κ after d t (filled t k v)
+  filled-Keeps (word w g) t v free = Only-Keeps κ after d g.n free (put-Only t g v)
+  filled-Keeps (vector x) t v free = record {
+    general = λ q s. refl;
+    vector = λ y s. update_other t.vec x.n v y λ e. free (subst (StaysVector κ after d) e s);
+  }
+
+  -- a piece that fits, at addresses that hold while what must stay stays
+  pub record Sound (v : Move) : Type 0 where
+    pub room : v.off + chunk_bytes v.chunk ≤ n
+    pub free : Free v.chunk
+    pub from_at : (t : Regs) → Keeps κ after d t₀ t → X.address t.gpr v.from ≡ A + v.off
+    pub to_at : (t : Regs) → Keeps κ after d t₀ t → X.address t.gpr v.to ≡ D + v.off
+
+  -- the source is as it was, and every byte of it can be read
+  pub record Source (m : Mem) : Type 0 where
+    pub same : (i : ℕ) → i < n → m.at (A + i) ≡ m₀.at (A + i)
+    pub readable : Passes (allowed can_read (perm_of m) n A)
+    pub bytes : AreBytes m.at
+    pub fits : A + n < 2 ^ 64
+
+  abbrev pub Held : Regs → List Move → Type 0
+  Held t ms = Each (λ v. Bytes_of m₀ A v.off (chunk_bytes v.chunk) (stored t v.chunk)) ms
+
+  -- a load of a piece of the source
+  load_piece : (m : Mem) (off p : ℕ)
+      → Source m
+      → off + p ≤ n
+      → load m p (A + off) ≡ some (load_bytes m.at p (A + off))
+  unfolding load
+  load_piece m off p s l = rw (
+      true_of_Passes (allowed can_read (perm_of m) p (A + off)) (
+        allowed_of_each can_read (perm_of m) p (A + off) λ k h.
+          subst (λ (x : ℕ). Passes (can_read (perm_of m x))) omega
+            (allowed_at can_read (perm_of m) n A s.readable (off + k) omega)))
+
+  piece_bytes : (m : Mem) (off p : ℕ)
+      → Source m
+      → off + p ≤ n
+      → Bytes_of m₀ A off p (load_bytes m.at p (A + off))
+  unfolding bytes_of
+  piece_bytes m off p s l j h =
+      bytes_of_load m.at p (A + off) j (λ i k. s.bytes (A + off + i)) h
+      ∙ ap m.at omega
+      ∙ s.same (off + j) omega
+      ∙ ap m₀.at omega
+
+  -- ---- the loads of a batch
+  abbrev Loaded : List Move → Regs → Mem → Regs → Mem → Type 0
+  Loaded ms t m t' m' =
+      (m' ≡ m)
+      × Keeps κ after d t₀ t'
+      × Held t' ms
+      × ((k : Chunk) → Each (λ u. Differ u.chunk k) ms → stored t' k ≡ stored t k)
+
+  pub loads_run : (ms : List Move) (t : Regs) (m : Mem)
+      → Each Sound ms
+      → Apart_chunks ms
+      → Source m
+      → Keeps κ after d t₀ t
+      → Runs (map (λ v. load_chunk v.chunk v.from) ms) t m (Loaded ms t m)
+  unfolding Runs
+  loads_run [] t m sound apart src keep = (refl, keep, tt, λ k e. refl)
+  loads_run (v ∷ ms) t m sound apart src keep =
+      let k = v.chunk in
+      let p = chunk_bytes k in
+      let a = v.off in
+      let ok = sound.0 in
+      let word₁ = load_bytes m.at p (A + a) in
+      let got : load m p (X.address t.gpr v.from) ≡ some word₁ =
+        rw (ok.from_at t keep) (load_piece m a p src ok.room) in
+      let t₁ = filled t k word₁ in
+      let goal = Loaded (v ∷ ms) t m in
+      load-Chunk k v.from (map (λ u. load_chunk u.chunk u.from) ms) t m goal word₁
+        (rw (ok.from_at t keep) (omega (ok.room, src.fits))) got src.bytes
+        (Runs-map (map (λ u. load_chunk u.chunk u.from) ms) t₁ m _ goal
+          (λ t' m' r. (r.0, r.1,
+            (rw (r.3 k apart.0, stored-filled k t word₁ (load_bytes-lt m.at src.bytes p (A + a)))
+                (piece_bytes m a p src ok.room),
+              r.2),
+            λ j e. r.3 j e.1 ∙ stored_other k j t word₁ e.0))
+          (loads_run ms t₁ m sound.1 apart.1 src
+            (Keeps-then κ after d keep (filled-Keeps k t word₁ ok.free))))
+
+  -- ---- the stores of a batch
+  pub stores_run : (ms : List Move) (t : Regs) (m : Mem) (c c' : ℕ)
+      → Each Sound ms
+      → Held t ms
+      → Copied m₀ m A D n c
+      → Covers c ms c'
+      → Keeps κ after d t₀ t
+      → Passes (allowed can_write (perm_of m₀) n D)
+      → D + n < 2 ^ 64
+      → Runs (map (λ v. store_chunk v.chunk v.to) ms) t m λ t' m'. (t' ≡ t) × Copied m₀ m' A D n c'
+  unfolding Runs
+  stores_run [] t m c c' sound held k cover keep w f = (refl, subst (Copied m₀ m A D n) cover k)
+  stores_run (v ∷ ms) t m c c' sound held k cover keep w f =
+      let j = v.chunk in
+      let p = chunk_bytes j in
+      let a = v.off in
+      let ok = sound.0 in
+      let at : X.address t.gpr v.to ≡ D + a = ok.to_at t keep in
+      let word₁ = stored t j in
+      let goal : Regs → Mem → Type 0 = λ t' m'. (t' ≡ t) × Copied m₀ m' A D n c' in
+      let allow : Passes (allowed can_write (perm_of m) p (D + a)) =
+        allowed_of_each can_write (perm_of m) p (D + a) λ i h.
+          rw (perm_same m₀ m k.ok k.world (D + a + i)) (
+            subst (λ (x : ℕ). Passes (can_write (perm_of m₀ x))) omega
+              (allowed_at can_write (perm_of m₀) n D w (a + i) (omega ok.room))) in
+      store_Chunk j v.to (map (λ u. store_chunk u.chunk u.to) ms) t m goal
+        (rw at (omega (ok.room, f))) (rw at allow)
+        (subst
+          (λ (y : ℕ).
+            Runs (map (λ u. store_chunk u.chunk u.to) ms) t
+              (refill m (store_bytes m.at p y word₁) m.world) goal)
+          (sym at)
+          (stores_run ms t _ _ c' sound.1 held.1 (Copied-store a p word₁ k cover.0 ok.room held.0)
+            cover.1 keep w f))
+
+  -- ---- a batch, and batches
+  pub batch_run : (ms : List Move) (t : Regs) (m : Mem) (c c' : ℕ)
+      → Each Sound ms
+      → Apart_chunks ms
+      → Source m
+      → Copied m₀ m A D n c
+      → Covers c ms c'
+      → Keeps κ after d t₀ t
+      → Passes (allowed can_write (perm_of m₀) n D)
+      → D + n < 2 ^ 64
+      → Runs (batch_code ms) t m λ t' m'. Keeps κ after d t₀ t' × Copied m₀ m' A D n c'
+  batch_run ms t m c c' sound apart src k cover keep w f =
+      let goal : Regs → Mem → Type 0 = λ t' m'. Keeps κ after d t₀ t' × Copied m₀ m' A D n c' in
+      Runs-append (map (λ v. load_chunk v.chunk v.from) ms) (map (λ v. store_chunk v.chunk v.to) ms)
+        t m goal
+        (Runs-map (map (λ v. load_chunk v.chunk v.from) ms) t m _ _
+          (λ t₁ m₁ u.
+            subst (λ (y : Mem). Runs (map (λ v. store_chunk v.chunk v.to) ms) t₁ y goal) (sym u.0)
+              (Runs-map (map (λ v. store_chunk v.chunk v.to) ms) t₁ m _ goal
+                (λ t₂ m₂ s. (subst (Keeps κ after d t₀) (sym s.0) u.1, s.1))
+                (stores_run ms t₁ m c c' sound u.2 k cover u.1 w f)))
+          (loads_run ms t m sound apart src keep))
+
+  abbrev pub EachBatch : List (List Move) → Type 0
+  EachBatch bs = Each (λ b. Each Sound b × Apart_chunks b) bs
+
+  -- batches, where what is copied cannot touch the source
+  pub plan_run : (bs : List (List Move)) (t : Regs) (m : Mem) (c c' : ℕ)
+      → EachBatch bs
+      → ((x : Mem) (e : ℕ) → Copied m₀ x A D n e → Source x)
+      → Copied m₀ m A D n c
+      → CoversAll c bs c'
+      → Keeps κ after d t₀ t
+      → Passes (allowed can_write (perm_of m₀) n D)
+      → D + n < 2 ^ 64
+      → Runs (plan_code bs) t m λ t' m'. Keeps κ after d t₀ t' × Copied m₀ m' A D n c'
+  unfolding Runs
+  plan_run [] t m c c' each src k cover keep w f = (keep, subst (Copied m₀ m A D n) cover k)
+  plan_run (b ∷ bs) t m c c' each src k cover keep w f =
+      let goal : Regs → Mem → Type 0 = λ t' m'. Keeps κ after d t₀ t' × Copied m₀ m' A D n c' in
+      Runs-append (batch_code b) (plan_code bs) t m goal (
+        Runs-map (batch_code b) t m _ _
+          (λ t₁ m₁ u. plan_run bs t₁ m₁ cover.0 c' each.1 src u.1 cover.2 u.0 w f)
+          (batch_run b t m c cover.0 each.0.0 each.0.1 (src m c k) k cover.1 keep w f))
+
+-- the source lies outside the destination
+beside : (A D n i : ℕ) → (D + n ≤ A) ⊎ (A + n ≤ D) → i < n → (A + i < D) ⊎ (D + n ≤ A + i)
+beside A D n i (inl h) l = inr omega
+beside A D n i (inr h) l = inl omega
+
+-- the source of a copy whose ranges are apart stays, and the batches run one by one
+Source-stays : (κ : Choice) (after : Live) (d : ℕ) (m₀ : Mem) (A D n : ℕ) (t₀ : Regs)
+    → Passes (allowed can_read (perm_of m₀) n A)
+    → A + n < 2 ^ 64
+    → ((D + n ≤ A) ⊎ (A + n ≤ D))
+    → (x : Mem) (e : ℕ) → Copied m₀ x A D n e
+    → Source κ after d m₀ A D n t₀ x
+Source-stays κ after d m₀ A D n t₀ r f side x e k = record {
+  same = λ i l. k.outside (A + i) (beside A D n i side l);
+  readable =
+      allowed_of_each can_read (perm_of x) n A λ i l.
+        rw (perm_same m₀ x k.ok k.world (A + i)) (allowed_at can_read (perm_of m₀) n A r i l);
+  bytes = k.bytes;
+  fits = f;
+}
+
+-- a copy that may overlap loads all before it stores
+pub data Mode : Bool → List (List Move) → Type 0 where
+  any_batches : {bs : List (List Move)} → Mode true bs
+  one_batch : {b : List Move} → Mode false [ b ]
+
+-- the pieces, by the kind of copy
+pub copy_run :
+    (κ : Choice) (after : Live) (d : ℕ) (m₀ : Mem) (A D n : ℕ) (t₀ : Regs) (bs : List (List Move))
+    (c' : ℕ) (apart : Bool)
+    → Mode apart bs
+    → Passes (allowed can_read (perm_of m₀) n A)
+    → Passes (allowed can_write (perm_of m₀) n D)
+    → A + n < 2 ^ 64
+    → D + n < 2 ^ 64
+    → (apart ≡ true → (D + n ≤ A) ⊎ (A + n ≤ D))
+    → AreBytes m₀.at
+    → CoversAll 0 bs c'
+    → EachBatch κ after d m₀ A D n t₀ bs
+    → Runs (plan_code bs) t₀ m₀ λ t' m'. Keeps κ after d t₀ t' × Copied m₀ m' A D n c'
+unfolding Runs
+copy_run κ after d m₀ A D n t₀ bs c' true any_batches r w fa fd side fit cover each =
+    plan_run κ after d m₀ A D n t₀ bs t₀ m₀ 0 c' each
+      (Source-stays κ after d m₀ A D n t₀ r fa (side refl)) (Copied-none m₀ A D n fit) cover
+      (Keeps-here κ after d t₀) w fd
+copy_run κ after d m₀ A D n t₀ [ b ] c' false one_batch r w fa fd side fit cover each =
+    let goal : Regs → Mem → Type 0 = λ t' m'. Keeps κ after d t₀ t' × Copied m₀ m' A D n c' in
+    let src : Source κ after d m₀ A D n t₀ m₀ = record {
+      same = λ i l. refl;
+      readable = r;
+      bytes = fit;
+      fits = fa;
+    } in
+    Runs-append (batch_code b) [] t₀ m₀ goal (
+      Runs-map (batch_code b) t₀ m₀ _ goal
+        (λ t₁ m₁ u. (u.0, subst (Copied m₀ m₁ A D n) cover.2 u.1))
+        (batch_run κ after d m₀ A D n t₀ b t₀ m₀ 0 cover.0 each.0.0 each.0.1 src
+          (Copied-none m₀ A D n fit) cover.1 (Keeps-here κ after d t₀) w fd))
+copy_run κ after d m₀ A D n t₀ [] c' false x14 r w fa fd side fit cover each = elim x14 [ ]
+copy_run κ after d m₀ A D n t₀ (b ∷ (_ ∷ _)) c' false x25 r w fa fd side fit cover each =
+    elim x25 [ ]
+
+mod _ (π : ℕ → Places) (G : MidGraph) (L : Graph) (κ : Choice) where
+  -- The pieces are sound in a copy that is not stuck, and they keep what is live before it, so an
+  -- address may read a register that the copy is the last to read. d is a register that is not
+  -- live.
+  pub Copy-Line :
+      (past : List Line) (live after : Live) (d : ℕ) (dst src : Addr) (n : ℕ) (apart : Bool)
+      (bs : List (List Move)) (c' : ℕ)
+      → Mode apart bs
+      → n ≤ c'
+      → CoversAll 0 bs c'
+      → ¬ (Passes (live d))
+      → ((r : ℕ) → Passes (after r) → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first. (e : Effect)
+          → effect area ρ m (MidInst.Copy dst src n apart) ≡ some e
+          → EachBatch κ live d m (Mid.address area ρ src) (Mid.address area ρ dst) n t bs)
+      → Becomes π G L κ past live (MidInst.Copy dst src n apart) (plan_code bs) after
+  Copy-Line past live after d dst src n apart bs c' mode le cover dead more batches area ρ m t first
+        p st e q =
+      let A = Mid.address area ρ src in
+      let D = Mid.address area ρ dst in
+      let g = Copy-gave area ρ m dst src n apart e q in
+      let ran = Runs-Fit chip (plan_code bs) t m _ st.fit st.bytes (
+        copy_run κ live d m A D n t bs c' apart mode g.readable g.writable g.source_fits
+          g.target_fits g.disjoint st.bytes cover (batches area ρ m t first p st e q)) in
+      subst (λ (x : Effect). Runs (plan_code bs) t m (After π G L κ after ρ area m x first))
+        (sym g.effect_is)
+        (Runs-map (plan_code bs) t m _ _
+          (λ t' m' h. (Copied-all h.0.1 le st.bytes,
+            weaker π G L κ more (stood π G L κ d st h.1 h.2 h.0.0 dead λ r l. l)))
+          ran)

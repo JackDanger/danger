@@ -1,0 +1,736 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for a cast gives the word of MIR's value.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Adding use Appends, Does, Has, ideal
+from Rattle.flat.specs.Internal.Scalars use
+    Converts, FromLarge, Grows, IsGiven, IsTypeOf, IsWordOf, Reaches, Reinterprets, StandsFor,
+    ToLarge, Truncates, Widens, bytes_of, fact_for, float_is, is_large, type_for, widened, word_is
+from Rattle.flat.specs.Internal.Types use is_float
+from Rattle.flat.specs.Lemmas.Readers.Operating.Facts use first, from_one, grows, is_known, so, then
+from Rattle.flat.specs.Lemmas.Readers.Operating.FloatCode use is_wide_float
+from Rattle.flat.specs.Lemmas.Readers.Operating.Floats use as_truncated, uncut
+from Rattle.flat.specs.Lemmas.Readers.Operating.Integers use IsSized, widens
+from Rattle.flat.specs.Lemmas.Readers.Operating.Sizes use is_in, sizes
+from Rattle.flat.specs.Lemmas.Readers.Operating.Steps use
+    changes_format, drops_fraction, from_float, narrower, rounds_integer, to_float
+from Rattle.flat.specs.Lemmas.Readers.Operating.Values use
+    a_float_operand, float_fact, float_kind, float_width, gives_float_or, holds_float,
+    result_format, word_kind
+from Rattle.flat.specs.Lemmas.Readers.Operating.Words use no_float
+from Rattle.flat.types use builder-Builder as Builder, data-Type as Data-Type
+from Rattle.flat_ir.specs.Operators use format_of, is_wide, x86_floats
+from Rattle.flat_ir.types use Kind as Op
+from Rattle.machine.types use Float as Kind, Size, Width
+from Rattle.o3_rules.specs.Lemmas.Floats.Casts use casting_float, casting_int
+from Rattle.o3_rules.specs.Lemmas.Floats.Operators use canonicalize-seen
+from Rattle.o3_rules.specs.Lemmas.Floats.Parts use part_of_same, to_signed_word
+from Rattle.o3_rules.specs.Lemmas.Floats.Values use operand
+from Rattle.o3_tracking.specs.Floats use
+    EachCast, HasFormat, IsFloatType, can_convert_int, float_to_float, format_for, int_to_float
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, IsResult, int_type
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Scalar, a_float, an_int, repr_of_scalar, scalar_repr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCasts use
+    HasWholePart, whole_part_of_truncated, whole_part_of_whole
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use float_type, seen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Floats use
+    is_scalar_as, rounds_to, rounds_to_of_rounded, sized_type
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use to_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use IsWordKind, wrapped_represents
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    IsWordSized, cond_found, int_is_scalar, represents_word, scalar_of, scalar_of_int
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Bits use of_bits
+from RattleIeee.Convert use to_signed, whole
+from RattleIeee.Float use Float, Format, binary32, binary64, is_nan
+from RattleIntegers.Integer use negative_part, negsuc, pos, positive_part, ℤ
+from RattleLanguage.Floats use FloatTy, as_float, float_result, float_size, is_pattern
+from RattleLanguage.Operators use cast_value, exact, rounded_value, truncated_value
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value, bits_type, eqb_IntTy, fits, width
+from RattleLemmas.Floats use convert, from_int
+from RattleLemmas.Widths use w64
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsCast : Mir.Ty → (a value : Value) → Type 0
+IsCast own a value =
+    (cast_value own a ≡ some value)
+    ⊎ ((mode : Mir.Mode) × (rounded_value mode own a ≡ some value))
+    ⊎ (truncated_value own a ≡ some value)
+
+mod _ (old new : Builder) (result : ℕ) (from to : Data-Type) (value : ℕ) where
+  abbrev CastsAll : Type 0
+  CastsAll =
+      (own : Mir.Ty) (a found : Value) (x : ℕ)
+      → StandsFor to own
+      → IsTypeOf from a × IsWordOf x a
+      → IsCast own a found
+      → IsGiven old new result [ fact_for a value x ] found
+
+  all_casts :
+      CastsAll
+      → (is_float from.form ≡ true) ⊎ (is_float to.form ≡ true)
+      → Converts old new result from to value
+  all_casts each either = record {
+    exactly = λ own stands a x typed is_a found is_found.
+        each own a found x stands (typed, is_a) (inl is_found);
+    rounding = λ mode own stands a x typed is_a found is_found.
+        each own a found x stands (typed, is_a) (inr (inl (mode, is_found)));
+    from_float = λ _ own stands a x typed is_a found is_found.
+        each own a found x stands (typed, is_a) (inr (inr is_found));
+    among_words = λ words. absurd (grind_qf only (words, either));
+  }
+
+-- ## To a float
+
+float_target : (own : Mir.Ty) (format : Format)
+    → repr_of_scalar own ≡ scalar_repr (a_float format)
+    → IsFloatType format own
+float_target (Mir.float _) _ same = cc only same
+float_target (Mir.maybe_nan _) _ same = cc only same
+float_target (Mir.int ty) _ never =
+    absurd (cc only (never, (sized_type ty (is_scalar_as _ _ never)).1))
+float_target _ _ never = absurd (cc only never)
+
+pub record IsFloatTarget (to : Data-Type) (own : Mir.Ty) : Type 0 where
+  pub f : Kind
+  pub is_type : IsFloatType (format_for f) own
+  pub width : (min to.size 8 ≡ bytes_of f) × (to.size ≡ bytes_of f)
+
+pub a_float_target : (to : Data-Type) (own : Mir.Ty)
+    → is_float to.form ≡ true
+    → StandsFor to own
+    → IsFloatTarget to own
+a_float_target _ own is_so (kind, repr, same) =
+    let (f, is_kind) = float_kind kind (rw same at is_so) in
+    record {
+      f = f;
+      is_type = float_target own (format_for f) (rw is_kind at repr);
+      width = rw (same, is_kind) ((float_width f).1, (float_width f).0);
+    }
+
+mod _ (format : Format) (forgets : Bool) (found : Value) where
+  in_format : (mode : Mir.Mode) (x : Float)
+      → float_result mode (float_type format forgets) x ≡ some found
+      → HasFormat format found
+  in_format mode x is_found = rw is_found at (result_format mode format forgets x)
+
+  abbrev target : Mir.Ty
+  target = cond forgets (Mir.maybe_nan format) (Mir.float format)
+
+exact_format : (format : Format) (forgets : Bool) (a found : Value)
+    → cast_value (target format forgets found) a ≡ some found
+    → HasFormat format found
+exact_format format true (Value.int _ _) found is_found =
+    in_format format true found Mir.strict _ (cond_found _ _ is_found).1
+exact_format format false (Value.int _ _) found is_found =
+    in_format format false found Mir.strict _ (cond_found _ _ is_found).1
+exact_format format true (Value.float _ _) found is_found =
+    in_format format true found Mir.strict _ (cond_found _ _ is_found).1
+exact_format format false (Value.float _ _) found is_found =
+    in_format format false found Mir.strict _ (cond_found _ _ is_found).1
+exact_format format true (Value.maybe_nan _ _) found is_found =
+    in_format format true found Mir.strict _ (cond_found _ _ is_found).1
+exact_format format false (Value.maybe_nan _ _) found is_found =
+    in_format format false found Mir.strict _ (cond_found _ _ is_found).1
+exact_format _ _ _ _ never = absurd (cc only never)
+
+rounded_format : (format : Format) (forgets : Bool) (mode : Mir.Mode) (a found : Value)
+    → rounds_to mode (target format forgets found) a ≡ some found
+    → HasFormat format found
+rounded_format format true mode (Value.int _ _) found = in_format format true found mode _
+rounded_format format false mode (Value.int _ _) found = in_format format false found mode _
+rounded_format format true mode (Value.float _ _) found = in_format format true found mode _
+rounded_format format false mode (Value.float _ _) found = in_format format false found mode _
+rounded_format format true mode (Value.maybe_nan _ _) found = in_format format true found mode _
+rounded_format format false mode (Value.maybe_nan _ _) found = in_format format false found mode _
+rounded_format _ _ _ _ _ = λ never. absurd (cc only never)
+
+never_truncated : (format : Format) (forgets : Bool) (a found : Value)
+    → ¬ (truncated_value (target format forgets found) a ≡ some found)
+never_truncated _ true (Value.bool _) _ never = cc only never
+never_truncated _ false (Value.bool _) _ never = cc only never
+never_truncated _ _ _ _ never = cc only never
+
+either_format : (format : Format) (forgets : Bool) (a found : Value)
+    → IsCast (target format forgets found) a found
+    → HasFormat format found
+either_format format forgets a found (inl is_found) = exact_format format forgets a found is_found
+either_format format forgets a found (inr (inl (mode, is_found))) =
+    rounded_format format forgets mode a found (rounds_to_of_rounded mode _ a found is_found)
+either_format format forgets a found (inr (inr never)) =
+    absurd (never_truncated format forgets a found never)
+
+pub cast_format : (own : Mir.Ty) (format : Format) (a found : Value)
+    → IsFloatType format own
+    → IsCast own a found
+    → HasFormat format found
+cast_format (Mir.float own) _ a found same is_cast =
+    rw (← same) (either_format own false a found is_cast)
+cast_format (Mir.maybe_nan own) _ a found same is_cast =
+    rw (← same) (either_format own true a found is_cast)
+cast_format _ _ _ _ never _ = absurd never
+
+pub each_number : (needs : Bool) (word : ℕ) (own : Mir.Ty) (a found : Value)
+    → EachCast (IsResult needs word) (IsResult needs word) own a
+    → IsCast own a found
+    → IsNumberOf word found
+each_number _ _ _ _ _ each (inl is_found) = (rw is_found at each.exact).1
+each_number _ _ _ _ _ each (inr (inl (mode, is_found))) = (rw is_found at (each.rounding mode)).1
+each_number _ _ _ _ _ each (inr (inr is_found)) = (rw is_found at each.truncating).1
+
+other_format : (f g : Kind) (x : ℕ)
+    → ¬ (bytes_of f ≡ bytes_of g)
+    → (12 - bytes_of f ≡ bytes_of g)
+      × (convert (format_of (bytes_of g)) (x % 256 ^ bytes_of f) ≡ float_to_float f g x)
+other_format Kind.F32 Kind.F64 _ _ = (refl, refl)
+other_format Kind.F64 Kind.F32 _ _ = (refl, refl)
+other_format _ _ _ never = absurd (never refl)
+
+same_format : (f g : Kind) (x : ℕ) → bytes_of f ≡ bytes_of g → x ≡ float_to_float f g x
+same_format Kind.F32 Kind.F32 _ _ = refl
+same_format Kind.F64 Kind.F64 _ _ = refl
+same_format _ _ _ never = absurd (omega only never)
+
+-- A cast to a float doesn't look at the integer's type.
+any_integer : (own : Mir.Ty) (format : Format) (ty other : Mir.IntTy) (n : ℤ) (found : Value)
+    → IsFloatType format own
+    → IsCast own (Value.int ty n) found
+    → IsCast own (Value.int other n) found
+any_integer (Mir.float _) _ _ _ _ _ _ (inr (inl (Mir.any_nan, it))) = inr (inl (Mir.any_nan, it))
+any_integer (Mir.float _) _ _ _ _ _ _ (inr (inl (mode, it))) = inr (inl (mode, it))
+any_integer (Mir.maybe_nan _) _ _ _ _ _ _ (inr (inl (Mir.any_nan, it))) = absurd (cc only it)
+any_integer (Mir.maybe_nan _) _ _ _ _ _ _ (inr (inl (mode, it))) = inr (inl (mode, it))
+any_integer (Mir.float _) _ _ _ _ _ _ (inl it) = inl it
+any_integer (Mir.maybe_nan _) _ _ _ _ _ _ (inl it) = inl it
+any_integer (Mir.float _) _ _ _ _ _ _ (inr (inr it)) = inr (inr it)
+any_integer (Mir.maybe_nan _) _ _ _ _ _ _ (inr (inr it)) = inr (inr it)
+any_integer _ _ _ _ _ _ never _ = absurd never
+
+only_integers : (own : Mir.Ty) (format : Format) (a found : Value) (kind : Scalar)
+    → IsFloatType format own
+    → (scalar_of a ≡ some kind) × IsWordKind kind
+    → IsCast own a found
+    → (ty : Mir.IntTy) × (n : ℤ) × (a ≡ Value.int ty n)
+only_integers _ _ (Value.int ty n) _ _ _ _ _ = (ty, n, refl)
+only_integers _ _ (Value.float own _) _ kind _ is_kind _ =
+    let same : kind ≡ a_float own = cc only is_kind.0 in absurd (subst IsWordKind same is_kind.1)
+only_integers _ _ (Value.maybe_nan own _) _ kind _ is_kind _ =
+    let same : kind ≡ a_float own = cc only is_kind.0 in absurd (subst IsWordKind same is_kind.1)
+only_integers (Mir.float _) _ a found _ _ _ (inr (inl (mode, it))) =
+    absurd (cc only (rounds_to_of_rounded mode _ a found it))
+only_integers (Mir.maybe_nan _) _ a found _ _ _ (inr (inl (mode, it))) =
+    absurd (cc only (rounds_to_of_rounded mode _ a found it))
+only_integers (Mir.float _) _ _ _ _ _ _ never = absurd (grind_qf only never)
+only_integers (Mir.maybe_nan _) _ _ _ _ _ _ never = absurd (grind_qf only never)
+only_integers _ _ _ _ _ never _ _ = absurd never
+
+pub fits_signed : (ty : Mir.IntTy) (n : ℤ)
+    → IsWordSized ty
+    → is_large (type_for (an_int ty)) ≡ false
+    → fits ty n ≡ true
+    → (fits Mir.i64 n ≡ true) × (negative_part n ≤ 2 ^ 63) × (positive_part n < 2 ^ 63)
+fits_signed Mir.u128 _ never _ _ = absurd never
+fits_signed Mir.i128 _ never _ _ = absurd never
+fits_signed Mir.u64 _ _ never _ = absurd (cc only never)
+fits_signed _ (pos _) _ _ has = grind_qf only has
+fits_signed _ (negsuc _) _ _ has = grind_qf only has
+
+pub large_type : (ty : Mir.IntTy) → is_large (type_for (an_int ty)) ≡ true → ty ≡ Mir.u64
+large_type Mir.u64 _ = refl
+large_type _ never = absurd (cc only never)
+
+as_rounded : (f : Kind) (x : ℕ)
+    → from_int (format_of (bytes_of f)) w64 (x % 256 ^ 8)
+      ≡ int_to_float x86_floats f Width.W64 true x
+as_rounded Kind.F32 _ = refl
+as_rounded Kind.F64 _ = refl
+
+mod _ {old new : Builder} (result : ℕ) (from to : Data-Type) (value : ℕ)
+    (is_to : is_float to.form ≡ true) where
+  among_floats :
+      is_float from.form ≡ true
+      → ((f g : Kind) (x : ℕ)
+          → (min from.size 8 ≡ bytes_of f) × (from.size ≡ bytes_of f)
+          → to.size ≡ bytes_of g
+          → Reaches old new
+              [ float_is (bytes_of f) value x ]
+              (float_is (bytes_of g) result (float_to_float f g x)))
+      → Converts old new result from to value
+  among_floats is_from computes =
+      all_casts old new result from to value
+        (λ own a found x stands (typed, is_a) is_cast.
+          let it = a_float_operand from a x is_from typed is_a in
+          let target = a_float_target to own is_to stands in
+          rw (float_fact it.f a it.has_format) (
+            gives_float_or target.f _ true (cast_format own _ a found target.is_type is_cast)
+              (each_number true _ own a found
+                (casting_float it.f target.f x a own target.is_type it.has_format
+                  (holds_float a x is_a))
+                is_cast)
+              (computes it.f target.f x it.width target.width.1)))
+        (inl is_from)
+
+  pub to_other_format :
+      is_float from.form ≡ true
+      → ¬ (from.size ≡ to.size)
+      → Has old 0
+      → Appends old new
+          (record (ideal Op.FloatUnary (min from.size 8) 0x5A value 0 0) { class = 16 })
+          result
+      → Converts old new result from to value
+  to_other_format is_from other starts appends = among_floats is_from λ f g x width size.
+      let (wider, same) = other_format f g x λ alike. other (width.1 ∙ alike ∙ sym size) in
+      so same (
+        rw wider at (
+          changes_format starts {x = x} (is_wide_float f _ refl) (first {rest = []})
+            (rw width.0 at appends)))
+
+  from_integer : (w : Bool)
+      → is_float from.form ≡ false
+      → ((ty : Mir.IntTy) (n : ℤ)
+          → from ≡ type_for (an_int ty)
+          → IsWordOf (to_word n) (Value.int ty n)
+          → fits (int_type Width.W64 w) n ≡ true)
+      → ((f : Kind) (x : ℕ)
+          → min to.size 8 ≡ bytes_of f
+          → x < 2 ^ 64
+          → Reaches old new
+              [ word_is value x ]
+              (float_is (bytes_of f) result (int_to_float x86_floats f Width.W64 w x)))
+      → Converts old new result from to value
+  from_integer w is_from in_range computes =
+      all_casts old new result from to value
+        (λ own a found x stands ((kind, is_kind, same), is_a) is_cast.
+          let target = a_float_target to own is_to stands in
+          let is_word = word_kind kind (rw same at is_from) in
+          let (ty, n, is_int) =
+            only_integers own _ a found kind target.is_type (is_kind, is_word) is_cast in
+          let (has, is_x, sized) = rw is_int at is_a in
+          let typed = same ∙ ap type_for (sym (scalar_of_int ty n kind (rw is_int at is_kind)).1) in
+          let wide = int_type Width.W64 w in
+          rw (is_int, is_x)
+            (gives_float_or target.f _ true (cast_format own _ a found target.is_type is_cast)
+              (each_number _ _ own (Value.int wide n) found
+                (either_sign target.f own n w target.is_type
+                  (in_range ty n typed (has, refl, sized)))
+                (any_integer own _ ty wide n found target.is_type (rw is_int at is_cast)))
+              (computes target.f (to_word n) target.width.0
+                (rw is_x at (represents_word _ x a is_a)))))
+        (inr is_to)
+    where
+      either_sign : (f : Kind) (own : Mir.Ty) (n : ℤ) (signed : Bool)
+          → IsFloatType (format_for f) own
+          → fits (int_type Width.W64 signed) n ≡ true
+          → let Gives =
+              IsResult
+                (can_convert_int x86_floats f Width.W64 signed (to_word n))
+                (int_to_float x86_floats f Width.W64 signed (to_word n)) in
+            EachCast Gives Gives own (Value.int (int_type Width.W64 signed) n)
+      either_sign f own n true = casting_int x86_floats f Width.W64 true n own
+      either_sign f own n false = casting_int x86_floats f Width.W64 false n own
+
+  pub from_large :
+      is_float from.form ≡ false
+      → is_large from ≡ true
+      → FromLarge old new result (min to.size 8) value
+      → Converts old new result from to value
+  from_large is_from large computes =
+      from_integer false is_from
+        (λ ty _ typed is_n. rw (large_type ty (rw typed at large)) at is_n.0)
+        λ f x width small. rw width at (computes f x width small)
+
+  pub from_signed :
+      is_float from.form ≡ false
+      → is_large from ≡ false
+      → Has old 0
+      → Appends old new
+          (record (ideal Op.IntToFloat (min to.size 8) 0 value 0 0) { class = 16 })
+          result
+      → Converts old new result from to value
+  from_signed is_from small starts appends =
+      from_integer true is_from
+        (λ ty n typed is_n. (fits_signed ty n is_n.2 (rw typed at small) is_n.0).0)
+        λ f x width _.
+          so (as_rounded f x)
+            (rounds_integer starts (is_wide_float f _ refl) first (rw width at appends))
+
+pub to_same_format : (b : Builder) (from to : Data-Type) (value : ℕ)
+    → (is_float from.form ≡ true) × (is_float to.form ≡ true)
+    → from.size ≡ to.size
+    → Converts b b value from to value
+to_same_format b from to value floats same =
+    among_floats value from to value floats.1 floats.0 λ f g x width size.
+      let alike = sym width.1 ∙ same ∙ size in
+      rw (← alike) (so (same_format f g x alike) (is_known b first))
+
+-- ## To a word
+
+-- Only integers are cast to, among the types that are kept as words.
+to_integer : (own : Mir.Ty) (kind : Scalar) (a found : Value)
+    → (repr_of_scalar own ≡ scalar_repr kind) × IsWordKind kind
+    → IsCast own a found
+    → (ty : Mir.IntTy) × (own ≡ Mir.int ty) × IsWordSized ty × (kind ≡ an_int ty)
+to_integer (Mir.int ty) kind _ _ (repr, _) _ =
+    let (sized, same) = sized_type ty (is_scalar_as _ kind repr) in
+    (ty, refl, sized, cc only (repr, same))
+to_integer (Mir.float own) kind _ _ (repr, is_word) _ =
+    let same : kind ≡ a_float own = cc only repr in absurd (subst IsWordKind same is_word)
+to_integer (Mir.maybe_nan own) kind _ _ (repr, is_word) _ =
+    let same : kind ≡ a_float own = cc only repr in absurd (subst IsWordKind same is_word)
+to_integer own _ (Value.int ty n) found _ (inr (inl (mode, it))) =
+    absurd (cc only (rounds_to_of_rounded mode own (Value.int ty n) found it))
+to_integer own _ a found _ (inr (inl (mode, it))) =
+    absurd (cc only (rounds_to_of_rounded mode own a found it))
+to_integer _ _ (Value.int _ _) _ _ never = absurd (grind_qf only never)
+to_integer _ _ _ _ _ never = absurd (grind_qf only never)
+
+record IsWhole (ty : Mir.IntTy) (x : Float) (found : Value) : Type 0 where
+  n : ℤ
+  has : HasWholePart x n
+  in_range : fits ty n ≡ true
+  is_found : found ≡ Value.int ty n
+
+whole_part : (ty : Mir.IntTy) (own : FloatTy) (x : Float) (found : Value)
+    → IsWordSized ty
+    → (cond (whole own.format x) (exact ty (to_signed 64 x)) none ≡ some found)
+      ⊎ (cond (is_nan x) none (exact ty (to_signed (width ty + 1) x)) ≡ some found)
+    → IsWhole ty x found
+whole_part ty own x _ _ (inl casts) =
+    let (is_whole, gives) = cond_found _ _ casts in
+    let (in_range, same) = only_if_found (fits ty (to_signed 64 x)) _ gives in
+    record {
+      n = to_signed 64 x;
+      has = whole_part_of_whole own.format x is_whole;
+      in_range = in_range;
+      is_found = sym same;
+    }
+whole_part ty _ x _ sized (inr casts) =
+    by_test (is_nan x) (λ never. absurd (cc only (rw never at casts)))
+      λ is_number.
+        let n = to_signed (width ty + 1) x in
+        let (in_range, same) = only_if_found (fits ty n) _ (rw is_number at casts) in
+        record {
+          n = n;
+          has = whole_part_of_truncated ty x sized is_number in_range;
+          in_range = in_range;
+          is_found = sym same;
+        }
+
+of_float : (ty : Mir.IntTy) (format : Format) (a found : Value)
+    → HasFormat format a
+    → IsCast (Mir.int ty) a found
+    → (bind (as_float a) (λ it. cond (whole it.0.format it.1) (exact ty (to_signed 64 it.1)) none)
+        ≡ some found)
+      ⊎ (bind
+            (as_float a)
+            (λ it. cond (is_nan it.1) none (exact ty (to_signed (width ty + 1) it.1)))
+          ≡ some found)
+of_float ty _ (Value.float own bits) found _ (inr (inl (mode, it))) =
+    absurd (cc only (rounds_to_of_rounded mode (Mir.int ty) (Value.float own bits) found it))
+of_float ty _ (Value.maybe_nan own bits) found _ (inr (inl (mode, it))) =
+    absurd (cc only (rounds_to_of_rounded mode (Mir.int ty) (Value.maybe_nan own bits) found it))
+of_float _ _ (Value.float _ _) _ _ (inl it) = inl it
+of_float _ _ (Value.maybe_nan _ _) _ _ (inl it) = inl it
+of_float _ _ (Value.float _ _) _ _ (inr (inr it)) = inr it
+of_float _ _ (Value.maybe_nan _ _) _ _ (inr (inr it)) = inr it
+of_float _ _ _ _ never _ = absurd never
+
+mod _ {old new : Builder} (result : ℕ) (from to : Data-Type) (value : ℕ)
+    (forms : (is_float from.form ≡ true) × (is_float to.form ≡ false)) where
+  to_whole :
+      ((f : Kind) (x : ℕ) (ty : Mir.IntTy) (n : ℤ)
+        → (min from.size 8 ≡ bytes_of f) × (x < 256 ^ bytes_of f)
+        → (to ≡ type_for (an_int ty)) × IsWordOf (to_word n) (Value.int ty n)
+        → HasWholePart (of_bits (format_for f) x) n
+        → Reaches old new [ float_is (bytes_of f) value x ] (word_is result (to_word n)))
+      → Converts old new result from to value
+  to_whole computes =
+      all_casts old new result from to value
+        (λ own a found x (kind, repr, same) (typed, is_a) is_cast.
+          let it = a_float_operand from a x forms.0 typed is_a in
+          let format = format_for it.f in
+          let (ty, is_own, sized, is_kind) =
+            to_integer own kind a found (repr, word_kind kind (rw same at forms.1)) is_cast in
+          let (forgets, read) = operand format x a it.has_format (holds_float a x is_a) in
+          let y = seen forgets (of_bits format x) in
+          let part = whole_part ty (float_type format forgets) y found sized (
+            rw read.reads_as at
+              (of_float ty format a found it.has_format (rw is_own at is_cast))) in
+          let is_word : IsWordOf (to_word part.n) (Value.int ty part.n) =
+            (part.in_range, refl, sized) in
+          rw (float_fact it.f a it.has_format, part.is_found)
+            (record {
+              word = to_word part.n;
+              is_word = is_word;
+              reaches =
+                  computes it.f x ty part.n (it.width.0, it.is_small) (rw (same, is_kind), is_word)
+                    (part_of_same _ y part.n (canonicalize-seen forgets (of_bits format x))
+                      part.has);
+            }))
+        (inl forms.0)
+
+  pub to_large :
+      is_large to ≡ true
+      → ToLarge old new result (min from.size 8) value
+      → Converts old new result from to value
+  to_large large computes = to_whole λ f x ty n (width, small) (typed, is_n) has.
+      natural f x n width small has (rw (large_type ty (rw typed at large)) at is_n.0)
+    where
+      natural : (f : Kind) (x : ℕ) (n : ℤ)
+          → min from.size 8 ≡ bytes_of f
+          → x < 256 ^ bytes_of f
+          → HasWholePart (of_bits (format_for f) x) n
+          → fits Mir.u64 n ≡ true
+          → Reaches old new [ float_is (bytes_of f) value x ] (word_is result (to_word n))
+      natural _ _ (negsuc _) _ _ _ never = absurd (grind_qf only never)
+      natural f x (pos n) width small has in_range =
+          let is_word : n < 2 ^ 64 = grind_qf only in_range in
+          let same : n ≡ to_word (pos n) = omega only is_word in
+          so same (rw width at (computes f x n width (rw width small, is_word) has))
+
+  pub to_signed_integer :
+      is_large to ≡ false
+      → Has old 0
+      → Appends old new (ideal Op.FloatToInt (min from.size 8) 0 value 0 0) result
+      → Converts old new result from to value
+  to_signed_integer is_not starts appends = to_whole λ f x ty n (width, small) (typed, is_n) has.
+      let (_, below, above) = fits_signed ty n is_n.2 (rw typed at is_not) is_n.0 in
+      so
+        (as_truncated f x
+          ∙ to_signed_word x86_floats f Size.S64 x n (uncut f x small).2 has (below, above))
+        (drops_fraction starts (is_wide_float f _ refl) first (rw width at appends))
+
+-- The word stays, and the value is an integer of the type that was asked for.
+exact_word : (ty : Mir.IntTy) (a found : Value) (kind : Scalar) (x : ℕ)
+    → IsWordSized ty
+    → (scalar_of a ≡ some kind) × IsWordKind kind
+    → IsWordOf x a
+    → cast_value (Mir.int ty) a ≡ some found
+    → IsWordOf x found × (scalar_of found ≡ some (an_int ty))
+exact_word ty (Value.int _ n) _ _ _ sized _ is_a is_found =
+    let (in_range, same) = only_if_found (fits ty n) (Value.int ty n) is_found in
+    rw (← same) ((in_range, is_a.1, sized), int_is_scalar ty n sized)
+exact_word Mir.u128 _ _ _ _ never _ _ _ = absurd never
+exact_word Mir.i128 _ _ _ _ never _ _ _ = absurd never
+exact_word _ (Value.bool true) _ _ _ _ _ is_a is_found =
+    rw (← some-injective _ _ is_found) ((refl, is_a, tt), refl)
+exact_word _ (Value.bool false) _ _ _ _ _ is_a is_found =
+    rw (← some-injective _ _ is_found) ((refl, is_a, tt), refl)
+exact_word _ (Value.float own _) _ kind _ _ is_kind _ _ =
+    let same : kind ≡ a_float own = cc only is_kind.0 in absurd (subst IsWordKind same is_kind.1)
+exact_word _ (Value.maybe_nan own _) _ kind _ _ is_kind _ _ =
+    let same : kind ≡ a_float own = cc only is_kind.0 in absurd (subst IsWordKind same is_kind.1)
+exact_word _ _ _ _ _ _ _ _ never = absurd (cc only never)
+
+pub among_words : (b : Builder) (from to : Data-Type) (value : ℕ)
+    → (is_float from.form ≡ false) × (is_float to.form ≡ false)
+    → Converts b b value from to value
+among_words b _ _ _ forms = record {
+  exactly = λ own (target, repr, is_to) a x (kind, is_kind, same) is_a found is_found.
+      let is_word = word_kind kind (rw same at forms.0) in
+      let (ty, is_own, sized, _) =
+        to_integer own target a found (repr, word_kind target (rw is_to at forms.1))
+          (inl is_found) in
+      let (still, is_int) =
+        exact_word ty a found kind x sized (is_kind, is_word) is_a (rw is_own at is_found) in
+      record {
+        word = x;
+        is_word = still;
+        reaches =
+            rw (no_float a kind is_kind is_word, no_float found (an_int ty) is_int tt)
+              (is_known b first);
+      };
+  rounding = λ mode own (target, repr, is_to) a _ _ _ found is_found.
+      let (ty, is_own, _, _) =
+        to_integer own target a found (repr, word_kind target (rw is_to at forms.1))
+          (inr (inl (mode, is_found))) in
+      absurd
+        (not_rounded ty mode a found (rounds_to_of_rounded mode _ a found (rw is_own at is_found)));
+  from_float = λ never. absurd (cc only (never, forms.0));
+  among_words = λ _. (refl, refl);
+}
+  where
+    not_rounded : (ty : Mir.IntTy) (mode : Mir.Mode) (a found : Value)
+        → ¬ (rounds_to mode (Mir.int ty) a ≡ some found)
+    not_rounded _ _ (Value.int _ _) _ never = cc only never
+    not_rounded _ _ _ _ never = cc only never
+
+-- ## Truncating
+
+truncated_kind : (ty : Mir.IntTy) (a found : Value)
+    → IsWordSized ty
+    → truncated_value (Mir.int ty) a ≡ some found
+    → scalar_of found ≡ some (an_int ty)
+truncated_kind ty (Value.int _ _) _ sized is_found =
+    rw (← some-injective _ _ is_found) (int_is_scalar ty _ sized)
+truncated_kind ty (Value.bool _) _ sized is_found =
+    rw (← some-injective _ _ is_found) (int_is_scalar ty _ sized)
+truncated_kind ty a found sized is_found =
+    let (it, _, last) =
+      bind_found (as_float a)
+        (λ it. cond (is_nan it.1) none (exact ty (to_signed (width ty + 1) it.1))) is_found in
+    by_test (is_nan it.1) (λ never. absurd (cc only (rw never at last)))
+      λ is_number.
+        rw (← (only_if_found (fits ty (to_signed (width ty + 1) it.1)) _ (rw is_number at last)).1)
+          (int_is_scalar ty _ sized)
+
+wrapped_word : (ty : Mir.IntTy) (a found : Value) (kind : Scalar) (x : ℕ)
+    → IsWordSized ty
+    → (scalar_of a ≡ some kind) × IsWordKind kind
+    → IsWordOf x a
+    → truncated_value (Mir.int ty) a ≡ some found
+    → IsWordOf (widened (type_for (an_int ty)) x) found
+wrapped_word ty (Value.int own n) _ _ x sized _ is_a is_found =
+    rw (← some-injective _ _ is_found,
+        (sizes (an_int ty) sized).widens x (represents_word (λ _. Unit) x (Value.int own n) is_a))
+      (wrapped_represents (λ _. Unit) ty n x sized is_a.1)
+wrapped_word ty (Value.bool b) found kind x sized is_kind is_a is_found =
+    let (still, is_int) = exact_word ty (Value.bool b) found kind x sized is_kind is_a is_found in
+    rw (is_in found (an_int ty) x is_int tt still).is_widened still
+wrapped_word _ (Value.float own _) _ kind _ _ is_kind _ _ =
+    let same : kind ≡ a_float own = cc only is_kind.0 in absurd (subst IsWordKind same is_kind.1)
+wrapped_word _ (Value.maybe_nan own _) _ kind _ _ is_kind _ _ =
+    let same : kind ≡ a_float own = cc only is_kind.0 in absurd (subst IsWordKind same is_kind.1)
+wrapped_word _ _ _ _ _ _ _ _ never = absurd (cc only never)
+
+not_to_float : (own : Mir.Ty) (kind : Scalar) (a found : Value)
+    → repr_of_scalar own ≡ scalar_repr kind
+    → truncated_value own a ≡ some found
+    → IsWordKind kind
+not_to_float own (a_float format) a found repr is_found =
+    never own (float_target own format repr) is_found
+  where
+    never : (it : Mir.Ty) → IsFloatType format it → ¬ (truncated_value it a ≡ some found)
+    never (Mir.float other) _ = never_truncated other false a found
+    never (Mir.maybe_nan other) _ = never_truncated other true a found
+    never _ other = absurd other
+not_to_float _ _ _ _ _ _ = tt
+
+pub truncates : {old middle new : Builder} (word result : ℕ) (from to : Data-Type) (value : ℕ)
+    → Grows old middle word
+    → Converts old middle word from to value
+    → Widens middle new result to word
+    → Truncates old new result from to value
+truncates {middle = middle} {new} word result from to value grown converts extends own stands a x
+      typed is_a found is_found =
+    let (target, repr, is_to) = stands in
+    let (ty, is_own, sized, is_target) =
+      to_integer own target a found (repr, not_to_float own target a found repr is_found)
+        (inr (inr is_found)) in
+    let same = is_to ∙ ap type_for is_target in
+    let size : IsSized to = rw same (sizes (an_int ty) sized).is_sized in
+    let is_int = truncated_kind ty a found sized (rw is_own at is_found) in
+    let fact = no_float found (an_int ty) is_int tt in
+    let again : (n : ℕ) → Reaches middle new [ word_is word n ] (word_is result (widened to n)) =
+      λ _. widens to extends size (narrower to.size size.0 first) in
+    by_test (is_float from.form)
+      (λ is_so.
+        let it = converts.from_float is_so own stands a x typed is_a found is_found in
+        let kept = (is_in found (an_int ty) it.word is_int tt it.is_word).is_widened in
+        record {
+          word = it.word;
+          is_word = it.is_word;
+          reaches = rw fact (
+              so (rw same kept) (
+                then (rw fact at it.reaches) (grown, omega only) (from_one (again it.word) first)));
+        })
+      λ is_not.
+        let (kind, is_kind, is_from) = typed in
+        let is_word = word_kind kind (rw is_from at is_not) in
+        let (unchanged, as_it_is) = converts.among_words (is_not, size.1) in
+        record {
+          word = widened to x;
+          is_word = rw same (
+              wrapped_word ty a found kind x sized (is_kind, is_word) is_a (rw is_own at is_found));
+          reaches = rw (fact, no_float a kind is_kind is_word, ← unchanged, ← as_it_is) (again x);
+        }
+
+-- ## Bits
+
+same_bits : (format : Format) (bits : ℕ)
+    → let ty = bits_type format in
+      (is_pattern format bits ≡ true → IsWordOf bits (Value.int ty (pos bits)))
+      × (fits ty (pos bits) ≡ true → (is_pattern format bits ≡ true) × (bits % 2 ^ 64 ≡ bits))
+same_bits binary32 _ = grind_qf only
+same_bits binary64 _ = grind_qf only
+
+bits_width : (format : Format)
+    → (min (width (bits_type format) / 8) 8 ≡ float_size format)
+      × (is_wide (float_size format) ≡ true)
+bits_width binary32 = (refl, refl)
+bits_width binary64 = (refl, refl)
+
+pub reinterprets_float :
+    {old middle new : Builder} (word result : ℕ) (from to : Data-Type) (value : ℕ)
+    → is_float from.form ≡ true
+    → Does old middle word Op.FromFloat (min from.size 8) 0 value 0 0
+    → Widens middle new result to word
+    → Reinterprets old new result from to value
+reinterprets_float word result from to value _ moves extends (Mir.int ty) stands
+      (Value.float format bits) x (own_kind, is_own, is_from) (pattern, is_x) _ is_found =
+    let (alike, same) = only_if_found (eqb_IntTy ty (bits_type format)) _ is_found in
+    let own = eq_of_eqb_IntTy ty (bits_type format) alike in
+    let is_word : IsWordOf bits (Value.int ty (pos bits)) =
+      rw own ((same_bits format bits).0 pattern) in
+    let (kind, repr, is_to) = stands in
+    let is_kind : kind ≡ an_int ty = cc only (repr, (sized_type ty (is_scalar_as _ kind repr)).1) in
+    let typed = is_to ∙ ap type_for is_kind in
+    let size : IsSized to = rw typed (sizes (an_int ty) is_word.2).is_sized in
+    let (_, wide) = bits_width format in
+    let is_float_kind : own_kind ≡ a_float format = cc only is_own in
+    let few : min (float_size format) 8 ≡ float_size format = grind_qf only wide in
+    let short : bits < 256 ^ float_size format = grind_qf only pattern in
+    let kept =
+      (is_in (Value.int ty (pos bits)) (an_int ty) bits (int_is_scalar ty _ is_word.2) tt
+        is_word).is_widened in
+    rw (← same, is_x)
+      (record {
+        word = bits;
+        is_word = is_word;
+        reaches = so (rw (typed, mod-eq_of_lt short) kept) (
+            then (from_float first wide (rw (is_from, is_float_kind, few) at moves))
+              (grows moves, omega only) (widens to extends size (narrower to.size size.0 first)));
+      })
+reinterprets_float _ _ _ _ _ is_so _ _ (Mir.float _) _ (Value.int ty (pos bits)) _
+      (kind, is_kind, same) _ _ _ =
+    absurd (grind_qf only (rw (same, ← (scalar_of_int ty (pos bits) kind is_kind).1) at is_so))
+reinterprets_float _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ never = absurd (cc only never)
+
+pub reinterprets_word : {old new : Builder} (result : ℕ) (from to : Data-Type) (value : ℕ)
+    → is_float from.form ≡ false
+    → Widens old new result to value
+    → Reinterprets old new result from to value
+reinterprets_word result from to value _ extends (Mir.float format) stands (Value.int ty (pos bits))
+      x _ (in_range, is_x, _) _ is_found =
+    let (alike, same) = only_if_found (eqb_IntTy ty (bits_type format)) _ is_found in
+    let own = eq_of_eqb_IntTy ty (bits_type format) alike in
+    let (pattern, whole) = (same_bits format bits).1 (rw own at in_range) in
+    let (kind, repr, is_to) = stands in
+    let is_kind : kind ≡ a_float format = cc only repr in
+    let typed = is_to ∙ ap type_for is_kind in
+    let (_, wide) = bits_width format in
+    let few : min (float_size format) 8 ≡ float_size format = grind_qf only wide in
+    rw (← same, is_x ∙ whole)
+      (record {
+        word = bits;
+        is_word = (pattern, refl);
+        reaches =
+            to_float (narrower (float_size format) (grind_qf only wide) first) wide
+              (rw (typed, few) at (extends.2 (rw typed)).0);
+      })
+reinterprets_word _ _ _ _ is_not _ (Mir.int _) _ (Value.float format _) _ (kind, is_kind, same) _ _
+      _ =
+    let own : kind ≡ a_float format = cc only is_kind in absurd (cc only (rw (same, own) at is_not))
+reinterprets_word _ _ _ _ _ _ _ _ _ _ _ _ _ never = absurd (cc only never)

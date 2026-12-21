@@ -1,0 +1,282 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Everything that a generated proof gives for one function.
+mod Function {𝓁} where
+pub mod Bodies
+pub mod Io
+pub mod Locking
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleChecker.Checking {𝓁} use Exit, at_exit, check, check_body, may_return
+from RattleChecker.Contracts {𝓁} use AllDescribed, CalleeMeaning, FitsStarred, HasWords, scene_of
+from RattleChecker.Goals {𝓁} use CallClauses, Cut, EveryCut, Goals, GoesOn, Models, with_model
+from RattleChecker.Lowering {𝓁} use code
+from RattleChecker.Meaning {𝓁} use
+    BoundsHold, ForEachBelow, HandLaw, Scene, TypeLaws, TypeMeaning, concrete_for, fixing,
+    key_lifetime, known_under, meaning_of, mir_locals, name_of, with_ghost_calls, with_hands,
+    with_lifetimes
+from RattleChecker.Places {𝓁} use forgetting, is_bound, may_end_storage, same_residents, setting
+from RattleChecker.Rules {𝓁} use Rule, and_then, define_rule, rule
+from RattleChecker.Steps {𝓁} use
+    Label, State, Steps, Variable, a_case, binding, passed_in, receiver_state, resident, state
+from RattleChecker.Tables {𝓁} use
+    Kind, Starring, Tables, bool_id, callee, has_places, info, is_an_unpin, is_flag, is_pinned_as,
+    kind, pinned_from, pinned_with
+from RattleChecker.Tests use
+    Table, Test, always, equal, find, for_every, is, isn't, nth, refusal, ◌&◌
+from RattleDescriptions.Callable {𝓁} use Regions
+from RattleDescriptions.Calls use Receiver, as_a_value, in_place
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Values
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, Scalar, field_names
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Meaning {𝓁} use own
+from RattleOwnership.Model use Model, left_of, nil, right_of
+from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use first_value, non_null_type, other_values
+from RattleSep.Statements.Symbolic use Assigned, Typed, local_value
+from RattleTriples.Rule {𝓁} use Claim
+from RattleTyping.Entry {𝓁} use
+    Entry, Subject, first_locals, givens, own_call, own_clauses, own_instance, region_at, typing_of
+from RattleTyping.Loans {𝓁} use Key, clean
+from RattleTyping.Proofs.Citations {𝓁} use measured
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The parameters are the variables from `first` on.
+abbrev pub parameters_rule : Tables → (first : Variable) → List Kind → State → Rule
+parameters_rule _ _ [] s = rule always s
+parameters_rule P x (it ∷ rest) s = and_then (define_rule P x it s) (parameters_rule P (suc x) rest)
+
+abbrev pub with_parameters : (first : Variable) → List Kind → (arguments : Model) → Models → Models
+with_parameters _ [] _ all = all
+with_parameters x (_ ∷ rest) m all =
+    with_parameters (suc x) rest (right_of m) (with_model x (left_of m) all)
+
+-- A starred precondition starts as a ghost variable.
+abbrev pub entry_rule : Tables → Option Starring → State → Rule
+entry_rule _ none s = rule always s
+entry_rule P (some it) s =
+    rule (isn't (is_flag P it.variable) & isn't (is_bound s.variables it.variable))
+      (setting it.variable (binding (kind it.on_entry []) false [ a_case [] clean ]) s)
+
+abbrev pub check_function : Tables → (measured : Label → List Variable) → List Kind → Steps → Test
+check_function P measured parameters steps =
+    let it = and_then (entry_rule P P.starring (state [] [])) (parameters_rule P 0 parameters) in
+    it.test & check_body P measured steps it.after
+
+abbrev pub unpinned_kind : Tables → Kind → Kind
+unpinned_kind P it =
+    kind
+      (elim (info P it.type).pinning [
+        | pinned_from type ↦ type
+        | pinned_with type _ ↦ type
+        | _ ↦ it.type
+      ])
+      it.regions
+
+-- A receiver that may have been pinned stays so, unless it is `Unpin`.
+abbrev pub may_receive : Tables → (may_be_pinned : Bool) → Kind → Test
+may_receive P may_be_pinned it =
+    cond (has_places P true it.type)
+      (equal (unpinned_kind P it).type it.type
+        & is (not may_be_pinned || is_an_unpin (info P it.type).pinning))
+      (is_pinned_as P (unpinned_kind P it) it)
+
+abbrev pub with_receiver_place : Tables → Kind → State
+with_receiver_place P it =
+    receiver_state (unpinned_kind P it).type
+      (setting 0 (binding it true [ a_case [] clean ]) (state [] []))
+
+abbrev pub without_receiver : Exit → Exit
+without_receiver e = (e.0, record (forgetting 0 e.1) { residents = [] })
+
+abbrev pub may_leave_receiver : Tables → (measured : Label → List Variable) (type : ℕ) → Exit → Test
+may_leave_receiver P measured type e =
+    at_exit e
+      (may_end_storage 0 type e.1 & same_residents e.1.residents [ resident 0 type passed_in ])
+    & may_return P measured (without_receiver e)
+
+-- `keep` leaves out the exits that the certificate answers for.
+abbrev pub check_keeping : (keep : List Exit → List Exit)
+    → Tables
+    → (measured : Label → List Variable) → Receiver
+    → List Kind
+    → Steps
+    → Test
+check_keeping keep P measured as_a_value parameters steps =
+    let it = and_then (entry_rule P P.starring (state [] [])) (parameters_rule P 0 parameters) in
+    let body = check P measured steps it.after in
+    it.test & body.test & for_every (may_return P measured) (keep body.exits)
+check_keeping _ _ _ (in_place _) [] _ = is false
+check_keeping keep P measured (in_place may_be_pinned) (own ∷ others) steps =
+    let it =
+      and_then (entry_rule P P.starring (with_receiver_place P own)) (parameters_rule P 1 others) in
+    let body = check P measured steps it.after in
+    (is (has_places P true (unpinned_kind P own).type) & may_receive P may_be_pinned own)
+    & it.test
+    & body.test
+    & for_every (may_leave_receiver P measured (unpinned_kind P own).type) (keep body.exits)
+
+abbrev pub check_method :
+    Tables → (measured : Label → List Variable) → Receiver → List Kind → Steps → Test
+check_method = check_keeping λ all. all
+
+abbrev pub parameter_locals : Assigned → (first : Variable) → List Kind → List (Option Typed)
+parameter_locals _ _ [] = []
+parameter_locals A x (_ ∷ rest) = local_value A x ∷ parameter_locals A (suc x) rest
+
+abbrev pub parameter_values : List TypeMeaning → List Kind → Values → List (Option Typed)
+parameter_values _ [] _ = []
+parameter_values types (it ∷ rest) values =
+    some (concrete_for types it.type, first_value values)
+    ∷ parameter_values types rest (other_values values)
+
+abbrev pub received_values : List TypeMeaning → Receiver → List Kind → Values → List (Option Typed)
+received_values types as_a_value all values = parameter_values types all values
+received_values _ (in_place _) [] _ = []
+received_values types (in_place _) (_ ∷ rest) values =
+    some (non_null_type, first_value values) ∷ parameter_values types rest (other_values values)
+
+abbrev pub TypeMeanings : Type (𝓁 + 1)
+TypeMeanings = List TypeMeaning
+
+-- What is known at a cut: a goal's record, and equations between its fields and the models.
+abbrev pub Tied {κ μ} : (Known : Type κ) → (Known → Type μ) → Type (κ ⊔ μ)
+Tied Known Ties = (it : Known) × Ties it
+
+abbrev pub Entails {κ μ} : (premise : Type κ) (conclusion : Type μ) → Type (κ ⊔ μ)
+Entails A B = A → B
+
+abbrev pub Besides {κ μ} : Type κ → Type μ → Type (κ ⊔ μ)
+Besides A B = A × B
+
+abbrev pub AtAnyLimit {κ} : (size : ℕ) → (ℕ → Type κ) → Type κ
+AtAnyLimit size Claim = (limit : ℕ) → size ≤ limit → Claim limit
+
+pub either_way {κ μ ν} : {A : Type κ} {B : Type μ} {C : Type ν} → A ⊎ B → (A → C) → (B → C) → C
+either_way (inl a) if_first _ = if_first a
+either_way (inr b) _ if_second = if_second b
+
+abbrev pub measured_model : List Model → (index : ℕ) → Model
+measured_model = nth nil
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ {subject : Subject} (e : Entry subject) where
+  -- The tables agree with the function's contract and its MIR. This is `λ _. refl`.
+  abbrev pub FitsTables : Scene → (parameters : List Kind) → Type (𝓁 + 1)
+  FitsTables Z parameters =
+      (atoms : Key → ℕ)
+      → let c = (own_instance e).callable in
+        let F = (typing_of e).frame in
+        ◌≡◌
+          {A = Name
+            × (Name × List (Option Typed))
+            × (ℕ × (Regions → Name) × List Mir.Ty × Concrete)}
+          (name_of Z atoms Z.tables.result, (field_names (map (name_of Z atoms) parameters),
+              parameter_locals (first_locals e) 0 parameters),
+            (length Z.types, (meaning_of Z.types bool_id).name, F.locals, F.result))
+          ((own_clauses e).result, ((own_clauses e).parameters,
+              received_values Z.types c.receiver parameters e.arguments.values),
+            (length Z.tables.types, λ _. Scalar Mir.Ty.bool,
+            mir_locals Z.tables 0 Z.tables.local_count, concrete_for Z.types Z.tables.result.type))
+
+  pub record CertificateKeeping (keep : List Exit → List Exit)
+      (ghost_calls : List (ℕ × CallClauses)) : Type (𝓁 + 2) where
+    pub tables : Tables
+    pub parameters : List Kind
+    -- The lifetime parameters that may have ended, by key. The equation is `refl`.
+    pub dangling : List (ℕ × Lifetime)
+    pub are_dangling : map (λ (it : ℕ × Lifetime). it.0) dangling ≡ tables.dangling
+    pub steps : Steps
+    pub types : List TypeMeaning
+    pub callees : List (CalleeMeaning (givens e))
+    pub hands : List CallClauses
+    pub cuts : Table Cut
+    pub pointer_size : HasWords tables
+    pub type_laws : ForEachBelow (length tables.types) λ i.
+        TypeLaws
+          (with_hands
+            (with_ghost_calls
+              (with_lifetimes dangling (scene_of e tables types callees))
+              ghost_calls)
+            hands)
+          (info tables i)
+          (meaning_of types i)
+    pub described :
+        AllDescribed
+          (givens e)
+          (known_under tables (λ _. 0) (fixing dangling (region_at e)))
+          (typing_of e).frame
+          types
+          (callee tables)
+          callees
+    pub bounds : (atoms : Key → ℕ)
+        → BoundsHold
+            (key_lifetime
+              (with_hands
+                (with_ghost_calls
+                  (with_lifetimes dangling (scene_of e tables types callees))
+                  ghost_calls)
+                hands)
+              atoms)
+            tables.bounds
+    pub fits :
+        FitsTables
+          (with_hands
+            (with_ghost_calls
+              (with_lifetimes dangling (scene_of e tables types callees))
+              ghost_calls)
+            hands)
+          parameters
+    pub starred : FitsStarred e tables types tables.starring
+    pub hand_proofs : ForEachBelow (length hands) (
+        HandLaw (
+          with_hands
+            (with_ghost_calls
+              (with_lifetimes dangling (scene_of e tables types callees))
+              ghost_calls)
+            hands))
+    pub accepted :
+        refusal 0 (
+          check_keeping keep tables
+            (λ label. (find cuts label).measured)
+            (own_instance e).callable.receiver
+            parameters steps)
+        ≡ none
+    pub is_its_code : code tables steps subject.mir.body ≡ subject.mir.body
+    -- The goals before the first labels, and then those after each.
+    pub start : (π : Ends)
+        → (own_clauses e).Requires (own_call e π) e.arguments.models
+        → Goals
+            (with_hands
+              (with_ghost_calls
+                (with_lifetimes dangling (scene_of e tables types callees))
+                ghost_calls)
+              hands).claims
+            cuts steps [] π
+            (with_parameters 0 parameters e.arguments.models λ _. nil)
+    pub answers :
+        EveryCut
+          (GoesOn
+            (with_hands
+              (with_ghost_calls
+                (with_lifetimes dangling (scene_of e tables types callees))
+                ghost_calls)
+              hands).claims
+            cuts)
+          steps
+
+  abbrev pub CertificateWith : (ghost_calls : List (ℕ × CallClauses)) → Type (𝓁 + 2)
+  CertificateWith = CertificateKeeping λ all. all
+
+  abbrev pub Certificate : Type (𝓁 + 2)
+  Certificate = CertificateWith []

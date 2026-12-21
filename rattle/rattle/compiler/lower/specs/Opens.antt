@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What lowering gives for a body that may open a `dyn`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.body.specs.Erasure use is_marker_parameter, parameters_before
+from Rattle.body.specs.Lowering use cursor_local, plain, table_local
+from Rattle.body.specs.Opening use Opening, enclose
+from Rattle.body.specs.Storage use within
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use
+    function-Node as Node, statement-Callee as Callee, statement-Statement as Statement
+from Rattle.limits.specs.TheConstants use MAX_BUILT_IN_PARTS
+from Rattle.lower.specs.BuiltIn use bundle_id
+from Rattle.lower.specs.Known use Known, bind, find_item, trait_in
+from Rattle.lower.specs.Lang use lang_of
+from Rattle.lower.specs.Lowers use RefusesFunction, defined, lowering, lowering_with, typed
+from Rattle.lower.specs.Order use function_uses, reached_from
+from Rattle.lower.specs.Refusals use IsAcceptable
+from Rattle.lower.specs.Terms use children, head
+from Rattle.lower.types use context-Error as Error, context-Lowered as Lowered
+from Rattle.mir.specs.Meaning use option_of
+from Rattle.types.specs.Items use find
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.specs.Types.Items use Items
+from Rattle.types.types use head-Head as Head, lang-LangItem as LangItem, table-Ty as Ty
+use RattleLanguage.Options as options
+from RattleLanguage.Options use any, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use filter_map
+from RattleLemmas.Quantifiers use Any
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false
+from std.List use List, [], foldl, map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+use std.Option as spec
+from std.Option use Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- How many generic parameters the item has, if its body has more.
+abbrev pub own_parameters : Items → (local : List Header) (id : ℕ) → Function → Option ℕ
+own_parameters items local id f = bind (find_item (find items) local id) λ item.
+    let count = length item.generics.parameters in
+    cond (ltb count (length f.generics.parameters)) (Some count) None
+
+abbrev pub opens : Known → (function : ℕ) → Bool
+opens known id =
+    any (λ item. elim (known.lang item) [ Some it ↦ eqb it id | None ↦ false ])
+      [ LangItem.OpenRef, LangItem.OpenMut, LangItem.OpenBox ]
+
+abbrev pub as_pair : List Ty → Option (Ty × Ty)
+as_pair [ first, second ] = Some (first, second)
+as_pair _ = None
+
+-- A trait, and the term of a witness for it.
+abbrev pub Witness : Type 0
+Witness = ℕ × Mir.TermIndex
+
+mod _ (drop : ℕ) where
+  -- The order of a bundle's parts.
+  abbrev pub drop_first : {A : Type 0} (trait_of : A → ℕ) → List A → List A
+  drop_first trait_of =
+      foldl (λ done it. cond (eqb (trait_of it) drop) (it ∷ done) (done ++ [ it ])) []
+
+  abbrev pub bundle : (hidden : Mir.TermIndex) → List Witness → Opening
+  bundle hidden witnesses = record {
+    trait = bundle_id (length witnesses + 1);
+    ty = hidden;
+    whole = none;
+    parts = map (λ it. it.1) (drop_first (λ it. it.0) witnesses);
+  }
+
+  -- A `dyn` of one trait other than `Drop` points to that trait's table.
+  abbrev pub opening_with : (hidden : Mir.TermIndex) → List Witness → Opening
+  opening_with hidden [ (trait, witness) ] =
+      cond (eqb trait drop) (bundle hidden [ (trait, witness) ])
+        (record { trait = trait; ty = hidden; whole = some witness; parts = [] })
+  opening_with hidden witnesses = bundle hidden witnesses
+
+mod _ (known : Known) (f : Function) where
+  -- How many of MIR's parameters the first `count` of the body's are.
+  abbrev pub terms_before : (count : ℕ) → ℕ
+  terms_before = parameters_before (lang_of known f.table) (typed known f).table
+
+  -- A marker has none.
+  abbrev pub parameter_term : (index : ℕ) → Option Mir.TermIndex
+  parameter_term index =
+      bind (get_elem? (typed known f).table.parameters index)
+        λ it. cond (is_marker_parameter it) None (Some (terms_before index))
+
+  -- The bounds' witnesses are the parameters from `first` on.
+  abbrev pub witnesses_from : (first : ℕ) (bounds : List Ty) → List Witness
+  witnesses_from _ [] = []
+  witnesses_from first (bound ∷ rest) =
+      let later = witnesses_from (first + 1) rest in
+      elim (bind (trait_in f.table bound)
+        λ trait. bind (parameter_term first) λ it. Some (trait, it)) [
+          | Some witness ↦ witness ∷ later
+          | None ↦ later
+        ]
+
+  -- The generic arguments of a call that opens a `dyn`: the hidden type, and the `dyn`.
+  abbrev pub opened_at : Node → Option (Ty × Ty)
+  opened_at node = elim node.statement [
+    | Statement.Call _ callee _ ↦ elim (get_elem? f.tables.callees callee.field-0) [
+      | Some (Callee.Function id arguments) ↦
+          cond (opens known id) (as_pair (within f.tables.types arguments.terms)) None
+      | _ ↦ None
+    ]
+    | _ ↦ None
+  ]
+
+  abbrev pub opened : List (Ty × Ty)
+  opened = filter_map opened_at (take f.body.field-0.end f.tables.nodes)
+
+  -- The hidden type is a parameter, and its witnesses follow it.
+  abbrev pub hidden_by : Ty × Ty → Option (Mir.TermIndex × List Witness)
+  hidden_by (hidden, object) = elim (head f.table hidden) [
+    | Head.Parameter index ↦
+        bind (parameter_term index)
+          λ ty. Some (ty, witnesses_from (index + 1) (children f.table object))
+    | _ ↦ None
+  ]
+
+  abbrev pub opening_for : Ty × Ty → spec.Option Opening
+  opening_for call =
+      options.bind (option_of (hidden_by call))
+        λ (hidden, witnesses). some (opening_with (lang_of known f.table).drop hidden witnesses)
+
+  -- The first `own` generic parameters are the function's.
+  unfoldable pub enclosing : (own : ℕ) (generic : Mir.Function) → spec.Option Mir.Function
+  enclosing own generic =
+      let lang = lang_of known f.table in
+      let body = typed known f in
+      options.bind (traverse opening_for opened) λ openings.
+        enclose (opens known) openings (cursor_local lang body plain) (table_local lang body plain)
+          generic (terms_before own)
+
+  abbrev pub HasManyParts : Ty × Ty → Type 0
+  HasManyParts call = elim (hidden_by call) [
+    | Some (_, witnesses) ↦ MAX_BUILT_IN_PARTS < length witnesses + 1
+    | None ↦ ⊥
+  ]
+
+  -- Why a `dyn` that the body opens may have no table.
+  abbrev pub LacksTable : Error → Type 0
+  LacksTable (Error.MissingLangItem LangItem.Drop) =
+      (known.lang LangItem.Drop ≡ None) × (opened ≢ [])
+  LacksTable Error.TooManyParts = Any HasManyParts opened
+  LacksTable _ = ⊥
+
+  abbrev pub IsMisplaced : (own : ℕ) → Error → Type 0
+  IsMisplaced own error =
+      (error ≡ Error.MisplacedOpening)
+      × (generic : Mir.Function) × (lowering known f ≡ some generic)
+      × (enclosing own generic ≡ none)
+
+  abbrev pub RefusesToOpen : (own : ℕ) → Error → Type 0
+  RefusesToOpen own error =
+      RefusesFunction known f error ⊎ (LacksTable error ⊎ IsMisplaced own error)
+
+-- As `LowersFunction` has it for `generic`, but what is defined encloses its openings.
+pub record LowersWithOpenings (known : Known) (id : ℕ) (f : Function) (own : ℕ) (old new : Lowered)
+    : Type 0 where
+  pub generic : Mir.Function
+  pub is_lowering : lowering known f ≡ some generic
+  pub names_its_terms : (spare : Types.Term) → lowering_with known f [ spare ] ≡ some generic
+  pub function : Mir.Function
+  pub is_enclosed : enclosing known f own generic ≡ some function
+  pub defines : defined new ≡ defined old ++ [ (id, function) ]
+  pub declares : new.declarations ≡ old.declarations
+  pub is_acceptable : IsAcceptable known f (reached_from known f.generics f.table (function_uses f))
+  pub has_tables : (error : Error) → LacksTable known f error → ⊥

@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call whose result goes straight to this function's caller, or to a temporary.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Placement
+from Rattle.assembler.specs.Lemmas.Running use call_ends_low, run_call, symbol_is_low
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use by_address, none_taken, padded, type_size
+from Rattle.x64_refinement.specs.Instructions use Lea, Mem, Mov, R11, Rbp
+from Rattle.x64_refinement.specs.Internal.Call use
+    AreClosed, CallInto, callers_signature, stack_room
+from Rattle.x64_refinement.specs.Internal.Frame use
+    below, local_ty, no_repr, result_home, returning_of, source_repr, type_repr
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, along, assuming, frame_base, the_context, the_declarations,
+    unless_fault
+from Rattle.x64_refinement.specs.Lemmas.Calls.Entering use
+    as_many_passings, can_push, is_callers_signature, run_passing, with_rax
+from Rattle.x64_refinement.specs.Lemmas.Calls.Entry use
+    AimsAtCalls, Invoking, call_overflows, enters_callee
+from Rattle.x64_refinement.specs.Lemmas.Calls.Outgoing use Making, frame_order
+from Rattle.x64_refinement.specs.Lemmas.Calls.Passing use ReadsAll, reads_all, run_pass_each
+from Rattle.x64_refinement.specs.Lemmas.Calls.Receiving use update-without
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept, own_type, without
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use by_option
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use Flow, finish_with, run_statement
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Invocation
+from RattleFunction.Processor use Routine
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    FunctionRef, Local, Operand, Statement, constant, copy, function, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use bind_assoc, pure-bind, trigger-bind
+from RattleTrees.Tree use node, ◌>>=◌
+from native.List use get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {this : Activation linked} (old new : Making this) (target : Local)
+    (is_without : new.locals ≡ without old.locals target)
+    (has_none : source_repr this.plan target ≡ no_repr) where
+  reads_without : (sources : List Operand) (values : List Value)
+      → AreClosed this.plan target sources
+      → ReadsAll old sources values
+      → ReadsAll new sources values
+  reads_without [] [] _ _ = tt
+  reads_without (constant _ _ ∷ others) (_ ∷ rest) are_closed are_read =
+      (are_read.0, reads_without others rest are_closed.1 are_read.1)
+  reads_without (copy local ∷ others) (value ∷ rest) are_closed are_read =
+      let differs : ¬ (local ≡ target) =
+        λ same. rw (ap (source_repr this.plan) same ∙ has_none) at are_closed.0 in
+      let is_read : new.locals local ≡ some value =
+        rw is_without (grind_qf only (differs, are_read.0)) in
+      (is_read, reads_without others rest are_closed.1 are_read.1)
+  reads_without _ _ _ never = absurd never
+
+-- How the code points at the place for the result.
+abbrev pub PointsElsewhere : (at : Placement) {this : Activation at.image}
+    → Scope this
+    → Local
+    → (aside : Option (Local × ℕ)) (size from to : ℕ) → Type 0
+PointsElsewhere at {this} scope target none size from to =
+    Is (Mov R11 (Mem result_home)) at from to
+    × (scope.outcome ≡ some target)
+    × (size ≡ type_size (the_declarations this) this.site.result_type)
+PointsElsewhere at {this} scope target (some found) size from to =
+    (deep : ℕ) × Is (Lea R11 (below Rbp deep)) at from to
+    × (deep ≤ this.plan.greatest_depth)
+    × (found ≡ (target, frame_base this - deep))
+    × (padded size + scope.depth ≤ deep)
+
+pub before_onward_call :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {scope : Scope this} {from : ℕ}
+    (to : ℕ) (target : Local) (callee : FunctionRef) (arguments : List Operand) (locals : Locals)
+    (h : Heap) (s : Core) (rest : Flow → Computation) (Point : Fragment)
+    (aside : Option (Local × ℕ)) (depth : ℕ)
+    → scope.depth ≤ depth
+    → CallInto this.plan depth target Point callee arguments at from to
+    → (source_repr this.plan target ≡ no_repr)
+      × (returning_of (type_repr this.plan target) ≡ by_address)
+    → ((result : Concrete)
+        → concrete (the_context this) (local_ty this.plan target) ≡ some result
+        → (first last : ℕ) → Point at first last
+        → PointsElsewhere at scope target aside
+            (type_size (the_declarations this) result)
+            first last)
+    → Ready scope scope.bottom (without locals target) h.shared (kept s)
+    → AimsAtCalls at aim scope aside to rest
+    → At aim
+        (run_statement
+            (the_context this)
+            (local_types this.plan.f)
+            (Statement.call target callee arguments)
+            locals
+          >>= rest)
+        h from s
+before_onward_call at {this} {aim} {scope} {from} to target (function id []) sources locals h s rest
+      _ aside depth is_deep code (has_none, is_address) points ready arrived =
+    let context = the_context this in
+    let types = local_types this.plan.f in
+    let callee : Callee = record { id = id; generic_args = [] } in
+    let steps = code.code in
+    let cleared = without locals target in
+    let m : Making this = record {
+      scope = scope;
+      rsp = scope.bottom - stack_room (length sources);
+      locals = cleared;
+      heap = h;
+    } in
+    let same_ending : (value : Value)
+        → (finish_with context types locals target value >>= rest)
+          ≡ (finish_with context types cleared target value >>= rest) =
+      λ value. rw (update-without locals target value) in
+    along (bind_assoc _ _ rest ∙ pure-bind callee _ ∙ bind_assoc _ _ rest) (
+      unless_fault (traverse (Expressions.read context locals) sources) λ values are_read.
+        along (bind_assoc _ _ rest) (
+          unless_fault (bind (get_elem? types target) (concrete context)) λ result has_type.
+            let (ty, is_local, is_result) = bind_found (get_elem? types target) _ has_type in
+            let has_result : concrete context (local_ty this.plan target) ≡ some result =
+              rw (own_type this.plan target ty is_local) is_result in
+            let old = record m { locals = locals } in
+            let all_read =
+              reads_without old m target refl has_none sources values code.fact
+                (reads_all old sources values are_read) in
+            let size = type_size (the_declarations this) result in
+            let way = points result has_result _ _ steps.rest.rest.first in
+            let it : Invoking m = record {
+              callee = callee;
+              way = 0;
+              values = values;
+              target = target;
+              aside = aside;
+              is_aside = λ _ is_found.
+                  let (_, _, is_near, same, has_room) = rw is_found at way in
+                  rw same (omega only (is_near, has_room, scope.places.is_ordered));
+              result = result;
+              signature = callers_signature this.plan target sources;
+              has_result = has_result;
+              has_signature =
+                  is_callers_signature m ready.frame target result has_result sources values
+                    all_read code.fact;
+            } in
+            along
+              (bind_assoc _ _ rest
+                ∙ trigger-bind _ _
+                ∙ ap (λ k. node (op (inr (Invocation.call callee values result)) k))
+                    (fun_ext same_ending))
+              (run_passing at m it sources depth steps.rest.rest.middle s
+                (record {
+                  ready = ready;
+                  is_rsp = refl;
+                  is_deep = is_deep;
+                  are_read = all_read;
+                  has_descriptor = λ never. absurd (omega only never);
+                })
+                (call_overflows aim h callee values result _)
+                (λ t can_call is_below _. assuming λ well_formed _. record {
+                  from =
+                      run_call steps.rest.rest.rest.first
+                        (symbol_is_low at.image (Symbol.Function id))
+                        (omega only (frame_order can_call.ready))
+                        (can_push m t can_call.ready well_formed)
+                        λ junk.
+                          enters_callee at aim m it _ _ steps.rest.rest.rest.middle to rest
+                            (with_rax m it t junk can_call)
+                            (this.host.is_linked.entry (Routine.function callee result 0))
+                            (call_ends_low steps.rest.rest.rest.first)
+                            (record {
+                              count = length sources;
+                              middle = steps.rest.rest.rest.middle;
+                              takes =
+                                  by_option aside
+                                    (λ is_own.
+                                      inr (inl (is_own, (rw is_own at way).1, is_address, refl)))
+                                    λ _ is_found. inr (
+                                      inr (_, is_found ∙ ap some (rw is_found at way).3, is_address,
+                                        refl));
+                              frees = steps.rest.rest.rest.rest;
+                              has_room = is_below;
+                            })
+                            arrived;
+                })
+                steps.middle steps.rest.middle steps.first
+                (as_many_passings this.plan at it.signature.parameters sources depth none_taken _ _
+                  steps.rest.first)
+                (λ t now has_room.
+                  run_pass_each at m steps.rest.middle it.signature.parameters sources values depth
+                    none_taken t steps.rest.first now is_deep all_read has_room)
+                (by_option aside
+                  (λ is_own.
+                    let (points_there, is_out, same_size) = rw is_own at way in
+                    inr (inr (inr (points_there, is_own, is_out, same_size))))
+                  λ _ is_found.
+                    let (deep, points_there, is_near, same, _) = rw is_found at way in
+                    inr (inr (inl (deep, points_there, is_near, is_found ∙ ap some same)))))))
+before_onward_call _ _ _ _ _ _ _ _ _ _ _ _ _ never _ _ _ _ = absurd never

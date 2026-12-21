@@ -1,0 +1,204 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Looking through the pointer in an option or a result.
+
+use crate::cell::{Ref, RefMut};
+use crate::mem::ManuallyDrop;
+use crate::object::{MutDyn, RefDyn};
+
+/// `&**it` or `&mut **it`. Unlike `Deref`, this can give a slice or text.
+#[default_in_dyn]
+pub trait ToTarget {
+    type Target;
+
+    ghost to_target_gives: { Self → Self-Target → Type 0 } = { λ _ _. ⊤ };
+
+    fn to_target(it: Self) -> Self::Target
+        ensures { to_target_gives it result };
+}
+
+macro_rules! through_shared {
+    ($([$($parameter:ident)?] $outer:ty => $target:ty;)*) => {$(
+        impl<'a, 'b: 'a, $($parameter)?> ToTarget for $outer {
+            type Target = $target;
+
+            ghost to_target_gives = { λ it target. target.now ≡ it.now.now };
+
+            #[inline]
+            fn to_target(it: $outer) -> $target {
+                *it
+            }
+        }
+    )*};
+}
+
+through_shared! {
+    [T] &'a &'b T => &'a T;
+    [T] &'a &'b [T] => &'a [T];
+    [] &'a &'b str => &'a str;
+}
+
+macro_rules! reading_unique {
+    ($([$($parameter:ident)?] $outer:ty => $target:ty;)*) => {$(
+        impl<'a, 'b: 'a, $($parameter)?> ToTarget for $outer {
+            type Target = $target;
+
+            ghost to_target_gives = { λ it target. target.now ≡ it.now.old };
+
+            #[inline]
+            fn to_target(it: $outer) -> $target {
+                *it
+            }
+        }
+    )*};
+}
+
+reading_unique! {
+    [T] &'a &'b mut T => &'a T;
+    [T] &'a &'b mut [T] => &'a [T];
+}
+
+macro_rules! through_unique {
+    ($([$($parameter:ident)?] $outer:ty => $target:ty;)*) => {$(
+        impl<'a, 'b: 'a, $($parameter)?> ToTarget for $outer {
+            type Target = $target;
+
+            ghost to_target_gives = { λ it target. (target.old ≡ it.old.old) × (it.new.old ≡ target.new) × (it.new.new ≡ it.old.new) };
+
+            #[inline]
+            fn to_target(it: $outer) -> $target {
+                *it
+            }
+        }
+    )*};
+}
+
+through_unique! {
+    [T] &'a mut &'b mut T => &'a mut T;
+    [T] &'a mut &'b mut [T] => &'a mut [T];
+}
+
+/// Impls that say nothing of their target. One for every `Deref` would overlap those for slices and text.
+#[macro_export]
+macro_rules! to_targets {
+    (|$it:ident| $lent:expr; $([$($generics:tt)*] $outer:ty => $target:ty;)*) => {$(
+        impl<$($generics)*> $crate::option::ToTarget for $outer {
+            type Target = $target;
+
+            #[inline]
+            fn to_target($it: $outer) -> $target {
+                $lent
+            }
+        }
+    )*};
+}
+
+to_targets! {
+    |it| &**it;
+    ['a, 'b: 'a, D] &'a RefDyn<'b, D> => RefDyn<'a, D>;
+    ['a, 'b: 'a, D] &'a MutDyn<'b, D> => RefDyn<'a, D>;
+    ['a, 'b: 'a, T] &'a Ref<'b, T> => &'a T;
+    ['a, 'b: 'a, T] &'a RefMut<'b, T> => &'a T;
+    ['a, T] &'a ManuallyDrop<T> => &'a T;
+}
+
+to_targets! {
+    |it| &mut **it;
+    ['a, 'b: 'a, D] &'a mut MutDyn<'b, D> => MutDyn<'a, D>;
+    ['a, 'b: 'a, T] &'a mut RefMut<'b, T> => &'a mut T;
+    ['a, T] &'a mut ManuallyDrop<T> => &'a mut T;
+}
+
+impl<T> Option<T> {
+    pub fn as_deref<'a, U>(&'a self) -> Option<U>
+    where
+        &'a T: ToTarget<Target = U>,
+        ensures {
+            elim self.now [
+                | Some value ↦ (target : U)
+                    × (result ≡ Some target)
+                    × type-ToTarget.to_target_gives (record { now = value }) target
+                | None ↦ result ≡ None
+            ]
+        }
+    {
+        Some(ToTarget::to_target(self.as_ref()?))
+    }
+
+    pub fn as_deref_mut<'a, U>(&'a mut self) -> Option<U>
+    where
+        &'a mut T: ToTarget<Target = U>,
+        ensures {
+            elim self.old [
+                | Some value ↦ (target : U) × (last : T)
+                    × (result ≡ Some target)
+                    × (self.new ≡ Some last)
+                    × type-ToTarget.to_target_gives (record { old = value; new = last }) target
+                | None ↦ (result ≡ None) × (self.new ≡ None)
+            ]
+        }
+    {
+        Some(ToTarget::to_target(self.as_mut()?))
+    }
+}
+
+impl<T> Option<&mut T> {
+    pub fn copied(self) -> Option<T>
+    where
+        T: Copy,
+        ensures {
+            elim self [
+                | Some value ↦ (result ≡ Some value.old) × (value.new ≡ value.old)
+                | None ↦ result ≡ None
+            ]
+        }
+    {
+        Some(*self?)
+    }
+
+    pub fn cloned(self) -> Option<T>
+    where
+        T: Clone,
+        ensures {
+            elim self [
+                | Some value ↦
+                    (clone : T) × (result ≡ Some clone) × T-Clone.is_clone value.old clone × (value.new ≡ value.old)
+                | None ↦ result ≡ None
+            ]
+        }
+    {
+        Some(T::clone(self?))
+    }
+}
+
+impl<T, E> Result<T, E> {
+    pub fn as_deref<'a, U>(&'a self) -> Result<U, &'a E>
+    where
+        &'a T: ToTarget<Target = U>,
+        ensures {
+            elim self.now [
+                | Ok value ↦ (target : U)
+                    × (result ≡ Ok target)
+                    × type-ToTarget.to_target_gives (record { now = value }) target
+                | Err error ↦ result ≡ Err (record { now = error })
+            ]
+        }
+    {
+        Ok(ToTarget::to_target(self.as_ref()?))
+    }
+
+    pub fn as_deref_mut<'a, U>(&'a mut self) -> Result<U, &'a mut E>
+    where
+        &'a mut T: ToTarget<Target = U>,
+        ensures {
+            elim result [
+                | Ok target ↦ (old : T) × (new : T) × (self.old ≡ Ok old) × (self.new ≡ Ok new)
+                    × type-ToTarget.to_target_gives (record { old = old; new = new }) target
+                | Err error ↦ (self.old ≡ Err error.old) × (self.new ≡ Err error.new)
+            ]
+        }
+    {
+        Ok(ToTarget::to_target(self.as_mut()?))
+    }
+}

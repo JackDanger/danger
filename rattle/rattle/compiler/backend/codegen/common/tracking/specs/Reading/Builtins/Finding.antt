@@ -1,0 +1,248 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that finds a word: in the cache of tables, by a routine, or as a symbol's address.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_tracking.specs.Activation use Agrees, Ends, IsLaidOut
+from Rattle.o3_tracking.specs.Builtins.Waiting use IsSentToTable, ResumesWith
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Reading.Builtins.Operating use IsExactlyIn
+from Rattle.o3_tracking.specs.Reading.Calling use AreWholeOrNone, Sending, SendsEach, callee_at
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, Reader, Taken
+from Rattle.o3_tracking.specs.Reading.Within use Finds
+from Rattle.object.types use symbol-Symbol as Named
+from Rattle.wide_run.specs.Run use Bytes, Junk, call
+from Rattle.x64_refinement.specs.Instructions use Rax, Rcx, Rdi, Rdx, Rsi
+from Rattle.x64_refinement.specs.Internal.Generic use TableRoutine
+from Rattle.x64_refinement.specs.Internal.TableRuntime use WaitsToBuild, WillStop
+from RattleDenotation.Denotation use run_action
+from RattleDenotation.Expressions use evaluate
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Frames use call_frame
+from RattleFunction.Operations use resumed
+from RattleFunction.Proofs.Frame use Slots
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use Rvalue
+from RattleLanguage.Value use Value, has_nan
+from RattleLemmas.Words use displace
+from RattleMachine.Thread use Computation
+from RattleTables.Executable use Executable
+from RattleTables.Reads use AreTables, IsAwaited
+from RattleTables.Table use or_zero
+from RattleTables.View use Extends, View
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Tree use Tree, ◌>>=◌
+from native.List use get_elem?, length, take
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub executable : Reader → Executable
+executable it = it.call.scene.host.linking.executable
+
+-- What tables say of a word.
+abbrev pub Claim : Type 1
+Claim = (word : ℕ) → View → Type 0
+
+abbrev pub Stays : Claim → Type 0
+Stays Holds = (word : ℕ) (old new : View) → Extends old new → Holds word old → Holds word new
+
+abbrev pub HasWord : (it : Reader) → it.Word → (word : ℕ) → Claim → MirState → Facts it
+HasWord it source word Holds now regs _ =
+    (it.operand regs source ≡ word) × word < 2 ^ 64 × Holds word now.tables.view
+
+pub record FindsWord (it : Reader) (taken : Taken) (from to : it.Code) (known : Known)
+    (now : MirState) (tree : Computation) (Given : Facts it) (result : it.Word) (Holds : Claim)
+    : Type 1 where
+  pub finds :
+      Finds it taken from to known now tree Given
+        (λ (_ : ℕ). tree)
+        (λ _ _. Unit)
+        λ word. HasWord it result word Holds
+
+-- The same, where the claim is known before Mid's state is.
+pub record FindsSure (it : Reader) (taken : Taken) (from to : it.Code) (known : Known)
+    (now : MirState) (tree : Computation) (Given : Facts it) (result : it.Word) (Holds : Claim)
+    : Type 1 where
+  pub finds :
+      Finds it taken from to known now tree Given
+        (λ (_ : ℕ). tree)
+        (λ word later. Holds word later.tables.view)
+        λ word _ regs _. (it.operand regs result ≡ word) × word < 2 ^ 64
+
+-- ## The cache
+
+-- The code loads the word at this distance from a table.
+pub record LoadsFilled (it : Reader) (taken : Taken) (from to : it.Code) (pointer : it.Word)
+    (offset : ℤ) (result : it.Word) : Type 1 where
+  pub loads : (known : Known) (now : MirState) (tree : Computation) (table n : ℕ)
+      → FindsWord it taken from to known now tree
+          (λ regs _.
+            ((it.operand regs pointer ≡ table) × table < 2 ^ 64)
+            × (now.tables.view.word (displace table offset) ≡ some n))
+          result
+          λ word _. word ≡ n
+
+-- The same, but only the word's low byte.
+pub record LoadsLow (it : Reader) (taken : Taken) (from to : it.Code) (pointer : it.Word)
+    (offset : ℤ) (result : it.Word) : Type 1 where
+  pub loads : (known : Known) (now : MirState) (tree : Computation) (table n : ℕ)
+      → FindsWord it taken from to known now tree
+          (λ regs _.
+            ((it.operand regs pointer ≡ table) × table < 2 ^ 64)
+            × (now.tables.view.word (displace table offset) ≡ some n))
+          result
+          λ word _. word ≡ n % 256
+
+-- Whatever the word holds by then has this property.
+pub record MayHold (it : Reader) (view : View) (at : ℕ) (Holds : Claim) : Type 0 where
+  pub is_low : at < 2 ^ 47
+  pub is_awaited : IsAwaited (executable it) view at
+  pub holds : (later : View)
+      → AreTables (executable it) later
+      → Extends view later
+      → Holds (or_zero (later.word at)) later
+
+pub record ReadsCache (it : Reader) (taken : Taken) (from to : it.Code) (pointer : it.Word)
+    (offset : ℤ) (result : it.Word) : Type 1 where
+  pub reads : (known : Known) (now : MirState) (tree : Computation) (table : ℕ) (Holds : Claim)
+      → FindsSure it taken from to known now tree
+          (λ regs _.
+            ((it.operand regs pointer ≡ table) × table < 2 ^ 64)
+            × MayHold it now.tables.view (displace table offset) Holds)
+          result Holds
+
+-- ## Routines
+
+mod _ (it : Reader) (tree : Computation) where
+  -- MIR aborts or faults, once it has passed its reserves.
+  abbrev pub Stops : Type 0
+  Stops = WillStop (resumed tree it.call.site.callers)
+
+  abbrev pub Allows : (builds : Bool) → Type 0
+  Allows builds =
+      WaitsToBuild builds (resumed tree it.call.site.callers) (resumed tree it.call.site.callers)
+
+-- The routine's registers have these numbers.
+abbrev pub IsSentFor : Reader → (number : ℕ) → TableRoutine → (words numbers : List ℕ) → Type 0
+IsSentFor it number routine words numbers =
+    IsSentToTable (callee_at it number) routine words (take (length numbers) [ Rdi, Rsi, Rdx, Rcx ])
+      numbers
+
+-- Called with these words, the routine stops where MIR does, or gives such a word.
+pub record Serves (it : Reader) (now : MirState) (tree : Computation) (routine : TableRoutine)
+    (words : List ℕ) (bytes : Bytes) (Ensures : Claim) : Type 1 where
+  pub are_few : length words ≤ 4
+  pub serves :
+      (points : Points it.call.mid) (slots : Slots) (number index : ℕ) (sent : List ℕ)
+      (next : List ℕ → Junk → it.call.mid.S)
+      → IsSentFor it number routine sent words
+      → IsLaidOut it.call slots now
+      → Agrees it.call now bytes
+      → get_elem? now.frames index ≡ some call_frame
+      → now.thread ≡ resumed tree it.call.site.callers
+      → AreTables (executable it) now.tables.view
+      → ResumesWith it.call points false now bytes slots number sent next
+          [ Rax ]
+          (λ tables results. (n : ℕ) × (results ≡ [ n ]) × Ensures n tables.view)
+      → Ends it.call points false now bytes (call number sent next)
+
+abbrev pub SendsTo : (it : Reader) (number : ℕ) → TableRoutine → List (Option it.Word) → Sending it
+SendsTo it number routine operands regs words =
+    (numbers : List ℕ) × SendsEach it operands regs numbers
+    × (length numbers ≤ 4 → IsSentFor it number routine words numbers)
+
+pub record CallsRoutine (it : Reader) (taken : Taken) (from to : it.Code) (routine : TableRoutine)
+    (words : List (Option it.Word)) (result : it.Word) : Type 1 where
+  pub calls :
+      (known : Known) (now : MirState) (tree : Computation) (Needs : List ℕ → Bytes → Type 0)
+      (Ensures : Claim)
+      → ((numbers : List ℕ) (bytes : Bytes)
+          → Needs numbers bytes
+          → Serves it now tree routine numbers bytes Ensures)
+      → FindsSure it taken from to known now tree
+          (λ regs bytes.
+            AreWholeOrNone it words regs
+            × ((numbers : List ℕ) → SendsEach it words regs numbers → Needs numbers bytes))
+          result Ensures
+
+-- The code goes on at `middle` if the flag is zero, and otherwise has the flag as its result.
+pub record SkipsIfFilled (it : Reader) (taken : Taken) (from middle to : it.Code)
+    (flag result : it.Word) : Type 1 where
+  pub skips : (known : Known) (now : MirState) (tree : Computation) (seen : ℕ)
+      → ¬ (seen ≡ 0)
+      → Finds it taken from to known now tree
+          (λ regs _. (it.operand regs flag ≡ seen) × seen < 2 ^ 64)
+          (λ (_ : Unit {0}). tree)
+          (λ _ later. later.tables ≡ now.tables)
+          λ _ _ regs _. it.operand regs result ≡ seen
+  pub falls : (known : Known) (now : MirState) (tree : Computation)
+      → Finds it taken from middle known now tree
+          (λ regs _. it.operand regs flag ≡ 0)
+          (λ (_ : Unit {0}). tree)
+          (λ _ _. Unit)
+          λ _ _ _ _. Unit
+
+-- The code aborts if the word is this number.
+pub record StopsIf (it : Reader) (taken : Taken) (from to : it.Code) (word : it.Word) (n : ℕ)
+    : Type 1 where
+  pub passes : (known : Known) (now : MirState) (tree : Computation) (seen : ℕ)
+      → (seen ≡ n → Stops it tree)
+      → Finds it taken from to known now tree
+          (λ regs _. (it.operand regs word ≡ seen) × seen < 2 ^ 64)
+          (λ (_ : Unit {0}). tree)
+          (λ _ _. ¬ (seen ≡ n))
+          λ _ _ _ _. Unit
+
+-- The result is two to the power of the word's low six bits.
+pub record RaisesTwo (it : Reader) (taken : Taken) (from to : it.Code) (word result : it.Word)
+    : Type 1 where
+  pub finds : (known : Known) (now : MirState) (tree : Computation) (n : ℕ)
+      → FindsWord it taken from to known now tree
+          (λ regs _. (it.operand regs word ≡ n) × n < 2 ^ 64)
+          result
+          λ power _. power ≡ 2 ^ (n % 64)
+
+-- The result is the word and a number more.
+pub record AddsTo (it : Reader) (taken : Taken) (from to : it.Code) (word : it.Word) (more : ℕ)
+    (result : it.Word) : Type 1 where
+  pub finds : (known : Known) (now : MirState) (tree : Computation) (n : ℕ)
+      → n + more < 2 ^ 64
+      → FindsWord it taken from to known now tree
+          (λ regs _. it.operand regs word ≡ n)
+          result
+          λ sum _. sum ≡ n + more
+
+pub record TakesAddress (it : Reader) (taken : Taken) (from to : it.Code) (symbol : Named)
+    (result : it.Word) : Type 1 where
+  pub finds : (known : Known) (now : MirState) (tree : Computation)
+      → FindsWord it taken from to known now tree
+          (λ _ _. Unit)
+          result
+          λ n _. n ≡ it.call.scene.linked.address symbol
+
+-- ## Values
+
+-- `Operates`, where the word has nothing above the value's bytes.
+pub record OperatesExactly (it : Reader) (taken : Taken) (from to : it.Code) (known : Known)
+    (now : MirState) (action : Tree (Op ⊕ Call) Value) (result : it.Word) : Type 1 where
+  pub finds : (next : Value → Computation)
+      → Finds it taken from to known now
+          (action >>= next)
+          (λ _ _. Unit)
+          next
+          (λ value _. has_nan value ≡ false)
+          λ value later regs _. IsExactlyIn it later (it.operand regs result) value
+
+abbrev pub Evaluates : (it : Reader)
+    → Taken
+    → (from to : it.Code) → Rvalue
+    → (result : it.Word) → Known
+    → MirState
+    → Type 1
+Evaluates it taken from to rvalue result locals now =
+    OperatesExactly it taken from to locals now
+      (run_action (evaluate it.context locals.locals rvalue)) result

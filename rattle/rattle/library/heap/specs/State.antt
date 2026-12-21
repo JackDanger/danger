@@ -1,0 +1,305 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one heap owns, and what all heaps share.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.heap.specs.Basics use
+    IsIn, below, cells_from, each, has_pointer, has_size, if_null, token
+from Rattle.heap.specs.Counter use counter
+from Rattle.heap.specs.Layout use HasLink, Page, header_of, page_at
+from Rattle.heap.specs.Lent use lent, run
+from Rattle.heap.specs.Log use log
+from Rattle.heap.specs.Mapping use spare
+from Rattle.heap.specs.Pages use
+    Guest, Logged, delayed_block, full_for, housed, in_bin, known, logged_model, mapped, pass,
+    some_blocks
+from Rattle.heap.specs.Queue use queue
+from Rattle.heap.specs.Recent use recent
+from Rattle.heap.specs.Segments use Entry, loose, page_in, segment, unstacked, used_pages
+from Rattle.heap.specs.Sizes use FitsSegment, bin_size, full
+from Rattle.heap.specs.Stack use lent_stack, stack
+from Rattle.heap.specs.Vacant use shared_spares, spare_segment
+use Rattle.heap.types as types
+from Rattle.os.specs.Local use inside_cell
+from RattleAssertions.Shares use whole
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, no_args
+from RattleLanguage.Value use Pointer, Value
+from RattleMemory.Memory use pages, pointer_into
+from RattleOwnership.Atom use has_allocation, has_remainder
+from RattleOwnership.Formula use
+    Definition, Formula, falive, fatom, fborrow, fdead, feither, fhere, ftrue, fvariable, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms use ffalse
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use nil
+from RattleOwnership.Needs use Home
+use RattleOwnership.Stage
+from RattleOwnership.Values use
+    IsPlace, bool_of, field_pointer, pointer_of, raw_pointer_type, type_size
+from RattleSpecs.Thread use fstage_keys
+from RattleSpecs.Threads use fthread_cell
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub LocalType : Concrete
+LocalType = instance_of types.local-Local-head.id no_args
+
+pub record Local : Type 0 where
+  -- The machine's number for its mapping, and where that starts.
+  pub block : ℕ
+  pub address : ℕ
+  pub id : ℕ
+  -- Its stack of delayed frees is shared until this ends.
+  pub atom : ℕ
+  -- A ghost name, whose cell k goes with pass k.
+  pub passes : ℕ
+
+abbrev pub local_at : Local → Pointer
+local_at H = pointer_into H.block H.address
+
+pub data Phase : Type 0 where
+  running : Phase
+  -- No page is full.
+  draining : Phase
+  -- The bins below this are empty too.
+  emptying : ℕ → Phase
+
+abbrev pub IsEmptied : Phase → (queue : ℕ) → Type 0
+IsEmptied running _ = ⊥
+IsEmptied draining q = q ≡ full
+IsEmptied (emptying n) q = (q ≡ full) ⊎ q < n
+
+abbrev pub MayPark : Phase → Type 0
+MayPark (emptying _) = Unit {0}
+MayPark _ = ⊥
+
+abbrev pub Pages : Type 0
+Pages = (queue : ℕ) → List Page
+
+abbrev pub updated : Pages → ℕ → List Page → Pages
+updated queues q listed = λ r. cond (eqb r q) listed (queues r)
+
+-- The queues, and what is on each side of a page on one of them.
+pub record Spot : Type 0 where
+  pub queues : Pages
+  pub front : List Page
+  pub back : List Page
+
+abbrev pub without : Spot → (q : ℕ) → Pages
+without at q = updated at.queues q (at.front ++ at.back)
+
+abbrev pub ahead_of : Pages → (q : ℕ) → Page → Spot
+ahead_of others q P = record {
+  queues = updated others q (P ∷ others q);
+  front = [];
+  back = others q;
+}
+
+pub record Contents : Type 0 where
+  pub pages : Pages
+  pub unfilled : List Entry
+  pub filled : List Entry
+  pub history : List Logged
+  pub issued : ℕ
+  pub spare : List ℕ
+
+abbrev pub All : {A : Type 0} → List A → (A → Type 0) → Type 0
+All {A} xs Holds = (x : A) → IsIn x xs → Holds x
+
+pub record IsValid (phase : Phase) (c : Contents) : Type 0 where
+  pub emptied : (q : ℕ) → IsEmptied phase q → c.pages q ≡ []
+  pub unfilled : All c.unfilled λ e. 0 < used_pages e × used_pages e < e.segment.page_count
+  pub filled : All c.filled λ e. used_pages e ≡ e.segment.page_count
+  pub passes : (length c.spare + length (c.pages full) ≡ c.issued) × All c.spare λ k. k < c.issued
+
+abbrev pub IsListed : List Entry → Phase → Pages → Logged → Type 0
+IsListed listing _ _ (mapped s) = (e : Entry) × (e.segment ≡ s) × IsIn e listing
+IsListed _ phase queues (housed P) = MayPark phase ⊎ ((q : ℕ) × q ≤ full × IsIn P (queues q))
+
+abbrev pub atom_of : Logged → ℕ
+atom_of (mapped s) = s.atom
+atom_of (housed P) = P.life
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub local_field : Local → ℕ → Pointer
+  local_field H k = field_pointer LocalType 0 k (local_at H)
+
+  abbrev pub first_page : Local → (queue : ℕ) → Pointer
+  first_page H q = field_pointer (array_of raw_pointer_type 98) 0 q (local_field H 0)
+
+  abbrev pub guest : Local → ℕ → Guest
+  guest H k = record {
+    block = H.block;
+    address = (local_field H 3).address;
+    atom = H.atom;
+    passes = H.passes;
+    number = k;
+  }
+
+  abbrev pub full_page {𝓁} : Local → Page → Formula {𝓁}
+  full_page H P = fsome (ℕ × ℕ) λ z. in_bin P z.0 ⋆ full_for P (guest H z.1) ⋆ some_blocks P
+
+  abbrev pub queued_page {𝓁} : Local → (queue : ℕ) → Page → Formula {𝓁}
+  queued_page H q P = known P ⋆ cond (eqb q full) (full_page H P) (page_in P q)
+
+  abbrev pub segments {𝓁} : (first : Pointer) → List Entry → Formula {𝓁}
+  segments first members =
+      queue first (map (λ (e : Entry). header_of e.segment) members)
+      ⋆ each members λ e. segment e ⋆ unstacked e.segment
+
+  abbrev pub local_mapped : ℕ
+  local_mapped = type_size LocalType
+
+  abbrev pub IsMapped : Local → Type 0
+  IsMapped H =
+      (H.address % D.target.page_size ≡ 0) × H.address + local_mapped < address_space D.target
+
+  -- All that unmapping needs and nothing else uses.
+  unfoldable pub local_backing {𝓁} : Local → Formula {𝓁}
+  local_backing H = fgiven (IsMapped H) (
+      fatom (has_allocation pages (local_at H) local_mapped)
+      ⋆ fatom (has_remainder LocalType whole (local_at H) 0)
+      ⋆ fatom (has_remainder (array_of raw_pointer_type 98) whole (local_field H 0) 0)
+      ⋆ lent_stack delayed_block [ H.atom ] (local_field H 3))
+
+  abbrev pub countdown {𝓁} : Local → Formula {𝓁}
+  countdown H =
+      fsome ℕ (has_size whole (local_field H 6))
+      ⋆ fsome ℕ (has_size whole (local_field H 7))
+      ⋆ lent (local_field H 8)
+
+  abbrev pub accounted {𝓁} : List Entry → Phase → Pages → Logged → Formula {𝓁}
+  accounted listing phase queues x =
+      feither (fdead [ atom_of x ]) (ftruth (IsListed listing phase queues x))
+
+  -- All but the pages themselves. `outside` has the segment that the code has taken off the queues, if any.
+  abbrev pub frame {𝓁} : Local → Phase → (outside : List Entry) → Contents → Formula {𝓁}
+  frame H phase outside c = fgiven (IsPlace LocalType (local_at H) × 0 < H.id × HasLink) (
+      below 98 (λ q. queue (first_page H q) (map page_at (c.pages q)))
+      ⋆ segments (local_field H 1) c.unfilled
+      ⋆ segments (local_field H 2) c.filled
+      ⋆ has_size whole (local_field H 4) H.id
+      ⋆ log H.id (map logged_model c.history)
+      ⋆ each c.history (accounted (outside ++ c.unfilled ++ c.filled) phase c.pages)
+      ⋆ stack delayed_block [ H.atom ] (local_field H 3)
+      ⋆ falive (token H.atom c.issued)
+      ⋆ cells_from H.passes c.issued
+      ⋆ each c.spare (λ k. pass (guest H k))
+      ⋆ local_backing H
+      ⋆ countdown H)
+
+  unfoldable pub state_without {𝓁} : Local → Phase → (outside : List Entry) → Formula {𝓁}
+  state_without H phase outside =
+      fsome ((c : Contents) × IsValid phase c)
+        λ z. frame H phase outside z.0 ⋆ below 98 λ q. each (z.0.pages q) (queued_page H q)
+
+  abbrev pub state {𝓁} : Local → Phase → Formula {𝓁}
+  state H phase = state_without H phase []
+
+  -- The queues are known, and the code has what the pages that aren't in `kept` own.
+  unfoldable pub holding {𝓁} : Local → Phase → (queues kept : Pages) → Formula {𝓁}
+  holding H phase queues kept =
+      fsome ((c : Contents) × IsValid phase (record c { pages = queues })) λ z.
+        frame H phase [] (record z.0 { pages = queues })
+        ⋆ below 98 λ q. each (kept q) (queued_page H q)
+
+  abbrev pub state_with {𝓁} : Local → Phase → Pages → Formula {𝓁}
+  state_with H phase queues = holding H phase queues queues
+
+  -- The page is still on queue q, but the code has what it owns.
+  abbrev pub focused_at {𝓁} : Local → Phase → (q : ℕ) → Page → Spot → Formula {𝓁}
+  focused_at H phase q P at =
+      fgiven (q ≤ full × (at.queues q ≡ at.front ++ P ∷ at.back))
+        (holding H phase at.queues (without at q))
+
+  abbrev pub focused {𝓁} : Local → Phase → (q : ℕ) → Page → Formula {𝓁}
+  focused H phase q P = fsome Spot (focused_at H phase q P)
+
+  abbrev pub ending_in {𝓁} : Local → (q : ℕ) (back : List Page) → Formula {𝓁}
+  ending_in H q back =
+      fsome ((queues : Pages) × (front : List Page) × (queues q ≡ front ++ back))
+        λ z. state_with H running z.0
+
+  abbrev pub requeued {𝓁} : Local → Phase → Page → (others : Pages) → Formula {𝓁}
+  requeued H phase P others =
+      fsome ℕ λ bin. focused_at H phase bin P (ahead_of others bin P) ⋆ page_in P bin
+
+  abbrev pub new_page {𝓁} : Local → (block_size bin : ℕ) → Pointer → Formula {𝓁}
+  new_page H size bin p =
+      fsome ((P : Page) × (p ≡ page_at P) × (P.block_size ≡ size))
+        λ z. focused H running bin z.0 ⋆ known z.0 ⋆ page_in z.0 bin
+
+  abbrev pub maybe_new_page {𝓁} : Local → (bin : ℕ) → Pointer → Formula {𝓁}
+  maybe_new_page H bin p =
+      if_null p (state H running) (new_page H (bin_size bin) bin p)
+
+  abbrev pub taken_unfilled {𝓁} : Local → (page_count : ℕ) → Pointer → Formula {𝓁}
+  taken_unfilled H count p =
+      fsome
+        ((e : Entry) × (p ≡ header_of e.segment)
+          × used_pages e < e.segment.page_count
+          × (e.segment.page_count ≡ count))
+        λ z. state_without H running [ z.0 ] ⋆ loose z.0
+
+  abbrev pub maybe_unfilled {𝓁} : Local → (page_count : ℕ) → Pointer → Formula {𝓁}
+  maybe_unfilled H count p = if_null p (state H running) (taken_unfilled H count p)
+
+  abbrev pub with_wanted {𝓁} : Local → (size : ℕ) → Formula {𝓁}
+  with_wanted H size = fgiven (FitsSegment size) (state H running)
+
+  abbrev pub IsLocal : Local → Pointer → Type 0
+  IsLocal H p = (p ≡ local_at H) × IsPlace LocalType (local_at H)
+
+  abbrev pub queue_for : Local → Entry → Pointer
+  queue_for H e = local_field H (cond (eqb (used_pages e) e.segment.page_count) 2 1)
+
+  -- All of a heap, between calls.
+  abbrev pub ready {𝓁} : Local → Formula {𝓁}
+  ready H = state H running ⋆ recent (local_field H 5) ⋆ run (local_field H 9)
+
+  abbrev pub some_local {𝓁} : Pointer → Formula {𝓁}
+  some_local p = fsome ((H : Local) × (p ≡ local_at H)) λ z. ready z.0
+
+  -- ---- `Heap` and `Shared`
+
+  abbrev pub maybe_local {𝓁} : Pointer → Formula {𝓁}
+  maybe_local p = if_null p ftrue (some_local p)
+
+  abbrev pub heap_content {𝓁} : (Self : Concrete) → Pointer → Formula {𝓁}
+  heap_content Self l = fsome Pointer λ p. has_pointer whole (field_pointer Self 0 0 l) p ⋆ maybe_local p
+
+  -- A call that is using the heap leaves its thread's key for stage 0 here, which no thread local has.
+  abbrev pub heap_cell {𝓁} : (Self : Concrete) → Home → Lifetime → (ticket : ℕ) → Pointer → Formula {𝓁}
+  heap_cell Self h κ ticket l =
+      feither (fborrow κ (heap_content Self l) ⋆ fvariable ticket whole nil) (fstage_keys h (Stage.up_to 1))
+
+  abbrev pub heap_definition {𝓁} : (Self : Concrete) → Definition {𝓁}
+  heap_definition Self = record {
+    owned = λ _ v. maybe_local (pointer_of (inside_cell v));
+    lent = λ κ _ l. fhere λ home. fgiven (IsPlace Self l)
+        (fsome ℕ λ ticket. fthread_cell home 0 (heap_cell Self home κ ticket l));
+    pinned = none;
+  }
+
+  abbrev pub new_log {𝓁} : (id : ℕ) → Formula {𝓁}
+  new_log id = fgiven (0 < id) (log id [])
+
+  abbrev pub maybe_new_log {𝓁} : (id : ℕ) → Formula {𝓁}
+  maybe_new_log id = cond (eqb id 0) ftrue (new_log id)
+
+  abbrev pub shared_definition {𝓁} : (Self : Concrete) → Definition {𝓁}
+  shared_definition Self = record {
+    owned = λ _ _. ffalse;
+    lent = λ _ _ l. fgiven (IsPlace Self l) (
+        counter (field_pointer Self 0 0 l)
+        ⋆ spare_segment (field_pointer Self 0 1 l)
+        ⋆ spare (field_pointer Self 0 2 l) local_mapped
+        ⋆ shared_spares (field_pointer Self 0 3 l));
+    pinned = none;
+  }

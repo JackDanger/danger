@@ -1,0 +1,358 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The process's first instructions.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, RefersToLabel, from_far, from_near, label_address, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Running use pushes_first, starts_low
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, load, set_register, stored
+from Rattle.assembler.types use
+    Add, Alu, Cmp, Equal, Imm, Jump, JumpIf, Mov, R12, R13, Rax, Rbx, Rdi, Reg, Rsi, Rsp, Syscall
+from Rattle.object.types use
+    FirstLocal, IgnoreAction, PointersEnd, PointersStart, symbol-Marker as Markers,
+    symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Launch use UsesStack
+from Rattle.runtime.specs.Routines use
+    Calls, CallsMain, FillsInPointer, FillsInPointers, IgnoresBrokenPipes, RunsMain
+from Rattle.runtime_theory.specs.Built use first_local, settings_address
+from Rattle.runtime_theory.specs.Lemmas.Regions use
+    IsFirstCall, IsOnStack, IsStack, Stack, is_first_call
+from Rattle.runtime_theory.specs.Lemmas.Requests use CallsLinux, Goal, other_word, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Runs, RunsFrom, Site, Task, adds, branches, finds, goes_on, here, jumps,
+    labeled_first, later, loads, loads_far, marks, plainly, regroups, stops, stores, symbol_is_low,
+    takes_address, within, ◌◁◌
+from Rattle.runtime_theory.specs.Linux use IsAt, Names
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, range
+from native.List use get_or
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- Where a pointer goes and what it points to, both counted from the load address.
+pub record Entry : Type 0 where
+  pub place : ℕ
+  pub target : ℕ
+
+abbrev pub filled_in : (base : ℕ) → List Entry → (bytes : ℕ → ℕ) → ℕ → ℕ
+filled_in _ [] bytes = bytes
+filled_in base (first ∷ rest) bytes =
+    filled_in base rest (stored 8 (base + first.place) (base + first.target) bytes)
+
+-- The linker's list lies between two addresses, and every place that it names lies above it.
+abbrev pub IsListed : (readable writable : ℕ → Bool) (bytes : ℕ → ℕ) (base end : ℕ)
+    → List Entry
+    → (address : ℕ) → Type 0
+IsListed _ _ _ _ end [] address = address ≡ end
+IsListed readable writable bytes base end (first ∷ rest) address =
+    (AllPass readable (range address 8)
+      × AllPass readable (range (address + 16) 8)
+      × AllPass writable (range (base + first.place) 8))
+    × ((load 8 address bytes ≡ first.place) × (load 8 (address + 16) bytes ≡ first.target))
+    × ((address + 24 ≤ end) × (end ≤ base + first.place) × (base + first.target < 2 ^ 64))
+    × IsListed readable writable bytes base end rest (address + 24)
+
+abbrev pub load_address : Linked → ℕ
+load_address linked = linked.address (Symbols.Marker Markers.LoadAddress)
+
+abbrev pub HasEntries :
+    Linked → (readable writable : ℕ → Bool) (bytes : ℕ → ℕ) → List Entry → Type 0
+HasEntries linked readable writable bytes entries =
+    IsListed readable writable bytes (load_address linked)
+      (linked.address (Symbols.Marker PointersEnd)) entries
+      (linked.address (Symbols.Marker PointersStart))
+
+-- Where the stack starts, and the first stack pointer.
+abbrev pub kept_in : Core → List ℕ
+kept_in s = [ s.register R13, s.register Rsp ]
+
+abbrev Turn : (next done : Label) → Fragment
+Turn next done =
+    Is (Alu Cmp Rsi (Reg Rdi))
+    ▹ RefersToLabel (JumpIf Equal) done
+    ▹ FillsInPointer
+    ▹ Is (Alu Add Rsi (Imm (pos 24)))
+    ▹ RefersToLabel Jump next
+    ▹ Binds done
+
+mod _ (task : Task) (Rest : Fragment) (next done : Label) (first wanted : ℕ → ℕ) (base end : ℕ)
+    (again : (s : Core)
+      → Performs task (Turn next done ▹ Rest) s
+      → RunsFrom task (label_address task.site.at next) s)
+    (kept : List ℕ)
+    (afterwards : (s : Core) → s.bytes ≡ wanted → kept_in s ≡ kept → Performs task Rest s) where
+  turns : (entries : List Entry) (address : ℕ) (s : Core)
+      → IsListed task.readable task.writable first base end entries address
+      → (s.register Rbx ≡ base)
+        × (s.register Rsi ≡ address)
+        × (s.register Rdi ≡ end)
+        × (kept_in s ≡ kept)
+      → ((word : ℕ) → word + 8 ≤ end → load 8 word s.bytes ≡ load 8 word first)
+      → filled_in base entries s.bytes ≡ wanted
+      → Performs task (Turn next done ▹ Rest) s
+  turns [] _ _ at_end has _ is_wanted =
+      regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ branches (within (later (within (later (within (later here)))))) refl
+          (λ _. afterwards _ is_wanted has.3)
+          λ differs. absurd (grind_qf only (differs, at_end, has.1, has.2))
+  turns (entry ∷ rest) address s (may, holds, bounds, listed) has unchanged is_wanted =
+      let is_low : IsUserAddress (address + 24) × IsUserAddress (base + entry.place) =
+        omega only (may.1.is_low, may.2.is_low) in
+      regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ branches (within (later (within (later (within (later here)))))) refl
+          (λ same. absurd (grind_qf only (same, has.1, has.2, bounds.0)))
+          λ _.
+            regroups
+            ◁ regroups
+            ◁ loads address (omega only (has.0, has.1, has.2, bounds, is_low)) may.0
+                (unchanged address (omega only bounds) ∙ holds.0)
+            ◁ regroups
+            ◁ loads (address + 16) (omega only (has.0, has.1, has.2, bounds, is_low)) may.1
+                (unchanged (address + 16) (omega only bounds) ∙ holds.1)
+            ◁ regroups
+            ◁ adds (base + entry.place) refl (omega only (has.0, has.1, has.2, bounds, is_low)) λ _.
+              regroups
+              ◁ adds (base + entry.target) refl (omega only (has.0, has.1, has.2, bounds, is_low))
+                  λ _.
+                    stores (base + entry.place) (omega only (has.0, has.1, has.2, bounds, is_low))
+                      may.2
+                    ◁ regroups
+                    ◁ adds (address + 24) refl (omega only (has.0, has.1, has.2, bounds, is_low))
+                        λ _.
+                          regroups
+                          ◁ jumps next
+                          ◁ again _
+                          ◁ turns rest (address + 24) _ listed (has.0, refl, has.2, has.3)
+                              (λ word below.
+                                other_word word (base + entry.place) _ _
+                                  (omega only (below, bounds))
+                                ∙ unchanged word below)
+                              is_wanted
+
+fills_in : {task : Task} {Rest : Fragment} {s : Core} (entries : List Entry)
+    → HasEntries task.site.at.image task.readable task.writable s.bytes entries
+    → ((after : Core)
+        → after.bytes ≡ filled_in (load_address task.site.at.image) entries s.bytes
+        → kept_in after ≡ kept_in s
+        → Performs task Rest after)
+    → Performs task (FillsInPointers ▹ Rest) s
+fills_in {task} {Rest} {s} entries listed afterwards = labeled_first λ next. labeled_first λ done.
+    regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ marks next λ again.
+      turns task Rest next done s.bytes _ (load_address task.site.at.image)
+        (task.site.at.image.address (Symbols.Marker PointersEnd)) again (kept_in s) afterwards
+        entries (task.site.at.image.address (Symbols.Marker PointersStart)) _ listed
+        (refl, refl, refl, refl) (λ _ _. refl) refl
+
+-- The settings, and the stack that the process claimed.
+pub record Space : Type 0 where
+  pub start : ℕ  -- of the space for tables
+  pub table_size : ℕ
+  pub stack_size : ℕ
+  pub stack : Range
+  pub on_stack : (address : ℕ) → ℕ
+  pub told : (address : ℕ) → ℕ  -- what Linux wrote in the settings
+
+abbrev pub told_bytes : Space → (address : ℕ) → ℕ
+told_bytes it address = it.told address % 256
+
+abbrev pub with_settings : (address : ℕ) → Space → (bytes : ℕ → ℕ) → ℕ → ℕ
+with_settings address it bytes =
+    stored 8 (address + 16) it.stack_size
+      (stored 8 (address + 8) it.table_size (stored 8 address it.start bytes))
+
+abbrev pub HoldsSettings : (address : ℕ) → Space → (bytes : ℕ → ℕ) → Type 0
+HoldsSettings address it bytes =
+    (load 8 address bytes ≡ it.start)
+    × (load 8 (address + 8) bytes ≡ it.table_size)
+    × (load 8 (address + 16) bytes ≡ it.stack_size)
+
+pub word_passes : {allows : ℕ → Bool} {start : ℕ}
+    → AllPass allows (range start 112)
+    → (address : ℕ) → (start ≤ address) × (address ≤ start + 104)
+    → AllPass allows (range address 8)
+word_passes whole _ inside = record {
+  each = λ address above below. whole.each address omega omega;
+  is_low = omega only (inside, whole.is_low);
+}
+
+abbrev pub ignore_words : (action : ℕ) → List ℕ
+ignore_words action = [ 13, 13, action, 0, 8 ]
+
+-- All that is left is to ignore `SIGPIPE`, and then to call `main`.
+pub record IsReady (site : Site) (main : Symbol) (stack : Stack) (wanted : ℕ → ℕ) (pc : ℕ)
+    (s : Core) : Type 0 where
+  pub call : IsAt site.image Syscall pc
+  pub names : Names (ignore_words (site.at.image.address (Symbols.Runtime IgnoreAction))) s.register
+  pub to : ℕ
+  pub code : CallsMain main site.at call.next to
+  pub on_stack : IsOnStack site.at.image stack s
+  pub has_bytes : s.bytes ≡ wanted
+
+pub gets_ready : (site : Site) (main : Symbol) (stack : Stack) (s : Core)
+    → IsOnStack site.at.image stack s
+    → Performs
+        (task_of site (λ _. false) (IsReady site main stack s.bytes))
+        (IgnoresBrokenPipes ▹ CallsMain main)
+        s
+gets_ready site _ _ _ on_stack =
+    regroups
+    ◁ plainly
+    ◁ regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ plainly
+    ◁ regroups
+    ◁ plainly
+    ◁ regroups
+    ◁ plainly
+    ◁ record {
+      from = λ code. stops (record {
+        call = record { at = site.at; has_code = site.has_code; next = _; is = code.first };
+        names = refl;
+        to = _;
+        code = code.rest;
+        on_stack = on_stack;
+        has_bytes = refl;
+      });
+    }
+
+-- It is about to make the statics' tables.
+pub record HasEntered (site : Site) (main : Symbol) (Fills : Fragment) (stack : Stack)
+    (wanted : ℕ → ℕ) (pc : ℕ) (s : Core) : Type 0 where
+  pub to : ℕ
+  pub code : (Fills ▹ IgnoresBrokenPipes ▹ CallsMain main) site.at pc to
+  pub on_stack : IsOnStack site.at.image stack s
+  pub has_bytes : s.bytes ≡ wanted
+
+pub runs_start :
+    (site : Site) (main : Symbol) (Fills : Fragment) (readable writable : ℕ → Bool) (s : Core)
+    (entries : List Entry) (stack : Stack)
+    → let linked = site.at.image in
+      HasEntries linked readable writable s.bytes entries
+      → kept_in s ≡ [ stack.base, stack.top ]
+      → stack.locals ≡ first_local linked
+      → IsStack stack
+      → Performs
+          (record {
+            site = site;
+            readable = readable;
+            writable = writable;
+            Then =
+                HasEntered site main Fills stack (filled_in (load_address linked) entries s.bytes);
+          })
+          (RunsMain main (pos stack.reserve) Fills)
+          s
+runs_start site _ _ _ _ _ entries stack listed has is_own is_stack =
+    fills_in entries listed λ _ is_filled kept.
+      let base = ap (λ words. get_or words 0 0) (kept ∙ has) in
+      let top = ap (λ words. get_or words 1 0) (kept ∙ has) in
+      plainly
+      ◁ finds (stack.base + stack.reserve) (omega only (base, is_stack))
+      ◁ plainly
+      ◁ plainly
+      ◁ record {
+        from = λ code. stops (record {
+          to = _;
+          code = code;
+          on_stack = (base, top, refl,
+              omega only (is_own, symbol_is_low site.at.image (Symbols.Marker FirstLocal)),
+              is_stack);
+          has_bytes = is_filled;
+        });
+      }
+
+mod _ (site : Site) (main : Symbol) (Fills : Fragment) (reserve : ℕ) where
+  pub record HasRecorded (kept : List ℕ) (wanted : ℕ → ℕ) (pc : ℕ) (s : Core) : Type 0 where
+    pub to : ℕ
+    pub code : RunsMain main (pos reserve) Fills site.at pc to
+    pub keeps : kept_in s ≡ kept
+    pub has_bytes : s.bytes ≡ wanted
+
+  pub records_settings : (failed : Label) (writable : ℕ → Bool) (s : Core) (space : Space)
+      → AllPass writable (range (settings_address site.at.image) 112)
+      → (settings_address site.at.image + 128 ≡ space.start) × (s.register R12 ≡ space.stack_size)
+      → Performs
+          (task_of site writable (
+            HasRecorded (kept_in s) (with_settings (settings_address site.at.image) space s.bytes)))
+          (UsesStack main space.table_size (pos reserve) Fills failed)
+          s
+  records_settings _ _ _ space may_write has =
+      let at = settings_address site.at.image in
+      let is_low = may_write.is_low in
+      regroups
+      ◁ takes_address
+      ◁ regroups
+      ◁ finds space.start (omega only (is_low, has.0))
+      ◁ regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ stores at (omega only is_low) (word_passes may_write _ omega)
+      ◁ regroups
+      ◁ stores (at + 8) (omega only is_low) (word_passes may_write _ omega)
+      ◁ stores (at + 16) (omega only is_low) (word_passes may_write _ omega)
+      ◁ record {
+        from = λ code.
+            stops (record { to = _; code = code.first; keeps = refl; has_bytes = rw has.1 });
+      }
+
+abbrev pub MainEnds : Image → Goal
+MainEnds image pc s =
+    (scratch : ℕ → Bool) → CallsLinux image scratch [ 231, s.register Rax ] (λ _ _ _. Unit) pc s
+
+main_ends : (site : Site) {from to : ℕ}
+    → (Is (Mov Rdi (Reg Rax)) ▹ Calls 231) site.at from to
+    → (s : Core) → MainEnds site.image from s
+main_ends site code _ _ = goes_on site.has_code code.first tt tt λ _.
+    goes_on site.has_code code.rest.first tt tt λ _. stops (record {
+      call = record { at = site.at; has_code = site.has_code; next = _; is = code.rest.rest };
+      names = refl;
+      after = λ _ _ _ _. tt;
+    })
+
+pub calls_main : (site : Site) (main : Symbol) {from to : ℕ}
+    → CallsMain main site.at from to
+    → (readable writable : ℕ → Bool) (s : Core) (stack : Stack) → IsOnStack site.at.image stack s
+    → AllPass writable (range (stack.top - 8) 8)
+    → Runs site.image readable writable
+        (IsFirstCall site.at.image stack (site.at.image.address main) (MainEnds site.image))
+        from s
+calls_main site main code readable writable s stack inside may_write =
+    let linked = site.at.image in
+    let entry = linked.address main in
+    let is_low = symbol_is_low linked main in
+    let has_room : 8 ≤ s.register Rsp = omega only (inside.1, inside.4) in
+    elim code.first [
+      | from_near (_, is, target) ↦
+          goes_on site.has_code is (rw target is_low, has_room) (rw inside.1 may_write)
+            λ _.
+              rw target (stops (is_first_call s is inside λ last _. main_ends site code.rest last))
+      | from_far far ↦
+          let (_, is, stub) = far.leaves in
+          goes_on site.has_code is (rw stub (starts_low far.goes_on.first), has_room)
+            (rw inside.1 may_write)
+            λ _. rw stub (
+              loads_far (record { site = site; readable = readable; writable = writable; Then = _ })
+                far.goes_on.first
+                (goes_on site.has_code far.goes_on.rest is_low tt λ _. stops (
+                  subst (IsFirstCall linked stack entry (MainEnds site.image) entry)
+                    (pushes_first code.middle entry s)
+                    (is_first_call (set_register Rax entry s) is inside
+                      λ last _. main_ends site code.rest last))))
+    ]

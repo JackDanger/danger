@@ -1,0 +1,138 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Where a struct's, enum's or array's parts lie, and how its values become bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from RattleLanguage.Bytes use Bytes, Range, from_offset, number_bytes, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use Layout, Niche, maybe_uninit_layout, moved_niche, no_niche
+from RattleLanguage.Options use any, bind, only_if, ◌>>=◌
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, same_type
+from RattleLanguage.Value use Value, Values, aggregate, next_value, no_provenance, no_values, uninit
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record Field : Type 0 where
+  pub offset : ℕ
+  pub layout : Layout
+
+abbrev pub field_range : Field → Range
+field_range field = range field.offset field.layout.size
+
+abbrev pub field_niche : Field → Niche
+field_niche field = moved_niche field.offset field.layout.niche
+
+pub record Shape : Type 0 where
+  pub size : ℕ
+  pub align : ℕ
+  pub inhabited : Bool
+  pub variants : List (List Field)  -- each one's fields by number, wherever they lie
+  pub tag : Range  -- the bytes that tell variants apart
+  pub tags : List (Option ℕ)  -- the number that each variant puts there, if any
+  pub untagged : Option ℕ  -- the variant that every other number stands for
+  pub niche : Niche
+
+-- Padding is uninitialized.
+abbrev pub encode_fields : (nans : ℕ) → List Field → Values → Option Bytes
+encode_fields _ [] no_values = some λ _. uninit
+encode_fields nans (field ∷ fields) (next_value value values) = do
+  first ← field.layout.encode (nans / 256 ^ field.offset) value
+  rest ← encode_fields nans fields values
+  some (overwrite (field_range field) first rest)
+encode_fields _ _ _ = none
+
+abbrev pub decode_fields : List Field → Bytes → Option Values
+decode_fields [] bytes = some no_values
+decode_fields (field ∷ fields) bytes = do
+  value ← field.layout.decode (from_offset field.offset bytes)
+  values ← decode_fields fields bytes
+  some (next_value value values)
+
+abbrev pub is_number : ℕ → Option ℕ → Bool
+is_number n (some m) = eqb m n
+is_number _ none = false
+
+abbrev pub index_of_tag : ℕ → (first : ℕ) → List (Option ℕ) → (otherwise : Option ℕ) → Option ℕ
+index_of_tag _ _ [] otherwise = otherwise
+index_of_tag n index (tag ∷ rest) otherwise =
+    cond (is_number n tag) (some index) (index_of_tag n (index + 1) rest otherwise)
+
+mod _ (shape : Shape) where
+  abbrev pub tag_of_variant : ℕ → Option ℕ
+  tag_of_variant variant = bind (get_elem? shape.tags variant) λ tag. tag
+
+  abbrev pub variant_of_tag : ℕ → Option ℕ
+  variant_of_tag n = index_of_tag n 0 shape.tags shape.untagged
+
+  -- The variant that the tag's own bytes stand for.
+  abbrev pub read_variant : Target → Bytes → Option ℕ
+  read_variant target bytes =
+      bind (read_number target.endianness shape.tag.size bytes) variant_of_tag
+
+mod _ (target : Target) (ty : Concrete) (shape : Shape) where
+  abbrev pub with_tag : (variant : ℕ) → Bytes → (tag : Option ℕ) → Option Bytes
+  with_tag _ bytes (some n) =
+      some
+        (overwrite shape.tag (number_bytes target.endianness shape.tag.size n no_provenance) bytes)
+  with_tag variant bytes none = only_if (is_number variant shape.untagged) bytes
+
+  abbrev pub encode_variant : (nans variant : ℕ) → Values → Option Bytes
+  encode_variant nans variant values = do
+    fields ← get_elem? shape.variants variant
+    bytes ← encode_fields nans fields values
+    with_tag variant bytes (tag_of_variant shape variant)
+
+  abbrev pub decode_aggregate : Bytes → Option Value
+  decode_aggregate bytes = do
+    variant ← read_variant shape target (from_offset shape.tag.start bytes)
+    fields ← get_elem? shape.variants variant
+    values ← decode_fields fields bytes
+    some (aggregate ty variant values)
+
+  abbrev pub aggregate_layout : Layout
+  aggregate_layout = record {
+    size = shape.size;
+    align = shape.align;
+    inhabited = shape.inhabited;
+    niche = shape.niche;
+    encode = λ nans. elim [
+      | aggregate own variant values ↦
+          cond (same_type own ty) (encode_variant nans variant values) none
+      | _ ↦ none
+    ];
+    decode = decode_aggregate;
+  }
+
+  -- A union's value is its bytes, as a `maybe_uninit`'s is, so any bytes decode and a field's
+  -- place reads whatever bytes are there. A union is made by writing a field's place, since a
+  -- value read back as bytes could not name the variant that was written.
+  abbrev pub overlaid_layout : Layout
+  overlaid_layout = maybe_uninit_layout ty aggregate_layout
+
+abbrev pub elements : Layout → (start count : ℕ) → List Field
+elements _ _ zero = []
+elements layout start (suc count) =
+    record { offset = start; layout = layout } ∷ elements layout (start + layout.size) count
+
+-- Even an empty array has its element's alignment. Any other has its first element's niche.
+abbrev pub array_shape : (element : Layout) (count : ℕ) → Shape
+array_shape element count = record {
+  size = count * element.size;
+  align = element.align;
+  inhabited = eqb count 0 || element.inhabited;
+  variants = [ elements element 0 count ];
+  tag = range 0 0;
+  tags = [];
+  untagged = some 0;
+  niche = elim count [ zero ↦ no_niche | suc _ ↦ element.niche ];
+}
+
+abbrev pub tags_differ : List (Option ℕ) → Bool
+tags_differ [] = true
+tags_differ (none ∷ rest) = tags_differ rest
+tags_differ (some n ∷ rest) = not (any (is_number n) rest) && tags_differ rest

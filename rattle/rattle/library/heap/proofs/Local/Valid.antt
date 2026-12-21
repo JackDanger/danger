@@ -1,0 +1,348 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a heap's contents stay valid as pages and segments move.
+mod Valid {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.heap.crate.proofs.Laws.Lists {𝓁} use
+    all_around, all_with, head_or_tail, in_around, in_middle, in_nothing, in_tail, length_middle,
+    middle_or_around
+from Rattle.heap.crate.proofs.Segment.Statuses {𝓁} use status_elsewhere, status_here, used_at_most
+from Rattle.heap.specs.Basics use IsIn
+from Rattle.heap.specs.Layout use Page
+from Rattle.heap.specs.Pages use Logged
+from Rattle.heap.specs.Segments use
+    Entry, Status, is_used, unused, used_below, used_pages, with_status
+from Rattle.heap.specs.Sizes use full
+from Rattle.heap.specs.State use
+    All, Contents, IsEmptied, IsValid, Pages, Phase, draining, emptying, running, updated
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub updated_here : (pages : Pages) (q : ℕ) (listed : List Page) → updated pages q listed q ≡ listed
+updated_here pages q listed = let e : eqb q q ≡ true = grind in ap (λ b. cond b listed (pages q)) e
+
+pub updated_else : (pages : Pages) (q : ℕ) (listed : List Page) (r : ℕ)
+    → ¬ (r ≡ q)
+    → updated pages q listed r ≡ pages r
+updated_else pages q listed r differ =
+    let e : eqb r q ≡ false = grind in ap (λ b. cond b listed (pages r)) e
+
+pub updated_back : (pages : Pages) (q : ℕ) (listed : List Page)
+    → updated (updated pages q listed) q (pages q) ≡ pages
+updated_back pages q listed = fun_ext λ r. elim (ℕ_discrete r q) [
+  | yes e ↦
+      ap (updated (updated pages q listed) q (pages q)) e
+      ∙ updated_here (updated pages q listed) q (pages q)
+      ∙ ap pages (sym e)
+  | no differ ↦
+      updated_else (updated pages q listed) q (pages q) r differ
+      ∙ updated_else pages q listed r differ
+]
+
+abbrev pub pushed : Pages → ℕ → Page → Pages
+pushed pages q P = updated pages q (P ∷ pages q)
+
+pub still_in_pushed : {x : Page} (pages : Pages) (q : ℕ) (P : Page) (r : ℕ)
+    → IsIn x (pages r)
+    → IsIn x (pushed pages q P r)
+still_in_pushed {x} pages q P r h = elim (ℕ_discrete r q) [
+  | yes e ↦
+      subst (λ t. IsIn x (pushed pages q P t)) (sym e)
+        (subst (IsIn x) (sym (updated_here pages q (P ∷ pages q)))
+          (in_tail P (subst (λ t. IsIn x (pages t)) e h)))
+  | no differ ↦ subst (IsIn x) (sym (updated_else pages q (P ∷ pages q) r differ)) h
+]
+
+pub now_in_pushed : (pages : Pages) (q : ℕ) (P : Page) → IsIn P (pushed pages q P q)
+now_in_pushed pages q P = ([], pages q, updated_here pages q (P ∷ pages q))
+
+pub removed_or_in :
+    {x : Page} (pages : Pages) (q : ℕ) (front : List Page) (P : Page) (back : List Page) (r : ℕ)
+    → pages q ≡ front ++ P ∷ back
+    → IsIn x (pages r)
+    → (x ≡ P) ⊎ IsIn x (updated pages q (front ++ back) r)
+removed_or_in {x} pages q front P back r is h = elim (ℕ_discrete r q) [
+  | yes e ↦ elim (middle_or_around front P back (subst (IsIn x) (ap pages e ∙ is) h)) [
+    | inl same ↦ inl same
+    | inr around ↦ inr (
+        subst (IsIn x)
+          (sym (ap (updated pages q (front ++ back)) e ∙ updated_here pages q (front ++ back)))
+          around)
+  ]
+  | no differ ↦ inr (subst (IsIn x) (sym (updated_else pages q (front ++ back) r differ)) h)
+]
+
+-- ---- Counting used pages
+
+pub not_all_used :
+    (n j : ℕ) (status : ℕ → Status) → j < n → status j ≡ unused → used_below n status < n
+not_all_used zero j status less is = absurd omega
+not_all_used (suc n) j status less is = elim (ℕ_discrete j n) [
+  | yes e ↦
+      omega (used_at_most n status, ap {B = ℕ} (λ x. cond (is_used x) 1 0) (ap status (sym e) ∙ is))
+  | no differ ↦ let rest = not_all_used n j status omega is in grind
+]
+
+same_used : (n : ℕ) (a b : ℕ → Status)
+    → ((j : ℕ) → is_used (a j) ≡ is_used (b j))
+    → used_below n a ≡ used_below n b
+same_used zero a b h = refl
+same_used (suc n) a b h = λ i. cond (h n i) 1 0 + same_used n a b h i
+
+pub same_use : (e : Entry) (j : ℕ) (x : Status)
+    → is_used (e.status j) ≡ is_used x
+    → used_pages e ≡ used_pages (with_status e j x)
+same_use e j x same = same_used e.segment.page_count _ _ λ k. elim (ℕ_discrete j k) [
+  | yes here ↦
+      subst (λ i. is_used (e.status i) ≡ is_used ((with_status e j x).status i)) here
+        (same ∙ sym (ap is_used (status_here e j x)))
+  | no there ↦ sym (ap is_used (status_elsewhere e j x k λ h. there (sym h)))
+]
+
+-- ---- The two queues of segments
+
+abbrev pub Fits : (filled : Bool) → Entry → Type 0
+Fits true e = used_pages e ≡ e.segment.page_count
+Fits false e = 0 < used_pages e × used_pages e < e.segment.page_count
+
+pub fits_by_count :
+    (e : Entry) → 0 < used_pages e → Fits (eqb (used_pages e) e.segment.page_count) e
+fits_by_count e used = by_test _ refl
+  where
+    by_test : (b : Bool) → eqb (used_pages e) e.segment.page_count ≡ b → Fits b e
+    by_test true is = grind
+    by_test false is = let most = used_at_most e.segment.page_count e.status in (used, grind)
+
+pub test_of_fits :
+    (filled : Bool) (e : Entry) → Fits filled e → eqb (used_pages e) e.segment.page_count ≡ filled
+test_of_fits true e fits = grind
+test_of_fits false e fits = let less = fits.1 in grind
+
+pub still_fits : (filled : Bool) (e : Entry) (j : ℕ) (x : Status)
+    → is_used (e.status j) ≡ is_used x
+    → Fits filled e
+    → Fits filled (with_status e j x)
+still_fits true e j x same fits = sym (same_use e j x same) ∙ fits
+still_fits false e j x same fits = omega (same_use e j x same, fits.0, fits.1)
+
+abbrev pub listed : (filled : Bool) → Contents → List Entry
+listed filled c = cond filled c.filled c.unfilled
+
+abbrev pub relisted : (filled : Bool) → Contents → List Entry → Contents
+relisted filled c l = record c {
+  unfilled = cond filled c.unfilled l;
+  filled = cond filled l c.filled;
+}
+
+abbrev pub entries_of : Contents → List Entry
+entries_of c = c.unfilled ++ c.filled
+
+mod _ (c : Contents) (front : List Entry) (e : Entry) (back : List Entry) where
+  around : (filled : Bool)
+      → (before after : List Entry) × (entries_of (relisted filled c (front ++ e ∷ back))
+          ≡ before ++ e ∷ after)
+        × (entries_of (relisted filled c (front ++ back)) ≡ before ++ after)
+  around true = (c.unfilled ++ front, back, sym (append_assoc c.unfilled front (e ∷ back)),
+      sym (append_assoc c.unfilled front back))
+  around false = (front, back ++ c.filled, append_assoc front (e ∷ back) c.filled,
+      append_assoc front back c.filled)
+
+  pub in_without : (filled : Bool) (x : Entry)
+      → IsIn x (entries_of (relisted filled c (front ++ e ∷ back)))
+      → IsIn x (e ∷ entries_of (relisted filled c (front ++ back)))
+  in_without filled x h =
+      let (before, after, is_with, is_without) = around filled in
+      elim (middle_or_around before e after (subst (IsIn x) is_with h)) [
+        | inl same ↦
+            ([], _, ap (λ y. y ∷ entries_of (relisted filled c (front ++ back))) (sym same))
+        | inr other ↦ in_tail e (subst (IsIn x) (sym is_without) other)
+      ]
+
+  pub in_with : (filled : Bool) (x : Entry)
+      → IsIn x (e ∷ entries_of (relisted filled c (front ++ back)))
+      → IsIn x (entries_of (relisted filled c (front ++ e ∷ back)))
+  in_with filled x h =
+      let (before, after, is_with, is_without) = around filled in
+      elim (head_or_tail h) [
+        | inl same ↦ (before, after, is_with ∙ ap (λ y. before ++ y ∷ after) (sym same))
+        | inr other ↦
+            subst (IsIn x) (sym is_with)
+              (in_around before e after (subst (IsIn x) is_without other))
+      ]
+
+  all_middle :
+      (Holds : Entry → Type 0) → Holds e → All (front ++ back) Holds → All (front ++ e ∷ back) Holds
+  all_middle Holds it rest x h = elim (middle_or_around front e back h) [
+    | inl same ↦ subst Holds (sym same) it
+    | inr other ↦ rest x other
+  ]
+
+  mod _ (phase : Phase) where
+    pub taken_out : (filled : Bool)
+        → IsValid phase (relisted filled c (front ++ e ∷ back))
+        → IsValid phase (relisted filled c (front ++ back)) × Fits filled e
+    taken_out true valid =
+        (record {
+          emptied = valid.emptied;
+          unfilled = valid.unfilled;
+          filled = all_around front e back (Fits true) valid.filled;
+          passes = valid.passes;
+        },
+          valid.filled e (in_middle front e back))
+    taken_out false valid =
+        (record {
+          emptied = valid.emptied;
+          unfilled = all_around front e back (Fits false) valid.unfilled;
+          filled = valid.filled;
+          passes = valid.passes;
+        },
+          valid.unfilled e (in_middle front e back))
+
+    pub put_in : (filled : Bool)
+        → Fits filled e
+        → IsValid phase (relisted filled c (front ++ back))
+        → IsValid phase (relisted filled c (front ++ e ∷ back))
+    put_in true fits valid = record {
+      emptied = valid.emptied;
+      unfilled = valid.unfilled;
+      filled = all_middle (Fits true) fits valid.filled;
+      passes = valid.passes;
+    }
+    put_in false fits valid = record {
+      emptied = valid.emptied;
+      unfilled = all_middle (Fits false) fits valid.unfilled;
+      filled = valid.filled;
+      passes = valid.passes;
+    }
+
+mod _ (phase : Phase) (c : Contents) where
+  pub in_next_phase : (next : Phase)
+      → ((q : ℕ) → IsEmptied next q → IsEmptied phase q ⊎ (c.pages q ≡ []))
+      → IsValid phase c
+      → IsValid next c
+  in_next_phase next emptied valid = record {
+    emptied = λ q h. elim (emptied q h) [ inl before ↦ valid.emptied q before | inr now ↦ now ];
+    unfilled = valid.unfilled;
+    filled = valid.filled;
+    passes = valid.passes;
+  }
+
+  pub remembered :
+      (history : List Logged) → IsValid phase c → IsValid phase (record c { history = history })
+  remembered history valid = record {
+    emptied = valid.emptied;
+    unfilled = valid.unfilled;
+    filled = valid.filled;
+    passes = valid.passes;
+  }
+
+  pub issued_one :
+      IsValid phase c
+      → IsValid phase (record c { issued = suc c.issued; spare = c.issued ∷ c.spare })
+  issued_one valid = record {
+    emptied = valid.emptied;
+    unfilled = valid.unfilled;
+    filled = valid.filled;
+    passes = (omega valid.passes.0,
+        all_with (λ k. k < suc c.issued) omega λ k h. omega (valid.passes.1 k h));
+  }
+
+  mod _ (q : ℕ) (front : List Page) (P : Page) (back : List Page)
+      (is : c.pages q ≡ front ++ P ∷ back) where
+    abbrev gone : Pages
+    gone = updated c.pages q (front ++ back)
+
+    not_emptied : IsValid phase c → ¬ (IsEmptied phase q)
+    not_emptied valid h = in_nothing {x = P} (front, back, sym (valid.emptied q h) ∙ is)
+
+    still_emptied :
+        IsValid phase c → (r : ℕ) → IsEmptied phase r → gone r ≡ []
+    still_emptied valid r h =
+        updated_else c.pages q (front ++ back) r
+          (λ same. not_emptied valid (subst (IsEmptied phase) same h))
+        ∙ valid.emptied r h
+
+    pub unqueued : q < full → IsValid phase c → IsValid phase (record c { pages = gone })
+    unqueued small valid = record {
+      emptied = still_emptied valid;
+      unfilled = valid.unfilled;
+      filled = valid.filled;
+      passes =
+          (ap (λ l. length c.spare + length l) (updated_else c.pages q (front ++ back) full omega)
+              ∙ valid.passes.0,
+            valid.passes.1);
+    }
+
+    moved : (target : ℕ) (spare : List ℕ)
+        → target ≤ full
+        → ¬ (IsEmptied phase target)
+        → (length spare + length (pushed gone target P full) ≡ c.issued)
+          × All spare (λ k. k < c.issued)
+        → IsValid phase c
+        → IsValid phase (record c { pages = pushed gone target P; spare = spare })
+    moved target spare small is_open passes valid = record {
+      emptied = λ r h.
+          updated_else gone target (P ∷ gone target) r
+            (λ same. is_open (subst (IsEmptied phase) same h))
+          ∙ still_emptied valid r h;
+      unfilled = valid.unfilled;
+      filled = valid.filled;
+      passes = passes;
+    }
+
+full_goes_first : (phase : Phase) (q : ℕ) → IsEmptied phase q → IsEmptied phase full
+full_goes_first running q h = h
+full_goes_first draining q h = refl
+full_goes_first (emptying _) q h = inl refl
+
+mod _ (c : Contents) (bin k : ℕ) (front : List Page) (P : Page) (back : List Page)
+    (small : bin < full) where
+  pub moved_to_full :
+      c.pages bin ≡ front ++ P ∷ back
+      → IsValid running (record c { spare = k ∷ c.spare })
+      → IsValid running
+          (record c { pages = pushed (updated c.pages bin (front ++ back)) full P })
+  moved_to_full is valid =
+      let gone = updated c.pages bin (front ++ back) in
+      let longer : length (pushed gone full P full) ≡ suc (length (c.pages full)) =
+        ap (λ l. suc (length l)) (updated_else c.pages bin (front ++ back) full omega) in
+      moved running (record c { spare = k ∷ c.spare }) bin front P back is full c.spare omega
+        (λ h. h) (omega valid.passes.0, λ n h. valid.passes.1 n (in_tail k h)) valid
+
+  pub moved_from_full : (phase : Phase)
+      → c.pages full ≡ front ++ P ∷ back
+      → k < c.issued
+      → IsValid phase c
+      → IsValid phase (record c {
+        pages = pushed (updated c.pages full (front ++ back)) bin P;
+        spare = k ∷ c.spare;
+      })
+  moved_from_full phase is issued valid =
+      let gone = updated c.pages full (front ++ back) in
+      let shorter : length (c.pages full) ≡ suc (length (pushed gone bin P full)) =
+        ap length is
+        ∙ length_middle front P back
+        ∙ ap (λ l. suc (length l)) (sym (updated_else gone bin (P ∷ gone bin) full omega)) in
+      moved phase c full front P back is bin (k ∷ c.spare) omega
+        (λ h. not_emptied phase c full front P back is valid (full_goes_first phase bin h))
+        (omega valid.passes.0, all_with (λ n. n < c.issued) issued valid.passes.1) valid
+
+pub gained : (c : Contents) (bin : ℕ) (P : Page)
+    → bin < full
+    → IsValid running c
+    → IsValid running (record c { pages = pushed c.pages bin P })
+gained c bin P small valid = record {
+  emptied = λ q h. absurd h;
+  unfilled = valid.unfilled;
+  filled = valid.filled;
+  passes =
+      (ap (λ l. length c.spare + length l) (updated_else c.pages bin (P ∷ c.pages bin) full omega)
+          ∙ valid.passes.0,
+        valid.passes.1);
+}

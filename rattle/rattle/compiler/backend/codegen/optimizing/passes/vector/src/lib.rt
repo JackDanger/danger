@@ -1,0 +1,244 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs several turns of a loop at once, as the lanes of vectors. A jump into a block that is a
+//! counted loop first makes some tests, and goes through a wide loop where they hold. The old loop
+//! takes the turns that are left. `README.md` has the stages.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod body;
+mod bounds;
+pub mod chain;
+mod copying;
+mod flags;
+mod groups;
+mod hold;
+mod ranges;
+mod roles;
+mod rows;
+mod sums;
+mod turn;
+mod wide;
+mod widths;
+
+ghost { from Rattle.expand_theory.specs.Expanded use Expanded };
+ghost { from Rattle.mid.specs.Graph use graph };
+ghost { from Rattle.mid.specs.Grown use Sized };
+ghost { from Rattle.mid.specs.Shape use Below, Shaped };
+ghost { from Rattle.mid.specs.TheConstants use REGS };
+ghost { from Rattle.mid_func.specs.Filled use Room, ids_of };
+ghost { from Rattle.vector.specs.Readers use Inner, Marked, Noted };
+ghost { from Rattle.vector.specs.Sizes use PlanSized, TablesSized };
+ghost { from Rattle.vector.specs.View use Found };
+
+use copying::copy_block;
+use expand::sites::Lines;
+use hold::scan;
+use ids::Label;
+use mid::{Func, LaneSet, REGS, Reg};
+use mid_func::operand::{reg, same};
+use mid_func::regs;
+use mid_func::regs::Regs;
+use turn::Turn;
+pub use turn::takes_line;
+use wide::gain;
+
+/// What is known of the loop in hand.
+#[derive(Drop)]
+pub struct Plan {
+    pub roles: roles::Roles,
+    pub bounds: bounds::Bounds,
+    pub widths: widths::Widths,
+    pub ranges: ranges::Ranges,
+}
+
+impl Plan {
+    fn new() -> Plan
+        ensures { PlanSized result }
+    {
+        Plan {
+            roles: roles::Roles::new(),
+            bounds: bounds::Bounds::new(),
+            widths: widths::Widths::new(),
+            ranges: ranges::Ranges::new(),
+        }
+    }
+}
+
+/// The blocks that read a register.
+#[derive(Clone, Copy)]
+pub enum Readers {
+    None,
+    One { block: Label },
+    Many,
+}
+
+#[derive(Drop)]
+pub struct Tables {
+    pub plan: Plan,
+    pub readers: [Readers; REGS],
+    pub list: Regs,
+    pub lines: Lines,
+    /// The turns that the loop in hand seems to take.
+    pub most: Option<u64>,
+    /// This round is for the short runs of loops that only test bytes.
+    pub laps: bool,
+}
+
+impl Tables {
+    /// Makes the plan and the list anew, so that no clause speaks of the last function.
+    fn reset(&mut self)
+        ensures { TablesSized self.new }
+    {
+        self.plan = Plan::new();
+        self.list = Regs::new();
+    }
+
+    fn note_listed(&mut self, block: Label)
+        requires { TablesSized self.old × Below REGS (ids_of self.old.list) }
+        ensures { TablesSized self.new × Marked self.old self.new block.id }
+    {
+        for k in 0..self.list.len {
+            let seen = &mut self.readers[self.list.regs[k].id as usize];
+            *seen = match *seen {
+                Readers::None => Readers::One { block },
+                Readers::One { block: other } if other.id == block.id => Readers::One { block },
+                _ => Readers::Many,
+            };
+        }
+    }
+
+    /// Whether only the turn reads the register, after writing it.
+    fn is_inner(&self, f: &Func, t: &Turn, r: Reg) -> bool
+        requires { Found f.now t.now × TablesSized self.now × Noted f.now self.now × (r.id < REGS) }
+        ensures { result ≡ true → Inner f.now t.now r.id }
+    {
+        let is_local = match self.readers[r.id as usize] {
+            Readers::None => true,
+            Readers::One { block } => block.id == t.head.id,
+            Readers::Many => false,
+        };
+        is_local && r.id != t.count.id && !same(t.end, reg(r)) && !t.is_carried(f, r)
+    }
+
+    fn note_readers(&mut self, f: &Func)
+        requires { Sized f.now × Shaped f.now × TablesSized self.old }
+        ensures { TablesSized self.new × Noted f.now self.new }
+    {
+        let r_end = f.nregs;
+        for r in 0..r_end {
+            self.readers[r] = Readers::None;
+        }
+        let _kept = r_end; // The loop's invariant reads this.
+        let b_end = f.nblocks;
+        let mut b = 0;
+        while b < b_end {
+            let block = Label { id: b as u32 };
+            let insts = f.blocks[b].insts;
+            let row_end = insts.first + insts.len;
+            for row in insts.first..row_end {
+                regs::reads(f, &f.insts[row as usize], &mut self.list);
+                self.note_listed(block);
+            }
+            let _kept = row_end; // The loop's invariant reads this.
+            regs::term_reads(f, &f.blocks[b].term, &mut self.list);
+            self.note_listed(block);
+            b += 1;
+        }
+        let _kept = b_end; // The loop's invariant reads this.
+    }
+}
+
+/// Whether some block may be a loop that is worth a look.
+fn has_turn(f: &Func, list: &mut Regs, holds: bool) -> bool
+    requires { Sized f.now × Shaped f.now × Room list.old }
+    ensures { Room list.new }
+{
+    for b in 0..f.nblocks {
+        if let Some(t) = turn::find(f, Label { id: b as u32 }, list, turn::most_rows(holds)) {
+            if gain::may_gain(f, &t, holds) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Writes `f` to `out`, and returns whether a loop got a loop before it: a wide one or, with
+/// `holds`, a copy that holds cells in registers.
+fn rewrite<'a>(
+    f: &'a Func,
+    out: &'a mut Func,
+    set: &'a LaneSet,
+    t: &mut Tables,
+    holds: bool,
+) -> bool
+    requires { Sized f.now × Shaped f.now × Sized out.old }
+    ensures { Sized out.new × (result ≡ true → Expanded (graph f.now) (graph out.new)) }
+{
+    t.reset();
+    if !has_turn(f, &mut t.list, holds) {
+        return false;
+    }
+    t.lines.fill(f);
+    t.note_readers(f);
+    expand::copy_tables(f, out);
+    let mut changed = false;
+    for b in 0..f.nblocks {
+        changed |= copy_block(f, out, set, t, Label { id: b as u32 }, holds);
+    }
+    changed && !out.full
+}
+
+/// Writes `f` to `out`, and returns whether a loop got a wide loop before it. With `laps` it takes
+/// only the short runs of loops that test bytes, whose long runs a call without it has taken.
+pub fn vectorize<'a>(
+    f: &'a Func,
+    out: &'a mut Func,
+    set: &'a LaneSet,
+    t: &mut Tables,
+    laps: bool,
+) -> bool
+    requires { Sized f.now × Shaped f.now × Sized out.old }
+    ensures { Sized out.new × (result ≡ true → Expanded (graph f.now) (graph out.new)) }
+{
+    t.laps = laps;
+    rewrite(f, out, set, t, false)
+}
+
+/// Whether some loop looks as if it may lap.
+pub fn may_lap(f: &Func) -> bool {
+    wide::some_join_tests(f)
+}
+
+/// Whether some loop looks to have a cell that a copy would hold.
+pub fn may_hold(f: &Func) -> bool
+    requires { Sized f.now }
+{
+    scan::may_hold(f)
+}
+
+/// Whether some loop looks to have a copy that keeps it from being wide.
+pub fn may_part(f: &Func) -> bool
+    requires { Sized f.now }
+{
+    scan::may_part(f)
+}
+
+/// Whether some loop looks to have a store that keeps it from being wide.
+pub fn may_sink(f: &Func) -> bool
+    requires { Sized f.now }
+{
+    scan::may_sink(f)
+}
+
+/// Writes `f` to `out`, and returns whether a loop got a copy before it that holds cells.
+pub fn hold<'a>(f: &'a Func, out: &'a mut Func, set: &'a LaneSet, t: &mut Tables) -> bool
+    requires { Sized f.now × Shaped f.now × Sized out.old }
+    ensures { Sized out.new × (result ≡ true → Expanded (graph f.now) (graph out.new)) }
+{
+    t.laps = false;
+    rewrite(f, out, set, t, true)
+}

@@ -1,0 +1,628 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The loops that move or multiply one bit at a time.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Binds, Fragment, Is, Label, Placement, RefersToLabel, ◌▹◌
+from Rattle.assembler.specs.Machine use Core, bit, negate, wrap
+from Rattle.x64_refinement.specs.Instructions use
+    Adc, Add, Alu, And, Equal, Jump, Mov, NotEqual, Or, R10, R11, R12, R13, R14, R15, R8, R9, Rax,
+    Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Register, Rsi, Rsp, Sub, Xor
+from Rattle.x64_refinement.specs.Internal.Codegen use JumpWhen, small
+from Rattle.x64_refinement.specs.Internal.Number.Integer use CarrylessProduct, MoveByMask, SignOf
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, at_address, go, go_branch, go_jump
+from Rattle.x64_refinement.specs.Lemmas.Invariant use kept
+from Rattle.x64_refinement.specs.Lemmas.Scalars.BitPlaces use
+    bit_from_places, extracted_is_packed, from_places-lt, is_from_places, same_count
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Narrowing use masked
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use Changes, is_among, run_sign_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Shuffles use changes_twice
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Counts use all_alike, few_places
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use fill, is_negative
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bits use bit_at, carryless_product, count_places, deposited, extracted
+from RattleLemmas.Proofs.Numbers use div-two-pow-suc
+from RattleMachine.Thread use Computation
+from native.Bits use
+    bit_and-le_right, bit_and-two-pow, bit_not, bit_or_comm, bit_xor-lt-two-pow, digit_laws,
+    eq_of_test_bit-eq, mul-two-pow-bit_or, test_bit, test_bit_def, two-pow-lt-two-pow, two-pow-pos,
+    zero-test_bit
+from native.Bool use eqb, leb
+from native.Nat use div-div-eq-div-mul, div-mul-le_self, div-one, mod-eq_of_lt, mod-lt, pow-suc
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.List use [], map, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The lowest bit that is left of a mask
+
+abbrev from_place : (mask place : ℕ) → ℕ
+from_place mask place = mask / 2 ^ place * 2 ^ place
+
+past_clear_bit : (mask place : ℕ)
+    → test_bit mask place ≡ false
+    → from_place mask place ≡ from_place mask (suc place)
+past_clear_bit mask place is_clear =
+    eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind_qf only is_clear)
+
+past_set_bit : (mask place : ℕ)
+    → test_bit mask place ≡ true
+    → from_place mask place ≡ bit_or (from_place mask (suc place)) (2 ^ place)
+past_set_bit mask place is_set = eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind_qf only is_set)
+
+mod _ (above place : ℕ) where
+  abbrev high : ℕ
+  high = above * 2 ^ suc place
+
+  negated :
+      bit_or high (2 ^ place) < 2 ^ 64
+      → wrap (0 + negate (bit_or high (2 ^ place) + 0)) ≡ bit_not 64 (bit_or high (2 ^ place - 1))
+  negated is_word =
+      let is_below : 2 ^ place < 2 ^ suc place = two-pow-lt-two-pow place (suc place) omega in
+      omega only (is_word, two-pow-pos place,
+        mul-two-pow-bit_or (suc place) above (2 ^ place) is_below,
+        mul-two-pow-bit_or (suc place) above (2 ^ place - 1) (omega only is_below))
+
+  lowest_set :
+      place < 64
+      → bit_or high (2 ^ place) < 2 ^ 64
+      → bit_and (wrap (0 + negate (bit_or high (2 ^ place) + 0))) (bit_or high (2 ^ place))
+        ≡ 2 ^ place
+  lowest_set is_inside is_word =
+      rw (negated is_word) (eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind_qf only is_inside))
+
+  cleared : bit_xor (bit_or high (2 ^ place)) (2 ^ place) ≡ high
+  cleared = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+-- ## What has been moved below a place
+
+abbrev rank : (mask place : ℕ) → ℕ
+rank mask place = count_places place (bit_at mask)
+
+abbrev moved : (deposits : Bool) (place x mask : ℕ) → ℕ
+moved deposits place x mask = cond deposits (deposited place x mask) (extracted place x mask)
+
+put_above : (place n : ℕ) → n < 2 ^ place → bit_or n (2 ^ place) ≡ 2 ^ place + n
+put_above place n is_below =
+    bit_or_comm n (2 ^ place)
+    ∙ ap (λ it. bit_or it n) {y = 1 * 2 ^ place} omega
+    ∙ omega only (mul-two-pow-bit_or place 1 n is_below)
+
+is_zero_bit : (x place : ℕ) → eqb (bit_and x (2 ^ place)) 0 ≡ not (bit_at x place)
+is_zero_bit x place =
+    grind_qf only (bit_and-two-pow place x, test_bit_def x place, two-pow-pos place)
+
+moves_nothing : (deposits : Bool) (place x mask : ℕ)
+    → bit_at mask place ≡ false
+    → (moved deposits (suc place) x mask ≡ moved deposits place x mask)
+      × (rank mask (suc place) ≡ rank mask place)
+moves_nothing true _ _ _ is_clear = rw is_clear (omega only)
+moves_nothing false _ _ _ is_clear = rw is_clear (omega only)
+
+moves_one : (deposits : Bool) (place x mask : ℕ)
+    → bit_at mask place ≡ true
+    → let (unit, packed) : ℕ × ℕ = (2 ^ place, 2 ^ rank mask place) in
+      let so_far = moved deposits place x mask in
+      (moved deposits (suc place) x mask
+        ≡ cond
+            (eqb (bit_and x (cond deposits packed unit)) 0)
+            so_far
+            (bit_or so_far (cond deposits unit packed)))
+      × (rank mask (suc place) ≡ suc (rank mask place))
+moves_one true place x mask is_set =
+    rw (is_set, is_zero_bit x (rank mask place),
+        put_above place (deposited place x mask) (from_places-lt place _))
+      (grind_qf only)
+moves_one false place x mask is_set =
+    rw (is_set, is_zero_bit x place,
+        put_above (rank mask place) (extracted place x mask) (extracted_is_packed place x mask))
+      (grind_qf only)
+
+moving_changes : (s t : Core)
+    → kept t ≡ kept s
+    → map t.register [ Rsp, Rbp, Rbx, R8, R9, R10, R12, R13, R14, R15 ]
+      ≡ map s.register [ Rsp, Rbp, Rbx, R8, R9, R10, R12, R13, R14, R15 ]
+    → Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R11 ] s t
+moving_changes s t keeps same = record { keeps = keeps; others = each }
+  where
+    each : (r : Register)
+        → is_among r [ Rax, Rcx, Rdx, Rsi, Rdi, R11 ] ≡ false
+        → t.register r ≡ s.register r
+    each Rax never = absurd (cc only never)
+    each Rcx never = absurd (cc only never)
+    each Rdx never = absurd (cc only never)
+    each Rsi never = absurd (cc only never)
+    each Rdi never = absurd (cc only never)
+    each R11 never = absurd (cc only never)
+    each _ _ = cc only same
+
+record Moving (deposits : Bool) (start : Core) (place : ℕ) (s : Core) : Type 0 where
+  changes : Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R11 ] start s
+  has_source : s.register Rdi ≡ start.register Rax
+  has_mask : s.register Rcx ≡ from_place (start.register Rcx) place
+  has_packed : s.register Rdx ≡ wrap (2 ^ rank (start.register Rcx) place)
+  has_moved : s.register Rax ≡ moved deposits place (start.register Rax) (start.register Rcx)
+
+abbrev lowest_of : ℕ → ℕ
+lowest_of mask = bit_and (wrap (0 + negate (mask + 0))) mask
+
+abbrev MoveOne : (deposits : Bool) (next : Label) → Fragment → Fragment
+MoveOne deposits next Rest =
+    Is (Alu And R11 (Reg (cond deposits Rdx Rsi)))
+    ▹ JumpWhen R11 Equal (small 0) next
+    ▹ Is (Alu Or Rax (Reg (cond deposits Rsi Rdx)))
+    ▹ Binds next
+    ▹ Rest
+
+abbrev TakeLowest : Fragment → Fragment
+TakeLowest Rest =
+    Is (Mov Rsi (small 0))
+    ▹ Is (Alu Sub Rsi (Reg Rcx))
+    ▹ Is (Alu And Rsi (Reg Rcx))
+    ▹ Is (Alu Xor Rcx (Reg Rsi))
+    ▹ Is (Mov R11 (Reg Rdi))
+    ▹ Rest
+
+abbrev MoveLoop : (deposits : Bool) (again next finished : Label) → Fragment
+MoveLoop deposits again next finished =
+    Binds again
+    ▹ JumpWhen Rcx Equal (small 0) finished
+    ▹ TakeLowest (
+        MoveOne deposits next
+          (Is (Alu Add Rdx (Reg Rdx)) ▹ RefersToLabel Jump again ▹ Binds finished))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} (Rest : Fragment) where
+  run_take_lowest :
+      TakeLowest Rest at from to
+      → ((middle : ℕ) (t : Core)
+          → Rest at middle to
+          → Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R11 ] s t
+          → (t.register Rax ≡ s.register Rax)
+            × (t.register Rdx ≡ s.register Rdx)
+            × (t.register Rdi ≡ s.register Rdi)
+            × (t.register R11 ≡ s.register Rdi)
+          → t.register Rsi ≡ lowest_of (s.register Rcx)
+          → t.register Rcx ≡ bit_xor (s.register Rcx) (lowest_of (s.register Rcx))
+          → At aim tree h middle t)
+      → At aim tree h from s
+  run_take_lowest code rest =
+      let tail = code.rest.rest.rest in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go code.rest.rest.first tt tt refl (
+            go tail.first tt tt refl (
+              go tail.rest.first tt tt refl (
+                rest _ _ tail.rest.rest (moving_changes _ _ refl refl) (refl, refl, refl, refl) refl
+                  refl)))))
+
+  run_move_one : (deposits : Bool) (next : Label)
+      → MoveOne deposits next Rest at from to
+      → ((middle : ℕ) (t : Core)
+          → Rest at middle to
+          → Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R11 ] s t
+          → (t.register Rcx ≡ s.register Rcx)
+            × (t.register Rdx ≡ s.register Rdx)
+            × (t.register Rdi ≡ s.register Rdi)
+          → t.register Rax
+            ≡ cond
+                (eqb (bit_and (s.register R11) (cond deposits (s.register Rdx) (s.register Rsi))) 0)
+                (s.register Rax)
+                (bit_or (s.register Rax) (cond deposits (s.register Rsi) (s.register Rdx)))
+          → At aim tree h middle t)
+      → At aim tree h from s
+  run_move_one true next code rest =
+      let close = code.rest.rest.rest in
+      go code.first tt tt refl (
+        go code.rest.first.first tt tt refl (
+          go_branch Equal next code.rest.first.rest refl
+            (λ skips. at_address (close.first.0 ∙ sym close.first.1) (
+              rest _ _ close.rest (moving_changes _ _ refl refl) (refl, refl, refl)
+                (grind_qf only skips)))
+            λ puts. go code.rest.rest.first tt tt refl (
+              at_address close.first.0 (
+                rest _ _ close.rest (moving_changes _ _ refl refl) (refl, refl, refl)
+                  (grind_qf only puts)))))
+  run_move_one false next code rest =
+      let close = code.rest.rest.rest in
+      go code.first tt tt refl (
+        go code.rest.first.first tt tt refl (
+          go_branch Equal next code.rest.first.rest refl
+            (λ skips. at_address (close.first.0 ∙ sym close.first.1) (
+              rest _ _ close.rest (moving_changes _ _ refl refl) (refl, refl, refl)
+                (grind_qf only skips)))
+            λ puts. go code.rest.rest.first tt tt refl (
+              at_address close.first.0 (
+                rest _ _ close.rest (moving_changes _ _ refl refl) (refl, refl, refl)
+                  (grind_qf only puts)))))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (from to : ℕ) (start : Core) (deposits : Bool) (again next finished : Label)
+    (code : MoveLoop deposits again next finished at from to)
+    (is_word : start.register Rcx < 2 ^ 64) where
+  run_set_bit : (place : ℕ) (s : Core)
+      → place < 64
+      → bit_at (start.register Rcx) place ≡ true
+      → Moving deposits start place s
+      → ((t : Core) → Moving deposits start (suc place) t → At aim tree h from t)
+      → At aim tree h from s
+  run_set_bit place s is_inside is_set state repeat =
+      let mask = start.register Rcx in
+      let above = mask / 2 ^ suc place in
+      let has_mask = state.has_mask ∙ past_set_bit mask place (test_bit_def mask place ∙ is_set) in
+      let lowest : lowest_of (s.register Rcx) ≡ 2 ^ place = rw has_mask (
+        lowest_set above place is_inside
+          (omega only (has_mask, state.has_mask, is_word, div-mul-le_self mask (2 ^ place)))) in
+      let (is_moved, is_ranked) = moves_one deposits place (start.register Rax) mask is_set in
+      let has_packed : s.register Rdx ≡ 2 ^ rank mask place =
+        state.has_packed
+        ∙ mod-eq_of_lt
+            (two-pow-lt-two-pow _ 64 (omega only (is_inside, few_places place (bit_at mask)))) in
+      let doubled : wrap (s.register Rdx + s.register Rdx + 0) ≡ wrap (2 ^ rank mask (suc place)) =
+        omega only (has_packed, ap (λ it. 2 ^ it) is_ranked ∙ pow-suc 2 (rank mask place)) in
+      at_address code.first.0 (
+        go code.rest.first.first tt tt refl (
+          go_branch Equal finished code.rest.first.rest refl
+            (λ is_empty. absurd (
+              grind_qf only (is_empty, lowest, two-pow-pos place,
+                bit_and-le_right (wrap (0 + negate (s.register Rcx + 0))) (s.register Rcx))))
+            λ _. run_take_lowest at _ code.rest.rest λ _ t move to_t in_t has_lowest is_cleared.
+              run_move_one at _ deposits next move λ _ u close to_u in_u has_moved.
+                go close.first tt tt refl (
+                  go_jump again close.rest.first (
+                    at_address (sym code.first.1) (
+                      repeat _ (record {
+                        changes = changes_twice state.changes (
+                            changes_twice (moving_changes _ _ refl refl) (
+                              changes_twice to_t
+                                (changes_twice to_u (moving_changes _ _ refl refl))));
+                        has_source = in_u.2 ∙ in_t.2 ∙ state.has_source;
+                        has_mask =
+                            in_u.0
+                            ∙ is_cleared
+                            ∙ ap (bit_xor (s.register Rcx)) lowest
+                            ∙ rw has_mask (cleared above place);
+                        has_packed = rw (in_u.1, in_t.1) doubled;
+                        has_moved =
+                            has_moved
+                            ∙ rw (in_t.0, in_t.1, in_t.3, has_lowest, lowest, has_packed,
+                                  state.has_source, state.has_moved)
+                                (sym is_moved);
+                      }))))))
+
+  run_moving :
+      ((t : Core) → Moving deposits start 64 t → At aim tree h to t)
+      → (left place : ℕ) (s : Core) → place + left ≡ 64
+      → Moving deposits start place s
+      → At aim tree h from s
+  run_moving rest zero place s is_last so_far =
+      let state = subst (λ it. Moving deposits start it s) {y = 64} (omega only is_last) so_far in
+      let end = code.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest.rest in
+      at_address code.first.0 (
+        go code.rest.first.first tt tt refl (
+          go_branch Equal finished code.rest.first.rest refl
+            (λ _. at_address (end.0 ∙ sym end.1) (
+              rest _ (record {
+                changes = changes_twice state.changes (moving_changes _ _ refl refl);
+                has_source = state.has_source;
+                has_mask = state.has_mask;
+                has_packed = state.has_packed;
+                has_moved = state.has_moved;
+              })))
+            λ differs. absurd (grind_qf only (differs, state.has_mask, is_word))))
+  run_moving rest (suc left) place s adds_up state =
+      let mask = start.register Rcx in
+      let repeat = λ (t : Core). run_moving rest left (suc place) t (omega only adds_up) in
+      by_test (bit_at mask place)
+        (λ is_set. run_set_bit place s (omega only adds_up) is_set state repeat)
+        λ is_clear.
+          let (is_moved, is_ranked) =
+            moves_nothing deposits place (start.register Rax) mask is_clear in
+          repeat s (record {
+            changes = state.changes;
+            has_source = state.has_source;
+            has_mask =
+                state.has_mask ∙ past_clear_bit mask place (test_bit_def mask place ∙ is_clear);
+            has_packed = state.has_packed ∙ ap (λ it. wrap (2 ^ it)) (sym is_ranked);
+            has_moved = state.has_moved ∙ sym is_moved;
+          })
+
+-- ## Products without carries
+
+abbrev parity : (a b place : ℕ) → Bool
+parity a b place = eqb (count_places (place + 1) (λ i. bit_at a i && bit_at b (place - i)) % 2) 1
+
+first_parity : (a b : ℕ) → parity a b 0 ≡ (bit_at a 0 && bit_at b 0)
+first_parity a b = grind_qf only
+
+later_parity : (a b place : ℕ)
+    → parity a b (suc place)
+      ≡ not (beq (parity a (b / 2) place) (bit_at a (suc place) && bit_at b 0))
+later_parity a b place =
+    let term : ℕ → Bool = λ i. bit_at a i && bit_at b (suc place - i) in
+    let lower : ℕ → Bool = λ i. bit_at a i && bit_at (b / 2) (place - i) in
+    let top : term (suc place) ≡ (bit_at a (suc place) && bit_at b 0) =
+      ap (λ it. bit_at a (suc place) && bit_at b it) {y = 0} (omega only) in
+    let below : count_places (suc place) term ≡ count_places (place + 1) lower =
+      same_count (suc place) term lower (λ i is_lower.
+        ap (λ it. bit_at a i && bit_at b it) {y = suc (place - i)} (omega only is_lower)
+        ∙ ap (λ it. bit_at a i && eqb (it % 2) 1) (div-two-pow-suc b (place - i)))
+      ∙ ap (λ it. count_places it lower) {x = suc place} (omega only) in
+    ap (λ it. eqb (count_places it term % 2) 1) {y = suc (suc place)} (omega only)
+    ∙ ap₂ (λ is_set rest. eqb ((cond is_set 1 0 + rest) % 2) 1) top below
+    ∙ one_more (bit_at a (suc place) && bit_at b 0) (count_places (place + 1) lower)
+  where
+    one_more : (c : Bool) (n : ℕ) → eqb ((cond c 1 0 + n) % 2) 1 ≡ not (beq (eqb (n % 2) 1) c)
+    one_more _ _ = grind_qf only
+
+pub times_nothing : (count a : ℕ) → 0 ≡ carryless_product count a 0
+times_nothing count a = is_from_places count 0 _ (two-pow-pos count) λ place _.
+    zero-test_bit place
+    ∙ sym (
+        ap (λ it. eqb (it % 2) 1)
+          (same_count (place + 1) _ (λ _. false)
+              (λ i _. grind_qf only (zero-test_bit (place - i), test_bit_def 0 (place - i)))
+            ∙ all_alike (place + 1) false))
+
+pub one_bit_more : (count a b : ℕ)
+    → a < 2 ^ count
+    → bit_xor (carryless_product count a (b / 2) * 2 % 2 ^ count) (cond (bit_at b 0) a 0)
+      ≡ carryless_product count a b
+one_bit_more count a b is_below =
+    is_from_places count _ _
+      (bit_xor-lt-two-pow count _ _ (mod-lt _ (two-pow-pos count))
+        (grind_qf only (is_below, two-pow-pos count)))
+      each
+  where
+    each : (place : ℕ)
+        → place < count
+        → test_bit
+            (bit_xor (carryless_product count a (b / 2) * 2 % 2 ^ count) (cond (bit_at b 0) a 0))
+            place
+          ≡ parity a b place
+    each zero is_inside =
+        simp digit_laws (grind_qf only (is_inside, first_parity a b, test_bit_def a 0))
+    each (suc place) is_inside =
+        let earlier = bit_from_places count (parity a (b / 2)) place (omega only is_inside) in
+        simp digit_laws
+          (grind_qf only (is_inside, earlier, later_parity a b place, test_bit_def a (suc place)))
+
+unfoldable product : (a b : ℕ) → ℕ
+product = carryless_product 128
+
+low_xor : (high low n : ℕ)
+    → (low < 2 ^ 64) × (n < 2 ^ 64)
+    → high * 2 ^ 64 + bit_xor low n ≡ bit_xor (high * 2 ^ 64 + low) n
+low_xor high low n are_words =
+    rw (← mul-two-pow-bit_or 64 high low are_words.0,
+        ← mul-two-pow-bit_or 64 high _ (bit_xor-lt-two-pow 64 low n are_words.0 are_words.1),
+        ← mod-eq_of_lt are_words.1)
+      (eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf)
+
+top_bit : (y done left : ℕ)
+    → done + suc left ≡ 64
+    → is_negative true (wrap (y * 2 ^ done)) ≡ bit_at (y / 2 ^ left) 0
+top_bit y done left adds_up =
+    let word = y * 2 ^ done % 2 ^ 64 in
+    let by_bit : is_negative true word ≡ test_bit word 63 = grind_qf only (test_bit_def word 63) in
+    let same : test_bit word 63 ≡ test_bit (y / 2 ^ left) 0 =
+      simp digit_laws (grind_qf only adds_up) in
+    by_bit ∙ same ∙ test_bit_def (y / 2 ^ left) 0
+
+-- One pass doubles both words, and adds the first factor if the next bit is set.
+next_product : (x y low high done left : ℕ)
+    → (x < 2 ^ 64) × (low < 2 ^ 64) × (high < 2 ^ 64)
+    → done + suc left ≡ 64
+    → high * 2 ^ 64 + low ≡ product x (y / 2 ^ suc left)
+    → wrap (high + high + bit (leb (2 ^ 64) (low + low + 0))) * 2 ^ 64
+        + bit_xor (wrap (low + low + 0)) (bit_and (fill true (wrap (y * 2 ^ done))) x)
+      ≡ product x (y / 2 ^ left)
+unfolding product
+next_product x y low high done left are_words adds_up so_far =
+    let is_set = bit_at (y / 2 ^ left) 0 in
+    let doubled : wrap (high + high + bit (leb (2 ^ 64) (low + low + 0))) * 2 ^ 64
+          + wrap (low + low + 0)
+        ≡ (high * 2 ^ 64 + low) * 2 % 2 ^ 128 =
+      grind_qf only are_words in
+    let halved : y / 2 ^ suc left ≡ y / 2 ^ left / 2 =
+      ap (λ it. y / it) (pow-suc 2 left) ∙ sym (div-div-eq-div-mul y (2 ^ left) 2) in
+    let added : bit_and (fill true (wrap (y * 2 ^ done))) x ≡ cond is_set x 0 =
+      masked _ x are_words.0 ∙ ap (λ it. cond it x 0) (top_bit y done left adds_up) in
+    low_xor _ _ _
+      (omega only, omega only (are_words, bit_and-le_right (fill true (wrap (y * 2 ^ done))) x))
+    ∙ ap₂ bit_xor
+        (doubled ∙ ap (λ it. it * 2 % 2 ^ 128) (so_far ∙ ap (carryless_product 128 x) halved)) added
+    ∙ one_bit_more 128 x (y / 2 ^ left) (omega only are_words)
+
+no_product : (x y : ℕ) → y < 2 ^ 64 → 0 ≡ product x (y / 2 ^ 64)
+unfolding product
+no_product x y is_word =
+    times_nothing 128 x ∙ ap (carryless_product 128 x) {x = 0} (omega only is_word)
+
+whole_product : (x y left : ℕ) → left ≡ 0 → product x (y / 2 ^ left) ≡ carryless_product 128 x y
+unfolding product
+whole_product x y _ is_done =
+    ap (carryless_product 128 x) (ap (λ it. y / 2 ^ it) is_done ∙ div-one y)
+
+multiplying_changes : (s t : Core)
+    → kept t ≡ kept s
+    → map t.register [ Rsp, Rbp, Rbx, R9, R10, R11, R12, R13, R14, R15 ]
+      ≡ map s.register [ Rsp, Rbp, Rbx, R9, R10, R11, R12, R13, R14, R15 ]
+    → Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R8 ] s t
+multiplying_changes s t keeps same = record { keeps = keeps; others = each }
+  where
+    each : (r : Register)
+        → is_among r [ Rax, Rcx, Rdx, Rsi, Rdi, R8 ] ≡ false
+        → t.register r ≡ s.register r
+    each Rax never = absurd (cc only never)
+    each Rcx never = absurd (cc only never)
+    each Rdx never = absurd (cc only never)
+    each Rsi never = absurd (cc only never)
+    each Rdi never = absurd (cc only never)
+    each R8 never = absurd (cc only never)
+    each _ _ = cc only same
+
+record Multiplying (start : Core) (done left : ℕ) (s : Core) : Type 0 where
+  changes : Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R8 ] start s
+  adds_up : done + left ≡ 64
+  has_left : s.register R8 ≡ left
+  has_first : s.register Rdi ≡ start.register Rax
+  has_second : s.register Rcx ≡ wrap (start.register Rcx * 2 ^ done)
+  has_product :
+      s.register Rdx * 2 ^ 64 + s.register Rax
+      ≡ product (start.register Rax) (start.register Rcx / 2 ^ left)
+
+abbrev AddIfSet : Fragment → Fragment
+AddIfSet Rest =
+    Is (Alu Add Rax (Reg Rax))
+    ▹ Is (Alu Adc Rdx (Reg Rdx))
+    ▹ SignOf Rsi Rcx true
+    ▹ Is (Alu And Rsi (Reg Rdi))
+    ▹ Is (Alu Xor Rax (Reg Rsi))
+    ▹ Rest
+
+abbrev MultiplyLoop : (again : Label) → Fragment
+MultiplyLoop again =
+    Binds again
+    ▹ AddIfSet (
+        Is (Alu Add Rcx (Reg Rcx))
+        ▹ Is (Alu Sub R8 (small 1))
+        ▹ JumpWhen R8 NotEqual (small 0) again)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} (Rest : Fragment) where
+  run_add_if_set :
+      AddIfSet Rest at from to
+      → ((middle : ℕ) (t : Core)
+          → Rest at middle to
+          → Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R8 ] s t
+          → (t.register Rcx ≡ s.register Rcx)
+            × (t.register Rdi ≡ s.register Rdi)
+            × (t.register R8 ≡ s.register R8)
+          → (let (low, high) : ℕ × ℕ = (s.register Rax, s.register Rdx) in
+              (t.register Rdx ≡ wrap (high + high + bit (leb (2 ^ 64) (low + low + 0))))
+              × (t.register Rax
+                  ≡ bit_xor
+                      (wrap (low + low + 0))
+                      (bit_and (fill true (s.register Rcx)) (s.register Rdi))))
+          → At aim tree h middle t)
+      → At aim tree h from s
+  run_add_if_set code rest =
+      let tail = code.rest.rest.rest in
+      go code.first tt tt refl (
+        go code.rest.first refl tt refl (
+          run_sign_of at _ _ _ true code.rest.rest.first λ _. go tail.first tt tt refl (
+            go tail.rest.first tt tt refl (
+              rest _ _ tail.rest.rest (multiplying_changes _ _ refl refl) (refl, refl, refl)
+                (refl, refl)))))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (from to : ℕ) (start : Core) (again : Label) (code : MultiplyLoop again at from to)
+    (rest : (done left : ℕ) (t : Core)
+      → left ≡ 0
+      → Multiplying start done left t
+      → At aim tree h to t) where
+  run_pass : (done left : ℕ) (s : Core)
+      → Multiplying start done (suc left) s
+      → (0 < left → (t : Core) → Multiplying start (suc done) left t → At aim tree h from t)
+      → At aim tree h from s
+  run_pass done left s state repeat = assuming λ _ words. at_address code.first.0 (
+      run_add_if_set at _ code.rest λ _ t close to_t in_t added.
+        let has_left : wrap (t.register R8 + negate (1 + 0)) ≡ left =
+          omega only (in_t.2, state.has_left, state.adds_up) in
+        let after : (u : Core)
+            → Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R8 ] t u
+            → (u.register R8 ≡ left)
+              × (u.register Rdi ≡ t.register Rdi)
+              × (u.register Rax ≡ t.register Rax)
+              × (u.register Rdx ≡ t.register Rdx)
+              × (u.register Rcx ≡ wrap (t.register Rcx + t.register Rcx + 0))
+            → Multiplying start (suc done) left u =
+          λ u to_u in_u. record {
+            changes = changes_twice state.changes (changes_twice to_t to_u);
+            adds_up = omega only state.adds_up;
+            has_left = in_u.0;
+            has_first = in_u.1 ∙ in_t.1 ∙ state.has_first;
+            has_second = omega only (in_u.4, in_t.0, state.has_second,
+                ap (λ it. start.register Rcx * it) (pow-suc 2 done));
+            has_product =
+                rw (in_u.2, in_u.3, added.0, added.1, state.has_second, ← state.has_first)
+                  (next_product (s.register Rdi) (start.register Rcx) (s.register Rax)
+                    (s.register Rdx) done left
+                    (words.register Rdi, words.register Rax, words.register Rdx) state.adds_up
+                    (rw state.has_first state.has_product));
+          } in
+        go close.first tt tt refl (
+          go close.rest.first tt tt refl (
+            go close.rest.rest.first tt tt refl (
+              go_branch NotEqual again close.rest.rest.rest refl
+                (λ is_more. at_address (sym code.first.1) (
+                  repeat (grind_qf only (is_more, has_left)) _ (
+                    after _ (multiplying_changes _ _ refl refl)
+                      (has_left, refl, refl, refl, refl))))
+                λ is_done. rest (suc done) left _ (grind_qf only (is_done, has_left)) (
+                  after _ (multiplying_changes _ _ refl refl)
+                    (has_left, refl, refl, refl, refl))))))
+
+  run_multiplying :
+      (left done : ℕ) (s : Core) → Multiplying start done (suc left) s → At aim tree h from s
+  run_multiplying zero done s state = run_pass done 0 s state λ never. absurd (omega only never)
+  run_multiplying (suc left) done s state =
+      run_pass done (suc left) s state λ _. run_multiplying left (suc done)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  pub run_move_by_mask : (deposits : Bool)
+      → MoveByMask deposits at from to
+      → ((t : Core)
+          → Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R11 ] s t
+          → t.register Rax
+            ≡ cond deposits
+                (deposited 64 (s.register Rax) (s.register Rcx))
+                (extracted 64 (s.register Rax) (s.register Rcx))
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_move_by_mask deposits code rest = assuming λ _ words.
+      let body = code.code.code.code in
+      go body.first tt tt refl (
+        go body.rest.first tt tt refl (
+          go body.rest.rest.first tt tt refl (
+            run_moving at aim tree h _ to s deposits code.label code.code.label code.code.code.label
+              body.rest.rest.rest (words.register Rcx)
+              (λ t state. rest t state.changes state.has_moved) 64 0 _ refl
+              (record {
+                changes = moving_changes _ _ refl refl;
+                has_source = refl;
+                has_mask = omega only;
+                has_packed = refl;
+                has_moved = grind_qf only;
+              }))))
+
+  pub run_carryless_product :
+      CarrylessProduct at from to
+      → ((t : Core)
+          → Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R8 ] s t
+          → t.register Rdx * 2 ^ 64 + t.register Rax
+            ≡ carryless_product 128 (s.register Rax) (s.register Rcx)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_carryless_product code rest = assuming λ _ words.
+      let body = code.code in
+      go body.first tt tt refl (
+        go body.rest.first tt tt refl (
+          go body.rest.rest.first tt tt refl (
+            go body.rest.rest.rest.first tt tt refl (
+              run_multiplying at aim tree h _ to s code.label body.rest.rest.rest.rest
+                (λ _ left t is_done state.
+                  rest t state.changes (state.has_product ∙ whole_product _ _ left is_done))
+                63 0 _
+                (record {
+                  changes = multiplying_changes _ _ refl refl;
+                  adds_up = refl;
+                  has_left = refl;
+                  has_first = refl;
+                  has_second = omega only (words.register Rcx);
+                  has_product = no_product _ _ (words.register Rcx);
+                })))))

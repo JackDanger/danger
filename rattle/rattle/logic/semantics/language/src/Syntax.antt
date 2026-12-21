@@ -1,0 +1,405 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The syntax of MIR, the language that source is lowered to, proved in and compiled from.
+--
+-- Expressions don't nest, and control flow is structured.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleIeee.Arithmetic use Rounding
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use ℤ
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌
+from std.Option use Option, none
+
+-- Each identifies an item in the whole program. The compiler uses the hash of the item's path.
+abbrev pub FunctionId : Type 0
+FunctionId = ℕ
+
+abbrev pub TypeId : Type 0
+TypeId = ℕ
+
+abbrev pub TraitId : Type 0
+TraitId = ℕ
+
+abbrev pub ImplId : Type 0
+ImplId = ℕ
+
+abbrev pub StaticId : Type 0
+StaticId = ℕ
+
+-- An item's generic parameters and terms are numbered from zero, with the parameters first.
+abbrev pub TermIndex : Type 0
+TermIndex = ℕ
+
+-- A function's parameters and variables are numbered from zero, with the parameters first.
+abbrev pub Local : Type 0
+Local = ℕ
+
+pub data IntTy : Type 0 where
+  u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 : IntTy
+
+-- A pointer's type doesn't say what it points to. References and function pointers are `non_null`.
+pub data Ty : Type 0 where
+  unit bool usize isize raw_pointer non_null : Ty
+  int : IntTy → Ty
+  float : Format → Ty  -- `f32` or `f64`, with every bit pattern
+  maybe_nan : Format → Ty  -- that format's numbers, and one NaN that has no bits
+  array : Ty → (length : ℕ) → Ty
+  simd : (lane : Ty) (count : ℕ) → Ty  -- a vector of scalars, whose count is a power of two
+  named : TypeId → Ty
+  maybe_uninit : Ty → Ty  -- any bytes, with that type's size and alignment
+  generic : TermIndex → Ty
+
+-- A type, a const argument, or a witness that a type meets a bound. A term's parts are earlier
+-- terms, so a part that is used many times is still written once.
+pub data Term : Type 0 where
+  type_term : Ty → Term
+  named_term : TypeId → (arguments : List TermIndex) → Term
+  const_term : ℕ → Term
+  array_term : (element length : TermIndex) → Term
+  simd_term : (lane count : TermIndex) → Term
+  impl_term : ImplId → (arguments : List TermIndex) → Term
+  -- A witness's associated type, or the witness of one of its supertraits.
+  part_term : (witness : TermIndex) (index : ℕ) → Term
+  -- A witness with more arguments. A generic associated type is a part that is applied like this.
+  apply_term : (witness : TermIndex) (arguments : List TermIndex) → Term
+
+pub record Generics : Type 0 where
+  pub parameter_count : ℕ
+  pub terms : List Term
+
+pub data Operand : Type 0 where
+  copy : Local → Operand
+  -- In two's complement, or a float's pattern. Zero also stands for `()`, `false` and an
+  -- uninitialized `maybe_uninit`.
+  constant : Ty → (bits : ℕ) → Operand
+
+-- A place is in memory. A local is just a value, and has no address.
+pub data Place : Type 0 where
+  deref : (pointer : Operand) → Ty → Place
+  field_of : Place → (variant index : ℕ) → Place
+  element_of : Place → (index : Operand) → Place
+  -- The place of the same type that is `count` of them further on, as in a slice. The count is a
+  -- `usize` or an `isize`, and the address wraps.
+  further : Place → (count : Operand) → Place
+  unaligned : Place → Place  -- it and its parts may be at any address
+
+-- A table is a witness as a run-time value. A `dyn` is a data pointer and a pointer to a table.
+-- Code may call through a table, compare it or read a size from it. Passing it as a generic
+-- argument faults, so only `with_witness` opens a `dyn`.
+pub data GenericArg : Type 0 where
+  known : TermIndex → GenericArg
+  from_table : (pointer : Operand) → GenericArg
+  table_part : (pointer : Operand) (index : ℕ) → GenericArg  -- its `Self`, or a supertrait
+
+pub data FunctionRef : Type 0 where
+  function : FunctionId → List GenericArg → FunctionRef
+  -- The trait fixes how the method is called, so a witness of any other faults.
+  method : (witness : GenericArg) → TraitId → (index : ℕ) → List GenericArg → FunctionRef
+  -- Rattle's function pointers and C's are called differently, so each faults on the other's.
+  indirect indirect_c : (pointer : Operand) → FunctionRef
+
+-- What arithmetic does with an integer that is out of range, or with a NaN.
+pub data Mode : Type 0 where
+  strict : Mode  -- it faults, except that a `maybe_nan` has a NaN to give
+  wrapping saturating : Mode  -- for integers
+  any_nan : Mode  -- for floats: the result is a `float`, and a NaN gets any NaN's bits
+
+pub data UnaryOp : Type 0 where
+  neg not : UnaryOp
+  abs : Mode → UnaryOp  -- of a signed number. A float's takes `strict`, and keeps a NaN
+  leading_zeros trailing_zeros count_ones : UnaryOp  -- these give the operand's own type
+  swap_bytes reverse_bits : UnaryOp
+  -- The rest are for floats. `canonical` gives a `float`, with one fixed NaN for every NaN.
+  is_nan canonical : UnaryOp
+  sqrt : Mode → UnaryOp
+  to_whole : Mode → Rounding → UnaryOp
+
+pub data BinaryOp : Type 0 where
+  add sub mul div rem : Mode → BinaryOp
+  min max : Mode → BinaryOp  -- a tie gives the first, and a NaN gives way to a number
+  minimum maximum : Mode → BinaryOp  -- of floats: a NaN wins, and -0 is below +0
+  copy_sign : BinaryOp
+  bit_and bit_or bit_xor bit_nand : BinaryOp
+  shl shr : Mode → BinaryOp  -- `wrapping` takes the amount modulo the width
+  rotate_left rotate_right : BinaryOp
+  bit_deposit bit_extract : BinaryOp  -- the mask is second
+  carryless_mul : BinaryOp
+  eq ne lt le gt ge : BinaryOp  -- pointers compare by address
+  three_way : BinaryOp  -- of integers or pointers: -1, 0 or 1, as an `i8`
+
+-- Integer arithmetic with two results. `Operators.antt` has the operands.
+pub data WideOp : Type 0 where
+  overflowing_add overflowing_sub overflowing_mul widening_mul widening_carryless_mul : WideOp
+
+-- As in C, each takes the pointer to write, a pointer to read or a `u8` to fill with, and a number
+-- of bytes. `compare_bytes` reads both, and gives -1, 0 or 1 as an `i8`.
+pub data BulkOp : Type 0 where
+  copy_bytes copy_nonoverlapping fill_bytes compare_bytes : BulkOp
+
+pub data Ordering : Type 0 where
+  acquire_release seq_cst : Ordering
+
+-- `Intrinsics.antt` has the operands and meaning of each.
+pub data Intrinsic : Type 0 where
+  wide : WideOp → (pair : Ty) → Intrinsic  -- gives a struct of two fields
+  funnel_shl funnel_shr : Intrinsic
+  select repeat black_box : Ty → Intrinsic
+  transmute : (from to : Ty) → Intrinsic
+  prefetch spin_loop : Intrinsic
+  offset distance : Intrinsic
+  addr with_addr expose_provenance with_exposed_provenance : Intrinsic
+  map_pages unmap_pages remap_pages : Intrinsic
+  map_file advise_file : Intrinsic
+  atomic_load atomic_store swap compare_exchange : Ordering → Ty → Intrinsic
+  fetch : BinaryOp → Ordering → Ty → Intrinsic  -- one step or a loop, by target
+  fence : Intrinsic  -- always `seq_cst`
+  spawn wait wake : Intrinsic
+  system_call : (name : String) → Intrinsic  -- only a backend knows its number
+
+-- An operator carries its first operand's type. The amount of a shift or a rotation may have
+-- another, and the two kinds of float or of pointer can be mixed.
+pub data Rvalue : Type 0 where
+  operand : Operand → Rvalue
+  unary : UnaryOp → Ty → Operand → Rvalue
+  binary : BinaryOp → Ty → (left right : Operand) → Rvalue
+  mul_add : Mode → Ty → (a b c : Operand) → Rvalue  -- a * b + c, rounded once
+  -- The first never changes the number. `Operators.antt` has the rules.
+  cast truncating_cast saturating_cast bit_cast : (from to : Ty) → Operand → Rvalue
+  rounding_cast : Mode → (from to : Ty) → Operand → Rvalue
+  -- From `maybe_nan` to `float`. The NaN gets any NaN's bits, chosen afresh at each use.
+  choose_bits : Format → Operand → Rvalue
+  -- Structs, enums, arrays and vectors as values. All but an enum have the one variant 0.
+  construct : Ty → (variant : ℕ) (fields : List Operand) → Rvalue
+  extract : Operand → (variant index : ℕ) → Rvalue
+  variant_of : Operand → Rvalue
+  load address_of variant_at : Place → Rvalue
+  size_of align_of : Ty → Rvalue
+  size_from align_from : GenericArg → Rvalue
+  const_value : TermIndex → Rvalue
+  -- Whether two witnesses of `Any` are the same. An `any::TypeId` is the table of one, since
+  -- different source types, such as all references, can share a MIR type.
+  is_same : GenericArg → GenericArg → Rvalue
+  function_pointer : FunctionRef → Rvalue
+  -- A bare code address, which has no room for generic arguments.
+  c_function_pointer : FunctionId → Rvalue
+  table_pointer : (witness : TermIndex) → Rvalue
+  static_pointer thread_local_pointer : StaticId → Rvalue
+  intrinsic : Intrinsic → List Operand → Rvalue
+
+-- Which lanes are active.
+pub data Mask : Type 0 where
+  true_lanes : Operand → Mask  -- of a vector of `bool`s, as a comparison gives
+  top_bits : Operand → Mask  -- of a vector of integers
+  set_bits : Operand → Mask  -- of an unsigned integer that has a bit for each lane
+  first_lanes : (count : Operand) → Mask
+
+-- `Vectors.antt` has the meanings. In `each_lane`, in `select` and as a fallback, a scalar stands
+-- for itself in every lane.
+pub data VectorOp : Type 0 where
+  each_lane : Rvalue → VectorOp  -- a scalar copy, operator, cast, funnel shift or address intrinsic
+  all_ones_if : Rvalue → VectorOp  -- a test in each lane, as an integer of all ones or zero
+  lane_indices : VectorOp  -- the integers 0, 1, 2 and so on, which have to fit the lane type
+  select : Mask → (on_true on_false : Operand) → VectorOp
+  fold : BinaryOp → (start lanes : Operand) → VectorOp  -- from a scalar, and then lane 0 up
+  -- Moving lanes. An index past the end faults, except in `swizzle`.
+  get_lane : (lanes index : Operand) → VectorOp
+  set_lane : (lanes index value : Operand) → VectorOp
+  shuffle : (first second : Operand) (indices : List ℕ) → VectorOp  -- into `first`, then `second`
+  shuffle_by : (first second indices : Operand) → VectorOp
+  -- Each index picks an integer from the table, or from its own block of it. Past the end it is 0.
+  swizzle : (block : Option ℕ) (table indices : Operand) → VectorOp
+  -- Conversions.
+  to_bools : Mask → VectorOp
+  to_bitmask : Operand → VectorOp  -- a `u64`, from up to 64 `bool`s or integers' top bits
+  from_array to_array : Operand → VectorOp
+  reinterpret : Operand → VectorOp  -- as if stored, then loaded as another vector of its size
+  -- Memory, from one pointer or from a vector of them. These go from lane 0 up, and touch only the
+  -- lanes where the mask is true, so the others needn't exist.
+  masked_load gather : Mask → (pointer fallback : Operand) → VectorOp
+  masked_store scatter : Mask → (pointer source : Operand) → VectorOp
+  -- Steps that processors have instructions for.
+  sha256_rounds : (state words : Operand) → VectorOp
+  sha256_schedule : (words : Operand) → VectorOp
+
+abbrev pub works_on_lanes : Rvalue → Bool
+works_on_lanes (operand _) = true
+works_on_lanes (unary _ _ _) = true
+works_on_lanes (binary _ _ _ _) = true
+works_on_lanes (mul_add _ _ _ _ _) = true
+works_on_lanes (cast _ _ _) = true
+works_on_lanes (truncating_cast _ _ _) = true
+works_on_lanes (saturating_cast _ _ _) = true
+works_on_lanes (rounding_cast _ _ _ _) = true
+works_on_lanes (bit_cast _ _ _) = true
+works_on_lanes (choose_bits _ _) = true
+works_on_lanes (intrinsic offset _) = true
+works_on_lanes (intrinsic addr _) = true
+works_on_lanes (intrinsic with_addr _) = true
+works_on_lanes (intrinsic expose_provenance _) = true
+works_on_lanes (intrinsic with_exposed_provenance _) = true
+works_on_lanes (intrinsic funnel_shl _) = true
+works_on_lanes (intrinsic funnel_shr _) = true
+works_on_lanes _ = false
+
+-- The operators that an atomic can apply, none of which can fault.
+abbrev pub can_fetch : BinaryOp → Bool
+can_fetch (add wrapping) = true
+can_fetch (sub wrapping) = true
+can_fetch bit_and = true
+can_fetch bit_or = true
+can_fetch bit_xor = true
+can_fetch bit_nand = true
+can_fetch (min strict) = true
+can_fetch (max strict) = true
+can_fetch _ = false
+
+pub data AbortKind : Type 0 where
+  user_abort stack_overflow heap_overflow : AbortKind
+  -- A type has no layout, or a term has no value. Generic code is proved without ruling
+  -- this out.
+  type_overflow : AbortKind
+  table_overflow : AbortKind  -- there is no room for a table that is built at run time
+
+mutual
+  pub data Statement : Type 0 where
+    assign : Local → Rvalue → Statement
+    store : Place → Operand → Statement
+    vector : (destination : Local) → VectorOp → Statement
+    bulk : (destination : Local) → BulkOp → List Operand → Statement
+    call : (destination : Local) → FunctionRef → (arguments : List Operand) → Statement
+    -- Loads one of a witness's constants. A witness of another trait faults.
+    read_constant : (destination : Local) (witness : GenericArg) → TraitId → (index : ℕ) → Statement
+    -- Runs a body with `pointer` set to fresh stack memory. A variable whose address is taken lives
+    -- there.
+    with_storage : (pointer : Local) → Ty → Body → Statement
+    -- Runs a body that has a table's witness as one more generic argument. So its variables can
+    -- have types that a `dyn` hides. The witness, terms and variables are numbered on from those
+    -- outside. A witness of another trait faults.
+    with_witness :
+        (table : Operand) → TraitId → List Term → (variables : List Ty) → Body → Statement
+    cond : (condition : Operand) (on_true on_false : Body) → Statement
+    switch : Operand → Arms → Statement
+    block : Body → Statement
+    loop : Body → Statement  -- repeats until something leaves it
+    -- Jumps to the end of an enclosing block or the top of an enclosing loop, counting from 0 for
+    -- the innermost.
+    exit : (depth : ℕ) → Statement
+    return : Operand → Statement
+    label : ℕ → Statement  -- does nothing, but a coroutine can be resumed here
+    abort : AbortKind → Statement
+    unreachable : Statement
+
+  pub data Body : Type 0 where
+    skip : Body
+    seq : Statement → Body → Body
+
+  -- A switch takes the first arm whose keys include the integer's bits.
+  pub data Arms : Type 0 where
+    arm : (keys : List ℕ) → Body → Arms → Arms
+    otherwise : Body → Arms
+
+infixr 20 ◌⨾◌
+pattern abbrev pub ◌⨾◌ : Statement → Body → Body
+first ⨾ rest = seq first rest
+
+pub record Function : Type 0 where
+  pub generics : Generics
+  pub parameters : List Ty
+  pub result : Ty
+  pub variables : List Ty
+  pub body : Body
+
+abbrev pub local_types : Function → List Ty
+local_types f = f.parameters ++ f.variables
+
+-- Where a type's variants lie, apart from their fields' order.
+pub data Form : Type 0 where
+  -- As `best_plan` picks, or after a tag in front, each variant where its own alignment allows.
+  rust : Form
+  -- As `repr(C)` on an enum: a tag in front, and then every variant at one offset, the tag's size
+  -- rounded up to the largest variant's alignment, as a union of them would be.
+  c_payloads : Form
+  -- A `union`: every variant at offset 0 with no tag, each usually one field. Any bytes of its
+  -- size are a value, so reading a field reinterprets the bytes that the last write left.
+  overlaid : Form
+
+-- What a type asks of its layout. A variant that a list leaves out gets the default.
+pub record Repr : Type 0 where
+  -- Each variant's field numbers, in their order in memory. The default is by number. So a new
+  -- private field can go anywhere without renumbering the public ones.
+  pub orders : List (List ℕ)
+  pub discriminants : List ℤ  -- what a tag in front holds. The default is the variant's index
+  pub tag : Option IntTy  -- as `repr(u8)`: there is always a tag in front, of this size
+  pub align : ℕ  -- the least alignment
+  -- For a struct of one integer, such as `NonZero`: the first and last valid value, read as unsigned.
+  -- The rest are its niche. The last may be too large, which suits a `usize` on every target.
+  pub valid : Option (ℕ × ℕ)
+  -- As `repr(packed(n))`: no field is aligned to more than this, nor is the type.
+  pub pack : Option ℕ
+  pub form : Form
+
+abbrev pub default_repr : Repr
+default_repr = record {
+  orders = [];
+  discriminants = [];
+  tag = none;
+  align = 1;
+  valid = none;
+  pack = none;
+  form = Form.rust;
+}
+
+-- An enum lists the fields of each variant. A struct is an enum with one variant.
+pub record TypeDefinition : Type 0 where
+  pub generics : Generics
+  pub variants : List (List Ty)
+  pub repr : Repr
+  pub hides_niche : Bool  -- for a cell, whose bytes can change while an enum around it is matched
+
+-- A constant can't be computed from a generic parameter, so building a table runs no code.
+pub data ImplConstant : Type 0 where
+  in_static : StaticId → ImplConstant  -- a read-only one
+  -- A constant of one of the impl's own witness parameters, as in `const N: u8 = T::N`.
+  forwarded : (parameter : TermIndex) → TraitId → (index : ℕ) → ImplConstant
+  const_parameter : TermIndex → ImplConstant  -- as in `const N: usize = M`
+
+-- A method is a function with its first generic arguments. A call supplies the rest.
+pub record Impl : Type 0 where
+  pub trait : TraitId
+  pub generics : Generics
+  pub parts : List TermIndex  -- `Self`, associated types and supertraits, in the trait's order
+  pub constants : List ImplConstant
+  pub methods : List (FunctionId × List TermIndex)
+
+-- Each thread gets its own copy on first use, filled with zeros. It has no destructor.
+pub record ThreadLocal : Type 0 where
+  pub terms : List Term
+  pub type : Ty
+
+-- A value that the defining crate has already computed.
+mutual
+  pub data Constant : Type 0 where
+    scalar_constant : Ty → (bits : ℕ) → Constant
+    aggregate_constant : Ty → (variant : ℕ) → Constants → Constant
+    repeat_constant : Ty → (count : ℕ) (element : Constant) → Constant
+    function_constant : FunctionId → List TermIndex → Constant
+    table_constant : (witness : TermIndex) → Constant
+    static_constant : StaticId → (offset : ℕ) → Constant
+
+  pub data Constants : Type 0 where
+    no_constants : Constants
+    next_constant : Constant → Constants → Constants
+
+-- Statics never overlap. So lowering may put several constants in one, but a linker can't merge
+-- two. No static is generic.
+pub record Static : Type 0 where
+  pub id : StaticId
+  pub terms : List Term
+  pub type : Ty
+  pub initial : Constant
+  pub writable : Bool

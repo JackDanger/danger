@@ -1,0 +1,274 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What lowering proves: MIR moves, and then Mid's function follows with any junk.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.o3_interface.specs.Boundary use
+    AfterCall, AtCall, AtReturn, HasOpened, HasStopped, IsAtEntry, IsReadyFor, Overflows,
+    entry_words
+from Rattle.o3_interface.specs.Frame use
+    CpuOf, Frame, Scene, Shows, frame_at, is_spill, processor_of, space, top
+from Rattle.o3_interface.specs.Held use Held, memory_of, ◌≼◌
+from Rattle.o3_interface.specs.Names use Action, AreOrderly, Names, is_jump, to_symbol
+from Rattle.wide_run.specs.Run use Act, AreWords, Bytes, Fun, Junk, Mem, Space, call, go, ret
+from RattleFunction.Agreement use is_private
+from RattleFunction.Frames use Frame as StackFrame
+from RattleFunction.Function use CallsThen
+from RattleFunction.Operations use is_readable, is_writable
+from RattleFunction.Processor use in_cache
+from RattleFunction.Simulation use IsValid, Reaches, State, the_cache
+from RattleLanguage.Bytes use in_range
+from RattleLemmas.Memory use readable, unmapped, writable
+use RattleMachine.History
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory
+from RattleTables.Stored use Tables
+from native.Bool use leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- All of a `State` but the processor.
+pub record MirState : Type 0 where
+  pub thread : Thread
+  pub memory : Memory
+  pub frames : List StackFrame
+  pub touched : List History.Access
+  pub steps : ℕ
+  pub tables : Tables
+
+mod _ (scene : Scene) where
+  abbrev pub mir_of : State (processor_of scene) → MirState
+  mir_of now = record {
+    thread = now.thread;
+    memory = now.memory;
+    frames = now.frames;
+    touched = now.touched;
+    steps = now.steps;
+    tables = now.tables;
+  }
+
+  abbrev pub beside : MirState → CpuOf scene → (instructions : ℕ) → State (processor_of scene)
+  beside now cpu instructions = record {
+    thread = now.thread;
+    memory = now.memory;
+    frames = now.frames;
+    touched = now.touched;
+    steps = now.steps;
+    cpu = cpu;
+    tables = now.tables;
+    instructions = instructions;
+  }
+
+  abbrev pub Soon : (State (processor_of scene) → Type 0) → State (processor_of scene) → Type 0
+  Soon = Reaches (processor_of scene) scene.host.setting
+
+  -- Only MIR moves.
+  abbrev pub Ahead : (Then : MirState → Type 0) → MirState → CpuOf scene → Type 0
+  Ahead Then now cpu =
+      (count : ℕ) → Soon (λ later. (later.cpu ≡ cpu) × Then (mir_of later)) (beside now cpu count)
+
+  abbrev pub may_read : MirState → (address : ℕ) → Bool
+  may_read now address =
+      is_readable scene.host.setting now.memory now.touched address
+      || in_cache scene.host.setting.image address
+        && (the_cache (processor_of scene) scene.host.setting).is_fixed now.tables address
+
+abbrev pub EveryStep : {S : Type 0} → (S → Bytes → Type 0) → Act S → Type 0
+EveryStep Then (go next after) = (junk : Junk) → Then (next junk) after.at
+EveryStep _ _ = ⊥
+
+-- With any junk and no call, the function gets to the goal.
+pub data Leads (where_ : Space) (f : Fun) (held : Held) (Goal : f.S → Bytes → Type 0)
+    : f.S → Bytes → Type 0 where
+  leads_now : {s : f.S} {bytes : Bytes} → Goal s bytes → Leads where_ f held Goal s bytes
+  leads_later : {s : f.S} {bytes : Bytes} (next : Junk → f.S) (after : Mem)
+      → f.act s (memory_of where_ held bytes) ≡ go next after
+      → ((junk : Junk) → Leads where_ f held Goal (next junk) after.at)
+      → Leads where_ f held Goal s bytes
+
+-- The two are compared at these points, such as the heads of loops.
+pub record Points (f : Fun) : Type 1 where
+  pub At : MirState → Type 0
+  pub Related : {now : MirState} → At now → f.S → Bytes → Type 0
+
+mod _ {scene : Scene} (frame : Frame scene) where
+  -- Mid holds all that an instruction may access, but for the spills.
+  abbrev pub held_at : MirState → Held
+  held_at now address = cond (is_spill frame address || leb (2 ^ 64) address) unmapped (
+      cond (is_writable scene.host.setting now.memory now.touched address) writable
+        (cond (may_read scene now address) readable unmapped))
+
+  abbrev pub memory_at : MirState → Bytes → Mem
+  memory_at now = memory_of (space frame) (held_at now)
+
+  abbrev pub SpillsArePrivate : Memory → Type 0
+  SpillsArePrivate memory =
+      (address : ℕ)
+      → is_spill frame address ≡ true
+      → is_private scene.host.setting memory address ≡ true
+
+  mod _ (number : ℕ) (words : List ℕ) (Back : List ℕ → State (processor_of scene) → Type 0)
+      (ready : MirState) (before : CpuOf scene) where
+    abbrev pub Resumes : State (processor_of scene) → Type 0
+    Resumes now =
+        (results : List ℕ) × AreWords results
+        × AfterCall frame (scene.names.callee number) words before results now.cpu
+        × SpillsArePrivate now.memory
+        × Back results now
+
+    -- Past the boundary both sides may move, as for an atomic or a routine of the runtime.
+    abbrev pub GoesOn : (mir_moves : Bool) → State (processor_of scene) → Type 0
+    GoesOn mir_moves now =
+        ((mir_moves ≡ true → ready.steps < now.steps) × Resumes now)
+        ⊎ ((is_jump (scene.names.callee number).action ≡ true)
+            × (ready.steps < now.steps)
+            × CallsThen (processor_of scene) scene.host.setting (Soon scene Resumes) now)
+
+abbrev pub names_symbol : Action → Bool
+names_symbol (to_symbol _) = true
+names_symbol _ = false
+
+-- No processor holds so large a word, so no code makes this call.
+abbrev pub is_impossible : {S : Type 0} → Names → Act S → Bool
+is_impossible names (call number words _) =
+    names_symbol (names.callee number).action && leb (2 ^ 64) (get_or words 0 0)
+is_impossible _ _ = false
+
+abbrev pub IsDropped : {scene : Scene} → Frame scene → (f : Fun) → f.S → Bytes → Type 0
+IsDropped {scene} frame f s bytes =
+    (held : Held) → is_impossible scene.names (f.act s (memory_of (space frame) held bytes)) ≡ true
+
+abbrev pub IsFrom : {S : Type 0} (next : Junk → S) → Bytes → S → Bytes → Type 0
+IsFrom next first s bytes = (junk : Junk) × (s ≡ next junk) × (bytes ≡ first)
+
+mod _ {scene : Scene} (frame : Frame scene) (f : Fun) (Done : State (processor_of scene) → Type 0)
+    (points : Points f) where
+  -- From here the two get to a point, and each has moved by then. `Holds` is all that is known of
+  -- Mid's state, so none of MIR's choices can depend on Mid's junk.
+  mutual
+    pub data Follows
+        : (mir_has_moved mid_has_moved : Bool)
+          → MirState
+          → (Holds : f.S → Bytes → Type 0) → Type 1 where
+      arrives : {now : MirState} {Holds : f.S → Bytes → Type 0} (point : points.At now)
+          → ((s : f.S) (bytes : Bytes) → Holds s bytes → points.Related point s bytes)
+          → Follows true true now Holds
+      by_mir :
+          {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0} (moves : Bool)
+          (Next : MirState → Type 0)
+          → ((cpu : CpuOf scene)
+              → Ahead scene
+                  (λ later.
+                    Next later
+                    × (moves ≡ true → now.steps < later.steps)
+                    × held_at frame now ≼ held_at frame later
+                    × SpillsArePrivate frame later.memory)
+                  now cpu)
+          → ((later : MirState) → Next later → Follows (mir || moves) mid later Holds)
+          → Follows mir mid now Holds
+      by_mid :
+          {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          (Next : f.S → Bytes → Type 0)
+          → ((s : f.S) (bytes : Bytes)
+              → Holds s bytes
+              → EveryStep
+                  (Leads (space frame) f (held_at frame now) Next)
+                  (f.act s (memory_at frame now bytes)))
+          → Follows mir true now Next
+          → Follows mir mid now Holds
+      -- Nothing is owed for a state that makes an impossible call. A function that only makes one
+      -- meets `Follows`, and is stopped by the other half.
+      by_dropping :
+          {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          (Kept : f.S → Bytes → Type 0)
+          → ((s : f.S) (bytes : Bytes) → Holds s bytes → Kept s bytes ⊎ IsDropped frame f s bytes)
+          → Follows mir mid now Kept
+          → Follows mir mid now Holds
+      -- Mid calls or returns, and its state comes to be known.
+      by_stopping : {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          → ((s : f.S) (bytes : Bytes)
+              → Holds s bytes
+              → Stops mir now bytes (f.act s (memory_at frame now bytes)))
+          → Follows mir mid now Holds
+
+    pub data Stops : (mir_has_moved : Bool) → MirState → Bytes → Act f.S → Type 1 where
+      returns : {mir : Bool} {now : MirState} {bytes : Bytes} {words : List ℕ}
+          → length words ≡ length scene.names.results
+          → ((cpu : CpuOf scene) (count : ℕ)
+              → AtReturn frame words bytes cpu
+              → Soon scene Done (beside scene now cpu count))
+          → Stops mir now bytes (ret words)
+      calls :
+          {mir : Bool} {now : MirState} {bytes : Bytes} {number : ℕ} {words : List ℕ}
+          {next : List ℕ → Junk → f.S} (moves : Bool) (Ready : MirState → Type 0)
+          (Back : List ℕ → State (processor_of scene) → Type 0)
+          → (is_jump (scene.names.callee number).action ≡ true
+              → length words ≡ length (scene.names.callee number).parameters)
+          → ((cpu : CpuOf scene)
+              → Shows frame bytes cpu
+              → Ahead scene
+                  (λ ready.
+                    Ready ready
+                    × SpillsArePrivate frame ready.memory
+                    × IsReadyFor frame
+                        (scene.names.callee number)
+                        words
+                        (scene.names.callee number).action
+                        (may_read scene ready)
+                        bytes)
+                  now cpu)
+          → ((ready : MirState) (cpu : CpuOf scene) (count : ℕ)
+              → Ready ready
+              → AtCall frame (scene.names.callee number) words bytes cpu
+              → Soon scene
+                  (GoesOn frame number words Back ready cpu moves)
+                  (beside scene ready cpu count))
+          → ((ready : MirState) (cpu : CpuOf scene) (count : ℕ)
+              → Ready ready
+              → HasStopped frame (scene.names.callee number) words bytes cpu
+              → Soon scene (λ _. ⊥) (beside scene ready cpu count))
+          → ((results : List ℕ) (later : State (processor_of scene))
+              → Back results later
+              → Follows
+                  (mir || moves)
+                  true
+                  (mir_of scene later)
+                  (IsFrom (next results) later.cpu.bytes))
+          → Stops mir now bytes (call number words next)
+
+-- The code for Mid's function is about to make its frame.
+pub record MayOpen (scene : Scene) (Done : State (processor_of scene) → Type 0)
+    (now : State (processor_of scene)) : Type 0 where
+  pub is_at_entry : IsAtEntry (frame_at scene now.cpu 0)
+  pub is_free : (address : ℕ)
+      → in_range scene.host.setting.stack address && ltb address (top (frame_at scene now.cpu 0))
+        ≡ true
+      → is_private scene.host.setting now.memory address ≡ true
+  pub may_overflow : (cpu : CpuOf scene) (count : ℕ)
+      → Overflows (frame_at scene now.cpu 0) cpu
+      → Soon scene Done (beside scene (mir_of scene now) cpu count)
+
+-- Shared generic code has a wrapper, which finds its table and makes room for the values whose sizes
+-- depend on it. That runs within `opens`, and its other half within each return.
+pub record Lowered (scene : Scene) (f : Fun) (start : State (processor_of scene))
+    (Done : State (processor_of scene) → Type 0) : Type 1 where
+  pub are_orderly : AreOrderly scene.names
+  pub points : Frame scene → Points f
+  pub Opens : State (processor_of scene) → Type 0
+  pub opens : Soon scene (λ now. Opens now × MayOpen scene Done now) start
+  pub begins : (now : State (processor_of scene)) (base : ℕ) (cpu : CpuOf scene)
+      → Opens now
+      → let frame = frame_at scene now.cpu base in
+        HasOpened frame cpu
+        → IsValid (processor_of scene) scene.host.setting (beside scene (mir_of scene now) cpu 0)
+        → Follows frame f Done
+            (points frame)
+            true true
+            (mir_of scene now)
+            (IsFrom (f.enter base (entry_words frame)) cpu.bytes)
+  pub is_kept : (frame : Frame scene) (now : MirState) (point : (points frame).At now)
+      → Follows frame f Done (points frame) false false now ((points frame).Related point)

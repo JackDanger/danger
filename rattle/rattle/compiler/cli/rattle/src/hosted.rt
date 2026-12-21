@@ -1,0 +1,119 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Makes the executable of a conditional verdict. The proved backend builds and checks it, with the adapters
+//! and the image's stubs as code that has no MIR. No theorem covers those, or the second link, which gives
+//! the same code the hosted runtime.
+
+use crate::ids::Ids;
+use crate::{axioms, bodies, config, proved};
+use backend::Program;
+use cli::arguments::Arguments;
+use cli::steps::{image_error, link_error};
+use cli::{disk, messages};
+use codegen::Unlinked;
+use hosted::{Boundary, Image};
+use layout::{ItemMap, Types};
+use object::{Definition, Object, Rope};
+use pool::Pool;
+use prover::ConditionalVerdict;
+
+#[never_panics]
+#[unconfined]
+pub fn write_executable(
+    arguments: &Arguments<'_>,
+    verdict: &ConditionalVerdict,
+    ids: Ids,
+    logic_axioms: &[String],
+    pool: &Pool,
+) -> Result<(), String> {
+    axioms::check(&arguments.axioms, verdict.imports())?;
+    let bytes = executable(arguments, verdict, pool)?;
+    ids.with_own()?;
+
+    // No executable is left without its list.
+    let list = axioms::list(verdict.imports(), logic_axioms);
+    disk::note(list.trim_end())?;
+    disk::write(&disk::axioms_beside(arguments.output), list.as_bytes())?;
+    if let Err(message) = disk::write_executable(arguments.output, &bytes) {
+        disk::remove_old(&disk::axioms_beside(arguments.output))?;
+        return Err(message);
+    }
+    Ok(())
+}
+
+#[never_panics]
+#[unconfined]
+fn executable(
+    arguments: &Arguments<'_>,
+    verdict: &ConditionalVerdict,
+    pool: &Pool,
+) -> Result<Rope, String> {
+    let Some(path) = arguments.image else {
+        return Err(String::from("error: expected an `--image`"));
+    };
+    let mut image = Image::new(disk::read(path)?).map_err(|error| image_error(path, &error))?;
+
+    // No type is aligned to more than a page, so the stubs don't depend on the program's code.
+    let symbols = verdict.imports().iter().map(|it| it.symbol().clone());
+    let stubs = image
+        .stubs(&Boundary::importing(symbols.collect(), verdict.main()), &[])
+        .map_err(|error| image_error(path, &error))?;
+
+    let program = compile(arguments, verdict, &stubs, pool)?
+        .link_hosted(
+            verdict.limits(),
+            arguments.runtime(),
+            arguments.foreign_stack,
+            pool,
+        )
+        .map_err(|error| link_error(arguments, &error))?;
+    image
+        .join(program)
+        .map_err(|error| image_error(path, &error))
+}
+
+#[never_panics]
+#[unconfined]
+fn compile(
+    arguments: &Arguments<'_>,
+    verdict: &ConditionalVerdict,
+    stubs: &Object,
+    pool: &Pool,
+) -> Result<Unlinked, String> {
+    let mut foreign = adapters_of(verdict)?;
+    'stubs: for batch in stubs.batches() {
+        foreign.append(&mut batch.definitions().to_vec());
+    }
+
+    let hints = bodies::read_all(&arguments.bodies, verdict.limits())?;
+    let program = Program {
+        crates: verdict.crates(),
+        hints: &hints,
+        assembly: &foreign,
+        main: verdict.main(),
+        limits: verdict.limits(),
+        runtime: arguments.runtime(),
+    };
+    let config = config::of(arguments).keeping_atomics();
+    Ok(proved::build(arguments, program, config, pool)?.unlinked)
+}
+
+#[never_panics]
+fn adapters_of(verdict: &ConditionalVerdict) -> Result<Vec<Definition>, String> {
+    let mut items = ItemMap::new(verdict.limits());
+    'crates: for unit in verdict.crates() {
+        'declarations: for it in unit.declarations() {
+            items.insert(it.id(), &it.item().get());
+        }
+    }
+
+    let (mut types, mut all) = (Types::new(&items), Vec::new());
+    'imports: for import in verdict.imports() {
+        match adapters::define(&mut types, import.crossing()) {
+            Ok(adapter) => all.push(adapter),
+            Err(error) => return Err(format!("error: {}", messages::adapter_error(&error))),
+        }
+    }
+    Ok(all)
+}

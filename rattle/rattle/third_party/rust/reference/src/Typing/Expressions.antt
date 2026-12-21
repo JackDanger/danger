@@ -1,0 +1,445 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- The typed tree of each expression.
+
+from Rattle.body.specs.Types use shared
+use Rattle.syntax.specs.Ast
+from Rattle.syntax.specs.Ast use Ast
+use Rattle.syntax.specs.Grammar as Grammar
+from Rattle.syntax.specs.Input use from_source, front
+from Rattle.syntax.types use token-TokenKind as TokenKind
+use RattleLanguage.Syntax as Mir
+from RattleReference.Macros.Expansion use output_of
+from RattleReference.Macros.Pieces use inside
+from RattleReference.Names.Items use Id, a_constant, held_fuel, item, lang, own_arguments
+from RattleReference.Names.Macros use macro_named
+from RattleReference.Names.Outlines use access_of, lone, segment_of
+from RattleReference.Names.Queries use callable_traits, lang_bound, trait_of
+from RattleReference.Prelude use
+    Bool, List, Option, Text, [], all, any, are_distinct, attempt, expect, false, filter,
+    filter_map, find, flat_map, for_each, get, get_elem?, invalid, is_empty, is_some, length, lift,
+    list_of, map, maybe_of, modify, nested, none, not, numbered, only_if, pure, require, same_text,
+    some, take, true, try_map, undecided, unwrap_or, when, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌==◌,
+    ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Traits use
+    Fact, ParamEnv, about, as_facts, given, may_hold, resolve, with_subject, with_supertraits
+from RattleReference.Types use
+    Bound, Ty, array_ty, as_nested, bool, equation, function_ty, has_head, head, leaf, never,
+    of_array, of_closure, of_dyn, of_named, of_number, of_pointer, of_str, of_tuple, parts,
+    pointer_ty, same, shape, slice_ty, tuple_fields, unit, usize
+from RattleReference.Typing.Tree use
+    Expr, Tree, absent, apply, arm, await, bind, block, break, call, case, closure, construct,
+    construction, continue, declare, deref, discard, do_finally, expr, holds, if_else, index,
+    labeled, local, loop, match, matches, maybe, operation, overloaded_index, present, promoted,
+    repeat, return, statement, subslice, test, to_many, to_raw, type_of, update, written
+-- `expanded` is the rule for what a macro writes.
+mod Expressions (env : ParamEnv) (here : Id)
+    (expanded : RattleReference.Typing.Control.Context env here
+      → Ast Ast.expr
+      → RattleReference.Typing.Rules.Checker env) where
+from RattleReference.Names.Lookups env.items here use
+    length_of, struct_of, type_arguments, type_of as written_type, value_of
+from RattleReference.Typing.Calls env here use Argument, call_method, call_path, call_to, path_value
+from RattleReference.Typing.Coercions env use
+    adjust, as_reference, autoderef, borrow, coerce, coerced, dereference, join, owner
+from RattleReference.Typing.Control env here use
+    Context, for_loop, range_of, while_loop, branch, exit_named, for_branches, is_broken, nothing,
+    question, result_in, sealed, short_circuit, with_exit, with_names
+from RattleReference.Typing.Fields env here use field_named, field_of, variant_of, is_struct
+from RattleReference.Typing.Operators env use
+    begin_cast, infix_operation, literal_of, prefix_operation
+from RattleReference.Typing.Patterns env here use Name, bound_by, declare_all, name_in, pattern_of
+from RattleReference.Typing.Rules env use
+    Checker, Expectation, Rule, associated, coercion_target, diverges_if, equate, evaluated,
+    expecting, function_type, has_type, hinted_type, inferred, instantiate, known_type, maybe_run,
+    needs, new_number, no_expectation, sequence, solver, unknown, known
+
+abbrev annotation : Ast (Ast.maybe Ast.type) → Rule Ty
+annotation (Ast.some type) = lift (written_type type) >>= instantiate
+annotation _ = unknown
+
+-- The type and the borrowed value in `const NAME: T = &value; NAME`.
+abbrev borrowed_constant :
+    (item : Text) (last : Ast Ast.path) → Option (Ast Ast.type × Ast Ast.expr)
+borrowed_constant source last = elim (Grammar.parse Grammar.item (from_source source)) [
+  | some (Ast.declared _ _ _ (Ast.const_item name type (Ast.some (Ast.borrow _ value)))) ↦
+      only_if (same_text name (unwrap_or (lone last) [])) (type, value)
+  | _ ↦ none
+]
+
+abbrev variable_at : Context → Ast Ast.path → Option Name
+variable_at Γ path = elim (lone path) [ some word ↦ name_in Γ.names word | none ↦ none ]
+
+abbrev item_path : Context → Ast Ast.expr → Option (Ast Ast.path)
+item_path Γ (Ast.named path) = only_if (not (is_some (variable_at Γ path))) path
+item_path _ _ = none
+
+abbrev is_closure : Ast Ast.expr → Bool
+is_closure (Ast.closure _ _ _ _ _) = true
+is_closure _ = false
+
+abbrev star : Expr → Rule Expr
+star value = known_type value >>= elim [
+  | pointer_ty _ τ ↦
+      if same τ never
+      then undecided "a `!` is behind a raw pointer"
+      else pure (operation τ (written deref) [ value ])
+  | _ ↦ dereference written value >>= expect "nothing to dereference"
+]
+
+abbrev element_of : Ty → Option Ty
+element_of (array_ty τ _) = some τ
+element_of (slice_ty τ) = some τ
+element_of _ = none
+
+-- An array, a slice or a `str` is indexed by a range, or else by a `usize`.
+abbrev index_step : (key place : Expr) → Rule (Option Expr)
+index_step key place = do
+  σ ← known_type place
+  key_type ← known (type_of key)
+  let is_range : Bool = elim (head key_type) [ of_named _ ↦ true | _ ↦ false ]
+  let by_range = λ (τ : Ty). do
+    for_each (parts key_type) (equate usize)
+    pure (some (operation τ subslice [ place, key ]))
+  elim (element_of σ) [
+    | some τ ↦
+        if is_range
+        then by_range (slice_ty τ)
+        else do pure (some (operation τ index [ place, (← coerce usize key) ]))
+    | none ↦ if has_head of_str σ then by_range σ else do
+      κ ← unknown
+      let bound = lang_bound env.items "index" [ σ, κ ]
+      let wanted = if is_range then lang_bound env.items "index" [ σ, key_type ] else bound
+      if not (← solver (may_hold env wanted)) then pure none else do
+        τ ← associated "Output" bound
+        pure (some (operation τ overloaded_index [ place, (← coerce κ key) ]))
+  ]
+
+abbrev indexed : (whole : Expr) → Checker → Rule Expr
+indexed whole key = do expect "nothing to index" (← autoderef whole (index_step (← inferred key)))
+
+abbrev is_constant_item : Expr → Bool
+is_constant_item (apply _ (call id _) _) = elim (item env.items id).kind [
+  | a_constant _ _ ↦ true
+  | _ ↦ false
+]
+is_constant_item _ = false
+
+abbrev expected_element : Expectation → Rule Ty
+expected_element expected = do pure (unwrap_or (element_of (← hinted_type expected)) (← unknown))
+
+abbrev expected_pointee : Ty → Expectation
+expected_pointee (pointer_ty _ σ) = has_type σ
+expected_pointee τ = elim (as_reference τ) [ some (_, σ) ↦ expecting σ | none ↦ no_expectation ]
+
+abbrev signature_in : Bound → Option Ty
+signature_in (equation output result) = elim (parts output) [
+  | [ _, inputs ] ↦ some (function_ty false inputs result)
+  | _ ↦ none
+]
+signature_in _ = none
+
+-- A closure takes its signature and its kind from the `Fn` bounds on the type that is expected.
+abbrev closure_kind : (signature : Ty) → Expectation → Rule (Option Id)
+closure_kind signature expected = do
+  τ ← hinted_type expected
+  pending ← solver (do try_map (← get).pending resolve)
+  let stated = if has_head of_dyn τ then map (with_subject τ) (parts τ) else pending
+  facts ← with_supertraits env.items (held_fuel env.items) (about τ (as_facts given stated))
+  let by = λ (trait : Id). filter (λ (it : Fact). (trait_of env.items it.bound).id == trait) facts
+  let traits = map (lang env.items) callable_traits
+  for_each (take 1 (filter_map (λ it. signature_in it.bound) (flat_map by traits)))
+      λ it. instantiate it >>= equate signature
+  pure (find (λ trait. not (is_empty (by trait))) traits)
+
+abbrev closure_of :
+    Context
+    → (is_move : Bool) → List (Ast Ast.parameter)
+    → (result : Ty) → (Context → Checker)
+    → Checker
+closure_of Γ is_move parameters result body expected = do
+  typed ← try_map parameters (elim [
+    | Ast.pattern_parameter left type ↦ do pure {A = Ast Ast.pat × Ty} (left, (← annotation type))
+    | _ ↦ invalid "a closure has no `self`"
+  ])
+  let signature = function_type false (map (λ it. it.1) typed) result
+  kind ← closure_kind signature expected
+  names ← declare_all (map (λ it. it.0) typed)
+  patterns ← try_map typed λ (left, τ). pattern_of names left τ
+  (value, _) ← maybe_run (coerced result (body (sealed (with_names Γ names) (some result))))
+  let arguments = own_arguments (item env.items here)
+  let τ = shape (of_closure (nested here (← new_number))) (signature ∷ arguments)
+  pure (closure τ is_move kind (to_many patterns) value)
+
+-- A `ref` has to borrow the place itself, and not a coerced copy.
+abbrev initializer : Ast Ast.pat → Ty → Checker → Rule Expr
+initializer left τ value = do
+  if not (any (λ it. it.1) (← bound_by left))
+      then coerced τ value
+      else do place ← inferred value; equate (type_of place) τ >> pure place
+
+-- A block's contents, given what is expected and the block's type.
+abbrev Contents : Type 0
+Contents = Expectation → Ty → Rule (List (Tree statement) × Tree (maybe expr))
+
+abbrev before : Tree statement → Contents → Contents
+before first rest expected τ = rest expected τ >>= λ (others, last). pure (first ∷ others, last)
+
+-- A block with no last expression is `()`, unless it diverges.
+abbrev braces : Contents → Checker
+braces contents expected = do
+  τ ← coercion_target expected
+  (inner, diverges) ← maybe_run (contents expected τ)
+  diverges_if diverges
+  let type : Ty = elim inner.1 [ absent ↦ if diverges then never else unit | _ ↦ τ ]
+  pure (block type (to_many inner.0) inner.1)
+
+-- What a macro writes. Statements become a block, so they can't declare a variable for the caller.
+abbrev output_in : Context → Ast Ast.path → (input : Text) → Rule (Ast Ast.expr)
+output_in Γ path input = do
+  macro ← expect "no such macro" (macro_named env.items true (item env.items here) path)
+  let locals = map (λ (it : Name). it.text) Γ.names ++ filter_map (λ it. it.name) Γ.exits
+  output ←
+      lift
+        (output_of macro (record { input = inside input; is_derive = false; locals = some locals }))
+  expect "a syntax error" (Grammar.body (from_source (b'{' ∷ output ++ [ b'}' ]))) >>= elim [
+    | Ast.cons (Ast.evaluate only false) Ast.nil ↦ pure only
+    | several ↦
+        if any (elim [ Ast.let_statement _ _ _ _ ↦ true | _ ↦ false ]) (list_of several)
+        then undecided "a macro declares a variable outside a block"
+        else pure (Ast.block several)
+  ]
+
+abbrev mutual
+  pub expression : Context → Ast Ast.expr → Checker
+  expression _ (Ast.literal token) _ = literal_of false token
+  expression Γ (Ast.macro path input) expected = do
+    expanded Γ (← output_in Γ path (front input)) expected
+  expression _ (Ast.ghost_macro _ _) _ = pure nothing
+  expression Γ (Ast.named path) _ = elim (variable_at Γ path) [
+    | some it ↦ pure (local it.type it.variable)
+    | none ↦ lift (value_of path) >>= path_value
+  ]
+  -- Places and borrows
+  expression Γ (Ast.unary TokenKind.Star operand) _ = inferred (expression Γ operand) >>= star
+  expression Γ (Ast.field operand name) _ = do field_of (← inferred (expression Γ operand)) name
+  expression Γ (Ast.index whole key) _ = do
+    indexed (← inferred (expression Γ whole)) (expression Γ key)
+  expression Γ (Ast.borrow access operand) expected = do
+    place ← expression Γ operand (expected_pointee (← hinted_type expected)) >>= evaluated
+    pure (borrow written (← lift (access_of access)) place)
+  expression Γ (Ast.raw_borrow is_mutable operand) _ = do
+    place ← inferred (expression Γ operand)
+    pure (operation (shape (of_pointer is_mutable) [ type_of place ]) (written to_raw) [ place ])
+  -- Operators
+  expression _ (Ast.unary TokenKind.Minus (Ast.literal token)) _ = literal_of true token
+  expression Γ (Ast.unary token operand) expected =
+      expression Γ operand expected >>= prefix_operation token
+  expression Γ (Ast.binary left TokenKind.AndAnd right) _ =
+      short_circuit false (expression Γ left) (expression Γ right)
+  expression Γ (Ast.binary left TokenKind.OrOr right) _ =
+      short_circuit true (expression Γ left) (expression Γ right)
+  expression Γ (Ast.binary left token right) _ = do
+    infix_operation token (← inferred (expression Γ left)) (expression Γ right)
+  expression Γ (Ast.cast operand type) _ = do
+    begin_cast (← annotation (Ast.some type)) (← inferred (expression Γ operand))
+  -- Calls and closures
+  expression Γ (Ast.call callee inner) expected = elim (item_path Γ callee) [
+    | some path ↦ do call_path (← lift (value_of path)) (arguments Γ inner) expected
+    | none ↦ do call_to (← inferred (expression Γ callee)) (arguments Γ inner) expected
+  ]
+  expression Γ (Ast.method_call operand method inner) expected = do
+    let segment = segment_of method
+    own ← lift (type_arguments segment)
+    call_method (← inferred (expression Γ operand)) segment.name own (arguments Γ inner) expected
+  expression Γ (Ast.closure is_move parameters result _ body) expected = do
+    τ ← annotation result
+    closure_of Γ is_move (list_of parameters) τ (λ Δ. expression Δ body) expected
+  expression Γ (Ast.await operand) _ = do
+    require Γ.is_async "`await` is outside an `async fn`"
+    future ← inferred (expression Γ operand)
+    τ ← associated "Output" (lang_bound env.items "future" [ type_of future ])
+    pure (operation τ await [ future ])
+  -- Structs, tuples and arrays
+  expression Γ (Ast.struct path inner base) expected = do
+    (type, which) ← lift (struct_of path)
+    τ ← instantiate type
+    wanted ← coercion_target expected
+    _ ← attempt (when (has_head (head τ) wanted) (equate τ wanted))
+    fields ← field_values Γ inner τ which
+    let numbers = map (λ it. it.0) fields
+    let values = map (λ it. it.1) fields
+    require (are_distinct ◌==◌ numbers) "a field is given twice"
+    elim (if_written Γ base) [
+      | others ∷ _ ↦ do
+        require (is_struct τ) "only a struct takes its other fields from a value"
+        pure (operation τ (update numbers) (values ++ [ (← coerced τ others) ]))
+      | [] ↦ do
+        require (length numbers == length (← variant_of τ which).fields) "a field is missing"
+        pure (operation τ (construct which numbers true) values)
+    ]
+  expression Γ (Ast.range start is_inclusive end) expected =
+      range_of (if_written Γ start) is_inclusive (if_written Γ end) expected
+  expression Γ (Ast.tuple inner) expected = do
+    wanted ← coercion_target expected
+    let types = if has_head of_tuple wanted then tuple_fields wanted else []
+    fields ← try_map (numbered (arguments Γ inner)) λ (n, it). elim (get_elem? types n) [
+      | some τ ↦ coerced τ it.checker
+      | none ↦ inferred it.checker
+    ]
+    pure (as_nested (λ row. construction (shape of_tuple (map type_of row)) 0 row) fields)
+  expression Γ (Ast.array inner) expected = do
+    τ ← expected_element expected
+    elements ← try_map (arguments Γ inner) λ it. it.checker (has_type τ) >>= join τ
+    pure (construction (shape of_array [ τ, leaf (of_number (length elements)) ]) 0 elements)
+  expression Γ (Ast.repeat operand count) expected = do
+    τ ← expected_element expected
+    value ← coerced τ (expression Γ operand)
+    when (not (is_constant_item value)) (needs [ lang_bound env.items "copy" [ τ ] ])
+    pure (operation (shape of_array [ τ, (← lift (length_of count)) ]) repeat [ value ])
+  -- Blocks and branches
+  expression Γ (Ast.block body) expected = braces (statements Γ body) expected
+  expression Γ (Ast.unsafe body) expected = braces (statements Γ body) expected
+  expression Γ (Ast.do_finally body cleanup) expected = do
+    value ← braces (statements Γ body) expected
+    last ← coerced unit (braces (statements (sealed Γ none) cleanup))
+    pure (do_finally (type_of value) value last)
+  expression Γ (Ast.if_else condition body otherwise) expected = do
+    (tests, Δ) ← chain Γ condition (expression Γ condition)
+    wanted ← for_branches expected
+    τ ← coercion_target wanted
+    (on_true, first_diverges) ← branch wanted τ (braces (statements Δ body))
+    (on_false, second_diverges) ← branch wanted τ (or_nothing Γ otherwise)
+    diverges_if (first_diverges && second_diverges)
+    pure (if_else τ (to_many tests) on_true on_false)
+  expression Γ (Ast.match scrutinee inner) expected = do
+    value ← inferred (expression Γ scrutinee)
+    wanted ← for_branches expected
+    τ ← coercion_target wanted
+    cases ← arms Γ inner (type_of value) (branch wanted τ) >>= sequence
+    diverges_if (all (λ it. it.1) cases)
+    pure (match (if is_empty cases then never else τ) value (to_many (map (λ it. it.0) cases)))
+  -- Loops and jumps
+  expression Γ (Ast.labeled name body) expected = do
+    τ ← coercion_target expected
+    (label, Δ) ← with_exit Γ name false (some τ)
+    (value, diverges) ← maybe_run (coerced τ (braces λ _. statements Δ body expected))
+    diverges_if (diverges && not (← is_broken label)) >> pure (labeled τ label value)
+  expression Γ (Ast.loop name body) expected = do
+    τ ← coercion_target expected
+    (label, Δ) ← with_exit Γ name true (some τ)
+    (step, _) ← maybe_run (coerced unit (braces (statements Δ body)))
+    pure (loop (if (← is_broken label) then τ else never) label step)
+  expression Γ (Ast.while name condition body) _ = do
+    (label, inner) ← with_exit Γ name true none
+    ((tests, Δ), _) ← maybe_run (chain inner condition (expression inner condition))
+    (step, _) ← maybe_run (coerced unit (braces (statements Δ body)))
+    pure (while_loop label tests step)
+  expression Γ (Ast.for name left source body) _ = do
+    value ← inferred (expression Γ source)
+    (label, inner) ← with_exit Γ name true none
+    for_loop label value λ τ. do
+      names ← declare_all [ left ]
+      item ← pattern_of names left τ
+      pure
+          (item, (← maybe_run (coerced unit (braces (statements (with_names inner names) body)))).0)
+  expression Γ (Ast.break name inner) _ = do
+    exit ← exit_named Γ name
+    require (is_some exit.type || not (is_some (maybe_of inner))) "a `while` has no value"
+    modify λ it. record it { broken = exit.label ∷ it.broken }
+    value ← coerced (unwrap_or exit.type unit) (or_nothing Γ inner)
+    pure (operation never (break exit.label) [ value ])
+  expression Γ (Ast.continue name) _ = do
+    exit ← exit_named Γ name
+    require exit.is_loop "not a loop" >> pure (operation never (continue exit.label) [])
+  expression Γ (Ast.return inner) _ = do
+    pure (operation never return [ (← coerced (← result_in Γ) (or_nothing Γ inner)) ])
+  expression Γ (Ast.try operand) _ = do question (← result_in Γ) (← inferred (expression Γ operand))
+  expression _ (Ast.const_block _) _ = undecided "a const block"
+  expression _ _ _ = invalid "an unsupported expression"
+
+  if_written : Context → Ast (Ast.maybe Ast.expr) → List Checker
+  if_written Γ (Ast.some value) = [ expression Γ value ]
+  if_written _ _ = []
+
+  or_nothing : Context → Ast (Ast.maybe Ast.expr) → Checker
+  or_nothing Γ (Ast.some value) = expression Γ value
+  or_nothing _ _ = λ _. pure nothing
+
+  arguments : Context → Ast (Ast.many Ast.expr) → List Argument
+  arguments Γ (Ast.cons first rest) =
+      record { is_closure = is_closure first; checker = expression Γ first } ∷ arguments Γ rest
+  arguments _ _ = []
+
+  field_values : Context → Ast (Ast.many Ast.field_expr) → Ty → ℕ → Rule (List (ℕ × Expr))
+  field_values Γ (Ast.cons (Ast.field_value name value) rest) τ which = do
+    (number, σ) ← field_named τ which name
+    pure ((number, (← coerced σ (expression Γ value))) ∷ (← field_values Γ rest τ which))
+  field_values _ _ _ _ = pure []
+
+  -- A condition's `let`s stay in scope. The last argument is its rule as a plain expression.
+  chain : Context → Ast Ast.expr → Checker → Rule (List (Tree test) × Context)
+  chain Γ (Ast.let_test left right) _ = do
+    value ← inferred (expression Γ right)
+    names ← declare_all [ left ]
+    pure ([ matches (← pattern_of names left (type_of value)) value ], with_names Γ names)
+  chain Γ (Ast.binary left TokenKind.AndAnd right) _ = do
+    (first, Δ) ← chain Γ left (expression Γ left)
+    (second, _) ← maybe_run (chain Δ right (expression Δ right))
+    pure (first ++ second.0, second.1)
+  chain Γ _ plain = do pure ([ holds (← coerced bool plain) ], Γ)
+
+  guard : Context → Ast (Ast.maybe Ast.expr) → Rule (List (Tree test) × Context)
+  guard Γ (Ast.some condition) = chain Γ condition (expression Γ condition)
+  guard Γ _ = pure ([], Γ)
+
+  -- Every pattern is typed before any guard or body.
+  arms :
+      Context
+      → Ast (Ast.many Ast.arm)
+      → Ty
+      → (as_branch : Checker → Rule (Expr × Bool)) → Rule (List (Rule (Tree arm × Bool)))
+  arms Γ (Ast.cons (Ast.match_arm left condition body) rest) τ as_branch = do
+    names ← declare_all [ left ]
+    tested ← pattern_of names left τ
+    let later : Rule (Tree arm × Bool) = do
+      ((tests, Δ), _) ← maybe_run (guard (with_names Γ names) condition)
+      (value, diverges) ← as_branch (expression Δ body)
+      pure (case tested (to_many tests) value, diverges)
+    pure (later ∷ (← arms Γ rest τ as_branch))
+  arms _ _ _ _ = pure []
+
+  statements : Context → Ast (Ast.many Ast.statement) → Contents
+  statements _ Ast.nil _ _ = pure ([], absent)
+  statements Γ (Ast.cons (Ast.evaluate last false) Ast.nil) expected τ = do
+    pure ([], present (← expression Γ last expected >>= coerce τ))
+  statements Γ (Ast.cons (Ast.evaluate first has_semicolon) rest) expected τ = do
+    value ← (if has_semicolon then inferred else coerced unit) (expression Γ first)
+    before (discard value) (statements Γ rest) expected τ
+  statements Γ (Ast.cons (Ast.let_statement left type Ast.none Ast.none) rest) expected τ = do
+    names ← declare_all [ left ]
+    it ← pattern_of names left (← annotation type)
+    before (declare it) (statements (with_names Γ names) rest) expected τ
+  statements Γ (Ast.cons (Ast.let_statement left type (Ast.some right) other) rest) expected τ = do
+    σ ← annotation type
+    value ← initializer left σ (expression Γ right)
+    names ← declare_all [ left ]
+    let it = bind (← pattern_of names left σ) value (← maybe_run (on_mismatch Γ other)).0
+    before it (statements (with_names Γ names) rest) expected τ
+  statements Γ
+        (Ast.cons (Ast.item_statement own) (Ast.cons (Ast.evaluate (Ast.named last) false) Ast.nil))
+        _ τ =
+      do
+        (type, operand) ← expect "an unsupported statement" (borrowed_constant (front own) last)
+        σ ← annotation (Ast.some type)
+        value ←
+            expanded (record Γ { names = [] }) operand
+              (expected_pointee (← hinted_type (has_type σ)))
+            >>= evaluated
+        let kept = operation (type_of value) (promoted (← new_number)) [ value ]
+        pure ([], present (← coerce σ (borrow written shared kept) >>= coerce τ))
+  statements _ _ _ _ = invalid "an unsupported statement"
+
+  on_mismatch : Context → Ast (Ast.maybe (Ast.many Ast.statement)) → Rule (Tree (maybe expr))
+  on_mismatch Γ (Ast.some body) = do pure (present (← coerced never (braces (statements Γ body))))
+  on_mismatch _ _ = pure absent

@@ -1,0 +1,607 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes Mid. Nothing here knows MIR.
+
+ghost { from Rattle.machine.types use Size, Width };
+ghost { use Rattle.mid.specs.Meaning as Mid };
+ghost { from Rattle.mid.specs.Meaning use operand };
+ghost {
+  from Rattle.mid.types use Base, Cond, Index, Inst, Operand as Word, Term, Test-Type as Test
+};
+ghost { from Rattle.to_mid.specs.Internal.Calls.Usable use AreUsableRows };
+ghost {
+  from Rattle.to_mid.specs.Internal.Code use
+    Binds, EndsWith, HasFinished, Instructions, ListsRegisters, ListsWords, Nothing, SkipsUnless,
+    Switches, Writes, bare_call
+};
+ghost {
+  from Rattle.to_mid.specs.Internal.Existing use
+    CallsNothing, Closes, Grows, Has, HasAddress, HasNoCode, HasRegister, HasTest, IsAfter, IsOpen,
+    IsSound, Makes, MakesAddress, MakesRegister, Opens, depth_of, largest_value, needed_by, open_in
+};
+ghost { from Rattle.to_mid.specs.Internal.Functions use IsFinished };
+ghost { from Rattle.to_mid.specs.Internal.Gathering use StoresWord };
+ghost { from Rattle.to_mid.specs.Internal.Labels use is_among };
+ghost { from Rattle.to_mid.specs.Internal.Locals use AddsPieces, Allocates };
+ghost {
+  from Rattle.to_mid.specs.Internal.Moves use IsReserved, LoadsWord, Numbers, PointsTo, Reserves
+};
+ghost {
+  from Rattle.to_mid.specs.Internal.Temporaries use
+    Computes, Gives, GivesIf, GivesIn, address_at, can_load, can_run_in, count, is_definition,
+    result_in
+};
+ghost { use Rattle.to_mid.specs.Internal.Words };
+ghost { from RattleLemmas.Memory use load_bytes as load_le };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleLemmas.Widths use of_bool as bool_byte };
+ghost { from native.List use get_elem? as get_elem__, get_or };
+ghost { from std.Bool use cond as prelude_cond_ };
+ghost { from std.Option use some };
+
+use crate::Declined;
+use crate::place::address;
+use crate::value::Piece;
+use ids::{Case, Class, FnId, Label, Run};
+use limits::MAX_OFFSET;
+use machine::{Size, Width};
+use mid::{Addr, Base, BinOp, Block, Cond, Index, Inst, Operand, Otherwise, Reg, Term, Test, UnOp};
+use o3_graph::{EMPTY, Graph, between, small};
+use object::Symbol;
+use std::collections::HashMap;
+
+/// A register or a number. A value of fewer than eight bytes is extended with zeros.
+pub type Word = Operand;
+
+pub fn number(bits: u64) -> Word
+    ensures { result ≡ Word.Imm bits }
+{
+    Operand::Imm { bits }
+}
+
+pub fn word(reg: Reg) -> Word
+    ensures { result ≡ Word.Reg reg }
+{
+    Operand::Reg { reg }
+}
+
+pub fn test(cond: Cond, w: Width, lhs: Word, rhs: Word) -> Test
+    ensures { result ≡ Test.Int cond w lhs rhs }
+{
+    Test::Int { cond, w, lhs, rhs }
+}
+
+pub fn is_true(flag: Word) -> Test
+    ensures { result ≡ Test.Int Cond.Ne Width.W8 flag (Word.Imm 0) }
+{
+    test(Cond::Ne, Width::W8, flag, number(0))
+}
+
+#[derive(Drop)]
+pub struct Builder {
+    pub(crate) graph: Graph,
+    pub(crate) pieces: Vec<Piece>,
+    /// By symbol, the callees and the addresses that the graph has.
+    pub(crate) callees: HashMap<u128, u32>,
+    pub(crate) addresses: HashMap<u128, u32>,
+
+    /// The block that is being written, and its instructions so far.
+    pub(crate) block: Option<Label>,
+    pub(crate) pending: Vec<Inst>,
+    /// By label, whether the block is written.
+    pub(crate) ended: Vec<bool>,
+    /// The bytes of the stack area that are in use.
+    pub(crate) depth: u32,
+    /// Once this is set, the graph means nothing.
+    pub(crate) declined: Option<Declined>,
+}
+
+impl Builder {
+    pub fn new() -> Builder
+        ensures sound { IsSound result }
+        ensures empty { HasNoCode result }
+    {
+        Builder {
+            graph: Graph::new(),
+            pieces: Vec::new(),
+            callees: HashMap::new(),
+            addresses: HashMap::new(),
+            block: None,
+            pending: Vec::new(),
+            ended: Vec::new(),
+            depth: 0,
+            declined: None,
+        }
+    }
+
+    /// Gives a word to go on with, so that callers needn't check.
+    pub fn decline(&mut self, reason: Declined) -> Word
+        ensures value { self.new ≡ record self.old { declined = Some reason } }
+        ensures exists { Makes self.old self.new result }
+    {
+        self.declined = Some(reason);
+        number(0)
+    }
+
+    pub fn finish(self, parameters: &[Reg]) -> Graph
+        requires { IsSound self × (self.block ≡ None) × (self.declined ≡ None) }
+        ensures value { IsFinished self parameters.now result }
+        ensures usable { AreUsableRows result }
+    {
+        let Builder { mut graph, .. } = self;
+
+        let first = graph.results.len();
+        graph.results.extend_from_slice(parameters);
+        graph.parameters = between(first, graph.results.len());
+        graph
+    }
+
+    pub fn new_label(&mut self) -> Label
+        requires { IsSound self.old }
+        ensures value { Writes self.old self.new Nothing }
+        ensures number { result.id ≡ length self.old.ended }
+        ensures exists { Opens self.old self.new result }
+        ensures quiet { CallsNothing self.old self.new }
+    {
+        let id = small(self.ended.len());
+        self.graph.blocks.push(Block {
+            insts: EMPTY,
+            term: Term::Stuck,
+        });
+        self.ended.push(false);
+        Label { id }
+    }
+
+    /// Starts a block, which the one before falls into.
+    pub fn bind(&mut self, label: Label)
+        requires { IsSound self.old × IsOpen self.old label }
+        ensures value { Writes self.old self.new (Binds label) }
+        ensures exists { Closes self.old self.new label }
+        ensures once { is_among label.id (open_in self.new) ≡ false }
+        ensures quiet { CallsNothing self.old self.new }
+    {
+        self.jump(label);
+        self.block = Some(label);
+    }
+
+    /// Whatever is written from here to the next `bind` is unreachable, and is dropped.
+    pub fn end(&mut self, term: Term)
+        requires { IsSound self.old }
+        ensures writes { Writes self.old self.new (EndsWith term) }
+        ensures is_between { (self.new.block ≡ None) × (self.new.pending ≡ []) }
+        ensures exists { Grows self.old self.new }
+    {
+        let Some(label) = self.block else {
+            return self.pending.clear();
+        };
+        self.finish_block(label, term);
+        self.block = None;
+    }
+
+    fn finish_block(&mut self, label: Label, term: Term)
+        requires {
+            (label.id < length self.old.ended)
+            × (label.id < length self.old.graph.blocks)
+            × (get_or self.old.ended label.id false ≡ false)
+        }
+        ensures finished { HasFinished self.old self.new label term }
+        ensures is_empty { self.new.pending ≡ [] }
+        ensures quiet { CallsNothing self.old self.new }
+        ensures numbers { self.new.addresses ≡ self.old.addresses }
+    {
+        let index = label.id as usize;
+        let first = self.graph.instructions.len();
+        self.graph.instructions.append(&mut self.pending);
+        let insts = between(first, self.graph.instructions.len());
+        self.graph.blocks[index] = Block { insts, term };
+        self.ended[index] = true;
+    }
+
+    pub fn jump(&mut self, to: Label)
+        requires { IsSound self.old }
+        ensures writes { Writes self.old self.new (EndsWith (Term.Jump to)) }
+        ensures is_between { (self.new.block ≡ None) × (self.new.pending ≡ []) }
+        ensures exists { Grows self.old self.new }
+    {
+        self.end(Term::Jump { to });
+    }
+
+    /// Goes on if the test holds, and otherwise goes to the label that it returns.
+    pub fn skip_unless(&mut self, test: Test) -> Label
+        requires { IsSound self.old }
+        ensures value { Writes self.old self.new (SkipsUnless test result) }
+        ensures exists { Opens self.old self.new result }
+        ensures quiet { CallsNothing self.old self.new }
+    {
+        let yes = self.new_label();
+        let no = self.new_label();
+        self.end(Term::Branch { test, yes, no });
+        self.bind(yes);
+        no
+    }
+
+    pub fn switch(&mut self, on: Reg, cases: &[Case], otherwise: Otherwise)
+        requires { IsSound self.old }
+        ensures value { Writes self.old self.new (Switches on cases.now otherwise) }
+        ensures exists { Grows self.old self.new }
+    {
+        let first = self.graph.cases.len();
+        self.graph.cases.extend_from_slice(cases);
+        let run = between(first, self.graph.cases.len());
+        self.end(Term::Switch {
+            on,
+            cases: run,
+            otherwise,
+        });
+    }
+
+    pub fn call_bare(&mut self, callee: FnId)
+        ensures value { Writes self.old self.new (Instructions [ bare_call callee ]) }
+        ensures exists { Grows self.old self.new }
+    {
+        self.push(Inst::Call {
+            callee,
+            args: EMPTY,
+            results: EMPTY,
+        });
+    }
+
+    pub fn list_words(&mut self, words: &[Word]) -> Run
+        ensures value { Writes self.old self.new (ListsWords result words.now) }
+        ensures exists { Grows self.old self.new }
+    {
+        let first = self.graph.operands.len();
+        self.graph.operands.extend_from_slice(words);
+        between(first, self.graph.operands.len())
+    }
+
+    pub fn list_registers(&mut self, registers: &[Reg]) -> Run
+        ensures value { Writes self.old self.new (ListsRegisters result registers.now) }
+        ensures exists { Grows self.old self.new }
+    {
+        let first = self.graph.results.len();
+        self.graph.results.extend_from_slice(registers);
+        between(first, self.graph.results.len())
+    }
+
+    pub fn push(&mut self, instruction: Inst)
+        ensures value { Writes self.old self.new (Instructions [ instruction ]) }
+        ensures exists { Grows self.old self.new }
+    {
+        self.pending.push(instruction);
+    }
+
+    /// The register that the next call of `define` is to define.
+    pub fn next_register(&self) -> Reg
+        ensures value { result.id ≡ count self.now }
+    {
+        Reg {
+            id: small(self.graph.classes.len()),
+        }
+    }
+
+    /// Adds an instruction that computes the next register from earlier ones.
+    pub fn define(&mut self, class: Class, instruction: Inst) -> Reg
+        requires { is_definition (count self.old) instruction ≡ true }
+        ensures value {
+            GivesIn self.old self.new
+              (Word.Reg result)
+              (λ world regs. can_run_in world regs instruction)
+              λ world regs. result_in world regs instruction
+        }
+        ensures fresh { (result.id ≡ count self.old) × (count self.new ≡ count self.old + 1) }
+        ensures lists { self.new.pieces ≡ self.old.pieces }
+        ensures exists { MakesRegister self.old self.new result }
+    {
+        let id = small(self.graph.classes.len());
+        self.graph.classes.push(class);
+        self.pending.push(instruction);
+        Reg { id }
+    }
+
+    pub fn fresh(&mut self, class: Class) -> Reg
+        ensures fresh { (result.id ≡ count self.old) × (count self.new ≡ count self.old + 1) }
+        ensures writes { Writes self.old self.new Nothing }
+        ensures adds { AddsPieces self.old self.new [] 1 }
+        ensures exists { MakesRegister self.old self.new result }
+    {
+        let id = small(self.graph.classes.len());
+        self.graph.classes.push(class);
+        Reg { id }
+    }
+
+    pub fn class_of(&self, reg: Reg) -> Class
+        requires { HasRegister self.now reg }
+        ensures { reg.id < count self.now }
+    {
+        self.graph.classes[reg.id as usize]
+    }
+
+    pub fn set(&mut self, dst: Reg, src: Word)
+        ensures value { Writes self.old self.new (Instructions [ Inst.Move dst src ]) }
+        ensures exists { Grows self.old self.new }
+    {
+        self.push(Inst::Move { dst, src });
+    }
+
+    pub fn copy(&mut self, class: Class, src: Word) -> Reg
+        requires { Has self.old src }
+        ensures value { Gives self.old self.new (Word.Reg result) λ regs. operand regs src }
+        ensures fresh { (result.id ≡ count self.old) × (count self.new ≡ count self.old + 1) }
+        ensures lists { self.new.pieces ≡ self.old.pieces }
+        ensures exists { MakesRegister self.old self.new result }
+    {
+        let dst = self.next_register();
+        self.define(class, Inst::Move { dst, src })
+    }
+
+    pub fn register(&mut self, class: Class, value: Word) -> Reg
+        requires { Has self.old value }
+        ensures value { Gives self.old self.new (Word.Reg result) λ regs. operand regs value }
+        ensures lists { self.new.pieces ≡ self.old.pieces }
+        ensures late { min (needed_by value) (count self.old + 1) ≤ result.id + 1 }
+        ensures exists { MakesRegister self.old self.new result }
+    {
+        if let Operand::Reg { reg } = value {
+            if self.class_of(reg) == class {
+                return reg;
+            }
+        }
+        self.copy(class, value)
+    }
+
+    /// The word as an operand of this class. A float is never a number.
+    pub fn in_class(&mut self, class: Class, value: Word) -> Word
+        requires { Has self.old value }
+        ensures value { Gives self.old self.new result λ regs. operand regs value }
+        ensures exists { Makes self.old self.new result }
+    {
+        match (class, value) {
+            (Class::Int, Operand::Imm { .. }) => value,
+            _ => word(self.register(class, value)),
+        }
+    }
+
+    pub fn binary(&mut self, op: BinOp, s: Size, left: Word, right: Word) -> Word
+        requires { Has self.old left × Has self.old right }
+        ensures value {
+            Gives self.old self.new result
+              λ regs. Words.binary op s (operand regs left) (operand regs right)
+        }
+        ensures is_new { IsAfter self.old result }
+        ensures exists { Makes self.old self.new result }
+    {
+        let lhs = self.in_class(Class::Int, left);
+        let rhs = self.in_class(Class::Int, right);
+        let dst = self.next_register();
+        word(self.define(
+            Class::Int,
+            Inst::Bin {
+                op,
+                s,
+                dst,
+                lhs,
+                rhs,
+            },
+        ))
+    }
+
+    /// An operation on all 64 bits.
+    pub fn whole(&mut self, op: BinOp, left: Word, right: Word) -> Word
+        requires { Has self.old left × Has self.old right }
+        ensures value {
+            Gives self.old self.new result
+              λ regs. Words.binary op Size.S64 (operand regs left) (operand regs right)
+        }
+        ensures is_new { IsAfter self.old result }
+        ensures exists { Makes self.old self.new result }
+    {
+        self.binary(op, Size::S64, left, right)
+    }
+
+    pub fn unary(&mut self, op: UnOp, s: Size, value: Word) -> Word
+        requires { Has self.old value }
+        ensures value {
+            Gives self.old self.new result λ regs. Words.unary op s (operand regs value)
+        }
+        ensures exists { Makes self.old self.new result }
+    {
+        let src = self.register(Class::Int, value);
+        let dst = self.next_register();
+        word(self.define(Class::Int, Inst::Un { op, s, dst, src }))
+    }
+
+    pub fn truncate(&mut self, from: Width, value: Word) -> Word
+        requires { Has self.old value }
+        ensures value {
+            Gives self.old self.new result λ regs. Words.truncate from (operand regs value)
+        }
+        ensures late { min (needed_by value) (count self.old + 1) ≤ needed_by result }
+        ensures exists { Makes self.old self.new result }
+    {
+        if let Width::W64 = from {
+            return value;
+        }
+        let src = self.register(Class::Int, value);
+        let dst = self.next_register();
+        word(self.define(Class::Int, Inst::Zext { from, dst, src }))
+    }
+
+    pub fn sign_extend(&mut self, from: Width, to: Size, value: Word) -> Word
+        requires { Has self.old value }
+        ensures value {
+            GivesIf self.old self.new result
+              (λ regs. Words.can_extend from to)
+              λ regs. Words.sign_extend from to (operand regs value)
+        }
+        ensures exists { Makes self.old self.new result }
+    {
+        let src = self.register(Class::Int, value);
+        let dst = self.next_register();
+        word(self.define(Class::Int, Inst::Sext { from, to, dst, src }))
+    }
+
+    /// Tells the optimizer that the word has no higher bits.
+    pub fn assume_fits(&mut self, w: Width, value: Word) -> Word
+        requires { Has self.old value }
+        ensures value {
+            GivesIf self.old self.new result
+              (λ regs. Words.fits_in w (operand regs value))
+              λ regs. operand regs value
+        }
+        ensures exists { Makes self.old self.new result }
+    {
+        if let Width::W64 = w {
+            return value;
+        }
+        let src = self.register(Class::Int, value);
+        let dst = self.next_register();
+        word(self.define(Class::Int, Inst::AssumeFits { w, dst, src }))
+    }
+
+    pub fn assume(&mut self, test: Test)
+        requires { HasTest self.old test }
+        ensures value { Computes self.old self.new (λ regs. Mid.test regs test) λ _. Unit }
+        ensures exists { Grows self.old self.new }
+    {
+        let flag = self.next_register();
+        let src = self.define(Class::Int, Inst::Set { test, dst: flag });
+        let dst = self.next_register();
+        self.define(Class::Int, Inst::AssumeIs { dst, src, bits: 1 });
+    }
+
+    pub fn flag(&mut self, test: Test) -> Word
+        requires { HasTest self.old test }
+        ensures value { Gives self.old self.new result λ regs. bool_byte (Mid.test regs test) }
+        ensures is_new { IsAfter self.old result }
+        ensures exists { Makes self.old self.new result }
+    {
+        let dst = self.next_register();
+        word(self.define(Class::Int, Inst::Set { test, dst }))
+    }
+
+    pub fn select(&mut self, class: Class, test: Test, on_true: Word, on_false: Word) -> Word
+        requires { HasTest self.old test × Has self.old on_true × Has self.old on_false }
+        ensures value {
+            Gives self.old self.new result λ regs.
+              prelude_cond_ (Mid.test regs test) (operand regs on_true) (operand regs on_false)
+        }
+        ensures exists { Makes self.old self.new result }
+    {
+        let yes = self.in_class(class, on_true);
+        let no = self.in_class(class, on_false);
+        let dst = self.next_register();
+        word(self.define(class, Inst::Select { test, dst, yes, no }))
+    }
+
+    pub fn load(&mut self, class: Class, w: Width, addr: Addr) -> Word
+        requires { HasAddress self.old addr }
+        ensures value {
+            GivesIn self.old self.new result
+              (λ world regs. can_load world regs (Words.bytes_in w) (address_at world regs addr))
+              λ world regs. load_le world.memory.at (Words.bytes_in w) (address_at world regs addr)
+        }
+        ensures is_new { IsAfter self.old result }
+        ensures exists { Makes self.old self.new result }
+    {
+        let dst = self.next_register();
+        word(self.define(class, Inst::Load { w, dst, addr }))
+    }
+
+    pub fn store(&mut self, w: Width, addr: Addr, value: Word)
+        requires { HasAddress self.old addr × Has self.old value }
+        ensures value { StoresWord self.old self.new w addr value }
+        ensures exists { Grows self.old self.new }
+    {
+        let src = match w {
+            Width::W8 | Width::W16 => self.in_class(Class::Int, value),
+            Width::W32 | Width::W64 => value,
+        };
+        self.push(Inst::Store { w, addr, src });
+    }
+
+    pub fn load_word(&mut self, pointer: Word, offset: i32) -> Word
+        requires { Has self.old pointer }
+        ensures value { LoadsWord self.old self.new pointer offset result }
+        ensures is_new { IsAfter self.old result }
+        ensures exists { Makes self.old self.new result }
+    {
+        let mut address = address::at(self, pointer);
+        address.disp = offset;
+        self.load(Class::Int, Width::W64, address)
+    }
+
+    pub fn address_of(&mut self, symbol: Symbol) -> Word
+        requires { IsSound self.old }
+        ensures value { PointsTo self.old self.new symbol result }
+        ensures exists { Makes self.old self.new result }
+    {
+        let at = self.symbol_number(symbol);
+        let dst = self.next_register();
+        word(self.define(Class::Int, Inst::Address { dst, at }))
+    }
+
+    fn symbol_number(&mut self, symbol: Symbol) -> u32
+        requires { IsSound self.old }
+        ensures value { Numbers self.old self.new symbol result }
+        ensures exists { Grows self.old self.new }
+    {
+        if let Some(known) = self.known_number(symbol) {
+            return known;
+        }
+
+        self.graph.symbols.push(symbol);
+        let position = small(self.graph.symbols.len());
+        self.addresses.insert(symbol.key(), position);
+        position
+    }
+
+    fn known_number(&self, symbol: Symbol) -> Option<u32>
+        requires { IsSound self.now }
+        ensures {
+            IfSome result λ known.
+              (0 < known) × (get_elem__ self.now.graph.symbols (known - 1) ≡ some symbol)
+        }
+    {
+        Some(*self.addresses.get(&symbol.key())?)
+    }
+
+    /// Takes part of the stack area, until `depth` is set back. The area is aligned to 16 bytes.
+    pub fn allocate(&mut self, size: u64) -> Addr
+        ensures moves { Reserves self.old self.new size result }
+        ensures facts { self.new.declined ≡ None → IsReserved self.old self.new size result }
+        ensures placed { Allocates self.old self.new size result }
+        ensures near { size ≤ largest_value → depth_of result + size ≤ largest_value }
+        ensures exists { MakesAddress self.old self.new result }
+    {
+        let align = if size >= 16 { 16 } else { 8 };
+        let start = (self.depth as u64 + align - 1) / align * align;
+
+        if !fits_in_frame(start, size) {
+            self.decline(Declined::LargeFrame);
+            return in_area(0);
+        }
+        let end = start + size;
+        self.depth = ((end + 7) / 8 * 8) as u32;
+        self.graph.area = self.graph.area.max(((end + 15) / 16 * 16) as u32);
+        in_area(start as i32)
+    }
+}
+
+fn fits_in_frame(start: u64, size: u64) -> bool
+    ensures { IsTrue result → start + size ≤ largest_value }
+{
+    start <= MAX_OFFSET as u64 && size <= MAX_OFFSET as u64 - start
+}
+
+pub fn in_area(disp: i32) -> Addr
+    ensures { result ≡ record { base = Base.Area; index = Index.None; disp = disp } }
+{
+    Addr {
+        base: Base::Area,
+        index: Index::None,
+        disp,
+    }
+}

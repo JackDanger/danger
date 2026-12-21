@@ -1,0 +1,374 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one thread may change without disturbing the others.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleFunction.Agreement use has_byte, is_own, is_visible, lies_on
+from RattleFunction.Cache use Purpose, then_update
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test, unknown_block
+from RattleFunction.Simulation use TablesGrow
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use BlockId
+from RattleMachine.History use Access
+from RattleMemory.Memory use
+    Block, ThreadId, holds_static, is_stack, pages, stack, static, thread_local
+from RattleThreads.Build use Build, Region, locals_in, setting_of
+from RattleThreads.Proofs.Landing.Laws use Lands, held_write_is_alone, held_write_is_missed
+from RattleThreads.Proofs.Landing.Ledger use HoldsWrite, Misses, covers
+from RattleThreads.Proofs.Sharing.Blocks use
+    Becomes, SameShape, becomes_each, becomes_then, becomes_visible, block_at, in_holes, own_view,
+    same_own_view, shape_has, some_has
+from RattleThreads.Proofs.Sharing.Invariant use
+    Global, Others, Present, Settled, ledger_of, touches, writes_to
+from RattleThreads.Proofs.Sharing.Space use
+    Space, both_true, byte_of, locals_are_off_stack, locals_owner, of_local, of_pages, of_stack,
+    of_static, one_stack, owns_own_stack, region_of, stack_owner
+from RattleThreads.Proofs.SharingLaws use Local, cache_of
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Held accesses
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor) (id : ThreadId)
+    (block : BlockId) (address : ℕ) where
+  pub holds_write :
+      writes_to (g.held id) block address ≡ true → HoldsWrite (ledger_of build g) id block address
+  holds_write wrote =
+      let found = any_found _ _ wrote in
+      let each = both_true _ _ found.3 in (found.1, (found.0, found.2), each.0, each.1)
+
+  pub holds_access :
+      touches (g.held id) block address ≡ true
+      → (it : Access) × (ledger_of build g).Held id it × (covers it.location block address ≡ true)
+  holds_access touched = let found = any_found _ _ touched in (found.1, (found.0, found.2), found.3)
+
+pub write_touches : (accesses : List Access) (block : BlockId) (address : ℕ)
+    → writes_to accesses block address ≡ true
+    → touches accesses block address ≡ true
+write_touches accesses block address wrote =
+    let found = any_found _ _ wrote in
+    any_at (λ (it : Access). covers it.location block address) accesses found.0 found.1 found.2
+      (both_true _ _ found.3).1
+
+mod _ {processor : Processor} (build : Build processor) where
+  -- No other thread could go on to use this byte without synchronizing.
+  abbrev pub IsTaken : Global processor → ThreadId → BlockId → (address : ℕ) → Type 0
+  IsTaken g id block address =
+      (other : ThreadId)
+      → ¬ (other ≡ id)
+      → Misses g.history other block address × (touches (g.held other) block address ≡ false)
+
+  pub held_write_is_taken : (g : Global processor) (id : ThreadId) (block : BlockId) (address : ℕ)
+      → Lands g.real g.tags (ledger_of build g)
+      → writes_to (g.held id) block address ≡ true
+      → IsTaken g id block address
+  held_write_is_taken g id block address holds wrote other differs =
+      let write = holds_write build g id block address wrote in
+      (held_write_is_missed g.real g.tags (ledger_of build g) holds id other block address write
+          differs,
+        by_test (touches (g.held other) block address)
+          (λ touched.
+            let theirs = holds_access build g other block address touched in
+            absurd (differs (
+              held_write_is_alone g.real g.tags (ledger_of build g) holds id other theirs.0 block
+                address write theirs.1 theirs.2)))
+          λ untouched. untouched)
+
+  -- The thread may make or free such a block.
+  abbrev pub may_manage : ThreadId → (region : Region) → Block → Bool
+  may_manage id region block = elim block.kind [
+    | static _ ↦ false
+    | pages ↦ true
+    | stack ↦ lies_on region.stack block.addresses
+    | thread_local _ thread ↦ eqb thread id
+  ]
+
+  pub data BlockChange (id : ThreadId) (region : Region) (old new : Block) : Type 0 where
+    is_untouched : new ≡ old → BlockChange id region old new
+    is_rewritten :
+        SameShape old new
+        → is_visible (setting_of build region) old ≡ true
+        → BlockChange id region old new
+    is_born : old ≡ unknown_block → may_manage id region new ≡ true → BlockChange id region old new
+    is_freed :
+        new ≡ record old { live = false }
+        → may_manage id region old ≡ true
+        → BlockChange id region old new
+    is_cut : (hole : Range) (remains : Bool)
+        → new ≡ record old { holes = hole ∷ old.holes; live = old.live && remains }
+        → old.kind ≡ pages
+        → BlockChange id region old new
+
+  pub record Effect (id : ThreadId) (region : Region) (g after : Global processor) : Type 0 where
+    pub has_region : g.chart.regions id ≡ some region
+    pub others : (other : ThreadId)
+        → ¬ (other ≡ id)
+        → other < g.count
+        → (after.chart.regions other ≡ g.chart.regions other)
+          × (after.chart.spares other ≡ g.chart.spares other)
+          × (after.held other ≡ g.held other)
+    pub grows : length g.memory ≤ length after.memory
+    pub blocks : (block : BlockId)
+        → BlockChange id region (block_at g.memory block) (block_at after.memory block)
+    pub misses : (other : ThreadId) (block : BlockId) (address : ℕ)
+        → ¬ (other ≡ id)
+        → other < g.count
+        → Misses g.history other block address
+        → Misses after.history other block address
+    pub in_blocks : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → ((has_byte address (block_at after.memory block) ≡ true)
+            × ((block_at after.memory block).contents address
+                ≡ (block_at g.memory block).contents address)
+            × (after.flat address ≡ g.flat address))
+          ⊎ (((block_at g.memory block).writable ≡ true) × IsTaken after id block address)
+    pub elsewhere : (address : ℕ)
+        → (after.flat address ≡ g.flat address)
+          ⊎ ((block : BlockId) × (has_byte address (block_at g.memory block) ≡ true))
+          ⊎ ((other : ThreadId) → g.chart.owner address ≡ region_of other → other ≡ id)
+    pub tables :
+        (after.tables ≡ g.tables)
+        ⊎ ((purpose : Purpose) × (cache_of build).Update purpose g.tables after.tables)
+
+  -- What another thread can tell of a block's change.
+  record Spared (thread : ThreadId) (setting : Setting) (old new : Block) : Type 0 where
+    view : own_view setting new ≡ own_view setting old
+    place :
+        is_visible setting old ≡ true
+        → (new.kind ≡ old.kind)
+          × (new.addresses ≡ old.addresses)
+          × (new.writable ≡ old.writable)
+          × (new.live ≡ true → old.live ≡ true)
+          × ((address : ℕ)
+              → in_holes new.holes address ≡ false
+              → in_holes old.holes address ≡ false)
+    statics : (item : StaticId) → holds_static item old ≡ holds_static item new
+    locals : (item : StaticId)
+        → (old.kind ≡ thread_local item thread) ⊎ (new.kind ≡ thread_local item thread)
+        → SameShape old new
+
+  mod _ (id other : ThreadId) (region other_region : Region) (differs : ¬ (other ≡ id))
+      (apart : (addresses : Range)
+        → lies_on region.stack addresses ≡ true
+        → ¬ (lies_on other_region.stack addresses ≡ true)) where
+    not_theirs : (block : Block)
+        → may_manage id region block ≡ true
+        → own_view (setting_of build other_region) block ≡ none
+    not_theirs block mine =
+        let test : block.live && is_own (setting_of build other_region) block ≡ false =
+          by_test (block.live && is_own (setting_of build other_region) block)
+            (λ is_theirs.
+              let theirs =
+                both_true (is_stack block.kind) (lies_on other_region.stack block.addresses)
+                  (both_true block.live _ is_theirs).1 in
+              let kind : block.kind ≡ stack = grind_qf only theirs.0 in
+              absurd (
+                apart block.addresses
+                  (sym (λ i. may_manage id region (record block { kind = kind i })) ∙ mine)
+                  theirs.1))
+            λ is_not. is_not in
+        rw test
+
+    change_spares : (old new : Block)
+        → BlockChange id region old new
+        → Spared other (setting_of build other_region) old new
+    change_spares old _ (is_untouched same) =
+        subst (Spared other (setting_of build other_region) old) (sym same) (record {
+          view = refl;
+          place = λ _. (refl, refl, refl, λ live. live, λ _ it. it);
+          statics = λ _. refl;
+          locals = λ _ _. record {
+            kind = refl;
+            addresses = refl;
+            live = refl;
+            writable = refl;
+            holes = refl;
+          };
+        })
+    change_spares old new (is_rewritten same visible) = record {
+      view = same_own_view (setting_of build other_region) old new same λ theirs hidden.
+          let mine : is_own (setting_of build region) old ≡ true = rw hidden at visible in
+          absurd
+            (apart old.addresses (both_true _ _ mine).1 (both_true _ _ (both_true _ _ theirs).1).1);
+      place = λ _. (same.kind, same.addresses, same.writable, λ live. sym same.live ∙ live,
+          λ address it. sym (λ i. in_holes (same.holes i) address) ∙ it);
+      statics = λ item. sym λ i. holds_static item (record old { kind = same.kind i });
+      locals = λ _ _. same;
+    }
+    change_spares _ new (is_born unknown mine) =
+        subst (λ old. Spared other (setting_of build other_region) old new) (sym unknown)
+          (record {
+            view = not_theirs new mine;
+            place = λ never. absurd (false≢true never);
+            statics = λ _. grind_qf only mine;
+            locals = λ _ is_local. absurd (grind_qf only (is_local, mine, differs));
+          })
+    change_spares old _ (is_cut hole remains is_new is_kind) =
+        let cut = record old { holes = hole ∷ old.holes; live = old.live && remains } in
+        let mine : may_manage id region old ≡ true =
+          λ i. may_manage id region (record old { kind = is_kind i }) in
+        subst (Spared other (setting_of build other_region) old) (sym is_new) (record {
+          view = not_theirs cut mine ∙ sym (not_theirs old mine);
+          place = λ _. (refl, refl, refl, λ live. (both_true old.live remains live).0,
+              λ _ it. grind_qf only it);
+          statics = λ _. refl;
+          locals = λ _ is_local. absurd (grind_qf only (is_local, is_kind));
+        })
+    change_spares old _ (is_freed freed mine) =
+        subst (Spared other (setting_of build other_region) old) (sym freed) (record {
+          view = sym (not_theirs old mine);
+          place = λ _. (refl, refl, refl, λ never. absurd (false≢true never), λ _ it. it);
+          statics = λ _. refl;
+          locals = λ _ is_local. absurd (grind_qf only (is_local, mine, differs));
+        })
+
+  mod _ {id : ThreadId} {region : Region} {g after : Global processor}
+      (space : Space build g.memory g.chart g.mapped g.count)
+      (effect : Effect id region g after) where
+    mod _ (other : ThreadId) (own : Local processor) (differs : ¬ (other ≡ id))
+        (before : Present build g other own) where
+      has_started : other < g.count
+      has_started = (space.regions.has_region other own.region before.settled.has_region).1
+
+      spared : (block : BlockId)
+          → Spared other
+              (setting_of build own.region)
+              (block_at g.memory block)
+              (block_at after.memory block)
+      spared block =
+          change_spares id other region own.region differs
+            (λ addresses mine theirs. differs (
+              one_stack space id other region own.region addresses effect.has_region
+                before.settled.has_region mine theirs))
+            _ _ (effect.blocks block)
+
+      keeps_region : (address : ℕ)
+          → g.chart.owner address ≡ region_of other
+          → (after.flat address ≡ g.flat address)
+            ⊎ ((block : BlockId) × (has_byte address (block_at g.memory block) ≡ true))
+      keeps_region address owned = elim (effect.elsewhere address) [
+        | inl same ↦ inl same
+        | inr (inl found) ↦ inr found
+        | inr (inr not_theirs) ↦ absurd (differs (not_theirs other owned))
+      ]
+
+      keeps_local : (block : BlockId) (address : ℕ)
+          → in_range (locals_in build own.region) address ≡ true
+          → g.chart.owner address ≡ region_of other
+          → has_byte address (block_at g.memory block) ≡ true
+          → has_byte address (block_at after.memory block) ≡ true
+      keeps_local block address among owned has = elim (byte_of space block address has) [
+        | of_static _ _ fixed _ _ ↦ absurd (grind_qf only (owned, fixed))
+        | of_pages _ paged ↦ absurd (grind_qf only (owned, paged))
+        | of_stack _ _ _ theirs has_region on_stack _ ↦ absurd (
+            grind_qf only (owned, theirs, has_region, before.settled.has_region, on_stack,
+              locals_are_off_stack space other own.region address before.settled.has_region among))
+        | of_local item _ _ is_kind theirs _ _ ↦
+            shape_has ((spared block).locals item (inl (grind_qf only (is_kind, theirs, owned))))
+              address
+            ∙ has
+      ]
+
+      stays_settled : Settled build after other own.region own.spare
+      stays_settled = record {
+        has_region = (effect.others other differs has_started).0 ∙ before.settled.has_region;
+        has_spare = (effect.others other differs has_started).1 ∙ before.settled.has_spare;
+        locals_live = λ block item is_kind.
+            let same = (spared block).locals item (inr is_kind) in
+            same.live ∙ before.settled.locals_live block item (sym same.kind ∙ is_kind);
+        locals_zero = λ address among.
+            let owned =
+              locals_owner space other own.region address before.settled.has_region among in
+            elim (before.settled.locals_zero address among) [
+              | inl (block, has) ↦ inl (block, keeps_local block address among owned has)
+              | inr is_zero ↦ elim (keeps_region address owned) [
+                | inl same ↦ inr (same ∙ is_zero)
+                | inr (block, has) ↦ inl (block, keeps_local block address among owned has)
+              ]
+            ];
+      }
+
+      memory_becomes : Becomes (setting_of build own.region) g.memory g.flat after.memory after.flat
+      memory_becomes =
+          becomes_each _
+            (λ block visible. let same = (spared block).place visible in (same.0, same.1))
+            (λ block. (spared block).view)
+            λ address private.
+              let parts = both_true _ _ private in
+              elim (keeps_region address
+                (stack_owner space other own.region address before.settled.has_region parts.0)) [
+                  | inl same ↦ same
+                  | inr (block, has) ↦
+                      absurd (grind_qf only (parts.1, some_has g.memory block address has))
+                ]
+
+      stays_present : Present build after other own
+      stays_present =
+          let has_held = (effect.others other differs has_started).2 ∙ before.has_held in
+          let untouched : (block : BlockId) (address : ℕ)
+              → IsTaken after id block address
+              → touches own.touched block address ≡ false =
+            λ block address taken.
+              ap (λ it. touches it block address) (sym has_held) ∙ (taken other differs).1 in
+          record {
+            settled = stays_settled;
+            has_held = has_held;
+            well_formed = before.well_formed;
+            holds_tables = before.holds_tables;
+            others_update = elim effect.tables [
+              | inl same ↦
+                  subst (TablesGrow processor (setting_of build own.region) own.tables) (sym same)
+                    before.others_update
+              | inr (purpose, updated) ↦ then_update before.others_update purpose refl updated
+            ];
+            becomes =
+                becomes_then _ before.becomes
+                  (owns_own_stack space other own.region before.settled.has_region) memory_becomes;
+            shorter = omega (before.shorter, effect.grows);
+            flags = λ block visible.
+                let old = before.flags block visible in
+                let new = (spared block).place (becomes_visible _ before.becomes block visible) in
+                (new.2 ∙ old.0, λ live. old.1 (new.3 live),
+                  λ address it. old.2 address (new.4 address it));
+            statics = λ block item. before.statics block item ∙ (spared block).statics item;
+            contents = λ block address has real.
+                let same =
+                  (spared block).place (becomes_visible _ before.becomes block (rw real)) in
+                let had : has_byte address (block_at g.memory block) ≡ true =
+                  grind_qf only (has, same.1, same.3, same.4 address) in
+                elim (effect.in_blocks block address had) [
+                  | inr (writable, taken) ↦
+                      inl
+                        ((taken other differs).0, same.2 ∙ writable, untouched block address taken)
+                  | inl (_, same_contents, same_flat) ↦
+                      elim (before.contents block address had real) [
+                        | inl (missed, writable, not_touched) ↦
+                            inl (effect.misses other block address differs has_started missed,
+                              same.2 ∙ writable, not_touched)
+                        | inr current ↦
+                            inr (current.0 ∙ sym same_contents, current.1 ∙ sym same_flat)
+                      ]
+                ];
+            claimed = λ block address has touched.
+                let old = before.claimed block address has touched in
+                elim (effect.in_blocks block address old.0) [
+                  | inl (still, _, _) ↦ (still, old.1, old.2)
+                  | inr (_, taken) ↦
+                      absurd (false≢true (sym (untouched block address taken) ∙ old.1))
+                ];
+            touched_visible = before.touched_visible;
+          }
+
+    pub others_stay : (locals : ThreadId → Option (Local processor))
+        → Others build g locals id
+        → Others build after locals id
+    others_stay _ before other theirs differs found =
+        stays_present other theirs differs (before other theirs differs found)

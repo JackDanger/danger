@@ -1,0 +1,103 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Expressions that the thread's last store outlasts.
+
+from Rattle.specializer_rules.specs.Lemmas.Sharing use aborts, left_by
+from Rattle.specializer_rules.specs.Remembering use spares_store
+from RattleDenotation.Context use Action, Context, concrete
+from RattleDenotation.Denotation use run_action, run_rvalue
+from RattleDenotation.Expressions use Locals, evaluate, with_place
+from RattleDenotation.Operations use abort, on_world, plain, reserve
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.MemoryOp use find_static, load
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    Local, Place, Rvalue, address_of, align_of, assign, fetch, function_pointer, intrinsic, method,
+    size_of, variant_at
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer
+from RattleMirOptimizer.Proofs.Copying.Pure use is_quiet, pure_is_quiet
+from RattleMirOptimizer.Proofs.Hiding.Relation use Secrets
+from RattleMirOptimizer.Proofs.Locals.Operands use Next
+from RattleMirOptimizer.Proofs.Locals.Places use Stops, arrived, place_arrives, stopped
+from RattleMirOptimizer.Proofs.Renaming use or_overflow
+from RattleTrees.Node use op
+from std.Bool use false, false≢true, true, ◌||◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌≡◌
+
+record Spares (action : Option Action) : Type 0 where
+  out : aborts action || is_quiet action ≡ true
+
+still_stored : (action : Option Action) (now : Secrets)
+    → Spares action
+    → aborts action ≡ false
+    → left_by action now ≡ now.known.stored
+still_stored (some (op (inl (abort _)) _)) _ _ never = absurd (false≢true (sym never))
+still_stored (some (op (inl (reserve _)) _)) _ _ _ = refl
+still_stored (some (op (inl (on_world (plain (load _ _ _)))) _)) _ _ _ = refl
+still_stored (some (op (inl (on_world (plain (find_static _)))) _)) _ _ _ = refl
+still_stored (some (op _ _)) _ never _ = absurd (false≢true never.out)
+still_stored _ _ _ _ = refl
+
+spares_after : {A : Type 0} (first : Option A) {f : A → Option Action}
+    → ((a : A) → Spares (f a))
+    → Spares (bind first f)
+spares_after (some a) next = next a
+spares_after none _ = record { out = refl }
+
+spares_layout : (it : Option Layout) {f : Layout → Option Action}
+    → ((layout : Layout) → Spares (f layout))
+    → Spares (or_overflow it f)
+spares_layout (some layout) next = next layout
+spares_layout none _ = record { out = refl }
+
+spares_if_stopped : (action : Option Action) → Stops action → Spares action
+spares_if_stopped none _ = record { out = refl }
+spares_if_stopped (some (op (inl (abort _)) _)) _ = record { out = refl }
+spares_if_stopped _ never = absurd never
+
+mod _ (context : Context) (locals : Locals) where
+  spares_place : (place : Place) (next : Next)
+      → ((pointer : Pointer) (ty : Concrete) → Spares (next pointer ty))
+      → Spares (with_place context locals place next)
+  spares_place place next each = elim (place_arrives context locals place) [
+    | stopped result stops same ↦ rw (same next) (spares_if_stopped result stops)
+    | arrived pointer ty _ same ↦ rw (same next) (each pointer ty)
+  ]
+
+  spares : (e : Rvalue) → spares_store context e ≡ true → Spares (evaluate context locals e)
+  spares (Rvalue.load place) _ =
+      spares_place place _
+        λ _ ty. spares_layout (layout_of context.declarations ty) λ _. record { out = refl }
+  spares (address_of place) _ = spares_place place _ λ _ _. record { out = refl }
+  spares (variant_at place) _ = spares_place place _ λ _ ty.
+      spares_layout (layout_of context.declarations ty)
+        λ _. spares_after (shape_of context.declarations ty) λ _. record { out = refl }
+  spares (size_of ty) _ =
+      spares_after (concrete context ty)
+        λ own. spares_layout (layout_of context.declarations own) λ _. record { out = refl }
+  spares (align_of ty) _ =
+      spares_after (concrete context ty)
+        λ own. spares_layout (layout_of context.declarations own) λ _. record { out = refl }
+  spares e is_pure = if_quiet _ (pure_is_quiet context locals e is_pure).out
+    where
+      if_quiet : (action : Option Action) → is_quiet action ≡ true → Spares action
+      if_quiet action quiet = record { out = grind_qf only quiet }
+
+  pub store_is_spared : (e : Rvalue) (now : Secrets)
+      → spares_store context e ≡ true
+      → aborts (evaluate context locals e) ≡ false
+      → left_by (evaluate context locals e) now ≡ now.known.stored
+  store_is_spared e now sparing = still_stored _ now (spares e sparing)
+
+pub sparing_is_plain : (context : Context) (x : Local) (e : Rvalue)
+    → spares_store context e ≡ true
+    → (late_method (assign x e) ≡ none) × (run_rvalue context.declarations.target e ≡ run_action)
+sparing_is_plain _ _ (intrinsic (fetch _ _ _) _) never = absurd (false≢true never)
+sparing_is_plain _ _ (function_pointer (method _ _ _ _)) never = absurd (false≢true never)
+sparing_is_plain _ _ _ _ = (refl, refl)

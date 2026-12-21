@@ -1,0 +1,195 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An allocator after "Mimalloc: Free List Sharding in Action" (MSR-TR-2019-18).
+//!
+//! Each thread allocates from its own heap, and any thread can free any block.
+//! A thread may spin while another is part of the way through a free, so calls end only on fair runs.
+
+#![total]
+
+mod abandoned;
+mod alloc;
+mod hints;
+mod lent;
+mod local;
+mod mapping;
+mod page;
+mod queue;
+mod recent;
+mod run;
+mod segment;
+mod shared;
+mod size;
+mod slots;
+mod stack;
+mod vacant;
+
+pub use alloc::{Heap, has_kept, release_kept};
+
+use core::cell::UnsafeCell;
+use core::marker::Owns;
+use core::operations;
+use local::Local;
+use os::thread_local;
+use size::SEGMENT;
+
+/// It gives null if the host refuses memory, or if this thread needs a heap and a `usize` can't number another.
+/// It aborts only if unproved code calls it after `ENDING` is destroyed.
+#[inline(always)]
+pub fn allocate(size: usize, align: usize) -> *mut u8
+    requires { specs.IsAlignment align × size + align ≤ specs.max_size }
+    ensures* { specs.unless_failed result (specs.newly_leased result size align) }
+{
+    unsafe {
+        let heap = *(&raw const HEAP.0 as *mut *mut Local);
+        if operations::addr(heap) == 0 {
+            return allocate_first(size, align);
+        }
+        local::allocate(heap, size, align)
+    }
+}
+
+#[inline(never)]
+fn allocate_first(size: usize, align: usize) -> *mut u8
+    requires { specs.IsAlignment align × size + align ≤ specs.max_size }
+    ensures* { specs.unless_failed result (specs.newly_leased result size align) }
+{
+    unsafe {
+        let heap = local::new();
+        if operations::addr(heap) == 0 {
+            return heap as *mut u8;
+        }
+        let start = local::allocate(heap, size, align);
+        replace_heap(heap);
+        end_with_thread();
+        start
+    }
+}
+
+/// It may give null where `allocate` wouldn't.
+fn allocate_zeros(size: usize, align: usize) -> *mut u8
+    requires { specs.IsAlignment align × size + align ≤ specs.max_size }
+    ensures* { specs.unless_failed result (specs.newly_zeroed result size align) }
+{
+    unsafe {
+        let heap = *(&raw const HEAP.0 as *mut *mut Local);
+        if operations::addr(heap) == 0 {
+            return local::zeros::cleared(allocate_first(size, align), size);
+        }
+        local::zeros::allocate(heap, size, align)
+    }
+}
+
+#[inline(always)]
+pub unsafe fn deallocate<level l>(start: *mut u8, size: usize, align: usize)
+    logic l
+    total_if { AreAlive [ types.ENDING-stage {l} ] this-call }
+    requires* { specs.bytes_at start size }
+    requires* { specs.may_free start size align }
+{
+    unsafe {
+        let heap = *(&raw const HEAP.0 as *mut *mut Local);
+        if operations::addr(heap) == 0 {
+            return local::deallocate_remote(start);
+        }
+        local::deallocate(heap, start, size, align)
+    }
+}
+
+/// Frees the blocks that this heap kept, looks at the segments of ended heaps, and unmaps the empty ones, but
+/// for one that is kept for reuse.
+/// On a thread with no heap, it does all but the first.
+pub fn trim<level l>()
+    logic l
+    total_if { AreAlive [ types.ENDING-stage {l} ] this-call }
+{
+    unsafe {
+        let heap = *(&raw const HEAP.0 as *mut *mut Local);
+        if operations::addr(heap) != 0 {
+            local::trim(heap);
+        } else {
+            abandoned::reclaim_all();
+            vacant::clear(shared::spares());
+        }
+    }
+}
+
+/// For a caller that is about to ask the host for this many bytes. For a large size, the heap hands back empty
+/// pages that it was lent. It frees the segments of ended heaps that others have emptied, and looks at more of them
+/// for a larger size. Some may be kept for reuse.
+fn make_room<level l>(size: usize)
+    logic l
+    total_if { AreAlive [ types.ENDING-stage {l} ] this-call }
+{
+    if size >= SEGMENT {
+        unsafe {
+            let heap = *(&raw const HEAP.0 as *mut *mut Local);
+            if operations::addr(heap) != 0 {
+                local::give_back(heap, size / BYTES_PER_PAGE);
+            }
+        }
+    }
+    abandoned::reclaim_for(size);
+}
+
+/// A heap gives back a page that it was lent for each this many bytes.
+const BYTES_PER_PAGE: usize = 32768;
+
+/// It owns this thread's heap. It is null if there is none.
+#[derive(Drop)]
+struct Current(UnsafeCell<*mut Local>);
+
+unsafe impl Owns for Current {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.heap_definition Self-mir };
+}
+
+#[thread_local]
+static HEAP: Current;
+
+#[inline]
+unsafe fn replace_heap(new: *mut Local) -> *mut Local
+    total_if { specs.IsFree this-call.alive }
+    requires* { specs.maybe_local new }
+    ensures* { specs.maybe_local result }
+{
+    unsafe {
+        let cell = &raw const HEAP.0 as *mut *mut Local;
+        let old = *cell;
+        *cell = new;
+        old
+    }
+}
+
+/// Dropping it ends this thread's heap, and hands its live blocks' segments on to other heaps.
+#[non_exhaustive]
+pub struct Ending;
+
+impl Drop for Ending {
+    fn drop(&mut self)
+        total_if { specs.IsFree this-call.alive }
+    {
+        unsafe {
+            let heap = replace_heap(0 as *mut Local);
+            if operations::addr(heap) != 0 {
+                local::end(heap);
+            }
+        }
+    }
+}
+
+/// A thread local whose destructor allocates or frees `uses` this one.
+#[thread_local]
+pub static ENDING: thread_local::ThreadLocal<Ending>;
+
+fn end_with_thread() {
+    core::mem::forget(replace_ending(Some(Ending)));
+}
+
+fn replace_ending(ending: Option<Ending>) -> Option<Ending> {
+    unsafe {
+        thread_local::replace(&raw const ENDING, ending, thread_local::destroy::<Ending>, thread_local::stage(&raw const ENDING))
+    }
+}

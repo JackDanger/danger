@@ -1,0 +1,376 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a step reads.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Lemmas.Passes.Operands use IsAs, same_address, same_mark
+from Rattle.flat.specs.Passes.Recalling use is_incoming, is_number, is_renamed
+from Rattle.flat_ir.specs.Lemmas.Equations use computing_step, only_computes
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, address, computed, extended, fits_vector, float, gives_float, hidden_offset, is_as,
+    is_float_value, number, on_numbers, step, test, value, word
+from Rattle.flat_ir.specs.Operators use alu_of, is_wide, is_width, shift_of, width_of
+from Rattle.flat_ir.specs.Program use Placement, Program, gives_value, is_valid, kind_at, op_at
+from Rattle.flat_ir.specs.Words use
+    Word, ends_at, is_blank, is_marked, low_part, plain, pointing, settled, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Stepping use may_wait
+from Rattle.flat_rules.specs.Lemmas.Words use number_in-pointing, number_in_wider, spells_number
+from Rattle.flat_stages.specs.Building use IsSound
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp
+from Rattle.wide_run.specs.Run use Mem, load
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use any, only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLemmas.Proofs.Bits.Masks use bit_and-lt-two-pow
+from native.Bits use bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+ends_below : (width n : ℕ) (mark : Option ℕ)
+    → width ≤ 8
+    → n < 2 ^ 64
+    → (leb width 8 && (ends_at width (pointing mark n) || is_blank 8 (pointing mark n))) ≡ true
+    → n < 256 ^ width
+ends_below width n mark narrow small ends =
+    let it = pointing mark n in
+    let stops : ends_at width it ≡ true = grind_qf only ends in
+    let wider = number_in_wider width _ it narrow stops (number_in-pointing width n mark) in
+    let same = some-injective _ _ (sym wider ∙ number_in-pointing 8 n mark) in
+    omega only (same, small, (spells_number width _ it (number_in-pointing width n mark)).1)
+
+alu_fits : (x : ℕ) (operator : BinOp) (width left right : ℕ)
+    → alu_of x ≡ some operator
+    → is_wide width ≡ true
+    → (left < 256 ^ width) × (right < 256 ^ width)
+    → bin operator (width_of width) left right < 2 ^ 64
+unfolding bin
+alu_fits x operator width left right found wide (first, second) =
+    let words : (left < 2 ^ 64) × (right < 2 ^ 64) =
+      by_test (eqb width 4)
+        (λ four.
+          let same : width ≡ 4 = grind_qf only four in
+          omega only (rw same at first, rw same at second))
+        λ other.
+          let same : width ≡ 8 = grind_qf only (wide, other) in
+          omega only (rw same at first, rw same at second) in
+    by_operator operator found words
+  where
+    by_operator : (own : BinOp)
+        → alu_of x ≡ some own
+        → (left < 2 ^ 64) × (right < 2 ^ 64)
+        → bin own (width_of width) left right < 2 ^ 64
+    by_operator BinOp.Add _ _ = grind_qf only wide
+    by_operator BinOp.Sub _ _ = grind_qf only wide
+    by_operator BinOp.And _ (a, b) = bit_and-lt-two-pow 64 left right a b
+    by_operator BinOp.Or _ (a, b) = bit_or-lt-two-pow 64 left right a b
+    by_operator BinOp.Xor _ (a, b) = bit_xor-lt-two-pow 64 left right a b
+    by_operator _ never _ = absurd (grind_qf only never)
+
+pub number_gives : (word : Op) (kind : Kind) (came_in : Bool)
+    → is_number (record word { kind = kind }) came_in ≡ true
+    → gives_value kind ≡ true
+number_gives _ Kind.Alu _ _ = refl
+number_gives _ Kind.Address _ _ = refl
+number_gives _ _ _ never = absurd (cc only never)
+
+pub not_incoming : (word : Op) (kind : Kind) (came_in : Bool)
+    → is_number (record word { kind = kind }) came_in ≡ true
+    → is_incoming kind ≡ false
+not_incoming _ Kind.Incoming _ never = absurd (cc only never)
+not_incoming _ _ _ _ = refl
+
+pub was_incoming : (kind : Kind) → is_incoming kind ≡ true → kind ≡ Kind.Incoming
+was_incoming Kind.Incoming _ = refl
+was_incoming _ never = absurd (cc only never)
+
+mod _ (program : Program) (placement : Placement) (now : State) where
+  abbrev pub IsThere : (index : ℕ) → Type 0
+  IsThere index = (it : Word) × (value program placement now index ≡ some it)
+
+  -- The bytes that a load finds.
+  abbrev pub fetched : Mem → Op → Option Word
+  fetched m op = address program placement now op >>= λ at.
+      cond (leb (2 ^ 63) at)
+        (hidden_offset program placement now op.a at op.width >>= λ place.
+          some λ index. now.hidden place.0 (place.1 + index))
+        (load m op.width at >>= λ bits. some (plain bits))
+
+  abbrev pub made_of : Op → Word → Word
+  made_of op it =
+      cond (eqb op.class 16) (low_part op.width it unknown)
+        (extended program placement now op (not (eqb op.c 0)) it)
+
+  has_word : (index : ℕ) (it : Word) → word program placement now index ≡ some it → IsThere index
+  has_word index it found =
+      (it, (bind_found (only_if (is_as program placement false index) tt) _ found).2)
+
+  has_number :
+      (width index n : ℕ) → number program placement now width index ≡ some n → IsThere index
+  has_number _ index _ found =
+      let (it, is_it, _) = bind_found (word program placement now index) _ found in
+      has_word index it is_it
+
+  has_float : (width index n : ℕ) → float program placement now width index ≡ some n → IsThere index
+  has_float width index _ found =
+      let (_, _, rest) =
+        bind_found (only_if (is_as program placement true index && is_wide width) tt) _ found in
+      let (it, is_it, _) = bind_found (value program placement now index) _ rest in (it, is_it)
+
+  has_any : (index : ℕ) → eqb index 0 ≡ true → IsThere index
+  has_any _ any = (unknown, rw any)
+
+  chosen : {A : Type 0} (is : Bool) {first second found : A}
+      → cond is first second ≡ found
+      → (is ≡ true) × (first ≡ found) ⊎ (is ≡ false) × (second ≡ found)
+  chosen true same = inl (refl, same)
+  chosen false same = inr (refl, same)
+
+  any_or_number : (width index n : ℕ) (other : Option ℕ)
+      → cond (eqb index 0) other (number program placement now width index) ≡ some n
+      → IsThere index
+  any_or_number width index n _ found = elim (chosen (eqb index 0) found) [
+    | inl any ↦ has_any index any.0
+    | inr read ↦ has_number width index n read.1
+  ]
+
+  mod _ (op : Op) where
+    abbrev pub Both : Type 0
+    Both = IsThere op.a × IsThere op.b
+
+    pub has_address : (at : ℕ) → address program placement now op ≡ some at → Both
+    has_address _ found =
+        let (base, first, rest) = bind_found (number program placement now 8 op.a) _ found in
+        let (index, second, _) =
+          bind_found (cond (eqb op.b 0) (some 0) (number program placement now 8 op.b)) _ rest in
+        (has_number 8 op.a base first, any_or_number 8 op.b index _ second)
+
+    has_numbers :
+        (f : ℕ → ℕ → Option ℕ) (n : ℕ) → on_numbers program placement now op f ≡ some n → Both
+    has_numbers _ _ found =
+        let (_, _, rest) = bind_found (only_if (is_wide op.width) tt) _ found in
+        let (left, first, more) = bind_found (number program placement now op.width op.a) _ rest in
+        let (right, second, _) = bind_found (number program placement now op.width op.b) _ more in
+        (has_number op.width op.a left first, has_number op.width op.b right second)
+
+    has_tested : (holds : Bool) → test program placement now op ≡ some holds → Both
+    has_tested _ found =
+        by_test (is_float_value program placement op.a || is_float_value program placement op.b)
+          (λ floats.
+            let (left, first, more) =
+              bind_found (float program placement now op.width op.a) _ (rw floats at found) in
+            let (right, second, _) =
+              bind_found (float program placement now op.width op.b) _ more in
+            (has_float op.width op.a left first, has_float op.width op.b right second))
+          λ words.
+            let (_, _, rest) = bind_found (only_if (is_width op.width) tt) _ (rw words at found) in
+            let (left, first, more) =
+              bind_found (number program placement now op.width op.a) _ rest in
+            let (right, second, _) =
+              bind_found (number program placement now op.width op.b) _ more in
+            (has_number op.width op.a left first, has_number op.width op.b right second)
+
+    mod _ (symbol : ℕ → ℕ) (valid : is_valid op ≡ true) where
+      computes_from : (it : Word)
+          → is_renamed op.kind ≡ true
+          → computed program placement now symbol op ≡ some it
+          → Both
+      unfolding computed
+      computes_from _ among found = by_kind op.kind refl
+        where
+          by_kind : (kind : Kind) → op.kind ≡ kind → Both
+          by_kind Kind.Address same =
+              let (at, is_it, _) =
+                bind_found (address program placement now op) _ (rw same at found) in
+              has_address at is_it
+          by_kind Kind.Alu same =
+              let (_, _, rest) = bind_found (alu_of op.x) _ (rw same at found) in
+              let (n, is_it, _) = bind_found (on_numbers program placement now op _) _ rest in
+              has_numbers _ n is_it
+          by_kind Kind.Multiply same =
+              let (n, is_it, _) =
+                bind_found (on_numbers program placement now op _) _ (rw same at found) in
+              has_numbers _ n is_it
+          by_kind Kind.Shift same =
+              by_test
+                (eqb op.b 0 && eqb op.x 5 && eqb op.width 8 && eqb (op.d % 8) 0 && ltb op.d 64)
+                (λ moves.
+                  let (it, is_it, _) =
+                    bind_found (word program placement now op.a) _ (rw (same, moves) at found) in
+                  (has_word op.a it is_it, has_any op.b (grind_qf only moves)))
+                λ shifts.
+                  let (_, _, rest) = bind_found (shift_of op.x) _ (rw (same, shifts) at found) in
+                  let (_, _, more) = bind_found (only_if (is_wide op.width) tt) _ rest in
+                  let (left, first, last) =
+                    bind_found (number program placement now op.width op.a) _ more in
+                  let (count, second, _) =
+                    bind_found
+                      (cond (eqb op.b 0) (only_if (ltb op.d (8 * op.width)) op.d)
+                        (number program placement now 1 op.b))
+                      _ last in
+                  (has_number op.width op.a left first, any_or_number 1 op.b count _ second)
+          by_kind Kind.Compare same =
+              let (holds, is_it, _) =
+                bind_found (test program placement now op) _ (rw same at found) in
+              has_tested holds is_it
+          by_kind Kind.Extend same =
+              let (_, _, rest) =
+                bind_found (only_if (is_width op.width && leb op.x 1) tt) _ (rw same at found) in
+              let (it, is_it, _) = bind_found (word program placement now op.a) _ rest in
+              (has_word op.a it is_it, has_any op.b (grind_qf only (rw same at valid)))
+          by_kind _ same = absurd (cc only (rw same at among, rw same at found))
+
+      -- An operation that steps has the operands that may get other names.
+      pub has_operands : (own : Move)
+          → is_renamed op.kind ≡ true
+          → step program placement now symbol op ≡ some own
+          → Both
+      unfolding step
+      has_operands _ among found = by_kind op.kind refl
+        where
+          by_result : only_computes op.kind ≡ true → Both
+          by_result computes =
+              let (it, is_it, _) =
+                bind_found (computed program placement now symbol op) _
+                  (sym (computing_step program placement now symbol op computes) ∙ found) in
+              computes_from it among is_it
+
+          by_kind : (kind : Kind) → op.kind ≡ kind → Both
+          by_kind Kind.Load same =
+              let (_, _, rest) =
+                bind_found
+                  (only_if (cond (eqb op.class 16) (fits_vector op.width) (is_width op.width)) tt) _
+                  (rw same at found) in
+              let (at, is_it, _) = bind_found (address program placement now op) _ rest in
+              has_address at is_it
+          by_kind Kind.Store same =
+              let (_, _, rest) =
+                bind_found
+                  (only_if
+                    (cond (is_float_value program placement op.c) (fits_vector op.width)
+                      (is_width op.width))
+                    tt)
+                  _ (rw same at found) in
+              let (at, is_it, _) = bind_found (address program placement now op) _ rest in
+              has_address at is_it
+          by_kind Kind.Branch same =
+              let (holds, is_it, _) =
+                bind_found (test program placement now op) _ (rw same at found) in
+              has_tested holds is_it
+          by_kind Kind.Set same =
+              let (_, _, rest) =
+                bind_found (only_if (is_as program placement (program.is_float op.c) op.a) tt) _
+                  (rw same at found) in
+              let (it, is_it, _) = bind_found (value program placement now op.a) _ rest in
+              ((it, is_it), has_any op.b (grind_qf only (rw same at valid)))
+          by_kind Kind.Outgoing same =
+              let (_, _, rest) =
+                bind_found (only_if (eqb op.x 32 || is_as program placement (leb 16 op.x) op.a) tt)
+                  _ (rw same at found) in
+              let (it, is_it, _) = bind_found (value program placement now op.a) _ rest in
+              ((it, is_it), has_any op.b (grind_qf only (rw same at valid)))
+          by_kind Kind.Address same = by_result (rw same)
+          by_kind Kind.Alu same = by_result (rw same)
+          by_kind Kind.Multiply same = by_result (rw same)
+          by_kind Kind.Shift same = by_result (rw same)
+          by_kind Kind.Compare same = by_result (rw same)
+          by_kind Kind.Extend same = by_result (rw same)
+          by_kind _ same = absurd (cc only (rw same at among))
+
+    pub same_fetch : (m : Mem) {a b : ℕ}
+        → IsAs program program placement now now op.a a
+        → IsAs program program placement now now op.b b
+        → fetched m (record op { a = a; b = b }) ≡ fetched m op
+    same_fetch _ first second =
+        rw (same_address program program placement now now op first second op.c,
+          same_mark program program placement now now first)
+
+  -- The word of a sum, a difference, or bits that are combined.
+  pub is_number_at : (symbol : ℕ → ℕ)
+      → IsSound program placement symbol now
+      → (index : ℕ) (it : Word) (width : ℕ) (place : Option ℕ) (came_in : Bool)
+      → now.values index ≡ some it
+      → ((op_at program index).class ≡ width) × (width ≤ 8)
+      → is_number (op_at program index) came_in ≡ true
+      → (came_in ≡ true → place ≡ none)
+      → (mark : Option ℕ) × (n : ℕ) × (it ≡ pointing mark n)
+        × (n < 256 ^ width)
+        × ((mark ≡ none) ⊎ (place ≡ none))
+  unfolding computed
+  is_number_at symbol sound index it width place came_in found (class, narrow) is outside =
+      by_kind (op_at program index).kind refl
+    where
+      fits : (mark : Option ℕ) (n : ℕ)
+          → it ≡ pointing mark n
+          → n < 2 ^ 64
+          → gives_float program placement now (op_at program index) ≡ false
+          → n < 256 ^ width
+      fits mark n same small side =
+          ends_below width n mark narrow small
+            (rw (side, class, same) at (sound.have_classes index it found))
+
+      by_kind : (kind : Kind)
+          → (op_at program index).kind ≡ kind
+          → (mark : Option ℕ) × (n : ℕ) × (it ≡ pointing mark n)
+            × (n < 256 ^ width)
+            × ((mark ≡ none) ⊎ (place ≡ none))
+      by_kind Kind.Address same =
+          let op = op_at program index in
+          let (at, is_at, made) =
+            bind_found (address program placement now op) _
+              (rw same at (sound.are_computed index it found (rw same))) in
+          let (_, _, rest) = bind_found (number program placement now 8 op.a) _ is_at in
+          let (_, _, last) =
+            bind_found (cond (eqb op.b 0) (some 0) (number program placement now 8 op.b)) _ rest in
+          let own = sym (some-injective _ it made) in
+          (_, at, own, fits _ at own (omega only (only_if_found (leb op.x 3) _ last).1) (rw same),
+            inr (outside (rw same at is)))
+      by_kind Kind.Alu same =
+          let op = op_at program index in
+          let (operator, is_operator, rest) =
+            bind_found (alu_of op.x) _ (rw same at (sound.are_computed index it found (rw same))) in
+          let (n, is_n, made) = bind_found (on_numbers program placement now op _) _ rest in
+          let (_, wide, more) = bind_found (only_if (is_wide op.width) tt) _ is_n in
+          let (left, first, most) =
+            bind_found (number program placement now op.width op.a) _ more in
+          let (right, second, last) =
+            bind_found (number program placement now op.width op.b) _ most in
+          let (x, _, is_x) = bind_found (word program placement now op.a) _ first in
+          let (y, _, is_y) = bind_found (word program placement now op.b) _ second in
+          let small =
+            alu_fits op.x operator op.width left right is_operator (only_if_found _ _ wide).0
+              ((spells_number op.width left x is_x).1, (spells_number op.width right y is_y).1) in
+          let own = sym (some-injective _ it made) in
+          (_, n, own, fits _ n own (rw (some-injective _ n last) at small) (rw same),
+            by_test came_in (λ came. inr (outside came))
+              λ other.
+                let plain_sum : (eqb op.width 8 && (eqb op.x 0 || eqb op.x 5)) ≡ false =
+                  grind_qf only (rw same at is, other) in
+                inl (rw plain_sum))
+      by_kind _ same = absurd (cc only (rw same at is))
+
+  -- The store at hand is about to write these words.
+  pub record Sends (words : List ℕ) : Type 0 where
+    pub at : ℕ
+    pub it : Word
+    pub fill : ℕ
+    pub is_at : address program placement now (op_at program now.position) ≡ some at
+    pub is_low : leb (2 ^ 63) at ≡ false
+    pub is_it : value program placement now (op_at program now.position).c ≡ some it
+    pub is_clean : is_marked (op_at program now.position).width it ≡ false
+    pub are_words : words ≡ [ settled (op_at program now.position).width it fill ]
+
+  abbrev pub IsSent : Type 0
+  IsSent =
+      (words : List ℕ)
+      → now.sent ≡ some words
+      → now.position < length program.ops
+      → (may_wait (kind_at program now.position) ≡ true)
+        × (kind_at program now.position ≡ Kind.Store → Sends words)

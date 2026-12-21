@@ -1,0 +1,689 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations that move lanes, and folds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Operand as Word
+from Rattle.mir.specs.Meaning use binary_op_of, operand_of, option_of
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, rvalue-Operand as Operand
+from Rattle.o3_graph.types use Graph
+use Rattle.o3_lanes.specs.Lanes as OfLanes
+from Rattle.o3_lanes.specs.Lanes use AreLanes, Fact, IsVectorOf
+from Rattle.o3_lanes.specs.Lemmas.Moving use builds, gets_lane, sets_lane, shows_vector
+from Rattle.o3_lanes.specs.Lemmas.Operations use counts
+from Rattle.o3_lanes.specs.Lemmas.Picking use folds, shuffles, swizzles
+from Rattle.o3_lanes.specs.Operators use picked
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use IsValid, IsWordOf
+from Rattle.o3_rules.specs.Lemmas.Values.Lanes use follows_less
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use gives_bits, unless_none
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use found_or
+from Rattle.o3_tracking.specs.Known use Known, Run, size_in, types
+from Rattle.o3_tracking.specs.Numbers use CanGive, IsNumberOf, provenance_of
+from Rattle.o3_tracking.specs.Operations use bytes_in
+from Rattle.o3_tracking.specs.Reading.Vectors use CanOperate, needs_nans
+from Rattle.to_mid.specs.Internal.Moves use Part
+from Rattle.to_mid.specs.Internal.Statements use Fits, LowersStatement
+from Rattle.to_mid.specs.Internal.Temporaries use World, floats_of
+from Rattle.to_mid.specs.Internal.Words.Cooking use IsCounted, reduces, replaced
+from Rattle.to_mid.specs.Internal.Words.Scalars use can_operate, covers_binary, is_long, operate
+from Rattle.to_mid.specs.Internal.Words.Shuffling use Shuffles
+from Rattle.to_mid.specs.Internal.Words.Vectors use
+    Bits, CanFold, HasLanes, Inputs, IsLanesAt, IsSideOf, MakesLanes, ShowAll, Yields, YieldsWord,
+    chosen, folded, shuffled, swizzled
+from Rattle.to_mid.specs.Internal.Words.Ways use SetsParts, SetsScalar, Swizzles
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use when_less
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Making use
+    lowers_either, lowers_lanes, lowers_scalar, lowers_words
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Parts use lowers_parts
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Sides use
+    AreSeen, IsPlainIn, IsVectorIn, IsWordIn, fits_word, word_of
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Types use
+    IsVectorType, image_of_numbers, vector_size, vector_type
+from Rattle.to_mid.specs.Lemmas.Values.Words.Scalars use IsOfKind, operating
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, scalar-Scalar as Scalar,
+    value-Value as Held, vector-Lanes as Lanes, vector-Side as Side
+from Rattle.wide_run.specs.Run use Floats
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use from_values-to_values
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Expressions use Locals, gives_in, read
+from RattleDenotation.Vectors use as_index, fold_from, lane_of, plan_for
+from RattleIeee.Float use Float, Format
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Floats use FloatTy, as_float, common_type, float_result, float_value
+from RattleLanguage.Operators use
+    binary_mode, binary_value, bool_binary, clamp, float_binary, int_binary, int_result, is_shift
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits-from_bits, to_bits-lt
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use scalar, simd_of
+from RattleLanguage.Value use Value, eqb_IntTy, fits, from_bits, no_provenance, to_bits, width
+from RattleLists.Elements use or_is
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use
+    Option, Option as prelude-Option, none, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+operates_less :
+    (context : Context) (locals : Locals) (ty : Mir.Ty) (operation : Mir.VectorOp)
+    (Holds Less : Value → Type 0)
+    → ((value : Value) → Holds value → Less value)
+    → CanOperate context locals Holds ty operation
+    → CanOperate context locals Less ty operation
+operates_less context locals ty operation _ _ less (nans, follows) = (nans,
+    follows_less
+      (plan_for context locals ty (cond (needs_nans context locals operation) nans 0) operation)
+      less follows)
+
+needing_nothing :
+    (context : Context) (locals : Locals) (ty : Mir.Ty) (operation : Mir.VectorOp)
+    (Holds : Value → Type 0)
+    → CanOperate context locals Holds ty operation
+    → CanOperate context locals (λ value. Unit × Holds value) ty operation
+needing_nothing context locals ty operation Holds =
+    operates_less context locals ty operation Holds (λ value. Unit × Holds value) λ _ is. (tt, is)
+
+abbrev IsPlainNumber : (Needs : Type 0) → Fact
+IsPlainNumber Needs n value = Needs × IsNumberOf n value × (provenance_of value ≡ no_provenance)
+
+vector_less : (Is Less : Fact) (lane : Mir.Ty) (total : ℕ) (bits other : Bits) (value : Value)
+    → ((index : ℕ) (own : Value) → index < total → Is (bits index) own → Less (other index) own)
+    → IsVectorOf lane total Is bits value
+    → IsVectorOf lane total Less other value
+vector_less _ _ _ _ _ _ _ less (values, is, (counted, each)) = (values, is, (counted,
+    λ index own found.
+      less index own (omega only (counted, index_in_bounds values index own found))
+        (each index own found)))
+
+as_numbers : (kind : Scalar) (lane : Mir.Ty) (total : ℕ) (bits : Bits) (value : Value)
+    → IsVectorOf lane total (IsPlainIn kind) bits value
+    → IsVectorOf lane total IsNumberOf bits value
+as_numbers kind lane total bits value =
+    vector_less (IsPlainIn kind) IsNumberOf lane total bits bits value λ _ _ _ it. it.0.is_number
+
+pub is_index : (kind : Scalar) (n place : ℕ) (value : Value)
+    → IsWordIn kind n value
+    → as_index value ≡ some place
+    → n ≡ place
+is_index _ _ _ (Value.int ty (pos own)) it found = grind_qf only (it.is_number, it.is_valid, found)
+is_index _ _ _ (Value.int _ (negsuc _)) _ never = absurd (cc only never)
+is_index _ _ _ _ _ never = absurd (cc only never)
+
+-- ## Counting
+
+pub lowers_counting :
+    (old new : Lowering) (middle : Builder) (local : ℕ) (made : Lanes) (parts : List Part)
+    → IsLanesAt old (Operand.Copy local) made
+    → IsCounted old.out middle made parts
+    → SetsParts (record old { out = middle }) new local parts
+    → LowersStatement old new (Mir.vector local Mir.lane_indices)
+lowers_counting old new middle local made parts (written, is_type, is_lanes) (counted, yields)
+      (home, is_home, same, assigns) =
+    lowers_parts old (record old { out = middle }) new local Mir.lane_indices home
+      (bytes_in made.width) parts _ _
+      (λ it _ _ value.
+        (ty : Mir.Ty) × (get_elem? (types it) local ≡ some ty)
+        × (own : IsVectorType it.context ty made) × IsVectorOf own.lane made.count IsNumberOf
+            (λ index. index) value)
+      (refl, same) is_home yields assigns
+      (λ it _ known _ ty (_, fits) (is_shut, _) _ exists.
+        let own =
+          subst (λ one. IsVectorType it.context one made)
+            (sym is_type ∙ found_or _ local ty (fits.has_types local ty is_shut exists))
+            (vector_type fits written made is_lanes) in
+        operates_less it.context known.locals ty Mir.lane_indices
+          (IsVectorOf own.lane made.count IsNumberOf λ index. index)
+          (λ value.
+            (one : Mir.Ty) × (get_elem? (types it) local ≡ some one)
+            × (found : IsVectorType it.context one made) × IsVectorOf found.lane made.count
+                IsNumberOf (λ index. index) value)
+          (λ _ is. (ty, exists, own, is))
+          (counts it.context known.locals made.count ty own.lane own.is_vector
+            (omega only is_lanes.is_short)))
+      λ it _ _ _ _ value _ _ due (ty, exists, own, is_vector).
+        let is_due : due.ty ≡ ty = cc only (due.exists, exists) in
+        let spelled =
+          image_of_numbers (is_for_x86 it) own _ value (rw (← is_due) due.is_typed) is_vector in
+        let few = λ (index : ℕ) (inside : index < made.count).
+          fits_word made.width index (spelled.are_small index inside) in
+        record {
+          image = spelled.image;
+          is_image = spelled.is_image;
+          is_whole =
+              ap (λ n. n * bytes_in made.width) counted
+              ∙ sym (vector_size (is_for_x86 it) own)
+              ∙ ap (size_in it.context) (sym exists);
+          computes = λ _ _ _ _ _. ((tt, (tt, few)),
+              λ gives. (λ index. index, gives tt (tt, few), rw counted spelled.is_of_lanes));
+        }
+
+-- ## One lane
+
+mod _ (old new : Lowering) (middle : Builder) (local : ℕ) (source position : Operand) (held : Held)
+    (lanes : Lanes) (place : Word) (width : Width)
+    (is_source : IsSideOf old source (Side.Lanes held lanes))
+    (is_position : IsSideOf old position (Side.Scalar place width)) where
+  pub lowers_getting : (word : Word)
+      → Yields old.out middle
+          (λ world regs bits.
+            HasLanes world regs held lanes.count (bytes_in lanes.width) bits
+            × (operand regs place < 2 ^ 64))
+          (λ _ regs bits. operand regs word ≡ chosen bits 0 lanes.count (operand regs place))
+      → SetsScalar (record old { out = middle }) new local word
+      → LowersStatement old new
+          (Mir.vector local (Mir.get_lane (operand_of source) (operand_of position)))
+  lowers_getting word yields sets =
+      let vector = Side.Lanes held lanes in
+      let index = Side.Scalar place width in
+      lowers_scalar old new middle local (Mir.get_lane (operand_of source) (operand_of position))
+        source position source vector index vector refl (is_source, is_position, is_source) word
+        (λ world regs. ShowAll world regs vector index vector) (λ _ _. Unit)
+        (λ _ it. chosen it.first 0 lanes.count (it.second 0))
+        (when_less _ _ yields
+          (λ _ _ (it, shows). (it.first, (shows.0, fits_word width _ shows.1.0)))
+          λ _ _ found it shows.
+            rw (shows.1.1 0) (found it.first (shows.0, fits_word width _ shows.1.0)))
+        sets (λ _ _ _ shows _. shows) refl
+        λ it _ known ty inputs _ seen.
+          let (_, (lane, _, is_vector)) = seen.first in
+          let (kind, _, is_word) = seen.second in
+          let wanted = λ (at : ℕ). chosen inputs.first 0 lanes.count at in
+          let by_index : (found : Option ℕ)
+              → as_index seen.values.1 ≡ found
+              → CanOperate it.context known.locals (IsPlainNumber Unit (wanted (inputs.second 0)))
+                  ty (Mir.get_lane (operand_of source) (operand_of position)) =
+            elim [
+              | none ↦
+                  λ missing. (0, rw (seen.are_read.0, seen.are_read.1, missing, is_vector.1) tt)
+              | some at ↦ λ found. rw (is_index kind _ at seen.values.1 (is_word 0) found) (
+                  gets_lane it.context known.locals lanes.count ty lane (IsPlainNumber Unit) wanted
+                    (operand_of source) seen.values.0 seen.are_read.0 (operand_of position) at
+                    (vector_less (IsPlainIn lanes.kind) (IsPlainNumber Unit) lane lanes.count
+                      inputs.first wanted seen.values.0
+                      (λ index _ inside own.
+                        let is : wanted index ≡ inputs.first index = grind_qf only inside in
+                        (tt, rw is own.0.is_number, own.1))
+                      is_vector)
+                    (rw seen.are_read.1 found))
+            ] in
+          by_index _ refl
+
+  pub lowers_setting :
+      (value : Operand) (other : Word) (own : Width) (made : Lanes) (parts : List Part)
+      → IsSideOf old value (Side.Scalar other own)
+      → IsLanesAt old (Operand.Copy local) made
+      → lanes.count ≡ made.count
+      → MakesLanes old.out middle made parts
+          (λ world regs.
+            ShowAll world regs
+              (Side.Lanes held lanes)
+              (Side.Scalar place width)
+              (Side.Scalar other own))
+          (λ _. replaced)
+      → SetsParts (record old { out = middle }) new local parts
+      → LowersStatement old new (
+          Mir.vector local
+            (Mir.set_lane (operand_of source) (operand_of position) (operand_of value)))
+  lowers_setting value other own made parts is_value is_made counted makes sets =
+      let operation = Mir.set_lane (operand_of source) (operand_of position) (operand_of value) in
+      lowers_lanes old new middle local operation source position value (Side.Lanes held lanes)
+        (Side.Scalar place width) (Side.Scalar other own) refl (is_source, is_position, is_value)
+        made parts is_made sets _ (λ _ _. Unit) (λ _. replaced) (λ _ _ _ shows _. shows) refl
+        (λ it _ known ty inputs _ target seen.
+          let (_, (lane, _, is_vector)) = seen.first in
+          let (kind, _, is_word) = seen.second in
+          let (_, _, is_new) = seen.third in
+          let (from, is_local, _, _) = is_source in
+          let by_index : (found : Option ℕ)
+              → as_index seen.values.1 ≡ found
+              → CanOperate it.context known.locals
+                  (IsVectorOf target.lane made.count IsNumberOf (replaced inputs)) ty operation =
+            elim [
+              | none ↦ λ missing. (0,
+                  builds it.context known.locals made.count ty target.lane target.is_vector
+                    IsNumberOf (replaced inputs) 0 _ λ _ _. rw (seen.are_read.1, missing) tt)
+              | some at ↦ λ found.
+                  sets_lane it.context known.locals made.count ty target.lane target.is_vector
+                    IsNumberOf (replaced inputs) inputs.first at (inputs.third 0)
+                    (operand_of source) (operand_of position) (operand_of value)
+                    (rw (is_local, ← counted)
+                      (shows_vector it.context known.locals lanes.count IsNumberOf lane inputs.first
+                        from seen.values.0 (rw is_local at seen.are_read.0)
+                        (as_numbers lanes.kind lane lanes.count _ _ is_vector)))
+                    (rw seen.are_read.1 found)
+                    (λ one is_one.
+                      let same : seen.values.2 ≡ one = cc only (seen.are_read.2, is_one) in
+                      rw (← same) (is_new 0).is_number)
+                    λ _ _. rw (is_index kind _ at seen.values.1 (is_word 0) found)
+            ] in
+          needing_nothing it.context known.locals ty operation
+            (IsVectorOf target.lane made.count IsNumberOf (replaced inputs)) (by_index _ refl))
+        makes
+
+-- ## Two vectors
+
+mod _ (old new : Lowering) (middle : Builder) (local : ℕ) (first second : Operand)
+    (low high : Held × Lanes) (made : Lanes) (parts : List Part)
+    (is_first : IsSideOf old first (Side.Lanes low.0 low.1))
+    (is_second : IsSideOf old second (Side.Lanes high.0 high.1))
+    (is_made : IsLanesAt old (Operand.Copy local) made)
+    (sets : SetsParts (record old { out = middle }) new local parts) where
+  abbrev table : Side
+  table = Side.Lanes low.0 low.1
+
+  abbrev other : Side
+  other = Side.Lanes high.0 high.1
+
+  abbrev Given : World → Regs → Inputs → Type 0
+  Given world regs = ShowAll world regs table other table
+
+  pub lowers_shuffling : (indices : List ℕ)
+      → Shuffles low high old.out middle made parts indices
+      → LowersStatement old new
+          (Mir.vector local (Mir.shuffle (operand_of first) (operand_of second) indices))
+  lowers_shuffling indices =
+      lowers_either old new middle local
+        (Mir.shuffle (operand_of first) (operand_of second) indices) first second first table other
+        table refl (is_first, is_second, is_first) made parts is_made sets Given (λ _ _. Unit)
+        (λ _ it. shuffled it.first it.second low.1.count indices) (λ _ _ _ shows _. shows) refl
+        λ it _ known ty inputs _ target seen.
+          let (_, (left, _, is_low)) = seen.first in
+          let (_, (right, _, is_high)) = seen.second in
+          needing_nothing it.context known.locals ty
+            (Mir.shuffle (operand_of first) (operand_of second) indices)
+            (IsVectorOf target.lane made.count IsNumberOf
+              (shuffled inputs.first inputs.second low.1.count indices))
+            (shuffles it.context known.locals ty target.lane made.count target.is_vector IsNumberOf
+              (shuffled inputs.first inputs.second low.1.count indices) left right low.1.count
+              high.1.count inputs.first inputs.second (operand_of first) (operand_of second)
+              seen.values.0 seen.values.1 indices seen.are_read.0 seen.are_read.1
+              (as_numbers low.1.kind left low.1.count _ _ is_low)
+              (as_numbers high.1.kind right high.1.count _ _ is_high)
+              λ lane index _ found. rw (or_is indices lane 0 found))
+
+  same_pick : (block : prelude-Option ℕ) (table indices : Bits) (lane : ℕ)
+      → swizzled block low.1.count table indices lane
+        ≡ picked (option_of block) low.1.count table lane (indices lane)
+  same_pick (Some _) _ _ _ = refl
+  same_pick None table indices lane =
+      let here : 0 + indices lane ≡ indices lane = omega only in rw here
+
+  abbrev swizzling : (block : prelude-Option ℕ) → Mir.VectorOp
+  swizzling block = Mir.swizzle (option_of block) (operand_of first) (operand_of second)
+
+  can_swizzle : (block : prelude-Option ℕ)
+      → high.1.count ≡ made.count
+      → (it : Run) (graph : Graph) (known : Known) (ty : Mir.Ty) (inputs : Inputs)
+      → Fits it graph old
+      → (own : IsVectorType it.context ty made)
+      → AreSeen it.context known.locals first second first table other table inputs
+      → CanOperate it.context known.locals
+          (λ value.
+            Unit
+            × IsVectorOf own.lane made.count IsNumberOf
+                (swizzled block low.1.count inputs.first inputs.second)
+                value)
+          ty
+          (swizzling block)
+  can_swizzle block counted it _ known ty inputs _ target seen =
+      let operation = swizzling block in
+      let (_, (left, _, is_table)) = seen.first in
+      let (_, (right, _, is_wanted)) = seen.second in
+      let bits = swizzled block low.1.count inputs.first inputs.second in
+      let (by, is_local, _, _) = is_second in
+      let shows =
+        shows_vector it.context known.locals high.1.count (IsPlainIn high.1.kind) right
+          inputs.second by seen.values.1 (rw is_local at seen.are_read.1) is_wanted in
+      let by_lane : (lane : Mir.Ty)
+          → IsVectorOf lane low.1.count IsNumberOf inputs.first seen.values.0
+          → CanOperate it.context known.locals (IsVectorOf target.lane made.count IsNumberOf bits)
+              ty operation =
+        elim [
+          | Mir.int own ↦ λ entries.
+              swizzles it.context known.locals ty target.lane made.count target.is_vector IsNumberOf
+                bits (option_of block) own low.1.count inputs.first inputs.second (operand_of first)
+                (operand_of second) seen.values.0 seen.are_read.0 entries grind_qf
+                (λ lane index inside found.
+                  let (value, is_lane, is_place) =
+                    bind_found
+                      (bind (read it.context known.locals (operand_of second))
+                        (lane_of made.count lane))
+                      as_index found in
+                  sym (
+                    is_index high.1.kind _ index value
+                      (shows lane value (omega only (inside, counted))
+                        (rw (is_local, ← counted) at is_lane)).0
+                      is_place))
+                λ lane _. same_pick block inputs.first inputs.second lane
+          | _ ↦ λ entries. (0,
+              builds it.context known.locals made.count ty target.lane target.is_vector IsNumberOf
+                bits 0 _
+                λ lane _.
+                  rw (seen.are_read.0, entries.1)
+                    (unless_none (CanGive (IsNumberOf (bits lane))) tt
+                      (bind
+                        (bind (read it.context known.locals (operand_of second))
+                          (lane_of made.count lane))
+                        as_index)
+                      _ λ _ _. tt))
+        ] in
+      needing_nothing it.context known.locals ty operation
+        (IsVectorOf target.lane made.count IsNumberOf bits)
+        (by_lane left (as_numbers low.1.kind left low.1.count _ _ is_table))
+
+  pub lowers_swizzling : (block : prelude-Option ℕ)
+      → high.1.count ≡ made.count
+      → Swizzles old.out middle made parts block low high
+      → LowersStatement old new (Mir.vector local (swizzling block))
+  lowers_swizzling block counted (inl words) =
+      lowers_words old new middle local (swizzling block) first second first table other table refl
+        (is_first, is_second, is_first) made parts is_made sets Given (λ _ _. Unit)
+        (λ _ it. swizzled block low.1.count it.first it.second) (λ _ _ _ shows _. shows) refl
+        (can_swizzle block counted) words
+  lowers_swizzling block counted (inr lanes) =
+      lowers_lanes old new middle local (swizzling block) first second first table other table refl
+        (is_first, is_second, is_first) made parts is_made sets Given (λ _ _. Unit)
+        (λ _ it. swizzled block low.1.count it.first it.second) (λ _ _ _ shows _. shows) refl
+        (can_swizzle block counted) lanes
+
+-- ## Folds
+
+clamped_fits : (ty : Mir.IntTy) (n : ℤ) → fits ty (clamp ty n) ≡ true
+clamped_fits Mir.u8 _ = grind_qf
+clamped_fits _ _ = grind_qf
+
+result_is_valid : (mode : Mir.Mode) (ty : Mir.IntTy) (n : ℤ) (value : Value)
+    → int_result mode ty n ≡ some value
+    → IsValid value × (provenance_of value ≡ no_provenance)
+result_is_valid Mir.strict ty n _ found =
+    let (is, same) = only_if_found (fits ty n) (Value.int ty n) found in rw (← same) (is, refl)
+result_is_valid Mir.wrapping ty n value found =
+    rw (← some-injective _ value found) (fits-from_bits ty _ (to_bits-lt ty n), refl)
+result_is_valid Mir.saturating ty n value found =
+    rw (← some-injective _ value found) (clamped_fits ty n, refl)
+result_is_valid Mir.any_nan _ _ _ never = absurd (cc only never)
+
+bits_are_valid : (ty : Mir.IntTy) (n : ℕ) (value : Value)
+    → n < 2 ^ width ty
+    → some (Value.int ty (from_bits ty n)) ≡ some value
+    → IsValid value × (provenance_of value ≡ no_provenance)
+bits_are_valid ty n value small found =
+    rw (← some-injective _ value found) (fits-from_bits ty n small, refl)
+
+reduced_int : (operator : BinaryOp) (ty : Mir.IntTy) (a b : ℤ) (value : Value)
+    → reduces operator ≡ true
+    → (fits ty a ≡ true) × (fits ty b ≡ true)
+    → int_binary (binary_op_of operator) ty a b ≡ some value
+    → IsValid value × (provenance_of value ≡ no_provenance)
+reduced_int (BinaryOp.Add _) ty _ _ value _ _ found = result_is_valid _ ty _ value found
+reduced_int (BinaryOp.Sub _) ty _ _ value _ _ found = result_is_valid _ ty _ value found
+reduced_int (BinaryOp.Mul _) ty _ _ value _ _ found = result_is_valid _ ty _ value found
+reduced_int (BinaryOp.Min Mode.Strict) _ _ _ value _ valid found =
+    rw (← some-injective _ value found) (grind_qf only valid, refl)
+reduced_int (BinaryOp.Max Mode.Strict) _ _ _ value _ valid found =
+    rw (← some-injective _ value found) (grind_qf only valid, refl)
+reduced_int BinaryOp.BitAnd ty a b value _ _ found =
+    bits_are_valid ty _ value
+      (omega only (bit_and-le_left (to_bits ty a) (to_bits ty b), to_bits-lt ty a)) found
+reduced_int BinaryOp.BitOr ty a b value _ _ found =
+    bits_are_valid ty _ value (bit_or-lt-two-pow (width ty) _ _ (to_bits-lt ty a) (to_bits-lt ty b))
+      found
+reduced_int BinaryOp.BitXor ty a b value _ _ found =
+    bits_are_valid ty _ value
+      (bit_xor-lt-two-pow (width ty) _ _ (to_bits-lt ty a) (to_bits-lt ty b)) found
+reduced_int _ _ _ _ _ reducing _ found = absurd (cc only (reducing, found))
+
+no_shift :
+    (operator : BinaryOp) → reduces operator ≡ true → is_shift (binary_op_of operator) ≡ false
+no_shift (BinaryOp.Shl _) never = absurd (cc only never)
+no_shift _ reducing = grind_qf only reducing
+
+abbrev float_type : Format → Bool → FloatTy
+float_type format is_maybe_nan = record { format = format; is_maybe_nan = is_maybe_nan }
+
+float_is_valid : (ty : FloatTy) (x : Float)
+    → IsValid (float_value ty x) × (provenance_of (float_value ty x) ≡ no_provenance)
+float_is_valid record { format = _; is_maybe_nan = true } _ = (tt, refl)
+float_is_valid record { format = _; is_maybe_nan = false } _ = (tt, refl)
+
+float_result_is_valid : (mode : Mir.Mode) (ty : FloatTy) (x : Float) (value : Value)
+    → float_result mode ty x ≡ some value
+    → IsValid value × (provenance_of value ≡ no_provenance)
+float_result_is_valid Mir.strict ty x _ found =
+    rw (← (only_if_found _ (float_value ty x) found).1) (float_is_valid ty x)
+float_result_is_valid Mir.any_nan _ _ value found = rw (← some-injective _ value found) (tt, refl)
+float_result_is_valid _ _ _ _ never = absurd (cc only never)
+
+reduced_float : (operator : BinaryOp) (left right : FloatTy) (x y : Float) (value : Value)
+    → reduces operator ≡ true
+    → bind (common_type left right) (λ ty. float_binary (binary_op_of operator) ty x y) ≡ some value
+    → (left.format ≡ right.format) × (IsValid value × (provenance_of value ≡ no_provenance))
+reduced_float operator left right x y value reducing found =
+    let (ty, common, made) = bind_found (common_type left right) _ found in
+    (grind_qf only common, by_operator operator ty reducing made)
+  where
+    by_operator : (it : BinaryOp) (ty : FloatTy)
+        → reduces it ≡ true
+        → float_binary (binary_op_of it) ty x y ≡ some value
+        → IsValid value × (provenance_of value ≡ no_provenance)
+    by_operator (BinaryOp.Add _) ty _ = float_result_is_valid _ ty _ value
+    by_operator (BinaryOp.Sub _) ty _ = float_result_is_valid _ ty _ value
+    by_operator (BinaryOp.Mul _) ty _ = float_result_is_valid _ ty _ value
+    by_operator (BinaryOp.Min _) ty _ = float_result_is_valid _ ty _ value
+    by_operator (BinaryOp.Max _) ty _ = float_result_is_valid _ ty _ value
+    by_operator _ _ is = λ never. absurd (cc only (is, never))
+
+abbrev of_floats : Mir.BinaryOp → Value → Value → Option Value
+of_floats operator a b = bind (as_float a) λ (left, x).
+    bind (as_float b) λ (right, y). bind (common_type left right) λ ty. float_binary operator ty x y
+
+no_sign : (operator : BinaryOp)
+    → reduces operator ≡ true
+    → (a b : Value) → is_some (as_float a) ≡ true
+    → binary_value (binary_op_of operator) a b ≡ of_floats (binary_op_of operator) a b
+no_sign BinaryOp.CopySign never _ _ _ = absurd (cc only never)
+no_sign _ _ (Value.float _ _) (Value.float _ _) _ = refl
+no_sign _ _ (Value.float _ _) _ _ = refl
+no_sign _ _ (Value.maybe_nan _ _) (Value.float _ _) _ = refl
+no_sign _ _ (Value.maybe_nan _ _) _ _ = refl
+no_sign _ _ _ _ never = absurd (cc only never)
+
+-- The operands have one kind, and the result is a value to go on with.
+reduced : (kind : Scalar) (operator : BinaryOp) (a b value : Value)
+    → reduces operator ≡ true
+    → IsValid a × IsValid b
+    → IsOfKind kind b × (provenance_of b ≡ no_provenance)
+    → binary_value (binary_op_of operator) a b ≡ some value
+    → IsOfKind kind a × (IsValid value × (provenance_of value ≡ no_provenance))
+reduced (Scalar.Int _) operator (Value.int ty a) (Value.int other b) value reducing valid is found =
+    let stays : is_shift (binary_op_of operator) ≡ false = no_shift operator reducing in
+    let (same, made) = cond_found (eqb_IntTy ty other) _ (rw stays at found) in
+    let equal : ty ≡ other = eq_of_eqb_IntTy ty other same in
+    (equal ∙ is.0, reduced_int operator ty a b value reducing (valid.0, rw equal valid.1) made)
+reduced (Scalar.Int _) _ _ (Value.int _ _) _ _ _ _ never = absurd (grind_qf only never)
+reduced (Scalar.Float _) operator (Value.float own bits) (Value.float other more) value reducing _
+      is found =
+    let (same, valid) =
+      reduced_float operator (float_type own false) (float_type other false) _ _ value reducing (
+        rw (no_sign operator reducing (Value.float own bits) (Value.float other more) refl) at
+          found) in
+    (same ∙ is.0, valid)
+reduced (Scalar.Float _) operator (Value.float own bits) (Value.maybe_nan other more) value reducing
+      _ is found =
+    let (same, valid) =
+      reduced_float operator (float_type own false) (float_type other true) _ _ value reducing (
+        rw (no_sign operator reducing (Value.float own bits) (Value.maybe_nan other more) refl) at
+          found) in
+    (same ∙ is.0, valid)
+reduced (Scalar.Float _) operator (Value.maybe_nan own bits) (Value.float other more) value reducing
+      _ is found =
+    let (same, valid) =
+      reduced_float operator (float_type own true) (float_type other false) _ _ value reducing (
+        rw (no_sign operator reducing (Value.maybe_nan own bits) (Value.float other more) refl) at
+          found) in
+    (same ∙ is.0, valid)
+reduced (Scalar.Float _) operator (Value.maybe_nan own bits) (Value.maybe_nan other more) value
+      reducing _ is found =
+    let (same, valid) =
+      reduced_float operator (float_type own true) (float_type other true) _ _ value reducing (
+        rw (no_sign operator reducing (Value.maybe_nan own bits) (Value.maybe_nan other more) refl)
+          at found) in
+    (same ∙ is.0, valid)
+reduced (Scalar.Float _) _ _ (Value.float _ _) _ _ _ _ never = absurd (grind_qf only never)
+reduced (Scalar.Float _) _ _ (Value.maybe_nan _ _) _ _ _ _ never = absurd (grind_qf only never)
+reduced Scalar.Bool operator (Value.bool a) (Value.bool b) value _ _ _ found =
+    let (_, _, made) = bind_found (bool_binary (binary_op_of operator) a b) _ found in
+    rw (← some-injective _ value made) (tt, (tt, refl))
+reduced Scalar.Bool _ _ (Value.bool _) _ _ _ _ never = absurd (grind_qf only never)
+reduced (Scalar.Long _) operator (Value.int ty a) (Value.int other b) value reducing valid is
+      found =
+    let stays : is_shift (binary_op_of operator) ≡ false = no_shift operator reducing in
+    let (same, made) = cond_found (eqb_IntTy ty other) _ (rw stays at found) in
+    let equal : ty ≡ other = eq_of_eqb_IntTy ty other same in
+    (equal ∙ is.0, reduced_int operator ty a b value reducing (valid.0, rw equal valid.1) made)
+reduced (Scalar.Long _) _ _ (Value.int _ _) _ _ _ _ never = absurd (grind_qf only never)
+reduced (Scalar.Int _) _ _ (Value.ptr _) _ reducing _ _ never =
+    absurd (grind_qf only (reducing, never))
+reduced _ _ _ _ _ _ _ never _ = absurd never.0
+
+mod _ (floats : Floats) (kind : Scalar) (operator : BinaryOp)
+    (covered : (is_long kind ≡ false) × (covers_binary kind operator ≡ true))
+    (reducing : reduces operator ≡ true) where
+  abbrev Ends : (start : ℕ) (bits : Bits) (total : ℕ) → Value → Type 0
+  Ends start bits total value =
+      CanFold floats kind operator start bits total
+      × IsNumberOf (folded floats kind operator start bits total) value
+
+  folded_later : (start : ℕ) (bits : Bits) (done : ℕ)
+      → folded floats kind operator start bits (suc done)
+        ≡ folded floats kind operator
+            (operate floats kind operator start (bits 0))
+            (λ index. bits (suc index))
+            done
+  folded_later _ _ zero = refl
+  folded_later start bits (suc done) =
+      ap (λ so_far. operate floats kind operator so_far (bits (suc done)))
+        (folded_later start bits done)
+
+  folds_all : (values : List Value) (start : ℕ) (bits : Bits) (first total : Value)
+      → IsValid first
+      → IsNumberOf start first
+      → AreLanes (IsPlainIn kind) (length values) bits values
+      → fold_from (binary_op_of operator) first values ≡ some total
+      → Ends start bits (length values) total
+        × (0 < length values → provenance_of total ≡ no_provenance)
+  folds_all [] _ _ first total _ is_number _ found =
+      let same : first ≡ total = cc only found in
+      ((λ _ never. absurd (omega only never), rw (← same) is_number),
+        λ never. absurd (omega only never))
+  folds_all (next ∷ rest) start bits first total is_total is_number (_, each) found =
+      let (value, made, later) =
+        bind_found (binary_value (binary_op_of operator) first next) _ found in
+      let own = (each 0 next refl).0 in
+      let is_word : IsWordOf start first = record {
+        number = start;
+        is_number = is_number;
+        is_valid = is_total;
+        is_low = refl;
+        is_all = λ _. refl;
+      } in
+      let (is_kind, (stays, plain)) =
+        reduced kind operator first next value reducing (is_total, own.is_valid)
+          (own.is_kind, (each 0 next refl).1) made in
+      let (can, is_result) = rw made at (
+        operating floats kind operator first next start (bits 0) covered.0 covered.1 is_kind is_word
+          (word_of own)) in
+      let ((can_later, ends), plain_later) =
+        folds_all rest _ (λ index. bits (suc index)) value total stays is_result
+          (refl, λ index. each (suc index)) later in
+      ((elim [
+        | zero ↦ λ _. can
+        | suc done ↦
+            λ inside. rw (folded_later start bits done) (can_later done (omega only inside))
+      ],
+          rw (folded_later start bits (length rest)) ends),
+        λ _. plain_total rest value total plain plain_later later)
+    where
+      plain_total : (others : List Value) (value last : Value)
+          → provenance_of value ≡ no_provenance
+          → (0 < length others → provenance_of last ≡ no_provenance)
+          → fold_from (binary_op_of operator) value others ≡ some last
+          → provenance_of last ≡ no_provenance
+      plain_total [] value last plain _ is =
+          let same : value ≡ last = cc only is in rw (← same) plain
+      plain_total (_ ∷ _) _ _ _ plain _ = plain (omega only)
+
+gives_total : {Needs : Type 0} (mode : Mir.Mode) (n : ℕ) (total : Value)
+    → Needs
+    → IsNumberOf n total
+    → provenance_of total ≡ no_provenance
+    → CanGive (IsPlainNumber Needs n) (gives_in mode total)
+gives_total Mir.any_nan n (Value.maybe_nan format (some bits)) needs is _ =
+    (needs, (gives_bits true n (Value.maybe_nan format (some bits)) (refl, is)).1, refl)
+gives_total Mir.any_nan n (Value.maybe_nan format none) needs is _ =
+    let (choice, gives) = gives_bits true n (Value.maybe_nan format none) (refl, is) in
+    (choice, (needs, gives.1, refl))
+gives_total Mir.any_nan _ _ _ _ _ = tt
+gives_total _ _ _ needs is plain = (needs, is, plain)
+
+pub lowers_folding :
+    (old new : Lowering) (middle : Builder) (local : ℕ) (operator : BinaryOp)
+    (start source : Operand) (first : Word × Width) (held : Held) (lanes : Lanes) (word : Word)
+    → IsSideOf old start (Side.Scalar first.0 first.1) × IsSideOf old source (Side.Lanes held lanes)
+    → (is_long lanes.kind ≡ false) × (covers_binary lanes.kind operator ≡ true)
+    → reduces operator ≡ true
+    → YieldsWord old.out middle word
+        (λ world regs it.
+          ShowAll world regs
+            (Side.Scalar first.0 first.1)
+            (Side.Lanes held lanes)
+            (Side.Scalar first.0 first.1)
+            it
+          × CanFold (floats_of world) lanes.kind operator (it.first 0) it.second lanes.count)
+        (λ world it.
+          folded (floats_of world) lanes.kind operator (it.first 0) it.second lanes.count)
+    → SetsScalar (record old { out = middle }) new local word
+    → LowersStatement old new
+        (Mir.vector local (Mir.fold (binary_op_of operator) (operand_of start) (operand_of source)))
+lowers_folding old new middle local operator start source first held lanes word
+      (is_start, is_source) covered reducing yields sets =
+    let scalar_side = Side.Scalar first.0 first.1 in
+    lowers_scalar old new middle local
+      (Mir.fold (binary_op_of operator) (operand_of start) (operand_of source)) start source start
+      scalar_side (Side.Lanes held lanes) scalar_side refl (is_start, is_source, is_start) word _
+      (λ floats it. CanFold floats lanes.kind operator (it.first 0) it.second lanes.count)
+      (λ floats it. folded floats lanes.kind operator (it.first 0) it.second lanes.count) yields
+      sets (λ _ _ _ shows can. (shows, can)) refl
+      λ it _ known ty inputs fits seen.
+        let (_, (lane, _, is_vector)) = seen.second in
+        let (seen_kind, _, is_word) = seen.first in
+        let (_, _, _, (written, _, is_lanes)) = is_source in
+        let some_lane = (vector_type fits written lanes is_lanes).laid_out.has_lanes in
+        let floats = it.call.scene.floats in
+        folds it.context known.locals ty
+          (IsPlainNumber
+            (CanFold floats lanes.kind operator (inputs.first 0) inputs.second lanes.count)
+            (folded floats lanes.kind operator (inputs.first 0) inputs.second lanes.count))
+          (IsPlainIn lanes.kind) lane lanes.count inputs.second (binary_op_of operator)
+          (operand_of start) (operand_of source) seen.values.1 seen.are_read.1 is_vector
+          λ value total values is_read (counted, each) found.
+            let same : seen.values.0 ≡ value = cc only (seen.are_read.0, is_read) in
+            let own : IsWordIn seen_kind (inputs.first 0) value = rw (← same) (is_word 0) in
+            let ((can, is_number), plain) =
+              folds_all it.call.scene.floats lanes.kind operator covered reducing values
+                (inputs.first 0) inputs.second value total own.is_valid own.is_number (refl, each)
+                found in
+            rw (← counted) (
+              gives_total (binary_mode (binary_op_of operator)) _ total can is_number
+                (plain (omega only (counted, some_lane))))

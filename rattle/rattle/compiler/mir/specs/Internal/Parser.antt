@@ -1,0 +1,169 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Parsers of bytes. They never fail, so any bytes stand for some value. Where that value is
+-- arbitrary, the code has refused the bytes before it reads them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Digits use from_le_bytes
+from RattleLemmas.Widths use w32, w64
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, not
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+pub record Parser (A : Type 0) : Type 0 where
+  -- The value at the front of the input, and the bytes after it.
+  pub run : Bytes → A × Bytes
+  pub shrinks : (input : Bytes) → length (run input).1 ≤ length input
+
+abbrev pub parse : {A : Type 0} → Parser A → Bytes → A
+parse parser input = (parser.run input).0
+
+abbrev pub Reads : {A : Type 0} → Parser A → A → (old new : Bytes) → Type 0
+Reads parser value old new = parser.run old ≡ (value, new)
+
+pub record Writes {A : Type 0} (parser : Parser A) (value : A) (old new : Bytes) : Type 0 where
+  pub written : Bytes
+  pub appends : new ≡ old ++ written
+  pub reads_back : (rest : Bytes) → Reads parser value (written ++ rest) rest
+
+unfoldable pub return : {A : Type 0} → A → Parser A
+return value = record { run = λ input. (value, input); shrinks = λ _. omega }
+
+infixl 1 ◌>>=◌
+unfoldable pub ◌>>=◌ : {A B : Type 0} → Parser A → (A → Parser B) → Parser B
+first >>= next = record {
+  run = λ input. (next (first.run input).0).run (first.run input).1;
+  shrinks =
+      λ input. omega (first.shrinks input, (next (first.run input).0).shrinks (first.run input).1);
+}
+
+abbrev pub map1 : {A R : Type 0} → (A → R) → Parser A → Parser R
+map1 f a = do return (f (← a))
+
+abbrev pub map2 : {A B R : Type 0} → (A → B → R) → Parser A → Parser B → Parser R
+map2 f a b = do return (f (← a) (← b))
+
+abbrev pub map3 : {A B C R : Type 0} → (A → B → C → R) → Parser A → Parser B → Parser C → Parser R
+map3 f a b c = do return (f (← a) (← b) (← c))
+
+abbrev pub map4 : {A B C D R : Type 0}
+    → (A → B → C → D → R)
+    → Parser A
+    → Parser B
+    → Parser C
+    → Parser D
+    → Parser R
+map4 f a b c d = do return (f (← a) (← b) (← c) (← d))
+
+abbrev pub map5 : {A B C D E R : Type 0}
+    → (A → B → C → D → E → R)
+    → Parser A
+    → Parser B
+    → Parser C
+    → Parser D
+    → Parser E
+    → Parser R
+map5 f a b c d e = do return (f (← a) (← b) (← c) (← d) (← e))
+
+pub drop_shrinks : (n : ℕ) (input : Bytes) → length (drop n input) ≤ length input
+drop_shrinks zero _ = omega
+drop_shrinks (suc _) [] = omega
+drop_shrinks (suc n) (_ ∷ rest) = omega (drop_shrinks n rest)
+
+unfoldable pub take_bytes : ℕ → Parser Bytes
+take_bytes n = record { run = λ input. (take n input, drop n input); shrinks = drop_shrinks n }
+
+abbrev pub first_byte : Bytes → ℕ × Bytes
+first_byte [] = (0, [])
+first_byte (first ∷ rest) = (first, rest)
+
+unfoldable pub byte : Parser ℕ
+byte = record { run = first_byte; shrinks = elim [ [] ↦ omega | _ ∷ _ ↦ omega ] }
+
+abbrev pub bool : Parser Bool
+bool = map1 (λ n. not (eqb n 0)) byte
+
+unfoldable pub four_bytes : Parser ℕ
+four_bytes = map1 (from_le_bytes w32) (take_bytes 4)
+
+abbrev pub u32_after : ℕ → Parser ℕ
+u32_after first = cond (eqb first 255) four_bytes (return first)
+
+-- A small number takes one byte.
+unfoldable pub u32 : Parser ℕ
+u32 = byte >>= u32_after
+
+unfoldable pub u64 : Parser ℕ
+u64 = map1 (from_le_bytes w64) (take_bytes 8)
+
+unfoldable pub counted_bytes : Parser Bytes
+counted_bytes = four_bytes >>= take_bytes
+
+-- The variant with this tag, where `others` are numbered from `number`.
+abbrev pub variant :
+    {A : Type 0} (tag number : ℕ) (first : Parser A) (others : List (Parser A)) → Parser A
+variant _ _ first [] = first
+variant tag number first (next ∷ others) =
+    cond (eqb tag number) next (variant tag (number + 1) first others)
+
+-- One byte picks the variant.
+unfoldable pub one_of : {A : Type 0} (first : Parser A) (others : List (Parser A)) → Parser A
+one_of first others = byte >>= λ tag. variant tag 1 first others
+
+unfoldable pub u128 : Parser ℕ
+u128 = one_of u32 [ u64, map2 (λ low high. low + 2 ^ 64 * high) u64 u64 ]
+
+-- A sign, and then the distance from 0 or from -1.
+unfoldable pub i64 : Parser ℤ
+i64 = map2 (λ is_negative n. cond is_negative (negsuc n) (pos n)) bool u64
+
+unfoldable pub option : {A : Type 0} → Parser A → Parser (Option A)
+option value = one_of (return None) [ map1 Some value ]
+
+unfoldable pub pair : {A B : Type 0} → Parser A → Parser B → Parser (A × B)
+pair first second = map2 (λ a b. (a, b)) first second
+
+-- A list whose elements are still packed.
+pub record Raw : Type 0 where
+  pub count : ℕ
+  pub bytes : Bytes
+
+abbrev pub empty_raw : Raw
+empty_raw = record { count = 0; bytes = [] }
+
+abbrev pub raw_after : ℕ → Parser Raw
+raw_after zero = return empty_raw
+raw_after (suc count) = map1 (λ bytes. record { count = count; bytes = bytes }) counted_bytes
+
+-- An empty list takes one byte.
+unfoldable pub raw : Parser Raw
+raw = u32 >>= raw_after
+
+mod _ {A : Type 0} (element : Parser A) where
+  abbrev pub repeat : ℕ → Bytes → List A × Bytes
+  repeat zero input = ([], input)
+  repeat (suc n) input =
+      let later = repeat n (element.run input).1 in ((element.run input).0 ∷ later.0, later.1)
+
+  unfoldable pub items : Raw → List A
+  items packed = (repeat packed.count packed.bytes).0
+
+  abbrev pub ReadsNext : (old : Raw) → Option A → (new : Raw) → Type 0
+  ReadsNext old None new = (old.count ≡ 0) × (new ≡ old)
+  ReadsNext old (Some first) new =
+      (old.count ≡ new.count + 1) × Reads element first old.bytes new.bytes
+
+  unfoldable pub list : Parser (List A)
+  list = map1 items raw
+
+  -- The bytes end where the last element does, so another can be added.
+  pub record IsWhole (packed : Raw) : Type 0 where
+    pub ends : (rest : Bytes) → repeat packed.count (packed.bytes ++ rest) ≡ (items packed, rest)

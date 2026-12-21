@@ -1,0 +1,148 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A contract sees a `BTreeMap` as the list of its entries, in the order of their keys.
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.core.specs.Traits.Cmp use
+    Equal, Greater, Less, Ordering, and_then, list_cmp, list_eq, list_partial_cmp, partial_then
+from Rattle.core.specs.Traits.Hash use State, list as list_hash
+from RattleOwnership.References use MutValue, RefValue
+pub from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A `BTreeSet` is one whose values are `tt`.
+abbrev pub BTreeMap : (K V : Type 0) → Type 0
+BTreeMap K V = List (K × V)
+
+mod _ {A : Type 0} where
+  abbrev pub Each : (A → Type 0) → List A → Type 0
+  Each _ [] = Unit {0}
+  Each P (x ∷ rest) = P x × Each P rest
+
+  abbrev pub is_some : Option A → Bool
+  is_some none = false
+  is_some (some _) = true
+
+  abbrev pub seen : Option (RefValue A) → Option A
+  seen none = none
+  seen (some value) = some value.now
+
+  abbrev pub now : RefValue A → A
+  now value = value.now
+
+  abbrev pub both_now : {B : Type 0} → RefValue A × RefValue B → A × B
+  both_now pair = (pair.0.now, pair.1.now)
+
+  abbrev pub put : Option A → List A → List A
+  put none rest = rest
+  put (some x) rest = x ∷ rest
+
+  abbrev pub pick : Ordering → (less equal greater : A) → A
+  pick Less x _ _ = x
+  pick Equal _ x _ = x
+  pick Greater _ _ x = x
+
+-- ---- Lists of entries. A query says how the key that is sought compares with a given one.
+
+mod _ {K V : Type 0} where
+  abbrev pub Ascends : (cmp : K → K → Ordering) → List (K × V) → Type 0
+  Ascends _ [] = Unit {0}
+  Ascends cmp (first ∷ rest) =
+      Each (λ (it : K × V). cmp first.0 it.0 ≡ Less) rest × Ascends cmp rest
+
+  abbrev pub keys : List (K × V) → List K
+  keys list = map (λ (it : K × V). it.0) list
+
+  abbrev pub values : List (K × V) → List V
+  values list = map (λ (it : K × V). it.1) list
+
+  abbrev pub lookup : (query : K → Ordering) → List (K × V) → Option V
+  lookup _ [] = none
+  lookup query (first ∷ rest) = pick (query first.0) none (some first.1) (lookup query rest)
+
+  -- The key that is stored there. It ties with the one that is sought, and may differ from it.
+  abbrev pub lookup_key : (query : K → Ordering) → List (K × V) → Option K
+  lookup_key _ [] = none
+  lookup_key query (first ∷ rest) = pick (query first.0) none (some first.0) (lookup_key query rest)
+
+  abbrev pub keyed : K → Option V → Option (K × V)
+  keyed _ none = none
+  keyed key (some value) = some (key, value)
+
+  -- An entry that is found keeps its key and gets `value`, or goes if that is `none`. If none is found,
+  -- `added` goes where it would have been.
+  abbrev pub altered : (query : K → Ordering) (added : Option (K × V)) (value : Option V)
+      → List (K × V)
+      → List (K × V)
+  altered _ added _ [] = put added []
+  altered query added value (first ∷ rest) =
+      pick (query first.0) (put added (first ∷ rest)) (put (keyed first.0 value) rest)
+        (first ∷ altered query added value rest)
+
+  -- The key that is sought is absent, and belongs after this many entries.
+  abbrev pub BelongsAt : (query : K → Ordering) → List (K × V) → ℕ → Type 0
+  BelongsAt _ [] _ = Unit {0}
+  BelongsAt query (first ∷ _) zero = query first.0 ≡ Less
+  BelongsAt query (first ∷ rest) (suc rank) = (query first.0 ≡ Greater) × BelongsAt query rest rank
+
+  -- ---- Maps
+
+  abbrev pub entries : BTreeMap K V → List (K × V)
+  entries map = map
+
+  abbrev pub has : (query : K → Ordering) → BTreeMap K V → Bool
+  has query map = is_some (lookup query (entries map))
+
+  -- Every `BTreeMap` has this.
+  pub record IsValid (cmp : K → K → Ordering) (map : BTreeMap K V) : Type 0 where
+    pub ascends : Ascends cmp (entries map)
+
+  abbrev pub Alters :
+      (cmp : K → K → Ordering) (old new : BTreeMap K V) (query : K → Ordering)
+      (added : Option (K × V)) (value : Option V)
+      → Type 0
+  Alters cmp old new query added value =
+      (IsValid cmp old × IsValid cmp new) × (entries new ≡ altered query added value (entries old))
+
+  abbrev pub Lends : (cmp : K → K → Ordering) (old new : BTreeMap K V) (query : K → Ordering)
+      → Option (MutValue V)
+      → Type 0
+  Lends _ old new query none = (lookup query (entries old) ≡ none) × (new ≡ old)
+  Lends cmp old new query (some value) =
+      (lookup query (entries old) ≡ some value.old) × Alters cmp old new query none (some value.new)
+
+-- ---- Cloning, comparing and hashing, given how to do that to a key and to a value
+
+mod _ {K V : Type 0} where
+  abbrev pub IsEntryClone : (K → K → Type 0) → (V → V → Type 0) → (original clone : K × V) → Type 0
+  IsEntryClone key value original clone = key original.0 clone.0 × value original.1 clone.1
+
+  abbrev pub entry_eq : (K → K → Bool) → (V → V → Bool) → (x y : K × V) → Bool
+  entry_eq key value x y = key x.0 y.0 && value x.1 y.1
+
+  abbrev pub map_eq : (K → K → Bool) → (V → V → Bool) → (x y : BTreeMap K V) → Bool
+  map_eq key value x y = list_eq (entry_eq key value) (entries x) (entries y)
+
+  abbrev pub entry_partial_cmp :
+      (K → K → Option Ordering) → (V → V → Option Ordering) → (x y : K × V) → Option Ordering
+  entry_partial_cmp key value x y = partial_then (key x.0 y.0) (value x.1 y.1)
+
+  abbrev pub map_partial_cmp :
+      (K → K → Option Ordering) → (V → V → Option Ordering) → (x y : BTreeMap K V) → Option Ordering
+  map_partial_cmp key value x y =
+      list_partial_cmp (entry_partial_cmp key value) (entries x) (entries y)
+
+  abbrev pub entry_cmp : (K → K → Ordering) → (V → V → Ordering) → (x y : K × V) → Ordering
+  entry_cmp key value x y = and_then (key x.0 y.0) (value x.1 y.1)
+
+  abbrev pub map_cmp : (K → K → Ordering) → (V → V → Ordering) → (x y : BTreeMap K V) → Ordering
+  map_cmp key value x y = list_cmp (entry_cmp key value) (entries x) (entries y)
+
+  abbrev pub entry_hash : (K → State → State) → (V → State → State) → K × V → State → State
+  entry_hash key value x state = value x.1 (key x.0 state)
+
+  abbrev pub map_hash : (K → State → State) → (V → State → State) → BTreeMap K V → State → State
+  map_hash key value x = list_hash (entry_hash key value) (entries x)

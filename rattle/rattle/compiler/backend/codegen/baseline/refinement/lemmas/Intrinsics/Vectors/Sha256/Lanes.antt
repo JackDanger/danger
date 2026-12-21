@@ -1,0 +1,173 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Words of 32 bits in bytes that only the function's code can reach.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use
+    Writes, load-lt, load-stored, load_unchanged, stored_writes
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, add_with, execute, load, set_bytes, set_register, stored
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Alu, AluOp, Bits32, Load, Rax, Rbp, Rcx, Reg, Register
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Sha256 use Apply, StoreSum, word_in
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, CanWrite, Heap, at_core, go, go_any
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Sha256.Words use added, low
+from Rattle.x64_refinement.specs.Lemmas.Operands use can_read_private, can_write_private
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use Place, is_at, part_of
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMachine.Thread use Computation
+from native.Bool use eqb
+from std.Bool use cond
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub record HasLanes (start count : ℕ) (words bytes : ℕ → ℕ) : Type 0 where
+  pub each : (i : ℕ) → i < count → load 4 (start + 4 * i) bytes ≡ words i
+
+abbrev pub with_word : (words : ℕ → ℕ) (index new : ℕ) → ℕ → ℕ
+with_word words index new i = cond (eqb i index) new (words i)
+
+mod _ {start count : ℕ} {words bytes : ℕ → ℕ} (has : HasLanes start count words bytes) where
+  pub is_lane : (i : ℕ) → i < count → words i < 2 ^ 32
+  is_lane i is_inside = omega only (has.each i is_inside, load-lt 4 (start + 4 * i) bytes)
+
+  pub still_lanes : {address size : ℕ} {new : ℕ → ℕ}
+      → Writes address size bytes new
+      → (start + 4 * count ≤ address) ⊎ (address + size ≤ start)
+      → HasLanes start count words new
+  still_lanes writes is_apart = record {
+    each = λ i is_inside.
+        load_unchanged 4 (start + 4 * i) writes (omega only (is_apart, is_inside))
+        ∙ has.each i is_inside;
+  }
+
+  -- Some of the lanes, from this one on.
+  pub lanes_from : (first further fewer : ℕ) (others : ℕ → ℕ)
+      → (further ≡ start + 4 * first) × (first + fewer ≤ count)
+      → ((i : ℕ) → i < fewer → words (first + i) ≡ others i)
+      → HasLanes further fewer others bytes
+  lanes_from first _ _ _ is_part same = record {
+    each = λ i is_inside.
+        ap (λ a. load 4 a bytes) (omega only is_part)
+        ∙ has.each (first + i) (omega only (is_part, is_inside))
+        ∙ same i is_inside;
+  }
+
+  -- A store changes a lane, or adds one at the end.
+  pub with_lane : (index more word new : ℕ)
+      → (more ≤ count) ⊎ ((more ≡ count + 1) × (index ≡ count))
+      → low word ≡ new
+      → HasLanes start more (with_word words index new) (stored 4 (start + 4 * index) word bytes)
+  with_lane index _ word new is_few is_new = record {
+    each = λ i is_inside.
+        by_test (eqb i index)
+          (λ same.
+            ap (λ a. load 4 a (stored 4 (start + 4 * index) word bytes)) {y = start + 4 * index}
+              (grind_qf only same)
+            ∙ load-stored 4 (start + 4 * index) word bytes
+            ∙ is_new
+            ∙ sym (ap (λ it. cond it new (words i)) same))
+          λ differ.
+            load_unchanged 4 (start + 4 * i) (stored_writes 4 (start + 4 * index) word bytes)
+              (grind_qf only differ)
+            ∙ has.each i (grind_qf only (differ, is_few, is_inside))
+            ∙ sym (ap (λ it. cond it new (words i)) differ);
+  }
+
+abbrev pub preceded : (first : ℕ) (words : ℕ → ℕ) → ℕ → ℕ
+preceded first _ zero = first
+preceded _ words (suc i) = words i
+
+-- Some word comes before them.
+pub with_earlier : {start further count : ℕ} {words bytes : ℕ → ℕ}
+    → HasLanes further count words bytes
+    → further ≡ start + 4
+    → HasLanes start (suc count) (preceded (load 4 (start + 4 * 0) bytes) words) bytes
+with_earlier {start} {count} {words} {bytes} has is_next = record { each = each }
+  where
+    each : (i : ℕ)
+        → i < suc count
+        → load 4 (start + 4 * i) bytes ≡ preceded (load 4 (start + 4 * 0) bytes) words i
+    each zero _ = refl
+    each (suc i) is_inside =
+        ap (λ a. load 4 a bytes) (omega only is_next) ∙ has.each i (omega only is_inside)
+
+pub lanes_at :
+    {linked : Linked} {this : Activation linked} {h : Heap} {value : ℕ} {address : Address}
+    {start count : ℕ}
+    → Place this h Rbp value address start (4 * count)
+    → (first fewer : ℕ) → first + fewer ≤ count
+    → Place this h Rbp value (word_in address first) (start + 4 * first) (4 * fewer)
+lanes_at {start} place first fewer is_part =
+    part_of place (first * 4) (start + 4 * first) (4 * fewer) (omega only is_part)
+
+pub fewer_lanes :
+    {linked : Linked} {this : Activation linked} {h : Heap} {value : ℕ} {address : Address}
+    {start count : ℕ}
+    → Place this h Rbp value address start (4 * count)
+    → (fewer : ℕ) → fewer ≤ count
+    → Place this h Rbp value address start (4 * fewer)
+fewer_lanes place _ is_fewer = record {
+  down = place.down;
+  is_below = place.is_below;
+  adds_up = omega only (place.adds_up, is_fewer);
+  is_hidden = λ a above inside. place.is_hidden a above (omega only (inside, is_fewer));
+}
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {value : ℕ} {address : Address} {start count : ℕ}
+    (place : Place this h Rbp value address start (4 * count)) (has_base : s.register Rbp ≡ value)
+    (index : ℕ) (is_inside : index < count) where
+  pub run_store_sum : {other : Register}
+      → StoreSum (word_in address index) other at from to
+      → At aim tree h to (
+          set_bytes 4
+            (start + 4 * index)
+            (added (s.register Rax) (s.register other))
+            (add_with Rax (s.register other) 0 s))
+      → At aim tree h from s
+  run_store_sum {other} code rest =
+      let lane = lanes_at place index 1 (omega only is_inside) in
+      let t = add_with Rax (s.register other) 0 s in
+      go code.first tt tt refl (
+        go code.rest tt
+          (subst⁻¹ (λ a. CanWrite this h a 4) (is_at lane t has_base)
+            (can_write_private this h (start + 4 * index) 4 lane.is_hidden))
+          refl
+          (at_core (ap (λ a. set_bytes 4 a (t.register Rax) t) (sym (is_at lane t has_base))) rest))
+
+  mod _ {words : ℕ → ℕ} (has : HasLanes start count words s.bytes) where
+    pub run_load_lane : {r : Register}
+        → Is (Load r Bits32 (word_in address index)) at from to
+        → At aim tree h to (set_register r (words index) s)
+        → At aim tree h from s
+    run_load_lane {r} code rest =
+        let lane = lanes_at place index 1 (omega only is_inside) in
+        go code tt
+          (subst⁻¹ (λ a. CanRead this h a 4) (is_at lane s has_base)
+            (can_read_private this h (start + 4 * index) 4 lane.is_hidden))
+          refl
+          (at_core
+            (ap (λ n. set_register r n s)
+              (sym (ap (λ a. load 4 a s.bytes) (is_at lane s has_base) ∙ has.each index is_inside)))
+            rest)
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {value : ℕ} {address : Address} {start count : ℕ}
+    (place : Place this h Rbp value address start (4 * count)) (has_base : s.register Rbp ≡ value)
+    (index : ℕ) (is_inside : index < count) {words : ℕ → ℕ}
+    (has : HasLanes start count words s.bytes) where
+  pub run_apply : {op : AluOp}
+      → Apply op (word_in address index) at from to
+      → CanExecute (Alu op Rax (Reg Rcx)) to (set_register Rcx (words index) s)
+      → ((result : ℕ)
+          → At aim tree h to
+              (execute (Alu op Rax (Reg Rcx)) to result (set_register Rcx (words index) s)))
+      → At aim tree h from s
+  run_apply code can_execute rest =
+      run_load_lane place has_base index is_inside has code.first
+        (go_any code.rest can_execute tt λ result _. rest result)

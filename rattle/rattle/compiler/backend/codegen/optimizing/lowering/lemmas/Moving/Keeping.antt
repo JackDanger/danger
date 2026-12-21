@@ -1,0 +1,721 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a local's home is, and what a write to it changes.
+
+from Prim.Native.Nat use max, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Addr, Base, Index
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use own_is_held
+from Rattle.o3_rules.specs.Lemmas.Open.Updating use stack_ends_low
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use IsClean
+from Rattle.o3_rules.specs.Lemmas.Writing use home_is_own
+from Rattle.o3_tracking.specs.Activation use setting as setting_of
+from Rattle.o3_tracking.specs.Admitting use IsClearOf, IsWritten
+use Rattle.o3_tracking.specs.Homes
+from Rattle.o3_tracking.specs.Homes use
+    IsAtHome, address_of, in_area, in_pieces, in_result, is_overlaid, is_seen, read_from, seen,
+    seen_at, spot_of, uses
+from Rattle.o3_tracking.specs.Known use
+    IsInCallers, IsSettled, Known, Run, Scope, base, covers, is_home_of, is_read_at, is_spot_of,
+    room_of, size_of, this, types
+from Rattle.o3_tracking.specs.Operands use home_byte
+from Rattle.o3_tracking.specs.Statements use ground_at
+from Rattle.to_mid.specs.Internal.Locals use at_base
+from Rattle.to_mid.specs.Internal.Moves use
+    AreDisjoint, CanAssign, IsAssigned, IsInPlace, IsReadable, Part, SparesPiece, byte_of,
+    can_displace, is_in_area, is_part_of, mentions, pieces_from, start_of, stays_in_area, world_at
+from Rattle.to_mid.specs.Internal.Slots use IsInArea, is_from_own
+from Rattle.to_mid.specs.Internal.Statements use
+    Fits, IsHoused, IsReady, IsSharedAt, Pins, home_at, home_of, origin, place_of
+from Rattle.to_mid.specs.Internal.Temporaries use World
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, value-Source as Source,
+    value-Value as Home
+from Rattle.wide_run.specs.Run use Bytes, perm_of
+from Rattle.x64_refinement.specs.Convention use padded
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Return use in_padded
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use any_found, by_test
+from RattleIntegers.Integer use pos
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, overlap, range
+from RattleLanguage.Options use is_some
+from RattleLemmas.Memory use can_write
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+listed_is_used : (pieces : List Homes.Piece) (index : ℕ) (piece : Homes.Piece)
+    → get_elem? pieces index ≡ some piece
+    → uses (in_pieces pieces) piece.register ≡ true
+listed_is_used [] _ _ never = absurd (cc only never)
+listed_is_used (first ∷ _) ℕ.zero piece found = rw (some-injective first piece found) grind_qf
+listed_is_used (_ ∷ rest) (ℕ.suc index) piece found =
+    grind_qf only (listed_is_used rest index piece found)
+
+share_nothing : (first size second other_size : ℕ)
+    → (0 < size) × (0 < other_size)
+    → ((shared : ℕ)
+        → (first ≤ shared) × (shared < first + size)
+        → ¬ ((second ≤ shared) × (shared < second + other_size)))
+    → AreDisjoint first second size other_size
+share_nothing first size second other_size have_bytes apart =
+    grind_qf only (have_bytes, apart (max first second))
+
+abbrev area_at : (offset : ℕ) → Addr
+area_at offset = record { base = Base.Area; index = Index.None; disp = pos offset }
+
+-- The value has nothing in the home's registers or bytes.
+pub record Avoids (world : World) (regs : Regs) (home value : Home) : Type 0 where
+  pub pieces : (offset i : ℕ) (own : Homes.Piece)
+      → get_elem? (pieces_from world.pieces home) i ≡ some own
+      → SparesPiece world regs home own (offset, value)
+  pub bytes : (start from : ℕ)
+      → start_of world regs home ≡ some start
+      → start_of world regs value ≡ some from
+      → AreDisjoint from start value.size home.size
+
+abbrev pub StaysThere : World → Regs → (home : Home) → Part → Type 0
+StaysThere world regs home part =
+    (start : ℕ) × (start_of world regs home ≡ some start) × IsInPlace world regs home start part
+
+abbrev pub IsApart : World → Regs → (home : Home) → Part → Type 0
+IsApart world regs home part =
+    Avoids world regs home part.1
+    ⊎ ((part.0 ≡ 0) × (part.1 ≡ home))
+    ⊎ StaysThere world regs home part
+
+pub own_home : (it : Run) (builder : Builder) (home : Home) (planned : Homes.Home)
+    → is_overlaid planned ≡ false
+    → IsHoused it builder home planned
+    → (planned ≡ home_of builder home) × IsInArea home
+own_home _ _ _ _ _ (inl own) = own
+own_home it _ _ planned is_plain (inr (start, _, shared)) = absurd (by_base start.base _ _ shared)
+  where
+    by_base : (own : Base) (offset room : ℕ) → ¬ (IsSharedAt it planned own offset room)
+    by_base Base.Area _ _ (is_it, _) = cc only (rw is_it at is_plain)
+    by_base (Base.Reg _) _ _ (_, inl is_it, _) = cc only (rw is_it at is_plain)
+    by_base (Base.Reg _) _ _ (_, inr is_it, _) = cc only (rw is_it at is_plain)
+
+pub register_home : (it : Run) (builder : Builder) (home : Home) (planned : Homes.Home)
+    → ((start : Addr) → ¬ (home.source ≡ Source.Memory start))
+    → IsHoused it builder home planned
+    → planned ≡ home_of builder home
+register_home _ _ _ _ _ (inl (same, _)) = same
+register_home _ _ _ _ other (inr (start, is_memory, _)) = absurd (other start is_memory)
+
+abbrev pub IsWrittenAt : Run → (planned : Homes.Home) (start : ℕ) → Type 0
+IsWrittenAt it planned start =
+    ((offset : ℕ) × (planned ≡ in_area offset) × (start ≡ base it + offset))
+    ⊎ (planned ≡ in_result start)
+
+pub written_from : (it : Run) (planned : Homes.Home) (start : ℕ)
+    → IsWrittenAt it planned start
+    → (address_of (base it) it.pin planned ≡ some start)
+      × (read_from (base it) it.pin planned ≡ some start)
+      × ((regs : Regs) → IsClean planned regs)
+      × ((regs : Regs) (bytes : Bytes) (i : ℕ)
+          → home_byte (base it) it.pin regs bytes planned i ≡ some (bytes (start + i)))
+written_from _ _ _ (inl (_, is_it, same)) = rw (is_it, same) (refl, refl, λ _. tt, λ _ _ _. refl)
+written_from _ _ _ (inr is_it) = rw is_it (refl, refl, λ _. tt, λ _ _ _. refl)
+
+pub is_at_written : (it : Run) (planned : Homes.Home) (start : ℕ)
+    → IsWrittenAt it planned start
+    → (Stands : Encoding) (regs : Regs) (bytes : Bytes) (size : ℕ) (image : Mir.Bytes)
+    → ((i : ℕ) → i < size → Stands (image i) (bytes (start + i)))
+    → IsAtHome Stands (base it) it.pin regs bytes planned size image
+is_at_written _ _ _ (inl (_, is_it, same)) _ _ _ _ _ each = rw is_it (rw same at each)
+is_at_written _ _ _ (inr is_it) _ _ _ _ _ each = rw is_it each
+
+pub written_at : (it : Run) (builder : Builder) (home : Home) (planned : Homes.Home) (at : Addr)
+    → is_seen planned ≡ false
+    → IsHoused it builder home planned
+    → home.source ≡ Source.Memory at
+    → IsWrittenAt it planned (place_of it at)
+written_at _ _ _ _ at _ (inl (is_own, inside)) is_memory =
+    let (offset, is_at, _) = inside at is_memory in
+    inl (offset, is_own ∙ rw (is_memory, is_at) refl, rw is_at refl)
+written_at it _ _ planned at written (inr (first, same, shared)) is_memory =
+    let is_first : at ≡ first = cc only (same, is_memory) in
+    rw is_first (by_base first.base _ _ shared)
+  where
+    by_base : (own : Base) (offset room : ℕ)
+        → IsSharedAt it planned own offset room
+        → IsWrittenAt it planned (origin it own + offset)
+    by_base Base.Area _ _ (is_it, _) = absurd (false≢true (sym (rw is_it at written)))
+    by_base (Base.Reg _) _ _ (_, inl is_it, _) = absurd (false≢true (sym (rw is_it at written)))
+    by_base (Base.Reg _) _ _ (_, inr is_it, _) = inr is_it
+
+-- Only a parameter in its argument's place has a pinned register of its own.
+pub own_is_free : {it : Run} {graph : Graph} {pass : Lowering}
+    → Fits it graph pass
+    → (local : ℕ) → local < length (types it)
+    → (it.plan.is_open local ≡ false) × (is_overlaid (it.plan.home local) ≡ false)
+    → it.plan.is_pinned local ≡ false
+own_is_free {it} {pass = pass} fits local exists plain =
+    elim (fits.own_registers local (omega only exists)).0 [
+      | inl free ↦ free
+      | inr (_, stays) ↦ absurd (by_home _ refl stays)
+    ]
+  where
+    by_home : (found : Option Home)
+        → get_elem? pass.homes local ≡ found
+        → ¬ (is_from_own local found ≡ true)
+    by_home
+          (some record {
+            source = Source.Memory record { base = Base.Reg own; index = index; disp = disp };
+            start = start;
+            size = size;
+          })
+          found _ =
+        let at : Addr = record { base = Base.Reg own; index = index; disp = disp } in
+        let home : Home = record { source = Source.Memory at; start = start; size = size } in
+        let (_, inside) =
+          own_home it pass.out home _ plain.1 (fits.has_homes local home plain.0 found).2 in
+        cc only (inside at refl).1
+    by_home _ _ never = false≢true never
+
+is_not_pinned : (it : Run) (local register : ℕ)
+    → uses (it.plan.home local) register ≡ true
+    → it.plan.is_pinned register ≡ false
+is_not_pinned it local register = by_home _ (it.is_plan.homes local)
+  where
+    by_home : (home : Homes.Home)
+        → Homes.IsHome it.plan.is_pinned home
+        → uses home register ≡ true
+        → it.plan.is_pinned register ≡ false
+    by_home (in_pieces _) (_, each) used =
+        let (index, piece, found, same) =
+          any_found (λ (own : Homes.Piece). eqb own.register register) _ used in
+        let is_it : register ≡ piece.register = grind_qf only same in
+        rw is_it (each index piece found).1
+    by_home (Homes.pointed own _) is_free used =
+        let is_it : register ≡ own = grind_qf only used in rw is_it is_free
+    by_home _ _ never = absurd (false≢true never)
+
+byte_at_start : (world : World) (regs : Regs) (value : Home) (start i : ℕ)
+    → start_of world regs value ≡ some start
+    → byte_of world regs value i ≡ some (world.memory.at (start + i))
+byte_at_start _ _ record { source = Source.Memory _; .. } start _ found =
+    rw (← some-injective _ start found) refl
+byte_at_start _ _ _ _ _ never = absurd (cc only never)
+
+pub memory_of_start : (world : World) (regs : Regs) (value : Home) (start : ℕ)
+    → start_of world regs value ≡ some start
+    → (at : Addr) × (value.source ≡ Source.Memory at)
+memory_of_start _ _ record { source = Source.Memory at; .. } _ _ = (at, refl)
+memory_of_start _ _ _ _ never = absurd (cc only never)
+
+abbrev pub slice : Home → (offset size : ℕ) → Home
+slice whole offset size = record { source = whole.source; start = offset; size = size }
+
+pub bits_avoid : (world : World) (regs : Regs) (home : Home) (bits start size : ℕ)
+    → Avoids world regs home (record { source = Source.Bits bits; start = start; size = size })
+bits_avoid _ _ _ _ _ _ = record {
+  pieces = λ _ _ _ _ _ _ never. absurd (cc only never);
+  bytes = λ _ _ _ never. absurd (cc only never);
+}
+
+mod _ (pass : Lowering) (ready : IsReady pass) (it : Run) (graph : Graph)
+    (fits : Fits it graph pass) (scope : Scope) (known : Known) (now : MirState) (any_bytes : Bytes)
+    (valid : IsWellFormed (setting_of it.call) now.memory any_bytes)
+    (settled : IsSettled it scope known now) where
+  abbrev pub world : Bytes → World
+  world = world_at graph (ground_at it now) pass.out.pieces
+
+  abbrev pub IsHomeOf : (local : ℕ) → Home → Type 0
+  IsHomeOf local home = (it.plan.is_open local ≡ false) × (get_elem? pass.homes local ≡ some home)
+
+  -- In the part of the area that is taken, or in a caller's frame.
+  abbrev pub LiesAt : (local : ℕ) → Home → (start : ℕ) → Type 0
+  LiesAt local home start =
+      (address : Addr)
+      → home.source ≡ Source.Memory address
+      → ((is_in_area address ≡ true)
+          × ((base it ≤ start) × (start + room_of it local ≤ base it + scope.depth)))
+        ⊎ ((is_in_area address ≡ false) × IsInCallers it start (room_of it local))
+
+  abbrev pub StartsAt : Home → (start : ℕ) → Type 0
+  StartsAt home start =
+      (regs : Regs) (bytes : Bytes) → Pins it regs → start_of (world bytes) regs home ≡ some start
+
+  pub data IsKept (local : ℕ) (home : Home) : Type 0 where
+    in_registers :
+        it.plan.home local ≡ in_pieces (pieces_from pass.out.pieces home)
+        → ((regs : Regs) (bytes : Bytes) → start_of (world bytes) regs home ≡ none)
+        → ((regs : Regs) (bytes : Bytes) (i found : ℕ)
+            → Homes.piece_byte (pieces_from pass.out.pieces home) regs i ≡ some found
+            → byte_of (world bytes) regs home i ≡ some found)
+        → IsKept local home
+    in_memory : (start : ℕ)
+        → IsWrittenAt it (it.plan.home local) start
+        → (pieces_from pass.out.pieces home ≡ []) × (0 < home.size)
+        → StartsAt home start
+        → LiesAt local home start
+        → IsKept local home
+    in_sight : (start : ℕ)
+        → it.plan.home local ≡ seen start
+        → 0 < home.size
+        → StartsAt home start
+        → LiesAt local home start
+        → IsKept local home
+
+  home_is_writable : (local address : ℕ) (bytes : Bytes)
+      → is_home_of it local address ≡ true
+      → (address < 2 ^ 47) × (can_write (perm_of (world bytes).memory address) ≡ true)
+  home_is_writable local address _ is_home =
+      let own = home_is_own it scope valid settled local address is_home in
+      let hidden = own.is_hidden in
+      let mapped = valid.is_mapped address (grind_qf only hidden) in
+      let apart = valid.image_is_apart address in
+      let no_image : is_some ((setting_of it.call).image.bytes address) ≡ false =
+        grind_qf only (hidden, apart) in
+      let held = own_is_held (this it) address own (omega only mapped.1) in
+      (omega only mapped.1, rw no_image (grind_qf only held))
+
+  in_written_home : (local start address : ℕ)
+      → IsWrittenAt it (it.plan.home local) start
+      → (start ≤ address) × (address < start + size_of it local)
+      → is_home_of it local address ≡ true
+  in_written_home local start address planned inside =
+      rw (written_from it _ start planned).0 (in_padded start (size_of it local) address inside)
+
+  mod _ (local offset size : ℕ) (has_bytes : (0 < size) × (size ≡ size_of it local)) where
+    abbrev held : Base → Home
+    held own = record { source = Source.Memory (at_base own offset); start = 0; size = size }
+
+    starts_in_area : base it + offset < 2 ^ 64 → StartsAt (held Base.Area) (base it + offset)
+    unfolding Mid.address
+    starts_in_area is_low _ _ _ = ap some (omega only is_low)
+
+    lies_in_area :
+        offset + room_of it local ≤ scope.depth → LiesAt local (held Base.Area) (base it + offset)
+    lies_in_area is_taken _ same = inl (cc only same, omega only is_taken)
+
+    kept_in_area : it.plan.home local ≡ in_area offset → IsKept local (held Base.Area)
+    kept_in_area planned =
+        let written : IsWrittenAt it (it.plan.home local) (base it + offset) =
+          inl (offset, planned, refl) in
+        let first = in_written_home local _ (base it + offset) written (omega only has_bytes) in
+        in_memory _ written (refl, has_bytes.0)
+          (starts_in_area (omega only (home_is_writable local _ (λ _. 0) first).0))
+          (lies_in_area (settled.homes_are_taken local offset planned))
+
+    kept_shared : (own : Base)
+        → IsSharedAt it (it.plan.home local) own offset (padded size)
+        → IsKept local (held own)
+    unfolding Mid.address
+    kept_shared Base.Area (planned, inside) =
+        let first : is_spot_of it local (base it + offset) ≡ true =
+          rw planned (grind_qf only has_bytes) in
+        let hidden = settled.spots_are_hidden local _ first (inr (rw planned refl)) in
+        let is_low = (valid.is_mapped (base it + offset) (grind_qf only hidden)).1 in
+        in_sight _ planned has_bytes.0 (starts_in_area (omega only is_low)) (
+          lies_in_area (
+            omega only (has_bytes, inside, it.call.is_placed.is_inside, it.call.is_below,
+              settled.spots_are_taken local _ (ap spot_of planned))))
+    kept_shared (Base.Reg register) (pinned, planned, above) =
+        let start = it.pin register.id + offset in
+        let starts : StartsAt (held (Base.Reg register)) start = λ regs _ pins.
+          ap some (omega only (pins register.id pinned, above, stack_ends_low it valid)) in
+        let lies : LiesAt local (held (Base.Reg register)) start =
+          λ _ same. inr (cc only same, rw (← has_bytes.1) above) in
+        elim planned [
+          | inl is_seen ↦ in_sight start is_seen has_bytes.0 starts lies
+          | inr is_written ↦ in_memory start (inr is_written) (refl, has_bytes.0) starts lies
+        ]
+
+  planned_pieces : (local : ℕ) (home : Home)
+      → IsHomeOf local home
+      → ((start : Addr) → ¬ (home.source ≡ Source.Memory start))
+      → it.plan.home local ≡ home_of pass.out home
+  planned_pieces local home (closed, found) other =
+      register_home it pass.out home _ other (fits.has_homes local home closed found).2
+
+  pub is_kept : (local : ℕ) (home : Home) → IsHomeOf local home → IsKept local home
+  is_kept local record { source = Source.Bits _; .. } (closed, found) =
+      in_registers (planned_pieces local _ (closed, found) λ _ never. cc only never) (λ _ _. refl)
+        λ _ _ _ _ never. absurd (cc only never)
+  is_kept local record { source = Source.Pieces _; start = start; .. } (closed, found) =
+      let is_whole : start ≡ 0 = (ready.homes local _ found).1 in
+      in_registers (planned_pieces local _ (closed, found) λ _ never. cc only never) (λ _ _. refl)
+        λ _ _ i _ there. let same : start + i ≡ i = omega only is_whole in rw same there
+  is_kept local record { source = Source.Memory address; start = start; size = size }
+        (closed, found) =
+      let (_, is_whole, is_near) = ready.homes local _ found in
+      let (offset, is_address, (has_bytes, _)) = is_near address refl in
+      let (has_size, _, planned) = fits.has_homes local _ closed found in
+      elim planned [
+        | inl (at_home, inside) ↦
+            let (depth, is_at, _) = inside address refl in
+            rw (is_at, is_whole)
+              (kept_in_area local depth size (has_bytes, has_size) (at_home ∙ ap home_at is_at))
+        | inr (first, same, shared) ↦
+            let is_first : first ≡ at_base address.base offset = cc only (same, is_address) in
+            subst₂
+              (λ at begin.
+                IsKept local (record { source = Source.Memory at; start = begin; size = size }))
+              (sym is_address) (sym is_whole)
+              (kept_shared local offset size (has_bytes, has_size) address.base
+                (rw is_first at shared))
+      ]
+
+  pub has_size : (target : ℕ) (home : Home) → IsHomeOf target home → home.size ≡ size_of it target
+  has_size target home is_home = (fits.has_homes target home is_home.0 is_home.1).0
+
+  -- Where the code reads a local's bytes.
+  pub is_read_there : (local : ℕ) (home : Home)
+      → IsHomeOf local home
+      → (regs : Regs) (bytes : Bytes) → Pins it regs
+      → (start address : ℕ) → start_of (world bytes) regs home ≡ some start
+      → in_range (range start home.size) address ≡ true
+      → (is_home_of it local address ≡ true) ⊎ (is_read_at it local address ≡ true)
+  is_read_there local home is_home regs bytes pins start address begins inside =
+      let size = has_size local home is_home in
+      elim (is_kept local home is_home) [
+        | in_registers _ nowhere _ ↦ absurd (cc only (sym (nowhere regs bytes) ∙ begins))
+        | in_memory offset planned _ there _ ↦ inl (
+            in_written_home local offset address planned (
+              grind_qf only
+                (inside, size, some-injective _ start (sym (there regs bytes pins) ∙ begins))))
+        | in_sight _ planned _ there _ ↦ inr (
+            rw planned (
+              grind_qf only
+                (inside, size, some-injective _ start (sym (there regs bytes pins) ∙ begins))))
+      ]
+
+  mod _ (target : ℕ) (home : Home) (is_home : IsHomeOf target home)
+      (written : IsWritten it target) where
+    is_unseen : {address : ℕ} → ¬ (it.plan.home target ≡ seen address)
+    is_unseen is_it = false≢true (sym (rw is_it at written))
+
+    own_size : home.size ≡ size_of it target
+    own_size = has_size target home is_home
+
+    pub writes_home : (register : ℕ)
+        → uses (it.plan.home target) register ≡ false
+        → is_part_of home pass.out.pieces register ≡ false
+    writes_home register unused = elim (is_kept target home is_home) [
+      | in_registers planned _ _ ↦ rw planned at unused
+      | in_memory _ _ (empty, _) _ _ ↦ rw empty refl
+      | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+    ]
+
+    pub stays_in_home : (regs : Regs) (bytes : Bytes) (pins : Pins it regs) (start address : ℕ)
+        → start_of (world bytes) regs home ≡ some start
+        → in_range (range start home.size) address ≡ true
+        → is_home_of it target address ≡ true
+    stays_in_home regs bytes pins start address begins inside = elim (is_kept target home is_home) [
+      | in_registers _ nowhere _ ↦ absurd (cc only (sym (nowhere regs bytes) ∙ begins))
+      | in_memory offset planned _ there _ ↦ in_written_home target offset address planned (
+          grind_qf only
+            (inside, own_size, some-injective _ start (sym (there regs bytes pins) ∙ begins)))
+      | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+    ]
+
+    pub starts_at_home : (regs : Regs) (bytes : Bytes) (pins : Pins it regs) (start : ℕ)
+        → start_of (world bytes) regs home ≡ some start
+        → address_of (base it) it.pin (it.plan.home target) ≡ some start
+    starts_at_home regs bytes pins start begins = elim (is_kept target home is_home) [
+      | in_registers _ nowhere _ ↦ absurd (cc only (sym (nowhere regs bytes) ∙ begins))
+      | in_memory first planned _ there _ ↦
+          (written_from it _ first planned).0 ∙ sym (there regs bytes pins) ∙ begins
+      | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+    ]
+
+    pub inside_home : (regs : Regs) (bytes : Bytes) (pins : Pins it regs) (address : ℕ)
+        → covers (address_of (base it) it.pin (it.plan.home target)) home.size address ≡ true
+        → (start : ℕ) × (start_of (world bytes) regs home ≡ some start)
+          × (i : ℕ) × (i < home.size)
+          × (start + i ≡ address)
+    inside_home regs bytes pins address inside = elim (is_kept target home is_home) [
+      | in_registers planned _ _ ↦ absurd (false≢true (rw planned at inside))
+      | in_memory first planned _ there _ ↦
+          let within = rw (written_from it _ first planned).0 at inside in
+          (first, there regs bytes pins, address - first, grind_qf only within,
+            grind_qf only within)
+      | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+    ]
+
+    pieces_are_apart : Homes.AreApart (pieces_from pass.out.pieces home)
+    pieces_are_apart = elim (is_kept target home is_home) [
+      | in_registers planned _ _ ↦
+          (subst (Homes.IsHome it.plan.is_pinned) planned (it.is_plan.homes target)).0
+      | in_memory _ _ (empty, _) _ _ ↦ rw empty λ _ _ _ _ never. absurd (cc only never)
+      | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+    ]
+
+    spares_itself : (own_home : Home)
+        → IsHomeOf target own_home
+        → (regs : Regs) (bytes : Bytes) → Homes.AreApart (pieces_from pass.out.pieces own_home)
+        → (i : ℕ) (own : Homes.Piece)
+        → get_elem? (pieces_from pass.out.pieces own_home) i ≡ some own
+        → SparesPiece (world bytes) regs own_home own (0, own_home)
+    spares_itself record { source = Source.Bits _; .. } _ _ _ _ _ _ never = absurd (cc only never)
+    spares_itself record { source = Source.Memory _; .. } _ _ _ _ _ _ never = absurd (cc only never)
+    spares_itself record { source = Source.Pieces _; .. } found _ _ apart i own is_own =
+        λ j piece is_piece same.
+          let starts = (ready.homes target _ found.1).1 in
+          let index : j ≡ i =
+            by_test (ltb j i)
+              (λ before.
+                absurd ((apart j i piece own is_piece is_own (grind_qf only before)).0 same))
+              λ not_before.
+                by_test (ltb i j)
+                  (λ after.
+                    absurd
+                      ((apart i j own piece is_own is_piece (grind_qf only after)).0 (sym same)))
+                  λ not_after. grind_qf only (not_before, not_after) in
+          let is_it : piece ≡ own =
+            some-injective piece own (sym (rw index at is_piece) ∙ is_own) in
+          rw is_it (refl, omega only starts)
+
+    mod _ (regs : Regs) (bytes : Bytes) (pins : Pins it regs) (parts : List Part) where
+      pub can_assign :
+          ((k : ℕ) (part : Part)
+            → get_elem? parts k ≡ some part
+            → IsReadable (world bytes) regs part.1
+              × (part.0 + part.1.size ≤ home.size)
+              × IsApart (world bytes) regs home part)
+          → ((i j : ℕ) (a b : Part)
+              → get_elem? parts i ≡ some a
+              → get_elem? parts j ≡ some b
+              → i < j
+              → overlap (range a.0 a.1.size) (range b.0 b.1.size) ≡ false)
+          → CanAssign (world bytes) regs home parts
+      can_assign each are_disjoint = record {
+        is_whole = (ready.homes target home is_home.1).1;
+        are_apart = pieces_are_apart;
+        can_write = λ start begins.
+            let at = λ (i : ℕ) (inside : i < home.size).
+              home_is_writable target (start + i) bytes
+                (stays_in_home regs bytes pins start (start + i) begins (grind_qf only inside)) in
+            let has_bytes : 0 < home.size = elim (is_kept target home is_home) [
+              | in_registers _ nowhere _ ↦ absurd (cc only (sym (nowhere regs bytes) ∙ begins))
+              | in_memory _ _ (_, some_bytes) _ _ ↦ some_bytes
+              | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+            ] in
+            (omega only ((at 0 has_bytes).0, (fits.has_homes target home is_home.0 is_home.1).1),
+              λ i inside. (at i inside).1);
+        each = λ k part found.
+            let (readable, inside, apart) = each k part found in
+            elim apart [
+              | inl avoids ↦ (readable, inside, avoids.pieces part.0,
+                  λ start begins. inr λ from. avoids.bytes start from begins)
+              | inr (inl whole) ↦ (readable, inside,
+                  rw (whole.0, whole.1) (spares_itself home is_home regs bytes pieces_are_apart),
+                  λ start begins.
+                    let here : start + 0 ≡ start = omega only in
+                    rw (whole.0, whole.1)
+                      (inl (rw here begins,
+                        λ to from is_to is_from.
+                          let same : to ≡ from = cc only (is_to, is_from) in
+                          rw (same, (ready.homes target home is_home.1).1) refl)))
+              | inr (inr (first, is_first, in_place)) ↦ (readable, inside,
+                  λ _ _ is_own. elim (is_kept target home is_home) [
+                    | in_registers _ nowhere _ ↦
+                        absurd (cc only (sym (nowhere regs bytes) ∙ is_first))
+                    | in_memory _ _ (empty, _) _ _ ↦ absurd (cc only (rw empty at is_own))
+                    | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+                  ],
+                  λ start begins.
+                    inl (rw (some-injective start first (sym begins ∙ is_first)) in_place))
+            ];
+        are_disjoint = are_disjoint;
+      }
+
+      mod _ (new_regs : Regs) (new : Bytes)
+          (assigned : IsAssigned (world bytes) regs home parts new_regs new) where
+        pub is_left_clean : IsClean (it.plan.home target) new_regs
+        is_left_clean = elim (is_kept target home is_home) [
+          | in_registers planned _ _ ↦ rw planned assigned.are_clean
+          | in_memory first planned _ _ _ ↦ (written_from it _ first planned).2 new_regs
+          | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+        ]
+
+        -- A part that is in its place is written over itself.
+        pub is_as_before : (k : ℕ) (part : Part) (start i : ℕ)
+            → get_elem? parts k ≡ some part
+            → i < part.1.size
+            → start_of (world bytes) regs home ≡ some start
+            → start_of (world bytes) regs part.1 ≡ some (start + part.0)
+            → new (start + part.0 + i) ≡ bytes (start + part.0 + i)
+        is_as_before k part start i is_part inside begins is_there =
+            let place : start + (part.0 + i) ≡ start + part.0 + i = omega only in
+            assigned.each k part i _ _ is_part inside
+              (byte_at_start (world bytes) regs part.1 _ i is_there)
+              (rw (← place) (
+                byte_at_start (world new) new_regs home start (part.0 + i)
+                  (assigned.same_start ∙ begins)))
+
+        pub is_from_part : (k : ℕ) (part : Part) (i n found : ℕ)
+            → get_elem? parts k ≡ some part
+            → i < part.1.size
+            → byte_of (world bytes) regs part.1 i ≡ some n
+            → home_byte (base it) it.pin new_regs new (it.plan.home target) (part.0 + i)
+              ≡ some found
+            → found ≡ n
+        is_from_part k part i n found is_part inside has_byte is_there =
+            assigned.each k part i n found is_part inside has_byte
+              (elim (is_kept target home is_home) [
+                | in_registers planned _ same ↦
+                    same new_regs new (part.0 + i) found (rw planned at is_there)
+                | in_memory first planned _ there _ ↦
+                    byte_at_start (world new) new_regs home first (part.0 + i)
+                      (assigned.same_start ∙ there regs bytes pins)
+                    ∙ sym ((written_from it _ first planned).3 new_regs new (part.0 + i))
+                    ∙ is_there
+                | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+              ])
+
+    -- A part of a value that is seen is where the target has it.
+    pub stays_there :
+        (regs : Regs) (bytes : Bytes) (pins : Pins it regs) (local : ℕ) (other : Home)
+        (from start offset size at : ℕ)
+        → IsHomeOf local other
+        → (seen_at (it.plan.home local) ≡ some from)
+          × (address_of (base it) it.pin (it.plan.home target) ≡ some start)
+        → (from + offset ≡ start + at) × (offset ≤ other.size) × (at ≤ home.size)
+        → StaysThere (world bytes) regs home (at, slice other offset size)
+    stays_there regs bytes pins local other from start offset size at is_other (is_from, is_start)
+          place =
+        elim (is_kept target home is_home) [
+          | in_registers planned _ _ ↦ absurd (cc only (rw planned at is_start))
+          | in_memory begin planned _ there lies ↦ elim (is_kept local other is_other) [
+            | in_registers own _ _ ↦ absurd (cc only (rw own at is_from))
+            | in_memory _ (inl (_, own, _)) _ _ _ ↦ absurd (cc only (rw own at is_from))
+            | in_memory _ (inr own) _ _ _ ↦ absurd (cc only (rw own at is_from))
+            | in_sight origin own _ comes rests ↦
+                let is_begin : begin ≡ start =
+                  some-injective _ _ (sym (written_from it _ begin planned).0 ∙ is_start) in
+                let is_origin : origin ≡ from = some-injective _ _ (rw own at is_from) in
+                (start, there regs bytes pins ∙ ap some is_begin,
+                  (from_source other is_other (comes regs bytes pins ∙ ap some is_origin) place.1,
+                  λ to first is_to is_first.
+                    let side : is_in_area to ≡ is_in_area first = grind_qf only (lies to is_to,
+                      rests first is_first, is_begin, is_origin, place, own_size,
+                      has_size local other is_other, settled.has_depth, it.call.is_placed.is_inside,
+                      it.call.is_below, ready.are_large target home to is_home.1 is_to) in
+                    rw (is_near target home is_home.1 to at is_to place.2,
+                        is_near local other is_other.1 first offset is_first place.1)
+                      side))
+          ]
+          | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+        ]
+      where
+        is_near : (owner : ℕ) (held : Home)
+            → get_elem? pass.homes owner ≡ some held
+            → (address : Addr) (further : ℕ) → held.source ≡ Source.Memory address
+            → further ≤ held.size
+            → stays_in_area address further ≡ is_in_area address
+        is_near owner held found address further is_memory within =
+            let (_, is_address, small) = (ready.homes owner held found).2 address is_memory in
+            let near : can_displace address.disp further ≡ true =
+              rw (ap (λ (own : Addr). own.disp) is_address) (grind_qf only (small, within)) in
+            grind_qf only near
+
+        from_source : (held : Home)
+            → IsHomeOf local held
+            → start_of (world bytes) regs held ≡ some from
+            → offset ≤ held.size
+            → start_of (world bytes) regs (slice held offset size) ≡ some (start + at)
+        from_source record { source = Source.Memory _; .. } found comes _ =
+            ap some
+              (omega only (some-injective _ _ comes, (ready.homes local _ found.1).1, place.0))
+        from_source _ _ never _ = absurd (cc only never)
+
+    -- Another local's home lies elsewhere.
+    pub home_avoids :
+        (regs : Regs) (bytes : Bytes) (pins : Pins it regs) (local : ℕ) (other : Home)
+        (offset size : ℕ)
+        → IsHomeOf local other
+        → ¬ (local ≡ target) × IsClearOf it target local
+        → offset + size ≤ other.size
+        → Avoids (world bytes) regs home (slice other offset size)
+    home_avoids regs bytes pins local other offset size is_other (differs, clear) inside = record {
+      pieces = λ at i own is_own.
+          let is_used : uses (it.plan.home target) own.register ≡ true =
+            elim (is_kept target home is_home) [
+              | in_registers planned _ _ ↦ rw planned (listed_is_used _ i own is_own)
+              | in_memory _ _ (empty, _) _ _ ↦ absurd (cc only (rw empty at is_own))
+              | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+            ] in
+          spares_piece other is_other at own is_used;
+      bytes = λ start from begins comes. elim (is_kept target home is_home) [
+        | in_registers _ nowhere _ ↦ absurd (cc only (sym (nowhere regs bytes) ∙ begins))
+        | in_memory here planned (_, has_bytes) there _ ↦
+            let is_start = some-injective _ start (sym (there regs bytes pins) ∙ begins) in
+            let (first, is_first, has_some, is_from) = lies_in_memory other is_other from comes in
+            omega only (is_start, is_from, own_size, inside,
+              share_nothing first other.size here (size_of it target)
+                (omega only (own_size, has_bytes, has_some))
+                λ shared in_first in_second.
+                  let in_target = in_written_home target here shared planned in_second in
+                  elim (is_read_there local other is_other regs bytes pins first shared is_first
+                    (grind_qf only in_first)) [
+                      | inl also ↦
+                          differs
+                            (settled.is_placed.homes_differ local target shared also in_target)
+                      | inr is_read ↦ clear shared is_read in_target
+                    ])
+        | in_sight _ is_it _ _ _ ↦ absurd (is_unseen is_it)
+      ];
+    }
+      where
+        is_not_used : (own : Base) (at room : ℕ)
+            → IsSharedAt it (it.plan.home local) own at room
+            → (register : ℕ) → it.plan.is_pinned register ≡ false
+            → mentions (at_base own 0) register ≡ false
+        is_not_used Base.Area _ _ _ _ _ = refl
+        is_not_used (Base.Reg named) _ _ (pinned, _, _) register is_free =
+            by_test (eqb named.id register)
+              (λ same.
+                let is_it : named.id ≡ register = grind_qf only same in
+                absurd (cc only (pinned, is_free, is_it)))
+              λ other. rw other refl
+
+        spares_piece : (own_home : Home)
+            → IsHomeOf local own_home
+            → (at : ℕ) (own : Homes.Piece) → uses (it.plan.home target) own.register ≡ true
+            → SparesPiece (world bytes) regs home own (at, slice own_home offset size)
+        spares_piece record { source = Source.Bits _; .. } _ _ _ _ =
+            λ _ _ never. absurd (cc only never)
+        spares_piece record { source = Source.Memory address; .. } found _ own is_used =
+            let (_, is_address, _) = (ready.homes local _ found.1).2 address refl in
+            rw (ap (λ (at : Addr). at.index) is_address)
+              (elim (fits.has_homes local _ found.0 found.1).2 [
+                | inl (_, inside) ↦ rw (ap (λ (at : Addr). at.base) (inside address refl).1) refl
+                | inr (first, same, shared) ↦
+                    let is_first : address ≡ first = cc only same in
+                    rw is_first (
+                      is_not_used first.base _ _ shared own.register
+                        (is_not_pinned it target own.register is_used))
+              ])
+        spares_piece record { source = Source.Pieces _; .. } found _ own is_used =
+            λ i piece is_piece same. absurd (differs (
+                it.is_plan.registers_differ local target own.register
+                  (rw (planned_pieces local _ found λ _ never. cc only never, ← same)
+                    (listed_is_used _ i piece is_piece))
+                  is_used))
+
+        lies_in_memory : (own_home : Home)
+            → IsHomeOf local own_home
+            → (from : ℕ) → start_of (world bytes) regs (slice own_home offset size) ≡ some from
+            → (first : ℕ) × (start_of (world bytes) regs own_home ≡ some first)
+              × (0 < own_home.size)
+              × (from ≡ first + offset)
+        lies_in_memory record { source = Source.Bits _; .. } _ _ never = absurd (cc only never)
+        lies_in_memory record { source = Source.Pieces _; .. } _ _ never = absurd (cc only never)
+        lies_in_memory record { source = Source.Memory address; .. } found from comes =
+            let (_, starts, inside) = ready.homes local _ found.1 in
+            let (_, _, has_bytes) = inside address refl in
+            (_, refl, has_bytes.0, omega only (some-injective _ _ comes, starts))

@@ -1,0 +1,279 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Stores write bytes, and use `nans` only for NaNs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌/◌, ◌^◌
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use
+    Bytes, Range, digits, from_list, from_offset, number_bytes, overwrite, read_number
+from RattleLanguage.Floats use float_size, is_pattern, some_nan
+from RattleLanguage.Layout use layout_within
+from RattleLanguage.Layout.Scalars use
+    Layout, if_outside, in_niche, is_byte, maybe_uninit_layout, pattern_bytes, pointer_layout,
+    restricted, scalar_layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, encode_fields, encode_variant, field_range, is_number,
+    tag_of_variant, with_tag
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Proofs.Copying.Bytes use overwrite_below
+from RattleLanguage.Proofs.EveryLayout use Closed
+from RattleLanguage.Proofs.Information use AreBytes, IgnoresNans
+from RattleLanguage.Proofs.Layout use OfFields, shape_is_good
+from RattleLanguage.Proofs.Options use All, all_at
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Syntax use Ty, non_null, raw_pointer
+from RattleLanguage.Target use Endianness, Target, big_endian, little_endian, word_bytes
+from RattleLanguage.Types use Concrete, Declarations, same_type
+from RattleLanguage.Value use
+    Byte, Provenance, Value, Values, aggregate, any_bytes, bool, eqb_Format, eqb_IntTy, fits, float,
+    have_nan, int, maybe_nan, next_value, no_provenance, no_values, ptr, to_bits, uninit, unit,
+    width
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub record Writes (found : Option Bytes) : Type 0 where
+  pub valid : (bytes : Bytes) → found ≡ some bytes → AreBytes bytes
+
+pub record Storing (layout : Layout) : Type 0 where
+  pub ignores : IgnoresNans layout
+  pub writes : (nans : ℕ) (value : Value) → Writes (layout.encode nans value)
+
+nothing : Writes none
+nothing = record { valid = λ bytes never. absurd (none-ne-some bytes never) }
+
+just : (bytes : Bytes) → AreBytes bytes → Writes (some bytes)
+just bytes valid = record {
+  valid = λ own found. subst AreBytes (some-injective bytes own found) valid;
+}
+
+either : (b : Bool) (x y : Option Bytes) → (b ≡ true → Writes x) → Writes y → Writes (cond b x y)
+either true _ _ first _ = first refl
+either false _ _ _ second = second
+
+guarded : (b : Bool) (bytes : Bytes) → (b ≡ true → AreBytes bytes) → Writes (only_if b bytes)
+guarded true bytes valid = just bytes (valid refl)
+guarded false _ _ = nothing
+
+after : {A : Type 0} (first : Option A) (next : A → Option Bytes)
+    → ((a : A) → first ≡ some a → Writes (next a))
+    → Writes (bind first next)
+after (some a) _ writes = writes a refl
+after none _ _ = nothing
+
+digits_valid : (n : ℕ) (p : Provenance) (i : ℕ) → is_byte (digits n p i) ≡ true
+digits_valid n _ zero = grind_qf
+digits_valid n p (suc i) = digits_valid (n / 256) p i
+
+number_valid :
+    (order : Endianness) (size n : ℕ) (p : Provenance) → AreBytes (number_bytes order size n p)
+number_valid little_endian _ n p i = digits_valid n p i
+number_valid big_endian size n p i = digits_valid n p (size - 1 - i)
+
+list_valid :
+    (list : List Byte) → all is_byte list ≡ true → (i : ℕ) → is_byte (from_list list i) ≡ true
+list_valid [] _ _ = refl
+list_valid (first ∷ rest) each zero = grind_qf only each
+list_valid (first ∷ rest) each (suc i) = list_valid rest (grind_qf only each) i
+
+overwrite_valid : (r : Range) (new old : Bytes)
+    → AreBytes new
+    → AreBytes old
+    → Writes (some (overwrite r new old))
+overwrite_valid r new old first second =
+    just (overwrite r new old)
+      λ i. overwrite_below r new old i (λ b. is_byte b ≡ true) (λ j _ _. first j) λ _. second i
+
+fields_write : (nans : ℕ) (fields : List Field)
+    → OfFields Storing fields
+    → (given : Values) → Writes (encode_fields nans fields given)
+fields_write _ [] _ no_values = just (λ _. uninit) λ _. refl
+fields_write nans (field ∷ fields) each (next_value value rest) =
+    after (field.layout.encode (nans / 256 ^ field.offset) value) _ λ first has_first.
+      after (encode_fields nans fields rest) _ λ others has_others.
+        overwrite_valid (field_range field) first others
+          ((each.0.writes (nans / 256 ^ field.offset) value).valid first has_first)
+          ((fields_write nans fields each.1 rest).valid others has_others)
+fields_write _ _ _ _ = nothing
+
+fields_ignore : (m n : ℕ) (fields : List Field)
+    → OfFields Storing fields
+    → (given : Values) → have_nan given ≡ false
+    → encode_fields m fields given ≡ encode_fields n fields given
+fields_ignore m n (field ∷ fields) each (next_value value rest) no_nan =
+    let head =
+      each.0.ignores (m / 256 ^ field.offset) (n / 256 ^ field.offset) value
+        (grind_qf only no_nan) in
+    let tail = fields_ignore m n fields each.1 rest (grind_qf only no_nan) in
+    λ j. bind (head j) λ a. bind (tail j) λ b. some (overwrite (field_range field) a b)
+fields_ignore _ _ [] _ no_values _ = refl
+fields_ignore _ _ _ _ _ _ = refl
+
+mod _ (target : Target) where
+  a_number : (b : Bool) (size n : ℕ) (p : Provenance)
+      → Writes (only_if b (number_bytes target.endianness size n p))
+  a_number b size n p =
+      guarded b (number_bytes target.endianness size n p)
+        λ _. number_valid target.endianness size n p
+
+  a_pattern : (format : Format) (bits : ℕ) → Writes (pattern_bytes target format bits)
+  a_pattern format bits = a_number (is_pattern format bits) (float_size format) bits no_provenance
+
+  pointer_stores : (lowest : ℕ) → Storing (pointer_layout target lowest)
+  pointer_stores lowest = record {
+    ignores = λ _ _ _ _. refl;
+    writes = λ _. elim [
+      | ptr p ↦
+          a_number (leb lowest p.address && ltb p.address (256 ^ word_bytes target))
+            (word_bytes target) p.address p.provenance
+      | _ ↦ nothing
+    ];
+  }
+
+  scalar_stores : (ty : Ty) → elim (scalar_layout target ty) as (λ _. Type 0) [
+    | some layout ↦ Storing layout
+    | none ↦ Unit
+  ]
+  scalar_stores Ty.unit = record {
+    ignores = λ _ _ _ _. refl;
+    writes = λ _. elim [ unit ↦ just (λ _. uninit) λ _. refl | _ ↦ nothing ];
+  }
+  scalar_stores Ty.bool = record {
+    ignores = λ _ _ _ _. refl;
+    writes = λ _. elim [ bool b ↦ a_number true 1 (cond b 1 0) no_provenance | _ ↦ nothing ];
+  }
+  scalar_stores (Ty.int ty) = record {
+    ignores = λ _ _ _ _. refl;
+    writes = λ _. elim [
+      | int own n ↦
+          a_number (eqb_IntTy own ty && fits ty n) (width ty / 8) (to_bits ty n) no_provenance
+      | _ ↦ nothing
+    ];
+  }
+  scalar_stores (Ty.float format) = record {
+    ignores = λ _ _ _ _. refl;
+    writes = λ _. elim [
+      | float own bits ↦ either (eqb_Format own format) _ none (λ _. a_pattern format bits) nothing
+      | _ ↦ nothing
+    ];
+  }
+  scalar_stores (Ty.maybe_nan format) = record {
+    ignores =
+        λ _ _. elim [ maybe_nan _ none ↦ λ never. absurd (false≢true (sym never)) | _ ↦ λ _. refl ];
+    writes = λ nans. elim [
+      | maybe_nan own (some bits) ↦
+          either (eqb_Format own format)
+            (cond (nan_bits format bits) none (pattern_bytes target format bits)) none
+            (λ _. either (nan_bits format bits) none _ (λ _. nothing) (a_pattern format bits))
+            nothing
+      | maybe_nan own none ↦
+          either (eqb_Format own format) _ none (λ _. a_pattern format (some_nan format nans))
+            nothing
+      | _ ↦ nothing
+    ];
+  }
+  scalar_stores raw_pointer = pointer_stores 0
+  scalar_stores non_null = pointer_stores 1
+  scalar_stores _ = tt
+
+  maybe_uninit_stores : (ty : Concrete) (inner : Layout) → Storing (maybe_uninit_layout ty inner)
+  maybe_uninit_stores ty inner = record {
+    ignores = λ _ _ _ _. refl;
+    writes = λ _. elim [
+      | any_bytes own list ↦
+          let test = eqb (length list) inner.size && all is_byte list in
+          either (same_type own ty) (only_if test (from_list list)) none
+            (λ _. guarded test (from_list list) λ passes. list_valid list (grind_qf only passes))
+            nothing
+      | _ ↦ nothing
+    ];
+  }
+
+  restricted_stores : (bounds : ℕ × ℕ) (plain : Layout)
+      → Storing plain
+      → Storing (restricted target (some bounds) plain)
+  restricted_stores bounds plain stores =
+      let gap = (restricted target (some bounds) plain).niche in
+      record {
+        ignores =
+            λ m n value no_nan j. bind (stores.ignores m n value no_nan j) (if_outside target gap);
+        writes = λ nans value.
+            after (plain.encode nans value) (if_outside target gap) λ bytes found.
+              after (read_number target.endianness plain.size (from_offset 0 bytes))
+                (λ n. only_if (not (in_niche gap n)) bytes)
+                λ n _.
+                  guarded (not (in_niche gap n)) bytes
+                    λ _. (stores.writes nans value).valid bytes found;
+      }
+
+  mod _ (ty : Concrete) (shape : Shape) (each : All (OfFields Storing) shape.variants) where
+    tag_writes : (variant : ℕ) (bytes : Bytes)
+        → AreBytes bytes
+        → (tag : Option ℕ) → Writes (with_tag target ty shape variant bytes tag)
+    tag_writes variant bytes valid none =
+        guarded (is_number variant shape.untagged) bytes λ _. valid
+    tag_writes _ bytes valid (some n) =
+        overwrite_valid shape.tag (number_bytes target.endianness shape.tag.size n no_provenance)
+          bytes (number_valid target.endianness shape.tag.size n no_provenance) valid
+
+    abbrev finish : (nans variant : ℕ) → Values → List Field → Option Bytes
+    finish nans variant given fields =
+        bind (encode_fields nans fields given)
+          λ bytes. with_tag target ty shape variant bytes (tag_of_variant shape variant)
+
+    variant_ignores : (m n variant : ℕ) (given : Values)
+        → have_nan given ≡ false
+        → (found : Option (List Field)) → get_elem? shape.variants variant ≡ found
+        → bind found (finish m variant given) ≡ bind found (finish n variant given)
+    variant_ignores _ _ _ _ _ none _ = refl
+    variant_ignores m n variant given no_nan (some fields) found = λ j.
+        bind
+          (fields_ignore m n fields (all_at _ shape.variants variant fields each found) given no_nan
+            j)
+          λ bytes. with_tag target ty shape variant bytes (tag_of_variant shape variant)
+
+    shape_stores : Storing (aggregate_layout target ty shape)
+    shape_stores = record {
+      ignores = λ m n. elim [
+        | aggregate own variant given ↦ λ no_nan j.
+            cond (same_type own ty)
+              (variant_ignores m n variant given no_nan (get_elem? shape.variants variant) refl j)
+              none
+        | _ ↦ λ _. refl
+      ];
+      writes = λ nans. elim [
+        | aggregate own variant given ↦
+            either (same_type own ty) (encode_variant target ty shape nans variant given) none
+              (λ _.
+                after (get_elem? shape.variants variant) (finish nans variant given) λ fields found.
+                  after (encode_fields nans fields given) _ λ bytes encodes.
+                    tag_writes variant bytes
+                      ((fields_write nans fields (all_at _ shape.variants variant fields each found)
+                          given).valid
+                        bytes encodes)
+                      (tag_of_variant shape variant))
+              nothing
+        | _ ↦ nothing
+      ];
+    }
+
+pub stores_closed : (declarations : Declarations) → Closed declarations Storing
+stores_closed declarations =
+    let target = declarations.target in
+    record {
+      of_scalar = scalar_stores target;
+      of_maybe_uninit = λ ty inner _. maybe_uninit_stores target ty inner;
+      of_shape = λ depth ty shape each found _.
+          shape_stores target ty shape
+            (shape_is_good Storing declarations (layout_within declarations depth) each
+              (λ _ _ it. record { ignores = it.ignores; writes = it.writes })
+              (is_proper_within declarations depth) ty shape found).1;
+      of_restricted = λ _ _ bounds plain _ _. restricted_stores target bounds plain;
+      with_niche = λ _ _ it. record { ignores = it.ignores; writes = it.writes };
+    }

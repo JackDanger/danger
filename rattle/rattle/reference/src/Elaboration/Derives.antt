@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The methods of the built-in derives. Each calls the same method on the fields, in order.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+from Rattle.body.specs.Types use shared, unique
+use RattleLanguage.Syntax as Mir
+from RattleReference.Elaboration.Builder use
+    Build, DropScope, Steps, aggregate, all_items, constant, emit, end_of_body, move_to, new_local,
+    store
+from RattleReference.Elaboration.Calls use callee_of, emit_call
+from RattleReference.Elaboration.Discriminants use discriminant_as, rank_of, u32
+from RattleReference.Elaboration.Drops use emit_drops
+from RattleReference.Elaboration.Fields use fields_at, variant_count, variant_types
+from RattleReference.Elaboration.Jumps use Fallible, fail_unless, first_success, jump_to, on_failure
+from RattleReference.Elaboration.Patterns use test_variant, unpack
+from RattleReference.Elaboration.Places use
+    Place, body_variable, deref_place, field, project, type_at
+from RattleReference.Elaboration.Uses use borrow, copy_or_move
+from RattleReference.Names.Items use Generic, Item, Variant, item, lang
+from RattleReference.Names.Queries use variants_of
+from RattleReference.Prelude use
+    Bool, List, String, [], all, any, count_from, done, expect, find, for_each, get_or, is_empty,
+    map, numbered, position, pure, repeat, some, spells, try_map, unwrap_or, when, without, zip, ℕ,
+    if◌then◌else◌, ◌&&◌, ◌++◌, ◌<◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Types use Ty, bool, has_head, head, leaf, of_named, of_scalar, part, unit
+-- `method` is the trait's.
+mod Derives (method : Item) (parameters : List Ty) (result : Ty) (scope : DropScope) where
+
+abbrev behind : (parameter : ℕ) → Place
+behind x = deref_place (body_variable x (get_or parameters x unit))
+
+abbrev self : Place
+self = behind 0
+
+-- Each of the trait's parameters is `τ`.
+abbrev call_for : (τ : Ty) (own : List Ty) (gives : Ty) → List Variable → Build Variable
+call_for τ own gives values = do
+  emit_call gives (← callee_of method.id (repeat method.generics.inherited τ ++ own)) values
+
+abbrev by_variant : (ℕ → Build Variable) → Build Variable
+by_variant value = do
+  x ← new_local result
+  let try_variant =
+      λ (variant : ℕ) (fail : Steps). test_variant self variant fail >> value variant >>= move_to x
+  first_success (map try_variant (count_from 0 (← variant_count (type_at self))))
+      (emit Code.unreachable)
+  pure x
+
+abbrev if_it_has_fields : ((variant : ℕ) → Steps) → Steps
+if_it_has_fields steps = do
+  for_each (without (λ it. is_empty it.1) (numbered (← variant_types (type_at self))))
+      λ (variant, _). on_failure (λ fail. test_variant self variant fail >> steps variant) done
+
+abbrev drop : Build Variable
+drop = do
+  if has_head (of_named (lang (← all_items) "manually_drop")) (type_at self)
+      then constant unit 0
+      else by_variant
+          λ variant. unpack self variant >> fields_at self variant >>= emit_drops >> constant unit 0
+
+abbrev clone_fields : Build Variable
+clone_fields = by_variant λ variant. do
+  clones ←
+      try_map (← fields_at self variant)
+        λ it. do call_for (type_at it) [] (type_at it) [ (← borrow shared it) ]
+  aggregate result variant clones
+
+abbrev is_copied : (type : Item) → Bool
+is_copied type =
+    any (λ (name, word). spells "derive" name && spells "Copy" word) type.attributes
+    && all (λ (it : Generic). it.is_const) type.generics.parameters
+
+abbrev clone : Build Variable
+clone = all_items >>= λ items. elim (head result) [
+  | of_named id ↦ if is_copied (item items id) then copy_or_move self else clone_fields
+  | _ ↦ clone_fields
+]
+
+abbrev default : Build Variable
+default = do
+  let marked = position (λ (it : Variant). it.is_default) (variants_of (← all_items) result)
+  let variant = unwrap_or marked 0
+  try_map (get_or (← variant_types result) variant []) (λ τ. call_for τ [] τ [])
+      >>= aggregate result variant
+
+abbrev hash : Build Variable
+hash = do
+  let state = behind 1
+  let add : Place → Steps = λ it. do
+    call_for (type_at it) [ type_at state ] unit [ (← borrow shared it), (← borrow unique state) ]
+    done
+  let isize = leaf (of_scalar Mir.isize)
+  when (1 < (← variant_count (type_at self)))
+      (discriminant_as isize self >>= store scope isize >>= add)
+  if_it_has_fields λ variant. do for_each (← fields_at self variant) add
+  constant unit 0
+
+-- The variants are compared, and then the fields, until an answer isn't "equal".
+abbrev compare : (is_equal : Place → Fallible) (equal : Build Variable) → Build Variable
+compare is_equal equal = do
+  let other = behind 1
+  let step : Place × Place → Steps = λ (left, right). do
+    let operands : List Variable = [ (← borrow shared left), (← borrow shared right) ]
+    answer ← call_for (type_at left) [] result operands >>= store scope result
+    on_failure (is_equal answer) do jump_to end_of_body (some (← copy_or_move answer))
+  when (1 < (← variant_count (type_at self)))
+      do step ((← rank_of self >>= store scope u32), (← rank_of other >>= store scope u32))
+  if_it_has_fields
+      λ variant. do for_each (zip (← fields_at self variant) (← fields_at other variant)) step
+  equal
+
+-- `Ordering::Equal` and `Option::Some` are both variant 1.
+abbrev methods : List (String × Build Variable)
+methods =
+    let ordering = part result 0 in
+    [
+      ("drop", drop),
+      ("clone", clone),
+      ("default", default),
+      ("hash", hash),
+      ("eq", compare (λ it fail. do fail_unless (← copy_or_move it) fail) (constant bool 1)),
+      ("cmp", compare (λ it. test_variant it 1) (aggregate result 1 [])),
+      ("partial_cmp",
+          compare
+            (λ it fail.
+              test_variant it 1 fail >> test_variant (project it (field 1 0) ordering) 1 fail)
+            do aggregate result 1 [ (← aggregate ordering 1 []) ]),
+    ]
+
+abbrev pub derived_body : Build Variable
+derived_body =
+    expect "an unknown derive" (find (λ it. spells it.0 method.name) methods) >>= λ it. it.1

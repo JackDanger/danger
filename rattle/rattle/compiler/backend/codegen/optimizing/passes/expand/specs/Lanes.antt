@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A shift or a quotient of each lane, one lane at a time: the lines of a lane, and what the pass
+-- has written so far.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Running use Into, Lines
+from Rattle.lanes_theory.specs.Lane use lane, per
+from Rattle.lower_build.specs.Emits use Whole
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Graph use Line, plain
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use
+    BinOp, Cond, DivOp, Func, Inst, LaneOp, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.support.specs.Support use size_for
+from RattleLemmas.Widths use bits
+from RattleLemmas.Words use truncate
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+pub data Shift : BinOp → Type 0 where
+  left : Shift BinOp.Shl
+  right : Shift BinOp.Shr
+  signed : Shift BinOp.Sar
+
+abbrev pub MissingIs : LaneOp → Option BinOp → Type 0
+MissingIs op Option.none = Unit {0}
+MissingIs op (Option.some b) = (op ≡ LaneOp.Each b) × Shift b
+
+-- the low bits of src in r, as the shift reads them
+abbrev pub widen_line : BinOp → Width → Reg → Reg → Inst
+widen_line BinOp.Add w r src = Inst.Zext w r src
+widen_line BinOp.Sub w r src = Inst.Zext w r src
+widen_line BinOp.Mul w r src = Inst.Zext w r src
+widen_line BinOp.MulHigh w r src = Inst.Zext w r src
+widen_line BinOp.And w r src = Inst.Zext w r src
+widen_line BinOp.Or w r src = Inst.Zext w r src
+widen_line BinOp.Xor w r src = Inst.Zext w r src
+widen_line BinOp.Shl w r src = Inst.Zext w r src
+widen_line BinOp.Shr w r src = Inst.Zext w r src
+widen_line BinOp.Sar w r src = Inst.Sext w Size.S64 r src
+widen_line BinOp.Rol w r src = Inst.Zext w r src
+widen_line BinOp.Deposit w r src = Inst.Zext w r src
+widen_line BinOp.Extract w r src = Inst.Zext w r src
+widen_line BinOp.MulHighSigned w r src = Inst.Zext w r src
+widen_line BinOp.ClmulLow w r src = Inst.Zext w r src
+widen_line BinOp.ClmulHigh w r src = Inst.Zext w r src
+
+abbrev pub Widened : Func → Func → BinOp → Width → Reg → Reg → Type 0
+Widened o o' op w r src = Into o o' (widen_line op w r src) r
+
+-- the registers that the lines of a lane write, ending with the one that holds the lane
+pub record Temps : Type 0 where
+  pub high : Reg
+  pub x : Reg
+  pub over : Reg
+  pub y : Reg
+  pub count : Reg
+  pub result : Reg
+
+abbrev pub lane_lines : BinOp → Width → Reg → Reg → ℕ → Temps → Reg → List Line
+lane_lines op w a b k t r =
+    [ plain (Inst.Bin BinOp.Shr Size.S64 t.high (Operand.Reg a) (Operand.Imm (k * bits (width w)))),
+      plain (widen_line op w t.x t.high),
+      plain (Inst.Bin BinOp.Shr Size.S64 t.over (Operand.Reg b) (Operand.Imm (k * bits (width w)))),
+      plain (Inst.Zext w t.y t.over),
+      plain
+        (Inst.Bin BinOp.And Size.S64 t.count (Operand.Reg t.y) (Operand.Imm (bits (width w) - 1))),
+      plain (Inst.Bin op Size.S64 t.result (Operand.Reg t.x) (Operand.Reg t.count)),
+      plain (Inst.Zext w r t.result) ]
+
+-- each register above the last, and all new
+abbrev pub Rising : Func → Temps → Reg → Type 0
+Rising o t r =
+    (o.nregs ≤ t.high.id)
+    × (t.high.id < t.x.id)
+    × (t.x.id < t.over.id)
+    × (t.over.id < t.y.id)
+    × (t.y.id < t.count.id)
+    × (t.count.id < t.result.id)
+    × (t.result.id < r.id)
+
+abbrev pub LaneDone : Func → Func → BinOp → Width → Reg → Reg → ℕ → Reg → Type 0
+LaneDone o o' op w a b k r =
+    (t : Temps) × Lines o o' (lane_lines op w a b k t r)
+    × (Whole o' → Rising o t r × (r.id < o'.nregs))
+
+-- v is a new register with on or, where the test fails, with off
+abbrev pub Picked : Func → Func → Test → Operand → Reg → Operand → Type 0
+Picked o o' t on off v =
+    (d : Reg) × (v ≡ Operand.Reg d) × Into o o' (Inst.Select t d on (Operand.Reg off)) d
+
+abbrev pub is_zero : Reg → Test
+is_zero y = Test.Int Cond.Eq Width.W64 (Operand.Reg y) (Operand.Imm 0)
+
+-- the registers that the lines of a quotient write, before the one that holds the lane
+pub record QuotientTemps : Type 0 where
+  pub high : Reg
+  pub x : Reg
+  pub over : Reg
+  pub y : Reg
+  pub lhs : Reg
+  pub rhs : Reg
+
+-- a divisor of 0 divides 0 by 1
+abbrev pub quotient_lines : Width → Reg → Reg → ℕ → QuotientTemps → Reg → List Line
+quotient_lines w a b k t r =
+    [ plain (Inst.Bin BinOp.Shr Size.S64 t.high (Operand.Reg a) (Operand.Imm (k * bits (width w)))),
+      plain (Inst.Zext w t.x t.high),
+      plain (Inst.Bin BinOp.Shr Size.S64 t.over (Operand.Reg b) (Operand.Imm (k * bits (width w)))),
+      plain (Inst.Zext w t.y t.over),
+      plain (Inst.Select (is_zero t.y) t.lhs (Operand.Imm 0) (Operand.Reg t.x)),
+      plain (Inst.Select (is_zero t.y) t.rhs (Operand.Imm 1) (Operand.Reg t.y)),
+      plain (Inst.Div DivOp.Div (size_for w) r (Operand.Reg t.lhs) (Operand.Reg t.rhs)) ]
+
+abbrev pub QuotientRising : ℕ → QuotientTemps → Reg → Type 0
+QuotientRising n t r =
+    (n ≤ t.high.id)
+    × (t.high.id < t.x.id)
+    × (t.x.id < t.over.id)
+    × (t.over.id < t.y.id)
+    × (t.y.id < t.lhs.id)
+    × (t.lhs.id < t.rhs.id)
+    × (t.rhs.id < r.id)
+
+abbrev pub QuotientDone : Func → Func → Width → Reg → Reg → ℕ → Reg → Type 0
+QuotientDone o o' w a b k r =
+    (t : QuotientTemps) × Lines o o' (quotient_lines w a b k t r)
+    × (Whole o' → QuotientRising o.nregs t r × (r.id < o'.nregs))
+
+-- the lanes of a quotient
+abbrev pub quotient_of : Width → ℕ → ℕ → ℕ → ℕ
+quotient_of w x y i = cond (eqb (lane w y i) 0) 0 (lane w x i / lane w y i)
+
+-- the lanes of a shift
+abbrev pub lane_of : BinOp → Width → ℕ → ℕ → ℕ → ℕ
+lane_of op w x y i = truncate (width w) (bin op (width w) (lane w x i) (lane w y i))
+
+-- h holds the lanes from k up of the word whose lane i is f i, in lanes of their own
+pub record Partial (f : ℕ → ℕ) (w : Width) (k h : ℕ) : Type 0 where
+  pub fits : h < 2 ^ ((per w - k) * bits (width w))
+  pub lanes : (j : ℕ) → j + k < per w → lane w h j ≡ f (j + k)

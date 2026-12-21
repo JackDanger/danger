@@ -1,0 +1,280 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pinned values on the heap.
+//!
+//! They use only `Global`, since an arena could reuse the memory of one that was leaked.
+
+mod futures;
+mod object;
+
+pub use core::pin_temporary as pin;
+pub use object::PinBoxDyn;
+use core::future::Future;
+use core::marker::{Owns, PinRef, pin_slice};
+use core::ops::Deref;
+use core::ptr::NonNull;
+use core::task::{Context, Poll};
+use crate::alloc::deallocate_one;
+use crate::boxed::Box;
+use crate::intrinsics;
+use crate::object::{BoxDyn, MutDyn, PinDyn};
+
+/// The pinned form of a pointer, as in `Pin<Box<T>>`.
+pub type Pin<P: Pinnable> = <P as Pinnable>::Pinned;
+
+pub trait Pinnable {
+    type Pinned;
+
+    /// `Pin::new`
+    #[inline]
+    final fn new(pointer: Self) -> Self::Pinned
+    where
+        Self: ToUnpin,
+        ensures value { Self-ToUnpin.pins pointer result }
+    {
+        ToUnpin::pinned(pointer)
+    }
+}
+
+/// A pointer to a value that may move, which pinning doesn't hold to anything.
+pub trait ToUnpin: Pinnable {
+    ghost pins: { Self → Self-Pinned → Type 0 };
+
+    fn pinned(self) -> Self::Pinned
+        ensures value { pins self result };
+}
+
+impl<'a, T: Unpin> ToUnpin for &'a mut T {
+    ghost pins = { λ it pinned. pinned ≡ it };
+
+    #[inline]
+    fn pinned(self) -> &'a pin mut T {
+        &pin mut *self
+    }
+}
+
+impl<'a, T: Unpin> ToUnpin for &'a T {
+    ghost pins = { λ it pinned. pinned.reference ≡ it };
+
+    #[inline]
+    fn pinned(self) -> &'a pin const T {
+        PinRef { reference: self }
+    }
+}
+
+impl<'a, T: Unpin> ToUnpin for &'a mut [T] {
+    ghost pins = { λ it pinned. pinned.reference ≡ it };
+
+    #[inline]
+    fn pinned(self) -> &'a pin mut [T] {
+        pin_slice(self)
+    }
+}
+
+impl<'a, T: Unpin> ToUnpin for &'a [T] {
+    ghost pins = { λ it pinned. pinned.reference ≡ it };
+
+    #[inline]
+    fn pinned(self) -> &'a pin const [T] {
+        PinRef { reference: self }
+    }
+}
+
+impl<T: Unpin> ToUnpin for Box<T> {
+    ghost pins = { λ it pinned. pinned ≡ it };
+
+    #[inline]
+    fn pinned(self) -> PinBox<T> {
+        Box::into_pin(self)
+    }
+}
+
+impl<'a, T> Pinnable for &'a mut T {
+    type Pinned = &'a pin mut T;
+}
+
+impl<'a, T> Pinnable for &'a T {
+    type Pinned = &'a pin const T;
+}
+
+impl<'a, T> Pinnable for &'a mut [T] {
+    type Pinned = &'a pin mut [T];
+}
+
+impl<'a, T> Pinnable for &'a [T] {
+    type Pinned = &'a pin const [T];
+}
+
+impl<'a, D> Pinnable for MutDyn<'a, D> {
+    type Pinned = PinDyn<'a, D>;
+}
+
+impl<T> Pinnable for Box<T> {
+    type Pinned = PinBox<T>;
+}
+
+impl<D> Pinnable for BoxDyn<D> {
+    type Pinned = PinBoxDyn<D>;
+}
+
+/// `Pin<Box<T>>`. The box can move, but its value can't. A contract sees just the value.
+#[dyn_form(PinBoxDyn)]
+pub struct PinBox<T>(NonNull<T>);
+
+unsafe impl<T> Owns for PinBox<T> {
+    ghost Value = { T };
+    ghost decode = { T-decode };
+    ghost agrees = { true };
+    ghost definition = { specs.pin.definition Self-mir T-name };
+}
+
+unsafe impl<T: Send> Send for PinBox<T> {}
+
+unsafe impl<T: Sync> Sync for PinBox<T> {}
+
+impl<T> Unpin for PinBox<T> {}
+
+impl<T> Box<T> {
+    #[lang = "box_pin"]
+    #[inline]
+    pub fn pin(value: T) -> PinBox<T>
+        ensures { result ≡ value }
+    {
+        Box::into_pin(Box::new(value))
+    }
+
+    #[inline]
+    pub fn into_pin(boxed: Box<T>) -> PinBox<T>
+        ensures { result ≡ boxed }
+    {
+        let place = unsafe { Box::into_raw_linear(boxed) };
+        PinBox(unsafe { intrinsics::retype(place) })
+    }
+}
+
+impl<T> From<Box<T>> for PinBox<T> {
+    ghost from_gives = { λ boxed pinned. pinned ≡ boxed };
+
+    #[inline]
+    fn from(boxed: Box<T>) -> PinBox<T> {
+        Box::into_pin(boxed)
+    }
+}
+
+impl<T> PinBox<T> {
+    #[inline]
+    pub fn as_mut(&mut self) -> &pin mut T
+        ensures { result ≡ self }
+    {
+        unsafe { intrinsics::retype(self.0) }
+    }
+
+    /// The old value is dropped where it lies.
+    #[inline]
+    pub fn set(&mut self, value: T)
+    where
+        T: Drop,
+        ensures updates { self.new ≡ value }
+        ensures drops { T-Drop.dropped self.old }
+    {
+        *self.as_mut() = value;
+    }
+
+    /// The value stays pinned, and may be linear.
+    #[inline]
+    pub unsafe fn into_raw(boxed: PinBox<T>) -> *mut T
+        ensures* { specs.pin.pinned_at T-name result boxed-model }
+        ensures* { specs.allocation T-name result 1 }
+    {
+        let place = boxed.0;
+        intrinsics::forget(boxed);
+        unsafe { intrinsics::retype(place) }
+    }
+
+    #[inline]
+    pub unsafe fn from_raw(place: *mut T) -> PinBox<T>
+        ghost model: { specs.Model }
+        requires* { specs.pin.pinned_at T-name place model }
+        requires* { specs.allocation T-name place 1 }
+        ensures* { specs.fact (result-model ≡ model) }
+    {
+        PinBox(unsafe { intrinsics::retype(place) })
+    }
+}
+
+impl<T: Clone> Clone for PinBox<T> {
+    ghost is_clone = { T-Clone.is_clone };
+    ghost exact = { T-Clone.exact };
+
+    fn clone(&self) -> PinBox<T> {
+        Box::pin(T::clone(&**self))
+    }
+}
+
+impl<T: Default> Default for PinBox<T> {
+    ghost is_default = { T-Default.is_default };
+
+    fn default() -> PinBox<T> {
+        Box::pin(T::default())
+    }
+}
+
+impl<T> Deref for PinBox<T> {
+    type Target = T;
+
+    ghost deref_gives = { λ it target. target ≡ it };
+
+    #[inline]
+    fn deref(&self) -> &T {
+        unsafe { intrinsics::retype(self.0) }
+    }
+}
+
+core::lang::rust::loose_like!([] PinBox<T>, |it| &**it);
+core::to_targets!(|it| &**it; ['a, T] &'a PinBox<T> => &'a T;);
+
+impl<level m, T: Drop<m>> Drop<m> for PinBox<T> {
+    ghost dropped = { T-Drop.dropped };
+
+    #[inline]
+    fn drop(&mut self)
+        total_if { T-Drop.drop-total_if this-call self }
+        panics_only_if { T-Drop.drop-allows this-call self panic }
+        spec defaults {
+            record { ends = λ bounds. (bounds.0).0 self; panics = λ cause. inl (inl (self, cause)) }
+        }
+    {
+        let place = self.0;
+        unsafe { intrinsics::drop_in_place::<T>(intrinsics::retype(place)) };
+        unsafe { deallocate_one(place) };
+    }
+}
+
+impl<F: Future + Unpin + Drop> Future for Box<F> {
+    type Output = F::Output;
+
+    ghost reaches = { F-Future.reaches };
+    ghost suspends = { F-Future.suspends };
+
+    #[inline]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<F::Output> {
+        F::poll(&pin mut **self, context)
+    }
+
+    fn finish(pin self) {}
+}
+
+impl<F: Future + Drop> Future for PinBox<F> {
+    type Output = F::Output;
+
+    ghost reaches = { F-Future.reaches };
+    ghost suspends = { F-Future.suspends };
+
+    #[inline]
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<F::Output> {
+        F::poll(PinBox::as_mut(&mut *self), context)
+    }
+
+    fn finish(pin self) {}
+}

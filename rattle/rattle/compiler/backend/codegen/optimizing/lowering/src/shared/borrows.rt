@@ -1,0 +1,598 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds the values of open types that needn't be copied to their local's buffer.
+//!
+//! Such a local *borrows* the memory that its value came from or goes to. That is right if each
+//! read is reached by that one definition, with no write in between that could change the memory.
+//! These are only hints, which the pass checks with `loans`.
+
+ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
+ghost { from Rattle.mir.specs.Size use body_size, statement_size };
+ghost { from Rattle.to_mid.specs.Internal.Existing use greatest, named_by, named_by_rvalue };
+ghost { from Rattle.to_mid.specs.Internal.Shared.Definitions use AreDefined, needed_by_last };
+ghost { from RattleLemmas.Options use IfSome };
+
+use super::hints::{Hint, Hints, NO_HINT};
+use super::open_term;
+use crate::function::names;
+use crate::loans::{Loan, Need, Source, is_looked_up};
+use layout::Layouts;
+use mir::{Arm, Body, Function, List, Local, Operand, Rvalue, Statement, Ty, Walk};
+
+/// The last definition of a local.
+#[derive(Clone, Copy)]
+struct Definition {
+    /// The position of its hint.
+    index: usize,
+    /// The body that has it, and how many are around that one.
+    body: usize,
+    depth: usize,
+    loan: Loan,
+    /// The states of memory and of the buffers that it borrows from.
+    memory: usize,
+    buffers: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Usage {
+    is_open: bool,
+    last: Option<Definition>,
+    /// Several definitions may reach one read, so they all use the buffer.
+    is_fixed: bool,
+    is_lent: bool,
+}
+
+#[derive(Drop)]
+struct Borrows {
+    locals: Vec<Usage>,
+    /// One for each parameter, and then for each statement, in order.
+    hints: Vec<Hint>,
+    /// The enclosing bodies, and how many of them lie outside the innermost loop. A body is known
+    /// by the position where it starts, which no other body with a definition has at its depth.
+    bodies: Vec<usize>,
+    outside_loop: usize,
+    /// The positions after the statements that last changed these. None does so twice.
+    memory: usize,
+    buffers: usize,
+    ghost defined: { AreDefined locals (length hints) },
+}
+
+/// What a statement still has to do when its current body ends.
+#[derive(Drop)]
+enum Scope<'a> {
+    Storage(usize),
+    Witness,
+    Branch(Branches<'a>),
+}
+
+/// A statement's remaining branches, which may not run to their end, and the state at its start.
+/// Each starts from the same `memory`.
+#[derive(Drop)]
+struct Branches<'a> {
+    here: usize,
+    memory: usize,
+    outside_loop: usize,
+    arms: List<'a, Arm<'a>>,
+    last: Option<Body<'a>>,
+}
+
+/// Also gives the locals that are always in their buffers.
+pub fn find(function: &Function<'_>, tys: &[Ty], layouts: &Layouts<'_>) -> (Hints, Vec<bool>)
+    requires {
+        let count = length function.now.parameters in (count < 2 ^ 32) × (count ≤ length tys.now)
+    }
+    ensures hints {
+        (result.0.next ≡ 0)
+        × (length function.now.parameters + body_size (body_of function.now.body)
+            ≤ length result.0.all)
+    }
+    ensures locals {
+        (length result.0.last_reads ≡ length tys.now)
+        × (length result.1 ≡ length tys.now)
+    }
+{
+    let mut borrows = Borrows::new(usages(tys, layouts));
+    borrows.parameters(names::as_local(function.parameters.len()));
+    borrows.body(function.body.clone());
+    let fixed = fixed(&borrows.locals);
+    (Hints::new(borrows.into_hints(), tys.len()), fixed)
+}
+
+fn usages(tys: &[Ty], layouts: &Layouts<'_>) -> Vec<Usage>
+    ensures { (length result ≡ length tys.now) × AreDefined result 0 }
+{
+    let mut locals = Vec::new();
+    for &ty in tys {
+        locals.push(Usage {
+            is_open: open_term(layouts, ty).is_some(),
+            last: None,
+            is_fixed: false,
+            is_lent: false,
+        });
+    }
+    locals
+}
+
+fn fixed(locals: &[Usage]) -> Vec<bool>
+    ensures { length result ≡ length locals.now }
+{
+    let mut fixed = Vec::new();
+    for usage in locals {
+        fixed.push(usage.is_fixed);
+    }
+    fixed
+}
+
+impl Borrows {
+    ghost {
+      from Rattle.to_mid.specs.Internal.Shared.Hints use
+        Adds, Advances, AreBegun, IsAt, IsInside, SameSizes, begun_by, branches_in, left_in, size_of
+    };
+
+    fn new(locals: Vec<Usage>) -> Borrows
+        requires { AreDefined locals 0 }
+        ensures { (result.locals ≡ locals) × IsInside result × (length result.hints ≡ 0) }
+    {
+        let mut bodies = Vec::new();
+        bodies.push(0);
+        Borrows {
+            locals,
+            hints: Vec::new(),
+            bodies,
+            outside_loop: 0,
+            memory: 0,
+            buffers: 0,
+        }
+    }
+
+    fn into_hints(self) -> Vec<Hint>
+        ensures { result ≡ self.hints }
+    {
+        let Borrows { hints, .. } = self;
+        hints
+    }
+
+    fn parameters(&mut self, count: u32)
+        requires { IsInside self.old × (count ≤ length self.old.locals) }
+        ensures { Adds self.old self.new count }
+    {
+        for local in 0..count {
+            let here = self.begin();
+            let loan = Loan {
+                local,
+                source: Source::Caller,
+                is_whole: true,
+            };
+            self.define(here, loan, true, 0);
+        }
+    }
+
+    /// The position of the parameter or statement that starts here.
+    fn begin(&mut self) -> usize
+        ensures { (result ≡ length self.old.hints) × Adds self.old self.new 1 }
+    {
+        let here = self.hints.len();
+        self.hints.push(NO_HINT);
+        here
+    }
+
+    fn usage(&self, local: Local) -> Usage
+        requires { local < length self.now.locals }
+        ensures { needed_by_last result.last ≤ length self.now.hints }
+    {
+        self.locals[local as usize]
+    }
+
+    fn set_usage(&mut self, local: Local, usage: Usage)
+        requires {
+            (local < length self.old.locals)
+            × (needed_by_last usage.last ≤ length self.old.hints)
+        }
+        ensures { SameSizes self.old self.new }
+    {
+        self.locals[local as usize] = usage;
+    }
+
+    fn change_memory(&mut self, here: usize)
+        requires { here < length self.old.hints }
+        ensures { SameSizes self.old self.new }
+    {
+        self.memory = self.after(here);
+    }
+
+    fn after(&self, here: usize) -> usize
+        requires { here < length self.now.hints }
+    {
+        let count = self.hints.len();
+        let holds = here < count;
+        prove! { holds ≡ true };
+        here + 1
+    }
+
+    fn body(&mut self, body: Body<'_>)
+        requires { IsInside self.old }
+        ensures { Adds self.old self.new (body_size (body_of body)) }
+    {
+        let mut walk = Walk::new(body);
+        'walk: loop {
+            if let Some(statement) = walk.next() {
+                self.statement(statement, &mut walk);
+            } else if let Some(scope) = walk.leave() {
+                self.resume(scope, &mut walk);
+            } else {
+                return;
+            }
+        }
+    }
+
+    fn statement<'b>(&mut self, statement: Statement<'b>, walk: &mut Walk<'b, Scope<'b>>)
+        requires { IsInside self.old × AreBegun self.old walk.old }
+        ensures {
+            Advances self.old self.new walk.old walk.new
+              (statement_size (statement_of statement))
+              0
+        }
+    {
+        let here = self.begin();
+        match statement {
+            Statement::WithStorage(_, _, body) => walk.enter(body, Scope::Storage(here)),
+            Statement::WithWitness(.., body) => walk.enter(body, Scope::Witness),
+            Statement::Cond(_, on_true, on_false) => {
+                let others = self.branches(here, List::empty(), Some(on_false));
+                self.enter_branch(on_true, others, walk);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                let all = self.branches(here, arms, Some(otherwise));
+                self.next_branch(all, walk);
+            }
+            Statement::Block(body) => {
+                let others = self.branches(here, List::empty(), None);
+                self.enter_branch(body, others, walk);
+            }
+            Statement::Loop(body) => {
+                let others = self.branches(here, List::empty(), None);
+                self.outside_loop = self.bodies.len();
+                self.enter_branch(body, others, walk);
+            }
+            leaf => self.leaf(here, leaf, walk.rest()),
+        }
+    }
+
+    fn resume<'b>(&mut self, scope: Scope<'b>, walk: &mut Walk<'b, Scope<'b>>)
+        requires {
+            AreBegun self.old walk.old
+            × (begun_by scope ≤ length self.old.hints)
+            × (branches_in scope ≤ length self.old.bodies)
+        }
+        ensures {
+            Advances self.old self.new walk.old walk.new
+              (left_in scope)
+              (branches_in scope)
+        }
+    {
+        match scope {
+            Scope::Storage(here) => self.change_memory(here),
+            Scope::Witness => {}
+            Scope::Branch(others) => {
+                self.bodies.pop();
+                self.memory = others.memory;
+                self.next_branch(others, walk);
+            }
+        }
+    }
+
+    /// The pass declines a statement that names a local which the function doesn't declare.
+    fn leaf(&mut self, here: usize, statement: Statement<'_>, rest: Body<'_>)
+        requires { IsAt self.old here 0 }
+        ensures { SameSizes self.old self.new }
+    {
+        if names::named_by_leaf(&statement) > self.locals.len() as u64 {
+            return;
+        }
+        match statement {
+            Statement::Assign(local, rvalue) => self.assign(here, local, &rvalue, rest),
+            Statement::Call(local, _, arguments) => self.call(here, local, arguments, rest),
+            Statement::Return(value) => self.read(here, value, Need::Bytes),
+            Statement::Store(_, value) => {
+                self.read(here, value, Need::Bytes);
+                self.change_memory(here);
+            }
+            Statement::Label(_) => self.forget_definitions(),
+            _ => self.change_memory(here),
+        }
+    }
+
+    fn branches<'b>(
+        &self,
+        here: usize,
+        arms: List<'b, Arm<'b>>,
+        last: Option<Body<'b>>,
+    ) -> Branches<'b>
+        ensures { (result.here ≡ here) × (result.arms ≡ arms) × (result.last ≡ last) }
+    {
+        Branches {
+            here,
+            memory: self.memory,
+            outside_loop: self.outside_loop,
+            arms,
+            last,
+        }
+    }
+
+    fn next_branch<'b>(&mut self, mut branches: Branches<'b>, walk: &mut Walk<'b, Scope<'b>>)
+        requires { AreBegun self.old walk.old × (branches.here < length self.old.hints) }
+        ensures { Advances self.old self.new walk.old walk.new (size_of branches) 0 }
+    {
+        if let Some(Arm { body, .. }) = branches.arms.next() {
+            self.enter_branch(body, branches, walk);
+        } else if let Some(body) = branches.last.take() {
+            self.enter_branch(body, branches, walk);
+        } else {
+            self.outside_loop = branches.outside_loop;
+            self.end(branches.here);
+        }
+    }
+
+    fn enter_branch<'b>(
+        &mut self,
+        body: Body<'b>,
+        others: Branches<'b>,
+        walk: &mut Walk<'b, Scope<'b>>,
+    )
+        requires { AreBegun self.old walk.old × (others.here < length self.old.hints) }
+        ensures {
+            Advances self.old self.new walk.old walk.new
+              (body_size (body_of body) + size_of others)
+              0
+        }
+    {
+        self.bodies.push(self.hints.len());
+        walk.enter(body, Scope::Branch(others));
+    }
+
+    fn end(&mut self, here: usize)
+        requires { here < length self.old.hints }
+        ensures { SameSizes self.old self.new }
+    {
+        self.change_memory(here);
+        self.hints[here].until = self.hints.len();
+    }
+
+    fn forget_definitions(&mut self)
+        ensures { SameSizes self.old self.new }
+    {
+        for local in 0..self.locals.len() {
+            self.locals[local].last = None;
+        }
+    }
+
+    fn assign(&mut self, here: usize, local: Local, rvalue: &Rvalue<'_>, rest: Body<'_>)
+        requires {
+            IsAt self.old here (local + 1) × IsAt self.old here (named_by_rvalue rvalue.now)
+        }
+        ensures { SameSizes self.old self.new }
+    {
+        self.overwrite(here, local);
+        match rvalue {
+            Rvalue::Operand(source) => self.borrow_local(here, local, *source, true),
+            Rvalue::Extract(source, _, _) | Rvalue::VariantOf(source) => {
+                self.borrow_local(here, local, *source, false)
+            }
+            Rvalue::Load(_) => self.borrow_memory(here, local),
+
+            // One open field can be moved to where the value goes, whatever that overlaps.
+            Rvalue::Construct(_, _, fields) => {
+                let is_movable = self.read_all(here, fields.clone(), Need::Bytes);
+                if is_movable && self.is_stored(local, rest.clone()) {
+                    self.borrow_memory(here, local);
+                } else {
+                    let is_returned = is_movable && self.is_returned(local, rest);
+                    self.borrow_result(here, local, is_returned);
+                }
+            }
+            Rvalue::Intrinsic(_, operands) => {
+                self.read_all(here, operands.clone(), Need::Bytes);
+                self.fill_buffer(here, local);
+            }
+            _ => self.fill_buffer(here, local),
+        }
+        if is_looked_up(rvalue) {
+            self.change_memory(here);
+        }
+    }
+
+    /// A callee may write its result at any time, so MIR mustn't reach the place for it.
+    fn call(&mut self, here: usize, local: Local, arguments: List<'_, Operand>, rest: Body<'_>)
+        requires {
+            IsAt self.old here (local + 1) × IsAt self.old here (greatest named_by arguments)
+        }
+        ensures { SameSizes self.old self.new }
+    {
+        self.overwrite(here, local);
+        self.read_all(here, arguments, Need::Argument);
+        self.change_memory(here);
+        self.borrow_result(here, local, self.is_returned(local, rest));
+    }
+
+    fn is_stored(&self, local: Local, mut rest: Body<'_>) -> bool
+        requires { local < length self.now.locals }
+    {
+        match rest.next() {
+            Some(Statement::Store(_, Operand::Copy(stored))) => {
+                stored == local && self.usage(local).is_open
+            }
+            _ => false,
+        }
+    }
+
+    fn is_returned(&self, local: Local, mut rest: Body<'_>) -> bool
+        requires { local < length self.now.locals }
+    {
+        match rest.next() {
+            Some(Statement::Return(Operand::Copy(returned))) => {
+                returned == local && self.usage(local).is_open
+            }
+            _ => false,
+        }
+    }
+
+    /// This comes before the statement's reads, since it may write the buffer as it goes.
+    fn overwrite(&mut self, here: usize, local: Local)
+        requires { IsAt self.old here (local + 1) }
+        ensures { SameSizes self.old self.new }
+    {
+        if self.usage(local).is_lent {
+            self.buffers = self.after(here);
+        }
+    }
+
+    fn fill_buffer(&mut self, here: usize, local: Local)
+        requires { IsAt self.old here (local + 1) }
+        ensures { SameSizes self.old self.new }
+    {
+        self.define(here, Loan::of_buffer(local), false, self.memory);
+    }
+
+    fn borrow_memory(&mut self, here: usize, local: Local)
+        requires { IsAt self.old here (local + 1) }
+        ensures { SameSizes self.old self.new }
+    {
+        let loan = Loan {
+            local,
+            source: Source::Memory,
+            is_whole: false,
+        };
+        self.define(here, loan, true, self.memory);
+    }
+
+    fn borrow_result(&mut self, here: usize, local: Local, borrows: bool)
+        requires { IsAt self.old here (local + 1) }
+        ensures { SameSizes self.old self.new }
+    {
+        let loan = Loan {
+            local,
+            source: Source::Caller,
+            is_whole: true,
+        };
+        self.define(here, loan, borrows, self.memory);
+        self.hints[here].is_result = true;
+    }
+
+    fn borrow_local(&mut self, here: usize, local: Local, source: Operand, is_whole: bool)
+        requires { IsAt self.old here (local + 1) × IsAt self.old here (named_by source) }
+        ensures { SameSizes self.old self.new }
+    {
+        self.read(here, source, Need::Bytes);
+        let Some(lender) = self.open_local(source) else {
+            return self.fill_buffer(here, local);
+        };
+
+        let usage = self.usage(lender);
+        self.set_usage(
+            lender,
+            Usage {
+                is_lent: usage.is_lent || self.usage(local).is_open,
+                ..usage
+            },
+        );
+        let (loan, memory) = match usage.last {
+            Some(it) if !usage.is_fixed && self.hints[it.index].borrows => (it.loan, it.memory),
+            _ => (Loan::of_buffer(lender), self.memory),
+        };
+        self.define(here, loan.passed_to(local, is_whole), true, memory);
+    }
+
+    fn define(&mut self, here: usize, loan: Loan, borrows: bool, memory: usize)
+        requires { IsAt self.old here (loan.local + 1) }
+        ensures { SameSizes self.old self.new }
+    {
+        let usage = self.usage(loan.local);
+        if !usage.is_open {
+            return;
+        }
+
+        let depth = self.bodies.len() - 1;
+        let definition = Definition {
+            index: here,
+            body: self.bodies[depth],
+            depth,
+            loan,
+            memory,
+            buffers: self.buffers,
+        };
+        self.hints[here].borrows = borrows;
+        self.set_usage(
+            loan.local,
+            Usage {
+                last: Some(definition),
+                ..usage
+            },
+        );
+    }
+
+    fn open_local(&self, operand: Operand) -> Option<Local>
+        requires { named_by operand ≤ length self.now.locals }
+        ensures { IfSome result λ local. local < length self.now.locals }
+    {
+        match operand {
+            Operand::Copy(local) if self.usage(local).is_open => Some(local),
+            _ => None,
+        }
+    }
+
+    /// Returns whether at most one is open.
+    fn read_all(&mut self, here: usize, mut operands: List<'_, Operand>, need: Need) -> bool
+        requires { IsAt self.old here (greatest named_by operands) }
+        ensures { SameSizes self.old self.new }
+    {
+        let (mut has_one, mut has_more) = (false, false);
+        while let Some(operand) = operands.next() {
+            self.read(here, operand, need);
+            if self.open_local(operand).is_some() {
+                has_more = has_one;
+                has_one = true;
+            }
+        }
+        !has_more
+    }
+
+    fn read(&mut self, here: usize, operand: Operand, need: Need)
+        requires { IsAt self.old here (named_by operand) }
+        ensures { SameSizes self.old self.new }
+    {
+        let Some(local) = self.open_local(operand) else {
+            return;
+        };
+        let usage = self.usage(local);
+
+        match usage.last {
+            Some(definition) if self.is_only_way(definition) => {
+                let holds = self.is_unchanged(definition) && definition.loan.meets(need);
+                let hint = self.hints[definition.index];
+                self.hints[definition.index] = Hint {
+                    borrows: hint.borrows && holds,
+                    until: here,
+                    ..hint
+                };
+            }
+            _ => self.set_usage(
+                local,
+                Usage {
+                    is_fixed: true,
+                    ..usage
+                },
+            ),
+        }
+    }
+
+    fn is_only_way(&self, definition: Definition) -> bool {
+        definition.depth >= self.outside_loop
+            && self.bodies.get(definition.depth).copied() == Some(definition.body)
+    }
+
+    fn is_unchanged(&self, definition: Definition) -> bool {
+        definition.buffers == self.buffers
+            && (!definition.loan.source.is_same(Source::Memory) || definition.memory == self.memory)
+    }
+}

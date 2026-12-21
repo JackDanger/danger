@@ -1,0 +1,240 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs the optimizer's passes on one lowered function, from Mid to Low with its registers allocated.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.mid.specs.Graph use graph as mid };
+ghost { from Rattle.mid.specs.Grown use Sized };
+ghost { from Rattle.mid.specs.TheConstants use INSTS };
+ghost { from Rattle.o3_graph.specs.Meaning use func_of };
+ghost { from Rattle.o3_passes.specs.Allocated use Refines };
+ghost { from Rattle.o3_passes.specs.Internal use IsExpandedFrom, IsSelectedAfter, IsSelectedBy };
+ghost { from Rattle.o3_passes.specs.Ready use BackReady, Ready as Ready_ };
+ghost { from Rattle.wide_x64_low.specs.Low use graph as low };
+ghost { from RattleLemmas.Results use IfOk, IsOk };
+
+mod addresses;
+mod back;
+pub mod counts;
+mod load;
+mod middle;
+mod options;
+mod pass;
+mod switches;
+mod tables;
+
+use ids::Signatures;
+use mid::Func;
+use o3_graph::Graph;
+pub use options::Options;
+pub use pass::Pass;
+use refusal::{Outcome, Refusal};
+use simplify::skipped;
+pub use tables::{Back, Middle, Tables};
+
+/// Leaves the result in `tables.back.allocated`, and gives the constant pool that it loads from.
+/// On failure, gives the pass that ran out of room or whose checker rejected its search.
+/// A later pass may refuse what `simplify` made, or left half way and larger than it was. The function
+/// is then compiled without vectors, if those may be the cause, and at last as it was.
+pub fn run<level l>(graph: &Graph, options: Options, tables: &mut Tables) -> Result<Vec<u64>, Pass>
+where
+    l >= 1,
+    logic l
+    requires { Ready_ tables.old }
+    ensures ready { Ready_ tables.new }
+    ensures refines {
+        IfOk result λ pool.
+          Refines graph.now tables.new.signatures.old tables.new.back.allocated.old pool
+    }
+{
+    tables.middle.skipped = skipped::NONE;
+    tables.middle.refused_simplified = None;
+    let outcome = run_once(graph, options, tables);
+    let Err(pass) = outcome else {
+        return outcome;
+    };
+    let is_late = may_take_plainer_code(pass, tables.refused_by(pass));
+    if !options.simplifies || (tables.middle.skipped.count == 0 && !is_late) {
+        return outcome;
+    }
+    tables.middle.refused_simplified = Some(pass);
+    tables.middle.is_scalar = is_late && options.vectorizes;
+    if tables.middle.is_scalar {
+        return run_scalar(graph, options, tables);
+    }
+    run_plain(graph, options, tables)
+}
+
+/// Allocation has no more room for code that isn't simplified.
+fn may_take_plainer_code(pass: Pass, outcome: Outcome) -> bool {
+    match pass {
+        Pass::Lower | Pass::Simplify => false,
+        Pass::Expand | Pass::Select => true,
+        Pass::Allocate | Pass::CheckAllocation => matches!(
+            outcome,
+            Outcome::Refused {
+                why: Refusal::Internal | Refusal::SearchRefused,
+                ..
+            }
+        ),
+    }
+}
+
+fn run_scalar<level l>(
+    graph: &Graph,
+    options: Options,
+    tables: &mut Tables,
+) -> Result<Vec<u64>, Pass>
+where
+    l >= 1,
+    logic l
+    requires { Ready_ tables.old }
+    ensures ready { Ready_ tables.new }
+    ensures refines {
+        IfOk result λ pool.
+          Refines graph.now tables.new.signatures.old tables.new.back.allocated.old pool
+    }
+{
+    let scalar = Options {
+        vectorizes: false,
+        ..options
+    };
+    let outcome = run_once(graph, scalar, tables);
+    if outcome.is_ok() {
+        return outcome;
+    }
+    tables.middle.is_scalar = false;
+    run_plain(graph, options, tables)
+}
+
+fn run_plain<level l>(
+    graph: &Graph,
+    options: Options,
+    tables: &mut Tables,
+) -> Result<Vec<u64>, Pass>
+where
+    l >= 1,
+    logic l
+    requires { Ready_ tables.old }
+    ensures ready { Ready_ tables.new }
+    ensures refines {
+        IfOk result λ pool.
+          Refines graph.now tables.new.signatures.old tables.new.back.allocated.old pool
+    }
+{
+    let plain = Options {
+        simplifies: false,
+        ..options
+    };
+    run_once(graph, plain, tables)
+}
+
+fn run_once<level l>(graph: &Graph, options: Options, tables: &mut Tables) -> Result<Vec<u64>, Pass>
+where
+    l >= 1,
+    logic l
+    requires { Ready_ tables.old }
+    ensures ready { Ready_ tables.new }
+    ensures refines {
+        IfOk result λ pool.
+          Refines graph.now tables.new.signatures.old tables.new.back.allocated.old pool
+    }
+{
+    let pool = expand(graph, options, tables)?;
+    select(
+        tables.middle.spare,
+        tables.function,
+        tables.signatures,
+        options,
+        &mut tables.back,
+    )?;
+    back::allocate(
+        tables.signatures,
+        options,
+        &mut tables.back,
+        tables.equations,
+    )?;
+    Ok(pool)
+}
+
+fn expand<level l>(graph: &Graph, options: Options, tables: &mut Tables) -> Result<Vec<u64>, Pass>
+where
+    l >= 1,
+    logic l
+    requires { Ready_ tables.old }
+    ensures ready { Ready_ tables.new }
+    ensures sized { IfOk result λ _. Sized tables.new.function.old }
+    ensures expanded {
+        IfOk result λ pool.
+          IsExpandedFrom (mid (func_of graph.now)) pool (mid tables.new.middle.spare.old)
+    }
+{
+    if !load::load(graph, tables.function, tables.signatures) {
+        tables.middle.last = load::refusal(graph);
+        return Err(Pass::Lower);
+    }
+    middle::optimize(
+        tables.function,
+        options,
+        &mut tables.middle,
+        tables.equations,
+    )
+}
+
+fn select(
+    expanded: &mut Func,
+    spare: &mut Func,
+    signatures: &Signatures,
+    options: Options,
+    back: &mut Back,
+) -> Result<(), Pass>
+    requires ready { BackReady back.old }
+    requires sized { Sized expanded.old × Sized spare.old }
+    ensures ready { BackReady back.new }
+    ensures sized { Sized expanded.new }
+    ensures selected {
+        IsOk result → IsSelectedAfter signatures.now (mid expanded.old) (low back.new.selected.old)
+    }
+{
+    if addresses::recompute(expanded, spare) {
+        return select_by_counts(spare, expanded, signatures, options, back);
+    }
+    select_by_counts(expanded, spare, signatures, options, back)
+}
+
+/// Counts are of the selected function, so one that they change is selected again.
+fn select_by_counts(
+    function: &Func,
+    spare: &mut Func,
+    signatures: &Signatures,
+    options: Options,
+    back: &mut Back,
+) -> Result<(), Pass>
+    requires ready { BackReady back.old }
+    requires counted { function.now.ninsts ≤ INSTS }
+    requires sized { Sized spare.old }
+    ensures ready { BackReady back.new }
+    ensures sized { Sized spare.new }
+    ensures selected {
+        IsOk result → IsSelectedBy signatures.now (mid function.now) (low back.new.selected.old)
+    }
+{
+    back::select(function, signatures, options, back)?;
+    let counts = counts::of_selected(back);
+    let hot = counts::hot_cases(back, &counts);
+    if hot.is_empty() {
+        return Ok(());
+    }
+    let Outcome::Ok = expand::test_first(function, spare, &x64_select::lane_set(), &hot) else {
+        return Ok(());
+    };
+    let Ok(()) = back::select(spare, signatures, options, back) else {
+        return back::select(function, signatures, options, back);
+    };
+    counts::carry(back, counts);
+    Ok(())
+}

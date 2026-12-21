@@ -1,0 +1,223 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The intrinsics.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use
+    Action, Context, as_number, as_usize, concrete, gives, has_type, performs, type_layout,
+    usize_value
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, atomic, atomic_load, atomic_store, call, compare_exchange, fence,
+    advise_file, map_file, on_memory, on_world, remap_pages, spawn, swap, system_call, update, wait, wake
+from RattleIntegers.Integer use difference, modulo, pos, ℤ, ◌+ℤ◌
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+from RattleLanguage.MemoryOp use expose, find_exposed, map_pages, unmap_pages
+from RattleLanguage.Operators use binary_value, funnel_value, wide_values, wrap
+from RattleLanguage.Options use bind, only_if, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Ordering, Ty, addr, atomic_load, atomic_store, black_box, can_fetch,
+    advise_file, compare_exchange, distance, expose_provenance, fence, fetch, funnel_shl,
+    funnel_shr, map_file,
+    map_pages, offset, prefetch, remap_pages, select, spawn, spin_loop, swap, system_call, transmute, u32, u64,
+    unit, unmap_pages, wait, wake, wide, with_addr, with_exposed_provenance
+from RattleLanguage.Target use address_space, signed_word, unsigned_word
+from RattleLanguage.Types use Concrete, array_of, instance_of, scalar
+from RattleLanguage.Value use
+    Callee, Pointer, Provenance, Value, aggregate, bool, byte, eqb_IntTy, has_nan, int,
+    no_provenance, ptr, to_block, to_c_function, to_function, to_values, uninit, unit, unsigned_of
+from RattleTrees.Node use choose, ω
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub null : Pointer
+null = record { address = 0; provenance = no_provenance }
+
+-- A function pointer works only at the address that it was made with.
+abbrev pub as_callee : Value → Option Callee
+as_callee (ptr record { address = address; provenance = to_function origin callee }) =
+    only_if (eqb address origin) callee
+as_callee _ = none
+
+-- This is the only kind of pointer that foreign code can call.
+abbrev pub as_c_callee : Value → Option Callee
+as_c_callee (ptr record { address = address; provenance = to_c_function origin id }) =
+    only_if (eqb address origin) (record { id = id; generic_args = [] })
+as_c_callee _ = none
+
+abbrev pub in_one_block : Provenance → Provenance → Bool
+in_one_block (to_block a) (to_block b) = eqb a b
+in_one_block _ _ = false
+
+mod _ (context : Context) where
+  -- Atomics work on integers, Booleans and pointers, up to the target's size.
+  abbrev pub atomic_layout : Ty → Option Layout
+  atomic_layout ty = bind (concrete context ty) (elim [
+    | scalar unit ↦ none
+    | scalar (Ty.float _) ↦ none
+    | scalar (Ty.maybe_nan _) ↦ none
+    | scalar known_type ↦
+        bind (scalar_layout context.declarations.target known_type)
+          λ layout. only_if (leb layout.size context.declarations.target.max_atomic_size) layout
+    | _ ↦ none
+  ])
+
+  abbrev pub atomically :
+      Ordering → Layout → Pointer → (o : AtomicOp) → (AtomicAnswer o → Option Value) → Option Action
+  atomically order layout pointer o = performs (on_world (atomic order o pointer layout.size))
+
+  -- On a pointer, the operator changes the address by a `usize` and keeps the provenance.
+  abbrev pub fetched : BinaryOp → (old operand : Value) → Option Value
+  fetched op (ptr pointer) value = do
+    address ← bind (binary_value op (usize_value context pointer.address) value) (as_usize context)
+    some (ptr (record pointer { address = address }))
+  fetched op old value = binary_value op old value
+
+  abbrev pub moved_by : Pointer → (bytes : ℤ) → Pointer
+  moved_by pointer bytes = record pointer {
+    address = modulo (pos pointer.address +ℤ bytes) (address_space context.declarations.target);
+  }
+
+  abbrev pub as_word : Value → Option ℤ
+  as_word (int ty n) =
+      only_if (eqb_IntTy (unsigned_of ty) (unsigned_word context.declarations.target)) n
+  as_word _ = none
+
+  abbrev pub as_struct : Concrete → Option Concrete
+  as_struct (instance_of id arguments) =
+      bind (context.declarations.types id)
+        λ definition. only_if (eqb (length definition.variants) 1) (instance_of id arguments)
+  as_struct _ = none
+
+  abbrev pub waiting : Pointer → (expected : Value) (has_timeout : Bool) → Option Action
+  waiting pointer value has_timeout = do
+    expected ← as_number u32 value
+    performs (on_world (wait pointer expected has_timeout)) λ _. some unit
+
+  abbrev pub updating : BinaryOp → Ordering → Ty → Pointer → Value → Option Action
+  updating op order ty pointer value = do
+    layout ← atomic_layout ty
+    let change =
+        λ (old : Bytes). bind (bind (layout.decode old) λ it. fetched op it value) (layout.encode 0)
+    -- Trying it on zero checks the operand's type, and rules out a `non_null`. After that it fails
+    -- only on invalid bytes, which fault when they are decoded as the result.
+    _ ← cond (can_fetch op) (change λ _. byte 0 no_provenance) none
+    atomically order layout pointer
+        (update λ old. elim (change old) [ some new ↦ new | none ↦ λ _. uninit ]) layout.decode
+
+  abbrev pub intrinsic_action : Intrinsic → List Value → Option Action
+  intrinsic_action (wide op pair) operands = do
+    ty ← bind (concrete context pair) as_struct
+    fields ← wide_values op operands
+    gives (aggregate ty 0 (to_values fields))
+  intrinsic_action funnel_shl operands = funnel_value true operands >>= gives
+  intrinsic_action funnel_shr operands = funnel_value false operands >>= gives
+  intrinsic_action (select ty) [ bool condition, a, b ] =
+      cond (has_type context a ty && has_type context b ty) (gives (cond condition a b)) none
+  -- An array of this type, with the value in every element.
+  intrinsic_action (Intrinsic.repeat ty) [ value ] = bind (concrete context ty) (elim [
+    | array_of element count ↦ bind (layout_of context.declarations element) λ layout.
+        bind (layout.encode 0 value) λ _. gives (
+          aggregate (array_of element count) 0
+            (to_values (RattleLanguage.Options.repeat count value)))
+    | _ ↦ none
+  ])
+  -- As if the value were stored, and then loaded at another type of its size.
+  intrinsic_action (transmute from to) [ value ] = do
+    old ← type_layout context from
+    new ← type_layout context to
+    let result =
+        λ (nans : ℕ). cond (eqb old.size new.size) (bind (old.encode nans value) new.decode) none
+    cond (has_nan value) (some (choose ω result)) (result 0 >>= gives)
+  -- These three are hints to a backend.
+  intrinsic_action (black_box ty) [ value ] = cond (has_type context value ty) (gives value) none
+  intrinsic_action prefetch [ ptr _ ] = gives unit
+  intrinsic_action spin_loop [] = gives unit
+  -- These two count bytes, as an `isize`, and neither shows where a block is.
+  intrinsic_action offset [ ptr pointer, int ty bytes ] =
+      cond (eqb_IntTy ty (signed_word context.declarations.target))
+        (gives (ptr (moved_by pointer bytes))) none
+  intrinsic_action distance [ ptr to, ptr from ] =
+      let ty = signed_word context.declarations.target in
+      cond (in_one_block to.provenance from.provenance || eqb to.address from.address)
+        (gives (int ty (wrap ty (difference to.address from.address)))) none
+  intrinsic_action addr [ ptr pointer ] = gives (usize_value context pointer.address)
+  -- A pointer may hold any address. Only an access has to be inside its block.
+  intrinsic_action with_addr [ ptr pointer, value ] = do
+    address ← as_usize context value
+    gives (ptr (record pointer { address = address }))
+  intrinsic_action expose_provenance [ ptr pointer ] =
+      performs (on_memory (expose pointer)) λ _. some (usize_value context pointer.address)
+  intrinsic_action with_exposed_provenance [ value ] = do
+    address ← as_usize context value
+    performs (on_memory (find_exposed address)) λ pointer. some (ptr pointer)
+  intrinsic_action map_pages [ value ] = do
+    size ← as_usize context value
+    performs (on_memory (map_pages size))
+        (elim [ some pointer ↦ some (ptr pointer) | none ↦ some (ptr null) ])
+  intrinsic_action unmap_pages [ ptr pointer, value ] = do
+    size ← as_usize context value
+    performs (on_memory (unmap_pages pointer size)) λ _. some unit
+  intrinsic_action remap_pages [ ptr pointer, old, new ] = do
+    size ← as_usize context old
+    new_size ← as_usize context new
+    performs (on_world (remap_pages pointer size new_size))
+        (elim [ some moved ↦ some (ptr moved) | none ↦ some (ptr null) ])
+  intrinsic_action map_file [ descriptor, at, value ] = do
+    file ← as_usize context descriptor
+    start ← as_usize context at
+    size ← as_usize context value
+    performs (on_world (map_file file start size))
+        (elim [ some pointer ↦ some (ptr pointer) | none ↦ some (ptr null) ])
+  intrinsic_action advise_file [ ptr pointer, value, kind ] = do
+    size ← as_usize context value
+    advice ← as_usize context kind
+    performs (on_world (advise_file pointer size advice)) λ _. some unit
+  intrinsic_action (atomic_load order ty) [ ptr pointer ] = do
+    layout ← atomic_layout ty
+    atomically order layout pointer atomic_load layout.decode
+  intrinsic_action (atomic_store order ty) [ ptr pointer, value ] = do
+    layout ← atomic_layout ty
+    new ← layout.encode 0 value
+    atomically order layout pointer (atomic_store new) λ _. some unit
+  -- These three give the old value.
+  intrinsic_action (swap order ty) [ ptr pointer, value ] = do
+    layout ← atomic_layout ty
+    new ← layout.encode 0 value
+    atomically order layout pointer (swap new) layout.decode
+  intrinsic_action (compare_exchange order ty) [ ptr pointer, old_value, new_value ] = do
+    layout ← atomic_layout ty
+    expected ←
+        bind (layout.encode 0 old_value)
+          (read_number context.declarations.target.endianness layout.size)
+    new ← layout.encode 0 new_value
+    atomically order layout pointer (compare_exchange expected new) layout.decode
+  intrinsic_action (fetch op order ty) [ ptr pointer, value ] = updating op order ty pointer value
+  intrinsic_action fence [] = performs (on_world fence) λ _. some unit
+  -- A thread's function takes one pointer and returns `()`. Joining is left to a library.
+  intrinsic_action spawn [ entry, ptr argument, stack_size ] = do
+    callee ← as_callee entry
+    size ← as_number u64 stack_size
+    performs (spawn (call callee [ ptr argument ] (scalar unit)) size)
+        λ started. some (bool started)
+  intrinsic_action wait [ ptr pointer, expected ] = waiting pointer expected false
+  -- The machine has no clock, so it ignores the timeout's length. Zero is a hint to let other
+  -- threads run.
+  intrinsic_action wait [ ptr pointer, expected, nanoseconds ] =
+      bind (as_number u64 nanoseconds) λ _. waiting pointer expected true
+  intrinsic_action wake [ ptr pointer ] =
+      performs (on_world (wake pointer.address none)) λ _. some unit
+  -- The count is unsigned, so a backend may have to clamp it.
+  intrinsic_action wake [ ptr pointer, value ] = do
+    count ← as_number u32 value
+    performs (on_world (wake pointer.address (some count))) λ _. some unit
+  -- The result is an `isize`. `Platform.antt` has the rest.
+  intrinsic_action (system_call name) operands =
+      let ty = signed_word context.declarations.target in
+      performs (system_call name operands) λ result. some (int ty result)
+  intrinsic_action _ _ = none

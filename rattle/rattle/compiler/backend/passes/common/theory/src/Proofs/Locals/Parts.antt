@@ -1,0 +1,481 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the code that gathers or fills a part does to the locals.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, gives, has_type
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Expressions use Locals, evaluate, read, update
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use has_overlaid_fields
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Rvalue, Ty, assign, construct, copy, extract, int, operand, skip,
+    switch, u32, variant_of, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Value, Values, aggregate, from_values, int, next_value, no_values, to_values
+from RattleMirOptimizer.Operands use EachBy, arm_for, both_empty, both_next
+from RattleMirOptimizer.Proofs.Locals.Aggregates use IsOf, each_backward, opened
+from RattleMirOptimizer.Proofs.Locals.Numbers use int_has_type, is_of, tag_fits
+from RattleMirOptimizer.Proofs.Locals.Simplify use update_other
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits, Gives, Reads
+from RattleMirOptimizer.Split use
+    ByVariant, Gathers, HasType, IsPart, Part, Scatters, Slot, Splitting, assign_each, field_slot,
+    for_enum, for_struct, local_in, scatters, set_tag, tag_slot, variant_in
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- A body of assignments and switches that makes no operation.
+pub data Runs (s : Splitting) : Body → (before after : Locals) → Type 0 where
+  runs_skip : {l : Locals} → Runs s skip l l
+  runs_assign : {l : Locals} {x : Local} {e : Rvalue} {value : Value}
+      → Gives s.context l e value
+      → Fits s.context s.new_types x value
+      → Runs s (assign x e ⨾ skip) l (update l x value)
+  runs_both : {l middle last : Locals} {a b : Body}
+      → Runs s a l middle
+      → Runs s b middle last
+      → Runs s (append a b) l last
+  runs_switch : {l last : Locals} (tag variant : ℕ) (arms : Arms)
+      → l tag ≡ some (int u32 (pos variant))
+      → variant < 2 ^ 32
+      → Runs s (arm_for arms variant) l last
+      → Runs s (switch (copy tag) arms ⨾ skip) l last
+
+abbrev pub value_in : Slot → Value → Option Value
+value_in tag_slot (aggregate _ variant _) = some (int u32 (pos variant))
+value_in (field_slot variant index) (aggregate _ own fields) =
+    cond (eqb own variant) (get_elem? (from_values fields) index) none
+value_in _ _ = none
+
+-- A value that a part can hold.
+pub record Suits (s : Splitting) (part : Part) (ty : Concrete) (variant : ℕ) (values : Values)
+    : Type 0 where
+  pub fields : List Local
+  pub is_flat : has_overlaid_fields s.context.declarations ty ≡ false
+  pub of_type : concrete s.context part.ty ≡ some ty
+  pub has_fields : get_elem? part.fields variant ≡ some fields
+  pub fit : EachBy (Fits s.context s.new_types) fields (from_values values)
+  pub tag_fits : (tag : Local)
+      → part.tag ≡ some tag
+      → Fits s.context s.new_types tag (int u32 (pos variant)) × (variant < 2 ^ 32)
+  pub is_first : part.tag ≡ none → variant ≡ 0
+
+all_fit : (s : Splitting) {fields : List Local} {types : List Concrete}
+    → EachBy (HasType s) fields types
+    → (values : List Value) → EachBy (IsOf s.context.declarations) types values
+    → EachBy (Fits s.context s.new_types) fields values
+all_fit _ both_empty _ both_empty = both_empty
+all_fit s (both_next has rest) _ (both_next {b = value} typed others) =
+    both_next
+      (record {
+        ty = has.written;
+        found = has.is_written;
+        typed = ap (is_of s.context.declarations value) has.means ∙ typed.is_typed;
+      })
+      (all_fit s rest _ others)
+
+pub typed_as : {context : Context} {types : List Ty} {x : Local} {value : Value} (ty : Ty)
+    → Fits context types x value
+    → get_elem? types x ≡ some ty
+    → has_type context value ty ≡ true
+typed_as {context} {value} ty fit found =
+    subst (λ it. has_type context value it ≡ true)
+      (some-injective fit.ty ty (sym fit.found ∙ found)) fit.typed
+
+-- A proof about a split local's value may assume that the part can hold it.
+pub by_suiting {ℓ} : {s : Splitting} {x : Local} {part : Part} {value : Value}
+    → IsPart s x part
+    → Fits s.context s.old_types x value
+    → (P : Value → Type ℓ)
+    → ((ty : Concrete) (variant : ℕ) (values : Values)
+        → Suits s part ty variant values
+        → P (aggregate ty variant values))
+    → P value
+by_suiting {s} {part} {value} it fit P each =
+    let (variants, has_variants, own) =
+      opened s.context.declarations it.own it.has_parts value (inl it.is_flat) (record {
+        is_typed =
+            sym (ap (is_of s.context.declarations value) it.of_type)
+            ∙ typed_as part.ty fit it.of_local;
+      }) in
+    let (fields, has_fields, are_typed) =
+      each_backward (it.has_fields variants has_variants) own.variant own.types own.has_types in
+    let is_among_them = index_in_bounds part.fields own.variant fields has_fields in
+    let bounded = λ (tag : Option Local) (same : part.tag ≡ tag).
+      subst (λ (other : Option Local). length part.fields ≤ cond (is_some other) (2 ^ 32) 1) same
+        it.tag_fits in
+    subst P own.is_value (
+      each _ own.variant own.fields (record {
+        fields = fields;
+        is_flat = it.is_flat;
+        of_type = it.of_type;
+        has_fields = has_fields;
+        fit = all_fit s are_typed _ own.are_typed;
+        tag_fits = λ tag same.
+            let is_small : own.variant < 2 ^ 32 =
+              omega only (is_among_them, bounded (some tag) same) in
+            (record {
+              ty = int u32;
+              found = it.has_tag tag same;
+              typed =
+                  int_has_type s.context (int u32) u32 refl u32 (pos own.variant)
+                  ∙ RattleMirOptimizer.Proofs.Locals.Numbers.tag_fits own.variant is_small;
+            },
+              is_small);
+        is_first = λ same. omega only (is_among_them, bounded none same);
+      }))
+
+pub to_values-from_values : (values : Values) → to_values (from_values values) ≡ values
+to_values-from_values no_values = refl
+to_values-from_values (next_value first rest) = ap (next_value first) (to_values-from_values rest)
+
+pub own_field : (ty : Concrete) (variant index : ℕ) (values : Values)
+    → value_in (field_slot variant index) (aggregate ty variant values)
+      ≡ get_elem? (from_values values) index
+own_field _ variant index values =
+    ap (λ it. cond it (get_elem? (from_values values) index) none)
+      ((eqb-eq-true_iff variant variant).1 refl)
+
+pub operand_gives : {context : Context} {l : Locals} {a : Operand} {value : Value}
+    → Reads context l a value
+    → Gives context l (operand a) value
+operand_gives reads = record { is_given = ap (λ (it : Option Value). bind it gives) reads.is_read }
+
+mod _ (part : Part) where
+  pub record HasSlot (value : Value) (l : Locals) (slot : Slot) : Type 0 where
+    pub has : (y : Local)
+        → local_in part slot ≡ some y
+        → (it : Value) → value_in slot value ≡ some it
+        → l y ≡ some it
+
+  -- Only the part's locals differ.
+  pub record ChangesOnly (l l' : Locals) : Type 0 where
+    pub others : (y : Local) → ((slot : Slot) → local_in part slot ≢ some y) → l' y ≡ l y
+
+  -- The body changes only the part's locals, keeps the slots that are right, and makes these right too.
+  pub record Fills (s : Splitting) (value : Value) (Done : Slot → Type 0) (body : Body) (l : Locals)
+      : Type 0 where
+    pub after : Locals
+    pub runs : Runs s body l after
+    pub changes : ChangesOnly l after
+    pub right : (slot : Slot) → Done slot ⊎ HasSlot value l slot → HasSlot value after slot
+
+abbrev pub Every : Slot → Type 0
+Every _ = Unit
+
+pub unchanged : {part : Part} {l : Locals} → ChangesOnly part l l
+unchanged = record { others = λ _ _. refl }
+
+changes_twice : {part : Part} {a b c : Locals}
+    → ChangesOnly part a b
+    → ChangesOnly part b c
+    → ChangesOnly part a c
+changes_twice first second = record {
+  others = λ y other. second.others y other ∙ first.others y other;
+}
+
+mod _ {part : Part} {s : Splitting} {value : Value} where
+  pub fills_nothing : {l : Locals} {Done : Slot → Type 0}
+      → ((slot : Slot) → Done slot → HasSlot part value l slot)
+      → Fills part s value Done skip l
+  fills_nothing {l} each = record {
+    after = l;
+    runs = runs_skip;
+    changes = unchanged;
+    right = λ slot. elim [ inl h ↦ each slot h | inr h ↦ h ];
+  }
+
+  pub fills_both : {l : Locals} {A B Done : Slot → Type 0} {a b : Body}
+      → Fills part s value A a l
+      → ((next : Locals) → ChangesOnly part l next → Fills part s value B b next)
+      → ((slot : Slot) → Done slot → B slot ⊎ (A slot ⊎ HasSlot part value l slot))
+      → Fills part s value Done (append a b) l
+  fills_both first later cover =
+      let second = later first.after first.changes in
+      record {
+        after = second.after;
+        runs = runs_both first.runs second.runs;
+        changes = changes_twice first.changes second.changes;
+        right = λ slot. elim [
+          | inl done ↦ elim (cover slot done) [
+            | inl h ↦ second.right slot (inl h)
+            | inr h ↦ second.right slot (inr (first.right slot h))
+          ]
+          | inr h ↦ second.right slot (inr (first.right slot (inr h)))
+        ];
+      }
+
+mod _ {s : Splitting} {part : Part} {ty : Concrete} {variant : ℕ} {values : Values}
+    (suits : Suits s part ty variant values) where
+  pub field_local :
+      (index : ℕ) → local_in part (field_slot variant index) ≡ get_elem? suits.fields index
+  field_local index =
+      ap (λ (it : Option (List Local)). bind it λ locals. get_elem? locals index) suits.has_fields
+
+  pub runs_variant : {each : ℕ → List Local → Body} {body : Body} (l last : Locals)
+      → ByVariant part each body
+      → HasSlot part (aggregate ty variant values) l tag_slot
+      → Runs s (each variant suits.fields) l last
+      → Runs s body l last
+  runs_variant {each} l last (for_struct fields no_tag found) _ runs =
+      subst₂ (λ a b. Runs s (each a b) l last) (suits.is_first no_tag)
+        (some-injective suits.fields fields
+          (sym suits.has_fields ∙ ap (get_elem? part.fields) (suits.is_first no_tag) ∙ found))
+        runs
+  runs_variant l last (for_enum tag arms has_tag found) right runs =
+      runs_switch tag variant arms (right.has tag has_tag _ refl) (suits.tag_fits tag has_tag).1
+        (subst (λ it. Runs s it l last) (sym (found variant suits.fields suits.has_fields)) runs)
+
+  pub reads_variant : {l : Locals}
+      → HasSlot part (aggregate ty variant values) l tag_slot
+      → Reads s.context l (variant_in part) (int u32 (pos variant))
+  reads_variant {l} right = by_cases part.tag refl
+    where
+      by_cases : (found : Option Local)
+          → part.tag ≡ found
+          → Reads s.context l (variant_in (record part { tag = found })) (int u32 (pos variant))
+      by_cases (some tag) has_tag = record { is_read = right.has tag has_tag _ refl }
+      by_cases none no_tag = record {
+        is_read = ap (λ it. some (Value.int u32 (pos it))) (sym (suits.is_first no_tag));
+      }
+
+  pub gathers : {l : Locals} {target : Local} {body : Body}
+      → Fits s.context s.new_types target (aggregate ty variant values)
+      → Gathers part target body
+      → ((slot : Slot) → HasSlot part (aggregate ty variant values) l slot)
+      → Runs s body l (update l target (aggregate ty variant values))
+  gathers {l} fit code right =
+      let are_read = read_all suits.fit λ index y it has_y has_it.
+        (right (field_slot variant index)).has y (field_local index ∙ has_y) it
+          (own_field ty variant index values ∙ has_it) in
+      let not_union : has_overlaid_fields s.context.declarations ty ≡ false = suits.is_flat in
+      runs_variant l _ code (right tag_slot) (
+        runs_assign {e = construct part.ty variant (map copy suits.fields)}
+          (record {
+            is_given =
+                ap₂
+                  (λ (own : Option Concrete) (found : Option (List Value)).
+                    bind own λ t. bind found λ it.
+                      cond (has_overlaid_fields s.context.declarations t)
+                        (bind (RattleDenotation.Expressions.union_value s.context.declarations t variant (to_values it)) gives)
+                        (gives (aggregate t variant (to_values it))))
+                  suits.of_type are_read
+                ∙ ap (λ b. cond b
+                    (bind (RattleDenotation.Expressions.union_value s.context.declarations ty variant (to_values (from_values values))) gives)
+                    (gives (aggregate ty variant (to_values (from_values values)))))
+                  not_union
+                ∙ ap (λ it. gives (aggregate ty variant it)) (to_values-from_values values);
+          })
+          fit)
+    where
+      read_all : {fields : List Local} {list : List Value}
+          → EachBy (Fits s.context s.new_types) fields list
+          → ((index : ℕ) (y : Local) (it : Value)
+              → get_elem? fields index ≡ some y
+              → get_elem? list index ≡ some it
+              → l y ≡ some it)
+          → traverse (read s.context l) (map copy fields) ≡ some list
+      read_all both_empty _ = refl
+      read_all (both_next _ rest) each =
+          ap₂
+            (λ (a : Option Value) (b : Option (List Value)).
+              bind a λ first. bind b λ others. some (first ∷ others))
+            (each 0 _ _ refl refl) (read_all rest λ index. each (suc index))
+
+  mod _
+      (are_apart : (y : Local) (slot slot' : Slot)
+        → local_in part slot ≡ some y
+        → local_in part slot' ≡ some y
+        → slot ≡ slot') where
+    fills_one : {l : Locals} {e : Rvalue} {y : Local} {it : Value} (slot : Slot)
+        → Gives s.context l e it
+        → Fits s.context s.new_types y it
+        → local_in part slot ≡ some y
+        → value_in slot (aggregate ty variant values) ≡ some it
+        → Fills part s (aggregate ty variant values) (λ other. other ≡ slot) (assign y e ⨾ skip) l
+    fills_one {l} {y} {it} slot given fit has_y has_it = record {
+      after = update l y it;
+      runs = runs_assign given fit;
+      changes = record {
+        others = λ z other.
+            update_other l y z it
+              ((eqb-eq-false_iff z y).1 λ same. other slot (has_y ∙ ap some (sym same)));
+      };
+      right = λ other reason. record {
+        has = λ z has_z own has_own. by_cases other reason z has_z own has_own (eqb z y) refl;
+      };
+    }
+      where
+        by_cases : (other : Slot)
+            → (other ≡ slot) ⊎ HasSlot part (aggregate ty variant values) l other
+            → (z : Local) → local_in part other ≡ some z
+            → (own : Value) → value_in other (aggregate ty variant values) ≡ some own
+            → (is_y : Bool) → eqb z y ≡ is_y
+            → cond is_y (some it) (l z) ≡ some own
+        by_cases other _ z has_z _ has_own true same =
+            sym has_it
+            ∙ ap (λ a. value_in a (aggregate ty variant values))
+                (are_apart y slot other has_y (has_z ∙ ap some ((eqb-eq-true_iff z y).0 same)))
+            ∙ has_own
+        by_cases _ (inl same) z has_z _ _ false differ = absurd (
+            (eqb-eq-false_iff z y).0 differ
+              (some-injective z y (sym has_z ∙ ap (local_in part) same ∙ has_y)))
+        by_cases _ (inr right) z has_z own has_own false _ = right.has z has_z own has_own
+
+    pub fills_tag : {l : Locals} {e : Rvalue}
+        → Gives s.context l e (int u32 (pos variant))
+        → Fills part s (aggregate ty variant values) (λ other. other ≡ tag_slot) (set_tag part e) l
+    fills_tag {l} {e} given = by_cases part.tag refl
+      where
+        by_cases : (found : Option Local)
+            → part.tag ≡ found
+            → Fills part s
+                (aggregate ty variant values)
+                (λ other. other ≡ tag_slot)
+                (set_tag (record part { tag = found }) e)
+                l
+        by_cases (some tag) has_tag =
+            fills_one tag_slot given (suits.tag_fits tag has_tag).0 has_tag refl
+        by_cases none no_tag = fills_nothing λ _ same. record {
+          has = λ y has_y.
+              absurd (none-ne-some y (sym no_tag ∙ ap (local_in part) (sym same) ∙ has_y));
+        }
+
+    fills_list : {fields : List Local} {list : List Value}
+        → EachBy (Fits s.context s.new_types) fields list
+        → (slot : ℕ → Slot) (e : ℕ → Rvalue) (l : Locals)
+        → ((index : ℕ)
+            → (local_in part (slot index) ≡ get_elem? fields index)
+              × (value_in (slot index) (aggregate ty variant values) ≡ get_elem? list index))
+        → ((index : ℕ) (it : Value) (next : Locals)
+            → get_elem? list index ≡ some it
+            → ChangesOnly part l next
+            → Gives s.context next (e index) it)
+        → Fills part s
+            (aggregate ty variant values)
+            (λ other. (index : ℕ) × (other ≡ slot index))
+            (assign_each fields e)
+            l
+    fills_list both_empty _ _ _ slots _ = fills_nothing λ _ (index, same). record {
+      has = λ y has_y.
+          absurd (none-ne-some y (sym (slots index).0 ∙ ap (local_in part) (sym same) ∙ has_y));
+    }
+    fills_list (both_next {b = first} fit rest) slot e l slots given =
+        fills_both (fills_one (slot 0) (given 0 first l refl unchanged) fit (slots 0).0 (slots 0).1)
+          (λ next changes.
+            fills_list rest (λ index. slot (suc index)) (λ index. e (suc index)) next
+              (λ index. slots (suc index))
+              λ index it last found more.
+                given (suc index) it last found (changes_twice changes more))
+          λ other (index, same).
+            (elim index
+                as (λ i.
+                  other ≡ slot i
+                  → ((j : ℕ) × (other ≡ slot (suc j)))
+                    ⊎ ((other ≡ slot 0) ⊎ HasSlot part (aggregate ty variant values) l other)) [
+                      | zero ↦ λ h. inr (inl h)
+                      | suc j ↦ λ h. inl (j, h)
+                    ])
+              same
+
+    pub fills_fields : (e : ℕ → Rvalue) (l : Locals)
+        → ((index : ℕ) (it : Value) (next : Locals)
+            → get_elem? (from_values values) index ≡ some it
+            → ChangesOnly part l next
+            → Gives s.context next (e index) it)
+        → Fills part s
+            (aggregate ty variant values)
+            (λ other. (index : ℕ) × (other ≡ field_slot variant index))
+            (assign_each suits.fields e)
+            l
+    fills_fields e l =
+        fills_list suits.fit (field_slot variant) e l
+          λ index. (field_local index, own_field ty variant index values)
+
+    -- The other variants' fields need no values.
+    pub slot_cases : (l : Locals) (slot : Slot)
+        → ((index : ℕ) × (slot ≡ field_slot variant index))
+          ⊎ ((slot ≡ tag_slot) ⊎ HasSlot part (aggregate ty variant values) l slot)
+    slot_cases _ tag_slot = inr (inl refl)
+    slot_cases l (field_slot other index) =
+        (elim (eqb variant other)
+            as (λ it.
+              eqb variant other ≡ it
+              → ((i : ℕ) × (field_slot other index ≡ field_slot variant i))
+                ⊎ ((field_slot other index ≡ tag_slot)
+                    ⊎ HasSlot part (aggregate ty variant values) l (field_slot other index))) [
+                      | true ↦ λ same. inl (index,
+                          ap (λ it. field_slot it index)
+                            (sym ((eqb-eq-true_iff variant other).0 same)))
+                      | false ↦ λ differ. inr (inr (record {
+                        has = λ _ _ it found. absurd (
+                            none-ne-some it (
+                              ap (λ a. cond a (get_elem? (from_values values) index) none)
+                                (sym differ)
+                              ∙ found));
+                      }))
+                    ])
+          refl
+
+    -- Sets the tag, and then runs something that comes down to assigning the fields.
+    pub fills_all : {l : Locals} {tag : Rvalue} (e : ℕ → Rvalue) (body : Body)
+        → Gives s.context l tag (int u32 (pos variant))
+        → ((index : ℕ) (it : Value) (next : Locals)
+            → get_elem? (from_values values) index ≡ some it
+            → ChangesOnly part l next
+            → Gives s.context next (e index) it)
+        → ((next last : Locals)
+            → ChangesOnly part l next
+            → HasSlot part (aggregate ty variant values) next tag_slot
+            → Runs s (assign_each suits.fields e) next last
+            → Runs s body next last)
+        → Fills part s (aggregate ty variant values) Every (append (set_tag part tag) body) l
+    fills_all {l} e _ of_tag of_fields runs =
+        let first = fills_tag of_tag in
+        let second = fills_fields e first.after λ index it next found more.
+          of_fields index it next found (changes_twice first.changes more) in
+        record {
+          after = second.after;
+          runs = runs_both first.runs (
+              runs first.after second.after first.changes (first.right tag_slot (inl refl))
+                second.runs);
+          changes = changes_twice first.changes second.changes;
+          right = λ slot _. elim (slot_cases l slot) [
+            | inl h ↦ second.right slot (inl h)
+            | inr h ↦ second.right slot (inr (first.right slot h))
+          ];
+        }
+
+    pub scatter_fills : {source : Operand} {body : Body} (l : Locals)
+        → Scatters part source body
+        → ((next : Locals)
+            → ChangesOnly part l next
+            → Reads s.context next source (aggregate ty variant values))
+        → Fills part s (aggregate ty variant values) Every body l
+    scatter_fills {source} l (scatters {body = inner} code) reads =
+        fills_all {l = l} {tag = variant_of source} (extract source variant) inner
+          (record {
+            is_given =
+                ap (λ (it : Option Value). evaluate s.context (λ _. it) (variant_of (copy 0)))
+                  (reads l unchanged).is_read;
+          })
+          (λ index _ next found changes. record {
+            is_given =
+                ap
+                  (λ (it : Option Value).
+                    evaluate s.context (λ _. it) (extract (copy 0) variant index))
+                  (reads next changes).is_read
+                ∙ ap₂ (λ (same : Bool) (it : Option Value). cond same (bind it gives) none)
+                    ((eqb-eq-true_iff variant variant).1 refl) found;
+          })
+          λ next last _. runs_variant next last code

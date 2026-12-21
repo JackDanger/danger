@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a core holds between two operations.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.flat_ir.specs.Meaning
+from Rattle.flat_ir.specs.Meaning use State, number, pending, stack_words
+from Rattle.flat_ir.specs.Program use
+    IsShaped, Placement, Program, gives_value, is_among, is_loop, op_at, parameter_keys,
+    result_keys, symbol_at
+from Rattle.flat_ir.specs.Words use Word, digit, is_marked, unknown
+from Rattle.flat_machine.specs.Allocated use Homes, IsAllocated, Layout, is_kept
+from Rattle.flat_machine.specs.Live use Item, is_float, value, variable
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Mem, perm_of
+from Rattle.x64.specs.State use Core
+from RattleLemmas.Memory use can_read, can_write, load_bytes
+from RattleLemmas.Processor use IsWellFormed
+from RattleTables.Table use IsIn
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Setup : Type 0 where
+  pub program : Program
+  pub homes : Homes
+  pub layout : Layout
+  pub placement : Placement
+  pub is_shaped : IsShaped program
+  pub is_allocated : IsAllocated program homes layout placement
+
+-- As in `emit.rt`. Offsets are from `rsp`.
+pub data Place : Type 0 where
+  in_register in_slot constant in_frame : ℕ → Place
+
+-- What the emitter has put off.
+pub record Waiting : Type 0 where
+  pub arrivals : List (ℕ × Place)  -- to their homes
+  pub departures : List (ℕ × Place)  -- to where a call or a return wants them
+  pub call : Option ℕ  -- its reloads are due
+  pub factors : Option (ℕ × ℕ)  -- `rax` has the low half of their product, or the first alone
+
+abbrev pub settled : Waiting
+settled = record { arrivals = []; departures = []; call = none; factors = none }
+
+abbrev pub Spells : (actual : ℕ) → Word → Type 0
+Spells actual word =
+    (is_marked 8 word ≡ false)
+    × ((i n : ℕ) → i < 8 → (word i).bits ≡ some n → digit actual i ≡ n % 256)
+
+-- A vector has eight bytes more.
+abbrev pub SpellsAbove : (actual : ℕ) → Word → Type 0
+SpellsAbove actual word =
+    (i : ℕ)
+    → (8 ≤ i) × (i < 16)
+    → ((word i).mark ≡ none) × ((n : ℕ) → (word i).bits ≡ some n → digit actual i ≡ n % 256)
+
+abbrev pub IsNarrow : Word → Type 0
+IsNarrow word = (actual : ℕ) → SpellsAbove actual word
+
+abbrev pub register_word : Core → (register : ℕ) → ℕ
+register_word core register =
+    cond (ltb register 16) (core.gpr register) (core.vec (register - 16) % 2 ^ 64)
+
+abbrev pub word_in : Core → Place → ℕ
+word_in core (in_register register) = register_word core register
+word_in core (in_slot offset) = load_bytes core.mem 8 (core.gpr 4 + offset)
+word_in _ (constant word) = word
+word_in core (in_frame offset) = (core.gpr 4 + offset) % 2 ^ 64
+
+abbrev pub word_of : State → Item → Option Word
+word_of now (value index) = now.values index
+word_of now (variable index) = some (now.variables index)
+
+mod _ (it : Setup) where
+  -- From `rsp` to the return address.
+  abbrev pub depth : ℕ
+  depth = it.layout.size + 8 * length it.layout.saved
+
+  abbrev pub incoming_place : (key : ℕ) → Place
+  incoming_place key = cond (ltb key 32) (in_register key) (in_slot (depth + 8 + 8 * (key - 32)))
+
+  abbrev pub class_of : Item → ℕ
+  class_of (value index) = (op_at it.program index).class
+  class_of (variable _) = 8
+
+  -- The class is true of the processor's word, even where nothing is known of it.
+  abbrev pub Fills : Item → (actual : ℕ) → Word → Type 0
+  Fills item actual word = Spells actual word × (actual < 256 ^ class_of item)
+
+  abbrev pub IsSpelled : (index actual : ℕ) → State → Type 0
+  IsSpelled index actual now =
+      (word : Word)
+      → Meaning.value it.program it.placement now index ≡ some word
+      → Spells actual word
+
+  abbrev pub HasProduct : (factors : Option (ℕ × ℕ)) → Core → State → Type 0
+  HasProduct factors core now =
+      (left right x y : ℕ)
+      → factors ≡ some (left, right)
+      → (right ≡ 0xffffffff → IsSpelled left (core.gpr 0) now)
+        × (¬ (right ≡ 0xffffffff)
+            → (number it.program it.placement now 8 left ≡ some x)
+              × (number it.program it.placement now 8 right ≡ some y)
+            → core.gpr 0 ≡ x * y % 2 ^ 64)
+
+  mod _ (waiting : Waiting) (core : Core) where
+    abbrev pub IsDue : (life : ℕ) → Type 0
+    IsDue life = (call : ℕ) × (waiting.call ≡ some call) × (it.homes.is_reloaded call life ≡ true)
+
+    abbrev pub IsOnItsWay : (moves : List (ℕ × Place)) (register : ℕ) → (ℕ → Type 0) → Type 0
+    IsOnItsWay moves register Holds =
+        (from : Place) × IsIn (register, from) moves × Holds (word_in core from)
+
+    pub record IsAbove (item : Item) (word : Word) : Type 0 where
+      pub in_its_slot : (offset : ℕ)
+          → it.homes.slot (it.homes.life item) ≡ some offset
+          → SpellsAbove (load_bytes core.mem 16 (core.gpr 4 + offset)) word
+      pub in_its_register : (register : ℕ)
+          → it.homes.register (it.homes.life item) ≡ some register
+          → ((from : Place) → ¬ IsIn (register, from) waiting.arrivals)
+            × (SpellsAbove (core.vec (register - 16)) word ⊎ IsDue (it.homes.life item))
+
+    pub record IsAtHome (item : Item) (word : Word) : Type 0 where
+      pub in_its_slot : (offset : ℕ)
+          → it.homes.slot (it.homes.life item) ≡ some offset
+          → Fills item (word_in core (in_slot offset)) word
+      pub in_its_register : (register : ℕ)
+          → it.homes.register (it.homes.life item) ≡ some register
+          → IsOnItsWay waiting.arrivals register (λ actual. Fills item actual word)
+            ⊎ (((from : Place) → ¬ IsIn (register, from) waiting.arrivals)
+                × (Fills item (register_word core register) word ⊎ IsDue (it.homes.life item)))
+      pub above : is_float it.program item ≡ true → IsNarrow word ⊎ IsAbove item word
+      pub in_its_source : (offset : ℕ)
+          → it.homes.source (it.homes.life item) ≡ some offset
+          → IsDue (it.homes.life item)
+          → Fills item (word_in core (in_slot offset)) word
+
+    pub record Shows (now : State) : Type 0 where
+      pub fits : IsWellFormed core
+      pub goes_on : now.gives_up ≡ false
+      pub has_base : now.base ≡ core.gpr 4 + it.layout.first
+      pub has_thread_pointer : core.gpr 14 ≡ now.thread_pointer
+      pub are_later : (index : ℕ)
+          → now.position ≤ index
+          → (now.values index ≡ none)
+            ⊎ (label : ℕ) × (is_loop label (op_at it.program now.position) ≡ true)
+      pub are_unset : (index : ℕ)
+          → it.is_allocated.are_homes.is_liveness.is_unset now.position index ≡ true
+          → now.variables index ≡ unknown
+      pub are_at_home : (item : Item) (word : Word)
+          → it.homes.is_live now.position item ≡ true
+          → word_of now item ≡ some word
+          → IsAtHome item word
+      pub are_values : (index : ℕ) (word : Word)
+          → now.values index ≡ some word
+          → gives_value (op_at it.program index).kind ≡ true
+      pub has_keys :
+          let Within =
+            λ (keys : List ℕ). (key n : ℕ) → now.incoming key ≡ some n → is_among keys key ≡ true in
+          Within (parameter_keys it.program.stack_parameters) ⊎ Within result_keys
+      pub has_slots : stack_words now.outgoing ≤ it.layout.stack_slots
+      pub has_incoming :
+          (key n : ℕ) → now.incoming key ≡ some n → word_in core (incoming_place key) ≡ n
+      pub has_arrivals : (to : ℕ) (from : Place)
+          → IsIn (to, from) waiting.arrivals
+          → (key : ℕ) × (n : ℕ) × (now.incoming key ≡ some n) × (from ≡ incoming_place key)
+      pub has_outgoing : (key : ℕ)
+          → let word = pending now.outgoing key in
+            (word ≡ unknown)
+            ⊎ ((key < 32) × IsOnItsWay waiting.departures key λ actual. Spells actual word)
+            ⊎ ((32 ≤ key) × Spells (word_in core (in_slot (8 * (key - 32)))) word)
+      pub has_product : HasProduct waiting.factors core now
+
+  -- The frame's bytes that aren't the area's.
+  abbrev pub is_spill : (rsp address : ℕ) → Bool
+  is_spill rsp address =
+      leb rsp address
+      && ltb address (rsp + depth + 8 + 8 * it.program.stack_parameters)
+      && not (
+          leb (rsp + it.layout.first) address
+          && ltb address (rsp + it.layout.first + it.placement.area))
+
+  pub record Sees (place : Symbol → ℕ) (core : Core) (memory : Mem) : Type 0 where
+    pub is_low : core.gpr 4 + depth + 8 + 8 * it.program.stack_parameters < 2 ^ 47
+    pub has_symbols :
+        (index : ℕ) → memory.space.symbol (suc index) ≡ place (symbol_at it.program index)
+    pub symbols_are_low : (symbol : Symbol) → place symbol < 2 ^ 47
+    pub has_bytes : (address : ℕ)
+        → can_read (perm_of memory address) ≡ true
+        → (core.mem address ≡ memory.at address) × (is_spill (core.gpr 4) address ≡ false)
+    pub are_low : (address : ℕ) → can_read (perm_of memory address) ≡ true → address + 4096 < 2 ^ 47
+    pub may_read : (address : ℕ)
+        → can_read (perm_of memory address) ≡ true
+        → can_read (core.perm address) ≡ true
+    pub may_write : (address : ℕ)
+        → can_write (perm_of memory address) ≡ true
+        → can_write (core.perm address) ≡ true
+    pub has_spills : (address : ℕ)
+        → is_spill (core.gpr 4) address ≡ true
+        → can_read (core.perm address) && can_write (core.perm address) ≡ true
+
+  -- The code changes only what the step does, the slots, and registers that are its own.
+  pub record Keeps (before after : Core) (old new : Mem) : Type 0 where
+    pub rights : after.perm ≡ before.perm
+    pub registers : (register : ℕ)
+        → (register ≡ 4)
+          ⊎ (register ≡ 14)
+          ⊎ (register ≡ 15)
+          ⊎ (is_kept register && not (is_among it.layout.saved register) ≡ true)
+        → after.gpr register ≡ before.gpr register
+    pub bytes : (address : ℕ)
+        → ((new.at address ≡ old.at address)
+            × ((after.mem address ≡ before.mem address)
+                ⊎ ((before.gpr 4 ≤ address) × (address < before.gpr 4 + it.layout.first))))
+          ⊎ ((can_write (perm_of old address) ≡ true) × (after.mem address ≡ new.at address))

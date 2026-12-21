@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an `RwLock<T>` and its guards mean. Their models, levels and debts are a mutex's.
+mod RwLock {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from Rattle.core.specs.Cells.Counting {𝓁} use fcounted, fpiece, halved_times
+use Rattle.core.specs.Objects.DynGuard {𝓁} as dyn_guard
+from Rattle.core.specs.Threads.Guarded use guarded, value_in
+from Rattle.os.specs.Guarded use lock_in, lock_of, value_of
+from Rattle.os.specs.Lock.Whole use Hold, LockNames, raw_lock_type
+from Rattle.os.specs.Semaphore.Count {𝓁} use fentered
+from Rattle.os.specs.Semaphore.Rows {𝓁} use Load
+from Rattle.os.specs.Semaphore.Whole {𝓁} use
+    is_semaphore, its_count, semaphore_at, semaphore_at_rest
+from Rattle.std.specs.Concurrency.Mutex use
+    Held, Holding, definition_with, guard_lent, guard_value, held_in, number_in, raw_level
+from RattleAssertions.Shares use Share, whole
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer
+from RattleOwnership.Atom {𝓁} use is_atom_alive
+from RattleOwnership.Formula {𝓁} use
+    Definition, Formula, fas_free, fatom, fdead, fincluded, fown, fshared, fsome_name, fvariable,
+    fwand, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, left_of, nil, number, pair, right_of
+from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.Values use IsPlace, field_pointer
+from RattleSpecs.Ambient {𝓁} use fkey
+from RattleTriples.Tests use T
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub reader_load : Load
+reader_load = record {
+  extra = 0;
+  most = 2147483645;
+  is_small = omega;
+  enough = 0;
+  is_enough = omega;
+}
+
+-- With no level, a sleeping reader also joins a writer that becomes a reader.
+abbrev pub eager_reader_load : Load
+eager_reader_load = record reader_load { enough = 2147483645; is_enough = omega }
+
+abbrev pub writer_load : Load
+writer_load = record {
+  extra = 2147483646;
+  most = 0;
+  is_small = omega;
+  enough = 0;
+  is_enough = omega;
+}
+
+-- How a lock's value was shared.
+pub record Content : Type 0 where
+  pub lifetime : Lifetime
+  pub value : Pointer
+  -- The name of the `&mut` to it that a writer gets.
+  pub referent : ℕ
+  -- Two ghost variables, of which each reader has a share.
+  pub phase : ℕ
+  pub key : ℕ
+
+abbrev pub content_at : Lifetime → Pointer → (referent : ℕ) → ℕ × ℕ → Content
+content_at β p δ z = record { lifetime = β; value = p; referent = δ; phase = z.0; key = z.1 }
+
+-- Between writers the value is shared for the atom ν, whose pieces γ counts.
+abbrev pub fphase : Content → (ν γ : ℕ) → Share → Formula
+fphase c ν γ r =
+    fatom (is_atom_alive ν λ _. r)
+    ⋆ fvariable c.phase r (pair (number ν) (number γ))
+    ⋆ fvariable c.key r nil
+
+abbrev pub SemaphoreNames : Type 0
+SemaphoreNames = LockNames × ℕ × ℕ
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub fafter_readers : Name → Content → (ν : ℕ) → Formula
+  fafter_readers T c ν = fwand (fdead (ν ∷ c.lifetime)) (guarded T c.lifetime c.referent c.value)
+
+  abbrev pub with_readers : Name → Content → (count : ℕ) → Formula
+  with_readers T c count = fsome (ℕ × ℕ × Model) λ (ν, γ, m).
+      fcounted (fphase c ν γ) γ count
+      ⋆ fshared T (ν ∷ c.lifetime) m c.value
+      ⋆ fafter_readers T c ν
+
+  -- What the semaphore keeps, which is all that no guard has.
+  abbrev pub by_weight : Name → Content → (weight : ℕ) → Formula
+  by_weight T c weight =
+      cond (eqb weight (suc writer_load.extra)) (fvariable c.key whole nil) (with_readers T c weight)
+
+  abbrev pub definition : Concrete → (T L : Name) → Definition
+  definition c T L = record {
+    owned = λ m v.
+        fsome Model
+          λ x. fown T x (value_in v) ⋆ semaphore_at_rest (raw_level (number_in L m)) (lock_in v);
+    lent = λ β m p. fsome (ℕ × (ℕ × ℕ) × SemaphoreNames × IsPlace c p) λ (δ, ghosts, names, _).
+        is_semaphore (semaphore_at (raw_level (number_in L m)) β (lock_of c p) names)
+          (by_weight T (content_at β (value_of c p) δ ghosts));
+    pinned = none;
+  }
+
+  -- ---- The guards
+
+  abbrev pub fholding : Load → Held → (lock : Pointer) → Name → Content → Formula
+  fholding k it lock T c =
+      fsome (SemaphoreNames × ((field_pointer (raw_lock_type {𝓁}) 0 0 lock).address ≡ it.address)) λ z.
+        let s = semaphore_at (raw_level it.mutex) c.lifetime lock z.0 in
+        is_semaphore s (by_weight T c) ⋆ fentered (its_count s) (it.hold, k.extra)
+
+  -- The lock's own type may be a subtype of T.
+  abbrev pub reader_definition : Concrete → Name → Lifetime → Definition
+  reader_definition g T κ = record {
+    owned = λ m v.
+        fsome ((c : Content) × ℕ × ℕ × (lock : Pointer) × (guard_value g lock c.value ≡ v))
+          λ (c, ν, γ, lock, _).
+            fincluded κ c.lifetime
+            ⋆ (fsome_name (λ _. Unit {0})
+                λ z. fas_free T z.0 (fholding reader_load (held_in (right_of m)) lock z.0 c))
+            ⋆ fpiece (fphase c ν γ) γ
+            ⋆ fshared T (ν ∷ c.lifetime) (left_of m) c.value;
+    lent = guard_lent g T κ;
+    pinned = none;
+  }
+
+  abbrev pub writer_holds : Name → Holding {𝓁}
+  writer_holds T it β δ lock value =
+      fsome (ℕ × ℕ) λ ghosts.
+        fholding writer_load it lock T (content_at β value δ ghosts) ⋆ fvariable ghosts.0 whole nil
+
+  abbrev pub writer_definition : Concrete → Name → Lifetime → Definition
+  writer_definition g T = definition_with (writer_holds T) g T
+
+  -- ---- The guards of a `dyn`. Its lock has no level, so there is no debt.
+
+  abbrev pub fholding_freely : Load → (lock : Pointer) → Name → Content → Formula
+  fholding_freely k lock T c = fsome (SemaphoreNames × Hold) λ z.
+      let s = semaphore_at none c.lifetime lock z.0 in
+      is_semaphore s (by_weight T c) ⋆ fentered (its_count s) (z.1, k.extra)
+
+  abbrev pub dyn_reader_holds : (ν i : ℕ) → dyn_guard.Guarding
+  dyn_reader_holds ν i β T lock value = fsome (ℕ × (ℕ × ℕ) × ℕ) λ (δ, ghosts, γ).
+      let r = halved_times (suc i) in
+      fholding_freely reader_load lock T (content_at β value δ ghosts)
+      ⋆ (fvariable ghosts.0 r (pair (number ν) (number γ)) ⋆ fvariable ghosts.1 r nil)
+      ⋆ fkey γ 0 i
+
+  abbrev pub dyn_writer_holds : (δ : ℕ) → dyn_guard.Guarding
+  dyn_writer_holds δ β T lock value = fsome (ℕ × ℕ) λ ghosts.
+      fholding_freely writer_load lock T (content_at β value δ ghosts) ⋆ fvariable ghosts.0 whole nil
+
+  abbrev pub dyn_reader_definition : Concrete → Name → Lifetime → Definition
+  dyn_reader_definition = dyn_guard.guard_definition (dyn_guard.a_counted_reader dyn_reader_holds)
+
+  abbrev pub dyn_writer_definition : Concrete → Name → Lifetime → Definition
+  dyn_writer_definition = dyn_guard.guard_definition (dyn_guard.a_writer dyn_writer_holds)

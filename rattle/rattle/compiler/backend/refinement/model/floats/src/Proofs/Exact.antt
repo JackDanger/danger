@@ -1,0 +1,268 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each of `RattleIeee`'s operations gives the float nearest to the model's exact result. For finite
+-- operands, the two compute the same fraction in different terms.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from RattleIeee.Arithmetic use
+    add, closest, div, mul, mul_add, ratio_ceil, sub, sum, to_whole, unlike
+from RattleIeee.Bits use hid
+from RattleIeee.Float use Float, Format, down, fin, inf, low, neg, up
+from RattleIeee.Round use round
+from RattleIntegers.Integer use ℤ
+from RattleLists.Cases use below_or_beyond, by_test
+from RattleSep.Proofs.Ieee.Fits use down_pos, up_pos
+from RattleSep.Proofs.Ieee.Nearest use closest_same, div_same
+from RattleX86Floats.Formats use layout_of, rounding_of
+from RattleX86Floats.Proofs.Numbers use
+    ltb_same, ratio_ceil_same, roundDiv-le, roundDiv-nearest, roundDiv_directed, roundDiv_exact
+from RattleX86Floats.Proofs.Patterns use format_sizes, one-layout_of
+from RattleX86Floats.Proofs.Rounding use round_units-eq-round, round_units-zero, round_units_same
+from RattleX86Floats.Values use
+    Denotes, IsRepresentable, finites, infinities, nans, nearest_float, one, round_units
+from RattleX86Words.Proofs.Equality use beq-Bool, bne-Bool
+from RattleX86Words.Proofs.Numbers use mul-two-pow-mod_of_le
+use X86.Arith.Ieee as Model
+from X86.Arith.Ieee use FloatValue, away, exactly, finite, ratio, roundDiv, roundToMultiple
+from X86.Init use eqBool
+from X86.State.Mxcsr use RoundMode
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, ltb
+from native.Nat use
+    div-add-mod, div-lt_iff_lt-mul, mul-le-mul_left, mul-lt-mul_of_pos_right, mul-pos, mul-sub
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub one_pos : (format : Format) → 0 < one format
+one_pos format = two-pow-pos (low format)
+
+pub zero_together : (format : Format) (count digits : ℕ) (exponent : ℤ)
+    → digits * up exponent * one format ≡ count * down exponent
+    → eqb count 0 ≡ eqb digits 0
+zero_together format count digits exponent same = grind_qf only (
+    ltb_same 0 digits 0 count (down_pos exponent) (mul-pos (up_pos exponent) (one_pos format)) omega
+      (omega same))
+
+-- ## Sums of signed magnitudes
+
+mod _ (s : Bool) (a : ℕ) (t : Bool) (b : ℕ) where
+  abbrev pub sum_sign : Bool
+  sum_sign = cond (beq s t) s (cond (ltb a b) t (s && ltb b a))
+
+  abbrev pub sum_size : ℕ
+  sum_size = cond (beq s t) (a + b) (cond (ltb a b) (b - a) (a - b))
+
+  pub add-finite : Model.add RoundMode.nearest (finite s a) (finite t b) ≡ ratio sum_sign sum_size 1
+  unfolding Model.add away
+  add-finite = grind_qf (beq-Bool s t)
+
+  sum-eq-round : (format : Format) (c : ℕ) → sum format s a t b c ≡ round format sum_sign sum_size c
+  sum-eq-round _ _ =
+      by_test (beq s t) (λ alike. rw alike)
+        λ opposed.
+          by_test (ltb a b) (λ is_less. rw (opposed, is_less)) λ is_not. rw (opposed, is_not)
+
+-- The terms are `u / d` and `v / d` units, which are the numbers `a / c` and `b / c`.
+round_units-sum : (format : Format) (s t : Bool) (u v d a b c : ℕ)
+    → 0 < d
+    → 0 < c
+    → u * c ≡ a * (one format * d)
+    → v * c ≡ b * (one format * d)
+    → round_units format (sum_sign s u t v) (sum_size s u t v) d ≡ sum format s a t b c
+round_units-sum format s t u v d a b c d_positive c_positive first second =
+    let scale_positive = mul-pos (one_pos format) d_positive in
+    rw (sum-eq-round s a t b format c, ltb_same u v a b scale_positive c_positive first second,
+        ltb_same v u b a scale_positive c_positive second first)
+      (round_units-eq-round format (sum_sign s a t b) _ d (sum_size s a t b) c d_positive c_positive
+        (same_size (beq s t) (ltb a b)))
+  where
+    same_size : (alike is_less : Bool)
+        → cond alike (u + v) (cond is_less (v - u) (u - v)) * c
+          ≡ cond alike (a + b) (cond is_less (b - a) (a - b)) * one format * d
+    same_size true _ = omega
+    same_size false true = omega (mul-sub c v u, mul-sub (one format * d) b a)
+    same_size false false = omega (mul-sub c u v, mul-sub (one format * d) a b)
+
+-- ## The operations
+
+unlike_comm : (s t : Bool) → unlike s t ≡ unlike t s
+unlike_comm _ _ = grind_qf
+
+mod _ {format : Format} where
+  pub nearest-add : {a b : FloatValue} {x y : Float}
+      → Denotes format a x
+      → Denotes format b y
+      → nearest_float format (Model.add RoundMode.nearest a b) ≡ add format x y
+  unfolding Model.add
+  nearest-add (finites s u m e left _) (finites t v n f right _) =
+      ap (nearest_float format) (add-finite s u t v)
+      ∙ round_units-sum format s t u v 1 (m * up e * down f) (n * up f * down e) (down e * down f)
+          omega (mul-pos (down_pos e) (down_pos f)) (omega (ap (◌* down f) left))
+          (omega (ap (◌* down e) right))
+  nearest-add (infinities s) (infinities t) =
+      by_test (beq s t) (λ alike. rw (beq-Bool s t, alike)) λ opposed. rw (beq-Bool s t, opposed)
+  nearest-add _ _ = refl
+
+  pub Denotes-negate :
+      {a : FloatValue} {x : Float} → Denotes format a x → Denotes format (Model.negate a) (neg x)
+  unfolding Model.negate
+  Denotes-negate (nans _ _ _ _) = nans _ _ _ _
+  Denotes-negate (infinities sign) = infinities (not sign)
+  Denotes-negate (finites sign count digits exponent same fits) =
+      finites (not sign) count digits exponent same fits
+
+  pub nearest-sub : {a b : FloatValue} {x y : Float}
+      → Denotes format a x
+      → Denotes format b y
+      → nearest_float format (Model.sub RoundMode.nearest a b) ≡ sub format x y
+  unfolding Model.sub
+  nearest-sub left right = nearest-add left (Denotes-negate right)
+
+  pub nearest-mul : {a b : FloatValue} {x y : Float}
+      → Denotes format a x
+      → Denotes format b y
+      → nearest_float format (Model.mul (layout_of format) a b) ≡ mul format x y
+  unfolding Model.mul
+  nearest-mul (finites s u m e left _) (finites t v n f right _) =
+      rw (one-layout_of format, bne-Bool s t)
+        (round_units-eq-round format (unlike s t) (u * v) _ (m * up e * (n * up f)) _
+          (one_pos format) (mul-pos (down_pos e) (down_pos f))
+          (omega (ap (◌* (n * up f * one format)) left, ap (u * down e *◌) right)))
+  nearest-mul (infinities s) (finites t v n f right _) =
+      rw (zero_together format v n f right, bne-Bool s t) grind_qf
+  nearest-mul (finites s u m e left _) (infinities t) =
+      rw (zero_together format u m e left, bne-Bool t s) grind_qf
+  nearest-mul (infinities s) (infinities t) = ap inf (bne-Bool s t)
+  nearest-mul _ _ = refl
+
+  pub nearest-div : {a b : FloatValue} {x y : Float}
+      → Denotes format a x
+      → Denotes format b y
+      → nearest_float format (Model.div (layout_of format) a b) ≡ div format x y
+  unfolding Model.div
+  nearest-div (finites s u m e left _) (finites t v n f right _) =
+      let zeros = zero_together format v n f right in
+      by_test (eqb n 0)
+        (λ by_zero. rw (zeros, by_zero, zero_together format u m e left, bne-Bool s t) grind_qf)
+        λ is_nonzero.
+          rw (zeros, is_nonzero, one-layout_of format, bne-Bool s t)
+            (round_units-eq-round format (unlike s t) (u * one format) v (m * up e * down f)
+              (n * up f * down e) (grind_qf only (zeros, is_nonzero))
+              (mul-pos (mul-pos (grind_qf only is_nonzero) (up_pos f)) (down_pos e))
+              (omega (ap (◌* (v * down f)) left, ap (u * down e *◌) right)))
+  nearest-div (infinities s) (finites t _ _ _ _ _) = ap inf (bne-Bool s t)
+  nearest-div (finites s _ _ _ _ _) (infinities t) =
+      rw (bne-Bool s t) (round_units-zero format (unlike s t) 1 omega)
+  nearest-div _ _ = refl
+
+  pub nearest-mulAdd : {a b c : FloatValue} {x y z : Float}
+      → Denotes format a x
+      → Denotes format b y
+      → Denotes format c z
+      → nearest_float format (Model.mulAdd (layout_of format) RoundMode.nearest a b c)
+        ≡ mul_add format x y z
+  unfolding Model.mulAdd Model.mul Model.scale exactly
+  nearest-mulAdd (finites s u m e left _) (finites t v n f right _) (finites r w k g term _) =
+      let unit = one format in
+      let both = down e * down f in
+      let size = sum_size (unlike s t) (u * v) r (w * unit) in
+      let product : u * v * both ≡ m * up e * (n * up f) * (unit * unit) =
+        omega (ap (◌* (n * up f * unit)) left, ap (u * down e *◌) right) in
+      rw (one-layout_of format, bne-Bool s t, add-finite (unlike s t) (u * v) r (w * unit))
+        (round_units_same format _ (size * 1) (1 * unit) size unit (omega (one_pos format))
+            (one_pos format) omega
+          ∙ round_units-sum format (unlike s t) r (u * v) (w * unit) unit
+              (m * up e * (n * up f) * down g) (k * up g * both) (both * down g) (one_pos format)
+              (mul-pos (mul-pos (down_pos e) (down_pos f)) (down_pos g))
+              (omega (ap (◌* down g) product)) (omega (ap (◌* (unit * both)) term)))
+  nearest-mulAdd (infinities s) (infinities t) term =
+      rw (bne-Bool s t) (nearest-add (infinities (unlike s t)) term)
+  nearest-mulAdd (infinities s) (finites t v n f right _) term =
+      let zeros = zero_together format v n f right in
+      by_test (eqb n 0) (λ is_zero. rw (zeros, is_zero))
+        λ is_nonzero.
+          rw (zeros, is_nonzero, bne-Bool s t) (nearest-add (infinities (unlike s t)) term)
+  nearest-mulAdd (finites s u m e left _) (infinities t) term =
+      let zeros = zero_together format u m e left in
+      by_test (eqb m 0) (λ is_zero. rw (zeros, is_zero))
+        λ is_nonzero.
+          rw (zeros, is_nonzero, bne-Bool t s ∙ unlike_comm t s)
+            (nearest-add (infinities (unlike s t)) term)
+  nearest-mulAdd _ _ _ = refl
+
+-- ## Whole numbers
+
+pub round_units_whole : (format : Format) (sign : Bool) (n : ℕ)
+    → round_units format sign (n * one format) 1 ≡ round format sign n 1
+unfolding round_units
+round_units_whole _ _ _ = refl
+
+-- What `to_whole` does to a magnitude.
+abbrev whole_by : RoundMode → (sign : Bool) (a b : ℕ) → ℕ
+whole_by RoundMode.nearest _ a b = closest a b
+whole_by mode sign a b = cond (away sign mode) (ratio_ceil a b) (a / b)
+
+to_whole-fin : (format : Format) (mode : RoundMode) (sign : Bool) (digits : ℕ) (exponent : ℤ)
+    → to_whole (rounding_of mode) format (fin sign digits exponent)
+      ≡ round format sign (whole_by mode sign (digits * up exponent) (down exponent)) 1
+unfolding away
+to_whole-fin _ RoundMode.nearest false _ _ = refl
+to_whole-fin _ RoundMode.nearest true _ _ = refl
+to_whole-fin _ _ false _ _ = refl
+to_whole-fin _ _ true _ _ = refl
+
+roundDiv_same : (mode : RoundMode) (sign : Bool) (a b c d : ℕ)
+    → 0 < b
+    → 0 < d
+    → a * d ≡ c * b
+    → roundDiv mode sign a b ≡ whole_by mode sign c d
+roundDiv_same RoundMode.nearest sign a b c d b_positive d_positive same =
+    roundDiv-nearest sign a b ∙ closest_same a b c d b_positive d_positive same
+roundDiv_same mode sign a b c d b_positive d_positive same =
+    rw (roundDiv_directed mode sign a b (λ never. cc) b_positive,
+      ratio_ceil_same a b c d b_positive d_positive same,
+      div_same a b c d b_positive d_positive same)
+
+pub nearest-roundToMultiple : {format : Format} (mode : RoundMode) {a : FloatValue} {x : Float}
+    → Denotes format a x
+    → nearest_float format (exactly (roundToMultiple mode (one format) a))
+      ≡ to_whole (rounding_of mode) format x
+unfolding exactly roundToMultiple
+nearest-roundToMultiple {format} mode (finites sign count digits exponent same _) =
+    round_units_whole format sign (roundDiv mode sign count (one format))
+    ∙ ap (λ n. round format sign n 1)
+        (roundDiv_same mode sign count _ (digits * up exponent) _ (one_pos format)
+          (down_pos exponent) (sym same))
+    ∙ sym (to_whole-fin format mode sign digits exponent)
+nearest-roundToMultiple RoundMode.nearest _ = refl
+nearest-roundToMultiple _ _ = refl
+
+-- A large float is whole already, and the whole numbers near a small one have few digits.
+pub IsRepresentable-roundDiv : {format : Format} (mode : RoundMode) (sign : Bool) {count : ℕ}
+    → IsRepresentable format count
+    → IsRepresentable format (roundDiv mode sign count (one format) * one format)
+IsRepresentable-roundDiv {format} mode sign {count} it =
+    elim (below_or_beyond it.shift (low format)) [
+      | inl is_small ↦
+          let sizes = format_sizes format in
+          let is_below : count < hid format * one format = omega (it.is_product,
+            mul-lt-mul_of_pos_right (rw sizes.1 at it.is_short) (two-pow-pos it.shift),
+            mul-le-mul_left (hid format)
+              (two-pow-le-two-pow (suc it.shift) (low format) is_small)) in
+          record {
+            significand = roundDiv mode sign count (one format);
+            shift = low format;
+            is_product = refl;
+            is_short = omega (roundDiv-le mode sign count (one format),
+                (div-lt_iff_lt-mul (one_pos format)).1 is_below);
+            is_finite = omega;
+          }
+      | inr is_large ↦
+          let is_whole : count % one format ≡ 0 =
+            rw it.is_product (mul-two-pow-mod_of_le _ is_large) in
+          let same : count / one format * one format ≡ count =
+            omega (div-add-mod count (one format)) in
+          rw (roundDiv_exact mode sign count _ (one_pos format) is_whole, same) it
+    ]

@@ -1,0 +1,687 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a scope's frame relates to the one around it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use load, stored
+from Rattle.x64_refinement.specs.Convention use Signature, bytes_from
+from Rattle.x64_refinement.specs.Internal.Codegen use IsScalar
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, SparesAreClosed, all_types, depth_after, has_home, home_size, is_kept,
+    is_scalar as is_scalar_repr, local_repr, local_ty, locals_depth, no_repr, open_repr,
+    own_signature, repr_of, type_repr
+from Rattle.x64_refinement.specs.Internal.Instance use IsInstance
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use has_lane_spare
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, HoldsIn, PublicIn, Shared, advances_reflexive, context_with, entry_core, frame_base,
+    stack_limit, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    frame_order, in_frame_after_private, is_unreachable, same_word, still_has_value, still_instance,
+    vacant_is_private
+from Rattle.x64_refinement.specs.Lemmas.Control.Stages use Stage, base_of, restaged
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    HasValue, IsFrame, IsScope, IsVacant, Kept, Places, Ready, Scope, arguments_top, bounds,
+    buffer_size, depth_after-suc, depth_after-zero, home_address, home_bounds, is_open, kept,
+    lent_facts, local_is_early, local_is_own, local_place, local_place-cases, open_exists,
+    own_exists, own_type, placed_facts, room_size, unplaced_repr, untaken_is_vacant
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use stored_or_same
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use depth_grows, ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Pools use is_alone
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Sizes use room_cases, size_of_buffer
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use open_local_type
+from Rattle.x64_refinement.specs.Lemmas.Tables.Terms use StartsWith, keeps_type
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+from RattleDenotation.Context use concrete, has_type, type_layout
+from RattleDenotation.Denotation use can_start, only_first
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Local, TermIndex, Ty, generic, local_types
+from RattleLanguage.Types use Environment
+from RattleLanguage.Value use Value
+from RattleLists.Elements use at_below, at_front
+use RattleTables.Proofs.Lists as TableLists
+from RattleTables.Proofs.View use same_view, ◌then◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+open_home : (repr : Repr) → is_open repr ≡ true → home_size repr ≡ 8
+open_home (open_repr _) _ = refl
+open_home _ never = absurd (cc only never)
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub local_count : ℕ
+  local_count = length (local_types this.plan.f)
+
+  -- A scope's variables take the place of the spares.
+  abbrev pub own_depth : ℕ
+  own_depth = depth_after this.plan local_count
+
+  pub record IsInner (stage : Stage (base_of this)) (variables : List Ty) : Type 0 where
+    pub has_types : local_types stage.plan.f ≡ local_types this.plan.f ++ variables
+    pub same_shapes : stage.plan.shapes ≡ this.plan.shapes
+    pub same_elided : stage.plan.is_elided ≡ this.plan.is_elided
+    pub same_result : stage.plan.f.result ≡ this.plan.f.result
+    pub same_signature : own_signature stage.plan ≡ own_signature this.plan
+    pub fits :
+        (stage.plan.room ≡ this.plan.room)
+        × (stage.plan.greatest_depth ≡ this.plan.greatest_depth)
+        × (locals_depth stage.plan ≤ this.plan.room)
+    pub extends : StartsWith stage.environment this.environment
+    pub was_started : can_start (the_context this) this.plan.f ≡ true
+    pub has_started : can_start (the_context (restaged this stage)) stage.plan.f ≡ true
+    pub has_reprs : (local : Local) → ¬ (type_repr stage.plan local ≡ no_repr)
+    pub keeps_spares : this.lends ≡ false
+    pub were_closed : SparesAreClosed this.plan
+    pub are_closed : SparesAreClosed stage.plan
+    pub keeps_rooms : (local : Local)
+        → local < local_count
+        → has_lane_spare stage.plan local ≡ true
+        → has_lane_spare this.plan local ≡ true
+
+  mod _ (environment : Environment) (extends : StartsWith environment this.environment) where
+    pub same_layout : (ty : Ty)
+        → is_some (type_layout (the_context this) ty) ≡ true
+        → type_layout (context_with this.host environment) ty ≡ type_layout (the_context this) ty
+    same_layout ty has_one =
+        let (_, has_layout) = TableLists.value_in (type_layout (the_context this) ty) has_one in
+        let (own, is_own, _) = bind_found (concrete (the_context this) ty) _ has_layout in
+        ap (λ found. bind found (layout_of (the_declarations this)))
+          (keeps_type (the_declarations this).target environment this.environment extends ty own
+              is_own
+            ∙ sym is_own)
+
+    pub same_typing : (ty : Ty) (value : Value)
+        → is_some (type_layout (the_context this) ty) ≡ true
+        → has_type (context_with this.host environment) value ty
+          ≡ has_type (the_context this) value ty
+    same_typing ty value has_one =
+        ap (λ (found : Option Layout). is_some (bind found λ layout. layout.encode 0 value))
+          (same_layout ty has_one)
+
+mod _ {linked : Linked} {this : Activation linked} {stage : Stage (base_of this)}
+    {variables : List Ty} (it : IsInner this stage variables) where
+  pub has_more_locals : local_count (restaged this stage) ≡ local_count this + length variables
+  has_more_locals = ap length it.has_types ∙ length-append (local_types this.plan.f) variables
+
+  same_ty : (local : Local)
+      → local < local_count this
+      → local_ty stage.plan local ≡ local_ty this.plan local
+  same_ty local is_outer =
+      let (ty, is_at) = at_below (local_types this.plan.f) local is_outer in
+      own_type stage.plan local ty (
+        ap (λ types. get_elem? types local) it.has_types
+        ∙ at_front (local_types this.plan.f) variables local is_outer
+        ∙ is_at)
+      ∙ sym (own_type this.plan local ty is_at)
+
+  pub has_room : 0 < stage.plan.room
+  has_room = omega only (it.fits, depth_after-zero stage.plan,
+      depth_grows stage.plan 0 (length (all_types stage.plan)) (omega only))
+
+  pub same_repr : (local : Local)
+      → local < local_count this
+      → local_repr stage.plan local ≡ local_repr this.plan local
+  same_repr local is_outer =
+      unplaced_repr stage.plan local (inl (omega only has_room))
+      ∙ (λ i. repr_of (it.same_shapes i) (same_ty local is_outer i))
+      ∙ sym (unplaced_repr this.plan local (inl (omega only (has_room, it.fits))))
+
+  same_keeping : (local : Local)
+      → local < local_count this
+      → is_kept stage.plan local ≡ is_kept this.plan local
+  unfolding is_kept
+  same_keeping local is_outer = λ i.
+      has_home (same_repr local is_outer i)
+      && not (it.same_elided i local && is_scalar_repr (same_repr local is_outer i))
+
+  pub same_depth : (count : ℕ)
+      → count ≤ local_count this
+      → depth_after stage.plan count ≡ depth_after this.plan count
+  same_depth zero _ = depth_after-zero stage.plan ∙ sym (depth_after-zero this.plan)
+  same_depth (suc local) is_outer = omega only (same_depth local (omega only is_outer),
+      depth_after-suc stage.plan local, depth_after-suc this.plan local,
+      ap home_size (same_repr local (omega only is_outer)))
+
+  pub same_home : (local : Local)
+      → local < local_count this
+      → home_address (restaged this stage) local ≡ home_address this local
+  same_home local is_outer = omega only (same_depth (suc local) (omega only is_outer))
+
+  pub same_buffer_size : (local : Local)
+      → local < local_count this
+      → buffer_size (restaged this stage) local ≡ buffer_size this local
+  unfolding buffer_size
+  same_buffer_size local is_outer = by_repr (local_repr this.plan local) refl
+    where
+      by_repr : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → buffer_size (restaged this stage) local ≡ buffer_size this local
+      by_repr (open_repr term) is =
+          let (_, (ty, found)) = open_local_type this local term it.was_started it.were_closed is in
+          size_of_buffer (restaged this stage) local term ty (same_repr local is_outer ∙ is) (
+            keeps_type (the_declarations this).target stage.environment this.environment it.extends
+              (generic term) ty found)
+          ∙ sym (size_of_buffer this local term ty is found)
+      by_repr _ is = rw (same_repr local is_outer, is)
+
+  smaller_room : (local : Local)
+      → local < local_count this
+      → room_size (restaged this stage) local ≤ room_size this local
+  smaller_room local is_outer = grind_qf only (room_cases (restaged this stage) local,
+      room_cases this local, it.keeps_rooms local is_outer, same_buffer_size local is_outer)
+
+  same_holding : (local : Local) (value : Value)
+      → local < local_count this
+      → has_type (the_context (restaged this stage)) value (local_ty stage.plan local)
+        ≡ has_type (the_context this) value (local_ty this.plan local)
+  same_holding local value is_outer =
+      let (ty, is_at) = at_below (local_types this.plan.f) local is_outer in
+      let has_one =
+        TableLists.holds_at (λ each. is_some (type_layout (the_context this) each))
+          (local_types this.plan.f) (grind_qf only it.was_started) local is_at in
+      ap (has_type (the_context (restaged this stage)) value) (same_ty local is_outer)
+      ∙ same_typing this stage.environment it.extends (local_ty this.plan local) value
+          (rw (own_type this.plan local ty is_at) has_one)
+
+  mod _ (outer : Scope this) (inner : Scope (restaged this stage)) (local : Local)
+      (is_outer : local < local_count this)
+      (same_buffer : inner.places.buffer local ≡ outer.places.buffer local) where
+    pub same_local_place : local_place inner local ≡ local_place outer local
+    same_local_place =
+        local_place-cases inner local
+        ∙ (λ i.
+            cond (is_open (same_repr local is_outer i))
+              (range (same_buffer i) (same_buffer_size local is_outer i))
+              (range (same_home local is_outer i) (home_size (same_repr local is_outer i))))
+        ∙ sym (local_place-cases outer local)
+
+    pub value_goes_in : {shared : Shared} {bytes : ℕ → ℕ} {value : Value}
+        → inner.outcome ≡ none
+        → HasValue outer shared bytes local value
+        → HasValue inner shared bytes local value
+    value_goes_in {shared} {bytes} {value} has_none old = record {
+      can_hold = record {
+        exists = own_exists stage.plan local (omega only (is_outer, has_more_locals));
+        is_own = λ _. omega only (is_outer, has_more_locals);
+        is_typed = same_holding local value is_outer ∙ old.can_hold.is_typed;
+      };
+      holds = λ is_there.
+          subst⁻¹ (λ (part : Range). HoldsIn this shared value (bytes_from part.start bytes))
+            same_local_place (old.holds (sym (same_keeping local is_outer) ∙ is_there));
+      is_extended = λ is_scalar is_there.
+          subst⁻¹ (λ a. Represents (PublicIn this shared) (load 8 a bytes) value)
+            (same_home local is_outer)
+            (old.is_extended (subst IsScalar (same_repr local is_outer) is_scalar)
+              (sym (same_keeping local is_outer) ∙ is_there));
+      is_out = λ never. absurd (cc only (has_none, never));
+      is_away = λ lent. absurd (omega only (has_room, (lent_facts stage.plan local lent).0));
+    }
+
+    pub value_comes_out : {shared : Shared} {bytes : ℕ → ℕ} {value : Value}
+        → IsScope outer
+        → HasValue inner shared bytes local value
+        → HasValue outer shared bytes local value
+    value_comes_out {shared} {bytes} {value} is_scope old = record {
+      can_hold = record {
+        exists = own_exists this.plan local is_outer;
+        is_own = λ _. is_outer;
+        is_typed = sym (same_holding local value is_outer) ∙ old.can_hold.is_typed;
+      };
+      holds = λ is_there.
+          subst (λ (part : Range). HoldsIn this shared value (bytes_from part.start bytes))
+            same_local_place (old.holds (same_keeping local is_outer ∙ is_there));
+      is_extended = λ is_scalar is_there.
+          subst (λ a. Represents (PublicIn this shared) (load 8 a bytes) value)
+            (same_home local is_outer)
+            (old.is_extended (subst⁻¹ IsScalar (same_repr local is_outer) is_scalar)
+              (same_keeping local is_outer ∙ is_there));
+      is_out = λ is_out. absurd (
+          omega only (has_room, it.fits,
+            (placed_facts this.plan local (is_scope.has_outcome local is_out).0).0));
+      is_away =
+          λ lent. absurd (omega only (has_room, it.fits, (lent_facts this.plan local lent).0));
+    }
+
+-- ## Setting up the scope's variables
+
+mod _ {linked : Linked} {this : Activation linked} (stage : Stage (base_of this))
+    (outer : Scope this) where
+  -- The scope has its table, and the locals before `ready` have their buffers.
+  pub record Allocated (old : ℕ → ℕ) (table : ℕ) (ready : Local) (k : Kept) : Type 0 where
+    pub buffer : Local → ℕ
+    pub has_registers :
+        (stack_limit this ≤ k.rsp)
+        × (k.rsp ≤ outer.bottom)
+        × (k.rsp % 16 ≡ 0)
+        × (k.rbp ≡ frame_base this)
+    pub keeps_others : k.others ≡ (kept (entry_core this)).others
+    pub has_table : load 8 (frame_base this - 8) k.bytes ≡ table
+    pub changes : (a : ℕ)
+        → (k.bytes a ≡ old a)
+          ⊎ ((frame_base this ≤ a + 8) × (a < frame_base this))
+          ⊎ ((frame_base this ≤ a + this.plan.room) × (a + own_depth this < frame_base this))
+    pub is_outer :
+        (local : Local) → local < local_count this → buffer local ≡ outer.places.buffer local
+    pub is_inner : (local : Local)
+        → (local_count this ≤ local) × (local < ready)
+        → (k.rsp + room_size (restaged this stage) local ≤ buffer local)
+          × (buffer local + buffer_size (restaged this stage) local ≤ outer.bottom)
+    pub has_buffers : (local : Local)
+        → (local_count this ≤ local) × (local < ready)
+        → is_open (local_repr stage.plan local) ≡ true
+        → load 8 (home_address (restaged this stage) local) k.bytes ≡ buffer local
+    pub are_disjoint : (a b : Local)
+        → (local_count this ≤ a) × (a < b) × (b < ready)
+        → buffer b + buffer_size (restaged this stage) b + room_size (restaged this stage) a
+          ≤ buffer a
+
+  -- The scope's frame, and how to get back to the outer one by putting back its table.
+  pub record Widened (old_table rsp : ℕ) : Type 0 where
+    pub places : Places (restaged this stage)
+    pub forget : (locals : Locals) (shared : Shared) (bytes : ℕ → ℕ)
+        → IsWellFormed this.host.setting shared.memory bytes
+        → IsFrame {this = restaged this stage}
+            (record {
+              places = places;
+              depth = outer.depth;
+              bottom = rsp;
+              blocks = outer.blocks;
+              pinned = outer.pinned;
+              since = outer.since;
+              rooms = none;
+              outcome = none;
+            })
+            locals shared bytes
+        → IsFrame outer
+            (only_first (local_count this) locals)
+            shared
+            (stored 8 (frame_base this - 8) old_table bytes)
+
+  abbrev pub with_places : Places (restaged this stage) → (rsp : ℕ) → Scope (restaged this stage)
+  with_places places rsp = record {
+    places = places;
+    depth = outer.depth;
+    bottom = rsp;
+    blocks = outer.blocks;
+    pinned = outer.pinned;
+    since = outer.since;
+    rooms = none;
+    outcome = none;
+  }
+
+mod _ {linked : Linked} {this : Activation linked} {stage : Stage (base_of this)}
+    {variables : List Ty} (it : IsInner this stage variables) {outer : Scope this} {locals : Locals}
+    {shared : Shared} {old : ℕ → ℕ} (frame : IsFrame outer locals shared old) where
+  pub room_order :
+      (16 ≤ own_depth this)
+      × (own_depth this ≤ locals_depth stage.plan)
+      × (locals_depth stage.plan ≤ this.plan.room)
+      × (stage.plan.room ≡ this.plan.room)
+      × (this.plan.room ≤ outer.depth)
+      × (outer.depth ≤ this.plan.greatest_depth)
+      × (stage.plan.greatest_depth ≡ this.plan.greatest_depth)
+      × (this.plan.greatest_depth ≤ 2 ^ 31)
+      × (this.host.setting.stack.start ≤ stack_limit this)
+      × (stack_limit this ≤ outer.bottom)
+      × (outer.bottom ≤ outer.places.bottom)
+      × (outer.places.bottom + this.plan.greatest_depth ≤ frame_base this)
+      × (frame_base this + 16 ≤ arguments_top this)
+      × (arguments_top this < 2 ^ 47)
+  room_order = omega only (frame_order frame, it.fits, bounds this, outer.places.has_locals,
+      frame.is_scope.has_bottom.0, same_depth it (local_count this) (omega only),
+      depth_after-zero this.plan, depth_grows this.plan 0 (local_count this) (omega only),
+      depth_grows stage.plan (local_count this) (length (all_types stage.plan)) (
+        omega only (has_more_locals it, length-append (local_types stage.plan.f) stage.plan.spare)))
+
+  pub new_home : (local : Local)
+      → local_count this ≤ local
+      → (own_depth this ≤ depth_after stage.plan local)
+        × (depth_after stage.plan (suc local)
+            ≡ depth_after stage.plan local + home_size (local_repr stage.plan local))
+        × (depth_after stage.plan (suc local) ≤ this.plan.room)
+  new_home local is_new = omega only (home_bounds stage.plan local, it.fits,
+      same_depth it (local_count this) (omega only), depth_grows stage.plan _ local is_new)
+
+  pub room_is_private : {bytes : ℕ → ℕ}
+      → IsWellFormed this.host.setting shared.memory bytes
+      → (a : ℕ) → (frame_base this ≤ a + this.plan.room) × (a < frame_base this)
+      → is_private this.host.setting shared.memory a ≡ true
+  room_is_private well_formed a inside =
+      vacant_is_private frame well_formed a (omega only (inside, room_order))
+        (untaken_is_vacant outer frame.is_scope a (omega only (inside, room_order)))
+
+  pub one_more_buffer : {table : ℕ} {k : Kept} (local : Local) (start : ℕ) (later : Kept)
+      → local_count this ≤ local
+      → Allocated stage outer old table local k
+      → (stack_limit this ≤ later.rsp)
+        × (later.rsp + room_size (restaged this stage) local ≤ start)
+        × (start + buffer_size (restaged this stage) local ≤ k.rsp)
+        × (later.rsp % 16 ≡ 0)
+        × (later.rbp ≡ k.rbp)
+      → later.others ≡ k.others
+      → ((a : ℕ)
+          → (later.bytes a ≡ k.bytes a)
+            ⊎ ((frame_base this ≤ a + depth_after stage.plan (suc local))
+                × (a + depth_after stage.plan local < frame_base this)))
+      → (is_open (local_repr stage.plan local) ≡ true
+          → load 8 (home_address (restaged this stage) local) later.bytes ≡ start)
+      → Allocated stage outer old table (suc local) later
+  one_more_buffer {table} {k} local start later is_new so_far registers same_others writes
+        has_buffer =
+      let buffer : Local → ℕ = λ each. cond (eqb each local) start (so_far.buffer each) in
+      let which : (each : Local)
+          → ((each ≡ local)
+              × (buffer each ≡ start)
+              × (buffer_size (restaged this stage) each ≡ buffer_size (restaged this stage) local)
+              × (room_size (restaged this stage) each ≡ room_size (restaged this stage) local))
+            ⊎ (((each < local) ⊎ (local < each)) × (buffer each ≡ so_far.buffer each)) =
+        λ each.
+          by_equality each local
+            (λ same. inl (same, grind_qf only same, ap (buffer_size (restaged this stage)) same,
+              ap (room_size (restaged this stage)) same))
+            λ differs. inr (omega only differs, grind_qf only differs) in
+      let limits = room_order & new_home local is_new & so_far.has_registers & registers in
+      record {
+        buffer = buffer;
+        has_registers = omega only limits;
+        keeps_others = same_others ∙ so_far.keeps_others;
+        has_table =
+            same_word _ k.bytes later.bytes (λ a inside. omega only (writes a, inside, limits))
+            ∙ so_far.has_table;
+        changes = λ a. omega only (writes a, so_far.changes a, limits);
+        is_outer =
+            λ each is_old. omega only (which each, so_far.is_outer each is_old, is_old, is_new);
+        is_inner = λ each inside. elim (which each) [
+          | inl is_last ↦ omega only (is_last, limits)
+          | inr is_other ↦
+              omega only (is_other, limits, so_far.is_inner each (omega only (inside, is_other)))
+        ];
+        has_buffers = λ each inside is_buffer. elim (which each) [
+          | inl is_last ↦
+              ap (λ own. load 8 (home_address (restaged this stage) own) later.bytes) is_last.0
+              ∙ has_buffer
+                  (ap (λ own. is_open (local_repr stage.plan own)) (sym is_last.0) ∙ is_buffer)
+              ∙ sym is_last.1
+          | inr is_other ↦
+              same_word _ k.bytes later.bytes (λ a is_in. omega only (writes a, is_in, limits,
+                new_home each inside.0, open_home (local_repr stage.plan each) is_buffer,
+                depth_grows stage.plan (suc each) local (omega only (inside, is_other))))
+              ∙ so_far.has_buffers each (omega only (inside, is_other)) is_buffer
+              ∙ sym is_other.1
+        ];
+        are_disjoint = λ a b inside. elim (which b) [
+          | inl is_last ↦
+              omega only
+                (is_last, which a, inside, limits, so_far.is_inner a (omega only (inside, is_last)))
+          | inr is_other ↦
+              omega only
+                (is_other, which a, inside, so_far.are_disjoint a b (omega only (inside, is_other)))
+        ];
+      }
+
+  mod _ {table : ℕ} {k : Kept}
+      (all_done : Allocated stage outer old table (local_count (restaged this stage)) k) (word : ℕ)
+      (was_table : (word < 2 ^ 64)
+        × (this.plan.instantiates ≡ true → word ≡ outer.places.own_table)) where
+    abbrev between : (a : ℕ) → Bool
+    between a = leb outer.bottom a && (ltb a outer.places.bottom || outer.places.is_between a)
+
+    -- An outer buffer is above all that the scope adds.
+    buffer_cases : (local : Local)
+        → local < local_count (restaged this stage)
+        → ((local < local_count this)
+            × (all_done.buffer local ≡ outer.places.buffer local)
+            × (buffer_size (restaged this stage) local ≡ buffer_size this local)
+            × (room_size (restaged this stage) local ≤ room_size this local)
+            × (outer.places.bottom + room_size this local ≤ outer.places.buffer local)
+            × (outer.places.buffer local + buffer_size this local + this.plan.greatest_depth
+                ≤ frame_base this))
+          ⊎ ((local_count this ≤ local)
+              × (k.rsp + room_size (restaged this stage) local ≤ all_done.buffer local)
+              × (all_done.buffer local + buffer_size (restaged this stage) local ≤ outer.bottom))
+    buffer_cases local exists =
+        by_test (ltb local (local_count this))
+          (λ is_less.
+            let is_old : local < local_count this = grind_qf only is_less in
+            inl (is_old, all_done.is_outer local is_old, same_buffer_size it local is_old,
+              smaller_room it local is_old, (outer.places.has_buffer local is_old).0,
+              (outer.places.has_buffer local is_old).1))
+          λ is_not.
+            let is_new : local_count this ≤ local = grind_qf only is_not in
+            inr (omega only (is_new, all_done.is_inner local (is_new, exists)))
+
+    abbrev inner_places : Places (restaged this stage)
+    inner_places = record {
+      bottom = k.rsp;
+      buffer = all_done.buffer;
+      word = all_done.buffer;
+      is_between = between;
+      own_table = table;
+      seen = shared.tables.view;
+      has_started = it.has_started;
+      has_result =
+          ap (concrete (the_context (restaged this stage))) it.same_result
+          ∙ keeps_type (the_declarations this).target stage.environment this.environment it.extends
+              this.plan.f.result _ outer.places.has_result;
+      has_signature = outer.places.has_signature ∙ sym it.same_signature;
+      has_reprs = it.has_reprs;
+      spares_are_closed = it.are_closed;
+      is_ordered = omega only (all_done.has_registers, room_order);
+      has_locals = omega only room_order;
+      has_buffer = λ local exists.
+          omega only (buffer_cases local exists, all_done.has_registers, room_order);
+      are_disjoint = λ a b is_before exists.
+          let first = buffer_cases a (omega only (is_before, exists)) in
+          elim (buffer_cases b exists) [
+            | inl is_old ↦
+                omega only
+                  (is_old, first, is_before, outer.places.are_disjoint a b is_before is_old.0)
+            | inr is_new ↦ elim first [
+              | inl is_old ↦ omega only (is_old, is_new, room_order)
+              | inr also_new ↦ inl (all_done.are_disjoint a b (also_new.0, is_before, exists))
+            ]
+          ];
+      finds_alone = λ _ _ _ _. refl;
+      finds_pooled = λ local _ _ pooled _.
+          absurd (cc only (pooled, is_alone stage.plan local (inl (omega only room_order))));
+      are_whole = λ local a exists inside. elim (buffer_cases local exists) [
+        | inl is_old ↦
+            let is_above : outer.places.bottom ≤ a = omega only (is_old, inside) in
+            grind_qf only
+              (is_above, outer.places.are_whole local a is_old.0 (omega only (is_old, inside)))
+        | inr is_new ↦
+            let is_below : a < outer.bottom = omega only (is_new, inside) in grind_qf only is_below
+      ];
+    }
+
+    abbrev the_inner : Scope (restaged this stage)
+    the_inner = with_places stage outer inner_places k.rsp
+
+    is_inner_scope : IsScope the_inner
+    is_inner_scope = record {
+      has_depth = omega only room_order;
+      has_bottom = omega only all_done.has_registers;
+      has_blocks = λ id part is_block.
+          omega only
+            (frame.is_scope.has_blocks id part is_block, room_order, all_done.has_registers);
+      has_pinned = λ a n is_pinned.
+          let (is_taken, is_apart) = frame.is_scope.has_pinned a n is_pinned in
+          (omega only (is_taken, room_order, all_done.has_registers), is_apart);
+      has_outcome = λ _ never. absurd (cc only never);
+      spares_buffers = λ a among.
+          let is_vacant : IsVacant outer a =
+            by_test (leb outer.bottom a)
+              (λ is_above. frame.is_scope.spares_buffers a (grind_qf only (is_above, among.2),
+                omega only (among.1, room_order), grind_qf only (is_above, among.2)))
+              λ is_not.
+                let is_below : a < outer.bottom = grind_qf only is_not in
+                untaken_is_vacant outer frame.is_scope a (omega only (is_below, room_order)) in
+          record { no_pin = is_vacant.no_pin; no_block = is_vacant.no_block };
+    }
+
+    outer_home : (local : Local) (term : TermIndex)
+        → local_repr this.plan local ≡ open_repr term
+        → (frame_base this ≤ home_address this local + own_depth this)
+          × (home_address this local + 24 ≤ frame_base this)
+    outer_home local term is = omega only (home_bounds this.plan local, ap home_size is, room_order,
+        depth_grows this.plan (suc local) (local_count this) (it.were_closed local term is))
+
+    outer_word : (local : Local) (term : TermIndex)
+        → local_repr this.plan local ≡ open_repr term
+        → outer.places.word local ≡ outer.places.buffer local
+    outer_word local term is =
+        outer.places.finds_alone local term is
+          (is_alone this.plan local (inl (omega only room_order)))
+
+    comes_out : (inside : Locals) (later : Shared) (bytes : ℕ → ℕ)
+        → IsWellFormed this.host.setting later.memory bytes
+        → IsFrame the_inner inside later bytes
+        → IsFrame outer
+            (only_first (local_count this) inside)
+            later
+            (stored 8 (frame_base this - 8) word bytes)
+    comes_out inside later bytes well_formed inner =
+        let new = stored 8 (frame_base this - 8) word bytes in
+        let writes = stored_or_same 8 (frame_base this - 8) word bytes in
+        let stays =
+          λ (start : ℕ) (is_apart : (start + 16 ≤ frame_base this) ⊎ (frame_base this ≤ start)).
+            same_word start bytes new
+              λ a is_in. omega only (writes a, is_in, is_apart, room_order) in
+        record {
+          is_scope = frame.is_scope;
+          in_frame = in_frame_after_private inner new λ a. elim (writes a) [
+            | inl same ↦ inl same
+            | inr is_in ↦
+                inr
+                  (is_unreachable inner well_formed a (inl (inl (omega only (is_in, room_order)))),
+                    omega only (is_in, room_order))
+          ];
+          has_tables = inner.has_tables;
+          has_seen = frame.has_seen then inner.has_seen;
+          has_return_address = stays _ (omega only) ∙ inner.has_return_address;
+          saves_rbp = stays _ (omega only) ∙ inner.saves_rbp;
+          has_own_table = λ instantiates.
+              let (_, is_instance) = frame.has_own_table instantiates in
+              (omega only (load-stored 8 (frame_base this - 8) word bytes, was_table.0,
+                  was_table.1 instantiates),
+                still_instance this inner.has_seen _ is_instance);
+          has_result_address = λ has_address.
+              stays (frame_base this - 16) (omega only room_order)
+              ∙ inner.has_result_address
+                  (ap (λ (own : Signature). own.result) it.same_signature ∙ has_address);
+          has_buffers = λ local term is.
+              let is_old = open_exists outer local (ap is_open is) in
+              stays (home_address this local) (omega only (outer_home local term is))
+              ∙ ap (λ a. load 8 a bytes) (sym (same_home it local is_old))
+              ∙ inner.has_buffers local term (same_repr it local is_old ∙ is)
+              ∙ all_done.is_outer local is_old
+              ∙ sym (outer_word local term is);
+          has_pinned = λ a n is_pinned. omega only (writes a, inner.has_pinned a n is_pinned,
+              (frame.is_scope.has_pinned a n is_pinned).0, room_order);
+          has_advanced = λ early is_since.
+              let advances = inner.has_advanced early is_since in
+              record { memory = advances.memory; tables = advances.tables };
+          keeps_rooms = λ lends. absurd (cc only (lends, it.keeps_spares));
+          has_values = λ local value is_set.
+              let is_old : local < local_count this = grind_qf only is_set in
+              value_comes_out it outer the_inner local is_old (all_done.is_outer local is_old)
+                frame.is_scope
+                (still_has_value inner later new advances_reflexive local value
+                  (grind_qf only is_set)
+                  (λ a is_in. omega only (writes a, (local_is_own the_inner local a is_in).1))
+                  (elim [
+                    | inl never ↦ absurd (cc only never)
+                    | inr lent ↦
+                        absurd (omega only (has_room it, (lent_facts stage.plan local lent).0))
+                  ]));
+        }
+
+    pub goes_in : {bytes : ℕ → ℕ}
+        → IsWellFormed this.host.setting shared.memory bytes
+        → IsInstance this.host.linking.executable shared.tables.view table stage.plan
+            (the_context (restaged this stage))
+        → (wide : Widened stage outer word k.rsp) × Ready
+            (with_places stage outer wide.places k.rsp)
+            k.rsp locals shared k
+    goes_in well_formed is_instance =
+        let stays =
+          λ (start : ℕ)
+              (is_apart : ((frame_base this ≤ start + own_depth this)
+                  × (start + 16 ≤ frame_base this))
+                ⊎ (frame_base this ≤ start)).
+            same_word start old k.bytes
+              λ a is_in. omega only (all_done.changes a, is_in, is_apart) in
+        (record { places = inner_places; forget = comes_out },
+          record {
+            frame = record {
+              is_scope = is_inner_scope;
+              in_frame = in_frame_after_private frame k.bytes λ a. elim (all_done.changes a) [
+                | inl same ↦ inl same
+                | inr is_in ↦ inr (room_is_private well_formed a (omega only (is_in, room_order)),
+                    omega only is_in)
+              ];
+              has_tables = frame.has_tables;
+              has_seen = same_view _;
+              has_return_address = stays _ (omega only) ∙ frame.has_return_address;
+              saves_rbp = stays _ (omega only) ∙ frame.saves_rbp;
+              has_own_table = λ _. (all_done.has_table, is_instance);
+              has_result_address = λ has_address.
+                  stays (frame_base this - 16) (omega only room_order)
+                  ∙ frame.has_result_address
+                      (ap (λ (own : Signature). own.result) (sym it.same_signature) ∙ has_address);
+              has_buffers = λ local term is.
+                  let exists = open_exists the_inner local (ap is_open is) in
+                  elim (buffer_cases local exists) [
+                    | inl is_old ↦
+                        let was = sym (same_repr it local is_old.0) ∙ is in
+                        ap (λ a. load 8 a k.bytes) (same_home it local is_old.0)
+                        ∙ stays (home_address this local) (omega only (outer_home local term was))
+                        ∙ frame.has_buffers local term was
+                        ∙ outer_word local term was
+                        ∙ sym is_old.1
+                    | inr is_new ↦ all_done.has_buffers local (is_new.0, exists) (ap is_open is)
+                  ];
+              has_pinned = λ a n is_pinned. omega only (all_done.changes a,
+                  frame.has_pinned a n is_pinned, (frame.is_scope.has_pinned a n is_pinned).0,
+                  room_order);
+              has_advanced = λ early is_since.
+                  let advances = frame.has_advanced early is_since in
+                  record { memory = advances.memory; tables = advances.tables };
+              keeps_rooms = λ _ _ never. absurd (cc only never);
+              has_values = λ local value is_set.
+                  let is_old =
+                    (frame.has_values local value is_set).can_hold.is_own it.keeps_spares in
+                  value_goes_in it outer the_inner local is_old (all_done.is_outer local is_old)
+                    refl
+                    (still_has_value frame shared k.bytes advances_reflexive local value is_set
+                      (λ a is_in. omega only (all_done.changes a,
+                        (local_is_own outer local a is_in).1,
+                        local_is_early outer local (local_count this) a is_old is_in, room_order))
+                      (elim [
+                        | inl is_out ↦ absurd (
+                            omega only (has_room it, it.fits,
+                              (placed_facts this.plan local
+                                (frame.is_scope.has_outcome local is_out).0).0))
+                        | inr lent ↦
+                            absurd (
+                              omega only
+                                (has_room it, it.fits, (lent_facts this.plan local lent).0))
+                      ]));
+            };
+            has_rsp = omega only all_done.has_registers;
+            has_rbp = all_done.has_registers.3;
+            keeps_others = all_done.keeps_others;
+          })

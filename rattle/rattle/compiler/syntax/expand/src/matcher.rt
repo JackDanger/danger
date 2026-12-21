@@ -1,0 +1,153 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Matches a call against a rule. It follows every way through the rule at once, and never backtracks.
+
+ghost { from Rattle.expansion.specs.Arguments use AreRead };
+
+use crate::arguments::Arguments;
+use crate::bindings::{Event, Matched};
+use crate::fragment::{fragment_end, take};
+use crate::program::{Place, Step};
+use crate::rules::{Macro, Rule, Variable};
+use crate::token::{Cursor, Tokens};
+use crate::{Error, Fuel};
+use syntax::{Kind, Origin, TokenKind};
+
+/// One way through the rule.
+#[derive(Clone, Copy)]
+struct Way<'r> {
+    place: Place<'r>,
+    /// The index of its latest event.
+    latest: Option<usize>,
+}
+
+impl<'r> Way<'r> {
+    fn to(self, place: Place<'r>) -> Way<'r> {
+        Way {
+            place,
+            latest: self.latest,
+        }
+    }
+}
+
+/// The events of all the ways, each with the index of the one before it on its way.
+#[derive(Drop)]
+struct History<'a> {
+    events: Vec<(Event<'a>, Option<usize>)>,
+}
+
+impl<'a> History<'a> {
+    fn record<'r>(&mut self, way: Way<'r>, event: Event<'a>) -> Way<'r> {
+        let latest = Some(self.events.len());
+        self.events.push((event, way.latest));
+        Way {
+            place: way.place,
+            latest,
+        }
+    }
+
+    /// The events of one way.
+    fn of(mut self, way: Way<'_>) -> Matched<'a> {
+        let (mut taken, mut wanted) = (Matched::new(), way.latest);
+        while let Some((event, earlier)) = self.events.pop() {
+            if wanted == Some(self.events.len()) {
+                taken.add_earlier(event);
+                wanted = earlier;
+            }
+        }
+        taken
+    }
+}
+
+/// What only one way may do at a token.
+#[derive(Clone, Copy)]
+enum Claim {
+    /// With where the fragment ends.
+    Take(Variable, usize),
+    Finish,
+}
+
+pub(crate) fn match_rule<'a>(
+    called: &Macro,
+    rule: &Rule,
+    arguments: &'a Arguments<'_>,
+    fuel: &mut Fuel,
+) -> Result<Option<Matched<'a>>, Error>
+    requires { AreRead arguments.now }
+{
+    let mut ways = vec![Way {
+        place: rule.program.start(),
+        latest: None,
+    }];
+    let (mut moved, mut claims) = (Vec::new(), Vec::new());
+    let mut history = History { events: Vec::new() };
+    let (input, rules) = (&arguments.tokens, &called.tokens);
+    let mut token = input.at(0);
+
+    loop {
+        while let Some(way) = ways.pop() {
+            fuel.spend(1)?;
+            let Some((step, next)) = way.place.step() else {
+                if token.index == input.len() {
+                    claims.push((way, Claim::Finish));
+                }
+                continue;
+            };
+
+            let way = way.to(next);
+            match step {
+                Step::Jump(to) => ways.push(way.to(next.jump(to))),
+                Step::Fork(to) => ways.extend_from_slice(&[way, way.to(next.jump(to))]),
+                Step::Enter(group) => ways.push(history.record(way, Event::Enter(group))),
+                Step::Iterate(group) => ways.push(history.record(way, Event::Iterate(group))),
+                Step::Token(wanted) => {
+                    if is_same(input, token, rules, rules.at(wanted)) {
+                        moved.push(way);
+                    }
+                }
+                Step::Variable(variable) => {
+                    let fragment = called.fragment_of(variable);
+                    if let Some(end) = fragment_end(fragment, arguments, token, fuel)? {
+                        claims.push((way, Claim::Take(variable, end)));
+                    }
+                }
+            }
+        }
+
+        match claims.pop() {
+            None if moved.is_empty() => return Ok(None),
+            None => {
+                std::mem::swap(&mut ways, &mut moved);
+                token = input.at(token.index + 1);
+            }
+            Some(_) if !claims.is_empty() || !moved.is_empty() => {
+                return Err(Error::AmbiguousMatch);
+            }
+            Some((way, Claim::Finish)) => return Ok(Some(history.of(way))),
+            Some((way, Claim::Take(variable, end))) => {
+                let value = take(variable.fragment, arguments, end, &mut token);
+                ways.push(history.record(way, Event::Bind(variable, value)));
+            }
+        }
+    }
+}
+
+/// Marks don't count here, but a `$crate` isn't a `crate`.
+fn is_same(input: &Tokens, token: Cursor, rules: &Tokens, wanted: Cursor) -> bool {
+    use TokenKind::{Crate, Identifier, Lifetime, Number, Quoted, Reserved, Unknown};
+
+    match token.kind {
+        // A `.rs` file's name may be a keyword in the rules.
+        _ if token.kind != wanted.kind && token.kind != Kind::Plain(Identifier) => false,
+        Kind::Plain(Crate) => {
+            let is_plain = input.origin(token.index) == Origin::Source;
+            is_plain == (rules.origin(wanted.index) == Origin::Source)
+        }
+        Kind::Plain(Identifier | Lifetime | Number | Quoted | Reserved | Unknown) => {
+            input.spelling(token.index) == rules.spelling(wanted.index)
+        }
+        Kind::Plain(_) => token.starts_pair() == wanted.starts_pair(),
+        Kind::Open(_) | Kind::Close => false,
+    }
+}

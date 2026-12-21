@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A toy processor. A call saves every register, and a return restores all but the result.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use
+    Access, Cpu, Encoding, Image, Processor, Rights, Setting, atomic, function, plain, reads,
+    updates, writes
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use binary64
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Floats use is_pattern
+from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bool, byte, int, maybe_nan, ptr, to_function, unit
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Arguments go in the first three, and a result in the first.
+pub data Register : Type 0 where
+  r0 r1 r2 sp : Register
+
+pub data Instruction : Type 0 where
+  constant : Register → ℕ → Instruction
+  move increment : (to from : Register) → Instruction
+  read_memory write_memory exchange : (size : ℕ) (address value : Register) → Instruction
+  exchange_if : (size : ℕ) (address expected value : Register) → Instruction
+  jump call_address : (target : ℕ) → Instruction
+  jump_if_zero : Register → (target : ℕ) → Instruction
+  jump_if_equal : (a b : Register) (target : ℕ) → Instruction
+  call_register : Register → Instruction
+  take_stack : Instruction  -- takes a byte of stack, or aborts
+  return : Instruction
+
+pub record Window : Type 0 where
+  pub pc : ℕ
+  pub r0 : ℕ
+  pub r1 : ℕ
+  pub r2 : ℕ
+  pub sp : ℕ
+  pub limit : ℕ
+
+pub record Registers : Type 0 where
+  pub now : Window
+  pub saved : List Window
+
+abbrev pub abort_address : ℕ
+abort_address = 100
+
+abbrev pub digit : (word index : ℕ) → ℕ
+digit word zero = word % 256
+digit word (suc index) = digit (word / 256) index
+
+abbrev pub from_digits : (size : ℕ) → (ℕ → ℕ) → ℕ
+from_digits zero _ = 0
+from_digits (suc size) each = each 0 + 256 * from_digits size λ i. each (suc i)
+
+abbrev pub read_word : (bytes : ℕ → ℕ) (address size : ℕ) → ℕ
+read_word bytes address size = from_digits size λ i. bytes (address + i)
+
+abbrev pub write_word : (bytes : ℕ → ℕ) (address size word : ℕ) → ℕ → ℕ
+write_word bytes address size word other =
+    cond (in_range (range address size) other) (digit word (other - address)) (bytes other)
+
+abbrev pub restored : (saved : List Window) (result : ℕ) → Registers
+restored (caller ∷ rest) result = record { now = record caller { r0 = result }; saved = rest }
+restored [] result = record {
+  now = record { pc = 0; r0 = result; r1 = 0; r2 = 0; sp = 0; limit = 0 };
+  saved = [];
+}
+
+abbrev pub get : Register → Cpu Registers → ℕ
+get r0 cpu = cpu.registers.now.r0
+get r1 cpu = cpu.registers.now.r1
+get r2 cpu = cpu.registers.now.r2
+get sp cpu = cpu.registers.now.sp
+
+abbrev pub put : Register → ℕ → Cpu Registers → Cpu Registers
+put r0 word cpu = record cpu { registers.now.r0 = word }
+put r1 word cpu = record cpu { registers.now.r1 = word }
+put r2 word cpu = record cpu { registers.now.r2 = word }
+put sp word cpu = record cpu { registers.now.sp = word }
+
+abbrev pub go_to : (target : ℕ) → Cpu Registers → Cpu Registers
+go_to target cpu = record cpu { registers.now.pc = target }
+
+abbrev pub advance : Cpu Registers → Cpu Registers
+advance cpu = go_to (cpu.registers.now.pc + 1) cpu
+
+abbrev pub save : Cpu Registers → Cpu Registers
+save cpu = record cpu { registers.saved = cpu.registers.now ∷ cpu.registers.saved }
+
+-- The program counter has already advanced.
+abbrev pub effect : Instruction → Cpu Registers → Cpu Registers
+effect (constant to word) cpu = put to word cpu
+effect (move to from) cpu = put to (get from cpu) cpu
+effect (read_memory size address value) cpu =
+    put value (read_word cpu.bytes (get address cpu) size) cpu
+effect (write_memory size address value) cpu = record cpu {
+  bytes = write_word cpu.bytes (get address cpu) size (get value cpu);
+}
+effect (exchange size address value) cpu =
+    put value (read_word cpu.bytes (get address cpu) size)
+      (record cpu { bytes = write_word cpu.bytes (get address cpu) size (get value cpu) })
+effect (exchange_if size address expected value) cpu =
+    let old = read_word cpu.bytes (get address cpu) size in
+    put value old (record cpu {
+      bytes =
+          cond (eqb old (get expected cpu))
+            (write_word cpu.bytes (get address cpu) size (get value cpu)) cpu.bytes;
+    })
+effect (increment to from) cpu = put to (get from cpu + 1) cpu
+effect (jump_if_equal a b target) cpu = cond (eqb (get a cpu) (get b cpu)) (go_to target cpu) cpu
+effect (jump target) cpu = go_to target cpu
+effect (call_address target) cpu = go_to target (save cpu)
+effect (jump_if_zero tested target) cpu = cond (eqb (get tested cpu) 0) (go_to target cpu) cpu
+effect (call_register target) cpu = go_to (get target cpu) (save cpu)
+effect take_stack cpu =
+    cond (ltb cpu.registers.now.limit (get sp cpu)) (put sp (get sp cpu - 1) cpu)
+      (go_to abort_address cpu)
+effect return cpu = record cpu { registers = restored cpu.registers.saved (get r0 cpu) }
+
+abbrev pub access_of : Instruction → Cpu Registers → Option Access
+access_of (read_memory size address _) cpu = some (reads (range (get address cpu) size))
+access_of (write_memory size address _) cpu = some (writes (range (get address cpu) size))
+access_of (exchange size address _) cpu = some (updates (range (get address cpu) size))
+access_of (exchange_if size address _ _) cpu = some (updates (range (get address cpu) size))
+access_of _ _ = none
+
+abbrev pub Permits : Rights → Option Access → Type 0
+Permits (plain _ _) none = Unit
+Permits (plain readable _) (some (reads part)) =
+    (i : ℕ) → i < part.size → readable (part.start + i) ≡ true
+Permits (plain _ writable) (some (writes part)) =
+    (i : ℕ) → i < part.size → writable (part.start + i) ≡ true
+Permits (plain _ _) (some (updates _)) = ⊥
+Permits (atomic expected) actual = actual ≡ some expected
+
+abbrev pub fetch : List Instruction → Cpu Registers → Instruction
+fetch code cpu = get_or code cpu.registers.now.pc (jump cpu.registers.now.pc)
+
+abbrev pub execute : List Instruction → Cpu Registers → Cpu Registers
+execute code cpu = effect (fetch code cpu) (advance cpu)
+
+-- A sign and a magnitude.
+abbrev pub word_of : ℤ → ℕ
+word_of (pos n) = n
+word_of (negsuc n) = 2 ^ 63 + suc n
+
+pub data Represents (encoding : Encoding) : Value → (word : ℕ) → Type 0 where
+  nothing : {word : ℕ} → Represents encoding unit word
+  flag : (b : Bool) → Represents encoding (bool b) (cond b 1 0)
+  integer : {ty : IntTy} (n : ℤ) → Represents encoding (int ty n) (word_of n)
+  reference : (pointer : Pointer)
+      → encoding (byte 0 pointer.provenance) 0
+      → Represents encoding (ptr pointer) pointer.address
+  any_nan : (bits : ℕ)
+      → is_pattern binary64 bits ≡ true
+      → nan_bits binary64 bits ≡ true
+      → Represents encoding (maybe_nan binary64 none) bits
+
+pub data Arguments (encoding : Encoding) (first second third : ℕ) : List Value → Type 0 where
+  no_arguments : Arguments encoding first second third []
+  one : {a : Value} → Represents encoding a first → Arguments encoding first second third [ a ]
+  two : {a b : Value}
+      → Represents encoding a first
+      → Represents encoding b second
+      → Arguments encoding first second third [ a, b ]
+  three : {a b c : Value}
+      → Represents encoding a first
+      → Represents encoding b second
+      → Represents encoding c third
+      → Arguments encoding first second third [ a, b, c ]
+
+-- A function pointer is the address of its code.
+abbrev pub PointsToCode : Image → Provenance → Type 0
+PointsToCode image (to_function origin callee) =
+    (result : Concrete) → image.entry (function callee result 0) ≡ some origin
+PointsToCode _ _ = ⊥
+
+abbrev pub no_cache : Image → Cache (Unit {0})
+no_cache image = record {
+  empty = tt;
+  bytes = λ _ _. 0;
+  Update = λ _ _ _. ⊥;
+  is_fixed = λ _ _. false;
+  Describes = λ _. PointsToCode image;
+  stays_fixed = λ _ _ _ _ never. absurd never;
+  stays_described = λ _ _ _ _ never. absurd never;
+}
+
+abbrev pub HasStack : Setting → Window → Type 0
+HasStack setting now = setting.stack.start ≤ now.limit × now.sp ≤ end_of setting.stack
+
+abbrev pub toy : (code : List Instruction) → Processor
+toy code = record {
+  Registers = Registers;
+  program_counter = λ registers. registers.now.pc;
+  MayRun = λ _ rights cpu. Permits rights (access_of (fetch code cpu) cpu);
+  Step = λ _ _ before after. execute code before ≡ after;
+  Passes = λ setting _ encoding _ _ arguments cpu.
+      Arguments encoding (get r0 cpu) (get r1 cpu) (get r2 cpu) arguments
+      × HasStack setting cpu.registers.now;
+  Returns = λ _ encoding _ _ start result cpu.
+      (word : ℕ) × Represents encoding result word
+      × (restored start.registers.saved word ≡ cpu.registers);
+  frame_top = λ _ _ _. get sp;
+  is_lent = λ _ _ _ _ _. false;
+  Tables = Unit;
+  cache = λ _. no_cache;
+}

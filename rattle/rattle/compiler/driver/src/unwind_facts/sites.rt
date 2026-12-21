@@ -1,0 +1,443 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which of a body's MIR calls may pop a linear value, in the order of a walk of its MIR that
+//! enters each `Cond`, `Switch`, `Loop`, `Block` and `WithStorage` where it stands. Each call is
+//! keyed by the body statement whose lowering wrote it, and gets the linear places that may be full
+//! at that statement (Danger's `proofs/src/Barriers.antt`, `call_keys_agree` and
+//! `barrier_facts_agree`).
+
+use base::ItemId;
+use body::{Body, Operand, Place, Point, Ranged, Rvalue, Statement, Variable};
+use known::Function;
+use lower::{Context, Erasure};
+use mir::AllStatements;
+use std::collections::{HashMap, HashSet};
+use types::{Access, Head, Ty};
+use body::Step;
+
+/// What unwinding through one MIR call may pop.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub(crate) enum Site {
+    Passes,
+    Barrier,
+    /// A barrier where any of these MIR type parameters is given a linear type.
+    Params(Vec<u32>),
+}
+
+/// The state keeps one bit for each linear place.
+const MOST_LINEAR: usize = 64;
+
+/// `None` if the body has a statement whose calls it cannot key, so that the whole body stays a
+/// barrier.
+pub(crate) fn sites_of(
+    admitted: Function<'_>,
+    linear: &[Place],
+    drop_needs: &HashMap<ItemId, Vec<u32>>,
+) -> Option<Vec<Site>> {
+    if linear.len() > MOST_LINEAR {
+        return None;
+    }
+    let function = admitted.body();
+    let erasure = Erasure::of_function(admitted).ok()?;
+    let kinds = kinds_of(function, &erasure, linear, drop_needs);
+    let point_count = function.on_cancel().end().index() as usize;
+    let mut flow = Flow {
+        function,
+        linear,
+        full_at: vec![0; point_count],
+        targets: Vec::new(),
+        is_keyed: true,
+    };
+    let mut state = 0;
+    for index in 0..function.parameter_count() {
+        state |= flow.overlapping(function.places().of(Variable::from_index(index)));
+    }
+    flow.body(function.body(), Some(state));
+    if !flow.is_keyed {
+        return None;
+    }
+    let mut sites = Vec::new();
+    let mut writer = Writer {
+        admitted,
+        erasure: &erasure,
+        function,
+        full_at: &flow.full_at,
+        kinds: &kinds,
+    };
+    writer.body(function.body(), &mut sites)?;
+    Some(sites)
+}
+
+/// For each linear place, the MIR type parameters whose droppability makes its type droppable,
+/// or `None` if it is linear whatever the instance.
+fn kinds_of(
+    function: Ranged<'_>,
+    erasure: &Erasure,
+    linear: &[Place],
+    drop_needs: &HashMap<ItemId, Vec<u32>>,
+) -> Vec<Option<Vec<u32>>> {
+    let mut kinds = Vec::with_capacity(linear.len());
+    for &place in linear {
+        let mut params = Vec::new();
+        let mut seen = HashSet::new();
+        let ty = function.places().ty(place);
+        if collect_drop_params(function, erasure, drop_needs, ty, &mut seen, &mut params) {
+            params.sort();
+            params.dedup();
+            kinds.push(Some(params));
+        } else {
+            kinds.push(None);
+        }
+    }
+    kinds
+}
+
+fn collect_drop_params(
+    function: Ranged<'_>,
+    erasure: &Erasure,
+    drop_needs: &HashMap<ItemId, Vec<u32>>,
+    ty: Ty,
+    seen: &mut HashSet<Ty>,
+    out: &mut Vec<u32>,
+) -> bool {
+    if !seen.insert(ty) {
+        return true;
+    }
+    let table = function.table();
+    match table.head_at(ty) {
+        Head::Parameter(index) => match erasure.parameter_term(index) {
+            Some(term) => {
+                out.push(term);
+                true
+            }
+            None => false,
+        },
+        Head::Scalar(_)
+        | Head::Never
+        | Head::Pointer { .. }
+        | Head::Function { .. }
+        | Head::MaybeUninit
+        | Head::Reference(Access::Shared | Access::Unique) => true,
+        Head::Reference(_) => table
+            .children_at(ty)
+            .first()
+            .is_some_and(|&inner| collect_drop_params(function, erasure, drop_needs, inner, seen, out)),
+        Head::Tuple | Head::Array => table
+            .children_at(ty)
+            .iter()
+            .all(|&child| collect_drop_params(function, erasure, drop_needs, child, seen, out)),
+        Head::Named(type_id) => {
+            let Some(needs) = drop_needs.get(&type_id) else {
+                return false;
+            };
+            let children = table.children_at(ty);
+            needs.iter().all(|&pos| {
+                children
+                    .get(pos as usize)
+                    .is_some_and(|&child| collect_drop_params(function, erasure, drop_needs, child, seen, out))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn statements_of(function: Ranged<'_>, body: Body) -> Vec<Point> {
+    let (mut points, end) = (Vec::new(), body.end().index());
+    let mut point = body.start();
+    while point.index() < end {
+        points.push(point);
+        point = function.end_of(point);
+    }
+    points
+}
+
+/// Where an exit goes: the end of a block, or the top of a loop.
+#[derive(Drop)]
+struct Target {
+    joined: Option<u64>,
+}
+
+/// May-be-full sets: a branch joins its arms, and a loop's head is its entry joined with what each
+/// pass of its body brings back, until that adds nothing.
+#[derive(Drop)]
+struct Flow<'a> {
+    function: Ranged<'a>,
+    linear: &'a [Place],
+    /// By point, the linear places that may be full when its calls are made.
+    full_at: Vec<u64>,
+    targets: Vec<Target>,
+    is_keyed: bool,
+}
+
+impl<'a> Flow<'a> {
+    fn is_within(&self, outer: Place, place: Place) -> bool {
+        let places = self.function.places();
+        let mut at = place;
+        loop {
+            if at == outer {
+                return true;
+            }
+            match places.split(at) {
+                Some((parent, _)) => at = parent,
+                None => return false,
+            }
+        }
+    }
+
+    /// The linear places that are the place or are in it.
+    fn within(&self, place: Place) -> u64 {
+        let mut mask = 0;
+        for (bit, &linear) in self.linear.iter().enumerate() {
+            if self.is_within(place, linear) {
+                mask |= 1 << bit;
+            }
+        }
+        mask
+    }
+
+    /// Those that a write to the place may fill, which include any that it is in.
+    fn overlapping(&self, place: Place) -> u64 {
+        let mut mask = 0;
+        for (bit, &linear) in self.linear.iter().enumerate() {
+            if self.is_within(place, linear) || self.is_within(linear, place) {
+                mask |= 1 << bit;
+            }
+        }
+        mask
+    }
+
+    fn move_operand(&self, state: u64, operand: Operand) -> u64 {
+        match operand {
+            Operand::Move(variable) => state & !self.within(self.function.places().of(variable)),
+            Operand::Copy(_) | Operand::Constant(..) => state,
+        }
+    }
+
+    fn move_rvalue(&self, state: u64, value: Rvalue) -> u64 {
+        let function = self.function;
+        match value {
+            Rvalue::Operand(operand)
+            | Rvalue::Unary(_, operand)
+            | Rvalue::Cast(operand)
+            | Rvalue::Repeat(operand, _)
+            | Rvalue::ToSlice(operand, _) => self.move_operand(state, operand),
+            Rvalue::Binary(_, left, right) => self.move_operand(self.move_operand(state, left), right),
+            Rvalue::Construct(_, operands) => {
+                let mut state = state;
+                for &operand in function.operands(operands) {
+                    state = self.move_operand(state, operand);
+                }
+                state
+            }
+            Rvalue::Take(place) => state & !self.within(place),
+            Rvalue::Borrow(access, place)
+                if !matches!(access, Access::Shared | Access::Unique) && function.owns(place) =>
+            {
+                state & !self.within(place)
+            }
+            _ => state,
+        }
+    }
+
+    fn record(&mut self, point: Point, state: u64) {
+        self.full_at[point.index() as usize] |= state;
+    }
+
+    fn body(&mut self, body: Body, state: Option<u64>) -> Option<u64> {
+        let mut state = state;
+        for point in statements_of(self.function, body) {
+            state = self.statement(point, state);
+        }
+        state
+    }
+
+    fn statement(&mut self, point: Point, state: Option<u64>) -> Option<u64> {
+        let function = self.function;
+        let statement = *function.statement(point);
+        match statement {
+            Statement::Branch(condition, on_true, on_false) => {
+                let state = state.map(|it| self.move_operand(it, condition));
+                let first = self.body(on_true, state);
+                let second = self.body(on_false, state);
+                join(first, second)
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                let mut joined = None;
+                for arm in function.arms(arms) {
+                    joined = join(joined, self.body(arm.body(), state));
+                }
+                join(joined, self.body(otherwise, state))
+            }
+            Statement::Scope(variables, inner) => {
+                let mut state = state;
+                for &variable in function.variables(variables) {
+                    let emptied = self.within(function.places().of(variable));
+                    state = state.map(|it| it & !emptied);
+                }
+                self.body(inner, state)
+            }
+            Statement::Block(inner) => {
+                self.targets.push(Target { joined: None });
+                let end = self.body(inner, state);
+                let target = self.targets.pop().unwrap();
+                join(end, target.joined)
+            }
+            Statement::Loop(inner) => {
+                let Some(mut head) = state else {
+                    return None;
+                };
+                loop {
+                    self.targets.push(Target { joined: None });
+                    let end = self.body(inner, Some(head));
+                    let target = self.targets.pop().unwrap();
+                    let next = head | end.unwrap_or(0) | target.joined.unwrap_or(0);
+                    if next == head {
+                        return None;
+                    }
+                    head = next;
+                }
+            }
+            Statement::Exit(depth) => {
+                match self.targets.len().checked_sub(1 + depth as usize) {
+                    Some(index) => self.targets[index].joined = join(self.targets[index].joined, state),
+                    None => self.is_keyed = false,
+                }
+                None
+            }
+            Statement::Return(_) | Statement::Unreachable => None,
+            Statement::Await(..) => {
+                self.is_keyed = false;
+                None
+            }
+            Statement::Note(_) => state,
+            _ => {
+                let (at_calls, after) = self.leaf(statement, state?);
+                self.record(point, at_calls);
+                Some(after)
+            }
+        }
+    }
+
+    /// What is full when the statement's calls are made, and after it. A call's arguments are moved
+    /// into the callee, and its destination is written only when it returns. A drop's place is full
+    /// at its call.
+    fn leaf(&self, statement: Statement, state: u64) -> (u64, u64) {
+        let function = self.function;
+        let (at_calls, filled) = match statement {
+            Statement::Assign(to, value) => {
+                (self.move_rvalue(state, value), self.overlapping(function.places().of(to)))
+            }
+            Statement::Call(to, _, operands) => {
+                let mut state = state;
+                for &operand in function.operands(operands) {
+                    state = self.move_operand(state, operand);
+                }
+                (state, self.overlapping(function.places().of(to)))
+            }
+            Statement::Write(place, value) | Statement::Replace(place, value, _) => {
+                (self.move_operand(state, value), self.overlapping(place))
+            }
+            Statement::Drop(place, _) => return (state, state & !self.within(place)),
+            Statement::Unpack(place, unpacked) => {
+                let mut next = state & !self.within(place);
+                let places = function.places();
+                for (bit, &linear) in self.linear.iter().enumerate() {
+                    let mut at = linear;
+                    while let Some((parent, step)) = places.split(at) {
+                        if parent == place
+                            && matches!(step, Step::Payload { variant, .. } if variant == unpacked)
+                        {
+                            next |= 1 << bit;
+                            break;
+                        }
+                        at = parent;
+                    }
+                }
+                return (state, next);
+            }
+            _ => (state, 0),
+        };
+        (at_calls, at_calls | filled)
+    }
+}
+
+fn join(first: Option<u64>, second: Option<u64>) -> Option<u64> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(a | b),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+/// Writes one site for each MIR call, in the walk's order.
+#[derive(Drop)]
+struct Writer<'a> {
+    admitted: Function<'a>,
+    erasure: &'a Erasure,
+    function: Ranged<'a>,
+    full_at: &'a [u64],
+    kinds: &'a [Option<Vec<u32>>],
+}
+
+impl<'a> Writer<'a> {
+    fn body(&mut self, body: Body, out: &mut Vec<Site>) -> Option<()> {
+        let function = self.function;
+        for point in statements_of(function, body) {
+            match *function.statement(point) {
+                Statement::Scope(_, inner) | Statement::Block(inner) | Statement::Loop(inner) => {
+                    self.body(inner, out)?
+                }
+                Statement::Branch(_, on_true, on_false) => {
+                    self.body(on_true, out)?;
+                    self.body(on_false, out)?;
+                }
+                Statement::Switch(_, arms, otherwise) => {
+                    for arm in function.arms(arms) {
+                        self.body(arm.body(), out)?;
+                    }
+                    self.body(otherwise, out)?;
+                }
+                Statement::Await(..) => return None,
+                Statement::Exit(_) | Statement::Note(_) | Statement::Unreachable | Statement::Return(_) => {}
+                _ => {
+                    let lowered = Context::statement(self.admitted, self.erasure, point).ok()?;
+                    let count = AllStatements::new(lowered.as_body())
+                        .filter(|statement| matches!(statement, mir::Statement::Call(..)))
+                        .count();
+                    let site = self.site(self.full_at[point.index() as usize]);
+                    for _ in 0..count {
+                        out.push(site.clone());
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn site(&self, full: u64) -> Site {
+        if full == 0 {
+            return Site::Passes;
+        }
+        let mut parameters = Vec::new();
+        for (bit, kind) in self.kinds.iter().enumerate() {
+            if full & (1 << bit) == 0 {
+                continue;
+            }
+            match kind {
+                Some(needed) => {
+                    for &parameter in needed {
+                        parameters.push(parameter);
+                    }
+                }
+                None => return Site::Barrier,
+            }
+        }
+        if parameters.is_empty() {
+            return Site::Passes;
+        }
+        parameters.sort();
+        parameters.dedup();
+        Site::Params(parameters)
+    }
+}

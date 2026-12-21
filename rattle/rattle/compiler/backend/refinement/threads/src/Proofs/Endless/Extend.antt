@@ -1,0 +1,279 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Any finite run of a safe program goes on as a fair one. So a pass that keeps to what MIR allows
+-- of whole runs also keeps to what it may show of a run that is cut short.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Behavior, HangingCalls, MayAsk, Shows, Snapshot, Status, at_most, has_aborted, has_exited,
+    has_returned, is_deadlocked, is_running, refusals_in, takes_at_most
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage_after
+from RattleDenotation.Platform use Event, SystemRequest, requested
+from RattleInstances.Behavior use Explains, Explanation, IsSafe, Source, StartsIn
+from RattleInstances.Budget use usage
+from RattleInstances.Fairness use IsFair, Run, mover
+from RattleInstances.Machine use Step, Steps, first_step, no_steps
+from RattleInstances.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use int
+from RattleMachine.Fairness use MayHang, in_calls
+from RattleMachine.Machine use State, aborted, halted, returned, running, stopped, trace_of
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Proofs.Endless.Turns use IsTurn, turn
+from RattleThreads.Proofs.Forward use IsAlike
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map
+from std.Path use ap, refl, subst, transport, ◌∙◌, ◌≡◌
+
+-- ## Whose turn it is
+
+-- Each round counts down from one higher than the last.
+abbrev tick : ℕ × ℕ → ℕ × ℕ
+tick (zero, round) = (suc round, suc round)
+tick (suc left, round) = (left, round)
+
+abbrev counter : (time : ℕ) → ℕ × ℕ
+counter zero = (0, 0)
+counter (suc time) = tick (counter time)
+
+counts_down : (gap now left round : ℕ)
+    → counter now ≡ (gap + left, round)
+    → (later : ℕ) × gap ≤ later × now + gap ≤ later × (counter later ≡ (left, round))
+counts_down zero now left round same =
+    let sum : 0 + left ≡ left = omega in (now, omega, omega, same ∙ λ i. (sum i, round))
+counts_down (suc gap) now left round same =
+    let sum : suc gap + left ≡ suc (gap + left) = omega in
+    let (later, _, order, there) =
+      counts_down gap (suc now) left round (ap tick (same ∙ λ i. (sum i, round))) in
+    (later, omega only order, omega only order, there)
+
+round_begins : (round : ℕ) → (time : ℕ) × (counter time ≡ (round, round))
+round_begins zero = (0, refl)
+round_begins (suc round) =
+    let (time, same) = round_begins round in
+    let sum : round ≡ round + 0 = omega in
+    let (later, _, _, last) = counts_down round time 0 round (same ∙ λ i. (sum i, round)) in
+    (suc later, ap tick last)
+
+abbrev whose_turn : (time : ℕ) → ThreadId
+whose_turn time = (counter time).0 / 2
+
+comes_twice : (id : ThreadId) (now : ℕ)
+    → (later : ℕ) × now ≤ later × (whose_turn later ≡ id) × (whose_turn (suc later) ≡ id)
+comes_twice id now =
+    let (begun, same) = round_begins (now + suc (2 * id)) in
+    let (later, order, _, there) = counts_down now begun (suc (2 * id)) _ same in
+    let odd : suc (2 * id) / 2 ≡ id = omega only in
+    let even : 2 * id / 2 ≡ id = omega only in
+    (later, order, (λ i. (there i).0 / 2) ∙ odd, (λ i. (tick (there i)).0 / 2) ∙ even)
+
+-- ## A run that follows another for `kept` steps, and then gives turns
+
+mod _ {program : Program} where
+  abbrev rest_of : Run program → Run program
+  rest_of run = record { state = λ time. run.state (suc time); step = λ time. run.step (suc time) }
+
+  steps_to : (time : ℕ) (run : Run program) → Steps program (run.state 0) (run.state time)
+  steps_to zero _ = no_steps _
+  steps_to (suc time) run = first_step (run.step 0) (steps_to time (rest_of run))
+
+  mod _ (may_hang : MayHang) where
+    abbrev state_at : (time kept : ℕ) → Run program → (who : ℕ → ThreadId) → State
+    state_at zero _ run _ = run.state 0
+    state_at (suc time) zero run who =
+        (turn program (who time) may_hang (state_at time 0 run who)).0
+    state_at (suc time) (suc kept) run who = state_at time kept (rest_of run) λ it. who (suc it)
+
+    abbrev step_at : (kept time : ℕ) (run : Run program) (who : ℕ → ThreadId)
+        → Step program (state_at time kept run who) (state_at (suc time) kept run who)
+    step_at zero time run who = (turn program (who time) may_hang (state_at time 0 run who)).1
+    step_at (suc _) zero run _ = run.step 0
+    step_at (suc kept) (suc time) run who = step_at kept time (rest_of run) λ it. who (suc it)
+
+    same_state : (kept : ℕ) (run : Run program) (who : ℕ → ThreadId)
+        → run.state kept ≡ state_at kept kept run who
+    same_state zero _ _ = refl
+    same_state (suc kept) run _ = same_state kept (rest_of run) _
+
+    same_mover : (kept time : ℕ) (run : Run program) (who : ℕ → ThreadId)
+        → time < kept
+        → mover (run.step time) ≡ mover (step_at kept time run who)
+    same_mover zero _ _ _ never = absurd (omega only never)
+    same_mover (suc _) zero _ _ _ = refl
+    same_mover (suc kept) (suc time) run _ order =
+        same_mover kept time (rest_of run) _ (omega only order)
+
+    then_turns : (kept time : ℕ) (run : Run program) (who : ℕ → ThreadId)
+        → kept ≤ time
+        → IsTurn program (who time) may_hang (step_at kept time run who)
+    then_turns zero time run who _ = (turn program (who time) may_hang (state_at time 0 run who)).2
+    then_turns (suc _) zero _ _ never = absurd (omega only never)
+    then_turns (suc kept) (suc time) run who order =
+        then_turns kept time (rest_of run) (λ it. who (suc it)) (omega only order)
+
+    mod _ (run : Run program) (kept : ℕ) where
+      abbrev extended : Run program
+      extended = record {
+        state = λ time. state_at time kept run whose_turn;
+        step = λ time. step_at kept time run whose_turn;
+      }
+
+      same_usage : (config : RuntimeConfig) (time : ℕ)
+          → time ≤ kept
+          → usage config run time ≡ usage config extended time
+      same_usage _ zero _ = refl
+      same_usage config (suc time) order =
+          let who = same_mover kept time run whose_turn (omega only order) in
+          let used = same_usage config time (omega only order) in
+          λ i. usage_after config (who i) (used i)
+
+      extended_is_fair : IsFair may_hang extended
+      extended_is_fair = record {
+        to_threads = λ id now.
+            let (time, order, first, second) = comes_twice id (now + kept) in
+            let at = λ (it : ℕ) (late : kept ≤ it) (same : whose_turn it ≡ id).
+              subst (λ who. IsTurn program who may_hang (extended.step it)) same
+                (then_turns kept it run whose_turn late) in
+            elim (at time (omega only order) first).or_wakes [
+              | inl serves ↦ (time, omega only order, serves)
+              | inr awake ↦ (suc time, omega only order,
+                  (at (suc time) (omega only order) second).if_awake awake)
+            ];
+        to_writes = λ _.
+            (kept, λ time late. ap (all _) (then_turns kept time run whose_turn late).reads_latest);
+      }
+
+-- ## What each state shows
+
+abbrev is_exit : Event → Bool
+is_exit (requested _ record { arguments = [ _ ]; .. }) = true
+is_exit _ = false
+
+abbrev ends_in_exit : List Event → Bool
+ends_in_exit [] = false
+ends_in_exit (first ∷ rest) = elim rest [ [] ↦ is_exit first | _ ∷ _ ↦ ends_in_exit rest ]
+
+abbrev can_show : State → Bool
+can_show (running _ _) = true
+can_show (halted (aborted _) _) = true
+can_show (halted (returned (int u8 (pos _))) _) = true
+can_show (halted stopped trace) = ends_in_exit trace
+can_show _ = false
+
+by_last : (last : Event) (trace : List Event) → ends_in_exit (trace ++ [ last ]) ≡ is_exit last
+by_last _ [] = refl
+by_last _ [ _ ] = refl
+by_last last (_ ∷ second ∷ rest) = by_last last (second ∷ rest)
+
+shown_can_show : {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → can_show state ≡ true
+shown_can_show (is_deadlocked {state = running _ _} _) = refl
+shown_can_show (is_deadlocked {state = halted _ _} never) = absurd never
+shown_can_show (has_exited trace id last same _) = by_last (requested id last) trace ∙ λ i.
+    is_exit (requested id (record last { arguments = same i }))
+shown_can_show _ = refl
+
+abbrev Shown : State → Type 0
+Shown state = (status : Status) × (shown : List Event) × Shows state status shown
+
+data IsExit : List Event → Type 0 where
+  exit : (trace : List Event) (id : ThreadId) (last : SystemRequest) (code : ℕ)
+      → last.arguments ≡ [ code ]
+      → IsExit (trace ++ [ requested id last ])
+
+find_exit : (trace : List Event) → ends_in_exit trace ≡ true → IsExit trace
+find_exit [] never = absurd (false≢true never)
+find_exit [ requested id record { name = name; arguments = [ code ]; sent = sent } ] _ =
+    exit [] id (record { name = name; arguments = [ code ]; sent = sent }) code refl
+find_exit [ _ ] never = absurd (false≢true never)
+find_exit (first ∷ second ∷ rest) holds =
+    elim (find_exit (second ∷ rest) holds) as (λ trace _. IsExit (first ∷ trace)) [
+      | exit trace id last code same ↦ exit (first ∷ trace) id last code same
+    ]
+
+shown_by : (state : State) → can_show state ≡ true → Shown state
+shown_by (running _ _) _ = (_, _, is_running)
+shown_by (halted (aborted _) _) _ = (_, _, has_aborted)
+shown_by (halted (returned (int u8 (pos _))) _) _ = (_, _, has_returned)
+shown_by (halted stopped trace) holds =
+    elim (find_exit trace holds) as (λ it _. Shown (halted stopped it)) [
+      | exit before id last _ same ↦ (_, _, has_exited before id last same ?is_exit_group)
+    ]
+shown_by _ never = absurd (false≢true never)
+
+pub is_true : (test : Bool) → ∥ test ≡ true ∥₁ → test ≡ true
+is_true true _ = refl
+is_true false never = absurd (∥∥₁_elim never ⊥_prop false≢true)
+
+few_refusals : (has_size counts_spawn : ℕ → Bool) (trace : List Event)
+    → refusals_in has_size counts_spawn trace ≤ length trace
+few_refusals _ _ [] = omega
+few_refusals has_size counts_spawn (_ ∷ rest) =
+    grind_qf only (few_refusals has_size counts_spawn rest)
+
+may_ask_nothing :
+    (config : RuntimeConfig) (state : State) (used : Usage) → MayAsk config state used λ _. 0
+may_ask_nothing _ (running _ _) _ = λ _. omega
+may_ask_nothing _ (halted _ _) _ = tt
+
+mod _ {source : Source} (safe : IsSafe source) where
+  safe_can_show : {first : State} (last : State)
+      → StartsIn source first
+      → Steps source.program first last
+      → can_show last ≡ true
+  safe_can_show (running _ _) _ _ = refl
+  safe_can_show {first} (halted outcome trace) starts steps =
+      is_true _ (∥∥₁_map (safe outcome trace (first, starts, steps)) λ it. shown_can_show it.2)
+
+  mod _ (run : Run source.program) (starts : StartsIn source (run.state 0)) where
+    explains_some : (time : ℕ) → (seen : Snapshot) × Explains source run time seen
+    explains_some time =
+        let state = run.state time in
+        let trace = trace_of state in
+        let (status, shown, shows) =
+          shown_by state (safe_can_show state starts (steps_to time run)) in
+        (record {
+          status = status;
+          trace = shown;
+          ledger = record { asked = λ _. 0; refused_maps = λ _. length trace; refused_threads = 0 };
+        },
+          (shows, may_ask_nothing source.config state _,
+          λ has_size. few_refusals has_size (λ _. false) trace,
+          λ most.
+            omega only (few_refusals (at_most most) (takes_at_most source.config most) trace)))
+
+  pub goes_on : (may_hang : HangingCalls) (run : Run source.program) (now : ℕ) (seen : Snapshot)
+      → StartsIn source (run.state 0)
+      → Explains source run now seen
+      → (behavior : Behavior) × Explanation source may_hang behavior × (behavior 0 ≡ seen)
+  goes_on may_hang run now seen starts explains =
+      let longer = extended (in_calls may_hang) run now in
+      let clock : ℕ → ℕ = elim [ zero ↦ now | suc more ↦ now + more ] in
+      let same = same_usage (in_calls may_hang) run now source.config now (omega only) in
+      (elim [ zero ↦ seen | suc more ↦ (explains_some longer starts (now + more)).0 ],
+        record {
+          run = longer;
+          starts = starts;
+          is_fair = extended_is_fair (in_calls may_hang) run now;
+          clock = clock;
+          never_goes_back = elim [ zero ↦ omega only | suc _ ↦ omega only ];
+          never_stops = λ target. (suc target, omega only);
+          explains = elim [
+            | zero ↦
+                transport
+                  (λ i.
+                    IsAlike source.config (same_state (in_calls may_hang) now run whose_turn i)
+                      (same i) seen)
+                  explains
+            | suc more ↦ (explains_some longer starts (now + more)).1
+          ];
+        },
+        refl)

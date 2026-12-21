@@ -1,0 +1,308 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Most operations as instructions of the optimizing backend, which is already proved of the model.
+
+from Prim.Native.Nat use ℕ
+use Rattle.assembly_theory.specs.Names as X
+from RattleAssembly.Bytes use Place, direct, indirect
+use RattleAssembly.Floats as F
+from RattleAssembly.Forms use exists, place_of
+from RattleAssembly.Operands use
+    Address, Operand, Shift, Width, imm, left, mem, reg, right, right_signed, size_of, width32,
+    width64, wrap
+from RattleAssembly.Operations use Operation, clear_high_halves, scalar, vector, wide
+use RattleAssembly.Scalar as S
+from RattleAssembly.State use Register, Size, number, size16, size32, size64, size8
+use RattleAssembly.Vector as V
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use to_ℤ, w32, w64
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+
+-- ## Operands
+
+abbrev pub to_width : Size → X.Width
+to_width size8 = X.Width.W8
+to_width size16 = X.Width.W16
+to_width size32 = X.Width.W32
+to_width size64 = X.Width.W64
+
+abbrev pub to_scale : Size → X.Scale
+to_scale size8 = X.Scale.X1
+to_scale size16 = X.Scale.X2
+to_scale size32 = X.Scale.X4
+to_scale size64 = X.Scale.X8
+
+abbrev pub to_size : Width → X.Size
+to_size width32 = X.Size.S32
+to_size width64 = X.Size.S64
+
+abbrev pub to_float : Width → X.Float
+to_float width32 = X.Float.F32
+to_float width64 = X.Float.F64
+
+abbrev pub to_reg : Register → X.Reg
+to_reg r = record { n = number r }
+
+abbrev pub to_vreg : ℕ → X.Vreg
+to_vreg index = record { n = index }
+
+abbrev pub with_index : X.Reg → Option (Register × Size) → ℤ → X.Mem
+with_index base none = X.Mem.Base base
+with_index base (some it) = X.Mem.Indexed base (to_reg it.0) (to_scale it.1)
+
+abbrev pub to_mem : Address → X.Mem
+to_mem a = with_index (to_reg a.base) a.index (to_ℤ w64 a.offset)
+
+abbrev pub to_rm : Place → X.Rm
+to_rm (direct r) = X.Rm.Reg (record { n = r })
+to_rm (indirect a) = X.Rm.Mem (to_mem a)
+
+abbrev pub to_xm : V.Source → X.Xm
+to_xm (V.vreg index) = X.Xm.Xmm (to_vreg index)
+to_xm (V.vaddress a) = X.Xm.Mem (to_mem a)
+
+abbrev pub to_lane : V.Source → X.Lane
+to_lane (V.vreg index) = X.Lane.Xmm (to_vreg index)
+to_lane (V.vaddress a) = X.Lane.Mem (to_mem a)
+
+-- ## General registers
+
+abbrev pub to_cond : S.Condition → X.Cond
+to_cond S.equal = X.Cond.E
+to_cond S.not_equal = X.Cond.Ne
+to_cond S.below = X.Cond.B
+to_cond S.below_or_equal = X.Cond.Be
+to_cond S.above = X.Cond.A
+to_cond S.above_or_equal = X.Cond.Ae
+to_cond S.less = X.Cond.L
+to_cond S.less_or_equal = X.Cond.Le
+to_cond S.greater = X.Cond.G
+to_cond S.greater_or_equal = X.Cond.Ge
+to_cond S.negative = X.Cond.S
+to_cond S.not_negative = X.Cond.Ns
+
+abbrev pub to_alu : S.Binary → X.AluOp
+to_alu S.plus = X.AluOp.Add
+to_alu S.plus_carry = X.AluOp.Adc
+to_alu S.minus = X.AluOp.Sub
+to_alu S.minus_carry = X.AluOp.Sbb
+to_alu S.compare = X.AluOp.Cmp
+to_alu S.and_bits = X.AluOp.And
+to_alu S.or_bits = X.AluOp.Or
+to_alu S.xor_bits = X.AluOp.Xor
+
+abbrev pub to_unary : S.Unary → X.UnaryOp
+to_unary S.increment = X.UnaryOp.Inc
+to_unary S.decrement = X.UnaryOp.Dec
+to_unary S.negate = X.UnaryOp.Neg
+to_unary S.complement = X.UnaryOp.Not
+
+abbrev pub to_shift : Shift → X.ShiftOp
+to_shift left = X.ShiftOp.Shl
+to_shift right = X.ShiftOp.Shr
+to_shift right_signed = X.ShiftOp.Sar
+
+abbrev pub to_three : Shift → X.ThreeOp
+to_three left = X.ThreeOp.Shlx
+to_three right = X.ThreeOp.Shrx
+to_three right_signed = X.ThreeOp.Sarx
+
+abbrev pub to_bits_op : S.Count → X.BitsOp
+to_bits_op S.of_ones = X.BitsOp.Popcnt
+to_bits_op S.of_leading_zeros = X.BitsOp.Lzcnt
+to_bits_op S.of_trailing_zeros = X.BitsOp.Tzcnt
+
+abbrev pub to_imm : Width → ℕ → X.Imm
+to_imm width32 n = X.Imm.I32 n
+to_imm width64 n = X.Imm.I64 (to_ℤ w64 n)
+
+abbrev pub to_constant : Size → ℕ → X.Imm
+to_constant size8 n = X.Imm.I8 n
+to_constant size16 n = X.Imm.I16 n
+to_constant size32 n = X.Imm.I32 n
+to_constant size64 n = X.Imm.I64 (to_ℤ w64 n)
+
+abbrev pub to_signed : Width → ℕ → ℤ
+to_signed width32 = to_ℤ w32
+to_signed width64 = to_ℤ w64
+
+abbrev pub to_pick : S.Pick → X.ThreeOp
+to_pick S.and_not = X.ThreeOp.Andn
+to_pick S.extract = X.ThreeOp.Pext
+to_pick S.deposit = X.ThreeOp.Pdep
+
+abbrev pub to_lowest : Bool → X.BitsOp
+to_lowest true = X.BitsOp.Blsi
+to_lowest false = X.BitsOp.Blsr
+
+abbrev pub to_bit_op : Bool → X.BitOp
+to_bit_op true = X.BitOp.Set
+to_bit_op false = X.BitOp.Test
+
+-- There is none from memory.
+abbrev pub updating : X.AluOp → Size → X.Mem → Operand → X.Op
+updating op size m (reg r) = X.Op.AluTo op (to_width size) (X.Rm.Mem m) (to_reg r)
+updating op size m (imm n) = X.Op.AluImm op (X.Rm.Mem m) (to_constant size (wrap size n))
+updating _ _ m (mem _) = X.Op.Prefetch m
+
+abbrev pub moving : Size → X.Reg → X.Rm → X.Op
+moving size8 = X.Op.Movzx X.Narrow.N8
+moving size16 = X.Op.Movzx X.Narrow.N16
+moving size32 = X.Op.Mov X.Size.S32
+moving size64 = X.Op.Mov X.Size.S64
+
+abbrev pub extending : Size → X.Reg → X.Rm → X.Op
+extending size8 = X.Op.Movsx X.Narrow.N8 X.Size.S64
+extending size16 = X.Op.Movsx X.Narrow.N16 X.Size.S64
+extending size32 = X.Op.Movsxd
+extending size64 = X.Op.Mov X.Size.S64
+
+abbrev pub scalar_op : S.Scalar → X.Op
+scalar_op (S.move size to (imm n)) = X.Op.Const (to_reg to) (wrap size n)
+scalar_op (S.move size to from) = moving size (to_reg to) (to_rm (place_of from))
+scalar_op (S.move_signed size to from) = extending size (to_reg to) (to_rm (place_of from))
+scalar_op (S.move_if c w to from) =
+    X.Op.Cmov (to_cond c) (to_size w) (to_reg to) (to_rm (place_of from))
+scalar_op (S.move_address to a) = X.Op.Lea X.Size.S64 (to_reg to) (to_mem a)
+scalar_op (S.put size a from) = X.Op.Store (to_width size) (to_mem a) (to_reg from)
+scalar_op (S.set_if c r) = X.Op.Set (to_cond c) (X.Rm.Reg (to_reg r))
+scalar_op (S.binary o w to (imm n)) =
+    X.Op.AluImm (to_alu o) (X.Rm.Reg (to_reg to)) (to_imm w (wrap (size_of w) n))
+scalar_op (S.binary o w to from) =
+    X.Op.Alu (to_alu o) (to_width (size_of w)) (to_reg to) (to_rm (place_of from))
+scalar_op (S.test_bits w a b) = X.Op.Test (to_width (size_of w)) (X.Rm.Reg (to_reg a)) (to_reg b)
+scalar_op (S.unary o w r) = X.Op.Unary (to_unary o) (to_width (size_of w)) (X.Rm.Reg (to_reg r))
+scalar_op (S.multiply w to from) = X.Op.Imul (to_size w) (to_reg to) (to_rm (place_of from))
+scalar_op (S.multiply_rax from) = X.Op.Wide X.WideOp.Mul X.Size.S64 (to_rm (place_of from))
+scalar_op (S.multiply_rdx high low from) =
+    X.Op.Mulx X.Size.S64 (to_reg high) (to_reg low) (to_rm (place_of from))
+scalar_op (S.shift o w r count) = X.Op.Shift (to_shift o) (to_size w) (X.Rm.Reg (to_reg r)) count
+scalar_op (S.shift_by o w to from count) =
+    X.Op.Three (to_three o) (to_size w) (to_reg to) (to_rm (place_of from)) (to_reg count)
+scalar_op (S.rotate_right w to from count) =
+    X.Op.Rorx (to_size w) (to_reg to) (to_rm (place_of from)) count
+scalar_op (S.keep_low_bits _ to _ _) = X.Op.Const (to_reg to) 0
+scalar_op (S.count_bits o w to from) =
+    X.Op.Bits (to_bits_op o) (to_size w) (to_reg to) (to_rm (place_of from))
+scalar_op (S.pick_bits o w to from mask) =
+    X.Op.Three (to_pick o) (to_size w) (to_reg to) (to_rm (place_of mask)) (to_reg from)
+scalar_op (S.lowest_one keeps_it w to from) =
+    X.Op.Bits (to_lowest keeps_it) (to_size w) (to_reg to) (to_rm (place_of from))
+scalar_op (S.test_bit sets_it w r index) =
+    X.Op.Bit (to_bit_op sets_it) (to_size w) (to_reg r) (to_reg index)
+scalar_op (S.reverse_bytes w r) =
+    X.Op.Unary X.UnaryOp.Swap (to_width (size_of w)) (X.Rm.Reg (to_reg r))
+scalar_op (S.compare_part size r from) =
+    X.Op.Alu X.AluOp.Cmp (to_width size) (to_reg r) (to_rm (place_of from))
+scalar_op (S.test_constant size from n) =
+    X.Op.TestImm (to_rm (place_of from)) (to_constant size (wrap size n))
+scalar_op (S.multiply_constant w to from n) =
+    X.Op.ImulImm (to_size w) (to_reg to) (to_rm (place_of from)) (to_signed w (wrap (size_of w) n))
+scalar_op (S.put_constant size a n) = X.Op.StoreImm (to_mem a) (to_constant size (wrap size n))
+scalar_op (S.update o size a from) = updating (to_alu o) size (to_mem a) from
+scalar_op (S.prefetch a) = X.Op.Prefetch (to_mem a)
+
+-- ## Vectors
+
+abbrev pub to_whole : V.OnIntegers → X.Width → X.Whole
+to_whole V.sum w = X.Whole.Lanes X.LaneOp.Add w
+to_whole V.difference w = X.Whole.Lanes X.LaneOp.Sub w
+to_whole V.product w = X.Whole.Lanes X.LaneOp.Mul w
+to_whole V.product_of_halves _ = X.Whole.Packed X.PackedOp.Pmuludq
+to_whole V.clamped_sum w = X.Whole.Lanes X.LaneOp.AddClamped w
+to_whole V.clamped_difference w = X.Whole.Lanes X.LaneOp.SubClamped w
+to_whole (V.least true) w = X.Whole.Lanes X.LaneOp.MinSigned w
+to_whole (V.least false) w = X.Whole.Lanes X.LaneOp.MinUnsigned w
+to_whole (V.greatest true) w = X.Whole.Lanes X.LaneOp.MaxSigned w
+to_whole (V.greatest false) w = X.Whole.Lanes X.LaneOp.MaxUnsigned w
+to_whole V.are_equal w = X.Whole.Lanes X.LaneOp.Eq w
+to_whole V.is_greater w = X.Whole.Lanes X.LaneOp.Gt w
+to_whole V.both_bits _ = X.Whole.Packed X.PackedOp.Andps
+to_whole V.only_second_bits _ = X.Whole.Packed X.PackedOp.Andnps
+to_whole V.any_bits _ = X.Whole.Packed X.PackedOp.Orps
+to_whole V.differing_bits _ = X.Whole.Packed X.PackedOp.Xorps
+to_whole (V.shifted_by o) w = X.Whole.ShiftBy (to_shift o) w
+to_whole V.high_product _ = X.Whole.Packed X.PackedOp.Pmulhuw
+to_whole V.byte_distances _ = X.Whole.Packed X.PackedOp.Psadbw
+to_whole V.signed_products _ = X.Whole.Packed X.PackedOp.Pmaddwd
+to_whole V.byte_products _ = X.Whole.Packed X.PackedOp.Pmaddubsw
+
+abbrev pub to_blocks : V.InBlocks → X.Whole
+to_blocks V.look_up = X.Whole.Packed X.PackedOp.Pshufb
+to_blocks (V.align skip) = X.Whole.Align skip
+to_blocks (V.interleave false size) = X.Whole.Lanes X.LaneOp.UnpackLow (to_width size)
+to_blocks (V.interleave true size) = X.Whole.Lanes X.LaneOp.UnpackHigh (to_width size)
+to_blocks (V.pack false size8) = X.Whole.Packed X.PackedOp.Packuswb
+to_blocks (V.pack false _) = X.Whole.Packed X.PackedOp.Packusdw
+to_blocks (V.pack true size8) = X.Whole.Packed X.PackedOp.Packsswb
+to_blocks (V.pack true _) = X.Whole.Packed X.PackedOp.Packssdw
+
+-- `fused` has instructions of its own.
+abbrev pub to_float_op : F.OnFloats → X.FloatOp
+to_float_op F.difference = X.FloatOp.Sub
+to_float_op F.product = X.FloatOp.Mul
+to_float_op F.quotient = X.FloatOp.Div
+to_float_op _ = X.FloatOp.Add
+
+abbrev pub on_whole : V.Length → X.Whole → (to a : ℕ) → V.Source → X.Op
+on_whole V.bits128 by to a b = X.Op.Vector by (to_vreg to) (to_vreg a) (to_xm b)
+on_whole _ by to a b = X.Op.Long (X.Long.Vector by (to_vreg to) (to_vreg a) (to_xm b))
+
+-- VEX has no forms for 512 bits.
+abbrev pub vector_op : V.Vector → X.Op
+vector_op (V.copy V.bits128 to (V.vreg from)) = X.Op.Movaps (to_vreg to) (to_vreg from)
+vector_op (V.copy V.bits128 to (V.vaddress a)) = X.Op.VecLoad (to_vreg to) (to_mem a)
+vector_op (V.copy _ to (V.vreg from)) = X.Op.Long (X.Long.Move (to_vreg to) (to_vreg from))
+vector_op (V.copy _ to (V.vaddress a)) = X.Op.Long (X.Long.Load (to_vreg to) (to_mem a))
+vector_op (V.put_all V.bits128 a from) = X.Op.VecStore (to_mem a) (to_vreg from)
+vector_op (V.put_all _ a from) = X.Op.Long (X.Long.Store (to_mem a) (to_vreg from))
+vector_op (V.get_first w to a) = X.Op.FloatLoad (to_float w) (to_vreg to) (to_mem a)
+vector_op (V.from_general w to r) = X.Op.ToXmm (to_size w) (to_vreg to) (to_reg r)
+vector_op (V.put_first w a from) = X.Op.FloatStore (to_float w) (to_mem a) (to_vreg from)
+vector_op (V.to_general w r from) = X.Op.FromXmm (to_size w) (to_reg r) (to_vreg from)
+vector_op (V.integers o size length to a b) = on_whole length (to_whole o (to_width size)) to a b
+vector_op (V.blocks o length to a b) = on_whole length (to_blocks o) to a b
+vector_op (V.signs size V.bits128 r from) = X.Op.Signs (to_width size) (to_reg r) (to_vreg from)
+vector_op (V.signs size _ r from) =
+    X.Op.Long (X.Long.Signs (to_width size) (to_reg r) (to_vreg from))
+vector_op (V.shift_lanes o size V.bits128 to from count) =
+    X.Op.ShiftLanes (to_shift o) (to_width size) (to_vreg to) (to_vreg from) count
+vector_op (V.shift_lanes o size _ to from count) =
+    X.Op.Long (X.Long.Shift (to_shift o) (to_width size) (to_vreg to) (to_vreg from) count)
+vector_op (V.first_float (F.fused _ _ _) w to a b) =
+    X.Op.Fma (to_float w) (to_vreg to) (to_vreg a) (to_xm b)
+vector_op (V.first_float o w to a b) =
+    X.Op.FloatArith (to_float_op o) (to_float w) (to_vreg to) (to_vreg a) (to_xm b)
+vector_op (V.shuffle V.bits128 to from order) = X.Op.Pshufd (to_vreg to) (to_vreg from) order
+vector_op (V.shuffle _ to from order) = X.Op.Long (X.Long.Pshufd (to_vreg to) (to_vreg from) order)
+vector_op (V.permute to from order) = X.Op.Long (X.Long.Vpermq (to_vreg to) (to_vreg from) order)
+vector_op (V.broadcast size to from) =
+    X.Op.Long (X.Long.Broadcast (to_width size) (to_vreg to) (to_lane from))
+vector_op (V.widen is_signed size to from) =
+    X.Op.Long (X.Long.Widen is_signed (to_width size) (to_vreg to) (to_xm from))
+vector_op (V.high_half to from) = X.Op.Long (X.Long.Extract (to_vreg to) (to_vreg from))
+vector_op (V.join_halves to low high) =
+    X.Op.Long (X.Long.Insert (to_vreg to) (to_vreg low) (to_vreg high) true)
+vector_op _ = X.Op.Movaps (to_vreg 0) (to_vreg 0)
+
+abbrev pub is_lacking : V.Vector → Bool
+is_lacking (V.floats _ _ _ _ _ _) = true
+is_lacking (V.of_floats _ _ _ _ _) = true
+is_lacking (V.blend _ _ _ _ _ _) = true
+is_lacking (V.permute_by _ _ _) = true
+is_lacking _ = false
+
+-- Whether it exists and the backend has it. `Direct` has the others.
+abbrev pub is_translated : Operation → Bool
+is_translated (scalar (S.keep_low_bits _ _ _ _)) = false
+is_translated (vector it) = cond (is_lacking it) false (exists (vector it))
+is_translated (wide _) = false
+is_translated it = exists it
+
+abbrev pub to_inst : Operation → X.Inst
+to_inst (scalar it) = X.Inst.Op X.Coding.Plain (scalar_op it)
+to_inst (vector it) = X.Inst.Op X.Coding.Vex (vector_op it)
+to_inst (wide _) = X.Inst.Ud2
+to_inst clear_high_halves = X.Inst.Vzeroupper

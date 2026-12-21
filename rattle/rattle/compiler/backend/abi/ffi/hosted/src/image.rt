@@ -1,0 +1,345 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An image of foreign code, and joining a program to it.
+//!
+//! The joined file has the image, one table of both files' segments, the program, and the symbols.
+
+use crate::elf::{self, Header, PAGE_BYTES, Section, Segment};
+use crate::program::Program;
+use crate::table::{self, Entry};
+use crate::{Boundary, Error, enter, routines, symbols};
+use base::Name;
+use limits::MAX_IMAGE_BYTES;
+use object::{Definition, Object, Rope, Run};
+use std::collections::BTreeSet;
+
+const PF_R: u64 = 4;
+
+/// An executable or a shared object from the system's linker, with an import table.
+#[derive(Drop)]
+pub struct Image {
+    file: Vec<u8>,
+    header: Header,
+    segments: Vec<Segment>,
+    table: Section,
+    is_library: bool,
+    entries: Vec<Entry>,
+    /// The address of the file's first byte, which is 0 if it is position independent.
+    base: u64,
+    /// The whole pages that it takes on disk or in memory, whichever is more.
+    size: u64,
+    /// What the program's address is a multiple of.
+    align: u64,
+}
+
+impl Image {
+    pub fn new(file: Vec<u8>) -> Result<Image, Error> {
+        let header = Header::read(&file).ok_or(Error::Malformed)?;
+        if header.kind != elf::ET_EXEC && header.kind != elf::ET_DYN {
+            return Err(Error::Malformed);
+        }
+
+        let segments = header.read_segments(&file).ok_or(Error::Malformed)?;
+        let sections = header.read_sections(&file).ok_or(Error::Malformed)?;
+        let (base, size) = extent(&file, &segments).ok_or(Error::Malformed)?;
+
+        let table = find_table(&file, header, &sections).ok_or(Error::NoImports)?;
+        let contents = table.contents(&file).ok_or(Error::Malformed)?;
+        let is_library = contents.starts_with(&table::first_code(true));
+        if !contents.starts_with(&table::first_code(is_library)) {
+            return Err(Error::NoImports);
+        }
+        let entries = table::read_entries(contents, is_library).ok_or(Error::Malformed)?;
+
+        if size > MAX_IMAGE_BYTES {
+            return Err(Error::TooLarge);
+        }
+        if is_library && can_be_unloaded(&file, header, &segments).ok_or(Error::Malformed)? {
+            return Err(Error::MayBeUnloaded);
+        }
+        Ok(Image {
+            file,
+            header,
+            segments,
+            table,
+            is_library,
+            entries,
+            base,
+            size,
+            align: PAGE_BYTES,
+        })
+    }
+
+    /// Returns an object with a jump into the image for each import, and one for the image to reach
+    /// each export by. `objects` have their adapters. The largest alignment of an item in them
+    /// fixes where [`Image::join`] puts the program.
+    pub fn stubs(&mut self, boundary: &Boundary, objects: &[Object]) -> Result<Object, Error> {
+        self.check_imports(boundary)?;
+        self.check_exports(boundary)?;
+        self.align = largest_alignment(objects);
+
+        let mut definitions = self.all_stubs().ok_or(Error::Malformed)?;
+        for (name, entry) in &boundary.exports {
+            definitions.push(routines::export(name.as_str(), *entry));
+        }
+        definitions.push(enter::define_drop_locals(boundary.destroy_all));
+        Ok(Object::new(definitions, boundary.declare_roots(objects)))
+    }
+
+    fn check_imports(&self, boundary: &Boundary) -> Result<(), Error> {
+        if self.is_library != boundary.is_library() {
+            return Err(Error::OtherMain);
+        }
+
+        let mut defined = BTreeSet::new();
+        for entry in &self.entries {
+            defined.insert(entry.name.as_str());
+        }
+        for name in &boundary.imports {
+            if !defined.contains(&name.as_str()) {
+                return Err(Error::Lacks(name.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_exports(&self, boundary: &Boundary) -> Result<(), Error> {
+        let mut left = BTreeSet::new();
+        for (name, _) in &boundary.exports {
+            left.insert(name.as_str());
+        }
+        for entry in &self.entries {
+            if entry.is_export && !left.remove(&entry.name.as_str()) {
+                return Err(Error::NotExported(entry.name.clone()));
+            }
+        }
+
+        match left.iter().next() {
+            Some(name) => Err(Error::Lacks(Name::new(name))),
+            None => Ok(()),
+        }
+    }
+
+    /// `program` is what our linker made with this image's stubs. Returns the executable.
+    pub fn join(self, program: Rope) -> Result<Rope, Error> {
+        self.try_join(program).ok_or(Error::Malformed)
+    }
+
+    fn all_stubs(&self) -> Option<Vec<Definition>> {
+        let to_program = self.distance_to_program()?;
+
+        let mut stubs = Vec::new();
+        for entry in &self.entries {
+            let distance = to_program.checked_sub(entry.start)?;
+            stubs.push(routines::stub(entry.name.as_str(), distance));
+        }
+        Some(stubs)
+    }
+
+    /// It counts from the start of the table.
+    fn distance_to_program(&self) -> Option<u64> {
+        self.program_address()?.checked_sub(self.table.address)
+    }
+
+    /// Fills in the table's jumps into the program.
+    fn aim_jumps(&mut self, program: &Program) -> Option<()> {
+        let first_end = table::first_code(self.is_library).len() as u64;
+        let mut jumps = vec![(first_end, program.entry)];
+
+        let exports = symbols::addresses(program, &routines::export_symbol(""))?;
+        for entry in &self.entries {
+            if entry.is_export {
+                let symbol = routines::export_symbol(entry.name.as_str());
+                jumps.push((entry.end, *exports.get(&symbol)?));
+            }
+        }
+
+        for &(end, target) in &jumps {
+            self.aim(end, target)?;
+        }
+        Some(())
+    }
+
+    /// The jump ends at `end` in the table, and `target` is an address in the program.
+    fn aim(&mut self, end: u64, target: u64) -> Option<()> {
+        let from_table = self.distance_to_program()?.checked_add(target)?;
+        let word = end.checked_sub(8)?;
+        let distance = from_table.checked_sub(word)?;
+
+        let field = self.table.offset.checked_add(word)?;
+        let (at, bytes) = (usize::try_from(field).ok()?, distance.to_le_bytes());
+        if at.checked_add(bytes.len())? > self.file.len() {
+            return None;
+        }
+        elf::overwrite(&mut self.file, at, &bytes);
+        Some(())
+    }
+
+    fn program_offset(&self) -> Option<u64> {
+        self.program_address()?.checked_sub(self.base)
+    }
+
+    fn program_address(&self) -> Option<u64> {
+        let end = self.base.checked_add(self.size)?.checked_add(PAGE_BYTES)?;
+        end.checked_next_multiple_of(self.align)
+    }
+
+    fn try_join(mut self, bytes: Rope) -> Option<Rope> {
+        let program = Program::read(&bytes)?;
+        let (offset, address) = (self.program_offset()?, self.program_address()?);
+        let segments = self.all_segments(&program)?;
+        self.aim_jumps(&program)?;
+
+        let Image {
+            mut file,
+            mut header,
+            size,
+            ..
+        } = self;
+        if file.len() < elf::HEADER_BYTES as usize {
+            return None;
+        }
+
+        let mut segment_table = Vec::new();
+        for segment in &segments {
+            segment.write(&mut segment_table);
+        }
+        header.segments = size;
+        header.segment_count = segments.len() as u64;
+
+        let end = offset.checked_add(bytes.len() as u64)?;
+        let symbols = symbols::merge(&mut file, &mut header, &program, offset, address, end)?;
+        header.write(&mut file);
+
+        let mut runs = vec![
+            padded(file, size)?,
+            padded(segment_table, offset.checked_sub(size)?)?,
+        ];
+        runs.append(&mut bytes.into_runs());
+        runs.push(Run::new(symbols, 0));
+        Rope::from_runs(runs)
+    }
+
+    fn all_segments(&self, program: &Program) -> Option<Vec<Segment>> {
+        let mut added = Vec::new();
+        for segment in &program.segments {
+            if segment.kind == elf::PT_LOAD {
+                if segment.align > self.align {
+                    return None;
+                }
+                // ELF wants offset and address to agree modulo this. At a fixed base they may agree
+                // only modulo a page, and the address is aligned already.
+                let is_fixed = self.header.kind == elf::ET_EXEC;
+                added.push(Segment {
+                    align: if is_fixed { PAGE_BYTES } else { segment.align },
+                    offset: segment.offset.checked_add(self.program_offset()?)?,
+                    address: segment.address.checked_add(self.program_address()?)?,
+                    ..*segment
+                });
+            }
+        }
+
+        let count = self
+            .segments
+            .len()
+            .checked_add(added.len())?
+            .checked_add(1)?;
+        let own = self.segment_table(count as u64)?;
+
+        let mut segments = Vec::new();
+        for segment in &self.segments {
+            if segment.kind == elf::PT_PHDR {
+                segments.push(Segment {
+                    kind: elf::PT_PHDR,
+                    align: 8,
+                    ..own
+                });
+            } else {
+                segments.push(*segment);
+            }
+        }
+        segments.push(own);
+        segments.append(&mut added);
+        Some(segments)
+    }
+
+    /// libc reads the table of segments from memory. We put it as far into the memory as it is
+    /// into the file, where any loader finds it.
+    fn segment_table(&self, count: u64) -> Option<Segment> {
+        let size = count.checked_mul(elf::SEGMENT_BYTES)?;
+        if size > PAGE_BYTES {
+            return None;
+        }
+        Some(Segment {
+            kind: elf::PT_LOAD,
+            flags: PF_R,
+            offset: self.size,
+            address: self.base.checked_add(self.size)?,
+            file_size: size,
+            memory_size: size,
+            align: PAGE_BYTES,
+        })
+    }
+}
+
+fn largest_alignment(objects: &[Object]) -> u64 {
+    let mut largest = PAGE_BYTES;
+    for object in objects {
+        for batch in object.batches() {
+            for definition in batch.definitions() {
+                largest = largest.max(definition.contents().align());
+            }
+        }
+    }
+    largest
+}
+
+fn padded(bytes: Vec<u8>, size: u64) -> Option<Run> {
+    let zeros = usize::try_from(size).ok()?.checked_sub(bytes.len())?;
+    Some(Run::new(bytes, zeros))
+}
+
+/// Returns an image's base and size.
+fn extent(file: &[u8], segments: &[Segment]) -> Option<(u64, u64)> {
+    let first = segments.iter().find(|it| it.kind == elf::PT_LOAD)?;
+    let base = first.address.checked_sub(first.offset)?;
+
+    let mut size = file.len() as u64;
+    for segment in segments {
+        if segment.kind == elf::PT_LOAD {
+            elf::slice(file, segment.offset, segment.file_size)?;
+            let end = segment.address.checked_add(segment.memory_size)?;
+            size = size.max(end.checked_sub(base)?);
+        }
+    }
+    Some((base, size.checked_next_multiple_of(PAGE_BYTES)?))
+}
+
+/// Whether this is a shared object that may be unloaded. One that names a loader is an executable.
+fn can_be_unloaded(file: &[u8], header: Header, segments: &[Segment]) -> Option<bool> {
+    if header.kind == elf::ET_EXEC {
+        return Some(false);
+    }
+
+    let mut flags = 0;
+    for segment in segments {
+        if segment.kind == elf::PT_INTERP {
+            return Some(false);
+        }
+        if segment.kind == elf::PT_DYNAMIC {
+            flags = elf::loader_flags(elf::slice(file, segment.offset, segment.file_size)?)?;
+        }
+    }
+    Some(flags & (elf::DF_1_NODELETE | elf::DF_1_PIE) == 0)
+}
+
+fn find_table(file: &[u8], header: Header, sections: &[Section]) -> Option<Section> {
+    let names = elf::section_at(sections, header.names)?.contents(file)?;
+    for section in sections {
+        if elf::string_at(names, section.name)? == table::SECTION_NAME.as_bytes() {
+            return Some(*section);
+        }
+    }
+    None
+}

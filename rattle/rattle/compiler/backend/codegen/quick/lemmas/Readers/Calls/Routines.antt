@@ -1,0 +1,328 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call of a routine, with its words in the first registers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Fine use AreFine, HasWords, IsIdle, IsSide, not_sending, with_key
+use Rattle.flat.specs.Internal.Lines
+from Rattle.flat.specs.Internal.Lines use
+    CallsRoutine, Pushed, WritesRoutine, coming_in, going_out, in_order, routine_ops, unless_any,
+    word_register
+from Rattle.flat.specs.Internal.Shape use IsSent, Keys, all_gone, one_more
+from Rattle.flat.specs.Lemmas.Fine.Adding use any_side, may_follow, words_may_follow
+from Rattle.flat.specs.Lemmas.Fine.Words use words_push
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Pushing use
+    ArePlain, MayAllFollow, are_at-append, last_side, length-in_order, may_all_follow-append,
+    with_ops, writes_pushed
+from Rattle.flat.specs.Open use count
+from Rattle.flat.types use builder-Builder as Builder, data-Lowerer as Lowerer
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Meaning use number, pending, settle_all, value, word_for
+from Rattle.flat_ir.specs.Program use is_passed_in, key_of, nothing, parameter_keys, result_keys
+from Rattle.flat_ir.specs.Words use Word, is_marked, settled
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Reading.Calls.Lines use
+    call_is_line, call_row, is_short, jumps, line_less, plain_number, starts_no_loop,
+    whole_is_settled
+from Rattle.flat_rules.specs.Lemmas.Reading.Copying use IsCallOf
+from Rattle.flat_rules.specs.Reading.Data use Regs
+from Rattle.flat_rules.specs.Reading.Known use Run, operand, reader_of
+from Rattle.flat_rules.specs.Reading.Lines use
+    AreAll, AreComputed, AreFound, GoFirst, IsLine, leaving, number_of, or_unknown, stack_of
+from Rattle.o3_tracking.specs.Reading.Calling use AreWholeOrNone, SendsEach
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use AreWords, Junk
+from RattleLanguage.Options use any
+from RattleLists.Cases use by_test, same_some
+from RattleLists.Elements use at_end, or_is
+from RattleTables.Table use IsIn
+from native.Bool use all_below, eqb, of_all_below
+from native.List use get_or, length, length-append
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+go_out : (first : ℕ) (values : List ℕ) → AreAll Kind.Outgoing (in_order first values)
+go_out _ [] = tt
+go_out first (_ ∷ rest) = (refl, go_out (suc first) rest)
+
+are_plain : (call : Op) (first : ℕ) (values : List ℕ)
+    → ArePlain (in_order first values ++ [ record call { kind = Kind.Call }, coming_in 0 8 ])
+are_plain _ _ [] = refl
+are_plain call first (_ ∷ rest) = are_plain call (suc first) rest
+
+is_register : (index : ℕ)
+    → index < 6
+    → (word_register index < 16) × (is_passed_in (word_register index) ≡ true)
+is_register index inside = grind_qf only inside
+
+may_go_out : (b : Builder)
+    → AreFine b
+    → (first : ℕ) (values : List ℕ) → first + length values ≤ 6
+    → ((value : ℕ) → IsIn value values → IsSide b false value)
+    → MayAllFollow b (in_order first values)
+may_go_out _ _ _ [] _ _ = tt
+may_go_out b fine first (value ∷ rest) few are_words =
+    let any = (any_side b fine false).is_there in
+    let own = are_words value (inl refl) in
+    let register : (word_register first < 16) × (is_passed_in (word_register first) ≡ true) =
+      is_register first (omega only few) in
+    (may_follow b (going_out (word_register first) value) (own.is_there, any, any)
+        (grind_qf only register, grind_qf only (register, own.side), refl) refl,
+      may_go_out b fine (suc first) rest (omega only few)
+        λ other later. are_words other (inr later))
+
+-- What is noted once the first registers have their words.
+abbrev sent_first : (count : ℕ) → Keys
+sent_first zero = not_sending
+sent_first (suc count) = with_key (sent_first count) (word_register count)
+
+abbrev is_unsent : (count : ℕ) → Bool
+is_unsent count = not ((sent_first count).has (word_register count))
+
+all_unsent : all_below 6 is_unsent ≡ true
+all_unsent = refl
+
+sends_next : (count value : ℕ)
+    → count < 6
+    → IsSent (going_out (word_register count) value) (sent_first count) (sent_first (suc count))
+sends_next count value few =
+    let key : key_of (going_out (word_register count) value) ≡ word_register count =
+      grind_qf only (is_register count few).0 in
+    let is_new = of_all_below 6 is_unsent all_unsent count few in
+    one_more (refl, refl) (rw key (grind_qf only is_new, grind_qf only)) λ _ was. grind_qf only was
+
+idles_again : (call : Op) (b : Builder) (first : ℕ) (values : List ℕ)
+    → first + length values ≤ 6
+    → HasWords b false (sent_first first)
+    → IsIdle
+        (with_ops b (in_order first values ++ [ record call { kind = Kind.Call }, coming_in 0 8 ]))
+idles_again call b first [] _ words =
+    let calling = record call { kind = Kind.Call } in
+    words_push (with_ops b [ calling ]) (with_ops b [ calling, coming_in 0 8 ]) (coming_in 0 8) true
+      false not_sending not_sending (sym (append_assoc b.ops [ calling ] [ coming_in 0 8 ]))
+      (words_push b (with_ops b [ calling ]) calling false true (sent_first first) not_sending refl
+        words (λ kind. absurd (cc only kind), λ _. inl refl)
+        (all_gone (λ kind. cc only kind, refl) λ _. inl refl))
+      (λ _. refl, λ never. absurd (cc only never))
+      (all_gone (λ kind. cc only kind, refl) λ never. absurd (cc only never))
+idles_again call b first (value ∷ rest) few words =
+    let op = going_out (word_register first) value in
+    let more = in_order (suc first) rest ++ [ record call { kind = Kind.Call }, coming_in 0 8 ] in
+    rw (append_assoc b.ops [ op ] more) at (
+      idles_again call (with_ops b [ op ]) (suc first) rest (omega only few) (
+        words_push b (with_ops b [ op ]) op false false (sent_first first) (sent_first (suc first))
+          refl words (λ kind. absurd (cc only kind), λ never. absurd (cc only never))
+          (sends_next first value (omega only few))))
+
+no_stack : (arguments : List ℕ) → length arguments ≤ 6 → stack_of (in_order 0 arguments) ≡ 0
+no_stack [] _ = refl
+no_stack (_ ∷ []) _ = refl
+no_stack (_ ∷ _ ∷ []) _ = refl
+no_stack (_ ∷ _ ∷ _ ∷ []) _ = refl
+no_stack (_ ∷ _ ∷ _ ∷ _ ∷ []) _ = refl
+no_stack (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ = refl
+no_stack (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ = refl
+no_stack (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) never = absurd (omega only never)
+
+first_result : (results : List ℕ)
+    → AreWords results × (length results ≡ 8)
+    → (word_for result_keys results 0 ≡ some (get_or results 0 0)) × get_or results 0 0 < 2 ^ 64
+first_result [] (_, never) = absurd (omega only never)
+first_result (first ∷ _) (are_words, _) =
+    let small : first < 2 ^ 64 = are_words 0 in (ap some (omega only small), small)
+
+mod _ (it : Run) (regs : Regs) where
+  abbrev word_of : (index : ℕ) → Word
+  word_of index = or_unknown (value it.program it.placement regs.state index)
+
+  abbrev AreInOrder : (arguments : List ℕ) → Type 0
+  AreInOrder arguments =
+      (rest : List Word) × (map (pending (leaving it regs.state (in_order 0 arguments) []))
+          (parameter_keys 0)
+        ≡ map word_of arguments ++ rest)
+
+  are_in_order : (arguments : List ℕ) → length arguments ≤ 6 → AreInOrder arguments
+  are_in_order [] _ = (_, refl)
+  are_in_order (_ ∷ []) _ = (_, refl)
+  are_in_order (_ ∷ _ ∷ []) _ = (_, refl)
+  are_in_order (_ ∷ _ ∷ _ ∷ []) _ = (_, refl)
+  are_in_order (_ ∷ _ ∷ _ ∷ _ ∷ []) _ = (_, refl)
+  are_in_order (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ = (_, refl)
+  are_in_order (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ = (_, refl)
+  are_in_order (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) never = absurd (omega only never)
+
+  are_computed : (first : ℕ) (arguments : List ℕ)
+      → AreFound it arguments regs
+      → AreComputed it (in_order first arguments) regs
+  are_computed _ [] _ = tt
+  are_computed first (_ ∷ rest) (found, more) = (found, are_computed (suc first) rest more)
+
+  go_first : (arguments : List ℕ) (rest : List Word) (junk : Junk)
+      → any (is_marked 8) (map word_of arguments ++ rest) ≡ false
+      → GoFirst it arguments regs (settle_all (map word_of arguments ++ rest) junk)
+  go_first [] _ _ _ = tt
+  go_first (own ∷ others) rest junk plain =
+      let (first, more) = neither (is_marked 8 (word_of own)) _ plain in
+      (junk 1, _, refl, first, go_first others rest (λ index. junk (suc index)) more)
+    where
+      neither : (a b : Bool) → a || b ≡ false → (a ≡ false) × (b ≡ false)
+      neither _ _ both = grind_qf only both
+
+  are_found : (arguments : List ℕ)
+      → AreWholeOrNone (reader_of it) (map unless_any arguments) regs
+      → AreFound it arguments regs
+  are_found [] _ = tt
+  are_found (own ∷ rest) whole =
+      by_test (eqb own 0) (λ any. (rw any, are_found rest (rw any at whole)))
+        λ other.
+          let (is_whole, more) = rw other at whole in
+          ((whole_is_settled it regs own is_whole).0, are_found rest more)
+
+  are_sent : (arguments words : List ℕ)
+      → AreWholeOrNone (reader_of it) (map unless_any arguments) regs
+      → GoFirst it arguments regs words
+      → (numbers : List ℕ) × SendsEach (reader_of it) (map unless_any arguments) regs numbers
+        × (more : List ℕ) × (words ≡ numbers ++ more)
+  are_sent [] words _ _ = ([], refl, words, refl)
+  are_sent (own ∷ others) _ whole (fill, later, is, _, rest) =
+      let Sends = λ (numbers : List ℕ) (head : Option ℕ).
+        SendsEach (reader_of it) (head ∷ map unless_any others) regs numbers in
+      let Whole =
+        λ (head : Option ℕ). AreWholeOrNone (reader_of it) (head ∷ map unless_any others) regs in
+      by_test (eqb own 0)
+        (λ any.
+          let is_none : unless_any own ≡ none = rw any in
+          let (numbers, each, more, same) =
+            are_sent others later (subst Whole is_none whole) rest in
+          let first = settled 8 (word_of own) fill in
+          (first ∷ numbers, subst⁻¹ (Sends (first ∷ numbers)) is_none (first, numbers, refl, each),
+            more, is ∙ ap (first ∷◌) same))
+        λ other.
+          let is_some : unless_any own ≡ some own = rw other in
+          let (is_whole, wholes) = subst Whole is_some whole in
+          let (numbers, each, more, same) = are_sent others later wholes rest in
+          let first = operand it regs own in
+          let is_first = (whole_is_settled it regs own is_whole).1 fill in
+          (first ∷ numbers, subst⁻¹ (Sends (first ∷ numbers)) is_some (numbers, refl, each), more,
+            is ∙ λ i. is_first i ∷ same i)
+
+pub calls_routine : {old new : Lowerer} (symbol : Symbol) (arguments : List ℕ) (rarity result : ℕ)
+    → (length arguments ≤ 6) × Lines.AreWords old arguments
+    → (length old.b.symbols < 2 ^ 32) × (rarity < 2 ^ 32)
+    → Pushed old new (routine_ops old arguments rarity) [ symbol ]
+      × (result ≡ count old.b + length arguments + 1)
+    → WritesRoutine old new symbol arguments result
+calls_routine {old} {new} symbol arguments rarity result (few, are_words) small (pushed, is_last) =
+    let count_before = count old.b in
+    let outgoing = in_order 0 arguments in
+    let call : Op = record nothing { kind = Kind.Call; c = length old.b.symbols; d = rarity } in
+    let sent = length-in_order 0 arguments in
+    let whole = length-append outgoing [ call, coming_in 0 8 ] in
+    let ends : count new.b ≡ suc (count old.b + length outgoing) + 1 =
+      rw pushed.is
+        (omega only (whole, length-append old.b.ops (outgoing ++ [ call, coming_in 0 8 ]))) in
+    let plain : ArePlain (outgoing ++ [ call, coming_in 0 8 ]) = are_plain call 0 arguments in
+    let joined = append_assoc outgoing [ call ] [ coming_in 0 8 ] in
+    let may : AreFine old.b → MayAllFollow old.b (outgoing ++ [ call, coming_in 0 8 ]) = λ fine.
+      let any = any_side old.b fine false in
+      may_all_follow-append old.b outgoing _
+        (may_go_out old.b fine 0 arguments (omega only few) are_words)
+        (words_may_follow old.b call fine (any, any) (grind_qf only small, omega only) refl,
+          (may_follow old.b (coming_in 0 8) (any.is_there, any.is_there, any.is_there)
+            (refl, refl, refl) refl,
+          tt)) in
+    record {
+      keeps = rw pushed.is;
+      writes =
+          writes_pushed _ _ pushed (plain, may)
+            (idles_again call old.b 0 arguments (omega only few))
+            λ it are_at named.
+              let (out_at, (call_at, in_at)) =
+                are_at-append it.program (count old.b) outgoing [ call, coming_in 0 8 ] are_at in
+              let is_flat = no_stack arguments few in
+              let row = call_row it call (stack_of outgoing) (is_short it call _ call_at refl) in
+              let line : IsLine it (count old.b) (count new.b) (number_of call (stack_of outgoing))
+                  (λ regs words.
+                    GoFirst it arguments regs words × (length words ≡ length (parameter_keys 0)))
+                  (λ results now.
+                    number it.program it.placement now 8 result ≡ some (get_or results 0 0))
+                  (AreFound it arguments) =
+                rw ends (
+                  line_less it _ _ _ (λ regs. are_computed it regs 0 arguments)
+                    (λ regs words _ (plain, junk, are).
+                      let (rest, same) = are_in_order it regs arguments few in
+                      let kept = pending (leaving it regs.state outgoing []) in
+                      let flat = ap (λ stack. map kept (parameter_keys stack)) is_flat in
+                      (subst⁻¹ (GoFirst it arguments regs)
+                          (are ∙ ap (λ all. settle_all all junk) (flat ∙ same))
+                          (go_first it regs arguments rest junk
+                            (ap (any (is_marked 8)) (sym (flat ∙ same)) ∙ plain)),
+                        ap length (are ∙ ap (λ all. settle_all all junk) flat)))
+                    (λ results now reply ((_, found, has), _).
+                      let count = reply.1 (rw row (jumps it call)) ∙ rw row refl in
+                      let (is_first, small) = first_result results (reply.0, count) in
+                      let at : result ≡ suc (count_before + length outgoing) =
+                        omega only (is_last, sent) in
+                      rw at (
+                        plain_number it now _ _
+                          (rw (op_found it.program _ _ in_at.0) (grind_qf only))
+                          (rw (same_some (sym found ∙ is_first)) at has) small))
+                    (call_is_line it (count old.b) outgoing call [ coming_in 0 8 ]
+                      (out_at, go_out 0 arguments) (call_at, refl, refl)
+                      (in_at, (refl, (refl, tt))))) in
+              record {
+                number = number_of call (stack_of outgoing);
+                row =
+                    row
+                    ∙ rw (is_flat,
+                        or_is it.program.symbols _ _
+                          (named _ symbol (at_end old.b.symbols symbol)));
+                written = (call, are_at, (refl, refl, small.0),
+                    or_is it.program.symbols _ _ (named _ symbol (at_end old.b.symbols symbol)),
+                    omega only (ends, sent));
+                is_last = omega only (is_last, ends, sent);
+                starts =
+                    starts_no_loop it _ outgoing call (out_at, go_out 0 arguments) (call_at, refl);
+                plain_line = line;
+                line =
+                    line_less it _ _ _ (λ regs. are_found it regs arguments)
+                      (λ regs words whole (sent, all).
+                        let (numbers, each, rest, same) =
+                          are_sent it regs arguments words whole sent in
+                        (numbers, each, rest, same, all))
+                      (λ _ _ _ got. got) line;
+              };
+      is_word =
+          last_side new.b (old.b.ops ++ (outgoing ++ [ call ])) (coming_in 0 8) result false
+            (rw
+              (pushed.is, append_assoc old.b.ops (outgoing ++ [ call ]) [ coming_in 0 8 ], joined))
+            (omega only (is_last, sent, length-append old.b.ops (outgoing ++ [ call ]),
+              length-append outgoing [ call ]))
+            (refl, refl);
+    }
+
+pub calls_with_three : (it : Run) (routine : Runtime) (from to target source size result : ℕ)
+    → CallsRoutine it from to (Symbol.Runtime routine) [ target, source, size ] result
+    → (call : Op) × IsCallOf it
+        (going_out 7 target)
+        (going_out 6 source)
+        (going_out 2 size)
+        call
+        (coming_in 0 8)
+        routine from
+      × (to ≡ from + 5)
+calls_with_three _ _ _ _ _ _ _ _ calls =
+    let (call, are_at, (kind, is_direct, short), names, ends) = calls.written in
+    (call,
+      record {
+        are_there = are_at;
+        go_out = (refl, refl, refl);
+        keys = (refl, refl, refl);
+        calls = (kind, is_direct, short, names);
+        comes_in = (refl, refl);
+      },
+      omega only ends)

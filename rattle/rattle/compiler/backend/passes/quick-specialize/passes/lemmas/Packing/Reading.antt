@@ -1,0 +1,461 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Both sides read the same values, and find the same places.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_passes.specs.Lemmas.Packing.Places use
+    FindAlike, elements_alike, fields_alike, furthers_alike, pointers_alike
+from Rattle.specializer_passes.specs.Lemmas.Packing.State use
+    InStep, IsOperandOf, IsPacking, Reached, first_is_read, is_not_early, is_ready, second_is_read,
+    steps_by_address, through
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+use Rattle.specializer_passes.specs.Packing as New
+from Rattle.specializer_passes.specs.Packing use
+    Packing, as_other_type, as_second, as_value, is_access, new_context, of_home
+from Rattle.specializer_rules.specs.Lemmas.Alike.Values use is_aligned
+from Rattle.specializer_rules.specs.Lemmas.Values.Numbered use item
+from RattleDenotation.Context use Context, as_pointer, concrete, gives
+from RattleDenotation.Expressions use
+    Locals, evaluate, needed_align, read, scalar_value, store_action, with_place
+from RattleLanguage.Options use bind, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Operand, Place, Rvalue, Ty
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, aggregate, to_values
+from RattleMirOptimizer.Proofs.Hiding.Relation use Secrets
+from RattleMirOptimizer.Proofs.Locals.Operands use Next
+from RattleMirOptimizer.Proofs.Renaming use with_two
+from RattleSpecializer.Code use
+    Constant, Instruction, Op, Store, constant_at, is_address, reads_a, reads_b, slice
+use RattleSpecializer.Meaning as Old
+from RattleSpecializer.Meaning use CanRun, Each, Ready, aligned_as, at, operands_of, stored_to
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, false≢true, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+no_constant : (store : Store) (value : ℕ) (own : Constant)
+    → value < 2 ^ 31
+    → ¬ (constant_at store value ≡ some own)
+no_constant _ value own small found =
+    let less : ltb value (2 ^ 31) ≡ true = grind_qf only small in
+    none-ne-some own (rw less at found)
+
+pub each_is_in :
+    {A B : Type 0} {R : A → B → Type 0} (P : A → B → Type 0) (left : List A) (right : List B)
+    → ((a : A) (b : B) → IsIn a left → R a b → P a b)
+    → Each R left right
+    → Each P left right
+each_is_in _ [] [] _ _ = tt
+each_is_in P (a ∷ left) (b ∷ right) more (first, rest) =
+    (more a b (inl refl) first, each_is_in P left right (λ x y listed. more x y (inr listed)) rest)
+each_is_in _ _ _ _ never = absurd never
+
+mod _ (it : Packing) where
+  pub same_type : {term : ℕ} {s : Ty} (t : Ty)
+      → New.IsType it term s
+      → Old.IsType it.old term t
+      → concrete (new_context it) s ≡ concrete it.old.context t
+  same_type _ new (own, value, is, _, _) = new.is own value ∙ sym is
+
+  mutual
+    pub target_is_aligned : {here value term : ℕ} {place : Place}
+        → New.PointsTo it here value term place
+        → needed_align place ≡ λ align. align
+    target_is_aligned (New.by_pointer _ _ _) = refl
+    target_is_aligned (New.by_folding _ _ step) = step_is_aligned step
+
+    step_is_aligned : {here : ℕ} {i : Instruction} {place : Place}
+        → New.Steps it here i place
+        → needed_align place ≡ λ align. align
+    step_is_aligned (New.to_field _ base) = target_is_aligned base
+    step_is_aligned (New.to_element _ base _) = target_is_aligned base
+    step_is_aligned (New.to_further _ base _) = target_is_aligned base
+
+mod _ (it : Packing) (is : IsPacking it) {here : ℕ} {ready : Ready} {now : Secrets} {l m : Locals}
+    (h : InStep it here ready now l m) where
+  abbrev old : Context
+  old = it.old.context
+
+  abbrev new : Context
+  new = new_context it
+
+  abbrev pub ReadAlike : (a b : Operand) → Type 0
+  ReadAlike a b = read new l a ≡ read old m b
+
+  abbrev pub Alike : (p q : Place) → Type 0
+  Alike = FindAlike old it.terms l m
+
+  abbrev IsLive : ℕ → Type 0
+  IsLive value = value < 2 ^ 31 → Reached it ready value × here ≤ it.homes.last value
+
+  same_operand : {value : ℕ} {a b : Operand}
+      → New.IsOperand it here value a
+      → Old.IsOperand it.old value b
+      → IsLive value
+      → (value < 2 ^ 31 → (at it.old value).folds ≡ false → it.homes.folds value ≡ false)
+      → ReadAlike a b
+  same_operand {value} (of_home small home) (Old.of_position _ plain) live kept =
+      let (from, needed) = live small in
+      ap l (home (h.earlier value from) (kept small plain))
+      ∙ h.values value from needed (kept small plain)
+  same_operand (New.of_constant x s p u) (Old.of_constant y t q v) _ _ =
+      let same = some-injective x y (sym p ∙ q) in
+      let types = same_type it t (subst (λ (z : Constant). New.IsType it z.ty s) same u) v in
+      λ i. scalar_value (with_two old.declarations (types i) none) (Mir.generic 0) (same i).bits
+  same_operand {value} (of_home small _) (Old.of_constant y _ q _) _ _ =
+      absurd (no_constant it.old.store value y small q)
+  same_operand {value} (New.of_constant x _ p _) (Old.of_position small _) _ _ =
+      absurd (no_constant it.old.store value x small p)
+  same_operand (New.of_nothing large _) (Old.of_position small _) _ _ =
+      absurd (omega only (large, small))
+  same_operand (New.of_nothing _ p) (Old.of_constant y _ q _) _ _ =
+      absurd (none-ne-some y (sym p ∙ q))
+
+  -- The instruction at this position is run here, or spelled out here.
+  record Runs (position : ℕ) : Type 0 where
+    operands : (value : ℕ)
+        → IsOperandOf it position value
+        → value < 2 ^ 31
+        → Reached it ready value × (here ≤ it.homes.last value) × value < position
+
+  runs_folded : (address : ℕ)
+      → Reached it ready address × here ≤ it.homes.last address
+      → it.homes.folds address ≡ true
+      → Runs address
+  runs_folded address (from, needed) folds = record {
+    operands = λ value given small.
+        let less = h.order.each address value from folds given small in
+        (through from folds given small,
+          omega (needed, (is.homes.lives.used address value given less small).1 folds), less);
+  }
+
+  mod _ (position : ℕ) (runs : Runs position) where
+    abbrev row : Instruction
+    row = at it.old position
+
+    live : (value : ℕ) → IsOperandOf it position value → IsLive value
+    live value given small =
+        ((runs.operands value given small).0, (runs.operands value given small).1)
+
+    reads_alike : {value : ℕ} {a b : Operand}
+        → IsOperandOf it position value
+        → New.Reads it.old position value
+        → New.IsOperand it here value a
+        → Old.IsOperand it.old value b
+        → ReadAlike a b
+    reads_alike {value} given reads x y =
+        same_operand x y (live value given) λ small.
+          is.homes.lives.read position value reads (runs.operands value given small).2 small
+
+    second_alike : {a b : Operand}
+        → reads_b row.op ≡ true
+        → New.IsOperand it here row.b a
+        → Old.IsOperand it.old row.b b
+        → ReadAlike a b
+    second_alike reads = reads_alike (second_is_read it.old row reads) (as_second reads refl)
+
+    has_its_type :
+        is_access row.op ≡ true
+        → reads_a row.op ≡ true
+        → row.a < 2 ^ 31
+        → it.homes.folds row.a ≡ true
+        → (at it.old row.a).folds ≡ false
+        → (at it.old row.a).ty ≡ row.c
+    has_its_type access reads small folds plain =
+        by_cases (eqb (at it.old row.a).ty row.c) (λ same. grind_qf only same)
+          λ other. absurd (true≢false (
+              sym folds
+              ∙ is.homes.lives.read position row.a (as_other_type access refl (grind_qf only other))
+                  (runs.operands row.a (first_is_read it.old row reads) small).2 small plain))
+
+  abbrev HasItsType : (value term : ℕ) → Type 0
+  HasItsType value term =
+      value < 2 ^ 31
+      → it.homes.folds value ≡ true
+      → (at it.old value).folds ≡ false
+      → (at it.old value).ty ≡ term
+
+  address_is_access : (op : Op) → is_address op ≡ true → (is_access op ≡ true) × (reads_a op ≡ true)
+  address_is_access Op.field _ = (refl, refl)
+  address_is_access Op.element _ = (refl, refl)
+  address_is_access Op.further _ = (refl, refl)
+  address_is_access _ never = absurd (false≢true never)
+
+  mod _ (position : ℕ) (runs : Runs position) (step : Instruction)
+      (own : step ≡ at it.old position) where
+    base_is_fit : is_address step.op ≡ true → IsLive step.a × HasItsType step.a step.c
+    base_is_fit address =
+        let (access, reads) = address_is_access (at it.old position).op (rw (← own) address) in
+        subst (λ (j : Instruction). IsLive j.a × HasItsType j.a j.c) (sym own)
+          (live position runs _ (first_is_read it.old (at it.old position) reads),
+            has_its_type position runs access reads)
+
+    same_second :
+        reads_b step.op ≡ true
+        → {a b : Operand} → New.IsOperand it here step.b a
+        → Old.IsOperand it.old step.b b
+        → ReadAlike a b
+    same_second reads {a} {b} =
+        subst
+          (λ (j : Instruction).
+            reads_b j.op ≡ true
+            → New.IsOperand it here j.b a
+            → Old.IsOperand it.old j.b b
+            → ReadAlike a b)
+          (sym own) (second_alike position runs) reads
+
+  mutual
+    same_target : {value term : ℕ} {p q : Place}
+        → New.PointsTo it here value term p
+        → Old.PointsTo it.old value term q
+        → IsLive value
+        → HasItsType value term
+        → Alike p q
+    same_target (New.by_pointer {pointer} {ty} kept x s) (Old.by_pointer {pointer = b} {ty = t} y u)
+          alive _ =
+        pointers_alike old it.terms l m pointer b ty t
+          (same_operand x y alive λ small _. kept small) (same_type it t s u)
+    same_target (New.by_pointer kept _ _) (Old.by_folding {value} small folds step _) _ _ = absurd (
+        true≢false (sym (is.homes.lives.folds value (steps_by_address step) folds) ∙ kept small))
+    same_target (New.by_folding {value} small folds x) (Old.by_folding _ _ y _) alive _ =
+        same_step value (runs_folded value (alive small) folds) x y refl
+    same_target (New.by_folding {value} small folds _) (Old.by_pointer (Old.of_constant y _ q _) _)
+          _ _ =
+        absurd (no_constant it.old.store value y small q)
+    same_target (New.by_folding {value} small folds x)
+          (Old.by_pointer {ty} (Old.of_position _ plain) (own, meaning, typed, _, _)) alive
+          has_type =
+        let has = h.addresses value (alive small).0 folds plain in
+        let found = same_step value (runs_folded value (alive small) folds) x has.steps refl in
+        let same : concrete old ty ≡ some has.ty =
+          typed
+          ∙ sym meaning
+          ∙ ap it.old.reading.value (sym (has_type small folds plain))
+          ∙ has.has_type in
+        record {
+          same =
+              found.same
+              ∙ fun_ext has.arrives
+              ∙ sym λ j next.
+                bind (bind (has.holds j) as_pointer) λ pointer. bind (same j) (next pointer);
+        }
+
+    same_step : (position : ℕ)
+        → Runs position
+        → {i : Instruction} {p q : Place} → New.Steps it here i p
+        → Old.Steps it.old i q
+        → i ≡ at it.old position
+        → Alike p q
+    same_step position runs (New.to_field {step} op x) (Old.to_field _ y) own =
+        let fit = base_is_fit position runs step own (ap is_address op) in
+        fields_alike old it.terms l m (same_target x y fit.0 fit.1) _ _
+    same_step position runs (New.to_element {step} {index} op x a)
+          (Old.to_element {index = other} _ y b) own =
+        let fit = base_is_fit position runs step own (ap is_address op) in
+        elements_alike old it.terms l m (same_target x y fit.0 fit.1) index other
+          (same_second position runs step own (ap reads_b op) a b)
+    same_step position runs (New.to_further {step} {count} op x a)
+          (Old.to_further {count = other} _ y b) own =
+        let fit = base_is_fit position runs step own (ap is_address op) in
+        furthers_alike old it.terms l m (same_target x y fit.0 fit.1) count other
+          (same_second position runs step own (ap reads_b op) a b)
+    same_step _ _ (New.to_field p _) (Old.to_element q _ _) _ = absurd (cc only (p, q))
+    same_step _ _ (New.to_field p _) (Old.to_further q _ _) _ = absurd (cc only (p, q))
+    same_step _ _ (New.to_element p _ _) (Old.to_field q _) _ = absurd (cc only (p, q))
+    same_step _ _ (New.to_element p _ _) (Old.to_further q _ _) _ = absurd (cc only (p, q))
+    same_step _ _ (New.to_further p _ _) (Old.to_field q _) _ = absurd (cc only (p, q))
+    same_step _ _ (New.to_further p _ _) (Old.to_element q _ _) _ = absurd (cc only (p, q))
+
+  mod _ (can : CanRun it.old ready here) (plain : it.homes.folds here ≡ false) where
+    abbrev i : Instruction
+    i = at it.old here
+
+    runs_here : Runs here
+    runs_here = record {
+      operands = λ value given small.
+          let from = is_ready (can value given small) in
+          let less = h.earlier value from in
+          (from, (is.homes.lives.used here value given less small).0 plain, less);
+    }
+
+    pub first_alike : {op : Op} {a b : Operand}
+        → i.op ≡ op
+        → (reads_a op ≡ true) × (is_access op ≡ false)
+        → New.IsOperand it here i.a a
+        → Old.IsOperand it.old i.a b
+        → ReadAlike a b
+    first_alike own (reads, other) =
+        let given = first_is_read it.old i (ap reads_a own ∙ reads) in
+        reads_alike here runs_here given (as_value (ap is_access own ∙ other) given)
+
+    pub other_alike : {op : Op} {a b : Operand}
+        → i.op ≡ op
+        → reads_b op ≡ true
+        → New.IsOperand it here i.b a
+        → Old.IsOperand it.old i.b b
+        → ReadAlike a b
+    other_alike own reads = second_alike here runs_here (ap reads_b own ∙ reads)
+
+    pub base_alike : {op : Op} {p q : Place}
+        → i.op ≡ op
+        → (reads_a op ≡ true) × (is_access op ≡ true)
+        → New.PointsTo it here i.a i.c p
+        → Old.PointsTo it.old i.a i.c q
+        → Alike p q
+    base_alike own (reads, access) x y =
+        let read_here = ap reads_a own ∙ reads in
+        same_target x y (live here runs_here i.a (first_is_read it.old i read_here))
+          (has_its_type here runs_here (ap is_access own ∙ access) read_here)
+
+    pub step_alike : {p q : Place} → New.Steps it here i p → Old.Steps it.old i q → Alike p q
+    step_alike x y = same_step here runs_here x y refl
+
+    each_alike : (values : List ℕ) (news olds : List Operand)
+        → is_access i.op ≡ false
+        → ((value : ℕ) → IsIn value values → IsOperandOf it here value)
+        → Each (New.IsOperand it here) values news
+        → Each (Old.IsOperand it.old) values olds
+        → Each ReadAlike news olds
+    each_alike [] [] [] _ _ _ _ = tt
+    each_alike (value ∷ values) (_ ∷ news) (_ ∷ olds) other listed (x, xs) (y, ys) =
+        let given = listed value (inl refl) in
+        (reads_alike here runs_here given (as_value other given) x y,
+          each_alike values news olds other (λ own p. listed own (inr p)) xs ys)
+    each_alike [] (_ ∷ _) _ _ _ never _ = absurd never
+    each_alike [] [] (_ ∷ _) _ _ _ never = absurd never
+    each_alike (_ ∷ _) [] _ _ _ never _ = absurd never
+    each_alike (_ ∷ _) (_ ∷ _) [] _ _ _ never = absurd never
+
+    pub list_alike : {op : Op} (news olds : List Operand)
+        → i.op ≡ op
+        → (op ≡ Op.construct) ⊎ ((op ≡ Op.call) ⊎ (op ≡ Op.other))
+        → New.AreOperands it here i.a i.b news
+        → Old.AreOperands it.old i.a i.b olds
+        → Each ReadAlike news olds
+    list_alike news olds own kind x y =
+        let lists : (is_access i.op ≡ false)
+            × (operands_of it.old i ≡ slice it.old.store.lists i.a i.b) =
+          elim kind [
+            | inl p ↦ rw (own ∙ p) (refl, refl)
+            | inr (inl p) ↦ rw (own ∙ p) (refl, refl)
+            | inr (inr p) ↦ rw (own ∙ p) (refl, refl)
+          ] in
+        each_alike _ news olds lists.0 (λ value. subst (IsIn value) (sym lists.1)) x y.1
+
+    pub all_read_alike : (news olds : List Operand)
+        → Each ReadAlike news olds
+        → traverse (read new l) news ≡ traverse (read old m) olds
+    all_read_alike [] [] _ = refl
+    all_read_alike (_ ∷ news) (_ ∷ olds) (first, rest) =
+        λ j. bind (first j) λ x. bind (all_read_alike news olds rest j) λ xs. some (x ∷ xs)
+    all_read_alike _ _ never = absurd never
+
+    -- An expression over the first two locals and terms, at both sides' operands and types.
+    numbered : (e : Rvalue) {a b c d : Option Value} {s t u v : Option Concrete}
+        → a ≡ b
+        → c ≡ d
+        → s ≡ t
+        → u ≡ v
+        → evaluate (with_two old.declarations s u) (item [ a, c ]) e
+          ≡ evaluate (with_two old.declarations t v) (item [ b, d ]) e
+    numbered e p q r w = λ j. evaluate (with_two old.declarations (r j) (w j)) (item [ p j, q j ]) e
+
+    abbrev nothing : {A : Type 0} → let it : Option A = none in it ≡ it
+    nothing = refl
+
+    found : {p q : Place}
+        → Alike p q
+        → (next : Next) → with_place new l p next ≡ with_place old m q next
+    found alike next = λ j. alike.same j next
+
+    pub computes_alike : (op : Op) (e f : Rvalue)
+        → i.op ≡ op
+        → New.Computes it here op e
+        → Old.Computes it.old i op f
+        → evaluate new l e ≡ evaluate old m f
+    computes_alike Op.literal _ _ _ (_, s, made) (ty, t, low, high, p, q, was) =
+        rw (made low high p q, was)
+          (numbered (Mir.operand (Mir.constant (Mir.generic 0) (low.bits + 2 ^ 64 * high.bits)))
+            nothing nothing (same_type it ty s t) nothing)
+    computes_alike Op.size_of _ _ _ (_, s, made) (ty, t, was) =
+        rw (made, was)
+          (numbered (Mir.size_of (Mir.generic 0)) nothing nothing (same_type it ty s t) nothing)
+    computes_alike Op.align_of _ _ _ (_, s, made) (ty, t, was) =
+        rw (made, was)
+          (numbered (Mir.align_of (Mir.generic 0)) nothing nothing (same_type it ty s t) nothing)
+    computes_alike Op.const_value _ _ _ (_, s, made) (_, (own, p, q), was) =
+        rw (made, was) (numbered (Mir.const_value 0) nothing nothing (s.is own p ∙ sym q) nothing)
+    computes_alike Op.get _ _ own made (within, was) =
+        rw (made, was)
+          (numbered (Mir.operand (Mir.copy 0))
+            (h.variables i.c within (is_not_early it here i.c λ p. cc only (own, p))) nothing
+            nothing nothing)
+    computes_alike (Op.unary op) _ _ own (_, _, s, x, made) (ty, _, t, y, was) =
+        rw (made, was)
+          (numbered (Mir.unary op (Mir.generic 0) (Mir.copy 0)) (first_alike own (refl, refl) x y)
+            nothing (same_type it ty s t) nothing)
+    computes_alike (Op.binary op) _ _ own (_, z, (_, _, s, x, made)) (_, w, (ty, _, t, y, was)) =
+        rw (made, was)
+          (numbered (Mir.binary op (Mir.generic 0) (Mir.copy 0) (Mir.copy 1))
+            (first_alike own (refl, refl) x y) (other_alike own refl z w) (same_type it ty s t)
+            nothing)
+    computes_alike Op.cast _ _ own (_, u, (_, _, s, x, made)) (to, v, (ty, _, t, y, was)) =
+        rw (made, was)
+          (numbered (Mir.cast (Mir.generic 0) (Mir.generic 1) (Mir.copy 0))
+            (first_alike own (refl, refl) x y) nothing (same_type it ty s t) (same_type it to u v))
+    computes_alike Op.truncating_cast _ _ own (_, u, (_, _, s, x, made))
+          (to, v, (ty, _, t, y, was)) =
+        rw (made, was)
+          (numbered (Mir.truncating_cast (Mir.generic 0) (Mir.generic 1) (Mir.copy 0))
+            (first_alike own (refl, refl) x y) nothing (same_type it ty s t) (same_type it to u v))
+    computes_alike Op.addr _ _ own (_, x, made) (_, y, was) =
+        rw (made, was)
+          (numbered (Mir.intrinsic Mir.addr [ Mir.copy 0 ]) (first_alike own (refl, refl) x y)
+            nothing nothing nothing)
+    computes_alike Op.with_addr _ _ own (_, z, (_, x, made)) (_, w, (_, y, was)) =
+        rw (made, was)
+          (numbered (Mir.intrinsic Mir.with_addr [ Mir.copy 0, Mir.copy 1 ])
+            (first_alike own (refl, refl) x y) (other_alike own refl z w) nothing nothing)
+    computes_alike Op.construct _ _ own (_, news, s, x, made) (ty, olds, t, y, was) =
+        let fields = all_read_alike news olds (list_alike news olds own (inl refl) x y) in
+        rw (made, was)
+          λ j.
+            bind (same_type it ty s t j)
+              λ whole. bind (fields j) λ values. gives (aggregate whole i.c (to_values values))
+    computes_alike Op.extract _ _ own (_, x, made) (_, y, was) =
+        rw (made, was)
+          (numbered (Mir.extract (Mir.copy 0) (i.b / 2 ^ 16) (i.b % 2 ^ 16))
+            (first_alike own (refl, refl) x y) nothing nothing nothing)
+    computes_alike Op.variant_of _ _ own (_, x, made) (_, y, was) =
+        rw (made, was)
+          (numbered (Mir.variant_of (Mir.copy 0)) (first_alike own (refl, refl) x y) nothing nothing
+            nothing)
+    computes_alike Op.load _ _ own (_, x, made) (_, y, was) =
+        rw (made, was, target_is_aligned it x, is_aligned y)
+          (found (base_alike own (refl, refl) x y) _)
+    computes_alike Op.variant_at _ _ own (_, x, made) (_, y, was) =
+        rw (made, was, target_is_aligned it x, is_aligned y)
+          (found (base_alike own (refl, refl) x y) _)
+    computes_alike _ _ _ _ _ never = absurd never
+
+    pub stores_alike : {p q : Place} {a b : Operand}
+        → i.op ≡ Op.store
+        → New.PointsTo it here i.a i.c p × New.IsOperand it here i.b a
+        → Old.PointsTo it.old i.a i.c q × Old.IsOperand it.old i.b b
+        → (nans : ℕ)
+        → store_action new l (stored_to i p) a nans ≡ store_action old m (stored_to i q) b nans
+    stores_alike {p} {q} {a} {b} own (x, z) (y, w) nans = by_alignment (eqb i.ty 0)
+      where
+        by_alignment : (kind : Bool)
+            → store_action new l (aligned_as kind p) a nans
+              ≡ store_action old m (aligned_as kind q) b nans
+        by_alignment true =
+            rw (target_is_aligned it x, is_aligned y, other_alike own refl z w)
+              (found (base_alike own (refl, refl) x y) _)
+        by_alignment false =
+            rw (other_alike own refl z w) (found (base_alike own (refl, refl) x y) _)

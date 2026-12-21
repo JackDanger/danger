@@ -1,0 +1,496 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Expansion keeps what a function does.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from Rattle.expand_theory.specs.Expanded use
+    Agree, Ahead, Becomes, Expanded, Flows, Jumps, Leaps, Moves, Stands, Turned, Walk, Words, ends,
+    halts, lands, passes, runs, several, steps, there, walks
+from Rattle.expand_theory.specs.Lemmas.Effects use write_bytes
+from Rattle.expand_theory.specs.Lemmas.Rules use Agree-assign, jump_kept
+from Rattle.expand_theory.specs.Lemmas.Sane use Sane, Sane-Words, Sane-call, Sane-entry, Sane-go
+from Rattle.mid.specs.Graph use Code, End, Graph, Line, branch, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Lemmas.Pauses use at_lines
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, State, apply, assign, effect, finish, goto, havoc, meaning, nothing, operand, set,
+    state, step, write
+from Rattle.mid.types use Inst
+from Rattle.simplify_theory.specs.Blocks use next
+from Rattle.wide_run.specs.Calls use Calls
+from Rattle.wide_run.specs.Lemmas.Acts use acts_differ, go_same
+from Rattle.wide_run.specs.Lemmas.Lagging use
+    CatchesUp, Goal, Lags, Lags-refines, MayPause, Phase, Replies, Soon, calls, goes, has_lines,
+    moves, only_at_lines, returns, soon_after, soon_here, soon_stuck, stands_still
+from Rattle.wide_run.specs.Run use
+    Act, AreBytes, AreWords, Around, Bytes, Junk, Mem, call as calling, go, grant, refill, ret,
+    stuck as halt, ◌⊑◌
+from RattleLemmas.Memory use update
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- what the target's flow leads to is a run
+pub Flows-run :
+    (G : Graph) (X : Calls) (Q : Goal State) {phase : Phase} (P : State → Mem → Type 0) (t : State)
+    (m : Mem)
+    → Flows G P t m
+    → ((t' : State) (m' : Mem) → P t' m' → Replies X (meaning G) Q phase t' m')
+    → Replies X (meaning G) Q phase t m
+Flows-run G X Q P t m (there p) k = k t m p
+Flows-run G X Q P t m (steps f m' e next) k = goes f m' e λ z. Flows-run G X Q P (f z) m' (next z) k
+
+Moves-run :
+    {G : Graph} {X : Calls} {Q : Goal State} {b : Bool} {P : State → Mem → Type 0} {t : State}
+    {m : Mem}
+    → Moves G P t m
+    → ((t' : State) (m' : Mem) → P t' m' → Replies X (meaning G) Q (Phase.before true) t' m')
+    → Replies X (meaning G) Q (Phase.before b) t m
+Moves-run {G} {X} {Q} {P} (steps f m' e next) k =
+    moves f m' e λ z. Flows-run G X Q P (f z) m' (next z) k
+
+mod _ (G G' : Graph) (H : Expanded G G') where
+  abbrev Level : State → State → Mem → Type 0
+  Level s t m =
+      (t.area ≡ s.area)
+      × Agree H.old s.regs t.regs
+      × AreBytes m.at
+      × Walk H.old G G' s.end s.lines (t.lines, t.end)
+
+  -- where the source has run the rest of several lines, the target catches up with it at c'
+  abbrev Caught : Code → ℕ → State → Mem → Regs → Mem → Type 0
+  Caught c' area t n ρ₁ m₁ =
+      AreBytes m₁.at × Flows G' (Stands H.old c' ρ₁ area m₁) (state (t.lines, t.end) t.regs area) n
+
+  -- the two sides are level, or the source is partway through lines that the target does together
+  data Related (s : State) (m : Mem) (t : State) (n : Mem) : Type 0 where
+    level : n ≡ m → Level s t m → Related s m t n
+    lagging : (is : List Inst) (ls : List Line) (e : End) (ρ : Regs) (area : ℕ) (c' : Code)
+        → s ≡ state (map plain is ++ ls, e) ρ area
+        → t.area ≡ area
+        → Turned area ρ m is (Caught c' area t n)
+        → Walk H.old G G' e ls c'
+        → Related s m t n
+
+  -- where the target stands at c, it is related to the source at the start of what c walks
+  Stands-Related :
+      (c : Code) (e : End) (ls : List Line) (ρ : Regs) (area : ℕ) (m : Mem) (t : State) (m' : Mem)
+      → Stands H.old c ρ area m t m'
+      → AreBytes m.at
+      → Walk H.old G G' e ls c
+      → Related (state (ls, e) ρ area) m t m'
+  Stands-Related c e ls ρ area m t m' s bytes walk = level s.4 (s.2, s.3, bytes, rw (s.0, s.1) walk)
+
+  -- The target may stand still at a line, and the source may run ahead from an end.
+  abbrev Allowed : Calls → Goal State → Bool → State → Mem → Type 0
+  Allowed X Q may_stop s m =
+      MayPause (has_lines s.lines) may_stop
+      × (has_lines s.lines ≡ false
+          → (k : Junk → State) (m' : Mem) (t : State) (n : Mem) → (meaning G).act s m ≡ go k m'
+          → Ahead H.old G G' t n (k λ _. 0) m'
+          → Replies X (meaning G') Q (Phase.before may_stop) t n)
+
+  mod _ (X : Calls) (Q : Goal State) (may_stop : Bool) (t : State) where
+    abbrev Handle : Mem → Act State → Type 0
+    Handle m halt = Unit {0}
+    Handle m (go k m') =
+        ((z : Junk) (t' : State) (n' : Mem)
+          → Related (k z) m' t' n'
+          → Replies X (meaning G') Q (Phase.before true) t' n')
+        → Replies X (meaning G') Q (Phase.before may_stop) t m
+    Handle m (calling g ws k) =
+        (need : X.Need g ws m)
+        → ((rs : List ℕ) (at : Bytes) (w : Around) (z : Junk) (t' : State) (n' : Mem)
+            → AreWords rs
+            → AreBytes at
+            → X.Gives g ws m need rs at w
+            → Related (k rs z) (refill m at w) t' n'
+            → Replies X (meaning G') Q (Phase.answered rs at w) t' n')
+        → Replies X (meaning G') Q (Phase.before may_stop) t m
+    Handle m (ret rs) = Q.Returned rs m → Replies X (meaning G') Q (Phase.before may_stop) t m
+
+    mod _ (area : ℕ) (same : t.area ≡ area) where
+      -- a flow from where the target stands
+      flowing : (P : State → Mem → Type 0) (m : Mem)
+          → Flows G' P (state (t.lines, t.end) t.regs area) m
+          → ((t' : State) (m' : Mem)
+              → P t' m'
+              → Replies X (meaning G') Q (Phase.before may_stop) t' m')
+          → Replies X (meaning G') Q (Phase.before may_stop) t m
+      flowing P m f =
+          Flows-run G' X Q P t m
+            (subst (λ (a : ℕ). Flows G' P (state (t.lines, t.end) t.regs a) m) (sym same) f)
+
+      jumped : (e : End) (ρ : Regs) (m : Mem)
+          → Agree H.old ρ t.regs
+          → AreBytes m.at
+          → Jumps H.old G G' e (t.lines, t.end)
+          → Handle m (goto G ρ area m (next e ρ))
+      jumped e ρ m agree bytes jumps = by_next (next e ρ) refl
+        where
+          at : (l : ℕ)
+              → next e ρ ≡ some l
+              → (o : Option Code) → get_elem? G.blocks l ≡ o
+              → Handle m (elim o [ none ↦ halt | some c ↦ go (λ z. state c ρ area) m ])
+          at l p none q = tt
+          at l p (some b) q = λ cont.
+              let (b', q', walk) = H.blocks l b q in
+              Moves-run
+                (subst
+                  (λ a. Moves G' (Stands H.old b' ρ area m) (state (t.lines, t.end) t.regs a) m)
+                  (sym same) (jumps area ρ t.regs m l b b' agree p q q'))
+                λ t' m' s.
+                  cont (λ k. 0) t' m' (Stands-Related b' b.1 b.0 ρ area m t' m' s bytes walk)
+
+          by_next : (o : Option ℕ) → next e ρ ≡ o → Handle m (goto G ρ area m o)
+          by_next none p = tt
+          by_next (some l) p = at l p (get_elem? G.blocks l) refl
+
+      leapt : (l : ℕ) (ρ : Regs) (m : Mem)
+          → Agree H.old ρ t.regs
+          → AreBytes m.at
+          → Words G ρ
+          → Leaps H.old G G' l (t.lines, t.end)
+          → Allowed X Q may_stop (state ([], jump l) ρ area) m
+          → Handle m (goto G ρ area m (some l))
+      unfolding step finish
+      leapt l ρ m agree bytes words leaps allowed = at (get_elem? G.blocks l) refl
+        where
+          at : (o : Option Code)
+              → get_elem? G.blocks l ≡ o
+              → Handle m (elim o [ none ↦ halt | some c ↦ go (λ z. state c ρ area) m ])
+          at none q = tt
+          at (some b) q = λ cont.
+              allowed.1 refl _ m t m
+                (ap
+                  (λ (o : Option Code). elim o [
+                    | none ↦ halt
+                    | some c ↦ go (λ z. state c ρ area) m
+                  ])
+                  q)
+                (subst
+                  (λ (a : ℕ).
+                    Ahead H.old G G' (state (t.lines, t.end) t.regs a) m (state b ρ area) m)
+                  (sym same) (leaps area ρ t.regs m b agree bytes words q))
+
+      lined :
+          ⦃may : MayPause true may_stop⦄ (i : Inst) (ls : List Line) (e : End) (ρ : Regs) (m : Mem)
+          (c' : Code)
+          → Agree H.old ρ t.regs
+          → AreBytes m.at
+          → Becomes H.old G G' i (t.lines, t.end) c'
+          → Walk H.old G G' e ls c'
+          → (o : Option Effect) → effect area ρ m i ≡ o
+          → Handle m (apply (ls, e) ρ area m o)
+      lined i ls e ρ m c' agree bytes becomes walk none p = tt
+      lined i ls e ρ m c' agree bytes becomes walk (some nothing) p = λ cont.
+          flowing _ m (becomes area ρ t.regs m nothing agree bytes p) λ t' m' s.
+            stands_still (cont (λ k. 0) t' m' (Stands-Related c' e ls ρ area m t' m' s bytes walk))
+      lined i ls e ρ m c' agree bytes becomes walk (some (set d v)) p = λ cont.
+          flowing _ m (becomes area ρ t.regs m (set d v) agree bytes p) λ t' m' s.
+            stands_still (cont (λ k. 0) t' m' (Stands-Related c' e ls _ area m t' m' s bytes walk))
+      lined i ls e ρ m c' agree bytes becomes walk (some (havoc d)) p = λ cont.
+          flowing _ m (becomes area ρ t.regs m (havoc d) agree bytes p) λ t' m' h.
+            let (v, small, s) = h in
+            let word : v % 2 ^ 64 ≡ v = omega in
+            stands_still
+              (cont (λ k. v) t' m' (rw word (Stands-Related c' e ls _ area m t' m' s bytes walk)))
+      lined i ls e ρ m c' agree bytes becomes walk (some (write w)) p = λ cont.
+          flowing _ m (becomes area ρ t.regs m (write w) agree bytes p) λ t' m' s. stands_still (
+            cont (λ k. 0) t' m'
+              (Stands-Related c' e ls ρ area w t' m' s (write_bytes area ρ m w i bytes p) walk))
+
+      -- the first of several lines: the target waits
+      lagged :
+          ⦃may : MayPause true may_stop⦄ (i : Inst) (is : List Inst) (ls : List Line) (e : End)
+          (ρ : Regs) (m : Mem) (c' : Code)
+          → Turned area ρ m (i ∷ is) (Caught c' area t m)
+          → Walk H.old G G' e ls c'
+          → (o : Option Effect) → effect area ρ m i ≡ o
+          → Handle m (apply (map plain is ++ ls, e) ρ area m o)
+      lagged i is ls e ρ m c' turned walk none p = tt
+      lagged i is ls e ρ m c' turned walk (some nothing) p = λ cont.
+          stands_still
+            (cont (λ k. 0) t m (lagging is ls e ρ area c' refl same (turned nothing p 0) walk))
+      lagged i is ls e ρ m c' turned walk (some (set d v)) p = λ cont. stands_still (
+          cont (λ k. 0) t m
+            (lagging is ls e (update ρ d v) area c' refl same (turned (set d v) p 0) walk))
+      lagged i is ls e ρ m c' turned walk (some (havoc d)) p = λ cont. stands_still (
+          cont (λ k. 0) t m
+            (lagging is ls e (update ρ d (0 % 2 ^ 64)) area c' refl same (turned (havoc d) p 0)
+              walk))
+      lagged i is ls e ρ m c' turned walk (some (write w)) p = λ cont.
+          stands_still
+            (cont (λ k. 0) t m (lagging is ls e ρ area c' refl same (turned (write w) p 0) walk))
+
+    -- one step of the source from where the two are level
+    walking : {ls : List Line} {c : Code} (e : End)
+        → Walk H.old G G' e ls c
+        → c ≡ (t.lines, t.end)
+        → (ρ : Regs) (area : ℕ) (m : Mem) → t.area ≡ area
+        → Agree H.old ρ t.regs
+        → AreBytes m.at
+        → Words G ρ
+        → Allowed X Q may_stop (state (ls, e) ρ area) m
+        → Handle m (step G ls e ρ area m)
+    unfolding step finish
+    walking (jump l) (ends k) is ρ area m same agree bytes held allowed =
+        leapt area same l ρ m agree bytes held (rw is at k) allowed
+    walking (branch c a b) (ends k) is ρ area m same agree bytes held allowed =
+        jumped area same (branch c a b) ρ m agree bytes (rw is at k)
+    walking (switch x cases o) (ends k) is ρ area m same agree bytes held allowed =
+        jumped area same (switch x cases o) ρ m agree bytes (rw is at k)
+    walking (return vs) (ends k) is ρ area m same agree bytes held allowed = λ q.
+        flowing area same _ m (rw is at k area ρ t.regs m agree)
+          λ t' m' p. returns (map (operand ρ) vs) p.1 (rw p.0 q)
+    walking stuck (ends k) is ρ area m same agree bytes held allowed = tt
+    walking e (walks {ls} i c' becomes walk) is ρ area m same agree bytes held allowed =
+        lined area same ⦃may = allowed.0⦄ i ls e ρ m c' agree bytes (rw is at becomes) walk
+          (effect area ρ m i) refl
+    walking e (passes {ls} g args results c' at keep walk) is ρ area m same agree bytes held
+          allowed =
+        λ need cont.
+          let lines = ap (λ (c : Code). c.0) (sym is ∙ at) in
+          let end = ap (λ (c : Code). c.1) (sym is ∙ at) in
+          let k' : List ℕ → Junk → State = λ ws z. state c' (assign t.regs results ws) t.area in
+          calls {s = t} {m = m} g (map (operand ρ) args) k'
+            (rw (lines, end) (ap (λ ws. calling g ws k') (keep ρ t.regs agree))) need
+            λ rs at' w z words bytes' gives.
+              cont rs at' w z (k' rs z) _ words bytes' gives
+                (level refl (same, Agree-assign H.old ρ t.regs results rs agree, bytes', walk))
+    walking e (several i is c' many walk) is_c ρ area m same agree bytes held allowed =
+        lagged area same ⦃may = allowed.0⦄ i is _ e ρ m c'
+          (subst
+            (λ (c : Code). Turned area ρ m (i ∷ is) λ ρ₁ m₁.
+              AreBytes m₁.at × Flows G' (Stands H.old c' ρ₁ area m₁) (state c t.regs area) m)
+            is_c (many area ρ t.regs m agree bytes))
+          walk (effect area ρ m i) refl
+
+    advance : (ls : List Line) (e : End) (ρ : Regs) (area : ℕ) (m : Mem)
+        → Words G ρ
+        → Level (state (ls, e) ρ area) t m
+        → Allowed X Q may_stop (state (ls, e) ρ area) m
+        → Handle m (step G ls e ρ area m)
+    advance ls e ρ area m held r = walking e r.3 refl ρ area m r.0 r.1 r.2 held
+
+  mod _ (X : Calls) (Q : Goal State) (may_stop : Bool) where
+    abbrev Target : State → Mem → Type 0
+    Target = Replies X (meaning G') Q (Phase.before may_stop)
+
+    abbrev act : State → Mem → Act State
+    act s m = step G s.lines s.end s.regs s.area m
+
+    -- the source has run all of several lines, and the target catches up
+    caught :
+        (ls : List Line) (e : End) (ρ : Regs) (area : ℕ) (m : Mem) (t : State) (n : Mem) (c' : Code)
+        → Words G ρ
+        → t.area ≡ area
+        → Caught c' area t n ρ m
+        → Walk H.old G G' e ls c'
+        → Allowed X Q may_stop (state (ls, e) ρ area) m
+        → ((t' : State) → Handle X Q may_stop t' m (act (state (ls, e) ρ area) m) → Target t' m)
+        → Target t n
+    caught ls e ρ area m t n c' held same (bytes, flows) walk allowed k =
+        Flows-run G' X Q _ t n
+          (subst
+            (λ (a : ℕ). Flows G' (Stands H.old c' ρ area m) (state (t.lines, t.end) t.regs a) n)
+            (sym same) flows)
+          λ t' m' p. rw p.4 (
+            k t' (
+              advance X Q may_stop t' ls e ρ area m held (p.2, p.3, bytes, rw (p.0, p.1) walk)
+                allowed))
+
+    -- a plain line neither calls nor returns
+    no_call :
+        (c : Code) (ρ : Regs) (area : ℕ) (m : Mem) (o : Option Effect) (g : ℕ) (ws : List ℕ)
+        (k : List ℕ → Junk → State)
+        → apply c ρ area m o ≡ calling g ws k
+        → ⊥
+    no_call c ρ area m none g ws k act = acts_differ act tt
+    no_call c ρ area m (some nothing) g ws k act = acts_differ act tt
+    no_call c ρ area m (some (set d v)) g ws k act = acts_differ act tt
+    no_call c ρ area m (some (havoc d)) g ws k act = acts_differ act tt
+    no_call c ρ area m (some (write w)) g ws k act = acts_differ act tt
+
+    no_ret : (c : Code) (ρ : Regs) (area : ℕ) (m : Mem) (o : Option Effect) (rs : List ℕ)
+        → apply c ρ area m o ≡ ret rs
+        → ⊥
+    no_ret c ρ area m none rs act = acts_differ act tt
+    no_ret c ρ area m (some nothing) rs act = acts_differ act tt
+    no_ret c ρ area m (some (set d v)) rs act = acts_differ act tt
+    no_ret c ρ area m (some (havoc d)) rs act = acts_differ act tt
+    no_ret c ρ area m (some (write w)) rs act = acts_differ act tt
+
+    -- the source takes a line while the target waits
+    lag_go :
+        ⦃may : MayPause true may_stop⦄ (i : Inst) (is : List Inst) (ls : List Line) (e : End)
+        (ρ : Regs) (area : ℕ) (m m' : Mem) (t : State) (n : Mem) (c' : Code) (k : Junk → State)
+        → t.area ≡ area
+        → Turned area ρ m (i ∷ is) (Caught c' area t n)
+        → Walk H.old G G' e ls c'
+        → (o : Option Effect) → effect area ρ m i ≡ o
+        → apply (map plain is ++ ls, e) ρ area m o ≡ go k m'
+        → ((z : Junk) (t' : State) (n' : Mem)
+            → Related (k z) m' t' n'
+            → Replies X (meaning G') Q (Phase.before true) t' n')
+        → Target t n
+    lag_go i is ls e ρ area m m' t n c' k same turned walk none p act cont =
+        absurd (acts_differ act tt)
+    lag_go i is ls e ρ area m m' t n c' k same turned walk (some nothing) p act cont =
+        let (ks, ms) = go_same act in
+        let at = ap (λ (f : Junk → State). f λ x. 0) ks in
+        stands_still (
+          cont (λ x. 0) t n
+            (lagging is ls e ρ area c' (sym at) same
+              (subst (λ (y : Mem). Turned area ρ y is (Caught c' area t n)) ms (turned nothing p 0))
+              walk))
+    lag_go i is ls e ρ area m m' t n c' k same turned walk (some (set d v)) p act cont =
+        let (ks, ms) = go_same act in
+        let at = ap (λ (f : Junk → State). f λ x. 0) ks in
+        stands_still (
+          cont (λ x. 0) t n
+            (lagging is ls e (update ρ d v) area c' (sym at) same
+              (subst (λ (y : Mem). Turned area (update ρ d v) y is (Caught c' area t n)) ms
+                (turned (set d v) p 0))
+              walk))
+    lag_go i is ls e ρ area m m' t n c' k same turned walk (some (havoc d)) p act cont =
+        let (ks, ms) = go_same act in
+        let at = ap (λ (f : Junk → State). f λ x. 0) ks in
+        stands_still (
+          cont (λ x. 0) t n
+            (lagging is ls e (update ρ d (0 % 2 ^ 64)) area c' (sym at) same
+              (subst (λ (y : Mem). Turned area (update ρ d (0 % 2 ^ 64)) y is (Caught c' area t n))
+                ms (turned (havoc d) p 0))
+              walk))
+    lag_go i is ls e ρ area m m' t n c' k same turned walk (some (write w)) p act cont =
+        let (ks, ms) = go_same act in
+        let at = ap (λ (f : Junk → State). f λ x. 0) ks in
+        stands_still (
+          cont (λ x. 0) t n
+            (lagging is ls e ρ area c' (sym at) same
+              (subst (λ (y : Mem). Turned area ρ y is (Caught c' area t n)) ms
+                (turned (write w) p 0))
+              walk))
+
+    go_from : (s : State) (m m' : Mem) (t : State) (n : Mem) (k : Junk → State)
+        → Words G s.regs
+        → Allowed X Q may_stop s m
+        → Related s m t n
+        → act s m ≡ go k m'
+        → ((z : Junk) (t' : State) (n' : Mem)
+            → Related (k z) m' t' n'
+            → Replies X (meaning G') Q (Phase.before true) t' n')
+        → Target t n
+    unfolding step
+    go_from s m m' t n k held allowed (level same r) e cont = rw same (
+        subst (Handle X Q may_stop t m) e
+          (advance X Q may_stop t s.lines s.end s.regs s.area m held r allowed) cont)
+    go_from s m m' t n k held allowed (lagging [] ls e₀ ρ area c' at same turned walk) e cont =
+        caught ls e₀ ρ area m t n c' (subst (λ (y : State). Words G y.regs) at held) same turned
+          walk (subst (λ y. Allowed X Q may_stop y m) at allowed)
+          λ t' h.
+            subst (Handle X Q may_stop t' m) (subst (λ (y : State). act y m ≡ go k m') at e) h cont
+    go_from s m m' t n k held allowed (lagging (i ∷ is) ls e₀ ρ area c' at same turned walk) e
+          cont =
+        lag_go ⦃may = (subst (λ y. Allowed X Q may_stop y m) at allowed).0⦄ i is ls e₀ ρ area m m' t
+          n c' k same turned walk (effect area ρ m i) refl
+          (subst (λ (y : State). act y m ≡ go k m') at e) cont
+
+    call_from :
+        (s : State) (m : Mem) (t : State) (n : Mem) (g : ℕ) (ws : List ℕ)
+        (k : List ℕ → Junk → State)
+        → Words G s.regs
+        → Allowed X Q may_stop s m
+        → Related s m t n
+        → act s m ≡ calling g ws k
+        → (need : X.Need g ws m)
+        → ((rs : List ℕ) (at : Bytes) (w : Around) (z : Junk) (t' : State) (n' : Mem)
+            → AreWords rs
+            → AreBytes at
+            → X.Gives g ws m need rs at w
+            → Related (k rs z) (refill m at w) t' n'
+            → Replies X (meaning G') Q (Phase.answered rs at w) t' n')
+        → Target t n
+    unfolding step
+    call_from s m t n g ws k held allowed (level same r) e need cont = rw same (
+        subst (Handle X Q may_stop t m) e
+          (advance X Q may_stop t s.lines s.end s.regs s.area m held r allowed) need cont)
+    call_from s m t n g ws k held allowed (lagging [] ls e₀ ρ area c' at same turned walk) e need
+          cont =
+        caught ls e₀ ρ area m t n c' (subst (λ (y : State). Words G y.regs) at held) same turned
+          walk (subst (λ y. Allowed X Q may_stop y m) at allowed)
+          λ t' h.
+            subst (Handle X Q may_stop t' m) (subst (λ (y : State). act y m ≡ calling g ws k) at e)
+              h need cont
+    call_from s m t n g ws k held allowed (lagging (i ∷ is) ls e₀ ρ area c' at same turned walk) e
+          need cont =
+        absurd (
+          no_call (map plain is ++ ls, e₀) ρ area m (effect area ρ m i) g ws k
+            (subst (λ (y : State). act y m ≡ calling g ws k) at e))
+
+    ret_from : (s : State) (m : Mem) (t : State) (n : Mem) (rs : List ℕ)
+        → Words G s.regs
+        → Allowed X Q may_stop s m
+        → Related s m t n
+        → act s m ≡ ret rs
+        → Q.Returned rs m
+        → Target t n
+    unfolding step
+    ret_from s m t n rs held allowed (level same r) e q = rw same (
+        subst (Handle X Q may_stop t m) e
+          (advance X Q may_stop t s.lines s.end s.regs s.area m held r allowed) q)
+    ret_from s m t n rs held allowed (lagging [] ls e₀ ρ area c' at same turned walk) e q =
+        caught ls e₀ ρ area m t n c' (subst (λ (y : State). Words G y.regs) at held) same turned
+          walk (subst (λ y. Allowed X Q may_stop y m) at allowed)
+          λ t' h.
+            subst (Handle X Q may_stop t' m) (subst (λ (y : State). act y m ≡ ret rs) at e) h q
+    ret_from s m t n rs held allowed (lagging (i ∷ is) ls e₀ ρ area c' at same turned walk) e q =
+        absurd (
+          no_ret (map plain is ++ ls, e₀) ρ area m (effect area ρ m i) rs
+            (subst (λ (y : State). act y m ≡ ret rs) at e))
+
+  abbrev Both : State → Mem → State → Mem → Type 0
+  Both s m t n = Sane G s m × Related s m t n
+
+  mod _ (X : Calls) (Q : Goal State) where
+    catches_up : {t : State} {n : Mem} {s : State} {m : Mem}
+        → Ahead H.old G G' t n s m
+        → Sane G s m
+        → Soon (meaning G) (CatchesUp (meaning G) (meaning G') (at_lines G) Both X Q t n) s m
+    catches_up (halts p) _ = soon_stuck p
+    catches_up {s} {m} (runs _ m' p rest) sane =
+        soon_after _ m' p (λ _. 0) (catches_up rest (Sane-go G s m _ m' sane p λ _. 0))
+    catches_up {s} {m} (lands l q bytes flows) sane = soon_here λ cont.
+        let (b', q', walk) = H.blocks l (s.lines, s.end) q in
+        Moves-run (flows b' q') λ t' m' p.
+          cont t' m' (sane, Stands-Related b' s.end s.lines s.regs s.area m t' m' p bytes walk)
+
+    lags : Lags (meaning G) (meaning G') (at_lines G) Both X Q
+    lags = record {
+      on_go = λ s m m' t n k r e cont leap.
+          go_from X Q _ s m m' t n k (Sane-Words G s m r.0) (only_at_lines,
+              λ at_end k₁ m₁ t' n' went ahead.
+                let (ks, ms) = go_same (sym went ∙ e) in
+                subst (λ b. Replies X (meaning G') Q (Phase.before b) t' n') (sym at_end)
+                  (leap at_end (λ _. 0) t' n'
+                    (catches_up (rw (← ks, ← ms) ahead) (Sane-go G s m k m' r.0 e λ _. 0))))
+            r.1 e λ z t' n' h. cont z t' n' (Sane-go G s m k m' r.0 e z, h);
+      on_call = λ s m t n g ws k r e need cont.
+          call_from X Q _ s m t n g ws k (Sane-Words G s m r.0)
+            (only_at_lines, λ _ _ _ _ _ went _. absurd (acts_differ (sym went ∙ e) tt)) r.1 e need
+            λ rs at w z t' n' words bytes gives h.
+              cont rs at w z t' n' words bytes gives
+                (Sane-call G s m g ws k r.0 e rs at w z words bytes, h);
+      on_ret = λ s m t n rs r e q.
+          ret_from X Q _ s m t n rs (Sane-Words G s m r.0)
+            (only_at_lines, λ _ _ _ _ _ went _. absurd (acts_differ (sym went ∙ e) tt)) r.1 e q;
+    }
+
+  pub expanded_refines : meaning G ⊑ meaning G'
+  expanded_refines =
+      Lags-refines (meaning G) (meaning G') (at_lines G) Both H.area lags
+        λ base ws m at z words fresh. (z,
+          (Sane-entry G base ws z (grant m base G.area at) words fresh.bytes,
+          level refl (refl, λ r old. ap (λ ps. assign (λ q. z q % 2 ^ 64) ps ws r) (sym H.params),
+            fresh.bytes, ends (jump_kept H.old G G' 0))))

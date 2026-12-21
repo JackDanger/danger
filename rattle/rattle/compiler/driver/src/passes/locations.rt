@@ -1,0 +1,414 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The locations that panics print, such as `src/main.rs:7:5`. Each is where an error would point.
+//!
+//! They are in a function's code, so moving the function changes that, and its proof's input. Hence only
+//! an unconfined crate has them.
+
+pub(crate) mod asking;
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES };
+
+use crate::batch::{Batch, Member};
+use crate::checked::Checked;
+use crate::modules::Module;
+use crate::scope::Scope;
+use base::{ItemId, Name, Span};
+use codegen::Named;
+use elaborate::Locations;
+use expansion::Origins;
+use mir::{
+    Constant, ConstantBuf, Declaration, IntTy, PackedDeclaration, Static, Term, TermBuf, Ty,
+};
+use resolve::{Breaks, Definitions, Expansion, Surroundings};
+use std::collections::HashMap;
+use std::sync::Arc;
+use syntax::{ParsedFile, Token};
+use typeck::{BinaryOp, Callee, ExprKind, Tree, UnaryOp};
+use types::location::takes_location;
+
+/// A source, with the offsets that give a position's line and column.
+#[derive(Drop)]
+struct Lines {
+    file: Arc<ParsedFile>,
+    surroundings: Arc<Surroundings>,
+    breaks: Breaks,
+    ghost are_few: { length breaks.lines ≤ MAX_FILE_BYTES },
+}
+
+impl Lines {
+    fn of(module: &Module) -> Self {
+        Lines {
+            file: module.file().clone(),
+            surroundings: module.surroundings().clone(),
+            breaks: Breaks::of(module.file().source().as_str()),
+        }
+    }
+
+    /// As `core::panicking::Location` has it.
+    fn locate(&self, position: u32) -> u64 {
+        let (lines, characters) = self.breaks.before(position as usize);
+        lines as u64 * (1 << 32) + characters as u64
+    }
+}
+
+/// The name of the static that has the path of a module's file. In proofs `::` becomes `-`, so the
+/// number keeps it apart from a user's `file::path`.
+const FILE: &str = "file-path-0";
+
+const FILE_BYTES: usize = 8 * limits::LOCATED_FILE_WORDS;
+
+fn file_statics(definitions: &Definitions, modules: &[Module]) -> Vec<Named<PackedDeclaration>> {
+    let mut all = Vec::with_capacity(modules.len());
+    for module in modules {
+        all.extend(file_static(definitions, module));
+    }
+    all.sort_unstable_by_key(|it| it.id());
+    all
+}
+
+fn file_static(definitions: &Definitions, module: &Module) -> Option<Named<PackedDeclaration>> {
+    let path = shortened(module.surroundings().path.as_str()).as_bytes();
+    let mut bytes = vec![u8::try_from(path.len()).ok()?];
+    bytes.extend_from_slice(path);
+    bytes.resize(FILE_BYTES, 0);
+
+    let id = module.id().child(FILE);
+    let within = std::str::from_utf8(definitions.path_of(module.id())?).ok()?;
+    let name = Name::new(&format!("{within}::{FILE}"));
+    Some(Named::new(id, name, in_words(id, &bytes)))
+}
+
+/// A back end takes about as long for a word as for a byte.
+fn in_words(id: ItemId, bytes: &[u8]) -> PackedDeclaration {
+    let (word, mut words) = (Ty::Int(IntTy::U64), ConstantBuf::new());
+    for part in bytes.chunks(8) {
+        let mut bits = 0u128;
+        for &byte in part.iter().rev() {
+            bits = bits.wrapping_shl(8) | u128::from(byte);
+        }
+        words.push(&Constant::Scalar(word, bits));
+    }
+
+    let mut terms = TermBuf::new();
+    let ty = Ty::Term(terms.push(&Term::FixedArray(word, FILE_BYTES as u64 / 8)));
+    PackedDeclaration::new(&Declaration::Static(Static {
+        id,
+        terms: terms.as_list(),
+        ty,
+        initial: Constant::Aggregate(ty, 0, words.as_constants()),
+        writable: false,
+    }))
+}
+
+/// Drops folders from the front, and then characters.
+fn shortened(mut path: &str) -> &str {
+    while path.len() >= FILE_BYTES
+        && let Some((_, rest)) = path.split_once('/')
+    {
+        path = rest;
+    }
+    for start in path.len().saturating_sub(FILE_BYTES - 1)..path.len() {
+        if let Some(rest) = path.get(start..) {
+            return rest;
+        }
+    }
+    ""
+}
+
+/// Those of each module with a file.
+#[derive(Drop)]
+pub struct AllLines {
+    of_module: HashMap<ItemId, Lines>,
+    /// Each expansion's id and position, sorted.
+    expansions: Vec<(ItemId, usize)>,
+    has_locations: bool,
+    /// The statics that locations refer to, sorted by id.
+    files: Vec<Named<PackedDeclaration>>,
+    /// Whether the last update made those again.
+    has_new_files: bool,
+}
+
+impl AllLines {
+    pub fn none() -> Self {
+        AllLines {
+            of_module: HashMap::new(),
+            expansions: Vec::new(),
+            has_locations: false,
+            files: Vec::new(),
+            has_new_files: false,
+        }
+    }
+
+    fn update(&mut self, modules: &[Module], expansions: &[Expansion]) -> Vec<ItemId> {
+        // An edit in place keeps the expansions.
+        if self.of_module.is_empty() {
+            self.list(expansions);
+        }
+
+        let mut renewed = Vec::new();
+        for module in modules {
+            if !matches!(self.of_module.get(&module.id()), Some(old) if Arc::ptr_eq(&old.file, module.file()))
+            {
+                self.of_module.insert(module.id(), Lines::of(module));
+                renewed.push(module.id());
+            }
+        }
+        renewed
+    }
+
+    fn list(&mut self, expansions: &[Expansion]) {
+        for position in 0..expansions.len() {
+            self.expansions.push((expansions[position].id, position));
+        }
+        self.expansions.sort_unstable();
+    }
+
+    /// Call this before `update`.
+    fn has_files_of(&self, modules: &[Module]) -> bool {
+        self.files.len() == modules.len()
+            && modules.iter().all(
+                |it| matches!(self.of_module.get(&it.id()), Some(old) if old.surroundings.path == it.surroundings().path),
+            )
+    }
+
+    pub fn has_new_files(&self) -> bool {
+        self.has_new_files
+    }
+
+    pub fn files(&self) -> &[Named<PackedDeclaration>] {
+        &self.files
+    }
+
+    pub fn file(&self, id: ItemId) -> Option<&PackedDeclaration> {
+        let files = self.files.as_slice();
+        match files.binary_search_by_key(&id, |it| it.id()) {
+            Ok(position) => Some(files[position].item()),
+            Err(_) => None,
+        }
+    }
+
+    /// The position of the last expansion before `end` that has this id.
+    fn expansion_before(&self, id: ItemId, end: usize) -> Option<usize> {
+        let count = self.expansions.partition_point(|it| *it < (id, end));
+        let &(found, position) = self.expansions.get(count.checked_sub(1)?)?;
+        (found == id).then_some(position)
+    }
+}
+
+impl Scope {
+    /// The batch that no file has. It has the built-in items, or else the files' statics.
+    pub fn own_batch(&self) -> Option<ItemId> {
+        if self.definitions.is_unconfined() {
+            Some(ItemId::root(self.definitions.krate()))
+        } else {
+            self.built_ins()
+        }
+    }
+
+    /// Gives the modules whose lines may have moved. That is all of them, in a new scope.
+    pub fn update_lines(&mut self, modules: &[Module]) -> Vec<ItemId> {
+        self.lines.has_locations = self.definitions.is_unconfined();
+        self.lines.has_new_files = self.lines.has_locations && !self.lines.has_files_of(modules);
+        if !self.lines.has_locations {
+            self.lines.files.clear();
+        } else if self.lines.has_new_files {
+            self.lines.files = file_statics(&self.definitions, modules);
+        }
+        self.lines.update(modules, &self.expansions)
+    }
+}
+
+/// A location that a function's code depends on.
+#[derive(Drop, PartialEq)]
+pub struct Printed {
+    function: ItemId,
+    /// It counts from the start of the function, as that is written.
+    offset: u32,
+    location: (ItemId, u64),
+}
+
+/// Where a function starts as it is written, and where the parts of its expansion came from.
+#[derive(Drop)]
+pub struct Unexpanded {
+    start: u32,
+    origins: Origins,
+}
+
+impl Unexpanded {
+    pub fn of(scope: &Scope, written: &Member, origins: &Origins) -> Option<Arc<Self>> {
+        if !scope.lines.has_locations {
+            return None;
+        }
+        Some(Arc::new(Unexpanded {
+            start: written.span.start(),
+            origins: origins.clone(),
+        }))
+    }
+}
+
+/// Each operation that passes its location, by its span.
+pub fn of_operations(
+    scope: &Scope,
+    member: &Member,
+    tree: &Tree,
+    is_recorded: bool,
+    printed: &mut Vec<Printed>,
+) -> Locations {
+    if !scope.lines.has_locations {
+        return Locations::none();
+    }
+
+    // `location_in` finds the file from the member alone, so it is the same for each operation.
+    let (mut file, mut all) = (member.source, Vec::new());
+    for node in tree.nodes() {
+        if let Some(position) = blamed(scope, member, tree, node.0, node.2) {
+            let offset = as_written(member, position);
+            if let Some((module, number)) = location_in(scope, member, offset) {
+                file = module;
+                all.push((node.2, number));
+            }
+            if is_recorded {
+                record(scope, member, offset, printed);
+            }
+        }
+    }
+    Locations::new(file.child(FILE), all)
+}
+
+/// Whether it will have any, once the crate has resolved.
+pub fn has_operations(scope: &Scope, member: &Member, tree: &Tree) -> bool {
+    scope.definitions.is_unconfined()
+        && tree.nodes().iter().any(|node| blamed(scope, member, tree, node.0, node.2).is_some())
+}
+
+/// Where a panic in this node points, if it takes a location.
+fn blamed(scope: &Scope, member: &Member, tree: &Tree, kind: ExprKind, span: Span) -> Option<u32> {
+    match kind {
+        ExprKind::Index(..) | ExprKind::Subslice(..) | ExprKind::Unary(UnaryOp::Neg, _) => Some(
+            span.start(),
+        ),
+        ExprKind::Binary(op, ..) | ExprKind::Assign(Some(op), ..) => may_fail(op).then_some(
+            span.start(),
+        ),
+        ExprKind::Call(Callee::Item(id, _), arguments) => {
+            if !takes_location(scope.definitions.items().find(id)?) {
+                return None;
+            }
+            let text = member.file().source().as_str();
+            let call = text.get(..span.start().saturating_add(span.len()) as usize)?;
+            Some(method_after(call, tree.first_span(arguments)).unwrap_or(span.start()))
+        }
+        _ => None,
+    }
+}
+
+fn may_fail(op: BinaryOp) -> bool {
+    use BinaryOp::{Add, Div, Mul, Rem, Shl, Shr, Sub};
+
+    matches!(op, Add | Sub | Mul | Div | Rem | Shl | Shr)
+}
+
+/// Where the method's name starts, if a call's first argument is its receiver.
+fn method_after(text: &str, argument: Option<Span>) -> Option<u32> {
+    let mut position = argument?.start().saturating_add(argument?.len()) as usize;
+    loop {
+        let (start, token) = Token::after(text, position);
+        position = start.saturating_add(1);
+        match token?.spelling() {
+            ")" => {}
+            "." => return u32::try_from(Token::after(text, position).0).ok(),
+            _ => return None,
+        }
+    }
+}
+
+/// How far a position of the member's file is into the function, as that is written.
+fn as_written(member: &Member, position: u32) -> u32 {
+    match &member.unexpanded {
+        Some(it) => traced(&it.origins, member.file(), position),
+        None => position.saturating_sub(member.span.start()),
+    }
+}
+
+fn traced(origins: &Origins, file: &ParsedFile, position: u32) -> u32 {
+    origins
+        .trace(file.file().input(), Span::new(position, 0))
+        .in_item
+        .start()
+}
+
+/// With the module whose file it is in.
+fn location_in(scope: &Scope, member: &Member, offset: u32) -> Option<(ItemId, u64)> {
+    let start = match &member.unexpanded {
+        Some(it) => it.start,
+        None => member.span.start(),
+    };
+
+    let (mut file, mut position) = (member.source, start.saturating_add(offset));
+    for it in expansions_around(scope, member.source) {
+        let in_item = traced(&it.origins, &it.file, position);
+        (file, position) = (it.parent, it.span.start().saturating_add(in_item));
+    }
+    Some((file, scope.lines.of_module.get(&file)?.locate(position)))
+}
+
+/// The expansion that a file is, if it is one, and then each that led to it.
+fn expansions_around(scope: &Scope, mut file: ItemId) -> Vec<&Expansion> {
+    let (mut all, mut end) = (Vec::new(), scope.expansions.len());
+    while let Some(index) = scope.lines.expansion_before(file, end)
+        && let Some(it) = scope.expansions.get(index)
+    {
+        all.push(it);
+        (file, end) = (it.parent, index);
+    }
+    all
+}
+
+/// A function in a source moves as a whole, unless its text changes. So its start stands for the rest.
+fn record(scope: &Scope, member: &Member, mut offset: u32, all: &mut Vec<Printed>) {
+    if scope.lines.of_module.contains_key(&member.source) {
+        if matches!(all.last(), Some(last) if last.function == member.id) {
+            return;
+        }
+        offset = 0;
+    }
+    if let Some(location) = location_in(scope, member, offset) {
+        all.push(Printed {
+            function: member.id,
+            offset,
+            location,
+        });
+    }
+}
+
+/// Whether an edit has changed one of the locations in an earlier version of the batch. Those include
+/// some of other batches' functions, if a constant ran them.
+pub fn has_moved(scope: &Scope, batch: &Batch, earlier: &[Printed]) -> bool {
+    for printed in earlier {
+        if let Some(member) = batch.members.iter().find(|it| it.id == printed.function)
+            && location_in(scope, member, printed.offset) != Some(printed.location)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the files' statics differ from those in an earlier version of their batch.
+pub fn has_other_files(scope: &Scope, earlier: &Checked) -> bool {
+    let (now, then) = (scope.lines.files(), earlier.unit.declarations());
+    now.len() != then.len()
+        || now
+            .iter()
+            .zip(then.iter())
+            .any(|(a, b)| a.id() != b.id() || !a.item().is_same(b.item()))
+}
+
+/// Whether one of those has another path. A static's value may have been computed from it.
+pub fn has_other_paths(scope: &Scope, earlier: &Checked) -> bool {
+    earlier.unit.declarations().iter().any(
+        |it| matches!(scope.lines.file(it.id()), Some(now) if !now.is_same(it.item())),
+    )
+}

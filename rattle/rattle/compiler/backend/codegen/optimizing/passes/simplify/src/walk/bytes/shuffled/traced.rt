@@ -1,0 +1,399 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Follows a byte back through the lines that move bytes between vector registers, and checks that
+//! two words have the same bytes.
+
+ghost { from Rattle.lanes_theory.specs.Lemmas.Lookups.Looking use named as place_of };
+ghost { from Rattle.lanes_theory.specs.Lemmas.Lookups.Shuffling use zip };
+ghost { from Rattle.machine.specs.Sizes use width as width_of };
+ghost { from Rattle.machine.types use Width };
+ghost { from Rattle.mid.types use LaneOp };
+ghost { from Rattle.simplify.specs.Rules.Flagging use SameAs };
+ghost { from Rattle.simplify.specs.Rules.Gathering use Standing };
+ghost { from Rattle.simplify.specs.Walk.Told use Live, WalkOk, out_of };
+ghost {
+  from Rattle.simplify.specs.Walk.Told.Shuffles use
+    Alike, AlikeAt, Blank, IsWhole, Meets, Named, SideIs, TakenBy
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use Passes as T };
+ghost { from RattleLemmas.Widths use bytes };
+ghost { from native.Bool use ltb };
+ghost { from std.Bool use cond };
+
+use crate::walk::bytes::masks::places::{number, unmoved};
+use crate::walk::bytes::{Byte, is_zero, origin};
+use crate::walk::state::Walk;
+use crate::walk::tables::values::def;
+use ids::Class;
+use machine::Width;
+use mid::{BinOp, Inst, LaneOp, Operand, VectorOp};
+use mid_func::operand::same;
+
+/// A byte of a line's first operand, or of its second.
+#[derive(Clone, Copy)]
+pub struct Taken {
+    pub second: bool,
+    pub nth: u32,
+}
+
+fn narrow_bytes(width: Width) -> Option<u32>
+    ensures {
+        IfSome result λ n. (n ≡ bytes (width_of width)) × (0 < n) × (n ≤ 4) × ¬ (width ≡ Width.W64)
+    }
+{
+    match width {
+        Width::W8 => Some(1),
+        Width::W16 => Some(2),
+        Width::W32 => Some(4),
+        Width::W64 => None,
+    }
+}
+
+fn half_way(high: bool) -> u32
+    ensures { (result ≡ cond high 4 0) × (result ≤ 4) }
+{
+    if high { 4 } else { 0 }
+}
+
+fn zipped(high: bool, width: Width, nth: u32) -> Option<Taken>
+    requires { nth < 8 }
+    ensures { IfSome result (TakenBy (zip high) width nth) }
+{
+    let size = narrow_bytes(width)?;
+    let lane = nth / size;
+    let from = half_way(high) + lane / 2 * size + nth % size;
+    if lane % 2 == 0 {
+        return Some(first(from));
+    }
+    Some(second(from))
+}
+
+fn first(nth: u32) -> Taken
+    ensures { (result.second ≡ false) × (result.nth ≡ nth) }
+{
+    Taken { second: false, nth }
+}
+
+fn second(nth: u32) -> Taken
+    ensures { (result.second ≡ true) × (result.nth ≡ nth) }
+{
+    Taken { second: true, nth }
+}
+
+fn half_at(low: u8, high: u8, nth: u32) -> u32
+    ensures { result ≡ cond (ltb nth 4) low high }
+{
+    if nth < 4 { low as u32 } else { high as u32 }
+}
+
+fn picked(low: u8, high: u8, width: Width, nth: u32) -> Option<Taken>
+    requires { nth < 8 }
+    ensures { IfSome result (TakenBy (LaneOp.Pick low high) width nth) }
+{
+    let half = half_at(low, high, nth);
+    if half < 2 {
+        return Some(first(half * 4 + nth % 4));
+    }
+    if half >= 4 {
+        return None;
+    }
+    Some(second((half - 2) * 4 + nth % 4))
+}
+
+fn slid(skip: u8, width: Width, nth: u32) -> Option<Taken>
+    requires { nth < 8 }
+    ensures { IfSome result (TakenBy (LaneOp.Slide skip) width nth) }
+{
+    let at = skip as u32 + nth;
+    if at < 8 {
+        return Some(first(at));
+    }
+    if skip >= 8 {
+        return None;
+    }
+    Some(second(at - 8))
+}
+
+fn by_vector(op: VectorOp, width: Width, nth: u32) -> Option<Taken>
+    requires { nth < 8 }
+    ensures { IfSome result (TakenBy (LaneOp.Vector op) width nth) }
+{
+    if let VectorOp::ZipLow = op {
+        return zipped(false, width, nth);
+    }
+    if let VectorOp::ZipHigh = op {
+        return zipped(true, width, nth);
+    }
+    None
+}
+
+/// The byte that the operation leaves as byte `nth`, if it only moves bytes.
+pub fn taken(op: LaneOp, width: Width, nth: u32) -> Option<Taken>
+    requires { nth < 8 }
+    ensures { IfSome result (TakenBy op width nth) }
+{
+    if let LaneOp::Vector { op: by } = op {
+        return by_vector(by, width, nth);
+    }
+    if let LaneOp::Pick { low, high } = op {
+        return picked(low, high, width, nth);
+    }
+    if let LaneOp::Slide { skip } = op {
+        return slid(skip, width, nth);
+    }
+    None
+}
+
+/// The place in its table that a look-up names for byte `nth`.
+fn named(w: &Walk, at: Operand, nth: u32) -> Option<u64>
+    requires { WalkOk w.now × Live (out_of w.now) at × (nth < 8) }
+    ensures { IfSome result (Named w.now at nth) }
+{
+    let index = number(w, Byte { word: at, nth })?;
+    Some(place_for(index))
+}
+
+fn place_for(index: u64) -> u64
+    ensures { result ≡ place_of index }
+{
+    if index < 128 { index % 16 } else { index }
+}
+
+fn half_of(high: bool) -> u64
+    ensures { result ≡ cond high 1 0 }
+{
+    if high { 1 } else { 0 }
+}
+
+/// Whether the byte comes from a look-up that finds nothing for it.
+fn misses(w: &Walk, byte: Byte) -> bool
+    requires { WalkOk w.now × Standing (out_of w.now) byte }
+    ensures { T result → Blank w.now byte }
+{
+    let Inst::Lanes {
+        op: LaneOp::Lookup { high },
+        rhs,
+        ..
+    } = def(w.out, &w.t.values, byte.word)
+    else {
+        return false;
+    };
+    let Some(place) = named(w, rhs, byte.nth) else {
+        return false;
+    };
+    if place / 8 == half_of(high) {
+        return false;
+    }
+    true
+}
+
+/// The same of both sides of an or.
+fn both_miss(w: &Walk, byte: Byte) -> bool
+    requires { WalkOk w.now × Standing (out_of w.now) byte }
+    ensures { T result → Blank w.now byte }
+{
+    let Inst::Lanes {
+        op: LaneOp::Each { op: BinOp::Or },
+        w: Width::W64,
+        lhs,
+        rhs,
+        ..
+    } = def(w.out, &w.t.values, byte.word)
+    else {
+        return false;
+    };
+    let nth = byte.nth;
+    if !misses(w, Byte { word: lhs, nth }) {
+        return false;
+    }
+    misses(w, Byte { word: rhs, nth })
+}
+
+fn is_blank(w: &Walk, byte: Byte) -> bool
+    requires { WalkOk w.now × Standing (out_of w.now) byte }
+    ensures { T result → Blank w.now byte }
+{
+    if is_zero(&w.t.values, byte.word, byte.nth) {
+        return true;
+    }
+    if misses(w, byte) {
+        return true;
+    }
+    both_miss(w, byte)
+}
+
+fn through_move(w: &Walk, byte: Byte) -> Option<Byte>
+    requires { WalkOk w.now × Standing (out_of w.now) byte }
+    ensures { IfSome result (SameAs w.now byte) }
+{
+    let earlier = unmoved(w, byte, Class::Float);
+    if is_at(earlier, byte) {
+        return None;
+    }
+    Some(earlier)
+}
+
+fn through_table(w: &Walk, byte: Byte) -> Option<Byte>
+    requires { WalkOk w.now × Standing (out_of w.now) byte }
+    ensures { IfSome result (SameAs w.now byte) }
+{
+    let Inst::Lanes {
+        op: LaneOp::Lookup { high },
+        lhs,
+        rhs,
+        ..
+    } = def(w.out, &w.t.values, byte.word)
+    else {
+        return None;
+    };
+    let place = named(w, rhs, byte.nth)?;
+    if place / 8 != half_of(high) {
+        return None;
+    }
+    let nth = (place % 8) as u32;
+    Some(Byte { word: lhs, nth })
+}
+
+fn through_or(w: &Walk, byte: Byte) -> Option<Byte>
+    requires { WalkOk w.now × Standing (out_of w.now) byte }
+    ensures { IfSome result (SameAs w.now byte) }
+{
+    let Inst::Lanes {
+        op: LaneOp::Each { op: BinOp::Or },
+        w: Width::W64,
+        lhs,
+        rhs,
+        ..
+    } = def(w.out, &w.t.values, byte.word)
+    else {
+        return None;
+    };
+    let nth = byte.nth;
+    let left = Byte { word: lhs, nth };
+    let right = Byte { word: rhs, nth };
+    if is_blank(w, right) {
+        return Some(left);
+    }
+    if is_blank(w, left) {
+        return Some(right);
+    }
+    None
+}
+
+fn side(second: bool, lhs: Operand, rhs: Operand) -> Operand
+    ensures { SideIs second lhs rhs result }
+{
+    if second { rhs } else { lhs }
+}
+
+fn through_line(w: &Walk, byte: Byte) -> Option<Byte>
+    requires { WalkOk w.now × Standing (out_of w.now) byte }
+    ensures { IfSome result (SameAs w.now byte) }
+{
+    let Inst::Lanes {
+        op,
+        w: width,
+        lhs,
+        rhs,
+        ..
+    } = def(w.out, &w.t.values, byte.word)
+    else {
+        return None;
+    };
+    let it = taken(op, width, byte.nth)?;
+    let word = side(it.second, lhs, rhs);
+    Some(Byte { word, nth: it.nth })
+}
+
+fn through(w: &Walk, byte: Byte) -> Option<Byte>
+    requires { WalkOk w.now × Standing (out_of w.now) byte }
+    ensures { IfSome result (SameAs w.now byte) }
+{
+    if let Some(found) = through_move(w, byte) {
+        return Some(found);
+    }
+    if let Some(found) = through_table(w, byte) {
+        return Some(found);
+    }
+    if let Some(found) = through_or(w, byte) {
+        return Some(found);
+    }
+    through_line(w, byte)
+}
+
+/// The most lines between a word that is proposed and the words that it is made of.
+const MAX_LINES: u32 = 4;
+
+fn is_at(a: Byte, b: Byte) -> bool
+    ensures { T result → a ≡ b }
+{
+    same(a.word, b.word) && a.nth == b.nth
+}
+
+/// Whether the way back from `from` passes `to`.
+fn leads_to(w: &Walk, from: Byte, to: Byte) -> bool
+    requires { WalkOk w.now × Standing (out_of w.now) from × Standing (out_of w.now) to }
+    ensures { T result → Meets w.now from to }
+{
+    let mut at = from;
+    for counter in 0..MAX_LINES {
+        if is_at(at, to) {
+            return true;
+        }
+        let Some(earlier) = through(w, at) else {
+            return false;
+        };
+        at = earlier;
+    }
+    is_at(at, to)
+}
+
+/// The byte of a vector register, or of a loaded word, from which the byte was cut.
+pub fn source(w: &Walk, word: Operand, nth: u32) -> Byte
+    requires { WalkOk w.now × Live (out_of w.now) word × (nth < 8) }
+    ensures { SameAs w.now (record { word = word; nth = nth }) result }
+{
+    let cut = origin(w.out, &w.t.values, Byte { word, nth });
+    unmoved(w, cut, Class::Int)
+}
+
+fn alike_at(w: &Walk, given: Operand, proposed: Operand, nth: u32) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) given × Live (out_of w.now) proposed × (nth < 8) }
+    ensures { T result → AlikeAt w.now given proposed nth }
+{
+    let made = Byte {
+        word: proposed,
+        nth,
+    };
+    if is_blank(w, Byte { word: given, nth }) {
+        return is_blank(w, made);
+    }
+    leads_to(w, made, source(w, given, nth))
+}
+
+fn is_word(w: &Walk, a: Operand) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) a }
+    ensures { T result → IsWhole w.now a }
+{
+    w.t.values.known_of(a).fits(Width::W64)
+}
+
+pub fn agree(w: &Walk, given: Operand, proposed: Operand) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) given × Live (out_of w.now) proposed }
+    ensures { T result → Alike w.now given proposed }
+{
+    if !is_word(w, given) {
+        return false;
+    }
+    if !is_word(w, proposed) {
+        return false;
+    }
+    for nth in 0..8 {
+        if !alike_at(w, given, proposed, nth) {
+            return false;
+        }
+    }
+    true
+}

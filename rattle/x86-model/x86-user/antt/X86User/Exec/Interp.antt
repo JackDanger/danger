@@ -1,0 +1,401 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- An executable form of the steps of a process. A `UserMachineAction` resolves all the
+-- nondeterminism of one step, and `next` checks it and computes the step.
+use X86.Base.Address.{
+  Bytes, Bytes-loc, Contents-read, Contents-write, Loc, Loc-change, Loc-place, PAddr,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Profile
+use X86.Config.Profile.{Policy-admits}
+use X86.Exec.Interp
+use X86.Exec.Interp.{Interp-propagate, Interp-repeatStore}
+use X86.Exec.Paging.{guardThen}
+use X86.Init.{
+  Bool, Fin, List, Nat, Option, [], eqBits, eqNat, false, mulNat, none, some, suc, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌&&◌, ◌*◌, ◌++◌, ◌==◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌,
+}
+use X86.Machine.Memory
+use X86.Machine.Memory.{BufferEntry, BufferEntry-bytes, MemEvent, Memory, RmwKind}
+use X86.Machine.Memory.MemEvent.{fence, load, rmw, store}
+use X86.Machine.Memory.StoreKind.{plain}
+use X86.Machine.Processor.{EntryPoint, Isa}
+use X86.Machine.Prog.{Exit, Prog}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{PlatformReq, PlatformReq-Ans, Req, Req-Ans}
+use X86.Machine.Request.PlatformReq.{clock, random, readMsr}
+use X86.Machine.Request.Req.{
+  any, changeTlb, choice, fence, fetch, load, persist, platform, readApic, rmw, store, translate,
+  translatePhysical, virt, writeApic,
+}
+use X86.State.Mode.{Regs-inUserMode}
+use X86.State.Regs.{HiddenRegs, Regs, SystemRegs, UserRegs}
+use X86.State.Translation.{Access, AccessKind, PageFaultCause, Translation}
+use X86.Std.List
+use X86.Std.Option
+use X86.Std.Option.{pure, ◌>>=◌}
+use X86User.Machine.AddressSpace
+use X86User.Machine.AddressSpace.{Buffer-forStore, Buffer-word32}
+use X86User.Machine.Entry.{NothingPending, syscallContext}
+use X86User.Machine.Interface.{Event, Interface, SampleSource, U64}
+use X86User.Machine.Interface.Event.{reply, request}
+use X86User.Machine.Kernel
+use X86User.Machine.Kernel.{Kernel, KernelEntry, NewImage}
+use X86User.Machine.KernelProg.{
+  ForkChild, ForkChild-join, KernelExit, KernelProg, KernelReq, KernelReq-Ans,
+}
+use X86User.Machine.KernelProg.KernelProg.{ask, exit, ret}
+use X86User.Machine.KernelProg.KernelReq.{
+  block, choose, drain, drainOther, flushCode, getModify, load, notify, peek, pin, pinLoose,
+  pinRead, receive, rmw, scanNonzero, send, store, unpin,
+}
+use X86User.Machine.Pins.{
+  KernelReq-pinsAfter, Thread-contest, Thread-pinned, UserMachine-Unknown, UserMachine-accepts,
+  UserMachine-contests, UserMachine-disturbed, UserMachine-holdsUnpinned, UserMachine-input,
+  UserMachine-nonzero, UserMachine-peek, UserMachine-pinnedForWrite, dropLoc,
+}
+use X86User.Machine.Step.{
+  Activity, SampleSource-req, SampleSource-value, StepLabel, UserMachine-afterExec,
+  UserMachine-afterFork, UserMachine-copyingTo, dropPrefetched, enqueueAll, isCopy,
+}
+use X86User.Machine.Step.Activity.{background, commit, delay, progress}
+use X86User.Machine.UserConfig
+use X86User.Machine.UserConfig.{ThreadMode, UserConfig}
+use X86User.Machine.UserMachine
+use X86User.Machine.UserMachine.{
+  Agent-thread, Pins, Thread, Thread-born, Thread-entering, Threads-get, UserMachine,
+}
+use X86User.Machine.UserMachine.Thread.{absent, inKernel, running}
+
+-- An answer for each kind of request of an instruction.
+pub record UserOracle : Type 0 where
+  pub number : Nat
+  pub flag : Bool
+  pub code : Option (List Byte)
+  pub register : Option U64
+
+-- An answer for each kind of step in the kernel.
+pub record KernelOracle (I : Interface) : Type 0 where
+  pub choice : (c : I.Choice) → Option (I.Answer c)
+  pub number : Nat
+  pub reply : (q : I.Request) → Option (I.Reply q)
+  pub pieces : Option (List BufferEntry)
+  pub junk : Bytes
+
+pub data UserMachineAction (lastCore : Nat) (I : Interface) (κ : Type 0) : Type 0 where
+  start : (i : Nat) (j : Fin (suc lastCore)) (system : SystemRegs) (hidden : HiddenRegs)
+      → UserMachineAction lastCore I κ
+  execute : (i : Nat) (x : UserOracle) → UserMachineAction lastCore I κ
+  pageFault : (i : Nat) (cause : PageFaultCause) → UserMachineAction lastCore I κ
+  unpromised : (i : Nat) (a : PAddr) → UserMachineAction lastCore I κ
+  loadUnknown : (i : Nat) (free : Loc) (v : Nat) → UserMachineAction lastCore I κ
+  interrupt : (i : Nat) → UserMachineAction lastCore I κ
+  signal : (i : Nat) → UserMachineAction lastCore I κ
+  act : (a : I.Act) (k : Nat) (hit : Loc) → UserMachineAction lastCore I κ
+  contest : (i j : Nat) (a : PAddr) → UserMachineAction lastCore I κ
+  reread : (i : Nat) (junk : Bytes) → UserMachineAction lastCore I κ
+  kernel : (i : Nat) (x : KernelOracle I) → UserMachineAction lastCore I κ
+  exec : (i : Nat) (y : NewImage κ) → UserMachineAction lastCore I κ
+  propagate : (i k : Nat) → UserMachineAction lastCore I κ
+  repeatStore : (i k : Nat) → UserMachineAction lastCore I κ
+  prefetch : (i la : Nat) → UserMachineAction lastCore I κ
+  forget : (i : Nat) → UserMachineAction lastCore I κ
+  stutter : UserMachineAction lastCore I κ
+
+module _ {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ) where
+  -- What `next` does not check: the registers the kernel supplies, what lies outside the space,
+  -- and new programs.
+  abbrev pub UserMachineAction-Valid : UserMachineAction h.lastCore I κ → Type 0
+  UserMachineAction-Valid (start i _ system hidden) =
+      ThreadMode h (K.hasTiles (UserMachine.seenBy K s i).kernel i) system × NothingPending hidden
+  UserMachineAction-Valid (unpromised i a) =
+      (r : Regs) (d : Bool) (la : U64) (acc : Access) (k : Translation → Prog Regs)
+      → Threads-get s.threads i ≡ running r d (ask (translate la acc) k)
+      → Kernel.MayReach K (UserMachine.seenBy K s i).kernel acc.kind la a
+  UserMachineAction-Valid (loadUnknown i free _) =
+      (a : PAddr) → a ∈ free → UserMachine-Unknown K (UserMachine.seenBy K s i) a
+  UserMachineAction-Valid (exec i y) =
+      (pins : Pins) (g : I.Program) (x : I.Notice) (k : UserRegs → KernelProg I κ UserRegs)
+      → Threads-get s.threads i ≡ inKernel pins (ask (KernelReq.exec g x) k)
+      → K.Loads (UserMachine.seenBy K s i).kernel i g y
+  UserMachineAction-Valid _ = Unit
+
+unfoldable pub serve :
+    {I : Interface} {κ : Type 0} (h : UserConfig) (s : UserMachine I κ) (i : Nat) (e : MemEvent)
+    → Option (Memory Nat)
+serve h s i e = Interp.serveMemory h.cfg.profile s.mem (Agent-thread i) 0 e
+
+unfoldable pub answerPlatform :
+    (h : UserConfig) (x : UserOracle) (q : PlatformReq) → Option (PlatformReq-Ans q)
+answerPlatform h x (readMsr index) = guardThen (UserConfig.admitsMsr h index x.register) x.register
+answerPlatform h x _ = none
+
+module _ {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    (i : Nat) where
+  unfoldable pub answer :
+      (r : Regs) (x : UserOracle) (q : Req) → Option (Req-Ans q × Regs × Memory Nat)
+  answer r x (any bound) = guardThen (x.number ≤ᵇ bound) (x.number, r, s.mem)
+  answer r x (choice d) = guardThen (Policy-admits (h.cfg.profile d) x.flag) (x.flag, r, s.mem)
+  answer r x (translate la acc) =
+      some (AddressSpace.translate (UserMachine.space K s) la acc, r, s.mem)
+  answer r x (fetch loc) = do
+    pure (x.code, r, (← Interp.serveFetch h.cfg.profile s.mem (Agent-thread i) loc x.code x.number))
+  answer r x (load loc) = do
+    let v = Bits.ofNat (8 * List.length loc) x.number
+    pure (v, r, (← serve h s i (load (Loc-place loc v))))
+  answer r x (store kind bytes) = do pure (tt, r, (← serve h s i (store kind bytes)))
+  answer r x (rmw who loc f) = do
+    let old = Contents-read s.mem.contents (8 * List.length loc) loc
+    let v = Bits.ofNat (8 * List.length loc) x.number
+    m ← serve h s i (rmw who (Loc-change loc old (f old)))
+    guardThen (v == old || UserMachine-holdsUnpinned s (Loc-place loc v)) (v, r, m)
+  answer r x (fence f) = do pure (tt, r, (← serve h s i (fence f)))
+  answer r x (persist f) = some (tt, f r, s.mem)
+  answer r x (changeTlb _) = some (tt, r, s.mem)
+  answer r x (platform q) = do pure ((← answerPlatform h x q), r, s.mem)
+  answer r x readApic = none
+  answer r x (writeApic _) = none
+  answer r x (translatePhysical _ _) = none
+  answer r x (virt _) = none
+
+unfoldable pub sample :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : Nat) (r : Regs) (d : Bool)
+    (x : SampleSource) (k : PlatformReq-Ans (SampleSource-req x) → Prog Regs)
+    (a : PlatformReq-Ans (SampleSource-req x))
+    → StepLabel I × UserMachine I κ
+sample s i r d x k a = ((progress i, some (Event.sample i x (SampleSource-value r x a))),
+    UserMachine.setThread s i (running r d (k a)))
+
+module _ {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    (i : Nat) where
+  unfoldable pub Interp-execute : (saved : Regs) (d : Bool) (x : UserOracle)
+      → Prog Regs
+      → Option (StepLabel I × UserMachine I κ)
+  Interp-execute saved d x (ret r) =
+      let call = Thread-entering K i (syscallContext saved r) KernelEntry.syscall in
+      some ((commit i, none),
+        UserMachine.setThread s i (if Regs-inUserMode r then Thread.ready r.user else call))
+  Interp-execute saved d x (exit (Exit.raise e)) = some ((if d then delay i else commit i, none),
+      UserMachine.setThread s i (Thread-entering K i saved.user (KernelEntry.fault e)))
+  Interp-execute saved d x (exit _) = none
+  Interp-execute saved d x (ask (platform clock) k) =
+      some (sample s i saved d SampleSource.tsc k x.number)
+  Interp-execute saved d x (ask (platform random) k) =
+      some (sample s i saved d SampleSource.random k x.register)
+  Interp-execute saved d x (ask q k) = do
+    y ← answer h K (UserMachine.seenBy K s i) i saved x q
+    pure ((progress i, none),
+        record (UserMachine.setThread s i (running y.1 d (k y.0))) { mem = y.2 })
+
+unfoldable pub spawn :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : Nat) (notice : Nat → I.Notice)
+    (child : Thread I κ) (admitted : Option κ)
+    → Bool × Option (Event I) × UserMachine I κ
+spawn s i notice child none = (false, none, s)
+spawn s i notice child (some x) =
+    let j = List.length s.threads in
+    (true, some (Event.notice i (notice j)),
+      record (UserMachine.setThread s j child) {
+        kernel = x;
+        mem = Memory.setPrefetched s.mem (Agent-thread j) [];
+      })
+
+unfoldable pub fork :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (i : Nat)
+    (child : ForkChild I κ) (junk : Bytes) (admitted : Option κ)
+    → Option (Bool × Option (Event I) × UserMachine I κ)
+fork K s i child junk none = some (false, none, s)
+fork K s i child junk (some x) =
+    let j = List.length s.threads in
+    guardThen (List.all (Bytes-loc junk) (List.contains (UserMachine-pinnedForWrite s))) (true,
+      some (Event.notice i (child.notice (some j) s.kernel)),
+      UserMachine-afterFork K s child j x (Contents-write s.mem.contents junk))
+
+module _ {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    (i : Nat) where
+  unfoldable pub answerKernel : (x : KernelOracle I) (q : KernelReq I κ)
+      → Option (KernelReq-Ans q × Option (Event I) × UserMachine I κ)
+  answerKernel x (choose y) = do a ← x.choice y; guardThen (I.allows y a) (a, none, s)
+  answerKernel x (getModify f) = some (s.kernel, none, record s { kernel = f s.kernel })
+  answerKernel x (scanNonzero f) =
+      some (tt, none, record s { kernel = f (UserMachine-nonzero s i) s.kernel })
+  answerKernel x (pinRead buffer) =
+      some (List.map (Table.get (UserMachine.memView s i)) (UserMachine.loc K s buffer), none, s)
+  answerKernel x (pinLoose buffer) =
+      some
+        (UserMachine-input s i x.junk
+            [ record { buffer = buffer; loc = UserMachine.loc K s buffer; loose = true } ],
+          none, s)
+  answerKernel x (pin _) = some (tt, none, s)
+  answerKernel x (unpin _) = some (tt, none, s)
+  answerKernel x (peek buffer) = some ((UserMachine-peek K s i buffer, s.kernel), none, s)
+  answerKernel x (load a f) = do
+    let v = Bits.ofNat 32 x.number
+    _ ← serve h s i (load (Loc-place (UserMachine.loc K s (Buffer-word32 a AccessKind.read)) v))
+    pure (v, none, record s { kernel = f v s.kernel })
+  answerKernel x (store a bytes) = do
+    let loc = UserMachine.loc K s (Buffer-forStore a bytes)
+    pure (tt, none, record s { mem = (← serve h s i (store plain (List.zip loc bytes))) })
+  answerKernel x (rmw a f) = do
+    let old = Bits.ofNat 32 x.number
+    let new = f (old, s.kernel)
+    m ← serve h s i (
+        rmw RmwKind.lock
+          (Loc-change (UserMachine.loc K s (Buffer-word32 a AccessKind.write)) old new.0))
+    pure ((old, s.kernel), none, record s { kernel = new.1; mem = m })
+  answerKernel x drain = guardThen (Memory.drained s.mem (Agent-thread i)) (tt, none, s)
+  answerKernel x (drainOther thread) = guardThen (UserMachine.drained s thread) (tt, none, s)
+  answerKernel x (flushCode drops) =
+      guardThen (Memory.drained s.mem (Agent-thread i))
+        (tt, none, record s { mem = dropPrefetched s.mem (drops s.kernel) })
+  answerKernel x (block ready) = guardThen (ready s.kernel) (tt, none, s)
+  answerKernel x (KernelReq.spawn notice admit child hold) =
+      some (spawn s i notice (Thread-born child hold) (admit (List.length s.threads) s.kernel))
+  answerKernel x (KernelReq.fork child) =
+      if child.inModel
+      then fork K s i child x.junk (ForkChild-join child (List.length s.threads) s.kernel)
+      else some (true, some (Event.notice i (child.notice none s.kernel)), s)
+  answerKernel x (KernelReq.exec _ _) = none
+  answerKernel x (notify what) = some (tt, some (Event.notice i what), s)
+  answerKernel x (send q f) = some (tt, some (request i q), record s { kernel = f s.kernel })
+  answerKernel x (receive q admit ready) = elim (x.reply q) [
+    | none ↦ guardThen (ready s.kernel) (none, none, s)
+    | some a ↦
+        Option.map (λ y. (some a, some (reply i q a), record s { kernel = y })) (admit a s.kernel)
+  ]
+
+unfoldable pub copyOut :
+    {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) (i : Nat) (pins : Pins)
+    (pieces : List BufferEntry) (q : KernelReq I κ)
+    → (KernelReq-Ans q → KernelProg I κ UserRegs)
+    → Option (UserMachine I κ)
+copyOut K s i pins pieces (store a bytes) k =
+    let loc = UserMachine.loc K s (Buffer-forStore a bytes) in
+    let filled = loc ++ pins.written in
+    guardThen
+      (isCopy pieces
+        && UserMachine-copyingTo s i filled (List.zip loc bytes)
+            (List.flatMap BufferEntry-bytes pieces))
+      (record (UserMachine.setThread s i (inKernel (record pins { written = filled }) (k tt))) {
+        mem = enqueueAll s.mem (Agent-thread i) pieces;
+      })
+copyOut K s i pins pieces _ _ = none
+
+module _ {I : Interface} {κ : Type 0} (h : UserConfig) (K : Kernel I κ) (s : UserMachine I κ)
+    (i : Nat) where
+  unfoldable pub kernelStep : (pins : Pins) (x : KernelOracle I)
+      → KernelProg I κ UserRegs
+      → Option (Option (Event I) × UserMachine I κ)
+  kernelStep pins x (ret u) = some (none, UserMachine.setThread s i (Thread.ready u))
+  kernelStep pins x (exit (KernelExit.thread last)) =
+      let y = last s.kernel in
+      guardThen (Option.isSome y.status || Memory.drained s.mem (Agent-thread i))
+        (Option.map (Event.notice i) y.notice,
+          if Option.isSome y.status
+            then record s { threads = []; status = y.status }
+            else record (UserMachine.setThread s i absent) { kernel = y.state })
+  kernelStep pins x (exit (KernelExit.fail _)) = none
+  kernelStep pins x (exit KernelExit.unmodelled) = none
+  kernelStep pins x (ask q k) = elim x.pieces [
+    | some pieces ↦ do pure (none, (← copyOut K s i pins pieces q k))
+    | none ↦ do
+      y ← answerKernel h K s i x q
+      pure (y.1,
+          UserMachine.setThread y.2 i
+            (inKernel (KernelReq-pinsAfter (UserMachine.reach K s) pins q) (k y.0)))
+  ]
+
+module _ {I : Interface} {κ : Type 0} (isa : Isa) (h : UserConfig) (K : Kernel I κ)
+    (s : UserMachine I κ) where
+  unfoldable pub next : UserMachineAction h.lastCore I κ → Option (StepLabel I × UserMachine I κ)
+  next (start i j system hidden) = elim (Threads-get s.threads i) [
+    | Thread.ready u ↦
+        let r : Regs = record { user = u; system = system; hidden = hidden } in
+        some ((progress i, none),
+          UserMachine.setThread s i (running r false (isa (h.cfg.cpu j) r EntryPoint.instruction)))
+    | _ ↦ none
+  ]
+  next (execute i x) = elim (Threads-get s.threads i) [
+    | running saved d rest ↦ Interp-execute h K s i saved d x rest
+    | _ ↦ none
+  ]
+  next (pageFault i cause) = elim (Threads-get s.threads i) [
+    | running r _ (ask (translate _ _) k) ↦ some ((delay i, none),
+        UserMachine.setThread s i (running r true (k (Translation.pageFault cause))))
+    | _ ↦ none
+  ]
+  next (unpromised i a) = elim (Threads-get s.threads i) [
+    | running r d (ask (translate _ _) k) ↦
+        some ((progress i, none), UserMachine.setThread s i (running r d (k (Translation.ok a))))
+    | _ ↦ none
+  ]
+  next (loadUnknown i free number) = elim (Threads-get s.threads i) [
+    | running r d (ask (load loc) k) ↦ do
+      let v = Bits.ofNat (8 * List.length loc) number
+      m ← serve h s i (load (dropLoc free (Loc-place loc v)))
+      pure ((progress i, none), record (UserMachine.setThread s i (running r d (k v))) { mem = m })
+    | _ ↦ none
+  ]
+  next (interrupt i) = elim (Threads-get s.threads i) [
+    | Thread.ready u ↦
+        some
+          ((delay i, none), UserMachine.setThread s i (Thread-entering K i u KernelEntry.interrupt))
+    | _ ↦ none
+  ]
+  next (signal i) = elim (Threads-get s.threads i) [
+    | Thread.ready u ↦
+        guardThen (K.signalPending (UserMachine.seenBy K s i).kernel i) ((Activity.signal i, none),
+          UserMachine.setThread s i (Thread-entering K i u KernelEntry.signal))
+    | _ ↦ none
+  ]
+  next (act a k hit) = do
+    let y = K.effectOf s.kernel a
+    x ← List.get? y.next k
+    guardThen (Option.isNone s.status && UserMachine-accepts K s a) ((background,
+          some (Event.act a)),
+        record s {
+          threads =
+              List.map (Thread-contest (List.filter (List.contains (Bytes-loc y.writes)) hit))
+                s.threads;
+          kernel = x;
+          mem = Memory.land s.mem false y.writes;
+        })
+  next (contest i j a) =
+      guardThen
+        (i != j
+          && List.any (Thread-pinned (Threads-get s.threads i)) (UserMachine-contests K s j a))
+        ((background, none),
+          UserMachine.setThread s i (Thread-contest [ a ] (Threads-get s.threads i)))
+  next (reread i junk) = do
+    let input = UserMachine-input s i junk (List.reverse (Thread-pinned (Threads-get s.threads i)))
+    pure ((background, some (request i (I.changed (← UserMachine-disturbed s i) input))), s)
+  next (kernel i x) = elim (Threads-get s.threads i) [
+    | inKernel pins rest ↦ do
+      y ← kernelStep h K (UserMachine.seenBy K s i) i pins x rest
+      guardThen (! Memory.fenced s.mem (Agent-thread i)) ((progress i, y.0), y.1)
+    | _ ↦ none
+  ]
+  next (exec i y) = elim (Threads-get s.threads i) [
+    | inKernel pins (ask (KernelReq.exec _ notice) k) ↦
+        guardThen (Memory.drained s.mem (Agent-thread i)) ((progress i,
+            some (Event.notice i notice)),
+          UserMachine.setThread (UserMachine-afterExec s i y) i (inKernel pins (k y.regs)))
+    | _ ↦ none
+  ]
+  next (propagate i k) = do
+    m ← Interp-propagate h.cfg.profile s.mem (Agent-thread i) k
+    pure ((background, none), record s { mem = m })
+  next (repeatStore i k) = do
+    m ← Interp-repeatStore h.cfg.profile s.mem (Agent-thread i) k
+    pure ((background, none), record s { mem = m })
+  next (prefetch i la) = do
+    a ← AddressSpace.lookup (UserMachine.space K (UserMachine.seenBy K s i)) AccessKind.execute la
+    guardThen (Profile.allows h.cfg.profile Choice.staleCode)
+        ((background, none), record s { mem = Memory.addPrefetched s.mem (Agent-thread i) a })
+  next (forget i) =
+      some ((background, none), record s { mem = Memory.setPrefetched s.mem (Agent-thread i) [] })
+  next stutter = some ((background, none), s)

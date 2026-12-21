@@ -1,0 +1,366 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words that the float instructions leave in `rax`.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Running use set_register-own
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, HasFloat, bit, compared_floats, execute, float_in, float_operation,
+    is_known, set_flags, set_register, set_xmm, source_word, test, test_floats, unknown_flags, wrap
+from Rattle.x64_refinement.specs.Instructions use
+    Add, Alu, AluOp, And, Condition, Equal, FloatOp, FromXmm, NoParity, NotEqual, Or, Parity, Rax,
+    Rcx, Rdx, Register, Source, Xmm, Xmm0, Xmm1, Xor
+from Rattle.x64_refinement.specs.Internal.Codegen use small, word_source
+from Rattle.x64_refinement.specs.Internal.Frame use a_float
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    AlignSign, CompareFloats, CopySign, FloatArithmetic, Mask, TestFloats, TestTwice, precision_of,
+    sign_pattern
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayAccess, assuming, at_address, at_core, go, go_any
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_prepare_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use
+    FitsFormat, IsPattern, operation_fits, signed_pattern
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use
+    IsResult, float_in-pattern, format_of-precision_of, result_in_xmm
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithWord, low_byte-bit, run_set_bit
+from RattleIeee.Bits use of_bits
+use RattleIeee.Compare
+from RattleIeee.Float use Float, Format, binary32, binary64, low, nan
+from RattleMachine.Thread use Computation
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero,
+    bit_or-mod-two-pow, bit_or_comm, bit_xor-div-two-pow, bit_xor-mod-two-pow, bit_xor-zero,
+    mul-two-pow-bit_or
+from native.Bool use leb
+from std.Bool use Bool, false, not, true
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Signs
+
+abbrev sign_index : Format → ℕ
+sign_index binary32 = 31
+sign_index binary64 = 63
+
+by_sign_index :
+    (P : ℕ → Type 0) (format : Format) → P (2 ^ sign_index format) → P (sign_pattern format)
+by_sign_index P binary32 holds = holds
+by_sign_index P binary64 holds = holds
+
+pub sign_of_pattern : (format : Format) (word : ℕ)
+    → IsPattern format word
+    → word / sign_pattern format ≡ bit (leb (sign_pattern format) word)
+sign_of_pattern binary32 word is_small = grind_qf
+sign_of_pattern binary64 word is_small = grind_qf
+
+from_parts : (format : Format) (word high low : ℕ)
+    → word / sign_pattern format ≡ high
+    → word % sign_pattern format ≡ low
+    → word ≡ high * sign_pattern format + low
+from_parts binary32 word high low has_high has_low = omega
+from_parts binary64 word high low has_high has_low = omega
+
+pub without_sign : (format : Format) (word : ℕ)
+    → bit_and word (sign_pattern format - 1) ≡ word % sign_pattern format
+without_sign format word =
+    by_sign_index (λ n. bit_and word (n - 1) ≡ word % n) format
+      (bit_and-two-pow-sub-one (sign_index format) word)
+
+sign_by_itself : (format : Format)
+    → (sign_pattern format / sign_pattern format ≡ 1)
+      × (sign_pattern format % sign_pattern format ≡ 0)
+      × (sign_pattern format < 2 ^ 64)
+sign_by_itself binary32 = omega
+sign_by_itself binary64 = omega
+
+pub only_sign : (format : Format) (word : ℕ)
+    → IsPattern format word
+    → bit_and word (sign_pattern format)
+      ≡ bit (leb (sign_pattern format) word) * sign_pattern format
+only_sign format word is_small =
+    let n = sign_pattern format in
+    let high =
+      by_sign_index (λ k. bit_and word n / k ≡ bit_and (word / k) (n / k)) format
+        (bit_and-div-two-pow (sign_index format) word n) in
+    let rest =
+      by_sign_index (λ k. bit_and word n % k ≡ bit_and (word % k) (n % k)) format
+        (bit_and-mod-two-pow (sign_index format) word n) in
+    let keeps = elim (leb n word) as (λ b. bit_and (bit b) 1 ≡ bit b) [
+      | true ↦ refl
+      | false ↦ refl
+    ] in
+    omega only (
+      from_parts format (bit_and word n) (bit (leb n word)) 0
+        (cc only (high, keeps, sign_of_pattern format word is_small, (sign_by_itself format).0))
+        (cc only (rest, (sign_by_itself format).1, bit_and-zero (word % n))))
+
+pub flipped_sign : (format : Format) (word : ℕ)
+    → IsPattern format word
+    → bit_xor word (sign_pattern format)
+      ≡ signed_pattern format (not (leb (sign_pattern format) word)) word
+flipped_sign format word is_small =
+    let n = sign_pattern format in
+    let high =
+      by_sign_index (λ k. bit_xor word n / k ≡ bit_xor (word / k) (n / k)) format
+        (bit_xor-div-two-pow (sign_index format) word n) in
+    let rest =
+      by_sign_index (λ k. bit_xor word n % k ≡ bit_xor (word % k) (n % k)) format
+        (bit_xor-mod-two-pow (sign_index format) word n) in
+    let flips = elim (leb n word) as (λ b. bit_xor (bit b) 1 ≡ bit (not b)) [
+      | true ↦ refl
+      | false ↦ refl
+    ] in
+    from_parts format (bit_xor word n) (bit (not (leb n word))) (word % n)
+      (cc only (high, flips, sign_of_pattern format word is_small, (sign_by_itself format).0))
+      (cc only (rest, (sign_by_itself format).1, bit_xor-zero (word % n)))
+
+pub joined_sign : (format : Format) (sign rest : ℕ)
+    → rest < sign_pattern format
+    → bit_or (sign * sign_pattern format) rest ≡ sign * sign_pattern format + rest
+joined_sign format sign rest =
+    by_sign_index (λ n. rest < n → bit_or (sign * n) rest ≡ sign * n + rest) format
+      (mul-two-pow-bit_or (sign_index format) sign rest)
+
+below_sign : (format : Format) (word : ℕ) → word % sign_pattern format < sign_pattern format
+below_sign binary32 word = omega
+below_sign binary64 word = omega
+
+-- ## Instructions
+
+both_bits : (f : ℕ → ℕ → ℕ)
+    → ((a b : ℕ) → f a b % 256 ≡ f (a % 256) (b % 256))
+    → (x y : ℕ) (a b : Bool)
+    → f (x / 256 * 256 + bit a) (y / 256 * 256 + bit b) % 256 ≡ f (bit a) (bit b)
+both_bits f on_low x y a b =
+    on_low _ _
+    ∙ ap (f ((x / 256 * 256 + bit a) % 256)) (low_byte-bit y b)
+    ∙ ap (λ n. f n (bit b)) (low_byte-bit x a)
+
+equality_tests : (x y : Float)
+    → (bit_and (bit (test_floats Equal x y)) (bit (test_floats NoParity x y))
+        ≡ bit (Compare.eq x y))
+      × (bit_or (bit (test_floats NotEqual x y)) (bit (test_floats Parity x y))
+          ≡ bit (Compare.ne x y))
+equality_tests (nan _ _ _) _ = (refl, refl)
+equality_tests _ (nan _ _ _) = (refl, refl)
+equality_tests x y =
+    elim (Compare.eq x y)
+      as (λ b. (bit_and (bit b) 1 ≡ bit b) × (bit_or (bit (not b)) 0 ≡ bit (not b))) [
+        | true ↦ (refl, refl)
+        | false ↦ (refl, refl)
+      ]
+
+pub same_source : (o : AluOp) (r : Register) (source : Source) (next result : ℕ) (s : Core)
+    → execute (Alu o r (small (source_word source s))) 0 0 s
+      ≡ execute (Alu o r source) next result s
+same_source Add _ _ _ _ _ = refl
+same_source _ _ _ _ _ _ = refl
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  pub run_mask : (o : AluOp) (r : Register) (bits : ℕ)
+      → Mask o r bits at from to
+      → bits < 2 ^ 64
+      → ((source : Source) (t : Core) → CanExecute (Alu o r source) to t)
+      → ((junk : ℕ)
+          → At aim tree h to (execute (Alu o r (small bits)) 0 0 (set_register Rdx junk s)))
+      → At aim tree h from s
+  run_mask o r bits code is_word can_execute rest =
+      run_prepare_word at code.middle bits Rdx code.first is_word λ junk has.
+        let t = set_register Rdx junk s in
+        go_any code.rest (can_execute _ t) (subst⁻¹ (MayAccess this h) has.1 tt) λ result _.
+          at_core
+            (ap (λ n. execute (Alu o r (small n)) 0 0 t) (sym has.0)
+              ∙ same_source o r (word_source bits Rdx) to result t)
+            (rest junk)
+
+  pub run_from_xmm : (format : Format) (x : Float)
+      → Is (FromXmm (precision_of format) Rax Xmm0) at from to
+      → FitsFormat format x
+      → HasFloat (precision_of format) (s.xmm Xmm0) x
+      → ((word : ℕ) → IsResult format word x → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_from_xmm format x code is_held has rest = assuming λ _ words.
+      go code tt tt refl
+        (rest _ (result_in_xmm format (s.xmm Xmm0) x (words.xmm Xmm0) is_held has) _ refl refl)
+
+  pub run_compare_floats : (format : Format) (left right : Register)
+      → CompareFloats format left right at from to
+      → IsPattern format (s.register left)
+      → IsPattern format (s.register right)
+      → ((xmm : Xmm → ℕ)
+          → At aim tree h to (record s {
+            xmm = xmm;
+            flags =
+                compared_floats
+                  (of_bits format (s.register left))
+                  (of_bits format (s.register right));
+          }))
+      → At aim tree h from s
+  run_compare_floats format left right code has_left has_right rest =
+      let t = set_xmm Xmm1 (s.register right) (set_xmm Xmm0 (s.register left) s) in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go code.rest.rest tt tt refl (
+            at_core
+              (sym (
+                ap
+                  (λ x.
+                    set_flags
+                      (compared_floats x (float_in (precision_of format) (s.register right))) t)
+                  (float_in-pattern format _ has_left)
+                ∙ ap (λ y. set_flags (compared_floats (of_bits format (s.register left)) y) t)
+                    (float_in-pattern format _ has_right)))
+              (rest t.xmm))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (format : Format) where
+  pub run_arithmetic : (o : FloatOp) (right : Register)
+      → FloatArithmetic format o right at from to
+      → IsPattern format (s.register Rax)
+      → IsPattern format (s.register right)
+      → ((word : ℕ)
+          → IsResult format word (
+              float_operation o format
+                (of_bits format (s.register Rax))
+                (of_bits format (s.register right)))
+          → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_arithmetic o right code has_left has_right rest =
+      let p = precision_of format in
+      let x = of_bits format (s.register Rax) in
+      let y = of_bits format (s.register right) in
+      let same =
+        ap (λ f. float_operation o f (float_in p (s.register Rax)) (float_in p (s.register right)))
+          (format_of-precision_of format)
+        ∙ ap (λ it. float_operation o format it (float_in p (s.register right)))
+            (float_in-pattern format _ has_left)
+        ∙ ap (float_operation o format x) (float_in-pattern format _ has_right) in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go_any code.rest.rest.first tt tt λ result has.
+            run_from_xmm at to format (float_operation o format x y) code.rest.rest.rest
+              (operation_fits o format x y) (subst (HasFloat p result) same has) rest))
+
+  pub run_test_floats : (left : Register) (c : Condition) (right : Register)
+      → TestFloats format left c right at from to
+      → IsPattern format (s.register left)
+      → IsPattern format (s.register right)
+      → WithWord aim tree h to s (
+          bit
+            (test_floats c (of_bits format (s.register left)) (of_bits format (s.register right))))
+      → At aim tree h from s
+  run_test_floats left c right code has_left has_right rest =
+      run_compare_floats at code.middle format left right code.first has_left has_right λ _.
+        let tests =
+          float_flags c (of_bits format (s.register left)) (of_bits format (s.register right)) in
+        run_set_bit code.rest tests.0 λ t keeps has_word. rest t keeps (has_word ∙ ap bit tests.1)
+    where
+      float_flags : (own : Condition) (x y : Float)
+          → (is_known own (compared_floats x y) ≡ true)
+            × (test own (compared_floats x y) ≡ test_floats own x y)
+      float_flags Equal _ _ = (refl, refl)
+      float_flags _ _ _ = (refl, refl)
+
+  mod _ (has_left : IsPattern format (s.register Rax))
+      (has_right : IsPattern format (s.register Rcx)) where
+    pub run_equal :
+        TestTwice format Equal And NoParity at from to
+        → WithWord aim tree h to s
+            (bit (Compare.eq (of_bits format (s.register Rax)) (of_bits format (s.register Rcx))))
+        → At aim tree h from s
+    run_equal code rest =
+        run_compare_floats at code.middle format Rax Rcx code.first has_left has_right λ _.
+          let tail = code.rest.rest.rest in
+          let x = of_bits format (s.register Rax) in
+          let y = of_bits format (s.register Rcx) in
+          go code.rest.first refl tt refl (
+            go code.rest.rest.first refl tt refl (
+              go tail.first tt tt refl (
+                go tail.rest tt tt refl (
+                  rest _ refl (
+                    both_bits bit_and (bit_and-mod-two-pow 8) (s.register Rax) (s.register Rcx)
+                      (test_floats Equal x y) (test_floats NoParity x y)
+                    ∙ (equality_tests x y).0)))))
+
+    pub run_unequal :
+        TestTwice format NotEqual Or Parity at from to
+        → WithWord aim tree h to s
+            (bit (Compare.ne (of_bits format (s.register Rax)) (of_bits format (s.register Rcx))))
+        → At aim tree h from s
+    run_unequal code rest =
+        run_compare_floats at code.middle format Rax Rcx code.first has_left has_right λ _.
+          let tail = code.rest.rest.rest in
+          let x = of_bits format (s.register Rax) in
+          let y = of_bits format (s.register Rcx) in
+          go code.rest.first refl tt refl (
+            go code.rest.rest.first refl tt refl (
+              go tail.first tt tt refl (
+                go tail.rest tt tt refl (
+                  rest _ refl (
+                    both_bits bit_or (bit_or-mod-two-pow 8) (s.register Rax) (s.register Rcx)
+                      (test_floats NotEqual x y) (test_floats Parity x y)
+                    ∙ (equality_tests x y).1)))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  run_align_sign : (format other : Format)
+      → AlignSign format (a_float other) at from to
+      → IsPattern other (s.register Rcx)
+      → ((word : ℕ) (flags : Flags)
+          → IsPattern format word
+          → leb (sign_pattern format) word ≡ leb (sign_pattern other) (s.register Rcx)
+          → At aim tree h to (set_flags flags (set_register Rcx word s)))
+      → At aim tree h from s
+  run_align_sign binary32 binary64 code is_small rest =
+      go code tt tt refl (
+        rest (s.register Rcx / 2 ^ 32) unknown_flags (omega only is_small) (grind_qf only is_small))
+  run_align_sign binary64 binary32 code is_small rest = go code tt tt refl (
+      rest (wrap (s.register Rcx * 2 ^ 32)) unknown_flags (omega only is_small)
+        (grind_qf only is_small))
+  run_align_sign _ _ code is_small rest =
+      at_address code
+        (at_core (set_register-own Rcx s) (rest (s.register Rcx) s.flags is_small refl))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (format : Format) where
+  pub run_copy_sign : (other : Format)
+      → CopySign format (a_float other) at from to
+      → IsPattern other (s.register Rcx)
+      → WithWord aim tree h to s
+          (signed_pattern format (leb (sign_pattern other) (s.register Rcx)) (s.register Rax))
+      → At aim tree h from s
+  run_copy_sign other code is_small rest =
+      let n = sign_pattern format in
+      let x = s.register Rax in
+      run_align_sign at code.middle format other code.first is_small λ word _ is_aligned same_sign.
+        run_mask at code.rest.middle And Rcx n code.rest.first (sign_by_itself format).2 (λ _ _. tt)
+          λ _.
+            run_mask at code.rest.rest.middle And Rax (n - 1) code.rest.rest.first
+              (omega only (sign_by_itself format).2) (λ _ _. tt)
+              λ _. go code.rest.rest.rest tt tt refl (
+                rest _ refl (
+                  bit_or_comm (bit_and x (n - 1)) (bit_and word n)
+                  ∙ ap (bit_or (bit_and word n)) (without_sign format x)
+                  ∙ ap (λ high. bit_or high (x % n)) (only_sign format word is_aligned)
+                  ∙ joined_sign format (bit (leb n word)) (x % n) (below_sign format x)
+                  ∙ ap (λ sign. signed_pattern format sign x) same_sign))
+
+  pub run_negate :
+      Mask Xor Rax (sign_pattern format) at from to
+      → IsPattern format (s.register Rax)
+      → WithWord aim tree h to s (
+          signed_pattern format (not (leb (sign_pattern format) (s.register Rax))) (s.register Rax))
+      → At aim tree h from s
+  run_negate code is_small rest =
+      run_mask at to Xor Rax (sign_pattern format) code (sign_by_itself format).2 (λ _ _. tt)
+        λ _. rest _ refl (flipped_sign format (s.register Rax) is_small)
+
+  pub run_absolute :
+      Mask And Rax (sign_pattern format - 1) at from to
+      → WithWord aim tree h to s (signed_pattern format false (s.register Rax))
+      → At aim tree h from s
+  run_absolute code rest =
+      run_mask at to And Rax (sign_pattern format - 1) code (omega only (sign_by_itself format).2)
+        (λ _ _. tt) λ _. rest _ refl (omega only (without_sign format (s.register Rax)))

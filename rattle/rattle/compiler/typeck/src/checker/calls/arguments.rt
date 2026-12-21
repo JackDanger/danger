@@ -1,0 +1,395 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checking a call's arguments in turn, and adding the call.
+
+ghost { from Rattle.typeck.specs.Forms use Continues, HasOpenCall, HasSite };
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Column, Grows, HasCallee, HasError, HasExpr, HasFilling, HasRun, HasTy, HasTys
+};
+ghost { from RattleLemmas.Options use IfSome };
+
+use super::{OpenCall, Site, is_unsafe};
+use crate::checker::Checker;
+use crate::checker::closures::is_checked_late;
+use crate::checker::steps::{Rest, Step, done};
+use crate::context::Context;
+use crate::tree::Filling;
+use crate::{Callee, Error, Expr, ExprKind, Run};
+use base::{SmallVec, Span};
+use types::{Access, Head, Implementation, IntTy, Scalar, Ty};
+
+impl<'src> Checker<'src> {
+    /// Like `apply`, given a function type.
+    pub(crate) fn apply_type(
+        &mut self,
+        site: Site<'src>,
+        callee: Callee,
+        ty: Ty,
+        receiver: Option<Expr>,
+    ) -> Step
+        requires {
+            HasSite self.old.cx site
+            × HasCallee self.old.cx callee
+            × HasTy self.old.cx ty
+            × IfSome receiver (HasExpr self.old.cx)
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let span = site.span;
+        if is_unsafe(self.cx.head(ty)) {
+            self.require_unsafe(span);
+        }
+        let signature = SmallVec::from_slice(self.cx.children(ty));
+        self.apply(site, callee, signature.as_slice(), receiver)
+    }
+
+    /// Checks the arguments of any call against a result and parameters.
+    #[inline]
+    pub(crate) fn apply(
+        &mut self,
+        site: Site<'src>,
+        callee: Callee,
+        signature: &[Ty],
+        receiver: Option<Expr>,
+    ) -> Step
+        requires {
+            HasSite self.old.cx site
+            × HasCallee self.old.cx callee
+            × HasTys self.old.cx signature.now
+            × IfSome receiver (HasExpr self.old.cx)
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        self.apply_from(site, callee, signature, receiver, None)
+    }
+
+    pub(super) fn apply_from(
+        &mut self,
+        site: Site<'src>,
+        callee: Callee,
+        signature: &[Ty],
+        receiver: Option<Expr>,
+        checked: Option<Expr>,
+    ) -> Step
+        requires {
+            HasSite self.old.cx site
+            × HasCallee self.old.cx callee
+            × HasTys self.old.cx signature.now
+            × IfSome receiver (HasExpr self.old.cx)
+            × IfSome checked (HasExpr self.old.cx)
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let first: usize = if receiver.is_some() { 2 } else { 1 };
+        if signature.len() < first {
+            return self.reject_call(site, Error::Internal);
+        }
+        let count = signature.len() - first;
+        if site.argument_count() != count {
+            return self.reject_call(
+                site,
+                Error::WrongArgumentCount {
+                    expected: count,
+                    found: site.argument_count(),
+                },
+            );
+        }
+
+        let result = signature[0];
+        self.anticipate(result, site.expected);
+        if let Some(wanted) = site.expected {
+            self.pass_to_parameters(signature, first, result, wanted);
+        }
+
+        let mut operands = Filling::new(signature.len());
+        if let Some(operand) = receiver {
+            operands = self.cx.fill_expr(operands, operand);
+        }
+        let begun = OpenCall {
+            callee,
+            result,
+            next: 0,
+            parameters: self.cx.add_types(&signature[first..]),
+            operands,
+        };
+        match checked {
+            Some(value) if count > 0 => {
+                let ty = self.cx.type_in(begun.parameters, 0);
+                self.after_argument(site, OpenCall { next: 1, ..begun }, ty, value)
+            }
+            _ => self.next_argument(site, begun),
+        }
+    }
+
+    /// A `pin` parameter takes its argument where it lies.
+    fn next_argument(&mut self, site: Site<'src>, begun: OpenCall) -> Step
+        requires { HasOpenCall self.old.cx site begun }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let (mut callee, mut operands) = (begun.callee, begun.operands);
+        for index in begun.next..site.argument_count() {
+            let (source, ty) = (
+                site.argument(index),
+                self.cx.type_in(begun.parameters, index),
+            );
+            let later = OpenCall {
+                callee,
+                next: index + 1,
+                operands,
+                ..begun
+            };
+            if let Some((access @ (Access::Owning | Access::OwningPinned), pointee)) = self
+                .cx
+                .as_reference(ty)
+            {
+                let rest = Rest::OwnedArgument(site, later, access);
+                return self.coerced(source, pointee, rest);
+            }
+            match self.leaf(source, Some(ty)) {
+                Some(value) => {
+                    let (target, wanted) = self.callee_for(site.span, callee, index, value, ty);
+                    callee = target;
+                    let passed = self.lend_comparand(callee, value, wanted);
+                    operands = self.add_argument(callee, operands, passed, wanted);
+                }
+                None if is_checked_late(site.arguments, index) => {
+                    operands = self.add_placeholder(operands, source, ty)
+                }
+                None => {
+                    self.foresee_query(callee, source, ty);
+                    return self.expr(source, Some(ty), Rest::Argument(site, later, ty));
+                }
+            }
+        }
+        self.next_late_argument(
+            site,
+            OpenCall {
+                callee,
+                next: 0,
+                operands,
+                ..begun
+            },
+        )
+    }
+
+    #[inline]
+    fn next_late_argument(&mut self, site: Site<'src>, begun: OpenCall) -> Step
+        requires { HasOpenCall self.old.cx site begun }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        for index in begun.next..site.argument_count() {
+            if let Some(placeholder) = self.placeholder_in(
+                begun.operands.run(),
+                site.argument_count() - index,
+            )
+                && is_checked_late(site.arguments, index)
+            {
+                let rest = Rest::LateArgument(
+                    site,
+                    OpenCall {
+                        next: index + 1,
+                        ..begun
+                    },
+                    placeholder,
+                );
+                return self.coerced(site.argument(index), self.cx.ty(placeholder), rest);
+            }
+        }
+        self.call_after_arguments(site, begun)
+    }
+
+    pub(crate) fn after_late_argument(
+        &mut self,
+        site: Site<'src>,
+        begun: OpenCall,
+        placeholder: Expr,
+        value: Expr,
+    ) -> Step
+        requires {
+            HasOpenCall self.old.cx site begun
+            × HasExpr self.old.cx placeholder
+            × HasExpr self.old.cx value
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        self.fill_placeholder(placeholder, value);
+        self.next_late_argument(site, begun)
+    }
+
+    pub(crate) fn after_owned_argument(
+        &mut self,
+        site: Site<'src>,
+        begun: OpenCall,
+        access: Access,
+        value: Expr,
+    ) -> Step
+        requires { HasOpenCall self.old.cx site begun × HasExpr self.old.cx value }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let operand = self.borrow(access, value);
+        let operands = self.cx.fill_expr(begun.operands, operand);
+        self.next_argument(site, OpenCall { operands, ..begun })
+    }
+
+    pub(crate) fn after_argument(
+        &mut self,
+        site: Site<'src>,
+        begun: OpenCall,
+        ty: Ty,
+        value: Expr,
+    ) -> Step
+        requires {
+            HasOpenCall self.old.cx site begun × HasTy self.old.cx ty × HasExpr self.old.cx value
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let index = begun.next.saturating_sub(1);
+        let (callee, wanted) = self.callee_for(site.span, begun.callee, index, value, ty);
+        let passed = self.lend_comparand(callee, value, wanted);
+        let operands = self.add_argument(callee, begun.operands, passed, wanted);
+        self.next_argument(
+            site,
+            OpenCall {
+                callee,
+                operands,
+                ..begun
+            },
+        )
+    }
+
+    /// The callee and the parameter's type, which change if a method's `self` is given a `dyn`.
+    #[inline]
+    fn callee_for(
+        &mut self,
+        span: Span,
+        callee: Callee,
+        index: usize,
+        value: Expr,
+        ty: Ty,
+    ) -> (Callee, Ty)
+        requires { HasCallee self.old.cx callee × HasExpr self.old.cx value × HasTy self.old.cx ty }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × HasCallee self.new.cx result.0
+            × HasTy self.new.cx result.1
+        }
+    {
+        if index == 0
+            && matches!(self.cx.head(ty), Head::Reference(_))
+            && matches!(self.cx.head(self.cx.ty(value)), Head::Named(_))
+            && let Some(changed) = self.path_through_dyn(span, callee, self.cx.ty(value))
+        {
+            return changed;
+        }
+        (callee, ty)
+    }
+
+    fn add_argument(&mut self, callee: Callee, operands: Filling, value: Expr, ty: Ty) -> Filling
+        requires {
+            HasCallee self.old.cx callee
+            × HasFilling self.old.cx Column.exprs operands
+            × HasExpr self.old.cx value
+            × HasTy self.old.cx ty
+        }
+        ensures { Grows self.old.cx self.new.cx × HasFilling self.new.cx Column.exprs result }
+    {
+        let written = self.function_as_closure(value, ty).unwrap_or(value);
+        let filled = operands.next.saturating_sub(operands.start);
+        let written = self.as_stand_in(callee, filled, written);
+        let written = self.argument_as_query(callee, written, ty);
+        let coerced = self.coerce(written, ty);
+
+        // An implicit reborrow has two phases, so `f(x, *x)` works.
+        if let ExprKind::Borrow(Access::Unique, place) = self.cx.kind(coerced) {
+            if coerced != written {
+                self.cx.set_kind(coerced, ExprKind::Reserve(place));
+            }
+        }
+        self.cx.fill_expr(operands, coerced)
+    }
+
+    fn call_after_arguments(&mut self, site: Site<'src>, begun: OpenCall) -> Step
+        requires { HasOpenCall self.old.cx site begun }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        self.solve();
+        let call = if self.cx.frame().is_async && self.cx.must_open(site.span) {
+            self.call_in_closure(site.span, begun.callee, begun.operands.run(), begun.result)
+        } else {
+            self.add_call(site.span, begun.callee, begun.operands.run(), begun.result)
+        };
+        self.end_call(site, call)
+    }
+
+    #[cold]
+    pub(crate) fn reject_call(&mut self, site: Site<'src>, error: Error) -> Step
+        requires { HasSite self.old.cx site × HasError self.old.cx error }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let stand_in = self.reject(site.span, error);
+        self.end_call(site, stand_in)
+    }
+
+    fn end_call(&mut self, site: Site<'src>, call: Expr) -> Step
+        requires { HasSite self.old.cx site × HasExpr self.old.cx call }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        self.cx.set_written_instance(call, site.written);
+        if site.is_in_doubt {
+            self.cx.keep_contested_call(call);
+        }
+        done(call)
+    }
+
+    /// A call of the intrinsic `stage` is a constant.
+    #[inline]
+    fn add_call(&mut self, span: Span, callee: Callee, operands: Run, ty: Ty) -> Expr
+        requires {
+            HasCallee self.old.cx callee
+            × HasRun self.old.cx Column.exprs operands
+            × HasTy self.old.cx ty
+        }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if let &[operand] = self.cx.exprs(operands)
+            && self.cx.head(ty) == Head::Scalar(Scalar::Int(IntTy::U64))
+            && is_stage(&self.cx, callee)
+        {
+            return self.stage_of(span, operand, ty);
+        }
+        if let &[operand] = self.cx.exprs(operands)
+            && self.cx.head(ty) == Head::Scalar(Scalar::Int(IntTy::Usize))
+        {
+            self.check_offset(callee, operand);
+        }
+        let call = self.cx.add(ExprKind::Call(callee, operands), ty, span);
+        self.unless_too_large(call)
+    }
+
+    fn stage_of(&mut self, span: Span, operand: Expr, ty: Ty) -> Expr
+        requires { HasExpr self.old.cx operand × HasTy self.old.cx ty }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if let ExprKind::Address(place) = self.cx.kind(operand)
+            && let ExprKind::ThreadLocal(id) = self.cx.kind(place)
+            && let Some(local) = self.cx.items().find(id)
+        {
+            let stage = ExprKind::Constant(local.stage());
+            return self.cx.add(stage, ty, span);
+        }
+        self.reject(self.cx.span(operand), Error::NoStage)
+    }
+}
+
+fn is_stage(cx: &Context, callee: Callee) -> bool
+    requires { HasCallee cx.now callee }
+{
+    if let Callee::Item(id, _) = callee
+        && let Implementation::Intrinsic(name) = cx.signature(id).1.implementation()
+    {
+        return name.as_str() == "stage";
+    }
+    false
+}

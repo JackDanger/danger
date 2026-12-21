@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction needs only pages that its thread was promised.
+
+from Prim.Native.Nat use ℕ
+from Rattle.linux.specs.Lemmas.Follows.Frame use sees_itself
+from Rattle.linux.specs.Lemmas.Follows.Relation use IsThread
+from Rattle.linux.specs.Lemmas.Follows.Scene use Setup, linux_of
+from Rattle.linux.specs.Lemmas.Follows.Stages use RealMachine, Stage, live, over
+from Rattle.linux.specs.Lemmas.Follows.UserSteps use in_user_now, user_is_tied
+from Rattle.linux.specs.Observe use LinuxEvent
+from Rattle.linux.specs.Rights use HasRights, Needs, faults, translates
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, Host, IsAllowed, ReadsGate, Registers, grants
+from Rattle.x86_processor.specs.Lemmas.Entry use IsEntering, enters
+from Rattle.x86_processor.specs.Lemmas.Fetching use IsFetching
+from Rattle.x86_processor.specs.Lemmas.User.Alone use granted_has_right
+from Rattle.x86_processor.specs.Lemmas.User.Answer use held_pages, tied_is_sound, tied_pages
+from Rattle.x86_processor.specs.Lemmas.User.Executing use
+    alone_has_rights, attempt_is_safe, code_has_rights
+from Rattle.x86_processor.specs.Lemmas.User.Matches use has_right
+from Rattle.x86_processor.specs.Lemmas.User.Thread use
+    InUserMode, IsTied, after_last_access, in_entry, in_instruction
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Machine use Host as Executable, Process, Task
+from X86.Base.Bits use Bits, toNat
+from X86.Machine.Prog use Prog
+from X86.State.Regs use Regs
+from X86.State.Translation use Access as PageAccess, Access-isUser, AccessKind, Privilege
+from X86User.Linux.Interface use interface
+from X86User.Linux.State use State
+from X86User.Machine.Entry use readsBreakpointGate
+from X86User.Machine.Kernel use Kernel
+from X86User.Machine.UserMachine use Thread, Threads-get, UserMachine, space
+from std.Bool use Bool, false, false≢true, true
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+gate_is_not_for_users : (address : Bits 64) (privilege : Privilege) (access : PageAccess)
+    → let it = record access { privilege = privilege } in
+      Access-isUser it ≡ true → ¬ ReadsGate address it
+unfolding readsBreakpointGate Access-isUser
+gate_is_not_for_users _ Privilege.implicit _ never _ = false≢true never
+gate_is_not_for_users _ _ _ _ never = false≢true never.0
+
+mod _ {address : Bits 64} {access : PageAccess} where
+  fetching_needs_code : {rip : Bits 64} {rest : Prog Regs}
+      → Needs address access rest
+      → IsFetching rip rest
+      → access.kind ≡ AccessKind.execute
+  fetching_needs_code translates fetching = ap (λ (it : PageAccess). it.kind) fetching.1
+  fetching_needs_code faults (_, same) = cc same
+
+  mod _ (is_user : Access-isUser access ≡ true) {machine : Host} {image : Image} {rights : Rights}
+      {cpu : Cpu Registers} (attempt : Attempt machine image rights cpu) where
+    allowed_is_granted : {rest : Prog Regs}
+        → Needs address access rest
+        → IsAllowed attempt rest
+        → grants image rights access.kind (toNat address) ≡ true
+    allowed_is_granted translates (inl allowed) = allowed.2.1
+    allowed_is_granted translates (inr at_gate) =
+        absurd (gate_is_not_for_users address access.privilege access is_user at_gate)
+    allowed_is_granted faults allowed = allowed.0
+
+    entering_is_granted : {saved : Regs} {rest : Prog Regs}
+        → Needs address access rest
+        → IsEntering attempt saved rest
+        → grants image rights access.kind (toNat address) ≡ true
+    entering_is_granted {rest} translates entering =
+        allowed_is_granted {rest = rest} translates entering.1
+    entering_is_granted faults (_, inl allowed) = allowed.0
+    entering_is_granted faults (_, inr (true, never, _)) = absurd (cc never)
+    entering_is_granted faults (_, inr (false, at_gate, _)) =
+        absurd (gate_is_not_for_users address access.privilege access is_user at_gate)
+
+mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)}
+    {K : Kernel interface State} {real : UserMachine interface State} {frame_of : ℕ → ℕ}
+    {is_spare : ℕ → Bool} {seat : ℕ → Option ThreadId} {now : Process (x86 machine abi)} {slot : ℕ}
+    {id : ThreadId} (tied : IsTied machine abi host K real frame_of is_spare seat now slot id)
+    {address : Bits 64} {access : PageAccess} (is_user : Access-isUser access ≡ true)
+    (is_data : access.kind ≢ AccessKind.execute) where
+  has_that_right :
+      {saved : Regs} {delayed has_retired : Bool} {rest : Prog Regs} (task : Task (x86 machine abi))
+      → now.tasks id ≡ task
+      → Needs address access rest
+      → InUserMode machine abi host frame_of now.mapped
+          (now.stable id)
+          {I = interface}
+          {κ = State}
+          (Thread.running saved delayed rest)
+          task has_retired
+      → has_right (tied_pages tied) access.kind (toNat address) ≡ true
+  has_that_right _ is_task needs (InUserMode.is_running (in_instruction within each)) =
+      let held = held_pages tied within in
+      let witness = (tied_is_sound tied).instruction _ _ is_task in
+      let own = each _ _ true witness.2 λ _. refl in
+      granted_has_right (alone_has_rights held witness.2) access.kind _ (
+        allowed_is_granted is_user own.inside.attempt needs
+          (attempt_is_safe held witness.2 own.retries own.inside).1)
+  has_that_right _ _ needs (InUserMode.is_running (in_entry _ _ _ is_entry each)) =
+      let inside = each true λ _. refl in
+      granted_has_right (code_has_rights tied.has_pages.are_valid) access.kind _ (
+        entering_is_granted is_user inside.attempt needs
+          (enters inside.attempt is_entry _ inside.gets))
+  has_that_right _ _ needs (InUserMode.is_running (after_last_access _ _ _)) = elim needs [ ]
+  has_that_right _ _ needs (InUserMode.is_fetching _ _ _ _ fetching) =
+      absurd (is_data (fetching_needs_code needs fetching))
+
+pub stage_has_rights : {setup : Setup} {real : RealMachine} {events : List LinuxEvent}
+    → Stage setup real events
+    → HasRights (linux_of setup) real
+unfolding Threads-get space
+stage_has_rights {setup} {real} (live now retired is_real _ tied safe _) =
+    subst (HasRights (linux_of setup)) (sym is_real)
+      λ slot _ _ _ _ access is_running needs is_user is_data.
+        let (id, task, knows, mode) =
+          subst (λ it. IsThread now slot it (retired slot)) is_running (tied.each slot) in
+        let own = user_is_tied tied safe slot id knows.seat in
+        rw (sees_itself real.threads real.mem tied.scene slot) (
+          ap is_some (
+            own.has_pages.looks_up access.kind _ (
+              has_that_right own is_user is_data _ refl needs
+                (in_user_now tied safe slot id task knows mode))))
+stage_has_rights (over _ ended) = λ slot _ _ _ _ _ is_running _ _ _.
+    absurd (cc (sym is_running ∙ ap (λ threads. Threads-get threads slot) ended.no_threads))

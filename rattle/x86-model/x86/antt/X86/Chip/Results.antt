@@ -1,0 +1,269 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The results that the manuals leave undefined, as each chip computes them.
+use X86.Arith.Extended
+use X86.Arith.Extended.{X87Value}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{FloatFormat-width}
+use X86.Arith.Scalar.{
+  Direction-rotateWithCarry, Direction-shiftIn, Half-firstSet, addFlags, resultFlags, subFlags,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Chip.Chip
+use X86.Chip.Chip.{Chip, eqChip}
+use X86.Chip.Chip.Chip.{zen1, zen2, zen3}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.ChipResult.ChipResult.{
+  aaa, aad, aam, aas, andn, atan, badDecimal, bextr, bf16DenormalScaled, bf16FlushesEarly,
+  bf16InfinityInvalid, bf16ScaleKeepsNan, bf8SparesInfinity, biasSkipsDenormal, biasesAdjacent,
+  bitTest, blsi, blsmsk, blsr, bsf, bsr, bswap16, bzhi, controlMove, cos, daa, das, div, exp2m1,
+  extrq, failedRandom, hf8SparesInfinity, idiv, imul, insertq, leafBeyond, log2, log2p1, logic,
+  longShld, longShrd, looseFunctions, lzcnt, modeChange, mul, pairedCos, pairedSin, rcl, rcp, rcp14,
+  rcpBf16, rcr, realVerw, remainderStep, rol, rolImm, ror, rorImm, rsqrt, rsqrt14, rsqrtBf16, sar,
+  shl, shld, shr, shrd, sin, tan, tileSumKeepsDenormal, tzcnt,
+}
+use X86.Init.{
+  Bool, Nat, Option, [], addBits, addNat, eqBool, eqNat, false, modNat, mulBits, mulNat, none, some,
+  subBits, subNat, true, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Control.{Flags, Flags-ofBits, Flags-toBits}
+use X86.State.Mxcsr
+use X86.State.X87
+use X86.Std.List
+use X86.Std.Nat
+use X86.Syntax.General.{Direction}
+use X86.Syntax.General.Direction.{left, right}
+use X86.Syntax.Operand.{Half}
+use X86.Syntax.Operand.Half.{high, low}
+
+unfoldable pub cleared : (f : Flags) → Flags
+cleared f = record (Flags-ofBits (0 # 64)) { df = f.df }
+
+-- Bit `i` counted from the top.
+unfoldable pub top : {n : Nat} (x : Bits n) (i : Nat) → Bool
+top {n} x i = Bits.bit x (n - 1 - i)
+
+-- A 16-bit shift by more than 16 goes on from the fill into `next`.
+unfoldable pub longShift : {n : Nat} (direction : Direction) (fill next : Bits n) (k : Nat) → Bits n
+longShift {n} direction fill next k = Direction-shiftIn fill next (k - n) direction
+
+unfoldable pub scanFlags : {n : Nat} (start : Half) (x : Bits n) (f : Flags) → Flags
+scanFlags start x f =
+    let index = Bits.ofNat 8 (if Bits.toNat x == 0 then 0 else Half-firstSet x start) in
+    record (cleared f) { pf = (resultFlags index f).pf }
+
+unfoldable pub lowDigitStep : {n : Nat} (step : Nat) (a : Bits n) (f : Flags) → Nat
+lowDigitStep step a f = if 9 <ᵇ Bits.field a 0 4 || f.af then step else 0
+
+unfoldable pub digitsStep : {n : Nat} (a : Bits n) (f : Flags) → Nat
+digitsStep a f = lowDigitStep 6 a f + (if 0x99 <ᵇ Bits.toNat a || f.cf then 0x60 else 0)
+
+unfoldable pub plus : {n : Nat} (a : Bits n) (k : Nat) → Flags → Flags
+plus {n} a k = addFlags a (Bits.ofNat n k) (a + Bits.ofNat n k)
+
+unfoldable pub minus : {n : Nat} (a : Bits n) (k : Nat) → Flags → Flags
+minus {n} a k = subFlags a (Bits.ofNat n k) (a - Bits.ofNat n k)
+
+unfoldable pub lowDigitFlags : {n : Nat} (x : Bits n) (f : Flags) → Flags
+lowDigitFlags {n} x f = resultFlags (x &&& 15 # n) (cleared f)
+
+-- OF comes from the first step of a shift. After a shift `b` is the result, or the fill if the
+-- count `k` exceeds the width.
+module _ {n : Nat} (f : Flags) (a b : Bits n) (k : Nat) where
+  unfoldable pub intelFlags : ChipResult → Flags
+  intelFlags mul = record (resultFlags (a * b) f) { zf = false; af = false }
+  intelFlags imul = record (resultFlags (a * b) f) { zf = false; af = false }
+  intelFlags div = f
+  intelFlags idiv = f
+  intelFlags bitTest = f
+  intelFlags rolImm = f
+  intelFlags rorImm = f
+  intelFlags controlMove = f
+  intelFlags modeChange = f
+  intelFlags shl = record f { cf = k == n && Bits.bit a 0; af = false; of = top a 0 != top a 1 }
+  intelFlags shr = record f { cf = k == n && top a 0; af = false; of = top a 0 }
+  intelFlags rol = record f { of = top a 0 != top a 1 }
+  intelFlags ror = record f { of = top a 0 != Bits.bit a 0 }
+  intelFlags rcl = if k % (n + 1) == 0 then f else record f { of = top a 0 != top a 1 }
+  intelFlags rcr = if k % (n + 1) == 0 then f else record f { of = top a 0 != f.cf }
+  intelFlags shld = record (resultFlags (longShift left b a k) f) {
+    cf = Bits.bit b (2 * n - k);
+    af = false;
+    of = top a 0 != top a 1;
+  }
+  intelFlags shrd = record (resultFlags (longShift right b a k) f) {
+    cf = Bits.bit b (k - n - 1);
+    af = false;
+    of = top a 0 != Bits.bit b (n - k);
+  }
+  intelFlags bsf = scanFlags low a f
+  intelFlags bsr = scanFlags high a f
+  intelFlags aaa = lowDigitFlags (a + Bits.ofNat n (lowDigitStep 6 a f)) f
+  intelFlags aas = lowDigitFlags (a - Bits.ofNat n (lowDigitStep 6 a f)) f
+  intelFlags aad = plus (Bits.slice a 0 8) (Bits.field a 8 8 * Bits.toNat b) f
+  intelFlags _ = cleared f
+
+-- OF comes from the last step of a shift. A double shift takes CF, and SHLD also OF, from the
+-- shift without the fill.
+module _ {n : Nat} (scanKeeps : Bool) (f : Flags) (a b : Bits n) (k : Nat) where
+  unfoldable pub amdFlags : ChipResult → Flags
+  amdFlags mul = f
+  amdFlags imul = f
+  amdFlags bitTest = f
+  amdFlags div = record f { pf = false; af = true; zf = false; sf = false }
+  amdFlags idiv = record f { pf = false; af = true; zf = false; sf = false }
+  amdFlags shl = record (resultFlags (longShift left b b k) f) {
+    cf = false;
+    af = true;
+    of = k ≤ᵇ n && (k <ᵇ n && top a k) != top a (k - 1);
+  }
+  amdFlags shld = record (resultFlags (longShift left b b k) f) {
+    cf = false;
+    af = true;
+    of = k ≤ᵇ n && (k <ᵇ n && top a k) != top a (k - 1);
+  }
+  amdFlags shr = record f { af = true; of = top b 0 != top b 1 }
+  amdFlags sar = record f { af = true; of = top b 0 != top b 1 }
+  amdFlags ror = record f { af = true; of = top b 0 != top b 1 }
+  amdFlags rorImm = record f { af = true; of = top b 0 != top b 1 }
+  amdFlags rcr = record f { af = true; of = top b 0 != top b 1 }
+  amdFlags shrd =
+      let x = longShift right b b k in
+      record (resultFlags x f) { cf = false; af = true; of = top x 0 != top x 1 }
+  amdFlags rol = record f { of = top b 0 != Bits.bit b 0 }
+  amdFlags rolImm = record f { of = top b 0 != Bits.bit b 0 }
+  amdFlags rcl = record f { of = top b 0 != Bits.msb (Direction-rotateWithCarry f.cf a k left) }
+  amdFlags bsf = if scanKeeps then f else scanFlags low a f
+  amdFlags bsr = if scanKeeps then f else scanFlags high a f
+  amdFlags tzcnt = record (cleared f) { of = f.of }
+  amdFlags lzcnt = record (cleared f) { of = f.of }
+  amdFlags blsi = resultFlags a (cleared f)
+  amdFlags blsmsk = resultFlags a (cleared f)
+  amdFlags blsr = resultFlags a (cleared f)
+  amdFlags andn = resultFlags a (cleared f)
+  amdFlags bzhi = resultFlags a (cleared f)
+  amdFlags bextr = record (resultFlags a f) { af = true; sf = false }
+  amdFlags aaa = plus a (lowDigitStep 0x106 a f) f
+  amdFlags aas = minus a (lowDigitStep 0x106 a f) f
+  amdFlags daa = plus a (digitsStep a f) f
+  amdFlags das = minus a (digitsStep a f) f
+  amdFlags aad = plus (Bits.slice a 0 8) (Bits.field a 8 8 * Bits.toNat b) f
+  amdFlags _ = cleared f
+
+-- The inputs are the old flags, the width, two operands and a count.
+unfoldable pub flags : (chip : Chip) (x : Nat → Nat) (u : ChipResult) → Flags
+flags chip x u =
+    let f = Flags-ofBits (Bits.ofNat 64 (x 0)) in
+    let a = Bits.ofNat (x 1) (x 2) in
+    let b = Bits.ofNat (x 1) (x 3) in
+    if Chip.isIntel chip
+    then intelFlags f a b (x 4) u
+    else amdFlags (List.contains [ zen1, zen2, zen3 ] chip) f a b (x 4) u
+
+-- Intel continues with the destination, AMD with the fill.
+unfoldable pub longShiftOn : (chip : Chip) (direction : Direction) (a fill k : Nat) → Nat
+longShiftOn chip direction a fill k =
+    let next = if Chip.isIntel chip then a else fill in
+    Bits.toNat (longShift direction (Bits.ofNat 16 fill) (Bits.ofNat 16 next) k)
+
+-- The first NaN in the order Intel adds. Of four lanes: the partner, the lane, their sum, then
+-- the same in the other pair. Of two: the lane, the partner, their sum.
+unfoldable pub dotNan : (width lane : Nat) (term : Nat → Nat) → Option Nat
+dotNan width lane term =
+    let t = if width == 32 then Ieee.single else Ieee.double in
+    let order =
+      if width == 64
+      then [ lane, Nat.xor lane 1, 2 + lane ]
+      else [ Nat.xor lane 1, lane, 4 + lane, Nat.xor lane 3, Nat.xor lane 2, 4 + Nat.xor lane 2 ] in
+    List.find? (λ x. Ieee.isNan (Ieee.unpack t Mxcsr.initial (Bits.ofNat (FloatFormat-width t) x)))
+      (List.map term order)
+
+unfoldable pub fieldWidth : (length : Nat) → Nat
+fieldWidth length = if length == 0 then 64 else length
+
+-- The number as FBLD loads it. A bad digit counts with its binary value.
+unfoldable pub rounded : X87Value → Option Nat
+rounded (X87Value.number v _) =
+    some (Bits.toNat (Extended.round X87.initial.control [] (Ieee.exactly v)).value)
+rounded _ = none
+
+-- The result, given input number `i` as `x i`, in the order that the instruction lists them.
+unfoldable pub Chip-undefinedResult :
+    (chip : Chip) (width : Nat) (x : Nat → Nat) (u : ChipResult) → Option Nat
+Chip-undefinedResult chip width x u = elim u as (λ _. Option Nat) [
+  | longShld ↦ some (longShiftOn chip left (x 0) (x 1) (x 2))
+  | longShrd ↦ some (longShiftOn chip right (x 0) (x 1) (x 2))
+  | bswap16 ↦ some 0
+  | extrq ↦ some (Bits.field (Bits.ofNat 64 (x 0)) (x 3) (fieldWidth (x 2)))
+  | insertq ↦ some (Bits.toNat
+        (Bits.splice (Bits.ofNat 64 (x 0)) (x 3) (Bits.ofNat (fieldWidth (x 2)) (x 1))))
+  | badDecimal ↦ rounded (Extended.ofDecimal (Bits.ofNat 80 (x 0)))
+  | remainderStep ↦ some (x 0 % 32)
+  | ChipResult.dotNan ↦ dotNan width (x 0) λ i. x (i + 1)
+  | leafBeyond ↦ if x 0 == 0 then none else some (if Chip.isIntel chip then x 1 else 0)
+  | failedRandom ↦ none
+  | realVerw ↦ none
+  | rcp ↦ none
+  | rsqrt ↦ none
+  | rcp14 ↦ none
+  | rsqrt14 ↦ none
+  | rcpBf16 ↦ none
+  | rsqrtBf16 ↦ none
+  | sin ↦ none
+  | cos ↦ none
+  | tan ↦ none
+  | atan ↦ none
+  | exp2m1 ↦ none
+  | log2 ↦ none
+  | log2p1 ↦ none
+  | pairedSin ↦ none
+  | pairedCos ↦ none
+  | tileSumKeepsDenormal ↦ none
+  | bf16FlushesEarly ↦ none
+  | bf16DenormalScaled ↦ none
+  | bf16InfinityInvalid ↦ none
+  | bf16ScaleKeepsNan ↦ none
+  | bf8SparesInfinity ↦ none
+  | hf8SparesInfinity ↦ none
+  | biasesAdjacent ↦ none
+  | biasSkipsDenormal ↦ none
+  | looseFunctions ↦ some 0
+  | logic ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | mul ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | imul ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | div ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | idiv ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | shl ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | shr ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | sar ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | rol ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | ror ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | rcl ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | rcr ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | shld ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | shrd ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | bitTest ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | bsf ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | bsr ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | tzcnt ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | lzcnt ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | blsi ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | blsmsk ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | blsr ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | andn ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | bextr ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | bzhi ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | aaa ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | aas ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | daa ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | das ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | aam ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | aad ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | controlMove ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | modeChange ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | rolImm ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+  | rorImm ↦ some (Bits.toNat (Flags-toBits (flags chip x u)))
+]

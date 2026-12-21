@@ -1,0 +1,145 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What compiled code knows of the tables that it holds. Each of these stays true as the view grows.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Constants use Held, by_static, by_table, constant_of
+from RattleDenotation.Expressions use method_of
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use is_some, traverse
+from RattleLanguage.Syntax use TermIndex, TraitId
+from RattleLanguage.Types use Concrete, Declarations, Environment, lookup, part_of, witness_of
+from RattleLanguage.Value use Callee, Provenance, to_function, to_table
+from RattleTables.Executable use Executable, environment_of, needs_of
+from RattleTables.Format use first_argument, first_part, info_at, ready_slot
+from RattleTables.Metadata use HasLayout
+from RattleTables.Requests use
+    Home, Needs, Request, along, callee_request, constant_request, field_request, has_layouts,
+    has_method, in_argument, in_slot, method_request, offset_request, term_request, vtable_request
+from RattleTables.Table use
+    IsIn, Table, descriptor, function_item, globals, slot_at, uncallable, vtable, word_at
+from RattleTables.View use Represents, View
+from native.List use length
+from std.Bool use true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub address_of : Table → (table : ℕ) → Home → ℕ
+address_of _ table (in_argument index) = word_at table (first_argument + index)
+address_of (globals _) table (in_slot index) = word_at table index
+address_of _ table (in_slot index) = slot_at table (ready_slot + index)
+
+mod _ (executable : Executable) (view : View) where
+  abbrev declarations : Declarations
+  declarations = executable.program.declarations
+
+  abbrev pub part_at : (witness : Concrete) (index : ℕ) → Option Concrete
+  part_at = part_of declarations declarations.limits.max_type_depth
+
+  abbrev pub IsLaidOut : (table : ℕ) → Concrete → Type 0
+  IsLaidOut table ty = Represents view table ty × HasLayout declarations view.word table ty
+
+  abbrev pub KnowsLayout : (table : ℕ) → Concrete → Type 0
+  KnowsLayout table ty =
+      Represents view table ty × (is_some (layout_of declarations ty) ≡ true → IsLaidOut table ty)
+
+  -- MIR faults on a call with the wrong number of generic arguments, but may overflow first.
+  abbrev pub CanCall : (address : ℕ) → Callee → Type 0
+  CanCall address callee =
+      (view.table_at address ≡ some (descriptor callee))
+      ⊎ ((view.table_at address ≡ some uncallable)
+          × (needs : Needs) × (executable.needs (function_item callee.id) ≡ some needs)
+          × ¬ (length callee.generic_args ≡ needs.generics.parameter_count))
+
+  -- The runtime overflows when it finds a method that is too deep, so code needs no test.
+  abbrev pub Finds : (address : ℕ) → Option Callee → Type 0
+  Finds address (some callee) = CanCall address callee
+  Finds _ none = ⊥
+
+  abbrev pub IsMethod :
+      (address : ℕ) (witness : Concrete) (index : ℕ) (more : List Concrete) → Type 0
+  IsMethod address witness index more =
+      (trait : TraitId)
+      → has_method declarations witness trait index ≡ true
+      → Finds address (method_of declarations witness trait index more)
+
+  abbrev pub Holds : (address : ℕ) → Held → Type 0
+  Holds address (by_static id) = executable.static_address id ≡ some address
+  Holds address (by_table n) = view.word address ≡ some n
+
+  abbrev pub IsConstant : (address : ℕ) (witness : Concrete) (index : ℕ) → Type 0
+  IsConstant address witness index =
+      (trait : TraitId) (held : Held)
+      → constant_of declarations witness trait index ≡ some held
+      → Holds address held
+
+  pub record HasMethods (address : ℕ) (witness : Concrete) : Type 0 where
+    pub is_vtable : view.table_at address ≡ some (vtable witness)
+    pub method : (trait : TraitId) (index : ℕ)
+        → has_method declarations witness trait index ≡ true
+        → (n : ℕ) × (view.word (slot_at address index) ≡ some n) × IsMethod n witness index []
+
+  abbrev pub IsPart : (address : ℕ) → Concrete → Type 0
+  IsPart address (witness_of id arguments) = HasMethods address (witness_of id arguments)
+  IsPart address value = KnowsLayout address value
+
+  pub record IsDyn (address : ℕ) (witness : Concrete) : Type 0 where
+    pub own : HasMethods address witness
+    pub part : (index : ℕ) (value : Concrete)
+        → part_at witness index ≡ some value
+        → (n : ℕ) × (view.word (word_at address (first_part + index)) ≡ some n) × IsPart n value
+
+  -- A pointer to a plain function is a constant, and no table. The backend says which those are.
+  abbrev pub Describes : (IsInImage : Provenance → Type 0) → Provenance → Type 0
+  Describes _ (to_table origin witness) = IsDyn origin witness
+  Describes IsInImage (to_function origin callee) =
+      CanCall origin callee ⊎ IsInImage (to_function origin callee)
+  Describes IsInImage other = IsInImage other
+
+  mod _ (environment : Environment) where
+    abbrev pub ForTerm : TermIndex → (Concrete → Type 0) → Type 0
+    ForTerm term Claim = (value : Concrete) → lookup environment term ≡ some value → Claim value
+
+    abbrev pub ForTerms : List TermIndex → (List Concrete → Type 0) → Type 0
+    ForTerms terms Claim =
+        (values : List Concrete) → traverse (lookup environment) terms ≡ some values → Claim values
+
+    abbrev pub Answers : (n : ℕ) → Request → Type 0
+    Answers n (term_request term) = ForTerm term (Represents view n)
+    Answers n (offset_request term path) =
+        ForTerm term
+          λ ty. (last : ℕ × Concrete) → along declarations path ty ≡ some last → n ≡ last.0
+    Answers n (field_request term path) = ForTerm term λ ty.
+        ((last : ℕ × Concrete) → along declarations path ty ≡ some last → IsLaidOut n last.1)
+        × (layout_of declarations ty ≡ none → view.word (slot_at n info_at) ≡ some 0)
+    Answers n (callee_request id terms) =
+        ForTerms terms
+          λ values. view.table_at n ≡ some (descriptor (record { id = id; generic_args = values }))
+    Answers n (method_request term index more) =
+        ForTerm term λ witness. ForTerms more (IsMethod n witness index)
+    Answers n (vtable_request term) = ForTerm term (IsDyn n)
+    Answers n (constant_request term index) = ForTerm term λ witness. IsConstant n witness index
+
+    -- The table of code that is running.
+    pub record Serves (address : ℕ) (table : Table) (needs : Needs) : Type 0 where
+      pub has_values : (term : TermIndex)
+          → needs.first_checked ≤ term
+          → term < length environment
+          → is_some (lookup environment term) ≡ true
+      pub required : has_layouts declarations environment needs.required ≡ true
+      pub laid_out : (term : TermIndex)
+          → IsIn term needs.required
+          → ForTerm term λ ty. (own : ℕ) × IsLaidOut own ty
+      pub asked : (home : Home) (request : Request)
+          → IsIn (home, request) needs.asked
+          → (n : ℕ) × (view.word (address_of table address home) ≡ some n) × Answers n request
+
+  abbrev pub IsStarted : (address : ℕ) → Table → Type 0
+  IsStarted address table =
+      (needs : Needs) (environment : Environment)
+      → needs_of executable table ≡ some needs
+      → environment_of executable table ≡ some environment
+      → Serves environment address table needs

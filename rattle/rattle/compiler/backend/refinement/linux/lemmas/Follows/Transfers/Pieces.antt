@@ -1,0 +1,327 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model joins the buffers of a list and shows their sizes, from which `Observe` splits them again.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Follows use range_of
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Scatter use AreLow, cut
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use length_of_bytes_in, numbers_are_bytes
+from Rattle.linux.specs.Lemmas.Listed use half_from, listed, word_from
+from Rattle.linux.specs.Observe use numbers, pieces, words_in
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Options use all
+from RattleLemmas.Digits use of_digits
+from RattleLinux.Vectored use has_used, sizes_in
+from RattleThreads.Kernel use bytes_in, filled_with, fits_buffers
+from RattleThreads.Machine use long_at
+from RattleX86Words.Proofs.Lanes use ofBytes-eq-ofNat
+from RattleX86Words.Proofs.Words use ofNat-toNat, toNat-lane
+from X86.Base.Bits use Byte, ofBytes, ofNat, toBytes, toNat
+from X86.State.Translation use AccessKind
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+use X86.Std.List
+from X86User.Linux.External.Marshal use totalSize
+from X86User.Linux.Monad use u64At
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from native.Bool use ltb
+from native.List use drop, length, length-append, take
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], foldr, map, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- A list's item is an address and a size.
+abbrev pub as_buffers : AccessKind → List (U64 × U64) → List Buffer
+as_buffers kind =
+    map λ (item : U64 × U64). record { start = item.0; size = toNat item.1; kind = kind }
+
+abbrev pub as_ranges : AccessKind → List (U64 × U64) → List Range
+as_ranges kind items = map range_of (as_buffers kind items)
+
+abbrev pub sizes_of : List Range → List ℕ
+sizes_of = map λ (part : Range). part.size
+
+abbrev pub total_of : List Range → ℕ
+total_of [] = 0
+total_of (part ∷ rest) = part.size + total_of rest
+
+abbrev pub size_bytes : List Buffer → List Byte
+size_bytes = List.flatMap λ (it : Buffer). toBytes (ofNat 64 it.size)
+
+abbrev pub read_from : (memory : ℕ → ℕ) → List Range → List (List ℕ)
+read_from memory = map λ (part : Range). bytes_in memory part.start part.size
+
+abbrev pub flatten : List (List ℕ) → List ℕ
+flatten = foldr ◌++◌ []
+
+abbrev pub joined : List (List Byte) → List Byte
+joined = List.flatMap λ (bytes : List Byte). bytes
+
+-- ## Words
+
+numbers_after : (count : ℕ) (bytes : List Byte)
+    → numbers (List.drop count bytes) ≡ List.drop count (numbers bytes)
+numbers_after (suc count) (_ ∷ rest) = numbers_after count rest
+numbers_after _ _ = refl
+
+first_eight : (bytes : List Byte)
+    → of_digits 256 (numbers (List.take 8 bytes)) % 2 ^ 64 ≡ of_digits 256 (numbers bytes) % 2 ^ 64
+first_eight (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) = omega
+first_eight _ = refl
+
+has_word : (bytes : List Byte) (offset : ℕ)
+    → toNat (u64At bytes offset) ≡ of_digits 256 (List.drop offset (numbers bytes)) % 2 ^ 64
+unfolding u64At
+has_word bytes offset =
+    ap toNat (ofBytes-eq-ofNat 64 (List.take 8 (List.drop offset bytes)))
+    ∙ toNat_ofNat 64 _
+    ∙ first_eight (List.drop offset bytes)
+    ∙ ap (λ it. of_digits 256 it % 2 ^ 64) (numbers_after offset bytes)
+
+number_is_small : (digits : List ℕ) (limit : ℕ)
+    → all (λ n. ltb n 256) digits ≡ true
+    → foldr (λ _ n. 256 * n) 1 digits ≡ limit
+    → of_digits 256 digits < limit
+number_is_small [] _ _ same = omega same
+number_is_small (first ∷ rest) _ are_bytes same =
+    let is_byte : first < 256 = grind_qf only are_bytes in
+    omega (same, is_byte, number_is_small rest _ (grind_qf only are_bytes) refl)
+
+pub has_pair : (memory : ℕ → ℕ) (start : ℕ) (pair : List Byte)
+    → numbers pair ≡ bytes_in memory start 16
+    → range (toNat (u64At pair 0)) (toNat (u64At pair 8))
+      ≡ range (word_from memory start) (word_from memory (start + 8))
+unfolding word_from
+has_pair memory start pair same =
+    let are_bytes = rw same at (numbers_are_bytes pair) in
+    let middle = suc (suc (suc (suc (suc (suc (suc (suc start))))))) in
+    let is_middle : start + 8 ≡ middle = omega in
+    let low = number_is_small (bytes_in memory start 8) (2 ^ 64) (grind_qf only are_bytes) refl in
+    let high = number_is_small (bytes_in memory middle 8) (2 ^ 64) (grind_qf only are_bytes) refl in
+    ap₂ range (omega only (low, rw same at (has_word pair 0)))
+      (rw is_middle (omega only (high, rw same at (has_word pair 8))))
+
+later_bytes : (memory : ℕ → ℕ) (offset size start : ℕ)
+    → List.drop offset (bytes_in memory start size)
+      ≡ bytes_in memory (start + offset) (size - offset)
+later_bytes memory (suc offset) (suc size) start =
+    let same : (suc start + offset ≡ start + suc offset) × (size - offset ≡ suc size - suc offset) =
+      omega in
+    later_bytes memory offset size (suc start) ∙ ap₂ (bytes_in memory) same.0 same.1
+later_bytes memory zero size start =
+    let same : (start ≡ start + 0) × (size ≡ size - 0) = omega in
+    ap₂ (bytes_in memory) same.0 same.1
+later_bytes memory (suc offset) zero start =
+    let is_empty : 0 ≡ 0 - suc offset = omega in ap (bytes_in memory (start + suc offset)) is_empty
+
+pub has_last_word : (memory : ℕ → ℕ) (start : ℕ) (bytes : List Byte) (offset : ℕ)
+    → numbers bytes ≡ bytes_in memory start (offset + 8)
+    → toNat (u64At bytes offset) ≡ long_at memory (start + offset)
+has_last_word memory start bytes offset same =
+    let at = start + offset in
+    let is_left : offset + 8 - offset ≡ 8 = omega in
+    let is_rest : List.drop offset (numbers bytes) ≡ bytes_in memory at 8 =
+      ap (List.drop offset) same
+      ∙ later_bytes memory offset (offset + 8) start
+      ∙ ap (bytes_in memory at) is_left in
+    let are_bytes =
+      ap (all λ n. ltb n 256) (sym (numbers_after offset bytes ∙ is_rest))
+      ∙ numbers_are_bytes (List.drop offset bytes) in
+    let is_long : of_digits 256 (bytes_in memory at 8) ≡ long_at memory at = grind_qf only tt in
+    omega only (has_word bytes offset ∙ ap (λ it. of_digits 256 it % 2 ^ 64) is_rest, is_long,
+      number_is_small (bytes_in memory at 8) (2 ^ 64) are_bytes refl)
+
+pub has_field : {size : ℕ} (memory : ℕ → ℕ) (start : ℕ) (header : List Byte) (offset left : ℕ)
+    → numbers header ≡ bytes_in memory start size
+    → size - offset ≡ suc (suc (suc (suc (suc (suc (suc (suc left)))))))
+    → (word_from memory (start + offset) ≡ toNat (u64At header offset))
+      × (half_from memory (start + offset) ≡ toNat (u64At header offset) % 2 ^ 32)
+unfolding word_from half_from
+has_field {size} memory start header offset _ same has_room =
+    let is_rest =
+      ap (List.drop offset) same
+      ∙ later_bytes memory offset size start
+      ∙ ap (bytes_in memory (start + offset)) has_room in
+    let are_bytes =
+      ap (all λ n. ltb n 256) (sym (numbers_after offset header ∙ is_rest))
+      ∙ numbers_are_bytes (List.drop offset header) in
+    omega only (has_word header offset ∙ ap (λ it. of_digits 256 it % 2 ^ 64) is_rest,
+      number_is_small (bytes_in memory (start + offset) 8) (2 ^ 64) (grind_qf only are_bytes) refl,
+      number_is_small (bytes_in memory (start + offset) 4) (2 ^ 32) (grind_qf only are_bytes) refl)
+
+pub has_half : (memory : ℕ → ℕ) (start : ℕ) (bytes : List Byte)
+    → numbers bytes ≡ bytes_in memory start 4
+    → toNat (ofBytes 32 bytes) ≡ half_from memory start
+unfolding half_from
+has_half memory start bytes same =
+    omega only
+      (ap toNat (ofBytes-eq-ofNat 32 bytes)
+          ∙ toNat_ofNat 32 _
+          ∙ ap (λ it. of_digits 256 it % 2 ^ 32) same,
+        number_is_small (bytes_in memory start 4) (2 ^ 32) (rw same at (numbers_are_bytes bytes))
+          refl)
+
+first_size_is :
+    (size : U64) (rest : List Byte) → toNat (u64At (toBytes size ++ rest) 0) ≡ toNat size
+unfolding toBytes
+first_size_is size rest =
+    let digit = toNat-lane size 8 in
+    omega only (has_word (toBytes size ++ rest) 0, toNat_lt size, digit 0, digit 1, digit 2,
+      digit 3, digit 4, digit 5, digit 6, digit 7)
+
+mod _ (kind : AccessKind) where
+  length_of_sizes : (items : List (U64 × U64))
+      → length (size_bytes (as_buffers kind items)) ≡ 8 * length (as_ranges kind items)
+  unfolding toBytes
+  length_of_sizes [] = refl
+  length_of_sizes (_ ∷ rest) = omega only (length_of_sizes rest)
+
+  has_sizes : (items : List (U64 × U64))
+      → words_in (length (as_ranges kind items)) (size_bytes (as_buffers kind items))
+        ≡ sizes_of (as_ranges kind items)
+  unfolding toBytes
+  has_sizes [] = refl
+  has_sizes ((_, size) ∷ rest) =
+      ap₂ ◌∷◌
+        (first_size_is (ofNat 64 (toNat size)) (size_bytes (as_buffers kind rest))
+          ∙ ap toNat (ofNat-toNat size))
+        (has_sizes rest)
+
+  pub shows_sizes : (items : List (U64 × U64))
+      → let bytes = size_bytes (as_buffers kind items) in
+        length bytes / 8 ∷ words_in (length bytes / 8) bytes
+        ≡ length (as_ranges kind items) ∷ sizes_of (as_ranges kind items)
+  shows_sizes items =
+      let bytes = size_bytes (as_buffers kind items) in
+      let count = length (as_ranges kind items) in
+      let has_count : length bytes / 8 ≡ count = omega only (length_of_sizes items) in
+      ap (λ n. n ∷ words_in n bytes) has_count ∙ ap (count ∷◌) (has_sizes items)
+
+pub has_total : (buffers : List Buffer) → totalSize buffers ≡ total_of (map range_of buffers)
+unfolding totalSize
+has_total [] = refl
+has_total (_ ∷ rest) = omega only (has_total rest)
+
+pub total_is_small : (parts : List Range) → AreLow parts → total_of parts ≤ 2 ^ 47 * length parts
+total_is_small [] _ = omega
+total_is_small (part ∷ rest) are_low =
+    let is_small : part.size ≤ 2 ^ 47 = grind_qf only (are_low (part.start + part.size - 1)) in
+    omega only
+      (is_small, total_is_small rest λ address later. are_low address (grind_qf only later))
+
+pub length_of_listed :
+    (memory : ℕ → ℕ) (count start : ℕ) → length (listed memory count start) ≡ count
+length_of_listed _ zero _ = refl
+length_of_listed memory (suc count) start = ap suc (length_of_listed memory count (start + 16))
+
+-- ## Bytes
+
+splits_front : (front back : List ℕ)
+    → (take (length front) (front ++ back) ≡ front) × (drop (length front) (front ++ back) ≡ back)
+splits_front [] _ = (refl, refl)
+splits_front (first ∷ front) back =
+    (ap (first ∷◌) (splits_front front back).0, (splits_front front back).1)
+
+pub splits_again : (memory : ℕ → ℕ) (parts : List Range)
+    → pieces (sizes_of parts) (flatten (read_from memory parts)) ≡ read_from memory parts
+splits_again _ [] = refl
+splits_again memory (part ∷ rest) =
+    let front = bytes_in memory part.start part.size in
+    let back = flatten (read_from memory rest) in
+    let later = pieces (sizes_of rest) in
+    ap (λ n. take n (front ++ back) ∷ later (drop n (front ++ back)))
+      (sym (length_of_bytes_in memory part.start part.size))
+    ∙ ap₂ ◌∷◌ (splits_front front back).0
+        (ap later (splits_front front back).1 ∙ splits_again memory rest)
+
+pub length_of_all : (memory : ℕ → ℕ) (parts : List Range)
+    → length (flatten (read_from memory parts)) ≡ total_of parts
+length_of_all _ [] = refl
+length_of_all memory (part ∷ rest) = omega only (length_of_all memory rest,
+    length_of_bytes_in memory part.start part.size,
+    length-append (bytes_in memory part.start part.size) (flatten (read_from memory rest)))
+
+pub numbers_of_joined :
+    (pieces : List (List Byte)) → numbers (joined pieces) ≡ flatten (map numbers pieces)
+numbers_of_joined [] = refl
+numbers_of_joined (first ∷ rest) = both first ∙ ap (numbers first ++◌) (numbers_of_joined rest)
+  where
+    both : (front : List Byte)
+        → numbers (front ++ joined rest) ≡ numbers front ++ numbers (joined rest)
+    both [] = refl
+    both (byte ∷ front) = ap (toNat byte ∷◌) (both front)
+
+lengths_of_halves : (count : ℕ) (bytes : List ℕ)
+    → (length (take count bytes) ≡ min count (length bytes))
+      × (length (drop count bytes) ≡ length bytes - count)
+lengths_of_halves (suc count) (_ ∷ rest) = omega only (lengths_of_halves count rest)
+lengths_of_halves zero [] = omega
+lengths_of_halves _ _ = omega
+
+all_in_halves : (test : ℕ → Bool) (count : ℕ) (bytes : List ℕ)
+    → all test bytes ≡ true
+    → all test (take count bytes) && all test (drop count bytes) ≡ true
+all_in_halves test (suc count) (_ ∷ rest) holds =
+    grind_qf only (holds, all_in_halves test count rest)
+all_in_halves _ zero [] _ = refl
+all_in_halves _ _ _ holds = holds
+
+mod _ (more : List Range) (others : List (List ℕ)) where
+  pub pieces_fit : (parts : List Range) (bytes : List ℕ)
+      → fits_buffers more others ≡ true
+      → all (λ n. ltb n 256) bytes ≡ true
+      → fits_buffers (parts ++ more) (pieces (sizes_of parts) bytes ++ others) ≡ true
+  pieces_fit [] _ fit _ = fit
+  pieces_fit (part ∷ rest) bytes fit are_bytes =
+      grind_qf only (all_in_halves (λ n. ltb n 256) part.size bytes are_bytes,
+        (lengths_of_halves part.size bytes).0, pieces_fit rest (drop part.size bytes) fit)
+
+  pub filled_in_turn : (parts : List Range) (bytes : List ℕ) (before : ℕ → ℕ)
+      → filled_with more others (filled_with parts (pieces (sizes_of parts) bytes) before)
+        ≡ filled_with (parts ++ more) (pieces (sizes_of parts) bytes ++ others) before
+  filled_in_turn [] _ _ = refl
+  filled_in_turn (part ∷ rest) bytes before =
+      filled_in_turn rest (drop part.size bytes)
+        (filled_with [ part ] [ take part.size bytes ] before)
+
+pub sizes_come_last : (descriptor count : ℕ) (options : List ℕ) (parts : List Range)
+    → length parts ≡ count
+    → sizes_in (descriptor ∷ count ∷ options ++ sizes_of parts) ≡ sizes_of parts
+sizes_come_last descriptor count options parts has_count =
+    let front = descriptor ∷ count ∷ options in
+    let has_front : length (front ++ sizes_of parts) - count ≡ length front =
+      omega only (has_count, length-append options (sizes_of parts), as_many parts) in
+    ap (λ n. drop n (front ++ sizes_of parts)) has_front ∙ (splits_front front (sizes_of parts)).1
+  where
+    as_many : (own : List Range) → length (sizes_of own) ≡ length own
+    as_many [] = refl
+    as_many (_ ∷ rest) = ap suc (as_many rest)
+
+pub pieces_are_used : (others : List (List ℕ)) (count : ℕ) (parts : List Range) (bytes : List ℕ)
+    → count ≤ total_of parts
+    → count ≤ length bytes
+    → has_used count (sizes_of parts) (pieces (sizes_of parts) bytes ++ others) ≡ true
+pieces_are_used _ _ [] _ has_room _ = grind_qf only has_room
+pieces_are_used others count (part ∷ rest) bytes has_room has_bytes =
+    let lengths = lengths_of_halves part.size bytes in
+    grind_qf only (has_bytes, lengths.0,
+      pieces_are_used others (count - part.size) rest (drop part.size bytes) (omega only has_room)
+        (omega only (has_bytes, lengths.1)))
+
+numbers_of_halves : (count : ℕ) (bytes : List Byte)
+    → (numbers (List.take count bytes) ≡ take count (numbers bytes))
+      × (numbers (List.drop count bytes) ≡ drop count (numbers bytes))
+numbers_of_halves (suc count) (first ∷ rest) =
+    (ap (toNat first ∷◌) (numbers_of_halves count rest).0, (numbers_of_halves count rest).1)
+numbers_of_halves zero [] = (refl, refl)
+numbers_of_halves _ _ = (refl, refl)
+
+pub cut_in_pieces : (buffers : List Buffer) (bytes : List Byte)
+    → cut buffers bytes ≡ pieces (sizes_of (map range_of buffers)) (numbers bytes)
+cut_in_pieces [] _ = refl
+cut_in_pieces (first ∷ rest) bytes =
+    let halves = numbers_of_halves first.size bytes in
+    ap₂ ◌∷◌ halves.0 (
+      cut_in_pieces rest (List.drop first.size bytes)
+      ∙ ap (pieces (sizes_of (map range_of rest))) halves.1)

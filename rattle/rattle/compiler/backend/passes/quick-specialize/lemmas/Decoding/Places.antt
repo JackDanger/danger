@@ -1,0 +1,659 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Places, a step at a time.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.types use rvalue-Projection as Projection, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Building use row_of, state_of, variable_of
+from Rattle.specializer.specs.Internal.Decoding use
+    CanStep, Claim, IsFairValue, IsFit, IsPartType, IsPointed, IsReached, IsRead, NamesOwn,
+    NamesPart, Notes, PushesStep, ReadsWholePlace, Step, TakesStep, stepped
+from Rattle.specializer.specs.Internal.Tables use
+    HasFlags, flags_of, has_folds, instruction_of, op_of, tables_of
+from Rattle.specializer.specs.Internal.Terms.Meaning use closed, value_in
+from Rattle.specializer.specs.Internal.Terms.Steps use IsBefore, Steps
+from Rattle.specializer.specs.Internal.Terms.Table use graph_of, no_index
+from Rattle.specializer.specs.Lemmas.Building use reads_closed
+from Rattle.specializer.specs.Lemmas.Decoding.Operands use
+    does_nothing, first_is_read, may_read, plain_row, rest_is_read, unit_is_fair
+from Rattle.specializer.specs.Lemmas.Decoding.Parts use
+    own_type_has_value, own_type_inside, own_type_is_named, part_has_value, reached_part,
+    stays_scalar
+from Rattle.specializer.specs.Lemmas.Decoding.Pushing use CanPush, Quietly, pushed, termed
+from Rattle.specializer.specs.Lemmas.Decoding.Steps use
+    advanced_then, ignoring, knowing, noted, remarked, served_before, step_then, step_to,
+    still_base, still_fair, still_fit, still_named, still_valued
+from Rattle.specializer.specs.Lemmas.Prefixes use is_itself
+from Rattle.specializer.specs.Lemmas.Terms.Growing use still_below
+from Rattle.specializer.specs.Lemmas.Terms.Meanings use value_inside
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.DecodeDecoder use Decoder
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use code-Instruction as Instruction, code-Op as Op
+from Rattle.specializer_passes.specs.Lemmas.Basing use pushed_folds
+from Rattle.specializer_rules.specs.Alike use has_place
+from Rattle.specializer_rules.specs.Building use has_list, is_lasting, is_target
+from Rattle.specializer_rules.specs.Decoded use
+    AreRead, Finds, IsAt, IsFound, IsStep, NamesReached, Point, ReadsOperand
+from Rattle.specializer_rules.specs.Decoding use
+    Fact, IsTypeTerm, are_read, place_reads as place_reads_of, root_of
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Points use
+    at_next, finds_nothing, finds_then, folded_step, found_root, names_then, spelled_step,
+    still_found, term_has_layout
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Rvalues use addressed, addressed_root
+from Rattle.specializer_rules.specs.Lemmas.Scoping use place_reads
+from Rattle.specializer_rules.specs.Scoping use IsStraight
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete
+from RattleLists.Elements use at_below
+use RattleSpecializer.Code as Theory
+from RattleTables.Table use IsIn
+from native.List use length, length-map
+from std.Bool use Bool, false, false≢true, not, true
+from std.List use List, [], map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub gives_up : (d : Decoder) (is_supported : Bool)
+    → (is_supported ≡ true → d.is_supported ≡ true)
+    → Notes d (record d { is_supported = is_supported })
+gives_up d _ was = record {
+  same = (refl, refl);
+  is_supported = was;
+  sleeps = λ p. p;
+  asks = λ p. p;
+  mentioned = is_itself d.mentioned;
+  sites = is_itself d.sites;
+  types = λ _ p. p;
+  late = λ _ p. p;
+}
+
+record IsAddress (op : Theory.Op) : Type 0 where
+  place : has_place op ≡ true
+  is_plain : ¬ (op ≡ Theory.exit) × ¬ (op ≡ Theory.end_block)
+  no_target : is_target op ≡ false
+  no_list : has_list op ≡ false
+  lasts : is_lasting op ≡ true
+  straight : IsStraight op
+
+address_kind : (op : Theory.Op) → Theory.is_address op ≡ true → IsAddress op
+address_kind op is = by_op op is
+  where
+    known : (it : Theory.Op)
+        → (has_place it ≡ true)
+          × (is_target it ≡ false)
+          × (has_list it ≡ false)
+          × (is_lasting it ≡ true)
+          × IsStraight it
+        → IsAddress it
+    known _ (place, no_target, no_list, lasts, straight) = record {
+      place = place;
+      is_plain = (λ never. false≢true (ap has_place (sym never) ∙ place),
+          λ never. false≢true (ap has_place (sym never) ∙ place));
+      no_target = no_target;
+      no_list = no_list;
+      lasts = lasts;
+      straight = straight;
+    }
+
+    by_op : (it : Theory.Op) → Theory.is_address it ≡ true → IsAddress it
+    by_op Theory.field _ = known _ (refl, refl, refl, refl, (refl, refl))
+    by_op Theory.element _ = known _ (refl, refl, refl, refl, (refl, refl))
+    by_op Theory.further _ = known _ (refl, refl, refl, refl, (refl, refl))
+    by_op _ never = absurd (false≢true never)
+
+pub flagged : (step : Instruction) (ty : ℕ)
+    → (Theory.is_address (op_of step.op) ≡ true) × (step.flags ≡ flags_of (op_of step.op))
+    → let plain = record step { ty = ty } in
+      let folded = record step { ty = ty; flags = bit_or step.flags 128 } in
+      (HasFlags plain
+        × (instruction_of plain ≡ record (instruction_of step) { ty = ty; folds = false }))
+      × HasFlags folded
+      × (instruction_of folded ≡ record (instruction_of step) { ty = ty; folds = true })
+flagged step ty (is, flags) =
+    let (small, more) = by_op (op_of step.op) is in
+    ((inl flags, rw (flags, small) refl), inr (inr (is, rw flags more.0)), rw (flags, more.1) refl)
+  where
+    by_op : (op : Theory.Op)
+        → Theory.is_address op ≡ true
+        → (has_folds (flags_of op) ≡ false)
+          × ((bit_or (flags_of op) 128 ≡ flags_of op + 128)
+              × (has_folds (bit_or (flags_of op) 128) ≡ true))
+    by_op Theory.field _ = (refl, (refl, refl))
+    by_op Theory.element _ = (refl, (refl, refl))
+    by_op Theory.further _ = (refl, (refl, refl))
+    by_op _ never = absurd (false≢true never)
+
+same_step :
+    (facts : List Fact) (row : Theory.Instruction) (ty : ℕ) (folds : Bool) (base place : Mir.Place)
+    → IsStep facts row base place
+    → IsStep facts (record row { ty = ty; folds = folds }) base place
+same_step _ _ _ _ _ (Mir.field_of _ _ _) it = it
+same_step _ _ _ _ _ (Mir.element_of _ _) it = it
+same_step _ _ _ _ _ (Mir.further _ _) it = it
+same_step _ _ _ _ _ _ never = absurd never
+
+-- What follows is declined, so nothing is claimed of it.
+pub then_declined : {old new : Builder} {x y : Decoder} {Q R : Type 0} {P : Claim} (S : Claim)
+    → Step Unit R old new x y P
+    → let later = record y { is_supported = false } in
+      Step Q (IsFairValue new later (2 ^ 31)) old new x later S
+then_declined {new = new} {y = y} _ first =
+    step_then Unit (ignoring first)
+      (knowing_orderly
+        (noted new _ (gives_up y false λ never. absurd (false≢true never)) (refl, refl) refl))
+      (λ _ _ _ _ _. (tt, λ _ fair. fair))
+      λ _ _ _ setup _ _. absurd (false≢true setup.serves.is_supported)
+  where
+    knowing_orderly : {z : Decoder}
+        → Step Unit Unit new new y z (λ _ _ _ _ _. Unit)
+        → Step Unit (IsFairValue new z (2 ^ 31)) new new y z λ _ _ _ _ _. Unit
+    knowing_orderly step =
+        step_to step (λ _ _ _ _. tt) (λ _ _ (_, moved) _ _. unit_is_fair moved.orderly)
+          λ _ _ _ _ _ _. tt
+
+mod _ (b : Builder) (d : Decoder) (step : Instruction) where
+  pub left_unnamed :
+      (d.is_closed ≡ false) ⊎ (d.is_supported ≡ false)
+      → Step
+          (CanStep b d step)
+          (IsPartType b d Theory.reached)
+          b b d d
+          (NamesPart step Theory.reached (graph_of b.terms) (graph_of b.terms))
+  left_unnamed why =
+      step_to (does_nothing b d) (λ _ _ _ _. tt)
+        (λ _ _ _ _ _. record {
+          fits = λ supported. elim why [
+            | inl is_open ↦ inr (inl (is_open, inl refl))
+            | inr never ↦ absurd (false≢true (sym never ∙ supported))
+          ];
+          unnamed = λ _. refl;
+          valued = λ is_closed supported _. absurd (elim why [
+            | inl never ↦ false≢true (sym never ∙ is_closed)
+            | inr never ↦ false≢true (sym never ∙ supported)
+          ]);
+        })
+        λ _ _ _ setup _ stays. (stays,
+          λ _ _. elim why [
+            | inl is_open ↦
+                let p = setup.serves.is_open ∙ ap not is_open in
+                (inl (p, refl), λ never. absurd (false≢true (sym never ∙ p)))
+            | inr never ↦ absurd (false≢true (sym never ∙ setup.serves.is_supported))
+          ])
+
+  pub named : (terms : Terms) (ty : ℕ) (is_supported : Bool)
+      → (d.is_closed ≡ true) × (d.is_supported ≡ true)
+      → Steps b.terms terms (λ declarations. IsReached declarations b.terms terms step ty)
+        × (terms.own ≡ b.terms.own)
+      → (is_supported ≡ true → ¬ (ty ≡ no_index))
+      → let new = record b { terms = terms } in
+        let later = record d { is_supported = is_supported } in
+        Step
+          (CanStep b d step)
+          (IsPartType new later ty)
+          b new d later
+          (NamesPart step ty (graph_of b.terms) (graph_of terms))
+  named terms ty is_supported (is_closed, was) (steps, own) found = record {
+    at = λ declarations site orderly can.
+        let new = record b { terms = terms } in
+        let (table, grows, reached) = steps.at declarations orderly.sound.table in
+        let (one, _, quiet) =
+          (termed b d terms (λ _. Unit) Unit
+              (λ other it _. ((steps.at other it).0, (steps.at other it).1, tt)) own).at
+            declarations site orderly tt in
+        let notes = gives_up d is_supported λ _. was in
+        let two = remarked _ one.orderly notes (refl, refl) refl in
+        (advanced_then one two,
+          record {
+            fits = λ supported. elim (can.base.fits was) [
+              | inl small ↦ inl (
+                  stays_scalar declarations b.terms terms step ty (table, small) reached
+                    (found supported))
+              | inr (inl (never, _)) ↦ absurd (false≢true (sym never ∙ is_closed))
+              | inr (inr _) ↦ inr (inr is_closed)
+            ];
+            unnamed = λ never. absurd (false≢true (sym never ∙ is_closed));
+            valued = λ _ supported each.
+                part_has_value declarations b.terms terms step ty reached (found supported) (
+                  still_valued b new own notes step.c (grows, orderly.inside.0) can.base.valued
+                    is_closed supported each);
+          },
+          λ scope scene source watched sees serves.
+            let shut = serves.is_open ∙ ap not is_closed in
+            let in_scope : scope ≡ closed = (rw is_closed at serves.in_scope).0 in
+            let part =
+              λ (whole : Concrete) (inside : step.c < length (graph_of b.terms))
+                  (value : scene.world.frame.reading.value step.c ≡ some whole).
+                reached_part scene.world.frame b.terms terms step ty whole can.is_address
+                  (rw sees.same_program reached) (found serves.is_supported)
+                  (ap (λ it. value_in it (graph_of terms) step.c) (sym in_scope)
+                    ∙ sym (sees.reads.values step.c (still_below grows.graph inside))
+                    ∙ value) in
+            ((quiet scope scene source watched sees
+                (served_before one.orderly (refl, is_itself _) notes serves)).0,
+              λ inside. elim [
+                | inr never ↦ absurd (false≢true (sym shut ∙ never))
+                | inl (whole, value, _) ↦
+                    (inr
+                        (λ other has laid.
+                            let (own_part, has_part, lays, same) = part other (inside shut) has in
+                            (own_part, reads_closed sees ty own_part has_part, lays laid, same),
+                          shut),
+                      λ _. value_inside closed _ ty (part whole (inside shut) value).1)
+              ]));
+  }
+
+  mod _ (folds : Bool) (ty : ℕ) (terms : Terms) (later : Decoder) (row : Instruction) where
+    abbrev middle : Builder
+    middle = record b { terms = terms }
+
+    abbrev new : Builder
+    new = record b { terms = terms; out = b.out ++ [ row ] }
+
+    pub step_pushed :
+        HasFlags row
+        → instruction_of row ≡ record (instruction_of step) { ty = ty; folds = folds }
+        → Step
+            (CanStep b d step)
+            (IsPartType middle later ty)
+            b middle d later
+            (NamesPart step ty (graph_of b.terms) (graph_of terms))
+        → Step
+            (CanStep b d step)
+            (IsPointed new later folds (length b.out, ty))
+            b new d later
+            (PushesStep step folds (length b.out, ty) (graph_of b.terms) (graph_of terms))
+    step_pushed flags is names =
+        let own = instruction_of row in
+        let field = λ (get : Theory.Instruction → ℕ). ap get is in
+        let op : own.op ≡ op_of step.op = ap (λ (it : Theory.Instruction). it.op) is in
+        let kept : own.folds ≡ folds = ap (λ (it : Theory.Instruction). it.folds) is in
+        step_then (CanPush middle later row) names
+          (pushed middle later row b.stored b.is_reachable (inl refl))
+          (λ _ _ (orderly, moved) can part.
+            let kind = address_kind own.op (ap Theory.is_address op ∙ can.is_address) in
+            let base = still_base moved (λ _ p. p) step.a can.base.fair in
+            let second = λ (p : Theory.reads_b own.op ≡ true).
+              still_fair moved step.b (can.second (ap Theory.reads_b (sym op) ∙ p)) in
+            (record {
+              has_flags = flags;
+              is_plain = kind.is_plain;
+              unlinked = λ never. absurd (false≢true (sym kind.no_target ∙ never));
+              lists_last = λ never. absurd (false≢true (sym kind.no_list ∙ never));
+              fair =
+                  plain_row middle later row _ (kind.no_list, refl)
+                    (λ _. rw (field λ it. it.ty) part.fits,
+                      λ _.
+                        rw (field λ it. it.c)
+                          (still_fit b middle moved.advances.own moved.notes step.c can.base.fits))
+                    λ value listed.
+                      elim (place_reads (tables_of b.store) own value kind.place listed) [
+                        | inl first ↦ rw (first, field λ it. it.a) base.0
+                        | inr (reads, other) ↦ rw (other, field λ it. it.b) (second reads).0
+                      ];
+              known = record {
+                call = λ never. absurd (false≢true (sym kind.no_list ∙ ap has_list never));
+                other = λ never. absurd (false≢true (sym kind.no_list ∙ ap has_list never));
+                address = λ _ is_open. (field (λ it. it.ty) ∙ part.unnamed is_open,
+                    rw (field λ it. it.a, field λ it. it.c)
+                      (still_named b middle moved.advances.own moved.notes step.a step.c
+                        moved.advances.lasts (can.base.named refl)));
+                valued = λ _.
+                    rw (field λ it. it.c, field λ it. it.ty)
+                      (still_valued b middle moved.advances.own moved.notes step.c
+                          (moved.advances.terms, orderly.inside.0) can.base.valued,
+                        part.valued);
+              };
+              removable = λ never.
+                  absurd (false≢true (ap (λ it. has_place (op_of it)) (sym never) ∙ kind.place));
+              reads = ((λ never. absurd (false≢true (sym never ∙ kind.place)),
+                    λ p. rw (field λ it. it.b) (second p).1),
+                  λ _. rw (field λ it. it.a) base.1);
+            },
+              λ after made.
+                let there = made.there kind.lasts in
+                record {
+                  fair = (there, λ _. (made.straight kind.straight).1);
+                  fits = still_fit middle new after.advances.own after.notes ty part.fits;
+                  valued =
+                      still_valued middle new after.advances.own after.notes ty
+                        (after.advances.terms, moved.orderly.inside.0) part.valued;
+                  value = λ plain. (there, λ _. made.free (kind.lasts, kept ∙ plain));
+                  named = λ does _ _. inr (
+                      rw
+                        (map-append instruction_of b.out [ row ], ← length-map b.out instruction_of)
+                        (pushed_folds (state_of b).out own
+                          (ap Theory.is_address op ∙ can.is_address, kept ∙ does)));
+                }))
+          λ scene source _ setup first (expects, is_new, _) inside base place point here
+              (found, steps).
+            let world = setup.sees.is_world in
+            let serves = setup.serves.is_source in
+            let (reaches, named_too) =
+              (first here.under_way.marked).1 inside
+                (elim found.is_laid [ inl laid ↦ inl laid | inr (is_open, _) ↦ inr is_open ]) in
+            let spelled =
+              spelled_step scene world source serves point.ready point.facts own base place
+                here.at_hand (rw (field λ it. it.a, field λ it. it.c) found)
+                (subst (λ it. IsStep point.facts it base place) (sym is)
+                  (same_step point.facts (instruction_of step) ty folds base place steps))
+                (subst (NamesReached scene.world.frame) (sym is) reaches) in
+            let size = length-map b.out instruction_of in
+            (λ does.
+                let one =
+                  folded_step scene world source serves (state_of b) own place point expects
+                    (kept ∙ does) here spelled in
+                rw is_new (record {
+                  facts = one.facts;
+                  keeps = one.keeps;
+                  goes_on = one.goes_on;
+                  at_hand = one.at_hand;
+                  found = (rw (size, field λ it. it.ty) at one.found, named_too);
+                }),
+              λ plain target rest within (runs, are_read).
+                let (entry, has) = at_below (state_of b).variables target within in
+                rw (is_new, sym size)
+                  (addressed scene world source serves point rest target entry.ty
+                    (expects.variables target entry has) (state_of b) own place expects
+                    (kept ∙ plain) here (runs, are_read) spelled))
+
+abbrev pub Prepares : Projection → Instruction → Claim
+Prepares projection step scene source _ old new =
+    (base : Mir.Place) (point : Point scene.Index)
+    → IsAt scene source old point
+    → AreRead scene source point (place_reads_of (stepped base projection))
+    → Finds scene source old new point
+        λ _ facts. IsStep facts (instruction_of step) base (stepped base projection)
+
+pub step_taken :
+    {b middle new : Builder} {x y z : Decoder} (projection : Projection) (step : Instruction)
+    (folds : Bool) (to : ℕ × ℕ)
+    → Step
+        (IsPointed b x true (step.a, step.c))
+        (CanStep middle y step)
+        b middle x y
+        (Prepares projection step)
+    → Step
+        (CanStep middle y step)
+        (IsPointed new z folds to)
+        middle new y z
+        (PushesStep step folds to (graph_of middle.terms) (graph_of new.terms))
+    → middle.is_reachable ≡ b.is_reachable
+    → Step
+        (IsPointed b x true (step.a, step.c))
+        (IsPointed new z folds to)
+        b new x z
+        (TakesStep projection (step.a, step.c) folds to (graph_of b.terms) (graph_of new.terms))
+step_taken {b} {middle} projection step _ _ first second alive =
+    step_then _
+      (knowing
+        (IsBefore (graph_of b.terms) (graph_of middle.terms)
+          × (length middle.variables ≡ length b.variables))
+        first λ _ _ (_, moved) _ _. (moved.advances.terms.graph, moved.count))
+      second (λ _ _ _ _ can. (can, λ _ pointed. pointed))
+      λ scene source _ setup prepares pushes inside base.
+        let world = setup.sees.is_world in
+        let own = setup.serves.is_source in
+        let place = stepped base projection in
+        let first_part =
+          λ (point : Point scene.Index) (here : IsAt scene source (state_of b) point).
+            (prepares here.under_way.marked).0 base point here in
+        let last_part =
+          λ (point : Point scene.Index) (here : IsAt scene source (state_of b) point)
+              (are_read : AreRead scene source point (place_reads_of place))
+              (found : IsFound scene source base step.a step.c point.ready point.facts).
+            let one = first_part point here are_read in
+            pushes (λ shut. still_below (prepares here.under_way.marked).1.0 (inside shut)) base
+              place _ (at_next scene world source own one (alive ∙ here.is_reachable))
+              (still_found scene world source own _ _ one.keeps one.goes_on.among found,
+                one.found) in
+        (λ does point here are_read found.
+            let two = (last_part point here are_read found).0 does in
+            finds_then scene world source own (first_part point here are_read) two two.found,
+          λ plain target within point rest here runs are_read found.
+            names_then scene world source own (first_part point here are_read) (
+              (last_part point here are_read found).1 plain target rest
+                (omega only (within, (prepares here.under_way.marked).1.1,
+                  length-map b.variables variable_of, length-map middle.variables variable_of))
+                (runs, are_read)))
+
+mod _ (b : Builder) (d : Decoder) (address ty : ℕ) where
+  pub field_prepared : (is_supported : Bool) (variant index key : ℕ)
+      → (is_supported ≡ true
+          → (d.is_supported ≡ true) × (key / 2 ^ 16 ≡ variant) × (key % 2 ^ 16 ≡ index))
+      → let later = record d { is_supported = is_supported } in
+        let step = row_of Op.Field 41 Theory.reached address key ty in
+        Step
+          (IsPointed b d true (address, ty))
+          (CanStep b later step)
+          b b d later
+          (Prepares (Projection.Field variant index) step)
+  field_prepared is_supported _ _ _ key =
+      step_to
+        (step_then {S = Quietly} Unit (does_nothing b d)
+          (noted b _ (gives_up d is_supported λ p. (key p).0) (refl, refl) refl)
+          (λ _ _ _ _ _. (tt, λ _ _. tt))
+          λ scene _ _ _ stays _ ready Here way. stays way.marked ready Here way)
+        (λ _ _ _ _. tt)
+        (λ _ _ (orderly, moved) base _. record {
+          is_address = refl;
+          flags = refl;
+          base = record {
+            fair = still_base moved (λ _ p. p) address base.fair;
+            fits = still_fit b b refl moved.notes ty base.fits;
+            valued =
+                still_valued b b refl moved.notes ty (moved.advances.terms, orderly.inside.0)
+                  base.valued;
+            value = λ never. absurd (false≢true (sym never));
+            named = λ p.
+                still_named b b refl moved.notes address ty moved.advances.lasts (base.named p);
+          };
+          second = λ never. absurd (false≢true never);
+        })
+        λ scene source _ setup _ stays _ _ here _.
+          let (_, variant, index) = key setup.serves.is_supported in
+          finds_nothing scene setup.sees.is_world source setup.serves.is_source here stays
+            λ _ _. (refl, refl, variant, index)
+
+  pub operand_prepared :
+      {new : Builder} {later : Decoder} (projection : Projection) (op : Op) (a : Mir.Operand)
+      (value : ℕ)
+      → let step = row_of op 43 Theory.reached address value ty in
+        (Theory.is_address (op_of op) ≡ true) × (43 ≡ flags_of (op_of op))
+        → ((base : Mir.Place)
+            → (place_reads_of (stepped base projection) ≡ a ∷ place_reads_of base)
+              × ((facts : List Fact)
+                  → IsIn (value, a) facts
+                  → IsStep facts (instruction_of step) base (stepped base projection)))
+        → Step Unit
+            (IsRead b new later value)
+            b new d later
+            (λ scene source _ old now. ReadsOperand scene source old now a value)
+        → Step
+            (IsPointed b d true (address, ty))
+            (CanStep new later step)
+            b new d later
+            (Prepares projection step)
+  operand_prepared {new} _ _ a value (is_address, flags) steps read =
+      step_to read (λ _ _ _ _. tt)
+        (λ _ _ (orderly, moved) base ((_, bases), fair). record {
+          is_address = is_address;
+          flags = flags;
+          base = record {
+            fair = still_base moved bases address base.fair;
+            fits = still_fit b new moved.advances.own moved.notes ty base.fits;
+            valued =
+                still_valued b new moved.advances.own moved.notes ty
+                  (moved.advances.terms, orderly.inside.0) base.valued;
+            value = λ never. absurd (false≢true (sym never));
+            named = λ p.
+                still_named b new moved.advances.own moved.notes address ty moved.advances.lasts
+                  (base.named p);
+          };
+          second = λ _. fair;
+        })
+        λ scene source _ _ _ reads base point here are_read.
+          let (operands, is_step) = steps base in
+          let one = reads point here (
+            may_read scene source point a value λ m p.
+              first_is_read source.context m a (place_reads_of base)
+                (rw operands at (are_read m p))) in
+          record {
+            facts = one.facts;
+            keeps = one.keeps;
+            goes_on = one.goes_on;
+            at_hand = one.at_hand;
+            found = is_step one.facts one.found;
+          }
+
+  pub given_up : (folds : Bool) (P : Claim)
+      → let later = record d { is_supported = false } in
+        Step (IsPointed b d true (address, ty)) (IsPointed b later folds (2 ^ 31, ty)) b b d later P
+  given_up _ P =
+      step_to (noted b _ (gives_up d false λ never. absurd (false≢true never)) (refl, refl) refl)
+        (λ _ _ _ _. tt)
+        (λ _ _ (_, moved) _ _.
+          let fair = unit_is_fair moved.orderly in
+          record {
+            fair = (fair.0, λ never. absurd (omega only never));
+            fits = λ never. absurd (false≢true never);
+            valued = λ _ never. absurd (false≢true never);
+            value = λ _. fair;
+            named = λ _ never. absurd (false≢true never);
+          })
+        λ _ _ _ setup _ _. absurd (false≢true setup.serves.is_supported)
+
+-- ## Whole places
+
+pub place_starts :
+    {b new : Builder} {x y z : Decoder} (pointer : Mir.Operand) (ty : Ty) (value term : ℕ)
+    (folds : Bool)
+    → Step Unit
+        (IsRead b new y value)
+        b new x y
+        (λ scene source _ old now. ReadsOperand scene source old now pointer value)
+    → Step Unit
+        (IsFit new z term)
+        new new y z
+        (λ scene source _ _ _. IsTypeTerm scene.world source (ty_of ty) term × Unit {1})
+    → NamesOwn new.terms.own y z ty term × (new.is_reachable ≡ b.is_reachable)
+    → Step Unit
+        (IsPointed new z folds (value, term))
+        b new x z
+        (ReadsWholePlace (Mir.deref pointer (ty_of ty)) folds (value, term) (graph_of new.terms))
+place_starts {b} {new} pointer ty value term _ read typed (is_own, alive) =
+    step_then Unit
+      (knowing (length new.variables ≡ length b.variables) read λ _ _ (_, moved) _ _. moved.count)
+      typed
+      (λ _ _ _ _ (_, fair). (tt,
+        λ moved fits.
+          let now = still_fair moved value fair in
+          record {
+            fair = (now.0, λ small. inl (now.1 small));
+            fits = fits;
+            valued = λ _ supported.
+                own_type_has_value new.terms ty term moved.orderly.sound.table (is_own supported).1;
+            value = λ _. now;
+            named = λ _ supported is. inl (own_type_is_named _ ty term (is_own supported).1 is);
+          }))
+      λ scene source _ setup reads (is_term, _).
+        let world = setup.sees.is_world in
+        let own = setup.serves.is_source in
+        let laid = term_has_layout scene world source own (ty_of ty) term is_term in
+        let found =
+          λ (point : Point scene.Index) (here : IsAt scene source (state_of b) point)
+              (are_read : AreRead scene source point [ pointer ]).
+            (reads here.under_way.marked).0 point here
+              (may_read scene source point pointer value are_read) in
+        (λ _. laid,
+          λ _ point here are_read.
+            let one = found point here are_read in
+            record {
+              facts = one.facts;
+              keeps = one.keeps;
+              goes_on = one.goes_on;
+              at_hand = one.at_hand;
+              found =
+                  (found_root scene world source own pointer (ty_of ty) value term _ _ is_term
+                      one.at_hand one.found,
+                    λ _.
+                      own_type_inside ty term setup.orderly (is_own setup.serves.is_supported).1);
+            },
+          λ _ target within point rest here runs are_read.
+            let one = found point here are_read in
+            let (later, is) = at_below (state_of new).variables target (
+              omega only (within, (reads here.under_way.marked).1,
+                length-map b.variables variable_of, length-map new.variables variable_of)) in
+            let there = at_next scene world source own one (alive ∙ here.is_reachable) in
+            names_then scene world source own one (
+              addressed_root scene world source own _ rest target _
+                (setup.sees.foresees.expects.variables target later is) pointer (ty_of ty) value
+                there runs (one.found, laid)))
+
+base_is_read : (context : Context) (m : Locals) (base : Mir.Place) (projection : Projection)
+    → are_read context m (place_reads_of (stepped base projection)) ≡ true
+    → are_read context m (place_reads_of base) ≡ true
+base_is_read context m base (Projection.Element a) =
+    rest_is_read context m (operand_of a) (place_reads_of base)
+base_is_read context m base (Projection.Further a) =
+    rest_is_read context m (operand_of a) (place_reads_of base)
+base_is_read _ _ _ _ = λ p. p
+
+same_root :
+    (base : Mir.Place) (projection : Projection) → root_of (stepped base projection) ≡ root_of base
+same_root _ (Projection.Field _ _) = refl
+same_root _ (Projection.Element _) = refl
+same_root _ (Projection.Further _) = refl
+same_root _ Projection.Unaligned = refl
+
+pub place_grows :
+    {b middle new : Builder} {x y z : Decoder} (base : Mir.Place) (projection : Projection)
+    (from to : ℕ × ℕ) (folds : Bool)
+    → Step Unit
+        (IsPointed middle y true from)
+        b middle x y
+        (ReadsWholePlace base true from (graph_of middle.terms))
+    → Step
+        (IsPointed middle y true from)
+        (IsPointed new z folds to)
+        middle new y z
+        (TakesStep projection from folds to (graph_of middle.terms) (graph_of new.terms))
+    → middle.is_reachable ≡ b.is_reachable
+    → Step Unit
+        (IsPointed new z folds to)
+        b new x z
+        (ReadsWholePlace (stepped base projection) folds to (graph_of new.terms))
+place_grows {b} {middle} base projection _ _ _ so_far step alive =
+    step_then _
+      (knowing (length middle.variables ≡ length b.variables) so_far
+        λ _ _ (_, moved) _ _. moved.count)
+      step (λ _ _ _ _ pointed. (pointed, λ _ later. later))
+      λ scene source _ setup first takes.
+        let world = setup.sees.is_world in
+        let own = setup.serves.is_source in
+        let found =
+          λ (point : Point scene.Index) (here : IsAt scene source (state_of b) point)
+              (are_read : AreRead scene source point (place_reads_of (stepped base projection))).
+            (first here.under_way.marked).0.1 refl point here
+              λ m p. base_is_read source.context m base projection (are_read m p) in
+        (λ mark. rw (same_root base projection) ((first mark).0.0 mark),
+          λ does point here are_read.
+            let one = found point here are_read in
+            let two =
+              (takes one.found.1 base).0 does _
+                (at_next scene world source own one (alive ∙ here.is_reachable)) are_read
+                one.found.0 in
+            finds_then scene world source own one two two.found,
+          λ plain target within point rest here runs are_read.
+            let one = found point here are_read in
+            names_then scene world source own one (
+              (takes one.found.1 base).1 plain target
+                (omega only (within, (first here.under_way.marked).1,
+                  length-map b.variables variable_of, length-map middle.variables variable_of))
+                _ rest (at_next scene world source own one (alive ∙ here.is_reachable)) runs
+                are_read one.found.0))

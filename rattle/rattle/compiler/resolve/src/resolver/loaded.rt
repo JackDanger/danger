@@ -1,0 +1,528 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Loading the dependencies' interfaces, and sharing that work among the crates of a build.
+
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::collect::Source;
+use crate::definitions::crowded::Crowded;
+use crate::definitions::crowds::Crowds;
+use crate::definitions::index::Index;
+use crate::definitions::needs_of;
+use crate::definitions::paths::Paths;
+use crate::macros::known::KnownMacro;
+use crate::names::{Binding, Namespace};
+use crate::{Definitions, Error, Interface};
+use base::ItemId;
+use expansion::{SavedMacro, Writers};
+use limits::EffortConfig;
+use pool::Pool;
+use std::collections::{HashMap, HashSet};
+use memo::{Memo, Suits};
+use std::sync::Arc;
+use traits::Impls;
+use types::{Items, Library, Listings, Pair, SharedLists};
+
+/// Interfaces that are loaded once, for every crate whose dependencies start with them.
+#[derive(Clone, Drop)]
+pub struct Loaded {
+    start: Arc<Start>,
+}
+
+#[derive(Drop)]
+struct Start {
+    definitions: Definitions,
+    inherited: Arc<Inherited>,
+    for_small: Memo<(), Settled>,
+    /// These have one index, which a large crate repays.
+    for_large: Memo<(), Settled>,
+    ghost has_only_libraries: {
+        (length definitions.items.added ≡ 0) × (definitions.names.index ≡ 0)
+    },
+}
+
+/// Items that were checked, for crates to copy.
+#[derive(Drop)]
+struct Settled {
+    items: Items,
+}
+
+impl Suits<()> for Settled {
+    ghost suits = { λ _ it. length it.items.added ≡ 0 };
+}
+
+impl Settled {
+    fn of(mut items: Items) -> Self
+        requires { length items.added ≡ 0 }
+        ensures { length result.items.added ≡ 0 }
+    {
+        items.settle(&[]);
+        Settled { items }
+    }
+}
+
+/// `core` and `std`, if both are from files, and `std` leaves out the items of that `core`.
+fn pair_in(interfaces: &[Interface]) -> Option<Pair> {
+    let first = interfaces.iter().position(|it| it.is_core())?;
+    let core = interfaces.get(first)?;
+    let second = interfaces.iter().position(|it| it.is_std()
+        && it.is_from_file()
+        && it.omits_core(core))?;
+    Some(Pair {
+        first: u32::try_from(first).ok()?,
+        second: u32::try_from(second).ok()?,
+        stays_in_files: true,
+        are_compared: false,
+    })
+}
+
+/// What such a crate goes on reading.
+#[derive(Drop)]
+pub(crate) struct Inherited {
+    interfaces: Vec<Interface>,
+    index: SharedLists,
+    impls: SharedLists,
+    macros: HashSet<ItemId>,
+    writers: Writers,
+    /// Those that `writers` lacks, since these interfaces don't say which macro they name.
+    macro_names: Vec<Binding>,
+}
+
+impl Loaded {
+    /// It is `None` if they don't fit together, which each crate then reports.
+    pub fn new(interfaces: &[Interface]) -> Option<Self> {
+        Loaded::with_parts(interfaces, &[])
+    }
+
+    /// The same, where `std` was made from the interfaces at these positions.
+    pub fn with_parts(interfaces: &[Interface], parts: &[usize]) -> Option<Self> {
+        // Loading reads no limit, and each crate sets its own.
+        let mut definitions = Definitions::empty("", 1, EffortConfig::default());
+        definitions.names.reserve_shared(name_count(interfaces));
+        let libraries: Vec<&Arc<Library>> = interfaces.iter().map(|it| it.library()).collect();
+        if !definitions
+            .items
+            .start_with(&libraries, pair_in(interfaces), parts)
+            || !definitions.paths.claim_library()
+        {
+            return None;
+        }
+        for interface in interfaces {
+            interface.check_omitted(interfaces).ok()?;
+            definitions.load_names(interface, true).ok()?;
+        }
+        if definitions.colliding_item().is_some() || definitions.shared_paths_collide() {
+            return None;
+        }
+
+        definitions.names.list_for_copies();
+        let paths = std::mem::replace(&mut definitions.paths, Paths::new());
+        definitions.paths = paths.into_shared();
+        let inherited = Arc::new(Inherited::of(&definitions));
+        definitions.names.share_libraries();
+        Some(Loaded {
+            start: Arc::new(Start {
+                definitions,
+                inherited,
+                for_small: Memo::new(&()),
+                for_large: Memo::new(&()),
+            }),
+        })
+    }
+
+    /// They have the interfaces' items and names, and are of no crate.
+    pub fn definitions(&self) -> &Definitions {
+        &self.start.definitions
+    }
+
+    fn items_for(&self, sources: &[Source<'_>], is_among_others: bool) -> &Items
+        ensures { length result.now.added ≡ 0 }
+    {
+        let is_large = is_large(sources)
+            || is_among_others && byte_count(sources) > limits::BYTES_FOR_SHARED_INDEX;
+        let cell = if is_large {
+            &self.start.for_large
+        } else {
+            &self.start.for_small
+        };
+        match cell.get() {
+            Some(it) => &it.items,
+            None => &cell.fill(Settled::of(self.new_items(is_large))).items,
+        }
+    }
+
+    fn new_items(&self, has_one_index: bool) -> Items
+        ensures { length result.added ≡ 0 }
+    {
+        let interfaces = self.start.inherited.interfaces.as_slice();
+        let limits = EffortConfig::default();
+        if has_one_index {
+            let libraries: Vec<&Arc<Library>> = interfaces.iter().map(|it| it.library()).collect();
+            let mut items = Items::with_shards(1, limits);
+            // Loading these interfaces compared them.
+            let pair = pair_in(interfaces).map(|it| Pair {
+                stays_in_files: false,
+                are_compared: true,
+                ..it
+            });
+            if items.start_with(&libraries, pair, &[]) {
+                return items;
+            }
+        }
+        Items::copy_of(&self.start.definitions.items, 0, 1, limits)
+    }
+
+    /// What [`Definitions::load`] would have after the first of the dependencies, and the others. It
+    /// is `None` if those aren't these interfaces, or don't fit with the crate.
+    pub(crate) fn start<'d>(
+        &self,
+        krate: &str,
+        dependencies: &'d [Interface],
+        sources: &[Source<'_>],
+        shards: usize,
+        limits: EffortConfig,
+    ) -> Option<(Definitions, &'d [Interface])>
+        ensures { IfSome result (λ it. (length it.0.items.added ≡ 0) × (it.0.names.index ≡ 0)) }
+    {
+        let (from, inherited) = (&self.start.definitions, &self.start.inherited);
+        let first = inherited.interfaces.as_slice();
+        let (given, others) = dependencies.split_at_checked(first.len())?;
+        if !are_shared(first, given) || takes_name(first, krate) {
+            return None;
+        }
+        let mut paths = from.paths.clone();
+        if !paths.claim_crate(krate) {
+            return None;
+        }
+
+        let mut definitions = Definitions::empty(krate, shards, limits);
+        definitions.items = Items::copy_of(
+            self.items_for(sources, !others.is_empty()),
+            item_count(others),
+            shards,
+            limits,
+        );
+        definitions.names = from
+            .names
+            .copy_libraries(ItemId::root(krate), name_count(others), is_large(sources));
+        definitions.paths = paths;
+        definitions.forms = from.forms.clone();
+        definitions.macros = from.macros.clone();
+        definitions.index = Index::above(&inherited.index, shards);
+        definitions.loaded = first.to_vec();
+        definitions.inherited = Some(inherited.clone());
+        Some((definitions, others))
+    }
+}
+
+/// With the dependencies that are still to load.
+pub(super) fn first_definitions<'d>(
+    loaded: Option<&Loaded>,
+    krate: &str,
+    dependencies: &'d [Interface],
+    sources: &[Source<'_>],
+    shards: usize,
+    limits: EffortConfig,
+) -> (Definitions, &'d [Interface])
+    ensures { (length result.0.items.added ≡ 0) × (result.0.names.index ≡ 0) }
+{
+    if let Some(loaded) = loaded
+        && let Some(started) = loaded.start(krate, dependencies, sources, shards, limits)
+    {
+        return started;
+    }
+    (Definitions::empty(krate, shards, limits), dependencies)
+}
+
+fn is_large(sources: &[Source<'_>]) -> bool {
+    byte_count(sources) > limits::BYTES_FOR_OWN_NAMES
+}
+
+fn byte_count(sources: &[Source<'_>]) -> usize {
+    let mut bytes = 0usize;
+    for source in sources {
+        bytes = bytes.saturating_add(source.byte_count());
+    }
+    bytes
+}
+
+pub(super) fn shard_count(pool: &Pool, sources: &[Source<'_>]) -> usize {
+    parallel::shard_count(pool, written_count(sources))
+}
+
+pub(super) fn written_count(sources: &[Source<'_>]) -> usize {
+    let mut items = 0usize;
+    for source in sources {
+        items = items.saturating_add(source.file().items().len());
+    }
+    items
+}
+
+impl Inherited {
+    fn of(definitions: &Definitions) -> Self {
+        let (mut index, mut impls): (Vec<&Listings>, Vec<&Listings>) = (Vec::new(), Vec::new());
+        for interface in &definitions.loaded {
+            index.push(interface.index());
+            impls.push(interface.library().impls());
+        }
+
+        let (mut users, mut macro_names) = (Vec::new(), Vec::new());
+        for binding in definitions.names.modules_and_macros(0) {
+            if binding.namespace == Namespace::Macros {
+                match definitions.macro_name(binding.target.id()) {
+                    Some(name) => users.push((name, binding.name.as_str())),
+                    None => macro_names.push(binding.clone()),
+                }
+            }
+        }
+        Inherited {
+            interfaces: definitions.loaded.clone(),
+            index: SharedLists::of(&index),
+            impls: SharedLists::of(&impls),
+            macros: definitions.macros.keys().copied().collect(),
+            writers: Writers::to_share(&definitions.macros_to_add(), &users),
+            macro_names,
+        }
+    }
+}
+
+impl Definitions {
+    /// Gives an error for each interface that doesn't fit with the crate or with an earlier one.
+    /// `others` are those that it didn't start from.
+    pub(crate) fn load(&mut self, interfaces: &[Interface], others: &[Interface]) -> Vec<Error>
+        requires { (length self.old.items.added ≡ 0) × (self.old.names.index ≡ 0) }
+    {
+        self.reserve_for(others);
+        self.index.reserve(key_count(others));
+
+        let mut errors = Vec::new();
+        if !self.paths.claim_crate(self.krate.as_str()) {
+            errors.push(Error::IdCollision);
+        }
+        for interface in others {
+            if let Err(error) = interface.check_omitted(interfaces) {
+                errors.push(error);
+            } else if let Err(error) = self.load_one(interface) {
+                errors.push(error);
+            }
+        }
+        self.items.settle(&needs_of(&self.loaded));
+        for interface in interfaces {
+            self.bind_unnamed(interface);
+        }
+        errors
+    }
+
+    fn load_one(&mut self, interface: &Interface) -> Result<(), Error>
+        requires { (length self.old.items.added ≡ 0) × (self.old.names.index ≡ 0) }
+        ensures { (length self.new.items.added ≡ 0) × (self.new.names.index ≡ 0) }
+    {
+        self.load_names(interface, false)?;
+        self.index.add_library(interface.index());
+        self.crowded = Crowded::new();
+        self.crowds = Crowds::new();
+        self.load_items(interface)
+    }
+
+    fn load_names(&mut self, interface: &Interface, may_stay: bool) -> Result<(), Error>
+        requires { (length self.old.items.added ≡ 0) × (self.old.names.index ≡ 0) }
+        ensures { (length self.new.items.added ≡ 0) × (self.new.names.index ≡ 0) }
+    {
+        if interface.krate() == self.krate() {
+            return Err(Error::CrateNameTaken);
+        }
+        if interface.is_flawed() {
+            return Err(Error::Internal);
+        }
+
+        self.names.add_dependency(interface.krate());
+        if let Some(prelude) = interface.prelude() {
+            self.names.set_prelude(prelude);
+        }
+        let has_same_names = self.names.add_library(interface.names());
+
+        if interface.has_items_of(self.krate()) {
+            return Err(Error::CrateNameTaken);
+        }
+        let are_distinct = match interface.paths_in_place().filter(|_| may_stay) {
+            Some(paths) => self.paths.claim_in_place(paths),
+            None => self.paths.claim_interface(interface),
+        };
+        if !are_distinct {
+            return Err(Error::IdCollision);
+        }
+        if !has_same_names || !self.forms.add_all(interface.forms()) {
+            return Err(self.why_it_disagrees(interface));
+        }
+        for &(lang, id) in interface.library().langs() {
+            if self.items.lang(lang).unwrap_or(id) != id {
+                return Err(Error::DuplicateLangItem);
+            }
+        }
+
+        load_macros(&mut self.macros, interface)?;
+        self.loaded.push(interface.clone());
+        Ok(())
+    }
+
+    fn load_items(&mut self, interface: &Interface) -> Result<(), Error>
+        requires { (length self.old.items.added ≡ 0) × (self.old.names.index ≡ 0) }
+        ensures { (length self.new.items.added ≡ 0) × (self.new.names.index ≡ 0) }
+    {
+        if self.items.add_library(interface.library()) {
+            Ok(())
+        } else {
+            Err(self.why_it_disagrees(interface))
+        }
+    }
+
+    fn bind_unnamed(&mut self, interface: &Interface) {
+        for binding in interface.names().unnamed() {
+            self.names.bind(binding.clone());
+        }
+    }
+
+    fn reserve_for(&mut self, interfaces: &[Interface])
+        ensures {
+            (self.new.items.added ≡ self.old.items.added)
+            × (self.new.names.index ≡ self.old.names.index)
+        }
+    {
+        self.items.reserve_shared(item_count(interfaces));
+        self.names.reserve_shared(name_count(interfaces));
+    }
+
+    /// How many of the first interfaces it started from.
+    pub(crate) fn inherited_count(&self) -> usize {
+        match &self.inherited {
+            Some(it) => it.interfaces.len(),
+            None => 0,
+        }
+    }
+
+    pub(crate) fn is_inherited(&self, id: ItemId) -> bool {
+        matches!(&self.inherited, Some(it)
+            if it.interfaces.iter().any(|it| it.library().position_of(id).is_some()))
+    }
+
+    /// The same, if both started from them.
+    pub(crate) fn count_shared_with(&self, other: &Definitions) -> usize {
+        match (&self.inherited, &other.inherited) {
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => a.interfaces.len(),
+            _ => 0,
+        }
+    }
+
+    /// If it started from these, every id that may have a path here and none there.
+    pub fn ids_beyond(&self, loaded: &Loaded) -> Option<Vec<ItemId>> {
+        if !Arc::ptr_eq(self.inherited.as_ref()?, &loaded.start.inherited) {
+            return None;
+        }
+
+        let mut ids = self.paths.unshared_ids();
+        for library in self.items.libraries().iter().skip(self.inherited_count()) {
+            ids.extend_from_slice(library.ids());
+        }
+        for item in self.items.added() {
+            ids.push(item.id());
+        }
+        Some(ids)
+    }
+
+    /// The trait solver's index of the items.
+    pub(crate) fn impls_in_parallel(&self, pool: &Pool) -> Impls {
+        let mut impls = match &self.inherited {
+            Some(it) if let Some(others) = self.items.libraries().get(it.interfaces.len()..) =>
+                Impls::above(&it.impls, others, &self.items, pool),
+            _ => Impls::in_parallel(&self.items, pool),
+        };
+        impls.record_in(self.index.asked());
+        impls
+    }
+
+    /// The dependencies' macros that may write items. This comes before the crate has any.
+    pub(crate) fn loaded_writers(&self) -> Writers {
+        let (mut writers, mut bindings) = match &self.inherited {
+            Some(it) => (it.writers.clone(), it.macro_names.iter().collect()),
+            None => (Writers::new(), Vec::new()),
+        };
+        for (name, rules) in self.macros_to_add() {
+            writers.add(name, rules);
+        }
+
+        bindings.append(&mut self.names.modules_and_macros(self.inherited_count()));
+        for binding in bindings {
+            if binding.namespace == Namespace::Macros
+                && let Some(name) = self.macro_name(binding.target.id())
+            {
+                writers.add_user(name, binding.name.as_str());
+            }
+        }
+        writers
+    }
+
+    /// Each that it didn't start from, with its name.
+    fn macros_to_add(&self) -> Vec<(&str, &SavedMacro)> {
+        let mut named = Vec::new();
+        for (id, rules) in self.macros.iter() {
+            if !matches!(&self.inherited, Some(it) if it.macros.contains(id))
+                && let Some(name) = self.macro_name(*id)
+                && let Some(saved) = rules.as_saved()
+            {
+                named.push((name, saved));
+            }
+        }
+        named
+    }
+}
+
+fn are_shared(these: &[Interface], those: &[Interface]) -> bool {
+    these
+        .iter()
+        .zip(those.iter())
+        .all(|(a, b)| a.is_shared_with(b))
+}
+
+fn takes_name(interfaces: &[Interface], krate: &str) -> bool {
+    interfaces
+        .iter()
+        .any(|it| it.krate() == krate || it.has_items_of(krate))
+}
+
+fn item_count(interfaces: &[Interface]) -> usize {
+    let mut count = 0usize;
+    for interface in interfaces {
+        count = count.saturating_add(interface.library().len());
+    }
+    count
+}
+
+fn name_count(interfaces: &[Interface]) -> usize {
+    let mut count = 0usize;
+    for interface in interfaces {
+        count = count.saturating_add(interface.bindings().len());
+    }
+    count
+}
+
+fn key_count(interfaces: &[Interface]) -> usize {
+    let mut count = 0usize;
+    for interface in interfaces {
+        count = count.saturating_add(interface.index().len());
+    }
+    count
+}
+
+fn load_macros(
+    macros: &mut HashMap<ItemId, Arc<KnownMacro>>,
+    interface: &Interface,
+) -> Result<(), Error> {
+    for (id, rules) in KnownMacro::each_of(interface.macros()) {
+        if matches!(macros.get(&id), Some(copy) if !copy.is_same(&rules)) {
+            return Err(Error::StaleInterface);
+        }
+        macros.insert(id, Arc::new(rules));
+    }
+    Ok(())
+}

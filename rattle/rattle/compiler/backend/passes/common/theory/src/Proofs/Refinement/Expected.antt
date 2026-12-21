@@ -1,0 +1,111 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the machine answers about a program's statics and storage, whatever it has done before.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Expressions use scalar_value
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, find_static, load
+from RattleLanguage.Syntax use Constant, Static, StaticId, Ty, scalar_constant
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Declarations, Environment, instantiate
+from RattleLanguage.Value use BlockId, Pointer, Value, to_block
+from RattleMachine.Statics use Placement, value_of_constant
+from native.List use get_elem?
+from std.Bool use false
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub context_for : Declarations → Environment → Context
+context_for declarations terms = record { declarations = declarations; environment = terms }
+
+-- Nothing can write the static, and it starts as a scalar.
+pub record IsFixed (declarations : Declarations) (item : Static) (layout : Layout) : Type 0 where
+  pub read_only : item.writable ≡ false
+  pub terms : Environment
+  pub has_terms :
+      instantiate declarations (record { parameter_count = 0; terms = item.terms }) [] ≡ some terms
+  pub has_layout : type_layout (context_for declarations terms) item.type ≡ some layout
+  pub ty : Ty
+  pub bits : ℕ
+  pub is_scalar : item.initial ≡ scalar_constant ty bits
+
+abbrev pub Expectation : Type 1
+Expectation = (o : MemoryOp) → MemoryAnswer o → Type 0
+
+-- The static has this layout.
+pub record IsLaid (declarations : Declarations) (item : Static) (layout : Layout) : Type 0 where
+  pub terms : Environment
+  pub has_terms :
+      instantiate declarations (record { parameter_count = 0; terms = item.terms }) [] ≡ some terms
+  pub has_layout : type_layout (context_for declarations terms) item.type ≡ some layout
+
+-- The constant has this value, wherever the statics and functions that it names are placed.
+abbrev pub Denotes : Context → Constant → Value → Type 0
+Denotes context c value =
+    (program : Program) × (placement : Placement program.declarations.target) × (inside : StaticId)
+    × (value_of_constant program placement inside context c ≡ some value)
+
+-- Where each static starts in one run, if that is told.
+abbrev pub Begins : Type 0
+Begins = Option (StaticId → ℕ)
+
+abbrev pub IfTold : Begins → ((StaticId → ℕ) → Type 0) → Type 0
+IfTold none _ = Unit
+IfTold (some start) P = P start
+
+-- The bytes are a part of the static's first value.
+pub record IsPart (declarations : Declarations) (item : Static) (layout : Layout)
+    (terms : Environment) (start address size : ℕ) (bytes : Bytes) : Type 0 where
+  pub value : Value
+  pub denotes : Denotes (context_for declarations terms) item.initial value
+  pub nans : ℕ
+  pub whole : Bytes
+  pub encodes : layout.encode nans value ≡ some whole
+  pub each : (i : ℕ)
+      → i < size
+      → (start ≤ address)
+        × (address + size ≤ start + layout.size)
+        × (bytes i ≡ whole (address - start + i))
+
+-- A static's block has its position for an id and an address that fits a pointer.
+-- Loading all of a fixed one gives its value. Storage ends inside the address space.
+-- Where the starts are told, a static has a layout, and a load from a read-only one gives a part of
+-- its first value.
+abbrev pub Expecting : Begins → Declarations → List Static → Expectation
+Expecting begins declarations statics (find_static id) pointer =
+    (position : BlockId) (item : Static)
+    → get_elem? statics position ≡ some item
+    → item.id ≡ id
+    → (pointer.provenance ≡ to_block position)
+      × (pointer.address < address_space declarations.target)
+      × IfTold begins λ start.
+        (pointer.address ≡ start item.id) × (layout : Layout) × IsLaid declarations item layout
+Expecting begins declarations statics (load pointer size _) bytes =
+    (position : BlockId) (item : Static) (layout : Layout)
+    → pointer.provenance ≡ to_block position
+    → get_elem? statics position ≡ some item
+    → ((it : IsFixed declarations item layout)
+        → layout.size ≡ size
+        → layout.decode bytes ≡ scalar_value (context_for declarations it.terms) it.ty it.bits)
+      × IfTold begins λ start.
+        item.writable ≡ false
+        → (it : IsLaid declarations item layout)
+        → IsPart declarations item layout it.terms (start item.id) pointer.address size bytes
+Expecting _ declarations _ (allocate_stack size _) pointer =
+    pointer.address + size < address_space declarations.target
+Expecting _ _ _ _ _ = Unit
+
+abbrev pub Expected : Declarations → List Static → Expectation
+Expected = Expecting none
+
+abbrev pub BoundsStorage : Declarations → Expectation → Type 0
+BoundsStorage declarations Expects =
+    (size align : ℕ) (pointer : Pointer)
+    → Expects (allocate_stack size align) pointer
+    → pointer.address + size < address_space declarations.target

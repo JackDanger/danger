@@ -1,0 +1,183 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A build names each function that a pass gives up on, and no other. Two deep recursions go
+//! into the folder that the argument names, and have to run.
+
+use o3_sources::Builder;
+
+const START: &str = "#![dialect(Rust)]
+#[inline(never)] fn g(k: u64) -> u64 { k.rotate_left(3) }
+fn main() -> u8 { f(g(1)) as u8 }
+";
+
+/// It recurses 2,048 deep.
+const DEEP_START: &str = "#![dialect(Rust)]
+#[inline(never)] fn g(k: u64) -> u64 { k.rotate_left(3) }
+fn main() -> u8 { (f(g(256)) == 0) as u8 }
+";
+
+const PLAIN: &str = "#[inline(never)] fn f(x: u64) -> u64 { g(x) ^ 1 }";
+
+const UPCAST: &str = "trait Low { fn id(&self) -> u64; }
+trait High: Low {}
+struct Word(u64);
+impl Low for Word { fn id(&self) -> u64 { self.0 } }
+impl High for Word {}
+#[inline(never)] fn f(x: u64) -> u64 {
+    let word = Word(x);
+    let high: &dyn High = &word;
+    let low: &dyn Low = high;
+    low.id()
+}";
+
+/// Each call nests the type once more, so some call has to stay generic.
+const GROWING: &str = "#[inline(never)] fn nest<T: Copy>(it: T, left: u64) -> u64 {
+    if left == 0 { 0 } else { nest((it, it), left - 1) ^ left }
+}
+#[inline(never)] fn f(x: u64) -> u64 { nest(x, x & 7) }";
+
+const FORCED_CYCLE: &str = "#[inline(always)] fn down(x: u64) -> u64 {
+    if x < 9 { x } else { g(down(x / 2)) }
+}
+#[inline(never)] fn f(x: u64) -> u64 {
+    let mut t = x;
+    while t > 5 { t = down(t) / 2; }
+    t
+}";
+
+/// The copy for `u64` is planned, and then has no layout.
+const HUGE: &str = "#[inline(never)] fn fill<T: Copy>(it: T, x: u64) -> u64 {
+    let all = [it; 1 << 61];
+    all.len() as u64 ^ x
+}
+#[inline(never)] fn f(x: u64) -> u64 { fill(x, x) }";
+
+fn main() {
+    let samples = [
+        ("plain", String::from(PLAIN)),
+        ("upcast", String::from(UPCAST)),
+        ("growing", String::from(GROWING)),
+        ("huge", String::from(HUGE)),
+        ("long", calls(12_000, 0)),
+        ("long and deep", calls(12_000, 500)),
+        ("many arguments", arguments(257)),
+        ("outgrown", outgrown(257)),
+        ("forced", forced(400)),
+        ("forced cycle", String::from(FORCED_CYCLE)),
+    ];
+    let (mut one, mut several) = (Builder::new(1), Builder::new(3));
+    for (name, function) in &samples {
+        let source = format!("{START}{function}");
+        let notes = one.whole(&source);
+        assert!(notes == several.whole(&source), "threads don't matter");
+        let own: Vec<String> = notes
+            .iter()
+            .filter(|it| it.contains("app::"))
+            .cloned()
+            .collect();
+        assert!(own == one.own_crate(&source), "nor does the scope");
+
+        println!("{name}:");
+        for note in &notes {
+            println!("  {}", without_hashes(note));
+        }
+    }
+
+    let Some(folder) = std::env::args().nth(1) else {
+        return;
+    };
+    for (name, function) in [("outgrown", outgrown(257)), ("crowded", nested(7))] {
+        let (bytes, _) = one.executable(&format!("{DEEP_START}{function}"));
+        let is_written = std::fs::write(&format!("{folder}/{name}"), &bytes).is_ok();
+        println!("{name}: {is_written}");
+    }
+}
+
+fn calls(count: usize, depth: usize) -> String {
+    let mut text = String::from("#[inline(never)] fn f(x: u64) -> u64 { let mut t = x;");
+    text.push_str(&"if x != 0 {".repeat(depth));
+    for i in 0..count {
+        text.push_str(&format!("t = g(t ^ {i});"));
+    }
+    text.push_str(&"}".repeat(depth));
+    text.push_str("t }");
+    text
+}
+
+fn last(count: usize) -> String {
+    let mut text = String::from("#[inline(never)] fn last(");
+    for i in 0..count {
+        text.push_str(&format!("_a{i}: u64, "));
+    }
+    text.push_str("x: u64) -> u64 { x }");
+    text
+}
+
+fn arguments(count: usize) -> String {
+    let mut text = last(count);
+    text.push_str("#[inline(never)] fn f(x: u64) -> u64 { last(");
+    text.push_str(&"x, ".repeat(count));
+    text.push_str("x) }");
+    text
+}
+
+/// A recursion that O3 declines for its call, with many locals from what it inlines.
+fn outgrown(count: usize) -> String {
+    let mut text = last(count);
+    text.push_str("#[inline(always)] fn mix(k: u64, n: u64) -> u64 { let mut t = k;");
+    text.push_str(&"t = (t ^ n).rotate_left(5) ^ (t >> 3);".repeat(12));
+    text.push_str("t } #[inline(never)] fn f(x: u64) -> u64 { if x == 0 { return last(");
+    text.push_str(&"x, ".repeat(count));
+    text.push_str("x); } let mut t = f(x - 1);");
+    text.push_str(&"t = mix(t, x);".repeat(60));
+    text.push_str("t }");
+    text
+}
+
+/// A recursion that wraps a word in enums this deep, and unwraps it. Their parts multiply.
+fn nested(depth: usize) -> String {
+    let (mut types, mut body) = (String::from("type T0 = u64;"), String::from("let v0 = x;"));
+    for i in 1..=depth {
+        let inner = i - 1;
+        types.push_str(&format!("#[derive(Clone, Copy)] enum T{i} {{ A(T{inner}), B(T{inner}) }}"));
+        body.push_str(&format!(
+            "let v{i} = if x >> {inner} & 1 == 0 {{ T{i}::A(v{inner}) }} else {{ T{i}::B(v{inner}) }};"
+        ));
+    }
+    body.push_str(&format!("let w{depth} = v{depth};"));
+    for i in (1..=depth).rev() {
+        let inner = i - 1;
+        body.push_str(&format!(
+            "let w{inner} = match w{i} {{ T{i}::A(it) => {{ t ^= 1; it }} T{i}::B(it) => {{ t ^= 3; it }} }};"
+        ));
+    }
+    format!(
+        "{types} #[inline(never)] fn f(x: u64) -> u64 {{
+            if x == 0 {{ return 0; }} let mut t = f(x - 1) & 1; {body} t ^ w0 }}"
+    )
+}
+
+/// A loop with this many arms, each of which calls a function that asks to be inlined.
+fn forced(count: usize) -> String {
+    let mut text = String::from("#[inline(always)] fn mix(k: u64, n: u64) -> u64 { let mut t = k;");
+    text.push_str(&"t = (t ^ n).rotate_left(5) ^ (t >> 3);".repeat(8));
+    text.push_str(
+        "t } #[inline(never)] fn f(x: u64) -> u64 { let mut t = x; while t > 5 { match t & 1023 {",
+    );
+    for i in 0..count {
+        text.push_str(&format!("{i} => t = mix(t, x) >> 1,"));
+    }
+    text.push_str("_ => t >>= 1 } } t }");
+    text
+}
+
+/// A copy's name ends in a hash of its arguments.
+fn without_hashes(note: &str) -> String {
+    let mut parts = note.split('#');
+    let mut text = String::from(parts.next().unwrap_or(""));
+    for part in parts {
+        text.push_str(part.trim_start_matches(|it: char| it.is_ascii_hexdigit()));
+    }
+    text
+}

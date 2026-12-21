@@ -1,0 +1,337 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps by which values are read and written.
+
+from Prim.Native.Nat use bit_or, max, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Run
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Addr, BinOp, Operand as Word
+use Rattle.o3_tracking.specs.Homes
+from Rattle.to_mid.specs.Internal.Moves use
+    AreDisjoint, CanAssign, CanRead, CanWrite, IsKnown, IsReadable, Moves, Nowhere, Part, byte_of,
+    is_in_area, nothing, pieces_from
+from Rattle.to_mid.specs.Internal.Temporaries use
+    Computes, ComputesWhen, World, address_at, count, is_earlier_address
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.types use
+    builder-Builder as Builder, value-Piece as Piece, value-Source as Source, value-Value as Value
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleLanguage.Bytes use in_range, overlap, range
+from RattleLanguage.Options use any, is_some
+from RattleLemmas.Memory use store_bytes
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option as prelude-Option, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- The value exists and ends below 2^32.
+abbrev pub IsChecked : Builder → Value → Type 0
+IsChecked builder value = IsKnown builder value × (value.start + value.size < 2 ^ 32)
+
+abbrev pub AreChecked : Builder → List Part → Type 0
+AreChecked builder parts =
+    (k : ℕ) (part : Part)
+    → get_elem? parts k ≡ some part
+    → IsChecked builder part.1 × (part.0 + part.1.size < 2 ^ 32)
+
+abbrev pub AreSmall : List Part → Type 0
+AreSmall parts =
+    (k : ℕ) (part : Part)
+    → get_elem? parts k ≡ some part
+    → (part.1.start + part.1.size < 2 ^ 32) × (part.0 + part.1.size < 2 ^ 32)
+
+abbrev pub IsSmall : Piece → Type 0
+IsSmall piece = (piece.size ≤ 8) × (piece.offset + piece.size < 2 ^ 32)
+
+abbrev pub IsOverlap : (start size other other_size first shared : ℕ) → Type 0
+IsOverlap start size other other_size first shared =
+    start + size < 2 ^ 32
+    → other + other_size < 2 ^ 32
+    → (first ≡ max start other) × (shared ≡ min (start + size) (other + other_size) - first)
+
+abbrev pub IsSlice : Value → (offset size : ℕ) (result : Value) → Type 0
+IsSlice value offset size result =
+    (result.source ≡ value.source)
+    × (result.size ≡ size)
+    × (value.start + offset < 2 ^ 32 → result.start ≡ value.start + offset)
+
+abbrev pub widest : (bytes : ℕ) → Width
+widest bytes =
+    cond (ltb bytes 2) Width.W8
+      (cond (ltb bytes 4) Width.W16 (cond (ltb bytes 8) Width.W32 Width.W64))
+
+pub record IsWidest (bytes : ℕ) (width : Width) : Type 0 where
+  pub fits : 0 < bytes → Words.bytes_in width ≤ bytes
+  pub if_four : bytes ≡ 4 → width ≡ Width.W32
+  pub if_eight : bytes ≡ 8 → width ≡ Width.W64
+  pub value : width ≡ widest bytes
+
+abbrev pub in_registers : Value → Bool
+in_registers value = elim value.source [ Source.Memory _ ↦ false | _ ↦ true ]
+
+-- ## Reading
+
+abbrev pub shifted_by : BinOp → (word bytes : ℕ) → ℕ
+shifted_by operator word bytes =
+    cond (eqb bytes 0) word (Words.binary operator Size.S64 word (8 * bytes))
+
+abbrev pub so_far : Regs → prelude-Option Word → ℕ
+so_far regs (Some word) = operand regs word
+so_far _ None = 0
+
+abbrev pub of_pieces : Run → (start size : ℕ) → Value
+of_pieces run start size = record { source = Source.Pieces run; start = start; size = size }
+
+-- The word has the first of these bytes, and no others.
+pub record HasBytes (size : ℕ) (byte : ℕ → ℕ) (word : ℕ) : Type 0 where
+  pub is_clean : word < 256 ^ size
+  pub each : (i : ℕ) → i < size → word_bytes word i ≡ byte i
+
+mod _ (world : World) (regs : Regs) where
+  abbrev pub HasPieces : Run → (start size done word : ℕ) → Type 0
+  HasPieces run start size done word =
+      let value = of_pieces run start size in
+      IsReadable world regs value
+      → size ≤ 8
+      → start + size < 2 ^ 32
+      → HasBytes size
+          (λ i.
+            Words.or_zero
+              (Homes.piece_byte (take done (pieces_from world.pieces value)) regs (start + i)))
+          word
+
+  abbrev pub CanLoad : Addr → (size : ℕ) → Type 0
+  CanLoad start size = CanRead world (address_at world regs start) size × AreBytes world.memory.at
+
+  abbrev pub HasLoaded : Addr → (size done word : ℕ) → Type 0
+  HasLoaded start size done word =
+      CanLoad start size
+      → size ≤ 8
+      → HasBytes done (λ i. world.memory.at (address_at world regs start + i)) word
+
+  abbrev pub AreReadable : List Part → Type 0
+  AreReadable parts =
+      (k : ℕ) (part : Part) → get_elem? parts k ≡ some part → IsReadable world regs part.1
+
+  abbrev pub AreSeparate : List Part → Type 0
+  AreSeparate parts =
+      (i j : ℕ) (a b : Part)
+      → get_elem? parts i ≡ some a
+      → get_elem? parts j ≡ some b
+      → i < j
+      → overlap (range a.0 a.1.size) (range b.0 b.1.size) ≡ false
+
+  -- Of the first parts, the bytes that fall in the piece.
+  pub record IsGathered (own : Piece) (parts : List Part) (done : ℕ) (joined : prelude-Option Word)
+      : Type 0 where
+    pub is_clean : so_far regs joined < 256 ^ own.size
+    pub is_empty : (i : ℕ)
+        → ((k : ℕ) (part : Part)
+            → k < done
+            → get_elem? parts k ≡ some part
+            → in_range (range part.0 part.1.size) (own.offset + i) ≡ false)
+        → word_bytes (so_far regs joined) i ≡ 0
+    pub each : (k : ℕ) (part : Part) (at i n : ℕ)
+        → k < done
+        → get_elem? parts k ≡ some part
+        → (at < part.1.size) × (i < own.size) × (part.0 + at ≡ own.offset + i)
+        → ¬ (joined ≡ None)
+          × (byte_of world regs part.1 at ≡ some n → word_bytes (so_far regs joined) i ≡ n)
+
+-- The piece that holds a word.
+pub record IsForWord (world : World) (regs : Regs) (fresh first : ℕ) (words : List Word) (i : ℕ)
+    : Type 0 where
+  pub piece : Piece
+  pub word : Word
+  pub is_listed : get_elem? world.pieces (first + i) ≡ some piece
+  pub is_word : get_elem? words i ≡ some word
+  pub is_placed : (piece.offset ≡ 8 * i) × (piece.size ≡ 8)
+  pub holds : regs piece.reg.id ≡ operand regs word
+  pub origin : (fresh ≤ piece.reg.id) ⊎ (word ≡ Word.Reg piece.reg)
+
+mod _ (old new : Builder) where
+  abbrev pub JoinsSome : List Word → (done : ℕ) → Type 0
+  JoinsSome words done =
+      (length new.pieces ≡ length old.pieces + done)
+      × ComputesWhen old new (λ _ _. Unit)
+          λ world regs.
+            (i : ℕ) → i < done → IsForWord world regs (count old) (length old.pieces) words i
+
+  abbrev pub Extracts : Piece → (skipped count : ℕ) (result : Word) → Type 0
+  Extracts piece skipped count result =
+      Computes old new (λ _. true)
+        λ regs.
+          regs piece.reg.id < 256 ^ piece.size
+          → piece.size ≤ 8
+          → 0 < count
+          → skipped + count ≤ piece.size
+          → operand regs result ≡ regs piece.reg.id / 256 ^ skipped % 256 ^ count
+
+  abbrev pub Adds : prelude-Option Word → (offset : ℕ) (bytes result : Word) → Type 0
+  Adds joined offset bytes result =
+      Computes old new (λ _. true)
+        λ regs.
+          (count : ℕ)
+          → so_far regs joined < 2 ^ 64
+          → operand regs bytes < 256 ^ count
+          → 0 < count
+          → offset + count ≤ 8
+          → operand regs result ≡ bit_or (so_far regs joined) (operand regs bytes * 256 ^ offset)
+
+  abbrev pub ReadsPieces : Run → (start size done : ℕ) → prelude-Option Word → Type 0
+  ReadsPieces run start size done joined =
+      ComputesWhen old new (λ _ _. Unit)
+        λ world regs. HasPieces world regs run start size done (so_far regs joined)
+
+  abbrev pub ReadsMemory : Addr → (size done : ℕ) → prelude-Option Word → Type 0
+  ReadsMemory start size done joined =
+      ComputesWhen old new (λ world regs. CanLoad world regs start size)
+        λ world regs. HasLoaded world regs start size done (so_far regs joined)
+
+  abbrev pub Gathers : Piece → List Part → (done : ℕ) → prelude-Option Word → Type 0
+  Gathers own parts done joined =
+      IsSmall own
+      → AreSmall parts
+      → ComputesWhen old new (λ world regs. AreReadable world regs parts)
+          λ world regs.
+            AreReadable world regs parts
+            → AreSeparate world regs parts
+            → IsGathered world regs own parts done joined
+
+  -- ## Writing
+
+  abbrev pub WritesTo :
+      Addr
+      → (size : ℕ) (Needs : World → Regs → Type 0) (Gives : World → Regs → Regs → Bytes → Type 0)
+      → Type 0
+  WritesTo to size Needs Gives =
+      (new.depth ≡ old.depth)
+      × Moves old new nothing
+          (λ world regs it. in_range (range (address_at world regs to) size) it ≡ true) Needs Gives
+
+  abbrev pub StoresWord : Width → Addr → Word → Type 0
+  StoresWord width to word =
+      WritesTo to (Words.bytes_in width)
+        (λ world regs. CanWrite world (address_at world regs to) (Words.bytes_in width))
+        λ world regs _ new_bytes.
+          new_bytes ≡ store_bytes world.memory.at (Words.bytes_in width) (address_at world regs to)
+            (operand regs word)
+
+  abbrev pub CopiesWhen : (MayOverlap : Type 0) (to from : Addr) (size : ℕ) → Type 0
+  CopiesWhen MayOverlap to from size =
+      WritesTo to size
+        (λ world regs.
+          CanLoad world regs from size
+          × CanWrite world (address_at world regs to) size
+          × (MayOverlap
+              ⊎ AreDisjoint (address_at world regs from) (address_at world regs to) size size))
+        λ world regs _ new_bytes.
+          (i : ℕ)
+          → i < size
+          → new_bytes (address_at world regs to + i)
+            ≡ world.memory.at (address_at world regs from + i)
+
+  abbrev pub CopiesMemory : (to from : Addr) (size : ℕ) → Type 0
+  CopiesMemory to from = CopiesWhen (is_in_area to ≡ is_in_area from) to from
+
+  abbrev pub CopiesApart : (to from : Addr) (size : ℕ) → Type 0
+  CopiesApart = CopiesWhen ⊥
+
+  -- The bytes that are done have the value's.
+  abbrev pub WritesSome : Addr → Value → (IsDone : World → Regs → ℕ → Type 0) → Type 0
+  WritesSome to value IsDone =
+      WritesTo to value.size
+        (λ world regs.
+          IsReadable world regs value × CanWrite world (address_at world regs to) value.size)
+        λ world regs _ new_bytes.
+          (i n : ℕ)
+          → i < value.size
+          → IsDone world regs i
+          → byte_of world regs value i ≡ some n
+          → new_bytes (address_at world regs to + i) ≡ n
+
+  abbrev pub WritesWords : Addr → Value → (done : ℕ) → Type 0
+  WritesWords to value done = WritesSome to value λ _ _ i. i < done
+
+  abbrev pub WritesPieces : Addr → Value → (done : ℕ) → Type 0
+  WritesPieces to value done = WritesSome to value λ world regs i.
+      is_some (Homes.piece_byte (take done (pieces_from world.pieces value)) regs (value.start + i))
+      ≡ true
+
+  abbrev pub WritesAll : Addr → Value → Type 0
+  WritesAll to value =
+      IsChecked old value
+      → is_earlier_address (count old) to ≡ true
+      → in_registers value ≡ true
+      → WritesSome to value λ _ _ _. Unit
+
+  -- The piece gets the parts' bytes.
+  abbrev pub Fills : Piece → List Part → Type 0
+  Fills own parts =
+      IsSmall own
+      → AreChecked old parts
+      → (new.depth ≡ old.depth)
+        × Moves old new (λ _ register. eqb own.reg.id register) Nowhere
+            (λ world regs. AreReadable world regs parts × AreSeparate world regs parts)
+            λ world regs new_regs new_bytes.
+              (new_bytes ≡ world.memory.at)
+              × (new_regs own.reg.id < 256 ^ own.size)
+              × ((k : ℕ) (part : Part) (at i n : ℕ)
+                  → get_elem? parts k ≡ some part
+                  → (at < part.1.size) × (i < own.size) × (part.0 + at ≡ own.offset + i)
+                  → byte_of world regs part.1 at ≡ some n
+                  → word_bytes (new_regs own.reg.id) i ≡ n)
+
+  -- The first pieces of the home have the parts' bytes.
+  abbrev pub FillsPieces : Run → List Part → (done : ℕ) → Type 0
+  FillsPieces run parts done =
+      (size : ℕ)
+      → let home = of_pieces run 0 size in
+        IsKnown old home
+        → AreChecked old parts
+        → (new.depth ≡ old.depth)
+          × Moves old new
+              (λ table register.
+                any (λ (it : Homes.Piece). eqb it.register register)
+                  (take done (pieces_from table home)))
+              Nowhere (λ world regs. CanAssign world regs home parts)
+              λ world regs new_regs new_bytes.
+                (new_bytes ≡ world.memory.at)
+                × ((index : ℕ) (own : Homes.Piece)
+                    → index < done
+                    → get_elem? (pieces_from world.pieces home) index ≡ some own
+                    → (new_regs own.register < 256 ^ own.size)
+                      × ((k : ℕ) (part : Part) (at i n : ℕ)
+                          → get_elem? parts k ≡ some part
+                          → (at < part.1.size) × (i < own.size) × (part.0 + at ≡ own.offset + i)
+                          → byte_of world regs part.1 at ≡ some n
+                          → word_bytes (new_regs own.register) i ≡ n))
+
+  -- The first parts are in their places.
+  abbrev pub WritesParts : Addr → List Part → (done : ℕ) → Type 0
+  WritesParts start parts done =
+      (size : ℕ)
+      → let home : Value = record { source = Source.Memory start; start = 0; size = size } in
+        IsChecked old home
+        → AreChecked old parts
+        → WritesTo start size (λ world regs. CanAssign world regs home parts)
+            λ world regs _ new_bytes.
+              ((k : ℕ) (part : Part) (i n : ℕ)
+                → k < done
+                → get_elem? parts k ≡ some part
+                → i < part.1.size
+                → byte_of world regs part.1 i ≡ some n
+                → new_bytes (address_at world regs start + part.0 + i) ≡ n)
+              × ((at : ℕ)
+                  → ((k : ℕ) (part : Part)
+                      → k < done
+                      → get_elem? parts k ≡ some part
+                      → in_range (range (address_at world regs start + part.0) part.1.size) at
+                        ≡ false)
+                  → new_bytes at ≡ world.memory.at at)

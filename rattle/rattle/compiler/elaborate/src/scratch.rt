@@ -1,0 +1,152 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Memory that is reused from one body to the next.
+
+ghost { from Rattle.elaborate.specs.Internal.Drafting use IsWhole };
+
+use crate::Elaborated;
+use crate::closures::shapes::Shape;
+use crate::context::answers::Answers;
+use crate::draft::Draft;
+use crate::emit::Emitter;
+use crate::emit::location::Locations;
+use crate::typed_body::Form;
+use crate::writer::dyn_calls::DynCall;
+use crate::writer::Writer;
+use base::ItemId;
+use body::Function;
+use types::Ty;
+
+/// Keep one for each thread.
+#[derive(Drop)]
+pub struct Scratch {
+    /// None before the first body, and while a context has it.
+    pub(crate) memory: Option<Box<Memory>>,
+    pub(crate) emitter: Emitter,
+    entries_per_spare: usize,
+    pub(crate) unwinds: bool,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        Scratch {
+            memory: None,
+            emitter: Emitter::new(),
+            entries_per_spare: limits::ENTRIES_PER_SPARE,
+            unwinds: false,
+        }
+    }
+
+    /// The memory of a body with more than this many steps or types isn't reused.
+    pub fn entries_per_spare(&self) -> usize {
+        self.entries_per_spare
+    }
+
+    pub fn set_entries_per_spare(&mut self, count: usize) {
+        self.entries_per_spare = count;
+    }
+
+    pub fn set_unwinds(&mut self, unwinds: bool) {
+        self.unwinds = unwinds;
+    }
+
+    /// Whether a name that a macro wrote is marked as such, which it is at first.
+    pub fn set_marks_names(&mut self, marks: bool) {
+        self.emitter.marks_names = marks;
+    }
+
+    /// From now on, operations have these locations.
+    pub fn set_locations(&mut self, all: Locations) {
+        let mut memory = match self.memory.take() {
+            Some(memory) => memory,
+            None => Box::new(Memory::new()),
+        };
+        memory.locations = all;
+        self.memory = Some(memory);
+    }
+
+    /// Takes back the memory of bodies that have been lowered.
+    pub fn recycle(&mut self, all: Elaborated) {
+        for (_, body) in all.bodies {
+            if let Form::Function(function) = body.into_form()
+                && entries_of(&function) <= self.entries_per_spare
+                && let Some(memory) = &mut self.memory
+            {
+                memory.writer.recycle(self.emitter.recycle(function));
+            }
+        }
+    }
+}
+
+fn entries_of(function: &Function) -> usize {
+    let steps = function.on_cancel().end().index();
+    steps.max(function.table().len()) as usize
+}
+
+/// The part that a context borrows.
+#[derive(Drop)]
+pub(crate) struct Memory {
+    pub(crate) writer: Writer,
+    pub(crate) copies: Answers<Option<Ty>>,
+    pub(crate) drops: Answers<Option<Ty>>,
+    pub(crate) trivial: Answers<bool>,
+    /// How many lifetimes each closure's struct has, and what its impls of `Drop` and of the call traits see.
+    pub(crate) structs: Answers<u32>,
+    pub(crate) dropped: Answers<Shape>,
+    pub(crate) called: Answers<Shape>,
+    pub(crate) dyn_calls: Vec<DynCall>,
+    pub(crate) locations: Locations,
+    /// The id of `core::panicking::caller`.
+    pub(crate) caller: ItemId,
+    pub(crate) located_failure: ItemId,
+    drafts: Vec<Draft>,
+}
+
+impl Memory {
+    pub fn new() -> Self {
+        Memory {
+            writer: Writer::new(),
+            copies: Answers::new(),
+            drops: Answers::new(),
+            trivial: Answers::new(),
+            structs: Answers::new(),
+            dropped: Answers::new(),
+            called: Answers::new(),
+            dyn_calls: Vec::new(),
+            locations: Locations::none(),
+            caller: types::location::caller_function(),
+            located_failure: types::location::located_failure(),
+            drafts: Vec::new(),
+        }
+    }
+
+    pub fn forget_types(&mut self) {
+        self.copies.clear();
+        self.drops.clear();
+        self.trivial.clear();
+        self.structs.clear();
+        self.dropped.clear();
+        self.called.clear();
+        self.dyn_calls.clear();
+        self.writer.forget_shapes();
+    }
+
+    pub fn draft(&mut self) -> Draft
+        ensures typed { (result.terms ≡ 0) × (result.exprs ≡ 0) }
+        ensures closed { (result.depth ≡ 1) × IsWhole result }
+    {
+        match self.drafts.pop() {
+            Some(mut spare) => {
+                spare.clear();
+                spare
+            }
+            None => Draft::new(),
+        }
+    }
+
+    pub fn recycle_draft(&mut self, draft: Draft) {
+        self.drafts.push(draft);
+    }
+}

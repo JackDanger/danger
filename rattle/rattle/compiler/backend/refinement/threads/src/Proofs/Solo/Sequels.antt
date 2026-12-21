@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A move may be followed by more than it says.
+
+from Prim.Native.Nat use suc
+from RattleDenotation.Sha256 use next, word
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Processor
+from RattleFunction.Simulation use State
+from RattleIeee.Round use size
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use range
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Build use Build, Region, region_in
+from RattleThreads.Kernel use Service, finds_transfer
+from RattleThreads.Proofs.Protocol use
+    CodeMove, Continues, GoesOnAs, MirMove, RealMove, Sequel, Serves, Spare, after_map, atomically,
+    clears, discarded, finding, for_abort, for_advice, for_discard, for_end, for_exit, for_map,
+    for_panic, for_release, for_remap, for_reserve, for_return, for_spawn, for_transfer, for_unmap,
+    for_unreserve, for_wait, for_wake, for_yield, fresh, has_faulted, left_over, locally,
+    may_transfer, misaccesses, miscalls, mispasses, misreturns, misunmaps, no_spare, offers,
+    on_cache, plainly, remaps_nothing, reserved, silently, takes, unmaps_nothing
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ {processor : Processor} (build : Build processor) where
+  abbrev pub Move :
+      ThreadId → (region : Region) → Sequel build → (spare : Spare) → State processor → Type 0
+  Move id region sequel spare now =
+      MirMove build id region sequel spare now
+      ⊎ RealMove build id region sequel spare now (build.host.kernel.service_at now.cpu.registers)
+
+  pub record Widens (old new : Sequel build) : Type 0 where
+    pub on_code :
+        (spare : Spare) (now : State processor) → old.AfterCode spare now → new.AfterCode spare now
+    pub on_mir :
+        (spare : Spare) (now : State processor) → old.AfterMir spare now → new.AfterMir spare now
+    pub on_both :
+        (spare : Spare) (now : State processor) → old.AfterBoth spare now → new.AfterBoth spare now
+    pub on_child : (id : ThreadId) (region : Region) (now : State processor)
+        → old.Child id region now
+        → new.Child id region now
+    pub on_leaving :
+        (registers : processor.Registers) → old.Leaving registers → new.Leaving registers
+
+mod _ {processor : Processor} {build : Build processor} {old new : Sequel build}
+    (wider : Widens build old new) (id : ThreadId) (region : Region) (spare : Spare)
+    (now : State processor) where
+  widen_continues : (result : ℤ) (kept : Spare) (IsNext : Memory → Thread → Type 0)
+      → Continues build id region old spare now result kept IsNext
+      → Continues build id region new spare now result kept IsNext
+  widen_continues _ kept _ goes later registers thread synced is_resumed is_next =
+      wider.on_both kept _ (goes later registers thread synced is_resumed is_next)
+
+  widen_rest : (result : ℤ) (kept : Spare) (rest : Computation) (callers : List Caller)
+      → GoesOnAs build id region old spare now result kept rest callers
+      → GoesOnAs build id region new spare now result kept rest callers
+  widen_rest result kept rest callers =
+      widen_continues result kept λ _ thread. thread ≡ resumed rest callers
+
+  widen_service : {service : Service}
+      → Serves build id region old spare now service
+      → Serves build id region new spare now service
+  widen_service (for_abort why) = for_abort why
+  widen_service (for_panic why) = for_panic why
+  widen_service (for_return code is_main is_at) = for_return code is_main is_at
+  widen_service (for_exit name operands next callers code is_at it stops has_code starts) =
+      for_exit name operands next callers code is_at it stops has_code starts
+  widen_service
+        (for_map size will_advise next callers is_at in_sync is_bare if_refused if_granted) =
+      for_map size will_advise next callers is_at in_sync is_bare
+        (λ error. widen_rest (negsuc error) spare (next none) callers (if_refused error))
+        λ reached start block aligned low high.
+          widen_continues (pos start) (after_map will_advise) _
+            (if_granted reached start block aligned low high)
+  widen_service (for_advice part size is_spare reached goes) =
+      for_advice part size is_spare reached
+        λ result registers is_resumed. wider.on_code no_spare _ (goes result registers is_resumed)
+  widen_service (for_unmap pointer size next callers is_at in_sync goes) =
+      for_unmap pointer size next callers is_at in_sync
+        λ result. widen_rest result spare (next tt) callers (goes result)
+  widen_service (for_discard pointer size next callers is_at in_sync is_bare goes) =
+      for_discard pointer size next callers is_at in_sync is_bare λ reached result.
+        widen_rest result (discarded (range pointer.address size)) (next tt) callers
+          (goes reached result)
+  widen_service (for_release part pointer size is_spare reached goes) =
+      for_release part pointer size is_spare reached
+        λ result registers is_resumed. wider.on_code no_spare _ (goes result registers is_resumed)
+  widen_service
+        (for_remap pointer size new_size next callers is_at in_sync is_bare grows is_low if_refused
+          if_granted) =
+      for_remap pointer size new_size next callers is_at in_sync is_bare grows is_low
+        (λ error. widen_rest (negsuc error) spare (next none) callers (if_refused error))
+        λ start block aligned low high.
+          widen_continues (pos start) spare _ (if_granted start block aligned low high)
+  widen_service
+        (for_wait pointer expected timeout next callers is_at in_sync has_none shared private
+          goes) =
+      for_wait pointer expected timeout next callers is_at in_sync has_none shared private
+        λ result. widen_rest result spare (next tt) callers (goes result)
+  widen_service (for_yield pointer expected next callers is_at in_sync has_none shared goes) =
+      for_yield pointer expected next callers is_at in_sync has_none shared
+        λ result. widen_rest result spare (next tt) callers (goes result)
+  widen_service (for_wake address count asked next callers is_at in_sync has_none enough goes) =
+      for_wake address count asked next callers is_at in_sync has_none enough
+        λ result. widen_rest result spare (next tt) callers (goes result)
+  widen_service
+        (for_transfer
+          (may_transfer name operands next callers row footprint lent built is_at in_sync has_row
+            has_footprint sent filled can_return may_lend may_show goes find is_asked finds)
+          has_return) =
+      for_transfer
+        (may_transfer name operands next callers row footprint lent built is_at in_sync has_row
+          has_footprint sent filled can_return may_lend may_show
+          (λ bytes result same is_small later registers thread synced is_resumed is_next.
+            wider.on_both spare _
+              (goes bytes result same is_small later registers thread synced is_resumed is_next))
+          find is_asked finds)
+        has_return
+  widen_service
+        (for_reserve size invocation next callers is_at in_sync is_bare may if_refused if_granted) =
+      for_reserve size invocation next callers is_at in_sync is_bare may
+        (λ error. widen_rest (negsuc error) no_spare (next false) callers (if_refused error))
+        λ start registers is_region is_resumed.
+          wider.on_code (reserved (fresh (range start size))) _
+            (if_granted start registers is_region is_resumed)
+  widen_service (for_unreserve new_region is_spare goes) =
+      for_unreserve new_region is_spare
+        λ result registers is_resumed. wider.on_code no_spare _ (goes result registers is_resumed)
+  widen_service
+        (for_spawn new_region invocation next callers is_at in_sync is_spare is_clean if_refused
+          if_granted for_child) =
+      for_spawn new_region invocation next callers is_at in_sync is_spare is_clean
+        (λ error.
+          widen_rest (negsuc error) (left_over new_region) (next false) callers (if_refused error))
+        (λ n. widen_rest (pos (suc n)) no_spare (next true) callers (if_granted n))
+        λ child_id child not_main is_forked is_newborn tables blocks.
+          wider.on_child child_id (region_in build new_region.pages) child
+            (for_child child_id child not_main is_forked is_newborn tables blocks)
+  widen_service (for_end value not_main is_at in_sync is_bare owns_nothing goes) =
+      for_end value not_main is_at in_sync is_bare owns_nothing
+        λ result registers is_resumed. wider.on_leaving registers (goes result registers is_resumed)
+
+  widen_code : CodeMove build id region old spare now → CodeMove build id region new spare now
+  widen_code (plainly runs) = plainly (runs.0, λ cpu went. wider.on_code spare _ (runs.1 cpu went))
+  widen_code (on_cache word callee depth next is_word has_frame runs) =
+      on_cache word callee depth next is_word has_frame λ tables updated.
+        let it = runs tables updated in
+        (it.0, (it.1.0,
+          λ cpu went. ((it.1.1 cpu went).0, wider.on_code spare _ (it.1.1 cpu went).1)))
+  widen_code (atomically word is_at in_sync runs) =
+      atomically word is_at in_sync λ before thread memory synced performed.
+        let it = runs before thread memory synced performed in
+        (it.0,
+          λ cpu went. ((it.1 cpu went).0,
+            λ after again. wider.on_both spare after ((it.1 cpu went).1 after again)))
+  widen_code (takes index to_spawn below is_bare runs) =
+      takes index to_spawn below is_bare λ found small fits.
+        let it = runs found small fits in
+        (it.0, λ cpu went. ((it.1 cpu went).0, wider.on_code _ _ (it.1 cpu went).1))
+  widen_code (clears part word is_spare within runs) =
+      clears part word is_spare within
+        (runs.0, λ cpu went. ((runs.1 cpu went).0, wider.on_code _ _ (runs.1 cpu went).1))
+  widen_code (offers index value below not_main is_at in_sync is_bare owns has_size runs) =
+      offers index value below not_main is_at in_sync is_bare owns has_size λ found small fits.
+        let it = runs found small fits in
+        (it.0,
+          λ cpu went.
+            (λ is_empty.
+                let left = (it.1 cpu went).0 is_empty in (left.0, wider.on_leaving _ left.1),
+              λ is_full.
+                let stays = (it.1 cpu went).1 is_full in (stays.0, wider.on_code _ _ stays.1)))
+
+  widen_mir : MirMove build id region old spare now → MirMove build id region new spare now
+  widen_mir (has_faulted is_at) = has_faulted is_at
+  widen_mir (misreturns value is_main is_at no_code) = misreturns value is_main is_at no_code
+  widen_mir (miscalls name operands next callers is_at no_row) =
+      miscalls name operands next callers is_at no_row
+  widen_mir (mispasses name operands next callers row is_at in_sync has_row is_shared missing) =
+      mispasses name operands next callers row is_at in_sync has_row is_shared missing
+  widen_mir (misunmaps pointer size next callers is_at in_sync misaligned) =
+      misunmaps pointer size next callers is_at in_sync misaligned
+  widen_mir (misaccesses word is_at in_sync never) = misaccesses word is_at in_sync never
+  widen_mir (unmaps_nothing pointer next callers is_at in_sync goes) =
+      unmaps_nothing pointer next callers is_at in_sync
+        λ later synced. wider.on_mir spare _ (goes later synced)
+  widen_mir (remaps_nothing pointer size new_size next callers is_at in_sync goes) =
+      remaps_nothing pointer size new_size next callers is_at in_sync
+        λ later synced. wider.on_mir spare _ (goes later synced)
+  widen_mir (silently thread move goes) = silently thread move (wider.on_mir spare _ goes)
+  widen_mir (locally o next callers choice is_at is_local possible goes) =
+      locally o next callers choice is_at is_local possible
+        λ skipped answer memory went. wider.on_mir spare _ (goes skipped answer memory went)
+  widen_mir (finding address next finds in_sync goes) =
+      finding address next finds in_sync λ later provenance synced is_public.
+        wider.on_mir spare _ (goes later provenance synced is_public)
+
+  widen_real : (service : Option Service)
+      → RealMove build id region old spare now service
+      → RealMove build id region new spare now service
+  widen_real (some (finds_transfer _)) = λ it. (it.0, widen_service it.1)
+  widen_real (some _) = widen_service
+  widen_real none = widen_code
+
+  pub widen : Move build id region old spare now → Move build id region new spare now
+  widen (inl move) = inl (widen_mir move)
+  widen (inr move) = inr (widen_real (build.host.kernel.service_at now.cpu.registers) move)

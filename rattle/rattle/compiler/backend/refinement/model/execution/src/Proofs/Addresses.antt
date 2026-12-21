@@ -1,0 +1,138 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model checks an address before it translates it. In a user state, those checks pass for any
+-- address in the lower half.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Proofs.Tests use eqb_of_eq
+from RattleX86Execution.Accesses use IsLockable, one
+from RattleX86Execution.Proofs.User use IsUserState-addressWidth, IsUserState-in64BitMode
+from RattleX86Execution.Proofs.Yields use
+    Yields-attempt, Yields-bind, Yields-lift, Yields-pure, Yields-regs, Yields-when,
+    Yields-when_false
+from RattleX86Execution.User use IsFlat, IsUserState, Yields, user_access
+from RattleX86Words.Proofs.Addresses use flat_of_low, not-lassViolation_of_low
+from RattleX86Words.Proofs.Words use zero-add, zext_self
+from X86.Base.Address use Size32Up-wrap
+from X86.Base.Bits use Bits, toNat
+from X86.Base.Size use Size32Up
+from X86.Init use false, true, ◌#◌, ◌==◌, ◌||◌
+use X86.Machine.Prog
+use X86.Sem.Access
+from X86.Sem.BusLock use crossesLine, noteBusLock
+use X86.Sem.Physical
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem
+use X86.Sem.Stack
+from X86.State.Regs use Regs, Seg, eqSeg
+from X86.State.Translation use Access-isUser, AccessKind
+from std.Bool use and-false
+from std.Path use refl, ◌≡◌
+
+pub wrap-b64 : (address : Bits 64) → Size32Up-wrap Size32Up.b64 address ≡ address
+unfolding Size32Up-wrap
+wrap-b64 _ = simp zext_self
+
+has_no_base : (regs : Regs) {segment : Seg}
+    → IsFlat segment
+    → (Segmentation.longModeBase regs segment ≡ 0 # 64)
+      × (segment == Seg.fs || segment == Seg.gs ≡ false)
+unfolding Segmentation.longModeBase
+has_no_base _ IsFlat.cs = (refl, refl)
+has_no_base _ _ = (refl, refl)
+
+pub start_of_IsFlat : {regs : Regs} {segment : Seg}
+    → IsUserState regs
+    → IsFlat segment
+    → (offset : Bits 64) → Segmentation.start regs segment offset ≡ offset
+unfolding Segmentation.start
+start_of_IsFlat {regs} is_user is_flat offset =
+    rw (IsUserState-addressWidth is_user, wrap-b64, IsUserState-in64BitMode is_user,
+        (has_no_base regs is_flat).0)
+      (zero-add offset)
+
+mod _ {context : Sem.Env} {regs : Regs} (is_user : IsUserState regs) where
+  pub Yields-programAccess :
+      (kind : AccessKind) → Yields context regs (Access.programAccess kind) (user_access kind)
+  unfolding Access.programAccess
+  Yields-programAccess _ =
+      Yields-bind Yields-regs
+        (Yields-pure (rw (IsUserState-addressWidth is_user, is_user.in_user_mode)))
+
+  pub Yields-checkAlignment :
+      (address : Bits 64) (size : ℕ) → Yields context regs (Access.checkAlignment address size) tt
+  unfolding Access.checkAlignment Access.checksAlignment
+  Yields-checkAlignment _ _ =
+      Yields-bind Yields-regs (Yields-when_false (rw (is_user.no_alignment_check, and-false)) _)
+
+  pub Yields-checkLass : (segment : Seg) (address : Bits 64) (size : ℕ) (kind : AccessKind)
+      → toNat address + (size - 1) < 2 ^ 47
+      → Yields context regs (Access.checkLass segment address size kind) tt
+  unfolding Access.checkLass Sem.raiseIf Access-isUser
+  Yields-checkLass _ address size kind ends_low =
+      let passes = not-lassViolation_of_low regs address size ends_low (user_access kind) refl in
+      Yields-bind (Yields-programAccess kind) (Yields-bind Yields-regs (Yields-when_false passes _))
+
+  skipping : {A : Type 0} {check : Sem Unit} {rest : Sem A} {result : A}
+      → Yields context regs rest result
+      → Yields context regs (Sem.◌>>◌ (Sem.when false check) rest) result
+  skipping yields = Yields-bind (Yields-when_false refl _) yields
+
+  mod _ {segment : Seg} (is_flat : IsFlat segment) (offset : Bits 64) (size : ℕ) (kind : AccessKind)
+      (ends_low : toNat offset + (size - 1) < 2 ^ 47) where
+    linear_is_offset : Segmentation.linear regs segment offset size kind ≡ Prog.ret offset
+    unfolding Segmentation.linear
+    linear_is_offset = rw is_user.is_long_mode (
+        flat_of_low regs offset size ends_low segment kind (start_of_IsFlat is_user is_flat offset))
+
+    pub Yields-linearAddress :
+        Yields context regs (Access.linearAddress segment offset size kind) offset
+    unfolding Access.linearAddress
+    Yields-linearAddress =
+        let passes = Yields-when _ (Yields-checkLass segment offset size kind ends_low) in
+        rw (has_no_base regs is_flat).1 (
+          Yields-bind Yields-regs (
+            Yields-bind (Yields-lift linear_is_offset)
+              (skipping (skipping (skipping (Yields-bind passes (Yields-pure refl)))))))
+
+    pub Yields-linearAligned :
+        Yields context regs (Access.linearAligned segment offset size kind) offset
+    unfolding Access.linearAligned
+    Yields-linearAligned =
+        Yields-bind (Yields-attempt Yields-linearAddress)
+          (Yields-bind (Yields-checkAlignment offset size) (Yields-pure refl))
+
+  pub Yields-checkTarget :
+      (target : Bits 64) → toNat target < 2 ^ 47 → Yields context regs (Stack.checkTarget target) tt
+  unfolding Stack.checkTarget Sem.void
+  Yields-checkTarget target is_low =
+      Yields-bind (Yields-linearAddress IsFlat.cs target 1 AccessKind.execute omega)
+        (Yields-pure refl)
+
+-- ## An aligned locked access stays in one cache line
+
+fits_line : {size : ℕ}
+    → IsLockable size
+    → (address : ℕ) → address % size ≡ 0
+    → address % 64 + size ≤ 64 × (address % 64 % size ≡ 0)
+fits_line one _ _ = (omega, omega)
+fits_line _ _ is_aligned = (omega, omega)
+
+mod _ {size : ℕ} where
+  pub not-crossesLine :
+      IsLockable size → (address : ℕ) → address % size ≡ 0 → crossesLine address size ≡ false
+  unfolding crossesLine Physical.within
+  not-crossesLine is_lockable address is_aligned =
+      grind_qf only (fits_line is_lockable address is_aligned).0
+
+  pub Yields-noteBusLock : {context : Sem.Env} {regs : Regs}
+      → IsLockable size
+      → (address : ℕ) → address % size ≡ 0
+      → Yields context regs (noteBusLock address size) tt
+  unfolding noteBusLock Physical.aligned
+  Yields-noteBusLock is_lockable address is_aligned =
+      let passes : Physical.aligned address size ≡ true =
+        eqb_of_eq _ _ (fits_line is_lockable address is_aligned).1 in
+      rw (not-crossesLine is_lockable address is_aligned, passes) (Yields-when_false refl _)

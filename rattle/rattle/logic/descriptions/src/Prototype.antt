@@ -1,0 +1,322 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A contract as a type's name, so that a function pointer or a `dyn` can carry it.
+
+mod Prototype {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDescriptions.Callable {𝓁} use Callable, Regions, Stated
+from RattleDescriptions.Calls use
+    Calling, Floor, Receiver, ThisCall, alive_floor, as_a_value, full_measure, in_place, no_cost,
+    no_rank, partial_calls
+from RattleDescriptions.Clauses {𝓁} use Arguments, Starred
+from RattleDescriptions.Mode {𝓁} use Effects
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, Values
+from RattleOwnership.Builtin {𝓁} use datum_model, field_names, name_at, only_fixed
+from RattleOwnership.Formula {𝓁} use Formula, ftrue
+from RattleOwnership.Formula.Carrying {𝓁} use carrying, formula_of
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, listed, model_at, nil, number, number_of, unlisted
+from RattleOwnership.Name {𝓁} use
+    Name, a_call_shape, a_clause, a_cost, a_family, a_formula, a_limit, a_model, a_relation, arg_0,
+    arg_1, args, bound, clause_of, datum, datum_of, every, fixed, limit_of, nothing, region,
+    region_of
+from RattleOwnership.Stage use Alive, below
+from RattleSpecs.Objects {𝓁} use call_shape_of, instantiated
+from RattleSpecs.Spec {𝓁} use partially, totally
+from RattleTriples.Measure use Depth, Measure, at_depth, bounded, no_calls
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- A callable whose caller picks only lifetimes. Its clauses may also read a tag, which is picked when the
+-- pointer is made.
+pub record Prototype : Type (𝓁 + 1) where
+  pub receiver : Receiver
+  pub lifetime_count : ℕ
+  pub parameters : List Concrete
+  pub result : Concrete
+  pub stated : (tag : Model) → Regions → Stated
+  -- How many of a method's bounds between lifetimes are on its trait's hidden one. They come last.
+  pub lent : ℕ
+  -- A method's place in a group of traits, which has its signature, or else `nothing`.
+  pub place : Name
+  pub is_starred : Bool
+  pub starred : (tag : Model) → Regions → Starred (Unit {𝓁})
+  -- A method with ghost parameters has its contract here, from `with_ghosts`. Any other has `nothing`.
+  pub family : Name
+
+abbrev pub has_stars : Callable → Bool
+has_stars c = elim c.starred [ none ↦ false | some _ ↦ true ]
+
+abbrev pub no_stars : {Ghost : Type 𝓁} → Starred Ghost
+no_stars = record { pre = λ _. ftrue; post = λ _ _ _. ftrue }
+
+abbrev pub picking_stars : {A B : Type 𝓁} → (A → B) → Starred B → Starred A
+picking_stars {A} {B} pick it =
+    let picked : Arguments A → Arguments B =
+      λ a. record { ghost = pick a.ghost; models = a.models; values = a.values } in
+    record { pre = λ a. it.pre (picked a); post = λ a. it.post (picked a) }
+
+-- The compiler passes `λ _ κ. (κ, tt)` as the last argument.
+abbrev pub prototype : (lifetime_count : ℕ) (c : (tag : Model) → Callable)
+    → ((tag : Model) → Regions → (c tag).Ghost)
+    → Prototype
+prototype lifetime_count c ghost = record {
+  receiver = (c nil).receiver;
+  lifetime_count = lifetime_count;
+  parameters = (c nil).parameters;
+  result = (c nil).result;
+  stated = λ tag κ. (c tag).stated (ghost tag κ);
+  lent = 0;
+  place = nothing;
+  is_starred = has_stars (c nil);
+  starred = λ tag κ.
+      picking_stars (λ _. ghost tag κ) (elim (c tag).starred [ none ↦ no_stars | some it ↦ it ]);
+  family = nothing;
+}
+
+abbrev pub lending : (lent : ℕ) → Prototype → Prototype
+lending lent p = record p { lent = lent }
+
+-- Each call also shows these bounds between lifetimes.
+abbrev pub implying : List (Lifetime × Lifetime) → Prototype → Prototype
+implying [] p = p
+implying pairs p = record p {
+  stated = λ tag κ. record (p.stated tag κ) { outlives = pairs ++ (p.stated tag κ).outlives };
+}
+
+abbrev pub placed : (place : Name) → Prototype → Prototype
+placed place p = record p { place = place }
+
+-- What a function pointer's code needs of any thread that calls it, at any time.
+pub record PointerMeasure : Type 0 where
+  pub measure : Measure
+  pub alive : Alive
+  pub depth : Depth
+
+abbrev pub least_pointer_measure : PointerMeasure
+least_pointer_measure = record { measure = no_calls; alive = below 0; depth = bounded 0 0 }
+
+abbrev pub pointer_floor : PointerMeasure → Floor
+pointer_floor it = record (alive_floor it.alive) {
+  measure = it.measure;
+  depth = it.depth;
+  is_deep = no_rank it.depth;
+}
+
+abbrev pub total_calls : (during : Lifetime) → Calling
+total_calls during = record (partial_calls during) { is_total = true }
+
+-- ---- Writing the name
+
+abbrev pub number_name : ℕ → Name
+number_name n = datum (a_model (number n))
+
+abbrev pub regions_name : List Lifetime → Name
+regions_name [] = nothing
+regions_name (κ ∷ rest) = args (region κ) (regions_name rest)
+
+abbrev pub outlives_name : List (Lifetime × Lifetime) → Name
+outlives_name [] = nothing
+outlives_name (one ∷ rest) = args (bound one.0 one.1) (outlives_name rest)
+
+abbrev pub Clause : Type (𝓁 + 1)
+Clause = (tag : Model) → ThisCall → (arguments result : Model) → Type 𝓁
+
+abbrev pub clause_name : Clause → Name
+clause_name P = datum (
+    a_clause λ a π m.
+      P (model_at (unlisted m) 0)
+        (record {
+          ends = π;
+          lock_limit = number_of (model_at (unlisted m) 1);
+          alive = a.0;
+          depth = a.1;
+        })
+        (model_at (unlisted m) 2) (model_at (unlisted m) 3))
+
+abbrev pub limit_name : ((tag : Model) → ThisCall → (arguments : Model) → Effects) → Name
+limit_name allows = datum (
+    a_limit λ a π m.
+      allows (model_at (unlisted m) 0)
+        (record {
+          ends = π;
+          lock_limit = number_of (model_at (unlisted m) 1);
+          alive = a.0;
+          depth = a.1;
+        })
+        (model_at (unlisted m) 2))
+
+abbrev pub stated_name : ((tag : Model) → Stated) → Name
+stated_name it = field_names [ (it nil).parameters, (it nil).result,
+    regions_name (it nil).lifetimes, outlives_name (it nil).outlives,
+    clause_name λ tag this m _. (it tag).Requires this m, clause_name λ tag. (it tag).Ensures,
+    clause_name λ tag this m _. (it tag).IsTotal this m, limit_name λ tag. (it tag).Allows ]
+
+abbrev pub for_lifetimes : (count : ℕ) → (Regions → Name) → Name
+for_lifetimes zero body = body λ _. []
+for_lifetimes (suc count) body =
+    every λ κ. for_lifetimes count λ rest. body (elim [ zero ↦ κ | suc i ↦ rest i ])
+
+abbrev pub starred_name : ((tag : Model) → Starred (Unit {𝓁})) → Name
+starred_name it =
+    let call : Model → Values → Arguments (Unit {𝓁}) =
+      λ m values. record { ghost = tt; models = m; values = values } in
+    args (datum (a_formula λ tag m values _ _. carrying true ((it tag).pre (call m values))))
+      (datum (a_formula λ tag m values r v. carrying false ((it tag).post (call m values) r v)))
+
+abbrev pub prototype_name : Prototype → Name
+prototype_name p =
+    field_names
+      [ datum (a_call_shape (record {
+        bound_lifetimes = p.lifetime_count;
+        parameters = p.parameters;
+        result = p.result;
+        needs = λ _. partially;
+      })),
+        number_name
+          (elim p.receiver [ as_a_value ↦ 0 | in_place may_be_pinned ↦ cond may_be_pinned 2 1 ]),
+        for_lifetimes p.lifetime_count λ κ. stated_name λ tag. p.stated tag κ, number_name p.lent,
+        p.place,
+        cond p.is_starred
+          (fixed (for_lifetimes p.lifetime_count λ κ. starred_name λ tag. p.starred tag κ)) nothing,
+        p.family ]
+
+-- The first argument is what a call gets if it picks no ghosts, and the compiler makes that uncallable.
+abbrev pub with_ghosts : Prototype → ((tag : Model) → Callable) → Prototype
+with_ghosts without c = record without {
+  family =
+      args
+        (prototype_name (record without {
+          receiver = (c nil).receiver;
+          parameters = (c nil).parameters;
+          result = (c nil).result;
+          is_starred = has_stars (c nil);
+        }))
+        (datum (
+          a_family (λ tag. (c tag).Ghost)
+            λ tag g. prototype_name (prototype 0 (λ _. c tag) λ _ _. g)));
+}
+
+-- It leaves out the lifetime, which a type may shorten.
+abbrev pub calling_name : Calling → Name
+calling_name it =
+    let needs = record (totally (full_measure it.floor)) {
+      waits_below = it.floor.level;
+      alive = it.floor.alive;
+    } in
+    args (args (datum (a_relation λ _ _. it.is_total)) (datum (a_cost it.floor.generic)))
+      (datum (a_call_shape (record (call_shape_of nothing) { needs = λ _. needs })))
+
+-- ---- Reading it. On a name that the compiler wrote, each of these computes to what was written.
+
+abbrev pub number_in : Name → ℕ
+number_in a = number_of (datum_model a)
+
+abbrev pub regions_in : Name → List Lifetime
+regions_in (args one rest) = region_of one ∷ regions_in rest
+regions_in _ = []
+
+abbrev pub outlives_in : Name → List (Lifetime × Lifetime)
+outlives_in (args (bound α β) rest) = (α, β) ∷ outlives_in rest
+outlives_in _ = []
+
+abbrev pub calling_in : Name → (during : Lifetime) → Calling
+calling_in a during =
+    let needs = (call_shape_of (arg_1 a)).needs nil in
+    let depth : Depth = elim needs.fold.measure [ some (at_depth it _) ↦ it | _ ↦ bounded 0 0 ] in
+    record {
+      is_total = elim (datum_of (arg_0 (arg_0 a))) [ a_relation it ↦ it nil nil | _ ↦ false ];
+      floor = record {
+        measure = elim needs.fold.measure [ some (at_depth _ it) ↦ it | _ ↦ no_calls ];
+        generic = elim (datum_of (arg_1 (arg_0 a))) [ a_cost it ↦ it | _ ↦ no_cost ];
+        during = during;
+        level = needs.waits_below;
+        alive = needs.alive;
+        depth = depth;
+        rank = 0;
+        is_deep = no_rank depth;
+      };
+    }
+
+abbrev pub clause_in : Name → Clause
+clause_in a tag this m r =
+    clause_of a (this.alive, this.depth) this.ends (listed [ tag, number this.lock_limit, m, r ])
+
+abbrev pub stated_in : Name → (tag : Model) → Stated
+stated_in a tag = record {
+  parameters = name_at a 0;
+  result = name_at a 1;
+  lifetimes = regions_in (name_at a 2);
+  outlives = outlives_in (name_at a 3);
+  Requires = λ this m. clause_in (name_at a 4) tag this m nil;
+  Ensures = clause_in (name_at a 5) tag;
+  IsTotal = λ this m. clause_in (name_at a 6) tag this m nil;
+  Allows = λ this m.
+      limit_of (name_at a 7) (this.alive, this.depth) this.ends
+        (listed [ tag, number this.lock_limit, m ]);
+}
+
+abbrev pub formula_in : Name → (tag arguments : Model) → Values → (result : Model) → Value → Formula
+formula_in a tag m values r v = elim (datum_of a) [
+  | a_formula it ↦ formula_of (it tag m values r v)
+  | _ ↦ ftrue
+]
+
+abbrev pub starred_in : (prototype : Name) (tag : Model) → Starred (Regions × Unit {𝓁})
+starred_in p tag =
+    let at = λ (a : Arguments (Regions × Unit {𝓁})).
+      instantiated (call_shape_of (name_at p 0)).bound_lifetimes a.ghost.0
+        (only_fixed (name_at p 5)) in
+    record {
+      pre = λ a. formula_in (arg_0 (at a)) tag a.models a.values nil Value.unit;
+      post = λ a. formula_in (arg_1 (at a)) tag a.models a.values;
+    }
+
+abbrev pub if_starred : {Ghost : Type 𝓁} (prototype : Name) → Starred Ghost → Option (Starred Ghost)
+if_starred p it = elim (name_at p 5) [ fixed _ ↦ some it | _ ↦ none ]
+
+abbrev pub callable_in : Name → (tag : Model) → Callable
+callable_in a tag =
+    let shape = call_shape_of (name_at a 0) in
+    record {
+      receiver = elim (number_in (name_at a 1)) [ zero ↦ as_a_value | suc n ↦ in_place (eqb n 1) ];
+      parameters = shape.parameters;
+      result = shape.result;
+      Ghost = Regions × Unit {𝓁};
+      stated = λ g. stated_in (instantiated shape.bound_lifetimes g.0 (name_at a 2)) tag;
+      starred = none;
+    }
+
+-- A method also has its starred clauses. A function pointer has none.
+abbrev pub method_callable_in : Name → (tag : Model) → Callable
+method_callable_in a tag = record (callable_in a tag) { starred = if_starred a (starred_in a tag) }
+
+abbrev pub family_callable :
+    (outline : Name) (tag : Model) (Ghost : Type 𝓁) (each : Ghost → Name) → Callable
+family_callable outline tag Ghost each =
+    let shape = callable_in outline tag in
+    let static : Regions × Unit {𝓁} = (λ _. [], tt) in
+    let stars = λ (a : Arguments Ghost).
+      picking_stars {A = Ghost} (λ _. static) (starred_in (each a.ghost) tag) in
+    record {
+      receiver = shape.receiver;
+      parameters = shape.parameters;
+      result = shape.result;
+      Ghost = Ghost;
+      stated = λ g. (callable_in (each g) tag).stated static;
+      starred =
+          if_starred outline (record { pre = λ a. (stars a).pre a; post = λ a. (stars a).post a });
+    }
+
+abbrev pub or_family : (family : Name) (tag : Model) → Callable → Callable
+or_family (args outline (datum (a_family Ghost each))) tag _ =
+    family_callable outline tag (Ghost tag) (each tag)
+or_family _ _ c = c
+
+-- The callable that `with_ghosts` was given, or else the last argument.
+abbrev pub or_with_ghosts : (prototype : Name) (tag : Model) → Callable → Callable
+or_with_ghosts p = or_family (name_at p 6)

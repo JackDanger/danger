@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Checks on the controls. SDM 3C 29.2.1.
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.Config.{CpuModel, CpuModel-has, CpuModel-physBits}
+use X86.Config.Feature
+use X86.Config.Vmx.{Vmcs}
+use X86.Delivery.EventKind.EventKind.{
+  hardwareException, nmi, other, privilegedException, reserved, softwareException,
+  softwareInterrupt,
+}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, eqBits, eqBool, eqNat, mulNat, subNat, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.Masks.{CpuModel-aligned, bitsAt, everyBit}
+use X86.Msr.VmxSupport
+use X86.Msr.VmxSupport.{AllowedBits-admits, CpuModel-acceptsEptPointer}
+use X86.Sem.Sem.{Sem, anyBoolIf, pure, ◌>>=◌}
+use X86.State.Vmcs
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-counts, Vmcs-has, VmxControl}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{
+  EventWord-hasErrorCode, EventWord-nestedException, EventWord-valid, EventWord-vector,
+}
+use X86.Virt.ControlMemory.{Virt-loadPhysical}
+use X86.Virt.Vmx.Check.{EntryRules, Vmcs-agrees, Vmcs-fits}
+use X86.Virt.Vmx.Format.{
+  Vmcs-cr0, Vmcs-cr4, Vmcs-injected, Vmcs-injects, Vmcs-injectsMonitorTrap, Vmcs-virtualTpr,
+}
+use X86.Virt.Vmx.Swap.{Vmcs-select}
+
+unfoldable pub Vmcs-settingsAllowed : (v : Vmcs) (c : CpuModel) → Bool
+Vmcs-settingsAllowed v c =
+    List.all (VmxSupport.controls c.vmx)
+      λ x. ! Vmcs-counts v x.0 || AllowedBits-admits x.1 everyBit (Vmcs.get v x.0)
+
+unfoldable pub Vmcs-pages : List (VmxControl × List Nat)
+Vmcs-pages = [
+  (VmxControl.ioBitmaps, [ Vmcs.ioBitmapA, Vmcs.ioBitmapB ]),
+  (VmxControl.useMsrBitmaps, [ Vmcs.msrBitmaps ]),
+  (VmxControl.tprShadow, [ Vmcs.virtualApic ]),
+  (VmxControl.apicAccesses, [ Vmcs.apicAccess ]),
+  (VmxControl.pml, [ Vmcs.pmlAddress ]),
+  (VmxControl.subPageWrites, [ Vmcs.subPageTable ]),
+  (VmxControl.eptpSwitching, [ Vmcs.eptpList ]),
+  (VmxControl.shadowing, [ Vmcs.vmreadBitmap, Vmcs.vmwriteBitmap ]),
+  (VmxControl.eptViolationVe, [ Vmcs.veInformation ]),
+  (VmxControl.pasidTranslation, [ Vmcs.lowPasidDirectory, Vmcs.highPasidDirectory ]),
+]
+
+-- Any control on the left needs all those on the right.
+unfoldable pub Vmcs-needed : List (List VmxControl × List VmxControl)
+Vmcs-needed = [
+  ([ VmxControl.virtualNmis ], [ VmxControl.nmiExiting ]),
+  ([ VmxControl.nmiWindow ], [ VmxControl.virtualNmis ]),
+  ([ VmxControl.x2apicMode, VmxControl.apicRegisters, VmxControl.interruptDelivery,
+        VmxControl.ipiVirtualization ],
+      [ VmxControl.tprShadow ]),
+  ([ VmxControl.interruptDelivery ], [ VmxControl.interruptExiting ]),
+  ([ VmxControl.postedInterrupts ], [ VmxControl.interruptDelivery, VmxControl.acknowledge ]),
+  ([ VmxControl.pml, VmxControl.unrestricted, VmxControl.modeBasedExecute, VmxControl.subPageWrites,
+        VmxControl.tracePhysical, VmxControl.pebsPhysical, VmxControl.hlat, VmxControl.pagingWrite,
+        VmxControl.pagingVerification, VmxControl.eptpSwitching ],
+      [ VmxControl.ept ]),
+  ([ VmxControl.tracePhysical ], [ VmxControl.loadRtitCtl, VmxControl.clearRtitCtl ]),
+  ([ VmxControl.apicTimer ], [ VmxControl.interruptDelivery ]),
+  ([ VmxControl.saveTimer ], [ VmxControl.preemption ]),
+]
+
+-- The address is aligned, and so many bytes further on is still an address.
+unfoldable pub Vmcs-reaches : (v : Vmcs) (c : CpuModel) (zeros field bytes : Nat) → Bool
+Vmcs-reaches v c zeros field bytes =
+    CpuModel-aligned c zeros (Vmcs.get v field)
+    && Bits.toNat (Vmcs.get v field) + bytes <ᵇ 2 ^ CpuModel-physBits c
+
+unfoldable pub Vmcs-msrLists : List (Nat × Nat)
+Vmcs-msrLists = [
+  (Vmcs.exitMsrStore, Vmcs.exitMsrStoreCount),
+  (Vmcs.exitMsrLoad, Vmcs.exitMsrLoadCount),
+  (Vmcs.entryMsrLoad, Vmcs.entryMsrLoadCount),
+]
+
+unfoldable pub Vmcs-msrListRules : (v : Vmcs) (c : CpuModel) → EntryRules
+Vmcs-msrListRules v c =
+    List.map
+      (λ x. (Vmcs.get v x.1 != 0 # 64,
+        [ Vmcs-reaches v c 4 x.0 (16 * Bits.toNat (Vmcs.get v x.1) - 1) ]))
+      Vmcs-msrLists
+
+unfoldable pub Vmcs-controlRules : (v : Vmcs) (c : CpuModel) → EntryRules
+Vmcs-controlRules v c =
+    [
+      (true, [ Vmcs-settingsAllowed v c,
+            Bits.toNat (Vmcs.get v Vmcs.cr3TargetCount) ≤ᵇ VmxSupport.cr3TargetLimit c.vmx,
+            List.all (Vmcs-select v Vmcs-pages) λ f. CpuModel-aligned c 12 (Vmcs.get v f),
+            ! Vmcs-has v VmxControl.enterSmm, ! Vmcs-has v VmxControl.endDualMonitor ]),
+      (Vmcs-has v VmxControl.tprShadow && ! Vmcs-has v VmxControl.interruptDelivery,
+          [ Vmcs-fits v 4 Vmcs.tprThreshold ]),
+      (Vmcs-has v VmxControl.x2apicMode, [ ! Vmcs-has v VmxControl.apicAccesses ]),
+      (Vmcs-has v VmxControl.postedInterrupts, [ Vmcs-fits v 8 Vmcs.notificationVector,
+            CpuModel-aligned c 6 (Vmcs.get v Vmcs.postedDescriptor) ]),
+      (Vmcs-has v VmxControl.ipiVirtualization,
+          [ Vmcs-reaches v c 3 Vmcs.pidPointerTable
+              (8 * Bits.toNat (Vmcs.get v Vmcs.lastPidPointer)) ]),
+      (Vmcs-has v VmxControl.enableVpid, [ Vmcs.get v Vmcs.vpid != 0 # 64 ]),
+      (Vmcs-has v VmxControl.ept, [ CpuModel-acceptsEptPointer c (Vmcs.get v Vmcs.eptPointer) ]),
+      (Vmcs-has v VmxControl.tscScaling, [ Vmcs.get v Vmcs.tscMultiplier != 0 # 64 ]),
+      (Vmcs-has v VmxControl.hlat,
+          [ CpuModel-aligned c 12 (Vmcs.get v Vmcs.hlatPointer &&& ~~~ bitsAt [ 3, 4 ]) ]),
+      (Vmcs-has v VmxControl.apicTimer,
+          [ ! Vmcs-has v VmxControl.rdtscExiting, Vmcs-fits v 8 Vmcs.timerVector ]),
+    ]
+    ++ List.map (λ x. (List.any x.0 (Vmcs-has v), List.map (Vmcs-has v) x.1)) Vmcs-needed
+
+unfoldable pub Vmcs-injectionRules : (v : Vmcs) (c : CpuModel) → EntryRules
+Vmcs-injectionRules v c =
+    let e = Vmcs-injected v in
+    let vector = Bits.toNat (EventWord-vector e) in
+    let length = Bits.toNat (Vmcs.get v Vmcs.injectedLength) in
+    let exception = Vmcs-injects v [ hardwareException ] in
+    let mayPush = exception && (! Vmcs-has v VmxControl.unrestricted || (Vmcs-cr0 v).pe) in
+    let systemCall = Vmcs-injects v [ other ] && vector != 0 in
+    let software = Vmcs-injects v [ softwareInterrupt, privilegedException, softwareException ] in
+    [
+      (EventWord-valid e, [ ! Vmcs-injects v [ reserved ],
+            Bits.subsetOf (Vmcs.get v Vmcs.injectedEvent) (0x80002FFF # 64) ]),
+      (Vmcs-injects v [ nmi ], [ vector == 2 ]),
+      (exception, [ vector ≤ᵇ 31 ]),
+      (Vmcs-injectsMonitorTrap v, [ VmxSupport.allows c.vmx VmxControl.monitorTrap ]),
+      (systemCall, [ vector ≤ᵇ 2, CpuModel-has c Feature.fred, (Vmcs-cr4 v).fred ]),
+      (mayPush && ! VmxSupport.freeErrorCodes c.vmx,
+          [ EventWord-hasErrorCode e == List.contains [ 8, 10, 11, 12, 13, 14, 17 ] vector ]),
+      (EventWord-valid e && EventWord-hasErrorCode e,
+          [ mayPush, Vmcs-fits v 16 Vmcs.injectedErrorCode ]),
+      (EventWord-valid e && EventWord-nestedException e,
+          [ exception, VmxSupport.nestedExceptions c.vmx ]),
+      (software || systemCall, [ length ≤ᵇ 15, length != 0 || VmxSupport.emptyInstructions c.vmx ]),
+    ]
+
+unfoldable pub Vmcs-hasVirtualTpr : (v : Vmcs) (c : CpuModel) → Bool
+Vmcs-hasVirtualTpr v c =
+    Vmcs-has v VmxControl.tprShadow && CpuModel-aligned c 12 (Vmcs.get v Vmcs.virtualApic)
+
+unfoldable pub Vmcs-thresholdReached : (v : Vmcs) (c : CpuModel) (left : Option Vmcs) → Sem Bool
+Vmcs-thresholdReached v c left = do
+  let threshold = Bits.field (Vmcs.get v Vmcs.tprThreshold) 0 4
+  if threshold == 0
+        || ! Vmcs-hasVirtualTpr v c
+        || Vmcs-has v VmxControl.apicAccesses
+        || Vmcs-has v VmxControl.interruptDelivery
+      then pure true
+      else do
+        if threshold ≤ᵇ Bits.field (← Virt-loadPhysical 8 (Vmcs-virtualTpr v)) 4 4
+            then pure true
+            else anyBoolIf (
+                Option.any
+                  (Vmcs-agrees v [ Vmcs.tprThreshold, Vmcs.primaryControls, Vmcs.virtualApic ])
+                  left)

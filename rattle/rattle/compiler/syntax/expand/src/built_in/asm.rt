@@ -1,0 +1,820 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! `asm!` and `global_asm!`. Only the LLVM back end gives them a meaning, so each call becomes a call of a
+//! library function that stands for it, or a type that does, with what the back end needs written into a
+//! type argument.
+//!
+//! The description is text. Its fields are split by `FIELD`: the template, the options, and then one field
+//! for each operand, `DIRECTION REGISTER`. The template names each operand by its place among those fields,
+//! as `{N}` or `{N:MODIFIER}`, and keeps `{{` and `}}`. A `const` operand, which must be an integer literal,
+//! is written into the template, as rustc does. The inputs are a tuple in the order of the operands that
+//! read, and the outputs a tuple of `MaybeUninit`s in the order of those that write.
+
+use super::BuiltIn;
+use crate::Error;
+use crate::fragment::Value;
+use crate::splice::text_of;
+use crate::token::{Tokens, push_one};
+use syntax::{Kind, Origin, TokenBuf, TokenKind};
+
+const FIELD: char = '\u{1f}';
+
+/// The words of a type's argument list that one level of the description holds.
+const WORDS_PER_LEVEL: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    In,
+    Out,
+    LateOut,
+    InOut,
+    InLateOut,
+    Clobber,
+    Const,
+}
+
+impl Direction {
+    fn word(self) -> &'static str {
+        match self {
+            Direction::In => "in",
+            Direction::Out => "out",
+            Direction::LateOut => "lateout",
+            Direction::InOut => "inout",
+            Direction::InLateOut => "inlateout",
+            Direction::Clobber => "clobber",
+            Direction::Const => "const",
+        }
+    }
+
+    fn reads(self) -> bool {
+        matches!(
+            self,
+            Direction::In | Direction::InOut | Direction::InLateOut | Direction::Const
+        )
+    }
+
+    fn writes(self) -> bool {
+        matches!(
+            self,
+            Direction::Out | Direction::LateOut | Direction::InOut | Direction::InLateOut
+        )
+    }
+}
+
+/// A run of tokens, by index.
+#[derive(Clone, Copy)]
+struct Run {
+    first: usize,
+    after: usize,
+}
+
+#[derive(Drop)]
+struct Operand {
+    direction: Direction,
+    /// A class such as `reg`, or an explicit register in braces, such as `{rax}`.
+    register: String,
+    name: Option<String>,
+    input: Option<Run>,
+    /// `None` for `_`.
+    output: Option<Run>,
+    /// For an operand that is `const`, its literal.
+    constant: Option<String>,
+}
+
+#[derive(Drop)]
+struct Parsed {
+    template: String,
+    options: Vec<String>,
+    operands: Vec<Operand>,
+}
+
+pub(super) fn write_asm(
+    built_in: BuiltIn<'_>,
+    values: &[Value<'_>],
+    mark: u32,
+) -> Result<TokenBuf, Error> {
+    let mut written = TokenBuf::new();
+    for value in values {
+        value.write(&mut written)?;
+    }
+    let tokens = Tokens::of(written.input())?;
+    let parsed = parse(&tokens)?;
+    let description = describe(&parsed, false)?;
+    let mut out = TokenBuf::new();
+    expression(built_in, &tokens, &parsed, &description, mark, &mut out)?;
+    Ok(out)
+}
+
+pub(super) fn write_global_asm(
+    built_in: BuiltIn<'_>,
+    values: &[Value<'_>],
+    mark: u32,
+) -> Result<TokenBuf, Error> {
+    let mut written = TokenBuf::new();
+    for value in values {
+        value.write(&mut written)?;
+    }
+    let tokens = Tokens::of(written.input())?;
+    let parsed = parse(&tokens)?;
+    let description = describe(&parsed, true)?;
+    let mut out = TokenBuf::new();
+    built_in.quote("#[allow(non_camel_case_types, dead_code)] struct", &mut out)?;
+    push_one(
+        &format!("__rattle_global_asm_{}_{mark}", built_in.trace),
+        Origin::Source,
+        &mut out,
+    )?;
+    built_in.quote("($::Global<", &mut out)?;
+    described_type(built_in, &description, &mut out)?;
+    built_in.quote(">);", &mut out)?;
+    Ok(out)
+}
+
+/// The top-level runs between commas.
+fn arguments_of(tokens: &Tokens) -> Vec<Run> {
+    let (mut runs, mut first, mut index) = (Vec::new(), 0usize, 0usize);
+    while index < tokens.len() {
+        let cursor = tokens.at(index);
+        if cursor.kind == Kind::Plain(TokenKind::Comma) {
+            runs.push(Run {
+                first,
+                after: index,
+            });
+            first = cursor.after;
+        }
+        index = cursor.after;
+    }
+    if first < tokens.len() {
+        runs.push(Run {
+            first,
+            after: tokens.len(),
+        });
+    }
+    runs
+}
+
+/// The run without the brackets around a fragment, which a macro that passes its input on adds.
+fn unwrapped(tokens: &Tokens, run: Run) -> Run {
+    let mut run = run;
+    while run.first < run.after
+        && matches!(tokens.at(run.first).kind, Kind::Open(_))
+        && tokens.at(run.first).after == run.after
+    {
+        run = Run {
+            first: run.first.saturating_add(1),
+            after: run.after.saturating_sub(1),
+        };
+    }
+    run
+}
+
+/// The text of a string literal that is the whole run.
+fn literal_text(tokens: &Tokens, run: Run) -> Option<String> {
+    let run = unwrapped(tokens, run);
+    if run.first.checked_add(1) != Some(run.after) || !tokens.is(run.first, TokenKind::Quoted) {
+        return None;
+    }
+    let spelling = tokens.spelling(run.first);
+    if !(spelling.starts_with('"') || spelling.starts_with('r')) {
+        return None;
+    }
+    text_of(spelling, false)
+}
+
+/// An integer literal, perhaps negative, as rustc writes it into a template.
+fn constant_text(tokens: &Tokens, run: Run) -> Option<String> {
+    let run = unwrapped(tokens, run);
+    let (negative, first) = if tokens.is(run.first, TokenKind::Minus) {
+        (true, run.first.saturating_add(1))
+    } else {
+        (false, run.first)
+    };
+    if first.checked_add(1) != Some(run.after) || !tokens.is(first, TokenKind::Number) {
+        return None;
+    }
+    let value = integer_value(tokens.spelling(first))?;
+    Some(if negative {
+        format!("-{value}")
+    } else {
+        format!("{value}")
+    })
+}
+
+fn integer_value(spelling: &str) -> Option<u128> {
+    let mut digits = String::new();
+    for character in spelling.chars() {
+        if character != '_' {
+            digits.push(character);
+        }
+    }
+    let (radix, body) = if let Some(rest) = digits.strip_prefix("0x") {
+        (16u32, rest)
+    } else if let Some(rest) = digits.strip_prefix("0o") {
+        (8u32, rest)
+    } else if let Some(rest) = digits.strip_prefix("0b") {
+        (2u32, rest)
+    } else {
+        (10u32, digits.as_str())
+    };
+    let body = without_suffix(body);
+    let mut value = 0u128;
+    let mut seen = false;
+    for character in body.chars() {
+        let digit = character.to_digit(radix)?;
+        seen = true;
+        value = value.checked_mul(radix as u128)?.checked_add(digit as u128)?;
+    }
+    if seen { Some(value) } else { None }
+}
+
+/// A suffix holds an `i` or a `u`, which no digit of any radix is.
+fn without_suffix(body: &str) -> &str {
+    for suffix in [
+        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+    ] {
+        if let Some(rest) = body.strip_suffix(suffix) {
+            return rest;
+        }
+    }
+    body
+}
+
+fn parse(tokens: &Tokens) -> Result<Parsed, Error> {
+    let runs = arguments_of(tokens);
+    let mut parsed = Parsed {
+        template: String::new(),
+        options: Vec::new(),
+        operands: Vec::new(),
+    };
+    let mut pieces: Vec<String> = Vec::new();
+    let mut in_template = true;
+    for &run in &runs {
+        if run.first >= run.after {
+            return Err(Error::MalformedAssembly);
+        }
+        if in_template && let Some(text) = literal_text(tokens, run) {
+            pieces.push(text);
+            continue;
+        }
+        if pieces.is_empty() {
+            return Err(Error::MalformedAssembly);
+        }
+        in_template = false;
+        parse_argument(tokens, run, &mut parsed)?;
+    }
+    parsed.template = joined(&pieces, "\n");
+    Ok(parsed)
+}
+
+fn joined(pieces: &[String], between: &str) -> String {
+    let mut text = String::new();
+    for (at, piece) in pieces.iter().enumerate() {
+        if at > 0 {
+            text.push_str(between);
+        }
+        text.push_str(piece);
+    }
+    text
+}
+
+fn is_named(operand: &Operand, name: &str) -> bool {
+    matches!(&operand.name, Some(it) if it.as_str() == name)
+}
+
+fn parse_argument(tokens: &Tokens, run: Run, parsed: &mut Parsed) -> Result<(), Error> {
+    let first_word = tokens.spelling(run.first);
+    let group = tokens.at(run.first.saturating_add(1));
+    if (first_word == "options" || first_word == "clobber_abi")
+        && tokens.is(run.first, TokenKind::Identifier)
+        && group.kind == Kind::Plain(TokenKind::OpenParen)
+        && group.after == run.after
+    {
+        let inner = Run {
+            first: group.index.saturating_add(1),
+            after: group.after.saturating_sub(1),
+        };
+        for word in arguments_of_within(tokens, inner) {
+            if first_word == "options" {
+                let spelling = tokens.spelling(word.first);
+                if word.first.checked_add(1) != Some(word.after) || !is_option(spelling) {
+                    return Err(Error::MalformedAssembly);
+                }
+                parsed.options.push(String::from(spelling));
+            } else {
+                let abi = literal_text(tokens, word).ok_or(Error::MalformedAssembly)?;
+                if !matches!(abi.as_str(), "C" | "system" | "sysv64" | "efiapi") {
+                    return Err(Error::MalformedAssembly);
+                }
+                parsed.options.push(String::from("clobber_abi"));
+            }
+        }
+        return Ok(());
+    }
+
+    let (name, start) = if tokens.is(run.first, TokenKind::Identifier)
+        && tokens.is(run.first.saturating_add(1), TokenKind::Eq)
+    {
+        (Some(String::from(first_word)), run.first.saturating_add(2))
+    } else {
+        (None, run.first)
+    };
+    if let Some(name) = &name
+        && parsed.operands.iter().any(|it| is_named(it, name.as_str()))
+    {
+        return Err(Error::MalformedAssembly);
+    }
+    let word = tokens.spelling(start);
+    let direction = match word {
+        "in" => Direction::In,
+        "out" => Direction::Out,
+        "lateout" => Direction::LateOut,
+        "inout" => Direction::InOut,
+        "inlateout" => Direction::InLateOut,
+        "const" => {
+            let value = Run {
+                first: start.saturating_add(1),
+                after: run.after,
+            };
+            if let Some(constant) = constant_text(tokens, value) {
+                parsed.operands.push(Operand {
+                    direction: Direction::In,
+                    register: String::new(),
+                    name,
+                    input: None,
+                    output: None,
+                    constant: Some(constant),
+                });
+            } else {
+                if value.first >= value.after {
+                    return Err(Error::MalformedAssembly);
+                }
+                parsed.operands.push(Operand {
+                    direction: Direction::Const,
+                    register: String::from("const"),
+                    name,
+                    input: Some(value),
+                    output: None,
+                    constant: None,
+                });
+            }
+            return Ok(());
+        }
+        _ => return Err(Error::MalformedAssembly),
+    };
+
+    let group = tokens.at(start.saturating_add(1));
+    if group.kind != Kind::Plain(TokenKind::OpenParen) || group.after >= run.after {
+        return Err(Error::MalformedAssembly);
+    }
+    let register_run = Run {
+        first: group.index.saturating_add(1),
+        after: group.after.saturating_sub(1),
+    };
+    let register = register_of(tokens, register_run)?;
+    let rest = Run {
+        first: group.after,
+        after: run.after,
+    };
+
+    let (input, output) = match direction {
+        Direction::In => (Some(rest), None),
+        Direction::Out | Direction::LateOut => (None, place_of(tokens, rest)),
+        _ => match fat_arrow_in(tokens, rest) {
+            Some(arrow) => (
+                Some(Run {
+                    first: rest.first,
+                    after: arrow,
+                }),
+                place_of(
+                    tokens,
+                    Run {
+                        first: arrow.saturating_add(1),
+                        after: rest.after,
+                    },
+                ),
+            ),
+            None => (Some(rest), Some(rest)),
+        },
+    };
+    if let Some(input) = input
+        && input.first >= input.after
+    {
+        return Err(Error::MalformedAssembly);
+    }
+
+    let is_explicit = register.starts_with('{');
+    if direction.writes() && output.is_none() && is_explicit && !direction.reads() {
+        if name.is_some() {
+            return Err(Error::MalformedAssembly);
+        }
+        parsed.operands.push(Operand {
+            direction: Direction::Clobber,
+            register,
+            name: None,
+            input: None,
+            output: None,
+            constant: None,
+        });
+        return Ok(());
+    }
+    parsed.operands.push(Operand {
+        direction,
+        register,
+        name,
+        input,
+        output,
+        constant: None,
+    });
+    Ok(())
+}
+
+fn arguments_of_within(tokens: &Tokens, run: Run) -> Vec<Run> {
+    let (mut runs, mut first, mut index) = (Vec::new(), run.first, run.first);
+    while index < run.after {
+        let cursor = tokens.at(index);
+        if cursor.kind == Kind::Plain(TokenKind::Comma) {
+            if first < index {
+                runs.push(Run {
+                    first,
+                    after: index,
+                });
+            }
+            first = cursor.after;
+        }
+        index = cursor.after;
+    }
+    if first < run.after {
+        runs.push(Run {
+            first,
+            after: run.after,
+        });
+    }
+    runs
+}
+
+fn is_option(word: &str) -> bool {
+    matches!(
+        word,
+        "pure"
+            | "nomem"
+            | "readonly"
+            | "preserves_flags"
+            | "noreturn"
+            | "nostack"
+            | "att_syntax"
+            | "raw"
+            | "may_unwind"
+    )
+}
+
+/// A class's name, or an explicit register's in braces.
+fn register_of(tokens: &Tokens, run: Run) -> Result<String, Error> {
+    let run = unwrapped(tokens, run);
+    if run.first.checked_add(1) != Some(run.after) {
+        return Err(Error::MalformedAssembly);
+    }
+    if tokens.is(run.first, TokenKind::Identifier) {
+        let class = tokens.spelling(run.first);
+        if matches!(
+            class,
+            "reg" | "reg_abcd" | "reg_byte" | "xmm_reg" | "ymm_reg" | "zmm_reg" | "kreg"
+        ) {
+            return Ok(String::from(class));
+        }
+        return Err(Error::MalformedAssembly);
+    }
+    let name = literal_text(tokens, run).ok_or(Error::MalformedAssembly)?;
+    if name.is_empty() || !name.chars().all(|it| it.is_ascii_alphanumeric()) {
+        return Err(Error::MalformedAssembly);
+    }
+    Ok(format!("{{{name}}}"))
+}
+
+/// The place that an output goes to, or `None` for `_`.
+fn place_of(tokens: &Tokens, run: Run) -> Option<Run> {
+    let inner = unwrapped(tokens, run);
+    if inner.first.checked_add(1) == Some(inner.after) && tokens.is(inner.first, TokenKind::Underscore)
+    {
+        None
+    } else {
+        Some(run)
+    }
+}
+
+fn fat_arrow_in(tokens: &Tokens, run: Run) -> Option<usize> {
+    let mut index = run.first;
+    while index < run.after {
+        let cursor = tokens.at(index);
+        if cursor.kind == Kind::Plain(TokenKind::FatArrow) {
+            return Some(index);
+        }
+        index = cursor.after;
+    }
+    None
+}
+
+/// The description, with the template's holes numbered by the operands' fields.
+fn describe(parsed: &Parsed, is_global: bool) -> Result<String, Error> {
+    let has_raw = parsed.options.iter().any(|it| it.as_str() == "raw");
+    if is_global
+        && parsed
+            .options
+            .iter()
+            .any(|it| !matches!(it.as_str(), "att_syntax" | "raw"))
+    {
+        return Err(Error::MalformedAssembly);
+    }
+
+    let mut fields: Vec<usize> = Vec::new();
+    let mut count = 0usize;
+    for operand in &parsed.operands {
+        fields.push(count);
+        if operand.constant.is_none() {
+            count = count.saturating_add(1);
+        }
+    }
+    if is_global && count > 0 {
+        return Err(Error::MalformedAssembly);
+    }
+
+    let template = if has_raw {
+        escaped(&parsed.template)
+    } else {
+        numbered(parsed, &fields)?
+    };
+
+    let mut text = template;
+    text.push(FIELD);
+    text.push_str(&joined(&parsed.options, ","));
+    for operand in &parsed.operands {
+        if operand.constant.is_some() {
+            continue;
+        }
+        text.push(FIELD);
+        text.push_str(operand.direction.word());
+        text.push(' ');
+        text.push_str(&operand.register);
+    }
+    if text.chars().any(|it| it == '\u{0}') {
+        return Err(Error::MalformedAssembly);
+    }
+    Ok(text)
+}
+
+fn escaped(template: &str) -> String {
+    let mut out = String::new();
+    for character in template.chars() {
+        match character {
+            '{' => out.push_str("{{"),
+            '}' => out.push_str("}}"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn numbered(parsed: &Parsed, fields: &[usize]) -> Result<String, Error> {
+    let characters: Vec<char> = parsed.template.chars().collect();
+    let (mut out, mut index, mut next) = (String::new(), 0usize, 0usize);
+    while let Some(&character) = characters.get(index) {
+        index = index.saturating_add(1);
+        if character == '}' {
+            if characters.get(index) != Some(&'}') {
+                return Err(Error::MalformedAssembly);
+            }
+            index = index.saturating_add(1);
+            out.push_str("}}");
+            continue;
+        }
+        if character != '{' {
+            out.push(character);
+            continue;
+        }
+        if characters.get(index) == Some(&'{') {
+            index = index.saturating_add(1);
+            out.push_str("{{");
+            continue;
+        }
+
+        let (mut argument, mut modifier, mut in_modifier) = (String::new(), String::new(), false);
+        loop {
+            let Some(&inside) = characters.get(index) else {
+                return Err(Error::MalformedAssembly);
+            };
+            index = index.saturating_add(1);
+            if inside == '}' {
+                break;
+            }
+            if inside == ':' && !in_modifier {
+                in_modifier = true;
+            } else if in_modifier {
+                modifier.push(inside);
+            } else {
+                argument.push(inside);
+            }
+        }
+
+        let position = if argument.is_empty() {
+            let it = next;
+            next = next.saturating_add(1);
+            it
+        } else if let Some(number) = decimal(&argument) {
+            number
+        } else {
+            let mut found = None;
+            for (at, operand) in parsed.operands.iter().enumerate() {
+                if is_named(operand, argument.as_str()) {
+                    found = Some(at);
+                }
+            }
+            found.ok_or(Error::MalformedAssembly)?
+        };
+
+        let operand = parsed.operands.get(position).ok_or(Error::MalformedAssembly)?;
+        if let Some(constant) = &operand.constant {
+            if !modifier.is_empty() {
+                return Err(Error::MalformedAssembly);
+            }
+            out.push_str(constant);
+            continue;
+        }
+        if operand.register.starts_with('{') || operand.direction == Direction::Clobber {
+            return Err(Error::MalformedAssembly);
+        }
+        if operand.direction == Direction::Const && !modifier.is_empty() {
+            return Err(Error::MalformedAssembly);
+        }
+        let field = *fields.get(position).ok_or(Error::MalformedAssembly)?;
+        if !modifier.chars().all(|it| it.is_ascii_alphabetic()) {
+            return Err(Error::MalformedAssembly);
+        }
+        if modifier.is_empty() {
+            out.push_str(&format!("{{{field}}}"));
+        } else {
+            out.push_str(&format!("{{{field}:{modifier}}}"));
+        }
+    }
+    Ok(out)
+}
+
+fn decimal(text: &str) -> Option<usize> {
+    let mut value = 0usize;
+    for character in text.chars() {
+        let digit = character.to_digit(10)?;
+        value = value.checked_mul(10)?.checked_add(digit as usize)?;
+    }
+    Some(value)
+}
+
+/// The words of the description, eight bytes each, little-endian, and padded with zeros.
+fn words_of(description: &str) -> Vec<u64> {
+    let bytes = description.as_bytes();
+    let mut words = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() || words.len() % WORDS_PER_LEVEL != 0 {
+        let mut word = 0u64;
+        let mut offset = 8usize;
+        while offset > 0 {
+            offset -= 1;
+            let byte = bytes.get(start.saturating_add(offset)).copied().unwrap_or(0);
+            word = word.wrapping_mul(256).wrapping_add(byte as u64);
+        }
+        words.push(word);
+        start = start.saturating_add(8);
+    }
+    words
+}
+
+/// `$::Text<$::Text<$::End, ..>, ..>`, whose outermost level holds the first words.
+fn described_type(built_in: BuiltIn<'_>, description: &str, out: &mut TokenBuf) -> Result<(), Error> {
+    let words = words_of(description);
+    let levels = words.len() / WORDS_PER_LEVEL;
+    for _ in 0..levels {
+        built_in.quote("$::Text<", out)?;
+    }
+    built_in.quote("$::End", out)?;
+    let mut level = levels;
+    while level > 0 {
+        level -= 1;
+        let mut text = String::new();
+        for offset in 0..WORDS_PER_LEVEL {
+            let at = level.saturating_mul(WORDS_PER_LEVEL).saturating_add(offset);
+            let word = words.get(at).copied().unwrap_or(0);
+            text.push_str(&format!(", {word}"));
+        }
+        text.push('>');
+        built_in.quote(&text, out)?;
+    }
+    Ok(())
+}
+
+fn marked(name: &str, mark: u32, out: &mut TokenBuf) -> Result<(), Error> {
+    push_one(name, Origin::Mark(mark), out)
+}
+
+/// A block that evaluates the inputs, runs the stand-in, and moves each output to its place.
+fn expression(
+    built_in: BuiltIn<'_>,
+    tokens: &Tokens,
+    parsed: &Parsed,
+    description: &str,
+    mark: u32,
+    out: &mut TokenBuf,
+) -> Result<(), Error> {
+    let is_noreturn = parsed.options.iter().any(|it| it.as_str() == "noreturn");
+    if is_noreturn && parsed.operands.iter().any(|it| it.direction.writes()) {
+        return Err(Error::MalformedAssembly);
+    }
+
+    built_in.quote("{ let", out)?;
+    marked("__rattle_asm_in", mark, out)?;
+    built_in.quote("= (", out)?;
+    let mut inputs: Vec<usize> = Vec::new();
+    for (at, operand) in parsed.operands.iter().enumerate() {
+        if operand.constant.is_some() || !operand.direction.reads() {
+            continue;
+        }
+        let Some(input) = operand.input else {
+            return Err(Error::MalformedAssembly);
+        };
+        if operand.direction == Direction::Const {
+            built_in.quote("[(); (", out)?;
+            tokens.copy(input.first, input.after, out);
+            built_in.quote(") as usize],", out)?;
+        } else {
+            built_in.quote("(", out)?;
+            tokens.copy(input.first, input.after, out);
+            built_in.quote("),", out)?;
+        }
+        inputs.push(at);
+    }
+    built_in.quote("); let mut", out)?;
+    marked("__rattle_asm_out", mark, out)?;
+    built_in.quote("= (", out)?;
+    for (at, operand) in parsed.operands.iter().enumerate() {
+        if operand.constant.is_some() || !operand.direction.writes() {
+            continue;
+        }
+        if operand.output.is_some() {
+            built_in.quote("$::uninit(),", out)?;
+        } else if operand.direction.reads() {
+            let mut position = None;
+            for (number, &input) in inputs.iter().enumerate() {
+                if input == at {
+                    position = Some(number);
+                }
+            }
+            let position = position.ok_or(Error::MalformedAssembly)?;
+            built_in.quote("$::like(&", out)?;
+            marked("__rattle_asm_in", mark, out)?;
+            built_in.quote(&format!(".{position}),"), out)?;
+        } else {
+            let ty = match operand.register.as_str() {
+                "reg_byte" => "u8",
+                "xmm_reg" => "[u64; 2]",
+                "ymm_reg" => "[u64; 4]",
+                "zmm_reg" => "[u64; 8]",
+                _ => "u64",
+            };
+            built_in.quote(&format!("$::uninit::<{ty}>(),"), out)?;
+        }
+    }
+    built_in.quote(");", out)?;
+
+    built_in.quote(
+        if is_noreturn {
+            "$::diverging::<"
+        } else {
+            "$::block::<"
+        },
+        out,
+    )?;
+    described_type(built_in, description, out)?;
+    built_in.quote(", _, _>(", out)?;
+    marked("__rattle_asm_in", mark, out)?;
+    built_in.quote(", &raw mut", out)?;
+    marked("__rattle_asm_out", mark, out)?;
+    built_in.quote(")", out)?;
+    if is_noreturn {
+        built_in.quote("}", out)?;
+        return Ok(());
+    }
+    built_in.quote(";", out)?;
+
+    let mut position = 0usize;
+    for operand in &parsed.operands {
+        if operand.constant.is_some() || !operand.direction.writes() {
+            continue;
+        }
+        if let Some(place) = operand.output {
+            tokens.copy(place.first, place.after, out);
+            built_in.quote("=", out)?;
+            marked("__rattle_asm_out", mark, out)?;
+            built_in.quote(&format!(".{position}.assume_init();"), out)?;
+        }
+        position = position.saturating_add(1);
+    }
+    built_in.quote("}", out)?;
+    Ok(())
+}

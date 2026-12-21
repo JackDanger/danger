@@ -1,0 +1,628 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Two counters of a loop that start alike and step alike hold the same on every turn. The second
+//! then reads the first, and the next walk drops its steps. The check takes the facts that say so.
+
+ghost { from Rattle.mid.specs.Grown use Sized };
+ghost { from Rattle.mid.specs.Shape use Within as Inside };
+ghost { from Rattle.mid.specs.TheConstants use BLOCKS, INSTS };
+ghost { from Rattle.simplify.specs.Kept use Good };
+ghost {
+  from Rattle.simplify.specs.TheConstants use
+    motion-versions-plan-AT_ONCE as AT_ONCE, motion-versions-plan-FACTS as FACTS
+};
+ghost { from Rattle.simplify.specs.Checks.Versions use Fits };
+ghost { from Rattle.simplify.specs.View use Analyzed };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::analyses::Analyses;
+use crate::blocks::{in_order, input_from, rows_of};
+use crate::diamonds::shared::after_head;
+use crate::motion::versions::check::alike::are_same;
+use crate::motion::versions::check::facts::Alive;
+use crate::motion::versions::plan::{AT_ONCE, Claim, FACTS, Fact, Place, Plan};
+use crate::sink::packs::check::From;
+use crate::ssa::roles::Roles;
+use crate::unroll::counted::Tables;
+use crate::unroll::measure::def;
+use ids::{Label, Run};
+use machine::Size;
+use mid::{BLOCKS, BinOp, Func, INSTS, Inst, Operand, REGS, Reg};
+use mid_flow::graph::EDGES;
+use mid_flow::loops::Within;
+use mid_func::operand::{reg, same};
+use mid_func::regs::{edge, edges};
+use support::run;
+
+/// What is read while the facts are found.
+#[derive(Drop)]
+pub struct Search<'a> {
+    pub f: &'a Func,
+    pub a: &'a Analyses,
+    pub roles: &'a Roles,
+    pub writers: &'a Tables,
+}
+
+/// A phi register, and the register of the head that reads it.
+#[derive(Clone, Copy)]
+struct Counter {
+    phi: Reg,
+    read: Reg,
+}
+
+/// The most rows of a head that are read, ways into it, and blocks of a loop.
+const MAX_ROWS: u32 = 24;
+
+const MAX_WAYS: u32 = 4;
+
+const MAX_BLOCKS: usize = 96;
+
+/// The most facts that a pair adds.
+const PER_PAIR: usize = 3 + 5 * MAX_WAYS as usize;
+
+/// How often the facts go round the loop before they must stand.
+const MAX_ROUNDS: u32 = 4;
+
+fn counter_at(s: &Search, row: u32) -> Option<Counter>
+    requires { Good s.now.f.now × (row < s.now.f.now.ninsts) }
+{
+    let line = s.f.insts[row as usize];
+    match line {
+        Inst::Move {
+            dst,
+            src: Operand::Reg { reg: phi },
+        } if s.roles.is_phi(phi) && !s.roles.is_phi(dst) => Some(Counter { phi, read: dst }),
+        _ => None,
+    }
+}
+
+/// How a way into the head gives both counters their next values.
+#[derive(Clone, Copy)]
+enum Way {
+    Number { bits: u64 },
+    Value { from: Reg },
+    Kept,
+    Step { x: Reg, y: Reg, s: Size, by: u64 },
+}
+
+fn step_of(s: &Search, sum: Reg, from: Reg) -> Option<(Size, u64)>
+    requires { Good s.now.f.now }
+{
+    match def(s.f, s.writers, sum) {
+        Inst::Bin {
+            op: BinOp::Add,
+            s: size,
+            lhs,
+            rhs: Operand::Imm { bits },
+            ..
+        } if same(lhs, reg(from)) => Some((size, bits)),
+        _ => None,
+    }
+}
+
+fn way_from(s: &Search, b: Label, one: Counter, other: Counter) -> Option<Way>
+    requires { Good s.now.f.now }
+{
+    if b.id as usize >= s.f.nblocks {
+        return None;
+    }
+    match (input_from(s.f, b, one.phi)?, input_from(s.f, b, other.phi)?) {
+        (Operand::Imm { bits }, Operand::Imm { bits: n }) if bits == n => Some(Way::Number {
+            bits,
+        }),
+        (Operand::Reg { reg: x }, Operand::Reg { reg: y }) => {
+            if x.id == y.id {
+                return Some(Way::Value { from: x });
+            }
+            if x.id == one.read.id && y.id == other.read.id {
+                return Some(Way::Kept);
+            }
+            let (size, by) = step_of(s, x, one.read)?;
+            let (other_size, other_by) = step_of(s, y, other.read)?;
+            if size == other_size && by == other_by {
+                Some(Way::Step { x, y, s: size, by })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn way_in(s: &Search, head: Label, k: u32) -> Label
+    requires { head.id < BLOCKS }
+{
+    let ways = s.a.graph.preds[head.id as usize];
+    s.a.graph.sources[(ways.first as usize + k as usize) % EDGES]
+}
+
+fn are_twins(s: &Search, head: Label, one: Counter, other: Counter) -> bool
+    requires { Good s.now.f.now × (head.id < BLOCKS) }
+{
+    let ways = s.a.graph.npreds(head);
+    if ways > MAX_WAYS {
+        return false;
+    }
+    for k in 0..ways {
+        if way_from(s, way_in(s, head, k), one, other).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn add(plan: &mut Plan, first: u32, len: &mut u32, fact: Fact)
+    requires { first + AT_ONCE ≤ FACTS }
+{
+    if (*len as usize) < AT_ONCE {
+        plan.facts[(first + *len) as usize] = fact;
+        *len += 1;
+    }
+}
+
+fn add_same(plan: &mut Plan, first: u32, len: &mut u32, one: Reg, other: Reg)
+    requires { first + AT_ONCE ≤ FACTS }
+{
+    add(plan, first, len, Fact::Same { one, other });
+}
+
+fn add_way(plan: &mut Plan, first: u32, len: &mut u32, way: Way, one: Counter, other: Counter)
+    requires { first + AT_ONCE ≤ FACTS }
+{
+    match way {
+        Way::Number { bits } => {
+            add(plan, first, len, Fact::Is { of: one.phi, bits });
+            add(
+                plan,
+                first,
+                len,
+                Fact::Is {
+                    of: other.phi,
+                    bits,
+                },
+            );
+        }
+        Way::Value { from } => {
+            add_same(plan, first, len, one.phi, from);
+            add_same(plan, first, len, other.phi, from);
+        }
+        Way::Kept => add_same(plan, first, len, other.read, one.phi),
+        Way::Step { x, y, s, by } => {
+            let (dst, of) = (x, one.read);
+            add(plan, first, len, Fact::Ahead { dst, of, s, by });
+            let (dst, of) = (y, other.read);
+            add(plan, first, len, Fact::Ahead { dst, of, s, by });
+            add_same(plan, first, len, x, y);
+            add_same(plan, first, len, y, one.phi);
+            add_same(plan, first, len, x, other.phi);
+        }
+    }
+}
+
+fn add_pair(
+    s: &Search,
+    plan: &mut Plan,
+    first: u32,
+    len: &mut u32,
+    head: Label,
+    one: Counter,
+    other: Counter,
+)
+    requires { Good s.now.f.now × (head.id < BLOCKS) × (first + AT_ONCE ≤ FACTS) }
+{
+    add_same(plan, first, len, one.phi, other.phi);
+    add_same(plan, first, len, other.phi, one.read);
+    add_same(plan, first, len, one.read, other.read);
+    for k in 0..s.a.graph.npreds(head) {
+        if let Some(way) = way_from(s, way_in(s, head, k), one, other) {
+            add_way(plan, first, len, way, one, other);
+        }
+    }
+}
+
+/// The first counter of the head above row `below` that is the twin of the one there.
+fn leader(s: &Search, head: Label, below: u32) -> Option<Counter>
+    requires { Good s.now.f.now × (head.id < BLOCKS) × (below < s.now.f.now.ninsts) }
+{
+    let other = counter_at(s, below)?;
+    for row in rows_of(s.f, head).first..below {
+        if let Some(one) = counter_at(s, row) {
+            if are_twins(s, head, one, other) {
+                return Some(one);
+            }
+        }
+    }
+    None
+}
+
+/// Adds the facts for the twins of the head, while there is room.
+fn add_head(s: &Search, plan: &mut Plan, first: u32, len: &mut u32, head: Label)
+    requires { Good s.now.f.now × (head.id < BLOCKS) × (first + AT_ONCE ≤ FACTS) }
+{
+    let rows = rows_of(s.f, head);
+    for row in rows.first..rows.first + rows.len.min(MAX_ROWS) {
+        if *len as usize > AT_ONCE - PER_PAIR {
+            return;
+        }
+        if let (Some(one), Some(other)) = (leader(s, head, row), counter_at(s, row)) {
+            add_pair(s, plan, first, len, head, one, other);
+        }
+    }
+}
+
+fn has_twins(s: &Search, head: Label) -> bool
+    requires { Good s.now.f.now × (head.id < BLOCKS) }
+{
+    let rows = rows_of(s.f, head);
+    for row in rows.first..rows.first + rows.len.min(MAX_ROWS) {
+        if leader(s, head, row).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether some loop has twins.
+pub fn finds(s: &Search) -> bool
+    requires { Good s.now.f.now }
+{
+    for b in 0..s.f.nblocks {
+        if s.a.loops.is_head[b] && has_twins(s, Label { id: b as u32 }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the block is the head, or lies right inside a loop whose head has the set.
+fn is_inside(s: &Search, plan: &Plan, head: Label, set: Run, b: Label) -> bool
+    requires { b.id < BLOCKS }
+{
+    let around = s.a.loops.parent_loop[b.id as usize];
+    let Within::Loop { head: above } = around else {
+        return b.id == head.id;
+    };
+    b.id == head.id
+        || (has_set(plan, above, set) && plan.claims[above.id as usize % BLOCKS].mask != 0)
+}
+
+fn has_set(plan: &Plan, b: Label, set: Run) -> bool {
+    let own = plan.claims[b.id as usize % BLOCKS].set;
+    own.len > 0 && own.first == set.first
+}
+
+fn mask_of(alive: &Alive) -> u64
+    requires { Fits alive.now }
+{
+    let mut mask = 0;
+    for k in 0..alive.set.len as usize {
+        mask |= (alive.on[k] as u64) << k;
+    }
+    mask
+}
+
+fn after_line(f: &Func, alive: &Alive, plan: &Plan, inst: &Inst) -> Alive
+    requires { Good f.now × Fits alive.now }
+    ensures { Fits result }
+{
+    match *inst {
+        Inst::Call { results, .. } => alive.past_call(plan, f, results),
+        _ => alive.step(plan, inst),
+    }
+}
+
+/// Which facts hold at the end of the block.
+fn mask_after(s: &Search, plan: &Plan, b: Label) -> u64
+    requires { Good s.now.f.now × (b.id < BLOCKS) }
+{
+    let Some(mut alive) = Alive::claimed(&plan.claims[b.id as usize]) else {
+        return 0;
+    };
+    let rows = rows_of(s.f, b);
+    for row in rows.first..rows.first + rows.len {
+        alive = after_line(s.f, &alive, plan, &s.f.insts[row as usize]);
+    }
+    mask_of(&alive)
+}
+
+/// Takes from the claims of the blocks after `b` what does not hold at its end. Returns whether it
+/// took any.
+pub fn hand_on(s: &Search, plan: &mut Plan, set: Run, b: Label) -> bool
+    requires { Good s.now.f.now × (b.id < s.now.f.now.nblocks) }
+{
+    let holds = mask_after(s, plan, b);
+    let term = &s.f.blocks[b.id as usize].term;
+    let mut took = false;
+    for k in 0..edges(term) {
+        let to = edge(s.f, term, k);
+        if has_set(plan, to, set) {
+            let mask = plan.claims[to.id as usize % BLOCKS].mask;
+            took |= mask & !holds != 0;
+            plan.claims[to.id as usize % BLOCKS].mask = mask & holds;
+        }
+    }
+    took
+}
+
+/// Gives the set to the blocks of the loop, with all of it claimed, and to the ways into the loop.
+fn claim_all(s: &Search, plan: &mut Plan, head: Label, set: Run)
+    requires { Good s.now.f.now × (head.id < BLOCKS) }
+{
+    for k in 0..MAX_BLOCKS {
+        if let Some(b) = after_head(s.f, &s.a.graph, head, k) {
+            if is_inside(s, plan, head, set, b) {
+                plan.claims[b.id as usize].set = set;
+                plan.claims[b.id as usize].mask = u64::MAX >> (64 - set.len.clamp(1, 64));
+            }
+        }
+    }
+    for k in 0..s.a.graph.npreds(head) {
+        let claim = &mut plan.claims[way_in(s, head, k).id as usize % BLOCKS];
+        if claim.set.len == 0 {
+            claim.set = set;
+        }
+    }
+}
+
+/// A block that is entered from one without the set can claim nothing.
+fn drop_entered(s: &Search, plan: &mut Plan, set: Run, b: Label)
+    requires { b.id < BLOCKS }
+{
+    for k in 0..s.a.graph.npreds(b) {
+        if !has_set(plan, way_in(s, b, k), set) {
+            plan.claims[b.id as usize].mask = 0;
+        }
+    }
+}
+
+/// Returns whether a round took from a claim.
+fn go_round(s: &Search, plan: &mut Plan, head: Label, set: Run) -> bool
+    requires { Good s.now.f.now }
+{
+    let mut took = false;
+    for k in 0..MAX_BLOCKS {
+        if let Some(b) = after_head(s.f, &s.a.graph, head, k) {
+            if has_set(plan, b, set) {
+                took |= hand_on(s, plan, set, b);
+            }
+        }
+    }
+    took
+}
+
+/// Cuts the claims down to what holds. Returns false if they did not come to rest.
+fn settle(s: &Search, plan: &mut Plan, head: Label, set: Run) -> bool
+    requires { Good s.now.f.now × (head.id < BLOCKS) }
+{
+    for k in 0..MAX_BLOCKS {
+        if let Some(b) = after_head(s.f, &s.a.graph, head, k) {
+            if has_set(plan, b, set) {
+                drop_entered(s, plan, set, b);
+            }
+        }
+    }
+    for k in 0..s.a.graph.npreds(head) {
+        let from = way_in(s, head, k);
+        if (from.id as usize) < s.f.nblocks && has_set(plan, from, set) {
+            hand_on(s, plan, set, from);
+        }
+    }
+    for counter in 0..MAX_ROUNDS {
+        if !go_round(s, plan, head, set) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The row of the block that moves to the register.
+fn row_of(out: &Func, b: Label, to: Reg) -> Option<u32>
+    requires { Sized out.now × (b.id < BLOCKS) }
+    ensures { IfSome result λ row. row < INSTS }
+{
+    let rows = out.blocks[b.id as usize].insts;
+    if !run::within(rows, INSTS) {
+        return None;
+    }
+    for row in rows.first..rows.first + rows.len {
+        let line = out.insts[row as usize];
+        if let Inst::Move { dst, .. } = line {
+            if dst.id == to.id {
+                return Some(row);
+            }
+        }
+    }
+    None
+}
+
+/// Has the line of the head that reads the counter read `from`.
+fn reread(out: &mut Func, head: Label, counter: Counter, from: Reg)
+    requires { Sized out.old × (head.id < BLOCKS) }
+    ensures { Sized out.new }
+{
+    if let Some(row) = row_of(out, head, counter.read) {
+        out.insts[row as usize] = Inst::Move {
+            dst: counter.read,
+            src: reg(from),
+        };
+    }
+}
+
+/// Lets each counter of the head read its leader, where the facts allow it.
+fn join_at(s: &Search, out: &mut Func, plan: &Plan, head: Label) -> bool
+    requires { Good s.now.f.now × (head.id < s.now.f.now.nblocks) × Sized out.old }
+    ensures { Sized out.new }
+{
+    let Some(mut alive) = Alive::claimed(&plan.claims[head.id as usize]) else {
+        return false;
+    };
+    let mut any = false;
+    let rows = rows_of(s.f, head);
+    for row in rows.first..rows.first + rows.len.min(MAX_ROWS) {
+        if let (Some(one), Some(other)) = (leader(s, head, row), counter_at(s, row)) {
+            if are_same(&alive, plan, other.phi, one.read) {
+                reread(out, head, other, one.read);
+                any = true;
+            }
+        }
+        alive = after_line(s.f, &alive, plan, &s.f.insts[row as usize]);
+    }
+    any
+}
+
+fn give_up(s: &Search, plan: &mut Plan, head: Label, set: Run)
+    requires { Good s.now.f.now }
+{
+    for k in 0..MAX_BLOCKS {
+        if let Some(b) = after_head(s.f, &s.a.graph, head, k) {
+            if has_set(plan, b, set) {
+                plan.claims[b.id as usize].mask = 0;
+            }
+        }
+    }
+}
+
+/// Joins the twins of the loop and of those inside it. Returns whether it joined any.
+fn write_loop(s: &Search, out: &mut Func, plan: &mut Plan, head: Label, first: u32) -> bool
+    requires { Good s.now.f.now × (head.id < BLOCKS) × (first + AT_ONCE ≤ FACTS) × Sized out.old }
+    ensures { Sized out.new }
+{
+    let mut len = 0;
+    let depth = s.a.loops.depth[head.id as usize];
+    add_head(s, plan, first, &mut len, head);
+    for k in 1..MAX_BLOCKS {
+        if let Some(b) = after_head(s.f, &s.a.graph, head, k) {
+            if s.a.loops.is_head[b.id as usize] && s.a.loops.depth[b.id as usize] > depth {
+                add_head(s, plan, first, &mut len, b);
+            }
+        }
+    }
+    let set = Run { first, len };
+    claim_all(s, plan, head, set);
+    if !settle(s, plan, head, set) {
+        give_up(s, plan, head, set);
+        return false;
+    }
+    let mut any = false;
+    for k in 0..MAX_BLOCKS {
+        if let Some(b) = after_head(s.f, &s.a.graph, head, k) {
+            if s.a.loops.is_head[b.id as usize] && has_set(plan, b, set) {
+                any |= join_at(s, out, plan, b);
+            }
+        }
+    }
+    any
+}
+
+/// How many rows at the start of the run move a register to one that is no phi.
+fn moves_at(f: &Func, roles: &Roles, rows: Run) -> u32
+    requires { Good f.now × Inside rows f.now.ninsts }
+    ensures { result ≤ rows.len }
+{
+    for k in 0..rows.len.min(MAX_ROWS) {
+        let line = f.insts[(rows.first + k) as usize];
+        match line {
+            Inst::Move {
+                dst,
+                src: Operand::Reg { .. },
+            } if !roles.is_phi(dst) => {}
+            _ => return k,
+        }
+    }
+    rows.len.min(MAX_ROWS)
+}
+
+fn reads_phi(roles: &Roles, inst: Inst) -> bool {
+    match inst {
+        Inst::Move {
+            src: Operand::Reg { reg },
+            ..
+        } => (reg.id as usize) < REGS && roles.is_phi(reg),
+        _ => false,
+    }
+}
+
+/// Writes from row `at` on those moves that read a phi, or the others. Returns the row after them.
+fn put_moves(
+    f: &Func,
+    out: &mut Func,
+    roles: &Roles,
+    from: &mut From,
+    moves: Run,
+    at: u32,
+    phis: bool,
+) -> u32
+    requires { Good f.now × Inside moves f.now.ninsts × Sized out.old }
+    ensures { Sized out.new }
+{
+    let mut next = at;
+    for row in moves.first..moves.first + moves.len {
+        let line = f.insts[row as usize];
+        if reads_phi(roles, line) == phis && (next as usize) < INSTS {
+            out.insts[next as usize] = line;
+            from[next as usize] = row;
+            next += 1;
+        }
+    }
+    next
+}
+
+/// Brings the reads of phis back to the start of each head, as SSA form has them. `out` is a copy
+/// of `f`, row for row.
+pub fn reads_first(f: &Func, out: &mut Func, a: &Analyses, roles: &Roles, from: &mut From)
+    requires { Good f.now × Sized out.old }
+    ensures { Sized out.new }
+{
+    for row in 0..f.ninsts {
+        from[row] = row as u32;
+    }
+    for b in 0..f.nblocks {
+        if a.loops.is_head[b] {
+            let rows = rows_of(f, Label { id: b as u32 });
+            let len = moves_at(f, roles, rows);
+            let moves = Run { len, ..rows };
+            let next = put_moves(f, out, roles, from, moves, rows.first, true);
+            put_moves(f, out, roles, from, moves, next, false);
+        }
+    }
+}
+
+/// A block that is not reached needs no check.
+pub fn place_of(s: &Search, block: Label) -> Place
+    requires { Analyzed s.now.a.now s.now.f.now }
+{
+    if in_order(&s.a.graph, block) {
+        Place::Start { block }
+    } else {
+        Place::Nowhere
+    }
+}
+
+/// Joins the twins in `out`, a copy of the function. Returns whether it joined any.
+pub fn write(s: &Search, out: &mut Func, plan: &mut Plan) -> bool
+    requires { Good s.now.f.now × Analyzed s.now.a.now s.now.f.now × Sized out.old }
+    ensures { Sized out.new }
+{
+    for b in 0..s.f.nblocks {
+        plan.claims[b] = Claim {
+            place: place_of(s, Label { id: b as u32 }),
+            set: Run { first: 0, len: 0 },
+            mask: 0,
+            measures: None,
+        };
+    }
+    let (mut first, mut any) = (0, false);
+    for i in 0..s.a.graph.norder {
+        let head = s.a.graph.order[i];
+        let row = head.id as usize;
+        if first as usize + AT_ONCE > FACTS {
+            return any;
+        }
+        if s.a.loops.is_head[row] && plan.claims[row].set.len == 0 && has_twins(s, head) {
+            any |= write_loop(s, out, plan, head, first);
+            first += AT_ONCE as u32;
+        }
+    }
+    any
+}

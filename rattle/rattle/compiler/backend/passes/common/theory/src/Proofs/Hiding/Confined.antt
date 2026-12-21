@@ -1,0 +1,414 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR names only blocks that it was given. So a refinement keeps clear of any private blocks.
+
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use Flow, exiting, normally, reserving, returning, run_statement
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Call, Invocation, Op, Room, call, for_frame, reserve
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Syntax use Function, FunctionId, Local, Statement, Ty
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use BlockId, Value, to_values, unit
+from RattleMirOptimizer.BlockIds use KeepsApart, in_value, map_some
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use
+    ForeignCodeIgnoresIds, Renumbers, RenumbersRoot, reply
+from RattleMirOptimizer.Proofs.BlockIds.Statements use
+    after_prologue_runs, call_ignores_ids, in_flow, in_locals, statement_runs
+from RattleMirOptimizer.Proofs.BlockIds.Trees use renumbers_root
+from RattleMirOptimizer.Proofs.Copying.Calls use after_prologue
+from RattleMirOptimizer.Proofs.Hiding.Fixed use
+    Fixes, fixed_operation, fixed_value, known_list, known_reply, known_value
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_weaken
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    EntersHiding, Grows, Hides, IsWithin, Keeps, Known, KnowsCall, KnowsOperation, KnowsReply,
+    KnowsValue, KnowsValues, Relation, SameKnown, Secrets, both_abort, both_act, both_call,
+    both_choose, both_return, knowing, no_secrets, repeats_for_call, source_acts, source_calls,
+    source_chooses, source_faults, source_frees
+from RattleMirOptimizer.Proofs.Refinement use then
+from RattleMirOptimizer.Proofs.Refinement.Relation use
+    Code, EntersRefining, Matches, Refines, Root, Same, Setting
+from RattleTrees.Node use Choice, choose, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-bind, root-node
+from RattleTrees.Tree use root, ◌>>=◌
+from std.Bool use true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub StaysIn : {A : Type 0} (Result : Known → A → Type 0) (Next : Known → Code A → Type 0)
+    → Known
+    → Root A
+    → Type 0
+StaysIn Result _ known (ret a) = Result known a
+StaysIn _ _ _ fault = Unit
+StaysIn _ Next known (choose arity next) = (choice : Choice arity) → Next known (next choice)
+StaysIn _ Next known (op o next) =
+    KnowsOperation known o
+    × ((more : Known) (answer : (Op ⊕ Call).Answer o)
+        → IsWithin known more
+        → KnowsReply more (reply o answer)
+        → Next more (next answer))
+
+pub record Confined {A : Type 0} (Result : Known → A → Type 0) (known : Known) (code : Code A)
+    : Type 1 where
+  pub Holds : Known → Code A → Type 0
+  pub start : Holds known code
+  pub stays : (now : Known) (t : Code A) → Holds now t → StaysIn Result Holds now (root t)
+
+pub past_reserve :
+    {A : Type 0} {Result : Known → A → Type 0} {known : Known} (room : Room) (code : Code A)
+    → Confined Result known (reserving true room code)
+    → Confined Result known code
+past_reserve {Result} {known} room code it = record {
+  Holds = it.Holds;
+  start =
+      (subst (StaysIn Result it.Holds known) (root-node (op (inl (reserve room)) λ _. code))
+          (it.stays known _ it.start)).1
+        known tt (λ _ p. p) tt;
+  stays = it.stays;
+}
+
+abbrev pub KnowsLocals : Known → Locals → Type 0
+KnowsLocals known locals =
+    (x : Local) (value : Value) → locals x ≡ some value → KnowsValue known value
+
+abbrev pub KnowsFlow : Known → Flow → Type 0
+KnowsFlow known (normally locals) = KnowsLocals known locals
+KnowsFlow known (exiting _ locals) = KnowsLocals known locals
+KnowsFlow known (returning value) = KnowsValue known value
+
+pub confined_bind :
+    {A B : Type 0} {P : Known → A → Type 0} {Q : Known → B → Type 0} {known : Known} {t : Code A}
+    {next : A → Code B}
+    → Confined P known t
+    → ((more : Known) (a : A) → IsWithin known more → P more a → Confined Q more (next a))
+    → Confined Q known (t >>= next)
+confined_bind {A} {B} {P} {Q} {known} {t} {next} first second = record {
+  Holds = H;
+  start = inl (t, first.start, λ _ p. p, refl);
+  stays = stays;
+}
+  where
+    H : Known → Code B → Type 0
+    H now u =
+        ((v : Code A) × first.Holds now v × IsWithin known now × (u ≡ (v >>= next)))
+        ⊎ ((w : Known) × (a : A) × (p : IsWithin known w) × (q : P w a) × (second w a p q).Holds now
+              u)
+
+    weaken : (G : Known → Code B → Type 0)
+        → ((now : Known) (u : Code B) → G now u → H now u)
+        → (now : Known) (n : Root B) → StaysIn Q G now n
+        → StaysIn Q H now n
+    weaken _ _ _ (ret _) h = h
+    weaken _ _ _ fault h = h
+    weaken _ f now (choose _ _) h = λ c. f now _ (h c)
+    weaken _ f _ (op _ _) h = (h.0, λ more x p q. f more _ (h.1 more x p q))
+
+    later : (w : Known) (a : A) (p : IsWithin known w) (q : P w a) (now : Known) (u : Code B)
+        → (second w a p q).Holds now u
+        → StaysIn Q H now (root u)
+    later w a p q now u h =
+        weaken (second w a p q).Holds (λ _ _ it. inr (w, a, p, q, it)) now (root u)
+          ((second w a p q).stays now u h)
+
+    by_root : (now : Known) (n : Root A)
+        → IsWithin known now
+        → StaysIn P first.Holds now n
+        → StaysIn Q H now (then n next)
+    by_root now (ret a) p h = later now a p h now _ (second now a p h).start
+    by_root _ fault _ _ = tt
+    by_root _ (choose _ k) p h = λ c. inl (k c, h c, p, refl)
+    by_root _ (op _ k) p h =
+        (h.0, λ more x q r. inl (k x, h.1 more x q r, λ id it. q id (p id it), refl))
+
+    stays : (now : Known) (u : Code B) → H now u → StaysIn Q H now (root u)
+    stays now _ (inl (v, h, p, e)) =
+        subst (StaysIn Q H now) (sym (ap root e ∙ root-bind v next))
+          (by_root now (root v) p (first.stays now v h))
+    stays now u (inr (w, a, p, q, h)) = later w a p q now u h
+
+-- A tree that every renaming of the other blocks leaves as it is names only these blocks.
+mod _ {A : Type 0} (in_result : (BlockId → BlockId) → A → A) (Result : Known → A → Type 0)
+    (by_renaming : (known : Known) (a : A)
+      → ((f : BlockId → BlockId) → KeepsApart f → Fixes known f → a ≡ in_result f a)
+      → Result known a) where
+  abbrev IsFixed : Known → Code A → Type 0
+  IsFixed known t =
+      (f : BlockId → BlockId) → KeepsApart f → Fixes known f → Renumbers f (in_result f) t t
+
+  fixed_root : (now : Known) (n : Root A)
+      → ((f : BlockId → BlockId)
+          → KeepsApart f
+          → Fixes now f
+          → RenumbersRoot f (in_result f) (Renumbers f (in_result f)) n n)
+      → StaysIn Result IsFixed now n
+  fixed_root now (ret a) h = by_renaming now a h
+  fixed_root _ fault _ = tt
+  fixed_root _ (choose _ _) h = λ c f apart fixes. (h f apart fixes).1 c c refl
+  fixed_root now (op o _) h =
+      (fixed_operation now o λ f apart fixes. ((h f apart fixes).0, (h f apart fixes).1),
+        λ more x within known f apart fixes.
+          (h f apart λ id p. fixes id (within id p)).2 x x
+            (known_reply more f fixes (reply o x) known))
+
+  confined_if_fixed : (known : Known) (t : Code A) → IsFixed known t → Confined Result known t
+  confined_if_fixed _ _ h = record {
+    Holds = IsFixed;
+    start = h;
+    stays = λ now u it. fixed_root now (root u) λ f apart fixes. renumbers_root (it f apart fixes);
+  }
+
+known_locals : (known : Known) (f : BlockId → BlockId)
+    → Fixes known f
+    → (locals : Locals) → KnowsLocals known locals
+    → locals ≡ in_locals f locals
+known_locals known f fixes locals h = fun_ext λ x. by_value x (locals x) refl
+  where
+    by_value :
+        (x : Local) (found : Option Value) → locals x ≡ found → found ≡ map_some (in_value f) found
+    by_value _ none _ = refl
+    by_value x (some value) p = ap some (known_value known f fixes value (h x value p))
+
+fixed_locals : (known : Known) (locals : Locals)
+    → ((f : BlockId → BlockId) → KeepsApart f → Fixes known f → locals ≡ in_locals f locals)
+    → KnowsLocals known locals
+fixed_locals known locals h x value p = fixed_value known value λ f apart fixes.
+    some-injective value (in_value f value)
+      (sym p ∙ (λ i. h f apart fixes i x) ∙ ap (map_some (in_value f)) p)
+
+abbrev locals_of : Flow → Locals
+locals_of (normally locals) = locals
+locals_of (exiting _ locals) = locals
+locals_of _ = λ _. none
+
+abbrev value_of : Flow → Value
+value_of (returning value) = value
+value_of _ = unit
+
+fixed_flow : (known : Known) (flow : Flow)
+    → ((f : BlockId → BlockId) → KeepsApart f → Fixes known f → flow ≡ in_flow f flow)
+    → KnowsFlow known flow
+fixed_flow known (normally locals) h =
+    fixed_locals known locals λ f apart fixes. ap locals_of (h f apart fixes)
+fixed_flow known (exiting _ locals) h =
+    fixed_locals known locals λ f apart fixes. ap locals_of (h f apart fixes)
+fixed_flow known (returning value) h =
+    fixed_value known value λ f apart fixes. ap value_of (h f apart fixes)
+
+pub statement_is_confined :
+    (context : Context) (types : List Ty) (it : Statement) (locals : Locals) (known : Known)
+    → KnowsLocals known locals
+    → Confined KnowsFlow known (run_statement context types it locals)
+statement_is_confined context types it locals known h =
+    confined_if_fixed in_flow KnowsFlow fixed_flow known _ λ f apart fixes.
+      subst
+        (λ l.
+          Renumbers f (in_flow f) (run_statement context types it locals)
+            (run_statement context types it l))
+        (sym (known_locals known f fixes locals h)) (statement_runs f apart context types it locals)
+
+pub function_is_confined :
+    (declarations : Declarations) (it : Function) (arguments : List Concrete) (values : List Value)
+    (result : Concrete) (known : Known)
+    → KnowsValues known (to_values values)
+    → Confined KnowsValue known (after_prologue declarations it arguments values result)
+function_is_confined declarations it arguments values result known h =
+    confined_if_fixed in_value KnowsValue fixed_value known _ λ f apart fixes.
+      subst
+        (λ l.
+          Renumbers f (in_value f) (after_prologue declarations it arguments values result)
+            (after_prologue declarations it arguments l result))
+        (sym (known_list known f fixes values h))
+        (after_prologue_runs f apart declarations it arguments values result)
+
+pub foreign_is_confined : (program : Program)
+    → ForeignCodeIgnoresIds program
+    → (id : FunctionId) (values : List Value) (result : Concrete) (known : Known)
+    → KnowsValues known (to_values values)
+    → Confined KnowsValue known (program.foreign id values result)
+foreign_is_confined program foreign id values result known h =
+    confined_if_fixed in_value KnowsValue fixed_value known _ λ f apart fixes.
+      subst
+        (λ l.
+          Renumbers f (in_value f) (program.foreign id values result) (program.foreign id l result))
+        (sym (known_list known f fixes values h)) (foreign f apart id values result)
+
+abbrev pub CallsAreConfined : (enters : Invocation → Code Value) → Type 1
+CallsAreConfined enters =
+    (invocation : Invocation) (known : Known)
+    → KnowsCall known invocation
+    → Confined KnowsValue known (enters invocation)
+
+pub calls_are_confined :
+    (program : Program) → ForeignCodeIgnoresIds program → CallsAreConfined (enter program)
+calls_are_confined program foreign (call callee values result) known h =
+    confined_if_fixed in_value KnowsValue fixed_value known _ λ f apart fixes.
+      subst
+        (λ l.
+          Renumbers f (in_value f) (enter program (call callee values result))
+            (enter program (call callee l result)))
+        (sym (known_list known f fixes values h))
+        (call_ignores_ids f apart program foreign (call callee values result))
+
+abbrev pub arguments_of : Invocation → List Value
+arguments_of (call _ arguments _) = arguments
+
+abbrev pub KeepsArguments : Setting → Type 0
+KeepsArguments setting =
+    (new old : Invocation) → setting.leeway.Replaces new old → arguments_of new ≡ arguments_of old
+
+pub same_arguments : (known : Known) (new old : Invocation)
+    → arguments_of new ≡ arguments_of old
+    → KnowsCall known old
+    → KnowsCall known new
+same_arguments known (call _ _ _) (call _ _ _) p =
+    subst (λ it. KnowsValues known (to_values it)) (sym p)
+
+mod _ {setting : Setting} {A B : Type 0} {Q : A → B → Type 0} {P : Known → B → Type 0} {t : Code A}
+    {s : Code B} (now : Secrets) (calls : CallsAreConfined setting.enters)
+    (keeps : KeepsArguments setting) (refines : Refines setting Q t s)
+    (confined : Confined P now.known s) where
+  -- Confined, also inside the calls that the source enters.
+  data Inside : Known → Code B → Type 0 where
+    as_given : {known : Known} {u : Code B} → confined.Holds known u → Inside known u
+    in_call :
+        {known : Known} {u : Code B} (first : Known) (it : Invocation) (p : KnowsCall first it)
+        (v : Code Value) (after : Value → Code B)
+        → (calls it first p).Holds known v
+        → IsWithin first known
+        → ((more : Known) (value : Value)
+            → IsWithin first more
+            → KnowsValue more value
+            → Inside more (after value))
+        → u ≡ (v >>= after)
+        → Inside known u
+
+  given_stays :
+      (known : Known) (n : Root B) → StaysIn P confined.Holds known n → StaysIn P Inside known n
+  given_stays _ (ret _) h = h
+  given_stays _ fault h = h
+  given_stays _ (choose _ _) h = λ c. as_given (h c)
+  given_stays _ (op _ _) h = (h.0, λ more x p q. as_given (h.1 more x p q))
+
+  call_stays :
+      (known first : Known) (it : Invocation) (p : KnowsCall first it) (after : Value → Code B)
+      (n : Root Value)
+      → IsWithin first known
+      → ((more : Known) (value : Value)
+          → IsWithin first more
+          → KnowsValue more value
+          → Inside more (after value))
+      → ((value : Value) → KnowsValue known value → StaysIn P Inside known (root (after value)))
+      → StaysIn KnowsValue (calls it first p).Holds known n
+      → StaysIn P Inside known (then n after)
+  call_stays _ _ _ _ _ (ret value) _ _ ends h = ends value h
+  call_stays _ _ _ _ _ fault _ _ _ _ = tt
+  call_stays _ first it p after (choose _ k) within rest _ h =
+      λ c. in_call first it p (k c) after (h c) within rest refl
+  call_stays _ first it p after (op _ k) within rest _ h = (h.0,
+      λ more x q r.
+        in_call first it p (k x) after (h.1 more x q r) (λ id e. q id (within id e)) rest refl)
+
+  inside_stays : {known : Known} {u : Code B} → Inside known u → StaysIn P Inside known (root u)
+  inside_stays (as_given {known} {u} h) = given_stays known (root u) (confined.stays known u h)
+  inside_stays (in_call {known} first it p v after h within rest e) =
+      subst (StaysIn P Inside known) (sym (ap root e ∙ root-bind v after)) (
+        call_stays known first it p after (root v) within rest
+          (λ value q. inside_stays (rest known value within q))
+          ((calls it first p).stays known v h))
+
+  abbrev Since : Secrets → Type 0
+  Since later = IsWithin now.known later.known × (later.own ≡ now.own)
+
+  abbrev Results : Relation A B
+  Results later a b =
+      Q a b × P later.known b × IsWithin now.known later.known × (later.own ≡ now.own)
+
+  abbrev Both : Relation (Code A) (Code B)
+  Both later u v = refines.Related u v × Inside later.known v × Since later
+
+  grown :
+      (later : Secrets) (more : Known) → Since later → Grows later more → Since (knowing later more)
+  grown _ _ since it = (λ id p. it.keeps id (since.0 id p), since.1)
+
+  entered : (known : Known) (it : Invocation) (after : Value → Code B)
+      → StaysIn P Inside known (op (inr it) after)
+      → Inside known (setting.enters it >>= after)
+  entered known it after h =
+      in_call known it h.0 _ after (calls it known h.0).start (λ _ p. p) h.1 refl
+
+  lifted : {n : Root A} {m : Root B} (w : Secrets)
+      → Matches setting Q refines.Related n m
+      → StaysIn P Inside w.known m
+      → Since w
+      → Keeps setting Results Both w n m
+  lifted w (Matches.source_faults n) _ _ = source_faults w n
+  lifted w (Matches.both_return a b q) h since = both_return w a b (q, h, since.0, since.1)
+  lifted w (Matches.both_perform o u v r) h since =
+      both_act w o u v h.0 λ more x p q _ e. (r x e, h.1 more x p.keeps q, grown w more since p)
+  lifted w (Matches.both_choose i j u v pick r) h since =
+      both_choose w i j u v pick λ c. (r c, h (pick c), since)
+  lifted w (Matches.both_call new old u v replaces r) h since =
+      both_call w new old u v replaces
+        (same_arguments w.known new old (keeps new old replaces) h.0, h.0)
+        λ more x p q. (r x, h.1 more x p.keeps q, grown w more since p)
+  lifted w (Matches.repeats_for_call i u old v r) h since =
+      repeats_for_call w i u old v λ c. (r c, entered w.known old v h, since)
+  lifted w (Matches.both_abort i u kind v r) _ _ = both_abort w i u kind v r
+  lifted w (Matches.source_chooses n i v c r) h since =
+      source_chooses w n i v c (lifted w r (inside_stays (h c)) since)
+  lifted w (Matches.source_performs n o v optional r) h since =
+      source_acts w n o v optional h.0 λ more x p q _ e.
+        lifted (knowing w more) (r x e) (inside_stays (h.1 more x p.keeps q)) (grown w more since p)
+  lifted w (Matches.source_calls n it v r) h since =
+      source_calls w n it v (lifted w r (inside_stays (entered w.known it v h)) since)
+  lifted w (Matches.source_frees n p size v r) h since =
+      source_frees w n p size v (lifted w r (inside_stays (h.1 w.known tt (λ _ q. q) tt)) since)
+
+  hidden : Hides setting Results now t s
+  hidden = record {
+    Related = Both;
+    start = (refines.start, as_given confined.start, (λ _ p. p, refl));
+    keeps =
+        λ w u v (r, inside, since). lifted w (refines.matches u v r) (inside_stays inside) since;
+  }
+
+-- The private blocks end as they began.
+pub refines_hides :
+    {setting : Setting} {A B : Type 0} {Q : A → B → Type 0} {P : Known → B → Type 0} {t : Code A}
+    {s : Code B} (now : Secrets)
+    → CallsAreConfined setting.enters
+    → KeepsArguments setting
+    → Refines setting Q t s
+    → Confined P now.known s
+    → Hides setting
+        (λ later a b.
+          Q a b × P later.known b × IsWithin now.known later.known × (later.own ≡ now.own))
+        now t s
+refines_hides = hidden
+
+pub enters_hiding : {setting : Setting} (new old : Invocation) {t s : Code Value}
+    → CallsAreConfined setting.enters
+    → KeepsArguments setting
+    → ((known : Known) → KnowsCall known old → Confined KnowsValue known s)
+    → EntersRefining setting t s
+    → EntersHiding setting new old t s
+enters_hiding {setting} _ _ calls keeps confined = elim [
+  | inl it ↦ inl λ known knows. hidden_from known it (confined known knows.1)
+  | inr (first, it) ↦ inr (first,
+      λ known knows. hidden_from known it (
+        past_reserve for_frame first.own
+          (subst (Confined KnowsValue known) first.source_is (confined known knows.1))))
+]
+  where
+    hidden_from : {t s : Code Value} (known : Known)
+        → Refines setting Same t s
+        → Confined KnowsValue known s
+        → Hides setting SameKnown (no_secrets known) t s
+    hidden_from known it stays =
+        hides_weaken
+          (λ now _ _ (same, value, _, _). (same, subst (KnowsValue now.known) (sym same) value))
+          (refines_hides (no_secrets known) calls keeps it stays)

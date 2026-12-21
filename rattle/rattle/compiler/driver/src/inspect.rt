@@ -1,0 +1,171 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! One item at a time, for proofs. Call these after [`Session::check`] has found no errors.
+
+use crate::batch::{Batch, Member};
+use crate::error::Failure;
+use crate::evaluate::Loaded;
+use crate::outputs::{Errors, errors_of};
+use crate::scope::Scope;
+use crate::scope::reals::with_made_items;
+use crate::{Session, macros, passes};
+use base::ItemId;
+use codegen::Unit;
+use elaborate::Elaborated;
+use mir::PackedDeclaration;
+use resolve::{Definitions, Expansion};
+use std::sync::Arc;
+use syntax::KeptItem;
+use types::{Initializer, Items, Owner, Tested};
+
+type Typed = Option<(Elaborated, Option<Expansion>)>;
+
+impl Session {
+    pub fn items(&self) -> &Items {
+        self.passes.scope.definitions.items()
+    }
+
+    pub fn codegen_interfaces(&self) -> Vec<Arc<Unit>> {
+        let all = self.imported.interfaces.iter();
+        all.map(|it| it.to_unit()).collect()
+    }
+
+    /// The module whose file has the item, and the item as it is written there, with its clauses.
+    pub fn written(&self, id: ItemId) -> Option<(ItemId, syntax::Item<'_>)> {
+        let (batch, member) = self.member(id)?;
+        Some((batch.module, member.written.item()))
+    }
+
+    /// They say what each hidden type stands for. The session has nothing more to give after this.
+    pub fn take_definitions(&mut self) -> Definitions {
+        let empty = Scope::empty(self.name.as_str(), self.passes.limits, self.passes.effort);
+        let definitions = with_made_items(std::mem::replace(&mut self.passes.scope, empty));
+        self.edited = None;
+        definitions
+    }
+
+    /// Those outside the bodies. Each comes after the one that it is in.
+    pub fn expansions(&self) -> &[Expansion] {
+        &self.passes.scope.expansions
+    }
+
+    /// Takes a module or an expansion.
+    pub fn items_in(&self, file: ItemId) -> Vec<(ItemId, KeptItem)> {
+        let mut items = Vec::new();
+        for member in self.members_in(file) {
+            items.push((member.id, member.written.clone()));
+            'inherited: for id in self.items().inherited_methods(member.id) {
+                items.push((id, member.written.clone()));
+            }
+        }
+        items
+    }
+
+    /// A build keeps no typed body, so this checks the item again. It gives `None` if there is no body.
+    /// If the body calls a macro, its spans are in the expansion that comes with it.
+    pub fn try_typed_bodies(&self, id: ItemId) -> Result<Typed, Errors> {
+        let Some((batch, member)) = self.member(id) else {
+            return Ok(None);
+        };
+        self.typed_member(
+            batch,
+            &Member::new(id, member.source, member.written.clone()),
+        )
+        .map_err(|failure| errors_of(self, failure))
+    }
+
+    fn typed_member(&self, batch: &Batch, member: &Member) -> Result<Typed, Failure> {
+        match self.check_again(member) {
+            Ok(Some(bodies)) => return Ok(Some((bodies, None))),
+            Ok(None) => return Ok(None),
+            Err(failure) if failure.is_unexpanded() => {}
+            Err(failure) => return Err(failure),
+        }
+
+        let mut scratch = syntax::Scratch::new();
+        let (expanded, origins) = macros::expand_body(
+            &self.passes.scope,
+            member,
+            &mut scratch,
+            &mut None,
+        )?;
+        let bodies = match self.check_again(&expanded) {
+            Ok(Some(bodies)) => bodies,
+            Ok(None) => return Ok(None),
+            Err(failure) => {
+                return Err(macros::found_in(
+                    failure,
+                    macros::ExpandedBody::new(&expanded, origins),
+                ));
+            }
+        };
+
+        Ok(Some((
+            bodies,
+            Some(Expansion {
+                id: member.id,
+                file: expanded.file().clone(),
+                parent: batch.module,
+                span: member.span,
+                origins,
+            }),
+        )))
+    }
+
+    /// Each constant that has no static, so that every use runs its body. It comes with the static that
+    /// would hold its value.
+    pub fn built_constants(&self) -> Vec<(Elaborated, PackedDeclaration)> {
+        let (scope, mut all) = (&self.passes.scope, Vec::new());
+        for id in &scope.computing.items {
+            if let Some(item) = self.items().find(*id)
+                && matches!(item.kind(), types::ItemKind::Const(_))
+                && matches!(item.constant(), Some((_, Initializer::Written)))
+                && let Ok(Some((bodies, _))) = self.try_typed_bodies(*id)
+                && passes::is_built(self.items(), &bodies)
+                && let Some(value) = self.value_of(*id)
+            {
+                all.push((bodies, value));
+            }
+        }
+        all
+    }
+
+    fn value_of(&self, constant: ItemId) -> Option<PackedDeclaration> {
+        let (bodies, _) = self.try_typed_bodies(constant).ok()??;
+        let mut scratch = self.passes.scratches.take();
+        let scope = &self.passes.scope;
+        let (tested, loaded) = (&mut Tested::new(self.items()), &mut Loaded::new(scope));
+        let lowered = passes::run_constant(scope, &mut scratch, tested, loaded, constant, bodies);
+        self.passes.scratches.give_back(scratch);
+        let passes::Computed { value, .. } = lowered.ok()?;
+        Some(value?.declarations().last()?.1.clone())
+    }
+
+    fn check_again(&self, member: &Member) -> Result<Option<Elaborated>, Failure> {
+        let mut scratch = self.passes.scratches.take();
+        scratch.elaborate.set_marks_names(true);
+        let bodies = passes::lowered_bodies(&self.passes.scope, &mut scratch, member);
+        scratch.elaborate.set_marks_names(false);
+        self.passes.scratches.give_back(scratch);
+        bodies.map_err(|failure| failure.counted_from(member.span.start()))
+    }
+
+    /// An inherited method has its impl's.
+    fn member(&self, id: ItemId) -> Option<(&Arc<Batch>, &Member)> {
+        if let Some(found) = self.own_member(id) {
+            return Some(found);
+        }
+        if let types::ItemKind::Function(signature) = self.items().find(id)?.kind()
+            && let Owner::Impl(owner) = signature.owner()
+        {
+            return self.own_member(owner);
+        }
+        None
+    }
+
+    fn own_member(&self, id: ItemId) -> Option<(&Arc<Batch>, &Member)> {
+        let batch = self.batches.find(self.passes.batch_with(id)?)?;
+        Some((batch, batch.members.iter().find(|it| it.id == id)?))
+    }
+}

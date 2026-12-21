@@ -1,0 +1,550 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where MIR's blocks and the threads' regions lie in the address space.
+
+from Prim.Native.Nat use max, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Coroutine use inside
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_own, is_real, lies_on, shadow
+from RattleFunction.Processor use Processor, in_cache
+from RattleFunction.Proofs.Blocks use any_found, by_test
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, ThreadId, has_address, holds_static, is_pages, is_stack, pages, stack,
+    static, thread_local
+from RattleThreads.Buffers use Holds
+from RattleThreads.Build use
+    ArePages, Build, IsRegion, Region, aligned_up, in_region, in_slots, locals_in, pages_under,
+    region_in, setting_of
+from RattleThreads.Kernel use whole_pages
+from RattleThreads.Loaded use IsLaidOut, local_place
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Blocks use
+    OwnsStack, SameShape, block_at, block_found_at, block_is_at, in_holes, is_unbroken, shape_has,
+    which_has
+from native.Bool use eqb, ltb
+from native.Nat use div-add-mod, dvd_of_mod-eq-zero, mod-lt, mod-mod_of_dvd, mul-mod_right
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, ap₂, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+pub both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true _ _ both = grind_qf
+
+pub data Owner : Type 0 where
+  nobody executable slots : Owner
+  pages_of : BlockId → Owner
+  region_of spare_of : ThreadId → Owner
+
+-- What only the runtime's stubs reach.
+abbrev pub is_aside : Owner → Bool
+is_aside = elim [ slots ↦ true | spare_of _ ↦ true | _ ↦ false ]
+
+-- What no thread has in its picture.
+abbrev pub is_unseen : Owner → Bool
+is_unseen = elim [ nobody ↦ true | slots ↦ true | spare_of _ ↦ true | _ ↦ false ]
+
+abbrev pub is_empty_mapping : Block → Bool
+is_empty_mapping block = is_pages block.kind && (is_real block && eqb block.addresses.size 0)
+
+pub record Map : Type 0 where
+  pub owner : (address : ℕ) → Owner
+  pub regions : ThreadId → Option Region
+  pub spares : ThreadId → Option Reserve
+  pub kept : (index : ℕ) → Option ThreadId  -- the thread that left its region there, as its spare
+
+pub in_whole_pages : (part : Range) (address : ℕ)
+    → in_range part address ≡ true
+    → in_range (whole_pages part) address ≡ true
+in_whole_pages part _ inside =
+    let enough : part.size ≤ (part.size + 4095) / 4096 * 4096 = omega in
+    grind_qf only (inside, enough)
+
+pub in_whole_region : (region : Range) (address : ℕ)
+    → region.size % 4096 ≡ 0
+    → in_range (whole_pages region) address ≡ true
+    → in_range region address ≡ true
+in_whole_region region address is_whole inside =
+    let same : (region.size + 4095) / 4096 * 4096 ≡ region.size = omega is_whole in
+    (λ i. in_range (range region.start (sym same i)) address) ∙ inside
+
+stacks_meet : (one other : Range) (address : ℕ)
+    → end_of one ≤ 2 ^ 47
+    → end_of other ≤ 2 ^ 47
+    → in_range one address || in_range (shadow one) address ≡ true
+    → in_range other address || in_range (shadow other) address ≡ true
+    → one.start < end_of other × other.start < end_of one
+stacks_meet _ _ _ low also_low in_one in_other = grind_qf only (low, also_low, in_one, in_other)
+
+is_aligned_up : (address align : ℕ)
+    → address % 4096 ≡ 0
+    → 0 < align × (align % 4096 ≡ 0)
+    → let it = aligned_up address align in
+      (it % align ≡ 0) × address ≤ it × it + 4096 ≤ address + align
+unfolding aligned_up
+is_aligned_up address align on_page (positive, is_pages) =
+    let last = address + (align - 1) in
+    let whole : last - last % align ≡ align * (last / align) =
+      omega only (div-add-mod last align) in
+    let in_page = mod-mod_of_dvd 4096 {b = align} last (dvd_of_mod-eq-zero 4096 is_pages) in
+    (ap (λ n. n % align) whole ∙ mul-mod_right align (last / align),
+      omega only (mod-lt last positive), omega only (on_page, positive, is_pages, in_page))
+
+mod _ {processor : Processor} (build : Build processor) where
+  abbrev pub is_outside : (address : ℕ) → Bool
+  is_outside address = is_some (build.host.image.bytes address) || in_cache build.host.image address
+
+  abbrev pub is_backed : (mapped : ℕ → Bool) (address : ℕ) → Owner → Bool
+  is_backed _ _ nobody = true
+  is_backed _ address executable = build.host.is_loaded address
+  is_backed _ address slots = build.host.is_loaded_writable address
+  is_backed _ address (region_of zero) = build.host.is_loaded_writable address
+  is_backed mapped address _ = mapped address
+
+  -- Where a live block of this kind is.
+  abbrev pub LiesAs :
+      Map
+      → BlockId
+      → (addresses : Range) (holes : List Range) (writable : Bool) → BlockKind
+      → Type 0
+  LiesAs chart _ addresses _ writable (static item) =
+      (addresses.start ≡ build.host.image.static_address item)
+      × ((address : ℕ)
+          → in_range addresses address ≡ true
+          → (chart.owner address ≡ executable)
+            × (in_cache build.host.image address ≡ false)
+            × (writable ≡ true
+                → build.host.is_loaded_writable address && not (is_outside address) ≡ true))
+  LiesAs chart id addresses holes _ pages =
+      (address neighbor : ℕ)
+      → in_range addresses address ≡ true
+      → in_holes holes address ≡ false
+      → neighbor / 4096 ≡ address / 4096
+      → chart.owner neighbor ≡ pages_of id
+  LiesAs chart _ addresses _ _ stack =
+      (thread : ThreadId) × (region : Region) × (chart.regions thread ≡ some region)
+      × (lies_on region.stack addresses ≡ true)
+  LiesAs chart _ addresses _ _ (thread_local item thread) =
+      (region : Region) × (align offset : ℕ) × (chart.regions thread ≡ some region)
+      × (build.host.image.thread_local_offset item addresses.size align ≡ some offset)
+      × (addresses.start ≡ region.first_local + (local_place build offset addresses.size).start)
+
+  -- A mapping of no bytes has a page too, which nothing gives back.
+  abbrev pub KeepsPage : Map → BlockId → Block → Type 0
+  KeepsPage chart id block =
+      (neighbor : ℕ)
+      → is_empty_mapping block ≡ true
+      → neighbor / 4096 ≡ block.addresses.start / 4096
+      → chart.owner neighbor ≡ pages_of id
+
+  -- What holds of a block even after it is freed.
+  abbrev pub is_sane : (count : ℕ) → Block → Bool
+  is_sane count block = elim block.kind [
+    | static _ ↦ is_real block && block.live && is_unbroken block.holes
+    | pages ↦ block.writable && (is_real block || not block.live && not block.exposed)
+    | stack ↦ block.writable && (is_real block || not block.exposed) && is_unbroken block.holes
+    | thread_local _ thread ↦
+        block.writable && is_real block && ltb thread count && is_unbroken block.holes
+  ]
+
+  -- A spawned thread's region is whole pages, with the thread locals right after the stack.
+  abbrev pub IsRegionOf : ThreadId → Region → Type 0
+  IsRegionOf id region =
+      IsRegion build region
+      × (¬ (id ≡ 0)
+          → (region.locals ≡ end_of region.stack) × ((pages_under build region).size % 4096 ≡ 0))
+
+  pub pages_hold_region : (part : Range)
+      → IsLaidOut build
+      → ArePages build part
+      → ((id : ThreadId) → IsRegionOf id (region_in build part))
+        × ((address : ℕ)
+            → in_region build (region_in build part) address ≡ true
+            → in_range (whole_pages part) address ≡ true)
+  pages_hold_region part laid_out it =
+      let sizes = laid_out.has_locals in
+      (λ _.
+          (record {
+            has_stack = omega only (it, sizes);
+            has_room = omega only (it, sizes);
+            has_locals = omega only (it, sizes);
+            has_first_local =
+                is_aligned_up _ build.locals_align (omega only (it, sizes)) laid_out.has_align;
+            are_apart = inl omega;
+          },
+            λ _. (refl, omega only (it, sizes))),
+        λ address inside. in_whole_pages part address (grind_qf only (inside, it.3.1, sizes)))
+
+  pub record Regions (chart : Map) (mapped : ℕ → Bool) (count : ℕ) : Type 0 where
+    pub has_region : (id : ThreadId) (region : Region)
+        → chart.regions id ≡ some region
+        → IsRegionOf id region
+          × id < count
+          × ((address : ℕ)
+              → in_region build region address ≡ true
+              → chart.owner address ≡ region_of id)
+    pub has_spare : (id : ThreadId) (it : Reserve)
+        → chart.spares id ≡ some it
+        → ArePages build it.pages
+          × ((address : ℕ)
+              → in_range (whole_pages it.pages) address ≡ true
+              → chart.owner address ≡ spare_of id)
+    pub backed : (address : ℕ) → is_backed mapped address (chart.owner address) ≡ true
+    pub in_user_space :
+        (address : ℕ) → mapped address ≡ true → 4096 ≤ address × address + 4096 < 2 ^ 47
+    pub has_image : (address : ℕ) → is_outside address ≡ true → chart.owner address ≡ executable
+    pub has_slots : (address : ℕ) → in_slots build address ≡ true → chart.owner address ≡ slots
+
+  pub record Space (memory : Memory) (chart : Map) (mapped : ℕ → Bool) (count : ℕ) : Type 0 where
+    pub laid_out : IsLaidOut build
+    pub regions : Regions chart mapped count
+    pub sane : (id : BlockId) → is_sane count (block_at memory id) ≡ true
+    pub lies : (id : BlockId)
+        → (block_at memory id).live ≡ true
+        → LiesAs chart id
+            (block_at memory id).addresses
+            (block_at memory id).holes
+            (block_at memory id).writable
+            (block_at memory id).kind
+    pub keeps_page : (id : BlockId) → KeepsPage chart id (block_at memory id)
+    pub disjoint : (id other : BlockId) (address : ℕ)
+        → has_byte address (block_at memory id) ≡ true
+        → has_byte address (block_at memory other) ≡ true
+        → id ≡ other
+
+mod _ {processor : Processor} {build : Build processor} {memory : Memory} {chart : Map}
+    {mapped : ℕ → Bool} {count : ℕ} (space : Space build memory chart mapped count) where
+  pub region_owner : (id : ThreadId) (region : Region) (address : ℕ)
+      → chart.regions id ≡ some region
+      → in_region build region address ≡ true
+      → chart.owner address ≡ region_of id
+  region_owner id region address has_region =
+      (space.regions.has_region id region has_region).2 address
+
+  pub stack_owner : (id : ThreadId) (region : Region) (address : ℕ)
+      → chart.regions id ≡ some region
+      → in_range region.stack address ≡ true
+      → chart.owner address ≡ region_of id
+  stack_owner id region address has_region inside =
+      region_owner id region address has_region (grind_qf only inside)
+
+  pub locals_owner : (id : ThreadId) (region : Region) (address : ℕ)
+      → chart.regions id ≡ some region
+      → in_range (locals_in build region) address ≡ true
+      → chart.owner address ≡ region_of id
+  locals_owner id region address has_region inside =
+      region_owner id region address has_region (grind_qf only inside)
+
+  pub region_bounds :
+      (id : ThreadId) (region : Region) → chart.regions id ≡ some region → IsRegion build region
+  region_bounds id region has_region = (space.regions.has_region id region has_region).0.0
+
+  pub locals_are_off_stack : (id : ThreadId) (region : Region) (address : ℕ)
+      → chart.regions id ≡ some region
+      → in_range (locals_in build region) address ≡ true
+      → in_range region.stack address ≡ false
+  locals_are_off_stack id region _ has_region inside =
+      grind_qf only (inside, (region_bounds id region has_region).are_apart)
+
+  pub pages_owner : (id : ThreadId) (region : Region) (address : ℕ)
+      → ¬ (id ≡ 0)
+      → chart.regions id ≡ some region
+      → in_range (whole_pages (pages_under build region)) address ≡ true
+      → chart.owner address ≡ region_of id
+  pages_owner id region address is_spawned has_region inside =
+      let packed = (space.regions.has_region id region has_region).0.1 is_spawned in
+      region_owner id region address has_region (
+        grind_qf only
+          (packed.0, in_whole_region (pages_under build region) address packed.1 inside))
+
+  pub stacks_apart : (id other : ThreadId) (region other_region : Region)
+      → chart.regions id ≡ some region
+      → chart.regions other ≡ some other_region
+      → ((other ≡ id) × (other_region ≡ region))
+        ⊎ (end_of region.stack < other_region.stack.start)
+        ⊎ (end_of other_region.stack < region.stack.start)
+  stacks_apart id other region other_region first second =
+      let meeting = max region.stack.start other_region.stack.start in
+      grind_qf only (first, second, region_owner id region meeting first,
+        region_owner other other_region meeting second)
+
+  pub one_stack : (id other : ThreadId) (region other_region : Region) (addresses : Range)
+      → chart.regions id ≡ some region
+      → chart.regions other ≡ some other_region
+      → lies_on region.stack addresses ≡ true
+      → lies_on other_region.stack addresses ≡ true
+      → other ≡ id
+  one_stack id other region other_region _ first second mine theirs = grind_qf only (mine, theirs,
+      stacks_apart id other region other_region first second,
+      (region_bounds id region first).has_stack,
+      (region_bounds other other_region second).has_stack)
+
+  pub lies_as : (id : BlockId) {kind : BlockKind}
+      → (block_at memory id).kind ≡ kind
+      → (block_at memory id).live ≡ true
+      → LiesAs build chart id
+          (block_at memory id).addresses
+          (block_at memory id).holes
+          (block_at memory id).writable
+          kind
+  lies_as id is_kind live =
+      subst
+        (LiesAs build chart id (block_at memory id).addresses (block_at memory id).holes
+          (block_at memory id).writable)
+        is_kind (space.lies id live)
+
+  -- What a byte of a block says of its address.
+  pub data ByteOf (id : BlockId) (address : ℕ) : Type 0 where
+    of_static : (item : StaticId)
+        → (block_at memory id).kind ≡ static item
+        → chart.owner address ≡ executable
+        → in_cache build.host.image address ≡ false
+        → ((block_at memory id).writable ≡ true
+            → build.host.is_loaded_writable address && not (is_outside build address) ≡ true)
+        → ByteOf id address
+    of_pages :
+        (block_at memory id).kind ≡ pages → chart.owner address ≡ pages_of id → ByteOf id address
+    of_stack : (thread : ThreadId) (region : Region)
+        → (block_at memory id).kind ≡ stack
+        → chart.owner address ≡ region_of thread
+        → chart.regions thread ≡ some region
+        → in_range region.stack address ≡ true
+        → lies_on region.stack (block_at memory id).addresses ≡ true
+        → ByteOf id address
+    of_local : (item : StaticId) (thread : ThreadId) (region : Region)
+        → (block_at memory id).kind ≡ thread_local item thread
+        → chart.owner address ≡ region_of thread
+        → chart.regions thread ≡ some region
+        → in_range (locals_in build region) address ≡ true
+        → ByteOf id address
+
+  pub byte_of : (id : BlockId) (address : ℕ)
+      → has_byte address (block_at memory id) ≡ true
+      → ByteOf id address
+  byte_of id address has = by_kind _ refl (space.lies id (grind_qf only has)) (grind_qf only has)
+    where
+      by_kind : (kind : BlockKind)
+          → (block_at memory id).kind ≡ kind
+          → LiesAs build chart id
+              (block_at memory id).addresses
+              (block_at memory id).holes
+              (block_at memory id).writable
+              kind
+          → in_range (block_at memory id).addresses address ≡ true
+          → ByteOf id address
+      by_kind (static item) is_kind lies inside =
+          let it = lies.1 address inside in of_static item is_kind it.0 it.1 it.2
+      by_kind pages is_kind lies inside =
+          of_pages is_kind (lies address address inside (grind_qf only has) refl)
+      by_kind stack is_kind (thread, region, has_region, lies) _ =
+          let on_stack : in_range region.stack address ≡ true = grind_qf only (has, lies) in
+          of_stack thread region is_kind (stack_owner thread region address has_region on_stack)
+            has_region on_stack lies
+      by_kind (thread_local item thread) is_kind
+            (region, align, offset, has_region, has_offset, starts) inside =
+          let fits = space.laid_out.locals_fit item _ align offset has_offset in
+          let among : in_range (locals_in build region) address ≡ true =
+            grind_qf only
+              (inside, starts, fits.0, (region_bounds thread region has_region).has_first_local) in
+          of_local item thread region is_kind (locals_owner thread region address has_region among)
+            has_region among
+
+  pub owned_is_mapped : (address : ℕ)
+      → ¬ (chart.owner address ≡ nobody)
+      → build.host.is_loaded address || mapped address ≡ true
+  owned_is_mapped address owned =
+      grind_qf only (owned, space.regions.backed address, space.laid_out.writable_is_loaded address)
+
+  pub region_is_writable : (id : ThreadId) (address : ℕ)
+      → chart.owner address ≡ region_of id
+      → build.host.is_loaded_writable address || mapped address ≡ true
+  region_is_writable _ address owned = grind_qf only (owned, space.regions.backed address)
+
+  pub byte_is_mapped : (id : BlockId) (address : ℕ)
+      → has_byte address (block_at memory id) ≡ true
+      → (build.host.is_loaded address || mapped address ≡ true)
+        × (in_cache build.host.image address ≡ false)
+        × ((block_at memory id).writable ≡ true
+            → (build.host.is_loaded_writable address || mapped address ≡ true)
+              × (is_outside build address ≡ false))
+  byte_is_mapped id address has =
+      let backed = space.regions.backed address in
+      let image = space.regions.has_image address in
+      let loaded = space.laid_out.writable_is_loaded address in
+      elim (byte_of id address has) [
+        | of_static _ _ owned apart if_writable ↦ grind_qf only (owned, apart, if_writable, backed)
+        | of_pages _ owned ↦ grind_qf only (owned, backed, image)
+        | of_stack _ _ _ owned _ _ _ ↦ grind_qf only (owned, backed, image, loaded)
+        | of_local _ _ _ _ owned _ _ ↦ grind_qf only (owned, backed, image, loaded)
+      ]
+
+  pub byte_is_not_aside : (id : BlockId) (address : ℕ)
+      → has_byte address (block_at memory id) ≡ true
+      → ¬ (is_aside (chart.owner address) ≡ true)
+  byte_is_not_aside id address has aside = elim (byte_of id address has) [
+    | of_static _ _ owned _ _ ↦ grind_qf only (owned, aside)
+    | of_pages _ owned ↦ grind_qf only (owned, aside)
+    | of_stack _ _ _ owned _ _ _ ↦ grind_qf only (owned, aside)
+    | of_local _ _ _ _ owned _ _ ↦ grind_qf only (owned, aside)
+  ]
+
+  pub byte_is_seen : (id : BlockId) (address : ℕ)
+      → has_byte address (block_at memory id) ≡ true
+      → is_unseen (chart.owner address) ≡ false
+  byte_is_seen id address has = elim (byte_of id address has) [
+    | of_static _ _ owned _ _ ↦ ap is_unseen owned
+    | of_pages _ owned ↦ ap is_unseen owned
+    | of_stack _ _ _ owned _ _ _ ↦ ap is_unseen owned
+    | of_local _ _ _ _ owned _ _ ↦ ap is_unseen owned
+  ]
+
+  pub mapped_bounds : (address : ℕ)
+      → build.host.is_loaded address || mapped address ≡ true
+      → 4096 ≤ address × address + 4096 < 2 ^ 47
+  mapped_bounds address is_mapped =
+      grind_qf only
+        (is_mapped, space.regions.in_user_space address, space.laid_out.is_in_user_space address)
+
+  mod _ (id : ThreadId) (region : Region) (has_region : chart.regions id ≡ some region) where
+    pub owns_own_stack : OwnsStack (setting_of build region) memory
+    owns_own_stack block address has on_stack =
+        let mine = stack_owner id region address has_region on_stack in
+        elim (byte_of block address has) [
+          | of_static _ _ owned _ _ ↦ absurd (grind_qf only (owned, mine))
+          | of_pages _ owned ↦ absurd (grind_qf only (owned, mine))
+          | of_stack _ other is_kind owned theirs _ lies ↦
+              let same : other ≡ region = grind_qf only (owned, mine, theirs, has_region) in
+              ap₂ ◌&&◌ (ap is_stack is_kind) (
+                ap (λ (it : Region). lies_on it.stack (block_at memory block).addresses) (sym same)
+                ∙ lies)
+          | of_local _ thread other _ owned theirs among ↦ absurd (
+              grind_qf only (owned, mine, theirs, has_region, on_stack,
+                locals_are_off_stack thread other address theirs among))
+        ]
+
+    pub overlapping_is_own : (block : BlockId) (address : ℕ)
+        → has_address (block_at memory block) address ≡ true
+        → in_range region.stack address || in_range (shadow region.stack) address ≡ true
+        → is_own (setting_of build region) (block_at memory block) ≡ true
+    overlapping_is_own block address has overlaps =
+        let it = block_at memory block in
+        let live : it.live ≡ true = grind_qf only has in
+        by_test (is_real it)
+          (λ real.
+            let both : has_byte address it ≡ true = ap₂ ◌&&◌ real has in
+            owns_own_stack block address both (
+              grind_qf only
+                (overlaps, (mapped_bounds address (byte_is_mapped block address both).0).1)))
+          λ hidden.
+            let is_kind : it.kind ≡ stack = grind_qf only (hidden, live, space.sane block) in
+            let lies = lies_as block is_kind live in
+            let inside : in_range it.addresses address ≡ true = grind_qf only has in
+            let meet =
+              stacks_meet region.stack lies.1.stack address
+                (omega (region_bounds id region has_region).has_stack)
+                (omega (region_bounds lies.0 lies.1 lies.2).has_stack) overlaps
+                (grind_qf only (inside, lies.3)) in
+            let same : lies.1 ≡ region =
+              grind_qf only (meet, stacks_apart id lies.0 region lies.1 has_region lies.2) in
+            ap₂ ◌&&◌ (ap is_stack is_kind)
+              (ap (λ (other : Region). lies_on other.stack it.addresses) (sym same) ∙ lies.3)
+
+    pub space_is_well_formed : (bytes : ℕ → ℕ)
+        → ((address : ℕ) → bytes address < 256)
+        → Holds bytes build.host.image.bytes
+        → IsWellFormed (setting_of build region) memory bytes
+    space_is_well_formed _ has_bytes has_image = record {
+      has_bytes = has_bytes;
+      has_image = has_image;
+      is_mapped = λ address used. mapped_bounds address (
+          by_test (any (has_byte address) memory)
+            (λ has.
+              let found = which_has memory address has in
+              (byte_is_mapped found.0 address found.1).0)
+            λ has_not. owned_is_mapped address (
+              grind_qf only (used, has_not, stack_owner id region address has_region,
+                space.regions.has_image address)));
+      cache_is_apart = λ address cached.
+          by_test (any (has_byte address) memory)
+            (λ has.
+              let found = which_has memory address has in
+              absurd (false≢true (sym (byte_is_mapped found.0 address found.1).1 ∙ cached)))
+            λ has_not.
+              ap₂ ◌||◌ has_not (ap is_some (space.laid_out.cache_is_loaded address cached).1);
+      image_is_apart = λ address outside.
+          let off_stack : in_range region.stack address ≡ false =
+            grind_qf only
+              (stack_owner id region address has_region, space.regions.has_image address outside) in
+          by_test (any (λ (block : Block). has_byte address block && block.writable) memory)
+            (λ has.
+              let found = any_found _ memory has in
+              let both =
+                ap (λ (block : Block). has_byte address block && block.writable)
+                  (block_found_at memory found.0 found.2)
+                ∙ found.3 in
+              absurd (false≢true (
+                sym ((byte_is_mapped found.0 address (grind_qf only both)).2 (grind_qf only both)).1
+                ∙ outside)))
+            λ has_not. ap₂ ◌||◌ off_stack has_not;
+      has_statics = λ block it item found.
+          subst
+            (λ (it : Block).
+              holds_static item it ≡ true
+              → (is_real it ≡ true) × (it.addresses.start ≡ build.host.image.static_address item))
+            (block_found_at memory block found)
+            λ holds.
+              let is_kind : (block_at memory block).kind ≡ static item = grind_qf only holds in
+              (grind_qf only (is_kind, space.sane block),
+                (lies_as block is_kind (grind_qf only (is_kind, space.sane block))).0);
+      are_disjoint = λ block other address both.
+          let one = block_is_at (has_byte address) memory block refl in
+          let two = block_is_at (has_byte address) memory other refl in
+          let each = both_true _ _ both in
+          space.disjoint block other address (sym one ∙ each.0) (sym two ∙ each.1);
+      owns_stack = λ block it address found has overlaps.
+          let same = block_found_at memory block found in
+          sym (ap (is_own (setting_of build region)) same)
+          ∙ overlapping_is_own block address ((λ i. has_address (same i) address) ∙ has) overlaps;
+    }
+
+  pub space_reshaped : (after : Memory)
+      → ((id : BlockId) → SameShape (block_at memory id) (block_at after id))
+      → ((id : BlockId)
+          → (block_at after id).exposed ≡ true
+          → is_real (block_at memory id) || (block_at memory id).exposed ≡ true)
+      → Space build after chart mapped count
+  space_reshaped after same exposed = record {
+    laid_out = space.laid_out;
+    regions = space.regions;
+    sane = λ id.
+        let it = same id in
+        let new = block_at after id in
+        (λ i. is_sane build count (record new {
+          kind = it.kind i;
+          addresses = it.addresses i;
+          live = it.live i;
+          writable = it.writable i;
+          holes = it.holes i;
+        }))
+        ∙ grind_qf only (space.sane id, exposed id);
+    lies = λ id live.
+        let it = same id in
+        transport
+          (sym λ i. LiesAs build chart id (it.addresses i) (it.holes i) (it.writable i) (it.kind i))
+          (space.lies id (sym it.live ∙ live));
+    keeps_page = λ id.
+        let it = same id in
+        transport
+          (sym λ i.
+            KeepsPage build chart id
+              (record (block_at after id) { kind = it.kind i; addresses = it.addresses i }))
+          (space.keeps_page id);
+    disjoint = λ id other address one two.
+        space.disjoint id other address (sym (shape_has (same id) address) ∙ one)
+          (sym (shape_has (same other) address) ∙ two);
+  }

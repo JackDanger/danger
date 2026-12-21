@@ -1,0 +1,687 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Builds a function's goals, and the term that proves the function from them.
+//!
+//! The term cites one lemma of `logic/typing` for each step of a derivation. antt checks it, so nothing
+//! here is trusted. `README.md` has the design.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod builder;
+mod callees;
+mod certificate;
+mod flow;
+mod futures;
+mod handles;
+mod inferred;
+mod items;
+mod operators;
+mod ownership;
+mod resources;
+mod scalars;
+mod statements;
+mod terms;
+mod upcasts;
+mod walks;
+
+ghost { from Rattle.proof_terms.specs.Admitted use IsAmong };
+
+use antt::{Fields, Location, Module, Signature, Term};
+use base::{ItemId, ItemPath, Name, Span};
+use body::{Coroutine, Point};
+use builder::Builder;
+pub use callees::bounds::unpromised::Unpromised;
+use certificate::fixed_lifetimes::NO_FURTHER_POSITIONS;
+use derivation::{Derivation, Source};
+use goals::{Library, Plan, Planned};
+use handles::Subject;
+pub use inferred::{Contract, Contracts, Unread};
+use items::Mentioned;
+use std::collections::BTreeSet;
+use terms::expr::Exprs;
+use terms::refusals::Flaw;
+use types::{ClosedItems, FunctionRef};
+pub use upcasts::{may_read_self, prove_upcast};
+
+/// Where a function's body is. One that the compiler makes up has none.
+#[derive(Clone, Copy)]
+pub struct Written<'a> {
+    pub file: &'a base::SourceFile,
+    pub file_number: u32,
+    /// Where its header starts, which may be in another file.
+    pub start: Location,
+    /// If the file is an expansion, the author's line for each of its own.
+    pub lines: &'a [usize],
+    /// Each macro that the body calls, and what it wrote.
+    pub macros: &'a [(base::Name, base::Span)],
+    /// What is between each `prove!`'s braces, by its number.
+    pub claims: &'a [base::Span],
+    /// Whether `Invariants.antt` mentions it. If not, each loop has the trivial invariant, unless it needs
+    /// a measure.
+    pub has_given: bool,
+    /// What is `pub` in `Invariants.antt`, or in a file below it. `f.x` is a field that `f` gives.
+    pub declared: &'a [String],
+    /// The contracts that have been read off closures' bodies.
+    pub closures: &'a Contracts,
+    /// Those that should be among them, but aren't yet.
+    pub unread: Option<Unread<'a>>,
+}
+
+impl Written<'_> {
+    pub fn line(&self, span: base::Span) -> usize {
+        self.line_below(span, 0)
+    }
+
+    fn line_below(&self, span: base::Span, distance: usize) -> usize {
+        let own = self.file.line(0, span).saturating_add(distance);
+        self.lines
+            .get(own.saturating_sub(1))
+            .copied()
+            .unwrap_or(own)
+    }
+}
+
+/// The modules that a function's proof cites or goes in.
+#[derive(Drop)]
+pub struct Modules {
+    /// It has the function's `Subject`.
+    pub subjects: ItemPath,
+    /// It gets the types of the author's invariants.
+    pub given: ItemPath,
+    /// The author's.
+    pub invariants: ItemPath,
+    /// It gets the goals and the lemmas.
+    pub needs: ItemPath,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// It goes in `Modules::given`, and the others in `Modules::needs`.
+    Given,
+    Abbreviation,
+    /// Nothing has to unfold it.
+    Lemma,
+    /// That something the author states has its type. If these hold, any other failure is a bug here.
+    Check,
+    /// That a struct's invariant doesn't depend on a type parameter's values. Only antt can tell.
+    GenericInvariant,
+}
+
+#[derive(Drop)]
+pub struct Definition {
+    pub name: String,
+    pub role: Role,
+    pub ty: Term,
+    pub body: Term,
+}
+
+/// The statement at this point has something that there is no rule for yet, as in "a raw pointer".
+/// It has the statement's span, unless the body is malformed.
+#[derive(Clone, Copy)]
+pub struct Unsupported(pub Point, pub &'static str, pub Option<Span>, pub Blame);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[total]
+pub enum Blame {
+    /// The author can prove the function by hand.
+    Program,
+    /// The source has to change, as it does for a value that its type does not allow. The text is then the
+    /// whole message.
+    Source,
+    Compiler,
+}
+
+impl Unsupported {
+    fn at(point: handles::Point<'_>, what: &'static str) -> Self {
+        Unsupported(point.get(), what, Some(point.span()), Blame::Program)
+    }
+
+    fn flaw_at(point: handles::Point<'_>, flaw: Flaw) -> Self {
+        Unsupported(
+            point.get(),
+            flaw.message(),
+            Some(point.span()),
+            Blame::Compiler,
+        )
+    }
+
+    /// Whether the compiler is at fault, so that no other proof is called for.
+    pub fn is_flaw(&self) -> bool {
+        self.3 == Blame::Compiler
+    }
+
+    pub fn needs_an_edit(&self) -> bool {
+        self.3 == Blame::Source
+    }
+}
+
+/// One field of `NAME-needs`.
+#[derive(Drop)]
+pub struct Goal {
+    pub name: String,
+    /// Its type, for any of the function's generics and ghosts.
+    pub claim: Term,
+    /// Whether it takes a record of what is known.
+    pub has_record: bool,
+    /// An answer to use in place of a tactic's.
+    pub by_default: Option<Term>,
+    /// How that record differs from the one before, as text.
+    pub known_text: String,
+    pub text: String,
+}
+
+/// A goal that other functions have too, so that one answer serves them all.
+#[derive(Drop)]
+pub struct SharedGoal {
+    /// Its name among the function's goals.
+    pub goal: String,
+    /// The static that it is about.
+    pub subject: ItemId,
+    /// That answer's name. Its type is `ANSWER-goal`.
+    pub answer: String,
+    /// It is a product of their products, and each ends in `Unit`. Each claim has its text.
+    pub parts: Vec<Vec<(Term, String)>>,
+}
+
+/// An author gives a `NAME-given` and a `NAME-needs`, and `NAME-lemma` makes the function's goal from
+/// the second.
+#[derive(Drop)]
+pub struct Proof {
+    pub definitions: Vec<Definition>,
+    /// Those that other functions' proofs may have too. They take no level and no opaque type of a function.
+    pub shared: Vec<Definition>,
+    pub has_goals: bool,
+    pub each_goal: Vec<Goal>,
+    pub shared_goals: Vec<SharedGoal>,
+    pub unpromised: Vec<Unpromised>,
+    /// What `NAME-needs` takes: the generics, the ghosts, both or neither.
+    pub parameters: Vec<&'static str>,
+    /// Each goal's name, and the module that has `NAME-GOAL`. If this is empty, `proofs/` has `NAME`.
+    pub answered_in: Vec<(String, ItemPath)>,
+    /// What the author has to give and prove, as text.
+    pub goals: String,
+    /// Just what they have to give.
+    pub given_text: String,
+    /// The fields of `NAME-given`, unless `Invariants.antt` has it.
+    pub ungiven: Vec<String>,
+    /// Whether that takes a level for its claims.
+    pub gives_claims: bool,
+    /// The names of its proofs by hand, and of their hypotheses.
+    pub hands: Vec<String>,
+    pub hypotheses: Vec<(String, Location)>,
+    /// A closure's contract if it is read off the body, with the definitions that state it.
+    pub inferred: Option<(Contract, Vec<(String, Term)>)>,
+    /// A limit that only antt can detect. If it rejects the proof, the error names this and not a compiler bug.
+    pub doubt: Option<&'static str>,
+}
+
+/// The shared definitions that a crate has so far.
+#[derive(Drop)]
+pub struct Shared {
+    names: BTreeSet<String>,
+    repeats: Vec<Definition>,
+}
+
+impl Shared {
+    pub fn new() -> Self {
+        Shared {
+            names: BTreeSet::new(),
+            repeats: Vec::new(),
+        }
+    }
+
+    /// Those that were left out since the last call, for the caller to free.
+    pub fn take_repeats(&mut self) -> Vec<Definition> {
+        std::mem::replace(&mut self.repeats, Vec::new())
+    }
+}
+
+/// A function's body, tested against the items that its proof is about.
+#[derive(Clone, Copy)]
+pub struct Admitted<'a> {
+    items: ClosedItems<'a>,
+    function: FunctionRef<'a>,
+    body: known::Body<'a>,
+    ghost is_among: { IsAmong items.items.now body },
+}
+
+impl<'a> Admitted<'a> {
+    pub fn new(items: ClosedItems<'a>, function: FunctionRef<'a>, body: known::Body<'a>) -> Self
+        requires { IsAmong items.items.now body }
+    {
+        Admitted {
+            items,
+            function,
+            body,
+        }
+    }
+
+    pub fn body(self) -> known::Body<'a>
+        ensures { result ≡ self.body }
+    {
+        self.body
+    }
+}
+
+pub fn prove<'a>(
+    plan: &Plan<'_>,
+    function: &Planned,
+    source: Source<'_>,
+    derivation: &Derivation,
+    written: Option<Written<'_>>,
+    admitted: Admitted<'a>,
+    levels: &'a levels::Solution,
+) -> Result<Proof, Unsupported> {
+    build(
+        plan, function, source, derivation, written, admitted, levels,
+    )
+}
+
+/// The functions that run an `async fn`'s body. No other function has these.
+pub fn future_methods(items: &types::Items, id: ItemId) -> Vec<ItemId> {
+    let mut methods = Vec::new();
+    for (owner, name) in [
+        ("impl-Future", "poll"),
+        ("impl-Future", "finish"),
+        ("impl-Drop", "drop"),
+    ] {
+        if let Some(future) = items.find_child(id, "future")
+            && let Some(owner) = items.find_child(future.id(), owner)
+            && let Some(method) = items.find_child(owner.id(), name)
+        {
+            methods.push(method.id());
+        }
+    }
+    methods
+}
+
+fn build<'a>(
+    plan: &Plan<'_>,
+    function: &Planned,
+    source: Source<'_>,
+    derivation: &Derivation,
+    written: Option<Written<'_>>,
+    admitted: Admitted<'a>,
+    levels: &'a levels::Solution,
+) -> Result<Proof, Unsupported> {
+    let (exprs, without_goals, krate) = (Exprs::new(), Exprs::new(), plan.krate());
+    let modules = Modules {
+        subjects: Library::Needs.path(krate),
+        given: Library::Given.path(krate),
+        invariants: Library::Invariants.path(krate),
+        needs: Library::Needs.path(krate),
+    };
+    let start = source.function().body().start();
+    let unlowered = Unsupported(
+        start,
+        "a function that can't be lowered",
+        None,
+        Blame::Program,
+    );
+    let malformed = Unsupported(start, Flaw::OutOfRange.message(), None, Blame::Compiler);
+    let unopened = unopened_in(function, source, &admitted, unlowered)?;
+    let inputs = Given {
+        unopened: unopened.as_ref(),
+        exprs: &exprs,
+        without_goals: &without_goals,
+        plan,
+        function,
+        declared: admitted.function,
+        source,
+        written,
+        modules: &modules,
+    };
+
+    let items = admitted.items;
+    match admitted.body {
+        known::Body::Function(it) => {
+            let erasure = lower::Erasure::of_function(it).ok().ok_or(unlowered)?;
+            let subject = Subject::of_function(items, it, erasure, levels).ok_or(malformed)?;
+            inputs.walk(handles::Function::new(&subject), derivation)
+        }
+        known::Body::Coroutine(it) => {
+            let Ok(erasure) = lower::Erasure::of_coroutine(it) else {
+                return Err(unlowered);
+            };
+            let frame = erasure.ty(it.body().frame());
+            let methods = items_of_future(levels, plan, admitted.function, source, it)?;
+            let subject = Subject::of_coroutine(items, it, erasure, levels, frame, methods);
+            let subject = subject.ok_or(malformed)?;
+            inputs.walk(handles::Function::new(&subject), derivation)
+        }
+    }
+}
+
+fn unopened_in(
+    function: &Planned,
+    source: Source<'_>,
+    admitted: &Admitted<'_>,
+    unlowered: Unsupported,
+) -> Result<Option<lower::Unopened>, Unsupported> {
+    let own = admitted.function.item().generics().parameters().len();
+    match &admitted.body {
+        known::Body::Function(it) if own < source.function().generics().parameters().len() => {
+            let unopened = lower::Unopened::of(*it, function.id(), own);
+            Ok(Some(unopened.ok().ok_or(unlowered)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn items_of_future<'a>(
+    levels: &'a levels::Solution,
+    plan: &'a Plan<'a>,
+    function: FunctionRef<'a>,
+    source: Source<'a>,
+    admitted: known::Coroutine<'a>,
+) -> Result<futures::Items<'a>, Unsupported> {
+    let start = Point::from_index(0);
+    let span = admitted.body().function().site(start).span();
+    let refused = |(what, blame)| Unsupported(start, what, Some(span), blame);
+    let mentioned = Mentioned::new(plan, source).ok_or(refused(futures::missing()))?;
+    futures::Items::of(levels, &mentioned, function).map_err(refused)
+}
+
+/// What doesn't depend on the kind of body.
+#[derive(Clone, Copy)]
+struct Given<'a> {
+    unopened: Option<&'a lower::Unopened>,
+    exprs: &'a Exprs,
+    /// For a walk that leaves out facts, since goals show names that have terms' numbers.
+    without_goals: &'a Exprs,
+    plan: &'a Plan<'a>,
+    function: &'a Planned,
+    declared: FunctionRef<'a>,
+    source: Source<'a>,
+    written: Option<Written<'a>>,
+    modules: &'a Modules,
+}
+
+/// What may differ between two walks of a function.
+#[derive(Clone, Copy)]
+struct Way {
+    counts_drops: bool,
+    /// Whether a closure's type counts as outliving the generics that it never uses.
+    outlasts_unused: bool,
+    shortens_lone: bool,
+    has_further_positions: bool,
+}
+
+impl<'a> Given<'a> {
+    fn walk(
+        &self,
+        body: handles::Function<'a>,
+        derivation: &'a Derivation,
+    ) -> Result<Proof, Unsupported> {
+        // In a function that can't track its thread's account, dropping a guard pays no debt.
+        let poll = self
+            .plan
+            .function(futures::Ids::of(self.function.id()).poll);
+        let drops_a_guard = self
+            .plan
+            .drops_a_guard(poll.unwrap_or(self.function).uses());
+        let first = self.walk_steps(&body, derivation, drops_a_guard);
+        if drops_a_guard && matches!(&first, Err(it) if !it.is_flaw()) {
+            return self.walk_steps(&body, derivation, false);
+        }
+        first
+    }
+
+    fn walk_steps(
+        &self,
+        of: &handles::Function<'a>,
+        derivation: &'a Derivation,
+        counts_drops: bool,
+    ) -> Result<Proof, Unsupported> {
+        let mut way = Way {
+            counts_drops,
+            outlasts_unused: false,
+            shortens_lone: false,
+            has_further_positions: false,
+        };
+        let first = self.walk_or_shorten(of, derivation, way);
+        way.outlasts_unused = true;
+        if matches!(&first, Err(it) if !it.is_flaw())
+            && !self.source.closures().is_empty()
+            && let Ok(second) = self.walk_or_shorten(of, derivation, way)
+        {
+            return Ok(second);
+        }
+        first
+    }
+
+    fn walk_or_shorten(
+        &self,
+        of: &handles::Function<'a>,
+        derivation: &'a Derivation,
+        mut way: Way,
+    ) -> Result<Proof, Unsupported> {
+        let first = self.walk_once(of, derivation, way);
+        way.shortens_lone = true;
+        if matches!(&first, Err(it) if !it.is_flaw())
+            && let Ok(second) = self.walk_once(of, derivation, way)
+        {
+            return Ok(second);
+        }
+        first
+    }
+
+    fn walk_once(
+        &self,
+        of: &handles::Function<'a>,
+        derivation: &'a Derivation,
+        mut way: Way,
+    ) -> Result<Proof, Unsupported> {
+        let first = self.walk_in(of, derivation, way);
+        if matches!(&first, Err(it) if it.1 == NO_FURTHER_POSITIONS) {
+            way.has_further_positions = true;
+            return self.walk_in(of, derivation, way);
+        }
+        first
+    }
+
+    /// A value's facts take a law for each type that it reaches, and are of no use without goals. So the first
+    /// walk leaves them out, and stops once it asks the author for something.
+    fn walk_in(
+        &self,
+        of: &handles::Function<'a>,
+        derivation: &'a Derivation,
+        way: Way,
+    ) -> Result<Proof, Unsupported> {
+        match self.walk_with(of, derivation, way, true) {
+            Ok(short) => Ok(short),
+            Err(_) => self.walk_with(of, derivation, way, false),
+        }
+    }
+
+    fn walk_with(
+        &self,
+        of: &handles::Function<'a>,
+        derivation: &'a Derivation,
+        way: Way,
+        leaves_out_facts: bool,
+    ) -> Result<Proof, Unsupported> {
+        let body = *of;
+        let malformed = Unsupported::flaw_at(body.first_point(), Flaw::OutOfRange);
+        let steps = handles::steps::Derivation::new(body, derivation).ok_or(malformed)?;
+        let exprs = if leaves_out_facts {
+            self.without_goals
+        } else {
+            self.exprs
+        };
+        let mut builder = Builder::new(
+            exprs,
+            self.plan,
+            self.function,
+            self.declared,
+            self.source,
+            body,
+            &steps,
+            self.written,
+            self.modules,
+        )?;
+        builder.resources.lock_tables.counts_drops = way.counts_drops;
+        if way.outlasts_unused {
+            builder.own_scope.closures = Some(self.plan.summaries());
+        }
+        builder.shortens_lone = way.shortens_lone;
+        builder.tables.has_further_positions = way.has_further_positions;
+        builder.openings.start_from(self.unopened);
+        builder.tables.set_leaves_out_facts(leaves_out_facts);
+        builder.keeps_numbers = !leaves_out_facts && builder.may_name_a_sum();
+        builder.ties.keeps_all = builder.keeps_numbers;
+        if !builder.keeps_numbers {
+            exprs.number_all_ties();
+        }
+        builder.prove()
+    }
+}
+
+impl Proof {
+    /// What an `async fn`'s type hides, and the theorems of its methods, by their names.
+    pub fn of_future(&self, plan: &Plan<'_>, function: &Planned) -> Vec<(String, Term)> {
+        let (items, mut all) = (futures::Ids::of(function.id()), Vec::new());
+        if let Some(ty) = plan.declared(items.ty) {
+            all.push((
+                String::from(ty.name()),
+                function.cite(Library::Needs, "hidden"),
+            ));
+        }
+
+        for method in future_methods(plan.items(), function.id()) {
+            if let Some(method) = plan.function(method) {
+                all.push((
+                    String::from(method.name()),
+                    self.theorem(plan, function, method),
+                ));
+            }
+        }
+        all
+    }
+
+    /// `part` is the function, or a method of its future. The one with the body takes the proofs by hand.
+    fn theorem(&self, plan: &Plan<'_>, function: &Planned, part: &Planned) -> Term {
+        let mut theorem = part
+            .cite(Library::Needs, "lemma")
+            .apply(self.answers(function));
+        let poll = plan.function(futures::Ids::of(function.id()).poll);
+        if part.id() != poll.unwrap_or(function).id() {
+            return theorem;
+        }
+
+        for name in &self.hands {
+            let proof = Term::LetInstance(
+                Box::new(Term::Innermost(0)),
+                Box::new(function.cite(Library::Proofs, name)),
+            );
+            theorem = theorem.apply(Term::lambda("builtins", proof));
+        }
+        theorem
+    }
+
+    /// Gives the function's theorem, which cites the author's answers if there are goals. A mistake of the
+    /// author's is reported at `location`, one of this crate's at `own`, and a generic invariant at `generic`.
+    pub fn add_to(
+        self,
+        plan: &Plan<'_>,
+        function: &Planned,
+        given: &mut Module,
+        needs: &mut Module,
+        already: &mut Shared,
+        location: Option<Location>,
+        own: Option<Location>,
+        generic: Option<Location>,
+    ) -> Term {
+        let theorem = self.theorem(plan, function, function);
+        let Proof {
+            definitions,
+            shared,
+            hypotheses,
+            ..
+        } = self;
+
+        needs.set_signature(Signature::plain());
+        for it in shared {
+            if already.names.insert(it.name.clone()) {
+                define_shared(needs, it, own);
+            } else {
+                already.repeats.push(it);
+            }
+        }
+        given.set_signature(plan.signature_of(function.id()));
+        needs.set_signature(plan.signature_of(function.id()));
+
+        // A term has no string literals, so each is a snippet.
+        for (name, start) in &hypotheses {
+            let text = antt::Snippet::new(&format!("\"{name}\""), 0, *start);
+            let ty = Term::global(
+                &ItemPath::root("RattleChecker").child("Hands"),
+                "HypothesisName",
+            );
+            needs.define(
+                &format!("{}-hypothesis-{name}", function.name()),
+                ty,
+                Term::Snippet(text),
+                location,
+            );
+        }
+
+        let opaque = plan.opaque_below(function.id());
+        for Definition {
+            name,
+            role,
+            ty,
+            body,
+        } in definitions {
+            let ty = plan.for_any(&opaque, ty);
+            match role {
+                Role::Given => given.define(&name, ty, body, own),
+                Role::Abbreviation => needs.define(&name, ty, body, own),
+                Role::Lemma => needs.define_opaque(&name, ty, body, own),
+                Role::Check => needs.define_opaque(&name, ty, body, location),
+                Role::GenericInvariant => needs.define_opaque(&name, ty, body, generic),
+            }
+        }
+        theorem
+    }
+
+    fn answers(&self, function: &Planned) -> Term {
+        if !self.has_goals {
+            return function.cite(Library::Needs, "no_answers");
+        }
+        if self.answered_in.is_empty() {
+            return function.cite(Library::Proofs, "");
+        }
+
+        let mut fields = Fields::Empty;
+        for (goal, module) in self.answered_in.iter().rev() {
+            let mut answer = Term::global(module, &format!("{}-{goal}", function.name()));
+            for parameter in &self.parameters {
+                answer = answer.apply(Term::Variable(Name::new(parameter)));
+            }
+            fields = Fields::cons(goal, answer, fields);
+        }
+
+        let mut all = Term::record_value(fields);
+        for parameter in self.parameters.iter().rev() {
+            all = Term::lambda(parameter, all);
+        }
+        all
+    }
+}
+
+fn define_shared(needs: &mut Module, it: Definition, own: Option<Location>) {
+    let Definition {
+        name,
+        role,
+        ty,
+        body,
+    } = it;
+    if role == Role::Abbreviation {
+        needs.define(&name, ty, body, own);
+    } else {
+        needs.define_opaque(&name, ty, body, own);
+    }
+}

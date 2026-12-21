@@ -1,0 +1,118 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the passes keep of a program that declares instances.
+
+from Prim.Native.Nat use ℕ
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Behavior use Behavior, HangingCalls
+from RattleDenotation.Operations use Builtin
+from RattleInstances.Behavior use Allows, IsSafe, MayReach, Source, StartsIn
+from RattleInstances.Declaring use plain_source
+from RattleInstances.Machine use Step, Steps, first_step, no_steps
+from RattleInstances.Program use Instances, Program, own_tree
+use RattleInstances.Proofs.FromMir
+use RattleInstances.Proofs.ToMir
+from RattleMachine.Machine use State, halted, running
+from RattleMirOptimizer.Inlined use Functions
+from RattleMirOptimizer.Proofs.Needs use IsNext, NeedsNoMore, calls_platform
+from RattleMirOptimizer.Proofs.Refinement.Expected use Begins, Expecting
+from RattleMirOptimizer.Proofs.Refinement.Relation use Leeway, Setting
+from std.Bool use true
+from std.Path use ◌≡◌
+
+-- The backend's premise carries over to the new program, and its conclusion carries back.
+pub record MayStandIn (new old : Source) : Type 0 where
+  pub is_safe : IsSafe old → IsSafe new
+  pub allows :
+      IsSafe old
+      → (may_hang : HangingCalls) (behavior : Behavior) → Allows new may_hang behavior
+      → Allows old may_hang behavior
+  pub needs :
+      IsSafe old
+      → (operation : Builtin) → calls_platform operation ≡ true
+      → MayReach new operation
+      → MayReach old operation
+
+pub stands_in_twice :
+    {new middle old : Source} → MayStandIn new middle → MayStandIn middle old → MayStandIn new old
+stands_in_twice later earlier = record {
+  is_safe = λ safe. later.is_safe (earlier.is_safe safe);
+  allows = λ safe may_hang behavior it.
+      earlier.allows safe may_hang behavior
+        (later.allows (earlier.is_safe safe) may_hang behavior it);
+  needs = λ safe operation calls it.
+      earlier.needs safe operation calls (later.needs (earlier.is_safe safe) operation calls it);
+}
+
+-- Where neither declares any, that holds of MIR's own machine.
+mod _ (new old : Given.Source) (it : MayStandIn (plain_source new) (plain_source old)) where
+  pub plainly_replaces :
+      Given.IsSafe old
+      → Given.IsSafe new
+        × ((may_hang : HangingCalls) (behavior : Behavior)
+            → Given.Allows new may_hang behavior
+            → Given.Allows old may_hang behavior)
+  plainly_replaces given =
+      let safe = ToMir.was_safe old given in
+      (FromMir.was_safe new (it.is_safe safe),
+        λ may_hang behavior allowed.
+          ToMir.allows old (it.allows safe may_hang behavior (FromMir.allows new allowed)))
+
+  pub plainly_needs : NeedsNoMore new old
+  plainly_needs given operation calls reached =
+      ToMir.may_reach old
+        (it.needs (ToMir.was_safe old given) operation calls (FromMir.may_reach new reached))
+
+-- All that the optimizer changes in a program.
+pub record Change : Type 0 where
+  pub functions : Functions
+  pub instance : Instances
+
+abbrev pub after_change : Program → Change → Program
+after_change program it = record program { functions = it.functions; instance = it.instance }
+
+-- The setting in which one whole program replaces another.
+pub record ProgramSetting : Type 1 where
+  pub source : Program
+  pub leeway : Leeway
+  pub begins : Begins
+
+-- A call that was inlined runs the callee itself.
+abbrev pub for_calls : ProgramSetting → Setting
+for_calls it = record {
+  enters = own_tree it.source;
+  Offers = λ _ _. ⊥;
+  leeway = it.leeway;
+  Expects = Expecting it.begins it.source.declarations it.source.statics;
+}
+
+abbrev pub GetsTo : Program → State → Builtin → Type 0
+GetsTo program from operation =
+    (last : State) × Steps program from last × (id : ℕ) × IsNext last id operation
+
+pub is_there : {program : Program} {state : State} {operation : Builtin} (id : ℕ)
+    → IsNext state id operation
+    → GetsTo program state operation
+is_there {state} id is_next = (state, no_steps state, id, is_next)
+
+pub after_step : {program : Program} {a b : State} {operation : Builtin}
+    → Step program a b
+    → GetsTo program b operation
+    → GetsTo program a operation
+after_step step (last, steps, id, is_next) = (last, first_step step steps, id, is_next)
+
+pub may_reach : (source : Source) (first : State) (operation : Builtin)
+    → StartsIn source first
+    → GetsTo source.program first operation
+    → MayReach source operation
+may_reach _ first _ starts (running threads world, steps, id, is_next) = record {
+  first = first;
+  starts = starts;
+  threads = threads;
+  world = world;
+  steps = steps;
+  id = id;
+  is_next = is_next;
+}
+may_reach _ _ _ _ (halted _ _, _, _, never) = absurd never

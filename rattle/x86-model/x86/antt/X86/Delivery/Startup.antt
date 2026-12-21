@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- INIT puts a processor in real mode, the 16-bit mode without protection or paging. Vector
+-- registers and most MSRs are kept. Cached translations may be kept too (SDM 3A Table 12-1 against
+-- 12.1, APM 2 Table 14-1 against 5.5.3). SDM 3A 11.4, APM 2 14.1.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size16To32}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{initKeepsControls, initUpperHalvesFree}
+use X86.Config.Config.{CpuModel, CpuModel-modelLeaf}
+use X86.Config.Quirk.Quirk.{amdApic, amdInit}
+use X86.Init.{List, [], addNat, false, true, !◌, if◌then◌else◌, ◌#◌, ◌+++◌, ◌∷◌}
+use X86.Machine.Memory.{Fence}
+use X86.Machine.Prog.{Stop}
+use X86.Machine.Request.{Req}
+use X86.Sem.Access.{fence}
+use X86.Sem.Registers.{setUintr, usuallyKeepUpperHalves, writeApic}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyOf, ask, cpu, maybe, modifyRegs, persist, quirk, regs, stop, unlessShownBare, when,
+  whenQuirk, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Apic.{Apic, LvtEntry, LvtEntry-initial, LvtSource}
+use X86.State.Cet
+use X86.State.Control.{
+  Cr3-ofBits, Cr4-ofBits, Efer-initial, Flags-ofBits, SystemFlags-ofBits, Xcr0-ofBits,
+}
+use X86.State.Debug
+use X86.State.Regs.{Gpr, Gpr-ofNumber, HiddenRegs-initial, Regs, eqGpr}
+use X86.State.Segment
+use X86.State.Segment.{
+  CodeSize, SegmentKind, Selector-null, Selector-ofBits, TableRegister, TableRegister-table, ring0,
+}
+use X86.State.Virt
+use X86.Std.List
+use X86.Std.Option
+
+-- The registers after INIT: real mode at the reset address, with EDX identifying the processor.
+-- Registers not set here are kept.
+unfoldable pub Regs-afterInit : (r : Regs) (c : CpuModel) → Regs
+Regs-afterInit r c =
+    let cleared = List.foldl (λ t n. Table.set t (Gpr-ofNumber n) (0 # 64)) r.gpr (List.range 16) in
+    let «data» = Segment.initial (Selector-null ring0) (0 # 64) in
+    let low : TableRegister = record { base = 0 # 64; limit = 0xFFFF # 16 } in
+    record r {
+      gpr = Table.set cleared Gpr.rdx (Bits.zext 64 (CpuModel-modelLeaf c).eax);
+      rip = 0xFFF0 # 64;
+      flags = Flags-ofBits (0 # 64);
+      systemFlags = SystemFlags-ofBits (0 # 64);
+      cs = Segment.initial (Selector-ofBits (0xF000 # 16)) (0xFFFF0000 # 64);
+      ss = «data»;
+      ds = «data»;
+      es = «data»;
+      fs = «data»;
+      gs = «data»;
+      cpl = ring0;
+      gdtr = low;
+      idtr = low;
+      ldtr = record {
+        selector = Selector-null ring0;
+        table = TableRegister-table low;
+        accessRights = 0x82 # 16;
+      };
+      tr = record {
+        toSystemSegment = record {
+          selector = Selector-null ring0;
+          table = TableRegister-table low;
+          accessRights = 0x8B # 16;
+        };
+        size = Size16To32.b32;
+      };
+      cr0 = record r.cr0 {
+        pe = false;
+        mp = false;
+        em = false;
+        ts = false;
+        ne = false;
+        wp = false;
+        am = false;
+        pg = false;
+        spare = 0 # 64;
+      };
+      cr2 = 0 # 64;
+      cr3 = Cr3-ofBits (0 # 64);
+      cr4 = Cr4-ofBits (0 # 64);
+      cr8 = 0 # 4;
+      efer = Efer-initial;
+      debug = record Debug.initial { mask = r.debug.mask; debugCtl = r.debug.debugCtl };
+      virt = Virt.afterInit r.virt;
+      hidden = record HiddenRegs-initial { xrstorInfo = r.xrstorInfo };
+    }
+
+-- APM 2 Table 16-2 leaves AMD's further sources unmasked; 16.3.1 masks every source.
+unfoldable pub unmaskExtended : (a : Apic) → LvtSource → LvtEntry
+unmaskExtended a (LvtSource.extended _) = record LvtEntry-initial { masked = false }
+unmaskExtended a s = Table.get a.lvt s
+
+-- SDM 3A Table 12-1 omits them, so INIT may clear each of SSP, the saved one for level 0, which
+-- FRED shares, and the other CET registers.
+unfoldable pub clearCet : List (Regs → Regs)
+clearCet = [ λ r. record r { ssp = 0 # 64 }, λ r. record r { cet = Cet.save r.cet ring0 (0 # 64) },
+    λ r. record r { cet = Cet.save Cet.initial ring0 (Table.get r.cet.plSsp ring0) } ]
+
+unfoldable pub readableCode : SegmentKind
+readableCode = SegmentKind.codeSegment CodeSize.code16 true false
+
+-- A non-maskable interrupt that arrived earlier, or its source, may be lost. User interrupts
+-- may be masked and lose their requests and vector, and CET registers may be cleared, on Intel also
+-- the base for SWAPGS (against SDM 3A 12.1). On AMD, CS may be code, the task 16-bit (APM 2 Table
+-- 14-2) or marked as a local table, and XCR0, XSS and breakpoint masks reset (against 14-1, 14-2);
+-- a dropped request may leave a spurious interrupt.
+unfoldable pub begin : Sem Unit
+begin = do
+  maybe (writeApic λ a. record a { nmiPending = false })
+  maybe (writeApic λ a. record a { nmiSources = 0 # 16 })
+  maybe (writeApic λ a. record a { lvt = Table.ofFn (unmaskExtended a) })
+  let settle = writeApic λ a. record a { priorityRaced = false }
+  if (← quirk amdApic) then maybe settle else settle
+  when (← regs).uintr.uif (maybe (setUintr λ u. record u { uif = false }))
+  maybe (setUintr λ u. record u { uirr = 0 # 64 })
+  maybe (setUintr λ u. record u { uinv = 0 # 8 })
+  Sem.forM (λ clear. maybe (modifyRegs clear)) clearCet
+  when (! (← quirk amdInit)) (maybe (modifyRegs λ r. record r { kernelGsBase = 0 # 64 }))
+  whenQuirk amdInit do
+    maybe (modifyRegs λ r. record r { xss = 0 # 64 })
+    maybe (modifyRegs λ r. record r { cs.kind = readableCode })
+    rights ← anyOf (0x83 # 16) [ 0x82 # 16 ]
+    maybe (modifyRegs λ r. record r { tr.accessRights = rights; tr.size = Size16To32.b16 })
+    unlessShownBare initKeepsControls
+        (modifyRegs λ r. record r { xcr0 = Option.getD (Xcr0-ofBits (1 # 64)) r.xcr0 })
+    unlessShownBare initKeepsControls (modifyRegs λ r. record r { debug.mask = Debug.initial.mask })
+  usuallyKeepUpperHalves initUpperHalvesFree
+  fence Fence.discardPrefetch
+
+unfoldable pub init : Sem Unit
+init = do
+  c ← cpu
+  persist λ x. Regs-afterInit x c
+  if (← ask Req.readApic).bsp then begin else stop Stop.waitForSipi
+
+unfoldable pub sipi : (page : Bits 8) → Sem Unit
+sipi page = do
+  let cs = Segment.initial (Selector-ofBits (page +++ 0 # 8)) (Bits.zext 64 (page +++ 0 # 12))
+  modifyRegs λ r. record r { cs = cs; rip = 0 # 64 }
+  begin

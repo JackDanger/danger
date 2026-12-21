@@ -1,0 +1,475 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The fast layouts agree with the semantics' own.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌
+from Rattle.x64_refinement.specs.Convention use type_size
+use RattleLanguage.Layout as Semantics
+from RattleLanguage.Layout use
+    Layout, capped_layout, composite_layout, extent_of, has_overlaid_fields, is_supported,
+    is_vector, layout_of, layout_within, shape_by, shape_from, shape_of
+from RattleLanguage.Layout.Rules use Arrangement, Extent, arrangement_of
+from RattleLanguage.Layout.Scalars use maybe_uninit_layout, no_niche, restricted
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, overlaid_layout, tags_differ
+from RattleLanguage.Options use bind, is_some, only_if, pair_up, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Repr, TypeDefinition
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, instance_of, maybe_uninit_of, scalar, simd_of,
+    variants_of
+from RattleMini.Layouts use
+    arrange, arrange_by, arrangement, at, covered, extent, find_field, if_small, nth_element,
+    repeated, restrict
+from RattleMini.Objects use alignment, size
+from RattleMini.Settled use settled
+from RattleMiniProof.Encodings.Arrangement use field_found
+from RattleMiniProof.Encodings.Arrays use element_at
+from RattleMiniProof.Encodings.Parts use size_of_layout
+from RattleMiniProof.Encodings.Shapes use IsArrayOf, field_at
+from RattleMiniProof.Objects.Levels use
+    arrangement_is_within, arrangement_within, extent_is, extent_within
+from RattleMiniProof.Objects.Settled use is_settled
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+mod Layouts (declarations : Declarations) where
+
+abbrev mapped : {A B : Type 0} → (A → B) → Option A → Option B
+mapped f option = bind option λ a. some (f a)
+
+traverse_mapped : {A B C : Type 0} (f : A → Option C) (g : A → Option B) (h : B → C)
+    → ((a : A) → f a ≡ mapped h (g a))
+    → (list : List A) → traverse f list ≡ mapped (map h) (traverse g list)
+traverse_mapped _ _ _ _ [] = refl
+traverse_mapped {B} {C} f g h each (first ∷ rest) =
+    (λ i.
+      bind (each first i) λ c. bind (traverse_mapped f g h each rest i) λ others. some (c ∷ others))
+    ∙ both (g first) (traverse g rest)
+  where
+    both : (x : Option B) (xs : Option (List B))
+        → bind (mapped h x) (λ c. bind (mapped (map h) xs) λ others. some (c ∷ others))
+          ≡ mapped (map h) (bind x λ b. bind xs λ others. some (b ∷ others))
+    both none _ = refl
+    both (some _) none = refl
+    both (some _) (some _) = refl
+
+abbrev Related : Option Arrangement → Option Shape → Type 0
+Related none none = Unit
+Related (some it) (some shape) = (variants : List (List Layout)) × (shape ≡ shape_from it variants)
+Related _ _ = ⊥
+
+bind_related : {A : Type 0} (option : Option A) (f : A → Option Arrangement) (g : A → Option Shape)
+    → ((a : A) → Related (f a) (g a))
+    → Related (bind option f) (bind option g)
+bind_related none _ _ _ = tt
+bind_related (some a) _ _ each = each a
+
+test_related : (test : Bool) (it : Arrangement) (variants : List (List Layout))
+    → Related (only_if test it) (only_if test (shape_from it variants))
+test_related true _ variants = (variants, refl)
+test_related false _ _ = tt
+
+checks_related :
+    (repr : Repr) (types : List (List Concrete)) (it : Arrangement) (variants : List (List Layout))
+    → Related
+        (only_if
+          (tags_differ it.tags && is_supported declarations.target repr types (shape_from it []))
+          it)
+        (only_if
+          (tags_differ (shape_from it variants).tags
+            && is_supported declarations.target repr types (shape_from it variants))
+          (shape_from it variants))
+checks_related repr types it =
+    test_related
+      (tags_differ it.tags && is_supported declarations.target repr types (shape_from it [])) it
+
+arrange_related :
+    (repr : Repr) (types : List (List Concrete)) (layouts : Option (List (List Layout)))
+    → Related
+        (bind (mapped (map (map extent_of)) layouts) (arrange declarations repr types))
+        (bind layouts (Semantics.arrange declarations repr types))
+arrange_related _ _ none = tt
+arrange_related repr types (some variants) =
+    checks_related repr types
+      (arrangement_of declarations.target repr (map (map extent_of) variants))
+      (map (map (capped_layout repr.pack)) variants)
+
+mod _ (field_extent : Concrete → Option Extent) (field_layout : Concrete → Option Layout)
+    (each : (ty : Concrete) → field_extent ty ≡ mapped extent_of (field_layout ty)) where
+  instance_related : (id : ℕ) (arguments : GenericArgs)
+      → Related
+          (arrange_by declarations field_extent (instance_of id arguments))
+          (shape_by declarations field_layout (instance_of id arguments))
+  instance_related id arguments = bind_related (declarations.types id) _ _ λ definition.
+      bind_related (variants_of declarations (instance_of id arguments)) _ _ λ types.
+        subst⁻¹
+          (λ extents. Related (bind extents (arrange declarations definition.repr types)) (
+            bind (traverse (traverse field_layout) types)
+              (Semantics.arrange declarations definition.repr types)))
+          (traverse_mapped (traverse field_extent) (traverse field_layout) (map extent_of)
+            (traverse_mapped field_extent field_layout extent_of each) types)
+          (arrange_related definition.repr types (traverse (traverse field_layout) types))
+
+abbrev composed : Concrete → Shape → Bool → Layout
+composed ty shape overlays =
+    cond overlays (overlaid_layout declarations.target ty shape)
+      (aggregate_layout declarations.target ty shape)
+
+-- A union's extent is its shape's but that any bytes are a value, as the fast one says.
+small_agrees : (ty : Concrete) (shape : Shape) (overlays : Bool)
+    → if_small declarations
+        (covered declarations overlays (extent_of (aggregate_layout declarations.target ty shape)))
+      ≡ mapped extent_of (
+          bind (Semantics.if_small declarations shape) λ it. some (composed ty it overlays))
+small_agrees ty shape overlays =
+    by_test (leb shape.size (max_type_size declarations.target)) overlays
+  where
+    by_test : (test overlays : Bool)
+        → only_if test
+            (covered declarations overlays
+              (extent_of (aggregate_layout declarations.target ty shape)))
+          ≡ mapped extent_of (bind (only_if test shape) λ it. some (composed ty it overlays))
+    by_test true false = refl
+    by_test true true = refl
+    by_test false false = refl
+    by_test false true = refl
+
+composite_agrees : (ty : Concrete) (overlays : Bool) (found : Option Arrangement)
+    (shape : Option Shape)
+    → Related found shape
+    → bind found (λ it. if_small declarations (covered declarations overlays it.extent))
+      ≡ mapped extent_of (
+          bind (bind shape (Semantics.if_small declarations)) λ it. some (composed ty it overlays))
+composite_agrees _ _ none none _ = refl
+composite_agrees ty overlays (some it) (some _) (variants, same) =
+    rw same (small_agrees ty (shape_from it variants) overlays)
+composite_agrees _ _ none (some _) never = absurd never
+composite_agrees _ _ (some _) none never = absurd never
+
+restrict_agrees : (valid : Option (ℕ × ℕ)) (plain : Layout)
+    → restrict declarations valid (extent_of plain)
+      ≡ extent_of (restricted declarations.target valid plain)
+restrict_agrees none _ = refl
+restrict_agrees (some _) _ = refl
+
+finish_agrees : (definition : TypeDefinition) (plain : Option Layout)
+    → bind
+        (bind (mapped extent_of plain) λ it. some (restrict declarations definition.repr.valid it))
+        (λ (it : Extent).
+          some (record it { niche = cond definition.hides_niche no_niche it.niche }))
+      ≡ mapped extent_of (
+          bind
+            (bind plain λ it. some (restricted declarations.target definition.repr.valid it))
+            λ (it : Layout).
+              some (record it { niche = cond definition.hides_niche no_niche it.niche }))
+finish_agrees _ none = refl
+finish_agrees definition (some plain) =
+    ap (λ (it : Extent). some (record it { niche = cond definition.hides_niche no_niche it.niche }))
+      (restrict_agrees definition.repr.valid plain)
+
+bind_mapped : {A B C : Type 0} (option : Option A) (f : A → Option C) (g : A → Option B) (h : B → C)
+    → ((a : A) → f a ≡ mapped h (g a))
+    → bind option f ≡ mapped h (bind option g)
+bind_mapped none _ _ _ _ = refl
+bind_mapped (some a) _ _ _ each = each a
+
+array_agrees : (ty : Concrete) (count : ℕ) (inner : Option Layout)
+    → bind (mapped extent_of inner) (λ it. if_small declarations (repeated declarations count it))
+      ≡ mapped extent_of (
+          bind
+            (bind (bind inner λ it. some (array_shape it count)) (Semantics.if_small declarations))
+            λ it. some (aggregate_layout declarations.target ty it))
+array_agrees _ _ none = refl
+array_agrees ty count (some inner) = small_agrees ty (array_shape inner count) false
+
+vector_agrees : (ty : Concrete) (count : ℕ) (inner : Option Layout)
+    → bind (mapped extent_of inner) (λ it.
+      if_small declarations (record (repeated declarations count it) { align = count * it.size }))
+      ≡ mapped extent_of (
+          bind
+            (bind
+              (bind inner λ it. some (record (array_shape it count) { align = count * it.size }))
+              (Semantics.if_small declarations))
+            λ it. some (aggregate_layout declarations.target ty it))
+vector_agrees _ _ none = refl
+vector_agrees ty count (some inner) =
+    small_agrees ty (record (array_shape inner count) { align = count * inner.size }) false
+
+uninit_agrees : (ty : Concrete) (inner : Option Layout)
+    → bind
+        (mapped extent_of inner)
+        (λ (it : Extent). some (record it { inhabited = true; niche = no_niche }))
+      ≡ mapped extent_of (bind inner λ it. some (maybe_uninit_layout ty it))
+uninit_agrees _ none = refl
+uninit_agrees _ (some _) = refl
+
+agrees_within : (depth : ℕ) (ty : Concrete)
+    → extent_within declarations depth ty ≡ mapped extent_of (layout_within declarations depth ty)
+unfolding extent_within
+agrees_within zero _ = refl
+agrees_within (suc _) (scalar _) = refl
+agrees_within (suc depth) (maybe_uninit_of ty) =
+    rw (agrees_within depth ty) (uninit_agrees ty (layout_within declarations depth ty))
+agrees_within (suc depth) (array_of ty count) =
+    rw (agrees_within depth ty)
+      (array_agrees (array_of ty count) count (layout_within declarations depth ty))
+agrees_within (suc depth) (simd_of lane count) =
+    rw
+      (bind_mapped (only_if (is_vector lane count) lane) (λ ty. extent_within declarations depth ty)
+        (λ ty. layout_within declarations depth ty) extent_of λ ty. agrees_within depth ty)
+      (vector_agrees (simd_of lane count) count
+        (bind (only_if (is_vector lane count) lane) λ ty. layout_within declarations depth ty))
+agrees_within (suc depth) (instance_of id arguments) =
+    bind_mapped (declarations.types id) _ _ extent_of λ definition.
+      ap
+        (λ found.
+          bind (bind found λ it. some (restrict declarations definition.repr.valid it))
+            λ (it : Extent).
+              some (record it { niche = cond definition.hides_niche no_niche it.niche }))
+        (composite_agrees (instance_of id arguments)
+          (has_overlaid_fields declarations (instance_of id arguments)) _ _ (
+          instance_related (λ ty. extent_within declarations depth ty)
+            (λ ty. layout_within declarations depth ty) (λ ty. agrees_within depth ty) id
+            arguments))
+      ∙ finish_agrees definition (
+          composite_layout declarations (λ ty. layout_within declarations depth ty)
+            (instance_of id arguments))
+agrees_within (suc _) (Concrete.a_const _) = refl
+agrees_within (suc _) (Concrete.witness_of _ _) = refl
+
+pub extent_agrees : (ty : Concrete)
+    → extent declarations ty ≡ bind (layout_of declarations ty) λ it. some (extent_of it)
+extent_agrees ty =
+    extent_is declarations ty ∙ agrees_within (suc declarations.limits.max_type_depth) ty
+
+extent_found : (ty : Concrete) (it : Extent)
+    → extent declarations ty ≡ some it
+    → (layout : Layout) × (layout_of declarations ty ≡ some layout) × (extent_of layout ≡ it)
+extent_found ty it found =
+    let (layout, has_layout, same) =
+      bind_found (layout_of declarations ty) _ (sym (extent_agrees ty) ∙ found) in
+    (layout, has_layout, cc only same)
+
+pub size_found : (ty : Concrete) (n : ℕ)
+    → size declarations ty ≡ some n
+    → (layout : Layout) × (layout_of declarations ty ≡ some layout) × (layout.size ≡ n)
+unfolding size
+size_found ty n found =
+    let (it, is_it, same) = bind_found (extent declarations ty) _ found in
+    let (layout, has_layout, is_extent) = extent_found ty it is_it in
+    (layout, has_layout, ap (λ (own : Extent). own.size) is_extent ∙ cc only same)
+
+pub has_size : (ty : Concrete) (layout : Layout)
+    → layout_of declarations ty ≡ some layout
+    → size declarations ty ≡ some layout.size
+unfolding size
+has_size ty layout has_layout = rw (extent_agrees ty, has_layout)
+
+pub has_no_size : (ty : Concrete) → size declarations ty ≡ none → layout_of declarations ty ≡ none
+has_no_size ty has_none = by_layout (layout_of declarations ty) refl
+  where
+    by_layout : (found : Option Layout)
+        → layout_of declarations ty ≡ found
+        → layout_of declarations ty ≡ none
+    by_layout none same = same
+    by_layout (some layout) same = absurd (cc only (sym has_none ∙ has_size ty layout same))
+
+pub is_type_size :
+    (ty : Concrete) (n : ℕ) → size declarations ty ≡ some n → type_size declarations ty ≡ n
+is_type_size ty n found =
+    let (layout, has_layout, same) = size_found ty n found in
+    size_of_layout declarations ty layout has_layout ∙ same
+
+pub alignment_found : (ty : Concrete) (n : ℕ)
+    → alignment declarations ty ≡ some n
+    → (layout : Layout) × (layout_of declarations ty ≡ some layout) × (layout.align ≡ n)
+unfolding alignment
+alignment_found ty n found =
+    let (it, is_it, same) = bind_found (extent declarations ty) _ found in
+    let (layout, has_layout, is_extent) = extent_found ty it is_it in
+    (layout, has_layout, ap (λ (own : Extent). own.align) is_extent ∙ cc only same)
+
+abbrev IsShapeOf : Concrete → Arrangement → Type 0
+IsShapeOf ty it =
+    (variants : List (List Layout)) × (shape_of declarations ty ≡ some (shape_from it variants))
+
+from_related : (it : Arrangement) (found : Option Arrangement) (shape : Option Shape)
+    → Related found shape
+    → found ≡ some it
+    → (variants : List (List Layout)) × (shape ≡ some (shape_from it variants))
+from_related it (some own) (some _) (variants, same) is_it =
+    let is_own : own ≡ it = cc only is_it in
+    (variants, ap some (same ∙ ap (λ other. shape_from other variants) is_own))
+from_related _ (some _) none never _ = absurd never
+from_related _ none _ _ never = absurd (cc only never)
+
+abbrev arranged : Concrete → Option Arrangement
+arranged = arrangement_within declarations declarations.limits.max_type_depth
+
+shape_within : (ty : Concrete) (it : Arrangement) → arranged ty ≡ some it → IsShapeOf ty it
+shape_within (instance_of id arguments) it = from_related it _ _ (
+    instance_related (λ ty. extent_within declarations declarations.limits.max_type_depth ty)
+      (layout_within declarations declarations.limits.max_type_depth)
+      (agrees_within declarations.limits.max_type_depth) id arguments)
+shape_within _ _ = λ never. absurd (cc only never)
+
+shape_found :
+    (ty : Concrete) (it : Arrangement) → arrangement declarations ty ≡ some it → IsShapeOf ty it
+shape_found ty it found = shape_within ty it (sym (arrangement_is_within declarations ty) ∙ found)
+
+pub arrangement_found : (ty : Concrete) (it : Arrangement)
+    → arrangement declarations ty ≡ some it
+    → (shape : Shape) × (shape_of declarations ty ≡ some shape)
+      × (shape.tag ≡ it.tag)
+      × (shape.tags ≡ it.tags)
+      × (shape.untagged ≡ it.untagged)
+arrangement_found ty it found =
+    let (variants, has_shape) = shape_found ty it found in
+    (shape_from it variants, has_shape, refl, refl, refl)
+
+-- A packed type's fields lie in its shape with their alignment capped.
+abbrev pub packing : Concrete → Option ℕ
+packing (instance_of id _) = bind (declarations.types id) λ definition. definition.repr.pack
+packing _ = none
+
+pub arrangement_is : (ty : Concrete) (it : Arrangement)
+    → arrangement declarations ty ≡ some it
+    → (types : List (List Concrete)) × (layouts : List (List Layout)) × (variants_of declarations ty
+        ≡ some types)
+      × (traverse (traverse (layout_within declarations declarations.limits.max_type_depth)) types
+          ≡ some layouts)
+      × (shape_of declarations ty
+          ≡ some (shape_from it (map (map (capped_layout (packing ty))) layouts)))
+arrangement_is (instance_of id arguments) it = λ is_found.
+    let found = sym (arrangement_is_within declarations (instance_of id arguments)) ∙ is_found in
+    let depth = declarations.limits.max_type_depth in
+    let of_extent = λ (ty : Concrete). extent_within declarations depth ty in
+    let of_layout = layout_within declarations depth in
+    let (definition, is_defined, more) = bind_found (declarations.types id) _ found in
+    let (types, are_types, rest) =
+      bind_found (variants_of declarations (instance_of id arguments)) _ more in
+    let (extents, are_extents, chosen) = bind_found (traverse (traverse of_extent) types) _ rest in
+    let (layouts, are_layouts, is_mapped) = bind_found (traverse (traverse of_layout) types) _ (
+      sym (
+        traverse_mapped (traverse of_extent) (traverse of_layout) (map extent_of)
+          (traverse_mapped of_extent of_layout extent_of (agrees_within depth)) types)
+      ∙ are_extents) in
+    let same : map (map extent_of) layouts ≡ extents = cc only is_mapped in
+    let own = arrangement_of declarations.target definition.repr (map (map extent_of) layouts) in
+    let (passes, is_it) =
+      only_if_found
+        (tags_differ own.tags
+          && is_supported declarations.target definition.repr types (shape_from own []))
+        own (ap (arrange declarations definition.repr types) same ∙ chosen) in
+    let capping = λ (pack : Option ℕ). map (map (capped_layout pack)) layouts in
+    let packs : definition.repr.pack ≡ packing (instance_of id arguments) =
+      ap (λ found. bind found λ (d : TypeDefinition). d.repr.pack) (sym is_defined) in
+    let finish = λ (d : TypeDefinition) (all : List (List Concrete)).
+      bind (traverse (traverse of_layout) all) (Semantics.arrange declarations d.repr all) in
+    (types, layouts, are_types, are_layouts,
+      (λ i. bind (is_defined i) λ d. bind (are_types i) (finish d))
+        ∙ ap (λ all. bind all (Semantics.arrange declarations definition.repr types)) are_layouts
+        ∙ ap (λ test. only_if test (shape_from own (capping definition.repr.pack))) passes
+        ∙ ap (λ other. some (shape_from other (capping definition.repr.pack))) is_it
+        ∙ ap (λ pack. some (shape_from it (capping pack))) packs)
+arrangement_is ty _ = λ found.
+    let never = sym (arrangement_is_within declarations ty) ∙ found in absurd (cc only never)
+
+paired_left : {A B C : Type 0} (f : A → B → C) (left : List A) (right : List B) (index : ℕ) (c : C)
+    → get_elem? (pair_up f left right) index ≡ some c
+    → (a : A) × (b : B) × (get_elem? left index ≡ some a) × (f a b ≡ c)
+paired_left _ (a ∷ _) (b ∷ _) zero _ found = (a, b, refl, cc only found)
+paired_left f (_ ∷ left) (_ ∷ right) (suc index) c found = paired_left f left right index c found
+paired_left _ _ _ _ _ found = absurd (cc only found)
+
+same_element :
+    declarations.target ≡ x86_64
+    → (ty element : Concrete) (count variant index n : ℕ) (found other : ℕ × Concrete)
+    → IsArrayOf ty element count
+    → size declarations ty ≡ some n
+    → nth_element declarations element count variant index ≡ some found
+    → field_at declarations ty variant index ≡ some other
+    → found ≡ other
+same_element is_for_x86 ty element count variant index n found other is_array sized is_found
+      is_other =
+    let (it, is_it, passes) = bind_found (extent declarations element) _ is_found in
+    let (test, same) =
+      only_if_found (eqb variant 0 && ltb index count) (index * it.size, element) passes in
+    let is_first : variant ≡ 0 = grind_qf only test in
+    let (layout, has_layout, is_extent) = extent_found element it is_it in
+    let (is_element, is_offset, _) =
+      element_at declarations is_for_x86 ty element other.1 count index other.0
+        (ap is_some (size_found ty n sized).1) is_array
+        (subst (λ v. field_at declarations ty v index ≡ some other) is_first is_other) in
+    let stride : type_size declarations element ≡ it.size =
+      size_of_layout declarations element layout has_layout
+      ∙ ap (λ (own : Extent). own.size) is_extent in
+    let offset : index * it.size ≡ other.0 = sym (is_offset ∙ ap (λ m. index * m) stride) in
+    sym same ∙ λ i. (offset i, sym is_element i)
+
+same_member : (ty : Concrete) (variant index : ℕ) (found other : ℕ × Concrete)
+    → bind (arrangement declarations ty) (λ shape.
+      bind (at declarations shape.offsets variant index) λ offset.
+        bind
+          (settled (variants_of declarations) ty)
+          λ types. bind (at declarations types variant index) λ own. some (offset, own))
+      ≡ some found
+    → field_at declarations ty variant index ≡ some other
+    → found ≡ other
+same_member ty variant index found other is_found is_other =
+    let (it, is_it, more) = bind_found (arrangement declarations ty) _ is_found in
+    let (offset, is_offset, rest) = bind_found (at declarations it.offsets variant index) _ more in
+    let (types, are_settled, last) = bind_found (settled (variants_of declarations) ty) _ rest in
+    let are_types = sym (is_settled (variants_of declarations) ty) ∙ are_settled in
+    let (own, is_own, is_pair) = bind_found (at declarations types variant index) _ last in
+    let (variants, has_shape) = shape_found ty it is_it in
+    let field = field_found declarations ty variant index other is_other in
+    let same_shape : field.shape ≡ shape_from it variants =
+      cc only (sym field.has_shape ∙ has_shape) in
+    let pair =
+      pair_up {C = Field}
+        λ (start : ℕ) (layout : Layout). record { offset = start; layout = layout } in
+    let (offsets, layouts, are_offsets, are_fields) =
+      paired_left pair it.offsets variants variant field.fields (
+        subst (λ (shape : Shape). get_elem? shape.variants variant ≡ some field.fields) same_shape
+          field.has_fields) in
+    let (start, _, is_start, is_field) =
+      paired_left (λ (first : ℕ) (layout : Layout). record { offset = first; layout = layout })
+        offsets layouts index field.field
+        (subst⁻¹ (λ fields. get_elem? fields index ≡ some field.field) are_fields
+          field.has_field) in
+    let same_start : offset ≡ start = cc only (
+      sym is_offset
+      ∙ ap (λ it. bind it λ (fields : List ℕ). get_elem? fields index) are_offsets
+      ∙ is_start) in
+    let same_offset : offset ≡ other.0 =
+      same_start ∙ ap (λ (it : Field). it.offset) is_field ∙ field.has_offset in
+    let same_type : own ≡ other.1 = cc only (
+      sym is_own
+      ∙ sym (ap (λ it. bind it λ all. at declarations all variant index) are_types)
+      ∙ field.has_type) in
+    let is_found_pair : found ≡ (offset, own) = cc only is_pair in
+    is_found_pair ∙ λ i. (same_offset i, same_type i)
+
+-- Where both find a field, they find the same.
+pub same_field :
+    declarations.target ≡ x86_64
+    → (ty : Concrete) (variant index n : ℕ) (found other : ℕ × Concrete)
+    → size declarations ty ≡ some n
+    → find_field declarations ty variant index ≡ some found
+    → field_at declarations ty variant index ≡ some other
+    → found ≡ other
+unfolding find_field
+same_field is_for_x86 (array_of element count) variant index n found other =
+    same_element is_for_x86 _ element count variant index n found other (inl refl)
+same_field is_for_x86 (simd_of element count) variant index n found other =
+    same_element is_for_x86 _ element count variant index n found other (inr refl)
+same_field _ ty variant index _ found other = λ _. same_member ty variant index found other

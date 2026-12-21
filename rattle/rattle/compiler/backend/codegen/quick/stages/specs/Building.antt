@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the builder relies on, and what each of its functions adds.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State, computed, goes, has_class, is_as, move, value
+from Rattle.flat_ir.specs.Program use IsOperand, IsShaped, Placement, Program, mentions, op_at
+from Rattle.flat_ir.specs.Words use Word, plain
+from Rattle.flat_ir.types use Kind, Op
+from RattleLanguage.Options use all, only_if, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The second word may stand for the first.
+pub record IsMore (less more : Word) : Type 0 where
+  pub bits : (i n : ℕ)
+      → i < 8
+      → (less i).bits ≡ some n
+      → (m : ℕ) × ((more i).bits ≡ some m) × (m % 256 ≡ n % 256)
+  pub marks : (i object : ℕ) → i < 8 → (less i).mark ≡ some object → (more i).mark ≡ some object
+
+-- It depends only on its operands.
+abbrev pub is_pure : Kind → Bool
+is_pure Kind.Address = true
+is_pure Kind.Alu = true
+is_pure Kind.Multiply = true
+is_pure Kind.Shift = true
+is_pure Kind.MultiplyHigh = true
+is_pure Kind.Divide = true
+is_pure Kind.Extend = true
+is_pure Kind.Insert = true
+is_pure Kind.Compare = true
+is_pure Kind.FloatBinary = true
+is_pure Kind.FloatUnary = true
+is_pure Kind.ToFloat = true
+is_pure Kind.FromFloat = true
+is_pure Kind.IntToFloat = true
+is_pure Kind.FloatToInt = true
+is_pure Kind.Count = true
+is_pure Kind.Rotate = true
+is_pure Kind.Lanes = true
+is_pure Kind.LanesBy = true
+is_pure Kind.Broadcast = true
+is_pure Kind.Signs = true
+is_pure Kind.GetLane = true
+is_pure Kind.SetLane = true
+is_pure Kind.Select = true
+is_pure Kind.FloatMulAdd = true
+is_pure Kind.DivideLong = true
+is_pure Kind.Carry = true
+is_pure _ = false
+
+abbrev pub falls_through : Op → Bool
+falls_through op = elim op.kind [
+  | Kind.Jump ↦ false
+  | Kind.Return ↦ false
+  | Kind.Unreachable ↦ false
+  | Kind.Call ↦ not (eqb op.x 3)
+  | _ ↦ true
+]
+
+mod _ (program : Program) where
+  mod _ (placement : Placement) (symbol : ℕ → ℕ) where
+    -- What holds of every state that a run reaches.
+    pub record IsSound (now : State) : Type 0 where
+      pub are_computed : (index : ℕ) (word : Word)
+          → now.values index ≡ some word
+          → is_pure (op_at program index).kind ≡ true
+          → computed program placement now symbol (op_at program index) ≡ some word
+      pub are_named : (index : ℕ) (word : Word)
+          → now.values index ≡ some word
+          → ((op_at program index).kind ≡ Kind.Symbol) × ((op_at program index).x ≡ 0)
+          → word ≡ plain (symbol (suc (op_at program index).c) + 0)
+      pub have_classes : (index : ℕ) (word : Word)
+          → now.values index ≡ some word
+          → has_class program placement now (op_at program index) word ≡ true
+      pub are_inside :
+          (index : ℕ) (word : Word) → now.values index ≡ some word → index < length program.ops
+      pub are_earlier : (index : ℕ) (word : Word)
+          → now.values index ≡ some word
+          → (index < now.position) ⊎ ((op_at program now.position).kind ≡ Kind.Loop)
+
+    -- No call, return or write is under way.
+    pub record IsQuiet (now : State) : Type 0 where
+      pub goes_on : now.gives_up ≡ false
+      pub has_nothing : (now.outgoing ≡ []) × (now.sent ≡ none)
+
+    -- Steps that touch no memory and choose nothing.
+    pub data Slides : (from to : State) → Type 0 where
+      stays : {now : State} → Slides now now
+      steps : {now next last : State}
+          → move program placement now symbol ≡ goes (λ _. next)
+          → Slides next last
+          → Slides now last
+
+    pub record OnlyAdds (old new : State) : Type 0 where
+      pub values : (index : ℕ) → index < old.position → new.values index ≡ old.values index
+      pub variables : (new.variables ≡ old.variables) × (new.hidden ≡ old.hidden)
+      pub frame : (new.base ≡ old.base) × (new.thread_pointer ≡ old.thread_pointer)
+      pub is_quiet : IsQuiet new
+
+    -- After the operations from `from` up to `to`, `given` has at least what `wanted` had.
+    abbrev pub GivesIn : (from to : ℕ) (given wanted : State → Option Word) → Type 0
+    GivesIn from to given wanted =
+        (now : State) (word : Word)
+        → (now.position ≡ from) × IsQuiet now × IsSound now
+        → wanted now ≡ some word
+        → (later : State) × Slides now later
+          × (later.position ≡ to)
+          × OnlyAdds now later
+          × IsSound later
+          × (found : Word) × (given later ≡ some found)
+          × IsMore word found
+
+-- The finished program has these operations. A jump at their end may yet be dropped.
+pub record Begins (part whole : Program) : Type 0 where
+  pub ops : (position : ℕ) (op : Op)
+      → get_elem? part.ops position ≡ some op
+      → (get_elem? whole.ops position ≡ some op)
+        ⊎ ((suc position ≡ length part.ops)
+            × (op.kind ≡ Kind.Jump)
+            × ((op_at whole position).kind ≡ Kind.Nothing))
+  pub floats : (variable : ℕ) → part.is_float variable ≡ true → whole.is_float variable ≡ true
+
+abbrev pub Reading : Type 0
+Reading = Program → Placement → (symbol : ℕ → ℕ) → State → Option Word
+
+abbrev pub the_value : ℕ → Reading
+the_value index program placement _ now = value program placement now index
+
+-- The value, if it is kept as a float or as a word, as said.
+abbrev pub the_value_as : (is_float : Bool) → ℕ → Reading
+the_value_as is_float index program placement _ now =
+    only_if (is_as program placement is_float index) tt >>= λ _. value program placement now index
+
+-- Its `class` doesn't count.
+abbrev pub result_of : Op → Reading
+result_of op program placement symbol now = computed program placement now symbol op
+
+abbrev pub Gives : (old new : Program) (given wanted : Reading) → Type 0
+Gives old new given wanted =
+    (whole : Program) (placement : Placement) (symbol : ℕ → ℕ)
+    → IsShaped whole
+    → Begins new whole
+    → GivesIn whole placement symbol (length old.ops) (length new.ops)
+        (given whole placement symbol) (wanted whole placement symbol)
+
+abbrev pub is_quiet : Op → Bool
+is_quiet op = elim op.kind [ Kind.Constant ↦ true | Kind.Frame ↦ eqb op.x 0 | kind ↦ is_pure kind ]
+
+pub record Extends (old new : Program) : Type 0 where
+  pub more : List Op
+  pub has_more : new.ops ≡ old.ops ++ more
+  pub are_quiet : all is_quiet more ≡ true
+  pub floats : new.is_float ≡ old.is_float
+  pub mentions_less : (object : ℕ) → mentions old object ≡ false → mentions new object ≡ false
+
+pub record Yields (old new : Program) (given wanted : Reading) : Type 0 where
+  pub extends : Extends old new
+  pub gives : Gives old new given wanted
+
+-- An operation that comes next may read it.
+abbrev pub HasValue : Program → (index : ℕ) → Type 0
+HasValue part index =
+    (whole : Program) → IsShaped whole → Begins part whole → IsOperand whole (length part.ops) index

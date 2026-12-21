@@ -1,0 +1,311 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What MIR makes of a place, and of an action.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Lemmas.Running use Goal
+pub from Rattle.x64_refinement.specs.Internal.Place use is_projected, root_ty
+from Rattle.x64_refinement.specs.Internal.Shapes use IsArrayOf
+pub from Rattle.x64_refinement.specs.Internal.Value.Places use IsField, LacksLayout, Locates
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use field_has_layout
+from RattleDenotation.Context use
+    Action, Context, as_pointer, as_usize, concrete, gives, has_type, performs, with_layout
+from RattleDenotation.Denotation use or_fault, run_action
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, offset_by, with_field, with_place
+from RattleDenotation.Intrinsics use as_word, moved_by
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, abort
+from RattleFunction.Operations use IsOverflowing, resumed
+from RattleIntegers.Integer use pos, ◌*ℤ◌
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Place, deref, element_of, field_of, further, type_overflow, unaligned
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, array_of, simd_of, variants_of
+from RattleLanguage.Value use Pointer, Value, ptr, unit
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node
+from RattleTrees.Tree use root, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub overflow_action : Option Action
+overflow_action = performs (abort type_overflow) absurd
+
+-- The pass compiles this place.
+abbrev pub IsCompiled : Place → Type 0
+IsCompiled (deref _ _) = Unit
+IsCompiled (field_of place _ _) = IsCompiled place
+IsCompiled (element_of place _) = IsCompiled place
+IsCompiled (further place _) = IsCompiled place
+IsCompiled (unaligned place) = IsCompiled place
+
+pub by_option : {A Goal : Type 0} (option : Option A)
+    → (option ≡ none → Goal)
+    → ((a : A) → option ≡ some a → Goal)
+    → Goal
+by_option none if_none _ = if_none refl
+by_option (some a) _ if_some = if_some a refl
+
+is_pointer :
+    (value : Value) (pointer : Pointer) → as_pointer value ≡ some pointer → value ≡ ptr pointer
+is_pointer (ptr _) _ same = cc only same
+is_pointer _ _ same = absurd (cc only same)
+
+-- Each of these proves something of an action, by the ways that it can turn out.
+mod _ (P : Option Action → Type 0) (if_fault : P none) where
+  pub bind_cases : {A : Type 0} (option : Option A) (next : A → Option Action)
+      → ((a : A) → option ≡ some a → P (next a))
+      → P (bind option next)
+  bind_cases none _ _ = if_fault
+  bind_cases (some a) _ rest = rest a refl
+
+  pub layout_cases : (context : Context) (ty : Concrete) (next : Layout → Option Action)
+      → (layout_of context.declarations ty ≡ none → P overflow_action)
+      → ((layout : Layout) → layout_of context.declarations ty ≡ some layout → P (next layout))
+      → P (with_layout context ty next)
+  layout_cases context ty next if_none rest =
+      by_option (layout_of context.declarations ty) (λ same. rw same (if_none same))
+        λ layout same. rw same (rest layout same)
+
+  field_cases :
+      (context : Context) (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+      (outer : Pointer × Concrete) (locals : Locals)
+      → (layout_of context.declarations outer.1 ≡ none → P overflow_action)
+      → ((found : Pointer × Concrete)
+          → IsField context locals outer variant index found
+          → P (next found.0 found.1))
+      → P (with_field context locals variant index next outer.0 outer.1)
+  field_cases context variant index next outer locals if_none rest =
+      layout_cases context outer.1 _ if_none λ _ has_layout.
+        bind_cases (shape_of context.declarations outer.1) _ λ shape has_shape.
+          bind_cases (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+            λ field has_field.
+              bind_cases (variants_of context.declarations outer.1) _ λ variants has_variants.
+                bind_cases (bind (get_elem? variants variant) λ types. get_elem? types index) _
+                  λ own has_type.
+                    rest (offset_by outer.0 field.offset, own)
+                      (record {
+                        offset = field.offset;
+                        has_layout = ap is_some has_layout;
+                        is_at = rw has_shape (rw has_field (rw has_variants (rw has_type refl)));
+                        has_pointer = refl;
+                      })
+
+-- A place with projections has a layout.
+pub root_lacks_layout : (context : Context)
+    → context.declarations.target ≡ x86_64
+    → (locals : Locals) (place : Place) (found : Pointer × Concrete)
+    → Locates context locals place found
+    → layout_of context.declarations found.1 ≡ none
+    → LacksLayout context locals (root_ty place)
+root_lacks_layout _ _ _ (deref _ _) found locates has_none = record {
+  own = found.1;
+  is_concrete = locates.1;
+  has_none = has_none;
+}
+root_lacks_layout context is_for_x86 _ (field_of _ variant index) found (outer, _, field) has_none =
+    absurd (
+      cc only (
+        sym (ap is_some has_none)
+        ∙ (field_has_layout context.declarations is_for_x86 outer.1 found.1 variant index
+            field.offset field.has_layout field.is_at).0))
+root_lacks_layout context is_for_x86 _ (element_of _ _) found (outer, index, _, _, _, _, _, field)
+      has_none =
+    absurd (
+      cc only (
+        sym (ap is_some has_none)
+        ∙ (field_has_layout context.declarations is_for_x86 outer.1 found.1 0 index field.offset
+            field.has_layout field.is_at).0))
+root_lacks_layout context _ _ (further _ _) _ (_, _, _, _, _, has_layout, _, same) has_none =
+    absurd (cc only (sym has_none ∙ ap (layout_of context.declarations) same ∙ has_layout))
+root_lacks_layout context is_for_x86 locals (unaligned place) found locates has_none =
+    root_lacks_layout context is_for_x86 locals place found locates has_none
+
+mod _ (P : Option Action → Type 0) (if_fault : P none) (context : Context)
+    (is_for_x86 : context.declarations.target ≡ x86_64) (locals : Locals) where
+  pub place_cases : (place : Place)
+      → IsCompiled place
+      → (next : Pointer → Concrete → Option Action)
+      → (is_projected place ≡ true → LacksLayout context locals (root_ty place) → P overflow_action)
+      → ((found : Pointer × Concrete)
+          → Locates context locals place found
+          → P (next found.0 found.1))
+      → P (with_place context locals place next)
+  place_cases (deref source ty) _ next _ rest =
+      bind_cases P if_fault (bind (Expressions.read context locals source) as_pointer) _
+        λ pointer has_pointer. bind_cases P if_fault (concrete context ty) _ λ own has_type.
+          let (value, has_value, converts) =
+            bind_found (Expressions.read context locals source) as_pointer has_pointer in
+          rest (pointer, own) (has_value ∙ ap some (is_pointer value pointer converts), has_type)
+  place_cases (field_of place variant index) is_compiled next if_none rest =
+      place_cases place is_compiled _ (λ _. if_none refl)
+        λ outer locates.
+          field_cases P if_fault context variant index next outer locals
+            (λ has_none.
+              if_none refl
+                (root_lacks_layout context is_for_x86 locals place outer locates has_none))
+            λ found field. rest found (outer, locates, field)
+  place_cases (element_of place source) is_compiled next if_none rest =
+      bind_cases P if_fault (bind (Expressions.read context locals source) (as_usize context)) _
+        λ index has_index.
+          place_cases place is_compiled _ (λ _. if_none refl)
+            λ outer. by_type index has_index outer.0 outer.1
+    where
+      in_array : (index : ℕ)
+          → bind (Expressions.read context locals source) (as_usize context) ≡ some index
+          → (outer : Pointer × Concrete) (element : Concrete) (count : ℕ)
+          → IsArrayOf outer.1 element count
+          → Locates context locals place outer
+          → P (with_field context locals 0 index next outer.0 outer.1)
+      in_array index has_index outer element count is_array locates =
+          field_cases P if_fault context 0 index next outer locals
+            (λ has_none.
+              if_none refl
+                (root_lacks_layout context is_for_x86 locals place outer locates has_none))
+            λ found field.
+              rest found (outer, index, element, count, locates, has_index, is_array, field)
+
+      by_type : (index : ℕ)
+          → bind (Expressions.read context locals source) (as_usize context) ≡ some index
+          → (pointer : Pointer) (ty : Concrete) → Locates context locals place (pointer, ty)
+          → P (elim ty [
+            | array_of element count ↦
+                with_field context locals 0 index next pointer (array_of element count)
+            | simd_of lane count ↦
+                with_field context locals 0 index next pointer (simd_of lane count)
+            | _ ↦ none
+          ])
+      by_type index has_index pointer (array_of element count) =
+          in_array index has_index (pointer, array_of element count) element count (inl refl)
+      by_type index has_index pointer (simd_of lane count) =
+          in_array index has_index (pointer, simd_of lane count) lane count (inr refl)
+      by_type _ _ _ _ = λ _. if_fault
+  place_cases (further place source) is_compiled next if_none rest =
+      bind_cases P if_fault (bind (Expressions.read context locals source) (as_word context)) _
+        λ count has_count.
+          place_cases place is_compiled _ (λ _. if_none refl)
+            λ outer locates.
+              layout_cases P if_fault context outer.1 _
+                (λ has_none.
+                  if_none refl
+                    (root_lacks_layout context is_for_x86 locals place outer locates has_none))
+                λ layout has_layout.
+                  rest (moved_by context outer.0 (count *ℤ pos layout.size), outer.1)
+                    (outer, count, layout, locates, has_count, has_layout, refl, refl)
+  place_cases (unaligned place) is_compiled next if_none rest =
+      place_cases place is_compiled next if_none rest
+
+pub with_layout-found :
+    (context : Context) (ty : Concrete) (layout : Layout) (next : Layout → Option Action)
+    → layout_of context.declarations ty ≡ some layout
+    → with_layout context ty next ≡ next layout
+with_layout-found _ _ _ _ has_layout = rw has_layout refl
+
+mod _ (context : Context) (locals : Locals) where
+  with_field-found :
+      (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+      (outer found : Pointer × Concrete)
+      → IsField context locals outer variant index found
+      → with_field context locals variant index next outer.0 outer.1 ≡ next found.0 found.1
+  with_field-found variant index next outer found it =
+      let (shape, has_shape, after_shape) =
+        bind_found (shape_of context.declarations outer.1) _ it.is_at in
+      let (field, has_field, after_field) =
+        bind_found (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+          after_shape in
+      let (variants, has_variants, after_variants) =
+        bind_found (variants_of context.declarations outer.1) _ after_field in
+      let (own, has_type, same) =
+        bind_found (bind (get_elem? variants variant) λ types. get_elem? types index) _
+          after_variants in
+      by_option (layout_of context.declarations outer.1)
+        (λ has_none. absurd (cc only (sym (ap is_some has_none) ∙ it.has_layout)))
+        λ _ has_layout.
+          let is_found : (field.offset, own) ≡ (it.offset, found.1) = cc only same in
+          rw has_layout (
+            rw has_shape (
+              rw has_field (
+                rw has_variants (
+                  rw has_type (
+                    ap (λ (pair : ℕ × Concrete). next (offset_by outer.0 pair.0) pair.1) is_found
+                    ∙ ap (λ pointer. next pointer found.1) (sym it.has_pointer))))))
+
+  pub with_place-found :
+      (place : Place) (next : Pointer → Concrete → Option Action) (found : Pointer × Concrete)
+      → Locates context locals place found
+      → with_place context locals place next ≡ next found.0 found.1
+  with_place-found (deref _ _) _ _ (has_pointer, has_type) = rw has_pointer (rw has_type refl)
+  with_place-found (field_of place variant index) next found (outer, locates, field) =
+      with_place-found place _ outer locates ∙ with_field-found variant index next outer found field
+  with_place-found (element_of place _) next found
+        (outer, index, _, _, locates, has_index, is_array, field) =
+      let is_found = with_field-found 0 index next outer found field in
+      rw has_index (
+        with_place-found place _ outer locates ∙ (elim is_array [
+          | inl same ↦ rw same (rw same at is_found)
+          | inr same ↦ rw same (rw same at is_found)
+        ]))
+  with_place-found (further place _) next found
+        (outer, count, layout, locates, has_count, has_layout, has_pointer, has_type) =
+      let moves : Pointer → Concrete → Layout → Option Action =
+        λ pointer ty it. next (moved_by context pointer (count *ℤ pos it.size)) ty in
+      let is_found : next found.0 found.1 ≡ moves outer.0 outer.1 layout =
+        λ i. next (has_pointer i) (has_type i) in
+      rw has_count (
+        with_place-found place (λ pointer ty. with_layout context ty (moves pointer ty)) outer
+          locates
+        ∙ with_layout-found context outer.1 layout (moves outer.0 outer.1) has_layout
+        ∙ sym is_found)
+  with_place-found (unaligned place) next found locates = with_place-found place next found locates
+
+  abbrev pub IsLocated : Place → Type 0
+  IsLocated place =
+      (found : Pointer × Concrete) × (layout : Layout) × Locates context locals place found
+      × (layout_of context.declarations found.1 ≡ some layout)
+
+  pub is_located :
+      context.declarations.target ≡ x86_64
+      → (place : Place) → IsCompiled place
+      → IsLocated place ⊎ ¬ IsLocated place
+  is_located is_for_x86 place is_compiled =
+      let Outcome : Option Action → Type 0 = λ action. IsLocated place ⊎ ¬ (action ≡ gives unit) in
+      let if_fault : Outcome none = inr λ same. cc only same in
+      let overflows : Outcome overflow_action = inr λ same. cc only same in
+      let probe : Pointer → Concrete → Option Action =
+        λ _ ty. with_layout context ty λ _. gives unit in
+      elim (place_cases Outcome if_fault context is_for_x86 locals place is_compiled probe
+        (λ _ _. overflows)
+        λ found locates.
+          layout_cases Outcome if_fault context found.1 _ (λ _. overflows)
+            λ layout has_layout. inl (found, layout, locates, has_layout)) [
+              | inl located ↦ inl located
+              | inr differs ↦ inr λ (found, layout, locates, has_layout). differs (
+                  with_place-found place probe found locates
+                  ∙ with_layout-found context found.1 layout _ has_layout)
+            ]
+
+-- ## Actions in a tree
+
+pub gives-bind :
+    (value : Value) (next : Value → Computation) → (run_action (gives value) >>= next) ≡ next value
+gives-bind value next = pure-bind value next
+
+pub root-performs :
+    (o : Builtin) (result : BuiltinAnswer o → Option Value) (next : Value → Computation)
+    → root (run_action (performs o result) >>= next)
+      ≡ op (inl o) λ answer. or_fault (result answer) >>= next
+root-performs o result next = ap root (node-bind _ next) ∙ root-node _
+
+pub overflow_aborts : (next : Value → Computation) (callers : List Caller)
+    → IsOverflowing (resumed (run_action overflow_action >>= next) callers)
+overflow_aborts next callers =
+    subst⁻¹ (λ n. IsOverflowing (at_node n callers))
+      (root-performs (abort type_overflow) absurd next) tt

@@ -1,0 +1,118 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program's MIR. Its `x as u8` is the cast that has to fit, and not the saturating one.
+
+from Prim.Native.Nat use ℕ
+from RattleIeee.Float use binary64
+from RattleLanguage.Syntax use
+    Body, Function, Local, Statement, Ty, TypeDefinition, arm, binary, bit_and, bit_cast, call,
+    choose_bits, constant, construct, copy, div, extract, function, lt, mul, ne, otherwise, return,
+    rounding_cast, shr, skip, sqrt, strict, sub, switch, truncating_cast, u32, u64, u8, unary,
+    variant_of, ◌⨾◌
+from RattleLanguageTests.Layouts use enum
+from RattleMachineTests.Build use fn, ◌≔◌
+from std.Bool use Bool, cond
+from std.List use [], ◌∷◌
+
+abbrev pub f64 : Ty
+f64 = Ty.float binary64
+
+abbrev pub maybe_nan : Ty
+maybe_nan = Ty.maybe_nan binary64
+
+abbrev pub option : TypeDefinition
+option = enum [ [], [ f64 ] ]
+
+abbrev pub bits_of_2 : ℕ
+bits_of_2 = 0x4000000000000000
+
+abbrev pub bits_of_4 : ℕ
+bits_of_4 = 0x4010000000000000
+
+mod _ (ty : Ty) (a b c x y : Local) where
+  --     x = b * b - 4.0 * a * c
+  abbrev pub discriminant_in : Body → Body
+  discriminant_in rest =
+      x ≔ binary (mul strict) ty (copy b) (copy b)
+      ⨾ y ≔ binary (mul strict) ty (constant ty bits_of_4) (copy a)
+      ⨾ y ≔ binary (mul strict) ty (copy y) (copy c)
+      ⨾ x ≔ binary (sub strict) ty (copy x) (copy y)
+      ⨾ rest
+
+  --     x = (x.sqrt() - b) / (2.0 * a)
+  abbrev pub root_in : Body → Body
+  root_in rest =
+      x ≔ unary (sqrt strict) ty (copy x)
+      ⨾ x ≔ binary (sub strict) ty (copy x) (copy b)
+      ⨾ y ≔ binary (mul strict) ty (constant ty bits_of_2) (copy a)
+      ⨾ x ≔ binary (div strict) ty (copy x) (copy y)
+      ⨾ rest
+
+-- The broken twin takes the square root whatever the discriminant's sign is.
+abbrev pub root : (tests_sign : Bool) → Function
+root tests_sign =
+    fn [ f64, f64, f64 ] (Ty.named 0) [ f64, f64, Ty.bool, Ty.named 0 ]
+      λ a b c x y is_negative result. discriminant_in f64 a b c x y (
+        is_negative ≔ binary lt f64 (copy x) (constant f64 0)
+        ⨾ Statement.cond (copy is_negative)
+            (cond tests_sign (result ≔ construct (Ty.named 0) 0 [] ⨾ return (copy result) ⨾ skip)
+              skip)
+            skip
+        ⨾ root_in f64 a b c x y
+            (result ≔ construct (Ty.named 0) 1 [ copy x ] ⨾ return (copy result) ⨾ skip))
+
+abbrev pub root_or_nan : Function
+root_or_nan =
+    fn [ f64, f64, f64 ] maybe_nan [ maybe_nan, maybe_nan, maybe_nan, maybe_nan, maybe_nan ]
+      λ plain_a plain_b plain_c a b c x y.
+        a ≔ rounding_cast strict f64 maybe_nan (copy plain_a)
+        ⨾ b ≔ rounding_cast strict f64 maybe_nan (copy plain_b)
+        ⨾ c ≔ rounding_cast strict f64 maybe_nan (copy plain_c)
+        ⨾ discriminant_in maybe_nan a b c x y (root_in maybe_nan a b c x y (return (copy x) ⨾ skip))
+
+-- The broken twin's mask keeps the sign too.
+--
+--     fn exponent(value: MaybeNan<f64>) -> u64 { (value.to_bits() >> 52) & 2047 }
+abbrev pub exponent : (mask : ℕ) → Function
+exponent mask = fn [ maybe_nan ] (Ty.int u64) [ f64, Ty.int u64 ] λ value chosen bits.
+    chosen ≔ choose_bits binary64 (copy value)
+    ⨾ bits ≔ bit_cast f64 (Ty.int u64) (copy chosen)
+    ⨾ bits ≔ binary (shr strict) (Ty.int u64) (copy bits) (constant (Ty.int u32) 52)
+    ⨾ bits ≔ binary bit_and (Ty.int u64) (copy bits) (constant (Ty.int u64) mask)
+    ⨾ return (copy bits)
+    ⨾ skip
+
+abbrev pub bits_of_1 : ℕ
+bits_of_1 = 0x3ff0000000000000
+
+abbrev pub bits_of_minus_5 : ℕ
+bits_of_minus_5 = 0xc014000000000000
+
+abbrev pub bits_of_6 : ℕ
+bits_of_6 = 0x4018000000000000
+
+--     fn main() -> u8 {
+--         if exponent(root_or_nan(1.0, 0.0, 1.0)) != 2047 { return 0; }
+--         match root(1.0, b, 6.0) { Some(x) => x as u8, None => 0 }
+--     }
+abbrev pub main : (mask bits_of_b : ℕ) → Function
+main mask b =
+    fn [] (Ty.int u8) [ maybe_nan, Ty.int u64, Ty.bool, Ty.named 0, Ty.int u32, f64, Ty.int u8 ]
+      λ no_root bits differs found variant x status.
+        let one = constant f64 bits_of_1 in
+        let give_up = return (constant (Ty.int u8) 0) ⨾ skip in
+        call no_root (function 2 []) [ one, constant f64 0, one ]
+        ⨾ call bits (function 3 []) [ copy no_root ]
+        ⨾ differs ≔ binary ne (Ty.int u64) (copy bits) (constant (Ty.int u64) mask)
+        ⨾ Statement.cond (copy differs) give_up skip
+        ⨾ call found (function 1 []) [ one, constant f64 b, constant f64 bits_of_6 ]
+        ⨾ variant ≔ variant_of (copy found)
+        ⨾ switch (copy variant) (
+            arm [ 1 ]
+              (x ≔ extract (copy found) 1 0
+                ⨾ status ≔ truncating_cast f64 (Ty.int u8) (copy x)
+                ⨾ return (copy status)
+                ⨾ skip)
+              (otherwise give_up))
+        ⨾ skip

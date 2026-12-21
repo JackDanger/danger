@@ -1,0 +1,439 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Integer rows on lanes: arithmetic, comparisons, shifts, packs and changes of width.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Vreg, Width
+from Rattle.x64.specs.Bitwise use capped, shift_val
+from Rattle.x64.specs.Exec use Src, longer, meaning
+from Rattle.x64.specs.Instr use
+    binary, doubled, fourfold, shift_all as x64-specs-Instr-shift_all, shift_lanes, sign, widen
+from Rattle.x64.specs.Operand use
+    Form, at128, at256, byte, encoding, lanes, packed, shifted, sw, sz, unary, vreg
+from Rattle.x64.specs.Packed use
+    binary_fn, lane_shift, lane_val, on128, pack_fn, packed_val, shift_by, test_fn, unary_fn,
+    unpack_fn, whole_val
+from Rattle.x64.specs.State use isa
+use Rattle.x64.specs.Syntax as S
+from Rattle.x64.types use
+    Coding, Op-Type as Op, ShiftOp, Xm, vector-LaneOp as LaneOp, vector-Long as Long,
+    vector-PackedOp as PackedOp, vector-Whole as Whole
+from Rattle.x64_performs.specs.Lemmas.Vectors.Forms use
+    RealAt, Row, Tied, WholeAt, at_128, at_256, enc, fits, len, one_at, packed_ops, reads,
+    shifted_unary, source, takes, tv, two_at, unary_ops, view
+from Rattle.x64_performs.specs.Lemmas.Vectors.LaneValues use
+    extended_is, grown_is, same_blocks, same_ones, same_pairs, same_shift_by, shift_all, shift_each
+from Rattle.x64_theory.specs.Lemmas.Packed use shift_by_val
+from RattleLemmas.Instructions use move, vec
+from RattleLemmas.Lanes use map_lanes
+from RattleLemmas.Widths use bits, w128, w16, w32, w64, w8
+from RattleLemmas.Words use twice
+from RattleX86Arithmetic.Blocks use IsBlockwise, blockwise, blockwise as over
+from RattleX86Arithmetic.Proofs.Lanes use map_lanes-eq-lanewise
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure
+from RattleX86Instructions.Proofs.Vectors.Operations use
+    PerformsVector-widen, PerformsVector-widen_right, PerformsVector_binary,
+    PerformsVector_binary as row_two, PerformsVector_of_eq, PerformsVector_of_right,
+    PerformsVector_unary
+from RattleX86Instructions.Proofs.Vectors.Shapes use max_bits_at_least
+from RattleX86Instructions.Vectors use
+    IsPartialSource, IsVectorSource, PerformsVector, unmasked_operands, vector_destination,
+    widen_lanes
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from X86.Arith.Lanes use mapLanes
+use X86.Arith.Packed
+from X86.Arith.Packed use PackedUnaryOp-apply, shiftLanes
+from X86.Arith.Scalar use PlainShift-op, ShiftOp-apply
+from X86.Arith.Shuffle use packBlock, unpackBlock
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Size as Z
+from X86.Init use id
+use X86.Insn.Instr
+use X86.Insn.Simd.MmxMove
+from X86.Insn.Simd.MmxOperand use OrMmx-run
+use X86.Insn.Simd.SimdCompare
+from X86.Insn.Simd.SimdCompare use compareLanes
+use X86.Insn.Simd.SimdInt
+from X86.Insn.Simd.SimdInt use Shape-mem128, Shifted-source
+use X86.Insn.Simd.SimdMove
+use X86.Insn.Simd.SimdShuffle
+from X86.Insn.Simd.VecOperand use Operands-run, Shape-noFaultSuppression, VecFn
+from X86.Sem.Sem use Sem, pure as x86-specs-Sem-Sem-pure
+from X86.Syntax.LaneSize use
+    PackSize-narrow, PackSize-wide, Widths-narrow, Widths-narrowBits, Widths-wide
+use X86.Syntax.Operand as O
+from X86.Syntax.Operand use Encoding, Length
+from X86.Syntax.VecShape use
+    Length-bits, Operands, Packed-operands, Shape, Shape-whole, Unary-operands, VecMem-source
+from std.Bool use Bool
+from std.Logic use ◌≢◌
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+runs : Unit {0}
+unfolding Instr.exec SimdInt.run SimdShuffle.run SimdCompare.run SimdMove.run MmxMove.run
+    compareLanes OrMmx-run Shape-noFaultSuppression Shape-mem128 shiftLanes PlainShift-op
+    Shifted-source
+runs = tt
+
+widths : Unit {0}
+unfolding Widths-narrow Widths-wide Widths-narrowBits
+widths = tt
+
+pub record Real (f : Form) (d x : Vreg) (p : Xm) : Type 0 where
+  pub dst : d.n < 16
+  pub first : x.n < 16
+  pub src : RealAt (enc f) p
+  pub tied : Tied (enc f) d x
+
+abbrev Two : Form → (ℕ → ℕ → ℕ) → Vreg → Vreg → Xm → Sem Unit → Type 1
+Two f g d x p = PerformsVector view (enc f) (two_at (len f) (over (len f) g) d x p)
+
+at_width : (F : ℕ → VecFn)
+    → ((s : Z.Size) → IsBlockwise (F (Z.bits s)) (on128 (F (Z.bits s))))
+    → (w : Width) → IsBlockwise (F (Z.bits (sz w))) (on128 (F (bits (width w))))
+at_width F h Width.W8 = h Z.b8
+at_width F h w = h (sz w)
+
+over_right :
+    (l : Length) (k : ℕ → ℕ) (a u b : ℕ) → over l (λ _ y. k y) a b ≡ over l (λ _ y. k y) u b
+over_right Length.v128 k a u b = refl
+over_right l k a u b =
+    sym (map_lanes-eq-lanewise (Length-bits l / 8) w128 k a b)
+    ∙ map_lanes-eq-lanewise (Length-bits l / 8) w128 k u b
+
+mod _ {f : Form} {d x : Vreg} {p : Xm} (h : Real f d x p) where
+  by_ops : (s s' : Z.Size) (src : Shape → Shape) (F : VecFn) (g : ℕ → ℕ → ℕ) (v : Operands)
+      → v ≡ unmasked_operands (enc f) (len f) s (vreg d) (vreg x) (lanes p)
+      → src (Shape-whole (enc f) (len f) s) ≡ Shape-whole (enc f) (len f) s'
+      → IsBlockwise F g
+      → Two f g d x p (Operands-run v src F)
+  by_ops s s' src F g v e z k =
+      PerformsVector_of_eq (ap (λ (u : Operands). Operands-run u src F) e) (
+        PerformsVector_binary (enc f) (len f) s src F s' z (fits f) (takes (len f) d h.dst)
+          (source (enc f) (len f) p h.src) (blockwise (len f) g) (reads (len f) x h.first)
+          (k (len f)))
+
+  binary_at : (o : S.PackedOp) (s : Z.Size) (g : ℕ → ℕ → ℕ)
+      → IsBlockwise (binary_fn o (Z.bits s)) g
+      → Two f g d x p (Instr.exec (binary o s f d x p))
+  unfolding runs
+  binary_at o s g = by_ops s s id (binary_fn o (Z.bits s)) g _ (packed_ops id s f d x p h.tied) refl
+
+  fixed : (o : S.PackedOp) (s : Z.Size)
+      → Two f (on128 (binary_fn o (Z.bits s))) d x p (Instr.exec (binary o s f d x p))
+  fixed o s = binary_at o s (on128 (binary_fn o (Z.bits s))) (same_pairs s _)
+
+  sized : (o : S.PackedOp) (w : Width)
+      → Two f (on128 (binary_fn o (bits (width w)))) d x p (Instr.exec (binary o (sz w) f d x p))
+  sized o w =
+      binary_at o (sz w) (on128 (binary_fn o (bits (width w))))
+        (at_width (binary_fn o) (λ s. same_pairs s _) w)
+
+  unary_at : (o : S.PackedUnaryOp) (w : Width)
+      → Two f
+          (on128 (unary_fn o (bits (width w))))
+          d x p
+          (Instr.exec (S.simdInt (S.unary o (sz w) (O.vec (unary f d p)))))
+  unfolding runs
+  unary_at o w =
+      let F = unary_fn o (Z.bits (sz w)) in
+      PerformsVector_of_eq (ap (λ (u : Operands). Operands-run u id F) (unary_ops id (sz w) f d p))
+        (PerformsVector_of_right (enc f) (len f) (sz w) id F (sz w) refl (fits f)
+          (takes (len f) d h.dst) (source (enc f) (len f) p h.src) _ (vreg d)
+          (over (len f) (on128 (unary_fn o (bits (width w)))))
+          λ a old u y.
+            at_width (unary_fn o) (λ s. same_ones s _) w (len f) old u y
+            ∙ over_right (len f) (on128 (unary_fn o (bits (width w))) 0) (toNat u) a (toNat y))
+
+  test_at : (t : S.IntPredicate) (w : Width)
+      → Two f
+          (on128 (test_fn t (bits (width w))))
+          d x p
+          (Operands-run (Packed-operands id (sz w) (packed f d x p)) id (test_fn t (Z.bits (sz w))))
+  test_at t w =
+      by_ops (sz w) (sz w) id (test_fn t (Z.bits (sz w))) (on128 (test_fn t (bits (width w)))) _
+        (packed_ops id (sz w) f d x p h.tied) refl (at_width (test_fn t) (λ s. same_pairs s _) w)
+
+  unpack_at : (a : O.Half) (w : Width)
+      → Two f (on128 (unpack_fn a (bits (width w)))) d x p (
+          Operands-run
+            (Packed-operands id (sz w) (packed f d x p))
+            Shape-noFaultSuppression
+            (unpack_fn a (Z.bits (sz w))))
+  unfolding Shape-noFaultSuppression
+  unpack_at a w =
+      by_ops (sz w) (sz w) Shape-noFaultSuppression (unpack_fn a (Z.bits (sz w)))
+        (on128 (unpack_fn a (bits (width w)))) _ (packed_ops id (sz w) f d x p h.tied) refl
+        (at_width (unpack_fn a) (λ s. same_blocks λ n. unpackBlock a (Z.bits s)) w)
+
+  pack_at : (g : S.Sign) (z : S.PackSize)
+      → Two f
+          (on128 (pack_fn g z))
+          d x p
+          (Instr.exec (S.simdShuffle (S.pack g z (O.vec (packed f d x p)))))
+  unfolding runs
+  pack_at g z =
+      by_ops (PackSize-narrow z) (PackSize-wide z) _ (pack_fn g z) (on128 (pack_fn g z)) _
+        (packed_ops id (PackSize-narrow z) f d x p h.tied) refl (same_blocks λ n. packBlock g z)
+
+  pub shift_by_at : (o : ShiftOp) (w : Width) → WholeAt f (Whole.ShiftBy o w) d x p
+  shift_by_at o Width.W8 =
+      binary_at _ Z.b8 (whole_val (Whole.ShiftBy o Width.W8)) (same_shift_by o Z.b8)
+  shift_by_at o w = binary_at _ (sz w) (whole_val (Whole.ShiftBy o w)) (same_shift_by o (sz w))
+
+equal_at : (w : Width) (f : Form) (d x : Vreg) (p : Xm)
+    → Real f d x p
+    → WholeAt f (Whole.Lanes LaneOp.Eq w) d x p
+unfolding runs lane_val Packed-operands
+equal_at w Form.legacy d x p h = test_at h S.equal w
+equal_at w f d x p h = test_at h S.equal w
+
+greater_at : (w : Width) (f : Form) (d x : Vreg) (p : Xm)
+    → Real f d x p
+    → WholeAt f (Whole.Lanes LaneOp.Gt w) d x p
+unfolding runs lane_val Packed-operands
+greater_at w Form.legacy d x p h = test_at h S.greater w
+greater_at w f d x p h = test_at h S.greater w
+
+low_at : (w : Width) (f : Form) (d x : Vreg) (p : Xm)
+    → Real f d x p
+    → WholeAt f (Whole.Lanes LaneOp.UnpackLow w) d x p
+unfolding runs lane_val
+low_at w Form.legacy d x (Xm.Mem a) h = absurd (h.src.1 refl)
+low_at Width.W8 f d x p h = unpack_at h O.low Width.W8
+low_at w f d x p h = unpack_at h O.low w
+
+pub lanes_at : (o : LaneOp) (w : Width) (f : Form) (d x : Vreg) (p : Xm)
+    → Real f d x p
+    → o ≢ LaneOp.Extend
+    → WholeAt f (Whole.Lanes o w) d x p
+unfolding lane_val Instr.exec SimdShuffle.run OrMmx-run
+lanes_at LaneOp.Eq w f d x p h n = equal_at w f d x p h
+lanes_at LaneOp.Gt w f d x p h n = greater_at w f d x p h
+lanes_at LaneOp.Extend w f d x p h n = absurd (n refl)
+lanes_at LaneOp.UnpackLow w f d x p h n = low_at w f d x p h
+lanes_at LaneOp.UnpackHigh Width.W8 f d x p h n = unpack_at h O.high Width.W8
+lanes_at LaneOp.UnpackHigh w f d x p h n = unpack_at h O.high w
+lanes_at LaneOp.Magnitude w f d x p h n = unary_at h S.pabs w
+lanes_at o w f d x p h n = sized h _ w
+
+abbrev pub Mine : PackedOp → Type 0
+Mine PackedOp.Pshufb = ⊥
+Mine PackedOp.Pmaddwd = ⊥
+Mine PackedOp.Pmaddubsw = ⊥
+Mine PackedOp.Psadbw = ⊥
+Mine PackedOp.Cvtdq2ps = ⊥
+Mine PackedOp.Cvttps2dq = ⊥
+Mine PackedOp.Cvtps2pd = ⊥
+Mine PackedOp.Cvtpd2ps = ⊥
+Mine PackedOp.Cvtdq2pd = ⊥
+Mine PackedOp.Cvttpd2dq = ⊥
+Mine _ = Unit {0}
+
+pub packed_at : (o : PackedOp) (f : Form) (d x : Vreg) (p : Xm)
+    → Real f d x p
+    → Mine o
+    → WholeAt f (Whole.Packed o) d x p
+unfolding packed_val runs Packed.LogicOp-packedOp
+packed_at PackedOp.Andps f d x p h n = fixed h S.pand Z.b32
+packed_at PackedOp.Andnps f d x p h n = fixed h S.pandn Z.b32
+packed_at PackedOp.Orps f d x p h n = fixed h S.por Z.b32
+packed_at PackedOp.Xorps f d x p h n = fixed h S.pxor Z.b32
+packed_at PackedOp.Pmulhuw f d x p h n = fixed h (S.pmulh S.unsigned) Z.b16
+packed_at PackedOp.Pmulhw f d x p h n = fixed h (S.pmulh S.signed) Z.b16
+packed_at PackedOp.Pmuludq f d x p h n = fixed h (S.pmuldq S.unsigned) Z.b64
+packed_at PackedOp.Pmuldq f d x p h n = fixed h (S.pmuldq S.signed) Z.b64
+packed_at PackedOp.Packsswb f d x p h n = pack_at h S.signed S.wb
+packed_at PackedOp.Packssdw f d x p h n = pack_at h S.signed S.dw
+packed_at PackedOp.Packuswb f d x p h n = pack_at h S.unsigned S.wb
+packed_at PackedOp.Packusdw f d x p h n = pack_at h S.unsigned S.dw
+packed_at o f d x p h n = absurd n
+
+-- ---- shifts of every lane by one count
+
+counted : (o : ShiftOp) (a : S.PlainShift)
+    → PlainShift-op a ≡ lane_shift o
+    → (w : Width) → w ≢ Width.W8
+    → (u y : Bits 128)
+    → toNat (shiftLanes a (Z.Size16Up-size (sw w)) u y)
+      ≡ whole_val (Whole.ShiftAll o w) (toNat u) (toNat y)
+unfolding shiftLanes
+counted o a e Width.W8 n u y = absurd (n refl)
+counted o a e w n u y = rw e (shift_all o (sz w) u y)
+
+all_at : (o : ShiftOp) (a : S.PlainShift)
+    → PlainShift-op a ≡ lane_shift o
+    → (w : Width) → w ≢ Width.W8
+    → (k : Coding) (d x : Vreg) (p : Xm) → Real (at128 k) d x p
+    → Two
+        (at128 k)
+        (whole_val (Whole.ShiftAll o w))
+        d x p
+        (Instr.exec (x64-specs-Instr-shift_all a w (at128 k) d x p))
+unfolding Instr.exec SimdInt.run OrMmx-run Shape-mem128 Shape-noFaultSuppression
+all_at o a e w n Coding.Plain d x (Xm.Mem m) h = absurd (h.src.1 refl)
+all_at o a e w n k d x p h =
+    let s = Z.Size16Up-size (sw w) in
+    let F : VecFn = λ _ _. shiftLanes a s in
+    PerformsVector_of_eq
+      (ap (λ (u : Operands). Operands-run u Shape-mem128 F)
+        (packed_ops VecMem-source s (at128 k) d x p h.tied))
+      (row_two (encoding k) Length.v128 s Shape-mem128 F s refl (fits (at128 k))
+        (takes Length.v128 d h.dst) (source (encoding k) Length.v128 p h.src)
+        (whole_val (Whole.ShiftAll o w)) (reads Length.v128 x h.first) λ _. counted o a e w n)
+
+pub shift_all_at : (o : ShiftOp) (w : Width) (k : Coding) (d x : Vreg) (p : Xm)
+    → Real (at128 k) d x p
+    → o ≢ ShiftOp.Rol
+    → w ≢ Width.W8
+    → WholeAt (at128 k) (Whole.ShiftAll o w) d x p
+unfolding PlainShift-op
+shift_all_at ShiftOp.Rol w k d x p h r n = absurd (r refl)
+shift_all_at ShiftOp.Shl w k d x p h r n = all_at ShiftOp.Shl S.shl refl w n k d x p h
+shift_all_at ShiftOp.Shr w k d x p h r n = all_at ShiftOp.Shr S.shr refl w n k d x p h
+shift_all_at ShiftOp.Sar w k d x p h r n = all_at ShiftOp.Sar S.sar refl w n k d x p h
+
+pub record Count (o : ShiftOp) (w : Width) (n : ℕ) : Type 0 where
+  pub wide : w ≢ Width.W8
+  pub short : n < 256
+  pub straight : o ≢ ShiftOp.Rol
+
+uncapped : (o : ShiftOp) (w : Width) (n : ℕ) → Count o w n → toNat (byte n) ≡ capped o (width w) n
+uncapped ShiftOp.Rol w n c = absurd (c.straight refl)
+uncapped o w n c = toNat-ofNat_of_lt 8 n c.short
+
+by_byte : (l : Length) (o : ShiftOp) (w : Width) (n : ℕ)
+    → Count o w n
+    → (y : Bits (Length-bits l))
+    → toNat (
+        mapLanes
+          (Z.bits (Z.Size16Up-size (sw w)))
+          (λ a. ShiftOp-apply a (toNat (byte n)) (lane_shift o))
+          y)
+      ≡ map_lanes (Length-bits l / 8) (width w) (λ a. shift_val o (width w) a n) (toNat y)
+by_byte l o Width.W8 n c y = absurd (c.wide refl)
+by_byte l o w n c y =
+    shift_each l o (sz w) (toNat (byte n)) y
+    ∙ ap (λ (g : ℕ → ℕ). map_lanes (Length-bits l / 8) (width w) g (toNat y))
+        (fun_ext λ a. ap (shift_by o (width w) a) (uncapped o w n c) ∙ shift_by_val o (width w) a n)
+
+abbrev Shifts : ShiftOp → Width → Vreg → Vreg → ℕ → Sem Unit → Encoding → Length → Type 1
+Shifts o w d x n t e l =
+    PerformsVector view e
+      (one_at l (map_lanes (Length-bits l / 8) (width w) λ a. shift_val o (width w) a n) d x) t
+
+plain_source : (f : Form) (d x : Vreg) (s : Z.Size16Up)
+    → Shifted-source (shifted f d x) s ≡ x86-specs-Sem-Sem-pure id
+unfolding Shifted-source
+plain_source Form.legacy d x s = refl
+plain_source f d x s = refl
+
+shift_at : (o : ShiftOp) (w : Width) (f : Form) (d x : Vreg) (n : ℕ)
+    → Real f d x (Xm.Xmm x)
+    → Count o w n
+    → Shifts o w d x n (Instr.exec (shift_lanes o w f d x n)) (enc f) (len f)
+unfolding Instr.exec SimdInt.run OrMmx-run
+shift_at o w f d x n h c =
+    let s = Z.Size16Up-size (sw w) in
+    let F : VecFn =
+      λ _ _ _. mapLanes (Z.bits s) λ a. ShiftOp-apply a (toNat (byte n)) (lane_shift o) in
+    let row =
+      PerformsVector_unary {view = view} (enc f) (len f) s id F s refl (fits f)
+        (takes (len f) d h.dst) (IsVectorSource.reg (reads (len f) x h.first)) (vreg d)
+        (map_lanes (Length-bits (len f) / 8) (width w) λ a. shift_val o (width w) a n)
+        λ _ _. by_byte (len f) o w n c in
+    rw (plain_source f d x (sw w), shifted_unary f d x h.tied, unary_ops id s f d (Xm.Xmm x))
+      (record {
+        out = λ E on a pc r m b i fr z. Wp-bind (Wp-pure _ (row.out E on a pc r m b i fr z));
+      })
+
+mod _ (k : Coding) (o : ShiftOp) (w : Width) (d x : Vreg) (n : ℕ) (c : Count o w n) where
+  pub shift_128 : Real (at128 k) d x (Xm.Xmm x) → Row k (Op.ShiftLanes o w d x n)
+  unfolding meaning
+  shift_128 h = at_128 (Shifts o w d x n _) k (shift_at o w (at128 k) d x n h c)
+
+  pub shift_256 :
+      k ≢ Coding.Plain → Real at256 d x (Xm.Xmm x) → Row k (Op.Long (Long.Shift o w d x n))
+  unfolding meaning longer
+  shift_256 e h = at_256 (Shifts o w d x n _) k e (shift_at o w at256 d x n h c)
+
+-- ---- changes of width
+
+extend_with : (w : Width) (e : Encoding) (v : O.Unary O.VecMem) (d x y : Vreg)
+    → d.n < 16
+    → y.n < 16
+    → w ≢ Width.W64
+    → ((s : Z.Size)
+        → Unary-operands VecMem-source s v
+          ≡ unmasked_operands e Length.v128 s (vreg d) (vreg d) (lanes (Xm.Xmm y)))
+    → PerformsVector view e
+        (two_at Length.v128 (lane_val LaneOp.Extend (width w)) d x (Xm.Xmm y))
+        (Instr.exec (S.simdMove (S.widen S.signed (doubled w) v)))
+unfolding Instr.exec lane_val widths
+extend_with Width.W64 e v d x y a b n is = absurd (n refl)
+extend_with w e v d x y a b n is =
+    PerformsVector-widen_right e Length.v128 S.signed (doubled w) v is (max_bits_at_least e)
+      (takes Length.v128 d a) (IsPartialSource.part (tv y b) omega) (vec x.n)
+      (lane_val LaneOp.Extend (width w))
+      λ _ z u q. ap toNat (extended_is (bits (width w)) (bits (twice (width w))) z omega u q)
+
+pub extend_128 : (k : Coding) (w : Width) (d x y : Vreg)
+    → w ≢ Width.W64
+    → d.n < 16
+    → y.n < 16
+    → Row k (Op.Vector (Whole.Lanes LaneOp.Extend w) d x (Xm.Xmm y))
+unfolding meaning
+extend_128 Coding.Plain w d x y n a b =
+    extend_with w Encoding.legacy _ d x y a b n
+      λ s. unary_ops VecMem-source s Form.legacy d (Xm.Xmm y)
+extend_128 k w d x y n a b =
+    extend_with w (encoding k) _ d x y a b n λ s. unary_ops VecMem-source s (at128 k) d (Xm.Xmm y)
+
+widen_at : (s : Bool) (wi : S.Widths) (f : Form) (d : Vreg) (p : Xm) (q : Src) (g : ℕ → ℕ)
+    → d.n < 16
+    → IsPartialSource isa (enc f) (Widths-narrowBits wi (Length-bits (len f))) q (lanes p)
+    → ((a : ℕ) (x : Bits (Widths-narrowBits wi (Length-bits (len f))))
+        → toNat x ≡ a % 2 ^ Widths-narrowBits wi (Length-bits (len f))
+        → toNat (widen_lanes (sign s) wi (Length-bits (len f)) x) ≡ g a)
+    → PerformsVector view
+        (enc f)
+        (move q (vector_destination (len f) d.n) g)
+        (Instr.exec (widen s wi f d p))
+unfolding Instr.exec
+widen_at s wi f d p q g a t =
+    PerformsVector-widen (enc f) (len f) (sign s) wi (unary f d p)
+      (λ z. unary_ops VecMem-source z f d p) (fits f) (takes (len f) d a) t g
+
+pub widen_256 : (k : Coding) (s : Bool) (w : Width) (d : Vreg) (p : Xm)
+    → k ≢ Coding.Plain
+    → w ≢ Width.W64
+    → d.n < 16
+    → RealAt (encoding k) p
+    → Row k (Op.Long (Long.Widen s w d p))
+unfolding meaning longer widths
+widen_256 Coding.Plain s w d p e n a t = absurd (e refl)
+widen_256 Coding.Vex s Width.W64 d p e n a t = absurd (n refl)
+widen_256 k s w d p e n a t =
+    widen_at s (doubled w) at256 d p _ _ a
+      (IsPartialSource.all (source (encoding k) Length.v128 p t))
+      (grown_is 16 s (width w) (twice (width w)))
+
+pub data Fourfold : Width → Width → Type 0 where
+  from8 : Fourfold Width.W8 Width.W32
+  from16 : Fourfold Width.W16 Width.W64
+
+pub grow_256 : (k : Coding) (s : Bool) {u v : Width} (d x : Vreg)
+    → k ≢ Coding.Plain
+    → Fourfold u v
+    → d.n < 16
+    → x.n < 16
+    → Row k (Op.Long (Long.Grow s u v d x))
+unfolding meaning longer widths
+grow_256 Coding.Plain s d x e n a b = absurd (e refl)
+grow_256 k s d x e from8 a b =
+    widen_at s S.bd at256 d (Xm.Xmm x) _ _ a (IsPartialSource.part (tv x b) omega)
+      (grown_is 8 s w8 w32)
+grow_256 k s d x e from16 a b =
+    widen_at s S.wq at256 d (Xm.Xmm x) _ _ a (IsPartialSource.part (tv x b) omega)
+      (grown_is 8 s w16 w64)

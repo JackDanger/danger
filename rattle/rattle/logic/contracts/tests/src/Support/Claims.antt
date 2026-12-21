@@ -1,0 +1,189 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From what adequacy proves of a test to the statement of `logic/guarantees`.
+
+mod Claims {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleContracts.Main {𝓁} use Executable, IsAdequate, guarantee_for, no_protocol, program_for
+from RattleContractsTests.Support.Files use
+    as_a_read, as_a_write, event_of, file_used, is_interrupted, needs_retry, no_file, other_call,
+    read_sets_back_at, size_asked, write_sets_back_at
+from RattleContractsTests.Support.Platform {𝓁} use all_prompt
+from RattleContractsTests.Support.Status use HasStatus, IsStatus
+from RattleDenotation.Platform use Event as TraceEntry, calls_in, replied, requested
+from RattleGuarantees.Calls use is_named
+from RattleGuarantees.Guarantee use Assumptions, Claim, IsCorrect, NoIo, main_call as whole_main
+from RattleGuarantees.Limit use KeepsWithin
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Value
+from RattleMachineTests.Linux use linux
+from RattleOwnership.Values use int_type
+from RattleSep.Memory {𝓁} use no_permissions
+from RattleSep.Outside use Exchange, calls_of, only_calls
+from RattleSep.Proofs.Claim use Covers, Implies, IsAllowed, keeps_claim
+from RattleSep.State.Trace {𝓁} use picks_alike, same_calls
+from RattleTriples.Fold use may_deadlock
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The toy Linux
+
+abbrev pub is_retry : Exchange → Bool
+is_retry call = needs_retry (event_of call)
+
+only_retries : (reads writes : Bool) (size : ℕ) (call : Exchange) (result : ℤ)
+    → let own = file_used call.request in
+      let it = record call { result = result } in
+      cond reads (read_sets_back_at false result) (
+          cond writes
+            (write_sets_back_at size result)
+            (elim result as (λ _. Bool) [ pos _ ↦ false | negsuc n ↦ is_interrupted (suc n) ]))
+        ≡ true
+      → needs_retry (
+          cond reads
+            (as_a_read own it result)
+            (cond writes (as_a_write own it result) (other_call no_file it)))
+        ≡ true
+only_retries _ _ _ _ (negsuc n) = λ e. grind_qf only e
+only_retries false true _ _ (pos zero) = λ _. refl
+only_retries _ _ _ _ (pos zero) = λ (clash : false ≡ true). absurd (cc only clash)
+only_retries false false _ _ (pos (suc _)) = λ (clash : false ≡ true). absurd (cc only clash)
+only_retries _ _ _ _ (pos (suc _)) = λ (clash : false ≡ true). absurd (cc only clash)
+
+-- Every call returns, and only finitely many have to be tried again.
+abbrev pub if_retries_end : Assumptions
+if_retries_end = record { returns = λ _ _. true; finitely_many = is_retry }
+
+pub retries_cover : Covers all_prompt if_retries_end
+retries_cover = record {
+  returns = λ _ (clash : false ≡ true). absurd (cc only clash);
+  setbacks = λ call.
+      only_retries (is_named "read" call.request.name) (is_named "write" call.request.name)
+        (size_asked call.request) call call.result;
+}
+
+-- ---- Any test on it
+
+abbrev pub as_a_process : Executable → Executable
+as_a_process e = record e {
+  platform = record e.platform { system_calls = linux };
+  result = int_type u8;
+}
+
+pub concludes :
+    (e : Executable) {claim : Claim {0, 0}}
+    ⦃within : KeepsWithin (program_for (as_a_process e)) (whole_main e.main) claim.limit⦄
+    → IsAdequate (as_a_process e)
+    → Implies (guarantee_for e) claim
+    → IsCorrect (program_for (as_a_process e)) e.main claim
+concludes e {claim} ⦃within⦄ adequate implies =
+    keeps_claim (guarantee_for e) claim (program_for (as_a_process e)) implies e.main
+      ⦃within = within⦄ adequate.starts adequate.keeps
+
+pub same_replies : (trace : List TraceEntry) → calls_of trace ≡ calls_of (calls_in trace)
+same_replies [] = refl
+same_replies (replied _ first ∷ rest) = λ i. first ∷ same_replies rest i
+same_replies (_ ∷ rest) = same_replies rest
+
+pub follows_protocol : (e : Executable) (trace : List TraceEntry)
+    → IsAllowed (guarantee_for e) trace
+    → e.protocol.Allowed (only_calls e.protocol.covers (calls_of (calls_in trace)))
+follows_protocol e trace allowed =
+    let covers = e.protocol.covers in
+    let same =
+      picks_alike covers (λ it. not ((guarantee_for e).is_free it))
+        (λ it covered i. not (not (covered i) && e.permissions.calls it)) trace allowed.0 in
+    subst e.protocol.Allowed
+      (ap calls_of (sym same)
+        ∙ same_calls covers trace
+        ∙ ap (only_calls covers) (same_replies trace))
+      allowed.1
+
+-- ---- One with no IO
+
+abbrev pub silently :
+    (ensures : (status : ℕ) → Type 0) (may_panic : Bool) (total : Option Assumptions) → Claim {0, 0}
+silently ensures may_panic total = record {
+  always = NoIo;
+  ensures = λ status _. ensures status;
+  may_panic = may_panic;
+  total = total;
+  detaches = false;
+  limit = none;
+}
+
+abbrev pub terminating : Option Assumptions
+terminating = some if_retries_end
+
+abbrev pub silenced : Executable → Executable
+silenced e = as_a_process (record e {
+  permissions = record no_permissions { detaches = e.permissions.detaches };
+  outside = all_prompt;
+  protocol = no_protocol;
+  Exits = λ _ _. Lift {0, 𝓁} ⊥;
+  shares_log = false;
+  retires_main = false;
+  started = none;
+})
+
+-- It may leave threads behind if the program is allowed to.
+abbrev pub as_allowed : Executable → Claim {0, 0} → Claim {0, 0}
+as_allowed e claim = record claim { detaches = e.permissions.detaches }
+
+abbrev pub total_of : Executable → Option Assumptions
+total_of e = cond (may_deadlock (guarantee_for e).fold) none terminating
+
+is_silent : (e : Executable) (trace : List TraceEntry)
+    → IsAllowed (guarantee_for (silenced e)) trace
+    → NoIo {0} (calls_in trace)
+is_silent _ [] _ = record { lower = refl }
+is_silent _ (requested _ _ ∷ _) allowed =
+    let clash : false ≡ true = allowed.0 in absurd (cc only clash)
+is_silent _ (replied _ _ ∷ _) allowed =
+    let clash : false ≡ true = allowed.0 in absurd (cc only clash)
+is_silent e (_ ∷ rest) allowed = is_silent e rest allowed
+
+when_total : (deadlocks : Bool) (it : Assumptions)
+    → cond deadlocks none terminating ≡ some it
+    → (deadlocks ≡ false) × Covers all_prompt it
+when_total false it claimed =
+    (refl, subst (Covers all_prompt) (some-injective _ it claimed) retries_cover)
+when_total true it claimed = absurd (none-ne-some it claimed)
+
+pub ensures_silently : (e : Executable) (ensures : ℕ → Type 0)
+    → ((v : Value) (events : List Exchange) → e.Returns v events → HasStatus ensures v)
+    → IsAdequate (silenced e)
+    → IsCorrect
+        (program_for (silenced e))
+        e.main
+        (as_allowed e (silently ensures e.fold.may_abort (total_of e)))
+ensures_silently e ensures has_status adequate = concludes (silenced e) adequate (record {
+  always = is_silent e;
+  returns = λ v events _. has_status v (only_calls no_protocol.covers (calls_of events));
+  exits = λ _ _ _. elim [ inl may ↦ absurd (cc only may) | inr never ↦ absurd never.lower ];
+  panics = λ may. may;
+  terminates = when_total (may_deadlock (guarantee_for e).fold);
+  joins = λ joins i. not (joins i);
+})
+
+-- It does no IO, and this is its only status.
+abbrev pub Gives :
+    Executable → (status : ℕ) (may_panic : Bool) (total : Option Assumptions) → Type 0
+Gives e status may_panic total =
+    IsCorrect (program_for e) e.main (as_allowed e (silently (λ it. it ≡ status) may_panic total))
+
+abbrev pub giving : Executable → (status : ℕ) → Executable
+giving e status = record e { Returns = λ v _. Lift {0, 𝓁} (IsStatus status v) }
+
+pub gives : (e : Executable) (status : ℕ)
+    → status < 256
+    → IsAdequate (silenced (giving e status))
+    → Gives (silenced e) status e.fold.may_abort (total_of e)
+gives e status small =
+    ensures_silently (giving e status) (λ it. it ≡ status)
+      λ _ _ is_it. (status, small, is_it.lower, refl)

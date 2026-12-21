@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A live type has the same layout in both programs, and it is live.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleLanguage.Layout use
+    Layout, arrange, capped_layout, composite_layout, has_overlaid_fields, is_vector,
+    layout_within, shape_by, shape_of
+from RattleLanguage.Layout.Shapes use Field, Shape, aggregate_layout, elements, overlaid_layout
+from RattleLanguage.Options use pair_up
+from RattleLanguage.Syntax use Repr
+from RattleLanguage.Types use Concrete, array_of, instance_of, maybe_uninit_of, scalar, simd_of
+from RattlePruning.Proofs.Code.Encoding use
+    aggregate_is_live, maybe_uninit_is_live, restricted_is_live, scalar_layout_is_live
+from RattlePruning.Proofs.Code.Types use definitions_agree, variants_agree
+from RattlePruning.Proofs.Live use Agree, Every, LiveLayout, LiveShape, LiveType, Scene, new, old
+from RattlePruning.Proofs.Options use
+    Holds, agree_bind, agree_none, agree_only_if, agree_some, agree_traverse, every_cons,
+    every_head, every_map, every_tail, no_element
+from std.Bool use Bool, cond, false, true
+from std.List use List, map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+paired : {A B C : Type 0} {P : B → Type 0} {Q : C → Type 0} (f : A → B → C)
+    → ((a : A) (b : B) → P b → Q (f a b))
+    → (left : List A) (right : List B) → Every P right
+    → Every Q (pair_up f left right)
+paired f each (a ∷ left) (b ∷ right) it =
+    every_cons (each a b (every_head it)) (paired f each left right (every_tail it))
+paired _ _ _ _ _ = no_element
+
+mod _ (scene : Scene) where
+  elements_are_live : (layout : Layout) (start count : ℕ)
+      → LiveLayout scene layout
+      → Every (λ (field : Field). LiveLayout scene field.layout) (elements layout start count)
+  elements_are_live _ _ zero _ = no_element
+  elements_are_live layout start (suc count) it =
+      every_cons it (elements_are_live layout (start + layout.size) count it)
+
+  capped_is_live : (pack : Option ℕ) (layout : Layout)
+      → LiveLayout scene layout
+      → LiveLayout scene (capped_layout pack layout)
+  capped_is_live none _ it = it
+  capped_is_live (some _) _ it = record { encodes = it.encodes; decodes = it.decodes }
+
+  arranged : (repr : Repr) (types : List (List Concrete)) (variants : List (List Layout))
+      → Every (Every (LiveLayout scene)) variants
+      → Holds (LiveShape scene) (arrange (old scene) repr types variants)
+  arranged repr _ variants it =
+      let capped = map (map (capped_layout repr.pack)) variants in
+      agree_only_if _ _ _ refl
+        (paired _ (λ left right. paired _ (λ _ _ own. own) left right) _ capped
+          (every_map (map (capped_layout repr.pack)) variants
+            (λ row each. every_map (capped_layout repr.pack) row (capped_is_live repr.pack) each)
+            it))
+
+  same_overlay : (ty : Concrete)
+      → LiveType scene ty
+      → has_overlaid_fields (new scene) ty ≡ has_overlaid_fields (old scene) ty
+  same_overlay (instance_of id _) live = rw (definitions_agree scene id live.0).same refl
+  same_overlay _ _ = refl
+
+  overlays : (overlaid : Bool) (ty : Concrete) (shape : Shape)
+      → LiveType scene ty
+      → LiveShape scene shape
+      → LiveLayout scene
+          (cond overlaid (overlaid_layout (old scene).target ty shape)
+            (aggregate_layout (old scene).target ty shape))
+  overlays true ty shape _ _ =
+      maybe_uninit_is_live scene ty (aggregate_layout (old scene).target ty shape)
+  overlays false ty shape live it = aggregate_is_live scene (old scene).target ty shape live it
+
+  mod _ (f g : Concrete → Option Layout)
+      (fields : (ty : Concrete) → LiveType scene ty → Agree (LiveLayout scene) (f ty) (g ty)) where
+    shapes_agree : (ty : Concrete)
+        → LiveType scene ty
+        → Agree (LiveShape scene) (shape_by (new scene) f ty) (shape_by (old scene) g ty)
+    shapes_agree (array_of element count) live =
+        agree_bind _ _ _ _ (fields element live)
+          λ layout it. agree_some _ (every_cons (elements_are_live layout 0 count it) no_element)
+    shapes_agree (simd_of lane count) live =
+        agree_bind _ _ _ _
+          (agree_bind _ _ _ _ (agree_only_if (is_vector lane count) _ lane refl live) fields)
+          λ layout it. agree_some _ (every_cons (elements_are_live layout 0 count it) no_element)
+    shapes_agree (instance_of id arguments) live =
+        agree_bind _ _ _ _ (definitions_agree scene id live.0) λ definition _.
+          agree_bind _ _ _ _ (variants_agree scene (instance_of id arguments) live) λ variants it.
+            agree_bind _ _ _ _
+              (agree_traverse _ _ variants it λ types own. agree_traverse f g types own fields)
+              (arranged definition.repr variants)
+    shapes_agree _ _ = agree_none
+
+    composites_agree : (ty : Concrete)
+        → LiveType scene ty
+        → Agree
+            (LiveLayout scene)
+            (composite_layout (new scene) f ty)
+            (composite_layout (old scene) g ty)
+    composites_agree ty live =
+        agree_bind _ _ _ _
+          (agree_bind _ _ _ _ (shapes_agree ty live) λ shape it. agree_only_if _ _ shape refl it)
+          λ shape it.
+            rw (same_overlay ty live)
+              (agree_some _ (overlays (has_overlaid_fields (old scene) ty) ty shape live it))
+
+  pub layouts_within_agree : (depth : ℕ) (ty : Concrete)
+      → LiveType scene ty
+      → Agree
+          (LiveLayout scene)
+          (layout_within (new scene) depth ty)
+          (layout_within (old scene) depth ty)
+  layouts_within_agree zero _ _ = agree_none
+  layouts_within_agree (suc _) (scalar ty) _ = scalar_layout_is_live scene ty
+  layouts_within_agree (suc depth) (maybe_uninit_of ty) live =
+      agree_bind _ _ _ _ (layouts_within_agree depth ty live)
+        λ inner _. agree_some _ (maybe_uninit_is_live scene ty inner)
+  layouts_within_agree (suc depth) (instance_of id arguments) live =
+      agree_bind _ _ _ _ (definitions_agree scene id live.0) λ definition _.
+        agree_bind {P = LiveLayout scene} _ _ _ _
+          (agree_bind _ _ _ _
+            (composites_agree _ _ (λ field. layouts_within_agree depth field)
+              (instance_of id arguments) live)
+            λ plain it.
+              agree_some _
+                (restricted_is_live scene (old scene).target definition.repr.valid plain it))
+          λ _ it. agree_some _ (record { encodes = it.encodes; decodes = it.decodes })
+  layouts_within_agree (suc depth) ty live =
+      composites_agree _ _ (λ field. layouts_within_agree depth field) ty live
+
+  pub same_shape :
+      (ty : Concrete) → LiveType scene ty → shape_of (new scene) ty ≡ shape_of (old scene) ty
+  same_shape ty live =
+      (shapes_agree _ _ (layouts_within_agree (old scene).limits.max_type_depth) ty live).same

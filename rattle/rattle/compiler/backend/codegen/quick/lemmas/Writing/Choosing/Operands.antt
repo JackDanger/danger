@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operand is where the emitter looks for it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use Has, May
+from Rattle.flat.specs.Internal.Writing.Emitting use IsPlaceOf, IsReadAt
+from Rattle.flat.specs.Lemmas.Writing.Lines.Spelled use spells_plain, spells_unknown
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_emission.specs.Lemmas.Moves use is_mentioned, read_is_live
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Meaning use State, value
+from Rattle.flat_ir.specs.Operators use widened
+from Rattle.flat_ir.specs.Program use gives_value, is_valid, object_size, op_at
+from Rattle.flat_ir.specs.Words use Word, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Shows use
+    IsAtHome, Sees, Setup, Shows, Spells, Waiting, is_spill
+use Rattle.flat_machine.specs.Live
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Lemmas.Lending use writes_reads
+from Rattle.wide_run.specs.Run use Mem, load, perm_of
+from Rattle.x64.specs.State use Core
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes
+from RattleLemmas.Proofs.Memory use allowed_at, allowed_of_each, load_bytes_alike
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from native.Bool use eqb
+from native.List use get_elem?-eq-get_or, length
+from std.Bool use Bool, false, not, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+constant_fields :
+    (op : Op) → op.kind ≡ Kind.Constant → is_valid op ≡ true → op.c + 2 ^ 32 * op.d < 256 ^ op.class
+constant_fields _ kind valid = let fields = rw kind at valid in grind_qf only fields
+
+frame_fields : (op : Op) → op.kind ≡ Kind.Frame → is_valid op ≡ true → op.class ≡ 8
+frame_fields _ kind valid = let fields = rw kind at valid in grind_qf only fields
+
+pub is_in_area : (it : Setup) (object : ℕ)
+    → object < length it.program.objects
+    → it.placement.is_hidden object ≡ false
+    → it.placement.offset object + object_size it.program.objects object ≤ it.placement.area
+is_in_area it object exists shown =
+    let found =
+      get_elem?-eq-get_or it.program.objects (record { size = 0; align = 0; outer = 0 }) exists in
+    let inside = it.is_allocated.is_laid_out.is_placement.inside object _ found in
+    omega only (rw shown at inside)
+
+offset_is : (rsp first offset more : ℕ)
+    → first + offset + more < 2 ^ 31
+    → (rsp + widened ((first + offset + more) % 2 ^ 32)) % 2 ^ 64
+      ≡ (rsp + first + offset + widened more) % 2 ^ 64
+offset_is _ _ _ _ small = grind_qf only small
+
+mod _ (it : Setup) {place : Symbol → ℕ} {core : Core} {memory : Mem}
+    (sees : Sees it place core memory) where
+  mod _ {size : ℕ} (offset : ℕ) (inside : offset + size ≤ it.layout.first) where
+    low_is_spill : (k : ℕ) → k < size → is_spill it (core.gpr 4) (core.gpr 4 + offset + k) ≡ true
+    low_is_spill _ small =
+        let holds = it.is_allocated.is_laid_out.holds_area in grind_qf only (small, inside, holds)
+
+    may : (can : Permission → Bool)
+        → ((k : ℕ) → k < size → can (core.perm (core.gpr 4 + offset + k)) ≡ true)
+        → (offset < 2 ^ 31) × May can core size (core.gpr 4 + offset)
+    may can each =
+        let laid = it.is_allocated.is_laid_out in
+        (omega only (inside, laid.holds_area, laid.is_small),
+          (omega only (inside, laid.holds_area, sees.is_low),
+          true_of_Passes _ (allowed_of_each can _ size _ λ k small. rw (each k small) tt)))
+
+    pub may_read_slot : (offset < 2 ^ 31) × May can_read core size (core.gpr 4 + offset)
+    may_read_slot =
+        may can_read
+          λ k small. let both = sees.has_spills _ (low_is_spill k small) in grind_qf only both
+
+    pub may_write_slot : (offset < 2 ^ 31) × May can_write core size (core.gpr 4 + offset)
+    may_write_slot =
+        may can_write
+          λ k small. let both = sees.has_spills _ (low_is_spill k small) in grind_qf only both
+
+  -- What the function may read, the core has.
+  pub may_see : (size at : ℕ)
+      → allowed can_read (perm_of memory) size at ≡ true
+      → (allowed can_read core.perm size at ≡ true)
+        × (load_bytes core.mem size at ≡ load_bytes memory.at size at)
+  may_see size at may =
+      let each = allowed_at can_read (perm_of memory) size at (rw may tt) in
+      (true_of_Passes _ (
+          allowed_of_each can_read core.perm size at
+            λ k inside. rw (sees.may_read _ (true_of_Passes _ (each k inside))) tt),
+        load_bytes_alike core.mem memory.at size at at
+          λ k inside. (sees.has_bytes _ (true_of_Passes _ (each k inside))).0)
+
+  pub is_low : (size at : ℕ)
+      → (0 < size) × (size ≤ 256)
+      → allowed can_read (perm_of memory) size at ≡ true
+      → at + size < 2 ^ 63
+  is_low size at sized may =
+      let first = allowed_at can_read (perm_of memory) size at (rw may tt) 0 sized.0 in
+      omega only (sized, sees.are_low _ (true_of_Passes _ first))
+
+  pub may_change : (size at : ℕ)
+      → (0 < size) × (size ≤ 256)
+      → allowed can_write (perm_of memory) size at ≡ true
+      → May can_write core size at
+  may_change size at sized may =
+      let each = allowed_at can_write (perm_of memory) size at (rw may tt) in
+      (is_low size at sized (
+          true_of_Passes _ (
+            allowed_of_each can_read (perm_of memory) size at
+              λ k inside. writes_reads _ (each k inside))),
+        true_of_Passes _ (
+          allowed_of_each can_write core.perm size at
+            λ k inside. rw (sees.may_write _ (true_of_Passes _ (each k inside))) tt))
+
+  pub is_seen : (size at bits : ℕ)
+      → (0 < size) × (size ≤ 256)
+      → load memory size at ≡ some bits
+      → May can_read core size at × (bits ≡ load_bytes core.mem size at)
+  unfolding load
+  is_seen size at bits sized found =
+      by_test (allowed can_read (perm_of memory) size at)
+        (λ may.
+          let (readable, same) = may_see size at may in
+          ((is_low size at sized may, readable),
+            sym (some-injective _ bits (rw may at found)) ∙ sym same))
+        λ other. absurd (cc only (rw other at found))
+
+  mod _ {waiting : Waiting} {now : State} (shows : Shows it waiting core now)
+      (is_home : (waiting.arrivals ≡ []) × (waiting.call ≡ none)) (index : ℕ)
+      (is_read : IsReadAt it now.position index) where
+    pub computed_is_at_home : (word : Word)
+        → gives_value (op_at it.program index).kind ≡ true
+        → value it.program it.placement now index ≡ some word
+        → IsAtHome it waiting core (Live.value index) word
+    computed_is_at_home word gives found =
+        let first = op_found it.program 0 _ it.is_shaped.starts_with_any in
+        let later : 0 < index = grind_qf only (gives, first) in
+        let had : now.values index ≡ some word = grind_qf only (gives, later, found) in
+        shows.are_at_home (Live.value index) word
+          (read_is_live it shows index word is_read.1 later had) had
+
+    pub has_operand :
+        (own : Place) → IsPlaceOf it index own → Has it.program it.placement now core index own
+    has_operand (Place.Register register) (suits, is_it) = record {
+      can_read = tt;
+      spells = λ word found.
+          elim ((computed_is_at_home word suits.0 found).in_its_register register is_it) [
+            | inl (_, moves, _) ↦ absurd (rw is_home.0 at moves)
+            | inr (_, inl fills) ↦ fills
+            | inr (_, inr (_, due, _)) ↦ absurd (cc only (due, is_home.1))
+          ];
+      above = λ class. (tt,
+          λ word found. elim ((computed_is_at_home word suits.0 found).above (rw class refl)) [
+            | inl narrow ↦ narrow _
+            | inr wide ↦ elim (wide.in_its_register register is_it).1 [
+              | inl spells ↦ spells
+              | inr (_, due, _) ↦ absurd (cc only (due, is_home.1))
+            ]
+          ]);
+    }
+    has_operand (Place.Slot offset) (suits, is_it) = record {
+      can_read = may_read_slot offset (it.is_allocated.are_homes.slots _ offset is_it.1).1;
+      spells = λ word found. (computed_is_at_home word suits found).in_its_slot offset is_it.1;
+      above = λ class.
+          let read = is_read.1 in
+          let is_used : Live.uses it.program now.position (Live.value index) ≡ true =
+            grind_qf only (read, suits) in
+          (may_read_slot offset
+              (it.is_allocated.are_homes.wide_slots (Live.value index) offset
+                (now.position, rw is_used grind_qf) (rw class refl) is_it.1).0,
+            λ word found. elim ((computed_is_at_home word suits found).above (rw class refl)) [
+              | inl narrow ↦ narrow _
+              | inr wide ↦ wide.in_its_slot offset is_it.1
+            ]);
+    }
+    has_operand (Place.Constant bits) ((kind, is_it, _, small), _) = record {
+      can_read = tt;
+      above = λ class. absurd (omega only (class, small));
+      spells = λ word found.
+          let first = op_found it.program 0 _ it.is_shaped.starts_with_any in
+          let cases : (index ≡ 0) ⊎ (0 < index) = omega only in
+          elim cases [
+            | inl is_any ↦
+                let blank : unknown ≡ word = some-injective _ _ (rw is_any at found) in
+                (subst (Spells bits) blank (spells_unknown bits),
+                  grind_qf only (is_any, is_it, first))
+            | inr later ↦
+                let valid = it.is_shaped.are_valid index later in
+                let other : eqb index 0 ≡ false = grind_qf only later in
+                let same : plain bits ≡ word =
+                  some-injective _ _ (rw (other, kind, ← is_it) at found) in
+                (subst (Spells bits) same (spells_plain bits bits refl),
+                  rw is_it (constant_fields (op_at it.program index) kind valid))
+          ];
+    }
+    has_operand (Place.Frame offset) ((kind, _, class), is_it) = record {
+      can_read = tt;
+      above = λ other. absurd (omega only (class, other));
+      spells = λ word found.
+          let op = op_at it.program index in
+          let first = op_found it.program 0 _ it.is_shaped.starts_with_any in
+          let later : 0 < index = grind_qf only (kind, first) in
+          let other : eqb index 0 ≡ false = grind_qf only later in
+          let fields = frame_fields op kind (it.is_shaped.are_valid index later) in
+          let laid = it.is_allocated.is_laid_out in
+          let shown = laid.hides_unused op.c ∙ ap not (is_mentioned it.program.ops index kind) in
+          let inside = is_in_area it op.c (it.is_shaped.frames_exist index kind) shown in
+          let address = offset_is (core.gpr 4) it.layout.first (it.placement.offset op.c) op.d (
+            omega only (inside, laid.holds_area, laid.is_small,
+              it.is_shaped.frames_point_inside index kind)) in
+          let same : plain ((core.gpr 4 + widened offset) % 2 ^ 64) ≡ word =
+            some-injective _ _
+              (rw (is_it, address) (rw (other, kind, shown, shows.has_base) at found)) in
+          (subst (Spells _) same (spells_plain _ _ refl), rw fields (omega only));
+    }

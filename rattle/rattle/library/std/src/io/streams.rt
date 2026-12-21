@@ -1,0 +1,154 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Standard output, which is buffered by lines, and standard error, which isn't buffered.
+
+use core::marker::PhantomData;
+use crate::fmt::pieces::Takes;
+use crate::fmt::printing::Printer;
+use crate::fmt::{self, Debug, Formatter};
+use crate::io::shared_stream::{self, ERROR, OUTPUT, Stream};
+use crate::io::{Error, IoSlice, Result, Write, lists, message};
+
+fn described<T>(outcome: shared_stream::Result<T>) -> Result<T>
+    ensures { (value : T) → result ≡ Ok value → outcome ≡ Ok value }
+{
+    match outcome {
+        Ok(value) => Ok(value),
+        Err(Some(errno)) => Err(Error::from_errno(errno)),
+        Err(None) => Err(Error::with_message(message!(WriteZero, "failed to write whole buffer"))),
+    }
+}
+
+#[inline]
+#[partial]
+#[unconfined]
+fn write_pieces<A: Drop>(stream: &'static Stream, arguments: A) -> Result<()>
+where
+    Printer: Takes<A>,
+    panics_only_if {
+        specs.ending.Panics (Printer-Takes.write_pieces-allows this-call)
+        ⊎ ((it : A) × A-Drop.drop-allows this-call it panic)
+        ⊎ (Printer-Takes.is_faithful arguments ≡ false)
+        ⊎ ((it : _) × ¬ (Printer-Write.failed it ≡ Some (not (specs.fmt.is_ok it.written))))
+    }
+{
+    let mut printer = Printer::new(stream);
+    let shown = fmt::write_fmt(&mut printer, arguments);
+    let written = printer.finish();
+    if written.is_ok() && shown.is_err() {
+        fmt::impl_failed();
+    }
+    described(written)
+}
+
+macro_rules! stream {
+    ($stream:ident, $function:ident, $Handle:ident $handle_text:literal, $Lock:ident $lock_text:literal) => {
+        /// Each call locks the stream.
+        #[derive(Drop)]
+        pub struct $Handle(());
+
+        /// Keeps other threads from writing to the stream. This thread still can, through any handle.
+        pub struct $Lock<'a>(PhantomData<&'a ()>);
+
+        pub fn $function() -> $Handle {
+            $Handle(())
+        }
+
+        impl $Handle {
+            #[partial]
+            #[never_panics]
+            pub fn lock(&self) -> $Lock<'static> {
+                $stream.hold();
+                $Lock(PhantomData)
+            }
+        }
+
+        impl !Send for $Lock<'_> {}
+
+        impl Drop for $Lock<'_> {
+            #[partial]
+            #[never_panics]
+            fn drop(&mut self) {
+                $stream.release();
+            }
+        }
+
+        handle!($stream, $Handle, $handle_text);
+        handle!($stream, $Lock<'_>, $lock_text);
+        writer!($stream, &$Handle);
+    };
+}
+
+macro_rules! handle {
+    ($stream:ident, $Handle:ty, $text:literal) => {
+        impl $Handle {
+            /// Unlike the trait's, this keeps other threads out until its last piece. The last case of
+            /// `panics_only_if` only restates `Printer`'s `failed`, and never holds.
+            #[partial]
+            #[unconfined]
+            pub fn write_fmt<A: Drop>(&mut self, arguments: A) -> Result<()>
+            where
+                Printer: Takes<A>,
+                panics_only_if {
+                    specs.ending.Panics (Printer-Takes.write_pieces-allows this-call)
+                    ⊎ ((it : A) × A-Drop.drop-allows this-call it panic)
+                    ⊎ (Printer-Takes.is_faithful arguments ≡ false)
+                    ⊎ ((it : _) × ¬ (Printer-Write.failed it ≡ Some (not (specs.fmt.is_ok it.written))))
+                }
+            {
+                write_pieces(&$stream, arguments)
+            }
+        }
+
+        writer!($stream, $Handle);
+
+        impl Debug for $Handle {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                f.write_str($text)
+            }
+        }
+    };
+}
+
+macro_rules! writer {
+    ($stream:ident, $Handle:ty) => {
+        impl Write for $Handle {
+            ghost write_gives = { λ _ bytes result _. specs.streams.AtMost bytes result };
+
+            #[partial]
+            #[never_panics]
+            #[unconfined]
+            fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+                described($stream.write(bytes))
+            }
+
+            #[partial]
+            #[never_panics]
+            #[unconfined]
+            fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+                described($stream.write_all(bytes))
+            }
+
+            #[partial]
+            #[never_panics]
+            #[unconfined]
+            fn flush(&mut self) -> Result<()> {
+                described($stream.flush())
+            }
+
+            #[partial]
+            #[never_panics]
+            #[unconfined]
+            fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> {
+                $stream.hold();
+                let outcome = lists::write_each!(self, buffers);
+                $stream.release();
+                outcome
+            }
+        }
+    };
+}
+
+stream!(OUTPUT, stdout, Stdout "Stdout { .. }", StdoutLock "StdoutLock { .. }");
+stream!(ERROR, stderr, Stderr "Stderr { .. }", StderrLock "StderrLock { .. }");

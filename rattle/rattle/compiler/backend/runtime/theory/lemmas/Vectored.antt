@@ -1,0 +1,211 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The processor's memory has the list of buffers that `readv` and `writev` load.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.linux.specs.Lemmas.Listed use
+    extras_of, find_vectored, has_known_flags, listed, may_be_listed, reports, word_from
+from Rattle.runtime_theory.specs.Lemmas.SystemCalls use AreHeld, one_more_shared
+from RattleDenotation.Platform use Buffer, Footprint
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleFunction.Operations use IsShared
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use
+    Bytes, Range, byte_number, byte_provenance, from_offset, range, read_digits, read_provenance
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use
+    Byte, Pointer, Provenance, Value, byte, int, no_provenance, ptr, to_block, uninit
+from RattleLemmas.Digits use of_digits
+from RattleLinux.Proofs use by_list, vectored_row
+from RattleLinux.Translation use no_load
+from RattleLinux.Vectored use
+    Position, at_cursor, at_offset, buffers_in, is_reserved, list_at, may_list, options_in,
+    pointer_in, vectored, vectored_footprint, with_flags
+from RattleMemory.Memory use Memory
+from RattleThreads.Kernel use bytes_in
+from RattleThreads.Proofs.Protocol use ranges_of
+from RattleThreads.Stubs use AllShared, IsStored, transfer_of, with_loads
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, ◌∙◌, ◌≡◌
+
+pub is_shared : (Describes : Provenance → Type 0) (memory : Memory) (p : Pointer)
+    → IsPublic Describes memory p.provenance
+    → IsShared memory p
+is_shared _ _ (record { provenance = to_block _; .. }) is_public _ same = cc
+is_shared _ _ _ _ _ same = cc only same
+
+pub bind_found : {A B : Type 0} (option : Option A) (next : A → Option B) {last : B}
+    → bind option next ≡ some last
+    → (it : A) × (option ≡ some it) × (next it ≡ some last)
+bind_found none _ {last} never = absurd (none-ne-some last never)
+bind_found (some it) _ found = (it, refl, found)
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) (actual : ℕ → ℕ) where
+  abbrev pub LiesAt : Bytes → (start size : ℕ) → Type 0
+  LiesAt bytes start size =
+      (i address : ℕ)
+      → i < size
+      → start + i ≡ address
+      → Encodes Describes memory (bytes i) (actual address)
+
+  is_low :
+      (it : Byte) (low n : ℕ) → Encodes Describes memory it n → byte_number it ≡ some low → n ≡ low
+  is_low uninit _ _ _ never = cc only never
+  is_low (byte _ _) _ _ means same = grind_qf only (means.0, same)
+
+  pub has_number : (size : ℕ) (bytes : Bytes) (start n : ℕ)
+      → LiesAt bytes start size
+      → read_digits size bytes ≡ some n
+      → of_digits 256 (bytes_in actual start size) ≡ n
+  has_number zero _ _ n _ found = some-injective 0 n found
+  has_number (suc size) bytes start n stored found =
+      let (low, has_low, more) = bind_found (byte_number (bytes 0)) _ found in
+      let (high, has_high, same) = bind_found (read_digits size λ i. bytes (suc i)) _ more in
+      omega only (some-injective _ n same,
+        is_low (bytes 0) low (actual start) (stored 0 start omega omega) has_low,
+        has_number size _ (suc start) high
+          (λ i address less place. stored (suc i) address (omega only less) (omega only place))
+          has_high)
+
+  pub is_public : (bytes : Bytes) (n : ℕ)
+      → Encodes Describes memory (bytes 0) n
+      → IsPublic Describes memory (read_provenance 8 bytes)
+  is_public bytes n means = either _ (bytes 0) means
+    where
+      either : (test : Bool) (it : Byte)
+          → Encodes Describes memory it n
+          → IsPublic Describes memory (cond test (byte_provenance it) no_provenance)
+      either true (byte _ _) own = own.1
+      either _ _ _ = tt
+
+  pub are_listed : (count : ℕ) (bytes : Bytes) (buffers : List Buffer) (start : ℕ)
+      → buffers_in count bytes ≡ some buffers
+      → LiesAt bytes start (16 * count)
+      → (listed actual count start ≡ ranges_of buffers) × AllShared memory buffers
+  unfolding word_from
+  are_listed zero _ buffers _ found _ =
+      rw (← some-injective [] buffers found) (refl, λ _ _ never. cc only never)
+  are_listed (suc count) bytes buffers start found stored =
+      let (own_start, has_start, more) = bind_found (pointer_in bytes) _ found in
+      let (address, has_address, is_start) = bind_found (read_digits 8 bytes) _ has_start in
+      let (size, has_size, later) = bind_found (read_digits 8 (from_offset 8 bytes)) _ more in
+      let (rest, has_rest, same) = bind_found (buffers_in count (from_offset 16 bytes)) _ later in
+      let others =
+        are_listed count (from_offset 16 bytes) rest (start + 16) has_rest
+          λ i at less place. stored (16 + i) at (omega only less) (omega only place) in
+      let first =
+        has_number 8 bytes start address (λ i at less. stored i at (omega only less)) has_address in
+      let second =
+        has_number 8 (from_offset 8 bytes) (start + 8) size
+          (λ i at less place. stored (8 + i) at (omega only less) (omega only place)) has_size in
+      let pointer : Pointer = record { address = address; provenance = read_provenance 8 bytes } in
+      let it : Buffer = record { start = pointer; size = size } in
+      subst (λ own. (listed actual (suc count) start ≡ ranges_of own) × AllShared memory own)
+        (ap (λ p. record it { start = p } ∷ rest) (some-injective pointer own_start is_start)
+          ∙ some-injective _ buffers same)
+        (λ k. range (first k) (second k) ∷ others.0 k,
+          one_more_shared memory it rest
+            (is_shared Describes memory pointer (is_public bytes _ (stored 0 start omega omega)))
+            others.1)
+
+pub same_sizes : (buffers : List Buffer)
+    → map (λ (it : Range). it.size) (ranges_of buffers) ≡ map (λ (it : Buffer). it.size) buffers
+same_sizes [] = refl
+same_sizes (first ∷ rest) = ap (first.size ∷◌) (same_sizes rest)
+
+pub same_test : (fills : Bool) (list : Buffer) (buffers : List Buffer)
+    → all (may_be_listed fills (range list.start.address list.size)) (ranges_of buffers)
+      ≡ all (may_list fills list) buffers
+same_test _ _ [] = refl
+same_test fills list (first ∷ rest) = λ k. may_list fills list first && same_test fills list rest k
+
+mod _ (memory : Memory) (buffers : List Buffer) where
+  pub either_shared : (fills : Bool)
+      → AllShared memory buffers
+      → AllShared memory (cond fills [] buffers) × AllShared memory (cond fills buffers [])
+  either_shared true shared = (λ _ _ never. cc only never, shared)
+  either_shared false shared = (shared, λ _ _ never. cc only never)
+
+either_ranges : (fills : Bool) (a b : List Buffer)
+    → ranges_of (cond fills a b) ≡ cond fills (ranges_of a) (ranges_of b)
+either_ranges true _ _ = refl
+either_ranges false _ _ = refl
+
+is_no_report :
+    {a b c : Value} (memory : Memory) (word : ℕ → ℕ) (fills : Bool) (position : Position)
+    (rest : List Value) (options : List ℕ)
+    → AreHeld (a ∷ b ∷ c ∷ rest) memory word
+    → options_in fills position rest ≡ some options
+    → (reports (fills, position) word ≡ false)
+      × (has_known_flags (by_list (fills, position)) word ≡ true)
+is_no_report _ _ false with_flags [ int u64 (pos offset), int u64 (pos zero), int u32 (pos flags) ]
+      options holds found =
+    (grind_qf only (holds 3 (int u64 (pos offset)) omega refl,
+        holds 5 (int u32 (pos flags)) omega refl,
+        (only_if_found (ltb flags 0x200 && not (is_reserved false offset flags)) _ found).0),
+      rw (holds 4 (int u64 (pos 0)) omega refl))
+is_no_report _ _ false with_flags _ options _ never = absurd (none-ne-some options never)
+is_no_report _ _ _ _ _ _ _ _ = (refl, refl)
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) (word : ℕ → ℕ) (fills : Bool) where
+  pub list_is_shared : (position : Position) (operands : List Value)
+      → AreHeld operands memory word
+      → IsShared memory ((vectored fills position).list (λ _. uninit) operands).start
+  list_is_shared _ (_ ∷ ptr start ∷ int _ (pos _) ∷ _) holds = (holds 1 (ptr start) omega refl).1
+  list_is_shared _ _ _ = λ _ never. cc only never
+
+  has_options : {a b c : Value} (position : Position) (rest : List Value) (options : List ℕ)
+      → AreHeld (a ∷ b ∷ c ∷ rest) memory word
+      → options_in fills position rest ≡ some options
+      → (extras_of (fills, position) word).options ≡ options
+  has_options at_cursor [] options _ found = some-injective _ options found
+  has_options at_offset [ int u64 (pos offset) ] options holds found =
+      ap (◌∷ []) (holds 3 (int u64 (pos offset)) omega refl) ∙ some-injective _ options found
+  has_options with_flags [ int u64 (pos offset), int u64 (pos zero), int u32 (pos flags) ] options
+        holds found =
+      ap₂ (λ (x y : ℕ). [ x, 0, y ]) (holds 3 (int u64 (pos offset)) omega refl)
+        (holds 5 (int u32 (pos flags)) omega refl)
+      ∙ (only_if_found (ltb flags 0x200 && not (is_reserved fills offset flags)) _ found).1
+  has_options _ _ options _ never = absurd (none-ne-some options never)
+
+  pub list_is_named :
+      (position : Position) (operands : List Value) (contents : Bytes) (footprint : Footprint)
+      → AreHeld operands memory word
+      → vectored_footprint fills position contents operands ≡ some footprint
+      → let list = (vectored fills position).list (λ _. uninit) operands in
+        (bytes : ℕ → ℕ)
+        → IsStored (Encodes Describes memory) bytes list contents
+        → (AllShared memory footprint.sent × AllShared memory footprint.filled)
+          × (has_known_flags (by_list (fills, position)) word ≡ true)
+          × (find_vectored (fills, position) word bytes
+              ≡ some (
+                  with_loads
+                    (no_load, list)
+                    (transfer_of (vectored_row (fills, position)).name footprint)))
+  list_is_named position (int u32 (pos descriptor) ∷ ptr start ∷ int u64 (pos count) ∷ rest)
+        contents footprint holds found bytes stored =
+      let list = list_at start count in
+      let (options, are_options, more) = bind_found (options_in fills position rest) _ found in
+      let (is_own, is_known) =
+        is_no_report memory word fills position rest options holds are_options in
+      let (buffers, has_buffers, checked) = bind_found (buffers_in count contents) _ more in
+      let (is_valid, same) =
+        only_if_found (leb count 1024 && all (may_list fills list) buffers) _ checked in
+      let (are_theirs, shared) =
+        are_listed Describes memory bytes count contents buffers start.address has_buffers
+          λ i _ less at.
+            subst (λ it. Encodes Describes memory (contents i) (bytes it)) at (stored i less) in
+      rw (← same) (either_shared memory buffers fills shared, is_known,
+        rw (is_own, has_options position rest options holds are_options,
+          holds 0 (int u32 (pos descriptor)) omega refl, (holds 1 (ptr start) omega refl).0,
+          holds 2 (int u64 (pos count)) omega refl, are_theirs, same_test fills list buffers,
+          is_valid, same_sizes buffers, either_ranges fills [] buffers,
+          either_ranges fills buffers [], append-nil (ranges_of buffers),
+          append-nil (cond fills [] (ranges_of buffers))))
+  list_is_named _ _ _ footprint _ never _ _ = absurd (none-ne-some footprint never)

@@ -1,0 +1,768 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds a function's calls, and what inlining each may save.
+
+ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
+ghost { from Rattle.mir.specs.Left use bodies_left };
+ghost { from Rattle.mir.specs.Meaning use operand_of, rvalue_of };
+ghost {
+  from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, IsScoped, NamesOnly, below
+};
+ghost { from RattleLanguage.Proofs.Options use All };
+ghost { from RattleMirOptimizer.Promote.Reads use operands_of };
+ghost { from std.List use map };
+
+use super::cost::{call_cost, own_cost};
+use super::endings::{Ending, aborts_at_once, early_ending, ending_of, is_lesser_part, may_go_on};
+use super::told::{Moment, START, Tellings, Told};
+use super::turns::Turns;
+use crate::table::Table;
+use crate::walk::holds_bodies;
+use base::ItemId;
+use mir::{Body, BodyList, FunctionRef, List, Local, Operand, Rvalue, Statement};
+use mir_library::Hint;
+use std::collections::HashSet;
+
+/// What inlining may add at any call that isn't cold.
+const ADDED_COST: u32 = 28;
+
+/// The same in a shallow function.
+const SHALLOW_ADDED_COST: u32 = 12;
+
+/// The same on a way that seems to run seldom.
+const SELDOM_ADDED_COST: u32 = 15;
+
+/// The same in an arm that returns early.
+const PARTING_COST: u32 = 14;
+
+/// More for a copy of generic code, which is mostly small once it meets its caller.
+const INSTANCE_ADDS: u32 = 3;
+
+/// More for a callee with a loop, which gains from what its caller knows.
+const LOOP_ADDS: u32 = 6;
+
+/// More in a function that a loop leads to.
+const IN_LOOP_ADDS: u32 = 2;
+
+/// More in a function that several calls may inline.
+const IN_SHARED_ADDS: u32 = 2;
+
+/// What else it is taken to save, by where the call is and what it passes.
+const LOOP_SAVES: u32 = 100;
+
+/// The cost up to which a loop's turn is short. A longer one saves less in proportion.
+const SHORT_TURN: u32 = 600;
+
+const LEAF_SAVES: u32 = 10;
+
+/// More for a callee that hands its loan to no one, and is told something.
+const FREEING_SAVES: u32 = 60;
+
+const LENDING_SAVES: u32 = 25;
+
+const MARK_SAVES: u32 = 15;
+
+const CONSTANT_SAVES: u32 = 10;
+
+const ALL_CONSTANT_SAVES: u32 = 30;
+
+/// The most that is moved to a function's only call, outside a loop.
+const ONLY_CALL_COST: u32 = 500;
+
+/// The same where that makes no other call dearer.
+const LARGE_ONLY_CALL_COST: u32 = 900;
+
+/// The same if the call passes a known function, which the callee would call through a pointer.
+const HANDING_CALL_COST: u32 = 2000;
+
+/// What the calls in loops of a callee that has few may add between them.
+const FEW_IN_LOOPS_COST: u32 = 500;
+
+/// The same outside loops, for all but one.
+const FEW_CALLS_COST: u32 = 120;
+
+/// The dearest callee that counts as a loop's step.
+const MOST_STEP: u32 = 100;
+
+/// The rarity of what a function runs once.
+const OUTSIDE_LOOPS: u32 = 9;
+
+/// The rarity of one way of eight, outside loops.
+const RARE: u32 = 12;
+
+/// What a loop takes off it.
+pub const LOOP_STEPS: u32 = 3;
+
+/// An arm among many may still be the one that runs.
+const MOST_ARM_STEPS: u32 = 6;
+
+/// What inlining may save at one call.
+#[derive(Drop)]
+pub struct Site {
+    pub callee: ItemId,
+    pub cost: u32,
+    pub loops: u32,
+    /// Each step halves how often it seems to run.
+    pub rarity: u32,
+    /// The innermost loop around it, and what a turn of that costs, where that counts.
+    pub home: usize,
+    pub turn: u32,
+    /// It is in an arm of a branch, or comes after a return that may be common.
+    pub is_late: bool,
+    has_constant: bool,
+    is_all_constant: bool,
+    /// It passes the address of a stack variable, which a call keeps in memory.
+    pub lends: bool,
+    /// Which one, and whether a loop uses it.
+    pub lent: Local,
+    pub lends_to_loop: bool,
+    /// The loop itself loads or stores it.
+    pub lends_touched: bool,
+    pub is_cold: bool,
+    pub calls_nothing: bool,
+    /// The callee has neither a call nor a loop.
+    pub is_leaf: bool,
+    /// No loop leads to the caller.
+    pub runs_once: bool,
+    pub is_shallow: bool,
+    /// The function is seldom inlined itself, whatever it takes in.
+    pub is_in_large: bool,
+    /// It has only one call.
+    pub is_in_moved: bool,
+    /// What the callee and the caller add to the price that is worth paying.
+    pub more: u32,
+    /// It is in an arm that returns early, as one for an error does.
+    pub is_parting: bool,
+    /// What is known of each argument, or empty if nothing is.
+    pub told: Vec<Option<Told>>,
+}
+
+impl Site {
+    /// The highest price that is worth inlining for the call alone.
+    pub fn dearest_anywhere(&self, hint: Hint) -> u32 {
+        let by_mark = if hint.is_inline { MARK_SAVES } else { 0 };
+        if self.is_cold {
+            return self.cost;
+        }
+        self.cost
+            .saturating_add(self.added())
+            .saturating_add(by_mark)
+    }
+
+    pub fn arguments(&self) -> u32 {
+        self.cost.saturating_sub(call_cost(0))
+    }
+
+    pub fn weigh(&mut self, is_instance: bool, has_loop: bool, is_in_shared: bool) {
+        let by_kind = if is_instance { INSTANCE_ADDS } else { 0 };
+        let by_loop = if has_loop { LOOP_ADDS } else { 0 };
+        let by_place = if self.runs_once { 0 } else { IN_LOOP_ADDS };
+        let by_caller = if is_in_shared { IN_SHARED_ADDS } else { 0 };
+        self.more = by_kind + by_loop + by_place + by_caller;
+    }
+
+    fn added(&self) -> u32 {
+        self.added_by_place().saturating_add(self.more)
+    }
+
+    fn added_by_place(&self) -> u32 {
+        let by_depth = if self.is_shallow {
+            SHALLOW_ADDED_COST
+        } else {
+            ADDED_COST
+        };
+        if self.runs_once && self.rarity >= OUTSIDE_LOOPS {
+            SELDOM_ADDED_COST
+        } else if self.is_leaf {
+            by_depth + LEAF_SAVES
+        } else {
+            by_depth
+        }
+    }
+
+    pub fn dearest_parting(&self) -> u32 {
+        self.cost.saturating_add(PARTING_COST)
+    }
+
+    /// The same with what the arguments tell.
+    pub fn dearest_told(&self, hint: Hint) -> u32 {
+        let by_arguments = if self.is_cold {
+            0
+        } else if self.is_all_constant {
+            ALL_CONSTANT_SAVES
+        } else if self.has_constant {
+            CONSTANT_SAVES
+        } else {
+            0
+        };
+        self.dearest_anywhere(hint).saturating_add(by_arguments)
+    }
+
+    /// The same for a call that came along into a loop.
+    pub fn dearest_brought(&self, hint: Hint) -> u32 {
+        if self.lends_to_loop {
+            self.dearest(hint, false)
+        } else {
+            self.dearest_told(hint)
+        }
+    }
+
+    /// For a callee that has few calls.
+    pub fn dearest_of_few(&self, calls: u32) -> u32 {
+        if self.runs_each_turn() {
+            self.in_turn(FEW_IN_LOOPS_COST / calls.max(1))
+        } else if (self.is_leaf || self.is_usual()) && !self.runs_once {
+            let others = calls.saturating_sub(1).max(1);
+            self.cost.saturating_add(FEW_CALLS_COST / others)
+        } else {
+            0
+        }
+    }
+
+    pub fn runs_each_turn(&self) -> bool {
+        self.rarity <= OUTSIDE_LOOPS - LOOP_STEPS && !self.is_cold
+    }
+
+    /// The call runs as often as one loop turns, and the callee's own loops outweigh it.
+    pub fn is_leisurely(&self, callee_loops: u32) -> bool {
+        self.runs_once && self.loops <= 1 && callee_loops > 0
+    }
+
+    pub fn is_on_main_way(&self) -> bool {
+        self.rarity <= OUTSIDE_LOOPS && !(self.is_late || self.is_cold)
+    }
+
+    pub fn is_seldom(&self) -> bool {
+        let is_plain = self.loops == 0 && self.told.is_empty();
+        self.is_cold || (is_plain && (self.is_shallow || self.rarity >= RARE))
+    }
+
+    /// As an iterator's `next` does.
+    pub fn steps_loop(&self, price: u32) -> bool {
+        self.lends_to_loop && self.runs_each_turn() && price <= MOST_STEP
+    }
+
+    fn is_usual(&self) -> bool {
+        self.is_in_large && !(self.is_late || self.is_cold || self.is_shallow)
+    }
+
+    fn in_turn(&self, saved: u32) -> u32 {
+        if self.is_shallow {
+            return saved / 2;
+        }
+        if self.lends_touched {
+            return saved;
+        }
+        saved.saturating_mul(SHORT_TURN) / self.turn.max(SHORT_TURN)
+    }
+
+    /// The highest price that is worth inlining here. The caller's fuel limits it too.
+    pub fn dearest(&self, hint: Hint, is_only_call: bool) -> u32 {
+        let is_in_loop = self.rarity < OUTSIDE_LOOPS;
+        if hint.is_always() || (is_only_call && is_in_loop && !self.is_cold) {
+            return u32::MAX;
+        }
+        if self.is_cold {
+            return self.cost;
+        }
+
+        let by_loop = if self.lends_to_loop && self.calls_nothing && !self.told.is_empty() {
+            LOOP_SAVES + FREEING_SAVES
+        } else if self.lends_to_loop {
+            LOOP_SAVES
+        } else if is_in_loop {
+            LOOP_SAVES * (OUTSIDE_LOOPS - self.rarity).min(LOOP_STEPS) / LOOP_STEPS
+        } else {
+            0
+        };
+        let by_lending = if self.lends { LENDING_SAVES } else { 0 };
+        let by_place = self.in_turn(by_loop).max(by_lending);
+        let by_arguments = if self.is_all_constant {
+            ALL_CONSTANT_SAVES
+        } else if self.has_constant {
+            CONSTANT_SAVES
+        } else {
+            0
+        };
+        let by_mark = if hint.is_inline { MARK_SAVES } else { 0 };
+
+        let moved = if (self.is_in_large || self.is_in_moved) && !self.is_shallow {
+            LARGE_ONLY_CALL_COST
+        } else {
+            ONLY_CALL_COST
+        };
+        let saved = if is_only_call && self.told.contains(&Some(Told::Function)) {
+            HANDING_CALL_COST
+        } else if is_only_call {
+            moved >> self.rarity.saturating_sub(OUTSIDE_LOOPS + 1).min(3)
+        } else {
+            by_place
+                .saturating_add(by_arguments)
+                .saturating_add(by_mark)
+        };
+        self.cost.saturating_add(self.added()).saturating_add(saved)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Constant,
+    /// With how many loops had opened before it.
+    Storage(Local, u32),
+    Other,
+}
+
+/// The direct calls with no generic arguments, in order, the loops and the number of statements.
+pub fn sites_in(body: Body<'_>, locals: u32) -> (Vec<Site>, Turns, usize)
+    requires { IsScoped locals (body_of body) }
+{
+    let mut survey = Survey {
+        origins: Table::filled(locals, (Origin::Other, START)),
+        loops: 0,
+        has_returned: false,
+        told: Tellings::new(),
+        in_loops: HashSet::new(),
+        lent_in_loops: HashSet::new(),
+        kept: HashSet::new(),
+        sites: Vec::new(),
+        turns: Turns::new(),
+        statements: 0,
+    };
+    survey.function(body);
+
+    let Survey {
+        mut sites,
+        in_loops,
+        lent_in_loops,
+        kept,
+        turns,
+        statements,
+        ..
+    } = survey;
+    for site in sites.iter_mut() {
+        let may_leave = site.lends && !kept.contains(&site.lent);
+        site.lends_touched = may_leave && in_loops.contains(&site.lent);
+        site.lends_to_loop = site.lends_touched
+            || (may_leave && lent_in_loops.contains(&site.lent));
+    }
+    (sites, turns, statements)
+}
+
+#[derive(Drop)]
+struct Survey {
+    /// Each local's latest value, and when it got it.
+    origins: Table<(Origin, Moment)>,
+    loops: u32,
+    has_returned: bool,
+    told: Tellings,
+    /// The stack variables that loops load or store.
+    in_loops: HashSet<Local>,
+    /// Those that they lend to calls.
+    lent_in_loops: HashSet<Local>,
+    /// Those that are lent to calls that can't be inlined.
+    kept: HashSet<Local>,
+    sites: Vec<Site>,
+    turns: Turns,
+    statements: usize,
+}
+
+/// What lies around a body.
+#[derive(Clone, Copy)]
+struct Around {
+    loops: u32,
+    home: usize,
+    rarity: u32,
+    /// The rarity where the innermost loop starts, and the blocks inside that loop.
+    outside: u32,
+    blocks: u32,
+    /// A bit for each of those, from the innermost: what follows it leaves the loop.
+    leaving: u64,
+    is_cold: bool,
+    is_in_arm: bool,
+    /// It is an arm of a branch, which is cold if it aborts.
+    is_arm: bool,
+    is_parting: bool,
+    /// Another arm may go on where this one returns.
+    may_part: bool,
+    /// The arm or block around it, and whether it is a new one inside that.
+    scope: usize,
+    opens: bool,
+}
+
+impl Around {
+    fn inside(self, statement: &Statement<'_>, is_last: bool) -> Around {
+        let is_arm = matches!(statement, Statement::Cond(..) | Statement::Switch(..));
+        let is_loop = matches!(statement, Statement::Loop(_));
+        let is_block = matches!(statement, Statement::Block(_));
+        Around {
+            loops: self.loops.saturating_add(is_loop as u32),
+            rarity: self.rarity_inside(statement),
+            outside: if is_loop { self.rarity } else { self.outside },
+            blocks: if is_loop {
+                0
+            } else {
+                self.blocks.saturating_add(is_block as u32)
+            },
+            leaving: if is_loop {
+                0
+            } else if is_block {
+                self.leaving << 1 | is_last as u64
+            } else {
+                self.leaving
+            },
+            is_in_arm: self.is_in_arm || is_arm,
+            is_arm,
+            is_parting: self.is_parting && !is_loop,
+            may_part: may_go_on(statement),
+            opens: is_arm || is_block,
+            ..self
+        }
+    }
+
+    /// A loop is taken to run eight times, and each arm that stays in it as often as the others.
+    fn rarity_inside(self, statement: &Statement<'_>) -> u32 {
+        let staying = match statement {
+            Statement::Loop(_) => return self.rarity.saturating_sub(LOOP_STEPS),
+            Statement::Cond(_, on_true, on_false) => {
+                self.stays(on_true.clone()) as u32 + self.stays(on_false.clone()) as u32
+            }
+            Statement::Switch(_, arms, last) => {
+                let mut count = self.stays(last.clone()) as u32;
+                for arm in arms.clone() {
+                    count = count.saturating_add(self.stays(arm.body) as u32);
+                }
+                count
+            }
+            _ => 1,
+        };
+        let steps = u32::BITS - staying.saturating_sub(1).leading_zeros();
+        self.rarity.saturating_add(steps.min(MOST_ARM_STEPS))
+    }
+
+    fn is_hot(self) -> bool {
+        self.rarity < OUTSIDE_LOOPS && !self.is_cold
+    }
+
+    fn stays(self, arm: Body<'_>) -> bool {
+        !self.is_left_by(ending_of(arm))
+    }
+
+    /// Outside loops, an arm that returns is like any other.
+    fn is_left_by(self, ending: Ending) -> bool {
+        match ending {
+            Ending::Aborts => true,
+            Ending::Returns => self.loops > 0,
+            Ending::Exits(depth) => {
+                let is_marked = depth < u64::BITS && self.leaving >> depth & 1 == 1;
+                self.loops > 0 && (depth > self.blocks || is_marked)
+            }
+            Ending::GoesOn => false,
+        }
+    }
+
+    /// An arm that leaves its loop runs at most once for all the turns.
+    fn rarity_of(self, ending: Ending) -> u32 {
+        match ending {
+            Ending::Returns => self.rarity.max(OUTSIDE_LOOPS),
+            _ if self.is_left_by(ending) => self.rarity.max(self.outside),
+            _ => self.rarity,
+        }
+    }
+
+    /// Only what follows a block in a loop is read.
+    fn ending_after(self, statement: &Statement<'_>, rest: Body<'_>) -> Ending {
+        if self.loops > 0 && matches!(statement, Statement::Block(_)) {
+            early_ending(rest)
+        } else {
+            Ending::GoesOn
+        }
+    }
+
+    /// For what follows a statement that holds bodies.
+    fn after(self, statement: &Statement<'_>, rest: Body<'_>, ending: Ending) -> Around {
+        let may_leave = !matches!(statement, Statement::WithStorage(..));
+        Around {
+            rarity: self.rarity_of(ending),
+            is_cold: self.is_cold || (may_leave && aborts_at_once(rest)),
+            is_arm: false,
+            may_part: false,
+            opens: false,
+            ..self
+        }
+    }
+}
+
+impl Survey {
+    fn function(&mut self, body: Body<'_>)
+        requires { IsScoped (length self.old.origins) (body_of body) }
+    {
+        let mut later = BodyList::new();
+        let top = Around {
+            loops: 0,
+            home: 0,
+            rarity: OUTSIDE_LOOPS,
+            outside: OUTSIDE_LOOPS,
+            blocks: 0,
+            leaving: 0,
+            is_cold: false,
+            is_in_arm: false,
+            is_arm: false,
+            is_parting: false,
+            may_part: false,
+            scope: 0,
+            opens: false,
+        };
+        let (whole, mut half) = (body.clone(), None);
+        later.push(body, top);
+        while let Some((next, around)) = later.pop() {
+            let ending = if around.is_arm {
+                ending_of(next.clone())
+            } else {
+                Ending::GoesOn
+            };
+            // An arm with most of the code is the usual way.
+            let parts = around.may_part
+                && ending == Ending::Returns
+                && is_lesser_part(next.clone(), &whole, &mut half);
+            self.told.go_on(around.scope, around.opens);
+            let here = Around {
+                scope: self.told.now().scope,
+                rarity: around.rarity_of(ending),
+                is_cold: around.is_cold || ending == Ending::Aborts,
+                is_parting: around.is_parting || parts,
+                ..around
+            };
+            self.body(next, here, &mut later);
+        }
+    }
+
+    /// Stops after a statement that holds bodies, and leaves those and the rest for later.
+    fn body<'b>(&mut self, mut body: Body<'b>, around: Around, later: &mut BodyList<'b, Around>)
+        requires body { IsScoped (length self.old.origins) (body_of body) }
+        requires later {
+            All (λ it. IsScoped (length self.old.origins) it.0) (bodies_left later.old)
+        }
+        ensures same { length self.new.origins ≡ length self.old.origins }
+        ensures later {
+            All (λ it. IsScoped (length self.old.origins) it.0) (bodies_left later.new)
+        }
+    {
+        while let Some(statement) = &body.next() {
+            self.weigh(statement, around);
+            self.statement(statement, around);
+            if holds_bodies(statement) {
+                let ending = around.ending_after(statement, body.clone());
+                let after = around.after(statement, body.clone(), ending);
+                later.push(body, after);
+                let inside = self.inside(statement, around, around.is_left_by(ending));
+                return later.enter(statement, inside);
+            }
+        }
+    }
+
+    fn inside(&mut self, statement: &Statement<'_>, around: Around, is_last: bool) -> Around
+        ensures { self.new.origins ≡ self.old.origins }
+    {
+        let mut inside = around.inside(statement, is_last);
+        if matches!(statement, Statement::Loop(_)) {
+            inside.home = self.turns.open(around.home, around.rarity, inside.rarity);
+        }
+        inside
+    }
+
+    fn weigh(&mut self, statement: &Statement<'_>, around: Around)
+        ensures { self.new.origins ≡ self.old.origins }
+    {
+        self.statements = self.statements.saturating_add(1);
+        if around.home > 0 && !around.is_cold {
+            self.turns
+                .add(around.home, own_cost(statement), around.rarity);
+        }
+    }
+
+    #[inline]
+    fn statement(&mut self, statement: &Statement<'_>, around: Around)
+        requires { NamesOnly (below (length self.old.origins)) (statement_of statement.now) }
+        ensures { length self.new.origins ≡ length self.old.origins }
+    {
+        match statement {
+            Statement::Assign(target, rvalue) => {
+                self.told.assign(*target, rvalue);
+                let origin = self.result_of(rvalue);
+                self.note_use(self.read_by(rvalue), around);
+                self.set(*target, origin);
+            }
+            Statement::Store(place, value) => {
+                self.told.store(place, *value);
+                self.note_use(self.origin(place.pointer), around);
+            }
+            Statement::Call(target, callee, operands) => {
+                self.call(*target, callee, operands.clone(), around)
+            }
+            Statement::WithStorage(pointer, _, _) => {
+                self.set(*pointer, Origin::Storage(*pointer, self.loops))
+            }
+            Statement::Loop(_) => {
+                self.loops = self.loops.wrapping_add(1);
+                self.told.enter_loop();
+            }
+            Statement::Return(_) => self.has_returned |= !around.is_parting,
+            _ => {}
+        }
+    }
+
+    fn call(
+        &mut self,
+        target: Local,
+        callee: &FunctionRef<'_>,
+        operands: List<'_, Operand>,
+        around: Around,
+    )
+        requires target { target < length self.old.origins }
+        requires operands {
+            All (IsAllowed (below (length self.old.origins))) (map operand_of operands)
+        }
+        ensures { length self.new.origins ≡ length self.old.origins }
+    {
+        let origin = self.combined(operands.clone());
+        // A variable that one turn makes for a call isn't the loop's.
+        if let Origin::Storage(local, loops) = origin
+            && loops != self.loops
+            && around.is_hot()
+        {
+            self.lent_in_loops.insert(local);
+        }
+        if let FunctionRef::Function(id, generics) = callee
+            && generics.len() == 0
+        {
+            let has_constant = self.has_constant(operands.clone());
+            self.sites.push(Site {
+                callee: *id,
+                cost: call_cost(operands.len()),
+                loops: around.loops,
+                rarity: around.rarity,
+                home: around.home,
+                turn: 0,
+                is_late: around.is_in_arm || self.has_returned,
+                has_constant,
+                is_all_constant: has_constant && origin == Origin::Constant,
+                lends: matches!(origin, Origin::Storage(..)),
+                lent: if let Origin::Storage(it, _) = origin {
+                    it
+                } else {
+                    0
+                },
+                lends_to_loop: false,
+                lends_touched: false,
+                is_cold: around.is_cold,
+                calls_nothing: false,
+                is_leaf: false,
+                runs_once: false,
+                is_shallow: false,
+                is_in_large: false,
+                is_in_moved: false,
+                more: 0,
+                is_parting: around.is_parting,
+                told: self.told.of_all(operands.clone()),
+            });
+        } else if let Origin::Storage(local, _) = origin {
+            self.kept.insert(local);
+        }
+        self.told.call(target, operands.clone());
+        self.set(
+            target,
+            if origin == Origin::Constant && operands.len() == 0 {
+                origin
+            } else {
+                Origin::Other
+            },
+        );
+    }
+
+    fn note_use(&mut self, origin: Origin, around: Around)
+        ensures { self.new.origins ≡ self.old.origins }
+    {
+        if let Origin::Storage(local, _) = origin
+            && around.is_hot()
+        {
+            self.in_loops.insert(local);
+        }
+    }
+
+    fn read_by(&self, rvalue: &Rvalue<'_>) -> Origin
+        requires {
+            All (IsAllowed (below (length self.now.origins))) (operands_of (rvalue_of rvalue.now))
+        }
+    {
+        match rvalue {
+            Rvalue::Load(place) => self.origin(place.pointer),
+            _ => Origin::Other,
+        }
+    }
+
+    fn set(&mut self, local: Local, origin: Origin)
+        requires { local < length self.old.origins }
+        ensures { length self.new.origins ≡ length self.old.origins }
+    {
+        self.origins.put(local, (origin, self.told.now()));
+    }
+
+    /// A constant from before a loop is likely a counter's first value, and one from an arm is one of two.
+    fn origin(&self, operand: Operand) -> Origin
+        requires { IsAllowed (below (length self.now.origins)) (operand_of operand) }
+    {
+        let Operand::Copy(local) = operand else {
+            return Origin::Constant;
+        };
+        match self.origins.item(local) {
+            (Origin::Constant, then) if !self.told.holds_since(then) => Origin::Other,
+            (origin, _) => origin,
+        }
+    }
+
+    fn has_constant(&self, mut operands: List<'_, Operand>) -> bool
+        requires { All (IsAllowed (below (length self.now.origins))) (map operand_of operands) }
+    {
+        while let Some(operand) = operands.next() {
+            if self.origin(operand) == Origin::Constant {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn combined(&self, mut operands: List<'_, Operand>) -> Origin
+        requires { All (IsAllowed (below (length self.now.origins))) (map operand_of operands) }
+    {
+        let mut all = Origin::Constant;
+        while let Some(operand) = operands.next() {
+            match self.origin(operand) {
+                Origin::Storage(it, loops) => return Origin::Storage(it, loops),
+                Origin::Other => all = Origin::Other,
+                Origin::Constant => {}
+            }
+        }
+        all
+    }
+
+    fn result_of(&self, rvalue: &Rvalue<'_>) -> Origin
+        requires {
+            All (IsAllowed (below (length self.now.origins))) (operands_of (rvalue_of rvalue.now))
+        }
+    {
+        match rvalue {
+            Rvalue::SizeOf(_)
+            | Rvalue::AlignOf(_)
+            | Rvalue::ConstValue(_)
+            | Rvalue::TablePointer(_)
+            | Rvalue::FunctionPointer(_) => Origin::Constant,
+            Rvalue::Operand(operand) | Rvalue::Cast(_, _, operand) | Rvalue::Unary(_, _, operand) =>
+                self.origin(*operand),
+            Rvalue::AddressOf(place) => self.origin(place.pointer),
+            Rvalue::Binary(_, _, left, right) => self.combined(List::new(&[*left, *right])),
+            Rvalue::Construct(_, _, fields) => self.combined(fields.clone()),
+            _ => Origin::Other,
+        }
+    }
+}

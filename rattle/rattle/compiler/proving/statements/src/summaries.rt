@@ -1,0 +1,566 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The summaries that a crate's statements read.
+
+ghost {
+  from Rattle.statements.specs.Summaries use AreSummarized, HasSummary, IsSummarized, KeepsSummaries
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::closures::paths::PathBody;
+use crate::error::if_supported;
+use crate::names::part_name;
+use crate::{Error, MarkerRule, PinSource, Summary};
+use base::{ItemId, Name};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{ClosedItems, FullName, FunctionRef, Item, ItemKind, ItemRef, Items, KindRef};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conjuncts {
+    OnlyTriples,
+    /// Its author has to prove some by hand.
+    WithOthers,
+}
+
+/// A summary has this word, with its index, for each type parameter that may dangle.
+const DANGLING: &str = "may_dangle-";
+
+/// A type's summary has one for each source of a pinned state.
+fn pin_word(source: PinSource) -> Name {
+    match source {
+        PinSource::Owns => Name::new("pinned"),
+        PinSource::Parameter(index) => Name::new(&format!("pinned-{index}")),
+    }
+}
+
+/// Of every function and trait in a crate and the crates below it, and of what has `uses`.
+#[derive(Drop)]
+pub struct Summaries {
+    by_id: BTreeMap<ItemId, Summary>,
+    /// Only of the crate's own functions, since callers see just the rules.
+    specs: BTreeMap<ItemId, Conjuncts>,
+    /// What `uses.rt` infers.
+    needed: BTreeMap<ItemId, Vec<FullName>>,
+    /// The recursive types whose fields clauses can't see. Private fields may be the reason.
+    unseen: BTreeSet<ItemId>,
+    /// Of every crate, since private fields may close a ring.
+    in_rings: BTreeSet<ItemId>,
+    /// The crate's generic types that another recurs through, as an argument.
+    pub(crate) carriers: BTreeSet<ItemId>,
+    marker_rules: BTreeMap<ItemId, MarkerRule>,
+    /// Of other crates' structs that have public fields too.
+    private_fields: BTreeMap<ItemId, Vec<Name>>,
+    /// A type, and the position of an argument that its fields put in a function pointer.
+    unvarying: BTreeSet<(ItemId, usize)>,
+    /// The types of any crate whose `specs/` export `X-integers`.
+    one_integer: BTreeSet<ItemId>,
+    /// One of the crate's types, with the positions of a variant and a field that its invariant may read.
+    constrained: BTreeSet<(ItemId, (usize, usize))>,
+    /// The ghost fields of each such variant, for messages.
+    invariant_texts: BTreeMap<(ItemId, usize), String>,
+    /// Of the crate's closures that are a function's path.
+    path_bodies: BTreeMap<ItemId, PathBody>,
+    /// Of those whose contracts are read off their bodies.
+    inferred_members: BTreeMap<ItemId, crate::Inferred>,
+    /// Of the functions that the crate's closures are made of.
+    unused_bounds: BTreeMap<ItemId, Vec<u32>>,
+    outliving: BTreeMap<ItemId, Vec<u32>>,
+    /// Of the crate's closures.
+    changed_captures: BTreeMap<ItemId, Vec<u32>>,
+    /// Of each closure's `call_mut` that keeps a capture.
+    kept: BTreeMap<ItemId, crate::Kept>,
+    /// Of the crate's derived impls of `Drop`.
+    by_fields: BTreeMap<ItemId, crate::ByFields>,
+    /// Each trait's impls, if the crate derives `Debug`.
+    pub(crate) impls: BTreeMap<ItemId, Vec<ItemId>>,
+    /// What failed for good in a pass that runs before its item is stated.
+    failures: BTreeMap<ItemId, Error>,
+    /// The ghost members that the crate's `specs/Impls.antt` gives, like `impl-Not-for-Flags-gives`.
+    pub specified: BTreeSet<Name>,
+}
+
+impl Summaries {
+    pub fn new() -> Self {
+        Summaries {
+            by_id: BTreeMap::new(),
+            specs: BTreeMap::new(),
+            needed: BTreeMap::new(),
+            unseen: BTreeSet::new(),
+            in_rings: BTreeSet::new(),
+            carriers: BTreeSet::new(),
+            marker_rules: BTreeMap::new(),
+            private_fields: BTreeMap::new(),
+            unvarying: BTreeSet::new(),
+            one_integer: BTreeSet::new(),
+            constrained: BTreeSet::new(),
+            invariant_texts: BTreeMap::new(),
+            path_bodies: BTreeMap::new(),
+            inferred_members: BTreeMap::new(),
+            unused_bounds: BTreeMap::new(),
+            outliving: BTreeMap::new(),
+            changed_captures: BTreeMap::new(),
+            kept: BTreeMap::new(),
+            by_fields: BTreeMap::new(),
+            impls: BTreeMap::new(),
+            failures: BTreeMap::new(),
+            specified: BTreeSet::new(),
+        }
+    }
+
+    pub fn insert(&mut self, id: ItemId, summary: Summary)
+        ensures has { HasSummary self.new id }
+        ensures keeps { KeepsSummaries self.old self.new }
+    {
+        self.by_id.insert(id, summary);
+    }
+
+    /// Adds what a method has from its trait's starred clauses or spec.
+    pub(crate) fn inherit(&mut self, id: ItemId, declared: ItemId) {
+        let Some(mut own) = self.by_id.remove(&id) else {
+            return;
+        };
+        if let Some(given) = self.by_id.get(&declared) {
+            own.has_starred = own.has_starred || given.has_starred;
+            own.has_starred_requires = own.has_starred_requires || given.has_starred_requires;
+            if given.has_guarantees {
+                own.has_guarantees = true;
+                own.has_limit = given.has_limit;
+                own.may_be_total = given.may_be_total;
+            }
+        }
+        self.by_id.insert(id, own);
+    }
+
+    pub fn insert_unseen(&mut self, types: &[ItemId]) {
+        self.unseen.extend(types.iter().copied());
+    }
+
+    pub fn is_unseen(&self, ty: ItemId) -> bool {
+        self.unseen.contains(&ty)
+    }
+
+    pub fn insert_in_rings(&mut self, types: &[ItemId]) {
+        self.in_rings.extend(types.iter().copied());
+    }
+
+    pub fn is_in_a_ring(&self, ty: ItemId) -> bool {
+        self.in_rings.contains(&ty)
+    }
+
+    pub fn insert_marker_rule(&mut self, ty: ItemId, rule: MarkerRule) {
+        self.marker_rules.insert(ty, rule);
+    }
+
+    pub fn marker_rule(&self, ty: ItemId) -> Option<&MarkerRule> {
+        self.marker_rules.get(&ty)
+    }
+
+    /// The item's statement will fail with this.
+    pub fn insert_failure(&mut self, item: ItemId, error: Error) {
+        self.failures.insert(item, error);
+    }
+
+    /// It is `None` for any error, and keeps one that the item can't do without reporting.
+    pub(crate) fn unless_failed<T: Drop>(
+        &mut self,
+        item: ItemId,
+        outcome: Result<T, Error>,
+    ) -> Option<T> {
+        match if_supported(outcome) {
+            Ok(found) => found,
+            Err(error) => {
+                self.insert_failure(item, error);
+                None
+            }
+        }
+    }
+
+    pub fn check_passes(&self, item: ItemId) -> Result<(), Error> {
+        match self.failures.get(&item) {
+            Some(error) => Err(*error),
+            None => Ok(()),
+        }
+    }
+
+    pub fn insert_private_fields(&mut self, ty: ItemId, names: Vec<Name>) {
+        self.private_fields.insert(ty, names);
+    }
+
+    /// Whether its crate lets others open it. There may still be no names, if its last field is public.
+    pub fn knows_private_fields(&self, ty: ItemId) -> bool {
+        self.private_fields.contains_key(&ty)
+    }
+
+    /// As a clause names them. They follow the public ones.
+    pub fn private_fields(&self, ty: ItemId) -> &[Name] {
+        match self.private_fields.get(&ty) {
+            Some(names) => names.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// Returns whether it is new.
+    pub fn insert_unvarying(&mut self, ty: ItemId, position: usize) -> bool {
+        self.unvarying.insert((ty, position))
+    }
+
+    pub fn is_unvarying(&self, ty: ItemId, position: usize) -> bool {
+        self.unvarying.contains(&(ty, position))
+    }
+
+    pub fn insert_one_integer(&mut self, ty: ItemId) {
+        self.one_integer.insert(ty);
+    }
+
+    pub fn is_one_integer(&self, ty: ItemId) -> bool {
+        self.one_integer.contains(&ty)
+    }
+
+    pub(crate) fn insert_constrained(&mut self, ty: ItemId, variant: usize, field: usize) {
+        self.constrained.insert((ty, (variant, field)));
+    }
+
+    /// Fields count in written order.
+    pub fn is_constrained(&self, ty: ItemId, variant: usize, field: usize) -> bool {
+        self.constrained.contains(&(ty, (variant, field)))
+    }
+
+    pub(crate) fn insert_invariant_text(&mut self, ty: ItemId, variant: usize, text: String) {
+        self.invariant_texts.insert((ty, variant), text);
+    }
+
+    /// Another crate's type has none.
+    pub fn invariant_text(&self, ty: ItemId, variant: usize) -> Option<&String> {
+        self.invariant_texts.get(&(ty, variant))
+    }
+
+    pub(crate) fn insert_path_body(&mut self, closure: ItemId, body: PathBody) {
+        self.path_bodies.insert(closure, body);
+    }
+
+    pub(crate) fn path_body(&self, closure: ItemId) -> Option<&PathBody> {
+        self.path_bodies.get(&closure)
+    }
+
+    pub(crate) fn insert_inferred_members(&mut self, closure: ItemId, members: crate::Inferred) {
+        self.inferred_members.insert(closure, members);
+    }
+
+    pub(crate) fn inferred_members(&self, closure: ItemId) -> Option<crate::Inferred> {
+        self.inferred_members.get(&closure).copied()
+    }
+
+    pub(crate) fn insert_kept(&mut self, method: ItemId, kept: crate::Kept) {
+        self.kept.insert(method, kept);
+    }
+
+    pub fn kept(&self, method: ItemId) -> Option<&crate::Kept> {
+        self.kept.get(&method)
+    }
+
+    pub fn insert_changed_captures(&mut self, closure: ItemId, captures: Vec<u32>) {
+        self.changed_captures.insert(closure, captures);
+    }
+
+    /// Whether a closure's body only reads this capture.
+    pub(crate) fn only_reads(&self, closure: ItemId, capture: u32) -> bool {
+        matches!(self.changed_captures.get(&closure), Some(changed) if !changed.contains(&capture))
+    }
+
+    pub fn insert_unused_bounds(&mut self, function: ItemId, parameters: Vec<u32>) {
+        self.unused_bounds.insert(function, parameters);
+    }
+
+    pub(crate) fn insert_dangling(&mut self, function: ItemId, parameter: u32) {
+        if let Some(mut summary) = self.by_id.remove(&function) {
+            summary
+                .written
+                .push(Name::new(&format!("{DANGLING}{parameter}")));
+            self.by_id.insert(function, summary);
+        }
+    }
+
+    /// The parameters that a closure's method has from the function around it, and never uses.
+    pub(crate) fn unused_by_closure(&self, method: ItemId) -> Option<&[u32]> {
+        Some(self.unused_bounds.get(&method)?.as_slice())
+    }
+
+    /// The parameters whose methods or tokens its contract leaves out.
+    pub fn unused_bounds(&self, function: ItemId) -> Vec<u32> {
+        let mut all = self.unused_by_closure(function).unwrap_or(&[]).to_vec();
+        all.append(&mut self.dangling(function));
+        all
+    }
+
+    /// The type parameters that it or its impl marks `#[may_dangle]`.
+    pub fn dangling(&self, function: ItemId) -> Vec<u32> {
+        let mut all = Vec::new();
+        if let Some(summary) = self.by_id.get(&function) {
+            for word in &summary.written {
+                if let Some(number) = word.as_str().strip_prefix(DANGLING)
+                    && let Ok(parameter) = number.parse::<u32>()
+                {
+                    all.push(parameter);
+                }
+            }
+        }
+        all
+    }
+
+    pub fn insert_outliving(&mut self, function: ItemId, lifetime: u32) {
+        let mut all = self.outliving(function);
+        all.push(lifetime);
+        self.outliving.insert(function, all);
+    }
+
+    /// A closure's lifetimes that its body needs to outlive one that each call picks.
+    pub fn outliving(&self, function: ItemId) -> Vec<u32> {
+        match self.outliving.get(&function) {
+            Some(lifetimes) => lifetimes.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn insert_spec(&mut self, id: ItemId, conjuncts: Conjuncts) {
+        self.specs.insert(id, conjuncts);
+    }
+
+    pub(crate) fn insert_uses(&mut self, user: ItemId, uses: Vec<FullName>) {
+        let known = self.by_id.remove(&user);
+        let mut summary = known.unwrap_or(Summary::of_trait(Vec::new()));
+        summary.uses = uses;
+        self.by_id.insert(user, summary);
+    }
+
+    pub(crate) fn insert_reader_of_ends(&mut self, ty: ItemId) {
+        let known = self.by_id.remove(&ty);
+        let mut summary = known.unwrap_or(Summary::of_trait(Vec::new()));
+        summary.written.push(Name::new("reads_ends"));
+        self.by_id.insert(ty, summary);
+    }
+
+    /// See `data/ends.rt`.
+    pub(crate) fn reads_ends(&self, ty: ItemId) -> bool {
+        match self.by_id.get(&ty) {
+            Some(it) => it.written.iter().any(|word| word.as_str() == "reads_ends"),
+            None => false,
+        }
+    }
+
+    /// Returns whether it is new.
+    pub(crate) fn insert_pin_source(&mut self, ty: ItemId, source: PinSource) -> bool {
+        if self.has_pin_source(ty, source) {
+            return false;
+        }
+        let known = self.by_id.remove(&ty);
+        let mut summary = known.unwrap_or(Summary::of_trait(Vec::new()));
+        summary.written.push(pin_word(source));
+        self.by_id.insert(ty, summary);
+        true
+    }
+
+    pub fn has_pin_source(&self, ty: ItemId, source: PinSource) -> bool {
+        matches!(self.by_id.get(&ty), Some(it) if it.written.contains(&pin_word(source)))
+    }
+
+    /// A closure's method gets its list when it is summarized.
+    pub(crate) fn insert_needed(&mut self, needed: BTreeMap<ItemId, Vec<FullName>>) {
+        for (id, locals) in &needed {
+            if let Some(mut summary) = self.by_id.remove(id) {
+                summary.uses = locals.clone();
+                self.by_id.insert(*id, summary);
+            }
+        }
+        self.needed = needed;
+    }
+
+    pub(crate) fn inferred_for(&self, id: ItemId) -> Vec<FullName> {
+        self.needed.get(&id).cloned().unwrap_or(Vec::new())
+    }
+
+    /// Naming a thread local or a type needs nothing.
+    pub fn needed_by(&self, items: ClosedItems<'_>, id: ItemId) -> &[FullName] {
+        match items.find(id) {
+            Some(item) if matches!(item.kind(), KindRef::ThreadLocal(_) | KindRef::Type(_)) => &[],
+            _ => self.used_by(id),
+        }
+    }
+
+    /// Those that a function's contract lists.
+    pub fn asked_by(&self, function: ItemId) -> &[FullName] {
+        match self.by_id.get(&function) {
+            Some(summary) if !summary.states_alive() => summary.uses.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn used_by(&self, id: ItemId) -> &[FullName] {
+        match self.by_id.get(&id) {
+            Some(summary) => summary.uses.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// Of a function's `spec { λ run. .. }`, if it has one.
+    pub fn conjuncts(&self, id: ItemId) -> Option<Conjuncts> {
+        self.specs.get(&id).copied()
+    }
+
+    /// A type has one only if it has ghost fields. Its `ghosts` are the variants that do.
+    pub fn of_type(&self, id: ItemId) -> Option<&Summary> {
+        self.by_id.get(&id).filter(|it| !it.ghosts.is_empty())
+    }
+
+    /// It lists no field, unless this is a derived `Drop` of the crate's own.
+    pub fn by_fields(&self, implementation: ItemId) -> crate::ByFields {
+        match self.by_fields.get(&implementation) {
+            Some(it) => it.clone(),
+            None => crate::ByFields::none(),
+        }
+    }
+
+    pub(crate) fn set_by_fields(&mut self, implementation: ItemId, it: crate::ByFields) {
+        self.by_fields.insert(implementation, it);
+    }
+
+    pub fn is_specified(&self, implementation: ItemRef<'_>, member: &str) -> bool {
+        let name = part_name(implementation.path(), member);
+        self.specified.contains(&Name::new(&name))
+    }
+
+    /// Whether an author wrote the impl, and left this ghost member to its trait.
+    pub fn keeps_default(&self, implementation: ItemId, member: &str) -> bool {
+        match self.by_id.get(&implementation) {
+            Some(it) => it.ghosts.iter().any(|kept| kept.name.as_str() == member),
+            None => false,
+        }
+    }
+
+    pub fn find(&self, id: ItemId) -> Option<&Summary>
+        ensures { IfSome result λ _. HasSummary self.now id }
+    {
+        self.by_id.get(&id)
+    }
+
+    /// Of a function or a trait. A crate below gives only those that other crates can reach.
+    pub fn required(&self, id: ItemId) -> Result<&Summary, Error>
+        ensures { IfOk result λ _. HasSummary self.now id }
+    {
+        self.find(id).ok_or(Error::NoSummary)
+    }
+
+    pub fn known(&self, id: ItemId) -> &Summary
+        requires { HasSummary self.now id }
+    {
+        self.by_id.get(&id).unwrap()
+    }
+}
+
+/// Items with their summaries. Only one that has no statement may lack its own.
+#[derive(Clone, Copy)]
+pub struct Summarized<'a> {
+    items: ClosedItems<'a>,
+    summaries: &'a Summaries,
+    unstated: &'a BTreeSet<ItemId>,
+    ghost are_summarized: { AreSummarized summaries.now unstated.now items.items.now },
+}
+
+impl<'a> Summarized<'a> {
+    /// This reads every item. It gives the first that lacks its summary.
+    pub fn new(
+        items: ClosedItems<'a>,
+        summaries: &'a Summaries,
+        unstated: &'a BTreeSet<ItemId>,
+    ) -> Result<Self, &'a Item> {
+        check_all(items.get(), summaries, unstated)?;
+        Ok(Summarized {
+            items,
+            summaries,
+            unstated,
+        })
+    }
+
+    /// It is `None` unless the item is a function or a trait, and has a statement.
+    pub fn find(self, id: ItemId) -> Option<&'a Summary> {
+        let item = self.items.get().find(id)?;
+        match item.kind() {
+            ItemKind::Function(_) | ItemKind::Trait(_) if !self.unstated.contains(&item.id()) =>
+                Some(self.summaries.known(item.id())),
+            _ => None,
+        }
+    }
+
+    /// The same for a function, with its handle.
+    pub fn function(self, id: ItemId) -> Option<(FunctionRef<'a>, &'a Summary)> {
+        let item = self.items.find(id)?.get();
+        match item.kind() {
+            ItemKind::Function(_) if !self.unstated.contains(&item.id()) => Some((
+                self.items.function(id),
+                self.summaries.known(item.id()),
+            )),
+            _ => None,
+        }
+    }
+}
+
+fn check_all<'a>(
+    items: &'a Items,
+    summaries: &Summaries,
+    unstated: &BTreeSet<ItemId>,
+) -> Result<(), &'a Item>
+    ensures { OnOk result (AreSummarized summaries.now unstated.now items.now) }
+{
+    for library in items.libraries() {
+        check_each(library.items(), summaries, unstated)?;
+    }
+    check_each(items.added(), summaries, unstated)?;
+    Ok(())
+}
+
+fn check_each<'a>(
+    listed: &'a [Item],
+    summaries: &Summaries,
+    unstated: &BTreeSet<ItemId>,
+) -> Result<(), &'a Item>
+    ensures { OnOk result (All (IsSummarized summaries.now unstated.now) listed.now) }
+{
+    for item in listed {
+        if !is_summarized(item, summaries, unstated) {
+            return Err(item);
+        }
+    }
+    Ok(())
+}
+
+fn is_summarized(item: &Item, summaries: &Summaries, unstated: &BTreeSet<ItemId>) -> bool
+    ensures { IsTrue result → IsSummarized summaries.now unstated.now item.now }
+{
+    !matches!(item.kind(), ItemKind::Function(_) | ItemKind::Trait(_))
+        || unstated.contains(&item.id())
+        || summaries.find(item.id()).is_some()
+}
+
+/// The fields of a trait's `Members`, but for `is-large`.
+pub fn member_names(summaries: &Summaries, of: types::TraitRef<'_>) -> Result<Vec<String>, Error> {
+    let mut names: Vec<String> = summaries
+        .required(of.id())?
+        .ghosts
+        .iter()
+        .map(|it| String::from(it.name.as_str()))
+        .collect();
+    for method in of.methods() {
+        if !crate::is_generic_method(method) && !method.is_supplied() {
+            names.push(format!("{}-total_if", method.item().name()));
+            names.push(format!("{}-allows", method.item().name()));
+        }
+    }
+    for method in &crate::markable_methods(of) {
+        names.push(format!("{}-total_if", method.item().name()));
+        names.push(format!("{}-allows", method.item().name()));
+    }
+    Ok(names)
+}

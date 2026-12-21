@@ -1,0 +1,458 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Intrinsics that call the runtime.
+
+pub mod Words
+pub mod Calling
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Running use Goal
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_of_represents, represents_of_holds
+from RattleDenotation.Context use as_number, as_usize
+from RattleDenotation.Denotation use Flow, finish_with, run_action
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleDenotation.Intrinsics use as_callee, intrinsic_action
+from RattleDenotation.Operations use Builtin, Invocation, Request, on_memory, on_world
+from RattleFunction.Operations use calls_system_with_six, maps, remaps, spawns, unmaps, waits, wakes
+from RattleFunction.Processor use Routine
+from RattleIntegers.Integer use pos
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits_iff
+from RattleLanguage.Syntax use
+    IntTy, Intrinsic, Local, Operand, Ty, assign, constant, intrinsic, local_types, map_pages,
+    remap_pages, spawn, system_call, u32, u64, unmap_pages, wait, wake
+from RattleLanguage.Target use has_intrinsic, signed_word, unsigned_word
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Pointer, Value, bool, eqb_IntTy, int, ptr, to_function, unit
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
+from RattleMini.Code use Code
+from RattleMini.Control use in_words, intrinsic_code, routine_named
+from RattleMini.Frames use Home
+from RattleMini.Statements.Calls use Passed, a_number, address_at, as_word, routine_call, word_at
+from RattleMiniProof.Activation.Changes use is_ordered
+from RattleMiniProof.Activation.Trees use if_found, if_passes, no_action, regrouped
+from RattleMiniProof.Control.Claims use GoesOn, IsAt, IsRunBy, statement_tree
+from RattleMiniProof.Control.Passing use IsInWord, context_is_for_x86, word_for
+from RattleMiniProof.Control.Routines.Calling use calling
+from RattleMiniProof.Control.Routines.Words use AreWords, traverse-take, with_more, words_found
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, At, Described, Heap, IsFrame, Ready, Scope
+from RattleMiniProof.Machine.Placed use past
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsRoutine : Intrinsic → Type 0
+IsRoutine map_pages = Unit
+IsRoutine unmap_pages = Unit
+IsRoutine remap_pages = Unit
+IsRoutine spawn = Unit
+IsRoutine wait = Unit
+IsRoutine wake = Unit
+IsRoutine (system_call _) = Unit
+IsRoutine _ = ⊥
+
+number_found :
+    (ty : IntTy) (value : Value) (n : ℕ) → as_number ty value ≡ some n → value ≡ int ty (pos n)
+number_found ty (int own (pos m)) n found =
+    let (is_own, same) = only_if_found (eqb_IntTy own ty) m found in
+    ap (λ it. int it (pos m)) (eq_of_eqb_IntTy own ty is_own) ∙ ap (λ it. int ty (pos it)) same
+number_found ty _ n found = absurd (cc only found)
+
+callee_found : (entry : Value) (callee : Callee)
+    → as_callee entry ≡ some callee
+    → (origin : ℕ) × (entry ≡ ptr
+          (record { address = origin; provenance = to_function origin callee }))
+callee_found (ptr record { address = address; provenance = to_function origin own }) callee found =
+    let (is_origin, same) = only_if_found (eqb address origin) own found in
+    let is_address : address ≡ origin = grind_qf only is_origin in
+    (origin,
+      ap (λ n. ptr (record { address = n; provenance = to_function origin own })) is_address
+        ∙ ap (λ it. ptr (record { address = origin; provenance = to_function origin it })) same)
+callee_found _ _ found = absurd (cc only found)
+
+take_is_short : {A : Type 0} (count : ℕ) (list : List A) → length (take count list) ≤ count
+take_is_short zero _ = omega
+take_is_short (suc _) [] = omega
+take_is_short (suc count) (_ ∷ rest) = omega only (take_is_short count rest)
+
+no_more : {A : Type 0} (list : List A) → append list [] ≡ list
+no_more [] = refl
+no_more (first ∷ rest) = ap (λ it. first ∷ it) (no_more rest)
+
+mod _ {linked : Linked} (this : Activation linked) where
+  usize_found :
+      (value : Value) (n : ℕ) → as_usize this.context value ≡ some n → value ≡ int u64 (pos n)
+  usize_found value n found = number_found u64 value n (
+      subst (λ target. as_number (unsigned_word target) value ≡ some n) (context_is_for_x86 this)
+        found)
+
+  is_a_word : (bytes : ℕ → ℕ) (it : Passed) → word_for this bytes it < 2 ^ 64
+  is_a_word bytes (word_at _) = omega only (load-lt 8 _ bytes)
+  is_a_word _ (address_at _) = omega only (is_ordered this).is_low
+  is_a_word _ (a_number _) = omega
+
+  mod _ (memory : Memory) where
+    address_is_number : (pointer : Pointer) (word : ℕ)
+        → word < 2 ^ 64
+        → IsInWord this memory (ptr pointer) word
+        → IsInWord this memory (int u64 (pos pointer.address)) word
+    address_is_number pointer word is_small holds =
+        let same =
+          (represents_of_holds this.context.declarations (context_is_for_x86 this) (Described this)
+            memory word (ptr pointer) _ refl is_small holds).1 in
+        holds_of_represents this.context.declarations (context_is_for_x86 this) (Described this)
+          memory word (int u64 (pos pointer.address))
+          ((fits_iff u64 (pos pointer.address)).1 (omega only (is_small, same)),
+            omega only (is_small, same), tt)
+
+    no_timeout : (bytes : ℕ → ℕ)
+        → AreWords this memory bytes [ a_number 0, a_number 0 ] [ bool false, int u64 (pos 0) ]
+    no_timeout _ =
+        let holds =
+          holds_of_represents this.context.declarations (context_is_for_x86 this) (Described this)
+            memory 0 in
+        ((tt, holds (bool false) refl, refl), ((tt, holds (int u64 (pos 0)) (refl, refl, tt), refl),
+          tt))
+
+    all_of_them : (bytes : ℕ → ℕ)
+        → AreWords this memory bytes [ a_number (2 ^ 32 - 1) ] [ int u32 (pos (2 ^ 32 - 1)) ]
+    all_of_them _ = ((tt,
+          holds_of_represents this.context.declarations (context_is_for_x86 this) (Described this)
+            memory (2 ^ 32 - 1) (int u32 (pos (2 ^ 32 - 1))) (refl, refl, tt),
+          refl),
+        tt)
+
+    first_is_number : (bytes : ℕ → ℕ) (passed : List Passed) (pointer : Pointer) (rest : List Value)
+        → AreWords this memory bytes passed (ptr pointer ∷ rest)
+        → AreWords this memory bytes passed (int u64 (pos pointer.address) ∷ rest)
+    first_is_number _ [] _ _ never = absurd never
+    first_is_number bytes (it ∷ _) pointer _ words =
+        ((words.0.0, address_is_number pointer _ (is_a_word bytes it) words.0.1, refl), words.1)
+
+mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.host))
+    (scope : Scope this) (locals : Locals) (h : Heap) (target : Local) (home : Home)
+    (is_home : this.plan.home target ≡ some home) (rest : Flow → Computation) (from : ℕ) (s : Core)
+    (ready : Ready this scope locals h.memory s) where
+  abbrev next : Value → Computation
+  next value = finish_with this.context (local_types this.f) locals target value >>= rest
+
+  abbrev Operates : Intrinsic → List Value → Type 0
+  Operates name values =
+      At this goal scope.frames (run_action (intrinsic_action this.context name values) >>= next) h
+        from s
+
+  abbrev Gives : List Passed → List Value → Type 0
+  Gives passed values =
+      (bytes : ℕ → ℕ)
+      → IsFrame this scope locals h.memory bytes
+      → ((a : ℕ) → bytes a < 256)
+      → AreWords this h.memory bytes passed values
+
+  -- The code calls this routine, with these values.
+  record Calls (symbol : Runtime) (values : List Value) : Type 0 where
+    passed : List Passed
+    is_at : IsAt this (routine_call this.context this.plan this.host.places symbol passed home) from
+    goes_on :
+        GoesOn this goal scope
+          (past (routine_call this.context this.plan this.host.places symbol passed home) from)
+          rest
+    gives : Gives passed values
+
+  maps_pages : (values : List Value) → Calls Runtime.MapPages values → Operates map_pages values
+  maps_pages [ value ] it = if_found next (as_usize this.context value) _ λ size found.
+      calling this goal scope locals h (on_memory (MemoryOp.map_pages size)) Routine.map_pages
+        Runtime.MapPages [ int u64 (pos size) ] _ it.passed target home rest from s maps refl
+        (λ _. refl) (elim [ some _ ↦ (refl, refl) | none ↦ (refl, refl) ]) omega is_home it.is_at
+        ready (subst (λ a. Gives it.passed [ a ]) (usize_found this value size found) it.gives)
+        it.goes_on
+  maps_pages _ _ = no_action next
+
+  unmaps_pages :
+      (values : List Value) → Calls Runtime.UnmapPages values → Operates unmap_pages values
+  unmaps_pages [ ptr pointer, value ] it =
+      if_found next (as_usize this.context value) _ λ size found.
+        calling this goal scope locals h (on_memory (MemoryOp.unmap_pages pointer size))
+          Routine.unmap_pages Runtime.UnmapPages [ ptr pointer, int u64 (pos size) ]
+          (λ _. some unit) it.passed target home rest from s unmaps refl (λ _. refl)
+          (λ _. (refl, refl)) omega is_home it.is_at ready
+          (subst (λ a. Gives it.passed [ ptr pointer, a ]) (usize_found this value size found)
+            it.gives)
+          it.goes_on
+  unmaps_pages _ _ = no_action next
+
+  remaps_pages :
+      (values : List Value) → Calls Runtime.RemapPages values → Operates remap_pages values
+  remaps_pages [ ptr pointer, old, new ] it =
+      if_found next (as_usize this.context old) _ λ size is_size.
+        if_found next (as_usize this.context new) _ λ new_size is_new.
+          calling this goal scope locals h (on_world (Request.remap_pages pointer size new_size))
+            Routine.remap_pages Runtime.RemapPages
+            [ ptr pointer, int u64 (pos size), int u64 (pos new_size) ] _ it.passed target home rest
+            from s remaps refl (λ _. refl) (elim [ some _ ↦ (refl, refl) | none ↦ (refl, refl) ])
+            omega is_home it.is_at ready
+            (subst (λ a. Gives it.passed [ ptr pointer, int u64 (pos size), a ])
+              (usize_found this new new_size is_new)
+              (subst (λ a. Gives it.passed [ ptr pointer, a, new ])
+                (usize_found this old size is_size) it.gives))
+            it.goes_on
+  remaps_pages _ _ = no_action next
+
+  spawns_thread : (values : List Value) → Calls Runtime.Spawn values → Operates spawn values
+  spawns_thread [ entry, ptr argument, value ] it =
+      if_found next (as_callee entry) _ λ callee found.
+        if_found next (as_number u64 value) _ λ size is_size.
+          let (origin, is_entry) = callee_found entry callee found in
+          let own = ptr (record { address = origin; provenance = to_function origin callee }) in
+          calling this goal scope locals h
+            (Builtin.spawn (Invocation.call callee [ ptr argument ] (scalar Ty.unit)) size)
+            Routine.spawn Runtime.Spawn [ own, ptr argument, int u64 (pos size) ]
+            (λ started. some (bool started)) it.passed target home rest from s spawns refl
+            (λ _. refl) (λ _. (refl, refl)) omega is_home it.is_at ready
+            (subst (λ a. Gives it.passed [ own, ptr argument, a ])
+              (number_found u64 value size is_size)
+              (subst (λ a. Gives it.passed [ a, ptr argument, value ]) is_entry it.gives))
+            it.goes_on
+  spawns_thread _ _ = no_action next
+
+  waits_with : (pointer : Pointer) (value : Value) (has_timeout : Bool) (time : ℕ)
+      → Calls Runtime.Wait [ ptr pointer, value, bool has_timeout, int u64 (pos time) ]
+      → At this goal scope.frames
+          (run_action (RattleDenotation.Intrinsics.waiting this.context pointer value has_timeout)
+            >>= next)
+          h from s
+  waits_with pointer value has_timeout time it =
+      if_found next (as_number u32 value) _ λ expected found.
+        calling this goal scope locals h (on_world (Request.wait pointer expected has_timeout))
+          Routine.wait Runtime.Wait
+          [ ptr pointer, int u32 (pos expected), bool has_timeout, int u64 (pos time) ]
+          (λ _. some unit) it.passed target home rest from s waits refl (λ _. refl)
+          (λ _. (refl, refl)) omega is_home it.is_at ready
+          (subst (λ a. Gives it.passed [ ptr pointer, a, bool has_timeout, int u64 (pos time) ])
+            (number_found u32 value expected found) it.gives)
+          it.goes_on
+
+  waits_forever : (a b : Value)
+      → Calls Runtime.Wait [ a, b, bool false, int u64 (pos 0) ]
+      → Operates wait [ a, b ]
+  waits_forever (ptr pointer) value it = waits_with pointer value false 0 it
+  waits_forever _ _ _ = no_action next
+
+  waits_a_while :
+      (a b c : Value) → Calls Runtime.Wait [ a, b, bool true, c ] → Operates wait [ a, b, c ]
+  waits_a_while (ptr pointer) value time it = if_found next (as_number u64 time) _ λ n found.
+      waits_with pointer value true n (
+        subst (λ c. Calls Runtime.Wait [ ptr pointer, value, bool true, c ])
+          (number_found u64 time n found) it)
+  waits_a_while _ _ _ _ = no_action next
+
+  wakes_all :
+      (a : Value) → Calls Runtime.Wake [ a, int u32 (pos (2 ^ 32 - 1)) ] → Operates wake [ a ]
+  wakes_all (ptr pointer) it =
+      calling this goal scope locals h (on_world (Request.wake pointer.address none)) Routine.wake
+        Runtime.Wake [ int u64 (pos pointer.address), int u32 (pos (2 ^ 32 - 1)) ] (λ _. some unit)
+        it.passed target home rest from s wakes refl (λ _. refl) (λ _. (refl, refl)) omega is_home
+        it.is_at ready
+        (λ bytes frame are_bytes.
+          first_is_number this h.memory bytes it.passed pointer _ (it.gives bytes frame are_bytes))
+        it.goes_on
+  wakes_all _ _ = no_action next
+
+  wakes_some : (a b : Value) → Calls Runtime.Wake [ a, b ] → Operates wake [ a, b ]
+  wakes_some (ptr pointer) value it = if_found next (as_number u32 value) _ λ count found.
+      calling this goal scope locals h (on_world (Request.wake pointer.address (some count)))
+        Routine.wake Runtime.Wake [ int u64 (pos pointer.address), int u32 (pos count) ]
+        (λ _. some unit) it.passed target home rest from s wakes refl (λ _. refl)
+        (λ _. (refl, refl)) omega is_home it.is_at ready
+        (λ bytes frame are_bytes. first_is_number this h.memory bytes it.passed pointer _ (
+          subst (λ b. Gives it.passed [ ptr pointer, b ]) (number_found u32 value count found)
+            it.gives bytes frame are_bytes))
+        it.goes_on
+  wakes_some _ _ _ = no_action next
+
+  calls_linux : (name : String) (values : List Value)
+      → Calls (routine_named name) (take 6 values)
+      → Operates (system_call name) values
+  calls_linux name values it =
+      calling this goal scope locals h (Builtin.system_call name values) (Routine.system_call name)
+        (routine_named name) (take 6 values) _ it.passed target home rest from s
+        calls_system_with_six refl (λ _. refl)
+        (λ answer.
+          (ap (λ own. some (int (signed_word own) answer)) (context_is_for_x86 this), refl))
+        (take_is_short 6 values) is_home it.is_at ready it.gives it.goes_on
+
+  mod _ (code : Code) (is_at : IsAt this code from)
+      (goes_on : GoesOn this goal scope (past code from) rest) where
+    calls_with :
+        (symbol : Runtime) (operands : List Operand) (more : List Passed)
+        (values extra : List Value)
+        → in_words this.host.places this.context this.plan this.site.result_type symbol operands
+            more home
+          ≡ some code
+        → traverse (read this.context locals) operands ≡ some values
+        → ((bytes : ℕ → ℕ) → AreWords this h.memory bytes more extra)
+        → Calls symbol (append values extra)
+    unfolding in_words
+    calls_with symbol operands more values extra found are_read are_more =
+        let (passed, are_words, same) =
+          bind_found (traverse (as_word this.context this.plan) operands) _ found in
+        let is_code = some-injective _ code same in
+        record {
+          passed = append passed more;
+          is_at = subst⁻¹ (λ c. IsAt this c from) is_code is_at;
+          goes_on = subst⁻¹ (λ c. GoesOn this goal scope (past c from) rest) is_code goes_on;
+          gives = λ bytes frame are_bytes.
+              with_more this h.memory passed more values extra
+                (words_found this h.memory operands passed values are_words are_read frame
+                  are_bytes)
+                (are_more bytes);
+        }
+
+    calls_just : (symbol : Runtime) (operands : List Operand) (values : List Value)
+        → in_words this.host.places this.context this.plan this.site.result_type symbol operands []
+            home
+          ≡ some code
+        → traverse (read this.context locals) operands ≡ some values
+        → Calls symbol values
+    calls_just symbol operands values found are_read =
+        subst (Calls symbol) (no_more values)
+          (calls_with symbol operands [] values [] found are_read λ _. tt)
+
+    abbrev Evaluates : Intrinsic → List Operand → Type 0
+    Evaluates name operands =
+        At this goal scope.frames
+          (run_action (evaluate this.context locals (intrinsic name operands)) >>= next) h from s
+
+    with_values : (name : Intrinsic) (operands : List Operand)
+        → ((values : List Value)
+            → traverse (read this.context locals) operands ≡ some values
+            → Operates name values)
+        → Evaluates name operands
+    with_values name operands operates =
+        if_passes next (has_intrinsic this.context.declarations.target name) _ λ _.
+          if_found next (traverse (read this.context locals) operands)
+            (intrinsic_action this.context name) operates
+
+    with_one : (name : Intrinsic) (a : Operand)
+        → ((x : Value) → read this.context locals a ≡ some x → Operates name [ x ])
+        → Evaluates name [ a ]
+    with_one name a operates = with_values name [ a ] λ values are_read.
+        let (x, is_x, same) = bind_found (read this.context locals a) _ are_read in
+        subst (Operates name) (some-injective [ x ] values same) (operates x is_x)
+
+    with_two : (name : Intrinsic) (a b : Operand)
+        → ((x y : Value)
+            → read this.context locals a ≡ some x
+            → read this.context locals b ≡ some y
+            → Operates name [ x, y ])
+        → Evaluates name [ a, b ]
+    with_two name a b operates = with_values name [ a, b ] λ values are_read.
+        let (x, is_x, more) = bind_found (read this.context locals a) _ are_read in
+        let (others, are_others, same) =
+          bind_found (traverse (read this.context locals) [ b ]) _ more in
+        let (y, is_y, last) = bind_found (read this.context locals b) _ are_others in
+        subst (Operates name)
+          (ap (λ it. x ∷ it) (some-injective [ y ] others last) ∙ some-injective _ values same)
+          (operates x y is_x is_y)
+
+    with_three : (name : Intrinsic) (a b c : Operand)
+        → ((x y z : Value)
+            → read this.context locals a ≡ some x
+            → read this.context locals b ≡ some y
+            → read this.context locals c ≡ some z
+            → Operates name [ x, y, z ])
+        → Evaluates name [ a, b, c ]
+    with_three name a b c operates = with_values name [ a, b, c ] λ values are_read.
+        let (x, is_x, more) = bind_found (read this.context locals a) _ are_read in
+        let (others, are_others, same) =
+          bind_found (traverse (read this.context locals) [ b, c ]) _ more in
+        let (y, is_y, later) = bind_found (read this.context locals b) _ are_others in
+        let (last, is_last, equal) =
+          bind_found (traverse (read this.context locals) [ c ]) _ later in
+        let (z, is_z, final) = bind_found (read this.context locals c) _ is_last in
+        subst (Operates name)
+          (ap (λ it. x ∷ it)
+              (ap (λ it. y ∷ it) (some-injective [ z ] last final) ∙ some-injective _ others equal)
+            ∙ some-injective _ values same)
+          (operates x y z is_x is_y is_z)
+
+    true_is_read : read this.context locals (constant Ty.bool 1) ≡ some (bool true)
+    true_is_read = refl
+
+    evaluates : (name : Intrinsic) (operands : List Operand)
+        → IsRoutine name
+        → intrinsic_code this.host.places this.context this.plan this.site.result_type name operands
+            home scope.top
+          ≡ some code
+        → Evaluates name operands
+    evaluates map_pages [ a ] _ found =
+        with_values map_pages [ a ]
+          λ values are_read. maps_pages values (calls_just _ _ values found are_read)
+    evaluates unmap_pages [ a, b ] _ found =
+        with_values unmap_pages [ a, b ]
+          λ values are_read. unmaps_pages values (calls_just _ _ values found are_read)
+    evaluates remap_pages [ a, b, c ] _ found =
+        with_values remap_pages [ a, b, c ]
+          λ values are_read. remaps_pages values (calls_just _ _ values found are_read)
+    evaluates spawn [ a, b, c ] _ found =
+        with_values spawn [ a, b, c ]
+          λ values are_read. spawns_thread values (calls_just _ _ values found are_read)
+    evaluates wait [ a, b ] _ found = with_two wait a b λ x y is_x is_y.
+        waits_forever x y
+          (calls_with _ _ _ [ x, y ] _ found (rw (is_x, is_y)) (no_timeout this h.memory))
+    evaluates wait [ a, b, c ] _ found = with_three wait a b c λ x y z is_x is_y is_z.
+        waits_a_while x y z (calls_just _ _ [ x, y, bool true, z ] found (rw (is_x, is_y, is_z)))
+    evaluates wake [ a ] _ found =
+        with_one wake a λ x is_x.
+          wakes_all x (calls_with _ _ _ [ x ] _ found (rw is_x) (all_of_them this h.memory))
+    evaluates wake [ a, b ] _ found =
+        with_two wake a b
+          λ x y is_x is_y. wakes_some x y (calls_just _ _ [ x, y ] found (rw (is_x, is_y)))
+    evaluates (system_call name) operands _ found =
+        with_values (system_call name) operands λ values are_read. calls_linux name values (
+          calls_just _ _ _ found
+            (traverse-take (read this.context locals) 6 operands values are_read))
+    evaluates map_pages _ _ found = absurd (cc only found)
+    evaluates unmap_pages _ _ found = absurd (cc only found)
+    evaluates remap_pages _ _ found = absurd (cc only found)
+    evaluates spawn _ _ found = absurd (cc only found)
+    evaluates wait _ _ found = absurd (cc only found)
+    evaluates wake _ _ found = absurd (cc only found)
+    evaluates _ _ never _ = absurd never
+
+pub routine_runs :
+    {linked : Linked} (this : Activation linked) (scope : Scope this) (target : Local) (home : Home)
+    (name : Intrinsic) (operands : List Operand) (code : Code)
+    → IsRoutine name
+    → this.plan.home target ≡ some home
+    → intrinsic_code this.host.places this.context this.plan this.site.result_type name operands
+        home scope.top
+      ≡ some code
+    → IsRunBy this scope (assign target (intrinsic name operands)) code
+routine_runs this scope target home name operands code is_routine is_home found goal locals h from s
+      rest is_at ready goes_on =
+    by_name name is_routine (
+      evaluates this goal scope locals h target home is_home rest from s ready code is_at goes_on
+        name operands is_routine found)
+  where
+    by_name : (own : Intrinsic)
+        → IsRoutine own
+        → Evaluates this goal scope locals h target home is_home rest from s ready code is_at
+            goes_on own operands
+        → At this goal scope.frames
+            (statement_tree this (assign target (intrinsic own operands)) locals >>= rest)
+            h from s
+    by_name (RattleLanguage.Syntax.fetch _ _ _) never _ = absurd never
+    by_name _ _ it = regrouped _ _ rest it

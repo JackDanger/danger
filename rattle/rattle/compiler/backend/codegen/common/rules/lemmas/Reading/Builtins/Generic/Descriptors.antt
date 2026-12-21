@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding a function's descriptor.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Arguments use
+    FindsSite, FindsSlot, FindsTable, IsTableFor, ReadsPointer, as_vtable, declared, is_declared,
+    is_term, reads_known, stays_table
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Cache use
+    LoadsFilled, past_slot, word_is_inside
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Naming use
+    AsksForCallee, asks_for_method, witness_is_found
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Serving use Serves, serves_query
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Words use
+    FindsWord, Stays, executable, finds_weaker, loads_after, nothing_to_keep, word_given,
+    word_seeing, word_then
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use Sees, finds_less
+from Rattle.o3_tracking.specs.Activation use IsOwn
+from Rattle.o3_tracking.specs.Known use Known
+pub from Rattle.o3_tracking.specs.Reading.Builtins.Finding use AddsTo, TakesAddress
+pub from Rattle.o3_tracking.specs.Reading.Builtins.Tables use
+    AreListed, FindsDescriptor, FindsMethod, IsDescriptorFor, IsMethodFor
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+from Rattle.o3_tracking.specs.Reading.Reader use IsMore, Reader, Taken
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Internal.Generic use finding_method
+from Rattle.x64_refinement.specs.Internal.TableRuntime use asker_for
+from Rattle.x64_refinement.specs.Lemmas.Tables.Arguments use held
+from RattleDenotation.Expressions use impl_of, read, read_callee, read_known
+from RattleDenotation.Intrinsics use as_callee
+from RattleDenotation.Tables use if_late
+from RattleFunction.Operations use resumed
+from RattleIntegers.Integer use negsuc
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    FunctionId, GenericArg, TermIndex, TraitId, function, indirect, known, method
+from RattleLanguage.Types use Concrete, lookup
+from RattleLanguage.Value use Callee, Value, ptr, to_function
+from RattleMachine.Thread use Computation
+use RattleTables.Prepared
+from RattleTables.Proofs.Growing use can_still_call
+use RattleTables.Proofs.Lists as TableLists
+from RattleTables.Queries use MayAsk, method_query
+from RattleTables.Requests use has_method, method_request
+from RattleTables.View use View
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## A list of tables
+
+abbrev lent_word : (start size : ℕ) → Bytes → (address : ℕ) → Option ℕ
+lent_word start size bytes address =
+    only_if (leb start address && leb (address + 8) (start + size)) (load 8 address bytes)
+
+lends : (list count : ℕ) (bytes : Bytes) (index : ℕ)
+    → index < count
+    → lent_word list (8 * count) bytes (list + 8 * index) ≡ some (load 8 (list + 8 * index) bytes)
+lends list count bytes index is_inside =
+    let is_lent : leb list (list + 8 * index) && leb (list + 8 * index + 8) (list + 8 * count)
+        ≡ true =
+      grind_qf only is_inside in
+    ap (λ b. only_if b (load 8 (list + 8 * index) bytes)) is_lent
+
+-- ## Descriptors
+
+pub constant_is_low : (it : Reader) {now : MirState}
+    → Sees it.call now
+    → (address : ℕ) (callee : Callee)
+    → it.call.scene.host.linking.IsConstant (to_function address callee)
+    → (8 < address) × (address < 2 ^ 47)
+constant_is_low it {now} sees address callee is_constant =
+    (it.call.scene.host.has_table_runtime.has_constant
+      (record {
+        thread = now.thread;
+        memory = now.memory;
+        frames = now.frames;
+        touched = now.touched;
+        tables = now.tables;
+      })
+      sees.bytes address callee
+      (record {
+        well_formed = sees.well_formed;
+        is_reachable = sees.is_reachable;
+        holds_tables = sees.holds_tables;
+      })
+      is_constant).1
+
+declares_method : (it : Reader) (witness : Concrete) (trait : TraitId) (index : ℕ)
+    → has_method (declared it) witness trait index ≡ true
+    → is_some (impl_of it.context.declarations witness) ≡ true
+declares_method it witness _ _ declares =
+    rw (← is_declared it) (ap is_some (held (impl_of (declared it) witness) _ declares).1)
+
+is_late :
+    (trait : TraitId) (index : ℕ) (first : GenericArg) (rest : List GenericArg)
+    (source : GenericArg)
+    → is_term source ≡ false
+    → is_some (if_late (method source trait index (first ∷ rest))) ≡ true
+is_late _ _ _ _ (known _) never = absurd (cc only never)
+is_late _ _ _ _ _ _ = refl
+
+pub serves_method :
+    (it : Reader) {locals : Known} {now : MirState} {tree : Computation} {source : GenericArg}
+    {trait : TraitId} {first : GenericArg} {rest : List GenericArg} (table index list : ℕ)
+    (values : List Concrete) (bytes : Bytes)
+    → is_term source ≡ false
+    → AsksForCallee it tree locals (method source trait index (first ∷ rest))
+    → traverse (read_known it.context locals.locals) (first ∷ rest) ≡ some values
+    → length values < 2 ^ 47
+    → ((address : ℕ)
+        → list ≤ address
+        → address < list + 8 * length values
+        → IsOwn it.call now address)
+    → IsTableFor it locals source table now.tables.view
+    → AreListed now.tables.view list bytes values
+    → Serves it now tree finding_method
+        [ table, index, list, length values ]
+        bytes
+        (IsMethodFor it locals source trait index (first ∷ rest))
+serves_method it {now = now} {tree} {source} {trait} {first} {rest} table index list values bytes
+      is_dyn asks have_values few is_own witness listed =
+    let mir =
+      asks_for_method asks witness.value values witness.is_shallow witness.has_value have_values in
+    let word = lent_word list (8 * length values) bytes in
+    let query = method_query witness.value trait values in
+    let methods =
+      as_vtable it _ source table witness.value is_dyn (declares_method it _ trait index mir.has_it)
+        witness.is_argument in
+    let may_ask : MayAsk (executable it) now.tables.view
+        (asker_for word true (resumed tree it.call.site.callers)) query table index list
+        (length values) =
+      (refl, methods.is_vtable, mir.has_it, mir.if_missing, (refl, few),
+        λ i value is_at. (_,
+          lends list (length values) bytes i (TableLists.is_inside values i is_at),
+          listed i value is_at)) in
+    serves_query query finding_method [ table, index, list, length values ] true word _ refl
+      (omega only) (asks.if_late (is_late trait index first rest source is_dyn))
+      (λ address _ is_lent.
+        let (inside, same) =
+          only_if_found (leb list address && leb (address + 8) (list + 8 * length values))
+            (load 8 address bytes) is_lent in
+        (λ i small. is_own (address + i) (grind_qf only inside) (grind_qf only (inside, small)),
+          same))
+      (λ a b c d sent.
+        let same : (a ≡ table) × (b ≡ index) × (c ≡ list) × (d ≡ length values) =
+          (cc only sent, cc only sent, cc only sent, cc only sent) in
+        rw (same.0, same.1, same.2, same.3) may_ask)
+      λ _ _ _ (callee, has_callee, can_call). record {
+        is_shallow = witness.is_shallow;
+        witness = witness.value;
+        values = values;
+        has_witness = witness.has_value;
+        have_values = have_values;
+        is_found = rw has_callee can_call;
+      }
+
+stays_found : (it : Reader) (found : Option Callee)
+    → Stays λ address view. Prepared.Finds (executable it) view address found
+stays_found it (some callee) address _ _ grown = can_still_call grown (executable it) address callee
+stays_found _ none _ _ _ _ = λ never. never
+
+pub stays_method :
+    (it : Reader) (locals : Known) (source : GenericArg) (trait : TraitId) (index : ℕ)
+    (arguments : List GenericArg)
+    → Stays (IsMethodFor it locals source trait index arguments)
+stays_method it _ _ _ _ _ address old new grown before = record {
+  is_shallow = before.is_shallow;
+  witness = before.witness;
+  values = before.values;
+  has_witness = before.has_witness;
+  have_values = before.have_values;
+  is_found = stays_found it _ address old new grown before.is_found;
+}
+
+found_callee : (it : Reader) (view : View) (address : ℕ) (found : Option Callee)
+    → Prepared.Finds (executable it) view address found
+    → (callee : Callee) × (found ≡ some callee)
+      × Prepared.CanCall (executable it) view address callee
+found_callee _ _ _ none never = absurd never
+found_callee _ _ _ (some callee) can_call = (callee, refl, can_call)
+
+mod _ {it : Reader} {taken : Taken} {from to : it.Code} {result : it.Word} where
+  -- The symbol is the code word's.
+  pub descriptor_of_function :
+      ⦃laws : Obeys it⦄ {more : Taken} {middle : it.Code} {code : it.Word} (id : FunctionId)
+      → it.call.scene.host.linking.IsConstant (
+          to_function
+            (it.call.scene.linked.address (Symbol.Descriptors id) + 8)
+            (record { id = id; generic_args = [] }))
+      → IsMore it taken more
+      → it.IsEarly more code
+      → TakesAddress it taken from middle (Symbol.Descriptors id) code
+      → AddsTo it more middle to code 8 result
+      → FindsDescriptor it taken from to (function id []) result
+  descriptor_of_function {more} {middle} id is_constant grows early taking adding = record {
+    finds = λ locals now tree _.
+        let address = it.call.scene.linked.address (Symbol.Descriptors id) in
+        word_then more middle (λ _ _ _. Unit) grows early (λ _ _ _ _ same. same)
+          (taking.finds locals now tree) (λ _ _ _. tt) (λ scope _. nothing_to_keep it scope taken)
+          λ _ _ later _ _ _. word_seeing λ _ _ _ sees.
+            finds_weaker _
+              (λ _ _ _ same. record {
+                is_shallow = refl;
+                callee = record { id = id; generic_args = [] };
+                has_callee = refl;
+                is_described = inr (rw same is_constant);
+              })
+              (word_given _ (λ _ _ _ (_, has). has.0 ∙ has.2)
+                (adding.finds locals later tree address
+                  (omega only (constant_is_low it sees _ _ is_constant))));
+  }
+
+  pub descriptor_at_site : (id : FunctionId) (arguments : List GenericArg)
+      → FindsSite it taken from to id arguments result
+      → FindsDescriptor it taken from to (function id arguments) result
+  descriptor_at_site id arguments code = record {
+    finds = λ locals now tree asks.
+        let (_, has_callee) = TableLists.value_in _ (asks.is_found refl) in
+        let (values, have_values, _) =
+          bind_found (traverse (read_known it.context locals.locals) arguments) _ has_callee in
+        finds_weaker _
+          (λ _ _ _ is_at. record {
+            is_shallow = refl;
+            callee = record { id = id; generic_args = values };
+            has_callee =
+                λ i. bind (have_values i) λ own. some (record { id = id; generic_args = own });
+            is_described = inl (inl is_at);
+          })
+          (code.finds locals now tree values have_values);
+  }
+
+  pub descriptor_in_pointer : (source : Mir.Operand)
+      → ReadsPointer it taken from to source result
+      → FindsDescriptor it taken from to (indirect source) result
+  descriptor_in_pointer source code = record {
+    finds = λ locals now tree asks.
+        let (callee, has_callee) = TableLists.value_in _ (asks.is_found refl) in
+        let (value, has_value, is_callee) =
+          bind_found (read it.context locals.locals source) as_callee has_callee in
+        of_value locals now tree callee has_callee value has_value is_callee;
+  }
+    where
+      of_value : (locals : Known) (now : MirState) (tree : Computation) (callee : Callee)
+          → read_callee it.context locals.locals (indirect source) ≡ some callee
+          → (value : Value) → read it.context locals.locals source ≡ some value
+          → as_callee value ≡ some callee
+          → FindsWord it taken from to locals now tree
+              (λ _ _. Unit)
+              result
+              (IsDescriptorFor it locals (indirect source))
+      of_value locals now tree callee has_callee
+            (ptr record { address = address; provenance = to_function origin own }) has_value
+            is_callee =
+          let (is_origin, same) = only_if_found (eqb address origin) own is_callee in
+          let is_at : address ≡ origin = grind_qf only is_origin in
+          record {
+            finds =
+                finds_less
+                  (code.reads locals now tree _ has_value
+                    (λ never. cc only never, λ _ never. cc only never))
+                  (λ _ _ _ _. tt)
+                  λ _ _ _ _. (address, refl, tt,
+                    λ _ _ _ has. (has.0.0, has.0.1,
+                      record {
+                        is_shallow = refl;
+                        callee = callee;
+                        has_callee = has_callee;
+                        is_described = rw (is_at, ← same) has.1;
+                      }));
+          }
+      of_value _ _ _ _ _ _ _ is_callee = absurd (cc only is_callee)
+
+  pub method_in_slot : (term : TermIndex) (index : ℕ) (more : List TermIndex)
+      → is_some (traverse (lookup it.context.environment) more) ≡ true
+      → FindsSlot it taken from to (method_request term index more) result
+      → FindsMethod it taken from to (known term) index (map known more) result
+  method_in_slot term index more exist code = record {
+    finds = λ locals now tree trait asks.
+        let (witness, has_witness) =
+          TableLists.value_in (lookup it.context.environment term)
+            ((witness_is_found asks).is_found refl) in
+        let (values, are_values) = TableLists.value_in _ exist in
+        let have_values = reads_known it.context locals.locals more ∙ are_values in
+        let mir = asks_for_method asks witness values refl has_witness have_values in
+        finds_weaker _
+          (λ _ _ _ answers. record {
+            is_shallow = refl;
+            witness = witness;
+            values = values;
+            has_witness = has_witness;
+            have_values = have_values;
+            is_found = answers witness has_witness values are_values trait mir.has_it;
+          })
+          (code.finds locals now tree);
+  }
+
+  pub method_in_vtable :
+      ⦃laws : Obeys it⦄ {more : Taken} {middle : it.Code} {table : it.Word} (source : GenericArg)
+      (index : ℕ)
+      → is_term source ≡ false
+      → IsMore it taken more
+      → it.IsEarly more table
+      → FindsTable it taken from middle source table
+      → LoadsFilled it more middle to table (negsuc (7 + 8 * index)) result
+      → FindsMethod it taken from to source index [] result
+  method_in_vtable source index is_dyn grows early finding loading = record {
+    finds = λ locals now tree trait asks.
+        loads_after _ grows early
+          (stays_table it locals source, stays_method it locals source trait index [])
+          (finding.finds locals now tree (witness_is_found asks)) loading
+          λ address view cache is_word found.
+            let mir = asks_for_method asks found.value [] found.is_shallow found.has_value refl in
+            let methods =
+              as_vtable it view source address found.value is_dyn
+                (declares_method it _ trait index mir.has_it) found.is_argument in
+            let (n, filled, is_method) = methods.method trait index mir.has_it in
+            (n,
+              rw (past_slot address index _ (omega only) (word_is_inside cache _ n filled) is_word)
+                filled,
+              record {
+                is_shallow = found.is_shallow;
+                witness = found.value;
+                values = [];
+                has_witness = found.has_value;
+                have_values = refl;
+                is_found = is_method trait mir.has_it;
+              });
+  }
+
+  pub descriptor_of_method :
+      (source : GenericArg) (trait : TraitId) (index : ℕ) (arguments : List GenericArg)
+      → FindsMethod it taken from to source index arguments result
+      → FindsDescriptor it taken from to (method source trait index arguments) result
+  descriptor_of_method _ trait _ _ finding = record {
+    finds = λ locals now tree asks.
+        finds_weaker _
+          (λ address view _ own.
+            let mir =
+              asks_for_method asks own.witness own.values own.is_shallow own.has_witness
+                own.have_values in
+            let (callee, is_found, can_call) = found_callee it view address _ own.is_found in
+            record {
+              is_shallow = (mir.if_found callee is_found).0;
+              callee = callee;
+              has_callee = mir.is_callee ∙ is_found;
+              is_described = inl can_call;
+            })
+          (finding.finds locals now tree trait asks);
+  }

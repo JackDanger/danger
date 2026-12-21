@@ -1,0 +1,423 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The walk of instruction selection, Mid to Low, over a processor's rules. A block is walked
+//! backwards, so that an instruction may absorb an earlier one, which is then dropped if nothing
+//! else reads its result.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod calls;
+pub mod chip;
+pub mod cx;
+pub mod defs;
+pub mod joints;
+pub mod live;
+pub mod lookups;
+pub mod pairs;
+pub mod set;
+pub mod words;
+
+ghost { from Rattle.abi_theory.specs.Signed use places_at };
+ghost { from Rattle.ids.specs.Rows use rows };
+ghost { use Rattle.mid.specs.Graph as Mid };
+ghost { use Rattle.mid.specs.Grown as MidGrown };
+ghost { from Rattle.mid.specs.Shape use Shaped };
+ghost { from Rattle.mid.types use Inst as MidInst };
+ghost { from Rattle.refusal.types use Outcome };
+ghost { from Rattle.select_base.specs.Made use Nothing };
+ghost {
+  from Rattle.select_base.specs.Steps use
+    Begun, BlockClosed, EndAt, EndSelected, EndsHere, LineAt, Orders, RowHere, ScratchSized,
+    SigsCover, SigsOk, Surveyed, SwitchHere, Turned
+};
+ghost {
+  from Rattle.select_base.specs.Views use
+    Base, LineSelected, Ready as Ready_, RegOk, SeenBefore, mid_block, out, source
+};
+ghost { from Rattle.selected.specs.Selected use Selected };
+ghost { from Rattle.wide_low.specs.Graph use graph as low };
+ghost { from Rattle.wide_low.specs.Grown use Sized };
+ghost { from Rattle.wide_low.specs.TheConstants use INSTS };
+ghost { from RattleLemmas.Tests use Passes as T };
+ghost { from std.List use map };
+ghost { from std.Option use none };
+
+use chip::{Chip, Joins, Selects};
+use cx::{Cx, CxOf};
+use ids::{ATS, Class, ENTRY, FNS, FnId, Label, Run, Signatures};
+use low_func::build;
+use machine::{Reg, Vreg};
+use mid::{Inst, Otherwise, Term, UnOp};
+use mid_flow::{dom, live_check, loops};
+use refusal::{Outcome, Refusal};
+use std::marker::PhantomData;
+use support::run;
+use wide_low::{Func, Loc, Rows};
+
+#[derive(Drop)]
+pub struct Scratch {
+    pub tables: cx::Tables,
+    pub dom: dom::Dom,
+    pub loops: loops::Loops,
+    pub check: live_check::Tables,
+}
+
+pub fn select<'a, S: Selects>(
+    f: &'a mid::Func,
+    id: FnId,
+    sigs: &Signatures,
+    out: &'a mut Func<S::Op, S::Cond>,
+    s: &mut Scratch,
+) -> Outcome
+    requires { Sized out.old × ScratchSized s.old }
+    ensures sized_scratch { Sized out.new × ScratchSized s.new }
+    ensures selected {
+        result ≡ Outcome.Ok
+        → ((low S-Chip.target out.new).id ≡ id.id)
+          × Selected S-Chip.chip (places_at sigs.now) (Mid.graph f.now) (low S-Chip.target out.new)
+    }
+    ensures orders { result ≡ Outcome.Ok → Orders s.new.tables.graph out.new.nblocks }
+{
+    if !mid_func::shape::fits(f) || !sigs_cover::<S>(f, id, sigs) || !survey(f, s) {
+        return Outcome::Refused {
+            why: Refusal::Internal,
+            detail: 0,
+        };
+    }
+    let kept = begin::<S>(f, id, sigs, out);
+    let mut cx: CxOf<S> = Cx {
+        f,
+        out,
+        s: &mut s.tables,
+        block: Label { id: 0 },
+        depth: 0,
+        first: 0,
+        at: 0,
+        kept,
+        outcome: Outcome::Ok,
+        chip: PhantomData,
+    };
+    for b in 0..f.nblocks {
+        block(&mut cx, sigs, Label { id: b as u32 }, s.loops.depth[b]);
+    }
+    let mut outcome = cx.outcome;
+    if cx.out.full || cx.s.full {
+        if let Outcome::Ok = outcome {
+            outcome = Outcome::Refused {
+                why: Refusal::TooLarge,
+                detail: cx.at as u64,
+            };
+        }
+    }
+    outcome
+}
+
+fn has_signature<S: Chip>(sigs: &Signatures, id: FnId) -> bool
+    ensures { T result → SigsOk S-Chip.chip sigs.now id }
+{
+    if id.id as usize >= FNS || sigs.nats > ATS {
+        return false;
+    }
+    let sig = &sigs.of[id.id as usize];
+    run::within(sig.params, sigs.nats)
+        && run::within(sig.results, sigs.nats)
+        && S::are_distinct(sigs, sig.params, calls::MAX_STACK_WORDS)
+}
+
+/// Whether the function and each function that it calls have a signature, with its parameters in
+/// distinct places.
+fn sigs_cover<S: Chip>(f: &mid::Func, id: FnId, sigs: &Signatures) -> bool
+    requires { MidGrown.Sized f.now }
+    ensures { T result → SigsCover S-Chip.chip sigs.now f.now id }
+{
+    if !has_signature::<S>(sigs, id) {
+        return false;
+    }
+    for row in 0..f.ninsts {
+        if let Inst::Call { callee, .. } = f.insts[row] {
+            if !has_signature::<S>(sigs, callee) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Sets up the empty output, and returns the first virtual register after those for Mid's. Both
+/// classes number Mid's registers alike, so each has gaps.
+fn begin<S: Chip>(f: &mid::Func, id: FnId, sigs: &Signatures, out: &mut Func<S::Op, S::Cond>) -> u32
+    requires {
+        Sized out.old × MidGrown.Sized f.now × Shaped f.now × SigsCover S-Chip.chip sigs.now f.now id
+    }
+    ensures {
+        Sized out.new
+        × (result ≡ S-Chip.target.first + f.now.nregs)
+        × Begun S-Chip.chip out.new id f.now result
+    }
+{
+    let first = S::first_virtual();
+    build::empty(out, first, id, f.nblocks);
+    let kept = first + f.nregs as u32;
+    out.nregs = kept + S::kept().len() as u32;
+    out.nxmms = kept;
+    out.outgoing = calls::outgoing::<S>(f, sigs);
+    out.area = f.area;
+    kept
+}
+
+/// Fills the graph, loop and liveness tables, and returns whether the liveness passes its check.
+fn survey(f: &mid::Func, s: &mut Scratch) -> bool
+    requires { MidGrown.Sized f.now × Shaped f.now × ScratchSized s.old }
+    ensures { ScratchSized s.new × (T result → Surveyed s.new f.now) }
+{
+    s.tables.graph.fill(f);
+    s.dom.fill(&s.tables.graph);
+    s.loops.clear(f.nblocks);
+    s.loops.fill(&s.tables.graph, &s.dom);
+    s.tables.flow.fill(&s.tables.graph, f);
+    s.tables.nreads = 0;
+    s.tables.full = false;
+    for r in 0..f.nregs {
+        s.tables.seen[r] = cx::Seen::Never;
+    }
+    live_check::holds(&s.tables.flow, &s.tables.graph, f, &mut s.check)
+}
+
+fn reverse_from<I: Copy, K>(out: &mut Rows<I, K>, first: usize)
+    requires { Sized out.old × (first ≤ INSTS) }
+    ensures {
+        Sized out.new
+        × (first ≤ out.old.ninsts → Turned out.old out.new first)
+        × (out.new.ninsts ≡ out.old.ninsts)
+        × (out.new.blocks ≡ out.old.blocks)
+    }
+{
+    let mut i = first;
+    let mut j = out.ninsts;
+    while i + 1 < j {
+        j -= 1;
+        let inst = out.insts[i];
+        out.insts[i] = out.insts[j];
+        out.insts[j] = inst;
+        i += 1;
+    }
+}
+
+/// Instructions are taken last to first, so each one's code is reversed after it is written, and
+/// the whole block at the end.
+fn block<S: Selects>(cx: &mut CxOf<S>, sigs: &Signatures, label: Label, depth: u8)
+    requires base_seen {
+        Base S-Chip.chip cx.old
+        × (label.id < (source cx.old).nblocks)
+        × SeenBefore cx.old label.id
+        × SigsCover S-Chip.chip sigs.now (source cx.old) (out cx.old).id
+    }
+    ensures { BlockClosed S-Chip.chip sigs.now cx.old cx.new label.id }
+{
+    let b = &cx.f.blocks[label.id as usize];
+    let first = cx.out.ninsts;
+    build::start(cx.out, label);
+    if !cx.s.graph.reached[label.id as usize] {
+        return build::end(cx.out, label, wide_low::Term::Trap, 0);
+    }
+    cx.block = label;
+    cx.depth = depth;
+    cx.first = b.insts.first;
+    cx.at = b.insts.first + b.insts.len;
+    let term = terminator(cx, sigs, &b.term);
+    live::revive_reads(cx.s, label);
+    reverse_from(cx.out, first);
+    while cx.at > cx.first {
+        cx.at -= 1;
+        let from = cx.out.ninsts;
+        let joint = pairs::joint_here(cx);
+        if pairs::end_here(cx, joint) {
+            pairs::select(cx, joint);
+        } else {
+            instruction(cx, sigs);
+        }
+        live::revive_reads(cx.s, label);
+        reverse_from(cx.out, from);
+    }
+    // Nothing jumps to the entry, so its first code runs once.
+    if label.id == ENTRY.id {
+        let from = cx.out.ninsts;
+        calls::enter(cx, sigs);
+        live::revive_reads(cx.s, label);
+        reverse_from(cx.out, from);
+    }
+    reverse_from(cx.out, first);
+    build::end(cx.out, label, term, depth);
+}
+
+fn instruction<S: Selects>(cx: &mut CxOf<S>, sigs: &Signatures)
+    requires ready_at_sigs {
+        Ready_ S-Chip.chip cx.old
+        × (cx.old.at < cx.old.first + (mid_block cx.old).insts.len)
+        × SigsCover S-Chip.chip sigs.now (source cx.old) (out cx.old).id
+    }
+    ensures { LineAt S-Chip.chip sigs.now cx.old cx.new }
+{
+    let inst = &cx.f.insts[cx.at as usize];
+    match *inst {
+        Inst::Call {
+            callee,
+            args,
+            results,
+        } => {
+            // The call asks which results are live, so they end after its code is chosen.
+            calls::call(cx, sigs, callee, args, results);
+            live::kill_writes(cx);
+        }
+        Inst::Store { w, addr, src } => S::store(cx, w, addr, src),
+        Inst::Copy {
+            dst,
+            src,
+            len,
+            apart,
+        } => S::copy(cx, dst, src, len, apart),
+        // `expand` spells each of these.
+        Inst::Bulk { .. } => cx.refuse(Refusal::Internal),
+        Inst::Div {
+            op,
+            s,
+            dst,
+            lhs,
+            rhs,
+        } => {
+            live::kill_writes(cx);
+            S::div(cx, op, s, dst, lhs, rhs);
+        }
+        Inst::Nop
+        | Inst::Move { .. }
+        | Inst::AssumeFits { .. }
+        | Inst::AssumeIs { .. }
+        | Inst::Havoc { .. }
+        | Inst::Bin { .. }
+        | Inst::Un { .. }
+        | Inst::Zext { .. }
+        | Inst::Sext { .. }
+        | Inst::Set { .. }
+        | Inst::Select { .. }
+        | Inst::Lea { .. }
+        | Inst::Load { .. }
+        | Inst::FloatBin { .. }
+        | Inst::Three { .. }
+        | Inst::FloatNeg { .. }
+        | Inst::IntToFloat { .. }
+        | Inst::FloatToInt { .. }
+        | Inst::FloatToFloat { .. }
+        | Inst::Lanes { .. }
+        | Inst::Block { .. }
+        | Inst::Address { .. } => {
+            if live::is_needed(cx) {
+                live::kill_writes(cx);
+                S::value(cx, inst);
+            } else {
+                unread(cx, inst);
+            }
+        }
+    }
+}
+
+/// A line whose result nothing reads gets no code, but for a prefetch.
+fn unread<S: Selects>(cx: &mut CxOf<S>, inst: &Inst)
+    requires ready_row { Ready_ S-Chip.chip cx.old × RowHere cx.old inst.now }
+    ensures { Nothing S-Chip.chip cx.old cx.new }
+{
+    if let Inst::Un {
+        op: UnOp::Prefetch,
+        src,
+        ..
+    } = *inst
+    {
+        let addr = defs::address_in(cx, src);
+        S::prefetch(cx, addr);
+    }
+}
+
+pub fn havoc<S: Chip>(cx: &mut CxOf<S>, to: mid::Reg)
+    requires ready_reg { Ready_ S-Chip.chip cx.old × RegOk cx.old to }
+    ensures { LineSelected S-Chip.chip cx.old cx.new (MidInst.Havoc to) }
+{
+    let n = cx::vreg_number::<S>(to);
+    match cx::class(cx.f, to) {
+        Class::Int => cx.havoc(Loc::Gpr { reg: Reg { n } }),
+        Class::Float => cx.havoc(Loc::Xmm { xmm: Vreg { n } }),
+        // Any word will do, so the one there stays, and a write would change its mate.
+        Class::Low | Class::High => {}
+    }
+}
+
+pub fn address<S: Chip>(cx: &mut CxOf<S>, to: mid::Reg, at: u32)
+    requires ready_reg { Ready_ S-Chip.chip cx.old × RegOk cx.old to }
+    ensures { LineSelected S-Chip.chip cx.old cx.new (MidInst.Address to at) }
+{
+    let dst = cx.def_gpr(to);
+    cx.address(dst, at);
+}
+
+fn terminator<S: Selects>(
+    cx: &mut CxOf<S>,
+    sigs: &Signatures,
+    term: &Term,
+) -> wide_low::Term<S::Cond>
+    requires ready_ends_sigs {
+        Ready_ S-Chip.chip cx.old
+        × EndsHere cx.old term.now
+        × SigsCover S-Chip.chip sigs.now (source cx.old) (out cx.old).id
+    }
+    ensures {
+        EndAt S-Chip.chip (places_at sigs.now) cx.old cx.new (Mid.end_of (source cx.old) term.now) result
+    }
+{
+    match *term {
+        Term::Jump { to } => wide_low::Term::Jmp { to },
+        Term::Branch { test, yes, no } => S::branch(cx, test, yes, no),
+        Term::Switch {
+            on,
+            cases,
+            otherwise,
+        } => match otherwise {
+            Otherwise::Stuck => table(cx, on, cases),
+            Otherwise::Goto { .. } => {
+                cx.refuse(Refusal::Internal);
+                wide_low::Term::Trap
+            }
+        },
+        Term::Return { values } => {
+            calls::leave(cx, sigs, values);
+            wide_low::Term::Ret
+        }
+        Term::Stuck => wide_low::Term::Trap,
+    }
+}
+
+fn table<S: Chip>(cx: &mut CxOf<S>, on: mid::Reg, cases: Run) -> wide_low::Term<S::Cond>
+    requires ready_switch { Ready_ S-Chip.chip cx.old × SwitchHere cx.old on cases }
+    ensures {
+        EndSelected S-Chip.chip cx.old cx.new
+          (Mid.switch on.id (map (λ c. (c.key, c.to.id)) (rows (source cx.old).cases cases)) none)
+          result
+    }
+{
+    let first = cx.out.ncases;
+    for k in 0..cases.len {
+        let case = cx.f.cases[(cases.first + k) as usize];
+        if case.key != k as u64 {
+            cx.refuse(Refusal::Internal);
+        }
+        build::push_case(cx.out, case);
+    }
+    let index = cx.use_gpr(on);
+    let base = cx.fresh();
+    let target = cx.fresh();
+    wide_low::Term::Table {
+        index,
+        base,
+        target,
+        cases: run::from(first, cx.out.ncases),
+    }
+}

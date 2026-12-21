@@ -1,0 +1,143 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! The logic has no rule yet for read-only pages, so a program that reaches this gets no verdict.
+
+use core::operations::unmap_pages;
+use core::slice;
+use crate::fmt::Debug;
+use crate::fs::File;
+use crate::fs::mapped::{Registration, register};
+use crate::io::{self, Error, message};
+use crate::os::linux::{advise_file, fcntl_getfl, map_file as map_raw};
+
+const PAGE_BYTES: usize = 4096;
+
+const F_GETFL: u32 = 3;
+
+const O_ACCMODE: isize = 3;
+
+const MADV_SEQUENTIAL: usize = 2;
+
+const MADV_WILLNEED: usize = 3;
+
+const MADV_DONTNEED: usize = 4;
+
+/// What the pages of a `Mapping` will be used for. Neither changes what a read gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hint {
+    /// `MADV_SEQUENTIAL`: they will be read in order, so Linux may read ahead and drop them soon after.
+    Sequential,
+    /// `MADV_WILLNEED`: they will be read soon.
+    WillNeed,
+}
+
+/// All of a file's bytes, mapped private and read-only, with no copy. It owns the file, and dropping it unmaps
+/// the pages and then closes the file. Its bytes can be reached only through a borrow of it. While it lives, the
+/// file's device and inode are in std's set of mapped files, and std fails with `ETXTBSY` to open that file to
+/// write, append or truncate, or to write to it or resize it through a `File`.
+pub struct Mapping {
+    start: *const u8,
+    size: usize,
+    file: File,
+    registration: Registration,
+}
+
+/// Maps the whole file, at the length that `fstat` gives, after adding the file to the set of mapped files. It
+/// fails if the file was opened for writing, if Linux refuses, as for one that can't be mapped, such as a pipe, or
+/// if the file is shorter once it is mapped, so no mapped page lies past the file's end.
+pub fn map_file(file: File) -> io::Result<Mapping> {
+    let flags = io::described(io::decode(fcntl_getfl(file.descriptor(), F_GETFL)))? as isize;
+    if flags & O_ACCMODE != 0 {
+        return Err(Error::with_message(message!(PermissionDenied, "a file open for writing can't be mapped")));
+    }
+    let status = file.metadata()?;
+    let length = status.len();
+    if length > isize::MAX as u64 {
+        return Err(Error::with_message(message!(OutOfMemory, "the file is too large to map")));
+    }
+    let registration = register(&status);
+    let size = length as usize;
+    if size == 0 {
+        return Ok(Mapping { start: core::ptr::null(), size: 0, file, registration });
+    }
+    let start = unsafe { map_raw(file.descriptor(), 0, size) };
+    if start.is_null() {
+        return Err(Error::with_message(message!(Other, "Linux refused to map the file")));
+    }
+    let mapping = Mapping { start, size, file, registration };
+    if mapping.file.metadata()?.len() < length {
+        return Err(Error::with_message(message!(InvalidData, "the file shrank while it was mapped")));
+    }
+    Ok(mapping)
+}
+
+impl Mapping {
+    pub fn len(&self) -> usize {
+        self.size
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.size == 0
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.size == 0 {
+            return &[];
+        }
+        unsafe { slice::from_raw_parts(self.start, self.size) }
+    }
+
+    /// Hints at how the `size` bytes from `offset` will be read, widened to whole pages and cut at the end.
+    /// Linux may ignore it.
+    pub fn advise(&self, offset: usize, size: usize, hint: Hint) {
+        let advice = match hint {
+            Hint::Sequential => MADV_SEQUENTIAL,
+            Hint::WillNeed => MADV_WILLNEED,
+        };
+        self.give(offset, size, advice);
+    }
+
+    /// Lets Linux free the pages of the `size` bytes from `offset`, widened to whole pages and cut at the end, as
+    /// `MADV_DONTNEED` does. It takes the mapping mutably, so no borrow of its bytes is live. A later read of those
+    /// bytes reads them from the file again, and finds what was there.
+    pub fn discard(&mut self, offset: usize, size: usize) {
+        self.give(offset, size, MADV_DONTNEED);
+    }
+
+    pub fn into_file(self) -> File {
+        let this = core::mem::ManuallyDrop::new(self);
+        if this.size != 0 {
+            unsafe { unmap_pages(this.start as *mut u8, this.size) };
+        }
+        drop(unsafe { core::ptr::read(&this.registration) });
+        unsafe { core::ptr::read(&this.file) }
+    }
+
+    fn give(&self, offset: usize, size: usize, advice: usize) {
+        if offset >= self.size || size == 0 {
+            return;
+        }
+        let first = offset - offset % PAGE_BYTES;
+        let end = if size > self.size - offset { self.size } else { offset + size };
+        unsafe { advise_file(self.start.add(first), end - first, advice) };
+    }
+}
+
+impl AsRef<[u8]> for Mapping {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if self.size != 0 {
+            unsafe { unmap_pages(self.start as *mut u8, self.size) };
+        }
+    }
+}
+
+unsafe impl Send for Mapping {}
+
+unsafe impl Sync for Mapping {}

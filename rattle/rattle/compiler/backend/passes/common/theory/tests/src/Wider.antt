@@ -1,0 +1,152 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Copies of atomics, vectors and late methods.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleLanguage.Syntax use
+    Body, Function, Intrinsic, Term, Ty, acquire_release, add, assign, binary, bit_or, call,
+    constant, copy, each_lane, from_table, generic, intrinsic, known, lane_indices, masked_store,
+    method, operand, raw_pointer, simd, type_term, u32, vector, wrapping, ◌⨾◌
+from RattleLanguage.Types use scalar
+from RattleMirOptimizer.Copying use
+    Copies, CopiesFunction, Guest, Host, IsPlaced, copy_assign, copy_call, copy_late, copy_next,
+    copy_nothing, copy_return, copy_vector, drop_vector, join_vector, local_type, names
+from RattleMirOptimizer.Matching use
+    next_pair, no_pairs, same_atomic_store, same_binary, same_fetch, same_intrinsic, same_known,
+    same_method, same_table
+from RattleMirOptimizer.Renaming use new_context, old_context, same_constant, same_copy
+from RattleMirOptimizer.Vectors use same_each_lane, same_lane_indices, same_masked_store
+from RattleMirOptimizerTests.Examples use function_of, just_seven
+from RattleMirOptimizerTests.Returning use on_linux
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev word : Ty
+word = Ty.int u32
+
+abbrev with_generics : (count : ℕ) → List Term → Function → Function
+with_generics count terms f = record f {
+  generics = record { parameter_count = count; terms = terms };
+}
+
+-- The guest's locals are numbered on from `g.first`.
+placed : (host : Host) (g : Guest)
+    → ((x : ℕ) → g.local x ≡ some (g.first + x))
+    → ((x : ℕ)
+        → x < length g.types
+        → local_type (old_context (names host g)) g.types x
+          ≡ local_type (new_context (names host g)) host.types (g.first + x))
+    → IsPlaced host g
+placed host g counted same = record {
+  in_range = λ x y p. omega (at x y p);
+  apart = λ x x' y p q. omega (at x y p, at x' y q);
+  typed = λ x y declared p.
+      same x declared ∙ ap (local_type (new_context (names host g)) host.types) (at x y p);
+}
+  where
+    at : (x y : ℕ) → g.local x ≡ some y → g.first + x ≡ y
+    at x y p = some-injective (g.first + x) y (sym (counted x) ∙ p)
+
+-- ## Atomics, a vector and a late method, at one type
+
+abbrev mixed : (count : ℕ) → List Term → Ty → Function
+mixed count terms ty = with_generics count terms (
+    function_of [ raw_pointer ] [ Ty.unit, ty, simd ty 4, ty ] (
+      assign 1 (intrinsic (Intrinsic.atomic_store acquire_release ty) [ copy 0, constant ty 1 ])
+      ⨾ assign 2 (intrinsic (Intrinsic.fetch bit_or acquire_release ty) [ copy 0, constant ty 3 ])
+      ⨾ vector 3 lane_indices
+      ⨾ vector 3 (each_lane (binary (add wrapping) ty (copy 3) (copy 3)))
+      ⨾ call 4 (method (from_table (copy 0)) 5 0 [ known 0 ]) []
+      ⨾ just_seven))
+
+copies_mixed :
+    CopiesFunction
+      (on_linux [])
+      (λ _. none)
+      (mixed 1 [] (generic 0))
+      [ scalar word ]
+      (mixed 0 [ type_term word ] word)
+copies_mixed = record {
+  old_terms = [ some (scalar word) ];
+  new_terms = [ some (scalar word) ];
+  local = λ x. some (0 + x);
+  is_dead = λ _. false;
+  old_starts = record { has_terms = refl; has_layouts = refl };
+  new_starts = record { has_terms = refl; has_layouts = refl };
+  keeps_parameters = elim [ zero ↦ λ _. refl | suc _ ↦ λ never. absurd omega ];
+  parts = (next_pair refl no_pairs, refl,
+      placed _ _ (λ _. refl)
+        (elim [
+          | zero ↦ λ _. refl
+          | suc zero ↦ λ _. refl
+          | suc (suc zero) ↦ λ _. refl
+          | suc (suc (suc zero)) ↦ λ _. refl
+          | suc (suc (suc (suc zero))) ↦ λ _. refl
+          | _ ↦ λ never. absurd omega
+        ]),
+      copy_next (refl, refl)
+        (copy_assign refl (
+          same_intrinsic (same_atomic_store refl)
+            (next_pair (same_copy refl) (next_pair (same_constant refl) no_pairs))))
+        (copy_next (refl, refl)
+          (copy_assign refl (
+            same_intrinsic (same_fetch refl)
+              (next_pair (same_copy refl) (next_pair (same_constant refl) no_pairs))))
+          (copy_next (refl, refl) (copy_vector refl same_lane_indices)
+            (copy_next (refl, refl)
+              (copy_vector refl
+                (same_each_lane (same_binary refl (same_copy refl) (same_copy refl))))
+              (copy_late refl
+                (copy_call refl
+                  (same_method (same_table (same_copy refl)) (next_pair (same_known refl) no_pairs))
+                  no_pairs)
+                (copy_next (refl, refl) (copy_return refl (same_constant refl)) copy_nothing))))));
+}
+
+-- ## A vector that nothing reads, one that is only moved, and one that stores
+
+abbrev with_vectors : Body → Function
+with_vectors = function_of [] [ simd word 4, simd word 4, simd word 4 ]
+
+sweeps_vectors :
+    CopiesFunction
+      (on_linux [])
+      (λ _. none)
+      (with_vectors
+        (vector 0 lane_indices ⨾ vector 1 lane_indices ⨾ assign 2 (operand (copy 1)) ⨾ just_seven))
+      []
+      (with_vectors (vector 2 lane_indices ⨾ just_seven))
+sweeps_vectors = record {
+  old_terms = [];
+  new_terms = [];
+  local = λ x. some (0 + x);
+  is_dead = λ x. ltb x 2;
+  old_starts = record { has_terms = refl; has_layouts = refl };
+  new_starts = record { has_terms = refl; has_layouts = refl };
+  keeps_parameters = λ _ never. absurd omega;
+  parts = (no_pairs, refl,
+      placed _ _ (λ _. refl) (elim [ suc (suc (suc _)) ↦ λ never. absurd omega | _ ↦ λ _. refl ]),
+      drop_vector refl refl (
+        join_vector refl refl refl same_lane_indices
+          (copy_next (refl, refl) (copy_return refl (same_constant refl)) copy_nothing)));
+}
+
+abbrev stores_lanes : Body → Bool
+stores_lanes (vector _ (masked_store _ _ _) ⨾ _) = true
+stores_lanes _ = false
+
+keeps_masked_store : {host : Host} {g : Guest} {depth : ℕ} {old new : Body}
+    → Copies host g depth old new
+    → stores_lanes old ≡ true
+    → stores_lanes new ≡ true
+keeps_masked_store (copy_next _ (copy_vector _ (same_masked_store _ _ _)) _) _ = refl
+keeps_masked_store (copy_late _ (copy_vector _ (same_masked_store _ _ _)) _) _ = refl
+keeps_masked_store (join_vector _ _ _ (same_masked_store _ _ _) _) _ = refl
+keeps_masked_store (drop_vector {operation = masked_store _ _ _} _ never _) _ =
+    absurd (false≢true never)
+keeps_masked_store _ never = absurd (false≢true never)

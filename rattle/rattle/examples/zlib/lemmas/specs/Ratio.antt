@@ -1,0 +1,274 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A bit gives 129 bytes at most, since a match of 258 takes two bits at least.
+
+from Rattle.format.specs.Adler32 use adler32
+from Rattle.format.specs.Bits use bits, from_lsb
+from Rattle.format.specs.Bytes use big_endian
+use Rattle.format.specs.Deflate as Deflate
+from Rattle.format.specs.Parser use and_then
+from Rattle.format.specs.Tables use distance_base, distance_extra, length_base, length_extra
+use Rattle.format.specs.Zlib as zlib
+from Rattle.lemmas.specs.Base use
+    Bool, List, Option, T, [], ap, false, leb, leb_yes, length, length_push, lengths, none, pow-suc,
+    refl, replicate, some, subst, suc, sym, true, zero, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌,
+    ◌^◌, ◌∙◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.lemmas.specs.BitLaws use IsBits, bits-bits, drop-IsBits, length-bits
+from Rattle.lemmas.specs.Chained.Bits use bytes_of, pick, with_bits, with_number
+from Rattle.lemmas.specs.Chained.Deflate use
+    block, blocks, coded_block, header, inflate, lengths_from, run_extra, run_least, run_value,
+    split, stored_block, under_header, with_triples
+from Rattle.lemmas.specs.Chained.Frames use expect, zlib_decode
+from Rattle.lemmas.specs.Chained.Huffman use decode, whole, with_code, words
+from Rattle.lemmas.specs.HuffmanLaws use decode_leaves, decode_takes
+from Rattle.lemmas.specs.Paste use length-copy_back
+from Rattle.lemmas.specs.Readers use Holds
+from Rattle.lemmas.specs.Same use inflate_same
+from Rattle.lemmas.specs.SameFrames use zlib_same
+from Rattle.lemmas.specs.TableLaws use length_bounds
+
+-- r is what a reader left of bs, after k bits at least
+abbrev Left : (k : ℕ) (bs r : List ℕ) → Type 0
+Left k bs r = IsBits r × (length r + k ≤ length bs)
+
+after : (w r : List ℕ) → IsBits (w ++ r) → IsBits r
+unfolding IsBits
+after [] r h = h
+after (b ∷ w) r h = after w r h.1
+
+record Has {X : Type 0} (P : X → Type 0) (x : Option X) : Type 0 where
+  holds : Holds P x
+
+no : {X : Type 0} {P : X → Type 0} → Has P none
+no = record { holds = tt }
+
+yes : {X : Type 0} {P : X → Type 0} {x : X} → P x → Has P (some x)
+yes h = record { holds = h }
+
+mod _ {X : Type 0} (P : X → Type 0) where
+  tested : (c : Bool) {x y : Option X} → (T c → Has P x) → Has P y → Has P (pick c x y)
+  unfolding pick
+  tested true a b = a tt
+  tested false a b = b
+
+  picked : (c : Bool) {x y : Option X} → Has P x → Has P y → Has P (pick c x y)
+  picked c a = tested c λ _. a
+
+  then :
+      {A : Type 0} {Q : A × List ℕ → Type 0} (d : Option (A × List ℕ)) (K : A → List ℕ → Option X)
+      → Has Q d
+      → ((p : A × List ℕ) → Q p → Has P (K p.0 p.1))
+      → Has P (and_then d K)
+  unfolding and_then
+  then none K q h = no
+  then (some p) K q h = h p q.holds
+
+  weaker : {Q : X → Type 0} (x : Option X) → Has Q x → ((z : X) → Q z → P z) → Has P x
+  weaker none q f = no
+  weaker (some z) q f = yes (f z q.holds)
+
+  some_bits : (k : ℕ) (bs : List ℕ) (K : List ℕ → List ℕ → Option X)
+      → IsBits bs
+      → ((xs r : List ℕ) → Left k bs r → from_lsb xs < 2 ^ k → Has P (K xs r))
+      → Has P (with_bits k bs K)
+  unfolding with_bits from_lsb IsBits
+  some_bits zero bs K is h = h [] bs (is, omega) omega
+  some_bits (suc k) [] K is h = no
+  some_bits (suc k) (b ∷ bs) K is h =
+      some_bits k bs (λ xs. K (b ∷ xs)) is.1
+        λ xs r l small.
+          let value : from_lsb xs * 2 + b < 2 ^ suc k = omega (is.0, pow-suc 2 k) in
+          h (b ∷ xs) r (l.0, omega l.1) value
+
+  number : (k : ℕ) (bs : List ℕ) (K : ℕ → List ℕ → Option X)
+      → IsBits bs
+      → ((e : ℕ) (r : List ℕ) → Left k bs r → e < 2 ^ k → Has P (K e r))
+      → Has P (with_number k bs K)
+  unfolding with_number
+  number k bs K is h = some_bits k bs (λ xs. K (from_lsb xs)) is λ xs. h (from_lsb xs)
+
+  code : (ws : List (List ℕ)) (bs : List ℕ) (K : ℕ → List ℕ → Option X)
+      → IsBits bs
+      → ((v : ℕ) (r : List ℕ) → Left 1 bs r → Has P (K v r))
+      → Has P (with_code ws bs K)
+  unfolding with_code
+  code ws bs K is h = go (decode ws bs) refl
+    where
+      go : (d : Option (ℕ × List ℕ)) → decode ws bs ≡ d → Has P (and_then d K)
+      go none e = no
+      go (some p) e =
+          let found = decode_leaves ws bs p.0 p.1 e in
+          h p.0 p.1
+            (after found.0 p.1 (subst IsBits found.1 is), omega (decode_takes ws bs p.0 p.1 e))
+
+  triples : (k : ℕ) (bs : List ℕ) (K : List ℕ → List ℕ → Option X)
+      → IsBits bs
+      → ((ts r : List ℕ) → Left 0 bs r → Has P (K ts r))
+      → Has P (with_triples k bs K)
+  unfolding with_triples
+  triples zero bs K is h = h [] bs (is, omega)
+  triples (suc k) bs K is h =
+      number 3 bs (λ t r. with_triples k r λ ts. K (t ∷ ts)) is
+        λ t r l _.
+          triples k r (λ ts. K (t ∷ ts)) l.0 λ ts r' m. h (t ∷ ts) r' (m.0, omega (l.1, m.1))
+
+  expected : (es input : List ℕ) (K : List ℕ → Option X)
+      → ((r : List ℕ) → Has P (K r))
+      → Has P (expect es input K)
+  unfolding expect
+  expected [] input K h = h input
+  expected (e ∷ es) [] K h = no
+  expected (e ∷ es) (b ∷ input) K h = picked _ (expected es input K h) no
+
+-- ---- a header
+
+lengths_left : (f : ℕ) (cs : List (List ℕ)) (total : ℕ) (acc bs : List ℕ)
+    → IsBits bs
+    → Has (λ (p : List ℕ × List ℕ). Left 0 bs p.1) (lengths_from f cs total acc bs)
+unfolding lengths_from
+lengths_left zero cs total acc bs is = no
+lengths_left (suc f) cs total acc bs is =
+    let P = λ (p : List ℕ × List ℕ). Left 0 bs p.1 in
+    picked P _
+      (code P cs bs _ is λ s r₁ l₁. number P (run_extra s) r₁ _ l₁.0 λ e r₂ l₂ _.
+        let more = acc ++ replicate (run_least s + e) (run_value s acc) in
+        picked P (s == 16 && length acc == 0) no (
+          picked P (leb (length more) total)
+            (weaker P _ (lengths_left f cs total more r₂ l₂.0)
+              λ p h. (h.0, omega (h.1, l₁.1, l₂.1)))
+            no))
+      (yes (is, omega))
+
+split_left : (k : ℕ) (bs : List ℕ) (d : Option (List ℕ × List ℕ))
+    → Has (λ (p : List ℕ × List ℕ). Left 0 bs p.1) d
+    → Has (λ (h : List ℕ × List ℕ × List ℕ). Left 0 bs h.2) (split k d)
+unfolding split
+split_left k bs none l = no
+split_left k bs (some p) l =
+    picked (λ (h : List ℕ × List ℕ × List ℕ). Left 0 bs h.2) _ (yes l.holds) no
+
+header_left :
+    (bs : List ℕ) → IsBits bs → Has (λ (h : List ℕ × List ℕ × List ℕ). Left 0 bs h.2) (header bs)
+unfolding header
+header_left bs is =
+    let P = λ (h : List ℕ × List ℕ × List ℕ). Left 0 bs h.2 in
+    number P 5 bs _ is λ hlit r₁ l₁ _. number P 5 r₁ _ l₁.0 λ hdist r₂ l₂ _.
+      number P 4 r₂ _ l₂.0 λ hclen r₃ l₃ _.
+        picked P (leb (hlit + 257) 286 && leb (hdist + 1) 30)
+          (triples P (hclen + 4) r₃ _ l₃.0 λ ts r₄ l₄.
+            let total = hlit + 257 + (hdist + 1) in
+            let cs = words (Deflate.length_code ts) in
+            picked P (whole (Deflate.length_code ts))
+              (weaker P _
+                (split_left (hlit + 257) r₄ _ (lengths_left (suc total) cs total [] r₄ l₄.0))
+                λ p h. (h.0, omega (h.1, l₁.1, l₂.1, l₃.1, l₄.1)))
+              no)
+          no
+
+-- ---- blocks
+
+abbrev Paid : (bs out : List ℕ) → List ℕ × List ℕ → Type 0
+Paid bs out p = IsBits p.1 × (length p.0 + 129 * length p.1 ≤ length out + 129 * length bs)
+
+coded_paid : (ws ds : List (List ℕ)) (f : ℕ) (bs out : List ℕ)
+    → IsBits bs
+    → Has (Paid bs out) (coded_block ws ds f bs out)
+unfolding coded_block
+coded_paid ws ds zero bs out is = no
+coded_paid ws ds (suc f) bs out is =
+    let P = Paid bs out in
+    code P ws bs _ is λ v r₁ l₁.
+      picked P _
+        (weaker P _ (coded_paid ws ds f r₁ _ l₁.0)
+          λ p h. (h.0, omega (h.1, l₁.1, length_push out v)))
+        (picked P _ (yes (l₁.0, omega l₁.1)) (
+          tested P _
+            (λ t. number P (length_extra (v - 257)) r₁ _ l₁.0 λ e r₂ l₂ small.
+              code P ds r₂ _ l₂.0 λ k r₃ l₃.
+                picked P (leb k 29)
+                  (number P (distance_extra k) r₃ _ l₃.0 λ e' r₄ l₄ _.
+                    let more =
+                      Deflate.copy_back (length_base (v - 257) + e) (distance_base k + e') out in
+                    picked P (leb (distance_base k + e') (length out))
+                      (weaker P _ (coded_paid ws ds f r₄ more l₄.0) λ p h. (h.0,
+                        omega (h.1, l₁.1, l₂.1, l₃.1, l₄.1, length-copy_back,
+                          length_bounds (v - 257) (leb_yes t))))
+                      no)
+                  no)
+            no))
+
+length-bytes_of : (n : ℕ) (bs : List ℕ) → length (bytes_of n bs) ≡ n
+unfolding bytes_of
+length-bytes_of zero bs = refl
+length-bytes_of (suc n) bs = ap suc (length-bytes_of n _)
+
+stored_paid : (bs out : List ℕ) → IsBits bs → Has (Paid bs out) (stored_block bs out)
+unfolding stored_block
+stored_paid bs out is =
+    let P = Paid bs out in
+    number P 16 _ _ (drop-IsBits _ bs is) λ len r₁ l₁ _. number P 16 r₁ _ l₁.0 λ nlen r₂ l₂ _.
+      picked P (len + nlen == 2 ^ 16 - 1)
+        (some_bits P (len * 8) r₂ _ l₂.0 λ xs r₃ l₃ _.
+          yes {x = (out ++ bytes_of len xs, r₃)}
+            (l₃.0, omega (l₁.1, l₂.1, l₃.1, lengths, length-bytes_of len xs)))
+        no
+
+under_paid : (bs out : List ℕ) (h : Option (List ℕ × List ℕ × List ℕ))
+    → Has (λ (h : List ℕ × List ℕ × List ℕ). Left 0 bs h.2) h
+    → Has (Paid bs out) (under_header h out)
+unfolding under_header
+under_paid bs out none l = no
+under_paid bs out (some h) l =
+    weaker (Paid bs out) _ (coded_paid (words h.0) (words h.1) (suc (length h.2)) h.2 out l.holds.0)
+      λ p k. (k.0, omega (k.1, l.holds.1))
+
+block_paid : (kind : ℕ) (bs out : List ℕ) → IsBits bs → Has (Paid bs out) (block kind bs out)
+unfolding block
+block_paid zero bs out is = stored_paid bs out is
+block_paid (suc zero) bs out is =
+    coded_paid (words Deflate.fixed_lengths) (words Deflate.fixed_distances) (suc (length bs)) bs
+      out is
+block_paid (suc (suc zero)) bs out is = under_paid bs out (header bs) (header_left bs is)
+block_paid (suc (suc (suc k))) bs out is = no
+
+blocks_paid : (f : ℕ) (bs out : List ℕ) → IsBits bs → Has (Paid bs out) (blocks f bs out)
+unfolding blocks
+blocks_paid zero bs out is = no
+blocks_paid (suc f) bs out is =
+    let P = Paid bs out in
+    number P 1 bs _ is λ final r₁ l₁ _. number P 2 r₁ _ l₁.0 λ kind r₂ l₂ _.
+      then P (block kind r₂ out) (λ o r. pick (final == 1) (some (o, r)) (blocks f r o))
+        (block_paid kind r₂ out l₂.0)
+        λ p h.
+          picked P (final == 1) (yes (h.0, omega (h.1, l₁.1, l₂.1)))
+            (weaker P _ (blocks_paid f p.1 p.0 h.0) λ q k. (k.0, omega (k.1, h.1, l₁.1, l₂.1)))
+
+-- ---- the stream
+
+abbrev Within : (input out : List ℕ) → Type 0
+Within input out = length out ≤ length input * 1032
+
+inflate_within : (input : List ℕ) → Has (λ (p : List ℕ × List ℕ). Within input p.0) (inflate input)
+unfolding inflate
+inflate_within input =
+    then (λ (p : List ℕ × List ℕ). Within input p.0) _ _
+      (blocks_paid (suc (length (bits input))) (bits input) [] (bits-bits input))
+      λ p h. yes (omega (h.1, length-bits input))
+
+zlib_within : (input : List ℕ) → Has (Within input) (zlib_decode input)
+unfolding zlib_decode
+zlib_within [] = no
+zlib_within [ _ ] = no
+zlib_within (cmf ∷ flg ∷ body) =
+    let P = Within (cmf ∷ flg ∷ body) in
+    picked P _
+      (then P {Q = λ p. Within body p.0} (Deflate.inflate body) _
+        (rw (inflate_same body) (inflate_within body))
+        λ p h. expected P (big_endian 4 (adler32 p.0)) p.1 _ λ _. picked P _ (yes (omega h)) no)
+      no
+
+pub most_ratio :
+    (input out : List ℕ) → zlib.decode input ≡ some out → length out ≤ length input * 1032
+most_ratio input out is =
+    (subst (Has (Within input)) (sym (zlib_same input) ∙ is) (zlib_within input)).holds

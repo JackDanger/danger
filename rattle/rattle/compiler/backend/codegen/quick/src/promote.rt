@@ -1,0 +1,799 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Turns objects whose addresses don't escape into variables, by building the function again.
+//!
+//! A second build also knows which `Set` is a variable's last, and so sees through loops.
+
+ghost {
+  from Rattle.flat.specs.Internal.Existing use
+    AddressExists, GivesExisting, HasNamed, IsIndexed, StaysIndexed, ValueExists
+};
+ghost { from Rattle.flat.specs.Internal.Fine use HasPart };
+ghost { from Rattle.flat.specs.Internal.Flow use KeepsFlow };
+ghost {
+  from Rattle.flat.specs.Internal.Marking use
+    AddsCells, AddsFloats, AddsWord, Halves, HasChosen, HasEntries, HasMarked, HasTables, IsBased,
+    IsNeeded, NotesAccess, NotesUse, NotesWidth, Raises, access_of
+};
+ghost { from Rattle.flat.specs.Internal.Promoting use keeps_whole };
+ghost { from Rattle.flat.specs.Internal.Mirrors use Redirects, Steers };
+ghost {
+  from Rattle.flat.specs.Internal.Promoting use
+    Again, ChangesOnly, Chooses, IsAccess, IsFramed, IsLoose, IsPromotedFrame, IsTable, Locates,
+    Narrows, Rebuilds, Recomputes, Steps
+};
+ghost {
+  from Rattle.flat.specs.Internal.Tidy use
+    AgainWell, AreKept, LocatesWell, MayRebuild, MayRedo, MayStep, NarrowsWell, RecomputesWell,
+    StepsWell
+};
+ghost { from Rattle.flat.specs.View use IsCounted, program_of };
+ghost { from Rattle.flat_ir.specs.Program use IsShaped, nothing };
+ghost { from Rattle.flat_ir.types use Kind };
+ghost { from Rattle.flat_rules.specs.Knowing use AreAvailable };
+ghost { from Rattle.flat_rules.specs.Rebuilt use may_be_dropped };
+ghost { from Rattle.flat_stages.specs.Building use falls_through };
+ghost { from Rattle.flat_stages.specs.Stages use Improves };
+ghost { from Rattle.limits.specs.TheConstants use MAX_FLAT_PROMOTED_BYTES };
+ghost { from RattleLemmas.Tests use IsFalse, IsTrue };
+ghost { from native.List use get_or };
+
+use crate::builder::Builder;
+use crate::cells::{
+    Cells, clear_cells, join_cells, has_place, may_peek, read_part, read_vector, split_cells,
+    write_cells, write_vector,
+};
+use crate::fold::{Address, address, alike, arithmetic, bytes, vectors, weaves, widened};
+use crate::table::Table;
+use flat_ir::*;
+use limits::MAX_FLAT_PROMOTED_BYTES;
+
+/// How a value is used: only as the base of accesses, or also in other ways.
+const AS_BASE: u32 = 1;
+const AS_VALUE: u32 = 3;
+
+#[derive(Clone, Copy)]
+struct Accesses {
+    is_used: bool,
+    escapes: bool,
+    /// A bit for each word with a store of four bytes.
+    halved: u32,
+    /// A bit for each four bytes at which a float of that width is accessed.
+    singles: u64,
+    doubles: u64,
+    /// Some access isn't of a vector that one variable could hold, nor a load from one half of it.
+    by_parts: bool,
+    /// There is a load from such a half, and one of a whole vector.
+    is_peeked: bool,
+    is_loaded: bool,
+    /// How often its first vector is stored whole, up to twice.
+    stores: u8,
+    /// Its first variable, once it is promoted.
+    first: Variable,
+}
+
+const UNUSED: Accesses = Accesses {
+    is_used: false,
+    escapes: false,
+    halved: 0,
+    singles: 0,
+    doubles: 0,
+    by_parts: false,
+    is_peeked: false,
+    is_loaded: false,
+    stores: 0,
+    first: NONE,
+};
+
+#[derive(Drop)]
+pub struct Promoter {
+    source: Table<Op>,
+    /// What each old value has become. Before that, whether it is used.
+    values: Table<Value>,
+    accesses: Table<Accesses>,
+    last_sets: Table<u32>,
+}
+
+impl Promoter {
+    pub fn new() -> Promoter {
+        Promoter {
+            source: Table::new(),
+            values: Table::new(),
+            accesses: Table::new(),
+            last_sets: Table::new(),
+        }
+    }
+
+    /// `rereads` says that variables stand for values too, so a loop alone is worth a second build.
+    /// This says whether the builder still holds the function.
+    pub fn run<level l>(&mut self, b: &mut Builder, rounds: u32, rereads: bool) -> bool
+    where
+        l >= 1,
+        logic l
+        requires shaped { IsShaped (program_of b.old) × IsCounted b.old × IsIndexed b.old }
+        requires available { AreAvailable (program_of b.old) }
+        ensures improves {
+            IsTrue result → Improves (program_of b.old) (program_of b.new) × IsCounted b.new
+        }
+        ensures exists { IsIndexed b.new }
+        ensures available { IsTrue result → AreAvailable (program_of b.new) }
+    {
+        let mut has_objects = !b.objects.is_empty();
+        for round in 0..rounds {
+            let has_loops = rereads && round == 0 && b.latest_loop > 0;
+            if !has_loops && !(has_objects && self.may_promote(b)) {
+                return true;
+            }
+            let (promotes, leaves) = self.decide(b);
+            if !promotes && !has_loops {
+                return true;
+            } else if !self.rebuild(b) {
+                return false;
+            }
+            has_objects = leaves;
+        }
+        true
+    }
+
+    /// Builds the function once more, whether or not that promotes an object.
+    pub fn again_all<level l>(&mut self, b: &mut Builder) -> bool
+    where
+        l >= 1,
+        logic l
+        requires shaped { IsShaped (program_of b.old) × IsCounted b.old × IsIndexed b.old }
+        requires available { AreAvailable (program_of b.old) }
+        ensures improves {
+            IsTrue result → Improves (program_of b.old) (program_of b.new) × IsCounted b.new
+        }
+        ensures exists { IsIndexed b.new }
+    {
+        let _promotes = self.decide(b);
+        self.rebuild(b)
+    }
+
+    /// A quick test, which most functions fail. Some object has to be accessed, while nothing that is
+    /// always needed takes its address.
+    fn may_promote(&mut self, b: &Builder) -> bool
+        requires { IsIndexed b.now }
+    {
+        self.values.fill(b.objects.len(), 0);
+        for position in 1..b.ops.len() {
+            note_objects(&mut self.values, b, b.at(position));
+        }
+        self.values.as_slice().contains(&AS_BASE)
+    }
+
+    fn decide(&mut self, b: &mut Builder) -> (bool, bool)
+        requires shaped { IsShaped (program_of b.old) × IsCounted b.old × IsIndexed b.old }
+        requires available { AreAvailable (program_of b.old) }
+        ensures chooses { Chooses self.new b.old b.new result.0 }
+        ensures exists { IsIndexed b.new × MayRebuild self.new b.new }
+    {
+        self.mark(b);
+        self.values.put(0, ANY);
+        self.choose(b)
+    }
+
+    fn mark(&mut self, b: &Builder)
+        requires { IsIndexed b.now }
+        ensures marks { HasMarked b.now self.new 1 }
+        ensures sizes { HasTables b.now self.new }
+    {
+        self.values.fill(b.ops.len(), 0);
+        self.accesses.fill(b.objects.len(), UNUSED);
+        self.last_sets.fill(b.variables.len(), 0);
+
+        for later in 1..b.ops.len() {
+            self.mark_operands(b, b.ops.len() - later);
+        }
+    }
+
+    #[inline(always)]
+    fn mark_operands(&mut self, b: &Builder, position: u32)
+        requires { IsIndexed b.now × ValueExists b.now position × HasTables b.now self.old }
+        ensures sizes { HasTables b.now self.new }
+        ensures marks {
+            0 < position
+            → HasMarked b.now self.old (position + 1)
+            → HasMarked b.now self.new position
+        }
+    {
+        let (op, mark) = (b.at(position), self.values.item(position));
+        if !is_needed(&mut self.last_sets, b, op, position, mark) {
+            return;
+        }
+        let first = note_use(&mut self.accesses, b, op, mark);
+        raise(&mut self.values, position, AS_BASE);
+        raise(&mut self.values, op.a, first);
+        raise(&mut self.values, op.b, AS_VALUE);
+        if has_third(op.kind) {
+            raise(&mut self.values, op.c, AS_VALUE);
+        }
+    }
+
+    /// Says whether any object is promoted, and whether any that could be is left.
+    fn choose(&mut self, b: &mut Builder) -> (bool, bool)
+        requires { IsIndexed b.old × (length self.old.accesses ≡ length b.old.objects) }
+        ensures chooses {
+            HasChosen self.old self.new b.old b.new result.0 (length self.old.accesses)
+        }
+        ensures exists {
+            StaysIndexed b.old b.new × (length self.new.accesses ≡ length self.old.accesses)
+        }
+    {
+        let (mut promotes, mut leaves) = (false, false);
+        for index in 0..self.accesses.len() {
+            let (it, size) = (self.accesses.item(index), b.objects.item(index).size);
+            leaves |= it.escapes && size <= MAX_FLAT_PROMOTED_BYTES;
+            if is_promoted(it, b.objects.item(index).align) {
+                promotes = true;
+                let first = b.variables.len();
+                self.accesses.put(index, Accesses { first, ..it });
+                add_cells(b, it, size.div_ceil(8));
+            }
+        }
+        (promotes, leaves)
+    }
+
+    fn cells(&self, b: &Builder, object: Object) -> Cells
+        requires { AreKept self.now b.now × (object < length self.now.accesses) }
+        ensures { IsTable self.now b.now object result }
+    {
+        let (it, room) = (self.accesses.item(object), b.objects.item(object));
+        Cells {
+            first: it.first,
+            size: room.size,
+            halved: it.halved,
+            are_vectors: keeps_whole(it),
+        }
+    }
+
+    #[inline(always)]
+    fn value(&self, old: Value) -> Value
+        requires { old < length self.now.values }
+        ensures { result ≡ get_or self.now.values old 0 }
+    {
+        self.values.item(old)
+    }
+
+    #[inline(always)]
+    fn last_set(&self, variable: Variable) -> u32
+        requires { variable < length self.now.last_sets }
+        ensures { result ≡ get_or self.now.last_sets variable 0 }
+    {
+        self.last_sets.item(variable)
+    }
+
+    #[inline(always)]
+    fn base(&self, op: Op) -> Op
+        requires { op.a < length self.now.source }
+        ensures { result ≡ get_or self.now.source op.a nothing }
+    {
+        self.source.item(op.a)
+    }
+
+    /// Fails if the function grows too large.
+    fn rebuild(&mut self, b: &mut Builder) -> bool
+        requires { IsIndexed b.old × MayRebuild self.old b.old }
+        ensures rebuilds { IsTrue result → Rebuilds self.old b.old b.new }
+        ensures exists { IsIndexed b.new }
+    {
+        std::mem::swap(&mut self.source, &mut b.ops);
+        b.restart();
+
+        for position in 1..self.source.len() {
+            self.step(b, position);
+        }
+        b.is_small()
+    }
+
+    #[inline(always)]
+    fn step(&mut self, b: &mut Builder, position: u32)
+        requires {
+            IsIndexed b.old × (position < length self.old.source) × MayStep self.old b.old position
+        }
+        ensures sizes {
+            (self.new ≡ record self.old { values = self.new.values })
+            × (length self.new.values ≡ length self.old.values)
+        }
+        ensures others { ChangesOnly self.old.values self.new.values position }
+        ensures exists { StaysIndexed b.old b.new }
+        ensures meaning { Steps self.old self.new b.old b.new position }
+        ensures fine { StepsWell self.old self.new b.old b.new position }
+        ensures flows { Steers b.old b.new (get_or self.old.source position nothing) }
+    {
+        let op = self.source.item(position);
+        if !is_built(op, self.values.item(position)) {
+            return;
+        }
+        match op.kind {
+            Kind::Label => b.bind(op.c),
+            Kind::EndLoop => {
+                if b.targets.item(op.c).first != NONE {
+                    b.end_loop(op.c);
+                }
+            }
+            _ if b.is_reached => {
+                let new = self.again(b, op, position);
+                self.values.put(position, new);
+            }
+            // Nothing that is reached uses it.
+            _ => self.values.put(position, NONE),
+        }
+    }
+
+    #[inline(always)]
+    fn again(&self, b: &mut Builder, old: Op, position: u32) -> Value
+        requires exist {
+            IsIndexed b.old
+            × MayRedo self.now b.old old
+            × ¬ (old.kind ≡ Kind.Label)
+            × ¬ (old.kind ≡ Kind.EndLoop)
+        }
+        requires part { HasPart old }
+        ensures meaning { Again self.now b.old b.new old position result }
+        ensures fine { AgainWell self.now b.old b.new old position result }
+        ensures exists { GivesExisting b.old b.new result }
+        ensures flows { Redirects b.old b.new old }
+        ensures falls { IsTrue b.new.is_reached → falls_through old ≡ true }
+    {
+        let x = self.value(old.a);
+        let y = self.value(old.b);
+        let new = Op { a: x, b: y, ..old };
+
+        match old.kind {
+            Kind::Get => return b.read(old.c, self.last_set(old.c) < position),
+            Kind::Set => b.set(old.c, x, self.last_set(old.c) == position),
+            Kind::Frame => return self.frame(b, old, position),
+            Kind::Load | Kind::Store => return self.access(b, old, position),
+            Kind::Address => {
+                let address = locate(b, old, x, y);
+                return address::pointer(b, address);
+            }
+            Kind::Alu
+            | Kind::Multiply
+            | Kind::Shift
+            | Kind::Divide
+            | Kind::Extend
+            | Kind::Insert
+            | Kind::Compare
+            | Kind::ToFloat
+            | Kind::FromFloat => return recompute(b, old, x, y),
+
+            Kind::Loop => b.start_loop(old.c),
+            Kind::Jump => b.jump(old.c),
+            Kind::Branch => {
+                let x = tested(b, old, x, y);
+                alike::branch_if_open(b, old.x, old.width, x, y, old.c);
+            }
+            Kind::Return | Kind::Unreachable => b.stop(new),
+            Kind::Call if old.x == FOR_GOOD => b.stop(new),
+            Kind::Select | Kind::FloatMulAdd | Kind::DivideLong | Kind::Carry | Kind::Atomic => {
+                return b.push(Op {
+                    c: self.value(old.c),
+                    ..new
+                });
+            }
+            Kind::SetLane => return b.push(weaves::or_woven(b, new)),
+            _ => return b.push(new),
+        }
+        ANY
+    }
+
+    #[inline(always)]
+    fn frame(&self, b: &mut Builder, old: Op, position: u32) -> Value
+        requires { IsIndexed b.old × MayRedo self.now b.old old × (old.kind ≡ Kind.Frame) }
+        ensures meaning { old.kind ≡ Kind.Frame → Again self.now b.old b.new old position result }
+        ensures fine { old.kind ≡ Kind.Frame → AgainWell self.now b.old b.new old position result }
+        ensures exists { GivesExisting b.old b.new result }
+        ensures flows { KeepsFlow b.old b.new }
+    {
+        let cells = self.cells(b, old.c);
+        if cells.first != NONE {
+            if old.x != 0 {
+                clear_cells(b, cells);
+            }
+            ANY
+        } else if entry(&self.accesses, old.c).is_used {
+            b.push(Op {
+                a: ANY,
+                b: ANY,
+                ..old
+            })
+        } else {
+            ANY
+        }
+    }
+
+    fn access(&self, b: &mut Builder, old: Op, position: u32) -> Value
+        requires { IsIndexed b.old × MayRedo self.now b.old old × IsAccess old }
+        ensures meaning { IsAccess old → Again self.now b.old b.new old position result }
+        ensures fine { IsAccess old → AgainWell self.now b.old b.new old position result }
+        ensures exists { GivesExisting b.old b.new result }
+        ensures flows { KeepsFlow b.old b.new }
+    {
+        let frame = self.base(old);
+        if self.is_promoted(frame) {
+            return self.access_cells(b, old, frame, position);
+        }
+
+        let x = self.value(old.a);
+        let y = self.value(old.b);
+        let address = locate(b, old, x, y);
+        if is_store(old) {
+            let source = self.value(old.c);
+            if old.width == VECTOR_BYTES {
+                vectors::store(b, address, source);
+                return ANY;
+            }
+            address::store(b, address, old.width, source);
+            ANY
+        } else if old.width == VECTOR_BYTES {
+            vectors::load(b, address)
+        } else if old.class == FLOAT {
+            address::load_float(b, address, old.width)
+        } else {
+            address::load(b, address, old.width, old.c != 0)
+        }
+    }
+
+    #[inline(always)]
+    fn is_promoted(&self, frame: Op) -> bool
+        requires { frame.kind ≡ Kind.Frame → frame.c < length self.now.accesses }
+        ensures yes { IsTrue result → IsPromotedFrame self.now frame }
+        ensures no { IsFalse result → IsLoose self.now frame }
+    {
+        match frame.kind {
+            Kind::Frame => self.accesses.item(frame.c).first != NONE,
+            _ => false,
+        }
+    }
+
+    fn access_cells(&self, b: &mut Builder, old: Op, frame: Op, position: u32) -> Value
+        requires {
+            IsIndexed b.old
+            × MayRedo self.now b.old old
+            × IsAccess old
+            × IsFramed self.now old frame
+        }
+        ensures meaning {
+            IsAccess old
+            → IsFramed self.now old frame
+            → Again self.now b.old b.new old position result
+        }
+        ensures fine {
+            IsAccess old
+            → IsFramed self.now old frame
+            → AgainWell self.now b.old b.new old position result
+        }
+        ensures exists { GivesExisting b.old b.new result }
+        ensures flows { KeepsFlow b.old b.new }
+    {
+        let (cells, offset) = (self.cells(b, frame.c), frame.d.wrapping_add(old.d));
+        if is_store(old) {
+            let source = self.value(old.c);
+            if old.width == VECTOR_BYTES {
+                if cells.are_vectors {
+                    write_vector(b, cells, offset, source);
+                    return ANY;
+                }
+                split_cells(b, cells, offset, source);
+                return ANY;
+            }
+            write_cells(b, cells, offset, old.width, source);
+            return ANY;
+        } else if old.width == VECTOR_BYTES {
+            if cells.are_vectors {
+                return read_vector(b, cells, offset);
+            }
+            return join_cells(b, cells, offset);
+        }
+        let word = read_part(b, cells, offset, old.width, old.c != 0);
+        if old.class == FLOAT {
+            bytes::to_float(b, word, old.width)
+        } else {
+            word
+        }
+    }
+}
+
+#[inline(always)]
+fn raise(table: &mut Table<u32>, index: u32, level: u32)
+    requires { index < length table.old }
+    ensures raises { Raises table.old table.new index level }
+    ensures size { length table.new ≡ length table.old }
+{
+    let slot = table.item_mut(index);
+    *slot = (*slot).max(level);
+}
+
+#[inline(always)]
+fn entry(accesses: &Table<Accesses>, object: Object) -> Accesses
+    requires { object < length accesses.now }
+    ensures { result ≡ access_of accesses.now object }
+{
+    accesses.item(object)
+}
+
+#[inline(always)]
+fn is_store(op: Op) -> bool
+    ensures yes { IsTrue result → op.kind ≡ Kind.Store }
+    ensures no { IsFalse result → ¬ (op.kind ≡ Kind.Store) }
+{
+    matches!(op.kind, Kind::Store)
+}
+
+#[inline(always)]
+fn has_no_effect(kind: Kind) -> bool
+    ensures may { IsTrue result → (may_be_dropped kind ≡ true) ⊎ (kind ≡ Kind.Frame) }
+    ensures frame { kind ≡ Kind.Frame → IsTrue result }
+{
+    (kind as u8) < Kind::Store as u8
+}
+
+#[inline(always)]
+fn is_needed(last_sets: &mut Table<u32>, b: &Builder, op: Op, position: u32, mark: u32) -> bool
+    requires {
+        IsIndexed b.now × HasNamed b.now op × (length last_sets.old ≡ length b.now.variables)
+    }
+    ensures needed { IsNeeded b.now last_sets.old last_sets.new op position mark result }
+    ensures size { length last_sets.new ≡ length last_sets.old }
+{
+    match op.kind {
+        Kind::Set if b.known(op.c).number == NONE => false,
+        Kind::Set => {
+            raise(last_sets, op.c, position);
+            true
+        }
+        kind => !has_no_effect(kind) || mark != 0,
+    }
+}
+
+/// Raises the level of each object that the operation uses.
+#[inline(always)]
+fn note_objects(levels: &mut Table<u32>, b: &Builder, op: Op)
+    requires { IsIndexed b.now × HasNamed b.now op × (length levels.old ≡ length b.now.objects) }
+    ensures { length levels.new ≡ length levels.old }
+{
+    match op.kind {
+        Kind::Load => note_object(levels, b, op.a, AS_BASE),
+        Kind::Store => {
+            note_object(levels, b, op.a, AS_BASE);
+            note_object(levels, b, op.c, AS_VALUE);
+        }
+        Kind::Copy => {
+            note_object(levels, b, op.a, AS_VALUE);
+            note_object(levels, b, op.b, AS_VALUE);
+        }
+        Kind::Outgoing => note_object(levels, b, op.a, AS_VALUE),
+        _ => {}
+    }
+}
+
+#[inline(always)]
+fn note_object(levels: &mut Table<u32>, b: &Builder, pointer: Value, level: u32)
+    requires {
+        IsIndexed b.now × ValueExists b.now pointer × (length levels.old ≡ length b.now.objects)
+    }
+    ensures { length levels.new ≡ length levels.old }
+{
+    let op = b.at(pointer);
+    if matches!(op.kind, Kind::Frame) {
+        raise(levels, op.c, level);
+    }
+}
+
+/// Says how the first operand is used.
+#[inline(always)]
+fn note_use(accesses: &mut Table<Accesses>, b: &Builder, op: Op, mark: u32) -> u32
+    requires { IsIndexed b.now × HasNamed b.now op × (length accesses.old ≡ length b.now.objects) }
+    ensures same_length { length accesses.new ≡ length accesses.old }
+    ensures notes {
+        HasEntries b.now accesses.old op → NotesUse b.now accesses.old accesses.new op mark result
+    }
+{
+    match op.kind {
+        Kind::Frame => {
+            let it = entry(accesses, op.c);
+            let escapes = it.escapes | (mark > AS_BASE);
+            accesses.put(
+                op.c,
+                Accesses {
+                    is_used: true,
+                    escapes,
+                    ..it
+                },
+            );
+            AS_VALUE
+        }
+        _ if is_based(b, op) => {
+            note(accesses, b, op);
+            AS_BASE
+        }
+        _ => AS_VALUE,
+    }
+}
+
+#[inline(always)]
+fn is_based(b: &Builder, op: Op) -> bool
+    requires { IsIndexed b.now × ValueExists b.now op.a }
+    ensures { IsTrue result → IsBased b.now op }
+{
+    matches!(op.kind, Kind::Load | Kind::Store)
+        && op.b == ANY
+        && matches!(b.at(op.a).kind, Kind::Frame)
+}
+
+fn note(accesses: &mut Table<Accesses>, b: &Builder, op: Op)
+    requires {
+        IsIndexed b.now
+        × HasNamed b.now op
+        × IsBased b.now op
+        × (length accesses.old ≡ length b.now.objects)
+    }
+    ensures same_length { length accesses.new ≡ length accesses.old }
+    ensures notes {
+        IsBased b.now op × HasEntries b.now accesses.old op
+        → NotesAccess b.now accesses.old accesses.new op
+    }
+{
+    let frame = b.at(op.a);
+    let offset = widened(frame.d).wrapping_add(widened(op.d));
+    let (room, it) = (b.objects.item(frame.c), accesses.item(frame.c));
+    let size = room.size;
+    if !is_inside(offset, op.width, size) {
+        let escapes = true;
+        return accesses.put(frame.c, Accesses { escapes, ..it });
+    }
+    let is_store = matches!(op.kind, Kind::Store);
+    let class = if is_store { b.at(op.c).class } else { op.class };
+    let (at, is_float) = (low(offset), class == FLOAT);
+    let peeks = may_peek(op, room, at);
+    accesses.put(frame.c, noted(it, at, op.width, is_store, is_float, peeks));
+}
+
+#[inline(always)]
+fn is_inside(offset: u64, width: u8, size: u32) -> bool
+    ensures { IsTrue result → (offset + width ≤ size) × (size ≤ MAX_FLAT_PROMOTED_BYTES) }
+{
+    size <= MAX_FLAT_PROMOTED_BYTES && offset <= size as u64 && offset + width as u64 <= size as u64
+}
+
+#[inline(always)]
+fn noted(
+    it: Accesses,
+    offset: u32,
+    width: u8,
+    is_store: bool,
+    is_float: bool,
+    peeks: bool,
+) -> Accesses
+    ensures keeps { (result.is_used ≡ it.is_used) × (result.escapes ≡ it.escapes) }
+    ensures first { result.first ≡ it.first }
+    ensures halved { Halves it.halved result.halved offset width }
+    ensures widths { NotesWidth it result offset width (IsTrue peeks) }
+{
+    let halves = (width == 4) & (is_store | is_float);
+    let starts = is_store & (width == VECTOR_BYTES) & (offset == 0);
+    let (word, place) = (bit(offset / 8), 1 << (offset / 4 % 64));
+    Accesses {
+        halved: it.halved | if halves { word } else { 0 },
+        singles: it.singles | if is_float & (width == 4) { place } else { 0 },
+        doubles: it.doubles | if is_float & (width == 8) { place } else { 0 },
+        by_parts: it.by_parts | !peeks & ((width != VECTOR_BYTES) | (offset % 16 != 0)),
+        is_peeked: it.is_peeked | peeks,
+        is_loaded: it.is_loaded | !is_store & (width == VECTOR_BYTES),
+        stores: it.stores.wrapping_add(starts as u8).min(2),
+        ..it
+    }
+}
+
+/// What is only taken apart is split once.
+#[inline(always)]
+fn keeps_whole(it: Accesses) -> bool
+    ensures { result ≡ keeps_whole it }
+{
+    !it.by_parts & (!it.is_peeked | it.is_loaded)
+}
+
+/// As words, a long vector that changes would be split and joined each time.
+#[inline(always)]
+fn is_promoted(it: Accesses, align: u32) -> bool
+    ensures { IsTrue result → (it.is_used ≡ true) × (it.escapes ≡ false) }
+{
+    it.is_used & !it.escapes & !(it.by_parts & it.is_loaded & (it.stores > 1) & (align >= 32))
+}
+
+fn add_cells(b: &mut Builder, it: Accesses, words: u32)
+    requires { IsIndexed b.old }
+    ensures adds { AddsCells b.old b.new it.halved words }
+    ensures floats { keeps_whole it ≡ true → AddsFloats b.old b.new }
+    ensures exists { StaysIndexed b.old b.new }
+{
+    for word in 0..words {
+        add_word(b, it, word);
+    }
+}
+
+#[inline(always)]
+fn add_word(b: &mut Builder, it: Accesses, word: u32)
+    requires { IsIndexed b.old }
+    ensures adds { AddsWord b.old b.new it.halved word }
+    ensures floats { keeps_whole it ≡ true → AddsFloats b.old b.new }
+    ensures exists { StaysIndexed b.old b.new }
+{
+    let are_whole = keeps_whole(it);
+    if !has(it.halved, word) {
+        b.variable(are_whole | has_place(it.doubles, word << 1));
+    } else {
+        b.variable(are_whole | has_place(it.singles, word << 1));
+        b.variable(are_whole | has_place(it.singles, word << 1 | 1));
+    }
+}
+
+#[inline(always)]
+fn is_built(op: Op, mark: u32) -> bool
+    ensures { IsTrue result ↔ (¬ (mark ≡ 0) ⊎ (op.kind ≡ Kind.Frame)) }
+{
+    mark != 0 || matches!(op.kind, Kind::Frame)
+}
+
+#[inline(always)]
+fn locate(b: &mut Builder, old: Op, base: Value, index: Value) -> Address
+    requires { IsIndexed b.old × ValueExists b.old base × ValueExists b.old index }
+    ensures meaning { Locates b.old b.new old base index result }
+    ensures fine { LocatesWell b.old b.new old base index result }
+    ensures exists { StaysIndexed b.old b.new × AddressExists b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    let start = address::address(b, base);
+    let address = address::advance(b, start, widened(old.d));
+    if old.b != ANY {
+        address::index(b, address, index, shifted_up(1, old.x))
+    } else {
+        address
+    }
+}
+
+#[inline(always)]
+fn recompute(b: &mut Builder, old: Op, x: Value, y: Value) -> Value
+    requires exist { IsIndexed b.old × ValueExists b.old x × ValueExists b.old y }
+    requires part { HasPart old }
+    ensures meaning { Recomputes b.old b.new old x y result }
+    ensures fine { RecomputesWell b.old b.new old x y result }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    match old.kind {
+        Kind::Alu => arithmetic::alu(b, old.x, old.width, x, y),
+        Kind::Multiply => arithmetic::multiply(b, old.width, x, y),
+        Kind::Shift if old.b == ANY => arithmetic::shift_by(b, old.x, old.width, x, byte(old.d)),
+        Kind::Shift if y == ANY => ANY,
+        Kind::Shift => arithmetic::shift(b, old.x, old.width, x, y),
+        Kind::Divide => arithmetic::divide(b, old.x, old.width, x, y),
+        Kind::Extend => bytes::extend(b, x, old.width, old.x != 0),
+        Kind::Insert => bytes::insert(b, x, old.x, old.width, y, old.d != 0),
+        Kind::Compare => {
+            let x = tested(b, old, x, y);
+            bytes::compare(b, old.x, old.width, x, y)
+        }
+        Kind::ToFloat => bytes::to_float(b, x, old.width),
+        _ => bytes::to_word(b, x, old.width),
+    }
+}
+
+/// A narrow test of a word that has just been put together needs only its lowest part.
+fn tested(b: &mut Builder, test: Op, left: Value, right: Value) -> Value
+    requires { IsIndexed b.old × ValueExists b.old left × ValueExists b.old right }
+    ensures meaning { Narrows b.old b.new test left right result }
+    ensures fine { NarrowsWell b.old b.new test left right result }
+    ensures exists { GivesExisting b.old b.new result }
+    ensures flows { KeepsFlow b.old b.new }
+{
+    if matches!(b.at(left).kind, Kind::Insert) && matches!(b.at(right).kind, Kind::Constant) {
+        bytes::extend(b, left, test.width, false)
+    } else {
+        left
+    }
+}

@@ -1,0 +1,303 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel's record of the process's threads and signals.
+
+from Prim.Native.Nat use ℕ
+from Rattle.linux.specs.Executable use Subscription, dumps_core, has_sent, may_dump, terminates
+from RattleLanguage.Options use is_some
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Init use eqBits, eqNat, ◌#◌, ◌==◌, ◌∈◌
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Errno use Errno
+from X86User.Abi.Flags use has, isTaskId
+from X86User.Abi.Signal use
+    SA_IMMUTABLE, SIGCONT, SIGILL, SIGKILL, SIGPIPE, SIGSTOP, SIGTRAP, SIGTSTP, SIGTTIN, SIGTTOU,
+    SIG_DFL, SIG_IGN, Signo, validSigno
+from X86User.Linux.Interface use ExitStatus, ExitStatus-nextProgram, SigInfo, TimerState
+from X86User.Linux.Signal.Pending use KernelTask-accepts, dequeueRank, sigismember, timerOf
+from X86User.Linux.State use KernelTask, ProcessState
+from X86User.Machine.Interface use U64
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What a thread knows of its own entry there.
+pub data Mood : Type 0 where
+  calm : Mood  -- it is listed, and no signal is meant for it but one that dumps core
+  warned : Mood  -- as `calm`, and it is cornered
+  hurried : Mood  -- the same, but its call may have been cut short
+  spawning : Mood  -- it has a number for a new thread, and is calm unless the process is ending
+  has_mask : (mask : U64) → Mood  -- as `calm`, and it has this mask
+  masked : (set : U64) → Mood  -- it blocks this set, and if it is marked, a fatal signal may be due
+  heard_out : Mood  -- the same, but the world has heard of the change
+  looked : Mood  -- it found no signal, and none has come since unless it is the only thread
+  cornered : Mood  -- the process is ending, or has only this thread and a fatal signal is due
+  struck : Signo → Mood  -- it has taken this fatal signal
+  trapped : (is_panic : Bool) → Mood  -- it has a signal to take, which will end the process
+  dying : Mood  -- only that the process is ending
+  unaware : Mood
+
+abbrev pub listing : List KernelTask → (slot : ℕ) → Option KernelTask
+listing tasks slot = List.find? (λ it. it.thread == slot) tasks
+
+abbrev pub trap_signo : (is_panic : Bool) → Signo
+trap_signo true = SIGILL
+trap_signo false = SIGTRAP
+
+-- `ud2` or `int3` raised this signal.
+abbrev pub is_from_trap : SigInfo → Bool
+is_from_trap it =
+    not it.processDirected
+    && (it.signo == SIGILL || it.signo == SIGTRAP)
+    && Option.isNone (timerOf it)
+    && dequeueRank it == 0
+
+abbrev pub is_trap_for : (number : ℕ) → SigInfo → Bool
+is_trap_for number it = toNat it.target == number && is_from_trap it
+
+abbrev pub has_signal : List SigInfo → (number : ℕ) → Bool
+has_signal pending number = List.any pending (is_trap_for number)
+
+abbrev pub is_trap_among : (wanted : Signo → Bool) (number : ℕ) → SigInfo → Bool
+is_trap_among wanted number it = wanted it.signo && is_trap_for number it
+
+abbrev pub has_trap : (wanted : Signo → Bool) → List SigInfo → (number : ℕ) → Bool
+has_trap wanted pending number = List.any pending (is_trap_among wanted number)
+
+abbrev pub other_than : (is_panic : Bool) → Signo → Bool
+other_than is_panic signo = not (signo == trap_signo is_panic)
+
+abbrev pub all_let_through : List KernelTask → (number : ℕ) (args : List U64) → Bool
+all_let_through tasks number args = List.all tasks λ it. Option.isNone (it.seccomp number args)
+
+-- Once blocked, it stays blocked, and does nothing as it arrives.
+abbrev pub may_hold : Signo → Bool
+may_hold signo = not (
+    List.contains [ SIGILL, SIGTRAP, SIGKILL, SIGPIPE, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU ]
+      signo)
+
+abbrev pub is_held : List KernelTask → Signo → Bool
+is_held tasks signo = may_hold signo && List.all tasks λ it. sigismember it.blocked signo
+
+abbrev pub KeepsHeld : (old new : List KernelTask) → Type 0
+KeepsHeld old new = (signo : Signo) → is_held old signo ≡ true → is_held new signo ≡ true
+
+abbrev pub is_lethal : Signo → Bool
+is_lethal signo = terminates signo || dumps_core signo
+
+abbrev pub may_spawn : Subscription → Bool
+may_spawn world = world.has_thread_id && not (may_dump world)
+
+-- The world has sent it, and it kills the process if a thread takes it.
+abbrev pub is_deadly : Subscription → (pid : U64) → Signo → Bool
+is_deadly world pid signo =
+    is_lethal signo
+    && validSigno signo
+    && not (sigismember world.muted signo || pid == 1 # 64)
+    && has_sent world pid (some (ExitStatus.killed signo))
+
+abbrev pub threatens : KernelTask → SigInfo → Bool
+threatens task it = is_lethal it.signo && KernelTask-accepts task it
+
+abbrev pub is_threatened : List SigInfo → KernelTask → Bool
+is_threatened pending task = List.any pending (threatens task)
+
+abbrev pub aims_at : (number : ℕ) → SigInfo → Bool
+aims_at number it = toNat it.target == number && not (it.processDirected || it.signo == SIGPIPE)
+
+-- If the process began with SIGPIPE blocked, each write that raises it leaves it pending for good.
+-- SIGKILL stays pending too, but only in a process that is ending.
+abbrev pub is_known :
+    Subscription
+    → (pid : U64) (blocks_pipe : Bool) (ending : Option ExitStatus) → List KernelTask
+    → SigInfo
+    → Bool
+is_known world pid blocks_pipe ending tasks it =
+    (is_from_trap it
+      || blocks_pipe && not it.processDirected && it.signo == SIGPIPE
+      || is_some ending && it.signo == SIGKILL
+      || is_deadly world pid it.signo)
+    || is_held tasks it.signo
+
+abbrev pub IsMask : (blocks_pipe : Bool) (blocked : U64) → Type 0
+IsMask blocks_pipe blocked =
+    (sigismember blocked SIGPIPE ≡ blocks_pipe) × (sigismember blocked SIGKILL ≡ false)
+
+abbrev pub HasMask : (blocks_pipe : Bool) → KernelTask → Type 0
+HasMask blocks_pipe it = (it.savedMask ≡ none) × IsMask blocks_pipe it.blocked
+
+abbrev pub IgnoresPipe : ProcessState → Type 0
+IgnoresPipe group = (Table.get group.actions SIGPIPE).handler == SIG_IGN ≡ true
+
+abbrev pub trap_handler : (is_panic : Bool) → ProcessState → U64
+trap_handler is_panic group = (Table.get group.actions (trap_signo is_panic)).handler
+
+abbrev pub trap_is_fatal : (is_panic : Bool) → ProcessState → Bool
+trap_is_fatal is_panic group = trap_handler is_panic group == SIG_DFL && not group.unkillable
+
+abbrev pub IsPlainTask : KernelTask → Type 0
+IsPlainTask it =
+    (it.clearChildTid ≡ 0 # 64)
+    × (it.robustList ≡ 0 # 64)
+    × (it.rseq ≡ 0 # 64)
+    × (it.sigwaitSet ≡ 0 # 64)
+
+pub record AreListed (tasks : List KernelTask) (threads : List ℕ) : Type 0 where
+  pub each : (slot : ℕ) (it : KernelTask)
+      → listing tasks slot ≡ some it
+      → IsPlainTask it × (isTaskId it.tid ≡ true) × (List.contains threads slot ≡ true)
+  pub has_all : (it : KernelTask) → it ∈ tasks → listing tasks it.thread ≡ some it
+  pub distinct : (a b : ℕ) (first second : KernelTask)
+      → listing tasks a ≡ some first
+      → listing tasks b ≡ some second
+      → toNat first.tid ≡ toNat second.tid
+      → a ≡ b
+
+-- What the launch fixed, and a reply may depend on.
+abbrev pub Given : Type 0
+Given = Bool × List Errno × Bool × Option ℕ × U64
+
+abbrev pub given_to : ProcessState → Given
+given_to group = (group.lowestFds, group.refusals, group.keepsIds, group.parent, group.pid)
+
+abbrev pub is_from_outside : Option ExitStatus → Bool
+is_from_outside (some (ExitStatus.killed signo)) = eqb signo SIGKILL || is_lethal signo
+is_from_outside _ = false
+
+abbrev pub stays_default : Subscription → Signo → Bool
+stays_default world signo =
+    eqb signo SIGKILL || is_lethal signo && not (sigismember world.muted signo)
+
+abbrev pub HasTargets : List KernelTask → (pending : List SigInfo) → Type 0
+HasTargets tasks pending =
+    (number : ℕ)
+    → List.any pending (aims_at number) ≡ true
+    → (slot : ℕ) × (it : KernelTask) × (listing tasks slot ≡ some it) × (toNat it.tid ≡ number)
+
+abbrev pub IsSole : (slot : ℕ) → ProcessState → Type 0
+IsSole slot group = (other : ℕ) → List.contains group.threads other ≡ true → other ≡ slot
+
+abbrev pub AreApart : List ℕ → Type 0
+AreApart = List.Pairwise λ (a b : ℕ). ¬ (a ≡ b)
+
+pub record IsGroup (world : Subscription) (group : ProcessState) : Type 0 where
+  pub is_usual :
+      (group.isRoot ≡ true)
+      × (group.inVfork ≡ false)
+      × (group.stopped ≡ false)
+      × (group.timers ≡ Table.const TimerState.once)
+  pub are_default : (signo : Signo)
+      → stays_default world signo ≡ true
+      → (Table.get group.actions signo).handler ≡ SIG_DFL
+  pub is_killable : group.unkillable ≡ true → group.pid == 1 # 64 ≡ true
+  pub was_sent :
+      is_from_outside group.groupExit ≡ true → has_sent world group.pid group.groupExit ≡ true
+  pub orders_once : AreApart group.wakeFirst
+  pub is_single :
+      may_spawn world ≡ false
+      → (slot : ℕ) → List.contains group.threads slot ≡ true
+      → IsSole slot group
+  pub pipe_can_change : has (Table.get group.actions SIGPIPE).flags SA_IMMUTABLE ≡ false
+  pub has_no_handler : (is_panic : Bool)
+      → trap_handler is_panic group == SIG_DFL || trap_handler is_panic group == SIG_IGN ≡ true
+  pub is_not_replaced :
+      Option.all (λ it. Option.isNone (ExitStatus-nextProgram it)) group.groupExit ≡ true
+  pub listed : AreListed group.tasks group.threads
+  pub blocks_pipe : Bool
+  pub masks : (it : KernelTask) → it ∈ group.tasks → HasMask blocks_pipe it
+  pub only_known :
+      List.all group.pending (is_known world group.pid blocks_pipe group.groupExit group.tasks)
+      ≡ true
+  pub has_targets : HasTargets group.tasks group.pending
+
+abbrev pub known_in : {world : Subscription} {group : ProcessState}
+    → IsGroup world group
+    → (ending : Option ExitStatus) → List KernelTask
+    → SigInfo
+    → Bool
+known_in {world} {group} it = is_known world group.pid it.blocks_pipe
+
+abbrev pub IsSpared : ProcessState → KernelTask → Type 0
+IsSpared group it = group.groupExit ≡ none → is_threatened group.pending it ≡ false
+
+abbrev pub IsAtEase : Subscription → ProcessState → KernelTask → Type 0
+IsAtEase world group it = may_dump world ≡ false → IsSpared group it
+
+abbrev pub IsCornered : Subscription → ProcessState → KernelTask → Type 0
+IsCornered world group it =
+    group.groupExit ≡ none → (may_dump world ≡ true) × (is_threatened group.pending it ≡ true)
+
+-- A fatal signal ends the process as it arrives, unless it dumps core or each thread that accepts
+-- it is marked.
+abbrev pub IsRoused : Subscription → (slot : ℕ) → ProcessState → (KernelTask → Type 0) → Type 0
+IsRoused world slot group Also =
+    (it : KernelTask) × (listing group.tasks slot ≡ some it)
+    × (has_signal group.pending (toNat it.tid) ≡ false)
+    × (it.sigpending ≡ false
+        → (List.contains group.spuriouslyWoken slot ≡ false) × IsAtEase world group it)
+    × Also it
+
+abbrev pub IsUnsignaled : (slot : ℕ) → ProcessState → (KernelTask → Type 0) → Type 0
+IsUnsignaled slot group Also =
+    (it : KernelTask) × (listing group.tasks slot ≡ some it)
+    × (has_signal group.pending (toNat it.tid) ≡ false)
+    × (List.contains group.spuriouslyWoken slot ≡ false)
+    × Also it
+
+abbrev pub Blocks : (set : U64) → KernelTask → Type 0
+Blocks set it =
+    (signo : Signo)
+    → sigismember set signo ≡ true
+    → (may_hold signo ≡ true) × (sigismember it.blocked signo ≡ true)
+
+abbrev pub IsCalm : Subscription → (slot : ℕ) → ProcessState → Type 0
+IsCalm world slot group =
+    IsUnsignaled slot group λ it. (it.sigpending ≡ false) × IsAtEase world group it
+
+unfoldable pub Feels : Subscription → (slot : ℕ) → Mood → ProcessState → Type 0
+Feels world slot calm group = IsCalm world slot group
+Feels world slot warned group =
+    IsUnsignaled slot group λ it. (it.sigpending ≡ false) × IsCornered world group it
+Feels world slot hurried group = IsUnsignaled slot group (IsCornered world group)
+Feels world slot spawning group =
+    (may_spawn world ≡ true) × (group.groupExit ≡ none → IsCalm world slot group)
+Feels world slot (has_mask mask) group =
+    IsUnsignaled slot group
+      λ it. (it.sigpending ≡ false) × IsAtEase world group it × (it.blocked ≡ mask)
+Feels world slot (masked set) group = IsRoused world slot group (Blocks set)
+Feels world slot heard_out group =
+    IsRoused world slot group λ _. (world.has_blocked_late ≡ true) ⊎ IsSole slot group
+Feels world slot looked group =
+    (it : KernelTask) × (listing group.tasks slot ≡ some it)
+    × (has_signal group.pending (toNat it.tid) ≡ false)
+    × (((world.has_blocked_late ≡ true) × IsSpared group it) ⊎ IsSole slot group)
+Feels _ slot cornered group =
+    (it : KernelTask) × (listing group.tasks slot ≡ some it)
+    × (has_signal group.pending (toNat it.tid) ≡ false)
+    × (group.groupExit ≡ none → IsSole slot group × (is_threatened group.pending it ≡ true))
+Feels world _ (struck signo) group = is_deadly world group.pid signo ≡ true
+Feels _ slot (trapped is_panic) group =
+    (it : KernelTask) × (listing group.tasks slot ≡ some it)
+    × (has_signal group.pending (toNat it.tid) ≡ true)
+    × (sigismember it.blocked (trap_signo is_panic) ≡ false)
+    × (trap_is_fatal is_panic group ≡ true)
+    × (has_trap (other_than is_panic) group.pending (toNat it.tid) ≡ false)
+Feels _ _ dying group = is_some group.groupExit ≡ true
+Feels _ _ unaware _ = Unit
+
+abbrev pub is_quiet : Mood → Bool
+is_quiet calm = true
+is_quiet hurried = true
+is_quiet _ = false
+
+-- A call doesn't return to a thread in this mood.
+abbrev pub is_doomed : Mood → Bool
+is_doomed hurried = true
+is_doomed dying = true
+is_doomed _ = false

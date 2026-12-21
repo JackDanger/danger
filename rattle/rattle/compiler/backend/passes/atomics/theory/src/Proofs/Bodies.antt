@@ -1,0 +1,498 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A body follows the body that it was made from.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Constants use Held, by_static, by_table, constant_of
+from RattleDenotation.Context use Context, as_bits, as_bool, as_pointer, concrete
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, aborting, after_block, after_iteration, after_scope, and_then, can_enter, exiting,
+    finish_with, load_constant, normally, of_trait, only_first, or_fault, reserving, returning,
+    run_actions, run_arms, run_body, run_statement, total_size, with_terms
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, holds_of, load_from, read
+from RattleDenotation.Operations use call, end_of_scope, for_scope, for_tables, on_memory
+from RattleDenotation.Tables use late_method
+from RattleDenotation.Vectors use Plan, becomes_bytes, plan_for
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Options use bind, find, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Rvalue, Statement, Term, Ty, type_overflow, ◌⨾◌
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Declarations, Environment
+from RattleLanguage.Value use Value, has_nan
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Same
+from RattleOneThread.Plain use
+    AlignsIntegers, MakesPlain, PlainArms, PlainBody, PlainStatement, in_arm, in_block, in_cond,
+    in_loop, in_otherwise, in_storage, in_switch, in_witness, keeping, may_stay, no_statements,
+    plain_compare_exchange, plain_fetch, plain_swap, replacing, staying
+from RattleOneThread.Proofs.Following use Follows
+from RattleOneThread.Proofs.Lanes use PlanStays, by_lanes, no_plan, plans
+from RattleOneThread.Proofs.Locals use
+    Extends, Flows, IsHarmless, follows_action, follows_actions, follows_finish, follows_nans,
+    follows_rvalue, follows_transfer, has_more, read_fits, same_nans, type_stays, when_found,
+    when_written
+from RattleOneThread.Proofs.Replacing use follows_update
+from RattleOneThread.Proofs.Staying use
+    Any, Does, Fits, IfFound, SecondFits, Stays, after, all_reads, bulk_is_shared, callee_deep,
+    callees, generics, is_still, itself, part_deep, reads, rvalues, spawns, stays_bind, stores,
+    then_same, type_laid_out, was_none, with_layout_stays, witnesses
+from RattleOneThread.Proofs.Trees use
+    Either, follows_abort, follows_at, follows_bind, follows_cond, follows_fault, follows_iterate,
+    follows_pure, follows_reserving, follows_then, follows_trigger, follows_wanting
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind, root-node
+from RattleTrees.Tree use pure, root, ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+then_both : (first second : Locals → Code Flow) (flow : Flow)
+    → and_then (λ it. first it >>= and_then second) flow ≡ (and_then first flow >>= and_then second)
+then_both _ _ (normally _) = refl
+then_both _ second flow = sym (pure-bind flow (and_then second))
+
+run_body-append : (context : Context) (types : List Ty) (first second : Body) (locals : Locals)
+    → run_body context types (append first second) locals
+      ≡ (run_body context types first locals >>= and_then (run_body context types second))
+run_body-append context types Mir.skip second locals =
+    sym (pure-bind (normally locals) (and_then (run_body context types second)))
+run_body-append context types (s ⨾ rest) second locals =
+    let start =
+      reserving (is_some (late_method s)) for_tables (run_statement context types s locals) in
+    (λ i. start >>= and_then λ it. run_body-append context types rest second it i)
+    ∙ (λ i. start >>= λ flow.
+        then_both (run_body context types rest) (run_body context types second) flow i)
+    ∙ sym (
+        bind_assoc start (and_then (run_body context types rest))
+          (and_then (run_body context types second)))
+
+not_spawning : (local : Local) (rvalue : Rvalue)
+    → may_stay (Mir.assign local rvalue) ≡ true
+    → spawns rvalue ≡ false
+not_spawning _ (Mir.intrinsic Mir.spawn _) never = absurd (false≢true never)
+not_spawning _ _ _ = refl
+
+length-append : {A : Type 0} (a b : List A) → length (a ++ b) ≡ length a + length b
+length-append [] _ = omega
+length-append (_ ∷ rest) b = let later = length-append rest b in omega only later
+
+nothing_more : (base more : List Ty) → length base ≡ length (base ++ more) → more ≡ []
+nothing_more _ [] _ = refl
+nothing_more base (first ∷ rest) same =
+    let sum = length-append base (first ∷ rest) in absurd (omega only (same, sum))
+
+mod _ (context : Context) (count : ℕ) (new old : Locals) (it : Extends count new old) where
+  second_fits : (sources : List Operand) (values : List Value)
+      → traverse (read context old) sources ≡ some values
+      → SecondFits context values
+  second_fits (a ∷ b ∷ rest) (_ ∷ second ∷ _) found =
+      let (_, _, later) = bind_found (read context old a) _ found in
+      let (others, has, same) = bind_found (traverse (read context old) (b ∷ rest)) _ later in
+      let (value, is, last) = bind_found (read context old b) _ has in
+      let (_, _, final) = bind_found (traverse (read context old) rest) _ last in
+      subst Fits (grind_qf only (same, final))
+        (subst (IfFound Fits) is (read_fits context old b it.fitting))
+  second_fits [ a ] (_ ∷ _ ∷ _) found =
+      let (_, _, later) = bind_found (read context old a) _ found in absurd (grind_qf only later)
+  second_fits [] (_ ∷ _ ∷ _) found = absurd (grind_qf only found)
+  second_fits _ [ _ ] _ = tt
+  second_fits _ [] _ = tt
+
+found_as : {A : Type 0} {old new : Option A}
+    → Stays Any old new
+    → (a : Option A) → old ≡ a
+    → Stays (λ x. a ≡ some x) old new
+found_as was_none _ _ = was_none
+found_as (is_still x _) _ same = is_still x (sym same)
+
+mod _ (context : Context) where
+  begins : (ty : Ty) → Does (begin_storage context ty)
+  begins ty =
+      after (concrete context ty) _ _
+        λ own. with_layout_stays context own _ _ λ _ _. is_still _ (refl, tt)
+
+  ends : (ty : Ty) (pointer : Value) → Does (end_storage context ty pointer)
+  ends ty pointer =
+      stays_bind _ _ _ _ (type_laid_out context ty)
+        λ _ _. after (as_pointer pointer) _ _ λ _. is_still _ (refl, tt)
+
+  constant_follows : (ty : Ty) (held : Held)
+      → Follows context.declarations.target Same
+          (load_constant context ty held)
+          (load_constant context ty held)
+  constant_follows _ (by_table _) = follows_pure _ _ refl
+  constant_follows ty (by_static id) =
+      follows_then _ _ _ _ (follows_trigger (inl (on_memory (find_static id))) refl tt) λ pointer.
+        follows_action (load_from context ty pointer) _
+          (stays_bind _ _ _ _ (type_laid_out context ty) λ _ _. is_still _ (refl, tt))
+
+  guarded :
+      {A B C : Type 0} {R : B → C → Type 0} (was is : Bool) (a b : Option A) (f : A → Code B)
+      (g : A → Code C)
+      → (was ≡ is) ⊎ ((was ≡ false) × (a ≡ none))
+      → Stays Any a b
+      → ((x : A) → Follows context.declarations.target R (f x) (g x))
+      → Follows context.declarations.target R
+          (cond is (aborting type_overflow) (or_fault b) >>= f)
+          (cond was (aborting type_overflow) (or_fault a) >>= g)
+  guarded was _ a b f g (inl same) it next =
+      follows_at (ap (λ test. cond test (aborting type_overflow) (or_fault b) >>= f) (sym same))
+        refl
+        (follows_then _ _ f g
+          (follows_cond was _ _ _ _ (follows_abort type_overflow) (same_found a b it)) next)
+    where
+      same_found : {A : Type 0} (a b : Option A)
+          → Stays Any a b
+          → Follows context.declarations.target Same (or_fault b) (or_fault a)
+      same_found _ _ was_none = follows_fault _ _ (root-node _)
+      same_found _ _ (is_still x _) = follows_pure x x refl
+  guarded _ _ _ _ _ g (inr (fails, faults)) _ _ = follows_fault _ _ (
+      (λ i. root (cond (fails i) (aborting type_overflow) (or_fault (faults i)) >>= g))
+      ∙ ap root (fault-bind g)
+      ∙ root-node _)
+
+  mod _ (base more : List Ty) (new old : Locals) (it : Extends (length base) new old) where
+    abbrev Runs : Code Flow → Code Flow → Type 1
+    Runs = Follows context.declarations.target (Flows (length base))
+
+    set : (local : ℕ) → Stays Any (old local) (new local)
+    set = has_more it
+
+    finish : (local : Local) (value : Value)
+        → Runs
+            (finish_with context (base ++ more) new local value)
+            (finish_with context base old local value)
+    finish = follows_finish context base more new old it
+
+    goes_on : Runs (pure (normally new)) (pure (normally old))
+    goes_on = follows_pure (normally new) (normally old) it
+
+    bytes_nans : (source : Option Operand)
+        → holds_of (bind source (read context new)) has_nan
+          ≡ holds_of (bind source (read context old)) has_nan
+    bytes_nans (some source) = same_nans context source it
+    bytes_nans none = refl
+
+    planned : (local : Local) (a b : Option Plan)
+        → PlanStays a b
+        → Runs
+            (or_fault b >>= λ plan. run_actions plan.lanes >>= λ lanes.
+              finish_with context (base ++ more) new local (plan.result lanes))
+            (or_fault a >>= λ plan. run_actions plan.lanes >>= λ lanes.
+              finish_with context base old local (plan.result lanes))
+    planned _ _ _ no_plan = follows_fault _ _ (ap root (fault-bind _) ∙ root-node _)
+    planned local _ _ (by_lanes _ _ result lanes) =
+        follows_at (pure-bind _ _) (pure-bind _ _)
+          (follows_then _ _ _ _ (follows_actions lanes) λ values. finish local (result values))
+
+    plan_at : (nans : ℕ) (operation : Mir.VectorOp) (a b : Option Ty)
+        → Stays (λ _. Unit {0}) a b
+        → PlanStays
+            (bind a λ ty. plan_for context old ty nans operation)
+            (bind b λ ty. plan_for context new ty nans operation)
+    plan_at _ _ _ _ was_none = no_plan
+    plan_at nans operation _ _ (is_still ty _) = plans context old new set ty nans operation
+
+    types_at : (local : Local) → Stays Any (get_elem? base local) (get_elem? (base ++ more) local)
+    types_at local = forget _ _ (type_stays base more local)
+      where
+        forget : (a b : Option Ty) → Stays (λ _. local < length base) a b → Stays Any a b
+        forget _ _ was_none = was_none
+        forget _ _ (is_still ty _) = is_still ty tt
+
+    stays : (s : Statement)
+        → may_stay s ≡ true
+        → Runs (run_statement context (base ++ more) s new) (run_statement context base s old)
+    stays (Mir.assign local rvalue) may =
+        follows_then _ _ _ _
+          (follows_rvalue rvalue _ _
+            (rvalues context old new set rvalue (not_spawning local rvalue may)))
+          (finish local)
+    stays (Mir.store place source) _ =
+        follows_then _ _ _ _
+          (follows_nans (read context old source) (read context new source)
+            (same_nans context source it))
+          λ nans.
+            follows_then _ _ _ _ (follows_action _ _ (stores context old new set place source nans))
+              λ _. goes_on
+    stays (Mir.vector local operation) _ =
+        follows_then _ _ _ _
+          (follows_nans (bind (becomes_bytes operation) (read context old))
+            (bind (becomes_bytes operation) (read context new))
+            (bytes_nans (becomes_bytes operation)))
+          λ nans. planned local _ _ (plan_at nans operation _ _ (types_at local))
+    stays (Mir.bulk local operation sources) _ =
+        when_found _ _ _ _
+          (stays_bind _ _ _ _ (found_as (all_reads context old new set sources) _ refl)
+            λ values found.
+              bulk_is_shared context operation values
+                (second_fits context (length base) new old it sources values found))
+          λ transfer shared. follows_then _ _ _ _ (follows_transfer transfer shared) (finish local)
+    stays (Mir.call local name arguments) _ =
+        guarded _ _ _ _ _ _ (callee_deep context old new set name)
+          (callees context old new set name)
+          λ callee. when_found _ _ _ _ (all_reads context old new set arguments) λ values _.
+            when_found _ _ _ _ (then_same _ _ (concrete context) (types_at local)) λ result _.
+              follows_then _ _ _ _ (follows_trigger (inr (call callee values result)) refl tt)
+                (finish local)
+    stays (Mir.read_constant local source trait index) _ =
+        guarded _ _ _ _ _ _ (part_deep context old new set source)
+          (generics context old new set source)
+          λ witness.
+            when_found _ _ _ _ (itself (constant_of context.declarations witness trait index))
+              λ held _.
+                when_found _ _ _ _ (types_at local)
+                  λ ty _. follows_then _ _ _ _ (constant_follows ty held) (finish local)
+    stays (Mir.exit depth) _ = follows_pure (exiting depth new) (exiting depth old) (refl, it)
+    stays (Mir.return source) _ = returns _ _ (reads context old new set source)
+      where
+        returns : (a b : Option Value)
+            → Stays Any a b
+            → Runs
+                (or_fault (bind b λ value. some (returning value)))
+                (or_fault (bind a λ value. some (returning value)))
+        returns _ _ was_none = follows_fault _ _ (root-node _)
+        returns _ _ (is_still value _) = follows_pure (returning value) (returning value) refl
+    stays (Mir.label _) _ = goes_on
+    stays (Mir.abort kind) _ = follows_abort kind
+    stays Mir.unreachable _ = follows_fault _ _ (root-node _)
+    stays _ never = absurd (false≢true never)
+
+mod _ (count : ℕ) where
+  block_flows : (a b : Flow) → Flows count a b → Flows count (after_block a) (after_block b)
+  block_flows (normally _) (normally _) it = it
+  block_flows (exiting zero _) (exiting zero _) it = it.1
+  block_flows (exiting (suc a) _) (exiting (suc b) _) it = (omega only it.0, it.1)
+  block_flows (exiting zero _) (exiting (suc _) _) it = absurd (omega only it.0)
+  block_flows (exiting (suc _) _) (exiting zero _) it = absurd (omega only it.0)
+  block_flows (returning _) (returning _) it = it
+  block_flows _ _ never = absurd never
+
+  loop_flows : (a b : Flow)
+      → Flows count a b
+      → Either (Extends count) (Flows count) (after_iteration a) (after_iteration b)
+  loop_flows (normally _) (normally _) it = it
+  loop_flows (exiting zero _) (exiting zero _) it = it.1
+  loop_flows (exiting (suc a) _) (exiting (suc b) _) it = (omega only it.0, it.1)
+  loop_flows (exiting zero _) (exiting (suc _) _) it = absurd (omega only it.0)
+  loop_flows (exiting (suc _) _) (exiting zero _) it = absurd (omega only it.0)
+  loop_flows (returning _) (returning _) it = it
+  loop_flows _ _ never = absurd never
+
+  entering : (larger : ℕ) (new old : Locals)
+      → count ≤ larger
+      → Extends count new old
+      → Extends larger new old
+  entering _ _ _ grows it = record {
+    each = it.each;
+    above = λ local high. it.above local (omega only (high, grows));
+    fitting = it.fitting;
+  }
+
+  leaving : (larger : ℕ) (new old : Locals)
+      → Extends larger new old
+      → Extends count (only_first count new) (only_first count old)
+  leaving _ new old it = record {
+    each = λ local.
+        elim (ltb local count)
+          as (λ test.
+            ((cond test (old local) none ≡ none) × IsHarmless (cond test (new local) none))
+            ⊎ (cond test (new local) none ≡ cond test (old local) none)) [
+              | true ↦ it.each local
+              | false ↦ inr refl
+            ];
+    above = λ local high. grind_qf only high;
+    fitting = λ local.
+        elim (ltb local count) as (λ test. IfFound Fits (cond test (old local) none)) [
+          | true ↦ it.fitting local
+          | false ↦ tt
+        ];
+  }
+
+  scope_flows : (larger : ℕ) (a b : Flow)
+      → Flows larger a b
+      → Flows count (after_scope count a) (after_scope count b)
+  scope_flows larger (normally a) (normally b) it = leaving larger a b it
+  scope_flows larger (exiting _ a) (exiting _ b) it = (it.0, leaving larger a b it.1)
+  scope_flows _ (returning _) (returning _) it = it
+  scope_flows _ _ _ never = absurd never
+
+  mod _ {target : Target} where
+    follows_rest : (f g : Locals → Code Flow)
+        → ((a b : Locals) → Extends count a b → Follows target (Flows count) (f a) (g b))
+        → (a b : Flow) → Flows count a b
+        → Follows target (Flows count) (and_then f a) (and_then g b)
+    follows_rest _ _ rest (normally a) (normally b) it = rest a b it
+    follows_rest _ _ _ (exiting m a) (exiting n b) it = follows_pure (exiting m a) (exiting n b) it
+    follows_rest _ _ _ (returning a) (returning b) it = follows_pure (returning a) (returning b) it
+    follows_rest _ _ _ _ _ never = absurd never
+
+not_late : {count : ℕ} {types : List Ty} {a : Statement} {piece : Body}
+    → MakesPlain count types a piece
+    → late_method a ≡ none
+not_late (plain_swap _ _ _ _ _ _ _ _) = refl
+not_late (plain_fetch _ _ _ _ _ _ _ _ _ _ _ _) = refl
+not_late (plain_compare_exchange _ _ _ _ _ _ _ _ _ _ _) = refl
+
+abbrev starting : Context → Locals → (s : Statement) → Code Flow → Code Flow
+starting context locals s = reserving (is_some (late_method s)) for_tables
+
+same_start : {count : ℕ} {types : List Ty} {a b : Statement} (context : Context) (locals : Locals)
+    → PlainStatement count types a b
+    → starting context locals b ≡ starting context locals a
+same_start _ _ (staying _) = refl
+same_start _ _ _ = refl
+
+-- What a `with_witness` does once it has its witness.
+abbrev in_scope : Context → List Term → (types variables : List Ty) → Body → Locals → Code Flow
+in_scope inner terms types variables body locals = reserving true for_tables (
+    cond (can_enter inner (types ++ variables))
+      (reserving true (for_scope (total_size inner variables)) (
+        run_body inner (types ++ variables) body locals >>= λ flow.
+        reserving true end_of_scope (pure (after_scope (length types) flow))))
+      (aborting type_overflow))
+
+mod _ (declarations : Declarations) (aligns : AlignsIntegers declarations.target) where
+  abbrev at : Environment → Context
+  at terms = record { declarations = declarations; environment = terms }
+
+  abbrev Keeps :
+      (count : ℕ) (types : List Ty) (old new : Context → List Ty → Locals → Code Flow) → Type 1
+  Keeps count types old new =
+      (terms : Environment) (base more : List Ty) (a b : Locals)
+      → count ≡ length base
+      → types ≡ base ++ more
+      → Extends (length base) a b
+      → Follows declarations.target (Flows (length base)) (new (at terms) (base ++ more) a)
+          (old (at terms) base b)
+
+  scope :
+      (terms : Environment) (base : List Ty) (more : List Term) (variables : List Ty)
+      (old new : Body) (a b : Locals)
+      → Follows declarations.target
+          (Flows (length (base ++ variables)))
+          (run_body (at terms) (base ++ variables) new a)
+          (run_body (at terms) (base ++ variables) old b)
+      → Follows declarations.target
+          (Flows (length base))
+          (in_scope (at terms) more base variables new a)
+          (in_scope (at terms) more base variables old b)
+  scope terms base _ variables _ _ _ _ inner = follows_wanting true _ _ (
+      follows_cond (can_enter (at terms) (base ++ variables)) _ _ _ _
+        (follows_reserving (for_scope (total_size (at terms) variables)) _ _ refl (
+          follows_bind _ _ _ _ inner λ x y it.
+            follows_reserving end_of_scope _ _ refl
+              (follows_pure _ _ (scope_flows (length base) (length (base ++ variables)) x y it))))
+        (follows_abort type_overflow))
+
+  mutual
+    statement_keeps : {count : ℕ} {types : List Ty} {old new : Statement}
+        → PlainStatement count types old new
+        → Keeps count types
+            (λ context own. run_statement context own old)
+            λ context own. run_statement context own new
+    statement_keeps (staying {a = s} may) terms base more a b _ _ it =
+        stays (at terms) base more a b it s may
+    statement_keeps (in_storage {pointer} {ty} inner) terms base more a b p q it =
+        follows_then _ _ _ _ (follows_action _ _ (begins (at terms) ty)) λ value.
+          when_written (at terms) base more a b it pointer value _ _ λ x y now.
+            follows_bind _ _ _ _ (body_keeps inner terms base more x y p q now) λ u v flows.
+              follows_then _ _ _ _ (follows_action _ _ (ends (at terms) ty value))
+                λ _. follows_pure u v flows
+    statement_keeps
+          (in_witness {count} {types} {table} {trait} {terms = added} {variables} {old} {new} all
+            inner)
+          terms base more a b p q it =
+        let empty = nothing_more base more (sym p ∙ all ∙ ap length q) in
+        let same : base ++ more ≡ base = ap (λ it. base ++ it) empty ∙ append-nil base in
+        let sum = length-append base variables in
+        let later = body_keeps inner in
+        when_found _ _ _ _
+          (then_same _ _ (of_trait declarations trait)
+            (witnesses (at terms) b a (has_more it) table))
+          λ witness _.
+            let within = (with_terms (at terms) witness added).environment in
+            follows_at (ap (λ own. in_scope (at within) added own variables new a) same) refl (
+              scope within base added variables old new a b (
+                follows_at
+                  (ap (λ own. run_body (at within) own new a)
+                    (sym (append-nil (base ++ variables))))
+                  refl
+                  (later within (base ++ variables) [] a b (omega only (p, sum))
+                    (ap (λ own. own ++ variables) (q ∙ same) ∙ sym (append-nil (base ++ variables)))
+                    (entering (length base) _ a b (omega only sum) it))))
+    statement_keeps (in_cond {test} first second) terms base more a b p q it =
+        let x = body_keeps first terms base more a b p q it in
+        let y = body_keeps second terms base more a b p q it in
+        when_found _ _ _ _ (then_same _ _ as_bool (reads (at terms) b a (has_more it) test))
+          λ holds _. follows_cond holds _ _ _ _ x y
+    statement_keeps (in_switch {test} arms) terms base more a b p q it =
+        when_found _ _ _ _ (then_same _ _ as_bits (reads (at terms) b a (has_more it) test))
+          λ bits _. arms_keep arms bits terms base more a b p q it
+    statement_keeps (in_block inner) terms base more a b p q it =
+        follows_bind _ _ _ _ (body_keeps inner terms base more a b p q it)
+          λ x y flows. follows_pure _ _ (block_flows (length base) x y flows)
+    statement_keeps (in_loop {old} {new} inner) terms base more a b p q it =
+        follows_iterate {Q = Extends (length base)}
+          (λ current.
+            run_body (at terms) (base ++ more) new current >>= λ flow. pure (after_iteration flow))
+          (λ current. run_body (at terms) base old current >>= λ flow. pure (after_iteration flow))
+          (λ x y now.
+            follows_bind _ _ _ _ (body_keeps inner terms base more x y p q now)
+              λ u v flows. follows_pure _ _ (loop_flows (length base) u v flows))
+          a b it
+
+    body_keeps : {count : ℕ} {types : List Ty} {old new : Body}
+        → PlainBody count types old new
+        → Keeps count types
+            (λ context own. run_body context own old)
+            λ context own. run_body context own new
+    body_keeps no_statements _ _ _ a b _ _ it = follows_pure (normally a) (normally b) it
+    body_keeps (keeping {a = s} {b = t} first rest) terms base more a b p q it =
+        follows_bind _ _ _ _
+          (follows_at
+            (ap (λ f. f (run_statement (at terms) (base ++ more) t a))
+              (same_start (at terms) a first))
+            refl
+            (follows_wanting (is_some (late_method s)) _ _
+              (statement_keeps first terms base more a b p q it)))
+          (follows_rest (length base) _ _ λ x y now. body_keeps rest terms base more x y p q now)
+    body_keeps (replacing {a = s} {piece} {old} {new} plain rest) terms base more a b p q it =
+        let made = coe 0 1 (i. MakesPlain (p i) (q i) s piece) plain in
+        follows_at (run_body-append (at terms) (base ++ more) piece new a)
+          (λ i.
+            reserving (is_some (not_late plain i)) for_tables (run_statement (at terms) base s b)
+            >>= and_then (run_body (at terms) base old))
+          (follows_bind _ _ _ _ (follows_update (at terms) base more a b s piece aligns made it)
+            (follows_rest (length base) _ _ λ x y now. body_keeps rest terms base more x y p q now))
+
+    arms_keep : {count : ℕ} {types : List Ty} {old new : Arms}
+        → PlainArms count types old new
+        → (bits : ℕ)
+        → Keeps count types
+            (λ context own. run_arms context own old bits)
+            λ context own. run_arms context own new bits
+    arms_keep (in_arm {keys} first rest) bits terms base more a b p q it =
+        follows_cond (is_some (find (eqb bits) keys)) _ _ _ _
+          (body_keeps first terms base more a b p q it)
+          (arms_keep rest bits terms base more a b p q it)
+    arms_keep (in_otherwise inner) _ terms base more a b p q it =
+        body_keeps inner terms base more a b p q it
+
+pub follows_body : (context : Context) (base more : List Ty) (old new : Body) (a b : Locals)
+    → AlignsIntegers context.declarations.target
+    → PlainBody (length base) (base ++ more) old new
+    → Extends (length base) a b
+    → Follows context.declarations.target
+        (Flows (length base))
+        (run_body context (base ++ more) new a)
+        (run_body context base old b)
+follows_body context base more _ _ a b aligns plain =
+    body_keeps context.declarations aligns plain context.environment base more a b refl refl

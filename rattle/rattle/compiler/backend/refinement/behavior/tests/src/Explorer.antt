@@ -1,0 +1,137 @@
+-- Tries every schedule and every stale read of a small program with no loops.
+--
+-- The machine doesn't compute at unknown addresses, so this keeps only its views and messages.
+-- `Exploring.antt` proves that it misses none of the machine's runs.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBehaviorTests.Cells use Cell, first_cell, four_bytes, with_cell
+from RattleLanguage.Bytes use digits, read_number
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use no_provenance
+from RattleMachine.History use Message, View, insert_message, join, message_at_age
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, done, impossible, required, undefined
+from native.Bool use all_below, eqb
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Code : Type 0 where
+  raise : Cell → Code → Code  -- a release store of 1
+  if_zero : Cell → (then otherwise : Code) → Code  -- an acquire load
+  full_fence : Code → Code
+  wait_if_zero wake_all : Code → Code  -- on the first cell
+  start_thread : FunctionId → Code → Code  -- or else returns 0
+  finish : (status : ℕ) → Code
+
+pub record Sketch : Type 0 where
+  pub accesses : ℕ
+  pub views : ThreadId → View
+  pub messages : Cell → List Message
+  pub fenced : View
+  pub woken : View
+  pub sleeper : Option ThreadId
+
+abbrev pub first_sketch : Sketch
+first_sketch = record {
+  accesses = 0;
+  views = λ _ _. false;
+  messages = λ _. [
+    record {
+      access = 0;
+      bytes = four_bytes (digits 0 no_provenance);
+      view = λ _. false;
+      is_update = false;
+    },
+  ];
+  fenced = λ _. false;
+  woken = λ _. false;
+  sleeper = none;
+}
+
+abbrev pub learning : ThreadId → View → Sketch → Sketch
+learning me view now = record now {
+  views = λ id. cond (eqb id me) (join view (now.views id)) (now.views id);
+}
+
+abbrev pub accessing : ThreadId → Sketch → Sketch
+accessing me now = record (learning me (eqb now.accesses) now) { accesses = suc now.accesses }
+
+abbrev pub passes : {A : Type 0} → Result A → (A → Bool) → Bool
+passes (done a) test = test a
+passes undefined _ = false
+passes impossible _ = true
+
+abbrev pub each_message : View → List Message → ((age : ℕ) → Message → Bool) → Bool
+each_message view messages test =
+    all_below (length messages) λ age. passes (message_at_age view age messages) (test age)
+
+abbrev pub with_number : Message → (ℕ → Bool) → Bool
+with_number found = passes (required (read_number little_endian 4 found.bytes))
+
+abbrev pub raised : ThreadId → Sketch → Message
+raised me now = record {
+  access = now.accesses;
+  bytes = four_bytes (digits 1 no_provenance);
+  view = (accessing me now).views me;
+  is_update = false;
+}
+
+abbrev pub unless_empty : (List Message → Bool) → List Message → Bool
+unless_empty _ [] = false
+unless_empty test (first ∷ rest) = test (first ∷ rest)
+
+abbrev pub is_sleeper : Option ThreadId → ThreadId → Bool
+is_sleeper (some id) me = eqb id me || false
+is_sleeper none _ = false
+
+abbrev pub has_work : ThreadId → Option Code → Bool
+has_work me (some (finish _)) = eqb me 0
+has_work _ found = is_some found
+
+abbrev pub can_move : List Code → Sketch → ThreadId → Bool
+can_move threads now me = not (is_sleeper now.sleeper me) && has_work me (get_elem? threads me)
+
+mod _ (code_of : FunctionId → Code) (then : List Code → Sketch → Bool) (threads : List Code)
+    (now : Sketch) where
+  abbrev pub each_outcome : ThreadId → Code → Bool
+  each_outcome me (raise cell rest) = each_message (now.views me) (now.messages cell) λ age found.
+      passes (insert_message found age (now.messages cell)) λ _.
+        passes (insert_message (raised me now) age (now.messages cell)) (
+          unless_empty λ messages.
+            then (set threads me rest)
+              (record (accessing me now) { messages = with_cell now.messages cell messages }))
+  each_outcome me (if_zero cell on_zero on_other) =
+      each_message (now.views me) (now.messages cell) λ _ found. with_number found λ n.
+        then (set threads me (cond (eqb n 0) on_zero on_other))
+          (accessing me (learning me found.view now))
+  each_outcome me (full_fence rest) =
+      then (set threads me rest)
+        (record (learning me now.fenced now) { fenced = join (now.views me) now.fenced })
+  each_outcome me (wait_if_zero rest) =
+      not (is_some now.sleeper)
+      && each_message (join (now.views me) now.woken) (now.messages first_cell) λ _ found.
+        with_number found λ n.
+          then (set threads me rest) (record (accessing me now) { sleeper = only_if (eqb n 0) me })
+  each_outcome me (wake_all rest) =
+      then (set threads me rest)
+        (record now { woken = join (now.views me) now.woken; sleeper = none })
+  each_outcome me (start_thread id rest) =
+      then (set threads me rest ++ [ code_of id ]) (learning (length threads) (now.views me) now)
+      && then (set threads me (finish 0)) now
+  each_outcome me (finish status) = not (eqb me 0) || eqb status 0
+
+  abbrev pub each_step : Bool
+  each_step =
+      (can_move threads now 0 || can_move threads now 1)
+      && ((not (is_some now.sleeper) || then threads (record now { sleeper = none }))
+          && all_below (length threads)
+              λ me. is_sleeper now.sleeper me || each_outcome me (get_or threads me (finish 0)))
+
+-- Every run ends within this many operations. None faults or deadlocks, and `main` returns only 0.
+abbrev pub explore : (FunctionId → Code) → (fuel : ℕ) → List Code → Sketch → Bool
+explore _ zero = λ _ _. false
+explore code_of (suc fuel) = each_step code_of (explore code_of fuel)

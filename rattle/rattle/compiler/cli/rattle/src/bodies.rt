@@ -1,0 +1,282 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The steps that write a crate's bodies, and an optimized object from those. Only `link` takes such an
+//! object, so it gets no verdict.
+
+use crate::proved::worded;
+use crate::{config, notes};
+use base::ItemId;
+use cli::arguments::{Arguments, Level};
+use cli::exports::{self, Export};
+use cli::header::Kind;
+use cli::steps::{add_own_versions, check_layouts, check_versions, open_for_linking};
+use cli::{disk, messages, render};
+use codegen::BuildError;
+use limits::CompilationConfig;
+use link_versions::Versions;
+use mir_library::{Bodies, LoadError, Visible};
+use object::Object;
+use pool::Pool;
+
+/// The kinds of bodies that a dependent copies. An export has the version of its kind. A file of all
+/// the bodies has both, and so does the object that is made from it.
+const EXPORTED: &str = "exported bodies";
+
+const ALL: &str = "all bodies";
+
+#[never_panics]
+#[unconfined]
+pub fn bodies(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    if let Some(path) = arguments.export_output {
+        disk::remove_old(path)?;
+    }
+    let (mut session, mut versions) = open_for_linking(arguments, pool)?;
+    let outcome = session.bodies_and_interfaces(pool);
+    check_layouts(arguments, &session)?;
+    let (bodies, interface, layouts) = match outcome {
+        Ok(all) => all,
+        Err(errors) => return Err(render::errors(&session, &errors)),
+    };
+    add_own_versions(&mut versions, &interface, &layouts);
+    let parts = mir_library::to_parts(&bodies, false);
+    let has_directory = arguments.export_output.is_some();
+    let exported = mir_library::to_parts(&bodies.export(Visible::Generic), has_directory);
+    versions.add_encoded(ALL, &parts.0);
+    versions.add_encoded(EXPORTED, &exported.0);
+    if let Some(path) = arguments.export_output {
+        write_export(path, &versions, exported, arguments.limits)?;
+    }
+
+    // The process is about to exit, so freeing these would only waste time.
+    let outcome = exports::write(arguments.output, versions, arguments.limits, parts);
+    std::mem::forget((session, bodies));
+    outcome
+}
+
+#[never_panics]
+#[unconfined]
+pub fn export(arguments: &Arguments<'_>) -> Result<(), String> {
+    let [path] = arguments.inputs.as_slice() else {
+        return Err(String::from("error: expected one file of bodies"));
+    };
+    let (versions, own) = read_own(path, arguments.limits)?;
+    let parts = mir_library::to_parts(&own.export(Visible::Generic), true);
+    write_export(arguments.output, &versions, parts, arguments.limits)
+}
+
+#[never_panics]
+#[unconfined]
+fn write_export(
+    path: &str,
+    versions: &Versions,
+    parts: (Vec<u8>, Vec<u8>, Vec<u8>),
+    limits: CompilationConfig,
+) -> Result<(), String> {
+    let versions = versions.of_encoded(EXPORTED, &parts.0);
+    exports::write(path, versions, limits, parts)
+}
+
+#[never_panics]
+#[unconfined]
+pub fn object(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let Some((first, rest)) = arguments.inputs.as_slice().split_first() else {
+        return Err(String::from("error: expected the crate's bodies"));
+    };
+    if first.ends_with(".rt") || first.ends_with(".rs") || first.ends_with(".dg") {
+        return Err(String::from(
+            "error: `object` takes what `bodies` writes, or with `--baseline` a crate's source",
+        ));
+    }
+    let (mut versions, own) = read_own(first, arguments.limits)?;
+
+    let crates = if arguments.is_whole_program {
+        // The object has every crate, so it depends on no other.
+        let taken = std::mem::replace(&mut versions, Versions::none());
+        vec![as_one(arguments, taken, own, rest)?]
+    } else if let Level::O3 = arguments.level() {
+        with_whole(own, rest, &mut versions, arguments.limits)?
+    } else {
+        with_reached(own, rest, &mut versions, arguments.limits, pool)?
+    };
+    let object = compile(arguments, crates, pool)?;
+
+    if arguments.wants_notes() {
+        disk::note("this code is specialized, so no theorem covers it")?;
+    }
+    disk::write_object(arguments.output, versions, arguments.limits, &object, pool)
+}
+
+/// Compiles the first crate, over those after it.
+#[never_panics]
+#[unconfined]
+fn compile(arguments: &Arguments<'_>, crates: Vec<Bodies>, pool: &Pool) -> Result<Object, String> {
+    let config = config::of(arguments);
+    let mut workers = config::workers(arguments, config, pool)?;
+    let (name, limits) = (arguments.crate_name, arguments.limits);
+    let outcome = objects::compile(name, &crates, config, limits, &mut workers, pool);
+    accepted(arguments, outcome)
+}
+
+#[never_panics]
+#[unconfined]
+fn accepted(
+    arguments: &Arguments<'_>,
+    outcome: Result<objects::Compiled, BuildError>,
+) -> Result<Object, String> {
+    let compiled = worded(arguments, outcome)?;
+    if arguments.refuses_fallback
+        && let Some(retry) = compiled.retries.first()
+    {
+        return Err(format!("error: {}", messages::build_error(&retry.error, "main")));
+    }
+    noted(compiled, arguments.wants_notes())
+}
+
+#[never_panics]
+#[unconfined]
+pub fn noted(compiled: objects::Compiled, wants_notes: bool) -> Result<Object, String> {
+    notes::of_retries(&compiled.retries)?;
+    notes::of_functions(&compiled.fallbacks, wants_notes)?;
+    Ok(compiled.object)
+}
+
+/// The crate, and then only what it reaches of the exports below it.
+#[never_panics]
+#[unconfined]
+fn with_reached(
+    own: Bodies,
+    exports: &[&str],
+    versions: &mut Versions,
+    limits: CompilationConfig,
+    pool: &Pool,
+) -> Result<Vec<Bodies>, String> {
+    let mut stored = Vec::new();
+    for path in exports {
+        let (read, export) = Export::open(path, limits)?;
+        versions.add_dependency(&read);
+        stored.push(export);
+    }
+
+    let mut crates = vec![own];
+    let reached = read_reached(&crates, &stored, pool)?;
+    crates.push(reached);
+    Ok(crates)
+}
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn read_reached(
+    own: &[Bodies],
+    below: &[Export],
+    pool: &Pool,
+) -> Result<Bodies, String> {
+    let wanted = pool.map(own, |bodies| mir_library::wanted_by(bodies));
+    read_wanted(own, &wanted, below, pool)
+}
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn read_wanted(
+    own: &[Bodies],
+    wanted: &[Vec<ItemId>],
+    below: &[Export],
+    pool: &Pool,
+) -> Result<Bodies, String> {
+    if let Some(parts) = exports::read_chosen(below, own, wanted) {
+        return explained(mir_library::load_chosen(&parts, pool));
+    }
+    explained(mir_library::load_wanted(own, wanted, &exports::read_all(below)?))
+}
+
+#[never_panics]
+pub(crate) fn explained<T: Drop>(outcome: Result<T, LoadError>) -> Result<T, String> {
+    match outcome {
+        Ok(reached) => Ok(reached),
+        Err(LoadError::Damaged(name)) => Err(format!(
+            "error: the exported MIR of `{}` is damaged; build its crate again",
+            name.as_str()
+        )),
+        Err(LoadError::SameId(id)) => Err(format!(
+            "error: {}",
+            messages::build_error(&BuildError::SameId(id), "main")
+        )),
+    }
+}
+
+#[never_panics]
+#[unconfined]
+fn with_whole(
+    own: Bodies,
+    below: &[&str],
+    versions: &mut Versions,
+    limits: CompilationConfig,
+) -> Result<Vec<Bodies>, String> {
+    let mut crates = vec![own];
+    for path in below {
+        let (read, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+        versions.add_dependency(&read);
+        crates.push(bodies);
+    }
+    Ok(crates)
+}
+
+/// One crate, with all that `main` or foreign code can reach.
+#[never_panics]
+#[unconfined]
+fn as_one(
+    arguments: &Arguments<'_>,
+    versions: Versions,
+    own: Bodies,
+    others: &[&str],
+) -> Result<Bodies, String> {
+    let (mut all, mut crates) = (vec![versions], vec![own]);
+    'paths: for path in others {
+        let (versions, bodies) = read_own(path, arguments.limits)?;
+        all.push(versions);
+        crates.push(bodies);
+    }
+    check_versions(&all)?;
+
+    let mut roots = vec![ItemId::root(arguments.crate_name).child("main")];
+    'crates: for bodies in &crates {
+        driver::add_crossings(bodies.functions(), bodies.declarations(), &mut roots);
+    }
+    match Bodies::program(crates, roots) {
+        Ok(program) => Ok(program),
+        Err(name) => Err(format!(
+            "error: two items have the id of `{}`",
+            name.as_str()
+        )),
+    }
+}
+
+#[never_panics]
+#[unconfined]
+pub fn read_all(paths: &[&str], limits: CompilationConfig) -> Result<Vec<Bodies>, String> {
+    let mut all = Vec::new();
+    for path in paths {
+        let (_, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+        all.push(bodies);
+    }
+    Ok(all)
+}
+
+#[never_panics]
+#[unconfined]
+pub(crate) fn read_own(
+    path: &str,
+    limits: CompilationConfig,
+) -> Result<(Versions, Bodies), String> {
+    let (versions, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+    if !is_whole(&bodies) {
+        return Err(format!("error: {path} lacks some of its crate's bodies"));
+    }
+    Ok((versions, bodies))
+}
+
+#[never_panics]
+fn is_whole(bodies: &Bodies) -> bool {
+    bodies.functions().iter().all(|it| it.source.is_some())
+}

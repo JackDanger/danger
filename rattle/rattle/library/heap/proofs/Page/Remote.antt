@@ -1,0 +1,528 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The word `thread_free`: what each step on it gives and takes.
+mod Remote {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌
+from Prim.Native.String use String
+from Rattle.core.specs.Lemmas.Threads.Words {𝓁} use Added, IsWrappedSum
+from Rattle.heap.crate.proofs.Laws.Basics {𝓁} use
+    cell_agree, cell_change, cell_halves, cond_in, cond_out
+from Rattle.heap.crate.proofs.Laws.Link {𝓁} use link_begins, owes_link
+from Rattle.heap.crate.proofs.Laws.Modes {𝓁} use no_frees, same_mode
+from Rattle.heap.crate.proofs.Laws.Stacks {𝓁} use
+    MayLink, MayPush, chain_on_chain, chain_on_pile, linked_on_chain, linked_on_pile, links_after,
+    nothing_at, offer, piles_on
+from Rattle.heap.crate.proofs.Page.Laws {𝓁} use lists_in, lists_out
+from Rattle.heap.specs.Basics use has_pointer, token
+from Rattle.heap.specs.Layout use Page, field, inside
+from Rattle.heap.specs.Pages use
+    Guest, blocks, delayed_top, freed_block, life_share, maybe_pass, pass, shared_top, some_blocks
+use Rattle.heap.specs.Remote as Remote
+from Rattle.heap.specs.Remote use
+    Mode, counted, counting, first_in, in_mode, marked, mode_model, thread_free, unmarked, visited
+from Rattle.heap.specs.Sizes use segment_size
+from Rattle.heap.specs.Stack use Block, chain, pile
+from Rattle.heap.specs.Word use IsOffset, IsPushed, count, offset
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Quantifiers use exists, given
+from RattleAssertions.Shares use whole
+from RattleContracts.AtomicSteps {𝓁} use on_word
+from RattleContracts.Proofs.WordOps {𝓁} use WordOp
+from RattleLanguage.Options use only_if, traverse
+from RattleLanguage.Syntax use Rvalue, assign
+from RattleLanguage.Target use PointerSize, address_space, bits32, bits64
+from RattleLanguage.Value use Pointer, Value
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Formula {𝓁} use Formula
+from RattleOwnership.Formula.Binders use ftruth
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Place {𝓁} use remainder
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use HasType, a_usize, field_pointer, number_of, usize_type
+from RattleSep.Obtaining use learn
+from RattleSep.Script {𝓁} use ◌▸◌
+from RattleSep.Statements.Control {𝓁} use Activation, Stack
+from RattleSep.Statements.Scalars use of_size, typed_usize
+from RattleSep.Statements.Steps {𝓁} use After, At
+from RattleSep.Statements.Symbolic use
+    Assigned, Typed, local_type, operand_in, operands_of, shown_values
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, applied, assoc, assoc', assuming, comm, first, itself, mono, same,
+    second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    Hypotheses, begin, by, entailed, exact, finish, from, have, others, taken, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Obligations use Obligation
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Rules.Words {𝓁} use Handles, step_world
+from native.Bool use eqb
+from native.List use drop
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Adding to the count leaves the rest.
+added_to_count : (size : PointerSize) (old more new : ℕ)
+    → IsWrappedSum (address_space (of_size size)) old (more * 524288) new
+    → (new % 4 ≡ old % 4) × (offset new ≡ offset old) × (count new ≡ (count old + more) % 8192)
+added_to_count bits32 old more new it = omega it
+added_to_count bits64 old more new it = omega it
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (P : Page) where
+  abbrev Φ : Pointer → Formula
+  Φ = freed_block P
+
+  abbrev ends : Pointer → Formula
+  ends p = ftruth (p.address ≡ P.segment.address)
+
+  abbrev pub freed : Pointer → Assertion
+  freed p = mean (Φ p)
+
+  abbrev pub carried : ℕ → Assertion
+  carried word = mean (thread_free P word)
+
+  abbrev pub host : Mode → Assertion
+  host mode = mean (Remote.host P mode)
+
+  abbrev pub listed : ℕ → Mode → Assertion
+  listed word mode = mean (in_mode P word mode)
+
+  abbrev pub piled : (end word : ℕ) → Assertion
+  piled end word = mean (pile Φ end (first_in P.segment word))
+
+  -- ---- A step borrows the token in L, which comes back last.
+
+  abbrev pub Lends : Assertion → Type (𝓁 + 1)
+  Lends L = L ⊢ exists λ n. alive (token P.life n) ∗ (alive (token P.life n) -∗ L)
+
+  pub life_lends : (n : ℕ) → Lends (mean (life_share P n))
+  life_lends n = choosing _ n (mono itself (assuming _ _ _ (comm _ _)))
+
+  pub freed_lends : (p : Pointer) → Lends (freed p)
+  freed_lends p = for_each λ z. by do
+    from [ "permit", "bytes" ]
+    it ← obtain "permit" itself
+    have [ "permit" ] [ "start", "size", "life", "share" ] itself
+    have [ "life" ] [ "alive", "life" ] itself
+    exact [ "alive", "start", "size", "life", "share", "bytes" ] (
+        choosing _ (suc z.0) (
+          mono itself (
+            assuming _ _ _ (
+              comm _ _
+              ⨾ by do
+                from [ "alive", "start", "size", "life", "share", "bytes" ]
+                have [ "alive", "life" ] [ "life" ] itself
+                have [ "start", "size", "life", "share" ] [ "permit" ] itself
+                exact [ "permit", "bytes" ] (choosing _ z (mono (give it) itself))))))
+
+  pub these_lend : (used : ℕ) → Lends (mean (blocks P used))
+  these_lend used = by do
+    let parts = [ "used", "1", "2", "3", "4", "5", "6", "new", "7", "8", "9", "life", "share" ]
+    from [ "used", "lists" ]
+    z ← obtain "lists" (lists_out P used)
+    have [ "lists" ] (drop 1 parts) itself
+    have [ "life" ] [ "alive", "life" ] itself
+    exact ("alive" ∷ parts) (
+        choosing _ z.0.capacity (
+          mono itself (
+            assuming _ _ _ (
+              comm _ _
+              ⨾ by do
+                from ("alive" ∷ parts)
+                have [ "alive", "life" ] [ "life" ] itself
+                exact parts (mono itself (lists_in P used z.0 z.1))))))
+
+  pub blocks_lend : Lends (mean (some_blocks P))
+  blocks_lend = for_each λ used.
+      these_lend used
+      ⨾ for_each λ n. choosing _ n
+          (mono itself (assuming _ _ _ (applied _ ⨾ choosing _ used itself)))
+
+  abbrev pub Trades : (found : ℕ) (wrote : Option Value) (L F Q : Assertion) → Type (𝓁 + 1)
+  Trades found none L F Q = L ∗ F ⊢ Q
+  Trades found (some new) L F Q =
+      Update step_world (carried found ∗ F) (L -∗ carried (number_of new) ∗ Q)
+
+  handles : {fact : Type 0} (τ : Token) (v : Value) (w : Option Value) (L F Q : Assertion)
+      → fact
+      → Trades (number_of v) w L F Q
+      → Handles (Remote.frees P) τ true v w ((alive τ -∗ L) ∗ F) (given fact Q)
+  handles _ _ none _ _ _ h step _ = by do
+    begin [ "kept", "_", "back", "f" ]
+    finish [ "kept", "f", "back" ] (
+        mono itself (
+          assuming _ _ _
+            (assoc _ _ _ ⨾ mono itself (applied _) ⨾ comm _ _ ⨾ step ⨾ give h ⨾ add_emp)))
+  handles _ _ (some _) _ _ _ h step _ = by do
+    begin [ "kept", "found", "back", "f" ]
+    have [ "found" ] [ "found" ] (second _)
+    update [ "found", "f" ] [ "last" ] step
+    finish [ "kept", "last", "back" ] (
+        mono itself (
+          assuming _ _ _
+            (assoc _ _ _ ⨾ mono itself (applied _) ⨾ applied _ ⨾ mono add_emp (give h))))
+
+  -- The equations are `refl`.
+  pub on_top :
+      {X : Activation} {Γ : Hypotheses} {A : Assigned} {s : Stack} {x : ℕ} {r : Rvalue}
+      {found : List Typed} {L : Assertion} {Wrote : Value → Option Value → Type 0} (F : Assertion)
+      (Q : ℕ → Assertion) (ins : List String) (out : String)
+      → traverse (operand_in A) (operands_of r) ≡ some found
+      → local_type X.frame x ≡ some usize_type
+      → WordOp X.frame r (shown_values found) usize_type (field P 8) true Wrote
+      → Lends L
+      → taken ins Γ ⊢ mean (shared_top P) ∗ L ∗ F
+      → ((n : ℕ) (w : Option Value) → Wrote (a_usize n) w → Trades n w L F (Q n))
+      → ((z : (n : ℕ) × n < address_space S.declarations.target)
+          → After X ((out, Q z.0) ∷ others ins Γ) ((x, (usize_type, a_usize z.0)) ∷ A) s)
+      → At X Γ A (assign x r) s
+  on_top {X} {Γ} {A} {s} {x} {L} {Wrote} F Q ins out operands local op lends has step next = do
+    have ins [ "word", "lent", "f" ] (has ⨾ mono itself (mono lends itself))
+    n ← obtain "lent" itself
+    have [ "lent" ] [ "alive", "back" ] itself
+    let τ = token P.life n
+    v ←
+        on_word (Remote.frees P) τ (λ v. given (HasType usize_type v) (Q (number_of v)))
+          "word" [ "back", "f" ] "found" operands op local ⊑_refl itself
+          λ v w typed is.
+            handles τ v w L F _ typed
+              (step (number_of v) w (subst (λ u. Wrote u w) (typed_usize typed).0 is))
+    typed ← obtain "found" itself
+    have [ "found" ] [ out ] itself
+    subst (λ u. After X ((out, Q (number_of v)) ∷ others ins Γ) ((x, (usize_type, u)) ∷ A) s)
+        (sym (typed_usize typed).0) (next (number_of v, (typed_usize typed).1))
+
+  pub trading_as : {found : ℕ} {L F Q : Assertion} (u w : Option Value)
+      → u ≡ w
+      → Trades found u L F Q
+      → Trades found w L F Q
+  trading_as {found} {L} {F} {Q} _ _ = subst λ w. Trades found w L F Q
+
+  -- What a compare-exchange did.
+  pub exchanging : {L F : Assertion} (Q : ℕ → Assertion) (old : ℕ) (new : Value)
+      → ((n : ℕ) → Trades n (only_if (eqb n old) new) L F (Q n))
+      → (n : ℕ) (w : Option Value)
+      → (m : ℕ) × (a_usize m ≡ a_usize n) × (only_if (eqb m old) new ≡ w)
+      → Trades n w L F (Q n)
+  exchanging Q old new step n w (m, is, wrote) =
+      trading_as _ w (ap (λ v. only_if (eqb (number_of v) old) new) (sym is) ∙ wrote) (step n)
+
+  -- ---- Whether the count is right or not
+
+  counted_pile : (base word : ℕ)
+      → mean (counted P base word) ⊢ piled P.segment.address word
+  counted_pile base word = for_each λ z.
+      alone ⨾ chain_on_pile Φ _ emp _
+          (λ p. for_each_beside _ _ λ e. first _ ⨾ nothing_at Φ p e) z.0 _
+
+  pub as_pile : (base word : ℕ) → listed word (counting base) ⊢ piled P.segment.address word
+  as_pile base word = for_each λ _. by_case (eqb (word % 4) 0)
+    where
+      by_case : (b : Bool)
+          → mean (
+              cond b (counted P base word)
+                (pile Φ P.segment.address (first_in P.segment word)))
+            ⊢ piled P.segment.address word
+      by_case true = counted_pile base word
+      by_case false = itself
+
+  pub as_counted : (base word : ℕ)
+      → word % 4 ≡ 0
+      → listed word (counting base) ⊢ mean (counted P base word)
+  as_counted base word clean = for_each λ _. cond_out {b = eqb (word % 4) 0} true _ _ grind
+
+  not_counted : (base word : ℕ)
+      → word % 4 ≡ 2
+      → piled P.segment.address word ⊢ listed word (counting base)
+  not_counted base word flagged = cond_in {b = eqb (word % 4) 0} false _ _ grind ⨾ give omega
+
+  still_counted : (base word : ℕ)
+      → word % 4 ≡ 0
+      → mean (counted P base word) ⊢ listed word (counting base)
+  still_counted base word clean = cond_in {b = eqb (word % 4) 0} true _ _ grind ⨾ give omega
+
+  still_unmarked : (g : Guest) (word : ℕ)
+      → word % 2 ≡ 0
+      → mean (unmarked P g word) ⊢ listed word (visited g)
+  still_unmarked g word even = cond_in {b = eqb word 1} false _ _ grind
+
+  -- ---- The holder's steps
+
+  new_host : (g h : Mode) (word : ℕ)
+      → Update step_world (carried word ∗ host g) (host h ∗ host h ∗ listed word g)
+  new_host g h word = by do
+    begin [ "carried", "mine" ]
+    mode ← obtain "carried" itself
+    is ← learn [ "carried", "mine" ] (mono (first _) itself ⨾ cell_agree _ _ _ _ _ _)
+    have [ "carried" ] [ "theirs", "carried" ]
+        (along (λ m. host m ∗ listed word m) (same_mode mode g is))
+    update [ "mine", "theirs" ] [ "mine", "theirs" ] (
+        entailed ((cell_halves _ _ (mode_model g)).join 0)
+        ▸ cell_change _ _ (mode_model g) (mode_model h)
+        ▸ entailed ((cell_halves _ _ (mode_model h)).split 0))
+    finish [ "theirs", "mine", "carried" ] itself
+
+  pub takes_all : (L : Assertion) (g : Mode) (word : ℕ)
+      → Trades word (some (a_usize 0)) L (host g) (L ∗ host (counting 0) ∗ listed word g)
+  takes_all _ g word =
+      new_host g (counting 0) word
+      ▸ entailed (
+          assuming _ _ _ (
+            assoc _ _ _
+            ⨾ mono (no_frees P) (comm _ _)))
+
+  abbrev pub welcome : Guest → Assertion
+  welcome g = host (counting 0) ∗ mean (marked P g)
+
+  pub marks_if : (L : Assertion) (g : Guest) (word : ℕ) (b : Bool)
+      → Trades word
+          (only_if b (a_usize 1))
+          L
+          (welcome g)
+          (L ∗ cond b (host (visited g)) (welcome g))
+  marks_if _ _ _ false = itself
+  marks_if _ g word true = by do
+    begin [ "carried", "mine", "marked" ]
+    update [ "carried", "mine" ] [ "theirs", "mine", "_" ] (new_host (counting 0) (visited g) word)
+    have [ "theirs", "marked" ] [ "carried" ] (choosing _ (visited g) itself ⨾ same (carried 1))
+    finish [ "carried", "mine" ] (assuming _ _ _ (assoc _ _ _ ⨾ mono itself (comm _ _)))
+
+  recounted : (base more later old new : ℕ)
+      → (base + more) % 8192 ≡ later % 8192
+      → (new % 4 ≡ old % 4) × (offset new ≡ offset old) × (count new ≡ (count old + more) % 8192)
+      → (b : Bool) → eqb (old % 4) 0 ≡ b
+      → listed old (counting base) ⊢ listed new (counting later)
+  recounted base more later old new sum (flags, at, counts) true clean =
+      let zero : old % 4 ≡ 0 = grind only clean in
+      as_counted base old zero
+      ⨾ for_each λ z.
+        along (λ n. mean (chain Φ ends z.0 (inside P.segment n))) (sym at)
+        ⨾ choosing _ (z.0, omega only (z.1, sum, counts)) itself
+        ⨾ still_counted later new omega
+  recounted base more later old new sum (flags, at, counts) false flagged = for_each λ even.
+      let other : ¬ (old % 4 ≡ 0) = grind only flagged in
+      cond_out false _ _ flagged
+      ⨾ along (λ n. mean (pile Φ P.segment.address (inside P.segment n))) (sym at)
+      ⨾ not_counted later new omega
+
+  pub recounts : (L : Assertion) (base more later word : ℕ) (w : Option Value)
+      → (base + more) % 8192 ≡ later % 8192
+      → Added (more * 524288) (a_usize word) w
+      → Trades word w L (host (counting base)) (L ∗ host (counting later))
+  recounts L base more later word w sum (old, new, is, wrote, added) =
+      let parts =
+        added_to_count S.declarations.target.pointer_size word more new (
+          subst (λ n. IsWrappedSum (address_space S.declarations.target) n (more * 524288) new)
+            (ap number_of is) added) in
+      trading_as (some (a_usize new)) w wrote (
+        new_host (counting base) (counting later) word
+        ▸ entailed (
+            by do
+              from [ "theirs", "mine", "listed" ]
+              have [ "theirs", "listed" ] [ "carried" ] (
+                  mono itself (recounted base more later word new sum parts _ refl)
+                  ⨾ choosing _ (counting later) itself
+                  ⨾ same (carried new))
+              exact [ "carried", "mine" ] (assuming _ _ _ (assoc _ _ _ ⨾ mono itself (comm _ _)))))
+
+  -- ---- Another thread's steps, with blocks from `at` to `last`
+
+  mod _ (aligned : P.segment.address % segment_size ≡ 0) (at more : ℕ) (last : Pointer) where
+    abbrev pub before_last : Assertion
+    before_last = mean (chain Φ (λ p. ftruth (p ≡ last)) more (inside P.segment at))
+
+    even_first : (word : ℕ) → (first_in P.segment word).address % 2 ≡ 0
+    even_first word = omega aligned
+
+    above_pile : (end new : ℕ)
+        → offset new ≡ at
+        → before_last ∗ mean (pile Φ end last) ⊢ piled end new
+    above_pile end new is =
+        chain_on_pile Φ _ _ end
+          (λ p. for_each_beside _ _ λ e. second _ ⨾ along (λ q. mean (pile Φ end q)) (sym e)) more _
+        ⨾ along (λ n. mean (pile Φ end (inside P.segment n))) (sym is)
+
+    -- ---- Counting them
+
+    abbrev pub ready : (seen : ℕ) → Assertion
+    ready seen =
+        mean (has_pointer whole (field_pointer Block 0 0 last) (first_in P.segment seen))
+        ∗ remainder Block whole last 0
+        ∗ before_last
+
+    mod _ (seen new : ℕ) (may : MayLink Φ last last) (no_mark : ¬ (seen ≡ 1))
+        (it : IsPushed seen at (more + 1) new) where
+      links : MayLink Φ last (first_in P.segment seen)
+      links = (may.0, may.1, even_first seen)
+
+      onto_pile : (end : ℕ) → (piled end seen ∗ ready seen) ∗ freed last ⊢ piled end new
+      onto_pile end = by do
+        from [ "all", "last" ]
+        have [ "all" ] [ "pile", "link", "padding", "chain" ] itself
+        have [ "link", "padding", "last" ] [ "last" ] itself
+        have [ "last", "pile" ] [ "pile" ] (linked_on_pile Φ end last _ links)
+        exact [ "chain", "pile" ] (above_pile end new it.1)
+
+      counts_in : (mode : Mode) (b : Bool)
+          → eqb (seen % 4) 0 ≡ b
+          → (listed seen mode ∗ ready seen) ∗ freed last ⊢ listed new mode
+      counts_in (counting base) true clean = by do
+        let zero : seen % 4 ≡ 0 = grind only clean
+        from [ "all", "last" ]
+        have [ "all" ] [ "list", "link", "padding", "chain" ] (mono
+            (as_counted base seen zero) itself)
+        (entries, counts) ← obtain "list" itself
+        have [ "link", "padding", "last" ] [ "last" ] itself
+        have [ "last", "list" ] [ "list" ] (linked_on_chain Φ ends entries last _ links)
+        exact [ "chain", "list" ] (
+            chain_on_chain Φ _ ends _ (suc entries)
+              (λ p. for_each_beside _ _
+                λ e. second _ ⨾ along (λ q. mean (chain Φ ends (suc entries) q)) (sym e))
+              more _
+            ⨾ along (λ n. mean (chain Φ ends (more + suc entries) (inside P.segment n))) (sym it.1)
+            ⨾ choosing _ (more + suc entries, omega only (counts, it.2)) itself
+            ⨾ still_counted base new (it.0 ∙ zero))
+      counts_in (counting base) false flagged = by do
+        let other : ¬ (seen % 4 ≡ 0) = grind only flagged
+        from [ "all", "last" ]
+        have [ "all" ] [ "list", "ready" ] itself
+        even ← obtain "list" itself
+        have [ "list", "ready" ] [ "all" ] (mono (cond_out false _ _ flagged) itself)
+        exact [ "all", "last" ] (onto_pile _ ⨾ not_counted base new (omega it.0))
+      counts_in (visited g) _ _ = by do
+        from [ "all", "last" ]
+        have [ "all" ] [ "list", "ready" ] itself
+        (end, even) ← obtain "list" (cond_out {b = eqb seen 1} false _ _ grind)
+        have [ "list" ] [ "delayed", "list" ] itself
+        have [ "list", "ready" ] [ "all" ] itself
+        have [ "all", "last" ] [ "list" ] (onto_pile end.address)
+        let still : new % 2 ≡ 0 = omega it.0
+        exact [ "delayed", "list" ] (choosing _ (end, still) itself ⨾ still_unmarked g new still)
+
+      counts_if : (word : ℕ) (b : Bool)
+          → eqb word seen ≡ b
+          → Trades word
+              (only_if b (a_usize new))
+              (freed last)
+              (ready seen)
+              (cond b emp (freed last ∗ ready seen))
+      counts_if _ false _ = itself
+      counts_if word true found = entailed (
+          by do
+            let is : word ≡ seen = grind only found
+            from [ "carried", "ready" ]
+            mode ← obtain "carried" (along carried is)
+            have [ "carried" ] [ "host", "list" ] itself
+            have [ "list", "ready" ] [ "all" ] itself
+            exact [ "host", "all" ] (
+                assuming _ _ _ (
+                  assoc _ _ _
+                  ⨾ mono itself (counts_in mode _ refl)
+                  ⨾ choosing _ mode itself
+                  ⨾ same (carried new)
+                  ⨾ alone)))
+
+      pub counts : (word : ℕ)
+          → Trades word
+              (only_if (eqb word seen) (a_usize new))
+              (freed last)
+              (ready seen)
+              (cond (eqb word seen) emp (freed last ∗ ready seen))
+      counts word = counts_if word _ refl
+
+    -- ---- Swapping them in
+
+    mod _ (pending : Pointer) (me : ℕ) (O : List Obligation) (i : ℕ) where
+      abbrev pub pushed : (below : ℕ) → Assertion
+      pushed below = links_after Φ last pending me O i (first_in P.segment below)
+
+      -- It found the mark, so it keeps the last block and has to write `delayed`.
+      abbrev pub delaying : Assertion
+      delaying = exists λ (g : Guest).
+          freed last
+          ∗ mean (has_pointer whole (field_pointer Block 0 0 last) pending)
+          ∗ remainder Block whole last 0
+          ∗ owes_link (field P 5) last (maybe_pass (some (g, field P 6))) me O
+          ∗ mean (has_pointer whole (field P 6) (delayed_top g))
+          ∗ mean (pass g)
+
+      mod _ (may : MayPush Φ last pending me O i) (new : ℕ) (flagged : new % 4 ≡ 2)
+          (is_at : offset new ≡ at) (word : ℕ) where
+        even : new % 2 ≡ 0
+        even = omega flagged
+
+        swaps_onto : (end : ℕ)
+            → Update step_world
+                (piled end word ∗ offer Φ last pending me O i ∗ before_last)
+                (freed last -∗ piled end new ∗ pushed word)
+        swaps_onto end = by do
+          begin [ "pile", "offer", "chain" ]
+          update [ "pile", "offer" ] [ "pile" ]
+              (piles_on Φ last pending me O i end _ may (even_first word))
+          finish [ "chain", "pile" ] (
+              assuming _ _ _ (
+                assoc _ _ _
+                ⨾ mono itself (applied _)
+                ⨾ assoc' _ _ _
+                ⨾ mono (above_pile end new is_at) itself))
+
+        frees_in : (mode : Mode) (b : Bool)
+            → eqb word 1 ≡ b
+            → Update step_world
+                (listed word mode ∗ offer Φ last pending me O i ∗ before_last)
+                (freed last -∗ listed new mode ∗ cond b delaying (pushed word))
+        frees_in (counting base) false _ =
+            entailed (mono (as_pile base word) itself)
+            ▸ swaps_onto _
+            ▸ entailed (assuming _ _ _ (applied _ ⨾ mono (not_counted base new flagged) itself))
+        frees_in (counting base) true mark = entailed (for_each_beside _ _ λ even. absurd grind)
+        frees_in (visited g) false no_mark = by do
+          begin [ "mode", "rest" ]
+          (end, _) ← obtain "mode" (cond_out false _ _ no_mark)
+          have [ "mode" ] [ "delayed", "pile" ] itself
+          update [ "pile", "rest" ] [ "pile" ] (swaps_onto end.address)
+          finish [ "delayed", "pile" ] (
+              assuming _ _ _ (
+                assoc _ _ _
+                ⨾ mono itself (applied _)
+                ⨾ assoc' _ _ _
+                ⨾ mono (choosing _ (end, even) itself ⨾ still_unmarked g new even) itself))
+        frees_in (visited g) true mark = by do
+          begin [ "mode", "offer", "chain" ]
+          have [ "offer" ] [ "link", "padding", "payer" ] itself
+          (old, is_pending) ← obtain "mode" (cond_out true _ _ mark)
+          have [ "mode" ] [ "delayed", "top", "pass" ] itself
+          update [ "delayed", "payer" ] [ "delayed", "owes" ] (
+              link_begins _ last (maybe_pass (some (g, field P 6))) old me O i may.0 is_pending
+                λ e. omega may.2)
+          have [ "chain" ] [ "pile" ]
+              (alone ⨾ mono itself (nothing_at Φ last refl) ⨾ above_pile last.address new is_at)
+          have [ "delayed", "pile" ] [ "mode" ]
+              (choosing _ (last, even) itself ⨾ still_unmarked g new even)
+          finish [ "mode", "link", "padding", "owes", "top", "pass" ]
+              (assuming _ _ _ (assoc _ _ _ ⨾ mono itself (choosing _ g (comm _ _))))
+
+        pub frees :
+            Trades word
+              (some (a_usize new))
+              (freed last)
+              (offer Φ last pending me O i ∗ before_last)
+              (cond (eqb word 1) delaying (pushed word))
+        frees = by do
+          begin [ "carried", "offer" ]
+          mode ← obtain "carried" itself
+          have [ "carried" ] [ "host", "carried" ] itself
+          update [ "carried", "offer" ] [ "carried" ] (frees_in mode _ refl)
+          finish [ "host", "carried" ] (
+              assuming _ _ _ (
+                assoc _ _ _
+                ⨾ mono itself (applied _)
+                ⨾ assoc' _ _ _
+                ⨾ mono (choosing _ mode itself) itself))

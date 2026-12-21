@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading the tables of a function's terms.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register
+from Rattle.o3_interface.specs.Instance use IsAsked, IsInstance, home_at
+from Rattle.o3_tracking.specs.Shared.Wrapper use AsksLayout, home_in
+from Rattle.x64_refinement.specs.Instructions use Mem, Mov, Register
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    IsLaidOut, ReadsAs, from_prepared, reads_above, reads_below, run_load_known, same_declarations,
+    seeing_cache
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Denotation use can_start
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use TermIndex, generic, local_types
+from RattleLanguage.Types use Concrete, lookup
+from RattleMachine.Thread use Computation
+from RattleTables.Prepared use Answers
+from RattleTables.Proofs.Lists use element_at, holds_at, index_of, inspect, value_in
+from RattleTables.Requests use Home, Request, in_argument, in_slot
+from RattleTables.Table use IsIn
+from RattleUsable.Proofs.Theorems use layout_is_proper
+from native.Bool use eqb
+from native.List use length
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub IsOwnTable : Heap → (table : ℕ) → Type 0
+  IsOwnTable h table =
+      IsInstance this.host.linking.executable h.shared.tables.view table this.site.callee.id
+        this.plan.f (the_context this)
+
+  pub is_small : (ty : Concrete) (layout : Layout)
+      → layout_of (the_declarations this) ty ≡ some layout
+      → layout.size < 2 ^ 63
+  is_small ty layout has_layout =
+      omega only
+        (layout_is_proper (the_declarations this) this.host.is_linked.is_for_x86
+          (suc (the_declarations this).limits.max_type_depth) ty layout has_layout).1
+
+  mod _ (starts : can_start (the_context this) this.plan.f ≡ true) (term : TermIndex) where
+    pub local_has_value :
+        IsIn (generic term) (local_types this.plan.f)
+        → (ty : Concrete) × (lookup this.environment term ≡ some ty)
+          × (is_some (layout_of (the_declarations this) ty) ≡ true)
+    local_has_value listed =
+        let (local, found) = index_of (local_types this.plan.f) (generic term) listed in
+        let (_, has_layout) = value_in (type_layout (the_context this) (generic term)) (
+          holds_at (λ ty. is_some (type_layout (the_context this) ty)) (local_types this.plan.f)
+            (grind_qf only starts) local found) in
+        let (ty, has_value, found) = bind_found (lookup this.environment term) _ has_layout in
+        (ty, has_value, ap is_some found)
+
+    pub term_has_value :
+        term < this.plan.f.generics.parameter_count + length this.plan.f.generics.terms
+        → (ty : Concrete) × (lookup this.environment term ≡ some ty)
+    term_has_value inside =
+        let has_length = this.is_part.has_length in
+        let (entry, found) = element_at this.environment term (omega only (inside, has_length)) in
+        let (ty, is_value) =
+          value_in entry (holds_at is_some this.environment (grind_qf only starts) term found) in
+        (ty, ap (λ it. bind it λ own. own) found ∙ is_value)
+
+run_load_answer :
+    {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} (s : Core) (into table : Register) (home : Home) (request : Request)
+    → Is (Mov into (Mem (home_in table home))) at from to
+    → 0 < this.plan.f.generics.parameter_count
+    → IsOwnTable this h (s.register table)
+    → IsAsked this.host.linking.executable this.site.callee.id home request
+    → ((n : ℕ)
+        → Answers this.host.linking.executable h.shared.tables.view this.environment n request
+        → At aim tree h to (set_register into n s))
+    → At aim tree h from s
+run_load_answer {this} {h} s _ table home request code is_generic is_own asked rest =
+    seeing_cache λ cache. assuming λ _ words.
+      let (n, is_filled, answers) = is_own.asked home request asked in
+      let not_plain : eqb this.plan.f.generics.parameter_count 0 ≡ false =
+        grind_qf only is_generic in
+      let reading : (own : Home)
+          → h.shared.tables.view.word (home_at this.plan.f (s.register table) own) ≡ some n
+          → ReadsAs this h s (home_in table own) n =
+        elim [
+          | in_argument _ ↦ reads_above s cache table _ n
+          | in_slot index ↦
+              λ found. reads_below s cache table (16 + 8 * index) n words (rw not_plain at found)
+        ] in
+      run_load_known s n code (reading home is_filled) (rest n answers)
+
+-- What a table says of a type's layout, or that it has none.
+abbrev pub Measures :
+    {linked : Linked} (this : Activation linked) → Heap → (table : ℕ) → Concrete → Type 0
+Measures this h table ty =
+    IsLaidOut this h.shared table ty
+    ⊎ ((layout_of (the_declarations this) ty ≡ none)
+        × (h.shared.tables.view.word (table - 16) ≡ some 0))
+
+pub run_load_type :
+    {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} (s : Core) (into table : Register) (home : Home) (term : TermIndex)
+    (ty : Concrete)
+    → Is (Mov into (Mem (home_in table home))) at from to
+    → 0 < this.plan.f.generics.parameter_count
+    → IsOwnTable this h (s.register table)
+    → AsksLayout this.host.linking.executable this.site.callee.id home term
+    → lookup this.environment term ≡ some ty
+    → ((n : ℕ) → Measures this h n ty → At aim tree h to (set_register into n s))
+    → At aim tree h from s
+run_load_type {this} {h} s into table home term ty code is_generic is_own (inl asks) has_value
+      rest =
+    seeing_cache λ cache.
+      let (other, laid_out) = is_own.laid_out term ty asks.0 has_value in
+      run_load_answer s into table home _ code is_generic is_own asks.1 λ n answers.
+        let same = cache.are_tables.is_unique other n ty laid_out.0 (answers ty has_value) in
+        rest n (inl (from_prepared this h.shared n ty (rw (← same) laid_out)))
+run_load_type {this} {h} s into table home term ty code is_generic is_own (inr asks) has_value
+      rest =
+    run_load_answer s into table home _ code is_generic is_own asks λ n answers.
+      let (if_some, if_none) = answers ty has_value in
+      rest n (elim (inspect (layout_of (the_declarations this) ty)) [
+        | inl missing ↦ inr (missing, if_none (rw (same_declarations this) missing))
+        | inr (_, found) ↦ inl (
+            from_prepared this h.shared n ty (if_some (0, ty) (rw (same_declarations this, found))))
+      ])

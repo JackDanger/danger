@@ -1,0 +1,633 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that moves a value between a local and memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, When
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use set_register-own, set_register-twice
+from Rattle.assembler.specs.Loaded use Linked, sign_extend
+from Rattle.assembler.specs.Machine use
+    Core, bit_count, byte_count, effective, load, set_bytes, set_flags, set_register, stored, wrap
+from Rattle.x64_refinement.specs.Convention use bytes_from, type_size, word_bytes
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Bits8, Rax, Rbp, Rdi, Rdx, Register, Rsi, Rsp, SignExtend, Store, Width
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CopyFixed, CopyOpen, ExtendIfSigned, IsScalar, Read, ReadAs, Write, WriteAs, constant_word,
+    has_sign, is_narrow, operand_repr, scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use
+    IsHoused, Repr, Scalar, above, below, depth_after, fixed_repr, home, home_size, is_kept,
+    is_long, local_repr, locals_depth, no_repr, open_repr, scalar_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Instance use IsInstance
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, CanWrite, DescribedIn, Heap, HoldsIn, PublicIn, assuming,
+    at_address, at_core, frame_base, go, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable, with_local_written, with_value
+from Rattle.x64_refinement.specs.Lemmas.Constants use
+    holds_constant, holds_open_constant, long_constant_fits
+from Rattle.x64_refinement.specs.Lemmas.Copies use
+    CanCallCopy, HasBase, HasCopied, IsClearOfCalls, OnlyWrites, by_when, run_copy_fixed,
+    run_sized_copy, same_effective
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use is_hidden
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, IsOwn, IsScratch, Ready, Scope, bounds, held_repr, housed_is_unlent, is_open, kept,
+    kept_as, kept_is_housed, local_place, stays_in
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_home, can_read_private, can_write_private, constant_represents, effective-home,
+    home_is_inside, home_is_own, home_represents, local_place-as, place_has_room, place_is_inside,
+    place_is_own, read_is_housed, repr_of_operand, run_load_word, run_store_scalar
+from Rattle.x64_refinement.specs.Lemmas.Places.Buffers use run_load_buffer
+from Rattle.x64_refinement.specs.Lemmas.Places.Long use run_write_long
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr, byte_count-range
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    HasOpenType, HasOwnTable, has_open_type, reading_layout, run_own_typed_table
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    Represents, extend, holds_moves, holds_of_represents, holds_unit, represents_of_holds,
+    represents_word, scalar_of, scalar_size, size_of_layout, value_size, word_bytes-load,
+    word_bytes-stored
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, end_of, in_order, in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Proofs.Layout use has_bytes
+from RattleLanguage.Syntax use Local, Operand, TermIndex, constant, copy
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Value, has_nan
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The bytes that writing an operand gives.
+abbrev pub operand_bytes :
+    {linked : Linked} {this : Activation linked} → Scope this → Operand → (bytes : ℕ → ℕ) → ℕ → ℕ
+operand_bytes scope (copy local) bytes = bytes_from (local_place scope local).start bytes
+operand_bytes {this} _ (constant ty bits) _ = word_bytes (constant_word this.plan ty bits)
+
+pub below_has_base : (r : Register) (depth : ℕ) → depth ≤ 2 ^ 31 → HasBase r (below Rbp depth)
+below_has_base _ zero _ = (inr refl, omega only)
+below_has_base _ (suc _) is_shallow = (inr refl, omega only is_shallow)
+
+pub home_has_base :
+    {linked : Linked} {this : Activation linked} (scope : Scope this) (r : Register) (local : Local)
+    → HasBase r (home this.plan local)
+home_has_base {this} scope r local =
+    below_has_base r (depth_after this.plan (suc local))
+      (omega only (home_is_inside scope local, scope.places.has_locals))
+
+-- A load has already cleared the high bits.
+zero_extended : (w : Width) (word : ℕ)
+    → word < 256 ^ byte_count w
+    → (word % 2 ^ bit_count w ≡ word) × (word < 2 ^ 64)
+zero_extended Bits8 _ is_small = omega only is_small
+zero_extended _ _ is_small = omega only is_small
+
+same_size_as : (declarations : Declarations) (type ty : Concrete) (layout : Layout) (size : ℕ)
+    → type ≡ ty
+    → layout_of declarations ty ≡ some layout
+    → size ≡ type_size declarations type
+    → layout.size ≡ size
+same_size_as declarations type ty layout size same has_layout has_size =
+    let is_own : size ≡ type_size declarations ty =
+      subst (λ it. size ≡ type_size declarations it) same has_size in
+    omega only (is_own, size_of_layout declarations ty layout has_layout)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  pub run_extend_if_signed : (kind : Scalar)
+      → ExtendIfSigned kind at from to
+      → s.register Rax < 256 ^ byte_count (scalar_width kind)
+      → At aim tree h to (set_register Rax (extend kind (s.register Rax)) s)
+      → At aim tree h from s
+  run_extend_if_signed kind code is_small =
+      by_cases (has_sign kind) (is_narrow (scalar_width kind)) code
+    where
+      by_cases : (signed narrow : Bool)
+          → When (signed && narrow) (Is (SignExtend Rax (scalar_width kind))) at from to
+          → (let (bits, word) : ℕ × ℕ = (bit_count (scalar_width kind), s.register Rax) in
+              At aim tree h to (
+                set_register Rax
+                  (cond narrow (cond signed (sign_extend bits word) (word % 2 ^ bits)) word)
+                  s))
+          → At aim tree h from s
+      by_cases true true extends rest = go extends tt tt refl rest
+      by_cases false true is_empty rest = at_address is_empty (
+          at_core
+            (ap (λ word. set_register Rax word s)
+                (zero_extended (scalar_width kind) (s.register Rax) is_small).0
+              ∙ set_register-own Rax s)
+            rest)
+      by_cases true false is_empty rest =
+          at_address is_empty (at_core (set_register-own Rax s) rest)
+      by_cases false false is_empty rest =
+          at_address is_empty (at_core (set_register-own Rax s) rest)
+
+  pub run_copy_open : (into out_of : Address) (local : Local) (term : TermIndex) (value : Value)
+      → CopyOpen this.plan into out_of term at from to
+      → HasOwnTable this h s
+      → HasOpenType this.plan local term
+      → HasRepr this (open_repr term) value
+      → HasBase Rdi into
+      → HasBase Rsi out_of
+      → CanCallCopy this h
+          (effective into s)
+          (effective out_of s)
+          (value_size (the_declarations this) value)
+          (s.register Rsp)
+      → ((t : Core)
+          → HasCopied
+              (effective into s)
+              (effective out_of s)
+              (value_size (the_declarations this) value)
+              s t
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_copy_open into out_of local term value code own has_repr (type, is_type, same_size, _, _)
+        into_base source_base can_call rest =
+      run_own_typed_table at _ own Rdx term local code.first has_repr
+        λ ty table is_term is_laid_out.
+          reading_layout {this = this} {h = h} {s = set_register Rdx table s} Rdx ty is_laid_out
+            λ shown.
+              let has_size : shown.layout.size ≡ value_size (the_declarations this) value =
+                same_size_as (the_declarations this) type ty shown.layout
+                  (value_size (the_declarations this) value) (cc only (is_type, is_term))
+                  shown.has_layout same_size in
+              go code.rest.first tt shown.size.can_read refl (
+                run_sized_copy at to s into out_of _ _ code.rest.rest into_base source_base
+                  (set_register-twice Rdx table _ s
+                    ∙ ap (λ n. set_register Rdx n s) (shown.size.has_word ∙ has_size))
+                  can_call rest)
+
+abbrev ReadsFirst : {linked : Linked} {this : Activation linked}
+    → Core
+    → Scope this
+    → (target : Address) → Value
+    → Operand
+    → Type 0
+ReadsFirst {this} s scope target value source =
+    (local : Local)
+    → source ≡ copy local
+    → (effective target s ≤ (local_place scope local).start)
+      ⊎ ((local_place scope local).start + value_size (the_declarations this) value
+          ≤ effective target s)
+
+abbrev Written : {linked : Linked} {this : Activation linked}
+    → Aim this
+    → Computation
+    → Heap
+    → (to : ℕ) → Core
+    → Scope this
+    → Memory
+    → (target : Address) → Value
+    → Operand
+    → Type 0
+Written {this} aim tree h to s scope memory target value source =
+    (t : Core)
+    → OnlyWrites (effective target s) (value_size (the_declarations this) value) s t
+    → HoldsIn this (record h.shared { memory = memory }) value
+        (bytes_from (effective target s) t.bytes)
+    → ((i : ℕ)
+        → i < value_size (the_declarations this) value
+        → has_nan value ≡ true
+        → t.bytes (effective target s + i) ≡ operand_bytes scope source s.bytes i)
+    → At aim tree h to t
+
+-- What a copy needs of the frame, whose memory may be older than the heap's.
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (h : Heap) (memory : Memory) (s : Core)
+    (ready : Ready scope rsp locals (record h.shared { memory = memory }) (kept s))
+    (is_hidden : (address : ℕ)
+      → IsOwn scope address ⊎ IsScratch scope address
+      → is_private this.host.setting h.shared.memory address ≡ true) where
+  place_is_hidden : (local : Local) (value : Value)
+      → CanHold this local value
+      → IsHoused this.plan local
+      → (a : ℕ) → (local_place scope local).start ≤ a
+      → a < (local_place scope local).start + value_size (the_declarations this) value
+      → is_private this.host.setting h.shared.memory a ≡ true
+  place_is_hidden local value can_hold is_housed a above_start below_end =
+      let is_inside : a < end_of (local_place scope local) =
+        omega only (below_end, (place_has_room ready.frame local value can_hold is_housed).0) in
+      is_hidden a (inl (place_is_own ready.frame local a (grind_qf only (above_start, is_inside))))
+
+  pub home_is_readable : (local : Local)
+      → home_size (local_repr this.plan local) ≡ 8
+      → CanRead this h (effective (home this.plan local) s) 8
+  home_is_readable local has_size = can_read_private this h _ 8 λ a above_start below_end.
+      is_hidden a (inl (home_is_own scope local s ready.has_rbp has_size a above_start below_end))
+
+  pub own_table_of : HasOwnTable this h s
+  own_table_of =
+      let has_room : (16 ≤ locals_depth this.plan) × (16 ≤ frame_base this) =
+        omega only (home_is_inside scope 0) in
+      record {
+        has_rbp = (ready.has_rbp, omega only has_room);
+        can_read = can_read_private this h _ 8 λ a above_start below_end.
+            is_hidden a
+              (inl (inl (omega only (has_room, above_start, below_end, (bounds this).2))));
+        has_started = scope.places.has_started;
+        spares_are_closed = scope.places.spares_are_closed;
+        is_instance = λ instantiates.
+            let (is_saved, is_instance) = ready.frame.has_own_table instantiates in
+            subst⁻¹
+              (λ table.
+                IsInstance this.host.linking.executable h.shared.tables.view table this.plan
+                  (the_context this))
+              is_saved is_instance;
+      }
+
+  pub can_call_with : {target source size : ℕ}
+      → CanRead this h source size × CanWrite this h target size
+      → IsClearOfCalls target size rsp × IsClearOfCalls source size rsp
+      → CanCallCopy this h target source size (s.register Rsp)
+  can_call_with (can_read, can_write) are_clear = record {
+    can_call = record {
+      can_push = record {
+        has_room = omega only (ready.has_rsp, (bounds this).0);
+        is_hidden = λ a above_start below_end.
+            is_hidden a
+              (inr (inl (omega only (above_start, below_end, ready.has_rsp, (bounds this).0))));
+      };
+      can_write = can_write;
+      is_clear = omega only (are_clear.0, ready.has_rsp.0);
+    };
+    can_read = can_read;
+    is_clear = omega only (are_clear.1, ready.has_rsp.0);
+  }
+
+  place_is_clear :
+      (local : Local) (size : ℕ) → IsClearOfCalls (local_place scope local).start size rsp
+  place_is_clear local _ = inr (inr (
+        omega only
+          (ready.has_rsp, ready.frame.is_scope.has_bottom.1, (place_is_inside scope local).0)))
+
+  -- An open local's buffer, once its address is in a register.
+  effective-buffer :
+      (local : Local) → wrap ((local_place scope local).start + 0) ≡ (local_place scope local).start
+  effective-buffer local = omega only (place_is_inside scope local, bounds this)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  -- Copies run upward, so the source may overlap the local from above.
+  pub run_read : (target : Local) (source : Address) (value : Value)
+      → Read this.plan target source at from to
+      → CanHold this target value
+      → HasBase Rsi source
+      → CanRead this h (effective source s) (value_size (the_declarations this) value)
+      → IsClearOfCalls (effective source s) (value_size (the_declarations this) value) rsp
+      → ((local_place scope target).start ≤ effective source s)
+        ⊎ (effective source s + value_size (the_declarations this) value
+            ≤ (local_place scope target).start)
+      → HoldsIn this h.shared value (bytes_from (effective source s) s.bytes)
+      → ((t : Core)
+          → Ready scope rsp (update locals target value) h.shared (kept t)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_read target source value code can_hold source_base can_read is_clear reads_first holds rest =
+      assuming λ well_formed _.
+        by_repr well_formed (local_repr this.plan target) refl
+          (held_repr scope target value can_hold) code
+    where
+      by_copy :
+          IsWellFormed this.host.setting h.shared.memory s.bytes
+          → {pc : ℕ} {now : Core} (start source_address : ℕ)
+          → (local_place scope target).start ≡ start
+          → effective source s ≡ source_address
+          → ¬ (IsScalar (local_repr this.plan target))
+          → (CanCallCopy this h start source_address
+                (value_size (the_declarations this) value)
+                (s.register Rsp)
+              → ((t : Core)
+                  → HasCopied start source_address (value_size (the_declarations this) value) s t
+                  → At aim tree h to t)
+              → At aim tree h pc now)
+          → At aim tree h pc now
+      by_copy well_formed {pc} {now} start source_address is_start is_source not_scalar copies =
+          let size = value_size (the_declarations this) value in
+          let Claim : ℕ → ℕ → Type 0 = λ a b.
+            CanCallCopy this h a b size (s.register Rsp)
+            → ((t : Core) → HasCopied a b size s t → At aim tree h to t)
+            → At aim tree h pc now in
+          let is_hidden = is_unreachable ready.frame well_formed in
+          let place = local_place scope target in
+          subst⁻¹ (Claim place.start) is_source
+            (subst⁻¹ (λ a. Claim a source_address) is_start copies)
+            (can_call_with h h.shared.memory s ready is_hidden (can_read,
+                can_write_private this h place.start size (
+                  place_is_hidden h h.shared.memory s ready is_hidden target value can_hold
+                    (read_is_housed code)))
+              (place_is_clear h h.shared.memory s ready is_hidden target size, is_clear))
+            λ t ((keeps, others), same).
+              let cleared = with_local_written ready.frame well_formed target t.bytes λ a.
+                elim (others a) [
+                  | inl unchanged ↦ inl unchanged
+                  | inr (inl inside) ↦
+                      let is_before : a < end_of place = omega only (inside.1,
+                        (place_has_room ready.frame target value can_hold
+                          (read_is_housed code)).0) in
+                      inr (inr (grind_qf only (inside.0, is_before)))
+                  | inr (inr pushed) ↦
+                      inr (inl (inl (omega only (pushed, ready.has_rsp, (bounds this).0))))
+                ] in
+              rest t (
+                subst⁻¹ (Ready scope rsp (update locals target value) h.shared) keeps (record {
+                  frame = with_value locals target value cleared (record {
+                    can_hold = can_hold;
+                    holds = λ _. holds_moves _ holds same;
+                    is_extended = λ is_scalar _. absurd (not_scalar is_scalar);
+                    is_out = stays_in scope cleared.is_scope (read_is_housed code);
+                    is_away = housed_is_unlent this.plan (read_is_housed code);
+                  });
+                  has_rsp = ready.has_rsp;
+                  has_rbp = ready.has_rbp;
+                  keeps_others = ready.keeps_others;
+                }))
+
+      by_repr :
+          IsWellFormed this.host.setting h.shared.memory s.bytes
+          → (repr : Repr) → local_repr this.plan target ≡ repr
+          → HasRepr this repr value
+          → ReadAs this.plan repr target source at from to
+          → At aim tree h from s
+      by_repr _ no_repr _ _ never = absurd never
+      by_repr well_formed unit_repr has_repr is_unit is_empty =
+          by_copy well_formed _ _ refl refl (λ is_scalar. cc only (is_scalar, has_repr))
+            λ _ next. at_address is_empty (
+              next s ((refl, λ _. inl refl),
+                λ _ is_inside.
+                  absurd (omega only (is_inside, ap (value_size (the_declarations this)) is_unit))))
+      by_repr well_formed (scalar_repr kind) has_repr has_kind parts =
+          let count = byte_count (scalar_width kind) in
+          let word = load count (effective source s) s.bytes in
+          let is_for_x86 = this.host.is_linked.is_for_x86 in
+          let has_size =
+            scalar_size (the_declarations this) is_for_x86 (DescribedIn this h.shared.tables)
+              h.shared.memory value kind has_kind in
+          let is_small = load-lt count (effective source s) s.bytes in
+          let represents =
+            represents_of_holds (the_declarations this) is_for_x86
+              (DescribedIn this h.shared.tables) h.shared.memory word value kind has_kind
+              (zero_extended (scalar_width kind) word is_small).1
+              (holds_moves _ holds λ i is_inside.
+                word_bytes-load count (effective source s) i s.bytes
+                  (omega only (is_inside, has_size))
+                ∙ omega only (well_formed.has_bytes (effective source s + i))) in
+          go parts.first tt (subst (CanRead this h (effective source s)) has_size can_read) refl (
+            run_extend_if_signed at _ kind parts.rest.first is_small (
+              run_store_scalar at to
+                {s = set_register Rax (extend kind word) (set_register Rax word s)} ready target
+                value (record { fact = subst⁻¹ IsScalar has_repr refl; code = parts.rest.rest })
+                can_hold represents λ _. rest _))
+      by_repr well_formed (fixed_repr size shape) has_repr is_fixed copying =
+          let is_start : (local_place scope target).start ≡ effective (home this.plan target) s =
+            ap (λ (it : Range). it.start) (local_place-as scope target _ has_repr)
+            ∙ sym (effective-home scope target s ready.has_rbp) in
+          by_copy well_formed _ _ is_start refl (λ is_scalar. cc only (is_scalar, has_repr))
+            (run_copy_fixed at to (home this.plan target) source _
+              (subst⁻¹ (λ n. CopyFixed (home this.plan target) source n at from to) is_fixed.1
+                copying)
+              (home_has_base scope Rdi target) source_base (omega only (reads_first, is_start)))
+      by_repr well_formed (open_repr term) has_repr is_open parts =
+          let is_hidden = is_unreachable ready.frame well_formed in
+          run_load_buffer at parts.middle ready.frame ready.has_rbp
+            (can_read_home h s ready well_formed) Rdi (λ same. cc only same) target term has_repr
+            (λ flags.
+              let now = set_register Rdi (local_place scope target).start (set_flags flags s) in
+              by_copy well_formed _ _
+                (sym (effective-buffer h h.shared.memory s ready is_hidden target))
+                (sym (same_effective Rsi source s now source_base refl refl))
+                (λ is_scalar. cc only (is_scalar, has_repr))
+                (run_copy_open at to {s = now} (above Rdi 0) source target term value parts.rest
+                  (own_table_of h h.shared.memory now ready is_hidden)
+                  (has_open_type this.plan target term scope.places.spares_are_closed has_repr)
+                  is_open (inl refl, omega only) source_base))
+            parts.first
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    {memory : Memory}
+    (ready : Ready scope rsp locals (record h.shared { memory = memory }) (kept s)) where
+  -- MIR may already have made this store, so `ready` is of its memory from before.
+  pub run_write : (target : Address) (source : Operand) (value : Value)
+      → Write this.plan target source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → ((address : ℕ)
+          → IsOwn scope address ⊎ IsScratch scope address
+          → is_private this.host.setting h.shared.memory address ≡ true)
+      → HasBase Rdi target
+      → CanWrite this h (effective target s) (value_size (the_declarations this) value)
+      → IsClearOfCalls (effective target s) (value_size (the_declarations this) value) rsp
+      → ((local : Local)
+          → source ≡ copy local
+          → (effective target s ≤ (local_place scope local).start)
+            ⊎ ((local_place scope local).start + value_size (the_declarations this) value
+                ≤ effective target s))
+      → ((t : Core)
+          → OnlyWrites (effective target s) (value_size (the_declarations this) value) s t
+          → HoldsIn this
+              (record h.shared { memory = memory })
+              value
+              (bytes_from (effective target s) t.bytes)
+          → ((i : ℕ)
+              → i < value_size (the_declarations this) value
+              → has_nan value ≡ true
+              → t.bytes (effective target s + i) ≡ operand_bytes scope source s.bytes i)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_write target source value code is_value is_hidden target_base can_write is_clear reads_first
+        rest =
+      assuming λ well_formed _.
+        by_repr well_formed source (operand_repr this.plan source) refl is_value
+          (repr_of_operand ready.frame source value is_value) code reads_first rest
+    where
+      writes_nothing : (own : Operand)
+          → to ≡ from
+          → HoldsIn this
+              (record h.shared { memory = memory })
+              value
+              (bytes_from (effective target s) s.bytes)
+            × (has_nan value ≡ false)
+          → Written aim tree h to s scope memory target value own
+          → At aim tree h from s
+      writes_nothing _ is_empty (holds, no_nan) next =
+          at_address is_empty
+            (next s (refl, λ _. inl refl) holds λ _ _ is_nan. absurd (cc only (no_nan, is_nan)))
+
+      stores_word : (own : Operand) (kind : Scalar) (word pc : ℕ)
+          → Is (Store (scalar_width kind) target Rax) at pc to
+          → scalar_of value ≡ some kind
+          → Represents (PublicIn this (record h.shared { memory = memory })) word value
+          → ((i : ℕ) → i < 8 → word_bytes word i ≡ operand_bytes scope own s.bytes i)
+          → Written aim tree h to s scope memory target value own
+          → At aim tree h pc (set_register Rax word s)
+      stores_word _ kind word pc stores has_kind represents has_bytes next =
+          let (count, address) : ℕ × ℕ = (byte_count (scalar_width kind), effective target s) in
+          let now = set_register Rax word s in
+          let same = same_effective Rdi target s now target_base refl refl in
+          let has_size =
+            scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+              (DescribedIn this h.shared.tables) memory value kind has_kind in
+          let in_word =
+            holds_of_represents (the_declarations this) this.host.is_linked.is_for_x86
+              (DescribedIn this h.shared.tables) memory word value represents in
+          let is_stored : (i : ℕ)
+              → i < value_size (the_declarations this) value
+              → stored count address word s.bytes (address + i) ≡ word_bytes word i =
+            λ i is_inside.
+              word_bytes-stored count address word i s.bytes (omega only (is_inside, has_size)) in
+          go stores tt
+            (subst⁻¹ (λ a. CanWrite this h a count) same
+              (subst (CanWrite this h address) has_size can_write))
+            refl
+            (subst⁻¹ (λ a. At aim tree h to (set_bytes count a word now)) same
+              (next _ (refl,
+                  λ a.
+                    by_test (in_range (range address count) a)
+                      (λ inside. inr (inl (grind_qf only (inside, has_size))))
+                      λ outside. inl (
+                        (stored_writes count address word s.bytes).keeps a (grind_qf only outside)))
+                (holds_moves _ in_word is_stored)
+                λ i is_inside _.
+                  is_stored i is_inside
+                  ∙ has_bytes i
+                      (omega only (is_inside, has_size, byte_count-range (scalar_width kind)))))
+
+      by_copy : {pc : ℕ} {now : Core} (local : Local) (address start : ℕ)
+          → effective target s ≡ address
+          → (local_place scope local).start ≡ start
+          → locals local ≡ some value
+          → is_kept this.plan local ≡ true
+          → Written aim tree h to s scope memory target value (copy local)
+          → (CanCallCopy this h address start
+                (value_size (the_declarations this) value)
+                (s.register Rsp)
+              → ((t : Core)
+                  → HasCopied address start (value_size (the_declarations this) value) s t
+                  → At aim tree h to t)
+              → At aim tree h pc now)
+          → At aim tree h pc now
+      by_copy {pc} {now} local address start is_target is_start has_value is_there next copies =
+          let size = value_size (the_declarations this) value in
+          let Claim : ℕ → ℕ → Type 0 = λ a b.
+            CanCallCopy this h a b size (s.register Rsp)
+            → ((t : Core) → HasCopied a b size s t → At aim tree h to t)
+            → At aim tree h pc now in
+          let held = ready.frame.has_values local value has_value in
+          subst⁻¹ (Claim (effective target s)) is_start
+            (subst⁻¹ (λ a. Claim a start) is_target copies)
+            (can_call_with h memory s ready is_hidden
+              (can_read_private this h (local_place scope local).start size (
+                  place_is_hidden h memory s ready is_hidden local value held.can_hold
+                    (kept_is_housed this.plan local is_there)),
+                can_write)
+              (is_clear, place_is_clear h memory s ready is_hidden local size))
+            λ t (only_writes, same).
+              next t only_writes (holds_moves _ (held.holds is_there) same)
+                λ i is_inside _. same i is_inside
+
+      by_repr :
+          IsWellFormed this.host.setting h.shared.memory s.bytes
+          → (own : Operand) (repr : Repr) → operand_repr this.plan own ≡ repr
+          → Expressions.read (the_context this) locals own ≡ some value
+          → HasRepr this repr value
+          → WriteAs this.plan repr target own at from to
+          → ReadsFirst s scope target value own
+          → Written aim tree h to s scope memory target value own
+          → At aim tree h from s
+      by_repr _ (copy _) no_repr _ _ _ never _ _ = absurd never
+      by_repr _ (constant _ _) no_repr _ _ _ never _ _ = absurd never
+      by_repr _ own unit_repr _ _ is_unit is_empty _ next =
+          writes_nothing own is_empty
+            (subst⁻¹
+              (λ it.
+                HoldsIn this (record h.shared { memory = memory }) it
+                  (bytes_from (effective target s) s.bytes)
+                × (has_nan it ≡ false))
+              is_unit
+              (holds_unit (the_declarations this) this.host.is_linked.is_for_x86
+                  (DescribedIn this h.shared.tables) memory _,
+                refl))
+            next
+      by_repr well_formed (copy local) (scalar_repr kind) has_repr has_value has_kind parts _ next =
+          let address = effective (home this.plan local) s in
+          let is_start : address ≡ (local_place scope local).start =
+            effective-home scope local s ready.has_rbp
+            ∙ sym (ap (λ (it : Range). it.start) (local_place-as scope local _ has_repr)) in
+          go parts.first.code tt
+            (home_is_readable h memory s ready is_hidden local (ap home_size has_repr)) refl
+            (stores_word (copy local) kind (load 8 address s.bytes) _ parts.rest has_kind
+              (home_represents (record h { shared.memory = memory }) s ready local value
+                parts.first.fact has_value)
+              (λ i is_inside.
+                word_bytes-load 8 address i s.bytes is_inside
+                ∙ omega only
+                    (well_formed.has_bytes (address + i), ap (λ a. s.bytes (a + i)) is_start))
+              next)
+      by_repr _ (constant ty bits) (scalar_repr kind) _ has_value has_kind parts _ next =
+          let represents =
+            constant_represents this (record h.shared { memory = memory }) bits ty value has_value
+              parts.first.fact in
+          run_load_word at _ Rax (constant_word this.plan ty bits) parts.first.code
+            (represents_word _ _ value represents)
+            (stores_word (constant ty bits) kind (constant_word this.plan ty bits) _ parts.rest
+              has_kind represents (λ _ _. refl) next)
+      by_repr _ (constant ty bits) (fixed_repr size shape) _ has_value is_fixed writing _ next =
+          let shared = record h.shared { memory = memory } in
+          by_when (is_long this.plan.shapes (fixed_repr size shape)) _ at from to writing
+            (λ is_not is_empty.
+              writes_nothing (constant ty bits) is_empty
+                (holds_constant this shared ty bits value has_value _ is_fixed
+                  λ is. absurd (cc only (is, is_not)))
+                next)
+            λ is stores.
+              let (is_small, has_size) =
+                long_constant_fits this shared ty bits value has_value s.bytes is_fixed is in
+              let is_wide : value_size (the_declarations this) value ≡ 16 = is_fixed.1 ∙ has_size in
+              let address = effective target s in
+              run_write_long at to s target bits stores is_small target_base
+                (subst (CanWrite this h address) is_wide can_write)
+                λ _ _ bytes written.
+                  let (holds, no_nan) =
+                    holds_constant this shared ty bits value has_value (bytes_from address bytes)
+                      is_fixed λ _. written.inside in
+                  next _ (refl,
+                      λ a.
+                        by_test (in_range (range address 16) a)
+                          (λ inside. inr (inl (grind_qf only (inside, is_wide))))
+                          λ outside. inl (written.outside a (grind_qf only outside)))
+                    holds λ _ _ is_nan. absurd (cc only (no_nan, is_nan))
+      by_repr _ (constant ty bits) (open_repr term) _ has_value is_open checked _ next =
+          writes_nothing (constant ty bits) checked.code
+            (holds_open_constant this (record h.shared { memory = memory }) ty bits value has_value
+              _ term checked.fact is_open)
+            next
+      by_repr _ (copy local) (fixed_repr size _) has_repr has_value is_fixed copying in_order next =
+          let is_start : (local_place scope local).start ≡ effective (home this.plan local) s =
+            ap (λ (it : Range). it.start) (local_place-as scope local _ has_repr)
+            ∙ sym (effective-home scope local s ready.has_rbp) in
+          by_copy local _ _ refl is_start has_value (kept_as this.plan local _ has_repr refl) next (
+            run_copy_fixed at to target (home this.plan local) _
+              (subst⁻¹ (λ n. CopyFixed target (home this.plan local) n at from to) is_fixed.1
+                copying)
+              target_base (home_has_base scope Rsi local)
+              (omega only (in_order local refl, is_start)))
+      by_repr _ (copy local) (open_repr term) has_repr has_value is_open parts _ next =
+          run_load_buffer at parts.middle ready.frame ready.has_rbp
+            (home_is_readable h memory s ready is_hidden) Rsi (λ same. cc only same) local term
+            has_repr
+            (λ flags.
+              let now = set_register Rsi (local_place scope local).start (set_flags flags s) in
+              by_copy local _ _ (sym (same_effective Rdi target s now target_base refl refl))
+                (sym (effective-buffer h memory s ready is_hidden local)) has_value
+                (kept_as this.plan local _ has_repr refl) next
+                (run_copy_open at to {s = now} target (above Rsi 0) local term value parts.rest
+                  (own_table_of h memory now ready is_hidden)
+                  (has_open_type this.plan local term scope.places.spares_are_closed has_repr)
+                  is_open target_base (inl refl, omega only)))
+            parts.first

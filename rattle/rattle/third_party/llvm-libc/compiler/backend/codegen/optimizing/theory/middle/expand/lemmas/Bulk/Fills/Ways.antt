@@ -1,0 +1,470 @@
+-- ===-- Memset implementation for x86_64 ------------------------*- C++ -*-===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- The ways of a spelled fill by its length.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Expanded use Flows, steps, there
+from Rattle.expand_theory.specs.Lemmas.Bulk.Covered use bare
+from Rattle.expand_theory.specs.Lemmas.Bulk.Fills.Pieces use Lies-at, Lies-past, put_pairs, put_word
+from Rattle.expand_theory.specs.Lemmas.Bulk.Fills.Stated use
+    Both, Early, Ending, Fill, Filled, Fills, Holding, Room, Spread, pairs, stored
+from Rattle.expand_theory.specs.Lemmas.Bulk.Wide use
+    at_reg, jumps, past, sets, small_size, wide, words
+from Rattle.expand_theory.specs.Lemmas.Bulk.Widening use
+    Closing-End, Closing-Into, Closing-Lines, Closing-so, Closing-with, Labeled, forked
+from Rattle.expand_theory.specs.Lemmas.Copies.Long use leaves
+from Rattle.expand_theory.specs.Lemmas.Moves.Ends use onward
+from Rattle.expand_theory.specs.Lemmas.Moves.Stated use Stands, Under
+from Rattle.expand_theory.specs.Running use Closing, Into, Lines
+from Rattle.ids.types use Label
+from Rattle.lower_build.specs.Emits use Whole
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Graph use Code, Graph, Line, branch, jump, plain
+from Rattle.mid.specs.Grown use closed, opened
+from Rattle.mid.specs.Meaning use Regs, State, effect, operand, set, state, test
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, Cond, Func, Inst, Operand, Reg-Type as Reg, Term
+from Rattle.wide_run.specs.Run use Mem
+from RattleIntegers.Integer use pos
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use
+    Passes-leb, Passes-ltb, false_unless_Passes, le_of_Passes-leb, lt_of_Passes-ltb, true_of_Passes
+from RattleLemmas.Widths use bytes
+from native.Bits use bit_and-le_right
+from native.Bool use leb, ltb
+from native.Decide use dec_lt
+from native.List use get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub Early-more : (x : Operand) (n n' : ℕ) → n ≤ n' → Early x n → Early x n'
+Early-more (Operand.Reg r) n n' more h = omega
+Early-more (Operand.Imm k) n n' more h = tt
+
+pub Early-kept :
+    (x : Operand) (n : ℕ) (ρ ρ' : Regs) → Early x n → Under n ρ ρ' → operand ρ' x ≡ operand ρ x
+Early-kept (Operand.Reg r) n ρ ρ' h kept = kept _ h
+Early-kept (Operand.Imm k) n ρ ρ' h kept = refl
+
+Holding-more :
+    (p : Option Both) (n n' : ℕ) (ρ : Regs) (b : ℕ) → n ≤ n' → Holding p n ρ b → Holding p n' ρ b
+Holding-more none n n' ρ b more h = tt
+Holding-more (some p) n n' ρ b more (low, high, x, y) = (omega, omega, x, y)
+
+-- fewer lengths, and fewer registers that stay
+pub Fills-less :
+    (v : Fill) (p : Option Both) (n n' least least' most most' next : ℕ) (G : Graph) (c : Code)
+    → n ≤ n'
+    → least' ≤ least
+    → most ≤ most'
+    → Fills v p n' least' most' next G c
+    → Fills v p n least most next G c
+Fills-less v p n n' least least' most most' next G c more low high h (n₁, n₂, n₃) c' at area ρ m b
+      enough few room spread held =
+    onward G _ c' n' ρ area _ _ m
+      (h (omega, Early-more v.word n n' more n₂, omega) c' at area ρ m b omega omega room spread
+        (Holding-more p n n' ρ b more held))
+      λ ρ' m' kept done. there (refl, refl, refl, λ r l. kept r omega, done)
+
+pub narrowed :
+    (o o' : Func) (h : ℕ) (v : Fill) (p : Option Both) (n least least' most most' next : ℕ)
+    → least' ≤ least
+    → most ≤ most'
+    → Closing o o' h (Fills v p n least' most' next)
+    → Closing o o' h (Fills v p n least most next)
+narrowed o o' h v p n least least' most most' next low high a =
+    Closing-so o o' h _ _ a
+      λ u G c x. Fills-less v p n n least least' most most' next G c omega low high x
+
+-- no range that may be written is longer
+pub unbounded : (o o' : Func) (h : ℕ) (v : Fill) (p : Option Both) (n least least' most next : ℕ)
+    → least' ≤ least
+    → Closing o o' h (Fills v p n least' (2 ^ 64) next)
+    → Closing o o' h (Fills v p n least most next)
+unbounded o o' h v p n least least' most next low a =
+    Closing-so o o' h _ _ a λ u G c x named c' at area ρ m b enough few room.
+      let target = room.target in x named c' at area ρ m b omega omega room
+
+-- a test of the length against k
+pub parted :
+    (o o₁ o₂ o₃ o₄ o₅ o₆ o₇ : Func) (h : ℕ) (v : Fill) (p : Option Both) (few more : Label)
+    (least k most next : ℕ)
+    → k < 2 ^ 64
+    → Labeled o o₁ more
+    → Labeled o₁ o₂ few
+    → (Whole o₃ → o₃ ≡ closed o₂ h (Term.Branch (words Cond.Ule v.len (Operand.Imm k)) few more))
+    → o₄ ≡ opened o₃ few.id
+    → Closing o₄ o₅ few.id (Fills v p o₄.nregs least k next)
+    → o₆ ≡ opened o₅ more.id
+    → Closing o₆ o₇ more.id (Fills v p o₆.nregs (k + 1) most next)
+    → Closing o o₇ h (Fills v p o.nregs least most next)
+unfolding compare
+parted o o₁ o₂ o₃ o₄ o₅ o₆ o₇ h v p few more least k most next word at_more at_few ended started x
+      started' y =
+    Closing-so o o₇ h _ _
+      (forked h o o₁ o₂ o₃ o₄ o₅ o₆ o₇ few more _ _ _ at_more at_few ended started x started' y)
+      λ u G c (a₁, a₂, is, (c₁, at₁, x₁), (c₂, at₂, x₂)) named c' at area ρ m b enough little room
+          spread held.
+        let len = ρ v.len.id in
+        let target = room.target in
+        let t = words Cond.Ule v.len (Operand.Imm k) in
+        let told : test ρ t ≡ leb (len % 2 ^ 64) (k % 2 ^ 64) = refl in
+        rw is (elim (dec_lt k len) [
+          | yes over ↦
+              steps _ m
+                (leaves G t few.id more.id ρ area m more.id c₂
+                  (rw (told,
+                      false_unless_Passes (leb (len % 2 ^ 64) (k % 2 ^ 64))
+                        λ z. let le = le_of_Passes-leb _ _ z in omega)
+                    refl)
+                  at₂)
+                λ z.
+                  Fills-less v p o.nregs o₆.nregs (k + 1) (k + 1) most most next G c₂ a₂ omega omega
+                    x₂ named c' at area ρ m b omega little room spread held
+          | no under ↦
+              steps _ m
+                (leaves G t few.id more.id ρ area m few.id c₁
+                  (rw
+                    (told, true_of_Passes (leb (len % 2 ^ 64) (k % 2 ^ 64)) (Passes-leb _ _ omega))
+                    refl)
+                  at₁)
+                λ z.
+                  Fills-less v p o.nregs o₄.nregs least least k k next G c₁ a₁ omega omega x₁ named
+                    c' at area ρ m b enough omega room spread held
+        ])
+
+-- a word at each end
+pub two_words : (o o₁ o₂ o₃ o₄ : Func) (h : ℕ) (v : Fill) (w : Width) (last : Reg) (next : Label)
+    → Lines o o₁ (stored w (at_reg v.to) 0 v.word ∷ [])
+    → Into o₁ o₂
+        (Inst.Bin BinOp.Sub Size.S64 last (Operand.Reg v.len) (Operand.Imm (bytes (width w))))
+        last
+    → Lines o₂ o₃ (stored w (past v.to last (pos 0)) 0 v.word ∷ [])
+    → (Whole o₄ → o₄ ≡ closed o₃ h (Term.Jump next))
+    → Closing o o₄ h (Fills v none o.nregs (bytes (width w)) (2 * bytes (width w)) next.id)
+unfolding effect bin
+two_words o o₁ o₂ o₃ o₄ h v w last next first less second ended whole =
+    let rest =
+      Closing-Into o₁ o₂ o₄ h _ last _ less
+        (Closing-with o₂ o₃ o₄ h _ (Term.Jump next) (jump next.id) second ended λ f q. refl) in
+    let grew : o.nregs ≤ o₁.nregs = (first.1 (rest whole).0).2.0 in
+    Closing-so o o₄ h _ _ (Closing-Lines o o₁ o₄ h _ _ first rest)
+      (λ u G c (c₁, e₁, (new, old, (c₂, e₂, e₃))) (n₁, n₂, n₃) c' at area ρ m b least most room
+          spread held.
+        let s = bytes (width w) in
+        let few = small_size w in
+        let t = ρ v.to.id in
+        let n = ρ v.len.id in
+        let target = room.target in
+        let value : (n % 2 ^ 64 + 2 ^ 64 - s % 2 ^ 64) % 2 ^ 64 ≡ n - s = omega in
+        let ρ₁ = update ρ last.id (n - s) in
+        let kept : Under o.nregs ρ ρ₁ = λ r l. update_other ρ last.id (n - s) r λ q. omega in
+        let end = stored w (past v.to last (pos 0)) 0 v.word in
+        rw (e₁, e₂, e₃)
+          (put_word G area _ ρ m t n b room (at_reg v.to) 0 (Lies-at area ρ v.to) w 0 v.word
+            ([ wide BinOp.Sub last v.len (Operand.Imm s), end ], jump next.id) m 0 spread omega
+            omega omega (bare m _ t room.bytes)
+            λ m₁ hi₁ a₁ b₁ d₁ h₁.
+              sets G area _ _ ([ end ], jump next.id) ρ m₁ last.id (n - s)
+                (ap (λ (y : ℕ). some (set last.id y)) value)
+                (put_word G area _ ρ₁ m t n b room (past v.to last (pos 0)) (n - s)
+                  (rw (← kept _ n₁)
+                    (Lies-past area ρ₁ v.to last (n - s) (update_same ρ last.id (n - s))))
+                  w 0 v.word ([], jump next.id) m₁ hi₁
+                  (rw (Early-kept v.word o.nregs ρ ρ₁ n₂ kept) spread) omega d₁ omega h₁
+                  λ m₂ hi₂ a₂ b₂ d₂ h₂.
+                    let all : hi₂ ≡ n = omega in
+                    jumps G area _ next.id c' ρ₁ m₂ at
+                      (there (refl, refl, refl, kept, rw all at h₂)))))
+      whole
+
+pub ending : (o g o' : Func) (h : ℕ) (v : Fill) (p : Both) (last : Reg) (k : ℕ) (next : Label)
+    → Lines o g (pairs (past v.to last (pos 0)) p k)
+    → (Whole o' → o' ≡ closed g h (Term.Jump next))
+    → Closing o o' h (Ending v p last k next.id)
+ending o g o' h v p last k next lines ended =
+    Closing-so o o' h _ _
+      (Closing-Lines o g o' h _ _ lines
+        (Closing-End g o' h (Term.Jump next) (jump next.id) ended λ f q. refl))
+      λ u G c (c₁, e₁, e₂) c' at area len hi b n ρ m₀ m enough at_last room low high from to filled.
+        rw (e₁, e₂)
+          (put_pairs G area _ ρ m₀ (ρ v.to.id) len b room (past v.to last (pos 0)) (len - 16 * k)
+            (Lies-past area ρ v.to last _ at_last) p k ([], jump next.id) m hi low high from to
+            omega filled
+            λ m₁ hi₁ a₁ b₁ d₁ h₁.
+              let all : hi₁ ≡ len = omega in
+              jumps G area _ next.id c' ρ m₁ at
+                (there (refl, refl, refl, λ r l. refl, rw all at h₁)))
+
+-- k vectors from the start, and j that end with the range
+pub uneven : (o o₁ o₂ o₃ : Func) (h : ℕ) (v : Fill) (p : Both) (last : Reg) (k j next : ℕ)
+    → j ≤ k
+    → k ≤ 64
+    → Lines o o₁ (pairs (at_reg v.to) p k)
+    → Into o₁ o₂ (Inst.Bin BinOp.Sub Size.S64 last (Operand.Reg v.len) (Operand.Imm (16 * j))) last
+    → Closing o₂ o₃ h (Ending v p last j next)
+    → Closing o o₃ h (Fills v (some p) o.nregs (16 * k) (16 * k + 16 * j) next)
+unfolding effect bin
+uneven o o₁ o₂ o₃ h v p last k j next fewer few first less end whole =
+    let rest = Closing-Into o₁ o₂ o₃ h _ last _ less end in
+    let grew : o.nregs ≤ o₁.nregs = (first.1 (rest whole).0).2.0 in
+    Closing-so o o₃ h _ _ (Closing-Lines o o₁ o₃ h _ _ first rest)
+      (λ u G c (c₁, e₁, (new, old, (c₂, e₂, ends))) (n₁, n₂, n₃) c' at area ρ m b least most room
+          spread (p₁, p₂, low, high).
+        let t = ρ v.to.id in
+        let n = ρ v.len.id in
+        let target = room.target in
+        let x = n - 16 * j in
+        let value : (n % 2 ^ 64 + 2 ^ 64 - 16 * j % 2 ^ 64) % 2 ^ 64 ≡ x = omega in
+        let ρ₁ = update ρ last.id x in
+        let kept : Under o.nregs ρ ρ₁ = λ r l. update_other ρ last.id x r λ q. omega in
+        let to : ρ₁ v.to.id ≡ t = kept _ n₁ in
+        rw (e₁, e₂)
+          (put_pairs G area _ ρ m t n b room (at_reg v.to) 0 (Lies-at area ρ v.to) p k
+            (wide BinOp.Sub last v.len (Operand.Imm (16 * j)) ∷ c₂.0, c₂.1) m 0 low high omega omega
+            omega (bare m _ t room.bytes)
+            λ m₁ hi₁ a₁ b₁ d₁ h₁.
+              sets G area _ _ c₂ ρ m₁ last.id x (ap (λ (y : ℕ). some (set last.id y)) value) (
+                onward G _ c' o.nregs ρ₁ area _ _ m₁
+                  (ends c' at area n hi₁ b o.nregs ρ₁ m m₁ omega (update_same ρ last.id x)
+                    (rw to room) (rw (kept _ p₁) low) (rw (kept _ p₂) high) omega d₁ (rw to h₁))
+                  λ ρ₂ m₂ kept₂ done.
+                    there (refl, refl, refl, λ r l. kept₂ r l ∙ kept r l, rw to at done))))
+      whole
+
+-- k vectors at each end
+pub two : (o o₁ o₂ o₃ : Func) (h : ℕ) (v : Fill) (p : Both) (last : Reg) (k next : ℕ)
+    → k ≤ 8
+    → Lines o o₁ (pairs (at_reg v.to) p k)
+    → Into o₁ o₂ (Inst.Bin BinOp.Sub Size.S64 last (Operand.Reg v.len) (Operand.Imm (16 * k))) last
+    → Closing o₂ o₃ h (Ending v p last k next)
+    → Closing o o₃ h (Fills v (some p) o.nregs (16 * k) (32 * k) next)
+two o o₁ o₂ o₃ h v p last k next few first less end =
+    narrowed _ _ _ v (some p) _ _ _ (32 * k) (16 * k + 16 * k) _ omega omega
+      (uneven o o₁ o₂ o₃ h v p last k k next omega omega first less end)
+
+abbrev pub round : Fill → Both → Reg → ℕ → List Line
+round v p done k =
+    pairs (past v.to done (pos 0)) p k ++ wide BinOp.Add done done (Operand.Imm (16 * k)) ∷ []
+
+mod _ (G : Graph) (v : Fill) (p : Both) (last done : Reg) (k base top after next : ℕ) (c₂ c' : Code)
+    (area : ℕ) (ρ₀ : Regs) (m₀ : Mem) (n b : ℕ) (some_k : 1 ≤ k) (few : k ≤ 8)
+    (at_top : get_elem? G.blocks top
+      ≡ some (round v p done k, branch (words Cond.Ult done (Operand.Reg last)) top after))
+    (at_after : get_elem? G.blocks after ≡ some c₂) (ends : Ending v p last k next G c₂)
+    (at_next : get_elem? G.blocks next ≡ some c') (room : Room m₀ (ρ₀ v.to.id) n)
+    (long : 16 * k ≤ n)
+    (names : (v.to.id < base)
+      × (p.low.id < base)
+      × (p.high.id < base)
+      × (base ≤ last.id)
+      × (last.id < done.id))
+    (low : Spread (ρ₀ p.low.id) b) (high : Spread (ρ₀ p.high.id) b) where
+  abbrev t : ℕ
+  t = ρ₀ v.to.id
+
+  abbrev again : Code
+  again = ([], branch (words Cond.Ult done (Operand.Reg last)) top after)
+
+  abbrev Goal : State → Mem → Type 0
+  Goal = Stands c' base ρ₀ area λ ρ'. Filled m₀ b t n
+
+  told : (x : ℕ) (ρ : Regs)
+      → ρ last.id ≡ n - 16 * k
+      → ρ done.id ≡ x
+      → test ρ (words Cond.Ult done (Operand.Reg last)) ≡ ltb (x % 2 ^ 64) ((n - 16 * k) % 2 ^ 64)
+  unfolding compare
+  told x ρ at_last at_done = rw (at_done, at_last) refl
+
+  out : (x hi : ℕ) (ρ : Regs) (m : Mem)
+      → Under base ρ₀ ρ
+      → ρ last.id ≡ n - 16 * k
+      → ρ done.id ≡ x
+      → n - 16 * k ≤ x
+      → x ≤ hi
+      → hi ≤ n
+      → Filled m₀ b t hi m
+      → Flows G Goal (state again ρ area) m
+  out x hi ρ m kept at_last at_done over from to filled =
+      let (n₁, n₂, n₃, n₄, n₅) = names in
+      let target = room.target in
+      let here : ρ v.to.id ≡ t = kept _ n₁ in
+      steps _ m
+        (leaves G _ top after ρ area m after c₂
+          (rw (told x ρ at_last at_done,
+              false_unless_Passes (ltb (x % 2 ^ 64) ((n - 16 * k) % 2 ^ 64))
+                λ z. let lt = lt_of_Passes-ltb _ _ z in omega)
+            refl)
+          at_after)
+        λ z.
+          onward G _ c' base ρ area _ _ m
+            (ends c' at_next area n hi b base ρ m₀ m long at_last (rw here room)
+              (rw (kept _ n₂) low) (rw (kept _ n₃) high) omega to (rw here filled))
+            λ ρ₂ m₂ kept₂ all. there (refl, refl, refl, λ r l. kept₂ r l ∙ kept r l, rw here at all)
+
+  -- the test before a round, of which at most j follow
+  pub rounds : (j x hi : ℕ) (ρ : Regs) (m : Mem)
+      → Under base ρ₀ ρ
+      → ρ last.id ≡ n - 16 * k
+      → ρ done.id ≡ x
+      → n ≤ x + j
+      → x ≤ hi
+      → hi ≤ n
+      → Filled m₀ b t hi m
+      → Flows G Goal (state again ρ area) m
+  unfolding effect bin
+  rounds zero x hi ρ m kept at_last at_done fuel from to filled =
+      out x hi ρ m kept at_last at_done omega from to filled
+  rounds (suc j) x hi ρ m kept at_last at_done fuel from to filled =
+      let (n₁, n₂, n₃, n₄, n₅) = names in
+      let target = room.target in
+      elim (dec_lt x (n - 16 * k)) [
+        | no over ↦ out x hi ρ m kept at_last at_done omega from to filled
+        | yes going ↦
+            steps _ m
+              (leaves G _ top after ρ area m top _
+                (rw (told x ρ at_last at_done,
+                    true_of_Passes (ltb (x % 2 ^ 64) ((n - 16 * k) % 2 ^ 64))
+                      (Passes-ltb _ _ omega))
+                  refl)
+                at_top)
+              λ z.
+                let y = x + 16 * k in
+                let value : (ρ done.id % 2 ^ 64 + 16 * k % 2 ^ 64) % 2 ^ 64 ≡ y =
+                  rw at_done omega in
+                put_pairs G area _ ρ m₀ t n b room (past v.to done (pos 0)) x
+                  (rw (← kept _ n₁) (Lies-past area ρ v.to done x at_done)) p k
+                  ([ wide BinOp.Add done done (Operand.Imm (16 * k)) ], again.1) m hi
+                  (rw (kept _ n₂) low) (rw (kept _ n₃) high) from to omega filled
+                  λ m₁ hi₁ a₁ b₁ d₁ h₁.
+                    sets G area _ _ again ρ m₁ done.id y
+                      (ap (λ (q : ℕ). some (set done.id q)) value)
+                      (rounds j y hi₁ (update ρ done.id y) m₁
+                        (λ r l. update_other ρ done.id y r (λ q. omega) ∙ kept r l)
+                        (update_other ρ done.id y _ (λ q. omega) ∙ at_last)
+                        (update_same ρ done.id y) omega b₁ d₁ h₁)
+      ]
+
+-- u vectors, the loop from a multiple of them on, and the last k vectors
+pub long :
+    (o o₁ o₂ o₃ o₄ o₅ o₆ o₇ o₈ o₉ g₀ g₁ g₃ : Func) (h : ℕ) (v : Fill) (p : Both)
+    (last over done : Reg) (u k next : ℕ) (top after : Label)
+    → 1 ≤ u
+    → u ≤ k
+    → k ≤ 8
+    → Lines o o₁ (pairs (at_reg v.to) p u)
+    → Into o₁ o₂ (Inst.Bin BinOp.Sub Size.S64 last (Operand.Reg v.len) (Operand.Imm (16 * k))) last
+    → Into o₂ o₃
+        (Inst.Bin BinOp.And Size.S64 over (Operand.Reg v.to) (Operand.Imm (16 * u - 1)))
+        over
+    → Into o₃ o₄ (Inst.Bin BinOp.Sub Size.S64 done (Operand.Imm (16 * u)) (Operand.Reg over)) done
+    → Labeled o₄ o₅ after
+    → Labeled o₅ o₆ top
+    → (Whole o₇ → o₇ ≡ closed o₆ h (Term.Branch (words Cond.Ult done (Operand.Reg last)) top after))
+    → o₈ ≡ opened o₇ top.id
+    → Lines o₈ o₉ (round v p done k)
+    → (Whole g₀
+        → g₀ ≡ closed o₉ top.id (Term.Branch (words Cond.Ult done (Operand.Reg last)) top after))
+    → g₁ ≡ opened g₀ after.id
+    → Closing g₁ g₃ after.id (Ending v p last k next)
+    → Closing o g₃ h (Fills v (some p) o.nregs (16 * k) (2 ^ 64) next)
+unfolding effect bin
+long o o₁ o₂ o₃ o₄ o₅ o₆ o₇ o₈ o₉ g₀ g₁ g₃ h v p last over done u k next top after some_u low_u few
+      first i₁ i₂ i₃ at_after at_top ended started turn branched started' end whole =
+    let more = words Cond.Ult done (Operand.Reg last) in
+    let loop =
+      Closing-with o₈ o₉ g₀ top.id _ (Term.Branch more top after) (branch more top.id after.id) turn
+        branched λ f q. refl in
+    let both =
+      forked h o₄ o₅ o₆ o₇ o₈ g₀ g₁ g₃ top after _ _ _ at_after at_top ended started loop started'
+        end in
+    let rest =
+      Closing-Into o₁ o₂ g₃ h _ last _ i₁
+        (Closing-Into o₂ o₃ g₃ h _ over _ i₂ (Closing-Into o₃ o₄ g₃ h _ done _ i₃ both)) in
+    let grew : o.nregs ≤ o₁.nregs = (first.1 (rest whole).0).2.0 in
+    Closing-so o g₃ h _ _ (Closing-Lines o o₁ g₃ h _ _ first rest)
+      (λ w G c (c₁, e₁, (l₁, h₁, (c₂, e₂, (l₂, h₂, (c₃, e₃, (l₃, h₃, (c₄, e₄, (q₁, q₂, e₅,
+            (c₅, at₅, e₆), (c₆, at₆, ends)))))))))
+          (n₁, n₂, n₃) c' at area ρ m b least most room spread (p₁, p₂, low, high).
+        let t = ρ v.to.id in
+        let n = ρ v.len.id in
+        let target = room.target in
+        let x₁ = n - 16 * k in
+        let v₁ : (n % 2 ^ 64 + 2 ^ 64 - 16 * k % 2 ^ 64) % 2 ^ 64 ≡ x₁ = omega in
+        let ρ₁ = update ρ last.id x₁ in
+        let x₂ = bit_and (ρ₁ v.to.id % 2 ^ 64) ((16 * u - 1) % 2 ^ 64) in
+        let small = bit_and-le_right (ρ₁ v.to.id % 2 ^ 64) ((16 * u - 1) % 2 ^ 64) in
+        let ρ₂ = update ρ₁ over.id x₂ in
+        let x₃ = 16 * u - x₂ in
+        let v₃ : (16 * u % 2 ^ 64 + 2 ^ 64 - ρ₂ over.id % 2 ^ 64) % 2 ^ 64 ≡ x₃ =
+          rw (update_same ρ₁ over.id x₂) omega in
+        let ρ₃ = update ρ₂ done.id x₃ in
+        let kept : Under o.nregs ρ ρ₃ = λ r l.
+          update_other ρ₂ done.id x₃ r (λ q. omega)
+          ∙ update_other ρ₁ over.id x₂ r (λ q. omega)
+          ∙ update_other ρ last.id x₁ r λ q. omega in
+        let at_last : ρ₃ last.id ≡ x₁ =
+          update_other ρ₂ done.id x₃ _ (λ q. omega)
+          ∙ update_other ρ₁ over.id x₂ _ (λ q. omega)
+          ∙ update_same ρ last.id x₁ in
+        let e = branch more top.id after.id in
+        let s₃ =
+          [ plain (Inst.Bin BinOp.Sub Size.S64 done (Operand.Imm (16 * u)) (Operand.Reg over)) ] in
+        let s₂ = wide BinOp.And over v.to (Operand.Imm (16 * u - 1)) ∷ s₃ in
+        rw (e₁, e₂, e₃, e₄, e₅)
+          (put_pairs G area _ ρ m t n b room (at_reg v.to) 0 (Lies-at area ρ v.to) p u
+            (wide BinOp.Sub last v.len (Operand.Imm (16 * k)) ∷ s₂, e) m 0 low high omega omega
+            omega (bare m _ t room.bytes)
+            λ m₁ hi₁ a₁ b₁ d₁ f₁.
+              sets G area _ _ (s₂, e) ρ m₁ last.id x₁ (ap (λ (y : ℕ). some (set last.id y)) v₁)
+                (sets G area _ _ (s₃, e) ρ₁ m₁ over.id x₂ refl
+                  (sets G area _ _ ([], e) ρ₂ m₁ done.id x₃
+                    (ap (λ (y : ℕ). some (set done.id y)) v₃)
+                    (rounds G v p last done k o.nregs top.id after.id next c₆ c' area ρ m n b omega
+                      few (at₅ ∙ ap some e₆) at₆ ends at room least (n₁, p₁, p₂, omega, omega) low
+                      high n x₃ hi₁ ρ₃ m₁ kept at_last (update_same ρ₂ done.id x₃) omega omega d₁
+                      f₁)))))
+      whole
+
+-- the word goes to both registers
+pub held : (o o₁ o₂ o₃ : Func) (h : ℕ) (v : Fill) (p : Both) (least most next : ℕ)
+    → Into o o₁ (Inst.Move p.low v.word) p.low
+    → Into o₁ o₂ (Inst.Move p.high v.word) p.high
+    → Closing o₂ o₃ h (Fills v (some p) o₂.nregs least most next)
+    → Closing o o₃ h (Fills v none o.nregs least most next)
+unfolding effect
+held o o₁ o₂ o₃ h v p least most next i₁ i₂ rest =
+    Closing-so o o₃ h _ _
+      (Closing-Into o o₁ o₃ h _ p.low _ i₁ (Closing-Into o₁ o₂ o₃ h _ p.high _ i₂ rest))
+      λ u G c (l₁, h₁, (c₁, e₁, (l₂, h₂, (c₂, e₂, fills)))) (n₁, n₂, n₃) c' at area ρ m b enough few
+          room spread none_yet.
+        let x = operand ρ v.word in
+        let ρ₁ = update ρ p.low.id x in
+        let kept₁ : Under o.nregs ρ ρ₁ = λ r l. update_other ρ p.low.id x r λ q. omega in
+        let ρ₂ = update ρ₁ p.high.id x in
+        let kept : Under o.nregs ρ ρ₂ =
+          λ r l. update_other ρ₁ p.high.id x r (λ q. omega) ∙ kept₁ r l in
+        let to = kept _ n₁ in
+        let len = kept _ n₃ in
+        let low : ρ₂ p.low.id ≡ x =
+          update_other ρ₁ p.high.id x _ (λ q. omega) ∙ update_same ρ p.low.id x in
+        rw (e₁, e₂)
+          (sets G area _ _ (plain (Inst.Move p.high v.word) ∷ c₂.0, c₂.1) ρ m p.low.id x refl
+            (sets G area _ _ c₂ ρ₁ m p.high.id x
+              (ap (λ (y : ℕ). some (set p.high.id y)) (Early-kept v.word o.nregs ρ ρ₁ n₂ kept₁))
+              (onward G _ c' o₂.nregs ρ₂ area _ _ m
+                (fills (omega, Early-more v.word o.nregs o₂.nregs omega n₂, omega) c' at area ρ₂ m b
+                  (rw len enough) (rw len few) (rw (to, len) room)
+                  (rw (Early-kept v.word o.nregs ρ ρ₂ n₂ kept) spread)
+                  (omega, h₂, rw low spread, rw (update_same ρ₁ p.high.id x) spread))
+                λ ρ₃ m₃ kept₃ done.
+                  there (refl, refl, refl, λ r l. kept₃ r omega ∙ kept r l, rw (to, len) at done))))

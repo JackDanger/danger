@@ -1,0 +1,562 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An atomic write adds a message where its store will land among the others.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleMachine.History use History, Location, Message, View, collide, conflict, same_location
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Patch, after_action, assigned, patched, stores
+from RattleThreads.Proofs.Foresight use MayAppend, Tags
+from RattleThreads.Proofs.Landing.Facts use
+    IsAmong, IsSorted, among_back, among_front, among_parts, collide_commutes, either_true,
+    found_after, joined_twice, map_joined, never_both, none_or_some, not_both, one_true, patched_at,
+    patched_off, same_location_commutes, same_location_or_not, same_location_path,
+    same_location_self, sorted_joined, sorted_parts, true_or_false
+from RattleThreads.Proofs.Landing.Ghost use
+    IsMail, Lands, LandsAfter, Mail, MailListed, MailSettled, mail_spared, message_of, scene_of,
+    spared_by
+from RattleThreads.Proofs.Landing.Invariant use
+    AnyPuts, Final, IsCoherent, IsSettled, Release, Scene, Unseen, final_of_equal
+from RattleThreads.Proofs.Landing.Ledger use HoldsNothing, Ledger, atomic_at
+from RattleThreads.Proofs.Landing.Performing use Accessed
+from RattleThreads.Proofs.Landing.Plain use appended_puts, puts_appended
+from RattleThreads.Proofs.Landing.Queue use
+    Entry, QueueFirm, QueuePuts, drained_puts_nothing, new_is_due_last, queue_appended, to_appended
+from RattleThreads.Proofs.Landing.Reading use accessed_views, no_held_conflict
+from RattleThreads.Proofs.Landing.Releases use
+    Carries, MayPublish, coherent_released, coherent_updated, final_hidden
+from RattleThreads.Proofs.Landing.Stores use
+    AlsoPuts, coherent_restated, flat_is_patched, flat_off_patch
+from RattleThreads.Proofs.Landing.Views use
+    Spares, coherent_learned, coherent_recorded, coherent_reshaped, listed_puts, new_is_unseen,
+    only_own_bars, with_access
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev rewritten : {A : Type 0} (location other : Location) (new old : List A) → List A
+rewritten location other new old =
+    cond (same_location other location) new
+      (cond (conflict (atomic_at location true) (atomic_at other false)) [] old)
+
+mod _ {A : Type 0} (Fact : List A → Type 0) (location other : Location) (new old : List A) where
+  at_location : other ≡ location → Fact new → Fact (rewritten location other new old)
+  at_location same =
+      subst⁻¹
+        (λ b.
+          Fact
+            (cond b new (cond (conflict (atomic_at location true) (atomic_at other false)) [] old)))
+        (ap (λ it. same_location it location) same ∙ same_location_self location)
+
+  to_rewritten :
+      Fact old × Spares (atomic_at location true) other
+      → (other ≡ location → Fact new)
+      → Fact (rewritten location other new old)
+  to_rewritten it here = elim (true_or_false (same_location other location)) [
+    | inl same ↦ at_location (same_location_path _ _ same) (here (same_location_path _ _ same))
+    | inr differs ↦ subst⁻¹ Fact (ap₂ (λ a b. cond a new (cond b [] old)) differs it.1) it.0
+  ]
+
+  from_rewritten :
+      ¬ (Fact [])
+      → Fact (rewritten location other new old)
+      → ((other ≡ location) × Fact new)
+        ⊎ (¬ (other ≡ location) × Fact old × Spares (atomic_at location true) other)
+  from_rewritten never it = elim (true_or_false (same_location other location)) [
+    | inl same ↦ inl (same_location_path _ _ same,
+        subst
+          (λ b.
+            Fact (
+              cond b new
+                (cond (conflict (atomic_at location true) (atomic_at other false)) [] old)))
+          same it)
+    | inr differs ↦
+        elim (true_or_false (conflict (atomic_at location true) (atomic_at other false))) [
+          | inl clears ↦ absurd (never
+                (subst Fact (ap₂ (λ a b. cond a new (cond b [] old)) differs clears) it))
+          | inr spares ↦
+              inr
+                (λ same.
+                    never_both
+                      (ap (λ place. same_location place location) same
+                        ∙ same_location_self location)
+                      differs,
+                  subst Fact (ap₂ (λ a b. cond a new (cond b [] old)) differs spares) it, spares)
+        ]
+  ]
+
+spares_itself :
+    (location other : Location) → other ≡ location → Spares (atomic_at location true) other
+spares_itself location other same =
+    unless_same (collide location other) _
+      (ap (same_location location) same ∙ same_location_self location)
+  where
+    unless_same : (a b : Bool) → b ≡ true → a && true && not b ≡ false
+    unless_same a b it = grind_qf only it
+
+abbrev with_messages : Mail → Location → List Release → List Message → Mail
+with_messages mail location pending tail = record {
+  pending = λ other.
+      cond (same_location other location) pending
+        ((spared_by (atomic_at location true) mail).pending other);
+  tail = λ other.
+      cond (same_location other location) tail
+        ((spared_by (atomic_at location true) mail).tail other);
+}
+
+-- What MIR does to the lists of messages.
+abbrev pub Rewrites : (before after : History) → Location → List Message → Type 0
+Rewrites before after location list =
+    (other : Location)
+    → after.messages other
+      ≡ cond (same_location other location) list
+          (cond (collide other location) [] (before.messages other))
+
+mail_rewritten : (before after : History) {mail : Mail}
+    → IsMail before.messages mail
+    → (location : Location) (pending : List Release) (tail : List Message)
+    → Rewrites before after location (map message_of pending ++ tail)
+    → IsSorted LandsAfter pending
+    → IsMail after.messages (with_messages mail location pending tail)
+mail_rewritten before after {mail} holds location pending tail rewrites sorted =
+    let new = atomic_at location true in
+    let rest = spared_by new mail in
+    let spared =
+      mail_spared holds new
+        (λ other. cond (conflict new (atomic_at other false)) [] (before.messages other))
+        λ _. refl in
+    record {
+      splits = λ other.
+          rewrites other
+          ∙ (elim (same_location other location)
+                as (λ b.
+                  same_location other location ≡ b
+                  → cond b (map message_of pending ++ tail)
+                      (cond (collide other location) [] (before.messages other))
+                    ≡ map message_of (cond b pending (rest.pending other))
+                      ++ cond b tail (rest.tail other)) [
+                        | true ↦ λ _. refl
+                        | false ↦ λ differs.
+                            ap (λ b. cond b [] (before.messages other))
+                              (collide_commutes other location
+                                ∙ if_different (collide location other)
+                                    (same_location location other)
+                                    (same_location_commutes location other ∙ differs))
+                            ∙ spared.splits other
+                      ])
+              refl;
+      sorted = λ other.
+          elim (same_location other location)
+            as (λ b. IsSorted LandsAfter (cond b pending (rest.pending other))) [
+              | true ↦ sorted
+              | false ↦ spared.sorted other
+            ];
+    }
+  where
+    if_different : (a b : Bool) → b ≡ false → a ≡ a && true && not b
+    if_different a b it = grind_qf only it
+
+mod _ {real : Buffered} {tags : Tags} {ledger : Ledger} (holds : Lands real tags ledger)
+    (id : ThreadId) (let_go : HoldsNothing ledger id) (location : Location)
+    (has_bytes : 0 < location.addresses.size) (first : Message) (older : List Message)
+    (settled : IsSettled (scene_of real.ram holds.ghost ledger) location first) (after : History)
+    (accessed : Accessed holds.ghost.landed id ledger.history
+      (atomic_at location true)
+      after.accesses after.views after.woken) where
+  abbrev scene : Scene
+  scene = scene_of real.ram holds.ghost ledger
+
+  abbrev with_base : Scene
+  with_base = record scene {
+    Settled = λ other it. scene.Settled other it ⊎ ((other ≡ location) × (it ≡ first));
+  }
+
+  abbrev recorded_with : (landed : View) → Scene
+  recorded_with landed = record (with_access with_base id (atomic_at location true) after.views) {
+    known.accesses = after.accesses;
+    known.landed = landed;
+    Held = ledger.Held;
+  }
+
+  is_recorded : IsCoherent (recorded_with holds.ghost.landed)
+  is_recorded =
+      let based : IsCoherent with_base =
+        coherent_restated scene holds.coherent scene.Puts scene.Firm scene.Listed with_base.Settled
+          (λ _ _ _ _ it. it) (λ _ _ _ _ it. it) (λ _ _ _ it. it) (λ _ _ it. it) (λ _ _ it. it)
+          (λ _ message it. (message, inl it))
+          λ other message. elim [
+            | inl old ↦ holds.coherent.settled other message old
+            | inr same ↦
+                subst⁻¹ (λ it. IsSettled scene it message) same.0
+                  (subst⁻¹ (IsSettled scene location) same.1 settled)
+          ] in
+      let raw =
+        coherent_recorded with_base based id (atomic_at location true) after.views
+          (accessed_views accessed) accessed.keeps accessed.sees in
+      subst⁻¹
+        (λ accesses.
+          IsCoherent (record (recorded_with holds.ghost.landed) { known.accesses = accesses }))
+        accessed.appends
+        (coherent_reshaped _ raw ledger.flat ledger.Place ledger.Held ledger.Means (λ _. refl)
+          (λ _ _ it. inl it) (λ _ _ it. it) raw.one_place (λ _ _ it. inl it) λ _ _ it. inl it)
+
+  may_publish : (landed : View)
+      → IsCoherent (recorded_with landed)
+      → MayPublish (recorded_with landed) id location
+  may_publish _ coherent = record {
+    holds = coherent;
+    has_bytes = has_bytes;
+    settled = (first, (inr (refl, refl), spares_itself location location refl));
+    alone = λ other _ it collides.
+        sym (
+          same_location_path location other
+            (must_be_same (collide location other) _ collides it.1));
+    own_or_listed = λ other due address n has puts.
+        elim (holds.coherent.guarded other due address n (atomic_at location true) puts
+          (settled.placed address has) has) [
+            | inl bars ↦
+                inl (sym (only_own_bars id other due (atomic_at location true) accessed.sees bars))
+            | inr (_, (it, listed, by, when)) ↦
+                inr (it, (listed, spares_itself location location refl), by, when)
+          ];
+    not_held = λ other it held collides.
+        must_conflict (collide it.location location) it.writes it.is_atomic
+          (same_location it.location location) collides (holds.coherent.held other it held).0
+          (no_held_conflict holds id (atomic_at location true) let_go accessed.sees other it held);
+    let_go = let_go;
+  }
+    where
+      must_be_same : (a b : Bool) → a ≡ true → a && true && not b ≡ false → b ≡ true
+      must_be_same a b one two = grind_qf only (one, two)
+
+      must_conflict : (a b c d : Bool)
+          → a ≡ true
+          → c ≡ false
+          → ¬ (a && (b || true) && not (c && true && d) ≡ false)
+      must_conflict a b c d one two three = grind_qf only (one, two, three)
+
+  still_woken : (address number : ℕ)
+      → address % 4 ≡ 0
+      → address + 4096 < 2 ^ 47
+      → after.woken address number ≡ true
+      → holds.ghost.landed number ≡ true
+  still_woken address number a b it =
+      holds.woken address number a b
+        (ap (λ (woken : ℕ → View). woken address number) (sym accessed.same_woken) ∙ it)
+
+  mod _ (message : Message) (patch : Patch) (carries : Carries ledger.Means location message patch)
+      (has_view : (number : ℕ) → message.view number ≡ true → after.views id number ≡ true) where
+    mod _ (due : ℕ) (front back : List Release)
+        (splits : holds.ghost.mail.pending location ≡ front ++ back)
+        (is_last : MayAppend tags id due)
+        (are_later : (it : Release) → IsAmong it front → due ≤ it.due)
+        (are_earlier : (it : Release) → IsAmong it back → it.due < due) where
+      abbrev entry : Entry
+      entry = record {
+        store = record { patch = patch; is_unordered = false };
+        tag = record { due = due; stamp = length ledger.history.accesses };
+      }
+
+      abbrev pub IsFlatAfterStore : (flat : ℕ → ℕ) → Type 0
+      IsFlatAfterStore flat =
+          (address : ℕ)
+          → Final (AnyPuts (AlsoPuts (scene_of real.ram holds.ghost ledger) id due patch) address)
+              (real.ram address) (flat address)
+
+      pub store_is_latest :
+          ((it : Release) → ¬ (IsAmong it front)) → IsFlatAfterStore (patched patch ledger.flat)
+      store_is_latest none_later address =
+          flat_is_patched scene holds.coherent id due patch address λ other theirs m n found puts.
+            elim ((may_publish _ is_recorded).own_or_listed other theirs address m
+              (carries.within address n found) puts) [
+                | inl own ↦ omega (
+                    (new_is_due_last holds.queue id entry is_last other theirs address m puts).1
+                      own)
+                | inr (it, listed, _, when) ↦
+                    elim (among_parts it front back (subst (IsAmong it) splits listed.0)) [
+                      | inl later ↦ absurd (none_later it later)
+                      | inr earlier ↦ omega (are_earlier it earlier)
+                    ]
+              ]
+
+      pub store_is_hidden : (it : Release) → IsAmong it front → IsFlatAfterStore ledger.flat
+      store_is_hidden it later address = elim (none_or_some (patch address)) [
+        | inl empty ↦ flat_off_patch scene holds.coherent id due patch address empty
+        | inr (n, found) ↦
+            let value =
+              (holds.coherent.listed location it
+                  (subst⁻¹ (IsAmong it) splits (among_front it front back later))).value
+                address (carries.within address n found) in
+            final_hidden (AnyPuts (AlsoPuts scene id due patch) address) (real.ram address) it.due
+              value.0 (holds.coherent.flat address) (it.thread, value.1)
+              (λ _ _ puts. (puts.0, inl puts.1))
+              λ _ _ puts. elim puts.1 [
+                | inl old ↦ inl (puts.0, old)
+                | inr new ↦ inr (omega (new.1, are_later it later))
+              ]
+      ]
+
+      pub lands_released : (flat : ℕ → ℕ)
+          → IsFlatAfterStore flat
+          → message.access ≡ length ledger.history.accesses
+          → message.is_update ≡ false
+          → Rewrites ledger.history after location
+              (map message_of front ++ message ∷ (map message_of back ++ first ∷ older))
+          → ((number : ℕ) → after.fenced number ≡ true → holds.ghost.landed number ≡ true)
+          → Lands
+              (after_action real id (stores (record { patch = patch; is_unordered = false })))
+              (assigned tags id
+                (tags id ++ [ record { due = due; stamp = length ledger.history.accesses } ]))
+              (record ledger { history = after; flat = flat })
+      lands_released flat is_flat is_next is_store rewrites fenced =
+          let new : Release = record { due = due; thread = id; message = message } in
+          let pending = front ++ new ∷ back in
+          let mail = with_messages holds.ghost.mail location pending (first ∷ older) in
+          let queue = assigned holds.ghost.queue id (holds.ghost.queue id ++ [ entry ]) in
+          let is_fresh = new_is_due_last holds.queue id entry is_last in
+          let unseen =
+            new_is_unseen scene holds.coherent id (atomic_at location true) after.views
+              (accessed_views accessed) due in
+          let parts =
+            sorted_parts LandsAfter front back
+              (subst (IsSorted LandsAfter) splits (holds.mail.sorted location)) in
+          let released =
+            coherent_released (may_publish _ is_recorded) due entry.tag.stamp message patch flat
+              carries is_fresh
+              (ap₂ get_elem? accessed.appends is_next
+                ∙ found_after ledger.history.accesses (atomic_at location true) [])
+              (subst⁻¹ (λ number. Unseen (recorded_with holds.ghost.landed).known id number due)
+                is_next
+                (record {
+                  not_landed = unseen.not_landed;
+                  by_others = unseen.by_others;
+                  till_due = unseen.till_due;
+                }))
+              has_view (omega is_next) is_store is_flat in
+          let was_listed : (other : Location) (it : Release)
+              → other ≡ location
+              → IsAmong it (front ++ back)
+              → (recorded_with holds.ghost.landed).Listed other it =
+            λ other it same among.
+              (subst⁻¹ (IsAmong it) (ap holds.ghost.mail.pending same ∙ splits) among,
+                spares_itself location other same) in
+          record {
+            ghost = record holds.ghost {
+              queue = queue;
+              released = assigned holds.ghost.released due (after.views id);
+              mail = mail;
+            };
+            queue = queue_appended holds.queue id entry is_last;
+            mail =
+                mail_rewritten ledger.history after holds.mail location pending (first ∷ older)
+                  (subst⁻¹ (Rewrites ledger.history after location)
+                    (ap (λ list. list ++ first ∷ older) (map_joined message_of front (new ∷ back))
+                      ∙ joined_twice (map message_of front) (message ∷ map message_of back)
+                          (first ∷ older))
+                    rewrites)
+                  (sorted_joined LandsAfter front (new ∷ back) parts.0 (are_earlier, parts.1)
+                    λ a b later. elim [
+                      | inr earlier ↦ parts.2 a b later earlier
+                      | inl same ↦
+                          let listed =
+                            holds.coherent.listed location a
+                              (subst⁻¹ (IsAmong a) splits (among_front a front back later)) in
+                          let differs : ¬ (a.due ≡ due) =
+                            (is_fresh a.thread a.due _ _ (listed_puts listed).1).0 in
+                          omega (are_later a later, differs, ap (λ (r : Release). r.due) same)
+                    ]);
+            fenced = fenced;
+            woken = still_woken;
+            coherent =
+                coherent_restated _ released (QueuePuts queue) (QueueFirm queue) (MailListed mail)
+                  (MailSettled mail) (puts_appended scene holds.queue id entry)
+                  (appended_puts scene holds.queue id entry)
+                  (λ other _ _. elim [
+                    | inl firm ↦ (firm.0,
+                        to_appended holds.queue id entry other firm.0 (inl firm.1), firm.2, firm.3,
+                        firm.4)
+                    | inr (own, when, stamp) ↦ (entry,
+                        to_appended holds.queue id entry other entry (inr (own, refl)), sym when,
+                        sym stamp, refl)
+                  ])
+                  (λ other it. elim [
+                    | inl old ↦
+                        to_rewritten (IsAmong it) location other pending
+                          (holds.ghost.mail.pending other) old
+                          λ same.
+                            elim (among_parts it front back (
+                              subst (IsAmong it) (ap holds.ghost.mail.pending same ∙ splits)
+                                old.0)) [
+                                  | inl later ↦ among_front it front (new ∷ back) later
+                                  | inr earlier ↦ among_back it front (new ∷ back) (inr earlier)
+                                ]
+                    | inr same ↦
+                        at_location (IsAmong it) location other pending
+                          (holds.ghost.mail.pending other) same.0
+                          (among_back it front (new ∷ back) (inl same.1))
+                  ])
+                  (λ other it listed.
+                    elim (from_rewritten (IsAmong it) location other pending
+                      (holds.ghost.mail.pending other) (λ never. never) listed) [
+                        | inr old ↦ inl (old.1, old.2)
+                        | inl (same, among) ↦ elim (among_parts it front (new ∷ back) among) [
+                          | inl later ↦
+                              inl (was_listed other it same (among_front it front back later))
+                          | inr (inl equal) ↦ inr (same, equal)
+                          | inr (inr earlier) ↦
+                              inl (was_listed other it same (among_back it front back earlier))
+                        ]
+                      ])
+                  (λ other it old. elim (same_location_or_not other location) [
+                    | inl same ↦ (first,
+                        at_location (λ list. get_elem? list 0 ≡ some first) location other
+                          (first ∷ older) (holds.ghost.mail.tail other) same refl)
+                    | inr differs ↦ (it,
+                        to_rewritten (λ list. get_elem? list 0 ≡ some it) location other
+                          (first ∷ older) (holds.ghost.mail.tail other)
+                          (elim old.0 [
+                            | inl real_one ↦ real_one
+                            | inr made_up ↦ absurd (differs made_up.0)
+                          ],
+                            old.1)
+                          λ same. absurd (differs same))
+                  ])
+                  λ other it found.
+                    released.settled other it
+                      (elim (from_rewritten (λ list. get_elem? list 0 ≡ some it) location other
+                        (first ∷ older) (holds.ghost.mail.tail other) (not_both refl) found) [
+                          | inl (same, equal) ↦ (inr (same, sym (some-injective first it equal)),
+                              spares_itself location other same)
+                          | inr old ↦ (inl old.1, old.2)
+                        ]);
+          }
+
+    mod _ (is_drained : real.buffers id ≡ []) where
+      abbrev pub IsFlatAfterLock : (flat : ℕ → ℕ) → Type 0
+      IsFlatAfterLock flat =
+          (address : ℕ)
+          → Final (AnyPuts (QueuePuts holds.ghost.queue) address) (patched patch real.ram address)
+              (flat address)
+
+      pub lock_is_latest :
+          ((it : Release) → ¬ (MailListed holds.ghost.mail location it))
+          → IsFlatAfterLock (patched patch ledger.flat)
+      lock_is_latest none_later address = elim (none_or_some (patch address)) [
+        | inl empty ↦
+            final_of_equal (patched_off patch real.ram address empty)
+              (patched_off patch ledger.flat address empty) (holds.coherent.flat address)
+        | inr (n, found) ↦
+            inr
+              (λ due m puts.
+                  elim ((may_publish _ is_recorded).own_or_listed puts.0 due address m
+                    (carries.within address n found) puts.1) [
+                      | inl own ↦
+                          drained_puts_nothing holds.queue puts.0 (ap real.buffers own ∙ is_drained)
+                            due address m puts.1
+                      | inr listed ↦ none_later listed.0 listed.1.0
+                    ],
+                patched_at patch real.ram address found
+                  ∙ sym (patched_at patch ledger.flat address found))
+      ]
+
+      pub lock_is_hidden :
+          (it : Release) → MailListed holds.ghost.mail location it → IsFlatAfterLock ledger.flat
+      lock_is_hidden it listed address = elim (none_or_some (patch address)) [
+        | inl empty ↦
+            final_of_equal (patched_off patch real.ram address empty) refl
+              (holds.coherent.flat address)
+        | inr (n, found) ↦
+            let value =
+              (holds.coherent.listed location it listed).value address
+                (carries.within address n found) in
+            final_hidden (AnyPuts scene.Puts address) (patched patch real.ram address) it.due
+              value.0 (holds.coherent.flat address) (it.thread, value.1) (λ _ _ puts. puts)
+              λ _ _ puts. inl puts
+      ]
+
+      pub lands_updated : (flat : ℕ → ℕ)
+          → IsFlatAfterLock flat
+          → Rewrites ledger.history after location
+              (map message_of (holds.ghost.mail.pending location) ++ message ∷ first ∷ older)
+          → ((number : ℕ)
+              → after.fenced number ≡ true
+              → (holds.ghost.landed number ≡ true) ⊎ (after.views id number ≡ true))
+          → Lands
+              (record real { ram = patched patch real.ram })
+              tags
+              (record ledger { history = after; flat = flat })
+      lands_updated flat is_flat rewrites fenced =
+          let pending = holds.ghost.mail.pending location in
+          let tail = message ∷ first ∷ older in
+          let mail = with_messages holds.ghost.mail location pending tail in
+          let landed : View = λ number. holds.ghost.landed number || after.views id number in
+          let has_landed : (number : ℕ)
+              → (holds.ghost.landed number ≡ true) ⊎ (after.views id number ≡ true)
+              → landed number ≡ true =
+            λ number. one_true (holds.ghost.landed number) (after.views id number) in
+          let is_idle = drained_puts_nothing holds.queue id is_drained in
+          let published =
+            coherent_learned (recorded_with holds.ghost.landed) is_recorded after.views landed
+              (λ _ _ it. inl it) (λ _ _ it. it)
+              (λ _ it. elim (either_true _ _ it) [
+                | inl old ↦ inl old
+                | inr own ↦ inr (id, own,
+                    elim [
+                      | inl puts ↦ is_idle puts.0 puts.1 puts.2 puts.3
+                      | inr held ↦ let_go held.0 held.1
+                    ])
+              ])
+              λ number it. has_landed number (inl it) in
+          let updated =
+            coherent_updated (may_publish landed published) message patch flat carries is_idle
+              (λ number seen. has_landed number (inr (has_view number seen))) is_flat in
+          record {
+            ghost = record holds.ghost { landed = landed; mail = mail };
+            queue = holds.queue;
+            mail =
+                mail_rewritten ledger.history after holds.mail location pending tail rewrites
+                  (holds.mail.sorted location);
+            fenced = λ number it. has_landed number (fenced number it);
+            woken = λ address number a b it.
+                has_landed number (inl (still_woken address number a b it));
+            coherent =
+                coherent_restated _ updated scene.Puts scene.Firm (MailListed mail)
+                  (MailSettled mail) (λ _ _ _ _ it. it) (λ _ _ _ _ it. it) (λ _ _ _ it. it)
+                  (λ other it old.
+                    to_rewritten (IsAmong it) location other pending
+                      (holds.ghost.mail.pending other) old
+                      λ same. subst (IsAmong it) (ap holds.ghost.mail.pending same) old.0)
+                  (λ other it listed.
+                    elim (from_rewritten (IsAmong it) location other pending
+                      (holds.ghost.mail.pending other) (λ never. never) listed) [
+                        | inr old ↦ (old.1, old.2)
+                        | inl (same, among) ↦
+                            (subst⁻¹ (IsAmong it) (ap holds.ghost.mail.pending same) among,
+                              spares_itself location other same)
+                      ])
+                  (λ other it. elim [
+                    | inr same ↦ (message,
+                        at_location (λ list. get_elem? list 0 ≡ some message) location other tail
+                          (holds.ghost.mail.tail other) same.0 refl)
+                    | inl (old, differs) ↦ (it,
+                        to_rewritten (λ list. get_elem? list 0 ≡ some it) location other tail
+                          (holds.ghost.mail.tail other)
+                          (elim old.0 [
+                            | inl real_one ↦ real_one
+                            | inr made_up ↦ absurd (differs made_up.0)
+                          ],
+                            old.1)
+                          λ same. absurd (differs same))
+                  ])
+                  λ other it found.
+                    updated.settled other it
+                      (elim (from_rewritten (λ list. get_elem? list 0 ≡ some it) location other tail
+                        (holds.ghost.mail.tail other) (not_both refl) found) [
+                          | inl (same, equal) ↦ inr (same, sym (some-injective message it equal))
+                          | inr old ↦ inl ((inl old.1, old.2), old.0)
+                        ]);
+          }

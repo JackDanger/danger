@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ghost state of the queue lock.
+--
+-- Each node has two signals. Its owner releases the lock with the first, and the next thread answers
+-- with the second. Their places rise along the queue, so each thread waits only for what precedes its
+-- own promises. The next thread promises its answer when it swaps the tail, and leaves that promise
+-- in the node's mailbox.
+--
+-- A node has three places: its release, the answer, and one for its owner's own use. What the lock guards
+-- depends on the first place of the node that holds it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.os.specs.Lock.Signal use
+    Signal, SignalNames, all_of, faddresses, fowner, fpromise, fright, fsetter, fwaiter
+from Rattle.os.specs.Lock.Tail use ftail_word
+from RattleAssertions.Shares use Share, half, whole
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.History use View
+from RattleOwnership.Formula use Formula, falive, fat, feither, finvariant, fvariable, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Meaning use place
+from RattleOwnership.Model use Model, nil, number, number_of, pair, right_of
+from RattleOwnership.Values use pointer_of
+from RattleOwnership.Word use fseen
+from RattleTriples.Locations use offset_by
+from native.Bool use eqb
+from std.Bool use false
+from std.Option use Option
+from std.Path use ◌≡◌
+
+pub record Node : Type 0 where
+  pub place : ℕ
+  pub promised : ℕ
+  pub names : SignalNames
+  -- The ghost name of the right to empty the mailbox.
+  pub owner : ℕ
+  -- The swap that queued it, and its owner's view then.
+  pub access : ℕ
+  pub view : View
+  pub stake : ℕ
+
+pub record QueueLock : Type 0 where
+  pub tail : Pointer
+  pub level : Option ℕ
+  pub lifetime : Lifetime
+  -- The ghost name that says which node is last.
+  pub last : ℕ
+  -- The ghost name of which each queued thread leaves a share, its stake. All of it is back when the
+  -- lifetime ends, so the queue is empty then.
+  pub stakes : ℕ
+
+abbrev pub released : QueueLock → Pointer → Node → Signal
+released l p n = record { flag = p; level = l.level; place = n.place; promised = n.promised }
+
+abbrev pub answer_to : Signal → (promised : ℕ) → Signal
+answer_to s name = record {
+  flag = offset_by s.flag 4;
+  level = s.level;
+  place = suc s.place;
+  promised = name;
+}
+
+abbrev pub share_of : (halvings : ℕ) → Share
+share_of zero = whole
+share_of (suc n) = half (share_of n)
+
+abbrev pub fstake {𝓁} : QueueLock → (halvings : ℕ) → Formula {𝓁}
+fstake l k = fvariable l.stakes (share_of k) nil
+
+abbrev pub last_is : (access address link stake : ℕ) → Model
+last_is access address link stake =
+    pair (number access) (pair (number address) (pair (number link) (number stake)))
+
+abbrev pub stake_in : Model → ℕ
+stake_in m = number_of (right_of (right_of (right_of m)))
+
+abbrev pub quarter : Share
+quarter = half (half whole)
+
+-- A node's link is whole until someone queues behind it, and then names their promise.
+abbrev pub flink {𝓁} : (link : ℕ) → Share → (promised : ℕ) → Formula {𝓁}
+flink link q name = fvariable link q (number name)
+
+abbrev pub IsNode : ⦃D : Declarations⦄ → Pointer → Type 0
+IsNode ⦃D⦄ p = 0 < p.address × p.address + 8 < address_space D.target
+
+mod _ {𝓁} ⦃D : Declarations⦄ (l : QueueLock) (guarded : (place : ℕ) → Formula {𝓁}) where
+  abbrev pub flast : (access address link stake : ℕ) → Formula {𝓁}
+  flast access address link stake =
+      fvariable l.last (half whole) (last_is access address link stake)
+
+  -- What each signal hands over.
+  abbrev pub fanswer : (atom : ℕ) → Formula {𝓁}
+  fanswer a = falive (all_of a)
+
+  abbrev pub fgrant : Signal → (link atom : ℕ) → Formula {𝓁}
+  fgrant s link a =
+      guarded (s.place + 3)
+      ⋆ fsome (ℕ × SignalNames)
+          λ z. flink link quarter z.0 ⋆ fsetter (answer_to s z.0) z.1 (fanswer a)
+
+  mod _ (p : Pointer) (link : ℕ) (n : Node) where
+    abbrev pub fnode_grant : Formula {𝓁}
+    fnode_grant = fgrant (released l p n) link n.names.atom
+
+    abbrev pub fnode_addresses : Formula {𝓁}
+    fnode_addresses = faddresses (released l p n)
+
+    abbrev pub fnode_waiter : Formula {𝓁}
+    fnode_waiter = fwaiter (released l p n) n.names fnode_grant
+
+    abbrev pub fstill_last : Formula {𝓁}
+    fstill_last = flast n.access p.address link n.stake ⋆ fnode_addresses ⋆ fat n.view fnode_waiter
+
+    abbrev pub ffollowed : Formula {𝓁}
+    ffollowed = fsome ℕ λ name.
+        flink link quarter name
+        ⋆ fpromise (answer_to (released l p n) name) false
+        ⋆ fnode_addresses
+        ⋆ fstake l n.stake
+
+    abbrev pub fmailbox : Formula {𝓁}
+    fmailbox =
+        feither fstill_last (fsome ℕ (flink link (half whole)) ⋆ feither ffollowed (fright n.owner))
+
+    abbrev pub fnode : Formula {𝓁}
+    fnode = fseen n.view ⋆ finvariant fmailbox
+
+    -- What the node's owner needs to look at the tail, and then to finish.
+    abbrev pub fqueued : Formula {𝓁}
+    fqueued = fnode ⋆ fseen (eqb n.access) ⋆ fright n.owner
+
+    abbrev pub fheld : Formula {𝓁}
+    fheld =
+        fqueued
+        ⋆ fsetter (released l p n) n.names fnode_grant
+        ⋆ fowner (released l p n) n.names fnode_grant
+
+  abbrev pub fline : (access link stake : ℕ) → Pointer → Formula {𝓁}
+  fline access link stake p =
+      feither (fgiven (p.address ≡ 0) (flast access p.address link stake ⋆ fsome ℕ guarded))
+        (fsome (Node × IsNode p) λ z. fstake l stake ⋆ flink link whole 0 ⋆ fnode p link z.0)
+
+  abbrev pub ftail : (access : ℕ) → Value → Formula {𝓁}
+  ftail access v =
+      fsome (ℕ × ℕ)
+        λ z. flast access (pointer_of v).address z.0 z.1 ⋆ fline access z.0 z.1 (pointer_of v)
+
+  abbrev pub fqueue_lock : Formula {𝓁}
+  fqueue_lock = ftail_word l.tail l.lifetime ftail

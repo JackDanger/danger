@@ -1,0 +1,591 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Script steps for pointer arithmetic, for `[x; N]`, and for copying, filling and comparing bytes.
+-- The place `further` needs no step of its own. `Offsets.antt` has the equations that these ask for.
+mod Pointers {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use exists, truth
+from RattleAssertions.Shares use Share, whole
+from RattleDenotation.Bulk use Transfer, bulk_transfer, comparing, storing, transfer_of
+from RattleDenotation.Context use Action, gives
+from RattleDenotation.Denotation use finish_with, run_transfer
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleIntegers.Integer use difference, ltb_ℤ, negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, overlap, range, read_number
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Operators use ordering
+from RattleLanguage.Options use bind, only_if, repeat, traverse
+from RattleLanguage.Proofs.Bytes use same_number
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl
+from RattleLanguage.Syntax use
+    BulkOp, Intrinsic, Operand, Place, Ty, address_of, assign, bulk, i8, intrinsic, u8
+from RattleLanguage.Target use big_endian, signed_word, unsigned_word
+from RattleLanguage.Types use Concrete, Declarations, array_of
+from RattleLanguage.Value use
+    Pointer, Value, aggregate, byte, fits, next_value, no_provenance, ptr, to_values
+from RattleOwnership.Place {𝓁} use points, raw_bytes, room
+from RattleOwnership.Values use
+    FieldValues, HasType, IsPlace, Represents, a_usize, int_type, layout_for, raw_pointer_type,
+    type_size, unit_type
+from RattleSep.Operations.Plain {𝓁} use load_rule, store_rule
+from RattleSep.Operations.Provenance {𝓁} use addresses_differ
+from RattleSep.Places.Runs {𝓁} use one_below, same_bytes
+from RattleSep.Places.Typing use
+    aggregate_typed, array_variants, int_typed, layout_found, the_variant, unit_typed
+from RattleSep.Proofs.OneStep use IsOneStep
+from RattleSep.Proofs.Operators use fits-wrap
+from RattleSep.Quantifiers use learned
+from RattleSep.State.Accessing {𝓁} use trimmed, trimmed_at
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Executes, Knows, Result, Stack, Started, about, context_for, executing, post_of,
+    resume, same_code, settled, to_go_on, to_run
+from RattleSep.Statements.Features use FeatureFor, with_feature
+from RattleSep.Statements.Offsets use AreComparable, distance_between, moved
+from RattleSep.Statements.Operands {𝓁} use
+    AllRead, Reaches, all_values, bind_as, operand_reads, operands_read, own_number, place_reached,
+    when_some
+from RattleSep.Statements.Rules {𝓁} use after_operation, known_first, receive_rule, value_rule
+from RattleSep.Statements.Scalars use isize_type
+from RattleSep.Statements.Steps {𝓁} use After, At
+from RattleSep.Statements.Symbolic use
+    Assigned, Frame, Typed, local_type, operand_in, place_in, shown_values, type_in
+from RattleSep.Triple {𝓁} use bind_rule, frame
+from RattleSep.Typing use HaveTypes, field_values
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    assoc, assoc', comm, first, forget, itself, mono, rotate, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    Hypotheses, Plain, held, hypothesis, others, remove, taken, taking
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen
+from RattleSpecs.Proofs.SepTripleStarting use from_each
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, trigger-bind
+from RattleTrees.Tree use op, ◌>>=◌, ◌⊕◌
+from RattleTriples.Locations use offset_by
+from RattleTriples.Memory {𝓁} use Machine, bytes_at
+from RattleTriples.Rule {𝓁} use Code, Logic
+from RattleTriples.Triple {𝓁} use Triple
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `copy_nonoverlapping` is undefined if the two runs of addresses meet.
+abbrev pub MayCopy : BulkOp → (to from : Pointer) (size : ℕ) → Type 0
+MayCopy BulkOp.copy_bytes _ _ _ = Unit {0}
+MayCopy BulkOp.copy_nonoverlapping to from size =
+    overlap (range to.address size) (range from.address size) ≡ false
+MayCopy _ _ _ _ = ⊥
+
+abbrev pub Copies : BulkOp → Type 0
+Copies BulkOp.copy_bytes = Unit {0}
+Copies BulkOp.copy_nonoverlapping = Unit {0}
+Copies _ = ⊥
+
+copy_is : (kind : BulkOp) (to from : Pointer) (size : ℕ)
+    → MayCopy kind to from size
+    → transfer_of kind to (ptr from) size ≡ some (Transfer.loading from size (storing to size))
+copy_is BulkOp.copy_bytes _ _ _ _ = refl
+copy_is BulkOp.copy_nonoverlapping to from size apart =
+    λ i. only_if (not (apart i)) (Transfer.loading from size (storing to size))
+copy_is _ _ _ _ bad = absurd bad
+
+abbrev pub copies : (c : Concrete) (count : ℕ) → Value → FieldValues (repeat count c)
+copies c zero v = tt
+copies c (suc count) v = (v, copies c count v)
+
+pub copies_are : (c : Concrete) (count : ℕ) (v : Value)
+    → to_values (repeat count v) ≡ field_values (repeat count c) (copies c count v)
+copies_are c zero v = refl
+copies_are c (suc count) v = ap (next_value v) (copies_are c count v)
+
+abbrev pub repeated : Concrete → (count : ℕ) → Value → Value
+repeated c count v =
+    aggregate (array_of c count) 0 (field_values (repeat count c) (copies c count v))
+
+abbrev pub order_of : (m n : ℕ) → Value
+order_of m n = Value.int i8 (ordering (pos m) (pos n))
+
+sign_fits : (below above : Bool) → fits i8 (cond below (negsuc 0) (pos (cond above 1 0))) ≡ true
+sign_fits true _ = refl
+sign_fits false true = refl
+sign_fits false false = refl
+
+mod _ ⦃D : Declarations⦄ where
+  pub copies_typed : (c : Concrete) (count : ℕ) (v : Value)
+      → HasType c v
+      → HaveTypes (repeat count c) (copies c count v)
+  copies_typed c zero v h = tt
+  copies_typed c (suc count) v h = (h, copies_typed c count v h)
+
+  -- The local x has the type c, and the operands have these values.
+  abbrev pub Takes : Frame → Assigned → (x : ℕ) → List Operand → Concrete → List Value → Type 0
+  Takes F A x sources c values =
+      ◌≡◌ {A = Option Concrete × Option (List Value)}
+        (local_type F x, bind (traverse (operand_in A) sources) λ found. some (shown_values found))
+        (some c, some values)
+
+  values_read :
+      (F : Frame) (A : Assigned) (x : ℕ) (c : Concrete) (sources : List Operand)
+      (values : List Value)
+      → Takes F A x sources c values
+      → (l : Locals) → Knows A l
+      → traverse (read (context_for F) l) sources ≡ some values
+  values_read F A x c sources values e l knows =
+      let (found, are, shown) =
+        bind_found (traverse (operand_in A) sources) (λ it. some (shown_values it)) λ i. (e i).1 in
+      let each =
+        all_values F l (when_some (AllRead F l sources) are (operands_read F l knows sources)) in
+      each.0 ∙ ap some each.2 ∙ shown
+
+pub bytes_are_apart :
+    ⦃R : Resources⦄ ⦃M : Machine⦄ (q : Share) (to from : Pointer) (size other : ℕ) (old new : Bytes)
+    → bytes_at whole to size old ∗ bytes_at q from other new
+      ⊢ truth (overlap (range to.address size) (range from.address other) ≡ false)
+unfolding bytes_at
+bytes_are_apart q to from size other old new =
+    let meets = overlap (range to.address size) (range from.address other) in
+    (elim meets
+        as (λ b.
+          meets ≡ b
+          → bytes_at whole to size old ∗ bytes_at q from other new ⊢ truth (meets ≡ false)) [
+            | false ↦ λ e. forget ⨾ give e
+            | true ↦ λ e.
+                let i = from.address - to.address in
+                let j = to.address - from.address in
+                let inside : i < size × j < other = grind only e in
+                mono (one_below size i _ inside.0) (one_below other j _ inside.1)
+                ⨾ addresses_differ q (offset_by to i) (offset_by from j) (old i) (new j)
+                ⨾ for_each λ differ. absurd (differ omega)
+          ])
+      refl
+
+-- Owning both runs is enough.
+pub runs_are_apart :
+    ⦃R : Resources⦄ ⦃M : Machine⦄ (kind : BulkOp) (q : Share) (to from : Pointer) (size : ℕ)
+    (old new : Bytes)
+    → Copies kind
+    → bytes_at whole to size old ∗ bytes_at q from size new ⊢ truth (MayCopy kind to from size)
+runs_are_apart BulkOp.copy_bytes _ _ _ _ _ _ _ = forget ⨾ give tt
+runs_are_apart BulkOp.copy_nonoverlapping q to from size old new _ =
+    bytes_are_apart q to from size size old new
+runs_are_apart _ _ _ _ _ _ _ bad = absurd bad
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ (X : Activation) (A : Assigned)
+    (s : Stack) where
+  abbrev going_on : ℕ → Locals → Value → Code (Result s)
+  going_on x l v = finish_with (context_for X.frame) X.frame.locals l x v >>= resume X.frame s
+
+  bulk_rule :
+      {P : Assertion} {x : ℕ} {sources : List Operand} {c : Concrete} (kind : BulkOp) (to : Pointer)
+      (other : Value) (size : ℕ) (transfer : Transfer)
+      → Takes X.frame A x sources c [ ptr to, other, a_usize size ]
+      → transfer_of kind to other size ≡ some transfer
+      → (Started X.frame
+          → (l : Locals) → Knows A l
+          → Triple X.claim P (run_transfer transfer >>= going_on x l) (post_of X s))
+      → Executes X P A (about (to_run (bulk x kind sources)) s)
+  bulk_rule {x} {sources} {c} kind to other size transfer e is rest = record {
+    it = λ begun l knows _.
+        let context = context_for X.frame in
+        let finishes = finish_with context X.frame.locals l x in
+        let found =
+          bind_as (bulk_transfer context kind)
+            (values_read X.frame A x c sources [ ptr to, other, a_usize size ] e l knows)
+          ∙ bind_as (transfer_of kind to other) (own_number (unsigned_word D.target) size)
+          ∙ is in
+        same_code
+          (ap (λ t. t >>= resume X.frame s) (known_first (λ it. run_transfer it >>= finishes) found)
+            ∙ bind_assoc (run_transfer transfer) finishes (resume X.frame s))
+          (rest begun l knows);
+  }
+
+  stored : {x : ℕ} (to : Pointer) (size : ℕ) (old new : Bytes) (F : Assertion)
+      → local_type X.frame x ≡ some unit_type
+      → Executes X
+          (bytes_at whole to size new ∗ F)
+          ((x, (unit_type, Value.unit)) ∷ A)
+          (settled to_go_on s)
+      → Started X.frame
+      → (l : Locals) → Knows A l
+      → Triple X.claim
+          (bytes_at whole to size old ∗ F)
+          (run_transfer (storing to size new) >>= going_on x l)
+          (post_of X s)
+  stored {x} to size old new F target rest begun l knows =
+      after_operation (going_on x l) (on_memory (MemoryOp.store to size 1 new))
+        (λ _. some Value.unit) (λ _. bytes_at whole to size new ∗ F)
+        (frame F (store_rule to size 1 old new omega))
+        λ _.
+          (receive_rule {X = X} {A = A} {s = s} {x = x} unit_type Value.unit target refl unit_typed
+              rest).it
+            begun l knows tt
+
+  copy_rule :
+      {P : Assertion} {x : ℕ} {sources : List Operand} (kind : BulkOp) (to from : Pointer)
+      (size : ℕ) (q : Share) (old new : Bytes) (F G H : Assertion)
+      → Takes X.frame A x sources unit_type [ ptr to, ptr from, a_usize size ]
+      → MayCopy kind to from size
+      → P ⊢ bytes_at q from size new ∗ F
+      → bytes_at q from size new ∗ F ⊢ bytes_at whole to size old ∗ G
+      → Executes X
+          ((bytes_at whole to size new ∗ G) ∗ H)
+          ((x, (unit_type, Value.unit)) ∷ A)
+          (settled to_go_on s)
+      → Executes X (P ∗ H) A (about (to_run (bulk x kind sources)) s)
+  unfolding bytes_at
+  copy_rule {x} kind to from size q old new F G H e may has_source has_target rest =
+      bulk_rule kind to (ptr from) size (Transfer.loading from size (storing to size)) e
+        (copy_is kind to from size may)
+        λ begun l knows.
+          let reading : (Op ⊕ Call).Operation = inl (on_memory (MemoryOp.load from size 1)) in
+          let writing = λ (b : Bytes). run_transfer (storing to size b) in
+          let alike : bytes_at whole to size (trimmed size new) ⊢ bytes_at whole to size new =
+            same_bytes (λ _. whole) (λ _. whole) to size (trimmed size new) new
+              λ i below. (refl, trimmed_at size new i below) in
+          let after : Executes X (bytes_at whole to size (trimmed size new) ∗ G ∗ H)
+              ((x, (unit_type, Value.unit)) ∷ A) (settled to_go_on s) =
+            (executing X).laws.weaken _ _ ((x, (unit_type, Value.unit)) ∷ A, settled to_go_on s)
+              (mono alike itself ⨾ assoc' _ _ _) rest in
+          same_code
+            (node-bind (op reading writing) (going_on x l)
+              ∙ sym (trigger-bind {E = Op ⊕ Call} reading λ b. writing b >>= going_on x l))
+            (bind_rule (λ b. writing b >>= going_on x l)
+              (strengthen (mono has_source itself ⨾ assoc _ _ _)
+                (frame (F ∗ H) (load_rule q from size 1 new omega)))
+              λ b.
+                strengthen
+                  (for_each_beside _ _
+                    λ is. assoc' _ _ _ ⨾ mono has_target itself ⨾ assoc _ _ _ ⨾ give is)
+                  (from_each λ (is : trimmed size new ≡ b).
+                    same_code (λ i. writing (sym is i) >>= going_on x l)
+                      (stored to size old (trimmed size new) (G ∗ H) (λ i. (e i).0) after begun l
+                        knows)))
+
+  after_loading :
+      (x : ℕ) (l : Locals) (q : Share) (p : Pointer) (size : ℕ) (found : Bytes) (F : Assertion)
+      (next : Bytes → Transfer)
+      → Triple X.claim
+          (bytes_at q p size found ∗ F)
+          (run_transfer (next (trimmed size found)) >>= going_on x l)
+          (post_of X s)
+      → Triple X.claim
+          (bytes_at q p size found ∗ F)
+          (run_transfer (Transfer.loading p size next) >>= going_on x l)
+          (post_of X s)
+  after_loading x l q p size found F next rest =
+      let reading : (Op ⊕ Call).Operation = inl (on_memory (MemoryOp.load p size 1)) in
+      let after = λ (b : Bytes). run_transfer (next b) >>= going_on x l in
+      same_code
+        (node-bind (op reading λ b. run_transfer (next b)) (going_on x l)
+          ∙ sym (trigger-bind {E = Op ⊕ Call} reading after))
+        (bind_rule after (frame F (load_rule q p size 1 found omega)) λ b.
+          strengthen (for_each_beside _ _ λ is. give is)
+            (from_each λ (is : trimmed size found ≡ b). same_code (ap after (sym is)) rest))
+
+  compare_rule :
+      {x : ℕ} {sources : List Operand} (left right : Pointer) (size m n : ℕ) (q r : Share)
+      (a b : Bytes) (F G : Assertion)
+      → Takes X.frame A x sources (int_type i8) [ ptr left, ptr right, a_usize size ]
+      → read_number big_endian size a ≡ some m
+      → read_number big_endian size b ≡ some n
+      → bytes_at q left size a ∗ F ⊢ bytes_at r right size b ∗ G
+      → Executes X
+          (bytes_at r right size b ∗ G)
+          ((x, (int_type i8, order_of m n)) ∷ A)
+          (settled to_go_on s)
+      → Executes X
+          (bytes_at q left size a ∗ F)
+          A
+          (about (to_run (bulk x BulkOp.compare_bytes sources)) s)
+  compare_rule {x} left right size m n q r a b F G e is_m is_n has_right rest =
+      let last = λ (u v : Bytes). Transfer.finally (comparing size u v) in
+      let next = λ (u : Bytes). Transfer.loading right size (last u) in
+      let alike =
+        λ (u : Bytes). same_number big_endian size (trimmed size u) u (trimmed_at size u) in
+      let compares : comparing size (trimmed size a) (trimmed size b) ≡ gives (order_of m n) =
+        λ i. bind ((alike a ∙ is_m) i) λ u. bind ((alike b ∙ is_n) i) λ v. gives (order_of u v) in
+      bulk_rule BulkOp.compare_bytes left (ptr right) size (Transfer.loading left size next) e refl
+        λ begun l knows. after_loading x l q left size a F next (
+          strengthen has_right (
+            after_loading x l r right size b G (last (trimmed size a)) (
+              same_code
+                (ap (λ action. run_transfer (Transfer.finally action) >>= going_on x l) compares)
+                ((receive_rule {X = X} {A = A} {s = s} {x = x} (int_type i8) (order_of m n)
+                    (λ i. (e i).0) refl
+                    (int_typed i8 _ (sign_fits (ltb_ℤ (pos m) (pos n)) (ltb_ℤ (pos n) (pos m))))
+                    rest).it
+                  begun l knows tt))))
+
+  place_rule :
+      {x : ℕ} {sources : List Operand} (kind : BulkOp) (c : Concrete) (to from : Pointer)
+      (q : Share) (v : Value) (H : Assertion)
+      → Takes X.frame A x sources unit_type [ ptr to, ptr from, a_usize (type_size c) ]
+      → Copies kind
+      → Executes X
+          (points c whole to v ∗ points c q from v ∗ H)
+          ((x, (unit_type, Value.unit)) ∷ A)
+          (settled to_go_on s)
+      → Executes X ((room c to ∗ points c q from v) ∗ H) A (about (to_run (bulk x kind sources)) s)
+  unfolding points room raw_bytes
+  place_rule {x} {sources} kind c to from q v H e copies_bytes rest =
+      let size = type_size c in
+      let weakened = (executing X).laws.weaken in
+      let Found = (old new : Bytes) × IsPlace c to × Represents c from v new in
+      weakened _ (exists λ (z : Found). (bytes_at whole to size z.0 ∗ bytes_at q from size z.1) ∗ H)
+        (A, about (to_run (bulk x kind sources)) s)
+        (assoc _ _ _
+          ⨾ for_each_beside _ _ λ place. for_each_beside _ _ λ old. for_each_beside _ _ λ _.
+            rotate _ _ _
+            ⨾ for_each_beside _ _ λ new.
+              for_each_beside _ _
+                λ h. choosing _ (old, new, place, h) (rotate _ _ _ ⨾ assoc' _ _ _))
+        (record {
+          it = λ begun l knows settles. from_each λ (z : Found).
+              strengthen
+                (learned (MayCopy kind to from size)
+                  (first _ ⨾ runs_are_apart kind q to from size z.0 z.1 copies_bytes))
+                (from_each λ may.
+                  (copy_rule {x = x} {sources = sources} kind to from size q z.0 z.1
+                      (bytes_at whole to size z.0) (bytes_at q from size z.1) H e may (comm _ _)
+                      (comm _ _)
+                      (weakened _ _ ((x, (unit_type, Value.unit)) ∷ A, settled to_go_on s)
+                        (assoc _ _ _
+                          ⨾ mono
+                              (choosing _ z.1 (
+                                give (record {
+                                  place = z.2;
+                                  typed = z.3.typed;
+                                  decodes = z.3.decodes;
+                                  are_bytes = z.3.are_bytes;
+                                })))
+                              (mono (choosing _ z.1 (give z.3)) itself))
+                        rest)).it
+                    begun l knows settles);
+        })
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ {X : Activation} {Γ : Hypotheses}
+    {A : Assigned} {s : Stack} where
+  -- ---- Values
+
+  -- Any intrinsic with no effect and one result, by its definition.
+  pub giving :
+      {x : ℕ} {sources : List Operand} (name : Intrinsic) ⦃one : IsOneStep (intrinsic name sources)⦄
+      ⦃has : FeatureFor name⦄ (values : List Value) (c : Concrete) (v : Value)
+      → Takes X.frame A x sources c values
+      → intrinsic_action (context_for X.frame) name values ≡ gives v
+      → HasType c v
+      → Plain (After X Γ ((x, (c, v)) ∷ A) s) (At X Γ A (assign x (intrinsic name sources)) s)
+  giving {x} {sources} name ⦃has = has⦄ values c v e does typed = record {
+    run = λ rest. record {
+      it =
+          value_rule {X = X} {A = A} {s = s} {x = x} {r = intrinsic name sources} v
+            (λ _ l knows. inl (
+              with_feature name has
+              ∙ bind_as (intrinsic_action (context_for X.frame) name)
+                  (values_read X.frame A x c sources values e l knows)
+              ∙ does))
+            (receive_rule c v (λ i. (e i).0) refl typed rest.it);
+    };
+  }
+
+  pub offsetting : {x : ℕ} {sources : List Operand} {c : Concrete} {p q : Pointer} {n : ℤ}
+      → Takes X.frame A x sources c [ ptr p, Value.int (signed_word D.target) n ]
+      → moved p n ≡ q
+      → HasType c (ptr q)
+      → Plain
+          (After X Γ ((x, (c, ptr q)) ∷ A) s)
+          (At X Γ A (assign x (intrinsic Intrinsic.offset sources)) s)
+  offsetting {c} {p} {q} {n} e is =
+      giving Intrinsic.offset [ ptr p, Value.int (signed_word D.target) n ] c (ptr q) e
+        λ i. cond (eqb_IntTy_refl (signed_word D.target) i) (gives (ptr (is i))) none
+
+  pub measuring : {x : ℕ} {sources : List Operand} {to from : Pointer} {n : ℤ}
+      → Takes X.frame A x sources isize_type [ ptr to, ptr from ]
+      → AreComparable to from
+      → distance_between to from ≡ n
+      → Plain
+          (After X Γ ((x, (isize_type, Value.int (signed_word D.target) n)) ∷ A) s)
+          (At X Γ A (assign x (intrinsic Intrinsic.distance sources)) s)
+  measuring {to} {from} {n} e comparable is =
+      let word = signed_word D.target in
+      giving Intrinsic.distance [ ptr to, ptr from ] isize_type (Value.int word n) e
+        (λ i. cond (comparable i) (gives (Value.int word (is i))) none)
+        (int_typed word n (
+          subst (λ m. fits word m ≡ true) is (fits-wrap word (difference to.address from.address))))
+
+  -- A raw pointer to a place that need not exist, such as the end of a slice.
+  pub addressing_raw : {x : ℕ} {place : Place} {c : Concrete} {p : Pointer}
+      → local_type X.frame x ≡ some raw_pointer_type
+      → place_in X.frame A place ≡ some ((c, p), true)
+      → HasType raw_pointer_type (ptr p)
+      → Plain
+          (After X Γ ((x, (raw_pointer_type, ptr p)) ∷ A) s)
+          (At X Γ A (assign x (address_of place)) s)
+  addressing_raw {place} {p} target e typed = record {
+    run = λ rest. record {
+      it =
+          value_rule (ptr p)
+            (λ _ l knows.
+              when_some (Reaches X.frame l place) e (place_reached X.frame l knows place) refl
+                λ q _. gives (ptr q))
+            (receive_rule raw_pointer_type (ptr p) target refl typed rest.it);
+    };
+  }
+
+  pub making_copies : {x : ℕ} {ty : Ty} {source : Operand} {c : Concrete} {count : ℕ} {v : Value}
+      → ◌≡◌ {A = Option Concrete × Option Concrete × Option Typed}
+          (local_type X.frame x, type_in X.frame ty, operand_in A source)
+          (some (array_of c count), some (array_of c count), some (c, v))
+      → Plain
+          (After X Γ ((x, (array_of c count, repeated c count v)) ∷ A) s)
+          (At X Γ A (assign x (intrinsic (Intrinsic.repeat ty) [ source ])) s)
+  making_copies {x} {ty} {source} {c} {count} {v} e = record {
+    run = λ rest. record {
+      it = record {
+        it = λ begun l knows.
+            let typed = (operand_reads X.frame l knows source (c, v) λ i. (e i).2).1 in
+            let array =
+              aggregate_typed (begun.each x (array_of c count) λ i. (e i).0)
+                (the_variant (array_variants c count) 0 refl) refl (copies c count v)
+                (copies_typed c count v typed) in
+            (value_rule {X = X} {A = A} {s = s} {x = x}
+                {r = intrinsic (Intrinsic.repeat ty) [ source ]} (repeated c count v)
+                (λ _ now known. inl (
+                  evaluates now (operand_reads X.frame now known source (c, v) λ i. (e i).2).0
+                    typed))
+                (receive_rule (array_of c count) (repeated c count v) (λ i. (e i).0) refl array
+                  rest.it)).it
+              begun l knows;
+      };
+    };
+  }
+    where
+      evaluates : (l : Locals)
+          → read (context_for X.frame) l source ≡ some v
+          → HasType c v
+          → evaluate (context_for X.frame) l (intrinsic (Intrinsic.repeat ty) [ source ])
+            ≡ gives (repeated c count v)
+      evaluates l reads typed =
+          let made = λ (element : Concrete) (n : ℕ) (_ : Bytes).
+            gives (aggregate (array_of element n) 0 (to_values (repeat n v))) in
+          let laid = λ (element : Concrete) (n : ℕ) (layout : Layout).
+            bind (layout.encode 0 v) (made element n) in
+          let of_type = λ (d : Concrete). elim d as (λ _. Option Action) [
+            | array_of element n ↦ bind (layout_of D element) (laid element n)
+            | _ ↦ none
+          ] in
+          (λ i.
+            bind (bind (reads i) λ w. some [ w ])
+              (intrinsic_action (context_for X.frame) (Intrinsic.repeat ty)))
+          ∙ bind_as of_type (λ i. (e i).1)
+          ∙ bind_as {A = Layout} {o = layout_of D c} {a = layout_for c} (laid c count)
+              (layout_found {c = c} typed.has_layout)
+          ∙ bind_as (made c count) typed.encodes
+          ∙ λ i. gives (aggregate (array_of c count) 0 (copies_are c count v i))
+
+  -- ---- Runs of bytes
+
+  -- The source is read before the target is needed, so the two may overlap. F and G are the rest.
+  pub copying_bytes :
+      {x : ℕ} {kind : BulkOp} {sources : List Operand} {to from : Pointer} {size : ℕ} (q : Share)
+      (old new : Bytes) (F G : Assertion) (ins : List String) (out : String)
+      → Takes X.frame A x sources unit_type [ ptr to, ptr from, a_usize size ]
+      → MayCopy kind to from size
+      → taken ins Γ ⊢ bytes_at q from size new ∗ F
+      → bytes_at q from size new ∗ F ⊢ bytes_at whole to size old ∗ G
+      → Plain
+          (After X
+            ((out, bytes_at whole to size new ∗ G) ∷ others ins Γ)
+            ((x, (unit_type, Value.unit)) ∷ A)
+            s)
+          (At X Γ A (bulk x kind sources) s)
+  copying_bytes {kind} {to} {from} {size} q old new F G ins out e may has_source has_target =
+      record {
+        run = λ rest. taking ins (
+            copy_rule X A s kind to from size q old new F G (held (others ins Γ)) e may has_source
+              has_target rest.it);
+      }
+
+  -- All of one place, padding included.
+  pub copying_place :
+      {x : ℕ} {kind : BulkOp} {sources : List Operand} {to from : Pointer} {size : ℕ} (c : Concrete)
+      (q : Share) (v : Value) (target source : String)
+      → Takes X.frame A x sources unit_type [ ptr to, ptr from, a_usize size ]
+      → type_size c ≡ size
+      → Copies kind
+      → taken [ target, source ] Γ ⊢ room c to ∗ points c q from v
+      → Plain
+          (After X
+            ((target, points c whole to v)
+              ∷ (source, points c q from v)
+              ∷ others [ target, source ] Γ)
+            ((x, (unit_type, Value.unit)) ∷ A)
+            s)
+          (At X Γ A (bulk x kind sources) s)
+  copying_place {x} {kind} {sources} {to} {from} c q v target source e sized may has = record {
+    run = λ rest. taking [ target, source ] (
+        (executing X).laws.weaken _ _ (A, about (to_run (bulk x kind sources)) s) (mono has itself)
+          (place_rule X A s kind c to from q v (held (others [ target, source ] Γ))
+            (e ∙ λ i. (some unit_type, some [ ptr to, ptr from, a_usize (sym sized i) ])) may
+            rest.it));
+  }
+
+  pub filling_bytes :
+      {x : ℕ} {sources : List Operand} {to : Pointer} {n size : ℕ} (old : Bytes) (name : String)
+      → Takes X.frame A x sources unit_type [ ptr to, Value.int u8 (pos n), a_usize size ]
+      → hypothesis name Γ ⊢ bytes_at whole to size old
+      → Plain
+          (After X
+            ((name, bytes_at whole to size λ _. byte n no_provenance) ∷ remove name Γ)
+            ((x, (unit_type, Value.unit)) ∷ A)
+            s)
+          (At X Γ A (bulk x BulkOp.fill_bytes sources) s)
+  filling_bytes {to} {n} {size} old name e has = record {
+    run = λ rest.
+        let new : Bytes = λ _. byte n no_provenance in
+        taking [ name ] (
+          bulk_rule X A s BulkOp.fill_bytes to (Value.int u8 (pos n)) size (storing to size new) e
+            refl
+            λ begun l knows. strengthen (mono has itself) (
+              stored X A s to size old new (held (remove name Γ)) (λ i. (e i).0) rest.it begun l
+                knows));
+  }
+
+  -- The runs may overlap. Reading each as a big-endian number orders them by their first difference.
+  pub comparing_bytes :
+      {x : ℕ} {sources : List Operand} {left right : Pointer} {size m n : ℕ} (q r : Share)
+      (a b : Bytes) (F G : Assertion) (ins : List String) (out : String)
+      → Takes X.frame A x sources (int_type i8) [ ptr left, ptr right, a_usize size ]
+      → taken ins Γ ⊢ bytes_at q left size a ∗ F
+      → bytes_at q left size a ∗ F ⊢ bytes_at r right size b ∗ G
+      → read_number big_endian size a ≡ some m
+      → read_number big_endian size b ≡ some n
+      → Plain
+          (After X
+            ((out, bytes_at r right size b ∗ G) ∷ others ins Γ)
+            ((x, (int_type i8, order_of m n)) ∷ A)
+            s)
+          (At X Γ A (bulk x BulkOp.compare_bytes sources) s)
+  comparing_bytes {x} {sources} {left} {right} {size} {m} {n} q r a b F G ins out e has_left
+        has_right is_m is_n =
+      record {
+        run = λ rest.
+            let H = held (others ins Γ) in
+            let weakened = (executing X).laws.weaken in
+            taking ins (
+              weakened _ _ (A, about (to_run (bulk x BulkOp.compare_bytes sources)) s)
+                (mono has_left itself ⨾ assoc _ _ _)
+                (compare_rule X A s left right size m n q r a b (F ∗ H) (G ∗ H) e is_m is_n
+                  (assoc' _ _ _ ⨾ mono has_right itself ⨾ assoc _ _ _)
+                  (weakened _ _ ((x, (int_type i8, order_of m n)) ∷ A, settled to_go_on s)
+                    (assoc' _ _ _) rest.it)));
+      }

@@ -1,0 +1,362 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a thread begins and finishes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment
+from Rattle.assembler.specs.Follows use AllPass, Chip, HasCode, Shows, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.assembler.types use R10, Rax, Rdi, Rsp
+from Rattle.object.types use symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Built use IsBuilt, locals_size
+from Rattle.runtime_theory.specs.Lemmas.Asking use
+    IsWaiting, asks, asks_reading, gets, gets_reading, leaves
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, shows_itself
+from Rattle.runtime_theory.specs.Lemmas.Locking use at_exchange, defaults, leaves_by_jump
+from Rattle.runtime_theory.specs.Lemmas.Regions use IsFirstCall, IsStack, Stack
+from Rattle.runtime_theory.specs.Lemmas.Requests use Goal
+from Rattle.runtime_theory.specs.Lemmas.Runs use Runs, Site, symbol_is_low
+from Rattle.runtime_theory.specs.Lemmas.Spawn use
+    ChildBegins, ChildEnds, Exits, IsChildsCall, IsOffer, has_default_size, unmap_words
+from Rattle.runtime_theory.specs.Lemmas.Start use MainEnds
+from Rattle.runtime_theory.specs.Lemmas.Words use read_u8, write_pointer
+from Rattle.runtime_theory.specs.Linux use Means, to_exit, to_unmap
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Convention use
+    HasArguments, HasDescriptor, Signature, arguments_end, none_taken, reserved_stack, result_place
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleBehavior.Behavior use exited
+from RattleDenotation.Operations use call
+from RattleFunction.Processor use Cpu, Encoding, Image, Routine, Setting, in_cache
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId, Ty, u8
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Callee, Pointer, Provenance, Value, ptr, to_function, unit
+from RattleTables.View use View
+from RattleThreads.Build use ArePages, Build, Region, pages_under, region_in, setting_of
+from RattleThreads.Kernel use ends_process, unmaps
+from RattleThreads.Stubs use
+    Begins, Condition, Finishes, HasImage, IsAtLock, IsPublicIn, Knowledge, Leaves, Offers,
+    UnmapsOwn, stack_below
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub site_of : {linked : Linked} {address : ℕ} {Code : Fragment} (image : Image)
+    → HasCode image linked
+    → HasFragment linked address Code
+    → Site
+site_of {linked} {address} image has_code has = record {
+  image = image;
+  at = record { image = linked; base = address; offset = has.offset; has_label = has.has_label };
+  has_code = has_code;
+}
+
+mod _ {chip : Chip} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of chip (abi_for chip interface))}
+    (built : IsBuilt chip interface linked build) where
+  abbrev Described : Knowledge build → Provenance → Type 0
+  Described it =
+      ((abi_for chip interface).cache build.source.program build.host.image).Describes it.tables
+
+  abbrev pub stack_of : Region → Stack
+  stack_of region = record {
+    base = region.stack.start;
+    reserve = reserved_stack build.source.program;
+    top = end_of region.stack;
+    locals = region.first_local;
+  }
+
+  abbrev pub IsUsable : Region → Type 0
+  IsUsable region = IsStack (stack_of region) × (end_of region.stack % 16 ≡ 0)
+
+  mod _ (pages : Range) (are_pages : ArePages build pages) where
+    pub stack_fits :
+        IsUsable (region_in build pages)
+        × (end_of (region_in build pages).stack + locals_size linked ≡ pages.size + pages.start)
+    stack_fits = omega only (are_pages, built.has_locals, built.least_region_size)
+
+    pub unmaps_region : (size : ℕ)
+        → size ≡ pages.size
+        → Means
+            (unmap_words build.host.image linked
+              (defaults built)
+              (stack_of (region_in build pages)))
+            (unmaps (range pages.start size))
+    unmaps_region size is_size =
+        let same : end_of (region_in build pages).stack + locals_size linked - pages.start ≡ size =
+          omega only (stack_fits, is_size) in
+        rw same (to_unmap are_pages.0 (omega only (stack_fits, is_size)))
+
+  mod _ (region : Region) (usable : IsUsable region) where
+    abbrev setting : Setting
+    setting = setting_of build region
+
+    may_push :
+        AllPass
+          (stack_below build region (stack_of region).top)
+          (range ((stack_of region).top - 8) 8)
+    may_push = record {
+      each = λ _ above below. grind_qf only (above, below, usable.0);
+      is_low = omega only usable;
+    }
+
+    -- The registers are as the convention wants them, for a function that takes and gives at most a word.
+    is_start :
+        {entry pc : ℕ} {Afterwards : Goal} {s : Core} (signature : Signature) (Stands : Encoding)
+        (is_own : ℕ → Bool) (view : View) (callee : Callee) (arguments : List Value)
+        (result : Concrete)
+        → IsFirstCall linked (stack_of region) entry Afterwards pc s
+        → let top = s.register Rsp + 8 + 8 * 0 in
+          arguments_end setting signature s ≡ top
+          → result_place setting signature s result ≡ range top 0
+          → HasArguments setting signature s Stands is_own signature.parameters arguments none_taken
+          → (Convention.CountsAgree setting.program callee
+              → HasDescriptor view callee (s.register R10))
+          → Convention.IsStart setting signature s Stands is_own view callee arguments result
+    is_start _ _ _ _ _ _ _ first is_top no_place has_arguments has_descriptor = record {
+      has_arguments = has_arguments;
+      has_descriptor = has_descriptor;
+      has_result_place = rw no_place (record {
+        is_above = omega only (is_top, first.has_stack, usable);
+        each = λ _ inside. grind_qf only inside;
+      });
+      can_return = first.can_return;
+      is_aligned = omega only (first.has_stack, usable);
+      has_thread_pointer = rw built.thread_pointer_offset first.has_thread_pointer;
+      has_limit = first.has_stack.1;
+      is_above_limit = omega only (first.has_stack, usable);
+    }
+
+  same_call :
+      {stack : Stack} {entry pc : ℕ} {Afterwards : Goal} {s : Core} {registers : chip.Registers}
+      → Shows chip registers pc s
+      → IsFirstCall linked stack entry Afterwards pc s
+      → IsFirstCall linked stack entry Afterwards
+          (chip.program_counter registers)
+          (core_of chip (record { registers = registers; bytes = s.bytes }))
+  same_call shows first =
+      rw (shows.is_at, shows.register)
+        (record {
+          is_at = first.is_at;
+          has_stack = first.has_stack;
+          has_thread_pointer = first.has_thread_pointer;
+          can_return = first.can_return;
+          afterwards = first.afterwards;
+        })
+
+  mod _ (pages : Range) (are_pages : ArePages build pages) where
+    abbrev region : Region
+    region = region_in build pages
+
+    abbrev scratch : ℕ → Bool
+    scratch = stack_below build region (end_of region.stack)
+
+    then_leaves : (cpu : Cpu chip.Registers)
+        → IsWaiting chip build.host.image scratch (λ _ next _. Exits build.host.image next) cpu
+        → (result : ℤ) (after : chip.Registers)
+        → build.host.kernel.Resumes cpu.registers result after
+        → Leaves build after
+    then_leaves cpu waiting result after resumes =
+        leaves built (waiting.request.after 0 waiting.s omega λ _ _. refl) after
+          (built.is_linux.resumes cpu.registers after waiting.pc result waiting.request.call
+            waiting.shows.is_at resumes).0
+
+    means_unmap :
+        Means
+          (unmap_words build.host.image linked (defaults built) (stack_of region))
+          (unmaps (pages_under build region))
+    means_unmap =
+        unmaps_region pages are_pages _
+          (omega only ((stack_fits pages are_pages).1, built.has_locals.0))
+
+    offers : {IfFull : Goal} (index : ℕ) (Else : Condition build)
+        → index < 2
+        → ((pc : ℕ) (s : Core) → IfFull pc s → At chip Else pc s)
+        → (pc : ℕ) (s : Core)
+        → IsOffer build.host.image linked
+            (defaults built)
+            (112 + 8 * index)
+            (stack_of region)
+            IfFull pc s
+        → At chip
+            (IsAtLock build index λ found left cpu.
+              (found ≡ 0 → (left ≡ region.stack.start) × Leaves build cpu.registers)
+              × (¬ (found ≡ 0) → (left ≡ found) × Else cpu))
+            pc s
+    offers index Else below if_full _ _ it registers shows has_image found small fits =
+        let runs =
+          at_exchange built index
+            (λ old cpu. (old ≡ 0 → Leaves build cpu.registers) × (¬ (old ≡ 0) → Else cpu)) below it
+            (λ _ next last after later shown.
+              (λ is_empty. leaves_by_jump built (after.0 is_empty) later shown,
+                λ is_full. if_full next last (after.1 is_full) later shown))
+            registers shows has_image found small fits in
+        (runs.0,
+          λ after step.
+            let (is_left, done) = runs.1 after step in
+            (λ is_empty. (grind_qf only (is_left, is_empty), done.0 is_empty),
+              λ is_full. (grind_qf only (is_left, is_full), done.1 is_full)))
+
+    child_ends : (pc : ℕ) (s : Core) (may_offer : Bool)
+        → has_default_size build.host.image linked (defaults built) (stack_of region) ≡ may_offer
+        → ChildEnds build.host.image linked (defaults built) (stack_of region) pc s
+        → At chip (Finishes build 1 region unit) pc s
+    child_ends _ s false differs ends registers shows = inl (
+        asks_reading built (λ address. scratch address || (defaults built).constant address) _
+          (λ _ wanted. grind_qf only wanted)
+          (λ has_image. ends scratch false differs (built.has_default_size.1 s.bytes has_image))
+          means_unmap then_leaves registers shows)
+    child_ends pc s true same ends registers shows =
+        let size : region.stack.size + build.locals_size ≡ build.region_size 0 =
+          grind_qf only (same, built.has_locals.0) in
+        inr (ap (range pages.start) size,
+          gets_reading built (λ address. scratch address || (defaults built).constant address)
+            scratch (λ _. false) _ _ pc s (λ _ wanted. grind_qf only wanted)
+            (λ has_image. ends scratch true same (built.has_default_size.1 s.bytes has_image))
+            (λ next last _.
+              offers 0 (Offers build region 1 (UnmapsOwn build region)) omega
+                (λ _ _ runs. gets built _ runs (
+                  offers 1 (UnmapsOwn build region) omega
+                    λ _ _ unmapping. asks built _ unmapping means_unmap then_leaves))
+                next last)
+            registers shows)
+
+  pub child_begins : (n : ℕ) (pages : Range)
+      → ArePages build pages
+      → (known : Knowledge build) (callee : Callee) (origin : ℕ) (argument : Pointer)
+        (first : Cpu chip.Registers)
+      → IsPublicIn build known (to_function origin callee)
+      → IsPublicIn build known argument.provenance
+      → ChildBegins build.host.image linked
+          (defaults built)
+          (stack_of (region_in build pages))
+          origin argument.address
+          (chip.program_counter first.registers)
+          (core_of chip first)
+      → Begins build
+          (suc n)
+          (region_in build pages)
+          known
+          (call callee [ ptr argument ] (scalar Ty.unit))
+          first
+  child_begins n pages are_pages known callee origin argument first is_function is_public begins
+        is_reachable holds_tables =
+      let region = region_in build pages in
+      let (usable, is_whole) = stack_fits pages are_pages in
+      let scratch = stack_below build region (stack_of region).top in
+      let in_tables = λ (address : ℕ).
+        in_cache build.host.image address
+        && ((abi_for chip interface).cache build.source.program build.host.image).is_fixed
+            known.tables address in
+      let readable =
+        λ (address : ℕ). is_some (build.host.image.bytes address) || in_tables address in
+      let thunk = load 8 (origin - 8) first.bytes in
+      let descriptor = λ (has_image : HasImage build first.bytes).
+        built.has_descriptors region known first.bytes origin callee is_reachable holds_tables
+          has_image is_function in
+      gets_reading built readable scratch in_tables _
+        (IsChildsCall build.host.image linked (defaults built) (stack_of region) origin
+          argument.address thunk)
+        _ (core_of chip first) (λ _ wanted. grind_qf only wanted)
+        (λ has_image.
+          let it = descriptor has_image in
+          begins readable scratch (it.has_room, it.is_readable) (may_push region usable)
+            (rw it.has_code (symbol_is_low linked it.symbol)))
+        (λ _ last has_image (is_call, has_argument, has_descriptor) registers shows.
+          let now = same_call shows is_call in
+          let in_rdi : chip.register registers Rdi ≡ argument.address =
+            rw shows.register has_argument in
+          let in_r10 : chip.register registers R10 ≡ origin = rw shows.register has_descriptor in
+          let it = descriptor has_image in
+          (suc it.way,
+            ((built.entry (Routine.function callee (scalar Ty.unit) (suc it.way)) it.has_symbol
+                ∙ ap some (sym (now.is_at ∙ it.has_code)),
+              is_start region usable _ _ _ _ callee [ ptr argument ] (scalar Ty.unit) now refl
+                (by_test interface.returns_by_size (λ is. rw is) λ is. rw is)
+                (write_pointer (Described known) known.memory _ built.is_for_x86 argument _
+                    (built.follows.are_words registers Rdi) is_public in_rdi,
+                  tt)
+                (rw in_r10 it.is_in_cache)),
+            λ _ _ final returned.
+              child_ends pages are_pages _ (core_of chip final) _ refl
+                (rw (← returned.is_back.0) at (
+                  now.afterwards (core_of chip final)
+                    (ap (λ saved. get_or saved 0 0) returned.keeps_registers, returned.is_back.1)))
+                final.registers (shows_itself built.follows final))))
+        first.registers (shows_itself built.follows first)
+
+  same_both : (test : Bool) (passing : Convention.Passing) → cond test passing passing ≡ passing
+  same_both true _ = refl
+  same_both false _ = refl
+
+  abbrev main_routine : (way : ℕ) → FunctionId → Routine
+  main_routine way id =
+      Routine.function (record { id = id; generic_args = [] }) (scalar (Ty.int u8)) way
+
+  main_signature : (way : ℕ) (id : FunctionId)
+      → Convention.signature_of build.source.program.declarations interface.returns_by_size
+          interface.declared
+          (main_routine way id)
+          []
+        ≡ record { parameters = []; result = Convention.in_word }
+  main_signature zero _ = refl
+  main_signature (suc _) _ =
+      ap (λ it. record { parameters = []; result = it }) (same_both interface.returns_by_size _)
+
+  pub main_begins :
+      (way : ℕ) (id : FunctionId) (entry : Symbols) (known : Knowledge build)
+      (first : Cpu chip.Registers) (region : Region)
+      → interface.way_in (record { id = id; generic_args = [] }) way ≡ some entry
+      → IsUsable region
+      → ((readable writable : ℕ → Bool)
+          → AllPass writable (range ((stack_of region).top - 8) 8)
+          → Runs build.host.image readable writable
+              (IsFirstCall linked
+                (stack_of region)
+                (linked.address entry)
+                (MainEnds build.host.image))
+              (chip.program_counter first.registers)
+              (core_of chip first))
+      → Begins build 0 region known
+          (call (record { id = id; generic_args = [] }) [] (scalar (Ty.int u8)))
+          first
+  main_begins way id entry known first region has_entry usable begins _ _ =
+      let scratch = stack_below build region (stack_of region).top in
+      gets_reading built scratch scratch _ _
+        (IsFirstCall linked (stack_of region) (linked.address entry) (MainEnds build.host.image)) _
+        (core_of chip first) (λ _ wanted. rw wanted)
+        (λ _. begins scratch scratch (may_push region usable))
+        (λ _ last _ is_call registers shows.
+          let now = same_call shows is_call in
+          let same = main_signature way id in
+          let entered = core_of chip (record { registers = registers; bytes = last.bytes }) in
+          (way,
+            ((built.entry (main_routine way id) has_entry ∙ ap some (sym now.is_at),
+              is_start region usable _ _ _ _ (record { id = id; generic_args = [] }) []
+                (scalar (Ty.int u8)) now
+                (ap (λ it. arguments_end (setting_of build region) it entered) same)
+                (ap (λ it. result_place (setting_of build region) it entered (scalar (Ty.int u8)))
+                  same)
+                (rw same tt) λ _ is_generic. absurd (omega only is_generic)),
+            λ after result final returned code is_code.
+              let ends =
+                now.afterwards (core_of chip final)
+                  (ap (λ saved. get_or saved 0 0) returned.keeps_registers, returned.is_back.1)
+                  scratch in
+              let has_code =
+                read_u8 (Described after) after.memory _ built.is_for_x86 code
+                  (chip.register final.registers Rax) (rw (is_code, same) at returned.has_result) in
+              asks built (λ _. Unit) (rw (← returned.is_back.0) at ends)
+                (subst (λ it. Means _ (ends_process (exited it))) has_code to_exit) (λ _ _. tt)
+                final.registers (shows_itself built.follows final))))
+        first.registers (shows_itself built.follows first)

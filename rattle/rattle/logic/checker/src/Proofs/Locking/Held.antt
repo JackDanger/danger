@@ -1,0 +1,291 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function knows of its thread's account, from the locks that it has taken.
+mod Held {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from RattleChecker.Goals {𝓁} use has_no_debts
+from RattleChecker.Goals.Accounts {𝓁} use
+    IsOnTop, IsOwing, IsUnowed, account_in, any_owed, debts_in, limit_under
+from RattleChecker.Proofs.Locking.Accounts {𝓁} use none_listed, owes_only_base
+from RattleChecker.Proofs.Tests {𝓁} use is_itself as equals_itself, same_number
+from RattleDescriptions.Locking use
+    Acquires, Debt, all_but, is_same_promise, obligation_for, owed_with, owing, owing_only, paying,
+    sole_number
+from RattleOwnership.Model use Model
+from RattleSep.Proofs.Waking use true_or_false
+from RattleSpecs.Accounts use Account
+from RattleSpecs.Forms.Needs use AllFrom
+from RattleTriples.Obligations use IsBelow, Obligation
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift, inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub owing_all : List Debt → List Obligation → List Obligation
+owing_all [] others = others
+owing_all (debt ∷ older) others = owed_with debt (owing_all older others)
+
+-- Each debt that is owed is below all that was owed before it.
+abbrev pub Falling : List Debt → List Obligation → Type 0
+Falling [] _ = Unit {0}
+Falling (debt ∷ older) others =
+    cond debt.is_owed (IsBelow (suc debt.level) (owing_all older others) × Falling older others)
+      (Falling older others)
+
+-- The thread has taken these locks since it had the base. This computes away a debt that isn't owed.
+abbrev pub HasTaken : (base : Account) → List Debt → Account → Type 0
+HasTaken base held now = Falling held base.owes × (owing_only (owing_all held base.owes) base ≡ now)
+
+abbrev pub AllUnowed : List Debt → Type 0
+AllUnowed [] = Unit {0}
+AllUnowed (debt ∷ older) = IsUnowed debt × AllUnowed older
+
+abbrev pub owed_if : Bool → Debt → Debt
+owed_if b debt = record debt { is_owed = b }
+
+pub by_owed :
+    (P : Debt → Type 0) (debt : Debt) → P (owed_if true debt) → P (owed_if false debt) → P debt
+by_owed P debt owed unowed = elim debt.is_owed as (λ b. P (owed_if b debt)) [
+  | true ↦ owed
+  | false ↦ unowed
+]
+
+-- ---- Taking one
+
+pub also_taken : (base : Account) (held : List Debt) (before : Account)
+    → HasTaken base held before
+    → (debt : Debt) (after : Account) → Acquires debt before after
+    → HasTaken base (debt ∷ held) after
+also_taken base held _ (falling, is_before) debt _ it =
+    let lowest =
+      subst (λ (now : Account). IsBelow (suc debt.level) now.owes) (sym is_before) it.is_lowest in
+    (by_owed (λ this. Falling (this ∷ held) base.owes) debt (lowest, falling) falling,
+      ap (owing debt) is_before ∙ it.owes_it)
+
+pub still_taken : {before after : Account} (base : Account) (held : List Debt)
+    → before ≡ after
+    → HasTaken base held before
+    → HasTaken base held after
+still_taken base held = subst (HasTaken base held)
+
+all_on_top :
+    (base : Account) (held : List Debt) → IsOnTop base (owing_only (owing_all held base.owes) base)
+all_on_top _ [] = ([], tt, refl)
+all_on_top base (debt ∷ older) =
+    let below = all_on_top base older in
+    let o = obligation_for debt in
+    by_owed (λ this. IsOnTop base (owing_only (owing_all (this ∷ older) base.owes) base)) debt
+      (o ∷ below.0, (omega, below.1), ap (λ all. o ∷ all) below.2) below
+
+pub taken_on_top :
+    (base : Account) (held : List Debt) (now : Account) → HasTaken base held now → IsOnTop base now
+taken_on_top base held _ taken = subst (IsOnTop base) taken.1 (all_on_top base held)
+
+all_above : (level : ℕ) (all : List Obligation) → IsBelow level all → AllFrom level all
+all_above _ [] _ = tt
+all_above level (_ ∷ rest) (this, others) = (omega only this, all_above level rest others)
+
+pub within_limit : (held : List Debt) (others : List Obligation) (limit : ℕ)
+    → AllFrom limit others
+    → Falling held others
+    → AllFrom (limit_under held limit) (owing_all held others)
+within_limit [] _ _ above = λ _. above
+within_limit (debt ∷ older) others limit above =
+    by_owed
+      (λ this.
+        Falling (this ∷ older) others
+        → AllFrom (limit_under (this ∷ older) limit) (owing_all (this ∷ older) others))
+      debt (λ (lowest, _). (omega, all_above (suc debt.level) (owing_all older others) lowest))
+      (within_limit older others limit above)
+
+-- ---- Owing none
+
+owing_none :
+    (held : List Debt) (others : List Obligation) → AllUnowed held → owing_all held others ≡ others
+owing_none [] _ _ = refl
+owing_none (debt ∷ older) others (this, rest) =
+    λ i. owed_with (owed_if (this i) debt) (owing_none older others rest i)
+
+pub back_at_base : (base : Account) (held : List Debt) (now : Account)
+    → HasTaken base held now
+    → AllUnowed held
+    → base ≡ now
+back_at_base base held _ taken unowed =
+    ap (λ all. owing_only all base) (sym (owing_none held base.owes unowed)) ∙ taken.1
+
+pub none_is_owed : (base : Account) (held : List Debt) (m : Model)
+    → HasTaken base held (account_in base m)
+    → AllUnowed held
+    → has_no_debts m ≡ true
+none_is_owed base held m taken unowed =
+    owes_only_base base m (
+      ap (λ (it : Account). it.owes)
+        (sym (back_at_base base held (account_in base m) taken unowed)))
+
+pub unowed_or_owing : (held : List Debt) → AllUnowed held ⊎ IsOwing held
+unowed_or_owing [] = inl tt
+unowed_or_owing (debt ∷ older) = elim (unowed_or_owing older) [
+  | inr owes ↦ inr (ap (λ b. b || debt.is_owed) owes)
+  | inl rest ↦ elim (true_or_false debt.is_owed) [
+    | inr this ↦ inl (this, rest)
+    | inl owes ↦
+        inr (elim (any_owed older) as (λ b. (b || debt.is_owed) ≡ true) [
+          | true ↦ refl
+          | false ↦ owes
+        ])
+  ]
+]
+
+-- Why a call has to end, from the checker's reason.
+pub why_it_ends {κ} : {Own : Type κ} (base : Account) (held : List Debt) (m : Model)
+    → HasTaken base held (account_in base m)
+    → (debts_in m ≡ [] → Own)
+    → Own ⊎ IsOwing held
+why_it_ends base held m taken relies = elim (unowed_or_owing held) [
+  | inl unowed ↦ inl (relies (none_listed m (none_is_owed base held m taken unowed)))
+  | inr owes ↦ inr owes
+]
+
+pub own_or_owing {κ μ} : {A : Type κ} {B : Type μ} {Owes : Type 0} → A ⊎ Owes → (A → B) → B ⊎ Owes
+own_or_owing (inl own) f = inl (f own)
+own_or_owing (inr owes) _ = inr owes
+
+pub only_owing : {Owes : Type 0} → Lift {0, 𝓁} ⊥ ⊎ Owes → Owes
+only_owing (inl never) = absurd never.lower
+only_owing (inr owes) = owes
+
+-- ---- Giving one back
+
+and_itself : (n : ℕ) {rest : Bool} → rest ≡ true → (eqb n n && rest) ≡ true
+and_itself n {rest} others = ap (λ b. b && rest) (equals_itself n) ∙ others
+
+pub is_itself : (o : Obligation) → is_same_promise o o ≡ true
+is_itself o =
+    let sole = equals_itself (sole_number o.futex.sole) in
+    and_itself o.name (
+      and_itself o.futex.address
+        (and_itself o.futex.level (and_itself o.futex.credits (and_itself o.futex.place sole))))
+
+and_false : (b : Bool) {rest : Bool} → rest ≡ false → (b && rest) ≡ false
+and_false true later = later
+and_false false _ = refl
+
+is_another : (a b : Obligation) → b.futex.level < a.futex.level → is_same_promise a b ≡ false
+is_another a b less = and_false (eqb a.name b.name) (
+    and_false (eqb a.futex.address b.futex.address)
+      (elim (true_or_false (eqb a.futex.level b.futex.level)) [
+        | inl same ↦
+            let equal = same_number a.futex.level b.futex.level same in
+            absurd (omega only (equal, less))
+        | inr differs ↦
+            let rest =
+              eqb a.futex.credits b.futex.credits
+              && (eqb a.futex.place b.futex.place
+                  && eqb (sole_number a.futex.sole) (sole_number b.futex.sole)) in
+            ap (λ first. first && rest) differs
+      ]))
+
+mod _ (debt : Debt) (older : List Debt) (others : List Obligation) where
+  abbrev with_it : (newer : List Debt) → List Debt
+  with_it newer = newer ++ (owed_if true debt ∷ older)
+
+  below_both : (level : ℕ) (newer : List Debt)
+      → IsBelow level (owing_all (with_it newer) others)
+      → level < suc debt.level × IsBelow level (owing_all (newer ++ older) others)
+  below_both _ [] = λ both. both
+  below_both level (newest ∷ newer) =
+      by_owed
+        (λ this.
+          IsBelow level (owing_all (with_it (this ∷ newer)) others)
+          → level < suc debt.level × IsBelow level (owing_all (this ∷ (newer ++ older)) others))
+        newest
+        (λ (first, rest). let both = below_both level newer rest in (both.0, (first, both.1)))
+        (below_both level newer)
+
+  abbrev TakesItOut : (newer : List Debt) → Type 0
+  TakesItOut newer =
+      Falling (with_it newer) others
+      → Falling (newer ++ older) others
+        × (owing_all (newer ++ older) others
+            ≡ all_but (obligation_for debt) (owing_all (with_it newer) others))
+
+  -- Each newer debt is lower, so it is a different one.
+  takes_it_out : (newer : List Debt) → TakesItOut newer
+  takes_it_out [] =
+      let o = obligation_for debt in
+      let all = owing_all older others in
+      λ falling. (falling.1, ap (λ b. cond b all (o ∷ all_but o all)) (sym (is_itself o)))
+  takes_it_out (newest ∷ newer) =
+      let o = obligation_for newest in
+      by_owed (λ this. TakesItOut (this ∷ newer)) newest
+        (λ (lowest, falling).
+          let both = below_both (suc newest.level) newer lowest in
+          let rest = takes_it_out newer falling in
+          ((both.1, rest.0),
+            λ i.
+              cond (sym (is_another (obligation_for debt) o both.0) i)
+                (owing_all (with_it newer) others) (o ∷ rest.1 i)))
+        (takes_it_out newer)
+
+paying_nothing : (debt : Debt) (now : Account) → now.owes ≡ [] → now ≡ paying debt now
+paying_nothing debt now free =
+    let same = free ∙ ap (all_but (obligation_for debt)) (sym free) in
+    by_owed (λ this. now ≡ paying this now) debt (ap (λ all. owing_only all now) same) refl
+
+mod _ (base : Account) (newer : List Debt) (held : Debt) (older : List Debt) (now : Account) where
+  abbrev HasWith : Debt → Type 0
+  HasWith debt = HasTaken base (newer ++ (debt ∷ older)) now
+
+  left_out : (first : List Debt)
+      → let all = first ++ (owed_if false held ∷ older) in
+        ◌≡◌ {A = Type 0 × List Obligation}
+          (Falling all base.owes, owing_all all base.owes)
+          (Falling (first ++ older) base.owes, owing_all (first ++ older) base.owes)
+  left_out [] = refl
+  left_out (debt ∷ rest) = λ i.
+      let it = left_out rest i in
+      (cond debt.is_owed (IsBelow (suc debt.level) it.1 × it.0) it.0, owed_with debt it.1)
+
+  without_it : HasWith (owed_if false held) → HasTaken base (newer ++ older) now
+  without_it =
+      subst (λ (it : Type 0 × List Obligation). it.0 × (owing_only it.1 base ≡ now))
+        (left_out newer)
+
+  forget_unowed : HasWith held → IsUnowed held → HasTaken base (newer ++ older) now
+  forget_unowed taken unowed = without_it (subst (λ b. HasWith (owed_if b held)) unowed taken)
+
+  pub has_paid :
+      HasWith held → (debt : Debt) → debt ≡ held → HasTaken base (newer ++ older) (paying debt now)
+  has_paid taken _ is_it =
+      let Paid = λ (debt : Debt). HasTaken base (newer ++ older) (paying debt now) in
+      subst Paid (sym is_it) (
+        by_owed (λ this. HasWith this → Paid this) held
+          (λ (falling, is_now).
+            let rest = takes_it_out held older base.owes newer falling in
+            (rest.0,
+              ap (λ all. owing_only all base) rest.1 ∙ ap (paying (owed_if true held)) is_now))
+          without_it taken)
+
+  this_one : (first : List Debt) → AllUnowed (first ++ (held ∷ older)) → IsUnowed held
+  this_one [] all = all.0
+  this_one (_ ∷ rest) all = this_one rest all.1
+
+  -- A thread that owes nothing may release any lock.
+  pub has_dropped : {Limit : Type 0}
+      → HasWith held
+      → (Own : Type 𝓁) (debt : Debt) → (Own ⊎ IsOwing (newer ++ (held ∷ older)) → debt ≡ held)
+      → (base.owes ≡ []) ⊎ (Own × Limit)
+      → HasTaken base (newer ++ older) (paying debt now)
+  has_dropped taken _ debt is_it (inr own) = has_paid taken debt (is_it (inl own.0))
+  has_dropped taken _ debt is_it (inl free) =
+      let all = newer ++ (held ∷ older) in
+      elim (unowed_or_owing all) [
+        | inr owes ↦ has_paid taken debt (is_it (inr owes))
+        | inl unowed ↦
+            let same = back_at_base base all now taken unowed in
+            subst (HasTaken base (newer ++ older))
+              (paying_nothing debt now (ap (λ (it : Account). it.owes) (sym same) ∙ free))
+              (forget_unowed taken (this_one newer unowed))
+      ]

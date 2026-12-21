@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What CPUID returns in the current state.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Config.{
+  CpuModel, CpuModel-has, CpuModel-lastLeaf, CpuModel-reports, CpuModel-vendorLeaf,
+}
+use X86.Config.Feature.{
+  CpuidResult, CpuidResult-without, Feature, aesKeyLocker, hypervisor, ospke, osxsave, syscall,
+  xsave, xsavec, xsaves,
+}
+use X86.Config.Quirk.{CpuModel-hasQuirk, Quirk}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqNat, false, !◌, if◌then◌else◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌|||◌, ◌||◌,
+  ◌∷◌,
+}
+use X86.Msr.MsrSwitch
+use X86.Msr.MsrSwitch.{MsrSwitch}
+use X86.Msr.XsaveOffsets.{XsaveFormat, XsaveFormat-extent, saveLeaf}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, anyOf, cpu, pure, regs, undefinedResult, ◌>>=◌}
+use X86.State.Control.{Xcr0-toBits}
+use X86.State.Mode.{Regs-in64BitMode}
+use X86.State.Regs.{Regs}
+use X86.Std.Bool
+use X86.Std.List
+
+-- The leaves that ignore ECX, which are read at subleaf 0. SDM 1 21.3, APM 3 Appendix E.
+unfoldable pub wholeLeaves : List Nat
+wholeLeaves =
+    [ 0, 1, 2, 3, 5, 6, 9, 0xA, 0x15, 0x16, 0x19, 0x1C ]
+    ++ List.map (λ i. 0x80000000 + i) [ 0, 1, 2, 3, 4, 5, 6, 7, 8, 0xA, 0x19, 0x1A, 0x1B, 0x1C,
+        0x1E, 0x1F, 0x21, 0x22, 0x23, 0x25 ]
+
+unfoldable pub subleafFor : (leaf ecx : Nat) → Nat
+subleafFor leaf ecx = if List.contains wholeLeaves leaf then 0 else ecx
+
+-- Three feature bits and the sizes of save areas follow the current state.
+unfoldable pub cpuidDynamic : (c : CpuModel) (r : Regs) (leaf subleaf : Nat) → CpuidResult
+cpuidDynamic c r leaf subleaf =
+    let x = c.cpuid leaf subleaf in
+    if leaf == osxsave.leaf then record x { ecx = Bits.setBit x.ecx osxsave.bit r.cr4.osxsave }
+    else if leaf == ospke.leaf && subleaf == ospke.subleaf
+    then record x { ecx = Bits.setBit x.ecx ospke.bit r.cr4.pke }
+    else if leaf == aesKeyLocker.leaf && ! r.cr4.kl then CpuidResult-without x aesKeyLocker
+    else if leaf == saveLeaf && subleaf == 0 && CpuModel-has c xsave
+    then record x {
+      ebx = Bits.ofNat 32 (XsaveFormat-extent XsaveFormat.standard c (Xcr0-toBits r.xcr0));
+    }
+    else if leaf == saveLeaf
+        && subleaf == 1
+        && (CpuModel-reports c xsavec || CpuModel-reports c xsaves)
+    then (let enabled = Xcr0-toBits r.xcr0 ||| r.xss in
+        record x {
+          ebx = Bits.ofNat 32 (XsaveFormat-extent (XsaveFormat.compacted enabled) c enabled);
+        })
+    else x
+
+unfoldable pub hiddenIn : (leaf subleaf : Nat) (x : MsrSwitch × List Feature) → Sem (List Feature)
+hiddenIn leaf subleaf x = do
+  let here = List.filter (λ f. f.leaf == leaf && f.subleaf == subleaf) x.1
+  hides ← if List.any here (CpuModel-reports (← cpu)) then MsrSwitch.applies x.0 else pure false
+  pure (if hides then here else [])
+
+-- A hypervisor may report SYSCALL in any mode.
+unfoldable pub hiddenByMode : (leaf : Nat) → Sem (List Feature)
+hiddenByMode leaf = do
+  c ← cpu
+  let hides =
+      leaf == syscall.leaf
+      && CpuModel-hasQuirk c Quirk.syscallBitNeeds64
+      && ! Regs-in64BitMode (← regs)
+  if ! hides then pure []
+      else if CpuModel-has c hypervisor then anyOf [] [ [ syscall ] ]
+      else pure [ syscall ]
+
+unfoldable pub shownLeaf : (leaf ecx : Nat) → Sem CpuidResult
+shownLeaf leaf ecx = do
+  let subleaf = subleafFor leaf ecx
+  let hidden = (← hiddenByMode leaf) ∷ (← Sem.mapM (hiddenIn leaf subleaf) MsrSwitch.hidden)
+  pure (
+      List.foldl CpuidResult-without (cpuidDynamic (← cpu) (← regs) leaf subleaf)
+        (List.flatten hidden))
+
+-- The answer may depend on the last basic leaf, `top`. SDM 1 21.1.3.
+unfoldable pub missingLeaf : (leaf ecx top : Nat) (removed : Bool) → Sem CpuidResult
+missingLeaf leaf ecx top removed = do
+  c ← cpu
+  last ← shownLeaf top ecx
+  let native = ! removed && ! CpuModel-has c hypervisor
+  let part : Nat → Bits 32 → Sem (Bits 32) = λ k x. do
+    pure (
+        (← undefinedResult ChipResult.leafBeyond 32)
+          [ Bool.toNat native, Bits.toNat x, leaf, ecx, k, top ])
+  pure (record {
+    eax = (← part 0 last.eax);
+    ebx = (← part 1 last.ebx);
+    ecx = (← part 2 last.ecx);
+    edx = (← part 3 last.edx);
+  })
+
+-- MSR switches can end the basic leaves at 2, remove leaf 5 with MONITOR, and hide features.
+unfoldable pub cpuidLeaf : (leaf ecx : Nat) → Sem CpuidResult
+cpuidLeaf leaf ecx = do
+  c ← cpu
+  let extended = CpuModel-lastLeaf c 0 <ᵇ leaf && leaf ≤ᵇ CpuModel-lastLeaf c leaf
+  limited ← if extended then pure false else MsrSwitch.applies MsrSwitch.fewLeaves
+  let last = if limited then 2 else CpuModel-lastLeaf c leaf
+  absent ← if leaf == 5 then MsrSwitch.applies MsrSwitch.noMonitor else pure false
+  if absent || last <ᵇ leaf
+      then missingLeaf leaf ecx (if limited then 2 else CpuModel-lastLeaf c 0) absent
+      else if leaf == 0 then pure (record (CpuModel-vendorLeaf c) { eax = Bits.ofNat 32 last })
+      else shownLeaf leaf ecx

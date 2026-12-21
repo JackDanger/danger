@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A reader finds the lengths that a header was written for.
+
+from Rattle.format.specs.Bits use lsb
+from Rattle.format.specs.Deflate use length_code
+from Rattle.format.specs.Huffman use word
+from Rattle.lean_blocks.crate.proofs.SinkLaws use says_both, says_itself
+from Rattle.lean_blocks.specs use
+    All, AreTriples, Assigns, HasWord, IsHeader, IsRun, IsSplit, Says, Stream, Unrolls, WillDo,
+    all_bits, and, at, whole
+from Rattle.lean_blocks.specs.Header use UnrollsFrom, run_bits
+from Rattle.lemmas.specs.Base use
+    List, [], ap, append-nil, append_assoc, append_snoc, bit_or, drop, get_elem?, get_or-take, leb,
+    length, lengths, passes, placed, refl, replicate, some, subst, suc, sym, take, take_read, true,
+    zero, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∙◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.lemmas.specs.Chained.Deflate use
+    distances_do, header, literals_do, run_extra, run_least, run_value
+from Rattle.lemmas.specs.Chained.Huffman use words
+from Rattle.lemmas.specs.Counts use distances_do_is, literals_do_is
+from Rattle.lemmas.specs.Header use
+    Codes, after_triples, header_counts, split-some, triples_after, triples_done, triples_next
+from Rattle.lemmas.specs.HuffmanLaws use Code, decode-word
+from Rattle.lemmas.specs.Steps use lengths_after, lengths_done, lengths_run
+from Rattle.lemmas.specs.Words use pick_yes
+
+-- ---- runs
+
+pub is_run : (before after : List ℕ) (run s extra least v n : ℕ)
+    → (run_extra s ≡ extra) × (run_least s ≡ least) × (run_value s before ≡ v)
+    → (run % 32 ≡ s) × (run / 32 < 2 ^ extra) × (least + run / 32 ≡ n)
+    → (s ≡ 16 → 0 < length before)
+    → after ≡ before ++ replicate n v
+    → IsRun before run after
+is_run before after run s extra least v n means packs repeats gives = record {
+  fits = rw (packs.0, means.0) packs.1;
+  repeats = λ e. repeats (sym packs.0 ∙ e);
+  gives = rw (packs.0, means.1, means.2, packs.2) gives;
+}
+
+mod _ where
+  unfolding UnrollsFrom
+
+  pub no_runs : Unrolls [] []
+  no_runs = refl
+
+  pub one_run_more : (before runs mid after : List ℕ) (run : ℕ)
+      → UnrollsFrom before runs mid
+      → IsRun mid run after
+      → UnrollsFrom before (runs ++ [ run ]) after
+  one_run_more before [] mid after run u r = (after, subst (λ l. IsRun l run after) u r, refl)
+  one_run_more before (x ∷ runs) mid after run u r =
+      (u.0, u.1, one_run_more u.0 runs mid after run u.2 r)
+
+  runs_grow : (before runs all : List ℕ) → UnrollsFrom before runs all → length before ≤ length all
+  runs_grow before [] all u = omega (ap length u)
+  runs_grow before (x ∷ runs) all u =
+      omega (runs_grow u.0 runs all u.2, ap length u.1.gives, lengths)
+
+  run_fits : (before runs all : List ℕ)
+      → UnrollsFrom before runs all
+      → All (λ run. run / 32 < 2 ^ run_extra (run % 32)) runs
+  run_fits before [] all u i h = absurd omega
+  run_fits before (x ∷ runs) all u zero h = u.1.fits
+  run_fits before (x ∷ runs) all u (suc i) h = run_fits u.0 runs all u.2 i omega
+
+mod _ (code : List ℕ) (is_code : Code code) (all more : List ℕ) where
+  runs_read : (before runs : List ℕ)
+      → UnrollsFrom before runs all
+      → All (HasWord code) runs
+      → lengths_after (words code) (length all) before (all_bits (run_bits code) runs ++ more)
+        ≡ some (all, more)
+  unfolding UnrollsFrom run_bits
+  runs_read before [] u w = rw (← u) (lengths_done (words code) (length all) all more omega)
+  runs_read before (x ∷ runs) u w =
+      let s = x % 32 in
+      let rest = all_bits (run_bits code) runs ++ more in
+      let extra = lsb (run_extra s) (x / 32) in
+      ap (lengths_after (words code) (length all) before)
+        (append_assoc (word code s ++ extra) _ more ∙ append_assoc (word code s) extra rest)
+      ∙ lengths_run (words code) (length all) before _ s (x / 32) rest
+          (decode-word is_code s (extra ++ rest) (w 0 omega).1) u.1.fits u.1.repeats
+          (omega (runs_grow u.0 runs all u.2, ap length u.1.gives, lengths))
+      ∙ ap (λ l. lengths_after (words code) (length all) l rest) (sym u.1.gives)
+      ∙ runs_read u.0 runs u.2 λ i h. w (suc i) omega
+
+triples_read : (K : List ℕ → List ℕ → Codes) (done ts more : List ℕ)
+    → All (λ t. t < 8) ts
+    → triples_after K done (length ts) (all_bits (lsb 3) ts ++ more) ≡ K (done ++ ts) more
+triples_read K done [] more a =
+    triples_done K done more ∙ ap (λ l. K l more) (sym (append-nil done))
+triples_read K done (t ∷ ts) more a =
+    let rest = all_bits (lsb 3) ts ++ more in
+    triples_next K done (suc (length ts)) t rest omega (a 0 omega)
+    ∙ ap (λ n. triples_after K (done ++ [ t ]) n rest) {x = suc (length ts) - 1} {y = length ts}
+        omega
+    ∙ triples_read K (done ++ [ t ]) ts more (λ i h. a (suc i) omega)
+    ∙ ap (λ l. K l more) (append_snoc done t ts)
+
+abbrev pub header_bits : (hlit hdist hclen : ℕ) (ts code runs : List ℕ) → List ℕ
+header_bits hlit hdist hclen ts code runs =
+    lsb 5 hlit
+    ++ (lsb 5 hdist ++ (lsb 4 hclen ++ (all_bits (lsb 3) ts ++ all_bits (run_bits code) runs)))
+
+pub is_header : (near hdist sent : ℕ) (all triples code runs : List ℕ)
+    → IsSplit near (length all)
+    → hdist ≡ length all - near - 1
+    → WillDo (take near all) (drop near all)
+    → length triples ≡ 19
+    → AreTriples triples sent × (code ≡ length_code (take sent triples))
+    → Code code × (whole code ≡ true)
+    → Unrolls runs all
+    → All (HasWord code) runs
+    → IsHeader
+        (header_bits (near - 257) hdist (sent - 4) (take sent triples) code runs)
+        (take near all)
+        (drop near all)
+is_header near hdist sent all triples code runs split far will_do long placed full unrolls coded
+      more =
+    let ts = take sent triples in
+    let rest = all_bits (run_bits code) runs ++ more in
+    let literals : near - 257 + 257 ≡ near = omega in
+    let total : near - 257 + 257 + (hdist + 1) ≡ length all = omega in
+    let count : sent - 4 + 4 ≡ length ts = omega (lengths, placed.0.1, placed.0.2) in
+    ap (λ l. header (lsb 5 (near - 257) ++ (lsb 5 hdist ++ (lsb 4 (sent - 4) ++ l))))
+      (append_assoc (all_bits (lsb 3) ts) _ more)
+    ∙ header_counts (near - 257) hdist (sent - 4) _ omega omega (omega placed.0.2)
+    ∙ pick_yes _ _ _ (passes (leb (near - 257 + 257) 286 && leb (hdist + 1) 30) grind_qf)
+    ∙ (λ i.
+        triples_after (after_triples (literals i) (total i)) [] (count i)
+          (all_bits (lsb 3) ts ++ rest))
+    ∙ triples_read (after_triples near (length all)) [] ts rest
+        (λ i h. omega (get_or-take sent triples i 0 (omega lengths), placed.0.0 i (omega lengths)))
+    ∙ rw (← placed.1) (
+        pick_yes _ _ _ (passes _ full.1)
+        ∙ split-some near _ all more (runs_read code full.0 all more [] runs unrolls coded)
+        ∙ pick_yes _ _ _ (
+            passes (literals_do (take near all) && distances_do (drop near all)) (
+              grind_qf only (literals_do_is (take near all), distances_do_is (drop near all),
+                will_do.0.1, will_do.1.1, will_do.2))))
+
+-- ---- writing
+
+all_bits-snoc :
+    (f : ℕ → List ℕ) (xs : List ℕ) (x : ℕ) → all_bits f (xs ++ [ x ]) ≡ all_bits f xs ++ f x
+all_bits-snoc f [] x = append-nil (f x)
+all_bits-snoc f (y ∷ xs) x =
+    ap (λ (l : List ℕ). f y ++ l) (all_bits-snoc f xs x) ∙ sym (append_assoc (f y) _ (f x))
+
+pub and_and : (s t u : Stream) (p q : List ℕ) → t ≡ and s p → u ≡ and t q → u ≡ and s (p ++ q)
+and_and s t u p q e f =
+    f ∙ ap (λ x. and x q) e ∙ λ i. record { last = s.last; bits = append_assoc s.bits p q i }
+
+pub one_item_more : (f : ℕ → List ℕ) (s t u : Stream) (xs : List ℕ) (i n x : ℕ)
+    → t ≡ and s (all_bits f (take i xs))
+    → u ≡ and t (f x)
+    → get_elem? xs i ≡ some x
+    → n ≡ i + 1
+    → u ≡ and s (all_bits f (take n xs))
+one_item_more f s t u xs i n x before now read next =
+    and_and s t u _ _ before now
+    ∙ ap (and s)
+        (sym (ap (all_bits f) (take_read xs i n x read next) ∙ all_bits-snoc f (take i xs) x))
+
+pub says_run : (code codes runs all : List ℕ) (i run low len extra : ℕ)
+    → Assigns code codes
+    → Unrolls runs all
+    → (i < length runs) × (at runs i ≡ run) × (run % 32 < length code)
+    → (at codes (run % 32) ≡ low)
+      × (at code (run % 32) ≡ len)
+      × (run_extra (run % 32) ≡ extra)
+      × (extra ≤ 7)
+    → Says (bit_or low (run / 32 * 2 ^ len % 2 ^ 64)) (len + extra) (run_bits code run)
+unfolding run_bits
+says_run code codes runs all i run low len extra assigns unrolls found is =
+    let said : Says low len (word code (run % 32)) =
+      rw (is.0, is.1) at (assigns.says (run % 32) found.2) in
+    let small : run / 32 < 2 ^ extra =
+      rw (found.1, is.2) at (run_fits [] runs all unrolls i found.0) in
+    let short = assigns.code.0.short (run % 32) in
+    rw is.2 (says_both said (says_itself small) omega)

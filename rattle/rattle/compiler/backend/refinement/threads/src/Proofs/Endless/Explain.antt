@@ -1,0 +1,264 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's steps, laid end to end, are a fair run that explains what the process does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use Behavior, HangingCalls, Snapshot
+from RattleBehavior.Budget use Usage, usage_after
+from RattleFunction.Processor use Processor
+from RattleInstances.Behavior use Explains, Explanation, Source, StartsIn
+from RattleInstances.Budget use usage
+from RattleInstances.Fairness use HasTurn, Run, missed_writes, mover
+from RattleLanguage.Options use all, any
+from RattleMachine.Fairness use access_count, in_calls, is_runnable
+from RattleMachine.History use Message
+from RattleMachine.Machine use State, halted, running
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Machine use Host, Label, Process
+from RattleThreads.Proofs.Endless.Dues use due_is_below
+from RattleThreads.Proofs.Endless.Flatten use
+    Eventually, Flat, by_descent, flatten, forwards, from_earlier, never_falls
+from RattleThreads.Proofs.Endless.Ghost use
+    AreFresh, Ghost, Link, MayMissAt, MirEdge, first_ghost, ghost_at, is_move_of, link, mir_pause
+from RattleThreads.Proofs.Endless.Growth use HasHistory, step_grows
+from RattleThreads.Proofs.Endless.Timeline use
+    FairTimeline, Rests, Timeline, fair_timeline, is_marked, path_timeline
+from RattleThreads.Proofs.Foresight use Foresight
+from RattleThreads.Proofs.Forward use Forward, IsAlike, history_length
+from RattleThreads.Proofs.Past use HasPast
+from RattleThreads.Runs use FollowsSource, LooksLike, ProcessSteps, is_advance_of
+from native.Bool use leb
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+all_by_index : {A : Type 0} (test : A → Bool) (items : List A)
+    → ((i : ℕ) (item : A) → get_elem? items i ≡ some item → test item ≡ true)
+    → all test items ≡ true
+all_by_index _ [] _ = refl
+all_by_index test (first ∷ rest) each =
+    ap₂ ◌&&◌ (each 0 first refl) (all_by_index test rest λ i. each (suc i))
+
+has_own_history : (state : State) → HasHistory (history_length state) state
+has_own_history (running _ world) = omega
+has_own_history (halted _ _) = tt
+
+abbrev is_newer_than : State → Message → Bool
+is_newer_than state write = leb (access_count state) write.access
+
+is_newer : (state : State) (write : Message)
+    → history_length state ≤ write.access
+    → is_newer_than state write ≡ true
+is_newer (running _ world) write ordered = grind
+is_newer (halted _ _) write ordered = grind
+
+the_mover : (id : ThreadId) (who : Option (ThreadId × Thread))
+    → is_move_of id who ≡ true
+    → (thread : Thread) × (who ≡ some (id, thread))
+the_mover id (some (own, thread)) is_own =
+    let same : own ≡ id = grind in
+    (thread, ap {B = Option (ThreadId × Thread)} (λ (it : ThreadId). some (it, thread)) same)
+the_mover _ none never = absurd (false≢true never)
+
+mod _ {processor : Processor} {host : Host processor} {source : Source} {first : Process processor}
+    (forward : Forward host source first) where
+  mod _ (line : Timeline host) (starts : line.state 0 ≡ first) where
+    abbrev ghost : (time : ℕ) → Ghost forward line time
+    ghost = ghost_at forward line starts
+
+    abbrev link_at : (time : ℕ) → Link forward line time (ghost time) (line.mark time)
+    link_at time = link forward line time (ghost time)
+
+    abbrev EdgeAt : (time : ℕ) → State × Usage → Option (ThreadId × Thread) → State × Usage → Type 0
+    EdgeAt time = MirEdge source (MayMissAt forward line time (ghost time))
+
+    abbrev point_at : (time : ℕ) → State × Usage
+    point_at time = ((ghost time).state, (ghost time).used)
+
+    flat : Flat EdgeAt point_at λ time. (link_at time).marks
+    flat =
+        flatten EdgeAt point_at (λ time. (link_at time).marks) (λ time. (link_at time).route) none
+          λ time. mir_pause source (MayMissAt forward line time (ghost time))
+
+    at_clock : (P : State × Usage → Type 0) (time : ℕ)
+        → P (point_at time)
+        → P (flat.point (flat.clock time))
+    at_clock P time = subst P (sym (flat.at_clock time))
+
+    abbrev run : Run source.program
+    run = record { state = λ time. (flat.point time).0; step = λ time. (flat.edge time).step }
+
+    run_starts : StartsIn source (run.state 0)
+    run_starts =
+        subst (λ (it : State × Usage). StartsIn source it.0) (sym flat.at_start)
+          (first_ghost forward line starts).1
+
+    same_usage : (time : ℕ) → usage source.config run time ≡ (flat.point time).1
+    same_usage zero =
+        (first_ghost forward line starts).2 ∙ ap (λ (it : State × Usage). it.1) (sym flat.at_start)
+    same_usage (suc time) =
+        ap (usage_after source.config (mover (run.step time))) (same_usage time)
+        ∙ (flat.edge time).is_used
+
+    -- Once the stores that are buffered now have landed, only later ones can be passed over.
+    fair_to_writes : (now : ℕ)
+        → (later : ℕ) × ((time : ℕ)
+            → later ≤ time
+            → all (is_newer_than (run.state now)) (missed_writes (run.step time)) ≡ true)
+    fair_to_writes now =
+        let n = history_length (run.state now) in
+        let limit = (ghost now).bound in
+        let is_long : (time : ℕ) → now ≤ time → HasHistory n (ghost time).state = λ time ordered.
+          subst (λ (it : State × Usage). HasHistory n it.0) (flat.at_clock time)
+            (forwards (λ it. HasHistory n (run.state it)) now (has_own_history (run.state now))
+              (λ it _. step_grows n (run.step it)) (flat.clock time)
+              (omega (flat.clock_is_late time))) in
+        let fresh : (time : ℕ) → now ≤ time → AreFresh n limit (ghost time).foresight.tags =
+          forwards (λ time. AreFresh n limit (ghost time).foresight.tags) now
+            (λ id i tag found. inr (
+              due_is_below host line now limit (ghost now).foresight.tags (ghost now).dues id i tag
+                found))
+            λ time ordered. (link_at time).stays_fresh n limit (is_long time ordered) in
+        (flat.clock (now + limit),
+          λ time ordered.
+            let is_late = flat.round_is_late (now + limit) time ordered in
+            all_by_index (is_newer_than (run.state now)) (missed_writes (run.step time))
+              λ i write found. is_newer (run.state now) write (
+                (flat.edge time).misses i write found n limit omega
+                  (fresh (flat.round time) omega)))
+
+    mod _ (may_hang : HangingCalls) (id : ThreadId) where
+      abbrev HasTurnFrom : (now : ℕ) → Type 0
+      HasTurnFrom = Eventually (HasTurn (in_calls may_hang) run id)
+
+      by_resting : (time : ℕ)
+          → is_runnable (in_calls may_hang) (ghost time).state id ≡ false
+          → HasTurnFrom time
+      by_resting time rests = (flat.clock time, flat.clock_is_late time,
+          λ can. absurd (false≢true (
+              sym (at_clock (λ it. is_runnable (in_calls may_hang) it.0 id ≡ false) time rests)
+              ∙ can)))
+
+      by_moving : (time : ℕ) → any (is_move_of id) (link_at time).marks ≡ true → HasTurnFrom time
+      by_moving time does =
+          let (later, ordered, is_own) = flat.has_marks (is_move_of id) time does in
+          let (thread, same) = the_mover id (flat.mark later) is_own in
+          (later, ordered, λ _. (thread, (flat.edge later).is_mover ∙ same))
+
+      fair_to_thread :
+          ((now : ℕ)
+            → Eventually
+                (λ time.
+                  Rests host may_hang (line.state time) id
+                  ⊎ (is_marked (is_advance_of id) (line.mark time) ≡ true))
+                now)
+          → (now : ℕ) → HasTurnFrom now
+      fair_to_thread turns now =
+          let measure : ℕ → forward.Measure = λ time. (ghost time).measures id in
+          let (time, ordered, has_turn) =
+            by_descent forward.Less measure HasTurnFrom
+              (λ time. is_marked (is_advance_of id) (line.mark time) ≡ true)
+              (λ time. elim ((link_at time).gets_on id) [
+                | inl (inl does) ↦ inl (by_moving time does)
+                | inl (inr rests) ↦ inl (
+                    from_earlier {P = HasTurn (in_calls may_hang) run id} time (suc time) omega
+                      (by_resting (suc time) (rests may_hang)))
+                | inr other ↦ inr other
+              ])
+              (λ from.
+                let (time, ordered, why) = turns from in
+                let it = ghost time in
+                (time, ordered,
+                  elim why [
+                    | inl rests ↦ inl (
+                        by_resting time (
+                          forward.rests_alike (line.state time) it.foresight it.state it.used
+                            it.measures it.related may_hang id rests))
+                    | inr advances ↦ inr advances
+                  ]))
+              (measure now) (forward.is_well_founded (measure now)) now refl in
+          from_earlier {P = HasTurn (in_calls may_hang) run id} now time ordered has_turn
+
+    explains : (time : ℕ) (seen : Snapshot)
+        → LooksLike (line.state time) seen
+        → Explains source run (flat.clock time) seen
+    explains time seen looks =
+        let it = ghost time in
+        let Alike : State × Usage → Type 0 = λ point. IsAlike source.config point.0 point.1 seen in
+        subst (λ (used : Usage). Alike (run.state (flat.clock time), used))
+          (sym (same_usage (flat.clock time)))
+          (at_clock Alike time (
+            forward.looks_alike (line.state time) it.foresight it.state it.used it.measures
+              it.related seen looks))
+
+  explanation : (may_hang : HangingCalls) (states : ℕ → Process processor) (behavior : Behavior)
+      → FairTimeline host may_hang states
+      → states 0 ≡ first
+      → ((time : ℕ) → LooksLike (states time) (behavior time))
+      → Explanation source may_hang behavior
+  explanation may_hang states behavior fair is_first looks =
+      let starts : fair.line.state 0 ≡ first = fair.at_start ∙ is_first in
+      let mir = flat fair.line starts in
+      record {
+        run = run fair.line starts;
+        starts = run_starts fair.line starts;
+        is_fair = record {
+          to_threads = λ id. fair_to_thread fair.line starts may_hang id (fair.turns id);
+          to_writes = fair_to_writes fair.line starts;
+        };
+        clock = λ time. mir.clock (fair.clock time);
+        never_goes_back = λ time.
+            never_falls mir.clock mir.clock_rises (fair.clock time) (fair.clock (suc time))
+              (fair.clock_rises time);
+        never_stops = λ target.
+            (target, omega (fair.clock_is_late target, mir.clock_is_late (fair.clock target)));
+        explains = λ time. explains fair.line starts (fair.clock time) (behavior time) (
+            subst (λ (it : Process processor). LooksLike it (behavior time))
+              (sym (fair.at_clock time)) (looks time));
+      }
+
+  record IsMatched (now : Process processor) : Type 0 where
+    foresight : Foresight
+    state : State
+    used : Usage
+    measures : ThreadId → forward.Measure
+    related : forward.Related now foresight state used measures
+    past : HasPast source state used
+
+  is_matched : {labels : List Label} {now : Process processor}
+      → ProcessSteps host first labels now
+      → IsMatched now
+  is_matched path =
+      let (line, starts, end, reaches) = path_timeline host path in
+      let it = ghost_at forward line starts end in
+      subst IsMatched reaches (record {
+        foresight = it.foresight;
+        state = it.state;
+        used = it.used;
+        measures = it.measures;
+        related = it.related;
+        past = it.past;
+      })
+
+  pub follows_source : FollowsSource host source first
+  follows_source = record {
+    is_sound = λ _ now path.
+        let it = is_matched path in
+        forward.is_sound now it.foresight it.state it.used it.measures it.related;
+    is_needed = λ _ now path.
+        let it = is_matched path in
+        forward.is_needed now it.foresight it.state it.used it.measures it.related it.past;
+    is_explained = λ _ _ path seen looks.
+        let (line, starts, end, reaches) = path_timeline host path in
+        (run line starts, _, run_starts line starts,
+          explains line starts end seen
+            (subst (λ (it : Process processor). LooksLike it seen) (sym reaches) looks));
+    is_allowed = λ may_hang real behavior is_first looks.
+        ∣ explanation may_hang real.state behavior (fair_timeline host may_hang real) is_first
+          looks ∣₁;
+  }

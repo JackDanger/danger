@@ -1,0 +1,325 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A doubly linked list. A contract sees the list of its elements, from the front.
+
+mod blocks;
+mod extracting;
+mod iter;
+mod traits;
+
+pub use extracting::ExtractIf;
+pub use iter::{IntoIter, Iter, IterMut};
+use blocks::{Address, Blocks, Links, Node};
+use crate::alloc::sum;
+use core::marker::Model;
+use core::{mem, ptr};
+
+pub struct LinkedList<T> {
+    /// `next` is the first node, and `previous` the last. With no nodes they may be anything.
+    ends: Links,
+    len: usize,
+    nodes: Blocks<Node<Links, T>>,
+
+    ghost counted: { len ≡ length (specs.linked.links_of nodes) },
+    ghost linked: { specs.linked.AreLinked (specs.linked.links_of nodes) },
+    ghost ended: { specs.linked.AreEnds (specs.linked.links_of nodes) ends 0 len },
+}
+
+impl<T> Model for LinkedList<T> {
+    ghost Value = { List T };
+    ghost LinkedList = { λ ends len nodes. specs.linked.values_of nodes };
+}
+
+impl<T> LinkedList<T> {
+    #[inline]
+    pub const fn new() -> LinkedList<T>
+        ensures { result ≡ [] }
+    {
+        let ends = Links {
+            previous: ptr::null_mut(),
+            next: ptr::null_mut(),
+        };
+        LinkedList {
+            ends,
+            len: 0,
+            nodes: Blocks::new(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.len
+    }
+
+    /// Ends an empty list, even if its elements can't be dropped.
+    pub fn destroy_empty(self)
+        requires { length self ≡ 0 }
+    {
+        // It has no memory but its nodes.
+        unsafe { core::mem::forget_linear(self) };
+    }
+
+    pub fn front(&self) -> Option<&T>
+        ensures { specs.slice.Gets (0 < length self.now) (λ it. specs.slice.HasAt self.now 0 it.now) result }
+    {
+        if self.len == 0 {
+            None
+        } else {
+            Some(&self.nodes.get(0, self.ends.next).value)
+        }
+    }
+
+    pub fn front_mut(&mut self) -> Option<&mut T>
+        ensures {
+            specs.slice.GetsOr (0 < length self.old) (specs.slice.LendsAt self 0) (specs.slice.IsKept self) result
+        }
+    {
+        if self.len == 0 {
+            None
+        } else {
+            Some(value_mut(&mut self.nodes, 0, self.ends.next))
+        }
+    }
+
+    pub fn back(&self) -> Option<&T>
+        ensures {
+            let len = length self.now in
+            specs.slice.Gets (0 < len) (λ it. specs.slice.HasAt self.now (len - 1) it.now) result
+        }
+    {
+        if self.len == 0 {
+            None
+        } else {
+            Some(&self.nodes.get(self.len - 1, self.ends.previous).value)
+        }
+    }
+
+    pub fn back_mut(&mut self) -> Option<&mut T>
+        ensures {
+            let len = length self.old in
+            specs.slice.GetsOr (0 < len) (specs.slice.LendsAt self (len - 1)) (specs.slice.IsKept self) result
+        }
+    {
+        if self.len == 0 {
+            None
+        } else {
+            Some(value_mut(&mut self.nodes, self.len - 1, self.ends.previous))
+        }
+    }
+
+    pub fn contains(&self, value: &T) -> bool
+    where
+        T: PartialEq,
+        ensures value { (result ≡ true) ↔ specs.search.HasAny (λ x. T-PartialEq.eq x value.now) self.now }
+    {
+        let mut rest = self.iter();
+        while let Some(element) = rest.next() {
+            if T::eq(element, value) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn push_front(&mut self, value: T)
+        ensures { self.new ≡ value ∷ self.old }
+    {
+        let links = self.ends;
+        let node = self.nodes.insert(0, Node { links, value });
+        self.len = sum(self.len, 1);
+        self.ends.next = node;
+        if self.len == 1 {
+            self.ends.previous = node;
+            return;
+        }
+        tie(&mut self.nodes, 1, node, links.next);
+    }
+
+    pub fn push_back(&mut self, value: T)
+        ensures { self.new ≡ self.old ++ [ value ] }
+    {
+        let (links, len) = (self.ends, self.len);
+        let node = self.nodes.insert(len, Node { links, value });
+        self.len = sum(len, 1);
+        self.ends.previous = node;
+        if len == 0 {
+            self.ends.next = node;
+            return;
+        }
+        tie(&mut self.nodes, len, links.previous, node);
+    }
+
+    pub fn pop_back(&mut self) -> Option<T>
+        ensures last { result ≡ specs.vec.get_elem? self.old (length self.old - 1) }
+        ensures rest { self.new ≡ take (length self.old - 1) self.old }
+    {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let Node { links, value } = self.nodes.remove(self.len, self.ends.previous);
+        self.ends.previous = links.previous;
+        Some(value)
+    }
+
+    pub fn append(&mut self, other: &mut LinkedList<T>)
+        ensures gains { self.new ≡ self.old ++ other.old }
+        ensures empties { other.new ≡ [] }
+    {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            return mem::swap(self, other);
+        }
+        self.nodes.take_from(&mut other.nodes, 0);
+        tie(
+            &mut self.nodes,
+            self.len,
+            self.ends.previous,
+            other.ends.next,
+        );
+        self.ends.previous = other.ends.previous;
+        self.len = sum(self.len, other.len);
+        other.len = 0;
+    }
+
+    pub fn split_off(&mut self, start: usize) -> LinkedList<T>
+        ensures kept { self.new ≡ take start self.old }
+        ensures rest { result ≡ drop start self.old }
+        ensures fits { start ≤ length self.old }
+        panics_only_if { length self.old < start }
+    {
+        let (ends, len) = (self.ends, self.len);
+        if start > len {
+            core::panicking::abort("index out of bounds");
+        }
+        let cut = around(&self.nodes, ends, len, start);
+        let mut nodes = Blocks::new();
+        nodes.take_from(&mut self.nodes, start);
+        self.ends.previous = cut.previous;
+        self.len = start;
+        LinkedList {
+            ends: Links {
+                previous: ends.previous,
+                next: cut.next,
+            },
+            len: len - start,
+            nodes,
+        }
+    }
+}
+
+impl<#[may_dangle] T> LinkedList<T> {
+    /// Drops the elements in order.
+    pub fn clear(&mut self)
+    where
+        T: Drop,
+        ensures { self.new ≡ [] }
+        ensures drops { specs.vec.All self.old T-Drop.dropped }
+        total_if { specs.vec.All self.old (T-Drop.drop-total_if this-call) }
+        panics_only_if { specs.vec.Any self.old (λ value. T-Drop.drop-allows this-call value panic) }
+        spec defaults {
+            record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+        }
+    {
+        while !self.is_empty() {
+            self.pop_front();
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.len == 0
+    }
+
+    pub fn pop_front(&mut self) -> Option<T>
+        ensures first { result ≡ specs.vec.get_elem? self.old 0 }
+        ensures rest { self.new ≡ drop 1 self.old }
+    {
+        if self.len == 0 {
+            return None;
+        }
+        let Node { links, value } = self.nodes.remove(0, self.ends.next);
+        self.len -= 1;
+        self.ends.next = links.next;
+        Some(value)
+    }
+}
+
+unsafe impl<#[may_dangle] T: Drop> Drop for LinkedList<T> {
+    ghost dropped = { λ elements. specs.vec.All elements T-Drop.dropped };
+
+    fn drop(&mut self)
+        total_if { specs.vec.All self (T-Drop.drop-total_if this-call) }
+        panics_only_if { specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic) }
+        spec defaults {
+            record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+        }
+    {
+        self.clear();
+    }
+}
+
+#[inline]
+fn value_mut<T>(nodes: &mut Blocks<Node<Links, T>>, index: usize, at: Address) -> &mut T
+    requires { specs.linked.IsAt nodes.old index at }
+    ensures links { specs.linked.links_of nodes.new ≡ specs.linked.links_of nodes.old }
+    ensures value { specs.slice.HasAt (specs.linked.values_of nodes.old) index result.old }
+    ensures writes_back {
+        specs.linked.values_of nodes.new ≡ specs.slot.set (specs.linked.values_of nodes.old) index result.new
+    }
+{
+    &mut nodes.get_mut(index, at).value
+}
+
+/// Links the node at `gap` and the one before it.
+#[inline]
+fn tie<T>(nodes: &mut Blocks<Node<Links, T>>, gap: usize, before: Address, after: Address)
+    requires inside { 0 < gap × gap < length nodes.old }
+    requires linked { specs.linked.AreLinkedBut (specs.linked.links_of nodes.old) gap }
+    requires around {
+        specs.linked.AreAround (specs.linked.links_of nodes.old) (record { previous = before; next = after }) gap
+    }
+    ensures linked { specs.linked.AreLinked (specs.linked.links_of nodes.new) }
+    ensures addresses {
+        (i : ℕ) → (specs.linked.node (specs.linked.links_of nodes.new) i).address
+        ≡ (specs.linked.node (specs.linked.links_of nodes.old) i).address
+    }
+    ensures values { specs.linked.values_of nodes.new ≡ specs.linked.values_of nodes.old }
+    ensures count { length nodes.new ≡ length nodes.old }
+{
+    nodes.get_mut(gap - 1, before).links.next = after;
+    nodes.get_mut(gap, after).links.previous = before;
+}
+
+/// The node before `index` and the one at it, where there are such. It walks from the nearer end.
+fn around<T>(nodes: &Blocks<Node<Links, T>>, ends: Links, len: usize, index: usize) -> Links
+    requires counted { index ≤ len × (len ≡ length (specs.linked.links_of nodes.now)) }
+    requires linked { specs.linked.AreLinked (specs.linked.links_of nodes.now) }
+    requires ended { specs.linked.AreEnds (specs.linked.links_of nodes.now) ends 0 len }
+    ensures { specs.linked.AreAround (specs.linked.links_of nodes.now) result index }
+{
+    let (mut cut, mut at) = (ends, if index <= len - index { 0 } else { len });
+    while at != index {
+        if at < index {
+            cut = Links {
+                previous: cut.next,
+                next: nodes.get(at, cut.next).links.next,
+            };
+            at += 1;
+        } else {
+            at -= 1;
+            cut = Links {
+                previous: nodes.get(at, cut.previous).links.previous,
+                next: cut.previous,
+            };
+        }
+    }
+    cut
+}

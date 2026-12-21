@@ -1,0 +1,260 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that fetch and store one word.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    Fetches, IsMoved, KeepsBut, Reaches, Spares, Symbols, operand_for, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use
+    IsMemory, IsOperand, IsSize, IsXmm, float_of, imm_of, instruction, mem_of, rm_of, size_of,
+    width_of, xmm
+from Rattle.flat.specs.Internal.Writing.Moving use
+    CanStore, FetchesLow, Holds, IsStorable, StoresTo, address_in, holder, spent
+from Rattle.flat.specs.Lemmas.Writing.Lines.Floating use
+    loads_float, moves_float, stores_float, vector_is_set
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use
+    IsWordOperand, Sets, Stored, computes, finds_word, moves, stores, stores_constant,
+    takes_address, takes_constant
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    address_kept, float_register, keeps_less, keeps_then, reaches_less, reaches_now, reaches_then,
+    slot_address, spares_now, spent_is_scratch, word_register
+from Rattle.flat.types use emit-Place as Place, encode-Rm as Rm
+from Rattle.flat_machine.specs.Internal.Selected use register
+from Rattle.flat_machine.specs.Internal.Shows use register_word
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Float, Size, Width
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use AluOp, Op-Type as Op
+from Rattle.x64_theory.specs.Lemmas.Alu use xor_same
+from RattleLemmas.Memory use allowed, can_write
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Widths use w32, w64
+from RattleLemmas.Words use low_part, sign_extend
+from RattleTables.Table use IsIn
+from native.Nat use mod-eq_of_lt
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub slot_is_memory : (offset : ℕ) → IsMemory (operand_for (Place.Slot offset))
+slot_is_memory _ = (omega, omega, omega, λ _. refl)
+
+pub register_is_operand : (own : ℕ) → IsOperand (operand_for (Place.Register own))
+register_is_operand _ = inr (omega, refl, refl)
+
+-- ## Fetching
+
+is_fetched : {place : Symbols} {lines : List Line} {core : Core} {to word : ℕ} (from : Place)
+    → Reaches place lines core (Sets to word core)
+    → word ≡ word_at core from
+    → Reaches place lines core
+        λ new. Spares [ to ] core new × (IsMoved to from → register_word new to ≡ word_at core from)
+is_fetched _ ran same = reaches_less ran λ _ sets. (sets.spares, λ _. sets.has ∙ same)
+
+mod _ (to : ℕ) where
+  pub fetches_itself : Fetches to (Place.Register to) []
+  fetches_itself _ _ _ fits _ = reaches_now (spares_now [ to ] fits, λ _. refl)
+
+  pub fetches_nothing : (from : Place) → ¬ IsMoved to from → Fetches to from []
+  fetches_nothing _ stays _ _ _ fits _ =
+      reaches_now (spares_now [ to ] fits, λ moved. absurd (stays moved))
+
+  pub fetches_float : (own : ℕ)
+      → IsXmm to × IsXmm own
+      → Fetches to (Place.Register own) [ instruction (Op.Movaps (xmm to) (xmm own)) ]
+  fetches_float own are_floats place core _ fits _ =
+      is_fetched (Place.Register own)
+        (reaches_less (moves_float place core fits to are_floats.0 own)
+          λ _. vector_is_set are_floats.0)
+        (sym (float_register core own are_floats.1))
+
+  pub fetches_spilled_float : (offset : ℕ)
+      → IsXmm to
+      → Fetches to
+          (Place.Slot offset)
+          [ instruction
+              (Op.FloatLoad Float.F64 (xmm to) (mem_of (operand_for (Place.Slot offset)))) ]
+  fetches_spilled_float offset is_float place core _ fits (small, (inside, may)) =
+      let at = slot_address core offset small (omega only inside) in
+      is_fetched (Place.Slot offset)
+        (reaches_less
+          (loads_float place core fits to is_float Float.F64
+            (mem_of (operand_for (Place.Slot offset))) (rw at may))
+          λ _. vector_is_set is_float)
+        (rw at (mod-eq_of_lt (load_bytes-lt core.mem fits.2 8 _)))
+
+  mod _ (is_word : to < 16) where
+    pub fetches_word : (from : Place)
+        → IsWordOperand from
+        → Fetches to from [ instruction (Op.Mov Size.S64 (register to) (rm_of (operand_for from))) ]
+    fetches_word from is_operand place core _ fits can =
+        is_fetched from
+          (moves place core fits to is_word Size.S64 _
+            (finds_word core w64 from omega fits is_operand can))
+          refl
+
+    pub fetches_address : (offset : ℕ)
+        → offset < 2 ^ 32
+        → Fetches to
+            (Place.Frame offset)
+            [ instruction
+                (Op.Lea Size.S64 (register to) (mem_of (operand_for (Place.Slot offset)))) ]
+    fetches_address offset small place core _ fits _ =
+        is_fetched (Place.Frame offset) (takes_address place core fits to is_word Size.S64 _)
+          (rw (mod-eq_of_lt small))
+
+    pub fetches_zero :
+        Fetches to
+          (Place.Constant 0)
+          [ instruction
+              (Op.Alu AluOp.Xor Width.W32 (register to) (rm_of (operand_for (Place.Register to)))) ]
+    fetches_zero place core _ fits _ =
+        is_fetched (Place.Constant 0)
+          (computes place core fits to is_word AluOp.Xor Width.W32 _ tt
+            (finds_word core w32 (Place.Register to) omega fits is_word tt))
+          (rw (word_register core to is_word) (xor_same w32 _))
+
+    pub fetches_constant : (word : ℕ)
+        → word < 2 ^ 64
+        → Fetches to (Place.Constant word) [ instruction (Op.Const (register to) word) ]
+    fetches_constant word small place core _ fits _ =
+        is_fetched (Place.Constant word) (takes_constant place core fits to is_word word)
+          (mod-eq_of_lt small)
+
+    pub fetches_part : (own bytes : ℕ)
+        → own < 16
+        → IsSize bytes
+        → FetchesLow to
+            (Place.Register own)
+            bytes
+            [ instruction
+                (Op.Mov (size_of bytes) (register to) (rm_of (operand_for (Place.Register own)))) ]
+    fetches_part own bytes small is_size place core _ fits _ =
+        reaches_less
+          (moves place core fits to is_word (size_of bytes) _ (
+            finds_word core (size (size_of bytes)) (Place.Register own) (grind_qf only is_size) fits
+              small tt))
+          λ _ sets. (sets.spares,
+            λ _.
+              rw sets.has (elim is_size [ inl four ↦ rw four (omega only) | inr eight ↦ rw eight ]))
+
+pub fetches_low : (to bytes : ℕ) (from : Place) (lines : List Line)
+    → Fetches to from lines
+    → FetchesLow to from bytes lines
+fetches_low _ bytes _ _ fetches place core low_part fits can =
+    reaches_less (fetches place core low_part fits can)
+      λ _ (spares, has). (spares, λ moved. ap (λ word. word % 256 ^ bytes) (has moved))
+
+-- ## Storing
+
+pub holds_float : {to : Rm} {width scratch : ℕ} {from : Place}
+    → CanStore to width from scratch
+    → 16 ≤ holder from scratch
+    → IsSize width × IsXmm (holder from scratch)
+holds_float {width} {scratch} {from} can = by from can.is_storable can.is_apart.0
+  where
+    by : (it : Place)
+        → IsStorable width it
+        → scratch < 16
+        → 16 ≤ holder it scratch
+        → IsSize width × IsXmm (holder it scratch)
+    by (Place.Register _) (inl small) _ large = absurd omega
+    by (Place.Register _) (inr (small, is_size)) _ large = (is_size, (large, small))
+    by _ _ small large = absurd omega
+
+mod _ (to : Rm) (width : ℕ) where
+  pub stores_small : (word scratch : ℕ)
+      → (width ≡ 1) ⊎ (width ≡ 4) ⊎ (width ≡ 8) × (sign_extend w32 w64 (word % 2 ^ 32) ≡ word)
+      → StoresTo to width
+          (Place.Constant word)
+          scratch
+          [ instruction (Op.StoreImm (mem_of to) (imm_of width word)) ]
+  stores_small word scratch is_small place core _ fits (_, may) =
+      let less : (new : Core) → KeepsBut [] core new → KeepsBut [ scratch ] core new =
+        λ _ keeps. keeps_less [ scratch ] keeps λ _ never. absurd never in
+      let ran = stores_constant place core fits (mem_of to) (imm_of width word) in
+      elim is_small [
+        | inl one ↦
+            rw one (reaches_less (rw one at ran (rw one at may)) λ new it. (less new it.0, it.1))
+        | inr (inl four) ↦
+            rw four (reaches_less (rw four at ran (rw four at may)) λ new it. (less new it.0, it.1))
+        | inr (inr (eight, same)) ↦ rw eight (
+            reaches_less (rw eight at ran (rw eight at may))
+              λ new it. (less new it.0, rw same at it.1))
+      ]
+
+  abbrev StoresLow : (own : ℕ) → Line → Type 0
+  StoresLow own line =
+      (place : Symbols) (core : Core)
+      → IsWellFormed core
+      → allowed can_write core.perm width (address_in core to) ≡ true
+      → Reaches place [ line ] core
+          (Stored width (address_in core to) (register_word core own % 256 ^ width) core)
+
+  then_stores : (from : Place) (scratch : ℕ) (first : List Line) (line : Line)
+      → CanStore to width from scratch
+      → StoresLow (holder from scratch) line
+      → Holds from scratch first
+      → StoresTo to width from scratch (first ++ [ line ])
+  then_stores from scratch _ _ can last holds place core low_part fits (readable, may) =
+      reaches_then (holds place core low_part fits readable) λ middle (spares, has).
+        let apart : (own : ℕ) → ¬ (own ≡ scratch) → ¬ IsIn own (spent from scratch) =
+          λ own other is_in. elim (spent_is_scratch from scratch own is_in) [
+            | inl same ↦ other same
+            | inr never ↦ never
+          ] in
+        let same =
+          address_kept spares.0 to can.is_memory (apart to.base can.is_apart.1)
+            (inr (apart to.index can.is_apart.2)) in
+        reaches_less (last place middle spares.0.fits (rw (same, spares.0.rights) may)) λ _ stored.
+          (keeps_then spares.0 stored.0 λ _ never. absurd never,
+            rw (same, spares.1, has (is_moved from can.is_apart.0)) at stored.1)
+    where
+      is_moved : (it : Place) → scratch < 16 → IsMoved scratch it
+      is_moved (Place.Constant _) small = small
+      is_moved (Place.Frame _) small = small
+      is_moved _ _ = tt
+
+  pub then_stores_word : (from : Place) (scratch : ℕ) (first : List Line)
+      → CanStore to width from scratch
+      → holder from scratch < 16
+      → Holds from scratch first
+      → StoresTo to width from scratch (
+          first
+          ++ [ instruction
+                (Op.Store (width_of width) (mem_of to) (register (holder from scratch))) ])
+  then_stores_word from scratch first can small =
+      then_stores from scratch first _ can λ place core fits may.
+        let own = holder from scratch in
+        let ran = stores place core fits (width_of width) (mem_of to) own in
+        rw (word_register core own small) (elim can.is_width [
+          | inl one ↦ rw one (rw one at ran (rw one at may))
+          | inr (inl two) ↦ rw two (rw two at ran (rw two at may))
+          | inr (inr (inl four)) ↦ rw four (rw four at ran (rw four at may))
+          | inr (inr (inr eight)) ↦
+              rw (eight, mod-eq_of_lt (fits.0 own)) (rw eight at ran (rw eight at may))
+        ])
+
+  pub then_stores_float : (from : Place) (scratch : ℕ) (first : List Line)
+      → CanStore to width from scratch
+      → IsSize width × IsXmm (holder from scratch)
+      → Holds from scratch first
+      → StoresTo to width from scratch (
+          first
+          ++ [ instruction
+                (Op.FloatStore (float_of width) (mem_of to) (xmm (holder from scratch))) ])
+  then_stores_float from scratch first can (is_size, is_float) =
+      then_stores from scratch first _ can λ place core fits may.
+        let own = holder from scratch in
+        let ran = stores_float place core fits own (float_of width) (mem_of to) in
+        let whole = core.vec (own % 16) in
+        let four_bytes : whole % 2 ^ 64 % 256 ^ 4 ≡ whole % 2 ^ 32 = omega only in
+        let eight_bytes : whole % 2 ^ 64 % 256 ^ 8 ≡ whole % 2 ^ 64 = omega only in
+        rw (float_register core own is_float) (elim is_size [
+          | inl four ↦ rw (four, four_bytes) (rw four at ran (rw four at may))
+          | inr eight ↦ rw (eight, eight_bytes) (rw eight at ran (rw eight at may))
+        ])

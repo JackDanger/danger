@@ -1,0 +1,180 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An `async fn`'s pick is what its statements hide.
+
+use crate::functions::is_its_contract;
+use antt::Term;
+use base::Name;
+use descriptions::{bound_name, has_definitions, over_generics, word};
+use statements::{
+    Error, Feature, Library, Named, Selection, Slot, Sort, Summaries, Terms, logic, member_names,
+};
+use types::{ItemRef, OpaqueRef, TraitImplRef, TraitRef};
+
+pub fn has_a_pick(
+    function: ItemRef<'_>,
+    returned: OpaqueRef<'_>,
+    summaries: &Summaries,
+) -> Result<Term, Error> {
+    let mut all = Named::new();
+    if !returned.ty.is_impl_result() {
+        for (name, part) in pick(returned, false, summaries)? {
+            all.push(bound_name(name), part);
+        }
+    }
+
+    let mut contracts = Named::new().with("call", is_its_contract(function, summaries)?);
+    for found in returned.impls() {
+        for method in found.implementation.methods() {
+            contracts.push(
+                method.item().get().path().as_str(),
+                is_its_contract(method.item(), summaries)?,
+            );
+        }
+    }
+    Ok(all.with("contracts", contracts.into_record()).into_record())
+}
+
+/// The type itself, and then each impl's members.
+pub fn pick<'a>(
+    returned: OpaqueRef<'a>,
+    is_shown: bool,
+    summaries: &Summaries,
+) -> Result<Vec<(&'a str, Term)>, Error> {
+    let future = returned.ty.item();
+    let source = |field: &str| -> Result<Term, Error> {
+        let context = word("outside_calls").apply(variable("this-declarations"));
+        let whole = at_slots(future, "own-source", Selection::All, is_shown, summaries)?;
+        Ok(Term::let_in("this-context", context, Term::project(whole, field)))
+    };
+
+    let opaque = Named::new()
+        .with(
+            "Value",
+            at_slots(future, "Value", Selection::Values, is_shown, summaries)?,
+        )
+        .with(
+            "read",
+            Term::lambda(
+                "this-declarations",
+                Named::new()
+                    .with("these-regions", logic("no_regions"))
+                    .into_lets(source("decode")?),
+            ),
+        )
+        .with(
+            "name",
+            Term::lambda(
+                "this-declarations",
+                Term::lambda("these-regions", source("name")?),
+            ),
+        );
+
+    let mut parts = vec![("the-future", generic(future, opaque.into_record())?)];
+    for found in returned.impls() {
+        let name = found.implementation.item().name();
+        parts.push((name, members_of(found, summaries)?));
+    }
+    Ok(parts)
+}
+
+/// As the impl's statement has them.
+pub fn members_of(it: TraitImplRef<'_>, summaries: &Summaries) -> Result<Term, Error> {
+    let (item, mut members) = (it.implementation.item(), Named::new());
+    for name in &member_names(summaries, it.bound.of)? {
+        let all = at_slots(item, "members", Selection::Plain, false, summaries)?;
+        members.push(name, Term::project(all, name));
+    }
+    generic(item, members.with("is-large", logic("large")).into_record())
+}
+
+fn generic(item: ItemRef<'_>, body: Term) -> Result<Term, Error> {
+    over_generics(item, body)
+        .ok()
+        .ok_or(Error::Unsupported(Feature::OtherType))
+}
+
+/// A future that a real type shows finds its variables' lifetimes after its own.
+fn shown_life(future: ItemRef<'_>, path: &Vec<u32>) -> Term {
+    let paths = descriptions::life_paths(future);
+    let position = paths.iter().take_while(|it| **it != *path).count();
+    let index = position.saturating_add(future.generics().lifetimes().len());
+    variable("these-regions").apply(Term::Number(index as u64))
+}
+
+/// One of an item's statements, at the variables that its description has for the selected slots.
+fn at_slots(
+    item: ItemRef<'_>,
+    part: &str,
+    selection: Selection,
+    is_shown: bool,
+    summaries: &Summaries,
+) -> Result<Term, Error> {
+    let (mut terms, other) = (Terms::new(item)?, Terms::new(item)?);
+    let mut term = Library::Contracts.cite(item, part);
+    if selection.has_sources() {
+        term = term.apply(variable("this-declarations"));
+    }
+
+    for Slot {
+        name,
+        sort,
+        path,
+        ..
+    } in other.scope.slots() {
+        if !selection.has(*sort) {
+            continue;
+        }
+
+        term = term.apply(match sort {
+            Sort::Lifetime => variable("these-regions").apply(Term::Number(path[0] as u64)),
+            Sort::Type if selection.has_sources() => word("source_in")
+                .apply(variable("this-context"))
+                .apply(variable(&format!("{name}-type"))),
+            Sort::ByLifetimes if selection.has_sources() && has_definitions(item) => word(
+                "at_declarations",
+            ).apply(variable("this-declarations"))
+                .apply(variable(&format!("{name}-by_declarations"))),
+            Sort::ByLifetimes if selection.has_sources() => variable(
+                &format!("{name}-by_lifetimes"),
+            ),
+            Sort::Witness if name.ends_with("-witness") => variable(name).apply(variable(
+                "this-context",
+            )),
+            // A family's table.
+            Sort::Witness => Term::project(variable(name), "witness"),
+            Sort::HiddenLifetime if is_shown => shown_life(item, path),
+            Sort::HiddenLifetime => variable(&format!("{name}-region")).apply(variable(
+                "this-context",
+            )),
+            Sort::Members => {
+                let own = terms.scope.own();
+                let witness = terms.scope.follow(path, &own)?;
+                repacked(summaries, terms.scope.bound_of(&witness)?.0, name)?
+            }
+            Sort::Contract => {
+                let own = terms.scope.own();
+                match terms.subject_at(&other.scope, path, &own)?.as_bound() {
+                    Some((of, _)) => repacked(summaries, of, name)?,
+                    None => variable(name),
+                }
+            }
+            _ => variable(name),
+        });
+    }
+    Ok(term)
+}
+
+/// A description's members of a trait, as its statement has them.
+fn repacked(summaries: &Summaries, of: TraitRef<'_>, name: &str) -> Result<Term, Error> {
+    let mut members = Named::new();
+    for member in &member_names(summaries, of)? {
+        members.push(member, Term::project(variable(name), member));
+    }
+    Ok(members.with("is-large", logic("large")).into_record())
+}
+
+fn variable(name: &str) -> Term {
+    Term::Variable(Name::new(name))
+}

@@ -1,0 +1,244 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The step that runs a program's MIR.
+
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::header::Kind;
+use cli::{disk, messages, steps};
+use codegen::Unit;
+use interpreter::{Exploration, Options, Program, Refinement, UnwindFacts, Verdict};
+use mir_library::Foreign;
+use std::io::Write;
+use std::time::Instant;
+
+#[never_panics]
+#[unconfined]
+pub fn run(arguments: &Arguments<'_>) -> Result<(), String> {
+    let (mut units, mut foreign) = (Vec::new(), Vec::new());
+    for path in &arguments.inputs {
+        let (_, (unit, own)) = disk::read_with_limits::<(Unit, Foreign)>(
+            path,
+            Kind::Mir,
+            arguments.limits,
+        )?;
+        foreign.append(&mut own.names().to_vec());
+        units.push(unit);
+    }
+
+    steps::check_ids(&units, arguments.crate_name)?;
+    for each in &units {
+        crate::foreign::check_ids(each, &foreign)?;
+    }
+
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let lowered_mark = ItemId::root(arguments.crate_name).child("__dg_total");
+    let model_hook = item_path(arguments.crate_name, MODEL_HOOK);
+    let (mut program, mut has_main) = (Program::new(arguments.limits), false);
+    let (mut is_lowered, mut has_model_hook) = (false, false);
+    for unit in &units {
+        for function in unit.functions() {
+            is_lowered |= function.id() == lowered_mark
+                || function.name().as_str().rsplit("::").next() == Some("__dg_total");
+            has_model_hook |= function.id() == model_hook;
+            has_main |= function.id() == main && can_be_main(&function.item().get());
+            program.add_function(
+                function.id(),
+                function.name().as_str(),
+                function.item().clone(),
+            );
+        }
+        for declaration in unit.declarations() {
+            program.add_declaration(declaration.id(), declaration.item().clone());
+        }
+    }
+
+    if arguments.unwinds {
+        program.set_unwind_facts(unwind_facts(&arguments.inputs)?);
+    }
+
+    if !has_main {
+        return Err(format!(
+            "error: {}",
+            messages::no_main(&format!("{}::main", arguments.crate_name))
+        ));
+    }
+
+    let mut options = Options::new();
+    options.has_inputs = true;
+    options.system_calls = runtime::system_call_names();
+    options.limits = arguments.effort();
+    options.seed = arguments.seed.unwrap_or(0);
+    options.models_heap = arguments.models_heap.unwrap_or(is_lowered);
+    if arguments.explores {
+        let model = (is_lowered && has_model_hook).then_some(model_hook);
+        return explore(arguments, &program, main, &options, model, is_lowered);
+    }
+    let run = program.run(main, &[], &options);
+    std::io::stdout().write_all(run.stdout()).map_err(
+        |error| format!("error: can't print the program's output: {error}"),
+    )?;
+    std::io::stderr().write_all(run.stderr()).map_err(
+        |error| format!("error: can't print the program's errors: {error}"),
+    )?;
+    disk::write(arguments.output, format!("{run}\n").as_bytes())
+}
+
+#[never_panics]
+#[unconfined]
+fn explore(
+    arguments: &Arguments<'_>,
+    program: &Program,
+    main: ItemId,
+    options: &Options,
+    model: Option<ItemId>,
+    is_lowered: bool,
+) -> Result<(), String> {
+    let mut exploration = Exploration::new();
+    exploration.model = model;
+    exploration.is_fine = arguments.is_fine;
+    exploration.is_sequential = arguments.is_sequential;
+    exploration.by_replay = arguments.by_replay;
+    exploration.is_profiled = arguments.is_profiled;
+    exploration.is_depth_first = arguments.is_depth_first;
+    exploration.max_preemptions = arguments.max_preemptions.map(|most| most.min(u32::MAX as u64) as u32);
+    if let Some(crates) = arguments.opaque {
+        exploration.opaque = crates.split(',').map(|name| format!("{name}::")).collect();
+    }
+    if let Some(most) = arguments.max_waiting {
+        exploration.max_waiting = most.min(u32::MAX as u64) as usize;
+    } else if options.models_heap {
+        exploration.max_waiting = 1 << 15;
+    }
+    if let Some(most) = arguments.max_states {
+        exploration.max_states = most;
+    }
+    for path in &arguments.invariants {
+        let item = path.rsplit("::").next().unwrap_or(*path);
+        if model.is_some() && item.starts_with("__dg_invariant__") {
+            continue;
+        }
+        exploration
+            .invariants
+            .push((String::from(*path), item_path(arguments.crate_name, path)));
+    }
+    for pair in &arguments.properties {
+        let Some((p, q)) = pair.split_once(',') else {
+            return Err(format!("error: --leads-to takes two functions, P,Q, not `{pair}`"));
+        };
+        let p_id = item_path(arguments.crate_name, p);
+        let q_id = item_path(arguments.crate_name, q);
+        exploration.properties.push((format!("{p} ~> {q}"), p_id, q_id));
+    }
+    for triple in &arguments.refinements {
+        let paths: Vec<&str> = triple.split(',').collect();
+        let [map, init, next] = paths[..] else {
+            return Err(format!("error: --refines takes three functions, MAP,INIT,NEXT, not `{triple}`"));
+        };
+        exploration.refinements.push(Refinement {
+            name: format!("{map} refines {init},{next}"),
+            map: item_path(arguments.crate_name, map),
+            init: item_path(arguments.crate_name, init),
+            next: item_path(arguments.crate_name, next),
+        });
+    }
+    for path in &arguments.persistence {
+        let id = item_path(arguments.crate_name, path);
+        exploration.persistence.push((format!("eventually always {path}"), id));
+    }
+    exploration.fair = arguments.fair.map(|names| names.split(',').map(String::from).collect());
+    exploration.reduces = is_lowered && !arguments.no_reduction;
+    exploration.ignores_main = is_lowered;
+    exploration.strong = arguments.strong.map_or(Vec::new(), |names| names.split(',').map(String::from).collect());
+    exploration.daemons = arguments.daemons.map_or(Vec::new(), |names| names.split(',').map(String::from).collect());
+    exploration.state = arguments.state.map(|path| item_path(arguments.crate_name, path));
+    if let Some(words) = arguments.replay {
+        exploration.replay = Some(parse_script(words)?);
+    }
+
+    let started = Instant::now();
+    let explored = program.explore(main, options, &exploration);
+    let seconds = started.elapsed().as_secs_f64();
+    let word = match explored.verdict {
+        Verdict::Pass => "PASS",
+        Verdict::Fail => "FAIL",
+        Verdict::Incomplete => "INCOMPLETE",
+    };
+    let rate = if seconds > 0.0 {
+        explored.states as f64 / seconds
+    } else {
+        0.0
+    };
+    let summary = format!(
+        "{}\nRESULT: {word}, {} states, {} transitions, {} statements, in {seconds:.2}s ({rate:.0} states/s)\n",
+        explored.report, explored.states, explored.transitions, explored.statements
+    );
+    std::io::stdout().write_all(summary.as_bytes()).map_err(
+        |error| format!("error: can't print the exploration: {error}"),
+    )?;
+    disk::write(arguments.output, format!("{word}\n").as_bytes())?;
+    match explored.verdict {
+        Verdict::Pass => Ok(()),
+        Verdict::Fail => Err(String::from("error: the exploration found a violation")),
+        Verdict::Incomplete => Err(String::from("error: the exploration reached its bound")),
+    }
+}
+
+/// The facts that `rattle mir --panic unwind` wrote beside each crate's MIR, which give a panic
+/// the unwind meaning.
+#[never_panics]
+#[unconfined]
+fn unwind_facts(inputs: &[&str]) -> Result<UnwindFacts, String> {
+    let mut facts = UnwindFacts::new();
+    for path in inputs {
+        let facts_path = format!("{path}.unwind");
+        let text = std::fs::read_to_string(facts_path.as_str()).map_err(|error| {
+            format!("error: `--panic unwind` runs MIR from `rattle mir --panic unwind`, which writes {facts_path}: {error}")
+        })?;
+        facts.add(&text).map_err(|error| format!("error: {facts_path}: {error}"))?;
+    }
+    Ok(facts)
+}
+
+/// `a::b::c` names an item from its crate's root, and a bare name one in the crate being run.
+/// What a model build of a Danger program publishes its invariants through.
+const MODEL_HOOK: &str = "std::danger::model::violated";
+
+#[never_panics]
+fn item_path(crate_name: &str, path: &str) -> ItemId {
+    let mut names = path.split("::");
+    let first = names.next().unwrap_or(crate_name);
+    let mut id = if path.contains("::") {
+        ItemId::root(first)
+    } else {
+        ItemId::root(crate_name).child(first)
+    };
+    for name in names {
+        id = id.child(name);
+    }
+    id
+}
+
+#[never_panics]
+fn parse_script(words: &str) -> Result<Vec<u32>, String> {
+    let mut picks = Vec::new();
+    for word in words.split(',') {
+        if word.is_empty() {
+            continue;
+        }
+        match word.trim().parse::<u32>() {
+            Ok(pick) => picks.push(pick),
+            Err(_) => return Err(format!("error: `{word}` in --replay isn't a pick")),
+        }
+    }
+    Ok(picks)
+}
+
+#[never_panics]
+fn can_be_main(function: &mir::Function<'_>) -> bool {
+    function.generics.parameter_count == 0
+        && function.parameters.len() == 0
+        && matches!(function.result, mir::Ty::Int(mir::IntTy::U8))
+}

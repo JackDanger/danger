@@ -1,0 +1,350 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One step backward, part by part.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.specializer_passes.specs.Compacts use is_storage
+from Rattle.specializer_passes.specs.Lemmas.Marking.Stable use
+    Change, aims, end_aims, end_kinds, next_here, next_later, still_empty, still_holds,
+    still_unread, with_next
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+from Rattle.specializer_passes.specs.Marking use
+    Always, Cleared, Holds, IsAfterCase, IsClean, IsDead, IsDeadArm, IsEmpty, IsIdle, IsMarkable,
+    IsNear, IsOpen, IsOutermost, IsUnread, IsUnstored, Marking, Spans, State, row
+from Rattle.specializer_passes.specs.Nested use IsEnd, c_at, op_at
+from Rattle.specializer_rules.specs.Building use is_target
+from RattleSpecializer.Code use Listing, Op, Store
+from native.Bool use ltb
+from std.Bool use false, true, true≢false
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (store : Store) (listing : Listing) (floor count : ℕ)
+    (shape : IsMarkable store listing floor count) where
+  abbrev op : ℕ → Op
+  op = op_at listing
+
+  abbrev c : ℕ → ℕ
+  c = c_at listing
+
+  -- What is open before an instruction is open after it, unless it ends there.
+  pub open_after : (kind : Op) (here start end : ℕ)
+      → ¬ (end ≡ here)
+      → IsOpen store listing kind here start end
+      → IsOpen store listing kind (suc here) start end
+  open_after _ _ _ _ other (is, closed, begun, lasts) =
+      (is, closed, omega begun, grind_qf only (lasts, other))
+
+  pub open_before : (kind : Op) (here start end : ℕ)
+      → ¬ (op here ≡ kind)
+      → IsOpen store listing kind (suc here) start end
+      → IsOpen store listing kind here start end
+  open_before _ here start _ other (is, closed, begun, lasts) =
+      let differ : ¬ (start ≡ here) = λ same. other (ap op (sym same) ∙ is) in
+      (is, closed, grind_qf only (begun, differ), omega lasts)
+
+  pub switch_goes_on : (here start end : ℕ)
+      → ¬ (op here ≡ Op.end_switch)
+      → IsOpen store listing Op.switch here start end
+      → IsOpen store listing Op.switch (suc here) start end
+  switch_goes_on here start end other it =
+      open_after Op.switch here start end
+        (λ same. other (ap op (sym same) ∙ (end_kinds shape.nested start end it.1).1 it.0)) it
+
+  pub loop_goes_on : (here start end : ℕ)
+      → ¬ (op here ≡ Op.end_loop)
+      → IsOpen store listing Op.loop here start end
+      → IsOpen store listing Op.loop (suc here) start end
+  loop_goes_on here start end other it =
+      open_after Op.loop here start end
+        (λ same. other (ap op (sym same) ∙ (end_kinds shape.nested start end it.1).0 it.0)) it
+
+  pub spans_less : (target high lower : ℕ) {low : ℕ}
+      → lower ≤ high
+      → Spans store listing low high target
+      → Spans store listing low lower target
+  spans_less _ _ _ order it = record {
+    kind = it.kind;
+    begun = it.begun;
+    end = it.end;
+    is_end = it.is_end;
+    reaches = omega (order, it.reaches);
+  }
+
+  from_here :
+      (P : ℕ → Type 0) (here site : ℕ) → here ≤ site → P here → (here < site → P site) → P site
+  from_here P here site p now later =
+      by_cases (ltb here site) (λ q. later (grind_qf only q))
+        λ q. let same : here ≡ site = grind_qf only (p, q) in subst P same now
+
+  mod _ (old new : State) (here : ℕ) (before : Marking store listing old count (suc here))
+      (change : Change listing old new here) where
+    abbrev nexts : ℕ → Option ℕ
+    nexts = with_next before.nexts here new.next
+
+    abbrev pub Heads : State → (position : ℕ) → Type 0
+    Heads it position =
+        (target : ℕ)
+        → it.next ≡ some target
+        → target < position × Spans store listing target position target
+
+    pub so_far :
+        ¬ (op here ≡ Op.end_loop) → (old.next ≡ before.nexts (suc here)) × Heads old (suc here)
+    so_far other = elim before.current [
+      | inl it ↦ it
+      | inr (end, is, kind, _) ↦
+          let same : here ≡ end = omega is in absurd (other (ap op same ∙ kind))
+    ]
+
+    -- `next` stays, at an instruction that isn't its target.
+    pub heads_on :
+        ¬ (op here ≡ Op.end_loop)
+        → ((target : ℕ) → old.next ≡ some target → ¬ (target ≡ here))
+        → new.next ≡ old.next
+        → Heads new here
+    heads_on other apart same target is =
+        let (early, spans) = (so_far other).1 target (sym same ∙ is) in
+        (grind_qf only (early, apart target (sym same ∙ is)), spans_less target _ here omega spans)
+
+    pub not_a_target :
+        ¬ (op here ≡ Op.end_loop)
+        → is_target (op here) ≡ false
+        → (target : ℕ) → old.next ≡ some target
+        → ¬ (target ≡ here)
+    not_a_target other plain target is same =
+        true≢false
+          (sym ((so_far other).1 target is).1.kind ∙ ap (λ n. is_target (op n)) same ∙ plain)
+
+    -- ### Stores
+
+    abbrev pub KeepsNotes : Type 0
+    KeepsNotes =
+        (old.lacks_store ≡ true → new.lacks_store ≡ true)
+        × ((storage : ℕ)
+            → op storage ≡ Op.storage
+            → old.leads storage ≡ none
+            → (new.lacks_store ≡ true)
+              ⊎ ((new.leads storage ≡ none) × (storage ≡ here → new.used here ≡ false)))
+
+    still_unstored :
+        KeepsNotes
+        → (storage : ℕ) → IsUnstored store listing old (suc here) storage
+        → IsUnstored store listing new here storage
+    still_unstored notes _ (small, kind, inl lacks) = (small, kind, inl (notes.0 lacks))
+    still_unstored notes storage (small, kind, inr (noted, unused)) = (small, kind,
+        elim (notes.1 storage kind noted) [
+          | inl lacks ↦ inl lacks
+          | inr (still, own) ↦ inr (still,
+              λ p.
+                by_cases (ltb here storage)
+                  (λ q.
+                    let past : here < storage = grind_qf only q in
+                    change.later storage past ∙ unused past)
+                  λ q.
+                    let same : storage ≡ here = grind_qf only (p, q) in ap new.used same ∙ own same)
+        ])
+
+    -- ### Switches
+
+    abbrev pub IsCleared : Type 0
+    IsCleared =
+        (start end : ℕ)
+        → IsOpen store listing Op.switch here start end
+        → IsClean store listing new here start
+        → Cleared store listing new nexts here start end
+
+    pub needed_here : new.is_needed ≡ true → IsCleared
+    needed_here needed _ _ _ clean = absurd (true≢false (sym needed ∙ clean.0))
+
+    pub open_leads : (start end : ℕ)
+        → IsOpen store listing Op.switch (suc here) start end
+        → new.leads start ≡ old.leads start
+    open_leads start end (is, closed, _, lasts) =
+        rw (sym closed.1)
+          (change.aimed end lasts (end_aims shape.nested start end closed (ap is_storage is)))
+
+    pub near_again : (start end : ℕ) (goal : Option ℕ)
+        → IsOpen store listing Op.switch (suc here) start end
+        → IsNear store listing old start goal
+        → IsNear store listing new start goal
+    near_again start end _ it near = rw (open_leads start end it) near
+
+    pub empty_further : (start end : ℕ)
+        → IsOpen store listing Op.switch (suc here) start end
+        → IsIdle store listing new here
+        → ((op here ≡ Op.case) × (c here ≡ start)
+            → (before.nexts (suc here) ≡ old.leads start) ⊎ IsDeadArm store listing here)
+        → IsEmpty store listing old before.nexts start end (suc here)
+        → IsEmpty store listing new nexts start end here
+    empty_further start end it idle arm empty =
+        let leads = open_leads start end it in
+        let later =
+          still_empty store listing floor shape.orderly old new here change before.nexts nexts
+            (next_later before.nexts here new.next) start end (suc here) omega leads empty in
+        record {
+          idle = λ site p q.
+              by_cases (ltb here site) (λ r. later.idle site (grind_qf only r) q)
+                λ r. let same : site ≡ here = grind_qf only (p, r) in rw same idle;
+          arms = λ site p is.
+              by_cases (ltb here site) (λ r. later.arms site (grind_qf only r) is)
+                λ r.
+                  let same : site ≡ here = grind_qf only (p, r) in
+                  rw (same, next_later before.nexts here new.next (suc here) omega, leads)
+                    (arm (rw same at is));
+        }
+
+    -- The instruction is no part of a switch's frame, and goes.
+    pub cleared_further :
+        ¬ (op here ≡ Op.switch) × ¬ (op here ≡ Op.end_switch) × ¬ (op here ≡ Op.case)
+        → (new.is_needed ≡ false → old.is_needed ≡ false)
+        → ((switch : ℕ) → new.outer switch ≡ old.outer switch)
+        → (new.is_needed ≡ false → IsIdle store listing new here)
+        → ((start end : ℕ)
+            → IsOpen store listing Op.switch here start end
+            → IsNear store listing old start old.next
+            → IsNear store listing old start new.next ⊎ IsAfterCase store listing here)
+        → IsCleared
+    cleared_further plain needed outer idle near start end it clean =
+        let was = switch_goes_on here start end plain.1 it in
+        let earlier = before.clean start end was (needed clean.0,
+          λ inner last p q.
+            sym (outer inner)
+            ∙ clean.1 inner last (open_before Op.switch here inner last plain.0 p) q) in
+        record {
+          empty =
+              empty_further start end was (idle clean.0) (λ p. absurd (plain.2 p.0)) earlier.empty;
+          near = elim earlier.near [
+            | inl close ↦ elim (near start end it close) [
+              | inl p ↦ inl (near_again start end new.next was p)
+              | inr p ↦ inr p
+            ]
+            | inr (case, is, kind, _) ↦
+                let same : here ≡ case = omega is in absurd (plain.2 (ap op same ∙ kind))
+          ];
+          inner = λ other last p q.
+              near_again start end _ was
+                let outer_too = switch_goes_on here other last plain.1 p in
+                  rw (open_leads other last outer_too) (earlier.inner other last outer_too q);
+        }
+
+    -- ### Loops and variables
+
+    pub same_loops :
+        ¬ (op here ≡ Op.end_loop)
+        → ((first : ℕ) → old.loop ≡ some first → ¬ (first ≡ here))
+        → (new.loop ≡ old.loop) × (new.loop_end ≡ old.loop_end)
+        → IsOutermost store listing new here new.loop
+    same_loops other apart same = by_loop new.loop (sym same.0)
+      where
+        by_loop : (found : Option ℕ) → old.loop ≡ found → IsOutermost store listing new here found
+        by_loop none p = λ start end it.
+            subst (IsOutermost store listing old (suc here)) p before.loops start end
+              (loop_goes_on here start end other it)
+        by_loop (some first) p =
+            let ((is, closed, begun, lasts), outermost) =
+              subst (IsOutermost store listing old (suc here)) p before.loops in
+            (rw same.1 (is, closed, grind_qf only (begun, apart first p), omega lasts),
+              λ start end it. outermost start end (loop_goes_on here start end other it))
+
+    abbrev pub StaysDead : Type 0
+    StaysDead =
+        (number : ℕ)
+        → (old.is_stale ≡ true) ⊎ ((old.read number ≡ false) × (old.dropped_in number ≡ old.loop))
+        → (new.is_stale ≡ true) ⊎ ((new.read number ≡ false) × (new.dropped_in number ≡ new.loop))
+
+    abbrev pub AreDead : Type 0
+    AreDead =
+        (site : ℕ)
+        → here < site
+        → op site ≡ Op.set
+        → IsDead store listing old (suc here) site
+        → IsDead store listing new here site
+
+    pub unread_further : (site : ℕ)
+        → ((start end : ℕ)
+            → IsOpen store listing Op.loop site start end
+            → suc here ≤ start × IsUnread store listing old (c site) start)
+        → (start end : ℕ) → IsOpen store listing Op.loop site start end
+        → here ≤ start × IsUnread store listing new (c site) start
+    unread_further site each start end it =
+        let (late, unread) = each start end it in
+        (omega late,
+          still_unread store listing floor shape.orderly old new here change _ start late unread)
+
+    pub same_dead : (new.loop ≡ old.loop) × (new.loop_end ≡ old.loop_end) → StaysDead → AreDead
+    same_dead same stays site order _ dead = record {
+      later =
+          still_unread store listing floor shape.orderly old new here change _ site order
+            dead.later;
+      around = elim dead.around [
+        | inl (within, why) ↦ inl (rw (same.0, same.1) within, stays (c site) why)
+        | inr (outside, each) ↦
+            inr (λ p. outside (rw (same.0, same.1) at p), unread_further site each)
+      ];
+    }
+
+    -- ### The whole
+
+    pub advance :
+        Always store listing new count
+        → Holds store listing new nexts here (op here)
+        → Heads new here
+        → ((start target : ℕ)
+            → IsEnd listing start here
+            → is_storage (op start) ≡ false
+            → new.leads start ≡ some target
+            → Spans store listing start here target)
+        → KeepsNotes
+        → (op here ≡ Op.store
+            → new.used here ≡ false
+            → IsUnstored store listing new here (row store listing here).a)
+        → IsCleared
+        → IsOutermost store listing new here new.loop
+        → AreDead
+        → (op here ≡ Op.set → new.used here ≡ false → IsDead store listing new here here)
+        → Marking store listing new count here
+    advance always holds heads aimed notes unstored clean loops dead dies = record {
+      nexts = nexts;
+      is_inside = omega before.is_inside;
+      always = always;
+      last = next_later before.nexts here new.next _ before.is_inside ∙ before.last;
+      settled = λ site p inside.
+          from_here (λ n. Holds store listing new nexts n (op n)) here site p holds
+            λ q.
+              still_holds store listing floor shape.orderly old new here change before.nexts nexts
+                (next_later before.nexts here new.next) site q (op site) refl
+                (before.settled site q inside);
+      current = inl (sym (next_here before.nexts here new.next), heads);
+      aims = λ start end target p.
+          from_here
+            (λ n.
+              IsEnd listing start n
+              → is_storage (op start) ≡ false
+              → new.leads start ≡ some target
+              → Spans store listing start n target)
+            here end p (aimed start target)
+            λ q closed other leads. before.aims start end target q closed other (
+              ap old.leads (sym closed.1)
+              ∙ sym (change.aimed end q (end_aims shape.nested start end closed other))
+              ∙ ap new.leads closed.1
+              ∙ leads);
+      stores = λ site p.
+          from_here
+            (λ n.
+              op n ≡ Op.store
+              → new.used n ≡ false
+              → IsUnstored store listing new here (row store listing n).a)
+            here site p unstored
+            λ q is unused.
+              still_unstored notes _ (before.stores site q is (sym (change.later site q) ∙ unused));
+      clean = clean;
+      loops = loops;
+      sets = λ site p.
+          from_here (λ n. op n ≡ Op.set → new.used n ≡ false → IsDead store listing new here n) here
+            site p dies
+            λ q is unused.
+              dead site q is (before.sets site q is (sym (change.later site q) ∙ unused));
+    }

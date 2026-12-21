@@ -1,0 +1,97 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Holding more changes no step of a program, unless it was stuck.
+--
+-- `allows_more` follows `Monotone.antt` in `o3_refinement`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, calls, copies, goes, halts, meaning, move, or_stuck, perform, reads, returns,
+    writes
+from Rattle.flat_ir.specs.Program use Placement, Program
+from Rattle.o3_interface.specs.Held use Held, IsMonotone, holding, memory_of, rank, ◌≼◌
+from Rattle.wide_run.specs.Run use Bytes, Mem, Space, go, load, perm_of, store, stuck
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev GrowsWithRank : (Permission → Bool) → Type 0
+GrowsWithRank can =
+    (low high : Permission) → rank low ≤ rank high → can low ≡ true → can high ≡ true
+
+reading_grows : GrowsWithRank can_read
+reading_grows low high order can = grind_qf
+
+writing_grows : GrowsWithRank can_write
+writing_grows low high order can = grind_qf
+
+mod _ (space : Space) (held more : Held) (grows : held ≼ more) (contents : Bytes) where
+  abbrev small : Mem
+  small = memory_of space held contents
+
+  abbrev large : Mem
+  large = memory_of space more contents
+
+  allows_more : (can : Permission → Bool)
+      → GrowsWithRank can
+      → (count start : ℕ) → allowed can (perm_of small) count start ≡ true
+      → allowed can (perm_of large) count start ≡ true
+  unfolding allowed
+  allows_more _ _ zero _ _ = refl
+  allows_more can with_rank (suc count) start all =
+      let order : rank (perm_of small start) ≤ rank (perm_of large start) =
+        grind_qf only (grows start) in
+      let first = with_rank (perm_of small start) (perm_of large start) order (grind_qf only all) in
+      rw (first, allows_more can with_rank count (suc start) (grind_qf only all))
+
+  abbrev IsKept : Move → Type 0
+  IsKept it =
+      (perform it small ≡ stuck) ⊎ (perform it large ≡ holding space more (perform it small))
+
+  by_cases : (test : Bool) → (test ≡ false) ⊎ (test ≡ true)
+  by_cases false = inl refl
+  by_cases true = inr refl
+
+  after_reading : (found : Option State)
+      → let then = λ (m : Mem). or_stuck (found >>= λ later. some (go (λ _. later) m)) in
+        (then small ≡ stuck) ⊎ (then large ≡ holding space more (then small))
+  after_reading none = inl refl
+  after_reading (some _) = inr refl
+
+  writing : (size address bits : ℕ) (later : State) → IsKept (writes size address bits later)
+  unfolding store
+  writing size address _ _ = elim (by_cases (allowed can_write (perm_of small) size address)) [
+    | inl refused ↦ inl (rw refused)
+    | inr may ↦ inr (rw (may, allows_more can_write writing_grows size address may))
+  ]
+
+  is_kept : (it : Move) → IsKept it
+  unfolding load
+  is_kept halts = inl refl
+  is_kept (goes _) = inr refl
+  is_kept (reads size address next) =
+      elim (by_cases (allowed can_read (perm_of small) size address)) [
+        | inl refused ↦ inl (rw refused)
+        | inr may ↦
+            rw (may, allows_more can_read reading_grows size address may)
+              (after_reading (next (load_bytes contents size address)))
+      ]
+  is_kept (writes size address bits later) = writing size address bits later
+  is_kept (copies size from to later) =
+      elim (by_cases (allowed can_read (perm_of small) size from)) [
+        | inl refused ↦ inl (rw refused)
+        | inr may ↦
+            rw (may, allows_more can_read reading_grows size from may)
+              (writing size to (load_bytes contents size from) later)
+      ]
+  is_kept (calls _ _ _) = inr refl
+  is_kept (returns _) = inr refl
+
+pub meaning_is_monotone :
+    (program : Program) (placement : Placement) → IsMonotone (meaning program placement)
+meaning_is_monotone program placement space held more now bytes grows =
+    is_kept space held more grows bytes (move program placement now space.symbol)

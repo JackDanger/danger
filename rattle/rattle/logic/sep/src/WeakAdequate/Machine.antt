@@ -1,0 +1,175 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Operations use
+    AtomicOp, Invocation, Request, RequestAnswer, atomic, call, on_world, spawn
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use FunctionId, acquire_release
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Pointer, Value
+from RattleMachine.Fairness use passed_over
+from RattleMachine.History use Message, learn
+from RattleMachine.Machine use Outcome, faulted
+from RattleMachine.Thread use Caller, Computation, calls, returns
+from RattleMachine.Weak use
+    Extra, FenceKind, Relaxing, enter_relaxed, fence_step, gain, leave, perform_relaxed, relaxed_access,
+    relaxed_fence, relaxed_here, unobserved, after_request as after_extra
+from RattleMachine.World use RequestChoice, World, atomic_answer, perform
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, undefined
+from RattleSep.Adequate.Machine use
+    Root, State, StepBy, Thread, after_request, at_node, halted, live, missed_by, moves, new_thread,
+    only_sleeps, performs_request, sets_back, spawns_thread, violates
+from RattleTrees.Tree use op, ret, root
+from RattleTriples.Outside use Outside, is_setback
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data WeakState : Type 0 where
+  weak_live : List Thread → World → Extra → WeakState
+  weak_halted : Outcome → List Event → WeakState
+
+abbrev pub lift : State → Extra → WeakState
+lift (live threads w) extra = weak_live threads w extra
+lift (halted how trace) _ = weak_halted how trace
+
+abbrev pub weak_trace_of : WeakState → List Event
+weak_trace_of (weak_live _ w _) = w.trace
+weak_trace_of (weak_halted _ trace) = trace
+
+abbrev pub ordinary : {program : Program} {threads : List Thread} {w : World} {me : ThreadId}
+    {thread : Thread} {after : State} → StepBy program threads w me thread after → Bool
+ordinary (moves (calls _ _ _)) = false
+ordinary (moves (returns _ _ _)) = false
+ordinary (performs_request _ _ _ _ _ _ _) = false
+ordinary (violates _ _ _ _ _) = false
+ordinary (spawns_thread _ _ _) = false
+ordinary _ = true
+
+abbrev pub relaxed_request : AtomicOp → Pointer → ℕ → Request
+relaxed_request o pointer size = atomic acquire_release o pointer size
+
+pub data WeakStepBy (program : Program) (relaxing : FunctionId → Option Relaxing)
+    (threads : List Thread) (w : World) (extra : Extra) (me : ThreadId) : Thread → WeakState → Type 0 where
+  w_lifts : {thread : Thread} {after : State} (step : StepBy program threads w me thread after)
+      → ordinary step ≡ true
+      → WeakStepBy program relaxing threads w extra me thread (lift after extra)
+  w_calls :
+      (callee : Callee) (arguments : List Value) (result : Concrete) (next : Caller) (callers : List Caller)
+      → relaxing callee.id ≡ none
+      → WeakStepBy program relaxing threads w extra me
+          (at_node (op (inr (call callee arguments result)) next) callers)
+          (weak_live
+            (set threads me (at_node (root (enter program (call callee arguments result))) (next ∷ callers)))
+            w extra)
+  w_calls_relaxed :
+      (callee : Callee) (arguments : List Value) (result : Concrete) (next : Caller) (callers : List Caller)
+      → relaxing callee.id ≡ some relaxed_access
+      → WeakStepBy program relaxing threads w extra me
+          (at_node (op (inr (call callee arguments result)) next) callers)
+          (weak_live
+            (set threads me (at_node (root (enter program (call callee arguments result))) (next ∷ callers)))
+            w (enter_relaxed me (suc (length callers)) extra))
+  w_fences :
+      (callee : Callee) (arguments : List Value) (result : Concrete) (next : Caller) (callers : List Caller)
+      (kind : FenceKind)
+      → relaxing callee.id ≡ some (relaxed_fence kind)
+      → WeakStepBy program relaxing threads w extra me
+          (at_node (op (inr (call callee arguments result)) next) callers)
+          (weak_live
+            (set threads me (at_node (root (enter program (call callee arguments result))) (next ∷ callers)))
+            (fence_step kind me (w, extra)).0 (fence_step kind me (w, extra)).1)
+  w_returns : (value : Value) (caller : Caller) (callers : List Caller)
+      → WeakStepBy program relaxing threads w extra me
+          (at_node (ret value) (caller ∷ callers))
+          (weak_live (set threads me (at_node (root (caller value)) callers)) w
+            (leave me (length callers) extra))
+  w_performs :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request) (answer : RequestAnswer request) (after : World)
+      → relaxed_here extra me callers request ≡ false
+      → unobserved extra me (RattleMachine.Weak.passed_over request choice w) ≡ true
+      → perform program.declarations.target me request choice w ≡ done (answer, after)
+      → WeakStepBy program relaxing threads w extra me
+          (at_node (op (inl (on_world request)) next) callers)
+          (weak_live (set threads me (after_request request (root (next answer)) callers)) after
+            (after_extra me request choice w extra))
+  w_violates :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request)
+      → relaxed_here extra me callers request ≡ false
+      → unobserved extra me (RattleMachine.Weak.passed_over request choice w) ≡ true
+      → perform program.declarations.target me request choice w ≡ undefined
+      → WeakStepBy program relaxing threads w extra me
+          (at_node (op (inl (on_world request)) next) callers)
+          (weak_halted faulted w.trace)
+  w_relaxed :
+      (o : AtomicOp) (pointer : Pointer) (size : ℕ)
+      (next : RequestAnswer (relaxed_request o pointer size) → Computation) (callers : List Caller)
+      (age : ℕ) (answer : Bytes) (after : World) (after_extra : Extra)
+      → relaxed_here extra me callers (relaxed_request o pointer size) ≡ true
+      → perform_relaxed program.declarations.target me extra o pointer size age w
+        ≡ done (answer, (after, after_extra))
+      → WeakStepBy program relaxing threads w extra me
+          (at_node (op (inl (on_world (relaxed_request o pointer size))) next) callers)
+          (weak_live (set threads me (at_node (root (next (atomic_answer o answer))) callers)) after
+            after_extra)
+  w_relaxed_violates :
+      (o : AtomicOp) (pointer : Pointer) (size : ℕ)
+      (next : RequestAnswer (relaxed_request o pointer size) → Computation) (callers : List Caller)
+      (age : ℕ)
+      → relaxed_here extra me callers (relaxed_request o pointer size) ≡ true
+      → perform_relaxed program.declarations.target me extra o pointer size age w ≡ undefined
+      → WeakStepBy program relaxing threads w extra me
+          (at_node (op (inl (on_world (relaxed_request o pointer size))) next) callers)
+          (weak_halted faulted w.trace)
+  w_spawns :
+      {stack_size : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      → WeakStepBy program relaxing threads w extra me
+          (at_node (op (inl (spawn invocation stack_size)) next) callers)
+          (weak_live
+            (set threads me (at_node (root (next true)) callers) ++ [ new_thread invocation ])
+            (record w { history = learn (length threads) (w.history.views me) w.history })
+            (record extra { observed = gain (length threads) (extra.observed me) extra.observed }))
+
+pub data WeakStep (program : Program) (relaxing : FunctionId → Option Relaxing)
+    : WeakState → WeakState → Type 0 where
+  weak_schedules : (threads : List Thread) (w : World) (extra : Extra) (me : ThreadId) (thread : Thread)
+      {after : WeakState}
+      → get_elem? threads me ≡ some thread
+      → WeakStepBy program relaxing threads w extra me thread after
+      → WeakStep program relaxing (weak_live threads w extra) after
+
+pub data WeakSteps (program : Program) (relaxing : FunctionId → Option Relaxing)
+    : WeakState → WeakState → Type 0 where
+  weak_no_steps : (a : WeakState) → WeakSteps program relaxing a a
+  weak_first_step : {a b c : WeakState} → WeakStep program relaxing a b → WeakSteps program relaxing b c
+      → WeakSteps program relaxing a c
+
+mod _ {program : Program} {relaxing : FunctionId → Option Relaxing} {threads : List Thread} {w : World}
+    {extra : Extra} {me : ThreadId} where
+  abbrev pub weak_sets_back : {thread : Thread} {after : WeakState}
+      → Outside → WeakStepBy program relaxing threads w extra me thread after → Bool
+  weak_sets_back outside (w_lifts step _) = sets_back outside step
+  weak_sets_back outside (w_performs request _ _ choice _ _ _ _ _) = is_setback outside request choice
+  weak_sets_back _ _ = false
+
+  abbrev pub weak_missed_by : {thread : Thread} {after : WeakState}
+      → WeakStepBy program relaxing threads w extra me thread after → List Message
+  weak_missed_by (w_lifts step _) = missed_by step
+  weak_missed_by (w_performs request _ _ choice _ _ _ _ _) = passed_over w request choice
+  weak_missed_by (w_relaxed o pointer size _ _ age _ _ _ _ _) =
+      passed_over w (relaxed_request o pointer size) age
+  weak_missed_by _ = []
+
+  abbrev pub weak_only_sleeps : {thread : Thread} {after : WeakState}
+      → WeakStepBy program relaxing threads w extra me thread after → Bool
+  weak_only_sleeps (w_lifts step _) = only_sleeps step
+  weak_only_sleeps _ = false

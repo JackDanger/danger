@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine's runner, with more answers for a system call: it can fail, move no bytes, open a file
+-- or give a large number. A call's request and reply take one turn.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Operations use Call, Invocation, Op, await_reply, on_world, system_call
+from RattleDenotation.Platform use Event, OpenCall
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use bind
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use
+    MayEnd, Outcome, faulted, is_asleep, no_steps, performs, running, schedules, start, violates
+from RattleMachine.World use World, perform
+use RattleMachineTests.Run
+from RattleMachineTests.Run use
+    Advances, Finishes, Schedule, ScriptCaller, ScriptState, ScriptThread, after_step, by_cases,
+    first_memory, first_state, live, over, placement, state_of, thread_of, thread_present
+from RattleMachineTests.Script use ForeignScripts, Script, op_script, tree_of
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use op, ◌⊕◌
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, get_or, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- The hints that make a turn's system call move no bytes, or fail.
+abbrev pub moves_nothing : ℕ
+moves_nothing = 256
+
+abbrev pub call_fails : ℕ
+call_fails = 257
+
+abbrev pub results_for : (hint : ℕ) → List ℤ
+results_for hint =
+    cond (eqb hint moves_nothing) [ pos 0 ]
+      (cond (eqb hint call_fails) [ negsuc 0 ] (map pos [ 1, 0, 2, 3, 4, 5, 0x80000000 ]))
+
+abbrev pub is_a_request : Script Value → Bool
+is_a_request (op_script (inl (system_call _ _)) _) = true
+is_a_request _ = false
+
+mod _ (program : Program) (foreign : ForeignScripts program) where
+  abbrev pub Goes : ScriptState program foreign → Type 0
+  Goes state = Finishes program foreign (state_of program foreign state)
+
+  mod _ (threads : List ScriptThread) (world : World) (me hint : ℕ) where
+    mod _ (it : OpenCall) (next : ℤ → Script Value) (callers : List ScriptCaller) where
+      abbrev pub received : List (List ℕ)
+      received = cond (ltb 0 hint && ltb hint 256) [ [ hint ] ] []
+
+      abbrev pub Replies : Type 0
+      Replies =
+          Advances program foreign threads world me 0
+            (thread_of (op_script (inl (on_world (await_reply it))) next, callers))
+
+      abbrev pub by_reply : (result : ℤ) (outcome : Result (ℤ × World))
+          → (Unit {0}
+              → perform program.declarations.target me (await_reply it) (received, result) world
+                ≡ outcome)
+          → Replies
+      by_reply result (done (answer, after)) is_done =
+          let moved : ScriptThread = (next answer, callers) in
+          some (live (set threads me moved) after,
+            λ _.
+              rw (native.List.map-set thread_of threads me moved,
+                  root-node {E = Op ⊕ Call}
+                    (op (inl (on_world (await_reply it))) λ a. tree_of (next a)))
+                (performs (await_reply it) (λ a. tree_of (next a)) _ (received, result) answer after
+                  (is_done tt)))
+      by_reply result undefined is_undefined = some (over faulted world.trace,
+          λ _.
+            rw
+              (root-node {E = Op ⊕ Call}
+                (op (inl (on_world (await_reply it))) λ a. tree_of (next a)))
+              (violates (await_reply it) (λ a. tree_of (next a)) _ (received, result)
+                (is_undefined tt)))
+      by_reply _ impossible _ = none
+
+      abbrev pub first_allowed : (results : List ℤ) → Replies
+      first_allowed [] = none
+      first_allowed (result ∷ rest) = elim (by_reply result _ λ _. refl) [
+        | some found ↦ some found
+        | none ↦ first_allowed rest
+      ]
+
+    abbrev pub answer_call : (script : Script Value) (callers : List ScriptCaller)
+        → Advances program foreign threads world me 0 (thread_of (script, callers))
+    answer_call (op_script (inl (on_world (await_reply it))) next) callers =
+        first_allowed it next callers (results_for hint)
+    answer_call _ _ = none
+
+  abbrev pub take_turn : (rest : Schedule → (state : ScriptState program foreign) → Goes state)
+      → Schedule
+      → (threads : List ScriptThread) (world : World) (me hint : ℕ) (found : Option ScriptThread)
+      → (Unit {0} → get_elem? threads me ≡ found)
+      → Finishes program foreign (running (map thread_of threads) world)
+  take_turn _ _ _ _ _ _ none _ = none
+  take_turn rest schedule threads world me hint (some thread) present =
+      let as_usual = λ (_ : Unit {0}).
+        Run.take_turn program foreign (λ later. rest (cond (is_a_request thread.0) schedule later))
+          schedule threads world me hint (some thread) present in
+      by_cases (is_asleep world me) (λ _. as_usual tt)
+        λ awake. elim (answer_call threads world me hint thread.0 thread.1) [
+          | some (after, proof) ↦
+              after_step program foreign {after = state_of program foreign after}
+                (λ _.
+                  schedules _ world me (thread_of thread)
+                    (thread_present threads me thread (present tt)) (awake tt) (proof tt))
+                (rest (drop 1 schedule) after)
+          | none ↦ as_usual tt
+        ]
+
+  abbrev pub run : (fuel : ℕ) → Schedule → (state : ScriptState program foreign) → Goes state
+  run zero _ _ = none
+  run (suc _) _ (over outcome trace) = some ((outcome, trace), λ _. no_steps _)
+  run (suc fuel) schedule (live threads world) =
+      let turn = get_or schedule 0 (0, 0) in
+      take_turn (λ later state. run fuel later state) schedule threads world turn.0 turn.1 _
+        λ _. refl
+
+  mod _ (invocation : Invocation) (schedule : Schedule) where
+    abbrev pub ending_from : Result Memory → Option (Outcome × List Event)
+    ending_from (done memory) =
+        bind (run 2000 schedule (first_state program foreign invocation schedule memory))
+          λ finished. some finished.0
+    ending_from _ = none
+
+    abbrev Possible : Option (Outcome × List Event) → Type 0
+    Possible (some last) = MayEnd program invocation last.0 last.1
+    Possible none = Unit {0}
+
+    possible_from : (memory : Memory)
+        → first_memory program foreign ≡ done memory
+        → (finishes : Goes (first_state program foreign invocation schedule memory))
+        → Possible (bind finishes λ finished. some finished.0)
+    possible_from _ _ none = tt
+    possible_from memory is_first (some (_, steps)) =
+        (state_of program foreign (first_state program foreign invocation schedule memory),
+          (placement program foreign, ap (start invocation) is_first ∙ rw root-node), steps tt)
+
+    possible : (first : Result Memory)
+        → first_memory program foreign ≡ first
+        → Possible (ending_from first)
+    possible (done memory) is_first =
+        possible_from memory is_first
+          (run 2000 schedule (first_state program foreign invocation schedule memory))
+    possible _ _ = tt
+
+    pub by_running : (last : Outcome × List Event)
+        → ending_from (first_memory program foreign) ≡ some last
+        → MayEnd program invocation last.0 last.1
+    by_running last found = subst Possible found (possible (first_memory program foreign) refl)

@@ -1,0 +1,105 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that writes a 128-bit constant.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use Core, effective, set_bytes, set_register, stored, wrap
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use Address, Rax, Rdi
+from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord, WriteLong, word_at
+from Rattle.x64_refinement.specs.Internal.Frame use plus
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanWrite, Heap, assuming, can_read_of_write, go, readable_is_low
+from Rattle.x64_refinement.specs.Lemmas.Constants use high_bytes, low_bytes
+from Rattle.x64_refinement.specs.Lemmas.Copies use HasBase, effective-plus, same_effective
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_word
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-stored
+from RattleFunction.Proofs.Blocks use by_test
+from RattleMachine.Thread use Computation
+from native.Bool use ltb
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- The bytes at an address are a number's, and no others differ.
+pub record HasLong (address number : ℕ) (old new : ℕ → ℕ) : Type 0 where
+  pub inside : (i : ℕ) → i < 16 → new (address + i) ≡ word_bytes number i
+  pub outside : (a : ℕ) → (a < address) ⊎ (address + 16 ≤ a) → new a ≡ old a
+
+stores_both : (address number : ℕ) (old : ℕ → ℕ)
+    → HasLong address number old
+        (stored 8 (address + 8) (word_at number 8) (stored 8 address (word_at number 0) old))
+stores_both address number old =
+    let first = stored 8 address (word_at number 0) old in
+    let later = stored_writes 8 (address + 8) (word_at number 8) first in
+    record {
+      inside = λ i is_inside.
+          by_test (ltb i 8)
+            (λ is_low.
+              let below : i < 8 = grind_qf only is_low in
+              later.keeps (address + i) (omega only below)
+              ∙ word_bytes-stored 8 address (word_at number 0) i old below
+              ∙ low_bytes number i below)
+            λ is_high.
+              let above : 8 ≤ i = grind_qf only is_high in
+              ap (stored 8 (address + 8) (word_at number 8) first) {y = address + 8 + (i - 8)}
+                (omega only above)
+              ∙ word_bytes-stored 8 (address + 8) (word_at number 8) (i - 8) first
+                  (omega only (above, is_inside))
+              ∙ high_bytes number (i - 8)
+              ∙ ap (word_bytes number) (omega only above);
+      outside = λ a is_outside.
+          later.keeps a (omega only is_outside)
+          ∙ (stored_writes 8 address (word_at number 0) old).keeps a (omega only is_outside);
+    }
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    {h : Heap} where
+  run_store_at : {from : ℕ} (to : ℕ) (s : Core) (target : Address) (address : ℕ)
+      → StoreWord target Rax at from to
+      → effective target s ≡ address
+      → CanWrite this h address 8
+      → At aim tree h to (set_bytes 8 address (s.register Rax) s)
+      → At aim tree h from s
+  run_store_at to s _ _ code is_address can_write rest =
+      go code tt (subst⁻¹ (λ a. CanWrite this h a 8) is_address can_write) refl
+        (subst⁻¹ (λ a. At aim tree h to (set_bytes 8 a (s.register Rax) s)) is_address rest)
+
+  pub run_write_long : {from : ℕ} (to : ℕ) (s : Core) (target : Address) (number : ℕ)
+      → WriteLong target number at from to
+      → number < 2 ^ 128
+      → HasBase Rdi target
+      → CanWrite this h (effective target s) 16
+      → ((low high : ℕ) (bytes : ℕ → ℕ)
+          → HasLong (effective target s) number s.bytes bytes
+          → At aim tree h to
+              (record (set_register Rax high (set_register Rax low s)) { bytes = bytes }))
+      → At aim tree h from s
+  run_write_long to s target number code is_small has_base can_write rest =
+      assuming λ well_formed _.
+        let address = effective target s in
+        let (low, high) : ℕ × ℕ = (word_at number 0, word_at number 8) in
+        let is_low =
+          readable_is_low this h well_formed address 16
+            (can_read_of_write this h well_formed address 16 can_write) (omega only) in
+        let is_at = λ (more : ℕ) (few : more ≤ 8) (t : Core) (same : effective target t ≡ address).
+          let it : effective (plus target more) t ≡ address + more =
+            effective-plus Rdi target more t has_base
+            ∙ ap (λ a. wrap (a + more)) same
+            ∙ omega only (is_low, few) in
+          it in
+        let first = set_register Rax low s in
+        let second = set_register Rax high (set_bytes 8 address low first) in
+        run_load_word at _ Rax low code.first (omega only) (
+          run_store_at _ first (plus target 0) address code.rest.first
+            (is_at 0 (omega only) first (same_effective Rdi target s first has_base refl refl)
+              ∙ omega only)
+            (λ a above below. can_write a above (omega only below))
+            (run_load_word at _ Rax high code.rest.rest.first (omega only is_small) (
+              run_store_at to second (plus target 8) (address + 8) code.rest.rest.rest
+                (is_at 8 (omega only) second
+                  (same_effective Rdi target s second has_base refl refl))
+                (λ a above below. can_write a (omega only above) (omega only below))
+                (rest low high _ (stores_both address number s.bytes)))))

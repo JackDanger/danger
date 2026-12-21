@@ -1,0 +1,211 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that is linked with the runtime.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Assembler use HasFragment, Is
+from Rattle.assembler.specs.Follows use AllPass, Chip, Follows, HasCode
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler.specs.Running use processor_of
+from Rattle.assembler.types use Ud2
+from Rattle.linux.specs.Lemmas.Clock use Clock
+from Rattle.object.types use
+    FirstLocal, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart, symbol-Runtime as Runtime,
+    symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Object use breakpoint
+from Rattle.runtime.specs.Routines use
+    MapCode, RemapCode, ReportCode, SpawnCode, UnmapCode, WaitCode, WakeCode
+from Rattle.runtime.specs.Vdso use CallCode
+from Rattle.runtime_theory.specs.Linux use HasClock, IsLinux
+from Rattle.x64_refinement.specs.Convention use CountsAgree, HasDescriptor, reserved_stack
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for, symbol_in
+from RattleDenotation.Operations use Builtin
+from RattleFunction.Cache use Updates
+from RattleFunction.Processor use Routine, in_cache
+from RattleFunction.Simulation use HoldsTables
+from RattleInstances.Behavior use MayReach
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId, Ty
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Callee, Value, to_function
+from RattleLinux.Proofs use Row, all_rows
+from RattleLinux.Row use narrow_bits
+from RattleLinux.SystemCalls use linux_calls
+from RattleThreads.Build use Build, Region, setting_of, source_in
+from RattleThreads.Stubs use HasImage, IsPublicIn, Knowledge
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub locals_start : Linked → ℕ
+locals_start linked = linked.address (Symbols.Marker LocalsStart)
+
+abbrev pub locals_end : Linked → ℕ
+locals_end linked = linked.address (Symbols.Marker LocalsEnd)
+
+abbrev pub locals_size : Linked → ℕ
+locals_size linked = locals_end linked - locals_start linked
+
+abbrev pub first_local : Linked → ℕ
+first_local linked = linked.address (Symbols.Marker FirstLocal)
+
+abbrev pub locals_align : Linked → ℕ
+locals_align linked =
+    linked.address (Symbols.Marker LocalsAlign) - linked.address (Symbols.Marker LoadAddress)
+
+abbrev pub region_with : (stack overhead : ℕ) → ℕ
+region_with stack overhead = (min stack (2 ^ 47) + overhead + 4095) / 4096 * 4096
+
+-- What a spawn maps. Asking for 0 means the default.
+abbrev pub region_size_for : (default overhead asked : ℕ) → ℕ
+region_size_for default overhead asked = region_with (cond (eqb asked 0) default asked) overhead
+
+abbrev pub settings_address : Linked → ℕ
+settings_address linked = linked.address (Symbols.Runtime Runtime.Settings)
+
+-- Each routine is at its symbol's address.
+pub record HasRoutines (linked : Linked) (system_call_id : String → ℕ) (reserve : ℕ) : Type 0 where
+  pub overflow :
+      HasText linked.text (linked.address (Symbols.Runtime Runtime.Overflow)) breakpoint.bytes
+  pub panic : HasFragment linked (linked.address (Symbols.Runtime Runtime.Panic)) (Is Ud2)
+  pub map :
+      HasFragment linked (linked.address (Symbols.Runtime Runtime.MapPages)) (MapCode (pos reserve))
+  pub unmap : HasFragment linked (linked.address (Symbols.Runtime Runtime.UnmapPages)) UnmapCode
+  pub remap : HasFragment linked (linked.address (Symbols.Runtime Runtime.RemapPages)) RemapCode
+  pub spawn :
+      HasFragment linked (linked.address (Symbols.Runtime Runtime.Spawn)) (SpawnCode (pos reserve))
+  pub wait : HasFragment linked (linked.address (Symbols.Runtime Runtime.Wait)) WaitCode
+  pub wake : HasFragment linked (linked.address (Symbols.Runtime Runtime.Wake)) WakeCode
+  pub has_call : (name : String) → Bool
+  pub calls : {row : Row}
+      → row ∈ all_rows
+      → has_call row.name ≡ true
+      → HasFragment linked
+          (linked.address (Symbols.Runtime (Runtime.SystemCall (system_call_id row.name))))
+          (CallCode row.number (narrow_bits row.params))
+  pub exit_group :
+      has_call "exit_group" ≡ true
+      → HasFragment linked
+          (linked.address (Symbols.Runtime (Runtime.SystemCall (system_call_id "exit_group"))))
+          (CallCode 231 0)
+  pub report :
+      has_call "report" ≡ true
+      → HasFragment linked
+          (linked.address (Symbols.Runtime (Runtime.SystemCall (system_call_id "report"))))
+          ReportCode
+
+-- Where the routine's call of the vDSO ends.
+abbrev pub return_point :
+    {linked : Linked} {address : ℕ} → HasFragment linked address (CallCode 228 1) → ℕ
+return_point has = has.meets.first.code.middle
+
+abbrev pub HasClockRoutine : Linked → (system_call_id : String → ℕ) (returns_to : ℕ) → Type 0
+HasClockRoutine linked system_call_id returns_to =
+    let symbol = Symbols.Runtime (Runtime.SystemCall (system_call_id "clock_gettime")) in
+    (has : HasFragment linked (linked.address symbol) (CallCode 228 1)) × (return_point has
+      ≡ returns_to)
+
+mod _ (chip : Chip) (interface : Interface) (linked : Linked)
+    (build : Build (processor_of chip (abi_for chip interface))) where
+  -- The word before a function pointer's target is a way into the function.
+  pub record IsDescriptor (known : Knowledge build) (bytes : ℕ → ℕ) (origin : ℕ) (callee : Callee)
+      : Type 0 where
+    pub way : ℕ  -- one less than the routine's
+    pub symbol : Symbols
+    pub has_symbol :
+        symbol_in interface (Routine.function callee (scalar Ty.unit) (suc way)) ≡ some symbol
+    pub has_code : load 8 (origin - 8) bytes ≡ linked.address symbol
+    pub has_room : 8 ≤ origin
+    pub is_readable :
+        AllPass
+          (λ address.
+            is_some (build.host.image.bytes address)
+            || in_cache build.host.image address
+              && ((abi_for chip interface).cache build.source.program build.host.image).is_fixed
+                  known.tables address)
+          (range (origin - 8) 8)
+    pub is_in_cache :
+        CountsAgree build.source.program callee
+        → HasDescriptor (interface.view known.tables callee) callee origin
+
+  abbrev pub HasDescriptors : Type 0
+  HasDescriptors =
+      (region : Region) (known : Knowledge build) (bytes : ℕ → ℕ) (origin : ℕ) (callee : Callee)
+      → let cache = (abi_for chip interface).cache build.source.program build.host.image in
+        Updates cache (λ _. true) cache.empty known.tables
+        → HoldsTables (processor_of chip (abi_for chip interface)) (setting_of build region)
+            known.tables bytes
+        → HasImage build bytes
+        → IsPublicIn build known (to_function origin callee)
+        → IsDescriptor known bytes origin callee
+
+  pub record IsBuilt : Type 0 where
+    pub follows : Follows chip
+    pub is_linux : IsLinux chip (abi_for chip interface) build.host.kernel build.host.image
+    pub is_for_x86 : build.source.program.declarations.target ≡ x86_64
+    pub has_calls : build.source.program.system_calls ≡ linux_calls
+    pub has_code : HasCode build.host.image linked
+    pub has_bytes : (address n : ℕ) → build.host.image.bytes address ≡ some n → n < 256
+    pub entry : (routine : Routine) {symbol : Symbol}
+        → symbol_in interface routine ≡ some symbol
+        → build.host.image.entry routine ≡ some (linked.address symbol)
+    pub routines : HasRoutines linked interface.system_call_id (reserved_stack build.source.program)
+    pub has_enough : (name : String) (operands : List Value)
+        → MayReach (source_in build) (Builtin.system_call name operands)
+        → routines.has_call name ≡ true
+    pub has_descriptors : HasDescriptors
+    pub has_locals :
+        (build.locals_size ≡ locals_size linked)
+        × (0 < locals_size linked)
+        × (locals_size linked % 4096 ≡ 0)
+    pub has_align : (build.locals_align ≡ locals_align linked) × (0 < locals_align linked)
+    pub reserve_fits : reserved_stack build.source.program < 2 ^ 31
+    pub least_region_size :
+        build.least_region_size ≡ locals_size linked + reserved_stack build.source.program + 16
+    pub default_size : ℕ
+    pub has_default_size :
+        AllPass
+          (λ address. is_some (build.host.image.bytes address))
+          (range (settings_address linked + 16) 8)
+        × ((bytes : ℕ → ℕ)
+            → HasImage build bytes
+            → load 8 (settings_address linked + 16) bytes ≡ default_size)
+    pub clock : Clock
+    pub has_clock : HasClock chip (abi_for chip interface) build.host.kernel clock
+    pub has_clock_routine :
+        routines.has_call "clock_gettime" ≡ true
+        → HasClockRoutine linked interface.system_call_id clock.returns_to
+    pub clock_address : ℕ
+    pub has_clock_address :
+        AllPass
+          (λ address. is_some (build.host.image.bytes address))
+          (range (settings_address linked + 24) 8)
+        × ((bytes : ℕ → ℕ)
+            → HasImage build bytes
+            → load 8 (settings_address linked + 24) bytes ≡ clock_address)
+    pub finds_clock : (operands : List Value)
+        → MayReach (source_in build) (Builtin.system_call "clock_gettime" operands)
+        → eqb clock_address 0 || clock.is_entry clock_address ≡ true
+    pub region_size : (asked : ℕ)
+        → build.region_size asked
+          ≡ region_size_for default_size
+              (locals_size linked + reserved_stack build.source.program + 16)
+              asked
+    pub thread_pointer_offset : build.thread_pointer_offset ≡ 2 ^ 64 - first_local linked
+    pub has_slots :
+        (build.slots ≡ settings_address linked + 112)
+        × (build.slots % 8 ≡ 0)
+        × IsUserAddress (build.slots + 16)
+
+abbrev pub entry_of : (by_thunk : Bool) → FunctionId → Symbols
+entry_of true main = Symbols.Thunk main
+entry_of false main = Symbols.Function main

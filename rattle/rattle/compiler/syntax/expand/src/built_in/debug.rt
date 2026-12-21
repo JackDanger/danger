@@ -1,0 +1,271 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! `#[derive(Debug)]`
+
+use super::BuiltIn;
+use crate::Error;
+use crate::derive::{Projection, projections_in};
+use crate::fragment::Value;
+use crate::token::Tokens;
+use base::Span;
+use syntax::{
+    FieldKind, Fields, File, Generic, GenericKind, Ident, Item, ItemKind, List, TokenBuf, TokenKind,
+};
+
+pub(super) fn write(built_in: BuiltIn<'_>, item: Value<'_>) -> Result<TokenBuf, Error> {
+    let mut tokens = TokenBuf::new();
+    item.write(&mut tokens)?;
+    let parsed = syntax::parse_expansion(tokens).map_err(Error::Syntax)?;
+    let items = parsed.file().items();
+    if items.is_empty() {
+        return Err(Error::NoRuleMatches);
+    }
+
+    let tokens = Tokens::of(parsed.file().input())?;
+    let first_item = items.element(0);
+    if is_union_item(first_item)
+        && let ItemKind::Struct(it) = first_item.kind()
+    {
+        let empty_bounds = TokenBuf::new();
+        let mut out = header(built_in, &tokens, it.name(), it.generics(), &empty_bounds)?;
+        let signature = "fn fmt(&self, __formatter: &mut $::Formatter<'_>) -> $::Result";
+        let shown = it.name().bare();
+        built_in.quote(
+            &format!("{{ {signature} {{ __formatter.write_str({shown:?}) }} }}"),
+            &mut out,
+        )?;
+        return Ok(out);
+    }
+    let is_packed = is_packed(&tokens, first_item);
+    let mut arms = String::new();
+    let (name, generics) = match items.element(0).kind() {
+        ItemKind::Struct(it) => {
+            arms.push_str(&arm("Self", it.name(), it.fields(), is_packed));
+            (it.name(), it.generics())
+        }
+        ItemKind::Enum(it) => {
+            let variants = it.variants();
+            for index in 0..variants.len() {
+                let variant = variants.element(index);
+                let path = format!("Self::{}", variant.name().as_str());
+                arms.push_str(&arm(&path, variant.name(), variant.fields(), false));
+            }
+            (it.name(), it.generics())
+        }
+        _ => return Err(Error::NoRuleMatches),
+    };
+
+    let mut out = header(
+        built_in,
+        &tokens,
+        name,
+        generics,
+        &associated_bounds(built_in, parsed.file(), items.element(0))?,
+    )?;
+    let signature = "fn fmt(&self, __formatter: &mut $::Formatter<'_>) -> $::Result";
+    let subject = if arms.is_empty() || is_packed { "*self" } else { "self" };
+    built_in.quote(
+        &format!("{{ {signature} {{ match {subject} {{ {arms} }} }} }}"),
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn is_union_item(item: Item<'_>) -> bool {
+    let attributes = item.attributes();
+    for index in 0..attributes.len() {
+        if attributes.element(index).name().as_str() == "union" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether it is `repr(packed)`, whose fields may be at any address and so can't be borrowed. Its arm
+/// copies them, as rustc's derive does.
+fn is_packed(tokens: &Tokens, item: Item<'_>) -> bool {
+    let attributes = item.attributes();
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        if attribute.name().as_str() != "repr" {
+            continue;
+        }
+        let arguments = attribute.arguments();
+        for argument in 0..arguments.len() {
+            let at = index_of(tokens, arguments.element(argument).span());
+            if at < tokens.len() && tokens.spelling(at) == "packed" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Each arm returns by itself, and its proof goes by these calls.
+fn arm(path: &str, name: Ident<'_>, fields: Fields<'_>, is_packed: bool) -> String {
+    let name = name.bare();
+    let alone = format!("return __formatter.write_str({name:?})");
+    let (open, close, fields) = match fields {
+        Fields::Unit => return format!("{path} {{}} => {alone},"),
+        Fields::Tuple(fields) => ('(', ')', fields),
+        Fields::Named(fields) => ('{', '}', fields),
+    };
+
+    // Each call is the first argument of the next.
+    let room = || String::with_capacity(fields.len().saturating_mul(32));
+    let (mut patterns, mut calls, mut rest) = (room(), room(), room());
+    for index in 0..fields.len() {
+        let (field, label) = match fields.element(index).kind() {
+            FieldKind::Real { name: Some(it), .. } => (format!("{}:", it.as_str()), it.bare()),
+            FieldKind::Real { name: None, .. } => (String::new(), ""),
+            FieldKind::Ghost { .. } => continue,
+        };
+        if rest.is_empty() {
+            rest.push_str(&format!("$::derived::first(__formatter, {name:?}"));
+        } else {
+            calls.push_str("$::derived::next(");
+            rest.push_str(", __formatter");
+        }
+        patterns.push_str(&format!("{field} __field_{index},"));
+        let borrow = if is_packed { "&" } else { "" };
+        rest.push_str(&format!(", {label:?}, {borrow}__field_{index})"));
+    }
+
+    if rest.is_empty() {
+        return format!("{path}{open}{close} => {alone},");
+    }
+    let is_named = open == '{';
+    format!(
+        "{path}{open}{patterns}{close} => return $::derived::last({calls}{rest}, __formatter, {is_named}),"
+    )
+}
+
+/// `T::Item: Debug,` for each `T::Item` in a field.
+fn associated_bounds(
+    built_in: BuiltIn<'_>,
+    file: &File<'_>,
+    item: Item<'_>,
+) -> Result<TokenBuf, Error> {
+    let mut out = TokenBuf::new();
+    for projection in &projections_in(item) {
+        push_bound(built_in, file, projection, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn push_bound(
+    built_in: BuiltIn<'_>,
+    file: &File<'_>,
+    projection: &Projection<'_>,
+    out: &mut TokenBuf,
+) -> Result<(), Error> {
+    let input = file.input();
+    built_in.quote("for<", out)?;
+    for name in &projection.lifetimes {
+        out.append(input.part(name.span()).ok_or(Error::NoRuleMatches)?);
+        built_in.quote(",", out)?;
+    }
+    built_in.quote(">", out)?;
+    out.append(
+        input
+            .part(projection.ty.span())
+            .ok_or(Error::NoRuleMatches)?,
+    );
+    built_in.quote(": $::Debug,", out)
+}
+
+/// It has the type's own bounds and the `associated` ones, and asks that each type parameter be `Debug`.
+fn header<'a>(
+    built_in: BuiltIn<'_>,
+    tokens: &Tokens,
+    name: Ident<'a>,
+    generics: List<'a, Generic<'a>>,
+    associated: &TokenBuf,
+) -> Result<TokenBuf, Error> {
+    let (mut arguments, mut bounds) = (String::new(), String::new());
+    for index in 0..generics.len() {
+        let generic = generics.element(index);
+        let parameter = tokens.spelling(index_of(tokens, generic.name().span()));
+        arguments.push_str(&format!("{parameter},"));
+        if matches!(generic.kind(), GenericKind::Type { .. }) {
+            bounds.push_str(&format!("{parameter}: $::Debug,"));
+        }
+    }
+
+    let (mut out, after_name) = (
+        TokenBuf::new(),
+        index_of(tokens, name.span()).saturating_add(1),
+    );
+    built_in.mark_derived(&mut out)?;
+    built_in.quote("impl", &mut out)?;
+    parameters(built_in, tokens, after_name, &mut out)?;
+    built_in.quote(
+        &format!("$::Debug for {}<{arguments}> where {bounds}", name.as_str()),
+        &mut out,
+    )?;
+    out.append(associated.input());
+    predicates(tokens, after_name, &mut out);
+    Ok(out)
+}
+
+/// The list of parameters that starts at `index`, if one does, without their defaults.
+fn parameters(
+    built_in: BuiltIn<'_>,
+    tokens: &Tokens,
+    mut index: usize,
+    out: &mut TokenBuf,
+) -> Result<(), Error> {
+    let (mut depth, mut is_default) = (0usize, false);
+    while index < tokens.len() && (depth > 0 || tokens.is(index, TokenKind::Lt)) {
+        let (token, was_default) = (tokens.at(index), is_default);
+        match tokens.spelling(index) {
+            brackets @ ("<" | "<<") => depth = depth.saturating_add(brackets.len()),
+            brackets @ (">" | ">>") => depth = depth.saturating_sub(brackets.len()),
+            joined @ (">=" | ">>=") => {
+                let brackets = joined.strip_suffix("=").unwrap_or(joined);
+                depth = depth.saturating_sub(brackets.len());
+                if depth == 1 {
+                    built_in.quote(brackets, out)?;
+                    is_default = true;
+                }
+            }
+            separator @ ("=" | ",") if depth == 1 => is_default = separator == "=",
+            _ => {}
+        }
+
+        if !is_default {
+            tokens.copy(index, token.after, out);
+        } else if was_default && depth == 0 {
+            built_in.quote(">", out)?;
+        }
+        index = token.after;
+    }
+    Ok(())
+}
+
+/// What follows the type's `where`, and its `logic l`.
+fn predicates(tokens: &Tokens, mut index: usize, out: &mut TokenBuf) {
+    let mut is_inside = false;
+
+    // The last tree is the fields, the variants or a semicolon.
+    while tokens.at(index).after < tokens.len() {
+        let after = tokens.at(index).after;
+        is_inside = is_inside
+            || (tokens.spelling(index) == "logic" && tokens.is(after, TokenKind::Identifier));
+        if is_inside {
+            tokens.copy(index, after, out);
+        }
+        is_inside = is_inside || tokens.is(index, TokenKind::Where);
+        index = after;
+    }
+}
+
+fn index_of(tokens: &Tokens, span: Span) -> usize {
+    let mut index = 0;
+    while index < tokens.len() && tokens.at(index).start < span.start() as usize {
+        index += 1;
+    }
+    index
+}

@@ -1,0 +1,272 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR gives its value once the code has found the word.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Lemmas.Running use already, past_table
+from Rattle.assembler.specs.Machine use bit, byte_count
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Serving use Stops
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Words use Claim, FindsWord
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Operating use IsExactlyIn, is_in
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use
+    as_tree, at_fault, by_silent_step, is_now, knowing, later_again, later_still, learning,
+    still_settled, still_shows
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use Sees, leaves_all, seeing
+from Rattle.o3_tracking.specs.Activation use Describes, Public, setting
+from Rattle.o3_tracking.specs.Known use Known, Scope
+pub from Rattle.o3_tracking.specs.Reading.Builtins.Finding use OperatesExactly
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, IsLater, Reader, Taken, steady
+from Rattle.o3_tracking.specs.Reading.Statements use At
+from Rattle.o3_tracking.specs.Reading.Within use Lasts, ShowsAlso
+from Rattle.x64_refinement.specs.Internal.Codegen use scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use represents_u64
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, scalar_of, scalar_size
+from RattleDenotation.Context use Action, gives, performs, usize_value
+from RattleDenotation.Denotation use or_fault, reserving, run_action
+from RattleDenotation.Expressions use Locals, any_pointer, nonzero_addresses, pointer_to
+from RattleDenotation.Operations use Call, Op, abort, for_tables, reserve
+from RattleInstances.Thread use chooses, reserves
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use type_overflow
+from RattleLanguage.Target use address_space, unsigned_word
+from RattleLanguage.Value use Provenance, Value, bool, has_nan, int, ptr
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use Arity, Choice, choose, fault, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind, root-bind, root-node
+from RattleTrees.Tree use Tree, node, ◌>>=◌
+from std.Bool use Bool, false, true
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+mod _ (it : Reader) (now : MirState) (word : ℕ) where
+  pub exactly_in : (value : Value) (kind : Scalar)
+      → scalar_of value ≡ some kind
+      → word < 256 ^ byte_count (scalar_width kind)
+      → Represents (Public it.call now) word value
+      → IsExactlyIn it now word value
+  exactly_in value kind has_kind is_small represents = (is_in it now word value represents,
+      rw
+        (scalar_size (setting it.call).program.declarations it.call.scene.host.is_linked.is_for_x86
+          (Describes it.call now) now.memory value kind has_kind)
+        is_small)
+
+  pub has_pointer : (provenance : Provenance)
+      → word < 2 ^ 64
+      → Public it.call now provenance
+      → IsExactlyIn it now word (ptr (record { address = word; provenance = provenance }))
+  has_pointer _ is_word is_public = exactly_in _ _ refl is_word (is_word, refl, is_public)
+
+  pub has_usize : word < 2 ^ 64 → IsExactlyIn it now word (usize_value it.context word)
+  has_usize is_word =
+      subst⁻¹ (λ target. IsExactlyIn it now word (int (unsigned_word target) (pos word)))
+        (is_for_x86 it)
+        (exactly_in _ _ refl is_word (represents_u64 (Public it.call now) word is_word))
+
+  pub has_bool : (b : Bool) → word ≡ bit b → IsExactlyIn it now word (bool b)
+  has_bool true same = exactly_in _ _ refl (omega only same) same
+  has_bool false same = exactly_in _ _ refl (omega only same) same
+
+mod _ {it : Reader} {taken : Taken} {from to : it.Code} {known : Known} {now : MirState}
+    {result : it.Word} where
+  pub faults : OperatesExactly it taken from to known now (run_action none) result
+  faults = record { finds = λ next _ _ _ _ _ _ _ _. as_tree (fault-bind next) at_fault }
+
+  pub unless_none : {A : Type 0} (option : Option A) (action : A → Option Action)
+      → ((a : A)
+          → option ≡ some a
+          → OperatesExactly it taken from to known now (run_action (action a)) result)
+      → OperatesExactly it taken from to known now (run_action (bind option action)) result
+  unless_none none _ _ = faults
+  unless_none (some a) _ rest = rest a refl
+
+-- MIR comes to the second tree by choosing and reserving tables.
+pub data Passes : (tree last : Computation) → Type 0 where
+  is_there : {tree last : Computation} → tree ≡ last → Passes tree last
+  by_choice :
+      {tree last : Computation} (arity : Arity) (next : Choice arity → Computation)
+      (choice : Choice arity)
+      → tree ≡ node (choose arity next)
+      → Passes (next choice) last
+      → Passes tree last
+  by_reserve : {tree last : Computation} (next : Unit {0} → Computation)
+      → tree ≡ node (op (inl (reserve for_tables)) next)
+      → Passes (next tt) last
+      → Passes tree last
+
+abbrev pub AlsoShows :
+    (it : Reader) → Known → (Extra : MirState → Facts it) (More : Facts it) → MirState → Facts it
+AlsoShows it known Extra More now regs bytes =
+    ShowsAlso it known Extra now regs bytes × More regs bytes
+
+mod _ {it : Reader} ⦃laws : Obeys it⦄ {points : Points it.call.mid} {scope : Scope} {taken : Taken}
+    {code : it.Code} {Extra : MirState → Facts it} (known : Known) (More : Facts it)
+    (lasts : Lasts it scope taken Extra) where
+  moved : (now later : MirState) (tree : Computation)
+      → later.memory ≡ now.memory
+      → later.tables ≡ now.tables
+      → At it points tree later code (AlsoShows it known Extra More later)
+      → At it points tree later code (AlsoShows it known Extra More now)
+  moved now later _ memory tables = knowing _ λ regs bytes (shows, more).
+      ((still_shows now later memory tables it regs bytes shows.0,
+          lasts now regs bytes later regs bytes
+            (leaves_all it scope taken now later regs bytes memory tables) shows.1),
+        more)
+
+  pub at_passing : {tree last : Computation}
+      → Passes tree last
+      → (now : MirState) → it.IsSettled scope known now
+      → ((later : MirState)
+          → later.tables ≡ now.tables
+          → IsLater it known now known later
+          → it.IsSettled scope known later
+          → At it points last later code (AlsoShows it known Extra More later))
+      → At it points tree now code (AlsoShows it known Extra More now)
+  at_passing (is_there same) now settled rest = as_tree same (rest now refl is_now settled)
+  at_passing (by_choice arity next choice same further) now settled rest =
+      let top = choose arity next in
+      as_tree same (record {
+        goes = λ is_running.
+            (by_silent_step {it = it} {points = points} {now = now} {tree = node top} (next choice)
+                (steady it settled).is_laid_out
+                (rw (root-node top) (chooses arity next it.call.site.callers choice))
+                λ later stepped.
+                  let frames : later.frames ≡ now.frames =
+                    stepped.frames ∙ rw (is_running, root-node top) refl in
+                  moved now later _ stepped.memory stepped.tables (
+                    at_passing further later
+                      (still_settled now later stepped.memory stepped.tables it frames
+                        stepped.holds_more settled)
+                      λ last same_tables is_later.
+                        rest last (same_tables ∙ stepped.tables)
+                          (later_still now later stepped.memory stepped.tables it is_later))).goes
+              is_running;
+      })
+  at_passing (by_reserve next same further) now settled rest =
+      let top = op (inl (reserve for_tables)) next in
+      as_tree same (record {
+        goes = λ is_running.
+            (by_silent_step {it = it} {points = points} {now = now} {tree = node top} (next tt)
+                (steady it settled).is_laid_out
+                (rw (root-node top) (reserves for_tables next it.call.site.callers))
+                λ later stepped.
+                  let frames : later.frames ≡ now.frames =
+                    stepped.frames ∙ rw (is_running, root-node top) refl in
+                  moved now later _ stepped.memory stepped.tables (
+                    at_passing further later
+                      (still_settled now later stepped.memory stepped.tables it frames
+                        stepped.holds_more settled)
+                      λ last same_tables is_later.
+                        rest last (same_tables ∙ stepped.tables)
+                          (later_still now later stepped.memory stepped.tables it is_later))).goes
+              is_running;
+      })
+
+mod _ (it : Reader) (action : Tree (Op ⊕ Call) Value) (Holds : Claim) (word : ℕ)
+    (now : MirState) where
+  pub record Comes : Type 0 where
+    pub value : Value
+    pub has_no_nan : has_nan value ≡ false
+    pub passes : (next : Value → Computation) → Passes (action >>= next) (next value)
+    pub is_in : (later : MirState)
+        → later.tables ≡ now.tables
+        → word < 2 ^ 64
+        → Holds word now.tables.view
+        → IsExactlyIn it later word value
+
+  -- The test lets MIR's side know what the word shows.
+  pub record Concludes : Type 0 where
+    pub test : Bool
+    pub is_shown : word < 2 ^ 64 → Holds word now.tables.view → test ≡ true
+    pub comes : test ≡ true → Comes
+
+pub operates_by_finding :
+    {it : Reader} ⦃laws : Obeys it⦄ {taken : Taken} {from to : it.Code} {known : Known}
+    {now : MirState} {result : it.Word} {Holds : Claim} (action : Tree (Op ⊕ Call) Value)
+    → ((next : Value → Computation)
+        → FindsWord it taken from to known now (action >>= next) (λ _ _. Unit) result Holds)
+    → ((word : ℕ) (later : MirState) → Sees it.call later → Concludes it action Holds word later)
+    → OperatesExactly it taken from to known now action result
+operates_by_finding {it} {known} _ finding concludes = record {
+  finds = λ next points scope Extra fits lasts settled given rest.
+      (finding next).finds points scope Extra fits lasts settled given
+        λ word later is_later still _. record {
+          goes = λ is_running. seeing it.call (steady it still).is_laid_out λ sees.
+              let end = concludes word later sees in
+              (learning end.test (λ _ _ (_, has). end.is_shown has.1 has.2)
+                  λ holds.
+                    let comes = end.comes holds in
+                    at_passing known _ lasts (comes.passes next) later still
+                      λ last same further settles.
+                        knowing _
+                          (λ _ _ (shows, has).
+                            (shows, rw has.0 (comes.is_in last same has.1 has.2)))
+                          (rest comes.value last (later_again is_later further) settles
+                            comes.has_no_nan)).goes
+                is_running;
+        };
+}
+
+pub operates_by_faulting :
+    {it : Reader} ⦃laws : Obeys it⦄ {taken : Taken} {from to : it.Code} {known : Known}
+    {now : MirState} {result : it.Word} (action : Tree (Op ⊕ Call) Value)
+    → ((next : Value → Computation) → Passes (action >>= next) (node fault))
+    → OperatesExactly it taken from to known now action result
+operates_by_faulting {known} _ passes = record {
+  finds = λ next _ _ _ _ lasts settled _ _.
+      knowing _ (λ _ _ shows. (shows, tt))
+        (at_passing known (λ _ _. Unit) lasts (passes next) _ settled λ _ _ _ _. at_fault);
+}
+
+-- ## Actions
+
+abbrev pub overflows : Option Action
+overflows = performs (abort type_overflow) absurd
+
+mod _ (action : Option Action) (next : Value → Computation) where
+  pub stops_by_overflow : (it : Reader) → action ≡ overflows → Stops it (run_action action >>= next)
+  stops_by_overflow _ same = already (inl (rw (same, root-bind, root-node) tt))
+
+  pub passes_by_giving :
+      (value : Value) → action ≡ gives value → Passes (run_action action >>= next) (next value)
+  passes_by_giving value same =
+      is_there (ap (λ own. run_action own >>= next) same ∙ pure-bind value next)
+
+  -- MIR chooses the address that the code has.
+  pub passes_by_choosing : (it : Reader) (locals : Locals) (provenance : ℕ → Provenance) (word : ℕ)
+      → action ≡ any_pointer it.context locals provenance
+      → (0 < word) × (word < 2 ^ 64)
+      → Passes
+          (run_action action >>= next)
+          (next (ptr (record { address = word; provenance = provenance word })))
+  passes_by_choosing it _ provenance word same is_word =
+      let arity = nonzero_addresses it.context.declarations.target in
+      let chosen : word - 1 + 1 ≡ word = omega only is_word in
+      by_choice arity (λ choice. or_fault (some (pointer_to provenance choice.0)) >>= next)
+        (word - 1,
+          subst⁻¹ (λ target. word - 1 < suc (address_space target - 2)) (is_for_x86 it)
+            (omega only is_word))
+        (ap (λ own. run_action own >>= next) same ∙ node-bind _ next)
+        (is_there (
+          pure-bind _ next
+          ∙ ap (λ at. next (ptr (record { address = at; provenance = provenance at }))) chosen))
+
+mod _ (rest : Tree (Op ⊕ Call) Value) (next : Value → Computation) where
+  pub stops_after_reserve : (it : Reader) (is_late : Bool)
+      → Stops it (rest >>= next)
+      → Stops it (reserving is_late for_tables rest >>= next)
+  stops_after_reserve _ false stops = stops
+  stops_after_reserve it true stops =
+      rw (node-bind _ next, root-node) (past_table (λ _. rest >>= next) it.call.site.callers stops)
+
+  pub passes_reserve : {last : Computation} (is_late : Bool)
+      → Passes (rest >>= next) last
+      → Passes (reserving is_late for_tables rest >>= next) last
+  passes_reserve false passes = passes
+  passes_reserve true passes = by_reserve (λ _. rest >>= next) (node-bind _ next) passes

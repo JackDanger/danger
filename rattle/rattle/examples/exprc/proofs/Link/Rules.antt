@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for the start, the end and jumps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.exprc.crate.proofs.Machine.Rules
+from Rattle.exprc.crate.proofs.Machine.Rules use Chains, Ends, EndsWith, Finishes, Runs, later
+use Rattle.exprc.specs.Assembler as x86
+from Rattle.exprc.specs.Assembler use Cond, Encodes, EncodesAll, Gpr
+from Rattle.exprc.specs.Machine use
+    Code, Exits, IsAt, Process, Registers, Setting, State, U64, is_negative, pointer, slot,
+    unsigned, value
+from Rattle.exprc.specs.Process use ExitStatus, Trace, exited
+from Rattle.exprc.types use elf-STACK_TOP
+from RattleIntegers.Integer use neg_ℤ, pos, ◌+ℤ◌
+from RattleX86Thread.Proofs.Reaches use here, total
+from X86.Arith.Scalar use Cond-holds
+use X86.Base.Table
+from X86.Init use eqNat, ne_of_beq_false
+from X86.State.Control use Flags
+from X86.State.Regs use eqGpr
+use X86.Std.BitVec
+from X86.Std.Nat use eq_of_beq
+from native.List use length, length-append
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (x : Setting) (post : Trace → ExitStatus → Type 0) where
+  unfolding Runs
+
+  pub ends : (code : Code) (g : Registers) {stack : List U64} {out : Trace}
+      → ((f : Flags) → Runs x (Ends x post) code g f stack out)
+      → (start : Process) → IsAt x start code g stack out
+      → Ends x post start
+  ends _ _ runs start at = total _ _ start (Ends x post) post (runs _ start at refl) λ _ it. it
+
+  pub stops : (code : Code) (status : ℕ)
+      → Exits code status
+      → (s : State) → post s.trace (exited status)
+      → Finishes x (Ends x post) (code ++ []) s
+  stops code status exits s fine _ _ start at _ =
+      let ((defined, last), fair) = exits x [] s start at in
+      here _ _ start (Ends x post)
+        ((defined, λ t how path is. rw ((last t how path is).0, (last t how path is).1) fine), fair)
+
+mod _ where
+  unfolding Table.get Table.set
+
+  pub exits : (code : Code) (status : ℕ)
+      → EncodesAll code [ x86.mov_imm Gpr.rax 231, x86.mov_imm Gpr.rdi status, x86.syscall ]
+      → Exits code status
+  exits code status (_, _, is₁, call, (_, _, is₂, sets, (trap, _, is₃, traps, none))) x rest s =
+      ends x _ (code ++ rest) s.registers λ _.
+        rw (is₁, is₂, is₃, none, append-nil, append_assoc, append_assoc)
+          (Rules.mov_imm _ _ call
+            λ _. Rules.mov_imm _ _ sets λ _. Rules.exit status traps refl refl)
+
+  pub starts : (p : Setting) (Goal : Process → Type 0) (start rest : Code)
+      → EncodesAll start [ x86.mov_imm Gpr.rsp elf-STACK_TOP ]
+      → EndsWith p (start ++ rest)
+      → ((s : State) → s.stack ≡ [] → s.trace ≡ [] → Finishes p Goal rest s)
+      → (g : Registers) (f : Flags) → Runs p Goal (start ++ rest) g f [] []
+  starts p Goal start rest (first, _, is, sets, none) top k g f =
+      rw (is, none, append-nil)
+        (Rules.mov_imm _ _ sets (
+          k
+            (record {
+              registers = Table.set g Gpr.rsp (slot elf-STACK_TOP);
+              stack = [];
+              trace = [];
+              at_top = unfold pointer in refl;
+            })
+            refl refl (later p start rest top)))
+
+pub skips : (r : Gpr) (check body : Code)
+    → EncodesAll check [ x86.test r, x86.jump_if Cond.nonNegative (pos (length body)) ]
+    → (p : Setting) (Goal : Process → Type 0) (rest : Code) (now : State)
+    → (is_negative (value now r) ≡ true → Finishes p Goal (body ++ rest) now)
+    → (is_negative (value now r) ≡ false → Finishes p Goal rest now)
+    → Finishes p Goal (check ++ body ++ rest) now
+unfolding Cond-holds
+skips r check body (test, _, is₁, tests, (jump, _, is₂, jumps, none)) p Goal rest now if_set
+      if_clear at _ =
+    let inside = later p check (body ++ rest) (rw append_assoc at at) in
+    let beyond = later p body rest inside in
+    let distance : length rest + length body ≡ length (body ++ rest) =
+      omega only (length-append body rest) in
+    rw (is₁, is₂, none, append-nil, append_assoc, append_assoc)
+      (Rules.test r tests λ f _ sf.
+        Rules.jump_if _ (pos (length body)) rest jumps beyond (ap pos distance)
+          (λ taken. if_clear (grind_qf only (sf, taken)) beyond f)
+          λ skipped. if_set (grind_qf only (sf, skipped)) inside f)
+
+back : (whole distance rest : ℕ)
+    → whole ≡ distance + rest
+    → pos whole +ℤ neg_ℤ (pos distance) ≡ pos rest
+back whole zero rest is = let same : whole + 0 ≡ rest = omega in ap pos same
+back whole (suc distance) rest is = grind_qf
+
+repeats : (r : Gpr) (body test jump : Code)
+    → Encodes test (x86.test r)
+    → Encodes jump (x86.jump_if Cond.notEqual (neg_ℤ (pos (length (body ++ test) + 2))))
+    → (p : Setting) (Goal : Process → Type 0) (rest : Code) (now : State)
+    → EndsWith p (body ++ test ++ jump ++ rest)
+    → (0 < unsigned (value now r) → Finishes p Goal (body ++ test ++ jump ++ rest) now)
+    → (unsigned (value now r) ≡ 0 → Finishes p Goal rest now)
+    → Finishes p Goal (test ++ jump ++ rest) now
+unfolding Cond-holds BitVec.toNat BitVec.ofNat
+repeats r body test jump tests jumps p Goal rest now top again done at _ =
+    let distance : length (body ++ test ++ jump ++ rest) ≡ length (body ++ test) + 2 + length rest =
+      omega only (length-append (body ++ test ++ jump) rest, length-append (body ++ test) jump,
+        jumps.size) in
+    rw append_assoc (
+      Rules.test r tests λ f zf _.
+        Rules.jump_if _ _ _ jumps top (back _ _ _ distance)
+          (λ taken.
+            let clear : f.zf ≡ false = grind_qf only taken in
+            again (omega only (ne_of_beq_false (unsigned (value now r)) 0 (sym zf ∙ clear))) top f)
+          λ skipped.
+            let set : f.zf ≡ true = grind_qf only skipped in
+            done (eq_of_beq _ 0 (sym zf ∙ set)) (later p (test ++ jump) rest at) f)
+
+mod _ (r : Gpr) (body test jump : Code) (invariant post : State → Type 0) (measure : State → ℕ)
+    (need : ℕ) (p : Setting) (Goal : Process → Type 0) (rest : Code)
+    (tests : Encodes test (x86.test r))
+    (jumps : Encodes jump (x86.jump_if Cond.notEqual (neg_ℤ (pos (length (body ++ test) + 2)))))
+    (turn : Chains invariant body need λ before after.
+      (0 < unsigned (value after r) → invariant after × (measure after < measure before))
+      × (unsigned (value after r) ≡ 0 → post after))
+    (room : (now : State) → invariant now → length now.stack + need ≤ length p.file)
+    (done : (end : State) → post end → Finishes p Goal rest end) where
+  pub loops : (turns : ℕ) (now : State)
+      → measure now < turns
+      → invariant now
+      → Finishes p Goal (body ++ test ++ jump ++ rest) now
+  loops zero _ few _ = absurd omega
+  loops (suc turns) now few holds = λ top.
+      let parts : body ++ (test ++ jump ++ rest) ≡ body ++ test ++ jump ++ rest =
+        simp append_assoc in
+      subst (λ code. Finishes p Goal code now) parts
+        (turn p Goal (test ++ jump ++ rest) now holds (room now holds) λ after (more, none).
+          repeats r body test jump tests jumps p Goal rest after top
+            (λ some. loops turns after (omega only (few, (more some).1)) (more some).0)
+            λ zeroed. done after (none zeroed))
+        top

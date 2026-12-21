@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is proved of each entry to the kernel, and of each system call.
+
+from Prim.Native.Nat use ℕ
+from Rattle.linux.specs.Lemmas.Clock use is_at_clock, service_in
+from Rattle.linux.specs.Lemmas.Follows.Follows use Always, Stay, Then, Wp, at_return
+from Rattle.linux.specs.Lemmas.Follows.Group use calm, is_doomed
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    Knows, Local, Scene, Sees, Setup, allocator_of, linux_of, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Table use clear
+from Rattle.linux.specs.Lemmas.Services use
+    has_settings, register, service_at, service_of_call, trap_status
+from Rattle.x86_processor.specs.Instruction use
+    IsOrdinary, Registers, has_byte, registers_of, registers_with
+from Rattle.x86_processor.specs.Lemmas.Text use IsTrapFault
+from Rattle.x86_processor.specs.Lemmas.User.Thread use IsContext
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use no_patch
+from RattleThreads.Kernel use Service, ends_process, found_in
+from RattleThreads.Machine use Task, answered, entered, in_kernel, ready
+from X86.Base.Bits use Bits, toNat
+from X86.State.Interrupt use Exception
+from X86.State.Regs use UserRegs, rax, rdx
+from X86.State.Translation use Access, AccessKind, PageFaultCause
+use X86User.Abi.Sysno
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.External.Marshal use argNat
+from X86User.Linux.Monad use negErrno, syscallArgs
+from X86User.Linux.Signal.Pending use State-signalPending
+from X86User.Linux.State use Scope-alone
+from X86User.Linux.Syscalls use doSyscall
+from X86User.Machine.Entry use clobber
+from X86User.Machine.Interface use U64
+from X86User.Machine.Kernel use KernelEntry
+from std.Bool use Bool, false, true
+from std.List use []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ◌≡◌
+
+abbrev pub entering : (setup : Setup) → ThreadId → Task (processor_of setup) → Stay setup
+entering _ id task = record {
+  local = record {
+    id = id;
+    task = task;
+    mood = calm;
+    reserved = none;
+    duty = clear;
+    is_drained = false;
+    seen = no_patch;
+  };
+  pins = [];
+  may_have_stored = true;
+  is_returning = false;
+}
+
+abbrev pub asked_for : Setup → Registers → Option Service
+asked_for setup = service_in setup.loading.clock setup.loading.image
+
+abbrev pub Never : {setup : Setup} {A : Type 0} → A → Stay setup → Type 0
+Never _ _ = ⊥
+
+mod _ {setup : Setup} (slot : ℕ) where
+  -- As the thread leaves the kernel, which drops its pins, the middle machine can get to such a task.
+  abbrev pub Finishes : (Task (processor_of setup) → Type 0) → Stay setup → Type 0
+  Finishes IsLast stay = Always slot stay λ now.
+      Then slot (at_return stay) now now.kernel now.events
+        λ last. IsLast last.local.task × (last.local.mood ≡ calm)
+
+  abbrev pub Resumed : UserRegs → Stay setup → Type 0
+  Resumed context stay =
+      IsOrdinary context × Finishes (λ task. task ≡ ready (registers_of context)) stay
+
+  -- A call has this result, unless its thread is never going to return.
+  abbrev pub HasResult : Registers → Service → U64 → Stay setup → Type 0
+  HasResult registers service result stay =
+      (sleeps_on stay.local.task ≡ none)
+      × ((is_doomed stay.local.mood ≡ true)
+          ⊎ ((stay.local.mood ≡ calm)
+              × Finishes
+                  (λ task.
+                    task ≡ in_kernel registers service (answered (from_bits i64 (toNat result))))
+                  stay))
+
+  -- An interrupt or a paging fault changes nothing that compiled code uses.
+  abbrev pub Undisturbed : UserRegs → (first : Stay setup) → UserRegs → Stay setup → Type 0
+  Undisturbed before first after stay =
+      (junk : Bits 896) × (after ≡ clobber before junk) × (stay ≡ first)
+
+pub third_word : {registers : Registers} {context : UserRegs}
+    → IsContext registers context
+    → argNat (syscallArgs context) 2 ≡ register registers rdx
+unfolding syscallArgs argNat
+third_word is_context = ap (toNat {n = 64}) (is_context.same_gpr rdx cc cc)
+
+-- The kernel's code for this call gives whatever service its number names.
+abbrev pub Provides : Setup → Sysno → Type 0
+Provides setup call =
+    (slot : ℕ) (id : ThreadId) (registers : Registers) (context : UserRegs) (service : Service)
+    → IsContext registers context
+    → register registers rax ≡ Sysno.number call
+    → service_of_call registers ≡ some service
+    → has_settings setup.loading.image service ≡ true
+    → Wp slot (HasResult slot registers service)
+        (λ code. HasResult slot registers service (negErrno code))
+        (doSyscall (allocator_of setup) Scope-alone slot context call)
+        (entering setup id (in_kernel registers service entered))
+
+pub record KernelFollows (setup : Setup) (slot : ℕ) (id : ThreadId) (context : UserRegs)
+    : Type 0 where
+  pub on_call : (registers : Registers) (service : Service) (seen : ℕ → ℕ)
+      → IsContext registers context
+      → service_of_call registers ≡ some service
+      → has_settings setup.loading.image service ≡ true
+      → service_at setup.loading.image registers ≡ some service
+      → Wp slot
+          (Resumed slot)
+          Never
+          ((linux_of setup).enter slot context KernelEntry.syscall)
+          (entering setup id (in_kernel registers (found_in seen service) entered))
+  pub on_clock :
+      (resumes : Bool) (service : Service) (seen : ℕ → ℕ) (access : Access) (cause : PageFaultCause)
+      → IsOrdinary context
+      → access.kind ≡ AccessKind.execute
+      → is_at_clock setup.loading.clock setup.loading.image (registers_with resumes context) ≡ true
+      → service_in setup.loading.clock setup.loading.image (registers_with resumes context)
+        ≡ some service
+      → Wp slot
+          (Resumed slot)
+          Never
+          ((linux_of setup).enter slot context
+            (KernelEntry.fault (Exception.pageFault context.rip access cause)))
+          (record (entering setup id
+            (in_kernel (registers_with resumes context) (found_in seen service) entered)) {
+              may_have_stored = false;
+            })
+  pub on_trap : (is_panic : Bool) (fault : Exception) (registers : Registers)
+      → IsTrapFault is_panic fault
+      → (is_panic ≡ false → has_byte setup.loading.image (toNat context.rip) 0xcc ≡ true)
+      → Wp slot
+          (Never {A = UserRegs})
+          Never
+          ((linux_of setup).enter slot context (KernelEntry.fault fault))
+          (entering setup id (in_kernel registers (ends_process (trap_status is_panic)) entered))
+  -- This is also the end of a paging fault.
+  pub on_interrupt : (task : Task (processor_of setup))
+      → sleeps_on task ≡ none
+      → Wp slot
+          (Undisturbed slot context (entering setup id task))
+          Never
+          ((linux_of setup).enter slot context KernelEntry.interrupt)
+          (entering setup id task)
+  pub on_signal : (task : Task (processor_of setup))
+      → sleeps_on task ≡ none
+      → (now : Scene setup) → Sees slot (entering setup id task).local now
+      → State-signalPending now.kernel slot ≡ true
+      → (local : Local setup) × Knows slot local now
+        × (local.duty ≡ clear)
+        × Wp slot
+            (Never {A = UserRegs})
+            Never
+            ((linux_of setup).enter slot context KernelEntry.signal)
+            (record { local = local; pins = []; may_have_stored = true; is_returning = false })

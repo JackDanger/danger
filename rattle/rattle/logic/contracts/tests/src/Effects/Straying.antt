@@ -1,0 +1,259 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Showing that a program or a call doesn't keep to a limit, by one run of the machine.
+
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Support.Inside use depth_of
+from RattleContractsTests.Support.Stalling use next_call
+from RattleContractsTests.Support.Turns use
+    Continuing, at_top, beginning, begins_there, both_true, is_done, stopping, until_idle
+from RattleDenotation.Operations use Builtin, Invocation, call, system_call
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use Starts, State, Steps, first_step, is_asleep, no_steps
+from RattleMachine.Thread use Caller, Thread, at_node
+from RattleMachine.World use World
+from RattleMachineTests.Deadlock use Point, at_script, state_at
+from RattleMachineTests.Run use
+    ScriptThread, callers_of, first_memory, live, thread_of, thread_present
+from RattleMachineTests.Script use Script, no_scripts, op_script, out_of_fuel, tree_of
+from RattleMemory.Memory use ThreadId
+from RattleSep.Conclusion use
+    AreWithin, CallIsWithin, Guarantee, Guarantees, IsInside, IsWithin, Throughout, heirs_along,
+    thread_in
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use op, ret, root
+from RattleTriples.Fold use Allows, Fold, counts_as
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsBanned : Fold → Thread → Type 0
+IsBanned limit (at_node (op (inl o) _) _) = ¬ (Allows limit (counts_as o))
+IsBanned _ _ = ⊥
+
+not_within : (limit : Fold) (thread : Thread) → IsBanned limit thread → ¬ (IsWithin limit thread)
+not_within _ (at_node (op (inl _) _) _) banned = banned
+not_within _ _ never = absurd never
+
+abbrev pub unless : {A : Type 0} → Bool → Option A → Option A
+unless true _ = none
+unless false found = found
+
+abbrev pub Strays : Fold → Option ScriptThread → Type 0
+Strays limit (some it) = IsBanned limit (at_script it)
+Strays _ none = ⊥
+
+-- Where a thread stops.
+abbrev pub at_operation : (Builtin → Bool) → Thread → Bool
+at_operation test (at_node (op (inl o) _) _) = test o
+at_operation _ _ = false
+
+abbrev pub at_system_call : Thread → Bool
+at_system_call = at_operation (elim [ system_call _ _ ↦ true | _ ↦ false ])
+
+abbrev pub at_call_of : (id : ℕ) → Thread → Bool
+at_call_of id (at_node (op (inr (call f _ _)) _) _) = eqb f.id id
+at_call_of _ _ = false
+
+abbrev pub at_return : Thread → Bool
+at_return (at_node (ret _) _) = true
+at_return _ = false
+
+-- Each thread in turn runs until it gets there.
+abbrev pub Stops : Type 0
+Stops = List (ThreadId × (Thread → Bool))
+
+mod _ (program : Program) where
+  abbrev pub until_each : Stops → Continuing program
+  until_each [] = stopping program
+  until_each (stop ∷ rest) = until_idle program stop.1 stop.0 100 0 (until_each rest)
+
+  abbrev pub awake_at : Point program → ThreadId → Option ScriptThread
+  awake_at (live threads w) u = unless (is_asleep w u) (get_elem? threads u)
+  awake_at _ _ = none
+
+  is_awake : (threads : List ScriptThread) (w : World) (u : ThreadId) (it : ScriptThread)
+      → awake_at (live threads w) u ≡ some it
+      → (get_elem? (std.List.map thread_of threads) u ≡ some (at_script it))
+        × (is_asleep w u ≡ false)
+  is_awake threads w u it =
+      elim (is_asleep w u)
+        as (λ b.
+          unless b (get_elem? threads u) ≡ some it
+          → (get_elem? (std.List.map thread_of threads) u ≡ some (at_script it)) × (b ≡ false)) [
+            | true ↦ λ never. absurd (none-ne-some it never)
+            | false ↦ λ found. (thread_present threads u it found ∙ ap some (sym (at_top it)), refl)
+          ]
+
+  outside_limit :
+      (limit : Fold) (these : ThreadId → Bool) (threads : List ScriptThread) (w : World)
+      (u : ThreadId) (found : Option ScriptThread)
+      → awake_at (live threads w) u ≡ found
+      → these u ≡ true
+      → Strays limit found
+      → ¬ (AreWithin limit these (std.List.map thread_of threads) w)
+  outside_limit _ _ _ _ _ none _ _ never = absurd never
+  outside_limit limit _ threads w u (some it) is among banned = λ within.
+      let (there, up) = is_awake threads w u it is in
+      ∥∥₁_elim (within u (at_script it) among there up) hlevel
+        (not_within limit (at_script it) banned)
+
+  mod _ (main : Invocation) where
+    abbrev pub loads : Bool
+    loads = is_done (first_memory program (no_scripts program))
+
+    abbrev pub after : Stops → Point program
+    after stops = (until_each stops (beginning program main)).0
+
+    -- After these stops, thread u is about to do what the guarantee bans.
+    pub strays {κ} : (g : Guarantee {κ}) (stops : Stops) (u : ThreadId)
+        → loads ≡ true
+        → Strays g.fold (awake_at (after stops) u)
+        → ¬ (Guarantees program main g)
+    strays g stops u loaded found kept =
+        at_point (after stops) ((until_each stops (beginning program main)).1 tt) found
+      where
+        at_point : (point : Point program)
+            → Steps program (state_at program (beginning program main)) (state_at program point)
+            → ¬ (Strays g.fold (awake_at point u))
+        at_point (live threads w) steps banned =
+            outside_limit g.fold (λ _. true) threads w u _ refl refl banned
+              ((kept _ (begins_there program main loaded)).within _ w steps)
+        at_point _ _ never = never
+
+  -- ---- Inside a call
+
+  abbrev pub all_along : (State → Bool) → {a b : State} → Steps program a b → Bool
+  all_along test (no_steps state) = test state
+  all_along test {a} (first_step _ rest) = test a && all_along test rest
+
+  abbrev pub after_first : (State → Bool) → {a b : State} → Steps program a b → Bool
+  after_first _ (no_steps _) = true
+  after_first test (first_step _ rest) = all_along test rest
+
+  mod _ (P : State → Type 0) (test : State → Bool)
+      (sound : (state : State) → test state ≡ true → P state) where
+    everywhere :
+        {a b : State} (steps : Steps program a b) → all_along test steps ≡ true → Throughout P steps
+    everywhere (no_steps state) ok = sound state ok
+    everywhere {a} (first_step _ rest) ok =
+        let (here, later) = both_true (test a) (all_along test rest) ok in
+        (sound a here, everywhere rest later)
+
+    from_here : {a b : State} (steps : Steps program a b)
+        → P a
+        → after_first test steps ≡ true
+        → Throughout P steps
+    from_here (no_steps _) here _ = here
+    from_here (first_step _ rest) here ok = (here, everywhere rest ok)
+
+  abbrev pub is_deeper : ThreadId → (depth : ℕ) → State → Bool
+  is_deeper t depth state = ltb depth (depth_of (thread_in state t))
+
+  still_inside : (t : ThreadId) (next : Caller) (callers : List Caller) (state : State)
+      → is_deeper t (length callers) state ≡ true
+      → IsInside t next callers state
+  still_inside t next callers state deeper v back =
+      let below = sym (ap (λ found. ltb (length callers) (depth_of found)) back) ∙ deeper in
+      grind only below
+
+  abbrev pub is_not_a_call : Script Value → Bool
+  is_not_a_call (op_script (inr _) _) = false
+  is_not_a_call (out_of_fuel _) = false
+  is_not_a_call _ = true
+
+  no_call_next : (script : Script Value) (callers : List Caller)
+      → is_not_a_call script ≡ true
+      → next_call (at_node (root (tree_of script)) callers) ≡ none
+  no_call_next (op_script (inr _) _) _ never = absurd (false≢true never)
+  no_call_next (out_of_fuel _) _ never = absurd (false≢true never)
+  no_call_next _ callers _ = ap (λ top. next_call (at_node top callers)) (root-node _)
+
+  -- Once this call has returned v, the caller's next step isn't a call, so it can't be this one.
+  abbrev pub moves_on : Option ScriptThread → Value → Bool
+  moves_on (some (op_script (inr _) next, _)) v = is_not_a_call (next v)
+  moves_on _ _ = true
+
+  abbrev pub depth_at : Option ScriptThread → ℕ
+  depth_at found = depth_of (bind found λ it. some (at_script it))
+
+  abbrev pub call_at : Option ScriptThread → Option Invocation
+  call_at (some (op_script (inr i) _, _)) = some i
+  call_at _ = none
+
+  mod _ (limit : Fold) (i : Invocation) (t u : ThreadId) where
+    -- Thread t makes the call, and before that returns its heir u is about to do what is banned.
+    pub record StraysBetween (a b : Point program)
+        (steps : Steps program (state_at program a) (state_at program b)) : Type 0 where
+      pub calls : call_at (awake_at a t) ≡ some i
+      pub once : (v : Value) → moves_on (awake_at a t) v ≡ true
+      pub inside : after_first (is_deeper t (depth_at (awake_at a t))) steps ≡ true
+      pub heir : heirs_along steps (eqb t) u ≡ true
+      pub banned : Strays limit (awake_at b u)
+
+    mod _ (initial : State) (within : CallIsWithin program limit i initial)
+        (threads later : List ScriptThread) (w v : World)
+        (earlier : Steps program initial (state_at program (live threads w)))
+        (steps : Steps program
+          (state_at program (live threads w))
+          (state_at program (live later v))) where
+      by_caller : (found : Option ScriptThread)
+          → awake_at (live threads w) t ≡ found
+          → call_at found ≡ some i
+          → ((x : Value) → moves_on found x ≡ true)
+          → after_first (is_deeper t (depth_at found)) steps ≡ true
+          → AreWithin limit (heirs_along steps (eqb t)) (std.List.map thread_of later) v
+      by_caller (some (op_script (inr j) next, callers)) is calls once inside =
+          let rest : Caller = λ x. tree_of (next x) in
+          let (there, up) = is_awake threads w t (op_script (inr j) next, callers) is in
+          let same = some-injective j i calls in
+          within _ _ w v t rest (callers_of callers) earlier
+            (there ∙ λ k. some (at_node (op (inr (same k)) rest) (callers_of callers))) up steps
+            (from_here (IsInside t rest (callers_of callers))
+              (is_deeper t (length (callers_of callers))) (still_inside t rest (callers_of callers))
+              steps
+              (λ x back. none-ne-some j (
+                sym (no_call_next (next x) (callers_of callers) (once x))
+                ∙ ap call_of (sym back ∙ there)))
+              inside)
+        where
+          call_of : Option Thread → Option Invocation
+          call_of found = bind found next_call
+      by_caller _ _ never _ _ = absurd (none-ne-some i never)
+
+    refutes : (initial : State) (a b : Point program)
+        → Steps program initial (state_at program a)
+        → (steps : Steps program (state_at program a) (state_at program b))
+        → StraysBetween a b steps
+        → ¬ (CallIsWithin program limit i initial)
+    refutes initial (live threads w) (live later v) earlier steps it within =
+        outside_limit limit (heirs_along steps (eqb t)) later v u _ refl it.heir it.banned (
+          by_caller initial within threads later w v earlier steps _ refl it.calls it.once
+            it.inside)
+    refutes _ (live _ _) _ _ _ it _ = it.banned
+    refutes _ _ _ _ _ it _ = none-ne-some i it.calls
+
+    mod _ (main : Invocation) (before inside : Stops) where
+      abbrev pub StraysInside : Type 0
+      StraysInside =
+          let later = until_each inside (after main before) in
+          StraysBetween (after main before) later.0 (later.1 tt)
+
+      pub strays_inside :
+          loads main ≡ true
+          → StraysInside
+          → ¬ (
+              (initial : State)
+              → Starts program main initial
+              → CallIsWithin program limit i initial)
+      strays_inside loaded found within =
+          let later = until_each inside (after main before) in
+          refutes _ (after main before) later.0 ((until_each before (beginning program main)).1 tt)
+            (later.1 tt) found (within _ (begins_there program main loaded))

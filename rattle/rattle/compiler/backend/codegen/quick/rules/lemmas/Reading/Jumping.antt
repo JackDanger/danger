@@ -1,0 +1,425 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Jumps, labels, loops and code that no run reaches.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    branch_step, end_loop_step, jump_step, label_step, loop_step, nothing_step
+from Rattle.flat_ir.specs.Lemmas.Positions use
+    is_inside, label_fields, listed_at, loop_fields, target_is_bound
+from Rattle.flat_ir.specs.Meaning use State, goes, move, only, onward, step, test
+from Rattle.flat_ir.specs.Program use is_jump_to, kind_at, op_at, target
+from Rattle.flat_ir.types use Kind
+from Rattle.flat_rules.specs.Knowing use IsDead
+from Rattle.flat_rules.specs.Lemmas.Knowing use lands_informed
+from Rattle.flat_rules.specs.Lemmas.Reading.Keeping use IsLike, Stays
+from Rattle.flat_rules.specs.Lemmas.Reading.Lasting use has_if_spared
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use
+    falling, in_state, is_at, is_here, moves_by_steps, symbol
+from Rattle.flat_rules.specs.Lemmas.Reading.Operations use still_quiet
+from Rattle.flat_rules.specs.Lemmas.Reading.Showing use frame_stays, is_early
+from Rattle.flat_rules.specs.Lemmas.Sound use still_sound
+from Rattle.flat_rules.specs.Lemmas.Stepping use Makes, move_makes
+from Rattle.flat_rules.specs.Lemmas.Steps use arrived, by_going, in_loop, moves, runs, steps_then
+from Rattle.flat_rules.specs.Reading.Data use Datum, IsEarlier, Regs
+from Rattle.flat_rules.specs.Reading.Known use
+    Code, Exits, HasLocals, IsHere, IsSettled, Run, computed, reader_of, size_of, this
+from Rattle.flat_rules.specs.Reading.Moving use Changes, Facts, Made, Travels, nothing
+from Rattle.flat_rules.specs.Running use IsAt, Steps
+from Rattle.flat_stages.specs.Building use IsSound, falls_through
+from Rattle.o3_interface.specs.Held use Held
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_rules.specs.Lemmas.Reading.Control use Idles, Lands
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Statements use At
+from Rattle.o3_tracking.specs.Shared.Loans use Loan, Loans
+from Rattle.o3_tracking.specs.Tracks use Tracks
+from Rattle.wide_run.specs.Run use Bytes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use grows_reflexive
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.View use same_view
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+mod _ (it : Run) where
+  -- ## No run is here
+
+  mod _ {points : Points (this it).mid} {tree : Computation} {now : MirState} {Holds : Facts} where
+    pub at_dead : At (reader_of it) points tree now none Holds
+    at_dead = record { goes = λ _. Tracks.by_stopping λ _ _ (_, is, _). absurd (cc only is.1) }
+
+    pub at_unreached : (position : ℕ)
+        → IsDead it.program position
+        → At (reader_of it) points tree now (some position) Holds
+    at_unreached _ dead = record {
+      goes = λ _. Tracks.by_stopping λ _ _ (regs, is, _).
+          let here = is_here it regs is in
+          absurd (here.is_informed.is_live (rw here.position dead));
+    }
+
+  pub idles_dead : (scope : Scope) (to : Code it) → Idles (reader_of it) scope none to
+  idles_dead _ _ _ _ _ = inr λ _ _ is _. absurd (cc only is.1)
+
+  pub idles_unreached : (scope : Scope) (position : ℕ) (to : Code it)
+      → IsDead it.program position
+      → Idles (reader_of it) scope (some position) to
+  idles_unreached _ _ _ dead _ _ _ = inr λ regs _ is _.
+      let here = is_here it regs is in absurd (here.is_informed.is_live (rw here.position dead))
+
+  -- ## Steps
+
+  -- Only values from the bound on may be gone.
+  pub record IsCut (bound : ℕ) (old new : State) : Type 0 where
+    pub values : (index : ℕ) → index < bound → new.values index ≡ old.values index
+    pub rest : (new.variables ≡ old.variables) × (new.hidden ≡ old.hidden) × (new.base ≡ old.base)
+
+  -- All of them stay, unless a loop starts here.
+  abbrev pub Passes : (position : ℕ) (old new : State) → Type 0
+  Passes position old new =
+      (bound : ℕ)
+      → (kind_at it.program position ≡ Kind.Loop → bound ≤ position)
+      → IsCut bound old new
+
+  same_values : (position : ℕ) (old new : State)
+      → (new.values ≡ old.values)
+        × (new.variables ≡ old.variables)
+        × (new.hidden ≡ old.hidden)
+        × (new.base ≡ old.base)
+      → Passes position old new
+  same_values _ _ _ (values, variables, hidden, base) _ _ = record {
+    values = λ index _ i. values i index;
+    rest = (variables, hidden, base);
+  }
+
+  enters : (old now : State)
+      → kind_at it.program now.position ≡ Kind.Loop
+      → (now.values ≡ old.values)
+        × (now.variables ≡ old.variables)
+        × (now.hidden ≡ old.hidden)
+        × (now.base ≡ old.base)
+      → Passes now.position old (in_loop it.program it.placement now)
+  enters _ now loop (values, variables, hidden, base) _ within = record {
+    values = λ index below.
+        let early : ltb index now.position ≡ true = grind_qf only (below, within loop) in
+        rw (early, values);
+    rest = (variables, hidden, base);
+  }
+
+  abbrev pub IsMarker : Kind → Type 0
+  IsMarker kind =
+      (kind ≡ Kind.Nothing) ⊎ (kind ≡ Kind.Label) ⊎ (kind ≡ Kind.EndLoop) ⊎ (kind ≡ Kind.Loop)
+
+  mod _ {held : Held} {Next : State → Bytes → Type 0} {position : ℕ} {now : State} {bytes : Bytes}
+      (here : IsHere it position now) where
+    pub steps_over :
+        position < length it.program.ops
+        → IsMarker (kind_at it.program position)
+        → ((later : State)
+            → IsHere it (suc position) later
+            → Passes position now later
+            → Next later bytes)
+        → Steps it.call.frame it.program it.placement held Next now bytes
+    steps_over inside marker rest =
+        let op = op_at it.program position in
+        let found = listed_at it.program position inside in
+        let over =
+          λ (later : State) (kind : falls_through op ≡ true)
+              (stepped : step it.program it.placement now (symbol it) op
+                ≡ some (only it.program it.placement now later))
+              (same : (later.position ≡ suc now.position) × (later.base ≡ now.base))
+              (quiet : (later.gives_up ≡ now.gives_up)
+                × (later.outgoing ≡ now.outgoing)
+                × (later.sent ≡ now.sent))
+              (passes : Passes position now later).
+            falling it here {held = held} {Next = Next} {bytes = bytes} op later found stepped
+              (same.0, kind, same.1) (still_quiet it later here quiet)
+              λ there. rest later there passes in
+        elim marker [
+          | inl kind ↦
+              over _ (rw kind) (nothing_step it.program it.placement now _ op kind) (refl, refl)
+                (refl, refl, refl) (same_values position now _ (refl, refl, refl, refl))
+          | inr (inl kind) ↦
+              over _ (rw kind) (label_step it.program it.placement now _ op kind) (refl, refl)
+                (refl, refl, refl) (same_values position now _ (refl, refl, refl, refl))
+          | inr (inr (inl kind)) ↦
+              over _ (rw kind) (end_loop_step it.program it.placement now _ op kind) (refl, refl)
+                (refl, refl, refl) (same_values position now _ (refl, refl, refl, refl))
+          | inr (inr (inr kind)) ↦
+              over _ (rw kind) (loop_step it.program it.placement now _ op kind) (refl, refl)
+                (refl, refl, refl)
+                (rw (← here.position)
+                  (enters now now (rw here.position kind) (refl, refl, refl, refl)))
+        ]
+
+    -- The jump, and then the label or loop that it lands on.
+    taking : (at : ℕ)
+        → let op = op_at it.program position in
+          let landed = record (onward it.program it.placement now) { position = at } in
+          (is_jump_to op.c op ≡ true) × ¬ (op.kind ≡ Kind.Nothing)
+          → target it.program position op.c ≡ some at
+          → step it.program it.placement now (symbol it) op
+            ≡ some (only it.program it.placement now landed)
+          → ((later : State) → IsHere it (suc at) later → Passes at now later → Next later bytes)
+          → Steps it.call.frame it.program it.placement held Next now bytes
+    taking at (is_jump, exists) lands stepped rest =
+        let op = op_at it.program position in
+        let landed = record (onward it.program it.placement now) { position = at } in
+        let first =
+          is_at it here op (listed_at it.program position (is_inside it.program position exists)) in
+        let jumped =
+          moves it.program it.placement now (symbol it) op first here.is_quiet.goes_on stepped in
+        let after =
+          λ (from to : State) (moved : move it.program it.placement from (symbol it) ≡ goes λ _. to)
+              (sound : IsSound it.program it.placement (symbol it) from).
+            still_sound it.program it.placement (symbol it) it.is_shaped from sound to (
+              subst (Makes it.program it.placement (symbol it) from) moved
+                (move_makes it.program it.placement (symbol it) from) λ _. 0) in
+        let marker = op_at it.program at in
+        let onto =
+          λ (later : State) (other : ¬ (marker.kind ≡ Kind.Nothing))
+              (second : step it.program it.placement landed (symbol it) marker
+                ≡ some (only it.program it.placement landed later))
+              (same : (later.position ≡ suc at) × (later.base ≡ now.base))
+              (quiet : (later.gives_up ≡ now.gives_up)
+                × (later.outgoing ≡ now.outgoing)
+                × (later.sent ≡ now.sent))
+              (passes : Passes at now later).
+            let is_there : IsAt it.program landed marker = record {
+              has_op = listed_at it.program at (is_inside it.program at other);
+              may_run = rw here.is_quiet.has_nothing.0;
+            } in
+            let went =
+              moves it.program it.placement landed (symbol it) marker is_there here.is_quiet.goes_on
+                second in
+            by_going it.is_running {held = held} {Next = Next} {bytes = bytes} op first landed
+              stepped
+              (runs it.is_running (
+                by_going it.is_running marker is_there later second (
+                  arrived it.is_running (
+                    rest later
+                      (record {
+                        position = same.0;
+                        base = same.1 ∙ here.base;
+                        is_quiet = still_quiet it later here quiet;
+                        is_sound = after landed later went (after now landed jumped here.is_sound);
+                        is_informed =
+                            lands_informed it.program it.placement (symbol it) it.is_shaped now
+                              here.is_sound here.is_informed op.c landed later
+                              (rw here.position is_jump) (rw here.position lands) jumped went;
+                      })
+                      passes)))) in
+        let binds = target_is_bound it.program position op.c at lands in
+        by_test (ltb position at)
+          (λ forward.
+            let kind = (label_fields op.c marker (rw forward at binds)).0 in
+            onto _ (λ never. cc only (never, kind))
+              (label_step it.program it.placement landed _ marker kind) (refl, refl)
+              (refl, refl, refl) (same_values at now _ (refl, refl, refl, refl)))
+          λ back.
+            let kind = (loop_fields op.c marker (rw back at binds)).0 in
+            onto _ (λ never. cc only (never, kind))
+              (loop_step it.program it.placement landed _ marker kind) (refl, refl)
+              (refl, refl, refl) (enters now landed kind (refl, refl, refl, refl))
+
+    pub steps_by_jump : (at : ℕ)
+        → kind_at it.program position ≡ Kind.Jump
+        → target it.program position (op_at it.program position).c ≡ some at
+        → ((later : State) → IsHere it (suc at) later → Passes at now later → Next later bytes)
+        → Steps it.call.frame it.program it.placement held Next now bytes
+    steps_by_jump at kind lands =
+        let op = op_at it.program position in
+        taking at (rw kind (grind_qf only), λ never. cc only (never, kind)) lands
+          (jump_step it.program it.placement now _ op kind ∙ rw (here.position, lands))
+
+    pub steps_by_branch : (at : ℕ) (holds : Bool)
+        → kind_at it.program position ≡ Kind.Branch
+        → target it.program position (op_at it.program position).c ≡ some at
+        → test it.program it.placement now (op_at it.program position) ≡ some holds
+        → ((later : State)
+            → IsHere it (suc (cond holds at position)) later
+            → Passes at now later
+            → Next later bytes)
+        → Steps it.call.frame it.program it.placement held Next now bytes
+    steps_by_branch at true kind lands tested rest =
+        let op = op_at it.program position in
+        taking at (rw kind (grind_qf only), λ never. cc only (never, kind)) lands
+          (branch_step it.program it.placement now _ op kind ∙ rw (tested, here.position, lands))
+          rest
+    steps_by_branch at false kind _ tested rest =
+        let op = op_at it.program position in
+        let later = onward it.program it.placement now in
+        falling it here op later
+          (listed_at it.program position
+            (is_inside it.program position λ never. cc only (never, kind)))
+          (branch_step it.program it.placement now _ op kind ∙ rw tested) (refl, rw kind, refl)
+          (still_quiet it later here (refl, refl, refl))
+          λ there. rest later there (same_values at now later (refl, refl, refl, refl))
+
+  pub steps_by_exit :
+      {held : Held} {Next : State → Bytes → Type 0} {from : ℕ} {now : State} {bytes : Bytes}
+      (at : ℕ)
+      → IsHere it from now
+      → Exits it (suc at) (some from)
+      → at < length it.program.ops
+      → ((later : State) → IsHere it (suc at) later → Passes at now later → Next later bytes)
+      → Steps it.call.frame it.program it.placement held Next now bytes
+  steps_by_exit {from} {now} {bytes} at here (other, is_from, how) inside rest =
+      let same : other ≡ from = cc only is_from in
+      elim (rw same at how) [
+        | inl (kind, landing, lands, to) ↦
+            let equal : landing ≡ at = omega only to in
+            steps_by_jump here at kind (rw (← equal) lands) rest
+        | inr (kind, inl to) ↦
+            let equal : at ≡ from = omega only to in
+            steps_over here (omega only (inside, equal)) (inl kind) (rw (← equal) rest)
+        | inr (kind, inr (to, label)) ↦
+            let equal : at ≡ suc from = omega only to in
+            let next : from + 1 ≡ suc from = omega only in
+            let Between : State → Bytes → Type 0 =
+              λ middle new. IsHere it (suc from) middle × Passes from now middle × (new ≡ bytes) in
+            steps_then it.is_running {First = Between}
+              (λ middle new (there, passed, still). runs it.is_running (
+                steps_over there (omega only (inside, equal)) (inr (inl (rw (← next) label)))
+                  λ later arrived_there again. rw still (
+                    rest later (rw equal arrived_there) λ bound within.
+                      let early = passed bound λ never. absurd (cc only (never, kind)) in
+                      let late = again bound (rw (← equal) within) in
+                      record {
+                        values = λ index below. late.values index below ∙ early.values index below;
+                        rest = (late.rest.0 ∙ early.rest.0, late.rest.1 ∙ early.rest.1,
+                            late.rest.2 ∙ early.rest.2);
+                      })))
+              (steps_over here (omega only (inside, equal)) (inl kind)
+                λ later there passed. (there, passed, refl))
+      ]
+
+  -- ## Within a statement
+
+  changes_by_cut : (made : Made) (regs : Regs) (later : State) (bytes : Bytes) {position : ℕ}
+      → IsHere it position regs.state
+      → IsCut made.position regs.state later
+      → Changes it made nothing regs bytes (in_state it regs later) bytes
+  changes_by_cut _ _ _ _ here cut = record {
+    values = cut.values;
+    variables = λ variable _. inl λ i. cut.rest.0 i variable;
+    hidden = λ object offset. inl λ i. cut.rest.1 i object offset;
+    same = (cut.rest.2, refl);
+    has_base = here.base;
+    memory = λ _ _. inl refl;
+    are_bytes = λ are. are;
+  }
+
+  -- The variables are all as they were.
+  abbrev pub IsStill : Regs → Bytes → Facts
+  IsStill old bytes new after = (after ≡ bytes) × (new.state.variables ≡ old.state.variables)
+
+  mod _ {made : Made} {known : Known} {now : MirState} (at : ℕ)
+      (is_inner : kind_at it.program at ≡ Kind.Loop → made.position ≤ at) where
+    pub travels_over :
+        at < length it.program.ops
+        → IsMarker (kind_at it.program at)
+        → Travels it made (some at) (some (suc at)) known now nothing (λ _ _. Unit) IsStill
+    travels_over inside marker = moves_by_steps it λ regs bytes here _.
+        steps_over here inside marker λ later there passes.
+          let cut = passes made.position is_inner in
+          (in_state it regs later, (_, refl, refl, there),
+            changes_by_cut made regs later bytes here cut, (refl, cut.rest.0))
+
+    pub travels_by_exit : (from : ℕ)
+        → Exits it (suc at) (some from)
+        → at < length it.program.ops
+        → Travels it made (some from) (some (suc at)) known now nothing (λ _ _. Unit) IsStill
+    travels_by_exit _ exits inside = moves_by_steps it λ regs bytes here _.
+        steps_by_exit at here exits inside λ later there passes.
+          let cut = passes made.position is_inner in
+          (in_state it regs later, (_, refl, refl, there),
+            changes_by_cut made regs later bytes here cut, (refl, cut.rest.0))
+
+    pub travels_by_branch : (from : ℕ) (holds : Bool)
+        → kind_at it.program from ≡ Kind.Branch
+        → target it.program from (op_at it.program from).c ≡ some at
+        → Travels it made
+            (some from)
+            (some (suc (cond holds at from)))
+            known now nothing
+            (λ regs _. test it.program it.placement regs.state (op_at it.program from) ≡ some holds)
+            IsStill
+    travels_by_branch _ holds kind lands = moves_by_steps it λ regs bytes here (_, tested).
+        steps_by_branch here at holds kind lands tested λ later there passes.
+          let cut = passes made.position is_inner in
+          (in_state it regs later, (_, refl, refl, there),
+            changes_by_cut made regs later bytes here cut, (refl, cut.rest.0))
+
+  -- ## Between statements
+
+  -- The values that have to last come before the bound.
+  pub record AreBefore (bound : ℕ) (loans : Loans) : Type 0 where
+    pub lent : (loan : Loan) (place : Datum)
+        → IsIn loan loans
+        → it.home loan.local ≡ computed place
+        → IsEarlier place (size_of it loan.local) bound
+    pub pins : (value : ℕ) → it.result ≡ some value → value < bound
+
+  pub has_after_cut :
+      {scope : Scope} {known : Known} {now : MirState} (bound : ℕ) (regs : Regs) (later : State)
+      (bytes : Bytes)
+      → IsSettled it scope known now
+      → AreBefore bound scope.loans
+      → IsCut bound regs.state later
+      → HasLocals it known now regs bytes
+      → HasLocals it known now (in_state it regs later) bytes
+  has_after_cut {known} {now} bound regs later bytes settled before cut has =
+      let like : IsLike it now now regs (in_state it regs later) = record {
+        memory = grows_reflexive;
+        tables = same_view now.tables.view;
+        hiding = λ _ _ hides. hides;
+        bases = (has.has_base, cut.rest.2 ∙ has.has_base);
+      } in
+      let stays : (index : ℕ) → index < bound → Stays it regs.state later index =
+        λ index early _ found. cut.values index early ∙ found in
+      has_if_spared it known like bytes bytes known.locals
+        (record {
+          are_known = λ _ _ found. found;
+          variables = λ _ _ _ at _ _ i. cut.rest.0 i at;
+          rooms = λ local _ pointer (_, is_home).
+              (λ own.
+                  frame_stays it regs.state later pointer own
+                    (settled.rest.is_placed.rooms local pointer is_home).is_frame.0 cut.rest.2,
+                λ _ _ _. record { shared = λ _ _ _. refl; hidden = λ _ _ _ _ _. rw cut.rest.1 });
+          values = λ loan place at (listed, is_home) used. stays at (
+              is_early it place _ at bound used
+                (before.lent loan place (rw settled.steady.has_loans at listed) is_home));
+          lent = λ _ _ _ _. record { shared = λ _ _ _. refl; hidden = λ _ _ _ _ _. rw cut.rest.1 };
+          pins = λ value is_pin. stays value (before.pins value is_pin);
+          hiding = refl;
+          hidden = λ _ object offset _ _ _ i. cut.rest.1 i object offset;
+        })
+        has
+
+  -- `bound` is where the builder was at some point of the scope, before the loop if this is one.
+  mod _ (scope : Scope) (at bound : ℕ) (inside : at < length it.program.ops)
+      (before : AreBefore bound scope.loans)
+      (is_inner : kind_at it.program at ≡ Kind.Loop → bound ≤ at) where
+    pub idles_over :
+        IsMarker (kind_at it.program at) → Idles (reader_of it) scope (some at) (some (suc at))
+    idles_over marker _ _ settled = inr λ regs bytes is (agrees, has).
+        steps_over (is_here it regs is) inside marker λ later there passes. (in_state it regs later,
+          (_, refl, refl, there), (agrees,
+          has_after_cut bound regs later bytes settled before (passes bound is_inner) has))
+
+    pub lands : Lands (reader_of it) scope (suc at) (some (suc at))
+    lands _ _ _ (from, is_from, how) settled regs bytes is (agrees, has) =
+        steps_by_exit at (is_here it regs (rw is_from at is)) (from, refl, how) inside
+          λ later there passes. (in_state it regs later, (_, refl, refl, there), (agrees,
+            has_after_cut bound regs later bytes settled before (passes bound is_inner) has))
+
+    pub idles_by_exit :
+        (from : Code it) → Exits it (suc at) from → Idles (reader_of it) scope from (some (suc at))
+    idles_by_exit from exits known now settled = inr (lands from known now exits settled)

@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A remap that is defined, taken apart: MIR reads and unmaps, and then maps and writes.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Operations use remap_pages
+from RattleLanguage.Bytes use Bytes, overwrite, range
+from RattleLanguage.MemoryOp use load, map_pages, store, unmap_pages
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance
+from RattleMachine.History use History, record_access
+from RattleMachine.World use World, access_at, perform, perform_plain
+from RattleMemory.Memory use
+    Block, Memory, ThreadId, new_block, pages, perform_memory, pointer_into, store_bytes
+from RattleMemory.Result use Result, assumed, done, impossible, undefined, ◌>>=◌
+from RattleThreads.Proofs.Sharing.Births use replaced_here
+from RattleThreads.Proofs.Sharing.Blocks use Replaces, append_replaces
+from RattleThreads.Proofs.Sharing.Buffers use
+    bytes_at, load_cases, overwritten, store_answer, store_sets
+from RattleThreads.Proofs.Sharing.Cutting use Cutting, cutting_found, cutting_is_possible
+from RattleThreads.Proofs.Sharing.Lookup use Spans
+from RattleThreads.Proofs.Sharing.Recorded use
+    Notes, memory_is_defined, plain_is_noted, plain_outcome
+from RattleThreads.Proofs.Sharing.Sync use whole_write
+from native.List use length
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A B : Type 0} (first : Result A) (rest : A → Result B)
+    (defined : ¬ ((first >>= rest) ≡ undefined)) where
+  first_is_defined : ¬ (first ≡ undefined)
+  first_is_defined never = defined (ap (λ it. it >>= rest) never)
+
+  rest_is_defined : (a : A) → first ≡ done a → ¬ (rest a ≡ undefined)
+  rest_is_defined _ went never = defined (ap (λ it. it >>= rest) went ∙ never)
+
+mod _ (id : ThreadId) (new_size start : ℕ) where
+  abbrev pub then_store : Bytes → Option Pointer × World → Result (Option Pointer × World)
+  then_store bytes mapped = assumed mapped.0 >>= λ moved.
+      perform_plain x86_64 id (store moved new_size 1 bytes) tt mapped.1 >>= λ stored.
+      done (some moved, stored.1)
+
+  abbrev pub then_map : Bytes → Unit {0} × World → Result (Option Pointer × World)
+  then_map bytes freed =
+      perform_plain x86_64 id (map_pages new_size) (some start) freed.1 >>= then_store bytes
+
+  abbrev then_unmap : Pointer → (size : ℕ) → Bytes × World → Result (Option Pointer × World)
+  then_unmap pointer size loaded =
+      perform_plain x86_64 id (unmap_pages pointer size) tt loaded.1 >>= then_map loaded.0
+
+  pub record FirstHalf (pointer : Pointer) (size : ℕ) (world : World) : Type 0 where
+    pub once_read : History
+    pub history : History
+    pub memory : Memory
+    pub cutting : Cutting world.memory pointer size memory
+    pub has_read : Notes id (access_at pointer size false false) world.history once_read
+    pub has_cut : Notes id (access_at pointer size true false) once_read history
+    pub goes_on :
+        perform x86_64 id (remap_pages pointer size new_size) (some start) world
+        ≡ then_map
+            (bytes_at world.memory cutting.block (range pointer.address size))
+            (tt, record world { memory = memory; history = history })
+
+  pub first_half : (pointer : Pointer) (size : ℕ) (world : World)
+      → 0 < size
+      → ¬ (perform x86_64 id (remap_pages pointer size new_size) (some start) world ≡ undefined)
+      → FirstHalf pointer size world
+  first_half pointer size world positive defined =
+      let loading = perform_plain x86_64 id (load pointer size 1) tt world in
+      let can_load = first_is_defined loading (then_unmap pointer size) defined in
+      let answering = λ (result : Result Bytes).
+        ◌>>=◌ {B = Bytes × Memory} result λ bytes. done (bytes, world.memory) in
+      elim (load_cases world.memory pointer size (grind_qf only positive)) [
+        | inr (never, _) ↦
+            absurd
+              (memory_is_defined id (load pointer size 1) tt world can_load (ap answering never))
+        | inl (block, has_block, _, is_loaded) ↦
+            let bytes_of =
+              λ (it : BlockId). bytes_at world.memory it (range pointer.address size) in
+            let noted =
+              plain_is_noted id (load pointer size 1) tt world can_load (bytes_of block)
+                world.memory (ap answering is_loaded) in
+            let middle = record world { history = noted.0 } in
+            let outcome =
+              plain_outcome id (unmap_pages pointer size) tt middle
+                (first_is_defined (perform_plain x86_64 id (unmap_pages pointer size) tt middle)
+                  (then_map (bytes_of block))
+                  (rest_is_defined loading (then_unmap pointer size) defined
+                    (bytes_of block, middle) noted.2))
+                (cutting_is_possible world.memory pointer size) in
+            let cutting =
+              cutting_found world.memory pointer size outcome.memory outcome.on_memory in
+            record {
+              once_read = noted.0;
+              history = outcome.history;
+              memory = outcome.memory;
+              cutting = cutting;
+              has_read = noted.1;
+              has_cut = outcome.on_history;
+              goes_on =
+                  ap (λ it. it >>= then_unmap pointer size) noted.2
+                  ∙ ap (λ it. it >>= then_map (bytes_of block)) outcome.is_done
+                  ∙ ap
+                      (λ it.
+                        then_map (bytes_of it)
+                          (tt, record world { memory = outcome.memory; history = outcome.history }))
+                      (some-injective block cutting.block (sym has_block ∙ cutting.has_block));
+            }
+      ]
+
+  abbrev pub zero_pages : Block
+  zero_pages = new_block pages (range start new_size) λ _. byte 0 no_provenance
+
+  abbrev pub filled_pages : Bytes → Block
+  filled_pages bytes = record zero_pages {
+    contents = overwrite (range start new_size) bytes zero_pages.contents;
+  }
+
+  pub record SecondHalf (bytes : Bytes) (before : Memory) (earlier : History) : Type 0 where
+    pub once_mapped : History
+    pub history : History
+    pub memory : Memory
+    pub has_mapped :
+        record_access id (whole_write (length before) (range start new_size)) earlier
+        ≡ done once_mapped
+    pub has_stored :
+        record_access id (whole_write (length before) (range start new_size)) once_mapped
+        ≡ done history
+    pub replaces : Replaces (before ++ [ zero_pages ]) (length before) (filled_pages bytes) memory
+
+  pub second_half : (bytes : Bytes) (world : World)
+      → 0 < new_size
+      → ¬ (then_map bytes (tt, world) ≡ undefined)
+      → let moved = pointer_into (length world.memory) start in
+        perform_memory x86_64 (map_pages new_size) (some start) world.memory
+          ≡ done (some moved, world.memory ++ [ zero_pages ])
+        → (it : SecondHalf bytes world.memory world.history) × (then_map bytes (tt, world)
+            ≡ done (some moved, record world { memory = it.memory; history = it.history }))
+  second_half bytes world positive defined is_mapped =
+      let block = length world.memory in
+      let moved = pointer_into block start in
+      let longer = world.memory ++ [ zero_pages ] in
+      let asking = perform_plain x86_64 id (map_pages new_size) (some start) world in
+      let noted =
+        plain_is_noted id (map_pages new_size) (some start) world
+          (first_is_defined asking (then_store bytes) defined) (some moved) longer is_mapped in
+      let middle = record world { memory = longer; history = noted.0 } in
+      let answering : Unit {0} × World → Result (Option Pointer × World) =
+        λ stored. done (some moved, stored.1) in
+      let outcome =
+        plain_outcome id (store moved new_size 1 bytes) tt middle
+          (first_is_defined (perform_plain x86_64 id (store moved new_size 1 bytes) tt middle)
+            answering
+            (rest_is_defined asking (then_store bytes) defined (some moved, middle) noted.2))
+          (can_store longer moved) in
+      let is_new = replaced_here (append_replaces world.memory zero_pages) in
+      let spans : Spans longer moved new_size block = rw is_new (grind_qf only tt, refl) in
+      (record {
+        once_mapped = noted.0;
+        history = outcome.history;
+        memory = outcome.memory;
+        has_mapped = noted.1;
+        has_stored = outcome.on_history;
+        replaces =
+            subst
+              (λ it.
+                Replaces longer block (overwritten longer moved new_size bytes it) outcome.memory)
+              is_new
+              (store_sets longer moved new_size bytes block outcome.memory (grind_qf only positive)
+                refl spans
+                (store_answer (store_bytes longer moved new_size 1 bytes) outcome.memory
+                  outcome.on_memory));
+      },
+        ap (λ it. it >>= then_store bytes) noted.2 ∙ ap (λ it. it >>= answering) outcome.is_done)
+    where
+      can_store : (memory : Memory) (moved : Pointer)
+          → ¬ (perform_memory x86_64 (store moved new_size 1 bytes) tt memory ≡ impossible)
+      can_store _ _ never = grind_qf only never

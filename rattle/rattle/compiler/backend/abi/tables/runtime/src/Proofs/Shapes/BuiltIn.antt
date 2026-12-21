@@ -1,0 +1,648 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Laying out an array, a vector or a `MaybeUninit`.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Float use binary32
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Layout use
+    composite_layout, extent_of, if_small, is_vector, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Scalars use Layout, maybe_uninit_layout, scalar_layout
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, array_shape, variant_of_tag
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use IntTy, Ty
+from RattleLanguage.Target use Target, max_type_size, x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, a_const, array_of, as_const, maybe_uninit_of, scalar, simd_of
+from RattleTableRuntime.Contents use depth_limit
+from RattleTableRuntime.Keys use key_count
+from RattleTableRuntime.Language use draft_array, draft_built_in, lay_out_built_in
+from RattleTableRuntime.Meaning use Caller, Postcondition, in_cache
+from RattleTableRuntime.Proofs.Rules use enter
+from RattleTableRuntime.Proofs.Shapes.Definitions use as_aggregate, is_large_shape, is_small_shape
+from RattleTableRuntime.Proofs.Shapes.Drafts use
+    Drafts, Words, drafts, frames_in, in_draft, in_room, with_words, ◌&◌
+from RattleTableRuntime.Proofs.Shapes.Fills use IsDrafted, fill_layout_spec
+from RattleTableRuntime.Proofs.Shapes.Headers use
+    IsInner, IsOwnType, built_from, fails_outside, has_align, in_image, is_built, is_generic,
+    is_uninhabited, read_info_spec, still_own
+from RattleTableRuntime.Proofs.Steps.Recipes use address_part, argument_word, constant_facts
+from RattleTableRuntime.Proofs.Tables use inspect_table, table_fits
+from RattleTableRuntime.Protocol use IsCache
+from RattleTableRuntime.Runtime use Calls
+from RattleTableRuntime.Scratch use
+    align_slot, flags_word, niche_count_slot, niche_offset_slot, niche_size_slot, niche_start_slot,
+    size_slot, tag_offset_slot, tag_size_slot, uninhabited_slot
+from RattleTableRuntime.TypeWords use named_by, tag_in
+from RattleTables.Format use
+    array_head, const_head, depth_unit, first_address, maybe_uninit_head, no_variant, simd_head
+from RattleTables.Metadata use HasLayout, digit_of, is_scalar_type
+from RattleTables.Proofs.View use ◌then◌
+from RattleTables.Steps use arguments_of
+from RattleTables.Stored use Tables
+from RattleTables.Table use value_table, word_at
+from RattleTables.View use Extends, Represents, Settles, View
+from RattleUsable.Proofs.Deeper use is_found_deeper
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt
+from native.List use get_elem?, get_or
+from native.Nat use mod-add-div, mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+by_quotient : (limit size count : ℕ)
+    → 0 < size
+    → (limit / size < count → limit < count * size) × (count ≤ limit / size → count * size ≤ limit)
+by_quotient limit size count positive =
+    (λ many.
+        let same : count ≡ limit / size + 1 + (count - limit / size - 1) = omega only many in
+        omega only (ap (λ n. n * size) same, mod-add-div limit size, mod-lt limit positive),
+      λ few.
+        let same : limit / size ≡ count + (limit / size - count) = omega only few in
+        omega only (ap (λ n. n * size) same, mod-add-div limit size))
+
+mod _ (declarations : Declarations) where
+  -- A built-in type's layout, given that of the type in it.
+  abbrev layout_around : Concrete → Option Layout → Option Layout
+  layout_around (maybe_uninit_of inner) found =
+      bind found λ layout. some (maybe_uninit_layout inner layout)
+  layout_around ty found = composite_layout declarations (λ _. found) ty
+
+  record IsAround (inner outer : Concrete) : Type 0 where
+    by_inner : (limit : ℕ)
+        → layout_within declarations (suc limit) outer
+          ≡ layout_around outer (layout_within declarations limit inner)
+    if_none : layout_around outer none ≡ none
+    is_plain :
+        (named_by declarations outer ≡ none)
+        × (get_elem? (arguments_of (value_table outer)) 0 ≡ some (value_table inner))
+    has_no_tag : (shape : Shape)
+        → shape_of declarations outer ≡ some shape
+        → (shape.tag ≡ range 0 0) × (variant_of_tag shape 0 ≡ some 0)
+
+  abbrev HasNoTag : Shape → Type 0
+  HasNoTag shape = (shape.tag ≡ range 0 0) × (variant_of_tag shape 0 ≡ some 0)
+
+  abbrev vector_shape : (count : ℕ) → Layout → Shape
+  vector_shape count lane = record (array_shape lane count) { align = count * lane.size }
+
+  abbrev from_shape : Concrete → Option Shape → Option Layout
+  from_shape ty found = as_aggregate declarations ty (bind found (if_small declarations))
+
+  abbrev vector_if : Concrete → (count : ℕ) → (Concrete → Option Layout) → Bool → Option Layout
+  vector_if lane count of_lane allowed =
+      from_shape (simd_of lane count)
+        (bind (bind (only_if allowed lane) of_lane) λ layout. some (vector_shape count layout))
+
+  is_around :
+      (head : ℕ) (inner : Concrete) (count : ℕ) → IsAround inner (built_from head inner count)
+  is_around head inner count = by_tests (eqb head array_head) (eqb head simd_head)
+    where
+      by_tests : (a b : Bool)
+          → IsAround inner
+              (cond a (array_of inner count) (cond b (simd_of inner count) (maybe_uninit_of inner)))
+      by_tests true _ = record {
+        by_inner = λ _. refl;
+        if_none = refl;
+        is_plain = (refl, refl);
+        has_no_tag = λ shape found.
+            let (layout, _, same) =
+              bind_found (layout_within declarations declarations.limits.max_type_depth inner)
+                (λ own. some (array_shape own count)) found in
+            subst HasNoTag (some-injective (array_shape layout count) shape same) (refl, refl);
+      }
+      by_tests false true = record {
+        by_inner = λ limit.
+            elim (is_vector inner count)
+              as (λ allowed.
+                vector_if inner count (layout_within declarations limit) allowed
+                ≡ vector_if inner count (λ _. layout_within declarations limit inner) allowed) [
+                  | true ↦ refl
+                  | false ↦ refl
+                ];
+        if_none =
+            elim (is_vector inner count)
+              as (λ allowed. vector_if inner count (λ _. none) allowed ≡ none) [
+                | true ↦ refl
+                | false ↦ refl
+              ];
+        is_plain = (refl, refl);
+        has_no_tag = λ shape found.
+            let (layout, _, same) =
+              bind_found
+                (bind (only_if (is_vector inner count) inner)
+                  (layout_within declarations declarations.limits.max_type_depth))
+                (λ own. some (vector_shape count own)) found in
+            subst HasNoTag (some-injective (vector_shape count layout) shape same) (refl, refl);
+      }
+      by_tests false false = record {
+        by_inner = λ _. refl;
+        if_none = refl;
+        is_plain = (refl, refl);
+        has_no_tag = λ shape found. absurd (none-ne-some shape found);
+      }
+
+  fits_if_small :
+      declarations.target ≡ x86_64
+      → (ty : Concrete) (shape : Shape) (layout : Layout) → from_shape ty (some shape) ≡ some layout
+      → shape.size ≤ max_type_size x86_64
+  fits_if_small on_x86_64 ty shape layout found = elim (dec_lt (max_type_size x86_64) shape.size) [
+    | yes large ↦ absurd (
+        none-ne-some layout (
+          sym
+            (ap (as_aggregate declarations ty) (is_large_shape declarations on_x86_64 shape large))
+          ∙ found))
+    | no small ↦ omega only small
+  ]
+
+  pub elements_fit :
+      declarations.target ≡ x86_64
+      → (inner : Concrete) (count : ℕ) (layout : Layout) (is_array : Bool)
+      → layout_of declarations (cond is_array (array_of inner count) (simd_of inner count))
+        ≡ some layout
+      → (own : Layout) × (layout_of declarations inner ≡ some own)
+        × count * own.size ≤ max_type_size x86_64
+  elements_fit on_x86_64 inner count layout is_array =
+      by_inner is_array (layout_within declarations declarations.limits.max_type_depth inner) refl
+    where
+      if_allowed : (own : Layout) (allowed : Bool)
+          → vector_if inner count (λ _. some own) allowed ≡ some layout
+          → count * own.size ≤ max_type_size x86_64
+      if_allowed own true found =
+          fits_if_small on_x86_64 (simd_of inner count) (vector_shape count own) layout found
+      if_allowed _ false found = absurd (none-ne-some layout found)
+
+      through : (ty : Concrete)
+          → IsAround inner ty
+          → (found : Option Layout)
+          → layout_within declarations declarations.limits.max_type_depth inner ≡ found
+          → layout_of declarations ty ≡ some layout
+          → layout_around ty found ≡ some layout
+      through ty around _ same has_layout =
+          ap (layout_around ty) (sym same) ∙ sym (around.by_inner _) ∙ has_layout
+
+      by_inner : (b : Bool) (found : Option Layout)
+          → layout_within declarations declarations.limits.max_type_depth inner ≡ found
+          → layout_of declarations (cond b (array_of inner count) (simd_of inner count))
+            ≡ some layout
+          → (own : Layout) × (layout_of declarations inner ≡ some own)
+            × count * own.size ≤ max_type_size x86_64
+      by_inner true none same has_layout = absurd (
+          none-ne-some layout
+            (through (array_of inner count) (is_around 1 inner count) none same has_layout))
+      by_inner false none same has_layout = absurd (
+          none-ne-some layout (
+            sym (is_around 2 inner count).if_none
+            ∙ through (simd_of inner count) (is_around 2 inner count) none same has_layout))
+      by_inner true (some own) same has_layout = (own,
+          is_found_deeper declarations _ inner own same,
+          fits_if_small on_x86_64 (array_of inner count) (array_shape own count) layout
+            (through (array_of inner count) (is_around 1 inner count) (some own) same has_layout))
+      by_inner false (some own) same has_layout = (own,
+          is_found_deeper declarations _ inner own same,
+          if_allowed own (is_vector inner count)
+            (through (simd_of inner count) (is_around 2 inner count) (some own) same has_layout))
+
+  -- A scalar is a lane if it has bytes.
+  is_vector_by :
+      declarations.target ≡ x86_64
+      → (lane : Concrete) (layout : Layout) (count : ℕ) → layout_of declarations lane ≡ some layout
+      → is_vector lane count
+        ≡ is_scalar_type lane
+          && (ltb 0 layout.size && (ltb 0 count && eqb (bit_and count (count - 1)) 0))
+  is_vector_by on_x86_64 (scalar ty) layout count found =
+      by_type ty (ap (λ (own : Target). scalar_layout own ty) (sym on_x86_64) ∙ found)
+    where
+      test_for : Option Layout → Bool
+      test_for own =
+          elim own [ some one ↦ ltb 0 one.size | none ↦ true ]
+          && (ltb 0 count && eqb (bit_and count (count - 1)) 0)
+
+      by_type : (own : Ty)
+          → scalar_layout x86_64 own ≡ some layout
+          → is_vector (scalar own) count ≡ test_for (some layout)
+      by_type (Ty.int own) =
+          elim own
+            as (λ one.
+              scalar_layout x86_64 (Ty.int one) ≡ some layout
+              → is_vector (scalar (Ty.int one)) count ≡ test_for (some layout)) [
+                | IntTy.u8 ↦ ap test_for
+                | _ ↦ ap test_for
+              ]
+      by_type (Ty.float binary32) = ap test_for
+      by_type (Ty.maybe_nan binary32) = ap test_for
+      by_type _ = ap test_for
+  is_vector_by _ _ _ _ _ = refl
+
+-- Zero, or else a type that has to be laid out first, with a number above its address.
+abbrev pub IsNext : Declarations → View → Concrete → (n : ℕ) → Type 0
+IsNext declarations view ty n =
+    ¬ (n ≡ 0)
+    → n < 2 ^ 64
+      × (inner : Concrete) × Represents view (n % 2 ^ 48) inner
+      × IsInner declarations inner ty
+
+mod _ (caller : Caller) where
+  pub is_next : {tables : Tables} {inner ty : Concrete} (address above : ℕ)
+      → IsCache caller.is_linked tables
+      → Represents tables.view address inner
+      → IsInner caller.executable.program.declarations inner ty
+      → (n : ℕ) → (n ≡ above * depth_unit + address) × above ≤ no_variant
+      → IsNext caller.executable.program.declarations tables.view ty n
+  is_next {tables} {inner} address _ is_cache represents is_inner n sum _ =
+      let fits = table_fits caller.is_linked is_cache represents in
+      let same : n % 2 ^ 48 ≡ address = omega only (sum, fits) in
+      (omega only (sum, fits), inner, ap tables.view.table_at same ∙ represents, is_inner)
+
+  pub count_word : {tables : Tables} {table : ℕ} (ty : Concrete) (count : ℕ)
+      → IsCache caller.is_linked tables
+      → Represents tables.view table ty
+      → get_elem? (arguments_of (value_table ty)) 1 ≡ some (value_table (a_const count))
+      → (own : ℕ) × (tables.view.word (word_at table 4) ≡ some own)
+        × (tables.view.word (word_at own 3) ≡ some count)
+  count_word ty count is_cache represents has_count =
+      let (own, has_word, is_const) =
+        argument_word caller.is_linked is_cache (value_table ty) represents 1 _ has_count in
+      (own, has_word,
+        elim (inspect_table caller.is_linked is_cache is_const) [
+          | inl is_at ↦
+              elim ((constant_facts caller.is_linked own _ is_at).if_value (a_const count) refl) [
+                | inl (wrong, _) ↦ absurd (cc only wrong)
+                | inr (same, _, has_zero) ↦
+                    in_image caller is_cache _ _ has_zero ∙ sym (ap as_const same)
+              ]
+          | inr it ↦
+              let is_head : it.head ≡ const_head = grind_qf only it.has_head in
+              let (n, has_n, is_key) =
+                it.key 0 (omega only (ap (key_count caller.executable) is_head)) in
+              has_n ∙ λ j. some (is_key.otherwise refl j)
+        ])
+
+  mod _ {tables : Tables} (is_cache : IsCache caller.is_linked tables) {address : ℕ}
+      {inner : Concrete}
+      (it : HasLayout caller.executable.program.declarations tables.view.word address inner) where
+    record HasElements (count : ℕ) (words : Words) : Type 0 where
+      size :
+          (words size_slot ≡ count * it.layout.size) × count * it.layout.size ≤ max_type_size x86_64
+      rest :
+          (words align_slot ≡ it.layout.align)
+          × (words uninhabited_slot ≡ cond it.layout.inhabited 0 1)
+          × (words niche_count_slot ≡ it.layout.niche.numbers.size)
+          × words niche_size_slot < 256
+      if_niche :
+          0 < it.layout.niche.numbers.size
+          → let gap = it.layout.niche in
+            (words niche_offset_slot ≡ gap.bytes.start)
+            × (words niche_size_slot ≡ gap.bytes.size)
+            × (words niche_start_slot ≡ gap.numbers.start % 256 ^ gap.bytes.size)
+      untagged : (words tag_size_slot ≡ 0) × (words tag_offset_slot ≡ 0) × (words flags_word ≡ 0)
+
+    draft_array_spec : {words : Words} {room : ℕ} (count : ℕ)
+        → 0 < room
+        → (max_type_size x86_64 < count * it.layout.size → caller.MayAbort)
+        → Drafts caller tables words room draft_array [ address, count ] (HasElements count)
+    draft_array_spec count deep fails = drafts deep λ _ done.
+        let size = it.layout.size in
+        (refl,
+          λ _. (_, in_cache it.words.0,
+            (λ positive.
+              let rule = by_quotient (max_type_size x86_64) size count (omega only positive) in
+              (omega only positive, (λ large. fails (rule.0 large),
+                λ few.
+                  let small = rule.1 few in
+                  (omega only small,
+                    in_room refl & (_, in_cache it.words.1, (omega only, (_,
+                      has_align caller is_cache it,
+                      in_room refl & (_, in_cache it.words.1, (omega only, (omega only,
+                        in_room refl & (_, in_cache it.has_niche.words.0,
+                          in_room refl & (_, in_cache it.words.1, (omega only, (omega only,
+                            in_room refl & (_, in_cache it.has_niche.words.1,
+                              in_room refl & (_, in_cache it.has_niche.words.2,
+                                in_room refl
+                                  & in_room refl
+                                  & in_room refl
+                                  & in_room refl
+                                  & in_room refl
+                                  & done _ refl (record {
+                                    size = (refl, small);
+                                    rest = (refl,
+                                        is_uninhabited caller.executable.program.declarations it,
+                                        refl, mod-lt (it.info / 2 ^ 16) (omega only));
+                                    if_niche = it.has_niche.if_any;
+                                    untagged = (refl, refl, refl);
+                                  })))))))))))))))),
+            λ empty.
+              let small : count * size ≤ max_type_size x86_64 =
+                omega only (ap (λ n. count * n) empty) in
+              (omega only small,
+                in_room refl & (_, in_cache it.words.1, (omega only, (_,
+                  has_align caller is_cache it,
+                  in_room refl & (_, in_cache it.words.1, (omega only, (omega only,
+                    in_room refl & (_, in_cache it.has_niche.words.0,
+                      in_room refl & (_, in_cache it.words.1, (omega only, (omega only,
+                        in_room refl & (_, in_cache it.has_niche.words.1,
+                          in_room refl & (_, in_cache it.has_niche.words.2,
+                            in_room refl
+                              & in_room refl
+                              & in_room refl
+                              & in_room refl
+                              & in_room refl
+                              & done _ refl (record {
+                                size = (refl, small);
+                                rest = (refl,
+                                    is_uninhabited caller.executable.program.declarations it, refl,
+                                    mod-lt (it.info / 2 ^ 16) (omega only));
+                                if_niche = it.has_niche.if_any;
+                                untagged = (refl, refl, refl);
+                              })))))))))))))))))
+
+    abbrev Drafted : Concrete → Words → Type 0
+    Drafted ty new =
+        (layout : Layout) × (layout_around caller.executable.program.declarations ty
+            (some it.layout)
+          ≡ some layout)
+        × IsDrafted new (extent_of layout) (range 0 0)
+        × (new flags_word ≡ 0)
+
+    small_shape : (ty : Concrete) (shape : Shape)
+        → shape.size ≤ max_type_size x86_64
+        → from_shape caller.executable.program.declarations ty (some shape)
+          ≡ some (aggregate_layout caller.executable.program.declarations.target ty shape)
+    small_shape ty shape small = ap (as_aggregate caller.executable.program.declarations ty) (
+        is_small_shape caller.executable.program.declarations caller.is_linked.is_placed.is_x86_64
+          shape small)
+
+    large_shape : (ty : Concrete) (shape : Shape)
+        → max_type_size x86_64 < shape.size
+        → from_shape caller.executable.program.declarations ty (some shape) ≡ none
+    large_shape ty shape large = ap (as_aggregate caller.executable.program.declarations ty) (
+        is_large_shape caller.executable.program.declarations caller.is_linked.is_placed.is_x86_64
+          shape large)
+
+    with_elements : (count align : ℕ) (new : Words) {old : Words}
+        → HasElements count old
+        → ¬ (count ≡ 0)
+        → (new align_slot ≡ align) × align ≤ max_type_size x86_64
+        → map new [ 1, 3, 4, 5, 6, 7, 8, 9 ] ≡ map old [ 1, 3, 4, 5, 6, 7, 8, 9 ]
+        → let shape = array_shape it.layout count in
+          IsDrafted new
+            (record {
+              size = shape.size;
+              align = align;
+              inhabited = shape.inhabited;
+              niche = shape.niche;
+            })
+            (range 0 0)
+    with_elements zero _ _ _ positive _ _ = absurd (positive refl)
+    with_elements (suc count) _ _ own _ aligned alike =
+        let same = λ (i : ℕ). ap (λ (list : List ℕ). get_or list i 0) alike in
+        record {
+          extent = (same 0 ∙ own.size.0, aligned.0, grind_qf only (same 1 ∙ own.rest.1),
+              same 5 ∙ own.rest.2);
+          is_small = (own.size.1, aligned.1, omega only (same 3, own.rest.3));
+          if_niche = λ positive.
+              let gap = own.if_niche positive in (same 2 ∙ gap.0, same 3 ∙ gap.1, same 4 ∙ gap.2);
+          has_tag = (same 7 ∙ own.untagged.0, same 6 ∙ own.untagged.1, inl refl);
+          at_tag = λ tagged. absurd (omega only tagged);
+        }
+
+    draft_built_in_spec : {words : Words} {room : ℕ} (table head count : ℕ)
+        → 1 < room × 0 < head × head ≤ maybe_uninit_head
+        → let ty = built_from head inner count in
+          Represents tables.view table ty
+          → (layout_around caller.executable.program.declarations ty (some it.layout) ≡ none
+              → caller.MayAbort)
+          → Drafts caller tables words room draft_built_in [ table, head, address ] (Drafted ty)
+    draft_built_in_spec table (suc zero) count deep represents fails =
+        drafts (omega only deep) λ _ done.
+          let ty = array_of inner count in
+          let shape = array_shape it.layout count in
+          let counted = count_word ty count is_cache represents refl in
+          (refl,
+            λ _ _. (λ wrong. absurd (omega only wrong),
+              λ _. (_, in_cache counted.1, (_, in_cache counted.2,
+                (λ _.
+                  (draft_array_spec count (omega only deep)
+                      λ large. fails (large_shape ty shape large)).next
+                    λ new alike own.
+                      (λ empty.
+                          in_room refl
+                          & in_room refl
+                          & done _ alike (_, small_shape ty shape own.size.1,
+                              record {
+                                extent = (own.size.0, own.rest.0, grind_qf only empty,
+                                    sym (
+                                      ap (λ n. (array_shape it.layout n).niche.numbers.size)
+                                        empty));
+                                is_small = (own.size.1, it.is_small.1, own.rest.3);
+                                if_niche = λ positive. absurd (
+                                    omega only (positive,
+                                      ap (λ n. (array_shape it.layout n).niche.numbers.size)
+                                        empty));
+                                has_tag = (own.untagged.0, own.untagged.1, inl refl);
+                                at_tag = λ tagged. absurd (omega only tagged);
+                              },
+                              own.untagged.2),
+                        λ positive. done new alike (_, small_shape ty shape own.size.1,
+                          with_elements count it.layout.align new own positive
+                            (own.rest.0, it.is_small.1) refl,
+                          own.untagged.2)),
+                λ other. absurd (other refl))))))
+    draft_built_in_spec table (suc (suc zero)) count deep represents fails =
+        drafts (omega only deep) λ _ done.
+          let ty = simd_of inner count in
+          let shape = vector_shape caller.executable.program.declarations count it.layout in
+          let counted = count_word ty count is_cache represents refl in
+          let test =
+            is_vector_by caller.executable.program.declarations caller.is_linked.is_placed.is_x86_64
+              inner it.layout count it.has_layout in
+          let given = λ (allowed : Bool) (same : is_vector inner count ≡ allowed).
+            ap (vector_if caller.executable.program.declarations inner count λ _. some it.layout)
+              same in
+          (refl,
+            λ _ _. (λ wrong. absurd (omega only wrong),
+              λ _. (_, in_cache counted.1, (_, in_cache counted.2,
+                (λ wrong. absurd (omega only wrong),
+                λ _. (_, in_cache it.words.1, (omega only, (omega only,
+                  (λ composite. fails (given false (grind_qf only (test, it.flags.0, composite))),
+                  λ is_scalar. (_, in_cache it.words.0,
+                    (λ empty. fails (given false (grind_qf only (test, empty))),
+                    λ has_bytes. (λ empty. fails (given false (grind_qf only (test, empty))),
+                      λ positive. (omega only positive,
+                        (λ uneven. fails (given false (grind_qf only (test, uneven))),
+                        λ even.
+                          let allowed = given true (
+                            grind_qf only
+                              (test, it.flags.0, is_scalar, has_bytes, positive, even)) in
+                          (draft_array_spec count (omega only deep)
+                              λ large. fails (allowed ∙ large_shape ty shape large)).next
+                            λ new alike own. (_, in_draft 1 refl,
+                              in_room refl
+                                & done _ alike (_, allowed ∙ small_shape ty shape own.size.1,
+                                    with_elements count (count * it.layout.size) _ own positive
+                                      own.size refl,
+                                    own.untagged.2))))))))))))))))
+    draft_built_in_spec _ (suc (suc (suc zero))) _ deep _ _ = drafts (omega only deep) λ _ done.
+        (refl,
+          λ _ _.
+            (λ _.
+                (draft_array_spec 1 (omega only deep)
+                    λ large. absurd (omega only (large, it.is_small.0))).next
+                  λ new alike own.
+                    in_room refl
+                    & in_room refl
+                    & done _ alike (maybe_uninit_layout inner it.layout, refl,
+                        record {
+                          extent = (omega only own.size.0, own.rest.0, refl, refl);
+                          is_small = (it.is_small.0, it.is_small.1, own.rest.3);
+                          if_niche = λ positive. absurd (omega only positive);
+                          has_tag = (own.untagged.0, own.untagged.1, inl refl);
+                          at_tag = λ tagged. absurd (omega only tagged);
+                        },
+                        own.untagged.2),
+              λ other. absurd (other refl)))
+    draft_built_in_spec _ _ _ deep _ _ = absurd (omega only deep)
+
+  pub lay_out_built_in_spec :
+      {tables : Tables} {words : Words} {room table : ℕ} {ty : Concrete} {Then : Postcondition}
+      (own : IsOwnType caller tables.view table ty)
+      → 3 < room
+      → caller.MayRunOut
+      → IsCache caller.is_linked tables
+      → address_part own.n < first_address
+      → (layout_of caller.executable.program.declarations ty ≡ none → caller.MayAbort)
+      → ((n : ℕ) (later : Tables) (new : Words)
+          → IsCache caller.is_linked later
+          → Extends tables.view later.view
+          → frames_in new ≡ frames_in words
+          → n < 2 ^ 48
+          → IsNext caller.executable.program.declarations later.view ty n
+          → Then n (with_words later new))
+      → Calls caller room lay_out_built_in [ table ] (with_words tables words) Then
+  lay_out_built_in_spec {words} {table} {ty} own deep may_run_out is_cache low fails done =
+      elim own.form [
+        | is_generic _ _ _ high _ _ _ _ ↦ absurd (omega only (low, high))
+        | is_built inner count among same ↦
+            let around =
+              subst⁻¹ (IsAround caller.executable.program.declarations inner) same (
+                is_around caller.executable.program.declarations (address_part own.n) inner
+                  count) in
+            let is_inner : IsInner caller.executable.program.declarations inner ty = record {
+              fails = λ limit lacks.
+                  around.by_inner limit
+                  ∙ ap (layout_around caller.executable.program.declarations ty) lacks
+                  ∙ around.if_none;
+            } in
+            let (address, has_word, represents) =
+              argument_word caller.is_linked is_cache (value_table ty) own.represents 0 _
+                around.is_plain.1 in
+            enter caller (omega only deep) (refl,
+              λ _ _ _. (_, in_cache has_word,
+                (read_info_spec caller address inner (omega only deep) is_cache represents λ lacks.
+                    fails
+                      (fails_outside caller.executable.program.declarations is_inner lacks)).next
+                  λ n later later_cache grows info.
+                    (λ _.
+                        done address later words later_cache grows refl
+                          (omega only (table_fits caller.is_linked is_cache represents))
+                          (is_next address 0 later_cache (grows.table_at _ _ represents) is_inner
+                            address (omega only)),
+                      λ filled.
+                        let (it, is_info) = info.1 filled in
+                        let depth = n / 2 ^ 32 % 2 ^ 16 in
+                        let settles =
+                          subst
+                            (λ word.
+                              Settles
+                                (λ limit.
+                                  layout_within caller.executable.program.declarations limit inner)
+                                (digit_of word 32 16) it.layout)
+                            is_info it.depth in
+                        (omega only, (omega only, (omega only,
+                          (omega only caller.is_linked.depth_fits,
+                          (λ too_deep. fails (
+                            is_inner.fails (depth_limit caller.executable) (
+                              settles.not_before (depth_limit caller.executable)
+                                (omega only too_deep))),
+                          λ shallow. (λ _. may_run_out,
+                            λ fits. (_, in_cache (grows.word _ _ own.has_word),
+                              (draft_built_in_spec later_cache it table (address_part own.n) count
+                                  (omega only (deep, among))
+                                  (subst (Represents later.view table) same
+                                    (grows.table_at _ _ own.represents))
+                                  λ lacks. fails (
+                                    around.by_inner (depth_limit caller.executable)
+                                    ∙ ap₂ (layout_around caller.executable.program.declarations)
+                                        same
+                                        (settles.from_then_on (depth_limit caller.executable)
+                                          (omega only shallow))
+                                    ∙ lacks)).next
+                                λ new alike (layout, found, is_drafted, no_flags).
+                                  (fill_layout_spec caller may_run_out {depth = depth + 1}
+                                      {fields = 0} (omega only (deep, shallow, fits)) later_cache
+                                      (still_own caller grows own)
+                                      (record {
+                                        layout = layout;
+                                        is_composite = own.is_type.1;
+                                        settles = record {
+                                          from_then_on = elim [
+                                            | zero ↦ λ high. absurd (omega only high)
+                                            | suc limit ↦ λ high.
+                                                around.by_inner limit
+                                                ∙ ap₂
+                                                    (layout_around
+                                                      caller.executable.program.declarations)
+                                                    same
+                                                    (settles.from_then_on limit (omega only high))
+                                                ∙ found
+                                          ];
+                                          not_before = elim [
+                                            | zero ↦ λ _. refl
+                                            | suc limit ↦ λ early.
+                                                is_inner.fails limit
+                                                  (settles.not_before limit (omega only early))
+                                          ];
+                                        };
+                                        is_drafted =
+                                            subst⁻¹ (IsDrafted new (extent_of layout))
+                                              (untagged
+                                                (shape_of caller.executable.program.declarations ty)
+                                                λ shape has_shape.
+                                                  (around.has_no_tag shape has_shape).0)
+                                              is_drafted;
+                                        flags = (inl no_flags,
+                                            λ positive. absurd (omega only (positive, no_flags)));
+                                        tail = λ shape has_shape.
+                                            let plain = around.has_no_tag shape has_shape in
+                                            record {
+                                              unless_enum = λ _.
+                                                  (ap (λ (tag : Range). tag.size) plain.0,
+                                                    λ variant is_variant.
+                                                      some-injective variant 0
+                                                        (sym is_variant ∙ plain.1));
+                                              if_enum =
+                                                  λ wrong. absurd (omega only (wrong, no_flags));
+                                              if_explicit = λ definition named. absurd (
+                                                  none-ne-some definition
+                                                    (sym around.is_plain.0 ∙ named));
+                                              offsets = λ definition named. absurd (
+                                                  none-ne-some definition
+                                                    (sym around.is_plain.0 ∙ named));
+                                            };
+                                      })).next
+                                    λ result last last_cache step is_zero.
+                                      done result last new last_cache (grows then step) alike
+                                        (omega only is_zero)
+                                        λ positive. absurd (positive is_zero)))))))))))
+      ]
+    where
+      untagged : (found : Option Shape)
+          → ((shape : Shape) → found ≡ some shape → shape.tag ≡ range 0 0)
+          → tag_in found ≡ range 0 0
+      untagged none _ = refl
+      untagged (some shape) plain = plain shape refl

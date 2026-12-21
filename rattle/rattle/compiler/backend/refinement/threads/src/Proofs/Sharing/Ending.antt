@@ -1,0 +1,375 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread's end.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleFunction.Agreement use is_own, own_part
+from RattleFunction.Processor use Processor, Setting, atomic, updates
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.MemoryOp use free_thread_local
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Value use BlockId
+from RattleMachine.World use World
+from RattleMemory.Memory use Block, ThreadId, is_thread_local, pointer_into
+from RattleMemory.ThreadLocals use cleanup
+from RattleThreads.Buffers use Action, CanAct, Permits, after_action, assigned
+from RattleThreads.Build use ArePages, Build, Region, kept_at, pages_under, setting_of, slot_at
+from RattleThreads.Kernel use whole_pages
+from RattleThreads.Proofs.Protocol use Reserve, used
+from RattleThreads.Proofs.Sharing.Aside use IsKept
+from RattleThreads.Proofs.Sharing.Births use core_freed, others_after_death, replaced_each
+from RattleThreads.Proofs.Sharing.Blocks use
+    Becomes, becomes_view, block_at, block_cases, own_part_at, own_view
+from RattleThreads.Proofs.Sharing.Effect use may_manage
+from RattleThreads.Proofs.Sharing.Invariant use
+    Core, Ghost, Global, Others, Shared, ghost_of, global_of
+from RattleThreads.Proofs.Sharing.Pages use
+    freeing_found, freeing_is_possible, frees_block, goes_away, still_assigned
+from RattleThreads.Proofs.Sharing.Recorded use plain_outcome, recorded
+from RattleThreads.Proofs.Sharing.Regions use
+    core_handed_over, core_revoked, handed_to, rehoused_others, revoked, uses_region
+from RattleThreads.Proofs.Sharing.Slots use
+    core_locked, is_drained, may_lock, put, puts_unseen, sees_value
+from RattleThreads.Proofs.Sharing.Space use pages_owner, region_of, spare_of
+from RattleThreads.Proofs.Sharing.Sync use
+    Away, assigned_cases, assigned_elsewhere, assigned_here, released, whole_write
+from RattleThreads.Proofs.SharingLaws use
+    Agrees, CleansUp, Cleanups, Local, Whole, found_in, left_in, no_cleanups, then_cleanup,
+    without_pages
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+view_is_none : (setting : Setting) (block : Block)
+    → own_view setting block ≡ none
+    → block.live && is_own setting block ≡ false
+view_is_none setting block empty =
+    by_test (block.live && is_own setting block)
+      (λ owned. absurd (false≢true (sym (ap is_some empty) ∙ rw owned))) λ not_owned. not_owned
+
+mod _ {processor : Processor} (build : Build processor) (whole : Whole processor) (id : ThreadId)
+    (own : Local processor) (shared : Shared build whole) (is_local : whole.locals id ≡ some own)
+    (agrees : Agrees build own) where
+  abbrev g : Global processor
+  g = released build (global_of whole shared.ghost) id
+
+  away : Away build g whole.locals id own.region own.spare
+  away = goes_away build whole id own shared is_local agrees
+
+  anchored : Becomes (setting_of build own.region) own.memory own.bytes g.memory g.flat
+  anchored = (shared.present id own is_local).becomes
+
+  -- All that the thread has left in its region is thread locals with ids below `bound`.
+  record Cleaned (bound : ℕ) : Type 0 where
+    world : World
+    ghost : Ghost
+    cleanups : Cleanups id whole.world world
+    core : Core build (global_of (record whole { world = world }) ghost)
+    others : Others build (global_of (record whole { world = world }) ghost) whole.locals id
+    has_region : ghost.chart.regions id ≡ some own.region
+    left : (block : BlockId)
+        → uses_region build id own.region (block_at world.memory block) ≡ true
+        → (is_thread_local (block_at world.memory block).kind ≡ true) × block < bound
+
+  mod _ (drained : whole.real.buffers id ≡ []) (defined : CleansUp id whole.world) where
+    free_local : (block : BlockId) (now : Cleaned (suc block))
+        → uses_region build id own.region (block_at now.world.memory block) ≡ true
+        → Cleaned block
+    free_local block now uses =
+        let before = global_of (record whole { world = now.world }) now.ghost in
+        let it = block_at before.memory block in
+        let pointer = pointer_into block it.addresses.start in
+        let size = it.addresses.size in
+        let is_one = (now.left block uses).0 in
+        let is_cleanup : bind (get_elem? before.memory block) (cleanup id block)
+            ≡ some (free_thread_local pointer size) =
+          elim (block_cases before.memory block) [
+            | inl (found, _) ↦
+                ap (λ option. bind option (cleanup id block)) found ∙ grind_qf only (uses, is_one)
+            | inr (_, unknown, _) ↦
+                absurd (false≢true (sym (ap (uses_region build id own.region) unknown) ∙ uses))
+          ] in
+        let outcome =
+          plain_outcome id (free_thread_local pointer size) tt now.world
+            (defined now.world block pointer size now.cleanups is_cleanup)
+            (freeing_is_possible before.memory pointer size is_thread_local) in
+        let freeing =
+          freeing_found before.memory pointer size is_thread_local outcome.memory
+            outcome.on_memory in
+        let same : block ≡ freeing.block = some-injective block freeing.block freeing.has_block in
+        let noted =
+          recorded build before id (whole_write freeing.block (range pointer.address size))
+            outcome.history in
+        let freed =
+          frees_block build before now.core id own.region pointer size is_thread_local
+            outcome.memory outcome.history freeing now.has_region outcome.on_history
+            (subst (λ other. may_manage build id own.region (block_at before.memory other) ≡ true)
+              same (grind_qf only (uses, is_one)))
+            drained in
+        record {
+          world = record now.world { memory = outcome.memory; history = outcome.history };
+          ghost = ghost_of noted;
+          cleanups = then_cleanup now.cleanups block pointer size is_cleanup outcome.is_done;
+          core = core_freed build noted freed.0 id own.region freeing.block outcome.memory freed.2;
+          others =
+              others_after_death build noted freed.0 id own.region freeing.block outcome.memory
+                freed.2 whole.locals (freed.1 whole.locals now.others);
+          has_region = now.has_region;
+          left =
+              replaced_each freeing.replaces
+                (λ other (kept : Block).
+                  uses_region build id own.region kept ≡ true
+                  → (is_thread_local kept.kind ≡ true) × other < block)
+                (λ never. absurd (false≢true never))
+                λ other differs still.
+                  let old = now.left other still in (old.0, grind_qf only (old.1, differs, same));
+        }
+
+    clean_up : (bound : ℕ) → Cleaned bound → Cleaned 0
+    clean_up zero now = now
+    clean_up (suc block) now = clean_up block (
+        by_test (uses_region build id own.region (block_at now.world.memory block))
+          (free_local block now)
+          λ unused. record {
+            world = now.world;
+            ghost = now.ghost;
+            cleanups = now.cleanups;
+            core = now.core;
+            others = now.others;
+            has_region = now.has_region;
+            left = λ other uses.
+                let old = now.left other uses in
+                let differs : ¬ (other ≡ block) = λ same. false≢true (
+                  sym unused
+                  ∙ sym (λ i. uses_region build id own.region (block_at now.world.memory (same i)))
+                  ∙ uses) in
+                (old.0, grind_qf only (old.1, differs));
+          })
+
+    cleaned :
+        ((block : BlockId) → own_part (setting_of build own.region) own.memory block ≡ none)
+        → Cleaned 0
+    cleaned owns_nothing =
+        let setting = setting_of build own.region in
+        clean_up (length g.memory) (record {
+          world = whole.world;
+          ghost = ghost_of g;
+          cleanups = no_cleanups;
+          core = away.core;
+          others = away.others;
+          has_region = away.settled.has_region;
+          left = λ block uses. elim (block_cases g.memory block) [
+            | inr (_, unknown, _) ↦
+                absurd (false≢true (sym (ap (uses_region build id own.region) unknown) ∙ uses))
+            | inl (_, inside) ↦
+                let unowned = view_is_none setting (block_at g.memory block) (
+                  becomes_view setting anchored block
+                  ∙ sym (own_part_at setting own.memory block)
+                  ∙ owns_nothing block) in
+                (grind_qf only (uses, unowned), inside)
+          ];
+        })
+
+  mod _ (clean : Cleaned 0) where
+    abbrev before : Global processor
+    before = global_of (record whole { world = clean.world }) clean.ghost
+
+    abbrev regions : ThreadId → Option Region
+    regions = assigned before.chart.regions id none
+
+    each_region : (other : ThreadId) (region : Region)
+        → regions other ≡ some region
+        → (before.chart.regions other ≡ some region) × ¬ (region_of id ≡ region_of other)
+    each_region other region found =
+        let old = still_assigned before.chart.regions id other region found in
+        (old.1, λ same. old.0 (grind_qf only same))
+
+    keeps_region :
+        whole.real.buffers id ≡ []
+        → (other : ThreadId) (region : Region) → before.chart.regions other ≡ some region
+        → (regions other ≡ some region)
+          ⊎ ((whole.real.buffers other ≡ [])
+              × ((block : BlockId)
+                  → ¬ (uses_region build other region (block_at before.memory block) ≡ true)))
+    keeps_region drained other region had =
+        elim (assigned_cases before.chart.regions id none other) [
+          | inr (_, same) ↦ inl (same ∙ had)
+          | inl (same, _) ↦
+              let same_region : region ≡ own.region =
+                some-injective region own.region
+                  (sym had ∙ ap before.chart.regions same ∙ clean.has_region) in
+              inr (ap whole.real.buffers same ∙ drained,
+                λ block uses.
+                  omega
+                    (clean.left block (
+                      sym (λ i.
+                        uses_region build (same i) (same_region i) (block_at before.memory block))
+                      ∙ uses)).1)
+        ]
+
+    is_another : (other : ThreadId) → before.chart.regions other ≡ none → ¬ (other ≡ id)
+    is_another _ ended same =
+        none-ne-some own.region (sym ended ∙ ap before.chart.regions same ∙ clean.has_region)
+
+    still_ended : (other : ThreadId) → before.chart.regions other ≡ none → regions other ≡ none
+    still_ended other ended =
+        assigned_elsewhere before.chart.regions id none other (is_another other ended) ∙ ended
+
+  pub on_end : (removes : Bool)
+      → ¬ (id ≡ 0)
+      → own.spare ≡ none
+      → whole.real.buffers id ≡ []
+      → ((block : BlockId) → own_part (setting_of build own.region) own.memory block ≡ none)
+      → CleansUp id whole.world
+      → (world : World) × Cleanups id whole.world world
+        × Shared build (record whole {
+          world = world;
+          locals = assigned whole.locals id none;
+          mapped = without_pages removes (pages_under build own.region) whole.mapped;
+        })
+  on_end removes is_spawned _ drained owns_nothing defined =
+      let clean = cleaned drained defined owns_nothing in
+      let old = before clean in
+      let after =
+        revoked build old (pages_under build own.region) removes (regions clean) old.chart.spares in
+      (clean.world, clean.cleanups,
+        record {
+          ghost = ghost_of after;
+          core =
+              core_revoked build old clean.core (pages_under build own.region) removes
+                (region_of id) (regions clean) old.chart.spares
+                (λ address.
+                  pages_owner clean.core.space id own.region address is_spawned clean.has_region)
+                (λ never. grind_qf only never, λ never. grind_qf only never)
+                (λ _ never. absurd (grind_qf only never)) (each_region clean)
+                (λ _ _ had. (had, λ never. grind_qf only never)) (keeps_region clean drained)
+                (λ _ _ _ never. absurd (grind_qf only never))
+                λ _ other _ ended _. (still_ended clean other ended, refl);
+          present = λ other theirs found. elim (assigned_cases whole.locals id none other) [
+            | inl (_, gone) ↦ absurd (none-ne-some theirs (sym gone ∙ found))
+            | inr (differs, same) ↦
+                rehoused_others build old after clean.core.space (λ _ _. refl) whole.locals id
+                  (λ it not_me _. (assigned_elsewhere old.chart.regions id none it not_me, refl))
+                  clean.others other theirs differs (sym same ∙ found)
+          ];
+        })
+
+  -- The region becomes the thread's spare, and then the slot names it.
+  pub on_offer : (index : ℕ) (action : Action)
+      → index < 2
+      → ¬ (id ≡ 0)
+      → own.spare ≡ none
+      → ((block : BlockId) → own_part (setting_of build own.region) own.memory block ≡ none)
+      → CleansUp id whole.world
+      → pages_under build own.region ≡ kept_at build own.region.stack.start
+      → Permits (atomic (updates (slot_at build index))) action
+      → CanAct whole.real id action
+      → found_in build whole id index ≡ 0
+      → left_in build whole id index action ≡ own.region.stack.start
+      → (world : World) × Cleanups id whole.world world
+        × Shared build (record whole {
+          world = world;
+          locals = assigned whole.locals id none;
+          real = after_action whole.real id action;
+          kept = assigned whole.kept index true;
+        })
+  on_offer index action below is_spawned _ owns_nothing defined has_size permits can _ names_it =
+      let drained = is_drained build g away.core id index below action permits can in
+      let clean = cleaned drained defined owns_nothing in
+      let old = before clean in
+      let space = clean.core.space in
+      let part = pages_under build own.region in
+      let area = in_range (whole_pages part) in
+      let spares = assigned old.chart.spares id (some (used part)) in
+      let facts = space.regions.has_region id own.region clean.has_region in
+      let packed = facts.0.1 is_spawned in
+      let are_pages : ArePages build part = omega only (facts.0.0.has_stack, facts.0.0.has_room,
+        facts.0.0.has_locals, packed, space.laid_out.has_locals) in
+      let was_owned =
+        λ (address : ℕ). pages_owner space id own.region address is_spawned clean.has_region in
+      let given = record old {
+        chart.owner = handed_to (spare_of id) area old.chart.owner;
+        chart.regions = regions clean;
+        chart.spares = spares;
+      } in
+      let given_core : Core build given =
+        core_handed_over build old clean.core area (region_of id) (spare_of id) (regions clean)
+          spares old.mapped old.count
+          (record {
+            was_owned = was_owned;
+            not_fixed = (λ never. grind_qf only never, λ never. grind_qf only never);
+            is_vacant = λ _ never. absurd (grind_qf only never);
+            more_threads = omega;
+            mapped_outside = λ _ _. refl;
+            mapped_inside = λ address inside.
+                (grind_qf only (was_owned address inside, is_spawned, space.regions.backed address),
+                  space.regions.in_user_space address);
+            is_zero = λ other found address is_heir has_it _ is_clean.
+                let same : other ≡ id = grind_qf only is_heir in
+                let is_new = some-injective (used part) found (
+                  sym (assigned_here old.chart.spares id (some (used part)))
+                  ∙ ap spares (sym same)
+                  ∙ has_it) in
+                absurd (false≢true (sym is_clean ∙ λ i. (sym is_new i).is_dirty address));
+            each_region = λ other region found. inl (each_region clean other region found);
+            each_spare = λ other found has_it.
+                elim (assigned_cases old.chart.spares id (some (used part)) other) [
+                  | inr (_, same) ↦ inl (sym same ∙ has_it, λ never. grind_qf only never)
+                  | inl (same, is_new) ↦
+                      let is_it = some-injective (used part) found (sym is_new ∙ has_it) in
+                      inr (subst (λ (it : Reserve). ArePages build it.pages) is_it are_pages,
+                        ap spare_of (sym same), λ i. in_range (whole_pages (is_it i).pages))
+                ];
+            keeps_region = keeps_region clean drained;
+            spare_is_drained = λ _ _ _ never. absurd (grind_qf only never);
+            keeps_kept = λ _ other _ ended _. (still_ended clean other ended,
+                assigned_elsewhere old.chart.spares id (some (used part)) other
+                  (is_another clean other ended));
+          }) in
+      let after =
+        put build given id action given.tags spares (assigned given.chart.kept index (some id))
+          (assigned given.kept index true) in
+      let is_left = sym (sees_value build given given_core id index below action).1 ∙ names_it in
+      (clean.world, clean.cleanups,
+        record {
+          ghost = ghost_of after;
+          core =
+              core_locked build given given_core id index below action permits can (some id) true
+                (λ never. absurd (none-ne-some id (sym never)))
+                λ it is_it.
+                  subst
+                    (λ giver.
+                      IsKept build after.chart after.count after.kept after.flat index giver
+                      × ((other : ℕ) → old.chart.kept other ≡ some giver → other ≡ index))
+                    (some-injective id it is_it)
+                    (record {
+                      is_slot = below;
+                      spare = used part;
+                      has_ended = assigned_here old.chart.regions id none;
+                      had_started = facts.1;
+                      has_spare = assigned_here old.chart.spares id (some (used part));
+                      is_named = has_size ∙ ap (kept_at build) (sym is_left);
+                      is_full = assigned_here old.kept index true;
+                    },
+                      λ other also. absurd (
+                        none-ne-some own.region (
+                          sym (clean.core.aside.full other id also).has_ended ∙ clean.has_region)));
+          present = λ other theirs found. elim (assigned_cases whole.locals id none other) [
+            | inl (_, gone) ↦ absurd (none-ne-some theirs (sym gone ∙ found))
+            | inr (differs, same) ↦
+                rehoused_others build given after given_core.space
+                  (puts_unseen build given given_core id action
+                    (may_lock build given given_core id index below action permits can))
+                  whole.locals id (λ _ _ _. (refl, refl))
+                  (rehoused_others build old given space (λ _ _. refl) whole.locals id
+                    (λ it not_me _. (assigned_elsewhere old.chart.regions id none it not_me,
+                      assigned_elsewhere old.chart.spares id (some (used part)) it not_me))
+                    clean.others)
+                  other theirs differs (sym same ∙ found)
+          ];
+        })

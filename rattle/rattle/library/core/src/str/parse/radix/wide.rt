@@ -1,0 +1,190 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The same for 128 bits. The digits are gathered in 64 bits, so there is one wide product for many of them.
+
+use super::{checked, digit_value};
+use crate::str::parse::{FromStr, IntErrorKind, ParseIntError};
+
+impl u128 {
+    /// It panics unless the radix is from 2 to 36.
+    #[inline]
+    pub fn from_str_radix(text: &str, radix: u32) -> Result<u128, ParseIntError>
+        ensures parses { specs.radix.ParsesNatural radix (2 ^ 128 - 1) text.now result }
+        ensures radix { specs.radix.IsRadix radix }
+        panics_only_if { ¬ specs.radix.IsRadix radix }
+    {
+        parse_unsigned(text, checked(radix), u128::MAX)
+    }
+}
+
+impl i128 {
+    /// It panics unless the radix is from 2 to 36.
+    #[inline]
+    pub fn from_str_radix(text: &str, radix: u32) -> Result<i128, ParseIntError>
+        ensures parses { specs.radix.ParsesInteger radix (2 ^ 127 - 1) text.now result }
+        ensures radix { specs.radix.IsRadix radix }
+        panics_only_if { ¬ specs.radix.IsRadix radix }
+    {
+        parse_signed(text, checked(radix), i128::MAX as u128)
+    }
+}
+
+impl FromStr for u128 {
+    type Err = ParseIntError;
+
+    ghost from_str_gives = { specs.decimal.ParsesNatural (2 ^ 128 - 1) };
+
+    fn from_str(text: &str) -> Result<u128, ParseIntError> {
+        parse_unsigned(text, 10, u128::MAX)
+    }
+}
+
+impl FromStr for i128 {
+    type Err = ParseIntError;
+
+    ghost from_str_gives = { specs.decimal.ParsesInteger (2 ^ 127 - 1) };
+
+    fn from_str(text: &str) -> Result<i128, ParseIntError> {
+        parse_signed(text, 10, i128::MAX as u128)
+    }
+}
+
+fn parse_unsigned(text: &str, radix: u64, most: u128) -> Result<u128, ParseIntError>
+    requires { specs.radix.IsRadix radix }
+    ensures parses { specs.radix.ParsesNatural radix most text.now result }
+    ensures fits { (n : ℕ) → result ≡ Ok n → n ≤ most }
+{
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 {
+        return Err(ParseIntError {
+            kind: IntErrorKind::Empty,
+        });
+    }
+    let start = if bytes[0] == b'+' { 1 } else { 0 };
+    parse_digits(
+        bytes.split_at(start).1,
+        radix,
+        most,
+        IntErrorKind::PosOverflow,
+    )
+}
+
+fn parse_signed(text: &str, radix: u64, most: u128) -> Result<i128, ParseIntError>
+    requires radix { specs.radix.IsRadix radix }
+    requires most { most < 2 ^ 127 }
+    ensures parses { specs.radix.ParsesInteger radix most text.now result }
+    ensures fits { (value : ℤ) → result ≡ Ok value → (pos 0 ≤ℤ value +ℤ pos (most + 1)) × (value ≤ℤ pos most) }
+{
+    let bytes = text.as_bytes();
+    if bytes.len() == 0 || bytes[0] != b'-' {
+        return Ok(parse_unsigned(text, radix, most)? as i128);
+    }
+    let magnitude = parse_digits(
+        bytes.split_at(1).1,
+        radix,
+        most + 1,
+        IntErrorKind::NegOverflow,
+    )?;
+    Ok(if magnitude == 0 {
+        0
+    } else {
+        -((magnitude - 1) as i128) - 1
+    })
+}
+
+/// The error is that of the first digit which is invalid or overflows.
+fn parse_digits(
+    digits: &[u8],
+    radix: u64,
+    most: u128,
+    overflow: IntErrorKind,
+) -> Result<u128, ParseIntError>
+    requires { specs.radix.IsRadix radix }
+    ensures parses { (n : ℕ) → result ≡ Ok n ↔ (specs.radix.IsNumeral radix digits.now n × n ≤ most) }
+    ensures fits { (n : ℕ) → result ≡ Ok n → n ≤ most }
+    ensures kind {
+        let is_over = ltb most (specs.digits.leading_value radix 0 digits.now) in
+        elim result [ Ok _ ↦ ⊤ | Err error ↦ error.kind ≡ cond is_over overflow types.str-parse-IntErrorKind.InvalidDigit ]
+    }
+{
+    let (mut index, mut value) = (0, 0u128);
+    if digits.len() == 0 {
+        return Err(ParseIntError {
+            kind: IntErrorKind::InvalidDigit,
+        });
+    }
+    while index < digits.len() {
+        let run = Run::at(digits, index, radix);
+        if run.end == index {
+            let kind = if value > most {
+                overflow
+            } else {
+                IntErrorKind::InvalidDigit
+            };
+            return Err(ParseIntError { kind });
+        }
+        if overflows(value, run.scale as u128, run.value as u128) {
+            return Err(ParseIntError { kind: overflow });
+        }
+        value = value * run.scale as u128 + run.value as u128;
+        index = run.end;
+    }
+    if value > most {
+        return Err(ParseIntError { kind: overflow });
+    }
+    Ok(value)
+}
+
+/// Whether `value * scale + term` passes 128 bits, by long multiplication of halves.
+fn overflows(value: u128, scale: u128, term: u128) -> bool
+    requires { scale < 2 ^ 64 × term < 2 ^ 64 }
+    ensures { result ≡ leb (2 ^ 128) (value * scale + term) }
+{
+    let low = (value & 0xffff_ffff_ffff_ffff) * scale + term;
+    let high = (value >> 64) * scale + (low >> 64);
+    high > 0xffff_ffff_ffff_ffff
+}
+
+/// Digits in a row. Appending them to a number multiplies it by `scale`, and adds `value`.
+#[derive(Clone, Copy)]
+struct Run {
+    end: usize,
+    value: u64,
+    scale: u64,
+}
+
+impl Run {
+    /// As many digits from `start` on as surely fit. It is empty only if there is no digit at `start`.
+    fn at(digits: &[u8], start: usize, radix: u64) -> Run
+        requires { specs.radix.IsRadix radix × start < length digits.now }
+        ensures end { start ≤ result.end × result.end ≤ length digits.now }
+        ensures value { result.value < result.scale }
+        ensures empty {
+            let rest = drop start digits.now in
+            result.end ≡ start
+            → ¬ specs.radix.AreDigits radix rest × ((n : ℕ) → specs.digits.leading_value radix n rest ≡ n)
+        }
+        ensures appends {
+            (earlier : ℕ)
+            → specs.radix.EndAlike radix (earlier * result.scale + result.value) (drop result.end digits.now) earlier
+                (drop start digits.now)
+        }
+    {
+        let (mut index, mut value, mut scale) = (start, 0u64, 1u64);
+        while index < digits.len() && scale < 1 << 58 {
+            let digit = digit_value(digits[index]);
+            if digit >= radix {
+                break;
+            }
+            value = value * radix + digit;
+            scale *= radix;
+            index += 1;
+        }
+        Run {
+            end: index,
+            value,
+            scale,
+        }
+    }
+}

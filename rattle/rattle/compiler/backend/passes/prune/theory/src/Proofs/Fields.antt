@@ -1,0 +1,236 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A type has the same fields without the impls that nothing mentions.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleLanguage.Options use bind, only_if, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Generics, Term, TermIndex, Ty, TypeDefinition
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, add_terms, apply_witness, array_of, as_const,
+    concrete_term, concrete_type, instance_of, instantiate, lookup, maybe_uninit_of, part_of,
+    simd_of, to_args, witness_of
+from RattleMirOptimizer.Proofs.Lists use in_either, in_left, in_right, snoc_length
+from RattlePruning.Fields use
+    in_fields, is_among, mentions, term_mentions, trim, trimmed, type_mentions, unless_idle
+from RattlePruning.Names use Name, in_term, in_type_definition
+from RattleTables.Table use IsIn, gather
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## It names no more
+
+names_no_more : (name : Name) (test : Bool) (term : Term)
+    → IsIn name (in_term (unless_idle test term))
+    → IsIn name (in_term term)
+names_no_more name test (Mir.impl_term id arguments) =
+    elim test
+      as (λ b.
+        IsIn name (in_term (unless_idle b (Mir.impl_term id arguments))) → IsIn name [ id ]) [
+          | true ↦ λ found. found
+          | false ↦ λ never. absurd never
+        ]
+names_no_more _ _ _ = λ found. found
+
+in_each : (name : Name) (a b c d : List Name)
+    → (IsIn name a → IsIn name c)
+    → (IsIn name b → IsIn name d)
+    → IsIn name (a ++ b)
+    → IsIn name (c ++ d)
+in_each name a b c d left right found = elim (in_either name a b found) [
+  | inl it ↦ in_left name c d (left it)
+  | inr it ↦ in_right name c d (right it)
+]
+
+all_name_no_more : (name : Name) (mentioned : List TermIndex) (index : ℕ) (terms : List Term)
+    → IsIn name (gather in_term (trim mentioned index terms))
+    → IsIn name (gather in_term terms)
+all_name_no_more _ _ _ [] = λ never. never
+all_name_no_more name mentioned index (first ∷ rest) =
+    in_each name _ _ _ _ (names_no_more name (is_among index mentioned) first)
+      (all_name_no_more name mentioned (index + 1) rest)
+
+pub field_is_named : (name : Name) (it : TypeDefinition)
+    → IsIn name (in_fields it)
+    → IsIn name (in_type_definition it)
+field_is_named name it =
+    in_each name _ _ _ _
+      (all_name_no_more name (mentions it) it.generics.parameter_count it.generics.terms)
+      λ found. found
+
+-- ## It has the same fields
+
+record Match (a b : Environment) (indices : List TermIndex) : Type 0 where
+  at : (index : TermIndex) → IsIn index indices → lookup a index ≡ lookup b index
+
+mod _ {a b : Environment} where
+  match_left : (left right : List TermIndex) → Match a b (left ++ right) → Match a b left
+  match_left left right all = record {
+    at = λ index found. all.at index (in_left index left right found);
+  }
+
+  match_right : (left right : List TermIndex) → Match a b (left ++ right) → Match a b right
+  match_right left right all = record {
+    at = λ index found. all.at index (in_right index left right found);
+  }
+
+  same_each : {A B : Type 0} (f g : A → Option B) (needs : A → List TermIndex) (list : List A)
+      → ((it : A) → Match a b (needs it) → f it ≡ g it)
+      → Match a b (gather needs list)
+      → traverse f list ≡ traverse g list
+  same_each _ _ _ [] _ _ = refl
+  same_each f g needs (first ∷ rest) each all = λ i. bind (each first (match_left _ _ all) i) λ it.
+      bind (same_each f g needs rest each (match_right _ _ all) i) λ others. some (it ∷ others)
+
+  same_lookups : (indices : List TermIndex)
+      → Match a b indices
+      → traverse (lookup a) indices ≡ traverse (lookup b) indices
+  same_lookups [] _ = refl
+  same_lookups (first ∷ rest) all = λ i.
+      bind (all.at first (inl refl) i) λ it.
+        bind (same_lookups rest (match_right [ first ] rest all) i) λ others. some (it ∷ others)
+
+  same_type : (target : Target) (ty : Ty)
+      → Match a b (type_mentions ty)
+      → concrete_type target a ty ≡ concrete_type target b ty
+  same_type _ (Mir.generic index) all = all.at index (inl refl)
+  same_type target (Mir.array ty count) all =
+      λ i. bind (same_type target ty all i) λ element. some (array_of element count)
+  same_type target (Mir.simd ty count) all =
+      λ i. bind (same_type target ty all i) λ lane. some (simd_of lane count)
+  same_type target (Mir.maybe_uninit ty) all =
+      λ i. bind (same_type target ty all i) λ inner. some (maybe_uninit_of inner)
+  same_type _ _ _ = refl
+
+  same_counted : (make : Concrete → ℕ → Concrete) (element count : TermIndex)
+      → Match a b [ element, count ]
+      → let made = λ (terms : Environment).
+        bind
+          (lookup terms element)
+          λ ty. bind (bind (lookup terms count) as_const) λ n. some (make ty n) in
+        made a ≡ made b
+  same_counted make element count all = λ i.
+      bind (all.at element (inl refl) i)
+        λ ty. bind (bind (all.at count (inr (inl refl)) i) as_const) λ n. some (make ty n)
+
+  same_term : (target : Target) (part : Concrete → ℕ → Option Concrete) (term : Term)
+      → Match a b (term_mentions term)
+      → concrete_term target part a term ≡ concrete_term target part b term
+  same_term target _ (Mir.type_term ty) all = same_type target ty all
+  same_term _ _ (Mir.named_term id indices) all =
+      λ i. bind (same_lookups indices all i) λ arguments. some (instance_of id (to_args arguments))
+  same_term _ _ (Mir.const_term _) _ = refl
+  same_term _ _ (Mir.array_term element count) all = same_counted array_of element count all
+  same_term _ _ (Mir.simd_term lane count) all = same_counted simd_of lane count all
+  same_term _ _ (Mir.impl_term id indices) all =
+      λ i. bind (same_lookups indices all i) λ arguments. some (witness_of id (to_args arguments))
+  same_term _ part (Mir.part_term witness index) all =
+      λ i. bind (all.at witness (inl refl) i) λ found. part found index
+  same_term _ _ (Mir.apply_term witness indices) all = λ i.
+      bind (same_lookups indices (match_right [ witness ] indices all) i)
+        λ more. bind (all.at witness (inl refl) i) (apply_witness more)
+
+same_with_last : (a b : Environment) (x y : Option Concrete) (index : ℕ)
+    → length a ≡ length b
+    → lookup a index ≡ lookup b index
+    → (index ≡ length a → x ≡ y)
+    → lookup (a ++ [ x ]) index ≡ lookup (b ++ [ y ]) index
+same_with_last [] [] _ _ zero _ _ last = last refl
+same_with_last [] [] _ _ (suc _) _ _ _ = refl
+same_with_last (_ ∷ _) (_ ∷ _) _ _ zero _ same _ = same
+same_with_last (_ ∷ a) (_ ∷ b) x y (suc index) lengths same last =
+    let longer : suc (length a) ≡ suc (length b) = lengths in
+    same_with_last a b x y index omega same λ is. last (ap suc is)
+same_with_last [] (_ ∷ b) _ _ _ lengths _ _ =
+    let never : 0 ≡ suc (length b) = lengths in absurd omega
+same_with_last (_ ∷ a) [] _ _ _ lengths _ _ =
+    let never : suc (length a) ≡ 0 = lengths in absurd omega
+
+is_found :
+    (index : TermIndex) (list : List TermIndex) → IsIn index list → is_among index list ≡ true
+is_found _ [] never = absurd never
+is_found index (first ∷ rest) (inl same) =
+    λ i. (eqb-eq-true_iff first index).1 (sym same) i || is_among index rest
+is_found index (first ∷ rest) (inr later) =
+    elim (eqb first index) as (λ b. (b || is_among index rest) ≡ true) [
+      | true ↦ refl
+      | false ↦ is_found index rest later
+    ]
+
+stays : (term : Term) → term ≡ unless_idle true term
+stays (Mir.impl_term _ _) = refl
+stays _ = refl
+
+mod _ (target : Target) (part : Concrete → ℕ → Option Concrete) (mentioned : List TermIndex) where
+  same_additions : (terms : List Term) (index : ℕ) (a b : Environment)
+      → length a ≡ index
+      → length b ≡ index
+      → ((it : TermIndex) → IsIn it (gather term_mentions terms) → IsIn it mentioned)
+      → Match a b mentioned
+      → Match
+          (add_terms target part terms a)
+          (add_terms target part (trim mentioned index terms) b)
+          mentioned
+  same_additions [] _ _ _ _ _ _ all = all
+  same_additions (term ∷ rest) index a b is_a is_b within all =
+      let x = concrete_term target part a term in
+      let y = concrete_term target part b (unless_idle (is_among index mentioned) term) in
+      let longer_a = snoc_length a x in
+      let longer_b = snoc_length b y in
+      let own : Match a b (term_mentions term) = record {
+        at = λ it found. all.at it (within it (in_left it _ _ found));
+      } in
+      same_additions rest (index + 1) (a ++ [ x ]) (b ++ [ y ]) omega omega
+        (λ it found. within it (in_right it _ _ found))
+        (record {
+          at = λ it found. same_with_last a b x y it (is_a ∙ sym is_b) (all.at it found) λ is_last.
+              let is_kept =
+                ap (λ n. is_among n mentioned) (sym (is_last ∙ is_a))
+                ∙ is_found it mentioned found in
+              same_term target part term own
+              ∙ ap (concrete_term target part b)
+                  (stays term ∙ ap (λ test. unless_idle test term) (sym is_kept));
+        })
+
+length-map : {A B : Type 0} (f : A → B) (list : List A) → length (map f list) ≡ length list
+length-map _ [] = refl
+length-map f (_ ∷ rest) = ap suc (length-map f rest)
+
+abbrev pub fields_by :
+    Declarations → TypeDefinition → Generics → List Concrete → Option (List (List Concrete))
+fields_by declarations it generics arguments =
+    bind (instantiate declarations generics arguments)
+      λ terms. traverse (traverse (concrete_type declarations.target terms)) it.variants
+
+pub same_fields : (declarations : Declarations) (it : TypeDefinition) (arguments : List Concrete)
+    → fields_by declarations it it.generics arguments
+      ≡ fields_by declarations it (trimmed it) arguments
+same_fields declarations it arguments =
+    let target = declarations.target in
+    let count = it.generics.parameter_count in
+    let part = part_of declarations declarations.limits.max_type_depth in
+    let first = map some arguments in
+    let fields = λ (test : Bool) (terms : List Term).
+      bind (only_if test (add_terms target part terms first))
+        λ all. traverse (traverse (concrete_type target all)) it.variants in
+    (elim (eqb (length arguments) count)
+        as (λ test.
+          eqb (length arguments) count ≡ test
+          → fields test it.generics.terms ≡ fields test (trimmed it).terms) [
+            | false ↦ λ _. refl
+            | true ↦ λ fits.
+                let has_all = length-map some arguments ∙ (eqb-eq-true_iff _ _).0 fits in
+                let all =
+                  same_additions target part (mentions it) it.generics.terms count first first
+                    has_all has_all (λ index. in_left index _ _) (record { at = λ _ _. refl }) in
+                same_each _ _ (gather type_mentions) it.variants
+                  (λ tys. same_each _ _ type_mentions tys (same_type target)) (match_right _ _ all)
+          ])
+      refl

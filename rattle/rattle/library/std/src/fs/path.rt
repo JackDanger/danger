@@ -1,0 +1,133 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::fs::AsPath;
+use crate::io::{self, Errno, Error, message};
+use crate::vec::Vec;
+
+/// This counts the zero at the end.
+const MAX_BYTES: usize = 4096;
+
+const NAME_TOO_LONG: i32 = 36;
+
+/// A path as Linux takes it. One that is refused becomes the empty path, which names no file.
+#[derive(Drop)]
+pub(super) struct Terminated {
+    string: Vec<u8>,
+    refusal: Option<Error>,
+}
+
+impl Terminated {
+    #[partial]
+    pub(super) fn new<P: AsPath + Drop>(path: P) -> Terminated
+        ensures is_string { specs.fs.IsString result.string }
+        ensures if_valid {
+            specs.fs.IsPath (P-AsPath.text path) → (result.refusal ≡ None) × (P-AsPath.text path ++ [ 0 ] ≡ result.string)
+        }
+        panics_only_if {
+            P-AsPath.to_path-allows this-call (record { now = path }) panic ⊎ P-Drop.drop-allows this-call path panic
+        }
+    {
+        Terminated::of(path.to_path().as_slice())
+    }
+
+    pub(super) fn of(text: &[u8]) -> Terminated
+        ensures is_string { specs.fs.IsString result.string }
+        ensures if_valid { specs.fs.IsPath text.now → (result.refusal ≡ None) × (text.now ++ [ 0 ] ≡ result.string) }
+    {
+        let mut string = Vec::new();
+        let mut rest = text;
+        while rest.len() > 0 {
+            if rest[0] == 0 {
+                let message = message!(InvalidInput, "file name contained an unexpected NUL byte");
+                return Terminated::refused(Error::with_message(message));
+            }
+            string.push(rest[0]);
+            rest = rest.split_at(1).1;
+        }
+
+        if text.len() >= MAX_BYTES {
+            return Terminated::refused(Error::from_raw_os_error(NAME_TOO_LONG));
+        }
+        string.push(0);
+        Terminated { string, refusal: None }
+    }
+
+    fn refused(error: Error) -> Terminated
+        ensures { result.string ≡ [ 0 ] }
+    {
+        let mut string = Vec::new();
+        string.push(0);
+        Terminated { string, refusal: Some(error) }
+    }
+
+    pub(super) fn string(&self) -> &[u8]
+        ensures { result.now ≡ self.now.string }
+    {
+        self.string.as_slice()
+    }
+
+    /// The same, for `os::linux`.
+    pub(super) fn string_for_linux(&self) -> &[u8]
+        requires { specs.fs.IsString self.now.string }
+        ensures { specs.linux.is_string result.now ≡ true }
+    {
+        self.string.as_slice()
+    }
+
+    /// The string, for `os::linux`, unless it was refused.
+    pub(super) fn accepted(self) -> io::Result<Vec<u8>>
+        requires { specs.fs.IsString self.string }
+        ensures { (bytes : List ℕ) → result ≡ Ok bytes → specs.linux.is_string bytes ≡ true }
+    {
+        let Terminated { string, refusal } = self;
+        match refusal {
+            Some(error) => Err(error),
+            None => Ok(for_linux(string)),
+        }
+    }
+
+    /// The first of two paths that was refused, if either was.
+    pub(super) fn or(self, other: Terminated) -> Terminated
+        ensures { self.refusal ≡ None → result.refusal ≡ other.refusal }
+    {
+        let Terminated { string, refusal } = self;
+        match refusal {
+            Some(error) => Terminated { string, refusal: Some(error) },
+            None => other,
+        }
+    }
+
+    /// The answer to a call on this path, or why the path was refused.
+    pub(super) fn outcome<T>(self, answer: Result<T, Errno>) -> io::Result<T>
+        ensures { self.refusal ≡ None → result ≡ specs.io.described answer λ errno. errno.field-0 }
+    {
+        let Terminated { string: _string, refusal } = self;
+        match answer {
+            Ok(value) => Ok(value),
+            Err(errno) => match refusal {
+                Some(error) => Err(error),
+                None => Err(Error::from_errno(errno)),
+            },
+        }
+    }
+}
+
+/// The two specs define a string differently.
+fn for_linux(string: Vec<u8>) -> Vec<u8>
+    requires { specs.fs.IsString string }
+    ensures { specs.linux.is_string result ≡ true }
+{
+    string
+}
+
+/// The answer to a call that gives nothing back.
+pub(super) fn done(answer: isize) -> Result<(), Errno>
+    requires { specs.io.IsAnswer answer }
+    ensures { result ≡ specs.paths.done (λ error. record { field-0 = error }) answer }
+{
+    match io::decode(answer) {
+        Ok(_) => Ok(()),
+        Err(errno) => Err(errno),
+    }
+}

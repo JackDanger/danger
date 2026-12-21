@@ -1,0 +1,313 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What every mode of delivery shares: the table entry that names a handler, and the frame saved
+-- for it.
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size, Size32Up}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{
+  debugTrapsInexact, doubleFaultFrameFree, faultClearsRf, fetchBitNeedsNxe, framePushedInOrder,
+  gateRightsFree, gdFaultClearsRf, shadowFrameFirst, trapResumeFlagFree,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Delivery.EventKind.{Interrupt-setsExt}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBits, false, mulNat, none, some, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Sem.Access.{linearAligned, locateLinear, storeFrame}
+use X86.Sem.ControlFlow.{setTracker}
+use X86.Sem.Fault.{stuckIf}
+use X86.Sem.Physical
+use X86.Sem.Physical.{MoveSource}
+use X86.Sem.Registers.{setSystemFlags}
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, anyOf, lift, modifyRegs, onFault, par, pure, quirk, raise, raiseIf, regs,
+  scratch, shows, showsIf, startRegs, usuallyIf, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.ShadowFrame.{enterShadow}
+use X86.Sem.Stack.{checkTarget, pushTo, stackOffset}
+use X86.State.Cet.{Tracker}
+use X86.State.Control.{Flags-toBits, SystemFlags-toBits}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Interrupt.{
+  ControlFault-toBits, ErrorCode, ErrorCode-toBits, Exception, Exception-withExternal, Interrupt,
+  isSoftware as Interrupt-isSoftware,
+}
+use X86.State.Interrupt.DebugCause.{memory, registerAccess, taskSwitch}
+use X86.State.Interrupt.Exception.{
+  alignmentCheck, boundRange, controlProtection, debug, deviceNotAvailable, divideError,
+  doubleFault, generalProtection, invalidOpcode, invalidTss, pageFault, segmentNotPresent,
+  simdError, stackFault, virtualization, x87Error, xfd,
+}
+use X86.State.Interrupt.Interrupt.{exception, injected, nmi, software}
+use X86.State.Mode.{Regs-addressWidth, Regs-in64BitMode, Regs-inUserMode, Regs-shadowActive}
+use X86.State.Regs.{Gpr, Regs, Seg}
+use X86.State.Segment
+use X86.State.Segment.{Segment, Selector, Selector-ofBits, Selector-toBits, ring3}
+use X86.State.Translation.{
+  Access, Access-isFetch, Access-isShadow, Access-isUser, Access-stores, PageFaultCause, Privilege,
+  eqPageFaultCause, eqPrivilege,
+}
+use X86.State.Translation.AccessKind.{write}
+use X86.State.Translation.PageFaultCause.{notEnclave, notPresent, protectionKey, reservedBit}
+use X86.State.Translation.Privilege.{implicit, supervisor, user}
+use X86.State.Uintr
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+
+-- An interrupt or trap gate: the IDT entry of a handler.
+pub record Gate : Type 0 where
+  pub selector : Selector
+  pub target : Bits 64
+  -- A trap gate leaves the interrupt flag as it was.
+  pub isTrap : Bool
+  -- A dedicated stack from 1 to 7, only in long mode, or 0 for the usual one.
+  pub stack : Bits 3
+
+unfoldable pub ofEntry : (r : Regs) (g upper : Descriptor) → Gate
+ofEntry r g upper = record {
+  selector = Descriptor.gateSelector g;
+  target = Descriptor.gateTarget g r upper;
+  isTrap = Descriptor.hasType g r Descriptor.trapGate;
+  stack = if r.efer.lma then Bits.slice g.bits 32 3 else 0 # 3;
+}
+
+-- The level at which a handler runs when it is entered from level `cpl`.
+unfoldable pub Segment-handlerLevel : (cs : Segment) (cpl : Bits 2) → Bits 2
+Segment-handlerLevel cs cpl = if Segment.conforming cs then cpl else cs.dpl
+
+-- What delivery saves and IRET restores.
+pub record ReturnFrame : Type 0 where
+  pub rip : Bits 64
+  pub cs : Selector
+  pub rflags : Bits 64
+  pub rsp : Bits 64
+  pub ss : Selector
+
+-- Lowest address first.
+unfoldable pub ReturnFrame-words : (f : ReturnFrame) → List (Bits 64)
+ReturnFrame-words f = [ f.rip, Bits.zext 64 (Selector-toBits f.cs), f.rflags, f.rsp,
+    Bits.zext 64 (Selector-toBits f.ss) ]
+
+-- `r` with the saved return address, which differs only after a double fault.
+unfoldable pub ReturnFrame-interrupted : (f : ReturnFrame) (r : Regs) → Regs
+ReturnFrame-interrupted f r = record r { rip = f.rip; cs.selector = f.cs }
+
+unfoldable pub frameFault : {α : Type 0} (code : ErrorCode) → Exception → Sem α
+frameFault code (stackFault _) = raise (stackFault code)
+frameFault code e = raise (Exception-withExternal code.external e)
+
+-- For one push of a transfer to level `cpl` through a gate. CR4.SMAP bars the kernel from user
+-- pages unless the AC flag is set, and neither manual says whether the flag covers these pushes.
+-- It usually does, unless `ignoresAc`.
+unfoldable pub framePrivilege : (ignoresAc : Bool) (cpl : Bits 2) → Sem Privilege
+framePrivilege ignoresAc cpl = do
+  r ← regs
+  if cpl == ring3 then pure user else do
+    if (← usuallyIf gateRightsFree ignoresAc (r.cr4.smap && r.systemFlags.ac))
+        then pure implicit
+        else pure (supervisor r.systemFlags.ac)
+
+-- The stack slot `i` places below the stack pointer, for a push through a gate.
+unfoldable pub frameSlot : (ignoresAc : Bool) (n i : Nat) → Sem Loc
+frameSlot ignoresAc n i = do
+  r ← regs
+  la ← linearAligned Seg.ss (← stackOffset (BitVec.neg (Bits.ofNat 64 (i * (n / 8))))) (n / 8) write
+  lift (
+      Physical.locate la (n / 8) (record {
+        kind = write;
+        privilege = (← framePrivilege ignoresAc r.cpl);
+        width = Regs-addressWidth r;
+      }))
+
+-- Push the frame of a transfer through a gate. A full stack reports `code`. After the old stack
+-- come `copied` parameters.
+unfoldable pub pushGateFrame :
+    {n : Nat} (code : ErrorCode) (copied : Nat) (frame : List (Sem (MoveSource n)))
+    (target : Bits 64)
+    → Sem Unit
+pushGateFrame {n} code copied frame target = do
+  inOrder ← shows framePushedInOrder
+  ignoresAc ← quirk Quirk.gateCopiesIgnoreAc
+  let slot : Nat → Sem Loc =
+      λ i. onFault (frameSlot (ignoresAc && 2 <ᵇ i && i ≤ᵇ 2 + copied) n i) (frameFault code)
+  onFault (pushTo inOrder slot frame (checkTarget target))
+      λ e. raise (Exception-withExternal code.external e)
+
+unfoldable pub Delivery-reportsFetch : (acc : Access) → Sem Bool
+Delivery-reportsFetch acc = do
+  r ← regs
+  if (← showsIf fetchBitNeedsNxe (! (r.efer.nxe && r.cr4.pae)))
+      then anyBool
+      else pure (Access-isFetch acc && ((r.efer.nxe && r.cr4.pae) || r.cr4.smep))
+
+-- SDM 3A 5.7, APM 2 8.4.2.
+unfoldable pub Delivery-pageFaultCode : (acc : Access) (cause : PageFaultCause) → Sem (Bits 64)
+Delivery-pageFaultCode acc cause = do
+  pure (
+      Bits.ofFlags 64 [
+        (0, cause != notPresent),
+        (1, Access-stores acc),
+        (2, Access-isUser acc),
+        (3, cause == reservedBit),
+        (4, (← Delivery-reportsFetch acc)),
+        (5, cause == protectionKey),
+        (6, Access-isShadow acc),
+        (15, cause == notEnclave),
+      ])
+
+unfoldable pub Delivery-errorCode : Interrupt → Sem (Option (Bits 64))
+Delivery-errorCode (exception (invalidTss c)) = pure (some (ErrorCode-toBits c))
+Delivery-errorCode (exception (segmentNotPresent c)) = pure (some (ErrorCode-toBits c))
+Delivery-errorCode (exception (stackFault c)) = pure (some (ErrorCode-toBits c))
+Delivery-errorCode (exception (generalProtection c)) = pure (some (ErrorCode-toBits c))
+Delivery-errorCode (exception doubleFault) = pure (some (0 # 64))
+Delivery-errorCode (injected x) = pure (Option.map (Bits.zext 64) x.errorCode)
+Delivery-errorCode (exception (alignmentCheck external)) = pure (some (Bits.ofBool 64 external))
+Delivery-errorCode (exception (controlProtection cause)) = pure (some (ControlFault-toBits cause))
+Delivery-errorCode (exception (pageFault _ acc cause)) = do
+  pure (some (← Delivery-pageFaultCode acc cause))
+Delivery-errorCode (exception divideError) = pure none
+Delivery-errorCode (exception (debug _)) = pure none
+Delivery-errorCode (exception boundRange) = pure none
+Delivery-errorCode (exception invalidOpcode) = pure none
+Delivery-errorCode (exception deviceNotAvailable) = pure none
+Delivery-errorCode (exception (xfd _)) = pure none
+Delivery-errorCode (exception x87Error) = pure none
+Delivery-errorCode (exception simdError) = pure none
+Delivery-errorCode (exception virtualization) = pure none
+Delivery-errorCode (software _ _) = pure none
+Delivery-errorCode (Interrupt.external _) = pure none
+Delivery-errorCode (nmi _) = pure none
+
+-- A fault that may come from receiving a user interrupt, which leaves RF as it is. `notified`
+-- says that the access to the descriptor could have raised it, `long` that 64-bit code was running.
+unfoldable pub Delivery-mayKeepResumeFlag : (r : Regs) (notified long : Bool) → Bool
+Delivery-mayKeepResumeFlag r notified long =
+    r.cr4.uintr && (notified || (long && Uintr.pending r.uintr && r.uintr.uif && Regs-inUserMode r))
+
+-- A switch of tasks may have raised the fault in the new task.
+unfoldable pub Delivery-mayBeInNewTask : (r : Regs) → Bool
+Delivery-mayBeInNewTask r = ! r.efer.lma && r.cr0.ts && Option.isSome r.delivering
+
+unfoldable pub Delivery-faultResumeFlag : (mayClear notified : Bool) → Sem Bool
+Delivery-faultResumeFlag mayClear notified = do
+  r ← regs
+  start ← startRegs
+  let mayKeep =
+      Delivery-mayBeInNewTask start
+      || Delivery-mayKeepResumeFlag r notified (Regs-in64BitMode start)
+  if (← showsIf faultClearsRf mayClear) then pure false
+      else if mayKeep then anyOf true [ r.systemFlags.rf ]
+      else pure true
+
+unfoldable pub Delivery-usualResumeFlag : (kept : Bool) → Sem Bool
+Delivery-usualResumeFlag kept = do
+  if (← shows trapResumeFlagFree) then anyBool else do pure ((← regs).systemFlags.rf && kept)
+
+-- Faults save RF as 1. A double fault, a #GP, a page fault in a system table, or one that a switch
+-- of tasks may cause, may save 0. One in a new task, or from receiving a user interrupt, may keep
+-- RF. The manuals differ on traps. SDM 3B 20.3.1.1, APM 2 3.1.6.
+unfoldable pub Delivery-savedResumeFlag : Interrupt → Sem Bool
+Delivery-savedResumeFlag (exception doubleFault) = Delivery-faultResumeFlag true true
+Delivery-savedResumeFlag (exception (invalidTss _)) = Delivery-faultResumeFlag true false
+Delivery-savedResumeFlag (exception (segmentNotPresent _)) = do
+  Delivery-faultResumeFlag (! (← regs).efer.lma) false
+Delivery-savedResumeFlag (exception (stackFault _)) = do
+  Delivery-faultResumeFlag (! (← regs).efer.lma) false
+Delivery-savedResumeFlag (exception (alignmentCheck _)) = do
+  Delivery-faultResumeFlag (! (← regs).efer.lma) false
+Delivery-savedResumeFlag (exception (pageFault address acc _)) = do
+  let mayClear = acc.privilege == implicit || Delivery-mayBeInNewTask (← startRegs)
+  Delivery-faultResumeFlag mayClear (address >>> 4 == (← regs).uintr.upidAddr >>> 4)
+Delivery-savedResumeFlag (exception (generalProtection code)) =
+    Delivery-faultResumeFlag true code.external
+Delivery-savedResumeFlag (exception (debug memory)) = do
+  if (← regs).systemFlags.rf then pure true else shows trapResumeFlagFree
+Delivery-savedResumeFlag (exception (debug taskSwitch)) = do
+  if (← regs).systemFlags.rf then anyBool else shows debugTrapsInexact
+Delivery-savedResumeFlag (exception (debug registerAccess)) = do
+  Delivery-usualResumeFlag (! (← shows gdFaultClearsRf))
+Delivery-savedResumeFlag (exception (debug _)) = Delivery-usualResumeFlag true
+Delivery-savedResumeFlag (exception _) = Delivery-faultResumeFlag false false
+Delivery-savedResumeFlag _ = do pure (← regs).systemFlags.rf
+
+-- Under `doubleFaultFrameFree` a double fault saves any return address.
+unfoldable pub Delivery-savedFrame : (e : Interrupt) (cs : Selector) → Sem ReturnFrame
+Delivery-savedFrame e cs = do
+  r ← regs
+  let flags = record r.systemFlags { rf = (← Delivery-savedResumeFlag e) }
+  let frame : ReturnFrame = record {
+    rip = r.rip;
+    cs = cs;
+    rflags = Flags-toBits r.flags ||| SystemFlags-toBits flags;
+    rsp = Table.get r.gpr Gpr.rsp;
+    ss = r.ss.selector;
+  }
+  elim e [
+    | exception doubleFault ↦ do
+      if (← shows doubleFaultFrameFree)
+          then do pure (record frame { rip = (← anyBits 64); cs = Selector-ofBits (← anyBits 16) })
+          else pure frame
+    | _ ↦ pure frame
+  ]
+
+unfoldable pub Delivery-writeWords :
+    (privilege : Sem Privilege) (refused : Sem Unit) (top : Bits 64) (words : List (Bits 64))
+    (guard : Sem Unit)
+    → Sem Unit
+Delivery-writeWords privilege refused top words guard = do
+  let slot : Nat → Sem Loc = λ k. do
+    locateLinear (← regs) (top + Bits.ofNat 64 (8 * k)) 8
+        (record { kind = write; privilege = (← privilege); width = Size32Up.b64 }) refused
+  storeFrame (← shows framePushedInOrder)
+      (List.map (λ x. do pure (record { src = MoveSource.value x.0; dst = (← slot x.1) }))
+        (List.reverse (List.zipIdx words)))
+      guard
+
+-- Check the first 8 bytes of an IDT entry.
+unfoldable pub Delivery-admitGate :
+    (e : Interrupt) (code : ErrorCode) (g : Descriptor) → Sem Descriptor
+Delivery-admitGate e code g = do
+  r ← regs
+  let handles : Bool =
+      List.any [ Descriptor.interruptGate, Descriptor.trapGate ] (Descriptor.hasType g r)
+      || Descriptor.isTaskGate g r
+  raiseIf (! handles || (Interrupt-isSoftware e && Bits.ult (Descriptor.dpl g) r.cpl))
+      (generalProtection code)
+  raiseIf (! Descriptor.present g) (segmentNotPresent code)
+  pure g
+
+unfoldable pub Delivery-mayMarkExternal : {α : Type 0} (e : Interrupt) (m : Sem α) → Sem α
+Delivery-mayMarkExternal e m =
+    onFault m λ fault. do raise (Exception-withExternal (Interrupt-setsExt e && (← anyBool)) fault)
+
+-- `push` the frame and save it on the shadow stack. In long mode the pushes change no register,
+-- and the lookup of a `dedicated` shadow stack may come anywhere among them. A user-mode handler's
+-- shadow stack is not modelled in long mode.
+unfoldable pub Delivery-saveFrames :
+    (e : Interrupt) (old : Regs) (size : Size) (dedicated : Sem (Option (Bits 64)))
+    (push : Sem Unit)
+    → Sem Unit
+Delivery-saveFrames e old size dedicated push = do
+  r ← regs
+  stuckIf (r.efer.lma && Regs-shadowActive r && Regs-inUserMode r)
+  let lookup = Delivery-mayMarkExternal e dedicated
+  let shadow : Option (Bits 64) → Sem Unit =
+      λ stack. Delivery-mayMarkExternal e (enterShadow old size stack)
+  if (← showsIf shadowFrameFirst (Regs-shadowActive r)) then do shadow (← lookup); push
+   else if r.efer.lma && Regs-shadowActive r then do shadow (← par (scratch push) lookup).1
+    else do push; shadow none
+
+unfoldable pub Delivery-startHandler : (gate : Gate) → Sem Unit
+Delivery-startHandler gate = do
+  setSystemFlags
+      λ f. record f { tf = false; nt = false; rf = false; vm = false; ie = f.ie && gate.isTrap }
+  modifyRegs λ s. record s { rip = gate.target }
+  setTracker Tracker.waiting

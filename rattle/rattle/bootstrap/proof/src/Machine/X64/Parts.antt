@@ -1,0 +1,396 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pieces that a word's code is made of.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Address, Alu, Cmp, Condition, Equal, LeaWide, Load, Mem, Mov, R8, Rax, Rbp, Rcx, Rdi, Rdx, Reg,
+    Register, Rsi, Rsp, Source, Width
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, Runner, World, may_read, same_address, set_register-same
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked, displace, sign_extend
+from Rattle.assembler.specs.Machine use
+    Core, byte_count, compared, effective, is_known, load as read, set_flags, set_register, test
+from RattleMini.Code use Code, below as under, emit, jump_if, mention, ◌++◌
+from RattleMini.Frames use image_depth
+from RattleMini.Item use Item
+from RattleMini.Words use Half, Word, high, low
+from RattleMini.X64 use
+    Target, comparing, comparison, in_half, is_chain, is_working, item_address, long_division,
+    long_operands, operands, reload, skipping, small, source, spill
+use RattleMiniProof.Machine.Meaning as Meaning
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, address_for, half_of, joined, value
+from RattleMiniProof.Machine.Placed use
+    At, first_of, given_code, not_invalid, past, past-join, rest_of, size_of-nothing, was_given
+from RattleMiniProof.Machine.Processor use IsAt, SameBut, Station, still_at
+from RattleMiniProof.Machine.X64.Comparison use compares
+from RattleMiniProof.Machine.X64.Division use divides
+from RattleMiniProof.Machine.X64.Operands use
+    Sets, by_setting, can_read, changed_then, changes_only_working, effective_under, operands_run,
+    register_is_working, reloads, saves, sets, sets_as, sets_twice, slot_is_kept, source_is
+from RattleMiniProof.Machine.X64.Runs use Changed, Computes, Runs, changed_is_kept, working_is_kept
+from RattleMiniProof.Machine.X64.Steps use step, step_branch
+from native.Bool use eqb
+from std.Bool use Bool, true
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+working_then : {stack depth deeper : ℕ} {s t u : Core}
+    → Changed stack depth is_working s t
+    → Changed stack (depth + deeper) is_working t u
+    → Changed stack depth is_working s u
+working_then = changed_then (λ _ is_kept. (is_kept, is_kept)) (omega only)
+
+in_registers : {stack depth : ℕ} {s t : Core}
+    → SameBut is_working s t
+    → t.bytes ≡ s.bytes
+    → Changed stack depth is_working s t
+in_registers same bytes = record { registers = same; bytes = λ address _ i. bytes i address }
+
+working_sets : {stack depth n : ℕ} {s t u : Core} (r : Register)
+    → is_working r ≡ true
+    → Changed stack depth is_working s t
+    → Sets r n t u
+    → Changed stack depth is_working s u
+working_sets {depth} r is first last =
+    changed_then (λ other is_kept. (is_kept, register_is_working r other is is_kept)) (omega only)
+      first (by_setting {depth = depth} last)
+
+as_working : {stack depth : ℕ} {s t : Core} (chain : Bool)
+    → Changed stack depth (RattleMiniProof.Machine.X64.Runs.changes chain Rax) s t
+    → Changed stack depth is_working s t
+as_working chain it = record {
+  registers = λ r is_kept. it.registers r (changes_only_working chain Rax r refl is_kept);
+  bytes = it.bytes;
+}
+
+moves_by : (address offset : ℕ)
+    → offset < 2 ^ 31
+    → address + offset < 2 ^ 47
+    → displace address offset ≡ address + offset
+unfolding sign_extend
+moves_by _ _ near is_low = grind_qf only (near, is_low)
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) {w : World runner}
+    (station : Station runner w) (bytes : ℕ → ℕ) where
+  mod _ {from : ℕ} {s : Core} (at : IsAt station.frame station.stack bytes s) where
+    pub loads : (r : Register) (width : Width) (address : Address) (n : ℕ)
+        → effective address s ≡ n
+        → AllIn station.rights.may_read n (byte_count width)
+        → At linked.text (emit (Load r width address)) from
+        → Runs goal {w = w}
+            (emit (Load r width address))
+            from s
+            (Sets r (read (byte_count width) n bytes) s)
+    loads r width address n is_at can code rest =
+        let (may, has) = can_read station at n _ can in
+        step (Load r width address) code tt
+          (subst (λ a. AllIn (may_read w) a (byte_count width)) (sym is_at) may) refl
+          (rest _ (
+            sets_as (sets r _ s.flags s) (ap (λ a. read (byte_count width) a s.bytes) is_at ∙ has)))
+
+    pub finds_item : (r : Register) (item : Item)
+        → At linked.text (item_address station.frame.places r item) from
+        → Runs goal {w = w}
+            (item_address station.frame.places r item)
+            from s
+            (Sets r (address_for station.frame item) s)
+    unfolding item_address
+    finds_item r item code rest = by_place (station.frame.places item) refl
+      where
+        by_place : (place : Option ℕ) → station.frame.places item ≡ place → From goal w from s
+        by_place none is_place = absurd (not_invalid (rw is_place at (rest_of code)))
+        by_place (some offset) is_place =
+            let own = rw is_place at (rest_of code) in
+            let same = (was_given _ _ own).1 in
+            let both = given_code _ _ own in
+            let (near, is_low) = station.fits.places item offset is_place in
+            let is_slot : effective (under Rbp image_depth) s
+                ≡ station.frame.pointer - image_depth =
+              effective_under Rbp image_depth s (omega only (at.pointer, station.has_room))
+                (omega only (at.pointer, station.fits.pointer))
+              ∙ ap (◌- image_depth) at.pointer in
+            let image : read 8 (effective (under Rbp image_depth) s) s.bytes ≡ station.frame.image =
+              ap (λ a. read 8 a s.bytes) is_slot
+              ∙ load_cong 8 _ _ bytes s.bytes
+                  (λ i _. ap (◌% 256) (at.has_bytes _ (omega only station.has_room)))
+              ∙ at.image in
+            let word = read 8 (effective (under Rbp image_depth) s) s.bytes in
+            let first = set_register r word s in
+            let lands : displace (first.register r) offset ≡ address_for station.frame item =
+              ap (λ n. displace n offset) (set_register-same r word s ∙ image)
+              ∙ moves_by _ offset near is_low
+              ∙ sym (rw is_place refl) in
+            let start : past (mention item) from ≡ from = omega only in
+            let end : past (item_address station.frame.places r item) from
+                ≡ past (emit (LeaWide r offset))
+                    (past (emit (Mov r (Mem (under Rbp image_depth)))) (past (mention item) from)) =
+              past-join _ _ from
+              ∙ rw is_place (
+                  ap (λ it. past it (past (mention item) from)) same
+                  ∙ past-join _ _ _
+                  ∙ past-join _ _ _
+                  ∙ ap (_ +◌) size_of-nothing
+                  ∙ omega only) in
+            same_address start (
+              step (Mov r (Mem (under Rbp image_depth))) (first_of both) tt
+                (subst (λ a. AllIn (may_read w) a 8) (sym is_slot) station.reads_image) refl
+                (step (LeaWide r offset) (first_of (rest_of both)) tt tt refl (
+                  same_address end (
+                    rest _ (
+                      sets_as (sets_twice (sets r word s.flags s) (sets r _ s.flags first))
+                        lands)))))
+
+  -- The flags come from comparing these.
+  pub comparing_runs : {chain : Bool} {a : ℕ} (first second : Target) (b : Word)
+      → Computes goal station bytes chain a first
+      → Computes goal station bytes (is_chain b) (value station.frame bytes b) second
+      → CanCompute station.frame station.rights bytes b
+      → (depth from : ℕ) (s : Core) → At linked.text (comparing first second b depth) from
+      → IsAt station.frame station.stack bytes s
+      → Runs goal {w = w} (comparing first second b depth) from s λ t.
+        (t.flags ≡ compared a (value station.frame bytes b))
+        × Changed station.stack depth is_working s t
+  unfolding comparing
+  comparing_runs {chain} {a} first second b one two can depth from s code at rest =
+      by_source (source b) refl
+    where
+      by_source : (found : Option Source) → source b ≡ found → From goal w from s
+      by_source (some operand) is_source =
+          let own = rw is_source at code in
+          one Rax depth from s (inl refl) (first_of own) at λ t (has, changed).
+            let (is, may) =
+              source_is station (still_at at (changed_is_kept chain Rax refl changed)) b operand
+                is_source can in
+            step (Alu Cmp Rax operand) (rest_of own) tt may refl (
+              same_address (rw is_source (past-join _ _ from)) (
+                rest _ (λ i. compared (has i) (is i),
+                  working_then {deeper = 0} (as_working chain changed)
+                    (in_registers (λ _ _. refl) refl))))
+      by_source none is_source =
+          let own = rw is_source at code in
+          operands_run goal station bytes first second (is_chain b) one two depth from s
+            (first_of own) at
+            λ t (has, is, changed). step (Alu Cmp Rax (Reg Rcx)) (rest_of own) tt tt refl (
+              same_address (rw is_source (past-join _ _ from)) (
+                rest _ (λ i. compared (has i) (is i),
+                  working_then {deeper = 0} changed (in_registers (λ _ _. refl) refl))))
+
+  abbrev pub Tests : (n depth : ℕ) → Code × Condition → Type 0
+  Tests n depth it =
+      (from : ℕ) (s : Core)
+      → At linked.text it.0 from
+      → IsAt station.frame station.stack bytes s
+      → Runs goal {w = w} it.0 from s λ t.
+        (is_known it.1 t.flags ≡ true)
+        × (test it.1 t.flags ≡ eqb n 0)
+        × Changed station.stack depth is_working s t
+
+  pub skips :
+      {chain : Bool} {n : ℕ} (found : Option (Code × Condition)) (plain : Target)
+      (depth distance from : ℕ) (s : Core)
+      → ((it : Code × Condition) → found ≡ some it → Tests n depth it)
+      → Computes goal station bytes chain n plain
+      → IsAt station.frame station.stack bytes s
+      → let code = skipping found plain depth distance in
+        At linked.text code from
+        → IsUserAddress (past code from + distance)
+        → (n ≡ 0
+            → (t : Core) → Changed station.stack depth is_working s t
+            → From goal w (past code from + distance) t)
+        → (¬ (n ≡ 0)
+            → (t : Core) → Changed station.stack depth is_working s t
+            → From goal w (past code from) t)
+        → From goal w from s
+  unfolding skipping
+  skips (some it) _ _ distance from s tests _ at code is_low taken not_taken =
+      let end = past-join it.0 (jump_if it.1 distance) from in
+      tests it refl from s (first_of code) at λ t (known, is, changed).
+        step_branch it.1 distance _ (rest_of code) (λ sized. omega only (sized, end)) is_low known
+          (λ holds. taken (grind_qf only (holds, is)) t changed)
+          λ fails. same_address end (not_taken (grind_qf only (fails, is)) t changed)
+  skips {chain} none plain depth distance from s _ computes at code is_low taken not_taken =
+      let end = past-join (plain Rax depth) _ from ∙ past-join _ (jump_if Equal distance) _ in
+      computes Rax depth from s (inl refl) (first_of code) at λ t (has, changed).
+        let still =
+          working_then {deeper = 0} (as_working chain changed)
+            (in_registers {t = set_flags (compared (t.register Rax) 0) t} (λ _ _. refl) refl) in
+        step (Alu Cmp Rax (small 0)) (first_of (rest_of code)) tt tt refl (
+          step_branch Equal distance _ (rest_of (rest_of code)) (λ sized. omega only (sized, end))
+            is_low refl (λ holds. taken (grind_qf only (holds, has)) _ still)
+            λ fails. same_address end (not_taken (grind_qf only (fails, has)) _ still))
+
+  long_operands_run : {ca cb cc cd : Bool} {na nb nc nd : ℕ} (a b c d : Target)
+      → Computes goal station bytes ca na a
+      → Computes goal station bytes cb nb b
+      → Computes goal station bytes cc nc c
+      → Computes goal station bytes cd nd d
+      → (depth from : ℕ) (s : Core) → At linked.text (long_operands a b c d depth) from
+      → IsAt station.frame station.stack bytes s
+      → Runs goal {w = w} (long_operands a b c d depth) from s λ t.
+        (t.register Rax ≡ na)
+        × (t.register Rdx ≡ nb)
+        × (t.register Rcx ≡ nc)
+        × (t.register R8 ≡ nd)
+        × Changed station.stack depth is_working s t
+  unfolding long_operands
+  long_operands_run {ca} a b c d runs_a runs_b runs_c runs_d depth from s code at rest =
+      let code1 = rest_of code in
+      let code2 = rest_of code1 in
+      let code3 = rest_of code2 in
+      let code4 = rest_of code3 in
+      let code5 = rest_of code4 in
+      saves goal station bytes d runs_d depth from s (first_of code) at λ s1 (in1, has1, to1).
+        let at1 = still_at at (working_is_kept to1) in
+        saves goal station bytes c runs_c (depth + 1) _ s1 (first_of code1) at1
+          λ s2 (in2, has2, to2).
+            let at2 = still_at at1 (working_is_kept to2) in
+            saves goal station bytes b runs_b (depth + 2) _ s2 (first_of code2) at2
+              λ s3 (in3, has3, to3).
+                let at3 = still_at at2 (working_is_kept to3) in
+                runs_a Rax (depth + 3) _ s3 (inl refl) (first_of code3) at3 λ s4 (has4, last).
+                  let to4 = as_working ca last in
+                  let stack4 = (still_at at3 (working_is_kept to4)).stack_pointer in
+                  let from2 : Changed station.stack (depth + 1 + 1) is_working s2 s4 =
+                    changed_then (λ _ it. (it, it)) (omega only)
+                      (changed_then (λ _ it. (it, it)) (omega only)
+                        (in_registers (λ _ _. refl) refl) to3)
+                      to4 in
+                  let from3 : Changed station.stack (depth + 2 + 1) is_working s3 s4 =
+                    changed_then (λ _ it. (it, it)) (omega only) (in_registers (λ _ _. refl) refl)
+                      to4 in
+                  let from1 = working_then to2 from2 in
+                  reloads goal station stack4 R8 depth (first_of code4) in1 λ s5 set5.
+                    let stack5 = set5.others Rsp refl ∙ stack4 in
+                    reloads goal station stack5 Rcx (depth + 1) (first_of code5) in2 λ s6 set6.
+                      reloads goal station (set6.others Rsp refl ∙ stack5) Rdx (depth + 2)
+                        (rest_of code5) in3
+                        λ s7 set7.
+                          same_address
+                            (past-join _ _ from
+                              ∙ past-join _ _ _
+                              ∙ past-join _ _ _
+                              ∙ past-join _ _ _
+                              ∙ past-join _ _ _
+                              ∙ past-join _ _ _)
+                            (rest s7
+                              (set7.others Rax refl
+                                  ∙ set6.others Rax refl
+                                  ∙ set5.others Rax refl
+                                  ∙ has4,
+                                set7.has
+                                  ∙ ap (read 8 _) (set6.bytes ∙ set5.bytes)
+                                  ∙ slot_is_kept from3 (omega only (in3, station.has_room))
+                                  ∙ has3,
+                                set7.others Rcx refl
+                                  ∙ set6.has
+                                  ∙ ap (read 8 _) set5.bytes
+                                  ∙ slot_is_kept from2 (omega only (in2, station.has_room))
+                                  ∙ has2,
+                                set7.others R8 refl
+                                  ∙ set6.others R8 refl
+                                  ∙ set5.has
+                                  ∙ slot_is_kept from1 (omega only (in1, station.has_room))
+                                  ∙ has1,
+                                working_sets Rdx refl
+                                  (working_sets Rcx refl
+                                    (working_sets R8 refl (working_then to1 from1) set5) set6)
+                                  set7))
+
+  takes_half : (half : Half) (low_word high_word : Register) (n from : ℕ) (s : Core)
+      → s.register low_word ≡ n % 2 ^ 64
+      → s.register high_word ≡ n / 2 ^ 64
+      → At linked.text (in_half half low_word high_word) from
+      → Runs goal {w = w} (in_half half low_word high_word) from s (Sets Rax (half_of half n) s)
+  takes_half low r _ _ _ s has _ code rest =
+      step (Mov Rax (Reg r)) code tt tt refl (rest _ (sets_as (sets Rax _ s.flags s) has))
+  takes_half high _ r _ _ s _ has code rest =
+      step (Mov Rax (Reg r)) code tt tt refl (rest _ (sets_as (sets Rax _ s.flags s) has))
+
+  pub divides_long :
+      {ca cb cc cd : Bool} {na nb nc nd : ℕ} (a b c d : Target) (half : Half)
+      (low_word high_word : Register) (n : ℕ)
+      → Computes goal station bytes ca na a
+      → Computes goal station bytes cb nb b
+      → Computes goal station bytes cc nc c
+      → Computes goal station bytes cd nd d
+      → 0 < joined nc nd
+      → ((t : Core)
+          → (t.register Rax ≡ joined na nb / joined nc nd % 2 ^ 64)
+            × (t.register Rdx ≡ joined na nb / joined nc nd / 2 ^ 64)
+            × (t.register Rsi ≡ joined na nb % joined nc nd % 2 ^ 64)
+            × (t.register Rdi ≡ joined na nb % joined nc nd / 2 ^ 64)
+          → (t.register low_word ≡ n % 2 ^ 64) × (t.register high_word ≡ n / 2 ^ 64))
+      → (depth from : ℕ) (s : Core)
+      → let code =
+          long_operands a b c d depth ++ long_division ++ in_half half low_word high_word in
+        At linked.text code from
+        → IsAt station.frame station.stack bytes s
+        → Runs goal {w = w} code from s
+            λ t. (t.register Rax ≡ half_of half n) × Changed station.stack depth is_working s t
+  divides_long a b c d half low_word high_word n runs_a runs_b runs_c runs_d positive picks depth
+        from s code at rest =
+      long_operands_run a b c d runs_a runs_b runs_c runs_d depth from s (first_of code) at
+        λ t (is_a, is_b, is_c, is_d, changed).
+          divides goal t (first_of (rest_of code)) (rw (is_c, is_d) positive)
+            λ u (q_low, q_high, r_low, r_high, same, same_bytes).
+              let (has_low, has_high) =
+                picks u (rw (← is_a, ← is_b, ← is_c, ← is_d) (q_low, q_high, r_low, r_high)) in
+              takes_half half low_word high_word n _ u has_low has_high (rest_of (rest_of code))
+                λ v last. same_address (past-join _ _ from ∙ past-join _ _ _) (
+                  rest v (last.has,
+                    working_sets Rax refl
+                      (working_then {deeper = 0} changed (in_registers same same_bytes)) last))
+
+  pub compares_bytes : {cl cr : Bool} {left right count : ℕ} (a b c : Target) (chain : Bool)
+      → Computes goal station bytes cl left a
+      → Computes goal station bytes cr right b
+      → Computes goal station bytes chain count c
+      → AllIn station.rights.may_read left count
+      → AllIn station.rights.may_read right count
+      → (depth from : ℕ) (s : Core)
+      → let code =
+          (b Rax depth ++ spill depth)
+          ++ operands a c chain (depth + 1)
+          ++ reload Rsi depth
+          ++ comparison in
+        At linked.text code from
+        → IsAt station.frame station.stack bytes s
+        → Runs goal {w = w} code from s λ t.
+          (t.register Rax ≡ Meaning.compared count left right bytes)
+          × Changed station.stack depth is_working s t
+  compares_bytes {left} {right} {count} a b c chain runs_a runs_b runs_c reads_left reads_right
+        depth from s code at rest =
+      let code1 = rest_of code in
+      let code2 = rest_of code1 in
+      saves goal station bytes b runs_b depth from s (first_of code) at λ s1 (inside, has, to1).
+        let at1 = still_at at (working_is_kept to1) in
+        operands_run goal station bytes a c chain runs_a runs_c (depth + 1) _ s1 (first_of code1)
+          at1
+          λ s2 (is_left, is_count, to2).
+            let at2 = still_at at1 (working_is_kept to2) in
+            reloads goal station at2.stack_pointer Rsi depth (first_of code2) inside λ s3 set.
+              let to3 = working_sets Rsi refl (working_then to1 to2) set in
+              let at3 = still_at at (working_is_kept to3) in
+              let has_left : s3.register Rax ≡ left = set.others Rax refl ∙ is_left in
+              let has_count : s3.register Rcx ≡ count = set.others Rcx refl ∙ is_count in
+              let has_right : s3.register Rsi ≡ right =
+                set.has ∙ slot_is_kept to2 (omega only (inside, station.has_room)) ∙ has in
+              compares goal s3 bytes (rest_of code2)
+                (rw (has_left, has_count) (can_read station at3 left count reads_left).0)
+                (rw (has_right, has_count) (can_read station at3 right count reads_right).0)
+                (rw (has_left, has_count)
+                  λ address above_it below_it.
+                    at3.has_bytes address
+                      (station.reads address (reads_left address above_it below_it)).1)
+                (rw (has_right, has_count)
+                  λ address above_it below_it.
+                    at3.has_bytes address
+                      (station.reads address (reads_right address above_it below_it)).1)
+                λ s4 (gives, same, same_bytes).
+                  same_address (past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _) (
+                    rest s4 (gives ∙ rw (has_left, has_right, has_count) refl,
+                      working_then {deeper = 0} to3 (in_registers same same_bytes)))

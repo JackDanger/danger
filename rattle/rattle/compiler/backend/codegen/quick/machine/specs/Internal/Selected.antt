@@ -1,0 +1,521 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lines that are chosen for each operation.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State, act, after_call, giving, number, stack_words, test
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use
+    Binds, atomic_of, gives_value, is_label, is_loop, is_silent, is_static, op_at, parameter_keys,
+    result_keys, symbol_at, target
+from Rattle.flat_ir.specs.Words use low_part, plain as known, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Shows use
+    Keeps, Sees, Setup, Shows, Waiting, in_register, in_slot, is_spill, settled, word_in
+from Rattle.flat_machine.specs.Lines use
+    Line, address_of, branch, branch_to, call_to, calls_through, effect, entry, exchanges, here,
+    jump, jump_to, measured, plain, pops, pushes, spreads
+from Rattle.flat_machine.specs.Live use goes_on, is_last, jumps
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.o3_bytes.specs.Behaves use Makes
+from Rattle.o3_interface.specs.Names use access_of, answer, may_overflow, to_symbol, written
+from Rattle.object.types use
+    symbol-Runtime as Runtime, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.wide_run.specs.Run use AreBytes, Junk, Mem, go
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Flags use holds
+use Rattle.x64.specs.State as Machine
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use
+    AluOp, Coding, Cond, Imm, Inst, Mem-Type as Memory-Mem, Op-Type as Operation-Op, Rm
+from RattleIntegers.Integer use neg_ℤ, pos
+from RattleLanguage.Options use all, is_some, ◌>>=◌
+from RattleLemmas.Memory use Permission, load_bytes, store_bytes
+from RattleLemmas.Processor use IsWellFormed
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub is_straight : Line → Bool
+is_straight (plain (Inst.Op _ _)) = true
+is_straight (plain Inst.Pause) = true
+is_straight (exchanges _ _) = true
+is_straight (spreads _ _ _) = true
+is_straight (address_of _ _) = true
+is_straight _ = false
+
+unfoldable pub run : (place : Symbol → ℕ) → List Line → Core → Option Core
+run _ [] core = some core
+run place (first ∷ rest) core =
+    effect (λ _. 0) place first 0 core >>= λ (after : Machine.State). run place rest after.core
+
+abbrev pub condition_of : ℕ → Cond
+condition_of number =
+    get_or [ Cond.O, Cond.No, Cond.B, Cond.Ae, Cond.E, Cond.Ne, Cond.Be, Cond.A, Cond.S, Cond.Ns,
+        Cond.P, Cond.Np, Cond.L, Cond.Ge, Cond.Le ]
+      number Cond.G
+
+abbrev pub register : ℕ → Reg
+register number = record { n = number }
+
+abbrev pub moving_rsp : AluOp → (bytes : ℕ) → List Line
+moving_rsp _ zero = []
+moving_rsp operator bytes =
+    [ plain (
+        Inst.Op Coding.Plain
+          (Operation-Op.AluImm operator (Rm.Reg (register 4)) (Imm.I64 (pos bytes)))) ]
+
+abbrev pub checking : (own : ℕ) → List Line
+checking own =
+    [ plain (
+        Inst.Op Coding.Plain
+          (Operation-Op.AluTo AluOp.Cmp Width.W64 (Rm.Reg (register own)) (register 15))),
+      branch_to Cond.L (Symbols.Runtime Runtime.Overflow) ]
+
+abbrev pub aiming_below : (bytes : ℕ) → Line
+aiming_below bytes = plain (
+    Inst.Op Coding.Plain
+      (Operation-Op.Lea Size.S64 (register 0) (Memory-Mem.Base (register 4) (neg_ℤ (pos bytes)))))
+
+-- A large frame is tested before the stack pointer moves.
+abbrev pub taking_frame : (size : ℕ) → List Line
+taking_frame size =
+    cond (leb size 3072) (moving_rsp AluOp.Sub size ++ checking 4)
+      (aiming_below size ∷ checking 0 ++ moving_rsp AluOp.Sub size)
+
+abbrev pub making_frame : (checks_late : Bool) (size : ℕ) → List Line
+making_frame checks_late size = cond checks_late (moving_rsp AluOp.Sub size) (taking_frame size)
+
+-- A trap needs no stack.
+abbrev pub calling_from_frame : (checks_late : Bool) → Symbol → List Line
+calling_from_frame checks_late symbol =
+    cond checks_late
+      (cond (may_overflow (to_symbol symbol)) (checking 4 ++ [ call_to symbol ]) [ jump_to symbol ])
+      [ call_to symbol ]
+
+abbrev pub reversed : List ℕ → List ℕ
+reversed [] = []
+reversed (first ∷ rest) = reversed rest ++ [ first ]
+
+-- Which of a table's entries a number gets. The one past the keys' is for any other number.
+abbrev pub pick : (n key count : ℕ) → ℕ
+pick n key count = cond (leb key n && ltb (n - key) count) (n - key) count
+
+abbrev pub adding_base : Inst
+adding_base =
+    Inst.Op Coding.Plain (Operation-Op.Alu AluOp.Add Width.W64 (register 0) (Rm.Reg (register 11)))
+
+-- They jump as far into the lines that follow as the first register says.
+abbrev pub entering : List Line
+entering = [ plain (Inst.LeaRip (register 11) (pos 5)), measured adding_base 3,
+    measured (Inst.JmpTo (register 0)) 2 ]
+
+-- Only the flags and the two scratch registers may differ.
+pub record IsEntered (old new : Core) : Type 0 where
+  pub fits : IsWellFormed new
+  pub rest : (new.perm ≡ old.perm) × (new.mem ≡ old.mem) × (new.vec ≡ old.vec)
+  pub registers :
+      (register : ℕ) → ¬ (register ≡ 0) × ¬ (register ≡ 11) → new.gpr register ≡ old.gpr register
+
+abbrev pub IsTable : Op → List Line → Type 0
+IsTable op lines = (op.kind ≡ Kind.Branch) × (label : ℕ) × IsIn (entry label) lines
+
+abbrev pub is_repeated : Kind → Bool
+is_repeated Kind.Get = true
+is_repeated Kind.Address = true
+is_repeated Kind.Alu = true
+is_repeated Kind.Shift = true
+is_repeated Kind.Extend = true
+is_repeated Kind.Load = true
+is_repeated _ = false
+
+abbrev pub may_repeat : Op → Bool
+may_repeat op = is_silent op || is_repeated op.kind
+
+abbrev pub past_label : Op → ℕ
+past_label op = cond (is_label op.c op || is_loop op.c op) (op.c + 1) 0
+
+mod _ (it : Setup) where
+  abbrev pub prologue : List Line
+  prologue =
+      map pushes it.layout.saved
+      ++ cond it.layout.is_framed (making_frame it.layout.checks_late it.layout.size) []
+
+  abbrev pub epilogue : List Line
+  epilogue =
+      moving_rsp AluOp.Add it.layout.size
+      ++ map pops (reversed it.layout.saved)
+      ++ [ plain Inst.Ret ]
+
+  -- The lines run from a state at this position, and this holds after them.
+  mod _ (position : ℕ) (has_sent : Bool) (before : Waiting) (lines : List Line) where
+    pub record Runs (Then : State → Mem → (old new : Core) → Type 0) (If : State → Mem → Type 0)
+        : Type 0 where
+      pub are_straight : all is_straight lines ≡ true
+      pub runs : (place : Symbol → ℕ) (now : State) (memory : Mem) (core : Core)
+          → (now.position ≡ position) × (is_some now.sent ≡ has_sent)
+          → Shows it before core now
+          → Sees it place core memory
+          → If now memory
+          → (new : Core) × (run place lines core ≡ some new) × Then now memory core new
+
+    abbrev pub Goes : State → Mem → Type 0
+    Goes now memory =
+        (next : Junk → State) × (after : Mem) × (act it.program it.placement now memory
+          ≡ go next after)
+
+    -- They do the step.
+    abbrev pub Does : (after : Waiting) → Type 0
+    Does after =
+        Runs
+          (λ now memory old new.
+            (next : Junk → State) (later : Mem)
+            → act it.program it.placement now memory ≡ go next later
+            → (junk : Junk) × Shows it after new (next junk) × Keeps it old new memory later)
+          Goes
+
+    -- They only catch up with what was put off.
+    abbrev pub Settles : Type 0
+    Settles =
+        Runs
+          (λ now memory old new.
+            Shows it settled new (record now { incoming = λ _. none })
+            × Keeps it old new memory memory)
+          λ now _. now.outgoing ≡ []
+
+    abbrev pub Tests : Op → Type 0
+    Tests op =
+        Runs
+          (λ now memory old new.
+            (holds (condition_of op.x) new.flags ≡ test it.program it.placement now op)
+            × Shows it settled new (record now { incoming = λ _. none })
+            × Keeps it old new memory memory)
+          Goes
+
+    -- They find how far into a table the value leads.
+    abbrev pub Picks : Op → (key count : ℕ) → Type 0
+    Picks op key count =
+        Runs
+          (λ now memory old new.
+            (n : ℕ)
+            → number it.program it.placement now op.width op.a ≡ some n
+            → IsWellFormed new
+              × (new.gpr 0 ≡ 5 * pick n key count)
+              × ((later : Core)
+                  → IsEntered new later
+                  → Shows it settled later (record now { incoming = λ _. none })
+                    × Keeps it old later memory memory))
+          λ now _. now.outgoing ≡ []
+
+  mod _ (value width : ℕ) where
+    pub record IsKeyTest (position key : ℕ) : Type 0 where
+      pub kind : (op_at it.program position).kind ≡ Kind.Branch
+      pub fields :
+          let op = op_at it.program position in (op.x ≡ 4) × (op.a ≡ value) × (op.width ≡ width)
+      pub is_word : ((op_at it.program value).class ≤ 8) × (is_width width ≡ true)
+      pub has_key :
+          let op = op_at it.program position in
+          let own = op_at it.program op.b in
+          (0 < op.b)
+          × ((own.kind ≡ Kind.Constant) × (own.class ≤ 8))
+          × ((own.c + 2 ^ 32 * own.d) % 256 ^ width ≡ key)
+
+    -- Tests against keys that count up, and then a jump or a label.
+    pub data IsRun : (position key : ℕ) (labels : List ℕ) → Type 0 where
+      ends : {position key : ℕ}
+          → (op_at it.program position).kind ≡ Kind.Jump
+          → IsRun position key [ (op_at it.program position).c ]
+      meets : {position key : ℕ}
+          → (op_at it.program position).kind ≡ Kind.Label
+          → IsRun position key [ (op_at it.program position).c ]
+      skips : {position key : ℕ} {labels : List ℕ}
+          → ((op_at it.program position).kind ≡ Kind.Nothing)
+            ⊎ ((op_at it.program position).kind ≡ Kind.Constant)
+          → IsRun (suc position) key labels
+          → IsRun position key labels
+      tests : {position key : ℕ} {labels : List ℕ}
+          → IsKeyTest position key
+          → IsRun (suc position) (suc key) labels
+          → IsRun position key ((op_at it.program position).c ∷ labels)
+
+  -- After the first lines the registers hold the words, and the instruction makes the access.
+  pub record Syncs (position : ℕ) (op : Op) (before : Waiting) (lines : List Line) : Type 1 where
+    pub first : List Line
+    pub instruction : Inst
+    pub last : List Line
+    pub has_lines : lines ≡ first ++ plain instruction ∷ last
+    pub last_is_straight : all is_straight last ≡ true
+    pub Ready : State → Core → Type 0
+    pub prepares :
+        Runs position false before first
+          (λ now memory old new. (next : Junk → State) (later : Mem)
+            → act it.program it.placement now memory ≡ go next later
+            → (junk : Junk) × ((next junk).gives_up ≡ false)
+              × ((rights : ℕ → Permission) → Ready (next junk) (record new { perm = rights }))
+              × Keeps it old new memory later)
+          (Goes position false before first)
+    pub accesses : (now : State) (core : Core) (words : List ℕ)
+        → Ready now core
+        → now.sent ≡ some words
+        → get_or words 0 0 % op.width ≡ 0
+        → Makes core instruction (access_of op.width words (atomic_of op.x))
+    -- Other threads may change what isn't a spill, before the access and after it.
+    pub finishes :
+        (place : Symbol → ℕ) (now : State) (core : Core) (words : List ℕ) (seen later : ℕ → ℕ)
+        (rights : ℕ → Permission) (after : Machine.State)
+        → AreBytes seen × AreBytes later
+        → Ready now core
+        → now.sent ≡ some words
+        → exec instruction 0 (record core { mem = seen }) ≡ some after
+        → let address = get_or words 0 0 in
+          let old = load_bytes seen op.width address in
+          ((at : ℕ)
+            → after.core.mem at
+              ≡ store_bytes seen op.width address (written op.width words (atomic_of op.x) old) at)
+          × ((memory : Mem)
+              → Sees it place (record core { mem = later; perm = rights }) memory
+              → ((at : ℕ) → is_spill it (core.gpr 4) at ≡ true → later at ≡ core.mem at)
+              → (new : Core) × (run place last (record after.core { mem = later; perm = rights })
+                  ≡ some new)
+                × Keeps it (record core { mem = later; perm = rights }) new memory memory
+                × Shows it settled new (
+                    giving it.program it.placement now (after_call it.program it.placement now) (
+                      cond (eqb op.x 1) unknown (
+                        low_part op.width
+                          (known (get_or (answer words (atomic_of op.x) old) 0 0))
+                          unknown))))
+
+  abbrev pub call_lines : Op → List Line
+  call_lines op = cond (eqb op.x 1) [ plain (Inst.CallTo (register 10)) ] (
+      cond (eqb op.x 2) [ calls_through 10 ] (
+        cond it.layout.is_framed
+          (calling_from_frame it.layout.checks_late (symbol_at it.program op.c))
+          (moving_rsp AluOp.Add (8 * length it.layout.saved)
+            ++ [ jump_to (symbol_at it.program op.c) ])))
+
+  abbrev pub EndsWith : (lines last : List Line) (First : List Line → Type 0) → Type 0
+  EndsWith lines last First = (first : List Line) × (lines ≡ first ++ last) × First first
+
+  abbrev pub sent_word : Core → (key : ℕ) → ℕ
+  sent_word core key = word_in core (cond (ltb key 32) (in_register key) (in_slot (8 * (key - 32))))
+
+  abbrev pub due : (call : ℕ) → Waiting
+  due call = record settled { call = some call }
+
+  -- The words of a call or a return get to their places, and what lives on stays at home.
+  abbrev pub Sends : (position : ℕ) → Waiting → (keys : State → List ℕ) → List Line → Type 0
+  Sends position before keys lines =
+      Runs position false before lines
+        (λ now memory old new.
+          (next : Junk → State) (later : Mem)
+          → act it.program it.placement now memory ≡ go next later
+          → (junk : Junk) × ((next junk).gives_up ≡ false)
+            × ((next junk).sent ≡ some (map (sent_word new) (keys now)))
+            × IsWellFormed new
+            × ((goes_on (op_at it.program position) ≡ true) × (is_last it.program position ≡ false)
+                → Shows it (due position) new (after_call it.program it.placement now))
+            × Keeps it old new memory later)
+        (Goes position false before lines)
+
+  -- A store or a copy first settles its words, which takes no code but what was put off.
+  abbrev pub DoesTwice : (position : ℕ) (before : Waiting) → List Line → (after : Waiting) → Type 1
+  DoesTwice position before lines after =
+      (first : List Line) × (second : List Line) × (lines ≡ first ++ second)
+      × (Ready : State → Core → Type 0) × Runs position false before first
+          (λ now memory old new.
+            (next : Junk → State) (later : Mem)
+            → act it.program it.placement now memory ≡ go next later
+            → (junk : Junk) × Shows it settled new (next junk)
+              × ((rights : ℕ → Permission) → Ready (next junk) (record new { perm = rights }))
+              × ((next junk).position ≡ position)
+              × Keeps it old new memory later)
+          (Goes position false before first)
+      × ((place : Symbol → ℕ) (now : State) (memory later : Mem) (core : Core) (next : Junk → State)
+          → now.position ≡ position
+          → Shows it settled core now × Ready now core
+          → Sees it place core memory
+          → act it.program it.placement now memory ≡ go next later
+          → (new : Core) × (run place second core ≡ some new)
+            × Shows it after new (next λ _. 0)
+            × Keeps it core new memory later)
+      × (all is_straight second ≡ true)
+
+  abbrev pub is_simple : Kind → Bool
+  is_simple Kind.Atomic = false
+  is_simple Kind.Expose = true
+  is_simple Kind.Set = true
+  is_simple Kind.Outgoing = true
+  is_simple Kind.EndLoop = true
+  is_simple kind = gives_value kind || is_static kind
+
+  -- ## The test at a loop's head, written again where the loop goes back
+
+  -- No label below this position has a number so high.
+  unfoldable pub labels_below : (position : ℕ) → ℕ
+  labels_below zero = 0
+  labels_below (suc position) = max (labels_below position) (past_label (op_at it.program position))
+
+  -- The label of the lines after a test.
+  abbrev pub mark : (test : ℕ) → ℕ
+  mark test = labels_below (length it.program.ops) + test
+
+  unfoldable pub has_head : (reach position : ℕ) → Bool
+  has_head zero _ = false
+  has_head _ zero = false
+  has_head (suc reach) (suc position) =
+      let op = op_at it.program position in
+      cond (may_repeat op) (has_head reach position) (is_loop op.c op)
+
+  abbrev pub IsMarked : (test : ℕ) → Type 0
+  IsMarked test =
+      let op = op_at it.program test in
+      ((op.kind ≡ Kind.Branch) × (op.d ≡ 0))
+      × (has_head 16 test ≡ true)
+      × ((mark test < 0xffffffff) × (it.layout.may_turn ≡ true))
+
+  abbrev pub Owns : (position label : ℕ) → Type 0
+  Owns position label = Binds it.program position label ⊎ (label ≡ mark position)
+
+  -- The lines do the steps from here to a test that comes before `from`.
+  pub data IsCopied (from : ℕ) : (left position : ℕ) → Waiting → List Line → Type 0 where
+    loops : {left position : ℕ} {rest : List Line}
+        → (op_at it.program position).kind ≡ Kind.Loop
+        → IsCopied from left (suc position) settled rest
+        → IsCopied from (suc left) position settled rest
+    repeats : {left position : ℕ} {before after : Waiting} (own rest : List Line)
+        → is_simple (op_at it.program position).kind ≡ true
+        → Does position false before own after
+        → IsCopied from left (suc position) after rest
+        → IsCopied from (suc left) position before (own ++ rest)
+    tests_again : {left position : ℕ} {before : Waiting} (first : List Line) (other : Cond)
+        → IsMarked position × (position < from)
+        → Tests position false before first (op_at it.program position)
+        → ((core : Core)
+            → holds other core.flags ≡ (
+                holds (condition_of (op_at it.program position).x) core.flags >>= λ taken.
+                some (not taken)))
+        → IsCopied from left position before
+            (first ++ [ branch other (mark position), jump (op_at it.program position).c ])
+
+  pub data IsChosen (position : ℕ) (op : Op) (before : Waiting) (lines : List Line)
+      : (after : Waiting) → Type 1 where
+    simply : {after : Waiting}
+        → is_simple op.kind ≡ true
+        → Does position false before lines after
+        → IsChosen position op before lines after
+    to_write : {after : Waiting}
+        → (op.kind ≡ Kind.Store) ⊎ (op.kind ≡ Kind.Copy)
+        → DoesTwice position before lines after
+        → IsChosen position op before lines after
+    to_sync :
+        op.kind ≡ Kind.Atomic
+        → Syncs position op before lines
+        → IsChosen position op before lines settled
+    to_wait :
+        op.kind ≡ Kind.Barrier
+        → Settles position false before lines
+        → IsChosen position op before lines settled
+    to_call : {after : Waiting}
+        → op.kind ≡ Kind.Call
+        → (goes_on op ≡ true → after ≡ due position)
+        → EndsWith lines
+            (call_lines op)
+            (Sends position before λ now. parameter_keys (stack_words now.outgoing))
+        → IsChosen position op before lines after
+    to_return : {after : Waiting}
+        → op.kind ≡ Kind.Return
+        → EndsWith lines epilogue (Sends position before λ _. result_keys)
+        → IsChosen position op before lines after
+    to_bind :
+        (op.kind ≡ Kind.Label) ⊎ (op.kind ≡ Kind.Loop)
+        → EndsWith lines [ here op.c ] (Settles position false before)
+        → IsChosen position op before lines settled
+    to_jump : {after : Waiting}
+        → op.kind ≡ Kind.Jump
+        → EndsWith lines [ jump op.c ] (Settles position false before)
+        → IsChosen position op before lines after
+    to_branch :
+        op.kind ≡ Kind.Branch
+        → EndsWith lines
+            [ branch (condition_of op.x) op.c ]
+            (λ first. Tests position false before first op)
+        → IsChosen position op before lines settled
+    to_mark :
+        op.kind ≡ Kind.Branch
+        → EndsWith lines
+            [ branch (condition_of op.x) op.c, here (mark position) ]
+            (λ first. Tests position false before first op)
+        → IsChosen position op before lines settled
+    to_turn : {after : Waiting} (head : ℕ) (copy : List Line)
+        → (op.kind ≡ Kind.Jump) × (is_loop op.c (op_at it.program head) ≡ true)
+        → IsCopied position 17 head settled copy
+        → EndsWith lines copy (Settles position false before)
+        → IsChosen position op before lines after
+    to_table : {after : Waiting} (key : ℕ) (labels : List ℕ)
+        → op.kind ≡ Kind.Branch
+        → IsRun op.a op.width position key labels
+        → EndsWith lines
+            (entering ++ map entry labels)
+            (λ first. Picks position false before first op key (length labels - 1))
+        → IsChosen position op before lines after
+    to_stop :
+        {after : Waiting} → op.kind ≡ Kind.Unreachable → IsChosen position op before lines after
+
+  abbrev pub joined : (lines : ℕ → List Line) (count : ℕ) → List Line
+  joined _ zero = []
+  joined lines (suc count) = joined lines count ++ lines count
+
+  abbrev pub IsAimedAt : (from label to : ℕ) → Type 0
+  IsAimedAt from label to =
+      (from < to) × (is_label label (op_at it.program to) ≡ true)
+      ⊎ (is_loop label (op_at it.program to) ≡ true)
+
+  -- What `Emitter::run` ensures. Code that nothing reaches may have any lines but another's label.
+  pub record IsSelected (lines : List Line) : Type 1 where
+    pub own : (position : ℕ) → List Line
+    pub waiting : (position : ℕ) → Waiting
+    pub is_reached : (position : ℕ) → Bool
+    pub last : List Line
+    pub has_lines : lines ≡ prologue ++ joined own (length it.program.ops) ++ last
+    pub starts : (is_reached 0 ≡ true) × (waiting 0 ≡ settled)
+    pub falls : (position : ℕ)
+        → is_reached position ≡ true
+        → goes_on (op_at it.program position) ≡ true
+        → ¬ IsTable (op_at it.program position) (own position)
+        → is_reached (suc position) ≡ true
+    pub follows : (position to : ℕ)
+        → is_reached position ≡ true
+        → jumps (op_at it.program position) ≡ true
+        → target it.program position (op_at it.program position).c ≡ some to
+        → EndsWith (own to) [ here (op_at it.program position).c ] (λ _. Unit)
+          × (is_reached (suc to) ≡ true)
+          × (waiting (suc to) ≡ settled)
+    pub enters : (position to label : ℕ)
+        → is_reached position ≡ true
+        → IsIn (entry label) (own position)
+        → IsAimedAt position label to
+        → EndsWith (own to) [ here label ] (λ _. Unit)
+          × (is_reached (suc to) ≡ true)
+          × (waiting (suc to) ≡ settled)
+    pub marks : (test : ℕ)
+        → is_reached test ≡ true
+        → IsMarked test
+        → EndsWith (own test) [ here (mark test) ] (λ _. Unit)
+          × (is_reached (suc test) ≡ true)
+          × (waiting (suc test) ≡ settled)
+    pub binds_own : (position label : ℕ) → IsIn (here label) (own position) → Owns position label
+    pub ends_unbound : (label : ℕ) → ¬ IsIn (here label) last
+    pub is_chosen : (position : ℕ)
+        → position < length it.program.ops
+        → is_reached position ≡ true
+        → IsChosen position
+            (op_at it.program position)
+            (waiting position)
+            (own position)
+            (waiting (suc position))

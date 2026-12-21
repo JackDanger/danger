@@ -1,0 +1,179 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The states of a schedule that repeats, and each thread's step.
+
+from Prim.Native.Nat use zero, ℕ
+from RattleContractsTests.Support.Endless.Control use Activation, entry_of, node_at, tree_at
+from RattleContractsTests.Support.Endless.Word use asleep, is_defined_on, the_word, word_after
+from RattleDenotation.Operations use
+    Call, Invocation, Op, atomic, await_reply, on_world, plain, reserve, spawn, system_call, wait,
+    wake
+from RattleDenotation.Platform use OpenCall
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Options use bind, only_if, without
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Value use Pointer, Provenance, Value, int, no_provenance, ptr, to_block
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use awaken, is_asleep, is_blocked
+from RattleMachine.Thread use Caller, Thread, at_node, new_thread
+from RattleMachine.World use Sleeper, World, atomic_answer, left_asleep
+from RattleMachineTests.Linux use counts, fallible, same_name, transfer
+from RattleMemory.Memory use ThreadId, pointer_into
+from RattleTrees.Tree use Node, choose, fin, op, pure, ret, root, ◌⊕◌
+from native.Bool use eqb, leb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+abbrev pub Suspended : Type 0
+Suspended = Value → Activation
+
+pub data Task : Type 0 where
+  unstarted : Invocation → Task
+  active : Activation → (callers : List Suspended) → Task
+  in_a_write : (file : ℕ) (next : ℤ → Activation) (callers : List Suspended) → Task
+
+abbrev pub empty_write : (file : ℕ) → OpenCall
+empty_write file = record {
+  row = fallible (transfer true) λ _ event. counts event.request.sent;
+  request = record { name = "write"; arguments = [ file, 0 ]; sent = [ [] ] };
+  filled = [];
+}
+
+abbrev pub callers_of : List Suspended → List Caller
+callers_of [] = [ pure ]
+callers_of (caller ∷ rest) = (λ v. tree_at (caller v)) ∷ callers_of rest
+
+abbrev pub thread_of : Task → Thread
+thread_of (unstarted i) = new_thread i
+thread_of (active a callers) = at_node (root (tree_at a)) (callers_of callers)
+thread_of (in_a_write file next callers) =
+    at_node (op (inl (on_world (await_reply (empty_write file)))) λ x. tree_at (next x))
+      (callers_of callers)
+
+pub record Moment : Type 0 where
+  pub tasks : List Task
+  pub held : Bytes
+  pub sleepers : List Sleeper
+
+abbrev pub moment : List Task → Bytes → List Sleeper → Moment
+moment tasks held sleepers = record { tasks = tasks; held = held; sleepers = sleepers }
+
+abbrev pub only_sleepers : List Sleeper → World
+only_sleepers sleepers = record {
+  memory = [];
+  history = empty_history;
+  sleepers = sleepers;
+  trace = [];
+}
+
+abbrev pub after_waking : (address : ℕ) (count : Option ℕ) → List Sleeper → List Sleeper
+after_waking address count sleepers =
+    let here = without (λ (it : Sleeper). not (eqb it.address address)) sleepers in
+    let elsewhere = without (λ (it : Sleeper). eqb it.address address) sleepers in
+    elim count [ some n ↦ left_asleep n (λ _. 0) here ++ elsewhere | none ↦ elsewhere ]
+
+abbrev pub threads_of : Moment → List Thread
+threads_of now = map thread_of now.tasks
+
+abbrev pub if_equal : (m n : ℕ) → Option (Unit {0})
+if_equal m n = only_if (eqb m n) tt
+
+abbrev pub if_the_word : Pointer → Option (Unit {0})
+if_the_word p = elim p.provenance [ to_block zero ↦ if_equal 4096 p.address | _ ↦ none ]
+
+pub are_equal : (m n : ℕ) → if_equal m n ≡ some tt → m ≡ n
+are_equal m n h =
+    let same : eqb m n ≡ true =
+      (elim (eqb m n) as (λ b. only_if b (tt {0}) ≡ some tt → b ≡ true) [
+        | true ↦ λ _. refl
+        | false ↦ λ e. absurd cc
+      ])
+        h in
+    grind
+
+pub is_the_word : (address : ℕ) (origin : Provenance)
+    → let p : Pointer = record { address = address; provenance = origin } in
+      if_the_word p ≡ some tt → the_word ≡ p
+is_the_word address (to_block zero) h = ap (pointer_into 0) (are_equal 4096 address h)
+is_the_word address _ h = absurd cc
+
+abbrev pub null_pointer : Pointer
+null_pointer = record { address = 0; provenance = no_provenance }
+
+abbrev pub if_null : Pointer → Option (Unit {0})
+if_null p = elim p.provenance [ no_provenance ↦ if_equal 0 p.address | _ ↦ none ]
+
+pub is_null : (address : ℕ) (origin : Provenance)
+    → let p : Pointer = record { address = address; provenance = origin } in
+      if_null p ≡ some tt → null_pointer ≡ p
+is_null address no_provenance h =
+    ap (λ a. record null_pointer { address = a }) (are_equal 0 address h)
+is_null address _ h = absurd cc
+
+mod _ (program : Program) (me : ThreadId) (now : Moment) where
+  abbrev pub moved : Activation → List Suspended → Moment
+  moved a callers = record now { tasks = set now.tasks me (active a callers) }
+
+  abbrev pub step_of : List Suspended → Node (Op ⊕ Call) Value Activation → Option Moment
+  step_of callers (choose (fin n) next) = some (moved (next (0, native.Nat.zero-lt-suc n)) callers)
+  step_of callers (ret v) = elim callers [
+    | caller ∷ rest ↦ some (moved (caller v) rest)
+    | [] ↦ none
+  ]
+  step_of callers (op (inr i) next) = bind (entry_of program i) λ a. some (moved a (next ∷ callers))
+  step_of callers (op (inl (reserve _)) next) = some (moved (next tt) callers)
+  step_of callers (op (inl (spawn i _)) next) =
+      some (moment ((moved (next true) callers).tasks ++ [ unstarted i ]) now.held now.sleepers)
+  step_of callers (op (inl (on_world (plain (find_static zero)))) next) =
+      some (moved (next the_word) callers)
+  step_of callers (op (inl (on_world (atomic acquire_release o p size))) next) =
+      bind (if_the_word p) λ _. bind (if_equal 4 size) λ _.
+        only_if (is_defined_on program.declarations.target.endianness o now.held) (
+          moment (moved (next (atomic_answer o now.held)) callers).tasks
+            (word_after program.declarations.target.endianness o now.held) now.sleepers)
+  step_of callers (op (inl (on_world (wait p expected false))) next) = bind (if_the_word p) λ _.
+      bind (read_number program.declarations.target.endianness 4 now.held) λ n.
+        some (record (moved (next tt) callers) {
+          sleepers = cond (eqb n expected) (asleep me ∷ now.sleepers) now.sleepers;
+        })
+  step_of callers (op (inl (on_world (wake address count))) next) =
+      some (record (moved (next tt) callers) { sleepers = after_waking address count now.sleepers })
+  step_of callers (op (inl (system_call name [ int _ (pos file), ptr p, int _ (pos zero) ])) next) =
+      bind (only_if (same_name "write" name) name) λ _. bind (program.system_calls "write") λ _.
+        bind (if_null p)
+          λ _. some (record now { tasks = set now.tasks me (in_a_write file next callers) })
+  step_of _ _ = none
+
+  abbrev pub turn_of : Task → Option Moment
+  turn_of (unstarted i) = bind (entry_of program i) λ a. some (moved a [])
+  turn_of (active a callers) = bind (node_at a) (step_of callers)
+  turn_of (in_a_write _ next callers) =
+      bind (program.system_calls "write") λ _. some (moved (next (pos 0)) callers)
+
+  abbrev pub woken : Moment
+  woken = record now { sleepers = (awaken me (only_sleepers now.sleepers)).sleepers }
+
+  abbrev pub wake_or_turn : (asleep blocked : Bool) → Task → Option Moment
+  wake_or_turn false _ task = turn_of task
+  wake_or_turn true blocked _ = only_if blocked woken
+
+  abbrev pub whole_turn : Task → Option Moment
+  whole_turn = let w = only_sleepers now.sleepers in wake_or_turn (is_asleep w me) (is_blocked w me)
+
+-- There may be at most `count` threads.
+abbrev pub tick : Program → (count : ℕ) → ThreadId → Moment → Option Moment
+tick program count me now =
+    bind (only_if (leb (length (threads_of now)) count) (tt {0}))
+      λ _. bind (get_elem? now.tasks me) (whole_turn program me now)
+
+abbrev pub ticks : Program → (count : ℕ) (schedule : List ThreadId) → Moment → Option Moment
+ticks program count [] now = some now
+ticks program count (me ∷ rest) now = bind (tick program count me now) (ticks program count rest)

@@ -1,0 +1,274 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The parts of each instruction, as `encode`'s table finds them, and which constants fit their fields.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Reg, Size, Vreg, Width
+from Rattle.parts.specs.Coding use plain_parts, vex_parts
+pub from Rattle.parts.specs.Forms use
+    alone, alu_digit, alu_imm, any_digit, any_width, at_width, bit_opcode, bits, by_opcode,
+    cond_code, constant_by, convert, extend, float_arith, float_opcode, from_byte, in_opcode,
+    is_memory, is_wide, lock_prefix, locked, mix_parts, needs_rex, parts, prefixed, rorx, scalar,
+    shift_digit, sized, swap, three, ucomis, unary, vector, vector_parts, vex, wide_digit, with_imm
+from Rattle.parts.specs.Lanes use between, missing, shift_lanes, signs
+from Rattle.parts.specs.Lay use fits8
+from Rattle.parts.types use Operands, Parts, Prefix, Trailer
+from Rattle.x64.specs.Operand use reg
+pub from Rattle.x64.specs.Valid use FitImm, FitRel, FitWhole
+from Rattle.x64.types use
+    Coding, Inst, Mem-Type as Mem, Op-Type as Op, Rel, Rm, SyncOp, Xm, vector-Lane as Lane,
+    vector-Long as Long, vector-Whole as Whole
+from Rattle.x64_support.specs.Vectors use changes_size, is_f64, to_doubles
+from RattleLemmas.Widths use FitsSigned, of_bool, of_ℤ, w32, w8
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+
+abbrev pub op_parts : Op → Parts
+op_parts (Op.Mov s d p) = sized 0x8b s d.n p Trailer.None
+op_parts (Op.Const d v) = constant_by (leb v 0xffff_ffff) (leb 0xffff_ffff_8000_0000 v) d v
+op_parts (Op.Store w m r) = any_width 0x88 w r.n (Rm.Mem m) Trailer.None
+op_parts (Op.StoreImm m i) = with_imm 0xc6 0 (Rm.Mem m) i
+op_parts (Op.Movzx n d p) = extend 0x0fb6 n false d p
+op_parts (Op.Movsx n s d p) = extend 0x0fbe n (is_wide s) d p
+op_parts (Op.Movsxd d p) = sized 0x63 Size.S64 d.n p Trailer.None
+op_parts (Op.Lea s d m) = sized 0x8d s d.n (Rm.Mem m) Trailer.None
+op_parts (Op.Prefetch m) = prefixed Prefix.Bare 0x0f18 false 1 (Rm.Mem m)
+op_parts (Op.Alu o w d p) = any_width (8 * alu_digit o + 2) w d.n p Trailer.None
+op_parts (Op.AluTo o w p r) = any_width (8 * alu_digit o) w r.n p Trailer.None
+op_parts (Op.AluImm o p i) = alu_imm (alu_digit o) p i
+op_parts (Op.Test w p r) = any_width 0x84 w r.n p Trailer.None
+op_parts (Op.Unary o w p) = unary o w p
+op_parts (Op.Shift o s p n) = sized 0xc1 s (shift_digit o) p (Trailer.One n)
+op_parts (Op.ShiftCl o s p) = sized 0xd3 s (shift_digit o) p Trailer.None
+op_parts (Op.Imul s d p) = sized 0x0faf s d.n p Trailer.None
+op_parts (Op.ImulImm s d p z) =
+    cond (fits8 z) (sized 0x6b s d.n p (Trailer.One (of_ℤ w8 z)))
+      (sized 0x69 s d.n p (Trailer.Four (of_ℤ w32 z)))
+op_parts (Op.Wide o s p) = sized 0xf7 s (wide_digit o) p Trailer.None
+op_parts (Op.Cdq s) = parts Prefix.Bare false (is_wide s) 0x99 Operands.None Trailer.None
+op_parts (Op.Set c p) = from_byte (0x0f90 + cond_code c) false 0 p
+op_parts (Op.Cmov c s d p) = sized (0x0f40 + cond_code c) s d.n p Trailer.None
+op_parts (Op.FloatLoad f d m) = scalar 0x0f10 f false d.n (Rm.Mem m)
+op_parts (Op.FloatStore f m x) = scalar 0x0f11 f false x.n (Rm.Mem m)
+op_parts (Op.Movaps d x) = prefixed Prefix.Bare 0x0f28 false d.n (Rm.Reg (reg x.n))
+op_parts (Op.VecLoad d m) = prefixed Prefix.Bare 0x0f10 false d.n (Rm.Mem m)
+op_parts (Op.VecStore m x) = prefixed Prefix.Bare 0x0f11 false x.n (Rm.Mem m)
+op_parts (Op.ToXmm s d r) = prefixed Prefix.P66 0x0f6e (is_wide s) d.n (Rm.Reg r)
+op_parts (Op.FromXmm s d x) = prefixed Prefix.P66 0x0f7e (is_wide s) x.n (Rm.Reg d)
+op_parts (Op.FloatArith o f d x p) = float_arith o f d (vector p)
+op_parts (Op.Fma f d x p) = prefixed Prefix.P66 0x38b9 (is_f64 f) d.n (vector p)
+op_parts (Op.MixLanes f d x p) = mix_parts f d (vector p)
+op_parts (Op.Ucomis f x p) = ucomis f x.n (vector p)
+op_parts (Op.IntToFloat f s d x p) = scalar 0x0f2a f (is_wide s) d.n p
+op_parts (Op.FloatToInt f s d p) = scalar 0x0f2c f (is_wide s) d.n (vector p)
+op_parts (Op.FloatToFloat f d x p) = convert f d.n (vector p)
+op_parts (Op.Vector by d x p) = vector_parts by d p
+op_parts (Op.ShiftLanes o w d x n) = shift_lanes o w x n
+op_parts (Op.Pshufd d x n) = between Prefix.P66 0x0f70 d.n x (Trailer.One n)
+op_parts (Op.Signs w d x) = signs w d x
+op_parts (Op.Bits o s d p) = bits o s d p
+op_parts (Op.Three o s d p b) = three o s d p b
+op_parts (Op.Rorx s d p n) = rorx s d p n
+op_parts (Op.Mulx s h l p) = vex Prefix.PF2 0xc2f6 s h.n l.n p
+op_parts (Op.TestImm p i) = with_imm 0xf6 0 p i
+op_parts (Op.Bit o s d r) = sized (bit_opcode o) s r.n (Rm.Reg d) Trailer.None
+op_parts (Op.Long op) = missing
+
+-- the same operation on 128 bits, with VEX.L set
+abbrev pub doubled : Op → Parts
+doubled o = vex_parts o true (op_parts o)
+
+abbrev pub across : ℕ → Bool → Vreg → ℕ → Rm → Trailer → Parts
+across o w d s q t = parts Prefix.P66 false w o (Operands.Vex d.n s true q) t
+
+abbrev pub widen_opcode : Bool → ℕ
+widen_opcode true = 0xc220
+widen_opcode false = 0xc230
+
+-- how far after `vpmovsxbw` or `vpmovzxbw` the opcode of a widening lies, or 0
+abbrev pub grow_step : Width → Width → ℕ
+grow_step Width.W8 Width.W8 = 0
+grow_step Width.W8 Width.W16 = 0
+grow_step Width.W8 Width.W32 = 1
+grow_step Width.W8 Width.W64 = 0
+grow_step Width.W16 Width.W8 = 0
+grow_step Width.W16 Width.W16 = 0
+grow_step Width.W16 Width.W32 = 0
+grow_step Width.W16 Width.W64 = 4
+grow_step Width.W32 v = 0
+grow_step Width.W64 v = 0
+
+abbrev pub broadcast_opcode : Width → ℕ
+broadcast_opcode Width.W8 = 0xc278
+broadcast_opcode Width.W16 = 0xc279
+broadcast_opcode Width.W32 = 0xc258
+broadcast_opcode Width.W64 = 0xc259
+
+-- what r/m names where `vpbroadcast` reads
+abbrev pub lane_rm : Lane → Rm
+lane_rm (Lane.Xmm x) = vector (Xm.Xmm x)
+lane_rm (Lane.Mem m) = Rm.Mem m
+
+abbrev pub long_parts : Long → Parts
+long_parts (Long.Vector by d x p) = cond (changes_size by) missing (doubled (Op.Vector by d x p))
+long_parts (Long.Load d m) = doubled (Op.VecLoad d m)
+long_parts (Long.Store m x) = doubled (Op.VecStore m x)
+long_parts (Long.Move d x) = doubled (Op.Movaps d x)
+long_parts (Long.Shift o w d x n) = doubled (Op.ShiftLanes o w d x n)
+long_parts (Long.Pshufd d x n) = doubled (Op.Pshufd d x n)
+long_parts (Long.Insert d f x up) =
+    across 0xc338 false d f.n (vector (Xm.Xmm x)) (Trailer.One (of_bool up))
+long_parts (Long.Extract d x) = across 0xc339 false x 0 (vector (Xm.Xmm d)) (Trailer.One 1)
+long_parts (Long.Signs w d x) = doubled (Op.Signs w d x)
+long_parts (Long.Vpermq d x n) = across 0xc300 true d 0 (vector (Xm.Xmm x)) (Trailer.One n)
+long_parts (Long.WidenFloats ints d p) = doubled (Op.Vector (Whole.Packed (to_doubles ints)) d d p)
+long_parts (Long.Widen signed Width.W8 d p) =
+    across (widen_opcode signed) false d 0 (vector p) Trailer.None
+long_parts (Long.Widen signed Width.W16 d p) =
+    across (widen_opcode signed + 3) false d 0 (vector p) Trailer.None
+long_parts (Long.Widen signed Width.W32 d p) =
+    across (widen_opcode signed + 5) false d 0 (vector p) Trailer.None
+long_parts (Long.Widen signed Width.W64 d p) = missing
+long_parts (Long.Broadcast w d (Lane.Xmm x)) =
+    across (broadcast_opcode w) false d 0 (vector (Xm.Xmm x)) Trailer.None
+long_parts (Long.Broadcast w d (Lane.Mem m)) =
+    across (broadcast_opcode w) false d 0 (Rm.Mem m) Trailer.None
+long_parts (Long.Mix f d x p) = doubled (Op.MixLanes f d x p)
+long_parts (Long.Grow s u v d x) =
+    cond (eqb (grow_step u v) 0) missing
+      (across (widen_opcode s + grow_step u v) false d 0 (vector (Xm.Xmm x)) Trailer.None)
+
+-- an operation under VEX
+abbrev pub vexed_of : Op → Parts
+vexed_of (Op.Mov s d p) = vex_parts (Op.Mov s d p) false (op_parts (Op.Mov s d p))
+vexed_of (Op.Const d v) = vex_parts (Op.Const d v) false (op_parts (Op.Const d v))
+vexed_of (Op.Store w m r) = vex_parts (Op.Store w m r) false (op_parts (Op.Store w m r))
+vexed_of (Op.StoreImm m i) = vex_parts (Op.StoreImm m i) false (op_parts (Op.StoreImm m i))
+vexed_of (Op.Movzx n d p) = vex_parts (Op.Movzx n d p) false (op_parts (Op.Movzx n d p))
+vexed_of (Op.Movsx n s d p) = vex_parts (Op.Movsx n s d p) false (op_parts (Op.Movsx n s d p))
+vexed_of (Op.Movsxd d p) = vex_parts (Op.Movsxd d p) false (op_parts (Op.Movsxd d p))
+vexed_of (Op.Lea s d m) = vex_parts (Op.Lea s d m) false (op_parts (Op.Lea s d m))
+vexed_of (Op.Prefetch m) = vex_parts (Op.Prefetch m) false (op_parts (Op.Prefetch m))
+vexed_of (Op.Alu op w d p) = vex_parts (Op.Alu op w d p) false (op_parts (Op.Alu op w d p))
+vexed_of (Op.AluTo op w p r) = vex_parts (Op.AluTo op w p r) false (op_parts (Op.AluTo op w p r))
+vexed_of (Op.AluImm op p i) = vex_parts (Op.AluImm op p i) false (op_parts (Op.AluImm op p i))
+vexed_of (Op.Test w p r) = vex_parts (Op.Test w p r) false (op_parts (Op.Test w p r))
+vexed_of (Op.Unary op w p) = vex_parts (Op.Unary op w p) false (op_parts (Op.Unary op w p))
+vexed_of (Op.Shift op s p n) = vex_parts (Op.Shift op s p n) false (op_parts (Op.Shift op s p n))
+vexed_of (Op.ShiftCl op s p) = vex_parts (Op.ShiftCl op s p) false (op_parts (Op.ShiftCl op s p))
+vexed_of (Op.Imul s d p) = vex_parts (Op.Imul s d p) false (op_parts (Op.Imul s d p))
+vexed_of (Op.ImulImm s d p z) = vex_parts (Op.ImulImm s d p z) false (op_parts (Op.ImulImm s d p z))
+vexed_of (Op.Wide op s p) = vex_parts (Op.Wide op s p) false (op_parts (Op.Wide op s p))
+vexed_of (Op.Cdq s) = vex_parts (Op.Cdq s) false (op_parts (Op.Cdq s))
+vexed_of (Op.Set c p) = vex_parts (Op.Set c p) false (op_parts (Op.Set c p))
+vexed_of (Op.Cmov c s d p) = vex_parts (Op.Cmov c s d p) false (op_parts (Op.Cmov c s d p))
+vexed_of (Op.FloatLoad t d m) = vex_parts (Op.FloatLoad t d m) false (op_parts (Op.FloatLoad t d m))
+vexed_of (Op.FloatStore t m x) =
+    vex_parts (Op.FloatStore t m x) false (op_parts (Op.FloatStore t m x))
+vexed_of (Op.Movaps d x) = vex_parts (Op.Movaps d x) false (op_parts (Op.Movaps d x))
+vexed_of (Op.VecLoad d m) = vex_parts (Op.VecLoad d m) false (op_parts (Op.VecLoad d m))
+vexed_of (Op.VecStore m x) = vex_parts (Op.VecStore m x) false (op_parts (Op.VecStore m x))
+vexed_of (Op.ToXmm s d r) = vex_parts (Op.ToXmm s d r) false (op_parts (Op.ToXmm s d r))
+vexed_of (Op.FromXmm s d x) = vex_parts (Op.FromXmm s d x) false (op_parts (Op.FromXmm s d x))
+vexed_of (Op.FloatArith op t d x p) =
+    vex_parts (Op.FloatArith op t d x p) false (op_parts (Op.FloatArith op t d x p))
+vexed_of (Op.Fma t d x p) = vex_parts (Op.Fma t d x p) false (op_parts (Op.Fma t d x p))
+vexed_of (Op.MixLanes t d x p) =
+    vex_parts (Op.MixLanes t d x p) false (op_parts (Op.MixLanes t d x p))
+vexed_of (Op.Ucomis t x p) = vex_parts (Op.Ucomis t x p) false (op_parts (Op.Ucomis t x p))
+vexed_of (Op.IntToFloat t s d x p) =
+    vex_parts (Op.IntToFloat t s d x p) false (op_parts (Op.IntToFloat t s d x p))
+vexed_of (Op.FloatToInt t s d p) =
+    vex_parts (Op.FloatToInt t s d p) false (op_parts (Op.FloatToInt t s d p))
+vexed_of (Op.FloatToFloat t d x p) =
+    vex_parts (Op.FloatToFloat t d x p) false (op_parts (Op.FloatToFloat t d x p))
+vexed_of (Op.Vector by d x p) = vex_parts (Op.Vector by d x p) false (op_parts (Op.Vector by d x p))
+vexed_of (Op.ShiftLanes op w d x n) =
+    vex_parts (Op.ShiftLanes op w d x n) false (op_parts (Op.ShiftLanes op w d x n))
+vexed_of (Op.Pshufd d x n) = vex_parts (Op.Pshufd d x n) false (op_parts (Op.Pshufd d x n))
+vexed_of (Op.Signs w d x) = vex_parts (Op.Signs w d x) false (op_parts (Op.Signs w d x))
+vexed_of (Op.Bits op s d p) = vex_parts (Op.Bits op s d p) false (op_parts (Op.Bits op s d p))
+vexed_of (Op.Three op s d p r) =
+    vex_parts (Op.Three op s d p r) false (op_parts (Op.Three op s d p r))
+vexed_of (Op.Rorx s d p n) = vex_parts (Op.Rorx s d p n) false (op_parts (Op.Rorx s d p n))
+vexed_of (Op.Mulx s h l p) = vex_parts (Op.Mulx s h l p) false (op_parts (Op.Mulx s h l p))
+vexed_of (Op.TestImm p i) = vex_parts (Op.TestImm p i) false (op_parts (Op.TestImm p i))
+vexed_of (Op.Bit o s d r) = vex_parts (Op.Bit o s d r) false (op_parts (Op.Bit o s d r))
+vexed_of (Op.Long op) = long_parts op
+
+abbrev pub jump : ℕ → ℕ → Rel → Parts
+jump short near (Rel.Short z) = alone short (Trailer.One (of_ℤ w8 z))
+jump short near (Rel.Near z) = alone near (Trailer.Four (of_ℤ w32 z))
+
+abbrev pub sync_load : Width → ℕ → Rm → Parts
+sync_load Width.W8 = prefixed Prefix.Bare 0x0fb6 false
+sync_load Width.W16 = prefixed Prefix.Bare 0x0fb7 false
+sync_load Width.W32 = prefixed Prefix.Bare 0x8b false
+sync_load Width.W64 = prefixed Prefix.Bare 0x8b true
+
+abbrev pub synced : SyncOp → Width → Mem → Reg → Parts
+synced SyncOp.Load w m r = sync_load w r.n (Rm.Mem m)
+synced SyncOp.Swap w m r = any_width 0x86 w r.n (Rm.Mem m) Trailer.None
+synced SyncOp.Add w m r = locked 0x0fc0 w r.n (Rm.Mem m)
+synced SyncOp.CompareSwap w m r = locked 0x0fb0 w r.n (Rm.Mem m)
+
+abbrev pub parts_of : Inst → Parts
+parts_of (Inst.Op Coding.Plain o) = plain_parts o (op_parts o)
+parts_of (Inst.Op Coding.Vex o) = vexed_of o
+parts_of (Inst.Jmp r) = jump 0xeb 0xe9 r
+parts_of (Inst.Jcc c r) = jump (0x70 + cond_code c) (0x0f80 + cond_code c) r
+parts_of (Inst.JmpTo r) = prefixed Prefix.Bare 0xff false 4 (Rm.Reg r)
+parts_of (Inst.Call z) = alone 0xe8 (Trailer.Four (of_ℤ w32 z))
+parts_of (Inst.CallTo r) = prefixed Prefix.Bare 0xff false 2 (Rm.Reg r)
+parts_of Inst.Ret = alone 0xc3 Trailer.None
+parts_of (Inst.LeaRip d z) =
+    parts Prefix.Bare false true 0x8d (Operands.Rip d.n) (Trailer.Four (of_ℤ w32 z))
+parts_of Inst.Ud2 = alone 0x0f0b Trailer.None
+parts_of Inst.Vzeroupper = parts Prefix.Bare false false 0xc177 Operands.VexAlone Trailer.None
+parts_of Inst.Pause = parts Prefix.PF3 false false 0x90 Operands.None Trailer.None
+parts_of (Inst.Sync o w m r) = synced o w m r
+parts_of (Inst.Push r) = in_opcode 0x50 false r Trailer.None
+parts_of (Inst.Pop r) = in_opcode 0x58 false r Trailer.None
+
+-- ---- a constant is a value of its field's type
+
+abbrev pub FitLong : Long → Type 0
+FitLong (Long.Vector by d x p) = FitWhole by
+FitLong (Long.Shift o w d x n) = n < 256
+FitLong (Long.Pshufd d x n) = n < 256
+FitLong (Long.Vpermq d x n) = n < 256
+FitLong _ = Unit {0}
+
+abbrev pub FitOp : Op → Type 0
+FitOp (Op.Const d v) = v < 2 ^ 64
+FitOp (Op.StoreImm m i) = FitImm i
+FitOp (Op.AluImm o p i) = FitImm i
+FitOp (Op.TestImm p i) = FitImm i
+FitOp (Op.ImulImm s d p z) = FitsSigned w32 z
+FitOp (Op.Shift o s p n) = n < 256
+FitOp (Op.Rorx s d p n) = n < 256
+FitOp (Op.Vector by d x p) = FitWhole by
+FitOp (Op.ShiftLanes o w d x n) = n < 256
+FitOp (Op.Pshufd d x n) = n < 256
+FitOp _ = Unit {0}
+
+abbrev pub FitWide : Op → Type 0
+FitWide (Op.Long l) = FitLong l
+FitWide o = FitOp o
+
+abbrev pub Fit : Inst → Type 0
+Fit (Inst.Op Coding.Plain o) = FitOp o
+Fit (Inst.Op c o) = FitWide o
+Fit (Inst.Jmp r) = FitRel r
+Fit (Inst.Jcc c r) = FitRel r
+Fit (Inst.JmpTo r) = Unit {0}
+Fit (Inst.Call z) = FitsSigned w32 z
+Fit (Inst.CallTo r) = Unit {0}
+Fit Inst.Ret = Unit {0}
+Fit (Inst.LeaRip d z) = FitsSigned w32 z
+Fit Inst.Ud2 = Unit {0}
+Fit Inst.Vzeroupper = Unit {0}
+Fit Inst.Pause = Unit {0}
+Fit (Inst.Sync o w m r) = Unit {0}
+Fit (Inst.Push r) = Unit {0}
+Fit (Inst.Pop r) = Unit {0}

@@ -1,0 +1,193 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Setting aside the buffers of open locals.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, add_with, compute, effective, load, mask_with, set_flags, set_register, wrap
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Framing use
+    Changes, HasWord, IsFramed, arguments, bottom, changes_again, changes_more, frame_of, heap,
+    no_changes, run_store, still_has
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Terms use
+    IsOwnTable, is_small, local_has_value, run_load_type
+from Rattle.o3_tracking.specs.Shared.Wrapper use
+    AreAsked, TakeBuffers, Wrapper, buffer_depth, buffer_size, buffer_starts, buffers_size,
+    descriptor_depth, list_size, term_size
+from Rattle.x64_refinement.specs.Convention use padded
+from Rattle.x64_refinement.specs.Instructions use R10, Rax, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use size_in
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, MayStop, at_address, frame_base, go, the_context
+from Rattle.x64_refinement.specs.Lemmas.Control.Alignment use masks
+from Rattle.x64_refinement.specs.Lemmas.Invariant use bounds
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_lower_stack
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use reading_layout
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use can_start
+from RattleLanguage.Syntax use TermIndex, generic, local_types
+from RattleMachine.Thread use Computation
+from RattleTables.Requests use Home
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn
+from native.List use get_elem?, get_or, length
+from native.Nat use add-zero
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- An address that may have gone below zero.
+abbrev pub under : (top used : ℕ) → ℕ
+under top used = wrap (top + 2 ^ 64 - used)
+
+takes_words : (top used size : ℕ)
+    → (top % 8 ≡ 0) × (used % 8 ≡ 0) × (top < 2 ^ 47) × (used < 2 ^ 63) × (size < 2 ^ 63)
+    → wrap (wrap (size * (2 ^ 64 - 1)) + under top used + 0) / 8 * 8
+      ≡ under top (used + padded size)
+takes_words _ _ _ limits = omega only limits
+
+pub starts_length : (context : Context) (terms : List TermIndex) (end : ℕ)
+    → length (buffer_starts context end terms) ≡ length terms
+starts_length _ [] _ = refl
+starts_length context (term ∷ rest) end =
+    ap ℕ.suc (starts_length context rest (end - buffer_size context term))
+
+mod _ {linked : Linked} (this : Activation linked) (it : Wrapper) where
+  abbrev pub AreListed : (bytes : ℕ → ℕ) (position used : ℕ) → List TermIndex → Type 0
+  AreListed _ _ _ [] = Unit
+  AreListed bytes position used (term ∷ rest) =
+      let more = used + buffer_size (the_context this) term in
+      HasWord this it bytes (buffer_depth position) (under (bottom this it) more)
+      × AreListed bytes (position + 1) more rest
+
+  pub still_listed : {old new : ℕ → ℕ} (terms : List TermIndex) (position used : ℕ)
+      → Changes this it 0 16 old new
+      → (position + length terms ≤ length it.buffers) × (list_size it ≤ frame_base this)
+      → AreListed old position used terms
+      → AreListed new position used terms
+  still_listed [] _ _ _ _ _ = tt
+  still_listed (_ ∷ rest) position _ changes inside (first, others) =
+      (still_has this it changes _ _ (omega only inside) (inr (omega only)) first,
+        still_listed rest (position + 1) _ changes (omega only inside) others)
+
+  pub listed_starts : (bytes : ℕ → ℕ) (terms : List TermIndex) (position used index start : ℕ)
+      → used + buffers_size (the_context this) terms ≤ bottom this it
+      → AreListed bytes position used terms
+      → get_elem? (buffer_starts (the_context this) (bottom this it - used) terms) index
+        ≡ some start
+      → HasWord this it bytes (buffer_depth (position + index)) start
+  listed_starts _ [] _ _ _ start _ _ never = absurd (none-ne-some start never)
+  listed_starts bytes (_ ∷ _) position _ ℕ.zero start fits (first, _) found =
+      ap (λ n. load 8 (frame_base this - buffer_depth n) bytes) (add-zero position)
+      ∙ first
+      ∙ omega only (fits, some-injective _ start found, bounds this)
+  listed_starts bytes (term ∷ rest) position used (ℕ.suc index) start fits (_, others) found =
+      let more = used + buffer_size (the_context this) term in
+      let later : position + ℕ.suc index ≡ position + 1 + index = omega only in
+      let lower : bottom this it - more
+          ≡ bottom this it - used - buffer_size (the_context this) term =
+        omega only in
+      ap (λ n. load 8 (frame_base this - buffer_depth n) bytes) later
+      ∙ listed_starts bytes rest (position + 1) more index start (omega only fits) others
+          (ap (λ end. get_elem? (buffer_starts (the_context this) end rest) index) lower ∙ found)
+
+mod _ (at : Placement) {this : Activation at.image} {it : Wrapper} {aim : Aim this}
+    {tree : Computation} {tables : Tables} (is_generic : 0 < this.plan.f.generics.parameter_count)
+    (starts : can_start (the_context this) this.plan.f ≡ true)
+    (overflows : MayStop aim tree (heap this it tables)) where
+  pub run_take_buffers :
+      (homes : List Home) (terms : List TermIndex) (position used from to : ℕ) (s : Core)
+      → TakeBuffers it position homes at from to
+      → AreAsked this.host.linking.executable this.site.callee.id homes terms
+      → ((term : TermIndex) → IsIn term terms → IsIn (generic term) (local_types this.plan.f))
+      → (position + length terms ≡ length it.buffers)
+        × (used + buffers_size (the_context this) terms
+            ≡ buffers_size (the_context this) it.buffers)
+      → (used % 8 ≡ 0) × (used ≤ bottom this it)
+      → IsFramed this it tables (frame_of s)
+      → IsOwnTable this (heap this it tables) (s.register Rax)
+      → s.register Rsp ≡ under (bottom this it) used
+      → ((t : Core)
+          → let all = buffers_size (the_context this) it.buffers in
+            (all % 8 ≡ 0) × (all ≤ bottom this it)
+            → IsFramed this it tables (frame_of t)
+            → arguments t ≡ arguments s
+            → t.register Rsp ≡ under (bottom this it) all
+            → Changes this it (buffer_depth position) (descriptor_depth it - 8) s.bytes t.bytes
+            → AreListed this it t.bytes position used terms
+            → At aim tree (heap this it tables) to t)
+      → At aim tree (heap this it tables) from s
+  run_take_buffers [] (_ ∷ _) _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd never
+  run_take_buffers (_ ∷ _) [] _ _ _ _ _ _ never _ _ _ _ _ _ _ = absurd never
+  run_take_buffers [] [] _ _ _ _ s code _ _ counts small framed _ rsp rest = at_address code (
+      rest s (omega only (counts, small)) framed refl
+        (rsp ∙ ap (under (bottom this it)) (omega only counts)) (no_changes this it) tt)
+  run_take_buffers (_ ∷ homes) (term ∷ others) position used from to s code asked listed counts
+        small framed is_own rsp rest =
+      let (ty, has_value, has_layout) = local_has_value this starts term (listed term (inl refl)) in
+      let first = code.first in
+      run_load_type s R10 Rax _ term ty first.first is_generic is_own asked.0 has_value
+        λ table measures.
+          let t = set_register R10 table s in
+          reading_layout {this = this} {h = heap this it tables} {s = t} R10 ty
+            (elim measures [
+              | inl laid_out ↦ laid_out
+              | inr (missing, _) ↦ absurd (cc only (rw missing at has_layout))
+            ])
+            λ shown.
+              let size = load 8 (effective (size_in R10) t) t.bytes in
+              let has_size : term_size (the_context this) term ≡ shown.layout.size =
+                rw (has_value, shown.has_layout) refl in
+              let facts =
+                shown.size.has_word
+                & has_size
+                & is_small this ty shown.layout shown.has_layout
+                & small
+                & framed.has_list
+                & bounds this in
+              let loaded = set_register R10 size t in
+              let negated = compute R10 (wrap (size * (2 ^ 64 - 1))) loaded in
+              let lowered = add_with R10 (s.register Rsp) 0 negated in
+              let aligned = mask_with R10 (2 ^ 64 - 8) lowered in
+              let more = used + buffer_size (the_context this) term in
+              let is_lower : aligned.register R10 ≡ under (bottom this it) more =
+                masks (lowered.register R10) 3 (omega only) omega
+                ∙ ap (λ n. wrap (wrap (size * (2 ^ 64 - 1)) + n + 0) / 8 * 8) rsp
+                ∙ takes_words (bottom this it) used size (omega only facts)
+                ∙ ap (λ n. under (bottom this it) (used + padded n)) (omega only facts) in
+              let steps = first.rest.rest.rest.rest in
+              let store : (flags : _)
+                  → more ≤ bottom this it
+                  → At aim tree (heap this it tables) steps.rest.middle
+                      (set_register Rsp (aligned.register R10) (set_flags flags aligned)) =
+                λ flags fits.
+                  let moved = set_register Rsp (aligned.register R10) (set_flags flags aligned) in
+                  run_store moved framed (buffer_depth position) (omega only counts) Rsp
+                    steps.rest.rest (omega only)
+                    λ bytes now changes has.
+                      run_take_buffers homes others (position + 1) more _ to
+                        (record moved { bytes = bytes }) code.rest asked.1
+                        (λ own inside. listed own (inr inside)) (omega only counts)
+                        (omega only small, fits) now is_own is_lower
+                        λ v sizes later same last again are_listed.
+                          rest v sizes later same last
+                            (changes_again this it
+                              (changes_more this it changes _ _ (omega only counts))
+                              (changes_more this it again _ _ (omega only)))
+                            (still_has this it again _ _ (omega only (counts, facts))
+                                (inl (omega only)) (has ∙ is_lower),
+                              are_listed) in
+              go first.rest.first tt shown.size.can_read refl (
+                go first.rest.rest.first tt tt refl (
+                  go first.rest.rest.rest.first tt tt refl (
+                    go steps.first tt tt refl (
+                      run_lower_stack at steps.rest.middle {s = aligned} R10 (bottom this it - used)
+                        (more - used) steps.rest.first (ap (λ all. get_or all 4 0) framed.others,
+                          omega only facts, omega only facts, is_lower ∙ ap wrap (omega only facts))
+                        (λ _. overflows)
+                        λ flags has_room. store flags (omega only (has_room, facts))))))

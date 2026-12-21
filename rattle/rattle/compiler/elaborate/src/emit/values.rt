@@ -1,0 +1,795 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Operands, destinations and callees. One that isn't a local goes through a temporary.
+
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost {
+  from Rattle.elaborate.specs.Internal.Drafting use Has, HasCallee, HasOperands, HasRvalue, HasValue
+};
+ghost { from Rattle.elaborate.specs.Internal.Emitting use CanEmit, Continues };
+ghost {
+  from Rattle.elaborate.specs.Internal.Ends use callee_terms, run_end, rvalue_terms, value_terms
+};
+ghost {
+  from Rattle.elaborate.specs.Internal.Output use
+    WroteArguments, WroteCallee, WroteCalleeId, WroteOperand, WroteOperands, WroteRvalue, WroteType,
+    WroteVariable
+};
+ghost {
+  from Rattle.elaborate.specs.Internal.Typing use
+    Extends, HasCaptures, HasId, HasItem, HasTrait, HasTy, HasTys, InTable
+};
+ghost { from Rattle.types.specs.Known use table_at };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::closures::captures::Captures;
+use crate::closures::inherited_arguments;
+use crate::closures::pointed::{self, PointedCall};
+use crate::closures::shapes::shape_as_called;
+use crate::context::Context;
+use crate::emit::Emitter;
+use crate::op::{Callee, List, Operator, Rvalue, Value};
+use crate::place::{Origin, Place, Step};
+use crate::{Error, Flaw};
+use base::checked::to_u32;
+use base::{ItemId, SmallVec};
+use body::{Arguments, CalleeId, Declaration, Home, Operand, Operands, Site, Statement, Variable};
+use types::{Generics, Head, Item, ItemKind, LangItem, Owner, Part, Ty};
+
+impl Emitter {
+    #[inline]
+    pub(crate) fn operand(&mut self, cx: &mut Context<'_>, value: Value) -> Operand
+        requires value { HasValue self.old.draft value }
+        requires known { CanEmit self.old cx.old.types × (value_terms value ≤ cx.old.types.terms) }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteOperand self.new.builder result }
+    {
+        match value {
+            Value::Constant(ty, bits) => Operand::Constant(self.ty(cx, ty), bits),
+            Value::Copy(place) => match self.in_local(place) {
+                Some(variable) => Operand::Copy(variable),
+                None => Operand::Move(self.fetch(cx, place, false)),
+            },
+            Value::Move(place) => match self.in_local(place) {
+                Some(variable) => Operand::Move(variable),
+                None => Operand::Move(self.fetch(cx, place, true)),
+            },
+        }
+    }
+
+    pub(super) fn in_variable(&mut self, cx: &mut Context<'_>, value: Value) -> Variable
+        requires value { HasValue self.old.draft value }
+        requires known { CanEmit self.old cx.old.types × (value_terms value ≤ cx.old.types.terms) }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteVariable self.new.builder result }
+    {
+        match value {
+            Value::Copy(place) | Value::Move(place) => match self.in_local(place) {
+                Some(variable) => variable,
+                None => self.fetch(cx, place, matches!(value, Value::Move(_))),
+            },
+            Value::Constant(ty, _) => {
+                let (constant, temporary) = (self.operand(cx, value), self.temporary(cx, ty));
+                self.push(Statement::Assign(temporary, body::Rvalue::Operand(constant)));
+                temporary
+            }
+        }
+    }
+
+    fn fetch(&mut self, cx: &mut Context<'_>, place: Place, is_move: bool) -> Variable
+        requires place { Has self.old.draft place }
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteVariable self.new.builder result }
+    {
+        let source = self.place(cx, place);
+        let fetched = if is_move {
+            body::Rvalue::Take(source)
+        } else {
+            body::Rvalue::Read(source)
+        };
+        let temporary = self.temporary(cx, self.draft.places().ty(place));
+        self.push(Statement::Assign(temporary, fetched));
+        temporary
+    }
+
+    pub(crate) fn operands(
+        &mut self,
+        cx: &mut Context<'_>,
+        first: Option<Value>,
+        values: List,
+        last: Option<Operand>,
+    ) -> Operands
+        requires last { IfSome last (WroteOperand self.old.builder) }
+        requires values { HasOperands self.old.draft values }
+        requires first {
+            IfSome first (λ it. HasValue self.old.draft it × (value_terms it ≤ cx.old.types.terms))
+        }
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteOperands self.new.builder result }
+    {
+        let mut written = SmallVec::new();
+        if let Some(value) = first {
+            written.push(self.operand(cx, value));
+        }
+        let mut index = 0;
+        while let Some(&value) = self.draft.values(values).get(index) {
+            written.push(self.operand(cx, value));
+            index += 1;
+        }
+        if let Some(operand) = last {
+            written.push(operand);
+        }
+        self.builder.operands(written.as_slice())
+    }
+
+    #[inline(always)]
+    pub(crate) fn destination(&mut self, cx: &mut Context<'_>, place: Place) -> Variable
+        requires place { Has self.old.draft place }
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteVariable self.new.builder result }
+    {
+        match self.in_local(place) {
+            Some(variable) => variable,
+            None => self.temporary(cx, self.draft.places().ty(place)),
+        }
+    }
+
+    /// Moves a value from where `destination` put it.
+    #[inline(always)]
+    pub(crate) fn deliver(&mut self, cx: &mut Context<'_>, place: Place, destination: Variable)
+        requires place { Has self.old.draft place }
+        requires known { CanEmit self.old cx.old.types }
+        requires wrote { WroteVariable self.old.builder destination }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        if self.in_local(place).is_none() {
+            let target = self.place(cx, place);
+            self.push(Statement::Write(target, Operand::Move(destination)));
+        }
+    }
+
+    /// As rustc judges it: the place is inside a `repr(packed(n))` struct, with no pointer between, and
+    /// its type may need more than `n`.
+    fn may_be_unaligned(&self, cx: &mut Context<'_>, place: Place) -> bool
+        requires place { Has self.now.draft place }
+        requires known { CanEmit self.now cx.old.types }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let places = self.draft.places();
+        let (mut current, mut pack) = (place, None);
+        while let Origin::Inside(parent, step) = places.origin(current) {
+            if matches!(step, Step::Deref) {
+                break;
+            }
+            if let Some(packing) = cx.packing(places.ty(parent)) {
+                pack = Some(pack.map_or(packing, |it: u64| it.min(packing)));
+            }
+            current = parent;
+        }
+        let Some(pack) = pack else {
+            return false;
+        };
+        !matches!(cx.alignment(places.ty(place)), Some(align) if align <= pack)
+    }
+
+    pub(crate) fn rvalue(&mut self, cx: &mut Context<'_>, rvalue: Rvalue) -> body::Rvalue
+        requires rvalue { HasRvalue self.old.draft rvalue }
+        requires known {
+            CanEmit self.old cx.old.types × (rvalue_terms rvalue ≤ cx.old.types.terms)
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteRvalue self.new.builder result }
+    {
+        match rvalue {
+            Rvalue::Value(Value::Copy(place)) if self.in_local(place).is_none() =>
+                body::Rvalue::Read(self.place(cx, place)),
+            Rvalue::Value(Value::Move(place)) if self.in_local(place).is_none() =>
+                body::Rvalue::Take(self.place(cx, place)),
+            Rvalue::Value(value) => body::Rvalue::Operand(self.operand(cx, value)),
+            Rvalue::Borrow(access, place) => {
+                if self.may_be_unaligned(cx, place) {
+                    cx.report(self.span, Error::UnalignedReference);
+                }
+                body::Rvalue::Borrow(access, self.place(cx, place))
+            }
+            // Reborrowing a `&dyn` only copies it.
+            Rvalue::Reborrow(_, place)
+                if let Origin::Inside(pointer, _) = self.draft.places().origin(place)
+                    && cx.lang_of(self.draft.places().ty(pointer)) == Some(LangItem::RefDyn) =>
+                body::Rvalue::Read(self.place(cx, pointer)),
+            Rvalue::Reborrow(_, place) => body::Rvalue::Reborrow(self.place(cx, place)),
+            Rvalue::Address(_, place) => body::Rvalue::Address(self.place(cx, place)),
+            Rvalue::VariantOf(place) => body::Rvalue::VariantOf(self.place(cx, place)),
+            Rvalue::WideConstant(bits) => body::Rvalue::WideConstant(bits),
+            Rvalue::ConstParameter(it) => body::Rvalue::ConstValue(self.ty(cx, it)),
+            Rvalue::Static(id) => body::Rvalue::BorrowStatic(id),
+            Rvalue::ThreadLocal(id) => body::Rvalue::ThreadLocal(id),
+            Rvalue::Unary(op, value) => body::Rvalue::Unary(op, self.operand(cx, value)),
+            Rvalue::Binary(op, left, right) | Rvalue::Checked(Operator { op, .. }, left, right) =>
+                body::Rvalue::Binary(op, self.operand(cx, left), self.operand(cx, right)),
+            Rvalue::Cast(value) => self.cast(cx, value),
+            Rvalue::Construct(variant, fields) => body::Rvalue::Construct(
+                variant,
+                self.operands(cx, None, fields, None),
+            ),
+            Rvalue::Repeat(value, length) => body::Rvalue::Repeat(
+                self.operand(cx, value),
+                self.ty(cx, length),
+            ),
+            Rvalue::ToSlice(value, length) => body::Rvalue::ToSlice(
+                self.operand(cx, value),
+                self.ty(cx, length),
+            ),
+            Rvalue::Table(table_ty, witnesses) => self.table(cx, table_ty, witnesses),
+            Rvalue::Function(callee) => body::Rvalue::ToPointer(self.callee(cx, callee)),
+        }
+    }
+
+    fn cast(&mut self, cx: &mut Context<'_>, value: Value) -> body::Rvalue
+        requires value { HasValue self.old.draft value }
+        requires known { CanEmit self.old cx.old.types × (value_terms value ≤ cx.old.types.terms) }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteRvalue self.new.builder result }
+    {
+        if let Value::Copy(place) | Value::Move(place) = value
+            && let Head::Closure(index) = cx.types.head(self.draft.places().ty(place))
+            && let Some(it) = cx.types.captures(index)
+        {
+            let closure = it.clone();
+            self.fetch(cx, place, matches!(value, Value::Move(_)));
+            return body::Rvalue::ToPointer(self.function_for(
+                cx,
+                &closure,
+                body::CLOSURE_AS_FUNCTION,
+            ));
+        }
+        body::Rvalue::Cast(self.operand(cx, value))
+    }
+
+    /// Makes an `async` block's future from its captures.
+    pub(super) fn start_block(
+        &mut self,
+        cx: &mut Context<'_>,
+        site: Site,
+        future: Place,
+        index: u32,
+        captures: Value,
+    )
+        requires places { Has self.old.draft future × HasValue self.old.draft captures }
+        requires known {
+            CanEmit self.old cx.old.types × (value_terms captures ≤ cx.old.types.terms)
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        let Some(block) = cx.types.captures(index).cloned() else {
+            return cx.flaw(self.span, Flaw::UndraftedClosure);
+        };
+        let operand = self.operand(cx, captures);
+        let callee = self.function_for(cx, &block, body::ASYNC_BLOCK_FUNCTION);
+        let (operands, destination) = (
+            self.builder.operands(&[operand]),
+            self.destination(cx, future),
+        );
+        self.builder
+            .push(site, Statement::Call(destination, callee, operands));
+        self.deliver(cx, future, destination);
+    }
+
+    fn function_for(&mut self, cx: &mut Context<'_>, it: &Captures, name: &str) -> CalleeId
+        requires known { CanEmit self.old cx.old.types × HasCaptures cx.old.types it.now }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteCalleeId self.new.builder result }
+    {
+        let lifetime_count = shape_as_called(cx, it).lifetime_count as usize;
+        let mut terms = Vec::new();
+        for &argument in inherited_arguments(cx, it).as_slice() {
+            terms.push(self.ty(cx, argument));
+        }
+        let arguments = self.builder.inferred_arguments(lifetime_count, &terms);
+        let id = it.path.id().child(name);
+        self.builder.callee(body::Callee::Function(id, arguments))
+    }
+
+    pub(crate) fn call(
+        &mut self,
+        cx: &mut Context<'_>,
+        callee: Callee,
+        values: List,
+    ) -> (CalleeId, Operands)
+        requires callee { HasCallee self.old.draft callee }
+        requires values { HasOperands self.old.draft values }
+        requires known {
+            CanEmit self.old cx.old.types × (callee_terms callee ≤ cx.old.types.terms)
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote {
+            WroteCalleeId self.new.builder result.0 × WroteOperands self.new.builder result.1
+        }
+    {
+        if let Callee::Pointer(pointer) = callee {
+            let ty = match pointer {
+                Value::Copy(place) | Value::Move(place) => self.draft.places().ty(place),
+                Value::Constant(ty, _) => ty,
+            };
+            if cx.lang_of(ty) == Some(LangItem::ExternFn) {
+                let target = self.pointed_callee(cx, ty);
+                return (target, self.operands(cx, Some(pointer), values, None));
+            }
+        }
+        let target = self.callee(cx, callee);
+        let location = self.location_for(cx, callee, self.draft.values(values).len());
+        (target, self.operands(cx, None, values, location))
+    }
+
+    fn pointed_callee(&mut self, cx: &mut Context<'_>, pointer: Ty) -> CalleeId
+        requires known { HasTy cx.old.types pointer }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteCalleeId self.new.builder result }
+    {
+        let (id, lifetime_count) = pointed::declare(
+            cx,
+            self.span,
+            pointer,
+            &mut self.pointed_calls,
+        );
+        self.local_callee(cx, id, lifetime_count)
+    }
+
+    /// One that has this function's generics.
+    pub(crate) fn local_callee(
+        &mut self,
+        cx: &Context<'_>,
+        id: ItemId,
+        lifetime_count: usize,
+    ) -> CalleeId
+        ensures continues { Continues self.old self.new }
+        ensures wrote { WroteCalleeId self.new.builder result }
+    {
+        let mut terms = Vec::new();
+        for &term in &pointed::arguments(cx.header()) {
+            terms.push(self.builder.mention(term));
+        }
+        let arguments = self.builder.inferred_arguments(lifetime_count, &terms);
+        self.builder.callee(body::Callee::Function(id, arguments))
+    }
+
+    pub(crate) fn upcast(
+        &mut self,
+        cx: &mut Context<'_>,
+        value: Value,
+        to: Ty,
+    ) -> (CalleeId, Operands)
+        requires value { HasValue self.old.draft value }
+        requires known {
+            CanEmit self.old cx.old.types
+            × (value_terms value ≤ cx.old.types.terms)
+            × HasTy cx.old.types to
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote {
+            WroteCalleeId self.new.builder result.0 × WroteOperands self.new.builder result.1
+        }
+    {
+        let from = match value {
+            Value::Copy(place) | Value::Move(place) => self.draft.places().ty(place),
+            Value::Constant(ty, _) => ty,
+        };
+        let operand = self.operand(cx, value);
+        (
+            self.upcast_callee(cx, from, to),
+            self.builder.operands(&[operand]),
+        )
+    }
+
+    fn upcast_callee(&mut self, cx: &mut Context<'_>, from: Ty, to: Ty) -> CalleeId
+        requires known { HasTy cx.old.types from × HasTy cx.old.types to }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteCalleeId self.new.builder result }
+    {
+        let (id, lifetime_count) = pointed::declare_upcast(
+            cx,
+            self.span,
+            from,
+            to,
+            &mut self.pointed_calls,
+        );
+        self.local_callee(cx, id, lifetime_count)
+    }
+
+    pub(crate) fn take_pointed_calls(&mut self) -> Vec<PointedCall> {
+        std::mem::replace(&mut self.pointed_calls, Vec::new())
+    }
+
+    pub(crate) fn callee(&mut self, cx: &mut Context<'_>, callee: Callee) -> CalleeId
+        requires callee { HasCallee self.old.draft callee }
+        requires known {
+            CanEmit self.old cx.old.types × (callee_terms callee ≤ cx.old.types.terms)
+        }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteCalleeId self.new.builder result }
+    {
+        let (id, found) = match callee {
+            Callee::Pointer(value) => {
+                let pointer = self.in_variable(cx, value);
+                return self.builder.callee(body::Callee::Indirect(pointer));
+            }
+            Callee::Written(id, instance) => (id, self.written_callee(cx, id, instance)),
+            Callee::Default(id, list) => (id, self.function(cx, id, list)),
+            Callee::Item(id, list) => (id, self.item_callee(cx, id, list, false)),
+            Callee::Dyn(id, list) => (id, self.item_callee(cx, id, list, true)),
+        };
+        let Some(target) = found else {
+            cx.flaw(self.span, Flaw::MissingItem);
+            let none = self.builder.arguments(&[], &[]);
+            return self.builder.callee(body::Callee::Function(id, none));
+        };
+        if let Callee::Written(_, instance) = callee {
+            self.builder.levels_of_next(cx.types.levels(instance));
+        }
+        self.builder.callee(target)
+    }
+
+    // Each of these three gives nothing if the item is missing, or lacks its trait's generics.
+
+    fn function(&mut self, cx: &mut Context<'_>, id: ItemId, list: List) -> Option<body::Callee>
+        requires list { run_end list ≤ self.old.draft.types }
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { IfSome result (WroteCallee self.new.builder) }
+    {
+        let lifetime_count = cx.types.find(id)?.generics().lifetimes().len();
+        Some(body::Callee::Function(id, self.arguments(cx, lifetime_count, list, 0)))
+    }
+
+    fn item_callee(
+        &mut self,
+        cx: &mut Context<'_>,
+        id: ItemId,
+        list: List,
+        is_dyn: bool,
+    ) -> Option<body::Callee>
+        requires list { run_end list ≤ self.old.draft.types }
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { IfSome result (WroteCallee self.new.builder) }
+    {
+        let item = cx.types.find(id)?;
+        let lifetime_count = item.generics().lifetimes().len();
+        let Some((trait_id, index, of_trait)) = declaring_trait(cx, item) else {
+            return Some(body::Callee::Function(id, self.arguments(cx, lifetime_count, list, 0)));
+        };
+
+        let inherited = of_trait.parameters().len();
+        let own_lifetimes = lifetime_count.checked_sub(of_trait.lifetimes().len())?;
+        let arguments = self.arguments(cx, own_lifetimes, list, inherited);
+        let all = self.draft.types(list);
+        if inherited == 0 || inherited > all.len() {
+            return None;
+        }
+        if is_dyn {
+            let given = SmallVec::from_slice(all);
+            let in_part = self.part_with(cx, given.as_slice(), inherited, trait_id);
+            return Some(body::Callee::DynMethod {
+                in_part,
+                trait_id,
+                index,
+                arguments,
+            });
+        }
+        let asked = all[inherited - 1];
+        let witness = self.ty(cx, asked);
+        Some(body::Callee::Method {
+            witness,
+            trait_id,
+            index,
+            arguments,
+        })
+    }
+
+    /// A trait's own arguments are in its witness, whose lifetimes are still inferred.
+    fn written_callee(
+        &mut self,
+        cx: &mut Context<'_>,
+        id: ItemId,
+        instance: Ty,
+    ) -> Option<body::Callee>
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types instance }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { IfSome result (WroteCallee self.new.builder) }
+    {
+        let lifetimes = cx.types.lifetimes(instance).to_vec();
+        let mut terms = Vec::new();
+        for index in 0..cx.types.children(instance).len() {
+            let term = cx.types.child(instance, index);
+            terms.push(self.exact(cx, term));
+        }
+
+        let Some((trait_id, index, of_trait)) = declaring_trait(cx, cx.types.find(id)?) else {
+            return Some(body::Callee::Function(id, self.builder.arguments(&lifetimes, &terms)));
+        };
+        let inherited = of_trait.parameters().len();
+        Some(body::Callee::Method {
+            witness: *terms.get(inherited.checked_sub(1)?)?,
+            trait_id,
+            index,
+            arguments: self.builder.arguments(
+                lifetimes.get(of_trait.lifetimes().len()..)?,
+                terms.get(inherited..)?,
+            ),
+        })
+    }
+
+    fn arguments(
+        &mut self,
+        cx: &mut Context<'_>,
+        lifetime_count: usize,
+        given: List,
+        first: usize,
+    ) -> Arguments
+        requires given { run_end given ≤ self.old.draft.types }
+        requires known { CanEmit self.old cx.old.types }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteArguments self.new.builder result }
+    {
+        let (mut terms, mut index) = (SmallVec::new(), first);
+        while let Some(&ty) = self.draft.types(given).get(index) {
+            terms.push(self.ty(cx, ty));
+            index += 1;
+        }
+        self.builder
+            .inferred_arguments(lifetime_count, terms.as_slice())
+    }
+
+    fn table(&mut self, cx: &mut Context<'_>, table_ty: Ty, list: List) -> body::Rvalue
+        requires list { run_end list ≤ self.old.draft.types }
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types table_ty }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteRvalue self.new.builder result }
+    {
+        let bounds = cx.types.children(cx.types.child(table_ty, 1)).to_vec();
+        let witnesses = self.draft.types(list).to_vec();
+        let mut markers = Vec::new();
+        for index in 0..bounds.len() {
+            if table_trait(cx, bounds[index]).is_none() {
+                markers.push(self.witness_at(cx, &witnesses, index));
+            }
+        }
+
+        let tables = tables_of(cx, cx.types.child(table_ty, 1));
+        let table = match lone_table(cx, &tables) {
+            Some((index, _)) => self.witness_at(cx, &witnesses, index),
+            None => {
+                let mut parts = vec![self.ty(cx, cx.types.child(table_ty, 0))];
+                for &(bundled, _) in &tables {
+                    parts.push(self.witness_at(cx, &witnesses, bundled));
+                }
+                self.builder
+                    .mention(cx.memory.writer.make(Head::DynTable, &parts))
+            }
+        };
+        body::Rvalue::ToTable(table, self.builder.types(&markers))
+    }
+
+    /// Which part of a `dyn`'s table is this trait's, unless the table itself is.
+    fn part_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        all: &[Ty],
+        inherited: usize,
+        wanted: ItemId,
+    ) -> Option<u32>
+        requires all { (0 < length all.now) × (0 < inherited) }
+        requires known { CanEmit self.old cx.old.types × HasTys cx.old.types all.now }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+    {
+        // The trait's own arguments lie between `Self` and its witness.
+        let (object, given) = (all[0], all.get(1..inherited - 1)?);
+        let tables = tables_of(cx, object);
+        let lone = lone_table(cx, &tables);
+        for position in 0..tables.len() {
+            let (bound, trait_id) = tables[position];
+            let found = arguments_of(cx, object, bound);
+            if trait_id == wanted && starts_with(cx, &found, given) {
+                return if lone.is_none() {
+                    Some(to_u32(position + 1))
+                } else {
+                    None
+                };
+            }
+        }
+
+        if let Some((only, own)) = lone {
+            let parts = cx.types.trait_of(own).parts();
+            for index in 0..parts.len() {
+                if let Part::Witness(bound) = &parts[index]
+                    && matches!(cx.types.item(own).table().head_at(*bound), Head::Bound { trait_id, .. } if trait_id == wanted)
+                    && let Some(found) = supertrait_arguments(cx, object, only, own, *bound)
+                    && starts_with(cx, &found, given)
+                {
+                    return Some(to_u32(index));
+                }
+            }
+        }
+        cx.report(self.span, Error::DistantSupertrait);
+        None
+    }
+
+    fn witness_at(&mut self, cx: &mut Context<'_>, witnesses: &[Ty], index: usize) -> Ty
+        requires known { CanEmit self.old cx.old.types × HasTys cx.old.types witnesses.now }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types }
+        ensures wrote { WroteType self.new.builder result }
+    {
+        if index >= witnesses.len() {
+            cx.wrong_shape();
+            return self.ty(cx, cx.types.unit());
+        }
+        self.ty(cx, witnesses[index])
+    }
+
+    pub(crate) fn temporary(&mut self, cx: &mut Context<'_>, inferred: Ty) -> Variable
+        requires known { CanEmit self.old cx.old.types × HasTy cx.old.types inferred }
+        ensures continues { Continues self.old self.new }
+        ensures typed { Extends cx.old.types cx.new.types × WroteVariable self.new.builder result }
+    {
+        let ty = self.ty(cx, inferred);
+        self.add_variable(Declaration {
+            site: Site::at(self.span),
+            ty,
+            is_mutable: true,
+            is_pinned: false,
+            home: Home::InLocal,
+        })
+    }
+}
+
+/// The index and the trait of each of a `dyn`'s bounds that has a table, with `Drop` first.
+fn tables_of(cx: &Context<'_>, object: Ty) -> Vec<(usize, ItemId)>
+    requires known { HasTy cx.now.types object }
+    ensures typed { All (λ it. HasTrait cx.now.types it.1) result }
+{
+    let bounds = cx.types.children(object);
+    let mut tables = Vec::new();
+    for index in 0..bounds.len() {
+        if let Some(trait_id) = table_trait(cx, bounds[index]) {
+            let position = if cx.is_drop(trait_id) {
+                0
+            } else {
+                tables.len()
+            };
+            tables.insert(position, (index, trait_id));
+        }
+    }
+    tables
+}
+
+/// Of one of a `dyn`'s bounds, without `Self`, and then its bindings.
+fn arguments_of(cx: &Context<'_>, object: Ty, bound: usize) -> Vec<Ty>
+    requires known { HasTy cx.now.types object }
+    ensures typed { HasTys cx.now.types result }
+{
+    match cx.types.children(object).get(bound) {
+        Some(&it) => cx.types.children(it).to_vec(),
+        None => Vec::new(),
+    }
+}
+
+/// The arguments alone of a bound that the trait `own` declares, unless its subject isn't `Self`.
+fn supertrait_arguments(
+    cx: &mut Context<'_>,
+    object: Ty,
+    bound: usize,
+    own: ItemId,
+    declared: Ty,
+) -> Option<Vec<Ty>>
+    requires known {
+        HasTy cx.old.types object
+        × HasId cx.old.types own
+        × InTable (table_at cx.old.types.items own) declared
+    }
+    ensures typed {
+        Extends cx.old.types cx.new.types × IfSome result (λ it. HasTys cx.new.types it)
+    }
+{
+    let item = cx.types.item(own);
+    let parts = item.table().children_at(declared);
+    if parts.is_empty() || item.table().head_at(parts[0]) != Head::Parameter(0) {
+        return None;
+    }
+
+    // A `dyn` is its own witness.
+    let mut arguments = vec![object];
+    arguments.extend_from_slice(&arguments_of(cx, object, bound));
+    arguments.truncate(item.generics().parameters().len().saturating_sub(1));
+    arguments.resize(item.generics().parameters().len(), object);
+
+    let (mut found, mut goals) = (Vec::new(), Vec::new());
+    for position in 1..parts.len() {
+        let other = parts[position];
+        if let Head::Binding(_) = item.table().head_at(other) {
+            break;
+        }
+        found.push(cx.types.instantiate(item, other, &arguments, &mut goals));
+    }
+    if cx.solve_all(goals) {
+        Some(found)
+    } else {
+        None
+    }
+}
+
+fn starts_with(cx: &mut Context<'_>, found: &[Ty], given: &[Ty]) -> bool
+    requires known { HasTys cx.old.types found.now × HasTys cx.old.types given.now }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    for index in 0..given.len() {
+        let Some(&ty) = found.get(index) else {
+            return false;
+        };
+        if !cx.types.unify(ty, given[index]) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The table that a `dyn` points to directly. Any others are in a bundle.
+fn lone_table(cx: &Context<'_>, tables: &[(usize, ItemId)]) -> Option<(usize, ItemId)>
+    requires known { All (λ it. HasTrait cx.now.types it.1) tables.now }
+    ensures typed { IfSome result (λ it. HasTrait cx.now.types it.1) }
+{
+    match tables {
+        [only] if !cx.is_drop(only.1) => Some(*only),
+        _ => None,
+    }
+}
+
+/// A bound's trait, unless it is a marker.
+fn table_trait(cx: &Context<'_>, bound: Ty) -> Option<ItemId>
+    requires known { HasTy cx.now.types bound }
+    ensures typed { IfSome result (HasTrait cx.now.types) }
+{
+    match cx.types.head(bound) {
+        Head::Bound { trait_id, .. } if !cx.types.trait_of(trait_id).is_marker() => Some(trait_id),
+        _ => None,
+    }
+}
+
+/// For a trait's method: the trait, the method's index there, and the trait's generics.
+fn declaring_trait<'a>(cx: &Context<'a>, item: &Item) -> Option<(ItemId, u32, &'a Generics)>
+    requires known { HasItem cx.now.types item.now }
+{
+    if let ItemKind::Function(signature) = item.kind()
+        && let Owner::Trait(trait_id, index) = signature.owner()
+    {
+        return Some((trait_id, index, cx.types.item(trait_id).generics()));
+    }
+    None
+}

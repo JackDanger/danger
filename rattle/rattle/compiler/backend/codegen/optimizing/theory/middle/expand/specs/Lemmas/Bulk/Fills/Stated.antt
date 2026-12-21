@@ -1,0 +1,112 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each part of a spelled fill does, said of the runs of its code.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Expanded use Flows
+from Rattle.expand_theory.specs.Lemmas.Bulk.Covered use Covered, May
+from Rattle.expand_theory.specs.Lemmas.Moves.Stated use Stands
+from Rattle.expand_theory.specs.Running use Lines
+from Rattle.lower_build.specs.Emits use Whole
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code, Graph, Line, plain
+from Rattle.mid.specs.Meaning use Regs, operand, state
+from Rattle.mid.types use Addr, Func, Inst, Operand, Reg-Type as Reg
+from Rattle.wide_run.specs.Run use AreBytes, Mem
+from RattleIntegers.Integer use pos
+from RattleLemmas.Memory use can_write
+from native.List use get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Fill : Type 0 where
+  pub to : Reg
+  pub word : Operand
+  pub len : Reg
+
+pub record Both : Type 0 where
+  pub low : Reg
+  pub high : Reg
+
+abbrev pub Early : Operand → ℕ → Type 0
+Early (Operand.Reg r) n = r.id < n
+Early (Operand.Imm k) n = Unit {0}
+
+abbrev pub Named : Fill → ℕ → Type 0
+Named v n = (v.to.id < n) × Early v.word n × (v.len.id < n)
+
+-- each byte of the word x is b
+abbrev pub Spread : ℕ → ℕ → Type 0
+Spread x b = (k : ℕ) → k < 8 → x / 256 ^ k % 256 ≡ b
+
+-- n bytes at `to` may be written
+pub record Room (m : Mem) (to n : ℕ) : Type 0 where
+  pub may : May can_write m to n
+  pub target : to + n < 2 ^ 64
+  pub bytes : AreBytes m.at
+
+-- the first hi bytes at `to` are b, and the rest is as in m₀
+abbrev pub Filled : Mem → ℕ → ℕ → ℕ → Mem → Type 0
+Filled m₀ b to hi m = Covered m₀ (λ k. b) to hi m
+
+-- the two registers, if there are any, are below n and hold words of the byte b
+abbrev pub Holding : Option Both → ℕ → Regs → ℕ → Type 0
+Holding none n ρ b = Unit {0}
+Holding (some p) n ρ b =
+    (p.low.id < n) × (p.high.id < n) × Spread (ρ p.low.id) b × Spread (ρ p.high.id) b
+
+-- From c, in registers from n on, a fill of least to most bytes is done, and the code goes to the
+-- block next.
+abbrev pub Fills : Fill → Option Both → ℕ → ℕ → ℕ → ℕ → Graph → Code → Type 0
+Fills v p n least most next G c =
+    Named v n
+    → (c' : Code) → get_elem? G.blocks next ≡ some c'
+    → (area : ℕ) (ρ : Regs) (m : Mem) (b : ℕ) → least ≤ ρ v.len.id
+    → ρ v.len.id ≤ most
+    → Room m (ρ v.to.id) (ρ v.len.id)
+    → Spread (operand ρ v.word) b
+    → Holding p n ρ b
+    → Flows G (Stands c' n ρ area λ ρ'. Filled m b (ρ v.to.id) (ρ v.len.id)) (state c ρ area) m
+
+abbrev pub at_disp : Addr → ℕ → Addr
+at_disp a d = record { base = a.base; index = a.index; disp = pos d }
+
+abbrev pub stored : Width → Addr → ℕ → Operand → Line
+stored w a d x = plain (Inst.Store w (at_disp a d) x)
+
+-- k vectors from a on
+abbrev pub pairs : Addr → Both → ℕ → List Line
+pairs a p zero = []
+pairs a p (suc k) =
+    pairs a p k
+    ++ stored Width.W64 a (16 * k) (Operand.Reg p.low)
+      ∷ stored Width.W64 a (16 * k + 8) (Operand.Reg p.high)
+      ∷ []
+
+-- Where all but the last k vectors are written, the code c writes those and goes to the block next.
+abbrev pub Ending : Fill → Both → Reg → ℕ → ℕ → Graph → Code → Type 0
+Ending v p last k next G c =
+    (c' : Code)
+    → get_elem? G.blocks next ≡ some c'
+    → (area len hi b n : ℕ) (ρ : Regs) (m₀ m : Mem) → 16 * k ≤ len
+    → ρ last.id ≡ len - 16 * k
+    → Room m₀ (ρ v.to.id) len
+    → Spread (ρ p.low.id) b
+    → Spread (ρ p.high.id) b
+    → len - 16 * k ≤ hi
+    → hi ≤ len
+    → Filled m₀ b (ρ v.to.id) hi m
+    → Flows G (Stands c' n ρ area λ ρ'. Filled m₀ b (ρ v.to.id) len) (state c ρ area) m
+
+-- the lines make x a word of the lowest byte of v
+abbrev pub Worded : Func → Func → Operand → Operand → Type 0
+Worded o o' v x =
+    (ls : List Line) × Lines o o' ls
+    × (Whole o'
+        → Early x o'.nregs
+          × ((G : Graph) (c : Code) (area : ℕ) (ρ : Regs) (m : Mem)
+              → Flows G
+                  (Stands c o.nregs ρ area
+                    λ ρ' m'. (m' ≡ m) × Spread (operand ρ' x) (operand ρ v % 256))
+                  (state (ls ++ c.0, c.1) ρ area) m))

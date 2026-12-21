@@ -1,0 +1,127 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Data transfer.
+use X86.Arith.Lanes.{reverseLanes}
+use X86.Arith.Scalar.{Cond-holds, Sign-extend}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up, Size16Up-bits, Size16Up-size, Size32Up-bytes, Size32Up-size}
+use X86.Base.Size.Size.{b16, b8}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.Choice.{
+  cmovSkipsLoad, enqcmdTargetFirst, movdir64bAlignmentFirst, movdir64bOffsetAligned,
+}
+use X86.Init.{
+  Nat, [], eqNat, false, modNat, none, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-inReg, Ndd-left, Ndd-write, RegMem-read, RegMem-write, TwoOperands-left,
+  TwoOperands-readRight, effectiveAddress, locateMem, misalignedGp, readGpr, readMem, readWide,
+  requireAligned, writeGpr, writeGprZx, writeMem, writeReg,
+}
+use X86.Machine.Memory.StoreKind.{nonTemporal}
+use X86.Sem.Access.{storeAs}
+use X86.Sem.Fault.{gpIf, requireCpl0, ud}
+use X86.Sem.Physical.Atomicity.{bytewise, direct, nonTemporal, ordinary}
+use X86.Sem.Registers.{gpr, setGpr, setOnlyFlag}
+use X86.Sem.Sem.{Sem, pure, regs, shows, undefinedResult, void, whenShown, whenShownIf, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Flag}
+use X86.State.Regs
+use X86.State.Regs.{Seg}
+use X86.State.Regs.Gpr.{rax, rbx, rdx}
+use X86.State.Translation.AccessKind.{write}
+use X86.Syntax.General.{CfcmovOperands, EnqcmdOp, Move}
+use X86.Syntax.General.CfcmovOperands.{select, toMem, toReg}
+use X86.Syntax.General.EnqcmdOp.{enqcmd, enqcmds}
+use X86.Syntax.General.Move.{
+  bswap, cfcmovcc, cmovcc, cwd, enqcmd, extend, lea, mov, movbeLoad, movbeStore, movdir64b, movdiri,
+  movnti, movrs, nop, ud2, xlat,
+}
+use X86.Syntax.Operand.{AddrOrigin, Address}
+
+unfoldable pub CfcmovOperands-taken : {size : Size} → CfcmovOperands size → Sem Unit
+CfcmovOperands-taken (toReg dst src) = do writeGprZx dst (← RegMem-read src)
+CfcmovOperands-taken (select dst _ src) = do writeGprZx dst (← RegMem-read src)
+CfcmovOperands-taken {size} (toMem dst src) = do writeMem size dst (← readGpr size src)
+
+unfoldable pub CfcmovOperands-skipped : {size : Size} → CfcmovOperands size → Sem Unit
+CfcmovOperands-skipped (toReg dst _) = setGpr dst (0 # 64)
+CfcmovOperands-skipped (toMem _ _) = pure tt
+CfcmovOperands-skipped {size} (select dst other _) = do writeGprZx dst (← readGpr size other)
+
+-- The linear address must be aligned. SDM 2 MOVDIR64B names the offset, which may fault too.
+unfoldable pub requireLine : (a : Address) → Sem Unit
+requireLine a = do
+  requireAligned a 64
+  whenShownIf movdir64bOffsetAligned (Bits.toNat (← effectiveAddress a) % 64 != 0)
+      (misalignedGp a 64)
+
+unfoldable pub EnqcmdOp-require : EnqcmdOp → Sem Unit
+EnqcmdOp-require enqcmd = do gpIf (! Regs.pasidValid (← regs))
+EnqcmdOp-require enqcmds = requireCpl0
+
+unfoldable pub EnqcmdOp-reserved : (command : Bits 512) → EnqcmdOp → Nat
+EnqcmdOp-reserved command enqcmd = Bits.field command 0 32
+EnqcmdOp-reserved command enqcmds = Bits.field command 20 11
+
+unfoldable pub EnqcmdOp-run : (op : EnqcmdOp) (dst src : Address) → Sem Unit
+EnqcmdOp-run op dst src = do
+  EnqcmdOp-require op
+  let command : Sem Unit = do gpIf (EnqcmdOp-reserved (← readWide bytewise 512 src) op != 0)
+  let destination : Sem Unit = do requireAligned dst 64; void (locateMem dst 64 write)
+  whenShown enqcmdTargetFirst destination
+  command
+  destination
+  setOnlyFlag Flag.zf true
+
+unfoldable pub run : Move → Sem Unit
+run (mov _ p) = do RegMem-write (TwoOperands-left p) (← TwoOperands-readRight p)
+run (extend sign size dst _ src) = do
+  writeGpr (Size16Up-size size) dst (Sign-extend (Size16Up-bits size) (← RegMem-read src) sign)
+run (cwd size) = do  -- CWD CDQ CQO
+  writeGpr (Size16Up-size size) rdx
+      (Bits.sshiftRight (← readGpr (Size16Up-size size) rax) (Size16Up-bits size))
+run (movrs size dst src) = do writeReg dst (← readMem size src)
+run (movbeLoad size dst src) = do
+  writeGpr (Size16Up-size size) dst (reverseLanes 8 (← RegMem-read src))
+run (movbeStore size dst src) = do
+  writeMem (Size16Up-size size) dst (reverseLanes 8 (← readGpr (Size16Up-size size) src))
+run (bswap Size16Up.b16 dst) = do
+  writeGpr b16 dst ((← undefinedResult ChipResult.bswap16 16) [ Bits.toNat (← gpr dst) ])
+run (bswap size dst) = do
+  writeGpr (Size16Up-size size) dst (reverseLanes 8 (← readGpr (Size16Up-size size) dst))
+run (xlat seg addressSize) = do
+  let index = Bits.zext 64 (← readGpr b8 rax)
+  writeGpr b8 rax
+      (← readMem b8 (record {
+        seg = seg;
+        origin = AddrOrigin.regs (some rbx) none;
+        disp = index;
+        addressSize = addressSize;
+      }))
+run (lea size dst src) = do
+  writeGpr (Size16Up-size size) dst (Bits.zext (Size16Up-bits size) (← effectiveAddress src))
+run (cmovcc cond size dst src) = do
+  let taken = Cond-holds (← regs).flags cond
+  skip ← if taken then pure false else shows cmovSkipsLoad
+  old ← readGpr (Size16Up-size size) (Ndd-left dst)
+  new ← if skip then pure old else RegMem-read src
+  Ndd-write (Size16Up-size size) (if taken then new else old) dst
+run (cfcmovcc cond _ move) = do
+  if Cond-holds (← regs).flags cond then CfcmovOperands-taken move else CfcmovOperands-skipped move
+run (movnti size dst src) = do
+  loc ← locateMem dst (Size32Up-bytes size) write
+  storeAs nonTemporal nonTemporal loc (← readGpr (Size32Up-size size) src)
+run (movdiri size dst src) = do
+  loc ← locateMem dst (Size32Up-bytes size) write
+  storeAs direct nonTemporal loc (← readGpr (Size32Up-size size) src)
+run (movdir64b base src) = do
+  let dst = Address-inReg Seg.es base src.addressSize
+  whenShown movdir64bAlignmentFirst (requireLine dst)
+  line ← readWide ordinary 512 src
+  requireLine dst
+  storeAs direct nonTemporal (← locateMem dst 64 write) line
+run (enqcmd op dst src) = EnqcmdOp-run op (Address-inReg Seg.es dst src.addressSize) src
+run nop = pure tt
+run ud2 = ud

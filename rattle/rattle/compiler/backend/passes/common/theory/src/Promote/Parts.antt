@@ -1,0 +1,246 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A value that is kept in several locals, and the code that moves it in and out of them.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Expressions use holds_of, scalar_value
+from RattleLanguage.Layout use is_overlaid, layout_of, shape_of
+from RattleLanguage.Options use bind, find, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Rvalue, Statement, Ty, arm, assign, constant, construct, copy,
+    extract, operand, otherwise, skip, switch, u32, variant_of, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, scalar, variants_of
+from RattleLanguage.Value use Value, uninit
+from RattleMirOptimizer.Copying use are_empty, is_skip
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Part : Type 0 where
+  whole : Local → Part
+  split : (tag : Option Local) (fields : (variant index : ℕ) → Part) → Part  -- a struct has no tag
+  stays : Part  -- an array that stays in the storage
+  no_part : Part  -- for a field that doesn't exist
+
+abbrev pub Uses : Part → Local → Type 0
+Uses (whole own) local = own ≡ local
+Uses (split tag fields) local =
+    (tag ≡ some local) ⊎ ((variant index : ℕ) × Uses (fields variant index) local)
+Uses stays _ = ⊥
+Uses no_part _ = ⊥
+
+abbrev pub HasNoPlace : Part → Type 0
+HasNoPlace (split _ fields) = (variant index : ℕ) → HasNoPlace (fields variant index)
+HasNoPlace stays = ⊥
+HasNoPlace _ = Unit
+
+-- What stays is reached through structs alone.
+abbrev pub InStructs : Part → Type 0
+InStructs stays = Unit
+InStructs (split none fields) = (index : ℕ) → InStructs (fields 0 index)
+InStructs other = HasNoPlace other
+
+mod _ (declarations : Declarations) where
+  abbrev pub variant_count : Concrete → ℕ
+  variant_count ty = elim (variants_of declarations ty) [
+    | some variants ↦ length variants
+    | none ↦ 0
+  ]
+
+  abbrev pub field_types : Concrete → (variant : ℕ) → List Concrete
+  field_types ty variant = elim (variants_of declarations ty) [
+    | some variants ↦ get_or variants variant []
+    | none ↦ []
+  ]
+
+  abbrev pub field_type : Concrete → (variant index : ℕ) → Option Concrete
+  field_type ty variant index = get_elem? (field_types ty variant) index
+
+  -- A packed type's fields are not laid out as their types are, and a union's overlap.
+  abbrev pub lays_plainly : Concrete → Bool
+  lays_plainly (instance_of id _) =
+      holds_of (declarations.types id) λ definition.
+        not (is_some definition.repr.pack) && not (is_overlaid definition.repr)
+  lays_plainly _ = true
+
+  -- Storing a `char`'s number by itself could change the variant of an enum around it.
+  abbrev pub can_split : Concrete → Bool
+  can_split (instance_of id _) =
+      holds_of (declarations.types id) λ definition.
+        not (is_some definition.repr.valid)
+        && not (is_some definition.repr.pack)
+        && not (is_overlaid definition.repr)
+  can_split (array_of _ _) = true
+  can_split _ = false
+
+  -- It has several variants, and none until it is stored.
+  abbrev pub is_enum : Concrete → Bool
+  is_enum ty =
+      ltb 1 (variant_count ty)
+      && leb (variant_count ty) (2 ^ 32)
+      && holds_of (shape_of declarations ty) (λ shape. ltb 0 shape.tag.size)
+      && lays_plainly ty
+
+  -- What a load from fresh storage gives. Only a type like `()` or `MaybeUninit` has this.
+  abbrev pub blank_value : Concrete → Option Value
+  blank_value ty = bind (layout_of declarations ty) λ layout. layout.decode λ _. uninit
+
+-- The new function's locals. Those from `scratch` on matter only within one load or store.
+pub record NewLocals : Type 0 where
+  pub context : Context
+  pub types : List Ty
+  pub scratch : Local
+
+abbrev pub arm_for : Arms → (bits : ℕ) → Body
+arm_for (arm keys body rest) bits =
+    let later = arm_for rest bits in cond (is_some (find (eqb bits) keys)) body later
+arm_for (otherwise body) _ = body
+
+-- A branch is left out if all its arms are empty.
+abbrev pub new_cond : Operand → (on_true on_false : Body) → Body
+new_cond test on_true on_false =
+    cond (is_skip on_true && is_skip on_false) skip (Statement.cond test on_true on_false ⨾ skip)
+
+abbrev pub new_switch : Operand → Arms → Body
+new_switch test arms = cond (are_empty arms) skip (switch test arms ⨾ skip)
+
+abbrev pub variant_in : Part → Rvalue
+variant_in (split (some tag) _) = operand (copy tag)
+variant_in (whole local) = variant_of (copy local)
+variant_in _ = operand (constant (Ty.int u32) 0)
+
+-- Code for each element of a list, in order, given its index.
+abbrev pub ForEach : {A : Type 0} → (ℕ → A → Body → Type 0) → List A → Body → Type 0
+ForEach _ [] code = code ≡ skip
+ForEach Code (first ∷ rest) code =
+    (own later : Body) × Code 0 first own
+    × ForEach (λ i. Code (suc i)) rest later
+    × (code ≡ append own later)
+
+-- The operand reads no local from this one on.
+abbrev pub IsBelow : Operand → Local → Type 0
+IsBelow (copy local) floor = local < floor
+IsBelow (constant _ _) _ = Unit
+
+mod _ (frame : NewLocals) where
+  abbrev pub HasType : Local → Concrete → Type 0
+  HasType local ty = bind (get_elem? frame.types local) (concrete frame.context) ≡ some ty
+
+  abbrev pub TagFits : Option Local → Concrete → Type 0
+  TagFits none ty = variant_count frame.context.declarations ty ≡ 1
+  TagFits (some tag) ty =
+      (is_enum frame.context.declarations ty ≡ true) × HasType tag (scalar (Ty.int u32))
+
+  abbrev pub Fits : Part → Concrete → Type 0
+  Fits (whole local) ty = HasType local ty
+  Fits (split tag fields) ty = record {
+    can_split : can_split frame.context.declarations ty ≡ true;
+    tag_fits : TagFits tag ty;
+    fields_fit :
+        (variant index : ℕ) (inner : Concrete)
+        → field_type frame.context.declarations ty variant index ≡ some inner
+        → Fits (fields variant index) inner;
+    tag_is_apart : (v i : ℕ) (local : Local) → Uses (fields v i) local → tag ≡ some local → ⊥;
+    fields_are_apart :
+        (v i w j : ℕ) (local : Local)
+        → Uses (fields v i) local
+        → Uses (fields w j) local
+        → (v ≡ w) × (i ≡ j);
+  }
+  Fits stays ty = (element : Concrete) × (count : ℕ) × (ty ≡ array_of element count)
+  Fits no_part _ = ⊥
+
+  -- A struct's code, or a switch on an enum's tag with code for each variant.
+  abbrev pub ForVariants : Option Local → Concrete → (ℕ → Body → Type 0) → Body → Type 0
+  ForVariants none _ Code code = Code 0 code
+  ForVariants (some tag) ty Code code =
+      (arms : Arms) × (code ≡ (switch (copy tag) arms ⨾ skip))
+      × ((variant : ℕ)
+          → variant < variant_count frame.context.declarations ty
+          → Code variant (arm_for arms variant))
+
+  -- Code that computes each field into an operand, and leaves the earlier operands alone. It may
+  -- assign any local from `floor` on.
+  abbrev pub ForFields : {A : Type 0}
+      → ((index : ℕ) → A → (floor : Local) → Operand → Body → Type 0)
+      → List A
+      → (floor : Local) → List Operand
+      → Body
+      → Type 0
+  ForFields _ [] _ [] code = code ≡ skip
+  ForFields Code (first ∷ rest) floor (result ∷ others) code =
+      (own later : Body) × (higher : Local) × Code 0 first floor result own
+      × (floor ≤ higher)
+      × IsBelow result higher
+      × ForFields (λ i. Code (suc i)) rest higher others later
+      × (code ≡ append own later)
+  ForFields _ _ _ _ _ = ⊥
+
+  abbrev pub Constructs :
+      (Fields : List Operand → Body → Type 0) → Concrete → (variant : ℕ) → Local → Body → Type 0
+  Constructs Fields ty variant target code =
+      (fields : List Operand) × (first : Body) × (name : Ty) × Fields fields first
+      × (concrete frame.context name ≡ some ty)
+      × (code ≡ append first (assign target (construct name variant fields) ⨾ skip))
+
+  -- The code puts the part's value together in the target.
+  abbrev pub Gathers : Part → Concrete → (floor target : Local) → Body → Type 0
+  Gathers (whole local) _ _ target code = code ≡ (assign target (operand (copy local)) ⨾ skip)
+  Gathers (split tag fields) ty floor target code =
+      ForVariants tag ty
+        (λ variant.
+          Constructs
+            (ForFields
+              (λ index inner floor result own.
+                (local : Local) × (result ≡ copy local)
+                × (floor ≤ local)
+                × HasType local inner
+                × Gathers (fields variant index) inner floor local own)
+              (field_types frame.context.declarations ty variant) floor)
+            ty variant target)
+        code
+  Gathers stays _ _ _ _ = ⊥
+  Gathers no_part _ _ _ _ = ⊥
+
+  abbrev pub with_tag : Option Local → Operand → Body → Body
+  with_tag none _ code = code
+  with_tag (some tag) source code = assign tag (variant_of source) ⨾ code
+
+  -- The code takes the operand's value apart, into the part's locals.
+  abbrev pub Scatters : Part → Concrete → (floor : Local) → Operand → Body → Type 0
+  Scatters (whole local) _ _ source code = code ≡ (assign local (operand source) ⨾ skip)
+  Scatters (split tag fields) ty floor source code =
+      (rest : Body) × (code ≡ with_tag tag source rest)
+      × ForVariants tag ty
+          (λ variant.
+            ForEach
+              (λ index inner own.
+                (local : Local) × (later : Body) × (floor ≤ local)
+                × HasType local inner
+                × (own ≡ (assign local (extract source variant index) ⨾ later))
+                × Scatters (fields variant index) inner (suc local) (copy local) later)
+              (field_types frame.context.declarations ty variant))
+          rest
+  Scatters stays _ _ _ code = code ≡ skip
+  Scatters no_part _ _ _ _ = ⊥
+
+  -- The code gives a value to each local that can be loaded before anything is stored.
+  abbrev pub Initializes : Part → Concrete → Body → Type 0
+  Initializes (whole local) ty code =
+      ((blank_value frame.context.declarations ty ≡ none) × (code ≡ skip))
+      ⊎ ((name : Ty) × (value : Value) × (concrete frame.context name ≡ some ty)
+          × (blank_value frame.context.declarations ty ≡ some value)
+          × (scalar_value frame.context name 0 ≡ some value)
+          × (code ≡ (assign local (operand (constant name 0)) ⨾ skip)))
+  Initializes (split none fields) ty code =
+      ForEach (λ index inner. Initializes (fields 0 index) inner)
+        (field_types frame.context.declarations ty 0) code
+  Initializes _ _ code = code ≡ skip

@@ -1,0 +1,510 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each event does to the ledger.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from RattleDenotation.Operations use AtomicOp, atomic, wait
+from RattleFunction.Processor use Setting, atomic
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Pointer
+from RattleMachine.History use
+    Access, History, View, after_fence, after_wake, collide, empty_history, learn, record_access,
+    same_location
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use ThreadId, load_bytes
+from RattleMemory.Result use done, undefined
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, IsWithin, Patch, Store, after_action, assigned, loads, locks,
+    no_patch, patched, seen_by, stores, written_by
+from RattleThreads.Proofs.Foresight use IsFirstDue, Retags, Tag, Tags
+from RattleThreads.Proofs.Landing.Atomic use does_atomic, does_wait
+from RattleThreads.Proofs.Landing.Facts use
+    collide_commutes, covers_parts, either_true, found_after, found_in_longer, is_false, learned,
+    never_both, not_both, one_true, recorded, remembered, share_a_byte, true_or_false
+from RattleThreads.Proofs.Landing.Ghost use MatchesAtomic, MatchesWait
+pub from RattleThreads.Proofs.Landing.Ghost use Lands
+from RattleThreads.Proofs.Landing.Invariant use final_is_unique, final_of_same
+from RattleThreads.Proofs.Landing.Ledger use
+    Appends, HoldsNothing, HoldsWrite, IsCalm, IsPlaced, Ledger, Misses, Reshapes, covers
+from RattleThreads.Proofs.Landing.Performing use MayKnow, plainly_recorded
+from RattleThreads.Proofs.Landing.Plain use
+    length_after_store, locked_plainly, loose_leaked, oldest_landed, one_more_tag, same_tags,
+    stored_plainly
+from RattleThreads.Proofs.Landing.Queue use
+    QueuePuts, buffered_puts, drained_puts_nothing, puts_is_buffered, queue_is_orderly,
+    seen_is_final
+from RattleThreads.Proofs.Landing.Reading use lands_accessed
+from RattleThreads.Proofs.Landing.Stores use coherent_poked
+from RattleThreads.Proofs.Landing.Views use coherent_learned, coherent_reshaped, write_is_alone
+from RattleThreads.Runs use is_buffered
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub lands_at_start : (real : Buffered) (ledger : Ledger)
+    → ((id : ThreadId) → real.buffers id ≡ [])
+    → ledger.history ≡ empty_history
+    → ((address : ℕ) → ledger.flat address ≡ real.ram address)
+    → ((address : ℕ) (a b : BlockId) → ledger.Place address a → ledger.Place address b → a ≡ b)
+    → ((id : ThreadId) → HoldsNothing ledger id)
+    → Lands real (λ _. []) ledger
+lands_at_start real ledger drained is_empty is_flat one_place none_held =
+    subst⁻¹ (λ (history : History). Lands real (λ _. []) (record ledger { history = history }))
+      is_empty
+      (record {
+        ghost = record {
+          queue = λ _. [];
+          landed = λ _. false;
+          released = λ _ _. false;
+          mail = record { pending = λ _. []; tail = λ _. [] };
+        };
+        queue = record {
+          has_stores = drained;
+          has_tags = λ _. refl;
+          sorted = λ _. tt;
+          apart = λ _ _ _ _ never. absurd never;
+        };
+        mail = record { splits = λ _. refl; sorted = λ _. tt };
+        fenced = λ _ it. it;
+        woken = λ _ _ _ _ it. it;
+        coherent = record {
+          bounded = record {
+            views = λ _ _ never. absurd (false≢true never);
+            landed = λ _ never. absurd (false≢true never);
+            released = λ _ _ never. absurd (false≢true never);
+          };
+          one_place = one_place;
+          flat = λ address. inr (λ _ _ puts. puts.1.1, sym (is_flat address));
+          guarded = λ _ _ _ _ _ puts. absurd puts.1;
+          loose_alone = λ _ _ _ _ _ _ _ puts. absurd puts.1;
+          held = λ id it held. absurd (none_held id it held);
+          held_apart = λ id _ it _ held. absurd (none_held id it held);
+          held_calm = λ id _ it _ _ _ held. absurd (none_held id it held);
+          settled = λ _ _ never. absurd (not_both refl never);
+          listed = λ _ _ never. absurd never;
+        };
+      })
+
+pub missed_write_races :
+    (id : ThreadId) (new : Access) (before after : History) (block : BlockId) (address : ℕ)
+    → record_access id new before ≡ done after
+    → new.is_atomic ≡ false
+    → covers new.location block address ≡ true
+    → ¬ (Misses before id block address)
+missed_write_races id new before after block address went is_plain covering
+      (number, old, found, is_write, also, unseen) =
+    let one = covers_parts old.location block address also in
+    let two = covers_parts new.location block address covering in
+    let collides = share_a_byte old.location new.location address (one.0 ∙ sym two.0) one.1 two.1 in
+    never_both
+      ((recorded id new before after went).sees number old found (
+        clashes (collide old.location new.location) old.writes new.writes old.is_atomic
+          new.is_atomic (same_location old.location new.location) collides is_write is_plain))
+      unseen
+  where
+    clashes : (a b c d e f : Bool)
+        → a ≡ true
+        → b ≡ true
+        → e ≡ false
+        → a && (b || c) && not (d && e && f) ≡ true
+    clashes a b c d e f one two three = grind_qf only (one, two, three)
+
+pub record_keeps_missed :
+    (id other : ThreadId) (new : Access) (before after : History) (block : BlockId) (address : ℕ)
+    → record_access id new before ≡ done after
+    → Misses before other block address
+    → Misses after other block address
+record_keeps_missed id other new before after block address went
+      (number, old, found, is_write, covering, unseen) =
+    subst⁻¹ (λ history. Misses history other block address)
+      (recorded id new before after went).result (number, old,
+        found_in_longer before.accesses [ new ] number found, is_write, covering,
+        is_false _ λ seen.
+          elim (learned id (eqb (length before.accesses)) before other number seen) [
+            | inl earlier ↦ never_both earlier unseen
+            | inr fresh ↦ omega ((eqb-eq-true_iff (length before.accesses) number).0 fresh.1,
+                index_in_bounds before.accesses number _ found)
+          ])
+
+pub others_still_miss :
+    (id other : ThreadId) (new : Access) (before after : History) (block : BlockId) (address : ℕ)
+    → Appends id new before after
+    → ¬ (other ≡ id)
+    → Misses before other block address
+    → Misses after other block address
+others_still_miss _ other new before _ _ _ appends differs
+      (number, old, found, is_write, covering, unseen) =
+    (number, old,
+      ap (λ list. get_elem? list number) appends.accesses
+        ∙ found_in_longer before.accesses [ new ] number found,
+      is_write, covering, appends.other_views other number differs ∙ unseen)
+
+mod _ (real : Buffered) (tags : Tags) (ledger : Ledger) (holds : Lands real tags ledger) where
+  pub calm_sees_flat : (id : ThreadId) (address : ℕ)
+      → IsCalm real id address
+      → seen_by real id address ≡ ledger.flat address
+  calm_sees_flat id address calm =
+      final_is_unique (seen_is_final holds.queue id real.ram address)
+        (final_of_same (λ due n. QueuePuts holds.ghost.queue id due address n)
+          (holds.coherent.flat address)
+          (λ due n puts.
+            subst (λ owner. QueuePuts holds.ghost.queue owner due address n)
+              (calm puts.0 (puts_is_buffered holds.queue puts.0 due address n puts.1)) puts.1)
+          λ _ _ puts. (id, puts))
+        λ due a b one two.
+          (queue_is_orderly holds.queue id id due address address a b one two).1 refl
+
+  pub held_is_calm : (id : ThreadId) (it : Access) (block : BlockId) (address : ℕ)
+      → ledger.Held id it
+      → covers it.location block address ≡ true
+      → ledger.Place address block
+      → IsCalm real id address
+  held_is_calm id it block address held covering placed other is_there =
+      let parts = covers_parts it.location block address covering in
+      let puts = buffered_puts holds.queue other address is_there in
+      holds.coherent.held_calm id other it puts.0 address puts.1 held
+        (subst⁻¹ (ledger.Place address) parts.0 placed) parts.1 puts.2
+
+  pub held_is_plain : (id : ThreadId) (it : Access) → ledger.Held id it → it.is_atomic ≡ false
+  held_is_plain id it held = (holds.coherent.held id it held).0
+
+  pub held_write_is_alone : (id other : ThreadId) (it : Access) (block : BlockId) (address : ℕ)
+      → HoldsWrite ledger id block address
+      → ledger.Held other it
+      → covers it.location block address ≡ true
+      → other ≡ id
+  held_write_is_alone id other it block address wrote held covering =
+      let parts = covers_parts it.location block address covering in
+      sym (
+        write_is_alone _ holds.coherent id other address it
+          (subst⁻¹ (λ own. HoldsWrite ledger id own address) parts.0 wrote) held parts.1)
+
+  pub held_write_is_missed : (id other : ThreadId) (block : BlockId) (address : ℕ)
+      → HoldsWrite ledger id block address
+      → ¬ (other ≡ id)
+      → Misses ledger.history other block address
+  held_write_is_missed id other _ _ (it, held, is_write, covering) differs =
+      let secret = (holds.coherent.held id it held).1 in
+      (secret.0, it, secret.1, is_write, covering,
+        is_false _ λ seen. differs ((secret.2 0).by_others other seen))
+
+  pub new_write_is_missed :
+      (id other : ThreadId) (new : Access) (after : History) (block : BlockId) (address : ℕ)
+      → Appends id new ledger.history after
+      → new.writes ≡ true
+      → covers new.location block address ≡ true
+      → ¬ (other ≡ id)
+      → Misses after other block address
+  new_write_is_missed _ other new _ _ _ appends is_write covering differs =
+      let number = length ledger.history.accesses in
+      (number, new,
+        ap (λ list. get_elem? list number) appends.accesses
+          ∙ found_after ledger.history.accesses new [],
+        is_write, covering,
+        appends.other_views other number differs
+          ∙ is_false _ λ seen. omega (holds.coherent.bounded.views other number seen))
+
+  pub lands_reshaped : (new : Ledger) → Reshapes real ledger new → Lands real tags new
+  lands_reshaped new reshapes =
+      subst⁻¹ (λ (history : History). Lands real tags (record new { history = history }))
+        reshapes.history
+        (record {
+          ghost = holds.ghost;
+          queue = holds.queue;
+          mail = holds.mail;
+          fenced = holds.fenced;
+          woken = holds.woken;
+          coherent =
+              coherent_reshaped _ holds.coherent new.flat new.Place new.Held new.Means reshapes.flat
+                reshapes.held reshapes.means reshapes.one_place
+                (λ address block placed. elim (reshapes.gained address block placed) [
+                  | inl old ↦ inl old
+                  | inr wrote ↦
+                      inr λ id due n puts.
+                        wrote id (puts_is_buffered holds.queue id due address n puts)
+                ])
+                reshapes.lost;
+        })
+
+  pub lands_recorded : (id : ThreadId) (new : Access) (after : History)
+      → record_access id new ledger.history ≡ done after
+      → new.is_atomic ≡ false
+      → Lands real tags (record ledger {
+        history = after;
+        Held = λ other it. ledger.Held other it ⊎ ((other ≡ id) × (it ≡ new));
+      })
+  lands_recorded id new after went is_plain =
+      let facts =
+        plainly_recorded holds.ghost.landed id ledger.history new after
+          (recorded id new ledger.history after went) in
+      lands_accessed holds id new after facts.0
+        (λ other.
+          facts.2 other
+          ∙ ap (λ b. cond b [] (ledger.history.messages other))
+              (ap (λ b. new.writes && b) (collide_commutes other new.location)
+                ∙ clears (collide new.location other) new.writes new.is_atomic
+                    (same_location new.location other) is_plain))
+        (λ number it. holds.fenced number (ap (λ (view : View). view number) (sym facts.1) ∙ it))
+        (λ other it. ledger.Held other it ⊎ ((other ≡ id) × (it ≡ new)))
+        λ _ _. elim [ inl old ↦ inl old | inr same ↦ inr (same.0, same.1, is_plain) ]
+    where
+      clears : (a b c d : Bool) → c ≡ false → b && a ≡ a && (b || false) && not (c && true && d)
+      clears a b c d it = grind_qf only it
+
+  -- A plain load, store or locked update, or a locked update of bytes outside MIR.
+  pub lands_acted : (id : ThreadId) (action : Action) (stamp : ℕ) (new_tags : Tags)
+      → CanAct real id action
+      → Retags tags id stamp
+          (length (real.buffers id))
+          (length ((after_action real id action).buffers id))
+          new_tags
+      → ((address : ℕ)
+          → is_some (written_by action address) ≡ true
+          → IsCalm real id address
+            × ((block : BlockId) → ledger.Place address block → HoldsWrite ledger id block address))
+      → Lands
+          (after_action real id action)
+          new_tags
+          (record ledger { flat = patched (written_by action) ledger.flat })
+  lands_acted _ (loads _) _ _ _ retags _ =
+      subst (λ it. Lands real it ledger) (same_tags retags refl) holds
+  lands_acted id (stores it) stamp _ _ retags may =
+      let tag = one_more_tag retags (length_after_store real id it) in
+      subst
+        (λ all_tags.
+          Lands (after_action real id (stores it)) all_tags
+            (record ledger { flat = patched it.patch ledger.flat }))
+        tag.2
+        (stored_plainly holds id it.patch may it.is_unordered
+          (record { due = tag.0; stamp = stamp }) tag.1)
+  lands_acted id (locks old new) _ _ can retags may =
+      subst
+        (λ all_tags.
+          Lands (after_action real id (locks old new)) all_tags
+            (record ledger { flat = patched new ledger.flat }))
+        (same_tags retags refl) (locked_plainly holds id new may (can.is_drained tt))
+
+  pub lands_zeroed : (area : ℕ → Bool)
+      → ((address : ℕ)
+          → area address ≡ true
+          → ((id : ThreadId) → ¬ (is_buffered real id address ≡ true))
+            × ((block : BlockId) → ¬ (ledger.Place address block)))
+      → Lands
+          (record real { ram = λ address. cond (area address) 0 (real.ram address) })
+          tags
+          (record ledger { flat = λ address. cond (area address) 0 (ledger.flat address) })
+  lands_zeroed area is_free = record {
+    ghost = holds.ghost;
+    queue = holds.queue;
+    mail = holds.mail;
+    fenced = holds.fenced;
+    woken = holds.woken;
+    coherent =
+        coherent_poked _ holds.coherent (λ address. cond (area address) 0 (real.ram address))
+          (λ address. cond (area address) 0 (ledger.flat address))
+          λ address.
+            let ram = λ (b : Bool). cond b 0 (real.ram address) in
+            let flat = λ (b : Bool). cond b 0 (ledger.flat address) in
+            elim (true_or_false (area address)) [
+              | inr outside ↦ inl (ap ram outside, ap flat outside)
+              | inl within ↦ inr (ap ram within ∙ sym (ap flat within),
+                  λ due n puts.
+                    (is_free address within).0 puts.0
+                      (puts_is_buffered holds.queue puts.0 due address n puts.1),
+                  λ block placed. absurd ((is_free address within).1 block placed))
+            ];
+  }
+
+  pub lands_landed :
+      (id : ThreadId) (oldest : Store) (rest : List Store) (first : Tag) (others : List Tag)
+      → real.buffers id ≡ oldest ∷ rest
+      → tags id ≡ first ∷ others
+      → IsFirstDue tags first
+      → Lands
+          (record { ram = patched oldest.patch real.ram; buffers = assigned real.buffers id rest })
+          (assigned tags id others)
+          ledger
+  lands_landed = oldest_landed holds
+
+  pub lands_leaked :
+      (id : ThreadId) (older : List Store) (patch : Patch) (newer : List Store) (stays : Bool)
+      → real.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
+      → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
+      → Lands
+          (record {
+            ram = patched patch real.ram;
+            buffers = assigned real.buffers id (
+                older ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer);
+          })
+          tags ledger
+  lands_leaked = loose_leaked holds
+
+  mod _ (id : ThreadId) (let_go : HoldsNothing ledger id) where
+    -- All that a thread with nothing buffered knows has landed, so others may learn it.
+    published : (views : ThreadId → View) (fenced : View) (woken : ℕ → View)
+        → real.buffers id ≡ []
+        → let Known = MayKnow holds.ghost.landed id ledger.history in
+          ((other : ThreadId) (number : ℕ)
+            → views other number ≡ true
+            → (ledger.history.views other number ≡ true) ⊎ Known number)
+          → ((other : ThreadId) (number : ℕ)
+              → ledger.history.views other number ≡ true
+              → views other number ≡ true)
+          → ((number : ℕ) → fenced number ≡ true → Known number)
+          → ((address number : ℕ)
+              → woken address number ≡ true
+              → (ledger.history.woken address number ≡ true) ⊎ Known number)
+          → Lands real tags (record ledger {
+            history = record ledger.history { views = views; fenced = fenced; woken = woken };
+          })
+    published views _ _ is_drained from_views to_views from_fenced from_woken =
+        let landed : View = λ number. ledger.history.views id number || holds.ghost.landed number in
+        let has_landed =
+          λ (number : ℕ). one_true (ledger.history.views id number) (holds.ghost.landed number) in
+        record {
+          ghost = record holds.ghost { landed = landed };
+          queue = holds.queue;
+          mail = holds.mail;
+          fenced = λ number it. has_landed number (from_fenced number it);
+          woken = λ address number a b it. has_landed number (elim (from_woken address number it) [
+            | inl old ↦ inr (holds.woken address number a b old)
+            | inr known ↦ known
+          ]);
+          coherent =
+              coherent_learned _ holds.coherent views landed
+                (λ other number it. elim (from_views other number it) [
+                  | inl old ↦ inl old
+                  | inr known ↦ inr (has_landed number known)
+                ])
+                to_views
+                (λ _ it. elim (either_true _ _ it) [
+                  | inl own ↦ inr (id, own,
+                      elim [
+                        | inl puts ↦
+                            drained_puts_nothing holds.queue id is_drained puts.0 puts.1 puts.2
+                              puts.3
+                        | inr held ↦ let_go held.0 held.1
+                      ])
+                  | inr old ↦ inl old
+                ])
+                λ number it. has_landed number (inr it);
+        }
+
+    pub lands_fenced :
+        real.buffers id ≡ []
+        → Lands real tags (record ledger { history = after_fence id ledger.history })
+    lands_fenced is_drained =
+        let after = after_fence id ledger.history in
+        published after.views after.fenced after.woken is_drained
+          (λ other number it.
+            elim (learned id ledger.history.fenced ledger.history other number it) [
+              | inl old ↦ inl old
+              | inr new ↦ inr (inr (holds.fenced number new.1))
+            ])
+          (remembered id ledger.history.fenced ledger.history)
+          (λ number it. elim (either_true _ _ it) [
+            | inl own ↦ inl own
+            | inr old ↦ inr (holds.fenced number old)
+          ])
+          λ _ _ it. inl it
+
+    pub lands_woken : (address : ℕ)
+        → (address % 4 ≡ 0 → address + 4096 < 2 ^ 47 → real.buffers id ≡ [])
+        → Lands real tags (record ledger { history = after_wake id address ledger.history })
+    lands_woken address if_aligned =
+        let after = after_wake id address ledger.history in
+        let from_woken : (other number : ℕ)
+            → after.woken other number ≡ true
+            → (ledger.history.woken other number ≡ true)
+              ⊎ ((other ≡ address) × (ledger.history.views id number ≡ true)) =
+          λ other number it. elim (true_or_false (ledger.history.woken other number)) [
+            | inl old ↦ inl old
+            | inr new ↦ inr (grind_qf only (it, new), grind_qf only (it, new))
+          ] in
+        elim (empty_or_not (real.buffers id)) [
+          | inl is_drained ↦
+              published after.views after.fenced after.woken is_drained (λ _ _ it. inl it)
+                (λ _ _ it. it) (λ number it. inr (holds.fenced number it))
+                λ other number it. elim (from_woken other number it) [
+                  | inl old ↦ inl old
+                  | inr new ↦ inr (inl new.1)
+                ]
+          | inr is_busy ↦ record {
+            ghost = holds.ghost;
+            queue = holds.queue;
+            mail = holds.mail;
+            fenced = holds.fenced;
+            woken = λ other number a b it. elim (from_woken other number it) [
+              | inl old ↦ holds.woken other number a b old
+              | inr new ↦ absurd (is_busy (if_aligned (omega new.0) (omega new.0)))
+            ];
+            coherent = holds.coherent;
+          }
+        ]
+      where
+        empty_or_not : (list : List Store) → (list ≡ []) ⊎ ¬ (list ≡ [])
+        empty_or_not [] = inl refl
+        empty_or_not (_ ∷ _) = inr λ never. grind_qf only never
+
+    pub lands_spawned : (child : ThreadId)
+        → real.buffers id ≡ []
+        → Lands real tags
+            (record ledger { history = learn child (ledger.history.views id) ledger.history })
+    lands_spawned child is_drained =
+        let after = learn child (ledger.history.views id) ledger.history in
+        published after.views after.fenced after.woken is_drained
+          (λ other number it.
+            elim (learned child (ledger.history.views id) ledger.history other number it) [
+              | inl old ↦ inl old
+              | inr new ↦ inr (inl new.1)
+            ])
+          (remembered child (ledger.history.views id) ledger.history)
+          (λ number it. inr (holds.fenced number it)) λ _ _ it. inl it
+
+    mod _ (world : World) (same_history : world.history ≡ ledger.history) (pointer : Pointer)
+        (block : BlockId) where
+      same_world : record world { history = ledger.history } ≡ world
+      same_world = ap (λ (history : History). record world { history = history }) (sym same_history)
+
+      pub lands_waited : (expected : ℕ) (has_timeout : Bool) (current : Bytes)
+          → IsPlaced ledger pointer 4 block
+          → pointer.address + 4096 < 2 ^ 47
+          → load_bytes world.memory pointer 4 4 ≡ done current
+          → ((age : ℕ)
+              → ¬ (perform x86_64 id (wait pointer expected has_timeout) age world ≡ undefined))
+          → MatchesWait real tags ledger id world pointer block expected has_timeout current
+      lands_waited expected has_timeout current placed is_low is_loaded =
+          subst
+            (λ (it : World).
+              ((age : ℕ)
+                → ¬ (perform x86_64 id (wait pointer expected has_timeout) age it ≡ undefined))
+              → MatchesWait real tags ledger id it pointer block expected has_timeout current)
+            same_world
+            (does_wait holds id let_go world pointer block expected has_timeout current placed
+              is_low is_loaded)
+
+      pub lands_atomically :
+          (setting : Setting) (order : Ordering) (o : AtomicOp) (size : ℕ) (is_locked : Bool)
+          (current : Bytes)
+          → IsPlaced ledger pointer size block
+          → load_bytes world.memory pointer size size ≡ done current
+          → ((age : ℕ) → ¬ (perform x86_64 id (atomic order o pointer size) age world ≡ undefined))
+          → MatchesAtomic real tags ledger id world pointer block setting order o size is_locked
+              current
+      lands_atomically setting order o size is_locked current placed is_loaded =
+          subst
+            (λ (it : World).
+              ((age : ℕ) → ¬ (perform x86_64 id (atomic order o pointer size) age it ≡ undefined))
+              → MatchesAtomic real tags ledger id it pointer block setting order o size is_locked
+                  current)
+            same_world
+            (does_atomic holds id let_go world pointer block size current placed is_loaded setting
+              order o is_locked)

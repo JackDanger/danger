@@ -1,0 +1,261 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Shifts, sums and products of integer lanes.
+
+ghost { from Rattle.machine.specs.Sizes use size, width };
+ghost { from Rattle.mid.specs.Meaning use test as holds };
+ghost { from Rattle.mid.specs.Ops use bin };
+ghost { from Rattle.mid.types use BinOp, Operand };
+ghost { from Rattle.vector.specs.Lanes.Asked use SignedAt, SignedIn, wrapping };
+ghost { from Rattle.vector.specs.Groups use Held as Owned, Shaped, group_of };
+ghost { from Rattle.vector.specs.Lanes.Means use Halves };
+ghost { from Rattle.vector.specs.Turns.Moment use Pure, Set, Stays, turns, value_of };
+ghost { from Rattle.vector.specs.Widths use LongIn };
+ghost { from Rattle.vector.types use rows-means-Mean as Mean };
+ghost { from Rattle.vector_theory.specs.Carries use Carries };
+ghost { from RattleLemmas.Widths use bits };
+ghost { from RattleLemmas.Words use sign_extend as extend, truncate as cut };
+
+use crate::body::Body;
+use crate::groups::{Group, each, is_wider};
+use crate::rows::means::Mean;
+use crate::rows::{means, middle, shifted, turned};
+use crate::sums::dots;
+use crate::widths::signed;
+use crate::{flags, widths};
+use machine::{Size, Width};
+use mid::{BinOp, Cond, Operand, Reg, VectorOp};
+use mid_func::operand::{imm, reg, same};
+use support::word;
+
+/// Whether lanes of the width `at` are to be compared as signed numbers.
+fn is_signed_at(cond: Cond, w: Width, at: Width, most: u64) -> bool
+    ensures { SignedAt cond w at most result }
+{
+    (widths::is_signed(cond) && at == w) || most <= word::mask(at) / 2
+}
+
+/// The same, where `holds` is the narrowest lanes that hold both sides with their signs.
+pub fn is_signed_in(cond: Cond, w: Width, at: Width, most: u64, holds: Width) -> bool
+    ensures { SignedIn cond w at most holds result }
+{
+    let plain = is_signed_at(cond, w, at, most);
+    plain || (widths::is_signed(cond) && !is_wider(holds, at))
+}
+
+/// The count, if the operation is a shift by a number.
+fn shift_count(op: BinOp, rhs: Operand) -> Option<u64>
+    ensures {
+        (n : ℕ)
+        → result ≡ Option.some n
+        → (rhs ≡ Operand.Imm n) × ((op ≡ BinOp.Shl) ⊎ (op ≡ BinOp.Shr) ⊎ (op ≡ BinOp.Sar))
+    }
+{
+    let Operand::Imm { bits } = rhs else {
+        return None;
+    };
+    if op == BinOp::Shl || op == BinOp::Shr || op == BinOp::Sar {
+        Some(bits)
+    } else {
+        None
+    }
+}
+
+/// Whether the low bits of the result come from the low bits of the operands.
+pub fn wraps(op: BinOp) -> bool
+    ensures { result ≡ wrapping op }
+{
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor => true,
+        BinOp::MulHigh | BinOp::MulHighSigned | BinOp::Deposit | BinOp::Extract => false,
+        BinOp::ClmulLow | BinOp::ClmulHigh => false,
+        BinOp::Shl | BinOp::Shr | BinOp::Sar | BinOp::Rol => false,
+    }
+}
+
+pub fn shift(body: &mut Body, op: BinOp, s: Size, lhs: Operand, count: u64, w: Width) -> Group
+    requires {
+        Set body.old
+        × ((op ≡ BinOp.Shl) ⊎ (op ≡ BinOp.Shr) ⊎ (op ≡ BinOp.Sar))
+        × (body.old.e.ok ≡ true → bits (width w) ≤ bits (size s))
+    }
+    ensures {
+        Owned body.new.e result
+        × Pure body.old body.new (λ σ μ ρ ρ'.
+          Stays σ μ ρ lhs
+          → Carries
+              (turns σ)
+              ρ'
+              (group_of result)
+              (λ j. bin op (size s) (cut (size s) (value_of σ μ lhs j)) (cut (size s) count)))
+    }
+{
+    let whole = word::width_of(s);
+    body.e.need(count < word::bits(whole) as u64);
+    if op == BinOp::Shr {
+        if let Some(found) = widths::scaled(body.f, body.t, &body.p.bounds, lhs, count) {
+            let x = body.value(found.x, Width::W16);
+            let by = body.value(found.by, Width::W16);
+            let upper = body.e.wordwise(each(BinOp::MulHigh), x, by);
+            return body.e.shift(VectorOp::Shr, upper, found.rest);
+        }
+    }
+    let fits = body.most(lhs) <= word::mask(w);
+    if op != BinOp::Sar && count >= word::bits(w) as u64 {
+        body.e.need(op == BinOp::Shl || fits);
+        return body.e.splat(imm(0), w);
+    }
+    let a = body.value(lhs, w);
+    match op {
+        BinOp::Shl => body.e.shift(VectorOp::Shl, a, count),
+        BinOp::Shr => {
+            body.e.need(w == whole || fits);
+            body.e.shift(VectorOp::Shr, a, count)
+        }
+        _ => {
+            let holds = signed::signed_fit(body.f, body.t, &body.p.bounds, whole, lhs, lhs);
+            body.e.need(!is_wider(holds, w));
+            body.e.shift(VectorOp::Sar, a, count)
+        }
+    }
+}
+
+fn shifted_by(body: &mut Body, op: BinOp, s: Size, lhs: Operand, count: u64, w: Width) -> Group
+    requires {
+        Set body.old
+        × ((op ≡ BinOp.Shl) ⊎ (op ≡ BinOp.Shr) ⊎ (op ≡ BinOp.Sar))
+        × (body.old.e.ok ≡ true → bits (width w) ≤ bits (size s))
+    }
+    ensures {
+        Owned body.new.e result
+        × Pure body.old body.new (λ σ μ ρ ρ'.
+          Stays σ μ ρ lhs
+          → Carries
+              (turns σ)
+              ρ'
+              (group_of result)
+              (λ j. bin op (size s) (cut (size s) (value_of σ μ lhs j)) (cut (size s) count)))
+    }
+{
+    let (f, t, bounds) = (body.f, body.t, &body.p.bounds);
+    if let Some(at) = middle::find(f, t, bounds, body.e.set, op, s, lhs, count, w) {
+        return middle::emit(body, op, s, lhs, count, w, at);
+    }
+    shift(body, op, s, lhs, count, w)
+}
+
+fn mean_of(body: &Body, op: BinOp, s: Size, lhs: Operand, rhs: Operand) -> Option<Mean>
+    requires { Set body.now }
+    ensures {
+        (m : Mean)
+        → result ≡ Option.some m
+        → (op ≡ BinOp.Shr)
+          × (rhs ≡ Operand.Imm 1)
+          × Halves body.now.f.now body.now.t.now body.now.p.now.bounds s lhs 1 m
+    }
+{
+    if op != BinOp::Shr || !same(rhs, imm(1)) {
+        return None;
+    }
+    means::find(body.f, body.t, &body.p.bounds, s, lhs, 1)
+}
+
+pub fn arith(body: &mut Body, op: BinOp, s: Size, lhs: Operand, rhs: Operand, w: Width) -> Group
+    requires { Set body.old }
+    ensures {
+        Owned body.new.e result
+        × Pure body.old body.new (λ σ μ ρ ρ'.
+          Stays σ μ ρ lhs
+          → Stays σ μ ρ rhs
+          → Carries (turns σ) ρ' (group_of result) (λ j.
+            bin op
+              (size s)
+              (cut (size s) (value_of σ μ lhs j))
+              (cut (size s) (value_of σ μ rhs j))))
+    }
+{
+    body.e.need(!is_wider(w, word::width_of(s)));
+    if let Some(found) = mean_of(body, op, s, lhs, rhs) {
+        return means::emit(body, s, lhs, found);
+    }
+    if let Some(count) = shift_count(op, rhs) {
+        return shifted_by(body, op, s, lhs, count, w);
+    }
+    if op == BinOp::Rol {
+        if let Operand::Imm { bits } = rhs {
+            return turned::rotate(body, s, lhs, bits, w);
+        }
+    }
+    if let Some(both) = flags::are_flags(body, op, lhs, rhs) {
+        return flags::flags(body, op, s, lhs, rhs, both);
+    }
+    if op == BinOp::Mul {
+        let fit = dots::long_product(body.f, body.t, &body.p.bounds, body.e.set, w, lhs, rhs);
+        if let Some(half) = fit {
+            return long_product(body, lhs, rhs, half, w);
+        }
+    }
+    match op {
+        BinOp::Shl => {
+            return shifted::by_register(body, op, VectorOp::ShlBy, VectorOp::Shl, s, lhs, rhs, w);
+        }
+        BinOp::Shr => {
+            return shifted::by_register(body, op, VectorOp::ShrBy, VectorOp::Shr, s, lhs, rhs, w);
+        }
+        BinOp::Sar => {
+            return shifted::by_register(body, op, VectorOp::SarBy, VectorOp::Sar, s, lhs, rhs, w);
+        }
+        _ => {}
+    }
+    let a = body.value(lhs, w);
+    let b = body.value(rhs, w);
+    if op == BinOp::Mul {
+        let most = body.most(lhs) | body.most(rhs);
+        return body.e.product(a, b, most);
+    }
+    body.e.need(wraps(op));
+    body.e.wordwise(each(op), a, b)
+}
+
+/// The product, in `w` bits, of numbers that lanes of the width `half` hold with their signs.
+pub fn long_product(body: &mut Body, lhs: Operand, rhs: Operand, half: Width, w: Width) -> Group
+    requires {
+        Set body.old
+        × LongIn body.old.f.now body.old.t.now body.old.p.now.bounds w lhs rhs (Option.some half)
+    }
+    ensures {
+        Shaped body.new.e result w
+        × Pure body.old body.new (λ σ μ ρ ρ'.
+          Stays σ μ ρ lhs
+          → Stays σ μ ρ rhs
+          → Carries (turns σ) ρ' (group_of result) (λ j. value_of σ μ lhs j * value_of σ μ rhs j))
+    }
+{
+    let a = body.value(lhs, half);
+    let b = body.value(rhs, half);
+    let mut now = body.e.long_products(a, b);
+    while is_wider(w, now.w) {
+        now = body.e.sign_extended(now);
+    }
+    now
+}
+
+pub fn sign_extended(body: &mut Body, from: Width, to: Size, src: Reg, w: Width) -> Group
+    requires { Set body.old }
+    ensures {
+        Owned body.new.e result
+        × Pure body.old body.new (λ σ μ ρ ρ'.
+          Stays σ μ ρ (Operand.Reg src)
+          → Carries (turns σ) ρ' (group_of result) (λ j.
+            extend (width from) (size to) (cut (width from) (value_of σ μ (Operand.Reg src) j))))
+    }
+{
+    body.e.need(!is_wider(w, word::width_of(to)) && !is_wider(from, word::width_of(to)));
+    let mut now = body.value(reg(src), widths::narrower(w, from));
+    while is_wider(w, now.w) {
+        now = body.e.sign_extended(now);
+    }
+    now
+}

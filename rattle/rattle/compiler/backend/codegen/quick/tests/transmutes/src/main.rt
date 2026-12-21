@@ -1,0 +1,136 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Compiles programs that read an enum's bytes as an integer by the flat backend, into the folder
+//! that the argument names. One aborts if it finds another number than the tag.
+
+use base::ItemId;
+use layout::Layouts;
+use mir::Operand::{Constant, Copy};
+use mir::{
+    AbortKind, BinaryOp, BodyBuf, Declaration, Entry, Form, Function, FunctionRef, Generics, IntTy,
+    Intrinsic, List, PackedDeclaration, PackedFunction, Repr, Rvalue, Statement, Term, TermBuf, Ty,
+    TypeDefinition, VariantBuf,
+};
+use test_programs::{Backend, Fixed, Program, executable, save};
+use x64_backend::{Compiled, Signatures};
+
+const WORD: Ty = Ty::Int(IntTy::U64);
+
+const DISCRIMINANTS: [i64; 3] = [-300, 5, 1000];
+
+#[derive(Drop)]
+struct Flat {
+    backend: flat::Backend,
+    declined: u64,
+}
+
+impl Backend for Flat {
+    fn compile<'a>(
+        &mut self,
+        id: ItemId,
+        function: &'a Function<'a>,
+        layouts: &'a Layouts<'a>,
+        signatures: &'a Signatures<'a>,
+    ) -> Option<Compiled> {
+        let compiled = self.backend.compile(id, function, layouts, signatures);
+        self.declined += compiled.is_none() as u64;
+        compiled
+    }
+}
+
+fn declaration() -> PackedDeclaration {
+    let mut variants = VariantBuf::new();
+    for _ in DISCRIMINANTS {
+        variants.push(&List::empty());
+    }
+    PackedDeclaration::new(&Declaration::Type(TypeDefinition {
+        generics: Generics {
+            parameter_count: 0,
+            terms: List::empty(),
+        },
+        variants: variants.as_list(),
+        repr: Repr {
+            orders: List::empty(),
+            discriminants: List::new(&DISCRIMINANTS),
+            tag: None,
+            align: 1,
+            valid: None,
+            pack: None,
+            form: Form::Rust,
+        },
+        hides_niche: false,
+    }))
+}
+
+/// Its first local is an enum.
+fn function(is_main: bool, others: &[Ty], gives: Ty, body: &BodyBuf) -> PackedFunction {
+    let mut terms = TermBuf::new();
+    let named = Term::Named(ItemId::root("E"), List::empty());
+    let mut locals = vec![Ty::Term(terms.push(&named))];
+    locals.extend_from_slice(others);
+    let (parameters, variables) = locals.split_at(if is_main { 0 } else { 1 });
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: terms.as_list(),
+        },
+        parameters: List::new(parameters),
+        result: gives,
+        variables: List::new(variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+/// Gives the tag, extended to a word.
+fn reader(tag: Ty) -> PackedFunction {
+    let mut body = BodyBuf::new();
+    let bytes = Intrinsic::Transmute(Ty::Term(0), tag);
+    let operands = [Copy(0)];
+    let read = Rvalue::Intrinsic(bytes, List::new(&operands));
+    body.push(&Statement::Assign(1, read));
+    let wider = Rvalue::TruncatingCast(tag, WORD, Copy(1));
+    body.push(&Statement::Assign(2, wider));
+    body.push(&Statement::Return(Copy(2)));
+    function(false, &[tag, WORD], WORD, &body)
+}
+
+fn program(tag: IntTy, mask: u64) -> Program {
+    let (mut body, status, read) = (BodyBuf::new(), Ty::Int(IntTy::U8), ItemId::root("read"));
+    for variant in 0..DISCRIMINANTS.len() {
+        let made = Rvalue::Construct(Ty::Term(0), variant as u32, List::empty());
+        body.push(&Statement::Assign(0, made));
+        let callee = FunctionRef::Function(read, List::empty());
+        body.push(&Statement::Call(1, callee, List::new(&[Copy(0)])));
+
+        let expected = Constant(WORD, DISCRIMINANTS[variant].cast_unsigned() & mask);
+        let same = Rvalue::Binary(BinaryOp::Eq, WORD, Copy(1), expected);
+        body.push(&Statement::Assign(2, same));
+        let mut aborts = BodyBuf::new();
+        aborts.push(&Statement::Abort(AbortKind::UserAbort));
+        body.push_cond(Copy(2), &mut BodyBuf::new(), &mut aborts);
+    }
+    body.push(&Statement::Return(Constant(status, 0)));
+
+    let main = function(true, &[WORD, Ty::Bool], status, &body);
+    Program {
+        functions: vec![(Fixed::Main.id(), main), (read, reader(Ty::Int(tag)))],
+        declarations: vec![(ItemId::root("E"), declaration())],
+    }
+}
+
+fn main() {
+    let mut flat = Flat {
+        backend: flat::Backend::new(),
+        declined: 0,
+    };
+    for (name, tag, mask) in [
+        ("signed", IntTy::I16, u64::MAX),
+        ("unsigned", IntTy::U16, 0xffff),
+    ] {
+        save(name, executable(&program(tag, mask), true, &mut flat));
+    }
+    println!("declined: {}", flat.declined);
+}

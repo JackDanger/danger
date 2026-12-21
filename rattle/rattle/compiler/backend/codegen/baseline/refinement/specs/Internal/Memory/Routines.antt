@@ -1,0 +1,268 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of `src/memory/routines.rt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, Nothing, RefersToLabel, WithLabel, ◌▹◌
+from Rattle.assembler.specs.Machine use byte_count
+from Rattle.x64_refinement.specs.Instructions use
+    AboveOrEqual, Add, Address, Alu, And, Below, Bits, Bits16, Bits32, Bits64, Bits8,
+    ClearHighHalves, Cmov, Cmp, Equal, EqualWide, Imm, Imul, Instruction, Jump, JumpIf, Lea, Load,
+    LoadWide, Mem, Mov, MovAbs, NotEqual, Rax, Rcx, Rdi, Rdx, Reg, Ret, Rsi, Shift, ShiftImm, Shl,
+    Shr, SignsWide, SpreadWide, Store, StoreWide, Sub, ToXmm, Tzcnt, Width, Xmm0, ZeroExtend
+from Rattle.x64_refinement.specs.Internal.Codegen use JumpWhen, small
+from Rattle.x64_refinement.specs.Internal.Frame use above, below, minus
+from Rattle.x64_refinement.specs.Internal.Number.Float use FloatRemainder, SetBit
+from RattleIeee.Float use binary32, binary64
+
+pub data Way : Type 0 where
+  up down fill : Way
+
+pub data Piece : Type 0 where
+  narrow : Width → Piece
+  wide : Piece
+
+abbrev pub piece_bytes : Piece → ℕ
+piece_bytes (narrow w) = byte_count w
+piece_bytes wide = 32
+
+abbrev pub read_piece : Piece → Address → Instruction
+read_piece (narrow w) from = Load Rax w from
+read_piece wide from = LoadWide from
+
+abbrev pub write_piece : Piece → Address → Instruction
+write_piece (narrow w) to = Store w to Rax
+write_piece wide to = StoreWide to
+
+abbrev pub Step : Way → Piece → (done : ℕ) → Fragment
+Step up p done = Is (read_piece p (above Rsi done)) ▹ Is (write_piece p (above Rdi done))
+Step down p done =
+    Is (read_piece p (below Rsi (done + piece_bytes p)))
+    ▹ Is (write_piece p (below Rdi (done + piece_bytes p)))
+Step fill p done = Is (write_piece p (above Rdi done))
+
+abbrev pub Steps : Way → Piece → (count done : ℕ) → Fragment
+Steps _ _ zero _ = Nothing
+Steps way p (suc count) done = Step way p done ▹ Steps way p count (done + piece_bytes p)
+
+abbrev pub MovesOn : Way → (bytes : ℕ) → Fragment
+MovesOn up bytes = Is (Lea Rdi (above Rdi bytes)) ▹ Is (Lea Rsi (above Rsi bytes))
+MovesOn down bytes = Is (Lea Rdi (below Rdi bytes)) ▹ Is (Lea Rsi (below Rsi bytes))
+MovesOn fill bytes = Is (Lea Rdi (above Rdi bytes))
+
+abbrev pub Advance : Way → (bytes : ℕ) → Fragment
+Advance way bytes = MovesOn way bytes ▹ Is (Lea Rdx (below Rdx bytes))
+
+abbrev pub WhileFits : Way → Piece → (count : ℕ) → Fragment
+WhileFits way p count = WithLabel λ start. WithLabel λ finished.
+    Binds start
+    ▹ JumpWhen Rdx Below (small (count * piece_bytes p)) finished
+    ▹ Steps way p count 0
+    ▹ Advance way (count * piece_bytes p)
+    ▹ RefersToLabel Jump start
+    ▹ Binds finished
+
+abbrev pub UntilAligned : Way → Width → (mask : ℕ) → Fragment
+UntilAligned way w mask = WithLabel λ start. WithLabel λ finished.
+    Binds start
+    ▹ JumpWhen Rdx Below (small (byte_count w)) finished
+    ▹ Is (Mov Rcx (Reg Rdi))
+    ▹ Is (Alu And Rcx (small mask))
+    ▹ RefersToLabel (JumpIf Equal) finished
+    ▹ Step way (narrow w) 0
+    ▹ Advance way (byte_count w)
+    ▹ RefersToLabel Jump start
+    ▹ Binds finished
+
+abbrev pub AlignLong : Way → Fragment
+AlignLong way = WithLabel λ short.
+    JumpWhen Rdx Below (small 4096) short
+    ▹ UntilAligned way Bits8 7
+    ▹ UntilAligned way Bits64 31
+    ▹ Binds short
+
+abbrev pub Align : Way → Fragment
+Align down = WithLabel λ skip.
+    Is (Mov Rcx (Reg Rsi))
+    ▹ Is (Alu And Rcx (small 31))
+    ▹ RefersToLabel (JumpIf Equal) skip
+    ▹ AlignLong down
+    ▹ Binds skip
+Align way = AlignLong way
+
+abbrev pub Spread : Way → Fragment
+Spread fill = Is (ToXmm Xmm0 Rax) ▹ Is (SpreadWide Xmm0)
+Spread _ = Nothing
+
+abbrev pub WidePieces : Way → Fragment
+WidePieces way = WithLabel λ few.
+    JumpWhen Rdx Below (small 32) few
+    ▹ Align way
+    ▹ Spread way
+    ▹ WhileFits way wide 4
+    ▹ WhileFits way wide 1
+    ▹ Is ClearHighHalves
+    ▹ Binds few
+
+abbrev pub AllBytes : Way → Fragment
+AllBytes way =
+    WidePieces way
+    ▹ WhileFits way (narrow Bits64) 1
+    ▹ WhileFits way (narrow Bits32) 1
+    ▹ WhileFits way (narrow Bits8) 1
+    ▹ Is Ret
+
+abbrev pub BothEnds : Width → Fragment
+BothEnds w = WithLabel λ fewer.
+    JumpWhen Rdx Below (small (byte_count w)) fewer
+    ▹ Is (Load Rax w (above Rsi 0))
+    ▹ Is (Alu Add Rsi (Reg Rdx))
+    ▹ Is (Load Rcx w (below Rsi (byte_count w)))
+    ▹ Is (Store w (above Rdi 0) Rax)
+    ▹ Is (Alu Add Rdi (Reg Rdx))
+    ▹ Is (Store w (below Rdi (byte_count w)) Rcx)
+    ▹ Is Ret
+    ▹ Binds fewer
+
+abbrev pub FewBytes : Fragment
+FewBytes = WithLabel λ many.
+    JumpWhen Rdx AboveOrEqual (small 17) many
+    ▹ BothEnds Bits64
+    ▹ BothEnds Bits32
+    ▹ BothEnds Bits16
+    ▹ BothEnds Bits8
+    ▹ Is Ret
+    ▹ Binds many
+
+abbrev pub CopyRoutine : Fragment
+CopyRoutine = WithLabel λ downward.
+    FewBytes
+    ▹ Is (Mov Rax (Reg Rdi))
+    ▹ Is (Alu Sub Rax (Reg Rsi))
+    ▹ JumpWhen Rax Below (Reg Rdx) downward
+    ▹ AllBytes up
+    ▹ Binds downward
+    ▹ Is (Alu Add Rdi (Reg Rdx))
+    ▹ Is (Alu Add Rsi (Reg Rdx))
+    ▹ AllBytes down
+
+abbrev pub FillRoutine : Fragment
+FillRoutine = Is (MovAbs Rax 0x0101010101010101) ▹ Is (Imul Rax (Reg Rsi)) ▹ AllBytes fill
+
+abbrev pub UnlessEqual : (ahead : ℕ) → Label → Fragment
+UnlessEqual ahead to =
+    Is (Load Rax Bits64 (above Rdi ahead)) ▹ JumpWhen Rax NotEqual (Mem (above Rsi ahead)) to
+
+-- A block is four words.
+abbrev pub IfBlockFits : Label → Fragment
+IfBlockFits to = JumpWhen Rdx AboveOrEqual (small 32) to
+
+abbrev pub PassBlock : Label → Fragment
+PassBlock to =
+    UnlessEqual 0 to ▹ UnlessEqual 8 to ▹ UnlessEqual 16 to ▹ UnlessEqual 24 to ▹ Advance up 32
+
+abbrev pub UnlessSame : (ahead : ℕ) → Label → Fragment
+UnlessSame ahead to =
+    Is (LoadWide (above Rdi ahead))
+    ▹ Is (EqualWide (above Rsi ahead))
+    ▹ Is (SignsWide Rax)
+    ▹ JumpWhen Rax NotEqual (small 15) to
+
+abbrev pub PassFour : Label → Fragment
+PassFour to =
+    UnlessSame 0 to ▹ UnlessSame 32 to ▹ UnlessSame 64 to ▹ UnlessSame 96 to ▹ Advance up 128
+
+abbrev pub PassMany : Fragment
+PassMany = WithLabel λ few. WithLabel λ start. WithLabel λ finished.
+    JumpWhen Rdx Below (small 160) few
+    ▹ Binds start
+    ▹ PassFour finished
+    ▹ JumpWhen Rdx AboveOrEqual (small 160) start
+    ▹ Binds finished
+    ▹ Is ClearHighHalves
+    ▹ Binds few
+
+abbrev pub PassEqual : Width → (short differ : Label) → Fragment
+PassEqual w short differ =
+    JumpWhen Rdx Below (small (byte_count w)) short
+    ▹ Is (Load Rax w (above Rdi 0))
+    ▹ Is (Load Rcx w (above Rsi 0))
+    ▹ JumpWhen Rax NotEqual (Reg Rcx) differ
+    ▹ Advance up (byte_count w)
+
+abbrev pub LastWord : (differ : Label) → Fragment
+LastWord differ =
+    Is (Alu Add Rdi (Reg Rdx))
+    ▹ Is (Alu Add Rsi (Reg Rdx))
+    ▹ Is (Load Rax Bits64 (below Rdi 8))
+    ▹ Is (Load Rcx Bits64 (below Rsi 8))
+    ▹ JumpWhen Rax NotEqual (Reg Rcx) differ
+
+abbrev pub WhileEqual : (differ : Label) → Fragment
+WhileEqual differ = WithLabel λ start. WithLabel λ finished.
+    Binds start
+    ▹ PassEqual Bits64 finished differ
+    ▹ JumpWhen Rdx AboveOrEqual (small 9) start
+    ▹ LastWord differ
+    ▹ Is (Mov Rax (small 0))
+    ▹ Is Ret
+    ▹ Binds finished
+
+abbrev pub OnceEqual : Width → (differ : Label) → Fragment
+OnceEqual w differ = WithLabel λ short. PassEqual w short differ ▹ Binds short
+
+abbrev pub DifferingBytes : Fragment
+DifferingBytes =
+    Is (Mov Rdx (Reg Rcx))
+    ▹ Is (Alu Sub Rcx (Reg Rax))
+    ▹ Is (Bits Tzcnt Rcx Rcx)
+    ▹ Is (ShiftImm Shr Rcx 3)
+    ▹ Is (ShiftImm Shl Rcx 3)
+    ▹ Is (Shift Shr Rax)
+    ▹ Is (Shift Shr Rdx)
+    ▹ Is (ZeroExtend Rax Bits8)
+    ▹ Is (ZeroExtend Rdx Bits8)
+    ▹ Is (Mov Rcx (Reg Rdx))
+
+-- Leaves -1, 0 or 1 in `rax`, by how it compares with `rcx`.
+abbrev pub OrderWords : Fragment
+OrderWords =
+    Is (Alu Cmp Rax (Reg Rcx))
+    ▹ SetBit NotEqual
+    ▹ Is (Mov Rcx (Imm (minus 1)))
+    ▹ Is (Cmov Below Rax Rcx)
+
+abbrev pub CompareRoutine : Fragment
+CompareRoutine = WithLabel λ blocks. WithLabel λ words. WithLabel λ differ. WithLabel λ many.
+    IfBlockFits many
+    ▹ Binds words
+    ▹ WhileEqual differ
+    ▹ OnceEqual Bits32 differ
+    ▹ OnceEqual Bits16 differ
+    ▹ OnceEqual Bits8 differ
+    ▹ Is (Mov Rax (small 0))
+    ▹ Is Ret
+    ▹ Binds differ
+    ▹ DifferingBytes
+    ▹ OrderWords
+    ▹ Is Ret
+    ▹ Binds many
+    ▹ PassMany
+    ▹ Binds blocks
+    ▹ PassBlock words
+    ▹ IfBlockFits blocks
+    ▹ RefersToLabel Jump words
+
+-- From `src/number/remainder.rt`.
+abbrev pub RemainderRoutine : Fragment
+RemainderRoutine = WithLabel λ narrow.
+    Is (Mov Rax (Reg Rdi))
+    ▹ Is (Mov Rcx (Reg Rsi))
+    ▹ JumpWhen Rdx Equal (small 0) narrow
+    ▹ FloatRemainder binary64
+    ▹ Is Ret
+    ▹ Binds narrow
+    ▹ FloatRemainder binary32
+    ▹ Is Ret

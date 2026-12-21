@@ -1,0 +1,374 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finding a binding by its key.
+
+ghost { from Rattle.base.specs.ItemIndex use positions };
+ghost { from native.List use get_or as slice_index_or };
+
+use super::{Binding, Names, Shared};
+use base::{ItemId, ItemIndex};
+use std::marker::Model;
+use std::mem::replace;
+use std::sync::Arc;
+
+/// Contracts see how many of the crate's own it has.
+#[derive(Drop)]
+pub(super) struct Index {
+    shared: Vec<Shared>,
+    own: Vec<Binding>,
+    /// One for each of `own`. A `_` has none.
+    keys: Vec<Option<ItemId>>,
+    /// The positions count through `shared` and then `own`.
+    by_key: ItemIndex,
+    /// It counts for each key that has no position here, and isn't forgotten.
+    below: Option<Arc<Below>>,
+    forgotten: Vec<ItemId>,
+    ghost invariant: {
+        (length keys ≡ length own)
+          × ((key position : ℕ)
+              → positions by_key key ≡ Some position
+              → (position < length shared + length keys)
+                × (length shared ≤ position
+                    → slice_index_or keys (position - length shared) None
+                      ≡ Some key))
+    },
+}
+
+/// Those of the libraries that many crates load first.
+#[derive(Drop)]
+struct Below {
+    shared: Vec<Shared>,
+    by_key: ItemIndex,
+    ghost invariant: {
+        (key position : ℕ) → positions by_key key ≡ Some position → position < length shared
+    },
+}
+
+impl Model for Index {
+    ghost Value = { ℕ };
+
+    ghost Index = {
+        λ shared own keys by_key below forgotten. length own
+    };
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Place<'a> {
+    Shared(&'a Shared),
+    Own(&'a Binding),
+}
+
+impl Index {
+    pub(super) fn new() -> Self
+        ensures { result ≡ 0 }
+    {
+        Index {
+            shared: Vec::new(),
+            own: Vec::new(),
+            keys: Vec::new(),
+            by_key: ItemIndex::new(),
+            below: None,
+            forgotten: Vec::new(),
+        }
+    }
+
+    /// The same, in a form that is cheap to copy.
+    pub(super) fn into_shared(self) -> Self
+        requires { self ≡ 0 }
+        ensures { result ≡ 0 }
+    {
+        if self.below.is_some() {
+            return self;
+        }
+        let Index { shared, by_key, .. } = self;
+        let mut index = Index::new();
+        index.below = Some(Arc::new(Below { shared, by_key }));
+        index
+    }
+
+    /// A copy for many look-ups has all in one table.
+    pub(super) fn copy_shared(&self, additional: usize, is_for_many: bool) -> Self
+        requires { self.now ≡ 0 }
+        ensures { result ≡ 0 }
+    {
+        if is_for_many
+            && self.shared.is_empty()
+            && self.forgotten.is_empty()
+            && let Some(below) = &self.below
+        {
+            return below.copy(additional);
+        }
+        Index {
+            shared: copied(self.shared.as_slice(), additional),
+            own: Vec::new(),
+            keys: Vec::new(),
+            by_key: self.by_key.copy_with_room(additional),
+            below: self.below.clone(),
+            forgotten: self.forgotten.clone(),
+        }
+    }
+
+    pub(super) fn reserve(&mut self, additional: usize)
+        ensures { self.new ≡ self.old }
+    {
+        self.by_key.reserve(additional);
+        self.own.reserve(additional);
+        self.keys.reserve(additional);
+    }
+
+    pub(super) fn own(&self) -> &[Binding]
+        ensures { length result.now ≡ self.now }
+    {
+        &self.own
+    }
+
+    pub(super) fn into_own(self) -> Vec<Binding> {
+        let Index { own, .. } = self;
+        own
+    }
+
+    #[inline]
+    pub(super) fn find(&self, key: ItemId) -> Option<Place<'_>> {
+        let Some(position) = self.by_key.get(key) else {
+            return Some(Place::Shared(self.find_below(key)?));
+        };
+        if position >= self.shared.len() {
+            return Some(Place::Own(&self.own[position - self.shared.len()]));
+        }
+        Some(Place::Shared(&self.shared[position]))
+    }
+
+    #[inline(always)]
+    fn find_below(&self, key: ItemId) -> Option<&Shared> {
+        let found = self.below.as_ref()?.find(key)?;
+        (!self.forgotten.contains(&key)).then_some(found)
+    }
+
+    /// Says whether the key was free.
+    pub(super) fn share(&mut self, key: ItemId, shared: Shared) -> bool
+        requires { self.old ≡ 0 }
+        ensures { self.new ≡ 0 }
+    {
+        if self.by_key.get(key).is_some() || self.find_below(key).is_some() {
+            return false;
+        }
+        self.by_key.insert(key, self.shared.len());
+        self.shared.push(shared);
+        true
+    }
+
+    /// Says whether the key was free.
+    pub(super) fn push_named(&mut self, key: ItemId, binding: Binding) -> bool {
+        if self.by_key.get(key).is_some() || self.find_below(key).is_some() {
+            return false;
+        }
+        self.by_key.insert(key, self.shared.len() + self.own.len());
+        self.keys.push(Some(key));
+        self.own.push(binding);
+        true
+    }
+
+    pub(super) fn push_unnamed(&mut self, binding: Binding) {
+        self.keys.push(None);
+        self.own.push(binding);
+    }
+
+    pub(super) fn remove(&mut self, key: ItemId) {
+        let first = self.shared.len();
+        match self.by_key.get(key) {
+            Some(position) if position >= first => self.remove_at(position - first),
+            _ => self.forget(key),
+        }
+    }
+
+    fn forget(&mut self, key: ItemId) {
+        if self.find_below(key).is_some() {
+            self.forgotten.push(key);
+        }
+        self.by_key.remove(key);
+    }
+
+    /// The last one takes its place.
+    pub(super) fn remove_at(&mut self, index: usize)
+        requires { index < self.old }
+    {
+        let last = self.own.len() - 1;
+        let moved = key_at(&self.keys, last);
+        self.own.swap(index, last);
+        self.pop();
+        if index < last {
+            self.set_key(index, moved);
+        }
+    }
+
+    fn set_key(&mut self, index: usize, key: Option<ItemId>)
+        requires { index < self.old }
+    {
+        clear(&mut self.by_key, key_at(&self.keys, index));
+        put(&mut self.keys, index, key);
+        point(&mut self.by_key, key, self.shared.len() + index);
+    }
+
+    pub(super) fn pop(&mut self)
+        requires { 0 < self.old }
+        ensures { self.new + 1 ≡ self.old }
+    {
+        let last = self.own.len() - 1;
+        clear(&mut self.by_key, key_at(&self.keys, last));
+        shorten(&mut self.keys);
+        self.own.truncate(last);
+    }
+}
+
+impl Below {
+    fn copy(&self, additional: usize) -> Index
+        ensures { result ≡ 0 }
+    {
+        Index {
+            shared: copied(self.shared.as_slice(), additional),
+            own: Vec::new(),
+            keys: Vec::new(),
+            by_key: self.by_key.copy_with_room(additional),
+            below: None,
+            forgotten: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn find(&self, key: ItemId) -> Option<&Shared> {
+        Some(&self.shared[self.by_key.get(key)?])
+    }
+}
+
+impl Names {
+    /// The same as [`Self::all`], without the libraries before this one.
+    pub(crate) fn all_from(&self, first: usize) -> Vec<&Binding> {
+        let mut all = Vec::new();
+        for number in first..self.libraries.len() {
+            for &(key, _) in &self.libraries[number].named {
+                if let Some(binding) = self.if_from(number, key) {
+                    all.push(binding);
+                }
+            }
+        }
+        for binding in self.index.own() {
+            all.push(binding);
+        }
+        all
+    }
+
+    /// Those among [`Self::all_from`], and each library's own copy of them.
+    pub(crate) fn modules_and_macros(&self, first: usize) -> Vec<&Binding> {
+        let mut found = Vec::new();
+        for library in self.libraries.iter().skip(first) {
+            for &position in &library.on_macro_paths {
+                found.extend(library.bindings.as_slice().get(position));
+            }
+        }
+        for binding in self.index.own() {
+            if binding.is_module_or_macro() {
+                found.push(binding);
+            }
+        }
+        found
+    }
+
+    /// Call this before `copy_libraries`.
+    pub(crate) fn share_libraries(&mut self)
+        requires { self.old.index ≡ 0 }
+        ensures { self.new.index ≡ 0 }
+    {
+        self.index = replace(&mut self.index, Index::new()).into_shared();
+    }
+
+    /// For another crate, which loads the same libraries first.
+    pub(crate) fn copy_libraries(&self, root: ItemId, additional: usize, is_large: bool) -> Names
+        requires { self.now.index ≡ 0 }
+        ensures { result.index ≡ 0 }
+    {
+        let mut names = Names::new(root);
+        names.dependencies = self.dependencies.clone();
+        names.prelude = self.prelude;
+        names.libraries = self.libraries.clone();
+        names.start = self.start.clone();
+        names.index = self.index.copy_shared(additional, is_large);
+        names
+    }
+}
+
+impl Shared {
+    fn copy(&self) -> Shared {
+        Shared {
+            names: self.names.clone(),
+            library: self.library,
+            position: self.position,
+        }
+    }
+}
+
+fn copied(all: &[Shared], additional: usize) -> Vec<Shared>
+    ensures { length result ≡ length all.now }
+{
+    let mut copy = Vec::with_capacity(all.len().saturating_add(additional));
+    for index in 0..all.len() {
+        copy.push(all[index].copy());
+    }
+    copy
+}
+
+fn point(by_key: &mut ItemIndex, key: Option<ItemId>, position: usize)
+    ensures {
+        (id : ℕ)
+        → (key ≡ Some id → positions by_key.new id ≡ Some position)
+          × (key ≢ Some id → positions by_key.new id ≡ positions by_key.old id)
+    }
+{
+    if let Some(id) = key {
+        by_key.insert(id, position);
+    }
+}
+
+fn clear(by_key: &mut ItemIndex, key: Option<ItemId>)
+    ensures {
+        (id position : ℕ)
+        → positions by_key.new id ≡ Some position
+        → (key ≢ Some id) × (positions by_key.old id ≡ Some position)
+    }
+{
+    if let Some(id) = key {
+        by_key.remove(id);
+    }
+}
+
+fn put(keys: &mut Vec<Option<ItemId>>, index: usize, key: Option<ItemId>)
+    requires { index < length keys.old }
+    ensures length { length keys.new ≡ length keys.old }
+    ensures put { slice_index_or keys.new index None ≡ key }
+    ensures others {
+        (k : ℕ)
+        → k ≢ index
+        → slice_index_or keys.new k None ≡ slice_index_or keys.old k None
+    }
+{
+    keys[index] = key;
+}
+
+fn shorten(keys: &mut Vec<Option<ItemId>>)
+    requires { 0 < length keys.old }
+    ensures length { length keys.new + 1 ≡ length keys.old }
+    ensures others {
+        (k : ℕ)
+        → k < length keys.new
+        → slice_index_or keys.new k None ≡ slice_index_or keys.old k None
+    }
+{
+    keys.truncate(keys.len() - 1);
+}
+
+fn key_at(keys: &[Option<ItemId>], index: usize) -> Option<ItemId>
+    requires { index < length keys.now }
+    ensures { result ≡ slice_index_or keys.now index None }
+{
+    keys[index]
+}

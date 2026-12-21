@@ -1,0 +1,633 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading and rewriting the bytes that an atomic access aims at.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, atomic, atomic_load, atomic_store, compare_exchange, on_world, update,
+    update_if, wait
+from RattleFunction.Agreement use Encodes, has_byte, is_real
+use RattleFunction.Operations
+from RattleFunction.Operations use at_builtin, atomic_access, resumed
+from RattleFunction.Processor use Access, Rights, Setting, atomic, reads, updates, writes
+from RattleFunction.Proofs.Blocks use by_test, load_reads, when_done
+from RattleLanguage.Bytes use
+    Bytes, Range, byte_number, from_offset, in_range, is_inside, overlap, overwrite, range,
+    read_digits, read_number
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
+from RattleLanguage.Syntax use Ordering, acquire_release, seq_cst
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, byte, uninit
+from RattleMachine.History use message_at_age, messages_at
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use
+    World, access_at, atomic_answer, before_seq_cst, may_write, needs_a_number, perform,
+    perform_atomic, skips_nothing_fenced, written
+from RattleMemory.Memory use
+    Block, Memory, ThreadId, access, block_id, load_bytes, store_bytes, write_block
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use
+    Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleThreads.Buffers use
+    Action, Patch, Permits, lets_read, lets_write, loads, locks, patched, stores, written_by
+from RattleThreads.Proofs.Sharing.Blocks use
+    Becomes, KeepsReal, Replaces, SameShape, becomes_each, block_at, block_cases, block_found_at,
+    clear_of_holes, encodes_grows, own_view, same_own_view, set_replaces, shape_has, some_has
+from RattleThreads.Proofs.Sharing.Space use both_true
+from RattleThreads.Runs use is_update
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Memories that differ only in what their real blocks hold
+
+pub record Alike (memory after : Memory) : Type 0 where
+  pub shape : (id : BlockId) → SameShape (block_at memory id) (block_at after id)
+  pub view : (setting : Setting) (id : BlockId)
+      → own_view setting (block_at after id) ≡ own_view setting (block_at memory id)
+
+pub alike_itself : (memory : Memory) → Alike memory memory
+alike_itself _ = record {
+  shape = λ _. record { kind = refl; addresses = refl; live = refl; writable = refl; holes = refl };
+  view = λ _ _. refl;
+}
+
+pub alike_back : {a b : Memory} → Alike a b → Alike b a
+alike_back it = record {
+  shape = λ id.
+      let same = it.shape id in
+      record {
+        kind = sym same.kind;
+        addresses = sym same.addresses;
+        live = sym same.live;
+        writable = sym same.writable;
+        holes = sym same.holes;
+      };
+  view = λ setting id. sym (it.view setting id);
+}
+
+pub alike_then : {a b c : Memory} → Alike a b → Alike b c → Alike a c
+alike_then first second = record {
+  shape = λ id.
+      let one = first.shape id in
+      let two = second.shape id in
+      record {
+        kind = two.kind ∙ one.kind;
+        addresses = two.addresses ∙ one.addresses;
+        live = two.live ∙ one.live;
+        writable = two.writable ∙ one.writable;
+        holes = two.holes ∙ one.holes;
+      };
+  view = λ setting id. second.view setting id ∙ first.view setting id;
+}
+
+mod _ {memory after : Memory} (alike : Alike memory after) where
+  pub alike_real : KeepsReal memory after
+  alike_real id real =
+      (λ i. is_real (record (block_at memory id) { addresses = (alike.shape id).addresses i }))
+      ∙ real
+
+  pub alike_encodes : (Describes : Provenance → Type 0) (it : Byte) (actual : ℕ)
+      → Encodes Describes memory it actual
+      → Encodes Describes after it actual
+  alike_encodes Describes = encodes_grows {Old = Describes} memory after (λ _ it. it) alike_real
+
+  pub alike_becomes : (setting : Setting) (bytes new_bytes : ℕ → ℕ)
+      → ((address : ℕ)
+          → (new_bytes address ≡ bytes address)
+            ⊎ ((id : BlockId) × (has_byte address (block_at after id) ≡ true)))
+      → Becomes setting memory bytes after new_bytes
+  alike_becomes setting _ _ each =
+      becomes_each setting (λ id _. ((alike.shape id).kind, (alike.shape id).addresses))
+        (alike.view setting)
+        λ address private. elim (each address) [
+          | inl same ↦ same
+          | inr (id, has) ↦ absurd (
+              grind_qf only (private,
+                some_has memory id address (sym (shape_has (alike.shape id) address) ∙ has)))
+        ]
+
+-- ## One word
+
+pub record Aims (memory : Memory) (pointer : Pointer) (size : ℕ) (id : BlockId) : Type 0 where
+  pub has_block : block_id pointer ≡ some id
+  pub has_size : eqb size 0 ≡ false
+  pub is_aligned : eqb (pointer.address % size) 0 ≡ true
+  pub is_within :
+      (block_at memory id).live
+        && is_inside (range pointer.address size) (block_at memory id).addresses
+      ≡ true
+  pub is_whole : any (overlap (range pointer.address size)) (block_at memory id).holes ≡ false
+
+abbrev pub word_in : Range → (contents : ℕ → Byte) → Bytes
+word_in part contents = overwrite (range 0 part.size) (from_offset part.start contents) λ _. uninit
+
+pub word_in_at : (part : Range) (contents : ℕ → Byte) (address : ℕ)
+    → in_range part address ≡ true
+    → word_in part contents (address - part.start) ≡ contents address
+word_in_at part contents address inside =
+    let within : in_range (range 0 part.size) (address - part.start) ≡ true =
+      grind_qf only inside in
+    rw within (ap contents (grind_qf only inside))
+
+pub word_in_overwritten : (part : Range) (new contents : ℕ → Byte)
+    → ((i : ℕ) → part.size ≤ i → new i ≡ uninit)
+    → word_in part (overwrite part new contents) ≡ new
+word_in_overwritten part new contents beyond = λ j i. each i j
+  where
+    each : (i : ℕ) → word_in part (overwrite part new contents) i ≡ new i
+    each i =
+        by_test (in_range (range 0 part.size) i)
+          (λ within.
+            rw within
+              (overwrite_inside part new contents (i - 0) (grind_qf only within) ∙ ap new omega))
+          λ outside. rw outside (sym (beyond i (grind_qf only outside)))
+
+abbrev pub rewritten : Memory → BlockId → Range → Bytes → Memory
+rewritten memory id part new =
+    set memory id
+      (record (block_at memory id) { contents = overwrite part new (block_at memory id).contents })
+
+pub load_aims : (memory : Memory) (pointer : Pointer) (size : ℕ)
+    → eqb size 0 ≡ false
+    → ¬ (load_bytes memory pointer size size ≡ undefined)
+    → (id : BlockId) × Aims memory pointer size id
+load_aims memory pointer size has_size defined = by_result _ refl
+  where
+    by_result : (result : Result Bytes)
+        → load_bytes memory pointer size size ≡ result
+        → (id : BlockId) × Aims memory pointer size id
+    by_result undefined never = absurd (defined never)
+    by_result impossible never = absurd (grind_qf only never)
+    by_result (done loaded) went =
+        let found = load_reads memory pointer size size loaded (grind_qf only has_size) went in
+        (found.0,
+          record {
+            has_block = found.2.0;
+            is_whole =
+                (λ i.
+                  any (overlap (range pointer.address size))
+                    (block_found_at memory found.0 found.2.1 i).holes)
+                ∙ found.2.3;
+            has_size = has_size;
+            is_aligned =
+                by_test (eqb (pointer.address % size) 0) (λ it. it)
+                  λ misaligned. absurd (defined (rw misaligned));
+            is_within =
+                ap (λ (it : Block). it.live && is_inside (range pointer.address size) it.addresses)
+                  (block_found_at memory found.0 found.2.1)
+                ∙ found.2.2;
+          })
+
+mod _ {memory : Memory} {pointer : Pointer} {size : ℕ} {id : BlockId}
+    (aims : Aims memory pointer size id) where
+  pub aimed_block : (get_elem? memory id ≡ some (block_at memory id)) × id < length memory
+  aimed_block = elim (block_cases memory id) [
+    | inl found ↦ found
+    | inr (_, unknown, _) ↦ absurd (false≢true
+          (sym (λ i. (unknown i).live) ∙ (both_true (block_at memory id).live _ aims.is_within).0))
+  ]
+
+  access_aimed : access memory pointer size ≡ done (id, block_at memory id)
+  access_aimed = rw (aims.has_block, aimed_block.0, aims.is_within, aims.is_whole)
+
+  pub load_aimed :
+      load_bytes memory pointer size size
+      ≡ done (word_in (range pointer.address size) (block_at memory id).contents)
+  load_aimed i =
+      require (aims.is_aligned i)
+      >> cond (aims.has_size i) (done λ _. uninit)
+          (access_aimed i >>= λ found. done (word_in (range pointer.address size) found.1.contents))
+
+  pub store_aimed : (new : Bytes)
+      → store_bytes memory pointer size size new ≡ (
+          require (block_at memory id).writable
+          >> done (rewritten memory id (range pointer.address size) new))
+  store_aimed new i =
+      require (aims.is_aligned i)
+      >> cond (aims.has_size i) (done memory)
+          (access_aimed i >>= write_block memory pointer size new)
+
+  pub aims_alike : {after : Memory} → Alike memory after → Aims after pointer size id
+  aims_alike alike = record {
+    has_block = aims.has_block;
+    is_whole =
+        (λ i. any (overlap (range pointer.address size)) ((alike.shape id).holes i))
+        ∙ aims.is_whole;
+    has_size = aims.has_size;
+    is_aligned = aims.is_aligned;
+    is_within =
+        (λ i.
+          (alike.shape id).live i
+          && is_inside (range pointer.address size) ((alike.shape id).addresses i))
+        ∙ aims.is_within;
+  }
+
+  pub rewritten_replaces : (new : Bytes)
+      → Replaces memory id
+          (record (block_at memory id) {
+            contents = overwrite (range pointer.address size) new (block_at memory id).contents;
+          })
+          (rewritten memory id (range pointer.address size) new)
+  rewritten_replaces _ = set_replaces memory id _ aimed_block.1
+
+  pub rewritten_here : (new : Bytes)
+      → (block_at (rewritten memory id (range pointer.address size) new) id).contents
+        ≡ overwrite (range pointer.address size) new (block_at memory id).contents
+  rewritten_here new = elim ((rewritten_replaces new).at id) [
+    | inl (_, is_new) ↦ λ i. (is_new i).contents
+    | inr (differs, _) ↦ absurd (differs refl)
+  ]
+
+  pub rewritten_exposed : (new : Bytes) (other : BlockId)
+      → (block_at (rewritten memory id (range pointer.address size) new) other).exposed
+        ≡ (block_at memory other).exposed
+  rewritten_exposed new other = elim ((rewritten_replaces new).at other) [
+    | inl (same, is_new) ↦ (λ i. (is_new i).exposed) ∙ sym λ i. (block_at memory (same i)).exposed
+    | inr (_, is_old) ↦ λ i. (is_old i).exposed
+  ]
+
+  mod _ (real : is_real (block_at memory id) ≡ true) where
+    pub aimed_has : (address : ℕ)
+        → in_range (range pointer.address size) address ≡ true
+        → has_byte address (block_at memory id) ≡ true
+    aimed_has address inside = grind_qf only (inside, real, aims.is_within,
+        clear_of_holes (block_at memory id).holes (range pointer.address size) address aims.is_whole
+          inside)
+
+    mod _ (new : Bytes) where
+      abbrev after : Memory
+      after = rewritten memory id (range pointer.address size) new
+
+      rewritten_shape : (other : BlockId) → SameShape (block_at memory other) (block_at after other)
+      rewritten_shape other = elim ((rewritten_replaces new).at other) [
+        | inl (same, is_new) ↦
+            subst (λ it. SameShape (block_at memory it) (block_at after other)) (sym same)
+              (record {
+                kind = λ i. (is_new i).kind;
+                addresses = λ i. (is_new i).addresses;
+                live = λ i. (is_new i).live;
+                writable = λ i. (is_new i).writable;
+                holes = λ i. (is_new i).holes;
+              })
+        | inr (_, is_old) ↦ record {
+          kind = λ i. (is_old i).kind;
+          addresses = λ i. (is_old i).addresses;
+          live = λ i. (is_old i).live;
+          writable = λ i. (is_old i).writable;
+          holes = λ i. (is_old i).holes;
+        }
+      ]
+
+      pub rewritten_alike : Alike memory after
+      rewritten_alike = record {
+        shape = rewritten_shape;
+        view = λ setting other. same_own_view setting _ _ (rewritten_shape other) λ _ hidden.
+            elim ((rewritten_replaces new).at other) [
+              | inl (same, _) ↦ absurd (false≢true
+                    (sym hidden ∙ ap (λ it. is_real (block_at memory it)) same ∙ real))
+              | inr (_, is_old) ↦ is_old
+            ];
+      }
+
+      pub rewritten_byte : (other : BlockId) (address : ℕ)
+          → (in_range (range pointer.address size) address ≡ true → other ≡ id)
+          → ((in_range (range pointer.address size) address ≡ true)
+              × ((block_at after other).contents address ≡ new (address - pointer.address)))
+            ⊎ ((in_range (range pointer.address size) address ≡ false)
+                × ((block_at after other).contents address
+                    ≡ (block_at memory other).contents address))
+      rewritten_byte other address only_there =
+          by_test (in_range (range pointer.address size) address)
+            (λ inside. inl (inside,
+              ap (λ it. (block_at after it).contents address) (only_there inside)
+                ∙ (λ i. rewritten_here new i address)
+                ∙ rw inside))
+            λ outside. inr (outside,
+              elim ((rewritten_replaces new).at other) [
+                | inl (same, is_new) ↦
+                    (λ i. (is_new i).contents address)
+                    ∙ overwrite_outside (range pointer.address size) new
+                        (block_at memory id).contents address outside
+                    ∙ sym λ i. (block_at memory (same i)).contents address
+                | inr (_, is_old) ↦ λ i. (is_old i).contents address
+              ])
+
+pub digits_are_numbers : (size : ℕ) (bytes : Bytes) (i : ℕ)
+    → is_some (read_digits size bytes) ≡ true
+    → i < size
+    → is_some (byte_number (bytes i)) ≡ true
+digits_are_numbers zero _ _ _ never = absurd omega
+digits_are_numbers (suc size) bytes zero is_number _ = grind_qf only is_number
+digits_are_numbers (suc size) bytes (suc i) is_number inside =
+    digits_are_numbers size (λ j. bytes (suc j)) i (grind_qf only is_number) omega
+
+pub number_has_one_encoding :
+    (Describes : Provenance → Type 0) (one two : Memory) (it : Byte) (a b : ℕ)
+    → is_some (byte_number it) ≡ true
+    → Encodes Describes one it a
+    → Encodes Describes two it b
+    → a ≡ b
+number_has_one_encoding _ _ _ uninit _ _ never _ _ = absurd (false≢true never)
+number_has_one_encoding _ _ _ (byte _ _) _ _ _ first second = first.0 ∙ sym second.0
+
+-- ## What MIR's atomics and waits require
+
+latest_skips_nothing : (world : World) (pointer : Pointer) (size : ℕ)
+    → skips_nothing_fenced world pointer size 0 ≡ true
+latest_skips_nothing = grind_qf only tt
+
+abbrev pub CanStore : Memory → Pointer → (size : ℕ) → Type 0
+CanStore memory pointer size =
+    (bytes : Bytes) × (after : Memory) × (store_bytes memory pointer size size bytes ≡ done after)
+
+core_stores : (id : ThreadId) (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+    → may_write o ≡ true
+    → IfDone
+        (perform_atomic x86_64 id o pointer size age world)
+        λ _. CanStore world.memory pointer size
+core_stores id o pointer size age world is_write =
+    if_done-bind _ (load_bytes world.memory pointer size size) _ λ current _.
+      if_done-bind _ (required (access_at pointer size false true)) _ λ as_read _.
+        if_done-bind _
+          (message_at_age (world.history.views id) age
+            (messages_at as_read.location current world.history))
+          _
+          λ message _.
+            if_done-bind _
+              (require
+                (not (needs_a_number o) || is_some (read_number little_endian size message.bytes)))
+              _
+              λ _ _.
+                if_done-bind _
+                  (cond (may_write o) (store_bytes world.memory pointer size size current)
+                    (done world.memory))
+                  _
+                  λ after went. anyway _ (current, after,
+                    sym (
+                        ap
+                          (λ test.
+                            cond test (store_bytes world.memory pointer size size current)
+                              (done world.memory))
+                          is_write)
+                      ∙ went)
+  where
+    anyway : (result : Result (Bytes × World))
+        → CanStore world.memory pointer size
+        → IfDone result λ _. CanStore world.memory pointer size
+    anyway (done _) it = it
+    anyway _ _ = tt
+
+pub option_cases : {A : Type 0} (it : Option A) → (it ≡ none) ⊎ ((a : A) × (it ≡ some a))
+option_cases none = inl refl
+option_cases (some a) = inr (a, refl)
+
+abbrev pub IsFitFor : AtomicOp → (size : ℕ) (old : Bytes) → Type 0
+IsFitFor o size old = not (needs_a_number o) || is_some (read_number little_endian size old) ≡ true
+
+core_finds_number :
+    (id : ThreadId) (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+    → IfDone (perform_atomic x86_64 id o pointer size age world) λ result. IsFitFor o size result.0
+core_finds_number id o pointer size age world =
+    if_done-bind _ (load_bytes world.memory pointer size size) _ λ current _.
+      if_done-bind _ (required (access_at pointer size false true)) _ λ as_read _.
+        if_done-bind _
+          (message_at_age (world.history.views id) age
+            (messages_at as_read.location current world.history))
+          _
+          λ message _.
+            if_done-bind _
+              (require
+                (not (needs_a_number o) || is_some (read_number little_endian size message.bytes)))
+              _
+              λ _ went.
+                if_done-bind _
+                  (cond (may_write o) (store_bytes world.memory pointer size size current)
+                    (done world.memory))
+                  _
+                  λ _ _. elim (option_cases (written little_endian o size message.bytes)) [
+                    | inl nothing ↦ rw nothing (grind_qf only went)
+                    | inr (_, something) ↦ rw something (grind_qf only went)
+                  ]
+
+answers_number :
+    (id : ThreadId) (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size age : ℕ)
+    (world : World)
+    → IfDone
+        (perform x86_64 id (atomic order o pointer size) age world)
+        λ result. (found : Bytes) × (atomic_answer o found ≡ result.0) × IsFitFor o size found
+answers_number id acquire_release o pointer size age world =
+    if_done-bind _ (perform_atomic x86_64 id o pointer size age world) _ λ result went.
+      (result.0, refl, when_done _ _ went (core_finds_number id o pointer size age world))
+answers_number id seq_cst o pointer size age world =
+    if_done-bind _ (assume (skips_nothing_fenced world pointer size age)) _ λ _ _.
+      if_done-bind _
+        (perform_atomic x86_64 id o pointer size age (before_seq_cst x86_64 id o world)) _
+        λ result went. (result.0, refl,
+          when_done _ _ went
+            (core_finds_number id o pointer size age (before_seq_cst x86_64 id o world)))
+
+-- A compare-exchange or an addition is undefined unless it finds a number.
+pub finds_number :
+    (id : ThreadId) (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size age : ℕ)
+    (old : Bytes) (world after : World)
+    → perform x86_64 id (atomic order o pointer size) age world ≡ done (atomic_answer o old, after)
+    → IsFitFor o size old
+finds_number id order o pointer size age old world _ went =
+    let it = when_done _ _ went (answers_number id order o pointer size age world) in
+    same_answer o it.0 it.1 it.2
+  where
+    same_answer : (it : AtomicOp) (found : Bytes)
+        → atomic_answer it found ≡ atomic_answer it old
+        → IsFitFor it size found
+        → IsFitFor it size old
+    same_answer (compare_exchange expected new) _ same is_fit =
+        subst (IsFitFor (compare_exchange expected new) size) same is_fit
+    same_answer (update change) _ same is_fit = subst (IsFitFor (update change) size) same is_fit
+    same_answer (update_if expected change) _ same is_fit =
+        subst (IsFitFor (update_if expected change) size) same is_fit
+    same_answer _ _ _ _ = refl
+
+pub wait_loads :
+    (id : ThreadId) (pointer : Pointer) (expected : ℕ) (has_timeout : Bool) (world : World)
+    → load_bytes world.memory pointer 4 4 ≡ undefined
+    → perform x86_64 id (wait pointer expected has_timeout) 0 world ≡ undefined
+wait_loads _ pointer _ _ world never = rw (latest_skips_nothing world pointer 4, never)
+
+pub atomic_loads :
+    (id : ThreadId) (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (world : World)
+    → load_bytes world.memory pointer size size ≡ undefined
+    → perform x86_64 id (atomic order o pointer size) 0 world ≡ undefined
+atomic_loads _ acquire_release _ _ _ _ never = rw never
+atomic_loads _ seq_cst _ pointer size world never =
+    rw (latest_skips_nothing world pointer size, never)
+
+pub atomic_stores :
+    (id : ThreadId) (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size age : ℕ)
+    (world : World)
+    → may_write o ≡ true
+    → IfDone
+        (perform x86_64 id (atomic order o pointer size) age world)
+        λ _. CanStore world.memory pointer size
+atomic_stores id acquire_release o pointer size age world is_write =
+    if_done-bind _ (perform_atomic x86_64 id o pointer size age world) _
+      λ _ went. when_done _ _ went (core_stores id o pointer size age world is_write)
+atomic_stores id seq_cst o pointer size age world is_write =
+    if_done-bind _ (assume (skips_nothing_fenced world pointer size age)) _ λ _ _.
+      if_done-bind _
+        (perform_atomic x86_64 id o pointer size age (before_seq_cst x86_64 id o world)) _
+        λ _ went.
+          when_done _ _ went
+            (core_stores id o pointer size age (before_seq_cst x86_64 id o world) is_write)
+
+pub divisor_is_positive : (size : ℕ) → 8 % size ≡ 0 → eqb size 0 ≡ false
+divisor_is_positive zero never = absurd (omega never)
+divisor_is_positive (suc _) _ = grind_qf only tt
+
+pub patched_alike : (patch : Patch) (one two : ℕ → ℕ) (address : ℕ)
+    → is_some (patch address) ≡ true
+    → patched patch one address ≡ patched patch two address
+patched_alike _ _ _ _ is_written = grind_qf only is_written
+
+-- What an atomic operation leaves in memory.
+abbrev pub left_by : (wrote : Option Bytes) (old : Bytes) → Bytes
+left_by wrote old = elim wrote [ some bytes ↦ bytes | none ↦ old ]
+
+mod _ {memory : Memory} {pointer : Pointer} {size : ℕ} {id : BlockId}
+    (aims : Aims memory pointer size id) where
+  pub store_writable :
+      (block_at memory id).writable ≡ true
+      → (new : Bytes)
+      → store_bytes memory pointer size size new
+        ≡ done (rewritten memory id (range pointer.address size) new)
+  store_writable writable new =
+      store_aimed aims new
+      ∙ ap (λ it. require it >> done (rewritten memory id (range pointer.address size) new))
+          writable
+
+  pub can_store_writable : CanStore memory pointer size → (block_at memory id).writable ≡ true
+  can_store_writable (bytes, _, stored) = required_holds _ _ (sym (store_aimed aims bytes) ∙ stored)
+    where
+      required_holds : (test : Bool) (result : Memory) {after : Memory}
+          → (require test >> done result) ≡ done after
+          → test ≡ true
+      required_holds _ _ went = grind_qf only went
+
+  mod _ (real : is_real (block_at memory id) ≡ true) (order : Ordering) (o : AtomicOp)
+      (next : AtomicAnswer o → Computation) (callers : List Caller) (old : Bytes) where
+    -- MIR's side of an atomic instruction, on a picture.
+    pub record PictureStep : Type 0 where
+      pub after : Memory
+      pub is_done :
+          Operations.perform_atomic
+            (at_builtin (on_world (atomic order o pointer size)) next callers)
+            memory
+          ≡ done (resumed (next (atomic_answer o old)) callers, after)
+      pub alike : Alike memory after
+      pub has_word : (address : ℕ)
+          → in_range (range pointer.address size) address ≡ true
+          → (block_at after id).contents address
+            ≡ left_by (written little_endian o size old) old (address - pointer.address)
+
+    pub picture_step :
+        word_in (range pointer.address size) (block_at memory id).contents ≡ old
+        → not (needs_a_number o) || is_some (read_number little_endian size old) ≡ true
+        → (may_write o ≡ true → (block_at memory id).writable ≡ true)
+        → PictureStep
+    picture_step holds is_number writable =
+        let new = left_by (written little_endian o size old) old in
+        let result : Bytes → Memory → Result (Thread × Memory) =
+          λ found changed. done (resumed (next (atomic_answer o found)) callers, changed) in
+        let loaded = load_aimed aims ∙ ap {B = Result Bytes} done holds in
+        let finish : (after : Memory)
+            → cond (may_write o) (store_bytes memory pointer size size new) (done memory)
+              ≡ done after
+            → Operations.perform_atomic
+                (at_builtin (on_world (atomic order o pointer size)) next callers) memory
+              ≡ done (resumed (next (atomic_answer o old)) callers, after) =
+          λ after stored.
+            (λ i. do
+              found ← loaded i
+              require (not (needs_a_number o) || is_some (read_number little_endian size found))
+              changed ←
+                  cond (may_write o)
+                    (store_bytes memory pointer size size
+                      (left_by (written little_endian o size found) found))
+                    (done memory)
+              result found changed)
+            ∙ λ i. require (is_number i) >> (stored i >>= result old) in
+        by_test (may_write o)
+          (λ is_write. record {
+            after = rewritten memory id (range pointer.address size) new;
+            is_done =
+                finish _
+                  λ i. cond (is_write i) (store_writable (writable is_write) new i) (done memory);
+            alike = rewritten_alike aims real new;
+            has_word = λ address inside. (λ i. rewritten_here aims new i address) ∙ rw inside;
+          })
+          λ is_load. record {
+            after = memory;
+            is_done =
+                finish _
+                  λ i. cond (is_load i) (store_bytes memory pointer size size new) (done memory);
+            alike = alike_itself memory;
+            has_word = λ address inside.
+                let nothing : written little_endian o size old ≡ none = grind_qf only is_load in
+                sym (
+                  word_in_at (range pointer.address size) (block_at memory id).contents address
+                    inside)
+                ∙ (λ i. holds i (address - pointer.address))
+                ∙ sym λ i. left_by (nothing i) old (address - pointer.address);
+          }
+
+-- ## The instruction's access
+
+pub record FitsAccess (o : AtomicOp) (part : Range) (rights : Rights) : Type 0 where
+  pub read : (address : ℕ) → lets_read rights address ≡ true → in_range part address ≡ true
+  pub write : (address : ℕ) → lets_write rights address ≡ may_write o && in_range part address
+  pub unwritten : (old : Bytes)
+      → written little_endian o part.size old ≡ none
+      → may_write o ≡ true
+      → (needs_a_number o ≡ true) × (is_update rights ≡ true)
+  pub wrote :
+      (old : Bytes) → is_some (written little_endian o part.size old) ≡ true → may_write o ≡ true
+
+update_fits :
+    (o : AtomicOp) (part : Range) → may_write o ≡ true → FitsAccess o part (atomic (updates part))
+update_fits o part is_write = record {
+  read = λ _ inside. inside;
+  write = λ address. sym (ap (λ it. it && in_range part address) is_write);
+  unwritten = λ _ nothing _. (grind_qf only (nothing, is_write), refl);
+  wrote = λ _ _. is_write;
+}
+
+pub access_fits :
+    (setting : Setting) (order : Ordering) (o : AtomicOp) (is_locked : Bool) (part : Range)
+    → FitsAccess o part (atomic (atomic_access setting order o is_locked part))
+access_fits _ _ atomic_load _ _ = record {
+  read = λ _ inside. inside;
+  write = λ _. refl;
+  unwritten = λ _ _ never. absurd (false≢true never);
+  wrote = λ _ never. never;
+}
+access_fits _ acquire_release (atomic_store new) false _ = record {
+  read = λ _ never. absurd (false≢true never);
+  write = λ _. refl;
+  unwritten = λ _ never. absurd (none-ne-some new (sym never));
+  wrote = λ _ _. refl;
+}
+access_fits _ _ _ _ part = update_fits _ part refl
+
+pub writes_all : (kind : Access) (action : Action)
+    → Permits (atomic kind) action
+    → (address : ℕ) → is_some (written_by action address) ≡ lets_write (atomic kind) address
+writes_all (reads _) (loads _) _ = λ _. refl
+writes_all (writes _) (stores _) permits = permits.0
+writes_all (updates _) (locks _ _) permits = permits.1
+writes_all _ _ never = absurd never

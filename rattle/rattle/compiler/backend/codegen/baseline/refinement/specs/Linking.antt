@@ -1,0 +1,134 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The interface of code that has tables, and what it assumes of the executable around it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Follows use Chip, HasCode
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Running use Abi
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use Signature, signature_of
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for, routine_symbol, symbol_in
+pub from Rattle.x64_refinement.specs.Interface use callee_of, result_of
+from RattleDenotation.Context use type_layout
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use Routine, Setting
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use FunctionId, StaticId, ThreadLocal
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use Callee, Provenance, Value, to_c_function
+from RattleTables.Executable use Executable, code_for
+from RattleTables.Prepared use Describes
+from RattleTables.Proofs.Growing use still_describes
+from RattleTables.Stored use Tables
+from RattleTables.View use Extends
+from std.Bool use Bool, true
+from std.List use List, []
+from std.Logic use ◌↔◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The tables that a program starts with, and how they may change.
+pub record Growth : Type 1 where
+  pub first : Tables
+  pub Update : (before after : Tables) → Type 0
+  pub extends : (before after : Tables) → Update before after → Extends before.view after.view
+  pub bytes : Tables → (address : ℕ) → ℕ
+  pub is_fixed : Tables → (address : ℕ) → Bool
+  pub stays_fixed : (before after : Tables) (address : ℕ)
+      → Update before after
+      → is_fixed before address ≡ true
+      → (is_fixed after address ≡ true) × (bytes after address ≡ bytes before address)
+
+pub record Linking : Type 1 where
+  pub declared : FunctionId → Signature  -- of the generic functions
+  pub executable : Executable
+  pub growth : Growth
+  pub IsConstant : Provenance → Type 0  -- a C pointer, or a descriptor in the image
+  pub system_call_id : (name : String) → ℕ
+  pub has_thunk : FunctionId → Bool  -- a function with none is only called directly
+
+abbrev pub signature_in : Linking → Setting → Routine → (arguments : List Value) → Signature
+signature_in linking setting = signature_of setting.program.declarations true linking.declared
+
+abbrev pub cache_of : Linking → Cache Tables
+cache_of linking = record {
+  empty = linking.growth.first;
+  bytes = linking.growth.bytes;
+  Update = λ _. linking.growth.Update;
+  is_fixed = linking.growth.is_fixed;
+  Describes = λ tables. Describes linking.executable tables.view linking.IsConstant;
+  stays_fixed = λ _. linking.growth.stays_fixed;
+  stays_described = λ _ old new it update.
+      still_describes (linking.growth.extends old new update) linking.executable linking.IsConstant
+        it;
+}
+
+-- A new thread comes a way that has no code if its descriptor is `uncallable`.
+abbrev pub way_symbol : (has_thunk : FunctionId → Bool) → Option FunctionId → Option Symbol
+way_symbol has_thunk (some id) = only_if (has_thunk id) (Symbol.Thunk id)
+way_symbol _ none = some (Symbol.Runtime Runtime.Overflow)
+
+abbrev pub ways_in :
+    (has_thunk : FunctionId → Bool) (runs : Callee → (choice : ℕ) → Option FunctionId)
+    → Callee
+    → (way : ℕ) → Option Symbol
+ways_in _ _ callee zero = some (Symbol.Function callee.id)
+ways_in has_thunk runs callee (suc choice) = way_symbol has_thunk (runs callee choice)
+
+abbrev pub symbol_for :
+    (system_call_id : String → ℕ) (has_thunk : FunctionId → Bool)
+    (runs : Callee → (choice : ℕ) → Option FunctionId)
+    → Routine
+    → Option Symbol
+symbol_for system_call_id has_thunk runs = routine_symbol system_call_id (ways_in has_thunk runs)
+
+abbrev pub interface_of : Linking → Interface
+interface_of linking = record {
+  Tables = Tables;
+  cache = cache_of linking;
+  view = λ tables _. tables.view;
+  declared = linking.declared;
+  returns_by_size = true;
+  way_in = ways_in linking.has_thunk (code_for linking.executable);
+  system_call_id = linking.system_call_id;
+}
+
+abbrev pub abi_of : (chip : Chip) → Linking → Abi chip
+abi_of chip linking = abi_for chip (interface_of linking)
+
+abbrev pub symbol_of : Linking → Routine → Option Symbol
+symbol_of linking = symbol_in (interface_of linking)
+
+pub record IsLinked (linking : Linking) (linked : Linked) (setting : Setting) : Type 0 where
+  pub has_code : HasCode setting.image linked
+  pub entry : (routine : Routine)
+      → setting.image.entry routine
+        ≡ bind (symbol_of linking routine) λ symbol. some (linked.address symbol)
+  pub static_address :
+      (id : StaticId) → setting.image.static_address id ≡ linked.address (Symbol.Static id)
+  -- A thread local's offset from `r14` is the address of its symbol.
+  pub thread_local_offset :
+      (id : StaticId) (item : ThreadLocal) (environment : Environment) (layout : Layout)
+      → setting.program.declarations.thread_locals id ≡ some item
+      → instantiate setting.program.declarations
+          (record { parameter_count = 0; terms = item.terms })
+          []
+        ≡ some environment
+      → type_layout
+          (record { declarations = setting.program.declarations; environment = environment })
+          item.type
+        ≡ some layout
+      → setting.image.thread_local_offset id layout.size layout.align
+        ≡ some (linked.address (Symbol.ThreadLocal id))
+  pub c_pointers : (origin : ℕ) (id : FunctionId)
+      → linking.IsConstant (to_c_function origin id)
+        ↔ (origin ≡ linked.address (Symbol.Function id))
+  pub has_instances :
+      (callee : Callee) → setting.image.instance callee ≡ linking.executable.copies callee
+  pub is_not_null : 0 < linked.start
+  pub is_for_x86 : setting.program.declarations.target ≡ x86_64

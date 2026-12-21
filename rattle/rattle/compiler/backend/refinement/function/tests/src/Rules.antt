@@ -1,0 +1,619 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for `Goes`, each derived from those of `Reaches`.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Call, Invocation, Op, atomic, atomic_store, on_memory, on_world, plain,
+    swap
+from RattleFunction.Agreement use Agree, Encodes, IsWellFormed, MayBecome, has_byte, lies_on
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use Frame, frames_after, storage_frame
+from RattleFunction.Operations use
+    IsAtomic, IsShared, MayFollow, at_builtin, atomic_access, is_atomic, is_readable, is_writable,
+    perform_atomic, resumed, touched_after
+from RattleFunction.Processor use
+    Access, Cpu, Rights, Setting, in_cache, plain, program_in, reads, updates, writes
+from RattleFunction.Proofs.Blocks use
+    Changes, any_at, free_is_possible, load_is_possible, store_is_possible, when_done
+from RattleFunction.Proofs.Frame use
+    Grows, Slots, callers_stay_private, frame_after_others, frame_at_exit, grows_transitive,
+    no_slots, stays_public, with_slot
+from RattleFunction.Proofs.Moves use
+    frame_after_allocation, frame_after_free, frame_after_store, from_done, loaded_from,
+    mapped_done, may_follow_slot, store_keeps_private
+from RattleFunction.Simulation use
+    InSync, Reaches, State, Synchronizes, aborts, after_instruction, after_step, arrives, assumes,
+    by_atomic, by_instruction, by_memory, by_step, faults, synchronizes
+from RattleFunctionTests.Goes use
+    Activation, Goes, Keeps, at_top, bind_done, digits_are, entered, is_at_top, reads_number
+from RattleFunctionTests.Toy use
+    Arguments, Instruction, Permits, PointsToCode, Register, Registers, Represents, abort_address,
+    access_of, advance, digit, effect, execute, fetch, get, go_to, jump_if_zero, put, r0, r1, r2,
+    read_word, restored, sp, take_stack, toy, write_word
+from RattleInstances.Program use enter
+from RattleInstances.Thread use ThreadStep, calls
+from RattleLanguage.Bytes use Bytes, digits, in_range, range, read_digits
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load, store
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use Ordering, stack_overflow
+from RattleLanguage.Value use BlockId, Pointer, Provenance, Value, no_provenance, to_block, uninit
+use RattleMachine.History
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use access_at, atomic_answer
+from RattleMemory.Memory use
+    Block, Memory, block_id, deallocate, is_stack, load_bytes, new_block, pointer_into, stack,
+    store_bytes
+from RattleMemory.Result use done, impossible, ◌>>=◌
+from RattleTrees.Node use Node, fault, map_children, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-generate, root-node
+from RattleTrees.Tree use generate, node, root
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What MIR's accesses let the code do
+
+abbrev pub rights : Setting → Memory → List History.Access → Rights
+rights setting memory touched =
+    plain (is_readable setting memory touched) (is_writable setting memory touched)
+
+mod _ (setting : Setting) (memory : Memory) (touched : List History.Access) (pointer : Pointer)
+    (size : ℕ) where
+  pub may_load : (align : ℕ) (loaded : Bytes)
+      → IsShared memory pointer
+      → load_bytes memory pointer size align ≡ done loaded
+      → (i : ℕ) → i < size
+      → is_readable setting memory
+          (touched_after (access_at pointer size false false) touched)
+          (pointer.address + i)
+        ≡ true
+  may_load align loaded is_shared went i inside =
+      let (id, block, has_id, found, has, _) =
+        loaded_from memory pointer size align loaded is_shared went i inside in
+      let is_in : in_range (range pointer.address size) (pointer.address + i) ≡ true =
+        grind_qf only inside in
+      rw (has_id, any_at (has_byte (pointer.address + i)) memory id block found has, is_in)
+        (grind_qf only inside)
+
+  pub may_store : (id : BlockId)
+      → block_id pointer ≡ some id
+      → (i : ℕ) → i < size
+      → any (has_byte (pointer.address + i)) memory ≡ true
+      → is_writable setting memory
+          (touched_after (access_at pointer size true false) touched)
+          (pointer.address + i)
+        ≡ true
+  may_store id has_id i inside has =
+      let is_in : in_range (range pointer.address size) (pointer.address + i) ≡ true =
+        grind_qf only inside in
+      rw (has_id, has, is_in) (grind_qf only inside)
+
+pub stays_writable :
+    (setting : Setting) (memory : Memory) (touched : List History.Access)
+    (new : Option History.Access) (address : ℕ)
+    → is_writable setting memory touched address ≡ true
+    → is_writable setting memory (touched_after new touched) address ≡ true
+stays_writable _ _ _ none _ writable = writable
+stays_writable setting memory touched (some new) address writable = grind_qf
+
+pub loaded_encodes :
+    (Describes : Provenance → Type 0) (memory : Memory) (bytes : ℕ → ℕ) (pointer : Pointer)
+    (size align : ℕ) (loaded : Bytes)
+    → Agree Describes memory bytes
+    → IsShared memory pointer
+    → load_bytes memory pointer size align ≡ done loaded
+    → (i : ℕ) → i < size
+    → Encodes Describes memory (loaded i) (bytes (pointer.address + i))
+loaded_encodes Describes memory bytes pointer size align loaded agree is_shared went i inside =
+    let (id, block, _, found, has, same) =
+      loaded_from memory pointer size align loaded is_shared went i inside in
+    subst (λ it. Encodes Describes memory it (bytes (pointer.address + i))) same
+      (agree id block (pointer.address + i) found has)
+
+pub stays_shared : {setting : Setting} {memory after : Memory}
+    → Grows setting memory after
+    → (pointer : Pointer) → IsShared memory pointer
+    → IsShared after pointer
+stays_shared grows _ is_shared id has_id =
+    stays_public (λ _. ⊥) grows (to_block id) (is_shared id has_id)
+
+permits_more : (readable more writable : ℕ → Bool) (access : Option Access)
+    → Permits (plain readable writable) access
+    → Permits (plain (λ address. readable address || more address) writable) access
+permits_more readable more _ (some (reads part)) permits =
+    λ i inside. ap (λ it. it || more (part.start + i)) (permits i inside)
+permits_more _ _ _ (some (writes _)) permits = permits
+permits_more _ _ _ (some (updates _)) never = never
+permits_more _ _ _ none _ = tt
+
+-- ## `by_atomic`, as one nested statement
+
+mod _ (code : List Instruction) (setting : Setting) where
+  abbrev pub AfterSync : State (toy code) → (Then : State (toy code) → Type 0) → Type 0
+  AfterSync now Then =
+      (memory : Memory) (bytes : ℕ → ℕ)
+      → MayBecome setting (λ _. true) now.memory now.cpu.bytes memory bytes
+      → Agree (PointsToCode setting.image) memory bytes
+      → IsWellFormed setting memory bytes
+      → Then (record now { memory = memory; cpu.bytes = bytes; touched = [] })
+
+  pub after_sync : {now later : State (toy code)} (Then : State (toy code) → Type 0)
+      → Synchronizes (toy code) setting now later
+      → AfterSync now Then
+      → Then later
+  after_sync _ (synchronizes becomes _ agree valid) rest = rest _ _ becomes agree valid.0
+
+  abbrev pub AtomicStep : (Goal : State (toy code) → Type 0) → Access → State (toy code) → Type 0
+  AtomicStep Goal access before =
+      (thread : Thread) (memory : Memory)
+      → perform_atomic before.thread before.memory ≡ done (thread, memory)
+      → (access_of (fetch code before.cpu) before.cpu ≡ some access)
+        × Agree (PointsToCode setting.image) memory (execute code before.cpu).bytes
+        × AfterSync
+            (after_instruction (toy code) setting
+              (after_step (toy code) setting before thread memory) (execute code before.cpu))
+            (Reaches (toy code) setting Goal)
+
+  pub atomically : {Goal : State (toy code) → Type 0} {now : State (toy code)} {access : Access}
+      → IsAtomic setting now.memory now.thread access
+      → InSync (toy code) setting now
+      → AfterSync now (AtomicStep Goal access)
+      → Reaches (toy code) setting Goal now
+  atomically {Goal} {access} is_at in_sync rest =
+      by_atomic is_at in_sync
+        (λ _ thread memory synced went.
+          let (permits, agree, _) =
+            after_sync (AtomicStep Goal access) synced rest thread memory went in
+          (permits,
+            λ _ same.
+              subst (λ (cpu : Cpu Registers). Agree (PointsToCode setting.image) memory cpu.bytes)
+                same agree))
+        λ before _ thread memory _ synced went same synced_again.
+          after_sync (Reaches (toy code) setting Goal) synced_again (
+            subst
+              (λ cpu.
+                AfterSync
+                  (after_instruction (toy code) setting
+                    (after_step (toy code) setting before thread memory) cpu)
+                  (Reaches (toy code) setting Goal))
+              same (after_sync (AtomicStep Goal access) synced rest thread memory went).2)
+
+-- An atomic operation that writes this number, whatever it reads.
+pub data WritesWord (word : ℕ) : AtomicOp → Type 0 where
+  by_store : WritesWord word (atomic_store (digits word no_provenance))
+  by_swap : WritesWord word (swap (digits word no_provenance))
+
+writes_word : {word : ℕ} {o : AtomicOp}
+    → WritesWord word o
+    → (order : Ordering) (pointer : Pointer) (size : ℕ) (next : AtomicAnswer o → Computation)
+      (callers : List Caller) (memory : Memory)
+    → perform_atomic (at_builtin (on_world (atomic order o pointer size)) next callers) memory ≡ (
+        load_bytes memory pointer size size >>= λ old.
+        store_bytes memory pointer size size (digits word no_provenance) >>= λ after.
+        done (resumed (next (atomic_answer o old)) callers, after))
+writes_word by_store _ _ _ _ _ _ = refl
+writes_word by_swap _ _ _ _ _ _ = refl
+
+mod _ {code : List Instruction} {setting : Setting} {address : ℕ} {body : List Value → Computation}
+    (it : Activation code setting address body) where
+  -- The frame once the code has made a store that MIR has.
+  pub after_store : {slots : Slots} {memory : Memory} {bytes some_bytes : ℕ → ℕ}
+      → Keeps it slots memory bytes
+      → IsWellFormed setting memory some_bytes
+      → (pointer : Pointer) (size align word : ℕ) (after : Memory) → IsShared memory pointer
+      → 0 < size
+      → store_bytes memory pointer size align (digits word no_provenance) ≡ done after
+      → Keeps it slots after (write_word bytes pointer.address size word)
+        × Grows setting memory after
+        × ((i : ℕ) → i < size → any (has_byte (pointer.address + i)) after ≡ true)
+  after_store {memory} {bytes} keeps well_formed pointer size align word after is_shared is_positive
+        went =
+      frame_after_store keeps well_formed pointer size align (digits word no_provenance) after
+        (write_word bytes pointer.address size word) is_shared is_positive went
+        (λ other is_in.
+          subst
+            (λ stored.
+              Encodes (PointsToCode setting.image) memory stored
+                (write_word bytes pointer.address size word other))
+            (digits_are word no_provenance (other - pointer.address))
+            (ap (λ test. cond test (digit word (other - pointer.address)) (bytes other)) is_in, tt))
+        λ other is_out.
+          ap (λ test. cond test (digit word (other - pointer.address)) (bytes other)) is_out
+
+mod _ {code : List Instruction} {setting : Setting} {address : ℕ} {body : List Value → Computation}
+    {it : Activation code setting address body} where
+  mod _ {fuel stepped executed : ℕ} {frames : List Frame} {memory : Memory}
+      {touched : List History.Access} {cpu : Cpu Registers} where
+    -- ## The code moves
+
+    mod _ {thread : Thread} where
+      pub given_well_formed :
+          (IsWellFormed setting memory cpu.bytes
+            → Goes it fuel stepped executed thread frames memory touched cpu)
+          → Goes it fuel stepped executed thread frames memory touched cpu
+      given_well_formed rest = record {
+        out = λ origin m n a b. assumes λ valid. (rest valid.0).out origin m n a b;
+      }
+
+      pub runs :
+          Permits (rights setting memory touched) (access_of (fetch code cpu) cpu)
+          → Goes it fuel stepped 1 thread frames memory touched (execute code cpu)
+          → Goes it fuel stepped executed thread frames memory touched cpu
+      runs permits rest = record {
+        out = λ origin m n a b.
+            by_instruction
+              (permits_more (is_readable setting memory touched)
+                (λ other. in_cache setting.image other && false)
+                (is_writable setting memory touched) (access_of (fetch code cpu) cpu) permits)
+              λ after same.
+                (subst (Goes it fuel stepped 1 thread frames memory touched) same rest).out origin m
+                  (suc n) a (omega b);
+      }
+
+      pub runs_either : (test : Bool) (taken otherwise : Cpu Registers)
+          → (execute code cpu ≡ cond test taken otherwise) × (none ≡ access_of (fetch code cpu) cpu)
+          → (test ≡ true → Goes it fuel stepped 1 thread frames memory touched taken)
+          → (test ≡ false → Goes it fuel stepped 1 thread frames memory touched otherwise)
+          → Goes it fuel stepped executed thread frames memory touched cpu
+      runs_either test taken otherwise (same, is_pure) on_true on_false =
+          let either : (b : Bool)
+              → test ≡ b
+              → Goes it fuel stepped 1 thread frames memory touched (cond b taken otherwise) =
+            elim [ true ↦ on_true | false ↦ on_false ] in
+          runs (subst (Permits (rights setting memory touched)) is_pure tt)
+            (subst⁻¹ (Goes it fuel stepped 1 thread frames memory touched) same (either test refl))
+
+      pub branches : (tested : Register) (target : ℕ)
+          → fetch code cpu ≡ jump_if_zero tested target
+          → (is_zero : Bool) → eqb (get tested (advance cpu)) 0 ≡ is_zero
+          → Goes it fuel stepped 1 thread frames memory touched
+              (cond is_zero (go_to target cpu) (advance cpu))
+          → Goes it fuel stepped executed thread frames memory touched cpu
+      branches tested target fetched is_zero same rest =
+          runs
+            (subst⁻¹ (λ own. Permits (rights setting memory touched) (access_of own cpu)) fetched
+              tt)
+            (subst⁻¹ (Goes it fuel stepped 1 thread frames memory touched)
+              (ap (λ own. effect own (advance cpu)) fetched
+                ∙ ap (λ test. cond test (go_to target cpu) (advance cpu)) same)
+              rest)
+
+      -- MIR may overflow here.
+      pub checks_stack :
+          (fetch code cpu ≡ take_stack)
+            × (get sp cpu ≡ (entered it).sp)
+            × (cpu.registers.now.limit ≡ (entered it).limit)
+            × (runs_out thread ≡ some stack_overflow)
+          → (setting.stack.start < (entered it).sp
+              → Goes it fuel stepped 1 thread frames memory touched
+                  (put sp (get sp cpu - 1) (advance cpu)))
+          → Goes it fuel stepped executed thread frames memory touched cpu
+      checks_stack (fetched, same_sp, same_limit, may_abort) rest =
+          let (limit_fits, _) = it.is_entry.is_call.passes.1 in
+          runs_either (ltb cpu.registers.now.limit (get sp cpu))
+            (put sp (get sp cpu - 1) (advance cpu)) (go_to abort_address cpu)
+            (ap (λ own. effect own (advance cpu)) fetched,
+              ap (λ own. access_of own cpu) (sym fetched))
+            (λ has_room. rest (grind_qf only (has_room, same_sp, same_limit, limit_fits)))
+            λ _. record {
+              out = λ _ _ _ _ _. aborts it.is_linked.has_overflow (inr (inl may_abort));
+            }
+
+    -- ## MIR moves
+
+    mod _ {callers : List Caller} where
+      pub opens : {top : Node (Op ⊕ Call) Value Computation}
+          → Goes it fuel stepped executed (at_node top callers) frames memory touched cpu
+          → Goes it fuel stepped executed
+              (at_node (root (node top)) callers)
+              frames memory touched cpu
+      opens {top} =
+          subst⁻¹
+            (λ own. Goes it fuel stepped executed (at_node own callers) frames memory touched cpu)
+            (root-node top)
+
+      pub unrolls : {Seed : Type 0} (grow : Seed → Node (Op ⊕ Call) Value Seed) (seed : Seed)
+          → Goes it fuel stepped executed
+              (at_node (map_children (generate grow) (grow seed)) callers)
+              frames memory touched cpu
+          → Goes it fuel stepped executed
+              (at_node (root (generate grow seed)) callers)
+              frames memory touched cpu
+      unrolls grow seed =
+          subst⁻¹
+            (λ own. Goes it fuel stepped executed (at_node own callers) frames memory touched cpu)
+            (root-generate grow seed)
+
+      pub is_undefined :
+          Goes it fuel stepped executed (at_node fault callers) frames memory touched cpu
+      is_undefined = record { out = λ _ _ _ _ _. faults tt }
+
+      pub loads : {pointer : Pointer} {size align : ℕ} {next : Bytes → Computation}
+          → MayFollow setting memory pointer
+          → ((loaded : Bytes)
+              → load_bytes memory pointer size align ≡ done loaded
+              → Goes it fuel 1 executed
+                  (resumed (next loaded) callers)
+                  frames memory
+                  (touched_after (access_at pointer size false false) touched)
+                  cpu)
+          → Goes it fuel stepped executed
+              (at_builtin (on_memory (load pointer size align)) next callers)
+              frames memory touched cpu
+      loads {pointer} {size} {align} {next} may_follow rest = record {
+        out = λ origin m n a b.
+            by_memory {o = load pointer size align} refl tt may_follow
+              (λ _. load_is_possible memory pointer size align)
+              λ _ answer after went.
+                let (loaded, is_loaded, same) =
+                  mapped_done (load_bytes memory pointer size align) (λ own. (own, memory))
+                    (answer, after) went in
+                (subst
+                    (λ (pair : Bytes × Memory).
+                      Goes it fuel 1 executed (resumed (next pair.0) callers) frames pair.1
+                        (touched_after (access_at pointer size false false) touched) cpu)
+                    same (rest loaded is_loaded)).out
+                  origin (suc m) n (omega a) b;
+      }
+
+      pub stores :
+          {pointer : Pointer} {size align : ℕ} {new : Bytes} {next : Unit {0} → Computation}
+          → MayFollow setting memory pointer
+          → ((after : Memory)
+              → store_bytes memory pointer size align new ≡ done after
+              → Goes it fuel 1 executed
+                  (resumed (next tt) callers)
+                  frames after
+                  (touched_after (access_at pointer size true false) touched)
+                  cpu)
+          → Goes it fuel stepped executed
+              (at_builtin (on_memory (store pointer size align new)) next callers)
+              frames memory touched cpu
+      stores {pointer} {size} {align} {new} may_follow rest = record {
+        out = λ origin m n a b.
+            by_memory {o = store pointer size align new} refl tt may_follow
+              (λ _. store_is_possible memory pointer size align new)
+              λ _ answer after went.
+                let (stored, is_stored, same) =
+                  mapped_done {B = Unit {0} × Memory} (store_bytes memory pointer size align new)
+                    (λ own. (tt, own)) (answer, after) went in
+                (rest after (is_stored ∙ λ i. done (same i).1)).out origin (suc m) n (omega a) b;
+      }
+
+      pub allocates : {size : ℕ} {next : Pointer → Computation} {bytes : ℕ → ℕ} (place : ℕ)
+          → Keeps it no_slots memory bytes
+          → 0 < size
+          → lies_on
+              (range setting.stack.start ((entered it).sp - setting.stack.start))
+              (range place size)
+            ≡ true
+          → ((id : BlockId) (after : Memory)
+              → let new = new_block stack (range place size) λ _. uninit in
+                get_elem? memory id ≡ none
+                → Changes memory id new after
+                → Grows setting memory after
+                → Keeps it (with_slot no_slots id (some new)) after bytes
+                → Goes it fuel 1 executed
+                    (resumed (next (pointer_into id place)) callers)
+                    (storage_frame size 1 ∷ frames)
+                    after
+                    (touched_after (access_at (pointer_into id place) size true false) touched)
+                    cpu)
+          → Goes it fuel stepped executed
+              (at_builtin (on_memory (allocate_stack size 1)) next callers)
+              frames memory touched cpu
+      allocates {size} {next} place keeps is_positive in_frame rest =
+          given_well_formed λ well_formed. record {
+            out = λ origin m n a b.
+                let fits = it.is_entry.is_call.passes.1.1 in
+                let result = λ (skipped : ℕ).
+                  frame_after_allocation keeps well_formed place size 1 skipped
+                    (grind_qf only (in_frame, is_positive)) (grind_qf only is_positive) fits
+                    in_frame λ _ part never. absurd (none-ne-some part never) in
+                by_memory {o = allocate_stack size 1} refl place
+                  (grind_qf only (in_frame, fits, is_positive))
+                  (λ skipped never.
+                    when_done (λ _. ⊥) impossible (sym never ∙ (result skipped).2) tt)
+                  λ skipped answer after went.
+                    let (id, own, is_done, is_fresh, changes, grows, kept) = result skipped in
+                    (subst
+                        (λ (pair : Pointer × Memory).
+                          Goes it fuel 1 executed (resumed (next pair.0) callers)
+                            (storage_frame size 1 ∷ frames) pair.1
+                            (touched_after (access_at pair.0 size true false) touched) cpu)
+                        (from_done (pointer_into id place, own) (answer, after)
+                          (sym is_done ∙ went))
+                        (rest id own is_fresh changes grows kept)).out
+                      origin (suc m) n (omega a) b;
+          }
+
+      pub frees :
+          {id : BlockId} {place size : ℕ} {next : Unit {0} → Computation} {slots : Slots}
+          {bytes : ℕ → ℕ}
+          → Keeps it slots memory bytes
+          → (part : Block) → slots id ≡ some part
+          → lies_on setting.stack (range place size) ≡ true
+          → ((after : Memory)
+              → Grows setting memory after
+              → Keeps it (with_slot slots id none) after bytes
+              → Goes it fuel 1 executed
+                  (resumed (next tt) callers)
+                  (drop 1 frames)
+                  after
+                  (touched_after (access_at (pointer_into id place) size true false) touched)
+                  cpu)
+          → Goes it fuel stepped executed
+              (at_builtin (on_memory (free_stack (pointer_into id place) size)) next callers)
+              frames memory touched cpu
+      frees {id} {place} {size} {next} keeps part is_slot on_stack rest = record {
+        out = λ origin m n a b.
+            by_memory {o = free_stack (pointer_into id place) size} refl tt
+              (may_follow_slot keeps id part is_slot place size, on_stack)
+              (λ _. free_is_possible memory (pointer_into id place) size)
+              λ _ answer after went.
+                let (freed, is_freed, same) =
+                  mapped_done {B = Unit {0} × Memory}
+                    (deallocate memory (pointer_into id place) size is_stack) (λ own. (tt, own))
+                    (answer, after) went in
+                let (kept, grows) =
+                  frame_after_free keeps id part is_slot place size after
+                    (is_freed ∙ λ i. done (same i).1) in
+                (rest after grows kept).out origin (suc m) n (omega a) b;
+      }
+
+    pub moves_by : {thread after : Thread}
+        → ThreadStep (program_in setting) thread after
+        → Goes it fuel 1 executed after (frames_after thread frames) memory touched cpu
+        → Goes it fuel stepped executed thread frames memory touched cpu
+    moves_by move rest = record {
+      out = λ origin m n a b. by_step move (rest.out origin (suc m) n (omega a) b);
+    }
+
+    pub enters : {invocation : Invocation} {next : Caller} {callers : List Caller}
+        → Goes it fuel 1 executed
+            (resumed (enter (program_in setting) invocation) (next ∷ callers))
+            (frames_after (at_node (op (inr invocation) next) callers) frames)
+            memory touched cpu
+        → Goes it fuel stepped executed
+            (at_node (op (inr invocation) next) callers)
+            frames memory touched cpu
+    enters {invocation} {next} {callers} = moves_by (calls invocation next callers)
+
+    -- ## Both move
+
+    pub writes_atomically :
+        {order : Ordering} {o : AtomicOp} {pointer : Pointer} {size : ℕ}
+        {next : AtomicAnswer o → Computation} {callers : List Caller} {slots : Slots} (word : ℕ)
+        → WritesWord word o
+        → Keeps it slots memory cpu.bytes
+        → IsShared memory pointer
+        → 0 < size
+        → 8 % size ≡ 0
+        → ((seen : ℕ → ℕ)
+            → let before = record cpu { bytes = seen } in
+              (access_of (fetch code cpu) before
+                ≡ some (atomic_access setting order o false (range pointer.address size)))
+              × (write_word seen pointer.address size word ≡ (execute code before).bytes))
+        → ((old : Bytes) (seen bytes : ℕ → ℕ) (after : Memory)
+            → ((n : ℕ) → read_digits size old ≡ some n → read_word seen pointer.address size ≡ n)
+            → Grows setting memory after
+            → Keeps it slots after bytes
+            → Goes it fuel 1 1
+                (resumed (next (atomic_answer o old)) callers)
+                frames after []
+                (record (execute code (record cpu { bytes = seen })) { bytes = bytes }))
+        → Goes it fuel stepped executed
+            (at_builtin (on_world (atomic order o pointer size)) next callers)
+            frames memory touched cpu
+    writes_atomically {order} {o} {pointer} {size} {next} {callers} {slots} word is_write keeps
+          is_shared is_positive divides instruction rest =
+        given_well_formed λ well_formed. record {
+          out = λ origin m n a b.
+              atomically code setting (is_atomic is_shared divides false) keeps.agree
+                λ middle seen becomes agree still_well_formed thread stored went.
+                  let (old, is_loaded, then) =
+                    bind_done (load_bytes middle pointer size size)
+                      (λ old.
+                        store_bytes middle pointer size size (digits word no_provenance)
+                        >>= λ after. done (resumed (next (atomic_answer o old)) callers, after))
+                      (thread, stored)
+                      (sym (writes_word is_write order pointer size next callers middle) ∙ went) in
+                  let (own, is_stored, same) =
+                    mapped_done {B = Thread × Memory}
+                      (store_bytes middle pointer size size (digits word no_provenance))
+                      (λ after. (resumed (next (atomic_answer o old)) callers, after))
+                      (thread, stored) then in
+                  let first : Grows setting memory middle = record {
+                    keeps = becomes.same_addresses;
+                  } in
+                  let still_shared = stays_shared first pointer is_shared in
+                  let (written_kept, second, _) =
+                    after_store it
+                      (frame_after_others keeps (PointsToCode setting.image)
+                        (callers_stay_private keeps well_formed) becomes (λ _ _ _. refl) agree)
+                      still_well_formed pointer size size word stored still_shared is_positive
+                      (is_stored ∙ λ i. done (same i).1) in
+                  let kept = subst (Keeps it slots stored) (instruction seen).1 written_kept in
+                  ((instruction seen).0, kept.agree,
+                    λ after bytes later agree_later _.
+                      let middle_kept =
+                        frame_after_others keeps (PointsToCode setting.image)
+                          (callers_stay_private keeps well_formed) becomes (λ _ _ _. refl) agree in
+                      let last =
+                        frame_after_others kept (PointsToCode setting.image)
+                          (λ other above was_private.
+                            store_keeps_private setting middle pointer size size
+                              (digits word no_provenance) stored is_positive
+                              (is_stored ∙ λ i. done (same i).1) other
+                            ∙ callers_stay_private middle_kept still_well_formed other above
+                                was_private)
+                          later (λ _ _ _. refl) agree_later in
+                      let continued =
+                        rest old seen bytes after
+                          (λ number.
+                            reads_number (PointsToCode setting.image) middle size number old
+                              (λ i. seen (pointer.address + i))
+                              (loaded_encodes (PointsToCode setting.image) middle seen pointer size
+                                size old agree still_shared is_loaded))
+                          (grows_transitive first
+                            (grows_transitive second (record { keeps = later.same_addresses })))
+                          last in
+                      (subst
+                          (λ own.
+                            Goes it fuel 1 1 own frames after []
+                              (record (execute code (record cpu { bytes = seen })) {
+                                bytes = bytes;
+                              }))
+                          (λ i. (same i).0) continued).out
+                        origin (suc m) (suc n) (omega a) (omega b));
+        }
+
+    -- The function is done.
+    pub finishes : {value : Value} {slots : Slots} (word : ℕ)
+        → Keeps it slots memory cpu.bytes
+        → ((id : BlockId) → slots id ≡ none)
+        → Represents (Encodes (PointsToCode setting.image) memory) value word
+        → (restored it.start.cpu.registers.saved word ≡ cpu.registers) × (frames ≡ it.start.frames)
+        → Goes it fuel stepped executed
+            (at_node (ret value) it.site.callers)
+            frames memory touched cpu
+    finishes {value} word keeps all_freed represents (has_returned, same_frames) = record {
+      out = λ _ _ _ _ _. arrives (inl (record {
+        result = value;
+        is_returning = refl;
+        is_return = record {
+          in_sync = keeps.agree;
+          returns = (word, represents, has_returned);
+          memory = frame_at_exit keeps all_freed;
+          tables = no_updates;
+        };
+        same_frames = same_frames;
+      }));
+    }
+
+  pub repeats :
+      {arguments : List Value} {memory : Memory} {touched : List History.Access}
+      {cpu : Cpu Registers}
+      → at_top it (get r0 cpu) (get r1 cpu) (get r2 cpu) cpu.bytes ≡ cpu
+      → Arguments
+          (Encodes (PointsToCode setting.image) memory)
+          (get r0 cpu)
+          (get r1 cpu)
+          (get r2 cpu)
+          arguments
+      → Keeps it no_slots memory cpu.bytes
+      → Goes it 1 1 1 (resumed (body arguments) it.site.callers) it.start.frames memory touched cpu
+  repeats {arguments} {memory} {touched} same passes keeps =
+      subst
+        (Goes it 1 1 1 (resumed (body arguments) it.site.callers) it.start.frames memory touched)
+        same
+        (record {
+          out = λ _ _ _ a b. arrives (inr ((omega a, omega b), inl (inl (is_at_top passes keeps))));
+        })

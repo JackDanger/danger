@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A coroutine's jump on its tag follows the switch that `resumed` has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Binds, ForEach, Label, Placement, label_address
+from Rattle.assembler.specs.Lemmas.Running use the_processor
+from Rattle.assembler.specs.Machine use Core
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Instructions use Rax
+from Rattle.x64_refinement.specs.Internal.Codegen use CallRuntime
+from Rattle.x64_refinement.specs.Internal.Nesting use Nesting, ResumeHere, past_body
+from Rattle.x64_refinement.specs.Internal.Statement use
+    CoroutineCode, JumpToPoint, StartsAtLabel, coroutine_nesting, function_nesting, resume_cases
+from Rattle.x64_refinement.specs.Internal.Statement.Cases use target_of
+from Rattle.x64_refinement.specs.Internal.Uses use arms_uses, body_uses
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, along, at_address, runner_of, the_context, unless_fault
+from Rattle.x64_refinement.specs.Lemmas.Changes use AreNamed
+from Rattle.x64_refinement.specs.Lemmas.Control.Assignments use assign_performs
+from Rattle.x64_refinement.specs.Lemmas.Control.Cases use run_jump_to_case, target_of-append
+from Rattle.x64_refinement.specs.Lemmas.Control.Continuations use
+    Fits, Position, body_tree, reserved_tree, statement_tree
+from Rattle.x64_refinement.specs.Lemmas.Control.Keys use run_load_key
+from Rattle.x64_refinement.specs.Lemmas.Control.Labels use
+    AlwaysRuns, Resumes, body_resumes, runs_before, skip_fits
+from Rattle.x64_refinement.specs.Lemmas.Control.Statements use
+    append-nil, at_reserve, is_reserving, resume_here_is_empty, runs_abort, second_fits, waiting_if
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, kept
+from RattleDenotation.Context use Context, as_bits
+from RattleDenotation.Coroutine use Coroutine, entries, from_label, or_abort, resumed
+from RattleDenotation.Denotation use run_arms, run_body
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+use RattleFunction.Proofs.Blocks
+from RattleFunction.Simulation use State
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Statement, Ty, local_types, ◌⨾◌
+from RattleLanguage.Value use fits
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.Among use both_among
+from RattleTrees.Proofs.Tree use bind_assoc
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (context : Context) (types : List Ty) (body : Body) (tag : ℕ) (locals : Locals) where
+  entry_found : (count : ℕ)
+      → tag < count
+      → run_arms context types (entries body count) tag locals
+        ≡ run_body context types (or_abort (from_label tag body)) locals
+  entry_found zero is_below = absurd (omega only is_below)
+  entry_found (suc last) is_below = by_test (eqb tag last) refl (entry_found last)
+    where
+      by_test : (b : Bool)
+          → eqb tag last ≡ b
+          → (tag < last
+              → run_arms context types (entries body last) tag locals
+                ≡ run_body context types (or_abort (from_label tag body)) locals)
+          → cond
+              (is_some (only_if b last))
+              (run_body context types (or_abort (from_label last body)) locals)
+              (run_arms context types (entries body last) tag locals)
+            ≡ run_body context types (or_abort (from_label tag body)) locals
+      by_test true is_last _ =
+          let same : last ≡ tag = grind_qf only is_last in
+          ap (λ number. run_body context types (or_abort (from_label number body)) locals) same
+      by_test false differs earlier = earlier (grind_qf only (differs, is_below))
+
+  entry_missing : (count : ℕ)
+      → count ≤ tag
+      → run_arms context types (entries body count) tag locals
+        ≡ run_body context types (or_abort none) locals
+  entry_missing zero _ = refl
+  entry_missing (suc last) is_above =
+      let differs : eqb tag last ≡ false = grind_qf only is_above in
+      rw differs (entry_missing last (omega only is_above))
+
+-- The first entry has the whole body.
+entries_fit :
+    {at : Placement} {this : Activation at.image} {here : Position at this} {nesting : Nesting}
+    (points : ℕ → Option Label) (rest : Body) (count : ℕ)
+    → 0 < count
+    → Fits at this here nesting (arms_uses (entries (Mir.label 0 ⨾ rest) count))
+    → Fits at this here (record nesting { resume_points = points }) (body_uses rest)
+entries_fit _ _ zero is_counted _ = absurd (omega only is_counted)
+entries_fit {this} _ rest (suc zero) _ fits = record {
+  has_depth = fits.has_depth;
+  can_exit = fits.can_exit;
+  is_running = fits.is_running;
+  keeps_spares = fits.keeps_spares;
+  has_outcome = fits.has_outcome;
+  are_named = subst⁻¹ (AreNamed this) (append-nil (body_uses rest)) fits.are_named;
+}
+entries_fit {this} {nesting} points rest (suc (suc earlier)) _ fits =
+    let part = or_abort (from_label (suc earlier) (Mir.label 0 ⨾ rest)) in
+    entries_fit {nesting = nesting} points rest (suc earlier) (omega only)
+      (second_fits (body_uses part) (arms_uses (entries (Mir.label 0 ⨾ rest) (suc earlier))) fits)
+
+binds_all : (at : Placement) (points : ℕ → Option Label) (number : ℕ) (label : Label)
+    → points number ≡ some label
+    → (count from to : ℕ) → ForEach count (λ own. ResumeHere (points own)) at from to
+    → number < count
+    → to ≡ label_address at label
+binds_all _ _ _ _ _ zero _ _ _ is_below = absurd (omega only is_below)
+binds_all at points number label is_point (suc last) from to code is_below =
+    by_test (eqb last number) refl
+      (binds_all at points number label is_point last from code.middle code.first)
+  where
+    by_test : (b : Bool)
+        → eqb last number ≡ b
+        → (number < last → code.middle ≡ label_address at label)
+        → to ≡ label_address at label
+    by_test true is_last _ =
+        let same : last ≡ number = grind_qf only is_last in
+        let binds : Binds label at code.middle to =
+          subst (λ it. ResumeHere it at code.middle to) (ap points same ∙ is_point) code.rest in
+        binds.0 ∙ sym binds.1
+    by_test false differs earlier =
+        resume_here_is_empty at code.middle to (points last) code.rest
+        ∙ earlier (grind_qf only (differs, is_below))
+
+point_target : (labels : ℕ → Label) (missing : Label) (tag count : ℕ)
+    → target_of (resume_cases labels count) missing tag ≡ cond (ltb tag count) (labels tag) missing
+point_target _ _ _ zero = grind_qf only
+point_target labels missing tag (suc last) =
+    let later = cond (eqb tag last) (labels last) missing in
+    grind_qf only (target_of-append (resume_cases labels last) [ (last, labels last) ] missing tag,
+      point_target labels later tag last)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (labels : ℕ → Label) (from tag : ℕ) (s : Core) (has_tag : s.register Rax ≡ tag) where
+  run_jump_on_tag : (count to : ℕ)
+      → JumpToPoint labels count at from to
+      → (tag < count
+          → (t : Core) → kept t ≡ kept s
+          → At aim tree h (label_address at (labels tag)) t)
+      → (count ≤ tag → (t : Core) → kept t ≡ kept s → At aim tree h to t)
+      → At aim tree h from s
+  run_jump_on_tag count _ labeled found missing =
+      let is_target = ap (label_address at) (point_target labels labeled.label tag count) in
+      let binds = labeled.code.rest in
+      run_jump_to_case at false (resume_cases labels count) labeled.label from _ tag s
+        labeled.code.first has_tag
+        λ t same. at_address (sym is_target) (
+          Blocks.by_test (ltb tag count)
+            (λ is_below. at_address (rw is_below) (found (grind_qf only is_below) t same))
+            λ is_above.
+              at_address (binds.0 ∙ sym binds.1 ∙ rw is_above)
+                (missing (grind_qf only is_above) t same))
+
+mod _ (at : Placement) (this : Activation at.image)
+    (origin : State (the_processor (runner_of this.host))) (here : Position at this)
+    (coroutine : Coroutine) (starts : StartsAtLabel coroutine) (labels : ℕ → Label) (from to : ℕ)
+    (code : CoroutineCode this.plan coroutine labels at from to)
+    (fits : Fits at this here
+      (function_nesting this.plan)
+      (body_uses (resumed coroutine).body)) where
+  abbrev pub body_end : ℕ
+  body_end = code.rest.rest.rest.rest.middle
+
+  abbrev all_entries : Arms
+  all_entries = entries coroutine.function.body coroutine.label_count
+
+  body_fits :
+      Fits at this here
+        (coroutine_nesting this.plan coroutine labels)
+        (body_uses coroutine.function.body)
+  body_fits =
+      let nesting = coroutine_nesting this.plan coroutine labels in
+      subst⁻¹
+        (λ body.
+          Fits at this here (function_nesting this.plan)
+            (arms_uses (entries body coroutine.label_count))
+          → Fits at this here nesting (body_uses body))
+        starts.is_first
+        (entries_fit nesting.resume_points starts.rest coroutine.label_count starts.is_counted)
+        (record {
+          has_depth = fits.has_depth;
+          can_exit = fits.can_exit;
+          is_running = fits.is_running;
+          keeps_spares = fits.keeps_spares;
+          has_outcome = fits.has_outcome;
+          are_named =
+              subst⁻¹ (AreNamed this) (append-nil (arms_uses all_entries))
+                (record { each = λ it listed. fits.are_named.each it (inr listed) });
+        })
+
+  runs_last : (statement : Statement) (start : ℕ)
+      → AlwaysRuns at this origin here start body_end (reserved_tree at this statement)
+      → AlwaysRuns at this origin here start body_end (body_tree at this (statement ⨾ Mir.skip))
+  runs_last statement start =
+      runs_before at this origin here start body_end body_end (reserved_tree at this statement)
+        (function_nesting this.plan) Mir.skip refl (skip_fits fits)
+
+  runs_missing : (start end : ℕ)
+      → CallRuntime Runtime.Panic at start end
+      → AlwaysRuns at this origin here start body_end (body_tree at this (or_abort none))
+  runs_missing start end aborts =
+      runs_last (Mir.abort Mir.user_abort) start
+        (runs_abort at this origin Mir.user_abort here start end body_end aborts)
+
+  runs_entry : (tag : ℕ)
+      → tag < coroutine.label_count
+      → AlwaysRuns at this origin here
+          (label_address at (labels tag))
+          body_end
+          (body_tree at this (or_abort (from_label tag coroutine.function.body)))
+  runs_entry tag is_below = by_search (from_label tag coroutine.function.body) refl (
+      body_resumes at this origin tag (labels tag) coroutine.function.body here
+        (coroutine_nesting this.plan coroutine labels) _ body_end code.rest.rest.rest.rest.first
+        body_fits is_point)
+    where
+      is_point : only_if (ltb tag coroutine.label_count) (labels tag) ≡ some (labels tag)
+      is_point =
+          let is_counted : ltb tag coroutine.label_count ≡ true = grind_qf only is_below in
+          rw is_counted
+
+      by_search : (found : Option Body)
+          → from_label tag coroutine.function.body ≡ found
+          → Resumes at this origin tag (labels tag) here body_end found
+          → AlwaysRuns at this origin here
+              (label_address at (labels tag))
+              body_end
+              (body_tree at this (or_abort found))
+      by_search (some _) _ runs = runs
+      by_search none is_missing _ =
+          let tail = code.rest.rest.rest.rest.rest.rest in
+          let points =
+            (past_body coroutine.function.body
+              (coroutine_nesting this.plan coroutine labels)).resume_points in
+          let is_bound =
+            binds_all at points tag (labels tag) (rw is_missing is_point) coroutine.label_count _
+              tail.middle tail.first is_below in
+          runs_missing _ to
+            (subst (λ start. CallRuntime Runtime.Panic at start to) is_bound tail.rest)
+
+  runs_switch :
+      AlwaysRuns at this origin here code.middle body_end
+        (statement_tree at this (Mir.switch (Mir.copy coroutine.tag_local) all_entries))
+  runs_switch s rest after continues locals h ready =
+      let still_ready = λ (t : Core) (same : kept t ≡ kept s).
+        subst⁻¹ (Ready here.scope here.scope.bottom locals h.shared) same ready in
+      along (bind_assoc _ _ rest) (
+        unless_fault _ λ tag gives.
+          let (value, is_read, has_bits) =
+            bind_found (Expressions.read (the_context this) locals (Mir.copy coroutine.tag_local))
+              as_bits gives in
+          run_load_key at _ code.middle s ready (Mir.copy coroutine.tag_local) value tag
+            code.rest.first is_read has_bits
+            λ t (same, has_tag).
+              run_jump_on_tag at labels _ tag t has_tag coroutine.label_count _ code.rest.rest.first
+                (λ is_below u still.
+                  along
+                    (ap (λ tree. tree >>= rest)
+                      (entry_found (the_context this) (local_types this.plan.f)
+                        coroutine.function.body tag locals _ is_below))
+                    (runs_entry tag is_below u rest after continues locals h
+                      (still_ready u (still ∙ same))))
+                λ is_above u still.
+                  along
+                    (ap (λ tree. tree >>= rest)
+                      (entry_missing (the_context this) (local_types this.plan.f)
+                        coroutine.function.body tag locals _ is_above))
+                    (runs_missing _ _ code.rest.rest.rest.first u rest after continues locals h
+                      (still_ready u (still ∙ same))))
+
+  pub coroutine_correct :
+      AlwaysRuns at this origin here from body_end (body_tree at this (resumed coroutine).body)
+  coroutine_correct s rest after continues locals h ready =
+      let loading = Mir.assign coroutine.tag_local (Mir.load coroutine.tag) in
+      along (bind_assoc _ _ rest) (
+        at_reserve h locals loading (statement_tree at this loading locals) _ (
+          assign_performs at _ here.scope from code.middle coroutine.tag_local
+            (Mir.load coroutine.tag) code.first
+            (record {
+              each =
+                  (both_among (body_uses this.plan.f.body) [ loading ] (arms_uses all_entries ++ [])
+                    fits.are_named.each).0;
+            })
+            refl locals (waiting_if (the_context this) locals loading h) s _
+            (fits.is_running, is_reserving (the_context this) locals loading h) ready
+            λ changed later t.
+              runs_last (Mir.switch (Mir.copy coroutine.tag_local) all_entries) code.middle
+                runs_switch t rest after continues changed later))

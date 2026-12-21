@@ -1,0 +1,811 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The second step for a crate: each function's goal and proof, and then the crate's theorem.
+
+pub(crate) mod assembly;
+mod authored;
+mod checking;
+mod claims;
+pub(crate) mod foreign;
+pub(crate) mod hidden_errors;
+mod homes;
+mod imported;
+pub(crate) mod laws;
+mod misread;
+pub(crate) mod named;
+mod notes;
+mod parametric;
+mod planning;
+pub(crate) mod sizes;
+mod spelling;
+pub(crate) mod starts;
+mod stating;
+pub(crate) mod words;
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+ghost { from Rattle.prover.specs.Formats.Theorem use format as format_of_Theorem };
+
+use self::foreign::Foreign;
+use crate::closures::inferring::BodyLevels;
+use crate::code::clashes::check_names;
+use crate::code::define_function;
+use crate::contracts::owed::Debts;
+use crate::contracts::reaching::Step;
+use crate::contracts::unchecked::Unchecked;
+use crate::contracts::{check_coverage, gather_parts, hiding_of};
+use crate::generated::inferred::read_all;
+use crate::generated::{Generated, SolvedItem, generate, not_by_hand, solve_all};
+use crate::headers::accounting::check_nothing_is_skipped;
+use crate::headers::validating::{Validation, keep_checks_of};
+use crate::headers::{self, Headers};
+use crate::hiding::{Hiding, Private, split};
+use crate::instances::Leveled;
+use crate::layers::{Gathering, Layers, Need, Place, move_linked_types};
+use crate::layouts::typing::Defined;
+use crate::link::items::Needs;
+use crate::prover::read_bytes;
+use crate::select::{Selected, Selection, select, select_usable};
+use crate::theorem::starts::add_starts;
+use crate::verdict::owners;
+use crate::{Contracts, Crate, Error, Interfaces, Prover, closures, link};
+use antt::{File, Interface, LargeModule, Mentions, Module, Project};
+use assembly::Code;
+use authored::Authored;
+use base::{IdVec, ItemId, ItemPath, Name};
+use checking::check_and_assemble;
+use claims::Claims;
+use codegen::{Named, Unit};
+use elaborate::Elaborated;
+use encoding::{DecodeError, Decoder, Encode, Encoder};
+use goals::{Library, Opaque, Plan};
+use homes::Homes;
+use limits::CompilationConfig;
+use named::selected_or_named;
+use planning::plan_crate;
+use pool::Pool;
+use resolve::Definitions;
+use statements::{Law, Stated};
+use stating::{cite_proofs, state_goals};
+use std::collections::BTreeSet;
+
+/// That some MIR meets its contracts, in any program that provides what it uses. Of a crate's layers, the
+/// first in its file has the hidden parts, and the upper has all else that is about the whole crate.
+#[derive(Drop)]
+pub struct Theorem {
+    pub(crate) krate: Name,
+    pub(crate) mir: Unit,
+    /// The crate's other items, each with whether it is a function.
+    pub(crate) left_out: IdVec<(), Named<bool>>,
+    /// How many opaque types it hides.
+    pub(crate) opaque_count: u32,
+    pub(crate) hidden_parts: IdVec<(), Name>,
+    pub(crate) headers: IdVec<(), Defined>,
+    /// The items whose headers its type check needs.
+    pub(crate) named: IdVec<(), ItemId>,
+    /// The interface of that check, which is empty until the typing step. The upper layer has it for all.
+    pub(crate) typing: IdVec<(), u8>,
+    /// The limits that the typing step ran with, or `None` before it runs.
+    pub(crate) typed_with: Option<CompilationConfig>,
+    /// The least `max_type_depth` of the programs that it is about.
+    pub(crate) type_depth: u32,
+    pub(crate) leveled: Leveled,
+    /// The other items that its proofs use. A lower layer also lists its own, so that each leads back to
+    /// where the layer is entered.
+    pub(crate) used: IdVec<(), Need>,
+    /// Empty unless the crate is sliced.
+    pub(crate) items: IdVec<(), Needs>,
+    pub(crate) is_sliced: bool,
+    /// What the crate declares for another to define.
+    pub(crate) linked: IdVec<(), (ItemId, Name)>,
+    /// A lower layer's number, or `None` for the upper layer.
+    pub(crate) lower: Option<u32>,
+    /// The upper layer has it for all.
+    pub(crate) assembly: IdVec<(), Code>,
+    /// The methods that it proves, and that have only their traits' defaults for MIR.
+    pub(crate) inherited: IdVec<(), (ItemId, Name)>,
+    /// Its imports and exports. The upper layer has them for all.
+    pub(crate) foreign: IdVec<(), Foreign>,
+    /// The functions whose calls a back end may compute as steps inside one block. The upper layer has
+    /// them for all.
+    pub(crate) steps: IdVec<(), ItemId>,
+    pub(crate) main_is_total: bool,
+}
+
+impl Theorem {
+    #[total]
+    pub fn mir(&self) -> &Unit {
+        &self.mir
+    }
+
+    /// Where the verdict finds its hidden parts, and its items with further levels.
+    #[never_panics]
+    pub(crate) fn exported(&self) -> ItemPath {
+        self.place().path(if self.is_sliced {
+            Library::Items
+        } else {
+            Library::Link
+        })
+    }
+
+    #[never_panics]
+    pub(crate) fn code_library(&self) -> Library {
+        if self.is_sliced {
+            Library::Slice
+        } else {
+            Library::Code
+        }
+    }
+
+    #[never_panics]
+    pub(crate) fn place(&self) -> Place<'_> {
+        Place {
+            krate: self.krate.as_str(),
+            lower: self.lower,
+        }
+    }
+
+    #[never_panics]
+    pub(crate) fn declares(&self, id: ItemId) -> bool {
+        self.linked.as_slice().iter().any(|it| it.0 == id)
+    }
+}
+
+/// What is stated of a crate, before its functions are planned.
+#[derive(Drop)]
+struct StatedCrate {
+    /// Its own contracts, and those of every crate below it.
+    known: Vec<Contracts>,
+    headers: Headers,
+    stated: Stated,
+    validation: Validation,
+    private: Private,
+    unchecked: Option<Unchecked>,
+    owed: Debts,
+    inferred: Vec<BodyLevels>,
+}
+
+impl Prover {
+    /// Proves a crate's MIR, given the contracts of every crate below it. Unless its own are among
+    /// them, this checks those too, with `specs`.
+    ///
+    /// It is about programs whose `max_type_depth` is at least `type_depth`. antt's interface has the
+    /// proofs of all the layers. A trial gives neither.
+    pub fn check_theorem(
+        &self,
+        source: &Crate<'_>,
+        mut definitions: Definitions,
+        whole: &Unit,
+        bodies: &[Elaborated],
+        known: Vec<Contracts>,
+        interfaces: &Interfaces,
+        specs: Vec<File>,
+        proofs: Vec<File>,
+        selection: Selection<'_>,
+        type_depth: u32,
+        pool: &Pool,
+    ) -> Result<Option<(Layers, Interface)>, Vec<Error>>
+        panics_only_if { AnttMayPanic }
+    {
+        check_inputs(&definitions, whole, &known)?;
+        let authored = Authored::new(source.name, proofs)?;
+        let hidden = closures::returned::Hidden::reveal(&mut definitions, &known)?;
+        let solved = solve_all(definitions.items(), bodies, pool)?;
+        let all = state_crate(
+            source,
+            definitions,
+            &hidden,
+            whole,
+            &solved,
+            known,
+            specs,
+            pool,
+        )?;
+        let moved = move_linked_types(whole, all.headers.definitions.items(), &all.known)?;
+        let proved = self.prove_stated(
+            source, all, interfaces, &moved, bodies, &solved, authored, selection, type_depth, pool,
+        );
+
+        // The step is about to end, so freeing these would only waste time.
+        std::mem::forget((solved, moved, hidden));
+        proved
+    }
+
+    fn prove_stated(
+        &self,
+        source: &Crate<'_>,
+        all: StatedCrate,
+        interfaces: &Interfaces,
+        whole: &Unit,
+        bodies: &[Elaborated],
+        solved: &[SolvedItem<'_>],
+        authored: Authored,
+        selection: Selection<'_>,
+        type_depth: u32,
+        pool: &Pool,
+    ) -> Result<Option<(Layers, Interface)>, Vec<Error>>
+        panics_only_if { AnttMayPanic }
+    {
+        let krate = source.name;
+        let StatedCrate {
+            known,
+            headers,
+            stated,
+            validation,
+            private,
+            unchecked,
+            owed,
+            mut inferred,
+        } = all;
+        let contracts = known.as_slice();
+        let (hidden_parts, assumed) = (private.parts.clone(), private.laws.clone());
+
+        let Stated {
+            private_contracts,
+            mut closures,
+            laws,
+            declared,
+            errors,
+            ..
+        } = stated;
+
+        let mut src = Module::new();
+        let mentioned = authored.mentioned();
+        let items = headers::closed_items(&headers.definitions, &headers.earlier)?;
+        let plan = plan_crate(
+            &headers, items, type_depth, source, whole, bodies, &inferred, contracts, &mentioned,
+            &mut src,
+        )?;
+
+        let Validation {
+            mut checks,
+            checked,
+            steps,
+            errors: undescribed,
+            claimed,
+            mut assembly,
+            foreign: declarations,
+            ..
+        } = validation;
+        let refused = first_refusals(selection.statement_errors(&headers, &errors), undescribed);
+        let mut selected = select_usable(
+            &plan,
+            &headers,
+            contracts,
+            whole,
+            selection,
+            refused,
+            bodies,
+            &mut inferred,
+        )?;
+        let opaque = opaque_among(&plan, &selected, &headers)?;
+        if selection.is_trial && !selection.only.is_empty() {
+            keep_checks_of(
+                &selected.written_functions(&plan),
+                &checked,
+                &mut checks,
+                pool,
+            );
+        }
+
+        define_functions(&mut src, whole);
+
+        let words = authored.words_to_state(selection);
+        let in_scope = select(&plan, contracts, whole, selection, &words);
+
+        let trimmed = selection
+            .skips_proofs()
+            .then(|| selected_or_named(&plan, &selected, &in_scope, &words));
+        let attempted = trimmed.as_ref().unwrap_or(&in_scope);
+
+        let (exported, by_hand) = (authored.declared(), authored.public_functions());
+        let wanted = not_by_hand(&plan, attempted, &by_hand, &headers);
+        let (of_closures, early) = read_all(
+            source,
+            solved,
+            &inferred,
+            &plan,
+            attempted,
+            &wanted,
+            &headers,
+            &exported,
+            &mentioned,
+            &mut closures,
+            pool,
+        )?;
+
+        let step = if selection.is_trial {
+            Step::Trial
+        } else {
+            Step::Theorem(krate)
+        };
+        let (mut project, mut hiding) = begin_project(
+            self.project_over(contracts, interfaces, step),
+            &headers,
+            contracts,
+            krate,
+            unchecked,
+            private,
+            selection,
+            pool,
+        );
+        hiding.offer_to_tactics(&authored.names_ending_in("-agrees-Hidden"));
+        declared.withhold_in(&mut project);
+        add_stated(
+            krate,
+            private_contracts,
+            closures,
+            &mut hiding,
+            &mut project,
+            pool,
+        );
+
+        // The generated proofs cite the goals, and are rewritten as they are made.
+        let mut goals = state_with_laws(&plan, &in_scope, &headers, &laws)?;
+        hiding.rewrite_on(&Library::Goals.path(krate), &mut goals, pool);
+
+        let mut answers = authored.answers(krate, &headers);
+        let Generated {
+            mut given,
+            needs,
+            mentions,
+            theorems: generated,
+            debts,
+        } = generate(
+            source,
+            &*solved,
+            &inferred,
+            &plan,
+            &selected,
+            &wanted,
+            early,
+            selection.skips_proofs().then_some(&words),
+            &by_hand,
+            &headers,
+            &exported,
+            &mentioned,
+            &of_closures,
+            &authored.invariants,
+            dispensable(krate, selection),
+            &mut answers,
+            &mut hiding,
+            &mut project,
+            pool,
+        );
+
+        let claims = Claims::new(source, solved, &selected, &headers, &generated, &mut given);
+        let mut theorems = cite_proofs(
+            &plan,
+            &selected,
+            &opaque,
+            &headers,
+            &claims,
+            &authored.names_ending_in("-by_hand"),
+            generated,
+        );
+        check_nothing_is_skipped(source, &headers, bodies, &claimed, selection, &mut theorems)?;
+        laws::cite_proofs(&plan, &laws, &mut theorems);
+        parametric::cite_proofs(&plan, &headers, &mut theorems);
+
+        let assembly_goals = assembly.take_goals(&selected, selection.uses_avx512);
+        let stubs = assembly.stubs(&plan, &selected)?;
+        if stubs.is_some() {
+            link::stubs::replace_references(assembly.linked(), &mut selected);
+        }
+
+        let foreign = self::foreign::add(
+            &plan,
+            source,
+            whole,
+            declarations,
+            &mut hiding,
+            &mut project,
+        );
+        add_given(krate, src, given, &mut project);
+        let homes = authored.homes(krate);
+        let proofs = authored.add_invariants(krate, &mut project);
+        add_goals(krate, goals, needs, &mut project);
+        add_if_any(assembly_goals, &mut hiding, &mut project);
+        let calls = answers.take_calls();
+        project.add_files(Library::Proofs.path(krate), proofs);
+        // Step checks cite the author's -reads and -step proofs. The facade
+        // resolves library prefixes when each generated module is added.
+        add_citing(
+            descriptions::library(krate).child("checks"),
+            checks,
+            &homes,
+            &mut hiding,
+            &mut project,
+            pool,
+        );
+        hiding.add_on(&mut project, Library::Answers.path(krate), calls, pool);
+        add_citing(
+            Library::Theorems.path(krate),
+            theorems,
+            &homes,
+            &mut hiding,
+            &mut project,
+            pool,
+        );
+        if let Some((path, generated)) = stubs {
+            add_citing(path, generated, &homes, &mut hiding, &mut project, pool);
+        }
+
+        // A trial doesn't link the functions' proofs.
+        let mut layers = None;
+        if selection.is_trial {
+            project.add_module(empty_library(krate), Module::new());
+        } else {
+            assembly.export(&mut project);
+            add_starts(&plan, &selected, &mut hiding, &mut project);
+            let gathering = Gathering {
+                contracts,
+                opaque: &opaque,
+                hidden_parts: &hidden_parts,
+                laws: &assumed,
+                is_sliced: selection.is_sliced,
+                type_depth,
+            };
+            layers = Some(gathering.add(&plan, &selected, &headers, &mut hiding, &mut project)?);
+            if !selection.is_sliced {
+                export_statements(krate, &mut project);
+            }
+        }
+
+        if let Some(mentions) = mentions {
+            project.drop_unmentioned(mentions, pool);
+        }
+        let outcome = check_and_assemble(
+            self,
+            project,
+            source,
+            &plan,
+            &selected,
+            &headers,
+            &hiding,
+            &laws,
+            &debts,
+            &owed,
+            &claims,
+            &assembly,
+            interfaces,
+            &mut answers,
+            selection.is_trial,
+            pool,
+        );
+
+        // As in `check_theorem`. Each goes before what it borrows from.
+        std::mem::forget((wanted, trimmed, in_scope, selected, opaque, of_closures));
+        std::mem::forget((plan, hiding, debts, answers, words, owed, laws));
+        std::mem::forget((headers, known, inferred));
+        let (checked, machine_code) = outcome?;
+        match layers {
+            Some(layers) => Ok(Some((completed(layers, machine_code, foreign, steps), checked))),
+            None => Ok(None),
+        }
+    }
+}
+
+impl Encode for Theorem {
+    ghost format = { format_of_Theorem };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        self.krate.encode(out);
+        self.mir.encode(out);
+        self.left_out.encode(out);
+        self.opaque_count.encode(out);
+        self.hidden_parts.encode(out);
+        self.headers.encode(out);
+        self.named.encode(out);
+        out.write_bytes(self.typing.as_slice());
+        self.typed_with.encode(out);
+        self.type_depth.encode(out);
+        self.leveled.encode(out);
+        self.used.encode(out);
+        self.items.encode(out);
+        self.is_sliced.encode(out);
+        self.linked.encode(out);
+        self.lower.encode(out);
+        self.assembly.encode(out);
+        self.inherited.encode(out);
+        self.foreign.encode(out);
+        self.steps.encode(out);
+        self.main_is_total.encode(out);
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let krate = Name::decode(input)?;
+        let mir = Unit::decode(input)?;
+        let left_out = IdVec::decode(input)?;
+        let opaque_count = u32::decode(input)?;
+        let hidden_parts = IdVec::decode(input)?;
+        let headers = IdVec::decode(input)?;
+        let named = IdVec::decode(input)?;
+        let typing = read_bytes(input)?;
+        let typed_with = Option::decode(input)?;
+        let type_depth = u32::decode(input)?;
+        let leveled = Leveled::decode(input)?;
+        let used = IdVec::decode(input)?;
+        let items = IdVec::decode(input)?;
+        let is_sliced = bool::decode(input)?;
+        let linked = IdVec::decode(input)?;
+        let lower = Option::decode(input)?;
+        let assembly = IdVec::decode(input)?;
+        let inherited = IdVec::decode(input)?;
+        let foreign = IdVec::decode(input)?;
+        let steps = IdVec::decode(input)?;
+        let main_is_total = bool::decode(input)?;
+        Ok(Theorem {
+            krate,
+            mir,
+            left_out,
+            opaque_count,
+            hidden_parts,
+            headers,
+            named,
+            typing,
+            typed_with,
+            type_depth,
+            leveled,
+            used,
+            items,
+            is_sliced,
+            linked,
+            lower,
+            assembly,
+            inherited,
+            foreign,
+            steps,
+            main_is_total,
+        })
+    }
+}
+
+#[never_panics]
+fn completed(
+    layers: Layers,
+    machine_code: Vec<Code>,
+    foreign: IdVec<(), Foreign>,
+    steps: Vec<ItemId>,
+) -> Layers {
+    let (lower, mut upper) = layers;
+    upper.assembly = IdVec::from_vec(machine_code);
+    upper.foreign = foreign;
+    upper.steps = IdVec::from_vec(steps);
+    (lower, upper)
+}
+
+#[never_panics]
+fn check_inputs(
+    definitions: &Definitions,
+    whole: &Unit,
+    known: &[Contracts],
+) -> Result<(), Vec<Error>> {
+    owners::check_crate(definitions, whole, known)?;
+    check_coverage(definitions, known)
+}
+
+fn state_crate(
+    source: &Crate<'_>,
+    definitions: Definitions,
+    hidden: &closures::returned::Hidden,
+    whole: &Unit,
+    solved: &[SolvedItem<'_>],
+    mut known: Vec<Contracts>,
+    specs: Vec<File>,
+    pool: &Pool,
+) -> Result<StatedCrate, Vec<Error>>
+    panics_only_if { AnttMayPanic }
+{
+    let krate = source.name;
+    let (mut headers, mut stated, mut validation) = headers::state(
+        source,
+        definitions,
+        hidden,
+        whole,
+        &known,
+        &specs,
+        solved,
+        pool,
+    )?;
+    let closed = headers::closed_items(&headers.definitions, &headers.earlier)?;
+    let mut private = split(krate, closed, &mut stated, pool);
+    crate::contracts::reader_laws::state(closed, &specs, &known, &mut stated, &mut private);
+
+    let (unchecked, owed) = Unchecked::unless_known(
+        krate,
+        &headers,
+        &private,
+        whole,
+        specs,
+        &mut stated,
+        &mut validation,
+        &mut known,
+        pool,
+    )?;
+    let inferred = closures::state(source, solved, &mut headers, &mut stated, pool)?;
+
+    Ok(StatedCrate {
+        known,
+        headers,
+        stated,
+        validation,
+        private,
+        unchecked,
+        owed,
+        inferred,
+    })
+}
+
+/// Removes each report that one of the author's libraries lacks a name, and says whether there were any.
+#[never_panics]
+pub(crate) fn remove_missing(errors: &mut Vec<Error>, library: &str, name: &str) -> bool {
+    let missing = format!(".crate.{library}` doesn't export `{name}`");
+    let count = errors.len();
+
+    errors.retain(
+        |error| !matches!(error, Error::Antt(antt::Error::Undefined { message, .. }) if message.contains(missing.as_str())),
+    );
+    errors.len() < count
+}
+
+#[never_panics]
+fn define_functions(src: &mut Module, whole: &Unit) {
+    for function in whole.functions() {
+        define_function(src, function);
+    }
+}
+
+#[never_panics]
+fn state_with_laws(
+    plan: &Plan<'_>,
+    in_scope: &Selected<'_, '_>,
+    headers: &Headers,
+    laws: &[Law],
+) -> Result<Module, Vec<Error>> {
+    let mut goals = state_goals(plan, in_scope, headers)?;
+    laws::state_goals(plan, laws, &mut goals);
+    check_names(&mut goals)?;
+    Ok(goals)
+}
+
+fn begin_project(
+    mut project: Project,
+    headers: &Headers,
+    contracts: &[Contracts],
+    krate: &str,
+    unchecked: Option<Unchecked>,
+    private: Private,
+    selection: Selection<'_>,
+    pool: &Pool,
+) -> (Project, Hiding)
+    panics_only_if { AnttMayPanic }
+{
+    if selection.is_trial {
+        // A check that exports nothing at all needs every crate's records.
+        if !selection.has_records {
+            project.export(&empty_library(krate));
+        }
+        project.export_no_more();
+    }
+    let mut hiding = hiding_of(contracts);
+    gather_parts(&mut project, contracts, krate, "theorem");
+    if let Some(libraries) = unchecked {
+        libraries.add_to(&mut project, &mut hiding, krate, pool);
+    }
+    hiding.reveal(&mut project, krate, private);
+    hiding.restate(&headers.valued.crates);
+    (project, hiding)
+}
+
+#[never_panics]
+fn empty_library(krate: &str) -> ItemPath {
+    Library::Link.path(krate).child("nothing")
+}
+
+/// The libraries of which a trial of some functions checks only what the others lead to.
+#[never_panics]
+fn dispensable(krate: &str, selection: Selection<'_>) -> Option<Mentions> {
+    if !selection.is_trial || selection.only.is_empty() {
+        return None;
+    }
+    Some(Mentions::within(vec![
+        Library::Private.path(krate),
+        statements::Library::PrivateContracts.path(krate),
+        statements::Library::Closures.path(krate),
+        Library::Src.path(krate),
+        Library::Goals.path(krate),
+    ]))
+}
+
+#[never_panics]
+fn add_given(krate: &str, src: Module, given: Module, project: &mut Project) {
+    project.add_module(Library::Src.path(krate), src);
+    project.add_module(Library::Given.path(krate), given);
+}
+
+#[never_panics]
+fn add_goals(krate: &str, goals: Module, needs: LargeModule, project: &mut Project) {
+    project.add_module(Library::Goals.path(krate), goals);
+    project.add_large(Library::Needs.path(krate), needs);
+}
+
+/// `hiding` comes first, since it knows an author's proof by its being cited at the root.
+#[never_panics]
+fn add_citing(
+    path: ItemPath,
+    mut generated: Module,
+    homes: &Homes,
+    hiding: &mut Hiding,
+    project: &mut Project,
+    pool: &Pool,
+) {
+    hiding.rewrite_on(&path, &mut generated, pool);
+    homes.redirect(&mut generated);
+    project.add_module(path, generated);
+}
+
+#[never_panics]
+fn add_if_any(library: Option<(ItemPath, Module)>, hiding: &mut Hiding, project: &mut Project) {
+    if let Some((path, generated)) = library {
+        hiding.add(project, path, generated);
+    }
+}
+
+#[never_panics]
+fn first_refusals(unstated: Vec<Error>, undescribed: Vec<Error>) -> Vec<Error> {
+    if unstated.is_empty() {
+        undescribed
+    } else {
+        unstated
+    }
+}
+
+#[never_panics]
+fn opaque_among(
+    plan: &Plan<'_>,
+    selected: &Selected<'_, '_>,
+    headers: &Headers,
+) -> Result<Vec<Opaque>, Vec<Error>> {
+    let mut declared = BTreeSet::new();
+    for it in selected.mir.declarations() {
+        declared.insert(it.id());
+    }
+
+    let in_cycle = match plan.opaque_in_order(&declared) {
+        Ok(order) => return Ok(order),
+        Err(it) => it,
+    };
+    let Some(location) = headers.locations.get(&in_cycle.id()).copied() else {
+        return Err(crate::error::ill_formed());
+    };
+    let name = Name::new(&in_cycle.name());
+    Err(vec![Error::OpaqueCycle(location, name)])
+}
+
+#[never_panics]
+fn add_stated(
+    krate: &str,
+    private_contracts: Module,
+    closures: Module,
+    hiding: &mut Hiding,
+    project: &mut Project,
+    pool: &Pool,
+) {
+    let private = statements::Library::PrivateContracts.path(krate);
+    hiding.add_on(project, private, private_contracts, pool);
+    let in_bodies = statements::Library::Closures.path(krate);
+    hiding.add_on(project, in_bodies, closures, pool);
+}
+
+fn export_statements(krate: &str, project: &mut Project)
+    panics_only_if { AnttMayPanic }
+{
+    project.export(&Library::Private.path(krate));
+    project.export(&statements::Library::Specs.path(krate));
+    project.export(&statements::Library::Contracts.path(krate));
+}

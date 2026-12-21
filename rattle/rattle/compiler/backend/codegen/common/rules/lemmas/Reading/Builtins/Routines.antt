@@ -1,0 +1,563 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Intrinsics that call one of the linker's routines.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Machine use bit
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use
+    Place, gives_up, in_register, is_trap, may_overflow, stack_words, to_symbol
+from Rattle.o3_rules.specs.Lemmas.Calls use by_calling, only_lent
+from Rattle.o3_rules.specs.Lemmas.Calls.Arguments use sends_only_arguments, sent_among
+from Rattle.o3_rules.specs.Lemmas.Calls.Entries use callee_pointer, enters_symbol
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Addresses use usize_input
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Operating use
+    AreInputs, IsIn, IsInput, Operates, at_operation, faults, given_more, is_exact, is_in,
+    learning_of, number_in, pointer_input, unless_none
+from Rattle.o3_rules.specs.Lemmas.Reading.Calling use call_less, found_is_word
+from Rattle.o3_tracking.specs.Activation use Public
+from Rattle.o3_tracking.specs.Arguments use ArePassedIn, places_of
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Reading.Builtins.Assigning use TakeWords
+from Rattle.o3_tracking.specs.Reading.Builtins.Routines use CallsRuntime, Carries, words_only
+from Rattle.o3_tracking.specs.Reading.Calling use
+    AreWhole, GetsWord, IsCall, IsNumber, Sending, callee_at
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, Reader, Taken, steady
+from Rattle.o3_tracking.specs.Words use
+    AreArguments, Received, Sends, Sent, for_builtin, the_signature
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    Signature, none_taken, signature_by, type_of, word_passing
+from Rattle.x64_refinement.specs.Instructions use Rax
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use number_found, represents_u64
+from Rattle.x64_refinement.specs.Linking use Linking, callee_of, symbol_of
+from RattleDenotation.Context use as_number, as_usize, performs
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Intrinsics use as_callee, intrinsic_action, waiting
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, Invocation, Request, on_memory, on_world
+from RattleFunction.Operations use
+    IsRoutine, calls_system, maps, remaps, resumed, routine_result, spawns, unmaps, waits, wakes
+from RattleFunction.Processor use Routine
+from RattleIntegers.Integer use pos
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Syntax use Intrinsic, Ty, u32, u64
+from RattleLanguage.Target use signed_word
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Pointer, Value, bool, has_nan, int, ptr, to_function, unit
+from RattleLemmas.Widths use of_bool
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+is_no_trap :
+    (linking : Linking) {o : Builtin} {routine : Routine} {arguments : List Value} {symbol : Symbol}
+    → IsRoutine o routine arguments
+    → symbol_of linking routine ≡ some symbol
+    → is_trap (to_symbol symbol) ≡ false
+is_no_trap _ maps same = rw (← some-injective _ _ same) refl
+is_no_trap _ unmaps same = rw (← some-injective _ _ same) refl
+is_no_trap _ remaps same = rw (← some-injective _ _ same) refl
+is_no_trap _ spawns same = rw (← some-injective _ _ same) refl
+is_no_trap _ waits same = rw (← some-injective _ _ same) refl
+is_no_trap _ wakes same = rw (← some-injective _ _ same) refl
+is_no_trap _ calls_system same = rw (← some-injective _ _ same) refl
+is_no_trap _ IsRoutine.calls_system_with_six same = rw (← some-injective _ _ same) refl
+
+abbrev AreIn : Reader → MirState → (words : List ℕ) → List Value → Type 0
+AreIn _ _ [] [] = Unit
+AreIn it now (word ∷ words) (value ∷ values) = IsIn it now word value × AreIn it now words values
+AreIn _ _ _ _ = ⊥
+
+all_words : (values : List Value)
+    → TakeWords values
+    → map (λ value. word_passing (type_of value)) values ≡ words_only (length values)
+all_words [] _ = refl
+all_words (_ ∷ values) (first, rest) = rw (first, all_words values rest)
+
+are_passed : (it : Reader) (now : MirState) (bytes : Bytes) (words : List ℕ) (values : List Value)
+    → AreIn it now words values
+    → ArePassedIn it.call now bytes (words_only (length values)) values words
+are_passed _ _ _ [] [] _ = refl
+are_passed it now bytes (word ∷ words) (_ ∷ values) (first, rest) =
+    ([ word ], words, refl, first, are_passed it now bytes words values rest)
+are_passed _ _ _ _ _ never = absurd never
+
+are_in :
+    (it : Reader) (now : MirState) (regs : it.Regs) (words : List it.Word) (values : List Value)
+    → AreInputs it now regs words values
+    → AreIn it now (map (it.operand regs) words) values
+are_in _ _ _ [] [] _ = tt
+are_in it now regs (_ ∷ words) (_ ∷ values) (first, rest) =
+    (first.0, are_in it now regs words values rest)
+are_in _ _ _ _ _ never = absurd never
+
+are_whole :
+    (it : Reader) (now : MirState) (regs : it.Regs) (words : List it.Word) (values : List Value)
+    → AreInputs it now regs words values
+    → AreWhole it words regs
+are_whole _ _ _ [] [] _ = tt
+are_whole it now regs (_ ∷ words) (_ ∷ values) (first, rest) =
+    (first.1, are_whole it now regs words values rest)
+are_whole _ _ _ _ _ never = absurd never
+
+same_count :
+    (it : Reader) (now : MirState) (regs : it.Regs) (words : List it.Word) (values : List Value)
+    → AreInputs it now regs words values
+    → length words ≡ length values
+same_count _ _ _ [] [] _ = refl
+same_count it now regs (_ ∷ words) (_ ∷ values) (_, rest) =
+    ap suc (same_count it now regs words values rest)
+same_count _ _ _ _ _ never = absurd never
+
+same_bit : (flag : Bool) → of_bool flag ≡ bit flag
+same_bit true = refl
+same_bit false = refl
+
+has_no_nan : (o : Builtin) {routine : Routine} {arguments : List Value}
+    → IsRoutine o routine arguments
+    → (answer : BuiltinAnswer o) → has_nan (routine_result o answer) ≡ false
+has_no_nan _ maps none = refl
+has_no_nan _ maps (some _) = refl
+has_no_nan _ remaps none = refl
+has_no_nan _ remaps (some _) = refl
+has_no_nan _ _ _ = refl
+
+mod _ (it : Reader) (now : MirState) (bytes : Bytes) where
+  is_called_alike : {o : Builtin} {routine : Routine} {arguments : List Value}
+      → IsRoutine o routine arguments
+      → (the_signature it.call now bytes routine arguments (Received [] [])
+          ≡ signature_by word_passing arguments (scalar Ty.unit))
+        × (length (callee_of routine).generic_args ≡ 0)
+  is_called_alike maps = (refl, refl)
+  is_called_alike _ = (refl, refl)
+
+  sends :
+      {o : Builtin} {routine : Routine} {arguments : List Value} (row : List Place)
+      (sent words : List ℕ)
+      → IsRoutine o routine arguments
+      → TakeWords arguments
+      → ArePassedIn it.call now bytes (words_only (length arguments)) arguments words
+      → Carries row sent (places_of (words_only (length arguments)) none_taken) words
+      → Sends it.call now bytes routine arguments row sent 0
+  sends {routine} {arguments} row sent words is_routine take passed carries =
+      let (signature, is_plain) = is_called_alike is_routine in
+      let parameters =
+        ap (λ (own : Signature). own.parameters) signature ∙ all_words arguments take in
+      let exact =
+        sends_only_arguments it.call now bytes routine arguments words 0
+          (subst⁻¹ (λ passings. ArePassedIn it.call now bytes passings arguments words) parameters
+            passed)
+          is_plain
+          λ by_address.
+            cc only (sym (ap (λ (own : Signature). own.result) signature) ∙ by_address) in
+      record {
+        passes = record {
+          has_arguments =
+              subst⁻¹
+                (λ passings.
+                  AreArguments it.call now bytes (Sent row sent) passings arguments none_taken)
+                parameters
+                (sent_among it.call now bytes _ arguments words none_taken row sent carries.each
+                  passed);
+          has_descriptor = λ never. absurd (omega only (never, is_plain));
+          has_result_place = λ by_address.
+              absurd (cc only (sym (ap (λ (own : Signature). own.result) signature) ∙ by_address));
+        };
+        stack_count =
+            exact.stack_count
+            ∙ ap (λ passings. stack_words (places_of passings none_taken)) parameters
+            ∙ sym carries.same_stack;
+        lends_its_own = exact.lends_its_own;
+      }
+
+mod _ (it : Reader) (now : MirState) (word : ℕ) where
+  as_u64 : (n : ℕ) → (word ≡ n) × word < 2 ^ 64 → IsIn it now word (int u64 (pos n))
+  as_u64 _ (same, is_word) =
+      rw (← same)
+        (is_in it now word (int u64 (pos word)) (represents_u64 (Public it.call now) word is_word))
+
+  address_is_in : (pointer : Pointer)
+      → IsInput it now word (ptr pointer)
+      → IsIn it now word (int u64 (pos pointer.address))
+  address_is_in pointer is_exact =
+      let has = pointer_input it now word pointer is_exact in as_u64 pointer.address (has.1, has.0)
+
+-- The machine ignores how long a wait may be, so the last word needn't be an operand.
+pub record CallsWait (it : Reader) (taken : Taken) (from to : it.Code)
+    (result first second flag : it.Word) (Needs : it.Regs → Type 0) (IsLast : it.Regs → ℕ → Type 0)
+    : Type 1 where
+  pub number : ℕ
+  pub action : (callee_at it number).action ≡ to_symbol (Symbol.Runtime Runtime.Wait)
+  pub is_call :
+      IsCall it taken from to number
+        (λ regs. AreWhole it [ first, second, flag ] regs × Needs regs)
+        (λ regs words.
+          (last : ℕ) × IsLast regs last
+          × Carries
+              (callee_at it number).parameters
+              words
+              (places_of (words_only 4) none_taken)
+              [ it.operand regs first, it.operand regs second, it.operand regs flag, last ])
+        (GetsWord it number result)
+
+mod _ (it : Reader) (taken : Taken) (from to : it.Code) (known : Known) (now : MirState)
+    (result : it.Word) where
+  abbrev pub Calls : Intrinsic → List Value → (words : List it.Word) → Type 1
+  Calls name values words =
+      Operates it taken from to known now (run_action (intrinsic_action it.context name values))
+        (λ regs _. AreInputs it now regs words values) result
+
+  abbrev Row : Runtime → (sent : List it.Word) → Type 1
+  Row routine sent = CallsRuntime it taken from to routine sent result
+
+  abbrev pub Has : it.Regs → it.Word → ℕ → Type 0
+  Has regs word n = (it.operand regs word ≡ n) × it.IsWhole n
+
+  number_is_whole : (word : it.Word) (n : ℕ) (regs : it.Regs)
+      → Has regs word n
+      → it.IsWhole (it.operand regs word)
+  number_is_whole _ _ _ has = subst⁻¹ it.IsWhole has.0 has.1
+
+  -- What the routine is passed, once the words are known.
+  record Passed (o : Builtin) (routine : Routine) (row : List Place) (words : List ℕ) : Type 0 where
+    arguments : List Value
+    numbers : List ℕ
+    is_routine : IsRoutine o routine arguments
+    take_words : TakeWords arguments
+    are_in : AreIn it now numbers arguments
+    carries : Carries row words (places_of (words_only (length arguments)) none_taken) numbers
+
+  calling_with :
+      (o : Builtin) (routine : Routine) (symbol : Runtime)
+      (answer_of : BuiltinAnswer o → Option Value) (number : ℕ) (Given : Facts it)
+      {Needs : it.Regs → Type 0} {Sends : Sending it}
+      → symbol_of it.call.scene.host.linking routine ≡ some (Symbol.Runtime symbol)
+      → ((answer : BuiltinAnswer o) → answer_of answer ≡ some (routine_result o answer))
+      → (callee_at it number).action ≡ to_symbol (Symbol.Runtime symbol)
+      → IsCall it taken from to number Needs Sends (GetsWord it number result)
+      → ((regs : it.Regs) (bytes : Bytes) → Given regs bytes → Needs regs)
+      → ((regs : it.Regs) (bytes : Bytes) (words : List ℕ)
+          → Given regs bytes
+          → Sends regs words
+          → Passed o routine (callee_at it number).parameters words)
+      → Operates it taken from to known now (run_action (performs o answer_of)) Given result
+  calling_with o routine _ answer_of number _ has_symbol answers action is_call needs passes =
+      record {
+        finds = λ next hidden.
+            is_call.finds known now _ _ _ _ _ _ (λ regs bytes _ given. needs regs bytes given)
+              λ _ _ regs bytes words _ now_calling given sent resumes.
+                let callee = callee_at it number in
+                let callers = it.call.site.callers in
+                let onward = λ (answer : BuiltinAnswer o). or_fault (answer_of answer) >>= next in
+                let enters =
+                  enters_symbol it.call now bytes callee words routine _ has_symbol action in
+                let own = passes regs bytes words given sent in
+                let passed = are_passed it now bytes own.numbers own.arguments own.are_in in
+                let settled = steady it now_calling.settled in
+                let stays : gives_up callee ≡ false = rw action refl in
+                by_calling it.call routine own.arguments 0
+                  (for_builtin o onward callers
+                    (now_calling.is_running ∙ at_operation o answer_of next callers) own.is_routine)
+                  settled.is_laid_out (now_calling.are_in_frame enters.0)
+                  (λ leaves. absurd (cc only (stays, leaves))) now_calling.shows.0 enters.0
+                  (ap may_overflow action,
+                    ap is_trap action
+                      ∙ is_no_trap it.call.scene.host.linking own.is_routine has_symbol)
+                  own.carries.count enters.1 enters.2
+                  (sends it now bytes callee.parameters words own.numbers own.is_routine
+                    own.take_words passed own.carries)
+                  λ value results later new (answer, is_value, has_moved) kept small has_result.
+                    let (signature, _) = is_called_alike it now bytes own.is_routine in
+                    resumes.resume true _ value results later new (λ _. rw signature)
+                      (has_moved
+                        ∙ ap (λ found. resumed (or_fault found >>= next) callers)
+                            (answers answer ∙ ap some (sym is_value))
+                        ∙ ap (λ tree. resumed tree callers) (pure-bind value next))
+                      (rw (only_lent it.call now bytes callee routine own.arguments 0 stays) at
+                        kept)
+                      (inl hidden, inl hidden) (small.0, λ _. small.1)
+                      (rw is_value (has_no_nan o own.is_routine answer))
+                      λ _ (word, found, same). rw same ((rw signature at has_result) word found,
+                        found_is_word callee.results results (in_register Rax) word small.0 found);
+      }
+
+  calling :
+      (o : Builtin) (routine : Routine) (symbol : Runtime) (arguments : List Value)
+      (answer_of : BuiltinAnswer o → Option Value) (sent : List it.Word) (Given : Facts it)
+      → IsRoutine o routine arguments
+      → symbol_of it.call.scene.host.linking routine ≡ some (Symbol.Runtime symbol)
+      → ((answer : BuiltinAnswer o) → answer_of answer ≡ some (routine_result o answer))
+      → Row symbol sent
+      → length sent ≡ length arguments
+      → TakeWords arguments
+      → ((regs : it.Regs) (bytes : Bytes)
+          → Given regs bytes
+          → AreWhole it sent regs × AreIn it now (map (it.operand regs) sent) arguments)
+      → Operates it taken from to known now (run_action (performs o answer_of)) Given result
+  calling o routine symbol arguments answer_of sent Given is_routine has_symbol answers row counted
+        take are =
+      calling_with o routine symbol answer_of row.number Given has_symbol answers row.action
+        row.is_call (λ regs bytes given. (are regs bytes given).0)
+        λ regs bytes words given carries. record {
+          arguments = arguments;
+          numbers = map (it.operand regs) sent;
+          is_routine = is_routine;
+          take_words = take;
+          are_in = (are regs bytes given).1;
+          carries =
+              subst
+                (λ count.
+                  Carries (callee_at it row.number).parameters words
+                    (places_of (words_only count) none_taken) (map (it.operand regs) sent))
+                counted carries;
+        }
+
+  -- There is a word for each value.
+  miscounted : (name : Intrinsic) (values : List Value) (words : List it.Word)
+      → ¬ (length words ≡ length values)
+      → Calls name values words
+  miscounted _ values words never =
+      learning_of false
+        (λ regs _ _ given. absurd (never (same_count it now regs words values given)))
+        λ wrong. absurd (false≢true wrong)
+
+  pub map_pages_operates : (values : List Value) (words : List it.Word)
+      → Row Runtime.MapPages words
+      → Calls Intrinsic.map_pages values words
+  map_pages_operates [ value ] [ word ] row =
+      unless_none (as_usize it.context value) _ λ size found.
+        calling (on_memory (MemoryOp.map_pages size)) Routine.map_pages Runtime.MapPages
+          [ int u64 (pos size) ] _ [ word ] _ maps refl (elim [ some _ ↦ refl | none ↦ refl ]) row
+          refl (refl, tt)
+          λ _ _ given. ((given.0.1, tt),
+            (as_u64 it now _ size (usize_input it now _ value size found given.0), tt))
+  map_pages_operates [ value ] words _ =
+      miscounted Intrinsic.map_pages [ value ] words λ same. omega only same
+  map_pages_operates _ _ _ = faults
+
+  pub unmap_pages_operates : (values : List Value) (words : List it.Word)
+      → Row Runtime.UnmapPages words
+      → Calls Intrinsic.unmap_pages values words
+  unmap_pages_operates [ ptr pointer, value ] [ first, second ] row =
+      unless_none (as_usize it.context value) _ λ size found.
+        calling (on_memory (MemoryOp.unmap_pages pointer size)) Routine.unmap_pages
+          Runtime.UnmapPages [ ptr pointer, int u64 (pos size) ] (λ _. some unit) [ first, second ]
+          _ unmaps refl (λ _. refl) row refl (refl, (refl, tt))
+          λ _ _ given. ((given.0.1, (given.1.0.1, tt)), (given.0.0,
+            (as_u64 it now _ size (usize_input it now _ value size found given.1.0), tt)))
+  unmap_pages_operates [ ptr pointer, value ] words _ =
+      miscounted Intrinsic.unmap_pages [ ptr pointer, value ] words λ same. omega only same
+  unmap_pages_operates _ _ _ = faults
+
+  pub remap_pages_operates : (values : List Value) (words : List it.Word)
+      → Row Runtime.RemapPages words
+      → Calls Intrinsic.remap_pages values words
+  remap_pages_operates [ ptr pointer, old, new ] [ first, second, third ] row =
+      unless_none (as_usize it.context old) _ λ size is_old.
+        unless_none (as_usize it.context new) _ λ new_size is_new.
+          calling (on_world (Request.remap_pages pointer size new_size)) Routine.remap_pages
+            Runtime.RemapPages [ ptr pointer, int u64 (pos size), int u64 (pos new_size) ] _
+            [ first, second, third ] _ remaps refl (elim [ some _ ↦ refl | none ↦ refl ]) row refl
+            (refl, (refl, (refl, tt)))
+            λ _ _ given. ((given.0.1, (given.1.0.1, (given.1.1.0.1, tt))), (given.0.0,
+              (as_u64 it now _ size (usize_input it now _ old size is_old given.1.0),
+              (as_u64 it now _ new_size (usize_input it now _ new new_size is_new given.1.1.0),
+              tt))))
+  remap_pages_operates [ ptr pointer, old, new ] words _ =
+      miscounted Intrinsic.remap_pages [ ptr pointer, old, new ] words λ same. omega only same
+  remap_pages_operates _ _ _ = faults
+
+  pub spawn_operates : (values : List Value) (words : List it.Word)
+      → Row Runtime.Spawn words
+      → Calls Intrinsic.spawn values words
+  spawn_operates [ entry, ptr argument, value ] [ first, second, third ] row =
+      unless_none (as_callee entry) _ λ callee found.
+        unless_none (as_number u64 value) _ λ size is_size.
+          let (origin, is_entry) = callee_pointer entry callee found in
+          calling (Builtin.spawn (Invocation.call callee [ ptr argument ] (scalar Ty.unit)) size)
+            Routine.spawn Runtime.Spawn
+            [ ptr (record { address = origin; provenance = to_function origin callee }),
+              ptr argument, int u64 (pos size) ]
+            (λ started. some (bool started)) [ first, second, third ] _ spawns refl (λ _. refl) row
+            refl (refl, (refl, (refl, tt)))
+            λ _ _ given. ((given.0.1, (given.1.0.1, (given.1.1.0.1, tt))),
+              (rw is_entry at given.0.0, (given.1.0.0,
+              (rw (number_found u64 value size is_size) at given.1.1.0.0, tt))))
+  spawn_operates [ entry, ptr argument, value ] words _ =
+      miscounted Intrinsic.spawn [ entry, ptr argument, value ] words λ same. omega only same
+  spawn_operates _ _ _ = faults
+
+  pub system_call_operates : (name : String) (values : List Value) (words : List it.Word)
+      → Row (Runtime.SystemCall (it.call.scene.host.linking.system_call_id name)) words
+      → TakeWords values
+      → Calls (Intrinsic.system_call name) values words
+  system_call_operates name values words row take =
+      learning_of (eqb (length words) (length values))
+        (λ regs _ _ given. grind_qf only (same_count it now regs words values given))
+        λ is_counted.
+          calling (Builtin.system_call name values) (Routine.system_call name) _ values _ words _
+            calls_system refl
+            (λ answer. ap (λ target. some (int (signed_word target) answer)) (is_for_x86 it)) row
+            (grind_qf only is_counted) take
+            λ regs _ given.
+              (are_whole it now regs words values given, are_in it now regs words values given)
+
+  mod _ (first second : it.Word) (row : Row Runtime.Wake [ first, second ]) where
+    pub wake_all_given : (values : List Value)
+        → Operates it taken from to known now
+            (run_action (intrinsic_action it.context Intrinsic.wake values))
+            (λ regs _. AreInputs it now regs [ first ] values × Has regs second (2 ^ 32 - 1))
+            result
+    wake_all_given [ ptr pointer ] =
+        calling (on_world (Request.wake pointer.address none)) Routine.wake Runtime.Wake
+          [ int u64 (pos pointer.address), int u32 (pos (2 ^ 32 - 1)) ] (λ _. some unit) _ _ wakes
+          refl (λ _. refl) row refl (refl, (refl, tt))
+          λ regs _ (given, is_most). ((given.0.1, (number_is_whole second _ regs is_most, tt)),
+            (address_is_in it now _ pointer given.0,
+            (is_in it now _ (int u32 (pos (2 ^ 32 - 1))) (refl, is_most.0, tt), tt)))
+    wake_all_given [ ptr pointer, value ] =
+        given_more (λ _ _ _ given. given.0)
+          (miscounted Intrinsic.wake [ ptr pointer, value ] [ first ] λ same. omega only same)
+    wake_all_given _ = faults
+
+    pub wake_all_operates : (values : List Value)
+        → IsNumber it second (2 ^ 32 - 1)
+        → Calls Intrinsic.wake values [ first ]
+    wake_all_operates values is_most =
+        given_more (λ regs _ _ given. (given, is_most regs)) (wake_all_given values)
+
+    pub wake_operates : (values : List Value) (rest : List it.Word)
+        → Calls Intrinsic.wake values (first ∷ second ∷ rest)
+    wake_operates [ ptr pointer, value ] _ = unless_none (as_number u32 value) _ λ count found.
+        calling (on_world (Request.wake pointer.address (some count))) Routine.wake Runtime.Wake
+          [ int u64 (pos pointer.address), int u32 (pos count) ] (λ _. some unit) _ _ wakes refl
+          (λ _. refl) row refl (refl, (refl, tt))
+          λ _ _ given. ((given.0.1, (given.1.0.1, tt)), (address_is_in it now _ pointer given.0,
+            (rw (number_found u32 value count found) at given.1.0.0, tt)))
+    wake_operates [ ptr pointer ] rest =
+        miscounted Intrinsic.wake [ ptr pointer ] (first ∷ second ∷ rest) λ same. omega only same
+    wake_operates _ _ = faults
+
+  mod _ (first second flag : it.Word) (Needs : it.Regs → Type 0)
+      (IsLast : it.Regs → ℕ → Type 0) where
+    abbrev pub MayWait : (is_timed : Bool) → it.Regs → Type 0
+    MayWait is_timed regs =
+        Has regs flag (of_bool is_timed)
+        × Needs regs
+        × ((last : ℕ) → IsLast regs last → last < 2 ^ 64)
+
+    mod _ (row : CallsWait it taken from to result first second flag Needs IsLast) where
+      waiting_for : (pointer : Pointer) (value : Value) (is_timed : Bool) (Given : Facts it)
+          → ((regs : it.Regs) (bytes : Bytes)
+              → Given regs bytes
+              → IsInput it now (it.operand regs first) (ptr pointer)
+                × IsInput it now (it.operand regs second) value
+                × MayWait is_timed regs)
+          → Operates it taken from to known now
+              (run_action (waiting it.context pointer value is_timed))
+              Given result
+      waiting_for pointer value is_timed Given has =
+          unless_none (as_number u32 value) _ λ expected found.
+            calling_with (on_world (Request.wait pointer expected is_timed)) Routine.wait
+              Runtime.Wait (λ _. some unit) row.number Given refl (λ _. refl) row.action row.is_call
+              (λ regs bytes given.
+                let (has_pointer, has_value, (is_flag, needs, _)) = has regs bytes given in
+                ((has_pointer.1, (has_value.1, (number_is_whole flag _ regs is_flag, tt))), needs))
+              λ regs bytes _ given (last, is_last, carries).
+                let (has_pointer, has_value, (is_flag, _, small)) = has regs bytes given in
+                record {
+                  arguments =
+                      [ ptr pointer, int u32 (pos expected), bool is_timed, int u64 (pos last) ];
+                  numbers =
+                      [ it.operand regs first, it.operand regs second, it.operand regs flag, last ];
+                  is_routine = waits;
+                  take_words = (refl, (refl, (refl, (refl, tt))));
+                  are_in = (has_pointer.0,
+                      (rw (number_found u32 value expected found) at has_value.0,
+                      (is_in it now _ (bool is_timed) (is_flag.0 ∙ same_bit is_timed),
+                      (as_u64 it now last last (refl, small last is_last), tt))));
+                  carries = carries;
+                }
+
+      pub wait_given : (values : List Value)
+          → Operates it taken from to known now
+              (run_action (intrinsic_action it.context Intrinsic.wait values))
+              (λ regs _. AreInputs it now regs [ first, second ] values × MayWait false regs)
+              result
+      wait_given [ ptr pointer, value ] =
+          waiting_for pointer value false _ λ _ _ (given, may). (given.0, given.1.0, may)
+      wait_given [ ptr pointer, value, length ] =
+          given_more (λ _ _ _ given. given.0)
+            (miscounted Intrinsic.wait [ ptr pointer, value, length ] [ first, second ]
+              λ same. omega only same)
+      wait_given _ = faults
+
+      pub timed_wait_given : (values : List Value) (timeout : it.Word) (rest : List it.Word)
+          → Operates it taken from to known now
+              (run_action (intrinsic_action it.context Intrinsic.wait values))
+              (λ regs _.
+                AreInputs it now regs (first ∷ second ∷ timeout ∷ rest) values
+                × Has regs flag 1
+                × ((length : ℕ)
+                    → IsInput it now (it.operand regs timeout) (int u64 (pos length))
+                    → Needs regs × ((last : ℕ) → IsLast regs last → last < 2 ^ 64)))
+              result
+      timed_wait_given [ ptr pointer, value, limit ] _ _ =
+          unless_none (as_number u64 limit) _ λ length found.
+            waiting_for pointer value true _ λ _ _ (given, is_flag, may).
+              let (needs, small) =
+                may length (rw (number_found u64 limit length found) at given.1.1.0) in
+              (given.0, given.1.0, (is_flag, needs, small))
+      timed_wait_given [ ptr pointer, value ] timeout rest =
+          given_more (λ _ _ _ given. given.0)
+            (miscounted Intrinsic.wait [ ptr pointer, value ] (first ∷ second ∷ timeout ∷ rest)
+              λ same. omega only same)
+      timed_wait_given _ _ _ = faults
+
+  mod _ (first second flag timeout : it.Word)
+      (row : Row Runtime.Wait [ first, second, flag, timeout ]) where
+    calls_wait :
+        CallsWait it taken from to result first second flag
+          (λ regs. it.IsWhole (it.operand regs timeout))
+          λ regs last. last ≡ it.operand regs timeout
+    calls_wait = record {
+      number = row.number;
+      action = row.action;
+      is_call =
+          call_less _ _ _
+            (λ _ ((one, (other, (third, _))), last). (one, (other, (third, (last, tt)))))
+            (λ regs _ carries. (it.operand regs timeout, refl, carries)) (λ _ _ _ _ got. got)
+            row.is_call;
+    }
+
+    pub wait_operates : (values : List Value)
+        → IsNumber it flag 0 × IsNumber it timeout 0
+        → Calls Intrinsic.wait values [ first, second ]
+    wait_operates values (is_flag, is_zero) =
+        given_more
+          (λ regs _ _ given. (given, (is_flag regs, number_is_whole timeout 0 regs (is_zero regs),
+            λ _ same. omega only (same, (is_zero regs).0))))
+          (wait_given first second flag _ _ calls_wait values)
+
+    pub timed_wait_operates : (values : List Value) (rest : List it.Word)
+        → IsNumber it flag 1
+        → Calls Intrinsic.wait values (first ∷ second ∷ timeout ∷ rest)
+    timed_wait_operates values rest is_flag =
+        given_more
+          (λ regs _ _ given. (given, is_flag regs,
+            λ length input. (input.1,
+              λ _ same.
+                let size = is_exact it now _ (int u64 (pos length)) _ refl refl input in
+                omega only (same, (number_in it now _ u64 length tt refl size).1))))
+          (timed_wait_given first second flag _ _ calls_wait values timeout rest)

@@ -1,0 +1,526 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The bounds that a module's settings let it leave unwritten.
+
+ghost { from Rattle.resolve.specs.Scopes use Declares, IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Terms use HasFirsts, HasTrait, IsFact };
+ghost { from Rattle.types.specs.Ranges use Grows, HasAll };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::scope::projection::{binds_of, holds_for_all, root_of};
+use crate::scope::witness::fixed_parts;
+use crate::scope::{Fact, Generic, Scope};
+use crate::terms::{TraitBound, are_same, intern, trait_of, under_binder};
+use crate::{Error, ImplError};
+use base::{ItemId, SmallVec, checked};
+use std::collections::HashSet;
+use types::proved::Inference;
+use types::{Head, Interner, LangItem, Lifetime, Part, Settings, Sort, Ty};
+use walk::Preorder;
+
+impl Scope<'_> {
+    pub(crate) fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    #[inline]
+    pub(crate) fn records_reads(&self) -> bool {
+        self.reads.is_some() || self.definitions.header_reads.records()
+    }
+
+    /// Moves to a block of the body, or back out of one.
+    pub(crate) fn set_module(&mut self, module: ItemId)
+        ensures { Stays self.old self.new }
+    {
+        self.module = module;
+        self.settings = self.definitions.settings_of(module);
+    }
+
+    pub(crate) fn main_may_print(&self) -> bool {
+        self.definitions.main_may_print()
+    }
+
+    /// The trait `Drop`, if it is implicit here.
+    pub(crate) fn implicit_drop(&self) -> Option<ItemId>
+        ensures { IfSome result (HasTrait (items_of self.now)) }
+    {
+        if self.settings().implicit_drop {
+            self.lang_trait(LangItem::Drop)
+        } else {
+            None
+        }
+    }
+
+    /// `Copy` implies `Clone`, which needs a witness of its own since a marker has no table. The
+    /// library goes without, as it copies what is `Copy`.
+    pub(crate) fn implicit_clone(&self) -> Option<ItemId>
+        ensures { IfSome result (HasTrait (items_of self.now)) }
+    {
+        if self.definitions.is_library() {
+            None
+        } else {
+            self.lang_trait(LangItem::Clone)
+        }
+    }
+
+    /// So does `Drop`. A type may hold that witness, which has to be the same everywhere.
+    pub(crate) fn drop_of_copy(&self) -> Option<ItemId>
+        ensures { IfSome result (HasTrait (items_of self.now)) }
+    {
+        if self.definitions.is_library() {
+            None
+        } else {
+            self.lang_trait(LangItem::Drop)
+        }
+    }
+
+    /// The trait `Unconditional`, if it is implicit here.
+    pub(crate) fn implicit_unconditional(&self) -> Option<ItemId>
+        ensures { IfSome result (HasTrait (items_of self.now)) }
+    {
+        if self.settings().implicit_unconditional {
+            self.lang_trait(LangItem::Unconditional)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn lang_trait(&self, lang: LangItem) -> Option<ItemId>
+        ensures { IfSome result (HasTrait (items_of self.now)) }
+    {
+        let id = self.items().lang(lang)?;
+        if self.items().has(id, Sort::Trait) {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    /// Such a bound seems to pick the types with a written `Drop`, but would pick them all.
+    pub(crate) fn refuse_drop_bounds(&self) -> Result<(), Error> {
+        // In the Rust dialect every type is `Drop`, so explicit `T: Drop` bounds (e.g.
+        // `pin-project-lite`'s `DetectDrop`) are trivially satisfied and allowed.
+        Ok(())
+    }
+
+    /// Bounds the item's own type parameters, and then the associated types that its bounds leave open.
+    pub(crate) fn assume_drops(&mut self, types: &mut Inference) -> Result<(), Error>
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if self.implicit_drop().is_none() {
+            return Ok(());
+        }
+
+        let (mut open, first) = (SmallVec::new(), self.first_facts(types));
+        for index in self.inherited..checked::to_u32(self.parameters.len()) {
+            let parameter = types.leaf(Head::Parameter(index));
+            if let Some(Generic::Type(_)) = self.parameters.as_slice().get(index as usize) {
+                open.push((parameter, 0));
+            } else if let Some(fact) = self.fact_among(types, &first, index) {
+                self.push_open_types(types, fact, &mut open)?;
+            }
+        }
+
+        for &(ty, binds) in open.as_slice() {
+            self.assume_drop_under(types, ty, binds);
+        }
+        Ok(())
+    }
+
+    /// For each parameter, the position of the first fact that it is the witness of, or one past them all.
+    fn first_facts(&self, types: &Inference) -> Vec<usize>
+        requires { IsReady self.now types.now }
+    {
+        let facts = self.facts();
+        let mut first = vec![usize::MAX; self.parameters.len()];
+        for position in (0..facts.len()).rev() {
+            if let Head::Parameter(index) = types.head(facts[position].witness)
+                && let Some(place) = first.get_mut(index as usize)
+            {
+                *place = position;
+            }
+        }
+        first
+    }
+
+    fn fact_among(&self, _types: &Inference, first: &[usize], index: u32) -> Option<Fact>
+        requires { IsReady self.now _types.now }
+        ensures { IfSome result (IsFact (items_of self.now) _types.now.table) }
+    {
+        self.facts().get(*first.get(index as usize)?).copied()
+    }
+
+    /// In a trait's header, bounds each associated type that its bounds on `subject` leave open and linear.
+    pub(crate) fn assume_open_drops(
+        &mut self,
+        types: &mut Inference,
+        subject: Ty,
+    ) -> Result<(), Error>
+        requires ready { IsReady self.old types.old }
+        requires has { Has types.old.table subject }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        let Some(drop) = self.implicit_drop() else {
+            return Ok(());
+        };
+
+        let mut open = SmallVec::new();
+        for &fact in self.facts() {
+            if matches!(types.head(fact.witness), Head::Part(_))
+                && are_same(types, types.child(fact.bound, 0), subject)
+            {
+                self.push_open_types(types, fact, &mut open)?;
+            }
+        }
+
+        self.assume_missing_drops(types, drop, open.as_slice());
+        Ok(())
+    }
+
+    /// The same for the bounds on its own associated types, as in `type Iter: Iterator`. A trait of this
+    /// crate may be unfinished, so only those of other crates count.
+    pub(crate) fn assume_drops_in_parts(&mut self, types: &mut Inference) -> Result<(), Error>
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        let Some(drop) = self.implicit_drop() else {
+            return Ok(());
+        };
+
+        let mut open = SmallVec::new();
+        for &fact in self.facts() {
+            if matches!(types.head(fact.witness), Head::Part(_))
+                && matches!(types.head(types.child(fact.bound, 0)), Head::Part(_))
+                && !self.definitions.is_local(fact.trait_id)
+            {
+                self.push_open_types(types, fact, &mut open)?;
+            }
+        }
+        self.assume_missing_drops(types, drop, open.as_slice());
+        Ok(())
+    }
+
+    fn assume_missing_drops(&mut self, types: &mut Inference, drop: ItemId, open: &[(Ty, u32)])
+        requires ready { IsReady self.old types.old }
+        requires is_trait { HasTrait (items_of self.old) drop }
+        requires open { HasFirsts types.old.table open.now }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        for &(ty, binds) in open {
+            let bound = TraitBound::for_all(self.items(), types, drop, binds, ty);
+            if self.find_fact(types, bound).is_err() {
+                self.assume(types, bound);
+            }
+        }
+    }
+
+    /// Adds any missing `Drop` and `Clone` to each type that the item's own bounds make `Copy`.
+    pub(crate) fn assume_clones(&mut self, types: &mut Inference)
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if self.implicit_clone().is_none() {
+            return;
+        }
+
+        // A second bound on one type changes nothing.
+        let mut settled = SmallVec::new();
+        for index in 0..self.facts().len() {
+            if let Some(fact) = self.facts().get(index).copied() {
+                let subject = types.child(fact.bound, 0);
+                let is_own = match types.head(fact.witness) {
+                    Head::Parameter(position) => position >= self.inherited,
+                    Head::Part(_) => self.open_trait.is_some(),
+                    _ => false,
+                };
+                if is_own
+                    && matches!(types.head(fact.bound), Head::Bound { binds: 0, .. })
+                    && !settled.as_slice().contains(&subject)
+                {
+                    settled.push(subject);
+                    self.assume_clone(types, subject);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn assume_clone(&mut self, types: &mut Inference, ty: Ty)
+        requires ready { IsReady self.old types.old }
+        requires has { Has types.old.table ty }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if let Some(drop) = self.drop_of_copy()
+            && let Some(copy) = self.items().lang(LangItem::Copy)
+            && self.is_bounded_by(types, ty, copy)
+            && !self.is_bounded_by(types, ty, drop)
+        {
+            let bound = TraitBound::for_all(self.items(), types, drop, 0, ty);
+            self.assume(types, bound);
+        }
+        if let Some(clone) = self.implicit_clone()
+            && let Some(copy) = self.items().lang(LangItem::Copy)
+            && self.is_bounded_by(types, ty, copy)
+            && !self.is_bounded_by(types, ty, clone)
+        {
+            let bound = TraitBound::new(self.items(), types, clone, &[ty]);
+            self.assume(types, bound);
+        }
+    }
+
+    fn is_bounded_by(&self, types: &Inference, ty: Ty, wanted: ItemId) -> bool
+        requires ready { IsReady self.now types.now }
+        requires has { Has types.now.table ty }
+    {
+        // Of a trait's bounds, only its supertraits are sure to be finished first.
+        let sees_supertraits = self.open_trait.is_none() || types.head(ty) == Head::Parameter(0);
+        for fact in self.facts() {
+            if are_same(types, types.child(fact.bound, 0), ty)
+                && (fact.trait_id == wanted
+                    || (sees_supertraits && self.definitions.implies(fact.trait_id, wanted)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The Rust dialect takes a closure to have no precondition, so this bounds each type that the
+    /// item's own bounds let it call.
+    pub(crate) fn assume_unconditional(&mut self, types: &mut Inference)
+        requires { IsReady self.old types.old }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        let Some(trait_id) = self.implicit_unconditional() else {
+            return;
+        };
+
+        let first = self.first_facts(types);
+        for index in self.inherited..checked::to_u32(self.parameters.len()) {
+            if let Some(fact) = self.fact_among(types, &first, index)
+                && matches!(
+                    types.head(types.child(fact.bound, 0)),
+                    Head::Parameter(_) | Head::Part(_)
+                )
+                && self.is_callable(fact.trait_id)
+            {
+                let subject = types.child(fact.bound, 0);
+                let binds = binds_for(types, subject, binds_of(types.head(fact.bound)));
+                let marker = TraitBound::for_all(self.items(), types, trait_id, binds, subject);
+                self.assume(types, marker);
+            }
+        }
+    }
+
+    /// Likewise for each function pointer in a type, unless it is C's or is under a binder.
+    pub(crate) fn assume_pointers_unconditional(&mut self, types: &mut Inference, ty: Ty)
+        requires ready { IsReady self.old types.old }
+        requires has { Has types.old.table ty }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        let Some(trait_id) = self.implicit_unconditional() else {
+            return;
+        };
+
+        let pointers = pointers_in(types, ty, self.items().lang(LangItem::ExternFn));
+        if pointers.is_empty() {
+            return;
+        }
+
+        // Identical bounds have the same copy.
+        let (mut copies, mut assumed) = (Interner::new(0), HashSet::new());
+        for fact in self.facts() {
+            if trait_of(types.head(fact.bound)) == Some(trait_id) {
+                assumed.insert(intern(types, fact.bound, &mut copies));
+            }
+        }
+        for &pointer in pointers.as_slice() {
+            let marker = TraitBound::new(self.items(), types, trait_id, &[pointer]);
+            if assumed.insert(intern(types, marker.ty, &mut copies)) {
+                self.assume(types, marker);
+            }
+        }
+    }
+
+    pub(super) fn is_callable(&self, trait_id: ItemId) -> bool
+        requires { HasTrait (items_of self.now) trait_id }
+    {
+        for kind in [
+            LangItem::Fn,
+            LangItem::FnMut,
+            LangItem::FnOnce,
+            LangItem::DynFnOnce,
+        ] {
+            if self
+                .items()
+                .lang(kind)
+                .is_some_and(|id| self.definitions.implies(trait_id, id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The associated types of a trait and its supertraits that a bound doesn't fix. Each comes with
+    /// the number of lifetimes that a `for<..>` around it has to bind.
+    fn push_open_types(
+        &self,
+        types: &mut Inference,
+        written: Fact,
+        open: &mut SmallVec<(Ty, u32)>,
+    ) -> Result<(), Error>
+        requires ready { IsReady self.now types.old }
+        requires written { IsFact (items_of self.now) types.old.table written }
+        requires open { HasFirsts types.old.table open.old }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures open { HasFirsts types.new.table open.new }
+    {
+        // `facts_about` takes the subject out of one binder, which mustn't be the bound's own.
+        let (mut subject, own) = (
+            types.child(written.bound, 0),
+            binds_of(types.head(written.bound)),
+        );
+        if own > 0 {
+            subject = under_binder(types, subject);
+        }
+
+        let facts = self.facts_about(types, &[written], subject)?;
+        for &fact in facts.as_slice() {
+            if self.may_leave_open(types, fact) {
+                let is_own = are_same(types, root_of(types, fact.witness), written.witness);
+                self.push_types_of(types, fact, if is_own { 0 } else { own }, open);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the trait has an associated type that the bound doesn't fix.
+    fn may_leave_open(&self, types: &Inference, fact: Fact) -> bool
+        requires { IsFact (items_of self.now) types.now.table fact }
+    {
+        let parts = self.items().present_trait(fact.trait_id).parts();
+        for index in 1..checked::to_u32(parts.len()) {
+            if matches!(parts.get(index as usize), Some(Part::Type(_)))
+                && fixed_parts(types, fact.bound, index).is_empty()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The fact is under a `for<..>` that binds `outer` lifetimes.
+    fn push_types_of(
+        &self,
+        types: &mut Inference,
+        fact: Fact,
+        outer: u32,
+        open: &mut SmallVec<(Ty, u32)>,
+    )
+        requires ready { IsReady self.now types.old }
+        requires fact { IsFact (items_of self.now) types.old.table fact }
+        requires open { HasFirsts types.old.table open.old }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures open { HasFirsts types.new.table open.new }
+    {
+        let mut count = outer;
+        match self.open(types, fact.witness, &mut count) {
+            Some(it) => self.push_types_at(types, it.fact, it.taken.as_slice(), count, open),
+            None => self.push_types_at(types, fact, &[], count, open),
+        }
+    }
+
+    fn push_types_at(
+        &self,
+        types: &mut Inference,
+        fact: Fact,
+        taken: &[Lifetime],
+        count: u32,
+        open: &mut SmallVec<(Ty, u32)>,
+    )
+        requires fact { IsFact (items_of self.now) types.old.table fact }
+        requires open { HasFirsts types.old.table open.old }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures open { HasFirsts types.new.table open.new }
+    {
+        if !matches!(types.head(fact.bound), Head::Bound { binds: 0, .. }) {
+            return;
+        }
+        let parts = self.items().present_trait(fact.trait_id).parts();
+        for index in 1..checked::to_u32(parts.len()) {
+            if matches!(parts.get(index as usize), Some(Part::Type(_)))
+                && fixed_parts(types, fact.bound, index).is_empty()
+            {
+                let ty = types.make(Head::Part(index), taken, &[fact.witness]);
+                open.push((ty, binds_for(types, ty, count)));
+            }
+        }
+    }
+
+    pub(crate) fn assume_drop(&mut self, types: &mut Inference, ty: Ty)
+        requires ready { IsReady self.old types.old }
+        requires has { Has types.old.table ty }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        self.assume_drop_under(types, ty, 0);
+    }
+
+    /// A type that is bounded by `Copy` or `Drop` needs no second witness.
+    fn assume_drop_under(&mut self, types: &mut Inference, ty: Ty, binds: u32)
+        requires ready { IsReady self.old types.old }
+        requires has { Has types.old.table ty }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        let Some(trait_id) = self.lang_trait(LangItem::Drop) else {
+            return;
+        };
+        for fact in self.facts() {
+            let known = Some(fact.trait_id);
+            let drops = known == Some(trait_id) || known == self.items().lang(LangItem::Copy);
+            if drops
+                && are_same(types, types.child(fact.bound, 0), ty)
+                && (binds == 0 || holds_for_all(self.items(), types, fact.shown(), ty))
+            {
+                return;
+            }
+        }
+
+        let bound = TraitBound::for_all(self.items(), types, trait_id, binds, ty);
+        self.assume(types, bound);
+    }
+}
+
+/// What a bound on this type binds, of so many lifetimes.
+fn binds_for(types: &Inference, subject: Ty, count: u32) -> u32
+    requires { Has types.now.table subject }
+{
+    if count > 0 && types.any_has_bound_lifetime(&[subject]) {
+        count
+    } else {
+        0
+    }
+}
+
+fn pointers_in(types: &Inference, ty: Ty, extern_fn: Option<ItemId>) -> SmallVec<Ty>
+    requires { Has types.now.table ty }
+    ensures { HasAll types.now.table result }
+{
+    let (mut walk, mut pointers) = (Preorder::new(ty), SmallVec::new());
+    while let Some(part) = walk.next() {
+        let head = types.head(part);
+        if matches!(head, Head::Named(id) if extern_fn == Some(id)) {
+            continue;
+        }
+        if matches!(head, Head::Function { .. }) {
+            pointers.push(part);
+        }
+        if matches!(head, Head::Function { binds: 0, .. }) || !head.binds_lifetimes() {
+            walk.enter(types.children(part));
+        }
+    }
+    pointers
+}

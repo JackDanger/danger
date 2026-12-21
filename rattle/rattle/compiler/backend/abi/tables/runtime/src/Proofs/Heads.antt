@@ -1,0 +1,503 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a table's head says, and that a key stands for one table.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Types use
+    Concrete, GenericArgs, a_const, array_of, as_const, from_args, instance_of, maybe_uninit_of,
+    next_arg, no_args, scalar, simd_of, to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleTableRuntime.Keys use
+    IsKeyWord, const_in, count_above, count_below, head_for, key_count, unit_in, with_arguments
+from RattleTableRuntime.Proofs.Changes use same_or_not
+from RattleTableRuntime.Proofs.Words use unit_is_outside
+from RattleTableRuntime.Protocol use IsHead
+from RattleTables.Encoding use HasEntries, HasRecipe, HasUnit, IsLinked, a_unit, past
+from RattleTables.Executable use Executable, IsNested, number_at
+from RattleTables.Format use
+    argument_count_unit, array_head, const_head, depth_unit, first_address, layout_slots,
+    max_nesting, maybe_uninit_head, method_count_unit, simd_head, uncallable_head, vtable_flag,
+    word_count_unit
+from RattleTables.Proofs.Lists use inspect, is_inside
+from RattleTables.Recipe use IsRecipeOf, Recipe, for_code, for_impl, for_type
+from RattleTables.Steps use arguments_of
+from RattleTables.Table use
+    Item, Table, descriptor, fields_of, function_item, globals, impl_item, or_zero, scope_item,
+    scope_table, startup_item, type_item, uncallable, value_table, vtable
+from RattleTables.View use View
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, transport, ◌∙◌, ◌≡◌
+
+pub data Form : Type 0 where
+  a_built_in : (head : ℕ) → Form
+  of_item : Item → Form
+  of_vtable : Form
+
+abbrev form_of : Table → Form
+form_of (value_table (instance_of id _)) = of_item (type_item id)
+form_of (value_table (witness_of id _)) = of_item (impl_item id)
+form_of (value_table (array_of _ _)) = a_built_in array_head
+form_of (value_table (simd_of _ _)) = a_built_in simd_head
+form_of (value_table (maybe_uninit_of _)) = a_built_in maybe_uninit_head
+form_of (value_table _) = a_built_in const_head
+form_of (fields_of id) = of_item (type_item id)
+form_of (vtable _) = of_vtable
+form_of (descriptor callee) = of_item (function_item callee.id)
+form_of (scope_table id _ _) = of_item (scope_item id)
+form_of _ = a_built_in uncallable_head
+
+abbrev value_for : Table → Concrete
+value_for (value_table value) = value
+value_for _ = a_const 0
+
+same_values : (values : List Concrete) → map value_for (map value_table values) ≡ values
+same_values [] = refl
+same_values (first ∷ rest) = λ i. first ∷ same_values rest i
+
+same_arguments : (arguments : GenericArgs)
+    → to_args (map value_for (map value_table (from_args arguments))) ≡ arguments
+same_arguments no_args = refl
+same_arguments (next_arg first rest) = λ i. next_arg first (same_arguments rest i)
+
+count_values : (values : List Concrete) → length (map value_table values) ≡ length values
+count_values [] = refl
+count_values (_ ∷ rest) = ap suc (count_values rest)
+
+same_list : (a b : List Table) → ((index : ℕ) → get_elem? a index ≡ get_elem? b index) → a ≡ b
+same_list [] [] _ = refl
+same_list [] (_ ∷ _) same = absurd (grind_qf only (same 0))
+same_list (_ ∷ _) [] same = absurd (grind_qf only (same 0))
+same_list (x ∷ a) (y ∷ b) same =
+    let first : x ≡ y = grind_qf only (same 0) in
+    λ i. first i ∷ same_list a b (λ index. same (suc index)) i
+
+abbrev globals_of : Option Item → Table
+globals_of (some item) = globals item
+globals_of none = uncallable
+
+abbrev pub last_unit : Item → ℕ
+last_unit (impl_item _) = method_count_unit
+last_unit _ = word_count_unit
+
+at_least : (item : Item) → word_count_unit ≤ last_unit item
+at_least (type_item _) = omega
+at_least (impl_item _) = omega
+at_least (function_item _) = omega
+at_least (scope_item _) = omega
+at_least (startup_item _) = omega
+
+guarded : (option : Option ℕ) (test : ℕ → Bool) (n : ℕ)
+    → bind option (λ own. only_if (test own) own) ≡ some n
+    → (option ≡ some n) × (test n ≡ true)
+guarded none _ _ wrong = absurd (grind_qf only wrong)
+guarded (some _) _ _ has = grind_qf only has
+
+mod _ (executable : Executable) where
+  abbrev rebuild : Form → List Table → Table
+  rebuild (a_built_in head) arguments =
+      let first = value_for (get_or arguments 0 uncallable) in
+      let count = or_zero (as_const (value_for (get_or arguments 1 uncallable))) in
+      cond (eqb head array_head) (value_table (array_of first count)) (
+        cond (eqb head simd_head) (value_table (simd_of first count)) (
+          cond (eqb head maybe_uninit_head) (value_table (maybe_uninit_of first))
+            uncallable))
+  rebuild of_vtable arguments = vtable (value_for (get_or arguments 0 uncallable))
+  rebuild (of_item (type_item id)) [] = fields_of id
+  rebuild (of_item (type_item id)) arguments =
+      value_table (instance_of id (to_args (map value_for arguments)))
+  rebuild (of_item (impl_item id)) arguments =
+      value_table (witness_of id (to_args (map value_for arguments)))
+  rebuild (of_item (function_item id)) arguments =
+      descriptor (record { id = id; generic_args = map value_for arguments })
+  rebuild (of_item (scope_item id)) arguments =
+      scope_table id (value_for (get_or arguments 0 uncallable))
+        (get_or arguments 1 (globals_of (bind (executable.needs (scope_item id)) λ it. it.within)))
+  rebuild _ _ = uncallable
+
+  abbrev IsHeadOf : Form → (head : ℕ) → Type 0
+  IsHeadOf (a_built_in own) head = (head ≡ own) × 0 < head × head < 8
+  IsHeadOf (of_item item) head = executable.recipe_address item ≡ some head
+  IsHeadOf of_vtable head =
+      (id : ℕ) × (recipe : ℕ) × (executable.recipe_address (impl_item id) ≡ some recipe)
+      × (head ≡ recipe + vtable_flag)
+
+  abbrev pub IsConst : Table → (head : ℕ) → Type 0
+  IsConst table head =
+      (head ≡ const_head) × (n : ℕ) × (table ≡ value_table (a_const n)) × 0 < n × n < 2 ^ 64
+
+  abbrev HasHead : Table → (head : ℕ) → Type 0
+  HasHead table head =
+      IsHeadOf (form_of table) head
+      × length (arguments_of table) ≤ key_count executable head
+      × (IsConst table head
+          ⊎ (¬ (head ≡ const_head)
+              × (const_in table ≡ none)
+              × (IsNested executable table → rebuild (form_of table) (arguments_of table) ≡ table)))
+
+  abbrev pub CanReadUnit : (recipe index : ℕ) → Type 0
+  CanReadUnit recipe index =
+      HasUnit executable (past recipe index) (unit_in executable recipe index)
+
+mod _ {executable : Executable} (linked : IsLinked executable) where
+  listed : (recipe : ℕ) (units : List ℕ) (at : ℕ)
+      → HasEntries executable recipe (map a_unit units) at
+      → (index : ℕ) → index < length units
+      → CanReadUnit executable at index
+  listed _ [] _ _ _ inside = absurd (omega only inside)
+  listed _ (_ ∷ _) at has zero _ =
+      let same : past at 0 ≡ at = grind_qf in grind_qf only (same, has.0)
+  listed recipe (_ ∷ rest) at has (suc index) inside =
+      let same : past (past at 1) index ≡ past at (suc index) = grind_qf in
+      subst
+        (λ address.
+          number_at executable 2 address ≡ some (or_zero (number_at executable 2 address)))
+        same (listed recipe rest _ has.1 index (omega only inside))
+
+  header_of : (recipe : ℕ) {item : Item} {it : Recipe}
+      → IsRecipeOf executable item it
+      → HasRecipe executable recipe it
+      → (index : ℕ) → index ≤ last_unit item
+      → CanReadUnit executable recipe index
+  header_of recipe (for_type _ _ _) has index inside =
+      listed recipe [ _, _, _ ] recipe has.header index (omega only inside)
+  header_of recipe (for_impl _ _ _) has index inside =
+      listed recipe [ _, _, _, _, _, _ ] recipe has.header index (omega only inside)
+  header_of recipe {item} (for_code _ _ _ is_code) has index inside =
+      listed recipe [ _, _, _ ] recipe has.header index (few item is_code.is_code inside)
+    where
+      few : (own : Item)
+          → elim own [ type_item _ ↦ ⊥ | impl_item _ ↦ ⊥ | _ ↦ Unit ]
+          → index ≤ last_unit own
+          → index < 3
+      few (impl_item _) wrong _ = absurd wrong
+      few (type_item _) wrong _ = absurd wrong
+      few (function_item _) _ small = omega only small
+      few (scope_item _) _ small = omega only small
+      few (startup_item _) _ small = omega only small
+
+  mod _ {item : Item} {recipe : ℕ} (has_recipe : executable.recipe_address item ≡ some recipe) where
+    pub can_read_header : (index : ℕ) → index ≤ last_unit item → CanReadUnit executable recipe index
+    can_read_header =
+        let it = linked.has_recipe item recipe has_recipe in
+        header_of recipe it.0 it.1
+
+    pub recipe_fits : first_address ≤ recipe × recipe < 2 ^ 47
+    recipe_fits =
+        let same : past recipe 0 ≡ recipe = grind_qf in
+        let it = unit_is_outside linked _ _ (can_read_header 0 omega) in
+        subst (λ at. first_address ≤ at × at < 2 ^ 47) same (it.0, it.1)
+
+    pub recipe_counts :
+        (key_count executable recipe ≡ unit_in executable recipe argument_count_unit)
+        × (count_below executable recipe ≡ unit_in executable recipe word_count_unit)
+    recipe_counts =
+        let fits = recipe_fits in
+        let same : recipe % depth_unit ≡ recipe = omega in
+        let plain : leb vtable_flag recipe ≡ false = grind_qf only fits in
+        let large : leb first_address (recipe % depth_unit) ≡ true = grind_qf only (fits, same) in
+        (λ i. cond (plain i) 1 (
+            cond (large i) (unit_in executable (same i) argument_count_unit) (
+              cond (leb (recipe % depth_unit) simd_head) 2
+                (cond (leb (recipe % depth_unit) const_head) 1 0))),
+          λ i. cond (plain i) (unit_in executable (recipe % depth_unit) method_count_unit) (
+            cond (large i) (unit_in executable (same i) word_count_unit) (
+              cond (leb (recipe % depth_unit) maybe_uninit_head) layout_slots
+                (cond (eqb (recipe % depth_unit) const_head) 0 1))))
+
+  with_count : (item : Item) (values : List Table) (count head : ℕ)
+      → length values ≡ count
+      → with_arguments executable item count ≡ some head
+      → (executable.recipe_address item ≡ some head)
+        × length values ≤ key_count executable head
+        × ¬ (head ≡ const_head)
+  with_count item values count head same has =
+      let it =
+        guarded (executable.recipe_address item)
+          (λ recipe. ltb 0 count && eqb (unit_in executable recipe argument_count_unit) count) head
+          has in
+      let counted : unit_in executable head argument_count_unit ≡ count = grind_qf only it.1 in
+      (it.0, subst⁻¹ (λ n. length values ≤ n) ((recipe_counts it.0).0 ∙ counted) (omega only same),
+        omega only (recipe_fits it.0))
+
+  has_word_count : (recipe : ℕ) {item : Item} {it : Recipe}
+      → IsRecipeOf executable item it
+      → HasRecipe executable recipe it
+      → (id : ℕ) → item ≡ function_item id
+      → 0 < unit_in executable recipe word_count_unit
+  has_word_count _ (for_type _ _ _) _ _ wrong = absurd (grind_qf only wrong)
+  has_word_count _ (for_impl _ _ _) _ _ wrong = absurd (grind_qf only wrong)
+  has_word_count recipe (for_code _ _ _ is_code) has _ _ =
+      let same : past recipe word_count_unit ≡ past (past recipe 1) 1 =
+        omega only is_code.has_room in
+      subst⁻¹ (λ found. 0 < or_zero found) (ap (number_at executable 2) same ∙ has.header.1.1.0)
+        (grind_qf only is_code.has_room)
+
+  pub descriptor_has_room : (callee : Callee) (head : ℕ)
+      → head_for executable (descriptor callee) ≡ some head
+      → 0 < count_below executable head
+  descriptor_has_room callee head has =
+      let found =
+        (with_count (function_item callee.id) (map value_table callee.generic_args) _ head
+          (count_values _) has).0 in
+      let it = linked.has_recipe _ head found in
+      subst⁻¹ (λ n. 0 < n) (recipe_counts found).1 (has_word_count head it.0 it.1 callee.id refl)
+
+  has_head : (table : Table) (head : ℕ)
+      → head_for executable table ≡ some head
+      → HasHead executable table head
+  has_head (value_table (array_of a b)) head has =
+      subst (HasHead executable (value_table (array_of a b))) (ap or_zero has)
+        ((refl, omega, omega), omega, inr (omega, refl, λ _. refl))
+  has_head (value_table (simd_of a b)) head has =
+      subst (HasHead executable (value_table (simd_of a b))) (ap or_zero has)
+        ((refl, omega, omega), omega, inr (omega, refl, λ _. refl))
+  has_head (value_table (maybe_uninit_of a)) head has =
+      subst (HasHead executable (value_table (maybe_uninit_of a))) (ap or_zero has)
+        ((refl, omega, omega), omega, inr (omega, refl, λ _. refl))
+  has_head uncallable head has =
+      subst (HasHead executable uncallable) (ap or_zero has)
+        ((refl, omega, omega), omega, inr (omega, refl, λ _. refl))
+  has_head (value_table (a_const n)) head has =
+      let it : (const_head ≡ head) × 0 < n × n < 2 ^ 64 = grind_qf only has in
+      ((sym it.0, omega, omega), omega, inl (sym it.0, n, refl, it.1, it.2))
+  has_head (fields_of id) head has =
+      let it =
+        guarded (executable.recipe_address (type_item id))
+          (λ recipe. eqb (unit_in executable recipe argument_count_unit) 0) head has in
+      (it.0, omega only, inr (omega only (recipe_fits it.0), refl, λ _. refl))
+  has_head (value_table (instance_of id no_args)) head wrong =
+      absurd (cc only (guarded (executable.recipe_address (type_item id)) (λ _. false) head wrong).1)
+  has_head (value_table (instance_of id (next_arg first rest))) head has =
+      let arguments = next_arg first rest in
+      let it =
+        with_count (type_item id) (map value_table (from_args arguments)) _ head (count_values (from_args arguments))
+          has in
+      (it.0, it.1,
+        inr (it.2, refl, λ _ i. value_table (instance_of id (same_arguments arguments i))))
+  has_head (descriptor callee) head has =
+      let it =
+        with_count (function_item callee.id) (map value_table callee.generic_args) _ head
+          (count_values _) has in
+      (it.0, it.1,
+        inr (it.2, refl,
+          λ _ i.
+            descriptor
+              (record { id = callee.id; generic_args = same_values callee.generic_args i })))
+  has_head (value_table (witness_of id arguments)) head has =
+      let it =
+        guarded (executable.recipe_address (impl_item id))
+          (λ recipe.
+            leb (length (from_args arguments)) (unit_in executable recipe argument_count_unit))
+          head has in
+      let few : length (from_args arguments) ≤ unit_in executable head argument_count_unit =
+        grind_qf only it.1 in
+      (it.0,
+        transport (λ i. sym (count_values (from_args arguments)) i ≤ sym (recipe_counts it.0).0 i)
+          few,
+        inr (omega only (recipe_fits it.0), refl,
+          λ _ i. value_table (witness_of id (same_arguments arguments i))))
+  has_head (scope_table id witness enclosing) head has =
+      let it =
+        with_count (scope_item id) (arguments_of (scope_table id witness enclosing)) _ head refl
+          has in
+      (it.0, it.1, inr (it.2, refl, again enclosing))
+    where
+      again : (outer : Table)
+          → IsNested executable (scope_table id witness outer)
+          → rebuild executable
+              (of_item (scope_item id))
+              (arguments_of (scope_table id witness outer))
+            ≡ scope_table id witness outer
+      again (globals _) nested = λ i. scope_table id witness (globals_of (nested.0 i))
+      again (value_table _) _ = refl
+      again (vtable _) _ = refl
+      again (descriptor _) _ = refl
+      again uncallable _ = refl
+      again (fields_of _) _ = refl
+      again (scope_table _ _ _) _ = refl
+  has_head (vtable (witness_of id _)) head has =
+      elim (inspect (executable.recipe_address (impl_item id))) [
+        | inl lacks ↦ absurd (grind_qf only (lacks, has))
+        | inr (recipe, found) ↦
+            let same : head ≡ recipe + vtable_flag = grind_qf only (found, has) in
+            ((id, recipe, found, same), grind_qf only same, inr (omega only same, refl, λ _. refl))
+      ]
+  has_head (value_table (scalar _)) _ wrong = absurd (grind_qf only wrong)
+  has_head (globals _) _ wrong = absurd (grind_qf only wrong)
+  has_head (vtable (scalar _)) _ wrong = absurd (grind_qf only wrong)
+  has_head (vtable (array_of _ _)) _ wrong = absurd (grind_qf only wrong)
+  has_head (vtable (simd_of _ _)) _ wrong = absurd (grind_qf only wrong)
+  has_head (vtable (maybe_uninit_of _)) _ wrong = absurd (grind_qf only wrong)
+  has_head (vtable (a_const _)) _ wrong = absurd (grind_qf only wrong)
+  has_head (vtable (instance_of _ _)) _ wrong = absurd (grind_qf only wrong)
+
+  pub const_or_not : (table : Table) (head : ℕ)
+      → head_for executable table ≡ some head
+      → IsConst executable table head ⊎ (¬ (head ≡ const_head) × (const_in table ≡ none))
+  const_or_not table head has = elim (has_head table head has).2 [
+    | inl is_const ↦ inl is_const
+    | inr other ↦ inr (other.0, other.1)
+  ]
+
+  pub record IsFullHead (head whole : ℕ) : Type 0 where
+    pub is_head : IsHead executable whole
+    pub below : count_below executable whole ≡ count_below executable head
+    pub key : key_count executable whole ≡ key_count executable head
+    pub above : count_above executable whole ≡ count_above executable head
+
+  full_head : (head whole : ℕ)
+      → IsHead executable whole
+      → whole % depth_unit ≡ head % depth_unit
+      → whole < vtable_flag
+      → head < vtable_flag
+      → IsFullHead head whole
+  full_head head whole is_head same small also =
+      let plain : leb vtable_flag whole ≡ leb vtable_flag head = grind_qf only (small, also) in
+      record {
+        is_head = is_head;
+        below = cc only (same, plain);
+        key = cc only (same, plain);
+        above = cc only (same, plain);
+      }
+
+  pub with_depth : (table : Table) (head depth : ℕ)
+      → head_for executable table ≡ some head
+      → depth ≤ max_nesting
+      → (vtable_flag ≤ head → depth ≡ 0)
+      → IsFullHead head (depth * depth_unit + head)
+  with_depth table head depth has small if_vtable =
+      by_form (form_of table) (has_head table head has).0
+    where
+      by_form : (form : Form)
+          → IsHeadOf executable form head
+          → IsFullHead head (depth * depth_unit + head)
+      by_form (a_built_in _) (_, low, high) =
+          full_head _ _
+            (record {
+              fits = (omega only low, omega only (small, high));
+              is_readable = λ _ large. absurd (omega only (small, high, large));
+            })
+            (omega only high) (omega only (small, high)) (omega only high)
+      by_form (of_item item) found =
+          let fits = recipe_fits found in
+          let same : (depth * depth_unit + head) % depth_unit ≡ head = omega only fits in
+          let enough : word_count_unit ≤ last_unit item = at_least item in
+          full_head _ _
+            (record {
+              fits = (omega only fits, omega only (small, fits));
+              is_readable = λ index inside.
+                  subst⁻¹ (λ at. CanReadUnit executable at index) same
+                    (can_read_header found index (omega only (small, fits, inside, enough)));
+            })
+            (omega only fits) (omega only (small, fits)) (omega only fits)
+      by_form of_vtable (id, recipe, found, is_flagged) =
+          let fits = recipe_fits found in
+          let same : head % depth_unit ≡ recipe = omega only (fits, is_flagged) in
+          let whole : depth * depth_unit + head ≡ head =
+            omega only (if_vtable (omega only is_flagged)) in
+          subst⁻¹ (IsFullHead head) whole (record {
+            below = refl;
+            key = refl;
+            above = refl;
+            is_head = record {
+              fits = (omega only is_flagged, omega only (fits, is_flagged));
+              is_readable = λ index inside.
+                  subst⁻¹ (λ at. CanReadUnit executable at index) same
+                    (can_read_header found index (omega only inside));
+            };
+          })
+
+  pub head_range : (table : Table) (head : ℕ)
+      → head_for executable table ≡ some head
+      → (head < depth_unit) ⊎ (vtable_flag ≤ head)
+  head_range table head has = by_form (form_of table) (has_head table head has).0
+    where
+      by_form :
+          (form : Form) → IsHeadOf executable form head → (head < depth_unit) ⊎ (vtable_flag ≤ head)
+      by_form (a_built_in _) it = inl (omega only it.2)
+      by_form (of_item _) found = inl (omega only (recipe_fits found))
+      by_form of_vtable it = inr (omega only it.3)
+
+  same_form :
+      (a b : Form) (head : ℕ) → IsHeadOf executable a head → IsHeadOf executable b head → a ≡ b
+  same_form (a_built_in _) (a_built_in _) _ one two = ap a_built_in (sym one.0 ∙ two.0)
+  same_form (of_item a) (of_item b) head one two =
+      ap of_item (linked.recipes_differ a b head one two)
+  same_form of_vtable of_vtable _ _ _ = refl
+  same_form (a_built_in _) (of_item _) _ one two = absurd (omega only (one.2, recipe_fits two))
+  same_form (of_item _) (a_built_in _) _ one two = absurd (omega only (two.2, recipe_fits one))
+  same_form (a_built_in _) of_vtable _ one two = absurd (omega only (one.2, two.3))
+  same_form of_vtable (a_built_in _) _ one two = absurd (omega only (two.2, one.3))
+  same_form (of_item _) of_vtable _ one two = absurd (omega only (recipe_fits one, two.3))
+  same_form of_vtable (of_item _) _ one two = absurd (omega only (recipe_fits two, one.3))
+
+  pub same_table : (view : View) (a b : Table) (head : ℕ) (word : ℕ → ℕ)
+      → view.table_at 1 ≡ none
+      → head_for executable a ≡ some head
+      → head_for executable b ≡ some head
+      → IsNested executable a
+      → IsNested executable b
+      → ((index : ℕ)
+          → index < key_count executable head
+          → IsKeyWord view a index (word index) × IsKeyWord view b index (word index))
+      → a ≡ b
+  same_table view a b head word not_one has_a has_b nested_a nested_b words =
+      let one = has_head a head has_a in
+      let two = has_head b head has_b in
+      elim one.2 [
+        | inl (is_const, m, is_m, _, _) ↦ elim two.2 [
+          | inr other ↦ absurd (other.0 is_const)
+          | inl (_, n, is_n, _, _) ↦
+              let both = words 0 (subst⁻¹ (λ own. 0 < key_count executable own) is_const omega) in
+              is_m
+              ∙ ap (λ k. value_table (a_const k))
+                  (sym ((subst (λ it. IsKeyWord view it 0 (word 0)) is_m both.0).otherwise refl)
+                    ∙ (subst (λ it. IsKeyWord view it 0 (word 0)) is_n both.1).otherwise refl)
+              ∙ sym is_n
+        ]
+        | inr (not_const, plain_a, again_a) ↦ elim two.2 [
+          | inl is_const ↦ absurd (not_const is_const.0)
+          | inr (_, plain_b, again_b) ↦
+              let implies : (x y : Table) (index : ℕ) (own : Table)
+                  → const_in y ≡ none
+                  → IsKeyWord view x index (word index)
+                  → IsKeyWord view y index (word index)
+                  → get_elem? (arguments_of x) index ≡ some own
+                  → get_elem? (arguments_of y) index ≡ some own =
+                λ x y index own plain first second found.
+                  elim (inspect (get_elem? (arguments_of y) index)) [
+                    | inr (other, also) ↦
+                        also ∙ sym (second.if_given other also) ∙ first.if_given own found
+                    | inl lacks ↦ absurd (
+                        grind_qf only
+                          (second.otherwise lacks, plain, first.if_given own found, not_one))
+                  ] in
+              let same = same_list (arguments_of a) (arguments_of b) λ index.
+                elim (inspect (get_elem? (arguments_of a) index)) [
+                  | inr (own, found) ↦
+                      let both =
+                        words index (omega only (is_inside (arguments_of a) index found, one.1)) in
+                      found ∙ sym (implies a b index own plain_b both.0 both.1 found)
+                  | inl lacks ↦ elim (inspect (get_elem? (arguments_of b) index)) [
+                    | inl also ↦ lacks ∙ sym also
+                    | inr (own, found) ↦
+                        let both =
+                          words index
+                            (omega only (is_inside (arguments_of b) index found, two.1)) in
+                        implies b a index own plain_a both.1 both.0 found ∙ sym found
+                  ]
+                ] in
+              sym (again_a nested_a)
+              ∙ (λ i.
+                  rebuild executable (same_form (form_of a) (form_of b) head one.0 two.0 i)
+                    (same i))
+              ∙ again_b nested_b
+        ]
+      ]

@@ -1,0 +1,307 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process is sound if its tidy form is, and then no other thread reads its junk.
+
+from Prim.Native.Nat use ℕ
+from RattleBehavior.Budget use asks
+from RattleFunction.Processor use Processor, Rights, atomic, plain, reads, updates, writes
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, IsWithin, Log, Patch, Permits, Store, lets_read, lets_write, loads,
+    locks, read_by, seen_by, stores, written_by
+from RattleThreads.Kernel use Service, changes_pages, finds_transfer, found_in
+from RattleThreads.Machine use
+    Host, MayBeAlone, Process, Task, entered, executing, in_kernel, ready, with_task
+from RattleThreads.Proofs.Lending use still_returns
+from RattleThreads.Proofs.Protocol use same_sent
+from RattleThreads.Proofs.Steps.Moves use assigned_elsewhere, assigned_here
+from RattleThreads.Proofs.Steps.Tidy use
+    may_spoil, same_answered, same_filled_bytes, same_new, same_pinned, spoiled_by, spoiler_fills,
+    tidied, tidy_or_idle, tidy_task, was_absent
+from RattleThreads.Proofs.Steps.Veil use
+    IsUnspoiled, Spoiled, Veils, VeilsStores, has_address, seen_alike, veiled_can_act
+from RattleThreads.Runs use
+    IsDelivered, IsSound, MayRead, MayWrite, is_being_filled, is_buffered, is_leaving, is_pinned,
+    is_unmapping, is_update, is_waiting_on
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub permits_within : (rights : Rights) (action : Action)
+    → Permits rights action
+    → IsWithin (read_by action) (lets_read rights)
+      × IsWithin (written_by action) (lets_write rights)
+permits_within (plain _ _) _ permits = permits
+permits_within (atomic (reads _)) (loads _) covers =
+    (λ address has. sym (covers address) ∙ has, λ _ never. never)
+permits_within (atomic (writes _)) (stores _) covers =
+    (λ _ never. never, λ address has. sym (covers.0 address) ∙ has)
+permits_within (atomic (updates _)) (locks _ _) covers =
+    (λ address has. sym (covers.0 address) ∙ has, λ address has. sym (covers.1 address) ∙ has)
+permits_within (atomic _) _ never = absurd never
+
+update_reads : (rights : Rights) (address : ℕ)
+    → is_update rights ≡ true
+    → lets_write rights address ≡ true
+    → lets_read rights address ≡ true
+update_reads (atomic (updates _)) _ _ lets = lets
+update_reads _ _ never _ = absurd (false≢true never)
+
+buffered_or_junk : (spoiled : Spoiled) (id : ThreadId) (address : ℕ) (real clean : List Store)
+    → VeilsStores spoiled id real clean
+    → has_address real address ≡ true
+    → has_address clean address || spoiled id address ≡ true
+buffered_or_junk _ _ _ [] _ _ never = absurd (false≢true never)
+buffered_or_junk _ _ _ (_ ∷ _) [] veils _ = absurd veils
+buffered_or_junk spoiled id address (first ∷ rest) (clean ∷ others) veils has =
+    let later = buffered_or_junk spoiled id address rest others veils.2 in
+    elim veils.0 [
+      | inl same ↦ grind_qf only (has, later, ap (λ (it : Patch). it address) same)
+      | inr (_, junk) ↦ grind_qf only (has, later, junk address)
+    ]
+
+-- The real process, and the one that `Core` is about.
+pub record Veiled {processor : Processor} (host : Host processor) (now : Process processor)
+    (will_retry : ThreadId → Bool) (clean : Buffered) : Type 0 where
+  pub veils : Veils (spoiled_by now) now.memory clean
+  pub sound : (id : ThreadId) → IsSound host (tidied now will_retry clean) id
+
+mod _ {processor : Processor} (host : Host processor) {now : Process processor}
+    {will_retry : ThreadId → Bool} {clean : Buffered} (veiled : Veiled host now will_retry clean)
+    (id : ThreadId) where
+  really_reads : (address : ℕ)
+      → MayRead host (tidied now will_retry clean) id address
+      → MayRead host now id address
+  really_reads address may = record {
+    is_mapped = may.is_mapped;
+    no_race = λ other busy.
+        may.no_race other (same_filled_bytes (now.tasks other) (will_retry other) address ∙ busy);
+  }
+
+  really_writes : (address : ℕ)
+      → MayWrite host (tidied now will_retry clean) id address
+      → MayWrite host now id address
+  really_writes address may = record {
+    is_mapped = may.is_mapped;
+    no_race = λ other busy.
+        may.no_race other (same_pinned (now.tasks other) (will_retry other) address ∙ busy);
+  }
+
+  really_delivered : (address : ℕ)
+      → IsDelivered host (tidied now will_retry clean) id address
+      → IsDelivered host now id address
+  really_delivered address it other new =
+      it other ((λ i. same_new (now.tasks other) (will_retry other) i address) ∙ new)
+
+  pub tidy_at : (task : Task processor)
+      → now.tasks id ≡ task
+      → tidy_task (now.tasks id) (will_retry id) ≡ tidy_task task (will_retry id)
+  tidy_at _ is_at = ap (λ it. tidy_task it (will_retry id)) is_at
+
+  mod _ (task : Task processor) (is_at : now.tasks id ≡ task) (address : ℕ)
+      (not_mine : may_spoil task address ≡ false) where
+    unspoiled_if_calm :
+        ((other : ThreadId) → may_spoil (now.tasks other) address ≡ true → other ≡ id)
+        → IsUnspoiled (spoiled_by now) address
+    unspoiled_if_calm no_race = λ other.
+        by_test (may_spoil (now.tasks other) address)
+          (λ does.
+            ap (λ it. may_spoil it address) (ap now.tasks (no_race other does) ∙ is_at) ∙ not_mine)
+          λ does_not. does_not
+
+    read_is_unspoiled :
+        MayRead host (tidied now will_retry clean) id address → IsUnspoiled (spoiled_by now) address
+    read_is_unspoiled may = unspoiled_if_calm λ other does.
+        (really_reads address may).no_race other (spoiler_fills (now.tasks other) address does).0
+
+    pub write_is_unspoiled :
+        MayWrite host (tidied now will_retry clean) id address
+        → IsUnspoiled (spoiled_by now) address
+    write_is_unspoiled may = unspoiled_if_calm λ other does.
+        (really_writes address may).no_race other (spoiler_fills (now.tasks other) address does).1
+
+    pub pin_is_alike :
+        is_pinned task address ≡ true → seen_by now.memory id address ≡ seen_by clean id address
+    pin_is_alike pinned = seen_alike veiled.veils id address (
+        read_is_unspoiled (
+          (veiled.sound id).pins address (
+            same_pinned (now.tasks id) (will_retry id) address
+            ∙ ap (λ it. is_pinned it address) is_at
+            ∙ pinned)))
+
+    pub futex_is_alike :
+        is_waiting_on (tidy_task task (will_retry id)) address ≡ true
+        → now.memory.ram address ≡ clean.ram address
+    futex_is_alike waiting = veiled.veils.ram address (
+        read_is_unspoiled (
+          (veiled.sound id).futex address
+            (ap (λ it. is_waiting_on it address) (tidy_at task is_at) ∙ waiting)))
+
+  mod _ (start : processor.Registers) (log : Log) (is_at : now.tasks id ≡ executing start log)
+      (action : Action)
+      (permitted : (rights : Rights) (bytes : ℕ → ℕ)
+        → MayBeAlone host (now.stable id) start log rights bytes
+        → Permits rights action) where
+    pub can_act_cleanly : CanAct now.memory id action → CanAct clean id action
+    can_act_cleanly =
+        let alone = (veiled.sound id).instruction start log (tidy_at _ is_at) in
+        veiled_can_act veiled.veils id action λ address has.
+          read_is_unspoiled _ is_at address refl (
+            alone.3 address
+              ((permits_within alone.0 action (permitted alone.0 alone.1 alone.2)).0 address has))
+
+    writes_cleanly : (address : ℕ)
+        → is_some (written_by action address) ≡ true
+        → IsUnspoiled (spoiled_by now) address
+    writes_cleanly address has =
+        let alone = (veiled.sound id).instruction start log (tidy_at _ is_at) in
+        let lets =
+          (permits_within alone.0 action (permitted alone.0 alone.1 alone.2)).1 address has in
+        by_test (is_update alone.0)
+          (λ locked.
+            read_is_unspoiled _ is_at address refl
+              (alone.3 address (update_reads alone.0 address locked lets)))
+          λ unlocked. write_is_unspoiled _ is_at address refl (alone.4 address lets unlocked)
+
+  really_fills :
+      (address : ℕ) → is_being_filled (now.tasks id) address ≡ true → MayWrite host now id address
+  really_fills address busy = really_writes address (
+      (veiled.sound id).fills address
+        (same_filled_bytes (now.tasks id) (will_retry id) address ∙ busy))
+
+  -- The tidy process pins the bytes that decide its transfer, so they hold no junk.
+  pub finds_alike : (registers : processor.Registers)
+      → now.tasks id ≡ ready registers
+      → (service : Service) → host.kernel.service_at registers ≡ some service
+      → IsSound host
+          (with_task
+            (tidied now will_retry clean)
+            id
+            (in_kernel registers (found_in (seen_by clean id) service) entered))
+          id
+      → found_in (seen_by clean id) service ≡ found_in (seen_by now.memory id) service
+  finds_alike registers is_ready (finds_transfer find) asks sound =
+      let tasks = (tidied now will_retry clean).tasks in
+      let task : Task processor =
+        in_kernel registers (found_in (seen_by clean id) (finds_transfer find)) entered in
+      let is_at = assigned_here tasks id task in
+      let is_found = sound.is_found registers _ find is_at asks in
+      let same = is_found (seen_by now.memory id) λ address inside.
+        let may =
+          sound.pins address (ap (λ it. is_pinned it address) is_at ∙ grind_qf only inside) in
+        seen_alike veiled.veils id address (
+          unspoiled_if_calm _ is_ready address refl λ other does.
+            by_equality other id (λ is_me. is_me)
+              λ differs. may.no_race other (
+                ap (λ it. is_being_filled it address)
+                  (assigned_elsewhere tasks id task other differs)
+                ∙ same_filled_bytes (now.tasks other) (will_retry other) address
+                ∙ (spoiler_fills (now.tasks other) address does).0)) in
+      rw (same ∙ sym (is_found (seen_by clean id) λ _ _. refl))
+  finds_alike _ _ _ _ _ = refl
+
+  pub is_really_sound : IsSound host now id
+  is_really_sound =
+      let sound = veiled.sound id in
+      let shape = tidy_or_idle (now.tasks id) (will_retry id) in
+      record {
+        instruction = λ start log is_at.
+            let alone = sound.instruction start log (tidy_at _ is_at) in
+            (alone.0, alone.1, alone.2, λ address lets. really_reads address (alone.3 address lets),
+              λ address lets unlocked. really_writes address (alone.4 address lets unlocked),
+              λ address lets.
+                alone.5 address lets
+                ∙ sym (
+                    seen_alike veiled.veils id address
+                      (read_is_unspoiled _ is_at address refl (alone.3 address lets))),
+              λ address lets. really_delivered address (alone.6 address lets));
+        update = λ start registers log old new is_at can may other address clash.
+            let permitted =
+              λ (rights : Rights) (bytes : ℕ → ℕ)
+                  (alone : MayBeAlone host (now.stable id) start log rights bytes).
+                (may rights bytes alone).0 in
+            elim (sound.update start registers log old new (tidy_at _ is_at)
+              (can_act_cleanly start log is_at (locks old new) permitted can) may other address
+              (ap (λ it. is_some (new address) && it)
+                  (same_pinned (now.tasks other) (will_retry other) address)
+                ∙ clash)) [
+                  | inl same ↦ inl same
+                  | inr unchanged ↦ inr λ at n found.
+                      veiled.veils.ram at (
+                        writes_cleanly start log is_at (locks old new) permitted at
+                          (ap is_some found))
+                      ∙ unchanged at n found
+                ];
+        is_set_up = λ it is_transfer.
+            sound.is_set_up it ((same_answered (now.tasks id) (will_retry id)).1 ∙ is_transfer);
+        has_stack = λ changes.
+            sound.has_stack
+              (ap changes_pages (same_answered (now.tasks id) (will_retry id)).1 ∙ changes);
+        claims_once = λ registers probe is_at. sound.claims_once registers probe (tidy_at _ is_at);
+        main_stays = λ is_main. elim shape [
+          | inl same ↦ ap is_leaving (sym same) ∙ sound.main_stays is_main
+          | inr idle ↦ idle.2
+        ];
+        buffer = λ address has.
+            by_test (is_buffered clean id address)
+              (λ is_there. really_writes address (sound.buffer address is_there))
+              λ is_junk.
+                really_fills address
+                  (spoiler_fills (now.tasks id) address (
+                    ap (λ it. it || may_spoil (now.tasks id) address) (sym is_junk)
+                    ∙ buffered_or_junk (spoiled_by now) id address (now.memory.buffers id)
+                        (clean.buffers id) (veiled.veils.buffers id) has)).0;
+        pins = λ address pinned.
+            really_reads address
+              (sound.pins address (same_pinned (now.tasks id) (will_retry id) address ∙ pinned));
+        fills = really_fills;
+        is_found = λ registers it find is_at found bytes same.
+            sound.is_found registers it find (tidy_at _ is_at) found bytes λ address inside.
+              same address inside ∙ pin_is_alike _ is_at address refl (grind_qf only inside);
+        lends = λ registers it is_at.
+            let (has_return, is_apart) = sound.lends registers it (tidy_at _ is_at) in
+            (still_returns it.lent (seen_by clean id) (seen_by now.memory id)
+                (λ address inside. pin_is_alike _ is_at address refl (grind_qf only inside))
+                has_return,
+              is_apart);
+        gathered = λ registers it sent is_at.
+            same_sent (seen_by now.memory id) (seen_by clean id) it.sent
+              (λ address inside. pin_is_alike _ is_at address refl (grind_qf only inside))
+            ∙ sound.gathered registers it sent (tidy_at _ is_at);
+        futex = λ address waiting. elim shape [
+          | inl same ↦
+              really_reads address
+                (sound.futex address (ap (λ it. is_waiting_on it address) same ∙ waiting))
+          | inr idle ↦
+              absurd (false≢true (ap (λ (it : ℕ → Bool). it address) (sym idle.0) ∙ waiting))
+        ];
+        unmapping = λ address unmapped. elim shape [
+          | inl same ↦ sound.unmapping address (ap (λ it. is_unmapping it address) same ∙ unmapped)
+          | inr idle ↦
+              absurd (false≢true (ap (λ (it : ℕ → Bool). it address) (sym idle.1) ∙ unmapped))
+        ];
+        discarding = λ registers part address is_at.
+            sound.discarding registers part address (tidy_at _ is_at);
+        still_leaving = λ registers part address is_at.
+            sound.still_leaving registers part address (tidy_at _ is_at);
+        remapping = λ registers part size is_at.
+            let may = sound.remapping registers part size (tidy_at _ is_at) in
+            record { is_mapped = may.is_mapped; stays_low = may.stays_low };
+        uses_delivered = λ address used. really_delivered address (
+            sound.uses_delivered address (elim shape [
+              | inl same ↦ ap (λ it. is_pinned it address || is_waiting_on it address) same ∙ used
+              | inr idle ↦ grind_qf only (used, same_pinned (now.tasks id) (will_retry id) address,
+                  ap (λ (it : ℕ → Bool). it address) idle.0)
+            ]));
+        claims_alone = λ probe other is_claim.
+            elim (sound.claims_alone probe other
+              ((same_answered (now.tasks id) (will_retry id)).1 ∙ is_claim)) [
+                | inl same ↦ inl same
+                | inr gone ↦ inr (was_absent (now.tasks other) (will_retry other) gone)
+              ];
+      }

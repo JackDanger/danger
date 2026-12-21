@@ -1,0 +1,391 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Devirtualizing keeps a function's meaning.
+
+from Prim.Native.Nat use zero, ℕ
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, finish_with, normally, or_fault,
+    returning, run_action, run_arms, run_body, run_function, run_rvalue, run_statement
+from RattleDenotation.Expressions use
+    Locals, any_pointer, as_witness, end_storage, evaluate, holds_of, impl_of, pointer_to, read,
+    read_known, update
+from RattleDenotation.Intrinsics use as_callee
+from RattleDenotation.Tables use if_late
+from RattleLanguage.Options use bind, find, is_some, only_if, traverse
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionRef, GenericArg, Local, Rvalue, Statement, Ty, abort, assign,
+    bulk, copy, exit, function, function_pointer, known, label, local_types, method, return, store,
+    table_part, unreachable, vector
+from RattleLanguage.Types use part_of
+from RattleLanguage.Value use Callee, Provenance, Value, to_function, to_table
+from RattleMirOptimizer.Devirtualize use
+    Direct, DirectArgument, DirectArms, DirectCallee, DirectRvalue, DirectStatement,
+    IsDevirtualized, MayGet, Pointee, Pointees, a_function, a_table, anything, direct_assign,
+    direct_call, direct_next, direct_skip, in_arm, in_block, in_cond, in_loop, in_otherwise,
+    in_storage, in_switch, its_function, its_table, known_function, known_method, known_part,
+    known_table, same_argument, same_callee, same_rvalue, same_statement, stays
+from RattleMirOptimizer.Proofs.Copying.Agreement use refines_unless
+from RattleMirOptimizer.Proofs.Copying.Statements use callee_tree
+from RattleMirOptimizer.Proofs.Locals.Partial use at_most_refl
+from RattleMirOptimizer.Proofs.Locals.Running use
+    AsksAlike, asks_nothing, asks_the_same, assign_faults, refines_asking
+from RattleMirOptimizer.Proofs.Locals.Simulation use
+    finish_with-fits, refines_at, refines_step, refines_write, write-fits
+from RattleMirOptimizer.Proofs.Locals.WithBody use arguments_fit
+from RattleMirOptimizer.Proofs.Refinement use
+    Either, refines_abort, refines_after, refines_bind, refines_choose, refines_fault,
+    refines_iterate, refines_pure, refines_refl, refines_weaken
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Same, Setting
+from RattleMirOptimizer.Proofs.Renaming use
+    Kept, Unless, argument_at, callee_at, known_callee_at, mapped, method_at, pointing, unchanged,
+    was_faulty
+from RattleMirOptimizer.Renaming use known_callee
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+abbrev PointsTo : Value → Pointee → Type 0
+PointsTo value (a_function callee) = as_callee value ≡ some callee
+PointsTo value (a_table witness) = as_witness value ≡ some witness
+
+at_origin : {A : Type 0} (address : ℕ) (a : A) → only_if (eqb address address) a ≡ some a
+at_origin address a = ap (λ it. only_if it a) ((eqb-eq-true_iff address address).1 refl)
+
+known_is_early : (context : Context) (name : FunctionRef) (callee : Callee)
+    → known_callee context name ≡ some callee
+    → if_late name ≡ none
+known_is_early _ (method (known _) _ _ _) _ _ = refl
+known_is_early _ (method _ _ _ _) callee p = absurd (none-ne-some callee p)
+known_is_early _ _ _ _ = refl
+
+known_pointer : (context : Context) (locals : Locals) (name : FunctionRef) (callee : Callee)
+    → known_callee context name ≡ some callee
+    → evaluate context locals (function_pointer name)
+      ≡ pointing context (callee_at context locals name)
+known_pointer _ _ (function _ _) _ _ = refl
+known_pointer _ _ (method _ _ _ _) _ _ = refl
+known_pointer _ _ _ callee p = absurd (none-ne-some callee p)
+
+mod _ (setting : Setting) (holds : Pointees) where
+  abbrev Fits : Local → Value → Type 0
+  Fits x value = (it : Pointee) → holds x ≡ some it → PointsTo value it
+
+  record Good (locals : Locals) : Type 0 where
+    each : (x : Local) (value : Value) → locals x ≡ some value → Fits x value
+
+  abbrev GoodFlow : Flow → Type 0
+  GoodFlow (normally locals) = Good locals
+  GoodFlow (exiting _ locals) = Good locals
+  GoodFlow (returning _) = Unit
+
+  abbrev Alike : {A : Type 0} → (A → Type 0) → A → A → Type 0
+  Alike P new old = (new ≡ old) × P old
+
+  abbrev Keeps : (new old : Code Flow) → Type 1
+  Keeps = Refines setting (Alike GoodFlow)
+
+  unheld : {x : Local} → holds x ≡ none → (value : Value) → Fits x value
+  unheld p _ it q = absurd (none-ne-some it (sym p ∙ q))
+
+  not_held : (found : Option Pointee) → not (is_some found) ≡ true → found ≡ none
+  not_held none _ = refl
+  not_held (some _) never = absurd (false≢true never)
+
+  good_update :
+      {l : Locals} (x : Local) (value : Value) → Good l → Fits x value → Good (update l x value)
+  good_update {l} x value good fits = record { each = λ y it. by_cases y it (eqb y x) refl }
+    where
+      by_cases : (y : Local) (it : Value) (is_x : Bool)
+          → eqb y x ≡ is_x
+          → cond is_x (some value) (l y) ≡ some it
+          → Fits y it
+      by_cases y it true same found =
+          subst₂ Fits (sym ((eqb-eq-true_iff y x).0 same)) (some-injective value it found) fits
+      by_cases y it false _ found = good.each y it found
+
+  alike_then :
+      {A B : Type 0} {P : A → Type 0} {Q : B → B → Type 0} {t s : Code A} {f g : A → Code B}
+      → Refines setting (Alike P) t s
+      → ((a : A) → P a → Refines setting Q (f a) (g a))
+      → Refines setting Q (t >>= f) (s >>= g)
+  alike_then {f} first next = refines_bind first λ _ a h. refines_at (ap f h.0) refl (next a h.1)
+
+  mod _ (context : Context) (l : Locals) (good : Good l) where
+    -- The local has no value, or it points to what the table says.
+    if_assigned : {A : Type 0} (x : Local) (it : Pointee) (meaning : Option Value → A) {new : A}
+        → holds x ≡ some it
+        → ((value : Value) → PointsTo value it → meaning (some value) ≡ new)
+        → Unless (meaning none) (meaning (l x)) new
+    if_assigned x it meaning {new} held points = by_cases (l x) refl
+      where
+        by_cases : (found : Option Value) → l x ≡ found → Unless (meaning none) (meaning found) new
+        by_cases none _ = was_faulty refl
+        by_cases (some value) p = unchanged (points value (good.each x value p it held))
+
+    kept_argument : {old new : GenericArg}
+        → DirectArgument holds context old new
+        → Unless (false, none) (argument_at context l old) (argument_at context l new)
+    kept_argument (same_argument _) = unchanged refl
+    kept_argument (known_table x _ witness held is) =
+        if_assigned x (a_table witness) (λ found. (false, bind found as_witness)) held
+          λ _ p i. (false, (p ∙ sym is) i)
+    kept_argument (known_part x position _ witness _ held has is) =
+        if_assigned x (a_table witness)
+          (λ found. argument_at context (λ _. found) (table_part (copy 0) position)) held
+          λ value p.
+            let part : bind (as_witness value) (λ own.
+              part_of context.declarations context.declarations.limits.max_type_depth own position)
+                ≡ some _ =
+              ap
+                (λ it. bind it λ own.
+                  part_of context.declarations context.declarations.limits.max_type_depth own
+                    position)
+                p
+              ∙ has in
+            λ i.
+              (not (is_some (part i))
+                  && holds_of (bind (as_witness value) (impl_of context.declarations))
+                      λ impl. ltb position (length impl.parts),
+                (part ∙ sym is) i)
+
+    kept_callee : {old new : FunctionRef}
+        → DirectCallee holds context old new
+        → Unless (false, none) (callee_at context l old) (callee_at context l new)
+    kept_callee (same_callee _) = unchanged refl
+    kept_callee (known_function x name callee held is) =
+        if_assigned x (a_function callee) (λ found. (false, bind found as_callee)) held
+          λ _ p. (λ i. (false, p i)) ∙ sym (known_callee_at context l name callee is)
+    kept_callee (known_method trait index more h) =
+        mapped
+          (λ it.
+            method_at context.declarations trait index it (traverse (read_known context l) more))
+          (kept_argument h)
+
+    kept_rvalue : {old new : Rvalue}
+        → DirectRvalue holds context old new
+        → Kept (evaluate context l old) (evaluate context l new)
+    kept_rvalue (same_rvalue _) = unchanged refl
+
+    same_runner : {old new : Rvalue}
+        → DirectRvalue holds context old new
+        → run_rvalue context.declarations.target new ≡ run_rvalue context.declarations.target old
+    same_runner (same_rvalue _) = refl
+
+    some_pointer : (x : Local) (provenance : ℕ → Provenance)
+        → ((choice : ℕ) → Fits x (pointer_to provenance choice))
+        → let it = run_action (any_pointer context l provenance) in
+          Refines setting (Alike (Fits x)) it it
+    some_pointer _ _ fits = refines_choose _ _ _ _ (λ c. c) λ c. refines_pure _ _ (refl, fits c.0)
+
+    pointee_is : {x : Local} {own : Pointee} (value : Value)
+        → holds x ≡ some own
+        → PointsTo value own
+        → Fits x value
+    pointee_is {own} value held points it p =
+        subst (PointsTo value) (some-injective own it (sym held ∙ p)) points
+
+    gets : {x : Local} {e : Rvalue}
+        → MayGet holds context x e
+        → let it = run_rvalue context.declarations.target e (evaluate context l e) in
+          Refines setting (Alike (Fits x)) it it
+    gets (anything _ p) = refines_weaken (λ _ b same. (same, unheld p b)) (refines_refl _)
+    gets {x} (its_function name callee held is) =
+        let found = ap run_action (
+          known_pointer context l name callee is
+          ∙ ap (pointing context) (known_callee_at context l name callee is)) in
+        refines_at found found (
+          some_pointer x (λ origin. to_function origin callee)
+            λ choice.
+              pointee_is (pointer_to (λ origin. to_function origin callee) choice) held
+                (at_origin _ callee))
+    gets {x} (its_table _ witness held is) =
+        let found =
+          ap (λ it. run_action (bind it λ own. any_pointer context l λ origin. to_table origin own))
+            is in
+        refines_at found found (
+          some_pointer x (λ origin. to_table origin witness)
+            λ choice.
+              pointee_is (pointer_to (λ origin. to_table origin witness) choice) held
+                (at_origin _ witness))
+
+    mod _ (types : List Ty) where
+      finishing : (x : Local) (value : Value)
+          → Fits x value
+          → Keeps (finish_with context types l x value) (finish_with context types l x value)
+      finishing x value fits =
+          refines_write context types l x value
+            (λ it. or_fault (bind it λ changed. some (normally changed))) refl
+            λ typed.
+              refines_at (finish_with-fits context types l x value typed) refl
+                (refines_pure _ _ (refl, good_update x value good fits))
+
+      finishing_unheld : (x : Local)
+          → holds x ≡ none
+          → (value : Value)
+          → Keeps (finish_with context types l x value) (finish_with context types l x value)
+      finishing_unheld x p value = finishing x value (unheld p value)
+
+      assigning : {old new : Rvalue} (x : Local)
+          → MayGet holds context x old
+          → DirectRvalue holds context old new
+          → Kept (evaluate context l old) (evaluate context l new)
+          → Keeps
+              (run_statement context types (assign x new) l)
+              (run_statement context types (assign x old) l)
+      assigning {old} x _ _ (was_faulty p) =
+          refines_at refl (assign_faults context types l x old p) refines_fault
+      assigning x may direct (unchanged p) =
+          refines_at (λ i. same_runner direct i (sym p i) >>= finish_with context types l x) refl
+            (alike_then (gets may) (finishing x))
+
+      staying : (it : Statement)
+          → stays holds it ≡ true
+          → Keeps (run_statement context types it l) (run_statement context types it l)
+      staying (vector x _) p =
+          refines_after _ λ _.
+            refines_after _ λ _. refines_after _ λ _. finishing_unheld x (not_held (holds x) p) _
+      staying (bulk x _ _) p =
+          refines_after _ λ _. refines_after _ (finishing_unheld x (not_held (holds x) p))
+      staying (store _ _) _ =
+          refines_after _ λ _. refines_after _ λ _. refines_pure _ _ (refl, good)
+      staying (exit _) _ = refines_pure _ _ (refl, good)
+      staying (label _) _ = refines_pure _ _ (refl, good)
+      staying (return source) _ = by_cases (read context l source)
+        where
+          by_cases : (found : Option Value)
+              → Keeps
+                  (or_fault (bind found λ value. some (returning value)))
+                  (or_fault (bind found λ value. some (returning value)))
+          by_cases none = refines_fault
+          by_cases (some _) = refines_pure _ _ (refl, tt)
+      staying (abort kind) _ = refines_abort kind
+      staying unreachable _ = refines_fault
+      staying _ never = absurd (false≢true never)
+
+  mod _ {context : Context} {types : List Ty} {l : Locals} where
+    asks_alike : {old new : Statement}
+        → DirectStatement holds context old new
+        → AsksAlike context types old l new l
+    asks_alike (direct_call _ _ _ (known_function _ name callee _ is)) =
+        asks_nothing (known_is_early context name callee is)
+    asks_alike (direct_call _ _ _ (known_method _ _ _ (known_table _ _ _ _ _))) = asks_nothing refl
+    asks_alike (direct_call _ _ _ (known_method _ _ _ (known_part _ _ _ _ _ _ _ _))) =
+        asks_nothing refl
+    asks_alike (direct_assign _ _ (same_rvalue _)) = asks_the_same refl
+    asks_alike _ = asks_the_same refl
+
+  leaves_block : (flow : Flow) → GoodFlow flow → GoodFlow (after_block flow)
+  leaves_block (exiting zero _) h = h
+  leaves_block _ h = h
+
+  ends_iteration : (flow : Flow)
+      → GoodFlow flow
+      → Either (Alike Good) (Alike GoodFlow) (after_iteration flow) (after_iteration flow)
+  ends_iteration (exiting zero _) h = (refl, h)
+  ends_iteration _ h = (refl, h)
+
+  continuing : {new old : Locals → Code Flow}
+      → ((l : Locals) → Good l → Keeps (new l) (old l))
+      → (flow : Flow) → GoodFlow flow
+      → Keeps (and_then new flow) (and_then old flow)
+  continuing rest (normally later) h = rest later h
+  continuing _ _ h = refines_pure _ _ (refl, h)
+
+  either : (test : Bool) {t s t' s' : Code Flow}
+      → Keeps t s
+      → Keeps t' s'
+      → Keeps (cond test t t') (cond test s s')
+  either true h _ = h
+  either false _ h = h
+
+  mutual
+    body_keeps : {context : Context} {old new : Body}
+        → Direct holds context old new
+        → (types : List Ty) (l : Locals) → Good l
+        → Keeps (run_body context types new l) (run_body context types old l)
+    body_keeps direct_skip _ _ good = refines_pure _ _ (refl, good)
+    body_keeps (direct_next first rest) types l good =
+        alike_then (refines_asking (asks_alike first) (statement_keeps first types l good))
+          (continuing (body_keeps rest types))
+
+    statement_keeps : {context : Context} {old new : Statement}
+        → DirectStatement holds context old new
+        → (types : List Ty) (l : Locals) → Good l
+        → Keeps (run_statement context types new l) (run_statement context types old l)
+    statement_keeps (same_statement {context} it p) types l good = staying context l good types it p
+    statement_keeps (direct_assign {context} x may direct) types l good =
+        assigning context l good types x may direct (kept_rvalue context l good direct)
+    statement_keeps (direct_call {context} x _ p name) types l good =
+        refines_unless (mapped callee_tree (kept_callee context l good name)) λ _.
+          refines_after _
+            λ _. refines_after _ λ _. refines_after _ (finishing_unheld context l good types x p)
+    statement_keeps (in_storage {context} {old} {new} x ty p body) types l good =
+        refines_after _ λ pointer.
+          let rest = λ (it : Body) (locals : Locals). run_body context types it locals >>= λ flow.
+          run_action (end_storage context ty pointer) >>= λ _. pure flow in
+          refines_write context types l x pointer (λ it. or_fault it >>= rest old) (fault-bind _)
+            λ typed.
+              refines_at
+                (ap (λ (it : Option Locals). or_fault it >>= rest new)
+                    (write-fits context types l x pointer typed)
+                  ∙ pure-bind _ _)
+                (pure-bind _ _)
+                (alike_then
+                  (body_keeps body types _ (good_update x pointer good (unheld p pointer)))
+                  λ _ h. refines_after _ λ _. refines_pure _ _ (refl, h))
+    statement_keeps (in_cond _ first second) types l good =
+        refines_after _
+          λ test. either test (body_keeps first types l good) (body_keeps second types l good)
+    statement_keeps (in_switch _ arms) types l good =
+        refines_after _ λ bits. arms_keep arms types bits l good
+    statement_keeps (in_block body) types l good =
+        alike_then (body_keeps body types l good)
+          λ flow h. refines_pure _ _ (refl, leaves_block flow h)
+    statement_keeps (in_loop {context} {old} {new} body) types l good =
+        refines_iterate {Q = Alike Good} _ _
+          (λ _ now h.
+            refines_at
+              (ap (λ it. run_body context types new it >>= λ flow. pure (after_iteration flow)) h.0)
+              refl
+              (alike_then (body_keeps body types now h.1)
+                λ flow p. refines_pure _ _ (ends_iteration flow p)))
+          l l (refl, good)
+
+    arms_keep : {context : Context} {old new : Arms}
+        → DirectArms holds context old new
+        → (types : List Ty) (bits : ℕ) (l : Locals) → Good l
+        → Keeps (run_arms context types new bits l) (run_arms context types old bits l)
+    arms_keep (in_arm keys body rest) types bits l good =
+        either (is_some (find (eqb bits) keys)) (body_keeps body types l good)
+          (arms_keep rest types bits l good)
+    arms_keep (in_otherwise body) types _ l good = body_keeps body types l good
+
+pub devirtualizing_refines : (setting : Setting) (context : Context) (f : Function) (body : Body)
+    → IsDevirtualized context f body
+    → (arguments : List Value)
+    → Refines setting Same
+        (run_function context (record f { body = body }) arguments)
+        (run_function context f arguments)
+devirtualizing_refines setting context f _ it arguments =
+    refines_step
+      (at_most_refl
+        {it = only_if (have_types context arguments f.parameters) (get_elem? arguments)})
+      λ locals found.
+        let (typed, same) =
+          only_if_found (have_types context arguments f.parameters) (get_elem? arguments) found in
+        alike_then setting it.holds
+          (body_keeps setting it.holds it.of_body (local_types f) locals (record {
+            each = λ x value p own held. absurd (
+                omega only (it.no_parameter x own held,
+                  (arguments_fit context arguments f.parameters f.variables typed x value
+                    ((λ i. same i x) ∙ p)).1));
+          }))
+          λ _ _. refines_refl _

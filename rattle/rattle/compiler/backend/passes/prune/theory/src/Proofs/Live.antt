@@ -1,0 +1,469 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a running program may hold: only things made of items that `main` reaches.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Constants use Held, by_static
+from RattleDenotation.Context use Action, Context
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Call, Invocation, Op, Request, RequestAnswer, atomic, atomic_load,
+    atomic_store, await_reply, call, compare_exchange, find_thread_local, on_world, plain,
+    remap_pages, spawn, swap, system_call, update, update_if, wait
+from RattleDenotation.Platform use Buffer
+from RattleDenotation.Program use Program
+from RattleInstances.Program use Instances, IsAmong, no_instances
+from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Shapes use Field, Shape
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Syntax use Function, FunctionId, Static, StaticId, ThreadLocal, TypeDefinition
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, GenericArgs, a_const, array_of, instance_of,
+    maybe_uninit_of, next_arg, no_args, scalar, simd_of, witness_of
+from RattleLanguage.Value use
+    BlockId, Byte, Callee, Pointer, Provenance, Value, Values, aggregate, any_bytes, byte,
+    next_value, no_provenance, no_values, ptr, to_block, to_c_function, to_function, to_table,
+    uninit
+from RattleMachine.History use History, Location, Message
+from RattleMachine.World use World
+from RattleMemory.Memory use Block, Memory, has_address, new_block, stack, static
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds
+from RattleMirOptimizer.Foreign use IsTame
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattlePruning.Declared use IsPrunedWith, IsReached, IsRoot, instance_is_root, main_is_root
+from RattlePruning.Fields use in_fields
+from RattlePruning.Hollowed use IsHollowed
+from RattlePruning.Names use Name, in_function, in_static, in_thread_local, in_type
+from RattlePruning.Proofs.Covering use hides_none, keeps_all, other_than, reached_covers, shows_all
+from RattlePruning.Pruned use IsPruned, IsSameAt, Items, context_in, items_of, with_items
+from RattlePruning.Reaching use Reaches
+from RattlePruning.Selections use Selection
+from RattlePruning.Vacated use IsVacated, Shows, Vacates, is_hidden, may_select, with_statics
+from RattleTables.Table use IsIn
+from RattleTrees.Node use Choice, choose, fault, op, ret, ◌⊕◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, ◌≡◌
+
+-- The blocks of the statics that aren't shown, in the new program and in the old. A run fixes them
+-- at its start.
+pub record Attic : Type 0 where
+  pub now : BlockId → Block
+  pub was : BlockId → Block
+
+abbrev pub no_attic : Attic
+no_attic =
+    let nothing = new_block stack (range 0 0) λ _. uninit in
+    record { now = λ _. nothing; was = λ _. nothing }
+
+pub record Scene : Type 1 where
+  pub source : Program
+  pub instance : Instances
+  pub main : FunctionId
+  pub kept : Items
+  pub Used : Name → Type 0
+  pub Selected : Selection → Type 0
+  pub is_tame : IsTame source.foreign
+  pub shown : StaticId → Bool
+  pub covers : Shows source instance main Used Selected shown
+  pub keeps : (id : Name) → Used id → IsSameAt kept (items_of source) id
+  pub statics : List Static
+  pub vacates : Vacates source.declarations shown false source.statics statics
+  pub partner : (id : BlockId)
+      → is_hidden source.statics shown id ≡ true
+      → CallsIgnoreIds source.system_calls
+        × ((other : BlockId) × ¬ (other ≡ id) × (is_hidden source.statics shown other ≡ true))
+  pub attic : Attic
+
+abbrev pub declared_scene :
+    (source : Program) (instance : Instances) (main : FunctionId) (kept : Items)
+    → IsPrunedWith source instance main kept
+    → Scene
+declared_scene source instance main kept it = record {
+  source = source;
+  instance = instance;
+  main = main;
+  kept = kept;
+  Used = IsReached source instance main;
+  Selected = λ _. Unit;
+  is_tame = it.is_tame;
+  shown = λ _. true;
+  covers = shows_all (reached_covers source instance main);
+  keeps = it.keeps;
+  statics = source.statics;
+  vacates = keeps_all source.declarations source.statics;
+  partner = λ id never. absurd (hides_none source.statics id never);
+  attic = no_attic;
+}
+
+abbrev pub hollow_scene :
+    {source : Program} {instance : Instances} {main : FunctionId} {functions : Functions}
+    → IsHollowed source instance main functions
+    → Scene
+hollow_scene {source} {instance} {main} {functions} it = record {
+  source = source;
+  instance = instance;
+  main = main;
+  kept = items_of (with_functions source functions);
+  Used = λ id. it.used id ≡ true;
+  Selected = λ selection. it.selected selection ≡ true;
+  is_tame = it.is_tame;
+  shown = λ _. true;
+  covers = shows_all it.covers;
+  keeps = λ id used. record {
+    function = it.keeps id used;
+    type = refl;
+    impl = refl;
+    thread_local = refl;
+  };
+  statics = source.statics;
+  vacates = keeps_all source.declarations source.statics;
+  partner = λ id never. absurd (hides_none source.statics id never);
+  attic = no_attic;
+}
+
+abbrev pub vacated_scene :
+    {source : Program} {instance : Instances} {main : FunctionId} {statics : List Static}
+    → IsVacated source instance main statics
+    → Scene
+vacated_scene {source} {instance} {main} {statics} it = record {
+  source = source;
+  instance = instance;
+  main = main;
+  kept = items_of source;
+  Used = λ id. it.used id ≡ true;
+  Selected = λ selection. may_select it.used selection ≡ true;
+  is_tame = it.is_tame;
+  shown = it.used;
+  covers = it.shows;
+  keeps = λ _ _. record { function = refl; type = refl; impl = refl; thread_local = refl };
+  statics = statics;
+  vacates = it.vacates;
+  partner = λ id _. (it.ignore_ids, other_than it id);
+  attic = no_attic;
+}
+
+abbrev pub with_attic : Scene → Attic → Scene
+with_attic scene attic = record scene { attic = attic }
+
+pub only_main :
+    {source : Program} {main root : FunctionId} → IsRoot source no_instances main root → root ≡ main
+only_main main_is_root = refl
+only_main {root} (instance_is_root _ _ _ never) = absurd (none-ne-some root never.1)
+
+abbrev pub plain_scene :
+    {source : Program} {main : FunctionId} {kept : Items} → IsPruned source main kept → Scene
+plain_scene {source} {main} {kept} it = declared_scene source no_instances main kept (record {
+  is_tame = it.is_tame;
+  keeps = λ id live.
+      it.keeps id (subst (λ root. Reaches source root id) (only_main live.is_root) live.reaches);
+})
+
+pub record Every {A : Type 0} (P : A → Type 0) (list : List A) : Type 0 where
+  pub at : (a : A) → IsIn a list → P a
+
+abbrev pub IfSome : {A : Type 0} → (A → Type 0) → Option A → Type 0
+IfSome P (some a) = P a
+IfSome _ none = Unit
+
+-- Both programs compute the same thing, and it has the property.
+pub record Agree {A : Type 0} (P : A → Type 0) (new old : Option A) : Type 0 where
+  pub same : new ≡ old
+  pub holds : IfSome P old
+
+abbrev pub Anything : {A : Type 0} → A → Type 0
+Anything _ = Unit
+
+mod _ (scene : Scene) where
+  abbrev pub target : Program
+  target = with_statics (with_items scene.source scene.kept) scene.statics
+
+  abbrev pub new : Declarations
+  new = target.declarations
+
+  abbrev pub old : Declarations
+  old = scene.source.declarations
+
+  abbrev pub new_context : Environment → Context
+  new_context = context_in target
+
+  abbrev pub old_context : Environment → Context
+  old_context = context_in scene.source
+
+  abbrev pub Live : Name → Type 0
+  Live = scene.Used
+
+  abbrev pub Shown : StaticId → Type 0
+  Shown id = scene.shown id ≡ true
+
+  abbrev pub hidden : BlockId → Bool
+  hidden = is_hidden scene.source.statics scene.shown
+
+  abbrev pub Visible : BlockId → Type 0
+  Visible id = hidden id ≡ false
+
+  abbrev pub Chosen : List Selection → Type 0
+  Chosen = Every scene.Selected
+
+  abbrev pub LiveNames : List Name → Type 0
+  LiveNames = Every Live
+
+  abbrev mutual
+    pub LiveType : Concrete → Type 0
+    LiveType (scalar ty) = LiveNames (in_type ty)
+    LiveType (array_of element _) = LiveType element
+    LiveType (simd_of lane _) = LiveType lane
+    LiveType (maybe_uninit_of inner) = LiveType inner
+    LiveType (instance_of id arguments) = Live id × LiveArgs arguments
+    LiveType (a_const _) = Unit
+    LiveType (witness_of id arguments) = Live id × LiveArgs arguments
+
+    pub LiveArgs : GenericArgs → Type 0
+    LiveArgs no_args = Unit
+    LiveArgs (next_arg first rest) = LiveType first × LiveArgs rest
+
+  abbrev pub LiveTerms : Environment → Type 0
+  LiveTerms = Every (IfSome LiveType)
+
+  abbrev pub LiveCallee : Callee → Type 0
+  LiveCallee callee = Live callee.id × Every LiveType callee.generic_args
+
+  abbrev pub LiveProvenance : Provenance → Type 0
+  LiveProvenance no_provenance = Unit
+  LiveProvenance (to_block id) = Visible id
+  LiveProvenance (to_function _ callee) = LiveCallee callee
+  LiveProvenance (to_c_function _ id) = Live id
+  LiveProvenance (to_table _ witness) = LiveType witness
+
+  abbrev pub LivePointer : Pointer → Type 0
+  LivePointer pointer = LiveProvenance pointer.provenance
+
+  abbrev pub LiveByte : Byte → Type 0
+  LiveByte uninit = Unit
+  LiveByte (byte _ provenance) = LiveProvenance provenance
+
+  abbrev pub LiveBytes : Bytes → Type 0
+  LiveBytes bytes = (i : ℕ) → LiveByte (bytes i)
+
+  abbrev mutual
+    pub LiveValue : Value → Type 0
+    LiveValue (ptr pointer) = LivePointer pointer
+    LiveValue (any_bytes _ bytes) = Every LiveByte bytes
+    LiveValue (aggregate ty _ fields) = LiveType ty × LiveValues fields
+    LiveValue _ = Unit
+
+    pub LiveValues : Values → Type 0
+    LiveValues no_values = Unit
+    LiveValues (next_value first rest) = LiveValue first × LiveValues rest
+
+  abbrev pub LiveLocals : Locals → Type 0
+  LiveLocals locals = (local : ℕ) → IfSome LiveValue (locals local)
+
+  pub record LiveLayout (layout : Layout) : Type 0 where
+    pub encodes :
+        (nans : ℕ) (value : Value) → LiveValue value → IfSome LiveBytes (layout.encode nans value)
+    pub decodes : (bytes : Bytes) → LiveBytes bytes → IfSome LiveValue (layout.decode bytes)
+
+  abbrev pub LiveShape : Shape → Type 0
+  LiveShape shape = Every (Every λ (field : Field). LiveLayout field.layout) shape.variants
+
+  abbrev pub LiveHeld : Held → Type 0
+  LiveHeld (by_static id) = Shown id
+  LiveHeld _ = Unit
+
+  -- ## Operations and their answers
+
+  abbrev pub LiveCall : Invocation → Type 0
+  LiveCall (call callee arguments _) = LiveCallee callee × Every LiveValue arguments
+
+  abbrev pub LiveMemoryOp : MemoryOp → Type 0
+  LiveMemoryOp (load pointer _ _) = LivePointer pointer
+  LiveMemoryOp (store pointer _ _ bytes) = LivePointer pointer × LiveBytes bytes
+  LiveMemoryOp (free_stack pointer _) = LivePointer pointer
+  LiveMemoryOp (free_thread_local pointer _) = LivePointer pointer
+  LiveMemoryOp (unmap_pages pointer _) = LivePointer pointer
+  LiveMemoryOp (expose pointer) = LivePointer pointer
+  LiveMemoryOp (find_static id) = Shown id
+  LiveMemoryOp _ = Unit
+
+  -- If it names a block, that one is visible.
+  abbrev pub ClearProvenance : Provenance → Type 0
+  ClearProvenance (to_block id) = Visible id
+  ClearProvenance _ = Unit
+
+  abbrev pub Clear : Pointer → Type 0
+  Clear pointer = ClearProvenance pointer.provenance
+
+  -- What memory needs of an operation, also of one that a system call makes.
+  abbrev pub ClearMemoryOp : MemoryOp → Type 0
+  ClearMemoryOp (load pointer _ _) = Clear pointer
+  ClearMemoryOp (store pointer _ _ bytes) = Clear pointer × LiveBytes bytes
+  ClearMemoryOp (free_stack pointer _) = Clear pointer
+  ClearMemoryOp (free_thread_local pointer _) = Clear pointer
+  ClearMemoryOp (unmap_pages pointer _) = Clear pointer
+  ClearMemoryOp (expose pointer) = Clear pointer
+  ClearMemoryOp (find_static id) = Shown id
+  ClearMemoryOp _ = Unit
+
+  abbrev pub LiveMemoryAnswer : (o : MemoryOp) → MemoryAnswer o → Type 0
+  LiveMemoryAnswer (load _ _ _) bytes = LiveBytes bytes
+  LiveMemoryAnswer (allocate_stack _ _) pointer = LivePointer pointer
+  LiveMemoryAnswer (map_pages _) found = IfSome LivePointer found
+  LiveMemoryAnswer (find_exposed _) pointer = LivePointer pointer
+  LiveMemoryAnswer (find_static _) pointer = LivePointer pointer
+  LiveMemoryAnswer _ _ = Unit
+
+  abbrev pub LiveChange : (Bytes → Bytes) → Type 0
+  LiveChange change = (bytes : Bytes) → LiveBytes bytes → LiveBytes (change bytes)
+
+  abbrev pub LiveAtomic : AtomicOp → Type 0
+  LiveAtomic atomic_load = Unit
+  LiveAtomic (atomic_store bytes) = LiveBytes bytes
+  LiveAtomic (swap bytes) = LiveBytes bytes
+  LiveAtomic (compare_exchange _ bytes) = LiveBytes bytes
+  LiveAtomic (update change) = LiveChange change
+  LiveAtomic (update_if _ change) = LiveChange change
+
+  abbrev pub LiveAtomicAnswer : (o : AtomicOp) → AtomicAnswer o → Type 0
+  LiveAtomicAnswer (atomic_store _) _ = Unit
+  LiveAtomicAnswer atomic_load bytes = LiveBytes bytes
+  LiveAtomicAnswer (swap _) bytes = LiveBytes bytes
+  LiveAtomicAnswer (compare_exchange _ _) bytes = LiveBytes bytes
+  LiveAtomicAnswer (update _) bytes = LiveBytes bytes
+  LiveAtomicAnswer (update_if _ _) bytes = LiveBytes bytes
+
+  abbrev pub LiveBuffers : List Buffer → Type 0
+  LiveBuffers = Every λ (it : Buffer). Clear it.start
+
+  abbrev pub LiveRequest : Request → Type 0
+  LiveRequest (plain o) = LiveMemoryOp o
+  LiveRequest (remap_pages pointer _ _) = LivePointer pointer
+  LiveRequest (atomic _ o pointer _) = LivePointer pointer × LiveAtomic o
+  LiveRequest (wait pointer _ _) = LivePointer pointer
+  LiveRequest (await_reply it) = LiveBuffers it.filled
+  LiveRequest _ = Unit
+
+  abbrev pub LiveReply : (request : Request) → RequestAnswer request → Type 0
+  LiveReply (plain o) answer = LiveMemoryAnswer o answer
+  LiveReply (remap_pages _ _ _) found = IfSome LivePointer found
+  LiveReply (atomic _ o _ _) answer = LiveAtomicAnswer o answer
+  LiveReply (find_thread_local _ _ _) pointer = LivePointer pointer
+  LiveReply _ _ = Unit
+
+  abbrev pub LiveOp : (Op ⊕ Call).Operation → Type 0
+  LiveOp (inl (on_world request)) = LiveRequest request
+  LiveOp (inl (spawn invocation _)) = LiveCall invocation
+  LiveOp (inl (system_call _ operands)) = Every LiveValue operands
+  LiveOp (inl _) = Unit
+  LiveOp (inr invocation) = LiveCall invocation
+
+  abbrev pub LiveAnswer : (o : (Op ⊕ Call).Operation) → (Op ⊕ Call).Answer o → Type 0
+  LiveAnswer (inl (on_world request)) answer = LiveReply request answer
+  LiveAnswer (inl _) _ = Unit
+  LiveAnswer (inr _) value = LiveValue value
+
+  abbrev pub LiveAction : Action → Type 0
+  LiveAction (ret value) = LiveValue value
+  LiveAction fault = Unit
+  LiveAction (choose arity next) = (choice : Choice arity) → IfSome LiveValue (next choice)
+  LiveAction (op o next) =
+      LiveOp o
+      × ((answer : (Op ⊕ Call).Answer o) → LiveAnswer o answer → IfSome LiveValue (next answer))
+
+  -- ## What threads share
+
+  -- No search finds it.
+  pub record Unseen (block : Block) : Type 0 where
+    pub id : StaticId
+    pub is_static : block.kind ≡ static id
+    pub is_hidden : scene.shown id ≡ false
+    pub is_private : block.exposed ≡ false
+
+  pub record IsStored (memory : Memory) (id : BlockId) : Type 0 where
+    pub found : get_elem? memory id ≡ some (scene.attic.now id)
+    pub now : Unseen (scene.attic.now id)
+    pub was : Unseen (scene.attic.was id)
+    -- An address that the old block takes is taken in the new program too.
+    pub taken : (address : ℕ)
+        → has_address (scene.attic.was id) address ≡ true
+        → (hole : BlockId) × (hidden hole ≡ true)
+          × (has_address (scene.attic.now hole) address ≡ true)
+
+  pub record LiveMemory (memory : Memory) : Type 0 where
+    pub blocks : Every (λ (block : Block). LiveBytes block.contents) memory
+    pub stored : (id : BlockId) → hidden id ≡ true → IsStored memory id
+
+  -- The old program's memory, from block `first` on.
+  abbrev pub restored : (first : BlockId) → Memory → Memory
+  restored _ [] = []
+  restored first (block ∷ rest) =
+      cond (hidden first) (scene.attic.was first) block ∷ restored (first + 1) rest
+
+  abbrev pub back : World → World
+  back world = record world { memory = restored 0 world.memory }
+
+  abbrev pub LiveHistory : History → Type 0
+  LiveHistory history =
+      (location : Location)
+      → Every (λ (it : Message). LiveBytes it.bytes) (history.messages location)
+
+  abbrev pub LiveWorld : World → Type 0
+  LiveWorld world = LiveMemory world.memory × LiveHistory world.history
+
+mod _ (scene : Scene) where
+  pub is_clear : (pointer : Pointer) → LivePointer scene pointer → Clear scene pointer
+  is_clear (record { provenance = to_block _; .. }) live = live
+  is_clear _ _ = tt
+
+  pub op_is_clear : (o : MemoryOp) → LiveMemoryOp scene o → ClearMemoryOp scene o
+  op_is_clear (load pointer _ _) live = is_clear pointer live
+  op_is_clear (store pointer _ _ _) live = (is_clear pointer live.0, live.1)
+  op_is_clear (free_stack pointer _) live = is_clear pointer live
+  op_is_clear (free_thread_local pointer _) live = is_clear pointer live
+  op_is_clear (unmap_pages pointer _) live = is_clear pointer live
+  op_is_clear (expose pointer) live = is_clear pointer live
+  op_is_clear _ live = live
+
+  pub is_main : Live scene scene.main
+  is_main = scene.covers.has_main
+
+  pub from_instance : {id : FunctionId} (callee : Callee)
+      → Live scene callee.id
+      → IsAmong id (scene.instance callee)
+      → Live scene id
+  from_instance {id} callee = scene.covers.of_instance callee id
+
+  pub from_static : {name : Name} (it : Static)
+      → IsIn it scene.source.statics
+      → Shown scene it.id
+      → IsIn name (in_static it)
+      → Live scene name
+  from_static {name} it = scene.covers.of_static it name
+
+  pub from_function : {name : Name} (id : Name) (it : Function)
+      → Live scene id
+      → scene.source.functions id ≡ some it
+      → IsIn name (in_function it)
+      → Live scene name
+  from_function {name} id it = scene.covers.of_function id it name
+
+  pub from_type : {name : Name} (id : Name) (it : TypeDefinition)
+      → Live scene id
+      → scene.source.declarations.types id ≡ some it
+      → IsIn name (in_fields it)
+      → Live scene name
+  from_type {name} id it = scene.covers.of_type id it name
+
+  pub from_thread_local : {name : Name} (id : Name) (it : ThreadLocal)
+      → Live scene id
+      → scene.source.declarations.thread_locals id ≡ some it
+      → IsIn name (in_thread_local it)
+      → Live scene name
+  from_thread_local {name} id it = scene.covers.of_thread_local id it name

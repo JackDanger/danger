@@ -1,0 +1,269 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From where an operand was placed to what the rules ask: a register, or memory where the load that
+-- made it stands.
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Float, Reg as XReg, Width
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use plain
+from Rattle.mid.specs.Meaning use operand
+from Rattle.mid.specs.Shape use line_writes
+from Rattle.mid.types use
+    Addr, Block-Type as MidBlock, Inst as MidInst, Operand, Reg-Type as MidReg, Term as MidTerm
+from Rattle.select_base.specs.Emits use row_at
+from Rattle.select_base.specs.Lemmas.BlockRows.Lines use class_same
+from Rattle.select_base.specs.Lemmas.Places.Effects use own_key
+from Rattle.select_base.specs.Lemmas.Places.Placed use
+    Each-tail, Leaves-all, drop_of, get_or_at, line_at_lem, lines_keep, names_key, none_tail,
+    not_both
+from Rattle.select_base.specs.Views use
+    AddrOk, Emitted, Fine, NoneWrites, SameFrame, WritesNoMemory, block_of, code_of, graph_of,
+    mid_block, noted_of, out, past_of, source
+from Rattle.selected.specs.Built use between, choice_of
+from Rattle.selected.specs.Lemmas.Built use Since-at
+from Rattle.selected.specs.Lemmas.Facts use Since
+from Rattle.selected.specs.Lemmas.Kit use Keeps, Keeps-here, Runs-Fit, Runs-map, Tidy
+from Rattle.selected.specs.Lemmas.Memory use AddrNames
+from Rattle.selected.specs.Lemmas.Registers use Runs-none
+from Rattle.selected.specs.Selected use Live, Moment, Runs
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst
+from Rattle.x64.types use Mem-Type as XMem, Rm, Xm
+from Rattle.x64_select.specs.At use Cx, Ready, frame_of
+from Rattle.x64_select.specs.Lemmas.BlockRows.Lines use
+    add_none, addr_live, held_word, moved_nowhere
+from Rattle.x64_select.specs.Views use Held, InMemory, Placed, PlacedX, Spelled
+from Rattle.x64_select_theory.specs.At use Choice
+from Rattle.x64_select_theory.specs.Chip use chip
+from Rattle.x64_select_theory.specs.Lemmas.Addresses use spell
+from Rattle.x64_select_theory.specs.Lemmas.Loads use Loaded-word, Source-Load
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Floats use Avoids, float_at
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Floats.Sources use Source-x_mem, SourceX, source_x
+from Rattle.x64_select_theory.specs.Lemmas.Sources use Source, Supplies, Supplies-Reg
+from RattleLemmas.Tests use Passes, is_one_of
+from RattleLemmas.Widths use bits, bytes
+from native.List use get_or, length
+from std.Bool use not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ⊎_elim
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- what InMemory gives the rule for a folded load
+pub folded : (c : Cx) (w : Width) (a : Operand) (addr : Addr)
+    → Ready c
+    → (m : InMemory c w a c.at (Option.some addr))
+    → (r : MidReg) × (got : Width) × (k : ℕ) × (a ≡ Operand.Reg r)
+      × (bytes (width got) ≡ bytes (width w) + k)
+      × ¬ (AddrNames addr r.id)
+      × Since (MidInst.Load got r addr) r.id (AddrNames addr) true (past_of c)
+      × (got ≡ m.1)
+folded c w a addr ready m =
+    let r = m.0 in
+    let got = m.1 in
+    let at = m.2 in
+    let reg : MidReg = record { id = r } in
+    let v = MidInst.Load got reg addr in
+    let ls = (code_of c).0 in
+    let k = at - c.first in
+    let to = c.at - c.first in
+    let before : at < c.at = m.5 in
+    let inside : at < c.first + (mid_block c).insts.len = omega ready.to_end in
+    let line = line_at_lem chip c ready at v m.4 inside m.6 in
+    let d = drop_of ls k (plain v) line in
+    let less : k < to = omega m.4 in
+    let next : at + 1 - c.first ≡ suc k = omega m.4 in
+    let stood : (q : ℕ)
+        → AddrNames addr q
+        → NoneWrites q (between ls (suc k) to)
+          × Passes (not (is_one_of (line_writes (plain v)) q)) =
+      λ q n. none_tail q ls k to (plain v) d.0 less d.1 (m.8 q (names_key addr q n)) in
+    let keeps =
+      Each-tail WritesNoMemory ls k to (plain v) d.0 less d.1
+        (lines_keep chip c ready at c.at m.4 m.9) in
+    let none_r = subst (λ (n : ℕ). NoneWrites r (between ls n to)) next m.7 in
+    (reg, got, bytes (width got) - bytes (width w), m.3, omega m.10,
+      λ n. not_both (is_one_of [ r ] r) (stood r n).1 (own_key r r refl),
+      Since-at ls k to v d.0 r (AddrNames addr) true less d.1
+        (Leaves-all (AddrNames addr) r (between ls (suc k) to) keeps none_r λ q n. (stood q n).0),
+      refl)
+
+-- ---- where the line reads an operand, in every finished function
+-- memory where a load stands reads what the load's register holds
+pub folded_Source :
+    (π : ℕ → Places) (L : Graph) (c c₁ : Cx) (live₀ : Live) (enter : List LowInst) (live : Live)
+    (w : Width) (x : Operand) (addr : Addr) (mm : XMem)
+    → Ready c
+    → L.outgoing ≡ (out c).outgoing
+    → InMemory c w x c.at (Option.some addr)
+    → Spelled c c₁ addr 0 mm
+    → ((r : ℕ) → Passes (is_one_of (noted_of c₁) r) → Passes (live r))
+    → Source π
+        (graph_of c)
+        L
+        (choice_of (frame_of c) live₀ enter)
+        (past_of c)
+        live
+        (width w)
+        (Rm.Mem mm)
+        x
+folded_Source π L c c₁ live₀ enter live w x addr mm ready same m s more =
+    let κ = choice_of (frame_of c) live₀ enter in
+    let f = folded c w x addr ready m in
+    let o = L.outgoing in
+    let zero_plus : 0 + 8 * o ≡ 8 * o = omega in
+    let at : mm ≡ spell o addr =
+      s.0 ∙ moved_nowhere (spell (out c).outgoing addr) ∙ ap (λ (k : ℕ). spell k addr) (sym same) in
+    let here =
+      addr_live κ live addr o (λ r t'. more r (s.1 r t')) (λ r t'. s.2 r t')
+        (rw (add_none addr.disp) at s.3) (rw (← same, zero_plus) at s.4) in
+    rw (at, f.3)
+      (Source-Load π (graph_of c) L κ (past_of c) live w f.1 f.0 addr f.2 f.4 here f.5 f.6)
+
+-- and there the load's register holds a word
+pub folded_fits :
+    (π : ℕ → Places) (L : Graph) (c : Cx) (live₀ : Live) (enter : List LowInst) (live : Live)
+    (x : Operand) (addr : Addr)
+    → Ready c
+    → InMemory c Width.W64 x c.at (Option.some addr)
+    → Moment π
+        (graph_of c)
+        L
+        (choice_of (frame_of c) live₀ enter)
+        (past_of c)
+        live
+        λ area ρ m t first. operand ρ x < 2 ^ 64
+folded_fits π L c live₀ enter live x addr ready m =
+    let κ = choice_of (frame_of c) live₀ enter in
+    let f = folded c Width.W64 x addr ready m in
+    rw f.3 (Loaded-word π (graph_of c) L κ (past_of c) live f.1 f.0 addr f.5 f.6)
+
+pub Placed-source :
+    (π : ℕ → Places) (L : Graph) (c c₁ : Cx) (live₀ : Live) (enter : List LowInst)
+    (live after : Live) (e : ℕ) (pre : List LowInst) (w : Width) (p : Rm) (x : Operand)
+    → Ready c
+    → Fine c
+    → Tidy (choice_of (frame_of c) live₀ enter)
+    → L.outgoing ≡ (out c).outgoing
+    → bits (width w) ≤ 64
+    → Placed c c₁ pre w p x
+    → ((r : ℕ) → Passes (is_one_of (noted_of c₁) r) → Passes (live r))
+    → ((r : ℕ) → Passes (after r) → r < (frame_of c).regs)
+    → Moment π
+        (graph_of c)
+        L
+        (choice_of (frame_of c) live₀ enter)
+        (past_of c)
+        live
+        λ area ρ m t first. Runs pre t m λ t₁ m₁.
+          (m₁ ≡ m)
+          × Keeps (choice_of (frame_of c) live₀ enter) after e t t₁
+          × Supplies t₁ m₁ (width w) p (operand ρ x)
+          × ((q : ℕ) → q < (out c).nregs → t₁.gpr q ≡ t.gpr q)
+Placed-source π L c c₁ live₀ enter live after e pre w p x ready fine tidy same fits placed more
+      small =
+    ⊎_elim reg_arm mem_arm placed
+  where
+    κ : Choice
+    κ = choice_of (frame_of c) live₀ enter
+
+    G : Mid.Graph
+    G = graph_of c
+
+    reg_arm :
+        (g : XReg) × (p ≡ Rm.Reg g) × Held c c₁ pre g x
+        → Moment π G L κ (past_of c) live λ area ρ m t first. Runs pre t m λ t₁ m₁.
+          (m₁ ≡ m)
+          × Keeps κ after e t t₁
+          × Supplies t₁ m₁ (width w) p (operand ρ x)
+          × ((q : ℕ) → q < (out c).nregs → t₁.gpr q ≡ t.gpr q)
+    reg_arm u area ρ m t first q st =
+        let g = u.0 in
+        let held =
+          held_word π G L c c₁ live₀ enter (past_of c) live after e pre g x ready fine tidy u.2
+            (λ r t'. more r (u.2.0 r t')) small in
+        rw u.1 (
+          Runs-map pre t m _ _
+            (λ t₁ m₁ b.
+              let a = b.0 in
+              (a.0, a.1,
+                subst (λ (y : Mem). Supplies t₁ y (width w) (Rm.Reg g) (operand ρ x)) (sym a.0)
+                  (Supplies-Reg π G L κ (width w) g (operand ρ x) fits b.1 a.2),
+                a.4))
+            (Runs-Fit chip pre t m _ st.fit st.bytes (held area ρ m t first q st)))
+
+    mem_arm :
+        (addr : Addr) × (mm : XMem) × (p ≡ Rm.Mem mm)
+          × (pre ≡ [])
+          × InMemory c w x c.at (Option.some addr)
+          × Spelled c c₁ addr 0 mm
+        → Moment π G L κ (past_of c) live λ area ρ m t first. Runs pre t m λ t₁ m₁.
+          (m₁ ≡ m)
+          × Keeps κ after e t t₁
+          × Supplies t₁ m₁ (width w) p (operand ρ x)
+          × ((q : ℕ) → q < (out c).nregs → t₁.gpr q ≡ t.gpr q)
+    mem_arm v area ρ m t first q st =
+        let word =
+          folded_Source π L c c₁ live₀ enter live w x v.0 v.1 ready same v.4 v.5 more area ρ m t
+            first q st in
+        rw (v.3, v.2) (Runs-none t m _ (refl, Keeps-here κ after e t, word, λ q l. refl))
+
+-- an address that a folded load read names registers of the source
+pub addr_ok : (c : Cx) (w : Width) (a : Operand) (addr : Addr) (point : ℕ)
+    → Ready c
+    → point ≤ c.at
+    → InMemory c w a point (Option.some addr)
+    → AddrOk c addr
+addr_ok c w a addr point r l m =
+    let inside : m.2 < c.first + (mid_block c).insts.len = omega (m.5, r.to_end) in
+    let f = source c in
+    let d : MidBlock = record { insts = record { first = 0; len = 0 }; term = MidTerm.Stuck } in
+    let low : block_of c < length f.blocks = omega (r.read.blocks, r.read.nblocks, r.in_source) in
+    let within =
+      (r.shaped.block_runs (block_of c) (mid_block c) r.in_source
+        (row_at f.blocks (block_of c) d low)).0 in
+    let n : m.2 < f.ninsts = omega (r.block_row, within) in
+    let e : get_or f.insts m.2 MidInst.Nop ≡ MidInst.Load m.1 record { id = m.0 } addr =
+      get_or_at f.insts m.2 _ MidInst.Nop m.6 in
+    record {
+      below = rw e at (r.shaped.rows m.2 n).1;
+      reads = λ q t. inl (m.2, m.4, omega (m.5, l), inside, rw e t, m.8 q t);
+    }
+
+-- what an earlier point of a line may say of an address spelled at a later one
+pub Spelled-back : (c c₁ c₂ : Cx) (a : Addr) (by : ℕ) (m : XMem) (code : List LowInst)
+    → SameFrame c c₁
+    → Emitted c c₁ code
+    → Spelled c₁ c₂ a by m
+    → Spelled c c₂ a by m
+Spelled-back c c₁ c₂ a by m code s e h =
+    let o = e.rows.outgoing in
+    (rw o at h.0, h.1, λ r t. sym (class_same chip c c₁ r s.same_source) ∙ h.2 r t, h.3,
+      rw o at h.4)
+
+-- ---- the same for a float
+pub placed_x_source :
+    (π : ℕ → Places) (L : Graph) (c c₁ : Cx) (live₀ : Live) (enter : List LowInst) (live : Live)
+    (f : Float) (p : Xm) (r : MidReg)
+    → Ready c
+    → L.outgoing ≡ (out c).outgoing
+    → PlacedX c c₁ f p r
+    → ((q : ℕ) → Passes (is_one_of (noted_of c₁) q) → Passes (live q))
+    → SourceX π (graph_of c) L (choice_of (frame_of c) live₀ enter) (past_of c) live f p r
+placed_x_source π L c c₁ live₀ enter live f p r ready same (inl u) more = rw u.0 (
+    source_x π (graph_of c) L (choice_of (frame_of c) live₀ enter) (past_of c) live f r u.2
+      (more r.id u.1))
+placed_x_source π L c c₁ live₀ enter live f p r ready same (inr v) more = rw v.2 (
+    Source-x_mem π (graph_of c) L (choice_of (frame_of c) live₀ enter) (past_of c) live f v.1 r (
+      folded_Source π L c c₁ live₀ enter live (float_at f) (Operand.Reg r) v.0 v.1 ready same v.3
+        v.4 more))
+
+pub placed_x_Avoids : (c c₁ : Cx) (f : Float) (p : Xm) (r : MidReg) (n : ℕ)
+    → PlacedX c c₁ f p r
+    → 32 + r.id < n
+    → Avoids p n
+placed_x_Avoids c c₁ f p r n (inl u) l = rw u.0 λ e. omega
+placed_x_Avoids c c₁ f p r n (inr v) l = rw v.2 tt

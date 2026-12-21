@@ -1,0 +1,677 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Moves a borrowed constant value to a static of its own, so that the borrow can be `'static`.
+
+ghost { from Rattle.typeck.specs.Ids use Grows, HasData, HasExpr, HasTy, HasTys };
+ghost { from Rattle.types.specs.Closure.Closed use parameters_at };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+mod arrays;
+mod pointers;
+
+use super::is_constructor;
+use crate::checker::Checker;
+use crate::context::Context;
+use crate::tree::is_in;
+use crate::{BinaryOp, Computing, Expr, ExprKind};
+use base::{ItemId, SmallVec};
+use std::collections::{HashMap, HashSet};
+use types::{Access, Contents, Definition, Head, LangItem, Lifetime, Scalar, Ty, Variance};
+use walk::{Postorder, Preorder, Seen, Step};
+
+/// Whether a promoted value may have a written `Drop`, which then never runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drops {
+    Refused,
+    Skipped,
+}
+
+fn is_all_covariant(variances: &[Variance]) -> bool {
+    variances.iter().all(|it| *it == Variance::Covariant)
+}
+
+fn hides_fields(definition: &Definition) -> bool {
+    !definition.is_enum()
+        && !matches!(definition.variants().first(), Some(only) if !only.has_hidden_fields())
+}
+
+/// The arguments that have to be free of cells for a type with these contents to be.
+fn frozen_arguments(contents: Contents, arguments: &[Ty]) -> Option<Vec<Ty>>
+    ensures { (cx : _) → HasTys cx arguments.now → IfSome result (λ it. HasTys cx it) }
+{
+    if contents.may_have_cell {
+        return None;
+    }
+    let mut held = Vec::new();
+    for index in 0..arguments.len() {
+        if contents.has_parameter(index) {
+            held.push(arguments[index]);
+        }
+    }
+    Some(held)
+}
+
+/// Numbers types, so that those which are written alike share a number. Lifetimes don't count, and
+/// all unknowns are alike.
+#[derive(Drop)]
+struct Shapes {
+    by_parts: HashMap<(Head, Vec<usize>), usize>,
+    by_type: HashMap<Ty, usize>,
+    asked: HashSet<usize>,
+}
+
+impl Shapes {
+    fn new() -> Self {
+        Shapes {
+            by_parts: HashMap::new(),
+            by_type: HashMap::new(),
+            asked: HashSet::new(),
+        }
+    }
+
+    /// False if it was asked about a type like this one before.
+    fn is_new(&mut self, cx: &Context<'_>, ty: Ty) -> bool
+        requires { HasTy cx.now ty }
+    {
+        let shape = self.of(cx, ty);
+        self.asked.insert(shape)
+    }
+
+    fn of(&mut self, cx: &Context<'_>, ty: Ty) -> usize
+        requires { HasTy cx.now ty }
+    {
+        let mut walk = Postorder::new(ty);
+        loop {
+            match walk.step() {
+                Step::Enter(part) => match self.by_type.get(&part).copied() {
+                    Some(shape) => walk.finish(shape),
+                    None => walk.open(part, cx.children(part)),
+                },
+                Step::Leave(part) => {
+                    let shape = self.number(cx.head(part), walk.results());
+                    self.by_type.insert(part, shape);
+                    walk.finish(shape);
+                }
+                Step::Done => return walk.result(),
+            }
+        }
+    }
+
+    fn number(&mut self, head: Head, parts: &[usize]) -> usize {
+        let head = match head {
+            Head::Unknown(_) => Head::Unknown(0),
+            known => known,
+        };
+        let next = self.by_parts.len();
+        *self.by_parts.entry((head, parts.to_vec())).or_insert(next)
+    }
+}
+
+impl Checker<'_> {
+    /// Anywhere, a value is promoted if it can be written out. It never has calls.
+    pub(crate) fn promote_if_plain(&mut self, expr: Expr, computing: Computing)
+        requires { HasExpr self.old.cx expr }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let ExprKind::Borrow(Access::Shared, value) = self.cx.kind(expr) else {
+            return;
+        };
+        let whole = if computing.has_elements() {
+            self.without_steps(value)
+        } else {
+            self.without_fields(value)
+        };
+        if self.stays_in_place(whole, computing)
+            || !self.is_plain(whole, computing)
+            || !self.is_covariant(self.cx.ty(whole))
+        {
+            return;
+        }
+        self.promote_whole(expr, value, whole);
+    }
+
+    /// A long constant has a static already, so each index or pointer needs no copy of it.
+    fn stays_in_place(&self, expr: Expr, computing: Computing) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        let ExprKind::Const(id, _) = self.cx.kind(expr) else {
+            return false;
+        };
+        computing.has_elements() && self.cx.items().is_read_in_place(self.cx.item(id))
+    }
+
+    fn replace_by_static(&mut self, whole: Expr)
+        requires { HasExpr self.old.cx whole }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let value = self.cx.add(self.cx.kind(whole), self.cx.ty(whole), self.cx.span(whole));
+        let id = self.cx.add_promoted(self.cx.own_id(), value);
+        self.cx.set_kind(whole, ExprKind::Static(id));
+    }
+
+    /// Borrowing a field promotes the whole value, which can be written out without running it.
+    fn without_fields(&self, place: Expr) -> Expr
+        requires { HasExpr self.now.cx place }
+        ensures { HasExpr self.now.cx result }
+    {
+        let mut whole = place;
+        while let ExprKind::Field(base, _) = self.cx.kind(whole) {
+            whole = base;
+        }
+        whole
+    }
+
+    /// The same, through an array's elements too. The index is still checked as the code runs.
+    fn without_steps(&self, place: Expr) -> Expr
+        requires { HasExpr self.now.cx place }
+        ensures { HasExpr self.now.cx result }
+    {
+        let mut whole = place;
+        loop {
+            whole = match self.cx.kind(whole) {
+                ExprKind::Field(base, _) => base,
+                ExprKind::Index(base, _) if self.has_array_type(base) => base,
+                _ => return whole,
+            };
+        }
+    }
+
+    fn without_derefs(&self, place: Expr) -> Expr
+        requires { HasExpr self.now.cx place }
+        ensures { HasExpr self.now.cx result }
+    {
+        let mut whole = place;
+        while let ExprKind::Deref(base) = self.cx.kind(whole) {
+            whole = base;
+        }
+        whole
+    }
+
+    fn has_array_type(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        self.cx.head(self.cx.ty(expr)) == Head::Array
+    }
+
+    /// A borrow that becomes part of a constant's or a static's value may be of any value with no cell.
+    pub(crate) fn promote_kept(&mut self, expr: Expr)
+        requires { HasExpr self.old.cx expr }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        // Inside a place or a repetition, a borrow might not end up in the value. So no drop is
+        // skipped there.
+        let (mut walk, mut inside) = (Postorder::new(expr), None);
+        'parts: loop {
+            match walk.step() {
+                Step::Enter(part) => {
+                    let kind = self.cx.kind(part);
+                    if inside.is_none()
+                        && (kind.is_place() || matches!(kind, ExprKind::Repeat(..)))
+                    {
+                        inside = Some(part);
+                    }
+                    walk.open(part, self.kept_parts(part).as_slice());
+                }
+                Step::Leave(part) => {
+                    match inside {
+                        None => self.promote_if_frozen(part, Drops::Skipped),
+                        Some(outer) if outer == part => inside = None,
+                        Some(_) => self.promote_if_frozen(part, Drops::Refused),
+                    }
+                    walk.finish(());
+                }
+                Step::Done => return,
+            }
+        }
+    }
+
+    /// For a constant that is a method, so that a call needn't compute its value again.
+    pub(crate) fn promote_result(&mut self, whole: Expr)
+        requires { HasExpr self.old.cx whole }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if self.cx.closures().is_empty()
+            && self.is_covariant(self.cx.ty(whole))
+            && !self.is_plain(whole, Computing::Names)
+            && self.is_copy(self.cx.ty(whole))
+        {
+            self.replace_by_static(whole);
+        }
+    }
+
+    /// For a value that each use makes again. A call could give each use other bits for a NaN.
+    pub(crate) fn promote_scalar_calls(&mut self, whole: Expr)
+        requires { HasExpr self.old.cx whole }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let mut parts = Preorder::new(whole);
+        while let Some(part) = parts.next() {
+            if self.is_scalar_call(part) {
+                self.replace_by_copy(part);
+            } else {
+                self.enter_computed(&mut parts, part);
+            }
+        }
+    }
+
+    fn is_scalar_call(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        matches!(self.cx.kind(expr), ExprKind::Call(..)) && self.has_scalar_type(expr)
+    }
+
+    /// The operands that are always computed. No variable is in scope in them that isn't around it.
+    fn enter_computed(&self, parts: &mut Preorder<Expr>, expr: Expr)
+        requires { HasExpr self.now.cx expr × All (HasExpr self.now.cx) parts.old }
+        ensures { All (HasExpr self.now.cx) parts.new }
+    {
+        match self.cx.kind(expr) {
+            ExprKind::Call(_, operands) => parts.enter(self.cx.exprs(operands)),
+            _ => self.enter_operands(parts, expr),
+        }
+    }
+
+    /// Whether it can be written out, and holds a reference. A proof can't read each of those from a static.
+    pub(crate) fn is_plain_borrow(&mut self, value: Expr) -> bool
+        requires { HasExpr self.old.cx value }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let ExprKind::Block(statements, last) = self.cx.kind(value) else {
+            return false;
+        };
+        let is_borrow = |part| matches!(self.cx.head(part), Head::Reference(_) | Head::Dyn);
+        self.cx.statements(statements).is_empty()
+            && self.cx.any_part(&[self.cx.ty(value)], is_borrow)
+            && self.is_plain(last, Computing::Names)
+    }
+
+    fn replace_by_copy(&mut self, whole: Expr)
+        requires { HasExpr self.old.cx whole }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (ty, span) = (self.cx.ty(whole), self.cx.span(whole));
+        let value = self.cx.add(self.cx.kind(whole), ty, span);
+        let id = self.cx.add_promoted(self.cx.own_id(), value);
+        let place = self.cx.add(ExprKind::Static(id), ty, span);
+        self.cx.set_kind(whole, ExprKind::Value(place));
+    }
+
+    fn promote_if_frozen(&mut self, expr: Expr, drops: Drops)
+        requires { HasExpr self.old.cx expr }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let ExprKind::Borrow(Access::Shared, value) = self.cx.kind(expr) else {
+            return;
+        };
+        let whole = self.without_fields(value);
+        if !self.cx.kind(whole).is_place()
+            && !self.names_closure(self.cx.ty(whole))
+            && self.is_frozen(whole, drops)
+        {
+            self.promote_whole(expr, value, whole);
+        }
+    }
+
+    /// `whole` is the value, or what it is a field of.
+    fn promote_whole(&mut self, borrow: Expr, value: Expr, whole: Expr)
+        requires {
+            HasExpr self.old.cx borrow × HasExpr self.old.cx value × HasExpr self.old.cx whole
+        }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if whole == value {
+            self.promote(borrow, value);
+        } else {
+            self.replace_by_static(whole);
+        }
+    }
+
+    fn promote(&mut self, borrow: Expr, value: Expr)
+        requires { HasExpr self.old.cx borrow × HasExpr self.old.cx value }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let id = self.cx.add_promoted(self.cx.own_id(), value);
+        let place = self.cx.add(ExprKind::Static(id), self.cx.ty(value), self.cx.span(value));
+        self.cx
+            .set_kind(borrow, ExprKind::Borrow(Access::Shared, place));
+    }
+
+    fn is_plain(&mut self, expr: Expr, computing: Computing) -> bool
+        requires { HasExpr self.old.cx expr }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (mut parts, mut searched) = (Preorder::new(expr), Seen::new());
+        while let Some(part) = parts.next() {
+            if let ExprKind::Borrow(Access::Shared, place) = self.cx.kind(part) {
+                match self.cx.kind(place) {
+                    ExprKind::Deref(reference)
+                        if matches!(self.cx.kind(reference), ExprKind::Borrow(..)) => {
+                        parts.push(reference)
+                    }
+                    ExprKind::Static(_) => {}
+                    _ if self.stays_in_place(place, computing) => {}
+                    _ => return false,
+                }
+            } else if self.cx.is_constant(part)
+                && !matches!(self.cx.kind(part), ExprKind::Const(..))
+            {
+                if computing == Computing::Nothing
+                    || self.is_generic_by_closure(part)
+                    || self.gives_own_closure(part)
+                    || !self.is_frozen(part, Drops::Refused)
+                {
+                    return false;
+                }
+                continue;
+            } else {
+                if !self.is_plain_form(part, computing) {
+                    return false;
+                }
+                if self.is_generic(part, &mut searched) || self.is_generic_by_closure(part) {
+                    return false;
+                }
+                self.enter_operands(&mut parts, part);
+                continue;
+            }
+        }
+        true
+    }
+
+    /// A closure in a `const` block belongs to the function, so a static's body can't make it.
+    fn gives_own_closure(&self, block: Expr) -> bool
+        requires { HasExpr self.now.cx block }
+    {
+        let span = self.cx.span(block);
+        self.names_closure(self.cx.ty(block))
+            && self.closure_spans().iter().any(|it| is_in(*it, span))
+    }
+
+    fn enter_operands(&self, parts: &mut Preorder<Expr>, expr: Expr)
+        requires { HasExpr self.now.cx expr × All (HasExpr self.now.cx) parts.old }
+        ensures { All (HasExpr self.now.cx) parts.new }
+    {
+        parts.enter(self.kept_parts(expr).as_slice());
+        match self.cx.kind(expr) {
+            ExprKind::Unary(_, it) => parts.push(it),
+            ExprKind::Update(_, base) => parts.push(base),
+            ExprKind::Cast(it) if !matches!(self.cx.kind(it), ExprKind::Closure(_)) => {
+                parts.push(it)
+            }
+            ExprKind::Binary(_, left, right) | ExprKind::Index(left, right) => {
+                parts.enter(&[left, right])
+            }
+            _ => {}
+        }
+    }
+
+    fn is_plain_form(&mut self, expr: Expr, computing: Computing) -> bool
+        requires { HasExpr self.old.cx expr }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let with_names = computing != Computing::Nothing;
+        let with_operators = computing == Computing::Operators;
+        match self.cx.kind(expr) {
+            ExprKind::Const(id, _) if self.cx.item(id).literal().is_some() => true,
+            ExprKind::Const(..) => with_names && self.is_frozen(expr, Drops::Refused),
+            ExprKind::Block(statements, _) => with_operators
+                && self.cx.statements(statements).is_empty(),
+            ExprKind::Update(..) if !with_operators => false,
+            ExprKind::Construct(..) | ExprKind::Update(..) => match self.cx.head(self.cx.ty(expr)) {
+                Head::Named(id) => {
+                    !self.cx.definition(id).1.has_written_drop()
+                        && self.cx.item(id).lang() != Some(LangItem::UnsafeCell)
+                }
+                _ => true,
+            },
+            ExprKind::Call(callee, _) => is_constructor(&self.cx, callee),
+            ExprKind::Cast(operand) => {
+                matches!(self.cx.kind(operand), ExprKind::Closure(_))
+                    || with_operators
+                        && self.has_scalar_type(expr)
+                        && matches!(
+                            self.cx.head(self.cx.ty(operand)),
+                            Head::Scalar(_) | Head::Named(_)
+                        )
+            }
+            ExprKind::Binary(BinaryOp::Div | BinaryOp::Rem, _, divisor) => {
+                with_operators && self.is_safe_divisor(divisor)
+            }
+            ExprKind::Unary(_, operand) | ExprKind::Binary(_, operand, _) => {
+                with_operators && self.has_scalar_type(operand)
+            }
+            ExprKind::Index(base, index) => computing.has_elements()
+                && self.is_in_bounds(base, index),
+            ExprKind::Ascribe(_, written) => !self.cx.names_lifetime(written),
+            ExprKind::Field(..) => with_names,
+            ExprKind::Called(_)
+            | ExprKind::Value(_)
+            | ExprKind::Constant(_)
+            | ExprKind::WideConstant(_)
+            | ExprKind::Text(..)
+            | ExprKind::Function(..)
+            | ExprKind::Table(_)
+            | ExprKind::Repeat(..)
+            | ExprKind::ToSlice(..) => true,
+            _ => false,
+        }
+    }
+
+    /// A fault would refuse the program, even in code that never runs.
+    fn is_safe_divisor(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        match self.cx.head(self.cx.ty(expr)) {
+            Head::Scalar(Scalar::Int(_)) => !matches!(self.written_number(expr), None | Some(0)),
+            _ => self.has_scalar_type(expr),
+        }
+    }
+
+    fn is_in_bounds(&self, array: Expr, index: Expr) -> bool
+        requires { HasExpr self.now.cx array × HasExpr self.now.cx index }
+    {
+        let Some((_, length)) = self.cx.as_array(self.cx.ty(array)) else {
+            return false;
+        };
+        match (self.written_number(index), self.cx.head(length)) {
+            (Some(at), Head::Number(end)) => at < end,
+            _ => false,
+        }
+    }
+
+    /// The bits of a literal or a scalar constant, or `u64::MAX` if they don't fit.
+    fn written_number(&self, expr: Expr) -> Option<u64>
+        requires { HasExpr self.now.cx expr }
+    {
+        match self.cx.kind(expr) {
+            ExprKind::Constant(bits) => Some(bits),
+            ExprKind::WideConstant(_) => Some(u64::MAX),
+            ExprKind::Const(id, _) => self.cx.item(id).literal(),
+            _ => None,
+        }
+    }
+
+    fn has_scalar_type(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        matches!(self.cx.head(self.cx.ty(expr)), Head::Scalar(_))
+    }
+
+    /// The operands that always become part of the value.
+    fn kept_parts(&self, expr: Expr) -> SmallVec<Expr>
+        requires { HasExpr self.now.cx expr }
+        ensures { All (HasExpr self.now.cx) result }
+    {
+        let mut parts = SmallVec::new();
+        match self.cx.kind(expr) {
+            ExprKind::Borrow(Access::Shared, place) => parts.push(self.without_derefs(place)),
+            ExprKind::Ascribe(it, _)
+            | ExprKind::Called(it)
+            | ExprKind::Value(it)
+            | ExprKind::Deref(it)
+            | ExprKind::Field(it, _)
+            | ExprKind::Reborrow(it)
+            | ExprKind::Repeat(it, _)
+            | ExprKind::ToSlice(it, _) => parts.push(it),
+            ExprKind::Block(statements, it) if self.cx.statements(statements).is_empty() => {
+                parts.push(it)
+            }
+            ExprKind::Call(callee, operands) if is_constructor(&self.cx, callee) => {
+                parts.extend_from_slice(self.cx.exprs(operands))
+            }
+            ExprKind::Construct(_, fields) | ExprKind::Update(fields, _) => {
+                for &(_, field) in self.cx.fields(fields) {
+                    self.add_unless_constant(&mut parts, field);
+                }
+            }
+            _ => {}
+        }
+        parts
+    }
+
+    /// A table has many, and none has parts or is moved.
+    #[inline]
+    fn add_unless_constant(&self, parts: &mut SmallVec<Expr>, expr: Expr)
+        requires { All (HasExpr self.now.cx) parts.old × HasExpr self.now.cx expr }
+        ensures { All (HasExpr self.now.cx) parts.new }
+    {
+        if !matches!(self.cx.kind(expr), ExprKind::Constant(_)) {
+            parts.push(expr);
+        }
+    }
+
+    /// A promoted value's lifetimes are all `'static`, so its uses have to be able to shorten them.
+    pub(crate) fn is_covariant(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        let mut parts = Preorder::new(ty);
+        while let Some(part) = parts.next() {
+            let passes_on = match self.cx.head(part) {
+                Head::Named(id) => is_all_covariant(self.cx.definition(id).1.variances()),
+                head => matches!(
+                    head,
+                    Head::Reference(Access::Shared) | Head::Array | Head::Tuple | Head::Dyn
+                ),
+            };
+            if passes_on {
+                parts.enter(self.cx.children(part));
+            } else if self.has_lifetime(part) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn has_lifetime(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.cx.any_part(&[ty], |part| {
+            let mut lifetimes = self.cx.lifetimes(part).iter();
+            lifetimes.any(|it| !matches!(it, Lifetime::HigherRanked { .. }))
+        })
+    }
+
+    /// Whether its type surely holds no cell, and no written `Drop` if those are refused.
+    fn is_frozen(&mut self, expr: Expr, drops: Drops) -> bool
+        requires { HasExpr self.old.cx expr }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        // Generic types can hold exponentially many different types.
+        let mut left = self.cx.items().limits().max_goal_types();
+        let (mut waiting, mut shapes) = (vec![self.cx.ty(expr)], Shapes::new());
+        while let Some(part) = waiting.pop() {
+            if !shapes.is_new(&self.cx, part) {
+                continue;
+            }
+            if left == 0 {
+                self.cx.give_up();
+                return false;
+            }
+            left -= 1;
+            if !self.add_frozen_parts(part, drops, &mut waiting) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn add_frozen_parts(&mut self, ty: Ty, drops: Drops, waiting: &mut Vec<Ty>) -> bool
+        requires { HasTy self.old.cx ty × HasTys self.old.cx waiting.old }
+        ensures { Grows self.old.cx self.new.cx × HasTys self.new.cx waiting.new }
+    {
+        let Some(held) = self.frozen_parts(ty, drops) else {
+            return false;
+        };
+        waiting.extend_from_slice(&held);
+        true
+    }
+
+    /// The types that have to be frozen for this one to be.
+    fn frozen_parts(&mut self, ty: Ty, drops: Drops) -> Option<Vec<Ty>>
+        requires { HasTy self.old.cx ty }
+        ensures {
+            Grows self.old.cx self.new.cx × IfSome result (λ it. HasTys self.new.cx it)
+        }
+    {
+        if self.is_copy(ty) {
+            return Some(Vec::new());
+        }
+        let (head, children) = self.cx.node(ty);
+        let arguments = SmallVec::from_slice(children);
+        match head {
+            Head::MaybeUninit | Head::Tuple => Some(self.cx.children(ty).to_vec()),
+            Head::Named(id) => self.frozen_fields(id, arguments.as_slice(), drops),
+            _ => Some(vec![self.cx.as_array(ty)?.0]),
+        }
+    }
+
+    fn frozen_fields(&mut self, id: ItemId, arguments: &[Ty], drops: Drops) -> Option<Vec<Ty>>
+        requires {
+            HasData self.old.cx id
+            × HasTys self.old.cx arguments.now
+            × (parameters_at self.old.cx.items id ≤ length arguments.now)
+        }
+        ensures {
+            Grows self.old.cx self.new.cx × IfSome result (λ it. HasTys self.new.cx it)
+        }
+    {
+        let (item, definition) = self.cx.definition(id);
+        if hides_fields(definition) {
+            // Another crate's private field may have a written `Drop`.
+            return match drops {
+                Drops::Refused => None,
+                Drops::Skipped => frozen_arguments(definition.contents(), arguments),
+            };
+        }
+        if definition.has_written_drop() && drops == Drops::Refused
+            || item.lang() == Some(LangItem::UnsafeCell)
+        {
+            return None;
+        }
+        let mut fields = Vec::new();
+        for variant in definition.variants() {
+            for field in variant.fields() {
+                fields.push(self.cx.instantiate(item, field.ty(), arguments));
+            }
+        }
+        Some(fields)
+    }
+
+    /// Whether borrowing this may be promoted, as far as its outermost form goes.
+    pub(crate) fn may_promote(&self, place: Expr) -> bool
+        requires { HasExpr self.now.cx place }
+    {
+        !self.cx.kind(self.without_steps(place)).is_place()
+    }
+
+    pub(crate) fn is_copy(&mut self, ty: Ty) -> bool
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Some(copy) = self.cx.lang(LangItem::Copy) else {
+            return false;
+        };
+        self.cx.witness(copy, ty).is_some()
+    }
+}

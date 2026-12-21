@@ -1,0 +1,884 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Goes through a crate's items.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+mod parts;
+
+use crate::callable::sharing::Shared;
+use crate::clauses::is_marked;
+use crate::closures::paths::{self, PathBody};
+use crate::data::marked_type;
+use crate::names::{Library, Named, logic, part_name, quote_id};
+use crate::scope::implicit::{level_in, signature_with};
+use crate::summary::Marks;
+use crate::traits::Owed;
+use crate::traits::object_traits::hides_family_members;
+use crate::uses::{self, Mentions};
+use crate::{
+    Closure, Declared, Error, Feature, Flaw, Ghost, Summaries, Summary, data, functions, opaque,
+    traits,
+};
+use antt::{Factor, Location, Module, Signature, Snippet, Term};
+use base::{ItemId, ItemPath, Name, Span, checked};
+use pool::Pool;
+use std::collections::BTreeMap;
+use types::{FunctionRef, ItemRef, KindRef};
+
+/// A crate's generated libraries.
+#[derive(Drop)]
+pub struct Stated {
+    pub values: Module,
+    pub contracts: Module,
+    pub private_contracts: Module,
+    /// It is empty until `state_closures`.
+    pub closures: Module,
+    /// The types that have an `impl Owns` or an `impl Model`.
+    pub described: Vec<ItemId>,
+    /// The types whose readers can't be hidden.
+    pub reading_ends: Vec<ItemId>,
+    pub laws: Vec<Law>,
+    pub owed: Vec<Owed>,
+    /// Where a derive reads a type's fields from its model, which antt may refuse.
+    pub derives_on_models: Vec<Location>,
+    /// The types whose readers are defined together with others', so that none can be hidden alone.
+    pub tied: Vec<ItemId>,
+    /// The leaders of the rings whose induction a derive has added.
+    pub inductions: Vec<ItemId>,
+    /// Only while the items are being stated.
+    pub shared: Option<Shared>,
+    /// Every project that reads a clause has to withhold these.
+    pub declared: Declared,
+    /// The items that are missing from them, in whole or in part.
+    pub errors: Vec<(ItemId, Location, Error)>,
+    /// The crate's own.
+    pub marks: Marks,
+}
+
+/// What an impl claims, and its crate's `proofs/` has to prove.
+#[derive(Drop)]
+pub struct Law {
+    /// The type that it is about.
+    pub subject: ItemId,
+    /// Of its goal.
+    pub name: Name,
+    pub kind: LawKind,
+    pub location: Location,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[total]
+pub enum LawKind {
+    /// It is stated as `NAME-law`.
+    Copy,
+    /// That every value has its type's `facts`. It is stated as `NAME-law` too.
+    Facts,
+    /// The rule of a type with an `impl Owns`. A tactic tries it unless the author answers it.
+    Threads,
+    /// An impl of `Send` or `Sync` meets its type's rule. It is stated as `NAME-law`, and evaluation decides it.
+    Granted,
+    /// It is stated as `NAME-Type`. Whatever cites `NAME` has to take an instance of `NAME-Hidden`.
+    Agrees,
+}
+
+/// One of a crate's items, and where it is written.
+#[derive(Clone, Copy)]
+pub struct Located<'a> {
+    pub item: ItemRef<'a>,
+    pub syntax: syntax::Item<'a>,
+    pub file: u32,
+    /// What a thread local or a type declares that it uses.
+    pub uses: &'a [ItemId],
+    /// Whether its body names an unconfined function. That counts only if nobody wrote it.
+    pub names_unconfined: bool,
+}
+
+impl Located<'_> {
+    /// Whether it is a method that its impl derives or inherits. Its syntax is then its type's or its impl's.
+    pub fn is_unwritten_method(&self) -> bool {
+        matches!(self.item.kind(), KindRef::Function(_))
+            && !matches!(self.syntax.kind(), syntax::ItemKind::Function(_))
+    }
+
+    pub fn has_written_body(&self) -> bool {
+        matches!(self.syntax.kind(), syntax::ItemKind::Function(it) if it.body().is_some())
+            && matches!(self.item.kind(), KindRef::Function(_))
+    }
+
+    pub fn is_marked_unconfined(&self) -> bool {
+        crate::clauses::has_attribute(Some(self.syntax), "unconfined")
+    }
+}
+
+/// The crate has resolved with no errors. `summaries` has the crates below, and gains this one.
+/// `mentions` may be empty if the crate reaches no `ThreadLocal`. A definition gets no statement, since what it
+/// defines has one.
+pub fn state_crate<'a>(
+    krate: &str,
+    written: &[Located<'a>],
+    mentions: &Mentions,
+    marks: crate::summary::Marks,
+    summaries: &mut Summaries,
+    pool: &Pool,
+) -> Stated
+    panics_only_if { AnttMayPanic }
+{
+    let mut without_definitions = written.to_vec();
+    without_definitions.retain(|it| it.item.get().defines().is_none());
+    let all = without_definitions.as_slice();
+
+    summarize(all, marks, summaries, pool);
+    data::debugs::note_shown(all, summaries);
+    traits::total_drops::mark_derived_drops(all, mentions, summaries);
+    if let Some(first) = written.first() {
+        let drops = data::drops::Drops::find(first.item.items(), all);
+        drops.pass_on_conditions(summaries);
+        drops.add_promises(summaries);
+
+        // An inherited default may rest on a derived method, whose marks are settled only now.
+        traits::total_defaults::mark_inherited(all, summaries);
+
+        let mut needed = uses::infer(first.item.items(), all, mentions, summaries);
+        needed.remove(&ItemId::root(krate).child("main"));
+        summaries.insert_needed(needed);
+    }
+    let items: Vec<ItemRef<'a>> = all.iter().map(|it| it.item).collect();
+    data::rules::find_rules(&items, &[], summaries);
+    data::unvarying::find_unvarying(all, summaries);
+    data::pins::find_pin_sources(all, summaries);
+
+    let reading_ends = data::ends::find_readers(all, summaries);
+    state_items(krate, written, marks, reading_ends, summaries, pool)
+}
+
+/// States some of the items again, once `state_crate` has summarized them all.
+pub fn state_items<'a>(
+    krate: &str,
+    written: &[Located<'a>],
+    marks: crate::summary::Marks,
+    reading_ends: Vec<ItemId>,
+    summaries: &Summaries,
+    pool: &Pool,
+) -> Stated
+    panics_only_if { AnttMayPanic }
+{
+    let mut without_definitions = written.to_vec();
+    without_definitions.retain(|it| it.item.get().defines().is_none());
+    let all = without_definitions.as_slice();
+
+    let (mut descriptions, mut errors) = (BTreeMap::new(), Vec::new());
+    for (index, located) in all.iter().enumerate() {
+        if let KindRef::Impl(it) = &located.item.kind()
+            && let Some(ty) = data::described_type(*it)
+        {
+            if descriptions.contains_key(&ty.id()) {
+                let at = Location::new(located.file, Span::new(located.syntax.span().start(), 0));
+                errors.push((it.id(), at, Error::DescribedTwice));
+            }
+            descriptions.insert(ty.id(), index);
+        }
+    }
+
+    let mut stated = Stated {
+        marks,
+        described: descriptions.keys().copied().collect(),
+        reading_ends,
+        values: Module::new(),
+        contracts: module_for_clauses(krate),
+        private_contracts: module_for_clauses(krate),
+        closures: module_for_clauses(krate),
+        laws: Vec::new(),
+        owed: Vec::new(),
+        derives_on_models: Vec::new(),
+        tied: Vec::new(),
+        inductions: Vec::new(),
+        shared: None,
+        declared: Declared::new(),
+        errors,
+    };
+    stated.values.take_level();
+    stated
+        .values
+        .open(ItemPath::root("RattleGenerated").child("Prelude"));
+    stated
+        .private_contracts
+        .use_module(Library::Contracts.path(krate));
+
+    for located in written {
+        if located.item.get().defines().is_some() {
+            stated.declared.add_item(summaries, *located);
+        }
+    }
+    parts::state_all(summaries, &*all, &descriptions, &mut stated, pool);
+
+    for located in all {
+        let written = Written::new(summaries, *located);
+        data::state_marker(&written, &mut stated);
+        data::rules::impls::check_impls(&written, &mut stated);
+        data::stages::state_stage(located.item, located.uses, &mut stated);
+    }
+    stated
+}
+
+fn summarize(
+    all: &[Located<'_>],
+    marks: crate::summary::Marks,
+    summaries: &mut Summaries,
+    pool: &Pool,
+)
+    panics_only_if { AnttMayPanic }
+{
+    let debugs = crate::derived_debug_methods(all);
+    let of_functions = pool.map_aside(
+        all,
+        |located|
+            panics_only_if { AnttMayPanic }
+        {
+            match located.item.kind() {
+                KindRef::Function(it) => Some(functions::summarize(
+                    it,
+                    Some(located.syntax),
+                    marks.of(located, &debugs),
+                )),
+                _ => None,
+            }
+        },
+    );
+    for (located, of_function) in all.iter().zip(of_functions) {
+        let item = located.item;
+        if let Some(summary) = of_function {
+            summaries.insert(item.id(), summary);
+        }
+        match &item.kind() {
+            KindRef::Trait(_) => {
+                summaries.insert(item.id(), traits::summarize(item, located.syntax))
+            }
+            KindRef::Type(it) => {
+                data::note_recursion(summaries, *it);
+                if let Some(summary) = data::invariants::summarize(
+                    located.syntax,
+                    it.get().variants(),
+                ) {
+                    summaries.insert(item.id(), summary);
+                    data::invariants::note_constrained(summaries, located.syntax, *it);
+                }
+            }
+            _ => {}
+        }
+        if item.get().stage() > 0 && !item.get().is_mutable_static() {
+            summaries.insert_uses(item.id(), data::stages::staged(item.items(), located.uses));
+        }
+    }
+
+    for located in all {
+        let item = located.item;
+        if let Some(summary) = traits::summarize_impl(summaries, item, located.syntax) {
+            summaries.insert(item.id(), summary);
+        }
+        if let Some(summary) = data::facts::summarize(item, located.syntax) {
+            summaries.insert(item.id(), summary);
+        }
+        let KindRef::Function(function) = item.kind() else {
+            continue;
+        };
+        let declared = crate::declared_method(function);
+        if let Some(declared) = declared {
+            summaries.inherit(item.id(), declared);
+        }
+        if let Some(text) = functions::specs::spec_of(Some(located.syntax))
+            && (declared.is_none() || crate::is_drop(function))
+            && !functions::specs::limits_method(function, text)
+            && !crate::is_main(item.get())
+        {
+            summaries.insert_spec(item.id(), functions::specs::conjuncts_of(text));
+        }
+    }
+
+    functions::allowances::give_listed(all, summaries);
+    traits::total_defaults::mark_inherited(all, summaries);
+    functions::dangling::note_marks(all, summaries);
+}
+
+/// `description` is the position of a type's `impl Owns` or `impl Model`.
+fn state_located<'a>(
+    summaries: &'a Summaries,
+    all: &[Located<'a>],
+    located: Located<'a>,
+    description: Option<usize>,
+    stated: &mut Stated,
+)
+    panics_only_if { AnttMayPanic }
+{
+    let mut written = Written::new(summaries, located);
+    stated.declared.add_item(summaries, located);
+
+    let outcome = match hides_family_members(summaries, located.item) {
+        Ok(true) => Err(Error::Unsupported(Feature::FamilyMembersInDyn)),
+        Ok(false) if let Some(found) = description.and_then(|index| all.get(index)) => {
+            let described = Written::new(summaries, *found);
+            written.described_by = Some(found.item);
+            state_item(&written, Some(&described), stated)
+        }
+        Ok(false) => state_item(&written, None, stated),
+        Err(error) => Err(error),
+    };
+
+    if let Err(error) = outcome {
+        stated
+            .errors
+            .push((written.item.id(), written.location(), error));
+    }
+}
+
+/// Notes what the method of a closure that is a function's path does, before the closure is stated.
+pub fn note_path(
+    closure: Closure<'_>,
+    method: ItemRef<'_>,
+    body: PathBody,
+    file: u32,
+    summaries: &mut Summaries,
+    stated: &mut Stated,
+) {
+    if let Err(error) = paths::note(closure, method, body, summaries) {
+        let location = Location::new(file, Span::new(closure.origin, 0));
+        stated.errors.push((closure.ty.id(), location, error));
+    }
+}
+
+/// Summarizes one function's closures. `made` has their structs, impls and methods. It gives the function's
+/// ghost parameters that they see, if they are to be stated.
+pub fn summarize_closures(
+    function: ItemRef<'_>,
+    closures: &[Closure<'_>],
+    made: &[ItemRef<'_>],
+    file: u32,
+    summaries: &mut Summaries,
+    stated: &mut Stated,
+) -> Option<Vec<Ghost>>
+    panics_only_if { AnttMayPanic }
+{
+    // A closure in a scalar constant can't be called, so it gets no contract.
+    if !matches!(function.kind(), KindRef::Function(_) | KindRef::Static(_)) {
+        for closure in closures {
+            if !closure.clauses().is_empty() {
+                let location = Location::new(file, Span::new(closure.origin, 0));
+                stated
+                    .errors
+                    .push((closure.ty.id(), location, Error::ClauseInConstant));
+            }
+        }
+        return None;
+    }
+
+    let Some((marks, mut outer_ghosts)) = inherited_from(function, summaries, stated.marks) else {
+        let location = Location::new(file, Span::new(0, 0));
+        stated
+            .errors
+            .push((function.id(), location, Error::NoSummary));
+        return None;
+    };
+    // A returned closure is called after its function has returned.
+    if made.iter().any(|it| it.is_public()) {
+        outer_ghosts.clear();
+    }
+    refuse_hidden_ghosts(function.id(), &outer_ghosts, closures, file, stated);
+    refuse_isize_parameters(function, closures, file, stated);
+
+    let allowance = String::from(allowance_within(function, summaries));
+    for &item in made {
+        if let KindRef::Function(it) = &item.kind() {
+            let mut summary = match syntax_of(closures, item) {
+                Some(block) => functions::summarize(*it, Some(block), marks),
+                None if item.get().is_upcast() => functions::summarize_unwritten(
+                    *it,
+                    crate::summary::Marks::OF_UPCAST,
+                ),
+                None if crate::closures::unused::calls_a_dyn(*it) => {
+                    functions::summarize_unwritten(*it, marks.without_promises())
+                }
+                None => functions::summarize_unwritten(*it, marks),
+            };
+            summary.has_ensures |= it.sheds_only_markers();
+            if let Some(closure) = closure_of(closures, item)
+                && crate::closures::calls_closure(item)
+            {
+                summary.may_be_total = marks.is_total && closure.spec().is_none()
+                    || closure.has_clause("total_if")
+                    || closure.has_total_spec();
+                summary.has_guarantees = closure.spec().is_some()
+                    || closure.has_clause("total_if")
+                    || closure.has_clause("panics_only_if");
+                summary.has_limit = closure.spec().is_some();
+                if closure.binds_account() {
+                    (summary.is_locking, summary.has_requires) = (true, true);
+                    (summary.is_plain, summary.may_be_total) = (false, true);
+                }
+                summary.wordings = closure.wordings();
+                if item.name() == "call_mut" {
+                    crate::closures::kept::add_wordings(summaries, closure, &mut summary.wordings);
+                    crate::closures::kept::note(summaries, closure, item);
+                }
+                summary.written = closure.written_keywords();
+                paths::summarize(summaries, item, &mut summary);
+            }
+            // A future's methods do what its block's clauses allow, as an `async fn`'s do.
+            if !summary.has_limit
+                && !paths::is_of_path(summaries, item)
+                && crate::opaque::async_function_of(item).is_none()
+            {
+                functions::allowances::give_allowance(&mut summary, allowance.as_str());
+            }
+            if summary.has_total_calls() {
+                summary.uses = summaries.inferred_for(item.id());
+            }
+            summaries.insert(item.id(), summary);
+        }
+    }
+
+    data::rules::find_rules(made, &[], summaries);
+    Some(outer_ghosts)
+}
+
+/// States them after that.
+pub fn state_closures(
+    closures: &[Closure<'_>],
+    made: &[ItemRef<'_>],
+    outer_ghosts: &[Ghost],
+    file: u32,
+    summaries: &Summaries,
+    stated: &mut Stated,
+)
+    panics_only_if { AnttMayPanic }
+{
+    for &item in made {
+        let closure = closure_of(closures, item);
+        let written = Written {
+            summaries,
+            item,
+            syntax: syntax_of(closures, item),
+            closure,
+            outer_ghosts,
+            described_by: None,
+            file,
+        };
+
+        if let Err(error) = state_item(&written, None, stated) {
+            stated.errors.push((item.id(), written.location(), error));
+        } else if let Err(error) = crate::closures::kept::define_beside_kept(&written, stated) {
+            stated.errors.push((item.id(), written.location(), error));
+        }
+    }
+}
+
+/// The marks and the ghost parameters that an item's closures have. A constant or a static never calls its
+/// own, so they end and panic as the crate's functions do.
+fn inherited_from<'a>(
+    item: ItemRef<'a>,
+    summaries: &'a Summaries,
+    mut marks: Marks,
+) -> Option<(Marks, Vec<Ghost>)> {
+    marks.is_total |= marks.derives_are_total;
+    if matches!(item.kind(), KindRef::Static(_)) {
+        return Some((marks, Vec::new()));
+    }
+
+    let outer = summary_for_body(item, summaries)?;
+    let of_body = functions::futures::poll_summary(summaries, item).unwrap_or(outer);
+    marks.is_unconfined = of_body.is_unconfined;
+    if item.get().constant().is_none() {
+        marks.is_total = of_body.may_be_total;
+        marks.never_panics = of_body.never_panics;
+    }
+    Some((marks, outer.ghosts.clone()))
+}
+
+/// The allowance of an item's closures. A constant's own is `no_more`, since it only gives its value.
+fn allowance_within<'a>(item: ItemRef<'_>, summaries: &'a Summaries) -> &'a str {
+    let Some(outer) = summary_for_body(item, summaries) else {
+        return crate::Allowance::Unrestricted.word();
+    };
+    if let KindRef::Function(function) = item.kind()
+        && item.get().constant().is_some()
+        && !outer.is_unconfined
+    {
+        return functions::allowances::listed_text(summaries, function);
+    }
+    crate::allowance_text(outer)
+}
+
+/// A definition has the summary of what it defines.
+fn summary_for_body<'a>(item: ItemRef<'_>, summaries: &'a Summaries) -> Option<&'a Summary> {
+    summaries.find(item.get().defines().unwrap_or(item.id()))
+}
+
+/// States the function that gives a constant's value. It is total, and if the constant has a `NAME-value`,
+/// it ensures that it returns that. Then its statement is private, unless it reads a trait's member.
+pub fn state_constant(
+    function: FunctionRef<'_>,
+    has_value: bool,
+    is_unconfined: bool,
+    file: u32,
+    summaries: &mut Summaries,
+    stated: &mut Stated,
+) -> Result<(), Error>
+    panics_only_if { AnttMayPanic }
+{
+    let marks = crate::summary::Marks {
+        is_total: true,
+        derives_are_total: true,
+        never_panics: true,
+        is_unconfined,
+    };
+    let mut summary = functions::summarize_unwritten(function, marks);
+    if !is_unconfined && functions::allowances::listed_for(summaries, function).restricts() {
+        functions::allowances::give_allowance(&mut summary, crate::Allowance::NoMore.word());
+    }
+    summary.has_ensures = has_value;
+    summary.is_exported &= !has_value || function.item().as_trait_constant().is_some();
+    summaries.insert(function.id(), summary);
+
+    let mut written = Written::unwritten(summaries, function.item());
+    written.file = file;
+    functions::state_function(&written, function, stated)
+}
+
+/// An `async` block's function and its future are stated as a written one's are.
+fn syntax_of<'a>(closures: &[Closure<'a>], item: ItemRef<'_>) -> Option<syntax::Item<'a>> {
+    crate::names::block_of(item.path())?;
+    closure_of(closures, item)?.function
+}
+
+/// The closure whose struct, impl or method this is.
+fn closure_of<'a>(closures: &[Closure<'a>], item: ItemRef<'_>) -> Option<Closure<'a>> {
+    if item.name() == body::CLOSURE_AS_FUNCTION {
+        return None;
+    }
+    let path = item.path().as_str();
+    closures.iter().copied().find(|it| {
+        it.ty.id() == item.id() || path.starts_with(&format!("{}::", it.ty.item().path().as_str()))
+    })
+}
+
+/// Its definitions hold for any target, which they take as an instance. So they can cite contracts.
+pub fn module_for_any_target() -> Module {
+    let mut generated = Module::new();
+    generated.take_level();
+    take_target(&mut generated);
+    generated
+}
+
+pub fn take_target(generated: &mut Module) {
+    let module = ItemPath::root("RattleGenerated").child("Prelude");
+    generated.take_instance(module, "ThisTarget");
+}
+
+/// Only the prelude is open, so what an author exports reaches a clause only if the source names it.
+pub fn module_for_clauses(krate: &str) -> Module {
+    let mut generated = module_for_any_target();
+    generated.open(ItemPath::root("RattleGenerated").child("Prelude"));
+    generated.use_module(Library::Values.path(krate));
+    generated.use_module(Library::Specs.path(krate));
+    generated
+}
+
+fn state_item<'a>(
+    written: &Written<'a>,
+    description: Option<&Written<'a>>,
+    stated: &mut Stated,
+) -> Result<(), Error>
+    panics_only_if { AnttMayPanic }
+{
+    // A derived impl's syntax is its type's, which may be marked.
+    if matches!(
+        written.syntax.map(|it| it.kind()),
+        Some(syntax::ItemKind::Trait(_) | syntax::ItemKind::Impl(_))
+    ) && is_marked(written.syntax)
+    {
+        return Err(Error::GuaranteeOnTrait);
+    }
+
+    let kind = written.item.kind();
+
+    // The trait or the impl that it is written in states it.
+    if is_of_family(&kind) {
+        return Ok(());
+    }
+    define_ids(written, stated);
+    written.summaries.check_passes(written.item.id())?;
+
+    let opaque_type = opaque::opaque_type_of(written.item);
+    if opaque::misuses_impl_result(written.item) {
+        return Err(Error::Unsupported(Feature::OpaqueInTrait));
+    }
+    if let Some(ty) = opaque_type
+        && opaque::has_unpicked_slot(ty)?
+    {
+        return Err(Error::Unsupported(Feature::FamilyBesideOpaque));
+    }
+
+    match (&kind, &opaque_type) {
+        (KindRef::Type(it), Some(ty)) => opaque::state_type(
+            written,
+            *it,
+            &functions::futures::impls_of(*ty),
+            stated,
+        ),
+        (KindRef::Impl(it), Some(ty)) if let Some(it) = it.with_trait() => opaque::state_impl(
+            written, it, *ty, stated,
+        ),
+        (KindRef::Type(it), None) => data::state_type(written, *it, description, stated),
+        (KindRef::Trait(it), _) => {
+            traits::state_trait(written, *it, stated)?;
+            crate::code::define_dyn_methods(written, *it, stated)
+        }
+        (KindRef::Impl(it), None) if data::describes_nothing(*it) => Err(Error::Unsupported(
+            Feature::OtherType,
+        )),
+        (KindRef::Impl(it), None) if data::presumes_definition(*it) => Err(
+            Error::ImplForLinkedType,
+        ),
+        (KindRef::Impl(it), None) if let Some(it) = it.with_trait() => traits::state_impl(
+            written, it, stated,
+        ),
+        (KindRef::Function(it), _) => functions::state_function(written, *it, stated),
+        _ => Ok(()),
+    }
+}
+
+/// Whether it is a family, or a hidden impl of one.
+pub(crate) fn is_of_family(kind: &KindRef<'_>) -> bool {
+    match kind {
+        KindRef::Trait(it) => it.as_family().is_some(),
+        KindRef::Impl(it) => it.trait_of().is_some_and(|of| of.as_family().is_some()),
+        _ => false,
+    }
+}
+
+/// Specs that build a type's name by hand need `types.ops-FnOnce-id` and `types.tuple-2-id`. They take no level.
+fn define_ids(written: &Written<'_>, stated: &mut Stated) {
+    stated.values.set_signature(Signature::empty());
+    if written.closure.is_none()
+        && matches!(written.item.kind(), KindRef::Type(_) | KindRef::Trait(_))
+    {
+        stated.values.define(
+            &part_name(written.item.path(), "id"),
+            logic("ℕ"),
+            quote_id(written.item.id()),
+            None,
+        );
+    }
+
+    // Tuples go with the crate that defines `Drop`.
+    if written.item.lang() == Some(types::LangItem::Drop) {
+        for arity in 1..=limits::MAX_BUILT_IN_PARTS as usize {
+            stated.values.define(
+                &format!("tuple-{arity}-id"),
+                logic("ℕ"),
+                quote_id(crate::tuple_id(arity)),
+                None,
+            );
+        }
+    }
+    stated.values.set_signature(Signature::plain());
+}
+
+/// One of the crate's items, with its source.
+#[derive(Drop)]
+pub(crate) struct Written<'a> {
+    pub(crate) summaries: &'a Summaries,
+    pub(crate) item: ItemRef<'a>,
+    /// Only an `async` block's items have both of these.
+    pub(crate) syntax: Option<syntax::Item<'a>>,
+    pub(crate) closure: Option<Closure<'a>>,
+    /// The ghost parameters of the function that a closure is in.
+    pub(crate) outer_ghosts: &'a [Ghost],
+    /// A type's `impl Owns` or `impl Model`.
+    pub(crate) described_by: Option<ItemRef<'a>>,
+    file: u32,
+}
+
+impl<'a> Written<'a> {
+    fn new(summaries: &'a Summaries, located: Located<'a>) -> Self {
+        Written {
+            summaries,
+            item: located.item,
+            syntax: Some(located.syntax),
+            closure: None,
+            outer_ghosts: &[],
+            described_by: None,
+            file: located.file,
+        }
+    }
+
+    pub(crate) fn unwritten(summaries: &'a Summaries, item: ItemRef<'a>) -> Self {
+        Written {
+            summaries,
+            item,
+            syntax: None,
+            closure: None,
+            outer_ghosts: &[],
+            described_by: None,
+            file: 0,
+        }
+    }
+
+    /// For definitions that are named after another item, and reported here.
+    pub(crate) fn for_item(&self, item: ItemRef<'a>) -> Self {
+        let mut other = Written::unwritten(self.summaries, item);
+        other.syntax = self.syntax;
+        other.file = self.file;
+        other
+    }
+
+    pub(crate) fn location_of(&self, text: syntax::Term<'_>) -> Location {
+        Location::new(self.file, text.span())
+    }
+
+    pub(crate) fn location(&self) -> Location {
+        Location::new(
+            self.file,
+            Span::new(self.syntax.map_or(self.origin(), |it| it.span().start()), 0),
+        )
+    }
+
+    fn origin(&self) -> u32 {
+        match self.closure {
+            Some(it) => it.origin,
+            None => 0,
+        }
+    }
+
+    /// Its first line is at column 0 wherever it is in the file, so it means what its text alone does.
+    pub(crate) fn snippet(&self, text: syntax::Term<'_>) -> Term {
+        self.snippet_at(text.as_str(), 0, text.span())
+    }
+
+    /// The same, where no const parameter is in scope.
+    pub(crate) fn snippet_over_types(&self, text: syntax::Term<'_>) -> Term {
+        self.as_written(text.as_str(), 0, text.span())
+    }
+
+    /// The snippet for one factor of a clause.
+    pub(crate) fn part_of(&self, text: syntax::Term<'_>, factor: &Factor) -> Result<Term, Error> {
+        let (Some(before), Some(part)) = (
+            text.as_str().get(..factor.start),
+            text.as_str().get(factor.start..factor.end),
+        ) else {
+            return Err(Error::IllFormed(Flaw::FactorOutsideText));
+        };
+        let beside = match before.rsplit_once("\n") {
+            Some((_, line)) => line,
+            None => before,
+        };
+
+        let offset = checked::to_u32(factor.start);
+        let len = checked::to_u32(part.len());
+        Ok(self.snippet_at(
+            part,
+            beside.chars().count(),
+            Span::new(text.span().start().saturating_add(offset), len),
+        ))
+    }
+
+    fn snippet_at(&self, text: &str, column: usize, span: Span) -> Term {
+        let snippet = self.as_written(text, column, span);
+        drafts::seeing_constants(self.item.get().generics(), text, snippet)
+    }
+
+    fn as_written(&self, text: &str, column: usize, span: Span) -> Term {
+        let in_file = Span::new(self.origin().saturating_add(span.start()), span.len());
+        let snippet = Snippet::new(text, column, Location::new(self.file, in_file));
+        Term::Snippet(snippet.naming_level(level_in(self.item)))
+    }
+
+    /// Adds `item-part : (binders) → ty`, which is `λ binders. body`.
+    pub(crate) fn define(
+        &self,
+        stated: &mut Stated,
+        library: Library,
+        part: &str,
+        binders: Named,
+        ty: Term,
+        body: Term,
+    ) {
+        // A marker holds of its type at all levels.
+        let levels_of = marked_type(self.item).map_or(self.item, |it| it.item());
+        let generated = match library.of_item(self.item) {
+            Library::Closures => &mut stated.closures,
+            Library::Values => &mut stated.values,
+            Library::PrivateContracts => &mut stated.private_contracts,
+            Library::Contracts | Library::Specs | Library::Impls | Library::ImplProofs =>
+                &mut stated.contracts,
+        };
+
+        let may_be_empty = matches!(self.item.kind(), KindRef::Type(_))
+            && (part == "head"
+                || matches!(library, Library::Values)
+                    && (part.ends_with("-view") || part.ends_with("-back"))
+                || matches!(&ty, Term::Universe(0))
+                    && (part == "Value" || matches!(library, Library::Values)));
+        let body = binders.lambdas(body);
+        let under = opaque::opaque_types_under(self.summaries, self.item);
+        let ty = opaque::with_hidden(self.item, under, part, binders.into_pis(ty));
+        let mut signature = signature_with(levels_of, self.described_by.unwrap_or(self.item));
+        // So a type's values are the same at all of its levels. What it hides is an instance for each.
+        if matches!(self.item.kind(), KindRef::Type(_)) && part != "Hidden" {
+            signature.make_optional();
+        }
+        if may_be_empty {
+            signature.allow_empty();
+        }
+        generated.set_signature(signature);
+        generated.define(
+            &library.name_in(self.item, part),
+            ty,
+            body,
+            Some(self.location()),
+        );
+        generated.set_signature(Signature::plain());
+    }
+}
+
+/// A closure's clause would get the ghost parameter for a variable that the closure doesn't capture.
+fn refuse_hidden_ghosts(
+    function: ItemId,
+    ghosts: &[crate::Ghost],
+    closures: &[Closure<'_>],
+    file: u32,
+    stated: &mut Stated,
+) {
+    for closure in closures {
+        for parameter in ghosts {
+            let name = parameter.name.as_str();
+            if closure.reads(name) && stated.declared.has_variable(function, name) {
+                let location = Location::new(file, Span::new(closure.origin, 0));
+                stated
+                    .errors
+                    .push((closure.ty.id(), location, Error::VariableHidesGhost));
+            }
+        }
+    }
+}
+
+/// A closure's clause would see such a parameter's bits, which are never negative.
+fn refuse_isize_parameters(
+    function: ItemRef<'_>,
+    closures: &[Closure<'_>],
+    file: u32,
+    stated: &mut Stated,
+) {
+    let generics = function.get().generics();
+    for closure in closures {
+        for clause in closure.clauses() {
+            if drafts::names_an_isize(generics, clause.text().as_str()) {
+                let location = Location::new(file, Span::new(closure.origin, 0));
+                stated
+                    .errors
+                    .push((closure.ty.id(), location, Error::SignedParameter));
+            }
+        }
+    }
+}

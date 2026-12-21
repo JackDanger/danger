@@ -1,0 +1,123 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How each combinator reads its input. With the set `formats`, `grind` proves most impls of `Encode`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.encoding.specs.Format use Format, Reads, Writes, fail, return, ◌>>=◌
+from Rattle.encoding.specs.Primitives use little_endian, one_of
+from RattleLemmas.Tests use ◌==◌
+from RattleLemmas.Widths use w8
+from native.List use get_or, get_or-eq_default, length
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use refl, ◌≡◌
+
+pub read-return : {A : Type 0} (a : A) (input : Bytes) → (return a).read input ≡ Some (a, input)
+unfolding return
+read-return a input = refl
+
+pub read-fail : {A : Type 0} (input : Bytes) → (fail {A = A}).read input ≡ None
+unfolding fail
+read-fail input = refl
+
+pub read-bind : {A B : Type 0} (first : Format A) (next : A → Format B) (input rest : Bytes) (a : A)
+    → first.read input ≡ Some (a, rest)
+    → (first >>= next).read input ≡ (next a).read rest
+unfolding ◌>>=◌
+read-bind first next input rest a reads_first = rw reads_first
+
+pub read-bind_fails : {A B : Type 0} (first : Format A) (next : A → Format B) (input : Bytes)
+    → first.read input ≡ None
+    → (first >>= next).read input ≡ None
+unfolding ◌>>=◌
+read-bind_fails first next input fails = rw fails
+
+-- A chain of tests on the tag, on which `grind` can split.
+abbrev pub read_variant :
+    {A : Type 0} → List (Format A) → (first tag : ℕ) → Bytes → Option (A × Bytes)
+read_variant [] first tag input = None
+read_variant (variant ∷ others) first tag input =
+    cond (tag == first) (variant.read input) (read_variant others (first + 1) tag input)
+
+read_variant_lem : {A : Type 0} (variants : List (Format A)) (first i tag : ℕ) (input : Bytes)
+    → tag ≡ first + i
+    → (get_or variants i fail).read input ≡ read_variant variants first tag input
+unfolding fail
+read_variant_lem [] first i tag input is_tag = refl
+read_variant_lem (variant ∷ others) first zero tag input is_tag = grind
+read_variant_lem (variant ∷ others) first (suc i) tag input is_tag =
+    grind (read_variant_lem others (first + 1) i tag input omega)
+
+pub read-one_of : {A : Type 0} (variants : List (Format A)) (input rest : Bytes) (tag : ℕ)
+    → (little_endian w8).read input ≡ Some (tag, rest)
+    → (one_of variants).read input ≡ read_variant variants 0 tag rest
+unfolding one_of ◌>>=◌
+read-one_of variants input rest tag reads_tag =
+    rw reads_tag (read_variant_lem variants 0 tag tag rest omega)
+
+pub read-one_of_unknown : {A : Type 0} (variants : List (Format A)) (input rest : Bytes) (tag : ℕ)
+    → (little_endian w8).read input ≡ Some (tag, rest)
+    → length variants ≤ tag
+    → (one_of variants).read input ≡ None
+unfolding one_of ◌>>=◌ fail
+read-one_of_unknown variants input rest tag reads_tag unknown =
+    rw (reads_tag, get_or-eq_default variants fail {n = tag} unknown)
+
+pub read-one_of_fails : {A : Type 0} (variants : List (Format A)) (input : Bytes)
+    → (little_endian w8).read input ≡ None
+    → (one_of variants).read input ≡ None
+unfolding one_of ◌>>=◌
+read-one_of_fails variants input no_tag = rw no_tag
+
+pub ruleset formats = (read-return, read-fail, read-bind, read-bind_fails, read-one_of,
+    read-one_of_unknown, read-one_of_fails)
+
+-- The rules below are for proofs by hand, as of a loop.
+mod _ {A : Type 0} {old new : Bytes} where
+  pub Writes-return : (a : A) {b : A} → a ≡ b → old ≡ new → Writes (return a) b old new
+  unfolding return
+  Writes-return a same unchanged = record {
+    appends = λ file starts. grind;
+    reads_back = λ file starts. grind;
+  }
+
+  pub Writes-bind :
+      {B : Type 0} {first : Format A} (next : A → Format B) {a : A} {b : B} {middle : Bytes}
+      → Writes first a old middle
+      → Writes (next a) b middle new
+      → Writes (first >>= next) b old new
+  unfolding ◌>>=◌
+  Writes-bind next x y = record {
+    appends = λ file starts. x.appends file (y.appends file starts);
+    reads_back =
+        λ file starts. rw (x.reads_back file (y.appends file starts)) (y.reads_back file starts);
+  }
+
+  pub Reads-return :
+      (a : A) {result : Option A} → result ≡ Some a → old ≡ new → Reads (return a) result old new
+  unfolding return
+  Reads-return a same unchanged = record { agrees = rw (same, unchanged) }
+
+  pub Reads-fail : {result : Option A} → result ≡ None → Reads fail result old new
+  unfolding fail
+  Reads-fail failed = record { agrees = rw failed }
+
+  pub Reads-bind :
+      {B : Type 0} {first : Format A} (next : A → Format B) {a : A} {result : Option B}
+      {middle : Bytes}
+      → Reads first (Some a) old middle
+      → Reads (next a) result middle new
+      → Reads (first >>= next) result old new
+  unfolding ◌>>=◌
+  Reads-bind next x y = record { agrees = rw x.agrees y.agrees }
+
+  pub Reads-bind_fails :
+      {B : Type 0} {first : Format A} (next : A → Format B) {result : Option B} {middle : Bytes}
+      → Reads first None old middle
+      → result ≡ None
+      → Reads (first >>= next) result old new
+  unfolding ◌>>=◌
+  Reads-bind_fails next x failed = record { agrees = rw (x.agrees, failed) }

@@ -1,0 +1,270 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each iterator's jump is a run of its single steps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Traits.Iterator use
+    Advances, Copies, Counting, Skips, CountsThrough, IsCounted, IsStepwise, Lending, Lifted,
+    SkipsThenYields, Steps, YieldsFirstMut, YieldsLastMut
+from Rattle.core.specs.Traits.Iterator.Results use IsLast
+from Rattle.core.specs.Lemmas.Traits.Skipping use
+    Counts, Passes, has_no_last, Suffices, all_suffice, counts_passed, is_last, last_of, no_items,
+    passes_one_more, skips_in, skips_out, suffices
+from RattleGenerated.Prelude use ThisTarget
+from RattleOwnership.References use MutValue, RefValue
+from native.List use drop, length, length-append, length-drop, length-take, take, take-append-drop
+from std.Bool use Bool, false, not, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ---- Ranges, from either end. `at` gives the range with that near end.
+
+mod _ {ℓ} {S T : Type 0} (steps : Steps {ℓ} S T) {is_before : T → T → Bool → Type 0}
+    {step : T → T → Type 0} {jump : T → T → ℕ → T → Type 0} (laws : IsStepwise is_before step jump)
+    (far : T) where
+  pub passes_range : (at : T → S)
+      → ((a b : T) → is_before a far true → is_before far a false → step a b → (x : T) × steps (at a) (some x) (at b))
+      → (value : T) (count : ℕ) (last : T)
+      → jump far value count last
+      → Passes steps (at value) count (at last)
+  passes_range at _ value zero last jumps = record { lower = ap at (laws.stays far value last jumps) }
+  passes_range at one value (suc count) last jumps =
+      let (has_room, is_inside, next, moves, others) = laws.starts far value count last jumps in
+      let (x, yields) = one value next has_room is_inside moves in
+      (x, at next, yields, passes_range at one next count last others)
+
+  mod _ (at : T → (is_exhausted : Bool) → S)
+      (counts : (a : T) (was : Bool) (it : Option T) (b : T) (is : Bool)
+        → CountsThrough is_before step a far was it b far is
+        → steps (at a was) it (at b is))
+      (was : Bool) (is_open : was ≡ false) (value : T) (passed : ℕ) (last : T) (jumps : jump far value passed last) where
+    pub passes_through : Passes steps (at value was) passed (at last was)
+    passes_through =
+        passes_range (λ a. at a was)
+          (λ a b has_room is_inside moves.
+            (a, counts a was (some a) b was (is_open, is_inside, refl, refl, inl (has_room, moves, is_open))))
+          value passed last jumps
+
+    pub counts_through : ⦃this_target : ThisTarget⦄ (count : ℕ)
+        → count ≡ passed + 1
+        → is_before last far false
+        → is_before far last false
+        → Counts steps (at value was) count
+    counts_through count is stops is_inside =
+        let same : suc passed ≡ count = omega only is in
+        subst (Counts steps (at value was)) same (
+          counts_passed steps (at value was) (suc passed) (at last true) (at last true)
+            (passes_one_more steps (at value was) passed (at last was) (at last true) last passes_through
+              (counts last was (some last) last true (is_open, is_inside, refl, refl, inr (stops, refl, refl))))
+            (counts last true none last true (inl refl, refl, refl, refl)))
+
+    pub lasts_through : is_before last far false → is_before far last false → IsLast steps (at value was) (some last)
+    lasts_through stops is_inside =
+        is_last steps (at value was) passed (at last was) last (at last true) (at last true) passes_through
+          (counts last was (some last) last true (is_open, is_inside, refl, refl, inr (stops, refl, refl)))
+          (counts last true none last true (inl refl, refl, refl, refl))
+
+    pub skips_past : (count : ℕ) (is_empty : Bool)
+        → passed < count
+        → is_before last far false
+        → is_before far last is_empty
+        → SkipsThenYields steps (at value was) count none (at last (not is_empty))
+    skips_past count true fewer _ is_empty =
+        skips_in steps (at value was) count none (at last false)
+          (passed, at last was, passes_through,
+            counts last was none last false (inr is_empty, refl, refl, sym is_open), omega only fewer)
+    skips_past count false fewer stops is_inside =
+        skips_in steps (at value was) count none (at last true)
+          (suc passed, at last true,
+            passes_one_more steps (at value was) passed (at last was) (at last true) last passes_through
+              (counts last was (some last) last true (is_open, is_inside, refl, refl, inr (stops, refl, refl))),
+            counts last true none last true (inl refl, refl, refl, refl), omega only fewer)
+
+-- ---- Slices
+
+mod _ {ℓ} {A : Type 0} where
+  abbrev first_mut : Steps {ℓ} (Lending A) (MutValue A)
+  first_mut = Lifted YieldsFirstMut
+
+  abbrev last_mut : Steps {ℓ} (Lending A) (MutValue A)
+  last_mut = Lifted YieldsLastMut
+
+  -- The items that it passes end as they are.
+  lends_front : (front : List A) (rest : MutValue (List A)) (before : Lending A)
+      → before.rest.old ≡ front ++ rest.old
+      → before.rest.new ≡ front ++ rest.new
+      → (after : Lending A) × Passes first_mut before (length front) after
+        × ((after.rest.old ≡ rest.old) × (after.rest.new ≡ rest.new))
+  lends_front [] _ before old new = (before, record { lower = refl }, (old, new))
+  lends_front (x ∷ front) rest before old new =
+      let next : Lending A = record {
+        rest = record { old = front ++ rest.old; new = front ++ rest.new };
+        len = length (front ++ rest.old);
+      } in
+      let (after, passes, same) = lends_front front rest next refl refl in
+      (after, (record { old = x; new = x }, next, record { lower = (old, new, λ _. refl) }, passes), same)
+
+  lends_back : (rest : MutValue (List A)) (back : List A) (count : ℕ) (before : Lending A)
+      → length back ≡ count
+      → before.rest.old ≡ rest.old ++ back
+      → before.rest.new ≡ rest.new ++ back
+      → (after : Lending A) × Passes last_mut before count after
+        × ((after.rest.old ≡ rest.old) × (after.rest.new ≡ rest.new))
+  lends_back rest back zero before counted old new =
+      let alone = λ (list : List A). ap (λ it. list ++ it) (no_items back counted) ∙ append-nil list in
+      (before, record { lower = refl }, (old ∙ alone rest.old, new ∙ alone rest.new))
+  lends_back rest back (suc count) before counted old new =
+      let (x, others, is, has) = last_of back count counted in
+      let apart = λ (list : List A). ap (λ it. list ++ it) is ∙ sym (append_assoc list others [ x ]) in
+      let next : Lending A = record {
+        rest = record { old = rest.old ++ others; new = rest.new ++ others };
+        len = length (rest.old ++ others);
+      } in
+      let (after, passes, same) = lends_back rest others count next has refl refl in
+      (after,
+        (record { old = x; new = x }, next,
+          record { lower = (old ∙ apart rest.old, new ∙ apart rest.new, λ _. refl) }, passes),
+        same)
+
+  pub skips_front_mut : (before : Lending A) (count : ℕ) (middle : Lending A)
+      (it : Option (MutValue A)) (after : Lending A)
+      → middle.rest.old ≡ drop count before.rest.old
+      → before.rest.new ≡ take count before.rest.old ++ middle.rest.new
+      → IsCounted middle
+      → first_mut middle it after
+      → SkipsThenYields first_mut before count it after
+  skips_front_mut before count middle it after old new counted step =
+      let all = before.rest.old in
+      let front = take count all in
+      let whole : all ≡ front ++ middle.rest.old = sym (ap (λ rest. front ++ rest) old ∙ take-append-drop count all) in
+      let (reached, passes, same) = lends_front front middle.rest before whole new in
+      let passed = length-take count all in
+      let left = ap length old ∙ length-drop count all in
+      skips_in first_mut before count it after
+        (length front, reached, passes,
+          record { lower = (grind only (step.lower.0, same), grind only (step.lower.1, same), λ _. step.lower.2 counted) },
+          suffices _ _ middle.rest.old it (grind only passed) (λ has. grind only (passed, left, has)) (grind only step.lower.0))
+
+  pub counts_mut : ⦃this_target : ThisTarget⦄ (before : Lending A) (count : ℕ)
+      → count ≡ length before.rest.old
+      → before.rest.new ≡ before.rest.old
+      → Counts first_mut before count
+  counts_mut before count is kept =
+      let all = before.rest.old in
+      let (reached, passes, same) =
+          lends_front all (record { old = []; new = [] }) before (sym (append-nil all)) (kept ∙ sym (append-nil all)) in
+      counts_passed first_mut before count reached reached (subst (λ it. Passes first_mut before it reached) (sym is) passes)
+        (record { lower = ((same.0, same.0), (same.1, same.1), λ it. it) })
+
+  pub skips_back_mut : (before : Lending A) (count : ℕ) (middle : Lending A)
+      (it : Option (MutValue A)) (after : Lending A)
+      → middle.rest.old ≡ take (length before.rest.old - count) before.rest.old
+      → before.rest.new ≡ middle.rest.new ++ drop (length before.rest.old - count) before.rest.old
+      → IsCounted middle
+      → last_mut middle it after
+      → SkipsThenYields last_mut before count it after
+  skips_back_mut before count middle it after old new counted step =
+      let all = before.rest.old in
+      let kept = length all - count in
+      let back = drop kept all in
+      let whole : all ≡ middle.rest.old ++ back = sym (ap (λ rest. rest ++ back) old ∙ take-append-drop kept all) in
+      let (reached, passes, same) = lends_back middle.rest back (length back) before refl whole new in
+      let passed = length-drop kept all in
+      let left = ap length old ∙ length-take kept all in
+      skips_in last_mut before count it after
+        (length back, reached, passes,
+          record { lower = (grind only (step.lower.0, same), grind only (step.lower.1, same), λ _. step.lower.2 counted) },
+          suffices _ _ middle.rest.old it (grind only passed) (λ has. grind only (passed, left, has))
+            (grind only (step.lower.0, length-append)))
+
+-- ---- Adapters
+
+pub skips_same {ℓ} : {S A : Type 0} (steps : Steps {ℓ} S A) (count : ℕ) {before start after end : S} {found it : Option A}
+    → before ≡ start
+    → found ≡ it
+    → after ≡ end
+    → SkipsThenYields steps start count found end
+    → SkipsThenYields steps before count it after
+skips_same steps count starts finds ends =
+    transport λ i. SkipsThenYields steps (sym starts i) count (finds i) (sym ends i)
+
+mod _ {ℓ} {S A : Type 0} (steps : Steps {ℓ} S A) where
+  passes_behind : (final before : S) (count : ℕ) (after : S)
+      → Passes steps before count after
+      → Passes {ℓ} {S = MutValue S} (Advances steps) (record { old = before; new = final }) count
+        (record { old = after; new = final })
+  passes_behind final _ zero _ same = record { lower = λ i. record { old = same.lower i; new = final } }
+  passes_behind final _ (suc count) after (x, next, step, others) =
+      (x, record { old = next; new = final }, (step, refl), passes_behind final next count after others)
+
+  pub skips_behind : (before : MutValue S) (count : ℕ) (it : Option A) (after : MutValue S)
+      → SkipsThenYields steps before.old count it after.old
+      → after.new ≡ before.new
+      → SkipsThenYields (Advances steps) before count it after
+  skips_behind before count it after skips kept =
+      let (passed, middle, passes, step, enough) = skips_out steps before.old count it after.old skips in
+      skips_in (Advances steps) before count it after
+        (passed, record { old = middle; new = before.new }, passes_behind before.new before.old passed middle passes,
+          (step, kept), enough)
+
+mod _ {ℓ} {S A : Type 0} (steps : Steps {ℓ} S (RefValue A)) where
+  passes_copies : (before : S) (count : ℕ) (after : S)
+      → Passes steps before count after
+      → Passes (Copies steps) before count after
+  passes_copies _ zero _ same = same
+  passes_copies _ (suc count) after (x, next, step, others) = (x.now, next, step, passes_copies next count after others)
+
+  pub skips_copies : (before : S) (count : ℕ) (it : Option (RefValue A)) (after : S)
+      → SkipsThenYields steps before count it after
+      → SkipsThenYields (Copies steps) before count (elim it as (λ _. Option A) [ some x ↦ some x.now | none ↦ none ]) after
+  skips_copies before count (some x) after skips =
+      let (passed, middle, passes, step, enough) = skips_out steps before count (some x) after skips in
+      skips_in (Copies steps) before count (some x.now) after (passed, middle, passes_copies before passed middle passes, step, enough)
+  skips_copies before count none after skips =
+      let (passed, middle, passes, step, enough) = skips_out steps before count none after skips in
+      skips_in (Copies steps) before count none after (passed, middle, passes_copies before passed middle passes, step, enough)
+
+mod _ {ℓ} {S A : Type 0} (steps : Steps {ℓ} S A) where
+  pub skips_nothing : (before : S) (count : ℕ) (it : Option A) (after : S)
+      → steps before it after
+      → Suffices 0 count it
+      → SkipsThenYields steps before count it after
+  skips_nothing before count it after step enough =
+      skips_in steps before count it after (0, before, record { lower = refl }, step, enough)
+
+  pub skips_later : (before : S) (x : A) (next : S) (later count : ℕ) (it : Option A) (after : S)
+      → steps before (some x) next
+      → SkipsThenYields steps next later it after
+      → suc later ≡ count
+      → SkipsThenYields steps before count it after
+  skips_later _ x next _ _ (some _) _ first (xs, (middle, yields, step), counted) sum =
+      (x ∷ xs, (middle, (next, first, yields), step), omega only (counted, sum))
+  skips_later _ x next _ _ none _ first (xs, (middle, yields, step), counted) sum =
+      (x ∷ xs, (middle, (next, first, yields), step), omega only (counted, sum))
+
+mod _ {ℓ} {S A : Type 0} (steps : Steps {ℓ} S A) where
+  abbrev spent : S → Counting S
+  spent source = record { source = source; count = 0 }
+
+  passes_spent : (before : S) (count : ℕ) (after : S)
+      → Passes steps before count after
+      → Passes (Skips steps) (spent before) count (spent after)
+  passes_spent _ zero _ same = record { lower = ap spent same.lower }
+  passes_spent before (suc count) after (x, next, step, others) =
+      (x, spent next, (skips_nothing steps before 0 (some x) next step refl, refl), passes_spent next count after others)
+
+  pub skips_spent : (before : Counting S) (count : ℕ) (it : Option A) (after : Counting S)
+      → before.count ≡ 0
+      → after.count ≡ 0
+      → SkipsThenYields steps before.source count it after.source
+      → SkipsThenYields (Skips steps) before count it after
+  skips_spent before count it after was is skips =
+      let (passed, middle, passes, step, enough) = skips_out steps before.source count it after.source skips in
+      let same : spent before.source ≡ before = λ i. record { source = before.source; count = sym was i } in
+      subst (λ start. SkipsThenYields (Skips steps) start count it after) same (
+        skips_in (Skips steps) (spent before.source) count it after
+          (passed, spent middle, passes_spent before.source passed middle passes,
+            (skips_nothing steps middle 0 it after.source step (all_suffice 0 0 it refl), is), enough))

@@ -1,0 +1,325 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Readers of constants.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size, Size16Down, bits as Size-bits}
+use X86.Config.Choice.{Choice}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{DecodeM, byTwoBits}
+use X86.Decode.Field as DecField
+use X86.Decode.Head.{Dialect, Head}
+use X86.Decode.Line.{When}
+use X86.Decode.Parser
+use X86.Decode.Parser.{Parser}
+use X86.Decode.SimdField as DecSimdField
+use X86.Encode.Field as EncField
+use X86.Encode.Form
+use X86.Encode.Form.{Form}
+use X86.Encode.Operands.{
+  Need, Operands, blank as Operands-blank, join as Operands-join, merge as Operands-merge,
+}
+use X86.Encode.Prefixes.{byte, flag}
+use X86.Encode.SimdField as EncSimdField
+use X86.Encode.SimdField.{aggregationBits, charBit, outputBit, polarityBits}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, divNat, eqBits, eqNat, false, id, min, modNat,
+  mulNat, none, refl, some, true, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌,
+  ◌==◌, ◌>>>◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌,
+}
+use X86.Proofs.Basics.{and_left, by_cases, eq_of_beq}
+use X86.Proofs.Encode.Address.{
+  Width, monad, run_parse, signed_sound, unsigned_sound, zext_self, zext_zext,
+}
+use X86.Proofs.Encode.Feed.{Parser-feed, bits}
+use X86.Proofs.Encode.PutsRule.{Finds-of, Puts-of, Puts-then, Steps-doneIf, rules, sides}
+use X86.Proofs.Encode.Reads.{
+  Ctx-stateWith, Finds, Finds-bind, Finds-map, Finds-mono, Pos-uses, Puts, Puts-bind,
+  Puts-impossible, Puts-last, Puts-map, Puts-to, Reads-head, Reads-long, Reads-map, Reads-to, ready,
+}
+use X86.Proofs.Encode.Slots.{Only, Only-both, immSlots}
+use X86.State.Mxcsr.{RoundMode, RoundMode-ofBits, RoundMode-toBits}
+use X86.State.Regs.{VReg}
+use X86.Std.BitVec
+use X86.Syntax.General.{Sign}
+use X86.Syntax.Operand.{Encoding, eqEncoding}
+use X86.Syntax.Simd.{
+  Aggregation, FloatBinaryOp, FloatPredicate, FloatUnaryOp, Inexact, IntPredicate, Interval,
+  NanRule, Negatives, Polarity, Precision, RangeOp, RangeSign, RoundGrid, Sha1Stage, SignKept,
+  StrLength, StrOutput,
+}
+use X86.Syntax.Simd.Aggregation.{equalAny, equalEach, equalOrdered, ranges}
+use X86.Syntax.Simd.Polarity.{maskedNegative, negative, positive}
+use std.Path.{sym, ◌∙◌}
+
+abbrev written : Option (List Byte) → Operands
+written = elim [ some xs ↦ record (Operands-blank) { imm = xs } | none ↦ EncField.impossible ]
+
+parsed : {α : Type 0} (p : Parser α) (P : α → Type 0) (o : Option (List Byte))
+    → ((bs xs : List Byte)
+        → o ≡ some xs
+        → (y : α) × ((Parser-feed p (xs ++ bs) ≡ some (y, bs)) × P y))
+    → Only immSlots (written o) × Finds immSlots (DecodeM.parse p) P (written o)
+unfolding sides Pos-uses Ctx-stateWith EncField.impossible Form.grants
+parsed p P none h = (search, λ f c q r x. absurd (cc (x.needs _ ◌∈◌.head)))
+parsed p P (some xs) h = (search,
+    λ f c q r x e i.
+      let (y, (k, a)) = h r xs refl in
+      let q' = record q { imm = r } in
+      (y, (q', (a, (record { out = rw (ready c q (e refl), ready c q' (e refl), i, run_parse, k) },
+        record { imm = refl; uses = grind_qf; phase = grind_qf })))))
+
+width : (sz : Size) → Width (min (Size-bits sz) 32)
+width = grind_qf
+
+signed : {n k : Nat} {v : Bits n}
+    → Width k
+    → Puts immSlots
+        (DecodeM.◌>>=◌ (DecodeM.parse (Parser.signed k)) λ x. DecodeM.pure (Bits.zext n x))
+        v
+        (EncField.signed k v)
+unfolding EncField.signed
+signed {n} {k} {v} w =
+    let r = parsed _ _ _ λ bs xs. signed_sound bs n k v xs w in
+    record { only = r.0; finds = Finds-map _ (◌≡ v) r.1 }
+
+pub Puts-bytes : {n : Nat} (v : Bits n) (k : n % 8 == 0 ≡ true)
+    → Puts immSlots (DecodeM.parse (Parser.unsigned n)) (Bits.zext 0x40 v) (EncField.unsigned v)
+unfolding EncField.unsigned
+Puts-bytes {n} v k =
+    let r =
+      parsed _ (◌≡ Bits.zext 64 v) (some (Bits.toBytes v))
+        λ bs xs e. (_, (cc (unsigned_sound bs n (eq_of_beq _ _ k) v), refl)) in
+    record { only = r.0; finds = r.1 }
+
+pub Puts-unsigned : {n : Nat} {v : Bits n} (k : n % 8 == 0 && n ≤ᵇ 0x40 ≡ true)
+    → Puts immSlots (DecField.unsigned n) v (EncField.unsigned v)
+unfolding DecField.unsigned
+Puts-unsigned {n} {v} k =
+    Puts-to (Puts-map _ (Puts-bytes v (and_left _ _ k))) (zext_zext n grind_qf v)
+
+pub Puts-imm8 : {v : Bits 8} → Puts immSlots DecField.imm8 v (EncField.imm8 v)
+unfolding DecField.imm8 EncField.imm8
+Puts-imm8 = Puts-unsigned refl
+
+pub Puts-offset : (k : Nat) {v : Bits 64}
+    → Width k
+    → Puts immSlots (DecodeM.parse (Parser.signed k)) v (EncField.signed k v)
+unfolding EncField.signed
+Puts-offset k {v} w =
+    let r = parsed _ _ _ λ bs xs. signed_sound bs 64 _ v xs w in
+    record { only = r.0; finds = Finds-mono _ _ r.1 λ y e. sym (zext_self 64 y) ∙ e }
+
+pub Puts-signedFor :
+    (sz : Size) {v : Bits 0x40} → Puts immSlots (DecField.signedFor sz) v (EncField.signedFor sz v)
+unfolding DecField.signedFor EncField.signedFor
+Puts-signedFor sz = Puts-offset _ (width sz)
+
+pub Puts-imm :
+    (sz : Size) {v : Bits (Size-bits sz)} → Puts immSlots (DecField.imm sz) v (EncField.imm sz v)
+unfolding DecField.imm DecField.signedFor EncField.imm
+Puts-imm sz = signed (width sz)
+
+pub Puts-signedImm8 : (sz : Size) {v : Bits (Size-bits sz)}
+    → Puts immSlots (DecField.signedImm8 sz) v (EncField.signedImm8 sz v)
+unfolding DecField.signedImm8 DecField.signedFor EncField.signedImm8
+Puts-signedImm8 sz = signed (width Size.b8)
+
+reach : (n r : Nat) (a b : Bool)
+    → (a ≡ true → n ≡ r)
+    → (b ≡ true → n % 8 ≡ n)
+    → Puts [] (DecField.reachable n) r (
+        Operands-join [ EncField.require a,
+          if b then Operands-blank else EncField.needing (Need.holds When.only64) ])
+unfolding rules sides Operands-merge DecField.reachable EncField.require EncField.impossible
+    Form.grants Form.meets
+reach n r true true x y =
+    Puts-of id [] search refl λ f c p k. Reads-to (Reads-map _ Reads-long) grind_qf
+reach n r _ _ x y =
+    Puts-of id [] grind_qf grind_qf
+      λ f c p k. Reads-to (Reads-map _ Reads-long) (grind_qf (k.needs _ ◌∈◌.head))
+
+pub Puts-is4 : {v : VReg} → Puts immSlots DecField.is4 v (EncField.is4 v)
+unfolding rules bits DecField.is4 DecField.vec EncField.is4
+Puts-is4 {v} =
+    Puts-to (Puts-map _ (Puts-bind _ Puts-imm8 (reach _ (Bits.toNat v) _ _ grind_qf grind_qf) refl))
+      (zext_self 5 v)
+
+pub Puts-imm6 : {v : Bits 6} → Puts immSlots DecSimdField.imm6 v (EncSimdField.imm6 v)
+unfolding bits DecSimdField.imm6 EncSimdField.imm6
+Puts-imm6 {v} = Puts-to (Puts-map _ Puts-imm8) (BitVec.ext _ _ (omega (BitVec.toNat_lt v)))
+
+control : {α : Type 0} (d : Choice) (used : Nat) (v : Byte) (g : Byte → α) {a : α}
+    → (v >>> used != 0 # 8 ≡ false) × (g v ≡ a)
+    → Puts immSlots
+        (DecodeM.◌>>=◌ (DecField.controlByte d used) λ x. DecodeM.pure (g x))
+        a
+        (EncField.imm8 v)
+unfolding rules monad DecField.controlByte DecodeM.reservedIf
+control d used v g k =
+    Puts-to (Puts-map g (Puts-then _ Puts-imm8 λ f c q _. record { out = rw k.0 })) k.1
+
+pub Puts-signedPredicate : {v : IntPredicate}
+    → Puts immSlots DecSimdField.signedPredicate v (EncSimdField.signedPredicate v)
+unfolding rules bits DecSimdField.signedPredicate DecSimdField.intPredicate
+    EncSimdField.signedPredicate
+Puts-signedPredicate {v = IntPredicate.below} = Puts-impossible refl
+Puts-signedPredicate {v = IntPredicate.belowOrEqual} = Puts-impossible refl
+Puts-signedPredicate {v = IntPredicate.above} = Puts-impossible refl
+Puts-signedPredicate {v = IntPredicate.aboveOrEqual} = Puts-impossible refl
+Puts-signedPredicate {v = IntPredicate.overlap} = Puts-impossible refl
+Puts-signedPredicate {v = IntPredicate.disjoint} = Puts-impossible refl
+Puts-signedPredicate {v = _} = control _ _ _ _ (refl, refl)
+
+pub Puts-unsignedPredicate : {v : IntPredicate}
+    → Puts immSlots DecSimdField.unsignedPredicate v (EncSimdField.unsignedPredicate v)
+unfolding rules bits DecSimdField.unsignedPredicate DecSimdField.intPredicate
+    EncSimdField.unsignedPredicate
+Puts-unsignedPredicate {v = IntPredicate.less} = Puts-impossible refl
+Puts-unsignedPredicate {v = IntPredicate.lessOrEqual} = Puts-impossible refl
+Puts-unsignedPredicate {v = IntPredicate.greater} = Puts-impossible refl
+Puts-unsignedPredicate {v = IntPredicate.greaterOrEqual} = Puts-impossible refl
+Puts-unsignedPredicate {v = IntPredicate.overlap} = Puts-impossible refl
+Puts-unsignedPredicate {v = IntPredicate.disjoint} = Puts-impossible refl
+Puts-unsignedPredicate {v = _} = control _ _ _ _ (refl, refl)
+
+str_bits : (c : Size16Down) (a : Aggregation) (p : Polarity) (out : StrOutput)
+    → (charBit c / 2 ≡ 0)
+      × (aggregationBits a ≡ aggregationBits a / 2 % 8 * 2)
+      × (polarityBits p ≡ polarityBits p / 16 % 4 * 16)
+      × (outputBit out ≡ outputBit out / 64 % 2 * 64)
+unfolding charBit aggregationBits polarityBits outputBit
+str_bits c a p out = (grind_qf, grind_qf, grind_qf, grind_qf)
+
+pub Puts-strControl :
+    {c : Size16Down} {l : StrLength} {a : Aggregation} {p : Polarity} (x y : StrOutput)
+    {out : StrOutput} (k : out ≡ (if outputBit out == 0 then x else y))
+    → Puts immSlots
+        (DecSimdField.strControl l x y)
+        (record { char = c; length = l; aggregation = a; polarity = p; output = out })
+        (EncSimdField.strControl
+          (record { char = c; length = l; aggregation = a; polarity = p; output = out }))
+unfolding bits DecSimdField.strControl EncSimdField.strControl
+Puts-strControl {c} {l} {a} {p} x y {out} k =
+    let (b₀, b₁, b₂, b₃) = str_bits c a p out in
+    let b = byte (charBit c + aggregationBits a + polarityBits p + outputBit out) in
+    let e₃ : (if Bits.bit b 6 then y else x) ≡ out = grind_qf in
+    let sign = if Bits.bit b 1 then Sign.signed else Sign.unsigned in
+    let e₀ : (if Bits.bit b 0 then Size16Down.b16 else Size16Down.b8) ≡ c =
+      unfold charBit in grind_qf in
+    let e₁ : byTwoBits b 2 equalAny (ranges sign) equalEach equalOrdered ≡ a =
+      unfold aggregationBits in grind_qf in
+    let e₂ : byTwoBits b 4 positive negative positive maskedNegative ≡ p =
+      unfold polarityBits in grind_qf in
+    Puts-to (Puts-map _ Puts-imm8)
+      λ i. record { char = e₀ i; length = l; aggregation = e₁ i; polarity = e₂ i; output = e₃ i }
+
+-- The reader may count on the encoding that is asked for unless `b`.
+look :
+    {α : Type 0} {a : α} (v : Byte) (k : Head → DecodeM α) (b : Bool) (n : Need)
+    (ok : Encoding → Bool)
+    → Only [] (EncField.needing n)
+    → ((d : Dialect) (f : Form) → Form.grants d f n ≡ ok f.variant.encoding)
+    → ((h : Head) → b || ok h.encoding ≡ true → Puts immSlots (k h) a (EncField.imm8 v))
+    → Puts immSlots
+        (DecodeM.◌>>=◌ DecodeM.head k)
+        a
+        (Operands-join [ if b then Operands-blank else EncField.needing n, EncField.imm8 v ])
+unfolding rules sides Ctx-stateWith Form.head
+look v k b n ok l g h =
+    let (x, y) = seen b in
+    let r = (Puts-last (Puts-imm8 {v = v})).only in
+    record {
+      only = Only-both x r refl;
+      finds = Finds-bind k _ _ y (λ a e. (Puts-last (h a e)).finds) x r refl;
+    }
+  where
+    seen : (b : Bool)
+        → let o = if b then Operands-blank else EncField.needing n in
+          Only [] o × Finds [] DecodeM.head (λ h. b || ok h.encoding ≡ true) o
+    seen true =
+        (search, Finds-of _ [] refl λ f c p x. (_, (p.phase, (refl, (Reads-head, grind_qf)))))
+    seen false = (l,
+        Finds-of _ [] refl
+          λ f c p x. (_, (p.phase, (sym (g c.d f) ∙ x.needs _ ◌∈◌.head, (Reads-head, grind_qf)))))
+
+predicate_back : (q : FloatPredicate)
+    → let b = byte (EncSimdField.predicateCode q) in
+      ((b >>> 5 != 0 # 8 ≡ false) × (DecSimdField.FloatPredicate-ofByte b ≡ q))
+      × (EncSimdField.predicateCode q <ᵇ 8 ≡ true
+          → (b >>> 3 != 0 # 8 ≡ false) × (DecSimdField.FloatPredicate-ofByte (b &&& 7 # 8) ≡ q))
+unfolding bits BitVec.◌&&&◌ flag EncSimdField.predicateCode EncSimdField.signals
+    DecSimdField.FloatPredicate-ofByte
+predicate_back q = ((grind_qf, grind_qf), grind_qf)
+
+pub Puts-floatPredicate : {v : FloatPredicate}
+    → Puts immSlots DecSimdField.floatPredicate v (EncSimdField.floatPredicate v)
+unfolding sides Form.grants DecSimdField.floatPredicate EncSimdField.floatPredicate
+Puts-floatPredicate {v} =
+    look _ _ _ _ (◌!= Encoding.legacy) search (λ _ _. refl)
+      λ h e.
+        by_cases (h.encoding == Encoding.legacy)
+          (λ y. rw y (control _ _ _ _ ((predicate_back v).1 grind_qf)))
+          λ y. rw y (control _ _ _ _ (predicate_back v).0)
+
+grid_back : (g : RoundGrid) (scales : Bool)
+    → g.places == 0 # 4 || scales ≡ true
+    → let b =
+        byte (16 * Bits.toNat g.places + 8 * flag (EncSimdField.suppresses g.inexact))
+        + EncField.modeByte g.mode in
+      (b >>> (if scales then 8 else 4) != 0 # 8 ≡ false)
+      × ((if scales then Bits.slice b 4 4 else 0 # 4) ≡ g.places)
+      × (DecField.modeIn b ≡ g.mode)
+      × ((if Bits.bit b 3 then Inexact.suppressed else Inexact.reported) ≡ g.inexact)
+unfolding bits BitVec.add flag EncSimdField.suppresses DecField.modeIn EncField.modeByte
+    RoundMode-toBits RoundMode-ofBits
+grid_back g s k =
+    (grind_qf, BitVec.ext _ _ (grind_qf (BitVec.toNat_lt g.places)), grind_qf, grind_qf)
+
+pub Puts-grid :
+    (p : Precision) {g : RoundGrid} → Puts immSlots (DecSimdField.grid p) g (EncSimdField.grid p g)
+unfolding rules sides bits Form.grants DecSimdField.grid EncSimdField.grid EncField.encoding
+    EncSimdField.suppresses
+Puts-grid Precision.bfloat16 {g} =
+    let e : Bits.slice (byte (16 * Bits.toNat g.places)) 4 4 ≡ g.places =
+      BitVec.ext _ _ (omega (BitVec.toNat_lt g.places)) in
+    Puts-bind _ Puts-imm8 ((Steps-doneIf grind_qf).out refl) refl
+Puts-grid _ {g} =
+    look _ _ _ _ (◌== Encoding.evex) search (λ _ _. refl)
+      λ h e.
+        let (x, y, z, w) = grid_back g _ e in
+        control _ _ _ _ (x, λ i. record { places = y i; mode = z i; inexact = w i })
+
+pub Puts-getmantOp : {i : Interval} {s : SignKept} {n : Negatives}
+    → Puts immSlots DecSimdField.getmantOp
+        (FloatUnaryOp.getmant i s n)
+        (EncSimdField.getmantOp i s n)
+unfolding bits DecSimdField.getmantOp EncSimdField.getmantOp EncSimdField.intervalBits
+    EncSimdField.signBit EncSimdField.negativesBit
+Puts-getmantOp = control _ _ _ _ grind_qf
+
+pub Puts-rangeOp : {o : RangeOp} {s : RangeSign}
+    → Puts immSlots DecSimdField.rangeOp (FloatBinaryOp.range o s) (EncSimdField.rangeOp o s)
+unfolding bits DecSimdField.rangeOp DecSimdField.selection EncSimdField.rangeOp
+    EncSimdField.minmaxOp EncSimdField.rangeBits EncSimdField.rangeSignBits EncSimdField.nanBit
+Puts-rangeOp = control _ _ _ _ grind_qf
+
+pub Puts-minmaxOp : {o : RangeOp} {s : RangeSign} {r : NanRule}
+    → Puts immSlots DecSimdField.minmaxOp (FloatBinaryOp.minmax o s r) (EncSimdField.minmaxOp o s r)
+unfolding bits DecSimdField.minmaxOp DecSimdField.selection EncSimdField.minmaxOp
+    EncSimdField.rangeBits EncSimdField.rangeSignBits EncSimdField.nanBit
+Puts-minmaxOp = control _ _ _ _ grind_qf
+
+pub Puts-sha1Stage :
+    {v : Sha1Stage} → Puts immSlots DecSimdField.sha1Stage v (EncSimdField.sha1Stage v)
+unfolding bits DecSimdField.sha1Stage EncSimdField.sha1Stage
+Puts-sha1Stage {v = Sha1Stage.first} = Puts-map _ Puts-imm8
+Puts-sha1Stage {v = _} = Puts-map _ Puts-imm8
+
+pub modeIn_modeByte : (mode : Option RoundMode) → DecField.modeIn (EncField.modeByte mode) ≡ mode
+unfolding bits DecField.modeIn EncField.modeByte RoundMode-toBits RoundMode-ofBits
+modeIn_modeByte = grind_qf
+
+pub size_bytes : (sz : Size) → Size-bits sz % 8 == 0 && Size-bits sz ≤ᵇ 0x40 ≡ true
+size_bytes = grind_qf

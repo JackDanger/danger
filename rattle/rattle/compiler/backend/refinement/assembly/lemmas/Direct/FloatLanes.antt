@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model's function for each lane is ours, under the default controls.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from Rattle.assembly_theory.specs.Direct use
+    conversion, float_op, float_predicate, fma_op, fma_order, round_mode
+from Rattle.assembly_theory.specs.Lemmas.Direct.Lengths use wraps
+from Rattle.assembly_theory.specs.Lemmas.Floats use
+    arithmetic-eq, converted-eq, from_integer-eq, fusing-eq, truncated-eq, unary-eq
+from Rattle.assembly_theory.specs.Lemmas.Numbers use Fits
+from Rattle.x64.specs.Floats use to_whole
+use RattleAssembly.Floats as F
+from RattleAssembly.Forms use has_unary_form
+from RattleAssembly.Operands use Width, invert, size_of, width32, width64
+use RattleIeee.Arithmetic
+use RattleIeee.Compare
+from RattleIeee.Float use Float, Format
+from RattleLemmas.Widths use w32
+from RattleX86Floats.Formats use default_controls, layout_of, precision_of
+from RattleX86Floats.Proofs.Comparisons use IsOutcome-compared
+from RattleX86Floats.Proofs.Conversions use
+    toNat-converted_float, toNat-converted_fromInt, toNat-converted_toInt
+from RattleX86Floats.Proofs.Exact use Denotes-negate, nearest-mulAdd
+from RattleX86Floats.Proofs.Operations use
+    rounds_once, toNat-FloatOp-apply, toNat-round_whole, toNat-sqrt
+from RattleX86Floats.Proofs.Patterns use Denotes-unpack
+from RattleX86Floats.Values use Denotes, nearest_float
+from RattleX86Words.Proofs.Words use toNat-zero
+from X86.Arith.Convert use Conversion-apply
+from X86.Arith.FloatArith use
+    FloatOp-apply, FloatPredicate-apply, FmaOp-apply, FmaOp-exact, FmaOrder-apply, LaneFn,
+    squareRoot
+from X86.Arith.FloatCompare use FloatPredicate-answer, FloatPredicate-bit
+use X86.Arith.Ieee as Chip
+from X86.Arith.Ieee use eqFloatOrder
+from X86.Base.Bits use Bits, ofBool, sext, toNat
+use X86.Base.Size as Z
+from X86.Init use ◌==◌
+use X86.Insn.Simd.SimdMath
+from X86.State.Mxcsr use Mxcsr, RoundMode
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt
+from X86.Syntax.LaneSize use Conversion-source, Conversion-target
+use X86.Syntax.Simd as S
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub lane_fn : F.OnFloats → (p : S.Precision) → LaneFn p
+lane_fn (F.test t) p = FloatPredicate-apply (float_predicate t) p
+lane_fn (F.fused a b roles) p = FmaOrder-apply (fma_op a b) p (fma_order roles)
+lane_fn o p = FloatOp-apply p (float_op o)
+
+abbrev pub width_of : Width → ℕ
+width_of w = Chip.FloatFormat-width (layout_of (F.format_of w))
+
+abbrev pub Lane : Width → Type 0
+Lane w = Bits (width_of w)
+
+fits : (w : Width) (x : Lane w) → Fits (size_of w) (toNat x)
+fits width32 = toNat_lt
+fits width64 = toNat_lt
+
+answers : (t : F.Test) (order : Chip.FloatOrder) (x y : Float)
+    → (order == Chip.less) ≡ Compare.lt x y
+    → (order == Chip.equal) ≡ Compare.eq x y
+    → FloatPredicate-answer (float_predicate t) order ≡ F.passes t x y
+unfolding FloatPredicate-answer
+answers F.equal _ _ _ _less _equal = grind_qf
+answers _ _ _ _ _less _equal = grind_qf
+
+spread : (w : Width) (it : Bool)
+    → toNat (sext (width_of w) (ofBool 1 it)) ≡ cond it (invert (size_of w) 0) 0
+unfolding BitVec.toNat BitVec.ofNat BitVec.ofInt BitVec.toInt BitVec.signExtend sext ofBool
+spread width32 true = refl
+spread width64 true = refl
+spread _ _ = refl
+
+mod _ (w : Width) (control : Mxcsr) where
+  abbrev f : Format
+  f = F.format_of w
+
+  pub test-eq : (t : F.Test) (x y : Lane w)
+      → (FloatPredicate-bit
+          (float_predicate t)
+          (layout_of (F.format_of w))
+          (default_controls control)
+          x y).value
+        ≡ ofBool 1 (F.passes t (F.value w (toNat x)) (F.value w (toNat y)))
+  unfolding FloatPredicate-bit
+  test-eq t x y =
+      let order = IsOutcome-compared f control x y in
+      ap (ofBool 1) (answers t _ (F.value w (toNat x)) (F.value w (toNat y)) order.less order.equal)
+
+  is_exact : (p t : Bool) {a b c : Chip.FloatValue} {x y z : Float}
+      → Denotes f a x
+      → Denotes f b y
+      → Denotes f c z
+      → nearest_float f (FmaOp-exact (layout_of f) RoundMode.nearest a b c (fma_op p t))
+        ≡ Arithmetic.mul_add f (F.neg_if p x) y (F.neg_if t z)
+  unfolding FmaOp-exact
+  is_exact false false a b c = nearest-mulAdd a b c
+  is_exact false true a b c = nearest-mulAdd a b (Denotes-negate c)
+  is_exact true false a b c = nearest-mulAdd (Denotes-negate a) b c
+  is_exact true true a b c = nearest-mulAdd (Denotes-negate a) b (Denotes-negate c)
+
+  fuses : (p t : Bool) (x y z : Lane w)
+      → toNat (FmaOp-apply (fma_op p t) (layout_of f) (default_controls control) x y z).value
+        ≡ F.fusing p t w (toNat x) (toNat y) (toNat z)
+  unfolding FmaOp-apply Chip.ternary
+  fuses p t x y z =
+      let denotes = Denotes-unpack f RoundMode.nearest control in
+      rounds_once f control [ x, y, z ] (is_exact p t (denotes x) (denotes y) (denotes z))
+      ∙ fusing-eq p t w _ _ _ (fits w x) (fits w y) (fits w z)
+
+  pub lane_fn-eq : (o : F.OnFloats) (old x y : Lane w)
+      → toNat (lane_fn o (precision_of (F.format_of w)) (default_controls control) old x y).value
+        ≡ F.on_floats o w (toNat old) (toNat x) (toNat y)
+  unfolding FloatPredicate-apply FmaOrder-apply
+  lane_fn-eq (F.test t) _ x y =
+      ap (λ (it : Bits 1). toNat (sext (width_of w) it)) (test-eq t x y) ∙ spread w _
+  lane_fn-eq (F.fused p t F.roles132) old x y = fuses p t old y x
+  lane_fn-eq (F.fused p t F.roles213) old x y = fuses p t x old y
+  lane_fn-eq (F.fused p t F.roles231) old x y = fuses p t x y old
+  lane_fn-eq o old x y =
+      toNat-FloatOp-apply f control (float_op o) old x y
+      ∙ arithmetic-eq w (toNat old) _ _ (fits w x) (fits w y) o refl
+
+  abbrev pub IsUnary : LaneFn (precision_of (F.format_of w)) → F.OfFloat → Type 0
+  IsUnary theirs o =
+      (old x y : Lane w)
+      → toNat (theirs (default_controls control) old x y).value ≡ F.of_float o w (toNat y)
+
+  pub root-eq : IsUnary (squareRoot (precision_of (F.format_of w))) F.root
+  unfolding squareRoot
+  root-eq _ _ y =
+      toNat-sqrt f control y ∙ unary-eq w (Arithmetic.sqrt f) (λ _ _ _. refl) _ (fits w y)
+
+  pub whole-eq : (way : Arithmetic.Rounding)
+      → has_unary_form (F.whole way) ≡ true
+      → IsUnary
+          (SimdMath.FloatUnaryOp-lane
+            (to_whole (round_mode way))
+            (precision_of (F.format_of w))
+            false)
+          (F.whole way)
+  unfolding SimdMath.FloatUnaryOp-lane
+  whole-eq Arithmetic.ties_away never _ _ _ = absurd (cc only never)
+  whole-eq way _ _ _ y =
+      toNat-round_whole f control (round_mode way) _ (toNat-zero 4) refl y
+      ∙ unary-eq w (Arithmetic.to_whole way f) (λ _ _ _. refl) _ (fits w y)
+
+abbrev pub is_conversion : F.OfFloat → Bool
+is_conversion F.root = false
+is_conversion (F.whole _) = false
+is_conversion _ = true
+
+pub converts-eq : (o : F.OfFloat) (w : Width)
+    → is_conversion o ≡ true
+    → (control : Mxcsr) (x : Bits (Z.bits (Conversion-source (conversion o w))))
+    → let width = Z.bits (Conversion-target (conversion o w)) in
+      toNat (Conversion-apply (default_controls control) width x (conversion o w)).value
+      ≡ F.of_float o w (toNat x) % 2 ^ width
+unfolding Conversion-source Conversion-target
+converts-eq F.from_integer width32 _ control x =
+    wraps _
+      (toNat-converted_fromInt control (F.format_of width32) _ w32 x ∙ from_integer-eq width32 _)
+converts-eq F.to_integer width32 _ control x =
+    toNat-converted_toInt control (F.format_of width32) _ w32 x
+    ∙ truncated-eq (F.value width32 (toNat x))
+converts-eq F.to_other_width width32 _ control x =
+    wraps _ (toNat-converted_float control (F.format_of width64) x ∙ converted-eq width32 _)
+converts-eq F.from_integer width64 _ control x =
+    wraps _
+      (toNat-converted_fromInt control (F.format_of width64) _ w32 x ∙ from_integer-eq width64 _)
+converts-eq F.to_integer width64 _ control x =
+    toNat-converted_toInt control (F.format_of width64) _ w32 x
+    ∙ truncated-eq (F.value width64 (toNat x))
+converts-eq F.to_other_width width64 _ control x =
+    wraps _ (toNat-converted_float control (F.format_of width32) x ∙ converted-eq width64 _)
+converts-eq _ _ never _ _ = absurd (cc only never)

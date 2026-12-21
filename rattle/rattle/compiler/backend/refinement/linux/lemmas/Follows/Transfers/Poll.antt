@@ -1,0 +1,221 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Storing the last two bytes of each of `poll`'s entries is like storing the whole entry.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Ask use part_of
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Gather use AreWithin, answers_from, poll_target
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Reply use ArePlain, StandFor, each_fits
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Scatter use
+    AreInside, AreLow, all_scattered, scattered
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use
+    length_of_bytes_in, length_of_numbers, numbers_are_bytes, offset_address, same_length
+from Rattle.linux.specs.Lemmas.Operands use Room
+from Rattle.linux.specs.Observe use numbers, with_answers
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use all
+from RattleLists.Cases use both_true, both_true as and_right, by_test
+from RattleThreads.Buffers use Holds
+from RattleThreads.Kernel use bytes_in, filled_with, in_ranges
+from X86.Base.Bits use Byte, ofNat, toNat
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Linux.External.Marshal use OutBuffer, OutBuffer-fits, totalSize
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from native.Bool use eqb, ltb
+from native.List use get_or, length
+from std.Bool use cond, false≢true, true
+from std.List use List, [], drop, map, take, ◌++◌, ◌∷◌
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub answering : (entries : List ℕ) (outputs : List (List ℕ)) → List (List ℕ)
+answering entries outputs = map (with_answers entries) (take 1 outputs) ++ drop 1 outputs
+
+answer_is_at : (start : U64) (index base : ℕ)
+    → toNat start + 8 * index ≡ base
+    → base + 6 < 2 ^ 64
+    → toNat (BitVec.add start (ofNat 64 (8 * index + 6))) ≡ base + 6
+answer_is_at start index _ is_at is_low =
+    omega only (is_at, offset_address start (8 * index + 6) (omega only (is_at, is_low)))
+
+mod _ (address : ℕ) where
+  -- The byte at the address, once these are stored.
+  abbrev put : (bytes : List ℕ) (start old : ℕ) → ℕ
+  put [] _ old = old
+  put (first ∷ rest) start old = cond (eqb address start) first (put rest (suc start) old)
+
+  as_put : (bytes : List ℕ) (start old : ℕ)
+      → cond (in_range (range start (length bytes)) address) (get_or bytes (address - start) 0) old
+        ≡ put bytes start old
+  as_put [] _ _ = grind_qf
+  as_put (_ ∷ rest) start old =
+      by_test (ltb start address)
+        (λ later.
+          let offset : address - start ≡ suc (address - suc start) = grind_qf only later in
+          rw offset (grind_qf only (later, as_put rest (suc start) old)))
+        λ earlier.
+          let offset : address - start ≡ 0 = grind_qf only earlier in
+          rw offset (grind_qf only (earlier, as_put rest (suc start) old))
+
+  put_before : (bytes : List ℕ) (start old : ℕ) → address < start → put bytes start old ≡ old
+  put_before [] _ _ _ = refl
+  put_before (_ ∷ rest) start old below =
+      grind_qf only (below, put_before rest (suc start) old omega)
+
+  put_again : (memory : ℕ → ℕ) (start size old : ℕ)
+      → (start ≤ address → address < start + size → memory address ≡ old)
+      → put (bytes_in memory start size) start old ≡ old
+  put_again _ _ zero _ _ = refl
+  put_again memory start (suc size) old same =
+      grind_qf only (same, put_again memory (suc start) size old λ above below. same omega omega)
+
+  is_answered :
+      (start : U64) (index count base : ℕ) (entries : List ℕ) (bytes : List Byte) (old : ℕ → ℕ)
+      → toNat start + 8 * index ≡ base
+      → base + 8 * count < 2 ^ 64
+      → length entries ≡ 8 * count
+      → List.length bytes ≤ 2 * count
+      → (base ≤ address → put entries base (old address) ≡ old address)
+      → scattered (answers_from start index count) bytes old address
+        ≡ put (with_answers entries (numbers bytes)) base (old address)
+  is_answered _ _ zero _ _ [] _ _ _ _ _ _ = refl
+  is_answered _ _ zero _ _ (_ ∷ _) _ _ _ _ never _ = absurd (omega only never)
+  is_answered start index (suc count) base (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ rest) [] old is_at
+        is_low is_long few same =
+      let next = suc (suc (suc (suc (suc (suc (suc (suc base))))))) in
+      let new = scattered (answers_from start index 1) [] old in
+      let first : new address ≡ put (numbers []) (base + 6) (old address) =
+        as_put (numbers []) _ (old address)
+        ∙ ap (λ own. put (numbers []) own (old address))
+            (answer_is_at start index base is_at (omega only is_low)) in
+      is_answered start (suc index) count next rest [] new (omega only is_at) (omega only is_low)
+        (omega only is_long) (omega only few) (λ above. grind_qf only (above, same, first))
+      ∙ grind_qf only (first, same, put_before (with_answers rest (numbers [])) next (new address))
+  is_answered start index (suc count) base (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ rest) [ low ] old is_at
+        is_low is_long few same =
+      let next = suc (suc (suc (suc (suc (suc (suc (suc base))))))) in
+      let new = scattered (answers_from start index 1) [ low ] old in
+      let first : new address ≡ put (numbers [ low ]) (base + 6) (old address) =
+        as_put (numbers [ low ]) _ (old address)
+        ∙ ap (λ own. put (numbers [ low ]) own (old address))
+            (answer_is_at start index base is_at (omega only is_low)) in
+      is_answered start (suc index) count next rest [] new (omega only is_at) (omega only is_low)
+        (omega only is_long) (omega only few) (λ above. grind_qf only (above, same, first))
+      ∙ grind_qf only (first, same, put_before (with_answers rest (numbers [])) next (new address))
+  is_answered start index (suc count) base (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ rest)
+        (low ∷ high ∷ later) old is_at is_low is_long few same =
+      let next = suc (suc (suc (suc (suc (suc (suc (suc base))))))) in
+      let new = scattered (answers_from start index 1) [ low, high ] old in
+      let first : new address ≡ put (numbers [ low, high ]) (base + 6) (old address) =
+        as_put (numbers [ low, high ]) _ (old address)
+        ∙ ap (λ own. put (numbers [ low, high ]) own (old address))
+            (answer_is_at start index base is_at (omega only is_low)) in
+      is_answered start (suc index) count next rest later new (omega only is_at) (omega only is_low)
+        (omega only is_long) (omega only few) (λ above. grind_qf only (above, same, first))
+      ∙ grind_qf only
+          (first, same, put_before (with_answers rest (numbers later)) next (new address))
+  is_answered _ _ (suc _) _ _ _ _ _ _ never _ _ = absurd (omega only never)
+
+answers_fit : (count : ℕ) (entries answers : List ℕ)
+    → length entries ≡ 8 * count
+    → length answers ≤ 2 * count
+    → (all (λ n. ltb n 256) entries ≡ true) × (all (λ n. ltb n 256) answers ≡ true)
+    → length (with_answers entries answers) ≤ 8 * count
+      × (all (λ n. ltb n 256) (with_answers entries answers) ≡ true)
+answers_fit _ _ [] _ _ _ = (omega, refl)
+answers_fit zero _ (_ ∷ _) _ never _ = absurd (omega only never)
+answers_fit (suc _) (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) [ _ ] _ _ small =
+    (omega, grind_qf only small)
+answers_fit (suc count) (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ rest) (_ ∷ _ ∷ later) is_long few small =
+    let next =
+      answers_fit count rest later (omega only is_long) (omega only few) (grind_qf only small) in
+    (omega only next.0, grind_qf only (small, next.1))
+answers_fit (suc _) _ _ never _ _ = absurd (omega only never)
+
+size_of_answers :
+    (start : U64) (index count : ℕ) → totalSize (answers_from start index count) ≡ 2 * count
+unfolding totalSize
+size_of_answers _ _ zero = refl
+size_of_answers start index (suc count) = omega only (size_of_answers start (suc index) count)
+
+mod _ (start : U64) (count : ℕ) where
+  are_few : (result : U64) (bytes : List Byte)
+      → OutBuffer-fits (poll_target start count) result bytes ≡ true
+      → List.length bytes ≤ 2 * count
+  unfolding OutBuffer-fits
+  are_few _ _ fits = grind_qf only (fits, size_of_answers start 0 count)
+
+  mod _ (filled : List Range) (is_low : AreLow filled)
+      (within : AreWithin [ range (toNat start) (count * 8) ] filled) where
+    is_filled : (address : ℕ)
+        → toNat start ≤ address × address < toNat start + 8 * count
+        → in_ranges filled address ≡ true
+    is_filled address here = within address (grind_qf only here)
+
+    answers_are_inside : (index left : ℕ) (others : List Buffer)
+        → index + left ≡ count
+        → AreInside filled others
+        → AreInside filled (answers_from start index left ++ others)
+    answers_are_inside _ zero _ _ inside = inside
+    answers_are_inside index (suc left) others is_all inside =
+        let base = toNat start + (8 * index + 6) in
+        let low = is_low base (is_filled base (omega, omega only is_all)) in
+        let place = offset_address start (8 * index + 6) (omega only low) in
+        (record {
+          writes = refl;
+          starts_low = omega only (place, low);
+          within = λ address here. is_filled address (grind_qf only (here, place, is_all));
+        },
+          answers_are_inside (suc index) left others (omega only is_all) inside)
+
+    pub with_entries :
+        {rooms : List (Room U64)} {targets : List OutBuffer} (memory : ℕ → ℕ) (sent : List Byte)
+        → 0 < count
+        → numbers sent ≡ bytes_in memory (toNat start) (count * 8)
+        → ArePlain filled rooms targets
+        → StandFor filled
+            (λ old. Holds old (part_of filled memory))
+            (answering (bytes_in memory (toNat start) (count * 8)))
+            (record { start = start; size = count * 8; least = λ _. 0 } ∷ rooms)
+            (poll_target start count ∷ targets)
+    with_entries {targets} memory sent has_one is_sent later =
+        let base = toNat start in
+        let entries = bytes_in memory base (count * 8) in
+        let is_long : length entries ≡ 8 * count =
+          omega only (length_of_bytes_in memory base (count * 8)) in
+        let last = base + 8 * count - 1 in
+        let low = is_low last (is_filled last (omega only has_one, omega only has_one)) in
+        record {
+          are_inside = answers_are_inside 0 count _ omega later.are_inside;
+          fills = λ result. elim [
+            | [] ↦ λ never. absurd (false≢true never)
+            | bytes ∷ written ↦ λ do_fit.
+                let here = OutBuffer-fits (poll_target start count) result bytes in
+                let others = each_fits result targets written in
+                let few = are_few result bytes ((both_true here others do_fit).0) in
+                let next = later.fills result written ((and_right here others do_fit).1) in
+                let shown = with_answers entries (numbers bytes) in
+                let fit =
+                  answers_fit count entries (numbers bytes) is_long
+                    (omega only (few, same_length bytes, length_of_numbers bytes))
+                    (rw is_sent at (numbers_are_bytes sent), numbers_are_bytes bytes) in
+                record {
+                  fits = grind_qf only (fit, next.fits);
+                  is_enough = λ succeeds. grind_qf only (next.is_enough succeeds);
+                  is_stored = λ old holds.
+                      let whole = filled_with [ range base (count * 8) ] [ shown ] old in
+                      let same : scattered (answers_from start 0 count) bytes old ≡ whole =
+                        fun_ext λ address.
+                          is_answered address start 0 count base entries bytes old omega
+                            (omega only low) is_long few
+                            (λ _.
+                              put_again address memory base (count * 8) (old address) λ above below.
+                                let inside = is_filled address (above, omega only below) in
+                                sym (holds address (memory address) (rw inside)))
+                          ∙ sym (as_put address shown base (old address)) in
+                      ap (all_scattered (List.zip targets written)) same ∙ next.is_stored whole tt;
+                }
+          ];
+        }

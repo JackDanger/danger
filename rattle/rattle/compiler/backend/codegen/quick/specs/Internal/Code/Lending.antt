@@ -1,0 +1,145 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which of the specializer's values the program still has, at each position of its code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.types use from_code-Owner as Owner
+from Rattle.flat_rules.specs.Reading.Known use Mark, lasting_among
+from Rattle.o3_tracking.specs.Shared.Loans use Loan, Loans, Source, buffer, caller, memory
+from Rattle.specializer_rules.specs.Source use closes
+from RattleLanguage.Options use any
+from RattleSpecializer.Code use Instruction, Op, indices
+from RattleSpecializer.Meaning use Frame, Ready, at, local_of, operands_of, variable
+from RattleTables.Table use gather
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- What the reader ends up with for each position.
+pub record Plan : Type 0 where
+  pub is_made : (position : ℕ) → Bool
+  pub owner : (position : ℕ) → Owner
+  pub words : List ℕ
+
+abbrev pub is_own : Owner → Bool
+is_own (Owner.Itself _) = true
+is_own _ = false
+
+-- Nothing else writes where it is.
+abbrev pub is_private : Owner → Bool
+is_private (Owner.Short _ _) = true
+is_private (Owner.Caller _) = true
+is_private owner = is_own owner
+
+abbrev pub made_by : Owner → Mark
+made_by (Owner.Itself objects) = lasting_among objects
+made_by (Owner.Short object _) = record {
+  objects = suc object;
+  inner = object;
+  rooms = [];
+  shares = false;
+}
+made_by (Owner.Caller _) = record (lasting_among 0) { shares = true }
+made_by _ = lasting_among 0
+
+abbrev pub may_write : Op → Bool
+may_write Op.store = true
+may_write Op.call = true
+may_write Op.other = true
+may_write Op.end_storage = true
+may_write _ = false
+
+-- The code may not go straight on.
+abbrev pub turns : Op → Bool
+turns Op.loop = true
+turns Op.return = true
+turns _ = false
+
+-- The start of what it ends.
+abbrev pub ended_by : Instruction → List ℕ
+ended_by row = cond (closes row.op) [ row.c ] []
+
+mod _ (frame : Frame) where
+  abbrev pub positions : List ℕ
+  positions = indices 0 (length frame.listing)
+
+  abbrev pub uses : (position value : ℕ) → Bool
+  uses position value =
+      ltb value (2 ^ 31) && any (eqb value) (operands_of frame (at frame position))
+
+  abbrev pub named_by : Instruction → List ℕ
+  named_by row = operands_of frame row ++ ended_by row
+
+  abbrev pub names : (position value : ℕ) → Bool
+  names position value = ltb value (2 ^ 31) && any (eqb value) (named_by (at frame position))
+
+  abbrev pub last_before : (value bound : ℕ) → ℕ
+  last_before _ zero = 0
+  last_before value (suc position) =
+      cond (names position value) position (last_before value position)
+
+  abbrev pub last_use : (value : ℕ) → ℕ
+  last_use value = last_before value (length frame.listing)
+
+  -- Up to where it stays in this owner's memory.
+  abbrev pub deadline : (value : ℕ) → Owner → ℕ
+  deadline _ (Owner.Short _ until) = until
+  deadline _ (Owner.Caller until) = until
+  deadline value _ = last_use value
+
+  -- The place of this folded address reads the value.
+  abbrev pub is_under : (fuel address value : ℕ) → Bool
+  is_under zero _ _ = false
+  is_under (suc fuel) address value =
+      (at frame address).folds
+      && ((uses address value && ltb value address)
+          || (uses address (at frame address).a
+              && ltb (at frame address).a address
+              && is_under fuel (at frame address).a value))
+
+  abbrev pub needs : Ready → (value other : ℕ) → Bool
+  needs ready value other = ready other && (eqb other value || is_under other other value)
+
+  -- A name for a folded address, which has no local.
+  abbrev pub shadow : (position : ℕ) → ℕ
+  shadow position = length frame.types + position
+
+  abbrev pub source_of : Owner → Source
+  source_of (Owner.Variable number) = buffer (variable frame number)
+  source_of Owner.Program = memory
+  source_of _ = caller
+
+  abbrev pub is_whole : Owner → Bool
+  is_whole Owner.Program = false
+  is_whole _ = true
+
+  mod _ (plan : Plan) where
+    abbrev pub loan_of : (position : ℕ) → Loan
+    loan_of position = record {
+      local = cond (at frame position).folds (shadow position) (local_of frame position);
+      source = source_of (plan.owner position);
+      is_whole = is_whole (plan.owner position);
+    }
+
+    abbrev pub lasts : (value here : ℕ) → Bool
+    lasts value here = is_own (plan.owner value) || leb here (deadline value (plan.owner value))
+
+    abbrev pub is_lent : Ready → (here value : ℕ) → Bool
+    is_lent ready here value =
+        plan.is_made value && any (needs ready value) positions && lasts value here
+
+    abbrev pub loans_at : Ready → (here : ℕ) → Loans
+    loans_at ready here =
+        gather (λ value. cond (is_lent ready here value) [ loan_of value ] []) positions
+
+  -- Up to here, no loop starts and nothing is written where the result goes.
+  abbrev pub IsQuiet : (until : ℕ) → Type 0
+  IsQuiet until = (position : ℕ) → position ≤ suc until → turns (at frame position).op ≡ false
+
+  -- Up to its last use, no instruction does this.
+  abbrev pub IsSpared : (value : ℕ) (does : (position : ℕ) → Bool) → Type 0
+  IsSpared value does =
+      (position : ℕ) → (value < position) × (position < last_use value) → does position ≡ false

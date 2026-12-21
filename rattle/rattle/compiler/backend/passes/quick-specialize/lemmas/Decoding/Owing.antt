@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is left to do at a frame finishes the statement or the body that made the frame.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.mir.specs.Bodies use Body
+from Rattle.specializer.specs.Internal.Decoding use Claim, Extended, IsFairValue, SameCounts, Step
+from Rattle.specializer.specs.Internal.Nested.Reading use
+    Achieves, Both, ByArm, ByArms, ByJoining, ByReading, CanOpenArm, CanRead, Reads, ReadsAll, both,
+    names, reader, reading
+from Rattle.specializer.specs.Lemmas.Building use forgets_no_variable
+from Rattle.specializer.specs.Lemmas.Decoding.Enclosing use
+    Forked, can_end_arm, can_open_arm, ends_switch, opens_arm, reads_in_arm
+from Rattle.specializer.specs.Lemmas.Decoding.Extending use
+    anywhere, can_read, continues_then, no_value, stays, then
+from Rattle.specializer.specs.Lemmas.Decoding.Forking use
+    Forking, IsTest, Tests, closes_fork, reads_arm, reads_fork
+from Rattle.specializer.specs.Lemmas.Decoding.Leaving use
+    ReadsUpTo, reads_one_more, reads_the_rest, reads_until_it_stops
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.DecodeDecoder use Decoder
+from Rattle.specializer.specs.Types.DecodeStatementsReader use Reader
+from Rattle.specializer.types use builder-Arms as Arms, decode-statements-Frame as Frame
+from Rattle.specializer_rules.specs.Decoded use arm_count, nth_arm
+from Rattle.stack.specs.Lemmas.Contracts use goes_borrowed, goes_on_borrowed
+from Rattle.stack.specs.Machine use Goes, GoesOn
+from Rattle.stack.types use step-Step as Next
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use ◌⨾◌
+from native.List use length
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## Bodies
+
+pub can_read_on : {old now : Both} {P : Claim} → CanRead old → Achieves old now P → CanRead now
+can_read_on ready so_far = record {
+  can = can_read ready.can so_far.whole.continues so_far.targets;
+  marks = omega only (ready.marks, so_far.counts);
+}
+
+-- The builder is left as it is.
+pub in_place : {b : Builder} {d later : Decoder} {P : Claim}
+    → CanRead (b, d)
+    → (later.targets ≡ d.targets) × (later.is_read_late ≡ d.is_read_late)
+    → Step Unit Unit b b d later P
+    → Achieves (b, d) (b, later) P
+in_place {b} ready (targets, marks) step = record {
+  whole = stays [] ready.can.0 (no_value b);
+  targets = targets;
+  counts = (refl, ap length marks);
+  step = step;
+}
+
+mod _ {old now : Both} {whole : Mir.Body} where
+  pub one_more : {new : Both} (s : Mir.Statement) (rest : Mir.Body)
+      → Achieves old now (ReadsUpTo old.1.targets whole (s ⨾ rest))
+      → (old.0.is_reachable ≡ true → now.0.is_reachable ≡ true)
+      → Achieves now new (Reads now.1.targets s)
+      → Achieves old new (ReadsUpTo old.1.targets whole rest)
+  one_more s rest so_far alive next = record {
+    whole = then so_far.whole (rw so_far.targets at next.whole);
+    targets = next.targets ∙ so_far.targets;
+    counts = omega only (so_far.counts, next.counts);
+    step = reads_one_more s rest so_far.step alive next.step tt;
+  }
+
+  mod _ (rest : Mir.Body) (so_far : Achieves old now (ReadsUpTo old.1.targets whole rest)) where
+    pub stops : now.0.is_reachable ≡ false → Achieves old now (ReadsAll old.1.targets whole)
+    stops over = record {
+      whole = so_far.whole;
+      targets = so_far.targets;
+      counts = so_far.counts;
+      step = reads_until_it_stops rest so_far.step over;
+    }
+
+    pub by_the_rest :
+        CanRead old
+        → now.0.is_reachable ≡ true
+        → ByReading rest (λ new. Achieves old new (ReadsAll old.1.targets whole)) now
+    by_the_rest ready alive = (can_read_on ready so_far,
+        λ _ next. record {
+          whole = then so_far.whole (rw so_far.targets at next.whole);
+          targets = next.targets ∙ so_far.targets;
+          counts = omega only (so_far.counts, next.counts);
+          step = reads_the_rest rest so_far.step alive next.step;
+        })
+
+-- ## Switches
+
+mod _ {old start : Builder} {d x : Decoder} (s : Mir.Statement) (test : Mir.Operand)
+    (value first : ℕ) (all : Mir.Arms) (kind : IsTest s test) (ready : CanRead (old, d))
+    (read : Extended [] old start [ value ])
+    (tests : Step Unit (IsFairValue start x value) old start d x (Tests s test value first all))
+    (alive : start.is_reachable ≡ old.is_reachable) (is_few : arm_count all < 2 ^ 32) where
+  abbrev IsRead : Both → Type 1
+  IsRead new = Achieves (old, d) new (Reads d.targets s)
+
+  abbrev IsBetween : (done left : ℕ) → Arms → Both → Type 1
+  IsBetween done left arms now =
+      (Forked d.targets start now.0 arms left
+        × (now.1.targets ≡ d.targets)
+        × SameCounts old now.0 d now.1)
+      × Forking s test value first all start x done arms now.0 now.1
+
+  joins : (done : ℕ) (arms : Arms) (now : Both)
+      → done ≡ arm_count all
+      → IsBetween done 0 arms now
+      → ByJoining IsRead arms now
+  joins _ _ _ is_done ((forked, same, counts), so_far) = (can_end_arm forked,
+      λ new closes. record {
+        whole = then (anywhere read) (ends_switch forked closes.does closes.whole closes.row);
+        targets = same;
+        counts = omega only (counts, forgets_no_variable _ _ _ closes.forgets);
+        step = reads_fork s test value first all kind tests alive (
+            closes_fork _ _ _ _ _ _ _ so_far new is_done closes.does
+              (closes.adds, closes.no_leaf, closes.forgets, tt) (closes.row, closes.stored));
+      })
+
+  by_arm : (done left : ℕ) (body : Mir.Body) (Q : Arms → Both → Type 1)
+      → (done < arm_count all) × (nth_arm all done ≡ body)
+      → ((more : Arms) (new : Both) → IsBetween (done + 1) left more new → Q more new)
+      → (arms : Arms) (now : Both) → IsBetween done (suc left) arms now
+      → ByArm body Q arms now
+  by_arm _ _ _ _ (is_one, is) goes_on _ _ ((forked, same, counts), so_far) = (can_open_arm forked,
+      λ entered more next.
+        let opened = opens_arm more forked next.does (next.whole, next.next) next.row in
+        let count = forgets_no_variable _ _ _ next.forgets in
+        (record {
+          can = can_read ready.can (continues_then read.continues opened.opened.continues) same;
+          marks = omega only (ready.marks, counts, count);
+        },
+          λ new inner. goes_on more new ((reads_in_arm opened (rw same at inner.whole),
+              inner.targets ∙ same, omega only (counts, count, inner.counts)),
+            reads_arm _ _ _ _ _ _ _ so_far entered new.0 more new.1 (is_one, is_few) next.does
+              (next.adds, next.no_leaf, next.forgets, tt)
+              (next.row, next.is_reachable, next.next, next.stored) (rw is inner.step))))
+
+  by_arms_left : (left : Mir.Arms) (done : ℕ)
+      → done + arm_count left ≡ arm_count all
+      → ((index later : ℕ) → later ≡ done + index → nth_arm all later ≡ nth_arm left index)
+      → (arms : Arms) (now : Both) → IsBetween done (arm_count left) arms now
+      → ByArms IsRead left arms now
+  by_arms_left (Mir.arm _ body rest) done count same =
+      by_arm done (arm_count rest) body (ByArms IsRead rest)
+        (omega only count, same 0 done (omega only))
+        (by_arms_left rest (done + 1) (omega only count)
+          λ index later is. same (suc index) later (omega only is))
+  by_arms_left (Mir.otherwise body) done count same =
+      by_arm done 0 body (ByJoining IsRead) (omega only count, same 0 done (omega only))
+        λ more new. joins (done + 1) more new count
+
+  pub by_arms : (arms : Arms) (now : Both)
+      → Forked d.targets start now.0 arms (arm_count all)
+        × (now.1.targets ≡ d.targets)
+        × SameCounts old now.0 d now.1
+      → Forking s test value first all start x 0 arms now.0 now.1
+      → ByArms (λ new. Achieves (old, d) new (Reads d.targets s)) all arms now
+  by_arms arms now forked so_far =
+      by_arms_left all 0 (omega only) (λ _ _ is. ap (nth_arm all) (omega only is)) arms now
+        (forked, so_far)
+
+pub can_open_next : (Q : Both → Type 1) (left : Mir.Arms) (arms : Arms) (now : Both)
+    → ByArms Q left arms now
+    → CanOpenArm now.0 arms
+can_open_next _ (Mir.arm _ _ _) _ _ owed = owed.0
+can_open_next _ (Mir.otherwise _) _ _ owed = owed.0
+
+-- ## Behind references
+
+mod _ (old : Reader) (new : Both) (step : Next Body Frame Unit) where
+  abbrev holding : Reader
+  holding = record { b = record old.b { old = new.0 }; d = record old.d { old = new.1 } }
+
+  pub starts :
+      (task : Body) → Goes reading (both old) task new step → Goes reader old task holding step
+  starts task = goes_borrowed both names reading old task holding step refl
+
+  pub resumes : (frame : Frame)
+      → GoesOn reading frame (both old) tt new step
+      → GoesOn reader frame old tt holding step
+  resumes frame = goes_on_borrowed both names reading frame old tt holding step refl

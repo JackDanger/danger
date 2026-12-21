@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds between the steps of a rewrite of nested bodies.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.mir.specs.Bodies use Body as Packed, arms_with, body_of
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.one_thread.specs.Pass use arms_are_alone, is_alone
+from Rattle.plain_atomics.specs.Rewriting use Between
+from Rattle.plain_atomics.specs.Surveyed use ArmsHaveUpdate, Covers, HasUpdate
+from Rattle.plain_atomics.types use
+    bodies-Inner as Inner, bodies-Rewrite as Rewrite, bodies-Switch as Switch,
+    rewrite-Variables as Variables
+from RattleDenotation.Coroutine use append
+from RattleGenerated.Prelude use ⊤
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Statement, skip, ◌⨾◌
+from RattleOneThread.Plain use PlainArms
+from native.List use length
+from std.Bool use true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Innermost first: an open statement, then what is written and what is left of the body around it.
+abbrev pub Frames : Type 0
+Frames = List ((Inner × Packed) × Packed)
+
+pub record Place : Type 0 where
+  pub frames : Frames
+  pub written : Body
+  pub left : Body
+
+abbrev pub place_of : Rewrite → Place
+place_of it = record {
+  frames = it.walk.open;
+  written = body_of it.out;
+  left = body_of it.walk.rest;
+}
+
+abbrev pub before_statement : Rewrite → Statement → Place
+before_statement it first = record (place_of it) { left = first ⨾ body_of it.walk.rest }
+
+abbrev pub before_closing : Rewrite → Inner → (outer : Packed) → Place
+before_closing it inner outer = record (place_of it) {
+  frames = ((inner, outer), it.walk.rest) ∷ it.walk.open;
+  left = skip;
+}
+
+pub record Entered (old : Rewrite) (body : Packed) (inner : Inner) (new : Rewrite) : Type 0 where
+  pub frames : new.walk.open ≡ ((inner, old.out), old.walk.rest) ∷ old.walk.open
+  pub written : body_of new.out ≡ skip
+  pub left : new.walk.rest ≡ body
+
+abbrev pub IsNextArm : Switch → Packed → Inner → Type 0
+IsNextArm it body (Inner.Arm later keys) =
+    it ≡ record later { left = record { keys = keys; body = body } ∷ later.left }
+IsNextArm it body (Inner.Otherwise test written) =
+    it ≡ record { test = test; written = written; left = []; otherwise = body }
+IsNextArm _ _ _ = ⊥
+
+abbrev pub arms_left : Switch → Arms
+arms_left it = arms_with body_of it.left it.otherwise
+
+abbrev pub before_arms : List Arm → Arms → Arms
+before_arms [] later = later
+before_arms (first ∷ rest) later = Mir.arm first.keys (body_of first.body) (before_arms rest later)
+
+-- ## The steps that are left
+
+abbrev mutual
+  pub body_steps : Body → ℕ
+  body_steps skip = 1
+  body_steps (first ⨾ rest) = 1 + statement_steps first + body_steps rest
+
+  pub statement_steps : Statement → ℕ
+  statement_steps (Mir.with_storage _ _ body) = body_steps body
+  statement_steps (Statement.cond _ on_true on_false) = body_steps on_true + body_steps on_false
+  statement_steps (Mir.switch _ arms) = arms_steps arms
+  statement_steps (Mir.block body) = body_steps body
+  statement_steps (Mir.loop body) = body_steps body
+  statement_steps _ = 0
+
+  pub arms_steps : Arms → ℕ
+  arms_steps (Mir.arm _ body rest) = body_steps body + arms_steps rest
+  arms_steps (Mir.otherwise body) = body_steps body
+
+abbrev pub inner_steps : Inner → ℕ
+inner_steps (Inner.OnTrue _ on_false) = body_steps (body_of on_false)
+inner_steps (Inner.Arm later _) = arms_steps (arms_left later)
+inner_steps _ = 0
+
+abbrev pub frames_steps : Frames → ℕ
+frames_steps [] = 0
+frames_steps (first ∷ rest) =
+    inner_steps first.0.0 + body_steps (body_of first.1) + frames_steps rest
+
+abbrev pub steps_left : Place → ℕ
+steps_left it = body_steps it.left + frames_steps it.frames
+
+mod _ (new : Variables) where
+  -- ## What the code that is left has to meet
+
+  abbrev pub IsFit : Body → Type 0
+  IsFit body = (is_alone body ≡ true) × Covers new.types.now λ ty. HasUpdate ty body
+
+  abbrev pub AreFit : Arms → Type 0
+  AreFit arms = (arms_are_alone arms ≡ true) × Covers new.types.now λ ty. ArmsHaveUpdate ty arms
+
+  abbrev pub InnerIsFit : Inner → Type 0
+  InnerIsFit (Inner.OnTrue _ on_false) = IsFit (body_of on_false)
+  InnerIsFit (Inner.Arm later _) = AreFit (arms_left later)
+  InnerIsFit _ = ⊤
+
+  abbrev pub FramesAreFit : Frames → Type 0
+  FramesAreFit [] = ⊤
+  FramesAreFit (first ∷ rest) = InnerIsFit first.0.0 × IsFit (body_of first.1) × FramesAreFit rest
+
+  abbrev pub IsReady : Place → Type 0
+  IsReady it = IsFit it.left × FramesAreFit it.frames
+
+  -- ## What comes of it
+
+  mod _ (base : List Mir.Ty) where
+    -- The goal holds of the statement around this body, with any plain version of its later arms.
+    abbrev pub Fills : Inner → Body → (Goal : Statement → Type 0) → Type 0
+    Fills (Inner.Storage pointer ty) body Goal = Goal (Mir.with_storage pointer (ty_of ty) body)
+    Fills Inner.Block body Goal = Goal (Mir.block body)
+    Fills Inner.Loop body Goal = Goal (Mir.loop body)
+    Fills (Inner.OnTrue test on_false) body Goal =
+        (other : Body)
+        → Between new base (body_of on_false) other
+        → Goal (Statement.cond (operand_of test) body other)
+    Fills (Inner.OnFalse test on_true) body Goal =
+        Goal (Statement.cond (operand_of test) (body_of on_true) body)
+    Fills (Inner.Arm later keys) body Goal =
+        (others : Arms)
+        → PlainArms new.first (base ++ map ty_of new.types.now) (arms_left later) others
+        → Goal (
+            Mir.switch (operand_of later.test)
+              (before_arms later.written (Mir.arm keys body others)))
+    Fills (Inner.Otherwise test written) body Goal =
+        Goal (Mir.switch (operand_of test) (before_arms written (Mir.otherwise body)))
+
+    -- With this as the innermost body, the frames make a plain version of the whole.
+    abbrev pub Closes : (whole : Body) → Frames → Body → Type 0
+    Closes whole [] body = Between new base whole body
+    Closes whole (first ∷ others) body = Fills first.0.0 body λ it.
+        (rest : Body)
+        → Between new base (body_of first.1) rest
+        → Closes whole others (append (body_of first.0.1) (it ⨾ rest))
+
+  pub record Leads (whole : Body) (it : Place) : Type 0 where
+    pub given : (base : List Mir.Ty) (rest : Body)
+        → length base ≡ new.first
+        → Between new base it.left rest
+        → Closes base whole it.frames (append it.written rest)
+
+  pub record Steps (old now : Place) : Type 0 where
+    pub ready : IsReady now
+    pub leads : (whole : Body) → Leads whole old → Leads whole now
+    pub fewer : steps_left now < steps_left old
+
+abbrev pub StepsIfReady : (old now : Place) → Type 0
+StepsIfReady old now = (new : Variables) → IsReady new old → Steps new old now

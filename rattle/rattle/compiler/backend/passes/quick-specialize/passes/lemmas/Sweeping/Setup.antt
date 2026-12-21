@@ -1,0 +1,309 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A checked plan, and the frame of what it keeps.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.specializer_passes.specs.Compacts use
+    IsChecked, Liveness, Plan, Suits, is_kept, is_storage, moved, new_c, rank, select
+from Rattle.specializer_passes.specs.Lemmas.Selecting use
+    by_cases, rank_mono, rank_skips, rank_steps, selected
+from Rattle.specializer_rules.specs.Source use closes
+from RattleLanguage.Syntax use Local, Ty
+from RattleMirOptimizer.Renaming use Renaming
+from RattleSpecializer.Code use Instruction, Listing, Op, blank
+from RattleSpecializer.Meaning use Closes, Frame, at, local_of, variable
+from native.Bool use ltb
+from native.List use get_elem?, get_or-eq_default, length
+from std.Bool use Bool, cond, false, false≢true, true, true≢false
+from std.List use List, map
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A property of parameters, variables and instructions, as one of locals.
+abbrev pub by_kind : Frame → (variables positions : ℕ → Bool) → Local → Bool
+by_kind it variables positions x = cond (ltb x it.parameter_count) true (
+    cond (ltb x (it.parameter_count + it.variable_count)) (variables (x - it.parameter_count))
+      (positions (x - it.variable_count)))
+
+abbrev pub is_blank : Op → Bool
+is_blank Op.nothing = true
+is_blank _ = false
+
+abbrev pub is_named : Frame → Plan → Local → Bool
+is_named it plan = by_kind it plan.is_read (is_kept it.store it.listing plan)
+
+pub record Sweep : Type 0 where
+  pub old : Frame
+  pub plan : Plan
+  pub rows : Listing
+  pub lists : List ℕ
+  pub types : List Ty
+  pub checked :
+      (here : ℕ) → here < length old.listing → IsChecked old.store old.listing plan lists here
+  pub liveness : Liveness old.store old.listing plan
+  pub parameters : (here : ℕ) → here < old.parameter_count → plan.is_used here ≡ true
+  pub more_lists : length old.store.lists ≤ length lists
+  pub same_types : (x : Local) (ty : Ty)
+      → is_named old plan x ≡ true
+      → get_elem? old.types x ≡ some ty
+      → get_elem? types (rank (is_named old plan) x) ≡ some ty
+
+mod _ (it : Frame) (variables positions : ℕ → Bool) where
+  pub of_variable : (number : ℕ)
+      → number < it.variable_count
+      → by_kind it variables positions (variable it number) ≡ variables number
+  of_variable number inside =
+      let late : ltb (it.parameter_count + number) it.parameter_count ≡ false = grind_qf in
+      let end = it.parameter_count + it.variable_count in
+      let early : ltb (it.parameter_count + number) end ≡ true = grind_qf only inside in
+      let back : it.parameter_count + number - it.parameter_count ≡ number = omega in
+      rw (late, early, back)
+
+  pub of_later : (here : ℕ)
+      → it.parameter_count ≤ here
+      → by_kind it variables positions (it.variable_count + here) ≡ positions here
+  of_later here past =
+      let late : ltb (it.variable_count + here) it.parameter_count ≡ false = grind_qf only past in
+      let last : ltb (it.variable_count + here) (it.parameter_count + it.variable_count) ≡ false =
+        grind_qf only past in
+      let back : it.variable_count + here - it.variable_count ≡ here = omega in
+      rw (late, last, back)
+
+  pub of_instruction : (here : ℕ)
+      → (here < it.parameter_count → positions here ≡ true)
+      → by_kind it variables positions (local_of it here) ≡ positions here
+  of_instruction here first =
+      by_cases (ltb here it.parameter_count) (λ p. rw p (rw p (sym (first (grind_qf only p)))))
+        λ p. rw p (of_later here (grind_qf only p))
+
+  pub counts_parameters :
+      (x : ℕ) → x ≤ it.parameter_count → rank (by_kind it variables positions) x ≡ x
+  counts_parameters zero _ = refl
+  counts_parameters (suc x) inside =
+      let p : ltb x it.parameter_count ≡ true = grind_qf only inside in
+      rank_steps (by_kind it variables positions) x (rw p)
+      ∙ ap suc (counts_parameters x (omega inside))
+
+  pub counts_variables : (number : ℕ)
+      → number ≤ it.variable_count
+      → rank (by_kind it variables positions) (it.parameter_count + number)
+        ≡ it.parameter_count + rank variables number
+  counts_variables zero _ =
+      let same : it.parameter_count + 0 ≡ it.parameter_count = omega in
+      rw same (counts_parameters it.parameter_count omega)
+  counts_variables (suc number) inside =
+      let next : it.parameter_count + suc number ≡ suc (it.parameter_count + number) = omega in
+      let earlier = counts_variables number (omega inside) in
+      let same = of_variable number (omega inside) in
+      let test = by_kind it variables positions in
+      ap (rank test) next
+      ∙ by_cases (variables number)
+          (λ p. omega (rank_steps test _ (same ∙ p), rank_steps variables number p, earlier))
+          λ p. omega (rank_skips test _ (same ∙ p), rank_skips variables number p, earlier)
+
+  mod _ (first : (here : ℕ) → here < it.parameter_count → positions here ≡ true) where
+    pub keeps_parameters : (x : ℕ) → x ≤ it.parameter_count → rank positions x ≡ x
+    keeps_parameters zero _ = refl
+    keeps_parameters (suc x) inside =
+        rank_steps positions x (first x (omega inside)) ∙ ap suc (keeps_parameters x (omega inside))
+
+    counts_positions : (more : ℕ)
+        → rank (by_kind it variables positions) (it.variable_count + (it.parameter_count + more))
+          ≡ rank variables it.variable_count + rank positions (it.parameter_count + more)
+    counts_positions zero =
+        let same : it.variable_count + (it.parameter_count + 0)
+            ≡ it.parameter_count + it.variable_count =
+          omega in
+        let start : it.parameter_count + 0 ≡ it.parameter_count = omega in
+        rw (same, start)
+          (omega
+            (counts_variables it.variable_count omega, keeps_parameters it.parameter_count omega))
+    counts_positions (suc more) =
+        let here = it.parameter_count + more in
+        let next : it.variable_count + (it.parameter_count + suc more)
+            ≡ suc (it.variable_count + here) =
+          omega in
+        let step : it.parameter_count + suc more ≡ suc here = omega in
+        let same = of_later here omega in
+        let test = by_kind it variables positions in
+        let earlier = counts_positions more in
+        let goal : rank test (suc (it.variable_count + here))
+            ≡ rank variables it.variable_count + rank positions (suc here) =
+          by_cases (positions here)
+            (λ p. omega (rank_steps test _ (same ∙ p), rank_steps positions here p, earlier))
+            λ p. omega (rank_skips test _ (same ∙ p), rank_skips positions here p, earlier) in
+        ap (rank test) next
+        ∙ goal
+        ∙ ap (λ n. rank variables it.variable_count + rank positions n) (sym step)
+
+    pub counts_local : (here : ℕ)
+        → rank (by_kind it variables positions) (local_of it here)
+          ≡ cond
+              (ltb (rank positions here) it.parameter_count)
+              (rank positions here)
+              (rank variables it.variable_count + rank positions here)
+    counts_local here =
+        by_cases (ltb here it.parameter_count)
+          (λ p.
+            let inside : here ≤ it.parameter_count = grind_qf only p in
+            rw (keeps_parameters here inside) (rw p (counts_parameters here inside)))
+          λ p.
+            let past : it.parameter_count ≤ here = grind_qf only p in
+            let split : it.parameter_count + (here - it.parameter_count) ≡ here = omega past in
+            let late : ltb (rank positions here) it.parameter_count ≡ false =
+              grind_qf only (rank_mono positions here it.parameter_count past,
+                keeps_parameters it.parameter_count omega) in
+            rw (p, late) (rw split at (counts_positions (here - it.parameter_count)))
+
+mod _ (s : Sweep) where
+  abbrev pub kept : ℕ → Bool
+  kept = is_kept s.old.store s.old.listing s.plan
+
+  abbrev pub number : ℕ → ℕ
+  number = rank kept
+
+  abbrev pub moving : Instruction → Instruction
+  moving = moved s.old.store s.old.listing s.plan
+
+  abbrev pub new : Frame
+  new = record s.old {
+    store = record s.old.store { instructions = s.rows; lists = s.lists };
+    listing = map (λ here. moving (at s.old here)) (select kept (length s.old.listing));
+    variable_count = rank s.plan.is_read s.old.variable_count;
+    types = s.types;
+  }
+
+  abbrev pub name : Local → Local
+  name = rank (is_named s.old s.plan)
+
+  pub is_inside : (here : ℕ) {op : Op}
+      → (at s.old here).op ≡ op
+      → is_blank op ≡ false
+      → here < length s.old.listing
+  is_inside here is real =
+      by_cases (ltb here (length s.old.listing)) (λ p. grind_qf only p)
+        λ p.
+          let past = get_or-eq_default s.old.listing blank (grind_qf only p) in
+          absurd (true≢false
+            (ap (λ (it : Instruction). is_blank it.op) (sym past) ∙ ap is_blank is ∙ real))
+
+  pub suits : (here : ℕ) {op : Op}
+      → (at s.old here).op ≡ op
+      → is_blank op ≡ false
+      → Suits s.old.store s.old.listing s.plan here (at s.old here) op
+  suits here is real =
+      subst (Suits s.old.store s.old.listing s.plan here (at s.old here)) is
+        (s.checked here (is_inside here is real)).suits
+
+  end_is_real : (op : Op) → closes op ≡ true → is_blank op ≡ false
+  end_is_real Op.nothing never = absurd (false≢true never)
+  end_is_real _ _ = refl
+
+  pub used_is_kept : (here : ℕ) → s.plan.is_used here ≡ true → kept here ≡ true
+  used_is_kept here used =
+      by_cases (closes (at s.old here).op)
+        (λ p.
+          let inside = is_inside here refl (end_is_real _ p) in
+          absurd (true≢false (sym used ∙ (s.checked here inside).ends_unused p)))
+        λ p. rw p (grind_qf only used)
+
+  -- Only storage is kept without being used.
+  pub kept_is_used : (here : ℕ) {op : Op}
+      → (at s.old here).op ≡ op
+      → (closes op ≡ false) × (is_storage op ≡ false)
+      → kept here ≡ s.plan.is_used here
+  kept_is_used here is plain =
+      let opens : closes (at s.old here).op ≡ false = ap closes is ∙ plain.0 in
+      let other : is_storage (at s.old here).op ≡ false = ap is_storage is ∙ plain.1 in
+      rw opens (rw other)
+
+  pub ends_as_start : (start here : ℕ) {op : Op}
+      → Closes s.old op start here
+      → closes op ≡ true
+      → closes (at s.old start).op ≡ false
+      → kept here ≡ kept start
+  ends_as_start start here end is opens =
+      let shut : closes (at s.old here).op ≡ true = ap closes end.0 ∙ is in rw (shut, opens, end.1)
+
+  pub at_new : (here : ℕ)
+      → kept here ≡ true
+      → here < length s.old.listing
+      → at new (number here) ≡ moving (at s.old here)
+  at_new here = selected kept (λ it. moving (at s.old it)) blank (length s.old.listing) here
+
+  parameters_kept : (here : ℕ) → here < s.old.parameter_count → kept here ≡ true
+  parameters_kept here inside = used_is_kept here (s.parameters here inside)
+
+  pub same_parameters : (here : ℕ) → here ≤ s.old.parameter_count → number here ≡ here
+  same_parameters = keeps_parameters s.old s.plan.is_read kept parameters_kept
+
+  pub names_local : (here : ℕ) → name (local_of s.old here) ≡ local_of new (number here)
+  names_local = counts_local s.old s.plan.is_read kept parameters_kept
+
+  pub names_variable : (it : ℕ)
+      → it < s.old.variable_count
+      → name (variable s.old it) ≡ variable new (rank s.plan.is_read it)
+  names_variable it inside = counts_variables s.old s.plan.is_read kept it (omega inside)
+
+  pub local_is_named : (here : ℕ) → is_named s.old s.plan (local_of s.old here) ≡ kept here
+  local_is_named here = of_instruction s.old s.plan.is_read kept here (parameters_kept here)
+
+  -- The locals that both sides agree on at a position.
+  abbrev pub is_tracked : (here : ℕ) → Local → Bool
+  is_tracked here = by_kind s.old (s.liveness.is_live here) s.plan.is_used
+
+  abbrev pub renaming : (here : ℕ) → Renaming
+  renaming here = record {
+    declarations = s.old.context.declarations;
+    old_terms = s.old.context.environment;
+    new_terms = s.old.context.environment;
+    local = λ x. cond (is_tracked here x) (some (name x)) none;
+  }
+
+  pub local_is_tracked :
+      (here value : ℕ) → is_tracked here (local_of s.old value) ≡ s.plan.is_used value
+  local_is_tracked here value =
+      of_instruction s.old (s.liveness.is_live here) s.plan.is_used value (s.parameters value)
+
+  pub tracked_is_named :
+      (here : ℕ) (x : Local) → is_tracked here x ≡ true → is_named s.old s.plan x ≡ true
+  tracked_is_named here x tracked =
+      by_cases (ltb x s.old.parameter_count) (λ p. rw p)
+        λ p.
+          by_cases (ltb x (s.old.parameter_count + s.old.variable_count))
+            (λ q. rw (p, q) (s.liveness.is_read here _ (rw (p, q) at tracked)))
+            λ q. rw (p, q) (used_is_kept _ (rw (p, q) at tracked))
+
+  pub still_tracked :
+      (here : ℕ) (x : Local) → is_tracked (suc here) x ≡ true → is_tracked here x ≡ true
+  still_tracked here x tracked =
+      by_cases (ltb x s.old.parameter_count) (λ p. rw p)
+        λ p.
+          by_cases (ltb x (s.old.parameter_count + s.old.variable_count))
+            (λ q. rw (p, q) (s.liveness.before here _ (rw (p, q) at tracked)))
+            λ q. rw (p, q) (rw (p, q) at tracked)
+
+  pub tracked_again : (start end : ℕ)
+      → Closes s.old Op.end_loop start end
+      → (x : Local) → is_tracked (suc start) x ≡ true
+      → is_tracked end x ≡ true
+  tracked_again start end closed x tracked =
+      by_cases (ltb x s.old.parameter_count) (λ p. rw p)
+        λ p.
+          by_cases (ltb x (s.old.parameter_count + s.old.variable_count))
+            (λ q. rw (p, q) (s.liveness.loops end _ closed.0 (rw closed.1 (rw (p, q) at tracked))))
+            λ q. rw (p, q) (rw (p, q) at tracked)
+
+  pub closes_again : {op : Op} (start end : ℕ)
+      → Closes s.old op start end
+      → (closes op ≡ true) × (is_blank op ≡ false)
+      → new_c s.old.store s.old.listing s.plan op start ≡ number start
+      → kept end ≡ true
+      → Closes new op (number start) (number end)
+  closes_again start end closed kind named stays =
+      let there = at_new end stays (is_inside end closed.0 kind.1) in
+      (ap (λ (it : Instruction). it.op) there ∙ closed.0,
+        ap (λ (it : Instruction). it.c) there
+          ∙ ap₂ (new_c s.old.store s.old.listing s.plan) closed.0 closed.1
+          ∙ named)

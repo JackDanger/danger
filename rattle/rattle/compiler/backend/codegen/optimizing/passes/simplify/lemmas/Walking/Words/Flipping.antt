@@ -1,0 +1,349 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The arms of walk/words/flips.rt: what a flip under an operand says of its word, and how the word
+-- that a rule promises comes from the word of the rule that it ends in.
+from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.specs.Tags.Width use the_tag as Width_tag
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use BinOp, Func, Inst, Operand, Reg-Type as Reg, UnOp
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Reading use
+    Known-Tells, def_Live, def_Shown, is_Makes
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Ruling use Bound-Makes
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling.Composing use Valued-by, Valued-then
+from Rattle.simplify.specs.Lemmas.Walking.Words.Arming use Valued-Equal, width-size
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Reading use Flips, MaskedFlip, OnlyFlips, Unextended
+from Rattle.simplify.specs.Walk.Told use
+    Both, Has, Holding, Live, Readable, ToldAt, Valued, Worded, expr_word, looked, no_reg,
+    operand_word, out_of, values_of, widen, word_of
+from Rattle.simplify.specs.Walk.Values use DefIs, KnownIs
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-state-Dest as Dest, walk-state-Walk as Walk,
+    walk-tables-value_table-Expr as Expr, walk-tables-values-Values as Values
+from Rattle.support.specs.Support use width_of
+from Rattle.walk_rules.specs.Lemmas.Arith use P, P_pos, at_low_r, low-lt
+from Rattle.walk_rules.specs.Lemmas.Arms.Kit use On, Un, Zx
+from Rattle.walk_rules.specs.Lemmas.Bits use bits'
+from Rattle.walk_rules.specs.Lemmas.Flips use
+    not-word, small_word, sub_is_xor, within_low, xor-cut_back, xor-xor, xor_above, xor_masked,
+    xor_narrow
+from Rattle.walk_rules.specs.Lemmas.Gives use Equal, Makes-Bin, Makes-Un, Makes-zext
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use Fits, Sound₁, fitted
+from Rattle.walk_rules.specs.Words use at, low, one
+from Rattle.walk_theory.specs.Facts use Fact, Meets
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits
+from RattleLemmas.Words use truncate
+from native.Bool use eqb
+from std.Bool use Bool, not, true, true≢false
+from std.List use List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+Un-not_nop : (o : UnOp) (s : Size) (d a : Reg) → ¬ (Inst.Un o s d a ≡ Inst.Nop)
+Un-not_nop o s d a e = subst (λ (j : Inst). Passes (looked j)) e tt
+
+Bin-not_nop : (o : BinOp) (s : Size) (d : Reg) (a b : Operand) → ¬ (Inst.Bin o s d a b ≡ Inst.Nop)
+Bin-not_nop o s d a b e = subst (λ (j : Inst). Passes (looked j)) e tt
+
+zext_not_nop : (w : Width) (d a : Reg) → ¬ (Inst.Zext w d a ≡ Inst.Nop)
+zext_not_nop w d a e = subst (λ (j : Inst). Passes (looked j)) e tt
+
+-- a width that is not the whole word lies within 32 bits
+pub width_narrow : (wd : Width) → not (eqb (Width_tag wd) 3) ≡ true → bits (width wd) ≤ 32
+width_narrow Width.W8 t = omega
+width_narrow Width.W16 t = omega
+width_narrow Width.W32 t = omega
+width_narrow Width.W64 t = absurd (true≢false (sym t))
+
+-- ---- flip_of
+-- the writer is a complement
+pub Flips-of_not : (out : Func) (v : Values) (s : Size) (dst src : Reg) (o : Operand)
+    → Readable out v
+    → Live out o
+    → DefIs (Inst.Un UnOp.Not s dst src) out v o
+    → Flips out v s o (Operand.Reg src) (2 ^ bits' s - 1)
+Flips-of_not out v s dst src (Operand.Imm n) ok live e = absurd (Un-not_nop UnOp.Not s dst src e)
+Flips-of_not out v s dst src (Operand.Reg d) ok live e = record {
+  live = (def_Live out v (Inst.Un UnOp.Not s dst src) (Operand.Reg d) ok live e).0;
+  small = omega (P_pos s);
+  reads = λ fs sc k has.
+      let shown = def_Shown fs sc out v d (Inst.Un UnOp.Not s dst src) k has e tt in
+      (shown.1.0,
+        λ area ρ ρ' ε m under.
+          is_Makes area ρ ρ' ε m d.id dst.id (Inst.Un UnOp.Not s dst src) _
+            (Makes-Un UnOp.Not s dst src) (shown.0 area ρ ρ' ε m under)
+          ∙ not-word s (ρ' src.id));
+}
+
+-- the writer is an exclusive or with a number
+pub Flips-of_xor :
+    (out : Func) (v : Values) (s : Size) (dst : Reg) (lhs : Operand) (n : ℕ) (o : Operand)
+    → Readable out v
+    → Live out o
+    → DefIs (Inst.Bin BinOp.Xor s dst lhs (Operand.Imm n)) out v o
+    → Flips out v s o lhs (low s n)
+Flips-of_xor out v s dst lhs n (Operand.Imm x) ok live e =
+    absurd (Bin-not_nop BinOp.Xor s dst lhs (Operand.Imm n) e)
+Flips-of_xor out v s dst lhs n (Operand.Reg d) ok live e = record {
+  live = (def_Live out v _ (Operand.Reg d) ok live e).0;
+  small = low-lt s n;
+  reads = λ fs sc k has.
+      let shown =
+        def_Shown fs sc out v d (Inst.Bin BinOp.Xor s dst lhs (Operand.Imm n)) k has e tt in
+      (shown.1.0,
+        λ area ρ ρ' ε m under.
+          is_Makes area ρ ρ' ε m d.id dst.id _ _ (Makes-Bin BinOp.Xor s dst lhs (Operand.Imm n))
+            (shown.0 area ρ ρ' ε m under)
+          ∙ sym (at_low_r s BinOp.Xor (operand ρ' lhs) n));
+}
+
+-- ---- unflipped
+pub Unextended-then : (out : Func) (v : Values) (wd : Width) (a b c : Operand)
+    → Unextended out v wd a b
+    → Unextended out v wd b c
+    → Unextended out v wd a c
+Unextended-then out v wd a b c p q = record {
+  indexes = q.indexes;
+  same = λ fs sc k has.
+      let first = p.same fs sc k has in
+      let second = q.same fs sc k first.0 in
+      (second.0, λ area ρ ρ' ε m under. first.1 area ρ ρ' ε m under ∙ second.1 area ρ ρ' ε m under);
+}
+
+-- a flip above the low bits
+pub Flips-Unextended :
+    (out : Func) (v : Values) (wd : Width) (s : Size) (a from : Operand) (mask : ℕ)
+    → Flips out v s a from mask
+    → bits (width wd) ≤ bits' s
+    → truncate (width wd) mask ≡ 0
+    → Unextended out v wd a from
+Flips-Unextended out v wd s a from mask f order none = record {
+  indexes = f.live;
+  same = λ fs sc k has.
+      let q = f.reads fs sc k has in
+      (q.0,
+        λ area ρ ρ' ε m under.
+          ap (truncate (width wd)) (q.1 area ρ ρ' ε m under)
+          ∙ xor_above s (width wd) (operand ρ' from) mask order none);
+}
+
+-- ---- only_flips
+-- every bit that may be set is in the number
+pub flips_only :
+    (out : Func) (v : Values) (s : Size) (ones : ℕ) (b : Operand) (wd : Width) (k lk : Known)
+    → wd ≡ width_of s
+    → KnownIs k v b
+    → Sound₁ (truncate (width wd)) (k_of k) (k_of lk)
+    → lk.zeros < 2 ^ 64
+    → ones < P s
+    → bit_and ((2 ^ 64 - 1 - lk.zeros) % P s) (2 ^ 64 - 1 - ones) ≡ 0
+    → OnlyFlips out v s ones b
+flips_only out v s ones b wd k lk is_wd known sound z small outside fs sc told has area ρ ρ' ε m
+      under =
+    let cut_is : width wd ≡ size s = rw is_wd (width-size s) in
+    let meets : Meets (k_of lk) (low s (operand ρ' b)) =
+      rw cut_is at
+        (sound (operand ρ' b) (Known-Tells fs sc out v b k told has known area ρ ρ' ε m under)) in
+    sub_is_xor s ones (operand ρ' b) small (
+      within_low s (low s (operand ρ' b)) lk.zeros ones (low-lt s (operand ρ' b)) z small meets.2
+        outside)
+
+-- ---- emit
+-- a word that reads as another, of an operand that the rule looks through
+pub Valued-as : (w w' : Walk) (dest : Dest) (a from : Operand) (f g : Regs → ℕ) (r : Operand)
+    → Valued w w' dest (Holding from) (word_of g) r
+    → ((fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w → Has sc a → Has sc from × Equal fs f g)
+    → Valued w w' dest (Holding a) (word_of f) r
+Valued-as w w' dest a from f g r h same =
+    Valued-by w w' dest (Holding from) (Holding a) (word_of g) (word_of f) r h λ fs sc told pre.
+      let st = same fs sc told pre in
+      (st.0, λ area ρ ρ' ε m under v e. ap some (sym (st.1 area ρ ρ' ε m (under.0, under.1.1))) ∙ e)
+
+-- a flip of every bit is a complement
+pub Valued-not :
+    (w w₁ w₂ : Walk) (dest : Dest) (s : Size) (a : Operand) (held : Reg) (k kl : Known)
+    (r : Operand)
+    → Valued w w₁ Dest.Fresh (Holding a) (operand_word a) (Operand.Reg held)
+    → KnownIs k (values_of w₁) (Operand.Reg held)
+    → Sound₁ (one s UnOp.Not) (k_of k) (k_of kl)
+    → Valued w₁ w₂ dest
+        (Worded (Expr.Un UnOp.Not s held) kl)
+        (expr_word (Expr.Un UnOp.Not s held))
+        r
+    → Valued w w₂ dest (Holding a) (word_of (On s BinOp.Xor a (Operand.Imm (2 ^ bits' s - 1)))) r
+Valued-not w w₁ w₂ dest s a held k kl r h known sound value =
+    Valued-then w w₁ w₂ dest (Holding a) (Worded (Expr.Un UnOp.Not s held) kl) (Holding a)
+      (operand_word a) (expr_word (Expr.Un UnOp.Not s held))
+      (word_of (On s BinOp.Xor a (Operand.Imm (2 ^ bits' s - 1)))) (Operand.Reg held) r h value
+      λ fs sc told pre. (pre,
+        λ g. (((g.result, tt),
+            Bound-Makes (g.facts ++ fs) (Inst.Un UnOp.Not s no_reg held) 0
+              (Un s UnOp.Not (Operand.Reg held)) kl (Makes-Un UnOp.Not s no_reg held)
+              λ area ρ ρ' ε m under. sound (ρ' held.id) (
+                Known-Tells (g.facts ++ fs) (widen sc g.lines) (out_of w₁) (values_of w₁)
+                  (Operand.Reg held) k g.told.knows g.result known area ρ ρ' ε m under)),
+          λ area ρ ρ' ε m under v e. (operand ρ' a, refl,
+            λ τ agrees is_held_lem facts.
+              rw (Makes-Un UnOp.Not s no_reg held area τ m, is_held_lem, not-word s (operand ρ' a))
+                e)))
+
+-- ---- masked_flip
+-- the writer keeps bits of a flip that flips them all
+pub Flips-masked :
+    (out : Func) (v : Values) (s t : Size) (dst : Reg) (a lhs from : Operand) (first mask : ℕ)
+    → DefIs (Inst.Bin BinOp.And s dst lhs (Operand.Imm mask)) out v a
+    → Flips out v t lhs from first
+    → bits' s ≤ bits' t
+    → mask < P s
+    → bit_and first mask ≡ mask
+    → MaskedFlip out v s a mask (Option.some from)
+Flips-masked out v s t dst (Operand.Imm n) lhs from first mask e f order small covers =
+    absurd (Bin-not_nop BinOp.And s dst lhs (Operand.Imm mask) e)
+Flips-masked out v s t dst (Operand.Reg d) lhs from first mask e f order small covers = (f.live,
+    λ fs sc k has.
+      let shown =
+        def_Shown fs sc out v d (Inst.Bin BinOp.And s dst lhs (Operand.Imm mask)) k has e tt in
+      let q = f.reads fs sc k shown.1.0 in
+      (q.0,
+        λ area ρ ρ' ε m under.
+          let held : ρ' d.id ≡ at s BinOp.And (operand ρ' lhs) mask =
+            is_Makes area ρ ρ' ε m d.id dst.id _ _
+              (Makes-Bin BinOp.And s dst lhs (Operand.Imm mask)) (shown.0 area ρ ρ' ε m under) in
+          let source : operand ρ' lhs ≡ at t BinOp.Xor (operand ρ' from) first =
+            q.1 area ρ ρ' ε m under in
+          rw (held, source) (xor_masked s t (operand ρ' from) first mask order small covers)))
+
+-- ---- flipped_at
+-- a size that is the other, or the least
+pub order_same : (s t : Size) → s ≡ t → bits' s ≤ bits' t
+order_same s t e = rw e omega
+
+pub order_least : (s t : Size) → s ≡ Size.S32 → bits' s ≤ bits' t
+order_least s Size.S32 e = rw e omega
+order_least s Size.S64 e = rw e omega
+
+-- two flips are one
+pub Valued-flip_flip :
+    (w w' : Walk) (dest : Dest) (s t : Size) (a from : Operand) (first mask both : ℕ) (r : Operand)
+    → Flips (out_of w) (values_of w) t a from first
+    → bits' s ≤ bits' t
+    → both ≡ bit_xor first mask % P s
+    → Valued w w' dest (Holding from) (word_of (On s BinOp.Xor from (Operand.Imm both))) r
+    → Valued w w' dest (Holding a) (word_of (On s BinOp.Xor a (Operand.Imm mask))) r
+Valued-flip_flip w w' dest s t a from first mask both r f order is_both h =
+    Valued-as w w' dest a from _ _ r h λ fs sc told pre.
+      let q = f.reads fs sc told.knows pre in
+      (q.0,
+        λ area ρ ρ' ε m under. rw is_both (
+          ap (λ (x : ℕ). at s BinOp.Xor x mask) (q.1 area ρ ρ' ε m under)
+          ∙ xor-xor s t (operand ρ' from) first mask order))
+
+-- a mask of a flip, flipped back
+pub Valued-masked_flip :
+    (w w' : Walk) (dest : Dest) (s : Size) (a from : Operand) (mask : ℕ) (r : Operand)
+    → mask < P s
+    → MaskedFlip (out_of w) (values_of w) s a mask (Option.some from)
+    → Valued w w' dest
+        (Both from (Operand.Imm mask))
+        (word_of (On s BinOp.And from (Operand.Imm mask)))
+        r
+    → Valued w w' dest (Holding a) (word_of (On s BinOp.Xor a (Operand.Imm mask))) r
+Valued-masked_flip w w' dest s a from mask r small flips h =
+    Valued-by w w' dest (Both from (Operand.Imm mask)) (Holding a)
+      (word_of (On s BinOp.And from (Operand.Imm mask)))
+      (word_of (On s BinOp.Xor a (Operand.Imm mask))) r h
+      λ fs sc told pre.
+        let q = flips.1 fs sc told.knows pre in
+        ((q.0, small_word s mask small),
+          λ area ρ ρ' ε m under v e. ap some (sym (q.1 area ρ ρ' ε m (under.0, under.1.1))) ∙ e)
+
+-- a zero extension of a flip, flipped back
+pub Valued-zext_back :
+    (w w' : Walk) (dest : Dest) (s t : Size) (wd : Width) (a from : Operand) (dst src : Reg)
+    (first mask : ℕ) (r : Operand)
+    → DefIs (Inst.Zext wd dst src) (out_of w) (values_of w) a
+    → Flips (out_of w) (values_of w) t (Operand.Reg src) from first
+    → bits (width wd) ≤ bits' s
+    → bits (width wd) ≤ bits' t
+    → mask ≡ truncate (width wd) first
+    → Valued w w' dest (Holding from) (word_of (Zx (width wd) from)) r
+    → Valued w w' dest (Holding a) (word_of (On s BinOp.Xor a (Operand.Imm mask))) r
+Valued-zext_back w w' dest s t wd (Operand.Imm n) from dst src first mask r e f in-s in_t is_mask
+      h =
+    absurd (zext_not_nop wd dst src e)
+Valued-zext_back w w' dest s t wd (Operand.Reg d) from dst src first mask r e f in-s in_t is_mask
+      h =
+    Valued-as w w' dest (Operand.Reg d) from _ _ r h λ fs sc told pre.
+      let shown =
+        def_Shown fs sc (out_of w) (values_of w) d (Inst.Zext wd dst src) told.knows pre e tt in
+      let q = f.reads fs sc told.knows shown.1.0 in
+      (q.0,
+        λ area ρ ρ' ε m under.
+          let held : ρ' d.id ≡ truncate (width wd) (ρ' src.id) =
+            is_Makes area ρ ρ' ε m d.id dst.id _ _ (Makes-zext wd dst src)
+              (shown.0 area ρ ρ' ε m under) in
+          let source : ρ' src.id ≡ at t BinOp.Xor (operand ρ' from) first =
+            q.1 area ρ ρ' ε m under in
+          rw (held, source, is_mask)
+            (xor-cut_back s t (width wd) (operand ρ' from) first in-s in_t))
+
+-- ---- flipped
+xor_narrowed : (s s' : Size) (x mask : ℕ)
+    → ((x < 2 ^ 32) × (mask < 2 ^ 32) × (s' ≡ Size.S32)) ⊎ (s' ≡ s)
+    → at s BinOp.Xor x mask ≡ at s' BinOp.Xor x mask
+xor_narrowed Size.S32 s' x mask which = elim which [ inl p ↦ rw p.2 refl | inr e ↦ rw e refl ]
+xor_narrowed Size.S64 s' x mask which = elim which [
+  | inl p ↦ rw p.2 (xor_narrow x mask p.0 p.1)
+  | inr e ↦ rw e refl
+]
+
+-- a flip at 32 bits where the word and the mask fit them
+pub Valued-half : (w w' : Walk) (dest : Dest) (s s' : Size) (a : Operand) (mask : ℕ) (r : Operand)
+    → ((k : Known) × KnownIs k (values_of w) a
+        × (mask < 2 ^ 32)
+        × Fits (width Width.W32) (k_of k)
+        × (s' ≡ Size.S32))
+      ⊎ (s' ≡ s)
+    → Valued w w' dest (Holding a) (word_of (On s' BinOp.Xor a (Operand.Imm mask))) r
+    → Valued w w' dest (Holding a) (word_of (On s BinOp.Xor a (Operand.Imm mask))) r
+Valued-half w w' dest s s' a mask r which h =
+    Valued-Equal w w' dest (Holding a) (On s BinOp.Xor a (Operand.Imm mask))
+      (On s' BinOp.Xor a (Operand.Imm mask)) r h
+      λ fs sc told pre area ρ ρ' ε m under. xor_narrowed s s' (operand ρ' a) mask (elim which [
+        | inl p ↦
+            inl
+              (fitted (width Width.W32) (k_of p.0) p.3 (
+                  Known-Tells fs sc (out_of w) (values_of w) a p.0 told.knows pre p.1 area ρ ρ' ε m
+                    under),
+                p.2, p.4)
+        | inr e ↦ inr e
+      ])
+
+-- ---- the rules that end in a flip
+pub Valued-complement : (w w' : Walk) (dest : Dest) (s : Size) (src : Reg) (r : Operand)
+    → Valued w w' dest
+        (Holding (Operand.Reg src))
+        (word_of (On s BinOp.Xor (Operand.Reg src) (Operand.Imm (2 ^ bits' s - 1))))
+        r
+    → Valued w w' dest (Holding (Operand.Reg src)) (word_of (Un s UnOp.Not (Operand.Reg src))) r
+Valued-complement w w' dest s src r h =
+    Valued-Equal w w' dest (Holding (Operand.Reg src)) (Un s UnOp.Not (Operand.Reg src))
+      (On s BinOp.Xor (Operand.Reg src) (Operand.Imm (2 ^ bits' s - 1))) r h
+      λ fs sc told pre area ρ ρ' ε m under. not-word s (ρ' src.id)
+
+pub Valued-sub_flip : (w w' : Walk) (dest : Dest) (s : Size) (ones : ℕ) (b r : Operand)
+    → OnlyFlips (out_of w) (values_of w) s ones b
+    → Valued w w' dest (Holding b) (word_of (On s BinOp.Xor b (Operand.Imm ones))) r
+    → Valued w w' dest (Both (Operand.Imm ones) b) (word_of (On s BinOp.Sub (Operand.Imm ones) b)) r
+Valued-sub_flip w w' dest s ones b r flips h =
+    Valued-by w w' dest (Holding b) (Both (Operand.Imm ones) b)
+      (word_of (On s BinOp.Xor b (Operand.Imm ones)))
+      (word_of (On s BinOp.Sub (Operand.Imm ones) b)) r h
+      λ fs sc told pre. (pre.1,
+        λ area ρ ρ' ε m under v e.
+          ap some (sym (flips fs sc told.knows pre.1 area ρ ρ' ε m (under.0, under.1.1))) ∙ e)

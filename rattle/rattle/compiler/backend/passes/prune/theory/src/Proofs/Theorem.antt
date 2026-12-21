@@ -1,0 +1,278 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Dropping what `main` can't reach keeps the compiler's theorem.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Behavior, HangingCalls, MayAsk, Shows, Snapshot, Status, at_most, next_operation, refusals_in,
+    takes_at_most
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage_after
+from RattleDenotation.Operations use Builtin, call
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleInstances.Behavior use Explanation, IsSafe, Source, StartsIn
+from RattleInstances.Budget use usage
+from RattleInstances.Fairness use IsFair, Run, mover
+from RattleInstances.Machine use Steps, first_step, no_steps
+from RattleInstances.Program use no_instances
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use FunctionId, Static
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use in_calls
+from RattleMachine.History use Message
+from RattleMachine.Machine use Outcome, State, faulted, halted
+from RattleMachine.Thread use Thread, at_node
+from RattleMirOptimizer.Inlined use Functions, plain_callee, with_functions
+from RattleMirOptimizer.Proofs.Declaring use
+    GetsTo, MayStandIn, after_step, is_there, may_reach, plainly_needs, plainly_replaces
+from RattleMirOptimizer.Proofs.Needs use IsNext, NeedsNoMore, next_thread
+from RattleMirOptimizer.Proofs.Programs.Runs use running_of
+from RattleMirOptimizer.Proofs.Refinement.Relation use Root
+from RattlePruning.Hollowed use HollowingComposes, IsHollowed
+from RattlePruning.Proofs.Alike use
+    AlikeStates, AlikeThreads, InStep, both_halted, both_perform, both_running
+from RattlePruning.Proofs.Live use
+    LiveValue, Scene, hollow_scene, plain_scene, vacated_scene, with_attic
+from RattlePruning.Proofs.Machine.Looks use
+    asks_too, mover_too, partner_of, same_access_count, same_runnable, same_trace, same_usage,
+    shows_too
+from RattlePruning.Proofs.Machine.Start use Started, starts_too
+from RattlePruning.Proofs.Machine.Steps use new_program, old_program, reply
+from RattlePruning.Pruned use IsPruned, Items, PruningComposes, starting_at, with_items
+from RattlePruning.Vacated use IsVacated, VacatingComposes, with_statics
+from native.Bool use leb
+from std.Bool use Bool, false
+from std.HLevel use ⊥_prop
+from std.List use List, []
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Refusals : Source → Snapshot → List Event → Type 0
+Refusals source seen trace =
+    ((has_size : ℕ → Bool)
+      → refusals_in has_size (λ _. false) trace ≤ seen.ledger.refused_maps has_size)
+    × ((most : ℕ)
+        → refusals_in (at_most most) (takes_at_most source.config most) trace
+          ≤ seen.ledger.refused_maps (at_most most) + seen.ledger.refused_threads)
+
+never_shown : {status : Status} {trace : List Event} → ¬ (Shows (halted faulted []) status trace)
+never_shown (Shows.is_deadlocked never) = never
+
+mod _ (scene : Scene) where
+  ends_alike : {outcome : Outcome} {trace : List Event} {old : State}
+      → AlikeStates scene (halted outcome trace) old
+      → old ≡ halted outcome trace
+  ends_alike (both_halted _ _) = refl
+
+  same_end : {a b : State}
+      → Steps (new_program scene) a b
+      → (from : State) → AlikeStates scene a from
+      → (outcome : Outcome) (trace : List Event) → b ≡ halted outcome trace
+      → Steps (old_program scene) from (halted outcome trace)
+  same_end (no_steps _) from alike _ _ is =
+      subst (Steps (old_program scene) from)
+        (ends_alike (subst (λ a. AlikeStates scene a from) is alike)) (no_steps _)
+  same_end (first_step step more) from alike outcome trace is =
+      let it = reply scene step from alike in
+      first_step it.answer (same_end more it.state it.alike outcome trace is)
+
+  same_operation :
+      (new old : Thread) → AlikeThreads scene new old → next_operation new ≡ next_operation old
+  same_operation (at_node _ news) (at_node _ olds) (it, _) = by_step it.now
+    where
+      by_step : {n m : Root Value}
+          → InStep scene (LiveValue scene) it.Related n m
+          → next_operation (at_node n news) ≡ next_operation (at_node m olds)
+      by_step (both_perform (inl _) _ _ _ _) = refl
+      by_step _ = refl
+
+  is_next_too : {new old : State} (id : ℕ) (operation : Builtin)
+      → AlikeStates scene new old
+      → IsNext new id operation
+      → IsNext old id operation
+  is_next_too _ _ (both_halted _ _) never = never
+  is_next_too id operation (both_running _ _ _ alike _) is_next =
+      let (thread, found, is) = next_thread _ operation is_next in
+      let other = partner_of scene alike id thread found in
+      ap (λ it. bind it next_operation) other.found
+      ∙ sym (same_operation thread other.thread other.alike)
+      ∙ is
+
+  gets_there : {a b : State}
+      → Steps (new_program scene) a b
+      → (from : State) → AlikeStates scene a from
+      → (id : ℕ) (operation : Builtin) → IsNext b id operation
+      → GetsTo (old_program scene) from operation
+  gets_there (no_steps _) _ alike id operation is_next =
+      is_there id (is_next_too id operation alike is_next)
+  gets_there (first_step step more) from alike id operation is_next =
+      let it = reply scene step from alike in
+      after_step it.answer (gets_there more it.state it.alike id operation is_next)
+
+  record Stage (a : State) : Type 1 where
+    state : State
+    alike : AlikeStates scene a state
+
+  mod _ (config : RuntimeConfig) where
+    mod _ (run : Run (new_program scene)) (first : Stage (run.state 0)) where
+      abbrev stage : (time : ℕ) → Stage (run.state time)
+      stage zero = first
+      stage (suc time) =
+          let it = reply scene (run.step time) (stage time).state (stage time).alike in
+          record { state = it.state; alike = it.alike }
+
+      abbrev copy : Run (old_program scene)
+      copy = record {
+        state = λ time. (stage time).state;
+        step = λ time. (reply scene (run.step time) (stage time).state (stage time).alike).answer;
+      }
+
+      uses_same : (time : ℕ) → usage config run time ≡ usage config copy time
+      uses_same zero = refl
+      uses_same (suc time) =
+          ap (usage_after config (mover (run.step time))) (uses_same time)
+          ∙ same_usage scene config (usage config copy time)
+              (reply scene (run.step time) (stage time).state (stage time).alike).same_mover
+
+      stays_fair : (may_hang : HangingCalls)
+          → IsFair (in_calls may_hang) run
+          → IsFair (in_calls may_hang) copy
+      stays_fair may_hang fair = record {
+        to_threads = λ id now.
+            let (later, late, has_turn) = fair.to_threads id now in
+            (later, late,
+              λ runs.
+                let (thread, moved) =
+                  has_turn (same_runnable scene (stage later).alike may_hang id ∙ runs) in
+                mover_too scene id thread
+                  (reply scene (run.step later) (stage later).state (stage later).alike).same_mover
+                  moved);
+        to_writes = λ now.
+            let (settled, sees) = fair.to_writes now in
+            (settled,
+              λ time late.
+                sym (λ i.
+                  all
+                    (λ (write : Message).
+                      leb (same_access_count scene (stage now).alike i) write.access)
+                    ((reply scene (run.step time) (stage time).state (stage time).alike).same_misses
+                      i))
+                ∙ sees time late);
+      }
+
+mod _ (base : Scene) (result : Concrete) (config : RuntimeConfig) where
+  abbrev old : Source
+  old = running_of (old_program base) (call (plain_callee base.main) [] result) config
+
+  abbrev new : Source
+  new = running_of (new_program base) old.main config
+
+  begins : IsSafe old → (state : State) → StartsIn new state → Started base result config state
+  begins safe state starts = elim (starts_too base result config state starts) [
+    | inl it ↦ it
+    | inr faults ↦ absurd (
+        ∥∥₁_elim (safe faulted [] (_, faults, no_steps _)) ⊥_prop
+          λ (_, _, shown). never_shown shown)
+  ]
+
+  stays_safe : IsSafe old → IsSafe new
+  stays_safe safe outcome trace (a, starts, steps) =
+      let it = begins safe a starts in
+      safe outcome trace (it.state, it.starts,
+        same_end (with_attic base it.attic) steps it.state it.alike outcome trace refl)
+
+  source_explains :
+      IsSafe old
+      → (may_hang : HangingCalls) (behavior : Behavior) → Explanation new may_hang behavior
+      → Explanation old may_hang behavior
+  source_explains safe may_hang behavior why =
+      let begun = begins safe (why.run.state 0) why.starts in
+      let scene = with_attic base begun.attic in
+      let first : Stage scene (why.run.state 0) = record {
+        state = begun.state;
+        alike = begun.alike;
+      } in
+      record {
+        run = copy scene config why.run first;
+        starts = begun.starts;
+        is_fair = stays_fair scene config why.run first may_hang why.is_fair;
+        clock = why.clock;
+        never_goes_back = why.never_goes_back;
+        never_stops = why.never_stops;
+        explains = λ time.
+            let now = why.clock time in
+            let at = stage scene config why.run first now in
+            let used = uses_same scene config why.run first now in
+            let (shown, asked, maps, spawned) = why.explains time in
+            let refusals =
+              subst (Refusals old (behavior time)) (same_trace scene at.alike) (maps, spawned) in
+            (shows_too scene at.alike _ _ shown,
+              asks_too scene config _ _ at.alike (
+                subst
+                  (λ (it : Usage).
+                    MayAsk new.config (why.run.state now) it (behavior time).ledger.asked)
+                  used asked),
+              refusals.0, refusals.1);
+      }
+
+  pub pruning_stands_in : MayStandIn new old
+  pruning_stands_in = record {
+    is_safe = stays_safe;
+    allows =
+        λ safe may_hang behavior allowed. ∥∥₁_map allowed (source_explains safe may_hang behavior);
+    needs = λ safe operation _ it.
+        let begun = begins safe it.first it.starts in
+        may_reach old begun.state operation begun.starts (
+          gets_there (with_attic base begun.attic) it.steps begun.state begun.alike it.id operation
+            it.is_next);
+  }
+
+pub pruning_composes : PruningComposes
+pruning_composes config source main kept result pruned =
+    plainly_replaces (starting_at config (with_items source kept) main result)
+      (starting_at config source main result) (pruning_stands_in (plain_scene pruned) result config)
+
+pub pruning_needs_no_more :
+    (config : RuntimeConfig) (source : Program) (main : FunctionId) (kept : Items)
+    (result : Concrete)
+    → IsPruned source main kept
+    → NeedsNoMore
+        (starting_at config (with_items source kept) main result)
+        (starting_at config source main result)
+pruning_needs_no_more config source main kept result pruned =
+    plainly_needs (starting_at config (with_items source kept) main result)
+      (starting_at config source main result) (pruning_stands_in (plain_scene pruned) result config)
+
+pub hollowing_composes : HollowingComposes
+hollowing_composes config source main functions result it =
+    plainly_replaces (starting_at config (with_functions source functions) main result)
+      (starting_at config source main result) (pruning_stands_in (hollow_scene it) result config)
+
+pub hollowing_needs_no_more :
+    (config : RuntimeConfig) (source : Program) (main : FunctionId) (functions : Functions)
+    (result : Concrete)
+    → IsHollowed source no_instances main functions
+    → NeedsNoMore
+        (starting_at config (with_functions source functions) main result)
+        (starting_at config source main result)
+hollowing_needs_no_more config source main functions result it =
+    plainly_needs (starting_at config (with_functions source functions) main result)
+      (starting_at config source main result) (pruning_stands_in (hollow_scene it) result config)
+
+pub vacating_composes : VacatingComposes
+vacating_composes config source main statics result it =
+    plainly_replaces (starting_at config (with_statics source statics) main result)
+      (starting_at config source main result) (pruning_stands_in (vacated_scene it) result config)
+
+pub vacating_needs_no_more :
+    (config : RuntimeConfig) (source : Program) (main : FunctionId) (statics : List Static)
+    (result : Concrete)
+    → IsVacated source no_instances main statics
+    → NeedsNoMore
+        (starting_at config (with_statics source statics) main result)
+        (starting_at config source main result)
+vacating_needs_no_more config source main statics result it =
+    plainly_needs (starting_at config (with_statics source statics) main result)
+      (starting_at config source main result) (pruning_stands_in (vacated_scene it) result config)

@@ -1,0 +1,414 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Specializing, inlining and sweeping keep a program's meaning, whatever the heuristics choose.
+
+pub mod Agreement
+pub mod Calls
+pub mod Guarded
+pub mod Late
+pub mod Pure
+pub mod PureVectors
+pub mod Statements
+pub mod Vectors
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, context_of, or_fault, returned_value, returning, run_body, run_statement
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Program use Program, enter, tree_for
+from RattleDenotation.Tables use builds_tables, late_method
+from RattleLanguage.Options use bind, find, is_some, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionId, Local, Statement, Ty, call, function, local_types, skip,
+    switch, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations, Environment, same_type
+from RattleLanguage.Value use Callee, Value
+from RattleMirOptimizer.Copying use
+    Copies, CopiesArms, CopiesAt, CopiesStatement, Guest, Host, Instances, IsPlaced, Starts,
+    call_directly, call_instance, copy_abort, copy_arm, copy_assign, copy_block, copy_bulk,
+    copy_call, copy_cond, copy_exit, copy_label, copy_late, copy_loop, copy_next, copy_nothing,
+    copy_otherwise, copy_return, copy_store, copy_switch, copy_unreachable, copy_vector,
+    copy_with_storage, drop_assignment, drop_cond, drop_label, drop_switch, drop_vector, guest_of,
+    host_of, in_block, inline_body, inline_return, inlined, join_assignment, join_call, join_vector,
+    names, passing, to_caller
+from RattleMirOptimizer.Matching use Pairs, next_pair, no_pairs
+from RattleMirOptimizer.Proofs.Copying.Agreement use
+    Agree, Flows, accepts_declared, both_exit, fits_result, go_on, is_live, left_result,
+    refines_unless, returned, run_body-append, run_body-early, takes
+from RattleMirOptimizer.Proofs.Copying.Calls use
+    Enters, after_prologue, after_prologue-starts, if_found, inline_sound, typed_argument
+from RattleMirOptimizer.Proofs.Copying.Guarded use
+    guarded_at, guarded_then_plain, source_is, target_is
+from RattleMirOptimizer.Proofs.Copying.Late use late_sound
+from RattleMirOptimizer.Proofs.Copying.Statements use
+    Sound, SoundArms, SoundBody, SoundStatement, abort_sound, assign_sound, block_sound, bulk_sound,
+    call_sound, cond_sound, drop_sound, either_sound, empty_cond_sound, empty_switch_sound,
+    exit_sound, inline_return_sound, join_assignment_sound, join_call_sound, known_call_sound,
+    label_sound, loop_sound, return_sound, skip_sound, store_sound, switch_sound, then_sound,
+    unreachable_sound, with_storage_sound
+from RattleMirOptimizer.Proofs.Copying.Vectors use
+    IsLaidOut, drop_vector_sound, entered_is_laid_out, join_vector_sound, vector_sound
+from RattleMirOptimizer.Proofs.Refinement use
+    refines_fault, refines_pure, refines_refl, replace_call
+from RattleMirOptimizer.Proofs.Refinement.Expected use Expected
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Leeway, Refines, Same, Setting
+from RattleMirOptimizer.Proofs.Renaming use Kept, same_has_type, unchanged, was_faulty
+from RattleMirOptimizer.Renaming use Renaming, SameType, new_context, old_context
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use false, true, true≢false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A call of an instance stands for the same call of its callee.
+abbrev pub CallsInstance : Instances → (new old : Invocation) → Type 0
+CallsInstance instances new old =
+    (id : FunctionId) × (callee : Callee) × (values : List Value) × (result : Concrete) × (instances
+        id
+      ≡ some callee)
+    × (new ≡ call (record { id = id; generic_args = [] }) values result)
+    × (old ≡ call callee values result)
+
+pub known_is_early :
+    (context : Context) (name : RattleLanguage.Syntax.FunctionRef) (callee : Callee)
+    → RattleMirOptimizer.Renaming.known_callee context name ≡ some callee
+    → RattleDenotation.Tables.if_late name ≡ none
+known_is_early _ (RattleLanguage.Syntax.method (RattleLanguage.Syntax.known _) _ _ _) _ _ = refl
+known_is_early _ (RattleLanguage.Syntax.method _ _ _ _) callee p = absurd (none-ne-some callee p)
+known_is_early _ _ _ _ = refl
+
+-- What the setting has to allow, for a copy that may inline from this program.
+pub record Allows (setting : Setting) (program : Program) (instances : Instances) : Type 0 where
+  pub enters : Enters program setting
+  pub replaces :
+      (new old : Invocation) → CallsInstance instances new old → setting.leeway.Replaces new old
+
+started_is_laid_out : (host : Host) (g : Guest) (f : Function) {arguments : List Concrete}
+    → local_types f ≡ g.types
+    → Starts host.program.declarations f arguments g.terms
+    → IsLaidOut host g
+started_is_laid_out host g f same starts x ty found =
+    entered_is_laid_out (old_context (names host g)) (f.result ∷ local_types f) starts.has_layouts
+      (suc x) ty (ap (λ types. get_elem? types x) same ∙ found)
+
+mod _ (setting : Setting) where
+  append_sound :
+      (host : Host) (g : Guest) (placed : IsPlaced host g) (depth : ℕ) (s : Statement)
+      (first old new : Body)
+      → late_method s ≡ none
+      → Sound host setting g depth
+          (run_body (new_context (names host g)) host.types first)
+          (run_statement (old_context (names host g)) g.types s)
+      → SoundBody host setting g depth old new
+      → SoundBody host setting g depth (s ⨾ old) (append first new)
+  append_sound host g placed depth s first old new early start rest = record {
+    at = λ outer l' l h.
+        guarded_at (run_body-append (new_context (names host g)) host.types first new l')
+          (run_body-early (old_context (names host g)) g.types s old l early)
+          ((then_sound host setting g placed depth start rest).at outer l' l h);
+  }
+
+  mutual
+    pub copies_sound : {host : Host} {g : Guest} {depth : ℕ} {old new : Body}
+        → Copies host g depth old new
+        → Allows setting host.program host.instances
+        → IsPlaced host g
+        → IsLaidOut host g
+        → SoundBody host setting g depth old new
+    copies_sound (copy_nothing {host} {g} {depth}) allows placed laid =
+        skip_sound host setting g placed depth
+    copies_sound (copy_next {host} {g} {depth} {s} {t} {old} {new} early first rest) allows placed
+          laid =
+        record {
+          at = λ outer l' l h.
+              guarded_at (run_body-early (new_context (names host g)) host.types t new l' early.1)
+                (run_body-early (old_context (names host g)) g.types s old l early.0)
+                ((then_sound host setting g placed depth (statement_sound first allows placed laid)
+                    (copies_sound rest allows placed laid)).at
+                  outer l' l h);
+        }
+    copies_sound (copy_late {host} {g} {depth} {old} {new} late first rest) allows placed laid =
+        late_sound host setting g placed depth old new first late
+          (statement_sound first allows placed laid) (copies_sound rest allows placed laid)
+    copies_sound (drop_label {host} {g} {depth} {number} {old} {new} rest) allows placed laid =
+        label_sound host setting g placed depth number old new
+          (copies_sound rest allows placed laid)
+    copies_sound (drop_assignment {host} {g} {depth} {x} {e} {old} {new} p q rest) allows placed
+          laid =
+        drop_sound host setting g placed depth x e old new p q
+          (copies_sound rest allows placed laid)
+    copies_sound (drop_vector {host} {g} {depth} {x} {operation} {old} {new} p q rest) allows placed
+          laid =
+        drop_vector_sound host setting g depth x operation old new p q
+          (copies_sound rest allows placed laid)
+    copies_sound
+          (drop_cond {host} {g} {depth} {a} {on_true} {on_false} {old} {new} first second rest)
+          allows placed laid =
+        append_sound host g placed depth (Statement.cond a on_true on_false) skip old new refl
+          (empty_cond_sound host setting g placed depth a on_true on_false
+            (copies_sound first allows placed laid) (copies_sound second allows placed laid))
+          (copies_sound rest allows placed laid)
+    copies_sound (drop_switch {host} {g} {depth} {a} {arms} {empty} {old} {new} copied p rest)
+          allows placed laid =
+        append_sound host g placed depth (switch a arms) skip old new refl
+          (empty_switch_sound host setting g placed depth a arms empty
+            (arms_sound copied allows placed laid) p)
+          (copies_sound rest allows placed laid)
+    copies_sound
+          (join_assignment {host} {g} {depth} {temporary} {x} {y} {e} {e'} {old} {new} early p q
+            same rest)
+          allows placed laid =
+        join_assignment_sound host setting g placed depth temporary x y e e' old new early p q same
+          (copies_sound rest allows placed laid)
+    copies_sound
+          (join_call {host} {g} {depth} {temporary} {x} {y} {name} {name'} {olds} {news} {old} {new}
+            early p q typed callee same rest)
+          allows placed laid =
+        join_call_sound host setting g placed depth temporary x y name name' olds news old new early
+          p q typed callee same (copies_sound rest allows placed laid)
+    copies_sound
+          (join_vector {host} {g} {depth} {temporary} {x} {y} {from} {to} {old} {new} p q typed same
+            rest)
+          allows placed laid =
+        join_vector_sound host setting g placed depth x y q laid temporary from to old new p typed
+          same (copies_sound rest allows placed laid)
+    copies_sound
+          (inline_body {host} {g} {depth} {x} {y} {name} {olds} {news} {start} {ending} {body}
+            {last} {old} {new} it p same inner_placed parts inner ends rest)
+          allows placed laid =
+        append_sound host g placed depth (call x name olds)
+          (passing it.first news (in_block it.has_block (append body last))) old new
+          (known_is_early (old_context (names host g)) name it.callee it.is_named)
+          (inline_sound host setting g placed depth name x y it p inner_placed allows.enters olds
+            news start ending body last same parts
+            (copies_sound inner allows inner_placed
+              (started_is_laid_out host (inlined it y) it.f refl it.starts))
+            ends)
+          (copies_sound rest allows placed laid)
+    copies_sound (inline_return {host} {g} {depth} {y} {a} {b} {old} {new} p same) allows placed
+          laid =
+        inline_return_sound host setting g placed depth y a b old new p same
+
+    pub statement_sound : {host : Host} {g : Guest} {depth : ℕ} {old new : Statement}
+        → CopiesStatement host g depth old new
+        → Allows setting host.program host.instances
+        → IsPlaced host g
+        → IsLaidOut host g
+        → SoundStatement host setting g depth old new
+    statement_sound (copy_assign {host} {g} {depth} {x} {y} {e} {e'} p same) allows placed laid =
+        assign_sound host setting g placed depth x y e e' p same
+    statement_sound (copy_store {host} {g} {depth} {p} {q} {a} {b} place value) allows placed laid =
+        store_sound host setting g placed depth p q a b place value
+    statement_sound (copy_bulk {host} {g} {depth} {x} {y} {op = it} {olds} {news} p same) allows
+          placed laid =
+        bulk_sound host setting g placed depth x y it olds news p same
+    statement_sound (copy_vector {host} {g} {depth} {x} {y} {old} {new} p same) _ placed laid =
+        vector_sound host setting g placed depth x y p laid old new same
+    statement_sound (copy_call {host} {g} {depth} {x} {y} {old} {new} {olds} {news} p name same)
+          allows placed laid =
+        call_sound host setting g placed depth x y old new olds news p name same
+    statement_sound
+          (call_instance {host} {g} {depth} {x} {y} {old} {id} {olds} {news} callee is_named
+            is_instance p same)
+          allows placed laid =
+        known_call_sound host setting g placed depth x y old (function id []) olds news callee
+          (record { id = id; generic_args = [] }) is_named refl
+          (λ values result.
+            replace_call _ _
+              (allows.replaces _ _ (id, callee, values, result, is_instance, refl, refl))
+              λ value. refines_pure value value refl)
+          p same
+    statement_sound
+          (call_directly {host} {g} {depth} {x} {y} {old} {new} {olds} {news} callee was_named
+            is_named p same)
+          allows placed laid =
+        known_call_sound host setting g placed depth x y old new olds news callee callee was_named
+          is_named (λ _ _. refines_refl _) p same
+    statement_sound (copy_label {host} {g} {depth}) allows placed laid =
+        skip_sound host setting g placed depth
+    statement_sound (copy_with_storage {host} {g} {depth} {x} {y} {s} {t} {old} {new} p same body)
+          allows placed laid =
+        with_storage_sound host setting g placed depth x y s t old new p same
+          (copies_sound body allows placed laid)
+    statement_sound
+          (copy_cond {host} {g} {depth} {a} {b} {old} {new} {old'} {new'} test on_true on_false)
+          allows placed laid =
+        cond_sound host setting g placed depth a b old new old' new' test
+          (copies_sound on_true allows placed laid) (copies_sound on_false allows placed laid)
+    statement_sound (copy_switch {host} {g} {depth} {a} {b} {old} {new} test arms) allows placed
+          laid =
+        switch_sound host setting g placed depth a b old new test
+          (arms_sound arms allows placed laid)
+    statement_sound (copy_block {host} {g} {depth} {old} {new} body) allows placed laid =
+        block_sound host setting g placed depth old new (copies_sound body allows placed laid)
+    statement_sound (copy_loop {host} {g} {depth} {old} {new} body) allows placed laid =
+        loop_sound host setting g placed depth old new (copies_sound body allows placed laid)
+    statement_sound (copy_exit {host} {g} {depth} {levels} below) allows placed laid =
+        exit_sound host setting g placed depth levels below
+    statement_sound (copy_return {host} {g} {depth} {a} {b} p same) allows placed laid =
+        return_sound host setting g placed depth a b p same
+    statement_sound (copy_abort {host} {g} {depth} {kind}) allows placed laid =
+        abort_sound host setting g placed depth kind
+    statement_sound (copy_unreachable {host} {g} {depth}) allows placed laid =
+        unreachable_sound host setting g placed depth
+
+    arms_sound : {host : Host} {g : Guest} {depth : ℕ} {old new : Arms}
+        → CopiesArms host g depth old new
+        → Allows setting host.program host.instances
+        → IsPlaced host g
+        → IsLaidOut host g
+        → SoundArms host setting g depth old new
+    arms_sound (copy_arm {host} {g} {depth} {keys} body rest) allows placed laid = λ bits.
+        either_sound host setting g placed depth (is_some (find (eqb bits) keys))
+          (copies_sound body allows placed laid) (arms_sound rest allows placed laid bits)
+    arms_sound (copy_otherwise body) allows placed laid = λ _. copies_sound body allows placed laid
+
+same_have_types : (r : Renaming) {olds news : List Ty}
+    → Pairs (SameType r) olds news
+    → (values : List Value)
+    → have_types (old_context r) values olds ≡ have_types (new_context r) values news
+same_have_types _ no_pairs [] = refl
+same_have_types _ no_pairs (_ ∷ _) = refl
+same_have_types _ (next_pair _ _) [] = refl
+same_have_types r (next_pair {a} {b} same rest) (value ∷ values) =
+    λ i. same_has_type r a b same value i && same_have_types r rest values i
+
+abbrev pub setting_of : Program → Leeway → Setting
+setting_of program leeway = record {
+  enters = enter program;
+  Offers = λ _ _. ⊥;
+  leeway = leeway;
+  Expects = Expected program.declarations program.statics;
+}
+
+-- Once both have started, the copy does what the function does.
+pub copy_refines :
+    {program : Program} {instances : Instances} {old new : Function}
+    {arguments new_arguments : List Concrete} (setting : Setting)
+    (it : CopiesAt program instances old arguments new new_arguments)
+    → Enters program setting
+    → ((a b : Invocation) → CallsInstance instances a b → setting.leeway.Replaces a b)
+    → (values : List Value) (result : Concrete)
+    → Refines setting Same
+        (after_prologue program.declarations new new_arguments values result)
+        (after_prologue program.declarations old arguments values result)
+copy_refines {program} {instances} {old} {new} setting it enters replaces values result =
+    target_is (after_prologue-starts it.new_starts values result) (
+      source_is (after_prologue-starts it.old_starts values result) (
+        refines_unless
+          (unchanged λ i. or_fault (bind (it.parts.1 i) λ own. only_if (same_type own result) tt))
+          λ _.
+            if_found (only_if (have_types (old_context r) values old.parameters) (get_elem? values))
+              _
+              λ _ found.
+                let (are_typed, same) =
+                  only_if_found (have_types (old_context r) values old.parameters)
+                    (get_elem? values) found in
+                source_is (ap (running (old_context r) old) (sym same)) (
+                  target_is
+                    ((λ i.
+                        or_fault (
+                          only_if ((sym (same_have_types r it.parts.0 values) ∙ are_typed) i)
+                            (get_elem? values))
+                        >>= running (new_context r) new)
+                      ∙ pure-bind (get_elem? values) _)
+                    (guarded_then_plain
+                      ((copies_sound setting it.parts.3
+                          (record { enters = enters; replaces = replaces }) it.parts.2
+                          (started_is_laid_out host g old refl it.old_starts)).at
+                        (get_elem? values) (get_elem? values) (get_elem? values)
+                        (at_start are_typed))
+                      (λ _ _. at_end) λ flow p. absurd (true≢false (sym (any_result flow) ∙ p))))))
+  where
+    host : Host
+    host = host_of program instances new it.new_terms
+
+    g : Guest
+    g = guest_of old it.old_terms it.local it.is_dead 0 to_caller
+
+    r : Renaming
+    r = names host g
+
+    running : Context → Function → Locals → Code Value
+    running context f locals = run_body context (local_types f) f.body locals >>= λ flow.
+        or_fault (returned_value context f.result flow)
+
+    any_result : (flow : Flow) → fits_result host g flow ≡ true
+    any_result (returning _) = refl
+    any_result _ = refl
+
+    kept_argument :
+        have_types (old_context r) values old.parameters ≡ true
+        → (x y : Local) → it.local x ≡ some y
+        → (found : Option Value) → get_elem? values x ≡ found
+        → Kept (get_elem? values x) (get_elem? values y)
+    kept_argument _ _ _ _ none p = was_faulty p
+    kept_argument are_typed x y renamed (some value) p = unchanged (
+        ap (get_elem? values) (
+          some-injective x y (
+            sym (
+              it.keeps_parameters x
+                (typed_argument (old_context r) values old.parameters [] are_typed x value p).0)
+            ∙ renamed)))
+
+    no_argument :
+        have_types (old_context r) values old.parameters ≡ true
+        → (x : Local) → length g.types ≤ x
+        → (found : Option Value) → get_elem? values x ≡ found
+        → found ≡ none
+    no_argument _ _ _ none _ = refl
+    no_argument are_typed x beyond (some value) p = absurd (omega (
+          accepts_declared (old_context r) g.types x value
+            (typed_argument (old_context r) values old.parameters old.variables are_typed x value
+              p).1))
+
+    at_start :
+        have_types (old_context r) values old.parameters ≡ true
+        → Agree g (get_elem? values) (get_elem? values) (get_elem? values)
+    at_start are_typed = record {
+      carries = λ x y renamed. kept_argument are_typed x y (is_live g x y renamed).1 _ refl;
+      keeps = λ _ _. refl;
+      unset = λ x beyond. no_argument are_typed x beyond _ refl;
+      plain = λ x value p.
+          (takes (old_context r) g x value
+            (typed_argument (old_context r) values old.parameters old.variables are_typed x value
+              p).1).plain;
+      fresh = λ _ _ _ _ was _. was;
+    }
+
+    at_end : {flow' flow : Flow}
+        → Flows g 0 (get_elem? values) flow' flow
+        → Refines setting Same
+            (or_fault (returned_value (new_context r) new.result flow'))
+            (or_fault (returned_value (old_context r) old.result flow))
+    at_end (go_on _ _ _) = refines_fault
+    at_end (both_exit _ _ _ _ _) = refines_fault
+    at_end (returned value _) =
+        source_is
+          (λ i. or_fault (only_if (same_has_type r old.result new.result it.parts.1 value i) value))
+          (refines_refl _)
+    at_end (left_result _ _ _ p _) = cc
+
+pub enters_own : (program : Program) (leeway : Leeway) → Enters program (setting_of program leeway)
+enters_own program _ = record {
+  each = λ callee f _ is_defined _ values result.
+      (builds_tables f, λ i. tree_for program (is_defined i) (call callee values result));
+}
+
+-- A function that starts with no generic arguments faults on any.
+pub no_arguments : {declarations : Declarations} {f : Function} {terms : Environment}
+    → Starts declarations f [] terms
+    → (first : Concrete) (rest : List Concrete) → context_of declarations f (first ∷ rest) ≡ none
+no_arguments {declarations} {f} starts first rest =
+    let takes_none =
+      (eqb-eq-true_iff 0 f.generics.parameter_count).0
+        (only_if_found (eqb 0 f.generics.parameter_count) _ starts.has_terms).0 in
+    rw ((eqb-eq-false_iff (suc (length rest)) f.generics.parameter_count).1 omega)

@@ -1,0 +1,251 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A build that runs again when it is asked or a file changes, and redoes only what the edits reach.
+//!
+//! Each one gives a fresh build's errors, or a program that behaves like a fresh build's. That is only
+//! tested, so no step that leads to a verdict takes anything from it. `docs/REFERENCE.md` has exceptions.
+
+use super::crates::Crate;
+use super::executable::Executable;
+use super::kept::Kept;
+use super::round::{self, Bases};
+use super::specialized::Export;
+use cli::arguments::Arguments;
+use driver::Scratches;
+use limits::{
+    WATCH_GLANCE_FILES, WATCH_GLANCE_MILLISECONDS, WATCH_LONGEST_LOOK_MILLISECONDS,
+    WATCH_PAUSE_MILLISECONDS, WATCH_PAUSE_PER_LOOK,
+};
+use pool::Pool;
+use std::io::{self, Read, Write};
+use std::thread;
+use std::time::{Duration, UNIX_EPOCH};
+
+#[never_panics]
+#[unconfined]
+pub fn run(arguments: &Arguments<'_>, listed: &[Crate<'_>], pool: &Pool) -> Result<(), String> {
+    let mut build = Build {
+        crates: Vec::new(),
+        bases: Bases::new(),
+        offered: Vec::new(),
+        executable: Executable::new(arguments.output),
+        edited: Vec::new(),
+    };
+    let scratches = Scratches::new();
+    for it in listed {
+        let kept = Kept::new(it, arguments, scratches.share());
+        build.crates.push(Some(kept));
+    }
+
+    let outcome = build.serve(arguments, listed, pool);
+    let cleaned = build.executable.clean_up();
+
+    // The process is about to exit, so freeing this would only waste time.
+    std::mem::forget(build);
+    outcome.and(cleaned)
+}
+
+#[derive(Drop)]
+struct Build {
+    /// One for each listed crate. It is missing only while some thread has it.
+    crates: Vec<Option<Kept>>,
+    bases: Bases,
+    /// What the crates exported when they were last specialized.
+    offered: Vec<Export>,
+    executable: Executable,
+    /// The files that were edited last, which are likely to be again: each one's crate and position.
+    edited: Vec<(usize, usize)>,
+}
+
+impl Build {
+    #[never_panics]
+    #[unconfined]
+    fn serve(
+        &mut self,
+        arguments: &Arguments<'_>,
+        listed: &[Crate<'_>],
+        pool: &Pool,
+    ) -> Result<(), String> {
+        // A build skips the dependents of a crate that fails, and those would then look new.
+        if arguments.watches {
+            self.take_changes(listed, pool);
+        }
+
+        loop {
+            let outcome = self.rebuild(arguments, listed, pool);
+            match self.answer_and_wait(&outcome, arguments.watches, listed, pool) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return outcome.map_err(|_| String::from("error: the last build failed"));
+                }
+                Err(error) => return Err(format!("error: can't use a standard stream: {error}")),
+            }
+        }
+    }
+
+    /// Gives `false` once the input has ended.
+    #[never_panics]
+    #[unconfined]
+    fn answer_and_wait(
+        &mut self,
+        outcome: &Result<(), String>,
+        watches: bool,
+        listed: &[Crate<'_>],
+        pool: &Pool,
+    ) -> io::Result<bool> {
+        answer(outcome)?;
+        if !watches {
+            return wait_for_line();
+        }
+
+        self.wait_for_change(listed, pool);
+        Ok(true)
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn wait_for_change(&mut self, listed: &[Crate<'_>], pool: &Pool) {
+        // On one thread, a look's time is all that it costs.
+        let alone = pool.alone();
+        loop {
+            let start = milliseconds();
+            round::look(listed, &mut self.crates, &alone);
+            if self.take_changes(listed, pool) {
+                return;
+            }
+            if self.pause(pause_after(milliseconds().saturating_sub(start)))
+                && self.take_changes(listed, pool)
+            {
+                return;
+            }
+        }
+    }
+
+    /// It ends early, and says so, if a file that was edited lately has other times.
+    #[never_panics]
+    #[unconfined]
+    fn pause(&mut self, milliseconds: u64) -> bool {
+        for _glance in 0..milliseconds / WATCH_GLANCE_MILLISECONDS {
+            let _ = thread::try_sleep(Duration::from_millis(WATCH_GLANCE_MILLISECONDS));
+            for &(position, file) in &self.edited {
+                if let Some(Some(kept)) = self.crates.get_mut(position)
+                    && kept.sources.glance_at(file)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reads what a look has found.
+    #[never_panics]
+    #[unconfined]
+    fn take_changes(&mut self, listed: &[Crate<'_>], pool: &Pool) -> bool {
+        let mut has_changed = false;
+        for it in listed {
+            if let Some(Some(kept)) = self.crates.get_mut(it.position) {
+                has_changed |= kept.look_for_changes(it, pool);
+                if let Some(file) = kept.sources.take_edited() {
+                    remember(&mut self.edited, (it.position, file));
+                }
+            }
+        }
+        has_changed
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn rebuild(
+        &mut self,
+        arguments: &Arguments<'_>,
+        listed: &[Crate<'_>],
+        pool: &Pool,
+    ) -> Result<(), String> {
+        self.executable.set_aside()?;
+
+        let objects = round::run(
+            listed,
+            &mut self.crates,
+            &mut self.bases,
+            &mut self.offered,
+            arguments,
+            pool,
+        )?;
+        let outcome = self.executable.link(objects, arguments, pool);
+        if outcome.is_err() && self.forget_patched() {
+            let objects = round::run(
+                listed,
+                &mut self.crates,
+                &mut self.bases,
+                &mut self.offered,
+                arguments,
+                pool,
+            )?;
+            self.executable.link(objects, arguments, pool)?;
+        } else {
+            outcome?;
+        }
+        super::note_unproved()
+    }
+
+    /// Copies that nothing wants any more may be to blame for a failed link.
+    #[never_panics]
+    fn forget_patched(&mut self) -> bool {
+        let mut has_any = false;
+        for kept in self.crates.iter_mut().flatten() {
+            has_any |= kept.forget_object_if_patched();
+        }
+        has_any
+    }
+}
+
+#[never_panics]
+fn remember(edited: &mut Vec<(usize, usize)>, file: (usize, usize)) {
+    edited.retain(|it| *it != file);
+    edited.insert(0, file);
+    edited.truncate(WATCH_GLANCE_FILES);
+}
+
+/// Unlike `Instant::now`, this can't abort. But the time of day may jump.
+#[never_panics]
+#[unconfined]
+fn milliseconds() -> u64 {
+    match UNIX_EPOCH.try_elapsed() {
+        Ok(time) => u64::try_from(time.as_millis()).unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+#[never_panics]
+fn pause_after(look: u64) -> u64 {
+    let counted = look.min(WATCH_LONGEST_LOOK_MILLISECONDS);
+    let pause = counted.saturating_mul(WATCH_PAUSE_PER_LOOK);
+    pause.max(WATCH_PAUSE_MILLISECONDS)
+}
+
+#[never_panics]
+#[unconfined]
+fn answer(outcome: &Result<(), String>) -> io::Result<()> {
+    match outcome {
+        Ok(()) => io::stdout().write_all("ok\n".as_bytes())?,
+        Err(report) => {
+            io::stderr().write_all(format!("{report}\n").as_bytes())?;
+            io::stdout().write_all("failed\n".as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+#[never_panics]
+#[unconfined]
+fn wait_for_line() -> io::Result<bool> {
+    let mut byte = [0u8];
+    while byte[0] != b'\n' {
+        if io::stdin().read(&mut byte)? == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}

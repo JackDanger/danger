@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that runs while MIR stands still.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Program use Encloses, lasting, op_at, outermost
+from Rattle.flat_ir.types use Room
+from Rattle.flat_rules.specs.Reading.Data use Datum, IsEarlier, Regs, memory
+from Rattle.flat_rules.specs.Reading.Known use
+    Begins, Code, IsInnermost, IsInside, IsLasting, IsNoLater, IsSettled, Mark, Run, base, computed,
+    reader_of, size_of, start_of, stored, this, uses
+from Rattle.o3_interface.specs.Frame use is_spill
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_tracking.specs.Activation use setting
+from Rattle.o3_tracking.specs.Builtins.Copying use after
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Reader use Taken
+from Rattle.o3_tracking.specs.Reading.Statements use At
+from Rattle.o3_tracking.specs.Shared.Loans use Loan
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from RattleFunction.Agreement use IsWellFormed
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use Local
+from RattleMachine.Thread use Computation
+from RattleTables.Table use IsIn
+from std.Bool use false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub Facts : Type 1
+Facts = Regs → Bytes → Type 0
+
+-- How far the builder has come.
+pub record Made : Type 0 where
+  pub position : ℕ
+  pub variables : ℕ
+  pub objects : ℕ
+  pub scope : ℕ  -- the innermost object whose scope is open
+  pub inner : ℕ  -- the innermost room that is open, as in `Mark`
+  pub rooms : List Room  -- the objects
+
+abbrev pub mark_at : Made → Mark
+mark_at made = record {
+  objects = made.objects;
+  inner = made.inner;
+  rooms = made.rooms;
+  shares = true;
+}
+
+abbrev pub taken_of : Made → Taken
+taken_of made = record { registers = made.position; depth = made.objects }
+
+-- What the code may write, beside what it makes.
+pub record Allowed : Type 1 where
+  pub Variable : ℕ → Type 0
+  pub Hidden : (object offset : ℕ) → Type 0
+  pub Address : ℕ → Type 0
+  pub objects : ℕ  -- a bound on those that it makes
+
+abbrev pub nothing : Allowed
+nothing = record { Variable = λ _. ⊥; Hidden = λ _ _. ⊥; Address = λ _. ⊥; objects = 0 }
+
+-- These bytes, through a pointer with this mark.
+abbrev pub behind : Run → (mark : Option ℕ) (address size : ℕ) → Allowed
+behind it mark address size = record {
+  Variable = λ _. ⊥;
+  Hidden = λ object offset.
+      (mark ≡ some object) × (in_range (range address size) (start_of it object + offset) ≡ true);
+  Address = λ other. in_range (range address size) other ≡ true;
+  objects = 0;
+}
+
+-- The local's variables, or its room.
+abbrev pub home_of : Run → Local → (bound : ℕ) → Allowed
+home_of it local bound = record {
+  Variable = uses it (it.home local) (size_of it local);
+  Hidden = λ object offset.
+      (pointer : ℕ) × (it.home local ≡ stored (memory pointer))
+      × (object ≡ (op_at it.program pointer).c)
+      × IsInside it (range (start_of it object + offset) 1) object;
+  Address = λ address.
+      (pointer : ℕ) × (it.home local ≡ stored (memory pointer))
+      × IsInside it (range address 1) (op_at it.program pointer).c;
+  objects = bound;
+}
+
+mod _ (it : Run) (made : Made) where
+  -- The statement began in this scope.
+  pub record IsWithin (scope : Scope) : Type 0 where
+    pub depth : scope.depth ≤ made.objects
+    pub storages : (object : ℕ)
+        → IsIn object scope.given
+        → (object < scope.depth)
+          × ((object ≡ made.scope) ⊎ Encloses it.program.objects object made.scope)
+    pub roots :
+        ((made.scope ≡ outermost) ⊎ Encloses it.program.objects outermost made.scope)
+        × (Begins it (mark_at made) → IsInnermost it made.inner)
+    pub variables : (local variable : ℕ)
+        → uses it (it.home local) (size_of it local) variable
+        → variable < made.variables
+    pub rooms : (object local : ℕ) → it.owner object ≡ some local → object < made.objects
+    pub loans : (loan : Loan) (place : Datum)
+        → IsIn loan scope.loans
+        → it.home loan.local ≡ computed place
+        → IsEarlier place (size_of it loan.local) made.position
+          × IsNoLater it (it.made_before loan.local) (mark_at made)
+    pub pins : (value : ℕ) → it.result ≡ some value → value < made.position
+
+  -- The builder has gone on, in the same scope or an inner one.
+  pub record IsFurther (more : Made) : Type 0 where
+    pub counts :
+        (made.position ≤ more.position)
+        × (made.variables ≤ more.variables)
+        × (made.objects ≤ more.objects)
+    pub scope : (more.scope ≡ made.scope) ⊎ Encloses it.program.objects made.scope more.scope
+    pub inner :
+        Begins it (mark_at more)
+        → Begins it (mark_at made)
+          × ((more.inner ≡ made.inner)
+              ⊎ (¬ (made.inner ≡ lasting) × Encloses it.program.objects made.inner more.inner))
+
+  abbrev pub IsNew : (bound object : ℕ) → Type 0
+  IsNew bound object =
+      ((made.objects ≤ object) × (object < bound))
+      × (IsLasting it object
+          ⊎ Encloses it.program.objects made.scope object
+          ⊎ (Begins it (mark_at made)
+              × ¬ (made.inner ≡ lasting)
+              × Encloses it.program.objects made.inner object))
+
+  pub record Changes (allowed : Allowed) (old : Regs) (bytes : Bytes) (new : Regs) (now : Bytes)
+      : Type 0 where
+    pub values :
+        (index : ℕ) → index < made.position → new.state.values index ≡ old.state.values index
+    pub variables : (variable : ℕ)
+        → variable < made.variables
+        → (new.state.variables variable ≡ old.state.variables variable) ⊎ allowed.Variable variable
+    pub hidden : (object offset : ℕ)
+        → (new.state.hidden object offset ≡ old.state.hidden object offset)
+          ⊎ allowed.Hidden object offset
+          ⊎ IsNew allowed.objects object
+    pub same : (new.state.base ≡ old.state.base) × (new.hiding ≡ old.hiding)
+    pub has_base : old.state.base ≡ base it
+    pub memory : (address : ℕ)
+        → is_spill it.call.frame address ≡ false
+        → (now address ≡ bytes address)
+          ⊎ allowed.Address address
+          ⊎ ((object : ℕ) × IsNew allowed.objects object × IsInside it (range address 1) object)
+    pub are_bytes : AreBytes bytes → AreBytes now
+
+  -- It may call the routine that copies, so MIR's count of steps may change.
+  pub record Travels (from to : Code it) (known : Known) (now : MirState) (allowed : Allowed)
+      (Needs : Facts) (Gives : Regs → Bytes → Facts) : Type 1 where
+    pub runs :
+        (scope : Scope) (any_bytes : Bytes) (First Then : Facts) (points : Points (this it).mid)
+        (tree : Computation)
+        → IsWithin scope
+        → IsSettled it scope known now
+        → IsWellFormed (setting it.call) now.memory any_bytes
+        → ((regs : Regs) (bytes : Bytes) → First regs bytes → AreBytes bytes × Needs regs bytes)
+        → ((regs : Regs) (bytes : Bytes) (new_regs : Regs) (new : Bytes)
+            → First regs bytes
+            → Changes allowed regs bytes new_regs new
+            → Gives regs bytes new_regs new
+            → Then new_regs new)
+        → ((steps : ℕ) → At (reader_of it) points tree (after now steps) to Then)
+        → (steps : ℕ) → At (reader_of it) points tree (after now steps) from First
+
+  -- From where the builder is.
+  abbrev pub Moves : (to : Code it)
+      → Known
+      → MirState
+      → Allowed
+      → (Needs : Facts) (Gives : Regs → Bytes → Facts) → Type 1
+  Moves = Travels (some made.position)

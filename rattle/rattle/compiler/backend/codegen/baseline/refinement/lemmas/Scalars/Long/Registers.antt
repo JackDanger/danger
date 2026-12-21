@@ -1,0 +1,594 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operators on 128 bits that need only registers, except for division.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Machine use Core, bit, compared, flip_sign, wrap
+from Rattle.x64_refinement.specs.Instructions use
+    Adc, Add, And, Bits, Or, Popcnt, R8, R9, Rax, Rcx, Rdi, Rdx, Rsi, Sbb, Sub, Xor
+from Rattle.x64_refinement.specs.Internal.Long use
+    AddHalves, InvertPair, IsLess, LongComparison, MultiplyPairs, OnPairs, PairUnary, ReversePair,
+    UseComparison
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, assuming, go, go_any
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use xor-all_ones
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Counting use
+    ones_in_all, pair, run_leading_zeros, run_trailing_zeros
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Negating use run_negate_if
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use run_load_long
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Narrowing use run_ordering
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use
+    Changes, HasOperand, HasOperands, HasWords, InPair, WithPair, long_in_pair
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use
+    fits-bit_and, fits-bit_or, fits-bit_xor, fits-wrap
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use run_set_bit
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Shuffles use
+    reversed, reversed-lt, reversed_halves, run_reverse
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Counts use
+    few_places, is_above, is_under, same_leading, same_ones, same_trailing
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Digits use word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use joined, long, word, wrapped_halves
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Products use
+    bitwise_halves, halves_from_bits, low_product, second_of_product
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Sums use
+    add_nothing, subtract_nothing, word_of_difference, word_of_sum
+from RattleDenotation.Expressions use Locals
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Bits use bit_at, count_places
+from RattleLanguage.Operators use bitwise, int_binary, int_result, ordering, unary_value
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Proofs.Value use fits-from_bits
+from RattleLanguage.Syntax use
+    BinaryOp, Mode, Operand, UnaryOp, abs, count_ones, eq, ge, gt, i8, le, leading_zeros, lt, ne,
+    neg, reverse_bits, saturating, strict, swap_bytes, three_way, trailing_zeros, wrapping
+from RattleLanguage.Value use Provenance, Value, bool, fits, from_bits, int, to_bits, width
+from RattleLemmas.Bits use count_ones as ones
+from RattleLemmas.Proofs.Bits.Counting use count_ones-le, count_ones_parts
+from RattleMachine.Thread use Computation
+from native.Bits use
+    bit_and-div-two-pow, bit_and-le_left, bit_and-mod-two-pow, bit_or-div-two-pow,
+    bit_or-lt-two-pow, bit_or-mod-two-pow, bit_xor-div-two-pow, bit_xor-lt-two-pow,
+    bit_xor-mod-two-pow
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub long_width : (signed : Bool) → width (long signed) ≡ 128
+long_width true = refl
+long_width false = refl
+
+long_bits : (signed : Bool) (n : ℤ) → to_bits (long signed) n ≡ word n 1 * 2 ^ 64 + word n 0
+long_bits true n = sym (joined n)
+long_bits false n = sym (joined n)
+
+at_width : (bits : ℕ → ℕ) (signed : Bool) (result : Value)
+    → some (int (long signed) (from_bits (long signed) (bits (width (long signed))))) ≡ some result
+    → some (int (long signed) (from_bits (long signed) (bits 128))) ≡ some result
+at_width _ true _ gives = gives
+at_width _ false _ gives = gives
+
+are_words : (n : ℤ) → (word n 0 < 2 ^ 64) × (word n 1 < 2 ^ 64)
+are_words n = (word-lt (2 ^ 64) omega n 0, word-lt (2 ^ 64) omega n 1)
+
+mod _ (Public : Provenance → Type 0) (low high : ℕ) (signed : Bool) (result : Value) where
+  pub is_long_result : (n : ℤ)
+      → some (int (long signed) n) ≡ some result
+      → fits (long signed) n ≡ true
+      → HasWords low high n
+      → InPair Public low high result
+  is_long_result n gives does_fit has_words =
+      subst (InPair Public low high) {x = int (long signed) n} (cc only gives)
+        (long_in_pair Public low high signed n does_fit has_words)
+
+  from_long_bits : (bits : ℕ)
+      → some (int (long signed) (from_bits (long signed) bits)) ≡ some result
+      → bits < 2 ^ 128
+      → (low ≡ bits % 2 ^ 64) × (high ≡ bits / 2 ^ 64)
+      → InPair Public low high result
+  from_long_bits bits gives is_small parts =
+      let (first, second) = halves_from_bits signed bits is_small in
+      is_long_result _ gives (fits-from_bits (long signed) bits (rw (long_width signed) is_small))
+        (parts.0 ∙ sym first, parts.1 ∙ sym second)
+
+  small_count : (count : ℕ)
+      → some (int (long signed) (pos count)) ≡ some result
+      → count ≤ 128
+      → (low ≡ count) × (high ≡ 0)
+      → InPair Public low high result
+  small_count count gives is_small parts =
+      is_long_result _ gives (grind_qf only is_small) (grind_qf only (is_small, parts))
+
+  -- For a mode that keeps the low 128 bits.
+  pub wraps : (mode : Mode) (n : ℤ)
+      → int_result mode (long signed) n ≡ some result
+      → ¬ (mode ≡ saturating)
+      → HasWords low high n
+      → InPair Public low high result
+  wraps strict n gives _ has_words =
+      let (does_fit, same) = only_if_found (fits (long signed) n) (int (long signed) n) gives in
+      is_long_result n (ap some same) does_fit has_words
+  wraps wrapping n gives _ has_words =
+      let (first, second) = wrapped_halves signed n in
+      is_long_result _ gives (fits-wrap (long signed) n)
+        (has_words.0 ∙ sym first, has_words.1 ∙ sym second)
+  wraps saturating _ _ never _ = absurd (never refl)
+  wraps _ _ gives _ _ = absurd (cc only gives)
+
+abbrev pub IsInRegisters : UnaryOp → Type 0
+IsInRegisters (abs _) = ⊥
+IsInRegisters _ = Unit
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  run_invert :
+      InvertPair at from to
+      → ((t : Core)
+          → kept t ≡ kept s
+          → (t.register Rax ≡ 2 ^ 64 - 1 - s.register Rax)
+            × (t.register Rdx ≡ 2 ^ 64 - 1 - s.register Rdx)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_invert code rest = assuming λ _ words. go code.first tt tt refl (
+      go code.rest tt tt refl
+        (rest _ refl (xor-all_ones _ (words.register Rax), xor-all_ones _ (words.register Rdx))))
+
+  run_count_ones :
+      (Is (Bits Popcnt Rax Rax) ▹ Is (Bits Popcnt Rdx Rdx) ▹ AddHalves) at from to
+      → ((t : Core)
+          → kept t ≡ kept s
+          → (t.register Rax ≡ ones (pair s)) × (t.register Rdx ≡ 0)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_count_ones code rest = assuming λ _ words.
+      let (low, high) : ℕ × ℕ = (s.register Rax, s.register Rdx) in
+      go_any code.first tt tt λ first is_first. go_any code.rest.first tt tt λ second is_second.
+        let total : wrap (first + second + 0) ≡ ones (pair s) =
+          omega only (is_first ∙ ones_in_all 64 low (words.register Rax),
+            is_second ∙ ones_in_all 64 high (words.register Rdx),
+            count_ones_parts 64 high low (words.register Rax),
+            count_ones-le 64 low (words.register Rax),
+            count_ones-le 64 high (words.register Rdx)) in
+        go code.rest.rest.first tt tt refl
+          (go code.rest.rest.rest tt tt refl (rest _ refl (total, refl)))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (from to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} (signed : Bool) (a : ℤ)
+    (result : Value) (source : Operand) (operand : HasOperand scope locals h s signed source a)
+    (rest : WithPair scope locals h aim tree to result) where
+  ready_at : (t : Core) → kept t ≡ kept s → Ready scope scope.bottom locals h.shared (kept t)
+  ready_at _ keeps = subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps operand.ready
+
+  abbrev bits : ℕ
+  bits = to_bits (long signed) a
+
+  has_bits : (pair s ≡ bits) × (bits < 2 ^ 128)
+  has_bits = (omega only (operand.has_words, long_bits signed a),
+      omega only (long_bits signed a, are_words a))
+
+  counted : (test : (bits place : ℕ) → Bool) (t : Core)
+      → some (int (long signed) (pos (count_places (width (long signed)) (test bits))))
+        ≡ some result
+      → kept t ≡ kept s
+      → (t.register Rax ≡ count_places 128 (test bits)) × (t.register Rdx ≡ 0)
+      → At aim tree h to t
+  counted test t gives keeps has = rest t (ready_at t keeps) (
+      small_count _ _ _ signed result (count_places 128 (test bits))
+        (subst (λ k. some (int (long signed) (pos (count_places k (test bits)))) ≡ some result)
+          (long_width signed) gives)
+        (few_places 128 (test bits)) has)
+
+  run_reverse_pair : (operator : UnaryOp)
+      → ReversePair this.plan operator source at from to
+      → some (
+          int
+            (long signed)
+            (from_bits (long signed) (reversed operator (width (long signed)) bits)))
+        ≡ some result
+      → At aim tree h from s
+  run_reverse_pair operator code gives =
+      run_load_long at _ operand.ready Rdx Rax source _ a code.first (refl, refl) operand.is_read
+        λ _ _. run_reverse at _ operator Rax code.rest.first (inl refl) λ t first is_low.
+          run_reverse at to operator Rdx code.rest.rest (inr refl) λ u second is_high.
+            let (low, high) : ℕ × ℕ =
+              (reversed operator 64 (word a 1), reversed operator 64 (word a 0)) in
+            let both : reversed operator 128 bits ≡ high * 2 ^ 64 + low =
+              ap (reversed operator 128) (long_bits signed a)
+              ∙ reversed_halves operator _ _ (are_words a) in
+            let small : (low < 2 ^ 64) × (high < 2 ^ 64) =
+              (reversed-lt operator 64 _, reversed-lt operator 64 _) in
+            let has_low : u.register Rax ≡ low = second.others Rax refl ∙ is_low in
+            let has_high : u.register Rdx ≡ high =
+              is_high ∙ ap (reversed operator 64) (first.others Rdx refl) in
+            rest u (ready_at u (second.keeps ∙ first.keeps)) (
+              from_long_bits _ _ _ signed result (reversed operator 128 bits)
+                (at_width (λ k. reversed operator k bits) signed result gives)
+                (omega only (both, small)) (omega only (both, small, has_low, has_high)))
+
+  pub run_pair_unary : (operator : UnaryOp)
+      → IsInRegisters operator
+      → PairUnary this.plan scope.depth operator source at from to
+      → unary_value operator (int (long signed) a) ≡ some result
+      → At aim tree h from s
+  run_pair_unary UnaryOp.not _ code gives = run_invert at to code λ t keeps has.
+      rest t (ready_at t keeps) (
+        from_long_bits _ _ _ signed result (2 ^ 128 - 1 - bits)
+          (at_width (λ k. 2 ^ k - 1 - bits) signed result gives) (omega only)
+          (omega only (has, operand.has_words, long_bits signed a, are_words a)))
+  run_pair_unary neg _ code gives = go code.first tt tt refl (
+      run_negate_if at to Rax Rdx Rcx true a code.rest tt operand.has_words refl λ t changes has.
+        rest t (ready_at t changes.keeps)
+          (wraps _ _ _ signed result strict (neg_ℤ a) gives (λ same. cc only same) has))
+  run_pair_unary leading_zeros _ code gives = run_leading_zeros at to code λ t changes has.
+      counted is_above t gives changes.keeps (rw has_bits.0 at has.0 ∙ same_leading 128 bits, has.1)
+  run_pair_unary trailing_zeros _ code gives = run_trailing_zeros at to code λ t changes has.
+      counted is_under t gives changes.keeps
+        (rw has_bits.0 at has.0 ∙ same_trailing 128 bits, has.1)
+  run_pair_unary count_ones _ code gives = run_count_ones at to code λ t keeps has.
+      counted bit_at t gives keeps
+        (has.0 ∙ ap ones has_bits.0 ∙ same_ones 128 bits has_bits.1, has.1)
+  run_pair_unary swap_bytes _ code gives = run_reverse_pair swap_bytes code gives
+  run_pair_unary reverse_bits _ code gives = run_reverse_pair reverse_bits code gives
+  run_pair_unary (abs _) never _ _ = absurd never
+  run_pair_unary _ _ never _ = absurd never
+
+-- ## Comparisons
+
+abbrev is_below : (signed : Bool) (x y : ℕ) (borrow : Bool) → Bool
+is_below signed x y borrow =
+    cond signed (ltb (flip_sign x) (flip_sign y + bit borrow)) (ltb x (y + bit borrow))
+
+less_by_words : (signed : Bool) (a b : ℤ)
+    → fits (long signed) a ≡ true
+    → fits (long signed) b ≡ true
+    → is_below signed (word a 1) (word b 1) (ltb (word a 0) (word b 0)) ≡ ltb_ℤ a b
+less_by_words true (pos _) (pos _) p q = grind_qf only (p, q)
+less_by_words _ (pos _) (pos _) p q = grind_qf only (p, q)
+less_by_words _ (pos _) (negsuc _) p q = grind_qf only (p, q)
+less_by_words _ (negsuc _) (pos _) p q = grind_qf only (p, q)
+less_by_words _ (negsuc _) (negsuc _) p q = grind_qf only (p, q)
+
+-- Two numbers that are ordered as `a` and `b` are.
+abbrev above : (a b : ℤ) → ℕ
+above a b = bit (ltb_ℤ b a)
+
+same_order : (a b : ℤ)
+    → (eqb (above a b) (above b a) ≡ eqb_ℤ a b)
+      × (ltb (above a b) (above b a) ≡ ltb_ℤ a b)
+      × (leb (above a b) (above b a) ≡ leb_ℤ a b)
+      × (ltb (above b a) (above a b) ≡ ltb_ℤ b a)
+      × (leb (above b a) (above a b) ≡ leb_ℤ b a)
+same_order (pos _) (pos _) = grind_qf only
+same_order (pos _) (negsuc _) = grind_qf only
+same_order (negsuc _) (pos _) = grind_qf only
+same_order (negsuc _) (negsuc _) = grind_qf only
+
+ordering_word : (a b : ℤ)
+    → (fits i8 (ordering a b) ≡ true)
+      × (cond (ltb (above a b) (above b a)) (2 ^ 64 - 1) (bit (not (eqb (above a b) (above b a))))
+          ≡ modulo (ordering a b) (2 ^ 64))
+ordering_word (pos _) (pos _) = grind_qf only
+ordering_word (pos _) (negsuc _) = grind_qf only
+ordering_word (negsuc _) (pos _) = grind_qf only
+ordering_word (negsuc _) (negsuc _) = grind_qf only
+
+chosen_words : (test : Bool) (x y z w : ℕ) (a b : ℤ)
+    → HasWords x y a
+    → HasWords z w b
+    → HasWords (cond test z x) (cond test w y) (cond test b a)
+chosen_words true _ _ _ _ _ _ _ second = second
+chosen_words false _ _ _ _ _ _ first _ = first
+
+chosen_fits : (test signed : Bool) (a b : ℤ)
+    → fits (long signed) a ≡ true
+    → fits (long signed) b ≡ true
+    → fits (long signed) (cond test b a) ≡ true
+chosen_fits true _ _ _ _ second = second
+chosen_fits false _ _ _ first _ = first
+
+set_low : (b : Bool) → 0 / 256 * 256 + bit b ≡ bit b
+set_low _ = omega only
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  run_second_is_less : (signed : Bool)
+      → IsLess Rsi R8 R9 Rax Rdx signed at from to
+      → ((t : Core)
+          → Changes [ Rsi, Rcx ] s t
+          → t.register Rsi
+            ≡ bit (
+                is_below signed
+                  (s.register R9)
+                  (s.register Rdx)
+                  (ltb (s.register R8) (s.register Rax)))
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_second_is_less true code rest = go code.first tt tt refl (
+      go code.rest.first tt tt refl (
+        go code.rest.rest.first tt tt refl (
+          go code.rest.rest.rest.first refl tt refl (
+            go code.rest.rest.rest.rest refl tt refl (
+              rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+                (set_low _))))))
+  run_second_is_less false code rest = go code.first tt tt refl (
+      go code.rest.first tt tt refl (
+        go code.rest.rest.first tt tt refl (
+          go code.rest.rest.rest.first refl tt refl (
+            go code.rest.rest.rest.rest refl tt refl (
+              rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+                (set_low _))))))
+
+  run_first_is_less : (signed : Bool)
+      → IsLess Rdi Rax Rdx R8 R9 signed at from to
+      → ((t : Core)
+          → Changes [ Rdi, Rcx ] s t
+          → t.register Rdi
+            ≡ bit (
+                is_below signed
+                  (s.register Rdx)
+                  (s.register R9)
+                  (ltb (s.register Rax) (s.register R8)))
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_first_is_less true code rest = go code.first tt tt refl (
+      go code.rest.first tt tt refl (
+        go code.rest.rest.first tt tt refl (
+          go code.rest.rest.rest.first refl tt refl (
+            go code.rest.rest.rest.rest refl tt refl (
+              rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+                (set_low _))))))
+  run_first_is_less false code rest = go code.first tt tt refl (
+      go code.rest.first tt tt refl (
+        go code.rest.rest.first tt tt refl (
+          go code.rest.rest.rest.first refl tt refl (
+            go code.rest.rest.rest.rest refl tt refl (
+              rest _ (record { keeps = refl; others = λ _ is_other. grind_qf only is_other })
+                (set_low _))))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (from to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} (signed : Bool) (a b : ℤ)
+    (result : Value) (left right : Operand)
+    (operands : HasOperands scope locals h s signed left right a (long signed) b)
+    (rest : WithPair scope locals h aim tree to result) where
+  gives_bool : (test : Bool) (t : Core)
+      → some (bool test) ≡ some result
+      → kept t ≡ kept s
+      → t.register Rax ≡ bit test
+      → At aim tree h to t
+  gives_bool test t gives keeps has =
+      rest t (subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps operands.first.ready) (
+        subst (InPair (PublicIn this h.shared) (t.register Rax) (t.register Rdx)) {x = bool test}
+          (cc only gives) has)
+
+  gives_either : (test : Bool) (t : Core)
+      → some (int (long signed) (cond test b a)) ≡ some result
+      → kept t ≡ kept s
+      → (t.register Rax ≡ cond test (s.register R8) (s.register Rax))
+        × (t.register Rdx ≡ cond test (s.register R9) (s.register Rdx))
+      → At aim tree h to t
+  gives_either test t gives keeps has =
+      rest t (subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps operands.first.ready) (
+        is_long_result _ _ _ signed result _ gives
+          (chosen_fits test signed a b operands.first.does_fit operands.does_fit)
+          (rw (has.0, has.1)
+            (chosen_words test _ _ _ _ a b operands.first.has_words operands.has_words)))
+
+  run_use_comparison : (operator : BinaryOp)
+      → UseComparison operator at from to
+      → s.flags ≡ compared (above a b) (above b a)
+      → int_binary operator (long signed) a b ≡ some result
+      → At aim tree h from s
+  run_use_comparison eq code has_flags gives = run_set_bit code (rw has_flags) λ t keeps has.
+      gives_bool _ t gives keeps (has ∙ rw has_flags (ap (λ it. bit it) (same_order a b).0))
+  run_use_comparison ne code has_flags gives = run_set_bit code (rw has_flags) λ t keeps has.
+      gives_bool _ t gives keeps (has ∙ rw has_flags (ap (λ it. bit (not it)) (same_order a b).0))
+  run_use_comparison lt code has_flags gives = run_set_bit code (rw has_flags) λ t keeps has.
+      gives_bool _ t gives keeps (has ∙ rw has_flags (ap (λ it. bit it) (same_order a b).1))
+  run_use_comparison le code has_flags gives = run_set_bit code (rw has_flags) λ t keeps has.
+      gives_bool _ t gives keeps (has ∙ rw has_flags (ap (λ it. bit it) (same_order a b).2))
+  run_use_comparison gt code has_flags gives = run_set_bit code (rw has_flags) λ t keeps has.
+      gives_bool _ t gives keeps (has ∙ rw has_flags (ap (λ it. bit it) (same_order a b).3))
+  run_use_comparison ge code has_flags gives = run_set_bit code (rw has_flags) λ t keeps has.
+      gives_bool _ t gives keeps (has ∙ rw has_flags (ap (λ it. bit it) (same_order a b).4))
+  run_use_comparison three_way code has_flags gives =
+      run_ordering at to false _ _ code has_flags λ t keeps has.
+        rest t (subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps operands.first.ready) (
+          subst (InPair (PublicIn this h.shared) (t.register Rax) (t.register Rdx))
+            {x = int i8 (ordering a b)} (cc only gives)
+            ((ordering_word a b).0, has ∙ (ordering_word a b).1, tt))
+  run_use_comparison (BinaryOp.min strict) code has_flags gives =
+      go code.first (rw has_flags) tt refl (
+        go code.rest (rw has_flags) tt refl
+          (gives_either _ _ gives refl (rw (has_flags, (same_order a b).3) (refl, refl))))
+  run_use_comparison (BinaryOp.max strict) code has_flags gives =
+      go code.first (rw has_flags) tt refl (
+        go code.rest (rw has_flags) tt refl
+          (gives_either _ _ gives refl (rw (has_flags, (same_order a b).1) (refl, refl))))
+  run_use_comparison (BinaryOp.min _) _ _ gives = absurd (cc only gives)
+  run_use_comparison (BinaryOp.max _) _ _ gives = absurd (cc only gives)
+  run_use_comparison _ never _ _ = absurd never
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (from to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} (signed : Bool) (a b : ℤ)
+    (result : Value) (left right : Operand)
+    (operands : HasOperands scope locals h s signed left right a (long signed) b)
+    (rest : WithPair scope locals h aim tree to result) where
+  still_ready : (t : Core) → kept t ≡ kept s → Ready scope scope.bottom locals h.shared (kept t)
+  still_ready _ keeps =
+      subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps operands.first.ready
+
+  pub run_comparison : (operator : BinaryOp)
+      → LongComparison operator signed at from to
+      → int_binary operator (long signed) a b ≡ some result
+      → At aim tree h from s
+  run_comparison operator code gives =
+      let (x, y) = operands.first.has_words in
+      let (z, w) = operands.has_words in
+      run_second_is_less at _ signed code.first λ t first is_above.
+        run_first_is_less at _ signed code.rest.first λ u second is_under.
+          let same = λ (r : _) (p : _) (q : _). second.others r p ∙ first.others r q in
+          let has_above : u.register Rsi ≡ above a b =
+            second.others Rsi refl
+            ∙ is_above
+            ∙ rw (x, y, z, w)
+                (ap bit (less_by_words signed b a operands.does_fit operands.first.does_fit)) in
+          let has_under : u.register Rdi ≡ above b a =
+            is_under
+            ∙ rw (first.others Rax refl, first.others Rdx refl, first.others R8 refl,
+                  first.others R9 refl, x, y, z, w)
+                (ap bit (less_by_words signed a b operands.first.does_fit operands.does_fit)) in
+          go code.rest.rest.first tt tt refl (
+            run_use_comparison at _ to signed a b result left right
+              (record {
+                first = record {
+                  ready = still_ready u (second.keeps ∙ first.keeps);
+                  is_read = operands.first.is_read;
+                  does_fit = operands.first.does_fit;
+                  has_words = (same Rax refl refl ∙ x, same Rdx refl refl ∙ y);
+                };
+                is_read = operands.is_read;
+                does_fit = operands.does_fit;
+                has_words = (same R8 refl refl ∙ z, same R9 refl refl ∙ w);
+              })
+              rest operator code.rest.rest.rest (ap₂ compared has_above has_under) gives)
+
+  pub run_add : (mode : Mode)
+      → OnPairs Add Adc at from to
+      → ¬ (mode ≡ saturating)
+      → int_result mode (long signed) (a +ℤ b) ≡ some result
+      → At aim tree h from s
+  run_add mode code does_wrap gives =
+      let (x, y) = operands.first.has_words in
+      let (z, w) = operands.has_words in
+      let part = λ (i : ℕ).
+        sym (ap (λ it. word it i) (add_nothing (a +ℤ b)))
+        ∙ word_of_sum (2 ^ 64) omega a b false i in
+      go code.first tt tt refl (
+        go code.rest refl tt refl (
+          rest _ operands.first.ready (
+            wraps _ _ _ signed result mode _ gives does_wrap
+              (rw (x, z) (sym (part 0)), rw (x, y, z, w) (sym (part 1))))))
+
+  pub run_subtract : (mode : Mode)
+      → OnPairs Sub Sbb at from to
+      → ¬ (mode ≡ saturating)
+      → int_result mode (long signed) (a -ℤ b) ≡ some result
+      → At aim tree h from s
+  run_subtract mode code does_wrap gives =
+      let (x, y) = operands.first.has_words in
+      let (z, w) = operands.has_words in
+      let part = λ (i : ℕ).
+        sym (ap (λ it. word it i) (subtract_nothing (a -ℤ b)))
+        ∙ word_of_difference (2 ^ 64) omega a b false i in
+      go code.first tt tt refl (
+        go code.rest refl tt refl (
+          rest _ operands.first.ready (
+            wraps _ _ _ signed result mode _ gives does_wrap
+              (rw (x, z) (sym (part 0)), rw (x, y, z, w) (sym (part 1))))))
+
+  pub run_multiply : (mode : Mode)
+      → MultiplyPairs at from to
+      → ¬ (mode ≡ saturating)
+      → int_result mode (long signed) (a *ℤ b) ≡ some result
+      → At aim tree h from s
+  run_multiply mode code does_wrap gives =
+      let (x, y) = operands.first.has_words in
+      let (z, w) = operands.has_words in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go code.rest.rest.first tt tt refl (
+            go code.rest.rest.rest.first tt tt refl (
+              go code.rest.rest.rest.rest tt tt refl (
+                rest _ operands.first.ready (
+                  wraps _ _ _ signed result mode _ gives does_wrap
+                    (rw (x, z) (sym (low_product a b)),
+                      rw (x, y, z, w) (omega only (second_of_product a b)))))))))
+
+  and_words :
+      HasWords
+        (bit_and (s.register Rax) (s.register R8))
+        (bit_and (s.register Rdx) (s.register R9))
+        (bitwise bit_and (long signed) a b)
+  and_words =
+      let (first, second) =
+        bitwise_halves bit_and bit_and-mod-two-pow bit_and-div-two-pow signed a b (
+          omega only (bit_and-le_left (to_bits (long signed) a) (to_bits (long signed) b),
+            long_bits signed a, are_words a)) in
+      rw (operands.first.has_words.0, operands.first.has_words.1, operands.has_words.0,
+          operands.has_words.1)
+        (sym first, sym second)
+
+  pub run_and :
+      OnPairs And And at from to
+      → some (int (long signed) (bitwise bit_and (long signed) a b)) ≡ some result
+      → At aim tree h from s
+  run_and code gives = go code.first tt tt refl (
+      go code.rest tt tt refl (
+        rest _ operands.first.ready
+          (is_long_result _ _ _ signed result _ gives (fits-bit_and (long signed) a b) and_words)))
+
+  or_words :
+      HasWords
+        (bit_or (s.register Rax) (s.register R8))
+        (bit_or (s.register Rdx) (s.register R9))
+        (bitwise bit_or (long signed) a b)
+  or_words =
+      let (first, second) = bitwise_halves bit_or bit_or-mod-two-pow bit_or-div-two-pow signed a b (
+        bit_or-lt-two-pow 128 _ _ (omega only (long_bits signed a, are_words a))
+          (omega only (long_bits signed b, are_words b))) in
+      rw (operands.first.has_words.0, operands.first.has_words.1, operands.has_words.0,
+          operands.has_words.1)
+        (sym first, sym second)
+
+  pub run_or :
+      OnPairs Or Or at from to
+      → some (int (long signed) (bitwise bit_or (long signed) a b)) ≡ some result
+      → At aim tree h from s
+  run_or code gives = go code.first tt tt refl (
+      go code.rest tt tt refl (
+        rest _ operands.first.ready
+          (is_long_result _ _ _ signed result _ gives (fits-bit_or (long signed) a b) or_words)))
+
+  xor_words :
+      HasWords
+        (bit_xor (s.register Rax) (s.register R8))
+        (bit_xor (s.register Rdx) (s.register R9))
+        (bitwise bit_xor (long signed) a b)
+  xor_words =
+      let (first, second) =
+        bitwise_halves bit_xor bit_xor-mod-two-pow bit_xor-div-two-pow signed a b (
+          bit_xor-lt-two-pow 128 _ _ (omega only (long_bits signed a, are_words a))
+            (omega only (long_bits signed b, are_words b))) in
+      rw (operands.first.has_words.0, operands.first.has_words.1, operands.has_words.0,
+          operands.has_words.1)
+        (sym first, sym second)
+
+  pub run_xor :
+      OnPairs Xor Xor at from to
+      → some (int (long signed) (bitwise bit_xor (long signed) a b)) ≡ some result
+      → At aim tree h from s
+  run_xor code gives = go code.first tt tt refl (
+      go code.rest tt tt refl (
+        rest _ operands.first.ready
+          (is_long_result _ _ _ signed result _ gives (fits-bit_xor (long signed) a b) xor_words)))
+
+  pub run_nand :
+      (OnPairs And And ▹ InvertPair) at from to
+      → int_binary BinaryOp.bit_nand (long signed) a b ≡ some result
+      → At aim tree h from s
+  run_nand code gives =
+      let both = bit_and (to_bits (long signed) a) (to_bits (long signed) b) in
+      let is_small : both < 2 ^ 128 =
+        omega only (bit_and-le_left (to_bits (long signed) a) (to_bits (long signed) b),
+          long_bits signed a, are_words a) in
+      go code.first.first tt tt refl (
+        go code.first.rest tt tt refl (
+          run_invert at to code.rest λ t keeps has. rest t (still_ready t keeps) (
+            from_long_bits _ _ _ signed result (2 ^ 128 - 1 - both)
+              (at_width (λ k. 2 ^ k - 1 - both) signed result gives) (omega only)
+              (omega only (has, and_words, halves_from_bits signed both is_small, is_small)))))

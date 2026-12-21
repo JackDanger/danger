@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of the headers that Linux reads. None of this is trusted, since
+-- `lemmas/Parsing.antt` runs the model's parser on it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.link.specs.Internal.Sections use in_pages, locals_end, size_in, start_of
+from Rattle.link.specs.Loading use HasBytes, Rights, executable, read_only, writable
+from Rattle.link.specs.TheConstants use
+    contents-PADDING as PADDING, elf-BUILD_ID_OFFSET as BUILD_ID_OFFSET,
+    elf-DYNAMIC_OFFSET as DYNAMIC_OFFSET, elf-DYNSTR_OFFSET as DYNSTR_OFFSET,
+    elf-DYNSYM_OFFSET as DYNSYM_OFFSET, elf-SEGMENTS_OFFSET as SEGMENTS_OFFSET,
+    elf-SEGMENT_COUNT as SEGMENT_COUNT, elf-format-EM_X86_64 as EM_X86_64,
+    elf-format-ET_DYN as ET_DYN, elf-format-EV_CURRENT as EV_CURRENT,
+    elf-format-HEADER_BYTES as HEADER_BYTES, elf-format-IDENTIFICATION as IDENTIFICATION,
+    elf-format-PF_R as PF_R, elf-format-PF_W as PF_W, elf-format-PF_X as PF_X,
+    elf-format-PT_DYNAMIC as PT_DYNAMIC, elf-format-PT_GNU_STACK as PT_GNU_STACK,
+    elf-format-PT_LOAD as PT_LOAD, elf-format-PT_NOTE as PT_NOTE, elf-format-PT_PHDR as PT_PHDR,
+    elf-format-SECTION_BYTES as SECTION_BYTES, elf-format-SEGMENT_BYTES as SEGMENT_BYTES,
+    elf-sections-SECTION_COUNT as SECTION_COUNT, elf-sections-SHSTRTAB_INDEX as SHSTRTAB_INDEX
+from Rattle.link.specs.Types.SectionSizes use Sizes
+from Rattle.link.types use
+    Bss, Data, Pointers, Rodata, Text, elf-format-Segment as Segment, section-Section as Section
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map, get_or_zero
+from RattleLemmas.Widths use w16, w32, w64
+from X86User.Linux.Execve.Loaded use EntryRegs, ProcessImage
+from native.List use length, replicate
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Where the section headers are, how many there are, and which section has their names.
+pub record Sections : Type 0 where
+  pub table : ℕ
+  pub count : ℕ
+  pub names : ℕ
+
+abbrev pub all_sections : (table : ℕ) → Sections
+all_sections table = record { table = table; count = SECTION_COUNT; names = SHSTRTAB_INDEX }
+
+abbrev pub header_with : (entry : ℕ) → Sections → List ℕ
+header_with entry sections =
+    IDENTIFICATION
+    ++ flat_map (to_le_bytes w16) [ ET_DYN, EM_X86_64 ]
+    ++ to_le_bytes w32 EV_CURRENT
+    ++ flat_map (to_le_bytes w64) [ entry, HEADER_BYTES, sections.table ]
+    ++ to_le_bytes w32 0
+    ++ flat_map (to_le_bytes w16) [ HEADER_BYTES, SEGMENT_BYTES, SEGMENT_COUNT ]
+    ++ flat_map (to_le_bytes w16) [ SECTION_BYTES, sections.count, sections.names ]
+
+abbrev pub encode_header : (entry section_table : ℕ) → List ℕ
+encode_header entry section_table = header_with entry (all_sections section_table)
+
+abbrev pub encode_segment : Segment → List ℕ
+encode_segment s =
+    flat_map (to_le_bytes w32) [ s.kind, s.flags ]
+    ++ flat_map (to_le_bytes w64) [ s.address, s.address, s.address ]
+    ++ flat_map (to_le_bytes w64) [ s.file_size, s.memory_size, s.alignment ]
+
+abbrev pub segment : (kind flags start end alignment : ℕ) → Segment
+segment kind flags start end alignment = record {
+  kind = kind;
+  flags = flags;
+  address = start;
+  file_size = end - start;
+  memory_size = end - start;
+  alignment = alignment;
+}
+
+-- Where the text, the variables and the zeros start, where the zeros end, and what the
+-- load address is a multiple of.
+pub record Bounds : Type 0 where
+  pub text : ℕ
+  pub variables : ℕ
+  pub zeros : ℕ
+  pub end : ℕ
+  pub align : ℕ
+
+abbrev pub bounds_of : Sizes → Bounds
+bounds_of sizes = record {
+  text = start_of sizes Text;
+  variables = start_of sizes Data;
+  zeros = start_of sizes Bss;
+  end = locals_end sizes;
+  align = sizes.align;
+}
+
+mod _ (bounds : Bounds) where
+  abbrev pub read_only_segment : Segment
+  read_only_segment = segment PT_LOAD PF_R 0 bounds.text bounds.align
+
+  abbrev pub text_segment : Segment
+  text_segment = segment PT_LOAD (PF_R + PF_X) bounds.text bounds.variables 4096
+
+  abbrev pub writable_segment : Segment
+  writable_segment = record (segment PT_LOAD (PF_R + PF_W) bounds.variables bounds.zeros 4096) {
+    memory_size = bounds.end - bounds.variables;
+  }
+
+  abbrev pub segments : List Segment
+  segments = [ segment PT_PHDR PF_R SEGMENTS_OFFSET BUILD_ID_OFFSET 8, read_only_segment,
+      text_segment, writable_segment, segment PT_DYNAMIC PF_R DYNAMIC_OFFSET DYNSTR_OFFSET 8,
+      segment PT_GNU_STACK (PF_R + PF_W) 0 0 0,
+      segment PT_NOTE PF_R BUILD_ID_OFFSET DYNSYM_OFFSET 4 ]
+
+  abbrev pub headers_with : (entry : ℕ) → Sections → List ℕ
+  headers_with entry sections = header_with entry sections ++ flat_map encode_segment segments
+
+  abbrev pub headers : (entry section_table : ℕ) → List ℕ
+  headers entry section_table = headers_with entry (all_sections section_table)
+
+abbrev pub padded : Bytes → (size : ℕ) → Bytes
+padded bytes size = bytes ++ replicate (in_pages size - size) PADDING
+
+abbrev pub body_of : Sizes → (pointers rodata text variables : Bytes) → Bytes
+body_of sizes pointers rodata text variables =
+    ((padded pointers sizes.pointers ++ padded rodata sizes.rodata) ++ padded text sizes.text)
+    ++ padded variables sizes.variables
+
+pub record CanWrite (sizes : Sizes) (entry : ℕ) (body : Bytes) : Type 0 where
+  pub size : 4096 + length body ≡ start_of sizes Bss
+  pub has_entry : entry < locals_end sizes
+
+abbrev pub rights_in : Section → Rights
+rights_in Pointers = read_only
+rights_in Rodata = read_only
+rights_in Text = executable
+rights_in _ = writable
+
+-- The process has the body, and zeros after it.
+pub record MapsBody (sizes : Sizes) (entry : ℕ) (body : Bytes) (process : ProcessImage)
+    : Type 0 where
+  pub base : ℕ
+  pub is_aligned : (base % 4096 ≡ 0) × (base % sizes.align ≡ 0)
+  pub is_above_null : 4096 ≤ base
+  pub in_user_space : base + locals_end sizes + 4096 ≤ 2 ^ 47
+  pub has_part : (section : Section) (start : ℕ) (part : Bytes)
+      → start_of sizes section ≤ start
+      → start + length part ≤ start_of sizes section + in_pages (size_in sizes section)
+      → ((i : ℕ) → i < length part → get_or_zero body (start - 4096 + i) ≡ get_or_zero part i)
+      → HasBytes process (base + start) (rights_in section) part
+  pub starts : EntryRegs (base + entry) process.regs

@@ -1,0 +1,311 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Passing a call's arguments, lending room for its result, and taking the result.
+
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use At
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Addr, Base, Index, Operand as Word
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_graph.specs.Meaning use place_of
+from Rattle.o3_graph.types use Graph, Target
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use in_register
+from Rattle.o3_tracking.specs.Activation use Public, setting as setting_of
+from Rattle.o3_tracking.specs.Admitting use IsFree, is_closed
+from Rattle.o3_tracking.specs.Invoking use AreHanded, Completes, Invokes, IsHanded, Line
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, this, types
+from Rattle.o3_tracking.specs.Statements use Facts
+from Rattle.o3_tracking.specs.Within use Finds, Taken
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.to_mid.specs.Internal.Builtins.Acting use taken_by
+from Rattle.to_mid.specs.Internal.Calls use
+    Adds, IsListed, by_size_at, direct_at, direct_result_at, indirect_at
+from Rattle.to_mid.specs.Internal.Code use Fragment
+from Rattle.to_mid.specs.Internal.Moves use IsReserved, Reserves
+from Rattle.to_mid.specs.Internal.Operands use HasShape, SetsFrom, SetsWords
+from Rattle.to_mid.specs.Internal.Slots use IsReady, operand_type, setting, types_of
+from Rattle.to_mid.specs.Internal.Statements use Achieves
+from Rattle.to_mid.specs.Internal.Temporaries use GivesIn, address_at
+from Rattle.to_mid.types use
+    builder-Builder as Builder, call-arguments-Arguments as Arguments,
+    function-Lowering as Lowering, value-Source as Source, value-Value as Held
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, in_float, in_many_words, in_two_words, in_word, not_passed
+from Rattle.x64_refinement.specs.Instructions use R10, R11
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Linking use callee_of, signature_in
+from RattleDenotation.Context use concrete
+from RattleDenotation.Expressions use read
+from RattleFunction.Processor use Routine, function
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all, bind, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value, to_c_function, to_function
+from RattleMachine.Thread use Computation
+from RattleTables.Table use descriptor
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option as prelude-Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- ## Values
+
+abbrev pub Suits : Passing → (size : ℕ) → Type 0
+Suits in_word size = size ≤ 8
+Suits in_float size = size ≤ 8
+Suits in_two_words size = size ≤ 16
+Suits (in_many_words _) size = size ≤ 8
+Suits _ _ = Unit
+
+-- The code declines unless this holds.
+abbrev pub Checks : Type 0 → Fragment
+Checks Holds _ from to = (from ≡ to) × Holds
+
+-- ## Operands
+
+-- Zero if the type has no layout.
+unfoldable pub size_of_type : Layouts → Mir.Ty → ℕ
+size_of_type layouts ty = elim ((shapes_of layouts).shape ty) [
+  | some shape ↦ ((answers_of layouts).layout shape).size
+  | none ↦ 0
+]
+
+mod _ (pass : Lowering) where
+  abbrev pub SuitsOperand : Passing → Operand → Type 0
+  SuitsOperand passing source =
+      Suits passing
+        (size_of_type pass.layouts.now (operand_type (types_of pass) (operand_of source)))
+
+  abbrev pub AllSuit : List Passing → List Operand → Type 0
+  AllSuit (passing ∷ passings) (source ∷ sources) =
+      SuitsOperand passing source × AllSuit passings sources
+  AllSuit _ _ = Unit
+
+abbrev pub Prepares :
+    Run → Taken → (from to : Code) → Known → MirState → (MirState → Facts) → Type 1
+Prepares it taken from to known now Gives =
+    (tree : Computation)
+    → Finds it taken from to known now tree (λ _ _. Unit) {Answer = Unit {0}} (λ _. tree)
+        (λ _ _. Unit) λ _. Gives
+
+abbrev pub AreRead : Run → Known → List Operand → List Value → Type 0
+AreRead it known sources values =
+    (all (is_closed it.plan.is_open) (map operand_of sources) ≡ true)
+    × (traverse (read it.context known.locals) (map operand_of sources) ≡ some values)
+
+mod _ (old new : Lowering) where
+  pub record PassesOperand (before after : Arguments) (passing : Passing) (source : Operand)
+      : Type 1 where
+    pub words : List Word
+    pub adds : Adds before after passing words
+    pub same : setting new ≡ setting old
+    pub hands :
+        IsReady old
+        → Achieves old new λ it _ from to. (known : Known) (now : MirState) (value : Value)
+            → AreRead it known [ source ] [ value ]
+            → Prepares it
+                (taken_by old.out)
+                from to known now
+                (IsHanded it known old.out.depth (taken_by new.out) passing value words)
+
+  -- A generic callee may be given more operands than it takes.
+  pub record PassesAll (arguments : Arguments) (passings : List Passing) (sources : List Operand)
+      : Type 1 where
+    pub lists : IsListed arguments.slots arguments.locations passings
+    pub count : length passings ≡ length sources
+    pub same : setting new ≡ setting old
+    pub hands :
+        IsReady old
+        → Achieves old new λ it _ from to.
+          (known : Known) (now : MirState) (values others : List Value)
+          → AreRead it known sources values
+          → Prepares it (taken_by old.out) from to known now (
+              AreHanded it known old.out.depth
+                (taken_by new.out)
+                passings
+                (values ++ others)
+                arguments.words)
+
+abbrev pub IsPassedTo : Lowering → Target → Operand → Passing → Type 0
+IsPassedTo pass target source passing =
+    (shape : ShapeId) × HasShape pass source shape
+    × (passing ≡ elim target [
+      | Target.Descriptor ↦ indirect_at pass.layouts.now shape
+      | _ ↦ direct_at pass.layouts.now shape
+    ])
+
+abbrev pub IsReturnedBy : Lowering → Target → (local : ℕ) → Passing → Type 0
+IsReturnedBy pass target local passing =
+    (shape : ShapeId) × HasShape pass (Operand.Copy local) shape
+    × (passing ≡ elim target [
+      | Target.Descriptor ↦ by_size_at pass.layouts.now shape
+      | _ ↦ direct_result_at pass.layouts.now shape
+    ])
+
+abbrev pub ArePassedTo : Lowering → Target → List Operand → List Passing → Type 0
+ArePassedTo pass target sources passings =
+    (index : ℕ) (source : Operand) (passing : Passing)
+    → get_elem? sources index ≡ some source
+    → get_elem? passings index ≡ some passing
+    → IsPassedTo pass target source passing
+
+pub record PassesClosed (old new : Lowering) (target : Target) (sources : List Operand)
+    (arguments : Arguments) : Type 1 where
+  pub passings : List Passing
+  pub are_passed : ArePassedTo old target sources passings
+  pub passes : PassesAll old new arguments passings sources
+
+pub record PassesFirst (old new : Lowering) (passings : List Passing) (sources : List Operand)
+    (arguments : Arguments) : Type 1 where
+  pub first : List Operand
+  pub others : List Operand
+  pub is_split : sources ≡ first ++ others
+  pub passes : PassesAll old new arguments passings first
+
+-- ## The result
+
+abbrev pub in_the_area : (offset : ℕ) → Addr
+in_the_area offset = record { base = Base.Area; index = Index.None; disp = pos offset }
+
+pub data IsRoom (old new : Builder) (home : Held) (address : Addr) : Type 0 where
+  at_home : home.source ≡ Source.Memory address → new ≡ old → IsRoom old new home address
+  in_scratch : (size : ℕ)
+      → (0 < size) × (home.size ≤ size)
+      → ((other : Addr) → ¬ (home.source ≡ Source.Memory other))
+      → Reserves old new size address
+      → (new.declined ≡ None → IsReserved old new size address)
+      → IsRoom old new home address
+
+pub record AddsAt (before after : Arguments) (place : At) (word : Word) : Type 0 where
+  pub locations : after.locations ≡ before.locations ++ [ place ]
+  pub words : after.words ≡ before.words ++ [ word ]
+
+abbrev pub Lends : (old new : Builder) (before after : Arguments)
+    → Passing
+    → (home : Held) → prelude-Option Addr
+    → Type 0
+Lends old new before after passing _ None =
+    ¬ (passing ≡ by_address) × (new ≡ old) × (after ≡ before)
+Lends old new before after passing home (Some address) =
+    (passing ≡ by_address)
+    × (middle : Builder) × (word : Word) × (place : At) × IsRoom old middle home address
+    × GivesIn middle new word (λ _ _. true) (λ world regs. address_at world regs address)
+    × (place_of place ≡ in_register R11)
+    × AddsAt before after place word
+
+abbrev pub AddsPointer : (before after : Arguments) → prelude-Option Word → Type 0
+AddsPointer before after None = after ≡ before
+AddsPointer before after (Some word) =
+    (place : At) × (place_of place ≡ in_register R10) × AddsAt before after place word
+
+abbrev pub TakesResult : (old new : Lowering) (local : ℕ) → prelude-Option Addr → List Word → Type 0
+TakesResult old new local None words = SetsWords old new local words
+TakesResult old new local (Some address) _ =
+    (home : Held) × (get_elem? old.homes local ≡ some home)
+    × (((start : Addr) × (home.source ≡ Source.Memory start) × (new ≡ old))
+        ⊎ (((other : Addr) → ¬ (home.source ≡ Source.Memory other))
+            × SetsFrom old new local address))
+
+abbrev pub SuitsResult : Passing → (size : ℕ) → Type 0
+SuitsResult not_passed size = size ≡ 0
+SuitsResult (in_many_words count) size = size ≤ 8 * min count 7
+SuitsResult passing size = Suits passing size
+
+abbrev pub SuitsHome : Lowering → (local : ℕ) → Passing → Type 0
+SuitsHome pass local passing =
+    (home : Held) × (get_elem? pass.homes local ≡ some home) × SuitsResult passing home.size
+
+-- The pass has tested a declared way, or the local's own type has chosen it.
+abbrev pub CanTake : Lowering → (local : ℕ) → Target → Passing → Type 0
+CanTake pass local target passing =
+    SuitsHome pass local passing ⊎ IsReturnedBy pass target local passing
+
+-- ## Calls
+
+-- The call gets to the callee by this way in.
+abbrev pub IsWay : Target → prelude-Option Word → Callee → (way : ℕ) → Type 0
+IsWay (Target.Symbol symbol) None callee way =
+    (symbol ≡ Symbol.Function callee.id) × (way ≡ 0) × (callee.generic_args ≡ [])
+IsWay (Target.Symbol symbol) (Some _) callee way = (symbol ≡ Symbol.Function callee.id) × (way ≡ 0)
+IsWay Target.Code (Some _) callee way = (way ≡ 0) × (callee.generic_args ≡ [])
+IsWay Target.Descriptor (Some _) _ way = way ≡ 1
+IsWay _ _ _ _ = ⊥
+
+abbrev pub PointsTo : Run → Target → prelude-Option Word → Callee → MirState → Regs → Type 0
+PointsTo _ (Target.Symbol _) (Some word) callee now regs =
+    now.tables.view.table_at (operand regs word) ≡ some (descriptor callee)
+PointsTo it Target.Code (Some word) callee now regs =
+    Public (this it) now (to_c_function (operand regs word) callee.id)
+PointsTo it Target.Descriptor (Some word) callee now regs =
+    Public (this it) now (to_function (operand regs word) callee)
+PointsTo _ _ _ _ _ _ = Unit
+
+pub record IsCall (it : Run) (local : ℕ) (target : Target) (through : prelude-Option Word)
+    (Found : MirState → Facts) (callee : Callee) (ty : Concrete) (way : ℕ) : Type 0 where
+  pub is_free : IsFree it local
+  pub has_type : bind (get_elem? (types it) local) (concrete it.context) ≡ some ty
+  pub is_way : IsWay target through callee way
+  pub points : (now : MirState) (regs : Regs) (bytes : Bytes)
+      → Found now regs bytes
+      → PointsTo it target through callee now regs
+
+-- The caller's own types say how values are passed.
+abbrev pub IsByTypes : Target → Run → Routine → List Value → Type 0
+IsByTypes target _ routine _ =
+    (target ≡ Target.Descriptor) ⊎ ((callee_of routine).generic_args ≡ [])
+
+mod _ (old new : Lowering) (local : ℕ) (target : Target) (through : prelude-Option Word) where
+  abbrev pub Finishing : Passing → Arguments → Run → Graph → (from to : Code) → Type 1
+  Finishing passing arguments it _ from to =
+      (line : Line) × (back : Code) × (after : Taken) × ((old.out.depth ≤ after.depth)
+        × (after.depth ≤ it.call.scene.area))
+      × ((floor : ℕ) (taken : Taken) (known : Known) (now : MirState) (Found : MirState → Facts)
+            (callee : Callee) (ty : Concrete) (way : ℕ) (passings : List Passing)
+            (values : List Value)
+          → (floor ≤ old.out.depth) × (taken.depth ≤ it.call.scene.area)
+          → IsCall it local target through Found callee ty way
+          → IsListed arguments.slots arguments.locations passings
+          → signature_in it.call.scene.host.linking (setting_of (this it)) (function callee ty way)
+              values
+            ≡ record { parameters = passings; result = passing }
+          → Invokes it local line floor (taken_by old.out) after from back to known now
+              (λ state regs bytes.
+                Found state regs bytes
+                × AreHanded it known floor taken passings values arguments.words state regs bytes)
+              (function callee ty way) values)
+
+  abbrev pub FinishesCall : Passing → Arguments → Type 1
+  FinishesCall passing arguments =
+      (setting new ≡ setting old) × (IsReady old → Achieves old new (Finishing passing arguments))
+
+  abbrev pub Completing :
+      List Operand
+      → (Needs : Run → Routine → List Value → Type 0) → Run
+      → Graph
+      → (from to : Code) → Type 1
+  Completing sources Needs it _ from to =
+      (scope : Scope) (known : Known) (now : MirState) (Found : MirState → Facts) (callee : Callee)
+      (ty : Concrete) (way : ℕ) (values : List Value)
+      → scope.depth ≤ old.out.depth
+      → IsSettled it scope known now
+      → AreRead it known sources values
+      → IsCall it local target through Found callee ty way
+      → Needs it (function callee ty way) values
+      → Completes it local scope.depth (taken_by old.out) from to known now Found
+          (function callee ty way) values
+
+  abbrev pub CallsClosed : List Operand → Type 1
+  CallsClosed sources =
+      (setting new ≡ setting old)
+      × (IsReady old → Achieves old new (Completing sources (IsByTypes target)))

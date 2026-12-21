@@ -1,0 +1,89 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Storing a local that was never assigned faults, unless finding the place aborts first.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use
+    Action, Context, as_pointer, as_usize, concrete, performs, with_layout
+from RattleDenotation.Denotation use aborting, run_action
+from RattleDenotation.Expressions use Locals, offset_by, read, store_action, with_field, with_place
+from RattleDenotation.Intrinsics use as_word
+from RattleDenotation.Operations use Call, Op, abort
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    Operand, Place, abort, deref, element_of, field_of, further, type_overflow, unaligned
+from RattleLanguage.Types use Concrete, array_of, simd_of, variants_of
+from RattleLanguage.Value use Pointer, Value
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Tree use Tree, node
+from native.List use get_elem?
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, ◌≡◌
+
+abbrev pub Stops : Option Action → Type 0
+Stops action = (action ≡ none) ⊎ (action ≡ performs (abort type_overflow) absurd)
+
+stops_bind : {A : Type 0} (option : Option A) (f : A → Option Action)
+    → ((a : A) → Stops (f a))
+    → Stops (bind option f)
+stops_bind none _ _ = inl refl
+stops_bind (some a) _ each = each a
+
+mod _ (context : Context) (locals : Locals) where
+  stops_layout : (ty : Concrete) (next : Layout → Option Action)
+      → ((layout : Layout) → Stops (next layout))
+      → Stops (with_layout context ty next)
+  stops_layout ty next each = by_layout (layout_of context.declarations ty)
+    where
+      by_layout : (found : Option Layout)
+          → Stops (elim found [
+            | some layout ↦ next layout
+            | none ↦ performs (abort type_overflow) absurd
+          ])
+      by_layout none = inr refl
+      by_layout (some layout) = each layout
+
+  stops_field : (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+      → ((pointer : Pointer) (ty : Concrete) → Stops (next pointer ty))
+      → (pointer : Pointer) (ty : Concrete)
+      → Stops (with_field context locals variant index next pointer ty)
+  stops_field variant index next each pointer ty = stops_layout ty _ λ _.
+      stops_bind (shape_of context.declarations ty) _ λ shape.
+        stops_bind (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+          λ field. stops_bind (variants_of context.declarations ty) _ λ variants.
+            stops_bind (bind (get_elem? variants variant) λ types. get_elem? types index) _
+              λ it. each (offset_by pointer field.offset) it
+
+  stops_place : (place : Place) (next : Pointer → Concrete → Option Action)
+      → ((pointer : Pointer) (ty : Concrete) → Stops (next pointer ty))
+      → Stops (with_place context locals place next)
+  stops_place (deref source ty) next each =
+      stops_bind (bind (read context locals source) as_pointer) _
+        λ pointer. stops_bind (concrete context ty) (next pointer) (each pointer)
+  stops_place (field_of place variant index) next each =
+      stops_place place _ (stops_field variant index next each)
+  stops_place (unaligned place) next each = stops_place place next each
+  stops_place (further place source) next each =
+      stops_bind (bind (read context locals source) (as_word context)) _
+        λ count. stops_place place _ λ pointer ty. stops_layout ty _ λ layout. each _ ty
+  stops_place (element_of place source) next each =
+      stops_bind (bind (read context locals source) (as_usize context)) _ λ index.
+        stops_place place _ λ pointer. elim [
+          | array_of element count ↦ stops_field 0 index next each pointer (array_of element count)
+          | simd_of lane count ↦ stops_field 0 index next each pointer (simd_of lane count)
+          | _ ↦ inl refl
+        ]
+
+  pub unassigned_store : (place : Place) (source : Operand) (nans : ℕ)
+      → read context locals source ≡ none
+      → Stops (store_action context locals place source nans)
+  unassigned_store place source nans unassigned =
+      stops_place place _ λ pointer ty. stops_layout ty _ λ layout. inl (rw unassigned)
+
+pub runs_abort : run_action (performs (abort type_overflow) absurd) ≡ aborting type_overflow
+runs_abort =
+    ap {B = Tree (Op ⊕ Call) Value} (λ it. node (op (inl (abort type_overflow)) it))
+      (fun_ext λ never. absurd never)

@@ -1,0 +1,564 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A scalar constant is an item of its crate's `types`, so that a clause or a spec can name it.
+//!
+//! Its number is read from the bits that each use has in MIR. A private one is stated only if something
+//! spells its name, so that editing any other leaves the crate's contracts alone. The same goes for a scalar
+//! static and for an array of scalars, even if they are public.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+use super::static_ids;
+use super::variants::{advice_on_shared_name, constant_name, overload_shared_names, variants_in};
+use crate::contracts::owed;
+use crate::headers::Headers;
+use crate::{Contracts, Crate, Error};
+use antt::{File, Import, Location, Module, Signature, Term};
+use base::{ItemId, Name};
+use limits::MAX_PROVED_ELEMENTS;
+use mir::Declaration;
+use quote::{cite, quote_wide};
+use statements::{Library, list, logic, name_of, part_name};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{Head, Initializer, IntTy, Item, ItemKind, Owner, Parameter, ProofView, Scalar};
+
+const HIDDEN: &str =
+    "a type or a variant has this name in `types` too, and a macro may have declared it; rename one of them";
+
+#[derive(Drop)]
+struct Constant {
+    ty: Term,
+    value: Term,
+    location: Location,
+}
+
+/// States the public ones, and those that the source imports or names as `types.NAME`. It also overloads variants of their names.
+#[never_panics]
+pub fn state_for_source(
+    source: &Crate<'_>,
+    imports: &[Import],
+    headers: &Headers,
+    types: &mut Module,
+) {
+    let mut named = BTreeSet::new();
+    for number in 0..source.file_count() {
+        let Some(file) = source.file(number) else {
+            continue;
+        };
+        for rest in file.source().as_str().split("types.").skip(1) {
+            if let Some(word) = rest.split(|it: char| ends_a_name(it)).next() {
+                named.insert(String::from(word));
+            }
+        }
+    }
+
+    let own = Library::Values.path(source.name);
+    for import in imports {
+        if import.path == own {
+            add_words(&import.text, &mut named);
+        }
+    }
+    define(headers, &named, types);
+    overload_shared_names(headers, types);
+}
+
+/// Which ghost members, constants and first values `specs/` names, and what its `Lib.antt` declares. The
+/// contracts keep this list, since the theorem step lacks those files.
+pub fn named_in(specs: &[File], headers: &Headers) -> Vec<Name>
+    panics_only_if { AnttMayPanic }
+{
+    let (words, mut named) = (words_in(specs), owed::list_members(specs));
+    named.append(&mut owed::list_functions(specs));
+
+    let variants = variants_in(headers);
+    for id in headers.locations.keys() {
+        if let Some(item) = headers.definitions.items().find(*id) {
+            for name in &names_for_specs(item, &variants) {
+                if words.contains(name) {
+                    named.push(Name::new(name));
+                }
+            }
+        }
+    }
+    named.append(&mut static_ids::among(&words, headers));
+    named
+}
+
+/// Each of those names, as a child of its crate's root.
+#[never_panics]
+pub(super) fn named_in_specs(contracts: &[Contracts]) -> BTreeSet<ItemId> {
+    let mut all = BTreeSet::new();
+    for it in contracts {
+        for name in it.in_specs() {
+            all.insert(ItemId::root(it.krate()).child(name.as_str()));
+        }
+    }
+    all
+}
+
+/// Those outside comments. It skips the files of `proofs/`, which have no say in what is stated.
+#[never_panics]
+pub(crate) fn words_in(specs: &[File]) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    for file in specs {
+        if !owed::is_of_proofs(file) {
+            add_words(&without_comments(file), &mut words);
+        }
+    }
+    words
+}
+
+#[never_panics]
+fn add_words(text: &str, words: &mut BTreeSet<String>) {
+    for word in text.split(|it: char| ends_a_name(it)) {
+        words.insert(String::from(word));
+    }
+}
+
+#[never_panics]
+pub(crate) fn without_comments(file: &File) -> String {
+    let kept = syntax::antt_without_comments(file.text().as_bytes());
+
+    // A comment is made of whole characters, so this is always text.
+    String::from_utf8(kept).unwrap_or_else(|_| String::from(file.text()))
+}
+
+#[never_panics]
+fn names_for_specs(item: &Item, variants: &BTreeSet<String>) -> Vec<String> {
+    if item.constant().is_some() || matches!(item.kind(), ItemKind::Static(_)) {
+        vec![constant_name(item, variants)]
+    } else if matches!(item.kind(), ItemKind::Type(_)) {
+        let path = item.path();
+        vec![
+            part_name(path, "first_value"),
+            part_name(path, "first_values"),
+            part_name(path, "integers")
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+#[never_panics]
+pub fn state_for_specs(in_specs: &[Name], headers: &Headers, types: &mut Module) {
+    let mut named = BTreeSet::new();
+    for name in in_specs {
+        named.insert(String::from(name.as_str()));
+    }
+    define(headers, &named, types);
+    static_ids::define(&named, &names_in(types), headers, types);
+}
+
+#[never_panics]
+pub fn ends_a_name(character: char) -> bool {
+    " \t\r\n.,;(){}[]«»".contains(character)
+}
+
+#[never_panics]
+fn define(headers: &Headers, named: &BTreeSet<String>, types: &mut Module) {
+    let (mut taken, mut constants) = (names_in(types), BTreeMap::new());
+    add_namesakes(headers, &mut taken);
+
+    let (variants, mut seen) = (variants_in(headers), BTreeSet::new());
+    for (id, location) in &headers.locations {
+        let Some(item) = headers.definitions.items().find(*id) else {
+            continue;
+        };
+
+        // If two have one name, neither gets it, whichever of them would be stated.
+        let name = constant_name(item, &variants);
+        let is_value = item.constant().is_some() || matches!(item.kind(), ItemKind::Static(_));
+        if is_value && !seen.insert(name.clone()) {
+            taken.insert(name.clone());
+        }
+
+        let is_shown = item.is_public() && constant_of(item, *location).is_some();
+        if (is_shown || named.contains(&name))
+            && let Some(constant) = value_of(item, *location, headers)
+        {
+            constants.insert(name, constant);
+        }
+    }
+
+    types.set_signature(Signature::empty());
+    for (name, it) in constants {
+        if !taken.contains(&name) {
+            let Constant {
+                ty,
+                value,
+                location,
+            } = it;
+            types.define(&name, ty, value, Some(location));
+        }
+    }
+    types.set_signature(Signature::plain());
+}
+
+/// A type or a variant would keep the name, even one that a macro declares, and a clause would be misread.
+/// Another crate's clause may cite a public one. Only a scalar beside a variant has a name of its own, and
+/// can't pass for it.
+#[never_panics]
+pub fn refuse_hidden(
+    source: &Crate<'_>,
+    specs: &[File],
+    headers: &Headers,
+) -> Result<(), Vec<Error>> {
+    let has_claims = !specs.is_empty() || may_claim(source);
+    let (types, variants) = (types_in(headers), variants_in(headers));
+
+    let mut errors = Vec::new();
+    for (id, location) in &headers.locations {
+        if let Some(item) = headers.definitions.items().find(*id)
+            && (item.constant().is_some() || matches!(item.kind(), ItemKind::Static(_)))
+            && (has_claims || item.is_public())
+            && let Some((_, below)) = item.path().uncounted().as_str().split_once("::")
+        {
+            let (name, written) = (name_of(item.path()), below.replace("::", "-"));
+            let is_stated = value_of(item, *location, headers).is_some();
+
+            // One that follows a struct of its name is often of that type, and then no clause could name it.
+            if types.contains(&name)
+                || types.contains(&written) && is_stated
+                || variants.contains(&written) && !(is_stated && name == written)
+            {
+                errors.push(Error::NoRule(*location, String::from(HIDDEN)));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+#[never_panics]
+fn may_claim(source: &Crate<'_>) -> bool {
+    for number in 0..source.file_count() {
+        if let Some(file) = source.file(number)
+            && syntax::may_have_antt(file.source().as_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Their paths, and a struct's bare name too.
+#[never_panics]
+fn types_in(headers: &Headers) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for id in headers.locations.keys() {
+        if let Some(item) = headers.definitions.items().find(*id)
+            && let ItemKind::Type(it) = item.kind()
+        {
+            names.insert(name_of(item.path()));
+            if !it.is_enum() {
+                for variant in it.variants() {
+                    names.insert(String::from(variant.name()));
+                }
+            }
+        }
+    }
+    names
+}
+
+#[never_panics]
+fn names_in(module: &mut Module) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for definition in module.take_definitions() {
+        names.insert(String::from(definition.name.as_str()));
+        module.add(definition);
+    }
+    names
+}
+
+/// The impls for `P` and `&P` differ only by a count, so reordering them would swap their constants' names.
+#[never_panics]
+fn add_namesakes(headers: &Headers, names: &mut BTreeSet<String>) {
+    let (counted, mut first_named) = (counted_impls(headers), BTreeMap::new());
+    'items: for item in headers.definitions.items().added() {
+        if item.constant().is_none() && !matches!(item.kind(), ItemKind::Static(_)) {
+            continue;
+        }
+
+        let name = name_of(item.path());
+        'impls: for it in &counted {
+            let Some(below) = item.path().as_str().strip_prefix(it.prefix.as_str()) else {
+                continue;
+            };
+            // The other impl of the trait has this constant too, even if it keeps the default.
+            if it.is_of_trait && !below.contains("::") {
+                names.insert(name.clone());
+            }
+            if let Some(first) = first_named.insert(format!("{}{below}", it.shared), name.clone())
+                && first != name
+            {
+                names.insert(first);
+                names.insert(name.clone());
+            }
+        }
+    }
+}
+
+/// An impl whose path another one has too, but for a count.
+#[derive(Drop)]
+struct Counted {
+    /// What its items' paths start with.
+    prefix: String,
+    /// The same for the first of them.
+    shared: String,
+    is_of_trait: bool,
+}
+
+/// An impl's own name may end in a number, so one may be listed as the first and as a later one.
+#[never_panics]
+fn counted_impls(headers: &Headers) -> Vec<Counted> {
+    let mut impls = BTreeMap::new();
+    'impls: for item in headers.definitions.items().added() {
+        if let ItemKind::Impl(it) = item.kind() {
+            impls.insert(item.path().as_str(), it.implements().is_some());
+        }
+    }
+
+    let mut counted = Vec::new();
+    'later: for (path, is_of_trait) in &impls {
+        if let Some((first, count)) = path.rsplit_once("-")
+            && count.bytes().all(|it| it.is_ascii_digit())
+            && impls.contains_key(&first)
+        {
+            for own in [*path, first] {
+                counted.push(Counted {
+                    prefix: format!("{own}::"),
+                    shared: format!("{first}::"),
+                    is_of_trait: *is_of_trait,
+                });
+            }
+        }
+    }
+    counted
+}
+
+#[never_panics]
+fn value_of(item: &Item, location: Location, headers: &Headers) -> Option<Constant> {
+    let (held_in, written) = match (item.kind(), item.constant()) {
+        (ItemKind::Static(ty), _) => (item.id(), *ty),
+        (_, Some((Owner::Trait(..), _))) => return None,
+        (_, Some((_, Initializer::Bits(_) | Initializer::Computed(_)))) => {
+            return constant_of(item, location);
+        }
+        (_, Some(_)) if item.generics().parameters().is_empty() => (
+            lower::value_id(item.id()),
+            item.constant_ty()?,
+        ),
+        _ => return None,
+    };
+
+    let (table, declaration) = (item.own_table(), headers.statics.get(&held_in)?);
+    let Declaration::Static(it) = declaration.get() else {
+        return None;
+    };
+    if !table.has(written) {
+        return None;
+    }
+    if table.head_at(written) != Head::Array {
+        return scalar(table.head_at(written), bits_of(&it.initial)?, location);
+    }
+
+    let element = *table.children_at(written).first()?;
+    if !table.has(element) {
+        return None;
+    }
+    array(table.head_at(element), it.initial, location)
+}
+
+/// One that is too long for a proof to know has none.
+#[never_panics]
+fn array(element: Head, whole: mir::Constant<'_>, location: Location) -> Option<Constant> {
+    let mut values = Vec::new();
+    match whole {
+        mir::Constant::Aggregate(_, _, elements) if elements.len() <= MAX_PROVED_ELEMENTS => {
+            for it in elements {
+                values.push(scalar(element, bits_of(&it)?, location)?.value);
+            }
+        }
+        mir::Constant::Repeat(_, count, it) if count <= MAX_PROVED_ELEMENTS as u64 => {
+            for _ in 0..count {
+                values.push(scalar(element, bits_of(&it.get())?, location)?.value);
+            }
+        }
+        _ => return None,
+    }
+    Some(Constant {
+        ty: cite("std", "List", "List").apply(scalar(element, 0, location)?.ty),
+        value: list(values),
+        location,
+    })
+}
+
+#[never_panics]
+fn bits_of(constant: &mir::Constant<'_>) -> Option<u128> {
+    match constant {
+        mir::Constant::Scalar(_, bits) => Some(*bits),
+        _ => None,
+    }
+}
+
+/// A trait's constant has none, since an impl may replace its default.
+#[never_panics]
+fn constant_of(item: &Item, location: Location) -> Option<Constant> {
+    let bits = match item.constant()? {
+        (Owner::Trait(..), _) => return None,
+        (_, Initializer::Bits(bits) | Initializer::Computed(bits)) => bits.get(),
+        _ => return None,
+    };
+
+    let (table, written) = (item.table(), item.constant_ty()?);
+    if !table.has(written) {
+        return None;
+    }
+    scalar(table.head_at(written), bits, location)
+}
+
+#[never_panics]
+fn scalar(head: Head, bits: u128, location: Location) -> Option<Constant> {
+    let (ty, value) = match head {
+        Head::Scalar(Scalar::Bool) if bits == 0 => ("Bool", cite("std", "Bool", "false")),
+        Head::Scalar(Scalar::Bool) => ("Bool", cite("std", "Bool", "true")),
+        Head::Scalar(Scalar::Int(int)) if int.is_signed() => ("ℤ", signed(int, bits)?),
+        Head::Scalar(Scalar::Int(_) | Scalar::Char) => ("ℕ", quote_wide(bits)),
+        _ => return None,
+    };
+    Some(Constant {
+        ty: logic(ty),
+        value,
+        location,
+    })
+}
+
+/// The sign of an `isize` from 2^31 up to 2^32 depends on the target.
+#[never_panics]
+fn signed(int: IntTy, bits: u128) -> Option<Term> {
+    if int == IntTy::Isize && bits >> 31 == 1 {
+        return None;
+    }
+
+    let complement = int.mask().checked_sub(bits)?;
+    let (sign, number) = if complement < bits {
+        ("negsuc", complement)
+    } else {
+        ("pos", bits)
+    };
+    Some(cite("RattleIntegers", "Integer", sign).apply(quote_wide(number)))
+}
+
+/// Says what to write where antt misses a constant's name, or finds a variant of that name.
+#[never_panics]
+pub fn explain(errors: Vec<Error>, headers: &Headers) -> Vec<Error> {
+    let (mut explained, mut told) = (Vec::new(), Vec::new());
+    for error in errors {
+        if let Error::Antt(antt::Error::Rejected { location, message }) = &error
+            && let Some(advice) = advice_for(message, headers)
+        {
+            // A clause is read once for its statement, and once for its description.
+            if !told.contains(location) {
+                told.push(*location);
+                explained.push(Error::NoRule(*location, advice));
+            }
+        } else {
+            explained.push(error);
+        }
+    }
+    explained
+}
+
+#[never_panics]
+fn advice_for(message: &str, headers: &Headers) -> Option<String> {
+    if let Some(method) = method_as_member(message) {
+        return Some(format!(
+            "`{method}` is a method, so it has no value here; the dialect makes one of a trait's constant, unless the trait's module has `#![dialect(Rattle)]`"
+        ));
+    }
+
+    let lacking = format!(".{}.types` has no `", headers.definitions.krate());
+    if let Some((_, rest)) = message.split_once(lacking.as_str()) {
+        return advice_in_types(rest.split_once("`")?.0, headers);
+    }
+
+    if let Some(advice) = advice_on_shared_name(message) {
+        return Some(advice);
+    }
+    let (missing, _) = message.strip_prefix("`")?.split_once("` is not in scope")?;
+
+    let (variants, mut names) = (variants_in(headers), String::new());
+    for (id, location) in &headers.locations {
+        if let Some(item) = headers.definitions.items().find(*id)
+            && item.name() == missing
+            && value_of(item, *location, headers).is_some()
+        {
+            let joint = if names.is_empty() { "" } else { " or " };
+            names.push_str(&format!("{joint}`types.{}`", constant_name(item, &variants)));
+        }
+    }
+    if names.is_empty() {
+        return advice_in_model(missing, headers);
+    }
+    Some(format!(
+        "`{missing}` is not in scope; write {names} for the constant"
+    ))
+}
+
+/// A trait's members say only whether each method ends, and what it may do.
+#[never_panics]
+fn method_as_member(message: &str) -> Option<&str> {
+    let (_, rest) = message.split_once("-Members` has no field `")?;
+    let (name, fields) = rest.split_once("`")?;
+    fields
+        .contains(&format!("`{name}-total_if`"))
+        .then_some(name)
+}
+
+#[never_panics]
+fn advice_in_types(missing: &str, headers: &Headers) -> Option<String> {
+    for (id, location) in &headers.locations {
+        if let Some(item) = headers.definitions.items().find(*id)
+            && (item.constant().is_some() || matches!(item.kind(), ItemKind::Static(_)))
+            && !matches!(item.constant(), Some((Owner::Trait(..), _)))
+            && name_of(item.path()).as_str() == missing
+            && value_of(item, *location, headers).is_none()
+        {
+            return Some(format!(
+                "`types` lacks `{missing}`, since it has only constants and statics that are one known integer, `bool` or `char`, or an array of up to {MAX_PROVED_ELEMENTS} of those; only a proof can name another value, as `{missing}-value`"
+            ));
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn advice_in_model(missing: &str, headers: &Headers) -> Option<String> {
+    for id in headers.locations.keys() {
+        if let Some(item) = headers.definitions.items().find(*id)
+            && is_modeled_over(item, missing)
+        {
+            return Some(format!(
+                "`{missing}` is not in scope; a model takes a const parameter after its fields, by `ghost given: {{ ℕ }} = {{ {missing} }};`"
+            ));
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn is_modeled_over(item: &Item, constant: &str) -> bool {
+    if !matches!(item.kind(), ItemKind::Type(it) if it.proof_view() == ProofView::Modeled) {
+        return false;
+    }
+    for parameter in item.generics().parameters() {
+        if matches!(parameter, Parameter::Const(name) if name.as_str() == constant) {
+            return true;
+        }
+    }
+    false
+}

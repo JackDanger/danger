@@ -1,0 +1,92 @@
+-- ===----------------------------------------------------------------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- What `lanes/wide.rt` and `lanes/waves.rt` compute in one lane.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Elementary.Models.Four use word
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use
+    from_bits, lit, mul_add, to_bits, ◌*◌, ◌+◌, ◌-◌
+from Rattle.core.specs.Numbers.F64 use NotNan
+from Rattle.core.specs.Numbers.Simd use u32, u64
+from RattleIeee.Float use Float
+from RattleLanguage.Target use Endianness, big_endian, little_endian
+from RattleSpecs.ThisTarget use ThisTarget
+from native.Bool use eqb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub IsFew : (count : ℕ) → Type 0
+IsFew count = (count ≡ 4) ⊎ (count ≡ 8)
+
+-- Whether lane i lies in the low half of its word.
+abbrev pub is_low : Endianness → (i : ℕ) → Bool
+is_low little_endian i = eqb (i % 2) 0
+is_low big_endian i = eqb (i % 2) 1
+
+abbrev pub half : Endianness → (whole i : ℕ) → ℕ
+half order whole i = cond (is_low order i) (whole % 2 ^ 32) (whole / 2 ^ 32)
+
+unfoldable pub halves_in : Endianness → List ℕ → List ℕ
+halves_in _ [] = []
+halves_in order (whole ∷ rest) = half order whole 0 ∷ half order whole 1 ∷ halves_in order rest
+
+mod _ ⦃this : ThisTarget⦄ where
+  abbrev pub halves : List ℕ → List ℕ
+  halves = halves_in this.target.endianness
+
+  unfoldable pub word_for : (count : ℕ) (first second : List ℕ) (i : ℕ) → ℕ
+  word_for count first second i =
+      cond (eqb count 4) (word first i)
+        (cond (is_low this.target.endianness i) (word first (i / 2)) (word second (i / 2)))
+
+abbrev pub widened : ℕ → Float
+widened bits = from_bits (u64.add (u64.shl bits 29) 0x3800000000000000)
+
+unfoldable pub narrowed : ℕ → ℕ × Bool
+narrowed bits =
+    let sum = u64.add bits 0x0800000010040000 in
+    let low = sum % 2 ^ 32 in
+    let high = sum / 2 ^ 32 in
+    (u32.add (u32.add (u32.shl high 3) (u32.shr low 29)) (u32.and high 0x80000000),
+      u32.lt 0 (u32.and low 0x1ff80000))
+
+-- ---- Sines
+
+abbrev pub rate : Float
+rate = lit 0x3fd45f306dc9c883
+
+abbrev pub odd : Float
+odd = lit 0x4338000000000001
+
+abbrev pub rest : (x back : Float) → Float
+rest x back = mul_add x (lit 0xbc76b01ec5417056) (mul_add x rate back)
+
+unfoldable pub minus_sine : Float → Float
+minus_sine r =
+    let moved = mul_add r r (lit 0xc00c8f1dc24346d5) in
+    let line = mul_add moved (lit 0x3fb573d6973496cd) (lit 0x3fd0888dd0e765f5) in
+    let side = mul_add line moved (lit 0x3ff86cc454e325cf) in
+    r * mul_add (mul_add side side (lit 0xbffb0170d7f9f2db)) moved (lit 0x3fea1d342a35b0e0)
+
+-- The bits of a NaN may be any.
+unfoldable pub FromZero : (x shifted back : Float) (bits : ℕ) → Type 0
+FromZero x shifted back bits =
+    let y = minus_sine (rest x back) in
+    NotNan shifted → NotNan y → bits ≡ u64.add (to_bits y) (u64.shl (to_bits shifted) 63)
+
+abbrev pub IsSine : (size bits : ℕ) → Type 0
+IsSine size =
+    let shifted = mul_add (widened size) rate odd in FromZero (widened size) shifted (odd - shifted)
+
+abbrev pub IsCosine : (size bits : ℕ) → Type 0
+IsCosine size =
+    let shifted = mul_add (widened size) rate (lit 0x3fe0000000000000) + odd in
+    FromZero (widened size) shifted (odd - shifted + lit 0x3fe0000000000000)

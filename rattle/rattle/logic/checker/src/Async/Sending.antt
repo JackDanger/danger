@@ -1,0 +1,126 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What lets a future move to another thread: each type that it holds is `Send`, and each that it has
+-- shared is `Sync`.
+mod Sending {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleChecker.Meaning {𝓁} use picked
+from RattleChecker.Places.Outlines {𝓁} use Naming
+from RattleChecker.Tables {𝓁} use
+    Scheme, TypeInfo, is_a_dyn_reference, is_a_slice, is_an_array, is_data, pins_its_dyn
+from RattleDescriptions.Callable {𝓁} use Regions
+from RattleOwnership.Formula {𝓁} use Formula, fas_free
+from RattleOwnership.Marking {𝓁} use Marker, send, sendable, sync
+from RattleOwnership.Name {𝓁} use Name, args, nothing
+from RattleTyping.Holders.Objects {𝓁} use dyn_name, like_pointer
+from RattleTyping.Loans {𝓁} use
+    Loans, a_move, a_reader, a_writer, any_of, behind, below, has, has_key, left, marks, right
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+-- The types that have each marker whenever the future is `Send`.
+pub record Sending : Type 0 where
+  pub id : ℕ
+  pub sends : List ℕ
+  pub syncs : List ℕ
+
+abbrev pub types_with : Sending → Marker → List ℕ
+types_with it send = it.sends
+types_with it sync = it.syncs
+
+-- ---- The test, which follows a variable's outline
+
+abbrev pub Sender : Type 0
+Sender = (type : ℕ) (is_in_memory : Bool) → Loans → Bool
+
+mod _ (part : Sender) (is_in_memory : Bool) where
+  abbrev pub sends_fields : List Scheme → Loans → Bool
+  sends_fields [] _ = true
+  sends_fields (it ∷ rest) L =
+      part it.type is_in_memory (below left L) && sends_fields rest (below right L)
+
+  abbrev pub sends_variants : List (List Scheme) → Loans → Bool
+  sends_variants [] _ = true
+  sends_variants (it ∷ rest) L =
+      sends_fields it (below left L) && sends_variants rest (below right L)
+
+mod _ (it : Sending) (info_of : ℕ → TypeInfo) where
+  abbrev pub sends_whole : Sender
+  sends_whole type _ L =
+      has_key it.sends type && cond (has a_reader (marks L)) (has_key it.syncs type) true
+
+  abbrev pub sends_others : (part : Sender) → Sender
+  sends_others part type is_in_memory L =
+      let kind = (info_of type).sequence in
+      let target = (info_of type).referent.type in
+      let inner = below behind (below left L) in
+      cond (is_a_slice true kind) (part target true (below left (below left inner))) (
+        cond (is_an_array kind)
+          (cond is_in_memory (part target true (below left (below left L))) true)
+          (cond (is_a_dyn_reference true kind) (sends_whole target true inner) true))
+
+  abbrev pub sends_parts : (part shallower : Sender) → Sender
+  sends_parts part shallower type is_in_memory L =
+      let target = (info_of type).referent.type in
+      let as_mut =
+        cond is_in_memory (shallower target true (below behind (below left L)))
+          (part target true (below behind L)) in
+      cond (is_data (info_of type)) (sends_variants part is_in_memory (info_of type).variants L)
+        (cond (info_of type).is_mut as_mut (sends_others part type is_in_memory L))
+
+  -- At this depth, and at the one before it.
+  abbrev pub senders : (depth : ℕ) → Sender × Sender
+  senders zero = (sends_whole, sends_whole)
+  senders (suc depth) =
+      let each = senders depth in
+      (λ type is_in_memory L.
+          sends_whole type is_in_memory L && sends_parts each.0 each.1 type is_in_memory L,
+        each.0)
+
+-- Only its memory is kept, so its type doesn't matter.
+abbrev pub is_vacated : Loans → Bool
+is_vacated L = has a_move (marks L) && not (any_of false [ a_writer, a_reader ] L)
+
+-- ---- What a state says. Each name here is a list, which has the markers that all its types have.
+
+abbrev pub Namer : Type (𝓁 + 1)
+Namer = (type : ℕ) → Regions → Name
+
+mod _ (part : Namer) (κ : Regions) where
+  abbrev pub of_fields : List Scheme → Name
+  of_fields [] = nothing
+  of_fields (it ∷ rest) = args (part it.type (picked κ it)) (of_fields rest)
+
+  abbrev pub of_variants : List (List Scheme) → Name
+  of_variants [] = nothing
+  of_variants (it ∷ rest) = args (of_fields it) (of_variants rest)
+
+mod _ (N : Naming) where
+  -- Its outline spells a `&mut dyn` this way.
+  abbrev pub as_mut_dyn : Namer
+  as_mut_dyn type κ =
+      cond (is_a_dyn_reference true (N.info type).sequence)
+        (dyn_name (
+          like_pointer (pins_its_dyn (N.info type).sequence) (N.name type λ _. []) (κ 0)
+            (N.name (N.info type).referent.type (picked κ (N.info type).referent))))
+        nothing
+
+mod _ (N : Naming) (listed : List ℕ) where
+  abbrev pub if_listed : Namer
+  if_listed type κ = cond (has_key listed type) (args (N.name type κ) (as_mut_dyn N type κ)) nothing
+
+  abbrev pub listed_parts : (depth : ℕ) → Namer × Namer
+  listed_parts zero = (if_listed, if_listed)
+  listed_parts (suc depth) =
+      let each = listed_parts depth in
+      (λ type κ.
+          let at =
+            λ (part : Namer). part (N.info type).referent.type (picked κ (N.info type).referent) in
+          args (args (if_listed type κ) (of_variants each.0 κ (N.info type).variants))
+            (args (at if_listed) (args (at each.0) (at each.1))),
+        each.0)
+
+-- The formula, and that these types are `Send` if `like` is.
+abbrev pub fsent : (like types : Name) → Formula → Formula
+fsent like = fas_free (args like sendable)

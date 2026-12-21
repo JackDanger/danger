@@ -1,0 +1,453 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Putting together code that may call, and reading what the builder wrote as `Finds`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use Label
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Operand as Word, Reg-Type as Reg
+from Rattle.o3_graph.specs.Meaning use action_of, callee_of
+from Rattle.o3_graph.types use Graph, Target
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use Callee, Names, Place, in_register
+from Rattle.o3_rules.specs.Lemmas.Builtins.Memory use Alters
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use own_is_held
+from Rattle.o3_rules.specs.Lemmas.Within use finds_by_computing
+from Rattle.o3_rules.specs.Lemmas.Writing use Changes, scratch_is_own
+from Rattle.o3_tracking.specs.Activation use setting
+from Rattle.o3_tracking.specs.Arguments use places_of
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, base, this
+from Rattle.o3_tracking.specs.Statements use ComputesOn, Facts, ground_at
+from Rattle.o3_tracking.specs.Within use Finds, IsEarly, IsFresh, IsMore, Leaves
+from Rattle.to_mid.specs.Internal.Builtins.Acting use
+    Acts, CallsForWord, CallsPlainly, Deed, Hosts, Operating, Performs, taken_by
+from Rattle.to_mid.specs.Internal.Code use Fragment, Writes, block_at
+from Rattle.to_mid.specs.Internal.Moves use
+    Advances, HasScratch, Moves, Nowhere, Spares, nothing, world_at
+from Rattle.to_mid.specs.Internal.Temporaries use Computes, World, count, is_earlier
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use travels_computes, writes_advance
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use always
+from Rattle.to_mid.specs.Lemmas.Building.Writing use whole_start
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use SparesIn, advances_then, moves_by_computing
+from Rattle.to_mid.types use Declined, builder-Builder as Builder
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from Rattle.x64_refinement.specs.Convention use in_word, none_taken
+from Rattle.x64_refinement.specs.Instructions use Rax
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use grows_reflexive
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.View use same_view
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some, some as Some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub is_early : (builder : Builder) (word : Word)
+    → is_earlier (count builder) word ≡ true
+    → IsEarly (taken_by builder) word
+is_early _ (Word.Reg _) earlier = grind_qf only earlier
+is_early _ (Word.Imm _) _ = tt
+
+pub still_there : (word : Word) (low high : ℕ)
+    → low ≤ high
+    → is_earlier low word ≡ true
+    → is_earlier high word ≡ true
+still_there (Word.Reg _) _ _ grows earlier = grind_qf only (grows, earlier)
+still_there (Word.Imm _) _ _ _ _ = refl
+
+-- ## What a host gives
+
+mod _ {it : Run} {graph : Graph} {old new : Builder} (hosts : Hosts it graph old new) where
+  pub hosts_part : (first last : Builder)
+      → (count old ≤ count first) × (count last ≤ count new) × (last.depth ≤ new.depth)
+      → Hosts it graph first last
+  hosts_part _ _ inside = record {
+    has_graph = hosts.has_graph;
+    has_names = hosts.has_names;
+    has_area = hosts.has_area;
+    has_depth = omega only (hosts.has_depth, inside);
+    are_temporary = λ register late early.
+        hosts.are_temporary register (omega only (late, inside)) (omega only (early, inside));
+  }
+
+  pub is_fresh : (builder : Builder) (register : ℕ)
+      → (count old ≤ register) × (count builder ≤ register) × register < count new
+      → IsFresh it (taken_by builder) register
+  is_fresh _ register inside = (inside.1, hosts.are_temporary register inside.0 inside.2)
+
+  pub is_more : (first last : Builder)
+      → (count first ≤ count last) × (first.depth ≤ last.depth) × (last.depth ≤ new.depth)
+      → IsMore it (taken_by first) (taken_by last)
+  is_more _ _ grows = record {
+    registers = grows.0;
+    depth = omega only (grows, hosts.has_depth, hosts.has_area);
+  }
+
+  pub names_callee : (number : ℕ) → it.call.scene.names.callee number ≡ callee_of graph number
+  names_callee number = ap (λ (names : Names). names.callee number) hosts.has_names
+
+  pub hosts_block : (label : Label) (code : Code)
+      → block_at graph label ≡ some code
+      → get_elem? it.graph.blocks label.id ≡ some code
+  hosts_block _ _ found = rw hosts.has_graph found
+
+  mod _ (scope : Scope) (is_within : scope.depth ≤ old.depth) where
+    pub hosted_scratch : {known : Known} {now : MirState} {any_bytes : Bytes}
+        → IsSettled it scope known now
+        → IsWellFormed (setting it.call) now.memory any_bytes
+        → HasScratch (ground_at it now) old.depth graph.area
+    hosted_scratch settled valid =
+        let area = hosts.has_area in
+        let placed = it.call.is_placed.is_inside in
+        let on_stack : in_range (setting it.call).stack (base it + graph.area) ≡ true =
+          grind_qf only (placed, area, it.call.is_at_entry.is_on_stack) in
+        record {
+          is_aligned = λ has_area. it.call.is_placed.is_aligned (omega only (has_area, area));
+          is_low = omega only (valid.is_mapped (base it + graph.area) (grind_qf only on_stack)).1;
+          is_free = λ offset above below.
+              let address = base it + offset in
+              let own =
+                scratch_is_own it scope valid settled address
+                  (omega only (above, below, area, is_within)) in
+              let hidden = own.is_hidden in
+              let mapped = valid.is_mapped address (grind_qf only hidden) in
+              let apart = valid.image_is_apart address in
+              let no_image : is_some ((setting it.call).image.bytes address) ≡ false =
+                grind_qf only (hidden, apart) in
+              let held = own_is_held (this it) address own (omega only mapped.1) in
+              rw no_image (grind_qf only held);
+        }
+
+    mod _ {regs new_regs : Regs} {bytes new_bytes : Bytes} {May : ℕ → Type 0}
+        (spares : Spares old new
+          (base it)
+          graph.area
+          (λ _. false)
+          May regs bytes new_regs new_bytes) where
+      pub hosted_changes : (Within : ℕ → Type 0)
+          → ((address : ℕ) → May address → Within address)
+          → Changes it scope (λ _. false) Within regs bytes new_regs new_bytes
+      hosted_changes _ within = record {
+        registers = λ register matters unwritten.
+            by_test (leb (count old) register && ltb register (count new))
+              (λ inside.
+                let temporary =
+                  hosts.are_temporary register (grind_qf only inside) (grind_qf only inside) in
+                elim matters [
+                  | inl pinned ↦ grind_qf only (pinned, temporary.0)
+                  | inr (local, used) ↦ grind_qf only (used, temporary.1 local)
+                ])
+              λ outside. spares.registers register (grind_qf only outside) unwritten;
+        memory = λ address. elim (spares.memory address) [
+          | inl unchanged ↦ inl unchanged
+          | inr (inl scratch) ↦
+              inr (inl (omega only (scratch, hosts.has_area, is_within)), spares.are_bytes address)
+          | inr (inr may) ↦ inr (inr (within address may), spares.are_bytes address)
+        ];
+      }
+
+      pub hosted_leaves : (now : MirState)
+          → ((address : ℕ)
+              → May address
+              → ¬ ((base it + scope.depth ≤ address) × address < base it + old.depth))
+          → Leaves it scope (taken_by old) now regs bytes now new_regs new_bytes
+      hosted_leaves _ apart = record {
+        memory = grows_reflexive;
+        tables = same_view _;
+        registers = λ register early. spares.registers register (inl early) refl;
+        temporaries = λ address above below. elim (spares.memory address) [
+          | inl unchanged ↦ unchanged
+          | inr (inl scratch) ↦ absurd (omega only (scratch, below))
+          | inr (inr may) ↦ absurd (apart address may (above, below))
+        ];
+      }
+
+-- ## Sequences
+
+abbrev pub Next : Deed → Deed → Deed
+Next First Second it graph from to =
+    (middle : Code) × First it graph from middle × Second it graph middle to
+
+infixr 30 ◌▸▸◌
+pub ◌▸▸◌ : {a b c : Builder} {First Second : Deed}
+    → Acts a b First
+    → Acts b c Second
+    → Acts a c (Next First Second)
+◌▸▸◌ {a} {b} {c} first second = record {
+  advances = advances_then first.advances second.advances;
+  back = λ graph to before.
+      let (middle, between, later) = second.back graph to before in
+      let (from, earlier, sooner) = first.back graph middle between in
+      (from, earlier,
+        λ it hosts. (middle,
+          sooner it
+            (hosts_part hosts a b (omega only (second.advances.registers, second.advances.depth))),
+          later it (hosts_part hosts b c (omega only first.advances.registers))));
+}
+
+pub acts_so : {old new : Builder} {Done : Deed} (Wanted : Deed)
+    → Acts old new Done
+    → ((it : Run) (graph : Graph) (from to : Code)
+        → Hosts it graph old new
+        → Done it graph from to
+        → Wanted it graph from to)
+    → Acts old new Wanted
+acts_so _ acts implies = record {
+  advances = acts.advances;
+  back = λ graph to before.
+      let (from, earlier, done) = acts.back graph to before in
+      (from, earlier, λ it hosts. implies it graph from to hosts (done it hosts));
+}
+
+abbrev pub Written : Fragment → Deed
+Written fragment _ graph from to = fragment graph from to × Unit {1}
+
+pub acts_by_writing : {old new : Builder} {fragment : Fragment}
+    → Writes old new fragment
+    → Acts old new (Written fragment)
+acts_by_writing writes = record {
+  advances = writes_advance writes;
+  back = λ graph to before.
+      let (from, earlier, written) = writes.back graph to before in
+      (from, earlier, λ _ _. (written, tt));
+}
+
+-- ## Code that makes no call
+
+abbrev pub Moved :
+    (old new : Builder) (Needs : World → Regs → Type 0)
+    (Gives : World → Regs → Regs → Bytes → Type 0)
+    → Deed
+Moved old new Needs Gives it graph from to =
+    (known : Known) (now : MirState) (tree : Computation) (Given Gave : Facts)
+    → let world = world_at graph (ground_at it now) new.pieces in
+      ((regs : Regs) (bytes : Bytes)
+        → Shows it known now regs bytes
+        → Given regs bytes
+        → Needs (world bytes) regs)
+      → ((regs : Regs) (bytes : Bytes) (new_regs : Regs) (new_bytes : Bytes)
+          → Shows it known now regs bytes
+          → Given regs bytes
+          → SparesIn old new nothing Nowhere (world bytes) regs new_regs new_bytes
+          → Gives (world bytes) regs new_regs new_bytes
+          → Gave new_regs new_bytes)
+      → Finds it (taken_by old) from to known now tree Given {Answer = Unit {0}} (λ _. tree)
+          (λ _ _. Unit) λ _ _. Gave
+
+pub acts_by_moving :
+    {old new : Builder} {Needs : World → Regs → Type 0}
+    {Gives : World → Regs → Regs → Bytes → Type 0}
+    → Moves old new nothing Nowhere Needs Gives
+    → Acts old new (Moved old new Needs Gives)
+acts_by_moving {new} moves = record {
+  advances = moves.advances;
+  back = λ graph to before.
+      let (from, earlier, travels) = moves.back graph to before in
+      (from, earlier,
+        λ it hosts known now _ _ Gave needs gives.
+          finds_by_computing Gave λ scope _ First Then fits settled valid first then.
+            subst⁻¹ (λ whole. ComputesOn whole (ground_at it now) from to First Then)
+              hosts.has_graph
+              (travels_computes graph (ground_at it now) from to _ First Then _
+                (travels (ground_at it now) new.pieces (whole_start _)
+                  (hosted_scratch hosts scope fits.0 settled valid))
+                (λ regs bytes holds.
+                  let (shows, given) = first regs bytes holds in
+                  (shows.0.are_bytes, needs regs bytes shows given))
+                λ regs bytes new_regs new_bytes holds (spares, gave).
+                  let (shows, given) = first regs bytes holds in
+                  then regs bytes new_regs new_bytes holds
+                    (hosted_changes hosts scope fits.0 spares _ λ _ never. never)
+                    (hosted_leaves hosts scope fits.0 spares now λ _ never _. never)
+                    (gives regs bytes new_regs new_bytes shows given spares gave)));
+}
+
+-- It may write memory, but no temporary.
+abbrev pub Altered :
+    (old new : Builder) (May : World → Regs → ℕ → Type 0) (Needs : World → Regs → Type 0)
+    (Gives : World → Regs → Regs → Bytes → Type 0)
+    → Deed
+Altered old new May Needs Gives it graph from to =
+    (known : Known) (now : MirState) (Within : ℕ → Type 0) (Given : Facts)
+    (Gave : Regs → Bytes → Facts)
+    → let world = world_at graph (ground_at it now) new.pieces in
+      ((regs : Regs) (bytes : Bytes)
+        → Given regs bytes
+        → AreBytes bytes
+          × Needs (world bytes) regs
+          × ((address : ℕ) → May (world bytes) regs address → Within address))
+      → ((scope : Scope) (any_bytes : Bytes) (address : ℕ)
+          → IsSettled it scope known now
+          → IsWellFormed (setting it.call) now.memory any_bytes
+          → Within address
+          → ¬ ((base it + scope.depth ≤ address) × address < base it + old.depth))
+      → ((regs : Regs) (bytes : Bytes) (new_regs : Regs) (new_bytes : Bytes)
+          → Given regs bytes
+          → SparesIn old new nothing May (world bytes) regs new_regs new_bytes
+          → Gives (world bytes) regs new_regs new_bytes
+          → Gave regs bytes new_regs new_bytes)
+      → Alters it (taken_by old) from to known now Within Given Gave
+
+pub acts_alters :
+    {old new : Builder} {May : World → Regs → ℕ → Type 0} {Needs : World → Regs → Type 0}
+    {Gives : World → Regs → Regs → Bytes → Type 0}
+    → Moves old new nothing May Needs Gives
+    → Acts old new (Altered old new May Needs Gives)
+acts_alters {new} moves = record {
+  advances = moves.advances;
+  back = λ graph to before.
+      let (from, earlier, travels) = moves.back graph to before in
+      (from, earlier,
+        λ it hosts known now Within _ _ needs apart gives scope any_bytes First Then fits settled
+            valid first then.
+          subst⁻¹ (λ whole. ComputesOn whole (ground_at it now) from to First Then) hosts.has_graph
+            (travels_computes graph (ground_at it now) from to _ First Then _
+              (travels (ground_at it now) new.pieces (whole_start _)
+                (hosted_scratch hosts scope fits.0 settled valid))
+              (λ regs bytes holds.
+                let needed = needs regs bytes (first regs bytes holds) in (needed.0, needed.1))
+              λ regs bytes new_regs new_bytes holds (spares, gave).
+                let given = first regs bytes holds in
+                let within = (needs regs bytes given).2 in
+                then regs bytes new_regs new_bytes holds
+                  (hosted_changes hosts scope fits.0 spares Within within)
+                  (hosted_leaves hosts scope fits.0 spares now
+                    λ address may. apart scope any_bytes address settled valid (within address may))
+                  (gives regs bytes new_regs new_bytes given spares gave)));
+}
+
+-- What is said of the last registers.
+abbrev pub Computed : Builder → (Then : Regs → Type 0) → Deed
+Computed old Then it _ from to =
+    (known : Known) (now : MirState) (tree : Computation)
+    → Finds it (taken_by old) from to known now tree (λ _ _. Unit) {Answer = Unit {0}} (λ _. tree)
+        (λ _ _. Unit) λ _ _ regs _. Then regs
+
+pub acts_by_computing : {old new : Builder} (Then : Regs → Type 0)
+    → Computes old new (λ _. true) Then
+    → Acts old new (Computed old Then)
+acts_by_computing Then computes =
+    acts_so _ (acts_by_moving (moves_by_computing (always Then computes) nothing Nowhere))
+      λ _ _ _ _ _ moved known now tree.
+        moved known now tree _ _ (λ _ _ _ _ _ _ _. tt) λ _ _ _ _ _ _ _ gave. gave.2
+
+-- ## Intrinsics that are one line
+
+abbrev pub plain_callee : Target → List Word → (results : List Place) → Callee
+plain_callee target words results = record {
+  action = action_of target;
+  parameters = places_of (map (λ _. in_word) words) none_taken;
+  results = results;
+  leaves = false;
+}
+
+-- What a call's host knows of the line.
+pub record IsLine (it : Run) (old : Builder) (target : Target) (words : List Word) (result : Word)
+    (from to : Code) : Type 0 where
+  pub number : ℕ
+  pub found : Reg
+  pub is_callee : it.call.scene.names.callee number ≡ plain_callee target words [ in_register Rax ]
+  pub is_fresh : IsFresh it (taken_by old) found.id
+  pub is_code : from ≡ (Mid.call number words [ found.id ] ∷ to.0, to.1)
+  pub is_result : result ≡ Word.Reg found
+
+abbrev pub Line : Builder → Target → List Word → (result : Word) → Deed
+Line old target words result it _ from to = IsLine it old target words result from to × Unit {1}
+
+mod _ {old new : Builder} {target : Target} {words : List Word} {result : Word}
+    (calls : CallsForWord old new target words result) where
+  pub acts_by_calling : Acts old new (Line old target words result)
+  acts_by_calling =
+      acts_so _ (acts_by_writing calls.calls) λ _ _ _ _ hosts ((number, is_row, is_code), _).
+        (record {
+          number = number;
+          found = calls.register;
+          is_callee = names_callee hosts number ∙ is_row;
+          is_fresh = is_fresh hosts old calls.register.id (omega only calls.is_next);
+          is_code = is_code;
+          is_result = calls.is_result;
+        },
+          tt)
+
+  pub result_is_there : is_earlier (count new) result ≡ true
+  result_is_there = rw calls.is_result (grind_qf only calls.is_next)
+
+  pub performs_by_call : (Needs : Run → List Value → Type 0) (name : Mir.Intrinsic)
+      → ((it : Run) (graph : Graph) (number : ℕ) (found : Reg) (to : Code)
+          → it.call.scene.names.callee number ≡ plain_callee target words [ in_register Rax ]
+          → IsFresh it (taken_by old) found.id
+          → Operating old Needs name words
+              (Word.Reg found)
+              it graph
+              (Mid.call number words [ found.id ] ∷ to.0, to.1)
+              to)
+      → Performs old new Needs name words result
+  performs_by_call _ _ operates = record {
+    acts = acts_so _ acts_by_calling λ it graph _ to _ (line, _).
+        rw (line.is_code, line.is_result)
+          (operates it graph line.number line.found to line.is_callee line.is_fresh);
+    is_there = result_is_there;
+  }
+
+pub performs_by_effect :
+    {old new : Builder} (target : Target) (words : List Word) (Needs : Run → List Value → Type 0)
+    (name : Mir.Intrinsic) (given : List Word) (result : Word)
+    → Writes old new (CallsPlainly target words [] [])
+    → is_earlier (count new) result ≡ true
+    → ((it : Run) (graph : Graph) (number : ℕ) (to : Code)
+        → it.call.scene.names.callee number ≡ plain_callee target words []
+        → Operating old Needs name given result it graph (Mid.call number words [] ∷ to.0, to.1) to)
+    → Performs old new Needs name given result
+performs_by_effect _ _ _ _ _ _ calls is_there operates = record {
+  acts = acts_so _ (acts_by_writing calls) λ it graph _ to hosts ((number, is_row, is_code), _).
+      rw is_code (operates it graph number to (names_callee hosts number ∙ is_row));
+  is_there = is_there;
+}
+
+pub performs_with :
+    {old new : Builder} {Needs : Run → List Value → Type 0} {name : Mir.Intrinsic}
+    {words : List Word} {result : Word} (More : Run → List Value → Type 0)
+    → ((it : Run) (values : List Value) → More it values → Needs it values)
+    → Performs old new Needs name words result
+    → Performs old new More name words result
+performs_with _ implies performs = record {
+  acts = acts_so _ performs.acts λ it _ _ _ _ operates known now sources values more.
+      operates known now sources values (implies it values more);
+  is_there = performs.is_there;
+}
+
+-- A graph that is finished wasn't declined.
+pub acts_by_declining : (old : Builder) (reason : Declined) (Done : Deed)
+    → Acts old (record old { declined = Some reason }) Done
+acts_by_declining old _ _ = record {
+  advances = record { registers = omega only; pieces = whole_start _; depth = omega only };
+  back = λ _ _ before. absurd (cc only before.others.is_accepted);
+}
+
+pub acts_by_quitting : {old new : Builder} (reason : Declined) (Done : Deed)
+    → Advances old new
+    → new.declined ≡ Some reason
+    → Acts old new Done
+acts_by_quitting _ _ advances declined = record {
+  advances = advances;
+  back = λ _ _ before. absurd (cc only (before.others.is_accepted, declined));
+}
+
+pub performs_by_declining :
+    {old new : Builder} {reason : Declined} {result : Word} (Needs : Run → List Value → Type 0)
+    (name : Mir.Intrinsic) (words : List Word)
+    → (new ≡ record old { declined = Some reason }) × (result ≡ Word.Imm 0)
+    → Performs old new Needs name words result
+performs_by_declining {old} {reason} _ _ _ declined =
+    rw (declined.0, declined.1) (record { acts = acts_by_declining old reason _; is_there = refl })

@@ -1,0 +1,138 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The flags' sweep of one block: the rows from one to another, and a walk that is built from the
+-- front.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.select_base.specs.Emits use get_or-set_here, get_or-set_other
+from Rattle.wide_low.specs.Graph use end_of
+from Rattle.wide_low.types use Inst, Term
+from Rattle.wide_x64_low.specs.Low use Func, LowEnd, LowInst, LowTerm
+from Rattle.x64.types use Op-Type as Op
+from Rattle.x64_select.specs.Flags use with_insts
+from Rattle.x64_select.specs.Lemmas.BlockRows.Sweeping use rows_next
+from Rattle.x64_select_theory.specs.Swept use
+    Answered, Follows, Known, Walk, end_reads, gone, reads, same
+from native.List use get_or, length, length-set, set
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- the rows from a up to z
+abbrev pub Span : List LowInst → ℕ → ℕ → List LowInst
+Span l a z = rows l (record { first = a; len = z - a })
+
+-- rows that agree make the same rows
+rows_ext : (l l' : List LowInst) (a n : ℕ) (d : LowInst)
+    → a + n ≤ length l
+    → length l' ≡ length l
+    → ((r : ℕ) → a ≤ r → r < a + n → get_or l' r d ≡ get_or l r d)
+    → rows l' (record { first = a; len = n }) ≡ rows l (record { first = a; len = n })
+rows_ext l l' a zero d h e g = refl
+rows_ext l l' a (suc n) d h e g =
+    let head = g a omega omega in
+    let tail = rows_ext l l' (a + 1) n d omega e λ r x y. g r omega omega in
+    rows_next l' a n d omega
+    ∙ ap₂ (λ (x : LowInst) (y : List LowInst). x ∷ y) head tail
+    ∙ sym (rows_next l a n d omega)
+
+pub Span-ext : (l l' : List LowInst) (a z : ℕ) (d : LowInst)
+    → z ≤ length l
+    → a ≤ z
+    → length l' ≡ length l
+    → ((r : ℕ) → a ≤ r → r < z → get_or l' r d ≡ get_or l r d)
+    → Span l' a z ≡ Span l a z
+Span-ext l l' a z d h k e g = rows_ext l l' a (z - a) d omega e λ r x y. g r x omega
+
+-- the first of them
+pub span_head : (l : List LowInst) (a z : ℕ) (d : LowInst)
+    → a < z
+    → a < length l
+    → Span l a z ≡ get_or l a d ∷ Span l (a + 1) z
+span_head l a z d h k =
+    let n = z - (a + 1) in let count : z - a ≡ suc n = omega in rw count (rows_next l a n d k)
+
+-- one row more at the end
+rows_grow : (l : List LowInst) (a n : ℕ) (d : LowInst)
+    → a + n < length l
+    → rows l (record { first = a; len = suc n })
+      ≡ rows l (record { first = a; len = n }) ++ [ get_or l (a + n) d ]
+rows_grow l a zero d h = let e : a + 0 ≡ a = omega in rows_next l a 0 d omega ∙ rw e
+rows_grow l a (suc n) d h =
+    let e : a + 1 + n ≡ a + suc n = omega in
+    rows_next l a (suc n) d omega
+    ∙ ap (λ (y : List LowInst). get_or l a d ∷ y) (rows_grow l (a + 1) n d omega)
+    ∙ rw (rows_next l a n d omega, e)
+
+pub Span-grow : (l : List LowInst) (first row : ℕ) (d : LowInst)
+    → first ≤ row
+    → row < length l
+    → Span l first (row + 1) ≡ Span l first row ++ [ get_or l row d ]
+Span-grow l first row d h k =
+    let n = row - first in
+    let count : row + 1 - first ≡ suc n = omega in
+    let at : first + n ≡ row = omega in
+    ap (λ (x : ℕ). rows l (record { first = first; len = x })) count
+    ∙ rows_grow l first n d omega
+    ∙ ap (λ (x : ℕ). rows l (record { first = first; len = n }) ++ [ get_or l x d ]) at
+
+pub Span-set : (l : List LowInst) (first row : ℕ) (x d : LowInst)
+    → first ≤ row
+    → row < length l
+    → Span (set l row x) first (row + 1) ≡ Span l first row ++ [ x ]
+Span-set l first row x d h k =
+    let long : length (set l row x) ≡ length l = length-set l row x in
+    Span-grow (set l row x) first row d h omega
+    ∙ rw (get_or-set_here l row x d k,
+        Span-ext l (set l row x) first row d omega h long
+          λ r a b. get_or-set_other l row r x d λ e. omega)
+
+-- what a block has walked so far, with what the rest of it will give
+abbrev pub Cont : LowEnd → Known → Known → List LowInst → List LowInst → List LowInst → Type 0
+Cont e k₀ k all rest pre =
+    (rest' : List LowInst) (k₂ : Known)
+    → Walk (end_reads e) k rest rest' k₂
+    → Walk (end_reads e) k₀ all (pre ++ rest') k₂
+
+pub Cont-gone :
+    (e : LowEnd) (k₀ k : Known) (all l₀ l : List LowInst) (first row end : ℕ) (op : Op)
+    (d : LowInst)
+    → first ≤ row
+    → row < end
+    → end ≤ length l₀
+    → length l ≡ length l₀
+    → get_or l₀ row d ≡ Inst.Op op
+    → Answered k op (reads (Span l₀ (row + 1) end) e)
+    → Cont e k₀ k all (Span l₀ row end) (Span l first row)
+    → Cont e k₀ k all (Span l₀ (row + 1) end) (Span (set l row Inst.Nop) first (row + 1))
+Cont-gone e k₀ k all l₀ l first row end op d a b h len is answer c rest' k₂ w =
+    let back : Walk (end_reads e) k (Span l₀ row end) (Inst.Nop ∷ rest') k₂ =
+      rw (span_head l₀ row end d b omega, is) (gone op answer w) in
+    rw (Span-set l first row Inst.Nop d a omega, append_assoc (Span l first row) [ Inst.Nop ] rest')
+      (c (Inst.Nop ∷ rest') k₂ back)
+
+pub Cont-same :
+    (e : LowEnd) (k₀ k k₁ : Known) (all l₀ l : List LowInst) (first row end : ℕ) (i d : LowInst)
+    → first ≤ row
+    → row < end
+    → end ≤ length l₀
+    → length l ≡ length l₀
+    → get_or l₀ row d ≡ i
+    → get_or l row d ≡ i
+    → Follows k i k₁
+    → Cont e k₀ k all (Span l₀ row end) (Span l first row)
+    → Cont e k₀ k₁ all (Span l₀ (row + 1) end) (Span l first (row + 1))
+Cont-same e k₀ k k₁ all l₀ l first row end i d a b h len is is' follows c rest' k₂ w =
+    let back : Walk (end_reads e) k (Span l₀ row end) (i ∷ rest') k₂ =
+      rw (span_head l₀ row end d b omega, is) (same i follows w) in
+    rw (Span-grow l first row d a omega, is', append_assoc (Span l first row) [ i ] rest')
+      (c (i ∷ rest') k₂ back)
+
+-- what ends a block does not turn on its rows
+pub end_with : (f : Func) (l : List LowInst) (t : LowTerm) → end_of (with_insts f l) t ≡ end_of f t
+end_with f l (Term.Jmp x) = refl
+end_with f l (Term.Jcc c a b) = refl
+end_with f l (Term.JccEither c d a b) = refl
+end_with f l (Term.Table i b r cases) = refl
+end_with f l Term.Ret = refl
+end_with f l Term.Trap = refl

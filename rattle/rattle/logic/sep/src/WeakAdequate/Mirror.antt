@@ -1,0 +1,303 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+mod Mirror where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Platform use spawn_refused
+from RattleDenotation.Program use Program
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.History use learn
+from RattleMachine.Machine use is_asleep
+use RattleMachine.Machine as Real
+from RattleMachine.Thread use Thread as RealThread, ThreadStep
+use RattleMachine.Weak as RealWeak
+from RattleMachine.Weak use Extra, Relaxing, gain
+from RattleMachine.WeakGrowth use fence_keeps_sleepers, relaxed_keeps
+from RattleMachine.World use Sleeper, World
+from RattleMemory.Memory use ThreadId
+from RattleSep.Adequate.Machine use
+    StepBy, Thread, after_request, as_real, at_node, awaiting, awake, new_thread
+from RattleSep.Adequate.Mirror {0} use
+    Accounts, Copy, Dozes, Mirrors, any_copy, asleep_dozes, by_set, doze, doze-snoc, dozes?,
+    elsewhere, found_awake, looks_awake, map-snoc, mirrored, moved, of_kind, once_up, own_account,
+    replaced, same_length, snoc_nonempty, stays_up, still_nonempty, still_same, was_up
+from RattleSep.Adequate.Sleepers use IsWithin, after_any, is_of, joins, none_to_remove, tally
+from RattleSep.State.Threads {0} use call_keeps
+from RattleSep.WeakAdequate.Machine use
+    WeakState, WeakStep, WeakSteps, w_calls, w_calls_relaxed, w_fences, w_lifts, w_performs,
+    w_relaxed, w_relaxed_violates, w_returns, w_spawns, w_violates, weak_first_step, weak_halted,
+    weak_live, weak_no_steps, weak_schedules
+from RattleTrees.Tree use root
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub OfWeakCopy : (WeakState → Type 0) → RealWeak.WeakState → Type 0
+OfWeakCopy P (RealWeak.weak_running threads w extra) =
+    (unsure : ℕ) × (c : Copy threads w unsure) × P (weak_live c.inner w extra)
+OfWeakCopy P (RealWeak.weak_halted how trace) = P (weak_halted how trace)
+
+pub of_weak_copy : (P Q : WeakState → Type 0)
+    → ((s : WeakState) → P s → Q s)
+    → (real : RealWeak.WeakState) → OfWeakCopy P real
+    → OfWeakCopy Q real
+of_weak_copy P Q f (RealWeak.weak_running _ _ _) h = (h.0, h.1, f _ h.2)
+of_weak_copy P Q f (RealWeak.weak_halted _ _) h = f _ h
+
+mod _ (program : Program) (relaxing : FunctionId → Option Relaxing) where
+  pub weak_still : (inner : List Thread) (w : World) (extra : Extra)
+      → 0 < length inner
+      → WeakStep program relaxing (weak_live inner w extra) (weak_live inner w extra)
+  weak_still [] _ _ h = absurd omega
+  weak_still (x ∷ rest) w extra _ =
+      weak_schedules (x ∷ rest) w extra 0 x refl (w_lifts (StepBy.stays x) refl)
+
+  pub weak_surer : {threads : List RealThread} {w : World} {extra : Extra} (t : ℕ)
+      (c : Copy threads w (suc t))
+      → (d : Copy threads w t) × ((c.inner ≡ d.inner)
+          ⊎ WeakStep program relaxing (weak_live c.inner w extra) (weak_live d.inner w extra))
+  weak_surer {threads} {w} {extra} t c =
+      by_state (is_asleep w t) refl (dozes? (get_elem? c.inner t))
+    where
+      as_it_is : (is_asleep w t ≡ false → doze (get_elem? c.inner t) ≡ none) → Copy threads w t
+      as_it_is sure = record {
+        inner = c.inner;
+        same = c.same;
+        mirrors = c.mirrors;
+        nonempty = c.nonempty;
+        exact = λ u late. elim (ℕ_discrete t u) [
+          | yes e ↦ subst (λ x. is_asleep w x ≡ false → doze (get_elem? c.inner x) ≡ none) e sure
+          | no differ ↦ c.exact u omega
+        ];
+      }
+
+      by_state : (b : Bool)
+          → is_asleep w t ≡ b
+          → (doze (get_elem? c.inner t) ≡ none) ⊎ Dozes (get_elem? c.inner t)
+          → (d : Copy threads w t) × ((c.inner ≡ d.inner)
+              ⊎ WeakStep program relaxing (weak_live c.inner w extra) (weak_live d.inner w extra))
+      by_state true asleep _ =
+          (as_it_is λ up. let clash = sym asleep ∙ up in absurd (cc only clash), inl refl)
+      by_state false _ (inl e) = (as_it_is λ _. e, inl refl)
+      by_state false up (inr (it, n, callers, found)) =
+          let kept = none_to_remove (is_of t) w.sleepers up in
+          (record {
+            inner = set c.inner t (at_node n callers);
+            same = still_same c t it n callers found;
+            mirrors =
+                subst (λ all. Mirrors all (set c.inner t (at_node n callers))) kept
+                  (once_up c t it n callers found);
+            nonempty = still_nonempty c t _;
+            exact =
+                by_set (λ u o. t ≤ u → is_asleep w u ≡ false → doze o ≡ none) c.inner t _
+                  (index_in_bounds c.inner t _ found) (λ _ _. refl)
+                  λ u differ late. c.exact u omega;
+          },
+            inr
+              (weak_schedules c.inner w extra t _ found
+                (w_lifts
+                  (StepBy.gets_up it n callers w λ i. record w { sleepers = kept i }) refl)))
+
+  mod _ {threads : List RealThread} {w : World} {extra : Extra} (c : Copy threads w 0)
+      (me : ThreadId) where
+    pub weak_own_step :
+        {thread : RealThread} {after : RealWeak.WeakState}
+        (step : RealWeak.WeakStepBy program relaxing threads w extra me thread after)
+        → get_elem? c.inner me ≡ some (awake thread)
+        → OfWeakCopy (WeakStep program relaxing (weak_live c.inner w extra)) after
+    weak_own_step {thread}
+        (RealWeak.w_lifts (Real.moves (ThreadStep.chooses arity next callers x)) _) found = (_,
+        moved c me thread found _ _ w refl,
+        weak_schedules c.inner w extra me _ found
+          (w_lifts (StepBy.moves (ThreadStep.chooses arity next callers x)) refl))
+    weak_own_step (RealWeak.w_lifts (Real.moves (ThreadStep.calls _ _ _)) ordinary) _ =
+        absurd (cc only ordinary)
+    weak_own_step (RealWeak.w_lifts (Real.moves (ThreadStep.returns _ _ _)) ordinary) _ =
+        absurd (cc only ordinary)
+    weak_own_step {thread}
+        (RealWeak.w_lifts (Real.moves (ThreadStep.reserves room next callers)) _) found = (_,
+        moved c me thread found _ _ w refl,
+        weak_schedules c.inner w extra me _ found
+          (w_lifts (StepBy.moves (ThreadStep.reserves room next callers)) refl))
+    weak_own_step (RealWeak.w_lifts (Real.halts thread how e) _) found =
+        weak_schedules c.inner w extra me _ found (w_lifts (StepBy.halts thread how e) refl)
+    weak_own_step (RealWeak.w_lifts (Real.performs _ _ _ _ _ _ _) ordinary) _ =
+        absurd (cc only ordinary)
+    weak_own_step (RealWeak.w_lifts (Real.violates _ _ _ _ _) ordinary) _ =
+        absurd (cc only ordinary)
+    weak_own_step {thread}
+        (RealWeak.w_lifts (Real.calls_platform name operands next callers junk it v e) _) found =
+        (elim it.row.exits
+            as (λ stops.
+              it.row.exits ≡ stops
+              → OfWeakCopy (WeakStep program relaxing (weak_live c.inner w extra))
+                  (RealWeak.lift
+                    (cond stops (Real.halted Real.stopped v.trace)
+                      (Real.running (set threads me (as_real (awaiting it next callers))) v))
+                    extra)) [
+                      | true ↦ λ stops.
+                          weak_schedules c.inner w extra me _ found
+                            (w_lifts
+                              (StepBy.is_stopped name operands next callers junk it v e stops)
+                              refl)
+                      | false ↦ λ goes_on. (_,
+                          moved c me thread found _ _ v
+                            (call_keeps program.declarations.target me w (program.system_calls name)
+                              name operands junk it v e).0,
+                          weak_schedules c.inner w extra me _ found
+                            (w_lifts
+                              (StepBy.calls_platform name operands next callers junk it v e goes_on)
+                              refl))
+                    ])
+          refl
+    weak_own_step (RealWeak.w_lifts (Real.misuses_platform name operands next callers junk e) _)
+        found =
+        weak_schedules c.inner w extra me _ found
+          (w_lifts (StepBy.misuses_platform name operands next callers junk e) refl)
+    weak_own_step (RealWeak.w_lifts (Real.exhausts thread may) _) found =
+        weak_schedules c.inner w extra me _ found (w_lifts (StepBy.exhausts thread may) refl)
+    weak_own_step {thread} (RealWeak.w_lifts (Real.cleans_up value id o e) _) found = (_,
+        moved c me thread found _ _ w refl,
+        weak_schedules c.inner w extra me _ found (w_lifts (StepBy.cleans_up value id o e) refl))
+    weak_own_step (RealWeak.w_lifts (Real.spawns _ _ _) ordinary) _ = absurd (cc only ordinary)
+    weak_own_step {thread} (RealWeak.w_lifts (Real.spawn_fails {stack_size} i next callers) _)
+        found = (_,
+        moved c me thread found _ _ (record w { trace = w.trace ++ [ spawn_refused stack_size ] })
+          refl,
+        weak_schedules c.inner w extra me _ found
+          (w_lifts (StepBy.spawn_fails i next callers) refl))
+    weak_own_step {thread} (RealWeak.w_calls callee arguments result next callers plain) found =
+        (_,
+          moved c me thread found _ _ w refl,
+          weak_schedules c.inner w extra me _ found
+            (w_calls callee arguments result next callers plain))
+    weak_own_step {thread} (RealWeak.w_calls_relaxed callee arguments result next callers relaxed)
+        found = (_,
+        moved c me thread found _ _ w refl,
+        weak_schedules c.inner w extra me _ found
+          (w_calls_relaxed callee arguments result next callers relaxed))
+    weak_own_step {thread}
+        (RealWeak.w_fences callee arguments result next callers kind fenced) found =
+        (_,
+          moved c me thread found _ _ (RealWeak.fence_step kind me (w, extra)).0
+            (sym (fence_keeps_sleepers kind me w extra)),
+          weak_schedules c.inner w extra me _ found
+            (w_fences callee arguments result next callers kind fenced))
+    weak_own_step {thread} (RealWeak.w_returns value caller callers) found = (_,
+        moved c me thread found _ _ w refl,
+        weak_schedules c.inner w extra me _ found (w_returns value caller callers))
+    weak_own_step {thread}
+        (RealWeak.w_performs request next callers choice answer v here unseen e) found =
+        let n = root (next answer) in
+        let new = after_request request n callers in
+        let bound = λ (test : Sleeper → Bool).
+          subst (IsWithin test (tally test w.sleepers + joins test me request)) e (
+            after_any test (tally test w.sleepers + joins test me request)
+              program.declarations.target me w request choice omega) in
+        (_,
+          any_copy (set c.inner me new)
+            (replaced c me thread found new ∙ ap (set threads me) (looks_awake request n callers))
+            (mirrored c me thread found v.sleepers new
+              (λ b t differ.
+                let x = bound (of_kind b t) in let y = elsewhere b t me differ request in omega)
+              (own_account c me request n callers v.sleepers λ b.
+                let x = bound (of_kind b me) in
+                let y = was_up c me thread found thread found b in omega))
+            (still_nonempty c me new),
+          weak_schedules c.inner w extra me _ found
+            (w_performs request next callers choice answer v here unseen e))
+    weak_own_step (RealWeak.w_violates request next callers choice here unseen e) found =
+        weak_schedules c.inner w extra me _ found
+          (w_violates request next callers choice here unseen e)
+    weak_own_step {thread}
+        (RealWeak.w_relaxed o pointer size next callers age answer v after_extra here e) found =
+        (_,
+          moved c me thread found _ _ v
+            (sym
+              (relaxed_keeps program.declarations.target me extra o pointer size age w answer v
+                after_extra e).0),
+          weak_schedules c.inner w extra me _ found
+            (w_relaxed o pointer size next callers age answer v after_extra here e))
+    weak_own_step (RealWeak.w_relaxed_violates o pointer size next callers age here e) found =
+        weak_schedules c.inner w extra me _ found
+          (w_relaxed_violates o pointer size next callers age here e)
+    weak_own_step {thread} (RealWeak.w_spawns i next callers) found =
+        let n = root (next true) in
+        let old = set c.inner me (at_node n callers) in
+        (_,
+          any_copy (old ++ [ new_thread i ])
+            (map-snoc old _
+              ∙ ap (λ all. all ++ [ RattleMachine.Thread.new_thread i ])
+                  (replaced c me thread found _))
+            (λ t.
+              subst (Accounts w.sleepers t) (doze-snoc old _ [] t)
+                (stays_up c me thread found n callers t))
+            (snoc_nonempty old _),
+          subst
+            (λ child.
+              WeakStep program relaxing (weak_live c.inner w extra) (
+                weak_live (old ++ [ new_thread i ])
+                  (record w { history = learn child (w.history.views me) w.history })
+                  (record extra { observed = gain child (extra.observed me) extra.observed })))
+            (same_length c) (weak_schedules c.inner w extra me _ found (w_spawns i next callers)))
+
+  pub weak_copy_step :
+      {threads : List RealThread} {w : World} {extra : Extra} {after : RealWeak.WeakState}
+      (step : RealWeak.WeakStep program relaxing (RealWeak.weak_running threads w extra) after)
+      (c : Copy threads w 0)
+      → OfWeakCopy (WeakStep program relaxing (weak_live c.inner w extra)) after
+  weak_copy_step (RealWeak.weak_schedules _ _ _ me thread found up step) c =
+      weak_own_step c me step (found_awake c me thread found up)
+  weak_copy_step {w} {extra} (RealWeak.weak_pauses _) c =
+      (0, c, weak_still c.inner w extra c.nonempty)
+  weak_copy_step {w} {extra} (RealWeak.weak_wakes_up _ _ _ id asleep) c =
+      let (it, n, callers, found) = asleep_dozes c id asleep in
+      (_,
+        any_copy (set c.inner id (at_node n callers)) (still_same c id it n callers found)
+          (once_up c id it n callers found) (still_nonempty c id _),
+        weak_schedules c.inner w extra id _ found
+          (w_lifts (StepBy.gets_up it n callers _ refl) refl))
+
+  weak_one_more : {a b c : WeakState}
+      → WeakSteps program relaxing a b
+      → WeakStep program relaxing b c
+      → WeakSteps program relaxing a c
+  weak_one_more (weak_no_steps _) last = weak_first_step last (weak_no_steps _)
+  weak_one_more (weak_first_step step rest) last = weak_first_step step (weak_one_more rest last)
+
+  pub weak_made_sure :
+      {threads : List RealThread} {w : World} {extra : Extra} {start : WeakState} (unsure : ℕ)
+      (c : Copy threads w unsure)
+      → WeakSteps program relaxing start (weak_live c.inner w extra)
+      → (d : Copy threads w 0) × WeakSteps program relaxing start (weak_live d.inner w extra)
+  weak_made_sure zero c steps = (c, steps)
+  weak_made_sure {w} {extra} {start} (suc t) c steps =
+      let next = weak_surer {extra = extra} t c in
+      weak_made_sure t next.0 (elim next.1 [
+        | inl e ↦ subst (λ all. WeakSteps program relaxing start (weak_live all w extra)) e steps
+        | inr h ↦ weak_one_more steps h
+      ])
+
+  weak_further : (start : WeakState) (a b : RealWeak.WeakState)
+      (step : RealWeak.WeakStep program relaxing a b)
+      → OfWeakCopy (WeakSteps program relaxing start) a
+      → OfWeakCopy (WeakSteps program relaxing start) b
+  weak_further _ (RealWeak.weak_halted _ _) _ (RealWeak.weak_pauses _) so_far = so_far
+  weak_further start (RealWeak.weak_running _ w extra) b step so_far =
+      let sure = weak_made_sure so_far.0 so_far.1 so_far.2 in
+      of_weak_copy (WeakStep program relaxing (weak_live sure.0.inner w extra))
+        (WeakSteps program relaxing start) (λ _ h. weak_one_more sure.1 h) b
+        (weak_copy_step step sure.0)
+
+  pub weak_copy_steps : (start : WeakState) {a b : RealWeak.WeakState}
+      (steps : RealWeak.WeakSteps program relaxing a b)
+      → OfWeakCopy (WeakSteps program relaxing start) a
+      → OfWeakCopy (WeakSteps program relaxing start) b
+  weak_copy_steps _ (RealWeak.weak_no_steps _) so_far = so_far
+  weak_copy_steps start (RealWeak.weak_first_step step rest) so_far =
+      weak_copy_steps start rest (weak_further start _ _ step so_far)

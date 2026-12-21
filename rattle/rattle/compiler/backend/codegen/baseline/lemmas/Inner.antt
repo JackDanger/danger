@@ -1,0 +1,150 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the stack of unfinished statements owes, for the loop of `Codegen::body`.
+
+from Rattle.assembler.specs.Assembler use Label
+from Rattle.assembler.types use instruction-Address as Address
+use Rattle.mir.specs.Bodies
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.x64_backend.specs.Labels use CanJump
+from Rattle.x64_backend.specs.Lemmas.Labels use
+    can_jump, keeps_targets, resumed, resumes, still_holds, still_jumps, ◌↠◌
+from Rattle.x64_backend.specs.Lemmas.Statements use no_statements
+from Rattle.x64_backend.specs.Statements.Inner use
+    CanContinue, Enters, Goes, IsInside, Rest, RunsBody, RunsFront, Step, with_allocation,
+    with_exit, ◌⋙◌
+from Rattle.x64_backend.specs.Statements.Scopes use Scopes
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_backend.specs.Types.StatementAfter use After
+from Rattle.x64_backend.specs.Types.StatementInner use Inner
+from Rattle.x64_backend.types use scopes-Target as Target
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Body, Statement
+from RattleLists.Ends use same_ends
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub by_way_of : {First Rest : Step} {old new : Codegen} (middle : Codegen)
+    → First old middle
+    → Rest middle new
+    → (First ⋙ Rest) old new
+by_way_of middle first rest = record { middle = middle; first = first; rest = rest }
+
+pub enters_for :
+    {outer scopes : Scopes} {Part Whole : Codegen → Type 0} {pass : Codegen} {inner : Inner}
+    → Enters outer Part scopes pass inner
+    → ((last : Codegen) → Part last → Whole last)
+    → Enters outer Whole scopes pass inner
+enters_for part implies = record {
+  is_inside = part.is_inside;
+  holds = part.holds;
+  targets = part.targets;
+  finishes = λ inner rest. implies _ (part.finishes inner rest);
+}
+
+pub allocation_keeps_targets :
+    (saved : Option Address) (outer : Scopes) → (with_allocation saved outer).0 ≡ outer.0
+allocation_keeps_targets (Some _) _ = refl
+allocation_keeps_targets None _ = refl
+
+pub leaves_exit : {scopes : Scopes} (label : Label) (outer after : Scopes) (popped : Target)
+    → scopes ≡ with_exit label outer
+    → scopes ≡ (after.0 ++ [ popped ], after.1)
+    → after ≡ outer
+leaves_exit _ outer after popped pushed pops =
+    let same = sym pops ∙ pushed in
+    let targets = (same_ends after.0 outer.0 popped _ (ap (λ (it : Scopes). it.0) same)).0 in
+    λ i. (targets i, (same i).1)
+
+abbrev pub Goal : Type 1
+Goal = Scopes → Codegen → Type 0
+
+-- What `body` ensures.
+abbrev pub Whole : Bodies.Body → Scopes → (old : Codegen) → Goal
+Whole body outer old scopes pass = (scopes ≡ outer) × RunsBody (body_of body) outer old pass
+
+-- The rest of a statement, and the statements after it.
+abbrev pub Open : Type 0
+Open = After × Bodies.Body
+
+-- Compiling the body reaches the goal.
+pub record Leads (body : Body) (Next : Goal) (scopes : Scopes) (pass : Codegen) : Type 0 where
+  pub jumps : CanJump scopes pass
+  pub reaches : {ended : Codegen} → RunsBody body scopes pass ended → Next scopes ended
+
+-- Finishing the statement, and the body that holds it, reaches the goal.
+pub record Continues (it : Open) (Next : Goal) (scopes : Scopes) (pass : Codegen) : Type 0 where
+  pub can : CanContinue it.0 scopes pass
+  pub leads :
+      (last : Codegen) → Rest it.0 can.outer pass last → Leads (body_of it.1) Next can.outer last
+
+-- What holds where the innermost body ends. The innermost statement is first.
+abbrev pub Owes : List Open → (Last : Goal) → Goal
+Owes [] Last = Last
+Owes (top ∷ rest) Last = Continues top (Owes rest Last)
+
+-- The state after a part of a statement, where `rest` follows the statement.
+abbrev pub Proceeds : Option Inner → (rest : Bodies.Body) (Next : Goal) → Goal
+Proceeds None rest Next = Leads (body_of rest) Next
+Proceeds (Some inner) rest Next = Leads (body_of inner.body) (Continues (inner.after, rest) Next)
+
+proceeds :
+    (outer scopes : Scopes) (pass : Codegen) (IsDone : Codegen → Type 0) (Next : Goal)
+    (rest : Bodies.Body) (step : Option Inner)
+    → Goes outer IsDone scopes pass step
+    → ((last : Codegen) → IsDone last → Leads (body_of rest) Next outer last)
+    → Proceeds step rest Next scopes pass
+proceeds _ _ pass _ _ _ None (same, is_done) leads = rw same (leads pass is_done)
+proceeds outer scopes _ _ _ _ (Some _) enters leads = record {
+  jumps = can_jump scopes enters.holds enters.targets;
+  reaches = λ runs. record {
+    can = record {
+      outer = outer;
+      is_inside = enters.is_inside;
+      holds = still_holds (resumed runs.labels) enters.holds;
+      targets = keeps_targets (resumed {own = []} runs.labels) scopes enters.targets;
+    };
+    leads = λ last finished. leads last (enters.finishes runs finished);
+  };
+}
+
+pub at_end : {body : Body} {scopes : Scopes} {pass : Codegen} {seen stack : List Open} (Last : Goal)
+    → Leads body (Owes seen Last) scopes pass
+    → body ≡ Mir.skip
+    → seen ≡ stack
+    → Owes stack Last scopes pass
+at_end {scopes} {pass} Last here is_empty same =
+    subst (λ it. Owes it Last scopes pass) same
+      (here.reaches (record {
+        compiles = rw is_empty no_statements;
+        labels = record { awaits = λ _ awaits. awaits; grows = omega only; count = refl };
+      }))
+
+mod _ {Next : Goal} {scopes : Scopes} {pass : Codegen} (step : Option Inner) (after : Scopes)
+    (new : Codegen) where
+  pub starts : {first : Statement} {rest : Body} (later : Bodies.Body)
+      → Leads (Mir.seq first rest) Next scopes pass
+      → Goes scopes (RunsFront first rest (body_of later) scopes pass) after new step
+      → Proceeds step later Next after new
+  starts {first} {rest} later here goes =
+      proceeds scopes after new (RunsFront first rest (body_of later) scopes pass) Next later step
+        goes
+        λ _ one. record {
+          jumps = still_jumps here.jumps (resumed one.labels);
+          reaches = λ others. here.reaches (record {
+            compiles = one.compiles _ others.compiles;
+            labels = resumes (resumed one.labels ↠ resumed others.labels);
+          });
+        }
+
+  pub goes_on : {top : Open}
+      → Continues top Next scopes pass
+      → ((outer : Scopes)
+          → IsInside top.0 outer scopes
+          → Goes outer (Rest top.0 outer pass) after new step)
+      → Proceeds step top.1 Next after new
+  goes_on {top} here goes =
+      proceeds here.can.outer after new (Rest top.0 here.can.outer pass) Next top.1 step
+        (goes here.can.outer here.can.is_inside) here.leads

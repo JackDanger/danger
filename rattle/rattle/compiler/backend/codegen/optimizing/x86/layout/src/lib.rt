@@ -1,0 +1,160 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Low to Asm: the frame, and the jumps between the blocks.
+
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod apart;
+pub mod base;
+mod emit;
+mod frame;
+mod jumps;
+mod lower_inst;
+pub mod saves;
+mod shape;
+mod steps;
+mod uppers;
+mod verify;
+
+ghost { from Rattle.abi_theory.specs.Signed use places_at };
+ghost { from Rattle.block_order.specs.Shape use OrderFits };
+ghost { from Rattle.refusal.types use Outcome };
+ghost { from Rattle.wide_low.specs.Grown use Sized };
+ghost { from Rattle.wide_low.specs.TheConstants use BLOCKS };
+ghost { from Rattle.wide_x64_low.specs.Low use graph };
+ghost { from Rattle.x64_asm.specs.Fine use Fine, items_of };
+ghost { from Rattle.x64_asm.specs.TheConstants use ITEMS };
+ghost { from Rattle.x64_layout.specs.View use Fresh, Shaped, Sits, Wrote };
+ghost { from Rattle.x64_layout_theory.specs.Laid use Laid };
+ghost { from Rattle.x64_layout_theory.specs.Running use Grew, Room };
+
+use block_order::order;
+use block_order::order::Order;
+use frame::{Fitted, Frame};
+use ids::{Label, Signatures};
+use jumps::LayoutCx;
+use low_func::regs::Locs;
+use refusal::{Outcome, Refusal};
+use wide_low::BLOCKS;
+use wide_x64_low::{Func, Term};
+use x64_asm::{Code, LABELS};
+use x64_machine::X64;
+
+/// The pass's tables, made once and reused for each function.
+#[derive(Drop)]
+pub struct Scratch {
+    pub order: Order,
+    pub tables: [Label; BLOCKS],
+    pub ranks: [u32; BLOCKS],
+    pub locs: Locs,
+    pub defined: [bool; LABELS],
+    pub uppers: uppers::Uppers,
+}
+
+impl Scratch {
+    /// How often each block of the next function ran in training, as `block_order::counted` has it.
+    pub fn take_counts(&mut self, counts: &[u8])
+        ensures { self.new.tables ≡ self.old.tables }
+    {
+        self.order.take_counts(counts);
+    }
+}
+
+fn refused(why: Refusal) -> Outcome
+    ensures { ¬ (result ≡ Outcome.Ok) }
+{
+    Outcome::Refused { why, detail: 0 }
+}
+
+pub fn lay_out(f: &Func, sigs: &Signatures, out: &mut Code, s: &mut Scratch) -> Outcome
+    requires { Sized f.now × (length out.old.items ≡ ITEMS) × (length s.old.tables ≡ BLOCKS) }
+    ensures capacity { (length out.new.items ≡ ITEMS) × (length s.new.tables ≡ BLOCKS) }
+    ensures small_if_ok { result ≡ Outcome.Ok → out.new.frame < 2 ^ 31 }
+    ensures laid_if_ok {
+        result ≡ Outcome.Ok
+        → Fine out.new × Laid (places_at sigs.now) (graph f.now) (items_of out.new) out.new.frame
+    }
+{
+    if !shape::fits(f, sigs, &mut s.locs) {
+        s.order.take_counts(&[]);
+        return refused(Refusal::Internal);
+    }
+    order::search::<X64>(f, &mut s.order);
+    if !order::fits(f, &s.order) {
+        return refused(Refusal::SearchRefused);
+    }
+    let incoming = ids_func::stack_words(sigs, sigs.of[f.id.id as usize].params);
+    let Fitted::Frame { frame } = frame::fit(f, incoming) else {
+        return refused(Refusal::FrameTooLarge);
+    };
+    write(f, sigs, frame, out, s);
+    if out.full {
+        refused(Refusal::TooLarge)
+    } else if !verify::is_well_formed(out, &mut s.defined, frame.span > 16) {
+        refused(Refusal::Internal)
+    } else {
+        Outcome::Ok
+    }
+}
+
+fn name_tables(f: &Func, out: &mut Code, tables: &mut [Label; BLOCKS])
+    requires {
+        Shaped f.now
+        × Room out.old
+        × (f.now.nblocks ≤ out.old.nlabels)
+        × (length tables.old ≡ BLOCKS)
+    }
+    ensures {
+        Fresh f.now tables.new out.new
+        × Room out.new
+        × Grew out.old out.new
+        × (out.new.nitems ≡ out.old.nitems)
+        × (length tables.new ≡ BLOCKS)
+    }
+{
+    for b in 0..f.nblocks {
+        if let Term::Table { .. } = f.blocks[b].term {
+            tables[b] = emit::fresh_label(out);
+        }
+    }
+}
+
+/// A block's label is its own number.
+fn write(f: &Func, sigs: &Signatures, frame: Frame, out: &mut Code, s: &mut Scratch)
+    requires {
+        Sits sigs.now f.now frame
+        × OrderFits f.now s.old.order
+        × (length out.old.items ≡ ITEMS)
+        × (length s.old.tables ≡ BLOCKS)
+    }
+    ensures { Wrote sigs.now f.now frame out.new × Room out.new × (length s.new.tables ≡ BLOCKS) }
+{
+    out.nitems = 0;
+    out.nlabels = f.nblocks;
+    out.frame = frame.extent();
+    out.full = false;
+    name_tables(f, out, &mut s.tables);
+    s.uppers.find(f, sigs, frame.span);
+    let order = &s.order;
+    for b in 0..f.nblocks {
+        s.ranks[b] = order::rank(f, order, Label { id: b as u32 });
+    }
+    let cx = LayoutCx {
+        f,
+        sigs,
+        frame,
+        ranks: &s.ranks,
+        tables: &s.tables,
+        clean: &s.uppers.clean,
+        ends_clean: &s.uppers.ends_clean,
+    };
+    frame.enter(out);
+    for k in 0..order.len {
+        cx.block(order.blocks[k], order.after(k), out);
+    }
+    for k in 0..order.len {
+        cx.table(order.blocks[k], out);
+    }
+}

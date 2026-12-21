@@ -1,0 +1,185 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What follows an object in its file, so that a link can read only some of its blocks and imports.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.ItemIndex use positions
+from Rattle.base.specs.Text use Bytes
+from Rattle.base.specs.Types.ItemIndexSlot use Slot
+from Rattle.core.specs.Numbers.Bits use little_endian as bytes_of
+from Rattle.encoding.specs.File use read_all, read_file
+from Rattle.encoding.specs.Format use Format
+from Rattle.encoding.specs.Formats.Pair use format as pair
+from Rattle.encoding.specs.Formats.Words use format as words
+from Rattle.encoding.specs.Paged use
+    HasAdded, HasNamed, Holds, IsHonest, Keeps, Names, finder_of, row_of
+from Rattle.encoding.specs.Primitives use list_of, little_endian
+from Rattle.encoding.types use paged-Writer as Writer
+from Rattle.object.specs.Directory use IsListing, sum_of
+from Rattle.object.specs.File use all_but_last, last, read_object
+from Rattle.object.specs.Formats.Batch use format as format_of_Batch
+from Rattle.object.specs.Formats.FileIndex use format as format_of_Index
+from Rattle.object.specs.Formats.ItemDeclaration use format as format_of_Declaration
+from Rattle.object.specs.Formats.StoredImport use format as format_of_Import
+from Rattle.object.specs.Object use Declaration, Definition, Object
+from Rattle.object.specs.Stored use read_block
+from Rattle.object.specs.Symbol use key_of
+from Rattle.object.specs.Waiting use static_of, waiting_of
+from Rattle.object.types use
+    directory-Description as Description, directory-Entry as Entry, stored-Import as Import,
+    stored-Place as Place, stored-StoredObject as Stored
+from RattleLanguage.Options use is_some
+from RattleLemmas.Lists use flat_map, slice
+from RattleLemmas.Options use MatchOption, and_then, map_or
+from RattleLemmas.Quantifiers use AllZip, Contains
+from RattleLemmas.Tests use if◌then◌else◌
+from RattleLemmas.Widths use w32, w64
+from native.Bool use leb
+from native.List use length
+from std.Bool use Bool, false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, map as option_map, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Lists4 : Type 0
+Lists4 = List ℕ × (List (ℕ × (ℕ × ℕ)) × (List (ℕ × List ℕ) × List Import))
+
+abbrev pub Parts : Type 0
+Parts = ((List ℕ × List ℕ) × (List ℕ × (List ℕ × List ℕ))) × (Lists4 × (ℕ × ℕ))
+
+abbrev pub format : Format Parts
+format =
+    let half = little_endian w32 in
+    let word = little_endian w64 in
+    let last = pair (list_of (pair word (list_of word))) (list_of format_of_Import) in
+    let lists = pair (list_of half) (pair (list_of (pair word (pair word word))) last) in
+    pair (pair (pair words words) (pair words (pair words words))) (pair lists (pair word half))
+
+abbrev pub stored_of : Parts → Stored
+stored_of parts = record {
+  finder = finder_of parts.0;
+  loose = parts.1.0.0;
+  marked = parts.1.0.1.0;
+  waiting = parts.1.0.1.1.0;
+  imports = parts.1.0.1.1.1;
+  front = parts.1.1.0;
+  declared = parts.1.1.1;
+}
+
+-- That of the part that is always read, and that of the whole listing.
+abbrev pub lengths_in : (footer : Bytes) → Option (ℕ × ℕ)
+lengths_in footer =
+    and_then
+      (λ read. option_map (λ whole. (read, whole)) (read_file (little_endian w32) (last 12 footer)))
+      (read_file (little_endian w32) (all_but_last 12 footer))
+
+abbrev pub without_listing : (file : Bytes) → Option Bytes
+without_listing file =
+    let rest = all_but_last 24 file in
+    and_then (λ it. if leb it.1 (length rest) then Some (all_but_last it.1 rest) else None)
+      (lengths_in (last 24 file))
+
+-- From its start, length and checksum.
+abbrev pub place_of : ℕ × (ℕ × ℕ) → Place
+place_of words = record { start = words.0; len = words.1.0; checksum = bytes_of 8 words.1.1 }
+
+abbrev pub places_of : List (ℕ × (ℕ × ℕ)) → List Place
+places_of = map place_of
+
+abbrev pub is_marked : (marked : List Slot) → Entry → Bool
+is_marked marked entry = map_or (λ id. is_some (positions marked id)) (static_of entry) false
+
+-- Those of the blocks with a static of one of these items.
+abbrev pub marked_among : (marked : List Slot) → List Place → List (Entry × List ℕ) → List Place
+marked_among marked (place ∷ places) (it ∷ rest) =
+    (if is_marked marked it.0 then [ place ] else []) ++ marked_among marked places rest
+marked_among _ _ _ = []
+
+-- A block's place, and the items that it refers to.
+abbrev pub read_record : List ℕ → Option (Place × List ℕ)
+read_record (start ∷ len ∷ checksum ∷ targets) = Some (place_of (start, (len, checksum)), targets)
+read_record _ = None
+
+abbrev pub listed : Description → Entry × List ℕ
+listed it = (it.entry, it.targets)
+
+-- A row leads to the record, or it is among the loose ones.
+abbrev pub IsFound : (Named : ℕ → ℕ → ℕ → Type 0) (loose : List ℕ) (at : ℕ) → Entry → Type 0
+IsFound Named loose at entry =
+    MatchOption entry.item (Contains loose at) λ id. Named id (row_of at entry.kinds.bits) entry.sum
+
+abbrev pub Grows : Writer → (loose : List ℕ) → Writer → (more : List ℕ) → Type 0
+Grows old loose new more = Keeps old new × ((at : ℕ) → Contains loose at → Contains more at)
+
+-- A record has the block's place and targets.
+pub record Lists (Has : ℕ → List ℕ → Type 0) (Named : ℕ → ℕ → ℕ → Type 0) (loose : List ℕ)
+    (place : Place) (it : Entry × List ℕ) : Type 0 where
+  pub at : ℕ
+  pub words : List ℕ
+  pub has : Has at words
+  pub reads : read_record words ≡ Some (place, it.1)
+  pub is_found : IsFound Named loose at it.0
+
+abbrev pub Agrees : Import → Declaration → Type 0
+Agrees row it = (key_of it.symbol ≡ key_of row.symbol) × (sum_of it ≡ row.sum)
+
+pub record IsImport (declared : Bytes) (row : Import) (it : Declaration) : Type 0 where
+  pub agrees : Agrees row it
+  pub is_inside : (row.start ≤ row.end) × (row.end ≤ length declared)
+  pub reads : read_all format_of_Declaration (slice declared row.start row.end) ≡ Some it
+
+-- The parts of a listing, and what a reader makes of them.
+pub record IsTail (tail : Bytes) : Type 0 where
+  pub declared : Bytes
+  pub pages : Bytes
+  pub head : Bytes
+  pub footer : Bytes
+  pub stored : Stored
+  pub is_all : tail ≡ declared ++ (pages ++ (head ++ footer))
+  pub has_footer : length footer ≡ 24
+  pub has_lengths :
+      lengths_in footer ≡ Some (length head, length declared + length pages + length head)
+  pub opens : option_map stored_of (read_file format head) ≡ Some stored
+  pub has_declared : stored.declared ≡ length declared
+  pub is_honest : IsHonest stored.finder
+
+pub record Finishes (writer : Writer) (loose : List ℕ) (marked : List (ℕ × (ℕ × ℕ)))
+    (waiting : List (ℕ × List ℕ)) (front : ℕ) (imports : List Declaration) (tail : Bytes)
+    : Type 0 where
+  pub parts : IsTail tail
+  pub has_front : parts.stored.front ≡ front
+  pub has_loose : parts.stored.loose ≡ loose
+  pub has_marked : parts.stored.marked ≡ marked
+  pub has_waiting : parts.stored.waiting ≡ waiting
+  pub records : (at : ℕ) (words : List ℕ)
+      → HasAdded writer at words
+      → Holds parts.pages parts.stored.finder.pages at words
+  pub names :
+      (key row extra : ℕ) → HasNamed writer key row extra → Names parts.stored.finder key row extra
+  pub declares : AllZip (IsImport parts.declared) parts.stored.imports imports
+
+-- The object comes first. Each of its blocks can be read, and the listing describes it.
+pub record IsFileOf (object : Object) (marked : List Slot) (file : Bytes) : Type 0 where
+  pub front : Bytes
+  pub tail : Bytes
+  pub parts : IsTail tail
+  pub is_all : file ≡ front ++ tail
+  pub has_front : parts.stored.front ≡ length front
+  pub is_whole : read_object format_of_Index format_of_Batch front ≡ Some object
+  pub places : List Place
+  pub groups : List (List Definition)
+  pub described : List (Entry × List ℕ)
+  pub has_groups : flat_map (λ group. group) groups ≡ object.definitions
+  pub reads : map (read_block format_of_Batch front) places ≡ map Some groups
+  pub describes : AllZip IsListing described groups
+  pub lists :
+      AllZip
+        (Lists
+          (Holds parts.pages parts.stored.finder.pages)
+          (Names parts.stored.finder)
+          parts.stored.loose)
+        places described
+  pub marks : places_of parts.stored.marked ≡ marked_among marked places described
+  pub waits : parts.stored.waiting ≡ waiting_of described
+  pub declares : AllZip (IsImport parts.declared) parts.stored.imports object.imports

@@ -1,0 +1,273 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A lane's bytes, between memory and `rdx:rax`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use Writes, stored_writes
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, byte_count, effective, stored
+from Rattle.x64_refinement.specs.Convention use bytes_from, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi, Rdx, Rsi
+from Rattle.x64_refinement.specs.Internal.Codegen use scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use Repr, above, plus, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanewise use LoadBytes, StoreBytes, log_size
+from Rattle.x64_refinement.specs.Internal.Long use LoadPair, StorePair
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, CanWrite, DescribedIn, Heap, HoldsIn, PublicIn, Shared, assuming,
+    byte_count-bounds, go, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Calls.Arguments use load-two_words
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Types use width_is_power
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Words use InRegisters, in_pair
+from Rattle.x64_refinement.specs.Lemmas.Invariant use kept
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use word_bytes-shift
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use holds_long
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use InPair
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    Represents, bytes_of_low_part, holds_moves, holds_of_represents, int_is_scalar, scalar_of,
+    scalar_size, value_size, word_bytes-load, word_bytes-stored
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Syntax use i128, u128
+from RattleLanguage.Value use Value, bool, float, int, maybe_nan, ptr
+from RattleMachine.Thread use Computation
+from native.Bool use ltb
+from std.Bool use false, true
+from std.List use []
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+low_bytes : (low high i : ℕ) → i < 8 → word_bytes (low + 2 ^ 64 * high) i ≡ word_bytes low i
+low_bytes low high = bytes_of_low_part 8 _ low (omega only)
+
+high_bytes :
+    (low high i : ℕ) → low < 2 ^ 64 → word_bytes (low + 2 ^ 64 * high) (8 + i) ≡ word_bytes high i
+high_bytes low high i is_word =
+    let upper : (low + 2 ^ 64 * high) / 256 ^ 8 ≡ high = omega only is_word in
+    sym (word_bytes-shift (low + 2 ^ 64 * high) 8 i) ∙ ap (λ n. word_bytes n i) upper
+
+mod _ {linked : Linked} (this : Activation linked) (shared : Shared) where
+  pub in_low_word : (value : Value) (low high : ℕ)
+      → value_size (the_declarations this) value ≤ 8
+      → HoldsIn this shared value (word_bytes low)
+      → HoldsIn this shared value (word_bytes (low + 2 ^ 64 * high))
+  in_low_word _ low high is_small holds =
+      holds_moves _ holds λ i inside. low_bytes low high i (omega only (inside, is_small))
+
+  pub of_low_word : (value : Value) (low high : ℕ)
+      → value_size (the_declarations this) value ≤ 8
+      → HoldsIn this shared value (word_bytes (low + 2 ^ 64 * high))
+      → HoldsIn this shared value (word_bytes low)
+  of_low_word _ low high is_small holds =
+      holds_moves _ holds λ i inside. sym (low_bytes low high i (omega only (inside, is_small)))
+
+  is_one_word : (word : ℕ) (value : Value)
+      → Represents (PublicIn this shared) word value
+      → value_size (the_declarations this) value ≤ 8
+  is_one_word word value represents = by_value value represents
+    where
+      of_kind : (own : Value) (kind : _)
+          → scalar_of own ≡ some kind
+          → value_size (the_declarations this) own ≤ 8
+      of_kind own kind has_kind = omega only (byte_count-bounds (scalar_width kind),
+          scalar_size (the_declarations this) this.host.is_linked.is_for_x86 (λ _. Unit) [] own kind
+            has_kind)
+
+      by_value : (own : Value)
+          → Represents (PublicIn this shared) word own
+          → value_size (the_declarations this) own ≤ 8
+      by_value (bool b) _ = of_kind (bool b) _ refl
+      by_value (int ty n) it = of_kind (int ty n) _ (int_is_scalar ty n it.2)
+      by_value (float format bits) _ = of_kind (float format bits) _ refl
+      by_value (maybe_nan format bits) _ = of_kind (maybe_nan format bits) _ refl
+      by_value (ptr pointer) _ = of_kind (ptr pointer) _ refl
+      by_value _ never = absurd never
+
+  pub holds_of_word : (value : Value) (low high : ℕ)
+      → Represents (PublicIn this shared) low value
+      → HoldsIn this shared value (word_bytes (low + 2 ^ 64 * high))
+  holds_of_word value low high represents =
+      in_low_word value low high (is_one_word low value represents) (
+        holds_of_represents (the_declarations this) this.host.is_linked.is_for_x86
+          (DescribedIn this shared.tables) shared.memory low value represents)
+
+  pub holds_of_pair : (value : Value) (low high : ℕ)
+      → (low < 2 ^ 64) × (high < 2 ^ 64)
+      → InPair (PublicIn this shared) low high value
+      → HoldsIn this shared value (word_bytes (low + 2 ^ 64 * high))
+  holds_of_pair (int u128 n) low high are_words in_pair =
+      (holds_long this shared false n low high are_words).1 in_pair
+  holds_of_pair (int i128 n) low high are_words in_pair =
+      (holds_long this shared true n low high are_words).1 in_pair
+  holds_of_pair (int ty n) low high _ in_pair = holds_of_word (int ty n) low high in_pair
+  holds_of_pair value low high _ in_pair = holds_of_word value low high in_pair
+
+-- Only the registers for a lane's number, address and value differ.
+pub record IsNear (s t : Core) : Type 0 where
+  pub keeps : kept t ≡ kept s
+  pub keeps_rdi : t.register Rdi ≡ s.register Rdi
+
+pub record HasStoredPair (address size : ℕ) (s : Core) (new : ℕ → ℕ) : Type 0 where
+  pub writes : Writes address size s.bytes new
+  pub each : (i : ℕ) → i < size → new (address + i) ≡ word_bytes (in_pair s) i
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (address : ℕ) where
+  pub run_load_pair : (lane : Repr)
+      → LoadBytes lane (above Rsi 0) at from to
+      → (s.register Rsi ≡ address) × (address < 2 ^ 63)
+      → CanRead this h address (2 ^ log_size lane)
+      → ((t : Core)
+          → IsNear s t
+          → ((i : ℕ) → i < 2 ^ log_size lane → word_bytes (in_pair t) i ≡ s.bytes (address + i))
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_load_pair lane code is_at = by_repr lane code
+    where
+      is_first : effective (above Rsi 0) s ≡ address
+      is_first = omega only is_at
+
+      HasBytes : (size : ℕ) → Type 0
+      HasBytes size =
+          (t : Core)
+          → IsNear s t
+          → ((i : ℕ) → i < size → word_bytes (in_pair t) i ≡ s.bytes (address + i))
+          → At aim tree h to t
+
+      both_words :
+          LoadPair (above Rsi 0) at from to
+          → CanRead this h address 16
+          → HasBytes 16
+          → At aim tree h from s
+      both_words loads may_read rest = assuming λ well_formed _.
+          let is_second : effective (plus (above Rsi 0) 8) s ≡ address + 8 = omega only is_at in
+          go loads.first tt
+            (λ a low high. may_read a (omega only (low, is_first)) (omega only (high, is_first)))
+            refl
+            (go loads.rest tt
+              (λ a low high.
+                may_read a (omega only (low, is_second)) (omega only (high, is_second)))
+              refl
+              (rest _ (record { keeps = refl; keeps_rdi = refl })
+                λ i inside.
+                  rw (is_first, is_second, ← (load-two_words address s.bytes))
+                    (word_bytes-load 16 address i s.bytes inside
+                      ∙ omega only (well_formed.has_bytes (address + i)))))
+
+      by_repr : (own : Repr)
+          → LoadBytes own (above Rsi 0) at from to
+          → CanRead this h address (2 ^ log_size own)
+          → HasBytes (2 ^ log_size own)
+          → At aim tree h from s
+      by_repr (scalar_repr kind) loads may_read rest = assuming λ well_formed _.
+          let w = scalar_width kind in
+          let sizes = byte_count-bounds w & width_is_power w in
+          go loads tt
+            (λ a low high.
+              may_read a (omega only (low, is_first)) (omega only (high, is_first, sizes)))
+            refl
+            (rest _ (record { keeps = refl; keeps_rdi = refl })
+              λ i inside.
+                low_bytes _ (s.register Rdx) i (omega only (inside, sizes))
+                ∙ rw is_first (
+                    word_bytes-load (byte_count w) address i s.bytes (omega only (inside, sizes))
+                    ∙ omega only (well_formed.has_bytes (address + i))))
+      by_repr _ loads may_read rest = both_words loads may_read rest
+
+  pub run_load_bytes : (lane : Repr) (value : Value)
+      → LoadBytes lane (above Rsi 0) at from to
+      → (s.register Rsi ≡ address) × (address < 2 ^ 63)
+      → CanRead this h address (2 ^ log_size lane)
+      → value_size (the_declarations this) value ≤ 2 ^ log_size lane
+      → HoldsIn this h.shared value (bytes_from address s.bytes)
+      → ((t : Core) → IsNear s t → InRegisters this h.shared t value → At aim tree h to t)
+      → At aim tree h from s
+  run_load_bytes lane value code is_at can_read fits holds rest =
+      run_load_pair lane code is_at can_read λ t near same.
+        rest t near (holds_moves _ holds λ i inside. same i (omega only (inside, fits)))
+
+  pub run_store_bytes : (lane : Repr)
+      → StoreBytes lane (above Rdi 0) at from to
+      → (s.register Rdi ≡ address) × (address < 2 ^ 63)
+      → CanWrite this h address (2 ^ log_size lane)
+      → ((new : ℕ → ℕ)
+          → HasStoredPair address (2 ^ log_size lane) s new
+          → At aim tree h to (record s { bytes = new }))
+      → At aim tree h from s
+  run_store_bytes lane code is_at = by_repr lane code
+    where
+      is_first : effective (above Rdi 0) s ≡ address
+      is_first = omega only is_at
+
+      both_words :
+          StorePair (above Rdi 0) at from to
+          → CanWrite this h address 16
+          → ((new : ℕ → ℕ)
+              → HasStoredPair address 16 s new
+              → At aim tree h to (record s { bytes = new }))
+          → At aim tree h from s
+      both_words stores may_write rest = assuming λ _ words.
+          let (low, high) : ℕ × ℕ = (s.register Rax, s.register Rdx) in
+          let is_second : effective (plus (above Rdi 0) 8) s ≡ address + 8 = omega only is_at in
+          let first = stored 8 address low s.bytes in
+          let later = stored_writes 8 (address + 8) high first in
+          go stores.first tt
+            (λ a below past.
+              may_write a (omega only (below, is_first)) (omega only (past, is_first)))
+            refl
+            (go stores.rest tt
+              (λ a below past.
+                may_write a (omega only (below, is_second)) (omega only (past, is_second)))
+              refl
+              (rw (is_first, is_second)
+                (rest (stored 8 (address + 8) high first) (record {
+                  writes = record {
+                    keeps = λ a outside.
+                        later.keeps a (omega only outside)
+                        ∙ (stored_writes 8 address low s.bytes).keeps a (omega only outside);
+                  };
+                  each = λ i inside.
+                      by_test (ltb i 8)
+                        (λ is_low.
+                          let early : i < 8 = grind_qf only is_low in
+                          later.keeps (address + i) (omega only early)
+                          ∙ word_bytes-stored 8 address low i s.bytes early
+                          ∙ sym (low_bytes low high i early))
+                        λ is_high.
+                          let past : (address + i ≡ address + 8 + (i - 8)) × (8 + (i - 8) ≡ i) =
+                            grind_qf only is_high in
+                          ap (stored 8 (address + 8) high first) past.0
+                          ∙ word_bytes-stored 8 (address + 8) high (i - 8) first (omega only inside)
+                          ∙ sym (high_bytes low high (i - 8) (words.register Rax))
+                          ∙ ap (word_bytes (low + 2 ^ 64 * high)) past.1;
+                }))))
+
+      by_repr : (own : Repr)
+          → StoreBytes own (above Rdi 0) at from to
+          → CanWrite this h address (2 ^ log_size own)
+          → ((new : ℕ → ℕ)
+              → HasStoredPair address (2 ^ log_size own) s new
+              → At aim tree h to (record s { bytes = new }))
+          → At aim tree h from s
+      by_repr (scalar_repr kind) stores may_write rest =
+          let w = scalar_width kind in
+          let sizes = byte_count-bounds w & width_is_power w in
+          go stores tt
+            (λ a below past.
+              may_write a (omega only (below, is_first)) (omega only (past, is_first, sizes)))
+            refl
+            (rw is_first (
+              rest (stored (byte_count w) address (s.register Rax) s.bytes) (record {
+                writes = record {
+                  keeps = λ a outside.
+                      (stored_writes (byte_count w) address (s.register Rax) s.bytes).keeps a
+                        (omega only (outside, sizes));
+                };
+                each = λ i inside.
+                    word_bytes-stored (byte_count w) address (s.register Rax) i s.bytes
+                      (omega only (inside, sizes))
+                    ∙ sym (
+                        low_bytes (s.register Rax) (s.register Rdx) i (omega only (inside, sizes)));
+              })))
+      by_repr _ stores may_write rest = both_words stores may_write rest

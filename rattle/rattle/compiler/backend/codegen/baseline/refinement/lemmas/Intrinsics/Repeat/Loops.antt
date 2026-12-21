@@ -1,0 +1,239 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Filling an array from its end by copies, or from its start by writes.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Label, Placement, RefersToLabel, label_address, ◌▹◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, compared, set_flags, wrap
+from Rattle.x64_refinement.specs.Instructions use Equal, Jump, Rcx, Rdi
+from Rattle.x64_refinement.specs.Internal.Codegen use JumpWhen, small
+from Rattle.x64_refinement.specs.Internal.Frame use Repr, depth_after, home, minus, plus
+from Rattle.x64_refinement.specs.Internal.Memory.Repeat use CopyFilled, WriteEach
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, at_address, go, go_branch, go_jump, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Copies use HasBase, effective-plus
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Repeat.Steps use
+    AreCopied, Finds, IsElement, IsFilling, IsSized, KeepsOthers, copy_filled
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Scope, home_address
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-home, home_is_inside
+from Rattle.x64_refinement.specs.Lemmas.Places.Elsewhere.Placed use write_part
+from Rattle.x64_refinement.specs.Lemmas.Places.Elsewhere.Sites use Site, after_writing, keeps_others
+from Rattle.x64_refinement.specs.Lemmas.Transfers use home_has_base
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, value_size
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleIntegers.Integer use negsuc, pos, ◌+ℤ◌ as IntN-+ℤ
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Local, Operand
+from RattleLanguage.Value use Value
+from RattleLists.Cases use of_cond
+from RattleMachine.Thread use Computation
+from native.Bool use leb, ltb
+from native.Nat use add-mul
+from std.List use [], ◌∷◌
+from std.Logic use inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+plus_has_base :
+    {linked : Linked} {this : Activation linked} (scope : Scope this) (local : Local) (bytes : ℕ)
+    → bytes < 2 ^ 31
+    → HasBase Rdi (plus (home this.plan local) bytes)
+plus_has_base {this} scope local bytes is_short = (inr refl,
+    is_small (depth_after this.plan (suc local))
+      (omega only (home_is_inside scope local, scope.places.has_locals)))
+  where
+    is_small : (depth : ℕ)
+        → depth ≤ 2 ^ 31
+        → (elim (IntN-+ℤ (minus depth) (pos bytes)) [ pos n ↦ n | negsuc n ↦ n ]) < 2 ^ 32
+    is_small zero _ = omega only is_short
+    is_small (suc n) is_shallow =
+        of_cond (λ z. (elim z [ pos it ↦ it | negsuc it ↦ it ]) < 2 ^ 32) (leb (suc n) bytes)
+          (pos (bytes - suc n)) (negsuc (suc n - suc bytes)) (λ _. omega only is_short)
+          λ _. omega only is_shallow
+
+pub later_is_higher : (a b size : ℕ) → a < b → a * size + size ≤ b * size
+later_is_higher a b size is_less =
+    let same : suc a + (b - suc a) ≡ b = omega only is_less in
+    let grows : (more : ℕ) → a * size + size ≤ (suc a + more) * size = λ _. omega only in
+    subst (λ n. a * size + size ≤ n * size) same (grows (b - suc a))
+
+-- Half of what is left, in elements.
+least_part : (left count size : ℕ)
+    → left ≤ count
+    → (min (left * size) (count * size - left * size) ≡ min left (count - left) * size)
+      × (left * size - min left (count - left) * size ≡ (left - min left (count - left)) * size)
+least_part left count size fits =
+    let filled = count - left in
+    let splits : count * size ≡ left * size + filled * size =
+      ap (λ n. n * size) {x = count} {y = left + filled} (omega only fits)
+      ∙ add-mul left filled size in
+    by_test (leb left filled)
+      (λ is_less.
+        let same : min left filled ≡ left = grind_qf only is_less in
+        let more : filled * size ≡ left * size + (filled - left) * size =
+          ap (λ n. n * size) {x = filled} {y = left + (filled - left)} (grind_qf only is_less)
+          ∙ add-mul left (filled - left) size in
+        let none : (left - left) * size ≡ 0 =
+          ap (λ n. n * size) {x = left - left} {y = 0} (omega only) ∙ omega only in
+        rw same (omega only (splits, more, none)))
+      λ is_more.
+        let same : min left filled ≡ filled = grind_qf only is_more in
+        let more : left * size ≡ filled * size + (left - filled) * size =
+          ap (λ n. n * size) {x = left} {y = filled + (left - filled)} (grind_qf only is_more)
+          ∙ add-mul filled (left - filled) size in
+        rw same (omega only (splits, more))
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) {h : Heap}
+    {scope : Scope this} {locals : Locals} (site : Site h scope locals) (source : Operand)
+    (value : Value) (is_read : Expressions.read (the_context this) locals source ≡ some value)
+    (count : ℕ) (all : count * value_size (the_declarations this) value ≤ site.size) where
+  abbrev size : ℕ
+  size = value_size (the_declarations this) value
+
+  abbrev Fills : Core → Type 0
+  Fills = IsFilling at aim tree site
+
+  abbrev IsAt : (position : ℕ) (bytes : ℕ → ℕ) → Type 0
+  IsAt = IsElement at aim tree site source value is_read
+
+  abbrev pub AreFilled : (first end : ℕ) (bytes : ℕ → ℕ) → Type 0
+  AreFilled first end bytes =
+      (index : ℕ) → (first ≤ index) × (index < end) → IsAt (index * size) bytes
+
+  element_moves : (from to : ℕ) (old new : ℕ → ℕ)
+      → IsAt from old
+      → ((i : ℕ) → i < size → new (site.start + (to + i)) ≡ old (site.start + (from + i)))
+      → IsAt to new
+  element_moves _ _ _ _ (holds, is_right) same =
+      (holds_moves _ holds same, λ has_some i inside. same i inside ∙ is_right has_some i inside)
+
+  -- The elements below `left` get the bytes of those `more` places up.
+  copied_down : (left more : ℕ) (s t : Core)
+      → (more ≤ left) × (left + more ≤ count)
+      → AreFilled left count s.bytes
+      → KeepsOthers at aim tree site ((left - more) * size) (more * size) s t
+      → AreCopied at aim tree site ((left - more) * size) (more * size) s t
+      → AreFilled (left - more) count t.bytes
+  copied_down left more s t fits filled keeps copied index inside =
+      let position = left - more in
+      let ends : left * size ≡ position * size + more * size =
+        ap (λ n. n * size) {x = left} {y = position + more} (omega only fits)
+        ∙ add-mul position more size in
+      by_test (ltb index left)
+        (λ is_new.
+          let past = index - position in
+          let is_past : index * size ≡ position * size + past * size =
+            ap (λ n. n * size) {x = index} {y = position + past} (omega only inside)
+            ∙ add-mul position past size in
+          let is_within = later_is_higher past more size (grind_qf only (is_new, fits, inside)) in
+          element_moves _ _ s.bytes t.bytes
+            (filled (index + more) (grind_qf only (is_new, fits, inside)))
+            λ i is_byte.
+              let here : site.start + (index * size + i)
+                  ≡ site.start + (position * size + (past * size + i)) =
+                omega only is_past in
+              let there : site.start + (position * size + more * size + (past * size + i))
+                  ≡ site.start + ((index + more) * size + i) =
+                omega only (is_past, add-mul index more size) in
+              ap t.bytes here
+              ∙ copied (past * size + i) (omega only (is_byte, is_within))
+              ∙ ap s.bytes there)
+        λ is_old.
+          let is_later : left ≤ index = grind_qf only is_old in
+          let above_part : left * size ≤ index * size =
+            omega only
+              (ap (λ n. n * size) {x = index} {y = left + (index - left)} (omega only is_later),
+                add-mul left (index - left) size) in
+          element_moves _ _ s.bytes t.bytes (filled index (is_later, inside.1)) λ i is_byte.
+            keeps (index * size + i) (
+              omega only
+                (is_byte, all, later_is_higher index count size inside.1, ends, above_part))
+
+  mod _ (array : Repr) (Find : Fragment) (finds : Finds at aim tree site Find) (whole : Value)
+      (is_sized : IsSized at aim tree site array whole)
+      (has_total : value_size (the_declarations this) whole ≡ count * size) (again finished : Label)
+      (from to : ℕ) (is_start : from ≡ label_address at again)
+      (code : (JumpWhen Rcx Equal (small 0) finished
+          ▹ CopyFilled this.plan scope.depth array Find
+          ▹ RefersToLabel Jump again
+          ▹ Binds finished)
+        at from to)
+      (has_bytes : 0 < size)
+      (rest : (t : Core) → Fills t → AreFilled 0 count t.bytes → At aim tree h to t) where
+    pub double : (turns left : ℕ) (s : Core)
+        → Fills s
+        → (s.register Rcx ≡ left * size) × (left < count) × (left < turns)
+        → AreFilled left count s.bytes
+        → At aim tree h from s
+    double zero _ _ _ facts _ = absurd (omega only facts.2)
+    double (suc turns) left s ready facts filled =
+        let compared_core = set_flags (compared (s.register Rcx) 0) s in
+        let more = min left (count - left) in
+        let (is_more, is_position) = least_part left count size (omega only facts.1) in
+        let is_some : 0 < left → 0 < left * size =
+          λ is_positive. omega only (has_bytes, later_is_higher 0 left size is_positive) in
+        go code.first.first tt tt refl (
+          go_branch Equal finished code.first.rest refl
+            (λ is_zero. at_address (code.rest.rest.rest.0 ∙ sym code.rest.rest.rest.1) (
+              rest compared_core ready
+                λ index inside. filled index (grind_qf only (is_zero, facts.0, is_some, inside))))
+            λ differs.
+              let is_positive : 0 < left =
+                by_equality left 0
+                  (λ same. absurd (grind_qf only (differs, facts.0, ap (λ n. n * size) same)))
+                  λ other. omega only other in
+              copy_filled at aim tree site array Find finds whole is_sized (count * size)
+                (has_total, all) (left * size) _ _ compared_core code.rest.first ready
+                (facts.0, omega only (later_is_higher left count size facts.1))
+                λ t still is_left keeps copied. go_jump again code.rest.rest.first (
+                  at_address is_start (
+                    double turns (left - more) t still
+                      (is_left ∙ ap (λ n. left * size - n) is_more ∙ is_position,
+                        omega only (facts, is_positive), omega only (facts, is_positive))
+                      (copied_down left more compared_core t (omega only facts.1) filled
+                        (rw (is_more, is_position) at keeps)
+                        (rw (is_more, is_position) at copied)))))
+
+  mod _ (target : Local) (is_home : site.start ≡ home_address this target)
+      (is_short : count * size < 2 ^ 31) where
+    pub write_each : (done from to : ℕ) (s : Core)
+        → WriteEach this.plan target source size done at from to
+        → done ≤ count
+        → Fills s
+        → ((t : Core) → Fills t → AreFilled 0 done t.bytes → At aim tree h to t)
+        → At aim tree h from s
+    write_each zero _ _ s code _ ready rest =
+        at_address code (rest s ready λ _ never. absurd (omega only never))
+    write_each (suc last) from to s code is_counted ready rest =
+        let address = plus (home this.plan target) (last * size) in
+        let is_below = later_is_higher last count size is_counted in
+        let has_base = home_has_base scope Rdi target in
+        let part : last * size + size ≤ site.size = omega only (is_below, all) in
+        write_each last from code.middle s code.first (omega only is_counted) ready
+          λ t still filled.
+            write_part at aim tree site scope.bottom source value address (last * size) _ to t
+              code.rest still is_read
+              (plus_has_base scope target (last * size) (omega only (is_below, is_short)),
+                effective-plus Rdi (home this.plan target) (last * size) t has_base
+                  ∙ ap (λ a. wrap (a + last * size))
+                      (effective-home scope target t still.ready.has_rbp ∙ sym is_home)
+                  ∙ omega only (part, site.is_low))
+              part
+              λ u wrote holds is_right.
+                rest u (after_writing site scope.bottom (last * size) size part t u still wrote)
+                  λ index inside.
+                    by_equality last index
+                      (λ same. subst (λ it. IsAt (it * size) u.bytes) same (holds, is_right))
+                      λ differs.
+                        let is_earlier : index < last = omega only (inside.1, differs) in
+                        element_moves _ _ t.bytes u.bytes (filled index (inside.0, is_earlier))
+                          λ i is_byte.
+                            keeps_others site scope.bottom (last * size) size part t u still wrote
+                              (index * size + i)
+                              (omega only
+                                (is_byte, part, later_is_higher index last size is_earlier))

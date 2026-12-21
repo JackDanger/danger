@@ -1,0 +1,516 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the linker's own code owes. It has a stub for each routine, and for a thread's start and end.
+--
+-- A stub runs by itself between its requests to the kernel, so these need no reasoning about threads.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use exited, overflowed, panicked
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use Builtin, Invocation, Request, call, on_world
+from RattleDenotation.Platform use Buffer, Footprint, SystemCall
+from RattleDenotation.Sha256 use word
+from RattleFunction.Agreement use Encodes, IsPublic, is_private
+from RattleFunction.Cache use Updates
+from RattleFunction.Operations use IsRoutine, IsShared
+from RattleFunction.Processor use
+    Cpu, Encoding, Processor, Rights, Routine, Setting, atomic, function, in_cache, overflow, panic,
+    plain, updates, writes
+from RattleFunction.Simulation use HoldsTables, the_cache
+from RattleInstances.Behavior use MayReach
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, range
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use i64, u8
+from RattleLanguage.Value use
+    BlockId, Pointer, Provenance, Value, bool, fits, int, no_provenance, ptr, uninit, unit
+from RattleMemory.Memory use Memory, ThreadId, pointer_into
+from RattleThreads.Buffers use Holds
+from RattleThreads.Build use
+    ArePages, Build, IsRegion, IsSlotValue, Region, kept_at, pages_under, region_in, setting_of,
+    slot_at, slot_value, source_in
+from RattleThreads.Kernel use
+    IsEnough, LentStack, Service, Transfer, advises, discards, ends_process, ends_thread,
+    finds_transfer, in_lent, in_ranges, kernel_reads, maps, remaps, sent_from, starts_thread,
+    unmaps, waits, wakes, yields
+from RattleThreads.Machine use HasReturn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub provenance_of : Value → Provenance
+provenance_of (ptr pointer) = pointer.provenance
+provenance_of _ = no_provenance
+
+abbrev pub transfer_of : String → Footprint → Transfer
+transfer_of name footprint =
+    let ranges = map λ (it : Buffer). range it.start.address it.size in
+    record {
+      name = name;
+      arguments = footprint.arguments;
+      sent = ranges footprint.sent;
+      unshown = 0;
+      filled = ranges footprint.filled;
+      lent = none;
+    }
+
+-- A call's header and its list.
+abbrev pub Loads : Type 0
+Loads = Buffer × Buffer
+
+abbrev pub loads_of : SystemCall → (operands : List Value) (header : Bytes) → Loads
+loads_of row operands header = (row.header operands, row.list header operands)
+
+abbrev pub unless_empty : Buffer → List Range
+unless_empty it = cond (eqb it.size 0) [] [ range it.start.address it.size ]
+
+-- A routine may also pass a list that it built on its own stack.
+abbrev pub with_built : (built : List Range) → Loads → Transfer → Transfer
+with_built built loads it =
+    let loaded = built ++ (unless_empty loads.0 ++ unless_empty loads.1) in
+    record it { sent = loaded ++ it.sent; unshown = length loaded }
+
+abbrev pub with_loads : Loads → Transfer → Transfer
+with_loads = with_built []
+
+abbrev pub HasBuilt : (built : List Range) (contents bytes : ℕ → ℕ) → Type 0
+HasBuilt built contents bytes =
+    (address : ℕ) → in_ranges built address ≡ true → bytes address ≡ contents address
+
+abbrev pub IsStored : Encoding → (actual : ℕ → ℕ) → Buffer → (contents : Bytes) → Type 0
+IsStored Stands actual it contents =
+    (i : ℕ) → i < it.size → Stands (contents i) (actual (it.start.address + i))
+
+abbrev pub AllShared : Memory → List Buffer → Type 0
+AllShared memory buffers =
+    (i : ℕ) (it : Buffer) → get_elem? buffers i ≡ some it → IsShared memory it.start
+
+mod _ {processor : Processor} (build : Build processor) where
+  abbrev pub Condition : Type 1
+  Condition = Cpu processor.Registers → Type 0
+
+  abbrev pub HasImage : (bytes : ℕ → ℕ) → Type 0
+  HasImage bytes = ((address : ℕ) → bytes address < 256) × Holds bytes build.host.image.bytes
+
+  -- After finitely many instructions the condition holds.
+  pub data RunsTo (rights : Rights) (Then : Condition) : Cpu processor.Registers → Type 0 where
+    has_run : {cpu : Cpu processor.Registers} → Then cpu → RunsTo rights Then cpu
+    knows_image : {cpu : Cpu processor.Registers}
+        → (HasImage cpu.bytes → RunsTo rights Then cpu)
+        → RunsTo rights Then cpu
+    runs_one : {cpu : Cpu processor.Registers}
+        → processor.MayRun build.host.image rights cpu
+        → ((after : Cpu processor.Registers)
+            → processor.Step build.host.image rights cpu after
+            → RunsTo rights Then after)
+        → RunsTo rights Then cpu
+
+  -- It gets there by changing only the scratch bytes, and reading only those, the image and `also_reads`.
+  abbrev pub RunsWithin : (scratch also_reads : ℕ → Bool) → Condition → Condition
+  RunsWithin scratch also_reads Then start =
+      (readable writable : ℕ → Bool)
+      → ((address : ℕ) → scratch address ≡ true → writable address ≡ true)
+      → ((address : ℕ)
+          → writable address || is_some (build.host.image.bytes address) || also_reads address
+            ≡ true
+          → readable address ≡ true)
+      → RunsTo (plain readable writable)
+          (λ last.
+            ((address : ℕ) → scratch address ≡ false → last.bytes address ≡ start.bytes address)
+            × Then last)
+          start
+
+  -- It gets to a request for this service.
+  abbrev pub Requests : (scratch : ℕ → Bool) → Service → Condition → Condition
+  Requests scratch service Then =
+      RunsWithin scratch (λ _. false)
+        λ cpu. (build.host.kernel.service_at cpu.registers ≡ some service) × Then cpu
+
+  -- The condition holds if the service gives this result.
+  abbrev pub OnResult : (scratch : ℕ → Bool) → ℤ → Condition → Condition
+  OnResult scratch result Then before =
+      (after : Cpu processor.Registers)
+      → build.host.kernel.Resumes before.registers result after.registers
+      → ((address : ℕ) → scratch address ≡ true → after.bytes address ≡ before.bytes address)
+      → Then after
+
+  -- A thread with no stack gets to its end.
+  pub data Leaves : processor.Registers → Type 0 where
+    has_left : {registers : processor.Registers}
+        → build.host.kernel.service_at registers ≡ some ends_thread
+        → Leaves registers
+    leaves_next : {registers : processor.Registers}
+        → build.host.kernel.service_at registers ≡ none
+        → ((bytes : ℕ → ℕ)
+            → HasImage bytes
+            → processor.MayRun build.host.image
+                (plain (λ address. is_some (build.host.image.bytes address)) λ _. false)
+                (record { registers = registers; bytes = bytes }))
+        → ((bytes : ℕ → ℕ) (after : Cpu processor.Registers)
+            → HasImage bytes
+            → processor.Step build.host.image
+                (plain (λ address. is_some (build.host.image.bytes address)) λ _. false)
+                (record { registers = registers; bytes = bytes })
+                after
+            → Leaves after.registers)
+        → Leaves registers
+
+  -- What the meaning of a pointer depends on.
+  pub record Knowledge : Type 0 where
+    pub memory : Memory
+    pub tables : processor.Tables
+
+  abbrev pub IsPublicIn : Knowledge → Provenance → Type 0
+  IsPublicIn known =
+      IsPublic ((processor.cache build.source.program build.host.image).Describes known.tables)
+        known.memory
+
+  abbrev pub encoding_in : Knowledge → Encoding
+  encoding_in known =
+      Encodes ((processor.cache build.source.program build.host.image).Describes known.tables)
+        known.memory
+
+  abbrev pub stack_below : (region : Region) (top address : ℕ) → Bool
+  stack_below region top address = in_range region.stack address && ltb address top
+
+  abbrev pub with_found :
+      (index : ℕ) (found : ℕ → ℕ) → Cpu processor.Registers → Cpu processor.Registers
+  with_found index found cpu = record cpu {
+    bytes = λ address.
+        cond (in_range (slot_at build index) address) (found address) (cpu.bytes address);
+  }
+
+  -- Its next instruction has these rights. The condition is of the bytes after it, and of a thread
+  -- that has forgotten them.
+  abbrev pub RunsOnce : Rights → (bytes : ℕ → ℕ) → ((after : ℕ → ℕ) → Condition) → Condition
+  RunsOnce rights bytes Then cpu =
+      processor.MayRun build.host.image rights (record cpu { bytes = bytes })
+      × ((after : Cpu processor.Registers)
+          → processor.Step build.host.image rights (record cpu { bytes = bytes }) after
+          → Then after.bytes (record cpu { registers = after.registers }))
+
+  abbrev pub IsAtLock : (index : ℕ) → ((found left : ℕ) → Condition) → Condition
+  IsAtLock index Then cpu =
+      HasImage cpu.bytes
+      → (found : ℕ → ℕ) → ((address : ℕ) → found address < 256)
+      → IsSlotValue build (slot_value build index found)
+      → RunsOnce (atomic (updates (slot_at build index))) (with_found index found cpu).bytes
+          (λ after. Then (slot_value build index found) (slot_value build index after)) cpu
+
+  -- It gets to a locked instruction on this slot.
+  abbrev pub Locks : (scratch : ℕ → Bool) (index : ℕ) → ((found left : ℕ) → Condition) → Condition
+  Locks scratch index Then = RunsWithin scratch (λ _. false) (IsAtLock index Then)
+
+  -- It empties the slot.
+  abbrev pub Takes :
+      (scratch : ℕ → Bool) (index : ℕ) (IfEmpty : Condition) (IfFound : ℕ → Condition) → Condition
+  Takes scratch index IfEmpty IfFound = Locks scratch index λ found left cpu.
+      (left ≡ 0)
+      × (found ≡ 0 → IfEmpty cpu)
+      × (ArePages build (kept_at build found) → IfFound found cpu)
+
+  -- It unmaps what the slot held.
+  abbrev pub Releases : (scratch : ℕ → Bool) (index : ℕ) → Condition → Condition
+  Releases scratch index Then = Takes scratch index Then λ start.
+      Requests scratch (unmaps (kept_at build start))
+        λ cpu. (result : ℤ) → OnResult scratch result Then cpu
+
+  -- It stores 0 in this many words.
+  abbrev pub Clears : (scratch : ℕ → Bool) (count from : ℕ) → Condition → Condition
+  Clears _ zero _ Then = Then
+  Clears scratch (suc count) from Then =
+      RunsWithin scratch (λ _. false)
+        λ cpu.
+          HasImage cpu.bytes
+          → RunsOnce (atomic (writes (range from 8))) cpu.bytes
+              (λ after next.
+                ((address : ℕ) → in_range (range from 8) address ≡ true → after address ≡ 0)
+                × Clears scratch count (from + 8) Then next)
+              cpu
+
+  -- It leaves its region in the slot and ends, if the slot is empty.
+  abbrev pub Offers : (region : Region) (index : ℕ) (IfFull : Condition) → Condition
+  Offers region index IfFull =
+      Locks (stack_below region (end_of region.stack)) index λ found left cpu.
+        (found ≡ 0 → (left ≡ region.stack.start) × Leaves cpu.registers)
+        × (¬ (found ≡ 0) → (left ≡ found) × IfFull cpu)
+
+  abbrev pub UnmapsOwn : Region → Condition
+  UnmapsOwn region =
+      Requests (stack_below region (end_of region.stack)) (unmaps (pages_under build region)) λ cpu.
+        (result : ℤ) (after : processor.Registers)
+        → build.host.kernel.Resumes cpu.registers result after
+        → Leaves after
+
+  -- Once its function has returned, the main thread exits. Any other gives up its region and ends.
+  abbrev pub Finishes : ThreadId → (region : Region) (result : Value) → Condition
+  Finishes zero region result = λ cpu.
+      (code : ℕ)
+      → result ≡ int u8 (pos code)
+      → Requests (stack_below region (end_of region.stack)) (ends_process (exited code)) (λ _. Unit)
+          cpu
+  Finishes (suc _) region _ = λ cpu.
+      UnmapsOwn region cpu
+      ⊎ ((pages_under build region ≡ kept_at build region.stack.start)
+          × Offers region 0 (Offers region 1 (UnmapsOwn region)) cpu)
+
+  abbrev pub IsCalled : Setting → Knowledge → Routine → (arguments : List Value) → Condition
+  IsCalled setting known routine arguments cpu =
+      (build.host.image.entry routine ≡ some (processor.program_counter cpu.registers))
+      × processor.Passes setting known.tables (encoding_in known) (is_private setting known.memory)
+          routine arguments cpu
+
+  -- A new thread calls its function, and then finishes. To find the function it may read the cache's
+  -- fixed bytes, given that memory holds the cache.
+  abbrev pub Begins : ThreadId → (region : Region) → Knowledge → Invocation → Condition
+  Begins id region known (call callee arguments result_type) first =
+      let setting = setting_of build region in
+      let cache = the_cache processor setting in
+      Updates cache (λ _. true) cache.empty known.tables
+      → HoldsTables processor setting known.tables first.bytes
+      → RunsWithin (stack_below region (end_of region.stack))
+          (λ address. in_cache build.host.image address && cache.is_fixed known.tables address)
+          (λ start.
+            (way : ℕ) × let routine = function callee result_type way in
+              IsCalled setting known routine arguments start
+              × ((later : Knowledge) (result : Value) (last : Cpu processor.Registers)
+                  → processor.Returns setting (encoding_in later) routine arguments start result
+                      last
+                  → Finishes id region result last))
+          first
+
+-- One call of a routine.
+mod _ {processor : Processor} (build : Build processor) (region : Region) (known : Knowledge build)
+    (routine : Routine) (arguments : List Value) (start : Cpu processor.Registers) where
+  abbrev pub scratch_of : (address : ℕ) → Bool
+  scratch_of =
+      stack_below build region
+        (processor.frame_top (setting_of build region) routine arguments start)
+
+  abbrev pub ReturnsValue : Value → Condition build
+  ReturnsValue value =
+      RunsWithin build scratch_of (λ _. false)
+        λ last.
+          (later : Knowledge build)
+          → IsPublicIn build later (provenance_of value)
+          → processor.Returns (setting_of build region) (encoding_in build later) routine arguments
+              start value last
+
+  -- If the service gives this result, the routine returns this value.
+  abbrev pub ReturnsOn : ℤ → Value → Condition build
+  ReturnsOn result value = OnResult build scratch_of result (ReturnsValue value)
+
+  abbrev pub RequestsOnly : Service → Value → Condition build
+  RequestsOnly service value =
+      Requests build scratch_of service λ cpu. (result : ℤ) → ReturnsOn result value cpu
+
+  -- After a refusal it unmaps the regions that wait for a thread, so that asking again may help.
+  abbrev pub MakesRoom : Value → Condition build
+  MakesRoom value = Releases build scratch_of 0 (Releases build scratch_of 1 (ReturnsValue value))
+
+  abbrev pub ReturnsPages : (IfRefused : Condition build) → Condition build
+  ReturnsPages IfRefused cpu =
+      ((error : ℕ) → OnResult build scratch_of (negsuc error) IfRefused cpu)
+      × ((address : ℕ) (block : BlockId)
+          → 4096 ≤ address
+          → address < 2 ^ 47
+          → ReturnsOn (pos address) (ptr (pointer_into block address)) cpu)
+
+  -- The same, once it has given advice about the pages that it got.
+  abbrev pub AdvisesOnPages : (size : ℕ) → Condition build
+  AdvisesOnPages size cpu =
+      ((error : ℕ) → OnResult build scratch_of (negsuc error) (MakesRoom (ptr null)) cpu)
+      × ((address : ℕ) (block : BlockId)
+          → address % 4096 ≡ 0
+          → 4096 ≤ address
+          → address < 2 ^ 47
+          → OnResult build scratch_of (pos address)
+              (RequestsOnly (advises (range address size)) (ptr (pointer_into block address))) cpu)
+
+  abbrev pub DoesMap : (size : ℕ) → Type 0
+  DoesMap size =
+      Requests build scratch_of (maps (max 1 size)) (ReturnsPages (MakesRoom (ptr null))) start
+      ⊎ Requests build scratch_of (maps (max 1 size)) (AdvisesOnPages (max 1 size)) start
+
+  abbrev pub JustReturns : Value → Type 0
+  JustReturns value =
+      RunsWithin build scratch_of (λ _. false)
+        (λ last.
+          (later : Knowledge build) (bytes : ℕ → ℕ)
+          → processor.Returns (setting_of build region) (encoding_in build later) routine arguments
+              start value (record last { bytes = bytes }))
+        start
+
+  -- It may first discard what the pages hold, whatever the answer is.
+  abbrev pub DiscardsAndUnmaps : Range → Type 0
+  DiscardsAndUnmaps part =
+      RequestsOnly (unmaps part) unit start
+      ⊎ Requests build scratch_of (discards part)
+          (λ cpu.
+            (result : ℤ) → OnResult build scratch_of result (RequestsOnly (unmaps part) unit) cpu)
+          start
+
+  -- Linux rejects an empty range, so the routine just returns.
+  abbrev pub DoesUnmap : Pointer → (size : ℕ) → Type 0
+  DoesUnmap _ zero = JustReturns unit
+  DoesUnmap pointer size =
+      pointer.address % 4096 ≡ 0 → DiscardsAndUnmaps (range pointer.address size)
+
+  -- It asks Linux only to grow pages, and only where they can't grow past 2^47.
+  abbrev pub DoesRemap : Pointer → (size new_size : ℕ) → Type 0
+  DoesRemap pointer size new_size =
+      JustReturns (ptr null)
+      ⊎ ((0 < size × size ≤ new_size)
+          × ((pointer.address + new_size + 8192 ≤ 2 ^ 47) ⊎ (pointer.address < end_of region.stack))
+          × Requests build scratch_of (remaps (range pointer.address size) new_size)
+              (ReturnsPages (ReturnsValue (ptr null))) start)
+
+  abbrev pub DoesSleep : Pointer → (expected : ℕ) (has_timeout : Bool) → Type 0
+  DoesSleep word expected has_timeout =
+      (timeout : Option Range) × (is_some timeout ≡ has_timeout)
+      × ((address : ℕ)
+          → kernel_reads (waits word.address expected timeout) address ≡ true
+          → scratch_of address ≡ true)
+      × RequestsOnly (waits word.address expected timeout) unit start
+
+  abbrev pub DoesWait : Pointer → (expected : ℕ) (has_timeout : Bool) → Type 0
+  DoesWait word expected has_timeout =
+      IsShared known.memory word
+      × (DoesSleep word expected has_timeout
+          ⊎ ((has_timeout ≡ true) × RequestsOnly yields unit start))
+
+  abbrev pub DoesExit : SystemCall → Footprint → Type 0
+  DoesExit row footprint =
+      (row.exits && row.accepts [] ≡ true)
+      × (code : ℕ) × (footprint ≡ record { arguments = [ code ]; sent = []; filled = [] })
+      × Requests build scratch_of (ends_process (exited (code % 256))) (λ _. Unit) start
+
+  abbrev pub DoesTransfer : String → SystemCall → Loads → (header list : Bytes) → Footprint → Type 0
+  DoesTransfer name row loads header list footprint =
+      (row.exits ≡ false)
+      × AllShared known.memory footprint.sent
+      × AllShared known.memory footprint.filled
+      × (lent : Option LentStack) × ((address : ℕ)
+          → in_lent lent address ≡ true
+          → scratch_of address ≡ true)
+      × (built : List Range) × (contents : ℕ → ℕ) × ((address : ℕ)
+          → in_ranges built address ≡ true
+          → (scratch_of address ≡ true) × (in_lent lent address ≡ false))
+      × (find : (ℕ → ℕ) → Option Transfer) × ((bytes : ℕ → ℕ)
+          → HasBuilt built contents bytes
+          → IsStored (encoding_in build known) bytes loads.0 header
+          → IsStored (encoding_in build known) bytes loads.1 list
+          → row.accepts (sent_from bytes (transfer_of name footprint)) ≡ true
+          → find bytes
+            ≡ some (record (with_built built loads (transfer_of name footprint)) { lent = lent }))
+      × Requests build scratch_of (finds_transfer find)
+          (λ cpu.
+            HasBuilt built contents cpu.bytes
+            × HasReturn lent cpu.bytes
+            × ((result : ℤ)
+                → fits i64 result ≡ true
+                → OnResult build (λ address. not (in_lent lent address) && scratch_of address)
+                    result (ReturnsValue (int i64 result)) cpu))
+          start
+
+  abbrev pub DoesRow : String → SystemCall → Loads → (header list : Bytes) → Footprint → Type 0
+  DoesRow name row loads header list footprint =
+      let empty : Buffer = record { start = null; size = 0 } in
+      ((loads ≡ (empty, empty)) × DoesExit row footprint)
+      ⊎ DoesTransfer name row loads header list footprint
+
+  abbrev pub DoesCall : String → (operands : List Value) → SystemCall → Type 0
+  DoesCall name operands row =
+      let IsThere = IsStored (encoding_in build known) start.bytes in
+      IsShared known.memory (row.header operands).start
+      × ((header : Bytes)
+          → IsThere (row.header operands) header
+          → (row.header operands ≡ record { start = null; size = 0 } → header ≡ λ _. uninit)
+          → IsShared known.memory (row.list header operands).start
+            × ((list : Bytes) (footprint : Footprint)
+                → IsThere (row.list header operands) list
+                → row.footprint header list operands ≡ some footprint
+                → DoesRow name row (loads_of row operands header) header list footprint))
+
+  abbrev pub GivesBack : (new : Range) → Condition build
+  GivesBack new =
+      Requests build scratch_of (unmaps new)
+        λ cpu. (result : ℤ) → OnResult build scratch_of result (MakesRoom (bool false)) cpu
+
+  abbrev pub StartsThread : Invocation → (new : Range) → Condition build
+  StartsThread invocation new = Requests build scratch_of starts_thread λ cpu.
+      ((number : ℕ) → ReturnsOn (pos (suc number)) (bool true) cpu)
+      × ((error : ℕ) → OnResult build scratch_of (negsuc error) (GivesBack new) cpu)
+      × ((n : ℕ) (later : Knowledge build) (child : Cpu processor.Registers)
+          → build.host.kernel.Forks cpu.registers child.registers
+          → ((it : Provenance) → IsPublicIn build known it → IsPublicIn build later it)
+          → Begins build (suc n) (region_in build new) later invocation child)
+
+  -- It maps a region and starts a thread on it, and unmaps the region if that fails.
+  abbrev pub MapsRegion : Invocation → (asked : ℕ) → Condition build
+  MapsRegion invocation asked = Requests build scratch_of (maps (build.region_size asked)) λ cpu.
+      ((error : ℕ) → OnResult build scratch_of (negsuc error) (MakesRoom (bool false)) cpu)
+      × ((address : ℕ)
+          → let new = range address (build.region_size asked) in
+            ArePages build new
+            → OnResult build scratch_of (pos address) (StartsThread invocation new) cpu)
+
+  -- It clears the thread locals of a region that another thread left.
+  abbrev pub Reuses : Invocation → (address : ℕ) → Condition build
+  Reuses invocation address cpu =
+      let new = kept_at build address in
+      (count : ℕ) × (8 * count ≡ build.locals_size)
+      × build.locals_size ≤ new.size
+      × Clears build scratch_of count (region_in build new).locals (StartsThread invocation new) cpu
+
+  abbrev pub DoesSpawn : Invocation → (asked : ℕ) → Type 0
+  DoesSpawn invocation asked =
+      MapsRegion invocation asked start
+      ⊎ Takes build scratch_of 0
+          (Takes build scratch_of 1 (MapsRegion invocation asked) (Reuses invocation))
+          (Reuses invocation) start
+
+  abbrev pub DoesNamed : (name : String) (operands : List Value) → Type 0
+  DoesNamed name operands =
+      (row : SystemCall)
+      → build.source.program.system_calls name ≡ some row
+      → DoesCall name operands row
+
+  abbrev pub Does : Builtin → Type 0
+  Does (on_world (Request.plain (MemoryOp.map_pages size))) = DoesMap size
+  Does (on_world (Request.plain (MemoryOp.unmap_pages pointer size))) = DoesUnmap pointer size
+  Does (on_world (Request.remap_pages pointer size new_size)) = DoesRemap pointer size new_size
+  Does (on_world (Request.wait word expected has_timeout)) = DoesWait word expected has_timeout
+  Does (on_world (Request.wake address count)) =
+      (asked : Option ℕ) × IsEnough count asked × RequestsOnly (wakes address asked) unit start
+  Does (Builtin.spawn invocation asked) = DoesSpawn invocation asked
+  -- A call that the program never makes needs no routine.
+  Does (Builtin.system_call name operands) =
+      DoesNamed name operands ⊎ ¬ MayReach (source_in build) (Builtin.system_call name operands)
+  Does _ = ⊥
+
+pub record Stubs {processor : Processor} (build : Build processor) : Type 0 where
+  -- A request to the kernel isn't an ordinary instruction.
+  pub are_not_run : (rights : Rights) (cpu : Cpu processor.Registers)
+      → processor.MayRun build.host.image rights cpu
+      → build.host.kernel.service_at cpu.registers ≡ none
+  pub do_overflow : (registers : processor.Registers)
+      → build.host.image.entry overflow ≡ some (processor.program_counter registers)
+      → build.host.kernel.service_at registers ≡ some (ends_process overflowed)
+  pub do_panic : (registers : processor.Registers)
+      → build.host.image.entry panic ≡ some (processor.program_counter registers)
+      → build.host.kernel.service_at registers ≡ some (ends_process panicked)
+  pub do_routines :
+      (region : Region) (known : Knowledge build) (o : Builtin) (routine : Routine)
+      (arguments : List Value) (start : Cpu processor.Registers)
+      → IsRegion build region
+      → IsRoutine o routine arguments
+      → IsCalled build (setting_of build region) known routine arguments start
+      → Does build region known routine arguments start o

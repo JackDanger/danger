@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A coroutine's frame is its state, and then a slot for each variable that lives across a label.
+mod Frames {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Ghost {𝓁} use slots
+from RattleAssertions.Shares use whole
+from RattleLanguage.Syntax use
+    Body, Operand, Place, Rvalue, Statement, Ty, address_of, assign, constant, construct, copy,
+    deref, field_of, seq, u32
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value
+from RattleOwnership.Atom {𝓁} use has_room
+from RattleOwnership.Formula {𝓁} use Formula, fatom, fpoints, ftrue, fwand, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven
+from RattleOwnership.Values use IsPlace, field_pointer, int_type
+use RattleSep.Statements.Symbolic as Symbolic
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+
+pub data Contents : Type 0 where
+  vacant : Contents
+  in_use : Contents  -- a variable lives there, and owns the memory
+  holding : Value → Contents  -- a copy of a local
+
+abbrev pub Slots : Type 0
+Slots = List (Concrete × Contents)
+
+abbrev pub with_slot : (slot : ℕ) → Contents → Slots → Slots
+with_slot _ _ [] = []
+with_slot zero new (it ∷ rest) = (it.0, new) ∷ rest
+with_slot (suc slot) new (it ∷ rest) = it ∷ with_slot slot new rest
+
+abbrev pub without_copy : Contents → Contents
+without_copy in_use = in_use
+without_copy _ = vacant
+
+abbrev pub without_copies : Slots → Slots
+without_copies [] = []
+without_copies (it ∷ rest) = (it.0, without_copy it.1) ∷ without_copies rest
+
+abbrev pub any_in_use : Slots → Bool
+any_in_use [] = false
+any_in_use ((_, in_use) ∷ _) = true
+any_in_use (_ ∷ rest) = any_in_use rest
+
+abbrev pub fslot : Pointer → Concrete → Contents → Formula
+fslot p c vacant = fatom (has_room c p)
+fslot _ _ in_use = ftrue
+fslot p c (holding v) = fpoints c whole p v
+
+-- The slots, and that their memory makes `all`.
+abbrev pub fslots : (address : ℕ → Pointer) → Slots → (all : Formula) → Formula
+fslots _ [] all = all
+fslots address (it ∷ rest) all =
+    fslot (address 0) it.0 it.1
+    ⋆ fslots (λ i. address (suc i)) rest (fwand (fatom (has_room it.0 (address 0))) all)
+
+mod _ ⦃D : Declarations⦄ (frame : Concrete) (p : Pointer) where
+  abbrev pub tag_address : Pointer
+  tag_address = field_pointer frame 0 0 p
+
+  abbrev pub slot_address : ℕ → Pointer
+  slot_address slot = field_pointer frame 0 (suc slot) p
+
+  -- All of a frame but its state.
+  unfoldable pub fframe : Slots → Formula
+  fframe slots = fgiven (IsPlace frame p) (
+      fslots slot_address slots
+        (fwand (fatom (has_room (int_type u32) tag_address)) (fatom (has_room frame p))))
+
+-- ---- The code. Local 0 points to the frame.
+
+pub record FrameCode : Type 0 where
+  pub ty : Ty
+  pub cursor : ℕ
+
+-- A local that has to survive a label.
+pub data Kept : Type 0 where
+  copied : (local slot : ℕ) → Ty → Kept
+  pointing : (local slot : ℕ) → Kept  -- to a variable in that slot
+
+mod _ (code : FrameCode) where
+  abbrev pub whole_frame : Place
+  whole_frame = deref (copy 0) code.ty
+
+  abbrev pub point_at : (local slot : ℕ) → Statement
+  point_at local slot = assign local (address_of (field_of whole_frame 0 (suc slot)))
+
+  abbrev pub set_state : ℕ → Statement
+  set_state k = Statement.store (field_of whole_frame 0 0) (constant (Ty.int u32) k)
+
+  abbrev pub save_all : List Kept → (rest : Body) → Body
+  save_all [] rest = rest
+  save_all (copied x slot ty ∷ more) rest =
+      seq (point_at code.cursor slot)
+        (seq (Statement.store (deref (copy code.cursor) ty) (copy x)) (save_all more rest))
+  save_all (pointing _ _ ∷ more) rest = save_all more rest
+
+  abbrev pub restore_all : List Kept → (rest : Body) → Body
+  restore_all [] rest = rest
+  restore_all (copied x slot ty ∷ more) rest =
+      seq (point_at code.cursor slot)
+        (seq (assign x (Rvalue.load (deref (copy code.cursor) ty))) (restore_all more rest))
+  restore_all (pointing x slot ∷ more) rest = seq (point_at x slot) (restore_all more rest)
+
+-- What a slot starts with.
+pub data Initial : Type 0 where
+  captured : (local : ℕ) → Concrete → Value → Initial
+  blank : Ty → Concrete → Initial
+
+abbrev pub initial_operand : Initial → Operand
+initial_operand (captured x _ _) = copy x
+initial_operand (blank ty _) = constant ty 0
+
+abbrev pub initial_slot : Initial → Concrete × Contents
+initial_slot (captured _ c v) = (c, holding v)
+initial_slot (blank _ c) = (c, vacant)
+
+abbrev pub new_frame : Ty → List Initial → Rvalue
+new_frame ty slots = construct ty 0 (constant (Ty.int u32) 0 ∷ map initial_operand slots)

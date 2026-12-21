@@ -1,0 +1,148 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! A derived `Hash`.
+
+ghost { from Rattle.elaborate.specs.Internal.Deriving use HasThis };
+ghost { from Rattle.elaborate.specs.Internal.Drafting use Has, HasValue, IsWhole, Keeps };
+ghost { from Rattle.elaborate.specs.Internal.Ends use value_terms };
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, Fits, HasTy };
+
+use super::{Method, variants_with_fields};
+use crate::context::Context;
+use crate::draft::Draft;
+use crate::op::{Name, Op, Rvalue, Value};
+use crate::place::{Place, Step};
+use crate::walk::unnamed;
+use base::Span;
+use types::{Access, LangItem, Ty};
+
+/// Hashes the variant's position, if there are several, and then each field in written order.
+/// `lent_hasher` is the type of the method's last parameter.
+pub(crate) fn hash_method(
+    cx: &mut Context<'_>,
+    span: Span,
+    lang: LangItem,
+    ty: Ty,
+    lent_hasher: Ty,
+) -> Draft
+    requires known { HasTy cx.old.types ty × HasTy cx.old.types lent_hasher }
+    ensures typed { Extends cx.old.types cx.new.types × Fits cx.new.types result × IsWhole result }
+{
+    let mut method = Method::new(cx, span, lang, ty);
+    let parameter = method.draft.add_parameter(unnamed(span), lent_hasher);
+    let hasher = method
+        .draft
+        .child(parameter, Step::Deref, cx.types.child(lent_hasher, 0));
+
+    match cx.variant_count(ty) {
+        0 => {
+            method.begin_variants(cx);
+        }
+        1 => method.hash_fields(cx, lang, 0, hasher),
+        _ => method.hash_variants(cx, lang, ty, hasher),
+    }
+    method.finish()
+}
+
+impl Method {
+    // Each of these three ends with a return.
+
+    fn hash_variants(&mut self, cx: &mut Context<'_>, lang: LangItem, ty: Ty, hasher: Place)
+        requires is_open { HasThis self.old }
+        requires hasher { Has self.old.draft hasher }
+        requires known { (self.old.draft.terms ≤ cx.old.types.terms) × HasTy cx.old.types ty }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (self.new.draft.terms ≤ cx.new.types.terms)
+        }
+    {
+        let narrow = Value::Move(self.variant_of(cx, self.this));
+        let position = self.draft.add_temporary(self.span, cx.types.index());
+        self.draft
+            .push(self.span, Op::Assign(position, Rvalue::Cast(narrow)));
+        self.hash(cx, lang, position, hasher);
+
+        let with_fields = variants_with_fields(cx, ty);
+        if with_fields.is_empty() {
+            return self.end_hashing(cx, hasher);
+        }
+
+        self.draft
+            .open(self.span, Name::None, Op::Switch(self.this));
+        for &variant in &with_fields {
+            self.draft.arm(self.span, &[variant as u64]);
+            self.hash_fields(cx, lang, variant, hasher);
+        }
+        if with_fields.len() < cx.variant_count(ty) as usize {
+            self.draft.otherwise(self.span);
+            self.end_hashing(cx, hasher);
+        }
+        self.draft.close(self.span);
+    }
+
+    fn hash_fields(&mut self, cx: &mut Context<'_>, lang: LangItem, variant: u32, hasher: Place)
+        requires is_open { HasThis self.old }
+        requires hasher { Has self.old.draft hasher }
+        requires known { self.old.draft.terms ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.draft self.new.draft }
+        ensures same { self.new.this ≡ self.old.this }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (self.new.draft.terms ≤ cx.new.types.terms)
+        }
+    {
+        for &(_, field) in &self.read_fields(cx, variant) {
+            self.hash(cx, lang, field, hasher);
+        }
+        self.end_hashing(cx, hasher);
+    }
+
+    fn end_hashing(&mut self, cx: &mut Context<'_>, hasher: Place)
+        requires hasher { Has self.old.draft hasher }
+        requires known { self.old.draft.terms ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.draft self.new.draft }
+        ensures same { self.new.this ≡ self.old.this }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (self.new.draft.terms ≤ cx.new.types.terms)
+        }
+    {
+        let parameter = self.draft.places().root(hasher);
+        self.draft.push(self.span, Op::Release(parameter));
+        self.draft
+            .push(self.span, Op::Return(Value::Constant(cx.types.unit(), 0)));
+    }
+
+    fn hash(&mut self, cx: &mut Context<'_>, lang: LangItem, value: Place, hasher: Place)
+        requires value { Has self.old.draft value }
+        requires hasher { Has self.old.draft hasher }
+        requires known { self.old.draft.terms ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.draft self.new.draft }
+        ensures same { self.new.this ≡ self.old.this }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (self.new.draft.terms ≤ cx.new.types.terms)
+        }
+    {
+        let operands = [
+            self.borrowed(cx, Access::Shared, value),
+            self.borrowed(cx, Access::Unique, hasher),
+        ];
+        let (ty, unit) = (self.draft.places().ty(value), cx.types.unit());
+        self.call_with(cx, lang, ty, None, &operands, unit);
+    }
+
+    pub(super) fn borrowed(&mut self, cx: &mut Context<'_>, access: Access, place: Place) -> Value
+        requires place { Has self.old.draft place }
+        requires known { self.old.draft.terms ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.draft self.new.draft }
+        ensures same { self.new.this ≡ self.old.this }
+        ensures has { HasValue self.new.draft result }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (self.new.draft.terms ≤ cx.new.types.terms)
+            × (value_terms result ≤ cx.new.types.terms)
+        }
+    {
+        let ty = cx.types.reference(access, self.draft.places().ty(place));
+        self.computed(ty, Rvalue::Borrow(access, place))
+    }
+}

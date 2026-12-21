@@ -1,0 +1,325 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The traits behind syntax: the end of a scope, `*`, calls and operators.
+//!
+//! An operator's trait has no precondition, so its impls for integers panic on overflow, division by 0
+//! or a shift that is out of range, and those for floats may give a NaN.
+//! Rattle calls them only in generic code, and the Rust dialect for a function's arithmetic and shifts.
+
+mod add;
+mod assign;
+mod bits;
+mod borrowed;
+mod borrowed_bits;
+mod bounds;
+mod div;
+mod forwarded;
+mod flow;
+mod index;
+mod mul;
+mod neg;
+mod range;
+mod rem;
+mod shl;
+mod shr;
+mod sub;
+
+pub use add::Add;
+pub use assign::{
+    AddAssign, BitAndAssign, BitOrAssign, BitXorAssign, DivAssign, MulAssign, RemAssign, ShlAssign,
+    ShrAssign, SubAssign,
+};
+pub use bits::{BitAnd, BitOr, BitXor, Not};
+pub use bounds::{Bound, RangeBounds};
+pub use div::Div;
+pub use flow::ControlFlow;
+pub use index::{
+    DerefSlice, DerefSliceMut, DerefStr, DerefUnsized, DerefUnsizedMut, FromArray, Index, IndexMut,
+};
+pub use mul::Mul;
+pub use neg::Neg;
+pub use range::{Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive};
+pub use rem::Rem;
+pub use shl::Shl;
+pub use shr::Shr;
+pub use sub::Sub;
+use crate::intrinsics;
+
+/// A type without this is linear, so each of its values has to be used up.
+#[lang = "drop"]
+pub trait Drop<level m> {
+    /// What dropping a value shows, such as that a `&mut` in it ends as it is.
+    ghost dropped: { Self → Type m } = { λ _. Unit {m} };
+
+    /// The compiler calls this, and then drops each field. The contract covers both, so its `self` is the value.
+    fn drop(&mut self)
+        ensures { dropped self };
+
+    /// If so, a value needn't be dropped. Only this crate may write it, and a type such as `Option` asks its
+    /// fields. It always ends, and does nothing else.
+    #[inline]
+    const fn drops_nothing() -> bool
+        ensures { result ≡ true → (it : Self) → dropped it }
+    {
+        false
+    }
+}
+
+/// The same, for the impls that the compiler adds.
+const fn drops_something() -> bool {
+    false
+}
+
+/// This serves each `Copy` type. It and the next have a spec so that code under any limit can call them.
+#[lang = "drop_for_copy"]
+impl<level l, level m, T: Copy> Drop<m> for T logic l {
+    #[inline]
+    #[partial]
+    const fn drop(&mut self)
+        spec { λ run. total (λ _ _. no_effects) (λ _ _. Unit) run (λ _ _ _. Lift {m, l} (Unit {m})) };
+
+    #[inline]
+    const fn drops_nothing() -> bool {
+        true
+    }
+}
+
+#[lang = "drop_for_mut"]
+impl<'a, level l, level m, T> Drop<m> for &'a mut T logic l {
+    ghost dropped = { λ it. Lift {0, m} (it.new ≡ it.old) };
+
+    #[inline]
+    #[partial]
+    const fn drop(&mut self)
+        spec { λ run. total (λ _ _. no_effects) (λ _ _. Unit) run (λ _ self _. Lift {m, l} (Lift {0, m} (self.new ≡ self.old))) };
+}
+
+impl<'a, level m, T> Drop<m> for &'a pin mut T {
+    ghost dropped = { λ it. Lift {0, m} (it.new ≡ it.old) };
+
+    #[inline]
+    const fn drop(&mut self);
+}
+
+impl<level m, A: Drop<m>> Drop<m> for (A,) {
+    ghost dropped = { λ it. A-Drop.dropped it };
+
+    #[inline]
+    const fn drop(&mut self);
+
+    #[inline]
+    const fn drops_nothing() -> bool {
+        A::drops_nothing()
+    }
+}
+
+impl<level m, A: Drop<m>, B: Drop<m>> Drop<m> for (A, B) {
+    ghost dropped = { λ it. A-Drop.dropped it.0 × B-Drop.dropped it.1 };
+
+    #[inline]
+    const fn drop(&mut self)
+        total_if { A-Drop.drop-total_if this-call self.0 × B-Drop.drop-total_if this-call self.1 }
+        panics_only_if { A-Drop.drop-allows this-call self.0 panic ⊎ B-Drop.drop-allows this-call self.1 panic }
+        spec defaults {
+            record {
+              ends = λ bounds. ((bounds.0).0 self.0, (bounds.1.0).0 self.1);
+              panics = elim [ inl cause ↦ inl (inl (self.0, cause)) | inr cause ↦ inr (inl (inl (self.1, cause))) ];
+            }
+        };
+
+    #[inline]
+    const fn drops_nothing() -> bool {
+        A::drops_nothing() && B::drops_nothing()
+    }
+}
+
+impl<level m, A: Drop<m>, B: Drop<m>, C: Drop<m>> Drop<m> for (A, B, C) {
+    ghost dropped = { λ it. A-Drop.dropped it.0 × B-Drop.dropped it.1 × C-Drop.dropped it.2 };
+
+    #[inline]
+    const fn drop(&mut self)
+        total_if {
+            A-Drop.drop-total_if this-call self.0
+            × B-Drop.drop-total_if this-call self.1
+            × C-Drop.drop-total_if this-call self.2
+        }
+        panics_only_if {
+            A-Drop.drop-allows this-call self.0 panic
+            ⊎ B-Drop.drop-allows this-call self.1 panic
+            ⊎ C-Drop.drop-allows this-call self.2 panic
+        }
+        spec defaults {
+            record {
+              ends = λ bounds. ((bounds.0).0 self.0, (bounds.1.0).0 self.1, (bounds.1.1.0).0 self.2);
+              panics = elim [
+                | inl cause ↦ inl (inl (self.0, cause))
+                | inr (inl cause) ↦ inr (inl (inl (self.1, cause)))
+                | inr (inr cause) ↦ inr (inr (inl (inl (self.2, cause))))
+              ];
+            }
+        };
+
+    #[inline]
+    const fn drops_nothing() -> bool {
+        A::drops_nothing() && B::drops_nothing() && C::drops_nothing()
+    }
+}
+
+macro_rules! dropped_by_field {
+    ([] 0 A $(1 B $(2 C)?)?) => {};
+    ([$($mark:tt)*] $($field:tt $ty:ident)*) => {
+        $($mark)*
+        impl<level m, $($ty: Drop<m>),*> Drop<m> for ($($ty,)*) {
+            const fn drop(&mut self);
+
+            #[inline]
+            const fn drops_nothing() -> bool {
+                $($ty::drops_nothing())&&*
+            }
+        }
+    };
+}
+
+crate::impl_for_each_tuple!(dropped_by_field);
+
+impl<level m, T: Drop<m>, const N: usize> Drop<m> for [T; N] {
+    ghost dropped = { specs.array.Each T-Drop.dropped };
+
+    const fn drop(&mut self) {
+        // An array has no fields, so nothing else drops its elements.
+        let mut element: *mut T = unsafe { intrinsics::retype(&raw mut *self) };
+
+        let size = intrinsics::size_of::<T>();
+        let mut count = N;
+        if T::drops_nothing() {
+            return;
+        }
+        while count != 0 {
+            unsafe { intrinsics::drop_in_place(element) };
+
+            element = intrinsics::with_addr(element, intrinsics::addr(element) + size);
+            count -= 1;
+        }
+    }
+
+    #[inline]
+    const fn drops_nothing() -> bool {
+        T::drops_nothing()
+    }
+}
+
+#[lang = "deref"]
+#[default_in_dyn]
+pub trait Deref {
+    type Target;
+
+    ghost deref_gives: { Self → Self-Target → Type 0 } = { λ _ _. ⊤ };
+
+    fn deref(&self) -> &Self::Target
+        ensures { deref_gives self.now result.now };
+}
+
+#[lang = "deref_mut"]
+#[default_in_dyn]
+pub trait DerefMut: Deref {
+    ghost deref_mut_gives: { Self → Self-Target → Type 0 } = { λ _ _. ⊤ };
+    ghost writes_back: { Self → Self-Target → (after : Self) → Type 0 } = { λ _ _ _. ⊤ };
+
+    fn deref_mut(&mut self) -> &mut Self::Target
+        ensures { deref_mut_gives self.old result.old }
+        ensures { writes_back self.old result.new self.new };
+}
+
+#[lang = "deref_move"]
+pub trait DerefMove: Deref {
+    fn deref_move(self) -> Self::Target
+        ensures { Self-Deref.deref_gives self result };
+}
+
+#[lang = "fn_once"]
+pub trait FnOnce<level m, Arguments> {
+    type Output;
+
+    ghost pre: { Self → Arguments → Type m } = { λ _ _. Unit {m} };
+    ghost post: { Self → Arguments → Self-Output → Type m } = { λ _ _ _. Unit {m} };
+
+    fn call_once(self, arguments: Arguments) -> Self::Output
+        requires { pre self arguments }
+        ensures { post self arguments result };
+}
+
+#[lang = "fn_mut"]
+pub trait FnMut<level m, Arguments> {
+    type Output;
+
+    ghost pre: { Self → Arguments → Type m } = { λ _ _. Unit {m} };
+    ghost post: { Self → Arguments → Self-Output → (after : Self) → Type m } = { λ _ _ _ _. Unit {m} };
+
+    fn call_mut(&mut self, arguments: Arguments) -> Self::Output
+        requires { pre self.old arguments }
+        ensures { post self.old arguments result self.new };
+}
+
+#[lang = "fn"]
+pub trait Fn<level m, Arguments> {
+    type Output;
+
+    ghost pre: { Self → Arguments → Type m } = { λ _ _. Unit {m} };
+    ghost post: { Self → Arguments → Self-Output → Type m } = { λ _ _ _. Unit {m} };
+
+    fn call(&self, arguments: Arguments) -> Self::Output
+        requires { pre self.now arguments }
+        ensures { post self.now arguments result };
+}
+
+/// This serves each `Fn` type that has no impl of its own.
+#[lang = "fn_mut_for_fn"]
+impl<level m, Arguments, R, F: Fn<m, Arguments, Output = R>> FnMut<m, Arguments> for F {
+    type Output = R;
+
+    ghost pre = { F-Fn.pre };
+    ghost post = { λ it arguments result after. F-Fn.post it arguments result × (after ≡ it) };
+
+    fn call_mut(&mut self, arguments: Arguments) -> R {
+        Fn::call(&*self, arguments)
+    }
+}
+
+/// Likewise for each `FnMut` type.
+#[lang = "fn_once_for_fn_mut"]
+impl<level m, Arguments, R, F: FnMut<m, Arguments, Output = R> + Drop> FnOnce<m, Arguments> for F {
+    type Output = R;
+
+    ghost pre = { F-FnMut.pre };
+    ghost post = { λ it arguments result. (after : F) × F-FnMut.post it arguments result after };
+
+    fn call_once(mut self, arguments: Arguments) -> R {
+        FnMut::call_mut(&mut self, arguments)
+    }
+}
+
+impl<'a, level m, Arguments, R, F: Fn<m, Arguments, Output = R>> Fn<m, Arguments> for &'a F {
+    type Output = R;
+
+    ghost pre = { λ it. F-Fn.pre it.now };
+    ghost post = { λ it. F-Fn.post it.now };
+
+    fn call(&self, arguments: Arguments) -> R {
+        F::call(*self, arguments)
+    }
+}
+
+impl<'a, level m, Arguments, R, F: FnMut<m, Arguments, Output = R>> FnMut<
+    m,
+    Arguments,
+> for &'a mut F {
+    type Output = R;
+
+    ghost pre = { λ it. F-FnMut.pre it.old };
+    ghost post = { λ it arguments result after. F-FnMut.post it.old arguments result after.old };
+
+    fn call_mut(&mut self, arguments: Arguments) -> R {
+        F::call_mut(*self, arguments)
+    }
+}

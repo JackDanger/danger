@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Fields of a VMCB in memory, and the form of segments there. APM 2 15.5.1 and Appendix B.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Config.Choice.Choice.{accessesReorder, nullSegmentSavedFree, svmReportsFree}
+use X86.Config.Config.{CpuModel, CpuModel-signExtend}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqNat, false, mulNat, true, !◌, if◌then◌else◌, ~~~◌, ◌#◌, ◌&&&◌,
+  ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌<<<◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.Masks.{bitsAt, disturb, everyBit, high32}
+use X86.Sem.Access.{store}
+use X86.Sem.Interleave.{Prog-shuffle}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, anyBits, anyOf, lift, pure, regs, shows, void, ◌>>=◌, ◌>>◌}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Mode.{Regs-inV86Mode}
+use X86.State.Regs
+use X86.State.Regs.{Regs, Seg, eqSeg}
+use X86.State.Regs.Seg.{fs, gs, ss}
+use X86.State.Segment.{
+  Segment, SegmentKind, Selector-ofBits, Selector-toBits, SystemSegment, SystemSegment-present,
+  TableRegister,
+}
+use X86.State.SvmState.{Vmcb}
+use X86.State.Vmcb
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{EventWord}
+use X86.Virt.ControlMemory.{Virt-loadPhysical, Virt-physical}
+use X86.Virt.Rights.{Segment-usable, Virt-rights, Virt-segment, Virt-system}
+
+unfoldable pub Vmcb-injected : (v : Vmcb) → EventWord
+Vmcb-injected v = Vmcb.word v Vmcb.eventInj
+
+-- A value for the low bytes of the word at an offset.
+pub record Vmcb-Slot : Type 0 where
+  pub offset : Nat
+  pub bytes : Nat
+  pub value : Bits 64
+
+unfoldable pub Vmcb-words : (xs : List (Nat × Bits 64)) → List Vmcb-Slot
+Vmcb-words xs = List.map (λ x. record { offset = x.0; bytes = 8; value = x.1 }) xs
+
+unfoldable pub Vmcb-fill : (v : Vmcb) (xs : List Vmcb-Slot) → Vmcb
+Vmcb-fill v xs =
+    List.foldl (λ w x. Bits.splice w (8 * x.offset) (Bits.zext (8 * x.bytes) x.value)) v xs
+
+unfoldable pub Vmcb-storeSlots : (a : PAddr) (xs : List Vmcb-Slot) → Sem Unit
+Vmcb-storeSlots a xs = do
+  void (Virt-physical a 0)
+  Sem.forM (λ x. store (List.range' (a + x.offset) x.bytes) x.value)
+      (← lift (Prog-shuffle accessesReorder xs))
+
+-- A block that holds only what memory has in the slots `xs`.
+unfoldable pub Vmcb-loadLike : (a : PAddr) (xs : List Vmcb-Slot) → Sem Vmcb
+Vmcb-loadLike a xs = do
+  found ←
+      Sem.mapM
+        (λ x. do
+          pure (record x {
+            value = Bits.zext 64 (← Virt-loadPhysical (8 * x.bytes) (a + x.offset));
+          }))
+        (← lift (Prog-shuffle accessesReorder xs))
+  pure (Vmcb-fill (0 # 16384) found)
+
+unfoldable pub Vmcb-scrambled : (xs : List Vmcb-Slot) → Sem (List Vmcb-Slot)
+Vmcb-scrambled xs = Sem.mapM (λ x. do pure (record x { value = (← disturb everyBit x.value) })) xs
+
+-- A block leaves out the limit bits in the middle of a descriptor's attributes.
+unfoldable pub Vmcb-pack : (rights : Bits 16) → Bits 64
+Vmcb-pack rights = Bits.zext 64 (Bits.slice rights 12 4 +++ Bits.slice rights 0 8)
+
+unfoldable pub Vmcb-segmentSlots :
+    (field : Nat) (s : SystemSegment) (attributes : Bits 64) → List Vmcb-Slot
+Vmcb-segmentSlots field s attributes = [
+  record { offset = field; bytes = 2; value = Bits.zext 64 (Selector-toBits s.selector) },
+  record { offset = Vmcb.attrib field; bytes = 2; value = attributes },
+  record { offset = Vmcb.limit field; bytes = 4; value = Bits.zext 64 s.table.limit },
+  record { offset = Vmcb.base field; bytes = 8; value = s.table.base },
+]
+
+-- The attributes of CS that are saved as they are: R, L and D.
+unfoldable pub Vmcb-codeKept : Bits 64
+Vmcb-codeKept = bitsAt [ 1, 9, 10 ]
+
+-- CS is saved as accessed and present at the current level, and as data in virtual-8086 mode.
+unfoldable pub Vmcb-codeAttributes : (r : Regs) → Bits 64
+Vmcb-codeAttributes r =
+    Bits.setBit
+      (Bits.splice (Vmcb-pack (Virt-rights r.cs) &&& Vmcb-codeKept ||| bitsAt [ 0, 4, 7 ]) 5 r.cpl)
+      3 (! Regs-inV86Mode r)
+
+-- A segment that was loaded absent or with a system type holds all its attributes.
+unfoldable pub Vmcb-heldRights : (s : Segment) → Bits 16
+Vmcb-heldRights s =
+    if ! Segment-usable s || Bits.bit s.spareBits 7
+    then Bits.setBit s.spareBits 7 (Segment-usable s)
+    else Virt-rights s
+
+unfoldable pub Vmcb-dataSlots : (x : Nat × Segment) → List Vmcb-Slot
+Vmcb-dataSlots x = Vmcb-segmentSlots x.0 (Virt-system x.1) (Vmcb-pack (Vmcb-heldRights x.1))
+
+-- Of a null segment the selector and a 64-bit base are certain. A cleared SS is big.
+unfoldable pub Vmcb-savedSegment : (seg : Seg) → Sem Segment
+Vmcb-savedSegment seg = do
+  let s = Regs.segment (← regs) seg
+  let narrow = if seg == fs || seg == gs then 0 # 64 else ~~~ high32
+  let cleared = record s {
+    spareBits = Bits.ofFlags 16 [ (14, seg == ss) ];
+    limit = 0 # 32;
+    base = s.base &&& ~~~ narrow;
+  }
+  if Segment-usable s then pure s else do
+    if ! (← shows nullSegmentSavedFree)
+        then anyOf s [ record s { spareBits = 0 # 16 }, cleared, record cleared { base = s.base } ]
+        else do
+          attributes ← disturb (~~~ bitsAt [ 7 ]) (Bits.zext 64 s.spareBits)
+          extent ← disturb everyBit (Bits.zext 64 s.limit)
+          pure (record s {
+            spareBits = Bits.zext 16 attributes;
+            limit = Bits.zext 32 extent;
+            base = (← disturb narrow s.base);
+          })
+
+-- `x`, or unusually `x` with any of `bits` changed.
+unfoldable pub Vmcb-usual : (x bits : Bits 64) → Sem (Bits 64)
+Vmcb-usual x bits = do if (← shows svmReportsFree) then disturb bits x else pure x
+
+-- The attributes that the processor need not keep: AVL, L and G, A of data, the level of SS, and
+-- the level, size and busy bit of tables.
+unfoldable pub Vmcb-unobserved : (x : Vmcb-Slot) → Sem Vmcb-Slot
+Vmcb-unobserved x = do
+  let own : List (Nat × List Nat) = [
+    (Vmcb.Save-es, [ 0 ]),
+    (Vmcb.Save-ss, [ 0, 5, 6 ]),
+    (Vmcb.Save-ds, [ 0 ]),
+    (Vmcb.Save-fs, [ 0 ]),
+    (Vmcb.Save-gs, [ 0 ]),
+    (Vmcb.Save-ldtr, [ 5, 6, 10 ]),
+    (Vmcb.Save-tr, [ 1, 5, 6, 10 ]),
+  ]
+  let bits =
+      List.lookup x.offset (List.map (λ y. (Vmcb.attrib y.0, bitsAt ([ 8, 9, 11 ] ++ y.1))) own)
+  pure (record x { value = (← Option.getD (Option.map (Vmcb-usual x.value) bits) (pure x.value)) })
+
+unfoldable pub Vmcb-savedTable : (s : SystemSegment) → Sem SystemSegment
+Vmcb-savedTable s = if SystemSegment-present s then pure s else do
+  pure (record {
+    selector = s.selector;
+    table = record { base = (← anyBits 64); limit = (← anyBits 32) };
+    accessRights = Bits.setBit (← anyBits 16) 7 false;
+  })
+
+-- The limit has 16 bits, in a field of 32.
+unfoldable pub Vmcb-tableSlots : (field : Nat) (t : TableRegister) → List Vmcb-Slot
+Vmcb-tableSlots field t = [
+  record { offset = Vmcb.limit field; bytes = 2; value = Bits.zext 64 t.limit },
+  record { offset = Vmcb.limit field + 2; bytes = 2; value = 0 # 64 },
+  record { offset = Vmcb.base field; bytes = 8; value = t.base },
+]
+
+-- The bases of ES, CS, SS and DS have 32 bits. APM 2 Table B-2.
+unfoldable pub Vmcb-readBase : (v : Vmcb) (c : CpuModel) (field : Nat) → Bits 64
+Vmcb-readBase v c field =
+    let x = Vmcb.word v (Vmcb.base field) in
+    if field <ᵇ Vmcb.Save-fs then x &&& ~~~ high32 else CpuModel-signExtend c x
+
+unfoldable pub Vmcb-readRights : (v : Vmcb) (field : Nat) → Bits 16
+Vmcb-readRights v field =
+    let packed = Vmcb.word v (Vmcb.attrib field) in
+    Bits.slice packed 8 4 +++ 0 # 4 +++ Bits.slice packed 0 8
+
+-- A descriptor with the attributes of the field.
+unfoldable pub Vmcb-descriptor : (v : Vmcb) (field : Nat) → Descriptor
+Vmcb-descriptor v field = record { bits = Bits.zext 64 (Vmcb-readRights v field) <<< 40 }
+
+unfoldable pub Vmcb-readSystem : (v : Vmcb) (c : CpuModel) (field : Nat) → SystemSegment
+Vmcb-readSystem v c field = record {
+  selector = Selector-ofBits (Bits.slice v (8 * field) 16);
+  table = record { base = Vmcb-readBase v c field; limit = Bits.slice v (8 * Vmcb.limit field) 32 };
+  accessRights = Vmcb-readRights v field;
+}
+
+unfoldable pub Vmcb-readSegment : (v : Vmcb) (c : CpuModel) (field : Nat) → Segment
+Vmcb-readSegment v c field =
+    Virt-segment (Vmcb.word v field) (Vmcb-readBase v c field) (Vmcb.word v (Vmcb.limit field))
+      (Vmcb-readRights v field) (Descriptor.present (Vmcb-descriptor v field))
+
+unfoldable pub Vmcb-namesSystem : (v : Vmcb) (field : Nat) → Bool
+Vmcb-namesSystem v field =
+    Descriptor.present (Vmcb-descriptor v field) && Descriptor.isSystem (Vmcb-descriptor v field)
+
+-- A segment with a system type allows reads and writes.
+unfoldable pub Vmcb-readData : (v : Vmcb) (c : CpuModel) (field : Nat) → Segment
+Vmcb-readData v c field =
+    let s = Vmcb-readSegment v c field in
+    if ! Vmcb-namesSystem v field then s else record s {
+      kind =
+          SegmentKind.dataSegment (Bits.bit s.spareBits 14) true (Bits.field s.spareBits 2 2 == 1);
+    }
+
+unfoldable pub Vmcb-readTable : (v : Vmcb) (c : CpuModel) (field : Nat) → TableRegister
+Vmcb-readTable v c field = record {
+  base = Vmcb-readBase v c field;
+  limit = Bits.slice v (8 * Vmcb.limit field) 16;
+}

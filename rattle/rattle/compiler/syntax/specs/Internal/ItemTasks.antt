@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What is left to do in the open items, and why it ends.
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
+from Rattle.syntax.specs.Input use Input, joined, size
+from Rattle.syntax.specs.Internal.Cursor use Cursor, position
+from Rattle.syntax.specs.Internal.Nesting use unlimited
+from Rattle.syntax.specs.Internal.Productions use item, item_list_end, items_up_to, skip_item
+from Rattle.syntax.specs.Internal.Spans use Gap, gap_of, with_gap
+from Rattle.syntax.specs.Internal.State use
+    KeepsText, LeavesOpen, here, rest_len, stack_len, state_of
+from Rattle.syntax.specs.Internal.Steps use Mark, Rule, State, close, ◌>>◌
+from Rattle.syntax.specs.Positions use is_edge
+from Rattle.syntax.specs.Types.Parser use Parser
+from Rattle.syntax.specs.Types.ParserItemsItemTask use ItemTask
+from Rattle.syntax.types use form-Form as Form, parser-items-ItemTask as ItemTask-variants
+from RattleLemmas.Options use or_else
+from RattleLemmas.Tests use if◌then◌else◌
+from native.List use take
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, get_or, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- The end of `item_or_broken`, for an item that started at this mark and this text.
+abbrev pub recovery : Mark → Input → Rule
+recovery start rest deeper end =
+    if end.has_failed
+    then (skip_item end.unread >> close start Form.Broken) deeper
+        (record end { rest = rest; stack = take start end.stack; has_failed = false })
+    else end
+
+abbrev pub rule_of : ItemTask → Rule
+rule_of ItemTask-variants.Item = item
+rule_of (ItemTask-variants.Items closer limit _) = items_up_to limit closer
+rule_of ItemTask-variants.ListEnd = item_list_end
+rule_of (ItemTask-variants.Close start form) = close start.stack_len form
+rule_of (ItemTask-variants.Recover start checkpoint) = recovery start.stack_len checkpoint.rest
+
+abbrev pub resume : List ItemTask → State → State
+resume [] state = state
+resume (task ∷ later) state = resume later (rule_of task unlimited state)
+
+abbrev pub mark_of : ItemTask → Option Mark
+mark_of (ItemTask-variants.Close start _) = Some start.stack_len
+mark_of (ItemTask-variants.Recover start _) = Some start.stack_len
+mark_of _ = None
+
+abbrev pub gap_before : Mark → Cursor → Gap
+gap_before start checkpoint = record {
+  nodes = start;
+  start = checkpoint.read;
+  end = position checkpoint;
+}
+
+abbrev pub start_of : ItemTask → Option Gap
+start_of (ItemTask-variants.Close start _) = Some (gap_of start)
+start_of (ItemTask-variants.Recover start checkpoint) = Some (gap_before start.stack_len checkpoint)
+start_of _ = None
+
+abbrev pub starts_of : List ItemTask → List Gap
+starts_of [] = []
+starts_of (task ∷ later) = with_gap (start_of task) (starts_of later)
+
+abbrev pub KeepsNested : Parser → List ItemTask → Parser → List ItemTask → Type 0
+KeepsNested old before new after =
+    LeavesOpen (here old) old (starts_of before) new (starts_of after)
+
+abbrev pub first_mark : List ItemTask → ℕ
+first_mark [] = 0
+first_mark (task ∷ later) = get_or (mark_of task) (first_mark later)
+
+abbrev pub last_mark : List ItemTask → Option Mark
+last_mark [] = None
+last_mark (task ∷ later) = or_else (last_mark later) (mark_of task)
+
+-- How many of the nodes on the stack will stay as they are.
+abbrev pub kept : List ItemTask → (nodes : ℕ) → ℕ
+kept tasks nodes = get_or (last_mark tasks) nodes
+
+-- The most text that a recovery can go back to.
+abbrev pub longest : List ItemTask → ℕ
+longest [] = 0
+longest (ItemTask-variants.Recover _ checkpoint ∷ later) =
+    max (size checkpoint.rest) (longest later)
+longest (_ ∷ later) = longest later
+
+-- How many more lists can open inside these. Each list but the first has read a byte to open.
+abbrev pub room : Input → List ItemTask → ℕ
+room input [] = size input + 1
+room input (ItemTask-variants.Items _ _ _ ∷ later) = room input later - 1
+room input (_ ∷ later) = room input later
+
+abbrev pub IsSound : Input → ItemTask → (later : List ItemTask) → Type 0
+IsSound input (ItemTask-variants.Recover start checkpoint) later =
+    (checkpoint.input ≡ input)
+    × (size checkpoint.rest ≤ room input later)
+    × (is_edge (joined input) start.position ≡ true)
+    × (start.position ≡ position checkpoint)
+IsSound input (ItemTask-variants.Close start _) later = is_edge (joined input) start.position ≡ true
+IsSound input _ later = Unit
+
+abbrev pub AreSound : Input → List ItemTask → Type 0
+AreSound input [] = Unit
+AreSound input (task ∷ later) =
+    IsSound input task later × (first_mark later ≤ first_mark (task ∷ later)) × AreSound input later
+
+abbrev pub AreReady : List ItemTask → Parser → Type 0
+AreReady tasks parser =
+    AreSound parser.tokens.input tasks
+    × (first_mark tasks ≤ stack_len parser)
+    × (rest_len parser ≤ room parser.tokens.input tasks)
+
+-- It bounds the steps of one round of a list, but for the first.
+unfoldable pub round : (room : ℕ) → ℕ
+round zero = 0
+round (suc room) = 2 * MAX_FILE_BYTES * (round room + 1)
+
+abbrev pub rounds_of : ItemTask → ℕ
+rounds_of ItemTask-variants.Item = MAX_FILE_BYTES + 5
+rounds_of (ItemTask-variants.Items _ limit _) = limit
+rounds_of _ = 0
+
+abbrev pub load : Input → List ItemTask → ℕ
+load input [] = 0
+load input (task ∷ later) = rounds_of task * (round (room input later) + 1) + 1 + load input later
+
+-- A function does the start of the rule, and adds tasks for the rest.
+pub record Plans (rule : Rule) (spare rounds : ℕ) (old : Parser) (before : List ItemTask)
+    (new : Parser) (after : List ItemTask) : Type 0 where
+  pub text : KeepsText old new
+  pub tasks : new.tasks ≡ old.tasks
+  pub rest : max (rest_len new) (longest after) ≤ max (rest_len old) (longest before)
+  pub floor : kept before (stack_len old) ≤ kept after (stack_len new)
+  pub ready :
+      AreReady before old
+      → rest_len old ≤ room old.tokens.input before - spare
+      → AreReady after new
+        × (load old.tokens.input after
+            ≤ load old.tokens.input before + rounds * (round (room old.tokens.input before) + 1))
+  pub state : resume after (state_of new) ≡ resume before (rule unlimited (state_of old))
+
+-- For a list.
+abbrev pub Lists : Rule → (rounds : ℕ) → Parser → List ItemTask → Parser → List ItemTask → Type 0
+Lists rule = Plans rule 1
+
+-- For one that may open a list, and add this many tasks.
+abbrev pub Opens : Rule → (tasks : ℕ) → Parser → List ItemTask → Parser → List ItemTask → Type 0
+Opens rule tasks = Plans rule 0 (MAX_FILE_BYTES + tasks)
+
+abbrev pub Recovers : Mark → Input → (old new : Parser) → Type 0
+Recovers start rest old new =
+    KeepsText old new
+    × (new.tasks ≡ old.tasks)
+    × (rest_len new ≤ max (rest_len old) (size rest))
+    × (start ≤ stack_len new)
+    × (state_of new ≡ recovery start rest unlimited (state_of old))
+
+abbrev pub CanStart : ItemTask → Parser → Type 0
+CanStart task parser = (0 < rounds_of task) × (rest_len parser ≤ size parser.tokens.input)

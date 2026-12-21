@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The hash table of value numbering: what its rows hold, and what finding and adding do.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.specs.TheConstants use BLOCKS, REGS
+from Rattle.mid.types use Index, Inst, Operand, Reg-Type as Reg, Test-Type as Test, ThreeOp
+from Rattle.mid_flow.types use dom-Dom as Dom
+from Rattle.simplify.specs.TheConstants use
+    walk-tables-value_table-ENTRIES as ENTRIES, walk-tables-value_table-HALF_LINK as HALF_LINK
+from Rattle.simplify.types use
+    walk-tables-value_table-Change as Change, walk-tables-value_table-Entry as Entry,
+    walk-tables-value_table-Expr as Expr, walk-tables-value_table-Key as Key,
+    walk-tables-value_table-Loaded as Loaded, walk-tables-value_table-Table as Table
+from Rattle.walk_theory.specs.Facts use Fact, Holds, Names, is, loaded, never, tested
+from Rattle.walk_theory.specs.Leaves use Under
+from Rattle.wide_run.specs.Run use Mem
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+-- a row of the table, or what a row past the last one reads
+abbrev pub no_row : Entry
+no_row = record {
+  key = Key.Pure (Expr.Const 0);
+  value = Operand.Reg (record { id = 0 });
+  block = record { id = 0 };
+  next = 0;
+}
+
+abbrev pub row : Table → ℕ → Entry
+row t i = get_or t.entries i no_row
+
+-- a link ends the list or goes to a row below n
+abbrev pub Below : ℕ → ℕ → Type 0
+Below link n = link % HALF_LINK ≤ n
+
+abbrev pub Sized : Table → Type 0
+Sized t = (length t.buckets ≡ ENTRIES) × (length t.entries ≡ ENTRIES)
+
+pub record Tabled (t : Table) : Type 0 where
+  pub buckets : length t.buckets ≡ ENTRIES
+  pub entries : length t.entries ≡ ENTRIES
+  pub rows : t.nentries ≤ ENTRIES
+  pub some : 0 < t.nbuckets
+  pub most : t.nbuckets ≤ ENTRIES
+  -- a bucket leads to a row, and a row to an earlier one
+  pub heads : (i : ℕ) → i < t.nbuckets → Below (get_or t.buckets i 0) t.nentries
+  pub chains : (i : ℕ) → i < t.nentries → Below (row t i).next i
+
+-- the buckets and the rows stay
+pub record SameRows (t t' : Table) : Type 0 where
+  pub buckets : t'.buckets ≡ t.buckets
+  pub nbuckets : t'.nbuckets ≡ t.nbuckets
+  pub entries : t'.entries ≡ t.entries
+  pub nentries : t'.nentries ≡ t.nentries
+
+-- dominates may be asked of each row's block
+abbrev pub Spans : Dom → Table → Type 0
+Spans d t =
+    (i : ℕ)
+    → i < t.nentries
+    → ((row t i).block.id < BLOCKS)
+      × (get_or d.first (row t i).block.id 0 + get_or d.size (row t i).block.id 0 < 2 ^ 32)
+
+-- a block is above another in the tree of dominators
+abbrev pub DomAbove : Dom → Label → Label → Type 0
+DomAbove d a b =
+    (get_or d.first a.id 0 ≤ get_or d.first b.id 0)
+    × (get_or d.first b.id 0 < get_or d.first a.id 0 + get_or d.size a.id 0)
+
+-- what is found stands in a row under this key, in a block above
+abbrev pub Finds : Dom → Table → Key → Label → Option Operand → Type 0
+Finds d t key at Option.none = Unit {0}
+Finds d t key at (Option.some v) =
+    (i : ℕ) × (i < t.nentries)
+    × ((row t i).key ≡ key)
+    × ((row t i).value ≡ v)
+    × DomAbove d (row t i).block at
+
+-- a row in a block above gives this value
+abbrev pub Gives : Dom → Table → Operand → Label → Type 0
+Gives d t v at = (i : ℕ) × (i < t.nentries) × ((row t i).value ≡ v) × DomAbove d (row t i).block at
+
+-- what is read stands in the row under this version, in a block above
+abbrev pub LoadRead : Dom → Table → ℕ → ℕ → Label → Loaded → Type 0
+LoadRead d t i version at Loaded.None = Unit {0}
+LoadRead d t i version at (Loaded.From w a c v) =
+    ((row t i).key ≡ Key.Load w a c version) × ((row t i).value ≡ v) × DomAbove d (row t i).block at
+
+-- the rows stay, and a new one is added if there is room
+pub record Grows (t t' : Table) (key : Key) (value : Operand) (block : Label) : Type 0 where
+  pub more : t.nentries ≤ t'.nentries
+  pub kept : (i : ℕ) → i < t.nentries → row t' i ≡ row t i
+  pub added : (i : ℕ)
+      → t.nentries ≤ i
+      → i < t'.nentries
+      → ((row t' i).key ≡ key) × ((row t' i).value ≡ value) × ((row t' i).block ≡ block)
+
+-- the instruction that an expression stands for
+abbrev pub inst_of : Expr → Reg → Inst
+inst_of (Expr.Const bits) d = Inst.Move d (Operand.Imm bits)
+inst_of (Expr.Bin op s lhs rhs) d = Inst.Bin op s d lhs rhs
+inst_of (Expr.Un op s src) d = Inst.Un op s d src
+inst_of (Expr.Zext from src) d = Inst.Zext from d src
+inst_of (Expr.Sext from to src) d = Inst.Sext from to d src
+inst_of (Expr.Set test) d = Inst.Set test d
+inst_of (Expr.Lea addr) d = Inst.Lea d addr
+inst_of (Expr.Address at) d = Inst.Address d at
+inst_of (Expr.Float of) d = Inst.FloatBin of.op of.f d of.lhs of.rhs
+inst_of (Expr.Changed (Change.ToFloat f s) src) d = Inst.IntToFloat f s d src
+inst_of (Expr.Changed (Change.ToInt f s) src) d = Inst.FloatToInt f s d src
+inst_of (Expr.Changed (Change.ToFormat to) src) d = Inst.FloatToFloat to d src
+inst_of (Expr.Changed (Change.Negate f) src) d = Inst.FloatNeg f d src
+inst_of (Expr.Fused f a b c) d = Inst.Three (ThreeOp.Fma f) d a b c
+inst_of (Expr.Limb of false) d = Inst.Three (ThreeOp.Sum of.less) d of.a of.b of.c
+inst_of (Expr.Limb of true) d = Inst.Three (ThreeOp.Carry of.less) d of.a of.b of.c
+inst_of (Expr.Divided rest a b c) d = Inst.Three (ThreeOp.Divide rest) d a b c
+
+-- what a row says; a row of another shape says never, which no walk can show
+abbrev pub fact_of : Key → Operand → Fact
+fact_of (Key.Pure e) (Operand.Reg d) = is d.id (inst_of e d)
+fact_of (Key.Pure e) (Operand.Imm n) = never
+fact_of (Key.Load w a c v) o = loaded v o w a
+fact_of (Key.Divided op s lhs rhs) (Operand.Reg d) = is d.id (Inst.Div op s d lhs rhs)
+fact_of (Key.Divided op s lhs rhs) (Operand.Imm n) = never
+fact_of (Key.Chosen t y o) (Operand.Reg d) = is d.id (Inst.Select t d y o)
+fact_of (Key.Chosen t y o) (Operand.Imm n) = never
+fact_of (Key.Lanes op w c lhs rhs) (Operand.Reg d) = is d.id (Inst.Lanes op w d lhs rhs)
+fact_of (Key.Lanes op w c lhs rhs) (Operand.Imm n) = never
+fact_of (Key.Moved c src) (Operand.Reg d) = is d.id (Inst.Move d src)
+fact_of (Key.Moved c src) (Operand.Imm n) = never
+fact_of (Key.Outcome t) (Operand.Imm n) = tested t (cond (eqb n 0) false true)
+fact_of (Key.Outcome t) (Operand.Reg r) = never
+
+-- the fact holds wherever the facts do
+abbrev pub Tells : List Fact → Fact → Type 0
+Tells fs x =
+    (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Under fs area ρ ρ' ε m → Holds area ρ ρ' ε m x
+
+-- what the rows in blocks above `at` say follows from fs
+abbrev pub Rows : Dom → Table → Label → List Fact → Type 0
+Rows d t at fs =
+    (i : ℕ)
+    → i < t.nentries
+    → DomAbove d (row t i).block at
+    → Tells fs (fact_of (row t i).key (row t i).value)
+
+-- the index names a register that the tables of values have
+abbrev pub IsIndexed : Index → Type 0
+IsIndexed Index.None = Unit {0}
+IsIndexed (Index.Scaled r k) = r.id < REGS
+
+-- an outcome is 0 or 1, and what is known of a load's index can be read
+abbrev pub KeyFits : Key → Operand → Type 0
+KeyFits (Key.Outcome t) o = (o ≡ Operand.Imm 0) ⊎ (o ≡ Operand.Imm 1)
+KeyFits (Key.Pure e) o = Unit {0}
+KeyFits (Key.Load w a c v) o = IsIndexed a.index
+KeyFits (Key.Divided op s lhs rhs) o = Unit {0}
+KeyFits (Key.Chosen t y n) o = Unit {0}
+KeyFits (Key.Lanes op w c a b) o = Unit {0}
+KeyFits (Key.Moved c a) o = Unit {0}
+
+abbrev pub KeysFit : Table → Type 0
+KeysFit t = (i : ℕ) → i < t.nentries → KeyFits (row t i).key (row t i).value
+
+-- the test's outcome stands in a row of a block above, whatever it was
+abbrev pub Recorded : Dom → Table → Label → Test → Bool → Type 0
+Recorded d t at test b =
+    (i : ℕ) × (i < t.nentries) × ((row t i).key ≡ Key.Outcome test) × DomAbove d (row t i).block at

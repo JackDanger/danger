@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value stays where it is kept, unless its words or bytes change.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.flat_ir.specs.Meaning use State, is_as, number, value, word
+from Rattle.flat_ir.specs.Program use op_at
+use Rattle.flat_ir.specs.Words as Flat
+from Rattle.flat_ir.specs.Words use Word, number_in
+from Rattle.flat_ir.types use Kind
+from Rattle.flat_rules.specs.Holding use Stands
+from Rattle.flat_rules.specs.Reading.Data use
+    Datum, IsFound, IsKept, IsReached, Points, Regs, blank, is_float, memory, read_value,
+    read_variable, scalar, vector, words
+from Rattle.flat_rules.specs.Reading.Known use Run, base, start_of, stored, this, uses
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics.Synchronizing use still_public, still_stands
+from Rattle.o3_tracking.specs.Activation use setting
+from Rattle.wide_run.specs.Run use Bytes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Grows
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Options use ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use Byte, byte, uninit
+from RattleTables.View use Extends
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsLow : (address size : ℕ) → Type 0
+IsLow address size = 0 < size → address + size < 2 ^ 47
+
+mod _ (it : Run) where
+  -- What a byte stood for, it still stands for.
+  pub record IsLike (now later : MirState) (old new : Regs) : Type 0 where
+    pub memory : Grows (setting it.call) now.memory later.memory
+    pub tables : Extends now.tables.view later.tables.view
+    pub hiding : (id object : ℕ) → old.hiding id ≡ some object → new.hiding id ≡ some object
+    pub bases : (old.state.base ≡ base it) × (new.state.base ≡ base it)
+
+  -- The value is still there, if it was.
+  abbrev pub Stays : (old new : State) (index : ℕ) → Type 0
+  Stays old new index = (own : Word) → old.values index ≡ some own → new.values index ≡ some own
+
+  mod _ (old new : State) (index : ℕ) (bases : new.base ≡ old.base)
+      (stays : Stays old new index) where
+    pub value_stays : (own : Word)
+        → value it.program it.placement old index ≡ some own
+        → value it.program it.placement new index ≡ some own
+    value_stays own found =
+        by_test (eqb index 0) (λ first. rw first (rw first at found))
+          λ later. by_kind later (op_at it.program index).kind refl
+      where
+        by_kind :
+            eqb index 0 ≡ false
+            → (kind : Kind) → (op_at it.program index).kind ≡ kind
+            → value it.program it.placement new index ≡ some own
+        by_kind later Kind.Constant same = rw (later, same) (rw (later, same) at found)
+        by_kind later Kind.Frame same = rw (later, same, bases) (rw (later, same) at found)
+        by_kind later _ same = rw (later, same) (stays own (rw (later, same) at found))
+
+    pub word_stays : (own : Word)
+        → word it.program it.placement old index ≡ some own
+        → word it.program it.placement new index ≡ some own
+    word_stays own found =
+        by_test (is_as it.program it.placement false index)
+          (λ as_word. rw as_word (value_stays own (rw as_word at found)))
+          λ other. absurd (cc only (rw other at found))
+
+    pub number_stays : (width n : ℕ)
+        → number it.program it.placement old width index ≡ some n
+        → number it.program it.placement new width index ≡ some n
+    number_stays width _ found =
+        let (own, has, reads) =
+          bind_found (word it.program it.placement old index) (number_in width) found in
+        ap (λ held. held >>= number_in width) (word_stays own has) ∙ reads
+
+  reading_stays :
+      (now later : MirState) (old new : Regs) (bytes after : Bytes) (kind : Bool) (index : ℕ)
+      (own : Word)
+      → new.state.base ≡ old.state.base
+      → Stays old.state new.state index
+      → read_value (this it) it.program it.placement now old bytes kind index ≡ some own
+      → read_value (this it) it.program it.placement later new after kind index ≡ some own
+  reading_stays _ _ old new _ _ kind index own bases stays found =
+      by_test (is_as it.program it.placement kind index)
+        (λ suits.
+          rw suits (value_stays old.state new.state index bases stays own (rw suits at found)))
+        λ other. absurd (cc only (rw other at found))
+
+  mod _ {now later : MirState} {old new : Regs} (like : IsLike now later old new) where
+    pub stands_again : (own : Byte) (held : Flat.Byte)
+        → Stands (this it) old.hiding now own held
+        → Stands (this it) new.hiding later own held
+    stands_again uninit _ _ = tt
+    stands_again (byte _ provenance) _ (known, inl is_public) =
+        (known, inl (still_public (this it) now later like.memory like.tables provenance is_public))
+    stands_again (byte _ _) _ (known, inr (id, object, is_block, hides, marked)) =
+        (known, inr (id, object, is_block, like.hiding id object hides, marked))
+
+    mod _ (bytes after : Bytes) (address size : ℕ) where
+      -- The bytes at this address are as they were.
+      pub record AreUntouched (mark : Option ℕ) : Type 0 where
+        pub shared :
+            address + size < 2 ^ 47 → (i : ℕ) → i < size → after (address + i) ≡ bytes (address + i)
+        pub hidden : (object : ℕ)
+            → mark ≡ some object
+            → IsReached it.program it.placement (base it) object address size
+            → (i : ℕ) → i < size
+            → let offset = address - start_of it object + i in
+              new.state.hidden object offset ≡ old.state.hidden object offset
+
+      mod _ (May Then : (address size : ℕ) → Type 0) (image : Mir.Bytes) where
+        pub found_again : (mark : Option ℕ)
+            → (May address size → IsLow address size → Then address size)
+            → AreUntouched mark
+            → IsFound (this it) it.program it.placement now old bytes May mark address size image
+            → IsFound (this it) it.program it.placement later new after Then mark address size image
+        found_again _ may untouched (inl (can, shared)) = inl (may can shared.is_real,
+            record {
+              is_real = shared.is_real;
+              spells = λ i inside.
+                  rw (untouched.shared (shared.is_real (omega only inside)) i inside) (
+                    still_stands (this it) now later like.memory like.tables (image i) _
+                      (shared.spells i inside));
+            })
+        found_again _ _ untouched (inr (object, marked, hidden)) =
+            let reaches = rw like.bases.0 at hidden.reaches in
+            inr (object, marked,
+              record {
+                reaches = rw like.bases.1 reaches;
+                spells = λ i inside.
+                    rw (like.bases.1, untouched.hidden object marked reaches i inside)
+                      (stands_again (image i) _ (rw like.bases.0 at (hidden.spells i inside)));
+              })
+
+        abbrev pub StaysBehind : Datum → Type 0
+        StaysBehind place =
+            (pointer : ℕ)
+            → place ≡ memory pointer
+            → ((own : Word)
+                → word it.program it.placement old.state pointer ≡ some own
+                → word it.program it.placement new.state pointer ≡ some own)
+              × (May address size → IsLow address size → Then address size)
+              × ((mark : Option ℕ)
+                  → Points (this it) it.program it.placement now old bytes
+                      (word it.program it.placement old.state pointer) mark address
+                  → AreUntouched mark)
+
+        kept_again : (read again : Bool → ℕ → Option Word) (place : Datum)
+            → ((kind : Bool) (at : ℕ) (own : Word)
+                → uses it (stored place) size at
+                → read kind at ≡ some own
+                → again kind at ≡ some own)
+            → StaysBehind place
+            → IsKept
+                (this it)
+                it.program it.placement now old bytes May read place address size image
+            → IsKept
+                (this it)
+                it.program it.placement later new after Then again place address size image
+        kept_again _ _ (scalar form at) same _ (own, has, (spells, extended, short)) = (own,
+            same (is_float form) at own refl has,
+            (λ i inside. stands_again (image i) _ (spells i inside), extended, short))
+        kept_again _ _ (vector at) same _ (own, has, (spells, short)) = (own,
+            same true at own refl has, (λ i inside. stands_again (image i) _ (spells i inside),
+            short))
+        kept_again _ _ (words at) same _ (all, has, spells) = (all,
+            λ index inside. same _ (at index) _ (index, inside, refl) (has index inside),
+            λ i inside. stands_again (image i) _ (spells i inside))
+        kept_again _ _ (memory pointer) _ behind (mark, (own, has, reads, target), found) =
+            let (same, may, untouched) = behind pointer refl in
+            (mark, (own, same own has, reads, target),
+              found_again mark may (untouched mark (own, has, reads, target)) found)
+        kept_again _ _ blank _ _ each = each
+
+        pub held_again : (place : Datum)
+            → ((at : ℕ) → uses it (stored place) size at → Stays old.state new.state at)
+            → StaysBehind place
+            → IsKept
+                (this it)
+                it.program it.placement now old bytes May
+                (read_value (this it) it.program it.placement now old bytes)
+                place address size image
+            → IsKept
+                (this it)
+                it.program it.placement later new after Then
+                (read_value (this it) it.program it.placement later new after)
+                place address size image
+        held_again place same = kept_again _ _ place λ kind at own used.
+            reading_stays now later old new bytes after kind at own
+              (like.bases.1 ∙ sym like.bases.0) (same at used)
+
+        pub stored_again : (place : Datum)
+            → ((at : ℕ)
+                → uses it (stored place) size at
+                → new.state.variables at ≡ old.state.variables at)
+            → StaysBehind place
+            → IsKept
+                (this it)
+                it.program it.placement now old bytes May
+                (read_variable (this it) it.program it.placement now old bytes)
+                place address size image
+            → IsKept
+                (this it)
+                it.program it.placement later new after Then
+                (read_variable (this it) it.program it.placement later new after)
+                place address size image
+        stored_again place same =
+            kept_again (read_variable (this it) it.program it.placement now old bytes)
+              (read_variable (this it) it.program it.placement later new after) place
+              (elim [
+                | true ↦ λ at _ used found. rw (same at used) found
+                | false ↦ λ at _ used found. rw (same at used) found
+              ])

@@ -1,0 +1,657 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An index of the impls that a crate knows.
+
+ghost { from Rattle.traits.specs.Assumptions use HasAsked };
+ghost { from Rattle.types.specs.Arity use HasChild };
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTypes, IsClosed };
+ghost { from Rattle.types.specs.Known use IsImplIn, IsIn, Mentions };
+ghost { from Rattle.types.specs.Closure.Mentions use sort_of };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from Rattle.types.types use closed-Sort as Sort, head-Head as Head };
+ghost { from RattleLemmas.Options use IfSome, OnSome };
+
+use crate::bounds::{first_part, trait_in};
+use crate::built_in::{Rule, rules};
+use crate::solver::Asked;
+use crate::spines::{Branch, IN_ARGUMENT, IN_SELF, OPEN, Spine};
+use crate::unclosed::entries_of;
+use base::{ItemId, KeyFilter, SmallVec};
+use limits::MAX_SCANNED_IMPLS;
+use parallel::{Shards, cheap_tasks};
+use pool::Pool;
+use std::sync::Arc;
+use types::proved::Inference;
+use types::{
+    Head, IdLists, Item, ItemKind, Items, LangItem, Library, Parameter, Scalar, SharedLists, Sort,
+    Table, Ty,
+};
+use walk::Members;
+
+/// Each lookup is by one key, which hashes a trait and the head of `Self`. Two traits' keys can
+/// collide, so every reader has to compare an entry's trait. For one trait, the key decides the head.
+#[derive(Drop)]
+pub struct Impls {
+    lists: Shards<IdLists>,
+    rules: Vec<(ItemId, Rule)>,
+    fallbacks: Vec<(ItemId, Fallback)>,
+    /// Whether any impl is listed under `WIDE`. Most crates have none.
+    has_wide: bool,
+    asked: KeyFilter,
+}
+
+/// One of core's blanket impls, which serves only a type that has no other.
+#[derive(Clone, Copy)]
+pub(crate) struct Fallback {
+    lang: LangItem,
+    needs: ItemId,
+}
+
+impl Fallback {
+    pub(crate) fn item<'a>(&self, items: &'a Items) -> Option<&'a Item>
+        requires { IsClosed items.now }
+        ensures { IfSome result (λ it. IsIn items.now it.now) }
+    {
+        Some(items.known(items.known_lang(self.lang)?))
+    }
+
+    pub(crate) fn id(&self, items: &Items) -> Option<ItemId> {
+        items.lang(self.lang)
+    }
+
+    /// The trait that it needs `Self` to implement.
+    pub(crate) fn needs(&self) -> ItemId {
+        self.needs
+    }
+}
+
+/// These two stand for any type, and for any type that a number could have.
+pub(crate) const ANY: Head = Head::Parameter(0);
+
+const NUMBER: Head = Head::Unknown(0);
+/// All function pointers have one key.
+pub(crate) const ANY_FUNCTION: Head = Head::Function {
+    binds: 0,
+    is_unsafe: false,
+};
+/// This key lists no impls, but the traits in the bounds of the trait's impls. No reader can check those.
+/// But for one head the key decides the trait, so a collision can add only impls, which lead to no trait.
+const NEEDS: Head = Head::DynTable;
+/// This one lists the impls that have a `?Sized` parameter.
+const WIDE: Head = Head::Binding(0);
+/// This one lists those for `str` and for slices.
+const UNSIZED: Head = Head::Binding(1);
+/// And this one lists the named impls, which are under no other key.
+const NAMED: Head = Head::Binding(2);
+
+impl Impls {
+    pub fn new(items: &Items) -> Self {
+        let mut impls = Impls::of_libraries(items);
+        impls.add_in_order(items.added());
+        impls
+    }
+
+    pub fn in_parallel(items: &Items, pool: &Pool) -> Self {
+        let mut impls = Impls::of_libraries(items);
+        impls.add_all(items.added(), pool);
+        impls
+    }
+
+    /// The same, where `below` has the impls of all the libraries but `others`.
+    pub fn above(below: &SharedLists, others: &[Arc<Library>], items: &Items, pool: &Pool) -> Self {
+        let mut impls = Impls::with_libraries(below.shards(items.shard_count()), others, items);
+        impls.add_all(items.added(), pool);
+        impls
+    }
+
+    fn of_libraries(items: &Items) -> Self {
+        Impls::with_libraries(Shards::new(items.shard_count()), items.libraries(), items)
+    }
+
+    fn with_libraries(
+        mut lists: Shards<IdLists>,
+        libraries: &[Arc<Library>],
+        items: &Items,
+    ) -> Self {
+        let mut count = 0usize;
+        for library in libraries {
+            count = count.saturating_add(library.impls().len());
+        }
+
+        lists.reserve(count);
+        for library in libraries {
+            library.impls().add_to(&mut lists);
+        }
+        Impls {
+            lists,
+            rules: rules(items),
+            fallbacks: fallbacks(items),
+            has_wide: false,
+            asked: KeyFilter::none(),
+        }
+    }
+
+    /// Whether a type with this id would be filed with some other head. Such a type has to be refused.
+    pub fn is_reserved(id: ItemId) -> bool {
+        id.to_bits() < FIRST_NAMED_CODE
+    }
+
+    /// What a [`types::Library`] of these items needs.
+    pub fn entries_of(items: &[Item]) -> Vec<(ItemId, ItemId)> {
+        entries_of(items)
+    }
+
+    /// For an impl that isn't a lang item.
+    pub fn add(&mut self, item: &Item) {
+        self.add_in_order(&vec![item.clone()]);
+    }
+
+    /// It takes each key that is looked up from now on.
+    pub fn record_in(&mut self, asked: &KeyFilter) {
+        self.asked = asked.clone();
+    }
+
+    pub fn remove(&mut self, item: &Item) {
+        let mut entries = Vec::new();
+        push_entries(item, &mut entries);
+        for (key, id) in entries {
+            // Other impls of the trait may have an entry that names a trait.
+            if id == item.id() {
+                self.lists.of_mut(key).remove(key, id);
+            }
+        }
+    }
+
+    pub fn add_all(&mut self, items: &[Item], pool: &Pool) {
+        let entries = pool.map(&cheap_tasks(pool, items), |task| entries_of(task));
+        self.lists.extend(pool, 0, &parallel::slices(&entries));
+        self.has_wide = !self.get(any_wide_key()).is_empty();
+    }
+
+    fn add_in_order(&mut self, items: &[Item]) {
+        for (key, id) in entries_of(items) {
+            self.lists.of_mut(key).insert(key, id);
+        }
+        self.has_wide = !self.get(any_wide_key()).is_empty();
+    }
+
+    /// The trait's impls for this head, and any whose key collides. An unknown is a number.
+    #[inline(always)]
+    pub fn for_head(&self, trait_id: ItemId, head: Head) -> &[ItemId] {
+        match head {
+            Head::Parameter(_) => &[],
+            _ => self.get(key_of(trait_id, head)),
+        }
+    }
+
+    /// Those of `for_head` that could fit a bound, and maybe others. `room` starts empty.
+    #[inline]
+    pub(crate) fn for_bound<'r>(
+        &'r self,
+        inference: &Inference,
+        asked: &Asked,
+        head: Head,
+        room: &'r mut Vec<ItemId>,
+    ) -> &'r [ItemId]
+        requires { HasAsked inference.now.table asked.now }
+    {
+        let all = self.for_head(asked.trait_id, head);
+        if all.len() <= MAX_SCANNED_IMPLS || matches!(head, Head::Unknown(_)) {
+            return all;
+        }
+        let in_self = Spine::inferred(inference, inference.children(asked.self_ty).first());
+        let in_argument = match asked.whole {
+            Some(bound) => Spine::inferred(inference, inference.children(bound).get(1)),
+            None => Spine::open(),
+        };
+        self.narrowed(
+            all,
+            Branch::new(asked.trait_id, head),
+            (&in_self, &in_argument),
+            room,
+        )
+    }
+
+    /// Those of `for_head` whose trait's first argument may fit an unknown as it is, in the same order.
+    /// A collision may add others, or repeats.
+    pub(crate) fn open_in_argument(&self, trait_id: ItemId, head: Head) -> &[ItemId] {
+        let root = Branch::new(trait_id, head);
+        self.get(root.below(IN_ARGUMENT).below(OPEN).key())
+    }
+
+    /// The same for an impl's header.
+    pub(crate) fn for_header<'r>(
+        &'r self,
+        trait_id: ItemId,
+        table: &Table,
+        header: Ty,
+        room: &'r mut Vec<ItemId>,
+    ) -> &'r [ItemId]
+        requires has { Has table.now header }
+        requires subject { HasChild table.now header }
+    {
+        let head = table.head_at(first_part(table, header));
+        let (all, root) = (self.for_head(trait_id, head), Branch::new(trait_id, head));
+        if all.len() <= MAX_SCANNED_IMPLS {
+            return all;
+        }
+        let (in_self, in_argument) = spines_of(table, header);
+        self.narrowed(all, root, (&in_self, &in_argument), room)
+    }
+
+    #[inline(never)]
+    fn narrowed<'r>(
+        &self,
+        all: &'r [ItemId],
+        root: Branch,
+        spines: (&Spine, &Spine),
+        room: &'r mut Vec<ItemId>,
+    ) -> &'r [ItemId] {
+        let (by_self, by_argument) = (
+            spines.0.keys(root.below(IN_SELF)),
+            spines.1.keys(root.below(IN_ARGUMENT)),
+        );
+        let keys = if self.count(by_self.as_slice()) < self.count(by_argument.as_slice()) {
+            by_self.as_slice()
+        } else {
+            by_argument.as_slice()
+        };
+        if keys.is_empty() {
+            return all;
+        }
+
+        let mut members = Members::new();
+        for &it in keys {
+            add_new(room, &mut members, self.get(it));
+        }
+        room.as_slice()
+    }
+
+    fn count(&self, keys: &[ItemId]) -> usize {
+        let mut count = if keys.is_empty() { usize::MAX } else { 0 };
+        for &key in keys {
+            count = count.saturating_add(self.get(key).len());
+        }
+        count
+    }
+
+    pub(crate) fn blanket(&self, trait_id: ItemId) -> &[ItemId] {
+        self.get(key_of(trait_id, ANY))
+    }
+
+    pub(crate) fn named(&self, trait_id: ItemId) -> &[ItemId] {
+        self.get(key_of(trait_id, NAMED))
+    }
+
+    #[inline(always)]
+    pub(crate) fn wide(&self, trait_id: ItemId) -> &[ItemId] {
+        if self.has_wide {
+            self.get(key_of(trait_id, WIDE))
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether the trait has an impl for `str` or for slices.
+    pub(crate) fn has_for_unsized(&self, items: &Items, trait_id: ItemId) -> bool {
+        for &id in self.get(key_of(trait_id, UNSIZED)) {
+            if let Some(item) = items.find(id)
+                && matches!(item.kind(), ItemKind::Impl(it) if it.unsized_trait() == Some(trait_id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the trait has an impl for this head.
+    pub fn has_for_head(&self, items: &Items, trait_id: ItemId, head: Head) -> bool
+        requires { IsClosed items.now }
+    {
+        any_implements(items, self.for_head(trait_id, head), trait_id)
+    }
+
+    pub(crate) fn has_blanket(&self, items: &Items, trait_id: ItemId) -> bool
+        requires { IsClosed items.now }
+    {
+        any_implements(items, self.blanket(trait_id), trait_id)
+    }
+
+    /// Whether solving one trait by its impls can lead to a goal of the other.
+    pub(crate) fn leads_to(&self, from: ItemId, to: ItemId) -> bool {
+        let mut seen = SmallVec::from_slice(self.get(key_of(from, NEEDS)));
+        let (mut position, mut members) = (0, Members::new());
+        while let Some(&current) = seen.as_slice().get(position) {
+            for &needed in self.get(key_of(current, NEEDS)) {
+                if !members.contains(seen.as_slice(), needed) {
+                    seen.push(needed);
+                }
+            }
+            position += 1;
+        }
+        seen.as_slice().contains(&to)
+    }
+
+    /// The rule of the language that also gives witnesses of this trait.
+    pub(crate) fn rule(&self, trait_id: ItemId) -> Option<Rule> {
+        for &(id, rule) in &self.rules {
+            if id == trait_id {
+                return Some(rule);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn fallback(&self, trait_id: ItemId) -> Option<&Fallback> {
+        for (id, fallback) in &self.fallbacks {
+            if *id == trait_id {
+                return Some(fallback);
+            }
+        }
+        None
+    }
+
+    fn get(&self, key: ItemId) -> &[ItemId] {
+        self.asked.note(key);
+        self.lists.of(key).get(key)
+    }
+}
+
+pub(crate) fn push_entries(item: &Item, entries: &mut Vec<(ItemId, ItemId)>) {
+    if let ItemKind::Impl(it) = item.kind()
+        && let Some(trait_id) = it.unsized_trait()
+        && !item.is_impl_for_dyn()
+    {
+        entries.push((key_of(trait_id, UNSIZED), item.path().id()));
+    }
+
+    let table = item.own_table();
+    if let ItemKind::Impl(it) = item.kind()
+        && let Some(bound) = it.implements()
+        && let Some(trait_id) = trait_in(table.head_at(bound))
+        && !is_fallback(item)
+    {
+        if item.is_named_impl() {
+            return entries.push((key_of(trait_id, NAMED), item.path().id()));
+        }
+        let head = match table.head_at(it.self_ty()) {
+            Head::Part(_) => ANY,
+            Head::Parameter(_) if is_for_function_pointers(item) => ANY_FUNCTION,
+            other => other,
+        };
+        let id = item.path().id();
+        entries.push((key_of(trait_id, head), id));
+        // Readers add the blanket impls to a spine's, and mustn't get one twice.
+        if !matches!(head, Head::Parameter(_)) {
+            let root = Branch::new(trait_id, head);
+            let (in_self, in_argument) = spines_of(table, bound);
+            in_self.file(root.below(IN_SELF), id, entries);
+            in_argument.file(root.below(IN_ARGUMENT), id, entries);
+        }
+        if let Head::Scalar(Scalar::Int(_) | Scalar::Float(_)) = head {
+            entries.push((key_of(trait_id, NUMBER), item.path().id()));
+        }
+        if !item.generics().maybe_sized().is_empty() {
+            entries.push((key_of(trait_id, WIDE), item.path().id()));
+            // An impl goes only under keys of its own trait.
+            entries.push((any_wide_key(), trait_id));
+        }
+
+        for parameter in item.generics().parameters() {
+            if let Parameter::Witness(needed) = parameter
+                && let Some(other) = trait_in(table.head_at(*needed))
+            {
+                entries.push((key_of(trait_id, NEEDS), other));
+            }
+        }
+    }
+}
+
+/// Those of the first child of a header's `Self`, and of its trait's first argument. A parameter may
+/// have any child.
+fn spines_of(table: &Table, header: Ty) -> (Spine, Spine)
+    requires { Has table.now header }
+{
+    let in_self = match table.children_at(header).first() {
+        Some(&subject) if !matches!(table.head_at(subject), Head::Parameter(_)) => Spine::written(
+            table,
+            table.children_at(subject).first(),
+        ),
+        _ => Spine::open(),
+    };
+    let argument = match table.children_at(header).get(1) {
+        Some(it) if !matches!(table.head_at(*it), Head::Binding(_)) => Some(it),
+        _ => None,
+    };
+    (in_self, Spine::written(table, argument))
+}
+
+/// The bound that an entry of the index implements, unless the entry is there by a collision.
+pub(crate) fn header_for(item: &Item, trait_id: ItemId) -> Option<Ty>
+    requires { HasItsTypes item.now }
+    ensures has { HasAny item.now.table result }
+    ensures subject { IfSome result (HasChild item.now.table) }
+    ensures sort { OnSome result (sort_of item.now.kind ≡ Sort.Impl) }
+{
+    match implemented(item) {
+        Some((own, header)) if own == trait_id => Some(header),
+        _ => None,
+    }
+}
+
+/// An entry of the index with its header, if it is an impl of this trait among these items.
+#[inline]
+pub(crate) fn candidate<'a>(
+    items: &'a Items,
+    id: ItemId,
+    trait_id: ItemId,
+) -> Option<(&'a Item, Ty)>
+    requires { IsClosed items.now }
+    ensures {
+        IfSome result (λ it.
+          (it.0.now.path.id ≡ id)
+          × IsImplIn items.now it.0.now
+          × Has it.0.now.table it.1
+          × HasChild it.0.now.table it.1)
+    }
+{
+    let item = items.find_known(id)?;
+    Some((item, header_for(item, trait_id)?))
+}
+
+fn any_implements(items: &Items, ids: &[ItemId], trait_id: ItemId) -> bool
+    requires { IsClosed items.now }
+{
+    for &id in ids {
+        if candidate(items, id, trait_id).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first entries that are impls of this trait.
+pub(crate) fn of_trait(
+    items: &Items,
+    ids: &[ItemId],
+    trait_id: ItemId,
+    most: usize,
+) -> SmallVec<ItemId>
+    requires { IsClosed items.now }
+{
+    let mut found = SmallVec::new();
+    for &id in ids {
+        if found.len() == most {
+            break;
+        }
+        if candidate(items, id, trait_id).is_some() {
+            found.push(id);
+        }
+    }
+    found
+}
+
+/// Spines' keys can collide, and a repeated impl would look like two.
+fn add_new(found: &mut Vec<ItemId>, members: &mut Members<ItemId>, ids: &[ItemId]) {
+    for &id in ids {
+        if !members.contains(found.as_slice(), id) {
+            found.push(id);
+        }
+    }
+}
+
+/// Heads with no name have the first codes, and spines the next.
+const FIRST_SPINE_CODE: u64 = 0x80_0000;
+
+const FIRST_NAMED_CODE: u64 = 0x100_0000;
+
+/// This is never the key of a head for the same trait. Function pointers have the odd codes to
+/// themselves, since the header of an impl for `F: FnPtr` would fit a type with any other head.
+pub(crate) fn key_of_spine(trait_id: ItemId, is_function: bool, hash: u64) -> ItemId {
+    let code = FIRST_SPINE_CODE | ((hash / 0x200_0000_0000) & !1) | is_function as u64;
+    key_of(trait_id, Head::Named(ItemId::from_bits(code)))
+}
+
+/// It lists traits too, but is the `NEEDS` key only of a reserved id.
+fn any_wide_key() -> ItemId {
+    key_of(ItemId::from_bits(0), WIDE)
+}
+
+pub(crate) fn key_of(trait_id: ItemId, head: Head) -> ItemId {
+    let code = match head {
+        Head::Named(id) => id.to_bits(),
+        Head::Parameter(_) => 1,
+        Head::Unknown(_) => 2,
+        Head::Never => 3,
+        Head::Function { .. } => 4,
+        Head::Array => 5,
+        Head::MaybeUninit => 6,
+        Head::Tuple => 7,
+        Head::Dyn => 8,
+        Head::Scalar(Scalar::Unit) => 9,
+        Head::Scalar(Scalar::Bool) => 10,
+        Head::Scalar(Scalar::Char) => 13,
+        Head::Scalar(Scalar::Int(int)) => 0x100 | int as u64,
+        Head::Scalar(Scalar::Float(format)) => 0x200 | format as u64,
+        Head::Scalar(Scalar::MaybeNan(format)) => 0x300 | format as u64,
+        Head::Reference(access) => 0x400 | access as u64,
+        Head::Pointer { is_mutable } => 0x500 | is_mutable as u64,
+        Head::DynTable => 12,
+        Head::Binding(0) => 14,
+        Head::Binding(1) => 15,
+        Head::Binding(_) => 16,
+        // No impl is for one of these.
+        _ => 11,
+    };
+    // A small code goes in the first bits, so that a trait's keys aren't close together.
+    ItemId::from_bits(trait_id.to_bits().rotate_left(32) ^ code.rotate_right(12))
+}
+
+fn fallbacks(items: &Items) -> Vec<(ItemId, Fallback)> {
+    let all = [
+        (LangItem::Clone, LangItem::CloneForCopy, LangItem::Copy),
+        (
+            LangItem::LoosePartialEq,
+            LangItem::LooseByPartialEq,
+            LangItem::PartialEq,
+        ),
+        (LangItem::LooseEq, LangItem::LooseByEq, LangItem::Eq),
+        (
+            LangItem::LoosePartialOrd,
+            LangItem::LooseByPartialOrd,
+            LangItem::PartialOrd,
+        ),
+        (LangItem::LooseOrd, LangItem::LooseByOrd, LangItem::Ord),
+        (LangItem::LooseHash, LangItem::LooseByHash, LangItem::Hash),
+        (LangItem::From, LangItem::BoxFromError, LangItem::FromSized),
+        (LangItem::Into, LangItem::IntoByFrom, LangItem::From),
+        (LangItem::FnMut, LangItem::FnMutForFn, LangItem::Fn),
+        (LangItem::FnOnce, LangItem::FnOnceForFnMut, LangItem::FnMut),
+        (
+            LangItem::Pattern,
+            LangItem::PatternForClosure,
+            LangItem::FnMut,
+        ),
+        (
+            LangItem::IntoIterator,
+            LangItem::IntoIteratorForIterator,
+            LangItem::Iterator,
+        ),
+    ];
+
+    let mut fallbacks = Vec::new();
+    for (of_trait, by_impl, from_trait) in all {
+        if let (Some(trait_id), Some(_), Some(needs)) = (
+            items.lang(of_trait),
+            items.lang(by_impl),
+            items.lang(from_trait),
+        ) {
+            fallbacks.push((
+                trait_id,
+                Fallback {
+                    lang: by_impl,
+                    needs,
+                },
+            ));
+        }
+    }
+    fallbacks
+}
+
+/// These overlap nothing. For `Drop` the solver uses its own rule, and elaboration names the impl.
+pub(crate) fn is_fallback(item: &Item) -> bool {
+    matches!(
+        item.lang(),
+        Some(
+            LangItem::DropForCopy
+                | LangItem::DropForMut
+                | LangItem::CloneForCopy
+                | LangItem::LooseByPartialEq
+                | LangItem::LooseByEq
+                | LangItem::LooseByPartialOrd
+                | LangItem::LooseByOrd
+                | LangItem::LooseByHash
+                | LangItem::BoxFromError
+                | LangItem::IntoByFrom
+                | LangItem::FnMutForFn
+                | LangItem::FnOnceForFnMut
+                | LangItem::PatternForClosure
+                | LangItem::IntoIteratorForIterator
+        )
+    )
+}
+
+/// These are for any `F: FnPtr`. They are filed with function pointers, so no other type's search meets them.
+fn is_for_function_pointers(item: &Item) -> bool {
+    matches!(
+        item.lang(),
+        Some(
+            LangItem::DebugForFnPtr
+                | LangItem::PointerForFnPtr
+                | LangItem::PartialEqForFnPtr
+                | LangItem::EqForFnPtr
+                | LangItem::PartialOrdForFnPtr
+                | LangItem::OrdForFnPtr
+                | LangItem::HashForFnPtr
+        )
+    )
+}
+
+/// The trait and the bound of an item that is an impl of a trait.
+pub(crate) fn implemented(item: &Item) -> Option<(ItemId, Ty)>
+    requires { HasItsTypes item.now }
+    ensures sort { OnSome result (sort_of item.now.kind ≡ Sort.Impl) }
+    ensures mentioned { IfSome result (λ it. Mentions item.now.table (Head.Bound true 0 it.0)) }
+    ensures has { IfSome result (λ it. Has item.now.table it.1) }
+    ensures subject { IfSome result (λ it. HasChild item.now.table it.1) }
+{
+    let ItemKind::Impl(it) = item.kind() else {
+        return None;
+    };
+    let bound = it.implements()?;
+    match item.table().head_at(bound) {
+        Head::Bound { trait_id, .. } => Some((trait_id, bound)),
+        _ => None,
+    }
+}

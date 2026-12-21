@@ -1,0 +1,465 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The processor does what `Executes` says of each line.
+
+from Prim.Native.Nat use bit_and, max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Label as Bound, label_address
+from Rattle.assembler.specs.Follows use AllPass, Allows
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Lemmas.Running use
+    From, IsValidWorld, assume_valid, assume_words, call_ends_low, forget_instruction, has_aborted,
+    has_faulted, label_is_low, pass_reserves, rights_of, run, run_branch, run_call, run_jump,
+    run_jump_out, run_load_address, same_address, set_register-same, symbol_is_low
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use
+    Core, compared, effective, execute, push, set_flags, set_register, source_access, source_word
+from Rattle.assembler.types use Lea, Mem, Mov, Rax, Rdx, Rsp
+from Rattle.object.types use Overflow, Runtime, Settings, Table
+from Rattle.table_listings.types use Emit, FindSettings
+from Rattle.tables.specs.Lemmas.Running.Matching use
+    CanRead, Entry, Goes, Grown, HasBytes, activation, both_grown, has_number, is_a_cache, is_sound,
+    own_is_writable, reads_constant, reads_fixed, reads_own, storing, world_with
+from Rattle.tables.specs.Lemmas.Running.Shared use
+    Site, placement_of, run_exchange, run_naming_read, still_has_bytes
+from Rattle.tables.specs.Lemmas.Running.Words use
+    HasRegisters, after_dividing, assigning, changed_twice, displaced, exactly, is_line, is_place,
+    is_source, larger, renamed, tests_opposite, unwrapped, wrapped_and, wrapped_difference,
+    wrapped_product, wrapped_sum, wrapped_twice
+from Rattle.tables.specs.Linking use HasConstant
+from Rattle.tables.specs.Listings use AreListed, address_at, expanded, operand_of, physical
+from RattleFunction.Operations use HasFaulted, IsOverflowing, is_writable
+from RattleLanguage.Bytes use range
+from RattleLanguage.Syntax use stack_overflow, table_overflow
+from RattleMachine.Machine use runs_out
+from RattleTableAssembly.Assembly use
+    Label, Line, Offset, Register, Source, add, arithmetic, call_procedure, compare_swap, divide,
+    immediate, jump, jump_to_abort, jump_unless, keep_larger, keep_low, label, load_built_in,
+    load_cache, load_cache_size, load_entry, load_limit, load_overflow, load_shared, load_target,
+    mask, memory_at, move, move_large, multiply, out_of_room, rax, rdx, register, ret, rsp,
+    scramble, shift_right, store, subtract, up
+from RattleTableAssembly.Machine use
+    Calculates, Executes, Points, Predicate, Registers, Rules, Stack, Supplies, changed
+from RattleTableAssembly.Proofs.Registers use
+    changed-other, changed-same, quotient_fits, remainder_fits
+from RattleTableRuntime.Language use type_depth
+from RattleTableRuntime.Meaning use Fails, Holds, limits_of
+from RattleTables.Proofs.Numbers use number_fits
+from RattleTables.Stored use Tables
+from native.Bits use bit_and-two-pow-sub-one
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Entry) (site : Site it) (bound : Label → Bound) (labels : Label → ℕ)
+    (are_labels : (name : Label) → labels name ≡ label_address (placement_of it site) (bound name))
+    (to : ℕ) (Next : Predicate)
+    (goes_on : (now : Registers) (stack : Stack) (tables : Tables)
+      → Next now stack tables
+      → Goes it to now stack tables)
+    (now : Registers) (stack : Stack) (tables : Tables) (s : Core)
+    (has : HasRegisters it.start.register now s.register) (has_bytes : HasBytes it stack s.bytes)
+    (grown : Grown it.host it.world.tables tables)
+    (valid : IsValidWorld (world_with it tables) s.bytes) where
+  ends : {later : Registers} {words : Stack} {after : Tables} {pc : ℕ} {t : Core}
+      → to ≡ pc
+      → HasRegisters it.start.register later t.register
+      → HasBytes it words t.bytes
+      → Grown it.host it.world.tables after
+      → Next later words after
+      → From it.goal (world_with it after) pc t
+  ends {later} {words} {after} {t} same registers bytes since holds =
+      same_address same ((goes_on later words after holds).on t registers bytes since).1
+
+  with_junk : (junk : ℕ)
+      → junk < 2 ^ 64
+      → HasRegisters it.start.register (changed now rax junk) (set_register Rax junk s).register
+  with_junk junk fits = assigning has rax junk junk omega (unwrapped _ _ refl fits)
+
+  is_address : (base : Register) (offset : Offset) (address : ℕ)
+      → is_place base offset ≡ true
+      → Points (now base) offset address
+      → address < 2 ^ 64
+      → effective (address_at base offset) s ≡ address
+  is_address base offset address fits points small =
+      displaced _ (now base) offset address (has.each base (grind_qf only fits))
+        (grind_qf only fits) points small
+
+  reads_at : {count address n : ℕ} (base : Register) (offset : Offset)
+      → is_place base offset ≡ true
+      → Points (now base) offset address
+      → CanRead it tables s.bytes count address n
+      → CanRead it tables s.bytes count (effective (address_at base offset) s) n
+  reads_at {count} {address} {n} base offset fits points read =
+      subst⁻¹ (λ a. CanRead it tables s.bytes count a n)
+        (is_address base offset address fits points (omega only read.is_allowed.is_low)) read
+
+  supplied : (source : Source) (Then : ℕ → Type 0)
+      → is_source source ≡ true
+      → Supplies (activation it) source Then now stack tables
+      → (n : ℕ) × Then n
+        × (source_word (operand_of source) s ≡ n % 2 ^ 64)
+        × Allows (rights_of (world_with it tables)) (source_access (operand_of source) s)
+  supplied (register from) Then fits holds =
+      (now from, holds, has.each from (grind_qf only fits), tt)
+  supplied (immediate n) Then fits holds = (n, holds, unwrapped n n refl (grind_qf only fits), tt)
+  supplied (memory_at base offset) Then fits (address, n, points, there, holds) =
+      let found : CanRead it tables s.bytes 8 address n = elim there [
+        | inl own ↦
+            subst (CanRead it tables s.bytes 8 address) own.1
+              (reads_own it tables has_bytes address own.0)
+        | inr fixed ↦ reads_fixed it (is_a_cache it grown) valid has_bytes address n fixed
+      ] in
+      let read = reads_at base offset fits points found in
+      (n, holds, unwrapped _ n read.value (subst (◌< 2 ^ 64) read.value (load-lt 8 _ _)),
+        read.is_allowed)
+
+  loads_setting : (r : Register) (offset address n from : ℕ)
+      → is_place r (up offset) ≡ true
+      → address ≡ it.linked.address (Runtime Settings) + offset
+      → HasConstant it.host.setting.image 8 address n
+      → AreListed
+          (limits_of it.caller.executable)
+          bound
+          [ FindSettings (physical r), Emit (Mov (physical r) (Mem (address_at r (up offset)))) ]
+          (placement_of it site)
+          from to
+      → Next (changed now r n) stack tables
+      → From it.goal (world_with it tables) from s
+  loads_setting r offset address n from fits at constant code holds =
+      let inside : r < 10 = grind_qf only fits in
+      let settings = it.linked.address (Runtime Settings) in
+      let one = set_register (physical r) settings s in
+      let first : HasRegisters it.start.register (changed now r settings) one.register =
+        assigning has r settings settings inside (omega only (at, constant.is_mapped)) in
+      let is_there : effective (address_at r (up offset)) one ≡ address =
+        displaced _ _ (up offset) address (first.each r inside) (grind_qf only fits)
+          (omega only (at, changed-same now r settings r refl)) (omega only constant.is_mapped) in
+      let read =
+        subst⁻¹ (λ a. CanRead it tables s.bytes 8 a n) is_there
+          (reads_constant it tables valid constant) in
+      let second =
+        assigning first r _ n inside
+          (unwrapped _ n read.value (subst (◌< 2 ^ 64) read.value (load-lt 8 _ _))) in
+      run_load_address code.first (
+        run code.rest.first tt read.is_allowed refl (
+          ends code.rest.rest (renamed second _ (changed_twice now r settings n)) has_bytes grown
+            holds))
+
+  pub runs_line : (line : Line) (from : ℕ)
+      → is_line line ≡ true
+      → AreListed
+          (limits_of it.caller.executable)
+          bound
+          (expanded line)
+          (placement_of it site)
+          from to
+      → Executes (activation it) labels line Next now stack tables
+      → From it.goal (world_with it tables) from s
+  runs_line (move r source) from fits code executes =
+      let (n, holds, value, allowed) =
+        supplied source (λ n. Next (changed now r n) stack tables) (grind_qf only fits) executes in
+      run code.first tt allowed refl
+        (ends code.rest (assigning has r _ n (grind_qf only fits) value) has_bytes grown holds)
+  runs_line (move_large r n) from fits code executes = run code.first tt tt refl (
+      assume_words λ words.
+        let small : n < 2 ^ 64 =
+          subst (◌< 2 ^ 64) (set_register-same (physical r) n s) (words.register (physical r)) in
+        ends code.rest (assigning has r n n (grind_qf only fits) (unwrapped n n refl small))
+          has_bytes grown (executes small))
+  runs_line (store base offset r) from fits code (address, (points, writable, small), holds) =
+      let allowed = own_is_writable it address (omega only writable) in
+      let same =
+        is_address base offset address (grind_qf only fits) points (omega only allowed.is_low) in
+      run code.first tt
+        (subst⁻¹
+          (λ a. AllPass (is_writable it.host.setting it.world.memory it.world.touched) (range a 8))
+          same allowed)
+        refl
+        (ends code.rest has
+          (storing it has_bytes _ _ address (now r) same (exactly has r (grind_qf only fits) small)
+            small (writable.0, writable.1, writable.2))
+          grown holds)
+  runs_line (arithmetic add r source) from fits code executes =
+      let (b, holds, value, allowed) =
+        supplied source
+          (λ b. Calculates (activation it) add (now r) b λ n. Next (changed now r n) stack tables)
+          (grind_qf only fits) executes in
+      run code.first tt allowed refl (
+        ends code.rest
+          (assigning has r _ (now r + b) (grind_qf only fits)
+            (wrapped_sum _ _ (now r) b (has.each r (grind_qf only fits)) value))
+          has_bytes grown holds)
+  runs_line (arithmetic subtract r source) from fits code executes =
+      let (b, holds, value, allowed) =
+        supplied source
+          (λ b.
+            Calculates (activation it) subtract (now r) b λ n. Next (changed now r n) stack tables)
+          (grind_qf only fits) executes in
+      run code.first tt allowed refl (
+        ends code.rest
+          (assigning has r _ (now r - b) (grind_qf only fits)
+            (wrapped_difference _ _ (now r) b (has.each r (grind_qf only fits)) value holds.0))
+          has_bytes grown holds.1)
+  runs_line (arithmetic multiply r source) from fits code executes =
+      let (b, holds, value, allowed) =
+        supplied source
+          (λ b.
+            Calculates (activation it) multiply (now r) b λ n. Next (changed now r n) stack tables)
+          (grind_qf only fits) executes in
+      run code.first tt allowed refl (
+        ends code.rest
+          (assigning has r _ (now r * b) (grind_qf only fits)
+            (wrapped_product _ _ (now r) b (has.each r (grind_qf only fits)) value))
+          has_bytes grown holds)
+  runs_line (arithmetic mask r source) from fits code executes =
+      let (b, holds, value, allowed) =
+        supplied source
+          (λ b. Calculates (activation it) mask (now r) b λ n. Next (changed now r n) stack tables)
+          (grind_qf only fits) executes in
+      run code.first tt allowed refl (
+        ends code.rest
+          (assigning has r _ (bit_and (now r) b) (grind_qf only fits)
+            (wrapped_and _ _ (now r) b (has.each r (grind_qf only fits)) value holds.0))
+          has_bytes grown holds.1)
+  runs_line (shift_right r bits) from fits code (small, holds) =
+      let few : bits % 64 ≡ bits = grind_qf only fits in
+      let is_exact = exactly has r (grind_qf only fits) small in
+      run code.first tt tt refl (
+        ends code.rest
+          (assigning has r _ (now r / 2 ^ bits) (grind_qf only fits)
+            (unwrapped _ _ (λ i. is_exact i / 2 ^ few i) (quotient_fits _ _ small)))
+          has_bytes grown holds)
+  runs_line (keep_low r bits) from fits code (small, holds) = run code.first tt tt refl (
+      ends code.rest
+        (assigning has r _ (now r % 2 ^ bits) (grind_qf only fits) (
+          unwrapped _ _
+            (bit_and-two-pow-sub-one bits _
+              ∙ ap (◌% 2 ^ bits) (exactly has r (grind_qf only fits) small))
+            (remainder_fits _ _ small)))
+        has_bytes grown holds)
+  runs_line (divide by) from fits code (facts, holds) =
+      let cleared = assigning has rdx 0 0 (omega only facts) refl in
+      let t = set_register Rdx 0 s in
+      let is_by : t.register (physical by) ≡ now by =
+        cleared.each by (grind_qf only fits)
+        ∙ omega only (changed-other now rdx 0 by (omega only facts), facts) in
+      let is_low = exactly has rax (omega only facts) facts.1 in
+      let is_left : 0 * 2 ^ 64 + s.register (physical rax) ≡ now rax = omega only is_low in
+      let is_above : 0 < t.register (physical by) = omega only (is_by, facts) in
+      let last =
+        assigning
+          (assigning cleared rdx _ (now rax % now by) (omega only facts)
+            (unwrapped _ _ (λ i. is_left i % is_by i) (remainder_fits _ _ facts.1)))
+          rax _ (now rax / now by) (omega only facts)
+          (unwrapped _ _ (λ i. is_left i / is_by i) (quotient_fits _ _ facts.1)) in
+      run code.first tt tt refl (
+        run code.rest.first is_above tt refl
+          (ends code.rest.rest (renamed last _ (after_dividing now _ _)) has_bytes grown holds))
+  runs_line (keep_larger r other) from fits code (small, holds) = run code.first tt tt refl (
+      run code.rest.first refl tt refl (
+        ends code.rest.rest
+          (assigning has r _ (max (now r) (now other)) (grind_qf only fits) (
+            larger _ _ (now r) (now other) (exactly has r (grind_qf only fits) small.0)
+              (exactly has other (grind_qf only fits) small.1) small))
+          has_bytes grown holds))
+  runs_line (scramble r) from fits code (apart, holds) =
+      let loaded =
+        assigning has rax 0x9E3779B97F4A7C15 0x9E3779B97F4A7C15 (omega only apart) refl in
+      let product =
+        wrapped_product _ 0x9E3779B97F4A7C15 (now r) 0x9E3779B97F4A7C15
+          (loaded.each r (grind_qf only fits)
+            ∙ ap (◌% 2 ^ 64) (changed-other now rax _ r (omega only apart)))
+          refl in
+      run code.first tt tt refl (
+        run code.rest.first tt tt refl (
+          ends code.rest.rest
+            (assigning loaded r _ (now r * 0x9E3779B97F4A7C15 % 2 ^ 64) (grind_qf only fits)
+              (product ∙ wrapped_twice _))
+            has_bytes grown (holds _)))
+  runs_line (load_entry r offset) from fits code (address, n, points, found, holds) =
+      let read =
+        reads_at r offset fits points
+          (reads_constant it tables valid (has_number it 1 address n found)) in
+      run code.first tt read.is_allowed refl (
+        ends code.rest
+          (assigning has r _ n (grind_qf only fits) (
+            unwrapped _ n read.value (
+              omega only
+                (number_fits it.caller.executable it.caller.is_linked.is_placed 2 address n
+                  found).0)))
+          has_bytes grown holds)
+  runs_line (load_target r offset) from fits code (address, n, points, found, holds) =
+      let inside : r < 10 = grind_qf only fits in
+      let distance = found.0 in
+      let constant = has_number it 7 address distance found.2 in
+      let lands : (address + distance) % 2 ^ 64 ≡ n = found.4 ∙ cc only found.3 in
+      let read = reads_constant it tables valid constant in
+      let small : address < 2 ^ 64 = omega only read.is_allowed.is_low in
+      let one = execute (Lea (physical r) (address_at r offset)) 0 0 s in
+      let first : HasRegisters it.start.register (changed now r address) one.register =
+        assigning has r _ address inside
+          (unwrapped _ _ (is_address r offset address fits points small) small) in
+      let is_place : effective (address_at r (up 0)) one ≡ address =
+        displaced _ _ (up 0) address (first.each r inside) refl
+          (omega only (changed-same now r address r refl)) small in
+      let again = subst⁻¹ (λ a. CanRead it tables s.bytes 8 a distance) is_place read in
+      let second = assigning first r _ n inside (
+        wrapped_sum _ _ address distance
+          (first.each r inside ∙ ap (◌% 2 ^ 64) (changed-same now r address r refl))
+          (unwrapped _ _ again.value
+            (omega only (again.value, load-lt 8 (effective (address_at r (up 0)) one) s.bytes)))
+        ∙ wrapped_twice _
+        ∙ ap (◌% 2 ^ 64) lands) in
+      run code.first tt tt refl (
+        run code.rest.first tt again.is_allowed refl (
+          ends code.rest.rest (renamed second _ (changed_twice now r address n)) has_bytes grown
+            holds))
+  runs_line (load_cache r) from fits code holds =
+      loads_setting r 0 (it.linked.address (Runtime Settings)) _ from (grind_qf only fits) omega
+        (rw (← it.host.has_runtime.cache) it.host.has_runtime.has_settings.0) code holds
+  runs_line (load_cache_size r) from fits code holds =
+      loads_setting r 8 _ _ from (grind_qf only fits) refl
+        (rw (← it.host.has_runtime.cache) it.host.has_runtime.has_settings.1) code holds
+  runs_line (load_limit r type_depth) from fits code holds =
+      run code.first tt tt refl
+        let n = (limits_of it.caller.executable).max_type_depth in
+          ends code.rest
+            (assigning has r n n (grind_qf only fits) (omega only it.caller.is_linked.depth_fits))
+            has_bytes grown holds
+  runs_line (load_built_in r) from fits code holds = run_load_address code.first (
+      ends code.rest
+        (assigning has r _ it.caller.executable.built_in_address (grind_qf only fits) (
+          omega only (it.host.has_runtime.built_in, symbol_is_low it.linked (Runtime (Table 253)))))
+        has_bytes grown holds)
+  runs_line (load_overflow r) from fits code holds = run_load_address code.first (
+      ends code.rest
+        (assigning has r _ it.caller.executable.overflow_address (grind_qf only fits) (
+          omega only
+            (it.host.has_runtime.overflow_code, symbol_is_low it.linked (Runtime Overflow))))
+        has_bytes grown holds)
+  runs_line (load_shared r offset) from fits code (address, points, read) =
+      run_naming_read it site _ _ from _ address s tables _ code.first
+        (is_address r offset address fits points (
+          omega only (read.is_inside, it.caller.is_linked.is_placed.words_fit,
+            it.caller.is_linked.is_placed.cache_fits)))
+        (is_a_cache it grown) read
+        λ after bytes word n since same is_word holds.
+          ends code.rest
+            (assigning has r word n (grind_qf only fits) (unwrapped _ _ is_word.0 is_word.1))
+            (still_has_bytes it has_bytes bytes same) (both_grown it grown since) (holds is_word.1)
+  runs_line (compare_swap base offset r) from fits code (address, points, small, exchanges) =
+      run_exchange it site _ _ from _ address (now rax) (now r) s tables _ code.first
+        (is_address base offset address (grind_qf only fits) points (
+          omega only (exchanges.is_inside, it.caller.is_linked.is_placed.words_fit,
+            it.caller.is_linked.is_placed.cache_fits)))
+        (exactly has rax (omega only small) small.0) (exactly has r (grind_qf only fits) small.1)
+        small (is_a_cache it grown) exchanges
+        λ after bytes word n since same is_word holds. assume_words λ words.
+          ends code.rest
+            (assigning has rax word n (omega only small) (omega only (is_word, words.register Rax)))
+            (still_has_bytes it has_bytes bytes same) (both_grown it grown since)
+            (holds (omega only is_word))
+  runs_line (jump_unless comparison r source otherwise) from fits code executes =
+      let (b, holds, value, allowed) =
+        supplied source
+          (λ b.
+            (now r < 2 ^ 64 × b < 2 ^ 64)
+            × (Holds comparison (now r) b → Next now stack tables)
+            × (Fails comparison (now r) b → Goes it (labels otherwise) now stack tables))
+          (grind_qf only fits) executes in
+      let (known, fails, passes) =
+        tests_opposite comparison (s.register (physical r)) (source_word (operand_of source) s)
+          (now r) b (exactly has r (grind_qf only fits) holds.0.0)
+          (omega only (value, holds.0.1)) in
+      run code.first tt allowed refl (
+        run_branch code.rest.first (label_is_low (placement_of it site) (bound otherwise)) known
+          (λ taken.
+            same_address (are_labels otherwise)
+              ((holds.2 (fails taken)).on
+                (set_flags (compared (s.register (physical r)) (source_word (operand_of source) s))
+                  s)
+                has has_bytes grown).1)
+          λ not_taken. ends code.rest.rest has has_bytes grown (holds.1 (passes not_taken)))
+  runs_line (jump name) from _ code goes =
+      run_jump code.first (label_is_low (placement_of it site) (bound name))
+        (forget_instruction (same_address (are_labels name) (goes.on s has has_bytes grown).1))
+  runs_line (label _) from _ code holds = ends (code.rest ∙ code.first.0) has has_bytes grown holds
+  runs_line (call_procedure name) from _ code (address, (is_top, writable), goes) =
+      let allowed = own_is_writable it address (omega only writable) in
+      let is_exact = exactly has rsp (omega only is_top) (omega only (is_top, allowed.is_low)) in
+      let same : s.register Rsp - 8 ≡ address = omega only (is_exact, is_top) in
+      run_call code.first (symbol_is_low it.linked _) (omega only (is_exact, is_top))
+        (subst⁻¹
+          (λ a. AllPass (is_writable it.host.setting it.world.memory it.world.touched) (range a 8))
+          same allowed)
+        λ junk. assume_words λ words.
+          forget_instruction
+            ((goes to junk goes_on).on (push code.middle (set_register Rax junk s))
+              (assigning (with_junk junk (words.register Rax)) rsp _ address (omega only is_top)
+                (unwrapped _ _ same (omega only allowed.is_low)))
+              (storing it has_bytes _ code.middle address to same (sym code.rest)
+                (omega only (code.rest, call_ends_low code.first))
+                (writable.0, writable.1, writable.2))
+              grown).1
+  runs_line ret from _ code (readable, goes) =
+      let own = reads_own it tables has_bytes (now rsp) readable in
+      let is_exact = exactly has rsp (omega only readable) (omega only own.is_allowed.is_low) in
+      let read = subst⁻¹ (λ a. CanRead it tables s.bytes 8 a (stack (now rsp))) is_exact own in
+      let (is_low, safe) =
+        goes.on (set_register Rsp (s.register Rsp + 8) s)
+          (assigning has rsp (s.register Rsp + 8) (now rsp + 8) (omega only readable)
+            (omega only (is_exact, own.is_allowed.is_low)))
+          has_bytes grown in
+      run code.first (subst⁻¹ IsUserAddress read.value is_low) read.is_allowed refl
+        (same_address (sym read.value) safe)
+  runs_line jump_to_abort from _ code allowed =
+      run_jump_out code.first (symbol_is_low it.linked _) λ _.
+        pass_reserves _ (world_with it tables) _ _ (λ t. IsOverflowing t ⊎ HasFaulted t)
+          (λ _ reason. elim reason [
+            | inl aborting ↦ has_aborted it.host.has_runtime.has_overflow (inl aborting)
+            | inr faulted ↦ has_faulted faulted
+          ])
+          (it.may_call.may_abort allowed.1)
+  runs_line out_of_room from _ code full = run_jump_out code.first (symbol_is_low it.linked _) λ _.
+      pass_reserves _ (world_with it tables) _ _
+        (λ t. (runs_out t ≡ some stack_overflow) ⊎ (runs_out t ≡ some table_overflow))
+        (λ _ at_reserve. has_aborted it.host.has_runtime.has_overflow (inr at_reserve))
+        (it.may_call.may_run_out full)
+
+mod _ (it : Entry) where
+  pub record IsLineAt (labels : Label → ℕ) (line : Line) (from to : ℕ) : Type 0 where
+    pub site : Site it
+    pub bound : Label → Bound
+    pub are_labels :
+        (name : Label) → labels name ≡ label_address (placement_of it site) (bound name)
+    pub fits : is_line line ≡ true
+    pub is_low : IsUserAddress from
+    pub code :
+        AreListed
+          (limits_of it.caller.executable)
+          bound
+          (expanded line)
+          (placement_of it site)
+          from to
+
+  abbrev pub x86_rules : Rules (activation it)
+  x86_rules = record {
+    IsAt = IsLineAt;
+    only_if_trying = λ _. refl;
+    recovers = λ is_inside. absurd (is_inside refl);
+    binds = λ _ name _ _ at.
+        at.are_labels name ∙ at.code.first.1 ∙ sym at.code.first.0 ∙ sym at.code.rest;
+    executes = λ labels line from to Next at goes_on now stack tables executes. record {
+      on = λ s has has_bytes grown. (at.is_low,
+          assume_valid λ valid.
+            runs_line it at.site at.bound labels at.are_labels to Next goes_on now stack tables s
+              has has_bytes grown valid line from at.fits at.code executes);
+    };
+    assumes = λ _ _ _ _ goes. record {
+      on = λ s has has_bytes grown.
+          (goes (is_sound it (is_a_cache it grown) has_bytes)).on s has has_bytes grown;
+    };
+  }

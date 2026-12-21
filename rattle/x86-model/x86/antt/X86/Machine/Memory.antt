@@ -1,0 +1,435 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Shared memory with one buffer of pending stores per agent. A store joins its agent's buffer and
+-- reaches memory in a later internal step. A load reads through its agent's buffer. An `rmw` is an
+-- atomic read-modify-write. A processor may also copy code early, and run the copies later.
+use X86.Base.Address.{
+  ByteUpdate, Bytes, Bytes-loc, Contents, Contents-holds, Contents-write, Loc, PAddr, byteAfter,
+  newBytes, oldBytes, overlap,
+}
+use X86.Base.Bits.{Byte}
+use X86.Base.Lts.{Lts}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  faultSkipsBuffer, markKeepsBuffer, markPassesStore, nonTemporalStoresReorder, partialForwarding,
+  patchUndefined, postingKeepsBuffer, repeatedStores, staleOwnCode, streamedCodeMissed,
+  stringStoresReorder, walkSkipsBuffer,
+}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], discrete, eqBits, eqNat, false, modNat, none,
+  ofDiscrete, some, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌%◌, ◌&&◌, ◌++◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+  ◌≡◌,
+}
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+
+-- ## Events
+
+-- `π` names the processors. Lean's compiled tables need some hash of agents.
+pub data Agent (π : Type 0) : Type 0 where
+  processor : (i : π) → Agent π
+  device : (d : Nat) → Agent π
+
+instance abbrev pub eqAgent : {π : Type 0} ⦃eqπ : DecidableEq π⦄ → DecidableEq (Agent π)
+eqAgent {π} = ofDiscrete (hlevel (discrete π, Nat.discreteNat))
+
+unfoldable pub Agent-isProcessor : {π : Type 0} → Agent π → Bool
+Agent-isProcessor (processor _) = true
+Agent-isProcessor (device _) = false
+
+pub data StoreKind : Type 0 where
+  plain nonTemporal string : StoreKind
+
+instance abbrev pub eqStoreKind : DecidableEq StoreKind
+eqStoreKind = ofDiscrete hlevel
+
+-- A locked instruction, or the processor updating a structure that it keeps: a descriptor, a
+-- `Lease` or the interrupt requests of a guest.
+pub data RmwKind : Type 0 where
+  lock implicit : RmwKind
+
+instance abbrev pub eqRmwKind : DecidableEq RmwKind
+eqRmwKind = ofDiscrete hlevel
+
+-- A fence that takes a place in the buffer.
+pub data BufferedFence : Type 0 where
+  -- Later stores wait for earlier stores.
+  sfence : BufferedFence
+  -- Later loads and stores wait for earlier stores.
+  mfence : BufferedFence
+  -- Separates the stores of two string instructions.
+  endString : BufferedFence
+
+instance abbrev pub eqBufferedFence : DecidableEq BufferedFence
+eqBufferedFence = ofDiscrete hlevel
+
+pub data Fence : Type 0 where
+  buffered : (m : BufferedFence) → Fence
+  -- Waits until no MFENCE is buffered, and orders nothing else.
+  lfence : Fence
+  -- Waits until the buffer is empty.
+  drain : Fence
+  -- Drops prefetched code.
+  discardPrefetch : Fence
+  -- Drops the prefetched code that the agent has rewritten. Every jump does this.
+  discardRewritten : Fence
+
+-- One indivisible exchange between an agent and the memory system.
+pub data MemEvent : Type 0 where
+  load : (bytes : Bytes) → MemEvent
+  store : (kind : StoreKind) (bytes : Bytes) → MemEvent
+  rmw : (who : RmwKind) (changes : List ByteUpdate) → MemEvent
+  fence : (f : Fence) → MemEvent
+  -- `none` if the fetch fails on an outdated copy.
+  fetch : (loc : Loc) (val : Option (List Byte)) → MemEvent
+  prefetch : (a : PAddr) → MemEvent
+  -- The page walker reads an entry; `faults` if a data access faults on it.
+  walkRead : (faults : Bool) (bytes : Bytes) → MemEvent
+  -- The page walker sets a flag in a table entry. Prefetched copies miss it. SDM 3A 5.8.
+  walkUpdate : (changes : List ByteUpdate) → MemEvent
+
+pub data DeviceAccess : Type 0 where
+  load : (bytes : Bytes) → DeviceAccess
+  store : (kind : StoreKind) (bytes : Bytes) → DeviceAccess
+  rmw : (changes : List ByteUpdate) → DeviceAccess
+  fence : (f : Fence) → DeviceAccess
+
+unfoldable pub DeviceAccess-event : DeviceAccess → MemEvent
+DeviceAccess-event (load bytes) = load bytes
+DeviceAccess-event (store kind bytes) = store kind bytes
+DeviceAccess-event (rmw changes) = rmw lock changes
+DeviceAccess-event (fence f) = fence f
+
+-- A step serves an event for an agent, or is internal. An agent waits until it is served, so
+-- the memory of a machine must serve every kind of event.
+abbrev pub MemorySystem : (π State : Type 0) → Type 1
+MemorySystem π State = Lts (Agent π × Option MemEvent) State
+
+-- ## State
+
+pub data BufferEntry : Type 0 where
+  write : (kind : StoreKind) (bytes : Bytes) → BufferEntry
+  fence : (m : BufferedFence) → BufferEntry
+
+-- A code byte fetched early.
+pub record Prefetched : Type 0 where
+  pub addr : PAddr
+  pub val : Byte
+  -- The bytes below it in its aligned 8, read with it, nearest first.
+  pub below : Bytes
+  -- The agent holding the copy has since written this address.
+  pub rewritten : Bool
+  -- A write that fetching may miss has since changed this address.
+  pub missed : Bool
+  -- The agent's last write here, or one buffered when the copy was made, was non-temporal.
+  pub streamed : Bool
+
+pub record Memory (π : Type 0) : Type 0 where
+  pub contents : Contents
+  -- Oldest entry first.
+  pub buffer : Table (Agent π) (List BufferEntry)
+  -- Newest copy first.
+  pub prefetched : Table (Agent π) (List Prefetched)
+
+-- Memory with these contents, nothing buffered and nothing prefetched.
+unfoldable pub initial : {π : Type 0} (contents : Contents) → Memory π
+initial contents = record {
+  contents = contents;
+  buffer = Table.const [];
+  prefetched = Table.const [];
+}
+
+-- ## Store buffers
+
+unfoldable pub BufferEntry-bytes : BufferEntry → Bytes
+BufferEntry-bytes (write _ bytes) = bytes
+BufferEntry-bytes (fence _) = []
+
+unfoldable pub BufferEntry-isFence : (m : BufferedFence) → BufferEntry → Bool
+BufferEntry-isFence m (write _ _) = false
+BufferEntry-isFence m (fence k) = k == m
+
+unfoldable pub BufferEntry-isWrite : (kind : StoreKind) → BufferEntry → Bool
+BufferEntry-isWrite kind (write k _) = k == kind
+BufferEntry-isWrite kind (fence _) = false
+
+-- Fetches are sure to see the entry. SDM 1 10.4.6.2, APM 2 7.5.2.
+unfoldable pub BufferEntry-snooped : (e : BufferEntry) → Bool
+BufferEntry-snooped e = ! BufferEntry-isWrite nonTemporal e
+
+-- Whether two kinds of entry may leave the buffer out of order.
+unfoldable pub BufferEntry-unordered : (p : Profile) → BufferEntry → BufferEntry → Bool
+BufferEntry-unordered p (fence sfence) _ = false
+BufferEntry-unordered p _ (fence sfence) = false
+BufferEntry-unordered p (fence mfence) _ = false
+BufferEntry-unordered p _ (fence mfence) = false
+BufferEntry-unordered p (write nonTemporal _) _ = Profile.allows p nonTemporalStoresReorder
+BufferEntry-unordered p _ (write nonTemporal _) = Profile.allows p nonTemporalStoresReorder
+BufferEntry-unordered p (write string _) (write string _) = Profile.allows p stringStoresReorder
+BufferEntry-unordered p (write plain _) _ = false
+BufferEntry-unordered p _ (write plain _) = false
+BufferEntry-unordered p (fence endString) _ = false
+BufferEntry-unordered p _ (fence endString) = false
+
+unfoldable pub BufferEntry-passes : (p : Profile) (young old : BufferEntry) → Bool
+BufferEntry-passes p young old =
+    BufferEntry-unordered p young old
+    && ! overlap (Bytes-loc (BufferEntry-bytes young)) (Bytes-loc (BufferEntry-bytes old))
+
+-- The newest of `stores` that overlaps `loc`, if any, covers all of it.
+unfoldable pub forwardsWhole : (stores : List Bytes) (loc : Loc) → Bool
+forwardsWhole stores loc =
+    Option.all (λ newest. List.all loc (List.contains (Bytes-loc newest)))
+      (List.find? (λ s. overlap loc (Bytes-loc s)) (List.reverse stores))
+
+unfoldable pub pending : {π : Type 0} (m : Memory π) (i : Agent π) → List Bytes
+pending m i = List.map BufferEntry-bytes (Table.get m.buffer i)
+
+-- Memory as agent `i` sees it, through its own buffer.
+unfoldable pub view : {π : Type 0} (m : Memory π) (i : Agent π) → Contents
+view m i = Table.ofFn λ a. List.foldl (byteAfter a) (Table.get m.contents a) (pending m i)
+
+unfoldable pub overwrite : {π : Type 0} (m : Memory π) (bytes : Bytes) → Memory π
+overwrite m bytes = record m { contents = Contents-write m.contents bytes }
+
+unfoldable pub setBuffer :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (m : Memory π) (i : Agent π) (q : List BufferEntry)
+    → Memory π
+setBuffer m i q = record m { buffer = Table.set m.buffer i q }
+
+unfoldable pub enqueue :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (m : Memory π) (i : Agent π) (e : BufferEntry) → Memory π
+enqueue m i e = setBuffer m i (Table.get m.buffer i ++ [ e ])
+
+unfoldable pub drained : {π : Type 0} (m : Memory π) (i : Agent π) → Bool
+drained m i = List.isEmpty (Table.get m.buffer i)
+
+unfoldable pub fenced : {π : Type 0} (m : Memory π) (i : Agent π) → Bool
+fenced m i = List.any (Table.get m.buffer i) (BufferEntry-isFence mfence)
+
+-- No buffered store overlaps `loc`.
+unfoldable pub avoids : {π : Type 0} (m : Memory π) (i : Agent π) (loc : Loc) → Bool
+avoids m i loc = ! List.any (pending m i) λ s. overlap loc (Bytes-loc s)
+
+unfoldable pub canLoad : {π : Type 0} (p : Profile) (m : Memory π) (i : Agent π) (loc : Loc) → Bool
+canLoad p m i loc =
+    ! fenced m i && (Profile.allows p partialForwarding || forwardsWhole (pending m i) loc)
+
+unfoldable pub canRmw :
+    {π : Type 0} (p : Profile) (m : Memory π) (i : Agent π) (loc : Loc) → RmwKind → Bool
+canRmw p m i loc lock = drained m i
+canRmw p m i loc implicit = drained m i || (Profile.allows p postingKeepsBuffer && avoids m i loc)
+
+unfoldable pub canWalkUpdate :
+    {π : Type 0} (p : Profile) (m : Memory π) (i : Agent π) (loc : Loc) → Bool
+canWalkUpdate p m i loc =
+    drained m i
+    || (Profile.allows p markKeepsBuffer
+        && (avoids m i loc || (Profile.allows p markPassesStore && ! fenced m i)))
+
+-- Reads of the page walker are outside the ordering rules. SDM 3A 11.2.3.1, APM 2 7.3.1.
+unfoldable pub skipChoice : (faults : Bool) → Choice
+skipChoice faults = if faults then faultSkipsBuffer else walkSkipsBuffer
+
+-- ## Code fetched early
+
+unfoldable pub Prefetched-bytes : (x : Prefetched) → Bytes
+Prefetched-bytes x = (x.addr, x.val) ∷ x.below
+
+-- The copy after its own agent writes `loc`.
+unfoldable pub Prefetched-note : (x : Prefetched) (kind : StoreKind) (loc : Loc) → Prefetched
+Prefetched-note x kind loc = record x {
+  rewritten = x.rewritten || List.contains loc x.addr;
+  missed = x.missed && ! List.contains loc x.addr;
+  streamed = if List.contains loc x.addr then kind == nonTemporal else x.streamed;
+  below = if overlap loc (Bytes-loc x.below) then [] else x.below;
+}
+
+unfoldable pub Prefetched-miss : (x : Prefetched) (loc : Loc) → Prefetched
+Prefetched-miss x loc = record x { missed = x.missed || List.contains loc x.addr }
+
+-- The bytes whose prefetched copies notice an update. Fetching may miss a descriptor's flags.
+unfoldable pub RmwKind-noticed : (changes : List ByteUpdate) → RmwKind → Loc
+RmwKind-noticed changes lock = List.map (λ c. c.addr) changes
+RmwKind-noticed changes implicit = []
+
+unfoldable pub setPrefetched :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (m : Memory π) (i : Agent π) (copies : List Prefetched)
+    → Memory π
+setPrefetched m i copies = record m { prefetched = Table.set m.prefetched i copies }
+
+-- Memory through the buffered stores that fetches are sure to see.
+unfoldable pub codeView : {π : Type 0} (m : Memory π) (i : Agent π) → Contents
+codeView m i =
+    let stores =
+      List.map BufferEntry-bytes (List.filter BufferEntry-snooped (Table.get m.buffer i)) in
+    Table.ofFn λ a. List.foldl (byteAfter a) (Table.get m.contents a) stores
+
+-- A non-temporal store to `loc` is still buffered.
+unfoldable pub unsettled : {π : Type 0} (m : Memory π) (i : Agent π) (loc : Loc) → Bool
+unsettled m i loc =
+    List.any (Table.get m.buffer i)
+      λ e. ! BufferEntry-snooped e && overlap loc (Bytes-loc (BufferEntry-bytes e))
+
+unfoldable pub addPrefetched :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (m : Memory π) (i : Agent π) (a : PAddr) → Memory π
+addPrefetched m i a =
+    let below =
+      List.map (λ k. (a - 1 - k, Table.get (view m i) (a - 1 - k))) (List.range (a % 8)) in
+    let streamed = unsettled m i [ a ] in
+    setPrefetched m i (
+      record {
+        addr = a;
+        val = Table.get (codeView m i) a;
+        below = below;
+        rewritten = streamed;
+        missed = false;
+        streamed = streamed;
+      }
+      ∷ Table.get m.prefetched i)
+
+unfoldable pub noteWrites :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (m : Memory π) (i : Agent π) (kind : StoreKind) (loc : Loc)
+    → Memory π
+noteWrites m i kind loc =
+    setPrefetched m i (List.map (λ x. Prefetched-note x kind loc) (Table.get m.prefetched i))
+
+-- All copies, once `bytes` are written unnoticed.
+unfoldable pub markMissed :
+    {π : Type 0} (m : Memory π) (bytes : Bytes) → Table (Agent π) (List Prefetched)
+markMissed m bytes =
+    let changed = Bytes-loc (List.filter (λ y. y.1 != Table.get m.contents y.0) bytes) in
+    Table.map m.prefetched λ copies. List.map (λ x. Prefetched-miss x changed) copies
+
+-- A write reaches memory. Unless it is `noticed`, the copies of the bytes it changes miss it.
+unfoldable pub land : {π : Type 0} (m : Memory π) (noticed : Bool) (bytes : Bytes) → Memory π
+land m noticed bytes = record (overwrite m bytes) {
+  prefetched = if noticed then m.prefetched else markMissed m bytes;
+}
+
+-- The copies of byte `a` that differ from the `view`.
+unfoldable pub stale : {π : Type 0} (m : Memory π) (i : Agent π) (a : PAddr) → List Prefetched
+stale m i a =
+    List.filter (λ x. x.addr == a && x.val != Table.get (view m i) a) (Table.get m.prefetched i)
+
+-- The bytes agent `i` fetches, or `none` if a copy missed a write.
+unfoldable pub fetched : {π : Type 0} (m : Memory π) (i : Agent π) (loc : Loc) → Option (List Byte)
+fetched m i loc =
+    if List.any (List.flatMap (stale m i) loc) (λ x. x.missed)
+    then none
+    else some (List.map (Table.get (view m i)) loc)
+
+-- After a fetch, `older` copies remain only if `rewritten` or `missed`.
+abbrev pub afterFetch :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (m : Memory π) (i : Agent π) (newer older : List Prefetched)
+    → Memory π
+afterFetch m i newer older =
+    setPrefetched m i (newer ++ List.filter (λ x. x.rewritten || x.missed) older)
+
+-- A jump drops the copies that its stores outdated, unless these were non-temporal.
+-- SDM 1 10.4.6.2, 3A 11.1.3.
+abbrev pub dropRewritten :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (m : Memory π) (i : Agent π) → Memory π
+dropRewritten m i =
+    setPrefetched m i (List.filter (λ x. ! x.rewritten || x.streamed) (Table.get m.prefetched i))
+
+-- ## How memory answers events
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (m : Memory π) (i : Agent π) where
+  -- Memory `m` serves an event of agent `i`, with the memory after it.
+  pub data Serve : MemEvent → Memory π → Type 0 where
+    -- ## Data
+    load :
+        (bytes : Bytes) (ready : canLoad p m i (Bytes-loc bytes) ≡ true)
+        (current : Contents-holds (view m i) bytes ≡ true)
+        → Serve (load bytes) m
+    store : (kind : StoreKind) (bytes : Bytes)
+        → Serve
+            (store kind bytes)
+            (noteWrites (enqueue m i (write kind bytes)) i kind (Bytes-loc bytes))
+    rmw :
+        (who : RmwKind) (changes : List ByteUpdate)
+        (ready : canRmw p m i (List.map (λ c. c.addr) changes) who ≡ true)
+        (current : Contents-holds m.contents (oldBytes changes) ≡ true)
+        → Serve (rmw who changes) (
+            noteWrites
+              (land m (Agent-isProcessor i && who == lock) (newBytes changes))
+              i plain
+              (RmwKind-noticed changes who))
+    buffered : (k : BufferedFence) → Serve (fence (buffered k)) (enqueue m i (fence k))
+    lfence : (ready : fenced m i ≡ false) → Serve (fence lfence) m
+    drain : (ready : drained m i ≡ true) → Serve (fence drain) m
+    -- ## Code
+    discardPrefetch : Serve (fence discardPrefetch) (setPrefetched m i [])
+    discardRewritten : Serve (fence discardRewritten) (dropRewritten m i)
+    -- Fetch from memory, or fail if a copy of a fetched byte has missed a write.
+    fetch : (loc : Loc)
+        → Serve (fetch loc (fetched m i loc)) (afterFetch m i [] (Table.get m.prefetched i))
+    -- Fetch from a copy that is not `rewritten`. It is dropped, as are older copies that are
+    -- neither `rewritten` nor `missed`.
+    fetchEarly :
+        (newer : List Prefetched) (x : Prefetched) (older : List Prefetched) (bytes : Bytes)
+        (held : Table.get m.prefetched i ≡ newer ++ x ∷ older) (fresh : x.rewritten ≡ false)
+        (first : bytes ≡ List.take (List.length bytes) (Prefetched-bytes x))
+        → Serve
+            (fetch (Bytes-loc bytes) (some (List.map (λ y. y.1) bytes)))
+            (afterFetch m i newer older)
+    -- As `fetch`, but no copy is dropped.
+    fetchKeeping : (loc : Loc) (allowed : Profile.allows p patchUndefined ≡ true)
+        → Serve (fetch loc (fetched m i loc)) m
+    -- Fail on a stale copy that the agent has not rewritten.
+    fetchPatched :
+        (loc : Loc) (allowed : Profile.allows p patchUndefined ≡ true)
+        (kept : List.any (List.flatMap (stale m i) loc) (λ x. ! x.rewritten) ≡ true)
+        → Serve (fetch loc none) m
+    -- Fail on a stale copy that it has rewritten.
+    fetchRewritten :
+        (loc : Loc) (allowed : Profile.allows p staleOwnCode ≡ true)
+        (kept : List.any (List.flatMap (stale m i) loc) (λ x. x.rewritten) ≡ true)
+        → Serve (fetch loc none) m
+    -- SDM 1 10.4.6.2, 3A 14.3.1, APM 2 7.5.2.
+    fetchUnsettled :
+        (loc : Loc) (allowed : Profile.allows p streamedCodeMissed ≡ true)
+        (kept : (unsettled m i loc || List.any (List.flatMap (stale m i) loc) λ x. x.streamed)
+          ≡ true)
+        → Serve (fetch loc none) m
+    prefetch : (a : PAddr) → Serve (prefetch a) (addPrefetched m i a)
+    -- ## Page walks
+    walkRead : {faults : Bool} (bytes : Bytes) (current : Contents-holds (view m i) bytes ≡ true)
+        → Serve (walkRead faults bytes) m
+    -- SDM 3A 11.2.3.1, APM 2 7.3.1.
+    walkReadPastBuffer :
+        {faults : Bool} (bytes : Bytes) (allowed : Profile.allows p (skipChoice faults) ≡ true)
+        (current : Contents-holds m.contents bytes ≡ true)
+        → Serve (walkRead faults bytes) m
+    walkUpdate :
+        (changes : List ByteUpdate)
+        (ready : canWalkUpdate p m i (List.map (λ c. c.addr) changes) ≡ true)
+        (current : Contents-holds m.contents (oldBytes changes) ≡ true)
+        → Serve (walkUpdate changes) (land m false (newBytes changes))
+
+  pub data Internal : Memory π → Type 0 where
+    -- An entry leaves the buffer.
+    propagate :
+        (older : List BufferEntry) (e : BufferEntry) (newer : List BufferEntry)
+        (held : Table.get m.buffer i ≡ older ++ e ∷ newer)
+        (ready : List.all older (BufferEntry-passes p e) ≡ true)
+        → Internal
+            (setBuffer (land m (Agent-isProcessor i) (BufferEntry-bytes e)) i (older ++ newer))
+    -- A string store is written and stays in the buffer, to be written again.
+    repeatStore :
+        (older : List BufferEntry) (e : BufferEntry) (newer : List BufferEntry)
+        (held : Table.get m.buffer i ≡ older ++ e ∷ newer)
+        (ready : List.all older (BufferEntry-passes p e) ≡ true)
+        (allowed : Profile.allows p repeatedStores ≡ true)
+        (string : BufferEntry-isWrite string e ≡ true)
+        → Internal (land m (Agent-isProcessor i) (BufferEntry-bytes e))
+
+abbrev pub x86Memory : {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) → MemorySystem π (Memory π)
+x86Memory p m (i, some e) = Serve p m i e
+x86Memory p m (i, none) = Internal p m i

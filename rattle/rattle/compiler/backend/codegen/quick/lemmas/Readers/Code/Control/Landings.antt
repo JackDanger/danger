@@ -1,0 +1,164 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where exits land, and the targets that the code never leaves for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌
+from Rattle.flat.specs.Internal.Code.Reading use
+    HasExit, Landing, exits_of, left_by, owner_at, targets_of
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Flow use exits_nowhere, passes_anew
+from Rattle.flat.specs.Types.FromCodeReader use Reader
+from Rattle.flat.types use from_code-Owner as Owner
+from Rattle.flat_rules.specs.Reading.Known use Run, reader_of
+from Rattle.o3_rules.specs.Lemmas.Reading.Control use Running
+from Rattle.o3_rules.specs.Lemmas.Reading.Leaving use left_hidden
+from Rattle.o3_tracking.specs.Known use Scope
+from Rattle.o3_tracking.specs.Reading.Statements use Passes, target_at
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden, Loans
+from RattleDenotation.Denotation use Flow, exiting, normally, returning
+from RattleLists.Members use in_front_or_last
+from RattleSpecializer.Meaning use Each, Target
+from RattleTables.Table use IsIn
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub nowhere : Landing
+nowhere = record { position = 0; loans = [] }
+
+mod _ {A : Type 0} (front : List A) (last other : A) where
+  innermost : get_or (front ++ [ last ]) (length (front ++ [ last ]) - 1 - 0) other ≡ last
+  innermost = grind (length-append, get_or-append_right)
+
+  further_out : (depth : ℕ)
+      → depth < length front
+      → get_or (front ++ [ last ]) (length (front ++ [ last ]) - 1 - suc depth) other
+        ≡ get_or front (length front - 1 - depth) other
+  further_out _ inside = grind (length-append, get_or-append)
+
+pub count_landings : (landings : List Landing)
+    → (length (targets_of landings) ≡ length landings)
+      × (length (exits_of landings) ≡ length landings)
+count_landings [] = (refl, refl)
+count_landings (first ∷ rest) =
+    let (targets, exits) = count_landings rest in
+    (omega only (targets, length-append (targets_of rest) [ first.position ]),
+      omega only (exits, length-append (exits_of rest) [ first.loans ]))
+
+pub landing_at : (landings : List Landing) (depth : ℕ)
+    → depth < length landings
+    → (target_at (targets_of landings) depth ≡ (get_or landings depth nowhere).position)
+      × (get_or (exits_of landings) (length (exits_of landings) - 1 - depth) []
+          ≡ (get_or landings depth nowhere).loans)
+landing_at [] _ never = absurd (omega only never)
+landing_at (first ∷ rest) zero _ =
+    (innermost (targets_of rest) first.position 0, innermost (exits_of rest) first.loans [])
+landing_at (first ∷ rest) (suc depth) inside =
+    let (targets, exits) = count_landings rest in
+    let (position, loans) = landing_at rest depth (omega only inside) in
+    (further_out (targets_of rest) first.position 0 depth (omega only (inside, targets)) ∙ position,
+      further_out (exits_of rest) first.loans [] depth (omega only (inside, exits)) ∙ loans)
+
+pub are_hidden : (after : Loans) (landings : List Landing)
+    → AreHidden after
+    → ((landing : Landing) → IsIn landing landings → AreHidden landing.loans)
+    → (flow : Flow) → AreHidden (left_by after landings flow)
+are_hidden after landings hidden each = left_hidden after _ hidden (listed landings each)
+  where
+    listed : (all : List Landing)
+        → ((landing : Landing) → IsIn landing all → AreHidden landing.loans)
+        → (loans : Loans) → IsIn loans (exits_of all)
+        → AreHidden loans
+    listed [] _ _ never = absurd never
+    listed (first ∷ rest) are loans is_in =
+        elim (in_front_or_last (exits_of rest) first.loans loans is_in) [
+          | inl earlier ↦ listed rest (λ landing own. are landing (inr own)) loans earlier
+          | inr same ↦ rw same (are first (inl refl))
+        ]
+
+-- ## Only the targets that have exits
+
+abbrev pub if_left : Owner → Landing → Landing
+if_left Owner.Gone landing = landing
+if_left _ _ = nowhere
+
+abbrev pub in_use : Reader → List Target → List Landing → List Landing
+in_use r (target ∷ around) (landing ∷ rest) =
+    if_left (owner_at r target.0) landing ∷ in_use r around rest
+in_use _ _ _ = []
+
+pub each_in_use :
+    {Old New : Target → Landing → Type 0} (r : Reader) (around : List Target)
+    (landings : List Landing)
+    → ((target : Target) (landing : Landing)
+        → IsIn target around
+        → Old target landing
+        → (HasExit r target.0 → New target landing) × (¬ (HasExit r target.0) → New target nowhere))
+    → Each Old around landings
+    → Each New around (in_use r around landings)
+each_in_use _ [] [] _ _ = tt
+each_in_use _ [] (_ ∷ _) _ never = absurd never
+each_in_use _ (_ ∷ _) [] _ never = absurd never
+each_in_use {New} r (target ∷ around) (landing ∷ rest) each (first, others) =
+    (by_owner (owner_at r target.0) (each target landing (inl refl) first),
+      each_in_use r around rest (λ other own listed. each other own (inr listed)) others)
+  where
+    by_owner : (owner : Owner)
+        → (owner ≡ Owner.Gone → New target landing) × (¬ (owner ≡ Owner.Gone) → New target nowhere)
+        → New target (if_left owner landing)
+    by_owner Owner.Gone (left, _) = left refl
+    by_owner _ (_, unused) = unused λ never. cc only never
+
+is_same_or_nowhere :
+    (R : Target → Landing → Type 0) (r : Reader) (around : List Target) (landings : List Landing)
+    (depth : ℕ)
+    → Each R around landings
+    → (length (in_use r around landings) ≡ length landings)
+      × ((get_or (in_use r around landings) depth nowhere ≡ get_or landings depth nowhere)
+          ⊎ (get_or (in_use r around landings) depth nowhere ≡ nowhere))
+is_same_or_nowhere _ _ [] [] _ _ = (refl, inl refl)
+is_same_or_nowhere _ _ [] (_ ∷ _) _ never = absurd never
+is_same_or_nowhere _ _ (_ ∷ _) [] _ never = absurd never
+is_same_or_nowhere R r (target ∷ around) (landing ∷ rest) zero (_, others) =
+    (ap suc (is_same_or_nowhere R r around rest 0 others).0, by_owner (owner_at r target.0))
+  where
+    by_owner :
+        (owner : Owner) → (if_left owner landing ≡ landing) ⊎ (if_left owner landing ≡ nowhere)
+    by_owner Owner.Gone = inl refl
+    by_owner _ = inr refl
+is_same_or_nowhere R r (_ ∷ around) (_ ∷ rest) (suc depth) (_, others) =
+    let (count, how) = is_same_or_nowhere R r around rest depth others in (ap suc count, how)
+
+-- What the code does among the targets in use, it does among all. If it can't fall off its end,
+-- the loans there don't matter.
+pub passes_in_use :
+    (it : Run) (R : Target → Landing → Type 0) {scope : Scope} {run : Running} {from to : Option ℕ}
+    (r : Reader) (around : List Target) (landings : List Landing) (kept after : Loans)
+    → Each R around landings
+    → (to ≡ none) ⊎ (after ≡ kept)
+    → Passes
+        (reader_of it)
+        scope
+        (targets_of (in_use r around landings))
+        (left_by kept (in_use r around landings))
+        run from to
+    → Passes (reader_of it) scope (targets_of landings) (left_by after landings) run from to
+passes_in_use it R r around landings _ _ each ending = passes_anew it _ _ (elim [
+  | normally _ ↦
+      λ _ _ leaves. elim ending [ inl dead ↦ inl (leaves.1 ∙ dead) | inr same ↦ inr (leaves, same) ]
+  | exiting depth _ ↦ λ code _ (locals, inside, exits).
+      let used = in_use r around landings in
+      let (count, how) = is_same_or_nowhere R r around landings depth each in
+      let below : depth < length used = omega only (inside, (count_landings used).0) in
+      let (position, loans) = landing_at used depth below in
+      let (own_position, own_loans) = landing_at landings depth (omega only (below, count)) in
+      elim how [
+        | inl same ↦ inr ((locals, omega only (below, count, (count_landings landings).0),
+              rw (own_position, ← same, ← position) exits),
+            own_loans ∙ ap (λ (landing : Landing). landing.loans) (sym same) ∙ sym loans)
+        | inr unused ↦ absurd (exits_nowhere it code (rw (position, unused) at exits))
+      ]
+  | returning _ ↦ λ _ _ _. inr (tt, refl)
+])

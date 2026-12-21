@@ -1,0 +1,423 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function has done to memory since it started, and how each of its moves keeps that.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Agreement use
+    Agree, Encodes, IsPublic, IsWellFormed, MayBecome, block_is, has_byte, is_own, is_private,
+    is_real, is_visible, lies_on, own_part, shadow
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use
+    Changes, any_at, any_found, by_equality, by_test, unknown_block
+from RattleIeee.Compare use below
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use any, bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Value use BlockId, Byte, Provenance, byte, to_block, uninit
+from RattleMemory.Memory use Block, Memory
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Blocks stay where they are
+
+pub record Grows (setting : Setting) (memory after : Memory) : Type 0 where
+  pub keeps : (id : BlockId) (block : Block)
+      → get_elem? memory id ≡ some block
+      → is_visible setting block ≡ true
+      → (new : Block) × (get_elem? after id ≡ some new)
+        × (new.kind ≡ block.kind)
+        × (new.addresses ≡ block.addresses)
+
+pub block_found : (test : Block → Bool) (memory : Memory) (id : BlockId)
+    → block_is test memory id ≡ true
+    → (block : Block) × (get_elem? memory id ≡ some block) × (test block ≡ true)
+block_found test memory id passes = grind_qf
+
+same_visibility : (setting : Setting) (new old : Block)
+    → new.kind ≡ old.kind
+    → new.addresses ≡ old.addresses
+    → is_visible setting new ≡ is_visible setting old
+same_visibility setting new _ same_kind same_addresses =
+    λ i. is_visible setting (record new { kind = same_kind i; addresses = same_addresses i })
+
+mod _ {setting : Setting} where
+  pub grows_reflexive : {memory : Memory} → Grows setting memory memory
+  grows_reflexive = record { keeps = λ _ block found _. (block, found, refl, refl) }
+
+  pub grows_transitive :
+      {a b c : Memory} → Grows setting a b → Grows setting b c → Grows setting a c
+  grows_transitive first second = record {
+    keeps = λ id block found visible.
+        let middle = first.keeps id block found visible in
+        let last =
+          second.keeps id middle.0 middle.1
+            (same_visibility setting middle.0 block middle.2 middle.3 ∙ visible) in
+        (last.0, last.1, last.2 ∙ middle.2, last.3 ∙ middle.3);
+  }
+
+  pub stays_public : (Describes : Provenance → Type 0) {memory after : Memory}
+      → Grows setting memory after
+      → (provenance : Provenance) → IsPublic Describes memory provenance
+      → IsPublic Describes after provenance
+  stays_public _ {memory} grows (to_block id) is_public =
+      let old = block_found is_real memory id is_public in
+      let new = grows.keeps id old.0 old.1 (ap (λ it. it || is_own setting old.0) old.2) in
+      grind_qf only (new.1, ap (λ (it : Range). it.start) new.3, old.2)
+  stays_public _ _ _ is_public = is_public
+
+  pub stays_encoded : (Describes : Provenance → Type 0) {memory after : Memory}
+      → Grows setting memory after
+      → (it : Byte) (actual : ℕ) → Encodes Describes memory it actual
+      → Encodes Describes after it actual
+  stays_encoded Describes grows (byte _ provenance) _ encodes =
+      (encodes.0, stays_public Describes grows provenance encodes.1)
+  stays_encoded _ _ _ _ encodes = encodes
+
+  mod _ {memory after : Memory} {id : BlockId} {block : Block}
+      (changes : Changes memory id block after) where
+    pub change_grows :
+        ((old : Block)
+          → get_elem? memory id ≡ some old
+          → (block.kind ≡ old.kind) × (block.addresses ≡ old.addresses))
+        → Grows setting memory after
+    change_grows in_place = record {
+      keeps = λ other old found _.
+          by_equality other id
+            (λ same.
+              let kept = in_place old (ap (get_elem? memory) (sym same) ∙ found) in
+              (block, ap (get_elem? after) same ∙ changes.here, kept.0, kept.1))
+            λ differs. elim (changes.elsewhere other differs) [
+              | inl same ↦ (old, same ∙ found, refl, refl)
+              | inr (missing, _) ↦ absurd (none-ne-some old (sym missing ∙ found))
+            ];
+    }
+
+    pub change_agrees : (Describes : Provenance → Type 0) (bytes new_bytes : ℕ → ℕ)
+        → Grows setting memory after
+        → Agree Describes memory bytes
+        → ((address : ℕ)
+            → has_byte address block ≡ true
+            → Encodes Describes memory (block.contents address) (new_bytes address))
+        → ((other : BlockId) (old : Block) (address : ℕ)
+            → ¬ (other ≡ id)
+            → get_elem? memory other ≡ some old
+            → has_byte address old ≡ true
+            → bytes address ≡ new_bytes address)
+        → Agree Describes after new_bytes
+    change_agrees Describes bytes new_bytes grows agree inside outside other it address found has =
+        stays_encoded Describes grows (it.contents address) (new_bytes address) (
+          by_equality other id
+            (λ same.
+              let equal : block ≡ it =
+                some-injective block it
+                  (sym changes.here ∙ ap (get_elem? after) (sym same) ∙ found) in
+              subst
+                (λ (b : Block).
+                  has_byte address b ≡ true
+                  → Encodes Describes memory (b.contents address) (new_bytes address))
+                equal (inside address) has)
+            λ differs. elim (changes.elsewhere other differs) [
+              | inl same ↦
+                  subst (Encodes Describes memory (it.contents address))
+                    (outside other it address differs (sym same ∙ found) has)
+                    (agree other it address (sym same ∙ found) has)
+              | inr (_, filler) ↦ absurd (false≢true (
+                    ap (has_byte address) (some-injective unknown_block it (sym filler ∙ found))
+                    ∙ has))
+            ])
+
+pub byte_is_in_range : (block : Block) (address : ℕ)
+    → has_byte address block ≡ true
+    → in_range block.addresses address ≡ true
+byte_is_in_range block address has = grind_qf
+
+abbrev pub own_view : Setting → Option Block → Option Block
+own_view setting found = bind found λ block. own_part setting [ block ] 0
+
+mod _ (setting : Setting) where
+  -- `own_part` keeps a block's place.
+  pub own_found : (memory : Memory) (id : BlockId) (part : Block)
+      → own_part setting memory id ≡ some part
+      → (block : Block) × (get_elem? memory id ≡ some block)
+        × (block.live && is_own setting block ≡ true)
+        × (cond (is_real block) (record block { contents = λ _. uninit; exposed = false }) block
+            ≡ part)
+  own_found memory id part is_part =
+      let found =
+        bind_found (get_elem? memory id) (λ block. own_part setting [ block ] 0) is_part in
+      let kept =
+        only_if_found (found.0.live && is_own setting found.0)
+          (cond (is_real found.0) (record found.0 { contents = λ _. uninit; exposed = false })
+            found.0)
+          found.2 in
+      (found.0, found.1, kept.0, kept.1)
+
+  pub same_place : (test : Bool) (block part : Block)
+      → cond test (record block { contents = λ _. uninit; exposed = false }) block ≡ part
+      → (block.addresses ≡ part.addresses)
+        × ((address : ℕ) → has_byte address block ≡ has_byte address part)
+  same_place true _ _ same = (λ i. (same i).addresses, λ address. ap (has_byte address) same)
+  same_place false _ _ same = (λ i. (same i).addresses, λ address. ap (has_byte address) same)
+
+  pub own_at : (memory : Memory) (id : BlockId) (block : Block)
+      → get_elem? memory id ≡ some block
+      → block.live && is_own setting block ≡ true
+      → (part : Block) × (own_part setting memory id ≡ some part)
+        × (block.addresses ≡ part.addresses)
+        × ((address : ℕ) → has_byte address block ≡ has_byte address part)
+  own_at memory id block found is_live =
+      let part =
+        cond (is_real block) (record block { contents = λ _. uninit; exposed = false }) block in
+      (part, ap (own_view setting) found ∙ ap (λ it. only_if it part) is_live,
+        (same_place (is_real block) block part refl).0,
+        (same_place (is_real block) block part refl).1)
+
+  pub private_unless_owned : (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
+      → IsWellFormed setting memory bytes
+      → in_range setting.stack address ≡ true
+      → ((id : BlockId) (part : Block)
+          → own_part setting memory id ≡ some part
+          → ¬ (has_byte address part ≡ true))
+      → is_private setting memory address ≡ true
+  private_unless_owned memory _ address well_formed on_stack unowned =
+      by_test (any (has_byte address) memory)
+        (λ taken.
+          let it = any_found (has_byte address) memory taken in
+          let own =
+            well_formed.owns_stack it.0 it.1 address it.2 (grind_qf only it.3)
+              (ap (λ test. test || in_range (shadow setting.stack) address) on_stack) in
+          let part = own_at memory it.0 it.1 it.2 (grind_qf only (it.3, own)) in
+          absurd (unowned it.0 part.0 part.1 (sym (part.3 address) ∙ it.3)))
+        λ free. ap₂ (λ a b. a && not b) on_stack free
+
+  pub stack_is_low : (memory : Memory) (bytes : ℕ → ℕ) (address : ℕ)
+      → IsWellFormed setting memory bytes
+      → in_range setting.stack address ≡ true
+      → 0 < address × address < 2 ^ 47
+  stack_is_low memory _ address well_formed on_stack =
+      let mapped = well_formed.is_mapped address (grind_qf only on_stack) in
+      (omega mapped.0, omega mapped.1)
+
+-- ## Frames
+
+-- Memory as a function found it.
+pub record Start (setting : Setting) : Type 0 where
+  pub top : ℕ
+  pub is_lent : (address : ℕ) → Bool
+  pub memory : Memory
+  pub bytes : ℕ → ℕ
+  pub stack_is_free : (id : BlockId) (block : Block)
+      → own_part setting memory id ≡ some block
+      → lies_on (range top (end_of setting.stack - top)) block.addresses ≡ true
+
+-- The function's own live stack blocks, as `own_part` shows them.
+abbrev pub Slots : Type 0
+Slots = BlockId → Option Block
+
+abbrev pub no_slots : Slots
+no_slots _ = none
+
+abbrev pub with_slot : Slots → BlockId → Option Block → Slots
+with_slot slots id slot other = cond (eqb other id) slot (slots other)
+
+abbrev pub or_else : Option Block → Option Block → Option Block
+or_else (some block) _ = some block
+or_else none other = other
+
+abbrev pub is_callers : {setting : Setting} → Start setting → (address : ℕ) → Bool
+is_callers {setting} start address =
+    not (start.is_lent address) && is_private setting start.memory address
+
+pub record InFrame {setting : Setting} (start : Start setting) (Describes : Provenance → Type 0)
+    (slots : Slots) (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where
+  pub agree : Agree Describes memory bytes
+  pub grows : Grows setting start.memory memory
+  pub blocks : (id : BlockId)
+      → own_part setting memory id ≡ or_else (slots id) (own_part setting start.memory id)
+  pub are_new : (id : BlockId) (block : Block)
+      → slots id ≡ some block
+      → (own_part setting start.memory id ≡ none)
+        × (lies_on (range setting.stack.start (start.top - setting.stack.start)) block.addresses
+            ≡ true)
+  pub keeps_callers : (address : ℕ)
+      → start.top ≤ address
+      → is_callers start address ≡ true
+      → bytes address ≡ start.bytes address
+
+pub with_slot_here :
+    (slots : Slots) (id : BlockId) (slot : Option Block) → with_slot slots id slot id ≡ slot
+with_slot_here slots id slot =
+    let test : eqb id id ≡ true = grind_qf in ap (λ it. cond it slot (slots id)) test
+
+pub with_slot_elsewhere : (slots : Slots) (id : BlockId) (slot : Option Block) (other : BlockId)
+    → ¬ (other ≡ id)
+    → with_slot slots id slot other ≡ slots other
+with_slot_elsewhere slots id slot other differs =
+    let test : eqb other id ≡ false = grind_qf only differs in
+    ap (λ it. cond it slot (slots other)) test
+
+mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Type 0} where
+  pub frame_at_start :
+      Agree Describes start.memory start.bytes
+      → InFrame start Describes no_slots start.memory start.bytes
+  frame_at_start agree = record {
+    agree = agree;
+    grows = grows_reflexive;
+    blocks = λ _. refl;
+    are_new = λ _ block never. absurd (none-ne-some block never);
+    keeps_callers = λ _ _ _. refl;
+  }
+
+  mod _ {slots : Slots} {memory : Memory} {bytes : ℕ → ℕ}
+      (frame : InFrame start Describes slots memory bytes) where
+    pub frame_at_exit :
+        ((id : BlockId) → slots id ≡ none)
+        → MayBecome setting
+            (λ address. leb start.top address && not (start.is_lent address))
+            start.memory start.bytes memory bytes
+    frame_at_exit all_freed = record {
+      same_addresses = frame.grows.keeps;
+      same_stack_blocks = λ id.
+          frame.blocks id ∙ ap (λ it. or_else it (own_part setting start.memory id)) (all_freed id);
+      same_private_bytes = λ address kept was_private.
+          frame.keeps_callers address (grind_qf only kept) (grind_qf only (kept, was_private));
+    }
+
+    -- A block on the stack is this function's or a caller's.
+    pub whose_block : (id : BlockId) (part : Block)
+        → own_part setting memory id ≡ some part
+        → (slots id ≡ some part) ⊎ (own_part setting start.memory id ≡ some part)
+    whose_block id part found = either (slots id) (sym (frame.blocks id) ∙ found)
+      where
+        either : (slot : Option Block)
+            → or_else slot (own_part setting start.memory id) ≡ some part
+            → (slot ≡ some part) ⊎ (own_part setting start.memory id ≡ some part)
+        either (some _) same = inl same
+        either none same = inr same
+
+    pub slot_found : (id : BlockId) (part : Block)
+        → slots id ≡ some part
+        → own_part setting memory id ≡ some part
+    slot_found id _ is_slot =
+        frame.blocks id ∙ ap (λ it. or_else it (own_part setting start.memory id)) is_slot
+
+    mod _ {some_bytes : ℕ → ℕ} (well_formed : IsWellFormed setting memory some_bytes) where
+      pub callers_stay_private : (address : ℕ)
+          → start.top ≤ address
+          → is_callers start address ≡ true
+          → is_private setting memory address ≡ true
+      callers_stay_private address above was_private =
+          let on_stack : in_range setting.stack address ≡ true = grind_qf only was_private in
+          let low = stack_is_low setting memory some_bytes address well_formed on_stack in
+          private_unless_owned setting memory some_bytes address well_formed on_stack
+            λ id part found has. elim (whose_block id part found) [
+              | inl is_slot ↦ grind_qf only ((frame.are_new id part is_slot).1,
+                  byte_is_in_range part address has, above, low.1, on_stack)
+              | inr is_old ↦
+                  let old = own_found setting start.memory id part is_old in
+                  let same = (same_place setting (is_real old.0) old.0 part old.3).1 address in
+                  grind_qf only (any_at (has_byte address) start.memory id old.0 old.1 (same ∙ has),
+                    was_private)
+            ]
+
+      -- The frame's bytes that none of its slots has.
+      pub is_spill : (address : ℕ)
+          → address < start.top
+          → in_range setting.stack address ≡ true
+          → ((id : BlockId) (part : Block)
+              → slots id ≡ some part
+              → ¬ (in_range part.addresses address ≡ true))
+          → is_private setting memory address ≡ true
+      is_spill address below on_stack unowned =
+          let low = stack_is_low setting memory some_bytes address well_formed on_stack in
+          private_unless_owned setting memory some_bytes address well_formed on_stack
+            λ id part found has.
+              let inside = byte_is_in_range part address has in
+              elim (whose_block id part found) [
+                | inl is_slot ↦ unowned id part is_slot inside
+                | inr is_old ↦
+                    grind_qf only (start.stack_is_free id part is_old, inside, below, low.1)
+              ]
+
+    -- The thread synchronizes, or a callee returns.
+    pub frame_after_others :
+        {kept : ℕ → Bool} {after : Memory} {new_bytes : ℕ → ℕ} (NowDescribes : Provenance → Type 0)
+        → ((address : ℕ)
+            → start.top ≤ address
+            → is_callers start address ≡ true
+            → is_private setting memory address ≡ true)
+        → MayBecome setting kept memory bytes after new_bytes
+        → ((address : ℕ)
+            → start.top ≤ address
+            → start.is_lent address ≡ false
+            → kept address ≡ true)
+        → Agree NowDescribes after new_bytes
+        → InFrame start NowDescribes slots after new_bytes
+    frame_after_others _ still_private becomes is_kept_too agree = record {
+      agree = agree;
+      grows = grows_transitive frame.grows (record { keeps = becomes.same_addresses });
+      blocks = λ id. becomes.same_stack_blocks id ∙ frame.blocks id;
+      are_new = frame.are_new;
+      keeps_callers = λ address above was_private.
+          becomes.same_private_bytes address (is_kept_too address above (grind_qf only was_private))
+            (still_private address above was_private)
+          ∙ frame.keeps_callers address above was_private;
+    }
+
+    pub after_change :
+        {after : Memory} {id : BlockId} {block : Block} (new_slots : Slots) (new_bytes : ℕ → ℕ)
+        → Changes memory id block after
+        → Grows setting memory after
+        → Agree Describes after new_bytes
+        → ((address : ℕ)
+            → start.top ≤ address
+            → is_callers start address ≡ true
+            → new_bytes address ≡ bytes address)
+        → ((other : BlockId) → ¬ (other ≡ id) → new_slots other ≡ slots other)
+        → own_view setting (some block) ≡ or_else (new_slots id) (own_part setting start.memory id)
+        → ((part : Block)
+            → new_slots id ≡ some part
+            → (own_part setting start.memory id ≡ none)
+              × (lies_on
+                    (range setting.stack.start (start.top - setting.stack.start))
+                    part.addresses
+                  ≡ true))
+        → InFrame start Describes new_slots after new_bytes
+    after_change {after} {id} new_slots _ changes grows agree same_bytes same_slots here is_new =
+        record {
+          agree = agree;
+          grows = grows_transitive frame.grows grows;
+          blocks = λ other.
+              by_equality other id
+                (λ same.
+                  subst
+                    (λ it.
+                      own_part setting after it
+                      ≡ or_else (new_slots it) (own_part setting start.memory it))
+                    (sym same) (ap (own_view setting) changes.here ∙ here))
+                λ differs.
+                  let kept : own_part setting after other ≡ own_part setting memory other =
+                    elim (changes.elsewhere other differs) [
+                      | inl same ↦ ap (own_view setting) same
+                      | inr (missing, filler) ↦
+                          ap (own_view setting) filler ∙ ap (own_view setting) (sym missing)
+                    ] in
+                  kept
+                  ∙ frame.blocks other
+                  ∙ ap (λ it. or_else it (own_part setting start.memory other))
+                      (sym (same_slots other differs));
+          are_new = λ other part is_slot.
+              by_equality other id
+                (λ same.
+                  let it = is_new part (ap new_slots (sym same) ∙ is_slot) in
+                  (ap (own_part setting start.memory) same ∙ it.0, it.1))
+                λ differs. frame.are_new other part (sym (same_slots other differs) ∙ is_slot);
+          keeps_callers = λ address above was_private.
+              same_bytes address above was_private ∙ frame.keeps_callers address above was_private;
+        }

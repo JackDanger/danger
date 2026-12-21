@@ -1,0 +1,679 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for an operator or a cast leaves its value in `rax`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Running use From, forget_step, take_step
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit, set_flags, set_register
+from Rattle.x64_refinement.specs.Instructions use Rax, Rcx, Register
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    Extend, IsScalar, LoadScalar, as_scalar, is_scalar, operand_repr
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Scalar, ShapeId, Shapes, a_bool, a_float, an_int, long_repr, repr_of, repr_of_known,
+    repr_of_scalar, repr_of_shape, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use
+    Binary, BinaryValue, CastValue, ConvertScalar, TruncatedValue, Unary, UnaryValue, WordBinary,
+    is_common
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, along, at_address, at_fault, passed, past_reserves,
+    the_context, the_declarations, world_at
+from Rattle.x64_refinement.specs.Lemmas.Changes use Computes
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    repr_of_operand, run_extend, run_load_scalar, run_prepare_source
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr, repr_of_type
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Floats use
+    Converts, is_scalar_as, rounds_to_of_rounded, run_float_operator, run_float_unary,
+    run_from_float, run_to_float, sized_type
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use
+    extend_int, extend_int-low_bits, low_bits-to_word, to_word, to_word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use run_low_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use
+    Agrees, IsWordKind, exact_agrees, wrapped_represents
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use by_choice
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithValue, as_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Uncommon use run_integer_operator, run_integer_unary
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Words use run_word_binary, run_word_unary
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    IsWordSized, Represents, extend, scalar_of, scalar_of_int
+from RattleDenotation.Context use Action, concrete, has_type
+from RattleDenotation.Denotation use run_action
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, cast_by, evaluate, gives_in, read_as, with_bits
+from RattleFunction.Agreement use is_own
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use program_in
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Convert use to_signed
+use RattleIeee.Float as Ieee
+from RattleIeee.Float use Format, binary32, binary64
+from RattleInstances.Thread use ThreadStep, chooses
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Floats use as_float, as_float_type, float_size, is_pattern, some_nan
+use RattleLanguage.Operators as Mir
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, exact, reinterpreted_value, rounded_value,
+    truncated_value, unary_mode, unary_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, Operand, Rvalue, TermIndex, Ty, UnaryOp, any_nan, binary, bit_cast, cast,
+    choose_bits, generic, i128, isize, rounding_cast, strict, truncating_cast, u128, u32, u64,
+    unary, usize
+from RattleLanguage.Target use signed_word, unsigned_word
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bits_type, bool, eqb_IntTy, fits, float, int, maybe_nan, ptr, width
+from RattleLists.Cases use not_none
+from RattleMachine.Thread use Computation, at_node
+from RattleTrees.Node use choose, ω
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+forget_second : {A B C : Type 0} → A ⊎ (B × C) → A ⊎ B
+forget_second (inl a) = inl a
+forget_second (inr pair) = inr pair.0
+
+pub regroup :
+    {A B C D : Type 0} (first : Option A) (second : Option B) (f : A → B → Option C)
+    (g : C → Option D)
+    → bind first (λ a. bind second λ b. bind (f a b) g) ≡ bind (bind first λ a. bind second (f a)) g
+regroup none _ _ _ = refl
+regroup (some _) none _ _ = refl
+regroup (some _) (some _) _ _ = refl
+
+-- ## Types
+
+long_is_no_word : (found : Option ShapeId) → ¬ IsScalar (long_repr found)
+long_is_no_word none is_scalar = cc only is_scalar
+long_is_no_word (some _) is_scalar = cc only is_scalar
+
+known_word : (shapes : Shapes) (ty : Ty)
+    → IsScalar (repr_of_known shapes ty)
+    → repr_of_scalar ty ≡ repr_of_known shapes ty
+known_word _ (Ty.int u128) is_scalar = absurd (long_is_no_word _ is_scalar)
+known_word _ (Ty.int i128) is_scalar = absurd (long_is_no_word _ is_scalar)
+known_word _ (Ty.int _) _ = refl
+known_word _ _ _ = refl
+
+shape_of_scalar :
+    {linked : Linked} (this : Activation linked) (term : TermIndex) (own : Ty)
+    (found : Option ShapeId)
+    → this.plan.shapes.shape (generic term) ≡ found
+    → concrete (the_context this) (generic term) ≡ some (scalar own)
+    → IsScalar (repr_of_shape this.plan.shapes term found)
+    → repr_of_scalar own ≡ repr_of_shape this.plan.shapes term found
+shape_of_scalar this term own none _ _ is_scalar = absurd (cc only is_scalar)
+shape_of_scalar this term own (some id) has_shape is_own is_scalar =
+    let (ty, is_ty, describes) = this.has_shapes.shape (generic term) id has_shape in
+    let is_kind = (this.has_shapes.scalar_kind id ty own describes).1 (cc only (is_ty, is_own)) in
+    rw is_kind (known_word this.plan.shapes own (rw is_kind at is_scalar))
+
+pub repr_of_concrete : {linked : Linked} (this : Activation linked) (ty own : Ty)
+    → concrete (the_context this) ty ≡ some (scalar own)
+    → IsScalar (repr_of this.plan.shapes ty)
+    → repr_of_scalar own ≡ repr_of this.plan.shapes ty
+repr_of_concrete this (generic term) own is_own is_scalar =
+    shape_of_scalar this term own _ refl is_own is_scalar
+repr_of_concrete this usize own is_own _ =
+    let same : own ≡ Ty.int (unsigned_word (the_declarations this).target) = cc only is_own in
+    ap repr_of_scalar same
+    ∙ ap (λ target. repr_of_scalar (Ty.int (unsigned_word target))) this.host.is_linked.is_for_x86
+repr_of_concrete this isize own is_own _ =
+    let same : own ≡ Ty.int (signed_word (the_declarations this).target) = cc only is_own in
+    ap repr_of_scalar same
+    ∙ ap (λ target. repr_of_scalar (Ty.int (signed_word target))) this.host.is_linked.is_for_x86
+repr_of_concrete _ (Ty.array _ _) _ _ is_scalar = absurd (cc only is_scalar)
+repr_of_concrete _ (Ty.simd _ _) _ _ is_scalar = absurd (cc only is_scalar)
+repr_of_concrete _ (Ty.named _) _ _ is_scalar = absurd (cc only is_scalar)
+repr_of_concrete _ (Ty.maybe_uninit _) _ _ is_scalar = absurd (cc only is_scalar)
+repr_of_concrete this (Ty.int ty) own is_own is_scalar =
+    let same : own ≡ Ty.int ty = cc only is_own in
+    ap repr_of_scalar same ∙ known_word this.plan.shapes (Ty.int ty) is_scalar
+repr_of_concrete _ ty own is_own _ = let same : own ≡ ty = cc only is_own in ap repr_of_scalar same
+
+-- ## Casts that need no instruction
+
+mod _ (Public : Provenance → Type 0) where
+  int_cast_agrees : (to : Ty) (own : IntTy) (n : ℤ)
+      → IsScalar (repr_of_scalar to)
+      → as_float_type to ≡ none
+      → Agrees Public Unit (to_word n) (cast_value to (int own n))
+  int_cast_agrees (Ty.int ty) _ n is_scalar _ =
+      exact_agrees Public ty n _ (sized_type ty is_scalar).0 refl
+  int_cast_agrees (Ty.float _) _ _ _ no_float = absurd (cc only no_float)
+  int_cast_agrees (Ty.maybe_nan _) _ _ _ no_float = absurd (cc only no_float)
+  int_cast_agrees _ _ _ _ _ = tt
+
+  bool_cast_agrees : (to : Ty) (b : Bool)
+      → IsScalar (repr_of_scalar to)
+      → Agrees Public Unit (bit b) (cast_value to (bool b))
+  bool_cast_agrees (Ty.int u128) _ is_scalar = absurd (cc only is_scalar)
+  bool_cast_agrees (Ty.int i128) _ is_scalar = absurd (cc only is_scalar)
+  bool_cast_agrees (Ty.int _) true _ = (tt, (refl, refl, tt))
+  bool_cast_agrees (Ty.int _) false _ = (tt, (refl, refl, tt))
+  bool_cast_agrees _ _ _ = tt
+
+  same_bits : (ty : IntTy) (format : Format) (bits word : ℕ)
+      → eqb_IntTy ty (bits_type format) ≡ true
+      → Represents Public word (int ty (pos bits)) ↔ Represents Public word (float format bits)
+  same_bits ty binary32 bits word same =
+      rw (eq_of_eqb_IntTy ty u32 same) (λ it. grind_qf only it, λ it. grind_qf only it)
+  same_bits ty binary64 bits word same =
+      rw (eq_of_eqb_IntTy ty u64 same) (λ it. grind_qf only it, λ it. grind_qf only it)
+
+  reinterpreted_represents : (to : Ty) (a result : Value) (word : ℕ)
+      → Represents Public word a
+      → reinterpreted_value to a ≡ some result
+      → Represents Public word result
+  reinterpreted_represents (Ty.int ty) (float format bits) result word is_a casts =
+      let (same, is_result) =
+        only_if_found (eqb_IntTy ty (bits_type format)) (int ty (pos bits)) casts in
+      subst (Represents Public word) is_result ((same_bits ty format bits word same).1 is_a)
+  reinterpreted_represents (Ty.float format) (int ty (pos bits)) result word is_a casts =
+      let (same, is_result) =
+        only_if_found (eqb_IntTy ty (bits_type format)) (float format bits) casts in
+      subst (Represents Public word) is_result ((same_bits ty format bits word same).0 is_a)
+  reinterpreted_represents _ _ _ _ _ casts = absurd (cc only casts)
+
+abbrev IsNoInt : Value → Type 0
+IsNoInt (int _ _) = ⊥
+IsNoInt _ = Unit
+
+repr_of_int : (ty : IntTy) → IsWordSized ty → repr_of_scalar (Ty.int ty) ≡ scalar_repr (an_int ty)
+repr_of_int u128 never = absurd never
+repr_of_int i128 never = absurd never
+repr_of_int _ _ = refl
+
+int_is_extended : (Public : Provenance → Type 0) (ty : IntTy) (n : ℤ) (word : ℕ)
+    → Represents Public word (int ty n)
+    → extend (as_scalar (repr_of_scalar (Ty.int ty))) word ≡ word
+int_is_extended _ ty n _ (does_fit, is_word, is_sized) =
+    rw (repr_of_int ty is_sized, is_word)
+      (extend_int-low_bits ty n (to_word n) is_sized does_fit (to_word-lt n)
+        (low_bits-to_word ty n is_sized))
+
+-- A float is only truncated to an integer of the type that was asked for.
+exact_is_extended :
+    (Public : Provenance → Type 0) (ty : IntTy) (fails : Bool) (n : ℤ) (result : Value) (word : ℕ)
+    → cond fails none (exact ty n) ≡ some result
+    → Represents Public word result
+    → extend (as_scalar (repr_of_scalar (Ty.int ty))) word ≡ word
+exact_is_extended _ _ true _ _ _ gives_result _ = absurd (cc only gives_result)
+exact_is_extended Public ty false n result word gives_result represents =
+    int_is_extended Public ty n word (
+      subst⁻¹ (Represents Public word) (only_if_found (fits ty n) (int ty n) gives_result).1
+        represents)
+
+truncated_is_extended : (Public : Provenance → Type 0) (to : Ty) (a result : Value) (word : ℕ)
+    → IsNoInt a
+    → truncated_value to a ≡ some result
+    → Represents Public word result
+    → extend (as_scalar (repr_of_scalar to)) word ≡ word
+truncated_is_extended Public (Ty.int ty) (bool b) result word _ casts represents =
+    let same : result ≡ int ty (pos (cond b 1 0)) = cc only casts in
+    int_is_extended Public ty (pos (cond b 1 0)) word
+      (subst (Represents Public word) same represents)
+truncated_is_extended _ _ (int ty _) _ _ no_int _ _ = absurd no_int
+truncated_is_extended Public (Ty.int ty) a result word _ casts represents =
+    let (x, _, gives_result) =
+      bind_found (as_float a)
+        (λ x. cond (Ieee.is_nan x.1) none (exact ty (to_signed (width ty + 1) x.1))) casts in
+    exact_is_extended Public ty (Ieee.is_nan x.1) (to_signed (width ty + 1) x.1) result word
+      gives_result represents
+truncated_is_extended _ _ _ _ _ _ casts _ = absurd (cc only casts)
+
+-- ## Running an operator or a cast
+
+pub loads_a_scalar : (plan : Plan) (r : Register) (source : Operand) (at : Placement) (from to : ℕ)
+    → LoadScalar plan r source at from to
+    → IsScalar (operand_repr plan source)
+loads_a_scalar _ _ (Operand.copy _) _ _ _ code = code.fact.0
+loads_a_scalar _ _ (Operand.constant _ _) _ _ _ code = code.fact
+
+pub no_float_type : (to : Ty) (kind : Scalar)
+    → repr_of_scalar to ≡ scalar_repr kind
+    → IsWordKind kind
+    → as_float_type to ≡ none
+no_float_type (Ty.float format) kind is_kind is_word =
+    let same : kind ≡ a_float format = cc only is_kind in absurd (subst IsWordKind same is_word)
+no_float_type (Ty.maybe_nan format) kind is_kind is_word =
+    let same : kind ≡ a_float format = cc only is_kind in absurd (subst IsWordKind same is_word)
+no_float_type _ _ _ _ = refl
+
+pub pointers_have_no_cast : (to : Ty) (pointer : Pointer) (result : Value)
+    → ¬ (Converts to (ptr pointer) result ⊎ (truncated_value to (ptr pointer) ≡ some result))
+pointers_have_no_cast (Ty.int _) _ _ (inl (inl casts)) = cc only casts
+pointers_have_no_cast _ _ _ (inl (inl casts)) = cc only casts
+pointers_have_no_cast (Ty.int _) _ result (inl (inr (_, casts))) = not_none casts
+pointers_have_no_cast _ _ result (inl (inr (_, casts))) = not_none casts
+pointers_have_no_cast (Ty.int _) _ _ (inr casts) = cc only casts
+pointers_have_no_cast _ _ _ (inr casts) = cc only casts
+
+pub bool_casts : (to : Ty) (b : Bool) (result : Value)
+    → Converts to (bool b) result ⊎ (truncated_value to (bool b) ≡ some result)
+    → cast_value to (bool b) ≡ some result
+bool_casts (Ty.int _) _ _ (inl (inl casts)) = casts
+bool_casts _ _ _ (inl (inl casts)) = casts
+bool_casts (Ty.int _) _ result (inl (inr (_, casts))) = absurd (not_none casts)
+bool_casts _ _ result (inl (inr (_, casts))) = absurd (not_none casts)
+bool_casts (Ty.int _) _ _ (inr casts) = casts
+bool_casts _ _ _ (inr casts) = casts
+
+pub int_casts : (to : Ty) (own : IntTy) (n : ℤ) (result : Value)
+    → as_float_type to ≡ none
+    → Converts to (int own n) result
+    → cast_value to (int own n) ≡ some result
+int_casts _ _ _ _ _ (inl casts) = casts
+int_casts _ _ _ _ no_float (inr (_, casts)) = absurd (cc only (rw no_float at casts))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (result : Value) where
+  run_unary : (kind : Scalar) (operator : UnaryOp) (a : Value)
+      → Unary operator kind at from to
+      → scalar_of a ≡ some kind
+      → Represents (PublicIn this h.shared) (s.register Rax) a
+      → unary_value operator a ≡ some result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_unary (a_float format) UnaryOp.neg a code is_kind is_a =
+      run_float_unary at to a result is_a UnaryOp.neg format code is_kind
+  run_unary (a_float format) operator a code is_kind is_a =
+      run_float_unary at to a result is_a operator format code is_kind
+  run_unary kind UnaryOp.neg a code is_kind is_a =
+      run_word_unary at to a result is_a kind is_kind tt UnaryOp.neg tt code
+  run_unary kind UnaryOp.not a code is_kind is_a =
+      run_word_unary at to a result is_a kind is_kind tt UnaryOp.not tt code
+  run_unary kind operator a code is_kind is_a =
+      run_integer_unary at to a result is_a kind is_kind tt operator code
+
+  run_nothing : (found : Option Value) (word : ℕ)
+      → to ≡ from
+      → s.register Rax ≡ word
+      → found ≡ some result
+      → Agrees (PublicIn this h.shared) Unit word found
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_nothing found word code has_word is_found agrees rest = at_address code (
+      as_word s word result (subst (Agrees (PublicIn this h.shared) Unit word) is_found agrees).1
+        rest s refl has_word)
+
+  run_from_int : (new : Scalar) (ty : Ty) (own : IntTy) (n : ℤ)
+      → ConvertScalar (an_int own) new at from to
+      → repr_of_scalar ty ≡ scalar_repr new
+      → Represents (PublicIn this h.shared) (s.register Rax) (int own n)
+      → Converts ty (int own n) result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_from_int (a_float format) ty own n code is_new is_a casts =
+      run_to_float at to (int own n) result is_a own n ty format code refl is_new casts
+  run_from_int new ty own n code is_new is_a casts =
+      let no_float = no_float_type ty new is_new tt in
+      run_nothing _ (to_word n) code is_a.1 (int_casts ty own n result no_float casts)
+        (int_cast_agrees (PublicIn this h.shared) ty own n (is_scalar_as _ new is_new) no_float)
+
+  run_convert : (a : Value) (old new : Scalar) (ty : Ty)
+      → ConvertScalar old new at from to
+      → scalar_of a ≡ some old
+      → repr_of_scalar ty ≡ scalar_repr new
+      → Represents (PublicIn this h.shared) (s.register Rax) a
+      → Converts ty a result ⊎ ((truncated_value ty a ≡ some result) × IsNoInt a)
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_convert (int own n) old new ty code is_old is_new is_a casts =
+      let same = sym (scalar_of_int own n old is_old).1 in
+      run_from_int new ty own n (subst (λ kind. ConvertScalar kind new at from to) same code) is_new
+        is_a (elim casts [ inl it ↦ it | inr it ↦ absurd it.1 ])
+  run_convert (bool b) old new ty code is_old is_new is_a casts =
+      let same : old ≡ a_bool = cc only is_old in
+      run_nothing _ (bit b) (subst (λ kind. ConvertScalar kind new at from to) same code) is_a
+        (bool_casts ty b result (forget_second casts))
+        (bool_cast_agrees (PublicIn this h.shared) ty b (is_scalar_as _ new is_new))
+  run_convert (float format bits) old new ty code is_old is_new is_a casts =
+      let same : old ≡ a_float format = cc only is_old in
+      run_from_float at to (float format bits) result is_a format ty new
+        (subst (λ kind. ConvertScalar kind new at from to) same code) refl is_new
+        (forget_second casts)
+  run_convert (maybe_nan format bits) old new ty code is_old is_new is_a casts =
+      let same : old ≡ a_float format = cc only is_old in
+      run_from_float at to (maybe_nan format bits) result is_a format ty new
+        (subst (λ kind. ConvertScalar kind new at from to) same code) refl is_new
+        (forget_second casts)
+  run_convert (ptr pointer) _ _ ty _ _ _ _ casts =
+      absurd (pointers_have_no_cast ty pointer result (forget_second casts))
+  run_convert _ _ _ _ _ _ _ is_a _ = absurd is_a
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (result : Value) where
+  -- Extending changes nothing, since the converted value is already in range.
+  run_exact_truncation : (a : Value) (old new : Scalar) (ty : Ty)
+      → (ConvertScalar old new ▹ Extend new) at from to
+      → scalar_of a ≡ some old
+      → repr_of_scalar ty ≡ scalar_repr new
+      → Represents (PublicIn this h.shared) (s.register Rax) a
+      → truncated_value ty a ≡ some result
+      → IsNoInt a
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_exact_truncation a old new ty code is_old is_new is_a casts no_int rest =
+      run_convert at _ result a old new ty code.first is_old is_new is_a (inr (casts, no_int))
+        λ t keeps represents.
+          let same =
+            ap (λ repr. extend (as_scalar repr) (t.register Rax)) (sym is_new)
+            ∙ truncated_is_extended (PublicIn this h.shared) ty a result _ no_int casts
+                represents in
+          run_extend at to new code.rest
+            (as_word s (t.register Rax) result represents rest _ keeps same)
+
+  run_truncation : (a : Value) (old new : Scalar) (ty : Ty)
+      → (ConvertScalar old new ▹ Extend new) at from to
+      → scalar_of a ≡ some old
+      → repr_of_scalar ty ≡ scalar_repr new
+      → Represents (PublicIn this h.shared) (s.register Rax) a
+      → truncated_value ty a ≡ some result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_truncation (int own n) old new (Ty.int ty) code is_old is_new is_a casts rest =
+      let (is_sized, has_repr) = sized_type ty (is_scalar_as _ new is_new) in
+      let kinds : (old ≡ an_int own) × (new ≡ an_int ty) =
+        (sym (scalar_of_int own n old is_old).1, ap as_scalar (sym is_new ∙ has_repr)) in
+      let same : int ty (Mir.wrap ty n) ≡ result = cc only casts in
+      let known =
+        subst (λ kind. (ConvertScalar (an_int own) kind ▹ Extend kind) at from to) kinds.1
+          (subst (λ kind. (ConvertScalar kind new ▹ Extend new) at from to) kinds.0 code) in
+      let word = extend_int ty (s.register Rax) in
+      at_address known.first (
+        run_extend at to (an_int ty) known.rest (
+          rest _ refl (
+            subst (Represents (PublicIn this h.shared) word) same
+              (wrapped_represents (PublicIn this h.shared) ty n _ is_sized is_a.1))))
+  run_truncation (int _ _) _ _ _ _ _ _ _ casts _ = absurd (cc only casts)
+  run_truncation (ptr pointer) _ _ ty _ _ _ _ casts _ =
+      absurd (pointers_have_no_cast ty pointer result (inr casts))
+  run_truncation a old new ty code is_old is_new is_a casts rest =
+      run_exact_truncation a old new ty code is_old is_new is_a casts tt rest
+
+  pub run_binary : {scope : Scope this} {rsp : ℕ} {locals : Locals}
+      → Ready scope rsp locals h.shared (kept s)
+      → (kind : Scalar) (operator : BinaryOp) (right : Operand) (a b : Value)
+      → Binary this.plan operator kind right at from to
+      → scalar_of a ≡ some kind
+      → Represents (PublicIn this h.shared) (s.register Rax) a
+      → Expressions.read (the_context this) locals right ≡ some b
+      → binary_value operator a b ≡ some result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_binary ready (a_float format) operator right a b code is_kind is_a has_b applies rest =
+      let is_right =
+        subst (λ repr. HasRepr this repr b) (loads_a_scalar this.plan Rcx right at _ _ code.first)
+          (repr_of_operand ready.frame right b has_b) in
+      run_load_scalar at _ ready Rcx right b code.first has_b λ word is_b.
+        run_float_operator at to {s = set_register Rcx word s} a result is_a operator format b _
+          code.rest is_kind is_right is_b applies rest
+  run_binary ready kind operator right a b code is_kind is_a has_b applies rest =
+      by_choice (is_common operator && is_scalar (operand_repr this.plan right))
+        (WordBinary this.plan operator kind right) _ at from to code
+        (λ _ common.
+          run_prepare_source at _ ready right b common.code.first has_b λ junk can_read is_b.
+            run_word_binary at to {s = set_register Rcx junk s} a result is_a kind is_kind tt
+              operator _ b common.fact common.code.rest can_read is_b applies rest)
+        λ _ other.
+          run_low_word at _ ready right b other.code.first other.fact has_b λ low flags is_b.
+            run_integer_operator at to {s = set_register Rcx low (set_flags flags s)} a result is_a
+              kind is_kind tt operator b other.code.rest is_b applies rest
+
+-- ## MIR's side
+
+own_nan : (format : Format) (word : ℕ)
+    → is_pattern format word ≡ true
+    → none ≡ only_if (not (nan_bits format word)) word
+    → some_nan format word ≡ word
+own_nan format word is_small has_no_bits =
+    let same : word % 256 ^ float_size format ≡ word = mod-eq_of_lt (grind_qf only is_small) in
+    rw (same, nothing_given (nan_bits format word) has_no_bits)
+  where
+    nothing_given : (b : Bool) → none ≡ only_if (not b) word → b ≡ true
+    nothing_given true _ = refl
+    nothing_given false impossible_case = absurd (cc only impossible_case)
+
+mod _ {linked : Linked} {this : Activation linked} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (next : Value → Computation) where
+  pub unless_undefined : {A : Type 0} (found : Option A) (then : A → Option Action)
+      → ((a : A) → found ≡ some a → At aim (run_action (then a) >>= next) h pc s)
+      → At aim (run_action (bind found then) >>= next) h pc s
+  unless_undefined none _ _ = along (fault-bind next) at_fault
+  unless_undefined (some a) _ rest = rest a refl
+
+  -- MIR chooses the bits that the code's NaN already has.
+  giving_bits : (value : Value)
+      → Represents (PublicIn this h.shared) (s.register Rax) value
+      → ((result : Value)
+          → Represents (PublicIn this h.shared) (s.register Rax) result
+          → At aim (next result) (passed h) pc s)
+      → At aim (run_action (with_bits value) >>= next) h pc s
+  giving_bits (maybe_nan format (some bits)) (is_small, is_bits) rest =
+      let same =
+        (only_if_found (not (nan_bits format (s.register Rax))) (s.register Rax) (sym is_bits)).1 in
+      along (pure-bind (float format bits) next) (
+        past_reserves
+          (rest (float format bits) (subst (λ n. is_pattern format n ≡ true) same is_small, same)))
+  giving_bits (maybe_nan format none) (is_small, has_no_bits) rest =
+      let word = s.register Rax in
+      let chosen : At aim (pure (float format (some_nan format word)) >>= next) (passed h) pc s =
+        along
+          (pure-bind _ next
+            ∙ ap (λ n. next (float format n)) (own_nan format word is_small has_no_bits))
+          (rest (float format word) (is_small, refl)) in
+      along (node-bind _ next) (
+        past_reserves (record {
+          from =
+              take_step _
+                (subst⁻¹
+                  (λ n. ThreadStep (program_in this.host.setting) (at_node n this.site.callers) (
+                    resumed (pure (float format (some_nan format word)) >>= next)
+                      this.site.callers))
+                  (root-node _)
+                  (chooses ω (λ choice. pure (float format (some_nan format choice)) >>= next)
+                    this.site.callers word))
+                (forget_step (
+                  subst⁻¹
+                    (λ n.
+                      From aim.goal
+                        (world_at this (frames_after (at_node n this.site.callers) aim.frames)
+                          (pure (float format (some_nan format word)) >>= next) (passed h))
+                        pc s)
+                    (root-node
+                      (choose ω λ choice. pure (float format (some_nan format choice)) >>= next))
+                    chosen.from));
+        }))
+  giving_bits _ _ _ = along (fault-bind next) at_fault
+
+  pub giving : (mode : Mode) (value : Value)
+      → Represents (PublicIn this h.shared) (s.register Rax) value
+      → ((result : Value)
+          → Represents (PublicIn this h.shared) (s.register Rax) result
+          → At aim (next result) (passed h) pc s)
+      → At aim (run_action (gives_in mode value) >>= next) h pc s
+  giving any_nan value represents rest = giving_bits value represents rest
+  giving _ value represents rest =
+      along (pure-bind value next) (past_reserves (rest value represents))
+
+-- The code computes an expression's result, if it has one.
+abbrev pub Calculates : {linked : Linked} {this : Activation linked}
+    → Aim this
+    → Scope this
+    → (from to : ℕ) (meaning : Locals → Option Value) → Type 0
+Calculates aim scope from to meaning =
+    (locals : Locals) (tree : Computation) (h : Heap) (s : Core) (result : Value)
+    → Ready scope scope.bottom locals h.shared (kept s)
+    → meaning locals ≡ some result
+    → WithValue aim tree h to s result
+    → At aim tree h from s
+
+mod _ {linked : Linked} (this : Activation linked) (locals : Locals) where
+  pub read_scalar : (ty : Ty) (source : Operand) (a : Value)
+      → read_as (the_context this) locals ty source ≡ some a
+      → (Expressions.read (the_context this) locals source ≡ some a)
+        × (IsScalar (repr_of this.plan.shapes ty)
+            → scalar_of a ≡ some (as_scalar (repr_of this.plan.shapes ty)))
+  read_scalar ty source a has_a =
+      let (value, is_read, is_typed) =
+        bind_found (Expressions.read (the_context this) locals source) _ has_a in
+      let (has_ty, same) = only_if_found (has_type (the_context this) value ty) value is_typed in
+      (is_read ∙ ap some same,
+        λ is_scalar.
+          ap scalar_of (sym same)
+          ∙ subst (λ repr. HasRepr this repr value) is_scalar (repr_of_type this ty value has_ty))
+
+  pub cast_found :
+      (convert : Ty → Value → Option Value) (from to : Ty) (source : Operand) (result : Value)
+      → cast_by (the_context this) locals convert from to source ≡ some result
+      → (a : Value) × (ty : Ty) × (read_as (the_context this) locals from source ≡ some a)
+        × (concrete (the_context this) to ≡ some (scalar ty))
+        × (convert ty a ≡ some result)
+  cast_found convert from to source result casts =
+      let (a, has_a, converts) =
+        bind_found (read_as (the_context this) locals from source) _ casts in
+      let (own, is_own, gives_result) = bind_found (concrete (the_context this) to) _ converts in
+      let (ty, same, applies) = of_scalar a own gives_result in
+      (a, ty, has_a, is_own ∙ ap some same, applies)
+    where
+      of_scalar : (a : Value) (own : Concrete)
+          → (elim own as (λ _. Option Value) [ scalar ty ↦ convert ty a | _ ↦ none ]) ≡ some result
+          → (ty : Ty) × (own ≡ scalar ty) × (convert ty a ≡ some result)
+      of_scalar _ (scalar ty) applies = (ty, refl, applies)
+      of_scalar _ _ applies = absurd (cc only applies)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) where
+  pub computes : (rvalue : Rvalue) (mode : Mode) (meaning : Locals → Option Value)
+      → ((locals : Locals)
+          → evaluate (the_context this) locals rvalue ≡ bind (meaning locals) (gives_in mode))
+      → Calculates aim scope from to meaning
+      → Computes aim scope from to rvalue
+  computes rvalue mode meaning means calculates locals h s next _ ready rest =
+      along (ap (λ action. run_action action >>= next) (means locals)) (
+        unless_undefined next (meaning locals) (gives_in mode) λ result is_result.
+          calculates locals _ h s result ready is_result λ t keeps represents.
+            giving next mode result represents λ value is_value.
+              rest value (passed h) t
+                (subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps ready) λ _ _. is_value)
+
+  pub unary_computes : (operator : UnaryOp) (ty : Ty) (source : Operand)
+      → UnaryValue this.plan operator ty source at from to
+      → Computes aim scope from to (unary operator ty source)
+  unary_computes operator ty source code =
+      computes (unary operator ty source) (unary_mode operator)
+        (λ locals. bind (read_as (the_context this) locals ty source) (unary_value operator))
+        (λ _. refl)
+        λ locals tree h s result ready is_result rest.
+          let (a, has_a, applies) =
+            bind_found (read_as (the_context this) locals ty source) (unary_value operator)
+              is_result in
+          let (is_read, is_kind) = read_scalar this locals ty source a has_a in
+          run_load_scalar at _ ready Rax source a code.code.first is_read λ word is_a.
+            run_unary at to {s = set_register Rax word s} result _ operator a code.code.rest
+              (is_kind code.fact) is_a applies rest
+
+  pub binary_computes : (operator : BinaryOp) (ty : Ty) (left right : Operand)
+      → BinaryValue this.plan operator ty left right at from to
+      → Computes aim scope from to (binary operator ty left right)
+  binary_computes operator ty left right code =
+      computes (binary operator ty left right) (binary_mode operator)
+        (λ locals.
+          bind (read_as (the_context this) locals ty left)
+            λ a. bind (Expressions.read (the_context this) locals right) (binary_value operator a))
+        (λ locals.
+          regroup (read_as (the_context this) locals ty left)
+            (Expressions.read (the_context this) locals right) (binary_value operator)
+            (gives_in (binary_mode operator)))
+        λ locals tree h s result ready is_result rest.
+          let (a, has_a, has_rest) =
+            bind_found (read_as (the_context this) locals ty left) _ is_result in
+          let (b, has_b, applies) =
+            bind_found (Expressions.read (the_context this) locals right) (binary_value operator a)
+              has_rest in
+          let (is_read, is_kind) = read_scalar this locals ty left a has_a in
+          run_load_scalar at _ ready Rax left a code.code.first is_read λ word is_a.
+            run_binary at to {s = set_register Rax word s} result ready _ operator right a b
+              code.code.rest (is_kind code.fact) is_a has_b applies rest
+
+  cast_calculates : (convert : Ty → Value → Option Value) (old new : Ty) (source : Operand)
+      → CastValue this.plan old new source at from to
+      → ((ty : Ty) (a result : Value) → convert ty a ≡ some result → Converts ty a result)
+      → Calculates aim scope from to
+          λ locals. cast_by (the_context this) locals convert old new source
+  cast_calculates convert old new source code converts locals tree h s result ready is_result rest =
+      let (a, ty, has_a, is_ty, applies) =
+        cast_found this locals convert old new source result is_result in
+      let (is_read, is_kind) = read_scalar this locals old source a has_a in
+      run_load_scalar at _ ready Rax source a code.code.code.first is_read λ word is_a.
+        run_convert at to {s = set_register Rax word s} result a _ _ ty code.code.code.rest
+          (is_kind code.fact) (repr_of_concrete this new ty is_ty code.code.fact ∙ code.code.fact)
+          is_a (inl (converts ty a result applies)) rest
+
+  pub cast_computes : (old new : Ty) (source : Operand)
+      → CastValue this.plan old new source at from to
+      → Computes aim scope from to (cast old new source)
+  cast_computes old new source code =
+      computes (cast old new source) strict _ (λ _. refl)
+        (cast_calculates cast_value old new source code λ _ _ _ casts. inl casts)
+
+  pub rounding_cast_computes : (mode : Mode) (old new : Ty) (source : Operand)
+      → CastValue this.plan old new source at from to
+      → Computes aim scope from to (rounding_cast mode old new source)
+  rounding_cast_computes mode old new source code =
+      computes (rounding_cast mode old new source) mode _ (λ _. refl)
+        (cast_calculates (rounded_value mode) old new source code
+          λ ty a result casts. inr (mode, rounds_to_of_rounded mode ty a result casts))
+
+  pub truncating_cast_computes : (old new : Ty) (source : Operand)
+      → TruncatedValue this.plan old new source at from to
+      → Computes aim scope from to (truncating_cast old new source)
+  truncating_cast_computes old new source code =
+      computes (truncating_cast old new source) strict
+        (λ locals. cast_by (the_context this) locals truncated_value old new source) (λ _. refl)
+        λ locals tree h s result ready is_result rest.
+          let (a, ty, has_a, is_ty, applies) =
+            cast_found this locals truncated_value old new source result is_result in
+          let (is_read, is_kind) = read_scalar this locals old source a has_a in
+          run_load_scalar at _ ready Rax source a code.code.code.first is_read λ word is_a.
+            run_truncation at to {s = set_register Rax word s} result a _ _ ty code.code.code.rest
+              (is_kind code.fact)
+              (repr_of_concrete this new ty is_ty code.code.fact ∙ code.code.fact) is_a applies rest
+
+  pub bit_cast_computes : (old new : Ty) (source : Operand)
+      → LoadScalar this.plan Rax source at from to
+      → Computes aim scope from to (bit_cast old new source)
+  bit_cast_computes old new source code =
+      computes (bit_cast old new source) strict
+        (λ locals. cast_by (the_context this) locals reinterpreted_value old new source) (λ _. refl)
+        λ locals tree h s result ready is_result rest.
+          let (a, ty, has_a, _, applies) =
+            cast_found this locals reinterpreted_value old new source result is_result in
+          run_load_scalar at to ready Rax source a code
+            (read_scalar this locals old source a has_a).0
+            λ word is_a.
+              rest _ refl
+                (reinterpreted_represents (PublicIn this h.shared) ty a result word is_a applies)
+
+  pub choose_bits_computes : (format : Format) (source : Operand)
+      → LoadScalar this.plan Rax source at from to
+      → Computes aim scope from to (choose_bits format source)
+  choose_bits_computes format source code =
+      computes (choose_bits format source) any_nan
+        (λ locals. read_as (the_context this) locals (Ty.maybe_nan format) source) (λ _. refl)
+        λ locals tree h s a ready has_a rest.
+          run_load_scalar at to ready Rax source a code
+            (read_scalar this locals (Ty.maybe_nan format) source a has_a).0
+            λ word is_a. rest _ refl is_a

@@ -1,0 +1,310 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Relocating code, and how it carries over as the code grows.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.object.specs.Code use
+    AreInside, are_inside, distance, field_value, fill, has_near, is_close, little_endian,
+    overwrite, relocate, width
+from Rattle.object.types use
+    Address, AddressOrStub, Near, NearOrStub, relocation-Field as Field,
+    relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from native.List use
+    drop, drop-append_of_le, get_or, length, length-append, length-drop, length-take, take,
+    take-append_of_le, take_left
+from native.Nat use add-zero, add_assoc, suc-add, zero-add
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub length-little_endian : (count n : ℕ) → length (little_endian count n) ≡ count
+unfolding little_endian
+length-little_endian zero n = refl
+length-little_endian (suc count) n = ap suc (length-little_endian count (n / 256))
+
+drop-all : (n : ℕ) (xs : List ℕ) → length xs ≤ n → drop n xs ≡ []
+drop-all zero [] fits = refl
+drop-all zero (x ∷ xs) fits = absurd omega
+drop-all (suc n) [] fits = refl
+drop-all (suc n) (x ∷ xs) fits = drop-all n xs omega
+
+mod _ (offset word : ℕ) (bytes : List ℕ) where
+  unfolding overwrite
+
+  pub length-overwrite :
+      offset + 4 ≤ length bytes → length (overwrite offset word bytes) ≡ length bytes
+  length-overwrite fits = simp (length-append, length-take, length-drop, length-little_endian) omega
+
+  overwrite-append : (more : List ℕ)
+      → offset + 4 ≤ length bytes
+      → overwrite offset word (bytes ++ more) ≡ overwrite offset word bytes ++ more
+  overwrite-append more fits =
+      rw (take-append_of_le offset bytes more omega, drop-append_of_le (offset + 4) bytes more fits)
+        (simp append_assoc)
+
+  pub overwrite-last : (old : ℕ)
+      → offset ≡ length bytes
+      → overwrite offset word (bytes ++ little_endian 4 old) ≡ bytes ++ little_endian 4 word
+  overwrite-last old is_last =
+      rw
+        (drop-all (offset + 4) (bytes ++ little_endian 4 old)
+            (simp (length-append, length-little_endian) omega),
+          is_last, take_left, append-nil)
+
+pub overwrite-after : (front back : List ℕ) (offset word : ℕ)
+    → overwrite (length front + offset) word (front ++ back) ≡ front ++ overwrite offset word back
+unfolding overwrite
+overwrite-after [] back offset word = ap (λ at. overwrite at word back) (zero-add offset)
+overwrite-after (x ∷ front) back offset word =
+    rw (suc-add (length front) offset, suc-add (length front + offset) 4)
+      (ap (x ∷◌) (overwrite-after front back offset word))
+
+either_way : (P : List ℕ → List ℕ → Type 0) (test : Bool) {a b c d : List ℕ}
+    → P a c
+    → P b d
+    → P (cond test a b) (cond test c d)
+either_way _ true first _ = first
+either_way _ false _ second = second
+
+mod _ (offset place target : ℕ) (bytes : List ℕ) where
+  pub length-fill : (field : Field)
+      → offset + width field ≤ length bytes
+      → length (fill field offset place target bytes) ≡ length bytes
+  length-fill (Address _) fits = length-overwrite _ _ bytes omega
+  length-fill (AddressOrStub gap) fits =
+      let opened = length-overwrite offset 0xE9 bytes omega in
+      either_way (λ it _. length it ≡ length bytes) (is_close (place + 7) target) {c = []} {d = []}
+        (length-overwrite _ _ bytes omega)
+        (length-overwrite (offset + 1) gap (overwrite offset 0xE9 bytes) omega ∙ opened)
+  length-fill _ fits = length-overwrite _ _ bytes fits
+
+  fill-append : (field : Field) (more : List ℕ)
+      → offset + width field ≤ length bytes
+      → fill field offset place target (bytes ++ more)
+        ≡ fill field offset place target bytes ++ more
+  fill-append (Address _) more fits = overwrite-append _ _ bytes more omega
+  fill-append (AddressOrStub gap) more fits =
+      let opened = length-overwrite offset 0xE9 bytes omega in
+      either_way (λ it other. it ≡ other ++ more) (is_close (place + 7) target)
+        (overwrite-append _ _ bytes more omega)
+        (ap (overwrite (offset + 1) gap) (overwrite-append offset 0xE9 bytes more omega)
+          ∙ overwrite-append (offset + 1) gap (overwrite offset 0xE9 bytes) more omega)
+  fill-append _ more fits = overwrite-append _ _ bytes more fits
+
+  pub fill-after : (field : Field) (front : List ℕ)
+      → fill field (length front + offset) place target (front ++ bytes)
+        ≡ front ++ fill field offset place target bytes
+  fill-after (Address _) front =
+      rw (add_assoc (length front) offset 3) (overwrite-after front bytes _ _)
+  fill-after (AddressOrStub gap) front =
+      either_way (λ it other. it ≡ front ++ other) (is_close (place + 7) target)
+        (rw (add_assoc (length front) offset 3) (overwrite-after front bytes _ _))
+        (rw (add_assoc (length front) offset 1, overwrite-after front bytes offset 0xE9)
+          (overwrite-after front _ _ _))
+  fill-after _ front = overwrite-after front bytes _ _
+
+mod _ {Target : Type 0} where
+  pub inside_larger : (relocations : List (Relocation Target)) (size larger : ℕ)
+      → AreInside relocations size
+      → size ≤ larger
+      → AreInside relocations larger
+  inside_larger relocations size larger inside grows k default is_index =
+      omega (inside k default is_index)
+
+  pub inside_rest : (r : Relocation Target) (rest : List (Relocation Target)) (size : ℕ)
+      → AreInside (r ∷ rest) size
+      → AreInside rest size
+  inside_rest r rest size inside k default is_index = inside (suc k) default omega
+
+  pub inside_with : (relocations : List (Relocation Target)) (last : Relocation Target) (size : ℕ)
+      → AreInside relocations size
+      → last.offset + width last.field ≤ size
+      → AreInside (relocations ++ [ last ]) size
+  inside_with [] last size inside fits zero default is_index = fits
+  inside_with [] last size inside fits (suc k) default is_index = absurd omega
+  inside_with (r ∷ rest) last size inside fits zero default is_index = inside 0 r omega
+  inside_with (r ∷ rest) last size inside fits (suc k) default is_index =
+      inside_with rest last size (inside_rest r rest size inside) fits k default omega
+
+  pub inside_both : (first rest : List (Relocation Target)) (size : ℕ)
+      → AreInside first size
+      → AreInside rest size
+      → AreInside (first ++ rest) size
+  inside_both [] rest size in_first in_rest k default is_index = in_rest k default is_index
+  inside_both (r ∷ first) rest size in_first in_rest zero default is_index =
+      in_first 0 default omega
+  inside_both (r ∷ first) rest size in_first in_rest (suc k) default is_index =
+      inside_both first rest size (inside_rest r first size in_first) in_rest k default omega
+
+  pub has_near-append : (first rest : List (Relocation Target))
+      → has_near (first ++ rest) ≡ (has_near first || has_near rest)
+  has_near-append [] rest = refl
+  has_near-append (r ∷ first) rest = grind_qf only (has_near-append first rest)
+
+mod _ {Target : Type 0} (address : Target → ℕ) (base : ℕ) where
+  abbrev pub patch : Relocation Target → List ℕ → List ℕ
+  patch r bytes = fill r.field r.offset (base + r.offset) (address r.target) bytes
+
+  inside_patched : (r : Relocation Target) (rest : List (Relocation Target)) (bytes : List ℕ)
+      → AreInside (r ∷ rest) (length bytes)
+      → AreInside rest (length (patch r bytes))
+  inside_patched r rest bytes inside =
+      subst⁻¹ (AreInside rest) (length-fill r.offset _ _ bytes r.field (inside 0 r omega))
+        (inside_rest r rest _ inside)
+
+  pub length-relocate : (relocations : List (Relocation Target)) (bytes : List ℕ)
+      → AreInside relocations (length bytes)
+      → length (relocate address base relocations bytes) ≡ length bytes
+  length-relocate [] bytes inside = refl
+  length-relocate (r ∷ rest) bytes inside =
+      length-relocate rest (patch r bytes) (inside_patched r rest bytes inside)
+      ∙ length-fill r.offset _ _ bytes r.field (inside 0 r omega)
+
+  pub relocate-append : (relocations : List (Relocation Target)) (bytes more : List ℕ)
+      → AreInside relocations (length bytes)
+      → relocate address base relocations (bytes ++ more)
+        ≡ relocate address base relocations bytes ++ more
+  relocate-append [] bytes more inside = refl
+  relocate-append (r ∷ rest) bytes more inside =
+      ap (relocate address base rest)
+        (fill-append r.offset _ _ bytes r.field more (inside 0 r omega))
+      ∙ relocate-append rest (patch r bytes) more (inside_patched r rest bytes inside)
+
+  pub relocate-last :
+      (relocations : List (Relocation Target)) (last : Relocation Target) (bytes : List ℕ)
+      → relocate address base (relocations ++ [ last ]) bytes
+        ≡ patch last (relocate address base relocations bytes)
+  relocate-last [] last bytes = refl
+  relocate-last (r ∷ rest) last bytes = relocate-last rest last (patch r bytes)
+
+  pub relocate-both : (first rest : List (Relocation Target)) (bytes : List ℕ)
+      → relocate address base (first ++ rest) bytes
+        ≡ relocate address base rest (relocate address base first bytes)
+  relocate-both [] rest bytes = refl
+  relocate-both (r ∷ first) rest bytes = relocate-both first rest _
+
+  -- Adding bytes, with a relocation this far into them.
+  pub relocate-more :
+      (relocations : List (Relocation Target)) (last : Relocation Target) (bytes more : List ℕ)
+      (lead : ℕ)
+      → AreInside relocations (length bytes)
+      → last.offset ≡ length bytes + lead
+      → relocate address base (relocations ++ [ last ]) (bytes ++ more)
+        ≡ relocate address base relocations bytes
+          ++ fill last.field lead (base + last.offset) (address last.target) more
+  relocate-more relocations last bytes more lead inside is_last =
+      let front = relocate address base relocations bytes in
+      let starts : last.offset ≡ length front + lead =
+        omega only (is_last, length-relocate relocations bytes inside) in
+      relocate-last relocations last _
+      ∙ ap (patch last) (relocate-append relocations bytes more inside)
+      ∙ ap (λ at. fill last.field at (base + last.offset) (address last.target) (front ++ more))
+          starts
+      ∙ fill-after lead _ _ more last.field front
+
+  -- Adding four bytes, for the distance to a target.
+  pub relocate-placeholder :
+      (relocations : List (Relocation Target)) (offset : ℕ) (target : Target) (bytes : List ℕ)
+      → AreInside relocations (length bytes)
+      → offset ≡ length bytes
+      → relocate address base
+          (relocations ++ [ record { offset = offset; field = Near; target = target } ])
+          (bytes ++ little_endian 4 0)
+        ≡ relocate address base relocations bytes
+          ++ little_endian 4 (distance (base + offset + 4) (address target))
+  relocate-placeholder relocations offset target bytes inside is_last =
+      relocate-more relocations _ bytes _ 0 inside (is_last ∙ sym (add-zero _))
+      ∙ ap (relocate address base relocations bytes ++◌) (overwrite-last 0 _ [] 0 refl)
+
+  pub relocate-next :
+      (relocations : List (Relocation Target)) (i : ℕ) (default : Relocation Target)
+      (bytes : List ℕ)
+      → i < length relocations
+      → relocate address base (take (suc i) relocations) bytes
+        ≡ patch (get_or relocations i default) (relocate address base (take i relocations) bytes)
+  relocate-next [] i default bytes is_index = absurd omega
+  relocate-next (r ∷ rest) zero default bytes is_index = refl
+  relocate-next (r ∷ rest) (suc i) default bytes is_index =
+      relocate-next rest i default (patch r bytes) omega
+
+pub field_value-lt : (field : Field) (place target : ℕ) → field_value field place target < 2 ^ 32
+field_value-lt Near place target = omega
+field_value-lt _ place target = omega
+
+field_value-wrap : (field : Field) (place target : ℕ)
+    → field_value field (place % 2 ^ 64) target ≡ field_value field place target
+field_value-wrap Near place target = omega
+field_value-wrap _ place target = omega
+
+field_value-shift : (field : Field) (base at offset target : ℕ)
+    → field_value field (base + at + offset) (base + target)
+      ≡ field_value field (at + offset) target
+field_value-shift Near base at offset target = omega
+field_value-shift _ base at offset target = omega
+
+is_close-wrap : (place more target : ℕ)
+    → is_close (place % 2 ^ 64 + more) target ≡ is_close (place + more) target
+unfolding is_close
+is_close-wrap place more target = grind_qf
+
+is_close-shift : (base at offset more target : ℕ)
+    → is_close (base + at + offset + more) (base + target) ≡ is_close (at + offset + more) target
+unfolding is_close
+is_close-shift base at offset more target = grind_qf
+
+pub close_means : (from to : ℕ)
+    → (from < 2 ^ 63) × (to < 2 ^ 63)
+    → is_close from to ≡ true
+    → (to < from + 2 ^ 31) × (from < to + 2 ^ 31)
+unfolding is_close
+close_means from to are_low close = grind_qf
+
+pub fill-wrap : (field : Field) (offset place target : ℕ) (bytes : List ℕ)
+    → fill field offset (place % 2 ^ 64) target bytes ≡ fill field offset place target bytes
+fill-wrap (Address r) _ place target _ = rw (field_value-wrap (Address r) place target)
+fill-wrap (NearOrStub _) _ place target _ =
+    rw (is_close-wrap place 4 target, field_value-wrap Near place target)
+fill-wrap (AddressOrStub _) _ place target _ =
+    rw (is_close-wrap place 7 target, field_value-wrap (Address 0) place target)
+fill-wrap field offset place target bytes =
+    ap (λ word. overwrite offset word bytes) (field_value-wrap field place target)
+
+fill-shift : (field : Field) (base at offset target : ℕ) (bytes : List ℕ)
+    → fill field offset (base + at + offset) (base + target) bytes
+      ≡ fill field offset (at + offset) target bytes
+fill-shift (Address r) base at offset target _ =
+    rw (field_value-shift (Address r) base at offset target)
+fill-shift (NearOrStub _) base at offset target _ =
+    rw (is_close-shift base at offset 4 target, field_value-shift Near base at offset target)
+fill-shift (AddressOrStub _) base at offset target _ =
+    rw (is_close-shift base at offset 7 target, field_value-shift (Address 0) base at offset target)
+fill-shift field base at offset target bytes =
+    ap (λ word. overwrite offset word bytes) (field_value-shift field base at offset target)
+
+-- Relocations hold distances, so the code is the same at any load address.
+pub relocate-shift :
+    (base : ℕ) (address : Symbol → ℕ) (at : ℕ) (relocations : List (Relocation Symbol))
+    (bytes : List ℕ)
+    → relocate (λ symbol. base + address symbol) (base + at) relocations bytes
+      ≡ relocate address at relocations bytes
+relocate-shift base address at [] bytes = refl
+relocate-shift base address at (r ∷ rest) bytes =
+    ap (relocate (λ symbol. base + address symbol) (base + at) rest)
+      (fill-shift r.field base at r.offset (address r.target) bytes)
+    ∙ relocate-shift base address at rest _
+
+pub are_inside-true : (relocations : List (Relocation Symbol)) (size : ℕ)
+    → AreInside relocations size
+    → are_inside relocations size ≡ true
+are_inside-true [] size inside = refl
+are_inside-true (r ∷ rest) size inside =
+    grind_qf only (inside 0 r omega, are_inside-true rest size (inside_rest r rest size inside))
+
+pub of_are_inside : (relocations : List (Relocation Symbol)) (size : ℕ)
+    → are_inside relocations size ≡ true
+    → AreInside relocations size
+of_are_inside [] size passes k default is_index = absurd omega
+of_are_inside (r ∷ rest) size passes zero default is_index = grind_qf only passes
+of_are_inside (r ∷ rest) size passes (suc k) default is_index =
+    of_are_inside rest size (grind_qf only passes) k default (omega only is_index)

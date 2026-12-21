@@ -1,0 +1,231 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A type can own a heap's state, since it has no wand in it.
+mod Owning {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.heap.crate.proofs.Laws.Log {𝓁} use log_defining
+from Rattle.heap.specs.Basics use below, each, room_for, unused_bytes
+from Rattle.heap.specs.Layout use Page, PageType, Segment, page_at, page_header
+from Rattle.heap.specs.Lent use blanks, lent, run, waiting
+from Rattle.heap.specs.Pages use
+    backs, blank, blocks, free_list, freed_block, in_bin, known, lent_back, lists, living,
+    some_blocks, words
+from Rattle.heap.specs.Queue {𝓁} use links, queue
+from Rattle.heap.specs.Recent use kept, kept_in, recent
+from Rattle.heap.specs.Remote use chain
+from Rattle.heap.specs.Segments use
+    Entry, Status, backing, held, page_in, parked, queued, segment, unused
+from Rattle.heap.specs.Sizes use bin_size, full
+use Rattle.heap.specs.Stack as Stack
+from Rattle.heap.specs.State use
+    Contents, Local, first_page, frame, full_page, local_backing, local_field, maybe_local,
+    queued_page, running, segments, some_local, state, state_without
+from RattleAssertions.Assertion {𝓁} use Resources, ◌⊢◌
+from RattleAssertions.Shares use whole
+from RattleLanguage.Value use Pointer
+from RattleOwnership.Atom {𝓁} use has_remainder
+from RattleOwnership.Formula {𝓁} use Formula, fatom, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use ftruth
+from RattleOwnership.Meaning {𝓁} use defining, mean
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleSpecs.Proofs.SepAssertion {𝓁} use itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ◌≡◌
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  abbrev CanOwn : Formula → Type (𝓁 + 1)
+  CanOwn F = mean F ⊢ defining F
+
+  own_below : (n : ℕ) (Φ : ℕ → Formula) → ((j : ℕ) → CanOwn (Φ j)) → CanOwn (below n Φ)
+  own_below zero Φ h = itself
+  own_below (suc n) Φ h = mono (h n) (own_below n Φ h)
+
+  own_each :
+      {A : Type 0} (xs : List A) (Φ : A → Formula) → ((x : A) → CanOwn (Φ x)) → CanOwn (each xs Φ)
+  own_each [] Φ h = itself
+  own_each (x ∷ xs) Φ h = mono (h x) (own_each xs Φ h)
+
+  own_cond : (b : Bool) (P Q : Formula) → CanOwn P → CanOwn Q → CanOwn (cond b P Q)
+  own_cond true P Q p q = p
+  own_cond false P Q p q = q
+
+  own_unused : (b : Bool) (p : Pointer) (size : ℕ) → CanOwn (unused_bytes b p size)
+  own_unused true _ _ = itself
+  own_unused false _ _ = itself
+
+  own_links : (members earlier : List Pointer) → CanOwn (links earlier members)
+  own_links [] earlier = itself
+  own_links (x ∷ rest) earlier = mono itself (own_links rest [ x ])
+
+  own_queue : (first : Pointer) (members : List Pointer) → CanOwn (queue first members)
+  own_queue first members = mono itself (own_links members [])
+
+  own_backs : (s : Segment) → CanOwn (backs s)
+  unfolding backs
+  own_backs s = for_each λ it. mono itself (own_below s.page_count _ λ _. itself) ⨾ give it
+
+  own_words : (P : Page) → CanOwn (words P)
+  unfolding words
+  own_words P = itself
+
+  own_known : (P : Page) → CanOwn (known P)
+  own_known P = mono (own_backs P.segment) (own_words P)
+
+  own_bin : (P : Page) (bin : ℕ) → CanOwn (in_bin P bin)
+  unfolding living
+  own_bin P bin = itself
+
+  own_free_list : (P : Page) (numbers : List ℕ) (p : Pointer) → CanOwn (free_list P numbers p)
+  own_free_list P [] p = itself
+  own_free_list P (i ∷ rest) p =
+      for_each
+        λ z. choosing _ z (mono itself (mono itself (mono itself (own_free_list P rest z.1))))
+
+  own_used : (P : Page) (used : ℕ) → CanOwn (blocks P used)
+  unfolding lists
+  own_used P used = mono itself (
+      for_each λ z. choosing _ z (
+        mono itself (
+          mono (own_free_list P z.0.free_blocks z.0.free)
+            (mono itself (
+              mono (own_free_list P z.0.local_blocks z.0.local_free) (
+                mono itself (
+                  mono itself (mono itself (mono (own_unused z.0.is_new _ _) itself)))))))))
+
+  own_blocks : (P : Page) → CanOwn (some_blocks P)
+  own_blocks P = for_each λ used. choosing _ used (own_used P used)
+
+  own_page : (P : Page) (bin : ℕ) → CanOwn (page_in P bin)
+  own_page P bin = mono (own_bin P bin) (mono itself (own_blocks P))
+
+  own_blank : (s : Segment) (j : ℕ) → CanOwn (blank s j)
+  unfolding blank
+  own_blank s j = mono itself (
+      mono itself (
+        mono itself (mono (for_each λ b. choosing _ b (mono itself (own_unused b _ _))) itself)))
+
+  own_held : (s : Segment) (j : ℕ) (x : Status) → CanOwn (held s j x)
+  own_held s j unused = mono itself (own_blank s j)
+  own_held s j queued = itself
+  own_held s j parked = mono itself (
+      for_each λ z. choosing _ z (
+        mono (own_words z.0) (
+          mono (own_bin z.0 z.0.bin)
+            (for_each λ used. choosing _ used (mono itself (own_used z.0 used))))))
+
+  own_backing : (s : Segment) → CanOwn (backing s)
+  unfolding backing
+  own_backing s = mono itself (
+      mono itself (
+        mono itself (
+          mono itself (mono itself (mono itself (
+            own_below 32
+              (λ j.
+                cond (ltb j s.page_count)
+                  (fatom (has_remainder PageType whole (page_header s j) 0) ⋆ lent_back s j)
+                  (room_for PageType (page_header s j)))
+              λ j. own_cond (ltb j s.page_count) _ _ itself itself))))))
+
+  own_segment : (e : Entry) → CanOwn (segment e)
+  own_segment e = mono (own_backs e.segment) (
+      mono itself (
+        mono itself (
+          mono itself (
+            mono itself (
+              mono (own_backing e.segment) (
+                own_below e.segment.page_count _
+                  λ j. mono itself (mono itself (own_held e.segment j (e.status j)))))))))
+
+  own_segments : (first : Pointer) (members : List Entry) → CanOwn (segments first members)
+  own_segments first members =
+      mono (own_queue first _) (own_each members _ λ e. mono (own_segment e) itself)
+
+  own_blanks : (first : Pointer) (count : ℕ) → CanOwn (blanks first count)
+  own_blanks first count = for_each λ all. choosing _ all (
+      mono (own_queue first _) (own_each all _ λ z. mono (own_backs z.0) (own_blank z.0 z.1)))
+
+  own_lent : (p : Pointer) → CanOwn (lent p)
+  unfolding lent
+  own_lent p = for_each λ facts.
+      mono (own_blanks _ 32) (mono (own_blanks _ 4) itself) ⨾ give facts
+
+  own_frame : (H : Local) (c : Contents) → CanOwn (frame H running [] c)
+  unfolding local_backing
+  own_frame H c = for_each λ facts.
+      mono
+        (own_below 98 (λ q. queue (first_page H q) (map page_at (c.pages q)))
+          λ q. own_queue (first_page H q) _)
+        (mono (own_segments (local_field H 1) c.unfilled) (
+          mono (own_segments (local_field H 2) c.filled) (
+            mono itself (
+              mono (log_defining _ _) (
+                mono (own_each c.history _ λ _. itself) (
+                  mono itself
+                    (mono itself (mono itself (
+                      mono (own_each c.spare _ λ _. itself)
+                        (mono itself (mono itself (mono itself (own_lent _)))))))))))))
+      ⨾ give facts
+
+  own_queued : (H : Local) (q : ℕ) (P : Page) → CanOwn (queued_page H q P)
+  own_queued H q P = mono (own_known P) (
+      own_cond (eqb q full) (full_page H P) (page_in P q)
+        (for_each λ z. choosing _ z (mono (own_bin P z.0) (mono itself (own_blocks P))))
+        (own_page P q))
+
+  own_state : (H : Local) → CanOwn (state H running)
+  unfolding state_without
+  own_state H = for_each λ z. choosing _ z (
+      mono (own_frame H z.0) (
+        own_below 98 (λ q. each (z.0.pages q) (queued_page H q))
+          λ q. own_each (z.0.pages q) (queued_page H q) (own_queued H q)))
+
+  own_kept : (size count : ℕ) (p : Pointer) → CanOwn (kept size count p)
+  own_kept size zero p = itself
+  own_kept size (suc count) p = for_each λ z. choosing _ z (
+      mono (own_known z.0)
+        (mono itself (mono itself (mono itself (own_kept size count z.4)))))
+
+  own_recent : (r : Pointer) → CanOwn (recent r)
+  unfolding recent
+  own_recent r = for_each λ declared.
+      mono
+        (own_below 65 (kept_in r) λ bin.
+          for_each λ z. choosing _ z (mono itself (mono itself (own_kept (bin_size bin) z.1 z.0))))
+        itself
+      ⨾ give declared
+
+  own_chain : (P : Page) (more : ℕ) (first last : Pointer) → CanOwn (chain P more first last)
+  own_chain P more first last = for_each λ z. choosing _ z (mono (linked more first) itself)
+    where
+      linked : (count : ℕ) (p : Pointer)
+          → CanOwn (Stack.chain (freed_block P) (λ q. ftruth (q ≡ last)) count p)
+      linked zero _ = itself
+      linked (suc count) _ =
+          for_each λ z. choosing _ z (mono itself (mono itself (mono itself (linked count z.0))))
+
+  own_waiting :
+      (page : Pointer) (count : ℕ) (first last : Pointer) → CanOwn (waiting page count first last)
+  own_waiting page zero first last = itself
+  own_waiting page (suc more) first last =
+      for_each λ z. choosing _ z (mono (own_known z.0) (own_chain z.0 more first last))
+
+  own_run : (p : Pointer) → CanOwn (run p)
+  unfolding run
+  own_run p = for_each λ declared.
+      for_each (λ z. choosing _ z (
+        mono itself
+          (mono itself (mono itself (mono itself (mono (own_waiting z.0 z.1 z.2 z.3) itself))))))
+      ⨾ give declared
+
+  pub own_local : (p : Pointer) → mean (maybe_local p) ⊢ defining (maybe_local p)
+  own_local p =
+      own_cond (eqb p.address 0) ftrue (some_local p) itself
+        (
+          for_each λ z. choosing _ z (
+            mono (own_state z.0)
+              (mono (own_recent (local_field z.0 5)) (own_run (local_field z.0 9)))))

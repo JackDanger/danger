@@ -1,0 +1,428 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The numbers of an arrangement fit in a word.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Internal.Arrays use array_extent
+from Rattle.layout.specs.Internal.Bounds use
+    AreFromFields, CanFollow, CanNumber, CanStart, CanStartAfter
+from Rattle.layout.specs.Internal.Composite use IsAligned, field_extents
+from Rattle.layout.specs.Internal.Tags use IsNarrow
+from Rattle.layout.specs.Internal.Variants use
+    IsPrepared, IsTaggedBy, ahead, as_case, as_plan, as_slot, beats, cases_in, end_of_variant,
+    gap_after, guest_indices, guests_of, in_front, is_absent_case, payloads_by, plan_by_form,
+    plan_by_tag, plan_in, steps_to, tags_in_front
+from Rattle.layout.specs.Shape use as_extent
+from Rattle.layout.specs.Types.Plan use Plan
+from Rattle.layout.specs.Types.PlanTagging use Tagging
+from Rattle.layout.types use variant-Field as Field, variant-Variant as Variant
+from RattleIntegers.Proofs.Modulo use modulo-lt
+use RattleLanguage.Layout.Rules
+from RattleLanguage.Layout.Rules use
+    Case, Extent, cases_align, cases_from, discriminants, fields_end, largest, last_best, present,
+    round_up, smallest, tag_size, with_no_tag, with_tag_in_front, with_tag_in_niche
+from RattleLanguage.Options use without
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Proofs.Usable.Cases use
+    AreCases, IsCase, are_cases, case_divides, case_niche_is_proper, cases_align_is_power,
+    cases_found, in_larger, placed
+from RattleLanguage.Proofs.Usable.Fields use placed_end_shifted, slot_ends
+from RattleLanguage.Proofs.Usable.Lists use
+    each_map, in_map, largest_at, largest_is_least, smallest_at, split_bool, split_option
+from RattleLanguage.Proofs.Usable.Numbers use
+    int_size_is_power, power-max, power_divides, power_is_positive, round_up_is_least,
+    round_up_is_multiple, small_power, tag_size_is_power, tag_size_is_small
+from RattleLanguage.Proofs.Usable.TagInNiche use tag_in_niche_works
+from RattleLanguage.Syntax use Form, IntTy, Repr, c_payloads, overlaid, rust
+from RattleLanguage.Target use max_align, max_type_size, x86_64
+from RattleLanguage.Value use width
+from RattleLemmas.Options use IfSome
+from RattleUsable.Conditions use
+    Each, In, IsPowerOfTwo, IsProper, IsProperNiche, IsTagSize, is_supported_repr
+from native.Bool use eqb, leb
+from native.Decide use dec_le, ℕ_discrete
+from native.List use get_elem?, length, length-map
+from native.Nat use dvd-mul_left_of_dvd, dvd_of_mod-eq-zero, le_of_dvd, mod-lt, pow-le-pow_right
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+use std.Option as maybe
+from std.Option use Option, map as option_map, none, none as None, none-ne-some, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+pub power_is_small : (n : ℕ) → IsPowerOfTwo n → n < 2 ^ 64 → n ≤ 2 ^ 63
+power_is_small n (exponent, is) small = elim (dec_le exponent 63) [
+  | yes low ↦ omega (pow-le-pow_right {n = 2} omega {i = exponent} {j = 63} low)
+  | no high ↦ absurd (omega (pow-le-pow_right {n = 2} omega {i = 64} {j = exponent} omega))
+]
+
+pub small_power_is_aligned :
+    (n : ℕ) → IsPowerOfTwo n → n ≤ max_type_size x86_64 → n ≤ max_align x86_64
+small_power_is_aligned n (exponent, is) small = elim (dec_le exponent 62) [
+  | yes low ↦ omega (pow-le-pow_right {n = 2} omega {i = exponent} {j = 62} low)
+  | no high ↦ absurd (omega (pow-le-pow_right {n = 2} omega {i = 63} {j = exponent} omega))
+]
+
+pub array_extent_is_aligned :
+    (element : Extent) (count : ℕ) → IsAligned element → IsAligned (array_extent element count)
+array_extent_is_aligned _ zero aligned = aligned
+array_extent_is_aligned _ (suc _) aligned = aligned
+
+pub least_is_aligned : (repr : Repr) → is_supported_repr repr ≡ true → repr.align ≤ max_align x86_64
+least_is_aligned repr supported =
+    let divides : max_align x86_64 % repr.align ≡ 0 = grind_qf only supported in
+    le_of_dvd omega (dvd_of_mod-eq-zero repr.align divides)
+
+abbrev better : maybe.Option Rules.Plan → Rules.Plan → (Rules.Plan → Bool) → Rules.Plan
+better found plain P = elim found [ some other ↦ cond (P other) other plain | none ↦ plain ]
+
+mod _ (repr : Repr) (extents : List (List Extent)) (least : repr.align ≤ max_align x86_64)
+    (aligned : Each (Each IsAligned) extents) where
+  abbrev all_cases : List Case
+  all_cases = cases_from repr 0 extents
+
+  pub cases_are_aligned : Each (λ (case : Case). case.align ≤ max_align x86_64) all_cases
+  cases_are_aligned case (index, found) =
+      let (own, is_own, same) = cases_found repr extents 0 index case found index omega in
+      rw (← same) (
+        omega only (least,
+          largest_is_least (λ (it : Extent). it.align) (max_align x86_64) own
+            (aligned own (index, is_own))))
+
+  all_are_aligned : cases_align x86_64 all_cases ≤ max_align x86_64
+  all_are_aligned = omega only (
+      largest_is_least (λ (case : Case). case.align) (max_align x86_64) all_cases cases_are_aligned)
+
+  in_niche_is_aligned :
+      (found : maybe.Option Rules.Plan) (plain : Rules.Plan) (P : Rules.Plan → Bool)
+      → with_tag_in_niche x86_64 all_cases ≡ found
+      → plain.align ≤ max_align x86_64
+      → (better found plain P).align ≤ max_align x86_64
+  in_niche_is_aligned none _ _ _ small = small
+  in_niche_is_aligned (some other) plain P found small =
+      elim (P other) as (λ it. (cond it other plain).align ≤ max_align x86_64) [
+        | false ↦ small
+        | true ↦ elim (split_option (last_best (λ (case : Case). case.size) all_cases)) [
+          | inl empty ↦ absurd (none-ne-some other (rw empty at found))
+          | inr (_, is_host) ↦ rw (← (only_if_found _ _ (rw is_host at found)).1) all_are_aligned
+        ]
+      ]
+
+  by_tag : (tag : maybe.Option IntTy) → (plan_by_tag all_cases tag).align ≤ max_align x86_64
+  by_tag (some _) = omega only all_are_aligned
+  by_tag none =
+      let plain = with_tag_in_front x86_64 all_cases (tag_size x86_64 all_cases) in
+      let wins = λ (other : Rules.Plan). beats other plain in
+      let best = better (with_tag_in_niche x86_64 all_cases) plain wins in
+      elim (leb (length (present all_cases)) 1)
+        as (λ it. (cond it (with_no_tag x86_64 all_cases) best).align ≤ max_align x86_64) [
+          | true ↦ all_are_aligned
+          | false ↦ in_niche_is_aligned _ plain wins refl (omega only all_are_aligned)
+        ]
+
+  by_payloads : (tag : maybe.Option IntTy) → (payloads_by all_cases tag).align ≤ max_align x86_64
+  by_payloads (some _) = omega only all_are_aligned
+  by_payloads none = omega only all_are_aligned
+
+  by_form : (form : Form) (tag : maybe.Option IntTy)
+      → (plan_in all_cases form tag).align ≤ max_align x86_64
+  by_form rust tag = by_tag tag
+  by_form c_payloads tag = by_payloads tag
+  by_form overlaid _ = all_are_aligned
+
+-- The extents are those that the rules place, which a packing caps.
+pub plan_is_aligned : (repr : Repr) (extents : List (List Extent))
+    → is_supported_repr repr ≡ true
+    → Each (Each IsAligned) extents
+    → (plan_by_form (cases_from repr 0 extents) repr).align ≤ max_align x86_64
+plan_is_aligned repr extents supported aligned =
+    by_form repr extents (least_is_aligned repr supported) aligned repr.form repr.tag
+
+-- More than any variant needs with a tag in front, and a multiple of each alignment.
+abbrev most : ℕ
+most = 3 * 2 ^ 62
+
+pub rounds_to_word : (n align : ℕ)
+    → IsPowerOfTwo align
+    → align ≤ max_align x86_64
+    → n ≤ most
+    → round_up n align < 2 ^ 64
+rounds_to_word n align power small below = omega only (
+    round_up_is_least align (power_is_positive align power) n most below
+      (dvd-mul_left_of_dvd align (power_divides align (2 ^ 62) power (62, refl) small) 3))
+
+pub int_is_tag_size : (ty : IntTy) → width ty / 8 ≤ 8 → IsTagSize (width ty / 8)
+int_is_tag_size ty = small_power (width ty / 8) (int_size_is_power ty)
+
+pub narrow_count : (size : ℕ) → IsNarrow size → 256 ^ size ≤ 2 ^ 64
+narrow_count size narrow =
+    omega (pow-le-pow_right {n = 256} omega {i = size} {j = 8} (omega only narrow))
+
+pub fewer_without :
+    {A : Type 0} (test : A → Bool) (list : List A) → length (without test list) ≤ length list
+fewer_without _ [] = omega
+fewer_without test (first ∷ rest) = grind_qf (fewer_without test rest)
+
+smallest_is_within : (at_most : ℕ) (numbers : List ℕ)
+    → 0 < length numbers
+    → smallest (λ n. n) at_most numbers ≤ largest (λ n. n) numbers
+smallest_is_within _ [] some_number = absurd (omega some_number)
+smallest_is_within _ (_ ∷ _) _ = omega
+
+pub guests_are_in_order : (host : ℕ) (cases : List Case)
+    → 0 < length (guests_of host cases)
+    → (guest_indices host cases).start ≤ largest (λ n. n) (guests_of host cases)
+guests_are_in_order host cases = smallest_is_within (length cases) (guests_of host cases)
+
+-- Cases that are numbered in order have at most one host among them.
+mod _ (is_absent : Case → Bool) (host : ℕ) where
+  abbrev others : List Case → List Case
+  others cases = without (λ (case : Case). eqb case.index host) (without is_absent cases)
+
+  one_host : (start : ℕ) (cases : List Case)
+      → ((index : ℕ) (case : Case) → get_elem? cases index ≡ some case → case.index ≡ start + index)
+      → (length (without is_absent cases) ≤ length (others cases) + 1)
+        × (host < start → length (without is_absent cases) ≤ length (others cases))
+  one_host _ [] _ = (omega, λ _. omega)
+  one_host start (first ∷ rest) numbered =
+      let (at_most_one, none_later) =
+        one_host (start + 1) rest
+          λ index case found. omega only (numbered (suc index) case found) in
+      let own : first.index ≡ start + 0 = numbered 0 first refl in
+      elim (split_bool (is_absent first)) [
+        | inl absent ↦ rw absent (at_most_one, λ earlier. none_later (omega only earlier))
+        | inr there ↦ elim (split_bool (eqb first.index host)) [
+          | inl hosts ↦
+              let same : host ≡ start = grind_qf only (hosts, own) in
+              rw (there, hosts) (omega only (none_later (omega only same)),
+                  λ earlier. absurd (omega only (earlier, same)))
+          | inr visits ↦
+              rw (there, visits)
+                (omega only at_most_one, λ earlier. omega only (none_later (omega only earlier)))
+        ]
+      ]
+
+pub tags_are_small :
+    (size : ℕ) (cases : List Case) → Each (λ number. number < 256 ^ size) (tags_in_front size cases)
+tags_are_small size cases =
+    let positive = pow-le-pow_right {n = 256} omega {i = 0} {j = size} omega in
+    each_map (λ number. number < 256 ^ size) _ (discriminants x86_64 cases)
+      λ discriminant _. modulo-lt (256 ^ size) (omega only positive) discriminant
+
+pub gap_is_short : (count from : ℕ) (used : List ℕ)
+    → 0 < count
+    → 0 < length used
+    → (gap_after count used from).1 < count
+gap_is_short _ _ [] _ some_used = absurd omega
+gap_is_short count from (first ∷ rest) positive _ =
+    omega only (smallest_at (steps_to count from) count (first ∷ rest) first (0, refl),
+      mod-lt (first + count - from - 1) positive)
+
+mod _ (fields : List Field) (proper : Each IsProper (field_extents fields)) where
+  pub field_is_proper : (field : Field) → In field fields → IsProper (as_extent field.layout)
+  field_is_proper field member =
+      proper (as_extent field.layout)
+        (in_map (λ (it : Field). as_extent it.layout) fields field member)
+
+  pub niche_is_inside : (field : Field)
+      → In field fields
+      → field.offset + field.layout.niche.offset + field.layout.niche.size
+        ≤ fields_end (map as_slot fields)
+  niche_is_inside field member = omega only ((field_is_proper field member).niche.inside,
+      slot_ends (map as_slot fields) (as_slot field) (in_map as_slot fields field member))
+
+-- A variant with a large alignment takes no room, or it would be too large.
+end_after_tag : (case : Case)
+    → IsCase case
+    → case.size ≤ max_type_size x86_64
+    → case.align ≤ max_align x86_64
+    → (size : ℕ) → size ≤ 8
+    → fields_end (placed case size) ≤ most
+end_after_tag case is small aligned size narrow =
+    let shift = max 8 case.align in
+    let positive = power_is_positive case.align is.align in
+    let divides =
+      power_divides case.align shift is.align (power-max 8 case.align (3, refl) is.align) omega in
+    let end =
+      placed_end_shifted case.order case.extents shift size 0 (case_divides case is shift divides)
+        omega in
+    let rounded = round_up (fields_end (placed case 0)) case.align in
+    elim (ℕ_discrete rounded 0) [
+      | yes empty ↦ omega only (end, empty, aligned)
+      | no _ ↦ omega only (end, small, aligned, is.size)
+    ]
+
+-- Behind a tag padded to an alignment that is at most the largest, a variant ends as early.
+end_ahead : (case : Case)
+    → IsCase case
+    → case.size ≤ max_type_size x86_64
+    → (align : ℕ) → IsPowerOfTwo align → case.align ≤ align → align ≤ max_align x86_64
+    → (size : ℕ) → size ≤ 8
+    → fields_end (placed case (round_up size align)) ≤ most
+end_ahead case is small align power below aligned size narrow =
+    let shift = max 8 align in
+    let wide = power-max 8 align (3, refl) power in
+    let divides = power_divides case.align shift is.align wide (omega only below) in
+    let start =
+      round_up_is_least align (power_is_positive align power) size shift (omega only narrow)
+        (power_divides align shift power wide omega) in
+    let end =
+      placed_end_shifted case.order case.extents shift (round_up size align) 0
+        (case_divides case is shift divides) (omega only start) in
+    let rounded = round_up (fields_end (placed case 0)) case.align in
+    elim (ℕ_discrete rounded 0) [
+      | yes empty ↦ omega only (end, empty, aligned)
+      | no _ ↦ omega only (end, small, aligned, is.size)
+    ]
+
+mod _ (variants : List Variant) (prepared : Each IsPrepared variants)
+    (fields : AreFromFields (cases_in variants)) where
+  abbrev cases : List Case
+  cases = cases_in variants
+
+  pub from_fields : AreCases cases
+  from_fields =
+      subst AreCases (sym fields.is)
+        (are_cases fields.repr fields.extents fields.proper fields.align)
+
+  pub has_guest : (host : ℕ) → 1 < length (present cases) → 0 < length (guests_of host cases)
+  has_guest host several =
+      let guests = without (λ (case : Case). eqb case.index host) (present cases) in
+      let few =
+        one_host is_absent_case host 0 cases
+          λ index case found. omega only (from_fields.numbered index case found) in
+      omega only (several, few.0, length-map guests λ (case : Case). case.index)
+
+  sizes : Each (λ (case : Case). case.size ≤ max_type_size x86_64) cases
+  sizes =
+      each_map (λ (case : Case). case.size ≤ max_type_size x86_64) as_case variants
+        λ it member. (prepared it member).small
+
+  aligns : Each (λ (case : Case). case.align ≤ max_align x86_64) cases
+  aligns = rw fields.is (cases_are_aligned fields.repr fields.extents fields.least fields.aligned)
+
+  align_is_small : cases_align x86_64 cases ≤ max_align x86_64
+  align_is_small =
+      omega only (largest_is_least (λ (case : Case). case.align) (max_align x86_64) cases aligns)
+
+  pads_to_word : (n : ℕ) → n ≤ most → round_up n (cases_align x86_64 cases) < 2 ^ 64
+  pads_to_word n =
+      rounds_to_word n (cases_align x86_64 cases) (cases_align_is_power x86_64 cases from_fields)
+        align_is_small
+
+  pub largest_pads :
+      round_up (largest (λ (case : Case). case.size) cases) (cases_align x86_64 cases) < 2 ^ 64
+  largest_pads = pads_to_word (largest (λ (case : Case). case.size) cases) (
+      omega only (largest_is_least (λ (case : Case). case.size) (max_type_size x86_64) cases sizes))
+
+  mod _ (host : Case) (member : In host cases) where
+    pub host_pads : round_up host.size (cases_align x86_64 cases) < 2 ^ 64
+    host_pads = pads_to_word host.size (omega only (sizes host member))
+
+    pub host_niche_is_proper : (size : ℕ) → host.size ≤ size → IsProperNiche size host.niche
+    host_niche_is_proper size larger =
+        in_larger host.size size host.niche larger
+          (case_niche_is_proper host (from_fields.each host member))
+
+    pub start_after_host : Each (CanStartAfter host.niche.bytes) cases
+    start_after_host case own = (power_is_positive case.align (from_fields.each case own).align,
+        omega only (sizes host member, aligns case own,
+          (case_niche_is_proper host (from_fields.each host member)).inside))
+
+  pub follow_in_niche : (found : Option Plan) (size : ℕ)
+      → to_maybe (option_map as_plan found) ≡ with_tag_in_niche x86_64 cases
+      → size < 2 ^ 64
+      → IfSome found
+          (λ plan. (plan.size ≡ size) × CanNumber plan.tagging × Each (CanStart plan.tagging) cases)
+      → IfSome found λ plan. Each (CanFollow plan.tagging) cases
+  follow_in_niche None _ _ _ _ = tt
+  follow_in_niche (Some plan) _ is small (same, numbers, starts) = λ case member. record {
+    proper = (from_fields.each case member).fields;
+    numbers = numbers;
+    start = starts case member;
+    fits = omega only (small, same,
+        ((tag_in_niche_works x86_64 cases from_fields (as_plan plan) (sym is)).0.each case
+          member).fields);
+  }
+
+  mod _ (size : ℕ) (valid : IsTagSize size) where
+    ends : Each (λ case. fields_end (placed case size) ≤ most) cases
+    ends case member =
+        end_after_tag case (from_fields.each case member) (sizes case member) (aligns case member)
+          size (tag_size_is_small size valid)
+
+    abbrev pub ahead_start : ℕ
+    ahead_start = round_up size (cases_align x86_64 cases)
+
+    ahead_ends : Each (λ case. fields_end (placed case ahead_start) ≤ most) cases
+    ahead_ends case member =
+        end_ahead case (from_fields.each case member) (sizes case member) (cases_align x86_64 cases)
+          (cases_align_is_power x86_64 cases from_fields)
+          (omega only (largest_at (λ (it : Case). it.align) cases case member)) align_is_small
+          size (tag_size_is_small size valid)
+
+    pub start_pads : ahead_start < 2 ^ 64
+    start_pads = pads_to_word size (omega only (tag_size_is_small size valid))
+
+    pub follow_ahead : Each (CanFollow (ahead size ahead_start)) cases
+    follow_ahead case member = record {
+      proper = (from_fields.each case member).fields;
+      numbers = inr valid;
+      start = tt;
+      fits = omega only (ahead_ends case member);
+    }
+
+    pub follow_in_front : Each (CanFollow (in_front size)) cases
+    follow_in_front case member = record {
+      proper = (from_fields.each case member).fields;
+      numbers = inr valid;
+      start = tt;
+      fits = omega only (ends case member);
+    }
+
+    mod _ (new : List Variant) (same : cases_in new ≡ cases)
+        (tagged : Each (IsTaggedBy (in_front size)) new) where
+      moved_ends : Each (λ it. end_of_variant it ≤ most) new
+      moved_ends it member = omega only (ap fields_end (tagged it member).slots,
+          ends (as_case it) (subst (In (as_case it)) same (in_map as_case new it member)))
+
+      pub ends_in_word : Each (λ it. end_of_variant it < 2 ^ 64) new
+      ends_in_word it member = omega only (moved_ends it member)
+
+      mod _ (ahead : Each (IsTaggedBy (ahead size ahead_start)) new)
+          where
+        ahead_moved : Each (λ it. end_of_variant it ≤ most) new
+        ahead_moved it member = omega only (ap fields_end (ahead it member).slots,
+            ahead_ends (as_case it) (subst (In (as_case it)) same (in_map as_case new it member)))
+
+        pub ends_ahead_in_word : Each (λ it. end_of_variant it < 2 ^ 64) new
+        ends_ahead_in_word it member = omega only (ahead_moved it member)
+
+        pub ahead_pads :
+            round_up (max ahead_start (largest end_of_variant new))
+              (max size (cases_align x86_64 cases))
+            < 2 ^ 64
+        ahead_pads =
+            let narrow = tag_size_is_small size valid in
+            rounds_to_word (max ahead_start (largest end_of_variant new))
+              (max size (cases_align x86_64 cases))
+              (power-max size (cases_align x86_64 cases) (tag_size_is_power size valid)
+                (cases_align_is_power x86_64 cases from_fields))
+              (omega only (narrow, align_is_small))
+              (omega only (start_pads, narrow, align_is_small,
+                largest_is_least end_of_variant most new ahead_moved))
+
+      pub in_front_pads :
+          round_up (max size (largest end_of_variant new)) (max size (cases_align x86_64 cases))
+          < 2 ^ 64
+      in_front_pads =
+          let narrow = tag_size_is_small size valid in
+          rounds_to_word (max size (largest end_of_variant new))
+            (max size (cases_align x86_64 cases))
+            (power-max size (cases_align x86_64 cases) (tag_size_is_power size valid)
+              (cases_align_is_power x86_64 cases from_fields))
+            (omega only (narrow, align_is_small))
+            (omega only (narrow, largest_is_least end_of_variant most new moved_ends))

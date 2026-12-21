@@ -1,0 +1,305 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rule that a backend uses: an `Inst` does what its `exec` says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.parts.specs.Lemmas.Valid use valid
+from Rattle.parts.specs.Spells use Encodes
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.Instr use instr
+from Rattle.x64.specs.Needs use Needs, beyond, state
+from Rattle.x64.specs.Operand use addr, sn, ss, sz
+from Rattle.x64.specs.State use Core, State, address
+from Rattle.x64.specs.Valid use RealMem, Valid
+from Rattle.x64.types use Inst, Mem-Type as Mem, SyncOp
+from Rattle.x64_performs.specs.Lemmas.All use performs
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use tmem
+from Rattle.x64_performs.specs.Lemmas.Performs use Known-dull, Spelled, dull, dull_twice, view
+from Rattle.x64_performs.specs.Lemmas.Units use units_of
+from Rattle.x64_theory.specs.Lemmas.Left use exec-Left, exec_low
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, GetsTo, Host, IsAtomic, MayRun, Progress, Registers, Step, grants
+pub from Rattle.x86_processor.specs.Internal use core_of
+pub from Rattle.x86_processor.specs.Internal.Atomics use
+    Accesses, IsAligned, by_extension, by_move, by_store, by_update, word_at
+from Rattle.x86_processor.specs.Lemmas.Attempt use
+    can_is_granted, environment, is_usual, permissions
+from Rattle.x86_processor.specs.Lemmas.Rows use
+    Enables, KeepsAtomicity, Makes, Shows, at_start, once_is_atomic, row_may_run, row_steps
+from Rattle.x86_processor.specs.Lemmas.Text use HasInstruction, enters_kernel
+from Rattle.x86_processor.specs.Subset use is_ordinary_family, is_ordinary_unit
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain
+from RattleLanguage.Bytes use Range, in_range
+from RattleLemmas.Processor use set_flags
+from RattleLists.Cases use not_none, same_some
+from RattleX86Execution.Environment use Environment, Permits, places_of, to_physical
+from RattleX86Execution.User use IsUserState
+from RattleX86Instructions.Atomicity use IsAlignedWord, OnlyAsks
+from RattleX86Instructions.Cycle use IsAt, after_fetch
+from RattleX86Instructions.Operands use offset_of
+from RattleX86Instructions.Proofs.Atomicity use
+    OnlyAsks-cmpxchg, OnlyAsks-extend, OnlyAsks-xadd, OnlyAsks-xchg, OnlyAsks_load, OnlyAsks_store,
+    at_most_once-instructionCycle
+from RattleX86Instructions.Proofs.Fetching use IsUserState-after_fetch
+from RattleX86Instructions.Vectors use enables_unit
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from X86.Base.Bits use Bits, Byte, ofNat, toNat
+from X86.Base.Size use Size as OperandSize, Size32Down-size, bytes as Size-bytes
+use X86.Base.Table
+from X86.Init use Fin, if◌then◌else◌
+from X86.Insn.ExecUnit use ExecUnit, Instr-unit
+from X86.State.Regs use Gpr-ofNumber
+from X86.State.Translation use AccessKind
+from X86.Std.BitVec use toNat_lt
+use X86.Std.List as L
+from X86.Syntax.Operand use Encoding
+from native.List use get_or, length
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub shows_its_core : (host : Host) (cpu : Cpu Registers)
+    → Shows host view (core_of cpu) (toNat cpu.registers.rip) cpu
+shows_its_core host cpu = record {
+  rip = refl;
+  gpr = λ _ _. refl;
+  flags = record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl };
+  vec = λ n _. (ap (λ it. it % 2 ^ (if host.config.xcr0.zmmHi256 then 512 else 256)) omega, omega);
+  mask = λ n _. omega (toNat_lt (Table.get cpu.registers.mask (record { number = ofNat 3 n })));
+  bytes = λ _. refl;
+}
+
+-- The host has the features and the registers that the instruction needs.
+abbrev pub CanRun : Host → Inst → Type 0
+CanRun host i =
+    ((core : Fin (suc host.config.lastCore)) → Needs (host.config.cfg.cpu core) i)
+    × Enables host (state i)
+
+pub runs_baseline :
+    (host : Host) (i : Inst) → beyond i ≡ [] → state i ≡ Encoding.legacy → CanRun host i
+runs_baseline host i no_more is_legacy =
+    (λ core. grind_qf only (no_more, host.has_baseline core), subst⁻¹ (Enables host) is_legacy tt)
+
+-- The rule doesn't cover these.
+abbrev pub is_special : Inst → Bool
+is_special i =
+    enters_kernel (instr i)
+    || not (is_ordinary_family (instr i))
+    || not (is_ordinary_unit (ExecUnit.simd (state i)))
+
+none_holds : (a b c : Bool) → a || not b || not c ≡ false → (a ≡ false) × (b ≡ true) × (c ≡ true)
+none_holds a b c none_of = grind_qf
+
+fits_ordinary : (encoding : Encoding) (unit : ExecUnit)
+    → enables_unit encoding unit ≡ true
+    → is_ordinary_unit (ExecUnit.simd encoding) ≡ true
+    → is_ordinary_unit unit ≡ true
+fits_ordinary encoding unit fitting ordinary = grind_qf
+
+-- The image has this instruction from `pc` up to `next`.
+pub record HasInst (host : Host) (image : Image) (pc : ℕ) (i : Inst) (next : ℕ) : Type 0 where
+  pub bytes : List ℕ
+  pub in_image : (j : ℕ)
+      → j < length bytes
+      → (image.bytes (pc + j) ≡ some (get_or bytes j 0))
+        × (in_range image.code (pc + j) ≡ true)
+        × get_or bytes j 0 < 256
+  pub ends : (next ≡ pc + length bytes) × next < 2 ^ 47
+  pub encodes : Encodes bytes i × Spelled i
+  pub can_run : CanRun host i
+  pub is_simple : is_special i ≡ false
+
+pub byte_at : (bytes : List ℕ) (j : ℕ) (b : Byte)
+    → L.get? (map (ofNat 8) bytes) j ≡ some b
+    → j < length bytes × (ofNat 8 (get_or bytes j 0) ≡ b)
+byte_at [] _ _ listed = absurd (not_none listed)
+byte_at (_ ∷ _) zero _ listed = (omega, same_some listed)
+byte_at (_ ∷ rest) (suc j) b listed =
+    let later = byte_at rest j b listed in (omega later.0, later.1)
+
+pub same_length : (bytes : List ℕ) → length bytes ≡ L.length (map (ofNat 8) bytes)
+same_length [] = refl
+same_length (_ ∷ rest) = omega (same_length rest)
+
+has_instruction : {host : Host} {image : Image} {pc next : ℕ} {i : Inst}
+    → HasInst host image pc i next
+    → HasInstruction host image pc (instr i) next
+has_instruction {pc} code = record {
+  bytes = map (ofNat 8) code.bytes;
+  in_image = λ j b listed.
+      let which = byte_at code.bytes j b listed in
+      let found = code.in_image j which.0 in
+      (found.0 ∙ ap some (sym (toNat-ofNat_of_lt 8 _ found.2) ∙ ap toNat which.1), found.1);
+  decodes = λ core. code.encodes.0 _ (code.can_run.0 core);
+  ends = code.ends.0 ∙ ap (pc +◌) (same_length code.bytes);
+}
+
+-- ## Atomics
+
+mod _ (gpr : ℕ → ℕ) where
+  abbrev pub Suits : Inst → Rights → Type 0
+  Suits _ (plain _ _) = Unit
+  Suits i (atomic access) = Accesses gpr i access
+
+mod _ {host : Host} {image : Image} {pc : ℕ} (next : ℕ) (gpr : ℕ → ℕ) {cpu : Cpu Registers}
+    (is_at : toNat cpu.registers.rip ≡ pc)
+    (has_gpr : (n : ℕ)
+      → n < 16
+      → toNat (Table.get cpu.registers.gpr (Gpr-ofNumber n)) ≡ gpr n) where
+  mod _ {rights : Rights} (attempt : Attempt host image rights cpu) where
+    abbrev own : Environment
+    own = environment attempt (λ _. Unit {0}) λ _. ⊥
+
+    usual_after : (v : Bits 64) → IsUserState (after_fetch attempt.start v)
+    usual_after =
+        IsUserState-after_fetch
+          (is_usual attempt.start attempt.is_ordinary.1 attempt.is_ordinary.0 attempt.is_ordinary.2)
+
+    here : {i : Inst}
+        → HasInst host image pc i next
+        → IsAt own attempt.start attempt.contents (instr i) next
+    here code = at_start attempt _ _ is_at (has_instruction code)
+
+    names : (m : Mem)
+        → RealMem m
+        → (v : Bits 64) → toNat (offset_of (addr m) (after_fetch attempt.start v)) ≡ address gpr m
+    names m real v = (tmem m real).offset (after_fetch attempt.start v) gpr λ n small.
+        ap (λ (it : Registers). toNat (Table.get it.gpr (Gpr-ofNumber n))) attempt.has_registers
+        ∙ has_gpr n small
+
+    may_use : (kind : AccessKind) (word : Range)
+        → ((a : ℕ) → in_range word a ≡ true → grants image rights kind a ≡ true)
+        → Permits own kind word.start word.size
+    may_use kind word is_granted = record {
+      out = λ a above below.
+          can_is_granted attempt kind a ∙ is_granted a (grind_qf only (above, below));
+    }
+
+    aligned_word : (m : Mem) (size : OperandSize) (kind : AccessKind)
+        → RealMem m
+        → address gpr m % Size-bytes size ≡ 0
+        → ((a : ℕ) → in_range (word_at gpr m size) a ≡ true → grants image rights kind a ≡ true)
+        → (v : Bits 64)
+        → IsAlignedWord own (after_fetch attempt.start v) (addr m) kind (address gpr m) size
+    aligned_word m size kind real aligned is_granted v = record {
+      is_user = usual_after v;
+      is_flat = (tmem m real).is_flat;
+      is_at = names m real v;
+      is_aligned = aligned;
+      permitted = may_use kind (word_at gpr m size) is_granted;
+    }
+
+    only_access : {i : Inst} (access : Access)
+        → Instr-unit (instr i) ≡ ExecUnit.general
+        → HasInst host image pc i next
+        → ((v : Bits 64)
+            → OnlyAsks own
+                (Makes attempt access)
+                true attempt.contents
+                (instr i)
+                (after_fetch attempt.start v))
+        → (now : Progress) → GetsTo attempt now
+        → IsAtomic attempt access now.has_accessed now.rest
+    only_access access is_general code only_asks =
+        once_is_atomic attempt access (Makes attempt access) (λ _ it. it)
+          (at_most_once-instructionCycle (Makes attempt access) true is_general (here code)
+            λ v _. only_asks v)
+
+  is_atomic : {i : Inst} {access : Access}
+      → Accesses gpr i access
+      → Valid i
+      → HasInst host image pc i next
+      → (attempt : Attempt host image (atomic access) cpu) (now : Progress) → GetsTo attempt now
+      → IsAtomic attempt access now.has_accessed now.rest
+  unfolding places_of to_physical Size-bytes Instr-unit
+  is_atomic (by_move {s} {m} aligned) is_valid code attempt =
+      only_access attempt (Access.reads (word_at gpr m (ss s))) refl code λ v.
+        OnlyAsks_load _
+          (aligned_word attempt m (ss s) AccessKind.read is_valid.1.1 aligned
+            (λ _ inside. grind_qf only inside) v)
+          (refl, refl)
+  is_atomic (by_extension {n} {m} aligned) is_valid code attempt =
+      only_access attempt (Access.reads (word_at gpr m (Size32Down-size (sn n)))) refl code λ v.
+        OnlyAsks-extend _
+          (aligned_word attempt m (Size32Down-size (sn n)) AccessKind.read is_valid.1.1 aligned
+            (λ _ inside. grind_qf only inside) v)
+          (refl, refl)
+  is_atomic (by_store {w} {m} aligned) is_valid code attempt =
+      only_access attempt (Access.writes (word_at gpr m (sz w))) refl code λ v.
+        OnlyAsks_store _
+          (aligned_word attempt m (sz w) AccessKind.write is_valid.1.0 aligned (λ _ inside. inside)
+            v)
+          λ _ same. (refl, (refl, same))
+  is_atomic (by_update {o = SyncOp.Swap} {w} {m} _ aligned) is_valid code attempt =
+      only_access attempt (Access.updates (word_at gpr m (sz w))) refl code λ v.
+        OnlyAsks-xchg _
+          (aligned_word attempt m (sz w) AccessKind.write is_valid.0 aligned (λ _ inside. inside) v)
+          λ _. (refl, refl)
+  is_atomic (by_update {o = SyncOp.Add} {w} {m} _ aligned) is_valid code attempt =
+      only_access attempt (Access.updates (word_at gpr m (sz w))) refl code λ v.
+        OnlyAsks-xadd _
+          (aligned_word attempt m (sz w) AccessKind.write is_valid.0 aligned (λ _ inside. inside) v)
+          λ _. (refl, refl)
+  is_atomic (by_update {o = SyncOp.CompareSwap} {w} {m} _ aligned) is_valid code attempt =
+      only_access attempt (Access.updates (word_at gpr m (sz w))) refl code λ v.
+        OnlyAsks-cmpxchg _
+          (aligned_word attempt m (sz w) AccessKind.write is_valid.0 aligned (λ _ inside. inside) v)
+          λ _. (refl, refl)
+  is_atomic (by_update {o = SyncOp.Load} is_update _) _ _ _ = absurd (is_update refl)
+
+keeps_atomicity :
+    {host : Host} {image : Image} {pc next : ℕ} {i : Inst} (gpr : ℕ → ℕ) (rights : Rights)
+    → Suits gpr i rights
+    → Valid i
+    → HasInst host image pc i next
+    → KeepsAtomicity host image rights pc gpr
+keeps_atomicity _ (plain _ _) _ _ _ _ same = absurd cc
+keeps_atomicity _ (atomic own_access) suits is_valid code access same =
+    λ cpu is_at has_gpr attempt now gets.
+      let is_own : own_access ≡ access = cc in
+      subst (λ it. IsAtomic attempt it now.has_accessed now.rest) is_own
+        (is_atomic _ _ is_at has_gpr suits is_valid code attempt now gets)
+
+-- ## The rule
+
+pub executes :
+    {host : Host} {image : Image} {pc next : ℕ} {i : Inst} {core : Core} {after : State}
+    {cpu : Cpu Registers} (rights : Rights)
+    → HasInst host image pc i next
+    → Shows host view core pc cpu
+    → Suits core.gpr i rights
+    → exec i next (record core { perm = permissions image rights }) ≡ some after
+    → MayRun host image rights cpu
+      × ((new : Cpu Registers)
+          → Step host image rights cpu new
+          → Shows host view after.core after.pc new)
+executes {host} {image} {pc} {next} {i} {core} {after} {cpu} rights code shown suits ran =
+    let spelled = code.encodes.1 in
+    let is_valid = valid i spelled.fit spelled.real in
+    let row = (performs i spelled).out in
+    let given = record core { perm = permissions image rights } in
+    -- A page fault may spoil the flags that the instruction overwrites.
+    let before = set_flags given (dull row.is_lost core.flags) in
+    let runs : exec i next before ≡ some after = row.ignores_lost next given ∙ ran in
+    let is_shown : Shows host view before pc cpu = record {
+      rip = shown.rip;
+      gpr = shown.gpr;
+      flags = Known-dull row.is_lost shown.flags;
+      vec = shown.vec;
+      mask = shown.mask;
+      bytes = shown.bytes;
+    } in
+    let usual =
+      none_holds (enters_kernel (instr i)) (is_ordinary_family (instr i))
+        (is_ordinary_unit (ExecUnit.simd (state i))) code.is_simple in
+    let is_low = exec_low i next before after is_valid runs code.ends.1 in
+    (row_may_run rights row (units_of i spelled.real) code.can_run.1 (has_instruction code) is_shown
+        refl (dull_twice row.is_lost core.flags) runs is_low usual.0
+        (inl (usual.1, fits_ordinary _ _ (units_of i spelled.real) usual.2))
+        (keeps_atomicity core.gpr rights suits is_valid code),
+      row_steps rights row (units_of i spelled.real) code.can_run.1 (has_instruction code) is_shown
+        refl (dull_twice row.is_lost core.flags) runs is_low
+        (exec-Left i next before after is_valid runs).mem)

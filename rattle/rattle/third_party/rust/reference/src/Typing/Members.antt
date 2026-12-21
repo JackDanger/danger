@@ -1,0 +1,192 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- Which function `value.name(..)` or `Type::name` means. Start with `method_of`.
+
+from Rattle.body.specs.Types use pinned, shared, unique
+from RattleReference.Names.Dialect use has_second_versions
+from RattleReference.Names.Items use
+    Id, Item, a_function, an_impl, attribute, is_trait, is_visible, item, lang, maybe_named
+from RattleReference.Prelude use
+    Bool, List, Option, Text, [], any, attempt, expect, false, filter, filter_map, first_some,
+    for_each, invalid, is_empty, is_some, length, map, none, not, only_if, pure, require, same_text,
+    skip, some, spells, take, true, try_filter, try_map, undecided, when, without, if◌then◌else◌,
+    ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Traits use ParamEnv, assumed_of, may_hold
+from RattleReference.Types use
+    Ty, array_ty, has_head, head, leaf, of_dyn, of_named, of_parameter, of_trait, of_tuple, parts,
+    pointer_ty, shape, substitute
+from RattleReference.Typing.Literals use is_unsized
+from RattleReference.Typing.Tree use Expr, adjusted, deref, to_const, type_of
+mod Members (env : ParamEnv) (here : Id) where
+from RattleReference.Names.Lookups env.items here use traits_in_scope
+from RattleReference.Typing.Coercions env use
+    adjust, as_reference, autoderef, borrow, borrow_as_slice, reference
+from RattleReference.Typing.Rules env use
+    Rule, bounds_of, equate, instantiate, known, known_type, solver, suppose, unknown
+
+-- A function or a constant. A candidate has only its leading arguments, if any.
+pub record Instance : Type 0 where
+  pub definition : Item
+  pub arguments : List Ty
+
+abbrev pub with_arguments : List Ty → Item → Instance
+with_arguments arguments definition = record { definition = definition; arguments = arguments }
+
+abbrev pub with_unknowns : Instance → Rule Instance
+with_unknowns candidate = do
+  leading ← try_map candidate.arguments instantiate
+  others ← try_map (skip (length leading) candidate.definition.generics.parameters) λ _. unknown
+  pure (with_arguments (leading ++ others) candidate.definition)
+
+abbrev pub with_written : (own : List Ty) → Instance → Rule Unit
+with_written own callee = when (not (is_empty own)) do
+  let unwritten = skip callee.definition.generics.inherited callee.arguments
+  equate (shape of_tuple unwritten) (← instantiate (shape of_tuple own))
+
+-- `Drop`'s method never competes.
+abbrev items_named : Text → List Item
+items_named name =
+    filter
+      (λ it. same_text name it.name && (it.is_final || not (it.parent == lang env.items "drop")))
+      (maybe_named env.items name)
+
+-- The bounds of a type parameter or a `dyn` count as inherent.
+abbrev as_inherent : Item → (self : Ty) → Rule (Option Instance)
+as_inherent method self = elim (item env.items method.parent).kind [
+  | an_impl impl ↦ do
+    let is_own = not (is_some impl.implements) && has_head (head impl.self) self
+    pure (only_if is_own (with_arguments [] method))
+  | _ ↦ do
+    let has_bounds : Bool = elim (head self) [ of_parameter _ ↦ true | of_dyn ↦ true | _ ↦ false ]
+    bounds ← if has_bounds then solver (assumed_of env self) else pure []
+    pure (only_if (any (has_head (of_trait method.parent)) bounds) (with_arguments [ self ] method))
+]
+
+-- The library's `lang` modules have twins of some methods for the loose comparisons, which the
+-- reference doesn't use.
+abbrev is_loose : Item → Bool
+is_loose it = elim (map (λ id. (item env.items id).name) it.address) [
+  | crate ∷ first ∷ _ ↦
+      spells "lang" first && (spells "alloc" crate || spells "core" crate || spells "std" crate)
+  | _ ↦ false
+]
+
+abbrev without_twins : List Instance → List Instance
+without_twins found =
+    let is_twin = λ (it : Instance). is_loose it.definition in
+    if not (any (λ it. not (is_twin it)) found) then found
+    else if is_loose (item env.items here) && any is_twin found then filter is_twin found
+    else without is_twin found
+
+abbrev for_dialect : List Instance → List Instance
+for_dialect found =
+    let is_second = λ (it : Instance). has_second_versions (item env.items it.definition.parent) in
+    if (item env.items here).is_rust && any is_second found
+    then filter is_second found
+    else without is_second found
+
+abbrev inherent_candidates : Text → (selves : List Ty) → Rule (List Instance)
+inherent_candidates name selves = do
+  let visible = filter (λ it. is_visible env.items here it.visibility) (items_named name)
+  found ← try_map visible λ it. first_some selves (as_inherent it)
+  pure (for_dialect (without_twins (filter_map (λ it. it) found)))
+
+abbrev trait_candidates : Text → List Instance
+trait_candidates name =
+    let is_in_scope = λ (it : Item). any (λ trait. trait == it.parent) traits_in_scope in
+    map (with_arguments []) (filter is_in_scope (items_named name))
+
+-- A candidate applies if it fits, and the bounds of its impl or trait may hold.
+abbrev applies : (fits : Instance → Rule Unit) → Instance → Rule Instance
+applies fits candidate = do
+  callee ← with_unknowns candidate
+  fits callee
+  for_each (bounds_of callee.definition.parent callee.arguments)
+      λ bound. do require (← solver (may_hold env bound)) "a bound doesn't hold"
+  pure callee
+
+abbrev pick : Text → (selves : List Ty) (fits : Instance → Rule Unit) → Rule (Option Instance)
+pick name selves fits = do
+  first_some [ (← inherent_candidates name selves), trait_candidates name ] λ candidates. do
+    elim (← try_filter candidates λ it. do pure (is_some (← suppose (applies fits it)))) [
+      | [] ↦ pure none
+      | [ only ] ↦ attempt (applies fits only)
+      | _ ↦ invalid "several members apply"
+    ]
+
+abbrev pub associated_item : Ty → Text → Rule Instance
+associated_item τ name = do
+  found ← pick name [ τ ] λ callee. do
+    let self : Ty = elim (item env.items callee.definition.parent).kind [
+      | an_impl impl ↦ impl.self
+      | _ ↦ leaf (of_parameter 0)
+    ]
+    instantiate (substitute callee.arguments self) >>= equate τ
+  expect "no such member" found
+
+abbrev pub receiver_of : Instance → Rule Ty
+receiver_of callee = elim callee.definition.kind [
+  | a_function record { has_self = true; parameters = self ∷ _; .. } ↦ do
+    τ ← instantiate (substitute callee.arguments self.type)
+    pure (elim (as_reference τ) [ some (access, σ) ↦ reference access σ | none ↦ τ ])
+  | _ ↦ invalid "not a method"
+]
+
+-- What a place can be passed as, from the best to the worst.
+abbrev receivers : Ty → (place : Expr) → List Expr
+receivers τ place = as_it_is ++ borrowed ++ as_const_pointer τ ++ as_slice τ
+  where
+    as_it_is : List Expr
+    as_it_is = elim (as_reference τ) [
+      | some (access, σ) ↦ [ borrow adjusted access (adjust σ deref place) ]
+      | none ↦ if is_unsized τ then [] else [ place ]
+    ]
+
+    borrowed : List Expr
+    borrowed = map (λ it. borrow adjusted it place) [ shared, unique, pinned ]
+
+    as_const_pointer : Ty → List Expr
+    as_const_pointer (pointer_ty true σ) = [ adjust (pointer_ty false σ) to_const place ]
+    as_const_pointer _ = []
+
+    as_slice : Ty → List Expr
+    as_slice (array_ty element _) = map (λ it. borrow_as_slice it element place) [ shared, unique ]
+    as_slice _ = []
+
+-- Like `Box`. The library gives each a form for a `dyn`.
+abbrev is_owning_pointer : Ty → Bool
+is_owning_pointer τ = elim (head τ) [
+  | of_named id ↦ is_some (attribute (item env.items id) "dyn_form")
+  | _ ↦ false
+]
+
+-- A method's `Self` is its receiver's type, or what that refers to or boxes.
+abbrev selves_for : (receiver : Ty) → List Ty
+selves_for τ = elim (as_reference τ) [
+  | some (_, σ) ↦ [ τ, σ ]
+  | none ↦ τ ∷ (if is_owning_pointer τ then take 1 (parts τ) else [])
+]
+
+-- The fewest dereferences win, then the best receiver, and then an inherent method over a trait's.
+abbrev pub method_of : Expr → Text → Rule (Instance × Expr)
+method_of value name = do
+  -- The box's own `call_once` would be found, where the compiler takes the `dyn`'s.
+  when
+      (spells "call_once" name
+        && has_head (of_named (lang env.items "box_dyn")) (← known_type value))
+      (undecided "a `dyn` may be passed by value")
+  found ← autoderef value λ place. do
+    first_some (receivers (← known_type place) place) λ receiver. do
+      τ ← known (type_of receiver)
+      elim (← pick name (selves_for τ) λ it. receiver_of it >>= equate τ) [
+        | some method ↦ pure (some (method, receiver))
+        | none ↦ pure none
+      ]
+  when (not (is_some found)) do
+    boxed ← autoderef value λ place. do
+      pure (only_if (has_head (of_named (lang env.items "box_dyn")) (← known_type place)) place)
+    when
+        (is_some boxed
+          && any (λ (it : Item). is_trait (item env.items it.parent)) (items_named name))
+        (undecided "a `dyn` may be passed by value")
+  expect "no such method" found

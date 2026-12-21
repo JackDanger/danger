@@ -1,0 +1,439 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call gets a row, and its callee a site.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.specializer.specs.Internal.Building use
+    callee_at, nothing_stored, row_of, state_of, variable_of
+from Rattle.specializer.specs.Internal.Decoding use
+    Advanced, IsFairValue, IsFunction, IsLastList, IsListRead, IsOrderly, IsResolved, Notes, Step,
+    is_callee
+from Rattle.specializer.specs.Internal.Nested.Reading use Reads
+from Rattle.specializer.specs.Internal.Tables use instruction_of, tables_of
+from Rattle.specializer.specs.Internal.Terms.Meaning use
+    AreIn, Graph, Mean, Scope, bound_by, called, callee_in, closed, is_wrapper, known, meant,
+    method_by, method_in, of_callee, scope_at, valued
+from Rattle.specializer.specs.Internal.Terms.Reading use IsCallee, MeansOwn
+from Rattle.specializer.specs.Internal.Terms.Steps use IfFound, IsBefore, Steps
+from Rattle.specializer.specs.Internal.Terms.Table use HasKind, graph_of, no_index
+from Rattle.specializer.specs.Lemmas.Building use advances_itself, seen_before
+from Rattle.specializer.specs.Lemmas.Decoding.Actions use Yields, before_it
+from Rattle.specializer.specs.Lemmas.Decoding.Pushing use Quietly, lists_last, pushed, termed
+from Rattle.specializer.specs.Lemmas.Decoding.Steps use
+    advanced_then, all_fair, known_still, notes_then, served_before, step_then, step_to
+from Rattle.specializer.specs.Lemmas.Prefixes use still_at, still_listed
+from Rattle.specializer.specs.Lemmas.Terms.Growing use
+    grows_trans, has_unit, mean_before, still_in, still_kind
+from Rattle.specializer.specs.Lemmas.Terms.Meanings use meant_before
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.DecodeDecoder use Decoder
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    builder-Variable as Variable, code-Op as Op, table-Span as Span, terms-Kind as Kind
+from Rattle.specializer_rules.specs.Decoded use Given, ReadsList
+from Rattle.specializer_rules.specs.Decoding use HasAll
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Calls use Resolves, reads_call
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Points use one_then
+use Rattle.specializer_rules.specs.Lemmas.Scoping
+from Rattle.specializer_rules.specs.Moves use Names
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals, impl_of, method_of, read_known
+from RattleLanguage.Options use is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, from_args, instantiate, lookup, witness_of
+from RattleLanguage.Value use Callee
+from RattleLists.Cases use test_of
+from RattleLists.Elements use at_end, front_or_end, is_below, mapped_at
+from RattleLists.Members use in_front_or_last, last_is_in
+use RattleSpecializer.Code as Theory
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append, length-map
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- ## What a name means
+
+same_arguments : (context : Context) (m : Locals) (arguments : List Mir.GenericArg)
+    → traverse (read_known context m) arguments
+      ≡ traverse (known context.declarations context.environment) arguments
+same_arguments _ _ [] = refl
+same_arguments context m (Mir.known _ ∷ rest) = rw (same_arguments context m rest) refl
+same_arguments _ _ (_ ∷ _) = refl
+
+method_alike :
+    (declarations : Declarations) (witness : Concrete) (trait index : ℕ) (more : List Concrete)
+    (callee : Callee)
+    → method_in declarations witness index more ≡ some callee
+    → (impl : Mir.Impl) × (impl_of declarations witness ≡ some impl)
+      × (eqb impl.trait trait ≡ true
+          → (method_of declarations witness trait index more ≡ some callee)
+            × (is_some (method_of declarations witness trait index []) ≡ true))
+      × (eqb impl.trait trait ≡ false → method_of declarations witness trait index more ≡ none)
+method_alike declarations (witness_of id arguments) _ index _ _ found =
+    let (impl, declared, first) = bind_found (declarations.impls id) _ found in
+    let (environment, started, second) =
+      bind_found (instantiate declarations impl.generics (from_args arguments)) _ first in
+    let (entry, listed, third) = bind_found (get_elem? impl.methods index) _ second in
+    let (_, made, is) = bind_found (method_by declarations environment entry) _ third in
+    let (_, picked, is_own) = bind_found (traverse (lookup environment) entry.1) _ made in
+    (impl, declared,
+      λ same.
+        (rw (declared, started, listed, picked, same) (rw (← some-injective _ _ is_own) at is),
+          rw (declared, started, listed, picked, same) refl),
+      λ other. rw (declared, started, listed, picked, other) refl)
+method_alike _ _ _ _ _ callee never = absurd (none-ne-some callee never)
+
+resolves : (context : Context) (name : Mir.FunctionRef) (callee : Callee)
+    → callee_in context.declarations context.environment name ≡ some callee
+    → Resolves context name callee
+resolves context (Mir.function _ arguments) _ found =
+    (λ _. refl, inl (rw (same_arguments context (λ _. none) arguments) found))
+resolves context (Mir.method (Mir.known own) trait index arguments) callee found =
+    let (witness, has, later) = bind_found (lookup context.environment own) _ found in
+    let (more, are_known, is) =
+      bind_found (traverse (known context.declarations context.environment) arguments) _ later in
+    let (impl, declared, if_same, if_other) =
+      method_alike context.declarations witness trait index more callee is in
+    elim (test_of (eqb impl.trait trait)) [
+      | inl same ↦ (λ _. rw (has, (if_same same).1) refl,
+          inl (rw (has, same_arguments context (λ _. none) arguments, are_known) (if_same same).0))
+      | inr other ↦ (λ _. rw (has, declared, other) (grind_qf only),
+          inr λ m. rw (has, same_arguments context m arguments, are_known) (if_other other))
+    ]
+resolves _ _ callee never = absurd (none-ne-some callee never)
+
+-- ## The term of a callee
+
+abbrev pub scope_for : Declarations → (is_closed : Bool) → List Concrete → Scope
+scope_for declarations is_closed arguments =
+    cond is_closed closed (scope_at declarations declarations.limits.max_type_depth arguments)
+
+pub record StandsFor (declarations : Declarations) (terms : Terms) (is_closed : Bool) (term : ℕ)
+    (name : Mir.FunctionRef) : Type 0 where
+  pub kind : HasKind (graph_of terms) term λ kind. is_callee kind ≡ true
+  pub given : is_closed ≡ true → IsFunction (graph_of terms) term
+  pub means : (arguments : List Concrete) (environment : Environment)
+      → (is_closed ≡ true → arguments ≡ [])
+      → Mean
+          (scope_at declarations declarations.limits.max_type_depth arguments)
+          (graph_of terms)
+          terms.own
+          (map valued environment)
+      → meant (scope_for declarations is_closed arguments) (graph_of terms) term
+        ≡ called (callee_in declarations environment name)
+
+pub found_callee : {a b c : Terms} (name : Mir.FunctionRef) (is_closed : Bool) (term value : ℕ)
+    → Steps a b (λ declarations.
+      MeansOwn declarations b term
+        (λ _ environment. called (callee_in declarations environment name))
+      × IsCallee b term)
+    → Steps b c
+        (λ declarations. IfFound value (IsResolved declarations (graph_of c) is_closed term value))
+    → (b.own ≡ a.own) × (c.own ≡ b.own)
+    → ¬ (value ≡ no_index)
+    → Steps a c
+        λ declarations. AreIn (graph_of a) a.own → StandsFor declarations c is_closed value name
+found_callee {a} {c = c} name is_closed term value first second (same, own) is_found = record {
+  at = λ declarations table.
+      let (middle, early, (means, kind)) = first.at declarations table in
+      let (last, grows, resolved) = second.at declarations middle in
+      (last, grows_trans early grows,
+        λ inside.
+          by_kind declarations is_closed (resolved is_found) (still_kind grows.graph term _ kind)
+            (has_unit c last).1
+            λ arguments environment it.
+              let (there, is) = means declarations.limits.max_type_depth arguments environment (
+                mean_before grows.graph (rw same (still_in early.graph a.own inside))
+                  (rw own at it)) in
+              meant_before (scope_at declarations declarations.limits.max_type_depth arguments) term
+                grows.graph there
+              ∙ is);
+}
+  where
+    by_kind : (declarations : Declarations) (test : Bool)
+        → IsResolved declarations (graph_of c) test term value
+        → IsCallee c term
+        → bound_by (graph_of c) 0 ≡ some []
+        → ((arguments : List Concrete) (environment : Environment)
+            → Mean
+                (scope_at declarations declarations.limits.max_type_depth arguments)
+                (graph_of c)
+                c.own
+                (map valued environment)
+            → meant
+                (scope_at declarations declarations.limits.max_type_depth arguments)
+                (graph_of c)
+                term
+              ≡ called (callee_in declarations environment name))
+        → StandsFor declarations c test value name
+    by_kind _ true ((evaluates, keeps), given) kind unbound meaning = record {
+      given = λ _. (keeps kind, given.1 (keeps kind));
+      kind = let (head, there, is) = keeps kind in (head, there, rw is refl);
+      means = λ arguments environment empty it.
+          sym (evaluates [] unbound).same ∙ meaning [] environment (rw (empty refl) at it);
+    }
+    by_kind _ false same (head, there, is) _ meaning = record {
+      given = λ never. absurd (false≢true never);
+      kind = (head, rw same there, elim is [ inl p ↦ rw p refl | inr p ↦ rw p refl ]);
+      means = λ arguments environment _ it. rw same (meaning arguments environment it);
+    }
+
+-- ## Sites
+
+mod _ (b : Builder) (d : Decoder) (callee : ℕ) where
+  abbrev pub with_site : Decoder
+  with_site = record d {
+    mentioned = d.mentioned ++ [ callee ];
+    sites = d.sites ++ [ (length d.mentioned, d.loops) ];
+  }
+
+  pub adds_site : {declarations : Declarations} {site : ℕ}
+      → IsOrderly b d declarations site
+      → HasKind (graph_of b.terms) callee (λ kind. is_callee kind ≡ true)
+      → (d.is_closed ≡ true → IsFunction (graph_of b.terms) callee)
+      → Advanced declarations site b b d with_site
+  adds_site orderly kind given =
+      let mentioned : IsBefore d.mentioned with_site.mentioned = record {
+        more = [ callee ];
+        is = refl;
+      } in
+      let notes : Notes d with_site = record {
+        same = (refl, refl);
+        is_supported = λ p. p;
+        sleeps = λ p. p;
+        asks = λ p. p;
+        mentioned = mentioned;
+        sites = record { more = [ (length d.mentioned, d.loops) ]; is = refl };
+        types = λ _ p. p;
+        late = λ _ p. p;
+      } in
+      let known = known_still b with_site orderly (notes, advances_itself b 0) (refl, refl, refl) in
+      record {
+        orderly = record {
+          sound = orderly.sound;
+          dated = orderly.dated;
+          floor = orderly.floor;
+          first_list = orderly.first_list;
+          are_open = orderly.are_open;
+          inside = (orderly.inside.0,
+              λ term listed. elim (in_front_or_last d.mentioned callee term listed) [
+                | inl was ↦ orderly.inside.1 term was
+                | inr last ↦ rw last (is_below (graph_of b.terms) callee kind.1)
+              ]);
+          counted = orderly.counted;
+          uses = known.uses;
+          scoping = orderly.scoping;
+          rows = known.rows;
+          removable = known.removable;
+          callees = λ is_closed term listed.
+              elim (in_front_or_last d.mentioned callee term listed) [
+                | inl was ↦ orderly.callees is_closed term was
+                | inr last ↦ rw last (given is_closed)
+              ];
+          sites = λ index position loops late found. elim (front_or_end d.sites _ index found) [
+            | inl was ↦
+                let (term, there, is) = orderly.sites index position loops late was in
+                (term, still_at mentioned position there, is)
+            | inr (_, same) ↦
+                let is : position ≡ length d.mentioned = sym λ i. (same i).0 in
+                (callee, rw is (at_end d.mentioned callee), λ _. kind)
+          ];
+          started =
+              omega only (orderly.started, length-append d.sites [ (length d.mentioned, d.loops) ]);
+          covered = λ position term found. elim (front_or_end d.mentioned callee position found) [
+            | inl was ↦ elim (orderly.covered position term was) [
+              | inl (index, loops, late, there) ↦
+                  inl (index, loops, late, still_at notes.sites index there)
+              | inr own ↦ inr own
+            ]
+            | inr (place, _) ↦ inl (length d.sites, d.loops, orderly.started,
+                rw place (at_end d.sites (length d.mentioned, d.loops)))
+          ];
+        };
+        advances = advances_itself b 0;
+        notes = notes;
+        trail = omega only;
+        count = refl;
+        frees = λ _ p. p;
+      }
+
+-- ## The row
+
+is_no_wrapper : (kind : Kind) → is_callee kind ≡ true → is_wrapper kind ≡ false
+is_no_wrapper Kind.Function _ = refl
+is_no_wrapper Kind.Method _ = refl
+is_no_wrapper _ never = absurd (false≢true never)
+
+calls_itself : (scope : Scope) (graph : Graph) (term : ℕ) (callee : Callee)
+    → HasKind graph term (λ kind. is_callee kind ≡ true)
+    → meant scope graph term ≡ some (of_callee callee)
+    → callee_at scope graph term ≡ some callee
+calls_itself _ _ _ _ (head, found, kind) means =
+    rw (found, is_no_wrapper head.kind kind, means) refl
+
+in_scope :
+    (declarations : Declarations) (is_closed : Bool) (scope : Scope) (arguments : List Concrete)
+    → cond is_closed
+        ((scope ≡ closed) × (arguments ≡ []))
+        (scope ≡ scope_at declarations declarations.limits.max_type_depth arguments)
+    → (scope ≡ scope_for declarations is_closed arguments) × (is_closed ≡ true → arguments ≡ [])
+in_scope _ true _ _ (is, empty) = (is, λ _. empty)
+in_scope _ false _ _ is = (is, λ never. absurd (false≢true never))
+
+is_found : (found : Option Callee)
+    → is_some (called found) ≡ true
+    → (callee : Callee) × (found ≡ some callee)
+is_found (some callee) _ = (callee, refl)
+is_found none never = absurd (false≢true never)
+
+mod _ (old : Builder) (d : Decoder) (terms : Terms) (target : ℕ) (entry : Variable)
+    (name : Mir.FunctionRef) (term : ℕ) (operands : List Mir.Operand) where
+  abbrev named : Builder
+  named = record old { terms = terms }
+
+  pub yields_call : (listed : Builder) (later : Decoder) (span : Span) (Q : Type 0)
+      → get_elem? old.variables target ≡ some entry
+      → Steps old.terms terms (λ declarations.
+        AreIn (graph_of old.terms) old.terms.own
+        → StandsFor declarations terms d.is_closed term name)
+        × (terms.own ≡ old.terms.own)
+      → Step Unit
+          (IsListRead named listed later span.start span.len)
+          named listed
+          (with_site named d term)
+          later
+          (λ scene source _ first second.
+            ReadsList scene source first second operands span.start span.len)
+      → (listed.is_reachable ≡ old.is_reachable) × IsLastList named listed span
+      → let it = row_of Op.Call 4 entry.ty span.start span.len term in
+        let new = record listed { out = listed.out ++ [ it ]; stored = nothing_stored } in
+        Step Q
+          (IsFairValue new later (length listed.out))
+          old new d later
+          (Yields (Mir.call target name operands) (length listed.out))
+  yields_call listed later span _ found (steps, own) reads (alive, (start, end)) = record {
+    at = λ declarations site orderly _.
+        let it = row_of Op.Call 4 entry.ty span.start span.len term in
+        let row = instruction_of it in
+        let size = length-map listed.out instruction_of in
+        let typed = mapped_at variable_of old.variables target found in
+        let stands = (steps.at declarations orderly.sound.table).2 orderly.inside.0 in
+        let (first, _, quiet) =
+          (termed old d terms (λ _. Unit) Unit
+              (λ all table _. let (a, b, _) = steps.at all table in (a, b, tt)) own).at
+            declarations site orderly tt in
+        let second = adds_site named d term first.orderly stands.kind stands.given in
+        let (third, (nothing, fair), finds) = reads.at declarations site second.orderly tt in
+        let so_far = advanced_then first (advanced_then second third) in
+        let grows = third.advances.terms.graph in
+        let inside = is_below (graph_of terms) term stands.kind.1 in
+        let is_listed = still_listed third.notes.mentioned term (last_is_in d.mentioned term) in
+        let (same, there, same_type) = so_far.advances.lasts.variables target _ typed in
+        let (fourth, was_pushed, pushes) =
+          (pushed listed later it nothing_stored listed.is_reachable (inr refl)).at declarations
+            site third.orderly
+            (record {
+              has_flags = inl refl;
+              is_plain = (λ never. cc only never, λ never. cc only never);
+              unlinked = λ never. absurd (false≢true never);
+              lists_last =
+                  lists_last row (second.orderly, third) nothing
+                    (start, omega only end, λ never. absurd (cc only never));
+              fair = elim third.orderly.uses [
+                | inl over ↦ inl over
+                | inr uses ↦ elim (all_fair listed later _ λ value p. (fair value p).0) [
+                  | inl over ↦ inl over
+                  | inr each ↦
+                      inr
+                        (record {
+                          ty = λ _. rw (← same_type) (uses.variables target same there).0;
+                          term = λ never. absurd (grind_qf only never);
+                          leaf = λ _ _ never _ _. absurd (cc only never);
+                        },
+                          each)
+                ]
+              ];
+              known = record {
+                call = λ _. is_listed;
+                other = λ never. absurd (cc only never);
+                address = λ (never, _) _. absurd (false≢true never);
+                valued = λ (never, _). absurd (false≢true never);
+              };
+              removable = λ never. absurd (cc only never);
+              reads =
+                  (Scoping.reads_values _ (tables_of listed.store) row λ value p. (fair value p).1,
+                    λ never. absurd (false≢true never));
+            }) in
+        (advanced_then so_far fourth, (was_pushed.there refl, λ _. was_pushed.free (refl, refl)),
+          λ scope scene source watched sees serves rest ready before _ here.
+            let s = Mir.call target name operands in
+            let world = sees.is_world in
+            let is_source = serves.is_source in
+            let marked = here.under_way.marked in
+            let long : scene.mark ≤ length listed.trail = omega only (marked, so_far.trail) in
+            let at_listed = seen_before (long, long) fourth.advances sees in
+            let at_named = seen_before (marked, long) third.advances at_listed in
+            let served =
+              served_before third.orderly (refl, fourth.advances.terms.graph) fourth.notes serves in
+            let earlier =
+              served_before first.orderly (third.advances.own, grows)
+                (notes_then second.notes third.notes) served in
+            let (is_scope, empty) =
+              in_scope declarations d.is_closed scope earlier.arguments earlier.in_scope in
+            let means : meant scope (graph_of listed.terms) term
+                ≡ called (callee_in declarations source.context.environment name) =
+              meant_before scope term grows inside
+              ∙ rw is_scope
+                  (stands.means earlier.arguments source.context.environment empty earlier.means) in
+            let (callee, is_callee_in) =
+              is_found (callee_in declarations source.context.environment name)
+                (rw means at (serves.callees term is_listed)) in
+            let calls : scene.world.frame.reading.callee term ≡ some callee =
+              served.calls term callee (
+                calls_itself scope (graph_of listed.terms) term callee
+                  (still_kind grows term _ stands.kind) (means ∙ ap called is_callee_in)) in
+            let resolved = resolves source.context name callee (
+              ap (λ all. callee_in all source.context.environment name)
+                (sym is_source.same_program ∙ sees.same_program)
+              ∙ is_callee_in) in
+            let (expects, is_new, _) = pushes scope scene source watched sees serves in
+            subst₂
+              (λ state value.
+                (P : Locals → Type 0) × ((m : Locals) → P m → HasAll before m)
+                × Names scene (state_of old) state ready (Given scene source rest P target value)
+                    value)
+              (sym is_new) size
+              (reads_call scene world source is_source (before_it source ready before s rest) rest
+                target name operands callee (state_of old) (state_of named) (state_of listed) row
+                (here, λ _ _. refl, resolved)
+                ((quiet scope scene source watched at_named earlier).0,
+                  finds scope scene source watched at_listed served, here.is_reachable,
+                  alive ∙ here.is_reachable, tt)
+                expects (refl, refl, calls,
+                  sees.foresees.expects.variables target same there ∙ ap some same_type)));
+  }
+
+pub after_terms :
+    {old new : Builder} {d later : Decoder} {Q : Type 0} {P : Declarations → Type 0} (terms : Terms)
+    (s : Mir.Statement)
+    → Steps old.terms terms P
+    → terms.own ≡ old.terms.own
+    → Step Q Unit (record old { terms = terms }) new d later (Reads d.targets s)
+    → Step Q Unit old new d later (Reads d.targets s)
+after_terms {old} {d = d} {Q = Q} terms _ steps own next =
+    step_then {P = Quietly} Q
+      (step_to
+        (termed old d terms (λ _. Unit) Q
+          (λ all table _. let (a, b, _) = steps.at all table in (a, b, tt)) own)
+        (λ _ _ _ q. q) (λ _ _ _ q _. q) λ _ _ _ _ _ it. it.0)
+      next (λ _ _ _ _ q. (q, λ _ _. tt))
+      λ scene source _ setup quiet reads visit ready before after is_of assigns begins.
+        let step = quiet begins.0.marked ready _ begins.0 in
+        one_then scene setup.sees.is_world source setup.serves.is_source step
+          (reads visit step.more before after is_of assigns (step.under_way, begins.1, tt))

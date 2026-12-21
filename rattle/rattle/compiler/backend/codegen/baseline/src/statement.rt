@@ -1,0 +1,662 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Statements and control flow.
+//!
+//! A statement's method stops at a body inside it, and returns that body with what comes after it.
+//! `Codegen::body` keeps track of those, so nesting doesn't deepen the call stack.
+
+ghost { from Rattle.assembler.specs.Assembler use Binds, Nothing, RefersToLabel, When };
+ghost { from Rattle.assembler.specs.Labels use Closes, IsMade, IsOpen, Opens };
+ghost { from Rattle.assembler.types use instruction-RelativeOp as RelativeOp };
+ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
+ghost { from Rattle.mir.specs.Meaning use abort_kind_of, operand_of };
+ghost { from Rattle.x64_backend.specs.Emits use Adds, Agrees, Emits, Settles, Writes };
+ghost { from Rattle.x64_backend.specs.Statements.Forms use has_body };
+ghost {
+  from Rattle.x64_backend.specs.Statements.Inner use
+    Branches, CanContinue, Enters, FinishesSwitch, Goes, IsInside, IsKeyed, Rest, RunsFront,
+    RunsKeyed, RunsStatement, held, variant_in
+};
+ghost { from Rattle.x64_backend.specs.Labels use CanJump, Holds, Resumes };
+ghost {
+  from Rattle.x64_backend.specs.Statements.Scopes use CompilesBody, CompilesStatement, RestoreFrom
+};
+ghost { from Rattle.x64_backend.types use statement-After as After_variants_ };
+ghost { from Rattle.x64_refinement.specs.Internal.Frame use Plan };
+ghost { from Rattle.x64_refinement.specs.Internal.Long use is_long_operand };
+ghost { use Rattle.x64_refinement.specs.Internal.Statement as spec };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+
+mod arms;
+pub(crate) mod assign;
+pub mod cases;
+pub(crate) mod coroutine;
+pub mod keys;
+pub mod pairs;
+mod placed;
+pub(crate) mod storage;
+pub mod variants;
+
+use crate::codegen::Codegen;
+use crate::long::values::is_long;
+use crate::memory::bulk::bulk;
+use crate::refusal::Refusal;
+use crate::scopes::Scopes;
+use crate::scopes::witness::Outside;
+use crate::statement::arms::Arms;
+use crate::statement::cases::jump_to_case;
+use crate::statement::coroutine::resume_here;
+use crate::statement::placed::{
+    build_behind, build_result, call_behind, call_result, is_result, on_result, set_or_returned,
+};
+use crate::statement::storage::Storage;
+use crate::statement::variants::{Keyed, Whole, cases_for, keyed, load_variant_or_tag};
+use crate::vector::vector_statement;
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::RelativeOp::Jump;
+use assembler::Source::{Imm, Mem};
+use assembler::{Address, Condition, Label, RelativeOp, Unbound};
+use mir::{AbortKind, Arm, Body, List, Operand, Statement, Walk};
+use object::Runtime;
+
+/// A body inside a statement, which is the next to compile.
+#[derive(Drop)]
+pub struct Inner<'a, 'b> {
+    pub body: Body<'b>,
+    pub after: After<'a, 'b>,
+}
+
+/// Which body has ended, and what the rest of its statement needs.
+#[derive(Drop)]
+pub enum After<'a, 'b> {
+    OnTrue(Cond<'b>),
+    Arm(Switch<'b>),
+    /// The last body of a `Cond` or a `Switch`, with the label of the statement's end.
+    LastBranch(Unbound),
+    /// With the label of the block's end.
+    Block(Unbound),
+    /// With the label of the loop's start.
+    Loop(Label),
+    Storage(Storage),
+    Witness(Box<Outside<'a>>),
+}
+
+#[derive(Drop)]
+pub struct Cond<'b> {
+    pub(crate) otherwise: Unbound,
+    pub(crate) on_false: Body<'b>,
+    pub(crate) done: Unbound,
+}
+
+#[derive(Drop)]
+pub struct Switch<'b> {
+    /// The arms that are still to come.
+    pub(crate) arms: Arms<'b>,
+    pub(crate) default: Unbound,
+    pub(crate) otherwise: Body<'b>,
+    pub(crate) done: Unbound,
+}
+
+impl<'a> Codegen<'a> {
+    pub fn body(&mut self, scopes: &mut Scopes, body: Body<'_>) -> Result<(), Refusal>
+        requires jumps { CanJump scopes.old self.old }
+        ensures compiles {
+            OnOk result (CompilesBody scopes.old self.old self.new (body_of body))
+        }
+        ensures scopes { OnOk result (scopes.new ≡ scopes.old) }
+        ensures labels { OnOk result (Resumes self.old self.new) }
+    {
+        let mut walk = Walk::new(body);
+
+        'parts: loop {
+            let inner = if let Some(statement) = walk.next() {
+                if self.places && self.is_on_placed(&statement) {
+                    self.in_place(scopes, statement, &mut walk)?;
+                    continue 'parts;
+                }
+                let found = keyed(self, &statement, &walk);
+                if found.is_none() && is_flat(&statement) {
+                    self.flat_statement(scopes, statement)?;
+                    continue 'parts;
+                }
+                Some(self.front(scopes, statement, found, &mut walk)?)
+            } else if let Some(after) = walk.leave() {
+                self.continue_after(scopes, after)
+            } else {
+                return Ok(());
+            };
+
+            if let Some(Inner { body, after }) = inner {
+                walk.enter(body, after);
+            }
+        }
+    }
+
+    /// Compiles a statement as far as its first body, or that of the switch that tests what it gives.
+    fn front<'b>(
+        &mut self,
+        scopes: &mut Scopes,
+        statement: Statement<'b>,
+        found: Option<Keyed<'b>>,
+        walk: &mut Walk<'b, After<'a, 'b>>,
+    ) -> Result<Inner<'a, 'b>, Refusal>
+        requires jumps { CanJump scopes.old self.old }
+        requires keyed { IfSome found (IsKeyed self.old statement walk.old.rest) }
+        requires nested { found ≡ None → has_body statement ≡ true }
+        ensures compiles {
+            IfOk result (
+              Enters scopes.old
+                (RunsFront
+                  (statement_of statement)
+                  (body_of walk.old.rest)
+                  (body_of walk.new.rest)
+                  scopes.old self.old)
+                scopes.new self.new)
+        }
+        ensures open { walk.new.open ≡ walk.old.open }
+    {
+        let Some(
+            Keyed {
+                whole,
+                arms,
+                otherwise,
+                rest,
+                ..
+            },
+        ) = found
+        else {
+            return Ok(self.statement(scopes, statement)?);
+        };
+        walk.go_to(rest);
+        Ok(self.switch_on_variant(whole, arms, otherwise)?)
+    }
+
+    fn is_on_placed(&self, statement: &Statement<'_>) -> bool {
+        matches!(set_or_returned(statement), Some(local) if self.is_placed(local))
+    }
+
+    fn in_place<'b>(
+        &mut self,
+        scopes: &Scopes,
+        statement: Statement<'b>,
+        walk: &mut Walk<'b, After<'a, 'b>>,
+    ) -> Result<(), Refusal>
+        requires { CanJump scopes.now self.old }
+        ensures compiles {
+            OnOk result (
+              RunsFront
+                (statement_of statement)
+                (body_of walk.old.rest)
+                (body_of walk.new.rest)
+                scopes.now self.old self.new)
+        }
+        ensures open { walk.new.open ≡ walk.old.open }
+    {
+        let Some(local) = set_or_returned(&statement) else {
+            return Err(Refusal::Unsupported);
+        };
+        if !is_result(self, local)? {
+            return Ok(self.with_next(scopes, statement, walk)?);
+        }
+        let depth = self.depth;
+        on_result(self, statement)?;
+        self.free_temporaries(depth);
+        Ok(())
+    }
+
+    /// Compiles a statement that sets a local, and the next, which is the one that uses it.
+    fn with_next<'b>(
+        &mut self,
+        scopes: &Scopes,
+        statement: Statement<'b>,
+        walk: &mut Walk<'b, After<'a, 'b>>,
+    ) -> Result<(), Refusal>
+        requires { CanJump scopes.now self.old }
+        ensures compiles {
+            OnOk result (
+              RunsFront
+                (statement_of statement)
+                (body_of walk.old.rest)
+                (body_of walk.new.rest)
+                scopes.now self.old self.new)
+        }
+        ensures open { walk.new.open ≡ walk.old.open }
+    {
+        let mut rest = walk.rest();
+        let Some(next) = rest.next() else {
+            return Err(Refusal::Unsupported);
+        };
+        walk.go_to(rest);
+
+        let depth = self.depth;
+        match (statement, next) {
+            (Statement::Assign(local, rvalue), Statement::Store(place, value)) => {
+                build_behind(self, local, rvalue, place, value)?
+            }
+            (Statement::Assign(local, rvalue), Statement::Return(value)) => {
+                build_result(self, local, rvalue, value)?
+            }
+            (Statement::Call(local, callee, arguments), Statement::Store(place, value)) => {
+                call_behind(self, local, callee, arguments, place, value)?
+            }
+            (Statement::Call(local, callee, arguments), Statement::Return(value)) => {
+                call_result(self, local, callee, arguments, value)?
+            }
+            _ => return Err(Refusal::Unsupported),
+        }
+        self.free_temporaries(depth);
+        Ok(())
+    }
+
+    /// Compiles a statement as far as its first body.
+    #[inline(always)]
+    fn statement<'b>(
+        &mut self,
+        scopes: &mut Scopes,
+        statement: Statement<'b>,
+    ) -> Result<Inner<'a, 'b>, Refusal>
+        requires jumps { CanJump scopes.old self.old }
+        requires nested { has_body statement ≡ true }
+        ensures {
+            IfOk result (
+              Enters scopes.old
+                (RunsStatement (statement_of statement) scopes.old self.old)
+                scopes.new self.new)
+        }
+    {
+        match statement {
+            Statement::WithStorage(pointer, ty, body) => Ok(self.with_storage(
+                scopes, pointer, ty, body,
+            )?),
+            Statement::WithWitness(table, trait_id, terms, variables, body) => Ok(self.with_witness(
+                scopes, table, trait_id, terms, variables, body,
+            )?),
+            Statement::Cond(condition, on_true, on_false) => Ok(self.cond(
+                condition, on_true, on_false,
+            )?),
+            Statement::Switch(value, arms, otherwise) => Ok(self.switch(value, arms, otherwise)?),
+            Statement::Block(body) => Ok(self.block(scopes, body)),
+            Statement::Loop(body) => Ok(self.loop_forever(scopes, body)),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Goes on with a statement, as far as its next body if it has another.
+    fn continue_after<'b>(
+        &mut self,
+        scopes: &mut Scopes,
+        after: After<'a, 'b>,
+    ) -> Option<Inner<'a, 'b>>
+        requires { CanContinue after scopes.old self.old }
+        ensures {
+            (outer : _)
+            → IsInside after outer scopes.old
+            → Goes outer (Rest after outer self.old) scopes.new self.new result
+        }
+    {
+        match after {
+            After::OnTrue(cond) => Some(self.after_true(cond)),
+            After::Arm(switch) => Some(self.after_arm(switch)),
+            After::LastBranch(done) => {
+                self.bind_label(done);
+                None
+            }
+            After::Block(done) => {
+                scopes.pop_target();
+                self.bind_label(done);
+                None
+            }
+            After::Loop(start) => {
+                scopes.pop_target();
+                self.jump_to(start);
+                None
+            }
+            After::Storage(storage) => {
+                self.end_storage(scopes, storage);
+                None
+            }
+            After::Witness(outside) => {
+                self.end_witness(scopes, Box::into_inner(outside));
+                None
+            }
+        }
+    }
+
+    /// Compiles a statement with no body to enter.
+    #[inline(always)]
+    fn flat_statement(&mut self, scopes: &Scopes, statement: Statement<'_>) -> Result<(), Refusal>
+        requires jumps { CanJump scopes.now self.old }
+        requires flat { has_body statement ≡ false }
+        ensures compiles {
+            OnOk result
+              (CompilesStatement scopes.now self.old self.new (statement_of statement))
+        }
+        ensures labels { OnOk result (Resumes self.old self.new) }
+    {
+        let depth = self.depth;
+
+        match statement {
+            Statement::Assign(local, rvalue) => {
+                self.assign(local, rvalue)?;
+                self.free_temporaries(depth);
+            }
+            Statement::Call(local, callee, arguments) => {
+                self.call(local, callee, arguments)?;
+                self.free_temporaries(depth);
+            }
+            Statement::ReadConstant(local, witness, _trait, index) => {
+                self.read_constant(local, witness, index)?
+            }
+            Statement::Vector(local, op) => {
+                vector_statement(self, local, op)?;
+                self.free_temporaries(depth);
+            }
+            Statement::Store(place, value) => self.store_place(place, value)?,
+            Statement::Bulk(local, op, operands) => bulk(self, local, op, operands)?,
+
+            Statement::Exit(count) => self.exit(scopes, count)?,
+            Statement::Return(value) => self.return_value(value)?,
+            Statement::Label(number) => resume_here(self, number),
+            Statement::Abort(kind) => self.call_runtime(trap_for(kind)),
+            Statement::Unreachable => self.emit(Ud2),
+
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn cond<'b>(
+        &mut self,
+        condition: Operand,
+        on_true: Body<'b>,
+        on_false: Body<'b>,
+    ) -> Result<Inner<'a, 'b>, Refusal>
+        requires { Holds [] self.old }
+        ensures {
+            IfOk result (
+              Branches self.old self.new (
+                RunsStatement (
+                  Mir.cond
+                    (operand_of condition)
+                    (body_of on_true)
+                    (body_of on_false))))
+        }
+    {
+        let otherwise = self.fresh_label();
+        let to_otherwise = otherwise.label();
+        let done = self.fresh_label();
+
+        self.load_scalar(Rax, condition)?;
+        self.jump_if(Rax, Condition::Equal, Imm(0), to_otherwise);
+        Ok(Inner {
+            body: on_true,
+            after: After::OnTrue(Cond {
+                otherwise,
+                on_false,
+                done,
+            }),
+        })
+    }
+
+    fn after_true<'b>(&mut self, cond: Cond<'b>) -> Inner<'a, 'b>
+        requires { Holds (held (After_variants_.OnTrue cond)) self.old }
+        ensures { Branches self.old self.new (Rest (After_variants_.OnTrue cond)) result }
+    {
+        let Cond {
+            otherwise,
+            on_false,
+            done,
+        } = cond;
+        let to_done = done.label();
+
+        self.jump_over(&on_false, to_done);
+        self.bind_label(otherwise);
+        Inner {
+            body: on_false,
+            after: After::LastBranch(done),
+        }
+    }
+
+    fn jump_over(&mut self, body: &Body<'_>, done: Label)
+        requires { IsMade self.old.asm done }
+        ensures {
+            Adds self.old self.new
+              (When (spec.has_statements (body_of body.now)) (RefersToLabel RelativeOp.Jump done))
+        }
+    {
+        if !body.is_empty() {
+            self.jump_to(done);
+        }
+    }
+
+    fn switch<'b>(
+        &mut self,
+        value: Operand,
+        arms: List<'b, Arm<'b>>,
+        otherwise: Body<'b>,
+    ) -> Result<Inner<'a, 'b>, Refusal>
+        requires { Holds [] self.old }
+        ensures {
+            IfOk result (
+              Branches self.old self.new (
+                RunsStatement
+                  (Mir.switch (operand_of value) (arms_with body_of arms otherwise))))
+        }
+    {
+        let is_long = self.load_any_key(value)?;
+        let done = self.fresh_label();
+        let default = self.fresh_label();
+        let arms = Arms::new(self, arms);
+
+        jump_to_case(self, arms.cases(), is_long, default.label());
+        Ok(self.next_arm(Switch {
+            arms,
+            default,
+            otherwise,
+            done,
+        }))
+    }
+
+    fn switch_on_variant<'b>(
+        &mut self,
+        whole: Whole<'b>,
+        arms: List<'b, Arm<'b>>,
+        otherwise: Body<'b>,
+    ) -> Result<Inner<'a, 'b>, Refusal>
+        requires { Holds [] self.old }
+        ensures {
+            IfOk result (
+              Branches self.old self.new
+                (RunsKeyed (variant_in whole) (arms_with body_of arms otherwise)))
+        }
+    {
+        let tags = load_variant_or_tag(self, whole)?;
+        let done = self.fresh_label();
+        let default = self.fresh_label();
+        let arms = Arms::new(self, arms);
+
+        let cases = cases_for(self, tags, arms.cases());
+        jump_to_case(self, cases, false, default.label());
+        Ok(self.next_arm(Switch {
+            arms,
+            default,
+            otherwise,
+            done,
+        }))
+    }
+
+    fn next_arm<'b>(&mut self, mut switch: Switch<'b>) -> Inner<'a, 'b>
+        requires { Holds (held (After_variants_.Arm switch)) self.old }
+        ensures { Branches self.old self.new (FinishesSwitch switch) result }
+    {
+        let Some((arm, start)) = switch.arms.next() else {
+            let Switch {
+                default,
+                otherwise,
+                done,
+                ..
+            } = switch;
+            self.bind_label(default);
+            return Inner {
+                body: otherwise,
+                after: After::LastBranch(done),
+            };
+        };
+
+        self.bind_label(start);
+        Inner {
+            body: arm.body,
+            after: After::Arm(switch),
+        }
+    }
+
+    fn after_arm<'b>(&mut self, switch: Switch<'b>) -> Inner<'a, 'b>
+        requires { Holds (held (After_variants_.Arm switch)) self.old }
+        ensures { Branches self.old self.new (Rest (After_variants_.Arm switch)) result }
+    {
+        let to_done = switch.done.label();
+
+        self.jump_to(to_done);
+        self.next_arm(switch)
+    }
+
+    /// Leaves an integer's own bits in `rax`, or in `rdx:rax`, and says which.
+    fn load_any_key(&mut self, value: Operand) -> Result<bool, Refusal>
+        ensures emits {
+            OnOk result (Emits self.old self.new (λ plan. spec.LoadAnyKey plan (operand_of value)))
+        }
+        ensures is_long {
+            IfOk result λ it.
+              (plan : Plan) → Agrees plan self.old → it ≡ is_long_operand plan (operand_of value)
+        }
+    {
+        if is_long(self, self.operand_repr(value)?) {
+            self.load_long(Rax, Rdx, value)?;
+            return Ok(true);
+        }
+
+        self.load_key(value)?;
+        Ok(false)
+    }
+
+    pub fn load_key(&mut self, value: Operand) -> Result<(), Refusal>
+        ensures {
+            OnOk result (Emits self.old self.new (λ plan. spec.LoadKey plan (operand_of value)))
+        }
+    {
+        let width = self.operand_repr(value)?.expect_scalar()?.width();
+        self.load_scalar(Rax, value)?;
+        self.zero_extend(width);
+        Ok(())
+    }
+
+    fn block<'b>(&mut self, scopes: &mut Scopes, body: Body<'b>) -> Inner<'a, 'b>
+        requires { CanJump scopes.old self.old }
+        ensures {
+            Enters scopes.old
+              (RunsStatement (Mir.block (body_of body)) scopes.old self.old)
+              scopes.new self.new result
+        }
+    {
+        let done = self.fresh_label();
+        let to_done = done.label();
+
+        scopes.push_target(to_done);
+        Inner {
+            body,
+            after: After::Block(done),
+        }
+    }
+
+    fn loop_forever<'b>(&mut self, scopes: &mut Scopes, body: Body<'b>) -> Inner<'a, 'b>
+        requires { CanJump scopes.old self.old }
+        ensures {
+            Enters scopes.old
+              (RunsStatement (Mir.loop (body_of body)) scopes.old self.old)
+              scopes.new self.new result
+        }
+    {
+        let start = self.fresh_label();
+        let to_start = start.label();
+
+        self.bind_label(start);
+        scopes.push_target(to_start);
+        Inner {
+            body,
+            after: After::Loop(to_start),
+        }
+    }
+
+    pub fn exit(&mut self, scopes: &Scopes, count: u32) -> Result<(), Refusal>
+        requires { CanJump scopes.now self.old }
+        ensures compiles {
+            OnOk result (CompilesStatement scopes.now self.old self.new (Mir.exit count))
+        }
+        ensures settles { OnOk result (Settles self.old self.new) }
+    {
+        let target = scopes.exit_target(count as usize)?;
+
+        self.restore_rsp(scopes.saved_after(target.allocations));
+        self.jump_to(target.label);
+        Ok(())
+    }
+
+    pub fn restore_rsp(&mut self, saved: Option<Address>)
+        ensures { Adds self.old self.new (RestoreFrom saved) }
+    {
+        if let Some(saved) = saved {
+            self.emit(Mov(Rsp, Mem(saved)));
+        }
+    }
+
+    pub fn fresh_label(&mut self) -> Unbound
+        ensures writes { Writes self.old self.new Nothing }
+        ensures labels { Opens self.old.asm self.new.asm result }
+    {
+        self.asm.new_label()
+    }
+
+    pub fn bind_label(&mut self, label: Unbound)
+        requires { IsOpen self.old.asm label }
+        ensures writes { Writes self.old self.new (Binds label) }
+        ensures labels { Closes self.old.asm self.new.asm label }
+    {
+        self.asm.bind(label);
+    }
+
+    pub fn jump_to(&mut self, label: Label)
+        requires { IsMade self.old.asm label }
+        ensures { Adds self.old self.new (RefersToLabel RelativeOp.Jump label) }
+    {
+        self.asm.jump(Jump, label);
+    }
+}
+
+#[inline(always)]
+fn is_flat(statement: &Statement<'_>) -> bool
+    ensures { result ≡ not (has_body statement.now) }
+{
+    !matches!(
+        statement,
+        Statement::WithStorage(..)
+            | Statement::WithWitness(..)
+            | Statement::Cond(..)
+            | Statement::Switch(..)
+            | Statement::Block(_)
+            | Statement::Loop(_)
+    )
+}
+
+#[total]
+fn trap_for(kind: AbortKind) -> Runtime
+    ensures { result ≡ spec.trap_for (abort_kind_of kind) }
+{
+    match kind {
+        AbortKind::UserAbort => Runtime::Panic,
+        _ => Runtime::Overflow,
+    }
+}

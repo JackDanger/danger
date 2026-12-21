@@ -1,0 +1,72 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The MSRs that enable and disable state components. SDM 1 13.3 and 13.14.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature
+use X86.Init.{Bool, Option, [], eqBits, !◌, ◌!=◌, ◌#◌, ◌∷◌}
+use X86.Msr.MsrSpec
+use X86.Msr.MsrSpec.{MsrSpec}
+use X86.Msr.XsaveOffsets.{CpuModel-disableable, CpuModel-supervisorComponents, tileDataOnly}
+use X86.Sem.Fault.{gpIf, stuckUnless}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, anyBits, cpu, modifyRegs, pure, regs, when, ◌>>=◌, ◌>>◌}
+use X86.State.Regs.{Regs}
+use X86.State.Tiles
+use X86.State.Tiles.{TReg}
+use X86.Std.List
+
+pub data XsaveMsr : Type 0 where
+  xss xfd xfdErr : XsaveMsr
+
+unfoldable pub ofIndex : (index : Bits 32) → Option XsaveMsr
+ofIndex index = List.lookup index [ (0x1C4 # 32, xfd), (0x1C5 # 32, xfdErr), (0xDA0 # 32, xss) ]
+
+unfoldable pub implemented : (c : CpuModel) → XsaveMsr → Bool
+implemented c xss = CpuModel-has c Feature.xsaves
+implemented c xfd = CpuModel-has c Feature.xfd
+implemented c xfdErr = CpuModel-has c Feature.xfd
+
+unfoldable pub read : (r : Regs) → XsaveMsr → Bits 64
+read r xss = r.xss
+read r xfd = r.xfd
+read r xfdErr = r.xfdErr
+
+-- The manuals describe disabling for tile data only.
+unfoldable pub admit : (c : CpuModel) (v : Bits 64) → XsaveMsr → Sem Unit
+admit c v xss = gpIf (! Bits.subsetOf v (CpuModel-supervisorComponents c))
+admit c v xfd = do
+  gpIf (! Bits.subsetOf v (CpuModel-disableable c))
+  stuckUnless (Bits.subsetOf v tileDataOnly)
+admit c v xfdErr = gpIf (! Bits.subsetOf v (CpuModel-disableable c))
+
+unfoldable pub forgetTile : (t : TReg) → Sem Unit
+forgetTile t = do
+  let old = (Table.get (← regs).tiles.tile t).row
+  when (List.any (List.range 16) λ i. Table.get old (Bits.ofNat 4 i) != 0 # 512) do
+    rows ← Sem.mapM (λ _. anyBits 512) (List.range 16)
+    modifyRegs λ r. record r {
+      tiles = Tiles.withRows r.tiles t (Table.ofFn λ i. List.getD rows (Bits.toNat i) (0 # 512));
+    }
+
+-- A tile that holds data while disabled is undefined once enabled again. SDM 1 19.2.
+unfoldable pub setDisabled : (v : Bits 64) → Sem Unit
+setDisabled v = do
+  when (! Bits.subsetOf (← regs).xfd v)
+      (Sem.forM forgetTile (List.map (λ i. record { number = Bits.ofNat 3 i }) (List.range 8)))
+  modifyRegs λ r. record r { xfd = v }
+
+unfoldable pub write : (reg : XsaveMsr) (v : Bits 64) → Sem Unit
+write reg v = do
+  admit (← cpu) v reg
+  elim reg [
+    | xss ↦ modifyRegs λ r. record r { xss = v }
+    | xfd ↦ setDisabled v
+    | xfdErr ↦ modifyRegs λ r. record r { xfdErr = v }
+  ]
+
+unfoldable pub spec : (reg : XsaveMsr) → MsrSpec
+spec reg = MsrSpec.serializing (λ x. implemented x reg) (λ r. pure (read r reg)) (write reg)

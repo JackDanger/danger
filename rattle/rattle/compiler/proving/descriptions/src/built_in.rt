@@ -1,0 +1,162 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The witnesses that the language gives. A function pointer's members leave out when its call ends.
+
+use crate::Error;
+use crate::terms::word;
+use crate::traits::{LAST_MEMBER, unsaid_endings};
+use crate::values::{Arguments, Node, Value, Values};
+use crate::writing::{Draft, Wanted, description, descriptions, draft, draft_list, members};
+use base::ItemId;
+use types::{Access, Head, HeadRef, LangItem, TraitRef};
+
+const DROP_ENDINGS: [&str; 2] = ["drop-total_if", "drop-allows"];
+
+impl<'a> Values<'a> {
+    pub fn draft_built_in_members(
+        &mut self,
+        of: TraitRef<'a>,
+        subject: &Value<'a>,
+        arguments: &Arguments<'a>,
+    ) -> Result<Draft<'a>, Error> {
+        let mut members: Vec<(String, Draft<'a>)> = Vec::new();
+        match of.item().lang() {
+            Some(LangItem::Drop) => {
+                for name in DROP_ENDINGS {
+                    let endings = self.draft_dropping(subject, arguments);
+                    members.push((String::from(name), endings.project(name)));
+                }
+                members.push((
+                    String::from("dropped"),
+                    self.draft_dropped(subject, arguments),
+                ));
+            }
+            Some(lang @ (LangItem::Fn | LangItem::FnMut | LangItem::FnOnce)) => {
+                for (name, ending) in unsaid_endings(of) {
+                    members.push((name, draft(ending)));
+                }
+
+                let post = self.draft_contract(subject).project("post");
+                members.push((
+                    String::from("pre"),
+                    self.draft_contract(subject).project("pre"),
+                ));
+                members.push((
+                    String::from("post"),
+                    if lang == LangItem::FnMut {
+                        draft(word("leaving_it_alone")).apply(post)
+                    } else {
+                        post
+                    },
+                ));
+            }
+            _ => return Err(Error::NotDescribedYet),
+        }
+        members.push((String::from(LAST_MEMBER), draft(word("large"))));
+        Ok(Draft::record(members))
+    }
+
+    /// The impl that MIR has for one, and its arguments.
+    pub fn built_in_impl(
+        &self,
+        of: TraitRef<'a>,
+        subject: &Value<'a>,
+        arguments: &Arguments<'a>,
+    ) -> Option<(ItemId, Vec<Value<'a>>)> {
+        let ty = self.node(subject);
+        match ty.spelled_out() {
+            Some((head, inner)) if !self.is_by_copy(arguments) => of.library_impl(
+                &arguments.values,
+                head,
+                &inner.values,
+            ),
+            _ => of.library_impl(&arguments.values, Head::Parameter(0), &[]),
+        }
+    }
+
+    /// A parameter that is dropped by `Copy` stays so at an aggregate.
+    fn is_by_copy(&self, arguments: &Arguments<'a>) -> bool {
+        matches!(arguments.values.as_slice(), [_, by] if self.is_witness_of(by, LangItem::Copy))
+    }
+
+    /// A drop ends if all of its parts' do, and may do what any of them may.
+    pub fn draft_dropping(&self, subject: &Value<'a>, arguments: &Arguments<'a>) -> Draft<'a> {
+        let mut parts = Vec::new();
+        for witness in arguments.values.iter().skip(1) {
+            if !self.is_marker(witness) {
+                parts.push(self.draft_dropping_by(witness));
+            }
+        }
+
+        let Some(mut all) = parts.pop() else {
+            return draft(word("dropping_nothing")).apply(description(subject).project("Value"));
+        };
+        while let Some(part) = parts.pop() {
+            all = all.pass_to(draft(word("dropping_both")).apply(part));
+        }
+
+        match &self.node(subject) {
+            Node::Built(HeadRef::Plain(Head::Array), _) => all.pass_to(draft(word(
+                "dropping_each",
+            ))),
+            Node::Built(HeadRef::Plain(Head::Tuple), tuple) => {
+                let fields = draft_list(descriptions(&tuple.values));
+                all.pass_to(draft(word("dropping_fields")).apply(fields))
+            }
+            _ => all,
+        }
+    }
+
+    fn draft_dropping_by(&self, witness: &Value<'a>) -> Draft<'a> {
+        if let Node::BuiltIn(_, part, inner) = self.node(witness) {
+            return Draft::Wanted(Wanted::Dropping(part, inner));
+        }
+
+        let mut endings = draft(word("dropping"));
+        for name in DROP_ENDINGS {
+            endings = endings.apply(members(witness).project(name));
+        }
+        endings
+    }
+
+    /// A drop shows all that its parts' do. The arguments are the type, and then their witnesses.
+    pub fn draft_dropped(&self, subject: &Value<'a>, arguments: &Arguments<'a>) -> Draft<'a> {
+        if self.is_by_copy(arguments) {
+            return draft(word("ShowsNothing"));
+        }
+
+        let mut parts = Vec::new();
+        for witness in arguments.values.iter().skip(1) {
+            // A `Copy` type's shows only that.
+            if self.is_marker(witness) {
+                continue;
+            }
+            parts.push(match self.node(witness) {
+                Node::BuiltIn(_, part, inner) => Draft::Wanted(Wanted::Dropped(part, inner)),
+                _ => members(witness).project("dropped"),
+            });
+        }
+
+        let ty = self.node(subject);
+        match &ty {
+            Node::Built(HeadRef::Plain(Head::Reference(Access::Unique)), _) => draft(word(
+                "EndsAsItIs",
+            )),
+            Node::Built(HeadRef::Plain(Head::Array), _) => draft(word("Each")).apply_all(parts),
+            _ => {
+                let trivial = draft(word("ShowsNothing"));
+                let mut all = parts.pop().unwrap_or(trivial);
+                while let Some(part) = parts.pop() {
+                    all = draft(word("OfBoth")).apply(part).apply(all);
+                }
+                let Node::Built(HeadRef::Plain(Head::Tuple), tuple) = &ty else {
+                    return all;
+                };
+
+                let fields = draft_list(descriptions(&tuple.values));
+                all.pass_to(draft(word("OfFields")).apply(fields))
+            }
+        }
+    }
+}

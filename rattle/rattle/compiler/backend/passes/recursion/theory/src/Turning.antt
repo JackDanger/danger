@@ -1,0 +1,217 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the pass may make of a body.
+--
+-- The new body is one loop around the old. A last call of the function to itself becomes moves to
+-- the parameters and a jump to the top. If the function joins a value with that call's result, the
+-- gatherer takes the value instead, and each `return` joins the gatherer with what it gives.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Expressions use holds_of
+from RattleLanguage.Options use any, bind, is_some, only_if
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionId, FunctionRef, GenericArg, Local, Operand, Statement, arm,
+    assign, binary, block, bulk, call, constant, copy, exit, function, known, local_types, loop,
+    operand, otherwise, read_constant, return, skip, switch, vector, with_storage, with_witness, ◌⨾◌
+from RattleRecursion.Moves use Move, moving, pass_arguments
+from RattleRecursion.Owed use
+    Ending, Join, Owed, after_call, elsewhere, ending, is_constant_of, is_same_type, joined_with,
+    just_result, neutral, push, type_of, wrapping_form
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub are_parameters : (first count : ℕ) → List GenericArg → Bool
+are_parameters _ zero [] = true
+are_parameters first (suc count) (known index ∷ rest) =
+    eqb index first && are_parameters (suc first) count rest
+are_parameters _ _ _ = false
+
+abbrev pub destination_of : Statement → Option Local
+destination_of (assign target _) = some target
+destination_of (vector target _) = some target
+destination_of (bulk target _ _) = some target
+destination_of (call target _ _) = some target
+destination_of (read_constant target _ _ _) = some target
+destination_of (with_storage target _ _) = some target
+destination_of _ = none
+
+-- Every statement passes the test, nested ones included.
+mod _ (test : Statement → Bool) where
+  abbrev mutual
+    pub every_in_body : Body → Bool
+    every_in_body skip = true
+    every_in_body (first ⨾ rest) = test first && (every_inside first && every_in_body rest)
+
+    pub every_inside : Statement → Bool
+    every_inside (with_storage _ _ body) = every_in_body body
+    every_inside (with_witness _ _ _ _ body) = every_in_body body
+    every_inside (Statement.cond _ on_true on_false) =
+        every_in_body on_true && every_in_body on_false
+    every_inside (switch _ arms) = every_in_arms arms
+    every_inside (block body) = every_in_body body
+    every_inside (loop body) = every_in_body body
+    every_inside _ = true
+
+    pub every_in_arms : Arms → Bool
+    every_in_arms (arm _ body rest) = every_in_body body && every_in_arms rest
+    every_in_arms (otherwise body) = every_in_body body
+
+-- The calls that are in no storage and no `with_witness`.
+abbrev mutual
+  pub calls_in_body : Body → ℕ
+  calls_in_body skip = 0
+  calls_in_body (first ⨾ rest) = calls_in first + calls_in_body rest
+
+  pub calls_in : Statement → ℕ
+  calls_in (call _ _ _) = 1
+  calls_in (Statement.cond _ on_true on_false) = calls_in_body on_true + calls_in_body on_false
+  calls_in (switch _ arms) = calls_in_arms arms
+  calls_in (block body) = calls_in_body body
+  calls_in (loop body) = calls_in_body body
+  calls_in _ = 0
+
+  pub calls_in_arms : Arms → ℕ
+  calls_in_arms (arm _ body rest) = calls_in_body body + calls_in_arms rest
+  calls_in_arms (otherwise body) = calls_in_body body
+
+abbrev pub gathering : Join → Operand → Statement
+gathering it other =
+    assign it.gatherer
+      (binary (wrapping_form it.operation) (type_of it.word) (copy it.gatherer) other)
+
+abbrev pub is_gatherer : Option Join → Local → Bool
+is_gatherer join local = holds_of join λ it. eqb local it.gatherer
+
+abbrev pub returning : Option Join → Operand → Body
+returning (some it) source = gathering it source ⨾ return (copy it.gatherer) ⨾ skip
+returning none source = return source ⨾ skip
+
+abbrev pub starting : Option Join → (rest : Body) → Body
+starting (some it) rest =
+    assign it.gatherer (operand (constant (type_of it.word) (neutral it.operation))) ⨾ rest
+starting none rest = rest
+
+-- The gatherer is a variable of the result's type.
+abbrev pub can_join : Function → Option Join → Bool
+can_join f (some it) =
+    not (ltb it.gatherer (length f.parameters))
+    && (is_same_type f.result (type_of it.word)
+        && holds_of (get_elem? (local_types f) it.gatherer) (is_same_type (type_of it.word)))
+can_join _ none = true
+
+-- Where a statement stands in the function.
+pub record Scope : Type 0 where
+  pub depth : ℕ  -- of blocks and loops, so `exit depth` goes to the top of the new loop
+  pub next : Ending
+  pub exits : ℕ → Ending
+  pub assigned : List Local  -- variables that are sure to have values
+
+abbrev pub outermost : Scope
+outermost = record { depth = 0; next = elsewhere; exits = λ _. elsewhere; assigned = [] }
+
+mod _ (join : Option Join) (id : FunctionId) (f : Function) where
+  abbrev pub is_parameter : Local → Bool
+  is_parameter local = ltb local (length f.parameters)
+
+  -- Itself, with the same generic arguments.
+  abbrev pub is_itself : FunctionRef → Bool
+  is_itself (function callee arguments) =
+      eqb callee id && are_parameters 0 f.generics.parameter_count arguments
+  is_itself _ = false
+
+  abbrev pub may_stay : Statement → Bool
+  may_stay (return _) = not (is_some join)
+  may_stay it = not (holds_of (destination_of it) (is_gatherer join))
+
+  -- It is joined before the call and not after, so reading it must not fault.
+  abbrev pub can_gather : (assigned : List Local) → Join → Operand → Bool
+  can_gather assigned it (copy local) =
+      (is_parameter local || any (eqb local) assigned)
+      && holds_of (get_elem? (local_types f) local) (is_same_type (type_of it.word))
+  can_gather _ it (constant ty bits) =
+      is_same_type ty (type_of it.word) && is_constant_of it.word bits
+
+  abbrev pub paying : (assigned : List Local) → Owed → (rest : Body) → Option Body
+  paying _ just_result rest = some rest
+  paying assigned (joined_with other) rest =
+      bind join λ it. only_if (can_gather assigned it other) (gathering it other ⨾ rest)
+
+  -- What replaces a call and the rest of its body, if it is a last call.
+  abbrev pub restart :
+      Scope
+      → (destination : Local) → FunctionRef
+      → List Operand
+      → List Move
+      → (rest : Body) → Option Body
+  restart scope destination callee arguments moves rest =
+      let can_move =
+        pass_arguments (local_types f) f.parameters (λ local. not (is_gatherer join local))
+          arguments moves in
+      cond (is_itself callee && can_move)
+        (bind (ending join f.result scope.next scope.exits rest (after_call destination))
+          λ owed. paying scope.assigned owed (moving moves (exit scope.depth ⨾ skip)))
+        none
+
+  abbrev pub before : Scope → (rest : Body) → Scope
+  before scope rest = record scope { next = ending join f.result scope.next scope.exits rest }
+
+  abbrev pub after : Scope → Statement → Scope
+  after scope it = elim (destination_of it) [
+    | some local ↦ record scope { assigned = local ∷ scope.assigned }
+    | none ↦ scope
+  ]
+
+  abbrev pub inside : Scope → (next : Ending) → Scope
+  inside scope next = record scope {
+    depth = suc scope.depth;
+    next = next;
+    exits = push next scope.exits;
+  }
+
+  mutual
+    pub data Turns : Scope → (old new : Body) → Type 0 where
+      at_end : {scope : Scope} → Turns scope skip skip
+      at_return : {scope : Scope} (source : Operand) (rest : Body)
+          → Turns scope (return source ⨾ rest) (returning join source)
+      at_last_call :
+          {scope : Scope} (destination : Local) (callee : FunctionRef) (arguments : List Operand)
+          (moves : List Move) (rest new : Body)
+          → restart scope destination callee arguments moves rest ≡ some new
+          → Turns scope (call destination callee arguments ⨾ rest) new
+      in_turn : {scope : Scope} {old new : Statement} {old_rest new_rest : Body}
+          → TurnsStatement (before scope old_rest) old new
+          → Turns (after scope old) old_rest new_rest
+          → Turns scope (old ⨾ old_rest) (new ⨾ new_rest)
+
+    pub data TurnsStatement : Scope → (old new : Statement) → Type 0 where
+      -- Any call may stay. One in a storage or a `with_witness` has to, since the scope ends after it.
+      stays : {scope : Scope} (it : Statement)
+          → may_stay it && every_inside may_stay it ≡ true
+          → TurnsStatement scope it it
+      in_cond : {scope : Scope} (test : Operand) {a a' b b' : Body}
+          → Turns scope a a'
+          → Turns scope b b'
+          → TurnsStatement scope (Statement.cond test a b) (Statement.cond test a' b')
+      in_switch : {scope : Scope} (test : Operand) {old new : Arms}
+          → TurnsArms scope old new
+          → TurnsStatement scope (switch test old) (switch test new)
+      in_block : {scope : Scope} {old new : Body}
+          → Turns (inside scope scope.next) old new
+          → TurnsStatement scope (block old) (block new)
+      in_loop : {scope : Scope} {old new : Body}
+          → Turns (inside scope elsewhere) old new
+          → TurnsStatement scope (loop old) (loop new)
+
+    pub data TurnsArms : Scope → (old new : Arms) → Type 0 where
+      in_arm : {scope : Scope} (keys : List ℕ) {old new : Body} {old_rest new_rest : Arms}
+          → Turns scope old new
+          → TurnsArms scope old_rest new_rest
+          → TurnsArms scope (arm keys old old_rest) (arm keys new new_rest)
+      in_otherwise : {scope : Scope} {old new : Body}
+          → Turns scope old new
+          → TurnsArms scope (otherwise old) (otherwise new)

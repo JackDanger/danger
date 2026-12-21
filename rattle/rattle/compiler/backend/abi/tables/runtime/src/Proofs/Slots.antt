@@ -1,0 +1,218 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading and filling a word that `Contents` describes.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from RattleTableRuntime.Contents use IsContent, still_content
+from RattleTableRuntime.Keys use Position, a_part, a_slot, is_global, location
+from RattleTableRuntime.Language use Name
+from RattleTableRuntime.Meaning use
+    Caller, Exchanges, IsCacheWord, Memory, Postcondition, Reads, Runs
+from RattleTableRuntime.Procedures use procedure_named
+from RattleTableRuntime.Proofs.Changes use filled, fills, grows_twice, unchanged
+from RattleTableRuntime.Proofs.Rules use enter
+from RattleTableRuntime.Proofs.Tables use content_of, is_in_block, is_in_globals, locate, own_word
+from RattleTableRuntime.Proofs.Words use not_in_both
+from RattleTableRuntime.Protocol use
+    Grows, HasPosition, IsCache, IsWord, a_global, of_block, word_of
+from RattleTableRuntime.Runtime use Calls, Tries, WithVariables, followed_by
+from RattleTables.Executable use Executable, IsSharedWord
+from RattleTables.Proofs.Lists use inspect
+from RattleTables.Stored use Tables
+from RattleTables.Table use Table, or_zero
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, transport, ◌∙◌, ◌≡◌
+
+pub word_after_fill : (executable : Executable) (tables : Tables) (address n : ℕ)
+    → ¬ (address ≡ executable.cache.start)
+    → (other : ℕ)
+    → word_of executable (record tables { view = filled address n tables.view }) other
+      ≡ cond (eqb other address) n (word_of executable tables other)
+word_after_fill _ _ _ _ not_first _ = grind_qf only not_first
+
+pub same_word : (word : ℕ → ℕ) (address n : ℕ)
+    → word address ≡ n
+    → (other : ℕ) → word other ≡ cond (eqb other address) n (word other)
+same_word _ _ _ same _ = grind_qf only same
+
+pub same_position : (table : Table) (address : ℕ) (a b : Position)
+    → is_global table ≡ false
+    → 8 ≤ location table address a
+    → location table address a ≡ location table address b
+    → a ≡ b
+same_position _ _ (a_slot _) (a_slot _) local large same =
+    ap a_slot (grind_qf only (local, large, same))
+same_position _ _ (a_part _) (a_part _) _ _ same = ap a_part (omega only same)
+same_position _ _ (a_slot _) (a_part _) local _ same = absurd (grind_qf only (local, same))
+same_position _ _ (a_part _) (a_slot _) local _ same = absurd (grind_qf only (local, same))
+
+mod _ (caller : Caller) where
+  pub begin :
+      {room : ℕ} {name : Name} {arguments : List ℕ} {memory : Memory} {Return : Postcondition}
+      → 0 < room
+      → length arguments ≡ (procedure_named name).parameter_count
+      → WithVariables (procedure_named name).variable_count (λ rest.
+        Runs caller
+          (Calls caller (room - 1))
+          (Tries caller (room - 1))
+          Return
+          (procedure_named name).body
+          (λ _ _. ⊥)
+          (followed_by arguments rest)
+          memory)
+      → Calls caller room name arguments memory Return
+  begin has_room as_many runs = enter caller has_room (as_many, runs)
+
+  pub is_cache_word :
+      (address : ℕ) → IsSharedWord caller.executable address → IsCacheWord caller address
+  is_cache_word _ (aligned, inl inside) = (inr (omega, inside.1), aligned)
+  is_cache_word _ (aligned, inr inside) = (inl inside, aligned)
+
+  pub not_counter : (address : ℕ)
+      → IsSharedWord caller.executable address
+      → ¬ (address ≡ caller.executable.cache.start)
+  not_counter _ (_, inl inside) = omega
+  not_counter address (_, inr inside) = λ first.
+      let large : 4096 ≤ caller.executable.cache.size = caller.is_linked.cache_fits.1 in
+      not_in_both caller.is_linked address (omega, omega) (omega, omega)
+
+  pub reads_word : (memory : Memory) (address : ℕ)
+      → IsCacheWord caller address
+      → (Then : Postcondition)
+      → ((tables : Tables)
+          → Grows caller.is_linked memory.tables tables
+          → Then (word_of caller.executable tables address) (record memory { tables = tables }))
+      → Reads caller memory address Then
+  reads_word _ _ inside _ goes_on = record {
+    is_inside = inside;
+    goes_on = λ tables grows.
+        (tables, unchanged caller.is_linked grows.is_cache, λ _. refl, goes_on tables grows);
+  }
+
+  -- It is written once.
+  abbrev pub IsPlain : Tables → (address : ℕ) → Type 0
+  IsPlain now address =
+      (tables : Tables)
+      → Grows caller.is_linked now tables
+      → IsSharedWord caller.executable address
+        × (word_of caller.executable tables address ≡ or_zero (tables.view.word address))
+
+  mod _ (memory : Memory) (address : ℕ) (is_cache : IsCache caller.is_linked memory.tables)
+      (is_plain : IsPlain memory.tables address) where
+    pub reads_plain : (Then : Postcondition)
+        → ((tables : Tables)
+            → Grows caller.is_linked memory.tables tables
+            → Then (or_zero (tables.view.word address)) (record memory { tables = tables }))
+        → Reads caller memory address Then
+    reads_plain Then goes_on =
+        reads_word memory address
+          (is_cache_word address (is_plain _ (unchanged caller.is_linked is_cache)).0) Then
+          λ tables grows.
+            subst⁻¹ (λ n. Then n (record memory { tables = tables })) (is_plain tables grows).1
+              (goes_on tables grows)
+
+    pub fills_plain : (value : ℕ)
+        → ((tables : Tables)
+            → Grows caller.is_linked memory.tables tables
+            → IsWord caller.is_linked tables address value
+              × (tables.view.word address ≡ some 0 → value ≡ 0))
+        → (Then : Postcondition)
+        → ((old n : ℕ) (tables : Tables)
+            → Grows caller.is_linked memory.tables tables
+            → tables.view.word address ≡ some n
+            → Then old (record memory { tables = tables }))
+        → Exchanges caller memory address 0 value Then
+    fills_plain value may_fill Then goes_on =
+        let shared = (is_plain _ (unchanged caller.is_linked is_cache)).0 in
+        record {
+          is_inside = is_cache_word address shared;
+          fails = λ tables grows differs. elim (inspect (tables.view.word address)) [
+            | inl empty ↦ absurd (differs ((is_plain tables grows).1 ∙ ap or_zero empty))
+            | inr (n, has) ↦ goes_on _ n tables grows has
+          ];
+          succeeds = λ tables grows was_zero fits. elim (inspect (tables.view.word address)) [
+            | inl empty ↦
+                let more =
+                  fills caller.is_linked grows.is_cache address value empty fits
+                    (may_fill tables grows).0 in
+                (_, more,
+                  word_after_fill caller.executable tables address value
+                    (not_counter address shared),
+                  goes_on 0 value _ (grows_twice caller.is_linked grows more) grind_qf)
+            | inr (n, has) ↦
+                let also : value ≡ 0 = (may_fill tables grows).1 (
+                  has
+                  ∙ ap some (sym (ap or_zero has) ∙ sym (is_plain tables grows).1 ∙ was_zero)) in
+                (tables, unchanged caller.is_linked grows.is_cache,
+                  same_word (word_of caller.executable tables) address value (was_zero ∙ sym also),
+                  goes_on 0 n tables grows has)
+          ];
+        }
+
+mod _ (caller : Caller) (memory : Memory) (address : ℕ) (table : Table) (position : Position)
+    (is_cache : IsCache caller.is_linked memory.tables)
+    (is_table : memory.tables.view.table_at address ≡ some table)
+    (has_position : HasPosition caller.is_linked table position) where
+  stays_own : IsPlain caller memory.tables (location table address position)
+  stays_own _ grows =
+      own_word caller.is_linked grows.is_cache (grows.extends.table_at _ _ is_table) has_position
+
+  pub reads_own : (Then : Postcondition)
+      → ((tables : Tables)
+          → Grows caller.is_linked memory.tables tables
+          → Then
+              (or_zero (tables.view.word (location table address position)))
+              (record memory { tables = tables }))
+      → Reads caller memory (location table address position) Then
+  reads_own = reads_plain caller memory _ is_cache stays_own
+
+  -- Afterward the word is filled, though maybe by another thread. A word that holds zero looks empty, so
+  -- it must be able to hold nothing else.
+  pub fills_own : (value : ℕ)
+      → IsContent caller.is_linked memory.tables.view table address position value
+      → ((tables : Tables)
+          → Grows caller.is_linked memory.tables tables
+          → IsContent caller.is_linked tables.view table address position 0
+          → value ≡ 0)
+      → (Then : Postcondition)
+      → ((old n : ℕ) (tables : Tables)
+          → Grows caller.is_linked memory.tables tables
+          → tables.view.word (location table address position) ≡ some n
+          → Then old (record memory { tables = tables }))
+      → Exchanges caller memory (location table address position) 0 value Then
+  fills_own value content only_zero =
+      fills_plain caller memory _ is_cache stays_own value λ tables grows.
+        let still = grows.extends.table_at _ _ is_table in
+        let now = still_content caller.is_linked grows.extends content in
+        (elim (locate caller.is_linked grows.is_cache has_position still) [
+          | is_in_block block has_block local it ↦
+              of_block address block has_block it.0 it.1 (record {
+                if_head = λ same. absurd (omega only (same, it.2));
+                if_link = λ child. absurd (omega only (child, it.2));
+                if_key = λ low high. absurd (omega only (low, high, it.2));
+                if_own = λ _. (table, still,
+                    λ other _ same.
+                      subst (λ own. IsContent caller.is_linked tables.view table address own value)
+                        (same_position table address position other local
+                          (omega only
+                            (it.0.0, (grows.is_cache.blocks address block has_block).fits.0))
+                          same)
+                        now);
+              })
+          | is_in_globals item index is_item is_slot found low high ↦
+              a_global item address index found low high
+                (λ i. location (is_item i) address (is_slot i))
+                (transport
+                  (λ i.
+                    IsContent caller.is_linked tables.view (is_item i) address (is_slot i) value)
+                  now)
+        ],
+          λ has.
+            only_zero tables grows
+              (content_of caller.is_linked grows.is_cache still has_position has))

@@ -1,0 +1,462 @@
+// Modified by Anthropic, 2026-12-14
+
+use core::convert::AsSlice;
+use core::marker::Model;
+use crate::alloc::out_of_memory;
+use crate::fmt::Debug;
+use crate::io::adapters::{at_most, wide_sum, widen};
+use crate::io::buf_read::through;
+use crate::io::output::if_whole;
+use crate::io::read::{append_text, copy_start, ended_early};
+use crate::io::{BufRead, Error, IoSlice, IoSliceMut, Read, Result, Seek, SeekFrom, Write, lists, message};
+use crate::string::String;
+use crate::vec::Vec;
+
+/// Bytes in memory, with a position as a file has. That may be past their end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cursor<T> {
+    inner: T,
+    pos: u64,
+}
+
+impl<T> Model for Cursor<T> {
+    ghost Value = { specs.memory.Cursor T };
+
+    ghost Cursor = { λ inner pos. record { inner = inner; pos = pos } };
+}
+
+unsafe impl<level m, #[may_dangle] T: Drop<m>> Drop<m> for Cursor<T> {
+    ghost dropped = { λ it. T-Drop.dropped it.inner };
+
+    #[inline]
+    fn drop(&mut self);
+}
+
+impl<T: Default> Default for Cursor<T> {
+    ghost is_default = { λ it. T-Default.is_default it.inner × (it.pos ≡ 0) };
+
+    fn default() -> Cursor<T> {
+        Cursor::new(T::default())
+    }
+}
+
+impl<T> Cursor<T> {
+    pub const fn new(inner: T) -> Cursor<T>
+        ensures { result ≡ record { inner = inner; pos = 0 } }
+    {
+        Cursor { inner, pos: 0 }
+    }
+
+    pub fn position(&self) -> u64
+        ensures { result ≡ self.now.pos }
+    {
+        self.pos
+    }
+
+    pub fn set_position(&mut self, position: u64)
+        ensures { self.new ≡ specs.memory.at self.old position }
+    {
+        self.pos = position;
+    }
+
+    pub fn get_ref(&self) -> &T
+        ensures { result.now ≡ self.now.inner }
+    {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut T
+        ensures before { result.old ≡ self.old.inner }
+        ensures after { self.new ≡ record self.old { inner = result.new } }
+    {
+        &mut self.inner
+    }
+
+    pub fn into_inner(self) -> T
+        ensures { result ≡ self.inner }
+    {
+        let Cursor { inner, pos: _ } = self;
+        inner
+    }
+
+    #[inline]
+    fn advance(&mut self, count: usize) -> usize
+        requires { self.old.pos + count < 2 ^ 64 }
+        ensures same { result ≡ count }
+        ensures moves { self.new ≡ specs.memory.at self.old (self.old.pos + count) }
+    {
+        self.pos += widen(count);
+        count
+    }
+}
+
+#[inline]
+fn rest_of(bytes: &[u8], position: u64) -> &[u8]
+    ensures is { result.now ≡ drop position bytes.now }
+    ensures fits { length bytes.now < 2 ^ 64 }
+{
+    bytes.split_at(at_most(bytes.len(), position)).1
+}
+
+impl<T: AsSlice<u8>> Read for Cursor<T> {
+    ghost read_gives = { specs.memory.Advances T-AsSlice.as_ref_gives specs.memory.Copies };
+
+    ghost read_to_end_gives = { specs.memory.Advances T-AsSlice.as_ref_gives specs.memory.Empties };
+
+    ghost read_to_string_gives = { specs.memory.Advances T-AsSlice.as_ref_gives specs.memory.EmptiesText };
+
+    ghost read_exact_gives = { specs.memory.FillsOrEnds T-AsSlice.as_ref_gives };
+
+    #[inline]
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        let count = copy_start(rest_of(self.inner.as_ref(), self.pos), buffer);
+        Ok(self.advance(count))
+    }
+
+    fn read_to_end(&mut self, bytes: &mut Vec<u8>) -> Result<usize> {
+        let rest = rest_of(self.inner.as_ref(), self.pos);
+        Vec::extend_from_bytes(bytes, rest);
+        let count = rest.len();
+        Ok(self.advance(count))
+    }
+
+    /// If that isn't UTF-8, it stays unread.
+    fn read_to_string(&mut self, text: &mut String) -> Result<usize> {
+        let rest = rest_of(self.inner.as_ref(), self.pos);
+        let count = append_text(text, rest, Ok(rest.len()))?;
+        Ok(self.advance(count))
+    }
+
+    /// If too little is left, this copies nothing and moves to the end.
+    #[inline]
+    fn read_exact(&mut self, buffer: &mut [u8]) -> Result<()> {
+        let bytes = self.inner.as_ref();
+        let (rest, count) = (rest_of(bytes, self.pos), buffer.len());
+        if rest.len() < count {
+            self.pos = widen(bytes.len());
+            return Err(ended_early());
+        }
+        buffer.copy_from_slice(rest.split_at(count).0);
+        self.advance(count);
+        Ok(())
+    }
+
+    fn read_vectored(&mut self, buffers: &mut [IoSliceMut<'_>]) -> Result<usize> {
+        lists::read_each!(self, buffers)
+    }
+}
+
+impl<T: AsSlice<u8>> BufRead for Cursor<T> {
+    ghost fill_buf_gives = {
+        λ before result after.
+          (bytes : List ℕ) × T-AsSlice.as_ref_gives before.inner bytes
+          × (result ≡ Ok (record { now = drop before.pos bytes }))
+          × (after ≡ before)
+    };
+
+    ghost consume_gives = {
+        λ before count after. after ≡ specs.memory.at before (min (before.pos + count) (2 ^ 64 - 1))
+    };
+
+    ghost read_until_gives = {
+        λ delimiter. specs.memory.Advances T-AsSlice.as_ref_gives (specs.memory.TakesThrough delimiter)
+    };
+
+    ghost skip_until_gives = {
+        λ delimiter before.
+          specs.memory.Advances T-AsSlice.as_ref_gives
+            (λ source _ _. specs.memory.SkipsThrough delimiter source) before [] []
+    };
+
+    ghost read_line_gives = {
+        specs.streams.AsText (specs.memory.Advances T-AsSlice.as_ref_gives (specs.memory.TakesThrough 10))
+    };
+
+    fn fill_buf(&mut self) -> Result<&[u8]> {
+        Ok(rest_of(self.inner.as_ref(), self.pos))
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.pos = wide_sum(self.pos, count);
+    }
+
+    fn read_until(&mut self, delimiter: u8, bytes: &mut Vec<u8>) -> Result<usize> {
+        let part = through(rest_of(self.inner.as_ref(), self.pos), delimiter);
+        Vec::extend_from_bytes(bytes, part);
+        let count = part.len();
+        Ok(self.advance(count))
+    }
+
+    fn skip_until(&mut self, delimiter: u8) -> Result<usize> {
+        let count = through(rest_of(self.inner.as_ref(), self.pos), delimiter).len();
+        Ok(self.advance(count))
+    }
+
+    fn read_line(&mut self, text: &mut String) -> Result<usize> {
+        let line = through(rest_of(self.inner.as_ref(), self.pos), b'\n');
+        let count = line.len();
+        let answer = append_text(text, line, Ok(count));
+        self.advance(count);
+        answer
+    }
+}
+
+impl<T: AsSlice<u8>> Seek for Cursor<T> {
+    ghost seek_gives = { specs.seeking.Places T-AsSlice.as_ref_gives };
+
+    ghost rewind_gives = { λ before result after. (result ≡ Ok tt) × (after ≡ specs.memory.at before 0) };
+
+    ghost stream_position_gives = { λ before result after. (result ≡ Ok before.pos) × (after ≡ before) };
+
+    ghost seek_relative_gives = { specs.seeking.Shifts };
+
+    #[inline]
+    fn seek(&mut self, position: SeekFrom) -> Result<u64> {
+        match position {
+            SeekFrom::Start(position) => {
+                self.pos = position;
+                Ok(position)
+            }
+            SeekFrom::End(offset) => {
+                let end = widen(self.inner.as_ref().len());
+                self.go_from(end, offset)
+            }
+            SeekFrom::Current(offset) => self.go_from(self.pos, offset),
+        }
+    }
+
+    fn rewind(&mut self) -> Result<()> {
+        self.pos = 0;
+        Ok(())
+    }
+
+    fn stream_position(&mut self) -> Result<u64> {
+        Ok(self.pos)
+    }
+
+    fn seek_relative(&mut self, offset: i64) -> Result<()> {
+        self.seek(SeekFrom::Current(offset))?;
+        Ok(())
+    }
+}
+
+impl<T> Cursor<T> {
+    #[inline]
+    fn go_from(&mut self, base: u64, offset: i64) -> Result<u64>
+        ensures { specs.seeking.Lands (pos base +ℤ offset) self.old result self.new }
+    {
+        let distance = offset.unsigned_abs();
+        if offset < 0 && distance <= base {
+            self.pos = base - distance;
+        } else if offset >= 0 && distance <= u64::MAX - base {
+            self.pos = base + distance;
+        } else {
+            let message = message!(InvalidInput, "invalid seek to a negative or overflowing position");
+            return Err(Error::with_message(message));
+        }
+        Ok(self.pos)
+    }
+}
+
+impl Write for Cursor<&mut [u8]> {
+    ghost write_gives = {
+        λ before bytes result after.
+          (result ≡ Ok (min (length bytes) (length before.inner.old - before.pos)))
+          × specs.memory.WritesWithin before.pos before.inner.old bytes after.pos after.inner.old
+          × (after.inner.new ≡ before.inner.new)
+    };
+
+    ghost flush_gives = { specs.memory.Stays };
+
+    ghost write_all_gives = {
+        λ before bytes result after.
+          specs.memory.Fit bytes (length before.inner.old - before.pos) result
+          × specs.memory.WritesWithin before.pos before.inner.old bytes after.pos after.inner.old
+          × (after.inner.new ≡ before.inner.new)
+    };
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let count = write_within(self.pos, bytes, &mut *self.inner);
+        Ok(self.advance(count))
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        if_whole(self.write(bytes)?, bytes)
+    }
+
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> {
+        lists::write_each!(self, buffers)
+    }
+}
+
+impl<const N: usize> Write for Cursor<[u8; N]> {
+    ghost write_gives = {
+        λ before bytes result after.
+          (result ≡ Ok (min (length bytes) (length before.inner - before.pos)))
+          × specs.memory.WritesWithin before.pos before.inner bytes after.pos after.inner
+    };
+
+    ghost flush_gives = { specs.memory.Stays };
+
+    ghost write_all_gives = {
+        λ before bytes result after.
+          specs.memory.Fit bytes (length before.inner - before.pos) result
+          × specs.memory.WritesWithin before.pos before.inner bytes after.pos after.inner
+    };
+
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let count = write_within(self.pos, bytes, &mut self.inner);
+        Ok(self.advance(count))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        if_whole(self.write(bytes)?, bytes)
+    }
+
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> {
+        lists::write_each!(self, buffers)
+    }
+}
+
+impl Write for Cursor<&mut Vec<u8>> {
+    ghost write_gives = {
+        λ before bytes result after.
+          (result ≡ Ok (length bytes))
+          × specs.memory.WritesGrowing before.pos before.inner.old bytes after.pos after.inner.old
+          × (after.inner.new ≡ before.inner.new)
+    };
+
+    ghost flush_gives = { specs.memory.Stays };
+
+    ghost write_all_gives = {
+        λ before bytes result after.
+          (result ≡ Ok tt)
+          × specs.memory.WritesGrowing before.pos before.inner.old bytes after.pos after.inner.old
+          × (after.inner.new ≡ before.inner.new)
+    };
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let count = write_growing(self.pos, bytes, &mut *self.inner);
+        Ok(self.advance(count))
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        if_whole(self.write(bytes)?, bytes)
+    }
+
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> {
+        lists::write_each!(self, buffers)
+    }
+}
+
+impl Write for Cursor<Vec<u8>> {
+    ghost write_gives = {
+        λ before bytes result after.
+          (result ≡ Ok (length bytes))
+          × specs.memory.WritesGrowing before.pos before.inner bytes after.pos after.inner
+    };
+
+    ghost flush_gives = { specs.memory.Stays };
+
+    ghost write_all_gives = {
+        λ before bytes result after.
+          (result ≡ Ok tt)
+          × specs.memory.WritesGrowing before.pos before.inner bytes after.pos after.inner
+    };
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let count = write_growing(self.pos, bytes, &mut self.inner);
+        Ok(self.advance(count))
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        if_whole(self.write(bytes)?, bytes)
+    }
+
+    fn write_vectored(&mut self, buffers: &[IoSlice<'_>]) -> Result<usize> {
+        lists::write_each!(self, buffers)
+    }
+}
+
+#[inline]
+fn write_within(position: u64, bytes: &[u8], target: &mut [u8]) -> usize
+    ensures count { result ≡ min (length bytes.now) (length target.old - position) }
+    ensures writes { target.new ≡ specs.memory.overwrite position bytes.now target.old }
+    ensures fits { length target.old < 2 ^ 64 }
+{
+    let start = at_most(target.len(), position);
+    copy_start(bytes, target.split_at_mut(start).1)
+}
+
+/// Zeros fill any gap before the position. It is too large for a dev build to inline, so callers share one copy.
+fn write_growing(position: u64, bytes: &[u8], target: &mut Vec<u8>) -> usize
+    ensures count { result ≡ length bytes.now }
+    ensures writes {
+        target.new
+        ≡ specs.memory.overwrite position bytes.now
+            (target.old ++ specs.vec.replicate (position + length bytes.now - length target.old) 0)
+    }
+    ensures fits { position + length bytes.now < 2 ^ 64 }
+{
+    let (len, count) = (target.len(), bytes.len());
+    if position == widen(len) {
+        Vec::extend_from_bytes(target, bytes);
+    } else if position < widen(len) && count <= len - position as usize {
+        target.as_mut_slice().split_at_mut(position as usize).1.split_at_mut(count).0.copy_from_slice(bytes);
+    } else {
+        write_anywhere(position, bytes, target);
+    }
+    count
+}
+
+#[inline(never)]
+fn write_anywhere(position: u64, bytes: &[u8], target: &mut Vec<u8>)
+    ensures writes {
+        target.new
+        ≡ specs.memory.overwrite position bytes.now
+            (target.old ++ specs.vec.replicate (position + length bytes.now - length target.old) 0)
+    }
+    ensures fits { position + length bytes.now < 2 ^ 64 }
+{
+    if position > widen(!0) - widen(bytes.len()) {
+        out_of_memory();
+    }
+    let start = position as usize;
+    if target.len() < start {
+        target.reserve(start - target.len() + bytes.len());
+        Vec::extend_with_copies(target, 0, start - target.len());
+    }
+    let overwritten = if start < target.len() {
+        write_within(position, bytes, target.as_mut_slice())
+    } else {
+        0
+    };
+    if overwritten < bytes.len() {
+        Vec::extend_from_bytes(target, bytes.split_at(overwritten).1);
+    }
+}

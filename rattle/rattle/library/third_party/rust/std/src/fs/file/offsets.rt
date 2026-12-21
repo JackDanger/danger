@@ -1,0 +1,127 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+use crate::fs::{File, mapped};
+use crate::fs::control::to_offset;
+use crate::io::{self, Errno, Error, message};
+use crate::os::linux;
+
+const INTERRUPTED: u16 = 4;
+const INVALID_ARGUMENT: Errno = Errno(22);
+
+/// These leave the file's position where it is. The writes fail with `ETXTBSY` while the file is mapped.
+pub trait FileExt {
+    #[unconfined]
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize>;
+
+    #[unconfined]
+    fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize>;
+
+    /// Panics if `read_at` claims more bytes than there is room for.
+    #[partial]
+    #[unconfined]
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        let (mut rest, mut offset) = (buffer, offset);
+        while rest.len() > 0 {
+            match self.read_at(rest, offset) {
+                Ok(0) => return Err(Error::with_message(message!(UnexpectedEof, "failed to fill whole buffer"))),
+                Ok(count) if count <= rest.len() => {
+                    rest = rest.split_at_mut(count).1;
+                    offset = after(offset, count);
+                }
+                Ok(_) => abort(),
+                Err(error) => error.unless_interrupted()?,
+            }
+        }
+        Ok(())
+    }
+
+    #[unconfined]
+    fn write_all_at(&self, bytes: &[u8], offset: u64) -> io::Result<()>;
+}
+
+/// Linux refuses an offset long before this saturates.
+fn after(offset: u64, count: usize) -> u64 {
+    offset.saturating_add(u64::try_from(count).unwrap_or(u64::MAX))
+}
+
+impl FileExt for File {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        read_at(self.descriptor(), buffer, offset)
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        let (mut rest, mut offset) = (buffer, offset);
+        while rest.len() > 0 {
+            match read_at(self.descriptor(), rest, offset) {
+                Ok(0) => return Err(Error::with_message(message!(UnexpectedEof, "failed to fill whole buffer"))),
+                Ok(count) => {
+                    rest = rest.split_at_mut(count).1;
+                    offset = after(offset, count);
+                }
+                Err(error) => error.unless_interrupted()?,
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn write_at(&self, bytes: &[u8], offset: u64) -> io::Result<usize> {
+        let _held = mapped::unmapped(self)?;
+        io::described(write_at(self.descriptor(), bytes, offset))
+    }
+
+    #[partial]
+    #[unconfined]
+    fn write_all_at(&self, bytes: &[u8], offset: u64) -> io::Result<()>
+        panics_only_if { ⊥ }
+    {
+        let _held = mapped::unmapped(self)?;
+        let (mut rest, mut offset) = (bytes, offset);
+        while rest.len() > 0 {
+            match write_at(self.descriptor(), rest, offset) {
+                Ok(0) => return Err(Error::with_message(message!(WriteZero, "failed to write whole buffer"))),
+                Ok(count) => {
+                    rest = rest.split_at(count).1;
+                    // If this saturates, Linux refuses the next write.
+                    offset = offset.saturating_add(count as u64);
+                }
+                Err(Errno(INTERRUPTED)) => {}
+                Err(errno) => return Err(Error::from_errno(errno)),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Fills the start of the buffer, and returns how many bytes that was.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn read_at(file: u32, buffer: &mut [u8], offset: u64) -> io::Result<usize>
+    ensures same_length { length buffer.new ≡ length buffer.old }
+    ensures at_most { (count : ℕ) → result ≡ Ok count → count ≤ length buffer.old }
+{
+    io::described(io::decode(linux::pread64(file, buffer, to_offset(offset)?)))
+}
+
+/// Writes the start of the bytes, and returns how many that was.
+#[partial]
+#[unconfined]
+fn write_at(file: u32, bytes: &[u8], offset: u64) -> Result<usize, Errno>
+    ensures { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now }
+    panics_only_if { ⊥ }
+{
+    let Ok(offset) = usize::try_from(offset) else {
+        return Err(INVALID_ARGUMENT);
+    };
+    io::decode(linux::pwrite64(file, bytes, offset))
+}

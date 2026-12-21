@@ -1,0 +1,751 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What each parallel step does for a few declared items. These only read the definitions.
+
+pub(crate) mod derive;
+mod derived;
+pub(crate) mod made;
+
+ghost { from Rattle.resolve.specs.Inferred use Describes };
+ghost {
+  from Rattle.resolve.specs.Presence use
+    AreDefined, AreMade, CanJoin, HaveItems, IsDefined, Replaces
+};
+ghost { from Rattle.resolve.specs.Terms use HasItem, HasTrait, HaveTheirTraits };
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTraits, HasTraits, IsClosed };
+ghost { from Rattle.types.specs.Known use IsFunction };
+ghost { from Rattle.types.specs.Ranges use count };
+ghost { from RattleLemmas.Options use IfSome, OnSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::attributes::find;
+use crate::collect::{Declared, FileId, Foreign, Kind};
+use crate::definitions::Home;
+use crate::definitions::index::listing_of;
+use crate::error::{Outcome, at};
+use crate::headers::WrittenType;
+use crate::inferred::{Facts, on_parameters, subject_of, with_answers, with_implied_lifetimes};
+use crate::resolver::Place;
+use crate::scope::{Scope, identity};
+use crate::steps::derive::{derive, derive_marker};
+use crate::steps::made::Made;
+use crate::{Definitions, Diagnostic, Error, headers};
+use base::ItemId;
+pub(crate) use derived::{derived_methods, derives, is_derivable};
+use parallel::Cut;
+use syntax::ItemKind as Written;
+use traits::Impls;
+use traits::proved::Solver;
+use types::proved::Inference;
+use types::{Access, Head, Item, ItemKind, Items, LangItem, Origin, Sort, Table, Ty};
+
+/// The items and errors that a step found.
+#[derive(Drop)]
+pub(crate) struct Batch<'s> {
+    pub(crate) made: Vec<Made<'s>>,
+    /// New versions of some items.
+    pub(crate) edited: Vec<Item>,
+    pub(crate) has_lang_item: bool,
+    pub(crate) has_assumed_marker: bool,
+    /// The dialect's types with a field that lacks a witness.
+    pub(crate) short_of_bounds: Vec<ItemId>,
+    pub(crate) errors: Vec<Diagnostic>,
+    /// The file of the item that is being resolved.
+    file: FileId,
+    types: Inference,
+}
+
+/// New versions of some items.
+#[derive(Drop)]
+pub(crate) struct Edited {
+    pub(crate) items: Vec<Item>,
+}
+
+impl Edited {
+    fn new() -> Self
+        ensures { length result.items ≡ 0 }
+    {
+        Edited { items: Vec::new() }
+    }
+
+    fn push(&mut self, _items: &Items, item: Item)
+        requires all { All (Replaces _items.now) self.old.items }
+        requires item { Replaces _items.now item }
+        ensures { All (Replaces _items.now) self.new.items }
+    {
+        self.items.push(item);
+    }
+}
+
+impl<'s> Batch<'s> {
+    fn new(definitions: &Definitions) -> Self
+        ensures { length result.made ≡ 0 }
+    {
+        Batch {
+            made: Vec::new(),
+            edited: Vec::new(),
+            has_lang_item: false,
+            has_assumed_marker: false,
+            short_of_bounds: Vec::new(),
+            errors: Vec::new(),
+            file: FileId::root(definitions.krate()),
+            types: Inference::new(),
+        }
+    }
+
+    /// Frees the table on the thread that made it.
+    fn finished(mut self) -> Self
+        ensures { result.made ≡ self.made }
+    {
+        if self.types.take_flaw() {
+            self.errors.push(Diagnostic::internal());
+        }
+        self.types = Inference::new();
+        self
+    }
+
+    fn finished_with(self, edited: Edited) -> Self
+        ensures { (result.made ≡ self.made) × (result.edited ≡ edited.items) }
+    {
+        let (mut whole, Edited { items, .. }) = (self.finished(), edited);
+        whole.edited = items;
+        whole
+    }
+
+    fn push_at(&mut self, item: Item, home: Home, source: syntax::ItemIn<'s>)
+        ensures {
+            (items : _)
+            → AreMade items self.old.made
+            → HasItsTraits items item
+            → AreMade items self.new.made
+        }
+    {
+        self.has_lang_item |= item.lang().is_some();
+        let (id, listing) = (item.id(), listing_of(&item));
+        self.made.push(Made {
+            id,
+            item,
+            home,
+            file: self.file,
+            source,
+            listing,
+        });
+    }
+
+    pub(crate) fn into_parts(self) -> (Vec<Made<'s>>, Vec<Diagnostic>)
+        ensures { result.0 ≡ self.made }
+    {
+        let Batch { made, errors, .. } = self;
+        (made, errors)
+    }
+
+    fn push_all(&mut self, items: Vec<Item>, home: Home, source: syntax::ItemIn<'s>)
+        ensures {
+            (known : _)
+            → AreMade known self.old.made
+            → HaveTheirTraits known items
+            → AreMade known self.new.made
+        }
+    {
+        for item in items {
+            self.push_at(item, home, source);
+        }
+    }
+
+    fn push(&mut self, entry: &Declared<'s>, item: Item)
+        ensures {
+            (items : _)
+            → AreMade items self.old.made
+            → HasItsTraits items item
+            → AreMade items self.new.made
+        }
+    {
+        self.push_at(item, entry.home, entry.origin);
+    }
+
+    /// Adds items that nobody wrote. Each impl is followed by its methods.
+    fn push_unwritten(&mut self, module: ItemId, source: syntax::ItemIn<'s>, items: Vec<Item>)
+        ensures {
+            (known : _)
+            → AreMade known self.old.made
+            → HaveTheirTraits known items
+            → AreMade known self.new.made
+        }
+    {
+        let mut latest = None;
+        for item in items {
+            let is_member = matches!(item.kind(), ItemKind::Function(_));
+            let home = Home {
+                module,
+                owner: if is_member { latest } else { None },
+            };
+            if !is_member {
+                latest = Some(item.id());
+            }
+            self.push_at(item, home, source);
+        }
+    }
+
+    /// Refuses the item if a search for it gave up, even where a fallback hid that.
+    fn end_item(&mut self, item: syntax::Item<'s>, outcome: Outcome<()>)
+        ensures { self.new.made ≡ self.old.made }
+    {
+        if let Some(limit) = self.types.limit_reached() {
+            self.types.clear();
+            if outcome.is_ok() || limit == limits::Limit::LevelOffset {
+                return self.report(Err((item.span(), Error::Reached(limit))));
+            }
+        }
+        self.report(outcome);
+    }
+
+    fn report(&mut self, outcome: Outcome<()>)
+        ensures { self.new.made ≡ self.old.made }
+    {
+        if let Err((span, error)) = outcome {
+            self.errors.push(Diagnostic::new(self.file, span, error));
+        }
+    }
+}
+
+pub(crate) fn count_in(batches: &[Batch<'_>]) -> usize {
+    let mut count = 0usize;
+    for batch in batches {
+        count = count.saturating_add(batch.made.len());
+    }
+    count
+}
+
+pub(crate) fn items_in(batches: &[Batch<'_>]) -> Vec<Item> {
+    let mut items = Vec::new();
+    for batch in batches {
+        for it in &batch.made {
+            items.push(it.item.clone());
+        }
+    }
+    items
+}
+
+pub(crate) fn short_of_bounds(batches: &[Batch<'_>]) -> Vec<ItemId> {
+    let mut ids = Vec::new();
+    for batch in batches {
+        ids.extend_from_slice(&batch.short_of_bounds);
+    }
+    ids
+}
+
+/// Whether its second turn has to wait. A chain of supertraits takes a round for each link, so this
+/// is quicker than trying.
+pub(crate) fn is_waiting_trait(definitions: &Definitions, entry: &Declared<'_>) -> bool
+    requires { HasTraits definitions.now.items }
+{
+    if let Written::Trait(it) = entry.item.kind()
+        && definitions.has_own_trait(entry.path.id())
+    {
+        return headers::has_unfinished_supertrait(definitions, entry, it);
+    }
+    false
+}
+
+pub(crate) fn outline(definitions: &Definitions, entry: &Declared<'_>) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (CanJoin definitions.now.items) }
+{
+    let mut types = Inference::new();
+    let outcome = outline_with(definitions, &mut types, entry);
+    if types.take_flaw() {
+        return Err((entry.item.span(), Error::Internal));
+    }
+    if let Some(limit) = types.limit_reached()
+        && !matches!(outcome, Err((_, Error::Reached(_) | Error::TypeTooLarge)))
+    {
+        return Err((entry.item.span(), Error::Reached(limit)));
+    }
+    outcome
+}
+
+fn outline_with(
+    definitions: &Definitions,
+    types: &mut Inference,
+    entry: &Declared<'_>,
+) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (CanJoin definitions.now.items) }
+{
+    if let Some(Foreign::Type(path)) = entry.foreign() {
+        return headers::opaque_type(definitions, types, entry, path);
+    } else if let Some(Foreign::LinkedType) = entry.foreign() {
+        return headers::linked_type(definitions, types, entry);
+    } else if let Some(owner) = entry.home.owner {
+        return headers::family(definitions, types, entry, owner);
+    }
+
+    match entry.item.kind() {
+        Written::Struct(it) => headers::type_outline(
+            definitions,
+            types,
+            entry,
+            WrittenType::Struct(it),
+        ),
+        Written::Enum(it) => headers::type_outline(
+            definitions,
+            types,
+            entry,
+            WrittenType::Enum(it),
+        ),
+        Written::TypeAlias { .. } => headers::alias(definitions, types, entry),
+        Written::Trait(it) if definitions.has_own_trait(entry.path.id()) =>
+            headers::trait_with_bounds(definitions, types, entry, it),
+        Written::Trait(it) => headers::trait_outline(definitions, types, entry, it),
+        Written::Impl(it) => headers::impl_header(definitions, types, entry, it),
+        _ => headers::constant(definitions, types, entry),
+    }
+}
+
+/// Each function's signature, and each impl's members.
+pub(crate) fn contents<'s>(
+    definitions: &Definitions,
+    declared: &[(Kind, &Declared<'s>)],
+    cut: Cut,
+) -> Batch<'s>
+    requires cut { cut.end ≤ length declared.now }
+    requires defined { AreDefined definitions.now.items declared.now }
+    requires traits { HasTraits definitions.now.items }
+    ensures { AreMade definitions.now.items result.made }
+{
+    let mut batch = Batch::new(definitions);
+    for index in cut.start()..cut.end() {
+        push_contents(definitions, &declared[index], &mut batch);
+    }
+    batch.finished()
+}
+
+fn push_contents<'s>(
+    definitions: &Definitions,
+    declared: &(Kind, &Declared<'s>),
+    batch: &mut Batch<'s>,
+)
+    requires defined { IsDefined definitions.now.items declared.now }
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    let (kind, entry) = *declared;
+    match kind {
+        Kind::Function => push_function(definitions, entry, batch),
+        Kind::Impl => push_members(definitions, entry, batch),
+        _ => {}
+    }
+}
+
+pub(crate) fn members<'s>(
+    definitions: &Definitions,
+    entries: &[&Declared<'s>],
+    cut: Cut,
+) -> Batch<'s>
+    requires cut { cut.end ≤ length entries.now }
+    requires defined { HaveItems definitions.now.items entries.now }
+    requires traits { HasTraits definitions.now.items }
+    ensures { AreMade definitions.now.items result.made }
+{
+    let mut batch = Batch::new(definitions);
+    for index in cut.start()..cut.end() {
+        push_members(definitions, entries[index], &mut batch);
+    }
+    batch.finished()
+}
+
+/// For one that is in no trait or impl, or that a trait provides and that hides its result.
+fn push_function<'s>(definitions: &Definitions, entry: &Declared<'s>, batch: &mut Batch<'s>)
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    batch.file = entry.file;
+    if !definitions.has_owner(&entry.home) {
+        return batch.report(Err((entry.item.span(), Error::Unavailable)));
+    }
+    let outcome = push_value(definitions, entry, batch);
+    batch.end_item(entry.item, outcome);
+}
+
+pub(crate) fn twins<'s>(definitions: &Definitions, traits: &[&Declared<'s>], cut: Cut) -> Batch<'s>
+    requires cut { cut.end ≤ length traits.now }
+    requires traits { HasTraits definitions.now.items }
+    ensures { AreMade definitions.now.items result.made }
+{
+    let mut batch = Batch::new(definitions);
+    for index in cut.start()..cut.end() {
+        let entry = traits[index];
+        batch.file = entry.file;
+        let mut scope = Scope::new(definitions, entry.home.module);
+        let items = scope.derive_twins(cleared(&mut batch.types), entry.path.id());
+        batch.push_unwritten(entry.home.module, entry.origin, items);
+        batch.end_item(entry.item, Ok(()));
+    }
+    batch.finished()
+}
+
+/// The types with their answers, and the impls of their marker traits.
+pub(crate) fn answers<'s>(
+    definitions: &Definitions,
+    types: &[&Declared<'s>],
+    all: &[Facts],
+    cut: Cut,
+) -> Batch<'s>
+    requires cut { cut.end ≤ length all.now }
+    requires facts { All (Describes definitions.now.items (length types.now)) all.now }
+    requires traits { HasTraits definitions.now.items }
+    ensures keeps { All (Replaces definitions.now.items) result.edited }
+    ensures made { AreMade definitions.now.items result.made }
+{
+    let (mut batch, mut edited) = (Batch::new(definitions), Edited::new());
+    for index in cut.start()..cut.end() {
+        let item = answered(definitions, types, &all[index], &mut batch);
+        edited.push(definitions.items(), item);
+    }
+    batch.finished_with(edited)
+}
+
+fn answered<'s>(
+    definitions: &Definitions,
+    types: &[&Declared<'s>],
+    facts: &Facts,
+    batch: &mut Batch<'s>,
+) -> Item
+    requires given { Describes definitions.now.items (length types.now) facts.now }
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    ensures keeps { Replaces definitions.now.items result }
+    ensures made { AreMade definitions.now.items batch.new.made }
+{
+    let item = with_answers(subject_of(definitions.items(), types.len(), facts), facts);
+    push_markers(definitions, types[facts.index], &item, facts, batch);
+    item
+}
+
+/// Only an impl can state a condition on a type that isn't a parameter.
+fn push_markers<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    item: &Item,
+    facts: &Facts,
+    batch: &mut Batch<'s>,
+)
+    requires given { facts.now.types ≡ count item.now.table }
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    requires names { HasItsTraits definitions.now.items item.now }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    batch.file = entry.file;
+    if crate::inferred::has_unused(item, &facts.variances) {
+        batch.report(Err((entry.item.span(), Error::UnusedParameter)));
+    }
+
+    for rule in &facts.markers {
+        // If the fields have resolved again, they may have used that impl, so it has to stand.
+        let had_impl = has_impl(definitions, rule.marker, item);
+        let unsettled = Err((entry.item.span(), Error::CyclicMarker));
+        if rule.holds && on_parameters(item, &rule.conditions).is_none() {
+            match derive_marker(
+                definitions,
+                cleared(&mut batch.types),
+                entry.home.module,
+                item,
+                rule,
+            ) {
+                Ok(items) => {
+                    if !had_impl {
+                        batch.push_unwritten(entry.home.module, entry.origin, items);
+                    } else if !are_defined(definitions.items(), &items) {
+                        batch.report(unsettled);
+                    }
+                }
+                Err(error) => batch.end_item(entry.item, Err((entry.item.span(), error))),
+            }
+        } else if had_impl {
+            batch.report(unsettled);
+        }
+    }
+    batch.end_item(entry.item, Ok(()));
+}
+
+fn has_impl(definitions: &Definitions, trait_id: ItemId, item: &Item) -> bool {
+    !definitions
+        .impls(Some(trait_id), Head::Named(item.id()))
+        .is_empty()
+}
+
+fn are_defined(items: &Items, all: &[Item]) -> bool {
+    for item in all {
+        if !matches!(items.find(item.id()), Some(it) if *it == *item) {
+            return false;
+        }
+    }
+    true
+}
+
+/// An `async fn`'s future is `Drop` unless a parameter isn't, or the function is marked
+/// `#[linear]`.
+pub(crate) fn future_drops<'s>(
+    definitions: &Definitions,
+    impls: &Impls,
+    locations: &[Place<'s>],
+) -> Batch<'s>
+    requires given { IsClosed definitions.now.items }
+    requires traits { HasTraits definitions.now.items }
+    ensures { AreMade definitions.now.items result.made }
+{
+    let mut batch = Batch::new(definitions);
+    for location in locations {
+        if location.item.is_async()
+            && let Some(future) = future_of(definitions.items(), location.id)
+        {
+            push_future_drop(definitions, impls, location, future, &mut batch);
+            batch.end_item(location.item, Ok(()));
+        }
+    }
+    batch.finished()
+}
+
+/// It is `None` unless this is a function that returns its own future.
+fn future_of(items: &Items, id: ItemId) -> Option<&Item>
+    requires { IsClosed items.now }
+    ensures keeps { OnSome result (IsFunction items.now id) }
+    ensures names { HasTraits items.now → IfSome result (λ it. HasItsTraits items.now it.now) }
+{
+    if !items.has(id, Sort::Function) {
+        return None;
+    }
+    let table = items.known(id).table();
+    let output = *table.children_at(items.known_signature(id).ty()).first()?;
+    match table.head_at(output) {
+        Head::Named(future) if future == id.child(headers::FUTURE) => Some(items.present(future)),
+        _ => None,
+    }
+}
+
+fn push_future_drop<'s>(
+    definitions: &Definitions,
+    impls: &Impls,
+    function: &Place<'s>,
+    future: &Item,
+    batch: &mut Batch<'s>,
+)
+    requires given { IsFunction definitions.now.items function.now.id }
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    requires names { HasItsTraits definitions.now.items future.now }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    let items = definitions.items();
+    batch.file = function.file;
+    let Some(drop) = items.known_lang(LangItem::Drop) else {
+        return;
+    };
+    if find(function.item.attributes(), "linear").is_some()
+        || !all_parameters_have(
+            definitions,
+            impls,
+            cleared(&mut batch.types),
+            function.id,
+            drop,
+        )
+    {
+        return;
+    }
+
+    match derive(
+        definitions,
+        cleared(&mut batch.types),
+        function.module,
+        future,
+        drop,
+        &[],
+        Origin::Coroutine(function.id),
+        false,
+    ) {
+        Ok(derived) => batch.push_unwritten(function.module, function.origin, derived),
+        Err(error) => batch.end_item(function.item, Err((function.item.span(), error))),
+    }
+}
+
+fn all_parameters_have(
+    definitions: &Definitions,
+    impls: &Impls,
+    types: &mut Inference,
+    id: ItemId,
+    trait_id: ItemId,
+) -> bool
+    requires is_trait { HasTrait definitions.now.items trait_id }
+    requires is_function { IsFunction definitions.now.items id }
+{
+    let function = definitions.items().known(id);
+    types.clear();
+    let solver = Solver::new(definitions.items(), impls, types, id);
+    let own = identity(
+        types,
+        function.generics().lifetimes().len(),
+        function.generics().levels().len(),
+        function.generics().parameters().len(),
+    );
+
+    let declared = function
+        .own_table()
+        .children_at(definitions.items().known_signature(id).ty());
+    for index in 1..declared.len() {
+        let ty = own.apply(types, function.own_table(), declared[index]);
+        // A `pin` argument stays in its caller, so forgetting the future would reuse it undropped.
+        if matches!(types.head(ty), Head::Reference(Access::OwningPinned)) {
+            return false;
+        }
+        if solver.witness(types, trait_id, ty).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn fields<'s>(
+    definitions: &Definitions,
+    entries: &[&Declared<'s>],
+    cut: Cut,
+) -> Batch<'s>
+    requires cut { cut.end ≤ length entries.now }
+    requires defined { HaveItems definitions.now.items entries.now }
+    requires traits { HasTraits definitions.now.items }
+    ensures { AreMade definitions.now.items result.made }
+{
+    let mut batch = Batch::new(definitions);
+    for index in cut.start()..cut.end() {
+        let entry = entries[index];
+        batch.file = entry.file;
+        let outcome = push_fields(definitions, entry, &mut batch);
+        if matches!(outcome, Err((_, Error::UnmetBound)))
+            && definitions.has_implicit_drop(entry.path.id())
+        {
+            batch.short_of_bounds.push(entry.path.id());
+        }
+        batch.end_item(entry.item, outcome);
+    }
+    batch.finished()
+}
+
+fn push_fields<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    batch: &mut Batch<'s>,
+) -> Outcome<()>
+    requires given { HasItem definitions.now.items entry.now.path.id }
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    // A foreign type's outline has its only field.
+    if let Some(source) = WrittenType::of(entry.item) {
+        crate::macros::helpers::check(definitions, entry)?;
+        let outline = definitions.items().present(entry.path.id());
+        let whole = headers::type_with_fields(
+            definitions,
+            cleared(&mut batch.types),
+            entry,
+            source,
+            outline,
+        )?;
+        batch.push(entry, whole);
+        batch.has_assumed_marker |= has_assumed_marker(definitions, batch.types.table());
+    }
+    Ok(())
+}
+
+/// The table still has the witnesses that went away with their projections.
+fn has_assumed_marker(definitions: &Definitions, table: &Table) -> bool {
+    for index in 0..table.len() {
+        if is_assumed_marker(definitions, table, Ty::from_index(index)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_assumed_marker(definitions: &Definitions, table: &Table, witness: Ty) -> bool {
+    if table.has(witness)
+        && let Head::BuiltIn(marker) = table.head_at(witness)
+        && let &[subject] = table.children_at(witness)
+        && table.has(subject)
+        && let Head::Named(id) = table.head_at(subject)
+    {
+        return definitions.assumes_marker(id, marker);
+    }
+    false
+}
+
+fn push_members<'s>(definitions: &Definitions, owner: &Declared<'s>, batch: &mut Batch<'s>)
+    requires given { HasItem definitions.now.items owner.now.path.id }
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    let members = owner.origin.members();
+
+    batch.file = owner.file;
+    for index in 0..members.len() {
+        let outcome = match headers::member(definitions, owner, members[index]) {
+            Ok(Some(member)) if headers::is_late(owner, member.item) => Ok(()),
+            Ok(Some(member)) => push_value(definitions, &member, batch),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        batch.end_item(members[index].item(), outcome);
+    }
+}
+
+fn push_value<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    batch: &mut Batch<'s>,
+) -> Outcome<()>
+    requires given { IfSome entry.now.home.owner (HasItem definitions.now.items) }
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    match entry.item.kind() {
+        Written::Function(written) => {
+            let (declared, unwritten) = headers::function(
+                definitions,
+                cleared(&mut batch.types),
+                entry,
+                written,
+            )?;
+            at(entry.item.span(), definitions.check_unwritten(&unwritten))?;
+            let (item, for_future) = at(
+                entry.item.span(),
+                with_implied_lifetimes(definitions, declared, unwritten),
+            )?;
+            batch.push(entry, item);
+            batch.push_unwritten(entry.home.module, entry.origin, for_future);
+            return Ok(());
+        }
+        _ => {
+            let item = headers::constant(definitions, cleared(&mut batch.types), entry)?;
+            batch.push(entry, item);
+        }
+    }
+    Ok(())
+}
+
+/// Empties the table, but keeps the note that a search gave up. `end_item` reads and resets that.
+fn cleared(types: &mut Inference) -> &mut Inference {
+    let reached = types.limit_reached();
+    types.clear();
+    if let Some(limit) = reached {
+        types.give_up_at(limit);
+    }
+    types
+}

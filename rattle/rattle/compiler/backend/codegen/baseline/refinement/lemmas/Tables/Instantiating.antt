@@ -1,0 +1,569 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding a function's own table, and starting it on the first call.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Running use already, run_load_address, the_processor
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, compared, effective, set_flags, set_register
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Host use HasOwnSymbols, context_with
+from Rattle.x64_refinement.specs.Instructions use Mov, NotEqual, R10, Rax, Rdi, Reg, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use home_in
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, above, below, repr_of_shape
+from Rattle.x64_refinement.specs.Internal.Generic use
+    Instantiate, NameOwnTable, StartWith, SuitsNeeds, UnlessFilled, WithRecipe, is_flat, starting
+from Rattle.x64_refinement.specs.Internal.Instance use IsInstance, IsTableOf, home_at
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, MayBuild, assuming, at_address, entry_core, frame_base,
+    go, go_branch, runner_of, stack_limit, the_context, the_declarations, updates_transitive
+from Rattle.x64_refinement.specs.Lemmas.Calls.Uncallable use counts_agree
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept, kept, the_start
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-above, effective-below
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Entered use IsPlanned
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatUnits use limits
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    SeesCache, same_declarations, seeing_cache
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use
+    CanCall, HasServed, IsRunning, allows_building, both_true, can_call_at_start, run_load_shared,
+    seeing, serve, served_advances, served_in_frame
+from Rattle.x64_refinement.specs.Lemmas.Tables.Terms use keeps_earlier
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Denotation use can_start, context_of
+from RattleFunction.Agreement use is_own
+from RattleFunction.Cache use Updates, no_updates
+from RattleFunction.Operations use IsOverflowing, resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use InFrame, no_slots
+from RattleFunction.Simulation use the_cache
+from RattleLanguage.Bytes use end_of, is_inside
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Ty, generic, local_types
+from RattleLanguage.Types use Concrete, add_terms, instantiate, lookup, part_of
+from RattleMachine.Thread use Computation
+from RattleTables.Executable use IsNested, environment_of, item_of, needs_of
+from RattleTables.Prepared use IsStarted, Serves, address_of
+use RattleTables.Proofs.Lists as TableLists
+from RattleTables.Queries use start_query
+use RattleTables.Reads
+from RattleTables.Reads use HasSlots
+from RattleTables.Requests use Home, Needs, has_layouts, in_argument, in_slot
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn, Table, descriptor, function_item, globals, or_zero
+from RattleTables.View use View
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+both_served :
+    {linked : Linked} {this : Activation linked} {h : Heap} {k middle last : Kept}
+    {seen tables : Tables}
+    → HasServed this h k seen middle
+    → HasServed this (seeing seen h) middle tables last
+    → HasServed this h k tables last
+both_served {last} first second = record {
+  updates = updates_transitive first.updates second.updates;
+  registers = second.registers ∙ λ i. record (first.registers i) { bytes = last.bytes };
+  same_bytes = λ address is_kept.
+      let same = ap (λ (it : Kept). it.rsp) first.registers in
+      second.same_bytes address (elim is_kept [
+        | inl on_stack ↦ inl (omega only (on_stack, same))
+        | inr in_block ↦ inr in_block
+      ])
+      ∙ first.same_bytes address is_kept;
+}
+
+can_still_call : {linked : Linked} {this : Activation linked} {h : Heap} {k : Kept}
+    → CanCall this h k
+    → (tables : Tables) (bytes : ℕ → ℕ)
+    → CanCall this (seeing tables h) (record k { bytes = bytes })
+can_still_call it _ _ = record { has_room = it.has_room; is_free = it.is_free }
+
+is_set : (found : Option ℕ) → ¬ (or_zero found ≡ 0) → (n : ℕ) × (found ≡ some n) × 0 < n
+is_set none never = absurd (never refl)
+is_set (some zero) never = absurd (never refl)
+is_set (some (suc n)) _ = (suc n, refl, omega only)
+
+argument_has_value : (arguments : List Concrete) (index : ℕ)
+    → index < length arguments
+    → (value : Concrete) × (get_elem? (map {B = Option Concrete} some arguments) index
+        ≡ some (some value))
+argument_has_value [] _ never = absurd (omega only never)
+argument_has_value (first ∷ _) zero _ = (first, refl)
+argument_has_value (_ ∷ rest) (suc index) is_inside =
+    argument_has_value rest index (omega only is_inside)
+
+-- `plan` is the code's. In a call that is about to abort, the activation's has no shapes.
+pub record IsOwnPlan {linked : Linked} (this : Activation linked) (plan : Plan) : Type 1 where
+  pub planned : IsPlanned this.host this.site.callee.id plan
+  pub has_context :
+      context_of (the_declarations this) plan.f this.site.callee.generic_args
+      ≡ some (the_context this)
+
+mod _ {linked : Linked} {this : Activation linked} {plan : Plan} (own : IsOwnPlan this plan) where
+  abbrev the_parts : Concrete → ℕ → Option Concrete
+  the_parts = part_of (the_declarations this) (the_declarations this).limits.max_type_depth
+
+  is_instantiated :
+      instantiate (the_declarations this) plan.f.generics this.site.callee.generic_args
+      ≡ some this.environment
+  is_instantiated =
+      let (environment, is_found, is_own) =
+        bind_found
+          (instantiate (the_declarations this) plan.f.generics this.site.callee.generic_args)
+          (λ it. some (context_with this.host it)) own.has_context in
+      is_found ∙ ap (λ (found : Option Context). bind found λ it. some it.environment) is_own
+
+  is_environment :
+      (length this.site.callee.generic_args ≡ plan.f.generics.parameter_count)
+      × (add_terms
+            (the_declarations this).target
+            the_parts plan.f.generics.terms
+            (map some this.site.callee.generic_args)
+          ≡ this.environment)
+  is_environment =
+      let (has_count, is_added) =
+        only_if_found (eqb (length this.site.callee.generic_args) plan.f.generics.parameter_count)
+          (add_terms (the_declarations this).target the_parts plan.f.generics.terms
+            (map some this.site.callee.generic_args))
+          is_instantiated in
+      (grind_qf only has_count, is_added)
+
+mod _ {linked : Linked} {this : Activation linked} {plan : Plan} (own : IsOwnPlan this plan)
+    (suits : SuitsNeeds plan) where
+  has_environment : (table : Table)
+      → item_of this.host.linking.executable table ≡ some (function_item this.site.callee.id)
+      → (needs_of this.host.linking.executable table ≡ some plan.needs)
+        × (bind (needs_of this.host.linking.executable table) (λ it.
+              instantiate this.host.linking.executable.program.declarations it.generics
+                this.site.callee.generic_args)
+            ≡ some this.environment)
+  has_environment _ is_item =
+      let has_needs =
+        ap (λ found. bind found this.host.linking.executable.needs) is_item
+        ∙ own.planned.has_needs in
+      (has_needs,
+        ap
+            (λ (found : Option Needs). bind found λ it.
+              instantiate this.host.linking.executable.program.declarations it.generics
+                this.site.callee.generic_args)
+            has_needs
+          ∙ (λ i.
+              instantiate (same_declarations this i) (suits.same_generics i)
+                this.site.callee.generic_args)
+          ∙ is_instantiated own)
+
+  -- The runtime aborts only if MIR does.
+  cannot_start :
+      all is_some this.environment
+          && has_layouts this.host.linking.executable.program.declarations this.environment
+              plan.needs.required
+        ≡ false
+      → can_start (the_context this) plan.f ≡ false
+  cannot_start fails =
+      by_test (can_start (the_context this) plan.f)
+        (λ can.
+          let (have_values, have_layouts) = both_true (all is_some this.environment) _ can in
+          let holds : has_layouts (the_declarations this) this.environment plan.needs.required
+              ≡ true =
+            TableLists.holds_of_all _ plan.needs.required λ index term found.
+              let (place, is_at) =
+                TableLists.index_of (plan.f.result ∷ local_types plan.f) (generic term)
+                  (suits.only_locals term (TableLists.is_in_at _ index found)) in
+              TableLists.holds_at (λ ty. is_some (type_layout (the_context this) ty))
+                (plan.f.result ∷ local_types plan.f) have_layouts place is_at in
+          let wrong : false ≡ true =
+            sym fails
+            ∙ (λ i.
+                have_values i
+                && has_layouts (same_declarations this i) this.environment plan.needs.required)
+            ∙ holds in
+          absurd (cc only wrong))
+        λ cannot. cannot
+
+  mod _ {view : View} {address : ℕ} {table : Table}
+      (serves : Serves this.host.linking.executable view this.environment address table
+        plan.needs) where
+    terms_have_values : all is_some this.environment ≡ true
+    terms_have_values = elim suits.checks_terms [
+      | inl is_early ↦ TableLists.holds_of_all is_some this.environment λ index found is_at.
+          by_test (ltb index plan.f.generics.parameter_count)
+            (λ is_argument.
+              let (value, has_value) =
+                argument_has_value this.site.callee.generic_args index
+                  (grind_qf only (is_argument, (is_environment own).0)) in
+              ap is_some (
+                some-injective found (some value) (
+                  sym is_at
+                  ∙ ap (λ it. get_elem? it index) (sym (is_environment own).1)
+                  ∙ keeps_earlier (the_declarations this).target (the_parts own)
+                      plan.f.generics.terms _ index (some value) has_value)))
+            λ is_later.
+              sym (ap (λ (it : Option (Option Concrete)). is_some (bind it λ one. one)) is_at)
+              ∙ serves.has_values index (grind_qf only (is_later, is_early))
+                  (TableLists.is_inside this.environment index is_at)
+      | inr always ↦
+          own.planned.has_values this.environment (this.site.callee.generic_args, own.has_context)
+            always
+    ]
+
+    has_a_layout : (ty : Ty)
+        → IsIn ty (plan.f.result ∷ local_types plan.f)
+        → is_flat ty ≡ true
+        → is_some (type_layout (the_context this) ty) ≡ true
+    has_a_layout (generic term) is_local _ =
+        elim (TableLists.inspect (plan.shapes.shape (generic term))) [
+          | inl is_open ↦
+              let (index, is_at) = TableLists.index_of plan.needs.required term (
+                suits.requires_open (generic term) term is_local
+                  (ap (repr_of_shape plan.shapes term) is_open)) in
+              TableLists.holds_at
+                (λ it.
+                  is_some (bind (lookup this.environment it) (layout_of (the_declarations this))))
+                plan.needs.required
+                (ap (λ it. has_layouts it this.environment plan.needs.required)
+                    (sym (same_declarations this))
+                  ∙ serves.required)
+                index is_at
+          | inr (id, has_shape) ↦
+              let sound =
+                own.planned.has_shapes this.environment
+                  (this.site.callee.generic_args, own.has_context) terms_have_values in
+              let (type, is_type, describes) = sound.shape (generic term) id has_shape in
+              rw (is_type, (sound.layout id type describes).1)
+        ]
+    has_a_layout (Ty.array _ _) _ never = absurd (cc only never)
+    has_a_layout (Ty.simd _ _) _ never = absurd (cc only never)
+    has_a_layout (Ty.named _) _ never = absurd (cc only never)
+    has_a_layout (Ty.maybe_uninit _) _ never = absurd (cc only never)
+    has_a_layout _ _ _ = refl
+
+    does_start : can_start (the_context this) plan.f ≡ true
+    does_start =
+        ap
+          (λ b.
+            b
+            && all (λ ty. is_some (type_layout (the_context this) ty))
+                (plan.f.result ∷ local_types plan.f))
+          terms_have_values
+        ∙ TableLists.holds_of_all (λ ty. is_some (type_layout (the_context this) ty))
+            (plan.f.result ∷ local_types plan.f)
+            λ index ty found.
+              let is_local = TableLists.is_in_at (plan.f.result ∷ local_types plan.f) index found in
+              has_a_layout ty is_local (suits.are_flat ty is_local)
+
+    is_instance :
+        view.table_at address ≡ some table
+        → IsTableOf this.host.linking.executable
+            (function_item this.site.callee.id)
+            this.environment table
+        → ((home : Home) → home_at plan address home ≡ address_of table address home)
+        → IsInstance this.host.linking.executable view address plan (the_context this)
+    is_instance is_at is_own same = record {
+      unless_plain = λ _. (table, is_at,
+          subst⁻¹ (λ item. IsTableOf this.host.linking.executable item this.environment table)
+            own.planned.has_scopes.0 is_own);
+      laid_out = λ term ty which.
+          serves.laid_out term
+            (elim which [
+              | inl is_required ↦ is_required
+              | inr is_open ↦ suits.requires_open (generic term) term is_open.0 is_open.1
+            ])
+            ty;
+      asked = λ home request is_asked.
+          let (n, is_filled, answers) = serves.asked home request is_asked in
+          (n, ap view.word (same home) ∙ is_filled, answers);
+    }
+
+pub has_argument_count : {linked : Linked} {this : Activation linked} {plan : Plan}
+    → IsOwnPlan this plan
+    → length this.site.callee.generic_args ≡ plan.f.generics.parameter_count
+has_argument_count own = (is_environment own).0
+
+-- The table that the function runs with.
+record IsOwnTable {linked : Linked} (this : Activation linked) (plan : Plan) (table : Table)
+    : Type 0 where
+  is_item : item_of this.host.linking.executable table ≡ some (function_item this.site.callee.id)
+  is_nested : IsNested this.host.linking.executable table
+  has_environment : environment_of this.host.linking.executable table ≡ some this.environment
+  has_homes :
+      (address : ℕ) (home : Home) → home_at plan address home ≡ address_of table address home
+  has_slots : (view : View) (address : ℕ)
+      → Reads.IsTable this.host.linking.executable view address table
+      → HasSlots this.host.linking.executable view address table
+  if_generic : 0 < plan.f.generics.parameter_count → table ≡ descriptor this.site.callee
+
+mod _ {linked : Linked} {this : Activation linked} {plan : Plan} (own : IsOwnPlan this plan)
+    (suits : SuitsNeeds plan) where
+  by_descriptor :
+      0 < plan.f.generics.parameter_count → IsOwnTable this plan (descriptor this.site.callee)
+  by_descriptor is_generic =
+      let has_arguments : ltb 0 (length this.site.callee.generic_args) ≡ true =
+        grind_qf only (is_generic, has_argument_count own) in
+      let is_item = ap (λ b. only_if b (function_item this.site.callee.id)) has_arguments in
+      let not_plain : plan.is_plain ≡ false = grind_qf only (suits.is_plain, is_generic) in
+      record {
+        is_item = is_item;
+        is_nested = tt;
+        has_environment = (has_environment own suits (descriptor this.site.callee) is_item).1;
+        has_homes = λ address. elim [
+          | in_argument _ ↦ omega only
+          | in_slot index ↦
+              ap (λ b. cond b (address + 8 * index) (address - (16 + 8 * index))) not_plain
+              ∙ omega only
+        ];
+        has_slots = λ _ _ it. it.slots;
+        if_generic = λ _. refl;
+      }
+
+  by_globals :
+      plan.f.generics.parameter_count ≡ 0
+      → IsOwnTable this plan (globals (function_item this.site.callee.id))
+  by_globals has_none =
+      let table = globals (function_item this.site.callee.id) in
+      let is_empty : (arguments : List Concrete) → length arguments ≡ 0 → [] ≡ arguments = elim [
+        | [] ↦ λ _. refl
+        | _ ∷ _ ↦ λ never. absurd (omega only never)
+      ] in
+      let is_plain : plan.is_plain ≡ true = grind_qf only (suits.is_plain, has_none) in
+      record {
+        is_item = refl;
+        is_nested = tt;
+        has_environment =
+            ap
+              (λ arguments. bind (needs_of this.host.linking.executable table) λ it.
+                instantiate this.host.linking.executable.program.declarations it.generics arguments)
+              (is_empty this.site.callee.generic_args (has_argument_count own ∙ has_none))
+            ∙ (has_environment own suits table refl).1;
+        has_homes = λ address. elim [
+          | in_argument _ ↦ omega only
+          | in_slot index ↦
+              ap (λ b. cond b (address + 8 * index) (address - (16 + 8 * index))) is_plain
+        ];
+        has_slots = λ _ _ it. it;
+        if_generic = λ never. absurd (omega only (never, has_none));
+      }
+
+mod _ {linked : Linked} {this : Activation linked} (plan : Plan) where
+  abbrev TakesTable : Aim this → Computation → Heap → (to : ℕ) → Core → Type 0
+  TakesTable aim tree h to s =
+      (tables : Tables) (t : Core) (table : Table)
+      → HasServed this h (kept s) tables (kept t)
+      → IsOwnTable this plan table
+      → tables.view.table_at (t.register Rax) ≡ some table
+      → IsStarted this.host.linking.executable tables.view (t.register Rax) table
+      → At aim tree (seeing tables h) to t
+
+  -- This comes before there is a frame.
+  abbrev pub Instantiates : Aim this → Computation → Heap → (from to : ℕ) → Core → Type 0
+  Instantiates aim tree h from to s =
+      IsRunning this aim.frames
+      → MayBuild h
+      → (can_start (the_context this) plan.f ≡ false
+          → IsOverflowing (resumed tree this.site.callers))
+      → h.shared.tables ≡ this.start.tables
+      → InFrame (the_start this) (DescribedIn this h.shared.tables) no_slots h.shared.memory s.bytes
+      → (s.register R10 ≡ (entry_core this).register R10)
+        × (stack_limit this ≤ s.register Rsp)
+        × (s.register Rsp ≤ frame_base this)
+      → ((tables : Tables) (t : Core)
+          → can_start (the_context this) plan.f ≡ true
+          → IsInstance this.host.linking.executable tables.view (t.register Rax) plan
+              (the_context this)
+            × (0 < plan.f.generics.parameter_count
+                → tables.view.table_at (t.register Rax) ≡ some (descriptor this.site.callee))
+          → Updates (the_cache (the_processor (runner_of this.host)) this.host.setting) (λ _. true)
+              h.shared.tables tables
+          → InFrame (the_start this) (DescribedIn this tables) no_slots h.shared.memory t.bytes
+          → kept t ≡ record (kept s) { bytes = t.bytes }
+          → ((address : ℕ)
+              → s.register Rsp ≤ address
+              → address < end_of this.host.setting.stack
+              → t.bytes address ≡ s.bytes address)
+          → At aim tree (seeing tables h) to t)
+      → At aim tree h from s
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (to : ℕ) {plan : Plan} (own : IsOwnPlan this plan) (suits : SuitsNeeds plan)
+    (symbols : HasOwnSymbols this.host this.site.callee.id plan.f)
+    (is_running : IsRunning this aim.frames) (may_build : MayBuild h)
+    (may_abort : can_start (the_context this) plan.f ≡ false
+      → IsOverflowing (resumed tree this.site.callers)) where
+  run_start : (from : ℕ) (s : Core) (table : Table)
+      → UnlessFilled Rsi
+          (home_in plan Rax (in_slot 0))
+          (Is (Mov Rsi (Reg Rax)) ▹ WithRecipe this.site.callee.id starting)
+          at from to
+      → CanCall this h (kept s)
+      → 0 < plan.needs.slot_count
+      → IsOwnTable this plan table
+      → h.shared.tables.view.table_at (s.register Rax) ≡ some table
+      → TakesTable plan aim tree h to s
+      → At aim tree h from s
+  run_start from s table labeled can_call has_steps it is_at rest =
+      seeing_cache {aim = aim} {tree = tree} {h = h} {pc = from} {s = s} λ cache.
+        assuming {aim = aim} {h = h} {pc = from} {s = s} {tree = tree} λ _ words.
+          let code = labeled.code in
+          let ends = code.rest.rest.rest in
+          let address = s.register Rax in
+          let first = address_of table address (in_slot 0) in
+          let has_needs = (has_environment own suits table it.is_item).0 in
+          let is_low =
+            (cache.are_tables.tables address table is_at).1
+            & (cache.are_tables.tables address table is_at).0 in
+          let is_first : effective (home_in plan Rax (in_slot 0)) s
+              ≡ home_at plan address (in_slot 0) =
+            elim plan.is_plain
+              as (λ b.
+                effective (cond b (above Rax 0) (below Rax 16)) s
+                ≡ cond b (address + 8 * 0) (address - (16 + 8 * 0))) [
+                  | true ↦ effective-above Rax 0 s (omega only is_low)
+                  | false ↦ effective-below Rax 16 s (omega only is_low, words.register Rax)
+                ] in
+          run_load_shared at code.middle s can_call Rsi _ first code.first is_running
+            (λ _. is_first ∙ it.has_homes address (in_slot 0))
+            ((it.has_slots _ address (cache.are_tables.tables address table is_at).2).if_any
+              plan.needs has_needs has_steps).0
+            λ seen bytes served. seeing_cache λ (now : SeesCache this (seeing seen h) bytes).
+              let still_at = (served_advances served).tables.table_at _ _ is_at in
+              let loaded =
+                set_register Rsi (or_zero (seen.view.word first)) (record s { bytes = bytes }) in
+              let tested = set_flags (compared (or_zero (seen.view.word first)) 0) loaded in
+              go code.rest.first.first tt tt refl (
+                go_branch NotEqual labeled.label code.rest.first.rest refl
+                  (λ differs. at_address (ends.0 ∙ sym ends.1) (
+                    rest seen tested table served it still_at (
+                      ((it.has_slots _ address
+                            (now.are_tables.tables address table still_at).2).if_any
+                          plan.needs has_needs has_steps).1
+                        (is_set (seen.view.word first) (grind_qf only differs)))))
+                  λ _.
+                    let slow =
+                      subst⁻¹
+                        ((Is (Mov Rsi (Reg Rax)) ▹ WithRecipe this.site.callee.id starting) at
+                          code.rest.middle)
+                        ends.0 code.rest.rest.first in
+                    go slow.first tt tt refl (record {
+                      from =
+                          run_load_address slow.rest.first
+                            (serve at {aim = aim} {tree = tree} {h = seeing seen h} to
+                              (set_register Rdi
+                                (at.image.address (Symbol.Recipe this.site.callee.id))
+                                (set_register Rsi address tested))
+                              (can_still_call can_call seen bytes) true
+                              (start_query table plan.needs this.environment) starting (λ _. none)
+                              slow.rest.rest refl is_running
+                              (allows_building this tree (seeing seen h) may_build)
+                              (λ _ _ wrong. absurd (cc only wrong))
+                              (record {
+                                may_run_out = refl;
+                                is_nested = it.is_nested;
+                                has_recipe =
+                                    ap
+                                      (λ found.
+                                        bind found this.host.linking.executable.recipe_address)
+                                      it.is_item
+                                    ∙ symbols.recipe (plan.needs, own.planned.has_needs, has_steps);
+                                has_needs = has_needs;
+                                has_environment = it.has_environment;
+                                may_abort = λ fails.
+                                    already (inl (may_abort (cannot_start own suits fails)));
+                              },
+                                still_at)
+                              λ tables t again (is_same, is_started).
+                                rest tables t table (both_served served again) it
+                                  (ap tables.view.table_at is_same
+                                    ∙ (served_advances again).tables.table_at _ _ still_at)
+                                  (subst⁻¹
+                                    (λ n.
+                                      IsStarted this.host.linking.executable tables.view n table)
+                                    is_same is_started)).from;
+                    }))
+
+  mod _ (s : Core) (can_call : CanCall this h (kept s))
+      (has_descriptor : 0 < plan.f.generics.parameter_count
+        → h.shared.tables.view.table_at (s.register R10) ≡ some (descriptor this.site.callee)) where
+    run_name_own_table : (from pc count : ℕ)
+        → plan.f.generics.parameter_count ≡ count
+        → 0 < plan.needs.slot_count
+        → NameOwnTable plan count this.site.callee.id at from pc
+        → ((address : ℕ) (table : Table)
+            → IsOwnTable this plan table
+            → h.shared.tables.view.table_at address ≡ some table
+            → At aim tree h pc (set_register Rax address s))
+        → At aim tree h from s
+    run_name_own_table _ _ zero is_plain has_steps code rest = seeing_cache λ cache. record {
+      from =
+          run_load_address code
+            (rest (at.image.address (Symbol.Shortcut this.site.callee.id)) _
+              (by_globals own suits is_plain)
+              (cache.are_tables.has_globals _ _
+                (symbols.shortcut (plan.needs, own.planned.has_needs, has_steps) is_plain))).from;
+    }
+    run_name_own_table _ _ (suc _) is_generic _ code rest = go code tt tt refl (
+        rest (s.register R10) _ (by_descriptor own suits (omega only is_generic))
+          (has_descriptor (omega only is_generic)))
+
+    run_start_with : (from count : ℕ)
+        → plan.needs.slot_count ≡ count
+        → StartWith plan count this.site.callee.id at from to
+        → TakesTable plan aim tree h to s
+        → At aim tree h from s
+    run_start_with _ zero has_none code rest = seeing_cache λ cache.
+        let table = descriptor this.site.callee in
+        let it = by_descriptor own suits code.fact in
+        go code.code tt tt refl (
+          rest h.shared.tables (set_register Rax (s.register R10) s) table
+            (record { updates = no_updates; registers = refl; same_bytes = λ _ _. refl }) it
+            (has_descriptor code.fact)
+            ((cache.are_tables.tables _ table (has_descriptor code.fact)).2.slots.if_none plan.needs
+              (has_environment own suits table it.is_item).0 has_none))
+    run_start_with from (suc _) has_steps code rest =
+        run_name_own_table from code.middle _ refl (omega only has_steps) code.first
+          λ address table it is_at.
+            run_start code.middle (set_register Rax address s) table code.rest can_call
+              (omega only has_steps) it is_at rest
+
+pub run_instantiate :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {plan : Plan}
+    → IsOwnPlan this plan
+    → Instantiate plan this.site.callee.id at from to
+    → HasOwnSymbols this.host this.site.callee.id plan.f
+    → Instantiates plan aim tree h from to s
+run_instantiate at {this} {aim} {tree} {h} {from} to {s} {plan} own code symbols is_running
+      may_build may_abort same_tables in_frame (has_r10, has_room, is_below) rest =
+    assuming λ well_formed _.
+      run_start_with at {aim = aim} {tree = tree} {h = h} to own code.fact symbols is_running
+        may_build may_abort s (can_call_at_start this h s in_frame well_formed has_room is_below)
+        (λ is_generic.
+          (λ i. (same_tables i).view.table_at (has_r10 i))
+          ∙ this.is_entry.is_call.passes.has_descriptor
+              (counts_agree this.host.setting.program this.site.callee plan.f
+                own.planned.has_function own.has_context)
+              (omega only (is_generic, has_argument_count own)))
+        from _ refl code.code
+        λ tables t table served it is_at is_started.
+          let serves =
+            is_started plan.needs this.environment
+              (has_environment own code.fact table it.is_item).0 it.has_environment in
+          rest tables t (does_start own code.fact serves)
+            (is_instance own code.fact serves is_at
+                (record {
+                  is_item = it.is_item;
+                  is_nested = it.is_nested;
+                  has_environment = it.has_environment;
+                })
+                (it.has_homes _),
+              λ is_generic. is_at ∙ ap some (it.if_generic is_generic))
+            served.updates (served_in_frame served is_below in_frame) served.registers
+            λ address low high. served.same_bytes address (inl (low, high))

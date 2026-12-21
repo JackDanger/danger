@@ -1,0 +1,507 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Derived comparisons, which go by variant and then by each field in written order.
+
+ghost { from Rattle.elaborate.specs.Internal.Balance use IsOpener };
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost { from Rattle.elaborate.specs.Internal.Deriving use HasBoth, comparison_terms };
+ghost {
+  from Rattle.elaborate.specs.Internal.Drafting use
+    Closes, Has, HasOp, HasValue, IsInBranch, IsInSwitch, IsWhole, Keeps, OpensBy, OpensSwitch
+};
+ghost { from Rattle.elaborate.specs.Internal.Ends use op_terms, place_end, value_terms };
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, Fits, HasTy };
+
+use super::{Method, derives, has_type_parameter, step_to, variants_with_fields};
+use crate::context::Context;
+use crate::draft::Draft;
+use crate::op::{Name, Op, Rvalue, Value};
+use crate::place::{Place, Step};
+use crate::walk::unnamed;
+use base::Span;
+use body::BinaryOp;
+use types::variants::{EQUAL, GREATER, LESS, SOME};
+use types::{Access, Head, IntTy, LangItem, Scalar, Ty};
+
+#[derive(Drop)]
+struct Comparison {
+    method: Method,
+    span: Span,
+    lang: LangItem,
+    other: Place,
+    output: Ty,
+    /// The arms share it, since a proof carries each variable in memory through all of them.
+    answer: Place,
+}
+
+/// `PartialEq`'s, `PartialOrd`'s or `Ord`'s. With no laws a field's two orders may differ, so it shows that
+/// `partial_cmp` calls `cmp` in a type that derives both and has no type parameter.
+pub(crate) fn comparison_method(
+    cx: &mut Context<'_>,
+    span: Span,
+    lang: LangItem,
+    ty: Ty,
+    output: Ty,
+) -> Draft
+    requires known { HasTy cx.old.types ty × HasTy cx.old.types output }
+    ensures typed { Extends cx.old.types cx.new.types × Fits cx.new.types result × IsWhole result }
+{
+    let mut it = Comparison::new(cx, span, lang, ty, output);
+    if lang == LangItem::LoosePartialOrd
+        && !has_type_parameter(cx.header())
+        && derives(cx, LangItem::LooseOrd, ty)
+    {
+        it.order_totally(cx);
+        return it.method.finish();
+    }
+    match cx.variant_count(ty) {
+        0 => {
+            it.method.begin_variants(cx);
+        }
+        1 => it.compare_fields(cx, 0),
+        _ => it.compare_variants(cx, ty),
+    }
+    it.method.finish()
+}
+
+impl Comparison {
+    fn new(cx: &mut Context<'_>, span: Span, lang: LangItem, ty: Ty, output: Ty) -> Self
+        requires known { HasTy cx.old.types ty × HasTy cx.old.types output }
+        ensures has { HasBoth result }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms result ≤ cx.new.types.terms)
+        }
+    {
+        let mut method = Method::new(cx, span, lang, ty);
+        let reference = method
+            .draft
+            .add_parameter(unnamed(span), cx.types.reference(Access::Shared, ty));
+        let other = method.draft.child(reference, Step::Deref, ty);
+        let answer = method.draft.add_temporary(span, output);
+        Comparison {
+            method,
+            span,
+            lang,
+            other,
+            output,
+            answer,
+        }
+    }
+
+    // Each of these four returns the answer.
+
+    fn order_totally(&mut self, cx: &mut Context<'_>)
+        requires is_open { HasBoth self.old }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        let (this, other) = (self.method.this, self.other);
+        let operands = [
+            self.method.borrowed(cx, Access::Shared, this),
+            self.method.borrowed(cx, Access::Shared, other),
+        ];
+        let (ty, output) = (
+            self.method.draft.places().ty(this),
+            cx.types.child(self.output, 0),
+        );
+        let ordering = self
+            .method
+            .call_with(cx, LangItem::LooseOrd, ty, None, &operands, output);
+
+        let answer = self
+            .method
+            .constructed(self.output, SOME, &[Value::Move(ordering)]);
+        self.method.draft.push(self.span, Op::Return(answer));
+    }
+
+    fn compare_variants(&mut self, cx: &mut Context<'_>, ty: Ty)
+        requires is_open { HasBoth self.old }
+        requires known { (comparison_terms self.old ≤ cx.old.types.terms) × HasTy cx.old.types ty }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        if self.lang.lawful() == LangItem::PartialEq
+            && let Some(int) = cx.bare_tag(ty)
+        {
+            let left = self.method.raw_tag_of(cx, self.method.this, int);
+            let right = self.method.raw_tag_of(cx, self.other, int);
+            let are_same = self.test(cx, BinaryOp::Eq, left, right);
+            return self.method.draft.push(self.span, Op::Return(are_same));
+        }
+
+        let with_fields = variants_with_fields(cx, ty);
+        let left = self.method.variant_of(cx, self.method.this);
+        let right = self.method.variant_of(cx, self.other);
+        let are_same = self.test(cx, BinaryOp::Eq, left, right);
+        if self.lang.lawful() == LangItem::PartialEq && with_fields.is_empty() {
+            return self.method.draft.push(self.span, Op::Return(are_same));
+        }
+
+        self.open(Op::Branch(are_same));
+        self.method.draft.otherwise(self.span);
+        self.compare_different(cx, ty, left, right);
+        self.method.draft.close(self.span);
+        if with_fields.is_empty() {
+            return self.return_equal(cx);
+        }
+
+        self.open(Op::Switch(self.method.this));
+        for &variant in &with_fields {
+            self.method.draft.arm(self.span, &[variant as u64]);
+            self.compare_fields(cx, variant);
+        }
+        if with_fields.len() < cx.variant_count(ty) as usize {
+            self.method.draft.otherwise(self.span);
+            self.return_equal(cx);
+        }
+        self.method.draft.close(self.span);
+    }
+
+    /// For two different variants, given their positions.
+    fn compare_different(&mut self, cx: &mut Context<'_>, ty: Ty, left: Place, right: Place)
+        requires both { HasBoth self.old }
+        requires left { Has self.old.method.draft left }
+        requires right { Has self.old.method.draft right }
+        requires known { (comparison_terms self.old ≤ cx.old.types.terms) × HasTy cx.old.types ty }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        if self.lang.lawful() == LangItem::PartialEq {
+            let unequal = Value::Constant(self.output, 0);
+            return self.method.draft.push(self.span, Op::Return(unequal));
+        }
+
+        let order = sorted_variants(cx, ty);
+        let is_less = if order.iter().is_sorted() {
+            self.test(cx, BinaryOp::Lt, left, right)
+        } else {
+            let own = self.rank(cx, self.method.this, &order);
+            let other = self.rank(cx, self.other, &order);
+            self.test(cx, BinaryOp::Lt, own, other)
+        };
+        self.open(Op::Branch(is_less));
+        self.return_ordering(cx, LESS);
+        self.method.draft.otherwise(self.span);
+        self.return_ordering(cx, GREATER);
+        self.method.draft.close(self.span);
+    }
+
+    /// For a variant that both values have.
+    fn compare_fields(&mut self, cx: &mut Context<'_>, variant: u32)
+        requires is_open { HasBoth self.old }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        if self.lang.lawful() == LangItem::PartialEq {
+            self.equate_fields(cx, variant);
+        } else {
+            self.order_fields(cx, variant);
+        }
+        self.return_equal(cx);
+    }
+
+    // Each of these three returns the answer, unless what it compares is equal.
+
+    fn equate_fields(&mut self, cx: &mut Context<'_>, variant: u32)
+        requires is_open { HasBoth self.old }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        for &(left, right) in &self.fields(cx, variant) {
+            let are_equal = if self.scalar(cx, left).is_some() {
+                self.test(cx, BinaryOp::Eq, left, right)
+            } else {
+                Value::Move(self.call(cx, left, right))
+            };
+            self.open(Op::Branch(are_equal));
+            self.or_return(Value::Constant(self.output, 0));
+        }
+    }
+
+    fn order_fields(&mut self, cx: &mut Context<'_>, variant: u32)
+        requires is_open { HasBoth self.old }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        for &(left, right) in &self.fields(cx, variant) {
+            if matches!(self.scalar(cx, left), Some(Scalar::Int(_))) {
+                self.order_scalars(cx, left, right);
+                continue;
+            }
+
+            let answer = self.call(cx, left, right);
+            if self.lang.lawful() == LangItem::Ord {
+                self.begin_variant(answer, EQUAL);
+            } else {
+                self.begin_variant(answer, SOME);
+                let (step, ty) = (
+                    Step::Payload {
+                        variant: SOME,
+                        index: 0,
+                    },
+                    cx.types.child(self.output, 0),
+                );
+                let ordering = self.method.draft.child(answer, step, ty);
+                self.begin_variant(ordering, EQUAL);
+                self.or_return(Value::Copy(answer));
+            }
+            self.or_return(Value::Copy(answer));
+        }
+    }
+
+    fn order_scalars(&mut self, cx: &mut Context<'_>, left: Place, right: Place)
+        requires both { HasBoth self.old }
+        requires left { Has self.old.method.draft left }
+        requires right { Has self.old.method.draft right }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        for (op, ordering) in [(BinaryOp::Lt, LESS), (BinaryOp::Gt, GREATER)] {
+            let holds = self.test(cx, op, left, right);
+            self.open(Op::Branch(holds));
+            self.return_ordering(cx, ordering);
+            self.method.draft.otherwise(self.span);
+            self.method.draft.close(self.span);
+        }
+    }
+
+    /// A temporary with the position of the value's variant, in this order.
+    fn rank(&mut self, cx: &mut Context<'_>, value: Place, order: &[u64]) -> Place
+        requires both { HasBoth self.old }
+        requires value { Has self.old.method.draft value }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures has { Has self.new.method.draft result }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        let number = cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U32)));
+        let rank = self.method.draft.add_temporary(self.span, number);
+
+        self.open(Op::Switch(value));
+        for (position, &variant) in order.iter().enumerate() {
+            let known = Value::Constant(number, position as u64);
+            self.method.draft.arm(self.span, &[variant]);
+            self.method
+                .draft
+                .push(self.span, Op::Assign(rank, Rvalue::Value(known)));
+        }
+        self.method.draft.close(self.span);
+        rank
+    }
+
+    /// Each field of `self`, with the same one of `other`.
+    fn fields(&mut self, cx: &mut Context<'_>, variant: u32) -> Vec<(Place, Place)>
+        requires is_open { HasBoth self.old }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures has {
+            bound result (λ it. max (place_end it.0) (place_end it.1))
+            ≤ self.new.method.draft.places
+        }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        let (ty, mut pairs) = (self.method.draft.places().ty(self.other), Vec::new());
+        for &(index, field) in cx.drop_order(ty, variant).as_slice() {
+            let step = step_to(cx, ty, variant, index);
+            let left = self.method.draft.child(self.method.this, step, field);
+            let right = self.method.draft.child(self.other, step, field);
+            let left = self.method.aligned(cx, ty, left);
+            pairs.push((left, self.method.aligned(cx, ty, right)));
+        }
+        pairs
+    }
+
+    /// Its type, if that has built-in comparisons and no import overrides them.
+    fn scalar(&self, cx: &Context<'_>, place: Place) -> Option<Scalar>
+        requires place { Has self.now.method.draft place }
+        requires known { comparison_terms self.now ≤ cx.now.types.terms }
+    {
+        let ty = self.method.draft.places().ty(place);
+        match cx.types.head(ty) {
+            Head::Scalar(Scalar::Unit) => None,
+            _ if cx.types.is_overridden(cx.types.lang(self.lang)?, ty) => None,
+            Head::Scalar(scalar) => Some(scalar),
+            _ => None,
+        }
+    }
+
+    fn test(&mut self, cx: &mut Context<'_>, op: BinaryOp, left: Place, right: Place) -> Value
+        requires both { HasBoth self.old }
+        requires left { Has self.old.method.draft left }
+        requires right { Has self.old.method.draft right }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures has { HasValue self.new.method.draft result }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (comparison_terms self.new ≤ cx.new.types.terms)
+            × (value_terms result ≤ cx.new.types.terms)
+        }
+    {
+        let rvalue = Rvalue::Binary(op, Value::Copy(left), Value::Copy(right));
+        self.method
+            .computed(cx.types.leaf(Head::Scalar(Scalar::Bool)), rvalue)
+    }
+
+    fn call(&mut self, cx: &mut Context<'_>, left: Place, right: Place) -> Place
+        requires both { HasBoth self.old }
+        requires left { Has self.old.method.draft left }
+        requires right { Has self.old.method.draft right }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures has { Has self.new.method.draft result }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        let ty = self.method.draft.places().ty(left);
+        let reference = cx.types.reference(Access::Shared, ty);
+        let operands = [
+            self.method
+                .computed(reference, Rvalue::Borrow(Access::Shared, left)),
+            self.method
+                .computed(reference, Rvalue::Borrow(Access::Shared, right)),
+        ];
+        let other = if self.lang.compares_two_types() {
+            Some(ty)
+        } else {
+            None
+        };
+        self.method
+            .call_into(cx, self.lang, ty, other, &operands, self.answer);
+        self.answer
+    }
+
+    fn open(&mut self, op: Op)
+        requires both { HasBoth self.old }
+        requires op { HasOp self.old.method.draft op × IsOpener op }
+        ensures opens { OpensBy self.old.method.draft self.new.method.draft op }
+        ensures both { HasBoth self.new }
+        ensures typed { comparison_terms self.new ≤ max (comparison_terms self.old) (op_terms op) }
+    {
+        self.method.draft.open(self.span, Name::None, op);
+    }
+
+    fn begin_variant(&mut self, place: Place, variant: u32)
+        requires both { HasBoth self.old }
+        requires place { Has self.old.method.draft place }
+        ensures opens { OpensSwitch self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed { comparison_terms self.new ≤ comparison_terms self.old }
+    {
+        self.open(Op::Switch(place));
+        self.method.draft.arm(self.span, &[variant as u64]);
+    }
+
+    /// Ends a branch or a switch, whose other cases return.
+    fn or_return(&mut self, value: Value)
+        requires both { HasBoth self.old }
+        requires value { HasValue self.old.method.draft value }
+        requires is_open { 1 < self.old.method.draft.depth }
+        requires arm { IsInBranch self.old.method.draft ⊎ IsInSwitch self.old.method.draft }
+        ensures closes { Closes self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            comparison_terms self.new ≤ max (comparison_terms self.old) (value_terms value)
+        }
+    {
+        self.method.draft.otherwise(self.span);
+        self.method.draft.push(self.span, Op::Return(value));
+        self.method.draft.close(self.span);
+    }
+
+    fn return_equal(&mut self, cx: &mut Context<'_>)
+        requires is_open { HasBoth self.old }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        if self.lang.lawful() == LangItem::PartialEq {
+            let equal = Value::Constant(self.output, 1);
+            self.method.draft.push(self.span, Op::Return(equal));
+        } else {
+            self.return_ordering(cx, EQUAL);
+        }
+    }
+
+    fn return_ordering(&mut self, cx: &mut Context<'_>, variant: u32)
+        requires is_open { HasBoth self.old }
+        requires known { comparison_terms self.old ≤ cx.old.types.terms }
+        ensures keeps { Keeps self.old.method.draft self.new.method.draft }
+        ensures both { HasBoth self.new }
+        ensures typed {
+            Extends cx.old.types cx.new.types × (comparison_terms self.new ≤ cx.new.types.terms)
+        }
+    {
+        let answer = if self.lang.lawful() == LangItem::Ord {
+            Rvalue::Construct(variant, self.method.draft.add_values(&[]))
+        } else {
+            let ordering = self
+                .method
+                .constructed(cx.types.child(self.output, 0), variant, &[]);
+            Rvalue::Construct(SOME, self.method.draft.add_values(&[ordering]))
+        };
+        self.method
+            .draft
+            .push(self.span, Op::Assign(self.answer, answer));
+        self.method
+            .draft
+            .push(self.span, Op::Return(Value::Move(self.answer)));
+    }
+}
+
+/// In order of discriminants.
+fn sorted_variants(cx: &mut Context<'_>, ty: Ty) -> Vec<u64>
+    requires known { HasTy cx.old.types ty }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let Some(values) = cx.discriminants(ty) else {
+        cx.wrong_shape();
+        return Vec::new();
+    };
+    let mut keyed = Vec::new();
+    for variant in 0..values.len() {
+        keyed.push((values[variant], variant as u64));
+    }
+    keyed.sort_by_key(|it| it.0);
+    keyed.iter().map(|it| it.1).collect()
+}

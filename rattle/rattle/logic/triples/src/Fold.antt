@@ -1,0 +1,112 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which triple a row is, as data. A spec never mentions this: it says `partial` or `total`, from
+-- `generated/src/Prelude/Triples.antt`, or `changes`, from `specs/src/Spec.antt`.
+
+from RattleDenotation.Operations use
+    Builtin, abort, on_memory, on_world, plain, remap_pages, spawn, system_call, wait, wake
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from RattleLanguage.Syntax use AbortKind, heap_overflow, user_abort
+from RattleLanguage.Target use is_report
+from RattleTriples.Measure use Measure, ◌≺◌
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Which kind of triple this is.
+pub record Fold : Type 0 where
+  pub may_abort : Bool
+  -- The operations that it may do, or `none` for all of them. Only `may_abort` decides a panic.
+  pub only : Option (Builtin → Bool)
+  -- Code with a measure may be called in debt, since each measured callee has a smaller one.
+  pub measure : Option Measure
+  -- Whether code with a measure may still run for good once its thread owes nothing. Code with no
+  -- measure always may.
+  pub runs_on : Bool
+
+abbrev pub partial_fold : Fold
+partial_fold = record { may_abort = true; only = none; measure = none; runs_on = false }
+
+abbrev pub total_fold : Measure → Fold
+total_fold m = record partial_fold { measure = some m }
+
+-- It may wait, loop or recur for good, but only while its thread owes nothing.
+abbrev pub may_deadlock : Fold → Bool
+may_deadlock fold = elim fold.measure [ none ↦ true | some _ ↦ fold.runs_on ]
+
+-- The callee does something only if its caller may.
+abbrev pub Permits : (caller callee : Bool) → Type 0
+Permits true _ = Unit {0}
+Permits false false = Unit {0}
+Permits false true = ⊥
+
+-- The same triple, for code that does only what `may` allows. This replaces any earlier limit.
+abbrev pub allowing : (Builtin → Bool) → Fold → Fold
+allowing may fold = record fold { may_abort = may (abort user_abort); only = some may }
+
+abbrev pub IsAmong : Option (Builtin → Bool) → Builtin → Type 0
+IsAmong none _ = Unit {0}
+IsAmong (some may) o = may o ≡ true
+
+-- What a fold needs in order to do this operation. Only panics, the heap abort, spawns, system
+-- calls, mapping, remapping and unmapping pages, waits and wakes can be banned.
+abbrev pub Allows : Fold → Builtin → Type 0
+Allows fold (abort user_abort) = fold.may_abort ≡ true
+Allows fold (abort heap_overflow) = IsAmong fold.only (abort heap_overflow)
+Allows fold (spawn i size) = IsAmong fold.only (spawn i size)
+Allows fold (system_call name operands) = IsAmong fold.only (system_call name operands)
+Allows fold (on_world (plain (map_pages size))) = IsAmong fold.only (on_memory (map_pages size))
+Allows fold (on_world (plain (unmap_pages p size))) =
+    IsAmong fold.only (on_memory (unmap_pages p size))
+Allows fold (on_world (remap_pages p size new)) =
+    IsAmong fold.only (on_world (remap_pages p size new))
+Allows fold (on_world (wait p expected timed)) =
+    IsAmong fold.only (on_world (wait p expected timed))
+Allows fold (on_world (wake address count)) = IsAmong fold.only (on_world (wake address count))
+Allows _ _ = Unit {0}
+
+-- A report is allowed just where a panic is.
+abbrev pub counts_as : Builtin → Builtin
+counts_as (system_call name operands) =
+    cond (is_report name) (abort user_abort) (system_call name operands)
+counts_as o = o
+
+-- The second fold does nothing that the first may not.
+abbrev pub Includes : (outer inner : Fold) → Type 0
+Includes a b = elim a.only as (λ _. Type 0) [
+  | none ↦ Permits a.may_abort b.may_abort
+  | some _ ↦ (o : Builtin) → Allows b o → Allows a o
+]
+
+-- Every fold allows running out of stack or of room for tables, and a type with no layout.
+abbrev pub MayAbort : Fold → AbortKind → Type 0
+MayAbort fold user_abort = fold.may_abort ≡ true
+MayAbort fold heap_overflow = IsAmong fold.only (abort heap_overflow)
+MayAbort _ _ = Unit {0}
+
+abbrev pub IsTotal : Fold → Type 0
+IsTotal fold = elim fold.measure [ none ↦ ⊥ | some _ ↦ cond fold.runs_on ⊥ (Unit {0}) ]
+
+-- The callee's measure is smaller, and it runs on only if its caller may.
+abbrev pub FallsTo :
+    (caller callee : Option Measure) (caller_runs_on callee_runs_on : Bool) → Type 0
+FallsTo none _ _ _ = Unit {0}
+FallsTo (some _) none _ _ = ⊥
+FallsTo (some m) (some n) _ false = n ≺ m
+FallsTo (some m) (some n) runs_on true = n ≺ m × (runs_on ≡ true)
+
+abbrev pub Falls : (caller callee : Fold) → Type 0
+Falls a b = FallsTo a.measure b.measure a.runs_on b.runs_on
+
+-- The callee does nothing that its caller may not, and its measure falls. This is transitive.
+abbrev pub MayCall : (caller callee : Fold) → Type 0
+MayCall a b = Includes a b × Falls a b
+
+abbrev pub CanFall : (caller callee : Fold) → Type 0
+CanFall a b = cond a.runs_on (Falls a b ⊎ (b.measure ≡ none)) (Falls a b)
+
+-- What the rule for calls asks. Code that may run on can also call code with no measure.
+abbrev pub CanCall : (caller callee : Fold) → Type 0
+CanCall a b = Includes a b × CanFall a b

@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bulk operations, atomic updates, and intrinsics that take or give more than a scalar.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use negative, pos
+from RattleLanguage.Syntax use
+    BinaryOp, Body, BulkOp, Local, Operand, Place, Rvalue, Ty, acquire_release, add, array, binary,
+    bit_nand, bit_or, bool, bulk, compare_bytes, constant, copy, copy_bytes, copy_nonoverlapping,
+    extract, fetch, fill_bytes, further, i8, int, intrinsic, isize, load, lt, map_pages, max, min,
+    named, offset, overflowing_add, raw_pointer, repeat, return, select, skip, store, strict, sub,
+    transmute, u16, u8, unaligned, unit, wide, wrapping, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value, bool, int, unit
+from RattleLanguageTests.Layouts use struct
+from RattleMachine.Machine use faulted, returned
+from RattleMachineTests.Build use Ends, at, fn, long, number, program, runs, word, ◌≔◌
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use refl
+
+abbrev byte : ℕ → Operand
+byte = constant (int u8)
+
+abbrev Example : Type 0
+Example = (first second spare result : Local) (rest : Body) → Body
+
+-- `first` points to the bytes 1, 2, 3 and then zeros, and `second` to the 2.
+abbrev example : (spare result : Ty) → Example → Program
+example spare_type ty body =
+    program x86_64 [ struct [ int u8, bool ] ]
+      [ fn [] ty [ raw_pointer, raw_pointer, spare_type, ty ] λ first second spare result.
+          first ≔ intrinsic map_pages [ word 16 ]
+          ⨾ store (at first long) (constant long 0x030201)
+          ⨾ second ≔ intrinsic offset [ copy first, constant isize 1 ]
+          ⨾ body first second spare result (return (copy result) ⨾ skip) ]
+
+abbrev Gives : Program → Value → Type 0
+Gives whole value = Ends whole [] (returned value)
+
+-- Gives the first eight bytes afterwards.
+abbrev after_bulk : BulkOp → ((first second : Operand) → List Operand) → Program
+after_bulk op operands = example unit long λ first second nothing result rest.
+    bulk nothing op (operands (copy first) (copy second)) ⨾ result ≔ load (at first long) ⨾ rest
+
+a_copy_may_overlap :
+    Gives (after_bulk copy_bytes λ first second. [ second, first, word 3 ]) (number 0x03020101)
+a_copy_may_overlap = runs refl
+
+unless_it_says_not :
+    Ends (after_bulk copy_nonoverlapping λ first second. [ second, first, word 2 ]) [] faulted
+unless_it_says_not = runs refl
+
+neighbors_do_not_overlap :
+    Gives
+      (after_bulk copy_nonoverlapping λ first second. [ second, first, word 1 ])
+      (number 0x030101)
+neighbors_do_not_overlap = runs refl
+
+filling : Gives (after_bulk fill_bytes λ _ second. [ second, byte 9, word 3 ]) (number 0x09090901)
+filling = runs refl
+
+filling_past_the_end_faults :
+    Ends (after_bulk fill_bytes λ _ second. [ second, byte 9, word 16 ]) [] faulted
+filling_past_the_end_faults = runs refl
+
+no_bytes_need_no_block :
+    Gives
+      (after_bulk copy_nonoverlapping
+        λ _ _. [ constant raw_pointer 0, constant raw_pointer 1, word 0 ])
+      (number 0x030201)
+no_bytes_need_no_block = runs refl
+
+-- 1, 2, 3 is less than 2, 3, 0, though it is the larger little-endian number.
+the_first_byte_decides :
+    Gives
+      (example unit (int i8) λ first second _ result rest.
+        bulk result compare_bytes [ copy first, copy second, word 3 ] ⨾ rest)
+      (int i8 (negative 1))
+the_first_byte_decides = runs refl
+
+abbrev after_fetch : BinaryOp → Ty → Operand → Program
+after_fetch op ty value = example ty long λ first _ old result rest.
+    old ≔ intrinsic (fetch op acquire_release ty) [ copy first, value ]
+    ⨾ result ≔ load (at first long)
+    ⨾ rest
+
+an_update_wraps_in_its_own_bytes :
+    Gives (after_fetch (sub wrapping) (int u8) (byte 2)) (number 0x0302ff)
+an_update_wraps_in_its_own_bytes = runs refl
+
+setting_a_bit : Gives (after_fetch bit_or (int u8) (byte 2)) (number 0x030203)
+setting_a_bit = runs refl
+
+raising_to_a_maximum : Gives (after_fetch (max strict) (int u8) (byte 9)) (number 0x030209)
+raising_to_a_maximum = runs refl
+
+a_minimum_may_change_nothing : Gives (after_fetch (min strict) (int u8) (byte 9)) (number 0x030201)
+a_minimum_may_change_nothing = runs refl
+
+a_bool_stays_valid : Gives (after_fetch bit_nand bool (constant bool 1)) (number 0x030200)
+a_bool_stays_valid = runs refl
+
+a_strict_update_faults : Ends (after_fetch (add strict) (int u8) (byte 2)) [] faulted
+a_strict_update_faults = runs refl
+
+so_does_another_operand_type : Ends (after_fetch (add wrapping) long (byte 2)) [] faulted
+so_does_another_operand_type = runs refl
+
+an_updated_pointer_keeps_its_block :
+    Gives
+      (example raw_pointer (int u8) λ first second old result rest.
+        store (at first raw_pointer) (copy second)
+        ⨾ old ≔ intrinsic (fetch (add wrapping) acquire_release raw_pointer) [ copy first, word 7 ]
+        ⨾ second ≔ load (at first raw_pointer)
+        ⨾ result ≔ load (at second (int u8))
+        ⨾ rest)
+      (int u8 (pos 0))
+an_updated_pointer_keeps_its_block = runs refl
+
+an_element_of_a_slice :
+    Gives
+      (example unit
+        (int u16)
+        λ first _ _ result rest. result ≔ load (further (at first (int u16)) (word 1)) ⨾ rest)
+      (int u16 (pos 3))
+an_element_of_a_slice = runs refl
+
+abbrev reading : ((second : Local) → Place) → Program
+reading place =
+    example isize (int u16) λ _ second _ result rest. result ≔ load (place second) ⨾ rest
+
+an_odd_address_needs_unaligned :
+    Gives (reading λ second. unaligned (at second (int u16))) (int u16 (pos 0x0302))
+    × Ends (reading λ second. at second (int u16)) [] faulted
+an_odd_address_needs_unaligned = (runs refl, runs refl)
+
+a_count_can_be_negative :
+    Gives
+      (example unit (int u8) λ _ second _ result rest.
+        result ≔ load (further (at second (int u8)) (constant isize 0xffffffffffffffff)) ⨾ rest)
+      (int u8 (pos 1))
+a_count_can_be_negative = runs refl
+
+pointers_compare :
+    Gives
+      (example unit bool λ first second _ result rest.
+        result ≔ binary lt raw_pointer (copy first) (copy second) ⨾ rest)
+      (bool true)
+pointers_compare = runs refl
+
+abbrev in_two_steps : (middle result : Ty) → Rvalue → (Operand → Rvalue) → Program
+in_two_steps middle ty one two =
+    example middle ty λ _ _ it result rest. it ≔ one ⨾ result ≔ two (copy it) ⨾ rest
+
+a_pair_has_the_carry :
+    Gives
+      (in_two_steps
+        (named 0)
+        bool
+        (intrinsic (wide overflowing_add (named 0)) [ byte 200, byte 100 ])
+        λ pair. extract pair 0 1)
+      (bool true)
+a_pair_has_the_carry = runs refl
+
+abbrev sevens_as : (count : ℕ) → Ty → Program
+sevens_as count ty =
+    let bytes = array (int u8) count in
+    in_two_steps bytes ty (intrinsic (repeat bytes) [ byte 7 ])
+      λ it. intrinsic (transmute bytes ty) [ it ]
+
+repeating_and_transmuting : Gives (sevens_as 2 (int u16)) (int u16 (pos 0x0707))
+repeating_and_transmuting = runs refl
+
+sizes_must_agree : Ends (sevens_as 3 (int u16)) [] faulted
+sizes_must_agree = runs refl
+
+the_result_must_be_valid : Ends (sevens_as 1 bool) [] faulted
+the_result_must_be_valid = runs refl
+
+selecting :
+    Gives
+      (in_two_steps bool
+        (int u8)
+        (binary lt (int u8) (byte 2) (byte 1))
+        λ it. intrinsic (select (int u8)) [ it, byte 5, byte 6 ])
+      (int u8 (pos 6))
+selecting = runs refl

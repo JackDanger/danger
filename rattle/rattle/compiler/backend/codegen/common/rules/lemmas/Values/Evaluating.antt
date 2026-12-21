@@ -1,0 +1,591 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operator's or a cast's result, from the words of its operands.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Operand as Word
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use gives_bits, then_gives, unless_none
+pub from Rattle.o3_tracking.specs.Copying use has_word
+from Rattle.o3_tracking.specs.Numbers use
+    CanGive, IsAction, IsNumberOf, IsResult, IsValue, UnlessNone, provenance_of
+pub from Rattle.o3_tracking.specs.Numbers use IsValid
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type
+from RattleDenotation.Expressions use Locals, cast_by, evaluate, gives_in, read, read_as, with_bits
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Float use Float, Format
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Floats use FloatTy, as_float, common_type
+from RattleLanguage.Operators use
+    binary_mode, binary_value, bool_binary, cast_value, comparison, float_binary, int_binary,
+    mul_add_value, reinterpreted_value, rounded_value, saturated_value, truncated_value, unary_mode,
+    unary_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, no_provenance
+from RattleTrees.Node use Choice, choose, fault, op, ret
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- ## Words
+
+-- The word is the value's number. Of a longer number it has the low bits.
+pub record IsWordOf (word : ℕ) (value : Value) : Type 0 where
+  pub number : ℕ
+  pub is_number : IsNumberOf number value
+  pub is_valid : IsValid value
+  pub is_low : word % 2 ^ 64 ≡ number % 2 ^ 64
+  pub is_all : number < 2 ^ 64 → word ≡ number
+
+-- ## No operator gives a pointer or a `()`
+
+abbrev pub is_no_number : Option Value → Bool
+is_no_number (some (Value.ptr _)) = true
+is_no_number (some Value.unit) = true
+is_no_number _ = false
+
+abbrev pub IsPlain : Option Value → Type 0
+IsPlain result = is_no_number result ≡ false
+
+plain_after : {A : Type 0} (first : Option A) (next : A → Option Value)
+    → ((it : A) → IsPlain (next it))
+    → IsPlain (bind first next)
+plain_after (some it) _ each = each it
+plain_after none _ _ = refl
+
+plain_when :
+    (test : Bool) (result : Option Value) → IsPlain result → IsPlain (cond test result none)
+plain_when true _ plain = plain
+plain_when false _ _ = refl
+
+plain_comparison : (operator : Mir.BinaryOp) (a b : ℤ) → IsPlain (comparison operator a b)
+plain_comparison operator a b = grind_qf
+
+plain_integers :
+    (operator : Mir.BinaryOp) (ty : Mir.IntTy) (a b : ℤ) → IsPlain (int_binary operator ty a b)
+plain_integers operator ty a b = grind_qf
+
+plain_floats :
+    (operator : Mir.BinaryOp) (ty : FloatTy) (x y : Float) → IsPlain (float_binary operator ty x y)
+plain_floats operator ty x y = grind_qf
+
+plain_as_floats : (operator : Mir.BinaryOp) (a b : Value)
+    → IsPlain (
+        bind (as_float a) λ (left, x).
+          bind
+            (as_float b)
+            λ (right, y). bind (common_type left right) λ ty. float_binary operator ty x y)
+plain_as_floats operator a b = plain_after (as_float a) _ λ x.
+    plain_after (as_float b) _
+      λ y. plain_after (common_type x.0 y.0) _ λ ty. plain_floats operator ty x.1 y.1
+
+pub plain_binary : (operator : Mir.BinaryOp) (a b : Value) → IsPlain (binary_value operator a b)
+plain_binary operator (Value.int ty a) (Value.int _ b) =
+    plain_when _ _ (plain_integers operator ty a b)
+plain_binary operator (Value.bool a) (Value.bool b) =
+    plain_after (bool_binary operator a b) _ λ _. refl
+plain_binary operator (Value.ptr a) (Value.ptr b) =
+    plain_comparison operator (pos a.address) (pos b.address)
+plain_binary Mir.copy_sign a (Value.float _ _) = grind_qf
+plain_binary operator a b = plain_as_floats operator a b
+
+pub plain_unary : (operator : Mir.UnaryOp) (a : Value) → IsPlain (unary_value operator a)
+plain_unary operator a = grind_qf
+
+plain_mul_add : (mode : Mir.Mode) (a b c : Value) → IsPlain (mul_add_value mode a b c)
+plain_mul_add mode a b c = grind_qf
+
+pub plain_cast : (to : Mir.Ty) (a : Value) → IsPlain (cast_value to a)
+plain_cast to a = grind_qf
+
+pub plain_truncated : (to : Mir.Ty) (a : Value) → IsPlain (truncated_value to a)
+plain_truncated to a = grind_qf
+
+pub plain_saturated : (to : Mir.Ty) (a : Value) → IsPlain (saturated_value to a)
+plain_saturated to a = grind_qf
+
+pub plain_nearest : (mode : Mir.Mode) (to : Mir.Ty) (a : Value) → IsPlain (rounded_value mode to a)
+plain_nearest mode to a = grind_qf
+
+plain_bits : (to : Mir.Ty) (a : Value) → IsPlain (reinterpreted_value to a)
+plain_bits to a = grind_qf
+
+pub has_no_provenance : (value : Value) → IsPlain (some value) → provenance_of value ≡ no_provenance
+has_no_provenance (Value.ptr _) never = absurd (cc only never)
+has_no_provenance _ _ = refl
+
+pub plain_has_word :
+    (n : ℕ) (value : Value) → IsNumberOf n value → IsPlain (some value) → has_word value ≡ true
+plain_has_word _ Value.unit _ never = absurd (cc only never)
+plain_has_word _ (Value.any_bytes _ _) never _ = absurd never
+plain_has_word _ (Value.aggregate _ _ _) never _ = absurd never
+plain_has_word _ _ _ _ = refl
+
+-- It holds whatever MIR chooses.
+abbrev OfEachGiven : (Value → Type 0) → Option Action → Type 0
+OfEachGiven Holds (some (ret value)) = Holds value
+OfEachGiven Holds (some (choose arity next)) =
+    (choice : Choice arity) → UnlessNone Holds (next choice)
+OfEachGiven _ _ = Unit
+
+plain_with_bits : (value : Value) → OfEachGiven (λ it. IsPlain (some it)) (with_bits value)
+plain_with_bits (Value.maybe_nan _ (some _)) = refl
+plain_with_bits (Value.maybe_nan _ none) = λ _. refl
+plain_with_bits _ = tt
+
+plain_given : (mode : Mir.Mode) (result : Option Value)
+    → IsPlain result
+    → OfEachGiven (λ it. IsPlain (some it)) (bind result (gives_in mode))
+plain_given _ none _ = tt
+plain_given Mir.any_nan (some value) _ = plain_with_bits value
+plain_given _ (some _) is_plain = is_plain
+
+mod _ (Found Always Wanted : Value → Type 0)
+    (implies : (value : Value) → Found value → Always value → Wanted value) where
+  if_given : (option : Option Value)
+      → UnlessNone Found option
+      → UnlessNone Always option
+      → UnlessNone Wanted option
+  if_given none _ _ = tt
+  if_given (some value) found always = implies value found always
+
+  gives_more : (action : Option Action)
+      → CanGive Found action
+      → OfEachGiven Always action
+      → CanGive Wanted action
+  gives_more none _ _ = tt
+  gives_more (some (ret value)) found always = implies value found always
+  gives_more (some (choose _ next)) (choice, found) always =
+      (choice, if_given (next choice) found (always choice))
+  gives_more (some fault) never _ = never
+  gives_more (some (op _ _)) never _ = never
+
+pub gives_weaker : (Found Wanted : Value → Type 0)
+    → ((value : Value) → Found value → Wanted value)
+    → (action : Option Action) → CanGive Found action
+    → CanGive Wanted action
+gives_weaker _ _ _ none _ = tt
+gives_weaker _ _ implies (some (ret value)) found = implies value found
+gives_weaker Found Wanted implies (some (choose _ next)) (choice, found) =
+    (choice, if_given Found Found Wanted (λ value it _. implies value it) (next choice) found found)
+gives_weaker _ _ _ (some fault) never = never
+gives_weaker _ _ _ (some (op _ _)) never = never
+
+pub gives_plain : (word : ℕ) (mode : Mir.Mode) (result : Option Value) (Wanted : Value → Type 0)
+    → IsResult true word result
+    → IsPlain result
+    → ((value : Value) → IsNumberOf word value → IsPlain (some value) → Wanted value)
+    → CanGive Wanted (bind result (gives_in mode))
+gives_plain word mode result Wanted is_result is_plain implies =
+    gives_more (IsValue true word) _ Wanted (λ value found. implies value found.1) _
+      (then_gives true word mode result is_result) (plain_given mode result is_plain)
+
+-- ## No operator takes a value that has no word
+
+abbrev NeedsWord : {A : Type 0} → (Value → Option A) → Type 0
+NeedsWord next = (value : Value) → has_word value ≡ false → next value ≡ none
+
+unary_needs : (operator : Mir.UnaryOp) → NeedsWord (unary_value operator)
+unary_needs operator value has_none = grind_qf
+
+left_needs : (operator : Mir.BinaryOp) (b : Value) → NeedsWord λ a. binary_value operator a b
+left_needs operator b value has_none = grind_qf
+
+right_needs : (operator : Mir.BinaryOp) (a : Value) → NeedsWord (binary_value operator a)
+right_needs operator a value has_none = grind_qf
+
+factor_needs : (mode : Mir.Mode) (a c : Value) → NeedsWord λ b. mul_add_value mode a b c
+factor_needs mode a c value has_none = grind_qf
+
+multiplier_needs : (mode : Mir.Mode) (b c : Value) → NeedsWord λ a. mul_add_value mode a b c
+multiplier_needs mode b c value has_none = grind_qf
+
+addend_needs : (mode : Mir.Mode) (a b : Value) → NeedsWord (mul_add_value mode a b)
+addend_needs mode a b value has_none = grind_qf
+
+cast_needs : (to : Mir.Ty) → NeedsWord (cast_value to)
+cast_needs to value has_none = grind_qf
+
+truncated_needs : (to : Mir.Ty) → NeedsWord (truncated_value to)
+truncated_needs to value has_none = grind_qf
+
+saturated_needs : (to : Mir.Ty) → NeedsWord (saturated_value to)
+saturated_needs to value has_none = grind_qf
+
+rounded_needs : (mode : Mir.Mode) (to : Mir.Ty) → NeedsWord (rounded_value mode to)
+rounded_needs mode to value has_none = grind_qf
+
+choice_needs : NeedsWord with_bits
+choice_needs value has_none = grind_qf
+
+then_needs : {A B : Type 0} (first : Value → Option A) (next : A → Option B)
+    → NeedsWord first
+    → NeedsWord λ value. bind (first value) next
+then_needs _ next needs value has_none = ap (λ it. bind it next) (needs value has_none)
+
+-- Whatever another step gives.
+later_needs : {A B : Type 0} (option : Option A) (next : Value → A → Option B)
+    → ((a : A) → NeedsWord λ value. next value a)
+    → NeedsWord λ value. bind option (next value)
+later_needs none _ _ _ _ = refl
+later_needs (some a) _ needs value has_none = needs a value has_none
+
+bind-bind : {A B C : Type 0} (option : Option A) (first : A → Option B) (next : B → Option C)
+    → bind (bind option first) next ≡ bind option λ a. bind (first a) next
+bind-bind none _ _ = refl
+bind-bind (some _) _ _ = refl
+
+-- ## MIR's side alone
+
+pub record IsOperand (context : Context) (locals : Locals) (source : Mir.Operand) (value : Value)
+    : Type 0 where
+  pub is_read : read context locals source ≡ some value
+  pub has_one : has_word value ≡ true
+
+mod _ (context : Context) (locals : Locals) (P : Option Action → Type 0) (of_none : P none) where
+  if_word : (source : Mir.Operand) (next : Value → Option Action) (value : Value)
+      → NeedsWord next
+      → read context locals source ≡ some value
+      → (IsOperand context locals source value → P (next value))
+      → P (next value)
+  if_word _ _ value needs found goes_on =
+      by_test (has_word value) (λ has_one. goes_on (record { is_read = found; has_one = has_one }))
+        λ has_none. subst⁻¹ P (needs value has_none) of_none
+
+  typed_case : (ty : Mir.Ty) (source : Mir.Operand) (next : Value → Option Action)
+      → NeedsWord next
+      → ((a : Value)
+          → has_type context a ty ≡ true
+          → IsOperand context locals source a
+          → P (next a))
+      → P (bind (read_as context locals ty source) next)
+  typed_case ty source next needs goes_on =
+      unless_none P of_none (read_as context locals ty source) next λ value found.
+        let (own, is_read, checked) =
+          bind_found (read context locals source) (λ it. only_if (has_type context it ty) it)
+            found in
+        let (is_typed, same) = only_if_found (has_type context own ty) own checked in
+        if_word source next value needs (is_read ∙ ap some same)
+          (goes_on value (subst (λ it. has_type context it ty ≡ true) same is_typed))
+
+  pub unary_case : (operator : Mir.UnaryOp) (ty : Mir.Ty) (source : Mir.Operand)
+      → ((a : Value)
+          → has_type context a ty ≡ true
+          → IsOperand context locals source a
+          → P (bind (unary_value operator a) (gives_in (unary_mode operator))))
+      → P (evaluate context locals (Mir.unary operator ty source))
+  unary_case operator ty source goes_on =
+      let giving = gives_in (unary_mode operator) in
+      subst⁻¹ P (bind-bind (read_as context locals ty source) (unary_value operator) giving) (
+        typed_case ty source _ (then_needs (unary_value operator) giving (unary_needs operator))
+          goes_on)
+
+  pub binary_case : (operator : Mir.BinaryOp) (ty : Mir.Ty) (left right : Mir.Operand)
+      → ((a b : Value)
+          → has_type context a ty ≡ true
+          → IsOperand context locals left a
+          → IsOperand context locals right b
+          → P (bind (binary_value operator a b) (gives_in (binary_mode operator))))
+      → P (evaluate context locals (Mir.binary operator ty left right))
+  binary_case operator ty left right goes_on =
+      let giving = gives_in (binary_mode operator) in
+      let finish : Value → Value → Option Action = λ a b. bind (binary_value operator a b) giving in
+      typed_case ty left (λ a. bind (read context locals right) (finish a))
+        (later_needs (read context locals right) finish
+          λ b. then_needs (λ a. binary_value operator a b) giving (left_needs operator b))
+        λ a is_typed first. unless_none P of_none (read context locals right) (finish a) λ b found.
+          if_word right (finish a) b
+            (then_needs (binary_value operator a) giving (right_needs operator a)) found
+            (goes_on a b is_typed first)
+
+  mod _ (from to own : Mir.Ty) (is_scalar : concrete context to ≡ some (scalar own))
+      (source : Mir.Operand) where
+    cast_with : (mode : Mir.Mode) (convert : Mir.Ty → Value → Option Value)
+        → NeedsWord (convert own)
+        → ((a : Value)
+            → has_type context a from ≡ true
+            → IsOperand context locals source a
+            → P (bind (convert own a) (gives_in mode)))
+        → P (bind (cast_by context locals convert from to source) (gives_in mode))
+    cast_with mode convert needs goes_on = rw is_scalar (
+        subst⁻¹ P (bind-bind (read_as context locals from source) (convert own) (gives_in mode))
+          (typed_case from source _ (then_needs (convert own) (gives_in mode) needs) goes_on))
+
+    pub rounding_case : (mode : Mir.Mode)
+        → ((a : Value)
+            → has_type context a from ≡ true
+            → IsOperand context locals source a
+            → P (bind (rounded_value mode own a) (gives_in mode)))
+        → P (evaluate context locals (Mir.rounding_cast mode from to source))
+    rounding_case mode = cast_with mode (rounded_value mode) (rounded_needs mode own)
+
+    pub cast_case :
+        ((a : Value)
+          → has_type context a from ≡ true
+          → IsOperand context locals source a
+          → P (bind (cast_value own a) gives))
+        → P (evaluate context locals (Mir.cast from to source))
+    cast_case = cast_with Mir.strict cast_value (cast_needs own)
+
+    pub truncation_case :
+        ((a : Value)
+          → has_type context a from ≡ true
+          → IsOperand context locals source a
+          → P (bind (truncated_value own a) gives))
+        → P (evaluate context locals (Mir.truncating_cast from to source))
+    truncation_case = cast_with Mir.strict truncated_value (truncated_needs own)
+
+    pub saturation_case :
+        ((a : Value)
+          → has_type context a from ≡ true
+          → IsOperand context locals source a
+          → P (bind (saturated_value own a) gives))
+        → P (evaluate context locals (Mir.saturating_cast from to source))
+    saturation_case = cast_with Mir.strict saturated_value (saturated_needs own)
+
+-- ## Reading operands
+
+mod _ (context : Context) (locals : Locals) (Shown : Regs → Type 0) where
+  -- In each state that shows the locals, the word is the operand's.
+  abbrev pub ReadsAs : Mir.Operand → Word → Type 0
+  ReadsAs source word =
+      (value : Value)
+      → read context locals source ≡ some value
+      → has_word value ≡ true
+      → (n : ℕ) × IsWordOf n value × ((regs : Regs) → Shown regs → operand regs word ≡ n)
+
+  mod _ (needs : Regs → Bool) (result : Regs → ℕ) where
+    pub record IsComputed (n : ℕ) (value : Value) : Type 0 where
+      pub is_plain : provenance_of value ≡ no_provenance
+      pub each : (regs : Regs) → Shown regs → (needs regs ≡ true) × (result regs ≡ n)
+
+    abbrev pub Computes : Option Action → Type 0
+    Computes = CanGive λ value. (n : ℕ) × IsNumberOf n value × IsComputed n value
+
+    -- Unless MIR faults, the code has what it needs and computes the number of what MIR gives.
+    abbrev pub Evaluates : Mir.Rvalue → Type 0
+    Evaluates rvalue = Computes (evaluate context locals rvalue)
+
+  mod _ (P : Option Action → Type 0) (of_none : P none) (source : Mir.Operand) (word : Word)
+      (reads : ReadsAs source word) (next : Value → Option Action) (needs : NeedsWord next) where
+    abbrev GoesOn : Value → Type 0
+    GoesOn value =
+        (n : ℕ)
+        → IsWordOf n value
+        → ((regs : Regs) → Shown regs → operand regs word ≡ n)
+        → P (next value)
+
+    once_read :
+        (value : Value) → read context locals source ≡ some value → GoesOn value → P (next value)
+    once_read value found goes_on =
+        by_test (has_word value)
+          (λ has_one. let (n, is_word, each) = reads value found has_one in goes_on n is_word each)
+          λ has_none. subst⁻¹ P (needs value has_none) of_none
+
+    reading : ((value : Value) → GoesOn value) → P (bind (read context locals source) next)
+    reading goes_on =
+        unless_none P of_none (read context locals source) next
+          λ value found. once_read value found (goes_on value)
+
+    reading_as : (ty : Mir.Ty)
+        → ((value : Value)
+            → has_type context value ty ≡ true
+            → read context locals source ≡ some value
+            → GoesOn value)
+        → P (bind (read_as context locals ty source) next)
+    reading_as ty goes_on =
+        unless_none P of_none (read_as context locals ty source) next λ value found.
+          let (own, is_read, checked) =
+            bind_found (read context locals source) (λ it. only_if (has_type context it ty) it)
+              found in
+          let (is_typed, same) = only_if_found (has_type context own ty) own checked in
+          once_read value (is_read ∙ ap some same) (
+            goes_on value (subst (λ it. has_type context it ty ≡ true) same is_typed)
+              (is_read ∙ ap some same))
+
+  computed : (needs : Regs → Bool) (result : Regs → ℕ) (action : Option Action) (has : Bool) (n : ℕ)
+      → IsAction has n action
+      → OfEachGiven (λ it. IsPlain (some it)) action
+      → ((regs : Regs) → Shown regs → (needs regs ≡ has) × (result regs ≡ n))
+      → Computes needs result action
+  computed needs result action has n gives is_plain each =
+      gives_more (IsValue has n) _ _
+        (λ value (is_so, is_number) plain. (n, is_number,
+          record {
+            is_plain = has_no_provenance value plain;
+            each = λ regs shown. ((each regs shown).0 ∙ is_so, (each regs shown).1);
+          }))
+        action gives is_plain
+
+  -- ## One operand
+
+  mod _ (source : Mir.Operand) (word : Word) (reads : ReadsAs source word) (needs : ℕ → Bool)
+      (result : ℕ → ℕ) where
+    abbrev pub OfOne : Mir.Rvalue → Type 0
+    OfOne = Evaluates (λ regs. needs (operand regs word)) λ regs. result (operand regs word)
+
+    abbrev pub Converts : Mir.Ty → (Value → Option Value) → Type 0
+    Converts ty f =
+        (a : Value) (x : ℕ)
+        → has_type context a ty ≡ true
+        → IsWordOf x a
+        → IsResult (needs x) (result x) (f a)
+
+    converted : (ty : Mir.Ty) (mode : Mir.Mode) (f : Value → Option Value)
+        → NeedsWord f
+        → ((a : Value) → IsPlain (f a))
+        → Converts ty f
+        → Computes
+            (λ regs. needs (operand regs word))
+            (λ regs. result (operand regs word))
+            (bind (bind (read_as context locals ty source) f) (gives_in mode))
+    converted ty mode f takes_word is_plain converts =
+        let Goal =
+          Computes (λ regs. needs (operand regs word)) λ regs. result (operand regs word) in
+        subst⁻¹ Goal (bind-bind (read_as context locals ty source) f (gives_in mode)) (
+          reading_as Goal tt source word reads _ (then_needs f (gives_in mode) takes_word) ty
+            λ a is_typed _ x is_word each.
+              computed _ _ (bind (f a) (gives_in mode)) (needs x) (result x)
+                (then_gives (needs x) (result x) mode (f a) (converts a x is_typed is_word))
+                (plain_given mode (f a) (is_plain a))
+                λ regs shown. (ap needs (each regs shown), ap result (each regs shown)))
+
+    pub evaluates_unary : (operator : Mir.UnaryOp) (ty : Mir.Ty)
+        → Converts ty (unary_value operator)
+        → OfOne (Mir.unary operator ty source)
+    evaluates_unary operator ty =
+        converted ty (unary_mode operator) (unary_value operator) (unary_needs operator)
+          (plain_unary operator)
+
+    pub evaluates_choice : (format : Format)
+        → Converts (Mir.Ty.maybe_nan format) some
+        → OfOne (Mir.choose_bits format source)
+    evaluates_choice format converts =
+        let Goal =
+          Computes (λ regs. needs (operand regs word)) λ regs. result (operand regs word) in
+        reading_as Goal tt source word reads with_bits choice_needs (Mir.Ty.maybe_nan format)
+          λ a is_typed _ x is_word each.
+            computed _ _ (with_bits a) (needs x) (result x)
+              (gives_bits (needs x) (result x) a (converts a x is_typed is_word))
+              (plain_with_bits a)
+              λ regs shown. (ap needs (each regs shown), ap result (each regs shown))
+
+    -- A cast's code depends on the scalar type that it casts to.
+    mod _ (from to own : Mir.Ty) (is_scalar : concrete context to ≡ some (scalar own)) where
+      cast_to : (mode : Mir.Mode) (convert : Mir.Ty → Value → Option Value)
+          → NeedsWord (convert own)
+          → ((a : Value) → IsPlain (convert own a))
+          → Converts from (convert own)
+          → Computes
+              (λ regs. needs (operand regs word))
+              (λ regs. result (operand regs word))
+              (bind (cast_by context locals convert from to source) (gives_in mode))
+      cast_to mode convert takes_word is_plain converts =
+          rw is_scalar (converted from mode (convert own) takes_word is_plain converts)
+
+      pub evaluates_cast : Converts from (cast_value own) → OfOne (Mir.cast from to source)
+      evaluates_cast = cast_to Mir.strict cast_value (cast_needs own) (plain_cast own)
+
+      pub evaluates_truncation :
+          Converts from (truncated_value own) → OfOne (Mir.truncating_cast from to source)
+      evaluates_truncation =
+          cast_to Mir.strict truncated_value (truncated_needs own) (plain_truncated own)
+
+      pub evaluates_saturation :
+          Converts from (saturated_value own) → OfOne (Mir.saturating_cast from to source)
+      evaluates_saturation =
+          cast_to Mir.strict saturated_value (saturated_needs own) (plain_saturated own)
+
+      pub evaluates_rounding : (mode : Mir.Mode)
+          → Converts from (rounded_value mode own)
+          → OfOne (Mir.rounding_cast mode from to source)
+      evaluates_rounding mode =
+          cast_to mode (rounded_value mode) (rounded_needs mode own) (plain_nearest mode own)
+
+  -- ## Two and three operands
+
+  pub evaluates_binary :
+      (operator : Mir.BinaryOp) (ty : Mir.Ty) (left right : Mir.Operand) (first second : Word)
+      (needs : ℕ → ℕ → Bool) (result : ℕ → ℕ → ℕ)
+      → ReadsAs left first
+      → ReadsAs right second
+      → ((a b : Value) (x y : ℕ)
+          → has_type context a ty ≡ true
+          → (read context locals left ≡ some a) × (read context locals right ≡ some b)
+          → IsWordOf x a
+          → IsWordOf y b
+          → IsResult (needs x y) (result x y) (binary_value operator a b))
+      → Evaluates
+          (λ regs. needs (operand regs first) (operand regs second))
+          (λ regs. result (operand regs first) (operand regs second))
+          (Mir.binary operator ty left right)
+  evaluates_binary operator ty left right first second needs result has_left has_right operates =
+      let Goal =
+        Computes (λ regs. needs (operand regs first) (operand regs second))
+          λ regs. result (operand regs first) (operand regs second) in
+      let giving = gives_in (binary_mode operator) in
+      let finish : Value → Value → Option Action = λ a b. bind (binary_value operator a b) giving in
+      reading_as Goal tt left first has_left (λ a. bind (read context locals right) (finish a))
+        (later_needs (read context locals right) finish
+          λ b. then_needs (λ a. binary_value operator a b) giving (left_needs operator b))
+        ty
+        λ a is_typed is_read x is_first at_first.
+          unless_none Goal tt (read context locals right) (finish a) λ b found.
+            once_read Goal tt right second has_right (finish a)
+              (then_needs (binary_value operator a) giving (right_needs operator a)) b found
+              λ y is_second at_second.
+                computed _ _ (finish a b) (needs x y) (result x y)
+                  (then_gives (needs x y) (result x y) (binary_mode operator)
+                    (binary_value operator a b)
+                    (operates a b x y is_typed (is_read, found) is_first is_second))
+                  (plain_given (binary_mode operator) _ (plain_binary operator a b))
+                  λ regs shown. (ap₂ needs (at_first regs shown) (at_second regs shown),
+                    ap₂ result (at_first regs shown) (at_second regs shown))
+
+  pub evaluates_mul_add :
+      (mode : Mir.Mode) (ty : Mir.Ty) (left right addend : Mir.Operand) (first second third : Word)
+      (needs : ℕ → ℕ → ℕ → Bool) (result : ℕ → ℕ → ℕ → ℕ)
+      → ReadsAs left first × ReadsAs right second × ReadsAs addend third
+      → ((a b c : Value) (x y z : ℕ)
+          → has_type context a ty ≡ true
+          → IsWordOf x a × IsWordOf y b × IsWordOf z c
+          → IsResult (needs x y z) (result x y z) (mul_add_value mode a b c))
+      → Evaluates
+          (λ regs. needs (operand regs first) (operand regs second) (operand regs third))
+          (λ regs. result (operand regs first) (operand regs second) (operand regs third))
+          (Mir.mul_add mode ty left right addend)
+  evaluates_mul_add mode ty left right addend first second third needs result reads operates =
+      let Goal =
+        Computes (λ regs. needs (operand regs first) (operand regs second) (operand regs third))
+          λ regs. result (operand regs first) (operand regs second) (operand regs third) in
+      let finish : Value → Value → Value → Option Action =
+        λ a b c. bind (mul_add_value mode a b c) (gives_in mode) in
+      let last : Value → Value → Option Action =
+        λ a b. bind (read context locals addend) (finish a b) in
+      reading_as Goal tt left first reads.0 (λ a. bind (read context locals right) (last a))
+        (later_needs (read context locals right) last λ b.
+          later_needs (read context locals addend) (λ a. finish a b)
+            λ c.
+              then_needs (λ a. mul_add_value mode a b c) (gives_in mode)
+                (multiplier_needs mode b c))
+        ty
+        λ a is_typed _ x is_first at_first.
+          reading Goal tt right second reads.1 (last a)
+            (later_needs (read context locals addend) (λ b. finish a b)
+              λ c.
+                then_needs (λ b. mul_add_value mode a b c) (gives_in mode) (factor_needs mode a c))
+            λ b y is_second at_second.
+              reading Goal tt addend third reads.2 (finish a b)
+                (then_needs (mul_add_value mode a b) (gives_in mode) (addend_needs mode a b))
+                λ c z is_third at_third.
+                  computed _ _ (finish a b c) (needs x y z) (result x y z)
+                    (then_gives (needs x y z) (result x y z) mode (mul_add_value mode a b c)
+                      (operates a b c x y z is_typed (is_first, is_second, is_third)))
+                    (plain_given mode _ (plain_mul_add mode a b c))
+                    λ regs shown.
+                      rw (at_first regs shown, at_second regs shown, at_third regs shown)
+                        (refl, refl)

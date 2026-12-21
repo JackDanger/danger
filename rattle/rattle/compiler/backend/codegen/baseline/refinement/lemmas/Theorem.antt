@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's code and its thunk implement its MIR.
+--
+-- No code meets `FunctionCode` if the function uses a form whose fragment is `Never`, or a local
+-- whose type has `no_repr`. The backend refuses such a function.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.assembler.specs.Assembler use HasFragment
+from Rattle.assembler.specs.Lemmas.Running use the_processor
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Internal.Frame use Plan
+from Rattle.x64_refinement.specs.Internal.Startup use AnyThunk
+from Rattle.x64_refinement.specs.Internal.Statement use FunctionCode
+from Rattle.x64_refinement.specs.Lemmas.Activation use EndsCall, Host, runner_of
+from Rattle.x64_refinement.specs.Lemmas.Functions use direct_call_simulates
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Entered use HasOwnSymbols, IsPlanned
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Theorem use entered_thunk, thunk_simulates
+from RattleDenotation.Denotation use reserving
+from RattleDenotation.Operations use Invocation, for_frame, reserve
+use RattleDenotation.Program as Mir
+from RattleDenotation.Program use no_foreign_code
+from RattleFunction.Function use ImplementsOwn, IsExit, Simulation
+from RattleFunction.Operations use HasFaulted, at_builtin, resumed
+from RattleFunction.Processor use Processor, Setting, program_in
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Simulation use Reaches, State, arrives, by_step
+from RattleInstances.Thread use ThreadStep, reserves
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Thread use at_node
+from RattleTrees.Node use Node, fault
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node
+from std.Bool use Bool, true
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub weaken :
+    {processor : Processor} {setting : Setting} {start : State processor}
+    (Strong Weak : State processor → Type 0)
+    → ((now : State processor) → Strong now → Weak now)
+    → Simulation processor setting start Strong
+    → Simulation processor setting start Weak
+weaken _ _ implies it = record {
+  Invariant = it.Invariant;
+  at_start = it.at_start;
+  is_kept = λ now holds.
+      reaches_then 0 0
+        (λ next _ _ goal.
+          arrives (elim goal [
+            | inl is_done ↦ inl (implies next is_done)
+            | inr has_moved ↦ inr has_moved
+          ]))
+        (it.is_kept now holds) (omega only) (omega only);
+}
+
+mod _ {linked : Linked} (host : Host linked) (id : FunctionId) (plan : Plan) where
+  pub record HasThunk : Type 1 where
+    pub instantiates : Bool
+    pub has_code :
+        HasFragment linked
+          (linked.address (Symbol.Thunk id))
+          (AnyThunk host.linking.executable plan id instantiates)
+    pub has_symbols : instantiates ≡ true → HasOwnSymbols host id plan.f
+
+  pub record IsCompiledAs : Type 1 where
+    pub planned : IsPlanned host id plan
+    pub has_code : HasFragment linked (linked.address (Symbol.Function id)) (FunctionCode plan id)
+    pub thunk : host.linking.has_thunk id ≡ true → HasThunk
+
+pub compiled_implements : {linked : Linked} (host : Host linked) (id : FunctionId) (plan : Plan)
+    → IsCompiledAs host id plan
+    → ImplementsOwn (the_processor (runner_of host)) host.setting id
+compiled_implements {linked} host id plan compiled site start is_callee is_own is_entry =
+    by_way site.way refl
+  where
+    it : IsCompiledAs host site.callee.id plan
+    it = subst⁻¹ (λ own. IsCompiledAs host own plan) is_callee compiled
+
+    by_way : (way : ℕ)
+        → site.way ≡ way
+        → Simulation
+            (the_processor (runner_of host))
+            host.setting start
+            (IsExit (the_processor (runner_of host)) host.setting site start)
+    by_way zero is_direct =
+        weaken (EndsCall host plan.f site start) _ (λ _ ends. ends.0)
+          (direct_call_simulates host plan site start it.planned it.has_code is_direct is_entry)
+    by_way (suc zero) is_indirect =
+        let thunk = it.thunk (entered_thunk host site _ is_indirect is_entry.is_call.is_at) in
+        thunk_simulates host plan site start it.planned thunk.instantiates thunk.has_symbols
+          thunk.has_code it.has_code is_indirect is_entry
+    by_way (suc (suc _)) is_other = absurd (omega only (is_own, is_other))
+
+-- Calling a function that has no MIR faults, so any code will do.
+pub absent_implements : (processor : Processor) (setting : Setting) (id : FunctionId)
+    → setting.program.functions id ≡ none
+    → setting.program.foreign id ≡ no_foreign_code id
+    → ImplementsOwn processor setting id
+absent_implements processor setting id is_absent has_no_foreign site start is_callee _ is_entry =
+    let is_fault : Mir.enter setting.program
+          (Invocation.call site.callee site.arguments site.result_type)
+        ≡ reserving true for_frame (node fault) =
+      rw (is_callee, is_absent, ap (λ it. it site.arguments site.result_type) has_no_foreign) in
+    record {
+      Invariant = λ now. now.thread ≡ at_builtin (reserve for_frame) (λ _. node fault) site.callers;
+      at_start =
+          is_entry.has_entered
+          ∙ ap (λ tree. resumed tree site.callers) is_fault
+          ∙ ap (λ n. at_node n site.callers)
+              (root-node (Node.op (inl (reserve for_frame)) λ _. node fault));
+      is_kept = λ _ is_waiting.
+          by_step
+            (subst⁻¹
+              (λ thread. ThreadStep (program_in setting) thread (resumed (node fault) site.callers))
+              is_waiting (reserves for_frame (λ _. node fault) site.callers))
+            (Reaches.faults
+              (subst⁻¹ (λ n. HasFaulted (at_node n site.callers)) (root-node fault) tt));
+    }

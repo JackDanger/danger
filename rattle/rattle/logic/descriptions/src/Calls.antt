@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a call asks of its caller, and what a clause can ask about its own call.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from RattleDenotation.Operations use Builtin, abort
+from RattleDescriptions.Generics.Promise use IsPromised, depth_of, stages_of, terms_of
+from RattleLanguage.Syntax use user_abort
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, left_of, nil, right_of
+from RattleOwnership.Needs use Mark, Needs
+from RattleOwnership.Stage use Alive, AtMost, IsAlive, below, everything, up_to
+from RattleTriples.Fold use allowing, partial_fold
+from RattleTriples.Measure use
+    Cost, Depth, IsShallower, Measure, at_depth, bounded, no_calls, unbounded
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+-- A function may store any function of a lower rank, and call it at the depth of that rank.
+abbrev pub IsDeepEnough : (rank : ℕ) → Depth → Type 0
+IsDeepEnough rank depth = (lower : ℕ) → lower < rank → IsShallower (bounded 0 lower) depth
+
+pub no_rank : (depth : Depth) → IsDeepEnough 0 depth
+no_rank _ _ never = absurd (omega only never)
+
+-- The least that a caller must have.
+pub record Floor : Type 0 where
+  pub measure : Measure
+  -- The measure that a generic method needs, given that of its own bounds' methods.
+  pub generic : Cost
+  -- The lifetime that has to outlive the call.
+  pub during : Lifetime
+  -- In a call with a measure, the thread owes no wake-up at this level or below.
+  pub level : ℕ
+  -- The thread locals that are alive, in a total call.
+  pub alive : Alive
+  -- A total call through a pointer or a `dyn` goes to a shallower depth, and any other keeps it.
+  pub depth : Depth
+  -- The rank of the functions that may be called here.
+  pub rank : ℕ
+  pub is_deep : IsDeepEnough rank depth
+
+-- Which triple the caller wants. A function's clauses say for which arguments it has each.
+pub record Wanted : Type 0 where
+  pub is_total : Bool
+  -- The operations that the caller lets it do. `Fold.Allows` says which can be banned.
+  pub may : Builtin → Bool
+
+-- Only total code runs in a thread local's destructor.
+abbrev pub alive_for : (is_total : Bool) → Floor → Alive
+alive_for is_total floor = cond is_total floor.alive everything
+
+abbrev pub depth_for : (is_total : Bool) → Floor → Depth
+depth_for is_total floor = cond is_total floor.depth unbounded
+
+-- What a clause sees of a floor, which depends on whether the call is total.
+pub record Ambient : Type 0 where
+  pub alive : Alive
+  pub depth : Depth
+
+abbrev pub ambient_for : (is_total : Bool) → Floor → Ambient
+ambient_for is_total floor = record {
+  alive = alive_for is_total floor;
+  depth = depth_for is_total floor;
+}
+
+abbrev pub full_measure : Floor → Measure
+full_measure floor = at_depth floor.depth floor.measure
+
+-- Total code may allocate, and the heap's lock has level 0.
+abbrev pub needs_for : Wanted → Floor → Needs
+needs_for wanted floor = record {
+  fold =
+      allowing wanted.may
+        (record partial_fold { measure = cond wanted.is_total (some (full_measure floor)) none });
+  waits_below = cond wanted.is_total (suc floor.level) 0;
+  alive = alive_for wanted.is_total floor;
+}
+
+abbrev pub panic : Builtin
+panic = abort user_abort
+
+-- For witnesses that have no generic method.
+abbrev pub no_cost : Cost
+no_cost _ = no_calls
+
+-- What a caller wants, and what it has.
+pub record Asked : Type 0 where
+  pub wanted : Wanted
+  pub needs : Needs
+  pub during : Lifetime
+  pub lock_limit : ℕ
+  pub ambient : Ambient
+
+abbrev pub asked_at : Wanted → Floor → Asked
+asked_at wanted floor = record {
+  wanted = wanted;
+  needs = needs_for wanted floor;
+  during = floor.during;
+  lock_limit = suc floor.level;
+  ambient = ambient_for wanted.is_total floor;
+}
+
+-- What it takes to call the code behind a pointer, and whether that code has total triples.
+pub record Calling : Type 0 where
+  pub is_total : Bool
+  pub floor : Floor
+
+-- It asks only that these thread locals are alive.
+abbrev pub alive_floor : Alive → Floor
+alive_floor alive = record {
+  measure = no_calls;
+  generic = no_cost;
+  during = [];
+  level = 0;
+  alive = alive;
+  depth = bounded 0 0;
+  rank = 0;
+  is_deep = no_rank (bounded 0 0);
+}
+
+-- The default. A type that isn't `Send` names its thread.
+abbrev pub partial_calls : (during : Lifetime) → Calling
+partial_calls during = record {
+  is_total = false;
+  floor = record (alive_floor (below 0)) { during = during };
+}
+
+-- What a clause can name besides the arguments.
+pub record ThisCall : Type 0 where
+  pub ends : Ends
+  -- A total call may wait for any lock below this level.
+  pub lock_limit : ℕ
+  -- The call may use these thread locals.
+  pub alive : Alive
+  -- A total call may go through stored code that ends at a shallower depth.
+  pub depth : Depth
+
+-- For a `total_if` that says which thread locals the call uses.
+abbrev pub AreAlive : (stages : List ℕ) → ThisCall → Type 0
+AreAlive [] _ = Unit {0}
+AreAlive [ only ] this = IsAlive only this.alive
+AreAlive (first ∷ rest) this = IsAlive first this.alive × AreAlive rest this
+
+-- For a `total_if`: the call may use a thread local whose destructor takes a lock of this level.
+abbrev pub MayLockAtExit : (level : ℕ) → ThisCall → Type 0
+MayLockAtExit level this = AtMost (up_to level) this.alive.exit_level
+
+-- How the first argument is passed.
+pub data Receiver : Type 0 where
+  as_a_value : Receiver
+  -- In a place, which the callee leaves empty. A drop's may be pinned.
+  in_place : (may_be_pinned : Bool) → Receiver
+
+abbrev pub part_for : Receiver → (mark : Model) → Model
+part_for as_a_value mark = left_of mark
+part_for (in_place false) mark = left_of (right_of mark)
+part_for (in_place true) mark = right_of (right_of mark)
+
+-- The promises are the tag's mark, which is its left half.
+abbrev pub promise_for : Receiver → (tag : Model) → Model
+promise_for how tag = part_for how (left_of tag)
+
+-- What a total caller shows.
+pub record EndsBelow (promise state : Model) (this : ThisCall) : Type 0 where
+  pub is_promised : IsPromised promise state
+  pub depth : IsShallower (depth_of promise) this.depth
+  pub locks : (terms_of promise).level < this.lock_limit
+  pub alive : AtMost (stages_of promise) this.alive.stages
+
+abbrev pub CallsEnd : ThisCall → Ends × Model → Type 0
+CallsEnd this object = EndsBelow (promise_for as_a_value (left_of object.1)) nil this
+
+abbrev pub DropEnds : ThisCall → Ends × Model → Type 0
+DropEnds this object =
+    EndsBelow (promise_for (in_place true) (left_of object.1)) (right_of object.1) this
+
+-- The markers that a `dyn` lists. Its hidden type has them.
+abbrev pub listing : (is_send is_sync : Bool) → Mark
+listing is_send is_sync = record { is_send = is_send; is_sync = is_sync }

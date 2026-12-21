@@ -1,0 +1,762 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Weak`: today's machine with relaxed atomics and C11 fences beside it (Danger's
+-- docs/proof-track.md, "Placement: a machine beside today's").
+
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Operations use
+    AtomicOp, Invocation, Request, atomic, atomic_store, call, fence, on_world, spawn, swap, update,
+    wait
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Bytes use Bytes, overwrite, range, read_number
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use FunctionId, acquire_release, seq_cst
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Pointer, Value, uninit
+from RattleMachine.History use
+    AccessId, Message, View, insert_message, join, learn, message_at_age, messages_at,
+    record_access, set_messages, view_if
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, Steps, awaken, calls_platform, cleans_up, exhausts, faulted, first_step,
+    halted, halts, is_asleep, misuses_platform, moves, no_steps, pauses, performs, running, schedules,
+    spawn_fails, spawns, violates, wakes_up
+from RattleMachine.Thread use
+    Caller, Computation, Thread, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use
+    RequestChoice, World, access_at, atomic_answer, latest_writes, may_write, needs_a_number, perform,
+    reads, written
+from RattleMemory.Memory use ThreadId, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleTrees.Node use op, ret
+from RattleTrees.Tree use root
+from native.Bool use eqb, leb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data FenceKind : Type 0 where
+  acquire_fence : FenceKind
+  release_fence : FenceKind
+  acquire_release_fence : FenceKind
+  seq_cst_fence : FenceKind
+
+pub data Relaxing : Type 0 where
+  relaxed_access : Relaxing
+  relaxed_fence : FenceKind → Relaxing
+
+-- What `Weak` adds to `World`. `observed` holds only what `views` may lack.
+pub record Extra : Type 0 where
+  pub observed : ThreadId → View
+  pub released : ThreadId → View
+  pub released_coherence : ThreadId → View
+  pub pending : ThreadId → View
+  pub pending_coherence : ThreadId → View
+  pub coherence : AccessId → View  -- each message's coherence part, by its access
+  pub fenced_coherence : View
+  pub relaxed_depth : ThreadId → Option ℕ  -- how many callers a relaxing callee's frame has
+
+abbrev pub no_extra : Extra
+no_extra = record {
+  observed = λ _ _. false;
+  released = λ _ _. false;
+  released_coherence = λ _ _. false;
+  pending = λ _ _. false;
+  pending_coherence = λ _ _. false;
+  coherence = λ _ _. false;
+  fenced_coherence = λ _. false;
+  relaxed_depth = λ _. none;
+}
+
+pub data WeakState : Type 0 where
+  weak_running : List Thread → World → Extra → WeakState
+  weak_halted : Outcome → List Event → WeakState
+
+abbrev pub lift : State → Extra → WeakState
+lift (running threads world) extra = weak_running threads world extra
+lift (halted outcome trace) _ = weak_halted outcome trace
+
+abbrev pub gain : ThreadId → View → (ThreadId → View) → ThreadId → View
+gain me view views id = cond (eqb id me) (join view (views id)) (views id)
+
+abbrev pub replace : ThreadId → View → (ThreadId → View) → ThreadId → View
+replace me view views id = cond (eqb id me) view (views id)
+
+abbrev pub nothing : View
+nothing _ = false
+
+-- A message's view holds its own access, unless it is the made-up oldest one. That one has access
+-- 0, the number of a real write, and enters the history when a write is inserted before it, so a
+-- read of it observes nothing.
+abbrev pub is_real : Message → Bool
+is_real message = message.view message.access
+
+abbrev pub coherence_of : Extra → Option Message → View
+coherence_of extra none = nothing
+coherence_of extra (some message) = view_if (is_real message) (extra.coherence message.access)
+
+abbrev pub access_of : Option Message → View
+access_of none = nothing
+access_of (some message) = view_if (is_real message) (eqb message.access)
+
+-- The message a request reads, found again in the state before it.
+abbrev pub message_read : World → Pointer → (size age : ℕ) → Option Message
+message_read world pointer size age =
+    bind (access_at pointer size false true) λ it. get_elem? (world.history.messages it.location) age
+
+abbrev pub passed_over : (request : Request) → RequestChoice request → World → List Message
+passed_over (atomic _ _ pointer size) age world = latest_writes world pointer size age
+passed_over (wait pointer _ _) age world = latest_writes world pointer 4 age
+passed_over _ _ _ = []
+
+abbrev pub unobserved : Extra → ThreadId → List Message → Bool
+unobserved extra me messages = all (λ (message : Message). not (extra.observed me message.access)) messages
+
+abbrev pub read_by : (request : Request) → RequestChoice request → World → Option Message
+read_by (atomic _ o pointer size) age world = cond (reads o) (message_read world pointer size age) none
+read_by _ _ _ = none
+
+abbrev pub written_number : Request → World → Option ℕ
+written_number (atomic _ o _ _) world = cond (may_write o) (some (length world.history.accesses)) none
+written_number _ _ = none
+
+abbrev pub set_coherence : Option ℕ → View → (AccessId → View) → AccessId → View
+set_coherence none _ coherence access = coherence access
+set_coherence (some number) view coherence access = cond (eqb access number) view (coherence access)
+
+-- Whether a request gains or publishes as a fence does, on the coherence side, as today's `SeqCst`
+-- requests and `fence` do with views. Whether a conditional write wrote is in its answer, so it
+-- publishes nothing here: `fenced_coherence` is then smaller, and the check it feeds weaker.
+abbrev pub always_writes : AtomicOp → Bool
+always_writes (atomic_store _) = true
+always_writes (swap _) = true
+always_writes (update _) = true
+always_writes _ = false
+
+abbrev pub gains_fenced : Request → Bool
+gains_fenced (atomic seq_cst o _ _) = reads o
+gains_fenced fence = true
+gains_fenced _ = false
+
+abbrev pub publishes_fenced : Request → Bool
+publishes_fenced (atomic seq_cst o _ _) = always_writes o
+publishes_fenced fence = true
+publishes_fenced _ = false
+
+-- A request that today's machine has: a read joins its message's coherence part, a write's message
+-- gets the writer's `observed`, and a `SeqCst` request or `fence` gains and publishes the coherence
+-- twin of `fenced`.
+abbrev pub after_request : ThreadId → (request : Request) → RequestChoice request → World → Extra → Extra
+after_request me request choice world extra = record extra {
+  observed =
+      gain me
+        (join (coherence_of extra (read_by request choice world))
+          (view_if (gains_fenced request) extra.fenced_coherence))
+        extra.observed;
+  coherence = set_coherence (written_number request world) (extra.observed me) extra.coherence;
+  fenced_coherence =
+      join (view_if (publishes_fenced request) (extra.observed me)) extra.fenced_coherence;
+}
+
+abbrev pub is_relaxable : Request → Bool
+is_relaxable (atomic acquire_release _ _ _) = true
+is_relaxable _ = false
+
+abbrev pub depth_says : Option ℕ → ℕ → Bool → Bool
+depth_says none _ _ = false
+depth_says (some depth) callers relaxable = eqb depth callers && relaxable
+
+-- Inside a relaxing callee's own frame, its `acquire_release` intrinsic takes the relaxed step.
+abbrev pub relaxed_here : Extra → ThreadId → List Caller → Request → Bool
+relaxed_here extra me callers request = depth_says (extra.relaxed_depth me) (length callers) (is_relaxable request)
+
+abbrev pub settle : ℕ → Option ℕ → Option ℕ
+settle _ none = none
+settle callers (some depth) = cond (leb depth callers) (some depth) none
+
+abbrev pub leave : ThreadId → ℕ → Extra → Extra
+leave me callers extra = record extra {
+  relaxed_depth = λ id. cond (eqb id me) (settle callers (extra.relaxed_depth me)) (extra.relaxed_depth id);
+}
+
+abbrev pub enter_relaxed : ThreadId → ℕ → Extra → Extra
+enter_relaxed me depth extra = record extra {
+  relaxed_depth = λ id. cond (eqb id me) (some depth) (extra.relaxed_depth id);
+}
+
+abbrev pub acquiring : ThreadId → World × Extra → World × Extra
+acquiring me state = (
+    record state.0 { history = learn me (state.1.pending me) state.0.history },
+    record state.1 {
+      observed = gain me (state.1.pending_coherence me) state.1.observed;
+      pending = replace me nothing state.1.pending;
+      pending_coherence = replace me nothing state.1.pending_coherence;
+    })
+
+abbrev pub releasing : ThreadId → World × Extra → World × Extra
+releasing me state = (state.0, record state.1 {
+  released = replace me (state.0.history.views me) state.1.released;
+  released_coherence = replace me (state.1.observed me) state.1.released_coherence;
+})
+
+abbrev pub fence_step : FenceKind → ThreadId → World × Extra → World × Extra
+fence_step acquire_fence me state = acquiring me state
+fence_step release_fence me state = releasing me state
+fence_step acquire_release_fence me state = releasing me (acquiring me state)
+-- `seq_cst_fence`'s body, a `SeqCst` swap, then does today's `after_fence` and its coherence twin.
+fence_step seq_cst_fence me state = releasing me (acquiring me state)
+
+mod _ (target : Target) (me : ThreadId) where
+  -- `perform_atomic` without learning the message's view. The read joins the message into
+  -- `observed` and its view into `pending`; a write's message carries `released`.
+  abbrev pub perform_relaxed :
+      Extra → (o : AtomicOp) → Pointer → (size age : ℕ) → World → Result (Bytes × (World × Extra))
+  perform_relaxed extra o pointer size age world = do
+    current ← load_bytes world.memory pointer size size
+    as_read ← required (access_at pointer size false true)
+    let messages = messages_at as_read.location current world.history
+    found ← message_at_age (join (world.history.views me) (extra.observed me)) age messages
+    require (not (needs_a_number o) || is_some (read_number target.endianness size found.bytes))
+    let real = get_elem? (world.history.messages as_read.location) age
+    let read_view = cond (reads o) found.view nothing
+    let read_coherence = cond (reads o) (coherence_of extra real) nothing
+    let after_read : Extra = record extra {
+      observed = gain me (join (cond (reads o) (access_of real) nothing) read_coherence) extra.observed;
+      pending = gain me read_view extra.pending;
+      pending_coherence = gain me read_coherence extra.pending_coherence;
+    }
+    _ ← cond (may_write o) (store_bytes world.memory pointer size size current) (done world.memory)
+    elim (written target.endianness o size found.bytes) [
+      | none ↦ do
+        history ← record_access me as_read world.history
+        done (found.bytes, (record world { history = history }, after_read))
+      | some bytes ↦ do
+        _ ← insert_message found age messages
+        history ← record_access me (record as_read { writes = true }) world.history
+        let number = length world.history.accesses
+        let new : Message = record {
+          access = number;
+          bytes = overwrite (range 0 size) bytes λ _. uninit;
+          view = join (eqb number) (join (extra.released me) read_view);
+          is_update = reads o;
+        }
+        inserted ← insert_message new age messages
+        memory ← store_bytes world.memory pointer size size (cond (eqb age 0) bytes current)
+        done (found.bytes,
+            (record world { memory = memory; history = set_messages as_read.location inserted history },
+              record after_read {
+                coherence = set_coherence (some number) (join (extra.released_coherence me) read_coherence)
+                  extra.coherence;
+              }))
+    ]
+
+abbrev pub is_ordinary : {program : Program} {threads : List Thread} {world : World} {me : ThreadId}
+    {thread : Thread} {after : State} → StepBy program threads world me thread after → Bool
+is_ordinary (moves (calls _ _ _)) = false
+is_ordinary (moves (returns _ _ _)) = false
+is_ordinary (performs _ _ _ _ _ _ _) = false
+is_ordinary (violates _ _ _ _ _) = false
+is_ordinary (spawns _ _ _) = false
+is_ordinary _ = true
+
+pub data WeakStepBy (program : Program) (relaxing : FunctionId → Option Relaxing) (threads : List Thread)
+    (world : World) (extra : Extra) (me : ThreadId) : Thread → WeakState → Type 0 where
+  -- Today's steps that touch neither atomics, calls, returns nor spawns.
+  w_lifts : {thread : Thread} {after : State} (step : StepBy program threads world me thread after)
+      → is_ordinary step ≡ true
+      → WeakStepBy program relaxing threads world extra me thread (lift after extra)
+  w_calls :
+      (callee : Callee) (arguments : List Value) (result : Concrete) (next : Caller) (callers : List Caller)
+      → relaxing callee.id ≡ none
+      → WeakStepBy program relaxing threads world extra me
+          (at_node (op (inr (call callee arguments result)) next) callers)
+          (weak_running
+            (set threads me (at_node (root (enter program (call callee arguments result))) (next ∷ callers)))
+            world extra)
+  w_calls_relaxed :
+      (callee : Callee) (arguments : List Value) (result : Concrete) (next : Caller) (callers : List Caller)
+      → relaxing callee.id ≡ some relaxed_access
+      → WeakStepBy program relaxing threads world extra me
+          (at_node (op (inr (call callee arguments result)) next) callers)
+          (weak_running
+            (set threads me (at_node (root (enter program (call callee arguments result))) (next ∷ callers)))
+            world (enter_relaxed me (suc (length callers)) extra))
+  -- A fence function takes its fence as it is entered, and then runs its body as today's machine
+  -- does, so that the two machines take the same steps and number the same accesses.
+  w_fences :
+      (callee : Callee) (arguments : List Value) (result : Concrete) (next : Caller) (callers : List Caller)
+      (kind : FenceKind)
+      → relaxing callee.id ≡ some (relaxed_fence kind)
+      → WeakStepBy program relaxing threads world extra me
+          (at_node (op (inr (call callee arguments result)) next) callers)
+          (weak_running
+            (set threads me (at_node (root (enter program (call callee arguments result))) (next ∷ callers)))
+            (fence_step kind me (world, extra)).0 (fence_step kind me (world, extra)).1)
+  w_returns : (value : Value) (caller : Caller) (callers : List Caller)
+      → WeakStepBy program relaxing threads world extra me
+          (at_node (ret value) (caller ∷ callers))
+          (weak_running (set threads me (at_node (root (caller value)) callers)) world
+            (leave me (length callers) extra))
+  -- A request today's machine has, after the check that it passes over nothing in `observed`.
+  w_performs :
+      (request : Request) (next : _ → Computation) (callers : List Caller)
+      (choice : RequestChoice request) (answer : _) (after : World)
+      → relaxed_here extra me callers request ≡ false
+      → unobserved extra me (passed_over request choice world) ≡ true
+      → perform program.declarations.target me request choice world ≡ done (answer, after)
+      → WeakStepBy program relaxing threads world extra me
+          (at_node (op (inl (on_world request)) next) callers)
+          (weak_running (set threads me (at_node (root (next answer)) callers)) after
+            (after_request me request choice world extra))
+  w_violates :
+      (request : Request) (next : _ → Computation) (callers : List Caller) (choice : RequestChoice request)
+      → relaxed_here extra me callers request ≡ false
+      → unobserved extra me (passed_over request choice world) ≡ true
+      → perform program.declarations.target me request choice world ≡ undefined
+      → WeakStepBy program relaxing threads world extra me
+          (at_node (op (inl (on_world request)) next) callers)
+          (weak_halted faulted world.trace)
+  w_relaxed :
+      (o : AtomicOp) (pointer : Pointer) (size : ℕ) (next : _ → Computation) (callers : List Caller)
+      (age : ℕ) (answer : Bytes) (after : World) (after_extra : Extra)
+      → relaxed_here extra me callers (atomic acquire_release o pointer size) ≡ true
+      → perform_relaxed program.declarations.target me extra o pointer size age world
+        ≡ done (answer, (after, after_extra))
+      → WeakStepBy program relaxing threads world extra me
+          (at_node (op (inl (on_world (atomic acquire_release o pointer size))) next) callers)
+          (weak_running (set threads me (at_node (root (next (atomic_answer o answer))) callers)) after after_extra)
+  w_relaxed_violates :
+      (o : AtomicOp) (pointer : Pointer) (size : ℕ) (next : _ → Computation) (callers : List Caller) (age : ℕ)
+      → relaxed_here extra me callers (atomic acquire_release o pointer size) ≡ true
+      → perform_relaxed program.declarations.target me extra o pointer size age world ≡ undefined
+      → WeakStepBy program relaxing threads world extra me
+          (at_node (op (inl (on_world (atomic acquire_release o pointer size))) next) callers)
+          (weak_halted faulted world.trace)
+  -- The new thread has seen and observed all that its parent has.
+  w_spawns :
+      {stack_size : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      → WeakStepBy program relaxing threads world extra me
+          (at_node (op (inl (spawn invocation stack_size)) next) callers)
+          (weak_running
+            (set threads me (at_node (root (next true)) callers) ++ [ new_thread invocation ])
+            (record world { history = learn (length threads) (world.history.views me) world.history })
+            (record extra { observed = gain (length threads) (extra.observed me) extra.observed }))
+
+pub data WeakStep (program : Program) (relaxing : FunctionId → Option Relaxing) : WeakState → WeakState → Type 0 where
+  weak_schedules :
+      (threads : List Thread) (world : World) (extra : Extra) (me : ThreadId) (thread : Thread) {after : WeakState}
+      → get_elem? threads me ≡ some thread
+      → is_asleep world me ≡ false
+      → WeakStepBy program relaxing threads world extra me thread after
+      → WeakStep program relaxing (weak_running threads world extra) after
+  weak_wakes_up : (threads : List Thread) (world : World) (extra : Extra) (id : ThreadId)
+      → is_asleep world id ≡ true
+      → WeakStep program relaxing (weak_running threads world extra) (weak_running threads (awaken id world) extra)
+  weak_pauses : (state : WeakState) → WeakStep program relaxing state state
+
+pub data WeakSteps (program : Program) (relaxing : FunctionId → Option Relaxing) : WeakState → WeakState → Type 0 where
+  weak_no_steps : (a : WeakState) → WeakSteps program relaxing a a
+  weak_first_step : {a b c : WeakState} → WeakStep program relaxing a b → WeakSteps program relaxing b c
+      → WeakSteps program relaxing a c
+
+abbrev pub nothing_relaxes : FunctionId → Option Relaxing
+nothing_relaxes _ = none
+
+-- Theorem 1. While nothing relaxes, `Extra` stays empty, so `observed ⊆ views`, `released ⊆ views`
+-- and `pending = ∅`, and no thread is inside a relaxing callee.
+pub record Empty (extra : Extra) : Type 0 where
+  pub no_observed : (id : ThreadId) (access : AccessId) → extra.observed id access ≡ false
+  pub no_released : (id : ThreadId) (access : AccessId) → extra.released id access ≡ false
+  pub no_released_coherence : (id : ThreadId) (access : AccessId) → extra.released_coherence id access ≡ false
+  pub no_pending : (id : ThreadId) (access : AccessId) → extra.pending id access ≡ false
+  pub no_pending_coherence : (id : ThreadId) (access : AccessId) → extra.pending_coherence id access ≡ false
+  pub no_coherence : (number access : AccessId) → extra.coherence number access ≡ false
+  pub no_fenced_coherence : (access : AccessId) → extra.fenced_coherence access ≡ false
+  pub no_depth : (id : ThreadId) → extra.relaxed_depth id ≡ none
+
+pub no_extra_is_empty : Empty no_extra
+no_extra_is_empty = record {
+  no_observed = λ _ _. refl;
+  no_released = λ _ _. refl;
+  no_released_coherence = λ _ _. refl;
+  no_pending = λ _ _. refl;
+  no_pending_coherence = λ _ _. refl;
+  no_coherence = λ _ _. refl;
+  no_fenced_coherence = λ _. refl;
+  no_depth = λ _. refl;
+}
+
+pub data Matches : WeakState → State → Type 0 where
+  matches_running : {threads : List Thread} {world : World} {extra : Extra} → Empty extra
+      → Matches (weak_running threads world extra) (running threads world)
+  matches_halted : {outcome : Outcome} {trace : List Event} → Matches (weak_halted outcome trace) (halted outcome trace)
+
+pub lift_matches : (state : State) (extra : Extra) → Empty extra → Matches (lift state extra) state
+lift_matches (running threads world) extra empty = matches_running empty
+lift_matches (halted outcome trace) extra empty = matches_halted
+
+pub and_false : (a b : Bool) → b ≡ false → a && b ≡ false
+and_false false _ _ = refl
+and_false true _ b_false = b_false
+
+pub or_false : (a b : Bool) → a ≡ false → b ≡ false → a || b ≡ false
+or_false false false _ _ = refl
+or_false true _ a_false _ = a_false
+or_false false true _ b_false = b_false
+
+pub cond_false : {A : Type 0} (c : Bool) (x y : A → Bool) (a : A) → x a ≡ false → y a ≡ false → cond c x y a ≡ false
+cond_false true x y a x_false y_false = x_false
+cond_false false x y a x_false y_false = y_false
+
+pub gain_nothing : (me : ThreadId) (view : View) (views : ThreadId → View)
+    → ((access : AccessId) → view access ≡ false) → ((id : ThreadId) (access : AccessId) → views id access ≡ false)
+    → (id : ThreadId) (access : AccessId) → gain me view views id access ≡ false
+gain_nothing me view views no_view no_views id access =
+    cond_false (eqb id me) (join view (views id)) (views id) access
+      (or_false (view access) (views id access) (no_view access) (no_views id access)) (no_views id access)
+
+pub coherence_of_nothing : (extra : Extra) → Empty extra → (found : Option Message) (access : AccessId)
+    → coherence_of extra found access ≡ false
+coherence_of_nothing extra empty none access = refl
+coherence_of_nothing extra empty (some message) access =
+    and_false (is_real message) _ (empty.no_coherence message.access access)
+
+pub set_coherence_nothing : (number : Option ℕ) (view : View) (coherence : AccessId → View)
+    → ((access : AccessId) → view access ≡ false) → ((n access : AccessId) → coherence n access ≡ false)
+    → (n access : AccessId) → set_coherence number view coherence n access ≡ false
+set_coherence_nothing none view coherence no_view no_coherence n access = no_coherence n access
+set_coherence_nothing (some number) view coherence no_view no_coherence n access =
+    cond_false (eqb n number) view (coherence n) access (no_view access) (no_coherence n access)
+
+pub after_request_empty : (me : ThreadId) (request : Request) (choice : RequestChoice request) (world : World)
+    (extra : Extra) → Empty extra → Empty (after_request me request choice world extra)
+after_request_empty me request choice world extra empty = record {
+  no_observed =
+      gain_nothing me
+        (join (coherence_of extra (read_by request choice world))
+          (view_if (gains_fenced request) extra.fenced_coherence))
+        extra.observed
+        (λ access.
+          or_false _ _ (coherence_of_nothing extra empty (read_by request choice world) access)
+            (and_false (gains_fenced request) _ (empty.no_fenced_coherence access)))
+        empty.no_observed;
+  no_released = empty.no_released;
+  no_released_coherence = empty.no_released_coherence;
+  no_pending = empty.no_pending;
+  no_pending_coherence = empty.no_pending_coherence;
+  no_coherence = set_coherence_nothing (written_number request world) (extra.observed me) extra.coherence
+    (empty.no_observed me) empty.no_coherence;
+  no_fenced_coherence = λ access.
+      or_false _ _ (and_false (publishes_fenced request) _ (empty.no_observed me access))
+        (empty.no_fenced_coherence access);
+  no_depth = empty.no_depth;
+}
+
+pub settle_nothing : (callers : ℕ) (depth : Option ℕ) → depth ≡ none → settle callers depth ≡ none
+settle_nothing callers depth is_none = subst (λ d. settle callers d ≡ none) (sym is_none) refl
+
+pub cond_none : (c : Bool) (x y : Option ℕ) → x ≡ none → y ≡ none → cond c x y ≡ none
+cond_none true x y x_none y_none = x_none
+cond_none false x y x_none y_none = y_none
+
+pub leave_empty : (me : ThreadId) (callers : ℕ) (extra : Extra) → Empty extra → Empty (leave me callers extra)
+leave_empty me callers extra empty = record {
+  no_observed = empty.no_observed;
+  no_released = empty.no_released;
+  no_released_coherence = empty.no_released_coherence;
+  no_pending = empty.no_pending;
+  no_pending_coherence = empty.no_pending_coherence;
+  no_coherence = empty.no_coherence;
+  no_fenced_coherence = empty.no_fenced_coherence;
+  no_depth = λ id. cond_none (eqb id me) (settle callers (extra.relaxed_depth me)) (extra.relaxed_depth id)
+    (settle_nothing callers (extra.relaxed_depth me) (empty.no_depth me)) (empty.no_depth id);
+}
+
+pub spawn_empty : (me child : ThreadId) (extra : Extra) → Empty extra
+    → Empty (record extra { observed = gain child (extra.observed me) extra.observed })
+spawn_empty me child extra empty = record {
+  no_observed = gain_nothing child (extra.observed me) extra.observed (empty.no_observed me) empty.no_observed;
+  no_released = empty.no_released;
+  no_released_coherence = empty.no_released_coherence;
+  no_pending = empty.no_pending;
+  no_pending_coherence = empty.no_pending_coherence;
+  no_coherence = empty.no_coherence;
+  no_fenced_coherence = empty.no_fenced_coherence;
+  no_depth = empty.no_depth;
+}
+
+pub not_relaxed_here : (extra : Extra) → Empty extra → (me : ThreadId) (callers : List Caller) (request : Request)
+    → relaxed_here extra me callers request ≡ false
+not_relaxed_here extra empty me callers request =
+    subst (λ d. depth_says d (length callers) (is_relaxable request) ≡ false) (sym (empty.no_depth me)) refl
+
+pub nothing_observed : (extra : Extra) → Empty extra → (me : ThreadId) (messages : List Message)
+    → unobserved extra me messages ≡ true
+nothing_observed extra empty me [] = refl
+nothing_observed extra empty me (first ∷ rest) =
+    subst (λ b. not b && unobserved extra me rest ≡ true) (sym (empty.no_observed me first.access))
+      (nothing_observed extra empty me rest)
+
+mod _ (program : Program) where
+
+  pub lifted :
+      (threads : List Thread) (world : World) (extra : Extra) (me : ThreadId) (thread : Thread) (after : State)
+      → Empty extra → (step : StepBy program threads world me thread after) → is_ordinary step ≡ true
+      → (s : WeakState) × Matches s after × WeakStepBy program nothing_relaxes threads world extra me thread s
+  lifted threads world extra me thread after empty step ordinary =
+      (lift after extra, lift_matches after extra empty, w_lifts step ordinary)
+
+  pub weak_by_from_today :
+      (threads : List Thread) (world : World) (extra : Extra) (me : ThreadId) (thread : Thread) (after : State)
+      → Empty extra → StepBy program threads world me thread after
+      → (s : WeakState) × Matches s after × WeakStepBy program nothing_relaxes threads world extra me thread s
+  weak_by_from_today threads world extra me _ _ empty (moves (chooses arity next callers choice)) =
+      lifted threads world extra me _ _ empty (moves (chooses arity next callers choice)) refl
+  weak_by_from_today threads world extra me _ _ empty (moves (reserves room next callers)) =
+      lifted threads world extra me _ _ empty (moves (reserves room next callers)) refl
+  weak_by_from_today threads world extra me _ _ empty (moves (calls (call callee arguments result) next callers)) =
+      (_, matches_running empty, w_calls callee arguments result next callers refl)
+  weak_by_from_today threads world extra me _ _ empty (moves (returns value caller callers)) =
+      (_, matches_running (leave_empty me (length callers) extra empty), w_returns value caller callers)
+  weak_by_from_today threads world extra me _ _ empty (halts thread outcome ends) =
+      lifted threads world extra me _ _ empty (halts thread outcome ends) refl
+  weak_by_from_today threads world extra me _ _ empty (performs request next callers choice answer after done_it) =
+      (_, matches_running (after_request_empty me request choice world extra empty),
+        w_performs request next callers choice answer after (not_relaxed_here extra empty me callers request)
+          (nothing_observed extra empty me (passed_over request choice world)) done_it)
+  weak_by_from_today threads world extra me _ _ empty (violates request next callers choice faults) =
+      (_, matches_halted,
+        w_violates request next callers choice (not_relaxed_here extra empty me callers request)
+          (nothing_observed extra empty me (passed_over request choice world)) faults)
+  weak_by_from_today threads world extra me _ _ empty (calls_platform name operands next callers junk it after started) =
+      lifted threads world extra me _ _ empty (calls_platform name operands next callers junk it after started) refl
+  weak_by_from_today threads world extra me _ _ empty (misuses_platform name operands next callers junk refused) =
+      lifted threads world extra me _ _ empty (misuses_platform name operands next callers junk refused) refl
+  weak_by_from_today threads world extra me _ _ empty (exhausts thread runs) =
+      lifted threads world extra me _ _ empty (exhausts thread runs) refl
+  weak_by_from_today threads world extra me _ _ empty (cleans_up value id o found) =
+      lifted threads world extra me _ _ empty (cleans_up value id o found) refl
+  weak_by_from_today threads world extra me _ _ empty (spawns invocation next callers) =
+      (_, matches_running (spawn_empty me (length threads) extra empty), w_spawns invocation next callers)
+  weak_by_from_today threads world extra me _ _ empty (spawn_fails invocation next callers) =
+      lifted threads world extra me _ _ empty (spawn_fails invocation next callers) refl
+
+  pub today_by_from_weak :
+      (threads : List Thread) (world : World) (extra : Extra) (me : ThreadId) (thread : Thread) (s : WeakState)
+      → Empty extra → WeakStepBy program nothing_relaxes threads world extra me thread s
+      → (after : State) × Matches s after × StepBy program threads world me thread after
+  today_by_from_weak threads world extra me _ _ empty (w_lifts {after = after} step ordinary) =
+      (after, lift_matches after extra empty, step)
+  today_by_from_weak threads world extra me _ _ empty (w_calls callee arguments result next callers unrelaxed) =
+      (_, matches_running empty, moves (calls (call callee arguments result) next callers))
+  today_by_from_weak threads world extra me _ _ empty (w_calls_relaxed callee arguments result next callers relaxing) =
+      absurd (none-ne-some relaxed_access relaxing)
+  today_by_from_weak threads world extra me _ _ empty (w_fences callee arguments result next callers kind relaxing) =
+      absurd (none-ne-some (relaxed_fence kind) relaxing)
+  today_by_from_weak threads world extra me _ _ empty (w_returns value caller callers) =
+      (_, matches_running (leave_empty me (length callers) extra empty), moves (returns value caller callers))
+  today_by_from_weak threads world extra me _ _ empty (w_performs request next callers choice answer after here seen done_it) =
+      (_, matches_running (after_request_empty me request choice world extra empty),
+        performs request next callers choice answer after done_it)
+  today_by_from_weak threads world extra me _ _ empty (w_violates request next callers choice here seen faults) =
+      (_, matches_halted, violates request next callers choice faults)
+  today_by_from_weak threads world extra me _ _ empty (w_relaxed o pointer size next callers age answer after after_extra here done_it) =
+      absurd (false≢true (sym (not_relaxed_here extra empty me callers (atomic acquire_release o pointer size)) ∙ here))
+  today_by_from_weak threads world extra me _ _ empty (w_relaxed_violates o pointer size next callers age here faults) =
+      absurd (false≢true (sym (not_relaxed_here extra empty me callers (atomic acquire_release o pointer size)) ∙ here))
+  today_by_from_weak threads world extra me _ _ empty (w_spawns invocation next callers) =
+      (_, matches_running (spawn_empty me (length threads) extra empty), spawns invocation next callers)
+
+  pub weak_step_from_today : (a b : State) (s : WeakState) → Step program a b → Matches s a
+      → (t : WeakState) × Matches t b × WeakStep program nothing_relaxes s t
+  weak_step_from_today _ _ _ (schedules threads world me thread found awake by) (matches_running {extra = extra} empty) =
+      let it = weak_by_from_today threads world extra me thread _ empty by in
+      (it.0, it.1, weak_schedules threads world extra me thread found awake it.2)
+  weak_step_from_today _ _ _ (wakes_up threads world id asleep) (matches_running {extra = extra} empty) =
+      (_, matches_running empty, weak_wakes_up threads world extra id asleep)
+  weak_step_from_today _ _ s (pauses state) matches = (s, matches, weak_pauses s)
+
+  pub today_step_from_weak : (s t : WeakState) (a : State) → WeakStep program nothing_relaxes s t → Matches s a
+      → (b : State) × Matches t b × Step program a b
+  today_step_from_weak _ _ _ (weak_schedules threads world extra me thread found awake by) (matches_running empty) =
+      let it = today_by_from_weak threads world extra me thread _ empty by in
+      (it.0, it.1, schedules threads world me thread found awake it.2)
+  today_step_from_weak _ _ _ (weak_wakes_up threads world extra id asleep) (matches_running empty) =
+      (_, matches_running empty, wakes_up threads world id asleep)
+  today_step_from_weak _ _ a (weak_pauses state) matches = (a, matches, pauses a)
+
+  -- Theorem 1, one way: each run of today's machine is a run of `Weak` when nothing relaxes.
+  pub todays_runs_are_weak_runs : (a b : State) (s : WeakState) → Steps program a b → Matches s a
+      → (t : WeakState) × Matches t b × WeakSteps program nothing_relaxes s t
+  todays_runs_are_weak_runs _ _ s (no_steps a) matches = (s, matches, weak_no_steps s)
+  todays_runs_are_weak_runs a c s (first_step {b = b} step rest) matches =
+      let here = weak_step_from_today a b s step matches in
+      let later = todays_runs_are_weak_runs b c here.0 rest here.1 in
+      (later.0, later.1, weak_first_step here.2 later.2)
+
+  -- And the other: each run of `Weak` when nothing relaxes is a run of today's machine.
+  pub weak_runs_are_todays_runs : (s t : WeakState) (a : State) → WeakSteps program nothing_relaxes s t → Matches s a
+      → (b : State) × Matches t b × Steps program a b
+  weak_runs_are_todays_runs _ _ a (weak_no_steps s) matches = (a, matches, no_steps a)
+  weak_runs_are_todays_runs s u a (weak_first_step {b = t} step rest) matches =
+      let here = today_step_from_weak s t a step matches in
+      let later = weak_runs_are_todays_runs t u here.0 rest here.1 in
+      (later.0, later.1, first_step here.2 later.2)
+
+  pub runs_start_alike : (state : State) → Matches (lift state no_extra) state
+  runs_start_alike state = lift_matches state no_extra no_extra_is_empty
+
+-- ---- Core's relaxing functions
+
+-- The functions of core that a `Relaxed` ordering reaches, and its fences. Each number is the `FunctionId`
+-- of the path above it, the FNV-1a hash of its segments that mir-llvm's `item_id` and the compiler
+-- compute. They are what mir-llvm's `is_relaxed_atomic` weakens, a name under `core::sync::atomic::`
+-- that starts with `relaxed_`, and the four functions that core's `fence` calls.
+abbrev pub core_relaxing_ids : List (FunctionId × Relaxing)
+core_relaxing_ids =
+    -- core::sync::atomic::plain::impl-Atomic-u8::relaxed_load
+    [ (11970962774007419444, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u8::relaxed_store
+    , (18091710467685892729, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u8::relaxed_swap
+    , (6600947339282134225, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u8::relaxed_exchange
+    , (7147594677001719119, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u8-2::relaxed_fetch_add
+    , (10026126167530786743, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u16::relaxed_load
+    , (14214417075953133639, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u16::relaxed_store
+    , (10147678025762875900, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u16::relaxed_swap
+    , (12833553045203591558, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u16::relaxed_exchange
+    , (11351814137965021356, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u16-2::relaxed_fetch_add
+    , (9394277295916681854, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u32::relaxed_load
+    , (16531360328084487529, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u32::relaxed_store
+    , (12989251653341076842, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u32::relaxed_swap
+    , (18061924769544222564, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u32::relaxed_exchange
+    , (9579150756561320086, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u32-2::relaxed_fetch_add
+    , (631643525270636520, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u64::relaxed_load
+    , (15334043528760800578, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u64::relaxed_store
+    , (16724525155208534371, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u64::relaxed_swap
+    , (11946140622698580067, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u64::relaxed_exchange
+    , (8868094353868930061, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-u64-2::relaxed_fetch_add
+    , (2764484542295414701, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-usize::relaxed_load
+    , (124697158693738761, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-usize::relaxed_store
+    , (14609851027773320842, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-usize::relaxed_swap
+    , (13868179385724445700, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-usize::relaxed_exchange
+    , (918183105533820470, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-usize-2::relaxed_fetch_add
+    , (10364047136687624008, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i8::relaxed_load
+    , (3653036727987183856, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i8::relaxed_store
+    , (5523497753130952189, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i8::relaxed_swap
+    , (4416820541586246557, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i8::relaxed_exchange
+    , (10079507054047073139, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i8-2::relaxed_fetch_add
+    , (1336365844674633755, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i16::relaxed_load
+    , (11693515299548134819, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i16::relaxed_store
+    , (16318770597415242560, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i16::relaxed_swap
+    , (2639502615305227266, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i16::relaxed_exchange
+    , (219079364368120688, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i16-2::relaxed_fetch_add
+    , (17829213088298042850, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i32::relaxed_load
+    , (1773197597885057933, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i32::relaxed_store
+    , (13328706587972578774, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i32::relaxed_swap
+    , (15698371511071518376, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i32::relaxed_exchange
+    , (17919960783814930194, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i32-2::relaxed_fetch_add
+    , (16406367196586451620, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i64::relaxed_load
+    , (809222871365650294, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i64::relaxed_store
+    , (1680710079155432495, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i64::relaxed_swap
+    , (16098997588748484839, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i64::relaxed_exchange
+    , (11639743983527925977, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-i64-2::relaxed_fetch_add
+    , (1253748885190309945, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-isize::relaxed_load
+    , (16719078632365642341, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-isize::relaxed_store
+    , (1080274913168980942, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-isize::relaxed_swap
+    , (3604659075987361120, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-isize::relaxed_exchange
+    , (8282812503868354298, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-isize-2::relaxed_fetch_add
+    , (9031649874601332860, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-bool::relaxed_load
+    , (5567815569928204645, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-bool::relaxed_store
+    , (10664358327948306638, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-bool::relaxed_swap
+    , (10900140087259475040, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-bool::relaxed_exchange
+    , (11291536136807218682, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-mut-T::relaxed_load
+    , (302669293565637248, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-mut-T::relaxed_store
+    , (2359333471169705037, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-mut-T::relaxed_swap
+    , (11847760941253627277, relaxed_access)
+    -- core::sync::atomic::plain::impl-Atomic-mut-T::relaxed_exchange
+    , (11607159398569870819, relaxed_access)
+    -- core::sync::atomic::acquire_fence
+    , (15050576832588726890, relaxed_fence acquire_fence)
+    -- core::sync::atomic::release_fence
+    , (10055350435330464061, relaxed_fence release_fence)
+    -- core::sync::atomic::acquire_release_fence
+    , (6300572470317766008, relaxed_fence acquire_release_fence)
+    -- core::sync::atomic::seq_cst_fence
+    , (4648371948979908776, relaxed_fence seq_cst_fence)
+    ]
+
+abbrev pub relaxing_among : List (FunctionId × Relaxing) → FunctionId → Option Relaxing
+relaxing_among [] _ = none
+relaxing_among (entry ∷ rest) f = cond (eqb entry.0 f) (some entry.1) (relaxing_among rest f)
+
+abbrev pub core_relaxing : FunctionId → Option Relaxing
+core_relaxing = relaxing_among core_relaxing_ids
+
+core_relaxes_u8_loads : core_relaxing 11970962774007419444 ≡ some relaxed_access
+core_relaxes_u8_loads = refl
+
+core_fences_seq_cst : core_relaxing 4648371948979908776 ≡ some (relaxed_fence seq_cst_fence)
+core_fences_seq_cst = refl
+
+core_leaves_load : core_relaxing 6556093949450993352 ≡ none
+core_leaves_load = refl

@@ -1,0 +1,510 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A type's head, with the parts that such a head always has.
+
+use std::marker::Model;
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::terms::digests::{Digest, are_equal};
+use crate::terms::expr::Expr;
+use crate::terms::refusals::Flaw;
+use std::slice::from_ref;
+use std::sync::Arc;
+use types::{Access, DataRef, Head, HeadRef, ImplRef, LangItem, Level, Scalar, TraitRef};
+
+/// Each lifetime is a list of keys, unless the type is a table's.
+pub(crate) struct Instance<'a> {
+    pub(crate) head: Head,
+    /// The same, with the item that it names.
+    pub(crate) named: HeadRef<'a>,
+    pub(crate) lifetimes: Vec<Expr<'a>>,
+    /// A witness that isn't fitted yet may lack some.
+    pub(crate) levels: Vec<Option<Level>>,
+    pub(crate) parts: Vec<Type<'a>>,
+    /// For a table's type, the list that stands for the lifetimes which the function's bounds fix
+    /// (`certificate/fixed_lifetimes.rt`). Each parameter in it has the same.
+    pub(crate) fixed: Option<Expr<'a>>,
+    pub(crate) digest: Digest,
+    form: Form<'a>,
+}
+
+pub(crate) type Type<'a> = Arc<Instance<'a>>;
+
+#[derive(Drop)]
+pub(crate) enum Form<'a> {
+    Reference(Access, Borrowed<'a>),
+    Slice {
+        is_mut: bool,
+        elements: Borrowed<'a>,
+    },
+    /// A `&dyn` or a `&mut dyn`.
+    Object { is_mut: bool, object: Borrowed<'a> },
+    PinnedObject(Borrowed<'a>),
+    /// The box may be pinned.
+    BoxedObject(Type<'a>),
+    Array { element: Type<'a>, length: Type<'a> },
+    Function { binds: u32, result: Type<'a> },
+    /// With its own lifetime.
+    Dyn(Expr<'a>),
+    Table { hidden: Type<'a>, object: Type<'a> },
+    Overlap(Type<'a>, Type<'a>),
+    Binding(u32, Type<'a>),
+    /// With the witness that it is a part of.
+    Part(u32, Type<'a>),
+    Apply(u32, Type<'a>),
+    Other,
+}
+
+/// What a reference, a slice or a pointer to a `dyn` points to, and for how long.
+#[derive(Clone, Drop)]
+pub(crate) struct Borrowed<'a> {
+    pub(crate) lifetime: Expr<'a>,
+    pub(crate) target: Type<'a>,
+}
+
+/// A type whose parts haven't been counted.
+#[derive(Drop)]
+pub(crate) struct Draft<'a> {
+    pub(crate) head: HeadRef<'a>,
+    pub(crate) lifetimes: Vec<Expr<'a>>,
+    pub(crate) levels: Vec<Option<Level>>,
+    pub(crate) parts: Vec<Type<'a>>,
+}
+
+/// A type that waits for its parts.
+#[derive(Drop)]
+pub(crate) struct Outline<'a> {
+    pub(crate) head: HeadRef<'a>,
+    pub(crate) lifetimes: Vec<Expr<'a>>,
+    pub(crate) levels: Vec<Option<Level>>,
+}
+
+impl<'a> Drop for Instance<'a> {
+    fn drop(&mut self) {
+        let mut pending = self.take_parts();
+        while let Some(part) = pending.pop() {
+            if let Some(mut last_use) = Arc::into_inner(part) {
+                pending.append(&mut last_use.take_parts());
+            }
+        }
+    }
+}
+
+impl<'a> Instance<'a> {
+    /// Those that its form has come twice.
+    fn take_parts(&mut self) -> Vec<Type<'a>> {
+        let mut parts = std::mem::take(&mut self.parts);
+        match std::mem::replace(&mut self.form, Form::Other) {
+            Form::Reference(_, Borrowed { target: part, .. })
+            | Form::Slice {
+                elements: Borrowed { target: part, .. },
+                ..
+            }
+            | Form::Object {
+                object: Borrowed { target: part, .. },
+                ..
+            }
+            | Form::PinnedObject(Borrowed { target: part, .. })
+            | Form::BoxedObject(part)
+            | Form::Function { result: part, .. }
+            | Form::Binding(_, part)
+            | Form::Part(_, part)
+            | Form::Apply(_, part) => parts.push(part),
+            Form::Array {
+                element: first,
+                length: second,
+            }
+            | Form::Table {
+                hidden: first,
+                object: second,
+            }
+            | Form::Overlap(first, second) => {
+                parts.push(first);
+                parts.push(second);
+            }
+            Form::Dyn(_) | Form::Other => {}
+        }
+        parts
+    }
+
+    pub(crate) fn form(&self) -> &Form<'a> {
+        &self.form
+    }
+
+    pub(crate) fn borrowed(&self) -> Option<&Borrowed<'a>> {
+        match &self.form {
+            Form::Reference(_, it)
+            | Form::Slice { elements: it, .. }
+            | Form::Object { object: it, .. }
+            | Form::PinnedObject(it) => Some(it),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_pinned_object(&self) -> bool {
+        matches!(self.form, Form::PinnedObject(_))
+    }
+
+    /// The `dyn` that it points to.
+    pub(crate) fn object(&self) -> Option<&Type<'a>> {
+        match &self.form {
+            Form::Object { object, .. } | Form::PinnedObject(object) => Some(&object.target),
+            Form::BoxedObject(object) => Some(object),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn after_first_part(&self) -> &[Type<'a>] {
+        match self.parts.as_slice() {
+            [_, others @ ..] => others,
+            none => none,
+        }
+    }
+
+    /// One that nothing has decided is the logic's.
+    pub(crate) fn decided_levels(&self) -> Vec<Level> {
+        self.levels
+            .iter()
+            .map(|it| it.unwrap_or(Level::LOGIC))
+            .collect()
+    }
+
+    /// A copy to change.
+    pub(crate) fn draft(&self) -> Draft<'a> {
+        Draft {
+            head: self.named,
+            lifetimes: self.lifetimes.clone(),
+            levels: self.levels.clone(),
+            parts: self.parts.clone(),
+        }
+    }
+
+    pub(crate) fn scalar(scalar: Scalar) -> Type<'a> {
+        plain(Head::Scalar(scalar), Vec::new())
+    }
+
+    pub(crate) fn number(value: u64) -> Type<'a> {
+        plain(Head::Number(value), Vec::new())
+    }
+
+    /// A witness has lifetimes if its bound is for all of them.
+    pub(crate) fn parameter(index: u32, lifetimes: &[Expr<'a>]) -> Type<'a> {
+        plain(Head::Parameter(index), lifetimes.to_vec())
+    }
+
+    /// The same parameter, in a table's type.
+    pub(crate) fn fixing(&self, list: Expr<'a>) -> Type<'a> {
+        completed(self.draft(), Form::Other, Some(list))
+    }
+
+    pub(crate) fn reference(access: Access, lifetime: Expr<'a>, target: &Type<'a>) -> Type<'a> {
+        let borrowed = Borrowed {
+            lifetime,
+            target: target.clone(),
+        };
+        let draft = Draft {
+            head: HeadRef::Plain(Head::Reference(access)),
+            lifetimes: vec![lifetime],
+            levels: Vec::new(),
+            parts: vec![target.clone()],
+        };
+        with_form(draft, Form::Reference(access, borrowed))
+    }
+
+    pub(crate) fn array(element: &Type<'a>, length: &Type<'a>) -> Type<'a> {
+        let form = Form::Array {
+            element: element.clone(),
+            length: length.clone(),
+        };
+        let draft = Draft {
+            head: HeadRef::Plain(Head::Array),
+            lifetimes: Vec::new(),
+            levels: Vec::new(),
+            parts: vec![element.clone(), length.clone()],
+        };
+        with_form(draft, form)
+    }
+
+    pub(crate) fn part_of(witness: &Type<'a>, index: u32) -> Type<'a> {
+        let draft = Draft {
+            head: HeadRef::Plain(Head::Part(index)),
+            lifetimes: Vec::new(),
+            levels: Vec::new(),
+            parts: vec![witness.clone()],
+        };
+        with_form(draft, Form::Part(index, witness.clone()))
+    }
+
+    pub(crate) fn witness(
+        it: ImplRef<'a>,
+        lifetimes: &[Expr<'a>],
+        levels: &[Level],
+        arguments: &[Type<'a>],
+    ) -> Type<'a> {
+        let count = it.item().generics().levels().len();
+        let draft = Draft {
+            head: HeadRef::Impl(it),
+            lifetimes: lifetimes.to_vec(),
+            levels: levels.iter().take(count).map(|it| Some(*it)).collect(),
+            parts: arguments.to_vec(),
+        };
+        with_form(draft, Form::Other)
+    }
+
+    /// A `dyn` with no bounds.
+    pub(crate) fn object_of_nothing(lifetime: Expr<'a>) -> Type<'a> {
+        let draft = Draft {
+            head: HeadRef::Plain(Head::Dyn),
+            lifetimes: vec![lifetime],
+            levels: Vec::new(),
+            parts: Vec::new(),
+        };
+        with_form(draft, Form::Dyn(lifetime))
+    }
+
+    /// A bound with no arguments but its levels.
+    pub(crate) fn plain_bound(of: TraitRef<'a>, levels: Vec<Option<Level>>) -> Type<'a> {
+        let draft = Draft {
+            head: HeadRef::Bound {
+                of,
+                binds: 0,
+                has_self: false,
+            },
+            lifetimes: Vec::new(),
+            levels,
+            parts: Vec::new(),
+        };
+        with_form(draft, Form::Other)
+    }
+
+    /// A witness's family, at its own arguments.
+    pub(crate) fn applied(
+        witness: &Type<'a>,
+        index: u32,
+        lifetimes: &[Expr<'a>],
+        own: &[Type<'a>],
+    ) -> Type<'a> {
+        let mut parts = vec![witness.clone()];
+        parts.extend_from_slice(own);
+        let draft = Draft {
+            head: HeadRef::Plain(Head::Apply(index)),
+            lifetimes: lifetimes.to_vec(),
+            levels: Vec::new(),
+            parts,
+        };
+        with_form(draft, Form::Apply(index, witness.clone()))
+    }
+}
+
+/// The first binding of the part with this index, and the value that it gives.
+pub(crate) fn binding_in<'t, 'a>(
+    parts: &'t [Type<'a>],
+    index: u32,
+) -> Option<(&'t Type<'a>, &'t Type<'a>)> {
+    for part in parts {
+        if let Form::Binding(bound, value) = part.form()
+            && *bound == index
+        {
+            return Some((part, value));
+        }
+    }
+    None
+}
+
+pub(crate) fn is_among<'a>(parts: &[Type<'a>], ty: &Type<'a>) -> bool {
+    for part in parts {
+        if are_equal(from_ref(part), from_ref(ty)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn with_form<'a>(draft: Draft<'a>, form: Form<'a>) -> Type<'a> {
+    let mut fixed = None;
+    for part in &draft.parts {
+        fixed = fixed.or(part.fixed);
+    }
+    completed(draft, form, fixed)
+}
+
+fn completed<'a>(draft: Draft<'a>, form: Form<'a>, fixed: Option<Expr<'a>>) -> Type<'a> {
+    let Draft {
+        head,
+        lifetimes,
+        levels,
+        parts,
+    } = draft;
+    let digest = Digest::of(head.get(), &lifetimes, &parts);
+    Type::new(Instance {
+        head: head.get(),
+        named: head,
+        lifetimes,
+        levels,
+        parts,
+        fixed,
+        digest,
+        form,
+    })
+}
+
+fn plain<'a>(head: Head, lifetimes: Vec<Expr<'a>>) -> Type<'a> {
+    let draft = Draft {
+        head: HeadRef::Plain(head),
+        lifetimes,
+        levels: Vec::new(),
+        parts: Vec::new(),
+    };
+    with_form(draft, Form::Other)
+}
+
+/// That of the struct or enum that the head names.
+pub(crate) fn lang_of(head: HeadRef<'_>) -> Option<LangItem> {
+    match head {
+        HeadRef::Named(it) => it.item().lang(),
+        _ => None,
+    }
+}
+
+fn form_of<'a>(draft: &Draft<'a>) -> Option<Form<'a>> {
+    let lang = lang_of(draft.head);
+    Some(match (draft.head.get(), lang) {
+        (Head::Reference(access), _) => Form::Reference(access, borrowed_in(draft)?),
+        (_, Some(LangItem::RefSlice | LangItem::MutSlice)) => Form::Slice {
+            is_mut: lang == Some(LangItem::MutSlice),
+            elements: borrowed_in(draft)?,
+        },
+        (_, Some(LangItem::RefDyn | LangItem::MutDyn)) => Form::Object {
+            is_mut: lang == Some(LangItem::MutDyn),
+            object: borrowed_in(draft)?,
+        },
+        (_, Some(LangItem::PinDyn)) => Form::PinnedObject(borrowed_in(draft)?),
+        (_, Some(LangItem::BoxDyn | LangItem::PinBoxDyn)) => Form::BoxedObject(part_in(draft, 0)?),
+        (_, Some(LangItem::Table)) => Form::Table {
+            hidden: part_in(draft, 0)?,
+            object: part_in(draft, 1)?,
+        },
+        (_, Some(LangItem::Overlap)) => Form::Overlap(part_in(draft, 0)?, part_in(draft, 1)?),
+        (Head::Array, _) => Form::Array {
+            element: part_in(draft, 0)?,
+            length: part_in(draft, 1)?,
+        },
+        (Head::Function { binds, .. }, _) => Form::Function {
+            binds,
+            result: part_in(draft, 0)?,
+        },
+        (Head::Dyn, _) => Form::Dyn(*draft.lifetimes.first()?),
+        (Head::Binding(index), _) => Form::Binding(index, part_in(draft, 0)?),
+        (Head::Part(index), _) => Form::Part(index, part_in(draft, 0)?),
+        (Head::Apply(index), _) => Form::Apply(index, part_in(draft, 0)?),
+        _ => Form::Other,
+    })
+}
+
+fn part_in<'a>(draft: &Draft<'a>, index: usize) -> Option<Type<'a>> {
+    Some(draft.parts.get(index)?.clone())
+}
+
+fn borrowed_in<'a>(draft: &Draft<'a>) -> Option<Borrowed<'a>> {
+    Some(Borrowed {
+        lifetime: *draft.lifetimes.first()?,
+        target: part_in(draft, 0)?,
+    })
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn instance(&self, draft: Draft<'a>) -> Type<'a> {
+        let Some(form) = form_of(&draft) else {
+            return self.no_type(Flaw::IllKinded);
+        };
+
+        let Draft {
+            head,
+            lifetimes,
+            mut levels,
+            parts,
+        } = draft;
+        let unwritten = statements::unwritten_level(&head);
+        levels.resize(statements::level_count(&head), None);
+        for level in &mut levels {
+            if level.is_none() && unwritten.is_fitted() {
+                *level = unwritten.in_header();
+            }
+        }
+        let draft = Draft {
+            head,
+            lifetimes,
+            levels,
+            parts,
+        };
+        self.recalled.made.only(with_form(draft, form))
+    }
+
+    pub(crate) fn formed(&self, outline: Outline<'a>, parts: Vec<Type<'a>>) -> Type<'a> {
+        let Outline {
+            head,
+            lifetimes,
+            levels,
+        } = outline;
+        self.instance(Draft {
+            head,
+            lifetimes,
+            levels,
+            parts,
+        })
+    }
+
+    /// Refuses the function, and stands in for a type.
+    pub(crate) fn no_type(&self, flaw: Flaw) -> Type<'a> {
+        self.flawed(flaw);
+        Instance::scalar(Scalar::Unit)
+    }
+
+    // Types whose form follows from how the body uses them
+
+    pub(crate) fn borrowed<'t>(&self, ty: &'t Type<'a>) -> Result<&'t Borrowed<'a>, Unsupported> {
+        self.found(ty.borrowed(), Flaw::IllTyped)
+    }
+
+    pub(crate) fn object<'t>(&self, pointer: &'t Type<'a>) -> Result<&'t Type<'a>, Unsupported> {
+        self.found(pointer.object(), Flaw::IllTyped)
+    }
+
+    /// Its hidden type and its `dyn`.
+    pub(crate) fn table<'t>(
+        &self,
+        ty: &'t Type<'a>,
+    ) -> Result<(&'t Type<'a>, &'t Type<'a>), Unsupported> {
+        match ty.form() {
+            Form::Table { hidden, object } => Ok((hidden, object)),
+            _ => Err(self.flawed(Flaw::IllTyped)),
+        }
+    }
+
+    /// Its struct or enum.
+    pub(crate) fn data(&self, ty: &Type<'a>) -> Result<DataRef<'a>, Unsupported> {
+        match ty.named {
+            HeadRef::Named(it) => Ok(it),
+            _ => Err(self.flawed(Flaw::IllTyped)),
+        }
+    }
+
+    /// Its element and its length.
+    pub(crate) fn array<'t>(
+        &self,
+        ty: &'t Type<'a>,
+    ) -> Result<(&'t Type<'a>, &'t Type<'a>), Unsupported> {
+        match ty.form() {
+            Form::Array { element, length } => Ok((element, length)),
+            _ => Err(self.flawed(Flaw::IllTyped)),
+        }
+    }
+}
+
+/// It recurs through an `Arc`, so without this no clause could have it in its signature. None reads it.
+impl<'a> Model for Instance<'a> {
+    ghost Value = { Unit };
+    ghost Instance = { λ _ _ _ _ _ _ _ _. tt };
+    ghost any = { tt };
+}

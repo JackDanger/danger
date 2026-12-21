@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An item's bounds, fields and signature.
+
+from Rattle.body.specs.Types use pinned, unique
+from Rattle.limits.specs.TheConstants use MAX_IDS
+from Rattle.syntax.specs.Ast use Ast, Sort, name_path
+from Rattle.syntax.specs.Input use front
+from Rattle.syntax.specs.Literals use Value, literal_value
+from Rattle.syntax.types use token-TokenKind as TokenKind
+from RattleReference.Macros.Hygiene use unmarked
+from RattleReference.Names.Arguments use holes
+from RattleReference.Names.Attributes use visibility_of
+from RattleReference.Names.Dialect use can_drop, left_open, own_type_parameters
+from RattleReference.Names.Items use
+    Field, Item, Items, Kind, Parameter, Variant, a_constant, a_data_type, a_function, a_module,
+    a_static, a_trait, an_alias, an_impl, as_marked, derived, is_lang, is_trait, item, members,
+    missing, own_arguments, written
+from RattleReference.Names.Outlines use fields_of, is_just, or_unit, traits_of, written_bounds
+from RattleReference.Names.Scopes use trait_named
+from RattleReference.Names.WrittenTypes use bounds_in, projections_of, read_type
+from RattleReference.Prelude use
+    Bool, List, Result, Text, [], all, any, are_distinct, digits_of, done, false, filter_map,
+    for_each, get_elem?, get_or, invalid, is_empty, is_some, length, list_of, map, maybe_of,
+    no_fuel, none, not, numbered, pure, require, same_text, skip, some, spells, suc, text, true,
+    try_flat_map, try_map, undecided, unwrap_or, zero, ℕ, if◌then◌else◌, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌||◌, ◌∷◌, ◌≤◌
+from RattleReference.Types use Bound, Ty, implements, of_projection, reference_ty, shape
+mod Headers (items : Items) where
+
+abbrev type_within : (depth : ℕ) (here : Item) → Ast Sort.type → Result Ty
+type_within zero _ _ = no_fuel
+type_within (suc depth) here type = read_type items (λ it. type_within depth it) here type
+
+abbrev pub type_in : (here : Item) → Ast Sort.type → Result Ty
+type_in = type_within MAX_IDS
+
+from RattleReference.Names.WrittenTypes items type_in use bounds_in
+
+abbrev spelled_out : Ty → Result Ty
+spelled_out τ = require (holes [ τ ] == 0) "a header can't infer a type" >> pure τ
+
+abbrev header_type : Item → Ast Sort.type → Result Ty
+header_type here type = type_in here type >>= spelled_out
+
+abbrev bounds_on : Item → Ty → List (Ast Sort.path) → Result (List Bound)
+bounds_on here τ traits = do try_map (← try_flat_map traits (bounds_in here τ)) spelled_out
+
+-- The trait whose impl an item is in, or else the item.
+abbrev declarer : Item → Result Item
+declarer here = elim (item items here.parent).syntax [
+  | Ast.impl_item _ _ (Ast.some trait) _ _ _ _ ↦ do pure (← trait_named items here trait).0
+  | _ ↦ pure here
+]
+
+-- `fn drop(&mut self)` owns its value, as `fn drop(ref mut self)` would.
+abbrev as_owned : Parameter → Result Parameter
+as_owned self =
+    let lending : Bool → Ty → Parameter = λ is_pinned τ. record {
+      pattern =
+          Ast.binding true (record { is_pinned = is_pinned; is_mutable = true }) (text "self");
+      type = τ;
+    } in
+    elim self.type [
+      | reference_ty unique τ ↦ pure (lending false τ)
+      | reference_ty pinned τ ↦ pure (lending true τ)
+      | _ ↦ invalid "`drop` takes `&mut self`"
+    ]
+
+abbrev bounds_written : Item → Result (List Bound)
+bounds_written here = do
+  stated ←
+      try_flat_map (written_bounds here.syntax)
+        λ (type, bounds). do bounds_on here (← header_type here type) (← traits_of bounds)
+  let parameters : List Ty = elim here.syntax [
+    | Ast.function_item _ _ _ _ _ _ _ _ ↦ own_type_parameters here
+    | Ast.impl_item _ _ _ _ _ _ _ ↦ own_type_parameters here
+    | Ast.trait_item _ _ _ _ _ ↦ own_type_parameters here
+    | _ ↦ []
+  ]
+  if not (← declarer here).is_rust then pure stated else do
+    projections ← left_open (projections_of items type_in) stated
+    pure (stated ++ map (can_drop items) (parameters ++ projections))
+
+abbrev bounds_to_assume : Item → Result (List Bound)
+bounds_to_assume here =
+    if is_trait here then pure [ implements here.id (own_arguments here) ] else bounds_written here
+
+abbrev read_variant : Item → (is_enum : Bool) → Text → Ast Sort.fields → Result Variant
+read_variant here is_enum name given = do
+  fields ← try_flat_map (numbered (fields_of given).1) λ (index, field). elim field [
+    | Ast.real_field Ast.nil seen is_pinned label type ↦ do
+      pure [
+        record {
+          name = unmarked (unwrap_or label (digits_of index));
+          visibility = if is_enum then [] else (← visibility_of here.address seen);
+          is_pinned = is_pinned;
+          type = (← header_type here type);
+        },
+      ]
+    | Ast.ghost_field _ _ _ _ ↦ pure []
+    | _ ↦ invalid "a field has an attribute"
+  ]
+  require (are_distinct (λ (a b : Field). same_text a.name b.name) fields) "a name is taken"
+  pure (record {
+    name = name;
+    form = (fields_of given).0;
+    fields = fields;
+    discriminant = 0;
+    is_default = false;
+  })
+
+abbrev discriminant_of : Ast Sort.expr → Result ℕ
+discriminant_of (Ast.unary TokenKind.Minus operand) = do
+  pure (2 ^ 128 - (← discriminant_of operand))
+discriminant_of (Ast.literal token) = elim (literal_value token) [
+  | some (Value.integer n _) ↦ pure n
+  | some (Value.byte n) ↦ pure n
+  | _ ↦ invalid "not an integer"
+]
+discriminant_of _ = undecided "a discriminant is computed"
+
+-- A variant with no discriminant takes the next one.
+abbrev read_variants : Item → (next : ℕ) → List (Ast Sort.variant) → Result (List Variant)
+read_variants here next (Ast.variant_named attributes name fields given ∷ rest) = do
+  variant ← read_variant here true name fields
+  number ← elim (maybe_of given) [ some it ↦ discriminant_of it | none ↦ pure next ]
+  for_each (list_of attributes) (elim [
+    | Ast.attribute_named _ word _ _ ↦ require (spells "default" word) "an unknown attribute"
+    | Ast.malformed ↦ done
+  ])
+  let is_default = not (is_empty (list_of attributes))
+  later ← read_variants here (number + 1) rest
+  pure (record variant { discriminant = number % 2 ^ 128; is_default = is_default } ∷ later)
+read_variants _ _ _ = pure []
+
+abbrev is_self : Ast Sort.pat → Bool
+is_self (Ast.binding _ _ name) = spells "self" name
+is_self (Ast.path_pattern path) = is_just (text "self") path
+is_self _ = false
+
+abbrev parameter_of : Item → Ast Sort.parameter → Result Parameter
+parameter_of here = elim [
+  | Ast.receiver lifetime access name ↦
+      typed (Ast.path_pattern (name_path name)) (Ast.reference_type lifetime access self)
+  | Ast.pattern_parameter left type ↦ elim (maybe_of type) [
+    | some given ↦ typed left given
+    | none ↦ require (is_self left) "a parameter needs a type" >> typed left self
+  ]
+  | Ast.malformed ↦ invalid "a syntax error"
+]
+  where
+    self : Ast Sort.type
+    self = Ast.named_type (name_path (text "Self"))
+
+    typed : Ast Sort.pat → Ast Sort.type → Result Parameter
+    typed left type = do pure (record { pattern = left; type = (← header_type here type) })
+
+abbrev kind_of : Item → Result Kind
+kind_of here = elim here.syntax [
+  | Ast.struct_item name _ _ fields ↦ do
+    pure (a_data_type false [ (← read_variant here false name fields) ])
+  | Ast.enum_item _ _ _ variants ↦ do
+    pure (a_data_type true (← read_variants here 0 (list_of variants)))
+  | Ast.type_alias _ _ _ _ (Ast.some type) _ ↦ do pure (an_alias (some (← header_type here type)))
+  | Ast.type_alias name _ _ _ _ _ ↦
+      if here.is_extern
+      then do
+        pure (a_data_type false [ (← read_variant here false name (Ast.named_fields Ast.nil)) ])
+      else pure (an_alias none)
+  | Ast.trait_item _ _ _ _ _ ↦ do
+    of_members ← try_flat_map (members items here.id) λ member. elim member.syntax [
+      | Ast.type_alias _ _ bounds _ _ _ ↦ do
+        let τ = shape (of_projection member.id) (own_arguments here)
+        stated ← bounds_on here τ (← traits_of bounds)
+        pure (if here.is_rust then can_drop items τ ∷ stated else stated)
+      | _ ↦ pure []
+    ]
+    pure (a_trait ((← bounds_written here) ++ of_members))
+  | Ast.impl_item _ polarity trait type _ _ _ ↦ do
+    let self = as_marked here (← header_type here type)
+    bounds ← bounds_on here self (elim (maybe_of trait) [ some path ↦ [ path ] | none ↦ [] ])
+    require (length bounds ≤ 1) "only a bound gives associated types"
+    pure (an_impl
+          (record { self = self; implements = get_elem? bounds 0; is_negative = is_some polarity }))
+  | Ast.function_item _ _ _ inputs output _ _ body ↦ do
+    stated ← try_map (list_of inputs) (parameter_of here)
+    let is_destructor = any (is_lang "drop") [ item items here.parent, (← declarer here) ]
+    parameters ← if is_destructor then try_map stated as_owned else pure stated
+    let left_out = if is_lang "drop" (← declarer here) then derived else missing
+    let selves = map (λ (input : Parameter). is_self input.pattern) parameters
+    require (all not (skip 1 selves)) "self comes first"
+    pure (a_function (record {
+      has_self = get_or selves 0 false;
+      is_async = here.is_async;
+      parameters = parameters;
+      result = (← header_type here (or_unit output));
+      body = elim body [ some input ↦ written (front input) | none ↦ left_out ];
+    }))
+  | Ast.const_item _ type value ↦ do pure (a_constant (← header_type here type) (maybe_of value))
+  | Ast.static_item _ _ type value ↦ do pure (a_static (← header_type here type) (maybe_of value))
+  | _ ↦ pure a_module
+]
+
+-- An item's members are items themselves, and its body is in its kind.
+abbrev pub without_contents : Ast Sort.declaration → Ast Sort.declaration
+without_contents = elim [
+  | Ast.module_item name _ ↦ Ast.module_item name Ast.none
+  | Ast.trait_item a b c d _ ↦ Ast.trait_item a b c d Ast.nil
+  | Ast.impl_item a b c d name e _ ↦ Ast.impl_item a b c d name e Ast.nil
+  | Ast.function_item a b c d e f clauses _ ↦ Ast.function_item a b c d e f clauses none
+  | other ↦ other
+]
+
+abbrev pub with_header : Item → Result Item
+with_header here = do
+  try_map (filter_map (λ it. it.default) here.generics.parameters) (header_type here)
+  pure (record here {
+    generics.bounds = (← try_flat_map [ item items here.parent, here ] bounds_to_assume);
+    kind = (← kind_of here);
+    -- `Drop::drops_nothing` is only a hint, so every type gets the default, and no table has it.
+    is_final =
+        here.is_final || (is_lang "drop" (item items here.parent) && not (spells "drop" here.name));
+    syntax = without_contents here.syntax;
+  })

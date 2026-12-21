@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions of `cells.rt` add.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Adding use Has, the_float, the_word
+from Rattle.flat.specs.Open use AreValues, Builds, KeepsHeader, Pushes, count
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use builder-Builder as Builder, cells-Cells as Table
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use Placement, Program, mentions, op_at
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Cells use
+    Cells, ClearsIn, ReadsIn, ReadsVectorIn, WritesIn, WritesVectorIn, loaded
+from Rattle.flat_stages.specs.Building use is_quiet
+from Rattle.limits.specs.TheConstants use MAX_FLAT_PROMOTED_BYTES
+from RattleLanguage.Options use all
+from RattleLemmas.Bits use count_ones
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub is_halved : (halved word : ℕ) → Bool
+is_halved halved word = eqb (halved / 2 ^ word % 2) 1
+
+-- How many variables the words before this one have.
+abbrev pub before : (halved word : ℕ) → ℕ
+before halved word = word + count_ones (halved % 2 ^ word)
+
+abbrev pub cells_of : Table → Cells
+cells_of it = record {
+  size = it.size;
+  first = it.first;
+  end = it.first + before it.halved ((it.size + 7) / 8);
+  variable = λ offset.
+      it.first
+      + before it.halved (offset / 8)
+      + cond (is_halved it.halved (offset / 8)) (offset / 4 % 2) 0;
+  width = λ offset. cond (is_halved it.halved (offset / 8)) 4 8;
+}
+
+-- Some of the variables are left over.
+abbrev pub vectors_of : Table → Cells
+vectors_of it = record (cells_of it) {
+  variable = λ offset. it.first + offset / 16;
+  width = λ _. 16;
+}
+
+abbrev pub layout_of : Table → Cells
+layout_of it = record (cells_of it) {
+  variable = cond it.are_vectors (vectors_of it).variable (cells_of it).variable;
+  width = cond it.are_vectors (vectors_of it).width (cells_of it).width;
+}
+
+abbrev pub IsOnHalf : Op → Kind → (half : ℕ) → Type 0
+IsOnHalf op kind half = (op.kind ≡ kind) × (op.width ≡ 8) × (op.x ≡ half)
+
+abbrev pub AreCut : Builder → (low high : ℕ) → Type 0
+AreCut b low high =
+    let first = op_at (program_of b) low in
+    let second = op_at (program_of b) high in
+    IsOnHalf first Kind.GetLane 0 × IsOnHalf second Kind.GetLane 1 × (first.a ≡ second.a)
+
+abbrev pub IsJoined : Builder → (vector : ℕ) → Type 0
+IsJoined b vector =
+    let whole = op_at (program_of b) vector in
+    IsOnHalf whole Kind.SetLane 1 × IsOnHalf (op_at (program_of b) whole.a) Kind.SetLane 0
+
+abbrev pub IsFew : Table → Type 0
+IsFew it =
+    (it.size ≤ MAX_FLAT_PROMOTED_BYTES)
+    × (it.halved < 2 ^ ((it.size + 7) / 8))
+    × ((cells_of it).end < 2 ^ 32)
+
+abbrev pub IsAccess : Table → (offset width : ℕ) → Type 0
+IsAccess it offset width = IsFew it × (is_width width ≡ true) × (offset + width ≤ it.size)
+
+abbrev pub IsVector : Table → (offset : ℕ) → Type 0
+IsVector it offset = IsFew it × (offset % 16 ≡ 0) × (offset + 16 ≤ it.size)
+
+abbrev pub IsPair : Table → (offset : ℕ) → Type 0
+IsPair it offset = IsFew it × (offset + 16 ≤ it.size)
+
+abbrev pub AreFloats : Builder → Table → Type 0
+AreFloats b it =
+    (variable : ℕ)
+    → (it.first ≤ variable) × (variable < (cells_of it).end)
+    → (program_of b).is_float variable ≡ true
+
+abbrev pub IsInHalf : (offset width : ℕ) → Type 0
+IsInHalf offset width = offset % 8 + width ≤ 8
+
+abbrev pub Peeks : Op → (offset : ℕ) → Type 0
+Peeks op offset = (op.kind ≡ Kind.Load) × IsInHalf offset op.width
+
+abbrev pub MayPeek : Builder → Table → (offset width : ℕ) → Type 0
+MayPeek b it offset width = it.are_vectors ≡ true → IsInHalf offset width × AreFloats b it
+
+abbrev pub AreListed : Builder → Table → Type 0
+AreListed b it = (cells_of it).end ≤ length b.variables
+
+pub record HasCells (b : Builder) (it : Table) : Type 0 where
+  pub values : AreValues b
+  pub are_listed : AreListed b it
+
+-- It jumps nowhere, and sets no other variable.
+abbrev pub is_for : Cells → Op → Bool
+is_for cells op = elim op.kind [
+  | Kind.Get ↦ true
+  | Kind.Set ↦ leb cells.first op.c && ltb op.c cells.end
+  | _ ↦ is_quiet op
+]
+
+pub record Works (old new : Builder) (cells : Cells) (Claim : Program → Type 0) : Type 0 where
+  pub header : KeepsHeader old new
+  pub same_reach : new.is_reached ≡ old.is_reached
+  pub more : List Op
+  pub pushes : Pushes old new more
+  pub are_for_cells : all (is_for cells) more ≡ true
+  pub mentions_less : (object : ℕ)
+      → mentions (program_of old) object ≡ false
+      → mentions (program_of new) object ≡ false
+  pub builds : Builds old new (λ _. Unit) Claim
+
+mod _ (old new : Builder) (it : Table) where
+  abbrev pub ReadsCells : (offset width : ℕ) (is_signed : Bool) (result : ℕ) → Type 0
+  ReadsCells offset width is_signed result =
+      HasCells old it × IsAccess it offset width
+      → Has new result
+        × Works old new (cells_of it) λ whole.
+          (placement : Placement) (symbol : ℕ → ℕ)
+          → ReadsIn whole placement symbol (count old) (count new) (cells_of it) offset
+              (loaded width is_signed) (the_word result whole placement symbol)
+
+  abbrev pub WritesCells : (offset width value : ℕ) → Type 0
+  WritesCells offset width value =
+      HasCells old it × IsAccess it offset width
+      → Has old value
+      → Works old new (cells_of it) λ whole.
+        (placement : Placement) (symbol : ℕ → ℕ)
+        → WritesIn whole placement symbol (count old) (count new) (cells_of it) offset width value
+
+  abbrev pub ReadsPart : (offset width : ℕ) (is_signed : Bool) (result : ℕ) → Type 0
+  ReadsPart offset width is_signed result =
+      HasCells old it × IsAccess it offset width × MayPeek old it offset width
+      → Has new result
+        × Works old new (layout_of it) λ whole.
+          (placement : Placement) (symbol : ℕ → ℕ)
+          → ReadsIn whole placement symbol (count old) (count new) (layout_of it) offset
+              (loaded width is_signed) (the_word result whole placement symbol)
+
+  abbrev pub ReadsVector : (offset result : ℕ) → Type 0
+  ReadsVector offset result =
+      HasCells old it × IsVector it offset × AreFloats old it
+      → Has new result
+        × Works old new (vectors_of it) λ whole.
+          (placement : Placement) (symbol : ℕ → ℕ)
+          → ReadsVectorIn whole placement symbol (count old) (count new) (vectors_of it) offset
+              (the_float result whole placement symbol)
+
+  abbrev pub WritesVector : (offset value : ℕ) → Type 0
+  WritesVector offset value =
+      HasCells old it × IsVector it offset
+      → Has old value
+      → Works old new (vectors_of it) λ whole.
+        (placement : Placement) (symbol : ℕ → ℕ)
+        → WritesVectorIn whole placement symbol (count old) (count new) (vectors_of it) offset value
+
+  abbrev pub JoinsCells : (offset result : ℕ) → Type 0
+  JoinsCells offset result =
+      HasCells old it × IsPair it offset
+      → Has new result
+        × Works old new (cells_of it) λ whole.
+          (placement : Placement) (symbol : ℕ → ℕ)
+          → ReadsVectorIn whole placement symbol (count old) (count new) (cells_of it) offset
+              (the_float result whole placement symbol)
+
+  abbrev pub SplitsCells : (offset value : ℕ) → Type 0
+  SplitsCells offset value =
+      HasCells old it × IsPair it offset
+      → Has old value
+      → Works old new (cells_of it) λ whole.
+        (placement : Placement) (symbol : ℕ → ℕ)
+        → WritesVectorIn whole placement symbol (count old) (count new) (cells_of it) offset value
+
+  abbrev pub ClearsCells : Type 0
+  ClearsCells =
+      IsFew it × AreListed old it
+      → Works old new (cells_of it) λ whole.
+        (placement : Placement) (symbol : ℕ → ℕ)
+        → ClearsIn whole placement symbol (count old) (count new) (cells_of it)

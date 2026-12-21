@@ -1,0 +1,191 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Checks that a crate's theorem leaves out no function by mistake. This is trusted.
+//!
+//! It pairs the items that `resolve` found in the source with the goals that antt is to check, by path and name.
+//! So it doesn't rest on what was stated, planned or selected, which all go by ids. A definition needs the goals
+//! that its declaration's clauses do. Only these need no goal:
+//!
+//! | Function | Why |
+//! |---|---|
+//! | One that a [`Selection`] leaves out | The command line names it, and so does the theorem's `left_out`. |
+//! | An intrinsic, a system call, a foreign or linked function, or a trait's required method | It has no body. |
+//! | A constant, and a closure in a static or a scalar constant | It may have no clause. |
+//! | A method of a twin's derived impl | It has no clause, and the theorem's `left_out` names it. |
+//! | A test, unless the step has `--tests` | It is removed before this step. |
+
+use crate::code::antt_name;
+use crate::headers::Headers;
+use crate::select::Selection;
+use crate::{Contracts, Crate, Error};
+use antt::{Location, Module};
+use base::{Name, Span, checked};
+use descriptions::{Claim, Kind};
+use elaborate::Elaborated;
+use std::collections::{BTreeMap, BTreeSet};
+use types::{Implementation, Item, ItemKind};
+
+/// The goals that clauses need. Each is its function's path, a space and its suffix.
+#[derive(Drop)]
+pub struct Claimed {
+    /// Of the crate's functions, and of the linked functions below it.
+    all: BTreeSet<String>,
+    of_definitions: Vec<Name>,
+}
+
+impl Claimed {
+    #[never_panics]
+    pub fn new(claims: &[Claim<'_>], below: &[Contracts]) -> Self {
+        let (mut all, mut of_definitions) = (BTreeSet::new(), Vec::new());
+        for contracts in below {
+            for goal in contracts.claimed() {
+                all.insert(String::from(goal.as_str()));
+            }
+        }
+        for claim in claims {
+            let suffixes = match claim.kind {
+                Kind::Contract | Kind::Async(_) | Kind::Main => vec![""],
+                Kind::Spec => vec!["", "-spec"],
+                Kind::Io => vec!["-io"],
+                Kind::Rows => vec!["-rows"],
+                Kind::Step => vec!["-step"],
+                Kind::Ownership(_) => Vec::new(),
+            };
+            for suffix in suffixes {
+                let goal = format!("{} {suffix}", claim.item.get().path().as_str());
+                if claim.item.get().is_linked() {
+                    of_definitions.push(Name::new(&goal));
+                }
+                all.insert(goal);
+            }
+        }
+        Claimed {
+            all,
+            of_definitions,
+        }
+    }
+
+    /// Those of the crate's linked functions, which the crate that defines one has to meet.
+    #[never_panics]
+    pub fn of_definitions(&self) -> &[Name] {
+        &self.of_definitions
+    }
+
+    /// A function that nothing describes, such as a closure's method, needs its plain goal.
+    #[never_panics]
+    fn suffixes_of(&self, path: &str) -> Vec<&'static str> {
+        let mut suffixes = Vec::new();
+        for suffix in vec!["", "-spec", "-io", "-rows"] {
+            if self.all.contains(&format!("{path} {suffix}")) {
+                suffixes.push(suffix);
+            }
+        }
+        if suffixes.is_empty() {
+            suffixes.push("");
+        }
+        suffixes
+    }
+}
+
+/// `theorems` has a proof of each goal, under the goal's name.
+#[never_panics]
+pub fn check_nothing_is_skipped(
+    source: &Crate<'_>,
+    headers: &Headers,
+    bodies: &[Elaborated],
+    claimed: &Claimed,
+    selection: Selection<'_>,
+    theorems: &mut Module,
+) -> Result<(), Vec<Error>> {
+    let mut goals = BTreeSet::new();
+    for definition in theorems.take_definitions() {
+        if definition.is_opaque {
+            goals.insert(String::from(definition.name.as_str()));
+        }
+        theorems.add(definition);
+    }
+
+    // Each goal counts only once, since `f-io` may be `f`'s or `f::io`'s.
+    for (location, path, written) in &functions_of(source, headers, bodies)? {
+        let name = antt_name(path);
+        for suffix in claimed.suffixes_of(path.as_str()) {
+            let has_goal = goals.remove(&format!("{name}{suffix}"))
+                || name.as_str() == "main"
+                    && suffix.is_empty()
+                    && goals.remove(&String::from("main-io"));
+            if !has_goal && selection.has(path, written) {
+                return Err(vec![Error::NoGoal(*location)]);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where every function that has code is written, the path of its contract, and its own path. A closure's
+/// methods are at its function.
+///
+/// It fails if an id leads to another crate's item, or if two ids lead to one.
+#[never_panics]
+fn functions_of(
+    source: &Crate<'_>,
+    headers: &Headers,
+    bodies: &[Elaborated],
+) -> Result<Vec<(Location, Name, Name)>, Vec<Error>> {
+    let (mut paths, mut places, mut functions) = (BTreeSet::new(), BTreeMap::new(), Vec::new());
+    for it in &source.items() {
+        // A returned `impl Trait` and its impls only stand for others.
+        if headers.definitions.items().real_of(it.id).is_some() {
+            continue;
+        }
+
+        let location = Location::new(
+            checked::to_u32(it.file),
+            Span::new(it.item.span().start(), 0),
+        );
+        let Some(item) = headers.definitions.items().find(it.id) else {
+            return Err(vec![Error::NoGoal(location)]);
+        };
+        if item.krate() != source.name || !paths.insert(String::from(item.path().as_str())) {
+            return Err(vec![Error::NoGoal(location)]);
+        }
+
+        if headers.private_constants.contains(&it.id) {
+            continue;
+        }
+        if let ItemKind::Function(_) = item.kind() {
+            places.insert(it.id, location);
+        }
+        let items = headers.definitions.items();
+        if has_code(item) && !items.is_derived_twin(it.id) {
+            let stated = items.find(items.in_mir(it.id)).unwrap_or(item);
+            functions.push((location, path_of(stated), path_of(item)));
+        }
+    }
+
+    for elaborated in bodies {
+        if let Some((function, _)) = elaborated.bodies().first()
+            && let Some(location) = places.get(function)
+        {
+            for item in elaborated.items() {
+                if has_code(item) {
+                    functions.push((*location, path_of(item), path_of(item)));
+                }
+            }
+        }
+    }
+    Ok(functions)
+}
+
+#[never_panics]
+fn path_of(item: &Item) -> Name {
+    Name::new(item.path().as_str())
+}
+
+/// The prover treats some constants as functions, which don't count.
+#[never_panics]
+fn has_code(item: &Item) -> bool {
+    item.constant().is_none()
+        && matches!(item.kind(), ItemKind::Function(it) if matches!(it.implementation(), Implementation::Written | Implementation::Derived | Implementation::Upcast))
+}

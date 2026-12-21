@@ -1,0 +1,376 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of each instruction, always in the shortest form but for jumps and `LeaWide`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Above, AboveOrEqual, Adc, Add, Address, Alu, AluOp, And, Below, BelowOrEqual, Bits, Bits16,
+    Bits32, Bits64, Bits8, BitsOp, Call, CallIndirect, ClearHighHalves, Cmov, Cmp, Condition, Cqo,
+    Div, Double, Equal, EqualWide, Float, FloatOp, FloatToFloat, FloatToInt, FromXmm, Greater,
+    GreaterOrEqual, Idiv, Imm, Imul, Instruction, IntToFloat, Jump, JumpIf, JumpIndirect, Lea,
+    LeaWide, Less, LessOrEqual, Load, LoadAddress, LoadWide, Locked, LockedOp, Lzcnt, Mem, Mov,
+    MovAbs, Mul, MulAdd, NoParity, NotEqual, Or, Parity, Pause, Popcnt, Precision, R10, R11, R12,
+    R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Register, Relative, RelativeOp, Ret,
+    Rorx, Rounding, Rsi, Rsp, Sar, Sbb, Set, Shift, ShiftImm, ShiftOp, Shl, Shr, SignExtend,
+    SignsWide, Single, Source, SpreadWide, Store, StoreWide, Sub, Syscall, TiesEven, ToXmm,
+    TowardNegative, TowardPositive, TowardZero, Tzcnt, Ucomis, Ud2, Width, Xmm, Xmm0, Xmm1, Xmm2,
+    Xmm3, Xmm4, Xmm5, Xmm6, Xmm7, Xor, ZeroExtend
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.specs.Code use little_endian
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Tests use if◌then◌else◌
+from RattleLemmas.Widths use FitsSigned, of_ℤ, w32
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, not, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+
+-- ## Operands
+
+abbrev pub IsI32 : ℤ → Type 0
+IsI32 n = FitsSigned w32 n
+
+abbrev pub SourceInRange : Source → Type 0
+SourceInRange (Reg _) = Unit
+SourceInRange (Mem a) = IsI32 a.offset
+SourceInRange (Imm n) = IsI32 n
+
+-- ## Fields
+
+abbrev pub number : Register → ℕ
+number Rax = 0
+number Rcx = 1
+number Rdx = 2
+number Rbx = 3
+number Rsp = 4
+number Rbp = 5
+number Rsi = 6
+number Rdi = 7
+number R8 = 8
+number R9 = 9
+number R10 = 10
+number R11 = 11
+number R12 = 12
+number R13 = 13
+number R14 = 14
+number R15 = 15
+
+-- Each number fits its Rattle type.
+abbrev pub InRange : Instruction → Type 0
+InRange (Mov _ from) = SourceInRange from
+InRange (MovAbs _ n) = n < 2 ^ 64
+InRange (Lea _ a) = IsI32 a.offset
+InRange (LeaWide _ n) = n < 2 ^ 32
+InRange (Load _ _ a) = IsI32 a.offset
+InRange (Store _ a _) = IsI32 a.offset
+InRange (LoadWide a) = IsI32 a.offset
+InRange (EqualWide a) = IsI32 a.offset
+InRange (StoreWide a) = IsI32 a.offset
+InRange (Alu _ _ from) = SourceInRange from
+InRange (Imul _ from) = SourceInRange from
+InRange (ShiftImm _ _ count) = count < 256
+InRange (Rorx _ count) = count < 256
+InRange (Locked _ _ a _) = IsI32 a.offset
+InRange (Relative _ distance) = distance < 2 ^ 32
+InRange _ = Unit
+
+abbrev pub xmm_number : Xmm → ℕ
+xmm_number Xmm0 = 0
+xmm_number Xmm1 = 1
+xmm_number Xmm2 = 2
+xmm_number Xmm3 = 3
+xmm_number Xmm4 = 4
+xmm_number Xmm5 = 5
+xmm_number Xmm6 = 6
+xmm_number Xmm7 = 7
+
+abbrev pub alu_code : AluOp → ℕ
+alu_code Add = 0
+alu_code Or = 1
+alu_code Adc = 2
+alu_code Sbb = 3
+alu_code And = 4
+alu_code Sub = 5
+alu_code Xor = 6
+alu_code Cmp = 7
+
+abbrev pub shift_code : ShiftOp → ℕ
+shift_code Shl = 4
+shift_code Shr = 5
+shift_code Sar = 7
+
+abbrev pub condition_code : Condition → ℕ
+condition_code Below = 2
+condition_code AboveOrEqual = 3
+condition_code Equal = 4
+condition_code NotEqual = 5
+condition_code BelowOrEqual = 6
+condition_code Above = 7
+condition_code Parity = 10
+condition_code NoParity = 11
+condition_code Less = 12
+condition_code GreaterOrEqual = 13
+condition_code LessOrEqual = 14
+condition_code Greater = 15
+
+abbrev pub rounding_code : Rounding → ℕ
+rounding_code TiesEven = 8
+rounding_code TowardNegative = 9
+rounding_code TowardPositive = 10
+rounding_code TowardZero = 11
+
+abbrev pub round_opcode : Precision → ℕ
+round_opcode Single = 0x0A
+round_opcode Double = 0x0B
+
+abbrev pub float_prefix : Precision → ℕ
+float_prefix Single = 0xF3
+float_prefix Double = 0xF2
+
+abbrev pub float_rex : Precision → ℕ
+float_rex Single = 0
+float_rex Double = 0x48
+
+abbrev pub other : Precision → Precision
+other Single = Double
+other Double = Single
+
+abbrev pub alu_opcode : AluOp → ℕ
+alu_opcode op = 8 * alu_code op + 3
+
+-- Without a REX prefix, byte registers 4 to 7 would be `ah` to `bh`.
+abbrev pub byte_rex : Register → ℕ
+byte_rex r = if leb 4 (number r) then 0x40 else 0
+
+-- An `i32` in two's complement.
+abbrev pub low_bits : ℤ → ℕ
+low_bits n = of_ℤ w32 n
+
+abbrev pub sign_extended : ℤ → ℕ
+sign_extended n = if ltb (low_bits n) (2 ^ 31) then low_bits n else low_bits n + (2 ^ 64 - 2 ^ 32)
+
+-- Whether those bits are a number from -128 to 127.
+abbrev pub is_short : ℕ → Bool
+is_short bits = ltb bits 128 || leb (2 ^ 32 - 128) bits
+
+-- ## Forms
+--
+-- `rex` is a REX prefix, or 0 for none unless a register needs one. `reg` is a register's number or
+-- more of the opcode.
+
+unfoldable pub rex_prefix : (rex high_bits : ℕ) → Bytes
+rex_prefix rex high_bits =
+    if eqb rex 0
+    then (if eqb high_bits 0 then [] else [ 0x40 + high_bits ])
+    else [ rex + high_bits ]
+
+unfoldable pub opcode_bytes : ℕ → Bytes
+opcode_bytes opcode = if ltb 255 opcode then [ 0x0F, opcode % 256 ] else [ opcode % 256 ]
+
+unfoldable pub head : (rex opcode reg rm : ℕ) → Bytes
+head rex opcode reg rm = rex_prefix rex (reg / 8 * 4 + rm / 8) ++ opcode_bytes opcode
+
+abbrev pub modrm : (mode reg rm : ℕ) → ℕ
+modrm mode reg rm = mode * 64 + reg % 8 * 8 + rm % 8
+
+-- `rsp` and `r12` can be a base only through a SIB byte.
+unfoldable pub based : (mode reg base : ℕ) → Bytes
+based mode reg base = modrm mode reg base ∷ (if eqb (base % 8) 4 then [ 0x24 ] else [])
+
+-- `rbp` and `r13` always take an offset.
+unfoldable pub memory : (reg base offset : ℕ) → Bytes
+memory reg base offset =
+    if eqb offset 0 && not (eqb (base % 8) 5)
+    then based 0 reg base
+    else (if is_short offset
+        then based 1 reg base ++ [ offset % 256 ]
+        else based 2 reg base ++ little_endian 4 offset)
+
+unfoldable pub direct : (rex opcode reg rm : ℕ) → Bytes
+direct rex opcode reg rm = head rex opcode reg rm ++ [ modrm 3 reg rm ]
+
+unfoldable pub indirect : (rex opcode reg : ℕ) → Address → Bytes
+indirect rex opcode reg a =
+    head rex opcode reg (number a.base) ++ memory reg (number a.base) (low_bits a.offset)
+
+abbrev pub prefixed : (prefix rex opcode reg rm : ℕ) → Bytes
+prefixed prefix rex opcode reg rm = prefix ∷ direct rex opcode reg rm
+
+abbrev pub in_opcode : (rex : ℕ) → Register → Bytes
+in_opcode rex r = head rex (0xB8 + number r % 8) 0 (number r)
+
+unfoldable pub immediate : (opcode reg : ℕ) → Register → (n : ℕ) → Bytes
+immediate opcode reg r n =
+    if is_short n
+    then direct 0x48 (opcode + 2) reg (number r) ++ [ n % 256 ]
+    else direct 0x48 opcode reg (number r) ++ little_endian 4 n
+
+unfoldable pub sized : Width → (opcode : ℕ) → Register → Address → Bytes
+sized Bits8 opcode r a = indirect (byte_rex r) opcode (number r) a
+sized Bits16 opcode r a = 0x66 ∷ indirect 0 (opcode + 1) (number r) a
+sized Bits32 opcode r a = indirect 0 (opcode + 1) (number r) a
+sized Bits64 opcode r a = indirect 0x48 (opcode + 1) (number r) a
+
+abbrev pub scalar : Precision → (opcode : ℕ) → Xmm → Xmm → Bytes
+scalar precision opcode x y =
+    prefixed (float_prefix precision) 0 opcode (xmm_number x) (xmm_number y)
+
+-- ## Instructions
+
+unfoldable pub constant : Register → ℕ → Bytes
+constant r n =
+    if leb n 0xFFFFFFFF
+    then in_opcode 0 r ++ little_endian 4 n
+    else (if leb (2 ^ 64 - 2 ^ 31) n
+        then direct 0x48 0xC7 0 (number r) ++ little_endian 4 (n % 2 ^ 32)
+        else in_opcode 0x48 r ++ little_endian 8 n)
+
+-- The register is an index with no base, which always takes four bytes of offset.
+abbrev pub lea_wide_opcode : Register → Bytes
+lea_wide_opcode r = [ 0x48 + number r / 8 * 6, 0x8D, modrm 0 (number r) 4, modrm 0 (number r) 5 ]
+
+-- `rsp` can't be an index, so it is a base.
+unfoldable pub lea_wide : Register → (n : ℕ) → Bytes
+lea_wide r n =
+    if eqb (number r) 4
+    then head 0x48 0x8D 4 4 ++ memory 4 4 n
+    else lea_wide_opcode r ++ little_endian 4 n
+
+unfoldable pub load : Register → Width → Address → Bytes
+load r Bits8 a = indirect 0 0x0FB6 (number r) a
+load r Bits16 a = indirect 0 0x0FB7 (number r) a
+load r Bits32 a = indirect 0 0x8B (number r) a
+load r Bits64 a = indirect 0x48 0x8B (number r) a
+
+unfoldable pub zero_extension : Register → Width → Bytes
+zero_extension r Bits8 = direct (byte_rex r) 0x0FB6 (number r) (number r)
+zero_extension r Bits16 = direct 0 0x0FB7 (number r) (number r)
+zero_extension r Bits32 = direct 0 0x8B (number r) (number r)
+zero_extension r Bits64 = direct 0x48 0x8B (number r) (number r)
+
+unfoldable pub sign_extension : Register → Width → Bytes
+sign_extension r Bits8 = direct 0x48 0x0FBE (number r) (number r)
+sign_extension r Bits16 = direct 0x48 0x0FBF (number r) (number r)
+sign_extension r Bits32 = direct 0x48 0x63 (number r) (number r)
+sign_extension r Bits64 = direct 0x48 0x8B (number r) (number r)
+
+unfoldable pub shift_by : ShiftOp → Register → (count : ℕ) → Bytes
+shift_by op r count = direct 0x48 0xC1 (shift_code op) (number r) ++ [ count ]
+
+abbrev pub rorx : Register → (count : ℕ) → Bytes
+rorx r count =
+    [ 0xC4, 0xE3 - number r / 8 * 0xA0, 0xFB, 0xF0, modrm 3 (number r) (number r), count ]
+
+unfoldable pub bits : BitsOp → Register → Register → Bytes
+bits Popcnt r from = prefixed 0xF3 0x48 0x0FB8 (number r) (number from)
+bits Lzcnt r from = prefixed 0xF3 0x48 0x0FBD (number r) (number from)
+bits Tzcnt r from = prefixed 0xF3 0x48 0x0FBC (number r) (number from)
+
+unfoldable pub locked : LockedOp → Width → Address → Register → Bytes
+locked LockedOp.Swap width a r = sized width 0x86 r a
+locked LockedOp.Add width a r = 0xF0 ∷ sized width 0x0FC0 r a
+locked LockedOp.CompareSwap width a r = 0xF0 ∷ sized width 0x0FB0 r a
+
+-- The last byte of a VEX prefix, which has the precision and one more register.
+abbrev pub vex_byte : Precision → Xmm → ℕ
+vex_byte Single x = (15 - xmm_number x) * 8 + 0x01
+vex_byte Double x = (15 - xmm_number x) * 8 + 0x81
+
+abbrev pub mul_add : Precision → (sum x y : Xmm) → Bytes
+mul_add precision sum x y =
+    [ 0xC4, 0xE2, vex_byte precision x, 0xB9, modrm 3 (xmm_number sum) (xmm_number y) ]
+
+-- Between `ymm15` and memory. The prefix is a byte shorter if the base needs no more bits.
+unfoldable pub move_wide : (opcode : ℕ) → Address → Bytes
+move_wide opcode a =
+    (if ltb (number a.base) 8 then [ 0xC5, 0x7C, opcode ] else [ 0xC4, 0x41, 0x7C, opcode ])
+    ++ memory 15 (number a.base) (low_bits a.offset)
+
+unfoldable pub equal_wide : Address → Bytes
+equal_wide a =
+    [ 0xC4, if ltb (number a.base) 8 then 0x62 else 0x42, 0x05, 0x29 ]
+    ++ memory 15 (number a.base) (low_bits a.offset)
+
+abbrev pub signs_wide : Register → Bytes
+signs_wide r = [ 0xC4, if ltb (number r) 8 then 0xC1 else 0x41, 0x7D, 0x50, modrm 3 (number r) 15 ]
+
+abbrev pub spread_wide : Xmm → Bytes
+spread_wide x = [ 0xC4, 0x62, 0x7D, 0x59, modrm 3 15 (xmm_number x) ]
+
+abbrev pub round : Rounding → Precision → Xmm → Xmm → Bytes
+round rounding precision x y = [ 0x66, 0x0F, 0x3A, round_opcode precision,
+    modrm 3 (xmm_number x) (xmm_number y), rounding_code rounding ]
+
+unfoldable pub float : FloatOp → Precision → Xmm → Xmm → Bytes
+float FloatOp.Add precision x y = scalar precision 0x0F58 x y
+float FloatOp.Sub precision x y = scalar precision 0x0F5C x y
+float FloatOp.Mul precision x y = scalar precision 0x0F59 x y
+float FloatOp.Div precision x y = scalar precision 0x0F5E x y
+float FloatOp.Sqrt precision x y = scalar precision 0x0F51 x y
+float (FloatOp.Round rounding) precision x y = round rounding precision x y
+
+unfoldable pub ucomis : Precision → Xmm → Xmm → Bytes
+ucomis Single x y = direct 0 0x0F2E (xmm_number x) (xmm_number y)
+ucomis Double x y = prefixed 0x66 0 0x0F2E (xmm_number x) (xmm_number y)
+
+unfoldable pub relative_opcode : RelativeOp → Bytes
+relative_opcode Jump = head 0 0xE9 0 0
+relative_opcode (JumpIf c) = head 0 (0x0F80 + condition_code c) 0 0
+relative_opcode Call = head 0 0xE8 0 0
+relative_opcode (LoadAddress r) = head 0x48 0x8D (number r) 0 ++ [ modrm 0 (number r) 5 ]
+
+abbrev pub relative : RelativeOp → (distance : ℕ) → Bytes
+relative op distance = relative_opcode op ++ little_endian 4 distance
+
+unfoldable pub encode : Instruction → Bytes
+encode (Mov r (Reg from)) = direct 0x48 0x8B (number r) (number from)
+encode (Mov r (Mem a)) = indirect 0x48 0x8B (number r) a
+encode (Mov r (Imm n)) = constant r (sign_extended n)
+encode (MovAbs r n) = constant r n
+encode (Lea r a) = indirect 0x48 0x8D (number r) a
+encode (LeaWide r n) = lea_wide r n
+encode (Load r width a) = load r width a
+encode (Store width a r) = sized width 0x88 r a
+encode (ZeroExtend r width) = zero_extension r width
+encode (SignExtend r width) = sign_extension r width
+encode (Alu op r (Reg from)) = direct 0x48 (alu_opcode op) (number r) (number from)
+encode (Alu op r (Mem a)) = indirect 0x48 (alu_opcode op) (number r) a
+encode (Alu op r (Imm n)) = immediate 0x81 (alu_code op) r (low_bits n)
+encode (Imul r (Reg from)) = direct 0x48 0x0FAF (number r) (number from)
+encode (Imul r (Mem a)) = indirect 0x48 0x0FAF (number r) a
+encode (Imul r (Imm n)) = immediate 0x69 (number r) r (low_bits n)
+encode Cqo = head 0x48 0x99 0 0
+encode (Mul r) = direct 0x48 0xF7 4 (number r)
+encode (Div r) = direct 0x48 0xF7 6 (number r)
+encode (Idiv r) = direct 0x48 0xF7 7 (number r)
+encode (Shift op r) = direct 0x48 0xD3 (shift_code op) (number r)
+encode (ShiftImm op r count) = shift_by op r count
+encode (Rorx r count) = rorx r count
+encode (Set c r) = direct (byte_rex r) (0x0F90 + condition_code c) 0 (number r)
+encode (Cmov c r from) = direct 0x48 (0x0F40 + condition_code c) (number r) (number from)
+encode (Bits op r from) = bits op r from
+encode (Locked op width a r) = locked op width a r
+encode (ToXmm x r) = prefixed 0x66 0x48 0x0F6E (xmm_number x) (number r)
+encode (FromXmm precision r x) =
+    prefixed 0x66 (float_rex precision) 0x0F7E (xmm_number x) (number r)
+encode (Float op precision x y) = float op precision x y
+encode (MulAdd precision sum x y) = mul_add precision sum x y
+encode (Ucomis precision x y) = ucomis precision x y
+encode (IntToFloat precision x r) =
+    prefixed (float_prefix precision) 0x48 0x0F2A (xmm_number x) (number r)
+encode (FloatToInt precision r x) =
+    prefixed (float_prefix precision) 0x48 0x0F2C (number r) (xmm_number x)
+encode (FloatToFloat to x y) = scalar (other to) 0x0F5A x y
+encode (LoadWide a) = move_wide 0x10 a
+encode (StoreWide a) = move_wide 0x11 a
+encode (EqualWide a) = equal_wide a
+encode (SignsWide r) = signs_wide r
+encode (SpreadWide x) = spread_wide x
+encode ClearHighHalves = [ 0xC5, 0xF8, 0x77 ]
+encode (Relative op distance) = relative op distance
+encode (CallIndirect r) = direct 0 0xFF 2 (number r)
+encode (JumpIndirect r) = direct 0 0xFF 4 (number r)
+encode Ret = head 0 0xC3 0 0
+encode Ud2 = head 0 0x0F0B 0 0
+encode Syscall = head 0 0x0F05 0 0
+encode Pause = 0xF3 ∷ head 0 0x90 0 0

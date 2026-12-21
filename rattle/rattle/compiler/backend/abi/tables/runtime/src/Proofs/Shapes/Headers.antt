@@ -1,0 +1,501 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a value's head says, and reading and filling one word of a layout.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Layout use extent_of, layout_of, layout_within
+from RattleLanguage.Syntax use TypeDefinition, TypeId
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, a_const, array_of, from_args, instance_of, maybe_uninit_of,
+    scalar, simd_of, witness_of
+from RattleTableRuntime.Contents use
+    Plays, is_witness_value, layout_word, own_slots, resolved_word, role_of, step_word
+from RattleTableRuntime.Keys use a_slot, count_below, head_for
+from RattleTableRuntime.Language use Name, fill, in_type, read_info
+from RattleTableRuntime.Meaning use Caller, HasWord, Memory, Postcondition, Reads, in_cache
+from RattleTableRuntime.Proofs.Rules use enter
+from RattleTableRuntime.Proofs.Shapes.Drafts use Words, with_words
+from RattleTableRuntime.Proofs.Shapes.Numbers use Yields, yields
+from RattleTableRuntime.Proofs.Shapes.Variants use IsKnown, extent_word
+from RattleTableRuntime.Proofs.Slots use fills_own, reads_own
+from RattleTableRuntime.Proofs.Steps.Recipes use
+    TypeAt, address_part, address_part_is, constant_facts, counts_of, has_arguments, impl_units,
+    moved_word, recipe_at, recipe_fits, type_header_at, type_words_at, witness_head
+from RattleTableRuntime.Proofs.Tables use content_of, inspect_table
+from RattleTableRuntime.Protocol use HasPosition, IsCache, in_block
+from RattleTableRuntime.Runtime use Calls
+from RattleTableRuntime.Scratch use niche_size_slot
+from RattleTableRuntime.TypeWords use IsLayoutWord, layout_words
+from RattleTables.Encoding use HasUnit, IsConstantAt, IsConstantTable, past
+from RattleTables.Executable use number_at
+from RattleTables.Format use
+    array_head, const_head, depth_unit, first_address, first_power, impl_kind, info_at,
+    layout_slots, maybe_uninit_head, simd_head
+from RattleTables.Metadata use HasLayout, all_fields, digit_of, is_scalar_type
+from RattleTables.Proofs.Growing use still_has_layout
+from RattleTables.Proofs.Lists use inspect, settled_value
+from RattleTables.Proofs.View use same_view, ◌then◌
+from RattleTables.Recipe use is_constant, is_enum
+from RattleTables.Stored use Tables
+from RattleTables.Table use impl_item, or_zero, slot_at, type_item, value_table, word_at
+from RattleTables.View use Extends, Represents, View
+from RattleUsable.Proofs.Deeper use is_found_deeper
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use length
+from native.Nat use pow-le-pow_right
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (declarations : Declarations) where
+  pub fails_shallower : (ty : Concrete) (low high : ℕ)
+      → low ≤ high
+      → layout_within declarations high ty ≡ none
+      → layout_within declarations low ty ≡ none
+  fails_shallower ty low zero at_most fails =
+      let same : low ≡ 0 = omega only at_most in λ j. layout_within declarations (same j) ty
+  fails_shallower ty low (suc high) at_most fails = elim (ℕ_discrete low (suc high)) [
+    | yes same ↦ ap (λ n. layout_within declarations n ty) same ∙ fails
+    | no other ↦ elim (inspect (layout_within declarations high ty)) [
+      | inl also ↦ fails_shallower ty low high (omega only (at_most, other)) also
+      | inr (layout, found) ↦
+          absurd
+            (none-ne-some layout (sym fails ∙ is_found_deeper declarations high ty layout found))
+    ]
+  ]
+
+  -- The outer type nests more deeply, and has no layout unless the inner one has.
+  pub record IsInner (inner outer : Concrete) : Type 0 where
+    pub fails : (limit : ℕ)
+        → layout_within declarations limit inner ≡ none
+        → layout_within declarations (suc limit) outer ≡ none
+
+  pub fails_outside : {inner outer : Concrete}
+      → IsInner inner outer
+      → layout_of declarations inner ≡ none
+      → layout_of declarations outer ≡ none
+  fails_outside {inner} is_inner fails = is_inner.fails _ (
+      fails_shallower inner declarations.limits.max_type_depth
+        (suc declarations.limits.max_type_depth) omega fails)
+
+  pub is_uninhabited :
+      {word : ℕ → Option ℕ} {table : ℕ} {ty : Concrete} (it : HasLayout declarations word table ty)
+      → it.info / 2 ^ 24 % 2 ≡ cond it.layout.inhabited 0 1
+  is_uninhabited it = grind_qf only it.flags.1
+
+  pub depth_bounds :
+      {word : ℕ → Option ℕ} {table : ℕ} {ty : Concrete} (it : HasLayout declarations word table ty)
+      → 0 < digit_of it.info 32 16 × digit_of it.info 32 16 ≤ suc declarations.limits.max_type_depth
+  depth_bounds it =
+      (elim (dec_lt 0 (digit_of it.info 32 16)) [
+        | yes positive ↦ positive
+        | no empty ↦ absurd (none-ne-some it.layout (it.depth.from_then_on 0 (omega only empty)))
+      ],
+        (settled_value it.depth (suc declarations.limits.max_type_depth) it.has_layout).1)
+
+-- An array, a vector or a `MaybeUninit`, by its head.
+abbrev pub built_from : (head : ℕ) (inner : Concrete) (count : ℕ) → Concrete
+built_from head inner count =
+    cond (eqb head array_head) (array_of inner count)
+      (cond (eqb head simd_head) (simd_of inner count) (maybe_uninit_of inner))
+
+mod _ (caller : Caller) where
+  -- The call changes no scratch word.
+  pub record Updates (tables : Tables) (words : Words) (room : ℕ) (name : Name) (arguments : List ℕ)
+      (Ensures : ℕ → View → Type 0) : Type 1 where
+    pub next : {Then : Postcondition}
+        → ((n : ℕ) (later : Tables)
+            → IsCache caller.is_linked later
+            → Extends tables.view later.view
+            → Ensures n later.view
+            → Then n (with_words later words))
+        → Calls caller room name arguments (with_words tables words) Then
+
+  pub data IsForm (head : ℕ) (ty : Concrete) : Type 0 where
+    is_built : (inner : Concrete) (count : ℕ)
+        → 0 < head × head ≤ maybe_uninit_head
+        → ty ≡ built_from head inner count
+        → IsForm head ty
+    is_generic : (id : TypeId) (arguments : GenericArgs) (at : TypeAt caller.is_linked id head)
+        → first_address ≤ head
+        → caller.executable.recipe_address (type_item id) ≡ some head
+        → 0 < at.definition.generics.parameter_count
+        → length (from_args arguments) ≡ at.definition.generics.parameter_count
+        → ty ≡ instance_of id arguments
+        → IsForm head ty
+
+  -- A type whose table is in the cache.
+  pub record IsOwnType (view : View) (table : ℕ) (ty : Concrete) : Type 0 where
+    pub represents : Represents view table ty
+    pub n : ℕ
+    pub has_word : view.word (word_at table 0) ≡ some n
+    pub form : IsForm (address_part n) ty
+    pub is_type :
+        (is_witness_value ty ≡ false)
+        × (is_scalar_type ty ≡ false)
+        × (own_slots caller.executable ty ≡ layout_words caller.executable.program.declarations ty)
+    pub has_position : (index : ℕ)
+        → index < count_below caller.executable (address_part n)
+        → HasPosition caller.is_linked (value_table ty) (a_slot index)
+    pub has_room :
+        layout_words caller.executable.program.declarations ty
+        ≤ count_below caller.executable (address_part n)
+
+  pub still_own : {old new : View} {table : ℕ} {ty : Concrete}
+      → Extends old new
+      → IsOwnType old table ty
+      → IsOwnType new table ty
+  still_own grows it = record {
+    represents = grows.table_at _ _ it.represents;
+    n = it.n;
+    has_word = grows.word _ _ it.has_word;
+    form = it.form;
+    is_type = it.is_type;
+    has_position = it.has_position;
+    has_room = it.has_room;
+  }
+
+  pub data Sort (view : View) (table : ℕ) (ty : Concrete) : Type 0 where
+    a_fixed_type :
+        view.word (word_at table 0) ≡ some 0
+        → is_constant ty ≡ true
+        → IsConstantTable caller.executable table ty
+        → IsConstantAt caller.executable table (value_table ty)
+        → Sort view table ty
+    no_type : (n : ℕ)
+        → view.word (word_at table 0) ≡ some n
+        → layout_of caller.executable.program.declarations ty ≡ none
+        → (address_part n ≡ const_head)
+          ⊎ (first_address ≤ address_part n
+              × HasUnit caller.executable (past (address_part n) 0) impl_kind)
+        → Sort view table ty
+    an_own_type : IsOwnType view table ty → Sort view table ty
+
+  pub words_of_named : (id : TypeId) (arguments : GenericArgs) (it : TypeDefinition)
+      → caller.executable.program.declarations.types id ≡ some it
+      → layout_words caller.executable.program.declarations (instance_of id arguments)
+        ≡ layout_slots + (length (all_fields it.variants) + cond (is_enum it) 2 0)
+  words_of_named _ _ _ is_declared = rw is_declared
+
+  value_head : (ty : Concrete) (head : ℕ)
+      → head_for caller.executable (value_table ty) ≡ some head
+      → head < 2 ^ 47
+  value_head (witness_of id arguments) head found =
+      (recipe_fits caller.is_linked _ _ (witness_head caller.is_linked id arguments head found).0).1
+  value_head (instance_of id arguments) head found =
+      (recipe_fits caller.is_linked _ _
+        (has_arguments caller.is_linked (type_item id) (length (from_args arguments)) head
+          found).0).1
+  value_head _ _ found = grind_qf only found
+
+  mod _ {tables : Tables} (is_cache : IsCache caller.is_linked tables) where
+    pub in_image : (address n : ℕ)
+        → number_at caller.executable 8 address ≡ some n
+        → tables.view.word address ≡ some n
+    in_image = is_cache.has_constants.word
+
+    pub has_power : (exponent : ℕ)
+        → exponent < 64
+        → tables.view.word (word_at caller.executable.built_in_address (exponent + first_power))
+          ≡ some (2 ^ exponent)
+    has_power exponent small =
+        moved_word caller.is_linked is_cache (omega only small)
+          (in_image _ _ (caller.is_linked.has_power exponent small))
+
+    in_the_cache : (table : ℕ) (ty : Concrete) (n : ℕ)
+        → Represents tables.view table ty
+        → tables.view.word (word_at table 0) ≡ some n
+        → head_for caller.executable (value_table ty) ≡ some (address_part n)
+        → Sort tables.view table ty
+    in_the_cache table ty n represents has_word has_head = by_type ty refl has_head
+      where
+        own :
+            IsForm (address_part n) ty
+            → (is_witness_value ty ≡ false)
+              × (is_scalar_type ty ≡ false)
+              × (own_slots caller.executable ty
+                  ≡ layout_words caller.executable.program.declarations ty)
+            → layout_words caller.executable.program.declarations ty
+              ≤ count_below caller.executable (address_part n)
+            → Sort tables.view table ty
+        own form is_type has_room = an_own_type (record {
+          represents = represents;
+          n = n;
+          has_word = has_word;
+          form = form;
+          is_type = is_type;
+          has_room = has_room;
+          has_position = λ _ inside. in_block _ has_head inside λ wrong. absurd (cc only wrong);
+        })
+
+        IsType : Concrete → Type 0
+        IsType it =
+            (is_witness_value it ≡ false)
+            × (is_scalar_type it ≡ false)
+            × (own_slots caller.executable it
+                ≡ layout_words caller.executable.program.declarations it)
+
+        built : (head : ℕ) (inner : Concrete) (count : ℕ)
+            → ty ≡ built_from head inner count
+            → some head ≡ some (address_part n)
+            → IsType (built_from head inner count)
+            → 0 < head
+              × head ≤ maybe_uninit_head
+              × layout_words caller.executable.program.declarations (built_from head inner count)
+                ≤ count_below caller.executable head
+            → Sort tables.view table ty
+        built head inner count same found is_type facts =
+            let is_head = some-injective head _ found in
+            own
+              (is_built inner count (omega only (facts.0, facts.1, is_head))
+                (same ∙ λ j. built_from (is_head j) inner count))
+              (subst⁻¹ IsType same is_type)
+              (omega only (facts.2, ap (layout_words caller.executable.program.declarations) same,
+                ap (count_below caller.executable) is_head))
+
+        by_type : (it : Concrete)
+            → ty ≡ it
+            → head_for caller.executable (value_table it) ≡ some (address_part n)
+            → Sort tables.view table ty
+        by_type (scalar _) _ found = absurd (none-ne-some _ found)
+        by_type (array_of inner count) same found =
+            built array_head inner count same found (refl, refl, refl) (omega only)
+        by_type (simd_of inner count) same found =
+            built simd_head inner count same found (refl, refl, refl) (omega only)
+        by_type (maybe_uninit_of inner) same found =
+            built maybe_uninit_head inner 0 same found (refl, refl, refl) (omega only)
+        by_type (a_const _) same found =
+            no_type n has_word (ap (layout_of caller.executable.program.declarations) same)
+              (inl (grind_qf only found))
+        by_type (witness_of id arguments) same found =
+            let has_recipe = (witness_head caller.is_linked id arguments _ found).0 in
+            no_type n has_word (ap (layout_of caller.executable.program.declarations) same) (
+              inr ((recipe_fits caller.is_linked _ _ has_recipe).0,
+                (impl_units caller.is_linked
+                  (recipe_at caller.is_linked (impl_item id) _ has_recipe)).kind))
+        by_type (instance_of id arguments) same found =
+            let (has_recipe, has_count, positive) =
+              has_arguments caller.is_linked (type_item id) (length (from_args arguments)) _
+                found in
+            let at : TypeAt caller.is_linked id (address_part n) =
+              recipe_at caller.is_linked (type_item id) _ has_recipe in
+            let counts = counts_of caller.is_linked _ _ has_recipe in
+            let right_count =
+              sym has_count ∙ counts.0 ∙ ap or_zero (type_header_at caller.is_linked at).1 in
+            let generic : 0 < at.definition.generics.parameter_count =
+              omega only (positive, right_count) in
+            own
+              (is_generic id arguments at (recipe_fits caller.is_linked _ _ has_recipe).0 has_recipe
+                generic right_count same)
+              (subst⁻¹ IsType same (refl, refl, refl))
+              (omega only
+                (ap (layout_words caller.executable.program.declarations) same
+                    ∙ words_of_named id arguments at.definition at.is_declared,
+                  (at.is_recipe.if_generic generic).0, at.is_recipe.are_few.0,
+                  counts.1 ∙ ap or_zero (type_words_at caller.is_linked at)))
+
+    pub sort_of :
+        (table : ℕ) (ty : Concrete) → Represents tables.view table ty → Sort tables.view table ty
+    sort_of table ty represents =
+        let unmoved : table ≡ word_at table 0 = omega only in
+        elim (inspect_table caller.is_linked is_cache represents) [
+          | inl is_at ↦ elim ((constant_facts caller.is_linked table _ is_at).if_value ty refl) [
+            | inl (fixed, it) ↦
+                a_fixed_type (moved_word caller.is_linked is_cache unmoved (in_image _ _ it.head))
+                  fixed it is_at
+            | inr (same, has_head, _) ↦
+                no_type const_head
+                  (moved_word caller.is_linked is_cache unmoved (in_image _ _ has_head))
+                  (ap (layout_of caller.executable.program.declarations) same) (inl refl)
+          ]
+          | inr it ↦
+              let same : it.head ≡ address_part (it.depth * depth_unit + it.head) =
+                omega only (address_part_is (it.depth * depth_unit + it.head),
+                  value_head ty it.head it.has_head) in
+              in_the_cache table ty _ represents
+                (moved_word caller.is_linked is_cache unmoved it.head_word.0)
+                (it.has_head ∙ λ j. some (same j))
+        ]
+
+  mod _ {view : View} {table : ℕ} {ty : Concrete} (own : IsOwnType view table ty) (index : ℕ)
+      (inside : index < layout_words caller.executable.program.declarations ty) where
+    has_role : role_of caller.executable (value_table ty) (a_slot index) ≡ layout_word ty index
+    has_role =
+        let test : ltb index (own_slots caller.executable ty) ≡ true =
+          grind_qf only (inside, own.is_type.2) in
+        λ j.
+          cond (test j) (cond (own.is_type.0 j) (resolved_word ty index) (layout_word ty index))
+            (step_word index)
+
+    own_position : HasPosition caller.is_linked (value_table ty) (a_slot index)
+    own_position = own.has_position index (omega only (inside, own.has_room))
+
+    filled_word : {tables : Tables} {n : ℕ}
+        → IsCache caller.is_linked tables
+        → Extends view tables.view
+        → tables.view.word (slot_at table index) ≡ some n
+        → IsLayoutWord caller.executable.program.declarations ty tables.view table index n
+    filled_word {tables} {n} is_cache grows has_word =
+        subst (Plays caller.is_linked tables.view (value_table ty) table n) has_role
+          (content_of caller.is_linked is_cache (grows.table_at _ _ own.represents) own_position
+            has_word).plays
+
+    pub fill_word : {tables : Tables} {words : Words} {room : ℕ} (value : ℕ)
+        → 0 < room
+        → IsCache caller.is_linked tables
+        → Extends view tables.view
+        → IsLayoutWord caller.executable.program.declarations ty tables.view table index value
+        → ((later : View)
+            → IsLayoutWord caller.executable.program.declarations ty later table index 0
+            → value ≡ 0)
+        → Updates tables words room fill [ table, index, value ] λ _ later.
+          (n : ℕ) × (later.word (slot_at table index) ≡ some n)
+          × IsLayoutWord caller.executable.program.declarations ty later table index n
+    fill_word {tables} {words} value deep is_cache grows is_word if_zero = record {
+      next = λ done. enter caller deep (refl,
+          λ _.
+            fills_own caller (with_words tables words) table (value_table ty) (a_slot index)
+              is_cache (grows.table_at _ _ own.represents) own_position value
+              (record {
+                plays =
+                    subst⁻¹ (Plays caller.is_linked tables.view (value_table ty) table value)
+                      has_role is_word;
+              })
+              (λ later _ it. if_zero later.view (
+                subst (Plays caller.is_linked later.view (value_table ty) table 0) has_role
+                  it.plays))
+              _
+              λ _ n later step has_word.
+                done 0 later step.is_cache step.extends
+                  (n, has_word, filled_word step.is_cache (grows then step.extends) has_word));
+    }
+
+  abbrev pub HasInfo : (table : ℕ) → Concrete → (n : ℕ) → View → Type 0
+  HasInfo table ty n view =
+      (n ≡ 0 → IsOwnType view table ty)
+      × (¬ (n ≡ 0)
+          → (it : HasLayout caller.executable.program.declarations view.word table ty) × (it.info
+              ≡ n))
+
+  pub read_info_spec : {tables : Tables} {words : Words} {room : ℕ} (table : ℕ) (ty : Concrete)
+      → 0 < room
+      → IsCache caller.is_linked tables
+      → Represents tables.view table ty
+      → (layout_of caller.executable.program.declarations ty ≡ none → caller.MayAbort)
+      → Updates tables words room read_info [ table ] (HasInfo table ty)
+  read_info_spec {tables} {words} table ty deep is_cache represents fails = record {
+    next = λ {Then} done. enter caller deep (refl,
+        λ _. elim (sort_of is_cache table ty represents) [
+          | a_fixed_type has_word _ it _ ↦ (0, in_cache has_word,
+              (λ _. elim it.layout [
+                | inl fixed ↦
+                    let own = still_has_layout is_cache.has_constants fixed in
+                    (_, in_cache own.words.1,
+                      (λ empty. absurd (
+                        omega only
+                          (empty, (depth_bounds caller.executable.program.declarations own).0)),
+                      λ filled. (_, in_cache own.words.1,
+                        done _ tables is_cache (same_view _)
+                          (λ empty. absurd (filled empty), λ _. (own, refl)))))
+                | inr (lacks, has_info) ↦ (0, in_cache (in_image is_cache _ _ has_info),
+                    (λ _. fails lacks, λ filled. absurd (filled refl)))
+              ],
+              λ other. absurd (other refl)))
+          | no_type n has_word lacks kind ↦
+              let high : const_head ≤ address_part n = elim kind [
+                | inl same ↦ omega only same
+                | inr large ↦ omega only large.0
+              ] in
+              (n, in_cache has_word, (λ empty. absurd (omega only (empty, high)),
+                λ _.
+                  (λ _. (λ _. fails lacks,
+                      λ large. elim kind [
+                        | inl same ↦ absurd (omega only (same, large))
+                        | inr (_, has_kind) ↦
+                            (_, has_kind, (λ _. fails lacks, λ same. absurd (omega only same)))
+                      ]),
+                    λ low. absurd (omega only (low, high)))))
+          | an_own_type own ↦
+              let inside : info_at < layout_words caller.executable.program.declarations ty =
+                omega only in
+              let reads : Reads caller (with_words tables words) (slot_at table info_at) Then =
+                reads_own caller (with_words tables words) table (value_table ty) (a_slot info_at)
+                  is_cache represents (own_position own info_at inside) Then
+                  λ later step.
+                    done _ later step.is_cache step.extends (λ _. still_own step.extends own,
+                      λ filled. elim (inspect (later.view.word (slot_at table info_at))) [
+                        | inl empty ↦ absurd (filled (ap or_zero empty))
+                        | inr (n, has_word) ↦
+                            let it =
+                              ((filled_word own info_at inside step.is_cache step.extends
+                                    has_word).if_info
+                                  refl).1
+                                later.view (same_view _) has_word in
+                            (it, ap or_zero (sym it.words.1))
+                      ]) in
+              elim own.form [
+                | is_built _ _ small _ ↦ (_, in_cache own.has_word,
+                    (λ empty. absurd (omega only (empty, small)),
+                    λ _. (λ high. absurd (omega only (high, small)), λ _. reads)))
+                | is_generic _ _ at large _ _ _ _ ↦ (_, in_cache own.has_word,
+                    (λ empty. absurd (omega only (empty, large)),
+                    λ _.
+                      (λ _. (λ low. absurd (omega only (low, large)),
+                          λ _. (_, (type_header_at caller.is_linked at).0,
+                            (λ other. absurd (other refl), λ _. reads))),
+                        λ _. reads)))
+              ]
+        ]);
+  }
+
+  mod _ {memory : Memory} (is_cache : IsCache caller.is_linked memory.tables) {table : ℕ}
+      {ty : Concrete}
+      (it : HasLayout caller.executable.program.declarations memory.tables.view.word table ty) where
+    pub has_align :
+        HasWord caller memory
+          (word_at caller.executable.built_in_address (it.info % 256 + first_power))
+          it.layout.align
+    has_align =
+        let same : it.info % 256 ≡ digit_of it.info 0 8 = omega only in
+        let raised = ap (λ n. 2 ^ n) same ∙ it.align in
+        in_cache (
+          has_power is_cache (it.info % 256) (elim (dec_lt (it.info % 256) 64) [
+            | yes small ↦ small
+            | no large ↦ absurd (
+                omega only (raised, it.is_small.1,
+                  let high : 64 ≤ it.info % 256 = omega only large in
+                    pow-le-pow_right {n = 2} (omega only) high))
+          ])
+          ∙ λ j. some (raised j))
+
+    pub in_type_spec : {room : ℕ} (index : ℕ)
+        → 0 < room
+        → IsKnown (extent_of it.layout) index
+        → Yields caller memory room in_type
+            [ table, index ]
+            (extent_word (extent_of it.layout) index)
+    in_type_spec index deep known = yields caller deep λ _ done.
+        let at = λ (n : ℕ) (same : index ≡ n). sym (ap (extent_word (extent_of it.layout)) same) in
+        let gap = it.has_niche in
+        (refl, (λ same. (_, in_cache it.words.1, (omega only, (_, has_align, done _ (at _ same)))),
+          λ not_align. (λ same. (_, in_cache it.words.0, done _ (at _ same)),
+            λ not_size.
+              (λ same. (_, in_cache it.words.1, (omega only, (omega only,
+                  done _ (is_uninhabited caller.executable.program.declarations it ∙ at _ same)))),
+                λ not_flag. (λ same. (_, in_cache gap.words.2, done _ (at _ same)),
+                  λ not_count.
+                    let place =
+                      gap.if_any (omega only (known, not_align, not_size, not_flag, not_count)) in
+                    (λ same. (_, in_cache gap.words.0, done _ (place.0 ∙ at _ same)),
+                      λ not_offset.
+                        (λ same. (_, in_cache gap.words.1, done _ (place.2 ∙ at _ same)),
+                          λ not_start. (_, in_cache it.words.1, (omega only, (omega only,
+                            done _ (
+                              place.1
+                              ∙ at niche_size_slot (
+                                  omega only (known.0, known.1, not_align, not_size, not_flag,
+                                    not_count, not_offset, not_start)))))))))))))

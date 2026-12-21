@@ -1,0 +1,275 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A function that may recurse takes in no large storage, but still takes in what is small.
+
+mod budget;
+
+use base::{ItemId, Name};
+use limits::CompilationConfig;
+use mir::Operand::{Constant, Copy};
+use mir::{
+    BinaryOp, Body, BodyBuf, ConstantBuf, Declaration, Entry, Function, FunctionRef, GenericArg,
+    Generics, IntTy, List, PackedDeclaration, PackedFunction, Place, Preorder, Rvalue, Statement,
+    Static, Term, TermBuf, Ty,
+};
+use mir_library::{Bodies, Declared, Defined, Hint, Library, Source};
+use mir_optimizer::{Budget, rewrite};
+use pool::Pool;
+
+const BYTE: Ty = Ty::Int(IntTy::U8);
+
+const LONG: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Not,
+    Directly,
+    ByPointer,
+    ByStatic,
+    ByLongStatic,
+    ThroughUnseen,
+    WithRoom,
+    AfterLoop,
+}
+
+fn main() {
+    for way in [
+        Way::Not,
+        Way::Directly,
+        Way::ByPointer,
+        Way::ByStatic,
+        Way::ByLongStatic,
+        Way::ThroughUnseen,
+        Way::WithRoom,
+        Way::AfterLoop,
+    ] {
+        let mut functions = vec![caller(way), large(way), small(), other(), unseen()];
+        if matches!(way, Way::AfterLoop) {
+            functions.extend([wrapper(), both()]);
+        }
+        let crates = [Bodies::new(functions, vec![table(), long_table()], Vec::new())];
+        let library = Library::new(&crates, CompilationConfig::default());
+        let (id, pool, lent) = (ItemId::root("program"), Pool::new(1), library.lend());
+        let result = rewrite(id, &crates[0], lent, lent, Budget::large(), &pool);
+        for it in result.changed() {
+            if it.name().as_str() == "caller" {
+                let (large, small) = (calls(it.item(), "large"), calls(it.item(), "small"));
+                println!("recursing {:?}: calls large {large}, small {small}", way);
+            }
+        }
+    }
+    budget::report(true);
+    budget::report(false);
+}
+
+fn calls(function: &PackedFunction, name: &str) -> bool {
+    let (mut walk, mut is_called) = (Preorder::new(function.get().body, ()), false);
+    while let Some(statement) = &walk.next_untagged() {
+        if let Statement::Call(_, FunctionRef::Function(callee, _), _) = statement {
+            is_called |= *callee == ItemId::root(name);
+        }
+        walk.enter(statement, ());
+    }
+    is_called
+}
+
+fn caller(way: Way) -> Defined {
+    let mut body = BodyBuf::new();
+    call(&mut body, "large");
+    call(&mut body, "small");
+    match way {
+        Way::Not => {}
+        Way::Directly => call(&mut body, "caller"),
+        Way::ByPointer => {
+            let pointer = Rvalue::FunctionPointer(named("caller"));
+            body.push(&Statement::Assign(1, pointer));
+            let through = FunctionRef::Indirect(Copy(1));
+            body.push(&Statement::Call(0, through, List::empty()));
+        }
+        Way::ByStatic => call_first_of(&mut body, "table"),
+        Way::ByLongStatic => call_first_of(&mut body, "long_table"),
+        Way::ThroughUnseen => call(&mut body, "unseen"),
+        Way::WithRoom => return roomy_caller(),
+        Way::AfterLoop => return looping_caller(),
+    }
+    body.push(&Statement::Return(Copy(0)));
+    define("caller", &TermBuf::new(), &body, Hint::NEVER)
+}
+
+/// Its many variables raise the limit on its frame, and it calls `large` in an arm that returns.
+fn roomy_caller() -> Defined {
+    let (mut body, mut arm) = (BodyBuf::new(), BodyBuf::new());
+    call(&mut arm, "large");
+    arm.push(&Statement::Return(Copy(0)));
+    call(&mut body, "small");
+    call_first_of(&mut body, "table");
+    let is_zero = Rvalue::Binary(BinaryOp::Eq, BYTE, Copy(0), Constant(BYTE, 0));
+    body.push(&Statement::Assign(2, is_zero));
+    body.push(&Statement::Cond(Copy(2), arm.as_body(), Body::empty()));
+    body.push(&Statement::Return(Copy(0)));
+
+    let mut variables = vec![BYTE, Ty::NonNull, Ty::Bool];
+    variables.extend_from_slice(&[BYTE; 30]);
+    let function = packed(&TermBuf::new(), &[], &variables, &body);
+    defined("caller", function, Hint::NEVER)
+}
+
+/// Each turn reaches `large` through `wrapper`, and its frame has room for the storage.
+fn looping_caller() -> Defined {
+    let (mut body, mut turn, mut done) = (BodyBuf::new(), BodyBuf::new(), BodyBuf::new());
+    call(&mut done, "caller");
+    done.push(&Statement::Return(Copy(0)));
+    call(&mut turn, "wrapper");
+    let is_zero = Rvalue::Binary(BinaryOp::Eq, BYTE, Copy(0), Constant(BYTE, 0));
+    turn.push(&Statement::Assign(2, is_zero));
+    turn.push(&Statement::Cond(Copy(2), done.as_body(), Body::empty()));
+    body.push(&Statement::Loop(turn.as_body()));
+
+    let mut variables = vec![BYTE, Ty::NonNull, Ty::Bool];
+    variables.extend_from_slice(&[BYTE; 30]);
+    let function = packed(&TermBuf::new(), &[], &variables, &body);
+    defined("caller", function, Hint::NEVER)
+}
+
+fn wrapper() -> Defined {
+    let (mut body, mut early) = (BodyBuf::new(), BodyBuf::new());
+    early.push(&Statement::Return(Copy(0)));
+    call(&mut body, "unseen");
+    let is_zero = Rvalue::Binary(BinaryOp::Eq, BYTE, Copy(0), Constant(BYTE, 0));
+    body.push(&Statement::Assign(1, is_zero));
+    body.push(&Statement::Cond(Copy(1), early.as_body(), Body::empty()));
+    call(&mut body, "large");
+    body.push(&Statement::Return(Copy(0)));
+    let function = packed(&TermBuf::new(), &[], &[BYTE, Ty::Bool], &body);
+    defined("wrapper", function, Hint::UNMARKED)
+}
+
+fn both() -> Defined {
+    let mut body = BodyBuf::new();
+    call(&mut body, "wrapper");
+    call(&mut body, "large");
+    body.push(&Statement::Return(Copy(0)));
+    define("both", &TermBuf::new(), &body, Hint::NEVER)
+}
+
+fn call_first_of(body: &mut BodyBuf, table: &str) {
+    let held = Place {
+        pointer: Copy(1),
+        ty: Ty::NonNull,
+        projections: List::empty(),
+    };
+    body.push(&Statement::Assign(1, Rvalue::StaticPointer(ItemId::root(table))));
+    body.push(&Statement::Assign(1, Rvalue::Load(held)));
+    let through = FunctionRef::Indirect(Copy(1));
+    body.push(&Statement::Call(0, through, List::empty()));
+}
+
+/// It lends its storage to `other`.
+fn large(way: Way) -> Defined {
+    let bytes = if matches!(way, Way::AfterLoop) {
+        600
+    } else {
+        2000
+    };
+    let (mut terms, mut inner, mut body) = (TermBuf::new(), BodyBuf::new(), BodyBuf::new());
+    let buffer = Ty::Term(terms.push(&Term::FixedArray(BYTE, bytes)));
+    inner.push(&Statement::Call(0, named("other"), List::new(&[Copy(1)])));
+    body.push(&Statement::WithStorage(1, buffer, inner.as_body()));
+    body.push(&Statement::Return(Copy(0)));
+    define("large", &terms, &body, Hint::UNMARKED)
+}
+
+fn small() -> Defined {
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Return(Constant(BYTE, 1)));
+    define("small", &TermBuf::new(), &body, Hint::UNMARKED)
+}
+
+fn other() -> Defined {
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Return(Constant(BYTE, 2)));
+    let function = packed(&TermBuf::new(), &[Ty::NonNull], &[], &body);
+    defined("other", function, Hint::NEVER)
+}
+
+/// The optimizer leaves it alone, as it reads a constant of a witness.
+fn unseen() -> Defined {
+    let mut body = BodyBuf::new();
+    let witness = GenericArg::FromTable(Copy(1));
+    body.push(&Statement::ReadConstant(0, witness, ItemId::root("Trait"), 0));
+    call(&mut body, "caller");
+    body.push(&Statement::Return(Copy(0)));
+    define("unseen", &TermBuf::new(), &body, Hint::NEVER)
+}
+
+fn table() -> Declared {
+    declare("table", &TermBuf::new(), Ty::NonNull, pointer_to("caller"))
+}
+
+/// Only its last element leads back.
+fn long_table() -> Declared {
+    let (mut terms, mut elements) = (TermBuf::new(), ConstantBuf::new());
+    let ty = Ty::Term(terms.push(&Term::FixedArray(Ty::NonNull, LONG)));
+    for _ in 1..LONG {
+        elements.push(&pointer_to("small"));
+    }
+    elements.push(&pointer_to("caller"));
+    let all = mir::Constant::Aggregate(ty, 0, elements.as_constants());
+    declare("long_table", &terms, ty, all)
+}
+
+fn pointer_to(function: &str) -> mir::Constant<'static> {
+    mir::Constant::Function(ItemId::root(function), List::empty())
+}
+
+fn declare<'a>(name: &str, terms: &'a TermBuf, ty: Ty, initial: mir::Constant<'a>) -> Declared {
+    let item = Static {
+        id: ItemId::root(name),
+        terms: terms.as_list(),
+        ty,
+        initial,
+        writable: false,
+    };
+    Declared {
+        id: item.id,
+        name: Name::new(name),
+        declaration: PackedDeclaration::new(&Declaration::Static(item)),
+    }
+}
+
+fn call(body: &mut BodyBuf, callee: &str) {
+    body.push(&Statement::Call(0, named(callee), List::empty()));
+}
+
+fn named(name: &str) -> FunctionRef<'static> {
+    FunctionRef::Function(ItemId::root(name), List::empty())
+}
+
+/// Its variables are a byte and a pointer.
+fn define(name: &str, terms: &TermBuf, body: &BodyBuf, hint: Hint) -> Defined {
+    defined(name, packed(terms, &[], &[BYTE, Ty::NonNull], body), hint)
+}
+
+fn packed(terms: &TermBuf, parameters: &[Ty], variables: &[Ty], body: &BodyBuf) -> PackedFunction {
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: terms.as_list(),
+        },
+        parameters: List::new(parameters),
+        result: BYTE,
+        variables: List::new(variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+fn defined(name: &str, function: PackedFunction, hint: Hint) -> Defined {
+    Defined {
+        id: ItemId::root(name),
+        name: Name::new(name),
+        header: None,
+        source: Some(Source::new(function, hint)),
+    }
+}

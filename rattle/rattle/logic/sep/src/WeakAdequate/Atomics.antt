@@ -1,0 +1,813 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The step lemma for relaxed atomics over `Weak`: the counterpart of `Operations/Atomics.antt`
+-- and `State/Word.antt` for `perform_relaxed`.
+--
+-- A relaxed atomic checks `message_at_age` at `join (views me) (observed me)`, does not `learn`
+-- the read message's view into `views me`, joins `found.view` into `pending me` when it reads, and
+-- stamps any written message with `join (eqb number) (join (released me) read_view)`.
+-- Because `WeakLogic` gives `released me ⊆ views me`, the written message's view is bounded,
+-- `Coherent` holds via `coherent_write_view`, and `WeakLogic.extra_grows` advances `extra_state`.
+
+mod Atomics {𝓁} where
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, seen, upd, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update, never
+from RattleAssertions.Quantifiers use exists, given, truth
+from RattleAssertions.Shares use whole
+from RattleAssertions.Views use no_accesses, ⊆_trans, ◌⊆◌
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, atomic, on_world
+from RattleLanguage.Bytes use Bytes, overwrite, range, read_number
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.History use
+    History, Location, Message, View, insert_message, join, learn as acquiring, message_at_age,
+    messages_at, record_access, set_messages
+from RattleMachine.Proofs.Messages use NoneBelow
+from RattleMachine.Weak use
+    Extra, access_of, coherence_of, gain, nothing, perform_relaxed, set_coherence
+from RattleMachine.WeakGrowth use learn_grows
+from RattleMachine.World use World, atomic_answer, latest_writes, may_write, needs_a_number, reads
+from RattleMemory.Memory use Memory, ThreadId, block_id, load_bytes, store_bytes
+from RattleMemory.Result use
+    Result, assume, done, impossible, require, undefined, ◌>>=◌ as and_with, ◌>>◌ as and_next
+from RattleSep.Milestones {𝓁} use nothing_visible
+from RattleSep.Obtaining use learn
+from RattleSep.Operations.Atomics {𝓁} use OpenWord, when_needed
+from RattleSep.Operations.Requests {𝓁} use requesting
+from RattleSep.Quantifiers use for_all_facts
+from RattleSep.Script {𝓁} use without_world, ◌▸◌
+from RattleSep.State.Accessing {𝓁} use store_done, succeeds, trimmed
+from RattleSep.State.Ages {𝓁} use
+    Reached, all_found, atomically, coherent_write_view, inserting, latest_after, messages_bounded,
+    reach, same_latest, word_no_race
+from RattleSep.State.Bytes {𝓁} use acquiring_grows, state_coherent, state_contains
+from RattleSep.State.Log {𝓁} use accessed, length_snoc
+from RattleSep.State.Messages {𝓁} use
+    HoldNumbers, Position, is_claimed, is_stale, stored_by
+from RattleSep.State.Spans {𝓁} use by_address
+from RattleSep.State.Steps {𝓁} use despite_update, with_heap
+from RattleSep.State.Values {𝓁} use Contains
+from RattleSep.State.Word {𝓁} use
+    Parted, block_provenance, has_acquired, heap_passed, if_needed, maybe_stored, same_after,
+    same_number, word_loads, word_location, word_open, word_parts, word_read, word_write
+from RattleSep.WeakAdequate.Code {𝓁} use relaxed_atomic_rule
+from RattleSep.WeakAdequate.Rows {𝓁} use relaxed_strengthen
+from RattleSep.WeakAdequate.Rule {𝓁} use
+    RelaxedReply, RelaxedTriple, WeakLogic, extra_same_released, relaxed_acts,
+    relaxed_replies, weak_everything
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, assuming, at_join, at_later, at_mono, at_objective,
+    at_seen, at_split, comm, first, forget, from_view, itself, mono, to_view,
+    under, ⊆_left, ⊆_refl, ⊆_right, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use release, seen_at
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use at_exists, choosing, for_all, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Locations use located
+from RattleTriples.Memory {𝓁} use Machine, word_at
+from RattleTriples.Milestones {𝓁} use visible
+from RattleTriples.Rule {𝓁} use Claim, Logic, MayDo
+from RattleTriples.State {𝓁} use heap_state, machine_state
+from RattleTriples.State.Blocks {𝓁} use blocks_state
+from RattleTriples.State.Bytes {𝓁} use Bounded, Coherent, bytes_state, contents_of, shapes
+from RattleTriples.State.Messages use latest_of
+from RattleTriples.State.Sleep {𝓁} use sleep_state
+from RattleTriples.State.Trace {𝓁} use trace_state
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- One way for a relaxed atomic operation to go, for a thread with view V and released view R.
+pub record RelaxedStep ⦃D : Declarations⦄ (o : AtomicOp) (size : ℕ) (V R : View)
+    (messages : List Message) : Type 0 where
+  pub position : Position V messages
+  pub access : ℕ
+  -- The thread's view afterwards: grows by `access` only (does not acquire `found.view`).
+  pub view : View
+  pub grows : V ⊆ view
+  pub has_access : view access ≡ true
+  -- The view stamped onto any written message: contains `access`, `R`, and (for RMW) `found.view`.
+  pub written_view : View
+  pub released_in_written : R ⊆ written_view
+  pub read_in_written : reads o ≡ true → position.found.view ⊆ written_view
+  pub access_in_written : written_view access ≡ true
+  pub unclaimed :
+      is_some (stored_by o size position.found.bytes) ≡ true
+      → is_claimed false position.passed ≡ false
+
+mod _ ⦃D : Declarations⦄ {o : AtomicOp} {size : ℕ} {V R : View} {messages : List Message}
+    (s : RelaxedStep o size V R messages) where
+  abbrev pub relaxed_new_message : Bytes → Message
+  relaxed_new_message xs = record {
+    access = s.access;
+    bytes = overwrite (range 0 size) xs λ _. uninit;
+    view = s.written_view;
+    is_update = reads o;
+  }
+
+  abbrev pub relaxed_after_writing : Option Bytes → List Message
+  relaxed_after_writing none = messages
+  relaxed_after_writing (some xs) =
+      s.position.passed ++ relaxed_new_message xs ∷ s.position.found ∷ s.position.older
+
+  abbrev pub relaxed_messages_after : List Message
+  relaxed_messages_after = relaxed_after_writing (stored_by o size s.position.found.bytes)
+
+-- Weakening a Position from a larger view (`join V O`) down to `V`.
+pub weaken_unseen : {V W : View} → V ⊆ W → (ms : List Message)
+    → All (λ (m : Message). W m.access ≡ false) ms
+    → All (λ (m : Message). V m.access ≡ false) ms
+weaken_unseen _ [] _ = tt
+weaken_unseen {V} {W} sub (m ∷ ms) h =
+    (unseen_one (V m.access) refl, weaken_unseen sub ms h.1)
+  where
+    unseen_one : (b : Bool) → V m.access ≡ b → b ≡ false
+    unseen_one false _ = refl
+    unseen_one true is = absurd (false≢true (sym h.0 ∙ sub.each m.access is))
+
+abbrev pub weaken_position : {V W : View} {ms : List Message} → V ⊆ W → Position W ms → Position V ms
+weaken_position sub p = record {
+  passed = p.passed;
+  found = p.found;
+  older = p.older;
+  parts = p.parts;
+  unseen = weaken_unseen sub p.passed p.unseen;
+}
+
+-- ---- The stages of `perform_relaxed`
+
+mod _ ⦃D : Declarations⦄ (me : ThreadId) (extra : Extra) (o : AtomicOp) (p : Pointer)
+    (size age : ℕ) (w : World) where
+  abbrev r_after_read : Location → Message → Extra
+  r_after_read l found =
+      let real = get_elem? (w.history.messages l) age in
+      let read_view = cond (reads o) found.view nothing in
+      let read_coherence = cond (reads o) (coherence_of extra real) nothing in
+      record extra {
+        observed = gain me (join (cond (reads o) (access_of real) nothing) read_coherence) extra.observed;
+        pending = gain me read_view extra.pending;
+        pending_coherence = gain me read_coherence extra.pending_coherence;
+      }
+
+  abbrev r_after_write : Location → Message → Extra
+  r_after_write l found =
+      let real = get_elem? (w.history.messages l) age in
+      let read_coherence = cond (reads o) (coherence_of extra real) nothing in
+      record (r_after_read l found) {
+        coherence = set_coherence (some (length w.history.accesses))
+          (join (extra.released_coherence me) read_coherence) extra.coherence;
+      }
+
+  abbrev r_written_by : Message → Bytes → Message
+  r_written_by found xs =
+      let number = length w.history.accesses in
+      let read_view = cond (reads o) found.view nothing in
+      record {
+        access = number;
+        bytes = trimmed size xs;
+        view = join (eqb number) (join (extra.released me) read_view);
+        is_update = reads o;
+      }
+
+  abbrev r_with_message : (current : Bytes) → Location → Message → Bytes → History
+      → Result (List Message) → Result (Bytes × (World × Extra))
+  r_with_message current l found xs h placed = and_with placed λ inserted.
+      and_with (store_bytes w.memory p size size (cond (eqb age 0) xs current)) λ memory.
+        done (found.bytes,
+          (with_heap w memory (set_messages l inserted h), r_after_write l found))
+
+  abbrev r_with_written : (current : Bytes) → Location → List Message → Message → Option Bytes
+      → Result (Bytes × (World × Extra))
+  r_with_written current l theirs found new = elim new [
+    | none ↦
+        and_with (record_access me (atomically l false) w.history) λ h.
+          done (found.bytes, (with_heap w w.memory h, r_after_read l found))
+    | some xs ↦
+        and_with (insert_message found age theirs) λ _.
+          and_with (record_access me (atomically l true) w.history) λ h.
+            r_with_message current l found xs h
+              (insert_message (r_written_by found xs) age theirs)
+  ]
+
+  abbrev r_with_found : (current : Bytes) → Location → Message → Result (Bytes × (World × Extra))
+  r_with_found current l found =
+      and_with (cond (may_write o) (store_bytes w.memory p size size current) (done w.memory)) λ _.
+        r_with_written current l (messages_at l current w.history) found
+          (stored_by o size found.bytes)
+
+  abbrev r_is_readable : Bytes → Bool
+  r_is_readable xs = not (needs_a_number o) || is_some (read_number D.target.endianness size xs)
+
+  abbrev r_if_readable : (current : Bytes) → Location → Message → Result (Bytes × (World × Extra))
+  r_if_readable current l found =
+      and_with (require (r_is_readable found.bytes)) λ _. r_with_found current l found
+
+  abbrev r_with_current : Location → Bytes → Result (Bytes × (World × Extra))
+  r_with_current l current =
+      and_with (message_at_age (join (w.history.views me) (extra.observed me)) age
+          (messages_at l current w.history))
+        (r_if_readable current l)
+
+r_in_a_block : ⦃D : Declarations⦄ (me : ThreadId) (extra : Extra) (o : AtomicOp) (p : Pointer)
+    (size age : ℕ) (w : World) (id : BlockId) → block_id p ≡ some id
+    → perform_relaxed D.target me extra o p size age w
+      ≡ and_with (load_bytes w.memory p size size)
+          (r_with_current me extra o p size age w (located id p.address size))
+r_in_a_block ⦃D⦄ me extra o p size age w id e =
+    subst
+      (λ (q : Pointer).
+        perform_relaxed D.target me extra o q size age w
+        ≡ and_with (load_bytes w.memory q size size)
+            (r_with_current me extra o q size age w (located id q.address size)))
+      (block_provenance p id e) refl
+
+bounded_join : {n : ℕ} {U V : View} → Bounded U n → Bounded V n → Bounded (join U V) n
+bounded_join {n} {U = U} {V = V} bu bv k is = go (U k) refl is
+  where
+    go : (b : Bool) → U k ≡ b → b || V k ≡ true → k < n
+    go true is_u _ = bu k is_u
+    go false _ is_v = bv k is_v
+
+-- ---- Heap step for `perform_relaxed`
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ ⦃W : WeakLogic⦄ where
+  abbrev pub relaxed_heap_step :
+      ThreadId → World → (Bytes → Extra → Assertion) → Result (Bytes × (World × Extra)) → Assertion
+  relaxed_heap_step me w Φ undefined = never
+  relaxed_heap_step me w Φ impossible = emp
+  relaxed_heap_step me w Φ (done (answer, (after, after_extra))) =
+      given
+        ((w.sleepers ≡ after.sleepers)
+          × (w.history.woken ≡ after.history.woken)
+          × (w.trace ≡ after.trace))
+        (heap_state after.memory after.history
+          ∗ W.extra_state after.history after_extra
+          ∗ Φ answer after_extra at after.history.views me)
+
+  relaxed_stepped :
+      {r : Result (Bytes × (World × Extra))} (me : ThreadId) (w : World)
+      (Φ : Bytes → Extra → Assertion) (answer : Bytes) (memory : Memory) (h : History)
+      (after_extra : Extra)
+      → r ≡ done (answer, (with_heap w memory h, after_extra))
+      → w.history.woken ≡ h.woken
+      → heap_state memory h ∗ W.extra_state h after_extra ∗ Φ answer after_extra at h.views me
+        ⊢ relaxed_heap_step me w Φ r
+  relaxed_stepped me w Φ answer memory h after_extra e unwoken =
+      give (refl, unwoken, refl) ⨾ along (relaxed_heap_step me w Φ) (sym e)
+
+  pub relaxed_step_defined :
+      (me : ThreadId) (w : World) (Φ : Bytes → Extra → Assertion)
+      (r : Result (Bytes × (World × Extra)))
+      → relaxed_heap_step me w Φ r ⊢ truth (¬ (r ≡ undefined))
+  relaxed_step_defined me w Φ undefined = RattleSep.Derived.anything
+  relaxed_step_defined me w Φ impossible = give λ e. cc
+  relaxed_step_defined me w Φ (done _) = forget ⨾ give λ e. cc
+
+  mod _ ⦃D : Declarations⦄ (me : ThreadId) (extra : Extra) (o : AtomicOp) (p : Pointer)
+      (size age : ℕ) (w : World) (start U : View) (messages : List Message)
+      (since : start ⊆ w.history.views me) where
+    abbrev pub relaxed_word_after : Bytes → Extra → Assertion
+    relaxed_word_after answer after_extra =
+        exists
+          λ (y : (s : RelaxedStep o size (w.history.views me) (extra.released me) messages)
+              × (answer ≡ s.position.found.bytes)
+              × (age ≡ length s.position.passed)
+              × (after_extra.released me ≡ extra.released me)
+              × (reads o ≡ true → s.position.found.view ⊆ after_extra.pending me)).
+            word_at p size start (relaxed_messages_after y.0) at join U y.0.view ∗ seen y.0.view
+
+    r_leaves :
+        (s : RelaxedStep o size (w.history.views me) (extra.released me) messages) (answer : Bytes)
+        (after_extra : Extra)
+        (e : answer ≡ s.position.found.bytes)
+        → age ≡ length s.position.passed
+        → after_extra.released me ≡ extra.released me
+        → (reads o ≡ true → s.position.found.view ⊆ after_extra.pending me)
+        → (new : Option Bytes) → stored_by o size answer ≡ new
+        → word_at p size start (relaxed_after_writing s new) at join U s.view
+          ⊢ relaxed_word_after answer after_extra at s.view
+    r_leaves s answer after_extra e counted same_rel pend_has new writes =
+        along (λ x. word_at p size start (relaxed_after_writing s x) at join U s.view)
+          (sym writes ∙ ap (stored_by o size) e)
+        ⨾ alone
+        ⨾ mono (to_view _ (at_objective _ _)) (at_seen ⊆_refl)
+        ⨾ at_join _ _ _
+        ⨾ at_mono _ (choosing _ (s, e, counted, same_rel, pend_has) itself)
+
+    mod _ (z : Parted w.history p size start U messages)
+        (has : Contains
+          (contents_of w.memory)
+          whole
+          (word_location z)
+          (by_address p (latest_of messages).bytes))
+        (r : Reached start
+          (join (w.history.views me) (extra.observed me))
+          age messages
+          (messages_at (word_location z) (latest_of messages).bytes w.history)) where
+      abbrev r_pos : Position (w.history.views me) messages
+      r_pos = weaken_position (⊆_left (w.history.views me) (extra.observed me)) r.position
+
+      abbrev r_view_after : View
+      r_view_after = (acquiring me (eqb (length w.history.accesses)) w.history).views me
+
+      abbrev r_written_view : View
+      r_written_view =
+          join (eqb (length w.history.accesses))
+            (join (extra.released me) (cond (reads o) r.found.view nothing))
+
+      abbrev r_step_for :
+          (is_some (stored_by o size r_pos.found.bytes) ≡ true
+            → is_claimed false r_pos.passed ≡ false)
+          → RelaxedStep o size (w.history.views me) (extra.released me) messages
+      r_step_for unclaimed =
+          let n = length w.history.accesses in
+          record {
+            position = r_pos;
+            access = n;
+            view = r_view_after;
+            grows = acquiring_grows me (eqb n) w.history me;
+            has_access = (has_acquired me (eqb n) w.history).each n (same_number n);
+            written_view = r_written_view;
+            released_in_written = ⊆_trans (⊆_left _ _) (⊆_right _ _);
+            read_in_written = λ is_r.
+                ⊆_trans
+                  (subst (λ t. r_pos.found.view ⊆ cond t r.found.view nothing) (sym is_r)
+                    (same_latest r.alike).1)
+                  (⊆_trans (⊆_right _ _) (⊆_right _ _));
+            access_in_written =
+                (⊆_left (eqb n) (join (extra.released me) (cond (reads o) r.found.view nothing))).each
+                  n (same_number n);
+            unclaimed = unclaimed;
+          }
+
+      r_race_free : (writes : Bool)
+          → record_access me (atomically (word_location z) writes) w.history
+            ≡ done (accessed me (atomically (word_location z) writes) w.history)
+      r_race_free writes = word_no_race me writes z.past since
+
+      r_placing : (new : Message) (t : Bool)
+          → is_claimed false r_pos.passed ≡ t
+          → insert_message new age
+              (messages_at (word_location z) (latest_of messages).bytes w.history)
+            ≡ and_next (assume (not t)) (done (r_pos.passed ++ new ∷ r.found ∷ r.older))
+      r_placing new t e =
+          ap
+            (λ n.
+              insert_message new n
+                (messages_at (word_location z) (latest_of messages).bytes w.history))
+            r.counted
+          ∙ ap (insert_message new (length r_pos.passed)) r.parts
+          ∙ inserting new (r.found ∷ r.older) r_pos.passed
+          ∙ ap
+              (λ b.
+                and_next (assume (not b)) (succeeds (r_pos.passed ++ new ∷ r.found ∷ r.older)))
+              e
+
+      r_pending_grows : (t : ThreadId)
+          → extra.pending t ⊆ (r_after_read me extra o p size age w (word_location z) r.found).pending t
+      r_pending_grows t =
+          record { each = learn_grows me t (cond (reads o) r.found.view nothing) extra.pending }
+
+      r_pending_has : reads o ≡ true
+          → r_pos.found.view ⊆ (r_after_read me extra o p size age w (word_location z) r.found).pending me
+      r_pending_has is_r =
+          ⊆_trans
+            (subst (λ b. r_pos.found.view ⊆ cond b r.found.view nothing) (sym is_r)
+              (same_latest r.alike).1)
+            (subst
+              (λ b. cond (reads o) r.found.view nothing
+                  ⊆ cond b (join (cond (reads o) r.found.view nothing) (extra.pending me))
+                      (extra.pending me))
+              (sym ((eqb-eq-true_iff me me).1 refl))
+              (⊆_left _ _))
+
+      r_pending_bounded : (new_access : RattleMachine.History.Access)
+          → Coherent (contents_of w.memory) w.history
+          → ((t : ThreadId) → Bounded (extra.pending t) (length w.history.accesses))
+          → (t : ThreadId)
+          → Bounded
+              ((r_after_read me extra o p size age w (word_location z) r.found).pending t)
+              (length (w.history.accesses ++ [ new_access ]))
+      r_pending_bounded new_access coherent old t =
+          let Early = λ (m : Message). Bounded m.view (length w.history.accesses) in
+          let snoc_len : length (w.history.accesses ++ [ new_access ]) ≡ Prim.Native.Nat.suc (length w.history.accesses) =
+            length_snoc new_access w.history.accesses in
+          let old_later : Bounded (extra.pending t) (length (w.history.accesses ++ [ new_access ])) =
+            λ k is. let lt = old t k is in omega only (lt, snoc_len) in
+          let read_later :
+              Bounded (cond (reads o) r.found.view nothing) (length (w.history.accesses ++ [ new_access ])) =
+            elim (reads o) as (λ b. Bounded (cond b r.found.view nothing) (length (w.history.accesses ++ [ new_access ]))) [
+              | true ↦ λ k is.
+                  let lt = all_found Early r.found r.older r_pos.passed
+                    (subst (All Early) r.parts (messages_bounded (word_location z) (latest_of messages).bytes coherent)) k is in
+                  omega only (lt, snoc_len)
+              | false ↦ λ _ clash. absurd (false≢true clash)
+            ] in
+          elim (eqb t me)
+            as (λ b.
+              Bounded
+                (cond b (join (cond (reads o) r.found.view nothing) (extra.pending t)) (extra.pending t))
+                (length (w.history.accesses ++ [ new_access ]))) [
+              | true ↦ bounded_join read_later old_later
+              | false ↦ old_later
+            ]
+
+      r_by_written : (new : Option Bytes)
+          → stored_by o size r.found.bytes ≡ new
+          → (t : Bool) → is_claimed false r_pos.passed ≡ t
+          → Update emp
+              (bytes_state (contents_of w.memory) w.history
+                ∗ W.extra_state w.history extra
+                ∗ word_parts z
+                ∗ blocks_state (shapes w.memory))
+              (relaxed_heap_step me w relaxed_word_after (
+                r_with_written me extra o p size age w
+                  (latest_of messages).bytes
+                  (word_location z)
+                  (messages_at (word_location z) (latest_of messages).bytes w.history)
+                  r.found new))
+      unfolding heap_state
+      r_by_written none writes _ _ = by do
+        begin [ "state", "extra", "parts", "blocks" ]
+        let l = word_location z
+        let h = accessed me (atomically l false) w.history
+        let ex' = r_after_read me extra o p size age w l r.found
+        let same_bytes = (same_latest r.alike).0
+        let s = r_step_for λ e.
+            let clash = ap is_some (sym writes ∙ ap (stored_by o size) same_bytes) ∙ e in
+            absurd (cc only clash)
+        coherent ← learn [ "state" ] (state_coherent _ _)
+        update [ "state", "parts" ] [ "state", "word" ]
+            (word_read (contents_of w.memory) me z)
+        update [ "extra" ] [ "extra" ] (
+            RattleSpecs.Proofs.SepScript.basic (
+              extra_same_released w.history h extra ex'
+                (acquiring_grows me (eqb (length w.history.accesses)) w.history)
+                (λ _. ⊆_refl) (λ _. ⊆_refl) r_pending_grows
+                (r_pending_bounded (atomically l false) coherent)))
+        have [ "state", "blocks" ] [ "heap" ] itself
+        finish [ "heap", "extra", "word" ] (
+            mono itself (mono itself (r_leaves s r.found.bytes ex' same_bytes r.counted refl r_pending_has none writes))
+            ⨾ relaxed_stepped me w relaxed_word_after r.found.bytes w.memory h ex'
+                (ap
+                  (λ x.
+                    and_with x λ h'.
+                      succeeds {A = Bytes × (World × Extra)} (r.found.bytes, (with_heap w w.memory h', ex')))
+                  (r_race_free false))
+                refl)
+      r_by_written (some xs) writes true claimed =
+          let l = word_location z in
+          let current = (latest_of messages).bytes in
+          entailed (
+            forget
+            ⨾ along
+                (λ x. relaxed_heap_step me w relaxed_word_after (
+                  and_with x λ _. and_with (record_access me (atomically l true) w.history) λ h.
+                    r_with_message me extra o p size age w current l r.found xs h (
+                      insert_message (r_written_by me extra o p size age w r.found xs) age
+                        (messages_at l current w.history))))
+                (sym (r_placing r.found true claimed)))
+      r_by_written (some xs) writes false unclaimed = by do
+        begin [ "state", "extra", "parts", "blocks" ]
+        let l = word_location z
+        let current = (latest_of messages).bytes
+        let theirs = messages_at l current w.history
+        let write = atomically l true
+        let h = accessed me write w.history
+        let new = r_written_by me extra o p size age w r.found xs
+        let inserted = r_pos.passed ++ new ∷ r.found ∷ r.older
+        let after_h = set_messages l inserted h
+        let ex' = r_after_write me extra o p size age w l r.found
+        let kept = cond (eqb age 0) xs current
+        let holds : trimmed size kept ≡ (latest_of inserted).bytes =
+            ap (λ n. trimmed size (cond (eqb n 0) xs current)) r.counted
+            ∙ latest_after size xs new (r.found ∷ r.older) r_pos.passed refl current (
+                z.form.exact
+                ∙ sym (same_latest z.past.alike).0
+                ∙ ap {B = Bytes} (λ ms. (latest_of ms).bytes) r.parts)
+        result ← learn [] (
+            give (
+              store_done w.memory p size size (by_address p current) kept z.form.in_block
+                z.form.aligned has))
+        coherent ← learn [ "state" ] (state_coherent _ _)
+        rel_in ← learn [ "extra" ] (W.released_within w.history extra)
+        let Early = λ (m : Message). Bounded m.view (length w.history.accesses)
+        let snoc_len : length (w.history.accesses ++ [ write ]) ≡ Prim.Native.Nat.suc (length w.history.accesses) =
+          length_snoc write w.history.accesses
+        let new_bounded : Bounded new.view (length (w.history.accesses ++ [ write ])) =
+            bounded_join
+              (λ k is.
+                let same : length w.history.accesses ≡ k = (eqb-eq-true_iff (length w.history.accesses) k).0 is in
+                omega only (same, snoc_len))
+              (bounded_join
+                (λ k is.
+                  let lt = coherent.views me k ((rel_in me).each k is) in
+                  omega only (lt, snoc_len))
+                (elim (reads o) as (λ b. Bounded (cond b r.found.view nothing) (length (w.history.accesses ++ [ write ]))) [
+                  | true ↦ λ k is.
+                      let lt = all_found Early r.found r.older r_pos.passed
+                        (subst (All Early) r.parts (messages_bounded l current coherent)) k is in
+                      omega only (lt, snoc_len)
+                  | false ↦ λ _ clash. absurd (false≢true clash)
+                ]))
+        update [ "state", "parts" ] [ "state", "word" ] (
+            word_write (contents_of w.memory) me z kept
+              (same_after new r.alike r_pos.passed) holds
+              (coherent_write_view me z.form.block p size current kept new r.found r_pos.passed
+                r.older z.form.sized refl new_bounded r.parts holds coherent))
+        update [ "extra" ] [ "extra" ] (
+            RattleSpecs.Proofs.SepScript.basic (
+              extra_same_released w.history after_h extra ex'
+                (acquiring_grows me (eqb (length w.history.accesses)) w.history)
+                (λ _. ⊆_refl) (λ _. ⊆_refl) r_pending_grows
+                (r_pending_bounded write coherent)))
+        have [ "state", "blocks" ] [ "heap" ] (
+            mono (along (λ d. bytes_state d after_h) result.contents)
+              (along blocks_state result.alike))
+        let recorded = λ (later : History).
+            r_with_message me extra o p size age w current l r.found xs later
+              (insert_message (r_written_by me extra o p size age w r.found xs) age theirs)
+        finish [ "heap", "extra", "word" ] (
+            mono itself (mono itself (
+              r_leaves (r_step_for λ _. unclaimed) r.found.bytes ex' (same_latest r.alike).0
+                r.counted refl r_pending_has (some xs) writes))
+            ⨾ relaxed_stepped me w relaxed_word_after r.found.bytes result.after after_h ex'
+                (ap
+                    (λ x.
+                      and_with x
+                        λ _. and_with (record_access me write w.history) recorded)
+                    (r_placing r.found false unclaimed)
+                  ∙ ap (λ x. and_with x recorded) (r_race_free true)
+                  ∙ ap (r_with_message me extra o p size age w current l r.found xs h)
+                      (r_placing new false unclaimed)
+                  ∙ ap
+                      (λ x. and_with x λ memory.
+                        succeeds {A = Bytes × (World × Extra)}
+                          (r.found.bytes, (with_heap w memory after_h, ex')))
+                      result.performed)
+                refl)
+
+      r_by_found :
+          Update emp
+            (bytes_state (contents_of w.memory) w.history
+              ∗ W.extra_state w.history extra
+              ∗ word_parts z
+              ∗ blocks_state (shapes w.memory))
+            (relaxed_heap_step me w relaxed_word_after
+              (r_with_found me extra o p size age w (latest_of messages).bytes (word_location z) r.found))
+      r_by_found =
+          let l = word_location z in
+          let current = (latest_of messages).bytes in
+          let rest =
+            r_with_written me extra o p size age w current l (messages_at l current w.history) r.found
+              (stored_by o size r.found.bytes) in
+          let tried =
+            store_done w.memory p size size (by_address p current) current z.form.in_block
+              z.form.aligned has in
+          r_by_written (stored_by o size r.found.bytes) refl (is_claimed false r_pos.passed) refl
+          ▸ entailed (
+              along (relaxed_heap_step me w relaxed_word_after) (
+                sym (maybe_stored _ w.memory tried.after rest tried.performed (may_write o))))
+
+    pub heap_relaxed :
+        (needs_a_number o ≡ true → HoldNumbers size messages)
+        → Update emp
+            (heap_state w.memory w.history ∗ W.extra_state w.history extra ∗ word_at p size start messages at U)
+            (relaxed_heap_step me w relaxed_word_after (perform_relaxed D.target me extra o p size age w))
+    unfolding heap_state
+    heap_relaxed numbers = by do
+      begin [ "heap", "extra", "word" ]
+      have [ "heap" ] [ "state", "blocks" ] itself
+      have [ "state", "word" ] [ "all" ]
+          (word_open (contents_of w.memory) w.history me p size start U messages since)
+      z ← obtain "all" itself
+      have [ "all" ] [ "state", "parts" ] itself
+      let l = word_location z
+      let current = (latest_of messages).bytes
+      has ←
+          learn [ "state", "parts" ]
+            (mono itself (first _) ⨾ state_contains _ _ whole l (by_address p current))
+      let begun : perform_relaxed D.target me extra o p size age w
+            ≡ r_with_current me extra o p size age w l current =
+          r_in_a_block me extra o p size age w z.form.block z.form.in_block
+          ∙ ap (λ x. and_with x (r_with_current me extra o p size age w l)) (word_loads w.memory z has)
+      let after = λ (x : Result Message). and_with x (r_if_readable me extra o p size age w current l)
+      elim (reach (⊆_trans since (⊆_left (w.history.views me) (extra.observed me)))
+            age messages (messages_at l current w.history) z.past.alike) [
+        | inl e ↦ finish [] (along (relaxed_heap_step me w relaxed_word_after) (sym (begun ∙ ap after e)))
+        | inr r ↦ do
+          update [ "state", "extra", "parts", "blocks" ] [ "step" ] (r_by_found z has r)
+          let holds_one = λ (xs : Bytes). is_some (read_number D.target.endianness size xs)
+          let IsNumber = λ (m : Message). holds_one m.bytes ≡ true
+          let readable = if_needed (needs_a_number o) (holds_one r.found.bytes) λ needed.
+              ap holds_one (same_latest r.alike).0
+              ∙ all_found IsNumber r.position.found r.position.older r.position.passed
+                  (subst (All IsNumber) r.position.parts (numbers needed))
+          let going_on =
+              λ (t : Bool). and_with (require t) λ _. r_with_found me extra o p size age w current l r.found
+          finish [ "step" ] (
+              along (relaxed_heap_step me w relaxed_word_after)
+                (sym (begun ∙ ap after r.computed ∙ ap going_on readable)))
+      ]
+
+-- ---- Relaxed atomic rule (`RelaxedTriple`)
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ ⦃W : WeakLogic⦄ where
+  pub relaxed_acts_freshly :
+      (c : Claim) (P : Assertion) (horizon : ℕ) (o : AtomicOp) (p : Pointer) (size : ℕ)
+      (Φ : AtomicAnswer o → Assertion)
+      → ((w : World) (extra : Extra) (n : ℕ)
+          → weak_everything w extra n ∗ P at w.history.views c.thread
+            ⊢ upd (relaxed_replies horizon c.thread extra o p size w n Φ))
+      → visible horizon ∗ P ⊢ relaxed_acts c o p size Φ
+  unfolding relaxed_acts
+  relaxed_acts_freshly c P horizon o p size Φ e =
+      choosing _ horizon (
+        mono itself (
+          release
+          ⨾ for_each λ V. choosing _ V (
+              mono
+                (to_view no_accesses (at_objective P V)
+                  ⨾ at_mono no_accesses (
+                      for_all λ s. assuming _ _ _ (
+                        comm _ _
+                        ⨾ mono itself (at_later _ s.3)
+                        ⨾ e s.0 s.1 s.2)))
+                itself)))
+
+  pub by_relaxed_replies :
+      {c : Claim} (P : Assertion) (horizon : ℕ) (o : AtomicOp) (p : Pointer) (size : ℕ)
+      ⦃may : MayDo c.fold (inl (on_world (atomic acquire_release o p size)))⦄
+      (Φ : AtomicAnswer o → Assertion)
+      → ((w : World) (extra : Extra) (n : ℕ)
+          → weak_everything w extra n ∗ P at w.history.views c.thread
+            ⊢ upd (relaxed_replies horizon c.thread extra o p size w n Φ))
+      → RelaxedTriple c (visible horizon ∗ P) (requesting (atomic acquire_release o p size)) Φ
+  by_relaxed_replies {c} P horizon o p size ⦃may⦄ Φ e =
+      relaxed_strengthen (relaxed_acts_freshly c P horizon o p size Φ e)
+        (relaxed_atomic_rule o p size Φ)
+
+  -- How a thread with P opens a word for a relaxed atomic step and closes it afterwards.
+  -- `closes` receives the thread's `extra_state` after the step (with `after_extra.released me ≡ R`
+  -- and, on reads, `s.position.found.view ⊆ after_extra.pending me`), so it can both consult
+  -- `W.released_agrees` (for `frel` / `relaxed_released`) and call `W.acquires_view` (for `facq`).
+  pub record RelaxedFreshAccessor (horizon : ℕ) (me : ThreadId) (o : AtomicOp) (p : Pointer)
+      (size : ℕ) (P : Assertion) (Φ : AtomicAnswer o → Assertion) : Type (𝓁 + 2) where
+    pub Rest : (V : View) → OpenWord → Assertion
+    pub numbers :
+        needs_a_number o ≡ true
+        → (V : View) (x : OpenWord) → Rest V x ⊢ truth (HoldNumbers size x.messages)
+    pub opens : (V : View)
+        → Update emp ((L.world ∗ L.outer) ∗ P at V) (
+            exists λ (x : OpenWord).
+              given (x.start ⊆ V) (word_at p size x.start x.messages at x.view ∗ Rest V x))
+    pub closes : (V R : View) (x : OpenWord) (s : RelaxedStep o size V R x.messages)
+        (after_h : History) (after_extra : Extra)
+        → NoneBelow horizon s.position.passed
+        → after_extra.released me ≡ R
+        → (reads o ≡ true → s.position.found.view ⊆ after_extra.pending me)
+        → Update emp
+            (W.extra_state after_h after_extra
+              ∗ word_at p size x.start (relaxed_messages_after s) at join x.view s.view
+              ∗ Rest V x)
+            (W.extra_state after_h after_extra
+              ∗ (L.world ∗ L.outer)
+              ∗ Φ (atomic_answer o s.position.found.bytes) at s.view)
+
+  pub record RelaxedAccessor (me : ThreadId) (o : AtomicOp) (p : Pointer) (size : ℕ)
+      (P : Assertion) (Φ : (stale : Bool) → AtomicAnswer o → Assertion) : Type (𝓁 + 2) where
+    pub Rest : (V : View) → OpenWord → Assertion
+    pub numbers :
+        needs_a_number o ≡ true
+        → (V : View) (x : OpenWord) → Rest V x ⊢ truth (HoldNumbers size x.messages)
+    pub opens : (V : View)
+        → Update emp ((L.world ∗ L.outer) ∗ P at V) (
+            exists λ (x : OpenWord).
+              given (x.start ⊆ V) (word_at p size x.start x.messages at x.view ∗ Rest V x))
+    pub closes : (V R : View) (x : OpenWord) (s : RelaxedStep o size V R x.messages)
+        (after_h : History) (after_extra : Extra)
+        → after_extra.released me ≡ R
+        → (reads o ≡ true → s.position.found.view ⊆ after_extra.pending me)
+        → Update emp
+            (W.extra_state after_h after_extra
+              ∗ word_at p size x.start (relaxed_messages_after s) at join x.view s.view
+              ∗ Rest V x)
+            (W.extra_state after_h after_extra
+              ∗ (L.world ∗ L.outer)
+              ∗ Φ (is_stale s.position) (atomic_answer o s.position.found.bytes) at s.view)
+
+  mod _ {horizon : ℕ} {c : Claim} {o : AtomicOp} {p : Pointer} {size : ℕ} {P : Assertion}
+      {Φ : AtomicAnswer o → Assertion} (how : RelaxedFreshAccessor horizon c.thread o p size P Φ) where
+    one_relaxed_reply :
+        (w : World) (extra : Extra) (n : ℕ) (x : OpenWord)
+        (r : RelaxedReply c.thread extra o p size w)
+        → NoneBelow horizon (latest_writes w p size r.age)
+        → x.start ⊆ w.history.views c.thread
+        → (needs_a_number o ≡ true → HoldNumbers size x.messages)
+        → Update emp
+            (machine_state w n
+              ∗ W.extra_state w.history extra
+              ∗ word_at p size x.start x.messages at x.view
+              ∗ how.Rest (w.history.views c.thread) x)
+            (weak_everything r.after r.after_extra n
+              ∗ Φ (atomic_answer o r.answer) at r.after.history.views c.thread)
+    unfolding machine_state
+    one_relaxed_reply w extra n x r is_fresh since numbers = by do
+      begin [ "state", "extra", "word", "rest" ]
+      have [ "state" ] [ "heap", "sleep", "log", "setbacks" ] itself
+      passed ←
+          learn [ "heap", "word" ]
+            (heap_passed c.thread o p size r.age w x.start x.view x.messages since)
+      update [ "heap", "extra", "word" ] [ "step" ]
+          (heap_relaxed c.thread extra o p size r.age w x.start x.view x.messages since numbers)
+      kept ← obtain "step" (
+          along
+            (relaxed_heap_step c.thread w
+              (relaxed_word_after c.thread extra o p size r.age w x.start x.view x.messages since))
+            r.performed)
+      have [ "step" ] [ "heap", "extra", "word" ] itself
+      y ← obtain "word" (at_exists _ _ _)
+      have [ "word" ] [ "word", "seen" ]
+          (at_split _ _ _ ⨾ mono (from_view _ (at_objective _ _)) (seen_at _ _))
+      later ← obtain "seen" itself
+      update [ "extra", "word", "rest" ] [ "extra", "world", "post" ] (
+          how.closes (w.history.views c.thread) (extra.released c.thread) x y.0
+            r.after.history r.after_extra
+            (subst (NoneBelow horizon) (ap (latest_writes w p size) y.2 ∙ passed y.0.position) is_fresh)
+            y.3 y.4)
+      have [ "sleep" ] [ "sleep" ] (
+          along (λ s. sleep_state s w.history.woken) kept.0
+          ⨾ along (sleep_state r.after.sleepers) kept.1)
+      have [ "log" ] [ "log" ] (along trace_state kept.2)
+      have [ "post" ] [ "post" ]
+          (at_mono _ (along Φ (ap (atomic_answer o) (sym y.1))) ⨾ at_later _ later)
+      have [ "world", "heap", "sleep", "log", "setbacks" ] [ "everything" ] itself
+      have [ "everything", "extra" ] [ "weak" ] itself
+      finish [ "weak", "post" ] itself
+
+    pub relaxed_fresh_word_rule :
+        ⦃may : MayDo c.fold (inl (on_world (atomic acquire_release o p size)))⦄
+        → RelaxedTriple c (visible horizon ∗ P) (requesting (atomic acquire_release o p size)) Φ
+    unfolding machine_state
+    relaxed_fresh_word_rule ⦃may⦄ = by_relaxed_replies P horizon o p size Φ λ w extra n.
+        without_world (
+            by do
+              begin [ "weak", "p" ]
+              have [ "weak" ] [ "everything", "extra" ] itself
+              have [ "everything" ] [ "world", "state" ] itself
+              update [ "world", "p" ] [ "word" ] (how.opens (w.history.views c.thread))
+              x ← obtain "word" itself
+              since ← obtain "word" itself
+              have [ "word" ] [ "word", "rest" ] itself
+              numbers ← learn [ "rest" ] (
+                  when_needed (needs_a_number o) _
+                    λ needed. how.numbers needed (w.history.views c.thread) x)
+              safe ← learn [ "state", "extra", "word" ] (
+                  for_all_facts
+                    (λ age. ¬ (perform_relaxed D.target c.thread extra o p size age w ≡ undefined))
+                    (λ _. hlevel)
+                    λ age.
+                      let r = perform_relaxed D.target c.thread extra o p size age w in
+                      mono (first _) itself
+                      ⨾ despite_update (¬ (r ≡ undefined)) (
+                          without_world (
+                            heap_relaxed c.thread extra o p size age w x.start x.view x.messages since
+                              numbers)
+                          ⨾ under (
+                              relaxed_step_defined c.thread w
+                                (relaxed_word_after c.thread extra o p size age w x.start x.view
+                                  x.messages since)
+                                r)))
+              finish [ "state", "extra", "word", "rest" ] (
+                  choosing _ safe
+                    (for_all λ r. without_world (one_relaxed_reply w extra n x r.0 r.1 since numbers))))
+
+  pub relaxed_word_rule :
+      {c : Claim} {o : AtomicOp} {p : Pointer} {size : ℕ} {P : Assertion}
+      {Φ : Bool → AtomicAnswer o → Assertion}
+      ⦃may : MayDo c.fold (inl (on_world (atomic acquire_release o p size)))⦄
+      (how : RelaxedAccessor c.thread o p size P Φ)
+      → RelaxedTriple c P
+          (requesting (atomic acquire_release o p size))
+          λ answer. exists λ stale. Φ stale answer
+  relaxed_word_rule {c} {o} {p} {size} {P} {Φ} ⦃may⦄ how =
+      let any_way : RelaxedFreshAccessor 0 c.thread o p size P (λ answer. exists λ stale. Φ stale answer) =
+        record {
+          Rest = how.Rest;
+          numbers = how.numbers;
+          opens = how.opens;
+          closes = λ V R x s after_h after_extra _ same_rel pend_has.
+              how.closes V R x s after_h after_extra same_rel pend_has
+              ▸ entailed (mono itself (mono itself (at_mono _ (choosing _ (is_stale s.position) itself))));
+        } in
+      relaxed_strengthen (add_emp ⨾ mono nothing_visible itself) (relaxed_fresh_word_rule any_way)

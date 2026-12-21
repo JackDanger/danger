@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- MIR's type for each source type. Lifetimes and markers are erased, and so is what a pointer points to.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.body.specs.Intrinsics use Intrinsic
+from Rattle.body.specs.Types use
+    Arguments, Parameter, Table, Term, Ty, Witness, apply, array, built_in_marker, dyn_table,
+    function_type, impl, impl_marker, marker_parameter, marker_part, maybe_uninit, named, number,
+    part, pointer, reference, scalar, term_at
+from RattleLanguage.Options use any, bind, without
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use FunctionId, ImplId, TraitId, TypeId
+from RattleLanguage.Types use compare_numbers
+from native.Bool use eqb, ltb
+from native.List use drop as all_but, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, some
+
+-- What lowering knows of other items.
+pub record LangItems : Type 0 where
+  pub drop : TraitId  -- its one method takes an `owning` reference
+  pub future : TraitId
+  -- Each of these is a pointer, and then a length or a table.
+  pub ref_slice : TypeId
+  pub mut_slice : TypeId
+  pub ref_dyn : TypeId
+  pub mut_dyn : TypeId
+  pub box_dyn : TypeId
+  pub bare_pointers : List TypeId  -- `NonNull` and `Table`, which are MIR's `non_null`
+  pub vectors : List TypeId  -- `Simd`, which is MIR's `simd`
+  pub is_packed : TypeId → Bool  -- `repr(packed)`, whose fields may be at any address
+  -- An impl's own function for a method. A call through a known impl goes straight to it.
+  pub own_method : ImplId → (index : ℕ) → Option FunctionId
+  pub intrinsics : FunctionId → Option Intrinsic
+  pub free_dyn : FunctionId  -- takes a `BoxDyn`'s two words
+
+abbrev pub is_marker_parameter : Parameter → Bool
+is_marker_parameter (marker_parameter _) = true
+is_marker_parameter _ = false
+
+abbrev pub compare_terms : Discrete Mir.Term
+compare_terms = hlevel compare_numbers
+
+-- The list's length, if the term isn't there.
+abbrev pub position_of : Mir.Term → List Mir.Term → ℕ
+position_of _ [] = 0
+position_of term (first ∷ rest) = elim (compare_terms term first) [
+  | yes _ ↦ 0
+  | no _ ↦ position_of term rest + 1
+]
+
+-- The term's position, and the list with it.
+abbrev pub intern : Mir.Term → (made : List Mir.Term) → ℕ × List Mir.Term
+intern term made =
+    let position = position_of term made in
+    (position, cond (ltb position (length made)) made (made ++ [ term ]))
+
+mod _ (lang : LangItems) (table : Table) where
+  abbrev pub is_marker : Ty → Bool
+  is_marker ty =
+      any is_marker_parameter (take 1 (all_but ty table.parameters)) || elim (term_at table ty) [
+        | some (impl_marker _ _) ↦ true
+        | some (marker_part _ _) ↦ true
+        | some (built_in_marker _ _ _) ↦ true
+        | _ ↦ false
+      ]
+
+  abbrev pub is_packed : Ty → Bool
+  is_packed ty = elim (term_at table ty) [
+    | some (named id _) ↦ lang.is_packed id
+    | _ ↦ false
+  ]
+
+  abbrev pub is_slice : Ty → Bool
+  is_slice ty = elim (term_at table ty) [
+    | some (named id _) ↦ eqb id lang.ref_slice || eqb id lang.mut_slice
+    | _ ↦ false
+  ]
+
+  -- What MIR applies a family to.
+  abbrev pub applied_to : Term → List Ty
+  applied_to (apply _ _ arguments) = without is_marker arguments.terms
+  applied_to _ = []
+
+  -- In MIR a family's parts are its arguments, then the outer witness, and then those that it declares.
+  abbrev pub hidden_parts : Witness → ℕ
+  hidden_parts witness = elim (term_at table witness) [
+    | some (apply outer index arguments) ↦ length (applied_to (apply outer index arguments)) + 1
+    | _ ↦ 0
+  ]
+
+  abbrev pub erase_named : TypeId → List Mir.TermIndex → Mir.Term
+  erase_named id [ lane, count ] =
+      cond (any (eqb id) lang.vectors) (Mir.simd_term lane count)
+        (Mir.named_term id [ lane, count ])
+  erase_named id arguments = Mir.named_term id arguments
+
+  -- For an `apply`, this is the family.
+  abbrev pub erase_term : (number_of : Ty → Mir.TermIndex) → Term → Mir.Term
+  erase_term number_of term =
+      let each = λ (arguments : Arguments). map number_of (without is_marker arguments.terms) in
+      elim term [
+        | scalar ty ↦ Mir.type_term ty
+        | reference _ _ _ ↦ Mir.type_term Mir.non_null
+        | pointer _ _ ↦ Mir.type_term Mir.raw_pointer
+        | function_type _ _ _ ↦ Mir.type_term Mir.non_null
+        | array of count ↦ Mir.array_term (number_of of) (number_of count)
+        | maybe_uninit ty ↦ Mir.type_term (Mir.maybe_uninit (Mir.generic (number_of ty)))
+        | named id arguments ↦
+            cond (any (eqb id) lang.bare_pointers) (Mir.type_term Mir.non_null)
+              (erase_named id (each arguments))
+        | number n ↦ Mir.const_term n
+        | impl id arguments ↦ Mir.impl_term id (each arguments)
+        | part witness index ↦ Mir.part_term (number_of witness) (index + hidden_parts witness)
+        | apply outer index _ ↦ Mir.part_term (number_of outer) (index + hidden_parts outer)
+        | dyn_table id self witnesses ↦ Mir.impl_term id (map number_of (self ∷ witnesses))
+        | _ ↦ Mir.type_term Mir.unit
+      ]
+
+  -- MIR's table has no marker parameters, and has each erased term once, in order of first use.
+
+  abbrev pub parameters_before : Ty → ℕ
+  parameters_before ty = length (without is_marker_parameter (take ty table.parameters))
+
+  -- From each of our terms' positions among MIR's. A term that MIR lacks is past this table's end,
+  -- where a coroutine's frame has its fields' terms. An index outside the table gets any number.
+  abbrev pub number_by : (positions : List ℕ) → Ty → Mir.TermIndex
+  number_by positions ty =
+      let count = length table.parameters in
+      parameters_before ty
+      + cond (ltb ty count) 0 (get_or positions (ty - count) (length table.terms))
+
+  -- A family with no argument in MIR is a witness already.
+  abbrev pub erase_next :
+      (number_of : Ty → Mir.TermIndex) → Term → (made : List Mir.Term) → ℕ × List Mir.Term
+  erase_next number_of term made =
+      let first = intern (erase_term number_of term) made in
+      let family = parameters_before (length table.parameters) + first.0 in
+      elim (applied_to term) [
+        | [] ↦ first
+        | own ↦ intern (Mir.apply_term family (map number_of own)) first.1
+      ]
+
+  abbrev pub erase_terms : List Term → (positions : List ℕ) → List Mir.Term → List ℕ × List Mir.Term
+  erase_terms [] positions made = (positions, made)
+  erase_terms (first ∷ rest) positions made =
+      let next = erase_next (number_by positions) first made in
+      erase_terms rest (positions ++ [ next.0 ]) next.1
+
+  abbrev pub term_index : Ty → Mir.TermIndex
+  term_index = number_by (erase_terms table.terms [] []).0
+
+  abbrev pub erase_arguments : Arguments → List Mir.TermIndex
+  erase_arguments arguments = map term_index (without is_marker arguments.terms)
+
+  abbrev pub erase_table : Mir.Generics
+  erase_table = record {
+    parameter_count = parameters_before (length table.parameters);
+    terms = (erase_terms (take table.in_mir table.terms) [] []).1;
+  }
+
+  -- Any type but a scalar is named by its term.
+  abbrev pub erase : Ty → Mir.Ty
+  erase ty = elim (bind (term_at table ty) λ term. some (erase_term term_index term)) [
+    | some (Mir.type_term (Mir.maybe_uninit _)) ↦ Mir.generic (term_index ty)
+    | some (Mir.type_term plain) ↦ plain
+    | _ ↦ Mir.generic (term_index ty)
+  ]

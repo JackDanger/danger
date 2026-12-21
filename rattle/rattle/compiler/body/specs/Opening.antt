@@ -1,0 +1,169 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bodies that open a `dyn`.
+--
+-- Such a body has more generic parameters than its function: each hidden type, and a witness for each
+-- of its `dyn`'s bounds. It is lowered as if its callers chose those. Each call that opens a `dyn` then
+-- becomes a `with_witness` around the rest of its body, and only there do they exist.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.body.specs.Renaming use rename_operand, rename_statement, rename_term, rename_type
+from RattleLanguage.Options use bind, find, is_some, only_if, repeat, traverse, ◌>>=◌
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionId, GenericArg, Local, Operand, Statement, Term, TermIndex,
+    TraitId, Ty, arm, assign, block, call, construct, copy, extract, function, known, local_types,
+    loop, otherwise, part_term, seq, skip, switch, type_term, unit, with_storage, with_witness
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- Where some of those parameters are in a `dyn`'s table.
+pub record Opening : Type 0 where
+  pub trait : TraitId
+  pub ty : TermIndex  -- its first part
+  pub whole : Option TermIndex  -- the witness, for a `dyn` of one trait
+  pub parts : List TermIndex  -- or else its other parts
+
+-- The terms or the locals that exist at a point, and their numbers there.
+pub record Numbers : Type 0 where
+  pub of : ℕ → Option ℕ
+  pub next : ℕ
+
+abbrev pub number : ℕ → Numbers → Numbers
+number index it = record {
+  of = λ other. cond (eqb other index) (some it.next) (it.of other);
+  next = it.next + 1;
+}
+
+abbrev pub pass_over : Numbers → Numbers
+pass_over it = record it { next = it.next + 1 }
+
+-- Declares each entry that doesn't exist yet and now can. `filler` takes the place of any that can't.
+mod _ {A : Type 0} (rename : Numbers → A → Option A) (filler : Option A) where
+  abbrev pub declare : (index : ℕ) → List A → List A × Numbers → List A × Numbers
+  declare _ [] done = done
+  declare index (entry ∷ rest) (made, it) = declare (index + 1) rest (
+      cond (is_some (it.of index)) (made, it)
+        (elim (rename it entry) [
+          | some renamed ↦ (made ++ [ renamed ], number index it)
+          | none ↦ elim filler [
+            | some other ↦ (made ++ [ other ], pass_over it)
+            | none ↦ (made, it)
+          ]
+        ]))
+
+abbrev pub take_parts :
+    (table index : ℕ) → List TermIndex → List Term × Numbers → List Term × Numbers
+take_parts _ _ [] done = done
+take_parts table index (first ∷ rest) (made, it) =
+    take_parts table (index + 1) rest (made ++ [ part_term table index ], number first it)
+
+-- `generic` is what `lower_function` gives.
+mod _ (generic : Function) where
+  abbrev pub declare_terms : Option Term → List Term × Numbers → List Term × Numbers
+  declare_terms filler =
+      declare (λ it. rename_term it.of) filler generic.generics.parameter_count
+        generic.generics.terms
+
+  abbrev pub declare_locals : Option Ty → (terms locals : Numbers) → List Ty × Numbers
+  declare_locals filler terms locals =
+      declare (λ _. rename_type terms.of) filler 0 (local_types generic) ([], locals)
+
+  abbrev pub enter : Opening → (terms : Numbers) → List Term × Numbers
+  enter it terms =
+      let with_table : Numbers = elim it.whole [
+        | some witness ↦ number witness terms
+        | none ↦ pass_over terms
+      ] in
+      declare_terms none (take_parts terms.next 0 (it.ty ∷ it.parts) ([], with_table))
+
+  -- Only the first `own` parameters are the function's. Whatever needs no others keeps its number.
+  abbrev pub outermost_terms : (own : ℕ) → List Term × Numbers
+  outermost_terms own =
+      let count = generic.generics.parameter_count in
+      let parameters : Numbers = record {
+        of = λ index. only_if (ltb index own) index;
+        next = count;
+      } in
+      declare_terms (some (type_term unit)) (repeat (count - own) (type_term unit), parameters)
+
+  abbrev pub outermost_locals : (terms : Numbers) → List Ty × Numbers
+  outermost_locals terms = declare_locals (some unit) terms (record { of = λ _. none; next = 0 })
+
+-- `cursor` and `table` are `generic`'s `cursor_local` and `table_local`.
+mod _ (opens : FunctionId → Bool) (openings : List Opening) (cursor table : Local)
+    (generic : Function) where
+  abbrev pub as_opening : Statement → Option (Local × List GenericArg × List Operand)
+  as_opening (call x (function id given) operands) = only_if (opens id) (x, given, operands)
+  as_opening _ = none
+
+  -- The hidden type is the call's first generic argument. It doesn't exist yet.
+  abbrev pub opening_by : (terms : Numbers) → List GenericArg → Option Opening
+  opening_by terms (known ty ∷ _) =
+      bind (find (λ (it : Opening). eqb it.ty ty) openings)
+        λ it. cond (is_some (terms.of it.ty)) none (some it)
+  opening_by _ _ = none
+
+  -- Where the data pointer goes, and how the scope starts. A reference is that pointer. A box is built
+  -- in the scope, from the pointer and the call's other operands.
+  abbrev pub pointer_for :
+      (outside terms locals : Numbers) → Local → List Operand → Option (Local × (Body → Body))
+  pointer_for outside _ _ x [] = bind (outside.of x) λ own. some (own, λ rest. rest)
+  pointer_for _ terms locals x others = do
+    ty ← bind (get_elem? (local_types generic) x) (rename_type terms.of)
+    some (cursor, seq (assign (← locals.of x) (construct ty 0 (copy cursor ∷ others))))
+
+  abbrev mutual
+    pub in_body : (terms locals : Numbers) → Body → Option Body
+    in_body _ _ skip = some skip
+    in_body terms locals (seq first rest) = elim (as_opening first) [
+      | none ↦ do some (seq (← in_statement terms locals first) (← in_body terms locals rest))
+      | some (x, given, operands) ↦ do
+        it ← opening_by terms given
+        let own_terms = enter generic it terms
+        let own_locals = declare_locals generic none own_terms.1 locals
+        values ← traverse (rename_operand terms.of locals.of) operands
+        words ← get_elem? values 0
+        (pointer, start) ← pointer_for locals own_terms.1 own_locals.1 x (drop 1 values)
+        inside ← in_body own_terms.1 own_locals.1 rest
+        let scope = with_witness (copy table) it.trait own_terms.0 own_locals.0 (start inside)
+        some (
+            seq (assign pointer (extract words 0 0))
+              (seq (assign table (extract words 0 1)) (seq scope skip)))
+    ]
+
+    pub in_statement : (terms locals : Numbers) → Statement → Option Statement
+    in_statement terms locals (with_storage x ty body) = do
+      some (with_storage (← locals.of x) (← rename_type terms.of ty) (← in_body terms locals body))
+    in_statement terms locals (Statement.cond test on_true on_false) = do
+      renamed ← rename_operand terms.of locals.of test
+      some (
+          Statement.cond renamed (← in_body terms locals on_true) (← in_body terms locals on_false))
+    in_statement terms locals (switch subject arms) = do
+      some (switch (← rename_operand terms.of locals.of subject) (← in_arms terms locals arms))
+    in_statement terms locals (block body) = do some (block (← in_body terms locals body))
+    in_statement terms locals (loop body) = do some (loop (← in_body terms locals body))
+    in_statement terms locals simple = rename_statement terms.of locals.of simple
+
+    pub in_arms : (terms locals : Numbers) → Arms → Option Arms
+    in_arms terms locals (otherwise body) = do some (otherwise (← in_body terms locals body))
+    in_arms terms locals (arm keys body rest) = do
+      some (arm keys (← in_body terms locals body) (← in_arms terms locals rest))
+
+  abbrev pub enclose : (own : ℕ) → Option Function
+  enclose own = do
+    let terms = outermost_terms generic own
+    let locals = outermost_locals generic terms.1
+    parameters ← traverse (rename_type terms.1.of) generic.parameters
+    result ← rename_type terms.1.of generic.result
+    body ← in_body terms.1 locals.1 generic.body
+    some (record {
+      generics = record { parameter_count = own; terms = terms.0 };
+      parameters = parameters;
+      result = result;
+      variables = drop (length generic.parameters) locals.0;
+      body = body;
+    })

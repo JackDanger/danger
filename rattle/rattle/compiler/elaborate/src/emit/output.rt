@@ -1,0 +1,381 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A body's writer that keeps every handle in range, and gives every exit a target.
+
+ghost { from Rattle.body.specs.Writer.Fitting use IsRanged };
+ghost { from Rattle.body.specs.Writer.Leading use IsLed, targets_in };
+ghost {
+  from Rattle.body.specs.Writer.Levels use
+    CanBeginArm, CanBeginOtherwise, CanEnd, CanEndScope, has_body, with_arm
+};
+ghost { from Rattle.body.specs.Writer.Planning use HasItsAwaits };
+ghost { from Rattle.body.specs.Ranges use CanStart, IsInRange, targets_needed, variables_of };
+ghost { from Rattle.body.specs.Storage use stored };
+ghost { from Rattle.body.types use builder-Level as Level };
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost { from Rattle.elaborate.specs.Internal.Ends use ty_end };
+ghost {
+  from Rattle.elaborate.specs.Internal.Output use
+    Adds, AddsWithin, Counts, Grows, IsUnused, WroteArguments, WroteCallee, WroteCalleeId,
+    WroteOperand, WroteOperands, WrotePlace, WroteStatement, WroteStep, WroteType, WroteTypes,
+    WroteVariable, in_await, operand_terms, operand_variables
+};
+ghost { from Rattle.elaborate.specs.Internal.Planning use variable_end };
+ghost { from RattleLemmas.Lists use first? as slice_first, is_empty as slice_is_empty };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use base::Span;
+use base::checked::to_u32;
+use body::{
+    Arguments, Callee, CalleeId, Declaration, Function, Level, Operand, Operands, Place, Site,
+    Statement, Step, Types, Variable, Writer,
+};
+use std::marker::Model;
+use types::{Generics, Lifetime, Table, Ty};
+
+#[derive(Drop)]
+pub(crate) struct Output {
+    writer: Writer,
+    /// Every type that the body may mention is below this.
+    terms: usize,
+    /// The blocks and loops that are open.
+    targets: u32,
+    ghost invariant: {
+        IsRanged writer terms × IsLed writer × (targets ≡ targets_in writer.opened)
+    },
+}
+
+impl Model for Output {
+    ghost Value = { Counts };
+
+    ghost Output = {
+        λ writer terms targets. record {
+          opened = writer.opened;
+          has_ended = writer.has_ended;
+          points = length writer.written.statements;
+          variables = writer.variables;
+          places = writer.places;
+          operands = length writer.raw.tables.operands;
+          types = length writer.raw.tables.types;
+          lifetimes = length writer.raw.tables.lifetimes;
+          callees = length writer.raw.tables.callees;
+          terms = terms;
+        }
+    };
+}
+
+impl Output {
+    pub fn new() -> Self {
+        Output {
+            writer: Writer::new(),
+            terms: 0,
+            targets: 0,
+        }
+    }
+
+    pub fn restart(&mut self)
+        ensures { IsUnused self.new }
+    {
+        self.terms = 0;
+        self.targets = 0;
+        self.writer.restart();
+    }
+
+    pub fn finish(
+        &mut self,
+        table: Table,
+        generics: Generics,
+        parameter_count: u32,
+        output: Ty,
+    ) -> Function
+        requires whole {
+            (self.old.opened ≡ []) × (0 < self.old.points) × (parameter_count ≤ self.old.variables)
+        }
+        requires table { WroteType self.old output × (self.old.terms ≤ length table.entries) }
+        ensures ranged { IsInRange result × CanStart result }
+        ensures planned {
+            (result.parameter_count ≤ variables_of result)
+            × HasItsAwaits (stored result.tables) result.body
+        }
+    {
+        self.writer.finish(table, generics, parameter_count, output)
+    }
+
+    /// Lets the body mention an entry of its table.
+    #[inline(always)]
+    pub fn mention(&mut self, ty: Ty) -> Ty
+        ensures {
+            (result ≡ ty)
+            × (self.new ≡ record self.old { terms = self.new.terms })
+            × (self.new.terms ≡ max self.old.terms (ty_end ty))
+        }
+    {
+        self.terms = self.terms.max(ty.index() as usize + 1);
+        ty
+    }
+
+    pub fn terms(&self) -> usize
+        ensures { result ≡ self.now.terms }
+    {
+        self.terms
+    }
+
+    pub fn targets(&self) -> u32
+        ensures { result ≡ targets_in self.now.opened }
+    {
+        self.targets
+    }
+
+    #[inline(always)]
+    pub fn innermost(&self) -> Option<Level>
+        ensures { result ≡ slice_first self.now.opened }
+    {
+        self.writer.innermost()
+    }
+
+    #[inline(always)]
+    pub fn declaration(&self, variable: Variable) -> &Declaration
+        requires { WroteVariable self.now variable }
+    {
+        self.writer.declaration(variable)
+    }
+
+    #[inline(always)]
+    pub fn place_of(&self, variable: Variable) -> Place
+        requires { WroteVariable self.now variable }
+        ensures { WrotePlace self.now result }
+    {
+        self.writer.place_of(variable)
+    }
+
+    #[inline(always)]
+    pub fn root_of(&self, place: Place) -> Variable
+        requires { WrotePlace self.now place }
+        ensures { WroteVariable self.now result }
+    {
+        self.writer.root_of(place)
+    }
+
+    #[inline(always)]
+    pub fn recycle(&mut self, function: Function) -> Table
+        ensures { AddsWithin self.old self.new }
+    {
+        self.writer.recycle(function)
+    }
+
+    #[inline(always)]
+    pub fn declare(&mut self, declaration: Declaration) -> Variable
+        requires { WroteType self.old declaration.ty }
+        ensures {
+            AddsWithin self.old self.new
+            × (result.field-0 ≡ self.old.variables)
+            × WroteVariable self.new result
+        }
+    {
+        self.writer.declare(declaration)
+    }
+
+    #[inline(always)]
+    pub fn step(&mut self, parent: Place, step: Step, ty: Ty) -> Place
+        requires { WrotePlace self.old parent × WroteStep self.old step × WroteType self.old ty }
+        ensures { AddsWithin self.old self.new × WrotePlace self.new result }
+    {
+        self.writer.step(parent, step, ty)
+    }
+
+    #[inline(always)]
+    pub fn flag(&mut self, place: Place)
+        requires { WrotePlace self.old place }
+        ensures { AddsWithin self.old self.new }
+    {
+        self.writer.flag(place);
+    }
+
+    #[inline(always)]
+    pub fn require_move(&mut self, place: Place)
+        requires { WrotePlace self.old place }
+        ensures { AddsWithin self.old self.new }
+    {
+        self.writer.require_move(place);
+    }
+
+    #[inline(always)]
+    pub fn named(&mut self, span: Span, name: &str) -> Site
+        ensures { AddsWithin self.old self.new }
+    {
+        self.writer.named(span, name)
+    }
+
+    #[inline(always)]
+    pub fn operands(&mut self, operands: &[Operand]) -> Operands
+        requires {
+            (bound operands.now operand_variables ≤ self.old.variables)
+            × (bound operands.now operand_terms ≤ self.old.terms)
+        }
+        ensures { AddsWithin self.old self.new × WroteOperands self.new result }
+    {
+        self.writer.operands(operands)
+    }
+
+    #[inline(always)]
+    pub fn types(&mut self, types: &[Ty]) -> Types
+        requires { bound types.now ty_end ≤ self.old.terms }
+        ensures { AddsWithin self.old self.new × WroteTypes self.new result }
+    {
+        self.writer.types(types)
+    }
+
+    #[inline(always)]
+    pub fn arguments(&mut self, lifetimes: &[Lifetime], terms: &[Ty]) -> Arguments
+        requires { bound terms.now ty_end ≤ self.old.terms }
+        ensures { AddsWithin self.old self.new × WroteArguments self.new result }
+    {
+        self.writer.arguments(lifetimes, terms)
+    }
+
+    #[inline(always)]
+    pub fn inferred_arguments(&mut self, lifetime_count: usize, terms: &[Ty]) -> Arguments
+        requires { bound terms.now ty_end ≤ self.old.terms }
+        ensures { AddsWithin self.old self.new × WroteArguments self.new result }
+    {
+        self.writer.inferred_arguments(lifetime_count, terms)
+    }
+
+    pub fn levels_of_next(&mut self, levels: &[Option<types::Level>])
+        ensures { self.new ≡ self.old }
+    {
+        self.writer.levels_of_next(levels);
+    }
+
+    #[inline(always)]
+    pub fn callee(&mut self, callee: Callee) -> CalleeId
+        requires { WroteCallee self.old callee }
+        ensures { AddsWithin self.old self.new × WroteCalleeId self.new result }
+    {
+        self.writer.callee(callee)
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, site: Site, statement: Statement)
+        requires {
+            (has_body statement ≡ false)
+            × WroteStatement self.old statement
+            × (targets_needed statement ≤ targets_in self.old.opened)
+        }
+        ensures { AddsWithin self.old self.new }
+    {
+        self.writer.push(site, statement);
+    }
+
+    #[inline(always)]
+    pub fn begin_scope(&mut self, site: Site)
+        ensures { Adds self.old self.new (Level.Scope ∷ self.old.opened) × (0 < self.new.points) }
+    {
+        self.writer.begin_scope(site);
+    }
+
+    #[inline(always)]
+    pub fn begin_branch(&mut self, site: Site, condition: Operand)
+        requires { WroteOperand self.old condition }
+        ensures { Adds self.old self.new (Level.Branch false ∷ self.old.opened) }
+    {
+        self.writer.begin_branch(site, condition);
+    }
+
+    #[inline(always)]
+    pub fn begin_switch(&mut self, site: Site, place: Place, keys: &[u64])
+        requires { WrotePlace self.old place }
+        ensures {
+            Adds self.old self.new (Level.Switch (slice_is_empty keys.now) ∷ self.old.opened)
+        }
+    {
+        self.writer.begin_switch(site, place, keys);
+    }
+
+    #[inline(always)]
+    pub fn begin_arm(&mut self, keys: &[u64])
+        requires { CanBeginArm self.old.opened × (0 < length keys.now) }
+        ensures { AddsWithin self.old self.new }
+    {
+        self.writer.begin_arm(keys);
+    }
+
+    #[inline(always)]
+    pub fn begin_otherwise(&mut self)
+        requires { CanBeginOtherwise self.old.opened }
+        ensures { Adds self.old self.new (with_arm true self.old.opened) }
+    {
+        self.writer.begin_otherwise();
+    }
+
+    #[inline(always)]
+    pub fn begin_block(&mut self, site: Site)
+        ensures { Adds self.old self.new (Level.Block ∷ self.old.opened) }
+    {
+        self.targets = to_u32(self.targets as usize + 1);
+        self.writer.begin_block(site);
+    }
+
+    #[inline(always)]
+    pub fn begin_loop(&mut self, site: Site)
+        ensures { Adds self.old self.new (Level.Loop ∷ self.old.opened) }
+    {
+        self.targets = to_u32(self.targets as usize + 1);
+        self.writer.begin_loop(site);
+    }
+
+    #[inline(always)]
+    pub fn begin_await(
+        &mut self,
+        site: Site,
+        destination: Variable,
+        future: Variable,
+        polled: Variable,
+        witness: Ty,
+        kept: &[Variable],
+    )
+        requires {
+            WroteVariable self.old destination
+            × WroteVariable self.old future
+            × WroteVariable self.old polled
+            × WroteType self.old witness
+            × All (WroteVariable self.old) kept.now
+            × (self.old.has_ended ≡ false)
+        }
+        ensures { Adds self.old self.new (in_await ∷ self.old.opened) }
+    {
+        self.writer
+            .begin_await(site, destination, future, polled, witness, kept);
+    }
+
+    #[inline(always)]
+    pub fn begin_cancel(&mut self)
+        requires { (self.old.opened ≡ []) × (self.old.has_ended ≡ false) }
+        ensures {
+            Grows self.old self.new × (self.new.terms ≡ self.old.terms) × (self.new.opened ≡ [])
+        }
+    {
+        self.writer.begin_cancel();
+    }
+
+    #[inline(always)]
+    pub fn end(&mut self)
+        requires { CanEnd self.old.opened }
+        ensures { Adds self.old self.new (drop 1 self.old.opened) }
+    {
+        let is_target = matches!(self.writer.innermost(), Some(Level::Block | Level::Loop));
+        self.targets -= if is_target { 1 } else { 0 };
+        self.writer.end();
+    }
+
+    #[inline(always)]
+    pub fn end_scope(&mut self, variables: &[Variable])
+        requires {
+            CanEndScope self.old.opened × (bound variables.now variable_end ≤ self.old.variables)
+        }
+        ensures { Adds self.old self.new (drop 1 self.old.opened) }
+    {
+        self.writer.end_scope(variables);
+    }
+}

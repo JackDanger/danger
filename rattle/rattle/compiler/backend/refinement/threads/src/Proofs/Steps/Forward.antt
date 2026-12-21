@@ -1,0 +1,401 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR follows a process that starts with its memory loaded and `main` about to begin.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use
+    HangingCalls, MayAsk, Shows, Snapshot, Status, at_most, deadlocked, is_deadlocked, is_running,
+    refusals_in, running, takes_at_most
+from RattleBehavior.Budget use Resource, Usage, unmappings
+from RattleDenotation.Platform use Event, calls_in
+from RattleFunction.Processor use Processor
+from RattleFunction.Simulation use State as ThreadState
+from RattleInstances.Behavior use IsSafe, StartsIn
+from RattleLanguage.Options use any, is_some
+from RattleMachine.Fairness use in_calls, is_runnable
+from RattleMachine.Machine use Outcome, State, halted, has_ended, is_asleep, running, trace_of
+from RattleMachine.Thread use new_thread
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Build use Region, source_in
+from RattleThreads.Kernel use Service
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, absent, by_kernel,
+    by_user, grants_stack, leaves, ready, set_up
+from RattleThreads.Needs use IsNeeded
+from RattleThreads.Proofs.Foresight use Foresees, Foresight
+from RattleThreads.Proofs.Forward use Forward, IsRecent, Stretch, history_length
+from RattleThreads.Proofs.MainStack use same_main_stack
+from RattleThreads.Proofs.Past use HasPast
+from RattleThreads.Proofs.Protocol use no_spare
+from RattleThreads.Proofs.Sharing.Start use first_local, first_whole
+from RattleThreads.Proofs.SharingLaws use Local
+from RattleThreads.Proofs.Steps.Accounts use Excuses, asks_no_more
+from RattleThreads.Proofs.Steps.Background use delays_are_well_founded
+from RattleThreads.Proofs.Steps.Flushing use step_keeps_core
+from RattleThreads.Proofs.Steps.Invariant use
+    Delay, Ghost, IsSetUp, IsShorter, Premises, WereBuilt, living, local_of, unborn, unranked
+from RattleThreads.Proofs.Steps.Looks use
+    ahead_is_awake, ended_is_at_rest, rest_is_not_runnable, stays_alike, stuck_is_at_rest
+from RattleThreads.Proofs.Steps.Moves use behaves_alike
+from RattleThreads.Proofs.Steps.Needed use asks_for_a_need
+from RattleThreads.Proofs.Steps.Owing use IsOwed, owed_by
+from RattleThreads.Proofs.Steps.Services use follows_end
+from RattleThreads.Proofs.Steps.Serving use has_entered
+from RattleThreads.Proofs.Steps.Tidied use HasCore, veiled_of
+from RattleThreads.Proofs.Steps.Tidy use spoiled_by, tidy_task
+from RattleThreads.Proofs.Steps.Unveil use is_really_sound, tidy_at
+from RattleThreads.Proofs.Steps.Veil use stores_veil_themselves
+from RattleThreads.Runs use AsksOnly, HasStatus, IsSound, LooksLike, is_advance_of, may_stay
+from RattleTrees.Tree use step
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ended_as : {processor : Processor} (now : Process processor) (status seen : Status)
+    → now.ended ≡ some status
+    → HasStatus now seen
+    → status ≡ seen
+ended_as _ status running has_ended shown = absurd (none-ne-some status (sym shown ∙ has_ended))
+ended_as _ status deadlocked has_ended shown =
+    absurd (none-ne-some status (sym shown.0 ∙ has_ended))
+ended_as _ status seen has_ended shown = some-injective status seen (sym has_ended ∙ shown)
+
+abbrev HasSettings : {processor : Processor} → Process processor → Type 0
+HasSettings now = (now.is_set_up ≡ true) × (now.has_stack ≡ true)
+
+mod _ {processor : Processor} (host : Host processor) (now : Process processor) (id : ThreadId)
+    (is_set_up : HasSettings now) where
+  user_keeps_settings : {task : Task processor} {label : Label} {after : Process processor}
+      → UserStep host now id task label after
+      → HasSettings after
+  user_keeps_settings leaves = is_set_up
+  user_keeps_settings _ = is_set_up
+
+  kernel_keeps_settings :
+      {registers : processor.Registers} {service : Service} {phase next : Phase}
+      {after : Process processor}
+      → KernelStep host now id registers service phase next after
+      → HasSettings after
+  kernel_keeps_settings set_up = (refl, is_set_up.1)
+  kernel_keeps_settings (grants_stack _ _) = (is_set_up.0, refl)
+  kernel_keeps_settings _ = is_set_up
+
+  stays_set_up : {label : Label} {after : Process processor}
+      → ProcessStep host now id label after
+      → HasSettings after
+  stays_set_up (by_user _ went) = user_keeps_settings went
+  stays_set_up (by_kernel _ went) = kernel_keeps_settings went
+  stays_set_up _ = is_set_up
+
+mod _ {processor : Processor} (given : Premises processor) where
+  abbrev pub Delays : Type 0
+  Delays = ThreadId → Delay given.protocol.Rank
+
+  pub data IsRelated (now : Process processor) (foresight : Foresight) (delays : Delays)
+      : State → Usage → Type 0 where
+    both_run : (ghost : Ghost processor)
+        → now.ended ≡ none
+        → HasCore given now foresight delays ghost
+        → IsRelated now foresight delays (running ghost.threads ghost.world) ghost.used
+    both_ended : (status : Status) (outcome : Outcome) (trace : List Event) (used : Usage)
+        → now.ended ≡ some status
+        → Shows (halted outcome trace) status now.trace
+        → Excuses given.build.source.config now.ledger trace
+        → IsRelated now foresight delays (halted outcome trace) used
+
+  mod _ (now : Process processor) (old : Foresight) (delays : Delays) where
+    abbrev pub MirFollows :
+        (after : Process processor) (new : Foresight) → State → Usage → ThreadId → Label → Type 0
+    MirFollows after new state used id label =
+        (last : State) × (at_end : Usage) × (movers : List ThreadId) × (delay : Delay
+          given.protocol.Rank)
+        × Stretch (source_in given.build) (IsRecent old.tags) state used movers last at_end
+        × IsRelated after new (assigned delays id delay) last at_end
+        × ((any (eqb id) movers ≡ true)
+            ⊎ ((may_hang : HangingCalls) → is_runnable (in_calls may_hang) last id ≡ false)
+            ⊎ IsShorter given delay (delays id)
+            ⊎ ((delay ≡ delays id) × (is_advance_of id label ≡ false)))
+
+    pub related_follows : {state : State} {used : Usage}
+        → IsRelated now old delays state used
+        → now.ended ≡ none
+        → (after : Process processor) (new : Foresight) (id : ThreadId) (label : Label)
+        → ProcessStep given.build.host now id label after
+        → Foresees id (history_length state) now after old new
+        → MirFollows after new state used id label
+    related_follows (both_ended status _ _ _ has_ended _ _) goes_on _ _ _ _ _ _ =
+        absurd (none-ne-some status (sym goes_on ∙ has_ended))
+    related_follows (both_run ghost _ has) goes_on after new id label step foresees =
+        elim (step_keeps_core given has id step) [
+          | inl keeps ↦
+              let still = keeps new foresees in
+              let it = still.is_followed in
+              (running it.later.threads it.later.world, it.later.used, it.leads.0, it.delay,
+                it.leads.1,
+                both_run it.later (still.same_ended ∙ goes_on) (record {
+                  is_set_up =
+                      let kept =
+                        stays_set_up given.build.host now id (has.is_set_up.0, has.is_set_up.1)
+                          step in
+                      (kept.0, kept.1,
+                        same_main_stack step (λ _ _ is_task.
+                            elim (has_entered given id has.core
+                              (tidy_at given.build.host (veiled_of given has) id _ is_task)
+                              tt).serves [ ])
+                          ∙ has.is_set_up.2);
+                  clean = still.clean;
+                  veils = still.veils;
+                  core = it.core;
+                }),
+                elim it.gets_on [
+                  | inl moved ↦ inl (it.leads.2 moved)
+                  | inr (inl (not_main, value, found, awake)) ↦ inr (inl (
+                        rest_is_not_runnable given id it.core
+                          (ended_is_at_rest given id it.core value not_main found awake)))
+                  | inr (inr delayed) ↦ inr (inr delayed)
+                ])
+          | inr (_, (status, is_at, has_ended, same_trace, same_refusals)) ↦
+              let end =
+                follows_end given id has.core
+                  (tidy_at given.build.host (veiled_of given has) id _ is_at) in
+              (halted end.0 end.1, end.2, end.3.0, delays id, end.3.1,
+                both_ended status end.0 end.1 end.2 has_ended
+                  (subst (Shows (halted end.0 end.1) status) same_trace end.4)
+                  (subst (λ ledger. Excuses given.build.source.config ledger end.1) same_refusals
+                    end.5),
+                inl (end.3.2 refl))
+        ]
+
+    pub related_is_sound : {state : State} {used : Usage}
+        → IsRelated now old delays state used
+        → now.ended ≡ none
+        → (id : ThreadId) → IsSound given.build.host now id
+    related_is_sound (both_ended status _ _ _ has_ended _ _) goes_on _ =
+        absurd (none-ne-some status (sym goes_on ∙ has_ended))
+    related_is_sound (both_run _ _ has) _ id =
+        is_really_sound given.build.host (veiled_of given has) id
+
+    related_is_needed : {state : State} {used : Usage}
+        → IsRelated now old delays state used
+        → HasPast (source_in given.build) state used
+        → now.ended ≡ none
+        → (id : ThreadId) → AsksOnly (IsNeeded (source_in given.build)) (now.tasks id)
+    related_is_needed (both_ended status _ _ _ has_ended _ _) _ goes_on _ =
+        absurd (none-ne-some status (sym goes_on ∙ has_ended))
+    related_is_needed (both_run _ _ has) past _ id =
+        asks_for_a_need given has.core past id (now.tasks id) (old.will_retry id)
+          (has.core.behaves id)
+
+    shows_status : (ghost : Ghost processor)
+        → now.ended ≡ none
+        → HasCore given now old delays ghost
+        → (status : Status) → HasStatus now status
+        → Shows (running ghost.threads ghost.world) status (calls_in ghost.world.trace)
+    shows_status _ _ _ running _ = is_running
+    shows_status _ _ has deadlocked stuck = is_deadlocked λ id.
+        stuck_is_at_rest given id has.core (now.tasks id) (old.will_retry id) (stuck.1 id) refl
+    shows_status _ goes_on _ status has_ended =
+        absurd (none-ne-some status (sym goes_on ∙ has_ended))
+
+    pub related_looks_alike : {state : State} {used : Usage}
+        → IsRelated now old delays state used
+        → (seen : Snapshot) → LooksLike now seen
+        → Shows state seen.status seen.trace
+          × MayAsk given.build.source.config state used seen.ledger.asked
+          × ((has_size : ℕ → Bool)
+              → refusals_in has_size (λ _. false) (trace_of state)
+                ≤ seen.ledger.refused_maps has_size)
+          × ((most : ℕ)
+              → refusals_in
+                  (at_most most)
+                  (takes_at_most given.build.source.config most)
+                  (trace_of state)
+                ≤ seen.ledger.refused_maps (at_most most) + seen.ledger.refused_threads)
+    related_looks_alike (both_ended status outcome trace _ has_ended shows few) seen looks =
+        (subst (λ it. Shows (halted outcome trace) it seen.trace)
+            (ended_as now status seen.status has_ended looks.status)
+            (subst (Shows (halted outcome trace) status) looks.trace shows),
+          tt, λ has_size. omega (few.maps has_size, looks.refused_maps has_size),
+          λ most. omega (few.both most, looks.refused_maps (at_most most), looks.refused_threads))
+    related_looks_alike (both_run ghost goes_on has) seen looks =
+        (subst (Shows (running ghost.threads ghost.world) seen.status)
+            (has.core.books.same_trace ∙ looks.trace)
+            (shows_status ghost goes_on has seen.status looks.status),
+          λ resource. omega (looks.asked resource,
+            asks_no_more given.build.source.config has.core.books.balances (is_asleep ghost.world)
+              resource λ id. ahead_is_awake given id has.core),
+          λ has_size.
+            omega (has.core.books.few_failures.maps has_size, looks.refused_maps has_size),
+          λ most. omega (has.core.books.few_failures.both most, looks.refused_maps (at_most most),
+            looks.refused_threads))
+
+    pub related_rests_alike : {state : State} {used : Usage}
+        → IsRelated now old delays state used
+        → (may_hang : HangingCalls) (id : ThreadId)
+        → is_some now.ended || may_stay may_hang (now.tasks id) ≡ true
+        → is_runnable (in_calls may_hang) state id ≡ false
+    related_rests_alike (both_ended _ _ _ _ _ _ _) _ _ _ = refl
+    related_rests_alike (both_run _ goes_on has) may_hang id rests =
+        stays_alike given id has.core may_hang (now.tasks id) (old.will_retry id)
+          (ap (λ (it : Option Status). is_some it || may_stay may_hang (now.tasks id)) (sym goes_on)
+            ∙ rests)
+          refl
+
+  -- ## The first state
+
+  mod _ (first : Process processor) (main_region : Region) (statics : Memory)
+      (tables : processor.Tables) where
+    abbrev pub first_state : State
+    first_state =
+        running [ new_thread given.build.source.main ]
+          (first_whole given.build main_region statics tables first.memory first.mapped).world
+
+    -- Only `main` exists, and its side of the simulation is in this state.
+    pub record IsFirst (main : ThreadState processor) : Type 0 where
+      pub starts : StartsIn (source_in given.build) first_state
+      pub shared :
+          given.Shared
+            (first_whole given.build main_region statics tables first.memory first.mapped)
+      pub were_built : WereBuilt given tables
+      pub has_thread : main.thread ≡ new_thread given.build.source.main
+      pub has_frames : main.frames ≡ []
+      pub has_local :
+          local_of main_region no_spare main
+          ≡ first_local given.build main_region statics tables first.memory
+      pub obeys :
+          (code mir : given.protocol.Rank) × given.protocol.Obeys 0 main_region code mir no_spare
+            main
+      pub is_ready : first.tasks 0 ≡ ready main.cpu.registers
+      pub is_alone : (n : ℕ) → first.tasks (suc n) ≡ absent
+      pub has_count : first.task_count ≡ 1
+      pub has_trace : first.trace ≡ []
+      pub asks_nothing : (resource : Resource) → first.ledger.asked resource ≡ 0
+      pub is_set_up : IsSetUp first
+      pub goes_on : first.ended ≡ none
+
+    pub related_at_start :
+        IsSafe (source_in given.build)
+        → (main : ThreadState processor) → IsFirst main
+        → (will_retry : ThreadId → Bool)
+        → IsRelated first
+            (record { tags = λ _. []; will_retry = will_retry })
+            (λ _. unranked)
+            first_state
+            λ _. 0
+    related_at_start safe main it will_retry =
+        let whole = first_whole given.build main_region statics tables first.memory first.mapped in
+        let own = first_local given.build main_region statics tables first.memory in
+        let ghost : Ghost processor = record {
+          threads = [ new_thread given.build.source.main ];
+          world = whole.world;
+          used = λ _. 0;
+          frames = λ _. [];
+          locals = whole.locals;
+          spares = λ id. cond (eqb id 0) (some no_spare) none;
+          tables = whole.tables;
+          kept = whole.kept;
+        } in
+        both_run ghost it.goes_on (record {
+          is_set_up = it.is_set_up;
+          clean = first.memory;
+          veils = record {
+            ram = λ _ _. refl;
+            buffers = λ id. stores_veil_themselves (spoiled_by first) id (first.memory.buffers id);
+          };
+          core = record {
+            books = record {
+              is_safe = record {
+                ends_well = λ outcome trace path. safe outcome trace (first_state, it.starts, path);
+                leads_on = λ _ path. (first_state, it.starts, path);
+              };
+              same_count = sym it.has_count;
+              same_trace = sym it.has_trace;
+              few_failures = record { maps = omega; both = omega };
+              balances = record {
+                holds = elim [
+                  | unmappings ↦ omega (it.asks_nothing unmappings)
+                  | resource ↦ omega (it.asks_nothing resource)
+                ];
+                has_tried = elim [ zero ↦ λ _. omega | _ ↦ λ never. omega never ];
+                has_spawned = λ _ never. absurd (grind_qf only never);
+              };
+              tables_built = it.were_built;
+              own_tables_built = λ id theirs.
+                  elim (eqb id 0)
+                    as (λ test.
+                      cond test (some own) none ≡ some theirs → WereBuilt given theirs.tables) [
+                        | true ↦ λ same.
+                            subst (λ (local : Local processor). WereBuilt given local.tables)
+                              (some-injective own theirs same) it.were_built
+                        | false ↦ λ never. absurd (none-ne-some theirs never)
+                      ];
+            };
+            shared =
+                subst (λ count. given.Shared (record whole { count = count })) (sym it.has_count)
+                  it.shared;
+            owes =
+                let owes_none : (id : ThreadId) (address : ℕ) → ¬ (IsOwed ghost.spares id address) =
+                  λ id _ owed.
+                    elim (eqb id 0)
+                        as (λ test. ¬ (owed_by (cond test (some no_spare) none) ≡ some owed.0)) [
+                          | true ↦ none-ne-some owed.0
+                          | false ↦ none-ne-some owed.0
+                        ]
+                      owed.1 in
+                record {
+                  away = λ id address owed. absurd (owes_none id address owed);
+                  apart = λ id _ address owed _. absurd (owes_none id address owed);
+                };
+            behaves = elim [
+              | zero ↦
+                  behaves_alike given 0 0 {task = ready main.cpu.registers}
+                    (ap (λ task. tidy_task task (will_retry 0)) it.is_ready) refl refl refl
+                    (living (record {
+                      region = main_region;
+                      spare = no_spare;
+                      now = main;
+                      code = it.obeys.0;
+                      mir = it.obeys.1;
+                      is_in = record {
+                        thread = ap some (sym it.has_thread);
+                        own = ap some (sym it.has_local);
+                        frames = sym it.has_frames;
+                        has_spare = refl;
+                      };
+                      awake = refl;
+                      has_registers = refl;
+                      has_delay = inr refl;
+                      obeys = it.obeys.2;
+                    }))
+              | suc n ↦
+                  unborn (λ never. omega never) refl refl refl
+                    (ap (λ task. tidy_task task (will_retry (suc n))) (it.is_alone n)) refl
+            ];
+          };
+        })
+
+    pub forward_from :
+        IsSafe (source_in given.build)
+        → (main : ThreadState processor) → IsFirst main
+        → ((id : ThreadId) → first.memory.buffers id ≡ [])
+        → Forward given.build.host (source_in given.build) first
+    forward_from safe main it drained = record {
+      Measure = Delay given.protocol.Rank;
+      Less = IsShorter given;
+      is_well_founded = delays_are_well_founded given;
+      Related = λ now foresight state used delays. IsRelated now foresight delays state used;
+      starts_drained = drained;
+      at_start = λ will_retry.
+          (first_state, λ _. unranked, it.starts, related_at_start safe main it will_retry);
+      follows = λ now after old new _ _ delays id label related goes_on.
+          related_follows now old delays related goes_on after new id label;
+      is_sound = λ now foresight _ _ delays. related_is_sound now foresight delays;
+      is_needed = λ now foresight _ _ delays. related_is_needed now foresight delays;
+      looks_alike = λ now foresight _ _ delays. related_looks_alike now foresight delays;
+      rests_alike = λ now foresight _ _ delays. related_rests_alike now foresight delays;
+    }

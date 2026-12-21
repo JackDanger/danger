@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running threads in turn, and finding a state from which a fair run never ends.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use HasTurn, access_count, missed_writes
+from RattleMachine.Machine use
+    Starts, State, Step, Steps, awaken, first_step, halted, has_ended, is_asleep, is_blocked,
+    no_steps, pauses, running, schedules, start, wakes_up
+from RattleMachine.Proofs.Fairness use EndlessRun, as_run
+from RattleMachine.Proofs.Messages use NoneBelow
+from RattleMachine.Proofs.Progress use by_option
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World
+from RattleMachineTests.Deadlock use Later, Point, Turns, at_script, every_thread, state_at, top_of
+from RattleMachineTests.Run use
+    ScriptThread, advance, by_cases, callers_of, first_memory, first_state, live, placement,
+    thread_of, thread_present
+from RattleMachineTests.Script use Script, choose_script, no_scripts, op_script, ret_script, tree_of
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use Result, done
+from RattleSep.Conclusion use FairQuietRun, GoesQuiet, may_hang, sets_back
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use root
+from RattleTriples.Outside use Outside
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub at_top : (thread : ScriptThread) → at_script thread ≡ thread_of thread
+at_top (script, callers) = ap (λ top. at_node top (callers_of callers)) (sym (is_top script))
+  where
+    is_top : (s : Script Value) → root (tree_of s) ≡ top_of s
+    is_top (op_script _ _) = root-node _
+    is_top (ret_script _) = root-node _
+    is_top (choose_script _ _) = root-node _
+    is_top _ = refl
+
+abbrev pub memory_of : Result Memory → Memory
+memory_of (done memory) = memory
+memory_of _ = []
+
+abbrev pub is_done : Result Memory → Bool
+is_done (done _) = true
+is_done _ = false
+
+abbrev pub beginning : (program : Program) (main : Invocation) → Point program
+beginning program main =
+    first_state program (no_scripts program) main []
+      (memory_of (first_memory program (no_scripts program)))
+
+pub begins_there : (program : Program) (main : Invocation)
+    → is_done (first_memory program (no_scripts program)) ≡ true
+    → Starts program main (state_at program (beginning program main))
+begins_there program main loads = (placement program (no_scripts program),
+    ap (start main) (loaded (first_memory program (no_scripts program)) loads) ∙ rw root-node)
+  where
+    loaded : (r : Result Memory) → is_done r ≡ true → r ≡ done (memory_of r)
+    loaded (done _) _ = refl
+    loaded _ clash = absurd (false≢true clash)
+
+pub both_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both_true a b e = grind
+
+abbrev pub or_next : {A : Type 0} → Option A → (Unit {0} → Option A) → Option A
+or_next (some a) _ = some a
+or_next none next = next tt
+
+mod _ (program : Program) where
+  abbrev pub Continuing : Type 0
+  Continuing = (point : Point program) → Later program point
+
+  -- The thread runs until it sleeps or is idle. It gets past that for each request, which is the
+  -- byte 65 or a spurious wake-up.
+  abbrev pub until_idle : (is_idle : Thread → Bool) (me fuel requests : ℕ) → Continuing → Continuing
+  until_idle is_idle me (suc fuel) requests afterwards (live threads w) =
+      let here = λ (_ : Unit {0}). afterwards (live threads w) in
+      let by_thread : (found : Option ScriptThread)
+          → get_elem? threads me ≡ found
+          → Later program (live threads w) =
+        elim [
+          | none ↦ λ _. here tt
+          | some it ↦ λ present.
+              by_cases (is_asleep w me)
+                (λ asleep.
+                  by_cases (eqb requests 0) (λ _. here tt)
+                    λ _.
+                      let rest =
+                        until_idle is_idle me fuel (requests - 1) afterwards
+                          (live threads (awaken me w)) in
+                      (rest.0, λ _. first_step (wakes_up _ w me (asleep tt)) (rest.1 tt)))
+                λ awake.
+                  let idle = is_idle (at_script it) in
+                  let with_hint = λ (hint : ℕ).
+                    advance program (no_scripts program) threads w me hint it.0 it.1 in
+                  by_cases (idle && eqb requests 0) (λ _. here tt)
+                    λ _. elim (or_next (with_hint (cond idle 65 0)) λ _. with_hint 0) [
+                      | some (next, proof) ↦
+                          let rest =
+                            until_idle is_idle me fuel (requests - cond idle 1 0) afterwards next in
+                          (rest.0,
+                            λ _.
+                              first_step
+                                (schedules _ w me (thread_of it)
+                                  (thread_present threads me it present) (awake tt) (proof tt))
+                                (rest.1 tt))
+                      | none ↦ here tt
+                    ]
+        ] in
+      by_thread (get_elem? threads me) refl
+  until_idle _ _ _ _ afterwards from = afterwards from
+
+  abbrev pub stopping : Continuing
+  stopping from = (from, λ _. no_steps _)
+
+  -- Each turn is a thread and the most steps that it takes.
+  abbrev pub by_steps : Turns → Continuing
+  by_steps [] = stopping
+  by_steps (turn ∷ rest) = until_idle (λ _. false) turn.0 turn.1 0 (by_steps rest)
+
+  -- Each turn is a thread and the requests that it gets.
+  abbrev pub by_requests : Outside → Turns → Continuing
+  by_requests _ [] = stopping
+  by_requests outside (turn ∷ rest) =
+      until_idle (may_hang outside) turn.0 100 turn.1 (by_requests outside rest)
+
+of_every_thread : (test : ℕ → Thread → Bool) (threads : List ScriptThread)
+    → every_thread test threads ≡ true
+    → (id : ℕ) (thread : Thread) → get_elem? (map thread_of threads) id ≡ some thread
+    → test id thread ≡ true
+of_every_thread _ [] _ _ thread found = absurd (none-ne-some thread found)
+of_every_thread test (first ∷ rest) holds zero thread found =
+    ap (test 0) (sym (at_top first ∙ some-injective (thread_of first) thread found))
+    ∙ (both_true (test 0 (at_script first)) _ holds).0
+of_every_thread test (first ∷ rest) holds (suc id) thread found =
+    of_every_thread (λ n. test (suc n)) rest (both_true (test 0 (at_script first)) _ holds).1 id
+      thread found
+
+mod _ (program : Program) (outside : Outside) where
+  -- An endless quiet run, in which every step is fair from some time on.
+  pub record RunsOn (state : State) : Type 0 where
+    pub run : EndlessRun program
+    pub starts : state ≡ running (run.threads 0) (run.world 0)
+    pub quiet : GoesQuiet outside (as_run run)
+    pub since : ℕ
+    pub from_then : (k : ℕ)
+        → since ≤ k
+        → ([] ≡ missed_writes (run.step k))
+          × ((t : ThreadId) → HasTurn (may_hang outside) (as_run run) t k)
+
+  abbrev pub step_before : {after : State} (threads : List Thread) (w : World) (it : RunsOn after)
+      → Step program (running threads w) (running (it.run.threads 0) (it.run.world 0))
+      → RunsOn (running threads w)
+  step_before threads w it step =
+      let left = it.quiet.0 in
+      record {
+        run = record {
+          threads = elim [ zero ↦ threads | suc k ↦ it.run.threads k ];
+          world = elim [ zero ↦ w | suc k ↦ it.run.world k ];
+          step = elim [ zero ↦ step | suc k ↦ it.run.step k ];
+        };
+        starts = refl;
+        quiet =
+            (elim [ zero ↦ cond (sets_back outside step) (suc (left 0)) (left 0) | suc k ↦ left k ],
+              elim [ zero ↦ refl | suc k ↦ it.quiet.1 k ]);
+        since = suc it.since;
+        from_then = elim [ zero ↦ λ h. absurd omega | suc k ↦ λ h. it.from_then k omega ];
+      }
+
+  abbrev pub one_earlier : (threads : List Thread) (w : World) (after : State)
+      → Step program (running threads w) after
+      → RunsOn after
+      → RunsOn (running threads w)
+  one_earlier threads w _ step it =
+      step_before threads w it (subst (Step program (running threads w)) it.starts step)
+
+  pub earlier : {a b : State} → Steps program a b → RunsOn b → RunsOn a
+  earlier (no_steps _) it = it
+  earlier (first_step {a = running threads w} step rest) it =
+      one_earlier threads w _ step (earlier rest it)
+  earlier (first_step {a = halted _ _} (pauses _) rest) it = earlier rest it
+
+  abbrev pub is_fair_and_quiet : {state : State} → RunsOn state → FairQuietRun program outside state
+  is_fair_and_quiet it = record {
+    run = as_run it.run;
+    starts = it.starts;
+    endless = λ k. (it.run.threads k, it.run.world k, refl);
+    fair = record {
+      to_threads = λ t k. (k + it.since, omega, (it.from_then (k + it.since) omega).1 t);
+      to_writes = λ now. (it.since,
+          λ k late.
+            subst (NoneBelow (access_count ((as_run it.run).state now))) (it.from_then k late).0
+              refl);
+    };
+    quiet = it.quiet;
+  }
+
+  abbrev pub has_settled : World → ThreadId → Thread → Bool
+  has_settled w t thread =
+      cond (is_asleep w t) (is_blocked w t) (may_hang outside thread || has_ended t thread)
+
+  abbrev pausing : (threads : List Thread) (w : World)
+      → ((t : ThreadId) (thread : Thread)
+          → get_elem? threads t ≡ some thread
+          → has_settled w t thread ≡ true)
+      → RunsOn (running threads w)
+  pausing threads w settled = record {
+    run = record { threads = λ _. threads; world = λ _. w; step = λ _. pauses _ };
+    starts = refl;
+    quiet = (λ _. 0, λ _. refl);
+    since = 0;
+    from_then = λ _ _. (refl,
+        λ t runnable.
+          let can_run = λ (found : Option Thread). elim found as (λ _. Bool) [
+            | some thread ↦ not (has_settled w t thread)
+            | none ↦ false
+          ] in
+          absurd (false≢true (
+            by_option (get_elem? threads t) (λ e. sym (ap can_run e) ∙ runnable)
+              λ thread e. sym (ap can_run e ∙ ap not (settled t thread e)) ∙ runnable)));
+  }
+
+  abbrev pub is_stuck : Point program → Bool
+  is_stuck (live threads w) = every_thread (has_settled w) threads
+  is_stuck _ = false
+
+  pub stays_stuck : (point : Point program)
+      → is_stuck point ≡ true
+      → (it : RunsOn (state_at program point)) × ((k : ℕ)
+          → (as_run it.run).state k ≡ state_at program point)
+  stays_stuck (live threads w) stuck =
+      (pausing (map thread_of threads) w (of_every_thread (has_settled w) threads stuck), λ _. refl)
+  stays_stuck _ never = absurd (false≢true never)
+
+  mod _ (main : Invocation) (run : Continuing program) where
+    -- After this run nobody has to move.
+    abbrev pub gets_stuck : Bool
+    gets_stuck =
+        is_done (first_memory program (no_scripts program))
+        && is_stuck (run (beginning program main)).0
+
+    pub stuck_for_good :
+        gets_stuck ≡ true
+        → (initial : State) × Starts program main initial × FairQuietRun program outside initial
+    stuck_for_good found =
+        let later = run (beginning program main) in
+        let (loads, stuck) =
+          both_true (is_done (first_memory program (no_scripts program))) (is_stuck later.0)
+            found in
+        (_, begins_there program main loads,
+          is_fair_and_quiet (earlier (later.1 tt) (stays_stuck later.0 stuck).0))

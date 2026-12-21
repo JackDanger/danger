@@ -1,0 +1,427 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! States each function's and each static's goal, and cites its proof.
+
+use super::claims::Claims;
+use crate::constants::{cells, lent, shapes, tables};
+use crate::generated::generators_part;
+use crate::headers::Headers;
+use crate::select::Selected;
+use crate::{Error, link};
+use antt::{Location, Module, Signature, Term};
+use base::{ItemId, Name};
+use goals::{
+    Callee, Declared, Group, Library, Offer, Opaque, Plan, Planned, access_module, in_any_setting,
+    linking, of_cells,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[never_panics]
+pub fn state_goals(
+    plan: &Plan<'_>,
+    selected: &Selected<'_, '_>,
+    headers: &Headers,
+) -> Result<Module, Vec<Error>> {
+    let mut goals = statements::module_for_any_target();
+
+    shapes::state_goals(plan, selected, headers, &mut goals)?;
+    for it in &selected.statics {
+        if plan.has_cells(it.id()) {
+            let location = headers.locations.get(&it.id()).copied();
+            cells::describe(plan, it, location, &mut goals)?;
+        }
+    }
+    lent::state_goals(plan, &selected.mir, headers, &mut goals);
+    for it in &selected.thread_locals {
+        let location = headers.locations.get(&it.id()).copied();
+        if plan.has_default_item(it.id())
+            && let Some(item) = plan
+                .define_item(it.id())
+                .map_err(|error| vec![Error::NoLocalItem(location, error)])?
+        {
+            goals.define(
+                &format!("{}-item", it.name()),
+                Term::global(&access_module("Exit"), "ThreadLocalItem"),
+                item,
+                location,
+            );
+        }
+    }
+
+    let weak = weak_functions(plan);
+    for it in &selected.functions {
+        let (function, id) = (it.function, it.function.id());
+        let location = headers.locations.get(&plan.written_as(id)).copied();
+        goals.set_signature(plan.signature_of(id));
+
+        let mut opaque = plan.opaque_below(id);
+        if let Some(own) = plan.opaque_type_of(id) {
+            opaque.push(own);
+        }
+
+        let mut groups = plan.meanings_with_keys(function.asked());
+        groups.append(&mut plan.of_the_host(function));
+        let mut uses = plan.with_groups(plan.uses_with_terms(function), groups);
+        if plan.is_table_reader(id) {
+            uses = quote::cons(linking("reads_constants"), uses);
+        }
+        goals.define(
+            &format!("{}-uses", function.name()),
+            plan.for_any(&opaque, linking("Uses")),
+            uses,
+            location,
+        );
+
+        if let Some(default) = plan.default_offer(function) {
+            let (name, ty) = (format!("{}-default", function.name()), linking("Use"));
+            goals.define(&name, plan.for_any(&opaque, ty), default, location);
+        }
+        state_offers(plan, function, &it.callee, &opaque, location, &mut goals)?;
+        let fence = weak.get(&id).copied().unwrap_or(None);
+        if fence.is_some() {
+            // The ordinary proof still uses fencing_uses. Weak fences receive the
+            // machine's weak fencing equality directly instead.
+            let mut groups = plan.meanings_with_keys(function.asked());
+            for (group, term) in plan.of_the_host(function) {
+                if group != Group::Fencing {
+                    groups.push((group, term));
+                }
+            }
+            goals.define(
+                &format!("{}-weak-uses", function.name()),
+                plan.for_any(&opaque, linking("Uses")),
+                plan.with_groups(plan.uses_with_terms(function), groups),
+                location,
+            );
+        }
+        for (offer, name) in weak_goals(function, &it.callee, &weak) {
+            let uses = if fence.is_some() { "weak-uses" } else { "uses" };
+            goals.define(
+                &name,
+                plan.for_any(&opaque, in_any_setting(Term::UniverseAboveLevel(2))),
+                it.callee.weak_goal(
+                    offer,
+                    fence,
+                    function.cite(Library::Goals, uses),
+                    function.cite(Library::Src, ""),
+                ),
+                location,
+            );
+        }
+
+        if let Some(specified) = plan.specified(&it.callee) {
+            let goal = linking(if it.callee.is_locking() {
+                "BesidesGoal"
+            } else {
+                "OthersGoal"
+            })
+            .apply(function.cite(Library::Goals, "uses"))
+            .apply(function.cite(Library::Src, ""))
+            .apply(specified);
+            goals.define(
+                &format!("{}-spec", function.name()),
+                plan.for_any(&opaque, in_any_setting(Term::UniverseAboveLevel(2))),
+                goal,
+                location,
+            );
+        }
+    }
+
+    goals.set_signature(Signature::plain());
+    for it in &link::described_statics(plan, selected) {
+        let (name, uses) = (it.name(), plan.static_uses(it.id()));
+        let location = location_of(plan, headers, it.id());
+        let mut groups = plan.meanings(&plan.asked_beside(it.id()), None);
+        groups.append(&mut plan.static_host(it.id()));
+        goals.define(
+            &format!("{name}-uses"),
+            linking("Uses"),
+            plan.with_groups(uses, groups),
+            location,
+        );
+
+        let goal = linking("StaticGoal")
+            .apply(Library::Goals.cite(plan.krate(), &format!("{name}-uses")))
+            .apply(plan.static_item(it));
+        goals.define(
+            name,
+            in_any_setting(Term::UniverseAboveLevel(1)),
+            goal,
+            location,
+        );
+    }
+    Ok(goals)
+}
+
+// Index the core symbols once per pass. Building paths in the function
+// loop allocated all 58 names again for every function offering rows.
+type WeakFunctions = BTreeMap<ItemId, Option<&'static str>>;
+
+#[never_panics]
+fn weak_functions(plan: &Plan<'_>) -> WeakFunctions {
+    let mut entries = BTreeMap::new();
+    if plan.krate() == "core" {
+        for (id, _) in crate::verdict::relaxed_accesses() {
+            entries.insert(id, None);
+        }
+        let atomic = ItemId::root("core").child("sync").child("atomic");
+        for kind in crate::verdict::FENCES {
+            entries.insert(atomic.child(kind), Some(kind));
+        }
+    }
+    entries
+}
+
+#[never_panics]
+fn weak_goals(
+    function: &Planned,
+    callee: &Callee<'_>,
+    weak: &WeakFunctions,
+) -> Vec<(Offer, String)> {
+    let mut names = Vec::new();
+    let offers = callee.offers();
+    if !offers.contains(&Offer::Rows) {
+        return names;
+    }
+    let suffix = match weak.get(&function.id()) {
+        Some(Some(_)) => "weak",
+        Some(None) => "relaxed",
+        None => return names,
+    };
+    for offer in offers {
+        if matches!(offer, Offer::Plain | Offer::Rows) {
+            names.push((offer, format!("{}-{suffix}", function.goal_name(offer))));
+        }
+    }
+    names
+}
+
+/// States a goal for each of the function's offers, with its size if it is recursive.
+#[never_panics]
+fn state_offers(
+    plan: &Plan<'_>,
+    function: &Planned,
+    callee: &Callee<'_>,
+    opaque: &[Opaque],
+    location: Option<antt::Location>,
+    goals: &mut Module,
+) -> Result<(), Vec<Error>> {
+    for offer in callee.offers() {
+        if function.is_recursive() && matches!(offer, Offer::Plain | Offer::Io) {
+            let size = plan.define_size(function, callee, offer).map_err(
+                |error| vec![Error::NoSize(Name::new(function.name()), error)],
+            )?;
+            goals.define(
+                &format!("{}-size", function.goal_name(offer)),
+                linking("Size").apply(callee.contract(offer)),
+                size,
+                location,
+            );
+        }
+
+        let uses = function.cite(Library::Goals, "uses");
+        let goal = if callee.is_shared_default() {
+            linking("InheritedGoal")
+                .apply(uses)
+                .apply(function.cite(Library::Goals, "default"))
+                .apply(callee.contract(offer))
+                .apply(function.size(offer))
+        } else {
+            linking("GoalOf")
+                .apply(uses)
+                .apply(function.cite(Library::Src, ""))
+                .apply(callee.claim(offer, function.size(offer)))
+        };
+        goals.define(
+            &function.goal_name(offer),
+            plan.for_any(opaque, in_any_setting(Term::UniverseAboveLevel(2))),
+            goal,
+            location,
+        );
+    }
+    Ok(())
+}
+
+/// The author's `NAME-by_hand` proves a whole goal, and takes the place of the generator's proof, unless
+/// the function has a `prove!`. So are an opaque type's hidden parts, which go under the type's name.
+#[never_panics]
+pub fn cite_proofs(
+    plan: &Plan<'_>,
+    selected: &Selected<'_, '_>,
+    opaque: &[Opaque],
+    headers: &Headers,
+    claims: &Claims,
+    written: &BTreeSet<String>,
+    mut generated: BTreeMap<String, Term>,
+) -> Module {
+    let mut theorems = statements::module_for_any_target();
+
+    for it in opaque {
+        let (id, name) = (it.id(), it.name());
+        theorems.set_signature(plan.signature_of(id));
+        theorems.define(
+            &name,
+            plan.for_any(&plan.opaque_below(id), it.hidden()),
+            generated
+                .remove(&name)
+                .unwrap_or(Library::Proofs.cite(plan.krate(), &name)),
+            headers.locations.get(&id).copied(),
+        );
+    }
+
+    theorems.set_signature(Signature::plain());
+
+    let (mut names, mut seconds) = (Vec::new(), Vec::new());
+    let weak = weak_functions(plan);
+    for it in &selected.functions {
+        let (function, id) = (it.function, it.function.id());
+        for offer in it.callee.offers() {
+            names.push((id, function.goal_name(offer)));
+        }
+        for (_, name) in weak_goals(function, &it.callee, &weak) {
+            names.push((id, name));
+        }
+        if plan.is_table_reader(id) {
+            let proof = tables::prove_reader(function, &it.callee);
+            generated.insert(String::from(function.name()), proof);
+        }
+        if it.callee.has_second_contract() {
+            seconds.push(function.goal_name(Offer::Io));
+        }
+
+        if let Some(conjuncts) = plan.summaries().conjuncts(id) {
+            let name = format!("{}-spec", function.name());
+            if matches!(conjuncts, statements::Conjuncts::OnlyTriples) {
+                generated.insert(name.clone(), no_other_conjuncts());
+            }
+            names.push((id, name));
+        }
+    }
+    for it in &link::described_statics(plan, selected) {
+        let (id, name) = (it.id(), String::from(it.name()));
+        if plan.has_cells(id) {
+            let proof = cells::prove(plan, it, headers.locations.get(&id).copied(), &mut theorems);
+            generated.insert(name.clone(), proof);
+        } else if let Some(proof) = tables::prove_static(plan, it) {
+            generated.insert(name.clone(), proof);
+        }
+
+        let described = Term::project(plan.static_item(it), "mir");
+        let is_the_static = quote::cite("std", "Path", "◌≡◌")
+            .apply(described)
+            .apply(it.mir());
+        theorems.define_opaque(
+            &format!("{name}-is_described"),
+            is_the_static,
+            linking("refl"),
+            headers.locations.get(&id).copied(),
+        );
+        if plan.holding(id).is_none() && plan.read_only(id).is_none() && !plan.has_cells(id) {
+            let location = headers.locations.get(&id).copied();
+            hold_to_its_type(plan, it, plan.static_item(it), location, &mut theorems);
+        }
+        names.push((id, name));
+    }
+
+    for it in &shapes::all_in(plan, &selected.mir) {
+        let location = headers.locations.get(&it.id()).copied();
+        if let Some(proof) = shapes::prove(plan.krate(), it, location, &mut theorems) {
+            generated.insert(it.name(), proof);
+        }
+        names.push((it.id(), it.name()));
+    }
+    lent::prove(plan, &selected.mir, headers, &mut theorems);
+
+    // So that a missing description is reported at its item, even if no function names it.
+    for it in &selected.thread_locals {
+        let location = headers.locations.get(&it.id()).copied();
+        theorems.define(
+            &format!("{}-use", it.name()),
+            linking("Use"),
+            plan.thread_local_use(it),
+            location,
+        );
+        if !plan.has_default_item(it.id()) {
+            let described = plan.local_item(it.id(), it.name());
+            hold_to_its_type(plan, it, described, location, &mut theorems);
+        }
+    }
+
+    for (id, name) in &names {
+        // A theorem that cites an author's proof takes every hidden part that the proof is offered.
+        let answer = format!("{name}-by_hand");
+        let by_hand = Library::Proofs.cite(plan.krate(), &answer);
+        let proof = match generated.remove(name) {
+            Some(proof) if claims.functions.contains(id) || !written.contains(&answer) => proof,
+            Some(proof) => Term::OrElse(Box::new(by_hand), Box::new(proof)),
+            None => by_hand,
+        };
+        let mut goal = Library::Goals.cite(plan.krate(), name);
+        if let Some(own) = plan.opaque_type_of(*id) {
+            goal = link::at_picked(plan, &own, goal);
+        }
+        let mut location = location_of(plan, headers, *id);
+        if seconds.contains(name) {
+            location = location.map(|it| crate::generated::second_location(it));
+        }
+        theorems.set_signature(plan.signature_of(*id));
+        theorems.define_opaque(
+            name,
+            plan.for_any(&plan.opaque_below(*id), in_any_setting(goal)),
+            proof,
+            location,
+        );
+    }
+    theorems.set_signature(Signature::plain());
+    theorems
+}
+
+/// A table's static has its constant's.
+#[never_panics]
+fn location_of(plan: &Plan<'_>, headers: &Headers, id: base::ItemId) -> Option<antt::Location> {
+    let written = match plan.held.get(&id) {
+        Some(constant) => constant.id(),
+        None => plan.written_as(id),
+    };
+    headers.locations.get(&written).copied()
+}
+
+/// A proof of `OthersGoal`, which has seven binders.
+#[never_panics]
+fn no_other_conjuncts() -> Term {
+    let mut proof = linking("no_rest");
+    for _ in 0..7usize {
+        proof = Term::lambda("_", proof);
+    }
+    proof
+}
+
+/// At another type, a description could freeze what the source shares, or contradict a clause about it.
+#[never_panics]
+fn hold_to_its_type(
+    plan: &Plan<'_>,
+    it: &Declared,
+    described: Term,
+    location: Option<Location>,
+    theorems: &mut Module,
+) {
+    let mut same = statements::logic("⊥");
+    if let Ok(Some(ty)) = plan.define_static_type(it.id()) {
+        let name = format!("{}-written_type", it.name());
+        theorems.define(&name, of_cells("StaticType"), ty, location);
+
+        let written = Library::Theorems.cite(plan.krate(), &name);
+        let target = Term::project(Term::Local(0), "target");
+        same = quote::cite("std", "Path", "◌≡◌")
+            .apply(Term::project(described, "type").apply(target))
+            .apply(written.apply(Term::Local(0)));
+    }
+    theorems.define_opaque(
+        &format!("{}-has_its_type", it.name()),
+        Term::pi("D", statements::logic("Declarations"), same),
+        Term::lambda("D", linking("refl")),
+        location.map(generators_part),
+    );
+}

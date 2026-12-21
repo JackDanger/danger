@@ -1,0 +1,312 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each step of decoding does to the body that is open.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.specializer_rules.specs.Building
+from Rattle.specializer_rules.specs.Building use
+    CanRead, Condition, GoesOn, Has, IsLaid, IsUnderWay, Scene, State
+from Rattle.specializer_rules.specs.Decoding use
+    Accepts, Agree, Ahead, AreAtHand, Assigned, Assigns, AssignsIn, Behind, Fact, HasAll, HasLayout,
+    IsLaidOut, IsSamePlace, IsTypeTerm, Visit, Within, are_read, is_late, operands_in, place_reads,
+    reads_of, reads_safely, root_of
+from Rattle.specializer_rules.specs.Following use Side, run
+from Rattle.specializer_rules.specs.Moves use Begins, Names
+from Rattle.specializer_rules.specs.Open use goes_on, row
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Denotation use Flow, normally
+from RattleDenotation.Expressions use Locals, update
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Place, Rvalue, Statement, Ty, addr, address_of, align_of, arm,
+    assign, binary, cast, const_value, construct, copy, element_of, extract, field_of, further,
+    intrinsic, known, load, otherwise, size_of, skip, store, switch, truncating_cast, unary,
+    unreachable, variant_at, variant_of, with_addr, ◌⨾◌
+from RattleLanguage.Types use Concrete, lookup
+use RattleLanguage.Value
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Hiding.Relation use KnowsValue
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleMirOptimizer.Propagate use type_of_element, type_of_field
+from RattleSpecializer.Code use Instruction, Op, Span, Store, reached, slice
+from RattleSpecializer.Leaves use target_of
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use Each, Frame, PointsTo, Ready
+from RattleTables.Table use IsIn
+from RattleTrees.Tree use root, ◌>>=◌
+from native.List use get_elem?, length
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub IsAmong : (fewer more : List Fact) → Type 0
+IsAmong fewer more = (fact : Fact) → IsIn fact fewer → IsIn fact more
+
+abbrev pub AreFor : List Fact → (values : List ℕ) → List Operand → Type 0
+AreFor facts = Each λ value a. IsIn (value, a) facts
+
+-- A point inside a statement.
+pub record Point (Index : Type 0) : Type 1 where
+  pub ready : Ready
+  pub P : Locals → Type 0  -- what is known of the old side's locals
+  pub facts : List Fact
+  pub todo : Index → Locals → Code Flow
+
+mod _ (scene : Scene) (source : Side) where
+  abbrev it : Frame
+  it = scene.world.frame
+
+  pub record IsAt (state : State) (point : Point scene.Index) : Type 1 where
+    pub under_way :
+        IsUnderWay scene state point.ready
+          (Within scene.world source point.P point.facts point.todo)
+    pub is_reachable : state.is_reachable ≡ true
+    pub at_hand : AreAtHand scene.world source point.ready point.facts
+
+  abbrev pub AreRead : Point scene.Index → List Operand → Type 0
+  AreRead point operands = (m : Locals) → point.P m → are_read source.context m operands ≡ true
+
+  abbrev pub MayRead : Point scene.Index → Operand → (result : ℕ) → Type 0
+  MayRead point (copy x) _ = AreRead point [ copy x ]
+  MayRead point a result = AreRead point [ a ] ⊎ (2 ^ 31 ≤ result)
+
+  pub record IsFound (place : Place) (address ty : ℕ) (ready : Ready) (facts : List Fact)
+      : Type 0 where
+    pub own : Place
+    pub points : PointsTo it address ty own
+    pub same : IsSamePlace scene.world source facts own place
+    pub is_ready : Building.CanRead it ready address
+    pub is_laid : IsLaid it ty ⊎ ((it.reading.is_open ≡ true) × (ty ≡ reached))
+    pub root : IsLaidOut it.context (root_of own)
+    pub typed : is_some (type_layout source.context (root_of place)) ≡ true
+
+  mod _ (rest : scene.Index → Flow → Code Flow) where
+    abbrev pub Runs : Statement → Point scene.Index → Type 0
+    Runs s point =
+        (i : scene.Index) (m : Locals) → point.todo i m ≡ (run source (s ⨾ skip) m >>= rest i)
+
+    -- The old side has assigned what the result holds.
+    abbrev pub Given : (P : Locals → Type 0) → Local → (result : ℕ) → Condition scene.Index
+    Given P target result i now l left =
+        (m : Locals) × (x : Value) × Agree scene.world source now l m
+        × P m
+        × KnowsValue now.known x
+        × Fits source.context source.types target x
+        × Has scene.world l result x
+        × (left ≡ rest i (normally (update m target x)))
+
+mod _ (scene : Scene) (source : Side) (old new : State) where
+  -- The old side has not moved.
+  pub record Finds (point : Point scene.Index) (Found : Ready → List Fact → Type 0) : Type 1 where
+    pub facts : List Fact
+    pub keeps : IsAmong point.facts facts
+    pub goes_on :
+        GoesOn scene old new point.ready (Within scene.world source point.P facts point.todo)
+    pub at_hand : AreAtHand scene.world source goes_on.more facts
+    pub found : Found goes_on.more facts
+
+  abbrev pub ReadsOperand : Operand → (result : ℕ) → Type 1
+  ReadsOperand a result =
+      (point : Point scene.Index)
+      → IsAt scene source old point
+      → MayRead scene source point a result
+      → Finds point λ _ facts. IsIn (result, a) facts
+
+  abbrev pub ReadsList : List Operand → (start count : ℕ) → Type 1
+  ReadsList operands start count =
+      (point : Point scene.Index)
+      → IsAt scene source old point
+      → AreRead scene source point operands
+      → Finds point λ _ facts.
+        AreFor facts (slice scene.world.frame.store.lists start count) operands
+        × (start + count ≤ length scene.world.frame.store.lists)
+
+  abbrev pub ReadsPlace : Place → (address ty : ℕ) (Also : Type 0) → Type 1
+  ReadsPlace place address ty Also =
+      (point : Point scene.Index)
+      → IsAt scene source old point
+      → AreRead scene source point (place_reads place)
+      → Finds point λ ready facts. IsFound scene source place address ty ready facts × Also
+
+  abbrev pub Extends : (base place : Place) (from term address ty : ℕ) (Also : Type 0) → Type 1
+  Extends base place from term address ty Also =
+      (point : Point scene.Index)
+      → IsAt scene source old point
+      → AreRead scene source point (place_reads place)
+      → IsFound scene source base from term point.ready point.facts
+      → Finds point λ ready facts. IsFound scene source place address ty ready facts × Also
+
+  abbrev pub GivesValue : Statement → (result : ℕ) → Type 1
+  GivesValue s result =
+      (point : Point scene.Index) (rest : scene.Index → Flow → Code Flow)
+      → IsAt scene source old point
+      → Runs scene source rest s point
+      → AreRead scene source point (reads_of s)
+      → Names scene old new point.ready (Given scene source rest point.P (target_of s) result)
+          result
+
+  -- As `Extends`, for the last step of an address that is taken.
+  abbrev pub Addresses : (base place : Place) (from term : ℕ) → Local → (result : ℕ) → Type 1
+  Addresses base place from term target result =
+      (point : Point scene.Index) (rest : scene.Index → Flow → Code Flow)
+      → IsAt scene source old point
+      → Runs scene source rest (assign target (address_of place)) point
+      → AreRead scene source point (place_reads place)
+      → IsFound scene source base from term point.ready point.facts
+      → Names scene old new point.ready (Given scene source rest point.P target result) result
+
+  -- A copied leaf may be late.
+  abbrev pub CopiesLeaf : (watched : Assigned) → Statement → (result : ℕ) → Type 1
+  CopiesLeaf watched s result =
+      (point : Point scene.Index) (rest : scene.Index → Flow → Code Flow) (sure : Assigned)
+      → IsAt scene source old point
+      → Runs scene source rest s point
+      → (is_late s ≡ false → AreRead scene source point (operands_in s))
+      → (reads_safely watched sure s ≡ true) × ((m : Locals) → point.P m → HasAll sure m)
+      → Names scene old new point.ready (Given scene source rest point.P (target_of s) result)
+          result
+
+mod _ (scene : Scene) (source : Side) (watched : Assigned) (labels : List ℕ) (old new : State) where
+  abbrev pub IsOf : Visit scene.Index → Type 0
+  IsOf visit = (visit.old ≡ source) × (visit.watched ≡ watched) × Accepts scene visit labels
+
+  abbrev pub ReadsBody : Body → Type 1
+  ReadsBody body =
+      (visit : Visit scene.Index) (ready : Ready) (before after : Assigned)
+      → IsOf visit
+      → Assigns watched visit.around before body after
+      → Begins scene old new ready (Ahead scene visit before body)
+      → GoesOn scene old new ready (Behind scene visit after)
+
+  abbrev pub ReadsStatement : Statement → Type 1
+  ReadsStatement s =
+      (visit : Visit scene.Index) (ready : Ready) (before after : Assigned)
+      → IsOf visit
+      → AssignsIn watched visit.around before s after
+      → Begins scene old new ready (Ahead scene visit before (s ⨾ skip))
+      → GoesOn scene old new ready (Behind scene visit after)
+
+-- ## Steps of a place
+
+-- The row takes one step from the base, which it reads with the step's operand, if it has one.
+abbrev pub IsStep : List Fact → Instruction → (base place : Place) → Type 0
+IsStep _ row base (field_of q variant index) =
+    (q ≡ base) × (row.op ≡ Op.field) × (row.b / 2 ^ 16 ≡ variant) × (row.b % 2 ^ 16 ≡ index)
+IsStep facts row base (element_of q a) = (q ≡ base) × (row.op ≡ Op.element) × IsIn (row.b, a) facts
+IsStep facts row base (further q a) = (q ≡ base) × (row.op ≡ Op.further) × IsIn (row.b, a) facts
+IsStep _ _ _ _ = ⊥
+
+mod _ (it : Frame) where
+  -- What the step reaches, if the base has this type.
+  abbrev pub stepped_type : Instruction → Concrete → Option Concrete
+  stepped_type row whole = elim row.op [
+    | Op.field ↦ type_of_field it.context (row.b / 2 ^ 16) (row.b % 2 ^ 16) whole
+    | Op.element ↦ type_of_element whole
+    | _ ↦ some whole
+  ]
+
+  abbrev pub NamesReached : Instruction → Type 0
+  NamesReached row =
+      ((it.reading.is_open ≡ true) × (row.ty ≡ reached))
+      ⊎ ((whole : Concrete)
+          → it.reading.value row.c ≡ some whole
+          → HasLayout it.context.declarations whole
+          → (own : Concrete) × (it.reading.value row.ty ≡ some own)
+            × HasLayout it.context.declarations own
+            × ((found : Concrete) → stepped_type row whole ≡ some found → found ≡ own))
+        × (it.reading.is_open ≡ false)
+
+-- ## Rows
+
+mod _ (scene : Scene) (source : Side) (ready : Ready) (facts : List Fact) (row : Instruction)
+    (target : ℕ) where
+  abbrev IsTerm : Ty → (term : ℕ) → Type 0
+  IsTerm = IsTypeTerm scene.world source
+
+  -- `target` is the type of the local that is assigned.
+  abbrev pub IsRowFor : Rvalue → Type 0
+  IsRowFor (unary op ty a) =
+      (row.op ≡ Op.unary op) × (row.ty ≡ target) × IsTerm ty row.c × IsIn (row.a, a) facts
+  IsRowFor (binary op ty a b) =
+      (row.op ≡ Op.binary op)
+      × (row.ty ≡ target)
+      × IsTerm ty row.c
+      × IsIn (row.a, a) facts
+      × IsIn (row.b, b) facts
+  IsRowFor (cast from to a) =
+      (row.op ≡ Op.cast) × IsTerm to row.ty × IsTerm from row.c × IsIn (row.a, a) facts
+  IsRowFor (truncating_cast from to a) =
+      (row.op ≡ Op.truncating_cast) × IsTerm to row.ty × IsTerm from row.c × IsIn (row.a, a) facts
+  IsRowFor (construct _ variant fields) =
+      (row.op ≡ Op.construct)
+      × (row.ty ≡ target)
+      × (row.c ≡ variant)
+      × AreFor facts (slice scene.world.frame.store.lists row.a row.b) fields
+      × (row.a + row.b ≤ length scene.world.frame.store.lists)
+  IsRowFor (extract a variant index) =
+      (row.op ≡ Op.extract)
+      × (row.ty ≡ target)
+      × IsIn (row.a, a) facts
+      × (row.b / 2 ^ 16 ≡ variant)
+      × (row.b % 2 ^ 16 ≡ index)
+  IsRowFor (variant_of a) = (row.op ≡ Op.variant_of) × (row.ty ≡ target) × IsIn (row.a, a) facts
+  IsRowFor (load place) =
+      (row.op ≡ Op.load) × (row.ty ≡ target) × IsFound scene source place row.a row.c ready facts
+  IsRowFor (variant_at place) =
+      (row.op ≡ Op.variant_at)
+      × (row.ty ≡ target)
+      × IsFound scene source place row.a row.c ready facts
+  IsRowFor (size_of ty) = (row.op ≡ Op.size_of) × (row.ty ≡ target) × IsTerm ty row.c
+  IsRowFor (align_of ty) = (row.op ≡ Op.align_of) × (row.ty ≡ target) × IsTerm ty row.c
+  IsRowFor (const_value index) =
+      (row.op ≡ Op.const_value)
+      × (row.ty ≡ target)
+      × (own : Concrete) × (scene.world.frame.reading.value row.c ≡ some own)
+      × (lookup source.context.environment index ≡ some own)
+  IsRowFor (intrinsic addr (a ∷ _)) = (row.op ≡ Op.addr) × (row.ty ≡ target) × IsIn (row.a, a) facts
+  IsRowFor (intrinsic with_addr (a ∷ b ∷ _)) =
+      (row.op ≡ Op.with_addr) × (row.ty ≡ target) × IsIn (row.a, a) facts × IsIn (row.b, b) facts
+  IsRowFor _ = ⊥
+
+-- ## Switches
+
+abbrev pub arm_count : Arms → ℕ
+arm_count (arm _ _ rest) = suc (arm_count rest)
+arm_count (otherwise _) = 1
+
+abbrev pub nth_arm : Arms → (index : ℕ) → Body
+nth_arm (arm _ body _) zero = body
+nth_arm (arm _ _ rest) (suc index) = nth_arm rest index
+nth_arm (otherwise body) _ = body
+
+abbrev pub AreKeys : Store → (first : ℕ) → Arms → Type 0
+AreKeys all first (arm keys _ rest) =
+    (own : Span) × (get_elem? all.arms first ≡ some own)
+    × (own.start + own.len ≤ length all.keys)
+    × (slice all.keys own.start own.len ≡ keys)
+    × AreKeys all (suc first) rest
+AreKeys all first (otherwise _) =
+    (own : Span) × (get_elem? all.arms first ≡ some own) × (own.len ≡ 0)
+
+-- The same arms, or the last one in place of a default that faults.
+pub data IsCut : (written arms : Arms) → Type 0 where
+  uncut : {arms : Arms} → IsCut arms arms
+  cut_here : {keys : List ℕ} {body rest : Body}
+      → IsCut (arm keys body (otherwise (unreachable ⨾ rest))) (otherwise body)
+  cut_later : {keys : List ℕ} {body : Body} {written arms : Arms}
+      → IsCut written arms
+      → IsCut (arm keys body written) (arm keys body arms)
+
+-- A `cond` or a `switch`, with the arms that the store lists from `first` on.
+pub record IsFork (all : Store) (s : Statement) (test : Operand) (first : ℕ) (arms : Arms)
+    : Type 0 where
+  pub is :
+      ((first ≡ 0)
+        × (a : Body) × (b : Body) × (s ≡ Statement.cond test a b)
+        × (arms ≡ arm [ 1 ] a (otherwise b)))
+      ⊎ ((0 < first) × (written : Arms) × (s ≡ switch test written) × IsCut written arms)
+  pub keys : AreKeys all first arms

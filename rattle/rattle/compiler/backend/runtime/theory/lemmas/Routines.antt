@@ -1,0 +1,590 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each routine does what its MIR operation needs.
+
+pub mod Calling
+pub mod Regions
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Follows use Chip, core_of
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.types use R8, R9, Rax, Rcx, Rdi, Rdx, Rsi, Rsp
+from Rattle.linux.specs.Lemmas.Listed use find_indirect
+from Rattle.linux.specs.Lemmas.Operands use
+    IsListed, counts_in, find_transfer, for_rows, is_a_row, is_indirect, is_the_exit, is_the_report,
+    itself, service_for, which_row
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Built use IsBuilt
+from Rattle.runtime_theory.specs.Lemmas.Asking use asks, asks_reading, gets, on_result
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, shows_itself
+from Rattle.runtime_theory.specs.Lemmas.Messages use
+    at_back, header_is_shared, in_front, indirect_is_named, never_exits, own_list_is_shared,
+    uses_list
+from Rattle.runtime_theory.specs.Lemmas.Report use does_report
+from Rattle.runtime_theory.specs.Lemmas.Requests use HasFrame, Returning
+from Rattle.runtime_theory.specs.Lemmas.Routines.Regions use does_map, does_spawn
+from Rattle.runtime_theory.specs.Lemmas.Runs use does_nothing
+from Rattle.runtime_theory.specs.Lemmas.Simple use
+    asks_to_remap, has_no_time, passed_words, runs_discard, runs_empty_unmap, runs_remap,
+    runs_system_call, runs_unmap, runs_wait, runs_wake, runs_yield, skips_remap, timeout_address
+from Rattle.runtime_theory.specs.Lemmas.Spawn use runs_spawn
+from Rattle.runtime_theory.specs.Lemmas.SystemCalls use
+    AreHeld, IsExit, IsHeldAs, are_passed, at_front, is_a_transfer, is_cleared, is_exit, same_front,
+    still_exits, which_exit
+from Rattle.runtime_theory.specs.Lemmas.Threads use child_begins, site_of, stack_fits, unmaps_region
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Routine use clock_request, falls_through, reads_clock
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Row use
+    clock_row, finds_clock_transfer, is_clock_row, is_not_clock, is_usual_clock
+from Rattle.runtime_theory.specs.Lemmas.Vectored use is_shared
+from Rattle.runtime_theory.specs.Lemmas.Words use
+    read_bool, read_u8, sign_of, takes_a_register, times_out, wakes_enough, word_of_register,
+    words_taken, write_i64, write_pointer, write_unit
+from Rattle.runtime_theory.specs.Linux use
+    Means, to_clone, to_discard, to_exit, to_map, to_map_stack, to_remap, to_transfer, to_unmap,
+    to_wait, to_wake, to_yield
+use Rattle.x64_refinement.specs.Convention
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Signature, in_word, reserved_stack, signature_by, type_of, word_passing, word_register
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleDenotation.Intrinsics use null, waiting
+from RattleDenotation.Operations use Builtin, call
+from RattleDenotation.Platform use Footprint, SystemCall
+from RattleFunction.Agreement use is_private
+from RattleFunction.Operations use IsRoutine, wake_count
+from RattleFunction.Processor use Cpu, Routine
+use RattleFunction.Proofs.Blocks
+from RattleInstances.Behavior use MayReach
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Syntax use Ty, i64, u32, u64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use
+    Callee, Pointer, Value, bool, fits, from_bits, int, ptr, to_function, unit
+from RattleLinux.Proofs use Row, all_rows, call_of, indirect_row, kinds_of, rows
+from RattleLinux.Row use narrow_bits
+from RattleLinux.SystemCalls use exit_group, same_name
+from RattleThreads.Build use Build, IsRegion, Region, region_in, setting_of, source_in
+from RattleThreads.Kernel use IsEnough, Service, Transfer, finds_transfer, wakes
+use RattleThreads.Stubs
+from RattleThreads.Stubs use
+    Does, DoesCall, DoesExit, DoesMap, DoesRemap, DoesSpawn, DoesUnmap, DoesWait, HasBuilt,
+    HasImage, IsCalled, Knowledge, Requests, RequestsOnly, ReturnsOn, ReturnsValue, encoding_in
+from X86.Proofs.Basics use by_cases
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, take
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+abbrev passings_of : List Value → List Passing
+passings_of values = (signature_by word_passing values (scalar Ty.unit)).parameters
+
+-- One call of a routine that reads only the arguments in registers.
+by_test : {A B : Type 0} (test : Bool) → (B → test ≡ true) → (test ≡ true → A) → A ⊎ ¬ B
+by_test true _ if_so = inl (if_so refl)
+by_test false needs _ = inr λ it. cc only (needs it)
+
+mod _ {chip : Chip} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of chip (abi_for chip interface))}
+    (built : IsBuilt chip interface linked build) (region : Region) (known : Knowledge build)
+    (start : Cpu chip.Registers) (is_region : IsRegion build region) where
+  from Rattle.runtime_theory.specs.Lemmas.Routines.Calling built region known start is_region use
+      Described, IsCalledAs, begins_with, first, gives, gives_bool, gives_pages, gives_unit,
+      has_frame, has_pointer, has_u32, has_u64, scratch, starts
+
+  does_unmap : (p : Pointer) (size : ℕ)
+      → let arguments = [ ptr p, int u64 (pos size) ] in
+        IsCalledAs Routine.unmap_pages arguments
+        → DoesUnmap build region known Routine.unmap_pages arguments start p size
+  does_unmap _ zero (is_at, passed) =
+      let runs =
+        starts built.routines.unmap (sym (built.entry Routine.unmap_pages refl) ∙ is_at)
+          (runs_empty_unmap _ (has_frame passed refl) (has_u64 Rsi passed.has_arguments.1.0)) in
+      gets built _ runs
+        (λ _ _ back _ shows after _. record {
+          has_result = write_unit (Described after) after.memory _ built.is_for_x86 _;
+          is_back = rw (shows.register, shows.is_at) back.is_back;
+          keeps_registers = rw shows.register back.keeps_registers;
+        })
+        start.registers (shows_itself built.follows start)
+  does_unmap _ (suc fewer) (is_at, passed) = λ is_aligned.
+      let has_size = has_u64 Rsi passed.has_arguments.1.0 in
+      let has_start = (has_pointer Rdi passed.has_arguments.0).0 in
+      let is_entry = sym (built.entry Routine.unmap_pages refl) ∙ is_at in
+      let by_size : suc fewer < 0x4_0000 ⊎ 0x4_0000 ≤ suc fewer = omega in
+      elim by_size [
+        | inl small ↦
+            let runs =
+              starts built.routines.unmap is_entry
+                (runs_unmap _ (has_frame passed refl) (omega only (has_size, small))) in
+            inl (
+              begins_with _ (rw (has_size, has_start) at runs) (to_unmap is_aligned omega)
+                λ _. gives_unit [ in_word, in_word ])
+        | inr large ↦
+            let runs =
+              starts built.routines.unmap is_entry
+                (runs_discard _ (has_frame passed refl) (omega only (has_size, large))) in
+            inr (
+              begins_with _ (rw (has_size, has_start) at runs) (to_discard is_aligned omega)
+                λ _ waiting result. on_result built result _ waiting λ _ _ _ _ _ unmapping.
+                  asks built _ unmapping (to_unmap is_aligned omega)
+                    λ _. gives_unit [ in_word, in_word ])
+      ]
+
+  does_remap : (p : Pointer) (size new_size : ℕ)
+      → let arguments = [ ptr p, int u64 (pos size), int u64 (pos new_size) ] in
+        IsCalledAs Routine.remap_pages arguments
+        → DoesRemap build region known Routine.remap_pages arguments start p size new_size
+  does_remap p size new_size (is_at, passed) = by_choice _ refl
+    where
+      by_choice : (asks : Bool)
+          → asks_to_remap first ≡ asks
+          → DoesRemap build region known Routine.remap_pages
+              [ ptr p, int u64 (pos size), int u64 (pos new_size) ]
+              start p size new_size
+      by_choice false skips =
+          let runs =
+            starts built.routines.remap (sym (built.entry Routine.remap_pages refl) ∙ is_at)
+              (skips_remap _ (has_frame passed refl) skips) in
+          inl (
+            gets built _ runs
+              (λ _ last back _ shows after _. record {
+                has_result = rw shows.register (
+                    write_pointer (Described after) after.memory _ built.is_for_x86 null
+                      (last.register Rax) omega tt back.has_result);
+                is_back = rw (shows.register, shows.is_at) back.is_back;
+                keeps_registers = rw shows.register back.keeps_registers;
+              })
+              start.registers (shows_itself built.follows start))
+      by_choice true asks =
+          let has_start = (has_pointer Rdi passed.has_arguments.0).0 in
+          let has_size = has_u64 Rsi passed.has_arguments.1.0 in
+          let has_new = has_u64 Rdx passed.has_arguments.1.1.0 in
+          let is_inside : first.register Rsp < end_of region.stack =
+            omega only passed.has_result_place.is_above.1 in
+          let grows : 0 < size × size ≤ new_size × new_size + 8192 ≤ 2 ^ 47 =
+            grind_qf only (asks, has_size, has_new) in
+          let runs =
+            starts built.routines.remap (sym (built.entry Routine.remap_pages refl) ∙ is_at)
+              (runs_remap _ (has_frame passed refl) asks) in
+          inr ((grows.0, grows.1), grind_qf only (asks, has_start, has_new, is_inside),
+            begins_with _ (rw (has_start, has_size, has_new) at runs) (to_remap grows)
+              λ _. gives_pages [ in_word, in_word, in_word ])
+
+  does_wait : (p : Pointer) (expected : ℕ) (has_timeout : Bool) (nanoseconds : ℕ)
+      → let arguments =
+          [ ptr p, int u32 (pos expected), bool has_timeout, int u64 (pos nanoseconds) ] in
+        IsCalledAs Routine.wait arguments
+        → DoesWait build region known Routine.wait arguments start p expected has_timeout
+  does_wait p _ has_timeout _ (is_at, passed) =
+      let frame = has_frame passed refl in
+      let (has_word, is_public) = has_pointer Rdi passed.has_arguments.0 in
+      let has_expected = has_u32 Rsi passed.has_arguments.1.0 in
+      let has_flag =
+        read_bool (Described known) known.memory _ built.is_for_x86 has_timeout (first.register Rdx)
+          passed.has_arguments.1.1.0 in
+      let timeout = timeout_address first in
+      let is_there = sym (built.entry Routine.wait refl) ∙ is_at in
+      (is_shared (Described known) known.memory p is_public,
+        by_cases (has_no_time first)
+          (λ no_time.
+            let runs = starts built.routines.wait is_there (runs_yield _ frame no_time) in
+            inr (grind_qf only (no_time, has_flag),
+              begins_with _ runs to_yield λ _. gives_unit [ in_word, in_word, in_word, in_word ]))
+          λ has_time.
+            let runs = starts built.routines.wait is_there (runs_wait _ frame has_time) in
+            inl (only_if (ltb 0 timeout) (range timeout 16),
+              rw has_flag (
+                times_out has_timeout (first.register Rsp - 16)
+                  (omega only (passed.has_limit, passed.is_above_limit))),
+              λ address is_read.
+                let inside : (first.register Rsp - 16 ≤ address)
+                    × (address < first.register Rsp + 8) =
+                  grind_qf only is_read in
+                frame.is_scratch address inside.0 inside.1,
+              begins_with _ (rw (has_word, has_expected) at runs)
+                (to_wait (omega only has_expected))
+                λ _. gives_unit [ in_word, in_word, in_word, in_word ]))
+
+  does_wake : (address : ℕ) (count : Option ℕ)
+      → let arguments = [ int u64 (pos address), int u32 (pos (wake_count count)) ] in
+        IsCalledAs Routine.wake arguments
+        → (asked : Option ℕ) × IsEnough count asked
+          × RequestsOnly build region known Routine.wake arguments start
+              (wakes address asked)
+              unit start
+  does_wake _ count (is_at, passed) =
+      let most = min (wake_count count) 0x7fff_ffff in
+      let runs =
+        starts built.routines.wake (sym (built.entry Routine.wake refl) ∙ is_at)
+          (runs_wake _ (has_frame passed refl)) in
+      (only_if (leb most (2 ^ 22)) most, wakes_enough count,
+        begins_with _
+          (rw (has_u64 Rdi passed.has_arguments.0, has_u32 Rsi passed.has_arguments.1.0) at runs)
+          (to_wake omega) λ _. gives_unit [ in_word, in_word ])
+
+  mod _ (signature : Signature) (is_own : ℕ → Bool) where
+    is_held : (value : Value) (count : ℕ)
+        → ltb count 6 ≡ true
+        → Convention.HasArgument
+            (setting_of build region)
+            signature first
+            (encoding_in build known)
+            is_own
+            (word_passing (type_of value))
+            value
+            (words_taken count)
+        → IsHeldAs known.memory (first.register (word_register count)) value
+    is_held (int u32 (pos _)) count has_room has =
+        has_u32 (word_register count) (rw has_room at has)
+    is_held (int u64 (pos _)) count has_room has =
+        has_u64 (word_register count) (rw has_room at has)
+    is_held (ptr p) count has_room has =
+        let (has_start, is_public) =
+          has_pointer {p = p} (word_register count) (rw has_room at has) in
+        (has_start, is_shared (Described known) known.memory p is_public)
+    is_held _ _ _ _ = tt
+
+    are_held : (values : List Value) (count : ℕ)
+        → Convention.HasArguments
+            (setting_of build region)
+            signature first
+            (encoding_in build known)
+            is_own
+            (passings_of values)
+            values
+            (words_taken count)
+        → (k index : ℕ) (value : Value) → (count + k ≡ index) × index < 6
+        → get_elem? values k ≡ some value
+        → IsHeldAs known.memory (first.register (word_register index)) value
+    are_held [] _ _ _ _ _ _ never = cc only never
+    are_held (own ∷ _) count passed zero index value place found =
+        let same : count ≡ index = omega only place in
+        transport
+          (λ i.
+            IsHeldAs known.memory (first.register (word_register (same i)))
+              (some-injective own value found i))
+          (is_held own count (grind_qf only place) passed.0)
+    are_held (own ∷ rest) count passed (suc k) index value place found =
+        are_held rest (count + 1)
+          (subst
+            (Convention.HasArguments (setting_of build region) signature first
+              (encoding_in build known) is_own (passings_of rest) rest)
+            (takes_a_register count (type_of own) (grind_qf only place)) passed.1)
+          k index value (omega only place) found
+
+  abbrev held : (index : ℕ) → ℕ
+  held index = get_or (map first.register [ Rdi, Rsi, Rdx, Rcx, R8 ]) index (first.register R9)
+
+  holds_operands : (name : String) (operands values : List Value)
+      → take 6 values ≡ take 6 operands
+      → IsCalledAs (Routine.system_call name) values
+      → AreHeld operands known.memory held
+  holds_operands _ operands values same (_, passed) k value is_low is_there =
+      subst (λ word. IsHeldAs known.memory word value) (sym (word_of_register first.register k))
+        (are_held (signature_by word_passing values (scalar Ty.unit))
+          (is_private (setting_of build region) known.memory) values 0 passed.has_arguments k k
+          value (omega only is_low)
+          (grind_qf only
+            (is_low, is_there, at_front 6 operands k, rw same at (at_front 6 values k))))
+
+  -- The routine may also use the stack that holds any later arguments.
+  has_whole_frame : (name : String) (values : List Value)
+      → IsCalledAs (Routine.system_call name) values
+      → HasFrame (Stubs.scratch_of build region known (Routine.system_call name) values start) first
+  has_whole_frame _ _ (_, passed) =
+      let it = has_frame passed refl in
+      record {
+        is_low = it.is_low;
+        is_scratch = λ address above below. grind_qf only (it.is_scratch address above below);
+        can_return = it.can_return;
+      }
+
+  abbrev IsAnswered : (name : String) (values : List Value) → ℤ → Stubs.Condition build
+  IsAnswered name values result =
+      ReturnsValue build region known (Routine.system_call name) values start (int i64 result)
+
+  gives_word : (name : String) (values : List Value) (result : ℤ) (word pc : ℕ) (s : Core)
+      → fits i64 result ≡ true
+      → word < 2 ^ 64
+      → from_bits i64 word ≡ result
+      → Returning build.host.image
+          (Stubs.scratch_of build region known (Routine.system_call name) values start)
+          first
+          (λ it. it ≡ word)
+          pc s
+      → At chip (IsAnswered name values result) pc s
+  gives_word _ values result word _ _ is_i64 is_word is_result rest =
+      gives (passings_of values) (int i64 result) rest λ _ same after _. rw same (
+        write_i64 (Described after) after.memory _ built.is_for_x86 result word is_word is_i64
+          is_result)
+
+  asks_to_transfer : {row : Row} {service : Service} (values : List Value)
+      → row ∈ all_rows
+      → built.routines.has_call row.name ≡ true
+      → IsCalledAs (Routine.system_call row.name) values
+      → (eqb row.number 228 ≡ true → built.clock_address ≡ 0)
+      → Means (row.number ∷ passed_words (narrow_bits row.params) first) service
+      → let routine = Routine.system_call row.name in
+        Requests build
+          (Stubs.scratch_of build region known routine values start)
+          service
+          (λ cpu.
+            HasBuilt [] (λ _. 0) cpu.bytes
+            × Unit {0}
+            × ((result : ℤ)
+                → fits i64 result ≡ true
+                → ReturnsOn build region known routine values start result (int i64 result) cpu))
+          start
+  asks_to_transfer {row} values member has (is_at, passed) if_clock means =
+      let routine = Routine.system_call row.name in
+      let code = built.routines.calls member has in
+      let readable = λ (address : ℕ).
+        Stubs.scratch_of build region known routine values start address
+        || is_some (build.host.image.bytes address)
+        || false in
+      let is_there = some-injective _ _ (sym (built.entry routine refl) ∙ is_at) in
+      asks_reading built readable _ (λ _ it. it)
+        (λ has_image. rw is_there at (
+          (falls_through (site_of build.host.image built.has_code code)
+              (has_whole_frame row.name values (is_at, passed)) readable (eqb row.number 228)
+              row.number (narrow_bits row.params) (λ _ it. grind_qf only it)
+              λ is_clock.
+                (record {
+                  each =
+                      λ a above below. grind_qf only (built.has_clock_address.0.each a above below);
+                  is_low = built.has_clock_address.0.is_low;
+                },
+                  built.has_clock_address.1 start.bytes has_image ∙ if_clock is_clock)).from
+            code.meets))
+        means
+        (λ _ waiting. (λ _ never. cc only never, tt,
+          λ result is_i64.
+            on_result built result _ waiting
+              λ word pc s. gives_word row.name values result word pc s is_i64))
+        start.registers (shows_itself built.follows start)
+
+  does_clock : (operands values : List Value)
+      → clock_row ∈ rows
+      → built.routines.has_call "clock_gettime" ≡ true
+      → 0 < built.clock_address × (built.clock.is_entry built.clock_address ≡ true)
+      → AreHeld operands known.memory held
+      → IsCalledAs (Routine.system_call "clock_gettime") values
+      → DoesCall build region known
+          (Routine.system_call "clock_gettime")
+          values start "clock_gettime" operands
+          (call_of clock_row)
+  does_clock operands values member has is_entry holds (is_at, passed) =
+      let routine = Routine.system_call "clock_gettime" in
+      let word = counts_in (kinds_of clock_row) held in
+      let wanted = clock_request built start in
+      let is_narrow : word 0 ≡ word 0 % 2 ^ 32 = omega only in
+      let has_room : region.stack.start + 4104 ≤ first.register Rsp =
+        omega only (passed.has_limit, passed.is_above_limit) in
+      let frame = has_whole_frame "clock_gettime" values (is_at, passed) in
+      (λ _ never. cc only never,
+        λ header _ _. (λ _ never. cc only never,
+          λ listed footprint _ found.
+            let it = is_a_transfer operands 6 clock_row header listed footprint refl omega found in
+            let named = it.is_named known.memory word (it.stays_held known.memory held holds) in
+            inr (refl, named.1.0, named.1.1, wanted.lent,
+              λ _ inside.
+                grind_qf only (inside, has_room, frame.is_scratch (first.register Rsp) omega omega),
+              [], λ _. 0, λ _ never. absurd (cc only never), λ _. some wanted,
+              λ bytes _ _ _ accepted.
+                ap (λ (id : ℕ). some (record wanted { arguments = [ id ] })) is_narrow
+                ∙ ap (λ (own : Transfer). some (record own { lent = wanted.lent }))
+                    (finds_clock_transfer word bytes _ (named.2 bytes accepted)),
+              reads_clock built start (λ result. fits i64 result ≡ true)
+                (IsAnswered "clock_gettime" values) frame has
+                (some-injective _ _ (sym (built.entry routine refl) ∙ is_at)) is_entry.1
+                (is_entry.0, is_usual_clock word (omega only) named.0, omega only has_room)
+                (gives_word "clock_gettime" values))))
+
+  does_exit : {operands : List Value} {footprint : Footprint}
+      → built.routines.has_call "exit_group" ≡ true
+      → IsExit operands footprint
+      → IsCalledAs (Routine.system_call "exit_group") operands
+      → DoesExit build region known
+          (Routine.system_call "exit_group")
+          operands start exit_group footprint
+  does_exit has (is_exit code) (is_at, passed) =
+      let runs =
+        starts (built.routines.exit_group has)
+          (sym (built.entry (Routine.system_call "exit_group") refl) ∙ is_at)
+          (does_nothing (runs_system_call _ (has_frame passed refl) 231 0 (refl, refl, refl))) in
+      let has_code : code % 256 ≡ first.register Rdi % 256 = omega only (
+        read_u8 (Described known) known.memory _ built.is_for_x86 code (first.register Rdi)
+          passed.has_arguments.0) in
+      (refl, code, refl, begins_with _ runs (rw has_code to_exit) λ _ _. tt)
+
+  same_six : (operands values : List Value)
+      → (operands ≡ values) ⊎ (take 6 operands ≡ values)
+      → take 6 values ≡ take 6 operands
+  same_six _ _ (inl same) = ap (take 6) (sym same)
+  same_six operands _ (inr same) = ap (take 6) (sym same) ∙ same_front 6 operands
+
+  does_row : {row : Row} (operands values : List Value)
+      → row ∈ rows
+      → built.routines.has_call row.name ≡ true
+      → (eqb row.number 228 ≡ true → built.clock_address ≡ 0)
+      → AreHeld operands known.memory held
+      → IsCalledAs (Routine.system_call row.name) values
+      → DoesCall build region known
+          (Routine.system_call row.name)
+          values start row.name operands
+          (call_of row)
+  does_row {row} operands values member has if_clock holds called =
+      let word = counts_in (kinds_of row) held in
+      let passed_by = λ (own : Row) (index : ℕ).
+        let words = passed_words (narrow_bits own.params) first in
+        get_or (take 5 words) index (get_or words 5 0) in
+      let same =
+        for_rows member (λ own. service_for own (passed_by own))
+          (λ own. service_for own (counts_in (kinds_of own) held)) refl in
+      let find = find_transfer itself row word in
+      (λ _ never. cc only never,
+        λ header _ _. (λ _ never. cc only never,
+          λ listed footprint _ found.
+            let passed =
+              for_rows member (λ own. are_passed 6 (kinds_of own) 0 (kinds_of own)) (λ _. true)
+                refl in
+            let it = is_a_transfer operands 6 row header listed footprint passed omega found in
+            let named = it.is_named known.memory word (it.stays_held known.memory held holds) in
+            inr (refl, named.1.0, named.1.1, none, λ _ never. cc only never, [], λ _. 0,
+              λ _ never. absurd (cc only never), find, λ bytes _ _ _. named.2 bytes,
+              asks_to_transfer {row = row} values (in_front rows _ member) has called if_clock (
+                to_transfer member (
+                  same ∙ λ i.
+                  only_if (is_cleared held member i && named.0 i) (finds_transfer find))))))
+
+  abbrev has_clock : Bool
+  has_clock = eqb built.clock_address 0 || built.clock.is_entry built.clock_address
+
+  abbrev IsReady : (name : String) → Type 0
+  IsReady name = (built.routines.has_call name ≡ true) × (name ≡ "clock_gettime" → has_clock ≡ true)
+
+  does_call : {name : String} {row : SystemCall} (operands values : List Value)
+      → IsListed rows name row
+      → IsReady name
+      → (operands ≡ values) ⊎ (take 6 operands ≡ values)
+      → IsCalledAs (Routine.system_call name) values
+      → DoesCall build region known (Routine.system_call name) values start name operands row
+  does_call operands values (is_a_row {row} member) (has, if_clock) passes called =
+      let holds =
+        holds_operands row.name operands values (same_six operands values passes) called in
+      let Serves = λ (own : Row).
+        own ∈ rows
+        → IsReady own.name
+        → IsCalledAs (Routine.system_call own.name) values
+        → DoesCall build region known (Routine.system_call own.name) values start own.name operands
+            (call_of own) in
+      Blocks.by_test (eqb row.number 228 && ltb 0 built.clock_address)
+        (λ uses_vdso.
+          subst Serves (is_clock_row member (grind_qf only uses_vdso))
+            (λ listed ready.
+              does_clock operands values listed ready.0
+                (grind_qf only uses_vdso, grind_qf only (uses_vdso, ready.1 refl)) holds)
+            member (has, if_clock) called)
+        λ does_not.
+          does_row operands values member has (λ is_clock. grind_qf only (does_not, is_clock)) holds
+            called
+  does_call operands values (is_indirect it) (has, _) passes called =
+      let holds =
+        holds_operands (indirect_row it).name operands values (same_six operands values passes)
+          called in
+      (header_is_shared (Described known) known.memory held it operands holds,
+        λ header has_header if_empty.
+          (own_list_is_shared (Described known) known.memory held header start.bytes it operands
+              holds has_header if_empty,
+            λ listed footprint has_list found.
+              let named = λ (bytes : ℕ → ℕ).
+                indirect_is_named (Described known) known.memory held header bytes it operands
+                  listed footprint holds found in
+              let (shared, has_flags, _) = named start.bytes has_header has_list in
+              inr (never_exits it, shared.0, shared.1, none, λ _ never. cc only never, [], λ _. 0,
+                λ _ never. absurd (cc only never), find_indirect it held,
+                λ bytes _ a b. (named bytes a b).2,
+                asks_to_transfer {row = indirect_row it} values (at_back rows it) has called
+                  (λ never. cc only (never, is_not_clock it)) (uses_list held it has_flags))))
+  does_call operands values is_the_report (has, _) passes called =
+      does_report built region known start values operands held (refl, refl)
+        (holds_operands "report" operands values (same_six operands values passes) called) has
+        called.0 (has_whole_frame "report" values called) (gives_word "report" values)
+  does_call operands values is_the_exit (has, _) passes called = (λ _ never. cc only never,
+      λ _ _ _. (λ _ never. cc only never,
+        λ _ footprint _ found.
+          let it = which_exit operands footprint found in
+          inl (refl,
+            does_exit {operands = values} has
+              (elim passes [
+                | inl same ↦ subst (λ own. IsExit own footprint) same it
+                | inr same ↦ subst (λ own. IsExit own footprint) same (still_exits it)
+              ])
+              called)))
+
+  if_linked : {A : Type 0} (name : String) (operands : List Value)
+      → (IsReady name → A)
+      → A ⊎ ¬ MayReach (source_in build) (Builtin.system_call name operands)
+  if_linked name operands next =
+      let is_clock = same_name name "clock_gettime" in
+      by_test (built.routines.has_call name && (not is_clock || has_clock))
+        (λ reached.
+          let if_clock : is_clock ≡ true → has_clock ≡ true = λ same. built.finds_clock operands (
+            subst (λ own. MayReach (source_in build) (Builtin.system_call own operands))
+              (path_by_compare name "clock_gettime" (grind_qf only same)) reached) in
+          grind_qf only (built.has_enough name operands reached, if_clock))
+        λ both. next (grind_qf only both,
+          λ same.
+            let is : is_clock ≡ true = ap (λ own. same_name own "clock_gettime") same in
+            grind_qf only (both, is))
+
+  pub does : {o : Builtin} {routine : Routine} {arguments : List Value}
+      → IsRoutine o routine arguments
+      → IsCalled build (setting_of build region) known routine arguments start
+      → Does build region known routine arguments start o
+  does IsRoutine.maps = does_map built region known start is_region _
+  does IsRoutine.unmaps = does_unmap _ _
+  does IsRoutine.remaps = does_remap _ _ _
+  does (IsRoutine.spawns {asked}) = does_spawn built region known start is_region _ _ _ asked
+  does IsRoutine.waits = does_wait _ _ _ _
+  does (IsRoutine.wakes {count}) = does_wake _ count
+  does (IsRoutine.calls_system {name} {operands}) = λ called.
+      if_linked name operands λ has row has_row.
+        does_call operands operands (which_row name row (rw built.has_calls at has_row)) has
+          (inl refl) called
+  does (IsRoutine.calls_system_with_six {name} {operands}) = λ called.
+      if_linked name operands λ has row has_row.
+        does_call operands (take 6 operands) (which_row name row (rw built.has_calls at has_row))
+          has (inr refl) called
+
+pub runtime_has_stubs :
+    {chip : Chip} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of chip (abi_for chip interface))}
+    → IsBuilt chip interface linked build
+    → Stubs.Stubs build
+runtime_has_stubs {linked} {build} built = record {
+  are_not_run = built.is_linux.is_not_run;
+  do_panic = λ registers is_at.
+      let site = site_of build.host.image built.has_code built.routines.panic in
+      built.is_linux.panics registers site.at.base
+        (record {
+          at = site.at;
+          has_code = built.has_code;
+          next = _;
+          is = built.routines.panic.meets;
+        })
+        (cc only (is_at, built.entry Routine.panic refl));
+  do_overflow = λ registers is_at.
+      built.is_linux.overflows registers _ linked built.has_code built.routines.overflow
+        (cc only (is_at, built.entry Routine.overflow refl));
+  do_routines = λ region known _ _ _ start is_region. does built region known start is_region;
+}

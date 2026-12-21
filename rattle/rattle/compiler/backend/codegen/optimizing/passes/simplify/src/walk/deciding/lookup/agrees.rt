@@ -1,0 +1,563 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The check: under the facts at this place, a proposed value is the same as an arm's.
+
+ghost {
+  from Rattle.simplify.specs.Walk.Lookup use
+    AboveIs, Agrees, Alike, BelowEnd, ChosenIs, CombinedIs, ConstantIs, CountIs, Covers, FitsAbove,
+    HintLive, IsShift, MaskedIs, NumberIs, Picks, ReadsHere, RuledOut, ShiftsAlike, Stands,
+    TurnedIs, WorthIs
+};
+ghost { from Rattle.simplify.specs.Walk.Pending use worth, worth_levels };
+ghost { from Rattle.simplify.specs.Walk.Told use Live, Readable as Readable_ };
+ghost { from Rattle.simplify.specs.Walk.Values use ValuesOk };
+ghost { from Rattle.stack.specs.Machine use lifted };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use crate::values::known::{Known, Truth};
+use crate::values::{eval, known};
+use crate::walk::deciding::conditions;
+use crate::walk::deciding::lookup::Hint;
+use crate::walk::deciding::lookup::arms::Masked;
+use crate::walk::deciding::lookup::chain::KEYS;
+use crate::walk::state::Tables;
+use crate::walk::tables::values::{Values, def, resolved};
+use ids::Label;
+use machine::{Size, Width};
+use mid::{BinOp, Cond, Func, Inst, Operand, Reg, Test};
+use mid_flow::dom::Dom;
+use mid_func::operand::{imm, reg, same};
+use shallow::{FixedStack, Nested, run};
+use stack::Step;
+use support::word;
+
+/// A value that a register is supposed to hold.
+#[derive(Clone, Copy)]
+struct Supposed {
+    key: Reg,
+    bits: u64,
+}
+
+/// How many instructions are looked through, one behind another.
+const MAX_DEPTH: usize = 8;
+
+fn immediate(operand: Operand) -> Option<u64>
+    ensures { NumberIs operand result }
+{
+    match operand {
+        Operand::Imm { bits } => Some(bits),
+        Operand::Reg { .. } => None,
+    }
+}
+
+/// Which way a test of the key goes if the key holds what is supposed.
+fn way_of(at: Supposed, test: Test, yes: Operand, no: Operand) -> Option<Operand>
+    ensures { ChosenIs at test yes no result }
+{
+    let Test::Int { cond, w, lhs, rhs } = test else {
+        return None;
+    };
+    let Operand::Imm { bits } = rhs else {
+        return None;
+    };
+    if !same(lhs, reg(at.key)) {
+        return None;
+    }
+    if eval::compare(cond, w, at.bits, bits) {
+        Some(yes)
+    } else {
+        Some(no)
+    }
+}
+
+/// Finds what operands hold if the key holds what is supposed.
+#[derive(Drop)]
+struct Worth<'a> {
+    out: &'a Func,
+    v: &'a Values,
+    at: Supposed,
+}
+
+#[derive(Clone, Copy)]
+struct Wanted {
+    operand: Operand,
+    depth: usize,
+}
+
+/// An operation that waits for its right side, and then for its left.
+#[derive(Clone, Copy)]
+enum Waiting {
+    Right { op: BinOp, s: Size, lhs: Wanted },
+    Left {
+        op: BinOp,
+        s: Size,
+        rhs: Option<u64>,
+    },
+}
+
+impl<'a> Nested<Wanted> for Worth<'a> {
+    type Frame = Waiting;
+
+    type Value = Option<u64>;
+
+    ghost contract = { lifted worth };
+
+    ghost levels = { worth_levels };
+
+    fn start(&mut self, task: Wanted) -> Step<Wanted, Waiting, Option<u64>> {
+        if let Operand::Imm { bits } = task.operand {
+            return Step::Done(Some(bits));
+        }
+        if same(task.operand, reg(self.at.key)) {
+            return Step::Done(Some(self.at.bits));
+        }
+        if task.depth == 0 {
+            return Step::Done(None);
+        }
+        let depth = task.depth - 1;
+        match def(self.out, self.v, task.operand) {
+            Inst::Bin {
+                op,
+                s,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let lhs = Wanted {
+                    operand: lhs,
+                    depth,
+                };
+                Step::Call(
+                    Wanted {
+                        operand: rhs,
+                        depth,
+                    },
+                    Waiting::Right { op, s, lhs },
+                )
+            }
+            Inst::Zext { from, src, .. } => {
+                let (op, s, rhs) = (BinOp::And, Size::S64, Some(word::mask(from)));
+                let operand = reg(src);
+                Step::Call(Wanted { operand, depth }, Waiting::Left { op, s, rhs })
+            }
+            Inst::Move { src, .. } => Step::Done(immediate(src)),
+            Inst::Select { test, yes, no, .. } => match way_of(self.at, test, yes, no) {
+                Some(operand) => Step::Tail(Wanted { operand, depth }),
+                None => Step::Done(None),
+            },
+            _ => Step::Done(None),
+        }
+    }
+
+    fn resume(&mut self, frame: Waiting, value: Option<u64>) -> Step<Wanted, Waiting, Option<u64>> {
+        match frame {
+            Waiting::Right { op, s, lhs } => Step::Call(lhs, Waiting::Left { op, s, rhs: value }),
+            Waiting::Left { op, s, rhs } => Step::Done(combined(op, s, value, rhs)),
+        }
+    }
+}
+
+fn worth_of(out: &Func, v: &Values, at: Supposed, operand: Operand) -> Option<u64>
+    requires { Readable_ out.now v.now × Live out.now operand }
+    ensures { WorthIs out.now v.now at operand result }
+{
+    let depth = MAX_DEPTH;
+    let frames = FixedStack::<_, MAX_DEPTH>::new();
+    run(&mut Worth { out, v, at }, Wanted { operand, depth }, frames)
+}
+
+fn combined(op: BinOp, s: Size, a: Option<u64>, b: Option<u64>) -> Option<u64>
+    ensures { CombinedIs op s a b result }
+{
+    if let Some(lhs) = a {
+        if let Some(rhs) = b {
+            let bits = eval::bin(op, s, lhs, rhs);
+            return Some(bits);
+        }
+    }
+    None
+}
+
+/// Whether the test is that the key is below a number no greater than `end`.
+fn is_below_end(hint: &Hint, test: Test) -> bool
+    ensures { T result → BelowEnd hint.now test }
+{
+    let Test::Int { cond, w, lhs, rhs } = test else {
+        return false;
+    };
+    let Operand::Imm { bits } = rhs else {
+        return false;
+    };
+    let Cond::Ult = cond else {
+        return false;
+    };
+    let Width::W64 = w else {
+        return false;
+    };
+    if bits > hint.end {
+        return false;
+    }
+    same(lhs, reg(hint.key))
+}
+
+/// What `picked` holds if the key holds `end` or more.
+fn value_above(out: &Func, v: &Values, hint: &Hint) -> Option<u64>
+    requires { Readable_ out.now v.now × Live out.now hint.now.picked }
+    ensures { AboveIs out.now v.now hint.now result }
+{
+    let inst = def(out, v, hint.picked);
+    let Inst::Select { test, no, .. } = inst else {
+        return None;
+    };
+    if is_below_end(hint, test) {
+        constant(out, v, no)
+    } else {
+        None
+    }
+}
+
+fn constant(out: &Func, v: &Values, operand: Operand) -> Option<u64>
+    requires { Readable_ out.now v.now × Live out.now operand }
+    ensures { ConstantIs out.now v.now operand result }
+{
+    if let Operand::Imm { bits } = operand {
+        return Some(bits);
+    }
+    let inst = def(out, v, operand);
+    if let Inst::Move { src, .. } = inst {
+        return immediate(src);
+    }
+    None
+}
+
+fn is_ruled_out(out: &Func, t: &Tables, dom: &Dom, block: Label, at: Supposed) -> bool
+    requires { ReadsHere out.now t.now dom.now block × (at.key.id < out.now.nregs) }
+    ensures { T result → RuledOut out.now t.now dom.now block at }
+{
+    let test = Test::Int {
+        cond: Cond::Eq,
+        w: Width::W64,
+        lhs: reg(at.key),
+        rhs: imm(at.bits),
+    };
+    let Truth::Fails = conditions::decide(t, dom, block, test) else {
+        return false;
+    };
+    true
+}
+
+fn is_number(found: Option<u64>, bits: u64) -> bool
+    ensures { T result → found ≡ Option.some bits }
+{
+    match found {
+        None => false,
+        Some(other) => other == bits,
+    }
+}
+
+/// Whether `picked` holds `bits` if the key holds what is supposed, or the key cannot hold it.
+fn covers(
+    out: &Func,
+    t: &Tables,
+    dom: &Dom,
+    block: Label,
+    hint: &Hint,
+    at: Supposed,
+    bits: u64,
+) -> bool
+    requires {
+        ReadsHere out.now t.now dom.now block × HintLive out.now hint.now × (at.key ≡ hint.now.key)
+    }
+    ensures { T result → Covers out.now t.now dom.now block hint.now at.bits bits }
+{
+    let found = worth_of(out, &t.values, at, hint.picked);
+    if is_number(found, bits) {
+        return true;
+    }
+    is_ruled_out(out, t, dom, block, at)
+}
+
+/// Whether `picked` holds `bits` at each value of the key from `end` up that `k` allows.
+fn fits_above(out: &Func, v: &Values, hint: &Hint, k: Known, bits: u64) -> bool
+    requires { Readable_ out.now v.now × Live out.now hint.now.picked }
+    ensures { T result → FitsAbove out.now v.now hint.now k bits }
+{
+    if k.hi < hint.end {
+        return true;
+    }
+    is_number(value_above(out, v, hint), bits)
+}
+
+/// Whether `picked` holds `bits` at each value that the key may have here.
+fn picks(out: &Func, t: &Tables, dom: &Dom, block: Label, hint: &Hint, bits: u64) -> bool
+    requires { ReadsHere out.now t.now dom.now block × HintLive out.now hint.now }
+    ensures { T result → Picks out.now t.now dom.now block hint.now bits }
+{
+    let k = t.values.known_of(reg(hint.key));
+    if !fits_above(out, &t.values, hint, k, bits) {
+        return false;
+    }
+    let end = hint.end;
+    if k.lo < end {
+        if end - k.lo > KEYS as u64 {
+            return false;
+        }
+    }
+    let mut at = Supposed {
+        key: hint.key,
+        bits: k.lo,
+    };
+    while at.bits < end && at.bits <= k.hi {
+        if !covers(out, t, dom, block, hint, at, bits) {
+            return false;
+        }
+        if at.bits == u64::MAX {
+            return true;
+        }
+        at.bits += 1;
+    }
+    true
+}
+
+fn masked_here(out: &Func, v: &Values, operand: Operand) -> Masked
+    requires { Readable_ out.now v.now × Live out.now operand }
+    ensures { MaskedIs out.now v.now operand result }
+{
+    let inst = def(out, v, operand);
+    if let Inst::Zext { from, src, .. } = inst {
+        return Masked {
+            whole: reg(src),
+            mask: word::mask(from),
+        };
+    }
+    if let Inst::Bin {
+        op,
+        s,
+        lhs,
+        rhs,
+        ..
+    } = inst
+    {
+        if let BinOp::And = op {
+            if let Operand::Imm { bits } = rhs {
+                return Masked {
+                    whole: lhs,
+                    mask: word::low(word::width_of(s), bits),
+                };
+            }
+        }
+    }
+    Masked {
+        whole: operand,
+        mask: u64::MAX,
+    }
+}
+
+fn is_shift(op: BinOp) -> bool
+    ensures { T result → IsShift op }
+{
+    match op {
+        BinOp::Shl => true,
+        BinOp::Shr => true,
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::Mul
+        | BinOp::MulHigh
+        | BinOp::And
+        | BinOp::Or
+        | BinOp::Xor
+        | BinOp::Sar
+        | BinOp::Rol
+        | BinOp::Deposit
+        | BinOp::Extract
+        | BinOp::MulHighSigned
+        | BinOp::ClmulLow
+        | BinOp::ClmulHigh => false,
+    }
+}
+
+/// The number by which the operand is a shift of `lhs`, of the kind `op`.
+fn count_of(out: &Func, v: &Values, op: BinOp, lhs: Operand, operand: Operand) -> Option<u64>
+    requires { Readable_ out.now v.now × Live out.now operand }
+    ensures { CountIs out.now v.now op lhs operand result }
+{
+    let inst = def(out, v, operand);
+    let Inst::Bin {
+        op: other,
+        s,
+        lhs: from,
+        rhs,
+        ..
+    } = inst
+    else {
+        return None;
+    };
+    let Size::S64 = s else {
+        return None;
+    };
+    if other != op {
+        return None;
+    }
+    if !same(from, lhs) {
+        return None;
+    }
+    immediate(rhs)
+}
+
+/// Whether `input` is `shifted`, a shift of a whole word by `picked`.
+fn shifts_alike(
+    out: &Func,
+    t: &Tables,
+    dom: &Dom,
+    block: Label,
+    hint: &Hint,
+    shifted: Operand,
+    input: Operand,
+) -> bool
+    requires {
+        ReadsHere out.now t.now dom.now block
+        × HintLive out.now hint.now
+        × Live out.now shifted
+        × Live out.now input
+    }
+    ensures { T result → ShiftsAlike out.now t.now dom.now block hint.now shifted input }
+{
+    let inst = def(out, &t.values, shifted);
+    let Inst::Bin {
+        op,
+        s,
+        lhs,
+        rhs,
+        ..
+    } = inst
+    else {
+        return false;
+    };
+    let Size::S64 = s else {
+        return false;
+    };
+    if !same(rhs, hint.picked) {
+        return false;
+    }
+    if !is_shift(op) {
+        return false;
+    }
+    if same(input, lhs) {
+        return picks(out, t, dom, block, hint, 0);
+    }
+    let Some(bits) = count_of(out, &t.values, op, lhs, input) else {
+        return false;
+    };
+    picks(out, t, dom, block, hint, bits)
+}
+
+fn is_live(out: &Func, operand: Operand) -> bool
+    ensures { T result → Live out.now operand }
+{
+    match operand {
+        Operand::Reg { reg } => (reg.id as usize) < out.nregs,
+        Operand::Imm { .. } => true,
+    }
+}
+
+/// Whether the hint's registers are in scope here: the log still holds them.
+pub fn stands(out: &Func, v: &Values, hint: &Hint) -> bool
+    requires { ValuesOk v.now }
+    ensures { T result → Stands out.now v.now hint.now }
+{
+    if !is_live(out, hint.value) {
+        return false;
+    }
+    if !is_live(out, reg(hint.key)) {
+        return false;
+    }
+    if !is_live(out, hint.picked) {
+        return false;
+    }
+    if !v.is_kept(hint.at, reg(hint.key)) {
+        return false;
+    }
+    v.is_kept(hint.at + 1, hint.value)
+}
+
+/// Whether `value` is `input` here, past selects whose tests are decided.
+fn follows(out: &Func, t: &Tables, dom: &Dom, block: Label, value: Operand, input: Operand) -> bool
+    requires { ReadsHere out.now t.now dom.now block × Live out.now value }
+    ensures { T result → Alike out.now t.now dom.now block value input }
+{
+    let (mut side, mut depth) = (value, MAX_DEPTH);
+    'sides: loop {
+        if same(side, input) {
+            return true;
+        }
+        if same(resolved(out, &t.values, side), input) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        side = match def(out, &t.values, side) {
+            Inst::Select { test, yes, no, .. } => match conditions::decide(t, dom, block, test) {
+                Truth::Holds => yes,
+                Truth::Fails => no,
+                Truth::Unknown => return false,
+            },
+            Inst::Set { test, .. } => match conditions::decide(t, dom, block, test) {
+                Truth::Holds => return same(input, imm(1)),
+                Truth::Fails => return same(input, imm(0)),
+                Truth::Unknown => return false,
+            },
+            _ => return false,
+        };
+        depth -= 1;
+    }
+}
+
+/// The side of a select that is taken here, if its test is decided.
+pub fn settled(out: &Func, t: &Tables, dom: &Dom, block: Label, value: Operand) -> Operand
+    requires { ReadsHere out.now t.now dom.now block × Live out.now value }
+    ensures { TurnedIs out.now t.now dom.now block value result }
+{
+    let Inst::Select { test, yes, no, .. } = def(out, &t.values, value) else {
+        return value;
+    };
+    match conditions::decide(t, dom, block, test) {
+        Truth::Holds => resolved(out, &t.values, yes),
+        Truth::Fails => resolved(out, &t.values, no),
+        Truth::Unknown => value,
+    }
+}
+
+/// Whether the hint's value is the same as `input` here.
+pub fn holds(out: &Func, t: &Tables, dom: &Dom, block: Label, hint: &Hint, input: Operand) -> bool
+    requires {
+        ReadsHere out.now t.now dom.now block
+        × HintLive out.now hint.now
+        × Live out.now hint.now.value
+        × Live out.now input
+    }
+    ensures { T result → Agrees out.now t.now dom.now block hint.now input }
+{
+    let given = resolved(out, &t.values, input);
+    if follows(out, t, dom, block, hint.value, given) {
+        return true;
+    }
+    if let Operand::Imm { bits } = input {
+        if !same(hint.value, hint.picked) {
+            return false;
+        }
+        return picks(out, t, dom, block, hint, bits);
+    }
+    let ours = masked_here(out, &t.values, hint.value);
+    let theirs = masked_here(out, &t.values, input);
+    if ours.mask == theirs.mask {
+        return shifts_alike(out, t, dom, block, hint, ours.whole, theirs.whole);
+    }
+    let may_be_set = !known::low(Width::W64, t.values.known_of(input)).zeros;
+    if may_be_set & !ours.mask != 0 {
+        return false;
+    }
+    shifts_alike(out, t, dom, block, hint, ours.whole, input)
+}

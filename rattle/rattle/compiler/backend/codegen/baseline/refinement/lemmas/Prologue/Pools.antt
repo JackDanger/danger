@@ -1,0 +1,230 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Who is in a pool, and in which order.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.x64_refinement.specs.Internal.Frame use
+    IsMate, Plan, Repr, is_pooled, is_term, local_repr, may_share, members, members_of, open_repr,
+    open_term, pool_of, pool_size, rank
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use has_lane_spare
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Syntax use Local, TermIndex, local_types
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+is_open_term : (repr : Repr) (term : TermIndex) → open_term repr ≡ some term → repr ≡ open_repr term
+is_open_term (open_repr _) _ same = ap open_repr (cc only same)
+is_open_term _ _ never = absurd (cc only never)
+
+is_that_term : (term : TermIndex) (found : Option TermIndex)
+    → ((found ≡ some term) × (is_term term found ≡ true))
+      ⊎ ((¬ (found ≡ some term)) × (is_term term found ≡ false))
+is_that_term _ none = inr (λ never. cc only never, refl)
+is_that_term term (some other) =
+    by_equality other term (λ same. inl (ap some same, grind_qf only same))
+      λ differs. inr (λ same. differs (cc only same), grind_qf only differs)
+
+mod _ (plan : Plan) where
+  abbrev own_count : ℕ
+  own_count = length (local_types plan.f)
+
+  pub record IsShared (local : Local) (term : TermIndex) : Type 0 where
+    pub no_room : plan.room ≡ 0
+    pub is_variable : (length plan.f.parameters ≤ local) × (local < own_count)
+    pub no_spare : has_lane_spare plan local ≡ false
+    pub is_open : local_repr plan local ≡ open_repr term
+
+  pub shares :
+      (local : Local) (term : TermIndex) → pool_of plan local ≡ some term → IsShared local term
+  unfolding pool_of
+  shares local term is_in =
+      by_test (may_share plan local)
+        (λ may. record {
+          no_room = grind_qf only may;
+          is_variable = grind_qf only may;
+          no_spare = grind_qf only may;
+          is_open = is_open_term _ term (rw may at is_in);
+        })
+        λ may_not. absurd (cc only (rw may_not at is_in))
+
+  pub members-zero : (term : TermIndex) → members plan term 0 ≡ 0
+  unfolding members
+  members-zero _ = refl
+
+  pub members-suc : (term : TermIndex) (local : Local)
+      → ((pool_of plan local ≡ some term)
+          × (members plan term (suc local) ≡ members plan term local + 1))
+        ⊎ ((¬ (pool_of plan local ≡ some term))
+            × (members plan term (suc local) ≡ members plan term local))
+  unfolding members
+  members-suc term local = elim (is_that_term term (pool_of plan local)) [
+    | inl (is_in, counts) ↦ inl (is_in, rw counts)
+    | inr (is_out, skips) ↦ inr (is_out, rw skips (omega only))
+  ]
+
+  members_step :
+      (term : TermIndex) (local : Local) → members plan term local ≤ members plan term (suc local)
+  members_step term local = elim (members-suc term local) [
+    | inl it ↦ omega only it.1
+    | inr it ↦ omega only it.1
+  ]
+
+  pub members_grow :
+      (term : TermIndex) (a b : ℕ) → a ≤ b → members plan term a ≤ members plan term b
+  members_grow term a zero is_below =
+      let same : a ≡ 0 = omega only is_below in omega only (ap (members plan term) same)
+  members_grow term a (suc b) is_below =
+      by_equality a (suc b) (λ same. omega only (ap (members plan term) same))
+        λ differs.
+          omega only (members_grow term a b (omega only (is_below, differs)), members_step term b)
+
+  pub rank_in : (local : Local) (found : Option TermIndex)
+      → pool_of plan local ≡ found
+      → (rank plan local ≡ members_of plan found local)
+        × (pool_size plan local ≡ members_of plan found own_count)
+  unfolding rank pool_size
+  rank_in _ _ is_in = rw is_in (refl, refl)
+
+  pub counted : (local : Local) (term : TermIndex) (count : ℕ)
+      → pool_of plan local ≡ some term
+      → local < count
+      → rank plan local < members plan term count
+  counted local term count is_in is_before = elim (members-suc term local) [
+    | inl it ↦
+        omega only (it.1, (rank_in local _ is_in).0, members_grow term (suc local) count is_before)
+    | inr it ↦ absurd (it.0 is_in)
+  ]
+
+  pub pooled_term : (local : Local)
+      → is_pooled plan local ≡ true
+      → (term : TermIndex) × (pool_of plan local ≡ some term)
+  pooled_term local pooled = by_pool (pool_of plan local) refl
+    where
+      by_pool : (found : Option TermIndex)
+          → pool_of plan local ≡ found
+          → (term : TermIndex) × (pool_of plan local ≡ some term)
+      by_pool (some term) is_in = (term, is_in)
+      by_pool none is_out = absurd (grind_qf only (pooled, (rank_in local _ is_out).1))
+
+  pub is_alone : (local : Local)
+      → (0 < plan.room) ⊎ (local < length plan.f.parameters) ⊎ (has_lane_spare plan local ≡ true)
+      → is_pooled plan local ≡ false
+  is_alone local reason =
+      by_test (is_pooled plan local)
+        (λ pooled.
+          let (term, is_in) = pooled_term local pooled in
+          let it = shares local term is_in in
+          absurd (grind_qf only (reason, it.no_room, it.is_variable, it.no_spare)))
+        λ alone. alone
+
+  -- Among the first `count` locals, the member of this rank.
+  pub nth : TermIndex → (place count : ℕ) → Local
+  nth _ _ zero = 0
+  nth term place (suc local) =
+      cond (ltb place (members plan term local)) (nth term place local) local
+
+  pub nth_is_member : (term : TermIndex) (place count : ℕ)
+      → place < members plan term count
+      → (pool_of plan (nth term place count) ≡ some term)
+        × (rank plan (nth term place count) ≡ place)
+  unfolding nth
+  nth_is_member term _ zero never = absurd (omega only (never, members-zero term))
+  nth_is_member term place (suc local) is_below =
+      by_test (ltb place (members plan term local))
+        (λ earlier. rw earlier (nth_is_member term place local (grind_qf only earlier)))
+        λ here. rw here (elim (members-suc term local) [
+          | inl (is_in, counts) ↦
+              (is_in, grind_qf only (here, is_below, counts, (rank_in local _ is_in).0))
+          | inr (_, skips) ↦ absurd (grind_qf only (here, is_below, skips))
+        ])
+
+  pub ranks_grow : (a b : Local) (term : TermIndex)
+      → pool_of plan a ≡ some term
+      → pool_of plan b ≡ some term
+      → a < b
+      → rank plan a < rank plan b
+  ranks_grow a b term has_a has_b is_before =
+      omega only (counted a term b has_a is_before, (rank_in b _ has_b).0)
+
+  pub in_order : (a b : Local) (term : TermIndex)
+      → pool_of plan a ≡ some term
+      → pool_of plan b ≡ some term
+      → ((a < b) × (rank plan a < rank plan b))
+        ⊎ ((a ≡ b) × (rank plan a ≡ rank plan b))
+        ⊎ ((b < a) × (rank plan b < rank plan a))
+  in_order a b term has_a has_b =
+      by_test (ltb a b)
+        (λ is_less.
+          let is_before : a < b = grind_qf only is_less in
+          inl (is_before, ranks_grow a b term has_a has_b is_before))
+        λ is_not.
+          by_equality a b (λ same. inr (inl (same, ap (rank plan) same)))
+            λ differs.
+              let is_after : b < a = grind_qf only (is_not, differs) in
+              inr (inr (is_after, ranks_grow b a term has_b has_a is_after))
+
+  pub same_size :
+      (a b : Local) → pool_of plan a ≡ pool_of plan b → pool_size plan a ≡ pool_size plan b
+  same_size a b same = (rank_in a _ same).1 ∙ sym (rank_in b _ refl).1
+
+  pub record IsMember (local : Local) : Type 0 where
+    pub term : TermIndex
+    pub is_in : pool_of plan local ≡ some term
+    pub is_shared : IsShared local term
+    pub is_pooled : is_pooled plan local ≡ true
+    pub is_counted : (rank plan local < pool_size plan local) × (2 < pool_size plan local)
+
+  pub member : (local : Local) → is_pooled plan local ≡ true → IsMember local
+  member local pooled =
+      let (term, is_in) = pooled_term local pooled in
+      let it = shares local term is_in in
+      record {
+        term = term;
+        is_in = is_in;
+        is_shared = it;
+        is_pooled = pooled;
+        is_counted =
+            (omega only
+                (counted local term own_count is_in it.is_variable.1, (rank_in local _ is_in).1),
+              grind_qf only pooled);
+      }
+
+  pub mate :
+      {local other place : ℕ} → IsMember local → IsMate plan local other place → IsMember other
+  mate {local} {other} it is_mate =
+      let size = same_size other local is_mate.same_pool in
+      let pooled : is_pooled plan other ≡ true = ap (ltb 2) size ∙ it.is_pooled in
+      let is_in = is_mate.same_pool ∙ it.is_in in
+      record {
+        term = it.term;
+        is_in = is_in;
+        is_shared = shares other it.term is_in;
+        is_pooled = pooled;
+        is_counted = (member other pooled).is_counted;
+      }
+
+  -- The member that allocates for a local's pool.
+  pub second_of : Local → Local
+  second_of local = elim (pool_of plan local) [ some term ↦ nth term 1 own_count | none ↦ local ]
+
+  pub second_is_mate : {local : Local} → IsMember local → IsMate plan local (second_of local) 1
+  unfolding second_of
+  second_is_mate {local} it =
+      let (is_in, has_rank) =
+        nth_is_member it.term 1 own_count
+          (omega only (it.is_counted, (rank_in local _ it.is_in).1)) in
+      record { same_pool = rw it.is_in is_in; has_rank = rw it.is_in has_rank }
+
+  pub same_mate : {local a b place : ℕ}
+      → IsMember local
+      → IsMate plan local a place
+      → IsMate plan local b place
+      → a ≡ b
+  same_mate {a} {b} it first second =
+      omega only (in_order a b it.term (first.same_pool ∙ it.is_in) (second.same_pool ∙ it.is_in),
+        first.has_rank, second.has_rank)

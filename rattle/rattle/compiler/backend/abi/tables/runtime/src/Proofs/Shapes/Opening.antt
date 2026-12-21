@@ -1,0 +1,541 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Following a type's steps, so that its fields' types can be fetched.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Layout use layout_of, layout_within
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use Ty, TypeId
+from RattleLanguage.Types use
+    Concrete, GenericArgs, concrete_type, from_args, instance_of, next_arg, no_args
+from RattleTableRuntime.Contents use depth_limit
+from RattleTableRuntime.Keys use head_for, is_global, key_count, unit_in
+from RattleTableRuntime.Language use fetch, force_terms, intern
+from RattleTableRuntime.Meaning use
+    Caller, CanWrite, InFunctionFrame, Memory, Postcondition, with_scratch
+from RattleTableRuntime.Proofs.Intern use intern_spec
+from RattleTableRuntime.Proofs.Rules use Returns
+from RattleTableRuntime.Proofs.Shapes.Arrangements use map_at
+from RattleTableRuntime.Proofs.Shapes.Definitions use fails_by_field, type_for_is, type_if_any
+from RattleTableRuntime.Proofs.Shapes.Drafts use Words, frames_in, same_frames, with_words
+from RattleTableRuntime.Proofs.Shapes.Headers use IsInner
+from RattleTableRuntime.Proofs.Shapes.Members use IsOpen, field_row_at, is_inner_field
+from RattleTableRuntime.Proofs.Shapes.Rows use has_header
+from RattleTableRuntime.Proofs.Steps.Applying use found_value
+from RattleTableRuntime.Proofs.Steps.Decoding use moved_unit
+from RattleTableRuntime.Proofs.Steps.Forcing use
+    force_row, owns_its_slots, plain_row, shared_row, types_within
+from RattleTableRuntime.Proofs.Steps.Frames use
+    Fetches, HasFrame, fetch_spec, new_frame, still_framed, what_it_names
+from RattleTableRuntime.Proofs.Steps.Recipes use
+    TypeAt, address_part, counts_of, type_header_at, unit_fits
+from RattleTableRuntime.Proofs.Steps.Witnesses use IsRow, terms_within
+from RattleTableRuntime.Protocol use IsCache
+from RattleTableRuntime.Runtime use Calls
+from RattleTableRuntime.Scratch use item_frame, part_ring, scratch_words, type_ring
+from RattleTables.Encoding use HasSteps, HasUnit, IsOperand, past
+from RattleTables.Format use
+    argument_count_unit, field_count_unit, field_steps_unit, slot_operand, type_header,
+    variant_count_unit
+from RattleTables.Metadata use all_fields
+from RattleTables.Proofs.Lists use element_at, inspect, is_in_at, is_inside, traverse_at
+from RattleTables.Proofs.View use same_view
+from RattleTables.Recipe use Row, slots_owner
+from RattleTables.Steps use Progress, Source, Step, a_value, found_at, value_at
+from RattleTables.Stored use Tables
+from RattleTables.Table use Table, fields_of, or_zero, slot_at, type_item, value_table, word_at
+from RattleTables.View use Extends, Represents, View
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt
+from native.List use get_elem?, length
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, transport, ◌∙◌, ◌≡◌
+
+-- The function's frame and the ring of types are as they were.
+pub record KeepsOuter (old new : Words) : Type 0 where
+  pub same : (index : ℕ)
+      → InFunctionFrame index ⊎ (type_ring ≤ index × index < part_ring)
+      → new index ≡ old index
+
+pub by_frames : {base old : Words}
+    → KeepsOuter base old
+    → (new : Words) → frames_in new ≡ frames_in old
+    → KeepsOuter base new
+by_frames {old} before new alike = record {
+  same =
+      λ index among. same_frames new old alike index (omega only among) ∙ before.same index among;
+}
+
+no_arguments : (arguments : GenericArgs) → length (from_args arguments) ≡ 0 → arguments ≡ no_args
+no_arguments no_args _ = refl
+no_arguments _ empty = absurd (omega only empty)
+
+first_failure : {A B : Type 0} (f : A → Option B) (list : List A)
+    → traverse f list ≡ none
+    → (index : ℕ) × (a : A) × (get_elem? list index ≡ some a) × (f a ≡ none)
+first_failure _ [] lacks = absurd (cc only lacks)
+first_failure f (first ∷ rest) lacks = elim (inspect (f first)) [
+  | inl fails ↦ (0, first, refl, fails)
+  | inr (_, found) ↦ elim (inspect (traverse f rest)) [
+    | inl later ↦ let own = first_failure f rest later in (suc own.0, own.1, own.2, own.3)
+    | inr (_, others) ↦
+        let succeeds : is_some (traverse f (first ∷ rest)) ≡ true = rw (found, others) in
+        absurd (cc only (sym succeeds ∙ ap is_some lacks))
+  ]
+]
+
+mod _ (caller : Caller) where
+  -- Once a type's steps have been followed, some of its fields' types stay in its slots.
+  pub record HasSlotTypes (view : View) (table : ℕ) (ty : Concrete) : Type 0 where
+    pub head : ℕ
+    pub variants : ℕ
+    pub fields : ℕ
+    pub has_head : view.word (word_at table 0) ≡ some head
+    pub has_counts :
+        HasUnit caller.executable (past (address_part head) variant_count_unit) variants
+        × HasUnit caller.executable (past (address_part head) field_count_unit) fields
+    pub each : (field : ℕ)
+        → field < fields
+        → (operand : ℕ) × HasUnit caller.executable
+            (past (past (address_part head) (field * 2 + type_header + variants)) 1)
+            operand
+          × (operand % 4 ≡ slot_operand
+              → (address : ℕ) × (inner : Concrete) × (view.word (slot_at table (operand / 4))
+                  ≡ some address)
+                × Represents view address inner
+                × IsInner caller.executable.program.declarations inner ty)
+
+  pub still_slot_types : {old new : View} {table : ℕ} {ty : Concrete}
+      → Extends old new
+      → HasSlotTypes old table ty
+      → HasSlotTypes new table ty
+  still_slot_types grows it = record {
+    head = it.head;
+    variants = it.variants;
+    fields = it.fields;
+    has_head = grows.word _ _ it.has_head;
+    has_counts = it.has_counts;
+    each = λ field inside.
+        let (operand, has_operand, if_slot) = it.each field inside in
+        (operand, has_operand,
+          λ is_slot.
+            let own = if_slot is_slot in
+            (own.0, own.1, grows.word _ _ own.2, grows.table_at _ _ own.3, own.4));
+  }
+
+  abbrev pub with_item : Tables → Words → (table recipe : ℕ) → Memory
+  with_item tables words table recipe =
+      with_scratch caller 63 recipe (with_scratch caller 62 table (with_words tables words))
+
+  pub in_item :
+      {index : ℕ} → leb item_frame index && ltb index scratch_words ≡ true → CanWrite caller index
+  in_item test = record {
+    is_below = grind_qf;
+    if_trying = λ inside. absurd (grind_qf only (test, inside));
+  }
+
+  mod _ {id : TypeId} {recipe : ℕ} (at : TypeAt caller.is_linked id recipe)
+      (arguments : GenericArgs)
+      (right_count : length (from_args arguments) ≡ at.definition.generics.parameter_count)
+      (has_recipe : caller.executable.recipe_address (type_item id) ≡ some recipe)
+      (may_run_out : caller.MayRunOut) {tables : Tables}
+      (is_cache : IsCache caller.is_linked tables) (words : Words) (table : ℕ) where
+    abbrev own_table : Table
+    own_table = value_table (instance_of id arguments)
+
+    abbrev typed : Ty → Option Concrete
+    typed = concrete_type caller.executable.program.declarations.target (
+        terms_within caller.executable.program.declarations at.definition.generics
+          (from_args arguments) (depth_limit caller.executable))
+
+    abbrev declared_types : List Ty
+    declared_types = all_fields at.definition.variants
+
+    is_typed : (declared : Ty)
+        → type_if_any caller.executable.program.declarations id arguments at.definition declared
+          ≡ typed declared
+    is_typed declared =
+        let test : eqb (length (from_args arguments)) at.definition.generics.parameter_count
+            ≡ true =
+          grind_qf only right_count in
+        λ j.
+          bind
+            (only_if (test j) (
+              terms_within caller.executable.program.declarations at.definition.generics
+                (from_args arguments) (depth_limit caller.executable)))
+            λ environment.
+              concrete_type caller.executable.program.declarations.target environment declared
+
+    -- The item frame gives each source the type that goes with it.
+    record Followed (owner : Table) (sources : List Source) (types : List Ty) (view : View)
+        (new : Words) : Type 0 where
+      now : Progress
+      framed : HasFrame caller.executable view new item_frame table recipe owner now
+      each : (index : ℕ) (source : Source) (declared : Ty)
+          → get_elem? sources index ≡ some source
+          → get_elem? types index ≡ some declared
+          → (own : Concrete) × (type_if_any caller.executable.program.declarations id arguments
+                at.definition declared
+              ≡ some own)
+            × (value_at caller.executable.program.declarations
+                  (depth_limit caller.executable)
+                  owner now source
+                ≡ some own)
+
+    follows_row :
+        (owner : Table) (is_table : tables.view.table_at table ≡ some owner)
+        (is_cached : is_global owner ≡ false) (room address : ℕ) (steps : List Step)
+        (sources : List Source) (types : List Ty)
+        → 11 < room
+        → IsRow caller owner steps sources (types_within caller at arguments types)
+        → HasSteps caller.executable recipe steps [] address
+        → (traverse typed types ≡ none → caller.MayAbort)
+        → (Then : Postcondition)
+        → ((n : ℕ) (later : Tables) (new : Words)
+            → IsCache caller.is_linked later
+            → Extends tables.view later.view
+            → KeepsOuter words new
+            → Followed owner sources types later.view new
+            → Then n (with_words later new))
+        → Calls caller room force_terms
+            [ item_frame, address ]
+            (with_item tables words table recipe)
+            Then
+    follows_row owner is_table is_cached _ address _ sources types deep is_row has_steps fails Then
+          done =
+        force_row caller owner item_frame table recipe [] (with_item tables words table recipe)
+          (omega only deep) may_run_out (omega only) (λ low. absurd (omega only low)) is_cache
+          address
+          (new_frame caller.executable (omega only) refl refl is_table _
+            (type_header_at caller.is_linked at).0 (sym is_cached))
+          is_row has_steps fails Then
+          λ n after step it.
+            done n after.tables after.scratch_word step.is_cache step.extends
+              (record {
+                same = λ index among.
+                    (elim among
+                      as (λ _.
+                        after.scratch_word index
+                        ≡ (with_item tables words table recipe).scratch_word index) [
+                          | inl inside ↦ it.kept.frames.same index inside.0 inside.1
+                          | inr inside ↦ it.kept.ring.same index inside.0 inside.1
+                        ])
+                    ∙ grind_qf only among;
+              })
+              (record {
+                now = it.now;
+                framed = it.framed;
+                each = λ index _ declared has_source has_declared.
+                    let (own, has_own, listed) =
+                      traverse_at typed types it.values it.are_wanted index has_declared in
+                    let (_, has_value, also) =
+                      traverse_at
+                        (value_at caller.executable.program.declarations
+                          (depth_limit caller.executable) owner it.now)
+                        sources it.values it.has_values index has_source in
+                    (own, is_typed declared ∙ has_own, has_value ∙ sym also ∙ listed);
+              })
+
+    fetches_from :
+        {owner : Table} {sources : List Source} {types : List Ty} {view : View} {new : Words}
+        (it : Followed owner sources types view new) (operand : ℕ) (source : Source)
+        (own : Concrete)
+        → IsOperand caller.executable recipe operand source
+        → value_at caller.executable.program.declarations
+            (depth_limit caller.executable)
+            owner it.now source
+          ≡ some own
+        → (room : ℕ) (later : Tables) (last : Words) → 0 < room
+        → IsCache caller.is_linked later
+        → Extends view later.view
+        → frames_in last ≡ frames_in new
+        → Fetches caller room fetch [ item_frame, operand ] (with_words later last) (a_value own)
+    fetches_from {owner} {new = new} it operand source own is_operand has_value _ later last deep
+          later_cache grows alike =
+        fetch_spec caller (with_words later last) deep may_run_out later_cache
+          (still_framed caller.executable it.framed grows (record {
+            same = λ index low high. same_frames last new alike index (omega only (low, high));
+          }))
+          operand source (a_value own) is_operand
+          (found_value
+            (found_at caller.executable.program.declarations (depth_limit caller.executable) owner
+              it.now source)
+            own has_value)
+
+    record HasFieldRow (field : ℕ) : Type 0 where
+      row : Row
+      position : ℕ
+      operand : ℕ
+      is_listed : get_elem? at.fields field ≡ some row
+      units :
+          HasUnit caller.executable (past (field_row_at caller at arguments field) 0) position
+          × HasUnit caller.executable (past (field_row_at caller at arguments field) 1) operand
+      has_steps : HasSteps caller.executable recipe row.steps [] (past recipe position)
+      is_operand : IsOperand caller.executable recipe operand row.result
+
+    has_field_row : (field : ℕ) → field < length declared_types → HasFieldRow field
+    has_field_row field inside =
+        let (row, is_listed) =
+          element_at at.fields field (omega only (inside, at.is_recipe.are_few.0)) in
+        let index = type_header + length at.definition.variants + 2 * field in
+        let (piece, entries) = at.has.field field row is_listed in
+        record {
+          row = row;
+          position = piece.0;
+          operand = entries.0.0;
+          is_listed = is_listed;
+          has_steps = piece.3;
+          is_operand = entries.0.2;
+          units = (moved_unit caller.executable {a = past recipe index} (omega only) piece.1,
+              moved_unit caller.executable {a = past recipe (index + 1)} (omega only) entries.0.1);
+        }
+
+    position_fits : (address position : ℕ)
+        → HasUnit caller.executable address position
+        → past recipe position < 2 ^ 64
+    position_fits address position has_position = omega only ((has_header caller at).are_few.2,
+        (unit_fits caller.is_linked address position has_position).2)
+
+    abbrev results : List Source
+    results = map (λ (row : Row). row.result) at.fields
+
+    is_shared :
+        0 < at.definition.generics.parameter_count
+        → IsRow caller own_table at.shared results (types_within caller at arguments declared_types)
+    is_shared generic =
+        let count = length (from_args arguments) in
+        let test : ltb 0 count && eqb (unit_in caller.executable recipe argument_count_unit) count
+            ≡ true =
+          grind_qf only (generic, right_count, ap or_zero (type_header_at caller.is_linked at).1) in
+        shared_row caller at arguments (
+          ap
+            (λ (found : Option ℕ). bind found λ own.
+              only_if (ltb 0 count && eqb (unit_in caller.executable own argument_count_unit) count)
+                own)
+            has_recipe
+          ∙ λ j. only_if (test j) recipe)
+
+    pub opens_all :
+        Represents tables.view table (instance_of id arguments)
+        → (room : ℕ) → 11 < room
+        → 0 < at.definition.generics.parameter_count
+        → (layout_of caller.executable.program.declarations (instance_of id arguments) ≡ none
+            → caller.MayAbort)
+        → (position : ℕ) × HasUnit caller.executable (past recipe field_steps_unit) position
+          × past recipe position < 2 ^ 64
+          × ((Then : Postcondition)
+              → ((n : ℕ) (later : Tables) (new : Words)
+                  → IsCache caller.is_linked later
+                  → Extends tables.view later.view
+                  → KeepsOuter words new
+                  → IsOpen caller at arguments later.view (frames_in new)
+                  → ((head : ℕ)
+                      → later.view.word (word_at table 0) ≡ some head
+                      → address_part head ≡ recipe
+                      → HasSlotTypes later.view table (instance_of id arguments))
+                  → Then n (with_words later new))
+              → Calls caller room force_terms
+                  [ item_frame, past recipe position ]
+                  (with_item tables words table recipe)
+                  Then)
+    opens_all represents room deep generic fails =
+        let (position, has_position, _, has_steps) = at.has.if_generic generic in
+        (position, has_position, position_fits _ _ has_position,
+          λ Then done.
+            follows_row own_table represents refl room _ at.shared results declared_types deep
+              (is_shared generic) has_steps
+              (λ lacks.
+                let (field, declared, listed, untyped) = first_failure typed declared_types lacks in
+                fails (
+                  fails_by_field caller.executable.program.declarations id arguments at.definition
+                    at.is_declared right_count (depth_limit caller.executable) field declared listed
+                    (ap
+                      (λ (own : Option Concrete). bind own (
+                        layout_within caller.executable.program.declarations
+                          (depth_limit caller.executable)))
+                      (is_typed declared ∙ untyped))))
+              Then
+              λ n later new later_cache grows kept it.
+                let of_field =
+                  λ (field : ℕ) (declared : Ty)
+                      (listed : get_elem? declared_types field ≡ some declared)
+                      (row : HasFieldRow field).
+                    it.each field row.row.result declared
+                      (map_at (λ (one : Row). one.result) at.fields field row.is_listed) listed in
+                done n later new later_cache grows kept
+                  (record {
+                    has_recipe = λ last alike.
+                        same_frames last new alike 63 (omega only) ∙ it.framed.has_recipe;
+                    field = λ field declared listed.
+                        let row = has_field_row field (is_inside declared_types field listed) in
+                        let (own, has_type, has_value) = of_field field declared listed row in
+                        let same =
+                          ap (λ (one : Concrete). Option.some one)
+                            (sym (
+                              type_for_is caller.executable.program.declarations id arguments
+                                at.definition declared own has_type)) in
+                        record {
+                          operand = row.operand;
+                          has_operand = row.units.1;
+                          has_type = has_type ∙ same;
+                          fetches =
+                              fetches_from it row.operand row.row.result _ row.is_operand
+                                (has_value ∙ same);
+                        };
+                  })
+                  λ head has_head is_recipe.
+                    let header = has_header caller at in
+                    record {
+                      head = head;
+                      variants = length at.definition.variants;
+                      fields = length declared_types;
+                      has_head = has_head;
+                      has_counts =
+                          (moved_unit caller.executable {a = past recipe 4} (omega only is_recipe)
+                              header.variants,
+                            moved_unit caller.executable {a = past recipe 5} (omega only is_recipe)
+                              header.fields);
+                      each = λ field inside.
+                          let (declared, listed) = element_at declared_types field inside in
+                          let row = has_field_row field inside in
+                          let (own, has_type, has_value) = of_field field declared listed row in
+                          (row.operand,
+                            moved_unit caller.executable
+                              {a = past (field_row_at caller at arguments field) 1}
+                              (omega only is_recipe) row.units.1,
+                            λ is_slot.
+                              let in_slot = it.framed.slot (row.operand / 4) (a_value own) (
+                                found_value (it.now.slot (row.operand / 4)) own (
+                                  ap
+                                    (value_at caller.executable.program.declarations
+                                      (depth_limit caller.executable) own_table it.now)
+                                    (sym (
+                                      (what_it_names caller.executable recipe row.operand
+                                          row.row.result row.is_operand).if_slot
+                                        is_slot))
+                                  ∙ has_value)) in
+                              (in_slot.1, own, in_slot.2, in_slot.3,
+                                is_inner_field caller at arguments right_count field declared own
+                                  listed has_type));
+                    })
+
+    has_plain_head :
+        at.definition.generics.parameter_count ≡ 0
+        → head_for caller.executable (fields_of id) ≡ some recipe
+    has_plain_head plain =
+        let test : eqb (unit_in caller.executable recipe argument_count_unit) 0 ≡ true =
+          grind_qf only (plain, ap or_zero (type_header_at caller.is_linked at).1) in
+        ap
+          (λ (found : Option ℕ).
+            bind found
+              λ own. only_if (eqb (unit_in caller.executable own argument_count_unit) 0) own)
+          has_recipe
+        ∙ λ j. only_if (test j) recipe
+
+    pub finds_slots : (room : ℕ)
+        → 6 ≤ room
+        → at.definition.generics.parameter_count ≡ 0
+        → Returns caller room intern [ recipe, 0, 0 ] (with_words tables words) λ result after.
+          (after.tables.view.table_at result ≡ some (slots_owner id (from_args arguments)))
+          × (after.scratch_word ≡ words)
+    finds_slots room deep plain =
+        let no_key : key_count caller.executable recipe ≡ 0 =
+          (counts_of caller.is_linked (type_item id) recipe has_recipe).0
+          ∙ ap or_zero (type_header_at caller.is_linked at).1
+          ∙ plain in
+        let is_empty = sym (no_arguments arguments (right_count ∙ plain)) in
+        transport
+          (λ j.
+            Returns caller room intern [ recipe, no_key j, 0 ] (with_words tables words)
+              λ result after.
+                (after.tables.view.table_at result ≡ some (slots_owner id (from_args (is_empty j))))
+                × (after.scratch_word ≡ words))
+          (intern_spec caller {memory = with_words tables words} (fields_of id) recipe 0 deep
+            may_run_out is_cache (has_plain_head plain) tt refl
+            λ _ _ _ _ wrong. absurd (omega only (wrong, no_key)))
+
+    owners_row : (given : GenericArgs)
+        → given ≡ arguments
+        → (is_global (slots_owner id (from_args given)) ≡ false)
+          × IsRow caller
+              (slots_owner id (from_args given))
+              at.shared results
+              (types_within caller at arguments declared_types)
+    owners_row no_args same =
+        let plain : at.definition.generics.parameter_count ≡ 0 =
+          sym (ap (λ own. length (from_args own)) same ∙ right_count) in
+        (refl,
+          subst
+            (λ own.
+              IsRow caller (fields_of id) at.shared results
+                (types_within caller at own declared_types))
+            same (plain_row caller at plain has_recipe (has_plain_head plain)))
+    owners_row (next_arg first rest) same =
+        let count : suc (length (from_args rest)) ≡ at.definition.generics.parameter_count =
+          ap (λ own. length (from_args own)) same ∙ right_count in
+        (refl,
+          subst⁻¹
+            (λ own.
+              IsRow caller own at.shared results (types_within caller at arguments declared_types))
+            (owns_its_slots caller at (next_arg first rest) (omega only) ∙ λ i.
+              value_table (instance_of id (same i)))
+            (is_shared (omega only count)))
+
+    pub opens_one :
+        tables.view.table_at table ≡ some (slots_owner id (from_args arguments))
+        → (room field : ℕ) (declared : Ty) (own : Concrete) → 11 < room
+        → ¬ (layout_of caller.executable.program.declarations (instance_of id arguments) ≡ none)
+        → get_elem? (all_fields at.definition.variants) field ≡ some declared
+        → type_if_any caller.executable.program.declarations id arguments at.definition declared
+          ≡ some own
+        → let row = field_row_at caller at arguments field in
+          (position : ℕ) × (operand : ℕ) × HasUnit caller.executable (past row 0) position
+          × HasUnit caller.executable (past row 1) operand
+          × past recipe position < 2 ^ 64
+          × ((Then : Postcondition)
+              → ((n : ℕ) (later : Tables) (new : Words)
+                  → IsCache caller.is_linked later
+                  → Extends tables.view later.view
+                  → KeepsOuter words new
+                  → Fetches caller room fetch
+                      [ item_frame, operand ]
+                      (with_words later new)
+                      (a_value own)
+                  → Then n (with_words later new))
+              → Calls caller room force_terms
+                  [ item_frame, past recipe position ]
+                  (with_item tables words table recipe)
+                  Then)
+    opens_one is_table room field declared own deep is_sized listed has_type =
+        let row = has_field_row field (is_inside declared_types field listed) in
+        (row.position, row.operand, row.units.0, row.units.1, position_fits _ _ row.units.0,
+          λ Then done.
+            let (is_cached, is_row) = owners_row arguments refl in
+            follows_row _ is_table is_cached room _ at.shared results declared_types deep is_row
+              (subst
+                (λ steps. HasSteps caller.executable recipe steps [] (past recipe row.position))
+                (at.is_recipe.are_shared row.row (is_in_at at.fields field row.is_listed))
+                row.has_steps)
+              (λ lacks.
+                let (other, one, is_listed, untyped) = first_failure typed declared_types lacks in
+                absurd (is_sized (
+                  fails_by_field caller.executable.program.declarations id arguments at.definition
+                    at.is_declared right_count (depth_limit caller.executable) other one is_listed
+                    (ap
+                      (λ (found : Option Concrete). bind found (
+                        layout_within caller.executable.program.declarations
+                          (depth_limit caller.executable)))
+                      (is_typed one ∙ untyped)))))
+              Then
+              λ n later new later_cache grows kept it.
+                let (_, also, has_value) =
+                  it.each field row.row.result declared
+                    (map_at (λ (one : Row). one.result) at.fields field row.is_listed) listed in
+                done n later new later_cache grows kept (
+                  fetches_from it row.operand row.row.result own row.is_operand
+                    (has_value ∙ sym also ∙ has_type) room later new (omega only deep) later_cache
+                    (same_view _) refl))

@@ -1,0 +1,116 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+ghost { from Rattle.engine.specs.Build use MatchesCleanBuild };
+ghost { from Rattle.engine.specs.Cycle use ReachesCycle, WaitsFor };
+ghost { from Rattle.engine.specs.Inputs use AreInputs };
+ghost { from Rattle.engine.specs.Internal.Invariant use Grows };
+ghost { from Rattle.engine.specs.Internal.Provided use MayAsk };
+ghost { from Rattle.engine.specs.Internal.Store use build_of };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::boxed::Boxed;
+use crate::queries::Queries;
+use crate::reader::Reader;
+use crate::rules::Rules;
+use crate::store::Store;
+use std::collections::HashSet;
+use std::marker::Model;
+
+/// Queries that can't be built, since each needs the next and the last needs the first.
+#[derive(Drop)]
+pub struct Cycle<K> {
+    keys: Vec<K>,
+}
+
+impl<K> Model for Cycle<K> {
+    ghost Value = { List K };
+
+    ghost Cycle = {
+        λ keys. keys
+    };
+}
+
+impl<K> Cycle<K> {
+    pub fn keys(&self) -> &[K]
+        ensures { result.now ≡ self.now }
+    {
+        self.keys.as_slice()
+    }
+}
+
+/// Explains why a goal is stuck, by asking each query on the way what it needs.
+///
+/// A query needn't read the same keys on every run, so one may turn out not to be stuck. Then it is
+/// built, and there is no cycle to return.
+#[partial]
+#[never_panics]
+pub(crate) fn find_cycle<R: Queries<Q>, Q: Send + Sync>(
+    queries: &Q,
+    store: &mut Store<R>,
+    executed: &mut Vec<R::Key>,
+    goal: R::Key,
+) -> Option<Cycle<R::Key>>
+    requires used { AreInputs (build_of store.old).inputs (R-Queries.uses queries.now) }
+    requires presumed { MayAsk R-Rules.presumes store.old goal }
+    ensures grows { Grows store.old store.new }
+    ensures cycle { IfSome result (ReachesCycle R-Rules.needs (build_of store.new).results goal) }
+    ensures clean {
+        IfSome result (λ _. MatchesCleanBuild R-Rules.can_set R-Rules.computes (build_of store.new))
+    }
+{
+    let mut seen = HashSet::new();
+    let mut first = goal;
+    'enter: while seen.insert(first) {
+        first = blocker::<R, Q>(queries, store, executed, first)?;
+    }
+
+    let mut keys = Vec::new();
+    let mut key = first;
+    'around: loop {
+        keys.push(key);
+        key = blocker::<R, Q>(queries, store, executed, key)?;
+        if key == first {
+            return Some(Cycle { keys });
+        }
+    }
+}
+
+/// What the query waits for, unless it is built or can be now.
+#[partial]
+#[never_panics]
+fn blocker<R: Queries<Q>, Q: Send + Sync>(
+    queries: &Q,
+    store: &mut Store<R>,
+    executed: &mut Vec<R::Key>,
+    key: R::Key,
+) -> Option<R::Key>
+    requires used { AreInputs (build_of store.old).inputs (R-Queries.uses queries.now) }
+    requires presumed { MayAsk R-Rules.presumes store.old key }
+    ensures grows { Grows store.old store.new }
+    ensures waits {
+        IfSome result (λ next.
+          (build_of store.new ≡ build_of store.old)
+          × WaitsFor R-Rules.needs (build_of store.old).results key next)
+    }
+    ensures next { IfSome result (MayAsk R-Rules.presumes store.old) }
+    ensures clean {
+        IfSome result (λ _. MatchesCleanBuild R-Rules.can_set R-Rules.computes (build_of store.new))
+    }
+{
+    let slot = store.intern(key);
+    if store.entries().is_current(slot) {
+        return None;
+    }
+
+    let mut reader = Reader::<R>::new(store);
+    match R::run(queries, key, &mut reader) {
+        Ok(value) => {
+            let log = reader.into_log();
+            executed.push(key);
+            store.store_value(slot, Boxed::new(value), log);
+            None
+        }
+        Err(pending) => Some(pending.into_key()),
+    }
+}

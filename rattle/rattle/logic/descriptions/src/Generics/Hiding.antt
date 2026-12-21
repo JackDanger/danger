@@ -1,0 +1,283 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a `dyn` says of its hidden type, so that a caller can use that type as a generic one.
+--
+-- A name can't bind a name. So the bounds are written once, with a mark for the hidden type, and
+-- `filled` puts a type in its place. It can't look inside a type that isn't known, so each of a
+-- trait's other types is quoted. An associated type that the `dyn` leaves open has a mark too.
+
+mod Hiding {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDescriptions.Callable {𝓁} use Regions
+from RattleDescriptions.Prototype {𝓁} use Prototype, number_in, number_name, prototype_name
+from RattleLanguage.Types use
+    Concrete, GenericArgs, a_const, array_of, instance_of, maybe_uninit_of, next_arg, no_args,
+    simd_of, witness_of
+from RattleOwnership.Builtin {𝓁} use datum_witness, field_names, name_at
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, nil, pair
+from RattleOwnership.Name {𝓁} use
+    Datum, Name, a_call_shape, a_witness, args, concrete_of, contra, datum, elastic, every, fixed,
+    is_sealed, item, life_in, nothing
+from RattleOwnership.References use reference
+from RattleOwnership.Source {𝓁} use SourceType
+from RattleSpecs.Objects {𝓁} use call_shape_of, instantiated
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+
+-- A struct or an enum is no mark, and its id may not compute.
+abbrev pub mark_in : Concrete → (id : ℕ) → ℕ
+mark_in (instance_of _ _) _ = 0
+mark_in _ id = id
+
+abbrev pub hidden_id : ℕ
+hidden_id = 13
+
+abbrev pub quoted_id : ℕ
+quoted_id = 14
+
+abbrev pub hiding_id : ℕ
+hiding_id = 15
+
+-- A clone equals its original, though their models may differ. So if a `dyn` lists `Clone`, a clause
+-- sees nothing of the hidden value.
+abbrev pub opened_source : Name → (is_seen : Bool) (tag : Model) → SourceType
+opened_source T is_seen tag = record {
+  name = T;
+  Value = Ends × Model;
+  decode = λ π m. (π, pair tag (cond is_seen m nil));
+}
+
+abbrev pub hidden_source : (is_seen : Bool) (tag : Model) → SourceType
+hidden_source = opened_source (item (witness_of hidden_id no_args) hidden_id nothing)
+
+-- An associated type that the `dyn` leaves open. It is this part of this witness.
+abbrev pub open_source : (witness index : ℕ) (is_seen : Bool) → SourceType
+open_source witness index is_seen =
+    let place = next_arg (a_const witness) (next_arg (a_const index) no_args) in
+    opened_source (item (witness_of hidden_id place) hidden_id nothing) is_seen nil
+
+-- `types` has a list of parts for each witness.
+abbrev pub open_type : (types : Name) (witness index : ℕ) → Name
+open_type types witness index = name_at (name_at types witness) index
+
+abbrev pub marked_by : (T open_types : Name) (mark : Concrete) → Name
+marked_by _ types (witness_of _ (next_arg (a_const witness) (next_arg (a_const index) _))) =
+    open_type types witness index
+marked_by T _ _ = T
+
+abbrev pub quoted_name : Name → Name
+quoted_name T = item (witness_of quoted_id (next_arg (concrete_of T) no_args)) quoted_id T
+
+abbrev pub quoted : SourceType → SourceType
+quoted T = record { name = quoted_name T.name; Value = T.Value; decode = T.decode }
+
+-- A constraint of one of the hidden type's bounds, or of a bound among their parts. Its witnesses are numbered, and the table is 0.
+pub data Promise : Type (𝓁 + 1) where
+  a_method : (witness index trait : ℕ) → Prototype → Promise
+  a_type : (witness index : ℕ) → Concrete → Promise
+  a_supertrait : (witness index inner : ℕ) → Promise
+  -- A method that returns this open type. Its prototype has a `dyn Future` in that one's place.
+  an_async_method : (witness index trait : ℕ) → Prototype → (future : Name) → Promise
+  -- That type has this one of that `dyn`'s methods, while the lifetimes of the call last.
+  of_a_future : (witness entry : ℕ) → Prototype → (future : Name) → Promise
+  -- This part outlives the `dyn`. It is the hidden type, or an open one.
+  a_live : (witness index : ℕ) → Name → Promise
+
+abbrev pub promise_name : Promise → Name
+promise_name (a_method witness index trait contract) = field_names [ number_name 0,
+    number_name witness, number_name index, number_name trait, prototype_name contract ]
+promise_name (a_type witness index c) =
+    field_names [ number_name 1, number_name witness, number_name index, datum (a_witness c) ]
+promise_name (a_supertrait witness index inner) =
+    field_names [ number_name 2, number_name witness, number_name index, number_name inner ]
+promise_name (an_async_method witness index trait contract future) = field_names [ number_name 0,
+    number_name witness, number_name index, number_name trait, prototype_name contract, future,
+    number_name 1 ]
+promise_name (of_a_future witness entry contract future) = field_names [ number_name 3,
+    number_name witness, number_name entry, nothing, prototype_name contract, future ]
+promise_name (a_live witness index T) =
+    field_names [ number_name 4, number_name witness, number_name index, T ]
+
+-- A method whose result is a future. Its type is in the part `family`, and its bounds in the next.
+pub record Awaited : Type 0 where
+  pub witness : ℕ
+  pub method : ℕ
+  pub family : ℕ
+  -- Inside those two parts.
+  pub type_part : ℕ
+  pub drop_part : ℕ
+  pub future_part : ℕ
+  -- The witnesses from here on are those two, the future's `Drop`, and its `Future`.
+  pub first : ℕ
+
+abbrev pub as_awaited : Awaited → Promise → List Promise → List Promise
+as_awaited it (a_method witness index trait p) rest =
+    let future = (open_source it.witness it.family false).name in
+    let n = it.first in
+    cond (eqb witness it.witness && eqb index it.method)
+      (an_async_method witness index trait p future
+        ∷ a_type n it.type_part (concrete_of future)
+        ∷ a_supertrait (n + 1) it.drop_part (n + 2)
+        ∷ a_supertrait (n + 1) it.future_part (n + 3)
+        ∷ a_type (n + 2) 0 (concrete_of future)
+        ∷ of_a_future (n + 2) 0 p future
+        ∷ a_type (n + 3) 0 (concrete_of future)
+        ∷ of_a_future (n + 3) 1 p future
+        ∷ rest)
+      (a_method witness index trait p ∷ rest)
+as_awaited _ other rest = other ∷ rest
+
+abbrev pub awaiting : Awaited → List Promise → List Promise
+awaiting _ [] = []
+awaiting it (first ∷ rest) = as_awaited it first (awaiting it rest)
+
+abbrev pub is_place : (witness index : ℕ) → GenericArgs → Bool
+is_place witness index (next_arg (a_const w) (next_arg (a_const i) _)) =
+    eqb w witness && eqb i index
+is_place _ _ _ = false
+
+-- Each open type outlives the `dyn`. A type that is written in it needn't: `dyn Fn(T) + 'a` may outlive `T`.
+abbrev pub open_lives : List Promise → List Promise
+open_lives [] = []
+open_lives (a_type witness index (witness_of id place) ∷ rest) =
+    cond (cond (eqb id hidden_id) (is_place witness index place) false)
+      (a_live witness index (open_source witness index false).name ∷ open_lives rest)
+      (open_lives rest)
+open_lives (_ ∷ rest) = open_lives rest
+
+abbrev pub with_lives : List Promise → List Promise
+with_lives promises = promises ++ (a_live 0 0 (hidden_source false nil).name ∷ open_lives promises)
+
+-- All that a `dyn` promises if it can be opened, from what its bounds say.
+abbrev pub awaiting_all : List Awaited → List Promise → List Promise
+awaiting_all [] promises = with_lives promises
+awaiting_all (it ∷ rest) promises = awaiting it (awaiting_all rest promises)
+
+abbrev pub promises_name : List Promise → Name
+promises_name [] = nothing
+promises_name (first ∷ rest) = args (promise_name first) (promises_name rest)
+
+-- The table is a witness of this trait. If it bundles several, they are the witnesses from 1 on.
+abbrev pub hiding_name : (trait bundled : ℕ) → List Promise → Name
+hiding_name trait bundled promises =
+    item reference hiding_id
+      (field_names [ number_name trait, number_name bundled, promises_name promises ])
+
+-- All that a bundle promises if its `dyn` can't be opened: each part is a witness for the hidden type.
+abbrev pub about_hidden_type : (bundled : ℕ) → List Promise
+about_hidden_type zero = []
+about_hidden_type (suc n) = a_type (suc n) 0 (witness_of hidden_id no_args) ∷ about_hidden_type n
+
+abbrev pub bundle_name : (trait bundled : ℕ) → Name
+bundle_name trait bundled = hiding_name trait bundled (about_hidden_type bundled)
+
+abbrev pub first_argument : GenericArgs → Concrete
+first_argument no_args = a_const 0
+first_argument (next_arg first _) = first
+
+-- `depth` counts the other `dyn`s' promises that this is inside, less the quotes that lead out of them.
+mod _ (marked : Concrete → Name) where
+  abbrev mutual
+    pub filled_mir : Concrete → (depth : ℕ) → Concrete
+    filled_mir (array_of c count) depth = array_of (filled_mir c depth) count
+    filled_mir (simd_of c count) depth = simd_of (filled_mir c depth) count
+    filled_mir (maybe_uninit_of c) depth = maybe_uninit_of (filled_mir c depth)
+    filled_mir (instance_of id all) depth = instance_of id (filled_each all depth)
+    filled_mir (witness_of id all) zero =
+        cond (eqb id hidden_id) (concrete_of (marked (witness_of id all)))
+          (cond (eqb id quoted_id) (first_argument all) (witness_of id (filled_each all 0)))
+    filled_mir (witness_of id all) (suc outer) =
+        witness_of id (filled_each all (cond (eqb id quoted_id) outer (suc outer)))
+    filled_mir other _ = other
+
+    pub filled_each : GenericArgs → (depth : ℕ) → GenericArgs
+    filled_each no_args _ = no_args
+    filled_each (next_arg first rest) depth =
+        next_arg (filled_mir first depth) (filled_each rest depth)
+
+  abbrev pub filled_datum : Datum → (depth : ℕ) → Datum
+  filled_datum (a_witness c) depth = a_witness (filled_mir c depth)
+  filled_datum (a_call_shape it) depth = a_call_shape (record it {
+    parameters = map (λ c. filled_mir c depth) it.parameters;
+    result = filled_mir it.result depth;
+  })
+  filled_datum other _ = other
+
+  abbrev pub filled : Name → (depth : ℕ) → Name
+  filled (item c id a) zero =
+      let is = eqb (mark_in c id) in
+      cond (is hidden_id) (marked c)
+        (cond (is quoted_id) a (item (filled_mir c 0) id (filled a (cond (is hiding_id) 1 0))))
+  filled (item c id a) (suc outer) =
+      let depth = suc outer in
+      let is = eqb (mark_in c id) in
+      item (filled_mir c depth) id
+        (filled a (cond (is quoted_id) outer (cond (is hiding_id) (suc depth) depth)))
+  filled (elastic c id a) depth = elastic (filled_mir c depth) id (filled a depth)
+  filled (args a b) depth = args (filled a depth) (filled b depth)
+  filled (fixed a) depth = fixed (filled a depth)
+  filled (contra a) depth = contra (filled a depth)
+  filled (datum it) depth = datum (filled_datum it depth)
+  filled (every body) depth = every λ κ. filled (body κ) depth
+  filled other _ = other
+
+-- ---- Reading a promise that has been filled
+
+abbrev pub is_method : Name → Bool
+is_method it = eqb (number_in (name_at it 0)) 0
+
+-- What any other promise is about.
+pub data Topic : Type 0 where
+  about_a_future about_a_part about_a_life : Topic
+
+abbrev pub topic_of : Name → Topic
+topic_of it =
+    let is = eqb (number_in (name_at it 0)) in
+    cond (is 3) about_a_future (cond (is 4) about_a_life about_a_part)
+
+abbrev pub promised_life : (promise : Name) → Lifetime
+promised_life it = life_in (name_at it 3)
+
+abbrev pub item_id : Name → ℕ
+item_id (item _ id _) = id
+item_id _ = 0
+
+abbrev pub item_arguments : Name → Name
+item_arguments (item _ _ a) = a
+item_arguments _ = nothing
+
+-- Only its arguments depend on the call's lifetimes, so its MIR type computes.
+abbrev pub item_at : (future : Name) (count : ℕ) → Regions → Name
+item_at T count κ = item (concrete_of T) (item_id T) (instantiated count κ (item_arguments T))
+
+abbrev pub only_sealed : Name → Name
+only_sealed (item c id a) = item c id (cond (is_sealed c a) a nothing)
+only_sealed _ = nothing
+
+-- An `async fn`'s future is sealed, so it needs no token. Any other type loses its arguments here, so it
+-- can't be a `dyn`'s future.
+abbrev pub future_at : (future : Name) (count : ℕ) → Regions → Name
+future_at T count κ = only_sealed (item_at T count κ)
+
+abbrev pub lifetimes_picked : (promise : Name) → ℕ
+lifetimes_picked it = (call_shape_of (name_at (name_at it 4) 0)).bound_lifetimes
+
+abbrev pub promised_future : (promise : Name) → Regions → Name
+promised_future it = future_at (name_at it 5) (lifetimes_picked it)
+
+mod _ (witnesses : ℕ → Concrete) where
+  abbrev pub promiser : Name → Concrete
+  promiser it = witnesses (number_in (name_at it 1))
+
+  abbrev pub promised_part : Name → Concrete
+  promised_part it =
+      cond (eqb (number_in (name_at it 0)) 1) (datum_witness (name_at it 3))
+        (witnesses (number_in (name_at it 3)))
+
+-- From the arguments of a `hiding_name`.
+abbrev pub promises_for : (hiding T open_types : Name) → Name
+promises_for hiding T open_types = filled (marked_by T open_types) (name_at hiding 2) 0

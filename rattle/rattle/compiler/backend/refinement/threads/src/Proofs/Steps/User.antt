@@ -1,0 +1,578 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR follows each step that a thread takes outside a service.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleFunction.Processor use Cpu, Image, Processor, Rights
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use InSync, State
+from RattleInstances.Machine use wakes_up
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Value use Value
+use RattleMachine.History
+from RattleMachine.Machine use awaken, is_asleep
+from RattleMachine.Proofs.Progress use by_option
+from RattleMachine.Thread use at_node
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, CanAct, Holds, IsPlain, IsWithin, Log, Patch, Permits, after_action, assigned, patched,
+    read_by, replayed, seen_by, written_by
+from RattleThreads.Build use Region, setting_of, source_in
+from RattleThreads.Kernel use Service, ends_thread, finds_transfer, found_in
+from RattleThreads.Machine use
+    Label, MayBeAlone, Process, Task, UserStep, absent, acts, advancing, begins, code_bytes,
+    entered, enters, executing, in_kernel, leaves, other_step, ready, resumes, retires, with_action,
+    with_task
+from RattleThreads.Proofs.Foresight use Retags, Tags
+from RattleThreads.Proofs.Forward use IsRecent, no_stretch, starts_with
+from RattleThreads.Proofs.Protocol use
+    CodeMove, RealMove, Serves, Spare, plainly, transfer_in, with_registers
+from RattleThreads.Proofs.SharingLaws use Local, Whole, rights_of, with_local
+from RattleThreads.Proofs.Steps.Alone use move_alone, own_rights, replays_last, runs_alone
+from RattleThreads.Proofs.Steps.Calling use makes_request
+from RattleThreads.Proofs.Steps.Invariant use
+    AreWithin, Books, Core, Delay, Ghost, IsExecuting, IsLeaving, IsLiving, IsShorter, Premises,
+    Scene, WereBuilt, in_code, in_service, leaving, leaving_rights, living, local_of, rights_for,
+    scene_of, sequel_of, slice_of, unborn, whole_of
+from RattleThreads.Proofs.Steps.Mir use stays_safe
+from RattleThreads.Proofs.Steps.Moves use
+    Followed, GhostLeads, Inside, IsAwake, Moves, assigned_elsewhere, assigned_here, changes_local,
+    followed, inside_of, moves_then, no_moves, own_built, plain_of, sets_local, sync_of, valid_of
+from RattleThreads.Proofs.Steps.Outcomes use Alone, or_left, same_tags
+from RattleThreads.Proofs.Steps.Owing use StaysAway
+from RattleThreads.Proofs.Steps.Settle use settle
+from RattleThreads.Proofs.Steps.Sleepers use awakened, has_no_naps, naps_of, others_sleep_on
+from RattleThreads.Runs use is_advance_of, is_leaving
+from RattleTrees.Node use ret
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub nothing_written :
+    (patch : Patch) (bytes : ℕ → ℕ) → IsWithin patch (λ _. false) → patched patch bytes ≡ bytes
+nothing_written patch bytes within = fun_ext λ address. grind_qf only (within address)
+
+pub code_is_image : (image : Image) (address n : ℕ)
+    → code_bytes image address ≡ some n
+    → image.bytes address ≡ some n
+code_is_image image address n found = grind_qf only found
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) where
+  pub may_be_alone :
+      {scene : Scene} {ghost : Ghost processor} {region : Region} {spare : Spare}
+      {rank : given.protocol.Rank} {start : processor.Registers} {log : Log} {rights : Rights}
+      (alone : Alone given id scene ghost region spare rank start log rights) (stable : ℕ → Bool)
+      → AreWithin given rights stable
+      → MayBeAlone given.build.host stable start log rights alone.bytes
+  may_be_alone alone _ within = record {
+    may_run = alone.may_run;
+    can_read = within.0;
+    can_write = within.1;
+    reads_enough = λ address is_plain may. alone.reads_enough address is_plain (grind_qf only may);
+    has_bytes = alone.has_bytes;
+    has_image = λ address n found.
+        alone.has_image address n (code_is_image given.build.host.image address n found);
+    replays = alone.replays;
+  }
+
+  abbrev pub bare_image : ℕ → ℕ
+  bare_image = patched given.build.host.image.bytes λ _. 0
+
+  -- A thread whose MIR has ended runs on nothing but the image.
+  pub leaves_alone : (whole : Whole processor)
+      → given.Shared whole
+      → (stable : ℕ → Bool) (start : processor.Registers) (log : Log)
+      → IsLeaving given (executing start log)
+      → MayBeAlone given.build.host stable start log (leaving_rights given) bare_image
+        × ((cpu : Cpu processor.Registers)
+            → processor.Step given.build.host.image
+                (leaving_rights given)
+                (record { registers = start; bytes = bare_image })
+                cpu
+            → given.protocol.Leaving cpu.registers)
+  leaves_alone whole shared stable start log (is_leaving, no_service, replays, _) =
+      let image = given.build.host.image in
+      let facts = λ (address n : ℕ). given.laws.has_image whole id address n shared in
+      let has_bytes : (address : ℕ) → bare_image address < 256 = λ address.
+        by_option (image.bytes address) (λ is_none. grind_qf only is_none)
+          λ n found. grind_qf only (found, (facts address n found).1) in
+      let has_image : Holds bare_image image.bytes = λ address n found. grind_qf only found in
+      elim (given.protocol.keeps_leaving start is_leaving) [
+        | inl is_service ↦ absurd (none-ne-some ends_thread (sym no_service ∙ is_service))
+        | inr runs ↦
+            (record {
+              may_run = (runs.1 bare_image has_bytes has_image).0;
+              can_read = λ address may.
+                  by_option (image.bytes address) (λ is_none. grind_qf only (is_none, may))
+                    λ n found. or_left _ (facts address n found).0;
+              can_write = λ _ never. absurd (false≢true never);
+              reads_enough = λ address _ may. grind_qf only may;
+              has_bytes = has_bytes;
+              has_image =
+                  λ address n found. has_image address n (code_is_image image address n found);
+              replays = replays;
+            },
+              (runs.1 bare_image has_bytes has_image).1)
+      ]
+
+  pub sees_image : (whole : Whole processor)
+      → given.Shared whole
+      → (address : ℕ) → is_some (given.build.host.image.bytes address) ≡ true
+      → bare_image address ≡ seen_by whole.real id address
+  sees_image whole shared address in_image =
+      by_option (given.build.host.image.bytes address)
+        (λ is_none. absurd (false≢true (sym (ap is_some is_none) ∙ in_image)))
+        λ n found.
+          let is_there : bare_image address ≡ n = grind_qf only found in
+          is_there ∙ sym (given.laws.has_image whole id address n shared found).2
+
+  -- A thread whose wait has been answered may still be asleep in MIR.
+  rouses :
+      {scene : Scene} {ghost : Ghost processor} {region : Region} {spare : Spare}
+      {state : State processor}
+      → Inside given id scene ghost region spare state
+      → (later : Ghost processor) × Moves given id scene.tags false ghost later
+        × Inside given id scene later region spare state
+        × IsAwake given id later
+  rouses {scene} {ghost} inside =
+      by_test (is_asleep ghost.world id)
+        (λ sleeping.
+          let later = record ghost { world = awaken id ghost.world } in
+          let leads : GhostLeads given id scene.tags false ghost later = ([],
+            starts_with (wakes_up ghost.threads ghost.world id sleeping)
+              (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+            λ never. never) in
+          let books = inside.books in
+          (later,
+            record {
+              leads = leads;
+              others = λ other differs.
+                  ap (λ naps. record (slice_of ghost other) { naps = naps })
+                    (others_sleep_on id other ghost.world differs);
+              owes = λ _ same. same;
+            },
+            record {
+              books = record {
+                is_safe =
+                    stays_safe (source_in given.build) (IsRecent scene.tags) leads.1 books.is_safe;
+                same_count = books.same_count;
+                same_trace = books.same_trace;
+                few_failures = books.few_failures;
+                balances = books.balances;
+                tables_built = books.tables_built;
+                own_tables_built = books.own_tables_built;
+              };
+              shared =
+                  given.laws.ignores (whole_of scene ghost) later.world.sleepers ghost.world.trace
+                    inside.shared;
+              is_in = record {
+                thread = inside.is_in.thread;
+                own = inside.is_in.own;
+                frames = inside.is_in.frames;
+                has_spare = inside.is_in.has_spare;
+              };
+            },
+            awakened id ghost.world))
+        λ awake. (ghost, no_moves given id scene.tags ghost, inside,
+          fun_ext λ test. has_no_naps id test ghost.world.sleepers awake)
+
+  -- The thread stops keeping its writes to itself.
+  lets_go :
+      {scene : Scene} {ghost : Ghost processor} {region : Region} {spare : Spare}
+      {state : State processor} (held : List History.Access)
+      → Inside given id scene ghost region spare (record state { touched = held })
+      → (held ≡ state.touched)
+        ⊎ (([] ≡ state.touched) × InSync processor (setting_of given.build region) state)
+      → (later : Ghost processor) × Moves given id scene.tags false ghost later
+        × Inside given id scene later region spare state
+        × (later.world ≡ ghost.world)
+  lets_go {scene} {ghost} {region} {spare} {state} _ inside (inl same) = (ghost,
+      no_moves given id scene.tags ghost,
+      subst (λ it. Inside given id scene ghost region spare (record state { touched = it })) same
+        inside,
+      refl)
+  lets_go {scene} {ghost} {region} {spare} {state} _ inside (inr (is_empty, in_sync)) =
+      let own = local_of region spare state in
+      let changed =
+        sets_local given id inside.books scene.tags (some own) ghost.tables
+          inside.books.tables_built
+          λ it same.
+            subst (λ (it : Local processor). WereBuilt given it.tables) (some-injective own it same)
+              (own_built given id inside) in
+      (_, changed.1,
+        record {
+          books = changed.0;
+          shared =
+              subst
+                (λ it.
+                  given.Shared (
+                    with_local given.build (whole_of scene ghost) id (record own { touched = it })))
+                is_empty (sync_of given id inside in_sync).on_release;
+          is_in = record {
+            thread = inside.is_in.thread;
+            own = assigned_here ghost.locals id (some own);
+            frames = inside.is_in.frames;
+            has_spare = inside.is_in.has_spare;
+          };
+        },
+        refl)
+
+  serves_found :
+      {scene : Scene} {ghost : Ghost processor} {region : Region} {spare : Spare}
+      {now : State processor} {code mir : given.protocol.Rank}
+      → Inside given id scene ghost region spare now
+      → IsAwake given id ghost
+      → (service : Service) → given.build.host.kernel.service_at now.cpu.registers ≡ some service
+      → RealMove given.build id region (sequel_of given id region code mir) spare now (some service)
+      → Serves given.build id region
+          (sequel_of given id region code mir)
+          spare now
+          (found_in (seen_by scene.real id) service)
+  serves_found {scene} {code} {mir} inside awake (finds_transfer find) is_asked (_, serves) =
+      let made =
+        makes_request given id inside awake {code = code} {mir = mir} (transfer_in serves).0 in
+      rw (made.is_found find is_asked (seen_by scene.real id) λ _ _. refl) serves
+  serves_found _ _ _ _ serves = serves
+
+  mod _ {now : Process processor} {tags : Tags} {delays : ThreadId → Delay given.protocol.Rank}
+      {ghost : Ghost processor} (core : Core given now tags delays ghost) where
+    abbrev Follows : Label → (after : Process processor) → Type 0
+    Follows label after =
+        (new_tags : Tags)
+        → Retags tags id (length ghost.world.history.accesses) (length (now.memory.buffers id))
+            (length (after.memory.buffers id)) new_tags
+        → Followed given id tags delays ghost (is_advance_of id label) after new_tags
+
+    same_buffer : (label : Label) (after : Process processor)
+        → length (after.memory.buffers id) ≡ length (now.memory.buffers id)
+        → Followed given id tags delays ghost (is_advance_of id label) after tags
+        → Follows label after
+    same_buffer label after same done_so _ retags =
+        subst (Followed given id tags delays ghost (is_advance_of id label) after)
+          (same_tags retags same) done_so
+
+    abbrev begun : Process processor
+    begun = record now { stable = assigned now.stable id now.mapped }
+
+    while_living : {task : Task processor} {label : Label} {after : Process processor}
+        → UserStep given.build.host now id task label after
+        → IsLiving given id (delays id) (slice_of ghost id) (now.stable id) task
+        → Follows label after
+    while_living (begins {start} no_service) it =
+        let settled =
+          settle given id (scene_of now tags) it.region it.spare it.code it.mir
+            (inside_of given id core it.is_in) it.awake it.obeys in
+        let sequel = sequel_of given id it.region settled.code settled.mir in
+        let registers = settled.has_registers ∙ it.has_registers in
+        let move : CodeMove given.build id it.region sequel it.spare settled.now =
+          subst (RealMove given.build id it.region sequel it.spare settled.now)
+            (ap given.build.host.kernel.service_at registers ∙ no_service) settled.move in
+        let rights = rights_for given id it.region it.spare sequel settled.now move in
+        let within : (stable : ℕ → Bool)
+            → AreWithin given rights stable
+            → IsExecuting given id (in_code settled.code) (slice_of settled.later id) stable start
+                [] =
+          λ _ is_stable. record {
+            region = it.region;
+            spare = it.spare;
+            now = settled.now;
+            code = settled.code;
+            mir = settled.mir;
+            is_in = settled.inside.is_in;
+            awake = settled.awake;
+            has_registers = registers;
+            has_delay = refl;
+            was_valid = valid_of given id settled.inside;
+            move = move;
+            replays = tt;
+            has_log = inr refl;
+            is_stable = is_stable;
+          } in
+        let is_mapped =
+          (move_alone given id settled.code settled.mir settled.now settled.awake move
+            settled.inside).is_mapped in
+        same_buffer other_step _ refl (
+          followed given id core false begun tags (executing start []) (in_code settled.code)
+            settled.moves settled.inside.books settled.inside.shared
+            (λ other differs. (refl, assigned_elsewhere now.stable id now.mapped other differs))
+            (λ _ away. away)
+            (living (
+              within (begun.stable id) (
+                subst (AreWithin given rights) (sym (assigned_here now.stable id now.mapped))
+                  is_mapped)))
+            (elim settled.same_rank [
+              | inl moved ↦ inl moved
+              | inr same ↦ inr (inr (elim it.has_delay [
+                | inl ranked ↦ inr (ap in_code same ∙ sym ranked, refl)
+                | inr is_new ↦ inl (subst (IsShorter given (in_code settled.code)) (sym is_new) tt)
+              ]))
+            ]))
+    while_living (enters {registers} {service} is_service) it =
+        let settled =
+          settle given id (scene_of now tags) it.region it.spare it.code it.mir
+            (inside_of given id core it.is_in) it.awake it.obeys in
+        let same_registers = settled.has_registers ∙ it.has_registers in
+        same_buffer (advancing id) _ refl (
+          followed given id core (eqb id id) now tags
+            (in_kernel registers (found_in (seen_by now.memory id) service) entered)
+            (in_service settled.code) settled.moves settled.inside.books settled.inside.shared
+            (λ _ _. (refl, refl)) (λ _ away. away)
+            (living (record {
+              region = it.region;
+              spare = it.spare;
+              now = settled.now;
+              code = settled.code;
+              mir = settled.mir;
+              is_in = settled.inside.is_in;
+              awake = settled.awake;
+              has_registers = same_registers;
+              has_delay = refl;
+              serves =
+                  serves_found {code = settled.code} {mir = settled.mir} settled.inside
+                    settled.awake service
+                    (ap given.build.host.kernel.service_at same_registers ∙ is_service)
+                    (subst
+                      (RealMove given.build id it.region
+                        (sequel_of given id it.region settled.code settled.mir) it.spare
+                        settled.now)
+                      (ap given.build.host.kernel.service_at same_registers ∙ is_service)
+                      settled.move);
+            }))
+            (elim settled.same_rank [
+              | inl moved ↦ inl moved
+              | inr same ↦ inr (inr (inl (elim it.has_delay [
+                | inl ranked ↦ subst (IsShorter given (in_service settled.code)) (sym ranked) same
+                | inr is_new ↦ subst (IsShorter given (in_service settled.code)) (sym is_new) tt
+              ])))
+            ]))
+    while_living (acts {start} {log} action can_act is_its_own) it = λ new_tags retags.
+        let alone = runs_alone given id it (scene_of now tags) ghost core.books core.shared refl in
+        let (is_plain, permits) =
+          is_its_own (own_rights given id it) alone.bytes
+            (may_be_alone alone (now.stable id) it.is_stable) in
+        let rights = rights_of given.build id (local_of it.region it.spare it.now) in
+        let may : Permits rights action =
+          elim it.move
+              as (λ move.
+                IsPlain (rights_for given id it.region it.spare _ it.now move)
+                → Permits (rights_for given id it.region it.spare _ it.now move) action
+                → Permits rights action) [ plainly _ ↦ λ _ same. same | _ ↦ λ never. absurd never ]
+            is_plain permits in
+        let inside = inside_of given id core it.is_in in
+        let laws = plain_of given id inside in
+        let changed =
+          changes_local given id inside (after_action now.memory id action) new_tags now.mapped
+            (replayed (action ∷ log) it.now.cpu.bytes)
+            (laws.on_action action new_tags may can_act retags) in
+        followed given id core false (with_action now id action) new_tags
+          (executing start (action ∷ log)) (delays id) changed.1 changed.2.books changed.2.shared
+          (λ _ _. (refl, refl)) (λ _ away. away)
+          (living (record {
+            region = it.region;
+            spare = it.spare;
+            now = it.now;
+            code = it.code;
+            mir = it.mir;
+            is_in = changed.2.is_in;
+            awake = ap (λ (world : World). naps_of id world.sleepers) changed.3 ∙ it.awake;
+            has_registers = it.has_registers;
+            has_delay = it.has_delay;
+            was_valid = it.was_valid;
+            move = it.move;
+            replays =
+                (λ address n found.
+                    sym (laws.sees address (may.0 address (ap is_some found)))
+                    ∙ can_act.finds address n found,
+                  it.replays);
+            has_log = inl is_plain;
+            is_stable = it.is_stable;
+          }))
+          (inr (inr (inr (refl, refl))))
+    while_living (retires last registers can_act may_retire) it = λ new_tags retags.
+        let alone = runs_alone given id it (scene_of now tags) ghost core.books core.shared refl in
+        let (permits, went) =
+          may_retire (own_rights given id it) alone.bytes
+            (may_be_alone alone (now.stable id) it.is_stable) in
+        elim (alone.retire last registers new_tags permits can_act retags
+          (went (replays_last given id alone last permits can_act))) [
+            | inl retired ↦
+                followed given id core (eqb id id) (with_action now id last) new_tags
+                  (ready registers) (in_code retired.code) retired.moves retired.inside.books
+                  retired.inside.shared (λ _ _. (refl, refl)) (λ _ away. away)
+                  (living (record {
+                    region = it.region;
+                    spare = retired.new_spare;
+                    now = retired.next;
+                    code = retired.code;
+                    mir = retired.mir;
+                    is_in = retired.inside.is_in;
+                    awake = retired.awake;
+                    has_registers = retired.has_registers;
+                    has_delay = inl refl;
+                    obeys = retired.obeys;
+                  }))
+                  (elim retired.gets_on [
+                    | inl moved ↦ inl moved
+                    | inr less ↦ inr (inr (inl
+                          (subst (IsShorter given (in_code retired.code)) (sym it.has_delay) less)))
+                  ])
+            | inr left ↦
+                followed given id core (eqb id id) (with_action now id last) new_tags
+                  (ready registers) (delays id) left.moves left.books left.shared
+                  (λ _ _. (refl, refl)) (λ _ away. away)
+                  (leaving left.value left.not_main left.found left.awake left.is_leaving)
+                  (inr (inl (left.not_main, left.value, left.found, left.awake)))
+          ]
+    while_living (resumes {after = registers} has_resumed) it =
+        let (_, woke, holding, is_up) = rouses (inside_of given id core it.is_in) in
+        let (later, freed, inside, same) = lets_go {state = it.now} it.held holding it.lets_go in
+        let awake = ap (λ (world : World). naps_of id world.sleepers) same ∙ is_up in
+        let (code, mir, is_shorter, obeys) = it.goes_on registers has_resumed in
+        same_buffer other_step _ refl (
+          followed given id core false now tags (ready registers) (in_code code)
+            (moves_then given id woke freed) inside.books inside.shared (λ _ _. (refl, refl))
+            (λ _ away. away)
+            (living (record {
+              region = it.region;
+              spare = it.spare;
+              now = with_registers given.build it.now registers;
+              code = code;
+              mir = mir;
+              is_in = record {
+                thread = inside.is_in.thread;
+                own = inside.is_in.own;
+                frames = inside.is_in.frames;
+                has_spare = inside.is_in.has_spare;
+              };
+              awake = awake;
+              has_registers = refl;
+              has_delay = inl refl;
+              obeys = obeys;
+            }))
+            (inr (inr (inl is_shorter))))
+    while_living leaves it = elim it.serves [ ]
+
+    mod _ (value : Value) (is_child : ¬ (id ≡ 0))
+        (has_ended : get_elem? ghost.threads id ≡ some (at_node (ret value) []))
+        (awake : IsAwake given id ghost) where
+      leaves_as : (label : Label) (after : Process processor) (task : Task processor)
+          → scene_of now tags ≡ scene_of after tags
+          → ((other : ThreadId)
+              → ¬ (other ≡ id)
+              → (after.tasks other ≡ now.tasks other) × (after.stable other ≡ now.stable other))
+          → IsLeaving given task
+          → Follows label (with_task after id task)
+      leaves_as label after task same others is_leaving =
+          same_buffer label (with_task after id task)
+            (ap (λ (it : Scene). length (it.real.buffers id)) (sym same))
+            (followed given id core (is_advance_of id label) after tags task (delays id)
+              (no_moves given id tags ghost)
+              (subst (λ (it : Scene). Books given it.count it.trace it.ledger ghost) same
+                core.books)
+              (subst (λ it. given.Shared (whole_of it ghost)) same core.shared) others
+              (subst (λ (it : Scene). StaysAway now.mapped now.leaving it.mapped it.leaving) same
+                λ _ away. away)
+              (leaving value is_child has_ended awake is_leaving)
+              (inr (inl (is_child, value, has_ended, awake))))
+
+      acts_idly : (label : Label) (action : Action) (task : Task processor)
+          → CanAct now.memory id action
+          → IsWithin (written_by action) (λ _. false)
+          → IsLeaving given task
+          → Follows label (with_task (with_action now id action) id task)
+      acts_idly label action task can_act is_idle is_leaving = λ new_tags retags.
+          let is_born : id < now.task_count =
+            subst (λ it. id < it) core.books.same_count
+              (index_in_bounds ghost.threads id _ has_ended) in
+          followed given id core (is_advance_of id label) (with_action now id action) new_tags task
+            (delays id) (no_moves given id tags ghost) core.books
+            (given.laws.on_idle_action (whole_of (scene_of now tags) ghost) id action new_tags
+              core.shared is_born is_idle can_act retags)
+            (λ _ _. (refl, refl)) (λ _ away. away)
+            (leaving value is_child has_ended awake is_leaving)
+            (inr (inl (is_child, value, has_ended, awake)))
+
+      keeps_to_image : (start : processor.Registers) (log : Log) (action : Action)
+          → IsLeaving given (executing start log)
+          → CanAct now.memory id action
+          → Permits (leaving_rights given) action
+          → IsLeaving given (executing start (action ∷ log))
+      keeps_to_image _ log action (is_leaving, no_service, replays, unchanged) can_act permits =
+          let finds : Holds bare_image (read_by action) = λ address n found.
+            sees_image (whole_of (scene_of now tags) ghost) core.shared address
+              (permits.0 address (ap is_some found))
+            ∙ can_act.finds address n found in
+          (is_leaving, no_service,
+            (subst (λ bytes. Holds bytes (read_by action)) (sym unchanged) finds, replays),
+            nothing_written (written_by action) (replayed log bare_image) permits.1 ∙ unchanged)
+
+      while_leaving : {task : Task processor} {label : Label} {after : Process processor}
+          → UserStep given.build.host now id task label after
+          → IsLeaving given task
+          → Follows label after
+      while_leaving (begins {start} no_service) it =
+          leaves_as other_step begun (executing start []) refl
+            (λ other differs. (refl, assigned_elsewhere now.stable id now.mapped other differs))
+            (it, no_service, tt, refl)
+      while_leaving (enters {registers} {service} is_service) it =
+          leaves_as (advancing id) now
+            (in_kernel registers (found_in (seen_by now.memory id) service) entered) refl
+            (λ _ _. (refl, refl))
+            (elim (given.protocol.keeps_leaving registers it) [
+              | inl is_end ↦
+                  ap (found_in (seen_by now.memory id))
+                    (some-injective service ends_thread (sym is_service ∙ is_end))
+              | inr runs ↦ absurd (none-ne-some service (sym runs.0 ∙ is_service))
+            ])
+      while_leaving (acts {start} {log} action can_act is_its_own) it =
+          let alone =
+            leaves_alone (whole_of (scene_of now tags) ghost) core.shared (now.stable id) start log
+              it in
+          let permits = (is_its_own (leaving_rights given) bare_image alone.0).1 in
+          acts_idly other_step action (executing start (action ∷ log)) can_act permits.1
+            (keeps_to_image start log action it can_act permits)
+      while_leaving (retires {start} {log} last registers can_act may_retire) it =
+          let alone =
+            leaves_alone (whole_of (scene_of now tags) ghost) core.shared (now.stable id) start log
+              it in
+          let (permits, went) = may_retire (leaving_rights given) bare_image alone.0 in
+          acts_idly (advancing id) last (ready registers) can_act permits.1
+            (alone.1 _ (went (keeps_to_image start log last it can_act permits).2))
+      while_leaving (resumes {after = registers} has_resumed) it =
+          leaves_as other_step now (ready registers) refl (λ _ _. (refl, refl))
+            (it.1 registers has_resumed)
+      while_leaving leaves _ = leaves_as other_step now absent refl (λ _ _. (refl, refl)) tt
+
+    is_present : {task : Task processor} {label : Label} {after : Process processor}
+        → UserStep given.build.host now id task label after
+        → ¬ (task ≡ absent)
+    is_present (begins _) never = grind_qf only never
+    is_present _ never = grind_qf only never
+
+    pub follows_user :
+        {task : Task processor} {label : Label} {after : Process processor} {new_tags : Tags}
+        → now.tasks id ≡ task
+        → UserStep given.build.host now id task label after
+        → Retags tags id
+            (length ghost.world.history.accesses)
+            (length (now.memory.buffers id))
+            (length (after.memory.buffers id))
+            new_tags
+        → Followed given id tags delays ghost (is_advance_of id label) after new_tags
+    follows_user {new_tags} is_task move retags = elim (core.behaves id) [
+      | living it ↦
+          while_living move
+            (subst (IsLiving given id (delays id) (slice_of ghost id) (now.stable id)) is_task it)
+            new_tags retags
+      | leaving value is_child has_ended awake it ↦
+          while_leaving value is_child has_ended awake move (subst (IsLeaving given) is_task it)
+            new_tags retags
+      | unborn _ _ _ _ is_absent _ ↦ absurd (is_present move (sym is_task ∙ is_absent))
+    ]

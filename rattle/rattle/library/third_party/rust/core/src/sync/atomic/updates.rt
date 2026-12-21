@@ -1,0 +1,236 @@
+// Modified by Anthropic, 2026-12-20
+// Modified by Jack Danger for Danger, 2026
+
+//! The methods that need only `load`, `exchange` and `fetch_add`.
+//!
+//! A partial one retries for as long as other threads write in between.
+
+use crate::intrinsics::{addr, wrapping_sub};
+use crate::marker::Unconditional;
+use crate::ptr;
+use super::{Atomic, Ordering};
+
+// ---- Every atomic
+
+macro_rules! every_atomic {
+    ($($T:ty = $default:expr $(, $Target:ident)?;)*) => {$(
+        impl$(<$Target>)? Atomic<$T> {
+            /// It never fails spuriously.
+            #[inline]
+            pub fn compare_exchange_weak(
+                &self,
+                current: $T,
+                new: $T,
+                success: Ordering,
+                failure: Ordering,
+            ) -> Result<$T, $T> {
+                self.compare_exchange(current, new, success, failure)
+            }
+
+            /// It panics only if calling or dropping `update` can.
+            #[partial]
+            pub fn fetch_update<F: FnMut($T) -> Option<$T> + Unconditional + Drop>(
+                &self,
+                set_order: Ordering,
+                fetch_order: Ordering,
+                mut update: F,
+            ) -> Result<$T, $T>
+                panics_only_if {
+                    ¬ (((f : _) (seen : _) → ¬ F-FnMut.call_mut-allows this-call f seen panic)
+                      × ((f : F) → ¬ F-Drop.drop-allows this-call f panic))
+                }
+            {
+                let mut seen = self.load(fetch_order);
+                while let Some(new) = update(seen) {
+                    match self.compare_exchange(seen, new, set_order, fetch_order) {
+                        Ok(old) => return Ok(old),
+                        Err(found) => seen = found,
+                    }
+                }
+                Err(seen)
+            }
+
+            /// Another name for `fetch_update`.
+            #[partial]
+            #[inline]
+            pub fn try_update<F: FnMut($T) -> Option<$T> + Unconditional + Drop>(
+                &self,
+                set_order: Ordering,
+                fetch_order: Ordering,
+                update: F,
+            ) -> Result<$T, $T>
+                panics_only_if {
+                    ¬ (((f : _) (seen : _) → ¬ F-FnMut.call_mut-allows this-call f seen panic)
+                      × ((f : F) → ¬ F-Drop.drop-allows this-call f panic))
+                }
+            {
+                self.fetch_update(set_order, fetch_order, update)
+            }
+        }
+
+        impl$(<$Target>)? Default for Atomic<$T> {
+            fn default() -> Self {
+                Self::new($default)
+            }
+        }
+
+        impl$(<$Target>)? From<$T> for Atomic<$T> {
+            fn from(value: $T) -> Self {
+                Self::new(value)
+            }
+        }
+    )*};
+}
+
+every_atomic! {
+    u8 = 0;
+    u16 = 0;
+    u32 = 0;
+    u64 = 0;
+    usize = 0;
+    i8 = 0;
+    i16 = 0;
+    i32 = 0;
+    i64 = 0;
+    isize = 0;
+    bool = false;
+    *mut T = ptr::null_mut(), T;
+}
+
+impl<T> Atomic<*mut T> {
+    /// It compares only the addresses.
+    #[inline]
+    pub fn compare_exchange(
+        &self,
+        current: *mut T,
+        new: *mut T,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<*mut T, *mut T>
+        spec rows { specs.atomic.IsOneComparison new-source.name success-source.name result-source.name }
+    {
+        // A failed exchange acquires unless `failure` is `Relaxed`, so only two relaxed orderings call
+        // `relaxed_exchange`.
+        let order = match failure {
+            Ordering::SeqCst => failure,
+            Ordering::Relaxed => success,
+            _ => match success {
+                Ordering::Relaxed => Ordering::AcqRel,
+                _ => success,
+            },
+        };
+        let found = self.exchange(current, new, order);
+        if same_address(found, current) {
+            return Ok(found);
+        }
+        Err(found)
+    }
+}
+
+#[inline]
+fn same_address<#[may_dangle] T>(one: *mut T, other: *mut T) -> bool
+    spec rows { specs.atomic.ComparesAddresses }
+{
+    addr(one) == addr(other)
+}
+
+// ---- Integers and `bool`
+
+/// Each method writes a function of what it finds, and of its operand.
+macro_rules! retrying {
+    ($T:ty; $($name:ident($old:ident, $operand:ident) = $new:expr;)*) => {
+        impl Atomic<$T> {$(
+            #[inline]
+            #[partial]
+            pub fn $name(&self, operand: $T, order: Ordering) -> $T
+                panics_only_if { ⊥ }
+            {
+                let $operand = operand;
+                let mut $old = self.load(Ordering::Relaxed);
+                loop {
+                    let found = self.exchange($old, $new, order);
+                    if found == $old {
+                        return found;
+                    }
+                    $old = found;
+                }
+            }
+        )*}
+    };
+}
+
+macro_rules! bits {
+    ($($T:ty),*) => {$(
+        impl Atomic<$T> {
+            #[inline]
+            pub fn compare_exchange(
+                &self,
+                current: $T,
+                new: $T,
+                success: Ordering,
+                failure: Ordering,
+            ) -> Result<$T, $T>
+                ensures { elim result [ Ok found ↦ found ≡ current | Err found ↦ ¬ (found ≡ current) ] }
+                spec rows { specs.atomic.IsOneComparison new-source.name success-source.name result-source.name }
+            {
+                // A failed exchange acquires unless `failure` is `Relaxed`, so only two relaxed orderings call
+                // `relaxed_exchange`.
+                let order = match failure {
+                    Ordering::SeqCst => failure,
+                    Ordering::Relaxed => success,
+                    _ => match success {
+                        Ordering::Relaxed => Ordering::AcqRel,
+                        _ => success,
+                    },
+                };
+                let found = self.exchange(current, new, order);
+                if found == current {
+                    return Ok(found);
+                }
+                Err(found)
+            }
+        }
+
+        retrying! {
+            $T;
+            fetch_and(old, mask) = old & mask;
+            fetch_nand(old, mask) = !(old & mask);
+            fetch_or(old, mask) = old | mask;
+            fetch_xor(old, mask) = old ^ mask;
+        }
+    )*};
+}
+
+bits!(bool);
+
+impl Atomic<bool> {
+    #[inline]
+    #[partial]
+    pub fn fetch_not(&self, order: Ordering) -> bool
+        panics_only_if { ⊥ }
+    {
+        self.fetch_xor(true, order)
+    }
+}
+
+macro_rules! integers {
+    ($($T:ty),*) => {$(
+        bits!($T);
+
+        retrying! {
+            $T;
+            fetch_max(old, value) = if old < value { value } else { old };
+            fetch_min(old, value) = if old < value { old } else { value };
+        }
+
+        impl Atomic<$T> {
+            /// It wraps on overflow.
+            #[inline]
+            pub fn fetch_sub(&self, amount: $T, order: Ordering) -> $T {
+                self.fetch_add(wrapping_sub(0, amount), order)
+            }
+        }
+    )*};
+}
+
+integers!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);

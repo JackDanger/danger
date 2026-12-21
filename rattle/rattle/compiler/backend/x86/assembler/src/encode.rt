@@ -1,0 +1,474 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Turns an instruction into bytes, as `specs/Encoding.antt` defines.
+
+ghost { use Rattle.assembler.specs.Encoding as spec };
+ghost { from Rattle.object.specs.Code use little_endian };
+
+use crate::fields::*;
+use crate::instruction::Instruction::*;
+use crate::instruction::Source::{Imm, Mem, Reg};
+use crate::instruction::Width::{Bits8, Bits16, Bits32, Bits64};
+use crate::instruction::{
+    Address, BitsOp, FloatOp, Instruction, LockedOp, Precision, Register, RelativeOp, Rounding,
+    ShiftOp, Width, Xmm,
+};
+
+// Each arm is one call, so this is small enough to inline, and a caller keeps only its own arm.
+#[inline(always)]
+pub fn encode(out: &mut Vec<u8>, instruction: Instruction)
+    ensures bytes { out.new ≡ out.old ++ spec.encode instruction }
+    ensures in_range { spec.InRange instruction }
+{
+    match instruction {
+        Mov(r, Reg(from)) => direct(out, REX_W, 0x8B, number(r), number(from)),
+        Mov(r, Mem(from)) => indirect(out, REX_W, 0x8B, number(r), from),
+        Mov(r, Imm(n)) => constant(out, r, sign_extended(n)),
+        MovAbs(r, n) => constant(out, r, n),
+        Lea(r, address) => indirect(out, REX_W, 0x8D, number(r), address),
+        LeaWide(r, n) => lea_wide(out, r, n),
+        Load(r, width, from) => load(out, r, width, from),
+        Store(width, to, r) => sized(out, width, 0x88, r, to),
+        ZeroExtend(r, width) => zero_extend(out, r, width),
+        SignExtend(r, width) => sign_extend(out, r, width),
+
+        Alu(op, r, Reg(from)) => direct(out, REX_W, alu_opcode(op), number(r), number(from)),
+        Alu(op, r, Mem(from)) => indirect(out, REX_W, alu_opcode(op), number(r), from),
+        Alu(op, r, Imm(n)) => immediate(out, 0x81, alu_code(op), r, n),
+        Imul(r, Reg(from)) => direct(out, REX_W, 0x0FAF, number(r), number(from)),
+        Imul(r, Mem(from)) => indirect(out, REX_W, 0x0FAF, number(r), from),
+        Imul(r, Imm(n)) => immediate(out, 0x69, number(r), r, n),
+        Cqo => head(out, REX_W, 0x99, 0, 0),
+        Mul(r) => direct(out, REX_W, 0xF7, 4, number(r)),
+        Div(r) => direct(out, REX_W, 0xF7, 6, number(r)),
+        Idiv(r) => direct(out, REX_W, 0xF7, 7, number(r)),
+        Shift(op, r) => direct(out, REX_W, 0xD3, shift_code(op), number(r)),
+        ShiftImm(op, r, count) => shift_by(out, op, r, count),
+        Rorx(r, count) => rorx(out, r, count),
+        Set(condition, r) => direct(
+            out,
+            byte_rex(r),
+            0x0F90 + condition_code(condition),
+            0,
+            number(r),
+        ),
+        Cmov(condition, r, from) => direct(
+            out,
+            REX_W,
+            0x0F40 + condition_code(condition),
+            number(r),
+            number(from),
+        ),
+        Bits(op, r, from) => bits(out, op, r, from),
+        Locked(op, width, address, r) => locked(out, op, width, address, r),
+
+        ToXmm(x, r) => prefixed(out, 0x66, REX_W, 0x0F6E, xmm_number(x), number(r)),
+        FromXmm(precision, r, x) => prefixed(
+            out,
+            0x66,
+            float_rex(precision),
+            0x0F7E,
+            xmm_number(x),
+            number(r),
+        ),
+        Float(op, precision, x, y) => float(out, op, precision, x, y),
+        MulAdd(precision, sum, x, y) => mul_add(out, precision, sum, x, y),
+        Ucomis(precision, x, y) => ucomis(out, precision, x, y),
+        IntToFloat(precision, x, r) => prefixed(
+            out,
+            float_prefix(precision),
+            REX_W,
+            0x0F2A,
+            xmm_number(x),
+            number(r),
+        ),
+        FloatToInt(precision, r, x) => prefixed(
+            out,
+            float_prefix(precision),
+            REX_W,
+            0x0F2C,
+            number(r),
+            xmm_number(x),
+        ),
+        FloatToFloat(to, x, y) => scalar(out, other(to), 0x0F5A, x, y),
+
+        LoadWide(from) => move_wide(out, 0x10, from),
+        StoreWide(to) => move_wide(out, 0x11, to),
+        EqualWide(with) => equal_wide(out, with),
+        SignsWide(r) => signs_wide(out, r),
+        SpreadWide(x) => spread_wide(out, x),
+        ClearHighHalves => out.extend_from_slice(&[0xC5, 0xF8, 0x77]),
+
+        Relative(op, distance) => relative(out, op, distance),
+        CallIndirect(r) => direct(out, NO_REX, 0xFF, 2, number(r)),
+        JumpIndirect(r) => direct(out, NO_REX, 0xFF, 4, number(r)),
+        Ret => head(out, NO_REX, 0xC3, 0, 0),
+        Ud2 => head(out, NO_REX, 0x0F0B, 0, 0),
+        Syscall => head(out, NO_REX, 0x0F05, 0, 0),
+        Pause => {
+            out.push(0xF3);
+            head(out, NO_REX, 0x90, 0, 0);
+        }
+    }
+}
+
+fn constant(out: &mut Vec<u8>, r: Register, n: u64)
+    ensures { out.new ≡ out.old ++ spec.constant r n }
+{
+    if n <= 0xFFFF_FFFF {
+        in_opcode(out, NO_REX, r);
+        four_bytes(out, n as u32);
+    } else if n >= 0xFFFF_FFFF_8000_0000 {
+        direct(out, REX_W, 0xC7, 0, number(r));
+        four_bytes(out, (n % (1 << 32)) as u32);
+    } else {
+        in_opcode(out, REX_W, r);
+        eight_bytes(out, n);
+    }
+}
+
+fn in_opcode(out: &mut Vec<u8>, rex: u8, r: Register)
+    requires { rex ≤ 0x48 }
+    ensures { out.new ≡ out.old ++ spec.in_opcode rex r }
+{
+    head(out, rex, 0xB8 + (number(r) % 8) as u16, 0, number(r));
+}
+
+fn lea_wide(out: &mut Vec<u8>, r: Register, n: u32)
+    ensures { out.new ≡ out.old ++ spec.lea_wide r n }
+{
+    if number(r) == 4 {
+        head(out, REX_W, 0x8D, 4, 4);
+        memory(out, 4, 4, n);
+    } else {
+        lea_wide_opcode(out, r);
+        four_bytes(out, n);
+    }
+}
+
+/// Writes the part of a `LeaWide` that comes before its number, unless the register is `rsp`.
+fn lea_wide_opcode(out: &mut Vec<u8>, r: Register)
+    ensures { out.new ≡ out.old ++ spec.lea_wide_opcode r }
+{
+    let r = number(r);
+    out.extend_from_slice(&[REX_W + r / 8 * 6, 0x8D, modrm(0, r, 4), modrm(0, r, 5)]);
+}
+
+fn load(out: &mut Vec<u8>, r: Register, width: Width, from: Address)
+    ensures { out.new ≡ out.old ++ spec.load r width from }
+{
+    match width {
+        Bits8 => indirect(out, NO_REX, 0x0FB6, number(r), from),
+        Bits16 => indirect(out, NO_REX, 0x0FB7, number(r), from),
+        Bits32 => indirect(out, NO_REX, 0x8B, number(r), from),
+        Bits64 => indirect(out, REX_W, 0x8B, number(r), from),
+    }
+}
+
+/// `opcode` is the one for bytes, and the wider forms have the next.
+#[inline]
+fn sized(out: &mut Vec<u8>, width: Width, opcode: u16, r: Register, address: Address)
+    requires { opcode < 0x0FFF }
+    ensures { out.new ≡ out.old ++ spec.sized width opcode r address }
+{
+    match width {
+        Bits8 => indirect(out, byte_rex(r), opcode, number(r), address),
+        Bits16 => {
+            out.push(0x66);
+            indirect(out, NO_REX, opcode + 1, number(r), address);
+        }
+        Bits32 => indirect(out, NO_REX, opcode + 1, number(r), address),
+        Bits64 => indirect(out, REX_W, opcode + 1, number(r), address),
+    }
+}
+
+fn zero_extend(out: &mut Vec<u8>, r: Register, width: Width)
+    ensures { out.new ≡ out.old ++ spec.zero_extension r width }
+{
+    match width {
+        Bits8 => direct(out, byte_rex(r), 0x0FB6, number(r), number(r)),
+        Bits16 => direct(out, NO_REX, 0x0FB7, number(r), number(r)),
+        Bits32 => direct(out, NO_REX, 0x8B, number(r), number(r)),
+        Bits64 => direct(out, REX_W, 0x8B, number(r), number(r)),
+    }
+}
+
+fn sign_extend(out: &mut Vec<u8>, r: Register, width: Width)
+    ensures { out.new ≡ out.old ++ spec.sign_extension r width }
+{
+    match width {
+        Bits8 => direct(out, REX_W, 0x0FBE, number(r), number(r)),
+        Bits16 => direct(out, REX_W, 0x0FBF, number(r), number(r)),
+        Bits32 => direct(out, REX_W, 0x63, number(r), number(r)),
+        Bits64 => direct(out, REX_W, 0x8B, number(r), number(r)),
+    }
+}
+
+/// `opcode` takes four bytes of immediate, and `opcode + 2` takes one.
+fn immediate(out: &mut Vec<u8>, opcode: u16, reg: u8, r: Register, n: i32)
+    requires { (opcode < 0xFE) × (reg < 16) }
+    ensures { out.new ≡ out.old ++ spec.immediate opcode reg r (spec.low_bits n) }
+{
+    let pattern = low_bits(n);
+
+    if is_short(pattern) {
+        direct(out, REX_W, opcode + 2, reg, number(r));
+        out.push((pattern % 256) as u8);
+    } else {
+        direct(out, REX_W, opcode, reg, number(r));
+        four_bytes(out, pattern);
+    }
+}
+
+fn shift_by(out: &mut Vec<u8>, op: ShiftOp, r: Register, count: u8)
+    ensures { out.new ≡ out.old ++ spec.shift_by op r count }
+{
+    direct(out, REX_W, 0xC1, shift_code(op), number(r));
+    out.push(count);
+}
+
+fn rorx(out: &mut Vec<u8>, r: Register, count: u8)
+    ensures { out.new ≡ out.old ++ spec.rorx r count }
+{
+    let r = number(r);
+    out.extend_from_slice(&[0xC4, 0xE3 - r / 8 * 0xA0, 0xFB, 0xF0, modrm(3, r, r), count]);
+}
+
+fn bits(out: &mut Vec<u8>, op: BitsOp, r: Register, from: Register)
+    ensures { out.new ≡ out.old ++ spec.bits op r from }
+{
+    match op {
+        BitsOp::Popcnt => prefixed(out, 0xF3, REX_W, 0x0FB8, number(r), number(from)),
+        BitsOp::Lzcnt => prefixed(out, 0xF3, REX_W, 0x0FBD, number(r), number(from)),
+        BitsOp::Tzcnt => prefixed(out, 0xF3, REX_W, 0x0FBC, number(r), number(from)),
+    }
+}
+
+fn locked(out: &mut Vec<u8>, op: LockedOp, width: Width, address: Address, r: Register)
+    ensures { out.new ≡ out.old ++ spec.locked op width address r }
+{
+    match op {
+        // `xchg` locks without the prefix.
+        LockedOp::Swap => sized(out, width, 0x86, r, address),
+        LockedOp::Add => {
+            out.push(0xF0);
+            sized(out, width, 0x0FC0, r, address);
+        }
+        LockedOp::CompareSwap => {
+            out.push(0xF0);
+            sized(out, width, 0x0FB0, r, address);
+        }
+    }
+}
+
+fn float(out: &mut Vec<u8>, op: FloatOp, precision: Precision, x: Xmm, y: Xmm)
+    ensures { out.new ≡ out.old ++ spec.float op precision x y }
+{
+    match op {
+        FloatOp::Add => scalar(out, precision, 0x0F58, x, y),
+        FloatOp::Sub => scalar(out, precision, 0x0F5C, x, y),
+        FloatOp::Mul => scalar(out, precision, 0x0F59, x, y),
+        FloatOp::Div => scalar(out, precision, 0x0F5E, x, y),
+        FloatOp::Sqrt => scalar(out, precision, 0x0F51, x, y),
+        FloatOp::Round(rounding) => round(out, rounding, precision, x, y),
+    }
+}
+
+fn scalar(out: &mut Vec<u8>, precision: Precision, opcode: u16, x: Xmm, y: Xmm)
+    ensures { out.new ≡ out.old ++ spec.scalar precision opcode x y }
+{
+    prefixed(
+        out,
+        float_prefix(precision),
+        NO_REX,
+        opcode,
+        xmm_number(x),
+        xmm_number(y),
+    );
+}
+
+fn mul_add(out: &mut Vec<u8>, precision: Precision, sum: Xmm, x: Xmm, y: Xmm)
+    ensures { out.new ≡ out.old ++ spec.mul_add precision sum x y }
+{
+    let operands = modrm(3, xmm_number(sum), xmm_number(y));
+    out.extend_from_slice(&[0xC4, 0xE2, vex_byte(precision, x), 0xB9, operands]);
+}
+
+fn move_wide(out: &mut Vec<u8>, opcode: u8, address: Address)
+    ensures { out.new ≡ out.old ++ spec.move_wide opcode address }
+{
+    let base = number(address.base);
+    if base < 8 {
+        out.extend_from_slice(&[0xC5, 0x7C, opcode]);
+    } else {
+        out.extend_from_slice(&[0xC4, 0x41, 0x7C, opcode]);
+    }
+    memory(out, 15, base, low_bits(address.offset));
+}
+
+fn equal_wide(out: &mut Vec<u8>, address: Address)
+    ensures { out.new ≡ out.old ++ spec.equal_wide address }
+{
+    let base = number(address.base);
+    let second = if base < 8 { 0x62 } else { 0x42 };
+    out.extend_from_slice(&[0xC4, second, 0x05, 0x29]);
+    memory(out, 15, base, low_bits(address.offset));
+}
+
+fn signs_wide(out: &mut Vec<u8>, r: Register)
+    ensures { out.new ≡ out.old ++ spec.signs_wide r }
+{
+    let second = if number(r) < 8 { 0xC1 } else { 0x41 };
+    out.extend_from_slice(&[0xC4, second, 0x7D, 0x50, modrm(3, number(r), 15)]);
+}
+
+fn spread_wide(out: &mut Vec<u8>, x: Xmm)
+    ensures { out.new ≡ out.old ++ spec.spread_wide x }
+{
+    out.extend_from_slice(&[0xC4, 0x62, 0x7D, 0x59, modrm(3, 15, xmm_number(x))]);
+}
+
+fn round(out: &mut Vec<u8>, rounding: Rounding, precision: Precision, x: Xmm, y: Xmm)
+    ensures { out.new ≡ out.old ++ spec.round rounding precision x y }
+{
+    let operands = modrm(3, xmm_number(x), xmm_number(y));
+    out.extend_from_slice(&[
+        0x66,
+        0x0F,
+        0x3A,
+        round_opcode(precision),
+        operands,
+        rounding_code(rounding),
+    ]);
+}
+
+fn ucomis(out: &mut Vec<u8>, precision: Precision, x: Xmm, y: Xmm)
+    ensures { out.new ≡ out.old ++ spec.ucomis precision x y }
+{
+    match precision {
+        Precision::Single => direct(out, NO_REX, 0x0F2E, xmm_number(x), xmm_number(y)),
+        Precision::Double => prefixed(out, 0x66, NO_REX, 0x0F2E, xmm_number(x), xmm_number(y)),
+    }
+}
+
+fn relative(out: &mut Vec<u8>, op: RelativeOp, distance: u32)
+    ensures { out.new ≡ out.old ++ spec.relative op distance }
+{
+    relative_opcode(out, op);
+    four_bytes(out, distance);
+}
+
+/// Writes the part of a relative instruction that comes before its distance.
+pub fn relative_opcode(out: &mut Vec<u8>, op: RelativeOp)
+    ensures { out.new ≡ out.old ++ spec.relative_opcode op }
+{
+    match op {
+        RelativeOp::Jump => head(out, NO_REX, 0xE9, 0, 0),
+        RelativeOp::JumpIf(condition) => {
+            head(out, NO_REX, 0x0F80 + condition_code(condition), 0, 0)
+        }
+        RelativeOp::Call => head(out, NO_REX, 0xE8, 0, 0),
+        RelativeOp::LoadAddress(r) => {
+            head(out, REX_W, 0x8D, number(r), 0);
+            out.push(modrm(0, number(r), 5));
+        }
+    }
+}
+
+fn prefixed(out: &mut Vec<u8>, prefix: u8, rex: u8, opcode: u16, reg: u8, rm: u8)
+    requires { (rex ≤ 0x48) × (reg < 16) × (rm < 16) }
+    ensures { out.new ≡ out.old ++ spec.prefixed prefix rex opcode reg rm }
+{
+    out.push(prefix);
+    direct(out, rex, opcode, reg, rm);
+}
+
+fn direct(out: &mut Vec<u8>, rex: u8, opcode: u16, reg: u8, rm: u8)
+    requires { (rex ≤ 0x48) × (reg < 16) × (rm < 16) }
+    ensures { out.new ≡ out.old ++ spec.direct rex opcode reg rm }
+{
+    head(out, rex, opcode, reg, rm);
+    out.push(modrm(3, reg, rm));
+}
+
+#[inline(always)]
+fn indirect(out: &mut Vec<u8>, rex: u8, opcode: u16, reg: u8, address: Address)
+    requires { (rex ≤ 0x48) × (reg < 16) }
+    ensures { out.new ≡ out.old ++ spec.indirect rex opcode reg address }
+{
+    head(out, rex, opcode, reg, number(address.base));
+    memory(out, reg, number(address.base), low_bits(address.offset));
+}
+
+#[inline(always)]
+fn memory(out: &mut Vec<u8>, reg: u8, base: u8, offset: u32)
+    ensures { out.new ≡ out.old ++ spec.memory reg base offset }
+{
+    if offset == 0 && base % 8 != 5 {
+        based(out, 0, reg, base);
+    } else if is_short(offset) {
+        based(out, 1, reg, base);
+        out.push((offset % 256) as u8);
+    } else {
+        based(out, 2, reg, base);
+        four_bytes(out, offset);
+    }
+}
+
+#[inline(always)]
+fn based(out: &mut Vec<u8>, mode: u8, reg: u8, base: u8)
+    requires { mode < 4 }
+    ensures { out.new ≡ out.old ++ spec.based mode reg base }
+{
+    out.push(modrm(mode, reg, base));
+
+    if base % 8 == 4 {
+        out.push(0x24);
+    }
+}
+
+#[inline(always)]
+fn head(out: &mut Vec<u8>, rex: u8, opcode: u16, reg: u8, rm: u8)
+    requires { (rex ≤ 0x48) × (reg < 16) × (rm < 16) }
+    ensures { out.new ≡ out.old ++ spec.head rex opcode reg rm }
+{
+    rex_prefix(out, rex, reg / 8 * 4 + rm / 8);
+    opcode_bytes(out, opcode);
+}
+
+#[inline(always)]
+fn rex_prefix(out: &mut Vec<u8>, rex: u8, high_bits: u8)
+    requires { (rex ≤ 0x48) × (high_bits < 8) }
+    ensures { out.new ≡ out.old ++ spec.rex_prefix rex high_bits }
+{
+    if rex != NO_REX {
+        out.push(rex + high_bits);
+    } else if high_bits != 0 {
+        out.push(REX + high_bits);
+    }
+}
+
+#[inline(always)]
+fn opcode_bytes(out: &mut Vec<u8>, opcode: u16)
+    ensures { out.new ≡ out.old ++ spec.opcode_bytes opcode }
+{
+    if opcode > 0xFF {
+        out.extend_from_slice(&[0x0F, (opcode % 256) as u8]);
+    } else {
+        out.push((opcode % 256) as u8);
+    }
+}
+
+#[inline(always)]
+pub fn four_bytes(out: &mut Vec<u8>, n: u32)
+    ensures { out.new ≡ out.old ++ little_endian 4 n }
+{
+    out.extend_from_slice(&n.to_le_bytes());
+}
+
+fn eight_bytes(out: &mut Vec<u8>, n: u64)
+    ensures { out.new ≡ out.old ++ little_endian 8 n }
+{
+    out.extend_from_slice(&n.to_le_bytes());
+}

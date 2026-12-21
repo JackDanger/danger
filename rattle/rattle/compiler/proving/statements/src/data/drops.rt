@@ -1,0 +1,401 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which derived drops go by their fields, and which of those fields matter.
+
+mod claims;
+
+use crate::clauses::has_attribute;
+use crate::data::derived::cycles::holds;
+use crate::data::{built_in, described_type};
+use crate::stating::Located;
+use crate::{Summaries, Summary};
+use base::ItemId;
+pub(crate) use claims::define_by_fields;
+use std::collections::{BTreeMap, BTreeSet};
+use types::{
+    Access, ClosedItems, DataRef, Head, HeadRef, ItemRef, KindRef, LangItem, Origin, ParameterRef,
+    ProofView, TraitImplRef, TypeRef,
+};
+
+/// The positions of a variant, and of a field in it.
+pub type FieldAt = (usize, usize);
+
+/// What a derived drop says of its type's fields.
+#[derive(Clone, Drop)]
+pub struct ByFields {
+    /// Its `dropped` is the product of these fields'.
+    pub shown: Vec<FieldAt>,
+    /// It ends if these fields' drops do, and panics only if one of them does.
+    pub counted: Vec<FieldAt>,
+    /// Its `dropped` has a parameter's in it.
+    pub passes_on: bool,
+}
+
+/// What dropping a type may call.
+#[derive(Clone, Copy)]
+struct Calls {
+    bound: bool,
+    /// A drop that ends or panics only for some values.
+    conditional: bool,
+    /// Any other that gives less than `#[total]` would.
+    unmarked: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Derived<'a> {
+    it: TraitImplRef<'a>,
+    ty: DataRef<'a>,
+    has_own_mark: bool,
+}
+
+/// The crate's derived drops that can go by fields, and the impl of `Drop` that each type has.
+#[derive(Drop)]
+pub(crate) struct Drops<'a> {
+    derived: Vec<Derived<'a>>,
+    by_type: BTreeMap<ItemId, TraitImplRef<'a>>,
+}
+
+impl ByFields {
+    pub(crate) fn none() -> Self {
+        ByFields {
+            shown: Vec::new(),
+            counted: Vec::new(),
+            passes_on: false,
+        }
+    }
+}
+
+impl<'a> Drops<'a> {
+    pub(crate) fn find(items: ClosedItems<'a>, all: &[Located<'a>]) -> Self {
+        let (mut derived, mut by_type) = (Vec::new(), BTreeMap::new());
+        for item in items.all() {
+            if let Some((it, ty)) = as_drop(item) {
+                by_type.insert(ty.id(), it);
+            }
+        }
+
+        let described = described_types(all);
+        for located in all {
+            if let Some((it, ty)) = as_drop(located.item)
+                && it.implementation.get().origin() == Origin::Derived
+                && shows_its_fields(ty, &described)
+            {
+                let syntax = Some(located.syntax);
+                let has_own_mark = has_attribute(syntax, "total")
+                    || has_attribute(syntax, "never_panics")
+                    || has_attribute(syntax, "partial");
+                derived.push(Derived {
+                    it,
+                    ty,
+                    has_own_mark,
+                });
+            }
+        }
+        Drops { derived, by_type }
+    }
+
+    /// A field's conditions become its owner's, in place of the crate's mark.
+    pub(crate) fn pass_on_conditions(&self, summaries: &mut Summaries) {
+        let mut has_changed = true;
+        while has_changed {
+            has_changed = false;
+            for &derived in &self.derived {
+                let (counted, calls) = self.counted(derived.ty, true, summaries);
+                if calls.conditional && !calls.unmarked && !derived.has_own_mark {
+                    has_changed = count(derived, counted, false, summaries) || has_changed;
+                }
+            }
+        }
+    }
+
+    /// These only add to what a drop promised.
+    pub(crate) fn add_promises(&self, summaries: &mut Summaries) {
+        let mut has_changed = true;
+        while has_changed {
+            has_changed = false;
+            for &derived in &self.derived {
+                let (counted, calls) = self.counted(derived.ty, false, summaries);
+                if !calls.conditional
+                    && !calls.unmarked
+                    && matches!(method_of(derived.it, summaries), Some(it) if it.is_marked_total)
+                    && self.has_one_by_value(derived.ty, summaries)
+                {
+                    has_changed = count(derived, counted, true, summaries) || has_changed;
+                }
+                has_changed = self.show(derived, summaries) || has_changed;
+            }
+        }
+    }
+
+    /// A type's arguments may lead to calls that this misses. So unless a mark says that they all end,
+    /// any field with arguments counts.
+    fn counted(
+        &self,
+        ty: DataRef<'a>,
+        lacks_mark: bool,
+        summaries: &Summaries,
+    ) -> (Vec<FieldAt>, Calls) {
+        let (mut counted, mut all) = (Vec::new(), Calls::nothing());
+        for &(at, field) in &fields_of(ty) {
+            let calls = self.calls(field, summaries);
+            let has_arguments = field.children().len() > 0
+                && (self.impl_for(field).is_some()
+                    || matches!(field.head(), Head::Array | Head::Tuple));
+            if calls.bound || calls.conditional || lacks_mark && has_arguments {
+                counted.push(at);
+            }
+            all.conditional = all.conditional || calls.conditional;
+            all.unmarked = all.unmarked || calls.unmarked;
+        }
+        (counted, all)
+    }
+
+    fn calls(&self, whole: TypeRef<'a>, summaries: &Summaries) -> Calls {
+        let (mut calls, mut pending) = (Calls::nothing(), vec![whole]);
+        while let Some(ty) = pending.pop() {
+            if let Some(it) = self.impl_for(ty) {
+                match method_of(it, summaries) {
+                    Some(method) if method.keeps_defaults => {}
+                    Some(method) if goes_by_value(it, method) => calls.conditional = true,
+                    Some(method) if method.is_marked_total && !method.has_guarantees => {}
+                    _ => calls.unmarked = true,
+                }
+                if has_a_bound(it) {
+                    push_types(&mut pending, ty);
+                }
+            } else if matches!(ty.head(), Head::Array | Head::Tuple) {
+                push_types(&mut pending, ty);
+            } else {
+                calls.bound = calls.bound || is_generic(ty);
+                calls.unmarked = calls.unmarked || ty.head() == Head::Dyn;
+            }
+        }
+        calls
+    }
+
+    /// A `Vec<T>` asks about every `T`, so going by that field would gain nothing.
+    fn has_one_by_value(&self, ty: DataRef<'a>, summaries: &Summaries) -> bool {
+        for &(_, field) in &fields_of(ty) {
+            let is_by_value = match self.impl_for(field) {
+                Some(it) =>
+                    matches!(method_of(it, summaries), Some(method) if goes_by_value(it, method)),
+                None => field.head() != Head::Array,
+            };
+            if is_by_value && self.calls(field, summaries).bound {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns whether that is new. The impl has a summary if it passes on a parameter's `dropped`.
+    fn show(&self, derived: Derived<'a>, summaries: &mut Summaries) -> bool {
+        let id = derived.it.implementation.id();
+        let (mut by_fields, mut shown, mut passes_on) = (
+            summaries.by_fields(id),
+            Vec::new(),
+            false,
+        );
+        for &(at, field) in &fields_of(derived.ty) {
+            let by_bound = self.shows_a_bound(field, summaries);
+            let ends_a_loan = field.head() == Head::Reference(Access::Unique)
+                && !matches!(field.lifetimes(), [types::Lifetime::Static]);
+            if by_bound || ends_a_loan {
+                shown.push(at);
+            }
+            passes_on = passes_on || by_bound;
+        }
+        if shown.len() <= by_fields.shown.len()
+            || claims::may_skip_a_drop(derived.it, summaries)
+            || !claims::can_state(derived.it, derived.ty, &shown, summaries)
+        {
+            return false;
+        }
+
+        by_fields.shown = shown;
+        by_fields.passes_on = passes_on;
+        if passes_on {
+            summaries.insert(id, Summary::of_trait(Vec::new()));
+        }
+        summaries.set_by_fields(id, by_fields);
+        true
+    }
+
+    /// Whether a field's `dropped` has a bound's in it. Dropping the field is then a call, which shows that.
+    fn shows_a_bound(&self, field: TypeRef<'a>, summaries: &Summaries) -> bool {
+        let mut pending = vec![field];
+        while let Some(ty) = pending.pop() {
+            if is_generic(ty) {
+                return true;
+            }
+            let passes_on = match self.impl_for(ty) {
+                Some(it) => has_a_bound(it) && gives_dropped(it, field.item().krate(), summaries),
+                None => matches!(ty.head(), Head::Array | Head::Tuple),
+            };
+            if passes_on {
+                push_types(&mut pending, ty);
+            }
+        }
+        false
+    }
+
+    fn impl_for(&self, ty: TypeRef<'a>) -> Option<TraitImplRef<'a>> {
+        match ty.head() {
+            Head::Named(id) => self.by_type.get(&id).copied(),
+            _ => None,
+        }
+    }
+}
+
+impl Calls {
+    fn nothing() -> Self {
+        Calls {
+            bound: false,
+            conditional: false,
+            unmarked: false,
+        }
+    }
+}
+
+/// Gives a drop the guarantees of these fields, and returns whether that is new. A type with an invariant
+/// keeps its marks instead, since that may make up for its fields' conditions.
+fn count(
+    Derived { it, ty, .. }: Derived<'_>,
+    counted: Vec<FieldAt>,
+    keeps_marks: bool,
+    summaries: &mut Summaries,
+) -> bool {
+    let (id, Some(mut method)) = (it.implementation.id(), method_of(it, summaries).cloned()) else {
+        return false;
+    };
+    let mut by_fields = summaries.by_fields(id);
+    let has_others = method.has_guarantees && by_fields.counted.is_empty();
+    if has_others
+        || ty.get().proof_view() != ProofView::Plain
+        || method.is_unconfined
+        || counted.len() <= by_fields.counted.len()
+        || !claims::can_state(it, ty, &counted, summaries)
+    {
+        return false;
+    }
+
+    method.is_marked_total = true;
+    method.may_be_total = true;
+    method.never_panics = true;
+    method.has_guarantees = true;
+    method.keeps_defaults = keeps_marks;
+    summaries.insert(id.child("drop"), method);
+
+    by_fields.counted = counted;
+    summaries.set_by_fields(id, by_fields);
+    true
+}
+
+fn as_drop<'a>(item: ItemRef<'a>) -> Option<(TraitImplRef<'a>, DataRef<'a>)> {
+    if let KindRef::Impl(implementation) = &item.kind()
+        && let Some(it) = implementation.with_trait()
+        && it.bound.of.item().lang() == Some(LangItem::Drop)
+        && let HeadRef::Named(ty) = it.bound.subject.head_ref()
+    {
+        return Some((it, ty));
+    }
+    None
+}
+
+/// Those that have a model or an `impl Owns`.
+fn described_types(all: &[Located<'_>]) -> BTreeSet<ItemId> {
+    let mut described = BTreeSet::new();
+    for located in all {
+        if let KindRef::Impl(it) = &located.item.kind()
+            && let Some(ty) = described_type(*it)
+        {
+            described.insert(ty.id());
+        }
+    }
+    described
+}
+
+/// A description hides the fields, and a claim can't cite itself.
+fn shows_its_fields(ty: DataRef<'_>, described: &BTreeSet<ItemId>) -> bool {
+    ty.get().origin() == Origin::Written
+        && !described.contains(&ty.id())
+        && (ty.get().proof_view() == ProofView::Plain || opens_unaided(ty))
+        && built_in(ty.item().lang()).is_none()
+        && !holds(ty, ty)
+}
+
+/// Whether a proof can go under its invariant with nothing from the author. A type parameter may take
+/// `X-is_parametric`, and a `pin` field a whole proof.
+fn opens_unaided(ty: DataRef<'_>) -> bool {
+    for parameter in &ty.item().parameters() {
+        if matches!(parameter, ParameterRef::Type(_)) {
+            return false;
+        }
+    }
+    ty.get().pin_fields().is_empty()
+}
+
+fn method_of<'s>(it: TraitImplRef<'_>, summaries: &'s Summaries) -> Option<&'s Summary> {
+    summaries.find(it.implementation.id().child("drop"))
+}
+
+fn gives_dropped(it: TraitImplRef<'_>, krate: &str, summaries: &Summaries) -> bool {
+    let id = it.implementation.id();
+    match it.implementation.get().origin() {
+        // The theorem step starts with the crate's own summaries, and has to state what the contracts step did.
+        Origin::Derived if it.implementation.item().krate() == krate => summaries
+            .by_fields(id)
+            .passes_on,
+        Origin::Derived => summaries.find(id).is_some(),
+        _ => !summaries.keeps_default(id, "dropped"),
+    }
+}
+
+/// A wrong guess only changes which drops go by their fields.
+fn goes_by_value(it: TraitImplRef<'_>, method: &Summary) -> bool {
+    for wording in &method.wordings {
+        let part = wording.part.as_str();
+        if (part == "total_if" || part == "panics_only_if")
+            && crate::clauses::reads(wording.text.as_str(), "self")
+        {
+            return true;
+        }
+    }
+    method.has_guarantees && it.implementation.get().origin() == Origin::Derived
+}
+
+fn has_a_bound(it: TraitImplRef<'_>) -> bool {
+    for parameter in &it.implementation.item().parameters() {
+        if matches!(parameter, ParameterRef::Witness(bound) if !bound.of.get().is_marker()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_generic(ty: TypeRef<'_>) -> bool {
+    matches!(ty.head(), Head::Parameter(_) | Head::Part(_))
+}
+
+/// Those of its arguments that aren't a constant or a bound's witness.
+fn push_types<'a>(pending: &mut Vec<TypeRef<'a>>, ty: TypeRef<'a>) {
+    let parameters = ty.item().parameters();
+    for child in ty.children() {
+        let is_other = matches!(child.head(), Head::Parameter(index)
+            if !matches!(parameters.get(index as usize), Some(ParameterRef::Type(_))));
+        if !is_other {
+            pending.push(child);
+        }
+    }
+}
+
+fn fields_of<'a>(ty: DataRef<'a>) -> Vec<(FieldAt, TypeRef<'a>)> {
+    let mut all = Vec::new();
+    for (variant, (_, fields)) in ty.variants_with_fields().iter().enumerate() {
+        for (index, (_, field)) in fields.iter().enumerate() {
+            all.push(((variant, index), *field));
+        }
+    }
+    all
+}

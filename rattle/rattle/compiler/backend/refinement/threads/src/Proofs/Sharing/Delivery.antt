@@ -1,0 +1,321 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A thread uses no page that only another thread knows of.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Request, RequestAnswer, on_world, wait
+from RattleFunction.Agreement use has_byte, is_visible
+from RattleFunction.Operations use IsAtomic, IsShared, at_builtin, is_atomic, is_fence
+from RattleFunction.Processor use Access, Processor, atomic, in_cache, updates
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_equality, by_test
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Value use BlockId, Pointer
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMemory.Memory use Block, ThreadId, pages
+from RattleThreads.Buffers use lets_read, lets_write
+from RattleThreads.Build use Build, in_slots, setting_of
+from RattleThreads.Kernel use whole_pages
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Atomics use shared_on_atomic
+from RattleThreads.Proofs.Sharing.Blocks use becomes_place, block_at, block_found_at, some_has
+from RattleThreads.Proofs.Sharing.Clear use aimed_is_real, shared_on_wait
+from RattleThreads.Proofs.Sharing.Invariant use Global, Present, Shared, global_of
+from RattleThreads.Proofs.Sharing.Rights use
+    MayLoad, from_constant, from_held, from_outside, from_private, may_load, may_store,
+    really_private, store_is_alone
+from RattleThreads.Proofs.Sharing.Space use
+    Owner, byte_is_not_aside, byte_of, is_aside, lies_as, of_local, of_pages, of_stack, of_static,
+    pages_of, spare_of, stack_owner
+from RattleThreads.Proofs.Sharing.Words use
+    access_fits, aimed_has, atomic_loads, divisor_is_positive, load_aims, wait_loads
+from RattleThreads.Proofs.SharingLaws use
+    Agrees, HasGot, HoldsMapping, IsDefined, Local, NoOtherGot, Whole, as_mapping, as_spare,
+    pages_for, rights_of
+from RattleThreads.Runs use is_update
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev is_paged : Owner → Bool
+is_paged = elim [ pages_of _ ↦ true | spare_of _ ↦ true | _ ↦ false ]
+
+in_some_access : (accesses : List History.Access) (block : BlockId) (address : ℕ)
+    → any
+        (λ (it : History.Access).
+          it.writes && (eqb it.location.block block && in_range it.location.addresses address))
+        accesses
+      ≡ true
+    → (any (λ (it : History.Access). in_range it.location.addresses address) accesses ≡ true)
+      × (any (λ (it : History.Access). it.writes && in_range it.location.addresses address) accesses
+          ≡ true)
+in_some_access accesses _ address found =
+    let (index, it, is_there, passes) = any_found _ accesses found in
+    (any_at _ accesses index it is_there (grind_qf only passes),
+      any_at _ accesses index it is_there (grind_qf only passes))
+
+update_reads : (access : Access) (address : ℕ)
+    → is_update (atomic access) ≡ true
+    → lets_write (atomic access) address ≡ true
+    → lets_read (atomic access) address ≡ true
+update_reads (updates _) _ _ may = may
+update_reads _ _ never _ = absurd (false≢true never)
+
+mod _ {processor : Processor} (build : Build processor) (whole : Whole processor)
+    (shared : Shared build whole) where
+  abbrev g : Global processor
+  g = global_of whole shared.ghost
+
+  mod _ {other : ThreadId} {theirs : Local processor} (present : Present build g other theirs)
+      {block : BlockId} {part : Range} (holds : HoldsMapping theirs block part) where
+    is_pictured : (address : ℕ)
+        → in_range part address ≡ true
+        → has_byte address (block_at theirs.memory block) ≡ true
+    is_pictured address inside =
+        ap (has_byte address) (block_found_at theirs.memory block holds.has_block)
+        ∙ grind_qf only (inside, holds.is_low)
+
+    same_place :
+        ((block_at g.memory block).kind ≡ pages) × ((block_at g.memory block).addresses ≡ part)
+    same_place =
+        let pictured = block_found_at theirs.memory block holds.has_block in
+        let setting = setting_of build theirs.region in
+        let same =
+          becomes_place setting present.becomes block
+            (ap (is_visible setting) pictured ∙ grind_qf only holds.is_low) in
+        (same.0 ∙ ap (λ (it : Block). it.kind) pictured,
+          same.1 ∙ ap (λ (it : Block). it.addresses) pictured)
+
+    -- A page of the mapping starts with one of its bytes, unless it has none.
+    owns_page : (address : ℕ)
+        → in_range (pages_for part) address ≡ true
+        → g.chart.owner address ≡ pages_of block
+    owns_page address inside =
+        by_equality part.size 0
+          (λ is_zero.
+            let bounds : part.start ≤ address × address < part.start + 4096 =
+              grind_qf only (inside, is_zero) in
+            let on_page : address / 4096 ≡ part.start / 4096 = omega (bounds, holds.is_aligned) in
+            shared.core.space.keeps_page block address
+              (grind_qf only (same_place.0, same_place.1, holds.is_low, is_zero))
+              (on_page ∙ ap (λ (it : Range). it.start / 4096) (sym same_place.1)))
+          λ has_bytes.
+            let first = address / 4096 * 4096 in
+            let bounds : part.start ≤ address
+                × address < part.start + (part.size + 4095) / 4096 * 4096 =
+              grind_qf only (inside, has_bytes) in
+            let low : part.start ≤ first = omega (bounds.0, holds.is_aligned) in
+            let high : first < part.start + part.size = omega (bounds.1, holds.is_aligned) in
+            let within : in_range part first ≡ true = grind_qf only (low, high) in
+            let has =
+              (present.claimed block first (is_pictured first within)
+                (in_some_access theirs.touched block first (holds.has_written first within)).0).0 in
+            lies_as shared.core.space block same_place.0 (grind_qf only has) first address
+              (grind_qf only has) (grind_qf only has) omega
+
+    may_use_byte : (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → (lets_write (rights_of build other theirs) address ≡ true)
+          × (lets_read (rights_of build other theirs) address ≡ true)
+    may_use_byte address has =
+        let within : in_range part address ≡ true = grind_qf only (has, same_place.1) in
+        let pictured = some_has theirs.memory block address (is_pictured address within) in
+        let written =
+          in_some_access theirs.touched block address (holds.has_written address within) in
+        (grind_qf only (pictured, written.1), grind_qf only (pictured, written.0))
+
+  -- Who owns the page, and what its holder may do with a byte there.
+  abbrev Holds : ThreadId → Local processor → (address : ℕ) → Type 0
+  Holds other theirs address =
+      (g.chart.owner address ≡ spare_of other)
+      ⊎ ((block : BlockId) × (g.chart.owner address ≡ pages_of block)
+          × (has_byte address (block_at g.memory block) ≡ true
+              → (lets_write (rights_of build other theirs) address ≡ true)
+                × (lets_read (rights_of build other theirs) address ≡ true)))
+
+  has_got : (other : ThreadId) (theirs : Local processor) (address : ℕ)
+      → whole.locals other ≡ some theirs
+      → HasGot theirs address
+      → Holds other theirs address
+  has_got other theirs address found (as_spare it is_spare inside) = inl (
+      (shared.core.space.regions.has_spare other it
+          ((shared.present other theirs found).settled.has_spare ∙ is_spare)).1
+        address inside)
+  has_got other theirs address found (as_mapping block _ holds inside) =
+      let present = shared.present other theirs found in
+      inr (block, owns_page present holds address inside, may_use_byte present holds address)
+
+  mod _ (id : ThreadId) (address : ℕ) where
+    unpaged_is_delivered :
+        is_paged (g.chart.owner address) ≡ false → NoOtherGot build whole id address
+    unpaged_is_delivered unpaged other theirs found got =
+        absurd (elim (has_got other theirs address found got) [
+          | inl owned ↦ false≢true (sym unpaged ∙ ap is_paged owned)
+          | inr (_, owned, _) ↦ false≢true (sym unpaged ∙ ap is_paged owned)
+        ])
+
+    byte_is_delivered : (block : BlockId)
+        → has_byte address (block_at g.memory block) ≡ true
+        → ((other : ThreadId) (theirs : Local processor)
+            → whole.locals other ≡ some theirs
+            → (lets_write (rights_of build other theirs) address ≡ true)
+              × (lets_read (rights_of build other theirs) address ≡ true)
+            → other ≡ id)
+        → NoOtherGot build whole id address
+    byte_is_delivered block has alone other theirs found got =
+        elim (has_got other theirs address found got) [
+          | inl owned ↦
+              absurd (byte_is_not_aside shared.core.space block address has (ap is_aside owned))
+          | inr (mapping, owned, may) ↦
+              let same : block ≡ mapping = elim (byte_of shared.core.space block address has) [
+                | of_static _ _ also _ _ ↦ absurd (grind_qf only (owned, also))
+                | of_pages _ also ↦ grind_qf only (owned, also)
+                | of_stack _ _ _ also _ _ _ ↦ absurd (grind_qf only (owned, also))
+                | of_local _ _ _ _ also _ _ ↦ absurd (grind_qf only (owned, also))
+              ] in
+              alone other theirs found
+                (may (subst (λ it. has_byte address (block_at g.memory it) ≡ true) same has))
+        ]
+
+    load_is_delivered : MayLoad build g id address → NoOtherGot build whole id address
+    load_is_delivered mine =
+        let in_block =
+          λ (block : BlockId) (has : has_byte address (block_at g.memory block) ≡ true).
+            byte_is_delivered block has λ other theirs found may. sym (
+              store_is_alone build g shared.core address other id
+                (may_store build g shared.core other theirs (shared.present other theirs found)
+                  address may.0)
+                mine) in
+        elim mine [
+          | from_private it ↦ unpaged_is_delivered (
+              ap is_paged
+                (stack_owner shared.core.space id it.region address it.has_region it.on_stack))
+          | from_held block has _ ↦ in_block block has
+          | from_constant block has _ ↦ in_block block has
+          | from_outside outside ↦
+              unpaged_is_delivered
+                (ap is_paged (shared.core.space.regions.has_image address outside))
+        ]
+
+    pub outside_is_delivered :
+        is_some (build.host.image.bytes address)
+            || in_cache build.host.image address
+            || in_slots build address
+          ≡ true
+        → NoOtherGot build whole id address
+    outside_is_delivered outside = unpaged_is_delivered (
+        by_test (in_slots build address)
+          (λ inside. ap is_paged (shared.core.space.regions.has_slots address inside))
+          λ apart.
+            ap is_paged
+              (shared.core.space.regions.has_image address (grind_qf only (outside, apart))))
+
+  mod _ (id : ThreadId) (own : Local processor) (found : whole.locals id ≡ some own) where
+    pub rights_are_delivered : (address : ℕ)
+        → lets_read (rights_of build id own) address ≡ true
+        → NoOtherGot build whole id address
+    rights_are_delivered address allowed =
+        load_is_delivered id address
+          (may_load build g shared.core id own (shared.present id own found) address allowed).0
+
+    pub spare_is_delivered : (part : Reserve) (address : ℕ)
+        → own.spare ≡ some part
+        → in_range (whole_pages part.pages) address ≡ true
+        → NoOtherGot build whole id address
+    spare_is_delivered part address is_spare inside other theirs is_theirs got =
+        let mine =
+          (shared.core.space.regions.has_spare id part
+              ((shared.present id own found).settled.has_spare ∙ is_spare)).1
+            address inside in
+        elim (has_got other theirs address is_theirs got) [
+          | inl owned ↦ grind_qf only (mine, owned)
+          | inr (_, owned, _) ↦ absurd (grind_qf only (mine, owned))
+        ]
+
+    mod _ (agrees : Agrees build own) where
+      pub wait_is_delivered : (pointer : Pointer) (expected : ℕ) (has_timeout : Bool)
+          → IsShared own.memory pointer
+          → IsDefined build whole id (wait pointer expected has_timeout)
+          → (address : ℕ) → in_range (range pointer.address 4) address ≡ true
+          → NoOtherGot build whole id address
+      wait_is_delivered pointer expected has_timeout is_shared defined address inside =
+          let (block, aims) =
+            load_aims g.memory pointer 4 refl
+              λ never. defined 0 (wait_loads id pointer expected has_timeout whole.world never) in
+          let alone =
+            (shared_on_wait build whole id own shared found agrees pointer expected has_timeout
+                is_shared defined).2.0
+              address inside in
+          byte_is_delivered id address block
+            (aimed_has aims (aimed_is_real build whole id own shared found agrees is_shared aims)
+              address inside)
+            λ other theirs is_theirs may. alone.1 other theirs is_theirs may.0
+
+      pub atomic_is_delivered :
+          (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+          (access : Access)
+          → IsAtomic
+              (setting_of build own.region)
+              own.memory
+              (at_builtin (on_world request) next callers)
+              access
+          → IsDefined build whole id request
+          → (address : ℕ)
+          → lets_read (atomic access) address || lets_write (atomic access) address ≡ true
+          → NoOtherGot build whole id address
+      atomic_is_delivered request next callers access step defined address allowed =
+          let law =
+            shared_on_atomic build whole id own shared found agrees request next callers access step
+              defined in
+          elim (by_cases step defined address allowed) [
+            | inl mine ↦ load_is_delivered id address mine
+            | inr (block, has) ↦
+                byte_is_delivered id address block has λ other theirs is_theirs may.
+                  by_test (lets_read (atomic access) address)
+                    (λ reads_it. (law.6 address reads_it).1 other theirs is_theirs may.0)
+                    λ unread.
+                      let writes_it : lets_write (atomic access) address ≡ true =
+                        rw unread at allowed in
+                      elim law.8 [
+                        | inl alone ↦ (alone address writes_it).1 other theirs is_theirs may.1
+                        | inr unchanged ↦ absurd (false≢true
+                              (sym unread ∙ update_reads access address unchanged.0 writes_it))
+                      ]
+          ]
+        where
+          Reaches : Thread → Access → Type 0
+          Reaches (at_builtin (on_world request) _ _) kind =
+              IsDefined build whole id request
+              → (address : ℕ)
+              → lets_read (atomic kind) address || lets_write (atomic kind) address ≡ true
+              → MayLoad build g id address
+                ⊎ ((block : BlockId) × (has_byte address (block_at g.memory block) ≡ true))
+          Reaches _ _ = Unit
+
+          by_cases : {thread : Thread} {kind : Access}
+              → IsAtomic (setting_of build own.region) own.memory thread kind
+              → Reaches thread kind
+          by_cases (is_atomic {order} {o} {pointer} {size} is_shared divides is_locked) =
+              λ is_defined place may.
+                let (block, aims) =
+                  load_aims g.memory pointer size (divisor_is_positive size divides) λ never.
+                    is_defined 0 (atomic_loads id order o pointer size whole.world never) in
+                let fits =
+                  access_fits (setting_of build own.region) order o is_locked
+                    (range pointer.address size) in
+                inr (block,
+                  aimed_has aims
+                    (aimed_is_real build whole id own shared found agrees is_shared aims) place
+                    (grind_qf only (may, fits.read place, fits.write place)))
+          by_cases (is_fence {address = start} is_mine) = λ _ place may.
+              let same : start ≡ place = grind_qf only may in
+              inl (
+                subst (MayLoad build g id) same (
+                  from_private (
+                    really_private build g shared.core id own (shared.present id own found) start
+                      is_mine)))

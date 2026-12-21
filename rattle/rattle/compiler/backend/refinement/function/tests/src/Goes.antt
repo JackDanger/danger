@@ -1,0 +1,294 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A form of `Implements` for the toy in which a function is proved from top to bottom.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Call, Op, Room, call, for_frame, reserve
+from RattleFunction.Agreement use Encodes, lies_on
+from RattleFunction.Frames use Frame
+from RattleFunction.Function use BothMoved, CallSite, CallsThen, Implements, IsEntry, IsExit
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Cpu, Setting, function, overflow, program_in
+from RattleFunction.Proofs.Blocks use when_done
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Proofs.Frame use InFrame, Slots, Start, frame_at_start, no_slots
+from RattleFunction.Simulation use Reaches, State, arrives, by_step
+from RattleFunctionTests.Toy use
+    Arguments, Instruction, PointsToCode, Registers, Window, abort_address, digit, from_digits, get,
+    r0, r1, r2, sp, toy
+from RattleInstances.Program use enter
+from RattleInstances.Thread use reserves
+from RattleLanguage.Bytes use Bytes, byte_number, digits, end_of, range, read_digits
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Byte, Callee, Provenance, Value, byte, uninit
+use RattleMachine.History
+from RattleMachine.Thread use Computation, Thread, at_node
+from RattleMemory.Memory use Block, Memory
+from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌
+from RattleTrees.Node use Node, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, root
+from std.Bool use false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- What the examples assume of the executable that they are in.
+pub record IsLinked (setting : Setting) : Type 0 where
+  pub has_overflow : setting.image.entry overflow ≡ some abort_address
+
+abbrev pub IsPlacedAt : Setting → FunctionId → (address : ℕ) → Type 0
+IsPlacedAt setting id address =
+    (generic_args : List Concrete) (result : Concrete) (way : ℕ)
+    → setting.image.entry (function (record { id = id; generic_args = generic_args }) result way)
+      ≡ some address
+
+abbrev pub reserving : Room → Computation → Computation
+reserving room rest = node (op (inl (reserve room)) λ _. rest)
+
+-- Every call reserves its frame first.
+abbrev pub HasTree : Setting → FunctionId → (List Value → Computation) → Type 0
+HasTree setting id body =
+    (generic_args : List Concrete) (arguments : List Value) (result : Concrete)
+    → enter (program_in setting)
+        (call (record { id = id; generic_args = generic_args }) arguments result)
+      ≡ reserving for_frame (body arguments)
+
+-- One call of the function that is being proved.
+pub record Activation (code : List Instruction) (setting : Setting) (address : ℕ)
+    (body : List Value → Computation) : Type 0 where
+  pub is_linked : IsLinked setting
+  pub site : CallSite
+  pub start : State (toy code)
+  pub is_entry : IsEntry (toy code) setting site start
+
+pub digits_are : (word : ℕ) (provenance : Provenance) (index : ℕ)
+    → byte (digit word index) provenance ≡ digits word provenance index
+digits_are _ _ zero = refl
+digits_are word provenance (suc index) = digits_are (word / 256) provenance index
+
+pub reads_number :
+    (Describes : Provenance → Type 0) (memory : Memory) (size n : ℕ) (loaded : Bytes) (each : ℕ → ℕ)
+    → ((i : ℕ) → i < size → Encodes Describes memory (loaded i) (each i))
+    → read_digits size loaded ≡ some n
+    → from_digits size each ≡ n
+reads_number _ _ zero n _ _ _ is_number = some-injective 0 n is_number
+reads_number Describes memory (suc size) n loaded each encodes is_number =
+    let (low, is_low, rest) =
+      bind_found (byte_number (loaded 0))
+        (λ low. bind (read_digits size λ i. loaded (suc i)) λ high. some (low + 256 * high))
+        is_number in
+    let (high, is_high, total) =
+      bind_found (read_digits size λ i. loaded (suc i)) (λ high. some (low + 256 * high)) rest in
+    ap₂ (λ a b. a + 256 * b) (first_digit (loaded 0) low (encodes 0 omega) is_low)
+      (reads_number Describes memory size high (λ i. loaded (suc i)) (λ i. each (suc i))
+        (λ i less. encodes (suc i) (omega less)) is_high)
+    ∙ some-injective _ n total
+  where
+    first_digit : (it : Byte) (low : ℕ)
+        → Encodes Describes memory it (each 0)
+        → byte_number it ≡ some low
+        → each 0 ≡ low
+    first_digit (byte own _) low holds same = holds.0 ∙ some-injective own low same
+    first_digit uninit low _ never = absurd (none-ne-some low never)
+
+pub bind_done : {A B : Type 0} (first : Result A) (rest : A → Result B) (b : B)
+    → (first >>= rest) ≡ done b
+    → (a : A) × (first ≡ done a) × (rest a ≡ done b)
+bind_done (done a) _ _ same = (a, refl, same)
+bind_done undefined _ _ never = absurd (when_done (λ _. ⊥) undefined never tt)
+bind_done impossible _ _ never = absurd (when_done (λ _. ⊥) impossible never tt)
+
+mod _ {code : List Instruction} {setting : Setting} {address : ℕ} {body : List Value → Computation}
+    (it : Activation code setting address body) where
+  abbrev pub entered : Window
+  entered = it.start.cpu.registers.now
+
+  abbrev pub start_of : Start setting
+  start_of = record {
+    top = entered.sp;
+    is_lent = λ _. false;
+    memory = it.start.memory;
+    bytes = it.start.cpu.bytes;
+    stack_is_free = it.is_entry.is_call.stack_is_free;
+  }
+
+  abbrev pub Keeps : Slots → Memory → (bytes : ℕ → ℕ) → Type 0
+  Keeps = InFrame start_of (PointsToCode setting.image)
+
+  abbrev pub at_top : (first second third : ℕ) (bytes : ℕ → ℕ) → Cpu Registers
+  at_top first second third bytes = record {
+    registers = record {
+      now = record entered { pc = address; r0 = first; r1 = second; r2 = third };
+      saved = it.start.cpu.registers.saved;
+    };
+    bytes = bytes;
+  }
+
+  -- A function's only loop goes back to its top.
+  pub data AtTop : State (toy code) → Type 0 where
+    is_at_top :
+        {arguments : List Value} {memory : Memory} {touched : List History.Access}
+        {first second third steps instructions : ℕ} {bytes : ℕ → ℕ}
+        → Arguments (Encodes (PointsToCode setting.image) memory) first second third arguments
+        → Keeps no_slots memory bytes
+        → AtTop (record {
+          thread = resumed (body arguments) it.site.callers;
+          memory = memory;
+          frames = it.start.frames;
+          touched = touched;
+          steps = steps;
+          cpu = at_top first second third bytes;
+          tables = tt;
+          instructions = instructions;
+        })
+
+  abbrev pub Goal : (Then : State (toy code) → Type 0) (origin next : State (toy code)) → Type 0
+  Goal Then origin next =
+      IsExit (toy code) setting it.site it.start next
+      ⊎ (BothMoved (toy code) setting origin next
+          × (Then next ⊎ CallsThen (toy code) setting Then next))
+
+  abbrev pub WithinCalls : ℕ → State (toy code) → Type 0
+  WithinCalls zero now = AtTop now
+  WithinCalls (suc fewer) now =
+      AtTop now ⊎ Reaches (toy code) setting (Goal (WithinCalls fewer) now) now
+
+  -- The function returns or gets back to its top, with at most `fuel` calls on the way. The next two
+  -- numbers are 1 once MIR and the code have moved.
+  pub record Goes (fuel stepped executed : ℕ) (thread : Thread) (frames : List Frame)
+      (memory : Memory) (touched : List History.Access) (cpu : Cpu Registers) : Type 0 where
+    pub out : (origin : State (toy code)) (steps instructions : ℕ)
+        → origin.steps + stepped ≤ steps
+        → origin.instructions + executed ≤ instructions
+        → Reaches (toy code) setting (Goal (WithinCalls fuel) origin) (record {
+          thread = thread;
+          memory = memory;
+          frames = frames;
+          touched = touched;
+          steps = steps;
+          cpu = cpu;
+          tables = tt;
+          instructions = instructions;
+        })
+
+  abbrev pub FromTop : Type 0
+  FromTop =
+      (arguments : List Value) (first second third : ℕ) (memory : Memory)
+      (touched : List History.Access) (bytes : ℕ → ℕ)
+      → Arguments (Encodes (PointsToCode setting.image) memory) first second third arguments
+      → Keeps no_slots memory bytes
+      → Goes 1 0 0 (resumed (body arguments) it.site.callers) it.start.frames memory touched
+          (at_top first second third bytes)
+
+  from_top : {now : State (toy code)}
+      → FromTop
+      → AtTop now
+      → Reaches (toy code) setting (Goal (WithinCalls 1) now) now
+  from_top proof
+        (is_at_top {arguments} {memory} {touched} {first} {second} {third} {steps} {instructions}
+          {bytes} passes keeps) =
+      let origin : State (toy code) = record {
+        thread = resumed (body arguments) it.site.callers;
+        memory = memory;
+        frames = it.start.frames;
+        touched = touched;
+        steps = steps;
+        cpu = at_top first second third bytes;
+        tables = tt;
+        instructions = instructions;
+      } in
+      (proof arguments first second third memory touched bytes passes keeps).out origin steps
+        instructions omega omega
+
+  -- The code is ready to call.
+  pub record IsReady (slots : Slots) (memory : Memory) (cpu : Cpu Registers)
+      (arguments : List Value) : Type 0 where
+    pub keeps : Keeps slots memory cpu.bytes
+    pub passes :
+        Arguments
+          (Encodes (PointsToCode setting.image) memory)
+          (get r0 cpu)
+          (get r1 cpu)
+          (get r2 cpu)
+          arguments
+    pub has_stack : (cpu.registers.now.limit ≡ entered.limit) × get sp cpu ≤ entered.sp
+    pub above : (id : BlockId) (block : Block)
+        → slots id ≡ some block
+        → lies_on (range (get sp cpu) (end_of setting.stack - get sp cpu)) block.addresses ≡ true
+
+pub implements :
+    {code : List Instruction} {setting : Setting} {id : FunctionId} {address : ℕ}
+    (body : List Value → Computation)
+    → IsLinked setting
+    → IsPlacedAt setting id address
+    → HasTree setting id body
+    → ((it : Activation code setting address body) → FromTop it)
+    → Implements (toy code) setting id
+implements {code} {setting} {id} {address} body is_linked is_placed has_tree proof site start
+      same_id is_entry =
+    let it : Activation code setting address body = record {
+      is_linked = is_linked;
+      site = site;
+      start = start;
+      is_entry = is_entry;
+    } in
+    let with_id : FunctionId → Callee = λ own. record site.callee { id = own } in
+    let first : Node (Op ⊕ Call) Value Computation =
+      op (inl (reserve for_frame)) λ _. body site.arguments in
+    let same_thread : start.thread ≡ at_node first site.callers =
+      is_entry.has_entered
+      ∙ ap (λ top. at_node top site.callers)
+          (ap root (
+              ap
+                (λ own.
+                  enter (program_in setting) (call (with_id own) site.arguments site.result_type))
+                same_id
+              ∙ has_tree site.callee.generic_args site.arguments site.result_type)
+            ∙ root-node first) in
+    let same_pc : start.cpu.registers.now.pc ≡ address = some-injective _ address (
+      sym is_entry.is_call.is_at
+      ∙ ap (λ own. setting.image.entry (function (with_id own) site.result_type site.way)) same_id
+      ∙ is_placed site.callee.generic_args site.result_type site.way) in
+    let Invariant : State (toy code) → Type 0 = λ now. (fuel : ℕ) × WithinCalls it fuel now in
+    let weaken : (fuel : ℕ) (now : State (toy code))
+        → Reaches (toy code) setting (Goal it (WithinCalls it fuel) now) now
+        → Reaches (toy code) setting (Goal it Invariant now) now =
+      λ fuel now reaches.
+        reaches_then 0 0
+          (λ _ _ _. elim [
+            | inl exits ↦ arrives (inl exits)
+            | inr (moved, inl again) ↦ arrives (inr (moved, inl (fuel, again)))
+            | inr (moved, inr (inner, enters, resumes)) ↦
+                arrives
+                  (inr (moved, inr (inner, enters, λ after exits. (fuel, resumes after exits))))
+          ])
+          reaches omega omega in
+    record {
+      Invariant = Invariant;
+      at_start = (2,
+          inr (
+            subst⁻¹ (Reaches (toy code) setting (Goal it (WithinCalls it 1) start))
+              (λ i. record start { thread = same_thread i; cpu.registers.now.pc = same_pc i })
+              (by_step (reserves for_frame (λ _. body site.arguments) site.callers) (
+                (proof it site.arguments (entered it).r0 (entered it).r1 (entered it).r2
+                    start.memory start.touched start.cpu.bytes is_entry.is_call.passes.0
+                    (frame_at_start is_entry.is_call.in_sync)).out
+                  start (suc start.steps) start.instructions omega omega))));
+      is_kept = λ now holds.
+          (elim holds.0
+              as (λ fuel.
+                WithinCalls it fuel now → Reaches (toy code) setting (Goal it Invariant now) now) [
+                  | zero ↦ λ top. weaken 1 now (from_top it (proof it) top)
+                  | suc fuel ↦ elim [
+                    | inl top ↦ weaken 1 now (from_top it (proof it) top)
+                    | inr reaches ↦ weaken fuel now reaches
+                  ]
+                ])
+            holds.1;
+    }

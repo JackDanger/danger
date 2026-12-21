@@ -1,0 +1,387 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Trees don't compute, so tests run scripts. A script is the top of a tree as ordinary data, and
+-- each one here comes with a proof that it is the right tree.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Bulk use Transfer, bulk_transfer, finally, loading
+from RattleDenotation.Constants use Held, by_static, by_table, constant_of
+from RattleDenotation.Context use
+    Action, Context, as_bits, as_bool, concrete, have_types, usize_value
+from RattleDenotation.Denotation use
+    aborting, after_block, after_iteration, after_scope, by_tries, can_enter, check_result,
+    context_of, exiting, finish_with, goes_on, load_constant, normally, of_trait, or_fault,
+    reserving, returned_value, returning, run_action, run_actions, run_arms, run_body, run_fetch,
+    run_function, run_rvalue, run_statement, run_transfer, total_size, with_terms, write
+from RattleDenotation.Expressions use
+    Locals, as_witness, begin_storage, callee_too_deep, end_storage, evaluate, holds_of, load_from,
+    part_too_deep, read, read_callee, read_generic, store_action
+from RattleDenotation.Operations use
+    AtomicOp, Call, Invocation, Op, Room, abort, atomic, call, end_of_scope, for_frame, for_scope,
+    for_tables, on_memory, on_world, reserve
+from RattleDenotation.Program use Program, enter, tree_for
+from RattleDenotation.Tables use builds_tables, late_method
+from RattleDenotation.Vectors use becomes_bytes, plan_for
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.MemoryOp use find_static, load, store
+from RattleLanguage.Options use bind, find, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    AbortKind, Arms, BinaryOp, Body, Function, Local, Ordering, Rvalue, Statement, Ty, abort, add,
+    arm, assign, block, bulk, call, exit, fetch, intrinsic, label, local_types, loop, otherwise,
+    read_constant, return, skip, store, sub, switch, type_overflow, unreachable, vector,
+    with_storage, with_witness, ◌⨾◌
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, has_nan
+from RattleTrees.Node use Arity, Choice, choose, fault, fin, op, ret, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, fault-bind, iterate_unfold, node-bind, pure-bind
+from RattleTrees.Tree use Tree, iterate, node, pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub data Script (A : Type 0) : Type 0 where
+  ret_script : A → Script A
+  fault_script : Script A
+  choose_script : (arity : Arity) → (Choice arity → Script A) → Script A
+  op_script : (o : (Op ⊕ Call).Operation) → ((Op ⊕ Call).Answer o → Script A) → Script A
+  out_of_fuel : Tree (Op ⊕ Call) A → Script A
+
+abbrev pub tree_of : {A : Type 0} → Script A → Tree (Op ⊕ Call) A
+tree_of (ret_script a) = pure a
+tree_of fault_script = node fault
+tree_of (choose_script arity next) = node (choose arity λ choice. tree_of (next choice))
+tree_of (op_script o next) = node (op o λ answer. tree_of (next answer))
+tree_of (out_of_fuel t) = t
+
+-- The proof is behind a function, so that running a script never evaluates it.
+pub record Scripted {A : Type 0} (t : Tree (Op ⊕ Call) A) : Type 0 where
+  pub script : Script A
+  pub denotes : Unit {0} → tree_of script ≡ t
+
+mod _ {A B : Type 0} where
+  abbrev pub then_script : Script A → (A → Script B) → Script B
+  then_script (ret_script a) rest = rest a
+  then_script fault_script _ = fault_script
+  then_script (choose_script arity next) rest =
+      choose_script arity λ choice. then_script (next choice) rest
+  then_script (op_script o next) rest = op_script o λ answer. then_script (next answer) rest
+  then_script (out_of_fuel t) rest = out_of_fuel (t >>= λ a. tree_of (rest a))
+
+  pub tree_of-then_script : (first : Script A) (rest : A → Script B)
+      → tree_of (then_script first rest) ≡ (tree_of first >>= λ a. tree_of (rest a))
+  tree_of-then_script (ret_script a) rest = sym (pure-bind a λ x. tree_of (rest x))
+  tree_of-then_script fault_script rest = sym (fault-bind λ x. tree_of (rest x))
+  tree_of-then_script (choose_script arity next) rest =
+      (λ i. node (choose arity λ choice. tree_of-then_script (next choice) rest i))
+      ∙ sym (node-bind (choose arity λ choice. tree_of (next choice)) λ x. tree_of (rest x))
+  tree_of-then_script (op_script o next) rest =
+      (λ i. node (op o λ answer. tree_of-then_script (next answer) rest i))
+      ∙ sym (node-bind (op o λ answer. tree_of (next answer)) λ x. tree_of (rest x))
+  tree_of-then_script (out_of_fuel _) _ = refl
+
+  abbrev pub sequence : {t : Tree (Op ⊕ Call) A} {f : A → Tree (Op ⊕ Call) B}
+      → Scripted t
+      → ((a : A) → Scripted (f a))
+      → Scripted (t >>= f)
+  sequence first rest = record {
+    script = then_script first.script λ a. (rest a).script;
+    denotes = λ _. tree_of-then_script first.script (λ a. (rest a).script) ∙ λ i.
+        first.denotes tt i >>= λ a. (rest a).denotes tt i;
+  }
+
+mod _ {A : Type 0} where
+  abbrev pub exactly : (script : Script A) → Scripted (tree_of script)
+  exactly script = record { script = script; denotes = λ _. refl }
+
+  abbrev pub scripted_or_fault : (option : Option A) → Scripted (or_fault option)
+  scripted_or_fault (some a) = exactly (ret_script a)
+  scripted_or_fault none = exactly fault_script
+
+  abbrev pub scripted_op :
+      (o : (Op ⊕ Call).Operation) {next : (Op ⊕ Call).Answer o → Tree (Op ⊕ Call) A}
+      → ((answer : (Op ⊕ Call).Answer o) → Scripted (next answer))
+      → Scripted (node (op o next))
+  scripted_op o children = record {
+    script = op_script o λ answer. (children answer).script;
+    denotes = λ _ i. node (op o λ answer. (children answer).denotes tt i);
+  }
+
+  abbrev pub scripted_choice : (arity : Arity) {next : Choice arity → Tree (Op ⊕ Call) A}
+      → ((choice : Choice arity) → Scripted (next choice))
+      → Scripted (node (choose arity next))
+  scripted_choice arity children = record {
+    script = choose_script arity λ choice. (children choice).script;
+    denotes = λ _ i. node (choose arity λ choice. (children choice).denotes tt i);
+  }
+
+  abbrev pub scripted_abort : (kind : AbortKind) → Scripted {A = A} (aborting kind)
+  scripted_abort kind = scripted_op (inl (abort kind)) {next = absurd} λ answer. absurd answer
+
+  abbrev pub scripted_unless : (too_deep : Bool) (option : Option A)
+      → Scripted (cond too_deep (aborting type_overflow) (or_fault option))
+  scripted_unless true _ = scripted_abort type_overflow
+  scripted_unless false option = scripted_or_fault option
+
+abbrev pub scripted_action : (action : Option Action) → Scripted (run_action action)
+scripted_action none = exactly fault_script
+scripted_action (some fault) = exactly fault_script
+scripted_action (some (ret value)) = exactly (ret_script value)
+scripted_action (some (op o next)) = scripted_op o λ answer. scripted_or_fault (next answer)
+scripted_action (some (choose arity next)) =
+    scripted_choice arity λ choice. scripted_or_fault (next choice)
+
+mod _ {A B : Type 0} (body : A → Tree (Op ⊕ Call) (A ⊎ B)) where
+  abbrev pub scripted_again :
+      ((a : A) → Scripted (iterate body a)) → (result : A ⊎ B) → Scripted (again body result)
+  scripted_again more (inl a) = scripted_choice (fin 0) λ _. more a
+  scripted_again _ (inr b) = exactly (ret_script b)
+
+  abbrev pub scripted_iterate :
+      (fuel : ℕ) → ((a : A) → Scripted (body a)) → (a : A) → Scripted (iterate body a)
+  scripted_iterate zero _ a = exactly (out_of_fuel (iterate body a))
+  scripted_iterate (suc fuel) iteration a =
+      let unrolled =
+        sequence (iteration a) (scripted_again λ x. scripted_iterate fuel iteration x) in
+      record {
+        script = unrolled.script;
+        denotes = λ _. unrolled.denotes tt ∙ sym (iterate_unfold body a);
+      }
+
+abbrev pub scripted_if : {A : Type 0} {t u : Tree (Op ⊕ Call) A} (b : Bool)
+    → Scripted t
+    → Scripted u
+    → Scripted (cond b t u)
+scripted_if true first _ = first
+scripted_if false _ second = second
+
+abbrev pub scripted_tries :
+    (target : Target) (order : Ordering) (change : Bytes → Bytes) (pointer : Pointer) (size : ℕ)
+    → Scripted (by_tries target order change pointer size)
+scripted_tries target order change pointer size =
+    sequence
+      (exactly
+        (op_script (inl (on_world (atomic order AtomicOp.atomic_load pointer size))) ret_script))
+      (scripted_iterate {A = Bytes} {B = Bytes} _ 10 λ guess.
+        sequence (scripted_or_fault (read_number target.endianness size guess)) λ expected.
+          sequence
+            (exactly (
+              op_script
+                (inl (on_world (atomic order (AtomicOp.update_if expected change) pointer size)))
+                ret_script))
+            λ (found : Bytes).
+              sequence (scripted_or_fault (read_number target.endianness size found))
+                λ n. exactly (ret_script (cond (eqb n expected) (inr found) (inl found))))
+
+abbrev pub scripted_fetch : (target : Target) (how : BinaryOp) (action : Option Action)
+    → Scripted (run_fetch target how action)
+scripted_fetch target how
+      (some (op (inl (on_world (atomic order (AtomicOp.update change) pointer size))) result)) =
+    sequence
+      (scripted_if (target.has_fetch how size)
+        (exactly (
+          op_script (inl (on_world (atomic order (AtomicOp.update change) pointer size)))
+            ret_script))
+        (scripted_tries target order change pointer size))
+      λ (old : Bytes). scripted_or_fault (result old)
+scripted_fetch _ _ _ = exactly fault_script
+
+abbrev pub scripted_rvalue : (target : Target) (rvalue : Rvalue) (action : Option Action)
+    → Scripted (run_rvalue target rvalue action)
+scripted_rvalue _ (intrinsic (fetch (add _) _ _) _) action = scripted_action action
+scripted_rvalue _ (intrinsic (fetch (sub _) _ _) _) action = scripted_action action
+scripted_rvalue target (intrinsic (fetch how _ _) _) action = scripted_fetch target how action
+scripted_rvalue _ _ action = scripted_action action
+
+abbrev pub scripted_reserve : {A : Type 0} {next : Tree (Op ⊕ Call) A} (needed : Bool) (room : Room)
+    → Scripted next
+    → Scripted (reserving needed room next)
+scripted_reserve true room rest = record {
+  script = op_script (inl (reserve room)) λ _. rest.script;
+  denotes = λ _ i. node (op (inl (reserve room)) λ _. rest.denotes tt i);
+}
+scripted_reserve false _ rest = rest
+
+abbrev pub scripted_constant :
+    (context : Context) (ty : Ty) (held : Held) → Scripted (load_constant context ty held)
+scripted_constant context _ (by_table n) = exactly (ret_script (usize_value context n))
+scripted_constant context ty (by_static id) =
+    sequence (exactly (op_script (inl (on_memory (find_static id))) ret_script))
+      λ pointer. scripted_action (load_from context ty pointer)
+
+abbrev pub scripted_nans :
+    (chooses : Bool) → Scripted {A = ℕ} (cond chooses (node (choose ω pure)) (pure 0))
+scripted_nans true = exactly (choose_script ω ret_script)
+scripted_nans false = exactly (ret_script 0)
+
+abbrev pub scripted_transfer : (transfer : Transfer) → Scripted (run_transfer transfer)
+scripted_transfer (loading from size next) =
+    scripted_op (inl (on_memory (load from size 1))) λ bytes. scripted_transfer (next bytes)
+scripted_transfer (finally action) = scripted_action action
+
+abbrev pub scripted_actions : (actions : List (Option Action)) → Scripted (run_actions actions)
+scripted_actions [] = exactly (ret_script [])
+scripted_actions (first ∷ rest) =
+    sequence (scripted_action first)
+      λ value. sequence (scripted_actions rest) λ values. exactly (ret_script (value ∷ values))
+
+mod _ (context : Context) (types : List Ty) where
+  abbrev pub scripted_finish : (locals : Locals) (target : Local) (value : Value)
+      → Scripted (finish_with context types locals target value)
+  scripted_finish locals target value =
+      scripted_or_fault
+        (bind (write context types locals target value) λ changed. some (normally changed))
+
+abbrev mutual
+  pub scripted_statement : (context : Context) (types : List Ty) (s : Statement) (locals : Locals)
+      → Scripted (run_statement context types s locals)
+  scripted_statement context types (assign target rvalue) locals =
+      sequence (scripted_rvalue context.declarations.target rvalue (evaluate context locals rvalue))
+        (scripted_finish context types locals target)
+  scripted_statement context types (store place source) locals =
+      sequence (scripted_nans (holds_of (read context locals source) has_nan)) λ nans.
+        sequence (scripted_action (store_action context locals place source nans))
+          λ _. exactly (ret_script (normally locals))
+  scripted_statement context types (vector target operation) locals =
+      sequence
+        (scripted_nans (holds_of (bind (becomes_bytes operation) (read context locals)) has_nan))
+        λ nans.
+          sequence
+            (scripted_or_fault
+              (bind (get_elem? types target) λ ty. plan_for context locals ty nans operation))
+            λ plan.
+              sequence (scripted_actions plan.lanes)
+                λ lanes. scripted_finish context types locals target (plan.result lanes)
+  scripted_statement context types (bulk target operation sources) locals =
+      sequence
+        (scripted_or_fault
+          (bind (traverse (read context locals) sources) (bulk_transfer context operation)))
+        λ transfer.
+          sequence (scripted_transfer transfer) (scripted_finish context types locals target)
+  scripted_statement context types (call target name arguments) locals =
+      sequence
+        (scripted_unless (callee_too_deep context locals name) (read_callee context locals name))
+        λ callee. sequence (scripted_or_fault (traverse (read context locals) arguments)) λ values.
+          sequence (scripted_or_fault (bind (get_elem? types target) (concrete context))) λ result.
+            sequence (exactly (op_script (inr (call callee values result)) ret_script))
+              (scripted_finish context types locals target)
+  scripted_statement context types (read_constant target source trait index) locals =
+      sequence
+        (scripted_unless (part_too_deep context locals source) (read_generic context locals source))
+        λ witness.
+          sequence (scripted_or_fault (constant_of context.declarations witness trait index))
+            λ held. sequence (scripted_or_fault (get_elem? types target)) λ ty.
+              sequence (scripted_constant context ty held)
+                (scripted_finish context types locals target)
+  scripted_statement context types (with_storage target ty body) locals =
+      sequence (scripted_action (begin_storage context ty)) λ pointer.
+        sequence (scripted_or_fault (write context types locals target pointer)) λ inner.
+          sequence (scripted_body context types body inner) λ flow.
+            sequence (scripted_action (end_storage context ty pointer))
+              λ _. exactly (ret_script flow)
+  scripted_statement context types (with_witness table trait terms variables body) locals =
+      sequence
+        (scripted_or_fault (
+          bind (bind (read context locals table) as_witness) (of_trait context.declarations trait)))
+        λ witness.
+          let inner = with_terms context witness terms in
+          scripted_reserve true for_tables (
+            scripted_if (can_enter inner (types ++ variables))
+              (scripted_reserve true (for_scope (total_size inner variables)) (
+                sequence (scripted_body inner (types ++ variables) body locals) λ flow.
+                  scripted_reserve true end_of_scope
+                    (exactly (ret_script (after_scope (length types) flow)))))
+              (scripted_abort type_overflow))
+  scripted_statement context types (Statement.cond condition on_true on_false) locals =
+      sequence (scripted_or_fault (bind (read context locals condition) as_bool)) (elim [
+        | true ↦ scripted_body context types on_true locals
+        | false ↦ scripted_body context types on_false locals
+      ])
+  scripted_statement context types (switch source arms) locals =
+      sequence (scripted_or_fault (bind (read context locals source) as_bits))
+        λ bits. scripted_arms context types arms bits locals
+  scripted_statement context types (block body) locals =
+      sequence (scripted_body context types body locals)
+        λ flow. exactly (ret_script (after_block flow))
+  scripted_statement context types (loop body) locals =
+      scripted_iterate _ 100
+        (λ current.
+          sequence (scripted_body context types body current)
+            λ flow. exactly (ret_script (after_iteration flow)))
+        locals
+  scripted_statement context types (exit depth) locals = exactly (ret_script (exiting depth locals))
+  scripted_statement context types (return source) locals =
+      scripted_or_fault (bind (read context locals source) λ value. some (returning value))
+  scripted_statement context types (label _) locals = exactly (ret_script (normally locals))
+  scripted_statement context types (abort kind) _ = scripted_abort kind
+  scripted_statement context types unreachable _ = exactly fault_script
+
+  pub scripted_body : (context : Context) (types : List Ty) (body : Body) (locals : Locals)
+      → Scripted (run_body context types body locals)
+  scripted_body context types skip locals = exactly (ret_script (normally locals))
+  scripted_body context types (first ⨾ rest) locals =
+      sequence
+        (scripted_reserve (is_some (late_method first)) for_tables
+          (scripted_statement context types first locals))
+        (elim [
+          | normally middle ↦ scripted_body context types rest middle
+          | flow ↦ exactly (ret_script flow)
+        ])
+
+  pub scripted_arms :
+      (context : Context) (types : List Ty) (arms : Arms) (bits : ℕ) (locals : Locals)
+      → Scripted (run_arms context types arms bits locals)
+  scripted_arms context types (arm keys body rest) bits locals =
+      elim (is_some (find (eqb bits) keys))
+        as (λ b.
+          Scripted (
+            cond b (run_body context types body locals)
+              (run_arms context types rest bits locals))) [
+                | true ↦ scripted_body context types body locals
+                | false ↦ scripted_arms context types rest bits locals
+              ]
+  scripted_arms context types (otherwise body) _ locals = scripted_body context types body locals
+
+abbrev pub scripted_call :
+    (context : Context) (f : Function) (arguments : List Value) (result : Concrete) (starts : Bool)
+    → Scripted (
+        cond starts
+          (or_fault (check_result context f result) >>= λ _. run_function context f arguments)
+          (aborting type_overflow))
+scripted_call _ _ _ _ false = scripted_abort type_overflow
+scripted_call context f arguments result true =
+    sequence (scripted_or_fault (check_result context f result)) λ _.
+      sequence
+        (scripted_or_fault
+          (only_if (have_types context arguments f.parameters) (get_elem? arguments)))
+        λ locals.
+          sequence (scripted_body context (local_types f) f.body locals)
+            λ flow. scripted_or_fault (returned_value context f.result flow)
+
+-- Foreign code is a tree, so a test that runs it has to supply its script.
+abbrev pub ForeignScripts : Program → Type 0
+ForeignScripts program =
+    (id : ℕ) (arguments : List Value) (result : Concrete)
+    → Scripted (program.foreign id arguments result)
+
+abbrev pub no_scripts : (program : Program) → ForeignScripts program
+no_scripts program id arguments result = exactly (out_of_fuel (program.foreign id arguments result))
+
+abbrev pub scripted_enter : (program : Program)
+    → ForeignScripts program
+    → (invocation : Invocation) → Scripted (enter program invocation)
+scripted_enter program foreign (call callee arguments result) =
+    elim (program.functions callee.id)
+      as (λ found. Scripted (tree_for program found (call callee arguments result))) [
+        | some f ↦ scripted_reserve true for_frame (
+            scripted_reserve (builds_tables f) for_tables (
+              sequence (scripted_or_fault (context_of program.declarations f callee.generic_args))
+                λ context.
+                  scripted_call context f arguments result (goes_on context f arguments result)))
+        | none ↦ scripted_reserve true for_frame (foreign callee.id arguments result)
+      ]

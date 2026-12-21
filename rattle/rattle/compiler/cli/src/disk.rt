@@ -1,0 +1,499 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reading inputs and writing outputs.
+
+use crate::stored;
+use encoding::catalog::{Catalog, Run};
+use crate::header::{self, Kind};
+use crate::messages;
+use base::Name;
+use encoding::Encode;
+use files::{Disk, Files};
+use limits::{CompilationConfig, FILES_KEPT_OPEN};
+use link_versions::Versions;
+use mir_library::{Layouts, StoredUnit};
+use object::{Object, Rope};
+use pool::Pool;
+use resolve::Interface;
+use sparse_file::write_rope;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::sync::Arc;
+
+const BUFFER_BYTES: usize = 64 << 10;
+
+/// Its items are decoded on first use.
+#[unconfined]
+pub fn open_layouts(path: &str) -> Result<(Versions, Layouts), String> {
+    layouts_in(path, read(path)?)
+}
+
+pub(crate) fn layouts_in(path: &str, file: Vec<u8>) -> Result<(Versions, Layouts), String> {
+    let (versions, rest) = header::check(path, &file, Kind::CodegenInterface)?;
+    let start = file.len().saturating_sub(rest.len());
+    match StoredUnit::from_vec(file, start, &versions.checksums()) {
+        Some(unit) => Ok((versions, Layouts::Stored(Arc::new(unit)))),
+        None => Err(damaged(path)),
+    }
+}
+
+#[unconfined]
+pub fn write_layouts(path: &str, versions: Versions, file: Vec<u8>) -> Result<(), String> {
+    write_chunks(path, &[header::new(Kind::CodegenInterface, versions), file])
+}
+
+/// Reads what [`write_with_limits`] or `exports::write` wrote, and fails unless that was given the same
+/// limits.
+#[unconfined]
+pub fn read_with_limits<T: Encode>(
+    path: &str,
+    kind: Kind,
+    limits: CompilationConfig,
+) -> Result<(Versions, T), String> {
+    let mut file = read(path)?;
+    if let Kind::Bodies = kind
+        && let Some(len) = mir_library::without_directory(&file)
+    {
+        file.truncate(len);
+    }
+    let (versions, rest) = header::check(path, &file, kind)?;
+    let start = file
+        .len()
+        .saturating_sub(after_limits(path, rest, limits)?.len());
+    match encoding::from_shared_bytes(&Arc::new(file), start) {
+        Ok(value) => Ok((versions, value)),
+        Err(_) => Err(damaged(path)),
+    }
+}
+
+/// Writes the limits before the value, so that a step with other limits refuses the file.
+#[unconfined]
+pub fn write_with_limits<T: Encode>(
+    path: &str,
+    kind: Kind,
+    versions: Versions,
+    limits: CompilationConfig,
+    value: &T,
+) -> Result<(), String> {
+    let chunks = [
+        header::new(kind, versions),
+        encoding::to_bytes(&limits),
+        encoding::to_bytes(value),
+    ];
+    write_chunks(path, &chunks)
+}
+
+fn decode<T: Encode>(path: &str, bytes: &[u8]) -> Result<T, String> {
+    encoding::from_bytes(bytes).map_err(|_| damaged(path))
+}
+
+fn after_limits<'a>(
+    path: &str,
+    file: &'a [u8],
+    limits: CompilationConfig,
+) -> Result<&'a [u8], String> {
+    let Some((found, rest)) = codegen::split_limits(file) else {
+        return Err(damaged(path));
+    };
+    if !found.is_same(limits) {
+        return Err(format!(
+            "error: {path} was built with {}, and this step was given {}",
+            messages::limits(found),
+            messages::limits(limits)
+        ));
+    }
+    Ok(rest)
+}
+
+#[unconfined]
+pub fn read_interface(path: &str) -> Result<(Versions, Interface), String> {
+    interface_in(path, read(path)?)
+}
+
+pub(crate) fn interface_in(path: &str, file: Vec<u8>) -> Result<(Versions, Interface), String> {
+    let (versions, rest) = header::check(path, &file, Kind::Interface)?;
+    let start = file.len().saturating_sub(rest.len());
+    match Interface::from_bytes_at(file, start) {
+        Ok(interface) => Ok((versions, interface)),
+        Err(_) => Err(damaged(path)),
+    }
+}
+
+/// The checksums of an interface's file, from the bytes that a step went on to use.
+#[derive(Drop)]
+pub struct Summed {
+    pub path: String,
+    pub krate: Name,
+    pub of_file: u64,
+    /// The one that the file ends with.
+    pub of_contents: u64,
+}
+
+impl Summed {
+    pub(crate) fn new(path: &str, file: &[u8], kind: Kind) -> Result<Self, String> {
+        let (versions, contents) = header::check(path, file, kind)?;
+        Ok(Summed {
+            path: String::from(path),
+            krate: versions.krate(),
+            of_file: u64::from_le_bytes(encoding::checksum_of(file)),
+            of_contents: encoding::stored_checksum(contents),
+        })
+    }
+}
+
+/// It takes what `to_bytes` gave.
+#[unconfined]
+pub fn write_interface(path: &str, interface: &Interface, file: Vec<u8>) -> Result<(), String> {
+    let mut versions = Versions::none();
+    versions.add_interface(interface);
+    write_chunks(path, &[header::new(Kind::Interface, versions), file])
+}
+
+#[unconfined]
+pub fn read_object(
+    path: &str,
+    limits: CompilationConfig,
+    pool: &Pool,
+) -> Result<(Versions, Object), String> {
+    let file = read(path)?;
+    let (versions, rest) = header::check(path, &file, Kind::Object)?;
+    let rest = object::without_listing(after_limits(path, rest, limits)?);
+    match rest.and_then(|it| Object::from_bytes(it, pool)) {
+        Some(object) => Ok((versions, object)),
+        None => Err(damaged(path)),
+    }
+}
+
+/// Gives `None` unless the bytes are just a header of this kind, and these limits.
+pub(crate) fn check_header(
+    path: &str,
+    bytes: &[u8],
+    kind: Kind,
+    limits: CompilationConfig,
+) -> Option<Versions> {
+    let (versions, rest) = header::check(path, bytes, kind).ok()?;
+    let rest = after_limits(path, rest, limits).ok()?;
+    rest.is_empty().then_some(versions)
+}
+
+/// For a file that is read a second time.
+pub(crate) fn check_unchanged(path: &str, first: &Versions, now: Versions) -> Result<(), String> {
+    if first.copy().into_bytes() == now.into_bytes() {
+        return Ok(());
+    }
+    Err(format!("error: {path} changed while it was read; build again"))
+}
+
+/// A file to read in parts.
+#[derive(Drop)]
+#[partial]
+#[never_panics]
+pub(crate) struct Opened {
+    file: File,
+}
+
+impl Opened {
+    #[unconfined]
+    pub(crate) fn new(path: &str) -> io::Result<Self> {
+        Ok(Opened {
+            file: File::open(path)?,
+        })
+    }
+
+    #[unconfined]
+    pub(crate) fn len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    #[unconfined]
+    pub(crate) fn read_part(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0; len];
+        self.read_at(&mut bytes, offset).ok()?;
+        Some(bytes)
+    }
+
+    /// Fills the buffer, or fails.
+    #[unconfined]
+    pub(crate) fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        self.file.read_exact_at(buffer, offset)
+    }
+}
+
+/// The files that were read last stay open. There may be more than a process may open.
+pub(crate) type Recent = Vec<(usize, Opened)>;
+
+/// The number stands for the path.
+#[unconfined]
+pub(crate) fn open_again<'a>(
+    files: &'a mut Recent,
+    number: usize,
+    path: &str,
+) -> io::Result<&'a Opened> {
+    if !files.iter().any(|it| it.0 == number) {
+        if files.len() >= FILES_KEPT_OPEN {
+            *files = Vec::new();
+        }
+        let mut opened = Opened::new(path);
+        if opened.is_err() && !files.is_empty() {
+            // The process may be allowed fewer than those.
+            *files = Vec::new();
+            opened = Opened::new(path);
+        }
+        files.push((number, opened?));
+    }
+    match files.iter().find(|it| it.0 == number) {
+        Some(found) => Ok(&found.1),
+        None => Err(io::Error::from(io::ErrorKind::NotFound)),
+    }
+}
+
+/// The pages lie from the offset `start` up to `end`. It is `false` if they are damaged.
+#[unconfined]
+pub(crate) fn read_run(
+    file: &Opened,
+    (start, end): (u64, u64),
+    run: Run,
+    catalog: &mut Catalog<'_>,
+) -> io::Result<bool> {
+    let Some((at, room)) = catalog.room(run, end.saturating_sub(start)) else {
+        return Ok(false);
+    };
+    file.read_at(room, start.saturating_add(at))?;
+    Ok(catalog.add(run).is_some())
+}
+
+#[unconfined]
+pub fn write_object(
+    path: &str,
+    versions: Versions,
+    limits: CompilationConfig,
+    object: &Object,
+    pool: &Pool,
+) -> Result<(), String> {
+    let mut chunks = vec![
+        header::new(Kind::Object, versions),
+        encoding::to_bytes(&limits)
+    ];
+    let file = object.to_file(&stored::crossings_in(object), pool);
+    chunks.append(&mut file.map_err(|_| too_large(path))?);
+    let outcome = write_chunks(path, &chunks);
+    // The process is about to exit, so freeing these would only waste time.
+    std::mem::forget(chunks);
+    outcome
+}
+
+#[unconfined]
+pub fn write_chunks(path: &str, chunks: &[Vec<u8>]) -> Result<(), String> {
+    write_each(path, chunks).map_err(|error| cannot("write", path, &error))
+}
+
+const TAIL_LENGTH_BYTES: usize = 8;
+
+/// Ends the file with bytes that another reader is to find there, and their length.
+#[unconfined]
+pub fn write_with_tail(path: &str, head: &[Vec<u8>], tail: &[u8]) -> Result<(), String> {
+    write_each_and_tail(path, head, tail).map_err(|error| cannot("write", path, &error))
+}
+
+/// Returns what is before the tail, and the tail's length. A file of another kind gives some bytes from
+/// its start.
+#[unconfined]
+pub fn read_before_tail(path: &str) -> Result<(Vec<u8>, u64), String> {
+    read_head(path).map_err(|error| cannot("read", path, &error))
+}
+
+#[unconfined]
+fn read_head(path: &str) -> io::Result<(Vec<u8>, u64)> {
+    let (file, mut footer) = (Opened::new(path)?, [0; TAIL_LENGTH_BYTES]);
+    let Some(footer_at) = file.len()?.checked_sub(TAIL_LENGTH_BYTES as u64) else {
+        return Ok((Vec::new(), 0));
+    };
+    file.read_at(&mut footer, footer_at)?;
+
+    let tail = u64::from_le_bytes(footer);
+    let mut head = vec![0; footer_at.checked_sub(tail).unwrap_or(footer_at) as usize];
+    file.read_at(&mut head, 0)?;
+    Ok((head, tail))
+}
+
+/// `start` is the length of what is before the tail.
+#[unconfined]
+pub fn append_tail(path: &str, start: u64, bytes: &mut Vec<u8>) -> Result<(), String> {
+    append_from(path, start, bytes).map_err(|error| cannot("read", path, &error))?;
+    bytes.truncate(bytes.len().saturating_sub(TAIL_LENGTH_BYTES));
+    Ok(())
+}
+
+#[unconfined]
+fn append_from(path: &str, start: u64, bytes: &mut Vec<u8>) -> io::Result<usize> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    file.read_to_end(bytes)
+}
+
+#[unconfined]
+pub fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
+    fs::write(path, bytes).map_err(|error| cannot("write", path, &error))
+}
+
+/// Removes an earlier run's output, so that it can't outlive a step that fails or crashes.
+#[unconfined]
+pub fn remove_old(path: &str) -> Result<(), String> {
+    if !fs::metadata(path).is_ok_and(|old| old.is_file()) {
+        return Ok(());
+    }
+
+    // Only its text tells a file of shims from a module.
+    if path.ends_with(".rs") && !foreign::are_shims(&read(path)?) {
+        return Err(format!(
+            "error: writing {path} would overwrite a source file"
+        ));
+    }
+    match fs::remove_file(path) {
+        // Another build may have removed it.
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(cannot("remove", path, &error)),
+        _ => Ok(()),
+    }
+}
+
+/// Also removes the list of axioms that a verdict left beside it.
+#[unconfined]
+pub fn remove_old_output(path: &str) -> Result<(), String> {
+    remove_old(path)?;
+    remove_old(&axioms_beside(path))
+}
+
+/// The file that lists an executable's axioms.
+pub fn axioms_beside(executable: &str) -> String {
+    format!("{executable}.axioms")
+}
+
+#[unconfined]
+pub fn write_executable(path: &str, bytes: &Rope) -> Result<(), String> {
+    let (mut file, partial) = begin_executable(path)?;
+    let outcome = write_rope(&mut file, bytes).map_err(|error| cannot("write", path, &error));
+    end_executable(path, file, &partial, outcome)
+}
+
+/// Gives a new, empty file, which no other build has, and its name. It gets its last name only once it is
+/// whole, since an executable has no checksum.
+#[unconfined]
+pub fn begin_executable(path: &str) -> Result<(File, String), String> {
+    if fs::metadata(path).is_ok_and(|old| !old.is_file()) {
+        return Err(format!("error: {path} isn't a regular file"));
+    }
+
+    for number in 0..u32::MAX {
+        let partial = format!("{path}.{number}.partial");
+        match create_executable(&partial) {
+            Ok(file) => return Ok((file, partial)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(cannot("create", &partial, &error)),
+        }
+    }
+    Err(format!("error: every name for a partial {path} is taken"))
+}
+
+#[unconfined]
+fn create_executable(path: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o777)
+        .open(path)
+}
+
+/// Names the file, or removes it after an error.
+#[unconfined]
+pub fn end_executable(
+    path: &str,
+    file: File,
+    partial: &str,
+    outcome: Result<(), String>,
+) -> Result<(), String> {
+    drop(file);
+    let outcome = outcome.and_then(|()| fs::rename(partial, path).map_err(|error| cannot(
+        "write", path, &error,
+    )));
+    if outcome.is_err() {
+        let _ = remove_old(partial);
+    }
+    outcome
+}
+
+/// An executable's name while it is being patched.
+pub fn partial_path(path: &str) -> String {
+    format!("{path}.partial")
+}
+
+#[unconfined]
+fn write_each(path: &str, chunks: &[Vec<u8>]) -> io::Result<()> {
+    let (mut file, mut short) = (create(path)?, Vec::new());
+    for chunk in chunks {
+        if short.len().saturating_add(chunk.len()) > BUFFER_BYTES {
+            file.write_all(&short)?;
+            short.clear();
+        }
+        if chunk.len() < BUFFER_BYTES {
+            short.extend_from_slice(chunk);
+        } else {
+            file.write_all(chunk)?;
+        }
+    }
+    file.write_all(&short)
+}
+
+#[unconfined]
+fn write_each_and_tail(path: &str, head: &[Vec<u8>], tail: &[u8]) -> io::Result<()> {
+    let mut file = create(path)?;
+    for chunk in head {
+        file.write_all(chunk)?;
+    }
+    file.write_all(tail)?;
+    file.write_all(&(tail.len() as u64).to_le_bytes())
+}
+
+#[unconfined]
+fn create(path: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+}
+
+#[unconfined]
+pub fn read(path: &str) -> Result<Vec<u8>, String> {
+    Disk.read(path)
+        .map_err(|error| cannot("read", path, &error))
+}
+
+pub fn cannot(verb: &str, path: &str, error: &io::Error) -> String {
+    format!("error: can't {verb} {path}: {error}")
+}
+
+#[unconfined]
+pub fn note(text: &str) -> Result<(), String> {
+    match io::stderr().write_all(format!("note: {text}\n").as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(format!("error: can't print a note: {error}")),
+    }
+}
+
+fn too_large(path: &str) -> String {
+    format!(
+        "error: can't write {path}: a part of the object has more than {} bytes",
+        limits::MAX_BLOCK_BYTES
+    )
+}
+
+#[unconfined]
+pub fn is_file(path: &str) -> bool {
+    fs::metadata(path).is_ok_and(|it| it.is_file())
+}
+
+pub fn damaged(path: &str) -> String {
+    format!("error: {path} is damaged, or is the wrong kind of file")
+}

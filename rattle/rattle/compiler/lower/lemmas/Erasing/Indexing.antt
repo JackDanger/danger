@@ -1,0 +1,419 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `intern` finds each term that was made, and makes each other term once.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.body.specs.Erasure use compare_terms, position_of
+from Rattle.body.specs.Lemmas.Bodies use range_stays
+from Rattle.lower.specs.Internal.Erasures.Interning use
+    EndBy, HasInterned, IsForm, IsIndexed, KeepsEntries, arguments_of, chain_for, leads_to, made,
+    term_for
+from Rattle.lower.specs.Lemmas.Erasing.Interning use term_for_injective
+from Rattle.lower.specs.Lemmas.Lists use by_test, map_agrees
+from Rattle.lower.types use erasure-Erasure as Erasure, erasure-Known as Known
+from Rattle.mir.specs.Meaning use term_of
+from Rattle.types.types use head-Head as Head
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use slice
+from RattleLemmas.Proofs.Lists.Appending use get_elem?-push, get_or-push, length-push
+from RattleLemmas.Proofs.Lists.Edits use get_or-set_other
+from RattleLemmas.Proofs.Lists.Hints use get_elem?_cases
+from RattleLemmas.Proofs.Lists.Parts use slice_to_end
+from RattleLemmas.Proofs.Quantifiers use All-Contains, All-push, Contains-cons, Contains-head
+from RattleLemmas.Proofs.Tests use
+    eq_of_eqb, eqb_of_eq, le_of_not-ltb, lt_of_ltb, ltb_of_lt, not-ltb_of_le
+from RattleLemmas.Quantifiers use All, AllPairs, Contains
+from RattleLemmas.Tests use IsTrue
+from RattleLists.Cases use same_some
+from RattleLists.Elements use at_front, is_below, or_is, still_at
+from RattleLists.Ends use map_next
+from native.Bool use eqb, ltb
+from native.List use
+    drop, drop-take, get_elem?, get_elem?-eq-get_or, get_or, get_or-append, get_or-map_of_lt,
+    get_or-set_same, get_or_irrel, length, length-append, length-map, length-set, length-take_of_le,
+    set, take, take-append-drop
+from native.Numerals use add-one
+from std.Bool use false, or-true
+from std.List use IsPrefix, List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev term_in : Erasure → Known → Mir.Term
+term_in it known = term_for known.form (arguments_of it known)
+
+each_found : {A : Type 0} (P : A → Type 0) (list : List A) (at : ℕ) (a : A)
+    → All P list
+    → get_elem? list at ≡ Some a
+    → P a
+each_found P list at a each found =
+    All-Contains P list a each (at, is_below list at {a = a} found, or_is list at a {a = a} found)
+
+position_of_first : (term : Mir.Term) (terms : List Mir.Term) (at : ℕ)
+    → at < length terms
+    → get_or terms at term ≡ term
+    → ((earlier : ℕ) → earlier < at → get_or terms earlier term ≢ term)
+    → position_of term terms ≡ at
+position_of_first term [] at inside _ _ = absurd omega
+position_of_first term (first ∷ rest) zero _ here _ =
+    elim (compare_terms term first)
+      as (λ it. elim it [ yes _ ↦ 0 | no _ ↦ position_of term rest + 1 ] ≡ 0) [
+        | yes _ ↦ refl
+        | no differs ↦ absurd (differs (sym here))
+      ]
+position_of_first term (first ∷ rest) (suc at) inside here earlier =
+    let later = position_of_first term rest at omega here λ it below. earlier (suc it) omega in
+    elim (compare_terms term first)
+      as (λ it. elim it [ yes _ ↦ 0 | no _ ↦ position_of term rest + 1 ] ≡ suc at) [
+        | yes same ↦ absurd (earlier 0 omega (sym same))
+        | no _ ↦ omega only later
+      ]
+
+position_of_absent : (term : Mir.Term) (terms : List Mir.Term)
+    → (Contains terms term → ⊥)
+    → position_of term terms ≡ length terms
+position_of_absent term [] _ = refl
+position_of_absent term (first ∷ rest) absent =
+    let later =
+      position_of_absent term rest λ found. absent (Contains-cons first rest term found) in
+    elim (compare_terms term first)
+      as (λ it. elim it [ yes _ ↦ 0 | no _ ↦ position_of term rest + 1 ] ≡ suc (length rest)) [
+        | yes same ↦
+            absurd (absent (subst (Contains (first ∷ rest)) (sym same) (Contains-head first rest)))
+        | no _ ↦ omega only later
+      ]
+
+pub apart_from_new : {A : Type 0} (list : List A) (a : A)
+    → AllPairs (λ x y. x ≢ y) list
+    → (Contains list a → ⊥)
+    → AllPairs (λ x y. x ≢ y) (list ++ [ a ])
+apart_from_new list a apart absent i j default ordered inside =
+    let in_list : i < length list = omega only (ordered, inside, length-push list a) in
+    let first = get_or-append list [ a ] default i in_list in
+    by_test (ltb j (length list))
+      (λ old.
+        let below = lt_of_ltb _ _ old in
+        rw (first, get_or-append list [ a ] default j below) (apart i j default ordered below))
+      λ last.
+        let is_last : length list ≡ j =
+          omega only (le_of_not-ltb _ _ last, inside, length-push list a) in
+        rw (first, get_or-push list a default j is_last)
+          λ same. absent (i, in_list, get_or_irrel list a default {n = i} in_list ∙ same)
+
+-- A chain still leads where it led once there are more terms.
+leads_on : (old new : Erasure)
+    → IsPrefix old.known new.known
+    → (fuel more : ℕ) (next : Option ℕ) (position : ℕ) → fuel ≤ more
+    → IsTrue (leads_to old fuel next position)
+    → IsTrue (leads_to new more next position)
+leads_on _ _ _ zero _ _ _ _ leads = absurd (cc only leads)
+leads_on _ _ _ (suc _) zero _ _ enough _ = absurd omega
+leads_on _ _ _ (suc _) (suc _) None _ _ leads = leads
+leads_on old new longer (suc fuel) (suc more) (Some next) position enough leads =
+    by_test (eqb next position) (λ here. rw here)
+      λ later. elim (get_elem?_cases old.known next).1 [
+        | inl (known, _, found, _) ↦
+            let still : get_elem? new.known next ≡ Some known =
+              rw (← longer.1) (still_at old.known longer.0 next {a = known} found) in
+            rw (later, still)
+              (leads_on old new longer fuel more known.earlier position omega
+                (rw (later, found) at leads))
+        | inr (_, missing) ↦ absurd (cc only (rw (later, missing) at leads))
+      ]
+
+mod _ (old new : Erasure) (same_known : new.known ≡ old.known)
+    (same_chains : new.chains ≡ old.chains) where
+  other_arguments :
+      All (λ it. arguments_of new it ≡ arguments_of old it) old.known
+      → EndBy old (length new.arguments)
+      → IsIndexed old
+      → IsIndexed new × (made new ≡ made old)
+  other_arguments stay inside indexed =
+      let same_made : made new ≡ made old =
+        ap (map (term_in new)) same_known
+        ∙ map_agrees _ _ old.known λ at default in_range.
+          ap (term_for (get_or old.known at default).form) (stay at default in_range) in
+      (record {
+        are_forms = rw same_known λ at default in_range.
+            subst (IsForm (get_or old.known at default).form) (sym (stay at default in_range))
+              (indexed.are_forms at default in_range);
+        are_inside = rw same_known inside;
+        are_distinct = subst (AllPairs λ a b. a ≢ b) (sym same_made) indexed.are_distinct;
+        are_chained = λ position it found.
+            let was_found = rw same_known at found in
+            let stays =
+              each_found (λ its. arguments_of new its ≡ arguments_of old its) old.known position it
+                stay was_found in
+            rw (same_chains, stays)
+              (leads_on old new ([], append-nil _ ∙ sym same_known) _ _ _ position
+                (omega only (ap length same_known)) (indexed.are_chained position it was_found));
+      },
+        same_made)
+
+  pub more_arguments :
+      IsPrefix old.arguments new.arguments → IsIndexed old → IsIndexed new × (made new ≡ made old)
+  more_arguments longer indexed =
+      other_arguments
+        (λ at default in_range.
+          let it = get_or old.known at default in
+          ap (λ all. slice all it.start it.end) (sym longer.1)
+          ∙ range_stays old.arguments longer.0 it.start it.end
+              (indexed.are_inside at default in_range))
+        (λ at default in_range. omega only (indexed.are_inside at default in_range,
+          ap length longer.1, length-append old.arguments longer.0))
+        indexed
+
+  fewer_arguments : (start : ℕ)
+      → start ≤ length old.arguments
+      → new.arguments ≡ take start old.arguments
+      → EndBy old start
+      → IsIndexed old
+      → IsIndexed new × (made new ≡ made old)
+  fewer_arguments start in_range cut ends =
+      let all = old.arguments in
+      let as_long : length new.arguments ≡ start =
+        ap length cut ∙ length-take_of_le start all in_range in
+      other_arguments
+        (λ at default inside.
+          let it = get_or old.known at default in
+          sym (
+            ap (λ its. slice its it.start it.end)
+              (sym (take-append-drop start all) ∙ ap (λ its. its ++ drop start all) (sym cut))
+            ∙ range_stays new.arguments (drop start all) it.start it.end
+                (omega only (ends at default inside, as_long))))
+        (rw as_long ends)
+
+mod _ (old : Erasure) (form : Head) (arguments : List ℕ) where
+  -- If the term was made, the chain leads to it from `next` on.
+  abbrev pub IsAhead : (next : Option ℕ) → Type 0
+  IsAhead next =
+      IsForm form arguments
+      → IsIndexed old
+      → (position : ℕ) (known : Known) → get_elem? old.known position ≡ Some known
+      → term_for known.form (arguments_of old known) ≡ term_for form arguments
+      → (fuel : ℕ) × IsTrue (leads_to old fuel next position)
+
+  same_form : (position : ℕ) (known : Known)
+      → IsForm form arguments
+      → IsIndexed old
+      → get_elem? old.known position ≡ Some known
+      → term_in old known ≡ term_for form arguments
+      → (known.form ≡ form) × (arguments_of old known ≡ arguments)
+  same_form position known is_form indexed found =
+      term_for_injective known.form form _ arguments
+        (each_found (λ (it : Known). IsForm it.form (arguments_of old it)) old.known position known
+          indexed.are_forms found)
+        is_form
+
+  pub is_ahead_at_first : (next : Option ℕ)
+      → get_elem? old.chains (chain_for (length old.chains) form arguments) ≡ Some next
+      → IsAhead next
+  is_ahead_at_first next first is_form indexed position known found same =
+      let (same_head, same_arguments) = same_form position known is_form indexed found same in
+      (length old.known,
+        rw (same_head, same_arguments, or_is old.chains _ None {a = next} first) at
+          (indexed.are_chained position known found))
+
+  pub stored_arguments :
+      (known : Known) → drop known.start (take known.end old.arguments) ≡ arguments_of old known
+  stored_arguments known = drop-take known.start known.end old.arguments
+
+  pub is_still_ahead : (next : ℕ) (other : Known)
+      → get_elem? old.known next ≡ Some other
+      → (other.form ≡ form → arguments_of old other ≡ arguments → ⊥)
+      → IsAhead (Some next)
+      → IsAhead other.earlier
+  is_still_ahead next other is_next differs ahead is_form indexed position known found same =
+      let (same_head, same_arguments) = same_form position known is_form indexed found same in
+      let later : eqb next position ≡ false =
+        by_test (eqb next position)
+          (λ here.
+            let is_it : other ≡ known =
+              same_some {a = other} {b = known} (sym is_next ∙ rw (eq_of_eqb _ _ here) found) in
+            absurd (differs (rw is_it same_head) (rw is_it same_arguments)))
+          λ other. other in
+      step later (ahead is_form indexed position known found same)
+    where
+      step :
+          eqb next position ≡ false
+          → (fuel : ℕ) × IsTrue (leads_to old fuel (Some next) position)
+          → (fuel : ℕ) × IsTrue (leads_to old fuel other.earlier position)
+      step _ (zero, leads) = absurd (cc only leads)
+      step later (suc fuel, leads) = (fuel, rw (later, is_next) at leads)
+
+  is_absent :
+      IsAhead None
+      → IsForm form arguments
+      → IsIndexed old
+      → Contains (made old) (term_for form arguments)
+      → ⊥
+  is_absent ahead is_form indexed (position, inside, is_there) =
+      let default : Known = record { form = form; start = 0; end = 0; earlier = None } in
+      let in_range : position < length old.known =
+        omega only (inside, length-map old.known (term_in old)) in
+      nowhere (
+        ahead is_form indexed position _
+          (get_elem?-eq-get_or old.known default {n = position} in_range)
+          (sym (get_or-map_of_lt old.known default _ position (term_in old) in_range) ∙ is_there))
+    where
+      nowhere : (fuel : ℕ) × IsTrue (leads_to old fuel None position) → ⊥
+      nowhere (zero, leads) = cc only leads
+      nowhere (suc _, leads) = cc only leads
+
+  mod _ (new : Erasure) (start result : ℕ) (keeps : KeepsEntries old new) where
+    pub finds_again : (position : ℕ) (known : Known)
+        → get_elem? old.known position ≡ Some known
+        → known.form ≡ form
+        → arguments_of old known ≡ arguments
+        → start ≤ length old.arguments
+        → new.arguments ≡ take start old.arguments
+        → new.known ≡ old.known
+        → new.chains ≡ old.chains
+        → new.terms ≡ old.terms
+        → result ≡ old.parameter_count + position
+        → EndBy old start
+        → IsIndexed old
+        → HasInterned old new (term_for form arguments) result
+    finds_again position known found same_head same_arguments in_range cut same_known same_chains
+          same_terms number ends indexed =
+        let term = term_for form arguments in
+        let inside = is_below old.known position {a = known} found in
+        let in_made : position < length (made old) =
+          omega only (inside, length-map old.known (term_in old)) in
+        let here : get_or (made old) position term ≡ term =
+          get_or-map_of_lt old.known known term position (term_in old) inside
+          ∙ ap (term_in old) (or_is old.known position known {a = known} found)
+          ∙ ap₂ term_for same_head same_arguments in
+        let is_at : position_of term (made old) ≡ position =
+          position_of_first term (made old) position in_made here λ earlier below same.
+            indexed.are_distinct earlier position term below in_made (same ∙ sym here) in
+        let (still, same_made) =
+          fewer_arguments old new same_known same_chains start in_range cut ends indexed in
+        record {
+          is_indexed = still;
+          keeps = keeps;
+          writes = λ _ written. ap (map term_of) same_terms ∙ written ∙ sym same_made;
+          number = rw is_at number;
+          makes = rw (is_at, ltb_of_lt position _ in_made) same_made;
+        }
+
+    mod _ (earlier : Option ℕ) (is_rest : drop start old.arguments ≡ arguments)
+        (same_arguments : new.arguments ≡ old.arguments) where
+      abbrev count : ℕ
+      count = length old.known
+
+      abbrev chain : ℕ
+      chain = chain_for (length old.chains) form arguments
+
+      abbrev added : Known
+      added = record { form = form; start = start; end = length old.arguments; earlier = earlier }
+
+      has_arguments : arguments_of new added ≡ arguments
+      has_arguments = rw same_arguments (slice_to_end old.arguments start ∙ is_rest)
+
+      mod _ (first : get_elem? old.chains chain ≡ Some earlier)
+          (known : new.known ≡ old.known ++ [ added ])
+          (chains : new.chains ≡ set old.chains chain (Some count)) where
+        in_chains : chain < length old.chains
+        in_chains = is_below old.chains chain {a = earlier} first
+
+        begins_chain : get_or new.chains chain None ≡ Some count
+        begins_chain = rw chains (get_or-set_same old.chains chain (Some count) None in_chains)
+
+        as_many_chains : length new.chains ≡ length old.chains
+        as_many_chains = ap length chains ∙ length-set old.chains chain (Some count)
+
+        other_chain : (other : ℕ)
+            → other ≢ chain
+            → get_or new.chains other None ≡ get_or old.chains other None
+        other_chain other differs =
+            rw chains (get_or-set_other old.chains chain other (Some count) None differs)
+
+        as_many : length new.known ≡ suc count
+        as_many = ap length known ∙ length-push old.known added ∙ add-one count
+
+        is_last : get_elem? new.known count ≡ Some added
+        is_last = rw known (get_elem?-push old.known added count refl)
+
+        still_chained : (position : ℕ) (it : Known)
+            → IsTrue (
+                leads_to old count
+                  (get_or old.chains
+                    (chain_for (length old.chains) it.form (arguments_of old it))
+                    None)
+                  position)
+            → IsTrue (
+                leads_to new
+                  (suc count)
+                  (get_or new.chains
+                    (chain_for (length old.chains) it.form (arguments_of old it))
+                    None)
+                  position)
+        still_chained position it leads =
+            let its = chain_for (length old.chains) it.form (arguments_of old it) in
+            let goes_on = leads_on old new ([ added ], sym known) count in
+            by_test (eqb its chain)
+              (λ is_same.
+                let same = eq_of_eqb its chain is_same in
+                let from_earlier =
+                  goes_on count earlier position omega
+                    (rw (same, or_is old.chains chain None {a = earlier} first) at leads) in
+                rw (same, begins_chain, is_last, from_earlier) (or-true _))
+              λ is_other.
+                rw (other_chain its λ same. grind_qf only (same, is_other))
+                  (goes_on (suc count) _ position omega leads)
+
+        pub makes_anew :
+            IsAhead None
+            → (old.first_sealed ≡ None
+                → map term_of new.terms ≡ map term_of old.terms ++ [ term_for form arguments ])
+            → result ≡ old.parameter_count + count
+            → IsForm form arguments
+            → IsIndexed old
+            → HasInterned old new (term_for form arguments) result
+        makes_anew ahead pushed number is_form indexed =
+            let term = term_for form arguments in
+            let absent = is_absent ahead is_form indexed in
+            let at_end = position_of_absent term (made old) absent in
+            let grown : made new ≡ made old ++ [ term ] =
+              ap (map (term_in new)) known
+              ∙ map_next (term_in new) old.known added
+              ∙ ap₂ (λ before its. before ++ [ term_for form its ]) (rw same_arguments)
+                  has_arguments in
+            record {
+              is_indexed = record {
+                are_forms = rw known (
+                    All-push (λ (it : Known). IsForm it.form (arguments_of new it)) old.known added
+                      (rw same_arguments indexed.are_forms)
+                      (subst (IsForm form) (sym has_arguments) is_form));
+                are_inside =
+                    rw (known, same_arguments)
+                      (All-push (λ (it : Known). it.end ≤ length old.arguments) old.known added
+                        indexed.are_inside omega);
+                are_distinct =
+                    subst (AllPairs λ a b. a ≢ b) (sym grown)
+                      (apart_from_new (made old) term indexed.are_distinct absent);
+                are_chained = λ position it found.
+                    by_test (ltb position count)
+                      (λ is_old.
+                        let was_found : get_elem? old.known position ≡ Some it =
+                          sym (at_front old.known [ added ] position (lt_of_ltb _ _ is_old))
+                          ∙ rw known at found in
+                        rw (as_many, as_many_chains, same_arguments)
+                          (still_chained position it (indexed.are_chained position it was_found)))
+                      λ is_new.
+                        let last : position ≡ count = omega only (le_of_not-ltb _ _ is_new, as_many,
+                          is_below new.known position {a = it} found) in
+                        let is_added : it ≡ added =
+                          same_some {a = it} {b = added} (sym found ∙ rw last is_last) in
+                        rw (is_added, has_arguments, as_many, as_many_chains, begins_chain, last,
+                          eqb_of_eq count count refl);
+              };
+              keeps = keeps;
+              writes = λ open_to_terms written.
+                  pushed open_to_terms ∙ ap (λ it. it ++ [ term ]) written ∙ sym grown;
+              number = rw (at_end, length-map old.known (term_in old)) number;
+              makes =
+                  rw (at_end, not-ltb_of_le (length (made old)) (length (made old)) omega) grown;
+            }

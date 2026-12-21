@@ -1,0 +1,249 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The whole part of a float, and what lowering its exponent does to it.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    exponent_bias, fraction_bits, infinity_pattern, sign_pattern, two_to_the_63
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatGrid use by_order
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use
+    IsPattern, down_is_positive, of_bits-signed_pattern, signed_pattern
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatUnits use
+    Measures, infinity, pattern_measures, special_pattern, units_grow, units_of
+from RattleIeee.Bits use hid, of_bits
+from RattleIeee.Convert use to_signed
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, down, fin, inf, is_nan, low, nan, prec, up, with_sign
+from RattleIntegers.Integer use negative, pos, ℤ
+from RattleSep.Proofs.Ieee.Nearest use div_same
+from native.Bits use two-pow-pos
+from native.Bool use eqb, leb
+from native.Nat use pow-add
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsFinite : Float → Type 0
+IsFinite (fin _ _ _) = Unit
+IsFinite _ = ⊥
+
+-- The float is finite, and has this sign and this magnitude once its fraction is dropped.
+abbrev pub HasWhole : Float → (sign : Bool) (whole : ℕ) → Type 0
+HasWhole (fin own m e) sign whole = (own ≡ sign) × (m * up e / down e ≡ whole)
+HasWhole _ _ _ = ⊥
+
+abbrev pub signed_whole : (sign : Bool) (whole : ℕ) → ℤ
+signed_whole sign whole = cond sign (negative whole) (pos whole)
+
+abbrev pub saturated : (bits : ℕ) (sign : Bool) (whole : ℕ) → ℤ
+saturated bits sign whole =
+    cond sign (negative (min whole (2 ^ bits))) (pos (min whole (2 ^ bits - 1)))
+
+pub to_signed_whole : (bits : ℕ) (x : Float) (sign : Bool) (whole : ℕ)
+    → HasWhole x sign whole
+    → (is_nan x ≡ false) × (to_signed bits x ≡ saturated bits sign whole)
+to_signed_whole bits (fin _ _ _) _ _ has = (refl, λ i. saturated bits (has.0 i) (has.1 i))
+to_signed_whole _ _ _ _ never = absurd never
+
+pub not_saturated : (bits : ℕ) (sign : Bool) (whole : ℕ)
+    → whole < 2 ^ bits
+    → saturated bits sign whole ≡ signed_whole sign whole
+not_saturated _ true _ is_small = ap negative (omega only is_small)
+not_saturated _ false _ is_small = ap pos (omega only is_small)
+
+measured_whole : (c n : ℕ) (sign : Bool) (x : Float)
+    → 0 < c
+    → Measures c x n
+    → HasWhole (with_sign sign x) sign (n / c)
+measured_whole c n _ (fin _ m e) is_positive has =
+    (refl, div_same (m * up e) (down e) n c (down_is_positive e) is_positive has.1)
+measured_whole _ _ _ _ _ never = absurd never
+
+abbrev unsigned : Format → (word : ℕ) → ℕ
+unsigned f word = word % sign_pattern f
+
+abbrev sign_in : Format → (word : ℕ) → Bool
+sign_in f word = leb (sign_pattern f) word
+
+sign_and_rest : (f : Format) (word : ℕ)
+    → IsPattern f word
+    → (signed_pattern f (sign_in f word) (unsigned f word) ≡ word)
+      × (sign_in f (unsigned f word) ≡ false)
+sign_and_rest binary32 _ is_small = grind_qf only is_small
+sign_and_rest binary64 _ is_small = grind_qf only is_small
+
+with_own_sign : (f : Format) (word : ℕ)
+    → IsPattern f word
+    → of_bits f word ≡ with_sign (sign_in f word) (of_bits f (unsigned f word))
+with_own_sign f word is_small =
+    ap (of_bits f) (sym (sign_and_rest f word is_small).0)
+    ∙ (of_bits-signed_pattern f (sign_in f word) (unsigned f word)).1
+
+pattern_whole : (f : Format) (word : ℕ)
+    → IsPattern f word
+    → unsigned f word < infinity f
+    → HasWhole (of_bits f word) (sign_in f word) (units_of f (unsigned f word) / 2 ^ low f)
+pattern_whole f word is_small is_finite =
+    subst⁻¹ (λ x. HasWhole x (sign_in f word) (units_of f (unsigned f word) / 2 ^ low f))
+      (with_own_sign f word is_small)
+      (measured_whole _ _ (sign_in f word) _ (two-pow-pos (low f))
+        (pattern_measures f (unsigned f word) is_finite))
+
+finite_pattern : (f : Format) (word : ℕ)
+    → IsPattern f word
+    → IsFinite (of_bits f word)
+    → unsigned f word < infinity f
+finite_pattern f word is_small is_finite =
+    by_order (infinity f) (unsigned f word)
+      (λ is_large.
+        let (sign, is_quiet, payload, is_special) =
+          special_pattern f (unsigned f word) is_large (sign_and_rest f word is_small).1 in
+        absurd (
+          is_not_special (sign_in f word) (eqb (unsigned f word % hid f) 0) sign is_quiet payload (
+            subst IsFinite
+              (with_own_sign f word is_small ∙ ap (with_sign (sign_in f word)) is_special)
+              is_finite)))
+      λ is_less. is_less
+  where
+    is_not_special : (new b sign is_quiet : Bool) (payload : ℕ)
+        → ¬ (IsFinite (with_sign new (cond b (inf sign) (nan sign is_quiet payload))))
+    is_not_special _ true _ _ _ never = never
+    is_not_special _ false _ _ _ never = never
+
+normal_units : (f : Format) (word exponent : ℕ)
+    → word / hid f ≡ suc exponent
+    → units_of f word ≡ (hid f + word % hid f) * 2 ^ exponent
+unfolding units_of
+normal_units f word exponent has_exponent = rw has_exponent
+
+units_of_63 : (f : Format) → units_of f (two_to_the_63 f) ≡ 2 ^ 63 * 2 ^ low f
+unfolding units_of
+units_of_63 binary32 = refl
+units_of_63 binary64 = refl
+
+-- ## Lowering the exponent
+
+abbrev pub exponent_in : Format → (word : ℕ) → ℕ
+exponent_in format word = word % sign_pattern format / 2 ^ fraction_bits format
+
+-- How many digits the float has beyond those of an `i64`.
+abbrev pub excess_in : Format → (word : ℕ) → ℕ
+excess_in format word = exponent_in format word - (exponent_bias format + 62)
+
+abbrev pub lowered : Format → (word : ℕ) → ℕ
+lowered format word = word - excess_in format word * 2 ^ fraction_bits format
+
+pub record Lowering (format : Format) (word : ℕ) : Type 0 where
+  pub sign : Bool
+  pub digits : ℕ
+  pub is_small : digits < 2 ^ 63
+  pub has_digits : (excess_in format word ≡ 0) ⊎ (0 < digits)
+  pub before : HasWhole (of_bits format word) sign (digits * 2 ^ excess_in format word)
+  pub after : HasWhole (of_bits format (lowered format word)) sign digits
+  pub is_finite : word % sign_pattern format < infinity_pattern format
+
+small_fields : (f : Format) (word steps : ℕ)
+    → exponent_in f word ≤ exponent_bias f + 62
+    → (unsigned f word < two_to_the_63 f)
+      × (excess_in f word ≡ 0)
+      × (lowered f word ≡ word)
+      × (steps < 2 ^ 63 * 2 ^ low f → steps / 2 ^ low f < 2 ^ 63)
+small_fields binary32 _ _ is_low = omega only is_low
+small_fields binary64 _ _ is_low = omega only is_low
+
+lowers_small : (f : Format) (word : ℕ)
+    → IsPattern f word
+    → unsigned f word < infinity f
+    → exponent_in f word ≤ exponent_bias f + 62
+    → Lowering f word
+lowers_small f word is_small is_finite is_low =
+    let steps = units_of f (unsigned f word) in
+    let digits = steps / 2 ^ low f in
+    let (is_below, no_excess, is_same, divides) = small_fields f word steps is_low in
+    let has = pattern_whole f word is_small is_finite in
+    let once : digits * 2 ^ excess_in f word ≡ digits =
+      ap (λ k. digits * 2 ^ k) no_excess ∙ omega only in
+    record {
+      sign = sign_in f word;
+      digits = digits;
+      is_small = divides (subst (λ n. steps < n) (units_of_63 f) (units_grow f _ _ is_below));
+      has_digits = inl no_excess;
+      before = subst⁻¹ (HasWhole (of_bits f word) (sign_in f word)) once has;
+      after = subst⁻¹ (λ it. HasWhole (of_bits f it) (sign_in f word) digits) is_same has;
+      is_finite = is_finite;
+    }
+
+abbrev top_exponent : Format → ℕ
+top_exponent f = exponent_bias f + 61
+
+abbrev digits_of : Format → (fraction : ℕ) → ℕ
+digits_of f fraction = (hid f + fraction) * 2 ^ (63 - prec f)
+
+large_fields : (f : Format) (word : ℕ)
+    → IsPattern f word
+    → unsigned f word < infinity f
+    → exponent_bias f + 62 < exponent_in f word
+    → let less = lowered f word in
+      let fraction = unsigned f word % hid f in
+      (IsPattern f less × (unsigned f less < infinity f))
+      × (unsigned f word / hid f ≡ suc (top_exponent f + excess_in f word))
+      × (unsigned f less / hid f ≡ suc (top_exponent f))
+      × (unsigned f less % hid f ≡ fraction)
+      × (sign_in f less ≡ sign_in f word)
+      × (digits_of f fraction < 2 ^ 63)
+      × (0 < digits_of f fraction)
+large_fields binary32 _ is_small is_finite is_high = grind_qf only (is_small, is_finite, is_high)
+large_fields binary64 _ is_small is_finite is_high = grind_qf only (is_small, is_finite, is_high)
+
+scaled_digits : (f : Format) (fraction scale : ℕ)
+    → (hid f + fraction) * (2 ^ top_exponent f * scale) / 2 ^ low f ≡ digits_of f fraction * scale
+scaled_digits binary32 _ _ = omega only
+scaled_digits binary64 _ _ = omega only
+
+lowers_large : (f : Format) (word : ℕ)
+    → IsPattern f word
+    → unsigned f word < infinity f
+    → exponent_bias f + 62 < exponent_in f word
+    → Lowering f word
+lowers_large f word is_small is_finite is_high =
+    let less = lowered f word in
+    let excess = excess_in f word in
+    let fraction = unsigned f word % hid f in
+    let (is_held, has_exponent, has_lower, same_fraction, same_sign, is_short, has_digits) =
+      large_fields f word is_small is_finite is_high in
+    let before : units_of f (unsigned f word) / 2 ^ low f ≡ digits_of f fraction * 2 ^ excess =
+      ap (λ n. n / 2 ^ low f)
+        (normal_units f _ _ has_exponent
+          ∙ ap (λ n. (hid f + fraction) * n) (pow-add 2 (top_exponent f) excess))
+      ∙ scaled_digits f fraction (2 ^ excess) in
+    let after : units_of f (unsigned f less) / 2 ^ low f ≡ digits_of f fraction =
+      ap (λ n. n / 2 ^ low f)
+        (normal_units f _ _ has_lower
+          ∙ ap (λ n. (hid f + n) * 2 ^ top_exponent f) same_fraction
+          ∙ ap (λ n. (hid f + fraction) * n) {y = 2 ^ top_exponent f * 1} (omega only))
+      ∙ scaled_digits f fraction 1
+      ∙ omega only in
+    record {
+      sign = sign_in f word;
+      digits = digits_of f fraction;
+      is_small = is_short;
+      has_digits = inr has_digits;
+      before =
+          subst (HasWhole (of_bits f word) (sign_in f word)) before
+            (pattern_whole f word is_small is_finite);
+      after =
+          subst (λ sign. HasWhole (of_bits f less) sign (digits_of f fraction)) same_sign
+            (subst (HasWhole (of_bits f less) (sign_in f less)) after
+              (pattern_whole f less is_held.0 is_held.1));
+      is_finite = is_finite;
+    }
+
+pub lowering : (format : Format) (word : ℕ)
+    → IsPattern format word
+    → IsFinite (of_bits format word)
+    → Lowering format word
+lowering f word is_small is_finite =
+    let is_below = finite_pattern f word is_small is_finite in
+    by_order (exponent_in f word) (exponent_bias f + 62) (lowers_small f word is_small is_below)
+      (lowers_large f word is_small is_below)

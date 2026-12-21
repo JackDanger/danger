@@ -1,0 +1,323 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The registers that each instruction uses beyond the general ones. The operating system must
+-- have enabled them.
+use X86.Base.Size.{Size}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  cvtpi2pdEntersMmx, cvtpi2psEntersMmx, maskmovqNeedsSse, repeatCheckedLast, vexMxcsrIgnoresEm,
+  vexMxcsrNeedsAvx,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{Bool, eqBits, false, true, !◌, if◌then◌else◌, ◌&&◌, ◌==◌, ◌||◌}
+use X86.Insn.Simd.MmxOperand.{beginMmx}
+use X86.Insn.Simd.SimdMove
+use X86.Insn.Simd.VecOperand.{requireSimd}
+use X86.Sem.Fault.{nmIf, ud, udIf}
+use X86.Sem.Sem.{Sem, pure, quirk, regs, shows, usuallyIf, whenShown, whenShownIf, ◌>>=◌, ◌>>◌}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Instr.Instr.{
+  arithmetic, bitOps, branch, cache, cet, confidential, crypto, exchange, far, flag, mmxMove, move,
+  opmask, port, privileged, segment, shift, simdCompare, simdConvert, simdFloat, simdInt, simdMath,
+  simdMove, simdShuffle, stack, state, string, svm, system, tsx, uintr, vmx, wait,
+}
+use X86.Syntax.Operand.{Encoding, OrMmx}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.MmxMem.{mem, reg}
+use X86.Syntax.Simd.{
+  Crypto, MmxMove, SimdCompare, SimdConvert, SimdFloat, SimdInt, SimdMath, SimdMove, SimdShuffle,
+  SsePrecision,
+}
+use X86.Syntax.Simd.Crypto.{
+  aes, aesimc, aeskeygenassist, gf2p8affine, gf2p8mulb, pclmulqdq, sha, sha512msg, sha512rnds2, sm3,
+  sm4,
+}
+use X86.Syntax.Simd.SimdCompare.{
+  pcmpeq, pcmpgt, pcmpstr, ptest, vp2intersect, vpcmp, vpconflict, vtest,
+}
+use X86.Syntax.Simd.SimdConvert.{
+  biasedToFp8, fromGpr, fromGprStatic, fromMmx, halfPairToFp8, halfToFp8, loadSingles, packed,
+  scalar, toGpr, toGprSaturated, toMmx, vcvt2ps2phx, vcvthf82ph, vcvtne2ps2bf16, vcvtneps2bf16,
+  vcvtph2ps, vcvtps2ph, vcvtps2phSae,
+}
+use X86.Syntax.Simd.SimdFloat.{
+  addsub, cmpPacked, cmpPackedToMask, cmpScalar, cmpScalarToMask, comis, complexPacked,
+  complexScalar, dotPairs, dpp, fmaAlternating, fmaPacked, fmaScalar, horizontal, packed, scalar,
+  sqrtPacked, sqrtScalar, vcomx,
+}
+use X86.Syntax.Simd.SimdInt.{
+  binary, doubleShift, doubleShiftImm, floatLogic, horizontal, phminposuw, pmadd, psadbw, shift,
+  shiftImm, slidingSum, unary, vbmac, vpdp, vpmadd52, vpternlog,
+}
+use X86.Syntax.Simd.SimdMath.{
+  binaryPacked, binaryScalar, estimatePacked, estimateScalar, fineEstimatePacked,
+  fineEstimateScalar, fpclassPacked, fpclassScalar, unaryPacked, unaryScalar,
+}
+use X86.Syntax.Simd.SimdShuffle.{
+  blend, blendv, pack, palignr, pshufb, shiftBytes, shuffle, shufp, unpck, valign, vblendm,
+  vbroadcast, vbroadcast32x2, vbroadcastBlock, vcompress, vexpand, vpbroadcastGpr, vperm, vperm2,
+  vpermil, vpmultishiftqb, vpshufbitqmb, vshuf,
+}
+use X86.Syntax.System.{StateInstr}
+use X86.Syntax.System.StateInstr.{
+  emms, fxrstor, fxsave, ldmxcsr, stmxcsr, vldmxcsr, vstmxcsr, vzeroall, vzeroupper, xgetbv, xrstor,
+  xsetbv,
+}
+use X86.Syntax.VecShape.{
+  FloatScalar-source, FloatSource-source, Merged-encoding, Operands, Packed-encoding,
+  Packed-operands, Scalar-encoding, Scalar-operands, ScalarSource-encoding, Shifted-embed,
+  SignBlend-sources, Unary-encoding, Unmasked-encoding, VecDest-encoding, VecForm-encoding,
+  VecSource-names,
+}
+use X86.Syntax.X87Instr.{X87Instr}
+
+pub data ExecUnit : Type 0 where
+  general : ExecUnit
+  x87 : ExecUnit
+  fwait : ExecUnit
+  mmx : ExecUnit
+  simd : (encoding : Encoding) → ExecUnit
+  -- Naming a register twice gives #UD, before or after the other faults.
+  simdDistinct : (encoding : Encoding) (repeated : Bool) → ExecUnit
+  sseAndMmx : ExecUnit
+  -- MMX counts as used under `choice`.
+  sseAndMmxIf : (choice : Choice) → ExecUnit
+  -- MMX, and on some processors SSE.
+  maskmovq : ExecUnit
+  -- VLDMXCSR and VSTMXCSR, which some processors run without AVX state.
+  vexMxcsr : ExecUnit
+  amx : ExecUnit
+  xsave : ExecUnit
+  -- XGETBV and XSETBV ignore CR0.TS.
+  xcr : ExecUnit
+
+unfoldable pub requireXsave : Sem Unit
+requireXsave = do udIf (! (← regs).cr4.osxsave)
+
+-- Fault if the registers are disabled. MMX then takes over the x87 registers. SDM 3A 2.5.
+unfoldable pub enter : ExecUnit → Sem Unit
+enter general = pure tt
+enter x87 = do r ← regs; nmIf (r.cr0.em || r.cr0.ts)
+enter fwait = do r ← regs; nmIf (r.cr0.mp && r.cr0.ts)
+enter mmx = beginMmx
+enter (simd encoding) = requireSimd encoding
+enter (simdDistinct encoding false) = requireSimd encoding
+enter (simdDistinct encoding true) = do whenShown repeatCheckedLast (requireSimd encoding); ud
+enter sseAndMmx = do requireSimd legacy; beginMmx
+enter (sseAndMmxIf choice) = do requireSimd legacy; whenShown choice beginMmx
+enter maskmovq = do
+  whenShownIf maskmovqNeedsSse (! (← regs).cr4.osfxsr) (requireSimd legacy)
+  beginMmx
+enter vexMxcsr = do
+  r ← regs
+  -- Where VEX may need SSE, CR0.EM usually bars these forms.
+  udIf (← usuallyIf vexMxcsrIgnoresEm true (r.cr0.em && (← quirk Quirk.avxMayNeedSse)))
+  if r.cr4.osxsave && ! r.xcr0.avx && (← quirk Quirk.mxcsrIgnoresXcr0)
+      then do udIf (← shows vexMxcsrNeedsAvx); nmIf r.cr0.ts
+      else requireSimd vex
+enter amx = do r ← regs; udIf (! (r.cr4.osxsave && r.xcr0.tilecfg && r.xcr0.tiledata))
+enter xsave = do requireXsave; nmIf (← regs).cr0.ts
+enter xcr = requireXsave
+
+-- ## The unit of each instruction
+
+unfoldable pub OrMmx-unit : {α : Type 0} (encoding : α → Encoding) → OrMmx α → ExecUnit
+OrMmx-unit encoding (OrMmx.mmx _ _) = mmx
+OrMmx-unit encoding (OrMmx.vec v) = simd (encoding v)
+
+unfoldable pub Operands-sharesDst : (v : Operands) → Bool
+Operands-sharesDst v = v.left == v.dst || VecSource-names v.dst v.right
+
+unfoldable pub MmxMove-unit : MmxMove → ExecUnit
+MmxMove-unit (MmxMove.movq2dq _ _) = sseAndMmx
+MmxMove-unit (MmxMove.movdq2q _ _) = sseAndMmx
+MmxMove-unit (MmxMove.maskmovq _ _ _ _) = maskmovq
+MmxMove-unit _ = mmx
+
+unfoldable pub SimdMove-unit : SimdMove → ExecUnit
+SimdMove-unit (SimdMove.vgatherVex _ _ _ dst src mask) =
+    simdDistinct vex (dst == src.index || mask == dst || mask == src.index)
+SimdMove-unit (SimdMove.vgather _ _ _ dst src _) = simdDistinct evex (dst == src.index)
+SimdMove-unit i = simd (SimdMove.shape i).encoding
+
+unfoldable pub SimdInt-unit : SimdInt → ExecUnit
+SimdInt-unit (binary _ _ v) = OrMmx-unit Packed-encoding v
+SimdInt-unit (unary _ _ v) = OrMmx-unit Unary-encoding v
+SimdInt-unit (horizontal _ v) = OrMmx-unit Packed-encoding v
+SimdInt-unit (shift _ _ v) = OrMmx-unit Packed-encoding v
+SimdInt-unit (pmadd _ v) = OrMmx-unit Packed-encoding v
+SimdInt-unit (shiftImm _ _ v _) = OrMmx-unit Unary-encoding (Shifted-embed v)
+SimdInt-unit (psadbw v) = OrMmx-unit Unmasked-encoding v
+SimdInt-unit (floatLogic _ _ v) = simd (Packed-encoding v)
+SimdInt-unit (doubleShift _ _ v) = simd (Packed-encoding v)
+SimdInt-unit (doubleShiftImm _ _ v _) = simd (Packed-encoding v)
+SimdInt-unit (vpdp _ _ _ _ v) = simd (Packed-encoding v)
+SimdInt-unit (vpmadd52 _ v) = simd (Packed-encoding v)
+SimdInt-unit (vpternlog _ v _) = simd (Packed-encoding v)
+SimdInt-unit (slidingSum _ v _) = simd (Packed-encoding v)
+SimdInt-unit (vbmac _ v) = simd (Unmasked-encoding v)
+SimdInt-unit (phminposuw encoding _ _) = simd encoding
+
+unfoldable pub SimdCompare-unit : SimdCompare → ExecUnit
+SimdCompare-unit (pcmpeq _ v) = OrMmx-unit Packed-encoding v
+SimdCompare-unit (pcmpgt _ v) = OrMmx-unit Packed-encoding v
+SimdCompare-unit (ptest form _ _) = simd (VecForm-encoding form)
+SimdCompare-unit (vpconflict _ v) = simd (Unary-encoding v)
+SimdCompare-unit (pcmpstr encoding _ _ _) = simd encoding
+SimdCompare-unit (vtest _ _ _ _) = simd vex
+SimdCompare-unit (vpcmp _ _ _) = simd evex
+SimdCompare-unit (vp2intersect _ _ _ _ _) = simd evex
+
+unfoldable pub SimdShuffle-unit : SimdShuffle → ExecUnit
+SimdShuffle-unit (pack _ _ v) = OrMmx-unit Packed-encoding v
+SimdShuffle-unit (unpck _ _ v) = OrMmx-unit Packed-encoding v
+SimdShuffle-unit (pshufb v) = OrMmx-unit Packed-encoding v
+SimdShuffle-unit (palignr v _) = OrMmx-unit Packed-encoding v
+SimdShuffle-unit (shuffle _ v _) = OrMmx-unit Unary-encoding v
+SimdShuffle-unit (shiftBytes _ v _) = OrMmx-unit Unary-encoding (Shifted-embed v)
+SimdShuffle-unit (shufp _ v _) = simd (Packed-encoding v)
+SimdShuffle-unit (vshuf _ v _) = simd (Packed-encoding v)
+SimdShuffle-unit (vpermil _ v) = simd (Packed-encoding v)
+SimdShuffle-unit (vperm _ _ v) = simd (Packed-encoding v)
+SimdShuffle-unit (vpmultishiftqb v) = simd (Packed-encoding v)
+SimdShuffle-unit (valign _ v _) = simd (Packed-encoding v)
+SimdShuffle-unit (vblendm _ v) = simd (Packed-encoding v)
+SimdShuffle-unit (blend _ v _) = simd (Packed-encoding v)
+SimdShuffle-unit (blendv _ v) = simd (Unmasked-encoding (SignBlend-sources v))
+SimdShuffle-unit (vbroadcast _ v) = simd (Unary-encoding v)
+SimdShuffle-unit (vbroadcastBlock _ _ form _ _) = simd (VecForm-encoding form)
+SimdShuffle-unit (vcompress _ v) = simd (VecDest-encoding v)
+SimdShuffle-unit (vperm2 _ _ _ _ _) = simd vex
+SimdShuffle-unit (vpshufbitqmb _) = simd evex
+SimdShuffle-unit (vpbroadcastGpr _ _ _ _ _) = simd evex
+SimdShuffle-unit (vbroadcast32x2 _ _ _ _ _) = simd evex
+SimdShuffle-unit (vexpand _ _ _ _ _) = simd evex
+
+unfoldable pub SimdFloat-unit : SimdFloat → ExecUnit
+SimdFloat-unit (scalar _ _ v) = simd (Scalar-encoding v)
+SimdFloat-unit (sqrtScalar _ v) = simd (Scalar-encoding v)
+SimdFloat-unit (fmaScalar _ _ _ v) = simd (Scalar-encoding v)
+SimdFloat-unit (packed _ _ v) = simd (Packed-encoding v)
+SimdFloat-unit (fmaPacked _ _ _ v) = simd (Packed-encoding v)
+SimdFloat-unit (fmaAlternating _ _ _ v) = simd (Packed-encoding v)
+SimdFloat-unit (sqrtPacked _ v) = simd (Unary-encoding v)
+-- The destination may not be a source. SDM 2 VFMULCPH.
+SimdFloat-unit (complexScalar _ v) =
+    simdDistinct (Scalar-encoding v)
+      (Operands-sharesDst (Scalar-operands FloatScalar-source Size.b32 v))
+SimdFloat-unit (complexPacked _ v) =
+    simdDistinct (Packed-encoding v)
+      (Operands-sharesDst (Packed-operands FloatSource-source Size.b32 v))
+SimdFloat-unit (addsub _ v) = simd (Packed-encoding v)
+SimdFloat-unit (horizontal _ _ v) = simd (Packed-encoding v)
+SimdFloat-unit (dpp _ v _ _) = simd (Packed-encoding v)
+SimdFloat-unit (cmpPacked _ _ v) = simd (Packed-encoding v)
+SimdFloat-unit (dotPairs _ v) = simd (Packed-encoding v)
+SimdFloat-unit (cmpScalar _ _ v) = simd (Scalar-encoding v)
+SimdFloat-unit (comis _ _ _ right) = simd (ScalarSource-encoding right)
+SimdFloat-unit (cmpScalarToMask _ _ _ _ _ _) = simd evex
+SimdFloat-unit (cmpPackedToMask _ _ _) = simd evex
+SimdFloat-unit (vcomx _ _ _ _) = simd evex
+
+unfoldable pub SimdMath-unit : SimdMath → ExecUnit
+SimdMath-unit (unaryScalar _ _ v) = simd (Scalar-encoding v)
+SimdMath-unit (binaryScalar _ _ v) = simd (Scalar-encoding v)
+SimdMath-unit (unaryPacked _ _ v) = simd (Unary-encoding v)
+SimdMath-unit (binaryPacked _ _ v) = simd (Packed-encoding v)
+SimdMath-unit (estimateScalar _ v) = simd (Scalar-encoding v)
+SimdMath-unit (estimatePacked _ v) = simd (Unary-encoding v)
+SimdMath-unit (fineEstimateScalar _ _ v) = simd (Scalar-encoding v)
+SimdMath-unit (fineEstimatePacked _ _ v) = simd (Unary-encoding v)
+SimdMath-unit (fpclassScalar _ _ _ _ _) = simd evex
+SimdMath-unit (fpclassPacked _ _ _ _ _ _) = simd evex
+
+unfoldable pub SimdConvert-unit : SimdConvert → ExecUnit
+SimdConvert-unit (packed _ v) = simd (Unary-encoding v)
+SimdConvert-unit (scalar _ _ v) = simd (Scalar-encoding v)
+SimdConvert-unit (fromGpr _ _ _ v) = simd (Merged-encoding v)
+SimdConvert-unit (toGpr _ _ _ _ _ src) = simd (ScalarSource-encoding src)
+SimdConvert-unit (fromMmx _ _ (reg _)) = sseAndMmx
+SimdConvert-unit (toMmx _ _ _ _) = sseAndMmx
+SimdConvert-unit (fromMmx SsePrecision.single _ (mem _)) = sseAndMmxIf cvtpi2psEntersMmx
+SimdConvert-unit (fromMmx SsePrecision.double _ (mem _)) = sseAndMmxIf cvtpi2pdEntersMmx
+SimdConvert-unit (vcvtph2ps v) = simd (Unary-encoding v)
+SimdConvert-unit (vcvtps2ph v _) = simd (VecDest-encoding v)
+SimdConvert-unit (vcvtneps2bf16 v) = simd (Unary-encoding v)
+SimdConvert-unit (halfToFp8 _ _ v) = simd (Unary-encoding v)
+SimdConvert-unit (vcvtne2ps2bf16 v) = simd (Packed-encoding v)
+SimdConvert-unit (halfPairToFp8 _ _ v) = simd (Packed-encoding v)
+SimdConvert-unit (biasedToFp8 _ _ v) = simd (Packed-encoding v)
+SimdConvert-unit (vcvt2ps2phx v) = simd (Packed-encoding v)
+SimdConvert-unit (vcvthf82ph v) = simd (Unary-encoding v)
+SimdConvert-unit (loadSingles _ _ _ _ _) = simd vex
+SimdConvert-unit (fromGprStatic _ _ _ _ _ _ _) = simd evex
+SimdConvert-unit (toGprSaturated _ _ _ _ _) = simd evex
+SimdConvert-unit (vcvtps2phSae _ _ _ _) = simd evex
+
+unfoldable pub Crypto-unit : Crypto → ExecUnit
+Crypto-unit (aes _ v) = simd (Unmasked-encoding v)
+Crypto-unit (sm4 _ v) = simd (Unmasked-encoding v)
+Crypto-unit (pclmulqdq v _ _) = simd (Unmasked-encoding v)
+Crypto-unit (gf2p8mulb v) = simd (Packed-encoding v)
+Crypto-unit (gf2p8affine _ v _) = simd (Packed-encoding v)
+Crypto-unit (aesimc encoding _ _) = simd encoding
+Crypto-unit (aeskeygenassist encoding _ _ _) = simd encoding
+Crypto-unit (sha _ _ _) = simd legacy
+Crypto-unit (sha512msg _ _ _) = simd vex
+Crypto-unit (sha512rnds2 _ _ _) = simd vex
+Crypto-unit (sm3 _ _ _ _) = simd vex
+
+unfoldable pub StateInstr-unit : StateInstr → ExecUnit
+StateInstr-unit (ldmxcsr _) = simd legacy
+StateInstr-unit (stmxcsr _) = simd legacy
+StateInstr-unit (vldmxcsr _) = vexMxcsr
+StateInstr-unit (vstmxcsr _) = vexMxcsr
+StateInstr-unit vzeroupper = simd vex
+StateInstr-unit vzeroall = simd vex
+StateInstr-unit emms = mmx
+StateInstr-unit (fxsave _ _) = x87
+StateInstr-unit (fxrstor _ _) = x87
+StateInstr-unit (StateInstr.xsave _ _ _) = xsave
+StateInstr-unit (xrstor _ _ _) = xsave
+StateInstr-unit xgetbv = xcr
+StateInstr-unit xsetbv = xcr
+
+unfoldable pub Instr-unit : Instr → ExecUnit
+Instr-unit (Instr.x87 X87Instr.fwait) = fwait
+Instr-unit (Instr.x87 _) = x87
+Instr-unit (mmxMove i) = MmxMove-unit i
+Instr-unit (simdMove i) = SimdMove-unit i
+Instr-unit (simdInt i) = SimdInt-unit i
+Instr-unit (simdCompare i) = SimdCompare-unit i
+Instr-unit (simdShuffle i) = SimdShuffle-unit i
+-- Mask registers are part of the AVX-512 state, whatever the encoding.
+Instr-unit (opmask _) = simd evex
+Instr-unit (simdFloat i) = SimdFloat-unit i
+Instr-unit (simdMath i) = SimdMath-unit i
+Instr-unit (simdConvert i) = SimdConvert-unit i
+Instr-unit (crypto i) = Crypto-unit i
+Instr-unit (Instr.amx _) = amx
+Instr-unit (state i) = StateInstr-unit i
+Instr-unit (move _) = general
+Instr-unit (exchange _) = general
+Instr-unit (stack _) = general
+Instr-unit (arithmetic _) = general
+Instr-unit (shift _) = general
+Instr-unit (bitOps _) = general
+Instr-unit (branch _) = general
+Instr-unit (far _) = general
+Instr-unit (string _) = general
+Instr-unit (port _) = general
+Instr-unit (flag _) = general
+Instr-unit (segment _) = general
+Instr-unit (cache _) = general
+Instr-unit (system _) = general
+Instr-unit (privileged _) = general
+Instr-unit (wait _) = general
+Instr-unit (tsx _) = general
+Instr-unit (cet _) = general
+Instr-unit (uintr _) = general
+Instr-unit (vmx _) = general
+Instr-unit (svm _) = general
+Instr-unit (confidential _) = general

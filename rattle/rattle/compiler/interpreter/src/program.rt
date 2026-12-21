@@ -1,0 +1,176 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! A whole program. See `Program.antt`.
+
+use crate::machine::Machine;
+use crate::machine::lazy_statics::LazyStatics;
+use crate::outcome::{Fault, Outcome};
+use crate::run::{Computation, Options, Run};
+use crate::unwinding::UnwindFacts;
+use base::ItemId;
+use layout::ItemMap;
+use limits::CompilationConfig;
+use mir::{Declaration, Function, PackedDeclaration, PackedFunction, Static};
+use std::collections::HashMap;
+use std::mem;
+
+#[derive(Drop)]
+struct NamedFunction {
+    name: String,
+    function: PackedFunction,
+}
+
+/// The MIR of every crate in a program.
+#[derive(Drop)]
+pub struct Program {
+    functions: HashMap<ItemId, NamedFunction>,
+    items: ItemMap,
+    statics: Vec<PackedDeclaration>,
+    static_positions: HashMap<ItemId, usize>,
+    /// An id that two different statics have.
+    conflict: Option<ItemId>,
+    /// What computing one value leaves to the next.
+    lazy: LazyStatics,
+    any_trait: Option<ItemId>,
+    /// In a run of MIR from `rattle mir --panic unwind`, the facts that say where a panic aborts.
+    /// Without them a panic aborts where it is raised, as the bodies of `core::panicking::unwind`
+    /// say.
+    unwind: Option<UnwindFacts>,
+}
+
+impl Program {
+    /// Takes the limits that its crates were compiled with.
+    pub fn new(limits: CompilationConfig) -> Self {
+        Program {
+            functions: HashMap::new(),
+            items: ItemMap::new(limits),
+            statics: Vec::new(),
+            static_positions: HashMap::new(),
+            conflict: None,
+            lazy: LazyStatics::new(),
+            any_trait: Some(core_any_trait()),
+            unwind: None,
+        }
+    }
+
+    /// The name is only for backtraces.
+    pub fn add_function(&mut self, id: ItemId, name: &str, function: PackedFunction) {
+        let name = String::from(name);
+        self.functions.insert(id, NamedFunction { name, function });
+    }
+
+    /// Adds a type, an impl, a thread local or a static. A static goes by the id inside it.
+    pub fn add_declaration(&mut self, id: ItemId, declaration: PackedDeclaration) {
+        match static_id(&declaration) {
+            Some(own) => self.add_static(own, declaration),
+            None => self.items.insert(id, &declaration.get()),
+        }
+    }
+
+    fn add_static(&mut self, id: ItemId, declaration: PackedDeclaration) {
+        if matches!(self.packed_static(id), Some(earlier) if !earlier.is_same(&declaration)) {
+            self.conflict = Some(id);
+        }
+        self.static_positions.insert(id, self.statics.len());
+        self.statics.push(declaration);
+    }
+
+    /// Names the only trait whose witnesses `IsSame` compares, in place of `core`'s.
+    pub fn set_any_trait(&mut self, id: ItemId) {
+        self.any_trait = Some(id);
+    }
+
+    /// Runs the program from a function that has no generic parameters, and that takes and returns
+    /// scalars. Each is given by its bits, as a constant is.
+    pub fn run(&self, entry: ItemId, arguments: &[u128], options: &Options) -> Run {
+        Machine::new(self, options, options.limits.max_interpreted_steps).run(entry, arguments)
+    }
+
+    /// Runs a function that takes nothing, and gives a static named `id` that holds its result.
+    /// It needs only the statics that it reads, and can't write to any.
+    pub fn compute(
+        &mut self,
+        entry: ItemId,
+        id: ItemId,
+        writable: bool,
+        options: &Options,
+    ) -> Computation {
+        if let Some(shared) = self.conflict {
+            return Computation {
+                value: Err(Outcome::Faulted(Fault::DuplicateStatic(shared))),
+                steps: 0,
+                calls: Vec::new(),
+                has_chosen_nan: false,
+            };
+        }
+
+        let mut lazy = mem::replace(&mut self.lazy, LazyStatics::new());
+        let machine = Machine::new(self, options, options.limits.max_constant_steps);
+        let computed = machine.compute(entry, id, writable, &mut lazy);
+        self.lazy = lazy;
+        computed
+    }
+
+    /// There is no foreign code, so calling a function with no MIR faults.
+    pub(crate) fn function(&self, id: ItemId) -> Result<(&str, Function<'_>), Fault> {
+        let found = self.functions.get(&id).ok_or(Fault::UnknownItem(id))?;
+        Ok((found.name.as_str(), found.function.get()))
+    }
+
+    /// Gives a panic the unwind meaning, with these facts.
+    pub fn set_unwind_facts(&mut self, facts: UnwindFacts) {
+        self.unwind = Some(facts);
+    }
+
+    pub(crate) fn unwind_facts(&self) -> Option<&UnwindFacts> {
+        self.unwind.as_ref()
+    }
+
+    pub(crate) fn any_trait(&self) -> Option<ItemId> {
+        self.any_trait
+    }
+
+    pub(crate) fn items(&self) -> &ItemMap {
+        &self.items
+    }
+
+    fn packed_static(&self, id: ItemId) -> Option<&PackedDeclaration> {
+        self.statics.get(*self.static_positions.get(&id)?)
+    }
+
+    pub(crate) fn find_static(&self, id: ItemId) -> Result<Static<'_>, Fault> {
+        let declaration = self.packed_static(id).ok_or(Fault::UnknownItem(id))?;
+        static_in(declaration).ok_or(Fault::UnknownItem(id))
+    }
+
+    pub(crate) fn statics(&self) -> Vec<Static<'_>> {
+        let mut statics = Vec::new();
+        for declaration in self.statics.iter() {
+            if let Some(item) = static_in(declaration) {
+                statics.push(item);
+            }
+        }
+        statics
+    }
+}
+
+fn static_id(declaration: &PackedDeclaration) -> Option<ItemId> {
+    match &declaration.get() {
+        Declaration::Static(item) => Some(item.id),
+        _ => None,
+    }
+}
+
+fn static_in(declaration: &PackedDeclaration) -> Option<Static<'_>> {
+    match declaration.get() {
+        Declaration::Static(item) => Some(item),
+        _ => None,
+    }
+}
+
+fn core_any_trait() -> ItemId {
+    let spelling = ItemId::root("core").child("any").child("spelling");
+    spelling.child("Identity")
+}

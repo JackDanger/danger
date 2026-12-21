@@ -1,0 +1,98 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for the steps that reborrow a reference to a `dyn`. Its loans are laid out as a slice's.
+mod Dyns {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleChecker.Lowering {𝓁} use Location, at_place, held_in, may_use, place_of, seen_location
+from RattleChecker.Places {𝓁} use
+    Spot, accessed, binding_of, forgetting, is_alive, is_spare, root_spot
+from RattleChecker.Rules {𝓁} use
+    Rule, access_rule, and_then, argument_rule, behind_slice, define_rule, ends_with,
+    lending_access, own_region, passing_slice, rule, seen_kind, seen_rule
+from RattleChecker.Steps {𝓁} use Seen, State, Variable, Where
+from RattleChecker.Tables {𝓁} use
+    Kind, Region, Tables, entered_region, holds_address, info, is_a_dyn_reference, is_data,
+    is_subtype, is_within, kind, pins_its_dyn, referent_kind
+from RattleChecker.Tests use Test, always, is, isn't, nth, ◌&◌
+from RattleTyping.Loans {𝓁} use Key
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use []
+
+abbrev pub pins_alike : (is_mut lender_is_pinned is_pinned : Bool) → Test
+pins_alike false _ _ = always
+pins_alike true true is_pinned = is is_pinned
+pins_alike true false is_pinned = isn't is_pinned
+
+mod _ (P : Tables) where
+  abbrev pub is_pinned_dyn : Kind → Bool
+  is_pinned_dyn it = pins_its_dyn (info P it.type).sequence
+
+  abbrev pub is_dyn_reference : (is_mut : Bool) → Kind → Test
+  is_dyn_reference is_mut it = is (is_a_dyn_reference is_mut (info P it.type).sequence)
+
+  -- The place has a `&mut dyn` that the function goes behind.
+  abbrev pub is_open_dyn : State → Where → Spot → Test
+  is_open_dyn s w t =
+      let it = info P t.kind.type in
+      (isn't (is_data it) & isn't it.is_mut & is_dyn_reference true t.kind)
+      & is_within P (entered_region P (root_spot P s w).kind) (nth [] t.kind.regions 0)
+
+  -- A reborrow may shorten the `dyn`'s own lifetime too.
+  abbrev pub is_reborrow_of : (is_mut : Bool) (it from : Kind) (within : Region) → Test
+  is_reborrow_of is_mut it from within =
+      let region = nth [] it.regions 0 in
+      is_dyn_reference is_mut it
+      & is_subtype P (referent_kind P from) (referent_kind P it)
+      & is_within P region within
+      & is_within P region (nth [] from.regions 0)
+
+  abbrev pub may_read_dyn : (it from : Kind) → Test
+  may_read_dyn it from =
+      (is_dyn_reference false from & is_dyn_reference false it) & is_subtype P from it
+
+  abbrev pub may_follow_dyn : State → (reference : Variable) (it from : Kind) → Test
+  may_follow_dyn s y it from =
+      (is_dyn_reference true from & isn't (is_pinned_dyn from))
+      & is_alive P s (nth [] from.regions 0)
+      & is_reborrow_of false it from (own_region P s y)
+
+  abbrev pub may_take_table : State → (table cursor : ℕ) → Location → Test
+  may_take_table s table cursor l =
+      (isn't (may_use table l) & isn't (eqb table cursor))
+      & (holds_address P table & holds_address P cursor)
+      & is_spare P s table
+      & is_spare P s cursor
+
+  mod _ (x : Variable) (it : Kind) (table cursor : ℕ) where
+    abbrev pub copy_dyn_rule : (is_mut : Bool) (object : Variable) → State → Rule
+    copy_dyn_rule is_mut y s =
+        let from = kind it.type (binding_of s.variables y).kind.regions in
+        and_then (argument_rule P (passing_slice is_mut y) from s) λ now.
+          and_then
+            (rule (is_reborrow_of is_mut it from [] & may_take_table now table cursor (held_in y))
+              now)
+            (define_rule P x it)
+
+    abbrev pub lend_dyn_rule : (is_mut : Bool) → Key → Where → State → Rule
+    lend_dyn_rule is_mut key w s =
+        let access = behind_slice (lending_access is_mut key) in
+        let region = nth [] it.regions 0 in
+        let test = λ (t : Spot).
+          (is_open_dyn s w t & pins_alike is_mut (is_pinned_dyn t.kind) (is_pinned_dyn it))
+          & is_reborrow_of is_mut it t.kind t.behind
+          & (is_alive P s region & ends_with P s key region)
+          & may_take_table (accessed access w s) table cursor t.location in
+        and_then (access_rule P access w test s) (define_rule P x it)
+
+    -- The cursor may have the reference that the place is behind, and then loses it.
+    abbrev pub seen_dyn_rule : Seen → (Kind → Test) → State → Rule
+    seen_dyn_rule seen test s =
+        let first = seen_rule P seen s in
+        let now = forgetting cursor first.after in
+        let source = at_place (place_of (seen_location P seen)) in
+        and_then
+          (rule (first.test & test (seen_kind P s seen) & may_take_table now table cursor source)
+            now)
+          (define_rule P x it)

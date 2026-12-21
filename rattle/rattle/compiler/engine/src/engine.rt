@@ -1,0 +1,209 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+ghost { from Rattle.engine.specs.Build use Build, MatchesCleanBuild };
+ghost { from Rattle.engine.specs.Cycle use ReachesCycle };
+ghost { from Rattle.engine.specs.Inputs use AreInputs, IsInput };
+ghost { from Rattle.engine.specs.Internal.Schedule use IsIdle };
+ghost { from Rattle.engine.specs.Internal.Store use build_of };
+ghost { from Rattle.engine.specs.Panics use NeverPanics };
+ghost { from Rattle.engine.specs.Table use Has, HasKey, Sets, ◌⊆◌ };
+ghost { from RattleLemmas.Options use IfSome, MatchOption };
+ghost { from RattleLemmas.Quantifiers use All, Any, Contains };
+ghost { from RattleLemmas.Results use IfErr, OnOk };
+
+use crate::cycle::{Cycle, find_cycle};
+use crate::key::QueryKey;
+use crate::memo::Mode;
+use crate::queries::Queries;
+use crate::rules::Rules;
+use crate::schedule::Schedule;
+use crate::store::Store;
+use crate::wave::{request_all, run_wave};
+use pool::Pool;
+use std::marker::Model;
+
+/// The inputs of the queries that follow `R`, and the results built from them so far.
+#[keyed_by(Rules)]
+pub struct Engine<R: Rules> {
+    store: Store<R>,
+    schedule: Schedule,
+    executed: Vec<R::Key>,
+    ghost invariant: {
+        IsIdle schedule
+    },
+}
+
+/// A derive would bound every parameter.
+impl<R: Rules> Drop for Engine<R> {
+    fn drop(&mut self);
+}
+
+impl<R: Rules> Model for Engine<R> {
+    ghost Value = { Build R-Key R-Value };
+
+    ghost Engine = {
+        λ store schedule executed. build_of store
+    };
+}
+
+impl<R: Rules> Engine<R> {
+    pub fn new(mode: Mode) -> Self
+        ensures inputs { result.inputs ≡ [] }
+        ensures results { result.results ≡ [] }
+        ensures clean { MatchesCleanBuild R-Rules.can_set R-Rules.computes result }
+    {
+        Engine {
+            store: Store::new(mode),
+            schedule: Schedule::new(),
+            executed: Vec::new(),
+        }
+    }
+
+    /// Sets an input. If the key has a result already, this is an edit, even to an equal value.
+    pub fn set(&mut self, key: R::Key, value: R::Value)
+        requires allowed { R-Rules.can_set key value }
+        requires named { AreInputs self.old.inputs (R-Rules.names key value) }
+        ensures inputs { Sets self.old.inputs key value self.new.inputs }
+        ensures kept { AreInputs self.new.inputs (IsInput self.old.inputs) }
+        ensures results { ¬ HasKey self.old.results key → self.old.results ⊆ self.new.results }
+        ensures clean { MatchesCleanBuild R-Rules.can_set R-Rules.computes self.new }
+    {
+        self.store.set_input(key, value);
+        self.executed.clear();
+    }
+
+    fn first_unbuilt(&self, goals: &[R::Key]) -> Option<R::Key>
+        ensures found {
+            MatchOption result (All (HasKey self.now.results) goals.now) (Contains goals.now)
+        }
+        ensures clean { MatchesCleanBuild R-Rules.can_set R-Rules.computes self.now }
+    {
+        let entries = self.store.entries();
+        for &goal in goals {
+            if !entries.has_result(goal) {
+                return Some(goal);
+            }
+        }
+        None
+    }
+
+    /// The key's value, if it is an input or has been built since the last edit.
+    pub fn get(&self, key: R::Key) -> Option<&R::Value>
+        ensures found {
+            MatchOption result
+              (¬ HasKey self.now.results key)
+              (λ value. Has self.now.results key value.now)
+        }
+        ensures clean { MatchesCleanBuild R-Rules.can_set R-Rules.computes self.now }
+    {
+        self.store.entries().get(key)
+    }
+
+    /// The key's value when it was last built. An edit may have made it wrong.
+    pub fn last_value(&self, key: R::Key) -> Option<&R::Value>
+        ensures {
+            IfSome result
+              (λ value. R-Rules.can_set key value.now ⊎ ((reads : _) × R-Rules.computes reads key value.now))
+        }
+    {
+        let entries = self.store.entries();
+        let memo = entries.memo(entries.find(key)?).as_ref()?;
+        Some(memo.value.contents())
+    }
+
+    /// The queries that have run to completion since the last `set`.
+    pub fn executed(&self) -> &[R::Key] {
+        self.executed.as_slice()
+    }
+}
+
+/// Builds the goals and whatever they read. A cycle stops only the goals that reach it, and
+/// the error is for the first of those, though the contract doesn't promise either.
+///
+/// The goals run in parallel, and so do the keys that a query prefetches.
+#[partial]
+#[never_panics]
+pub fn build<R: Queries<Q>, Q: Send + Sync>(
+    engine: &mut Engine<R>,
+    queries: &Q,
+    goals: &[R::Key],
+    pool: &Pool,
+) -> Result<(), Cycle<R::Key>>
+    requires used { AreInputs engine.old.inputs (R-Queries.uses queries.now) }
+    requires presumed { All (λ goal. AreInputs engine.old.inputs (R-Rules.presumes goal)) goals.now }
+    requires never_panics {
+        NeverPanics R-Queries.run-allows R-Rules.is_unchanged-allows R-Value-Drop.drop-allows
+          R-Key-Drop.drop-allows
+    }
+    ensures inputs { engine.new.inputs ≡ engine.old.inputs }
+    ensures results { engine.old.results ⊆ engine.new.results }
+    ensures ok { OnOk result (All (HasKey engine.new.results) goals.now) }
+    ensures clean { MatchesCleanBuild R-Rules.can_set R-Rules.computes engine.new }
+    ensures cycle {
+        IfErr result
+          (λ cycle. Any (λ goal. ReachesCycle R-Rules.needs engine.new.results goal cycle) goals.now)
+    }
+{
+    'rounds: loop {
+        run_waves(engine, queries, goals, pool);
+
+        let Some(goal) = engine.first_unbuilt(goals) else {
+            return Ok(());
+        };
+        if let Some(cycle) = explain(engine, queries, goal) {
+            return Err(cycle);
+        }
+    }
+}
+
+#[partial]
+#[never_panics]
+fn run_waves<R: Queries<Q>, Q: Send + Sync>(
+    engine: &mut Engine<R>,
+    queries: &Q,
+    goals: &[R::Key],
+    pool: &Pool,
+)
+    requires used { AreInputs engine.old.inputs (R-Queries.uses queries.now) }
+    requires presumed { All (λ goal. AreInputs engine.old.inputs (R-Rules.presumes goal)) goals.now }
+    requires never_panics {
+        NeverPanics R-Queries.run-allows R-Rules.is_unchanged-allows R-Value-Drop.drop-allows
+          R-Key-Drop.drop-allows
+    }
+    ensures inputs { engine.new.inputs ≡ engine.old.inputs }
+    ensures results { engine.old.results ⊆ engine.new.results }
+{
+    request_all::<R>(&mut engine.store, &mut engine.schedule, goals);
+
+    'waves: while engine.schedule.has_ready() {
+        run_wave::<R, Q>(
+            queries,
+            &mut engine.store,
+            &mut engine.schedule,
+            &mut engine.executed,
+            pool,
+        );
+    }
+
+    engine.schedule.give_up_on_stuck_slots();
+}
+
+#[partial]
+#[never_panics]
+fn explain<R: Queries<Q>, Q: Send + Sync>(
+    engine: &mut Engine<R>,
+    queries: &Q,
+    goal: R::Key,
+) -> Option<Cycle<R::Key>>
+    requires used { AreInputs engine.old.inputs (R-Queries.uses queries.now) }
+    requires presumed { AreInputs engine.old.inputs (R-Rules.presumes goal) }
+    ensures inputs { engine.new.inputs ≡ engine.old.inputs }
+    ensures results { engine.old.results ⊆ engine.new.results }
+    ensures cycle { IfSome result (ReachesCycle R-Rules.needs engine.new.results goal) }
+    ensures clean {
+        IfSome result (λ _. MatchesCleanBuild R-Rules.can_set R-Rules.computes engine.new)
+    }
+{
+    find_cycle::<R, Q>(queries, &mut engine.store, &mut engine.executed, goal)
+}

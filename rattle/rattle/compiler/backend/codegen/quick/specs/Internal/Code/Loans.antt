@@ -1,0 +1,409 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the reader finds of where large values may stay, and where they are built.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Calls use returning_of
+from Rattle.flat.specs.Internal.Code.Lending use
+    IsSpared, is_private, is_whole, last_use, made_by, may_write, source_of
+from Rattle.flat.specs.Internal.Code.Reading use
+    Fact, IsReady, IsRow, MayStay, Outlasts, Reads, Runs, Source, State, Whenever, frame_in,
+    is_loop, is_made, is_pair, owner_at, sets_memory, value_at, variable_at
+from Rattle.flat.specs.Internal.Code.Values use GetsWord
+use Rattle.flat.specs.Internal.Data
+from Rattle.flat.specs.Internal.Data use
+    Goes, Holds, IsMade, IsThere, IsWord, KeepsLists, Lowers, NoVariable, made_of, making, mark_for
+from Rattle.flat.specs.Internal.Types use IsType
+from Rattle.flat.specs.Open use marker
+from Rattle.flat.specs.Ready use IsFormOf
+from Rattle.flat.specs.Types.FromCodeReader use Reader
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer,
+    data-Type as Written-Type, fold-Address as Address, from_code-Owner as Owner,
+    from_code-rooms-Held as Held, from_code-rooms-Rooms as Rooms
+from Rattle.flat_ir.specs.Meaning use word
+from Rattle.flat_ir.specs.Program use Encloses, op_at, shared
+from Rattle.flat_ir.types use Kind, Room
+from Rattle.flat_rules.specs.Reading.Known use IsSettled, LiesUnder, Run, reader_of, start_of
+from Rattle.flat_rules.specs.Reading.Moving use nothing
+from Rattle.flat_rules.specs.Reading.Staging use IsOld
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Reading.Reader use Shows
+from Rattle.specializer.specs.Internal.Tables use instruction_of
+from Rattle.specializer.types use code-Instruction as Instruction
+from Rattle.x64_backend.types use signature-Passing as Passing
+from Rattle.x64_refinement.specs.Convention use padded
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use Statement
+from RattleLanguage.Types use Concrete
+use RattleSpecializer.Code
+from RattleSpecializer.Code use Op
+from RattleSpecializer.Meaning use Acts, CanRun, Ready, also, at
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub IsInMemory : Datum → Type 0
+IsInMemory value = (value.ty.form ≡ Form.Memory) × ¬ (value.at ≡ 2 ^ 32 - 1)
+
+-- Of a value in the room that was made last, before it is known for how long.
+abbrev pub newest : Reader → Owner
+newest r =
+    cond (ltb r.l.inner shared) (Owner.Short r.l.inner 0) (Owner.Itself (length r.l.b.objects))
+
+-- No room is made for its value.
+abbrev pub is_lent : Op → Bool
+is_lent Op.load = true
+is_lent Op.get = true
+is_lent Op.extract = true
+is_lent _ = false
+
+-- Whose memory the value of this instruction is in at first.
+abbrev pub owner_for : Reader → Code.Instruction → Owner
+owner_for r row = elim row.op [
+  | Op.load ↦ Owner.Program
+  | Op.get ↦ Owner.Variable row.c
+  | Op.extract ↦ owner_at r row.a
+  | _ ↦ newest r
+]
+
+abbrev pub noting : Reader → (position : ℕ) → Datum → Reader
+noting r position value = record r { own.values = set r.own.values position value }
+
+abbrev pub IsNotedAsGone : (old new : Reader) (position : ℕ) → Datum → Type 0
+IsNotedAsGone old new position value =
+    new ≡ noting (record old { own.owners = set old.own.owners position Owner.Gone }) position value
+
+mod _ (source : Source) where
+  abbrev pub IsFormAt : (term : ℕ) → Written-Type → Type 0
+  IsFormAt term ty =
+      (own : Concrete) × (source.reading.value term ≡ some own)
+      × IsFormOf source.program.declarations own ty
+
+  -- If it takes a field, that starts at a word.
+  abbrev pub IsAtWord : Code.Instruction → Type 0
+  IsAtWord row =
+      (own field : Concrete) (offset : ℕ)
+      → row.op ≡ Op.extract
+      → source.reading.value (at (frame_in source) row.a).ty ≡ some own
+      → field_at source.program.declarations own (row.b / 2 ^ 16) (row.b % 2 ^ 16)
+        ≡ some (offset, field)
+      → offset % 8 ≡ 0
+
+  abbrev pub LiesWith : (it : Run) → Known → MirState → Owner → (address size : ℕ) → Type 0
+  LiesWith it known now owner address size =
+      LiesUnder it known now (made_by owner) (range address size)
+        (source_of (frame_in source) owner)
+
+  -- Nothing writes where the value is, up to its last use.
+  abbrev pub IsLeftAlone : Reader → (position : ℕ) → Owner → Type 0
+  IsLeftAlone _ _ (Owner.Itself _) = Unit
+  IsLeftAlone _ position (Owner.Short _ until) = last_use (frame_in source) position ≤ until
+  IsLeftAlone _ position (Owner.Caller until) = last_use (frame_in source) position ≤ until
+  IsLeftAlone r position (Owner.Variable _) =
+      IsSpared (frame_in source) position (is_loop source)
+      × IsSpared (frame_in source) position (sets_memory source r)
+  IsLeftAlone _ position Owner.Program =
+      IsSpared (frame_in source) position (is_loop source)
+      × IsSpared (frame_in source) position λ other. may_write (at (frame_in source) other).op
+  IsLeftAlone _ _ Owner.Gone = ⊥
+
+  -- The instruction may run, and so may the next one if it stores.
+  pub record MayRun (before : Ready) (here : ℕ) : Type 0 where
+    pub is_inside : here < length (frame_in source).listing
+    pub can_run : CanRun (frame_in source) before here
+    pub acts :
+        Code.is_address (at (frame_in source) here).op ≡ false
+        → (statement : Statement) × Acts (frame_in source) here statement
+    pub can_store :
+        (at (frame_in source) (suc here)).op ≡ Op.store
+        → CanRun (frame_in source) (also here before) (suc here)
+
+  mod _ (r : Reader) (here : ℕ) where
+    abbrev row : Code.Instruction
+    row = at (frame_in source) here
+
+    abbrev next : Code.Instruction
+    next = at (frame_in source) (suc here)
+
+    abbrev pub HasOwner : Type 0
+    HasOwner =
+        (row.op ≡ Op.get
+          → (row.c < (frame_in source).variable_count)
+            × ((variable_at r row.c).ty.form ≡ Form.Memory))
+        × (row.op ≡ Op.extract
+            → (is_made r row.a ≡ true) × (here ≤ last_use (frame_in source) row.a))
+
+    -- Where the instruction leaves its value.
+    abbrev pub Lies : (it : Run) → Datum → Known → (address : ℕ) → MirState → Type 0
+    Lies it value known address now =
+        IsInMemory value
+        → LiesWith it known now (owner_for r row) address value.ty.size
+          × (is_whole (frame_in source) (owner_for r row) ≡ true
+              → IsAtWord row
+              → LiesWith it known now (owner_for r row) address (padded value.ty.size))
+
+    -- Where its loan has it.
+    abbrev pub IsLent : (it : Run) → Datum → Known → (address : ℕ) → MirState → Type 0
+    IsLent it value known address now =
+        IsInMemory value
+        → LiesWith it known now (owner_at r here) address (
+            cond (is_whole (frame_in source) (owner_at r here)) (padded value.ty.size)
+              value.ty.size)
+
+    -- The next instruction puts the value here.
+    pub data IsRoomFor (may_set may_store : Bool) (room : ℕ) : Type 0 where
+      for_result :
+          (next.op ≡ Op.return) × (next.a ≡ here)
+          → room ≡ r.l.result_address
+          → ((ty : Written-Type) → IsFormAt row.ty ty → ty.form ≡ Form.Memory → r.l.result ≡ ty)
+          → returning_of r.l.result ≡ Passing.Address
+          → IsRoomFor may_set may_store room
+      for_variable :
+          (next.op ≡ Op.set) × (next.a ≡ here) × (may_set ≡ true)
+          → (next.c < (frame_in source).variable_count) × (room ≡ (variable_at r next.c).at)
+          → ((ty : Written-Type)
+              → IsFormAt row.ty ty
+              → ty.form ≡ Form.Memory
+              → ((variable_at r next.c).ty ≡ ty)
+                × (is_pair source next.c (variable_at r next.c) ≡ false))
+          → IsRoomFor may_set may_store room
+      for_place :
+          (next.op ≡ Op.store) × (next.b ≡ here) × (may_store ≡ true)
+          → ¬ (next.a ≡ here) × (next.c ≡ row.ty)
+          → IsRoomFor may_set may_store room
+
+-- ## Uses
+
+-- The table has this position for each of these values.
+pub record Notes (old new values : List ℕ) (position : ℕ) : Type 0 where
+  pub same_count : length new ≡ length old
+  pub each : (value : ℕ)
+      → value < length old
+      → get_or new value 0
+        ≡ cond (ltb value (2 ^ 31) && any (eqb value) values) position (get_or old value 0)
+
+abbrev pub OnlyNotes : (old new : Reader) → Type 0
+OnlyNotes old new = new ≡ record old { own.last_uses = new.own.last_uses }
+
+mod _ (old new : State) where
+  -- It writes no code, and may list the uses.
+  pub record Surveys (Claim : Source → Type 0) : Type 1 where
+    pub keeps : OnlyNotes old.r new.r
+    pub reads : Reads old new λ source.
+        Fact ((here : ℕ) → IsReady source old.r here → IsReady source new.r here × Claim source)
+
+  abbrev pub FindsLastUse : (value result : ℕ) → Type 1
+  FindsLastUse value result =
+      Surveys λ source.
+        value < length (frame_in source).listing → result ≡ last_use (frame_in source) value
+
+  abbrev pub FindsUntil : (position result : ℕ) → Type 1
+  FindsUntil position result =
+      Surveys
+        λ source. position < length (frame_in source).listing → Outlasts source position result
+
+  abbrev pub FindsSpared : (is_shared : Bool) (position : ℕ) (result : Bool) → Type 1
+  FindsSpared is_shared position result = Surveys λ source.
+      position < length (frame_in source).listing
+      → result ≡ true
+      → IsSpared (frame_in source) position (is_loop source)
+        × IsSpared (frame_in source) position (
+            cond is_shared (λ other. may_write (at (frame_in source) other).op)
+              (sets_memory source old.r))
+
+  abbrev pub FindsAtWord : Instruction → (result : Bool) → Type 1
+  FindsAtWord row result =
+      (new.r ≡ record old.r { l.is_supported = new.r.l.is_supported; own.types = new.r.own.types })
+      × Reads old new λ source. Fact (
+          ((instruction_of row).op ≡ Op.extract → row.a < length (frame_in source).listing)
+          → result ≡ true
+          → IsAtWord source (instruction_of row))
+
+  -- It writes no code, and may look up types and list the uses.
+  pub record Inspects (Claim : Source → Type 0) : Type 1 where
+    pub keeps : new.r ≡ record old.r {
+      l.is_supported = new.r.l.is_supported;
+      own.types = new.r.own.types;
+      own.last_uses = new.r.own.last_uses;
+    }
+    pub reads : Reads old new λ source.
+        Fact ((here : ℕ) → IsReady source old.r here → IsReady source new.r here × Claim source)
+
+  abbrev pub FindsStay : Instruction → Owner → (position : ℕ) (result : Bool) → Type 1
+  FindsStay row owner position result = Inspects λ source.
+      IsRow row position source × (position < length (frame_in source).listing)
+      → ((instruction_of row).op ≡ Op.extract → row.a < length (frame_in source).listing)
+      → result ≡ true
+      → (is_whole (frame_in source) owner ≡ true → IsAtWord source (instruction_of row))
+        × IsLeftAlone source old.r position owner
+
+-- ## Rooms that take turns
+
+pub record Releases (old new : Rooms) (position result : ℕ) : Type 0 where
+  pub released : new.released ≡ position
+  pub count : ℕ
+  pub held : (new.held ≡ take count old.held) × (count ≤ length old.held)
+  pub are_past : (index : ℕ) (it : Held)
+      → count ≤ index
+      → get_elem? old.held index ≡ some it
+      → it.until < position
+  pub innermost :
+      ((count ≡ 0) × (result ≡ shared))
+      ⊎ ((last : Held) × (0 < count)
+          × (get_elem? old.held (count - 1) ≡ some last)
+          × (result ≡ last.object))
+
+-- Those from `first` on are done with, and the one before is another object.
+pub record IsSpent (held : List Held) (object here : ℕ) : Type 0 where
+  pub first : ℕ
+  pub are_done :
+      (index : ℕ) (it : Held) → first ≤ index → get_elem? held index ≡ some it → it.until ≤ here
+  pub below :
+      (first ≡ 0) ⊎ ((it : Held) × (get_elem? held (first - 1) ≡ some it) × ¬ (it.object ≡ object))
+
+-- An argument starts the innermost room, which nothing needs after `here`.
+pub record IsEnding (r : Reader) (here pointer size : ℕ) : Type 0 where
+  pub is_open : r.l.inner < shared
+  pub is_spent : IsSpent r.own.rooms.held r.l.inner here
+  pub op : get_elem? r.l.b.ops pointer ≡ some (record (marker Kind.Frame r.l.inner) { x = 1 })
+  pub outer : ℕ
+  pub room :
+      get_elem? r.l.b.objects r.l.inner
+      ≡ some (record { size = padded size; align = 8; outer = outer })
+  pub argument :
+      (index : ℕ) × (own : Datum) × (way : Passing) × (get_elem? r.l.arguments index
+        ≡ some (own, way))
+      × IsInMemory own
+      × (own.at ≡ pointer)
+
+-- What a call gets for its result.
+abbrev pub IsGivenFor : Reader → (here : ℕ) → Written-Type → Passing → (room given : ℕ) → Type 0
+IsGivenFor r here ty way room given =
+    (given ≡ room)
+    ⊎ (((room ≡ 0) × ¬ (given ≡ 0) × (way ≡ Passing.Address) × (ty.form ≡ Form.Memory))
+        × IsEnding r here given ty.size)
+
+-- The reader before it notes the owner of the value at `here`.
+abbrev pub unnoted : (old new : State) → State
+unnoted old new = record new { r.own.owners = old.r.own.owners }
+
+mod _ (old new : State) (here : ℕ) where
+  pub record HasHeld (source : Source) : Type 0 where
+    pub is_ready : IsReady source (unnoted old new).r here
+    pub mark : made_by (owner_at new.r here) ≡ mark_for old.r.l
+    pub is_private : is_private (owner_at new.r here) ≡ true
+    pub may_stay : (value : Datum)
+        → value.ty.form ≡ Form.Memory
+        → MayStay source (noting new.r here value) here (owner_at new.r here)
+
+  pub record HoldsRoom : Type 1 where
+    pub keeps : new.r ≡ record old.r {
+      own.owners = new.r.own.owners;
+      own.last_uses = new.r.own.last_uses;
+      own.rooms = new.r.own.rooms;
+    }
+    pub owners : (owner : Owner) × (new.r.own.owners ≡ set old.r.own.owners here owner)
+    pub reads : Reads old new λ source.
+        Fact (here < length (frame_in source).listing → IsReady source old.r here → HasHeld source)
+
+-- ## Storages
+
+abbrev pub IsOpenIn : Builder → (object : ℕ) → Type 0
+IsOpenIn b object = (object ≡ b.scope) ⊎ Encloses b.objects object b.scope
+
+-- It points to the start of an open storage of this size.
+pub record IsAllOf (b : Builder) (pointer size : ℕ) : Type 0 where
+  pub is_frame :
+      ((op_at (program_of b) pointer).kind ≡ Kind.Frame) × ((op_at (program_of b) pointer).d ≡ 0)
+  pub room : Room
+  pub exists : get_elem? b.objects (op_at (program_of b) pointer).c ≡ some room
+  pub has_size : room.size ≡ size
+  pub is_open : IsOpenIn b (op_at (program_of b) pointer).c
+
+abbrev pub CannotOverlap : Reader → (to : Address) (source : ℕ) → Type 0
+CannotOverlap r to source =
+    let value = value_at r source in
+    ¬ (owner_at r source ≡ Owner.Program)
+    ⊎ ((to.index ≡ 0) × (to.offset ≡ 0) × IsAllOf r.l.b to.base value.ty.size)
+    ⊎ IsAllOf r.l.b value.at value.ty.size
+
+-- ## Copies
+
+mod _ (old new : Lowerer) (value result : Datum) where
+  pub record HasCopied : Type 1 where
+    pub lists : KeepsLists old new
+    pub has_type : result.ty ≡ value.ty
+    pub is_made : IsMade old new result.at (length old.b.objects) value.ty.size
+    pub objects : length new.b.objects ≡ suc (length old.b.objects)
+    pub runs : Data.Runs old new NoVariable λ it known now. (address : ℕ) (image : Mir.Bytes)
+        → (IsInMemory value → IsOld it (made_of old) address value.ty.size)
+        → Goes old new it known now
+            (making (length new.b.objects))
+            (Holds it now old value address image)
+            (Holds it now new result (start_of it (length old.b.objects)) image)
+
+  abbrev pub CopiesValue : Type 1
+  CopiesValue =
+      Lowers old new
+        (IsThere old value × IsType value.ty × (value.ty.form ≡ Form.Memory) → HasCopied)
+
+mod _ (old new : State) (here : ℕ) where
+  pub record HasSettled (source : Source) (before : Ready) (value result : Datum) : Type 1 where
+    pub has_type : result.ty ≡ value.ty
+    pub is_there : IsThere new.r.l result
+    pub lists : KeepsLists old.r.l new.r.l
+    pub same_reach : new.r.l.b.is_reached ≡ old.r.l.b.is_reached
+    pub values : new.r.own.values ≡ old.r.own.values
+    pub owners : new.r.own.owners ≡ set old.r.own.owners here (owner_at new.r here)
+    pub may_stay : MayStay source (noting new.r here result) here (owner_at new.r here)
+    -- Of the reader before it notes the owner.
+    pub runs : Runs source old (unnoted old new) here before λ it _ _.
+        (known : Known) (now : MirState) (address : ℕ) (image : Mir.Bytes)
+        → Lies source old.r here it value known address now
+        → (other : ℕ) × IsLent source new.r here it result known other now
+          × Goes old.r.l new.r.l it known now
+              (making (length new.r.l.b.objects))
+              (Holds it now old.r.l value address image)
+              (Holds it now new.r.l result other image)
+
+  abbrev pub Settles : Instruction → (value result : Datum) → Type 1
+  Settles own value result = Reads old new λ source.
+      IsRow own here source × (here < length (frame_in source).listing)
+      → IsThere old.r.l value × IsType value.ty × (value.ty.form ≡ Form.Memory)
+      → HasOwner source old.r here
+      → Whenever source old new here λ before. HasSettled source before value result
+
+  -- ## Rooms
+
+  pub record HasRoom (source : Source) (before : Ready) (may_set may_store : Bool) (result : ℕ)
+      : Type 1 where
+    pub is_word : IsWord new.r.l result
+    pub lists : KeepsLists old.r.l new.r.l
+    pub if_found :
+        ¬ (result ≡ 0)
+        → (last_use (frame_in source) here ≡ suc here)
+          × IsRoomFor source old.r here may_set may_store result
+    pub runs : Runs source old new here before λ it _ scope. (known : Known) (now : MirState)
+        → IsSettled it scope known now
+        → let next = at (frame_in source) (suc here) in
+          Goes old.r.l new.r.l it known now nothing (Shows (reader_of it) known now) (λ _ _. Unit)
+          × (¬ (result ≡ 0)
+              → next.op ≡ Op.store
+              → GetsWord source it known now next.a old new
+                  λ state. word it.program it.placement state result)
+
+  abbrev pub FindsRoom : (may_set may_store : Bool) (result : ℕ) → Type 1
+  FindsRoom may_set may_store result = Reads old new λ source.
+      Whenever source old new here
+        λ before. MayRun source before here → HasRoom source before may_set may_store result

@@ -1,0 +1,249 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the secrets of two steps stand where the middle tree loads or stores.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Operations use on_memory
+from RattleLanguage.Bytes use Bytes, from_offset, in_range, overwrite, range
+from RattleLanguage.MemoryOp use store
+from RattleLanguage.Proofs.Bytes use overwrite_outside
+from RattleLanguage.Value use BlockId, Byte, Pointer, to_block, uninit
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.Proofs.Hiding.Between use
+    Between, IsKept, IsShared, across, inner_holds, inner_recalls, nothing_written, of_both,
+    of_inner_alone, of_outer, outer_holds, outer_recalls_anew, reads_alike, reads_nothing,
+    shared_still
+from RattleMirOptimizer.Proofs.Hiding.Extending use is_unknown, same_or_not
+from RattleMirOptimizer.Proofs.Hiding.Known use overwrite_is_known
+from RattleMirOptimizer.Proofs.Hiding.Laws use holding-other, holding-same
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Agrees, Held, KnowsBytes, KnowsProvenance, Recalls, Secrets, Stored, both_write, holding,
+    knowing, read_private, recalling, replaced, source_writes, stored_after, stored_by
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {all outer inner : Secrets} (it : Between all outer inner) where
+  pub outer_recalls : (pointer : Pointer) (size : ℕ) (contents : ℕ → Byte)
+      → KnowsProvenance inner.known pointer.provenance
+      → Recalls outer.known.stored pointer size contents
+      → Recalls all.known.stored pointer size contents
+        × KnowsBytes inner.known (read_private contents pointer.address size)
+  outer_recalls pointer size contents _ (inl empty) = (inl empty,
+      subst (KnowsBytes inner.known) (sym (reads_nothing contents pointer.address size empty))
+        λ _. tt)
+  outer_recalls pointer size contents named (inr (x, is, same, inside, found)) =
+      elim (it.outer_stored x is) [
+        | inl (shared, _, knows) ↦ (inr (x, shared, same, inside, found),
+            overwrite_is_known inner.known (range 0 size) (from_offset pointer.address contents)
+              (λ _. uninit)
+              (λ i. subst (KnowsBytes inner.known) (sym found) knows (pointer.address + i)) λ _. tt)
+        | inr (id, held, block, _, owns, _) ↦ absurd (
+            none-ne-some held (
+              sym (it.inner_sound id (subst (KnowsProvenance inner.known) (same ∙ block) named))
+              ∙ owns))
+      ]
+
+  -- What the outer step recalls of a block that the inner one hides is what the middle tree holds.
+  pub recalls_hidden : (id address size : ℕ) (held : Held) (contents : ℕ → Byte)
+      → inner.own id ≡ some held
+      → Recalls outer.known.stored (pointer_into id address) size contents
+      → read_private held.target address size ≡ read_private contents address size
+  recalls_hidden _ address size held contents _ (inl empty) =
+      reads_nothing held.target address size empty ∙ sym (reads_nothing contents address size empty)
+  recalls_hidden id address size held contents owns (inr (x, is, same, inside, found)) =
+      elim (it.outer_stored x is) [
+        | inl (_, named, _) ↦ absurd (
+            none-ne-some held (
+              sym (it.inner_sound id (subst (KnowsProvenance inner.known) (sym same) named))
+              ∙ owns))
+        | inr (other, old, block, _, also, agrees) ↦
+            let equal : id ≡ other = cc only (same, block) in
+            let one = some-injective held old (sym owns ∙ ap inner.own equal ∙ also) in
+            ap (λ (v : Held). read_private v.target address size) one
+            ∙ reads_alike x.part old.target x.contents address size inside agrees
+            ∙ ap (λ own. read_private own address size) (sym found)
+      ]
+
+  -- The middle tree stores to a block that the outer step keeps private.
+  pub stores_apart :
+      (id : BlockId) (held : Held) (address size align : ℕ) (bytes : Bytes) (target : ℕ → Byte)
+      → outer.own id ≡ some held
+      → (inner.known.has id ≡ true) × KnowsBytes inner.known bytes
+      → let new = record (source_writes (range address size) bytes held) { target = target } in
+        let o = inl (on_memory (store (pointer_into id address) size align bytes)) in
+        Between
+          (record all { own = holding id new all.own })
+          (record outer { own = holding id new outer.own })
+          (knowing inner (recalling (stored_after o inner) inner.known))
+  stores_apart id held address size _ bytes target owns (has, knows) =
+      inner_recalls
+        (outer_holds (inner_recalls it none λ x never. absurd (none-ne-some x never)) id new
+          (is_unknown all id held it.sound here) (it.inner_sound id has)
+          (is_unknown outer id held it.outer_sound owns)
+          (overwrite_is_known inner.known (range address size) bytes held.source knows
+            (it.contents id held owns))
+          λ x never. absurd (none-ne-some x never))
+        _ (by_test (eqb size 0) refl)
+    where
+      new : Held
+      new = record (source_writes (range address size) bytes held) { target = target }
+
+      here : all.own id ≡ some held
+      here = of_outer it id has ∙ owns
+
+      written : Stored
+      written = stored_by (pointer_into id address) size bytes
+
+      by_test : (test : Bool)
+          → eqb size 0 ≡ test
+          → IsKept
+              (record all { own = holding id new all.own })
+              inner.known
+              (replaced (cond test none (some (some written))) inner.known.stored)
+      by_test true empty x p = elim (it.inner_stored x p) [
+        | inl shared ↦ inl shared
+        | inr (other, old, is, named, found, agrees) ↦ elim (same_or_not other id) [
+          | inl same ↦
+              let equal = some-injective old held (sym found ∙ ap all.own same ∙ here) in
+              inr (other, new, is, named,
+                ap (holding id new all.own) same ∙ holding-same id new all.own,
+                λ at inside.
+                  let outside : in_range (range address size) at ≡ false = grind_qf only empty in
+                  overwrite_outside (range address size) bytes held.source at outside
+                  ∙ (λ i. (sym equal i).source at)
+                  ∙ agrees at inside)
+          | inr differs ↦
+              inr
+                (other, old, is, named, holding-other id other new all.own differs ∙ found, agrees)
+        ]
+      ]
+      by_test false _ x p = inr (
+          subst
+            (λ (y : Stored).
+              (id' : BlockId) × (old : Held) × (y.provenance ≡ to_block id')
+              × (inner.known.has id' ≡ true)
+              × (holding id new all.own id' ≡ some old)
+              × Agrees y.part old.source y.contents)
+            (some-injective written x p)
+            (id, new, refl, has, holding-same id new all.own, λ at inside. rw inside refl))
+
+  -- Both trees of the inner step store to a block that the outer step names.
+  pub stores_shown : (id : BlockId) (held : Held) (address size align : ℕ) (bytes : Bytes)
+      → inner.own id ≡ some held
+      → (outer.known.has id ≡ true) × KnowsBytes outer.known bytes
+      → let new = both_write (range address size) bytes held in
+        let o = inl (on_memory (store (pointer_into id address) size align bytes)) in
+        Between
+          (record all { own = holding id new all.own })
+          (knowing outer (recalling (stored_after o outer) outer.known))
+          (record inner { own = holding id new inner.own })
+  stores_shown id held address size _ bytes owns (has, knows) =
+      outer_recalls_anew
+        (inner_holds (outer_recalls_anew it none λ x never. absurd (none-ne-some x never)) id new
+          new _ outer.own (is_unknown all id held it.sound (of_inner_alone it id held free owns))
+          (is_unknown inner id held it.inner_sound owns) (holding-same id new all.own)
+          (λ other differs. (holding-other id other new all.own differs, refl))
+          (ap (across new) free) (λ _. free) (λ a p. absurd (none-ne-some a (sym free ∙ p)))
+          (λ _.
+            overwrite_is_known outer.known (range address size) bytes held.target knows
+              (it.shown id held owns free))
+          λ x never. absurd (none-ne-some x never))
+        _ (by_test (eqb size 0) refl)
+    where
+      new : Held
+      new = both_write (range address size) bytes held
+
+      free : outer.own id ≡ none
+      free = it.outer_sound id has
+
+      written : Stored
+      written = stored_by (pointer_into id address) size bytes
+
+      by_test : (test : Bool)
+          → eqb size 0 ≡ test
+          → IsShared all outer
+              (record inner { own = holding id new inner.own })
+              (replaced (cond test none (some (some written))) outer.known.stored)
+      by_test true empty =
+          shared_still it id new outer.own (λ _ _. refl)
+            λ old p q. (p,
+              sym (nothing_written address size bytes held.target (grind_qf only empty))
+                ∙ ap (λ (v : Held). v.target) (some-injective held old (sym owns ∙ q)))
+      by_test false _ = λ x p. inr (
+          subst
+            (λ (y : Stored).
+              (id' : BlockId) × (old : Held) × (y.provenance ≡ to_block id')
+              × (outer.own id' ≡ none)
+              × (holding id new inner.own id' ≡ some old)
+              × Agrees y.part old.target y.contents)
+            (some-injective written x p)
+            (id, new, refl, free, holding-same id new inner.own, λ at inside. rw inside refl))
+
+  pub known_inside : (id : BlockId) (held : Held) (address size : ℕ)
+      → outer.own id ≡ some held
+      → KnowsBytes inner.known (read_private held.source address size)
+  known_inside id held address size p =
+      overwrite_is_known inner.known (range 0 size) (from_offset address held.source) (λ _. uninit)
+        (λ i. it.contents id held p (address + i)) λ _. tt
+
+  mod _ (id : BlockId) (a b : Held) (address size : ℕ) where
+    pub read_across :
+        outer.own id ≡ some a
+        → inner.own id ≡ some b
+        → Agrees (range address size) b.source b.target
+        → read_private a.source address size ≡ read_private b.source address size
+    read_across p q agrees =
+        ap (λ own. read_private own address size) (it.middle id a b p q)
+        ∙ sym (reads_alike (range address size) b.source b.target address size grind_qf agrees)
+
+    -- The middle tree stores to a block that both steps hide.
+    pub both_hold : (bytes : Bytes) (target : ℕ → Byte)
+        → outer.own id ≡ some a
+        → inner.own id ≡ some b
+        → KnowsBytes inner.known bytes
+        → let part = range address size in
+          let new = record (source_writes part bytes a) { target = target } in
+          Between
+            (record all { own = holding id (across (both_write part bytes b) (some new)) all.own })
+            (record outer { own = holding id new outer.own })
+            (record inner { own = holding id (both_write part bytes b) inner.own })
+    both_hold bytes target p q knows =
+        let part = range address size in
+        let new = record (source_writes part bytes a) { target = target } in
+        let later = both_write part bytes b in
+        let held = across later (some new) in
+        let here = holding-same id new outer.own in
+        inner_holds it id held later _ _ (is_unknown all id _ it.sound (of_both it id a b p q))
+          (is_unknown inner id b it.inner_sound q) (holding-same id held all.own)
+          (λ x differs.
+            (holding-other id x held all.own differs, holding-other id x new outer.own differs))
+          (ap (across later) here)
+          (λ x. absurd (false≢true (sym (is_unknown outer id a it.outer_sound p) ∙ x)))
+          (λ o x.
+            subst (λ (v : Held). KnowsBytes inner.known v.source × (v.source ≡ later.target))
+              (some-injective new o (sym here ∙ x))
+              (overwrite_is_known inner.known part bytes a.source knows (it.contents id a p),
+                ap (overwrite part bytes) (it.middle id a b p q)))
+          (λ x. absurd (none-ne-some new (sym x ∙ here)))
+          (shared_still it id later _ (λ x differs. holding-other id x new outer.own differs)
+            λ _ x _. absurd (none-ne-some a (sym x ∙ p)))
+
+  pub writes_nothing : (id : BlockId) (held : Held) (address : ℕ) (bytes : Bytes)
+      → inner.own id ≡ some held
+      → Between all outer
+          (record inner { own = holding id (both_write (range address 0) bytes held) inner.own })
+  writes_nothing id held address bytes p =
+      let same : held ≡ both_write (range address 0) bytes held = λ i. record {
+        source = nothing_written address 0 bytes held.source refl i;
+        target = nothing_written address 0 bytes held.target refl i;
+      } in
+      let again : inner.own ≡ holding id held inner.own = fun_ext λ x. elim (same_or_not x id) [
+        | inl e ↦ rw e (p ∙ sym (holding-same id held inner.own))
+        | inr differs ↦ sym (holding-other id x held inner.own differs)
+      ] in
+      subst (λ own. Between all outer (record inner { own = own }))
+        (again ∙ λ i. holding id (same i) inner.own) it

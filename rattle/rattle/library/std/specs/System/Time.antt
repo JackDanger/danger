@@ -1,0 +1,97 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A clock's reading as the nanoseconds since the earliest one, which is 2 ^ 63 seconds before its zero.
+from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.core.specs.Numbers.Int.Duration use nanos
+from Rattle.core.types use time-Duration as Duration
+from Rattle.std.specs.System.Fs.Control use clock
+from Rattle.std.specs.System.Linux use Appends
+from Rattle.std.types use
+    time-clock-Reading as Reading, time-instant-Instant as Instant,
+    time-system-SystemTime as SystemTime, time-system-SystemTimeError as SystemTimeError
+from RattleDenotation.Platform use Exchange
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, positive_part, ◌+ℤ◌
+from native.List use drop, get_or, take
+from std.Bool use Bool, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub place : Reading → ℕ
+place it = min (positive_part (it.secs +ℤ pos (2 ^ 63)) * 10 ^ 9 + it.nanos) (2 ^ 64 * 10 ^ 9 - 1)
+
+abbrev pub instant : Instant → ℕ
+instant it = place it.field-0
+
+abbrev pub system : SystemTime → ℕ
+system it = place it.field-0
+
+abbrev pub IsBetween : (earlier later : ℕ) → Option Duration → Type 0
+IsBetween earlier later (some it) = earlier + nanos it ≡ later
+IsBetween earlier later none = later < earlier
+
+abbrev pub IsLater : {T : Type 0} (at : T → ℕ) (from : ℕ) → Duration → Option T → Type 0
+IsLater at from by (some it) = at it ≡ from + nanos by
+IsLater _ from by none = 2 ^ 64 * 10 ^ 9 ≤ from + nanos by
+
+abbrev pub IsEarlier : {T : Type 0} (at : T → ℕ) (from : ℕ) → Duration → Option T → Type 0
+IsEarlier at from by (some it) = at it + nanos by ≡ from
+IsEarlier _ from by none = from < nanos by
+
+abbrev pub IsSince : (earlier later : ℕ) → Result Duration SystemTimeError → Type 0
+IsSince earlier later (Ok it) = earlier + nanos it ≡ later
+IsSince earlier later (Err it) = (later < earlier) × (later + nanos it.field-0 ≡ earlier)
+
+-- ---- Reading a clock
+
+-- A `struct timespec`. Its nanoseconds are below a second, so their upper four bytes aren't read.
+abbrev pub decoded : (bytes : List ℕ) → Reading
+decoded bytes = record {
+  secs = signed 64 (of_little_endian (take 8 bytes));
+  nanos = of_little_endian (take 4 (drop 8 bytes));
+}
+
+-- This means nothing if the call failed.
+abbrev pub reading : Exchange → ℕ
+reading call = place (decoded (get_or call.received 0 []))
+
+abbrev pub answer : Exchange → Result ℕ ℕ
+answer call = elim call.result [ pos _ ↦ Ok (reading call) | negsuc n ↦ Err (suc n) ]
+
+-- The function asked that clock once.
+abbrev pub Asks :
+    (is_monotonic : Bool) (before after : List Exchange) (Gives : Result ℕ ℕ → Type 0) → Type 0
+Asks is_monotonic before after Gives =
+    (it : Appends (clock is_monotonic) before after) × Gives (answer it.call)
+
+-- And the clock answered.
+abbrev pub Reads : (is_monotonic : Bool) (before after : List Exchange) (Gives : ℕ → Type 0) → Type 0
+Reads is_monotonic before after Gives =
+    (it : Appends (clock is_monotonic) before after) × (it.call.result ≡ pos 0) × Gives (reading it.call)
+
+abbrev pub at_if_ok : {T : Type 0} (at : T → ℕ) → Result T ℕ → Result ℕ ℕ
+at_if_ok at (Ok it) = Ok (at it)
+at_if_ok _ (Err error) = Err error
+
+-- A time that is still to come gives an error with no number.
+abbrev pub HasPassed : (earlier : ℕ) → Result Duration ℕ → (now : Result ℕ ℕ) → Type 0
+HasPassed earlier (Ok it) now = now ≡ Ok (earlier + nanos it)
+HasPassed _ (Err error) (Err own) = error ≡ own
+HasPassed earlier (Err error) (Ok now) = (error ≡ 0) × now < earlier
+
+abbrev pub IsMonotonic : Exchange → Type 0
+IsMonotonic call = (call.request ≡ clock true) × (call.result ≡ pos 0)
+
+-- A premise about Linux, which a claim may assume of one thread's calls. No contract promises it. The log has
+-- several threads' calls in the order of their replies, so a later one of those may be an earlier reading.
+abbrev pub NeverGoesBack : (calls : List Exchange) → Type 0
+NeverGoesBack calls =
+    (before between after : List Exchange) (first second : Exchange)
+    → before ++ first ∷ between ++ second ∷ after ≡ calls
+    → IsMonotonic first
+    → IsMonotonic second
+    → reading first ≤ reading second

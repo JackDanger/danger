@@ -1,0 +1,581 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Follows scopes, branches, loops and awaits, and joins the states where paths meet.
+
+ghost { from Rattle.body.specs.Ranges use AwaitIn, CanStart, CanWalk, HasPoint, HasVariable };
+ghost { from Rattle.body.specs.Reading use read };
+ghost { from Rattle.borrowck.specs.Ids.Body use CanChoose, body_of };
+ghost { from Rattle.borrowck.specs.Internal.Slots.Layout use slot_count };
+ghost {
+  from Rattle.borrowck.specs.Internal.Slots.Walking use
+    Adds, Fits, HasEnded, IsFor, IsIn, Keeps, Reaches, Stays
+};
+ghost { from Rattle.borrowck.types use moves-flow-Frame as Waiting_Frame_ };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::context::Context;
+use crate::moves::{EMPTY, MOVED, Moves, UNASSIGNED, Visit, is_plain_temporary};
+use body::{Arms, Await, Body, Point, Ranged, Variable, Walk};
+use std::collections::HashMap;
+
+/// A state where paths meet.
+#[derive(Drop)]
+pub struct Join {
+    state: Vec<u8>,
+    is_reached: bool,
+    /// Whether a path has added to it. A loop's head then needs another turn.
+    has_grown: bool,
+}
+
+/// The statements that the walk is inside of.
+#[derive(Drop)]
+pub struct Nest {
+    bodies: Walk<Frame>,
+    /// Where the enclosing blocks and loops exit to, outermost first.
+    pub(super) targets: Vec<Join>,
+}
+
+/// The body that a statement waits for, and what it needs when that ends.
+#[derive(Drop)]
+enum Frame {
+    Scope(Scope),
+    OnTrue(Choice, Body),
+    Arm(Choice, Switch),
+    LastArm(Choice),
+    Block,
+    Loop(Point, Body),
+    OnCancel(Join, Point, Await),
+    OnFunctionCancel(Join, Point),
+}
+
+#[derive(Clone, Copy)]
+struct Scope {
+    point: Point,
+    /// How many slots there are around it, and how many of them have to be consumed.
+    outer: usize,
+    consumed: usize,
+}
+
+/// The states before and after a statement that runs any one of its bodies.
+#[derive(Drop)]
+struct Choice {
+    start: Join,
+    end: Join,
+}
+
+#[derive(Clone, Copy)]
+struct Switch {
+    arms: Arms,
+    next: usize,
+    otherwise: Body,
+}
+
+impl Nest {
+    pub fn new() -> Self {
+        Nest {
+            bodies: Walk::new(),
+            targets: Vec::new(),
+        }
+    }
+}
+
+impl Moves {
+    pub(super) fn walk(&mut self, context: &Context<'_>, nest: &mut Nest)
+        requires ready { IsFor (body_of context.now) self.old }
+        requires given { CanStart (body_of context.now) }
+        ensures { IsFor (body_of context.now) self.new }
+    {
+        self.enter(context, nest);
+        loop {
+            let next = if self.is_reachable {
+                context.function.advance(&mut nest.bodies)
+            } else {
+                None
+            };
+            if let Some((point, statement)) = next {
+                self.point = point;
+                self.visit = Visit::Statement(point);
+                self.statement(context, nest, statement);
+            } else if let Some(frame) = nest.bodies.leave() {
+                self.ended(context, nest, frame);
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Starts on the function's body, after the body for canceling it, if it has one.
+    fn enter(&mut self, context: &Context<'_>, nest: &mut Nest)
+        requires ready { IsFor (body_of context.now) self.old }
+        requires given { CanStart (body_of context.now) }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        nest.targets.clear();
+        nest.bodies.start(context.function.body());
+        let on_cancel = context.function.on_cancel();
+        if !on_cancel.is_empty() {
+            let frame = Frame::OnFunctionCancel(self.save(), self.point);
+            nest.bodies.enter(on_cancel, frame);
+        }
+    }
+
+    #[inline(always)]
+    fn ended(&mut self, context: &Context<'_>, nest: &mut Nest, frame: Frame)
+        requires { HasEnded (body_of context.now) self.old nest.old frame }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        match frame {
+            Frame::Scope(scope) => self.end_scope(context, nest, scope),
+            Frame::OnTrue(mut choice, on_false) => {
+                self.reach(&mut choice.end);
+                self.last_arm(context, nest, choice, on_false);
+            }
+            Frame::Arm(mut choice, switch) => {
+                self.reach(&mut choice.end);
+                self.next_arm(context, nest, choice, switch);
+            }
+            Frame::LastArm(choice) => self.end_choice(choice),
+            Frame::Block => self.end_block(context, nest),
+            Frame::Loop(point, body) => self.end_turn(context, nest, point, body),
+            Frame::OnCancel(resumed, point, it) => {
+                self.end_cancel(context, resumed, point, Visit::Canceled(point));
+                self.wake(context, it);
+            }
+            Frame::OnFunctionCancel(resumed, point) => {
+                self.end_cancel(context, resumed, point, Visit::FunctionCanceled)
+            }
+        }
+    }
+
+    // Scopes
+
+    pub(super) fn scope(
+        &mut self,
+        context: &Context<'_>,
+        nest: &mut Nest,
+        variables: &[Variable],
+        body: Body,
+    )
+        requires ready { IsIn (body_of context.now) self.old nest.old }
+        requires given {
+            All (HasVariable (body_of context.now)) variables.now
+            × CanWalk (body_of context.now) (length nest.old.targets) body
+        }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        let scope = Scope {
+            point: self.point,
+            outer: self.layout.len(),
+            consumed: self.consumed.len(),
+        };
+        self.declare(context, variables);
+        nest.bodies.enter(body, Frame::Scope(scope));
+    }
+
+    fn end_scope(&mut self, context: &Context<'_>, nest: &Nest, scope: Scope)
+        requires { HasEnded (body_of context.now) self.old nest.now (types.moves-flow-Frame.Scope scope) }
+        ensures { IsIn (body_of context.now) self.new nest.now }
+    {
+        if self.consumed.len() > scope.consumed {
+            self.leave(context.function, scope.outer, Visit::End(scope.point));
+            self.consumed.truncate(scope.consumed);
+        }
+        self.state.truncate(scope.outer);
+        self.layout.truncate(scope.outer);
+    }
+
+    fn declare(&mut self, context: &Context<'_>, variables: &[Variable])
+        requires ready { IsFor (body_of context.now) self.old }
+        requires given { All (HasVariable (body_of context.now)) variables.now }
+        ensures { Adds (body_of context.now) self.old self.new }
+    {
+        let function = context.function;
+        for &variable in variables {
+            if !is_plain_temporary(context, variable) {
+                self.add_slots(function, variable);
+            }
+        }
+    }
+
+    /// Ends, on this path, the places from this slot on.
+    pub(super) fn leave(&mut self, function: Ranged<'_>, first: usize, visit: Visit)
+        requires { IsFor (read function) self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if self.is_reachable {
+            self.visit = visit;
+            self.check_consumed_from(function, first);
+        }
+    }
+
+    // Choices
+
+    pub(super) fn branch(
+        &mut self,
+        context: &Context<'_>,
+        nest: &mut Nest,
+        on_true: Body,
+        on_false: Body,
+    )
+        requires ready { IsIn (body_of context.now) self.old nest.old }
+        requires given {
+            CanWalk (body_of context.now) (length nest.old.targets) on_true
+            × CanWalk (body_of context.now) (length nest.old.targets) on_false
+        }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        let choice = self.new_choice();
+        nest.bodies.enter(on_true, Frame::OnTrue(choice, on_false));
+    }
+
+    pub(super) fn switch(
+        &mut self,
+        context: &Context<'_>,
+        nest: &mut Nest,
+        arms: Arms,
+        otherwise: Body,
+    )
+        requires ready { IsIn (body_of context.now) self.old nest.old }
+        requires given {
+            CanChoose (body_of context.now) (length nest.old.targets) arms otherwise
+        }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        let choice = self.new_choice();
+        let switch = Switch {
+            arms,
+            next: 0,
+            otherwise,
+        };
+        self.next_arm(context, nest, choice, switch);
+    }
+
+    fn next_arm(&mut self, context: &Context<'_>, nest: &mut Nest, choice: Choice, switch: Switch)
+        requires ready { IsIn (body_of context.now) self.old nest.old }
+        requires choice { Fits choice (slot_count self.old.layout) }
+        requires given {
+            CanChoose
+              (body_of context.now)
+              (length nest.old.targets)
+              switch.arms switch.otherwise
+        }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        let arms = context.function.arms(switch.arms);
+        if switch.next >= arms.len() {
+            return self.last_arm(context, nest, choice, switch.otherwise);
+        }
+        self.resume(&choice.start);
+        let rest = Switch {
+            next: switch.next + 1,
+            ..switch
+        };
+        nest.bodies
+            .enter(arms[switch.next].body(), Frame::Arm(choice, rest));
+    }
+
+    fn last_arm(&mut self, context: &Context<'_>, nest: &mut Nest, choice: Choice, body: Body)
+        requires ready { IsIn (body_of context.now) self.old nest.old }
+        requires choice { Fits choice (slot_count self.old.layout) }
+        requires given { CanWalk (body_of context.now) (length nest.old.targets) body }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        self.resume(&choice.start);
+        nest.bodies.enter(body, Frame::LastArm(choice));
+    }
+
+    fn end_choice(&mut self, choice: Choice)
+        requires { Fits choice (length self.old.state) }
+        ensures { Keeps self.old self.new }
+    {
+        let Choice { start, mut end } = choice;
+        self.reach(&mut end);
+        self.resume(&end);
+        self.recycle(start);
+        self.recycle(end);
+    }
+
+    // Blocks and loops
+
+    pub(super) fn block(&mut self, context: &Context<'_>, nest: &mut Nest, body: Body)
+        requires ready { IsIn (body_of context.now) self.old nest.old }
+        requires given { CanWalk (body_of context.now) (length nest.old.targets + 1) body }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        let join = self.new_join();
+        nest.targets.push(join);
+        nest.bodies.enter(body, Frame::Block);
+    }
+
+    fn end_block(&mut self, context: &Context<'_>, nest: &mut Nest)
+        requires { HasEnded (body_of context.now) self.old nest.old Waiting_Frame_.Block }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        let end = nest.targets.pop().unwrap();
+        self.land(end);
+    }
+
+    /// Goes on after a block.
+    fn land(&mut self, mut end: Join)
+        requires { length end.state ≡ length self.old.state }
+        ensures { Keeps self.old self.new }
+    {
+        if end.is_reached {
+            self.reach(&mut end);
+            self.resume(&end);
+        }
+        self.recycle(end);
+    }
+
+    /// An inner loop starts from what it learned last time, or nested ones could take exponential time.
+    pub(super) fn repeat(&mut self, context: &Context<'_>, nest: &mut Nest, body: Body)
+        requires ready { IsIn (body_of context.now) self.old nest.old }
+        requires given { CanWalk (body_of context.now) (length nest.old.targets + 1) body }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        let point = self.point;
+        recall(&self.heads, point, self.state.as_mut_slice());
+
+        let head = self.save();
+        self.turn(context, nest, head, point, body);
+    }
+
+    fn turn(&self, context: &Context<'_>, nest: &mut Nest, head: Join, point: Point, body: Body)
+        requires ready { IsIn (body_of context.now) self.now nest.old }
+        requires head { length head.state ≡ slot_count self.now.layout }
+        requires given { CanWalk (body_of context.now) (length nest.old.targets + 1) body }
+        ensures { IsIn (body_of context.now) self.now nest.new }
+    {
+        nest.targets.push(head);
+        nest.bodies.enter(body, Frame::Loop(point, body));
+    }
+
+    fn end_turn(&mut self, context: &Context<'_>, nest: &mut Nest, point: Point, body: Body)
+        requires {
+            HasEnded (body_of context.now) self.old nest.old (Waiting_Frame_.Loop point body)
+        }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        self.exit(context.function, &mut nest.targets, 0, point);
+        let mut head = nest.targets.pop().unwrap();
+        if !head.has_grown {
+            return self.recycle(head);
+        }
+
+        head.has_grown = false;
+        self.resume(&head);
+        self.heads.insert(point.index(), self.state.clone());
+        self.visit = Visit::Statement(point);
+        self.turn(context, nest, head, point, body);
+    }
+
+    pub(super) fn exit(
+        &mut self,
+        function: Ranged<'_>,
+        targets: &mut Vec<Join>,
+        depth: u32,
+        from: Point,
+    )
+        requires ready { IsFor (read function) self.old }
+        requires given { depth < length targets.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures targets { Reaches targets.old targets.new }
+    {
+        let index = targets.len() - 1 - depth as usize;
+        self.leave(function, targets[index].state.len(), Visit::End(from));
+        self.reach_target(targets, depth);
+        self.is_reachable = false;
+    }
+
+    pub(super) fn reach_target(&mut self, targets: &mut Vec<Join>, depth: u32)
+        requires { depth < length targets.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures targets { Reaches targets.old targets.new }
+    {
+        if self.is_reachable {
+            let index = targets.len() - 1 - depth as usize;
+            targets[index].add(&self.state);
+        }
+    }
+
+    // Awaits
+
+    pub(super) fn suspend(
+        &mut self,
+        context: &Context<'_>,
+        nest: &mut Nest,
+        it: Await,
+        on_cancel: Body,
+    )
+        requires ready { IsIn (body_of context.now) self.old nest.old }
+        requires given {
+            AwaitIn (body_of context.now) it
+            × CanWalk (body_of context.now) (length nest.old.targets) on_cancel
+        }
+        ensures { IsIn (body_of context.now) self.new nest.new }
+    {
+        let function = context.function;
+        self.forget_all_but(function, function.variables(it.kept));
+        if on_cancel.is_empty() {
+            return self.wake(context, it);
+        }
+        let frame = Frame::OnCancel(self.save(), self.point, it);
+        nest.bodies.enter(on_cancel, frame);
+    }
+
+    fn forget_all_but(&mut self, function: Ranged<'_>, kept: &[Variable])
+        requires ready { IsFor (read function) self.old }
+        requires given { All (HasVariable (read function)) kept.now }
+        ensures { Keeps self.old self.new }
+    {
+        let mut after = vec![UNASSIGNED; self.state.len()];
+        for &variable in kept {
+            let slots = self.slots_of(function.places().of(variable));
+            for slot in slots.start as usize..slots.end as usize {
+                after[slot] = self.state[slot];
+            }
+        }
+
+        for &variable in kept {
+            self.set_all(self.slots_of(function.places().of(variable)), MOVED);
+        }
+        self.leave(function, 0, Visit::End(self.point));
+        self.state = after;
+    }
+
+    /// Goes back to where the coroutine wasn't canceled.
+    fn end_cancel(&mut self, context: &Context<'_>, resumed: Join, point: Point, end: Visit)
+        requires ready { IsFor (body_of context.now) self.old }
+        requires given {
+            (length resumed.state ≡ slot_count self.old.layout)
+            × HasPoint (body_of context.now) point
+        }
+        ensures { Stays (body_of context.now) self.old self.new }
+    {
+        self.leave(context.function, 0, end);
+        self.point = point;
+        self.resume(&resumed);
+        self.recycle(resumed);
+    }
+
+    fn wake(&mut self, context: &Context<'_>, it: Await)
+        requires ready { IsFor (body_of context.now) self.old }
+        requires given { AwaitIn (body_of context.now) it }
+        ensures { Keeps self.old self.new }
+    {
+        let places = context.function.places();
+        self.visit = Visit::Resumed(self.point);
+        self.move_out(context, places.of(it.future), EMPTY);
+        self.write(context, places.of(it.destination));
+    }
+
+    // Joins
+
+    fn new_choice(&mut self) -> Choice
+        ensures keeps { Keeps self.old self.new }
+        ensures size { Fits result (length self.old.state) }
+    {
+        let start = self.save();
+        let end = self.new_join();
+        Choice { start, end }
+    }
+
+    fn new_join(&mut self) -> Join
+        ensures keeps { Keeps self.old self.new }
+        ensures size { length result.state ≡ length self.old.state }
+    {
+        let mut state = self.empty_state();
+        state.resize(self.state.len(), 0);
+        Join {
+            state,
+            is_reached: false,
+            has_grown: false,
+        }
+    }
+
+    fn save(&mut self) -> Join
+        ensures keeps { Keeps self.old self.new }
+        ensures size { length result.state ≡ length self.old.state }
+    {
+        let mut state = self.empty_state();
+        state.extend_from_slice(&self.state);
+        Join {
+            state,
+            is_reached: true,
+            has_grown: false,
+        }
+    }
+
+    fn empty_state(&mut self) -> Vec<u8>
+        ensures keeps { Keeps self.old self.new × (self.new.state ≡ self.old.state) }
+        ensures empty { length result ≡ 0 }
+    {
+        match self.spare.pop() {
+            Some(mut state) => {
+                state.clear();
+                state
+            }
+            None => Vec::new(),
+        }
+    }
+
+    fn recycle(&mut self, it: Join)
+        ensures { Keeps self.old self.new }
+    {
+        let Join { state, .. } = it;
+        self.spare.push(state);
+    }
+
+    fn reach(&mut self, it: &mut Join)
+        ensures keeps { Keeps self.old self.new }
+        ensures size { length it.new.state ≡ length it.old.state }
+    {
+        if self.is_reachable {
+            it.add(&self.state);
+        }
+    }
+
+    fn resume(&mut self, it: &Join)
+        ensures same {
+            (self.new.layout ≡ self.old.layout)
+            × (self.new.may_drop ≡ self.old.may_drop)
+            × (self.new.point ≡ self.old.point)
+        }
+        ensures size { length self.new.state ≡ length it.now.state }
+    {
+        self.state.clear();
+        self.state.extend_from_slice(&it.state);
+        self.is_reachable = it.is_reached;
+    }
+}
+
+impl Join {
+    fn add(&mut self, state: &[u8])
+        ensures { length self.new.state ≡ length self.old.state }
+    {
+        self.is_reached = true;
+        self.has_grown |= join(self.state.as_mut_slice(), state);
+    }
+}
+
+/// Adds what the loop's head has learned.
+fn recall(heads: &HashMap<u32, Vec<u8>>, head_of: Point, into: &mut [u8])
+    ensures { length into.new ≡ length into.old }
+{
+    if let Some(state) = heads.get(&head_of.index()) {
+        join(into, state);
+    }
+}
+
+/// Says whether the first grew.
+fn join(into: &mut [u8], from: &[u8]) -> bool
+    ensures { length into.new ≡ length into.old }
+{
+    let mut added = 0;
+    for (ours, theirs) in into.iter_mut().zip(from.iter()) {
+        added |= *theirs & !*ours;
+        *ours |= *theirs;
+    }
+    added != 0
+}

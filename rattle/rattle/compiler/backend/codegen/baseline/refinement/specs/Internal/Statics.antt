@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `src/statics.rt` gives for one static.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use stored
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, Shapes
+from Rattle.x64_refinement.specs.Internal.Shapes use AreSound
+from RattleFunction.Processor use Image
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, Ty, aggregate_constant, function_constant, next_constant,
+    no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
+from RattleLanguage.Value use Callee
+from RattleTables.Requests use Home, Needs, Request, callee_request, in_slot, vtable_request
+from RattleTables.Table use IsIn, Table
+from RattleTables.View use View
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Eight bytes that become an address as the process starts.
+pub record Reference : Type 0 where
+  pub offset : ℕ
+  pub target : Symbol
+  pub addend : ℕ
+
+pub record Written : Type 0 where
+  pub bytes : (offset : ℕ) → ℕ
+  pub references : List Reference  -- the latest first
+
+abbrev pub nothing_written : Written
+nothing_written = record { bytes = λ _. 0; references = [] }
+
+abbrev pub write_number : (offset size : ℕ) → Option ℕ → Written → Written
+write_number offset size (some n) before = record before {
+  bytes = stored size offset n before.bytes;
+}
+write_number _ _ none before = before
+
+abbrev pub write_reference : (offset : ℕ) → Symbol → (addend : ℕ) → Written → Written
+write_reference offset target addend before = record before {
+  references = record { offset = offset; target = target; addend = addend } ∷ before.references;
+}
+
+-- A static, and the slots for the tables that it points to.
+pub record Holder : Type 0 where
+  pub id : ℕ
+  pub asked : List (Home × Request)
+  pub slot_count : ℕ
+
+abbrev pub holder_for : Static → Needs → Holder
+holder_for item needs = record { id = item.id; asked = needs.asked; slot_count = needs.slot_count }
+
+pub record IsSlotFor (holder : Holder) (request : Request) (addend : ℕ) : Type 0 where
+  pub slot : ℕ
+  pub is_asked : IsIn {A = Home × Request} (in_slot slot, request) holder.asked
+  pub is_inside : slot < holder.slot_count
+  pub is_offset : addend ≡ 8 * slot
+
+-- The start code replaces this reference with what its slot holds.
+abbrev pub WritesTable : Holder → Request → (offset : ℕ) (before after : Written) → Type 0
+WritesTable holder request offset before after =
+    (addend : ℕ) × IsSlotFor holder request addend
+    × (write_reference offset (Symbol.Shortcut holder.id) addend before ≡ after)
+
+abbrev pub WritesEach :
+    (Writes : (offset : ℕ) (before after : Written) → Type 0) (count : ℕ)
+    (offsets : (index : ℕ) → Option ℕ) (offset : ℕ) (before after : Written)
+    → Type 0
+WritesEach _ zero _ _ before after = before ≡ after
+WritesEach Writes (suc count) offsets offset before after =
+    (inner : ℕ) × (middle : Written) × (offsets 0 ≡ some inner)
+    × Writes (offset + inner) before middle
+    × WritesEach Writes count (λ index. offsets (suc index)) offset middle after
+
+mod _ (shapes : Shapes) where
+  abbrev pub HasZeroTag : Ty → (variant : ℕ) → Type 0
+  HasZeroTag ty variant =
+      (shape : ShapeId) × (shapes.shape ty ≡ some shape)
+      × ((n : ℕ) → shapes.tag_of_variant shape variant ≡ some n → n ≡ 0)
+
+  -- Its bytes are all zeros.
+  abbrev mutual
+    pub IsZero : Constant → Type 0
+    IsZero (scalar_constant _ bits) = bits ≡ 0
+    IsZero (aggregate_constant ty variant fields) = HasZeroTag ty variant × AreZero fields
+    IsZero (repeat_constant ty _ element) = HasZeroTag ty 0 × IsZero element
+    IsZero _ = ⊥
+
+    pub AreZero : Constants → Type 0
+    AreZero no_constants = Unit {0}
+    AreZero (next_constant first rest) = IsZero first × AreZero rest
+
+mod _ (shapes : Shapes) (holder : Holder) where
+  abbrev mutual
+    pub WritesConstant : Constant → (offset : ℕ) (before after : Written) → Type 0
+    WritesConstant (scalar_constant ty bits) offset before after =
+        ((bits ≡ 0) × (before ≡ after))
+        ⊎ ((shape : ShapeId) × (shapes.shape ty ≡ some shape)
+            × (write_number offset (shapes.size shape) (some bits) before ≡ after))
+    WritesConstant (aggregate_constant ty variant fields) offset before after =
+        (shape : ShapeId) × (untagged : Written) × (shapes.shape ty ≡ some shape)
+        × WritesFields fields (shapes.offset shape variant) offset before untagged
+        × (write_number (offset + (shapes.tag shape).start) (shapes.tag shape).size
+              (shapes.tag_of_variant shape variant) untagged
+            ≡ after)
+    WritesConstant (repeat_constant ty count element) offset before after =
+        (IsZero shapes (repeat_constant ty count element) × (before ≡ after))
+        ⊎ ((shape : ShapeId) × (untagged : Written) × (shapes.shape ty ≡ some shape)
+            × WritesEach (WritesConstant element) count (shapes.offset shape 0) offset before
+                untagged
+            × (write_number (offset + (shapes.tag shape).start) (shapes.tag shape).size
+                  (shapes.tag_of_variant shape 0) untagged
+                ≡ after))
+    WritesConstant (static_constant id addend) offset before after =
+        write_reference offset (Symbol.Static id) addend before ≡ after
+    WritesConstant (function_constant id []) offset before after =
+        write_reference offset (Symbol.Descriptors id) 8 before ≡ after
+    WritesConstant (function_constant id (first ∷ rest)) offset before after =
+        WritesTable holder (callee_request id (first ∷ rest)) offset before after
+    WritesConstant (table_constant witness) offset before after =
+        WritesTable holder (vtable_request witness) offset before after
+
+    pub WritesFields :
+        Constants
+        → (offsets : (index : ℕ) → Option ℕ) (offset : ℕ) (before after : Written) → Type 0
+    WritesFields no_constants _ _ before after = before ≡ after
+    WritesFields (next_constant first rest) offsets offset before after =
+        (inner : ℕ) × (middle : Written) × (offsets 0 ≡ some inner)
+        × WritesConstant first (offset + inner) before middle
+        × WritesFields rest (λ index. offsets (suc index)) offset middle after
+
+-- One static, as `compile_static` gives it.
+pub record CompiledStatic : Type 0 where
+  pub shapes : Shapes
+  pub environment : Environment
+  pub shape : ShapeId
+  pub written : Written
+  pub needs : Needs
+
+pub record IsCompiledStatic (declarations : Declarations) (item : Static) (it : CompiledStatic)
+    : Type 1 where
+  pub has_environment :
+      instantiate declarations (record { parameter_count = 0; terms = item.terms }) []
+      ≡ some it.environment
+  pub has_values : all is_some it.environment ≡ true
+  pub HasShape : ShapeId → Concrete → Type 0
+  pub has_shapes :
+      AreSound it.shapes
+        (record { declarations = declarations; environment = it.environment })
+        HasShape
+  pub has_shape : it.shapes.shape item.type ≡ some it.shape
+  pub wrote :
+      WritesConstant it.shapes (holder_for item it.needs) item.initial 0 nothing_written it.written
+
+-- ## Once it is linked
+
+abbrev pub is_table : Symbol → Bool
+is_table (Symbol.Shortcut _) = true
+is_table _ = false
+
+abbrev pub tables_among : List Reference → (later : List (ℕ × ℕ)) → List (ℕ × ℕ)
+tables_among [] later = later
+tables_among (latest ∷ earlier) later =
+    tables_among earlier
+      (cond (is_table latest.target) ((latest.offset, latest.addend) ∷ later) later)
+
+-- The offset and the addend of each reference that stands for a table, earliest first.
+abbrev pub tables_in : Written → List (ℕ × ℕ)
+tables_in it = tables_among it.references []
+
+abbrev pub with_words : (word : (addend : ℕ) → ℕ) → List (ℕ × ℕ) → (bytes : ℕ → ℕ) → ℕ → ℕ
+with_words _ [] bytes = bytes
+with_words word (first ∷ rest) bytes = with_words word rest (stored 8 first.0 (word first.1) bytes)
+
+-- Each table has one address.
+abbrev pub AreUnique : View → Type 0
+AreUnique view =
+    (table : Table) (a b : ℕ) → view.table_at a ≡ some table → view.table_at b ≡ some table → a ≡ b
+
+-- The descriptor of a function with no generic arguments is one constant word at `start`. A pointer
+-- points just past it.
+pub record IsConstantDescriptor (linked : Linked) (image : Image) (start : ℕ) (callee : Callee)
+    : Type 0 where
+  pub is_plain : callee.generic_args ≡ []
+  pub is_mapped : (0 < start) × (start + 8 < 2 ^ 47)
+  pub has_thunk : (i : ℕ)
+      → i < 8
+      → image.bytes (start + i) ≡ some (word_bytes (linked.address (Symbol.Thunk callee.id)) i)

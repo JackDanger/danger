@@ -1,0 +1,245 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A cycle leads to running the instruction that the code encodes.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌
+from RattleLemmas.Memory use can_fetch
+from RattleX86Execution.Environment use Environment, HasBytes, context_of, permits, place_of
+from RattleX86Execution.Proofs.Addresses use
+    Yields-checkLass, Yields-linearAddress, Yields-programAccess, wrap-b64
+from RattleX86Execution.Proofs.Places use can_read_of_permits
+from RattleX86Execution.Proofs.User use IsUserState-addressWidth, IsUserState_of_fixed
+from RattleX86Execution.Proofs.Yields use Yields-regs, bind_of_Yields
+from RattleX86Execution.User use IsFlat, IsUserState, Yields, fixed_part, user_access, with_rip
+from RattleX86Instructions.Cycle use
+    IsAt, IsCode, LeadsTo, TreeLeadsTo, after_fetch, arrives, fetches, pages, translates
+from RattleX86Instructions.Proofs.Checks use
+    Yields-beforeFetch, Yields-dialectOf, watchingAccesses_unwatched
+from RattleX86Words.Lists use Every
+from RattleX86Words.Proofs.Addresses use canonical_of_low
+from RattleX86Words.Proofs.Equality use beq_of_eq
+from RattleX86Words.Proofs.Lists use Every-cons
+from RattleX86Words.Proofs.Words use toNat-add-ofNat_of_lt
+from X86.Base.Address use Bytes, Bytes-loc, Contents, PAddr
+from X86.Base.Bits use Bits, Byte, toNat
+use X86.Base.Table
+from X86.Cycle use
+    Instr-runWithTraps, Instr-runWithTrapsAs, cycleWith, cycleWithin, instructionCycle, runFetched,
+    singleStep
+from X86.Decode.Parser use Parser
+from X86.Fetch use fetch, nextByte, within
+from X86.Init use
+    Bool, List, [], eqBits, eqList, false, refl, some, true, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌, ◌∷◌,
+    ◌≡◌
+from X86.Insn.Instr use run
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.Sem.Access use fetchCode, locateCode
+from X86.Sem.Physical use aligned, translate
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, pure, ◌>>=◌, ◌>>◌
+from X86.State.Regs use Regs, Seg
+from X86.State.Translation use Access-isShadow, Access-isUser, AccessKind, Translation
+from X86.Std.BitVec use add, ext
+from X86.Std.List use length, map
+from X86.Syntax.Instr use Instr
+from std.Path use ap, sym, ◌∙◌
+
+-- ## The rules of `LeadsTo`
+
+mod _ {env : Environment} {memory : Contents} where
+  pub TreeLeadsTo-bind :
+      {A B : Type 0} {result : A} {second : A → Prog B} {rest : Prog B} {first : Prog A}
+      → TreeLeadsTo env memory (Prog.ret result) first
+      → TreeLeadsTo env memory rest (second result)
+      → TreeLeadsTo env memory rest (Prog.bind first second)
+  unfolding Prog.bind
+  TreeLeadsTo-bind (arrives returns) goes_on = rw returns goes_on
+  TreeLeadsTo-bind (pages permitted may_page) _ = pages permitted may_page
+  TreeLeadsTo-bind {second} (translates allowed later) goes_on =
+      translates allowed λ found fits. TreeLeadsTo-bind {second = second} (later found fits) goes_on
+  TreeLeadsTo-bind {second} (fetches allowed later) goes_on =
+      fetches allowed (TreeLeadsTo-bind {second = second} later goes_on)
+
+  pub TreeLeadsTo-translate : (address : Bits 64) (kind : AccessKind)
+      → permits kind (env.permissions (toNat address)) ≡ true
+      → TreeLeadsTo env memory
+          (Prog.ret (place_of env (toNat address)))
+          (translate address (user_access kind))
+  unfolding translate Prog.request Prog.bind Access-isUser Access-isShadow
+  TreeLeadsTo-translate address kind permitted =
+      let (_, is_low) = env.in_user_space _ (can_read_of_permits kind _ permitted) in
+      let may =
+        env.translatable address kind (canonical_of_low address omega env.start) permitted in
+      rw (wrap-b64 address) (
+        translates (refl, grind_qf only permitted, may)
+          (elim [
+            | Translation.ok _ ↦
+                λ says. arrives (ap Prog.ret (env.translates address kind _ says permitted))
+            | Translation.pageFault _ ↦
+                λ says. pages permitted (env.translates address kind _ says permitted)
+            | Translation.unmodelled ↦ λ says. absurd (env.translates address kind _ says)
+          ]))
+
+  mod _ {A : Type 0} {regs : Regs} where
+    pub LeadsTo_refl : {action : Sem A} → LeadsTo env memory action regs action regs
+    LeadsTo_refl = record { out = arrives refl }
+
+    pub LeadsTo-lift : {tree : Prog A} {result : A}
+        → TreeLeadsTo env memory (Prog.ret result) tree
+        → LeadsTo env memory (Sem.lift tree) regs (pure result) regs
+    unfolding Sem.lift pure
+    LeadsTo-lift returns = record { out = TreeLeadsTo-bind returns (arrives refl) }
+
+    mod _ {B : Type 0} {first : Sem A} {result : A} {second : A → Sem B} {rest : Sem B}
+        {after : Regs} where
+      pub LeadsTo-bind : {between : Regs}
+          → LeadsTo env memory first regs (pure result) between
+          → LeadsTo env memory (second result) between rest after
+          → LeadsTo env memory (◌>>=◌ first second) regs rest after
+      unfolding ◌>>=◌ pure
+      LeadsTo-bind returns goes_on = record { out = TreeLeadsTo-bind returns.out goes_on.out }
+
+      pub LeadsTo-Yields :
+          Yields (context_of env) regs first result
+          → LeadsTo env memory (second result) regs rest after
+          → LeadsTo env memory (◌>>=◌ first second) regs rest after
+      LeadsTo-Yields yields goes_on = record { out = rw (bind_of_Yields yields second) goes_on.out }
+
+-- ## Fetching moves only the instruction pointer
+
+mod _ {regs : Regs} (is_user : IsUserState regs) (next : Bits 64) where
+  unfolding fixed_part
+
+  pub fixed_part-after_fetch : fixed_part (after_fetch regs next) ≡ fixed_part regs
+  fixed_part-after_fetch = rw (← is_user.no_interrupt_shadow)
+
+  pub IsUserState-after_fetch : IsUserState (after_fetch regs next)
+  IsUserState-after_fetch =
+      IsUserState_of_fixed (after_fetch regs next) fixed_part-after_fetch is_user
+
+  IsUserState-with_rip : IsUserState (with_rip regs next)
+  IsUserState-with_rip = IsUserState_of_fixed {old = regs} (with_rip regs next) refl is_user
+
+mod _ {env : Environment} {memory : Contents} where
+  -- With each byte the model fetches the earlier ones of its 8-byte block again, and starts over if
+  -- they have changed. These haven't.
+  abbrev IsCurrent : Bytes → Type 0
+  IsCurrent held =
+      Every (Bytes-loc held) env.space.IsExecutable
+      × (map (Table.get memory) (Bytes-loc held) ≡ map (λ it. it.1) held)
+
+  IsCurrent-nil : IsCurrent []
+  unfolding Bytes-loc
+  IsCurrent-nil = (λ _ listed. elim listed [ ], refl)
+
+  IsCurrent-cons : (place : PAddr) (held : Bytes)
+      → env.space.IsExecutable place
+      → IsCurrent held
+      → IsCurrent ((place, Table.get memory place) ∷ held)
+  unfolding Bytes-loc
+  IsCurrent-cons place held is_code (are_code, same) =
+      (Every-cons {P = env.space.IsExecutable} is_code are_code, rw same)
+
+  IsCurrent_in_block : (starts_block : Bool) (held : Bytes)
+      → IsCurrent held
+      → IsCurrent (if starts_block then [] else held)
+  IsCurrent_in_block true _ _ = IsCurrent-nil
+  IsCurrent_in_block false _ is_current = is_current
+
+  mod _ {regs : Regs} (is_user : IsUserState regs)
+      (may_run : can_fetch (env.permissions (toNat regs.rip)) ≡ true) where
+    abbrev place : PAddr
+    place = place_of env (toNat regs.rip)
+
+    rip_is_low : toNat regs.rip + 1 < 2 ^ 47
+    rip_is_low = omega (env.in_user_space _ (can_read_of_permits AccessKind.execute _ may_run))
+
+    LeadsTo-locateCode : LeadsTo env memory (locateCode regs.rip) regs (pure place) regs
+    unfolding locateCode
+    LeadsTo-locateCode =
+        LeadsTo-Yields (Yields-linearAddress is_user IsFlat.cs regs.rip 1 _ (omega rip_is_low)) (
+          LeadsTo-Yields (Yields-checkLass is_user Seg.cs regs.rip 1 _ (omega rip_is_low)) (
+            LeadsTo-Yields (Yields-programAccess is_user _)
+              (LeadsTo-lift (TreeLeadsTo-translate regs.rip AccessKind.execute may_run))))
+
+    LeadsTo-nextByte : (held : Bytes)
+        → IsCurrent held
+        → (more : Bytes) × IsCurrent more
+          × LeadsTo env memory
+              (nextByte held)
+              regs
+              (pure (some (Table.get memory place, more)))
+              (with_rip regs (add regs.rip (1 # 64)))
+    unfolding nextByte
+    LeadsTo-nextByte held is_current =
+        let block : Bytes = if aligned place 8 then [] else held in
+        let earlier = IsCurrent_in_block (aligned place 8) held is_current in
+        let with_new = IsCurrent-cons place block (env.executable _ may_run) earlier in
+        ((place, Table.get memory place) ∷ block, with_new,
+          LeadsTo-Yields Yields-regs (
+            LeadsTo-bind LeadsTo-locateCode
+              unfold fetchCode Bytes-loc ◌>>=◌ pure Sem.ask Sem.lift Sem.modifyRegs Prog.request
+                  Prog.bind in
+                record { out = fetches with_new.0 (arrives (rw (beq_of_eq _ _ earlier.1))) }))
+
+  mod _ {bytes : ℕ → ℕ} (has_bytes : HasBytes env bytes memory) {instruction : Instr} where
+    LeadsTo-fetch : (parser : Parser Instr) (code seen : List Byte) (held : Bytes) (regs : Regs)
+        → IsUserState regs
+        → IsCurrent held
+        → IsCode env bytes (toNat regs.rip) code
+        → Parser-feed parser code ≡ some (instruction, [])
+        → (next : Bits 64) × (toNat next ≡ toNat regs.rip + length code)
+          × LeadsTo env memory
+              (fetch (λ _ _. true) seen held parser)
+              regs
+              (pure (some instruction))
+              (with_rip regs next)
+    unfolding Parser-feed fetch within
+    LeadsTo-fetch (Parser.ret result) code _ _ regs _ _ _ decodes =
+        let same : (result ≡ instruction) × (code ≡ []) = grind_qf only decodes in
+        (regs.rip, rw same.1 omega, rw same.0 LeadsTo_refl)
+    LeadsTo-fetch (Parser.next parser) (byte ∷ code) seen held regs is_user is_current is_code
+          decodes =
+        let may_run : can_fetch (env.permissions (toNat regs.rip)) ≡ true =
+          grind_qf only (is_code 0 byte refl) in
+        let finds : Table.get memory (place_of env (toNat regs.rip)) ≡ byte = ext _ _ (
+          grind_qf only (is_code 0 byte refl,
+            has_bytes.out _ (can_read_of_permits AccessKind.execute _ may_run))) in
+        let second = add regs.rip (1 # 64) in
+        let advances = toNat-add-ofNat_of_lt regs.rip 1 (omega (rip_is_low is_user may_run)) in
+        let (more, still_current, takes_byte) = LeadsTo-nextByte is_user may_run held is_current in
+        let (next, ends, takes_rest) =
+          LeadsTo-fetch (parser byte) code (seen ++ [ byte ]) more (with_rip regs second)
+            (IsUserState-with_rip is_user second) still_current
+            (λ index other listed. grind_qf only (advances, is_code (suc index) other listed))
+            decodes in
+        (next, omega, LeadsTo-bind takes_byte (rw finds takes_rest))
+    LeadsTo-fetch _ _ _ _ _ _ _ _ decodes = absurd (grind_qf only decodes)
+
+  pub LeadsTo-instructionCycle : {regs : Regs} {instruction : Instr} {end : ℕ}
+      → IsUserState regs
+      → IsAt env regs memory instruction end
+      → (next : Bits 64) × (toNat next ≡ end)
+        × LeadsTo env memory instructionCycle regs
+            (do run instruction; singleStep instruction regs)
+            (after_fetch regs next)
+  unfolding instructionCycle cycleWithin cycleWith
+  LeadsTo-instructionCycle {regs} is_user is_at =
+      let (next, ends, takes_code) =
+        LeadsTo-fetch is_at.has_bytes _ is_at.bytes [] [] regs is_user IsCurrent-nil is_at.is_code
+          (is_at.decodes.out (regs.cr4.osxsave && regs.xcr0.apx)) in
+      let no_wrapping = IsUserState-addressWidth (IsUserState-with_rip is_user next) in
+      let unwatched =
+        watchingAccesses_unwatched {context = context_of env}
+          (IsUserState-after_fetch is_user next) in
+      (next, ends ∙ sym is_at.ends,
+        LeadsTo-Yields Yields-regs (
+          LeadsTo-Yields (Yields-beforeFetch is_user) (
+            LeadsTo-Yields (Yields-dialectOf is_user) (
+              LeadsTo-bind takes_code
+                unfold runFetched Instr-runWithTraps Instr-runWithTrapsAs ◌>>=◌ Sem.modifyRegs
+                    Prog.bind in
+                  record { out = arrives (simp (no_wrapping, wrap-b64, unwatched)) }))))

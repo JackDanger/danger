@@ -1,0 +1,99 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Calls about where pages are kept: `mbind`, locking and `mincore`.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, Nat, [], addNat, eqBits, false, mulNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌,
+  ◌^◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86User.Abi.Errno.{EAGAIN, EFAULT, EINVAL, EIO, ENOENT, ENOMEM, EOPNOTSUPP, EPERM}
+use X86User.Abi.Flags.{MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT, has, hasFlags}
+use X86User.Abi.Sysno.{Sysno}
+use X86User.Linux.Interface.Chance.{notResident}
+use X86User.Linux.Mm.Allocator.{Allocator, askAllocator, askAndVisit, modifyOrFail}
+use X86User.Linux.Mm.FileMap.{demandCopiesStay}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{everywhere, misaligned, nowhere}
+use X86User.Linux.Mm.Pages.{MmState-anonymous, State-inSpace, State-userEnd, noteChange, setLocked}
+use X86User.Linux.Mm.Touch.{faultIn}
+use X86User.Linux.Monad.{
+  M, chance, demand, failAmong, failIf, havoc, modifyMm, onFail, pin, pinRead, storeEach, void,
+  when,
+}
+use X86User.Linux.State.{MmState, SyscallArgs}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get}
+use X86User.Machine.KernelProg.{pure, ◌>>=◌, ◌>>◌}
+
+-- Advice on where to place pages.
+unfoldable pub mbind :
+    (A : Allocator) (cause : SyscallArgs) (a size nodes : U64) (nodeBytes : Nat) → M Unit
+mbind A cause a size nodes nodeBytes = do
+  when (nodes != 0 # 64) (void (pinRead nodes nodeBytes))
+  when (misaligned a) (failAmong EINVAL [ EPERM ])
+  x ← get
+  demand (State-inSpace x (PageRange.of a size) && MmState-anonymous x.mm (PageRange.of a size))
+  askAllocator A cause (PageRange.of a size) ENOMEM [ EPERM, EIO, EFAULT, EINVAL ]
+
+unfoldable pub setHomeNode : (A : Allocator) (cause : SyscallArgs) (a size : U64) → M Unit
+setHomeNode A cause a size = do
+  failIf (misaligned a) EINVAL
+  x ← get
+  demand (State-inSpace x (PageRange.of a size) && MmState-anonymous x.mm (PageRange.of a size))
+  modifyOrFail A cause (PageRange.of a size) [ ENOENT, EINVAL, EOPNOTSUPP ] λ x. x
+
+-- A failure may leave pages locked.
+unfoldable pub mlock :
+    (A : Allocator) (cause : SyscallArgs) (a size : U64) (onFault : Bool) → M Unit
+mlock A cause a size onFault = do
+  let p = PageRange.around a (Bits.toNat size)
+  demand (State-inSpace (← get) p)
+  modifyMm (setLocked p true)
+  demandCopiesStay p
+  askAllocator A cause p ENOMEM [ EPERM, EAGAIN ]
+  when (! onFault) (faultIn A p)
+
+-- The size must not wrap as it is rounded up.
+unfoldable pub munlock : (A : Allocator) (cause : SyscallArgs) (a size : U64) → M Unit
+munlock A cause a size = do
+  let p = PageRange.around a (Bits.toNat size)
+  demand (p.count * pageBytes <ᵇ 2 ^ 64)
+  modifyOrFail A cause p [ EINVAL ] (setLocked p false)
+
+-- It changes no rights and splits nothing. The pages it brings in are not counted, so the allocator
+-- must not be `demandPaged`.
+unfoldable pub mlockall : (A : Allocator) (cause : SyscallArgs) (flags : U64) → M Unit
+mlockall A cause flags = do
+  failIf
+      (! has flags (MCL_CURRENT ||| MCL_FUTURE)
+        || ! hasFlags flags (0 # 64) (MCL_CURRENT ||| MCL_FUTURE ||| MCL_ONFAULT))
+      EINVAL
+  demand (! A.demandPaged)
+  modifyOrFail A cause nowhere [ EPERM ] λ (x : MmState). record x {
+    locked = if has flags MCL_CURRENT then Table.const true else x.locked;
+    locksNew = has flags MCL_FUTURE;
+  }
+  when (has flags MCL_CURRENT) (demandCopiesStay everywhere)
+
+unfoldable pub munlockall : M Unit
+munlockall = modifyMm λ (x : MmState). record (noteChange Sysno.munlockall nowhere x) {
+  locked = Table.const false;
+  locksNew = false;
+}
+
+unfoldable pub residency : M Byte
+residency = do pure (Bits.ofBool 8 (! (← chance notResident)))
+
+-- One byte for each page.
+unfoldable pub mincore : (A : Allocator) (cause : SyscallArgs) (a size bytes : U64) → M Unit
+mincore A cause a size bytes = do
+  let p = PageRange.of a size
+  failIf (misaligned a) EINVAL
+  failIf (State-userEnd (← get) <ᵇ Bits.toNat a + Bits.toNat size) ENOMEM
+  pin bytes p.count
+  onFail (askAndVisit A cause EAGAIN [ EFAULT ] p) λ _. havoc bytes p.count
+  storeEach residency bytes p.count

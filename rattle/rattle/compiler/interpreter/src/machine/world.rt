@@ -1,0 +1,422 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What threads share: memory, its history, futexes and the platform. See `World.antt`.
+
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::choices::Choices;
+use crate::language::bytes::{Byte, number_bytes, read_provenance};
+use crate::language::value::{BlockId, Callee, Pointer, Provenance, Value};
+use crate::machine::history::{Access, History};
+use crate::machine::memory::{BlockKind, Location, Memory, Naming, PAGE_SIZE, fixed_name};
+use crate::machine::platform::Streams;
+use crate::machine::view::{ThreadId, View};
+use crate::outcome::{Fault, Outcome, require};
+use crate::run::Options;
+use base::ItemId;
+use layout::Concrete;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::mem;
+
+/// A thread that waits on the futex at an address, or just for time to pass, and hasn't been woken.
+#[derive(Clone, Copy)]
+pub(crate) struct Sleeper {
+    pub(crate) thread: ThreadId,
+    pub(crate) futex: Option<u64>,
+    pub(crate) deadline: Option<u64>,
+}
+
+/// One thread's copy of a thread local.
+#[derive(Clone, Copy)]
+pub(crate) struct OwnCopy {
+    pub(crate) id: ItemId,
+    pub(crate) owner: ThreadId,
+    pub(crate) pointer: Pointer,
+    size: u64,
+}
+
+/// A thread that has yet to start.
+#[derive(Drop)]
+pub(crate) struct Spawned {
+    pub(crate) callee: Callee,
+    pub(crate) argument: Pointer,
+    pub(crate) view: View,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct World {
+    /// The thread that is running.
+    pub(crate) me: ThreadId,
+    pub(crate) choices: Choices,
+    pub(crate) memory: Memory,
+    pub(crate) history: History,
+    pub(crate) sleepers: Vec<Sleeper>,
+    /// The nanoseconds since the start.
+    pub(crate) now: u64,
+    pub(crate) streams: Streams,
+    pub(crate) statics: Arc<HashMap<ItemId, Pointer>>,
+    /// Whether the run computes a value, so that its statics are lazy and its addresses hidden.
+    pub(crate) is_computing: bool,
+    /// The type of the last `[value; 0]` that was computed, if its value pointed to a temporary.
+    pub(crate) omits_temporary: Option<Concrete>,
+    /// The blocks with no bytes that the computation made. A pointer to one can't be followed.
+    empty_blocks: HashSet<BlockId>,
+    pub(crate) cell_type: Option<ItemId>,
+    pub(crate) may_read_cells: bool,
+    pub(crate) thread_locals: Vec<OwnCopy>,
+    is_unreliable: bool,
+    /// How many operations another thread can see have run: atomics, fences, waits, wakes and
+    /// spawns. An exploration switches threads only after one.
+    pub(crate) events: u64,
+    /// The thread that took the last step of an exploration, and how many times a step went to
+    /// another thread while that one could still have gone on.
+    pub(crate) previous: Option<ThreadId>,
+    pub(crate) preemptions: u32,
+    /// Whether the program has read a clock, which the explorer's hash leaves out.
+    pub(crate) has_read_clock: bool,
+    /// How many plain accesses to memory have run since the first spawn, for `--fine`.
+    pub(crate) touches: u64,
+    pub(crate) system_calls: Arc<Vec<String>>,
+    /// Whether the heap's allocations are the interpreter's blocks: see `Options::models_heap`.
+    pub(crate) models_heap: bool,
+    /// The sender of the message that the step's call of Danger's `Mailboxes::receive` returned,
+    /// which strong fairness tells apart.
+    pub(crate) received: Option<u64>,
+    /// Addresses read/written by user atomics in the current step, for sleep-set POR.
+    pub(crate) step_reads: Vec<u64>,
+    pub(crate) step_writes: Vec<u64>,
+    pub(crate) step_dirty: bool,
+}
+
+impl World {
+    pub(crate) fn new(options: &Options) -> Self {
+        World {
+            me: 0,
+            choices: Choices::new(options.seed, options.has_one_nan),
+            memory: Memory::new(options.limits.max_interpreted_block_bytes),
+            history: History::new(),
+            sleepers: Vec::new(),
+            now: 0,
+            streams: Streams::new(&options.stdin),
+            statics: Arc::new(HashMap::new()),
+            is_computing: false,
+            omits_temporary: None,
+            empty_blocks: HashSet::new(),
+            cell_type: options.cell_type,
+            may_read_cells: options.may_read_cells,
+            thread_locals: Vec::new(),
+            is_unreliable: options.is_unreliable,
+            system_calls: Arc::new(options.system_calls.clone()),
+            events: 0,
+            previous: None,
+            preemptions: 0,
+            has_read_clock: false,
+            touches: 0,
+            models_heap: options.models_heap,
+            received: None,
+            step_reads: Vec::new(),
+            step_writes: Vec::new(),
+            step_dirty: false,
+        }
+    }
+
+    /// Whether the platform does less than it is asked this time.
+    pub(crate) fn falls_short(&mut self, one_in: usize) -> bool
+        requires { 0 < one_in }
+        ensures { self.new.streams ≡ self.old.streams }
+    {
+        self.is_unreliable && self.choices.one_in(one_in)
+    }
+
+    /// A computed value mustn't depend on an address, which will differ at run time.
+    pub(crate) fn expose(&mut self, pointer: Pointer) -> Result<(), Fault> {
+        let is_hidden = self.is_computing && pointer.provenance != Provenance::None;
+        require(!is_hidden, Fault::PointerAsNumber)?;
+        self.memory.expose(pointer);
+        Ok(())
+    }
+
+    /// Likewise for bytes that are read as numbers.
+    pub(crate) fn check_numbers(&self, bytes: &[Byte]) -> Result<(), Fault> {
+        if self.is_computing {
+            for byte in bytes {
+                require(
+                    byte.provenance() == Provenance::None,
+                    Fault::PointerAsNumber,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// As `check_numbers`, but it also allows the bytes of one whole pointer.
+    pub(crate) fn check_pointer(&self, bytes: &[Byte]) -> Result<(), Fault> {
+        if !self.is_computing || bytes.len() == 8 && read_provenance(bytes) != Provenance::None {
+            return Ok(());
+        }
+        self.check_numbers(bytes)
+    }
+
+    /// Whether any part of it points to bytes that aren't a static's.
+    pub(crate) fn points_to_temporary(&self, whole: &Value) -> bool {
+        let mut pending = vec![whole];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Pointer(pointer) if self.is_temporary(pointer.provenance) => return true,
+                Value::AnyBytes(_, bytes) => {
+                    for byte in bytes {
+                        if self.is_temporary(byte.provenance()) {
+                            return true;
+                        }
+                    }
+                }
+                Value::Aggregate(_, _, fields, _, _) => {
+                    for field in fields {
+                        pending.push(field);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn is_temporary(&self, provenance: Provenance) -> bool {
+        let Provenance::Block(block) = provenance else {
+            return false;
+        };
+        self.memory.lazy.id_of(block).is_none() && !self.empty_blocks.contains(&block)
+    }
+
+    fn record_plain(&mut self, pointer: Pointer, size: u64, writes: bool) -> Result<(), Fault> {
+        if size > 0 {
+            if self.history.has_spawned {
+                self.touches = self.touches.wrapping_add(1);
+            }
+            let location = Location::new(pointer, size)?;
+            if self.history.has_spawned
+                && !self.choices.is_opaque_step
+                && !self.history.is_judging
+            {
+                let addr = location.addresses.start;
+                if writes {
+                    if !self.step_writes.contains(&addr) {
+                        self.step_writes.push(addr);
+                    }
+                } else if !self.step_reads.contains(&addr) {
+                    self.step_reads.push(addr);
+                }
+            }
+            self.history.record_access(
+                self.me,
+                Access {
+                    location,
+                    writes,
+                    is_atomic: false,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load(
+        &mut self,
+        pointer: Pointer,
+        size: u64,
+        align: u64,
+    ) -> Result<Vec<Byte>, Fault>
+        ensures { IfOk result λ it. length it ≡ size }
+    {
+        let bytes = self.memory.load(pointer, size, align)?;
+        self.record_plain(pointer, size, false)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn store(
+        &mut self,
+        pointer: Pointer,
+        align: u64,
+        bytes: &[Byte],
+    ) -> Result<(), Fault> {
+        self.memory.store(pointer, align, bytes)?;
+        self.record_plain(pointer, bytes.len() as u64, true)
+    }
+
+    /// Making a block on the stack or by mapping counts as writing all of it.
+    fn allocate(&mut self, kind: BlockKind, size: u64, align: u64) -> Option<Pointer> {
+        let naming = if self.history.is_judging {
+            Naming::Fixed(0)
+        } else {
+            Naming::Slot(self.me)
+        };
+        let block = self.memory.allocate(kind, size, align, &mut self.choices, naming)?;
+        if size > 0 {
+            self.history.add_block(self.me, block);
+        } else if self.is_computing {
+            self.empty_blocks.insert(block.block);
+        }
+        Some(block.pointer())
+    }
+
+    pub(crate) fn allocate_stack(&mut self, size: u64, align: u64) -> Option<Pointer> {
+        self.allocate(BlockKind::Stack, size, align)
+    }
+
+    /// A heap object, when `models_heap` makes each one a block. It lives like a stack block: a
+    /// fresh address under a script, and a fault on any use once it is freed.
+    pub(crate) fn allocate_object(&mut self, size: u64, align: u64) -> Option<Pointer> {
+        self.allocate(BlockKind::Stack, size, align)
+    }
+
+    pub(crate) fn free_object(&mut self, pointer: Pointer, size: u64) -> Result<(), Fault> {
+        self.free(BlockKind::Stack, pointer, size)
+    }
+
+    pub(crate) fn map_pages(&mut self, size: u64) -> Option<Pointer> {
+        if self.falls_short(16) {
+            None
+        } else {
+            self.allocate(BlockKind::Pages, size, PAGE_SIZE)
+        }
+    }
+
+    /// Freeing memory counts as writing it.
+    fn record_free(&mut self, pointer: Pointer, size: u64) -> Result<(), Fault> {
+        if size > 0 && self.history.has_spawned {
+            self.touches = self.touches.wrapping_add(1);
+        }
+        self.history.forget_checked(self.me, Location::new(pointer, size)?)
+    }
+
+    fn free(&mut self, kind: BlockKind, pointer: Pointer, size: u64) -> Result<(), Fault> {
+        self.memory.deallocate(kind, pointer, size)?;
+        self.record_free(pointer, size)
+    }
+
+    pub(crate) fn free_stack(&mut self, pointer: Pointer, size: u64) -> Result<(), Fault> {
+        self.free(BlockKind::Stack, pointer, size)
+    }
+
+    pub(crate) fn unmap_pages(&mut self, pointer: Pointer, size: u64) -> Result<(), Fault> {
+        self.memory.unmap(pointer, size)?;
+        self.record_free(pointer, size)
+    }
+
+    /// This maps first, so that a refusal changes nothing.
+    pub(crate) fn remap_pages(
+        &mut self,
+        pointer: Pointer,
+        size: u64,
+        new_size: u64,
+    ) -> Result<Option<Pointer>, Fault> {
+        let Some(moved) = self.map_pages(new_size) else {
+            return Ok(None);
+        };
+
+        let mut bytes = self.load(pointer, size, 1)?;
+        self.unmap_pages(pointer, size)?;
+        bytes.resize(new_size as usize, Byte::Uninit);
+        self.store(moved, 1, &bytes)?;
+        Ok(Some(moved))
+    }
+
+    /// With no arguments and no environment, there are no bytes and two nulls. See `Inputs.antt`.
+    pub(crate) fn add_empty_inputs(&mut self) -> Result<(), Outcome> {
+        self.add_static(ItemId::input_bytes(), 0, 1)?;
+        let bytes = self.find_static(ItemId::input_bytes())?;
+
+        self.add_static(ItemId::input_pointers(), 16, 8)?;
+        let nulls = self.find_static(ItemId::input_pointers())?;
+        self.store(nulls, 8, &number_bytes(16, 0, Provenance::None))?;
+        self.memory.make_read_only(nulls.block()?);
+
+        self.add_static(ItemId::input_bounds(), 48, 8)?;
+        let bounds = self.find_static(ItemId::input_bounds())?;
+        for (first, second) in [(0, 24), (8, 32), (16, 40)] {
+            for (at, it) in [(first, bytes), (second, nulls.offset_by(first)?)] {
+                let word = number_bytes(8, it.address as u128, it.provenance);
+                self.store(bounds.offset_by(at)?, 8, &word)?;
+            }
+        }
+        self.memory.make_read_only(bounds.block()?);
+        Ok(())
+    }
+
+    pub(crate) fn add_static(&mut self, id: ItemId, size: u64, align: u64) -> Result<(), Outcome> {
+        let block = self
+            .memory
+            .allocate(
+                BlockKind::Static,
+                size,
+                align,
+                &mut self.choices,
+                Naming::Fixed(fixed_name(1, 0, id.to_bits())),
+            )
+            .ok_or(Outcome::NoRoomForStatic(id))?;
+        let earlier = Arc::make_mut(&mut self.statics).insert(id, block.pointer());
+        Ok(require(earlier.is_none(), Fault::DuplicateStatic(id))?)
+    }
+
+    pub(crate) fn find_static(&mut self, id: ItemId) -> Result<Pointer, Fault> {
+        if self.is_computing {
+            return self.memory.lazy.place(id).ok_or(Fault::OutOfBounds);
+        }
+        self.statics.get(&id).copied().ok_or(Fault::UnknownItem(id))
+    }
+
+    /// The thread's copy, which is made if it has none yet. Gives `None` if there is no room.
+    pub(crate) fn find_thread_local(
+        &mut self,
+        id: ItemId,
+        size: u64,
+        align: u64,
+    ) -> Option<Pointer> {
+        let owner = self.me;
+        for copy in self.thread_locals.iter() {
+            if copy.id == id && copy.owner == owner {
+                return Some(copy.pointer);
+            }
+        }
+
+        let pointer = self
+            .memory
+            .allocate(
+                BlockKind::ThreadLocal,
+                size,
+                align,
+                &mut self.choices,
+                Naming::Fixed(fixed_name(2, owner as u64, id.to_bits())),
+            )?
+            .pointer();
+        self.thread_locals.push(OwnCopy {
+            id,
+            owner,
+            pointer,
+            size,
+        });
+        Some(pointer)
+    }
+
+    /// A thread that has returned frees its copies.
+    pub(crate) fn free_thread_locals(&mut self) -> Result<(), Fault> {
+        for copy in mem::take(&mut self.thread_locals) {
+            if copy.owner == self.me {
+                self.free(BlockKind::ThreadLocal, copy.pointer, copy.size)?;
+            } else {
+                self.thread_locals.push(copy);
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives what a new thread has seen, if it starts.
+    pub(crate) fn add_thread(&mut self) -> Option<View> {
+        if self.falls_short(16) {
+            return None;
+        }
+        Some(self.history.add_thread())
+    }
+}

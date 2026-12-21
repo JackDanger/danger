@@ -1,0 +1,100 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Endless runs, which of them are fair, and termination.
+
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use Invocation, Request, atomic, await_reply, on_world, wait
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    Starts, State, Step, halted, has_ended, is_asleep, is_blocked, performs, running, schedules
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use RequestChoice, World, latest_writes
+from RattleMemory.Memory use ThreadId
+from RattleTrees.Node use op
+from native.Bool use leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, []
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Run (program : Program) : Type 0 where
+  pub state : (time : ℕ) → State
+  pub step : (time : ℕ) → Step program (state time) (state (suc time))
+
+-- The later writes that an atomic access or a wait passes over.
+abbrev pub passed_over : World → (request : Request) → RequestChoice request → List Message
+passed_over world (atomic _ _ pointer size) age = latest_writes world pointer size age
+passed_over world (wait pointer _ _) age = latest_writes world pointer 4 age
+passed_over _ _ _ = []
+
+mod _ {program : Program} where
+  -- The thread that moves, as it was before.
+  abbrev pub mover : {before after : State} → Step program before after → Option (ThreadId × Thread)
+  mover (schedules _ _ id thread _ _ _) = some (id, thread)
+  mover _ = none
+
+  abbrev pub missed_writes : {before after : State} → Step program before after → List Message
+  missed_writes (schedules _ world _ _ _ _ (performs request _ _ choice _ _ _)) =
+      passed_over world request choice
+  missed_writes _ = []
+
+abbrev pub access_count : State → ℕ
+access_count (running _ world) = length world.history.accesses
+access_count (halted _ _) = 0
+
+-- Which threads need never take their next step.
+abbrev pub MayHang : Type 0
+MayHang = Thread → Bool
+
+-- The usual choice: those that wait for a reply to certain system calls, such as a server's `read`.
+abbrev pub in_calls : ((name : String) (arguments : List ℕ) → Bool) → MayHang
+in_calls test (at_node (op (inl (on_world (await_reply call))) _) _) =
+    test call.request.name call.request.arguments
+in_calls _ _ = false
+
+-- A sleeper with a timeout counts, so its timeout has to expire.
+abbrev pub is_runnable : MayHang → State → ThreadId → Bool
+is_runnable may_hang (running threads world) id = elim (get_elem? threads id) [
+  | some thread ↦
+      not (cond (is_asleep world id) (is_blocked world id) (may_hang thread || has_ended id thread))
+  | none ↦ false
+]
+is_runnable _ (halted _ _) _ = false
+
+mod _ {program : Program} (may_hang : MayHang) (run : Run program) where
+  abbrev pub HasTurn : ThreadId → (time : ℕ) → Type 0
+  HasTurn id time =
+      is_runnable may_hang (run.state time) id ≡ true
+      → (thread : Thread) × (mover (run.step time) ≡ some (id, thread))
+
+  -- A fair run may still have endless spurious wake-ups, and a wake may pick any sleeper. So a
+  -- thread can lose the race for a lock forever.
+  pub record IsFair : Type 0 where
+    -- No thread stays runnable without moving.
+    pub to_threads : (id : ThreadId) (now : ℕ) → (later : ℕ) × now ≤ later × HasTurn id later
+    -- From some time on, no write that has been made by now is passed over.
+    pub to_writes : (now : ℕ)
+        → (settled : ℕ) × ((time : ℕ)
+            → settled ≤ time
+            → all
+                (λ (write : Message). leb (access_count (run.state now)) write.access)
+                (missed_writes (run.step time))
+              ≡ true)
+
+abbrev pub NeverHalts : {program : Program} → Run program → Type 0
+NeverHalts run =
+    (time : ℕ)
+    → (threads : List Thread) × (world : World) × (run.state time ≡ running threads world)
+
+-- No run that meets a precondition goes on forever. With `IsFair`, that rules out deadlock too. An
+-- abort or a fault counts as ending, so safety is a separate claim.
+abbrev pub Terminates :
+    (program : Program) (main : Invocation) (Assumed : Run program → Type 0) → Type 0
+Terminates program main Assumed =
+    (run : Run program) → Starts program main (run.state 0) → Assumed run → ¬ (NeverHalts run)

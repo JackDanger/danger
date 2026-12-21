@@ -1,0 +1,1072 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Proving `Sealed` and `FenceSafe` for MIR function denotations.
+
+mod Sealed {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Bulk use Transfer, bulk_transfer, comparing, finally, loading, storing, transfer_of
+from RattleDenotation.Context use
+    Action, Context, as_number, as_usize, concrete, gives, performs, type_layout, with_layout
+from RattleDenotation.Denotation use
+    Flow, and_then, check_result, choose_nans, context_of, denotation, finish_with, goes_on,
+    load_constant, or_fault, run_action, run_arms, run_body, run_fetch,
+    run_rvalue, run_statement, run_transfer, aborting, by_tries, reserving
+from RattleDenotation.Expressions use
+    Locals, begin_storage, end_storage, evaluate, gives_in, load_from, read_callee,
+    store_action, unless_too_deep, with_bits, with_field, with_place
+from RattleDenotation.Intrinsics use intrinsic_action, updating, waiting
+from RattleDenotation.Operations use Call, Invocation, Op, call, for_frame
+from RattleDenotation.Program use Program, enter, no_foreign_code, tree_for
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, BulkOp, Function, FunctionId, Intrinsic, Local, Mode, Place,
+    Rvalue, Statement, Ty, abort, add, address_of, align_from, align_of, any_nan, arm, assign,
+    binary, bit_cast, block, bulk, c_function_pointer, call, cast, choose_bits, compare_bytes,
+    const_value, construct, copy_bytes, copy_nonoverlapping, deref, element_of, exit, extract,
+    fetch, field_of, fill_bytes, function, function_pointer, further, intrinsic, is_same, label,
+    load, loop, mul_add, operand, otherwise, read_constant, return, rounding_cast, saturating_cast,
+    size_from, size_of, skip, static_pointer, store, sub, switch, table_pointer,
+    thread_local_pointer, truncating_cast, unaligned, unary, unreachable, variant_at, variant_of,
+    vector, with_storage, with_witness, ◌⨾◌
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Declarations, array_of, simd_of
+from RattleLanguage.Value use Callee, Pointer, Value, aggregate, bool, int, maybe_nan, ptr
+from RattleMachine.Weak use Relaxing, relaxed_access, relaxed_fence
+from RattleSep.WeakAdequate.Rule {𝓁} use callee_id
+from RattleSep.WeakAdequate.Thread {𝓁} use AnyFenceSafe, FenceSafe, IsCall, Kept, Sealed
+from RattleTrees.Node use Node, choose, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use
+    again, fault-bind, iterate_unfold, pure-bind, root-bind, root-node
+from RattleTrees.Tree use iterate, node, pure, root, trigger, ◌>>=◌
+from RattleTriples.Rule {𝓁} use Answer, Code
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev node_call : {A X : Type 0} → Node (Op ⊕ Call) A X → Option Invocation
+node_call (op (inr i) _) = some i
+node_call _ = none
+
+call_eq : {A X : Type 0} {i j : Invocation} {f g : Value → X}
+    → ◌≡◌ {A = Node (Op ⊕ Call) A X} (op (inr i) f) (op (inr j) g)
+    → i ≡ j
+call_eq {j = j} eq = ap (elim [ some x ↦ x | none ↦ j ]) (ap node_call eq)
+
+not_call_eq : {A X : Type 0} {n : Node (Op ⊕ Call) A X} {i : Invocation} {f : Value → X}
+    → node_call n ≡ none
+    → n ≡ op (inr i) f
+    → ⊥
+not_call_eq {i = i} is eq = none-ne-some i (sym is ∙ ap node_call eq)
+
+-- A tree whose reachable `op (inr i)` calls all satisfy `CallOk i`.
+pub record Safe {A : Type 0} (CallOk : Invocation → Type 1) (t : Code A) : Type 1 where
+  pub Inside : Code A → Type 0
+  pub starts : Inside t
+  pub on_call : (u : Code A) → Inside u → (i : Invocation) (next : Value → Code A)
+      → root u ≡ op (inr i) next → CallOk i
+  pub kept : (u : Code A) → Inside u → Kept Inside (root u)
+
+kept_map : {A : Type 0} {S T : Code A → Type 0}
+    → ((u : Code A) → S u → T u)
+    → (n : Node (Op ⊕ Call) A (Code A))
+    → Kept S n → Kept T n
+kept_map f (op _ _) k = λ a. f _ (k a)
+kept_map f (choose _ _) k = λ x. f _ (k x)
+kept_map _ (ret _) _ = tt
+kept_map _ fault _ = tt
+
+mod _ {CallOk : Invocation → Type 1} where
+  pub safe_mono : {A : Type 0} {Other : Invocation → Type 1} {t : Code A}
+      → ((i : Invocation) → CallOk i → Other i)
+      → Safe CallOk t → Safe Other t
+  safe_mono f s = record {
+    Inside = s.Inside;
+    starts = s.starts;
+    on_call = λ u inside i next eq. f i (s.on_call u inside i next eq);
+    kept = s.kept;
+  }
+
+  pub safe_pure : {A : Type 0} (a : A) → Safe CallOk (pure a)
+  safe_pure a = record {
+    Inside = λ u. u ≡ pure a;
+    starts = refl;
+    on_call = λ u eq i next is.
+        absurd (not_call_eq refl (sym (ap root eq ∙ root-node (ret a)) ∙ is));
+    kept = λ u eq. subst (Kept (λ v. v ≡ pure a)) (sym (ap root eq ∙ root-node (ret a))) tt;
+  }
+
+  pub safe_fault : {A : Type 0} → Safe CallOk (node {A = A} fault)
+  safe_fault {A} = record {
+    Inside = λ u. u ≡ node fault;
+    starts = refl;
+    on_call = λ u eq i next is.
+        absurd (not_call_eq refl (sym (ap root eq ∙ root-node fault) ∙ is));
+    kept = λ u eq. subst (Kept (λ v. v ≡ node fault)) (sym (ap root eq ∙ root-node fault)) tt;
+  }
+
+  pub safe_node_op_inl : {A : Type 0} (o : Op.Operation) (next : Answer (inl o) → Code A)
+      → ((a : Answer (inl o)) → Safe CallOk (next a))
+      → Safe CallOk (node (op (inl o) next))
+  safe_node_op_inl {A} o next each =
+      let Inside : Code A → Type 0 =
+        λ u. (u ≡ node (op (inl o) next)) ⊎ ((a : Answer (inl o)) × (each a).Inside u) in
+      record {
+        Inside = Inside;
+        starts = inl refl;
+        on_call = λ u inside i k is. elim inside [
+          | inl eq ↦ absurd (not_call_eq refl (sym (ap root eq ∙ root-node (op (inl o) next)) ∙ is))
+          | inr (a, in_a) ↦ (each a).on_call u in_a i k is
+        ];
+        kept = λ u inside. elim inside [
+          | inl eq ↦
+              subst (Kept Inside) (sym (ap root eq ∙ root-node (op (inl o) next)))
+                λ a. inr (a, (each a).starts)
+          | inr (a, in_a) ↦ kept_map {T = Inside} (λ v h. inr (a, h)) (root u) ((each a).kept u in_a)
+        ];
+      }
+
+  pub safe_choose : {A : Type 0} (arity : RattleTrees.Node.Arity)
+      (next : RattleTrees.Node.Choice arity → Code A)
+      → ((x : RattleTrees.Node.Choice arity) → Safe CallOk (next x))
+      → Safe CallOk (node (choose arity next))
+  safe_choose {A} arity next each =
+      let Inside : Code A → Type 0 =
+        λ u. (u ≡ node (choose arity next))
+            ⊎ ((x : RattleTrees.Node.Choice arity) × (each x).Inside u) in
+      record {
+        Inside = Inside;
+        starts = inl refl;
+        on_call = λ u inside i k is. elim inside [
+          | inl eq ↦ absurd (not_call_eq refl (sym (ap root eq ∙ root-node (choose arity next)) ∙ is))
+          | inr (x, in_x) ↦ (each x).on_call u in_x i k is
+        ];
+        kept = λ u inside. elim inside [
+          | inl eq ↦
+              subst (Kept Inside) (sym (ap root eq ∙ root-node (choose arity next)))
+                λ x. inr (x, (each x).starts)
+          | inr (x, in_x) ↦ kept_map {T = Inside} (λ v h. inr (x, h)) (root u) ((each x).kept u in_x)
+        ];
+      }
+
+  pub safe_trigger_inl : (o : Op.Operation) → Safe CallOk (trigger (inl o))
+  safe_trigger_inl o = safe_node_op_inl o pure safe_pure
+
+  pub safe_trigger_call : (i : Invocation) → CallOk i → Safe CallOk (trigger (inr i))
+  safe_trigger_call i ok =
+      let Inside : Code Value → Type 0 =
+        λ u. (u ≡ trigger (inr i)) ⊎ ((v : Value) × (u ≡ pure v)) in
+      record {
+        Inside = Inside;
+        starts = inl refl;
+        on_call = λ u inside j k is. elim inside [
+          | inl eq ↦
+              subst CallOk (call_eq (sym (ap root eq ∙ root-node (op (inr i) pure)) ∙ is)) ok
+          | inr (v, eq) ↦ absurd (not_call_eq refl (sym (ap root eq ∙ root-node (ret v)) ∙ is))
+        ];
+        kept = λ u inside. elim inside [
+          | inl eq ↦
+              subst (Kept Inside) (sym (ap root eq ∙ root-node (op (inr i) pure)))
+                λ v. inr (v, refl)
+          | inr (v, eq) ↦ subst (Kept Inside) (sym (ap root eq ∙ root-node (ret v))) tt
+        ];
+      }
+
+  pub safe_bind : {A B : Type 0} {t : Code A} {next : A → Code B}
+      → Safe CallOk t → ((a : A) → Safe CallOk (next a)) → Safe CallOk (t >>= next)
+  safe_bind {A} {B} {t} {next} s each =
+      let Inside : Code B → Type 0 =
+        λ u. ((v : Code A) × s.Inside v × (u ≡ (v >>= next)))
+            ⊎ ((a : A) × (each a).Inside u) in
+      record {
+        Inside = Inside;
+        starts = inl (t, s.starts, refl);
+        on_call = λ u inside i k is. elim inside [
+          | inr (a, in_a) ↦ (each a).on_call u in_a i k is
+          | inl (v, in_v, u_eq) ↦
+              let ru : root u ≡ RattleTrees.Node.graft (λ a. root (next a)) (λ w. w >>= next) (root v) =
+                ap root u_eq ∙ root-bind v next in
+              elim (root v) as (λ n. root v ≡ n → CallOk i) [
+                | ret a ↦ λ r_eq.
+                    let ru' : root u ≡ root (next a) =
+                      ru ∙ ap (RattleTrees.Node.graft (λ x. root (next x)) (λ w. w >>= next)) r_eq in
+                    (each a).on_call (next a) (each a).starts i k (sym ru' ∙ is)
+                | fault ↦ λ r_eq.
+                    absurd (not_call_eq refl
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ x. root (next x)) (λ w. w >>= next)) r_eq) ∙ is))
+                | choose _ _ ↦ λ r_eq.
+                    absurd (not_call_eq refl
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ x. root (next x)) (λ w. w >>= next)) r_eq) ∙ is))
+                | op (inl _) _ ↦ λ r_eq.
+                    absurd (not_call_eq refl
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ x. root (next x)) (λ w. w >>= next)) r_eq) ∙ is))
+                | op (inr j) g ↦ λ r_eq.
+                    let ru' : root u ≡ op (inr j) (λ x. g x >>= next) =
+                      ru ∙ ap (RattleTrees.Node.graft (λ x. root (next x)) (λ w. w >>= next)) r_eq in
+                    subst CallOk (call_eq (sym ru' ∙ is)) (s.on_call v in_v j g r_eq)
+              ] refl
+        ];
+        kept = λ u inside. elim inside [
+          | inr (a, in_a) ↦ kept_map {T = Inside} (λ w h. inr (a, h)) (root u) ((each a).kept u in_a)
+          | inl (v, in_v, u_eq) ↦
+              let ru : root u ≡ RattleTrees.Node.graft (λ a. root (next a)) (λ w. w >>= next) (root v) =
+                ap root u_eq ∙ root-bind v next in
+              elim (root v) as (λ n. root v ≡ n → Kept Inside (root u)) [
+                | ret a ↦ λ r_eq.
+                    let ru' : root u ≡ root (next a) =
+                      ru ∙ ap (RattleTrees.Node.graft (λ x. root (next x)) (λ w. w >>= next)) r_eq in
+                    subst (Kept Inside) (sym ru')
+                      (kept_map {T = Inside} (λ w h. inr (a, h)) (root (next a)) ((each a).kept (next a) (each a).starts))
+                | fault ↦ λ r_eq.
+                    subst (Kept Inside)
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ x. root (next x)) (λ w. w >>= next)) r_eq)) tt
+                | choose arity g ↦ λ r_eq.
+                    let k : Kept s.Inside (choose arity g) = subst (Kept s.Inside) r_eq (s.kept v in_v) in
+                    subst (Kept Inside)
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ x. root (next x)) (λ w. w >>= next)) r_eq))
+                      λ x. inl (g x, k x, refl)
+                | op o g ↦ λ r_eq.
+                    let k : Kept s.Inside (op o g) = subst (Kept s.Inside) r_eq (s.kept v in_v) in
+                    subst (Kept Inside)
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ x. root (next x)) (λ w. w >>= next)) r_eq))
+                      λ x. inl (g x, k x, refl)
+              ] refl
+        ];
+      }
+
+  pub safe_iterate : {A B : Type 0} (body : A → Code (A ⊎ B))
+      → ((a : A) → Safe CallOk (body a))
+      → (start : A) → Safe CallOk (iterate body start)
+  safe_iterate {A} {B} body each start =
+      let Inside : Code B → Type 0 =
+        λ u. ((a : A) × (v : Code (A ⊎ B)) × (each a).Inside v × (u ≡ (v >>= again body)))
+            ⊎ ((r : A ⊎ B) × (u ≡ again body r)) in
+      record {
+        Inside = Inside;
+        starts = inl (start, body start, (each start).starts, iterate_unfold body start);
+        on_call = λ u inside i k is. elim inside [
+          | inr (inl a, eq) ↦
+              absurd (not_call_eq refl
+                (sym (ap root eq ∙ root-node (choose (RattleTrees.Node.fin 0) λ _. iterate body a)) ∙ is))
+          | inr (inr b, eq) ↦
+              absurd (not_call_eq refl (sym (ap root eq ∙ root-node (ret b)) ∙ is))
+          | inl (a, v, in_v, u_eq) ↦
+              let ru : root u ≡ RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body) (root v) =
+                ap root u_eq ∙ root-bind v (again body) in
+              elim (root v) as (λ n. root v ≡ n → CallOk i) [
+                | ret (inl a') ↦ λ r_eq.
+                    absurd (not_call_eq refl
+                      (sym (ru
+                        ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq
+                        ∙ root-node (choose (RattleTrees.Node.fin 0) λ _. iterate body a')) ∙ is))
+                | ret (inr b) ↦ λ r_eq.
+                    absurd (not_call_eq refl
+                      (sym (ru
+                        ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq
+                        ∙ root-node (ret b)) ∙ is))
+                | fault ↦ λ r_eq.
+                    absurd (not_call_eq refl
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq) ∙ is))
+                | choose _ _ ↦ λ r_eq.
+                    absurd (not_call_eq refl
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq) ∙ is))
+                | op (inl _) _ ↦ λ r_eq.
+                    absurd (not_call_eq refl
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq) ∙ is))
+                | op (inr j) g ↦ λ r_eq.
+                    let ru' : root u ≡ op (inr j) (λ x. g x >>= again body) =
+                      ru ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq in
+                    subst CallOk (call_eq (sym ru' ∙ is)) ((each a).on_call v in_v j g r_eq)
+              ] refl
+        ];
+        kept = λ u inside. elim inside [
+          | inr (inl a, eq) ↦
+              subst (Kept Inside)
+                (sym (ap root eq ∙ root-node (choose (RattleTrees.Node.fin 0) λ _. iterate body a)))
+                λ _. inl (a, body a, (each a).starts, iterate_unfold body a)
+          | inr (inr b, eq) ↦
+              subst (Kept Inside) (sym (ap root eq ∙ root-node (ret b))) tt
+          | inl (a, v, in_v, u_eq) ↦
+              let ru : root u ≡ RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body) (root v) =
+                ap root u_eq ∙ root-bind v (again body) in
+              elim (root v) as (λ n. root v ≡ n → Kept Inside (root u)) [
+                | ret (inl a') ↦ λ r_eq.
+                    subst (Kept Inside)
+                      (sym (ru
+                        ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq
+                        ∙ root-node (choose (RattleTrees.Node.fin 0) λ _. iterate body a')))
+                      λ _. inl (a', body a', (each a').starts, iterate_unfold body a')
+                | ret (inr b) ↦ λ r_eq.
+                    subst (Kept Inside)
+                      (sym (ru
+                        ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq
+                        ∙ root-node (ret b)))
+                      tt
+                | fault ↦ λ r_eq.
+                    subst (Kept Inside)
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq)) tt
+                | choose arity g ↦ λ r_eq.
+                    let k : Kept (each a).Inside (choose arity g) =
+                      subst (Kept (each a).Inside) r_eq ((each a).kept v in_v) in
+                    subst (Kept Inside)
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq))
+                      λ x. inl (a, g x, k x, refl)
+                | op o g ↦ λ r_eq.
+                    let k : Kept (each a).Inside (op o g) =
+                      subst (Kept (each a).Inside) r_eq ((each a).kept v in_v) in
+                    subst (Kept Inside)
+                      (sym (ru ∙ ap (RattleTrees.Node.graft (λ r. root (again body r)) (λ w. w >>= again body)) r_eq))
+                      λ x. inl (a, g x, k x, refl)
+              ] refl
+        ];
+      }
+
+  pub safe_or_fault : {A : Type 0} (o : Option A) → Safe CallOk (or_fault o)
+  safe_or_fault (some a) = safe_pure a
+  safe_or_fault none = safe_fault
+
+  pub safe_bind_option : {A B : Type 0} (o : Option A) (f : A → Code B)
+      → ((a : A) → o ≡ some a → Safe CallOk (f a))
+      → Safe CallOk (or_fault o >>= f)
+  safe_bind_option (some a) f each = subst (Safe CallOk) (sym (pure-bind a f)) (each a refl)
+  safe_bind_option none f _ = subst (Safe CallOk) (sym (fault-bind f)) safe_fault
+
+  pub safe_aborting : {A : Type 0} (kind : AbortKind) → Safe CallOk (aborting {A = A} kind)
+  safe_aborting kind = safe_node_op_inl _ absurd λ e. absurd e
+
+  pub safe_reserving : {A : Type 0} (needed : Bool) (room : RattleDenotation.Operations.Room)
+      {next : Code A} → Safe CallOk next → Safe CallOk (reserving needed room next)
+  safe_reserving true room s = safe_node_op_inl _ _ λ _. s
+  safe_reserving false _ s = s
+
+  pub safe_cond : {A : Type 0} (b : Bool) {t f : Code A}
+      → Safe CallOk t → Safe CallOk f → Safe CallOk (cond b t f)
+  safe_cond true st _ = st
+  safe_cond false _ sf = sf
+
+-- Checking that an `Option Action` never performs a call (`op (inr _)`).
+unfoldable pub NoCallAction : Option Action → Type 0
+NoCallAction none = Unit {0}
+NoCallAction (some (op (inr _) _)) = ⊥
+NoCallAction (some _) = Unit {0}
+
+nc_none : NoCallAction none
+unfolding NoCallAction
+nc_none = tt
+
+nc_gives : (v : Value) → NoCallAction (gives v)
+unfolding NoCallAction
+nc_gives _ = tt
+
+nc_performs : (o : Op.Operation) (r : Answer (inl o) → Option Value) → NoCallAction (performs o r)
+unfolding NoCallAction
+nc_performs _ _ = tt
+
+nc_choose : (arity : RattleTrees.Node.Arity) (r : RattleTrees.Node.Choice arity → Option Value)
+    → NoCallAction (some (choose arity r))
+unfolding NoCallAction
+nc_choose _ _ = tt
+
+no_call_bind : {A : Type 0} (o : Option A) {f : A → Option Action}
+    → ((a : A) → NoCallAction (f a))
+    → NoCallAction (bind o f)
+no_call_bind none _ = nc_none
+no_call_bind (some a) each = each a
+
+no_call_cond : (b : Bool) {t f : Option Action}
+    → NoCallAction t → NoCallAction f → NoCallAction (cond b t f)
+no_call_cond true ht _ = ht
+no_call_cond false _ hf = hf
+
+no_call_with_layout : (context : Context) (ty : Concrete)
+    {next : RattleLanguage.Layout.Layout → Option Action}
+    → ((l : RattleLanguage.Layout.Layout) → NoCallAction (next l))
+    → NoCallAction (with_layout context ty next)
+no_call_with_layout context ty {next = next} each =
+    elim (RattleLanguage.Layout.layout_of context.declarations ty)
+      as (λ o. NoCallAction (elim o [ some layout ↦ next layout | none ↦ performs (RattleDenotation.Operations.abort RattleLanguage.Syntax.type_overflow) absurd ])) [
+        | some l ↦ each l
+        | none ↦ nc_performs _ _
+      ]
+
+no_call_with_bits : (v : Value) → NoCallAction (with_bits v)
+no_call_with_bits (maybe_nan _ (some _)) = nc_gives _
+no_call_with_bits (maybe_nan _ none) = nc_choose _ _
+no_call_with_bits _ = nc_none
+
+no_call_gives_in : (m : Mode) (v : Value) → NoCallAction (gives_in m v)
+no_call_gives_in any_nan v = no_call_with_bits v
+no_call_gives_in _ _ = nc_gives _
+
+no_call_unless_too_deep : (b : Bool) {a : Option Action} → NoCallAction a → NoCallAction (unless_too_deep b a)
+no_call_unless_too_deep true _ = nc_performs _ _
+no_call_unless_too_deep false h = h
+
+no_call_with_field : (context : Context) (locals : Locals) (variant index : ℕ)
+    {next : Pointer → Concrete → Option Action}
+    → ((p : Pointer) (ty : Concrete) → NoCallAction (next p ty))
+    → (p : Pointer) (ty : Concrete)
+    → NoCallAction (with_field context locals variant index next p ty)
+no_call_with_field context locals variant index each p ty =
+    no_call_with_layout context ty λ _.
+      no_call_bind (RattleLanguage.Layout.shape_of context.declarations ty) λ shape.
+        no_call_bind (bind (native.List.get_elem? shape.variants variant) λ fields. native.List.get_elem? fields index) λ field.
+          no_call_bind (RattleLanguage.Types.variants_of context.declarations ty) λ variants.
+            no_call_bind (bind (native.List.get_elem? variants variant) λ types. native.List.get_elem? types index) λ field_type.
+              each (RattleDenotation.Expressions.offset_by p field.offset) field_type
+
+no_call_with_place : (context : Context) (locals : Locals) (place : Place)
+    {next : Pointer → Concrete → Option Action}
+    → ((p : Pointer) (ty : Concrete) → NoCallAction (next p ty))
+    → NoCallAction (with_place context locals place next)
+no_call_with_place context locals (deref source ty) each =
+    no_call_bind (bind (RattleDenotation.Expressions.read context locals source) RattleDenotation.Context.as_pointer) λ p.
+      no_call_bind (concrete context ty) λ c. each p c
+no_call_with_place context locals (field_of place variant index) each =
+    no_call_with_place context locals place (no_call_with_field context locals variant index each)
+no_call_with_place context locals (further place source) each =
+    no_call_bind (bind (RattleDenotation.Expressions.read context locals source) (RattleDenotation.Intrinsics.as_word context)) λ count.
+      no_call_with_place context locals place λ p ty.
+        no_call_with_layout context ty λ layout. each _ ty
+no_call_with_place context locals (unaligned place) each =
+    no_call_with_place context locals place each
+no_call_with_place context locals (element_of place source) {next = next} each =
+    no_call_bind (bind (RattleDenotation.Expressions.read context locals source) (as_usize context)) λ index.
+      no_call_with_place context locals place λ p c. elim c as (λ x. NoCallAction (elim x [ array_of element count ↦ with_field context locals 0 index next p (array_of element count) | simd_of lane count ↦ with_field context locals 0 index next p (simd_of lane count) | _ ↦ none ])) [
+        | array_of element count ↦ no_call_with_field context locals 0 index each p (array_of element count)
+        | simd_of lane count ↦ no_call_with_field context locals 0 index each p (simd_of lane count)
+        | _ ↦ nc_none
+      ]
+
+no_call_waiting : (context : Context) (p : Pointer) (v : Value) (has_timeout : Bool)
+    → NoCallAction (waiting context p v has_timeout)
+no_call_waiting context p v has_timeout =
+    no_call_bind (as_number RattleLanguage.Syntax.u32 v) λ _. nc_performs _ _
+
+no_call_updating : (context : Context) (binop : RattleLanguage.Syntax.BinaryOp)
+    (order : RattleLanguage.Syntax.Ordering) (ty : Ty) (p : Pointer) (v : Value)
+    → NoCallAction (updating context binop order ty p v)
+no_call_updating context binop order ty p v =
+    no_call_bind (RattleDenotation.Intrinsics.atomic_layout context ty) λ layout.
+      no_call_bind
+        (cond (RattleLanguage.Syntax.can_fetch binop)
+          (bind (bind (layout.decode λ _. RattleLanguage.Value.byte 0 RattleLanguage.Value.no_provenance)
+            λ it. RattleDenotation.Intrinsics.fetched context binop it v) (layout.encode 0))
+          none)
+        λ _. nc_performs _ _
+
+no_call_intrinsic : (context : Context) (name : Intrinsic) (operands : List Value)
+    → NoCallAction (intrinsic_action context name operands)
+no_call_intrinsic context (Intrinsic.wide binop pair) operands =
+    no_call_bind (bind (concrete context pair) (RattleDenotation.Intrinsics.as_struct context)) λ ty.
+      no_call_bind (RattleLanguage.Operators.wide_values binop operands) λ fields. nc_gives _
+no_call_intrinsic context Intrinsic.funnel_shl operands =
+    no_call_bind (RattleLanguage.Operators.funnel_value true operands) λ _. nc_gives _
+no_call_intrinsic context Intrinsic.funnel_shr operands =
+    no_call_bind (RattleLanguage.Operators.funnel_value false operands) λ _. nc_gives _
+no_call_intrinsic context (Intrinsic.select ty) [ bool condition, a, b ] =
+    no_call_cond (RattleDenotation.Context.has_type context a ty && RattleDenotation.Context.has_type context b ty)
+      (nc_gives _) nc_none
+no_call_intrinsic context (Intrinsic.select _) _ = nc_none
+no_call_intrinsic context (Intrinsic.repeat ty) [ value ] =
+    no_call_bind (concrete context ty) (elim [
+      | array_of element count ↦
+          no_call_bind (RattleLanguage.Layout.layout_of context.declarations element) λ layout.
+            no_call_bind (layout.encode 0 value) λ _. nc_gives _
+      | _ ↦ nc_none
+    ])
+no_call_intrinsic context (Intrinsic.repeat _) _ = nc_none
+no_call_intrinsic context (Intrinsic.transmute from to) [ value ] =
+    no_call_bind (type_layout context from) λ old.
+      no_call_bind (type_layout context to) λ new.
+        no_call_cond (RattleLanguage.Value.has_nan value) (nc_choose _ _)
+          (no_call_bind
+            (cond (native.Bool.eqb old.size new.size) (bind (old.encode 0 value) new.decode) none)
+            λ _. nc_gives _)
+no_call_intrinsic context (Intrinsic.transmute _ _) _ = nc_none
+no_call_intrinsic context (Intrinsic.black_box ty) [ value ] =
+    no_call_cond (RattleDenotation.Context.has_type context value ty) (nc_gives _) nc_none
+no_call_intrinsic context (Intrinsic.black_box _) _ = nc_none
+no_call_intrinsic context Intrinsic.prefetch [ ptr _ ] = nc_gives _
+no_call_intrinsic context Intrinsic.prefetch _ = nc_none
+no_call_intrinsic context Intrinsic.spin_loop [] = nc_gives _
+no_call_intrinsic context Intrinsic.spin_loop _ = nc_none
+no_call_intrinsic context Intrinsic.offset [ ptr pointer, int ty bytes ] =
+    no_call_cond (RattleLanguage.Value.eqb_IntTy ty (RattleLanguage.Target.signed_word context.declarations.target))
+      (nc_gives _) nc_none
+no_call_intrinsic context Intrinsic.offset _ = nc_none
+no_call_intrinsic context Intrinsic.distance [ ptr to, ptr from ] =
+    no_call_cond
+      (RattleDenotation.Intrinsics.in_one_block to.provenance from.provenance
+        || native.Bool.eqb to.address from.address)
+      (nc_gives _) nc_none
+no_call_intrinsic context Intrinsic.distance _ = nc_none
+no_call_intrinsic context Intrinsic.addr [ ptr _ ] = nc_gives _
+no_call_intrinsic context Intrinsic.addr _ = nc_none
+no_call_intrinsic context Intrinsic.with_addr [ ptr pointer, value ] =
+    no_call_bind (as_usize context value) λ _. nc_gives _
+no_call_intrinsic context Intrinsic.with_addr _ = nc_none
+no_call_intrinsic context Intrinsic.expose_provenance [ ptr _ ] = nc_performs _ _
+no_call_intrinsic context Intrinsic.expose_provenance _ = nc_none
+no_call_intrinsic context Intrinsic.with_exposed_provenance [ value ] =
+    no_call_bind (as_usize context value) λ _. nc_performs _ _
+no_call_intrinsic context Intrinsic.with_exposed_provenance _ = nc_none
+no_call_intrinsic context Intrinsic.map_pages [ value ] =
+    no_call_bind (as_usize context value) λ _. nc_performs _ _
+no_call_intrinsic context Intrinsic.map_pages _ = nc_none
+no_call_intrinsic context Intrinsic.unmap_pages [ ptr _, value ] =
+    no_call_bind (as_usize context value) λ _. nc_performs _ _
+no_call_intrinsic context Intrinsic.unmap_pages _ = nc_none
+no_call_intrinsic context Intrinsic.remap_pages [ ptr _, old, new ] =
+    no_call_bind (as_usize context old) λ _.
+      no_call_bind (as_usize context new) λ _. nc_performs _ _
+no_call_intrinsic context Intrinsic.remap_pages _ = nc_none
+no_call_intrinsic context Intrinsic.map_file [ descriptor, at, value ] =
+    no_call_bind (as_usize context descriptor) λ _.
+      no_call_bind (as_usize context at) λ _.
+        no_call_bind (as_usize context value) λ _. nc_performs _ _
+no_call_intrinsic context Intrinsic.map_file _ = nc_none
+no_call_intrinsic context Intrinsic.advise_file [ ptr _, value, kind ] =
+    no_call_bind (as_usize context value) λ _.
+      no_call_bind (as_usize context kind) λ _. nc_performs _ _
+no_call_intrinsic context Intrinsic.advise_file _ = nc_none
+no_call_intrinsic context (Intrinsic.atomic_load _ ty) [ ptr _ ] =
+    no_call_bind (RattleDenotation.Intrinsics.atomic_layout context ty) λ _. nc_performs _ _
+no_call_intrinsic context (Intrinsic.atomic_load _ _) _ = nc_none
+no_call_intrinsic context (Intrinsic.atomic_store _ ty) [ ptr _, value ] =
+    no_call_bind (RattleDenotation.Intrinsics.atomic_layout context ty) λ layout.
+      no_call_bind (layout.encode 0 value) λ _. nc_performs _ _
+no_call_intrinsic context (Intrinsic.atomic_store _ _) _ = nc_none
+no_call_intrinsic context (Intrinsic.swap _ ty) [ ptr _, value ] =
+    no_call_bind (RattleDenotation.Intrinsics.atomic_layout context ty) λ layout.
+      no_call_bind (layout.encode 0 value) λ _. nc_performs _ _
+no_call_intrinsic context (Intrinsic.swap _ _) _ = nc_none
+no_call_intrinsic context (Intrinsic.compare_exchange _ ty) [ ptr _, old_value, new_value ] =
+    no_call_bind (RattleDenotation.Intrinsics.atomic_layout context ty) λ layout.
+      no_call_bind
+        (bind (layout.encode 0 old_value) (RattleLanguage.Bytes.read_number context.declarations.target.endianness layout.size))
+        λ _.
+          no_call_bind (layout.encode 0 new_value) λ _. nc_performs _ _
+no_call_intrinsic context (Intrinsic.compare_exchange _ _) _ = nc_none
+no_call_intrinsic context (Intrinsic.fetch binop order ty) [ ptr p, v ] =
+    no_call_updating context binop order ty p v
+no_call_intrinsic context (Intrinsic.fetch _ _ _) _ = nc_none
+no_call_intrinsic context Intrinsic.fence [] = nc_performs _ _
+no_call_intrinsic context Intrinsic.fence _ = nc_none
+no_call_intrinsic context Intrinsic.spawn [ entry, ptr _, stack_size ] =
+    no_call_bind (RattleDenotation.Intrinsics.as_callee entry) λ _.
+      no_call_bind (as_number RattleLanguage.Syntax.u64 stack_size) λ _. nc_performs _ _
+no_call_intrinsic context Intrinsic.spawn _ = nc_none
+no_call_intrinsic context Intrinsic.wait [ ptr p, expected ] = no_call_waiting context p expected false
+no_call_intrinsic context Intrinsic.wait [ ptr p, expected, nanoseconds ] =
+    no_call_bind (as_number RattleLanguage.Syntax.u64 nanoseconds) λ _. no_call_waiting context p expected true
+no_call_intrinsic context Intrinsic.wait _ = nc_none
+no_call_intrinsic context Intrinsic.wake [ ptr _ ] = nc_performs _ _
+no_call_intrinsic context Intrinsic.wake [ ptr _, value ] =
+    no_call_bind (as_number RattleLanguage.Syntax.u32 value) λ _. nc_performs _ _
+no_call_intrinsic context Intrinsic.wake _ = nc_none
+no_call_intrinsic context (Intrinsic.system_call _) _ = nc_performs _ _
+
+no_call_evaluate : (context : Context) (locals : Locals) (r : Rvalue)
+    → NoCallAction (evaluate context locals r)
+no_call_evaluate context locals (operand source) =
+    no_call_bind (RattleDenotation.Expressions.read context locals source) λ _. nc_gives _
+no_call_evaluate context locals (unary operator ty source) =
+    no_call_bind (bind (RattleDenotation.Expressions.read_as context locals ty source) (RattleLanguage.Operators.unary_value operator))
+      (no_call_gives_in (RattleLanguage.Operators.unary_mode operator))
+no_call_evaluate context locals (binary operator ty left right) =
+    no_call_bind (RattleDenotation.Expressions.read_as context locals ty left) λ a.
+      no_call_bind (RattleDenotation.Expressions.read context locals right) λ b.
+        no_call_bind (RattleLanguage.Operators.binary_value operator a b)
+          (no_call_gives_in (RattleLanguage.Operators.binary_mode operator))
+no_call_evaluate context locals (mul_add mode ty left right addend) =
+    no_call_bind (RattleDenotation.Expressions.read_as context locals ty left) λ a.
+      no_call_bind (RattleDenotation.Expressions.read context locals right) λ b.
+        no_call_bind (RattleDenotation.Expressions.read context locals addend) λ c.
+          no_call_bind (RattleLanguage.Operators.mul_add_value mode a b c) (no_call_gives_in mode)
+no_call_evaluate context locals (cast from to source) =
+    no_call_bind (RattleDenotation.Expressions.cast_by context locals RattleLanguage.Operators.cast_value from to source) λ _. nc_gives _
+no_call_evaluate context locals (truncating_cast from to source) =
+    no_call_bind (RattleDenotation.Expressions.cast_by context locals RattleLanguage.Operators.truncated_value from to source) λ _. nc_gives _
+no_call_evaluate context locals (saturating_cast from to source) =
+    no_call_bind (RattleDenotation.Expressions.cast_by context locals RattleLanguage.Operators.saturated_value from to source) λ _. nc_gives _
+no_call_evaluate context locals (rounding_cast mode from to source) =
+    no_call_bind (RattleDenotation.Expressions.cast_by context locals (RattleLanguage.Operators.rounded_value mode) from to source) (no_call_gives_in mode)
+no_call_evaluate context locals (bit_cast from to source) =
+    no_call_bind (RattleDenotation.Expressions.cast_by context locals RattleLanguage.Operators.reinterpreted_value from to source) λ _. nc_gives _
+no_call_evaluate context locals (choose_bits format source) =
+    no_call_bind (RattleDenotation.Expressions.read_as context locals (Ty.maybe_nan format) source) no_call_with_bits
+no_call_evaluate context locals (construct ty variant sources) =
+    no_call_bind (concrete context ty) λ own.
+      no_call_bind (traverse (RattleDenotation.Expressions.read context locals) sources) λ fields.
+        no_call_cond (RattleLanguage.Layout.has_overlaid_fields context.declarations own)
+          (no_call_bind (RattleDenotation.Expressions.union_value context.declarations own variant (RattleLanguage.Value.to_values fields)) λ _. nc_gives _)
+          (nc_gives _)
+no_call_evaluate context locals (extract source variant index) =
+    no_call_bind (RattleDenotation.Expressions.read context locals source) (elim [
+      | aggregate _ own fields ↦
+          no_call_cond (native.Bool.eqb own variant)
+            (no_call_bind (native.List.get_elem? (RattleLanguage.Value.from_values fields) index) λ _. nc_gives _)
+            nc_none
+      | _ ↦ nc_none
+    ])
+no_call_evaluate context locals (variant_of source) =
+    no_call_bind (RattleDenotation.Expressions.read context locals source)
+      (elim [ aggregate _ _ _ ↦ nc_gives _ | _ ↦ nc_none ])
+no_call_evaluate context locals (load place) =
+    no_call_with_place context locals place λ _ ty. no_call_with_layout context ty λ _. nc_performs _ _
+no_call_evaluate context locals (address_of place) =
+    no_call_with_place context locals place λ _ _. nc_gives _
+no_call_evaluate context locals (variant_at place) =
+    no_call_with_place context locals place λ _ ty.
+      no_call_with_layout context ty λ _.
+        no_call_bind (RattleLanguage.Layout.shape_of context.declarations ty) λ _. nc_performs _ _
+no_call_evaluate context _ (size_of ty) =
+    no_call_bind (concrete context ty) λ own. no_call_with_layout context own λ _. nc_gives _
+no_call_evaluate context _ (align_of ty) =
+    no_call_bind (concrete context ty) λ own. no_call_with_layout context own λ _. nc_gives _
+no_call_evaluate context locals (size_from source) =
+    no_call_unless_too_deep _
+      (no_call_bind (bind (RattleDenotation.Expressions.read_generic context locals source) (RattleLanguage.Layout.layout_of context.declarations)) λ _. nc_gives _)
+no_call_evaluate context locals (align_from source) =
+    no_call_unless_too_deep _
+      (no_call_bind (bind (RattleDenotation.Expressions.read_generic context locals source) (RattleLanguage.Layout.layout_of context.declarations)) λ _. nc_gives _)
+no_call_evaluate context locals (function_pointer target) =
+    no_call_unless_too_deep _
+      (no_call_bind (RattleDenotation.Expressions.read_pointee context locals target) λ _. nc_choose _ _)
+no_call_evaluate _ _ (c_function_pointer _) = nc_choose _ _
+no_call_evaluate context _ (table_pointer index) =
+    no_call_bind (RattleLanguage.Types.lookup context.environment index) λ _. nc_choose _ _
+no_call_evaluate _ _ (static_pointer _) = nc_performs _ _
+no_call_evaluate context _ (thread_local_pointer id) =
+    no_call_bind
+      (cond context.declarations.target.has_thread_locals (context.declarations.thread_locals id) none)
+      λ item.
+        no_call_bind (RattleLanguage.Types.instantiate context.declarations (record { parameter_count = 0; terms = item.terms }) []) λ environment.
+          no_call_bind (type_layout (record context { environment = environment }) item.type) λ layout.
+            nc_performs
+              (RattleDenotation.Operations.on_world
+                (RattleDenotation.Operations.find_thread_local id layout.size layout.align))
+              λ pointer. some (ptr pointer)
+no_call_evaluate context _ (const_value index) =
+    no_call_bind (bind (RattleLanguage.Types.lookup context.environment index) RattleLanguage.Types.as_const) λ _. nc_gives _
+no_call_evaluate context locals (is_same left right) =
+    no_call_unless_too_deep _
+      (no_call_bind (RattleDenotation.Expressions.read_any context locals left) λ _.
+        no_call_unless_too_deep _
+          (no_call_bind (RattleDenotation.Expressions.read_any context locals right) λ _. nc_gives _))
+no_call_evaluate context locals (intrinsic name sources) =
+    no_call_cond (RattleLanguage.Target.has_intrinsic context.declarations.target name)
+      (no_call_bind (traverse (RattleDenotation.Expressions.read context locals) sources) (no_call_intrinsic context name))
+      nc_none
+
+no_call_store_action : (context : Context) (locals : Locals) (place : Place)
+    (source : RattleLanguage.Syntax.Operand) (nans : ℕ)
+    → NoCallAction (store_action context locals place source nans)
+no_call_store_action context locals place source nans =
+    no_call_with_place context locals place λ _ ty.
+      no_call_with_layout context ty λ layout.
+        no_call_bind (bind (RattleDenotation.Expressions.read context locals source) (layout.encode nans))
+          λ _. nc_performs _ _
+
+no_call_begin_storage : (context : Context) (ty : Ty) → NoCallAction (begin_storage context ty)
+no_call_begin_storage context ty =
+    no_call_bind (concrete context ty) λ own. no_call_with_layout context own λ _. nc_performs _ _
+
+no_call_end_storage : (context : Context) (ty : Ty) (v : Value) → NoCallAction (end_storage context ty v)
+no_call_end_storage context ty v =
+    no_call_bind (type_layout context ty) λ _.
+      no_call_bind (RattleDenotation.Context.as_pointer v) λ _. nc_performs _ _
+
+no_call_load_from : (context : Context) (ty : Ty) (p : Pointer) → NoCallAction (load_from context ty p)
+no_call_load_from context ty p = no_call_bind (type_layout context ty) λ _. nc_performs _ _
+
+abbrev NoCallTransfer : Transfer → Type 0
+NoCallTransfer (loading _ _ next) = (bytes : RattleLanguage.Bytes.Bytes) → NoCallTransfer (next bytes)
+NoCallTransfer (finally action) = NoCallAction action
+
+no_call_comparing : (size : ℕ) (a b : RattleLanguage.Bytes.Bytes) → NoCallAction (comparing size a b)
+no_call_comparing size a b =
+    no_call_bind (RattleLanguage.Bytes.read_number RattleLanguage.Target.big_endian size a) λ _.
+      no_call_bind (RattleLanguage.Bytes.read_number RattleLanguage.Target.big_endian size b) λ _.
+        nc_gives _
+
+no_call_transfer_of : (bop : BulkOp) (p : Pointer) (v : Value) (size : ℕ) (t : Transfer)
+    → transfer_of bop p v size ≡ some t → NoCallTransfer t
+no_call_transfer_of copy_bytes p (ptr from) size t eq =
+    subst NoCallTransfer (ap (elim [ some x ↦ x | none ↦ t ]) eq) λ _. nc_performs _ _
+no_call_transfer_of copy_nonoverlapping p (ptr from) size t eq =
+    elim (RattleLanguage.Bytes.overlap (RattleLanguage.Bytes.range p.address size)
+            (RattleLanguage.Bytes.range from.address size))
+      as (λ b. only_if (std.Bool.not b) (loading from size (storing p size)) ≡ some t → NoCallTransfer t) [
+        | false ↦ λ h. subst NoCallTransfer (ap (elim [ some x ↦ x | none ↦ t ]) h) λ _. nc_performs _ _
+        | true ↦ λ h. absurd (none-ne-some t h)
+      ] eq
+no_call_transfer_of fill_bytes p v size t eq =
+    elim (as_number RattleLanguage.Syntax.u8 v)
+      as (λ o. bind o (λ n. some (storing p size λ _. RattleLanguage.Value.byte n RattleLanguage.Value.no_provenance)) ≡ some t → NoCallTransfer t) [
+        | some n ↦ λ h. subst NoCallTransfer (ap (elim [ some x ↦ x | none ↦ t ]) h) (nc_performs _ _)
+        | none ↦ λ h. absurd (none-ne-some t h)
+      ] eq
+no_call_transfer_of compare_bytes p (ptr right) size t eq =
+    subst NoCallTransfer (ap (elim [ some x ↦ x | none ↦ t ]) eq) λ a b. no_call_comparing size a b
+no_call_transfer_of copy_bytes _ (int _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_bytes _ (bool _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_bytes _ (RattleLanguage.Value.float _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_bytes _ (maybe_nan _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_bytes _ (aggregate _ _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_bytes _ (RattleLanguage.Value.any_bytes _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_bytes _ RattleLanguage.Value.unit _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_nonoverlapping _ (int _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_nonoverlapping _ (bool _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_nonoverlapping _ (RattleLanguage.Value.float _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_nonoverlapping _ (maybe_nan _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_nonoverlapping _ (aggregate _ _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_nonoverlapping _ (RattleLanguage.Value.any_bytes _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of copy_nonoverlapping _ RattleLanguage.Value.unit _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of compare_bytes _ (int _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of compare_bytes _ (bool _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of compare_bytes _ (RattleLanguage.Value.float _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of compare_bytes _ (maybe_nan _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of compare_bytes _ (aggregate _ _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of compare_bytes _ (RattleLanguage.Value.any_bytes _ _) _ t eq = absurd (none-ne-some t eq)
+no_call_transfer_of compare_bytes _ RattleLanguage.Value.unit _ t eq = absurd (none-ne-some t eq)
+
+no_call_bulk_transfer : (context : Context) (bop : BulkOp) (vs : List Value) (t : Transfer)
+    → bulk_transfer context bop vs ≡ some t → NoCallTransfer t
+no_call_bulk_transfer context bop [ ptr first, second, size ] t eq =
+    elim (as_usize context size) as (λ o. bind o (transfer_of bop first second) ≡ some t → NoCallTransfer t) [
+      | some n ↦ no_call_transfer_of bop first second n t
+      | none ↦ λ h. absurd (none-ne-some t h)
+    ] eq
+no_call_bulk_transfer _ _ _ t eq = absurd (none-ne-some t eq)
+
+mod _ {CallOk : Invocation → Type 1} where
+  pub safe_run_action : (a : Option Action) → NoCallAction a → Safe CallOk (run_action a)
+  unfolding NoCallAction
+  safe_run_action none _ = safe_fault
+  safe_run_action (some (ret v)) _ = safe_pure v
+  safe_run_action (some fault) _ = safe_fault
+  safe_run_action (some (choose arity next)) _ = safe_choose arity _ λ x. safe_or_fault (next x)
+  safe_run_action (some (op (inl o) next)) _ = safe_node_op_inl o _ λ a. safe_or_fault (next a)
+  safe_run_action (some (op (inr _) _)) bad = absurd bad
+
+  pub safe_by_tries : (target : Target) (order : RattleLanguage.Syntax.Ordering)
+      (change : RattleLanguage.Bytes.Bytes → RattleLanguage.Bytes.Bytes) (p : Pointer) (size : ℕ)
+      → Safe CallOk (by_tries target order change p size)
+  safe_by_tries target order change p size =
+      safe_bind
+        (safe_trigger_inl
+          (RattleDenotation.Operations.on_world
+            (RattleDenotation.Operations.atomic order RattleDenotation.Operations.atomic_load p size)))
+        (safe_iterate _ λ guess.
+          safe_bind (safe_or_fault (RattleLanguage.Bytes.read_number target.endianness size guess)) λ expected.
+            safe_bind
+              (safe_trigger_inl
+                (RattleDenotation.Operations.on_world
+                  (RattleDenotation.Operations.atomic order
+                    (RattleDenotation.Operations.update_if expected change) p size)))
+              λ found.
+                safe_bind (safe_or_fault (RattleLanguage.Bytes.read_number target.endianness size found)) λ n.
+                  safe_pure (cond (native.Bool.eqb n expected) (inr found) (inl found)))
+
+  pub safe_run_fetch : (target : Target) (how : RattleLanguage.Syntax.BinaryOp) (a : Option Action)
+      → Safe CallOk (run_fetch target how a)
+  safe_run_fetch target how
+        (some (op (inl (RattleDenotation.Operations.on_world
+          (RattleDenotation.Operations.atomic order (RattleDenotation.Operations.AtomicOp.update change) p size))) result)) =
+      safe_bind
+        (safe_cond (target.has_fetch how size)
+          (safe_trigger_inl
+            (RattleDenotation.Operations.on_world
+              (RattleDenotation.Operations.atomic order
+                (RattleDenotation.Operations.AtomicOp.update change) p size)))
+          (safe_by_tries target order change p size))
+        λ old. safe_or_fault (result old)
+  safe_run_fetch _ _ _ = safe_fault
+
+  pub safe_run_rvalue : (target : Target) (r : Rvalue) (a : Option Action)
+      → NoCallAction a → Safe CallOk (run_rvalue target r a)
+  safe_run_rvalue _ (intrinsic (fetch (add _) _ _) _) a h = safe_run_action a h
+  safe_run_rvalue _ (intrinsic (fetch (sub _) _ _) _) a h = safe_run_action a h
+  safe_run_rvalue target (intrinsic (fetch how _ _) _) a _ = safe_run_fetch target how a
+  safe_run_rvalue _ _ a h = safe_run_action a h
+
+  pub safe_choose_nans : (v : Option Value) → Safe CallOk (choose_nans v)
+  safe_choose_nans v =
+      safe_cond (RattleDenotation.Expressions.holds_of v RattleLanguage.Value.has_nan)
+        (safe_choose RattleTrees.Node.ω pure safe_pure) (safe_pure 0)
+
+  pub safe_run_transfer : (t : Transfer) → NoCallTransfer t → Safe CallOk (run_transfer t)
+  safe_run_transfer (loading _ _ next) h = safe_node_op_inl _ _ λ bytes. safe_run_transfer (next bytes) (h bytes)
+  safe_run_transfer (finally a) h = safe_run_action a h
+
+  pub safe_load_constant : (context : Context) (ty : Ty) (held : RattleDenotation.Constants.Held)
+      → Safe CallOk (load_constant context ty held)
+  safe_load_constant _ _ (RattleDenotation.Constants.by_table _) = safe_pure _
+  safe_load_constant context ty (RattleDenotation.Constants.by_static id) =
+      safe_bind
+        (safe_trigger_inl (RattleDenotation.Operations.on_memory (RattleLanguage.MemoryOp.find_static id)))
+        λ p. safe_run_action _ (no_call_load_from context ty p)
+
+  pub safe_finish_with : (context : Context) (types : List Ty) (locals : Locals)
+      (target : Local) (v : Value)
+      → Safe CallOk (finish_with context types locals target v)
+  safe_finish_with _ _ _ _ _ = safe_or_fault _
+
+  pub safe_and_then : {rest : Locals → Code Flow}
+      → ((locals : Locals) → Safe CallOk (rest locals))
+      → (flow : Flow) → Safe CallOk (and_then rest flow)
+  safe_and_then each (Flow.normally locals) = each locals
+  safe_and_then _ flow = safe_pure flow
+
+-- Computable check: every call in a MIR body is a direct `FunctionRef.function id _` satisfying `allow id`.
+abbrev mutual
+  pub check_calls_stmt : (FunctionId → Bool) → Statement → Bool
+  check_calls_stmt allow (call _ (function id _) _) = allow id
+  check_calls_stmt _ (call _ _ _) = false
+  check_calls_stmt _ (vector _ _) = false
+  check_calls_stmt allow (with_storage _ _ body) = check_calls_body allow body
+  check_calls_stmt allow (with_witness _ _ _ _ body) = check_calls_body allow body
+  check_calls_stmt allow (Statement.cond _ on_true on_false) =
+      check_calls_body allow on_true && check_calls_body allow on_false
+  check_calls_stmt allow (switch _ arms) = check_calls_arms allow arms
+  check_calls_stmt allow (block body) = check_calls_body allow body
+  check_calls_stmt allow (loop body) = check_calls_body allow body
+  check_calls_stmt _ _ = true
+
+  pub check_calls_body : (FunctionId → Bool) → Body → Bool
+  check_calls_body _ skip = true
+  check_calls_body allow (first ⨾ rest) = check_calls_stmt allow first && check_calls_body allow rest
+
+  pub check_calls_arms : (FunctionId → Bool) → Arms → Bool
+  check_calls_arms allow (arm _ body rest) =
+      check_calls_body allow body && check_calls_arms allow rest
+  check_calls_arms allow (otherwise body) = check_calls_body allow body
+
+abbrev pub has_no_call_body : Body → Bool
+has_no_call_body = check_calls_body λ _. false
+
+and_true_l : {a b : Bool} → a && b ≡ true → a ≡ true
+and_true_l {a = true} _ = refl
+and_true_l {a = false} h = absurd (false≢true h)
+
+and_true_r : {a b : Bool} → a && b ≡ true → b ≡ true
+and_true_r {a = true} h = h
+and_true_r {a = false} h = absurd (false≢true h)
+
+mod _ {CallOk : Invocation → Type 1} (allow : FunctionId → Bool)
+    (sound : (i : Invocation) → allow (callee_id i) ≡ true → CallOk i) where
+  mutual
+    pub safe_run_statement : (context : Context) (types : List Ty) (stmt : Statement)
+        (locals : Locals)
+        → check_calls_stmt allow stmt ≡ true
+        → Safe CallOk (run_statement context types stmt locals)
+    safe_run_statement context types (assign target rvalue) locals _ =
+        safe_bind (safe_run_rvalue context.declarations.target rvalue _ (no_call_evaluate context locals rvalue))
+          (safe_finish_with context types locals target)
+    safe_run_statement context types (store place source) locals _ =
+        safe_bind (safe_choose_nans (RattleDenotation.Expressions.read context locals source)) λ nans.
+          safe_bind (safe_run_action _ (no_call_store_action context locals place source nans))
+            λ _. safe_pure _
+    safe_run_statement _ _ (vector _ _) _ bad = absurd (false≢true bad)
+    safe_run_statement context types (bulk target bop sources) locals _ =
+        safe_bind_option (bind (traverse (RattleDenotation.Expressions.read context locals) sources) (bulk_transfer context bop)) _
+          λ tr eq.
+            let h : NoCallTransfer tr =
+              elim (traverse (RattleDenotation.Expressions.read context locals) sources)
+                as (λ o. bind o (bulk_transfer context bop) ≡ some tr → NoCallTransfer tr) [
+                  | some vs ↦ no_call_bulk_transfer context bop vs tr
+                  | none ↦ λ bad. absurd (none-ne-some tr bad)
+                ] eq in
+            safe_bind (safe_run_transfer tr h) (safe_finish_with context types locals target)
+    safe_run_statement context types (call target (function id gen_args) args) locals ok =
+        safe_bind_option (read_callee context locals (function id gen_args)) _ λ callee eq.
+          let same_id : callee.id ≡ id =
+            elim (traverse (RattleDenotation.Expressions.read_known context locals) gen_args)
+              as (λ o. bind o (λ gs. some (record { id = id; generic_args = gs })) ≡ some callee → callee.id ≡ id) [
+                | some gs ↦ λ h. sym (ap (λ (x : Callee). x.id) (ap (elim [ some c ↦ c | none ↦ callee ]) h))
+                | none ↦ λ bad. absurd (none-ne-some callee bad)
+              ] eq in
+          safe_bind (safe_or_fault _) λ values.
+            safe_bind (safe_or_fault _) λ res.
+              safe_bind
+                (safe_trigger_call (Invocation.call callee values res)
+                  (sound (Invocation.call callee values res)
+                    (subst (λ x. allow x ≡ true) (sym same_id) ok)))
+                (safe_finish_with context types locals target)
+    safe_run_statement _ _ (call _ (RattleLanguage.Syntax.method _ _ _ _) _) _ bad = absurd (false≢true bad)
+    safe_run_statement _ _ (call _ (RattleLanguage.Syntax.indirect _) _) _ bad = absurd (false≢true bad)
+    safe_run_statement _ _ (call _ (RattleLanguage.Syntax.indirect_c _) _) _ bad = absurd (false≢true bad)
+    safe_run_statement context types (read_constant target _ _ _) locals _ =
+        safe_bind (safe_cond _ (safe_aborting _) (safe_or_fault _)) λ _.
+          safe_bind (safe_or_fault _) λ held.
+            safe_bind (safe_or_fault _) λ ty.
+              safe_bind (safe_load_constant context ty held) (safe_finish_with context types locals target)
+    safe_run_statement context types (with_storage target ty body) locals ok =
+        safe_bind (safe_run_action _ (no_call_begin_storage context ty)) λ p.
+          safe_bind (safe_or_fault _) λ inner.
+            safe_bind (safe_run_body context types body inner ok) λ flow.
+              safe_bind (safe_run_action _ (no_call_end_storage context ty p)) λ _. safe_pure flow
+    safe_run_statement context types (with_witness _ _ _ _ body) locals ok =
+        safe_bind (safe_or_fault _) λ _.
+          safe_reserving true _ (
+            safe_cond _
+              (safe_reserving true _ (
+                safe_bind (safe_run_body _ _ body locals ok) λ _.
+                  safe_reserving true _ (safe_pure _)))
+              (safe_aborting _))
+    safe_run_statement context types (Statement.cond _ on_true on_false) locals ok =
+        safe_bind (safe_or_fault _) λ holds.
+          safe_cond holds
+            (safe_run_body context types on_true locals (and_true_l ok))
+            (safe_run_body context types on_false locals (and_true_r ok))
+    safe_run_statement context types (switch _ arms) locals ok =
+        safe_bind (safe_or_fault _) λ bits. safe_run_arms context types arms bits locals ok
+    safe_run_statement context types (block body) locals ok =
+        safe_bind (safe_run_body context types body locals ok) λ _. safe_pure _
+    safe_run_statement context types (loop body) locals ok =
+        safe_iterate _
+          (λ current. safe_bind (safe_run_body context types body current ok) λ _. safe_pure _)
+          locals
+    safe_run_statement _ _ (exit _) _ _ = safe_pure _
+    safe_run_statement _ _ (return _) _ _ = safe_or_fault _
+    safe_run_statement _ _ (label _) _ _ = safe_pure _
+    safe_run_statement _ _ (abort kind) _ _ = safe_aborting kind
+    safe_run_statement _ _ unreachable _ _ = safe_fault
+
+    pub safe_run_body : (context : Context) (types : List Ty) (body : Body) (locals : Locals)
+        → check_calls_body allow body ≡ true
+        → Safe CallOk (run_body context types body locals)
+    safe_run_body _ _ skip _ _ = safe_pure _
+    safe_run_body context types (first ⨾ rest) locals ok =
+        safe_bind
+          (safe_reserving _ _ (safe_run_statement context types first locals (and_true_l ok)))
+          (safe_and_then λ next_locals. safe_run_body context types rest next_locals (and_true_r ok))
+
+    pub safe_run_arms : (context : Context) (types : List Ty) (arms : Arms) (bits : ℕ)
+        (locals : Locals)
+        → check_calls_arms allow arms ≡ true
+        → Safe CallOk (run_arms context types arms bits locals)
+    safe_run_arms context types (arm _ body rest) bits locals ok =
+        safe_cond _
+          (safe_run_body context types body locals (and_true_l ok))
+          (safe_run_arms context types rest bits locals (and_true_r ok))
+    safe_run_arms context types (otherwise body) _ locals ok =
+        safe_run_body context types body locals ok
+
+  pub safe_denotation : (declarations : Declarations) (f : Function)
+      (gs : List Concrete) (args : List Value) (res : Concrete)
+      → check_calls_body allow f.body ≡ true
+      → Safe CallOk (denotation declarations f gs args res)
+  safe_denotation declarations f gs args res ok =
+      safe_reserving true for_frame (
+        safe_reserving _ _ (
+          safe_bind (safe_or_fault (context_of declarations f gs)) λ context.
+            safe_cond (goes_on context f args res)
+              (safe_bind (safe_or_fault (check_result context f res)) λ _.
+                safe_bind (safe_or_fault _) λ locals.
+                  safe_bind (safe_run_body context _ f.body locals ok) λ _. safe_or_fault _)
+              (safe_aborting _)))
+
+-- Converting `Safe (λ _. Lift ⊥)` to `Sealed`, and proving `body_is_sealed` & `no_foreign_sealed`.
+pub safe_to_sealed : {A : Type 0} {t : Code A}
+    → Safe (λ _. Lift {0, 1} ⊥) t → Sealed t
+safe_to_sealed s = record {
+  Inside = s.Inside;
+  starts = s.starts;
+  no_call = λ u inside.
+      elim (root u) as (λ n. root u ≡ n → ¬ (IsCall n)) [
+        | op (inr i) next ↦ λ eq _. (s.on_call u inside i next eq).lower
+        | op (inl _) _ ↦ λ _ e. e
+        | choose _ _ ↦ λ _ e. e
+        | ret _ ↦ λ _ e. e
+        | fault ↦ λ _ e. e
+      ] refl;
+  kept = s.kept;
+}
+
+pub body_is_sealed : (declarations : Declarations) (f : Function)
+    (gs : List Concrete) (args : List Value) (res : Concrete)
+    → has_no_call_body f.body ≡ true
+    → Sealed (denotation declarations f gs args res)
+body_is_sealed declarations f gs args res ok =
+    safe_to_sealed
+      (safe_denotation (λ _. false) (λ _ wrong. absurd (false≢true wrong)) declarations f gs args res ok)
+
+pub no_foreign_sealed : {args : List Value} {res : Concrete} {id : FunctionId}
+    → Sealed (reserving true for_frame (no_foreign_code id args res))
+no_foreign_sealed = safe_to_sealed (safe_reserving true for_frame safe_fault)
+
+-- Computable checker and soundness proof for `FenceSafe` up to depth `d` on a program.
+abbrev pub fence_safe_fn_ok :
+    (FunctionId → Option Relaxing) → (FunctionId → Option Function) → ℕ → FunctionId → Bool
+fence_safe_fn_ok _ functions zero id =
+    elim (functions id) [
+      | some f ↦ has_no_call_body f.body
+      | none ↦ false
+    ]
+fence_safe_fn_ok relaxing functions (suc d) id =
+    elim (functions id) [
+      | some f ↦
+          check_calls_body
+            (λ callee.
+              elim (relaxing callee) [
+                | none ↦ fence_safe_fn_ok relaxing functions d callee
+                | some relaxed_access ↦ true
+                | some (relaxed_fence _) ↦ false
+              ])
+            f.body
+      | none ↦ false
+    ]
+
+pub fence_safe_sound :
+    (program : Program) (relaxing : FunctionId → Option Relaxing) (d : ℕ) (i : Invocation)
+    → fence_safe_fn_ok relaxing program.functions d (callee_id i) ≡ true
+    → FenceSafe relaxing (enter program) d (enter program i)
+fence_safe_sound program relaxing zero (Invocation.call callee args res) ok =
+    elim (program.functions callee.id)
+      as (λ o. elim o [ some f ↦ has_no_call_body f.body | none ↦ false ] ≡ true
+          → Sealed (tree_for program o (Invocation.call callee args res))) [
+        | some f ↦ body_is_sealed program.declarations f callee.generic_args args res
+        | none ↦ λ bad. absurd (false≢true bad)
+      ] ok
+fence_safe_sound program relaxing (suc d) (Invocation.call callee args res) ok =
+    elim (program.functions callee.id)
+      as (λ o. elim o [
+            some f ↦
+              check_calls_body
+                (λ c. elim (relaxing c) [ none ↦ fence_safe_fn_ok relaxing program.functions d c | some relaxed_access ↦ true | some (relaxed_fence _) ↦ false ])
+                f.body
+            | none ↦ false
+          ] ≡ true
+          → FenceSafe relaxing (enter program) (suc d) (tree_for program o (Invocation.call callee args res))) [
+        | some f ↦ λ h.
+            let s =
+              safe_denotation
+                {CallOk = λ j.
+                  ((relaxing (callee_id j) ≡ none) × FenceSafe relaxing (enter program) d (enter program j))
+                  ⊎ (relaxing (callee_id j) ≡ some relaxed_access)}
+                (λ c. elim (relaxing c) [ none ↦ fence_safe_fn_ok relaxing program.functions d c | some relaxed_access ↦ true | some (relaxed_fence _) ↦ false ])
+                (λ j allow_j.
+                  elim (relaxing (callee_id j))
+                    as (λ r. relaxing (callee_id j) ≡ r
+                        → elim r [ none ↦ fence_safe_fn_ok relaxing program.functions d (callee_id j) | some relaxed_access ↦ true | some (relaxed_fence _) ↦ false ] ≡ true
+                        → ((relaxing (callee_id j) ≡ none) × FenceSafe relaxing (enter program) d (enter program j))
+                          ⊎ (relaxing (callee_id j) ≡ some relaxed_access)) [
+                      | none ↦ λ eq ok_j. inl (eq, fence_safe_sound program relaxing d j ok_j)
+                      | some relaxed_access ↦ λ eq _. inr eq
+                      | some (relaxed_fence _) ↦ λ _ bad. absurd (false≢true bad)
+                    ] refl allow_j)
+                program.declarations f callee.generic_args args res h in
+            (s.Inside, s.starts, s.on_call, s.kept)
+        | none ↦ λ bad. absurd (false≢true bad)
+      ] ok
+
+pub any_fence_safe_sound :
+    (program : Program) (relaxing : FunctionId → Option Relaxing) (d : ℕ) (i : Invocation)
+    → fence_safe_fn_ok relaxing program.functions d (callee_id i) ≡ true
+    → AnyFenceSafe relaxing (enter program) (enter program i)
+any_fence_safe_sound program relaxing d i ok = (d, fence_safe_sound program relaxing d i ok)

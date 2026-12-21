@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Value expressions that evaluate each operand once, from left to right unless they are
+-- assignments.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+from Rattle.body.specs.Types use Access, shared, unique
+from Rattle.limits.specs.TheConstants use TUPLE_WIDTH
+use RattleLanguage.Syntax as Mir
+from RattleReference.Elaboration.Builder use
+    Build, DropScope, aggregate, all_items, compute, constant, end_of, end_of_body, entry_of,
+    in_table, new_local, pack, top_of, unreachable
+from RattleReference.Elaboration.Calls use
+    call_item, call_overloaded, call_pointer, call_trait, callee_of, emit_call, only_method,
+    passed_by_address, suspend
+from RattleReference.Elaboration.Discriminants use discriminant_as
+from RattleReference.Elaboration.Fields use has_trait, variant_types
+from RattleReference.Elaboration.Jumps use jump_to
+from RattleReference.Elaboration.Places use
+    Projection, Use, contents, project, reading, strongest, use_for, writing
+from RattleReference.Elaboration.Temporaries use
+    Elaborator, Position, as_operand, as_operands, as_place, as_value, of_base, of_borrowed,
+    of_operand, ordinary, temporary
+from RattleReference.Elaboration.Uses use
+    borrow, copy_or_move, overwrite, record_uses, use_by_value, use_place, withhold_uses
+from RattleReference.Names.Items use item, lang
+from RattleReference.Names.Queries use parameter_types, variants_of
+from RattleReference.Prelude use
+    List, Option, String, [], any, get, get_or, in_declared_order, internal_error, is_empty,
+    is_some, last_or, length, lift, map, none, not, numbered, pure, require, skip, some, take, true,
+    try_map, without, without_last, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Traits.Solving use normalize_fully
+from RattleReference.Types use
+    Ty, array_ty, has_head, head, inner_tuples, of_array, of_function, of_tuple, part, pointer_ty,
+    reference_ty, same, substitute, unit
+from RattleReference.Typing.Literals use is_float, is_integer, is_unsized
+from RattleReference.Typing.Tree use
+    Adjustment, Expr, Operation, adjusted, apply, assign, autoref, await, binary, break, call,
+    call_value, cast, closure, const_parameter, construct, continue, from_many, local, never_to_any,
+    reborrow, repeat, return, to_const, to_dyn, to_pointer, to_raw, to_slice, type_of, unary,
+    unchanged, update, written
+
+-- In the Rust dialect, core does the casts that could be out of range.
+abbrev scalar_cast : (from to : Ty) → Variable → Build Variable
+scalar_cast σ τ value = do
+  items ← all_items
+  let plain = compute τ (Code.cast (Code.move value))
+  let by : String → Build Variable =
+      λ name. do emit_call τ (← callee_of (lang items name) [ σ, τ ]) [ value ]
+  if not (item items (← get).owner).is_rust then plain
+      else if is_integer σ && is_integer τ then by "truncating_cast"
+      else if is_integer σ && is_float τ then by "rounding_cast"
+      else if is_float σ then call_trait τ "float_cast" [ σ, τ ] [ value ]
+      else plain
+
+mod _ ⦃inner : Elaborator⦄ where
+  abbrev moved : Position → Expr → Build Code.Operand
+  moved position value = do pure (Code.move (← as_value position value))
+
+  abbrev adjustment_value : Position → Ty → (source : Expr) → Adjustment → Build Variable
+  adjustment_value position τ source = elim [
+    | autoref access ↦ as_place position (use_for access) source >>= borrow access
+    | to_raw ↦ do
+      let how : Use = elim τ [ pointer_ty true _ ↦ writing | _ ↦ reading ]
+      compute τ (Code.address (← as_place position how source >>= use_place how))
+    | reborrow ↦ do
+      let access : Access = if (← has_trait "copy" τ) then shared else unique
+      place ← as_place position (use_for access) source
+      borrow access
+          (if is_unsized (type_of source) then place else project place contents (type_of source))
+    | to_const ↦ do compute τ (Code.cast (← moved position source))
+    | to_slice ↦ elim (type_of source) [
+      | reference_ty _ (array_ty _ count) ↦ do
+        compute τ (Code.to_slice (← moved position source) (← entry_of count))
+      | _ ↦ internal_error "only an array becomes a slice"
+    ]
+    | to_dyn ↦ do
+      pointer ← as_value position source
+      let arguments : List Ty = [ τ, type_of source ]
+      -- Its second parameter is a `Table<Value, Bounds>`.
+      let declared = get_or (parameter_types (← only_method "from_sized")) 1 unit
+      σ ← lift (normalize_fully (← get).env (substitute arguments declared))
+      let encoder = (← get).encoder
+      table ←
+          in_table (Code.to_table 0 [])
+            λ env owner. encoder.table_for env owner (part σ 0) (part σ 1)
+      call_trait τ "from_sized" arguments [ pointer, (← compute σ table) ]
+    | never_to_any ↦ as_value position source >> unreachable τ
+    | unchanged ↦ as_value position source
+    | _ ↦ internal_error "a `*` gives a place"
+  ]
+
+  -- A long tuple's operands, with those of its inner tuples.
+  abbrev as_written : (inner : List Ty) → List Expr → List Expr
+  as_written [] operands = operands
+  as_written (_ ∷ inner) operands = elim (skip TUPLE_WIDTH operands) [
+    | [ apply _ _ later ] ↦ take TUPLE_WIDTH operands ++ as_written inner (from_many later)
+    | _ ↦ operands
+  ]
+
+  -- An assigned tuple, array or closure is made only once its place is known. So
+  -- `x[return] = (a(), b())` drops `b()` first, as a later operand. This gives the step that is
+  -- left.
+  abbrev start_value : DropScope → Expr → Build (Build Variable)
+  start_value scope source =
+      let finished : Build (Build Variable) = (do
+        pure (copy_or_move (← as_operand scope ordinary source))) in
+      let untouched = as_value ordinary source in
+      elim source [
+        | closure _ _ _ _ _ ↦ pure untouched
+        | apply τ (construct _ _ _) operands ↦
+            if not (has_head of_tuple τ || has_head of_array τ) then finished else do
+              let inner = inner_tuples τ
+              waiting ← try_map (as_written inner (from_many operands)) (as_operand scope ordinary)
+              pure (try_map waiting copy_or_move >>= pack τ inner)
+        | _ ↦ finished
+      ]
+
+  abbrev assignment : Option Mir.BinaryOp → (target source : Expr) → DropScope → Build Variable
+  assignment op target source scope = do
+    -- In `a = b`, `b` is evaluated first, but a closure captures `a` first.
+    (finish, uses) ← withhold_uses (start_value scope source)
+    place ← as_place ordinary writing target
+    use_place writing place >> record_uses uses
+    right ← finish
+    value ← elim op [
+      | some operator ↦ do
+        left ← copy_or_move place
+        compute (type_of target) (Code.binary operator (Code.move left) (Code.move right))
+      | none ↦ pure right
+    ]
+    overwrite place value >> constant unit 0
+
+  abbrev pub operation_value : Position → Ty → Operation → List Expr → DropScope → Build Variable
+  operation_value position τ (adjusted step) [ source ] _ = adjustment_value position τ source step
+  operation_value position τ (written reborrow) [ source ] _ =
+      adjustment_value (of_base (of_borrowed position)) τ source reborrow
+  operation_value position τ (written step) [ source ] _ =
+      adjustment_value (of_borrowed position) τ source step
+  operation_value _ τ (unary op) [ value ] _ = do compute τ (Code.unary op (← moved ordinary value))
+  operation_value _ τ (binary op) [ left, right ] scope = do
+    first ← as_operand scope ordinary left
+    second ← moved ordinary right
+    compute τ (Code.binary op (Code.move (← copy_or_move first)) second)
+  operation_value _ τ (const_parameter it) _ _ = do compute τ (Code.const_value (← entry_of it))
+  operation_value position τ cast [ source ] _ = do
+    let σ = type_of source
+    value ← as_value (of_operand position) source
+    if same τ σ then compute τ (Code.operand (Code.move value))
+        else if is_empty (variants_of (← all_items) σ) then scalar_cast σ τ value
+        else temporary ordinary σ value >>= discriminant_as τ
+  operation_value _ τ (update numbers) operands scope = do
+    waiting ← try_map (without_last operands) (as_operand scope ordinary)
+    let is_given = λ (number : ℕ). any (number ==◌) numbers
+    let others = without (λ it. is_given it.0) (numbered (get_or (← variant_types τ) 0 []))
+    let how = strongest (← try_map others λ it. use_by_value it.1)
+    base ← as_place ordinary how (last_or (local τ 0) operands)
+    let taken = map (λ (it : ℕ × Ty). project base (Projection.field 0 it.0) it.1) others
+    values ← try_map (waiting ++ taken) copy_or_move
+    aggregate τ 0 (in_declared_order 0 (length values) (numbers ++ map (λ it. it.0) others) values)
+  operation_value _ (array_ty σ count) repeat [ value ] _ = do
+    compute (array_ty σ count) (Code.repeat (← moved ordinary value) (← entry_of count))
+  operation_value position τ (construct which fields extends) operands scope = do
+    values ← as_operands scope (if extends then of_operand position else ordinary) operands
+    aggregate τ which (in_declared_order 0 (length fields) fields values)
+  operation_value _ τ (to_pointer id arguments) _ _ = do
+    require (not (any is_some (passed_by_address (← all_items) id)))
+        "a function pointer can't take an argument by address"
+    compute τ (Code.to_pointer (← callee_of id arguments))
+  operation_value _ τ (call id arguments) operands scope = call_item τ id arguments operands scope
+  operation_value _ τ (call_value trait) (target ∷ operands) scope = elim (head (type_of target)) [
+    | of_function _ ↦ call_pointer τ target operands scope
+    | _ ↦ call_overloaded τ trait target operands scope
+  ]
+  operation_value _ _ (assign op) [ target, source ] scope = assignment op target source scope
+  operation_value _ τ await [ future ] scope = as_operand scope ordinary future >>= suspend τ
+  operation_value _ τ (break label) [ value ] _ = do
+    jump_to (end_of label) (some (← as_value ordinary value)) >> new_local τ
+  operation_value _ τ return [ value ] _ = do
+    jump_to end_of_body (some (← as_value ordinary value)) >> new_local τ
+  operation_value _ τ (continue label) _ _ = jump_to (top_of label) none >> new_local τ
+  operation_value _ _ _ _ _ = internal_error "an operation has the wrong operands"

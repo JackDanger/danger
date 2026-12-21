@@ -1,0 +1,252 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Shuffles, look-ups, blocks, broadcasts and signs.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg, Vreg, Width
+from Rattle.x64.specs.Meaning use four, longer, meaning
+from Rattle.x64.specs.Operand use addr, byte, encoding, lz, sz
+from Rattle.x64.specs.Shuffles use
+    at, broadcast_val, extract_val, insert_val, shuffle_val, signs_val
+from Rattle.x64.specs.State use isa
+use Rattle.x64.specs.Syntax as S
+from Rattle.x64.types use
+    Coding, Mem-Type as Mem, Op-Type as Op, Xm, vector-Lane as Lane, vector-Long as Long,
+    vector-Whole as Whole
+from Rattle.x64_performs.specs.Lemmas.Vectors.Scalars use Row, tv
+from Rattle.x64_theory.specs.Lemmas.Shuffles use extract_lt, lanes_at, shuffled
+from RattleLemmas.Instructions use mem, perform, to_whole
+from RattleLemmas.Lanes use join_lanes, map_lanes
+from RattleLemmas.Proofs.Instructions.Running use move_ran
+from RattleLemmas.Widths use bytes, w128, w32
+from RattleLists.Cases use same_some
+from RattleX86Arithmetic.Proofs.Shuffles use toNat-pshufd, toNat-shuffleGroups
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure
+from RattleX86Instructions.Operands use IsAddress
+from RattleX86Instructions.Proofs.Addresses use Represents-IsAddress
+from RattleX86Instructions.Proofs.Registers use IsRegister-ofNumber
+from RattleX86Instructions.Proofs.Vectors.InRegisters use
+    Wp-Operands-run_mixed, Wp-Operands-run_registers, Wp-set_vector, Wp-signBits, Wp_extract
+from RattleX86Instructions.Proofs.Vectors.Memory use Wp-loadBroadcast
+from RattleX86Instructions.Proofs.Vectors.Registers use Wp-readVec_low
+from RattleX86Instructions.Proofs.Vectors.Shapes use set_whole-eq-set_vec
+from RattleX86Words.Proofs.Words use
+    eq-ofNat, ofNat-mod, toNat-ofNat_of_lt, zext-zext_wider, zext_self
+from X86.Arith.Lanes use laneAt, setLaneAt
+from X86.Arith.Shuffle use ShuffleOp-apply, replicate
+from X86.Base.Bits use Bits, ofNat, toNat, zext
+use X86.Base.Size as Z
+from X86.Base.Size use bytes as Size-bytes
+use X86.Insn.Instr
+from X86.Insn.ReadWrite use GprMem-read
+use X86.Insn.Simd.MmxMove
+from X86.Insn.Simd.MmxOperand use OrMmx-run
+use X86.Insn.Simd.SimdCompare
+use X86.Insn.Simd.SimdInt
+use X86.Insn.Simd.SimdMove
+from X86.Insn.Simd.SimdMove use VecDest-writeCheckingAll
+use X86.Insn.Simd.SimdShuffle
+from X86.Insn.Simd.SimdShuffle use readBroadcast
+from X86.Insn.Simd.VecMemory use activeAmong, activeLanes
+from X86.Insn.Simd.VecOperand use Shape-noFaultSuppression, VecDest-write
+from X86.Syntax.LaneSize use Lane-size, ShuffleOp-lane
+use X86.Syntax.Operand as O
+from X86.Syntax.VecShape use
+    Length-bits, Packed-operands, Shape, Shape-lanes, Unary-operands, VecDest-shape, VecDest-src,
+    VecForm-shape, VecMem-source, VexLength-length
+from std.Bool use Bool, cond
+from std.List use List, map
+from std.Logic use ◌≢◌
+from std.Path use ap, ap₂, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+rows : Unit {0}
+unfolding meaning longer perform Instr.exec SimdShuffle.run SimdInt.run SimdMove.run SimdCompare.run
+    MmxMove.run SimdMove.shape OrMmx-run Unary-operands Packed-operands VecMem-source
+    VexLength-length VecForm-shape VecDest-shape Shape-noFaultSuppression VecDest-src VecDest-write
+    VecDest-writeCheckingAll ShuffleOp-lane readBroadcast activeLanes activeAmong Shape-lanes
+    GprMem-read
+rows = tt
+
+-- ---- values at our sizes
+
+abbrev lw : Width → Z.Size
+lw w = Lane-size (lz w)
+
+broadcast_lane : (L : O.Length) (w : Width) (a : ℕ)
+    → toNat (replicate (Length-bits L) (ofNat (Z.bits (lw w)) a)) ≡ broadcast_val L (width w) a
+unfolding broadcast_val
+broadcast_lane L Width.W8 a = refl
+broadcast_lane L _ a = refl
+
+broadcast_low : (L : O.Length) (w : Width) (a : ℕ) (u : Bits (Z.bits (lw w)))
+    → toNat u ≡ a % 2 ^ Z.bits (lw w)
+    → toNat (replicate (Length-bits L) u) ≡ broadcast_val L (width w) a
+broadcast_low L w a u e =
+    ap (λ (v : Bits (Z.bits (lw w))). toNat (replicate (Length-bits L) v))
+      (eq-ofNat u _ e ∙ ofNat-mod (Z.bits (lw w)) a)
+    ∙ broadcast_lane L w a
+
+lane_bytes : (w : Width) → Size-bytes (lw w) ≡ bytes (width w)
+unfolding Size-bytes
+lane_bytes Width.W8 = refl
+lane_bytes _ = refl
+
+lane_low : (w : Width) → Z.bits (lw w) ≤ 128
+lane_low w = grind_qf
+
+four_at : (n a : ℕ) → shuffled 16 (toNat (byte n)) w32 a ≡ four n a
+unfolding shuffle_val ShuffleOp-apply
+four_at n a =
+    sym (toNat-shuffleGroups 16 w32 refl refl (byte n) (ofNat 128 a) ∙ rw (lanes_at O.v128 w32 a))
+
+fours : (L : O.Length) (n a : ℕ)
+    → toNat (ShuffleOp-apply (byte n) (at L a) S.pshufd)
+      ≡ map_lanes (Length-bits L / 8) w128 (four n) a
+unfolding ShuffleOp-apply
+fours L n a =
+    toNat-pshufd L (byte n) (at L a)
+    ∙ ap₂ (λ (g : ℕ → ℕ) (l : List ℕ). join_lanes w128 (map g l)) (fun_ext (four_at n))
+        (lanes_at L w128 a)
+
+insert_at : (L : O.Length) (w k a b : ℕ)
+    → k < 256
+    → w ≤ Length-bits L
+    → toNat (setLaneAt (toNat (byte k)) (at L a) (zext w (zext (Length-bits L) (ofNat w b))))
+      ≡ insert_val L w k a b
+unfolding insert_val
+insert_at L w k a b p q = rw (toNat-ofNat_of_lt 8 k p,
+    zext-zext_wider w (Length-bits L) (ofNat w b) q, zext_self (ofNat w b))
+
+extract_at : (L : O.Length) (w k a : ℕ)
+    → k < 256
+    → toNat (laneAt w (toNat (byte k)) (at L a)) ≡ extract_val L w k a
+unfolding extract_val
+extract_at L w k a p = rw (toNat-ofNat_of_lt 8 k p)
+
+place : (up : Bool) → cond up 1 0 < 256
+place up = grind_qf
+
+abbrev block : O.Length → Shape → Shape
+block K s = record (Shape-noFaultSuppression s) { length = K }
+
+-- ---- rows
+
+pub pshufd : (k : Coding) (i : ℕ) (d x : Vreg) → d.n < 16 → x.n < 16 → Row k (Op.Pshufd d x i)
+unfolding rows shuffle_val
+pshufd Coding.Plain i d x hd hx E on c pc r m _ h fr z =
+    Wp-Operands-run_registers O.legacy h O.v128 Z.b32 Shape-noFaultSuppression _ refl omega
+      (tv d hd) (tv d hd) (tv x hx) refl (same_some z)
+pshufd k i d x hd hx E on c pc r m _ h fr z =
+    Wp-Operands-run_registers (encoding k) h O.v128 Z.b32 Shape-noFaultSuppression _ refl omega
+      (tv d hd) (tv d hd) (tv x hx) refl (same_some z)
+
+pub long_pshufd : (k : Coding) (i : ℕ) (d x : Vreg)
+    → k ≢ Coding.Plain
+    → d.n < 16
+    → x.n < 16
+    → Row k (Op.Long (Long.Pshufd d x i))
+unfolding rows
+long_pshufd Coding.Plain i d x n hd hx E on c pc r m _ h fr z = absurd (n refl)
+long_pshufd k i d x n hd hx E on c pc r m _ h fr z =
+    Wp-Operands-run_registers (encoding k) h O.v256 Z.b32 Shape-noFaultSuppression _ refl omega
+      (tv d hd) (tv d hd) (tv x hx) (fours O.v256 i _) (same_some z)
+
+pub long_broadcast_xmm : (k : Coding) (w : Width) (d x : Vreg)
+    → k ≢ Coding.Plain
+    → d.n < 16
+    → x.n < 16
+    → Row k (Op.Long (Long.Broadcast w d (Lane.Xmm x)))
+unfolding rows
+long_broadcast_xmm Coding.Plain w d x n hd hx E on c pc r m _ h fr z = absurd (n refl)
+long_broadcast_xmm k w d x n hd hx E on c pc r m _ h fr z = Wp-bind (Wp-bind (
+      Wp-readVec_low h (tv x hx) (lane_low w) λ u p. Wp-pure _ (
+        Wp-set_vector (encoding k) h O.v256 (lw w) (tv d hd) omega _ (broadcast_low O.v256 w _ u p)
+          (same_some z))))
+
+pub spread : (k : Coding) (w : Width) (d x y : Vreg)
+    → d.n < 16
+    → y.n < 16
+    → Row k (Op.Vector (Whole.Spread w) d x (Xm.Xmm y))
+unfolding rows
+spread Coding.Plain w d x y hd hy E on c pc r m _ h fr z = Wp-bind (Wp-bind (
+      Wp-readVec_low h (tv y hy) (lane_low w) λ u p. Wp-pure _ (
+        Wp-set_vector O.legacy h O.v128 (lw w) (tv d hd) omega _ (broadcast_low O.v128 w _ u p)
+          (same_some z))))
+spread k w d x y hd hy E on c pc r m _ h fr z = Wp-bind (Wp-bind (
+      Wp-readVec_low h (tv y hy) (lane_low w) λ u p. Wp-pure _ (
+        Wp-set_vector (encoding k) h O.v128 (lw w) (tv d hd) omega _ (broadcast_low O.v128 w _ u p)
+          (same_some z))))
+
+pub long_broadcast_mem : (k : Coding) (w : Width) (a : Mem) (d : Vreg)
+    → k ≢ Coding.Plain
+    → IsAddress isa a (addr a)
+    → d.n < 16
+    → Row k (Op.Long (Long.Broadcast w d (Lane.Mem a)))
+unfolding rows
+long_broadcast_mem Coding.Plain w a d n t hd E on c pc r m _ h fr z = absurd (n refl)
+long_broadcast_mem k w a d n t hd E on c pc r m _ h fr z =
+    move_ran (mem a (bytes (width w))) (to_whole d.n) (broadcast_val O.v256 (width w)) c z λ v p q.
+      Wp-bind (Wp-bind (
+        Wp-pure _ (
+          Wp-loadBroadcast O.v256 (lw w) h fr (Represents-IsAddress h t) (lane_bytes w) p (
+            Wp-set_vector (encoding k) h O.v256 (lw w) (tv d hd) omega _ (broadcast_lane O.v256 w v)
+              (same_some q)))))
+
+pub vpermq : (k : Coding) (i : ℕ) (d x : Vreg)
+    → k ≢ Coding.Plain
+    → d.n < 16
+    → x.n < 16
+    → Row k (Op.Long (Long.Vpermq d x i))
+unfolding rows shuffle_val
+vpermq Coding.Plain i d x n hd hx E on c pc r m _ h fr z = absurd (n refl)
+vpermq k i d x n hd hx E on c pc r m _ h fr z =
+    Wp-Operands-run_registers (encoding k) h O.v256 Z.b64 Shape-noFaultSuppression _ refl omega
+      (tv d hd) (tv d hd) (tv x hx) refl (same_some z)
+
+pub long_insert : (k : Coding) (up : Bool) (d x y : Vreg)
+    → k ≢ Coding.Plain
+    → d.n < 16
+    → x.n < 16
+    → y.n < 16
+    → Row k (Op.Long (Long.Insert d x y up))
+unfolding rows
+long_insert Coding.Plain up d x y n hd hx hy E on c pc r m _ h fr z = absurd (n refl)
+long_insert k up d x y n hd hx hy E on c pc r m _ h fr z =
+    Wp-Operands-run_mixed (encoding k) h O.v256 O.v128 Z.b64 (block O.v128) _ refl omega omega
+      (tv d hd) (tv x hx) (tv y hy) (insert_at O.v256 128 (cond up 1 0) _ _ (place up) omega)
+      (same_some z)
+
+pub long_extract : (k : Coding) (d x : Vreg)
+    → k ≢ Coding.Plain
+    → d.n < 16
+    → x.n < 16
+    → Row k (Op.Long (Long.Extract d x))
+unfolding rows
+long_extract Coding.Plain d x n hd hx E on c pc r m _ h fr z = absurd (n refl)
+long_extract k d x n hd hx E on c pc r m _ h fr z =
+    Wp_extract (encoding k) h O.v256 Z.b64 (laneAt 128 (toNat (byte 1))) omega refl omega (tv d hd)
+      (tv x hx) (extract_at O.v256 128 1 _ omega)
+      (set_whole-eq-set_vec c d.n _ (extract_lt O.v256 128 1 _) ∙ same_some z)
+
+pub signs : (k : Coding) (w : Width) (g : Reg) (x : Vreg)
+    → w ≢ Width.W16
+    → g.n < 16
+    → x.n < 16
+    → Row k (Op.Signs w g x)
+unfolding rows signs_val
+signs k Width.W16 g x j t hx E on c pc r m _ h fr z = absurd (j refl)
+signs Coding.Plain w g x j t hx E on c pc r m _ h fr z =
+    Wp-signBits O.legacy h O.v128 (sz w) omega (IsRegister-ofNumber t) (tv x hx) refl (same_some z)
+signs Coding.Vex w g x j t hx E on c pc r m _ h fr z =
+    Wp-signBits O.vex h O.v128 (sz w) omega (IsRegister-ofNumber t) (tv x hx) refl (same_some z)
+
+pub long_signs : (w : Width) (g : Reg) (x : Vreg)
+    → w ≢ Width.W16
+    → g.n < 16
+    → x.n < 16
+    → Row Coding.Vex (Op.Long (Long.Signs w g x))
+unfolding rows signs_val
+long_signs Width.W16 g x j t hx E on c pc r m _ h fr z = absurd (j refl)
+long_signs w g x j t hx E on c pc r m _ h fr z =
+    Wp-signBits O.vex h O.v256 (sz w) omega (IsRegister-ofNumber t) (tv x hx) refl (same_some z)

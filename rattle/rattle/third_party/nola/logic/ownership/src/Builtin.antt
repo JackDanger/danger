@@ -1,0 +1,238 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- The types that the compiler knows: scalars, references, and structs and enums with no ownership of
+-- their own. Each is an ordinary definition.
+
+mod Builtin {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, Format, canonical_nan
+from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Pointer, Value, Values, aggregate, next_value, no_values, ptr
+from RattleOwnership.Atom {𝓁} use has_remainder, has_variant
+from RattleOwnership.Formula {𝓁} use
+    Definition, Formula, fatom, fborrow, ffractured, fown, fpoints, fshared, ftracks, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms {𝓁} use ffalse, fplace
+from RattleOwnership.Lifetime use Lifetime, meet
+from RattleOwnership.Model use Model, left_of, nil, number, number_of, pair, right_of
+from RattleOwnership.Name {𝓁} use
+    Name, a_model, a_witness, arg_0, arg_1, args, concrete_of, datum, datum_of, elastic, fixed,
+    item, nothing, region, region_of
+from RattleOwnership.References use mut, mut_name, mut_now, reference, scalar_model, variant_number
+from RattleOwnership.Setting {𝓁} use Setting, the_base, the_declarations
+from RattleOwnership.Stored.Setting {𝓁} use Defines
+from RattleOwnership.Values use field_pointer, first_value, other_values, pointer_of, values_in
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+pub mod Simd
+
+-- The place can be read while κ lasts.
+abbrev pub freadable : Concrete → Lifetime → Pointer → Value → Formula
+freadable c κ p v = ffractured κ λ r. fpoints c r p v
+
+abbrev pub datum_model : Name → Model
+datum_model a = elim (datum_of a) [ a_model m ↦ m | _ ↦ nil ]
+
+abbrev pub datum_witness : Name → Concrete
+datum_witness a = elim (datum_of a) [ a_witness c ↦ c | _ ↦ scalar Ty.unit ]
+
+-- ---- Integers, `bool`, `()` and raw pointers
+
+abbrev pub Scalar : Ty → Name
+Scalar ty = item (scalar ty) 0 (datum (a_witness (scalar ty)))
+
+-- A `char` is a `u32` that is a Unicode scalar value.
+abbrev pub Character : Name
+Character = item (scalar (Ty.int u32)) 0 (datum (a_model nil))
+
+abbrev pub IsChar : ℕ → Type 0
+IsChar n = (n < 0x110000) × (0xd800 ≤ n → 0xe000 ≤ n)
+
+abbrev pub is_for_char : (argument : Name) → Bool
+is_for_char = elim [ datum (a_model _) ↦ true | _ ↦ false ]
+
+abbrev pub HasModel : (argument : Name) → Model → Value → Type 0
+HasModel a m v =
+    cond (is_for_char a) ((scalar_model v ≡ m) × IsChar (number_of m)) (scalar_model v ≡ m)
+
+abbrev pub scalar_type : Name → Definition
+scalar_type a = record {
+  owned = λ m v. ftruth (HasModel a m v);
+  lent = λ κ m p.
+      let c = cond (is_for_char a) (scalar (Ty.int u32)) (datum_witness a) in
+      fsome ((v : Value) × HasModel a m v) λ z. freadable c κ p z.0;
+  pinned = none;
+}
+
+-- ---- `&'κ mut T`
+
+abbrev pub Mut : Lifetime → Name → Name
+Mut κ T = elastic reference 1 (args (region κ) (fixed T))
+
+abbrev pub IsMut : Model → Type 0
+IsMut m = m ≡ mut (mut_name m) (mut_now m)
+
+-- The pattern is `mut γ x`.
+abbrev pub fcurrent : Model → Formula
+fcurrent (pair (number γ) (pair x (number zero))) = ftracks γ x
+fcurrent _ = ffalse
+
+-- What a `&mut` borrows: the place, and the half of its ghost name that tells the lender its value.
+abbrev pub freferent : Name → ℕ → Pointer → Formula
+freferent T γ p = fsome Model λ m. fplace T m p ⋆ ftracks γ m
+
+abbrev pub fmut : Lifetime → Name → Model → Pointer → Formula
+fmut κ T m p = fcurrent m ⋆ fborrow κ (freferent T (mut_name m) p)
+
+abbrev pub only_fixed : Name → Name
+only_fixed (fixed T) = T
+only_fixed _ = nothing
+
+abbrev pub referent_of : (arguments : Name) → Name
+referent_of a = only_fixed (arg_1 a)
+
+abbrev pub mut_type : Name → Definition
+mut_type a =
+    let κ = region_of (arg_0 a) in
+    let T = referent_of a in
+    record {
+      owned = λ m v. fmut κ T m (pointer_of v);
+      lent = λ β m l.
+          fsome (Pointer × IsMut m)
+            λ z. freadable reference β l (ptr z.0) ⋆ fshared T (meet β κ) (mut_now m) z.0;
+      pinned = none;
+    }
+
+-- ---- `&'κ T`
+
+abbrev pub Ref : Lifetime → Name → Name
+Ref κ T = elastic reference 2 (args (region κ) T)
+
+abbrev pub ref_type : Name → Definition
+ref_type a =
+    let target = fshared (arg_1 a) (region_of (arg_0 a)) in
+    record {
+      owned = λ m v. target m (pointer_of v);
+      lent = λ β m l. fsome Pointer λ p. freadable reference β l (ptr p) ⋆ target m p;
+      pinned = none;
+    }
+
+-- ---- A struct or an enum owns its fields. Its name lists their types, and its model is its variant
+-- and their models.
+
+abbrev pub field_names : List Name → Name
+field_names [] = nothing
+field_names (T ∷ rest) = args T (field_names rest)
+
+abbrev pub variant_names : List (List Name) → Name
+variant_names [] = nothing
+variant_names (fields ∷ rest) = args (field_names fields) (variant_names rest)
+
+abbrev pub DataOf : Concrete → (variants : Name) → Name
+DataOf c variants = elastic c 3 (args (datum (a_witness c)) variants)
+
+abbrev pub name_count : Name → ℕ
+name_count (args _ rest) = suc (name_count rest)
+name_count _ = 0
+
+abbrev pub name_at : Name → ℕ → Name
+name_at names zero = arg_0 names
+name_at names (suc k) = name_at (arg_1 names) k
+
+abbrev pub concretes : (fields : Name) → List Concrete
+concretes (args T rest) = concrete_of T ∷ concretes rest
+concretes _ = []
+
+abbrev pub variant_concretes : (variants : Name) → List (List Concrete)
+variant_concretes (args fields rest) = concretes fields ∷ variant_concretes rest
+variant_concretes _ = []
+
+-- The first values, one for each field.
+abbrev pub spread : (fields : Name) → Values → Values
+spread (args _ rest) values = next_value (first_value values) (spread rest (other_values values))
+spread _ _ = no_values
+
+abbrev pub ffields : (fields : Name) → Model → Values → Formula
+ffields (args T rest) m values =
+    fown T (left_of m) (first_value values) ⋆ ffields rest (right_of m) (other_values values)
+ffields _ _ _ = ftrue
+
+abbrev pub fshared_fields : Lifetime → (fields : Name) → Model → (address : ℕ → Pointer) → Formula
+fshared_fields κ (args T rest) m address =
+    fshared T κ (left_of m) (address 0) ⋆ fshared_fields κ rest (right_of m) λ i. address (suc i)
+fshared_fields _ _ _ _ = ftrue
+
+abbrev pub fvariant_readable : Concrete → Lifetime → Pointer → ℕ → Formula
+fvariant_readable c κ p k = ffractured κ λ r. fatom (has_variant c r p k)
+
+-- The models of so many fields, and nothing after them.
+abbrev pub trimmed : (fields : Name) → Model → Model
+trimmed (args _ rest) m = pair (left_of m) (trimmed rest (right_of m))
+trimmed _ _ = nil
+
+pub record IsData (c : Concrete) (variants : Name) (m : Model) (v : Value) : Type 0 where
+  pub in_range : ltb (variant_number m) (name_count variants) ≡ true
+  pub model_is : pair (number (variant_number m)) (right_of m) ≡ m
+  pub is_trimmed : trimmed (name_at variants (variant_number m)) (right_of m) ≡ right_of m
+  pub value_is :
+      aggregate c (variant_number m) (spread (name_at variants (variant_number m)) (values_in v))
+      ≡ v
+
+mod _ ⦃D : Declarations⦄ (c : Concrete) (variants : Name) where
+  abbrev pub fshared_parts : Lifetime → Model → Pointer → Formula
+  fshared_parts κ m p =
+      let k = variant_number m in
+      fvariant_readable c κ p k
+      ⋆ fshared_fields κ (name_at variants k) (right_of m) λ i. field_pointer c k i p
+
+  -- Only a copy of the whole value needs this.
+  abbrev pub fshared_padding : Lifetime → Model → Pointer → Formula
+  fshared_padding κ m p =
+      let k = variant_number m in
+      fgiven
+        ((ltb k (name_count variants) ≡ true)
+          × (pair (number k) (right_of m) ≡ m)
+          × (trimmed (name_at variants k) (right_of m) ≡ right_of m))
+        (ffractured κ λ r. fatom (has_remainder c r p k))
+
+abbrev pub data_type : ⦃D : Declarations⦄ → Name → Definition
+data_type a =
+    let c = datum_witness (arg_0 a) in
+    record {
+      owned = λ m v.
+          fgiven (IsData c (arg_1 a) m v)
+            (ffields (name_at (arg_1 a) (variant_number m)) (right_of m) (values_in v));
+      lent = λ κ m p. fshared_padding c (arg_1 a) κ m p ⋆ fshared_parts c (arg_1 a) κ m p;
+      pinned = none;
+    }
+
+-- ---- A type that is represented by another, whose model r stands for its own model m. This is how a
+-- type recurs, keeps an invariant or hides its fields.
+
+-- A type that owns what another does, but has its own models.
+abbrev pub represented_by : Name → (Stands : (m r : Model) → Type 0) → Definition
+represented_by T Stands = record {
+  owned = λ m v. fsome ((r : Model) × Stands m r) λ z. fown T z.0 v;
+  lent = λ κ m p. fsome ((r : Model) × Stands m r) λ z. fshared T κ z.0 p;
+  pinned = none;
+}
+
+pub record HasBuiltins ⦃R : Resources⦄ ⦃S : Setting⦄ : Type (𝓁 + 1) where
+  pub scalars : Defines 0 scalar_type
+  pub muts : Defines 1 mut_type
+  pub refs : Defines 2 ref_type
+  pub structs : Defines 3 data_type
+
+-- ---- Others
+
+-- A float's model is its bits. A clause sees a `MaybeNan`'s NaN as the canonical one.
+abbrev pub modeled_float : Format → Model → Float
+modeled_float format (number bits) = of_bits format bits
+modeled_float _ _ = canonical_nan

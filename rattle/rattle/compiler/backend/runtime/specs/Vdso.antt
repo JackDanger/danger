@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that finds the vDSO's clock, and the code that calls it.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label, RefersToLabel, When, WithLabel, ◌▹◌
+from Rattle.assembler.types use
+    Above, Add, Alu, Bits16, Bits32, Bits64, Bits8, CallIndirect, Cmp, Equal, Imm, JumpIf, Lea,
+    Load, Mem, Mov, MovAbs, NotEqual, R10, R11, R12, R13, R8, R9, Rax, Rbx, Rcx, Rdi, Rdx, Reg, Ret,
+    Rsi, Rsp, SignExtend, Store, ZeroExtend, instruction-Register as Register,
+    instruction-Width as Width
+from Rattle.runtime.specs.Routines use LoadsSettings, SystemCallCode, offset_from
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb
+
+abbrev pub CallsClock : (slow : Label) → Fragment
+CallsClock slow =
+    LoadsSettings Rax
+    ▹ Is (Mov Rax (Mem (offset_from Rax (pos 24))))
+    ▹ Is (Alu Cmp Rax (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) slow
+    ▹ Is (ZeroExtend Rdi Bits32)
+    ▹ Is (Lea Rsp (offset_from Rsp (negsuc 7)))
+    ▹ Is (CallIndirect Rax)
+
+abbrev pub LeavesClock : Fragment
+LeavesClock = Is (Lea Rsp (offset_from Rsp (pos 8))) ▹ Is (SignExtend Rax Bits32) ▹ Is Ret
+
+abbrev pub TriesClock : Fragment
+TriesClock = WithLabel λ slow. CallsClock slow ▹ LeavesClock ▹ Binds slow
+
+abbrev pub CallCode : (number narrow : ℕ) → Fragment
+CallCode number narrow = When (eqb number 228) TriesClock ▹ SystemCallCode number narrow
+
+-- ## The lookup
+
+abbrev pub SeeksNull : (next : Label) → Fragment
+SeeksNull next =
+    Is (Mov Rax (Mem (offset_from Rdi (pos 0))))
+    ▹ Is (Lea Rdi (offset_from Rdi (pos 8)))
+    ▹ Is (Alu Cmp Rax (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf NotEqual) next
+
+abbrev pub SkipsList : Fragment
+SkipsList = WithLabel λ next. Binds next ▹ SeeksNull next
+
+abbrev pub SeeksLibrary : (missing next : Label) → Fragment
+SeeksLibrary missing next =
+    Is (Mov Rax (Mem (offset_from Rdi (pos 0))))
+    ▹ Is (Mov R11 (Mem (offset_from Rdi (pos 8))))
+    ▹ Is (Lea Rdi (offset_from Rdi (pos 16)))
+    ▹ Is (Alu Cmp Rax (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) missing
+    ▹ Is (Alu Cmp Rax (Imm (pos 33)))
+    ▹ RefersToLabel (JumpIf NotEqual) next
+
+abbrev pub FindsLibrary : (missing : Label) → Fragment
+FindsLibrary missing = WithLabel λ next.
+    Is (Lea Rdi (offset_from Rbx (pos 8)))
+    ▹ SkipsList
+    ▹ SkipsList
+    ▹ Binds next
+    ▹ SeeksLibrary missing next
+
+abbrev pub Expects : (offset : ℕ) (width : Width) (bytes : ℕ) (otherwise : Label) → Fragment
+Expects offset width bytes otherwise =
+    Is (Load Rsi width (offset_from Rax (pos offset)))
+    ▹ Is (MovAbs Rdx bytes)
+    ▹ Is (Alu Cmp Rsi (Reg Rdx))
+    ▹ RefersToLabel (JumpIf NotEqual) otherwise
+
+abbrev pub ChecksHeader : (missing : Label) → Fragment
+ChecksHeader missing =
+    Is (Mov Rax (Reg R11))
+    ▹ Expects 0 Bits32 0x464c_457f missing
+    ▹ Expects 4 Bits16 0x0102 missing
+    ▹ Expects 18 Bits16 62 missing
+    ▹ Expects 54 Bits16 56 missing
+
+abbrev pub IsAtMost : Register → (most : ℕ) (missing : Label) → Fragment
+IsAtMost register most missing =
+    Is (Alu Cmp register (Imm (pos most))) ▹ RefersToLabel (JumpIf Above) missing
+
+abbrev pub Locates : (missing : Label) → Fragment
+Locates missing =
+    Is (Alu Cmp Rax (Imm (pos 4032)))
+    ▹ RefersToLabel (JumpIf Above) missing
+    ▹ Is (Alu Add Rax (Reg R11))
+
+abbrev pub TakesRecord : (size : ℕ) (missing : Label) → Fragment
+TakesRecord size missing =
+    Is (Alu Cmp Rcx (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) missing
+    ▹ Is (Lea Rcx (offset_from Rcx (negsuc 0)))
+    ▹ Is (Mov Rax (Reg Rdi))
+    ▹ Locates missing
+    ▹ Is (Lea Rdi (offset_from Rdi (pos size)))
+
+abbrev pub SeeksDynamicSection : (missing next : Label) → Fragment
+SeeksDynamicSection missing next =
+    TakesRecord 56 missing
+    ▹ Is (Load Rdx Bits32 (offset_from Rax (pos 0)))
+    ▹ Is (Alu Cmp Rdx (Imm (pos 2)))
+    ▹ RefersToLabel (JumpIf NotEqual) next
+    ▹ Is (Mov R8 (Mem (offset_from Rax (pos 8))))
+    ▹ Is (Mov R9 (Mem (offset_from Rax (pos 16))))
+    ▹ Is (Alu Cmp R9 (Reg R8))
+    ▹ RefersToLabel (JumpIf NotEqual) missing
+    ▹ Is (Mov R9 (Mem (offset_from Rax (pos 32))))
+    ▹ IsAtMost R8 2047 missing
+    ▹ IsAtMost R9 2047 missing
+    ▹ Is (Alu Add R9 (Reg R8))
+
+abbrev pub FindsDynamicSection : (missing : Label) → Fragment
+FindsDynamicSection missing = WithLabel λ next.
+    Is (Mov Rdi (Mem (offset_from R11 (pos 32))))
+    ▹ Is (Load Rcx Bits16 (offset_from R11 (pos 56)))
+    ▹ IsAtMost Rdi 2047 missing
+    ▹ IsAtMost Rcx 36 missing
+    ▹ Binds next
+    ▹ SeeksDynamicSection missing next
+
+abbrev pub SeeksTag : (tag : ℕ) (missing next : Label) → Fragment
+SeeksTag tag missing next =
+    Is (Mov Rax (Reg Rdi))
+    ▹ Locates missing
+    ▹ Is (Lea Rdi (offset_from Rdi (pos 16)))
+    ▹ Is (Alu Cmp Rdi (Reg R9))
+    ▹ RefersToLabel (JumpIf Above) missing
+    ▹ Is (Mov Rdx (Mem (offset_from Rax (pos 0))))
+    ▹ Is (Alu Cmp Rdx (Imm (pos 0)))
+    ▹ RefersToLabel (JumpIf Equal) missing
+    ▹ Is (Alu Cmp Rdx (Imm (pos tag)))
+    ▹ RefersToLabel (JumpIf NotEqual) next
+    ▹ Is (Mov Rax (Mem (offset_from Rax (pos 8))))
+    ▹ IsAtMost Rax 2047 missing
+
+abbrev pub FindsTable : (tag : ℕ) (missing : Label) → Fragment
+FindsTable tag missing =
+    WithLabel λ next. Is (Mov Rdi (Reg R8)) ▹ Binds next ▹ SeeksTag tag missing next
+
+abbrev pub FindsSymbols : (missing : Label) → Fragment
+FindsSymbols missing =
+    FindsTable 4 missing
+    ▹ Locates missing
+    ▹ Is (Load Rcx Bits32 (offset_from Rax (pos 4)))
+    ▹ IsAtMost Rcx 85 missing
+    ▹ FindsTable 5 missing
+    ▹ Is (Mov R12 (Reg Rax))
+    ▹ FindsTable 10 missing
+    ▹ Is (Mov R13 (Reg Rax))
+    ▹ FindsTable 6 missing
+    ▹ Is (Mov Rdi (Reg Rax))
+
+abbrev pub SeeksClock : (missing next : Label) → Fragment
+SeeksClock missing next =
+    TakesRecord 24 missing
+    ▹ Is (Mov R8 (Mem (offset_from Rax (pos 8))))
+    ▹ Is (Load R9 Bits32 (offset_from Rax (pos 0)))
+    ▹ Is (Mov Rax (Reg R9))
+    ▹ Is (Alu Add Rax (Reg R12))
+    ▹ Locates missing
+    ▹ Expects 0 Bits64 0x635f_6f73_6476_5f5f next
+    ▹ Expects 8 Bits64 0x7465_675f_6b63_6f6c next
+    ▹ Expects 16 Bits32 0x656d_6974 next
+    ▹ Is (Lea R9 (offset_from R9 (pos 21)))
+    ▹ Is (Alu Cmp R9 (Reg R13))
+    ▹ RefersToLabel (JumpIf Above) missing
+    ▹ Expects 20 Bits8 0 next
+    ▹ Is (Mov R10 (Reg R8))
+    ▹ Is (Alu Add R10 (Reg R11))
+
+abbrev pub FindsClock : (missing : Label) → Fragment
+FindsClock missing = WithLabel λ next. Binds next ▹ SeeksClock missing next
+
+abbrev pub RecordsClock : Fragment
+RecordsClock = WithLabel λ missing.
+    Is (Mov R10 (Imm (pos 0)))
+    ▹ FindsLibrary missing
+    ▹ ChecksHeader missing
+    ▹ FindsDynamicSection missing
+    ▹ FindsSymbols missing
+    ▹ FindsClock missing
+    ▹ Binds missing
+    ▹ LoadsSettings Rdi
+    ▹ Is (Store Bits64 (offset_from Rdi (pos 24)) R10)

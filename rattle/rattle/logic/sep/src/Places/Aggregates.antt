@@ -1,0 +1,762 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The shape of a struct, an enum or an array is well formed if its fields' layouts are.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use Bytes, Range, end_of, range
+from RattleLanguage.Layout use
+    Layout, arranged_shape, capped_layout, extent_of, is_overlaid, is_vector, scalar_layout
+from RattleLanguage.Layout.Rules use
+    Case, Extent, capped, case_of, cases_align, cases_from, has_no_values
+from RattleLanguage.Layout.Scalars use Niche, in_niche, niche, no_niche, pointer_layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, array_shape, elements, field_niche, field_range, index_of_tag, is_number,
+    tag_of_variant, variant_of_tag
+from RattleLanguage.Proofs.Usable.Inputs use capped_extents
+from RattleLanguage.Options use all, any, bind, is_some, repeat, traverse
+from RattleLanguage.Proofs.Layout use
+    GoodShape, OfFields, any_found, both_true, range_found, still_outside
+from RattleLanguage.Proofs.Options use All, all_at, bind_found, index_in_bounds
+from RattleLanguage.Proofs.Usable.Checks use
+    are_apart, are_ascending, field_fits, holds_the_niche, is_recognized, is_usable, niches_of,
+    same_range, variant_fits
+from RattleLanguage.Syntax use Form, IntTy, Repr, Ty, c_payloads, overlaid, rust
+from RattleLanguage.Target use
+    PointerSize, Target, address_space, bits32, bits64, int_align, max_type_size, word_bytes
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Value, bits_type, width
+from RattleOwnership.Place.Alignments use IsAlignment
+from RattleOwnership.Values use IsValidTarget
+from RattleSep.Places.Alignments use
+    align_1, aligned_field, alignment_bounds, capped as align_capped, has_one_bit, int_alignment,
+    less_aligned, multiple_of_multiple, product_alignment, sum_aligned
+from RattleSep.Places.Plans use
+    IfAny, all_weaken, case_at, cases_align_of, cases_numbered, form_is_good, form_plan, in_a_niche,
+    in_front, int_small, larger_of, no_tag, smaller_of
+from RattleSep.Places.Shapes use
+    Matches, NicheAligned, PacksSuit, Regular, VariantMatches, any_tag_alignment, no_niche_aligned,
+    pointer_alignment, scalar_regular, word_alignment
+from RattleSep.Places.Variants use
+    Lawful, arranged_kept, layouts_in, of_layouts_in, uncapped, untagged_hosts
+from RattleSep.Typing use tag_align
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+mod _ {A B : Type 0} (f : A → B) where
+  mapped_at : (list : List A) (k : ℕ) (a : A)
+      → get_elem? list k ≡ some a
+      → get_elem? (map f list) k ≡ some (f a)
+  mapped_at [] _ _ e = absurd cc
+  mapped_at (first ∷ _) zero a e = λ j. some (f (some-injective first a e j))
+  mapped_at (_ ∷ rest) (suc k) a e = mapped_at rest k a e
+
+  mapped_length : (list : List A) → length (map f list) ≡ length list
+  mapped_length [] = refl
+  mapped_length (_ ∷ rest) = ap suc (mapped_length rest)
+
+  pub all_mapped : (P : A → Type 0) (Q : B → Type 0)
+      → ((a : A) → P a → Q (f a))
+      → (list : List A) → All P list
+      → All Q (map f list)
+  all_mapped _ _ _ [] _ = tt
+  all_mapped P Q h (first ∷ rest) each = (h first each.0, all_mapped P Q h rest each.1)
+
+mod _ {A : Type 0} where
+  item_at : (list : List A) (k : ℕ) → k < length list → (a : A) × (get_elem? list k ≡ some a)
+  item_at [] _ h = absurd (omega only h)
+  item_at (first ∷ _) zero _ = (first, refl)
+  item_at (_ ∷ rest) (suc k) h = item_at rest k (omega only h)
+
+  all_both :
+      (P Q : A → Type 0) (list : List A) → All P list → All Q list → All (λ a. P a × Q a) list
+  all_both _ _ [] _ _ = tt
+  all_both P Q (_ ∷ rest) p q = ((p.0, q.0), all_both P Q rest p.1 q.1)
+
+  pub all_under : (H : Type 0) (P : A → Type 0) (list : List A)
+      → (H → All P list)
+      → All (λ a. H → P a) list
+  all_under _ _ [] _ = tt
+  all_under H P (_ ∷ rest) given = (λ h. (given h).0, all_under H P rest λ h. (given h).1)
+
+  all_passed :
+      (test : A → Bool) (list : List A) → all test list ≡ true → All (λ a. test a ≡ true) list
+  all_passed _ [] _ = tt
+  all_passed test (_ ∷ rest) h = (grind_qf only h, all_passed test rest (grind_qf only h))
+
+  not_all : (test : A → Bool) (list : List A) (k : ℕ) (a : A)
+      → get_elem? list k ≡ some a
+      → test a ≡ false
+      → not (all test list) ≡ true
+  not_all test list k a e fails =
+      (elim (all test list) as (λ b. all test list ≡ b → not b ≡ true) [
+        | true ↦ λ h.
+            let clash =
+              sym (all_at (λ it. test it ≡ true) list k a (all_passed test list h) e) ∙ fails in
+            absurd cc
+        | false ↦ λ _. refl
+      ])
+        refl
+
+holds_below : (test : ℕ → Bool) (count k : ℕ)
+    → native.Bool.all_below count test ≡ true
+    → k < count
+    → test k ≡ true
+holds_below _ zero _ _ l = absurd (omega only l)
+holds_below test (suc count) k h l =
+    let which : (count ≡ k) ⊎ (k < count) = omega only l in
+    elim which [
+      | inl e ↦ subst (λ n. test n ≡ true) e (grind_qf only h)
+      | inr less ↦ holds_below test count k (grind_qf only h) less
+    ]
+
+pub if_some :
+    {A : Type 0} (P : A → Type 0) (o : Option A) → ((a : A) → o ≡ some a → P a) → IfAny P o
+if_some _ (some a) h = h a refl
+if_some _ none _ = tt
+
+-- ---- Fields and their types
+
+abbrev first_or : {A : Type 0} → A → List A → A
+first_or a [] = a
+first_or _ (first ∷ _) = first
+
+abbrev rest_of : {A : Type 0} → List A → List A
+rest_of [] = []
+rest_of (_ ∷ rest) = rest
+
+matched_lists : (f : Concrete → Option Layout) (pack : Option ℕ) (c : Concrete)
+    (types : List Concrete) (own : Layout) (rest : List Layout)
+    → f c ≡ some own
+    → ((fields : List Field)
+        → map (capped_layout pack) rest ≡ layouts_in fields
+        → Matches f pack types fields)
+    → (layouts : List Layout) (fields : List Field)
+    → ◌≡◌ {A = List Layout} (own ∷ rest) layouts
+    → map (capped_layout pack) layouts ≡ layouts_in fields
+    → Matches f pack (c ∷ types) fields
+matched_lists _ pack _ _ own _ found next (layout ∷ _) (_ ∷ fields) both capped =
+    ((own, found,
+        ap (capped_layout pack) (ap (first_or own) both)
+        ∙ ap (first_or (capped_layout pack layout)) capped),
+      next fields (ap (map (capped_layout pack)) (ap rest_of both) ∙ ap rest_of capped))
+matched_lists _ _ _ _ _ _ _ _ [] _ both _ = absurd cc
+matched_lists _ _ _ _ _ _ _ _ (_ ∷ _) [] _ capped = absurd cc
+
+-- The layouts that `traverse` found are the fields', capped by the packing.
+fields_match : (f : Concrete → Option Layout) (pack : Option ℕ) (types : List Concrete)
+    (layouts : List Layout) (fields : List Field)
+    → traverse f types ≡ some layouts
+    → map (capped_layout pack) layouts ≡ layouts_in fields
+    → Matches f pack types fields
+fields_match _ _ [] [] [] _ _ = tt
+fields_match _ _ [] (_ ∷ _) _ e _ = absurd cc
+fields_match _ _ [] [] (_ ∷ _) _ same = absurd cc
+fields_match f pack (c ∷ types) layouts fields e same =
+    let (own, found, more) =
+      bind_found (f c) (λ l. bind (traverse f types) λ rest. some (l ∷ rest)) e in
+    let (rest, others, is) =
+      bind_found {B = List Layout} (traverse f types) (λ rest. some (own ∷ rest)) more in
+    matched_lists f pack c types own rest found
+      (λ later capped. fields_match f pack types rest later others capped) layouts fields
+      (some-injective (own ∷ rest) layouts is) same
+
+matched_variants : (f : Concrete → Option Layout) (pack : Option ℕ) (own : List Concrete)
+    (types : List (List Concrete)) (first : List Layout) (rest : List (List Layout))
+    → traverse f own ≡ some first
+    → ((variants : List (List Field))
+        → map (map (capped_layout pack)) rest ≡ map layouts_in variants
+        → (k : ℕ) → VariantMatches f pack (get_elem? types k) (get_elem? variants k))
+    → (layouts : List (List Layout)) (variants : List (List Field))
+    → ◌≡◌ {A = List (List Layout)} (first ∷ rest) layouts
+    → map (map (capped_layout pack)) layouts ≡ map layouts_in variants
+    → (k : ℕ) → VariantMatches f pack (get_elem? (own ∷ types) k) (get_elem? variants k)
+matched_variants f pack own _ first _ found next (layout ∷ _) (fields ∷ later) both capped =
+    elim [
+      | zero ↦
+          fields_match f pack own first fields found
+            (ap (map (capped_layout pack)) (ap (first_or first) both)
+              ∙ ap (first_or (map (capped_layout pack) layout)) capped)
+      | suc k ↦
+          next later
+            (ap (map (map (capped_layout pack))) (ap rest_of both) ∙ ap rest_of capped) k
+    ]
+matched_variants _ _ _ _ _ _ _ _ [] _ both _ = absurd cc
+matched_variants _ _ _ _ _ _ _ _ (_ ∷ _) [] _ capped = absurd cc
+
+pub variants_match : (f : Concrete → Option Layout) (pack : Option ℕ)
+    (types : List (List Concrete)) (layouts : List (List Layout)) (variants : List (List Field))
+    → traverse (traverse f) types ≡ some layouts
+    → map (map (capped_layout pack)) layouts ≡ map layouts_in variants
+    → (k : ℕ) → VariantMatches f pack (get_elem? types k) (get_elem? variants k)
+variants_match _ _ [] [] [] _ _ = λ _. tt
+variants_match _ _ [] (_ ∷ _) _ e _ = absurd cc
+variants_match _ _ [] [] (_ ∷ _) _ same = absurd cc
+variants_match f pack (own ∷ types) layouts variants e same =
+    let (first, found, more) =
+      bind_found (traverse f own) (λ l. bind (traverse (traverse f) types) λ rest. some (l ∷ rest))
+        e in
+    let (rest, others, is) =
+      bind_found {B = List (List Layout)} (traverse (traverse f) types)
+        (λ rest. some (first ∷ rest)) more in
+    matched_variants f pack own types first rest found
+      (λ later capped. variants_match f pack types rest later others capped) layouts variants
+      (some-injective (first ∷ rest) layouts is) same
+
+pub elements_match : (f : Concrete → Option Layout) (c : Concrete) (layout : Layout)
+    → f c ≡ some layout
+    → (count start : ℕ) → Matches f none (repeat count c) (elements layout start count)
+elements_match _ _ _ _ zero _ = tt
+elements_match f c layout e (suc count) start =
+    ((layout, e, refl), elements_match f c layout e count (start + layout.size))
+
+pub word_facts : ⦃D : Declarations⦄ (target : Target)
+    → (word_bytes target ≤ 8) × (4294967296 ≤ address_space target)
+word_facts target = by_size target.pointer_size
+  where
+    by_size : (size : PointerSize)
+        → let it = record target { pointer_size = size } in
+          (word_bytes it ≤ 8) × (4294967296 ≤ address_space it)
+    by_size bits32 = omega
+    by_size bits64 = omega
+
+-- A niche of no bytes rules out no value.
+abbrev pub IsHarmless : Niche → Type 0
+IsHarmless gap = gap.bytes.size ≡ 0 → in_niche gap 0 ≡ false
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub size_limit : ℕ
+  size_limit = max_type_size D.target
+
+  abbrev pub IsModest : (align : ℕ) → Type 0
+  IsModest align = IsAlignment align × (align < address_space D.target / 2)
+
+  pub record IsLayout (layout : Layout) : Type 0 where
+    pub regular : Regular layout
+    pub modest : IsValidTarget D.target → IsModest layout.align
+    pub small : layout.size ≤ size_limit
+    pub inhabited :
+        (nans : ℕ) (v : Value) (b : Bytes) → layout.encode nans v ≡ some b → layout.inhabited ≡ true
+    pub harmless : IsHarmless layout.niche
+
+  modest_1 : IsModest 1
+  modest_1 = (align_1, omega only (word_facts D.target).1)
+
+  modest_int : (size : ℕ)
+      → IsAlignment size
+      → size ≤ 16
+      → IsValidTarget D.target
+      → IsModest (int_align D.target size)
+  modest_int _ aligned small valid =
+      (align_capped aligned valid.int_max_align, omega only (small, (word_facts D.target).1))
+
+  of_scalar : (layout : Layout)
+      → (IsValidTarget D.target → IsModest layout.align)
+      → layout.size ≤ 16
+      → layout.inhabited ≡ true
+      → IsHarmless layout.niche
+      → Regular layout
+      → IsLayout layout
+  of_scalar _ modest small inhabited harmless regular = record {
+    regular = regular;
+    modest = modest;
+    small = omega only (small, (word_facts D.target).1);
+    inhabited = λ _ _ _ _. inhabited;
+    harmless = harmless;
+  }
+
+  of_pointer : (lowest : ℕ) → let it = pointer_layout D.target lowest in Regular it → IsLayout it
+  of_pointer _ =
+      of_scalar _
+        (λ valid. (pointer_alignment valid, omega only (word_facts D.target, valid.pointers_fit)))
+        (omega only (word_facts D.target).0) refl
+        λ empty. absurd (omega only (empty, (alignment_bounds word_alignment).0))
+
+  abbrev int_modest :
+      (ty : IntTy) → IsValidTarget D.target → IsModest (int_align D.target (width ty / 8))
+  int_modest ty = modest_int (width ty / 8) (int_alignment ty) (int_small ty).1
+
+  pub scalar_is_layout : (ty : Ty) → IfAny IsLayout (scalar_layout D.target ty)
+  scalar_is_layout Ty.unit =
+      of_scalar _ (λ _. modest_1) omega refl (λ _. refl) (scalar_regular Ty.unit)
+  scalar_is_layout Ty.bool =
+      of_scalar _ (λ _. modest_1) omega refl (λ _. refl) (scalar_regular Ty.bool)
+  scalar_is_layout (Ty.int ty) =
+      of_scalar _ (int_modest ty) (int_small ty).1 refl (λ _. refl) (scalar_regular (Ty.int ty))
+  scalar_is_layout (Ty.float format) =
+      of_scalar _ (int_modest (bits_type format)) (int_small (bits_type format)).1 refl (λ _. refl)
+        (scalar_regular (Ty.float format))
+  scalar_is_layout (Ty.maybe_nan format) =
+      of_scalar _ (int_modest (bits_type format)) (int_small (bits_type format)).1 refl (λ _. refl)
+        (scalar_regular (Ty.maybe_nan format))
+  scalar_is_layout Ty.raw_pointer = of_pointer 0 (scalar_regular Ty.raw_pointer)
+  scalar_is_layout Ty.non_null = of_pointer 1 (scalar_regular Ty.non_null)
+  scalar_is_layout _ = tt
+
+  -- ---- Shapes
+
+  abbrev pub Fits : (size align : ℕ) → Field → Type 0
+  Fits size align field =
+      (end_of (field_range field) ≤ size)
+      × (IsValidTarget D.target
+          → (a : ℕ) → a % align ≡ 0
+          → (a + field.offset) % field.layout.align ≡ 0)
+
+  abbrev pub HaveValues : List Field → Type 0
+  HaveValues = All λ (field : Field). field.layout.inhabited ≡ true
+
+  abbrev pub IsSuitable : (align : ℕ) → Niche → Type 0
+  IsSuitable align gap = (PacksSuit → NicheAligned align gap.bytes) × IsHarmless gap
+
+  -- A layout but for its alignment, which a packed type's field may have had capped.
+  abbrev pub IsField : Layout → Type 0
+  IsField layout = (align : ℕ) × IsLayout (record layout { align = align })
+
+  -- A field's niche suits its shape's alignment, as the field's layout or the packing ensures.
+  abbrev pub SuitsField : (align : ℕ) → Field → Type 0
+  SuitsField align field =
+      (PacksSuit → NicheAligned align (field_niche field).bytes) × IsHarmless field.layout.niche
+
+  -- The tag is the niche, unless there is nothing to tell apart.
+  abbrev pub TagIsNiche : Shape → Type 0
+  TagIsNiche shape =
+      (shape.tag ≡ shape.niche.bytes)
+      ⊎ ((shape.tag ≡ range 0 0) × ((n : ℕ) → variant_of_tag shape n ≡ shape.untagged))
+
+  -- Only a union's shape can't say which variant was written, since its bytes are its value.
+  pub record WellShaped (overlays : Bool) (shape : Shape) : Type 0 where
+    pub modest : IsValidTarget D.target → IsModest shape.align
+    pub size_aligned : IsValidTarget D.target → shape.size % shape.align ≡ 0
+    pub fits : (k : ℕ) (fields : List Field)
+        → get_elem? shape.variants k ≡ some fields
+        → All (Fits shape.size shape.align) fields
+    pub suitable : IsSuitable shape.align shape.niche
+    pub suits : (k : ℕ) (fields : List Field)
+        → get_elem? shape.variants k ≡ some fields
+        → All (IsSuitable shape.align) (niches_of fields)
+    pub tag_is : TagIsNiche shape
+    pub writes : (k : ℕ) (fields : List Field)
+        → get_elem? shape.variants k ≡ some fields
+        → HaveValues fields
+        → (shape.inhabited ≡ true)
+          × (overlays ≡ false
+            → (is_some (tag_of_variant shape k) ≡ true) ⊎ (shape.untagged ≡ some k))
+
+  no_niche_suits : (align : ℕ) → IsSuitable align no_niche
+  no_niche_suits align = (λ _. no_niche_aligned align, λ _. refl)
+
+  pub niches_suit : (align : ℕ) (fields : List Field)
+      → All (SuitsField align) fields
+      → All (IsSuitable align) (niches_of fields)
+  niches_suit align fields each =
+      (no_niche_suits align,
+        all_mapped field_niche (SuitsField align) (IsSuitable align) (λ _ it. it) fields each)
+
+  pub laid_out_suits : (size align : ℕ) (field : Field)
+      → IsLayout field.layout
+      → Fits size align field
+      → SuitsField align field
+  laid_out_suits size align field is fits =
+      let inner = field.layout.niche.bytes in
+      (λ packs valid a h.
+          ap (λ n. n % tag_align inner.size) (sym (native.Nat.add_assoc a field.offset inner.start))
+          ∙ is.regular.niche_aligned packs valid (a + field.offset) (fits.1 valid a h),
+        is.harmless)
+
+  -- The niches of fields that are layouts where they lie suit the shape.
+  pub fields_suit : (size align : ℕ) (fields : List Field)
+      → OfFields IsLayout fields
+      → All (Fits size align) fields
+      → All (IsSuitable align) (niches_of fields)
+  fields_suit size align fields each fits =
+      niches_suit align fields
+        (all_weaken _ (SuitsField align)
+          (λ field it. laid_out_suits size align field it.0 it.1) fields
+          (all_both _ _ fields each fits))
+
+  -- An integer's bytes can be read as a tag.
+  pub tag_of_size : (size a : ℕ)
+      → IsValidTarget D.target
+      → IsAlignment size
+      → a % int_align D.target size ≡ 0
+      → (a + 0) % tag_align size ≡ 0
+  tag_of_size size a valid aligned h =
+      let own = any_tag_alignment size valid aligned in
+      let int = align_capped aligned valid.int_max_align in
+      aligned_field a 0 int own (omega only (alignment_bounds int).0) h (alignment_bounds own).1
+
+  pub record HasFields (shape : Shape) : Type 0 where
+    pub good : GoodShape D.target shape
+    pub lawful : All (OfFields Lawful) shape.variants
+    pub layouts : All (OfFields IsField) shape.variants
+
+  abbrev Suits : Shape → Type 0
+  Suits shape =
+      (k : ℕ) (fields : List Field)
+      → get_elem? shape.variants k ≡ some fields
+      → All (IsSuitable shape.align) (niches_of fields)
+
+  hosted : (shape : Shape)
+      → HasFields shape
+      → Suits shape
+      → (host : ℕ) × (host < length shape.variants) × (shape.untagged ≡ some host)
+      → IsSuitable shape.align shape.niche
+  hosted shape has suits (host, inside, untagged) =
+      let (fields, found) = item_at shape.variants host inside in
+      let (gap, suit, holds) =
+        any_found D.target (IsSuitable shape.align) (holds_the_niche shape) (niches_of fields)
+          (suits host fields found)
+          (untagged_hosts (scalar Ty.unit) shape has.good has.lawful host fields found
+            untagged).1 in
+      let (at_niche, within) =
+        both_true D.target (same_range gap.bytes shape.niche.bytes) _ holds in
+      let moved =
+        subst (λ r. IsSuitable shape.align (niche r gap.numbers))
+          (range_found D.target gap.bytes shape.niche.bytes at_niche) suit in
+      (moved.0,
+        λ empty.
+          still_outside D.target shape.niche.numbers gap.numbers 0
+            (0 + 256 ^ shape.niche.bytes.size) within (moved.1 empty))
+
+  elements_hold : (P : Layout → Type 0) (layout : Layout) (start count : ℕ)
+      → P layout
+      → OfFields P (elements layout start count)
+  elements_hold _ _ _ zero _ = tt
+  elements_hold P layout start (suc count) holds =
+      (holds, elements_hold P layout (start + layout.size) count holds)
+
+  -- ---- Arrays and vectors
+
+  mod _ (layout : Layout) (is : IsLayout layout) (align : ℕ)
+      (multiple : IsValidTarget D.target → align % layout.align ≡ 0) where
+    elements_fit : (size count start : ℕ)
+        → start + count * layout.size ≤ size
+        → (IsValidTarget D.target → start % layout.align ≡ 0)
+        → All (Fits size align) (elements layout start count)
+    elements_fit _ zero _ _ _ = tt
+    elements_fit size (suc count) start inside aligned =
+        let longer = native.Nat.suc-mul count layout.size in
+        ((omega only (inside, longer),
+            λ valid a h.
+              sum_aligned layout.align a start
+                (multiple_of_multiple a layout.align align (multiple valid) h) (aligned valid)),
+          elements_fit size count (start + layout.size) (omega only (inside, longer)) λ valid.
+            sum_aligned layout.align start layout.size (aligned valid)
+              (is.regular.size_aligned valid))
+
+    pub array_shaped : (count : ℕ)
+        → let shape = record (array_shape layout count) { align = align } in
+          (IsValidTarget D.target → IsModest align × (count * layout.size % align ≡ 0))
+          → HasFields shape
+          → WellShaped false shape
+    array_shaped count aligned has =
+        let shape = record (array_shape layout count) { align = align } in
+        let own = elements layout 0 count in
+        let fits : (k : ℕ) (fields : List Field)
+            → get_elem? shape.variants k ≡ some fields
+            → All (Fits shape.size align) fields =
+          elim [
+            | zero ↦ λ fields e.
+                subst (All (Fits shape.size align)) (some-injective own fields e)
+                  (elements_fit shape.size count 0 omega λ _. native.Nat.zero-mod layout.align)
+            | suc _ ↦ λ _ e. absurd cc
+          ] in
+        let suits : Suits shape = λ k fields found.
+          fields_suit shape.size align fields
+            (all_at (OfFields IsLayout) shape.variants k fields
+              (elements_hold IsLayout layout 0 count is, tt) found)
+            (fits k fields found) in
+        record {
+          modest = λ valid. (aligned valid).0;
+          size_aligned = λ valid. (aligned valid).1;
+          fits = fits;
+          suitable = hosted shape has suits (0, omega, refl);
+          suits = suits;
+          tag_is = inr (refl, λ _. refl);
+          writes = elim [
+            | zero ↦ λ fields e values.
+                ((elim count
+                      as (λ n.
+                        HaveValues (elements layout 0 n) → eqb n 0 || layout.inhabited ≡ true) [
+                          | zero ↦ λ _. refl
+                          | suc n ↦ λ each. grind_qf only each.0
+                        ])
+                    (subst HaveValues (sym (some-injective own fields e)) values),
+                  λ _. inr refl)
+            | suc _ ↦ λ _ e. absurd cc
+          ];
+        }
+
+  pub all_aligned : (layout : Layout)
+      → IsLayout layout
+      → (count : ℕ) → IsValidTarget D.target
+      → count * layout.size % layout.align ≡ 0
+  all_aligned layout is count valid = native.Nat.mod-eq-zero_of_dvd layout.align (
+      native.Nat.dvd-mul_left_of_dvd layout.align
+        (native.Nat.dvd_of_mod-eq-zero layout.align {n = layout.size}
+          (is.regular.size_aligned valid))
+        count)
+
+  pub lane_size : (ty : Ty) (count : ℕ)
+      → is_vector (scalar ty) count ≡ true
+      → IfAny (λ (layout : Layout). IsAlignment (count * layout.size)) (scalar_layout D.target ty)
+  lane_size ty count =
+      let lanes : native.Bool.ltb 0 count && eqb (Prim.Native.Nat.bit_and count (count - 1)) 0
+            ≡ true
+          → IsAlignment count =
+        λ h. has_one_bit count (grind_qf only h) (grind_qf only h) in
+      let word = word_alignment in
+      elim ty
+        as (λ ty.
+          is_vector (scalar ty) count ≡ true
+          → IfAny (λ (layout : Layout). IsAlignment (count * layout.size))
+              (scalar_layout D.target ty)) [
+                | Ty.unit ↦ λ h. absurd cc
+                | Ty.bool ↦ λ h. product_alignment (lanes h) align_1
+                | Ty.int own ↦ λ h. product_alignment (lanes h) (int_alignment own)
+                | Ty.float format ↦
+                    λ h. product_alignment (lanes h) (int_alignment (bits_type format))
+                | Ty.maybe_nan format ↦
+                    λ h. product_alignment (lanes h) (int_alignment (bits_type format))
+                | Ty.raw_pointer ↦ λ h. product_alignment (lanes h) word
+                | Ty.non_null ↦ λ h. product_alignment (lanes h) word
+                | _ ↦ λ _. tt
+              ]
+
+  -- ---- Structs and enums
+
+  usable_size : (shape : Shape) → is_usable shape ≡ true → shape.size % shape.align ≡ 0
+  usable_size _ usable = grind_qf only usable
+
+  usable_fits : (shape : Shape)
+      → is_usable shape ≡ true
+      → (k : ℕ) (fields : List Field) → get_elem? shape.variants k ≡ some fields
+      → All (Fits shape.size shape.align) fields
+  usable_fits shape usable k fields found =
+      let own =
+        holds_below (variant_fits shape) (length shape.variants) k (grind_qf only usable)
+          (index_in_bounds shape.variants k fields found) in
+      let test = λ (o : Option (List Field)). elim o as (λ _. Bool) [
+        | some it ↦
+            all (field_fits shape) it
+            && (are_ascending 0 it || are_apart it)
+            && is_recognized shape k it (tag_of_variant shape k)
+        | none ↦ true
+      ] in
+      let passes : test (some fields) ≡ true = ap test (sym found) ∙ own in
+      all_weaken (λ field. field_fits shape field ≡ true) (Fits shape.size shape.align)
+        (λ field h. (grind_qf only h,
+          λ _ a aligned.
+            sum_aligned field.layout.align a field.offset
+              (multiple_of_multiple a field.layout.align shape.align (grind_qf only h) aligned)
+              (grind_qf only h)))
+        fields (all_passed (field_fits shape) fields (grind_qf only passes))
+
+  none_is_empty : (fields : List Field)
+      → HaveValues fields
+      → any (λ (extent : Extent). not extent.inhabited) (map extent_of (layouts_in fields)) ≡ false
+  none_is_empty [] _ = refl
+  none_is_empty (_ ∷ rest) each = λ j. not (each.0 j) || none_is_empty rest each.1 j
+
+  no_tags : (tag_of : Case → Option ℕ)
+      → ((case : Case) → tag_of case ≡ none)
+      → (n : ℕ) (otherwise : Option ℕ) (cases : List Case) (first : ℕ)
+      → index_of_tag n first (map tag_of cases) otherwise ≡ otherwise
+  no_tags _ _ _ _ [] _ = refl
+  no_tags tag_of h n otherwise (case ∷ rest) first = λ j.
+      cond (is_number n (h case j)) (some first) (no_tags tag_of h n otherwise rest (first + 1) j)
+
+  of_cases : (P : List Extent → Type 0) (repr : Repr) (variants : List (List Extent)) (first : ℕ)
+      → All P variants
+      → All (λ (case : Case). P case.extents) (cases_from repr first variants)
+  of_cases _ _ [] _ _ = tt
+  of_cases P repr (_ ∷ rest) first each = (each.0, of_cases P repr rest (first + 1) each.1)
+
+  -- Packing lowers an alignment to the packing's, which keeps what the two have in common.
+  capped_one : (P : ℕ → Type 0) (pack : Option ℕ)
+      → ((most : ℕ) → pack ≡ some most → P (max 1 most))
+      → (extent : Extent) → P extent.align → P (capped pack extent).align
+  capped_one _ none _ _ p = p
+  capped_one P (some most) bound extent p =
+      smaller_of P extent.align (max 1 most) p (bound most refl)
+
+  capped_each : (P : ℕ → Type 0) (pack : Option ℕ)
+      → ((most : ℕ) → pack ≡ some most → P (max 1 most))
+      → (extents : List Extent)
+      → All (λ (extent : Extent). P extent.align) extents
+      → All (λ (extent : Extent). P extent.align) (map (capped pack) extents)
+  capped_each _ _ _ [] _ = tt
+  capped_each P pack bound (extent ∷ rest) each =
+      (capped_one P pack bound extent each.0, capped_each P pack bound rest each.1)
+
+  capped_variants : (P : ℕ → Type 0) (pack : Option ℕ)
+      → ((most : ℕ) → pack ≡ some most → P (max 1 most))
+      → (variants : List (List Extent))
+      → All (All λ (extent : Extent). P extent.align) variants
+      → All (All λ (extent : Extent). P extent.align) (map (map (capped pack)) variants)
+  capped_variants _ _ _ [] _ = tt
+  capped_variants P pack bound (extents ∷ rest) each =
+      (capped_each P pack bound extents each.0, capped_variants P pack bound rest each.1)
+
+  -- A union is always inhabited, and another type is if one of its variants is.
+  inhabited_by_form : (form : Form) (test : Bool)
+      → test ≡ true
+      → elim form [ | overlaid ↦ true | _ ↦ test ] ≡ true
+  inhabited_by_form rust _ h = h
+  inhabited_by_form c_payloads _ h = h
+  inhabited_by_form overlaid _ _ = refl
+
+  abbrev pub arranged : Repr → List (List Layout) → Shape
+  arranged repr layouts = arranged_shape D.target repr layouts
+
+  -- Where a packed type has a niche, its fields' niches are where a tag can be read.
+  abbrev pub PackedNiches : Repr → List (List Layout) → Type 0
+  PackedNiches repr layouts =
+      (most : ℕ) → repr.pack ≡ some most → PacksSuit
+      → (k : ℕ) (fields : List Field)
+      → get_elem? (arranged repr layouts).variants k ≡ some fields
+      → All
+          (λ (field : Field).
+            NicheAligned (arranged repr layouts).align (field_niche field).bytes)
+          fields
+
+  -- The fields' niches suit the shape: they keep their layouts unless the type is packed.
+  shape_suits : (repr : Repr) (layouts : List (List Layout))
+      → All (All IsLayout) layouts
+      → HasFields (arranged repr layouts)
+      → ((k : ℕ) (fields : List Field)
+          → get_elem? (arranged repr layouts).variants k ≡ some fields
+          → All (Fits (arranged repr layouts).size (arranged repr layouts).align) fields)
+      → PackedNiches repr layouts
+      → map layouts_in (arranged repr layouts).variants
+        ≡ map (map (capped_layout repr.pack)) layouts
+      → (pack : Option ℕ) → repr.pack ≡ pack → Suits (arranged repr layouts)
+  shape_suits repr layouts each has fits _ kept none unpacked k fields found =
+      let shape = arranged repr layouts in
+      let laid : All (OfFields IsLayout) shape.variants =
+        of_layouts_in IsLayout shape.variants
+          (subst (All (All IsLayout))
+            (sym (uncapped layouts)
+              ∙ ap (λ pack. map (map (capped_layout pack)) layouts) (sym unpacked)
+              ∙ sym kept)
+            each) in
+      fields_suit shape.size shape.align fields (all_at _ shape.variants k fields laid found)
+        (fits k fields found)
+  shape_suits repr layouts _ has _ packed _ (some most) is_packed k fields found =
+      let shape = arranged repr layouts in
+      niches_suit shape.align fields
+        (all_weaken _ (SuitsField shape.align) (λ field it. (it.0, it.1.1.harmless)) fields
+          (all_both _ _ fields
+            (all_under PacksSuit _ fields λ packs. packed most is_packed packs k fields found)
+            (all_at _ shape.variants k fields has.layouts found)))
+
+  -- A packed type's niche may lie where no aligned read reaches, so `PacksSuit` says it doesn't.
+  pub instance_shaped : (repr : Repr) (layouts : List (List Layout))
+      → All (All IsLayout) layouts
+      → IsModest repr.align
+      → ((most : ℕ) → repr.pack ≡ some most → IsValidTarget D.target → IsModest (max 1 most))
+      → PackedNiches repr layouts
+      → is_usable (arranged repr layouts) ≡ true
+      → HasFields (arranged repr layouts)
+      → WellShaped (is_overlaid repr) (arranged repr layouts)
+  instance_shaped repr layouts each asked packing packed usable has =
+      let shape = arranged repr layouts in
+      let extents = map (map extent_of) layouts in
+      let inputs = map (map (capped repr.pack)) extents in
+      let laid = map (map (capped_layout repr.pack)) layouts in
+      let cases = cases_from repr 0 inputs in
+      let count = length shape.variants in
+      let plan = form_plan D.target cases count repr.form repr.tag in
+      let kept : map layouts_in shape.variants ≡ laid = arranged_kept repr plan.start layouts in
+      let counted : length inputs ≡ length shape.variants =
+        mapped_length (map (capped repr.pack)) extents
+        ∙ mapped_length (map extent_of) layouts
+        ∙ sym (mapped_length (map (capped_layout repr.pack)) layouts)
+        ∙ ap length (sym kept)
+        ∙ mapped_length layouts_in shape.variants in
+      let good =
+        form_is_good D.target cases count
+          (cases_numbered repr count inputs 0 (omega only counted)) repr.form repr.tag in
+      let fits = usable_fits shape usable in
+      let suits = shape_suits repr layouts each has fits packed kept repr.pack refl in
+      let of_extents =
+        λ (P : ℕ → Type 0) (h : (layout : Layout) → IsLayout layout → P layout.align).
+          all_mapped (map extent_of) (All IsLayout) (All λ (extent : Extent). P extent.align)
+            (all_mapped extent_of IsLayout (λ (extent : Extent). P extent.align) h) layouts each in
+      let of_inputs =
+        λ (P : ℕ → Type 0) (valid : IsValidTarget D.target)
+          (bound : (most : ℕ) → repr.pack ≡ some most → P (max 1 most))
+          (h : (layout : Layout) → IsLayout layout → P layout.align).
+          capped_variants P repr.pack bound extents (of_extents P h) in
+      let parts = λ (valid : IsValidTarget D.target).
+        cases_align_of IsModest repr modest_1 asked D.target inputs
+          (of_inputs IsModest valid (λ most p. packing most p valid) λ _ is. is.modest valid) in
+      let (modest, suitable, tag_is) =
+        elim good.kind
+          as (λ _.
+            (IsValidTarget D.target → IsModest shape.align)
+            × IsSuitable shape.align shape.niche
+            × TagIsNiche shape) [
+              | no_tag empty untagged align source ↦ (λ valid. subst IsModest align (parts valid),
+                  elim source [
+                    | inl absent ↦
+                        subst (IsSuitable shape.align) absent (no_niche_suits shape.align)
+                    | inr host ↦ hosted shape has suits host
+                  ],
+                  inr (empty, λ n. no_tags plan.tag_of untagged n plan.untagged cases 0))
+              | in_front size bounds same first align sized ↦
+                  let aligned = λ (valid : IsValidTarget D.target). sized (
+                    of_cases (All λ (extent : Extent). IsAlignment extent.align) repr inputs 0
+                      (of_inputs IsAlignment valid (λ most p. (packing most p valid).0)
+                        λ _ is. (is.modest valid).0)) in
+                  let own = λ (valid : IsValidTarget D.target).
+                    modest_int size (aligned valid) bounds.1 valid in
+                  let modest = λ (valid : IsValidTarget D.target).
+                    larger_of IsModest (int_align D.target size) (cases_align D.target cases)
+                      (own valid) (parts valid) in
+                  (λ valid. subst IsModest align (modest valid),
+                    (λ _.
+                        subst (NicheAligned shape.align) first λ valid a h.
+                          tag_of_size size a valid (aligned valid) (
+                            less_aligned a (own valid).0 (modest valid).0
+                              (native.Nat.le-max_left _ _) (ap (λ n. a % n) align ∙ h)),
+                      λ empty.
+                        absurd (omega only (bounds.0, ap (λ (r : Range). r.size) first ∙ empty))),
+                    inl same)
+              | in_a_niche same align host ↦ (λ valid. subst IsModest align (parts valid),
+                  hosted shape has suits host, inl same)
+            ] in
+      record {
+        modest = modest;
+        size_aligned = λ _. usable_size shape usable;
+        fits = fits;
+        suitable = suitable;
+        suits = suits;
+        tag_is = tag_is;
+        writes = λ k fields found values.
+            let own = map extent_of (layouts_in fields) in
+            let at_input : get_elem? inputs k ≡ some own =
+              ap (λ list. get_elem? list k) (capped_extents repr.pack layouts)
+              ∙ mapped_at (map extent_of) laid k (layouts_in fields) (
+                  ap (λ list. get_elem? list k) (sym kept)
+                  ∙ mapped_at layouts_in shape.variants k fields found) in
+            let (index, is_k, at) = case_at repr inputs 0 k own at_input in
+            let case = case_of repr index own in
+            (inhabited_by_form repr.form (not (all has_no_values cases))
+                (not_all has_no_values cases k case at (none_is_empty fields values)),
+              λ flat. elim (good.writes flat case (k, at) (none_is_empty fields values)) [
+                | inl tagged ↦ inl (
+                    ap (λ (o : Option (Option ℕ)). is_some (bind o λ tag. tag))
+                      (mapped_at plan.tag_of cases k case at)
+                    ∙ tagged)
+                | inr untagged ↦ inr (untagged ∙ λ j. some ((is_k ∙ native.Nat.zero-add k) j))
+              ]);
+      }

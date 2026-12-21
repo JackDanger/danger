@@ -1,0 +1,542 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The process claims its stack and fills in its pointers, and is then ready for MIR to begin.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, HasFragment, Label, Placement
+from Rattle.assembler.specs.Follows use AllPass, Chip, Follows, HasCode, core_of
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+use Rattle.assembler.specs.Lemmas.Running
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.assembler.types use R14, R15, Rax, Rbx, Rsp
+from Rattle.object.types use
+    symbol-Runtime as Runtime, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Inputs use bounds_symbol
+from Rattle.runtime.specs.Launch use StartCode, UsesMemory, max_stack
+from Rattle.runtime.specs.Object use breakpoint, ignore_action
+from Rattle.runtime.specs.Routines use CallsMain
+from Rattle.runtime_theory.specs.Built use
+    first_local, locals_start, region_size_for, settings_address
+from Rattle.runtime_theory.specs.Lemmas.Asking use shows_resumed
+from Rattle.runtime_theory.specs.Lemmas.Bounds use Bounds, beside_bounds, with_bounds
+from Rattle.runtime_theory.specs.Lemmas.Bridge use
+    AreBytes, At, Changes, Implies, before_run, load_is_long, shows_itself, still_bytes
+from Rattle.runtime_theory.specs.Lemmas.Claiming use
+    AfterProbe, HasSize, IsAsking, IsMeasuring, IsOverflow, IsProbing, IsTrying, Loop, accepts,
+    finds_top, picks_most, picks_sizes, probe_for, probes, retries, top_above, usual_size
+from Rattle.runtime_theory.specs.Lemmas.Environment use HasStrings
+from Rattle.runtime_theory.specs.Lemmas.Regions use IsOnStack, Stack
+from Rattle.runtime_theory.specs.Lemmas.Requests use Goal, resume
+from Rattle.runtime_theory.specs.Lemmas.Runs use Runs, Site
+from Rattle.runtime_theory.specs.Lemmas.Start use
+    Entry, HasEntries, HasRecorded, IsReady, Space, filled_in, gets_ready, ignore_words,
+    load_address, runs_start, told_bytes, with_settings
+from Rattle.runtime_theory.specs.Lemmas.Threads use site_of
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Lookup use HasLookedUp, may_record
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Page use CanLookUp
+from Rattle.runtime_theory.specs.Lemmas.Words use sign_of
+from Rattle.runtime_theory.specs.Linux use
+    IsLinux, Names, to_claim_stack, to_read_limit, to_read_memory
+from RattleBehavior.Budget use RuntimeConfig, bytes_for, thread_size
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Buffers use lets_read, lets_write
+from RattleThreads.Build use Region
+from RattleThreads.Kernel use memory_size, stack_limit
+from RattleThreads.Machine use Host, stack_above, with_bytes
+from RattleThreads.Start use
+    AreFree, HasAnswer, Prepares, asks_for_size, asks_for_stack, gives_up, has_prepared,
+    prepares_more, rights_with
+from native.List use get_or, replicate
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+has_error : (word error : ℕ)
+    → word < 2 ^ 64
+    → from_bits i64 word ≡ negsuc error
+    → word ≡ 2 ^ 64 - (error + 1)
+has_error _ _ is_word same = grind_qf
+
+abbrev pub main_region : Linked → Space → Region
+main_region linked it = record {
+  stack = it.stack;
+  locals = locals_start linked;
+  first_local = first_local linked;
+}
+
+abbrev pub main_stack : Linked → (reserve : ℕ) → Space → Stack
+main_stack linked reserve it = record {
+  base = it.stack.start;
+  reserve = reserve;
+  top = end_of it.stack;
+  locals = first_local linked;
+}
+
+-- Memory once the stack is claimed and the settings are filled in.
+abbrev pub launched_ram : Linked → Space → (ram : ℕ → ℕ) (address : ℕ) → ℕ
+launched_ram linked it ram =
+    let at = settings_address linked in
+    with_settings at it
+      (with_bytes it.stack it.on_stack (with_bytes (range at 112) (told_bytes it) ram))
+
+pub region_is_allowed : (config : RuntimeConfig) (default least asked : ℕ)
+    → (least + 4095) / 4096 * 4096 ≤ config.thread_overhead
+    → (default ≤ config.stack_size) × (config.stack_size ≤ 2 ^ 46) × (least ≤ 2 ^ 45)
+    → let size = region_size_for default least asked in
+      ((size % 4096 ≡ 0) × least ≤ size)
+      × bytes_for size ≤ thread_size config asked
+      × (bytes_for size ≡ 0 → bytes_for (asked + config.thread_overhead) ≡ 0)
+region_is_allowed _ _ _ _ covers fits =
+    ((omega, omega), grind_qf only (covers, fits), λ is_huge. grind_qf only (covers, fits, is_huge))
+
+mod _ (chip : Chip) (abi : Running.Abi chip) (host : Host (processor_of chip abi)) (linked : Linked)
+    (main : Symbol) (Fills : Fragment) (default tables reserve : ℕ) (loaded : ℕ → ℕ)
+    (bounds : Bounds) (IsClock : (address : ℕ) → Type 0) where
+  abbrev pub ram : ℕ → ℕ
+  ram = with_bounds (linked.address bounds_symbol) bounds loaded
+
+  abbrev pub is_only_read : (address : ℕ) → Bool
+  is_only_read address = host.is_loaded address && not (host.is_loaded_writable address)
+
+  abbrev pub HoldsClock : (bytes : ℕ → ℕ) → Type 0
+  HoldsClock bytes = IsClock (load 8 (settings_address linked + 24) bytes)
+
+  -- What the start code needs of the executable as Linux loaded it.
+  pub record CanStart (registers : chip.Registers) : Type 0 where
+    pub follows : Follows chip
+    pub is_linux : IsLinux chip abi host.kernel host.image
+    pub has_code : HasCode host.image linked
+    pub has_bytes : (address n : ℕ) → host.image.bytes address ≡ some n → n < 256
+    pub are_bytes : AreBytes loaded
+    pub has_clock : Bool
+    pub start :
+        HasFragment linked
+          (linked.address (Symbols.Runtime Runtime.Start))
+          (StartCode has_clock main default tables (pos reserve) Fills)
+    pub is_at : chip.program_counter registers ≡ linked.address (Symbols.Runtime Runtime.Start)
+    pub overflow :
+        HasText linked.text (linked.address (Symbols.Runtime Runtime.Overflow)) breakpoint.bytes
+    pub action :
+        HasText linked.text
+          (linked.address (Symbols.Runtime Runtime.IgnoreAction))
+          ignore_action.bytes
+    pub text_is_loaded : (address n : ℕ)
+        → linked.text address ≡ some n
+        → (0 < address) × (host.is_loaded address ≡ true)
+    pub has_settings :
+        AllPass host.is_loaded (range (settings_address linked) 112)
+        × AllPass host.is_loaded_writable (range (settings_address linked) 112)
+    pub has_bounds : AllPass host.is_loaded_writable (range (linked.address bounds_symbol) 48)
+    pub has_sizes : (reserve < 2 ^ 31) × (0 < settings_address linked)
+    pub end : ℕ
+    pub has_strings : HasStrings host.is_loaded loaded (chip.register registers Rsp) bounds end
+    pub has_room :
+        (end_of host.stack_room ≡ chip.register registers Rsp)
+        × (0 < host.stack_room.start)
+        × (host.stack_room.start + min host.stack_limit max_stack / 4096 * 4096 ≤ top_above end)
+        × (end_of host.stack_room ≤ top_above end)
+        × IsUserAddress (end_of host.stack_room)
+    pub can_look_up : CanLookUp is_only_read loaded IsClock (chip.register registers Rsp)
+    pub if_no_clock : has_clock ≡ false → (address : ℕ) → IsClock address
+
+  -- What the start code has checked by the time it has a stack.
+  pub record IsClaimed (space : Space) : Type 0 where
+    pub has_tables : (settings_address linked + 128 ≡ space.start) × (tables ≡ space.table_size)
+    pub has_size : space.stack_size ≤ usual_size host.stack_limit default
+    pub has_stack :
+        4096 ≤ space.stack.start
+        × reserve + 16 ≤ space.stack.size
+        × (end_of space.stack ≡ end_of host.stack_room)
+    pub is_free : AreFree host space.stack space.on_stack
+    pub holds_clock : HoldsClock space.told
+
+  -- MIR can begin with this memory.
+  pub record IsFinal (Then : Range → Cpu chip.Registers → Type 0) (space : Space) (final : ℕ → ℕ)
+      : Type 0 where
+    pub are_bytes : AreBytes final
+    pub is_prepared : (at : Placement) (to : ℕ) (registers : chip.Registers)
+        → let cpu : Cpu chip.Registers = record { registers = registers; bytes = final } in
+          at.image ≡ linked
+          → CallsMain main at (chip.program_counter registers) to
+          → IsOnStack linked (main_stack linked reserve space) (core_of chip cpu)
+          → Then space.stack cpu
+
+  -- What it needs from then on.
+  pub record CanFinish (Then : Range → Cpu chip.Registers → Type 0) (space : Space) : Type 0 where
+    pub entries : List Entry
+    pub listed :
+        HasEntries linked host.is_loaded host.is_loaded_writable
+          (launched_ram linked space ram)
+          entries
+    pub fills : (at : Placement) (from to : ℕ) (s : Core)
+        → at.image ≡ linked
+        → Fills at from to
+        → IsOnStack linked (main_stack linked reserve space) s
+        → s.bytes ≡ filled_in (load_address linked) entries (launched_ram linked space ram)
+        → ((t : Core)
+            → IsOnStack linked (main_stack linked reserve space) t
+            → IsFinal Then space t.bytes
+            → At chip (Prepares host Then (some space.stack)) to t)
+        → At chip (Prepares host Then (some space.stack)) from s
+
+  mod _ {first : chip.Registers} (can : CanStart first)
+      (Then : Range → Cpu chip.Registers → Type 0) where
+    abbrev site : Site
+    site = site_of host.image can.has_code can.start
+
+    abbrev Safe : (given : Option Range) → Cpu chip.Registers → Type 0
+    Safe = Prepares host Then
+
+    runs_safely :
+        {readable writable : ℕ → Bool} {Next : Goal} {pc : ℕ} {s : Core} (given : Option Range)
+        → Implies readable host.is_loaded
+        → Implies writable host.is_loaded_writable
+        → Runs host.image readable writable Next pc s
+        → AreBytes s.bytes
+        → ((end : ℕ) (last : Core)
+            → Next end last
+            → Changes writable s.bytes last.bytes
+            → At chip (Safe given) end last)
+        → At chip (Safe given) pc s
+    runs_safely {readable} {writable} given may_read may_write =
+        before_run can.follows host.image can.has_bytes readable writable
+          (lets_read (rights_with host given)) (lets_write (rights_with host given))
+          (λ address wanted. rw (may_read address wanted))
+          (λ address wanted. rw (may_write address wanted)) (Safe given)
+          λ _ may_run next. prepares_more may_run next
+
+    at_overflow :
+        (given : Option Range) (pc : ℕ) (s : Core) → IsOverflow site pc → At chip (Safe given) pc s
+    at_overflow _ _ _ is_overflow registers shows = gives_up (
+        can.is_linux.overflows registers _ linked can.has_code can.overflow
+          (shows.is_at ∙ is_overflow))
+
+    abbrev rsp : ℕ
+    rsp = chip.register first Rsp
+
+    abbrev top : ℕ
+    top = top_above can.end
+
+    abbrev most : ℕ
+    most = min host.stack_limit max_stack
+
+    mod _ (space : Space) (claimed : IsClaimed space) (rest : CanFinish Then space) where
+      abbrev stack : Stack
+      stack = main_stack linked reserve space
+
+      sets_up : (pc : ℕ) (s : Core) {final : ℕ → ℕ}
+          → IsFinal Then space final
+          → IsReady site main stack final pc s
+          → At chip (Safe (some space.stack)) pc s
+      unfolding replicate
+      sets_up pc _ is_final request waiting shows =
+          let action = linked.address (Symbols.Runtime Runtime.IgnoreAction) in
+          let has_action : (address : ℕ)
+              → (action ≤ address) × (address < action + 32)
+              → (0 < address) × (host.is_loaded address ≡ true) =
+            λ address inside.
+              let same : action + (address - action) ≡ address = omega only inside in
+              can.text_is_loaded address _
+                (rw same at (can.action.byte (address - action) (omega only inside))) in
+          has_prepared (range action 32)
+            (λ address inside. (has_action address (grind_qf only inside)).1)
+            (can.is_linux.ignores waiting pc action linked request.call shows.is_at
+              (subst⁻¹ (Names (ignore_words action)) shows.register request.names)
+              (has_action action omega).0 can.has_code can.action)
+            λ after resumes.
+              let (is_next, _, keeps) =
+                can.is_linux.resumes waiting after pc _ request.call shows.is_at resumes in
+              inl (refl,
+                subst⁻¹ (λ bytes. Then space.stack (record { registers = after; bytes = bytes }))
+                  request.has_bytes
+                  (is_final.is_prepared site.at request.to after refl (rw is_next request.code) (
+                    rw (keeps Rbx refl, keeps Rsp refl, keeps R15 refl, keeps R14 refl,
+                        shows.register)
+                      request.on_stack)))
+
+      fills : (pc : ℕ) (s : Core)
+          → AreBytes s.bytes
+          → HasRecorded site main Fills reserve
+              [ stack.base, rsp ]
+              (launched_ram linked space ram)
+              pc s
+          → At chip (Safe (some space.stack)) pc s
+      fills _ s are_bytes it =
+          let runs =
+            (runs_start site main Fills host.is_loaded host.is_loaded_writable s rest.entries stack
+                (rw it.has_bytes rest.listed)
+                (it.keeps
+                  ∙ ap (λ top. [ stack.base, top ]) (omega only (claimed.has_stack, can.has_room)))
+                refl (omega only (claimed.has_stack, can.has_room))).from
+              it.code in
+          runs_safely _ (λ _ may. may) (λ _ may. may) runs are_bytes
+            λ end last entered _.
+              rest.fills site.at end _ last refl entered.code.first entered.on_stack
+                (rw it.has_bytes at entered.has_bytes)
+                λ t on_stack is_final.
+                  runs_safely _ (λ _ never. cc only never) (λ _ never. cc only never)
+                    ((gets_ready site main stack t on_stack).from entered.code.rest)
+                    is_final.are_bytes λ next u ready _. sets_up next u is_final ready
+
+    mod _ (finishes : (space : Space) → IsClaimed space → CanFinish Then space) (told : ℕ → ℕ)
+        (is_told : HasAnswer host memory_size (settings_address linked) ram told)
+        (holds_clock : HoldsClock told) (is_low : top < 2 ^ 48)
+        (loop : Loop site main Fills default tables reserve rsp top)
+        (is_usual : loop.others ≤ usual_size host.stack_limit default) where
+      abbrev Trying : (size : ℕ) → Goal
+      Trying = IsTrying site main Fills default tables reserve rsp top loop
+
+      is_granted : (size : ℕ) (bytes : ℕ → ℕ) (pc to : ℕ) (s : Core)
+          → let probe = probe_for top size in
+            let pages = stack_above host probe in
+            probe + 4096 + reserve + 16 ≤ rsp
+            → AreFree host pages bytes
+            → s.bytes ≡ with_bytes pages bytes told
+            → AfterProbe site main Fills default tables reserve rsp top loop.again loop.claimed
+                loop.failed site.at pc to
+            → HasSize site main Fills default tables reserve rsp top loop size s
+            → (s.register Rbx ≡ probe + 4096) × (s.register Rax ≡ 2 ^ 64 - 22)
+            → At chip (Safe (some pages)) pc s
+      is_granted size bytes pc _ s fits free has_bytes code has words =
+          let at = settings_address linked in
+          let space : Space = record {
+            start = at + 128;
+            table_size = tables;
+            stack_size = min size loop.others;
+            stack = stack_above host (probe_for top size);
+            on_stack = bytes;
+            told = told;
+          } in
+          let is_base : s.register Rbx ≡ space.stack.start = omega only words.0 in
+          let claimed : IsClaimed space = record {
+            has_tables = (refl, refl);
+            has_size = omega only is_usual;
+            has_stack = omega only (fits, can.has_room.0);
+            is_free = free;
+            holds_clock = holds_clock;
+          } in
+          let are_bytes : AreBytes s.bytes =
+            rw has_bytes λ address. grind_qf only (free address, is_told.has_bytes address) in
+          let launched : with_settings at space s.bytes ≡ launched_ram linked space ram =
+            ap (with_settings at space) (
+              has_bytes
+              ∙ fun_ext λ address.
+                grind_qf only (is_told.keeps_rest address, is_told.has_bytes address)) in
+          let runs =
+            (accepts site main Fills default tables reserve rsp top loop size
+                (in_range (range at 112)) s space
+                (record {
+                  each = λ _ above below. grind_qf only (above, below);
+                  is_low = can.has_settings.0.is_low;
+                })
+                (refl, refl, refl) has words.1).from
+              code in
+          runs_safely _ (λ address inside. grind_qf only (inside, can.has_settings.0.each address))
+            (λ address inside. grind_qf only (inside, can.has_settings.1.each address)) runs
+            are_bytes
+            λ end last request changes.
+              fills space claimed (finishes space claimed) end last
+                (still_bytes _ s.bytes last.bytes changes are_bytes)
+                (rw (launched, is_base, has.2) at request)
+
+      asks : (size pc : ℕ) (s : Core)
+          → size ≤ most
+          → s.bytes ≡ told
+          → IsProbing site main Fills default tables reserve rsp top loop size pc s
+          → ((smaller end : ℕ) (last : Core)
+              → smaller < size
+              → last.bytes ≡ told
+              → Trying smaller end last
+              → At chip (Safe none) end last)
+          → At chip (Safe none) pc s
+      asks size pc s is_less has_bytes request again waiting shows =
+          let probe = probe_for top size in
+          let bounds : host.stack_room.start ≤ probe × 0 < size =
+            omega only (is_less, can.has_room, request.has_room) in
+          let resumed = λ (after : Cpu chip.Registers).
+            resume (chip.register after.registers Rax) (core_of chip after) s in
+          asks_for_stack probe
+            (can.is_linux.serves waiting pc _ _ request.call shows.is_at
+              (subst⁻¹ (Names [ 14, 3, probe, 0, 8 ]) shows.register request.names)
+              (to_claim_stack (omega only (bounds.0, can.has_room.1))))
+            (grind_qf only (bounds.0, request.has_room, can.has_room.0))
+            (λ after resumes.
+              let cpu : Cpu chip.Registers = record { registers = after; bytes = s.bytes } in
+              let (is_next, has_result, keeps) =
+                can.is_linux.resumes waiting after pc _ request.call shows.is_at resumes in
+              runs_safely _ (λ _ never. cc only never) (λ _ never. cc only never)
+                ((retries site main Fills default tables reserve rsp top loop size (resumed cpu)
+                    request.has_size
+                    (has_error _ 13 (can.follows.are_words after Rax) has_result)).from
+                  request.code)
+                (rw has_bytes is_told.has_bytes)
+                (λ end last (smaller, is_half, trying) changes.
+                  again smaller end last (omega only (is_half, bounds.1))
+                    (fun_ext (λ address. grind_qf only (changes address)) ∙ has_bytes) trying)
+                after (shows_resumed cpu can.follows shows is_next keeps))
+            λ bytes after free resumes.
+              let pages = stack_above host probe in
+              let cpu : Cpu chip.Registers = record {
+                registers = after;
+                bytes = with_bytes pages bytes s.bytes;
+              } in
+              let (is_next, has_result, keeps) =
+                can.is_linux.resumes waiting after pc _ request.call shows.is_at resumes in
+              is_granted size bytes _ request.to (resumed cpu) request.has_room free
+                (ap (with_bytes pages bytes) has_bytes) request.code request.has_size
+                (request.has_base, has_error _ 21 (can.follows.are_words after Rax) has_result)
+                after (shows_resumed cpu can.follows shows is_next keeps)
+
+      tries : (bound size pc : ℕ) (s : Core)
+          → (size < bound) × (size ≤ most)
+          → s.bytes ≡ told
+          → Trying size pc s
+          → At chip (Safe none) pc s
+      tries zero _ _ _ never _ _ = absurd (omega only never)
+      tries (suc bound) size _ s sizes has_bytes (is_at, has) =
+          let runs =
+            (probes site main Fills default tables reserve rsp top loop size s has
+                (omega only (sizes, can.has_room), is_low, can.has_sizes.0)).from
+              loop.code in
+          runs_safely none (λ _ never. cc only never) (λ _ never. cc only never)
+            (rw (← is_at) at runs) (rw has_bytes is_told.has_bytes)
+            λ end last done changes. elim done [
+              | inl is_overflow ↦ at_overflow none end last is_overflow
+              | inr request ↦
+                  asks size end last sizes.1
+                    (fun_ext (λ address. grind_qf only (changes address)) ∙ has_bytes) request
+                    λ smaller next later is_less.
+                      tries bound smaller next later (omega only (is_less, sizes))
+            ]
+
+    mod _ (finishes : (space : Space) → IsClaimed space → CanFinish Then space) where
+      learns_limit : (pc : ℕ) (s : Core)
+          → HasAnswer host memory_size (settings_address linked) ram s.bytes
+          → HoldsClock s.bytes
+          → top < 2 ^ 48
+          → IsAsking site main Fills default tables reserve rsp top pc s
+          → At chip (Safe none) pc s
+      learns_limit pc s was_told held is_low request waiting shows =
+          let at = settings_address linked in
+          asks_for_size stack_limit at
+            (λ address inside. grind_qf only (inside, can.has_settings.1.each address))
+            (can.is_linux.serves waiting pc _ _ request.call shows.is_at
+              (subst⁻¹ (Names [ 97, 3, at ]) shows.register request.names)
+              (to_read_limit can.has_sizes.1))
+            λ after resumes has_limit.
+              let (is_next, has_result, keeps) =
+                can.is_linux.resumes waiting after.registers pc _ request.call shows.is_at
+                  resumes in
+              let now = resume (chip.register after.registers Rax) (core_of chip after) s in
+              let runs =
+                (picks_sizes site main Fills default tables reserve rsp top request.failed
+                    host.is_loaded now host.stack_limit can.has_settings.0
+                    (load_is_long after.bytes at has_limit.has_bytes ∙ has_limit.is_answer)
+                    ((sign_of _ (can.follows.are_words after.registers Rax) _ has_result).0,
+                      ap (λ words. get_or words 2 0) request.names)
+                    request.has_words request.has_sizes).from
+                  request.code in
+              let is_told : HasAnswer host memory_size at ram after.bytes = record {
+                is_answer = tt;
+                keeps_rest = λ address outside.
+                    has_limit.keeps_rest address (grind_qf only outside)
+                    ∙ was_told.keeps_rest address outside;
+                has_bytes = has_limit.has_bytes;
+              } in
+              let holds : HoldsClock after.bytes =
+                subst⁻¹ IsClock
+                  (load_cong 8 (at + 24) (at + 24) s.bytes after.bytes
+                    λ i _. rw (has_limit.keeps_rest (at + 24 + i) (grind_qf only tt)))
+                  held in
+              runs_safely none (λ _ it. it) (λ _ never. cc only never) runs has_limit.has_bytes
+                (λ end last (loop, is_usual, trying) changes.
+                  tries finishes after.bytes is_told holds is_low loop is_usual (suc most) _ end
+                    last (omega only request.has_sizes)
+                    (fun_ext λ address. grind_qf only (changes address)) trying)
+                after.registers (shows_resumed after can.follows shows is_next keeps)
+
+      uses_memory : (failed : Label) (pc : ℕ) (s : Core)
+          → HasAnswer host memory_size (settings_address linked) ram s.bytes
+          → top < 2 ^ 48
+          → HasLookedUp site IsClock
+              (UsesMemory main default tables (pos reserve) Fills failed)
+              top rsp pc s
+          → At chip (Safe none) pc s
+      uses_memory failed _ s is_told is_low it =
+          let runs =
+            (picks_most site main Fills default tables reserve rsp top failed host.is_loaded s
+                can.has_settings.0 it.has_settings it.has_words).from
+              it.code in
+          runs_safely none (λ _ may. may) (λ _ never. cc only never) runs is_told.has_bytes
+            λ end last asking changes.
+              let same : last.bytes ≡ s.bytes =
+                fun_ext λ address. grind_qf only (changes address) in
+              learns_limit end last (rw same is_told) (rw same it.holds_clock) is_low asking
+
+      learns_memory : (pc : ℕ) (s : Core)
+          → s.bytes ≡ ram
+          → IsMeasuring site main Fills default tables reserve rsp top can.has_clock pc s
+          → At chip (Safe none) pc s
+      learns_memory pc s has_bytes request waiting shows =
+          let at = settings_address linked in
+          asks_for_size memory_size at
+            (λ address inside. grind_qf only (inside, can.has_settings.1.each address))
+            (can.is_linux.serves waiting pc _ _ request.call shows.is_at
+              (subst⁻¹ (Names [ 99, at ]) shows.register request.names)
+              (to_read_memory can.has_sizes.1))
+            λ after resumes is_told.
+              let (is_next, _, keeps) =
+                can.is_linux.resumes waiting after.registers pc _ request.call shows.is_at
+                  resumes in
+              let now = resume (chip.register after.registers Rax) (core_of chip after) s in
+              let settings = in_range (range at 112) in
+              let runs =
+                (may_record site IsClock host.is_loaded settings now can.has_clock can.can_look_up
+                    (λ _ it. grind_qf only it)
+                    (λ address is_fixed.
+                      is_told.keeps_rest address
+                        (grind_qf only (is_fixed, can.has_settings.1.each address))
+                      ∙ ap (λ (bytes : ℕ → ℕ). bytes address) has_bytes
+                      ∙ beside_bounds (linked.address bounds_symbol) bounds loaded address
+                          (grind_qf only (is_fixed, can.has_bounds.each address)))
+                    can.if_no_clock
+                    (record {
+                      each = λ _ above below. grind_qf only (above, below);
+                      is_low = omega only can.has_settings.0.is_low;
+                    })
+                    (ap (λ words. get_or words 1 0) request.names) request.has_words).from
+                  request.code in
+              runs_safely none (λ _ it. it)
+                (λ address inside. grind_qf only (inside, can.has_settings.1.each address)) runs
+                is_told.has_bytes
+                (λ end last recorded changes.
+                  uses_memory request.failed end last
+                    (record {
+                      is_answer = tt;
+                      has_bytes = still_bytes _ after.bytes last.bytes changes is_told.has_bytes;
+                      keeps_rest = λ address outside. grind_qf only (outside, changes address,
+                          rw has_bytes at (is_told.keeps_rest address outside));
+                    })
+                    request.is_low recorded)
+                after.registers (shows_resumed after can.follows shows is_next keeps)
+
+      pub prepares : Prepares host Then none (record { registers = first; bytes = loaded })
+      prepares =
+          let now : Cpu chip.Registers = record { registers = first; bytes = loaded } in
+          let runs =
+            (finds_top site main Fills default tables reserve rsp top can.has_clock host.is_loaded
+                host.is_loaded_writable (core_of chip now) bounds can.end can.has_strings
+                can.has_bounds (refl, omega only can.has_room, refl)).from
+              can.start.meets in
+          runs_safely none (λ _ it. it) (λ _ it. it) (rw (← can.is_at) at runs) can.are_bytes
+            (λ pc last (request, has_bytes) _. learns_memory pc last has_bytes request) first
+            (shows_itself can.follows now)

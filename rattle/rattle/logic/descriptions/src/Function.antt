@@ -1,0 +1,289 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's contract, with its generics, and the specs that it stands for.
+
+mod Function {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDescriptions.Callable {𝓁} use
+    AllOutlive, Callable, Regions, first_regions, header_at, meet_all, row_at
+from RattleDescriptions.Calls use Floor, Wanted, alive_for
+from RattleDescriptions.Generics.GenericMethod {𝓁} use GenericMethod, generic_bound
+from RattleDescriptions.Generics.Picked {𝓁} use Picked
+from RattleDescriptions.Mode {𝓁} use
+    IsBelow, IsEnoughFor, Relaxation, any_nesting, first_order, rank_cost, ranked_floor, relax,
+    times
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula {𝓁} use Bound, Row, types_of_all
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Marking {𝓁} use Marker
+from RattleOwnership.Model use Model, nil
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Stage use IsAlive
+from RattleOwnership.Values use non_null_type
+from RattleSpecs.Bounds {𝓁} use generic_method, unpin_bound
+from RattleSpecs.Exports {𝓁, 𝓁} use from_headers
+from RattleSpecs.Forms.Constants {𝓁} use has_constant
+from RattleSpecs.Forms.Facts use fact_bound
+from RattleSpecs.Forms.Header {𝓁, 𝓁} use Header, header
+from RattleSpecs.Markers {𝓁} use HasMarker, Holding, IsCopy, Markers
+from RattleSpecs.Spec {𝓁} use Specs
+from RattleSpecs.Tables use PartIs
+from RattleTriples.Measure use Measure, above
+from RattleTriples.Permissions use Permissions, usual_permissions
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What a bound asks. A trait is a list of these, given its types and its ghost members.
+pub data Constraint : Type (𝓁 + 1) where
+  method_is : (witness : Concrete) (trait index : ℕ) → Callable → Constraint
+  -- The same, but with these rows in place of the callable's, if they are given.
+  method_has : (witness : Concrete) (trait index : ℕ)
+      → Callable
+      → (is_given : Bool) → (Wanted → Floor → Row)
+      → Constraint
+  -- Its arguments have to meet the given constraints, of which only the first `count` say anything.
+  generic_method_is :
+      (it : GenericMethod) (count : (picked : Picked) → it.Ghosts picked → ℕ)
+      (given : (picked : Picked) → it.Ghosts picked → ℕ → Constraint)
+      → Constraint
+  -- An associated type, or a supertrait's witness.
+  part_is : (witness : Concrete) (index : ℕ) (part : Concrete) → Constraint
+  constant_is : (witness : Concrete) (trait index : ℕ) → Holding → Constraint
+  -- A lifetime in a generic argument.
+  lasts_the_call : Lifetime → Constraint
+  -- A thread local that it uses hasn't been destroyed.
+  finds_alive : (stage : ℕ) → Constraint
+  -- What the code behind a function pointer or a `dyn` needs.
+  no_lower_than : Floor → Constraint
+  is_copy : Name → Constraint
+  -- `T: Send` or `T: Sync`.
+  is_marked : Marker → Name → Constraint
+  other_bound : Bound → Constraint
+  relaxed : Relaxation → Constraint → Constraint
+  -- Of a generic associated type. It holds for any lifetimes, while they last.
+  for_lifetimes : (count : ℕ) → (Regions → Constraint) → Constraint
+  -- By such a type's `where Self: 'a`. It asks nothing unless each second outlives its first.
+  if_outlived : List (Lifetime × Lifetime) → Constraint → Constraint
+
+abbrev pub while_alive : List Lifetime → Floor → Floor
+while_alive all floor = record floor { during = meet_all all floor.during }
+
+abbrev pub at_each : (A : Type 0) → (A → Bound) → Bound
+at_each A each = record {
+  Fact = (x : A) → (each x).Fact;
+  Index = λ T. (x : A) × (each x).Index T;
+  callee = λ z. (each z.1.0).callee (z.0, z.1.1);
+  spec = λ z. (each z.1.0).spec (z.0, z.1.1);
+  unpins = types_of_all A λ x. (each x).unpins;
+}
+
+abbrev pub at_all_regions : (Regions → Bound) → Bound
+at_all_regions = at_each Regions
+
+-- A bound between two of an impl's lifetimes. Its methods can't list it, since each one's callable
+-- has to be its trait's.
+abbrev pub outlived_by : (shorter longer : Lifetime) → Constraint
+outlived_by shorter longer = other_bound (fact_bound (shorter ⊑ longer))
+
+-- Each const parameter asks this, since reading one that isn't a `usize` faults.
+abbrev pub is_usize : Declarations → ℕ → Constraint
+is_usize D n = other_bound (fact_bound (n < address_space D.target))
+
+-- One of a narrower type asks this instead.
+abbrev pub constant_below : (limit n : ℕ) → Constraint
+constant_below limit n = other_bound (fact_bound (n < limit))
+
+abbrev pub is_unpin : Name → Constraint
+is_unpin T = other_bound (unpin_bound T)
+
+-- `T: FnPtr` says only what MIR stores, so that code can read the address.
+abbrev pub is_fn_ptr : Name → Constraint
+is_fn_ptr T = other_bound (fact_bound (concrete_of T ≡ non_null_type))
+
+abbrev pub nth_constraint : List Constraint → ℕ → Constraint
+nth_constraint [] _ = lasts_the_call []
+nth_constraint (c ∷ _) zero = c
+nth_constraint (_ ∷ rest) (suc n) = nth_constraint rest n
+
+abbrev pub ignores_cost : Constraint → Bool
+ignores_cost (relaxed _ c) = ignores_cost c
+ignores_cost (if_outlived _ c) = ignores_cost c
+ignores_cost (generic_method_is _ _ _) = false
+ignores_cost (no_lower_than _) = false
+ignores_cost (for_lifetimes _ _) = false
+ignores_cost _ = true
+
+abbrev pub is_first_order : Regions → Constraint → Bool
+is_first_order κ (relaxed _ c) = is_first_order κ c
+is_first_order κ (for_lifetimes _ c) = ignores_cost (c κ)
+is_first_order _ c = ignores_cost c
+
+-- It means the same, whatever a floor says that generic methods cost.
+abbrev pub IsFirstOrder : Constraint → Type 0
+IsFirstOrder c = (κ : Regions) → is_first_order κ c ≡ true
+
+-- What a constraint means, for a caller that has this floor.
+abbrev pub bound_at : ⦃D : Declarations⦄ → Markers → (is_total : Bool) → Floor → Constraint → Bound
+bound_at _ is_total floor (method_is witness trait index c) =
+    generic_method witness trait index
+      ((wanted : Wanted) × (own : Floor) × IsBelow (first_order floor) own
+        × (wanted.is_total ≡ true → is_total ≡ true))
+      (λ _. []) λ i. row_at c i.0 i.1
+bound_at _ is_total floor (method_has witness trait index c is_given rows) =
+    generic_method witness trait index
+      ((wanted : Wanted) × (own : Floor) × IsBelow (first_order floor) own
+        × (wanted.is_total ≡ true → is_total ≡ true))
+      (λ _. []) λ i. cond is_given (rows i.0 i.1) (row_at c i.0 i.1)
+bound_at ⦃D⦄ markers is_total floor (generic_method_is it _ given) =
+    generic_bound D it (λ picked ghosts. (n : ℕ) → IsFirstOrder (given picked ghosts n)) is_total
+      floor λ picked ghosts ends own n. bound_at markers ends own (given picked ghosts n)
+bound_at _ _ _ (part_is witness index part) = fact_bound (PartIs witness index part)
+bound_at _ _ floor (lasts_the_call κ) = fact_bound (floor.during ⊑ κ)
+bound_at _ _ floor (no_lower_than low) = fact_bound (IsBelow low floor)
+bound_at _ is_total floor (finds_alive stage) =
+    fact_bound (IsAlive stage (alive_for is_total floor))
+bound_at markers _ _ (constant_is witness trait index it) =
+    has_constant markers.constants witness trait index it
+bound_at markers _ _ (is_copy T) = fact_bound (IsCopy markers T)
+bound_at markers _ _ (is_marked marker T) = fact_bound (HasMarker markers marker T)
+bound_at _ _ _ (other_bound b) = b
+bound_at markers is_total floor (relaxed how c) = bound_at markers is_total (relax how floor) c
+bound_at markers is_total floor (for_lifetimes count c) =
+    at_all_regions λ κ. bound_at markers is_total (while_alive (first_regions count κ) floor) (c κ)
+bound_at markers is_total floor (if_outlived pairs c) =
+    at_each (AllOutlive pairs) λ _. bound_at markers is_total floor c
+
+abbrev pub bounds_at :
+    ⦃D : Declarations⦄ → Markers → (is_total : Bool) → Floor → List Constraint → List Bound
+bounds_at _ _ _ [] = []
+bounds_at markers is_total floor (c ∷ rest) =
+    bound_at markers is_total floor c ∷ bounds_at markers is_total floor rest
+
+-- A function at one meaning of its generic arguments.
+pub record Instance : Type (𝓁 + 1) where
+  pub generic_args : List Concrete
+  pub constraints : List Constraint
+  pub callable : Callable
+
+-- It has only the method's own arguments, and what they have to meet.
+pub record PickedInstance : Type (𝓁 + 1) where
+  pub generic_args : List Concrete
+  pub Ghosts : Type 0
+  pub constraints : Ghosts → List Constraint
+  pub callable : Ghosts → Callable
+
+abbrev pub for_any_picked :
+    (witness : Concrete) (trait index : ℕ) → (Picked → PickedInstance) → Constraint
+for_any_picked witness trait index at =
+    generic_method_is
+      (record {
+        witness = λ _. witness;
+        trait = trait;
+        index = index;
+        generic_args = λ picked. (at picked).generic_args;
+        Ghosts = λ picked. (at picked).Ghosts;
+        callable = λ picked. (at picked).callable;
+        is_given = false;
+        may_end = true;
+      })
+      (λ picked ghosts. length ((at picked).constraints ghosts))
+      λ picked ghosts. nth_constraint ((at picked).constraints ghosts)
+
+pub record FunctionContract : Type (𝓁 + 2) where
+  pub id : ℕ
+  -- Unless it is confined, it may exit and do any IO.
+  pub is_confined : Bool
+  -- Its types and witnesses, with their ghost members and laws.
+  pub Generics : Type (𝓁 + 1)
+  pub at_generics : Declarations → Generics → Instance
+
+abbrev pub permissions_if : (is_confined : Bool) → Option Permissions
+permissions_if true = none
+permissions_if false = some usual_permissions
+
+abbrev pub callee_at : (f : FunctionContract) → Declarations → f.Generics → Callee
+callee_at f D g = record { id = f.id; generic_args = (f.at_generics D g).generic_args }
+
+mod _ (f : FunctionContract) (D : Declarations) (markers : Markers) where
+  -- The two floors are what its bounds' methods need, and what it needs itself.
+  abbrev pub spec_at : f.Generics → Wanted → (witnesses own : Floor) → Header
+  spec_at g wanted witnesses own =
+      let it = f.at_generics D g in
+      let h = header_at it.callable wanted own in
+      header
+        (record h.signature {
+          bounds = bounds_at ⦃D = D⦄ markers wanted.is_total witnesses it.constraints;
+          permissions = permissions_if f.is_confined;
+        })
+        h.conjuncts
+
+  -- It has each triple, at any floor that is high enough above its witnesses'.
+  pub data HasTriples (IsEnough : f.Generics → Wanted → (witnesses own : Floor) → Type 0)
+      : Callee → Header → Type (𝓁 + 1) where
+    at_floor : (g : f.Generics) (wanted : Wanted) (witnesses own : Floor)
+        → IsEnough g wanted witnesses own
+        → HasTriples IsEnough (callee_at f D g) (spec_at g wanted witnesses own)
+
+-- What a function exports: some specs and their rows, given its rank.
+abbrev pub Offer : Type (𝓁 + 3)
+Offer = Declarations → Markers → (rank : ℕ) → Specs
+
+unfoldable pub ranked_offer : FunctionContract → Offer
+ranked_offer f D markers rank =
+    from_headers (HasTriples f D markers λ _ _. IsEnoughFor rank (ranked_floor rank))
+
+-- These need no rank, so they can be assumed around a cycle.
+unfoldable pub partial_offer : FunctionContract → Offer
+partial_offer f D markers _ = from_headers (
+    HasTriples f D markers
+      λ _ wanted witnesses own. (false ≡ wanted.is_total) × IsBelow witnesses own)
+
+-- ---- Recursion. A size belongs to a proof, and no other crate sees it.
+
+-- For a clause that reads no `&mut`'s last value. It is opaque, so a clause that does read one can't be
+-- proved from a constant.
+pub no_ends : Ends
+no_ends _ = nil
+
+pub record Size (f : FunctionContract) : Type (𝓁 + 1) where
+  pub of : f.Generics → Ends → (arguments : Model) → ℕ
+  -- It doesn't read a last value.
+  pub is_settled : (g : f.Generics) (π : Ends) (m : Model) → of g no_ends m ≡ of g π m
+
+abbrev pub total_below : (Ends → Model → ℕ) → (limit : ℕ) → Callable → Callable
+total_below size limit c = record c {
+  stated = λ g. record (c.stated g) {
+    IsTotal = λ this m. (c.stated g).IsTotal this m × size this.ends m < limit;
+  };
+}
+
+-- The same function, but total only on arguments below a limit.
+abbrev pub limited : (f : FunctionContract) → Size f → FunctionContract
+limited f size = record {
+  id = f.id;
+  is_confined = f.is_confined;
+  Generics = f.Generics × ℕ;
+  at_generics = λ D g. record (f.at_generics D g.0) {
+    callable = total_below (size.of g.0) g.1 (f.at_generics D g.0).callable;
+  };
+}
+
+abbrev pub cycle_measure : (rank limit : ℕ) (witnesses : Floor) → Measure
+cycle_measure zero _ witnesses = above witnesses.measure
+cycle_measure (suc rank) limit witnesses =
+    times limit (any_nesting (rank_cost rank) witnesses.generic) witnesses.measure
+
+abbrev pub cycle_floor : (rank limit : ℕ) → Floor → Floor
+cycle_floor rank limit floor = record floor { measure = cycle_measure rank limit floor }
+
+unfoldable pub cycle_offer : (f : FunctionContract) → Size f → Offer
+cycle_offer f size D markers rank =
+    from_headers
+      (HasTriples (limited f size) D markers λ g _. IsEnoughFor rank (cycle_floor rank g.1))

@@ -1,0 +1,303 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What may have happened to each part of a variable. It is the borrow checker's state, as a tree.
+mod Loans {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleLanguage.Options use is_some
+from RattleOwnership.Lifetime use Among, Lifetime, ◌⊑◌
+from RattleOwnership.Tokens use Token, entire, with_atom
+from RattleTyping.Context.Pieces {𝓁} use piece_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A derivation's number for an atom. A loan that reaches the caller has none, and uses `forever`.
+abbrev pub Key : Type 0
+Key = ℕ
+
+abbrev pub forever : Key
+forever = 0
+
+-- What a join can't forget.
+pub record Exact : Type 0 where
+  -- The negation of a drop flag.
+  pub is_empty : Bool
+  -- The `&mut` here holds a piece of the caller's token and of these keys' atoms.
+  pub guard : Option (List Key)
+
+pub record Marks : Type 0 where
+  pub writers : List Key
+  pub readers : List Key
+  pub may_be_moved : Bool
+  pub may_be_broken : Bool
+  pub exact : Exact
+
+-- A shared loan marks every part below it too.
+pub data Loans : Type 0 where
+  only : (readers : List Key) → Loans
+  node : Marks → (left right behind : Loans) → Loans
+
+pub data Side : Type 0 where
+  left right behind : Side
+
+abbrev pub clean : Loans
+clean = only []
+
+abbrev pub marks : Loans → Marks
+marks (only readers) = record {
+  writers = [];
+  readers = readers;
+  may_be_moved = false;
+  may_be_broken = false;
+  exact = record { is_empty = false; guard = none };
+}
+marks (node m _ _ _) = m
+
+abbrev pub below : Side → Loans → Loans
+below _ (only readers) = only readers
+below left (node _ a _ _) = a
+below right (node _ _ b _) = b
+below behind (node _ _ _ c) = c
+
+abbrev pub with_marks : Marks → Loans → Loans
+with_marks m L = node m (below left L) (below right L) (below behind L)
+
+abbrev pub with_below : Side → (part : Loans) → Loans → Loans
+with_below left part L = node (marks L) part (below right L) (below behind L)
+with_below right part L = node (marks L) (below left L) part (below behind L)
+with_below behind part L = node (marks L) (below left L) (below right L) part
+
+-- Variants hang off a chain to the right.
+abbrev pub in_variant : ℕ → Loans → Loans
+in_variant zero L = below left L
+in_variant (suc k) L = in_variant k (below right L)
+
+abbrev pub with_variant : ℕ → (part : Loans) → Loans → Loans
+with_variant zero part L = with_below left part L
+with_variant (suc k) part L = with_below right (with_variant k part (below right L)) L
+
+abbrev pub lent_to : Key → Loans
+lent_to key = with_marks (record (marks clean) { writers = [ key ] }) clean
+
+abbrev pub moved_out : Loans
+moved_out = with_marks (record (marks clean) { may_be_moved = true }) clean
+
+abbrev pub shared_with : Key → Loans → Loans
+shared_with key (only readers) = only (key ∷ readers)
+shared_with key (node m a b c) =
+    node (record m { readers = key ∷ m.readers }) (shared_with key a) (shared_with key b)
+      (shared_with key c)
+
+-- ---- Stating the loans of a variable, one place at a time
+
+abbrev pub on_field : (variant index : ℕ) → (Loans → Loans) → Loans → Loans
+on_field k i f L =
+    let fields = in_variant k L in
+    with_variant k (with_variant i (f (in_variant i fields)) fields) L
+
+abbrev pub on_referent : (Loans → Loans) → Loans → Loans
+on_referent f L = with_below behind (f (below behind L)) L
+
+-- The value that a place in memory stores.
+abbrev pub on_contents : (Loans → Loans) → Loans → Loans
+on_contents f L = with_below left (f (below left L)) L
+
+abbrev pub lent_with : Key → Loans → Loans
+lent_with key L = with_marks (record (marks L) { writers = key ∷ (marks L).writers }) L
+
+abbrev pub maybe_moved : Loans → Loans
+maybe_moved L = with_marks (record (marks L) { may_be_moved = true }) L
+
+abbrev pub marks_at : List Side → Loans → Marks
+marks_at [] L = marks L
+marks_at (side ∷ path) L = marks_at path (below side L)
+
+-- ---- The conditions of the rules
+
+pub data Trouble : Type 0 where
+  a_writer a_reader a_move a_break a_guard : Trouble
+
+abbrev pub has : Trouble → Marks → Bool
+has a_writer m = elim m.writers [ [] ↦ false | _ ∷ _ ↦ true ]
+has a_reader m = elim m.readers [ [] ↦ false | _ ∷ _ ↦ true ]
+has a_move m = m.may_be_moved || m.exact.is_empty
+has a_break m = m.may_be_broken
+has a_guard m = is_some m.exact.guard
+
+-- Unless it is `deep`, it doesn't look behind a `&mut`.
+abbrev pub anywhere : (deep : Bool) → Trouble → Loans → Bool
+anywhere deep t (only readers) = has t (marks (only readers))
+anywhere deep t (node m a b c) =
+    has t m || (anywhere deep t a || (anywhere deep t b || (deep && anywhere deep t c)))
+
+abbrev pub any_of : (deep : Bool) → List Trouble → Loans → Bool
+any_of deep [] L = false
+any_of deep (t ∷ rest) L = anywhere deep t L || any_of deep rest L
+
+abbrev pub Sees : (deep : Bool) → List Side → Type 0
+Sees deep [] = Unit {0}
+Sees deep (behind ∷ path) = (deep ≡ true) × Sees deep path
+Sees deep (_ ∷ path) = Sees deep path
+
+abbrev pub Lacks : List Trouble → Marks → Type 0
+Lacks [] m = Unit {0}
+Lacks (t ∷ rest) m = (has t m ≡ false) × Lacks rest m
+
+-- The place itself is neither lent mutably nor moved, though its parts may be.
+abbrev pub IsPresent : Loans → Type 0
+IsPresent L = (has a_writer (marks L) ≡ false) × (has a_move (marks L) ≡ false)
+
+pub record Without (deep : Bool) (troubles : List Trouble) (L : Loans) : Type 0 where
+  pub at_path : (path : List Side) → Sees deep path → Lacks troubles (marks_at path L)
+
+abbrev pub IsFree : Loans → Type 0
+IsFree = Without true [ a_writer, a_reader, a_move, a_break ]
+
+abbrev pub IsReadable : Loans → Type 0
+IsReadable = Without true [ a_writer, a_move, a_break ]
+
+abbrev pub IsIntact : Loans → Type 0
+IsIntact = Without true [ a_move, a_break ]
+
+abbrev pub IsWritable : Loans → Type 0
+IsWritable = Without false [ a_writer, a_reader ]
+
+abbrev pub IsUnguarded : Loans → Type 0
+IsUnguarded = Without true [ a_guard ]
+
+-- ---- What the keys stand for
+
+-- A key and its atom.
+abbrev pub Live : Type 0
+Live = Key × ℕ
+
+pub record Atoms : Type 0 where
+  pub live : List Live
+  pub ended : List ℕ
+  -- The caller's.
+  pub token : Token
+  pub most_guards : ℕ
+
+-- With these atoms, every loan is still out.
+abbrev pub without_ended : Atoms → Atoms
+without_ended E = record E { ended = [] }
+
+-- Nothing is missing or broken behind any reference.
+abbrev pub is_whole_behind : Loans → Bool
+is_whole_behind (only _) = true
+is_whole_behind (node _ a b c) =
+    not (any_of true [ a_move, a_break ] c)
+    && (is_whole_behind a && (is_whole_behind b && is_whole_behind c))
+
+abbrev pub IsWholeBehind : Loans → Type 0
+IsWholeBehind L =
+    (path rest : List Side) → Lacks [ a_move, a_break ] (marks_at (path ++ behind ∷ rest) L)
+
+pub record MayTidy (L : Loans) : Type 0 where
+  pub unguarded : IsUnguarded L
+  pub is_whole : IsWholeBehind L
+
+-- A `pin` field that was dropped in place is both broken and guarded.
+abbrev pub may_lack_value : Marks → Bool
+may_lack_value m = has a_writer m || (has a_move m || (has a_break m && has a_guard m))
+
+-- Every part has its value now. An invariant may be broken, if each `&mut` above it is guarded.
+abbrev pub is_settled : Loans → Bool
+is_settled (only _) = true
+is_settled (node m a b c) =
+    (not (may_lack_value m) && (has a_guard m || not (any_of true [ a_move, a_break ] c)))
+    && (is_settled a && (is_settled b && is_settled c))
+
+abbrev pub IsSettled : Loans → Type 0
+IsSettled L = is_settled L ≡ true
+
+abbrev pub EndsBy : List Live → Key → Lifetime → Type 0
+EndsBy [] key α = key ≡ forever
+EndsBy (entry ∷ rest) key α = (key ≡ entry.0 × α ⊑ [ entry.1 ]) ⊎ EndsBy rest key α
+
+-- A loan for α is one of these, or else it has ended.
+pub data IsAmong (E : Atoms) (keys : List Key) (α : Lifetime) : Type 0 where
+  still_out : (key : Key) → Among key keys → EndsBy E.live key α → IsAmong E keys α
+  expired : (a : ℕ) → Among a E.ended → α ⊑ [ a ] → IsAmong E keys α
+
+-- ---- Joins
+
+abbrev pub has_key : List Key → Key → Bool
+has_key [] _ = false
+has_key (k ∷ rest) key = eqb key k || has_key rest key
+
+abbrev pub is_live_key : Key → List Live → Bool
+is_live_key key [] = false
+is_live_key key (entry ∷ rest) = eqb key entry.0 || is_live_key key rest
+
+abbrev pub spare_of : (most : ℕ) → List Key → List Live → Token → Token
+spare_of most keys [] τ = record τ { portions = λ i. piece_of most (τ.portions i) }
+spare_of most keys (entry ∷ rest) τ =
+    let σ = spare_of most keys rest τ in
+    cond (has_key keys entry.0) (with_atom entry.1 (piece_of most entire) σ) σ
+
+-- What a guard holds. The second case can't arise, as nobody has a piece of an atom that has ended.
+pub data IsSpare (E : Atoms) (keys : List Key) (σ : Token) : Type 0 where
+  current_spare :
+      ((key : Key) → has_key keys key ≡ true → is_live_key key E.live ≡ true)
+      → σ ≡ spare_of E.most_guards keys E.live E.token
+      → IsSpare E keys σ
+  stale_spare : (a : ℕ) → Among a E.ended → σ.lifetime ⊑ [ a ] → IsSpare E keys σ
+
+pub record MarksFit (E : Atoms) (m : Marks) (F : Atoms) (n : Marks) : Type 0 where
+  pub writers : (α : Lifetime) → IsAmong E m.writers α → IsAmong F n.writers α
+  pub readers : (α : Lifetime) → IsAmong E m.readers α → IsAmong F n.readers α
+  pub moved : has a_move m ≡ true → has a_move n ≡ true
+  pub broken : has a_break m ≡ true → has a_break n ≡ true
+  pub guard : m.exact.guard ≡ n.exact.guard
+  pub spare : (keys : List Key) (σ : Token)
+      → m.exact.guard ≡ some keys
+      → IsSpare E keys σ
+      → IsSpare F keys σ
+
+-- The second allows all that the first does.
+pub record Fits (E : Atoms) (L : Loans) (F : Atoms) (K : Loans) : Type 0 where
+  pub at_path : (path : List Side) → MarksFit E (marks_at path L) F (marks_at path K)
+
+abbrev pub keys_fit : List Key → List Key → Bool
+keys_fit [] _ = true
+keys_fit (key ∷ rest) others = has_key others key && keys_fit rest others
+
+abbrev pub marks_fit : Marks → Marks → Bool
+marks_fit m n =
+    (keys_fit m.writers n.writers && keys_fit m.readers n.readers)
+    && (cond m.may_be_moved (has a_move n) true && cond m.may_be_broken n.may_be_broken true)
+
+abbrev pub has_only : (readers : List Key) → Loans → Bool
+has_only others (only readers) = keys_fit readers others
+has_only others (node m a b c) =
+    ((marks_fit m (marks (only others)) && not (m.exact.is_empty || is_some m.exact.guard))
+      && has_only others a)
+    && (has_only others b && has_only others c)
+
+abbrev pub loans_fit : Loans → Loans → Bool
+loans_fit L (node n a b c) =
+    (marks_fit (marks L) n && loans_fit (below left L) a)
+    && (loans_fit (below right L) b && loans_fit (below behind L) c)
+loans_fit L (only readers) = has_only readers L
+
+-- The second, with the exact marks of the first.
+abbrev pub with_exact : Loans → Loans → Loans
+with_exact L (only readers) = only readers
+with_exact L (node n a b c) =
+    node (record n { exact = (marks L).exact }) (with_exact (below left L) a)
+      (with_exact (below right L) b) (with_exact (below behind L) c)
+
+abbrev pub without_key : Key → List Key → List Key
+without_key key [] = []
+without_key key (k ∷ rest) = cond (eqb k key) (without_key key rest) (k ∷ without_key key rest)
+
+abbrev pub after_end : Key → Loans → Loans
+after_end key (only readers) = only (without_key key readers)
+after_end key (node m a b c) =
+    node (record m { writers = without_key key m.writers; readers = without_key key m.readers })
+      (after_end key a) (after_end key b) (after_end key c)

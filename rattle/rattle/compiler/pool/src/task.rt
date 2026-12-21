@@ -1,0 +1,362 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs a list of tasks on several threads.
+//!
+//! A task's output goes under a lock, in a `Done`, whose invariant says which task gave it. So the
+//! outputs are right under any schedule, and `Workers` needs to ensure nothing about them.
+
+ghost { from Rattle.pool.specs.Snapshot use Ends, values_at };
+ghost { from Rattle.pool.specs.Waiting use MayWait, lock_level };
+ghost { from RattleLemmas.Quantifiers use All, AllZip };
+ghost { from native.List use get_elem? as item_at };
+ghost { from std.List use map };
+
+use crate::indices::Indices;
+use crate::queue::{Helper, Queue};
+use crate::snapshot::{Now, Snapshot};
+use crate::workers::Workers;
+use limits::WORKER_STACK_BYTES;
+use std::marker::{Brand, PhantomData};
+use std::mem;
+use std::sync::{Leveled, Mutex};
+use std::thread::{self, Builder};
+
+/// Work that any thread may do. This hides a chunk's closure and lifetimes from the locks below.
+pub trait Task<U> {
+    ghost can_run: { Self → Type 0 };
+
+    ghost gives: { Self → U → Type 0 };
+
+    fn run(&self) -> U
+        requires { can_run self.now }
+        ensures { gives self.now result };
+}
+
+/// Names one call's tasks, so that an invariant can mention them.
+trait Known<T> {
+    ghost tasks: { Ends → List T };
+}
+
+impl<T> Known<T> for Brand {
+    ghost tasks = { λ _. [] };
+}
+
+/// The tasks may panic only if `workers` has no queue.
+#[partial]
+#[never_panics]
+pub fn run_all<T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
+    tasks: Vec<T>,
+    workers: &Workers,
+) -> Vec<U>
+    requires can_run { All T-Task.can_run tasks }
+    requires never_panics { workers.now.queue ≢ None → (call : _) (task : _) → T-Task.run-allows call task panic → ⊥ }
+    ensures { AllZip T-Task.gives tasks result }
+{
+    run_as_of(Snapshot::of(&tasks), tasks, workers)
+}
+
+/// Its proof picks `Brand`'s tasks from the snapshot.
+#[partial]
+#[never_panics]
+fn run_as_of<T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
+    snapshot: Snapshot,
+    tasks: Vec<T>,
+    workers: &Workers,
+) -> Vec<U>
+    requires known { values_at T-decode snapshot this-call.ends ≡ tasks }
+    requires can_run { All T-Task.can_run tasks }
+    requires never_panics { workers.now.queue ≢ None → (call : _) (task : _) → T-Task.run-allows call task panic → ⊥ }
+    ensures { AllZip T-Task.gives tasks result }
+{
+    run_known::<Brand, T, U>(tasks, workers)
+}
+
+#[partial]
+#[never_panics]
+fn run_known<K: Drop + Known<T> + Send + Sync, T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
+    tasks: Vec<T>,
+    workers: &Workers,
+) -> Vec<U>
+    requires known { K-Known.tasks this-call.ends ≡ tasks }
+    requires can_run { All T-Task.can_run tasks }
+    requires never_panics { workers.now.queue ≢ None → (call : _) (task : _) → T-Task.run-allows call task panic → ⊥ }
+    ensures { AllZip T-Task.gives tasks result }
+{
+    let slots = make_slots::<K, T, U>(tasks);
+    run_slots(&slots, workers);
+    collect_outputs(slots)
+}
+
+/// The same, on up to `helpers` threads of its own. It is apart from `run_all`, since the program names
+/// each kind of helper that a call may have as it starts.
+#[partial]
+#[never_panics]
+pub fn run_aside<T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
+    tasks: Vec<T>,
+    helpers: usize,
+) -> Vec<U>
+    requires { All T-Task.can_run tasks }
+    ensures { AllZip T-Task.gives tasks result }
+{
+    run_aside_as_of(Snapshot::of(&tasks), tasks, helpers)
+}
+
+#[partial]
+#[never_panics]
+fn run_aside_as_of<T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
+    snapshot: Snapshot,
+    tasks: Vec<T>,
+    helpers: usize,
+) -> Vec<U>
+    requires known { values_at T-decode snapshot this-call.ends ≡ tasks }
+    requires can_run { All T-Task.can_run tasks }
+    ensures { AllZip T-Task.gives tasks result }
+{
+    run_known_aside::<Brand, T, U>(tasks, helpers)
+}
+
+#[partial]
+#[never_panics]
+fn run_known_aside<
+    K: Drop + Known<T> + Send + Sync,
+    T: Drop + Task<U> + Send + Sync,
+    U: Drop + Send,
+>(tasks: Vec<T>, helpers: usize) -> Vec<U>
+    requires known { K-Known.tasks this-call.ends ≡ tasks }
+    requires can_run { All T-Task.can_run tasks }
+    ensures { AllZip T-Task.gives tasks result }
+{
+    let slots = make_slots::<K, T, U>(tasks);
+    let indices = Indices::new(slots.len());
+    start_helpers(helpers.min(slots.len().saturating_sub(1)), &indices, &slots);
+    collect_outputs(slots)
+}
+
+fn make_slots<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop>(tasks: Vec<T>) -> Vec<Slot<K, T, U>>
+    requires { K-Known.tasks this-call.ends ≡ tasks }
+    ensures { map (λ slot. slot.task) result ≡ tasks }
+{
+    let mut slots = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let slot = Slot::new(slots.len(), task);
+        slots.push(slot);
+    }
+    slots
+}
+
+fn collect_outputs<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop>(
+    slots: Vec<Slot<K, T, U>>,
+) -> Vec<U>
+    requires { All (λ slot. T-Task.can_run slot.task) slots }
+    ensures { AllZip (λ slot. T-Task.gives slot.task) slots result }
+{
+    let mut outputs = Vec::with_capacity(slots.len());
+    for slot in slots {
+        outputs.push(slot.into_output());
+    }
+    outputs
+}
+
+#[partial]
+fn run_slots<K: Drop + Known<T> + Send + Sync, T: Drop + Task<U> + Send + Sync, U: Drop + Send>(
+    slots: &[Slot<K, T, U>],
+    workers: &Workers,
+)
+    requires can_run { All (λ slot. T-Task.can_run slot.task) slots.now }
+    requires never_panics { workers.now.queue ≢ None → (call : _) (task : _) → T-Task.run-allows call task panic → ⊥ }
+    panics_only_if { (task : _) × T-Task.run-allows this-call task panic }
+{
+    let indices = &Indices::new(slots.len());
+    let helpers = workers.len().min(slots.len().saturating_sub(1));
+    match workers.queue() {
+        Some(queue) => share(queue, helpers, indices, slots),
+        None => drain(indices, slots),
+    }
+}
+
+/// Runs tasks on this thread, and offers up to `count` workers to help.
+///
+/// The program names each helper's type as it starts, so that closure holds no other. It looks the type
+/// up again on the first call of whichever function has this code, so this isn't inlined.
+#[inline(never)]
+#[partial]
+fn share<
+    'w,
+    K: Drop + Known<T> + Send + Sync + 'w,
+    T: Drop + Task<U> + Send + Sync + 'w,
+    U: Drop + Send + 'w,
+>(queue: &Queue, count: usize, indices: &'w Indices, slots: &'w [Slot<K, T, U>])
+    requires count { indices.now.count ≡ length slots.now }
+    requires can_run { All (λ slot. T-Task.can_run slot.task) slots.now }
+    requires never_panics { (call : _) (task : _) → T-Task.run-allows call task panic → ⊥ }
+    panics_only_if { ⊥ }
+{
+    let has_lent = thread::scope(
+        move |scope|
+            requires count { indices.now.count ≡ length slots.now }
+            requires can_run { All (λ slot. T-Task.can_run slot.task) slots.now }
+            requires never_panics { (call : _) (task : _) → T-Task.run-allows call task panic → ⊥ }
+            panics_only_if { ⊥ }
+        {
+            let mut helpers = Vec::with_capacity(count);
+            for _ in 0..count {
+                let help = scope.defer_without_panics(
+                    move ||
+                        requires count { indices.now.count ≡ length slots.now }
+                        requires can_run { All (λ slot. T-Task.can_run slot.task) slots.now }
+                        requires never_panics { (call : _) (task : _) → T-Task.run-allows call task panic → ⊥ }
+                        panics_only_if { ⊥ }
+                    { drain(indices, slots) },
+                );
+                helpers.push(Helper::new(help));
+            }
+
+            let offered = helpers.len();
+            let id = queue.open(helpers);
+            drain(indices, slots);
+
+            let rest = queue.close(id);
+            let will_wait = rest.len() < offered;
+
+            // The scope waits for every helper, so run the rest. They find nothing left to do.
+            for helper in rest {
+                helper.run();
+            }
+            if will_wait {
+                queue.lend_place();
+            }
+            will_wait
+        },
+    );
+    if has_lent {
+        queue.take_place_back();
+    }
+}
+
+/// Runs tasks on this thread, and on up to `count` new ones.
+#[inline(never)]
+#[partial]
+fn start_helpers<
+    'w,
+    K: Drop + Known<T> + Send + Sync + 'w,
+    T: Drop + Task<U> + Send + Sync + 'w,
+    U: Drop + Send + 'w,
+>(count: usize, indices: &'w Indices, slots: &'w [Slot<K, T, U>])
+    requires count { indices.now.count ≡ length slots.now }
+    requires can_run { All (λ slot. T-Task.can_run slot.task) slots.now }
+    panics_only_if { (task : _) × T-Task.run-allows this-call task panic }
+{
+    thread::scope(
+        move |scope|
+            requires count { indices.now.count ≡ length slots.now }
+            requires can_run { All (λ slot. T-Task.can_run slot.task) slots.now }
+            panics_only_if { (task : _) × T-Task.run-allows this-call task panic }
+        {
+            for _ in 0..count {
+                let started = Builder::new().stack_size(WORKER_STACK_BYTES).spawn_scoped(
+                    scope,
+                    move ||
+                        requires count { indices.now.count ≡ length slots.now }
+                        requires can_run { All (λ slot. T-Task.can_run slot.task) slots.now }
+                        panics_only_if { (task : _) × T-Task.run-allows this-call task panic }
+                    { drain(indices, slots) },
+                );
+                if started.is_err() {
+                    break;
+                }
+            }
+            drain(indices, slots)
+        },
+    )
+}
+
+/// Claims one task after another, until none is left.
+#[partial]
+fn drain<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop>(indices: &Indices, slots: &[Slot<K, T, U>])
+    requires count { indices.now.count ≡ length slots.now }
+    requires can_run { All (λ slot. T-Task.can_run slot.task) slots.now }
+    panics_only_if { (task : _) × T-Task.run-allows this-call task panic }
+{
+    while let Some(index) = indices.claim() {
+        slots[index].run();
+    }
+}
+
+/// What the task at `index` gave.
+#[derive(Drop)]
+#[keyed_by(Known, Task)]
+struct Done<K: Known<T>, T: Task<U>, U> {
+    index: usize,
+    output: U,
+    ends: Now,
+    of: PhantomData<(K, T)>,
+    ghost is_right: { (task : T) → item_at (K-Known.tasks ends) index ≡ Some task → T-Task.gives task output },
+}
+
+/// A task, and the place for its output.
+#[derive(Drop)]
+#[keyed_by(Known, Task)]
+struct Slot<K: Known<T>, T: Task<U>, U> {
+    index: usize,
+    task: T,
+    done: Mutex<Option<Done<K, T, U>>, Leveled>,
+    ends: Now,
+    ghost is_known: { item_at (K-Known.tasks ends) index ≡ Some task },
+    ghost has_level: { done ≡ lock_level },
+}
+
+impl<K: Drop + Known<T>, T: Drop + Task<U>, U: Drop> Slot<K, T, U> {
+    fn new(index: usize, task: T) -> Self
+        requires { item_at (K-Known.tasks this-call.ends) index ≡ Some task }
+        ensures { result.task ≡ task }
+    {
+        Slot {
+            index,
+            task,
+            done: Mutex::with_level(None),
+            ends: Now::new(),
+        }
+    }
+
+    #[partial]
+    fn run(&self)
+        requires { T-Task.can_run self.now.task }
+        total_if { MayWait this-call.lock_limit × ((task : _) → T-Task.run-total_if this-call task) }
+        panics_only_if { (task : _) × T-Task.run-allows this-call task panic }
+    {
+        self.ends.is_current();
+        let done = Done {
+            index: self.index,
+            output: self.task.run(),
+            ends: Now::new(),
+            of: PhantomData,
+        };
+        let old = mem::replace(&mut *self.done.lock(), Some(done));
+        // It was `None`, but that isn't proved, and an output's drop may panic.
+        mem::forget(old);
+    }
+
+    /// `Workers` doesn't promise to run every task, so this runs one that has no output.
+    fn into_output(self) -> U
+        requires { T-Task.can_run self.task }
+        ensures { T-Task.gives self.task result }
+    {
+        let Slot {
+            index,
+            task,
+            done,
+            ends,
+        } = self;
+        ends.is_current();
+        let Some(done) = done.into_inner() else {
+            return task.run();
+        };
+        // The slots share one type, so nothing proves that this is this slot's.
+        if done.index != index {
+            return task.run();
+        }
+        done.ends.is_current();
+        done.output
+    }
+}

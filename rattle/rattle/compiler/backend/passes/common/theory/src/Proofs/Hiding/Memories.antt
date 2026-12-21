@@ -1,0 +1,806 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Two memories that differ only in what private blocks hold.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from RattleLanguage.Bytes use
+    Bytes, Range, end_of, from_offset, in_range, is_inside, overlap, overwrite, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, any
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Value use BlockId, Byte, Pointer, byte, no_provenance, to_block, uninit
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, access, allocate, cast_pointer, exposes, find_block,
+    has_address, holds_static, is_clear_of, is_stack, load_bytes, mark_exposed, mark_read_only,
+    new_block, pages, perform_memory, pointer_into, stack, static, store_bytes
+from RattleMemory.Result use
+    Result, assume, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use Reply, memory_reply, no_reply, pointer_reply
+from RattleMirOptimizer.Proofs.Hiding.Between use reads_alike
+from RattleMirOptimizer.Proofs.Hiding.Extending use same_or_not
+from RattleMirOptimizer.Proofs.Hiding.Known use bytes_within, overwrite_is_known, with_block
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Agrees, Held, IsWithin, Known, KnowsBytes, KnowsMemoryOp, KnowsPointer, KnowsProvenance,
+    KnowsReply, ends_storage, read_private
+from RattleMirOptimizer.Proofs.Lists use
+    found_below, found_in_set, found_in_snoc, set_keeps_length, snoc_length
+from RattleMirOptimizer.Proofs.Programs.Histories use
+    Mirrors, both_done, last_element, mirrors_after, mirrors_assume, mirrors_bind, source_undefined
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record SameButPrivate (known : Known) (target source : Memory) : Type 0 where
+  pub same_count : length target ≡ length source
+  pub exist : (id : BlockId) → known.has id ≡ true → id < length source
+  pub each : (id : BlockId) (new old : Block)
+      → get_elem? target id ≡ some new
+      → get_elem? source id ≡ some old
+      → (new ≡ record old { contents = new.contents })
+        × (known.has id ≡ true → new ≡ old)
+        × (known.has id ≡ false → (is_stack old.kind ≡ true) × (old.exposed ≡ false))
+        × (known.has id ≡ true → KnowsBytes known old.contents)
+
+-- What the source's block holds.
+abbrev pub Holds : Memory → BlockId → (ℕ → Byte) → Type 0
+Holds memory id contents =
+    (block : Block) × (get_elem? memory id ≡ some block) × (block.contents ≡ contents)
+
+-- No block but those that code may name has changed what it holds.
+abbrev pub KeepsPrivate : Known → (before after : Memory) → Type 0
+KeepsPrivate known before after =
+    (id : BlockId) (contents : ℕ → Byte)
+    → known.has id ≡ false
+    → Holds before id contents
+    → Holds after id contents
+
+abbrev Pair : Known → BlockId → (new old : Block) → Type 0
+Pair known id new old =
+    (new ≡ record old { contents = new.contents })
+    × (known.has id ≡ true → new ≡ old)
+    × (known.has id ≡ false → (is_stack old.kind ≡ true) × (old.exposed ≡ false))
+    × (known.has id ≡ true → KnowsBytes known old.contents)
+
+mod _ {A : Type 0} where
+  pub set_same : (list : List A) (i : ℕ) (a b : A)
+      → get_elem? list i ≡ some a
+      → get_elem? (set list i b) i ≡ some b
+  set_same [] _ a _ never = absurd (none-ne-some a never)
+  set_same (_ ∷ _) zero _ _ _ = refl
+  set_same (_ ∷ rest) (suc i) a b p = set_same rest i a b p
+
+  pub set_other :
+      (list : List A) (i j : ℕ) (a : A) → ¬ (j ≡ i) → get_elem? (set list i a) j ≡ get_elem? list j
+  set_other [] _ _ _ _ = refl
+  set_other (_ ∷ _) zero zero _ differs = absurd (differs refl)
+  set_other (_ ∷ _) zero (suc _) _ _ = refl
+  set_other (_ ∷ _) (suc _) zero _ _ = refl
+  set_other (_ ∷ rest) (suc i) (suc j) a differs = set_other rest i j a λ p. differs (ap suc p)
+
+  pub snoc_old : (list : List A) (i : ℕ) (a b : A)
+      → get_elem? list i ≡ some a
+      → get_elem? (list ++ [ b ]) i ≡ some a
+  snoc_old [] _ a _ never = absurd (none-ne-some a never)
+  snoc_old (_ ∷ _) zero _ _ p = p
+  snoc_old (_ ∷ rest) (suc i) a b p = snoc_old rest i a b p
+
+set_itself :
+    {A : Type 0} (list : List A) (i : ℕ) (a : A) → get_elem? list i ≡ some a → set list i a ≡ list
+set_itself [] _ _ _ = refl
+set_itself (first ∷ rest) zero a p = ap (λ it. it ∷ rest) (sym (some-injective first a p))
+set_itself (first ∷ rest) (suc i) a p = ap (λ it. first ∷ it) (set_itself rest i a p)
+
+abbrev pub OnDone : {A : Type 0} → (A → Type 0) → Result A → Type 0
+OnDone P (done a) = P a
+OnDone _ _ = Unit
+
+pub record IfDone {A : Type 0} (P : A → Type 0) (r : Result A) : Type 0 where
+  pub out : OnDone P r
+
+mod _ {A : Type 0} {P : A → Type 0} where
+  pub if_done : {r : Result A} {a : A} → IfDone P r → r ≡ done a → P a
+  if_done it p = subst (OnDone P) p it.out
+
+  pub after_check :
+      (check : Result (Unit {0})) {r : Result A} → (Unit {0} → IfDone P r) → IfDone P (check >> r)
+  after_check (done _) h = h tt
+  after_check undefined _ = record { out = tt }
+  after_check impossible _ = record { out = tt }
+
+  pub either_done : (b : Bool) (a : A) {r : Result A}
+      → (b ≡ true → P a)
+      → (b ≡ false → IfDone P r)
+      → IfDone P (cond b (done a) r)
+  either_done true _ h _ = record { out = h refl }
+  either_done false _ _ h = h refl
+
+  pub after_block : (memory : Memory) (id : BlockId) (f : Block → Result A) (found : Option Block)
+      → get_elem? memory id ≡ found
+      → ((old : Block) → get_elem? memory id ≡ some old → IfDone P (f old))
+      → IfDone P (required found >>= f)
+  after_block _ _ _ none _ _ = record { out = tt }
+  after_block _ _ _ (some old) p h = h old p
+
+both_check :
+    {C D : Type 0} {Q : C → D → Type 0} (check : Result (Unit {0})) {r : Result C} {r' : Result D}
+    → (Unit {0} → Mirrors Q r r')
+    → Mirrors Q (check >> r) (check >> r')
+both_check check h = mirrors_after check _ _ h
+
+two_checks :
+    {C D : Type 0} {Q : C → D → Type 0} (a b : Result (Unit {0})) {r : Result C} {r' : Result D}
+    → (Unit {0} → Mirrors Q r r')
+    → Mirrors Q (a >> (b >> r)) (a >> (b >> r'))
+two_checks a b h = both_check a λ _. both_check b h
+
+accessed : (memory : Memory) (pointer : Pointer) (size : ℕ)
+    → IfDone
+        (λ (it : BlockId × Block).
+          (pointer.provenance ≡ to_block it.0) × (get_elem? memory it.0 ≡ some it.1))
+        (access memory pointer size)
+accessed memory record { address = address; provenance = to_block id } size =
+    after_block memory id _ _ refl λ old p.
+      let last = require (not (any (overlap (range address size)) old.holes)) in
+      after_check (require (old.live && is_inside (range address size) old.addresses))
+        {r = last >> done (id, old)}
+        λ _. after_check last {r = done (id, old)} λ _. record { out = (refl, p) }
+accessed _ _ _ = record { out = tt }
+
+pub after_access :
+    {A : Type 0} {P : A → Type 0} (memory : Memory) (pointer : Pointer) (size : ℕ)
+    (f : BlockId × Block → Result A)
+    → ((id : BlockId) (old : Block)
+        → pointer.provenance ≡ to_block id
+        → get_elem? memory id ≡ some old
+        → IfDone P (f (id, old)))
+    → IfDone P (access memory pointer size >>= f)
+after_access {P} memory pointer size f h = by_result _ (accessed memory pointer size)
+  where
+    by_result : (r : Result (BlockId × Block))
+        → IfDone
+            (λ (it : BlockId × Block).
+              (pointer.provenance ≡ to_block it.0) × (get_elem? memory it.0 ≡ some it.1))
+            r
+        → IfDone P (r >>= f)
+    by_result (done x) it = h x.0 x.1 it.out.0 it.out.1
+    by_result undefined _ = record { out = tt }
+    by_result impossible _ = record { out = tt }
+
+same_contents : (memory : Memory) (id own : BlockId) (block old : Block)
+    → get_elem? memory id ≡ some block
+    → to_block id ≡ to_block own
+    → get_elem? memory own ≡ some old
+    → old.contents ≡ block.contents
+same_contents memory id own block old p is q =
+    let equal : own ≡ id = cc in
+    ap (λ (b : Block). b.contents)
+      (some-injective old block (sym q ∙ ap (get_elem? memory) equal ∙ p))
+
+nothing_written :
+    (start size : ℕ) (new old : Bytes) → size ≡ 0 → old ≡ overwrite (range start size) new old
+nothing_written start size new old p = fun_ext λ i.
+    let outside : in_range (range start size) i ≡ false = grind_qf only p in
+    λ k. elim (sym outside k) [ true ↦ new (i - start) | false ↦ old i ]
+
+held_after_set : (memory : Memory) (id other : BlockId) (old new : Block) (held : ℕ → Byte)
+    → get_elem? memory id ≡ some old
+    → (other ≡ id → new.contents ≡ old.contents)
+    → Holds memory other held
+    → Holds (set memory id new) other held
+held_after_set memory id other old new _ found same (block, p, q) = elim (same_or_not other id) [
+  | inl is ↦ (new, ap (get_elem? (set memory id new)) is ∙ set_same memory id old new found,
+      same is
+        ∙ ap (λ (b : Block). b.contents)
+            (some-injective old block (sym found ∙ ap (get_elem? memory) (sym is) ∙ p))
+        ∙ q)
+  | inr differs ↦ (block, set_other memory id other new differs ∙ p, q)
+]
+
+mod _ {known : Known} {target source : Memory} (same : SameButPrivate known target source) where
+  pub in_target : (id : BlockId) (old : Block)
+      → get_elem? source id ≡ some old
+      → (new : Block) × (get_elem? target id ≡ some new)
+  in_target id old p =
+      found_below target id (omega only (index_in_bounds source id old p, same.same_count))
+
+  pub same_self : SameButPrivate known target target
+  same_self = record {
+    same_count = refl;
+    exist = λ id p. omega only (same.exist id p, same.same_count);
+    each = λ id a b p q.
+        let equal = some-injective a b (sym p ∙ q) in
+        let (old, r) =
+          found_below source id (omega only (index_in_bounds target id b q, same.same_count)) in
+        let it = same.each id b old q r in
+        (λ i. record (equal i) { contents = a.contents }, λ _. equal,
+          λ e. (ap (λ (x : Block). is_stack x.kind) it.0 ∙ (it.2 e).0,
+            ap (λ (x : Block). x.exposed) it.0 ∙ (it.2 e).1),
+          λ e. subst (λ (x : Block). KnowsBytes known x.contents) (sym (it.1 e)) (it.3 e));
+  }
+
+  after_set : (id : BlockId) (new old : Block)
+      → Pair known id new old
+      → SameButPrivate known (set target id new) (set source id old)
+  after_set id new old pair = record {
+    same_count =
+        set_keeps_length target id new ∙ same.same_count ∙ sym (set_keeps_length source id old);
+    exist = λ other p. omega only (same.exist other p, set_keeps_length source id old);
+    each = λ other a b p q. elim (found_in_set target id other new a p) [
+      | inl (is, x) ↦ elim (found_in_set source id other old b q) [
+        | inl (_, y) ↦ coe 0 1 (i. Pair known (sym is i) (x i) (y i)) pair
+        | inr never ↦ absurd (never.0 is)
+      ]
+      | inr (differs, x) ↦ elim (found_in_set source id other old b q) [
+        | inl never ↦ absurd (differs never.0)
+        | inr (_, y) ↦ same.each other a b x y
+      ]
+    ];
+  }
+
+  after_snoc : (more : Known) (block : Block)
+      → IsWithin known more
+      → ((id : BlockId) → id < length source → more.has id ≡ known.has id)
+      → ((id : BlockId) → more.has id ≡ true → id < suc (length source))
+      → Pair more (length source) block block
+      → SameButPrivate more (target ++ [ block ]) (source ++ [ block ])
+  after_snoc more block within as_before below pair = record {
+    same_count = snoc_length target block ∙ ap suc same.same_count ∙ sym (snoc_length source block);
+    exist = λ id p. omega only (below id p, snoc_length source block);
+    each = λ id a b p q. elim (found_in_snoc target id block a p) [
+      | inl x ↦ elim (found_in_snoc source id block b q) [
+        | inl y ↦
+            let it = same.each id a b x y in
+            let is = as_before id (index_in_bounds source id b y) in
+            (it.0, λ e. it.1 (sym is ∙ e), λ e. it.2 (sym is ∙ e),
+              λ e. bytes_within known more within b.contents (it.3 (sym is ∙ e)))
+        | inr y ↦ absurd (omega only (y.0, same.same_count, index_in_bounds target id a x))
+      ]
+      | inr x ↦ elim (found_in_snoc source id block b q) [
+        | inl y ↦ absurd (omega only (x.0, same.same_count, index_in_bounds source id b y))
+        | inr y ↦ coe 0 1 (i. Pair more (y.0 i) (x.1 i) (y.1 i)) pair
+      ]
+    ];
+  }
+
+  abbrev Found : BlockId → (new old : Block) → Type 0
+  Found id new old = (get_elem? target id ≡ some new) × (get_elem? source id ≡ some old)
+
+  same_block :
+      {C D : Type 0} {Q : C → D → Type 0} (id : BlockId) (f : Block → Result C)
+      (g : Block → Result D)
+      → ((old : Block) (contents : ℕ → Byte)
+          → Found id (record old { contents = contents }) old
+          → Mirrors Q (f (record old { contents = contents })) (g old))
+      → Mirrors Q (required (get_elem? target id) >>= f) (required (get_elem? source id) >>= g)
+  same_block {Q} id f g next = by_block _ refl
+    where
+      by_block : (found : Option Block)
+          → get_elem? source id ≡ found
+          → Mirrors Q (required (get_elem? target id) >>= f) (required found >>= g)
+      by_block none _ = source_undefined _
+      by_block (some old) p =
+          let (new, q) = in_target id old p in
+          let is = (same.each id new old q p).0 in
+          subst (λ it. Mirrors Q (required it >>= f) (g old)) (sym (q ∙ ap some is))
+            (next old new.contents (q ∙ ap some is, p))
+
+  pub same_access :
+      {C D : Type 0} {Q : C → D → Type 0} (pointer : Pointer) (size : ℕ)
+      (f : BlockId × Block → Result C) (g : BlockId × Block → Result D)
+      → ((id : BlockId) (old : Block) (contents : ℕ → Byte)
+          → pointer.provenance ≡ to_block id
+          → Found id (record old { contents = contents }) old
+          → Mirrors Q (f (id, record old { contents = contents })) (g (id, old)))
+      → Mirrors Q (access target pointer size >>= f) (access source pointer size >>= g)
+  same_access {Q} record { address = address; provenance = to_block id } size f g next =
+      mirrors_bind
+        {P = λ (a b : BlockId × Block).
+          (contents : ℕ → Byte) × (a ≡ (id, record b.1 { contents = contents }))
+          × (id ≡ b.0)
+          × Found id (record b.1 { contents = contents }) b.1}
+        (same_block id _ _ λ old contents found.
+          two_checks (require (old.live && is_inside (range address size) old.addresses))
+            (require (not (any (overlap (range address size)) old.holes)))
+            λ _. both_done _ _ (contents, refl, refl, found))
+        f g
+        λ _ b (contents, p, q, found).
+          coe 0 1 (i. Mirrors Q (f (sym p i)) (g (q i, b.1))) (next id b.1 contents refl found)
+  same_access _ _ _ _ _ = source_undefined _
+
+  same_clear : (new : Range) → all (is_clear_of new) target ≡ all (is_clear_of new) source
+  same_clear new = by_lists target source same.same_count λ id a b p q. (same.each id a b p q).0
+    where
+      by_lists : (xs ys : Memory)
+          → length xs ≡ length ys
+          → ((id : BlockId) (a b : Block)
+              → get_elem? xs id ≡ some a
+              → get_elem? ys id ≡ some b
+              → a ≡ record b { contents = a.contents })
+          → all (is_clear_of new) xs ≡ all (is_clear_of new) ys
+      by_lists [] [] _ _ = refl
+      by_lists (x ∷ xs) (y ∷ ys) p each =
+          ap₂ ◌&&◌ (ap (is_clear_of new) (each 0 x y refl refl))
+            (by_lists xs ys (omega only p) λ id. each (suc id))
+      by_lists _ _ never _ = absurd (omega only never)
+
+  -- A search that ignores contents, and finds no private block.
+  pub same_find : (test : Block → Bool)
+      → ((b : Block) (contents : ℕ → Byte) → test (record b { contents = contents }) ≡ test b)
+      → ((b : Block) → is_stack b.kind ≡ true → b.exposed ≡ false → test b ≡ false)
+      → (find_block test 0 target ≡ find_block test 0 source)
+        × ((it : BlockId × Block) → find_block test 0 source ≡ some it → known.has it.0 ≡ true)
+  same_find test blind public =
+      by_lists 0 target source same.same_count
+        λ id a b p q. subst (λ n. Pair known n a b) omega (same.each id a b p q)
+    where
+      by_test : (first : ℕ) (x y : Block) (a b : Option (BlockId × Block)) (found has : Bool)
+          → Pair known first x y
+          → test y ≡ found
+          → known.has first ≡ has
+          → (a ≡ b) × ((it : BlockId × Block) → b ≡ some it → known.has it.0 ≡ true)
+          → (cond (test x) (some (first, x)) a ≡ cond found (some (first, y)) b)
+            × ((it : BlockId × Block)
+                → cond found (some (first, y)) b ≡ some it
+                → known.has it.0 ≡ true)
+      by_test first x y a _ false _ pair p _ later =
+          ((λ i. cond ((ap test pair.0 ∙ blind y x.contents ∙ p) i) (some (first, x)) a) ∙ later.0,
+            later.1)
+      by_test first x y a _ true true pair p q _ =
+          (λ i. cond ((ap test pair.0 ∙ blind y x.contents ∙ p) i) (some (first, pair.1 q i)) a,
+            λ it e.
+              ap (λ (z : BlockId × Block). known.has z.0) (sym (some-injective (first, y) it e))
+              ∙ q)
+      by_test _ _ y _ _ true false pair p q _ =
+          absurd (false≢true (sym (public y (pair.2 q).0 (pair.2 q).1) ∙ p))
+
+      by_lists : (first : ℕ) (xs ys : Memory)
+          → length xs ≡ length ys
+          → ((id : BlockId) (a b : Block)
+              → get_elem? xs id ≡ some a
+              → get_elem? ys id ≡ some b
+              → Pair known (first + id) a b)
+          → (find_block test first xs ≡ find_block test first ys)
+            × ((it : BlockId × Block) → find_block test first ys ≡ some it → known.has it.0 ≡ true)
+      by_lists _ [] [] _ _ = (refl, λ it never. absurd (none-ne-some it never))
+      by_lists first (x ∷ xs) (y ∷ ys) p each =
+          by_test first x y _ _ _ _ (subst (λ n. Pair known n x y) omega (each 0 x y refl refl))
+            refl refl
+            (by_lists (first + 1) xs ys (omega only p)
+              λ id a b q r. subst (λ n. Pair known n a b) omega (each (suc id) a b q r))
+      by_lists _ _ _ never _ = absurd (omega only never)
+
+mod _ (chip : Target) {known : Known} {target source : Memory}
+    (same : SameButPrivate known target source) where
+  abbrev pub After : {A : Type 0} → (A → Reply) → A × Memory → A × Memory → Type 0
+  After as_reply new old =
+      (new.0 ≡ old.0)
+      × (more : Known) × IsWithin known more
+      × ((id : BlockId) → id < length source → more.has id ≡ known.has id)
+      × KnowsReply more (as_reply old.0)
+      × SameButPrivate more new.1 old.1
+      × KeepsPrivate known source old.1
+
+  abbrev Changed : Memory → Memory → Type 0
+  Changed new old = SameButPrivate known new old × KeepsPrivate known source old
+
+  unchanged : Changed target source
+  unchanged = (same, λ _ _ _ p. p)
+
+  changing : {r r' : Result Memory}
+      → Mirrors Changed r r'
+      → Mirrors
+          (After λ (_ : Unit {0}). no_reply)
+          (r >>= λ changed. done (tt, changed))
+          (r' >>= λ changed. done (tt, changed))
+  changing h =
+      mirrors_bind h _ _
+        λ _ _ it. both_done _ _ (refl, known, λ _ p. p, λ _ _. refl, tt, it.0, it.1)
+
+  -- Both change one block in a way that leaves its kind, its exposure and its contents alone.
+  marking : (id : BlockId) (old : Block) (contents : ℕ → Byte) (holes : List Range) (live : Bool)
+      → Found same id (record old { contents = contents }) old
+      → Changed
+          (set target id (record old { contents = contents; holes = holes; live = live }))
+          (set source id (record old { holes = holes; live = live }))
+  marking id old _ holes live (p, q) =
+      let it = same.each id _ old p q in
+      (after_set same id _ _
+          (refl, λ e i. record (it.1 e i) { holes = holes; live = live }, it.2, it.3),
+        λ other held _. held_after_set source id other old _ held q λ _. refl)
+
+  knows_id : (pointer : Pointer) (id : BlockId)
+      → pointer.provenance ≡ to_block id
+      → KnowsPointer known pointer
+      → known.has id ≡ true
+  knows_id _ _ p = subst (KnowsProvenance known) p
+
+  pub allocating : (block : Block) (align : ℕ)
+      → ((more : Known) → KnowsBytes more block.contents)
+      → Mirrors
+          (After pointer_reply)
+          (allocate chip block align target)
+          (allocate chip block align source)
+  allocating block align blank =
+      let more = with_block (length source) known in
+      two_checks (assume (ltb 0 block.addresses.start && eqb (block.addresses.start % align) 0))
+        (assume (ltb (end_of block.addresses) (address_space chip)))
+        λ _.
+          mirrors_assume _ _ _ _ (λ p. sym (same_clear same block.addresses) ∙ p)
+            (both_done _ _ (ap (λ n. pointer_into n block.addresses.start) same.same_count, more,
+              λ _ p. grind_qf only p, λ _ p. grind_qf only p, grind_qf,
+              after_snoc same more block (λ _ p. grind_qf only p) (λ _ p. grind_qf only p)
+                (λ id p. grind_qf only (p, same.exist id))
+                (refl, λ _. refl, λ never. absurd (grind_qf only never), λ _. blank more),
+              λ id _ _ (b, p, q). (b, snoc_old source id b block p, q)))
+
+  exposing : (id : BlockId)
+      → known.has id ≡ true
+      → Changed (mark_exposed (some id) target) (mark_exposed (some id) source)
+  exposing id is_known =
+      let (old, q) = found_below source id (same.exist id is_known) in
+      let (new, p) = in_target same id old q in
+      let it = same.each id new old p q in
+      let marked = λ (memory : Memory) (found : Option Block). elim found as (λ _. Memory) [
+        | some block ↦ set memory id (record block { exposed = true })
+        | none ↦ memory
+      ] in
+      coe 1 0 (i. Changed (marked target ((p ∙ ap some (it.1 is_known)) i)) (marked source (q i)))
+        (after_set same id _ _
+            (refl, λ _. refl, λ never. absurd (false≢true (sym never ∙ is_known)), it.3),
+          λ other held _. held_after_set source id other old _ held q λ _. refl)
+
+  pub marking_read_only : (id : BlockId)
+      → known.has id ≡ true
+      → Changed (mark_read_only (some id) target) (mark_read_only (some id) source)
+  marking_read_only id is_known =
+      let (old, q) = found_below source id (same.exist id is_known) in
+      let (new, p) = in_target same id old q in
+      let it = same.each id new old p q in
+      let marked = λ (memory : Memory) (found : Option Block). elim found as (λ _. Memory) [
+        | some block ↦ set memory id (record block { writable = false })
+        | none ↦ memory
+      ] in
+      coe 1 0 (i. Changed (marked target ((p ∙ ap some (it.1 is_known)) i)) (marked source (q i)))
+        (after_set same id _ _
+            (refl, λ _. refl, λ never. absurd (false≢true (sym never ∙ is_known)), it.3),
+          λ other held _. held_after_set source id other old _ held q λ _. refl)
+
+  ending : (o : MemoryOp) (choice : MemoryChoice o)
+      → ends_storage o ≡ true
+      → Mirrors
+          (After (memory_reply o))
+          (perform_memory chip o choice target)
+          (perform_memory chip o choice source)
+  ending (free_stack pointer size) _ _ = changing (
+      same_access same pointer size _ _ λ id old contents _ found.
+        both_check _ λ _. both_done _ _ (marking id old contents old.holes false found))
+  ending _ _ never = absurd (false≢true never)
+
+  by_test : {C D : Type 0} {Q : C → D → Type 0} (b : Bool) {r s : Result C} {r' s' : Result D}
+      → Mirrors Q r r'
+      → Mirrors Q s s'
+      → Mirrors Q (cond b r s) (cond b r' s')
+  by_test true h _ = h
+  by_test false _ h = h
+
+  by_case : {C D : Type 0} {Q : C → D → Type 0} (b : Bool) {r s : Result C} {r' s' : Result D}
+      → (b ≡ true → Mirrors Q r r')
+      → Mirrors Q s s'
+      → Mirrors Q (cond b r s) (cond b r' s')
+  by_case true h _ = h refl
+  by_case false _ h = h
+
+  pub loading : (pointer : Pointer) (size align : ℕ)
+      → KnowsPointer known pointer
+      → Mirrors
+          (λ (a b : Bytes). (a ≡ b) × KnowsBytes known b)
+          (load_bytes target pointer size align)
+          (load_bytes source pointer size align)
+  loading pointer size align knows = both_check (require (eqb (pointer.address % align) 0)) λ _.
+      by_test (eqb size 0) (both_done _ _ (refl, λ _. tt)) (
+        same_access same pointer size _ _ λ id old _ is (p, q).
+          let it = same.each id _ old p q in
+          let has = knows_id pointer id is knows in
+          both_done _ _
+            (λ i.
+                overwrite (range 0 size) (from_offset pointer.address (it.1 has i).contents)
+                  λ _. uninit,
+              overwrite_is_known known (range 0 size) (from_offset pointer.address old.contents)
+                (λ _. uninit) (λ i. it.3 has (pointer.address + i)) λ _. tt))
+
+  known_operation : (o : MemoryOp) (choice : MemoryChoice o)
+      → KnowsMemoryOp known o
+      → Mirrors
+          (After (memory_reply o))
+          (perform_memory chip o choice target)
+          (perform_memory chip o choice source)
+  known_operation (load pointer size align) _ knows =
+      mirrors_bind (loading pointer size align knows) _ _
+        λ _ _ it. both_done _ _ (it.0, known, λ _ p. p, λ _ _. refl, it.1, unchanged.0, unchanged.1)
+  known_operation (store pointer size align bytes) _ knows =
+      changing {r = store_bytes target pointer size align bytes}
+        {r' = store_bytes source pointer size align bytes}
+        (both_check (require (eqb (pointer.address % align) 0)) λ _.
+          by_test (eqb size 0) (both_done _ _ unchanged) (
+            same_access same pointer size _ _ λ id old _ is (p, q).
+              let it = same.each id _ old p q in
+              let has = knows_id pointer id is knows.0 in
+              let part = range pointer.address size in
+              both_check (require old.writable) λ _.
+                both_done _ _
+                  (after_set same id _ _ (refl,
+                      λ _ i. record old { contents = overwrite part bytes (it.1 has i).contents },
+                      it.2,
+                      λ _. overwrite_is_known known part bytes old.contents knows.1 (it.3 has)),
+                    λ other held hidden.
+                      held_after_set source id other old _ held q
+                        λ e. absurd (false≢true (sym hidden ∙ ap known.has e ∙ has)))))
+  known_operation (allocate_stack size align) address _ =
+      allocating (new_block stack (range address size) λ _. uninit) align λ _ _. tt
+  known_operation (free_stack pointer size) choice _ = ending (free_stack pointer size) choice refl
+  known_operation (free_thread_local pointer size) _ _ = changing (
+      same_access same pointer size _ _ λ id old contents _ found.
+        both_check _ λ _. both_done _ _ (marking id old contents old.holes false found))
+  known_operation (map_pages _) none _ =
+      both_done _ _ (refl, known, λ _ p. p, λ _ _. refl, tt, unchanged.0, unchanged.1)
+  known_operation (map_pages size) (some address) _ =
+      mirrors_bind
+        (allocating (new_block pages (range address size) λ _. byte 0 no_provenance) chip.page_size
+          λ _ _. tt)
+        _ _ λ _ _ it. both_done _ _ (ap some it.0, it.1, it.2, it.3, it.4, it.5, it.6)
+  known_operation (unmap_pages pointer size) _ _ = changing (
+      same_access same pointer size _ _ λ id old contents _ found.
+        both_check _ λ _. both_done _ _ (marking id old contents _ _ found))
+  known_operation (expose record { address = _; provenance = to_block id }) _ knows =
+      let it = exposing id knows in
+      both_done _ _ (refl, known, λ _ p. p, λ _ _. refl, tt, it.0, it.1)
+  known_operation (expose _) _ _ =
+      both_done _ _ (refl, known, λ _ p. p, λ _ _. refl, tt, unchanged.0, unchanged.1)
+  known_operation (find_exposed address) _ _ =
+      let it =
+        same_find same (exposes address) (λ _ _. refl) λ b _ p i. p i && has_address b address in
+      both_done _ _ (ap (cast_pointer address) it.0, known, λ _ p. p, λ _ _. refl,
+        cast_is_known _ it.1, unchanged.0, unchanged.1)
+    where
+      cast_is_known : (found : Option (BlockId × Block))
+          → ((x : BlockId × Block) → found ≡ some x → known.has x.0 ≡ true)
+          → KnowsPointer known (cast_pointer address found)
+      cast_is_known (some x) h = h x refl
+      cast_is_known none _ = tt
+  known_operation (find_static id) _ _ =
+      let it = same_find same (holds_static id) (λ _ _. refl) λ b p _. not_static b.kind p in
+      by_found _ _ it.0 it.1
+    where
+      not_static : (kind : BlockKind)
+          → is_stack kind ≡ true
+          → elim kind [ static own ↦ eqb own id | _ ↦ false ] ≡ false
+      not_static (static _) never = absurd (false≢true never)
+      not_static _ _ = refl
+
+      by_found : (a b : Option (BlockId × Block))
+          → a ≡ b
+          → ((x : BlockId × Block) → b ≡ some x → known.has x.0 ≡ true)
+          → Mirrors
+              (After pointer_reply)
+              (required a >>= λ x. done (pointer_into x.0 x.1.addresses.start, target))
+              (required b >>= λ x. done (pointer_into x.0 x.1.addresses.start, source))
+      by_found _ none _ _ = source_undefined _
+      by_found _ (some x) p h =
+          subst
+            (λ a.
+              Mirrors (After pointer_reply)
+                (required a >>= λ y. done (pointer_into y.0 y.1.addresses.start, target))
+                (done (pointer_into x.0 x.1.addresses.start, source)))
+            (sym p)
+            (both_done _ _ (refl, known, λ _ q. q, λ _ _. refl, h x refl, unchanged.0, unchanged.1))
+
+  pub same_operation : (o : MemoryOp) (choice : MemoryChoice o)
+      → KnowsMemoryOp known o ⊎ (ends_storage o ≡ true)
+      → Mirrors
+          (λ (new old : MemoryAnswer o × Memory).
+            (new.0 ≡ old.0)
+            × (more : Known) × IsWithin known more
+            × ((id : BlockId) → id < length source → more.has id ≡ known.has id)
+            × KnowsReply more (memory_reply o old.0)
+            × SameButPrivate more new.1 old.1
+            × KeepsPrivate known source old.1)
+          (perform_memory chip o choice target)
+          (perform_memory chip o choice source)
+  same_operation o choice (inl knows) = known_operation o choice knows
+  same_operation o choice (inr ends) = ending o choice ends
+
+  pub hidden_allocation : (size align address : ℕ)
+      → Mirrors
+          (λ (new old : Pointer × Memory).
+            (new.0 ≡ pointer_into (length source) address)
+            × (old.0 ≡ new.0)
+            × SameButPrivate known new.1 old.1
+            × Holds old.1 (length source) (λ _. uninit)
+            × KeepsPrivate known source old.1)
+          (perform_memory chip (allocate_stack size align) address target)
+          (perform_memory chip (allocate_stack size align) address source)
+  hidden_allocation size align address =
+      let block = new_block stack (range address size) λ _. uninit in
+      two_checks (assume (ltb 0 address && eqb (address % align) 0))
+        (assume (ltb (end_of block.addresses) (address_space chip)))
+        λ _.
+          mirrors_assume _ _ _ _ (λ p. sym (same_clear same block.addresses) ∙ p)
+            (both_done _ _ (ap (λ n. pointer_into n address) same.same_count,
+              ap (λ n. pointer_into n address) (sym same.same_count),
+              after_snoc same known block (λ _ p. p) (λ _ _. refl)
+                (λ id p. omega only (same.exist id p))
+                (refl, λ _. refl, λ _. (refl, refl), λ _ _. tt),
+              (block, last_element source block, refl),
+              λ id _ _ (b, p, q). (b, snoc_old source id b block p, q)))
+
+  pub any_load : (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+      → KnowsPointer known pointer
+      → load_bytes source pointer size align ≡ done bytes
+      → KnowsBytes known bytes
+  any_load pointer size align bytes knows = if_done {P = KnowsBytes known} (
+      after_check (require (eqb (pointer.address % align) 0)) λ _.
+        either_done (eqb size 0) _ (λ _ _. tt)
+          λ _. after_access source pointer size _ λ id old is q.
+            let has = knows_id pointer id is knows in
+            let (new, p) = in_target same id old q in
+            record {
+              out =
+                  overwrite_is_known known (range 0 size) (from_offset pointer.address old.contents)
+                    (λ _. uninit) (λ i. (same.each id new old p q).3 has (pointer.address + i))
+                    λ _. tt;
+            })
+
+  pub private_load : (id : BlockId) (contents : ℕ → Byte) (address size align : ℕ) (bytes : Bytes)
+      → Holds source id contents
+      → load_bytes source (pointer_into id address) size align ≡ done bytes
+      → bytes ≡ read_private contents address size
+  private_load id contents address size align bytes (block, p, q) =
+      if_done {P = λ it. it ≡ read_private contents address size} (
+        after_check (require (eqb (address % align) 0)) λ _.
+          either_done (eqb size 0) _
+            (λ e.
+              nothing_written 0 size (from_offset address contents) (λ _. uninit)
+                ((eqb-eq-true_iff size 0).0 e))
+            λ _. after_access source (pointer_into id address) size _ λ own old is found. record {
+              out =
+                  ap (λ it. read_private it address size)
+                    (same_contents source id own block old p is found ∙ q);
+            })
+
+  pub private_store :
+      (id : BlockId) (contents : ℕ → Byte) (address size align : ℕ) (bytes : Bytes) (after : Memory)
+      → known.has id ≡ false
+      → Holds source id contents
+      → store_bytes source (pointer_into id address) size align bytes ≡ done after
+      → SameButPrivate known target after
+        × Holds after id (overwrite (range address size) bytes contents)
+        × ((other : BlockId) (held : ℕ → Byte)
+            → ¬ (other ≡ id)
+            → Holds source other held
+            → Holds after other held)
+  private_store id contents address size align bytes after hidden (block, p, q) =
+      let part = range address size in
+      if_done
+        {P = λ it.
+          SameButPrivate known target it
+          × Holds it id (overwrite part bytes contents)
+          × ((other : BlockId) (held : ℕ → Byte)
+              → ¬ (other ≡ id)
+              → Holds source other held
+              → Holds it other held)}
+        (after_check (require (eqb (address % align) 0)) λ _.
+          either_done (eqb size 0) _
+            (λ e. (same, (block, p,
+                q ∙ nothing_written address size bytes contents ((eqb-eq-true_iff size 0).0 e)),
+              λ _ _ _ h. h))
+            λ _. after_access source (pointer_into id address) size _ λ own old is found.
+              after_check (require old.writable) λ _.
+                let equal : id ≡ own = cc in
+                let changed = record old { contents = overwrite part bytes old.contents } in
+                let (new, here) = in_target same own old found in
+                let it = same.each own new old here found in
+                let unknown = ap known.has (sym equal) ∙ hidden in
+                record {
+                  out =
+                      (subst (λ m. SameButPrivate known m (set source own changed))
+                          (set_itself target own new here)
+                          (after_set same own new changed (it.0,
+                            λ e. absurd (false≢true (sym unknown ∙ e)), it.2,
+                            λ e. absurd (false≢true (sym unknown ∙ e)))),
+                        (changed,
+                          ap (get_elem? (set source own changed)) equal
+                            ∙ set_same source own old changed found,
+                          ap (overwrite part bytes)
+                            (same_contents source id own block old p is found ∙ q)),
+                        λ other held differs.
+                          held_after_set source own other old changed held found
+                            λ e. absurd (differs (e ∙ sym equal)));
+                })
+
+  -- Both read the same bytes of a private block.
+  pub shared_load : (id : BlockId) (held : Held) (address size align : ℕ)
+      → Holds target id held.target
+      → Holds source id held.source
+      → Agrees (range address size) held.source held.target
+      → Mirrors
+          (λ (a b : Bytes). (a ≡ b) × (b ≡ read_private held.source address size))
+          (load_bytes target (pointer_into id address) size align)
+          (load_bytes source (pointer_into id address) size align)
+  shared_load id held address size align (new, has_new, a) (block, p, b) agrees =
+      both_check (require (eqb (address % align) 0)) λ _.
+        by_case (eqb size 0)
+          (λ e. both_done _ _ (refl,
+            nothing_written 0 size (from_offset address held.source) (λ _. uninit)
+              ((eqb-eq-true_iff size 0).0 e)))
+          (same_access same (pointer_into id address) size _ _ λ own old _ is (x, y).
+            let theirs = same_contents target id own new _ has_new is x ∙ a in
+            let ours = same_contents source id own block old p is y ∙ b in
+            both_done _ _
+              (ap (λ it. read_private it address size) theirs
+                  ∙ sym (
+                      reads_alike (range address size) held.source held.target address size grind_qf
+                        agrees)
+                  ∙ ap (λ it. read_private it address size) (sym ours),
+                ap (λ it. read_private it address size) ours))
+
+  abbrev pub KeepsOthers : BlockId → (before after : Memory) → Type 0
+  KeepsOthers id before after =
+      (other : BlockId) (held : ℕ → Byte)
+      → ¬ (other ≡ id)
+      → Holds before other held
+      → Holds after other held
+
+  pub shared_store : (id : BlockId) (held : Held) (address size align : ℕ) (bytes : Bytes)
+      → known.has id ≡ false
+      → Holds target id held.target
+      → Holds source id held.source
+      → Mirrors
+          (λ (a b : Memory).
+            SameButPrivate known a b
+            × (Holds a id (overwrite (range address size) bytes held.target)
+                × Holds b id (overwrite (range address size) bytes held.source))
+            × (KeepsOthers id target a × KeepsOthers id source b))
+          (store_bytes target (pointer_into id address) size align bytes)
+          (store_bytes source (pointer_into id address) size align bytes)
+  shared_store id held address size align bytes hidden (new, has_new, a) (block, p, b) =
+      let part = range address size in
+      both_check (require (eqb (address % align) 0)) λ _.
+        by_case (eqb size 0)
+          (λ e.
+            let empty = (eqb-eq-true_iff size 0).0 e in
+            both_done _ _ (same, ((new, has_new,
+                  a ∙ nothing_written address size bytes held.target empty),
+                (block, p, b ∙ nothing_written address size bytes held.source empty)),
+              (λ _ _ _ h. h, λ _ _ _ h. h)))
+          (same_access same (pointer_into id address) size _ _ λ own old contents is (x, y).
+            both_check (require old.writable) λ _.
+              let equal : id ≡ own = cc in
+              let first = record old { contents = overwrite part bytes contents } in
+              let second = record old { contents = overwrite part bytes old.contents } in
+              let unknown = ap known.has (sym equal) ∙ hidden in
+              let never = λ (e : known.has own ≡ true). false≢true (sym unknown ∙ e) in
+              both_done _ _
+                (after_set same own first second (refl, λ e. absurd (never e),
+                    (same.each own _ old x y).2, λ e. absurd (never e)),
+                  ((first,
+                      ap (get_elem? (set target own first)) equal ∙ set_same target own _ first x,
+                      ap (overwrite part bytes)
+                        (same_contents target id own new _ has_new is x ∙ a)),
+                    (second,
+                    ap (get_elem? (set source own second)) equal ∙ set_same source own old second y,
+                    ap (overwrite part bytes) (same_contents source id own block old p is y ∙ b))),
+                  (λ other c differs.
+                    held_after_set target own other _ first c x
+                      λ e. absurd (differs (e ∙ sym equal)),
+                  λ other c differs.
+                    held_after_set source own other old second c y
+                      λ e. absurd (differs (e ∙ sym equal)))))

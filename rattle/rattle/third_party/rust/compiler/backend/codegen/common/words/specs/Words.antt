@@ -1,0 +1,319 @@
+-- ===-- TargetLowering.cpp - Implement the TargetLowering class -----------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+-- Modified by Jack Danger for Danger, 2026
+
+-- The word that each of the builder's functions computes, and what it needs so as not to get stuck.
+
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌
+from Rattle.machine.specs.Sizes use width as Number-width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.types use BinOp, Cond, DivOp, UnOp
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-UnaryOp as UnaryOp
+use Rattle.o3_tracking.specs.Operations
+pub from Rattle.o3_tracking.specs.Operations use
+    all_ones, binary, bytes_in, can_extend, condition, division, fits_in, high_product, high_word,
+    is_against_sign, is_narrow, is_no_less, is_strict, leading_zeros, less, or_zero, saturates,
+    sign_extend, size_for, test, trailing_zeros, truncate, unary, whole, widens, word_overflows
+from Rattle.o3_words.types use Int
+from RattleLanguage.Options use is_some
+from RattleLanguage.Value use width
+from RattleLemmas.Widths use of_bool, sign_place
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Option use Option, none as None, some as Some
+
+abbrev pub differs_from_both : ℕ → ℕ → ℕ → Bool
+differs_from_both x y z =
+    test Cond.Slt Width.W64 (whole BinOp.And (whole BinOp.Xor x y) (whole BinOp.Xor x z)) 0
+
+abbrev pub passes_room : Width → ℕ → ℕ → Bool
+passes_room w x y = test Cond.Ugt w x (unary UnOp.Not Size.S32 y)
+
+abbrev pub is_short : Width → Bool
+is_short Width.W64 = false
+is_short _ = true
+
+abbrev pub by_signs_if :
+    BinOp → Width → (signed : Bool) (x y wrapped : ℕ) (overflowed : Bool) → Bool
+by_signs_if BinOp.Add Width.W64 true x y wrapped _ = differs_from_both wrapped x y
+by_signs_if BinOp.Sub Width.W64 true x y wrapped _ = differs_from_both x y wrapped
+by_signs_if BinOp.Add Width.W8 false x y _ _ = passes_room Width.W8 x y
+by_signs_if BinOp.Add Width.W16 false x y _ _ = passes_room Width.W16 x y
+by_signs_if BinOp.Add Width.W32 false x y _ _ = passes_room Width.W32 x y
+by_signs_if BinOp.Sub Width.W8 false x y _ _ = test Cond.Ult Width.W8 x y
+by_signs_if BinOp.Sub Width.W16 false x y _ _ = test Cond.Ult Width.W16 x y
+by_signs_if BinOp.Sub Width.W32 false x y _ _ = test Cond.Ult Width.W32 x y
+by_signs_if _ _ _ _ _ _ overflowed = overflowed
+
+abbrev pub is_ordered : BinOp → Width → (signed : Bool) → Bool
+is_ordered BinOp.Add w signed = is_short w && signed
+is_ordered BinOp.Sub w signed = is_short w && signed
+is_ordered _ _ _ = false
+
+abbrev pub swap_groups : (x bits low_groups : ℕ) → ℕ
+swap_groups x bits low_groups =
+    binary BinOp.Or Size.S64
+      (binary BinOp.And Size.S64 (binary BinOp.Shr Size.S64 x bits) low_groups)
+      (binary BinOp.Shl Size.S64 (binary BinOp.And Size.S64 x low_groups) bits)
+
+mod _ (int : Int) where
+  abbrev pub largest : ℕ
+  largest = Operations.largest int.width int.signed
+
+  abbrev pub is_less : ℕ → ℕ → Bool
+  is_less = test (less int.signed) int.width
+
+  abbrev pub narrow : ℕ → ℕ
+  narrow x = cond (is_narrow int.width) (truncate int.width x) x
+
+  abbrev pub extend : Size → ℕ → ℕ
+  extend = Operations.extend int.width int.signed
+
+  abbrev pub wrapping : BinOp → ℕ → ℕ → ℕ
+  wrapping operator x y = narrow (binary operator (size_for int.width) x y)
+
+  abbrev pub is_exact : BinOp → ℕ → ℕ → Bool
+  is_exact operator x y =
+      fits_in int.width (binary operator Size.S64 x y)
+      && is_no_less operator int.width (binary operator Size.S64 x y) x
+
+  abbrev pub smallest : ℕ
+  smallest = Operations.smallest int.width int.signed
+
+  abbrev pub in_a_word : BinOp → ℕ → ℕ → ℕ
+  in_a_word operator x y = binary operator Size.S64 (extend Size.S64 x) (extend Size.S64 y)
+
+  abbrev pub is_out_of_range : ℕ → Bool
+  is_out_of_range x = test Cond.Ne Width.W64 (extend Size.S64 (truncate int.width x)) x
+
+  abbrev pub overflows : BinOp → ℕ → ℕ → Bool
+  overflows operator x y =
+      cond (ltb (bytes_in int.width) 8) (is_out_of_range (in_a_word operator x y))
+        (word_overflows operator int.signed x y (in_a_word operator x y))
+
+  abbrev pub bound_by_sign : ℕ → ℕ
+  bound_by_sign x = cond (is_less x 0) smallest largest
+
+  abbrev pub bound : BinOp → ℕ → ℕ → ℕ
+  bound BinOp.Mul x y = cond int.signed (bound_by_sign (binary BinOp.Xor Size.S64 x y)) largest
+  bound BinOp.Sub x _ = cond int.signed (bound_by_sign x) smallest
+  bound _ x _ = cond int.signed (bound_by_sign x) largest
+
+  abbrev pub passes_range : BinOp → (x y wrapped : ℕ) (overflowed : Bool) → Bool
+  passes_range operator = by_signs_if operator int.width int.signed
+
+  abbrev pub by_range : BinOp → ℕ → ℕ → ℕ
+  by_range operator x y =
+      let wrapped = truncate int.width (in_a_word operator x y) in
+      cond (passes_range operator x y wrapped (overflows operator x y)) (bound operator x y) wrapped
+
+  -- the wrapped result where the order agrees with the sign of y, and else an end of the range
+  abbrev pub if_agrees : (order : Bool) (y wrapped if_negative otherwise : ℕ) → ℕ
+  if_agrees order y wrapped if_negative otherwise =
+      cond (test Cond.Eq Width.W64 (of_bool order) (of_bool (is_less y 0))) wrapped
+        (cond (is_less y 0) if_negative otherwise)
+
+  abbrev pub ordered : BinOp → (x y wrapped : ℕ) → ℕ
+  ordered BinOp.Add x y wrapped = if_agrees (is_less wrapped x) y wrapped smallest largest
+  ordered _ x y wrapped = if_agrees (is_less x wrapped) y wrapped largest smallest
+
+  abbrev pub by_order : BinOp → ℕ → ℕ → ℕ
+  by_order operator x y = ordered operator x y (wrapping operator x y)
+
+  abbrev pub saturating : BinOp → ℕ → ℕ → ℕ
+  saturating operator x y =
+      cond (is_ordered operator int.width int.signed) (by_order operator x y)
+        (by_range operator x y)
+
+  abbrev pub negate : Mode → ℕ → ℕ
+  negate mode x = cond (saturates mode) (saturating BinOp.Sub 0 x) (wrapping BinOp.Sub 0 x)
+
+  abbrev pub assumes : Mode → Bool
+  assumes mode = is_strict mode && not int.signed
+
+  abbrev pub arithmetic : BinOp → Mode → ℕ → ℕ → ℕ
+  arithmetic operator mode x y =
+      cond (saturates mode) (saturating operator x y)
+        (cond (assumes mode) (binary operator Size.S64 x y) (wrapping operator x y))
+
+  abbrev pub can_compute : BinOp → Mode → ℕ → ℕ → Bool
+  can_compute operator mode x y = cond (assumes mode) (is_exact operator x y) true
+
+  abbrev pub divided : DivOp → ℕ → ℕ → Option ℕ
+  divided operator x y = let s = size_for int.width in division operator s (extend s x) (extend s y)
+
+  abbrev pub divide : DivOp → ℕ → ℕ → ℕ
+  divide operator x y = narrow (or_zero (divided operator x y))
+
+  abbrev pub is_minus_one : ℕ → Bool
+  is_minus_one x = test Cond.Eq int.width x (all_ones int.width)
+
+  abbrev pub avoids_trap : Mode → Bool
+  avoids_trap mode = int.signed && not (is_strict mode)
+
+  abbrev pub safe_divisor : Mode → ℕ → ℕ
+  safe_divisor mode y = cond (avoids_trap mode && is_minus_one y) 1 y
+
+  abbrev pub quotient_operator : DivOp
+  quotient_operator = cond int.signed DivOp.SignedDiv DivOp.Div
+
+  abbrev pub remainder_operator : DivOp
+  remainder_operator = cond int.signed DivOp.SignedRem DivOp.Rem
+
+  abbrev pub can_divide : DivOp → Mode → ℕ → ℕ → Bool
+  can_divide operator mode x y = is_some (divided operator x (safe_divisor mode y))
+
+  abbrev pub negated_if_minus_one : Mode → (x y quotient : ℕ) → ℕ
+  negated_if_minus_one mode x y quotient =
+      cond (avoids_trap mode && is_minus_one y) (negate mode x) quotient
+
+  abbrev pub quotient : Mode → ℕ → ℕ → ℕ
+  quotient mode x y =
+      negated_if_minus_one mode x y (divide quotient_operator x (safe_divisor mode y))
+
+  abbrev pub remainder : Mode → ℕ → ℕ → ℕ
+  remainder mode x y = divide remainder_operator x (safe_divisor mode y)
+
+  abbrev pub three_way : ℕ → ℕ → ℕ
+  three_way x y =
+      truncate Width.W8 (binary BinOp.Sub Size.S32 (of_bool (is_less y x)) (of_bool (is_less x y)))
+
+  abbrev pub flip : ℕ → ℕ
+  flip x = narrow (unary UnOp.Not (size_for int.width) x)
+
+  abbrev pub shift_amount : Mode → ℕ → ℕ
+  shift_amount mode x =
+      cond (not (is_strict mode) && is_narrow int.width)
+        (binary BinOp.And Size.S32 x (sign_place (Number-width int.width))) x
+
+  abbrev pub shift_right : ℕ → ℕ → ℕ
+  shift_right x amount =
+      let s = size_for int.width in
+      cond int.signed (wrapping BinOp.Sar (extend s x) amount) (binary BinOp.Shr s x amount)
+
+  abbrev pub rotate_narrow : ℕ → (amount : ℕ) → ℕ
+  rotate_narrow x amount =
+      let rest = binary BinOp.Sub Size.S32 (sign_place (Number-width int.width) + 1) amount in
+      wrapping BinOp.Add (binary BinOp.Shl Size.S32 x amount) (binary BinOp.Shr Size.S32 x rest)
+
+  abbrev pub rotate_left : ℕ → ℕ → ℕ
+  rotate_left x y =
+      cond (is_narrow int.width) (rotate_narrow x (shift_amount Mode.Wrapping y))
+        (binary BinOp.Rol (size_for int.width) x y)
+
+  abbrev pub funnel_shift : (to_the_left : Bool) (high low amount : ℕ) → ℕ
+  funnel_shift to_the_left high low amount =
+      let s = size_for int.width in
+      let forward = cond to_the_left BinOp.Shl BinOp.Shr in
+      let back = cond to_the_left BinOp.Shr BinOp.Shl in
+      let rest = binary BinOp.Xor Size.S32 amount (sign_place (Number-width int.width)) in
+      wrapping BinOp.Or (binary forward s (cond to_the_left high low) amount)
+        (binary back s (binary back s (cond to_the_left low high) 1) rest)
+
+  abbrev pub swap_bytes_in : Width → ℕ → ℕ
+  swap_bytes_in Width.W8 x = x
+  swap_bytes_in Width.W16 x = rotate_left x 8
+  swap_bytes_in w x = unary UnOp.SwapBytes (size_for w) x
+
+  abbrev pub swap_bytes : ℕ → ℕ
+  swap_bytes = swap_bytes_in int.width
+
+  abbrev pub reverse_bits : ℕ → ℕ
+  reverse_bits x =
+      let nibbles = swap_groups (swap_bytes x) 4 0x0F0F_0F0F_0F0F_0F0F in
+      let pairs = swap_groups nibbles 2 0x3333_3333_3333_3333 in
+      swap_groups pairs 1 0x5555_5555_5555_5555
+
+  abbrev pub operate : BinaryOp → ℕ → ℕ → ℕ
+  operate (BinaryOp.Add mode) x y = arithmetic BinOp.Add mode x y
+  operate (BinaryOp.Sub mode) x y = arithmetic BinOp.Sub mode x y
+  operate (BinaryOp.Mul mode) x y = arithmetic BinOp.Mul mode x y
+  operate (BinaryOp.Div mode) x y = quotient mode x y
+  operate (BinaryOp.Rem mode) x y = remainder mode x y
+  operate (BinaryOp.Min _) x y = cond (is_less y x) y x
+  operate (BinaryOp.Max _) x y = cond (is_less x y) y x
+  operate BinaryOp.ThreeWay x y = three_way x y
+  operate BinaryOp.BitAnd x y = binary BinOp.And (size_for int.width) x y
+  operate BinaryOp.BitOr x y = binary BinOp.Or (size_for int.width) x y
+  operate BinaryOp.BitXor x y = binary BinOp.Xor (size_for int.width) x y
+  operate BinaryOp.BitNand x y = flip (binary BinOp.And (size_for int.width) x y)
+  operate BinaryOp.BitDeposit x y = binary BinOp.Deposit (size_for int.width) x y
+  operate BinaryOp.BitExtract x y = binary BinOp.Extract (size_for int.width) x y
+  operate BinaryOp.CarrylessMul x y = wrapping BinOp.ClmulLow x y
+  operate (BinaryOp.Shl mode) x y = wrapping BinOp.Shl x (shift_amount mode y)
+  operate (BinaryOp.Shr mode) x y = shift_right x (shift_amount mode y)
+  operate BinaryOp.RotateLeft x y = rotate_left x y
+  operate BinaryOp.RotateRight x y = rotate_left x (binary BinOp.Sub Size.S32 0 y)
+  operate operator x y = elim (condition operator int.signed) [
+    | Some tested ↦ of_bool (test tested int.width x y)
+    | None ↦ 0
+  ]
+
+  abbrev pub can_operate : BinaryOp → ℕ → ℕ → Bool
+  can_operate (BinaryOp.Add mode) x y = can_compute BinOp.Add mode x y
+  can_operate (BinaryOp.Sub mode) x y = can_compute BinOp.Sub mode x y
+  can_operate (BinaryOp.Mul mode) x y = can_compute BinOp.Mul mode x y
+  can_operate (BinaryOp.Div mode) x y = can_divide quotient_operator mode x y
+  can_operate (BinaryOp.Rem mode) x y = can_divide remainder_operator mode x y
+  can_operate _ _ _ = true
+
+  abbrev pub absolute : Mode → ℕ → ℕ
+  absolute mode x = cond (is_less x 0) (negate mode x) x
+
+  abbrev pub apply : UnaryOp → ℕ → ℕ
+  apply UnaryOp.Neg x = wrapping BinOp.Sub 0 x
+  apply UnaryOp.Not x = flip x
+  apply (UnaryOp.Abs mode) x = absolute mode x
+  apply UnaryOp.LeadingZeros x = leading_zeros int.width x
+  apply UnaryOp.TrailingZeros x = trailing_zeros int.width x
+  apply UnaryOp.CountOnes x = unary UnOp.CountOnes (size_for int.width) x
+  apply UnaryOp.SwapBytes x = swap_bytes x
+  apply UnaryOp.ReverseBits x = reverse_bits x
+  apply _ _ = 0
+
+abbrev pub u8 : Int
+u8 = record { width = Width.W8; signed = false }
+
+abbrev pub bool_not : ℕ → ℕ
+bool_not x = binary BinOp.Xor Size.S32 x 1
+
+abbrev pub on_bools : BinaryOp → ℕ → ℕ → ℕ
+on_bools BinaryOp.BitNand x y = bool_not (binary BinOp.And Size.S32 x y)
+on_bools operator x y = operate u8 operator x y
+
+mod _ (from to : Int) where
+  abbrev pub shrinks : Bool
+  shrinks = ltb (bytes_in to.width) (bytes_in from.width)
+
+  abbrev pub wrap : ℕ → ℕ
+  wrap x = cond shrinks (truncate to.width x) (
+      cond (from.signed && ltb (bytes_in from.width) (bytes_in to.width))
+        (narrow to (sign_extend from.width (size_for to.width) x)) x)
+
+  abbrev pub ceiling : ℕ
+  ceiling = min (largest to) (largest from)
+
+  abbrev pub floor : ℕ
+  floor = cond to.signed (all_ones from.width - ceiling) 0
+
+  abbrev pub clamp : ℕ → ℕ
+  clamp x =
+      let capped = cond (is_less from ceiling x) ceiling x in
+      cond (from.signed && is_less from capped floor) floor capped
+
+  abbrev pub keeps_bits : Mode → Bool
+  keeps_bits mode = is_strict mode && not (from.signed && to.signed)
+
+  abbrev pub cast : Mode → ℕ → ℕ
+  cast Mode.Saturating x = wrap (clamp x)
+  cast mode x = cond (keeps_bits mode) x (wrap x)
+
+  abbrev pub can_cast : Mode → ℕ → Bool
+  can_cast mode x = cond (keeps_bits mode && shrinks) (fits_in to.width x) true

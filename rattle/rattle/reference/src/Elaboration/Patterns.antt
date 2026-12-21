@@ -1,0 +1,247 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A pattern is tested first, which only reads. Nothing is moved until its guard holds too.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+from Rattle.body.specs.Types use Access, shared
+use RattleLanguage.Syntax as Mir
+from RattleReference.Elaboration.Builder use
+    Build, DropScope, Steps, aggregate, all_items, as_body, compute, constant, emit, new_variable,
+    temporary_scope
+from RattleReference.Elaboration.Calls use borrow_elements, call_subslice, call_trait
+from RattleReference.Elaboration.Drops use expose_fields
+from RattleReference.Elaboration.Fields use
+    code_place, length_at, minus, needs_unpacking, variant_count
+from RattleReference.Elaboration.Jumps use Fallible, fail_unless, first_success, in_new
+from RattleReference.Elaboration.Places use
+    Place, Use, all_but, body_variable, contents, deref, empties, field, from_end, from_start,
+    is_strict_prefix, project, reading, source_variable, strongest, type_at, unpacking, use_for,
+    writing
+from RattleReference.Elaboration.Temporaries use Elaborator, as_place, as_value, ordinary
+from RattleReference.Elaboration.Uses use
+    borrow, copy_or_move, current_place, stands_for, use_by_value, use_place
+from RattleReference.Names.Items use lang
+from RattleReference.Names.Queries use has_written_drop
+from RattleReference.Prelude use
+    Bool, List, Option, [], any, count_from, done, false, filter, filter_map, flat_map, for_each,
+    get_or, is_some, length, map, none, not, only_if, pure, require, some, true, try_filter,
+    try_map, when, without, ℕ, if◌then◌else◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Types use Ty, bool, of_named, reference_ty, shape, usize
+from RattleReference.Typing.Literals use is_unsized
+from RattleReference.Typing.Tree use
+    Expr, Mode, Pattern, Tree, absent, between, binding, by_ref, by_value, cons, either, elements,
+    equal_to, from_many, many, maybe, pat, pointee, present, variant, wild
+
+pub data Test : Type 0 where
+  variant_test : ℕ → Test
+  order_test : Mir.BinaryOp → Expr → Test
+
+pub data Check : Type 0 where
+  one_of : List (List (Place × Test)) → Check
+  is_variant : ℕ → Check
+  compares : Mir.BinaryOp → Expr → Check
+  equals : Expr → Check
+  has_length : Mir.BinaryOp → ℕ → Check
+  binds : Variable → Mode → Check
+
+-- What a pattern asks of each place, given one choice at each `|`.
+abbrev pub Way : Type 0
+Way = List (Place × Check)
+
+pub record PatternVariable : Type 0 where
+  pub name : Place
+  pub access : Option Access
+  pub is_written_ref : Bool
+  pub source : Place
+
+abbrev pub bound_in : Way → List PatternVariable
+bound_in = filter_map λ (place, check). elim check [
+  | binds x by_value ↦ some (record {
+    name = source_variable x (type_at place);
+    access = none;
+    is_written_ref = false;
+    source = place;
+  })
+  | binds x (by_ref is_written access) ↦ some (record {
+    name = source_variable x (elim place [
+      | project _ (all_but _ _) τ ↦ τ
+      | other ↦ reference_ty access (type_at other)
+    ]);
+    access = some access;
+    is_written_ref = is_written;
+    source = place;
+  })
+  | _ ↦ none
+]
+
+infixr 20 ◌and_then◌
+abbrev ◌and_then◌ : List Way → List Way → List Way
+firsts and_then seconds = flat_map (λ way. map (way ++◌) seconds) firsts
+
+-- The same as alternatives that only test, if it can be put so.
+abbrev as_tests : Way → Option (List (List (Place × Test)))
+as_tests [ (_, one_of choices) ] = some choices
+as_tests way =
+    let tests : List (Place × Test) =
+      filter_map
+        (λ (place, check). elim check [
+          | is_variant which ↦ some (place, variant_test which)
+          | compares op bound ↦ some (place, order_test op bound)
+          | _ ↦ none
+        ])
+        way in
+    only_if (length tests == length way) [ tests ]
+
+-- Alternatives that only test become one check, so that they don't multiply the ways.
+abbrev merged : Place → List Way → List Way
+merged place choices =
+    let tests = filter_map as_tests choices in
+    if length tests == length choices
+    then [ [ (place, one_of (flat_map (λ it. it) tests)) ] ]
+    else choices
+
+mod _ (merge : Place → List Way → List Way) where
+  abbrev mutual
+    ways_at : Tree pat → (Ty → Place) → List Way
+    ways_at (wild _) _ = [ [] ]
+    ways_at (binding τ x mode inner) at = map (◌++ [ (at τ, binds x mode) ]) (ways_at inner at)
+    ways_at (pointee τ inner) at =
+        ways_at inner
+          λ σ. if is_unsized σ then project (at τ) contents τ else project (at τ) deref σ
+    ways_at (equal_to τ value) at = [ [ (at τ, equals value) ] ]
+    ways_at (elements τ front rest back) at =
+        let (before, after) : ℕ × ℕ = (length (from_many front), length (from_many back)) in
+        let has_rest : Bool = elim rest [ absent ↦ false | present _ ↦ true ] in
+        let last_few = map (λ n. project (at τ) (from_end (after - n))) (count_from 0 after) in
+        [ [ (at τ, has_length (if has_rest then Mir.ge else Mir.eq) (before + after)) ] ]
+        and_then ways_of_fields front
+            (map (λ n. project (at τ) (from_start n)) (count_from 0 before))
+        and_then ways_of_rest rest (project (at τ) (all_but before after))
+        and_then ways_of_fields back last_few
+    ways_at (between τ low is_inclusive high) at =
+        let below : Mir.BinaryOp = if is_inclusive then Mir.le else Mir.lt in
+        [ elim low [ present it ↦ [ (at τ, compares Mir.ge it) ] | _ ↦ [] ]
+            ++ elim high [ present it ↦ [ (at τ, compares below it) ] | _ ↦ [] ] ]
+    ways_at (either τ left right) at = merge (at τ) (ways_at left at ++ ways_at right at)
+    ways_at (variant τ which numbers fields) at =
+        map ((at τ, is_variant which) ∷◌)
+          (ways_of_fields fields (map (λ it. project (at τ) (field which it)) numbers))
+
+    ways_of_rest : Tree (maybe pat) → (Ty → Place) → List Way
+    ways_of_rest (present rest) at = ways_at rest at
+    ways_of_rest absent _ = [ [] ]
+
+    ways_of_fields : Tree (many pat) → List (Ty → Place) → List Way
+    ways_of_fields (cons first rest) (at ∷ others) =
+        ways_at first at and_then ways_of_fields rest others
+    ways_of_fields _ _ = [ [] ]
+
+abbrev pub ways : Pattern → Place → List Way
+ways wanted place = ways_at merged wanted λ _. place
+
+abbrev pub every_way : Pattern → Place → List Way
+every_way wanted place = ways_at (λ _ choices. choices) wanted λ _. place
+
+-- For any place.
+abbrev pub variables_of : Pattern → List PatternVariable
+variables_of wanted = bound_in (get_or (ways_at merged wanted (body_variable 0)) 0 [])
+
+abbrev use_of : PatternVariable → Build Use
+use_of variable = elim variable.access [
+  | some access ↦ pure (if variable.is_written_ref then use_for access else reading)
+  | none ↦ use_by_value (type_at variable.source)
+]
+
+abbrev pub use_by_patterns : List Pattern → Build Use
+use_by_patterns patterns = do pure (strongest (← try_map (flat_map variables_of patterns) use_of))
+
+-- Gives each name its own place.
+abbrev pub give_places : DropScope → List PatternVariable → Build (List (Place × Place))
+give_places scope variables = try_map (map (λ it. it.name) variables) λ name. do
+  let place = body_variable (← new_variable (some scope) (type_at name)) (type_at name)
+  stands_for name place >> pure (name, place)
+
+abbrev pub test_variant : Place → ℕ → Fallible
+test_variant place which fail = do
+  when (1 < (← variant_count (type_at place))) do
+    current_place place >>= expose_fields
+    found ← use_place reading place
+    emit (Code.switch found (Code.arm [ which ] Code.skip (Code.otherwise (← as_body fail))))
+
+abbrev pub unpack : Place → (which : ℕ) → Steps
+unpack place which = do
+  when (← needs_unpacking (type_at place))
+      do emit (Code.unpack (← use_place (unpacking which) place) which)
+
+abbrev unpack_for_moves : Way → Steps
+unpack_for_moves way = do
+  moved ← try_filter (bound_in way) λ it. do pure (empties (← use_of it))
+  for_each way λ (place, check). elim check [
+    | is_variant which ↦ when (any (λ it. is_strict_prefix place it.source) moved) do
+      require (not (has_written_drop (← all_items) (type_at place)))
+          "a move out of a type with a destructor"
+      unpack place which
+    | _ ↦ done
+  ]
+
+abbrev borrow_part : Access → Place → Build Variable
+borrow_part access (project whole (all_but front back) _) = do
+  end ← code_place (← current_place whole) >>= length_at (type_at whole) >>= minus back
+  let τ = shape (of_named (lang (← all_items) "range")) [ usize ]
+  range ← aggregate τ 0 [ (← constant usize front), end ]
+  borrow_elements access whole >>= call_subslice (τ, range)
+borrow_part access place = borrow access place
+
+abbrev initialize : PatternVariable → Steps
+initialize variable = do
+  value ← elim variable.access [
+    | some access ↦ borrow_part access variable.source
+    | none ↦ copy_or_move variable.source
+  ]
+  emit (Code.write (← use_place writing variable.name) (Code.move value))
+
+mod _ ⦃inner : Elaborator⦄ where
+  abbrev run_test : Place × Test → Fallible
+  run_test (place, variant_test which) fail = test_variant place which fail
+  run_test (place, order_test op bound) fail = do
+    left ← copy_or_move place
+    right ← as_value ordinary bound
+    fail_unless (← compute bool (Code.binary op (Code.move left) (Code.move right))) fail
+
+  abbrev perform : Place × Check → Fallible
+  perform (_, one_of choices) fail =
+      first_success
+        (map (λ (tests : List (Place × Test)) (next : Steps). for_each tests λ it. run_test it next)
+          choices)
+        fail
+  perform (place, is_variant which) fail = run_test (place, variant_test which) fail
+  perform (place, compares op bound) fail = run_test (place, order_test op bound) fail
+  perform (place, equals value) fail = do
+    let τ = type_at place
+    answer ← in_new temporary_scope λ _. do
+      right ← as_place ordinary reading value >>= borrow shared
+      call_trait bool "partial_eq" [ τ ] [ (← borrow shared place), right ]
+    fail_unless answer fail
+  perform (place, has_length op n) fail = do
+    count ← use_place reading place >>= length_at (type_at place)
+    fail_unless (← compute bool (Code.binary op (Code.move count) (Code.move (← constant usize n))))
+        fail
+  perform (place, binds _ _) _ = use_place reading place >> done
+
+  -- The first way declares the variables. In a guard, one that binds by value stands for its
+  -- source.
+  abbrev pub match_any : DropScope → List Way → (guard : Fallible) → Fallible
+  match_any scope choices guard fail = do
+    declared ← give_places scope (bound_in (get_or choices 0 []))
+    let try_way = λ (way : Way) (next : Steps). do
+      let values = without (λ it. is_some it.access) (bound_in way)
+      for_each way λ it. perform it next
+      for_each (filter (λ it. is_some it.access) (bound_in way)) initialize
+      for_each values λ it. stands_for it.name it.source
+      guard next
+      for_each declared λ (name, place). stands_for name place
+      unpack_for_moves way
+      for_each values initialize
+    first_success (map try_way choices) fail

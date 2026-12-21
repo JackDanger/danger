@@ -1,0 +1,353 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What can be seen of a Linux process, in MIR's terms.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌/◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Ledger, Snapshot, Status, crashed, deadlocked, exited, overflowed, panicked, running, signalled
+from RattleBehavior.Budget use mapped_bytes, new_threads, unmappings
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleLinux.SystemCalls use call_name, ends_quietly, has_report_form, kinds_named, same_name
+from RattleLinux.Translation use Kind, may_be_null, poll_entries
+from RattleLinux.Vectored use sizes_in
+from X86.Base.Bits use Byte, toBytes, toNat
+from X86.Init use eqBits, ◌==◌
+from X86.Std.List use all, countP, sum
+from X86User.Abi.Commands use RLIMIT_STACK
+from X86User.Abi.Flags use MADV_HUGEPAGE, MADV_NOHUGEPAGE
+from X86User.Abi.Signal use SIGILL, SIGPIPE, SIGTRAP, SIG_BLOCK, SIG_IGN, SIG_UNBLOCK
+from X86User.Abi.Sysno use
+    Sysno, getrlimit, madvise, mmap, mremap, number, sched_yield, sysinfo, tgkill
+from X86User.Linux.External.Marshal use argNat
+from X86User.Linux.Interface use
+    Arg, ExitStatus, Request, allocRefused, answered, ending, exited, finished, input, interface,
+    killed, output, refused, sigaction, sigprocmask, started, syscall, threadExited, threadId,
+    timeout, value, vdsoInterrupted
+from X86User.Linux.Monad use u64At
+from X86User.Linux.State use AllocRequest, PageRange, State
+use X86User.Machine.Interface
+from X86User.Machine.Interface use notice, reply, request
+from X86User.Machine.KernelProg use ask, block
+from X86User.Machine.UserMachine use Thread, UserMachine, absent, inKernel
+from native.Bool use eqb, ltb
+use native.List as Lists
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], foldl, map, ◌++◌, ◌∷◌
+from std.Option use Option, get_or, none, some
+
+abbrev pub LinuxEvent : Type 0
+LinuxEvent = Interface.Event interface
+
+-- ## System calls
+
+abbrev pub numbers : List Byte → List ℕ
+numbers bytes = map toNat bytes
+
+abbrev pub as_number : Arg → ℕ
+as_number (value word) = toNat word
+as_number _ = 1
+
+-- The model shows any null pointer as 0. One that isn't null shows as 1, if MIR lets it be null.
+-- So a null anywhere else gives more arguments or more sent buffers than MIR's call has.
+abbrev pub arguments_in : List Arg → List Kind → List ℕ
+arguments_in [] _ = []
+arguments_in (value word ∷ args) kinds = toNat word ∷ arguments_in args (drop 1 kinds)
+arguments_in (_ ∷ args) kinds =
+    let rest = arguments_in args (drop 1 kinds) in
+    cond (any may_be_null (take 1 kinds)) (1 ∷ rest) rest
+
+-- The model leaves out the zero that ends a path.
+abbrev pub sent_in : List Arg → List Kind → List (List ℕ)
+sent_in [] _ = []
+sent_in (input bytes ∷ args) (Kind.path ∷ kinds) = (numbers bytes ++ [ 0 ]) ∷ sent_in args kinds
+sent_in (input bytes ∷ args) kinds = numbers bytes ∷ sent_in args (drop 1 kinds)
+sent_in (_ ∷ args) kinds = sent_in args (drop 1 kinds)
+
+abbrev pub name_of : Sysno → List Arg → Option String
+name_of call args = call_name (number call) (map as_number args)
+
+abbrev pub request_named : String → List Arg → SystemRequest
+request_named name args = record {
+  name = name;
+  arguments = arguments_in args (kinds_named name);
+  sent = sent_in args (kinds_named name);
+}
+
+abbrev pub words_in : (count : ℕ) → List Byte → List ℕ
+words_in zero _ = []
+words_in (suc count) bytes = toNat (u64At bytes 0) ∷ words_in count (drop 8 bytes)
+
+-- The model joins a list's buffers into one.
+abbrev pub pieces : (sizes bytes : List ℕ) → List (List ℕ)
+pieces [] _ = []
+pieces (size ∷ sizes) bytes = take size bytes ∷ pieces sizes (drop size bytes)
+
+-- A program can't make this call itself, since its options are reserved.
+abbrev pub as_report : SystemRequest → SystemRequest
+as_report it =
+    cond (same_name it.name "pwritev2" && has_report_form it.arguments)
+      (record it { name = "report"; arguments = drop 5 it.arguments }) it
+
+-- Too long a list shows only its length, which could otherwise pass for one buffer's size.
+abbrev pub request_with_list : String → List Arg → SystemRequest
+request_with_list name (value file ∷ list ∷ input shown ∷ rest) =
+    let sizes = words_in (length shown / 8) shown in
+    as_report (record {
+      name = name;
+      arguments = toNat file ∷ length shown / 8 ∷ map as_number rest ++ sizes;
+      sent = elim list [ input bytes ↦ pieces sizes (numbers bytes) | _ ↦ [] ] ++ sent_in rest [];
+    })
+request_with_list name args = request_named name args
+
+abbrev pub takes_list : (name : String) → Bool
+takes_list name =
+    any (same_name name)
+      [ "readv", "writev", "preadv", "pwritev", "preadv2", "pwritev2", "recvmsg", "sendmsg" ]
+
+abbrev pub request_of : Sysno → List Arg → SystemRequest
+request_of call args =
+    let name = get_or (name_of call args) "" in
+    cond (takes_list name) (request_with_list name args) (request_named name args)
+
+-- Asking for the machine's memory or the stack's limit. MIR can't, so these aren't in the trace.
+abbrev pub sizes_stack : Sysno → List Arg → Bool
+sizes_stack call args =
+    eqb (number call) (number sysinfo)
+    || eqb (number call) (number getrlimit)
+      && eqb (Lists.get_or (request_of call args).arguments 0 0) RLIMIT_STACK
+
+-- The model's `poll` gives only the last two bytes of each entry.
+abbrev pub with_answers : (entries answers : List ℕ) → List ℕ
+with_answers _ [] = []
+with_answers entries [ low ] = take 6 entries ++ [ low ]
+with_answers entries (low ∷ high ∷ rest) =
+    take 6 entries ++ [ low, high ] ++ with_answers (drop 8 entries) rest
+
+abbrev pub received_in : List Kind → (sent outputs : List (List ℕ)) → List (List ℕ)
+received_in (Kind.updated _ poll_entries ∷ _) (entries ∷ _) outputs =
+    map (with_answers entries) (take 1 outputs) ++ drop 1 outputs
+received_in _ _ outputs = outputs
+
+abbrev pub received_for : SystemRequest → (outputs : List (List ℕ)) → List (List ℕ)
+received_for asked outputs =
+    cond (takes_list asked.name)
+      (elim outputs [ bytes ∷ rest ↦ pieces (sizes_in asked.arguments) bytes ++ rest | [] ↦ [] ])
+      (received_in (kinds_named asked.name) asked.sent outputs)
+
+-- SIG_BLOCK, with a set of eight bytes and no room for the old mask.
+abbrev pub block_call : (set : Interface.U64) → Exchange
+block_call set = record {
+  request = record {
+    name = "rt_sigprocmask_block";
+    arguments = [ SIG_BLOCK, 1, 0, 8 ];
+    sent = [ numbers (toBytes set) ];
+  };
+  received = [];
+  result = pos 0;
+}
+
+abbrev pub waits_after : (thread : ℕ) (was_waiting : Bool) → Event → Bool
+waits_after thread was_waiting (requested own _) = was_waiting || eqb own thread
+waits_after thread was_waiting (replied own _) = was_waiting && not (eqb own thread)
+waits_after _ was_waiting _ = was_waiting
+
+-- Linux can fail a call with no request, and it repeats a request to cut the call short. Either way
+-- the call shows one request. A thread that gets no reply never makes another call.
+abbrev pub add_event : List Event → LinuxEvent → List Event
+add_event trace (request id (syscall call args is_cut)) =
+    cond (sizes_stack call args || is_cut && foldl (waits_after id) false trace) trace
+      (trace ++ [ requested id (request_of call args) ])
+add_event trace (reply id (syscall call args _) answer) =
+    let asked = request_of call args in
+    let it : Exchange = record {
+      request = asked;
+      received = received_for asked (map numbers answer.outputs);
+      result = from_bits i64 (toNat answer.result);
+    } in
+    cond (sizes_stack call args) trace (
+      cond (foldl (waits_after id) false trace) trace (trace ++ [ requested id it.request ])
+      ++ [ replied id it ])
+-- The model answers a few calls itself, and shows each as one event. `sched_yield` has no name, so
+-- it isn't in the trace.
+add_event trace (notice id (answered call result)) =
+    let asked = request_of call [] in
+    let it : Exchange = record {
+      request = asked;
+      received = [];
+      result = from_bits i64 (toNat result);
+    } in
+    cond (is_some (name_of call [])) (trace ++ [ requested id asked, replied id it ]) trace
+add_event trace (notice id (sigprocmask how set)) =
+    cond (eqb how SIG_BLOCK)
+      (trace ++ [ requested id (block_call set).request, replied id (block_call set) ]) trace
+add_event trace _ = trace
+
+-- ## Other events
+
+abbrev pub is_ordinary_arg : Arg → Bool
+is_ordinary_arg (value _) = true
+is_ordinary_arg (input _) = true
+is_ordinary_arg (output _) = true
+is_ordinary_arg _ = false
+
+abbrev pub is_farewell : Sysno → List Arg → Bool
+is_farewell call args =
+    eqb (number call) (number tgkill) && ends_quietly (Lists.get_or (map as_number args) 2 0)
+
+abbrev pub is_ordinary_request : Request → Bool
+is_ordinary_request (syscall call args _) =
+    (is_some (name_of call args) || sizes_stack call args || is_farewell call args)
+    && all args is_ordinary_arg
+is_ordinary_request (timeout _ _ _) = true
+is_ordinary_request threadId = true
+is_ordinary_request _ = false
+
+-- Anything else, such as a fork, a signal handler or a bad pointer, counts as a crash.
+abbrev pub is_ordinary : LinuxEvent → Bool
+is_ordinary (request _ it) = is_ordinary_request it
+is_ordinary (reply _ it _) = is_ordinary_request it
+is_ordinary (Interface.act _) = true  -- the world's doing, which `outside` limits
+is_ordinary (notice _ (started _ _)) = true
+is_ordinary (notice _ (answered call _)) =
+    is_some (name_of call []) || eqb (number call) (number sched_yield)
+is_ordinary (notice _ threadExited) = true
+is_ordinary (notice _ (ending _)) = true
+is_ordinary (notice _ (finished _)) = true
+is_ordinary (notice _ (refused _)) = true
+is_ordinary (notice _ (allocRefused _ _ _ _)) = true
+is_ordinary (notice _ (vdsoInterrupted _)) = true
+is_ordinary (notice _ (sigaction signal action)) = eqb signal SIGPIPE && u64At action 0 == SIG_IGN
+is_ordinary (notice _ (sigprocmask how _)) = eqb how SIG_BLOCK || eqb how SIG_UNBLOCK
+is_ordinary _ = false
+
+-- ## Memory and threads
+
+-- A request to Linux's allocator, and the pages that it gave, if any.
+abbrev pub Allocation : Type 0
+Allocation = AllocRequest × Option PageRange
+
+-- CLONE_VM, _FS, _FILES, _SIGHAND, _THREAD and _SYSVSEM.
+abbrev pub thread_flags : ℕ
+thread_flags = 0x50f00
+
+-- MAP_PRIVATE and _ANONYMOUS, with or without _STACK, which only rules out huge pages.
+abbrev pub are_map_flags : ℕ → Bool
+are_map_flags flags = eqb flags 0x22 || eqb flags 0x20022
+
+-- To use huge pages, or not to.
+abbrev pub is_page_advice : ℕ → Bool
+is_page_advice advice = eqb advice MADV_HUGEPAGE || eqb advice MADV_NOHUGEPAGE
+
+abbrev pub is_file_map : (protection flags : ℕ) → Bool
+is_file_map protection flags = eqb protection 1 && eqb flags 2
+
+abbrev pub is_file_advice : ℕ → Bool
+is_file_advice advice = eqb advice 2 || eqb advice 3 || eqb advice 4
+
+-- Any other way of asking counts as a crash, since it could be meant to fail. A map is of private
+-- zeros, anywhere, to read and write. A remap may move its pages anywhere.
+abbrev pub is_plain_allocation : Allocation → Bool
+is_plain_allocation (AllocRequest.map record { call = mmap; args = args } _ _ _ _, _) =
+    eqb (argNat args 0) 0
+    && (eqb (argNat args 2) 3 && are_map_flags (argNat args 3) || is_file_map (argNat args 2) (argNat args 3))
+is_plain_allocation (AllocRequest.map record { call = mremap; args = args } _ _ _ _, _) =
+    eqb (argNat args 3) 1
+is_plain_allocation (AllocRequest.modify record { call = madvise; args = args } _, _) =
+    is_page_advice (argNat args 2) || is_file_advice (argNat args 2)
+is_plain_allocation (AllocRequest.unmap _ _, _) = true
+is_plain_allocation (AllocRequest.thread _ flags, _) = eqb (toNat flags) thread_flags
+is_plain_allocation (AllocRequest.growStack _, _) = true
+is_plain_allocation _ = false
+
+abbrev pub bytes_asked : Allocation → ℕ
+bytes_asked (AllocRequest.map _ _ _ pages _, _) = pages.count * 4096
+bytes_asked _ = 0
+
+-- A remap can split a mapping too, and so can advice. The model first asks, of no pages, whether
+-- Linux takes such advice at all.
+abbrev pub asks_to_unmap : Allocation → Bool
+asks_to_unmap (AllocRequest.unmap _ _, _) = true
+asks_to_unmap (AllocRequest.map record { call = mremap; args = _ } _ _ _ _, _) = true
+asks_to_unmap (AllocRequest.modify _ pages, _) = ltb 0 pages.count
+asks_to_unmap _ = false
+
+-- Linux said no, or found no free addresses. A refused remap or advice excuses nothing.
+abbrev pub refuses_memory : Allocation → Bool
+refuses_memory (AllocRequest.map record { call = mmap; args = _ } _ _ _ _, none) = true
+refuses_memory _ = false
+
+abbrev pub asks_for_thread : LinuxEvent → Bool
+asks_for_thread (notice _ (started _ _)) = true
+asks_for_thread (notice _ (refused _)) = true
+asks_for_thread _ = false
+
+abbrev pub refuses_thread : LinuxEvent → Bool
+refuses_thread (notice _ (refused _)) = true
+refuses_thread _ = false
+
+abbrev pub ledger_of : List LinuxEvent → List Allocation → Ledger
+ledger_of events allocations = record {
+  asked = elim [
+    | mapped_bytes ↦ sum (map bytes_asked allocations)
+    | unmappings ↦ countP asks_to_unmap allocations
+    | new_threads ↦ countP asks_for_thread events
+  ];
+  refused_maps =
+      λ has_size. countP (λ it. refuses_memory it && has_size (bytes_asked it)) allocations;
+  refused_threads = countP refuses_thread events;
+}
+
+-- ## A snapshot
+
+-- Only another thread can make it run.
+abbrev pub is_stuck : State → Thread interface State → Bool
+is_stuck _ absent = true
+is_stuck kernel (inKernel _ (ask (block is_over) _)) = not (is_over kernel)
+is_stuck _ _ = false
+
+-- A panic is an illegal instruction, and an overflow is a breakpoint.
+abbrev pub status_of : Option ExitStatus → (all_stuck : Bool) → Status
+status_of none all_stuck = cond all_stuck deadlocked running
+status_of (some (exited code)) _ = exited (toNat code)
+status_of (some (killed signal)) _ =
+    cond (eqb signal SIGILL) panicked (
+      cond (eqb signal SIGTRAP) overflowed (cond (ends_quietly signal) (signalled signal) crashed))
+status_of (some _) _ = crashed
+
+abbrev pub thread_of : LinuxEvent → Option ℕ
+thread_of (request id _) = some id
+thread_of (reply id _ _) = some id
+thread_of (notice id _) = some id
+thread_of _ = none
+
+abbrev pub is_unblock : LinuxEvent → Bool
+is_unblock (notice _ (sigprocmask how _)) = eqb how SIG_UNBLOCK
+is_unblock _ = false
+
+abbrev pub before_farewells : (leaving : List ℕ) → List LinuxEvent → List LinuxEvent
+before_farewells _ [] = []
+before_farewells leaving (event ∷ rest) =
+    let gone = elim (thread_of event) [ some id ↦ any (eqb id) leaving | none ↦ false ] in
+    cond (is_unblock event)
+      (before_farewells (elim (thread_of event) [ some id ↦ id ∷ leaving | none ↦ leaving ]) rest)
+      (cond gone (before_farewells leaving rest) (event ∷ before_farewells leaving rest))
+
+-- MIR has no kills, so in its terms a killed process is one that was still running.
+abbrev pub observe : (was_killed : Bool) → UserMachine interface State → List LinuxEvent → Snapshot
+observe was_killed process events = record {
+  status =
+      cond (all events is_ordinary && all process.kernel.allocHistory is_plain_allocation)
+        (cond was_killed running
+          (status_of process.status (all process.threads (is_stuck process.kernel))))
+        crashed;
+  trace = foldl add_event [] (before_farewells [] events);
+  ledger = ledger_of events process.kernel.allocHistory;
+}

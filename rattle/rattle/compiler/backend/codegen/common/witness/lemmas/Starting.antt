@@ -1,0 +1,277 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The processor as the outermost call of linked code begins. It returns to a trap.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use symbol_is_low
+from Rattle.assembler.specs.Machine use Core, register_number, stored, wrap
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.o3_interface.specs.Boundary use IsCalled, return_address
+from Rattle.o3_interface.specs.Frame use IsSane
+from Rattle.o3_witness.specs.Lemmas.Linking.Layout use
+    cache_address, cache_bytes, stack_address, stack_bytes
+from Rattle.o3_witness.specs.Lemmas.Linking.Listing use tested_bytes
+from Rattle.o3_witness.specs.Witness use IsRunnable, IsSmall, Link
+from Rattle.object.specs.Code use Code, are_inside
+from Rattle.object.specs.Lemmas.Relocate use of_are_inside
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+from Rattle.x64_refinement.specs.Instructions use R14, R15, Rbx, Rdi, Register, Rsi, Rsp
+from Rattle.x86_processor.specs.Instruction use Host, Registers, is_kernel_entry
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Cpu
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use FunctionId
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+use X86.Proofs.Unfold
+from X86.State.Regs use Gpr, Gpr-ofNumber
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The registers that a call gives a meaning.
+record Given : Type 0 where
+  first : ℕ
+  second : ℕ
+  stack : ℕ
+  thread : ℕ
+  limit : ℕ
+
+abbrev word_in : Given → Gpr → ℕ
+word_in it Gpr.rdi = it.first
+word_in it Gpr.rsi = it.second
+word_in it Gpr.rsp = it.stack
+word_in it Gpr.r14 = it.thread
+word_in it Gpr.r15 = it.limit
+word_in _ _ = 0
+
+registers_for : (pc : ℕ) → Given → Registers
+registers_for pc it = record {
+  rip = ofNat 64 pc;
+  gpr = Table.ofFn λ r. ofNat 64 (word_in it r);
+  flags = record {
+    cf = false;
+    pf = false;
+    af = false;
+    zf = false;
+    sf = false;
+    of = false;
+    df = false;
+  };
+  vec = Table.const (ofNat 512 0);
+  mask = Table.const (ofNat 64 0);
+  resumes = false;
+}
+
+abbrev word_of : Registers → Register → ℕ
+word_of registers r = toNat (Table.get registers.gpr (Gpr-ofNumber (register_number r)))
+
+record HasGiven (pc : ℕ) (it : Given) (registers : Registers) : Type 0 where
+  rip : registers.rip ≡ ofNat 64 pc
+  copies_forward : registers.flags.df ≡ false
+  rdi : word_of registers Rdi ≡ toNat (ofNat 64 it.first)
+  rsi : word_of registers Rsi ≡ toNat (ofNat 64 it.second)
+  rsp : word_of registers Rsp ≡ toNat (ofNat 64 it.stack)
+  r14 : word_of registers R14 ≡ toNat (ofNat 64 it.thread)
+  r15 : word_of registers R15 ≡ toNat (ofNat 64 it.limit)
+  rbx : word_of registers Rbx ≡ 0
+
+has_given : (pc : ℕ) (it : Given) → HasGiven pc it (registers_for pc it)
+unfolding registers_for Unfold.all
+has_given _ _ = record {
+  rip = refl;
+  copies_forward = refl;
+  rdi = refl;
+  rsi = refl;
+  rsp = refl;
+  r14 = refl;
+  r15 = refl;
+  rbx = refl;
+}
+
+stored_is_byte : (count address word other : ℕ) → stored count address word (λ _. 0) other < 256
+unfolding stored
+stored_is_byte zero _ _ _ = omega
+stored_is_byte (suc count) address word other =
+    grind_qf only (stored_is_byte count (address + 1) (word / 256) other)
+
+-- ## Code that passes a test is small
+
+pub is_small : (code : Code)
+    → all (λ n. ltb n 256) code.bytes
+        && ltb (length code.bytes) (2 ^ 20)
+        && are_inside code.relocations (length code.bytes)
+      ≡ true
+    → IsSmall code
+is_small code passes = record {
+  are_bytes = tested_bytes code.bytes (grind_qf only passes);
+  is_short = grind_qf only passes;
+  are_inside = of_are_inside code.relocations _ (grind_qf only passes);
+}
+
+-- ## The first state
+
+abbrev or_else : Option ℕ → ℕ → ℕ
+or_else (some n) _ = n
+or_else none n = n
+
+-- How much of the stack a program may use.
+mod _ {machine : Host} {program : Program} {id : FunctionId} {code : Code}
+    (it : Link machine program id code) where
+  abbrev pub is_stack : (address : ℕ) → Bool
+  is_stack = in_range it.x86.setting.stack
+
+  abbrev pub core : Cpu Registers → Core
+  core = core_of (x86_chip it.x86.machine)
+
+  pub record HasBounds : Type 0 where
+    pub stack_start : it.x86.setting.stack.start ≡ stack_address
+    pub stack_size : it.x86.setting.stack.size ≡ stack_bytes
+    pub cache_start : it.x86.setting.image.table_space.start ≡ cache_address
+    pub cache_size : it.x86.setting.image.table_space.size ≡ cache_bytes
+    pub no_cache_words : it.x86.setting.image.cache_words.size ≡ 0
+
+  pub has_bounds : HasBounds
+  has_bounds = record {
+    stack_start = ap (λ (part : Range). part.start) it.has_stack;
+    stack_size = ap (λ (part : Range). part.size) it.has_stack;
+    cache_start = ap (λ (part : Range). part.start) it.has_cache;
+    cache_size = ap (λ (part : Range). part.size) it.has_cache;
+    no_cache_words = ap (λ (part : Range). part.size) it.has_no_cache_words;
+  }
+
+  pub image_is_mapped : (address : ℕ)
+      → is_some (it.x86.setting.image.bytes address) ≡ true
+      → (4096 ≤ address) × (address < cache_address)
+  image_is_mapped address = by_byte _ refl
+    where
+      by_byte : (found : Option ℕ)
+          → it.x86.setting.image.bytes address ≡ found
+          → is_some found ≡ true
+          → (4096 ≤ address) × (address < cache_address)
+      by_byte (some n) is _ = omega only (it.image_is_low address n is)
+      by_byte none _ never = absurd (cc only never)
+
+  pub is_sane : (cpu : Cpu Registers)
+      → IsRunnable it.x86.setting.image is_stack cpu
+      → IsSane it.x86.setting cpu.bytes
+  is_sane _ runnable = record {
+    has_bytes = runnable.has_bytes;
+    has_image = λ address n found. (runnable.has_image address n found).0;
+    image_is_apart = λ address found. grind_qf only (image_is_mapped address found, has_bounds);
+    stack_is_mapped = λ address inside. grind_qf only (inside, has_bounds);
+  }
+
+  abbrev trap : ℕ
+  trap = it.linked.address (Symbol.Runtime Runtime.Overflow) + 2
+
+  pub traps : is_kernel_entry it.x86.setting.image trap ≡ true
+  traps =
+      let next : trap + 1 ≡ it.linked.address (Symbol.Runtime Runtime.Overflow) + 3 = omega only in
+      let low = it.x86.is_linked.has_code _ _ (it.abort_traps.byte 2 (omega only)) in
+      let high =
+        rw (← next) at (it.x86.is_linked.has_code _ _ (it.abort_traps.byte 3 (omega only))) in
+      rw (low.0, low.1, high.0, high.1)
+
+  -- Its two arguments are these words, and all other memory is zero.
+  pub record Start (first second : ℕ) : Type 0 where
+    pub cpu : Cpu Registers
+    pub is_at : toNat cpu.registers.rip ≡ it.linked.address (Symbol.Function id)
+    pub is_called : IsCalled it.x86.setting (core cpu)
+    pub is_outermost : (core cpu).register Rsp + 8 ≡ end_of it.x86.setting.stack
+    pub returns_to_trap :
+        return_address (core cpu) ≡ it.linked.address (Symbol.Runtime Runtime.Overflow) + 2
+    pub has_first : (core cpu).register Rdi ≡ first
+    pub has_second : (core cpu).register Rsi ≡ second
+    pub has_zero : (core cpu).register Rbx ≡ 0
+    pub is_runnable : IsRunnable it.x86.setting.image is_stack cpu
+    pub is_zero :
+        (address : ℕ) → cache_address ≤ address → address < stack_address → cpu.bytes address ≡ 0
+
+  abbrev last_word : ℕ
+  last_word = stack_address + stack_bytes - 8
+
+  first_bytes : (address : ℕ) → ℕ
+  first_bytes address =
+      or_else (it.x86.setting.image.bytes address) (stored 8 last_word trap (λ _. 0) address)
+
+  above_image : (address : ℕ)
+      → cache_address ≤ address
+      → first_bytes address ≡ stored 8 last_word trap (λ _. 0) address
+  unfolding first_bytes
+  above_image address is_above = grind_qf only (image_is_mapped address, is_above)
+
+  are_bytes : (address : ℕ) → first_bytes address < 256
+  unfolding first_bytes
+  are_bytes address = by_byte _ refl
+    where
+      by_byte : (found : Option ℕ)
+          → it.x86.setting.image.bytes address ≡ found
+          → or_else found (stored 8 last_word trap (λ _. 0) address) < 256
+      by_byte (some n) is = (it.image_is_low address n is).2
+      by_byte none _ = stored_is_byte 8 last_word trap address
+
+  has_image :
+      (address n : ℕ) → it.x86.setting.image.bytes address ≡ some n → first_bytes address ≡ n
+  unfolding first_bytes
+  has_image _ _ found = rw found
+
+  pub start : (first second : ℕ) → first < 2 ^ 64 → second < 2 ^ 64 → Start first second
+  start first second first_fits second_fits =
+      let entry = it.linked.address (Symbol.Function id) in
+      let given : Given = record {
+        first = first;
+        second = second;
+        stack = last_word;
+        thread = wrap it.x86.setting.thread_pointer;
+        limit = stack_address + reserved_stack it.x86.setting.program;
+      } in
+      let cpu : Cpu Registers = record {
+        registers = registers_for entry given;
+        bytes = first_bytes;
+      } in
+      let has = has_given entry given in
+      let rsp : (core cpu).register Rsp ≡ last_word =
+        has.rsp ∙ toNat-ofNat_of_lt 64 _ (omega only) in
+      let has_room : reserved_stack it.x86.setting.program < stack_bytes = omega only in
+      let limit = has.r15 ∙ toNat-ofNat_of_lt 64 _ (omega only has_room) in
+      let returns : return_address (core cpu) ≡ trap = rw rsp (
+        load_cong 8 last_word last_word _ first_bytes
+          (λ i _. ap (◌% 256) (above_image (last_word + i) (omega only)))
+        ∙ load-stored 8 last_word trap (λ _. 0)
+        ∙ omega only it.abort_traps.in_user_space) in
+      record {
+        cpu = cpu;
+        is_at =
+            ap toNat has.rip
+            ∙ toNat-ofNat_of_lt 64 _ (omega only (symbol_is_low it.linked (Symbol.Function id)));
+        is_called = record {
+          can_return = omega only (returns, it.abort_traps.in_user_space);
+          is_aligned = omega only rsp;
+          has_thread_pointer = has.r14 ∙ toNat-ofNat_of_lt 64 _ (omega only);
+          has_limit = omega only (limit, has_bounds);
+          is_above_limit = omega only (limit, rsp, has_room);
+        };
+        is_outermost = omega only (rsp, has_bounds);
+        returns_to_trap = returns;
+        has_first = has.rdi ∙ toNat-ofNat_of_lt 64 _ first_fits;
+        has_second = has.rsi ∙ toNat-ofNat_of_lt 64 _ second_fits;
+        has_zero = has.rbx;
+        is_runnable = record {
+          copies_forward = has.copies_forward;
+          has_bytes = are_bytes;
+          has_image = λ address n found. (has_image address n found,
+              grind_qf only (it.image_is_low address n found, has_bounds));
+        };
+        is_zero = λ address high low.
+            above_image address high
+            ∙ (stored_writes 8 last_word trap λ _. 0).keeps address (omega only low);
+      }

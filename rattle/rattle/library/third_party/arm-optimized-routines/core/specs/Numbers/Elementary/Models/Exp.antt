@@ -1,0 +1,314 @@
+-- Double-precision 2^x function.
+--
+-- Copyright (c) 2018, Arm Limited.
+-- SPDX-License-Identifier: MIT
+--
+-- ===----------------------------------------------------------------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+--
+-- Correctly-rounded power function for two binary64 values.
+--
+-- Copyright (c) 2022-2025 CERN and Inria
+-- Authors: Tom Hubrecht and Paul Zimmermann
+--
+-- This file is part of the CORE-MATH project
+-- (https://core-math.gitlabpages.inria.fr/).
+--
+-- Permission is hereby granted, free of charge, to any person obtaining a copy
+-- of this software and associated documentation files (the "Software"), to deal
+-- in the Software without restriction, including without limitation the rights
+-- to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+-- copies of the Software, and to permit persons to whom the Software is
+-- furnished to do so, subject to the following conditions:
+--
+-- The above copyright notice and this permission notice shall be included in all
+-- copies or substantial portions of the Software.
+--
+-- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+-- IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+-- FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+-- AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+-- LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+-- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+-- SOFTWARE.
+-- Modified by Anthropic, 2026-12-14
+
+-- What `exp.rt` and `tables/exp.rt` compute, operation by operation.
+use Prim.Native.Nat as Nat
+from Prim.Native.Nat use ℕ, ◌^◌
+use Rattle.core.specs.Numbers.Elementary.Models.Double as D
+from Rattle.core.specs.Numbers.Elementary.Models.Double use Double
+from Rattle.core.specs.Numbers.Elementary.Models.ExpTable use powers
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use
+    abs, from_bits, lit, mul_add, neg, to_bits, to_whole, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Numbers.Elementary.Models.QuarterTurns use at_or
+from RattleIeee.Arithmetic use ties_even, toward_negative
+from RattleIeee.Compare use le, lt
+from RattleIeee.Float use Float, canonicalize, is_nan, with_sign
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use []
+from std.Path use ◌≡◌
+
+-- The bits of a normal number above 0, with at most 22 digits.
+abbrev pub IsShort : (bits : ℕ) → Type 0
+IsShort bits = Nat.◌≤◌ (2 ^ 52) bits × Nat.◌<◌ bits 0x7ff0000000000000 × (Nat.◌%◌ bits (2 ^ 31) ≡ 0)
+
+abbrev pub IsBetween : (x low high : Float) → Bool → Type 0
+IsBetween x low high result =
+    IsShort (to_bits low) × IsShort (to_bits high) × Nat.◌≤◌ (to_bits low) (to_bits high)
+    → result ≡ (le low (with_sign false x) && lt (with_sign false x) high)
+
+abbrev pub small : Float
+small = lit 0x3e10000000000000
+
+abbrev pub tiny : Float
+tiny = lit 0x3c30000000000000
+
+abbrev pub moderate : Float
+moderate = lit 0x4084a00000000000
+
+abbrev pub one : Float
+one = lit 0x3ff0000000000000
+
+abbrev pub word : ℕ → ℕ
+word n = Nat.◌%◌ n (2 ^ 64)
+
+unfoldable pub power_row : (steps : ℕ) → ℕ × Float
+power_row steps =
+    let row = at_or powers (Nat.◌%◌ steps 128) [] in (at_or row 0 0, from_bits (at_or row 1 0))
+
+unfoldable pub power : (steps : ℕ) → Float × Float
+power steps =
+    let row = at_or powers (Nat.◌%◌ steps 128) [] in
+    (from_bits (word (Nat.◌+◌ (at_or row 0 0) (word (Nat.◌*◌ steps (2 ^ 45))))),
+      from_bits (at_or row 1 0))
+
+abbrev pub whole : Float
+whole = lit 0x4338000000000000
+
+abbrev pub per_step : Float
+per_step = lit 0x40671547652b82fe
+
+abbrev pub step_back : Float
+step_back = lit 0xbf762e42fefa39ef
+
+abbrev pub step_back_low : Float
+step_back_low = lit 0xbc0abc9e3b39803f
+
+abbrev pub shifted : Float → Float
+shifted x = mul_add x per_step whole
+
+-- Else the bits of the steps are a NaN's, which no model gives.
+abbrev pub HasSteps : Float → Type 0
+HasSteps x = is_nan (shifted x) ≡ false
+
+unfoldable pub steps_in : Float → Float × ℕ × Float
+steps_in x =
+    let count = shifted x - whole in (count, to_bits (shifted x), mul_add count step_back x)
+
+abbrev pub less : ℕ → ℕ → ℕ
+less a b = word (Nat.◌-◌ (Nat.◌+◌ a (2 ^ 64)) b)
+
+unfoldable pub half_powers : (steps : ℕ) → (Float × Float) × (Float × Float)
+half_powers steps = (power (less steps 128), power (less (less 0 128) steps))
+
+abbrev pub normal_square : Float → Float
+normal_square r = mul_add r r (lit 0x2d30000000000000)
+
+unfoldable pub growth : (offset rough r : Float) → Float
+growth offset rough r =
+    let lower = mul_add rough (lit 0x3fc555555555546a) (lit 0x3fdffffffffffdbd) in
+    let upper = mul_add rough (lit 0x3f811111610b9881) (lit 0x3fa55555cf16ce62) in
+    mul_add (normal_square r) (mul_add (normal_square rough) upper lower) (r + offset)
+
+unfoldable pub exp_near : Float → Float
+exp_near x =
+    let steps = steps_in x in
+    let row = power steps.1 in
+    mul_add row.0 (growth row.1 steps.2 (mul_add steps.0 step_back_low steps.2)) row.0
+
+abbrev pub exp2_shifted : Float → Float
+exp2_shifted x = x + lit 0x42c8000000000000
+
+abbrev pub exp2_growth : (offset r : Float) → Float
+exp2_growth offset r =
+    let square = normal_square r in
+    let lower = mul_add r (lit 0x3fac6b08d7049f89) (lit 0x3fcebfbdff82c362) in
+    let upper = mul_add r (lit 0x3f55d8804d815e92) (lit 0x3f83b2abe02bb6a9) in
+    mul_add square (mul_add square upper lower) (mul_add r (lit 0x3fe62e42fefa39ef) offset)
+
+unfoldable pub exp2_near : Float → Float
+exp2_near x =
+    let row = power (to_bits (exp2_shifted x)) in
+    mul_add row.0 (exp2_growth row.1 (x - (exp2_shifted x - lit 0x42c8000000000000))) row.0
+
+abbrev pub cosh_rest : (up down : Float × Float) (r : Float) → Float
+cosh_rest up down r =
+    let square = r * r in
+    let head = D.fast_sum up.0 down.0 in
+    let slope = (up.0 - down.0) * r in
+    let even = head.0 * mul_add square (lit 0x3fa55555cf16ce62) (lit 0x3fdffffffffffdbd) in
+    let curve =
+      mul_add slope (mul_add square (lit 0x3f811111610b9881) (lit 0x3fc555555555546a)) even in
+    mul_add square curve (mul_add down.0 down.1 (up.0 * up.1) + (head.1 + slope))
+
+unfoldable pub cosh_near : Float → Float
+cosh_near x =
+    let steps = steps_in x in
+    let rows = half_powers steps.1 in
+    rows.0.0 + rows.1.0 + cosh_rest rows.0 rows.1 (mul_add steps.0 step_back_low steps.2)
+
+-- The steps, the high part and the low part.
+abbrev pub Reduced : Type 0
+Reduced = ℕ × Float × Float
+
+unfoldable pub nearest_steps : (x factor : Float) → Float × ℕ
+nearest_steps x factor = let sum = mul_add x factor whole in (sum - whole, to_bits sum)
+
+unfoldable pub reduce : Double → Reduced
+reduce x =
+    let near = nearest_steps x.0 per_step in
+    (near.1, mul_add near.0 step_back x.0, mul_add near.0 step_back_low x.1)
+
+unfoldable pub series : (square : Float) → Float × Float
+series square = (mul_add square (lit 0x3f81111111111111) (lit 0x3fc5555555555555),
+    mul_add square (lit 0x3f56c16c16c16c17) (lit 0x3fa5555555555555))
+
+unfoldable pub grown : (start high tail : Float) → Double
+grown start high tail =
+    let head = mul_add start high start in
+    (head, mul_add start tail (mul_add start high (start - head)))
+
+abbrev pub tail : (offset high low : Float) → Float
+tail offset high low =
+    let low = low + offset in
+    let square = high * high in
+    let lower = mul_add high (lit 0x3fc5555555555555) (lit 0x3fe0000000000000) in
+    let upper =
+      mul_add square (lit 0x3f56c16c16c16c17)
+        (mul_add high (lit 0x3f81111111111111) (lit 0x3fa5555555555555)) in
+    mul_add square (mul_add square upper lower) (mul_add low (mul_add square lower high) low)
+
+unfoldable pub evaluate : Reduced → Double
+evaluate x = let row = power x.0 in grown row.0 x.1 (tail row.1 x.1 x.2)
+
+abbrev pub tails : (up_offset down_offset high low : Float) → Float × Float
+tails up_offset down_offset high low =
+    let r = high + low in
+    let square = r * r in
+    let terms = series square in
+    let odd = r * terms.0 in
+    let even = mul_add square terms.1 (lit 0x3fe0000000000000) in
+    (mul_add square (even + odd) (mul_add up_offset high up_offset + low),
+      mul_add square (even - odd) (mul_add down_offset (neg high) down_offset - low))
+
+unfoldable pub halves : Float → Double × Double
+halves x =
+    let x = reduce (D.exactly (canonicalize x)) in
+    let up = (half_powers x.0).0 in
+    let down = (half_powers x.0).1 in
+    let rest = tails up.1 down.1 x.1 x.2 in (grown up.0 x.1 rest.0, grown down.0 (neg x.1) rest.1)
+
+abbrev pub rounded : Double → Float
+rounded x = x.0 + x.1
+
+unfoldable pub power_of_two : Float → Float
+power_of_two exponent =
+    from_bits (word (Nat.◌*◌ (to_bits (exponent + lit 0x43300000000003ff)) (2 ^ 52)))
+
+unfoldable pub scale : (value exponent : Float) → Float
+scale value exponent =
+    let half = to_whole toward_negative (exponent * lit 0x3fe0000000000000) in
+    value * power_of_two half * power_of_two (exponent - half)
+
+unfoldable pub at_most : (value most : Float) → Float
+at_most value most = cond (lt most value) most value
+
+unfoldable pub exp_parts : Double → Float × Float
+exp_parts x =
+    let high =
+      neg (at_most (neg (at_most x.0 (lit 0x4089000000000000))) (lit 0x4089000000000000)) in
+    let k = to_whole ties_even (high * lit 0x3ff71547652b82fe) in
+    (rounded (evaluate (reduce (mul_add k (neg D.ln_2.0) high, mul_add k (neg D.ln_2.1) x.1))), k)
+
+unfoldable pub exp_far : Double → Float
+exp_far x = let parts = exp_parts x in scale parts.0 parts.1
+
+unfoldable pub exp : Double → Float
+exp x = cond (lt (abs x.0) moderate) (rounded (evaluate (reduce x))) (exp_far x)
+
+unfoldable pub exp_of_large_product : Double → Float → Float
+exp_of_large_product x y =
+    let rough = x.0 * y in
+    exp (cond (lt (abs rough) (lit 0x4089000000000000)) (D.times x y) (D.exactly rough))
+
+unfoldable pub half_exp : Float → Float
+half_exp x = let parts = exp_parts (D.exactly (canonicalize x)) in scale parts.0 (parts.1 - one)
+
+unfoldable pub less_one : Float → Double
+less_one x =
+    let power = evaluate (reduce (D.exactly x)) in
+    let head = D.sum power.0 (lit 0xbff0000000000000) in (head.0, head.1 + power.1)
+
+unfoldable pub tanh_near : Float → Float
+tanh_near x =
+    let power = evaluate (reduce (D.exactly (x + x))) in
+    let above = D.fast_sum power.0 one in
+    let rough = one / above.0 in
+    let error = mul_add rough (neg (above.1 + power.1)) (mul_add rough (neg above.0) one) in
+    let more = mul_add error (mul_add error error error) error in
+    let twice = neg (rough + rough) in
+    let head = D.fast_sum one twice in head.0 + mul_add more twice head.1
+
+unfoldable pub odd : (x size : Float) → Float
+odd x size = cond (eqb (Nat.◌/◌ (to_bits x) (2 ^ 63)) 1) (neg size) size
+
+-- ---- The methods, which give these but for a NaN's bits
+
+unfoldable pub exp64 : Float → Float
+exp64 x =
+    cond (lt (with_sign false x) (lit 0x4085e00000000000)) (exp_near (canonicalize x))
+      (cond (lt x (lit 0xc087500000000000)) (lit 0) (exp_far (D.exactly (canonicalize x))))
+
+unfoldable pub exp2 : Float → Float
+exp2 x =
+    cond (lt (with_sign false x) (lit 0x408f400000000000)) (exp2_near (canonicalize x))
+      (cond (lt x (lit 0xc090d40000000000)) (lit 0) (exp_of_large_product D.ln_2 (canonicalize x)))
+
+abbrev pub short_exp_m1 : Float → Float
+short_exp_m1 x = mul_add (x * x) (mul_add x (lit 0x3fc5555555555555) (lit 0x3fe0000000000000)) x
+
+unfoldable pub exp_m1 : Float → Float
+exp_m1 x =
+    let size = with_sign false x in
+    cond (le small size && lt size moderate) (rounded (less_one (canonicalize x))) (
+      cond (lt size tiny) (canonicalize x) (
+        cond (lt size small) (short_exp_m1 (canonicalize x))
+          (cond (lt x (lit 0)) (lit 0xbff0000000000000) (exp_far (D.exactly (canonicalize x))))))
+
+abbrev pub parted : (up down : Double) → Float
+parted up down = let head = D.fast_sum up.0 (neg down.0) in head.0 + (head.1 + (up.1 - down.1))
+
+unfoldable pub sinh : Float → Float
+sinh x =
+    let size = with_sign false x in
+    cond (le small size && lt size moderate) (odd x (parted (halves size).0 (halves size).1))
+      (cond (lt size small) (canonicalize x) (odd x (half_exp size)))
+
+unfoldable pub cosh : Float → Float
+cosh x =
+    let size = with_sign false x in
+    cond (lt size small) one
+      (cond (lt size moderate) (cosh_near (canonicalize size)) (half_exp size))
+
+unfoldable pub tanh : Float → Float
+tanh x =
+    let size = with_sign false x in
+    cond (le small size && lt size (lit 0x4036000000000000)) (odd x (tanh_near (canonicalize size)))
+      (cond (le (lit 0x4036000000000000) size) (odd x one) (canonicalize x))

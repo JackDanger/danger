@@ -1,0 +1,385 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A branch around total lines made flat, one block at a time: what diamonds::flatten_all carries
+-- from one to the next. A flatten leaves the arms' blocks in place, though no run reaches them any
+-- more. Every flatten works on rows of the function that the pass was given, so one theorem covers
+-- them all.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Label, Run
+from Rattle.mid.specs.Grown use Sized, block_row
+from Rattle.mid.specs.Shape use Within
+from Rattle.mid.specs.TheConstants use INSTS, REGS
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg, Term
+from Rattle.mid_flow.specs.Flow use len_at, rank_at
+from Rattle.mid_flow.specs.Tree use InOrder
+from Rattle.mid_flow.specs.Walk use id_at
+from Rattle.mid_flow.types use graph-Graph as Graph
+from Rattle.simplify.specs.Bounds.Marks use row_at
+from Rattle.simplify.specs.Checks.Hoisting use Fit, Total
+from Rattle.simplify.specs.Kept use Good, Kept, SsaBy
+from Rattle.simplify.specs.View use Analyzed, phi_of
+from Rattle.simplify.types use
+    analyses-Analyses as Analyses, diamonds-Arm as Arm, diamonds-Diamond as Diamond,
+    ssa-roles-Roles as Roles
+from Rattle.simplify_theory.specs.Uses use output
+from Rattle.walk_theory.specs.Walked use ◌∈◌
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as Std-Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub no_run : Run
+no_run = record { first = 0; len = 0 }
+
+abbrev pub rows_of : Func → Run → List Inst
+rows_of f r = rows f.insts r
+
+-- the line writes a phi register
+abbrev pub writes_phi : Roles → Inst → Bool
+writes_phi roles x = elim (output x) [
+  | none ↦ false
+  | some d ↦ elim (phi_of roles d) [ none ↦ false | some a ↦ true ]
+]
+
+-- what the line becomes when it runs before the branch
+abbrev pub speculated : Inst → Inst
+speculated (Inst.AssumeFits w d s) = Inst.Zext w d s
+speculated (Inst.AssumeIs d s w) = Inst.AssumeIs d s w
+speculated Inst.Nop = Inst.Nop
+speculated (Inst.Move v₁ v₂) = Inst.Move v₁ v₂
+speculated (Inst.Bin v₁ v₂ v₃ v₄ v₅) = Inst.Bin v₁ v₂ v₃ v₄ v₅
+speculated (Inst.Div v₁ v₂ v₃ v₄ v₅) = Inst.Div v₁ v₂ v₃ v₄ v₅
+speculated (Inst.Un v₁ v₂ v₃ v₄) = Inst.Un v₁ v₂ v₃ v₄
+speculated (Inst.Zext v₁ v₂ v₃) = Inst.Zext v₁ v₂ v₃
+speculated (Inst.Sext v₁ v₂ v₃ v₄) = Inst.Sext v₁ v₂ v₃ v₄
+speculated (Inst.Set v₁ v₂) = Inst.Set v₁ v₂
+speculated (Inst.Select v₁ v₂ v₃ v₄) = Inst.Select v₁ v₂ v₃ v₄
+speculated (Inst.Lea v₁ v₂) = Inst.Lea v₁ v₂
+speculated (Inst.Load v₁ v₂ v₃) = Inst.Load v₁ v₂ v₃
+speculated (Inst.Store v₁ v₂ v₃) = Inst.Store v₁ v₂ v₃
+speculated (Inst.Copy v₁ v₂ v₃ v₄) = Inst.Copy v₁ v₂ v₃ v₄
+speculated (Inst.Bulk v₁ v₂ v₃ v₄) = Inst.Bulk v₁ v₂ v₃ v₄
+speculated (Inst.FloatBin v₁ v₂ v₃ v₄ v₅) = Inst.FloatBin v₁ v₂ v₃ v₄ v₅
+speculated (Inst.Three v₁ v₃ v₄ v₅ v₂) = Inst.Three v₁ v₃ v₄ v₅ v₂
+speculated (Inst.Block v₁ hi v₃ v₄ v₅ v₂) = Inst.Block v₁ hi v₃ v₄ v₅ v₂
+speculated (Inst.Lanes v₁ v₂ v₃ v₄ v₅) = Inst.Lanes v₁ v₂ v₃ v₄ v₅
+speculated (Inst.Address v₃ v₂) = Inst.Address v₃ v₂
+speculated (Inst.FloatNeg v₁ v₂ v₃) = Inst.FloatNeg v₁ v₂ v₃
+speculated (Inst.IntToFloat v₁ v₂ v₃ v₄) = Inst.IntToFloat v₁ v₂ v₃ v₄
+speculated (Inst.FloatToInt v₁ v₂ v₃ v₄) = Inst.FloatToInt v₁ v₂ v₃ v₄
+speculated (Inst.FloatToFloat v₁ v₂ v₃) = Inst.FloatToFloat v₁ v₂ v₃
+speculated (Inst.Call v₁ v₂ v₃) = Inst.Call v₁ v₂ v₃
+speculated (Inst.Havoc v₁) = Inst.Havoc v₁
+
+-- the lines of an arm that go to the branching block
+abbrev pub pushed : Roles → (Inst → Inst) → List Inst → List Inst
+pushed roles s [] = []
+pushed roles s (x ∷ xs) =
+    cond (writes_phi roles (s x)) (pushed roles s xs) (s x ∷ pushed roles s xs)
+
+-- what a line writes to the phi register
+abbrev pub moved : Inst → ℕ → Option Operand
+moved Inst.Nop p = none
+moved (Inst.Move d s) p = cond (eqb d.id p) (some s) none
+moved (Inst.Bin v₁ v₂ v₃ v₄ v₅) p = none
+moved (Inst.Div v₁ v₂ v₃ v₄ v₅) p = none
+moved (Inst.Un v₁ v₂ v₃ v₄) p = none
+moved (Inst.Zext v₁ v₂ v₃) p = none
+moved (Inst.Sext v₁ v₂ v₃ v₄) p = none
+moved (Inst.AssumeFits v₁ v₂ v₃) p = none
+moved (Inst.AssumeIs v₂ v₃ v₁) p = none
+moved (Inst.Set v₁ v₂) p = none
+moved (Inst.Select v₁ v₂ v₃ v₄) p = none
+moved (Inst.Lea v₁ v₂) p = none
+moved (Inst.Load v₁ v₂ v₃) p = none
+moved (Inst.Store v₁ v₂ v₃) p = none
+moved (Inst.Copy v₁ v₂ v₃ v₄) p = none
+moved (Inst.Bulk v₁ v₂ v₃ v₄) p = none
+moved (Inst.FloatBin v₁ v₂ v₃ v₄ v₅) p = none
+moved (Inst.Three v₁ v₃ v₄ v₅ v₂) p = none
+moved (Inst.Block v₁ hi v₃ v₄ v₅ v₂) p = none
+moved (Inst.Lanes v₁ v₂ v₃ v₄ v₅) p = none
+moved (Inst.Address v₃ v₂) p = none
+moved (Inst.FloatNeg v₁ v₂ v₃) p = none
+moved (Inst.IntToFloat v₁ v₂ v₃ v₄) p = none
+moved (Inst.FloatToInt v₁ v₂ v₃ v₄) p = none
+moved (Inst.FloatToFloat v₁ v₂ v₃) p = none
+moved (Inst.Call v₁ v₂ v₃) p = none
+moved (Inst.Havoc v₁) p = none
+
+-- the value that the last write of the phi register gives, or the register itself
+abbrev pub last_move : List Inst → ℕ → Option Operand
+last_move [] p = none
+last_move (x ∷ xs) p = elim (last_move xs p) [ none ↦ moved x p | some o ↦ some o ]
+
+abbrev pub input_of : List Inst → Reg → Operand
+input_of xs p = elim (last_move xs p.id) [ none ↦ Operand.Reg p | some o ↦ o ]
+
+-- the lines that the yes arm's inputs leave: for each write of a phi register of the merge, a move
+-- where the arms agree, else a select
+pub data Chosen (f : Func) (roles : Roles) (d : Diamond) : List Inst → List Inst → Type 0 where
+  none_left : Chosen f roles d [] []
+  no_write : (x : Inst) {xs ys : List Inst}
+      → ((dst : Reg) (yes : Operand) (a : ℕ × ℕ)
+          → x ≡ Inst.Move dst yes
+          → phi_of roles dst.id ≡ some a
+          → ¬ (a.0 ≡ d.merge.id))
+      → Chosen f roles d xs ys
+      → Chosen f roles d (x ∷ xs) ys
+  agreed : (dst : Reg) (yes : Operand) (a : ℕ × ℕ) {xs ys : List Inst}
+      → phi_of roles dst.id ≡ some a
+      → a.0 ≡ d.merge.id
+      → yes ≡ input_of (rows_of f d.no.inputs) dst
+      → Chosen f roles d xs ys
+      → Chosen f roles d (Inst.Move dst yes ∷ xs) (Inst.Move dst yes ∷ ys)
+  selected : (dst : Reg) (yes : Operand) (a : ℕ × ℕ) {xs ys : List Inst}
+      → phi_of roles dst.id ≡ some a
+      → a.0 ≡ d.merge.id
+      → ¬ (yes ≡ input_of (rows_of f d.no.inputs) dst)
+      → Chosen f roles d xs ys
+      → Chosen f roles d
+          (Inst.Move dst yes ∷ xs)
+          (Inst.Select d.test dst yes (input_of (rows_of f d.no.inputs) dst) ∷ ys)
+
+-- the rows of the block once it is flat
+abbrev pub FlatRows : Func → Roles → Diamond → List Inst → Type 0
+FlatRows f roles d ls =
+    (ys : List Inst) × Chosen f roles d (rows_of f d.yes.inputs) ys
+    × (ls ≡ pushed roles (λ x. x) (rows_of f (block_row f d.from.id).insts)
+          ++ pushed roles speculated (rows_of f d.yes.body)
+          ++ pushed roles speculated (rows_of f d.no.body)
+          ++ ys)
+
+-- an arm of the branch at `from`: a bare edge to the merge, whose inputs are the branching block's,
+-- or a block with one predecessor
+abbrev pub ArmOf : Func → Graph → ℕ → Label → Label → Arm → Type 0
+ArmOf f g from to merge a =
+    ((to.id ≡ merge.id) × (a.body ≡ no_run) × (a.inputs ≡ (block_row f from).insts))
+    ⊎ (¬ (to.id ≡ merge.id)
+        × (a.body ≡ (block_row f to.id).insts)
+        × (a.inputs ≡ a.body)
+        × ((block_row f to.id).term ≡ Term.Jump merge)
+        × (len_at g to.id ≡ 1))
+
+-- what one line of the yes arm's inputs leaves: nothing, a move or a select
+abbrev pub ChosenRow : Func → Roles → Diamond → Inst → Inst → Type 0
+ChosenRow f roles d x y =
+    (c : List Inst) × Chosen f roles d (x ∷ []) c × (((y ≡ Inst.Nop) × (c ≡ [])) ⊎ (c ≡ y ∷ []))
+
+-- what flatten may push fits the table
+abbrev pub Roomy : Func → Diamond → Type 0
+Roomy f d =
+    (block_row f d.from.id).insts.len + d.yes.body.len + d.no.body.len + d.yes.inputs.len
+    ≤ INSTS - f.ninsts
+
+-- the row is no move from a phi register, which only the start of a block may read
+abbrev pub NoPhiMove : Roles → Inst → Type 0
+NoPhiMove roles x = (d s : Reg) → x ≡ Inst.Move d (Operand.Reg s) → phi_of roles s.id ≡ none
+
+-- what may run before the branch
+abbrev pub Cheap : Roles → Inst → Type 0
+Cheap roles x =
+    (x ≡ Inst.Nop)
+    ⊎ (writes_phi roles x ≡ true)
+    ⊎ ((writes_phi roles (speculated x) ≡ false) × Total (speculated x) × NoPhiMove roles x)
+
+abbrev pub no_phi : Roles → Operand → Type 0
+no_phi roles (Operand.Reg r) = phi_of roles r.id ≡ none
+no_phi roles (Operand.Imm n) = Unit {0}
+
+-- what the selects read is no phi register, so it stands while they run
+abbrev pub PlainInputs : Roles → ℕ → List Inst → List Inst → Type 0
+PlainInputs roles merge ys ns =
+    (dst : Reg) (yes : Operand) (a : ℕ × ℕ)
+    → Inst.Move dst yes ∈ ys
+    → phi_of roles dst.id ≡ some a
+    → a.0 ≡ merge
+    → no_phi roles yes × no_phi roles (input_of ns dst)
+
+-- a row that select_cost prices below its limit reads no phi register
+abbrev pub PlainRow : Roles → Inst → Type 0
+PlainRow roles (Inst.Select t d a b) = no_phi roles a × no_phi roles b
+PlainRow roles (Inst.Move d a) = no_phi roles a
+PlainRow roles Inst.Nop = Unit {0}
+PlainRow roles (Inst.Bin v₁ v₂ v₃ v₄ v₅) = Unit {0}
+PlainRow roles (Inst.Div v₁ v₂ v₃ v₄ v₅) = Unit {0}
+PlainRow roles (Inst.Un v₁ v₂ v₃ v₄) = Unit {0}
+PlainRow roles (Inst.Zext v₁ v₂ v₃) = Unit {0}
+PlainRow roles (Inst.Sext v₁ v₂ v₃ v₄) = Unit {0}
+PlainRow roles (Inst.AssumeFits v₁ v₂ v₃) = Unit {0}
+PlainRow roles (Inst.AssumeIs v₂ v₃ v₁) = Unit {0}
+PlainRow roles (Inst.Set v₁ v₂) = Unit {0}
+PlainRow roles (Inst.Lea v₁ v₂) = Unit {0}
+PlainRow roles (Inst.Load v₁ v₂ v₃) = Unit {0}
+PlainRow roles (Inst.Store v₁ v₂ v₃) = Unit {0}
+PlainRow roles (Inst.Copy v₁ v₂ v₃ v₄) = Unit {0}
+PlainRow roles (Inst.Bulk v₁ v₂ v₃ v₄) = Unit {0}
+PlainRow roles (Inst.FloatBin v₁ v₂ v₃ v₄ v₅) = Unit {0}
+PlainRow roles (Inst.Three v₁ v₃ v₄ v₅ v₂) = Unit {0}
+PlainRow roles (Inst.Block v₁ hi v₃ v₄ v₅ v₂) = Unit {0}
+PlainRow roles (Inst.Lanes v₁ v₂ v₃ v₄ v₅) = Unit {0}
+PlainRow roles (Inst.Address v₃ v₂) = Unit {0}
+PlainRow roles (Inst.FloatNeg v₁ v₂ v₃) = Unit {0}
+PlainRow roles (Inst.IntToFloat v₁ v₂ v₃ v₄) = Unit {0}
+PlainRow roles (Inst.FloatToInt v₁ v₂ v₃ v₄) = Unit {0}
+PlainRow roles (Inst.FloatToFloat v₁ v₂ v₃) = Unit {0}
+PlainRow roles (Inst.Call v₁ v₂ v₃) = Unit {0}
+PlainRow roles (Inst.Havoc v₁) = Unit {0}
+
+abbrev pub AllCheap : Func → Roles → Run → Type 0
+AllCheap f roles r = (x : Inst) → x ∈ rows_of f r → Cheap roles x
+
+pub record IsDiamond (f : Func) (g : Graph) (roles : Roles) (d : Diamond) : Type 0 where
+  pub yes : Label
+  pub no : Label
+  pub branch : (block_row f d.from.id).term ≡ Term.Branch d.test yes no
+  pub apart : ¬ (yes.id ≡ no.id)
+  pub yes_arm : ArmOf f g d.from.id yes d.merge d.yes
+  pub no_arm : ArmOf f g d.from.id no d.merge d.no
+  pub yes_cheap : AllCheap f roles d.yes.body
+  pub no_cheap : AllCheap f roles d.no.body
+  pub plain_inputs : PlainInputs roles d.merge.id (rows_of f d.yes.inputs) (rows_of f d.no.inputs)
+
+-- what `diamond_at` finds: a branch whose arms meet, whatever they cost
+pub record Shaped (f : Func) (g : Graph) (d : Diamond) : Type 0 where
+  pub inside : d.from.id < f.nblocks
+  pub merge_inside : d.merge.id < f.nblocks
+  pub yes : Label
+  pub no : Label
+  pub branch : (block_row f d.from.id).term ≡ Term.Branch d.test yes no
+  pub apart : ¬ (yes.id ≡ no.id)
+  pub yes_arm : ArmOf f g d.from.id yes d.merge d.yes
+  pub no_arm : ArmOf f g d.from.id no d.merge d.no
+  pub yes-within : Within d.yes.body f.ninsts × Within d.yes.inputs f.ninsts
+  pub no_within : Within d.no.body f.ninsts × Within d.no.inputs f.ninsts
+
+abbrev pub Found : Func → Graph → Label → Std-Option Diamond → Type 0
+Found f g from Std-Option.none = Unit {0}
+Found f g from (Std-Option.some d) = Shaped f g d × (d.from ≡ from)
+
+-- what `is_cheap` finds of a diamond
+pub record Cheaply (f : Func) (roles : Roles) (d : Diamond) : Type 0 where
+  pub yes_cheap : AllCheap f roles d.yes.body
+  pub no_cheap : AllCheap f roles d.no.body
+  pub plain_inputs : PlainInputs roles d.merge.id (rows_of f d.yes.inputs) (rows_of f d.no.inputs)
+
+-- what stays of the function: all but its blocks and its rows of instructions
+pub record Frame (f f' : Func) : Type 0 where
+  pub nblocks : f'.nblocks ≡ f.nblocks
+  pub operands : f'.operands ≡ f.operands
+  pub noperands : f'.noperands ≡ f.noperands
+  pub results : f'.results ≡ f.results
+  pub nresults : f'.nresults ≡ f.nresults
+  pub cases : f'.cases ≡ f.cases
+  pub ncases : f'.ncases ≡ f.ncases
+  pub classes : f'.classes ≡ f.classes
+  pub nregs : f'.nregs ≡ f.nregs
+  pub params : f'.params ≡ f.params
+  pub area : f'.area ≡ f.area
+  pub full : f'.full ≡ f.full
+  pub ninsts : f.ninsts ≤ f'.ninsts
+  pub rows : (row : ℕ) → row < f.ninsts → row_at f' row ≡ row_at f row
+
+-- an operand that names a register of the table
+abbrev pub OperandFit : Operand → Type 0
+OperandFit (Operand.Reg r) = r.id < REGS
+OperandFit (Operand.Imm n) = Unit {0}
+
+-- what select_cost reads of a write
+abbrev pub CostFit : Inst → Type 0
+CostFit (Inst.Select t d a b) = (d.id < REGS) × OperandFit a × OperandFit b
+CostFit (Inst.Move d a) = OperandFit a
+CostFit Inst.Nop = Unit {0}
+CostFit (Inst.Bin v₁ v₂ v₃ v₄ v₅) = Unit {0}
+CostFit (Inst.Div v₁ v₂ v₃ v₄ v₅) = Unit {0}
+CostFit (Inst.Un v₁ v₂ v₃ v₄) = Unit {0}
+CostFit (Inst.Zext v₁ v₂ v₃) = Unit {0}
+CostFit (Inst.Sext v₁ v₂ v₃ v₄) = Unit {0}
+CostFit (Inst.AssumeFits v₁ v₂ v₃) = Unit {0}
+CostFit (Inst.AssumeIs v₂ v₃ v₁) = Unit {0}
+CostFit (Inst.Set v₁ v₂) = Unit {0}
+CostFit (Inst.Lea v₁ v₂) = Unit {0}
+CostFit (Inst.Load v₁ v₂ v₃) = Unit {0}
+CostFit (Inst.Store v₁ v₂ v₃) = Unit {0}
+CostFit (Inst.Copy v₁ v₂ v₃ v₄) = Unit {0}
+CostFit (Inst.Bulk v₁ v₂ v₃ v₄) = Unit {0}
+CostFit (Inst.FloatBin v₁ v₂ v₃ v₄ v₅) = Unit {0}
+CostFit (Inst.Three v₁ v₃ v₄ v₅ v₂) = Unit {0}
+CostFit (Inst.Block v₁ hi v₃ v₄ v₅ v₂) = Unit {0}
+CostFit (Inst.Lanes v₁ v₂ v₃ v₄ v₅) = Unit {0}
+CostFit (Inst.Address v₃ v₂) = Unit {0}
+CostFit (Inst.FloatNeg v₁ v₂ v₃) = Unit {0}
+CostFit (Inst.IntToFloat v₁ v₂ v₃ v₄) = Unit {0}
+CostFit (Inst.FloatToInt v₁ v₂ v₃ v₄) = Unit {0}
+CostFit (Inst.FloatToFloat v₁ v₂ v₃) = Unit {0}
+CostFit (Inst.Call v₁ v₂ v₃) = Unit {0}
+CostFit (Inst.Havoc v₁) = Unit {0}
+
+-- the rows of a run, as push_body pushes them, name registers of the table
+abbrev pub RowsFit : Func → Run → Bool → Type 0
+RowsFit f r s =
+    (k : ℕ) → k < r.len → Fit (cond s speculated (λ x. x) (get_or f.insts (r.first + k) Inst.Nop))
+
+-- the lines that push_body leaves
+pub record PushedTo (f f' : Func) (roles : Roles) (insts : Run) (s : Bool) : Type 0 where
+  pub sized : Sized f'
+  pub blocks : f'.blocks ≡ f.blocks
+  pub frame : Frame f f'
+  pub rows :
+      rows_of f' (record { first = f.ninsts; len = f'.ninsts - f.ninsts })
+      ≡ pushed roles (cond s speculated λ x. x) (rows_of f insts)
+
+-- the block is flat in f, by its rows in f₀
+pub record Flat (f₀ f : Func) (g : Graph) (roles : Roles) (b : ℕ) : Type 0 where
+  pub diamond : Diamond
+  pub is : IsDiamond f₀ g roles diamond
+  pub from : diamond.from.id ≡ b
+  pub run : Run
+  pub row : block_row f b ≡ record { insts = run; term = Term.Jump diamond.merge }
+  pub lines : FlatRows f₀ roles diamond (rows_of f run)
+
+-- what the blocks of order below i leave: f is f₀ with some blocks flat
+pub record Flattening (f₀ f : Func) (a : Analyses) (roles : Roles) (i : ℕ) : Type 0 where
+  pub good : Good f
+  pub frame : Frame f₀ f
+  pub blocks : (b : ℕ)
+      → b < f₀.nblocks
+      → (block_row f b ≡ block_row f₀ b)
+        ⊎ ((rank_at a.graph b < i) × InOrder a.graph b × Flat f₀ f a.graph roles b)
+
+-- what one flatten does to f
+pub record Flattened (f f' : Func) (roles : Roles) (d : Diamond) : Type 0 where
+  pub good : Good f'
+  pub frame : Frame f f'
+  pub run : Run
+  pub row : block_row f' d.from.id ≡ record { insts = run; term = Term.Jump d.merge }
+  pub others : (b : ℕ) → ¬ (b ≡ d.from.id) → block_row f' b ≡ block_row f b
+  pub lines : FlatRows f roles d (rows_of f' run)
+
+-- What each flatten asks of the theorem of one step.
+abbrev pub FlatStep : Type 0
+FlatStep =
+    (f₀ f f' : Func) (a : Analyses) (roles : Roles) (i : ℕ) (d : Diamond)
+    → Good f₀
+    → Analyzed a f₀
+    → Flattening f₀ f a roles i
+    → i < a.graph.norder
+    → d.from.id ≡ id_at a.graph.order i
+    → IsDiamond f a.graph roles d
+    → Flattened f f' roles d
+    → Flattening f₀ f' a roles (i + 1)
+
+-- The theorem of the pass: all that is flat keeps f₀.
+abbrev pub FlatKeeps : Type 0
+FlatKeeps =
+    (f₀ f : Func) (a : Analyses) (roles : Roles) (i : ℕ)
+    → Good f₀
+    → Analyzed a f₀
+    → SsaBy f₀ a roles
+    → Flattening f₀ f a roles i
+    → Kept f₀ f

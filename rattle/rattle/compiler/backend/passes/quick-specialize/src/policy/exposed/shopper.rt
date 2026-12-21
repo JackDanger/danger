@@ -1,0 +1,779 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Picks the exposed callees that a function buys. No choice here can make code wrong.
+//!
+//! The function has a second allowance for them, so they take nothing from its calls. It buys a callee with
+//! all that it reaches, or not at all. So a crate has at most one such copy of each. A try that fails
+//! costs little, and is made again once the others have had theirs.
+
+ghost {
+  from Rattle.specializer.specs.Internal.Ids use
+    AreBelow, AreQuestions, HasNoBasket, HasNoQuestion, HoldsRecords, HoldsTerms, IsAtHome,
+    IsExplored, IsNeed, IsQuestion, Knows, MayGiveUp, SameQuestions, SameRecords, WantsExplored
+};
+ghost { from Rattle.specializer.specs.Internal.Results use AddsCopies, Asks, IsIndexed };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::builder::Builder;
+use crate::graph::reads::{self, Use};
+use crate::graph::{self, Graph, Plan, RecordId};
+use crate::instances;
+use crate::lender::Lender;
+use crate::policy::exposed::Exposed;
+use crate::policy::exposed::questions::{self, Head, Members, Origin, Question};
+use crate::policy::exposed::statics::Statics;
+use crate::table::Table;
+use crate::terms::{Item, TermId, Terms};
+use base::ItemId;
+use limits::{EXPOSED_EXTRA_DEPTH, FIELDS_PER_PRICED_TERM, MAX_EXPOSED_TURNS};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Answering one takes about as long as copying this many instructions.
+const QUESTION_PRICE: u32 = 8;
+
+/// Each term of a copy's arguments takes room in the executable and in the cache.
+const TERM_PRICE: u32 = 32;
+
+/// Looking at an instance takes about this part of the time that copying it does.
+const LOOKS_PER_COPY: u32 = 16;
+
+#[derive(Drop)]
+pub(crate) enum Need {
+    Callees(RecordId),
+    Answer(Question),
+}
+
+/// An exposed callee whose price is being added up.
+#[derive(Clone, Copy)]
+struct Basket {
+    wanted: RecordId,
+    generation: u32,
+    /// What was left when it was started.
+    funds: u32,
+    /// At first it may take half of that, so that one large callee leaves some for the others.
+    floor: u32,
+}
+
+/// The latest instance of a function that was deeper than those before it.
+#[derive(Clone, Copy)]
+struct Growth {
+    generation: u32,
+    depth: u16,
+    turns: u32,
+}
+
+/// A set of numbers that lie close together.
+#[derive(Drop)]
+struct Numbers {
+    are_in: Vec<bool>,
+}
+
+impl Numbers {
+    #[never_panics]
+    fn new() -> Self {
+        Numbers { are_in: Vec::new() }
+    }
+
+    #[inline]
+    #[never_panics]
+    fn contains(&self, number: u32) -> bool {
+        matches!(self.are_in.get(number as usize), Some(&true))
+    }
+
+    #[inline]
+    #[never_panics]
+    fn insert(&mut self, number: u32) {
+        let index = number as usize;
+        if self.are_in.len() <= index {
+            self.are_in.resize(index + 1, false);
+        }
+        self.are_in[index] = true;
+    }
+
+    #[never_panics]
+    fn extend(&mut self, numbers: &[u32]) {
+        for number in numbers {
+            self.insert(*number);
+        }
+    }
+}
+
+/// The callees whose prices have been looked at, each with its buyer.
+#[derive(Drop)]
+pub(super) struct Wanted {
+    pub(super) by_code: Vec<Use>,
+    pub(super) by_statics: Vec<Use>,
+}
+
+impl Wanted {
+    #[never_panics]
+    fn new() -> Self {
+        Wanted {
+            by_code: Vec::new(),
+            by_statics: Vec::new(),
+        }
+    }
+
+    #[never_panics]
+    fn note(&mut self, callee: ItemId, buyer: Option<(ItemId, bool)>) {
+        match buyer {
+            Some((buyer, false)) => self.by_code.push((callee, buyer)),
+            Some((buyer, true)) => self.by_statics.push((callee, buyer)),
+            None => {}
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Shopper {
+    ever_bought: HashSet<RecordId>,
+    /// The functions that expose nothing.
+    quiet: Numbers,
+    /// The copies that expose nothing, and call none that does.
+    silent: Numbers,
+    statics: Statics,
+    pub(super) wanted: Wanted,
+
+    // These are for the current buyer.
+    /// With whether it is a static.
+    buyer: Option<(ItemId, bool)>,
+    trip: u32,
+    left: u32,
+    /// For each record, the latest trip that has paid for it.
+    paid: Table<u32>,
+    witnesses: HashSet<TermId>,
+    growths: HashMap<Item, Growth>,
+    questions: VecDeque<Question>,
+    /// These are about the latest witness, and come first.
+    members: Vec<Question>,
+    basket: Option<Basket>,
+    items: Table<RecordId>,
+    /// Those of the items whose callees are yet to be added.
+    pending: Table<RecordId>,
+}
+
+impl Shopper {
+    #[never_panics]
+    pub(super) fn new() -> Self
+        ensures { IsAtHome result }
+    {
+        Shopper {
+            ever_bought: HashSet::new(),
+            quiet: Numbers::new(),
+            silent: Numbers::new(),
+            statics: Statics::new(),
+            wanted: Wanted::new(),
+            buyer: None,
+            trip: 0,
+            left: 0,
+            paid: Table::new(),
+            witnesses: HashSet::new(),
+            growths: HashMap::new(),
+            questions: VecDeque::new(),
+            members: Vec::new(),
+            basket: None,
+            items: Table::new(),
+            pending: Table::new(),
+        }
+    }
+
+    /// `None` once the buyer has shopped.
+    #[never_panics]
+    pub(super) fn next_need(
+        &mut self,
+        b: &Builder<'_>,
+        g: &Graph<'_>,
+        lender: &Lender<'_, '_, '_>,
+        bought: &mut Vec<Exposed>,
+    ) -> Option<Need>
+        requires asks { Asks b.now g.now }
+        requires knows { Knows self.old (length g.now.records) (length b.now.terms.nodes) }
+        requires wants { WantsExplored self.old.basket g.now.records }
+        ensures knows { Knows self.new (length g.now.records) (length b.now.terms.nodes) }
+        ensures wants { WantsExplored self.new.basket g.now.records }
+        ensures need { IfSome result (IsNeed (length g.now.records) (length b.now.terms.nodes)) }
+        ensures adds { AddsCopies b.now.terms g.now bought.old bought.new }
+        ensures done { result ≡ None → IsAtHome self.new }
+    {
+        if let Some(id) = self.fill_basket(g) {
+            return Some(Need::Callees(id));
+        }
+        self.buy_basket(b, g, lender, bought);
+        if let Some(question) = self.next_question() {
+            return Some(Need::Answer(question));
+        }
+        Some(Need::Answer(self.next_static(b, g)?))
+    }
+
+    /// Starts a trip for it.
+    #[never_panics]
+    fn next_static(&mut self, b: &Builder<'_>, g: &Graph<'_>) -> Option<Question>
+        requires { Asks b.now g.now }
+        ensures same { SameRecords self.old self.new × SameQuestions self.old self.new }
+        ensures asks { IfSome result (IsQuestion (length b.now.terms.nodes)) }
+    {
+        if g.records.is_empty() {
+            return None;
+        }
+        let id = self.statics.next()?;
+        self.buyer = Some((id, true));
+        self.left = 0;
+        self.trip = self.trip.wrapping_add(1);
+        self.witnesses = HashSet::new();
+        self.growths = HashMap::new();
+
+        // Its terms have no parameters, so any instance will do.
+        let origin = Origin {
+            instance: g.records.item(0).instance,
+            generation: 0,
+            deepest: None,
+            is_last_try: false,
+        };
+        Some(Question {
+            head: Head::Static(id),
+            arguments: Vec::new(),
+            origin,
+        })
+    }
+
+    #[never_panics]
+    fn next_question(&mut self) -> Option<Question>
+        ensures held {
+            (terms : ℕ)
+            → HoldsTerms self.old terms
+            → HoldsTerms self.new terms × IfSome result (IsQuestion terms)
+        }
+        ensures same { SameRecords self.old self.new }
+        ensures done { result ≡ None → HasNoQuestion self.new }
+    {
+        if let Some(question) = self.members.pop() {
+            return Some(question);
+        }
+        self.questions.pop_front()
+    }
+
+    /// The buyer has already paid for the copies that it calls.
+    #[never_panics]
+    pub(super) fn start_trip(
+        &mut self,
+        b: &Builder<'_>,
+        g: &Graph<'_>,
+        lender: &Lender<'_, '_, '_>,
+        buyer: RecordId,
+    )
+        requires asks { (buyer < length g.now.records) × Asks b.now g.now }
+        requires home { IsAtHome self.old }
+        ensures knows { Knows self.new (length g.now.records) (length b.now.terms.nodes) }
+        ensures wants { WantsExplored self.new.basket g.now.records }
+    {
+        if self.is_silent(b, g, lender, buyer) {
+            return;
+        }
+        self.buyer = Some((reads::key_of(&b.terms, g, buyer), false));
+        let template = graph::template_of(&b.terms, g, buyer);
+        self.left = g.policy.allowance(template.price);
+        self.trip = self.trip.wrapping_add(1);
+        self.witnesses = HashSet::new();
+        self.growths = HashMap::new();
+
+        self.pending.push(buyer);
+        while let Some(id) = self.pending.pop() {
+            self.raise_questions(b, g, lender, id, 0);
+            self.add_targets(g, g.plan(id));
+        }
+    }
+
+    /// Most buyers have nothing to shop for, and many call the same copies.
+    #[never_panics]
+    fn is_silent(
+        &mut self,
+        b: &Builder<'_>,
+        g: &Graph<'_>,
+        lender: &Lender<'_, '_, '_>,
+        buyer: RecordId,
+    ) -> bool
+        requires asks { (buyer < length g.now.records) × Asks b.now g.now }
+        requires home { IsAtHome self.old }
+        ensures { IsAtHome self.new }
+    {
+        self.trip = self.trip.wrapping_add(1);
+        let (mut pending, mut seen) = (vec![buyer], Vec::new());
+        while let Some(id) = pending.pop() {
+            let raised = self.questions_of(b, g, lender, id, 0);
+            if !raised.is_empty() || !g.records.item(id).is_explored {
+                return false;
+            }
+            seen.push(id);
+            self.add_unknown(g, g.plan(id), &mut pending);
+        }
+        self.silent.extend(&seen);
+        true
+    }
+
+    #[never_panics]
+    fn add_unknown(&mut self, g: &Graph<'_>, plan: Plan, pending: &mut Vec<RecordId>)
+        requires edges { plan.edges.start + plan.edges.len ≤ length g.now.edges }
+        requires home { IsAtHome self.old }
+        requires pending { AreBelow pending.old (length g.now.records) }
+        ensures home { IsAtHome self.new }
+        ensures pending { AreBelow pending.new (length g.now.records) }
+    {
+        for index in plan.edges.start..g.edges.end_of(plan.edges) {
+            let target = g.edge(index).target;
+            if self.is_unknown(g, target, plan.drops(index)) {
+                pending.push(target);
+            }
+        }
+    }
+
+    #[never_panics]
+    fn is_unknown(&mut self, g: &Graph<'_>, id: RecordId, is_dropped: bool) -> bool
+        requires { (id < length g.now.records) × IsAtHome self.old }
+        ensures { IsAtHome self.new }
+    {
+        g.records.item(id).is_copied & !is_dropped
+            && !self.silent.contains(id)
+            && self.mark_paid(g, id)
+    }
+
+    #[never_panics]
+    fn add_targets(&mut self, g: &Graph<'_>, plan: Plan)
+        requires edges { plan.edges.start + plan.edges.len ≤ length g.now.edges }
+        requires held { HoldsRecords self.old (length g.now.records) }
+        ensures held { HoldsRecords self.new (length g.now.records) }
+        ensures same { SameQuestions self.old self.new }
+        ensures basket { MayGiveUp self.old.basket self.new.basket }
+    {
+        for index in plan.edges.start..g.edges.end_of(plan.edges) {
+            let target = g.edge(index).target;
+            if g.records.item(target).is_copied & !plan.drops(index) && self.mark_paid(g, target) {
+                self.pending.push(target);
+            }
+        }
+    }
+
+    /// Says whether it hadn't been.
+    #[never_panics]
+    fn mark_paid(&mut self, g: &Graph<'_>, id: RecordId) -> bool
+        requires is_record { id < length g.now.records }
+        requires held { HoldsRecords self.old (length g.now.records) }
+        ensures held { HoldsRecords self.new (length g.now.records) }
+        ensures same { SameQuestions self.old self.new }
+        ensures basket { self.new.basket ≡ self.old.basket }
+        ensures is_marked { id < length self.new.paid }
+        ensures lists { (self.new.pending ≡ self.old.pending) × (self.new.items ≡ self.old.items) }
+    {
+        self.paid.grow(g.records.len(), 0);
+        let is_new = self.paid.item(id) != self.trip;
+        self.paid.put(id, self.trip);
+        is_new
+    }
+
+    #[never_panics]
+    fn raise_questions(
+        &mut self,
+        b: &Builder<'_>,
+        g: &Graph<'_>,
+        lender: &Lender<'_, '_, '_>,
+        id: RecordId,
+        generation: u32,
+    )
+        requires asks { (id < length g.now.records) × Asks b.now g.now }
+        requires held { HoldsTerms self.old (length b.now.terms.nodes) }
+        ensures held { HoldsTerms self.new (length b.now.terms.nodes) }
+        ensures same { SameRecords self.old self.new }
+    {
+        for question in self.questions_of(b, g, lender, id, generation) {
+            self.ask(question);
+        }
+    }
+
+    #[never_panics]
+    fn questions_of(
+        &mut self,
+        b: &Builder<'_>,
+        g: &Graph<'_>,
+        lender: &Lender<'_, '_, '_>,
+        id: RecordId,
+        generation: u32,
+    ) -> Vec<Question>
+        requires { (id < length g.now.records) × Asks b.now g.now }
+        ensures same { SameRecords self.old self.new × SameQuestions self.old self.new }
+        ensures asks { AreQuestions result (length b.now.terms.nodes) }
+    {
+        let record = g.records.item(id);
+        let item = graph::instance_of(&b.terms, g, id).payload;
+        if !record.is_usable || self.quiet.contains(item) {
+            return Vec::new();
+        }
+        let template = g.templates.item(item);
+        if !template.has_others {
+            return Vec::new();
+        }
+        let code = g.codes.item(template.code);
+
+        let raised = questions::raised_by(
+            &b.store,
+            &code,
+            Origin {
+                instance: record.instance,
+                generation,
+                deepest: None,
+                is_last_try: false,
+            },
+            &mut self.statics,
+            lender,
+        );
+        if raised.is_empty() {
+            self.quiet.insert(item);
+        }
+        raised
+    }
+
+    #[never_panics]
+    fn ask(&mut self, question: Question)
+        ensures held {
+            (terms : ℕ)
+            → HoldsTerms self.old terms × IsQuestion terms question
+            → HoldsTerms self.new terms
+        }
+        ensures same { SameRecords self.old self.new }
+    {
+        let Some(rest) = self.left.checked_sub(QUESTION_PRICE) else {
+            return;
+        };
+        self.left = rest;
+        if question.origin.deepest.is_some() {
+            self.members.push(question);
+        } else {
+            self.questions.push_back(question);
+        }
+    }
+
+    #[never_panics]
+    pub(super) fn add_funds(&mut self, funds: u32)
+        ensures { SameRecords self.old self.new × SameQuestions self.old self.new }
+    {
+        self.left = self.left.saturating_add(funds);
+    }
+
+    #[never_panics]
+    pub(super) fn ask_all(&mut self, lender: &Lender<'_, '_, '_>, questions: Vec<Question>)
+        ensures held {
+            (terms : ℕ)
+            → HoldsTerms self.old terms × AreQuestions questions terms
+            → HoldsTerms self.new terms
+        }
+        ensures same { SameRecords self.old self.new }
+    {
+        for question in questions {
+            self.ask_if_worth_it(lender, question);
+        }
+    }
+
+    #[never_panics]
+    fn ask_if_worth_it(&mut self, lender: &Lender<'_, '_, '_>, question: Question)
+        ensures held {
+            (terms : ℕ)
+            → HoldsTerms self.old terms × IsQuestion terms question
+            → HoldsTerms self.new terms
+        }
+        ensures same { SameRecords self.old self.new }
+    {
+        if self.statics.is_worth_asking(lender, question.head) {
+            self.ask(question);
+        }
+    }
+
+    /// A `dyn` also has the methods of its witness's parts, such as its supertraits'.
+    #[never_panics]
+    pub(crate) fn add_members(&mut self, witness: TermId, members: Members, from: Origin)
+        ensures held {
+            (terms : ℕ)
+            → HoldsTerms self.old terms × (witness < terms) × (from.instance < terms)
+            → HoldsTerms self.new terms
+        }
+        ensures same { SameRecords self.old self.new }
+    {
+        let Members {
+            parts,
+            methods,
+            depth,
+        } = members;
+        let deepest = from
+            .deepest
+            .unwrap_or(depth.saturating_add(EXPOSED_EXTRA_DEPTH));
+        if (parts | methods == 0) | (depth > deepest) {
+            return;
+        }
+        if !self.witnesses.insert(witness) {
+            return;
+        }
+
+        // Half of what is left is kept for buying.
+        let (origin, most) = (
+            Origin {
+                deepest: Some(deepest),
+                ..from
+            },
+            self.left / (4 * QUESTION_PRICE),
+        );
+        'parts: for index in 0..parts.min(most) {
+            self.ask(Question {
+                head: Head::Part(index),
+                arguments: vec![witness],
+                origin,
+            });
+        }
+        'methods: for index in 0..methods.min(most) {
+            self.ask(Question {
+                head: Head::Method(index),
+                arguments: vec![witness],
+                origin,
+            });
+        }
+    }
+
+    /// Says whether it has started a basket, whose callee is to be explored.
+    #[never_panics]
+    pub(super) fn want(
+        &mut self,
+        terms: &Terms<'_>,
+        g: &Graph<'_>,
+        wanted: RecordId,
+        origin: Origin,
+    ) -> bool
+        requires wanted { (wanted < length g.now.records) × IsIndexed terms.now g.now }
+        requires knows { Knows self.old (length g.now.records) (length terms.now.nodes) }
+        ensures knows { Knows self.new (length g.now.records) (length terms.now.nodes) }
+        ensures started { IsTrue result → IfSome self.new.basket λ it. it.wanted ≡ wanted }
+        ensures passed { result ≡ false → MayGiveUp self.old.basket self.new.basket }
+    {
+        if !self.accepts(terms, g, wanted, origin) {
+            return false;
+        }
+        let callee = reads::key_of(terms, g, wanted);
+        self.wanted.note(callee, self.buyer);
+        self.basket = Some(Basket {
+            wanted,
+            generation: origin.generation.saturating_add(1),
+            funds: self.left,
+            floor: if origin.is_last_try { 0 } else { self.left / 2 },
+        });
+        self.add_item(g, wanted, false);
+        self.basket.is_some()
+    }
+
+    /// A callee gets a second try after those that wait now, with all that is left then.
+    #[never_panics]
+    fn accepts(&mut self, terms: &Terms<'_>, g: &Graph<'_>, id: RecordId, origin: Origin) -> bool
+        requires wanted { (id < length g.now.records) × IsIndexed terms.now g.now }
+        requires held { HoldsTerms self.old (length terms.now.nodes) }
+        ensures held { HoldsTerms self.new (length terms.now.nodes) }
+        ensures same { SameRecords self.old self.new }
+    {
+        if origin.is_last_try {
+            return true;
+        }
+        if self.declines(terms, g, id, origin.generation) {
+            return false;
+        }
+        let instance = g.records.item(id).instance;
+        self.questions.push_back(Question {
+            head: Head::Witness(instance),
+            arguments: Vec::new(),
+            origin: Origin {
+                instance,
+                is_last_try: true,
+                ..origin
+            },
+        });
+        true
+    }
+
+    /// Pays for the callee's arguments, whose tables are built before `main` even if it never runs.
+    #[never_panics]
+    fn declines(&mut self, terms: &Terms<'_>, g: &Graph<'_>, id: RecordId, generation: u32) -> bool
+        requires { (id < length g.now.records) × IsIndexed terms.now g.now }
+        ensures { SameRecords self.old self.new × SameQuestions self.old self.new }
+    {
+        let node = graph::instance_of(terms, g, id);
+        let most = self.left / (2 * TERM_PRICE);
+        let count = term_count(terms, g.records.item(id).instance, most);
+        if count > most {
+            self.left = self.left.saturating_sub(count);
+            return true;
+        }
+        self.left = self.left.saturating_sub(count.saturating_mul(TERM_PRICE));
+
+        // A method that makes a `dyn` of a larger type exposes itself again, without end.
+        let depth = node.depth;
+        let turns = match self.growths.get(&node.payload) {
+            Some(last) if generation <= last.generation || depth <= last.depth => return false,
+            Some(last) => last.turns.saturating_add(1),
+            None => 0,
+        };
+        if turns > MAX_EXPOSED_TURNS {
+            return true;
+        }
+        let growth = Growth {
+            generation,
+            depth,
+            turns,
+        };
+        self.growths.insert(node.payload, growth);
+        false
+    }
+
+    /// Gives an item that has to be explored first.
+    #[never_panics]
+    fn fill_basket(&mut self, g: &Graph<'_>) -> Option<RecordId>
+        requires held { HoldsRecords self.old (length g.now.records) }
+        ensures held { HoldsRecords self.new (length g.now.records) }
+        ensures same { SameQuestions self.old self.new }
+        ensures basket { MayGiveUp self.old.basket self.new.basket }
+        ensures is_record { IfSome result λ id. id < length g.now.records }
+        ensures done { result ≡ None → self.new.pending ≡ [] }
+    {
+        while let Some(id) = self.pending.pop() {
+            let plan = g.plan(id);
+            if !g.records.item(id).is_explored | plan.awaits_trial() {
+                self.pending.push(id);
+                return Some(id);
+            }
+            self.add_callees(g, plan);
+        }
+        None
+    }
+
+    #[never_panics]
+    fn add_callees(&mut self, g: &Graph<'_>, plan: Plan)
+        requires edges { plan.edges.start + plan.edges.len ≤ length g.now.edges }
+        requires held { HoldsRecords self.old (length g.now.records) }
+        ensures held { HoldsRecords self.new (length g.now.records) }
+        ensures same { SameQuestions self.old self.new }
+        ensures basket { MayGiveUp self.old.basket self.new.basket }
+    {
+        for index in plan.edges.start..g.edges.end_of(plan.edges) {
+            self.add_item(g, g.edge(index).callee, plan.drops(index));
+        }
+    }
+
+    #[never_panics]
+    fn add_item(&mut self, g: &Graph<'_>, id: RecordId, is_dropped: bool)
+        requires is_record { id < length g.now.records }
+        requires held { HoldsRecords self.old (length g.now.records) }
+        ensures held { HoldsRecords self.new (length g.now.records) }
+        ensures same { SameQuestions self.old self.new }
+        ensures basket { MayGiveUp self.old.basket self.new.basket }
+    {
+        let price = g.plan(id).price;
+        let Some(basket) = self.basket else {
+            return;
+        };
+        if (price == 0) | is_dropped || !self.mark_paid(g, id) {
+            return;
+        }
+
+        self.items.push(id);
+        if price > self.left.saturating_sub(basket.floor) {
+            return self.give_up(basket.funds);
+        }
+        self.left = self.left.saturating_sub(price);
+        self.pending.push(id);
+    }
+
+    /// It pays for what it has looked at.
+    #[never_panics]
+    fn give_up(&mut self, funds: u32)
+        requires { AreBelow self.old.items (length self.old.paid) }
+        ensures records { HasNoBasket self.new }
+        ensures same { SameQuestions self.old self.new }
+    {
+        let looked_at = funds.saturating_sub(self.left);
+        self.left = funds.saturating_sub(looked_at / LOOKS_PER_COPY);
+        self.basket = None;
+        self.pending.clear();
+        while let Some(id) = self.items.pop() {
+            self.paid.put(id, 0);
+        }
+    }
+
+    #[never_panics]
+    fn buy_basket(
+        &mut self,
+        b: &Builder<'_>,
+        g: &Graph<'_>,
+        lender: &Lender<'_, '_, '_>,
+        bought: &mut Vec<Exposed>,
+    )
+        requires asks { Asks b.now g.now }
+        requires knows { Knows self.old (length g.now.records) (length b.now.terms.nodes) }
+        requires wants { WantsExplored self.old.basket g.now.records }
+        requires is_full { self.old.pending ≡ [] }
+        ensures records { HasNoBasket self.new }
+        ensures held { HoldsTerms self.new (length b.now.terms.nodes) }
+        ensures adds { AddsCopies b.now.terms g.now bought.old bought.new }
+    {
+        let Some(basket) = self.basket.take() else {
+            return;
+        };
+        self.note_bought(&b.terms, g, basket.wanted, bought);
+        while let Some(id) = self.items.pop() {
+            self.raise_questions(b, g, lender, id, basket.generation);
+        }
+    }
+
+    #[never_panics]
+    fn note_bought(
+        &mut self,
+        terms: &Terms<'_>,
+        g: &Graph<'_>,
+        id: RecordId,
+        bought: &mut Vec<Exposed>,
+    )
+        requires is_record { (id < length g.now.records) × IsIndexed terms.now g.now }
+        requires explored { IsExplored g.now.records id }
+        ensures same { SameRecords self.old self.new × SameQuestions self.old self.new }
+        ensures adds { AddsCopies terms.now g.now bought.old bought.new }
+    {
+        let record = g.records.item(id);
+        if record.is_copied && self.ever_bought.insert(id) {
+            bought.push(Exposed {
+                id: instances::instance_id(terms, g, id),
+                record: id,
+            });
+        }
+    }
+}
+
+/// How many different terms its arguments have, with more for types of many fields. It stops once they
+/// are more than `most`.
+#[never_panics]
+fn term_count(terms: &Terms<'_>, callee: TermId, most: u32) -> u32
+    requires { callee < length terms.now.nodes }
+{
+    let (mut seen, mut pending, mut count) = (HashSet::new(), Vec::new(), 0u32);
+    add_arguments(terms, callee, &mut pending);
+
+    while let Some(term) = pending.pop() {
+        if count <= most && seen.insert(term) {
+            let more = terms.field_count(term) / FIELDS_PER_PRICED_TERM;
+            count = count.saturating_add(1 + more.min(u16::MAX as usize) as u32);
+            add_arguments(terms, term, &mut pending);
+        }
+    }
+    count
+}
+
+#[never_panics]
+fn add_arguments(terms: &Terms<'_>, term: TermId, out: &mut Vec<TermId>)
+    requires { (term < length terms.now.nodes) × AreBelow out.old (length terms.now.nodes) }
+    ensures { AreBelow out.new (length terms.now.nodes) }
+{
+    for index in 0..terms.known(term).arguments.len {
+        out.push(terms.known_argument(term, index));
+    }
+}

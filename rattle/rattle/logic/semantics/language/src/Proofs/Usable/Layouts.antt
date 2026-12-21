@@ -1,0 +1,416 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Each way to make a layout keeps it proper. Code that checks each `repr` as it goes can use these
+-- steps, and then needs no assumption about the whole program.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Layout use
+    arrange, composite_layout, extent_of, has_overlaid_fields, if_small, is_vector, layout_within,
+    shape_by
+from RattleLanguage.Layout.Scalars use
+    Layout, int_layout, maybe_uninit_layout, no_niche, pointer_layout, restricted, scalar_layout
+from RattleLanguage.Layout.Shapes use
+    Shape, aggregate_layout, array_shape, is_number, overlaid_layout
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Arrangements use IsAccepted, accepted_is_usable, shape_extent
+from RattleLanguage.Proofs.Usable.Cases use in_larger, no_niche_is_proper
+from RattleLanguage.Proofs.Usable.Checks use is_usable
+from RattleLanguage.Proofs.Usable.Conditions use Each, IsPowerOfTwo, IsProper, IsTagSize, range_fits
+from RattleLanguage.Proofs.Usable.Lists use each_map, map_twice, traverse_at
+from RattleLanguage.Proofs.Usable.Numbers use
+    int_align_is_power, int_size_is_power, one_is_power, power-mul, power_by_test, tag_size_is_power
+from RattleLanguage.Syntax use IntTy, Repr, Ty, TypeDefinition
+from RattleLanguage.Target use
+    PointerSize, Target, bits32, bits64, max_type_size, word_bytes, x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, instance_of, maybe_uninit_of, scalar, simd_of,
+    variants_of
+from RattleLanguage.Value use bits_type, width
+from native.Bool use leb
+from native.List use length, length-map
+from native.Nat use mod-lt, pow-le-pow_right
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- No target has larger types than x86-64.
+abbrev pub IsProperLayout : Layout → Type 0
+IsProperLayout layout = IsProper (extent_of layout) × (layout.size ≤ max_type_size x86_64)
+
+abbrev IsNumber : Layout → Type 0
+IsNumber layout = IsProperLayout layout × IsPowerOfTwo layout.size
+
+int_is_small : (ty : IntTy) → width ty / 8 ≤ max_type_size x86_64
+int_is_small IntTy.u8 = omega
+int_is_small _ = omega
+
+int_is_number : (target : Target) (ty : IntTy) → IsNumber (int_layout target ty)
+int_is_number target ty =
+    ((record {
+      align = int_align_is_power target (width ty / 8) (int_size_is_power ty);
+      niche = no_niche_is_proper (width ty / 8);
+    },
+        int_is_small ty),
+      int_size_is_power ty)
+
+word_sizes : (size : PointerSize)
+    → let bytes : ℕ = elim size [ bits32 ↦ 4 | bits64 ↦ 8 ] in (bytes ≡ 4) ⊎ (bytes ≡ 8)
+word_sizes bits32 = inl refl
+word_sizes bits64 = inr refl
+
+pointer_is_number :
+    (target : Target) (lowest : ℕ) → lowest ≤ 1 → IsNumber (pointer_layout target lowest)
+pointer_is_number target lowest low =
+    let sizes : (word_bytes target ≡ 4) ⊎ (word_bytes target ≡ 8) =
+      word_sizes target.pointer_size in
+    let narrow : IsTagSize (word_bytes target) = inr (inr sizes) in
+    let several =
+      pow-le-pow_right {n = 256} omega {i = 1} {j = word_bytes target} (omega only sizes) in
+    ((record {
+      align = (target.are_powers.0, target.are_powers.2);
+      niche = record {
+        inside = omega;
+        narrow = inr narrow;
+        few = omega only (low, several);
+        wraps_once = omega only (low, several);
+      };
+    },
+        omega only sizes),
+      tag_size_is_power (word_bytes target) narrow)
+
+abbrev IfFound : (Layout → Type 0) → Option Layout → Type 0
+IfFound P (some layout) = P layout
+IfFound _ none = Unit
+
+scalar_is_number : (target : Target) (ty : Ty)
+    → IfFound
+        (λ layout. ((ty ≡ Ty.unit) × IsProperLayout layout) ⊎ IsNumber layout)
+        (scalar_layout target ty)
+scalar_is_number target Ty.unit =
+    inl (refl, (record { align = one_is_power; niche = no_niche_is_proper 0 }, omega))
+scalar_is_number target Ty.bool =
+    inr ((record { align = one_is_power; niche = grind_qf }, omega), one_is_power)
+scalar_is_number target (Ty.int ty) = inr (int_is_number target ty)
+scalar_is_number target (Ty.float format) = inr (int_is_number target (bits_type format))
+scalar_is_number target (Ty.maybe_nan format) = inr (int_is_number target (bits_type format))
+scalar_is_number target Ty.raw_pointer = inr (pointer_is_number target 0 omega)
+scalar_is_number target Ty.non_null = inr (pointer_is_number target 1 omega)
+scalar_is_number target _ = tt
+
+pub scalar_is_proper : (target : Target) (ty : Ty) (layout : Layout)
+    → scalar_layout target ty ≡ some layout
+    → IsProperLayout layout
+scalar_is_proper target ty layout found = elim (rw found at (scalar_is_number target ty)) [
+  | inl is_unit ↦ is_unit.1
+  | inr is_number ↦ is_number.0
+]
+
+pub lane_size_is_power : (target : Target) (lane : Ty) (count : ℕ) (layout : Layout)
+    → is_vector (scalar lane) count ≡ true
+    → scalar_layout target lane ≡ some layout
+    → IsPowerOfTwo layout.size
+lane_size_is_power target lane count layout valid found =
+    elim (rw found at (scalar_is_number target lane)) [
+      | inl is_unit ↦
+          absurd (cc only (subst (λ ty. is_vector (scalar ty) count ≡ true) is_unit.0 valid))
+      | inr is_number ↦ is_number.1
+    ]
+
+pub lane_count_is_power :
+    (lane : Ty) (count : ℕ) → is_vector (scalar lane) count ≡ true → IsPowerOfTwo count
+lane_count_is_power Ty.unit _ valid = absurd cc
+lane_count_is_power _ count valid = power_by_test count (grind_qf only valid)
+
+pub array_is_proper : (element : Layout) (count : ℕ)
+    → IsProper (extent_of element)
+    → IsProper (shape_extent (array_shape element count))
+array_is_proper element zero proper = record {
+  align = proper.align;
+  niche = no_niche_is_proper (0 * element.size);
+}
+array_is_proper element (suc count) proper = record {
+  align = proper.align;
+  niche = in_larger element.size (suc count * element.size) element.niche omega proper.niche;
+}
+
+pub simd_is_proper : (target : Target) (lane : Ty) (count : ℕ) (layout : Layout)
+    → is_vector (scalar lane) count ≡ true
+    → scalar_layout target lane ≡ some layout
+    → IsProper (shape_extent (record (array_shape layout count) { align = count * layout.size }))
+simd_is_proper target lane count layout valid found = record {
+  align =
+      power-mul count layout.size (lane_count_is_power lane count valid)
+        (lane_size_is_power target lane count layout valid found);
+  niche = (array_is_proper layout count (scalar_is_proper target lane layout found).0).niche;
+}
+
+pub maybe_uninit_is_proper : (ty : Concrete) (inner : Layout)
+    → IsProperLayout inner
+    → IsProperLayout (maybe_uninit_layout ty inner)
+maybe_uninit_is_proper _ inner proper =
+    (record { align = proper.0.align; niche = no_niche_is_proper inner.size }, proper.1)
+
+pub restricted_is_proper : (target : Target) (valid : Option (ℕ × ℕ)) (plain : Layout)
+    → range_fits valid plain.size ≡ true
+    → IsProperLayout plain
+    → IsProperLayout (restricted target valid plain)
+restricted_is_proper _ none _ _ proper = proper
+restricted_is_proper _ (some (first, last)) plain fits proper =
+    let bounds : (first ≤ last) × (first < 256 ^ plain.size) = grind_qf only fits in
+    let start =
+      mod-lt (min (last + 1) (256 ^ plain.size)) {m = 256 ^ plain.size} (omega only bounds) in
+    (record {
+      align = proper.0.align;
+      niche = record {
+        inside = omega;
+        narrow = grind_qf only fits;
+        few = omega only bounds;
+        wraps_once = omega only start;
+      };
+    },
+      proper.1)
+
+pub hidden_is_proper : (hides_niche : Bool) (layout : Layout)
+    → IsProperLayout layout
+    → IsProperLayout (record layout { niche = cond hides_niche no_niche layout.niche })
+hidden_is_proper false _ proper = proper
+hidden_is_proper true layout proper =
+    (record { align = proper.0.align; niche = no_niche_is_proper layout.size }, proper.1)
+
+-- ---- All the steps together
+
+same_measures : {A B : Type 0} (f : A → Option B) (before : A → ℕ) (after : B → ℕ)
+    → ((a : A) (b : B) → f a ≡ some b → before a ≡ after b)
+    → (list : List A) (results : List B) → traverse f list ≡ some results
+    → map before list ≡ map after results
+same_measures _ _ after _ [] results found = ap (map after) (some-injective [] results found)
+same_measures {B} f before after each (first ∷ rest) results found =
+    let (b, is_first, more) =
+      bind_found {B = List B} (f first) (λ it. bind (traverse f rest) λ others. some (it ∷ others))
+        found in
+    let (others, is_rest, same) =
+      bind_found {B = List B} (traverse f rest) (λ others. some (b ∷ others)) more in
+    ap₂ {C = List ℕ} (λ n later. n ∷ later) (each first b is_first)
+      (same_measures f before after each rest others is_rest)
+    ∙ ap (map after) (some-injective (b ∷ others) results same)
+
+same_counts :
+    (f : Concrete → Option Layout) (types : List (List Concrete)) (variants : List (List Layout))
+    → traverse (traverse f) types ≡ some variants
+    → map length types ≡ map length (map (map extent_of) variants)
+same_counts f types variants found =
+    same_measures (traverse f) length (λ layouts. length (map extent_of layouts))
+      (λ fields layouts laid_out.
+        cc only
+          (ap length (same_measures f (λ _. 0) (λ _. 0) (λ _ _ _. refl) fields layouts laid_out),
+            length-map {B = ℕ} fields λ _. 0, length-map {B = ℕ} layouts λ _. 0,
+            length-map layouts extent_of))
+      types variants found
+    ∙ sym (map_twice length (map extent_of) variants)
+
+within_x86_64 : (size : PointerSize)
+    → 256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ] / 2 - 1 ≤ max_type_size x86_64
+within_x86_64 bits32 = omega
+within_x86_64 bits64 = omega
+
+abbrev pub GivesProper : (field_layout : Concrete → Option Layout) → Type 0
+GivesProper field_layout =
+    (ty : Concrete) (layout : Layout) → field_layout ty ≡ some layout → IsProperLayout layout
+
+-- A union's layout has its shape's extent, but for its niche, and any value.
+mod _ (declarations : Declarations) where
+  abbrev composed : Concrete → Shape → Layout
+  composed ty shape =
+      cond (has_overlaid_fields declarations ty) (overlaid_layout declarations.target ty shape)
+        (aggregate_layout declarations.target ty shape)
+
+  either_is_proper : (ty : Concrete) (shape : Shape) (overlays : Bool)
+      → IsProper (shape_extent shape)
+      → IsProper (extent_of
+          (cond overlays (overlaid_layout declarations.target ty shape)
+            (aggregate_layout declarations.target ty shape)))
+  either_is_proper _ _ false proper = proper
+  either_is_proper _ shape true proper =
+      record { align = proper.align; niche = no_niche_is_proper shape.size }
+
+  either_size : (ty : Concrete) (shape : Shape) (overlays : Bool)
+      → (cond overlays (overlaid_layout declarations.target ty shape)
+          (aggregate_layout declarations.target ty shape)).size
+        ≡ shape.size
+  either_size _ _ false = refl
+  either_size _ _ true = refl
+
+  composed_is_proper : (ty : Concrete) (shape : Shape)
+      → IsProper (shape_extent shape)
+      → IsProper (extent_of (composed ty shape))
+  composed_is_proper ty shape = either_is_proper ty shape (has_overlaid_fields declarations ty)
+
+  composed_size : (ty : Concrete) (shape : Shape) → (composed ty shape).size ≡ shape.size
+  composed_size ty shape = either_size ty shape (has_overlaid_fields declarations ty)
+
+  mod _ (field_layout : Concrete → Option Layout) where
+    composite_found : (ty : Concrete) (layout : Layout)
+        → composite_layout declarations field_layout ty ≡ some layout
+        → (shape : Shape) × (shape_by declarations field_layout ty ≡ some shape)
+          × (IsProper (shape_extent shape) → IsProper (extent_of layout))
+          × (layout.size ≤ max_type_size x86_64)
+          × (layout.size ≡ shape.size)
+    composite_found ty layout found =
+        let small =
+          bind_found (bind (shape_by declarations field_layout ty) (if_small declarations))
+            (λ shape. some (composed ty shape)) found in
+        let shaped =
+          bind_found (shape_by declarations field_layout ty) (if_small declarations) small.1 in
+        let checked =
+          only_if_found (leb shaped.0.size (max_type_size declarations.target)) shaped.0 shaped.2 in
+        let made : composed ty shaped.0 ≡ layout =
+          ap (composed ty) checked.1 ∙ some-injective (composed ty small.0) layout small.2 in
+        let sized : layout.size ≡ shaped.0.size =
+          ap (λ (it : Layout). it.size) (sym made) ∙ composed_size ty shaped.0 in
+        (shaped.0, shaped.1,
+          λ proper. subst (λ (it : Layout). IsProper (extent_of it)) made
+            (composed_is_proper ty shaped.0 proper),
+          grind_qf only (checked.0, within_x86_64 declarations.target.pointer_size, sized),
+          sized)
+
+    composite_is_proper : (ty : Concrete) (layout : Layout)
+        → composite_layout declarations field_layout ty ≡ some layout
+        → ((shape : Shape)
+            → shape_by declarations field_layout ty ≡ some shape
+            → IsProper (shape_extent shape))
+        → IsProperLayout layout
+    composite_is_proper ty layout found proper =
+        let source = composite_found ty layout found in
+        (source.2 (proper source.0 source.1), source.3)
+
+    mod _ (fields : GivesProper field_layout) where
+      fields_are_proper : (types : List (List Concrete)) (variants : List (List Layout))
+          → traverse (traverse field_layout) types ≡ some variants
+          → Each (Each IsProper) (map (map extent_of) variants)
+      fields_are_proper types variants found =
+          each_map (Each IsProper) (map extent_of) variants λ layouts (i, has_layouts).
+            let own =
+              traverse_at (traverse field_layout) types variants found i layouts has_layouts in
+            each_map IsProper extent_of layouts λ layout (j, has_layout).
+              let field = traverse_at field_layout own.0 layouts own.1 j layout has_layout in
+              (fields field.0 layout field.1).0
+
+      pub arranged_is_accepted :
+          (repr : Repr) (types : List (List Concrete)) (variants : List (List Layout))
+          → traverse (traverse field_layout) types ≡ some variants
+          → (shape : Shape) → arrange declarations repr types variants ≡ some shape
+          → IsAccepted repr shape
+      arranged_is_accepted repr types variants laid_out =
+          accepted_is_usable repr variants declarations.target types
+            (same_counts field_layout types variants laid_out)
+            (fields_are_proper types variants laid_out)
+
+      instance_is_proper : (id : ℕ) (arguments : GenericArgs) (definition : TypeDefinition)
+          → declarations.types id ≡ some definition
+          → (shape : Shape)
+          → shape_by declarations field_layout (instance_of id arguments) ≡ some shape
+          → IsAccepted definition.repr shape
+      instance_is_proper id arguments definition defined shape found =
+          let repr = definition.repr in
+          let arranged = λ (it : TypeDefinition) (types : List (List Concrete)).
+            bind (traverse (traverse field_layout) types) (arrange declarations it.repr types) in
+          let field_types = variants_of declarations (instance_of id arguments) in
+          let types = bind_found field_types (arranged definition) (
+            subst (λ option. bind option (λ it. bind field_types (arranged it)) ≡ some shape)
+              defined found) in
+          let variants =
+            bind_found (traverse (traverse field_layout) types.0)
+              (arrange declarations repr types.0) types.2 in
+          arranged_is_accepted repr types.0 variants.0 variants.1 shape variants.2
+
+      -- `is_proper_within` gives this its hypothesis, at any depth.
+      pub instance_is_usable : (id : ℕ) (arguments : GenericArgs) (shape : Shape)
+          → shape_by declarations field_layout (instance_of id arguments) ≡ some shape
+          → is_usable shape ≡ true
+      instance_is_usable id arguments shape found =
+          let (definition, defined, _) = bind_found (declarations.types id) _ found in
+          (instance_is_proper id arguments definition defined shape found).usable
+
+  lanes_are_proper : (depth : ℕ) (lane : Concrete) (count : ℕ) (layout : Layout)
+      → is_vector lane count ≡ true
+      → layout_within declarations depth lane ≡ some layout
+      → IsProper (shape_extent (record (array_shape layout count) { align = count * layout.size }))
+  lanes_are_proper zero _ _ _ _ found = absurd (cc only found)
+  lanes_are_proper (suc _) (scalar lane) count layout valid found =
+      simd_is_proper declarations.target lane count layout valid found
+  lanes_are_proper (suc _) _ _ _ valid _ = absurd (cc only valid)
+
+  pub is_proper_within : (depth : ℕ) (ty : Concrete) (layout : Layout)
+      → layout_within declarations depth ty ≡ some layout
+      → IsProperLayout layout
+  is_proper_within zero _ _ found = absurd (cc only found)
+  is_proper_within (suc _) (scalar ty) layout found =
+      scalar_is_proper declarations.target ty layout found
+  is_proper_within (suc depth) (maybe_uninit_of ty) layout found =
+      let inner =
+        bind_found (layout_within declarations depth ty) (λ it. some (maybe_uninit_layout ty it))
+          found in
+      subst IsProperLayout (some-injective (maybe_uninit_layout ty inner.0) layout inner.2)
+        (maybe_uninit_is_proper ty inner.0 (is_proper_within depth ty inner.0 inner.1))
+  is_proper_within (suc depth) (array_of element count) layout found =
+      composite_is_proper (layout_within declarations depth) (array_of element count) layout found
+        λ shape shaped.
+          let inner =
+            bind_found (layout_within declarations depth element)
+              (λ it. some (array_shape it count)) shaped in
+          subst (λ it. IsProper (shape_extent it))
+            (some-injective (array_shape inner.0 count) shape inner.2)
+            (array_is_proper inner.0 count (is_proper_within depth element inner.0 inner.1).0)
+  is_proper_within (suc depth) (simd_of lane count) layout found =
+      composite_is_proper (layout_within declarations depth) (simd_of lane count) layout found
+        λ shape shaped.
+          let vector : Layout → Shape =
+            λ it. record (array_shape it count) { align = count * it.size } in
+          let inner =
+            bind_found
+              (bind (only_if (is_vector lane count) lane) (layout_within declarations depth))
+              (λ it. some (vector it)) shaped in
+          let own =
+            bind_found (only_if (is_vector lane count) lane) (layout_within declarations depth)
+              inner.1 in
+          let valid = only_if_found (is_vector lane count) lane own.1 in
+          subst (λ it. IsProper (shape_extent it)) (some-injective (vector inner.0) shape inner.2)
+            (lanes_are_proper depth lane count inner.0 valid.0
+              (ap (layout_within declarations depth) valid.1 ∙ own.2))
+  is_proper_within (suc depth) (instance_of id arguments) layout found =
+      let field_layout = layout_within declarations depth in
+      let composite = composite_layout declarations field_layout (instance_of id arguments) in
+      let restrict : TypeDefinition → Layout → Option Layout =
+        λ it plain. some (restricted declarations.target it.repr.valid plain) in
+      let hide : TypeDefinition → Layout → Layout =
+        λ it shown. record shown { niche = cond it.hides_niche no_niche shown.niche } in
+      let definition =
+        bind_found (declarations.types id)
+          (λ it. bind (bind composite (restrict it)) λ shown. some (hide it shown)) found in
+      let shown =
+        bind_found (bind composite (restrict definition.0)) (λ it. some (hide definition.0 it))
+          definition.2 in
+      let plain = bind_found composite (restrict definition.0) shown.1 in
+      let shape = composite_found field_layout (instance_of id arguments) plain.0 plain.1 in
+      let accepted =
+        instance_is_proper field_layout (λ field. is_proper_within depth field) id arguments
+          definition.0 definition.1 shape.0 shape.1 in
+      let facts : IsProper (extent_of plain.0)
+          × (range_fits definition.0.repr.valid plain.0.size ≡ true) =
+        (shape.2 accepted.proper,
+          subst (λ size. range_fits definition.0.repr.valid size ≡ true) (sym shape.4)
+            accepted.valid) in
+      let proper =
+        subst IsProperLayout
+          (some-injective (restricted declarations.target definition.0.repr.valid plain.0) shown.0
+            plain.2)
+          (restricted_is_proper declarations.target definition.0.repr.valid plain.0 facts.1
+            (facts.0, shape.3)) in
+      subst IsProperLayout (some-injective (hide definition.0 shown.0) layout shown.2)
+        (hidden_is_proper definition.0.hides_niche shown.0 proper)
+  is_proper_within (suc _) _ _ found = absurd (cc only found)

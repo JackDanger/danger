@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A struct's one variant needs no tag, at any arguments, as `room_rooms` asks. The exception is a
+-- struct that has no values and whose fields take no room, since the layout leaves its variant out.
+-- A `repr(C)` enum and a union always have a tag or none, so this is said of the Rust form only.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleLanguage.Layout use Layout, arrange, extent_of, is_supported, layout_within
+from RattleLanguage.Layout.Rules use Case, Extent, Plan, capped, case_of, takes_no_room
+from RattleLanguage.Layout.Scalars use unit_layout
+from RattleLanguage.Layout.Shapes use tags_differ
+from RattleLanguage.Options use all, any, bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Form, Repr, TypeDefinition, rust
+from RattleLanguage.Target use PointerSize, bits32, bits64, word_bytes
+from RattleLanguage.Types use Concrete, Declarations, GenericArgs, instance_of
+from RattleOwnership.Values use
+    HasLayout, HasVariants, layout_for, layout_if_any, or_else, raw_pointer_type, shape_for,
+    type_size
+from RattleSep.Places.Aggregates use arranged
+from RattleSep.Places.Typing use structure_of
+from RattleSep.Places.Variants use deeper
+from native.Bool use leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_left_out : (fields : List Extent) → Bool
+is_left_out fields =
+    any (λ (field : Extent). not field.inhabited) fields && all takes_no_room fields
+
+only_case : (is_absent : Bool) (case : Case) (plain other : Plan)
+    → plain.untagged ≡ bind
+        (get_elem? (cond is_absent [] [ case ]) 0)
+        (λ (it : Case). some it.index)
+    → (cond (leb (length (cond is_absent [] [ case ])) 1) plain other).untagged
+      ≡ cond is_absent none (some case.index)
+only_case true _ _ _ same = same
+only_case false _ _ _ same = same
+
+capped_size : (pack : Option ℕ) (extent : Extent) → (capped pack extent).size ≡ extent.size
+capped_size none _ = refl
+capped_size (some _) _ = refl
+
+mod _ ⦃D : Declarations⦄ where
+  -- A packing may cap an alignment to 1, so its fields are counted as the packing leaves them.
+  abbrev pub extents_for : Option ℕ → List Concrete → List Extent
+  extents_for pack types = map (capped pack) (map extent_of (map layout_for types))
+
+  one_variant : (repr : Repr) (layouts : List Layout)
+      → (arranged (record repr { tag = none; form = rust }) [ layouts ]).untagged
+        ≡ cond (is_left_out (map (capped repr.pack) (map extent_of layouts))) none (some 0)
+  one_variant repr layouts =
+      let own = map (capped repr.pack) (map extent_of layouts) in
+      let case = case_of (record repr { tag = none; form = rust }) 0 own in
+      only_case (is_left_out own) case _ _ refl
+
+  layouts_found : (types : List Concrete) (layouts : List Layout)
+      → traverse (layout_within D D.limits.max_type_depth) types ≡ some layouts
+      → map layout_for types ≡ layouts
+  unfolding layout_for layout_if_any
+  layouts_found [] layouts found = some-injective [] layouts found
+  layouts_found (c ∷ types) layouts found =
+      let within = layout_within D D.limits.max_type_depth in
+      let (first, has_first, later) = bind_found (within c) _ found in
+      let (rest, has_rest, same) = bind_found (traverse within types) _ later in
+      let is_first = deeper D.limits.max_type_depth c first has_first in
+      let is_rest = layouts_found types rest has_rest in
+      (λ i. or_else unit_layout (is_first i) ∷ is_rest i)
+      ∙ some-injective (first ∷ rest) layouts same
+
+  takes_room : (pack : Option ℕ) (types : List Concrete) (index : ℕ) (field : Concrete)
+      → get_elem? types index ≡ some field
+      → 0 < type_size field
+      → all takes_no_room (extents_for pack types) ≡ false
+  takes_room _ [] _ _ found _ = absurd cc
+  takes_room pack (c ∷ types) zero field found has_size =
+      let same : type_size c ≡ type_size field = ap type_size (some-injective c field found) in
+      let kept = capped_size pack (extent_of (layout_for c)) in
+      grind_qf only (same, has_size, kept)
+  takes_room pack (c ∷ types) (suc index) field found has_size =
+      let later = takes_room pack types index field found has_size in grind_qf only later
+
+  pub raw_pointer_has_size : 0 < type_size raw_pointer_type
+  unfolding layout_for layout_if_any
+  raw_pointer_has_size = by_size D.target.pointer_size
+    where
+      by_size : (size : PointerSize) → 0 < word_bytes (record D.target { pointer_size = size })
+      by_size bits32 = omega
+      by_size bits64 = omega
+
+  mod _ {id : ℕ} {definition : TypeDefinition} {arguments : GenericArgs} {hides : Bool}
+      {types : List Concrete} (declared : D.types id ≡ some definition)
+      (no_tag : definition.repr.tag ≡ none)
+      (is_rust : definition.repr.form ≡ rust)
+      (variants : HasVariants (instance_of id arguments) hides [ types ])
+      (has_layout : HasLayout (instance_of id arguments)) where
+    pub struct_untagged_is :
+        (shape_for (instance_of id arguments)).untagged
+        ≡ cond (is_left_out (extents_for definition.repr.pack types)) none (some 0)
+    struct_untagged_is =
+        let within = layout_within D D.limits.max_type_depth in
+        let found : bind (traverse (traverse within) [ types ])
+              (arrange D definition.repr [ types ])
+            ≡ some (shape_for (instance_of id arguments)) =
+          (λ i. bind (sym declared i) λ (it : TypeDefinition).
+            bind (sym variants.variants_are i)
+              λ each. bind (traverse (traverse within) each) (arrange D it.repr each))
+          ∙ (structure_of has_layout variants).has_shape in
+        let (all_layouts, has_all, has_shape) =
+          bind_found (traverse (traverse within) [ types ]) _ found in
+        let (layouts, has_layouts, is_one) = bind_found (traverse within types) _ has_all in
+        let are : [ map layout_for types ] ≡ all_layouts =
+          (λ i. [ layouts_found types layouts has_layouts i ])
+          ∙ some-injective [ layouts ] all_layouts is_one in
+        let shape = arranged definition.repr all_layouts in
+        let is_shape =
+          (only_if_found
+            (tags_differ shape.tags && is_supported D.target definition.repr [ types ] shape) shape
+            has_shape).1 in
+        (λ i. (sym is_shape i).untagged)
+        ∙ (λ i.
+            let repr = record definition.repr { tag = no_tag i; form = is_rust i } in
+            (arranged repr (sym are i)).untagged)
+        ∙ one_variant definition.repr (map layout_for types)
+
+    -- One field that has a size is enough.
+    pub struct_untagged : {field : Concrete} (index : ℕ)
+        → get_elem? types index ≡ some field
+        → 0 < type_size field
+        → (shape_for (instance_of id arguments)).untagged ≡ some 0
+    struct_untagged {field} index found has_size =
+        let pack = definition.repr.pack in
+        let some_room = takes_room pack types index field found has_size in
+        let is_present : is_left_out (extents_for pack types) ≡ false = grind_qf only some_room in
+        struct_untagged_is ∙ λ i. cond (is_present i) none (some 0)

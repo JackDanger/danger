@@ -1,0 +1,203 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code as data: function pointers and trait objects.
+
+mod Objects {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Expressions use as_witness
+from RattleDenotation.Intrinsics use as_callee
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Builtin {𝓁} use IsMut, Mut, datum_witness, field_names, freadable, only_fixed
+from RattleOwnership.Formula {𝓁} use
+    Bound, Definition, Formula, fas_free, fown, fshared, fshared_at, fsome_name, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Formula.Forms {𝓁} use fbound, fpinned, fplace
+from RattleOwnership.Lifetime use Lifetime, meet
+from RattleOwnership.Marking {𝓁} use Marker, Rule, send, to_left, to_right, unfixing
+from RattleOwnership.Model use Model, pair
+from RattleOwnership.Name {𝓁} use
+    Name, a_call_shape, a_mark, a_witness, arg_0, arg_1, args, body_of, concrete_of, datum,
+    datum_of, fixed, item, nothing, region, region_of, unmarked
+from RattleOwnership.Needs use CallShape, Mark, Needs
+from RattleOwnership.Place.Pin {𝓁} use PinMut
+from RattleOwnership.References use mut_now, reference
+from RattleOwnership.Stored.Meaning {𝓁} use no_type
+from RattleOwnership.Values use FieldValues, pointer_of, unit_type
+from RattleSpecs.Bounds {𝓁} use found_bound
+from RattleSpecs.Forms.Picking {0, 𝓁} use Contract, contract, row_of
+from RattleSpecs.Tables use TableOf, Tagged
+from RattleSpecs.Witness {𝓁} use HasPart, any_caller, froom
+from RattleTriples.Fold use partial_fold
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- A name under some `for<'a>`s, at these lifetimes.
+abbrev pub instantiated : (count : ℕ) → (ℕ → Lifetime) → (body : Name) → Name
+instantiated zero κs body = body
+instantiated (suc count) κs body = instantiated count (λ i. κs (suc i)) (body_of body (κs 0))
+
+abbrev pub argument_list : (types : List Concrete) → FieldValues types → List Value
+argument_list [] _ = []
+argument_list (_ ∷ types) values = values.0 ∷ argument_list types values.1
+
+-- A pre gets the arguments as one value.
+abbrev pub bundled : List Value → Value
+bundled values = aggregate unit_type 0 (to_values values)
+
+-- m is the model of the code itself. The caller picks the lifetimes, a model g and the arguments,
+-- and the pre, the post and the needs all get `pair m g`.
+abbrev pub named_contract : CallShape → (body : Name) → Model → Contract
+named_contract s body m =
+    contract s.parameters s.result ((ℕ → Lifetime) × Model × FieldValues s.parameters)
+      (λ g. argument_list s.parameters g.2) (λ g. s.needs (pair m g.1))
+      (λ g. region_of (arg_0 (instantiated s.bound_lifetimes g.0 body)))
+      (λ g.
+        fown (unmarked (arg_0 (arg_1 (instantiated s.bound_lifetimes g.0 body)))) (pair m g.1)
+          (bundled (argument_list s.parameters g.2)))
+      λ g. fown (arg_1 (arg_1 (instantiated s.bound_lifetimes g.0 body))) (pair m g.1)
+
+abbrev pub call_shape_of : Name → CallShape
+call_shape_of a = elim (datum_of a) [
+  | a_call_shape s ↦ s
+  | _ ↦ record {
+    bound_lifetimes = 0;
+    parameters = [];
+    result = unit_type;
+    needs = λ _. any_caller partial_fold;
+  }
+]
+
+abbrev pub points_to_code : Value → Contract → Bound
+points_to_code v c = found_bound (Unit {0}) (λ _. as_callee v) λ _. row_of c
+
+abbrev pub fn_pointer_type : Name → Definition
+fn_pointer_type a =
+    let code : Model → Value → Formula =
+      λ m v. fbound (points_to_code v (named_contract (call_shape_of (arg_0 a)) (arg_1 a) m)) in
+    record {
+      owned = code;
+      lent = λ κ m p. fsome Value λ v. freadable reference κ p v ⋆ fown (item reference 10 a) m v;
+      pinned = none;
+    }
+
+abbrev pub wide_pointer : Concrete → Pointer → (table : Value) → Value
+wide_pointer c p table = aggregate c 0 (to_values [ ptr p, table ])
+
+-- The id is of the type that says what its traits ask.
+abbrev pub MarkedDyn : Mark → (id : ℕ) → Lifetime → (arguments : Name) → Name
+MarkedDyn listed id β arguments =
+    item unit_type id (args (region β) (fixed (args (datum (a_mark listed)) arguments)))
+
+-- A `dyn` has the markers that it lists.
+abbrev pub dyn_rule : Rule
+dyn_rule =
+    let listed = [ to_right, unfixing, to_left ] in
+    record { for_send = some [ (send, listed) ]; for_sync = some [ (Marker.sync, listed) ] }
+
+-- The type of K's table for T and a witness.
+abbrev pub table_for : (K T : Name) (witness : Concrete) → Name
+table_for (item c id a) T w = item c id (args a (args (fixed T) (datum (a_witness w))))
+table_for _ _ _ = nothing
+
+-- What a list of traits asks of a hidden type T that outlives a lifetime. The tag is the table's
+-- model, which the methods' clauses may read.
+abbrev pub Traits : Type (𝓁 + 1)
+Traits = (arguments T : Name) (witness : Concrete) → Lifetime → (tag : Model) → Formula
+
+-- Nobody owns a table, and everybody may share it forever.
+abbrev pub dyn_type : Traits → Name → Definition
+dyn_type traits a =
+    let arguments = arg_1 (only_fixed (arg_1 (arg_0 a))) in
+    let T = only_fixed (arg_0 (arg_1 a)) in
+    let w = datum_witness (arg_1 (arg_1 a)) in
+    record no_type { lent = λ _ tag _. traits arguments T w (region_of (arg_0 (arg_0 a))) tag }
+
+pub record Words (c : Concrete) (v : Value) : Type 0 where
+  pub address : Pointer
+  pub table : Value
+  pub are : wide_pointer c address table ≡ v
+
+-- What a thin pointer to a type holds.
+abbrev pub Thin : Type (𝓁 + 1)
+Thin = Name → Model → Pointer → Formula
+
+-- A kind of pointer. Both take the pointer's own lifetime, and `lent` then takes the `&`'s.
+pub record Pointing : Type (𝓁 + 1) where
+  pub owned : Lifetime → Thin
+  pub lent : Lifetime → Lifetime → Thin
+
+abbrev pub thin_ref : Lifetime → Thin
+thin_ref κ T = fshared T κ
+
+abbrev pub by_ref : Pointing
+by_ref = record { owned = thin_ref; lent = λ κ _. thin_ref κ }
+
+abbrev pub shared_mut : Lifetime → Thin
+shared_mut κ T m p = fgiven (IsMut m) (fshared T κ (mut_now m) p)
+
+abbrev pub by_mut : Pointing
+by_mut = record { owned = λ κ T m p. fown (Mut κ T) m (ptr p); lent = λ κ β. shared_mut (meet β κ) }
+
+-- `may_free` is the library's right to free the place.
+abbrev pub by_box : (may_free : Name → Pointer → Formula) → Pointing
+by_box may_free = record { owned = λ _ T m p. fplace T m p ⋆ may_free T p; lent = λ _. thin_ref }
+
+abbrev pub by_pin : Pointing
+by_pin = record by_mut { owned = λ κ T m p. fown (PinMut κ T) m (ptr p) }
+
+abbrev pub by_pinned_box : (may_free : Name → Pointer → Formula) → Pointing
+by_pinned_box may_free = record (by_box may_free) {
+  owned = λ _ T m p. fpinned T m p ⋆ may_free T p;
+}
+
+-- The table that makes T into the `dyn` K.
+abbrev pub TableName : (id : ℕ) (T K : Name) → Name
+TableName id T K = item reference id (args (fixed T) K)
+
+-- Any pointer to the `dyn` K. c is its MIR struct. A box has no lifetime.
+abbrev pub DynPointer : Concrete → (id : ℕ) → Lifetime → (K : Name) → Name
+DynPointer c id κ K = item c id (field_names [ datum (a_witness c), region κ, K ])
+
+mod _ ⦃D : Declarations⦄ where
+  -- MIR can read its type's size, since it finds that type within the build's depth.
+  pub record SizedTable (c : Concrete) (table : Value) : Type 0 where
+    pub witness : Concrete
+    pub is_table : as_witness table ≡ some witness
+    pub has_type : HasPart witness 0 c
+
+  abbrev pub ftable : (T K : Name) (tag : Model) (table : Value) → Formula
+  ftable T K tag table =
+      fsome (TableOf (concrete_of T) table)
+        λ z. fas_free K T (fshared_at 0 (table_for K T z.witness) [] tag (pointer_of table))
+
+  abbrev pub table_type : Name → Definition
+  table_type a =
+      let table = ftable (only_fixed (arg_0 a)) (arg_1 a) in
+      record {
+        owned = table;
+        lent = λ β tag p. fsome Value λ v. freadable reference β p v ⋆ table tag v;
+        pinned = none;
+      }
+
+  abbrev pub fobject : (K : Name) → Thin → Model → Pointer → (table : Value) → Formula
+  fobject K thin m address table =
+      fsome_name (λ _. Tagged m)
+        λ z. ftable z.0 K z.1.tag table ⋆ fas_free K z.0 (thin z.0 z.1.inner address)
+
+  abbrev pub object_type : Pointing → Concrete → Lifetime → (K : Name) → Definition
+  object_type kind c κ K = record {
+    owned = λ m v. fsome (Words c v) λ z. fobject K (kind.owned κ) m z.address z.table;
+    lent = λ β m p.
+        fsome (Pointer × Value)
+          λ z. freadable c β p (wide_pointer c z.0 z.1) ⋆ fobject K (kind.lent κ β) m z.0 z.1;
+    pinned = none;
+  }
+
+  abbrev pub free_contract : (may_free : Name → Pointer → Formula) (T : Name) → Needs → Contract
+  free_contract may_free T needs =
+      contract [ reference, reference ] unit_type
+        (Pointer × (table : Value) × SizedTable (concrete_of T) table) (λ g. [ ptr g.0, g.1 ])
+        (λ _. needs) (λ _. []) (λ g. froom T g.0 ⋆ may_free T g.0) λ _ _. ftrue

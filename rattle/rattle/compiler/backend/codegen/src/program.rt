@@ -1,0 +1,377 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Linking a whole program.
+
+ghost { from Rattle.codegen.specs.Internal.Definitions use AreRuntime, HasByteRoutines };
+ghost { from Rattle.runtime.specs.Object use CountsReserve, IsRuntimeWith, wanted_by };
+ghost { from Rattle.runtime.specs.Routines use AreFew };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { use RattleTableAssembly.Reserve as spec };
+
+mod holders;
+mod seen;
+
+use crate::define::definition;
+use crate::{BuildError, fills, system_calls};
+use base::{ItemId, Name};
+use holders::Holders;
+use limits::CompilationConfig;
+use link::{Relinker, Rope, Update};
+use mir::{BodyBuf, Entry, Function, Generics, IntTy, List, PackedFunction, Ty};
+use object::{Contents, Declaration, Definition, Object, Runtime, Symbol};
+use pool::Pool;
+use runtime::{Calls, Fills, RuntimeConfig, Starter};
+pub use seen::Seen;
+use std::sync::Arc;
+
+/// Foreign code and the tables' runtime share the room below each stack's limit.
+#[total]
+fn hosted_reserve(foreign_stack: u64) -> Result<u32, BuildError>
+    ensures fits { IfOk result (λ it. it < 2 ^ 31) }
+    ensures suffices { IfOk result (λ it. foreign_stack ≤ it) }
+{
+    if foreign_stack > i32::MAX as u64 {
+        return Err(BuildError::ForeignStackTooLarge);
+    }
+    let reserve = tables::stack_reserve();
+    if (reserve as u64) < foreign_stack {
+        Ok(foreign_stack as u32)
+    } else {
+        Ok(reserve)
+    }
+}
+
+/// The default sizes, with no AVX-512.
+#[never_panics]
+pub fn runtime_config() -> RuntimeConfig
+    ensures { CountsReserve result spec.stack_reserve × (result.uses_avx512 ≡ false) }
+{
+    RuntimeConfig::new(tables::stack_reserve() as u64)
+}
+
+/// Fails unless `config` counts the runtime's room.
+#[never_panics]
+pub(crate) fn start_object(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    config: RuntimeConfig,
+) -> Result<Object, BuildError>
+    ensures {
+        IfOk result (
+          IsRuntimeWith fills.now.ids fills.now.holes
+            (wanted_by calls.now)
+            main.symbol config spec.stack_reserve)
+    }
+{
+    let reserve = tables::stack_reserve();
+    if !config.is_for(reserve) {
+        return Err(BuildError::OtherReserve);
+    }
+    fills::check_short(fills)?;
+    Ok(runtime::object(main, calls, fills, config, reserve))
+}
+
+/// Links the crates' objects and the runtime into an executable that runs this crate's `main`.
+#[never_panics]
+pub fn link_program(
+    objects: Vec<Object>,
+    main_crate: &str,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    link_calling(objects, declare_main(main_crate), limits, config, pool)
+}
+
+#[never_panics]
+pub(crate) fn link_calling(
+    mut objects: Vec<Object>,
+    main: Declaration,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    let fills = fills::unproved(&[fills::holders(&objects, pool)])?;
+    let reserve = tables::stack_reserve();
+    let calls = system_calls::in_objects(&objects, pool);
+    objects.append(&mut unproved_runtime(
+        main,
+        Starter::Linux,
+        &calls,
+        &fills,
+        limits,
+        config,
+        reserve,
+    ));
+
+    let linked = link::link(&objects, pool);
+    let mut batches = Vec::new();
+    for object in objects {
+        batches.append(&mut object.into_batches());
+    }
+    parallel::leave(pool, batches);
+    linked.map_err(|error| BuildError::Link(error))
+}
+
+/// Like [`link_program`], for a program that libc starts. `objects` has its image's stubs too. A
+/// library has no `main_crate`.
+#[never_panics]
+pub fn link_hosted(
+    objects: Vec<Object>,
+    main_crate: Option<&str>,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    foreign_stack: u64,
+    pool: &Pool,
+) -> Result<Rope, BuildError> {
+    let fills = hosted_fills(objects.as_slice(), main_crate.is_some())?;
+    let main = main_crate.map(|name| declare_main(name));
+    link_with_libc(objects, main, &fills, limits, config, foreign_stack, pool)
+}
+
+#[never_panics]
+pub(crate) fn link_with_libc(
+    mut objects: Vec<Object>,
+    main: Option<Declaration>,
+    fills: &Fills,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    foreign_stack: u64,
+    pool: &Pool,
+) -> Result<Rope, BuildError>
+    requires { AreFew fills.now.ids fills.now.holes }
+{
+    let reserve = hosted_reserve(foreign_stack)?;
+    let (entry, calls) = (hosted::entry(), Calls::all());
+    let standalone = unproved_runtime(entry, Starter::Libc, &calls, fills, limits, config, reserve);
+    let mut runtime = match main {
+        Some(main) => hosted::runtime(&standalone, main, reserve as i32),
+        None => hosted::library_runtime(&standalone, config, reserve as i32),
+    };
+    objects.append(&mut runtime);
+
+    let linked = link::link(&objects, pool);
+    std::mem::forget(objects);
+    linked.map_err(|error| BuildError::Link(error))
+}
+
+/// A library has no `main`, so nothing would fill its statics. Its copies just go unused.
+#[never_panics]
+fn hosted_fills(objects: &[Object], has_main: bool) -> Result<Fills, BuildError>
+    ensures { IfOk result λ it. AreFew it.ids it.holes }
+{
+    if has_main {
+        return fills::unproved(objects);
+    }
+    fills::check_none(objects)?;
+    fills::unproved(&[])
+}
+
+/// A program that is linked again after each edit. The linker's theorem doesn't cover its patches.
+#[derive(Drop)]
+pub struct Program {
+    main: Declaration,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    /// What `runtime` makes before `main`.
+    fills: Fills,
+    /// The batches that `fills` came of.
+    holders: Holders,
+    runtime: Vec<Arc<Object>>,
+    relinker: Relinker,
+}
+
+impl Program {
+    #[never_panics]
+    pub fn new(main_crate: &str, limits: CompilationConfig, config: RuntimeConfig) -> Self {
+        Program {
+            main: declare_main(main_crate),
+            limits,
+            config,
+            fills: Fills::new(),
+            holders: Holders::new(),
+            runtime: Vec::new(),
+            relinker: Relinker::new(),
+        }
+    }
+
+    #[never_panics]
+    fn renew_runtime(&mut self) -> Result<(), BuildError> {
+        // An error leaves no runtime, so that the next link looks again.
+        let runtime = std::mem::replace(&mut self.runtime, Vec::new());
+        let fills = fills::unproved(&[self.holders.to_object()])?;
+
+        if !runtime.is_empty() && self.fills.is_same(&fills) {
+            self.runtime = runtime;
+            return Ok(());
+        }
+
+        let (main, reserve) = (self.main.clone(), tables::stack_reserve());
+        self.runtime = link::share(unproved_runtime(
+            main,
+            Starter::Linux,
+            &Calls::all(),
+            &fills,
+            self.limits,
+            self.config,
+            reserve,
+        ));
+        self.fills = fills;
+        Ok(())
+    }
+
+    /// Takes every crate's object, in the same order each time.
+    #[never_panics]
+    pub fn link(&mut self, objects: Vec<Object>, pool: &Pool) -> Result<Update, BuildError> {
+        self.link_shared(link::share(objects), pool)
+    }
+
+    /// The same, but it needn't look inside an object that is itself shared with the last link.
+    #[never_panics]
+    pub fn link_shared(
+        &mut self,
+        mut objects: Vec<Arc<Object>>,
+        pool: &Pool,
+    ) -> Result<Update, BuildError> {
+        if self.holders.update(&objects) || self.runtime.is_empty() {
+            self.renew_runtime()?;
+        }
+
+        objects.append(&mut self.runtime.clone());
+        match self.relinker.link_shared(&objects, pool) {
+            Ok(update) => Ok(update),
+            // Nothing is pruned here, so what a `main` would bring may be missed first.
+            Err(link::Error::Undefined(_)) if !define(&objects, self.main.symbol()) => Err(
+                BuildError::Link(link::Error::Undefined(self.main.name().clone())),
+            ),
+            Err(error) => Err(BuildError::Link(error)),
+        }
+    }
+}
+
+#[never_panics]
+fn define(objects: &[Arc<Object>], wanted: Symbol) -> bool {
+    'objects: for object in objects {
+        'batches: for batch in object.batches() {
+            if batch.definitions().iter().any(|it| it.symbol() == wanted) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[never_panics]
+pub(crate) fn runtime_objects(
+    main: Declaration,
+    calls: &Calls,
+    fills: &Fills,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+) -> Result<Vec<Object>, BuildError>
+    ensures {
+        IfOk result (λ it.
+          AreRuntime fills.now.ids fills.now.holes
+            (wanted_by calls.now)
+            limits main.symbol config it)
+    }
+{
+    let start = start_object(main, calls, fills, config)?;
+    note_depth(limits);
+
+    let mut objects = Vec::new();
+    objects.push(start);
+    objects.push(tables::object(limits));
+    objects.push(byte_routines());
+    Ok(objects)
+}
+
+/// Gives a proof the bound that the limit's type has.
+#[never_panics]
+fn note_depth(limits: CompilationConfig)
+    ensures { limits.max_type_depth < 2 ^ 32 }
+{
+    let _depth = limits.max_type_depth();
+}
+
+#[never_panics]
+fn unproved_runtime(
+    main: Declaration,
+    starter: Starter,
+    calls: &Calls,
+    fills: &Fills,
+    limits: CompilationConfig,
+    config: RuntimeConfig,
+    reserve: u32,
+) -> Vec<Object>
+    requires fits { reserve < 2 ^ 31 }
+    requires few { AreFew fills.now.ids fills.now.holes }
+{
+    vec![
+        runtime::unproved_object(main, starter, calls, fills, config, reserve),
+        tables::object(limits),
+        byte_routines(),
+    ]
+}
+
+/// The link fails unless `main` is a `fn() -> u8`.
+#[never_panics]
+fn declare_main(main_crate: &str) -> Declaration {
+    let symbol = Symbol::Function(ItemId::root(main_crate).child("main"));
+    Declaration::new(
+        symbol,
+        Name::new(&format!("{main_crate}::main")),
+        encoding::to_bytes(&main_header()),
+    )
+}
+
+#[never_panics]
+fn main_header() -> PackedFunction {
+    let body = BodyBuf::new();
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: List::new(&[]),
+        },
+        parameters: List::new(&[]),
+        result: Ty::Int(IntTy::U8),
+        variables: List::new(&[]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+#[never_panics]
+fn declare_routine(routine: Runtime, name: &str) -> Declaration {
+    Declaration::new(Symbol::Runtime(routine), Name::new(name), Vec::new())
+}
+
+#[never_panics]
+pub(crate) fn byte_routines() -> Object
+    ensures { HasByteRoutines result.definitions }
+{
+    let mut definitions = Vec::new();
+    definitions.push(definition(
+        &declare_routine(Runtime::Copy, "rattle_copy"),
+        Symbol::Runtime(Runtime::Copy),
+        Contents::Code(x64_backend::copy_routine()),
+    ));
+    definitions.push(definition(
+        &declare_routine(Runtime::Fill, "rattle_fill"),
+        Symbol::Runtime(Runtime::Fill),
+        Contents::Code(x64_backend::fill_routine()),
+    ));
+    definitions.push(definition(
+        &declare_routine(Runtime::Compare, "rattle_compare"),
+        Symbol::Runtime(Runtime::Compare),
+        Contents::Code(x64_backend::compare_routine()),
+    ));
+    definitions.push(definition(
+        &declare_routine(Runtime::Remainder, "rattle_remainder"),
+        Symbol::Runtime(Runtime::Remainder),
+        Contents::Code(x64_backend::remainder_routine()),
+    ));
+    Object::new(definitions, Vec::new())
+}

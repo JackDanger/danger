@@ -1,0 +1,269 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Puts a header, a definition or a clause under the binders.
+
+use crate::Error;
+use crate::futures::{family_paths, has_definitions, is_of_future, taking_lives};
+use crate::generics::binding::{
+    asked, binder_for, by_declarations, for_droppable, for_family, for_type_by_lifetimes,
+    ignoring_type, passed_name, taking_wholes, under, whole_name, with_family_values,
+    with_left_open, with_values, with_values_only,
+};
+use crate::generics::{Binder, Generics, lifetime_name, rules};
+use crate::terms::{boolean, call, variable, word};
+use crate::values::{Arguments, Node, Region};
+use antt::Term;
+use types::ItemRef;
+
+impl<'a> Generics<'a> {
+    /// Adds the names of a clause that sees more than values. `this-context` is in scope.
+    pub fn in_context(&self, body: Term) -> Term {
+        self.in_context_of(self.item, &self.own, body)
+    }
+
+    /// The same, with the lifetimes of the item or of one of its methods.
+    pub fn in_context_of(&self, function: ItemRef<'_>, at: &Arguments<'a>, mut body: Term) -> Term {
+        let context = || variable("this-context");
+        for (index, (name, binder)) in self.binders.iter().enumerate() {
+            match binder {
+                _ if self.passed_over.contains(&index) => {}
+                Binder::Type { .. } | Binder::Droppable(..) => {
+                    let source = format!("{name}-source");
+                    body = Term::let_in(
+                        &format!("{name}-name"),
+                        Term::project(variable(&source), "name"),
+                        body,
+                    );
+                    body = Term::let_in(
+                        &source,
+                        call(
+                            word("source_in"),
+                            vec![context(), variable(&format!("{name}-type"))],
+                        ),
+                        body,
+                    );
+                }
+                Binder::Bound { .. } => {
+                    let witness = format!("{name}-witness");
+                    body = Term::let_in(&witness, variable(&witness).apply(context()), body);
+                }
+                _ => {}
+            }
+        }
+        for (index, region) in at.regions.iter().enumerate() {
+            body = Term::let_in(
+                &lifetime_name(function, index),
+                region.describe().apply(context()),
+                body,
+            );
+        }
+
+        body = Term::LetInstance(Box::new(variable("this-declarations")), Box::new(body));
+        Term::let_in(
+            "this-declarations",
+            Term::project(context(), "declarations"),
+            body,
+        )
+    }
+
+    /// `for_type true λ T-type. .. header`.
+    pub fn into_header(mut self, dangling: &[String], mut header: Term) -> Result<Term, Error> {
+        let (mut said, cites_picks) = (self.said_of_bounds()?, self.cites_picks());
+        while let Some((name, binder)) = self.binders.pop() {
+            if self.passed_over.contains(&self.binders.len()) {
+                continue;
+            }
+
+            let mut for_bound = "for_bound";
+            if let Binder::Bound {
+                subject,
+                assumed,
+                ..
+            } = &binder
+                && self.has_rules(subject)
+            {
+                for_bound = "for_bound_with_rules";
+                header = rules::taking_rules(&name, assumed.of, header);
+            }
+
+            let inside = if let Binder::Fixed
+            | Binder::Passed(_)
+            | Binder::Droppable(..)
+            | Binder::ByLifetimes(_)
+            | Binder::Family(_) = binder
+            {
+                header
+            } else {
+                under(&binder_for(&name, &binder, self.item), &binder, header)
+            };
+            header = match binder {
+                Binder::Any(ty) | Binder::InHeader(ty) => call(word("for_any"), vec![ty, inside]),
+                Binder::Small(ty) => call(word("for_value"), vec![ty, inside]),
+                Binder::Droppable(members, listed) => for_droppable(&name, members, listed, inside),
+                Binder::Lifetime | Binder::Life => call(
+                    word("for_lifetime"),
+                    vec![boolean(!dangling.contains(&name)), inside],
+                ),
+                Binder::Outliving(ty, witness) => call(
+                    word("where_outlives"),
+                    vec![
+                        self.values.describe(&ty)?,
+                        self.life_of(&ty, &witness),
+                        inside
+                    ],
+                ),
+                Binder::Constant(None) => word("for_constant").apply(inside),
+                Binder::Constant(Some(limit)) => call(
+                    word("for_constant_below"),
+                    vec![Term::Number(limit), inside],
+                ),
+                Binder::Type { is_declared } => call(
+                    word("for_type"),
+                    vec![boolean(is_declared), inside],
+                ),
+                Binder::ByLifetimes(count) if cites_picks => for_type_by_lifetimes(
+                    &name,
+                    count,
+                    with_left_open(&name, inside),
+                ),
+                Binder::ByLifetimes(count) => for_type_by_lifetimes(&name, count, inside),
+                Binder::Bound {
+                    is_declared,
+                    binds,
+                    arguments,
+                    bound,
+                    ..
+                } => {
+                    let asked = asked(bound, binds, arguments, said.pop().ok_or(Error::NoPlace)?);
+                    call(word(for_bound), vec![boolean(is_declared), asked, inside])
+                }
+                Binder::Fixed | Binder::Passed(_) => inside,
+                Binder::Where(clause) => clause.apply(inside),
+                Binder::Marked(marker, ty) => call(
+                    word(&format!("where_{marker}")),
+                    vec![self.values.describe(&ty)?, inside],
+                ),
+                Binder::Family(others) => for_family(&name, others, inside),
+                Binder::ForAnyPicked(_, asked) => {
+                    let (implied, also) = said.pop().ok_or(Error::NoPlace)?;
+                    call(
+                        word("where_met"),
+                        vec![call(asked, vec![implied, also]), inside],
+                    )
+                }
+            };
+        }
+
+        for name in self.names_of_lives().iter().rev() {
+            let inside = under(name, &Binder::Life, header);
+            header = call(word("for_lifetime"), vec![boolean(false), inside]);
+        }
+        Ok(header)
+    }
+
+    /// Undoes what `in_context` did to each witness, for a type that is written inside it.
+    pub fn with_witnesses_again(&self, mut body: Term) -> Term {
+        for (name, binder) in &self.binders {
+            if let Binder::Bound { .. } = binder {
+                let witness = format!("{name}-witness");
+                body = Term::let_in(
+                    &witness,
+                    word("in_any_context").apply(variable(&witness)),
+                    body,
+                );
+            }
+        }
+        body
+    }
+
+    /// The type and the body of a function of the generics.
+    pub fn into_function(mut self, mut ty: Term, mut body: Term) -> (Term, Term) {
+        let (mut wholes, passed, cites_picks) = (
+            Vec::new(),
+            self.passed_first(),
+            self.cites_picks(),
+        );
+        while let Some((name, binder)) = self.binders.pop() {
+            if let Binder::ByLifetimes(count) = binder
+                && passed.contains(&passed_name(&name))
+            {
+                (ty, body) = by_declarations(&name, count, ty, body);
+                continue;
+            } else if matches!(binder, Binder::ByLifetimes(_)) && cites_picks {
+                (ty, body) = if is_of_future(self.item) {
+                    (with_left_open(&name, ty), with_left_open(&name, body))
+                } else {
+                    (with_values_only(&name, ty), with_values_only(&name, body))
+                };
+            }
+
+            if let Binder::ByLifetimes(count) = binder
+                && is_of_future(self.item)
+            {
+                let (outer_ty, outer_body) = ignoring_type(&name, count, ty, body);
+                ty = outer_ty;
+                body = outer_body;
+                wholes.push(whole_name(&name));
+                continue;
+            }
+
+            let spelled = binder_for(&name, &binder, self.item);
+            if !matches!(binder, Binder::InHeader(..) | Binder::Life) {
+                body = under(&spelled, &binder, body);
+            }
+            ty = match binder {
+                Binder::Family(others) => Term::pi(
+                    &format!("{name}-family"),
+                    word("TyFamily").apply(Term::Number(others)),
+                    with_family_values(&name, ty),
+                ),
+                Binder::Lifetime => Term::pi(&format!("{name}-region"), word("Region"), ty),
+                Binder::Constant(_) => Term::pi(&spelled, word("ℕ"), ty),
+                Binder::Any(domain) | Binder::Small(domain) | Binder::Passed(domain) => Term::pi(
+                    &name, domain, ty,
+                ),
+                Binder::Type { .. } | Binder::ByLifetimes(_) | Binder::Droppable(..) => Term::pi(
+                    &format!("{name}-type"),
+                    word("Ty"),
+                    with_values(&spelled, ty),
+                ),
+                Binder::Bound { bound, .. } => Term::pi(
+                    &format!("{name}-witness"),
+                    word("Witness"),
+                    Term::pi(&name, Term::project(bound, "Members"), ty),
+                ),
+                Binder::Fixed => Term::pi(&name, word("Ty"), ty),
+                Binder::Life
+                | Binder::Outliving(..)
+                | Binder::Where(_)
+                | Binder::Marked(..)
+                | Binder::ForAnyPicked(..)
+                | Binder::InHeader(..) => ty,
+            };
+        }
+        let (ty, body) = taking_lives(self.item, &self.values.lives, ty, body);
+        let (ty, body) = taking_wholes(&wholes, "ByLifetimes", ty, body);
+        taking_wholes(&passed, "ByDeclarations", ty, body)
+    }
+
+    fn cites_picks(&self) -> bool {
+        !self.values.wholes.is_empty() && !self.item.impl_results().is_empty()
+    }
+
+    /// The variables for what a pick with definitions is passed first, from the last.
+    fn passed_first(&mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        if !has_definitions(self.item) {
+            return names;
+        }
+        for path in family_paths(self.item).iter().rev() {
+            let found = self.values.at_path(path, &self.own);
+            names.push(match found.as_ref().map(|it| it.as_added()) {
+                Some(Node::Type(name)) => passed_name(name),
+                _ => String::from("_"),
+            });
+        }
+        names
+    }
+}

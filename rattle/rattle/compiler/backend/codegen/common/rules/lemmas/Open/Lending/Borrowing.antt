@@ -1,0 +1,385 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code may do with a loan, and how a local comes by one.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.o3_interface.specs.Frame use is_spill, top
+from Rattle.o3_interface.specs.Held use memory_of
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Memory use AreHeld, MayRead, reads_held
+from Rattle.o3_rules.specs.Lemmas.Machine.Passing use top_fits
+from Rattle.o3_rules.specs.Lemmas.Open.Lending use inside_extent
+from Rattle.o3_rules.specs.Lemmas.Values.Giving use image_size
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use holds_of_image
+from Rattle.o3_rules.specs.Lemmas.Writing use
+    Changes, agrees_after, borrowed_is_not_scratch, home_is_not_kept, home_is_ours, home_is_own,
+    is_borrowed, leaves_result, lends_home, lent_in, open_is_clear, read_in_spot, spot_is_shown,
+    still_kept, unchanged
+from Rattle.o3_rules.specs.Lemmas.Writing.Homes use home_is_no_spot
+from Rattle.o3_tracking.specs.Activation use IsOwn, Stands, setting
+from Rattle.o3_tracking.specs.Homes use IsInMemory, address_of, is_seen, is_shared, lent_from
+from Rattle.o3_tracking.specs.Known use
+    HasValue, IsSettled, Known, LiesIn, Run, Scope, Shows, base, is_home_of, is_read_at, is_spot_of,
+    size_of, this
+from Rattle.o3_tracking.specs.Shared.Borrowing use
+    Forgets, IsOffered, IsPassable, IsWithin, Outlasts
+from Rattle.o3_tracking.specs.Shared.Loans use
+    AreAmong, AreApartFrom, AreHidden, Loan, Loans, Source, buffer, caller, is_hidden, memory
+from Rattle.o3_tracking.specs.Statements use ground_at
+from Rattle.o3_tracking.specs.Words use IsAboveCallee
+from Rattle.wide_run.specs.Run use Bytes, perm_of
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, padded
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleLanguage.Bytes use end_of, is_inside, range
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Value use Value
+from RattleLemmas.Memory use can_read
+from RattleTables.Table use IsIn
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists of loans
+
+pub none_among : (loans : Loans) → AreAmong loans [] → loans ≡ []
+none_among [] _ = refl
+none_among (first ∷ _) among = absurd (among first (inl refl))
+
+hidden_unless_memory : (loan : Loan) → ¬ (loan.source ≡ memory) → is_hidden loan ≡ true
+hidden_unless_memory record { source = memory; .. } other = absurd (other refl)
+hidden_unless_memory record { source = caller; .. } _ = refl
+hidden_unless_memory record { source = buffer _; .. } _ = refl
+
+pub all_hidden :
+    (loans : Loans) → ((loan : Loan) → IsIn loan loans → ¬ (loan.source ≡ memory)) → AreHidden loans
+all_hidden [] _ = refl
+all_hidden (first ∷ rest) each =
+    rw (hidden_unless_memory first (each first (inl refl)))
+      (all_hidden rest λ loan listed. each loan (inr listed))
+
+pub forgets_memory : {old new : Loans} → Forgets old new memory → AreHidden new
+forgets_memory {new} forgets = all_hidden new λ loan listed. (forgets.outlast loan listed).0
+
+pub forgets_buffer :
+    {old new : Loans} {target : Local} → Forgets old new (buffer target) → AreApartFrom new target
+forgets_buffer forgets loan listed =
+    let (other_source, other_local) = forgets.outlast loan listed in
+    (λ same. other_local (ap buffer (sym same)), other_source)
+
+-- ## Where a value may come from
+
+extends : (is_whole : Bool) (size : ℕ) → size ≤ cond is_whole (padded size) size
+extends true _ = omega
+extends false _ = omega
+
+mod _ (it : Run) (now : MirState) where
+  pub part_lies : (start size offset part : ℕ) (is_whole : Bool) (source : Source)
+      → offset + part ≤ size
+      → LiesIn it now start size is_whole source
+      → LiesIn it now (start + offset) part false source
+  part_lies start _ offset _ _ memory fits each = λ i inside.
+      let same : start + offset + i ≡ start + (offset + i) = omega in
+      rw same (each (offset + i) (omega only (fits, inside)))
+  part_lies _ size _ _ is_whole caller fits (above, inside, each, leaves) =
+      let within = extends is_whole size in
+      (omega only above, omega only (inside, fits, within),
+        λ address low high. each address (omega only low) (omega only (high, fits, within)), leaves)
+  part_lies _ size _ _ is_whole (buffer _) fits (first, found, is_open, low, high, hidden) = (first,
+      found, is_open, omega only low, omega only (high, fits, extends is_whole size), hidden)
+
+  pub buffer_lies : (owner : Local) (first : ℕ)
+      → address_of (base it) it.pin (it.plan.home owner) ≡ some first
+      → it.plan.is_open owner ≡ true
+      → LiesIn it now first (size_of it owner) true (buffer owner)
+  buffer_lies owner first found is_open = (first,
+      lends_home (base it) it.pin (it.plan.home owner) first found, is_open, omega, omega,
+      λ address never. absurd (home_is_no_spot it owner first address found never))
+
+-- ## What a loan gives
+
+mod _ (it : Run) (scope : Scope) {known : Known} {now : MirState} {any_bytes : Bytes}
+    (valid : IsWellFormed (setting it.call) now.memory any_bytes)
+    (settled : IsSettled it scope known now) where
+  home_has : (owner : Local) (first address : ℕ)
+      → address_of (base it) it.pin (it.plan.home owner) ≡ some first
+      → (first ≤ address) × (address < first + padded (size_of it owner))
+      → is_home_of it owner address ≡ true
+  home_has _ _ _ found inside = rw found (grind_qf only inside)
+
+  home_or_spot : (owner : Local) (first address : ℕ)
+      → lent_from (base it) it.pin (it.plan.home owner) ≡ some first
+      → (first ≤ address) × (address < first + padded (size_of it owner))
+      → (is_home_of it owner address ≡ true)
+        ⊎ ((is_spot_of it owner address ≡ true) × (is_shared (it.plan.home owner) ≡ true))
+  home_or_spot owner first address found inside =
+      elim (lent_in (base it) it.pin (it.plan.home owner) first found) [
+        | inl is_home ↦ inl (home_has owner first address is_home inside)
+        | inr (is_spot, is_it) ↦ inr (rw is_spot (grind_qf only inside), is_it)
+      ]
+
+  -- No spill is part of a loan that MIR can't reach.
+  hidden_bytes : (start size : ℕ) (is_whole : Bool) (source : Source)
+      → ¬ (source ≡ memory)
+      → LiesIn it now start size is_whole source
+      → (address : ℕ) → (start ≤ address) × (address < start + cond is_whole (padded size) size)
+      → (is_private (setting it.call) now.memory address ≡ true)
+        × (is_spill it.call.frame address ≡ false)
+  hidden_bytes _ _ _ memory differs _ _ _ = absurd (differs refl)
+  hidden_bytes _ _ _ caller _ (above, _, each, _) address (low, high) =
+      (each address low high, grind_qf only (above, low, it.call.is_below))
+  hidden_bytes _ _ _ (buffer owner) _ (first, found, _, from, to, hidden) address (low, high) =
+      elim (home_or_spot owner first address found (omega only (from, to, low, high))) [
+        | inl is_home ↦
+            let own = home_is_own it scope valid settled owner address is_home in
+            (own.is_hidden, own.is_seen)
+        | inr (is_spot, _) ↦
+            (hidden address is_spot, spot_is_shown it scope settled owner address is_spot)
+      ]
+
+  hidden_is_held : (start size : ℕ) (is_whole : Bool) (source : Source)
+      → ¬ (source ≡ memory)
+      → LiesIn it now start size is_whole source
+      → AreHeld it now start (cond is_whole (padded size) size)
+  hidden_is_held start size is_whole source differs lies = λ i inside.
+      let (hidden, above) =
+        hidden_bytes start size is_whole source differs lies (start + i)
+          (omega only, omega only inside) in
+      let low = (valid.is_mapped (start + i) (grind_qf only hidden)).1 in
+      (grind_qf only (hidden, above, low), low)
+
+  hidden_is_read : (start size : ℕ) (is_whole : Bool) (source : Source)
+      → ¬ (source ≡ memory)
+      → LiesIn it now start size is_whole source
+      → MayRead (ground_at it now) start (cond is_whole (padded size) size)
+  hidden_is_read start size is_whole source differs lies = λ i inside.
+      let held = hidden_is_held start size is_whole source differs lies i inside in
+      (reads_held it now (start + i) held.0, held.1)
+
+  pub spot_is_read : (local : Local) (address : ℕ)
+      → is_spot_of it local address ≡ true
+      → is_seen (it.plan.home local) ≡ true
+      → let ground = ground_at it now in
+        (can_read (perm_of (memory_of ground.space ground.held λ _. 0) address) ≡ true)
+        × (address < 2 ^ 47)
+  spot_is_read local address is_spot held =
+      let hidden = settled.spots_are_hidden local address is_spot (inr held) in
+      let shown = spot_is_shown it scope settled local address is_spot in
+      let low = (valid.is_mapped address (grind_qf only hidden)).1 in
+      (reads_held it now address (grind_qf only (hidden, shown, low)), omega only low)
+
+  pub lies_in_reach : (start size : ℕ) (is_whole : Bool) (source : Source)
+      → LiesIn it now start size is_whole source
+      → MayRead (ground_at it now) start size
+  lies_in_reach start _ _ memory each =
+      λ i inside. (reads_held it now (start + i) (each i inside).1, (each i inside).2)
+  lies_in_reach start size is_whole caller lies = λ i inside.
+      hidden_is_read start size is_whole caller (λ never. cc only never) lies i
+        (inside_extent is_whole size i inside)
+  lies_in_reach start size is_whole (buffer owner) lies = λ i inside.
+      hidden_is_read start size is_whole (buffer owner) (λ never. cc only never) lies i
+        (inside_extent is_whole size i inside)
+
+  pub lies_in_hand : (start size : ℕ) (is_whole : Bool) (source : Source)
+      → LiesIn it now start size is_whole source
+      → AreHeld it now start size
+  lies_in_hand start _ _ memory each = λ i inside. ((each i inside).1, (each i inside).2)
+  lies_in_hand start size is_whole caller lies = λ i inside.
+      hidden_is_held start size is_whole caller (λ never. cc only never) lies i
+        (inside_extent is_whole size i inside)
+  lies_in_hand start size is_whole (buffer owner) lies = λ i inside.
+      hidden_is_held start size is_whole (buffer owner) (λ never. cc only never) lies i
+        (inside_extent is_whole size i inside)
+
+  mod _ {loan : Loan} {start : ℕ} (offered : IsOffered it now loan start)
+      (passable : IsPassable loan) where
+    is_not_memory : ¬ (loan.source ≡ memory)
+    is_not_memory same = cc only (rw same at passable.1)
+
+    lies_whole : LiesIn it now start (size_of it loan.local) true loan.source
+    lies_whole = rw passable.0 at offered.lies
+
+    pub padding_in_reach : MayRead (ground_at it now) start (padded (size_of it loan.local))
+    padding_in_reach = hidden_is_read start _ true loan.source is_not_memory lies_whole
+
+    pub passable_is_above : (bytes : Bytes)
+        → IsAboveCallee (this it) now bytes (range start (padded (size_of it loan.local)))
+    passable_is_above _ = record {
+      is_above = bounds loan.source is_not_memory lies_whole;
+      each = λ address inside.
+          (hidden_bytes start _ true loan.source is_not_memory lies_whole address
+            (grind_qf only inside)).0;
+    }
+      where
+        bounds : (source : Source)
+            → ¬ (source ≡ memory)
+            → LiesIn it now start (size_of it loan.local) true source
+            → ((0 < it.call.scene.area)
+                × (is_inside
+                      (range start (padded (size_of it loan.local)))
+                      (range (base it) it.call.scene.area)
+                    ≡ true))
+              ⊎ ((top it.call.frame ≤ start)
+                  × (start + padded (size_of it loan.local) ≤ end_of (setting it.call).stack))
+        bounds memory other _ = absurd (other refl)
+        bounds caller _ (above, inside, _, _) = inr (omega only (above, it.call.is_below), inside)
+        bounds (buffer owner) _ (first, found, _, from, to, _) =
+            elim (lent_in (base it) it.pin (it.plan.home owner) first found) [
+              | inl is_home ↦ elim (settled.is_placed.homes_are_inside owner first is_home) [
+                | inl (has_area, low, high) ↦ inl (has_area, grind_qf only (low, high, from, to))
+                | inr (inl (low, high)) ↦
+                    inr (omega only (low, from), omega only (high, to, top_fits it.call))
+                | inr (inr above) ↦ inr (omega only (above, from, to, it.call.is_below))
+              ]
+              | inr (is_spot, _) ↦ elim (settled.spots_are_taken owner first is_spot) [
+                | inl (has_area, low, high) ↦
+                    inl (has_area, grind_qf only (low, high, from, to, settled.has_depth))
+                | inr above ↦ inr (omega only (above, from, to, it.call.is_below))
+              ]
+            ]
+
+  -- So a copy needn't expect an overlap.
+  pub lies_apart : (start size : ℕ) (is_whole : Bool) (source within : Source)
+      → ¬ (source ≡ within)
+      → LiesIn it now start size is_whole source
+      → (i : ℕ) → i < size
+      → ¬ (IsWithin it now within (start + i))
+  lies_apart _ _ _ memory memory differs _ _ _ _ = differs refl
+  lies_apart _ _ _ caller caller differs _ _ _ _ = differs refl
+  lies_apart start _ _ memory caller _ each i inside (is_result, _) =
+      grind_qf only ((each i inside).0, (settled.result_is_own (start + i) is_result).is_hidden)
+  lies_apart start _ _ memory (buffer owner) _ each i inside is_home =
+      let own = home_is_own it scope valid settled owner (start + i) is_home in
+      grind_qf only ((each i inside).0, own.is_hidden)
+  lies_apart start _ _ caller (buffer owner) _ (above, _, _, leaves) i _ is_home =
+      omega only (above, (home_is_ours it scope settled owner (start + i) (inl leaves) is_home).0,
+        it.call.is_placed.is_inside, it.call.is_below)
+  lies_apart start size is_whole (buffer lender) caller _ (first, found, _, from, to, _) i inside
+        (is_result, leaves) =
+      let within = inside_extent is_whole size i inside in
+      elim (home_or_spot lender first (start + i) found (omega only (from, to, within))) [
+        | inl is_home ↦
+            leaves_result it leaves settled.is_placed lender (start + i) (inl is_home) is_result
+        | inr (is_spot, _) ↦
+            leaves_result it leaves settled.is_placed lender (start + i) (inr is_spot) is_result
+      ]
+  lies_apart start size is_whole (buffer lender) (buffer owner) differs
+        (first, found, _, from, to, _) i inside also =
+      let within = inside_extent is_whole size i inside in
+      elim (home_or_spot lender first (start + i) found (omega only (from, to, within))) [
+        | inl is_home ↦
+            differs
+              (ap buffer (settled.is_placed.homes_differ lender owner (start + i) is_home also))
+        | inr (is_spot, is_it) ↦
+            settled.is_placed.shared_are_apart lender owner (start + i) is_it is_spot also
+      ]
+  lies_apart start size is_whole source memory differs lies i inside has =
+      let within = inside_extent is_whole size i inside in
+      let (hidden, _) =
+        hidden_bytes start size is_whole source differs lies (start + i)
+          (omega only, omega only within) in
+      grind_qf only (hidden, has)
+
+pub holds_at :
+    (it : Run) {known : Known} (now : MirState) {local : Local} {value : Value} (regs : Regs)
+    (bytes : Bytes) (start : ℕ)
+    → HasValue it known local value
+    → IsInMemory
+        (Stands (this it) now)
+        (base it)
+        it.pin regs bytes start
+        (size_of it local)
+        (known.images local)
+    → Holds it.context.declarations (Stands (this it) now) value (bytes_from start bytes)
+holds_at it _ {local} {value} _ _ _ own each =
+    let size = image_size it local own.ty value _ own.exists own.is_typed own.has_image in
+    holds_of_image own.has_image λ i inside. each i (omega only (inside, size))
+
+-- ## Building a value in place
+
+mod _ (it : Run) (scope : Scope) {known : Known} {now : MirState} {any_bytes : Bytes}
+    (valid : IsWellFormed (setting it.call) now.memory any_bytes)
+    (settled : IsSettled it scope known now) {regs new_regs : Regs} {bytes new : Bytes}
+    (shows : Shows it known now regs bytes) where
+  fills : (within : Source)
+      → ((loan : Loan) → IsIn loan known.loans → Outlasts loan within)
+      → ((address : ℕ)
+          → IsWithin it now within address
+          → IsOwn (this it) now address × (it.kept address ≡ none))
+      → ((local : Local) (value : Value) (address : ℕ)
+          → known.locals local ≡ some value
+          → is_home_of it local address ≡ true
+          → ¬ (IsWithin it now within address))
+      → ((local : Local) (address : ℕ)
+          → is_read_at it local address ≡ true
+          → ¬ (IsWithin it now within address))
+      → Changes it scope (λ _. false) (IsWithin it now within) regs bytes new_regs new
+      → Shows it known now new_regs new
+  fills within outlast is_own apart clear changes =
+      let May = IsWithin it now within in
+      (agrees_after it scope valid settled shows (λ _. false) May
+          (λ address may. (is_own address may).0) changes,
+        record {
+          values = λ local value found.
+              unchanged it scope valid settled shows (λ _. false) May changes local (λ _ _. refl)
+                (λ address. apart local value address found)
+                (λ address is_read may. absurd (clear local address is_read may))
+                (shows.1.values local value found);
+          pins = λ register is_pinned.
+              rw (changes.registers register (inl is_pinned) refl)
+                (shows.1.pins register is_pinned);
+          keeps =
+              still_kept it scope valid settled shows (λ _. false) May changes
+                λ address n is_kept may. none-ne-some n (sym (is_own address may).1 ∙ is_kept);
+          lent = λ loan listed.
+              let old = shows.1.lent loan listed in
+              let lent = settled.lent loan listed in
+              record {
+                points = λ value register own found home.
+                    changes.registers register (inr (loan.local, rw home (grind_qf only))) refl
+                    ∙ old.points value register own found home;
+                has_image = λ i inside.
+                    let address = known.lent_at loan.local + i in
+                    elim (changes.memory address) [
+                      | inl same ↦ rw same (old.has_image i inside)
+                      | inr (inl scratch, _) ↦ absurd (
+                          borrowed_is_not_scratch it scope valid settled address
+                            (is_borrowed it scope valid settled loan i listed inside) scratch)
+                      | inr (inr may, _) ↦ absurd (
+                          lies_apart it scope valid settled _ _ loan.is_whole loan.source within
+                            (outlast loan listed).0 lent.lies i inside may)
+                    ];
+              };
+        })
+
+  pub shows_after_filling_buffer : (target : Local)
+      → it.plan.is_open target ≡ true
+      → known.locals target ≡ none
+      → ((loan : Loan) → IsIn loan known.loans → Outlasts loan (buffer target))
+      → Changes it scope (λ _. false) (IsWithin it now (buffer target)) regs bytes new_regs new
+      → Shows it known now new_regs new
+  shows_after_filling_buffer target is_open is_unset outlast =
+      fills (buffer target) outlast
+        (λ address is_home. (home_is_own it scope valid settled target address is_home,
+          home_is_not_kept it scope settled target address is_home))
+        (λ local value address found is_home also.
+          let same = settled.is_placed.homes_differ local target address is_home also in
+          none-ne-some value (sym is_unset ∙ ap known.locals (sym same) ∙ found))
+        (open_is_clear it scope settled target is_open)
+
+  pub shows_after_filling_result :
+      ((loan : Loan) → IsIn loan known.loans → Outlasts loan caller)
+      → Changes it scope (λ _. false) (IsWithin it now caller) regs bytes new_regs new
+      → Shows it known now new_regs new
+  shows_after_filling_result outlast =
+      fills caller outlast
+        (λ address (is_result, _). (settled.result_is_own address is_result,
+          (settled.is_placed.result_is_above address is_result).1))
+        (λ local _ address _ is_home (is_result, leaves).
+          leaves_result it leaves settled.is_placed local address (inl is_home) is_result)
+        λ local address is_read (is_result, leaves).
+          leaves_result it leaves settled.is_placed local address
+            (inr (read_in_spot it local address is_read)) is_result

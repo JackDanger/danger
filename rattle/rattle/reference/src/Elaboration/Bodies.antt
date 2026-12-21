@@ -1,0 +1,82 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An item's typed body.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+from RattleReference.Elaboration.Builder use
+    Build, DropScope, end_of_body, move_to, new_builder, new_local, store, variable_scope
+from RattleReference.Elaboration.Calls use passed_by_address
+from RattleReference.Elaboration.Derives use derived_body
+from RattleReference.Elaboration.Expressions use elaborator
+from RattleReference.Elaboration.Functions use
+    FunctionPlan, build_coroutine, build_function, run_body
+from RattleReference.Elaboration.Jumps use in_block, in_new
+from RattleReference.Elaboration.Places use Place, body_variable, deref_place, is_owning
+from RattleReference.Encoding.Tables use Encoder, for_mir
+from RattleReference.Names.Items use Item, a_constant, a_function, lang
+from RattleReference.Names.Queries use declaration_of, parameter_types, result_of
+from RattleReference.Prelude use
+    List, Option, Result, distinct, lift, map, none, not, numbered, only_if, pair_up, pure, some,
+    starting_from, try_map, if◌then◌else◌, ◌&&◌, ◌==◌, ◌>>=◌, ◌>>◌
+from RattleReference.Traits.Environments use ParamEnv
+from RattleReference.Traits.Solving use normalize_fully
+from RattleReference.Types use Ty, fuel, reference_ty, same, unit
+from RattleReference.Typing.Tree use TypedFunction
+
+pub data Elaborated : Type 0 where
+  plain : Code.Function → Elaborated
+  asynchronous : Code.Coroutine → Elaborated
+
+pub record Bodies : Type 0 where
+  pub own : Elaborated
+  pub closures : List (Ty × Code.Function)
+  pub env : ParamEnv  -- with what those closures hold
+
+-- A parameter that is passed by address stays where it is.
+abbrev receive : DropScope → Variable × Ty → Build Place
+receive scope (x, τ) = store scope τ x >>= λ it. pure (if is_owning τ then deref_place it else it)
+
+-- Of a function or a constant. A derived method has no typed tree.
+abbrev pub elaborate_with : Encoder → ParamEnv → Item → Option TypedFunction → Result Bodies
+elaborate_with encoder env owner tree = do
+  declared ← try_map (parameter_types owner) (normalize_fully env)
+  let parameters =
+      pair_up (λ τ. elim [ some access ↦ reference_ty access τ | none ↦ τ ]) declared
+        (passed_by_address env.items owner.id)
+  let (written, frame) : Ty × Option Ty = elim owner.kind [
+    | a_function f ↦ (f.result, only_if f.is_async (result_of owner f))
+    | a_constant τ _ ↦ (τ, none)
+    | _ ↦ (unit, none)
+  ]
+  result ← normalize_fully env written
+  let declared = declaration_of env.items owner
+  let body : DropScope → Build Variable = λ scope. elim tree [
+    | some typed ↦
+        let run = λ (arguments : List (Build Place)).
+          run_body ⦃inner = elaborator fuel⦄ typed.parameters arguments typed.body in
+        if declared.parent == lang env.items "drop" && not declared.is_final
+        then (do
+          x ← new_local result
+          let self : List (Build Place) =
+              map (λ τ. pure (deref_place (body_variable 0 τ))) parameters
+          in_block end_of_body x (in_new variable_scope (run self) >>= move_to x)
+          derived_body declared parameters result scope)
+        else run (map (receive scope) (numbered parameters)) scope
+    | none ↦ derived_body declared parameters result scope
+  ]
+  let plan : FunctionPlan = record { parameters = parameters; result = result; body = body }
+  let build : Build Elaborated = elim frame [
+    | some τ ↦ do pure (asynchronous (← build_coroutine (← lift (normalize_fully env τ)) plan))
+    | none ↦ do pure (plain (← build_function plan))
+  ]
+  (own, after) ← starting_from (new_builder encoder env owner.id none) build
+  pure (record {
+    own = own;
+    closures = distinct (λ a b. same a.0 b.0) after.output.closures;
+    env = after.env;
+  })
+
+abbrev pub elaborate : ParamEnv → Item → Option TypedFunction → Result Bodies
+elaborate = elaborate_with for_mir

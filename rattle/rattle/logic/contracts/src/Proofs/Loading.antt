@@ -1,0 +1,527 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Statics at the start: the loader can lay them out, and each is then a place with its first value.
+mod Loading {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌-◌, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Resources, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use exists
+from RattleAssertions.Shares use Share, half, whole
+from RattleContracts.Link {𝓁} use Loads
+from RattleContracts.Proofs.Program {𝓁} use both_true
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Expressions use nonzero_addresses
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range, end_of, overwrite, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Rules use round_up
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use Concrete, Declarations, Environment
+from RattleLanguage.Value use Pointer, Value, uninit
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMemory.Memory use Block, Memory, allocate, holds_static, is_clear_of
+from RattleMemory.Result use
+    Result, assume, done, impossible, require, required, undefined, ◌>>=◌ as and_then
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use AreBytes, HasType, IsValidTarget, Represents, layout_for, or_else
+from RattleSep.Places.Typing use has_layout_if, layout_is, stored_with, typed_by
+from RattleSep.State.Allocating {𝓁} use Placed
+from RattleSep.State.Initial {𝓁} use Loaded, initial_bytes, loaded_at, static_bytes, static_from
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Loading {𝓁} use context_with, first_value, terms_in, terms_of
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, along, itself, mono, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use others
+from RattleTrees.Node use Choice
+from RattleTriples.Memory {𝓁} use Machine, bytes_at, static_at
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Loading
+
+abbrev Defined : {A : Type 0} → (A → Type 0) → Result A → Type 0
+Defined P (done a) = P a
+Defined P undefined = ⊥
+Defined P impossible = Unit {0}
+
+defined_then : {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) (r : Result A) (next : A → Result B)
+    → Defined P r
+    → ((a : A) → P a → Defined Q (next a))
+    → Defined Q (and_then r next)
+defined_then P Q (done a) next p q = q a p
+defined_then P Q undefined next p q = p
+defined_then P Q impossible next p q = tt
+
+after_required :
+    {A B C : Type 0} (Q : B → Type 0) (o : Option A) (later : A → Option C) (next : A → Result B)
+    → is_some (bind o later) ≡ true
+    → ((a : A) → is_some (later a) ≡ true → Defined Q (next a))
+    → Defined Q (and_then (required o) next)
+after_required Q (some a) later next h k = k a h
+after_required Q none later next h k = absurd cc
+
+allocated : (target : Target) (new : Block) (align : ℕ) (memory : Memory)
+    → Defined (λ (r : Pointer × Memory). memory ++ [ new ] ≡ r.1) (allocate target new align memory)
+allocated target new align memory =
+    three_checks _ (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+      (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory)
+  where
+    three_checks : (p : Pointer) (a b c : Bool)
+        → Defined
+            (λ (r : Pointer × Memory). memory ++ [ new ] ≡ r.1)
+            (and_then
+              (assume a)
+              λ _. and_then (assume b) λ _. and_then (assume c) λ _. done (p, memory ++ [ new ]))
+    three_checks p true true true = refl
+    three_checks p _ _ _ = tt
+
+abbrev pub is_other : ℕ → List Static → Bool
+is_other id [] = true
+is_other id (one ∷ rest) = not (eqb id one.id) && is_other id rest
+
+abbrev Absent : List Static → Memory → Type 0
+Absent [] memory = Unit {0}
+Absent (one ∷ rest) memory =
+    (all (λ old. not (holds_static one.id old)) memory ≡ true) × Absent rest memory
+
+all_with : (test : Block → Bool) (new : Block) (memory : Memory)
+    → all test memory ≡ true
+    → test new ≡ true
+    → all test (memory ++ [ new ]) ≡ true
+all_with test new [] _ h = λ i. h i && true
+all_with test new (old ∷ rest) e h =
+    let parts = both_true (test old) (all test rest) e in
+    λ i. parts.0 i && all_with test new rest parts.1 h i
+
+still_absent : (id : ℕ) (new : Block) (memory : Memory)
+    → ((other : ℕ) → holds_static other new ≡ eqb id other)
+    → (items : List Static) → is_other id items ≡ true
+    → Absent items memory
+    → Absent items (memory ++ [ new ])
+still_absent id new memory is_id [] _ _ = tt
+still_absent id new memory is_id (one ∷ rest) others missing =
+    let parts = both_true (not (eqb id one.id)) (is_other id rest) others in
+    (all_with (λ old. not (holds_static one.id old)) new memory missing.0
+        (ap not (is_id one.id) ∙ parts.0),
+      still_absent id new memory is_id rest parts.1 missing.1)
+
+none_yet : (items : List Static) → Absent items []
+none_yet [] = tt
+none_yet (_ ∷ rest) = (refl, none_yet rest)
+
+mod _ (D : Declarations) (one : Static) where
+  abbrev pub layout_in : Environment → Option Layout
+  layout_in environment =
+      type_layout (record { declarations = D; environment = environment }) one.type
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  mod _ (contents : Static → Context → Layout → Option Bytes) where
+    abbrev pub bytes_for : Static → Environment → Option Bytes
+    bytes_for one environment =
+        bind (type_layout ((context_with program placement) environment) one.type)
+          λ layout. bind (contents one ((context_with program placement) environment) layout) some
+
+    abbrev pub can_add : List Static → Bool
+    can_add [] = true
+    can_add (one ∷ rest) =
+        (is_some (bind ((terms_of program placement) one) (bytes_for one)) && is_other one.id rest)
+        && can_add rest
+
+    one_added : (one : Static) (rest : List Static) (memory : Memory)
+        → is_some (bind ((terms_of program placement) one) (bytes_for one)) ≡ true
+        → is_other one.id rest ≡ true
+        → Absent (one ∷ rest) memory
+        → Defined (Absent rest) (add_static program placement contents one memory)
+    one_added one rest memory is_ready others missing =
+        let new = λ (layout : Layout) (bytes : Bytes).
+          let addresses = range (placement.of_static one.id) layout.size in
+          record (RattleMemory.Memory.new_block (RattleMemory.Memory.static one.id) addresses
+            (overwrite addresses bytes λ _. uninit)) { writable = one.writable } in
+        let placing = λ (layout : Layout) (bytes : Bytes).
+          allocate program.declarations.target (new layout bytes) layout.align memory in
+        let with_bytes = λ (layout : Layout) (bytes : Bytes).
+          and_then {B = Memory} (placing layout bytes) λ r. done r.1 in
+        let with_layout = λ (e : Environment) (layout : Layout).
+          and_then (required (contents one ((context_with program placement) e) layout))
+            (with_bytes layout) in
+        let with_terms = λ (e : Environment).
+          and_then (required (type_layout ((context_with program placement) e) one.type))
+            (with_layout e) in
+        subst
+          (λ b. Defined (Absent rest) (
+            and_then (require b)
+              λ _. and_then (required ((terms_of program placement) one)) with_terms))
+          (sym missing.0)
+          (after_required (Absent rest) ((terms_of program placement) one) (bytes_for one)
+            with_terms is_ready
+            λ e laid_out.
+              after_required (Absent rest)
+                (type_layout ((context_with program placement) e) one.type)
+                (λ layout. bind (contents one ((context_with program placement) e) layout) some)
+                (with_layout e) laid_out
+                λ layout encoded.
+                  after_required (Absent rest)
+                    (contents one ((context_with program placement) e) layout) some
+                    (with_bytes layout) encoded
+                    λ bytes _.
+                      defined_then _ (Absent rest) (placing layout bytes) (λ r. done r.1)
+                        (allocated program.declarations.target (new layout bytes) layout.align
+                          memory)
+                        λ r (same_memory : memory ++ [ new layout bytes ] ≡ r.1).
+                          subst (Absent rest) same_memory (
+                            still_absent one.id (new layout bytes) memory (λ _. refl) rest others
+                              missing.1))
+
+    all_added : (items : List Static) (memory : Memory)
+        → can_add items ≡ true
+        → Absent items memory
+        → Defined (λ _. Unit {0}) (add_statics program placement contents items memory)
+    all_added [] memory _ _ = tt
+    all_added (one ∷ rest) memory h missing =
+        let is_ready = is_some (bind ((terms_of program placement) one) (bytes_for one)) in
+        let parts = both_true (is_ready && is_other one.id rest) (can_add rest) h in
+        let head = both_true is_ready (is_other one.id rest) parts.0 in
+        defined_then (Absent rest) (λ _. Unit {0})
+          (add_static program placement contents one memory)
+          (add_statics program placement contents rest)
+          (one_added one rest memory head.0 head.1 missing) λ larger. all_added rest larger parts.1
+
+  abbrev pub has_first_values : Bool
+  has_first_values =
+      can_add (λ _ _ _. some λ _. uninit) program.statics
+      && can_add (initial_bytes program placement) program.statics
+
+pub never_undefined : (program : Program) (placement : Placement program.declarations.target)
+    → has_first_values program placement ≡ true
+    → ¬ (initial_memory program placement ≡ undefined)
+never_undefined program placement is_ready bad =
+    let blank : Static → Context → Layout → Option Bytes = λ _ _ _. some λ _. uninit in
+    let real = initial_bytes program placement in
+    let parts =
+      both_true (can_add program placement blank program.statics)
+        (can_add program placement real program.statics) is_ready in
+    subst (Defined {A = Memory} λ _. Unit {0}) bad (
+      defined_then (λ _. Unit {0}) (λ _. Unit {0})
+        (add_statics program placement blank program.statics [])
+        (λ _. add_statics program placement real program.statics [])
+        (all_added program placement blank program.statics [] parts.0 (none_yet program.statics))
+        λ _ _.
+          all_added program placement real program.statics [] parts.1 (none_yet program.statics))
+
+pub some_address : (target : Target) → 0 < suc (address_space target - 2)
+some_address target = omega
+
+abbrev pub first_address : (target : Target) → Choice (nonzero_addresses target)
+first_address target = (0, some_address target)
+
+abbrev pub first_fit : (start : ℕ) → Option Layout → Range
+first_fit start (some layout) = range (round_up start layout.align) layout.size
+first_fit start none = range start 0
+
+mod _ (D : Declarations) where
+  abbrev pub addresses_from : (start : ℕ) → Static → Range
+  addresses_from start one = first_fit start (bind (terms_in D one) (layout_in D one))
+
+  abbrev pub address_among : List Static → (start : ℕ) → StaticId → ℕ
+  address_among [] _ _ = 0
+  address_among (one ∷ rest) start id =
+      let own = addresses_from start one in
+      elim (eqb one.id id) [ true ↦ own.start | false ↦ address_among rest (end_of own) id ]
+
+-- One placement, with each static right after the one before.
+abbrev pub packed : (program : Program) → Placement program.declarations.target
+packed program = record {
+  of_static = address_among program.declarations program.statics 1;
+  of_nans = λ _. 0;
+  of_function = λ _ _. first_address program.declarations.target;
+  of_table = λ _ _. first_address program.declarations.target;
+}
+
+abbrev pub is_loaded : Result Memory → Bool
+is_loaded (done _) = true
+is_loaded _ = false
+
+abbrev pub can_load : (program : Program) → Placement program.declarations.target → Bool
+can_load program placement =
+    has_first_values program placement && is_loaded (initial_memory program (packed program))
+
+loaded_memory :
+    (loaded : Result Memory) → is_loaded loaded ≡ true → (memory : Memory) × (loaded ≡ done memory)
+loaded_memory (done memory) _ = (memory, refl)
+loaded_memory _ clash = absurd cc
+
+-- The premise is `λ _. refl` unless a first value holds an address.
+pub statics_load : (program : Program)
+    → ((placement : Placement program.declarations.target) → can_load program placement ≡ true)
+    → Loads program
+statics_load program each =
+    let loaded = initial_memory program (packed program) in
+    let parts = λ (placement : Placement program.declarations.target).
+      both_true (has_first_values program placement) (is_loaded loaded) (each placement) in
+    record {
+      never_fails = λ placement. never_undefined program placement (parts placement).0;
+      somewhere =
+          let (memory, found) = loaded_memory loaded (parts (packed program)).1 in
+          (packed program, memory, found);
+    }
+
+-- ---- Statics that hold addresses. The loader's first pass refuses a placement with a bad one.
+
+abbrev IfDone : {A : Type 0} → Type 0 → Result A → Type 0
+IfDone fact (done _) = fact
+IfDone _ _ = Unit {0}
+
+regardless : {A : Type 0} (fact : Type 0) (r : Result A) → fact → IfDone fact r
+regardless _ (done _) h = h
+regardless _ _ _ = tt
+
+done_then : {A B : Type 0} (P Q : Type 0) (r : Result A) (next : A → Result B)
+    → IfDone P r
+    → ((a : A) → P → IfDone Q (next a))
+    → IfDone Q (and_then r next)
+done_then _ _ (done a) _ p q = q a p
+done_then _ _ _ _ _ _ = tt
+
+done_later : {A B : Type 0} (Q : Type 0) (r : Result A) (next : A → Result B)
+    → ((a : A) → IfDone Q (next a))
+    → IfDone Q (and_then r next)
+done_later Q r next q = done_then (Unit {0}) Q r next (regardless (Unit {0}) r tt) λ a _. q a
+
+abbrev pub IsAddress : Target → ℕ → Type 0
+IsAddress target address = 0 < address × address < address_space target
+
+has_an_address : (target : Target) (new : Block) (align : ℕ) (memory : Memory)
+    → IfDone (IsAddress target new.addresses.start) (allocate target new align memory)
+has_an_address target new align memory =
+    three_checks _ (ltb 0 new.addresses.start) (eqb (new.addresses.start % align) 0)
+      (ltb (end_of new.addresses) (address_space target)) (all (is_clear_of new.addresses) memory)
+      refl refl
+  where
+    three_checks : (made : Pointer × Memory) (a aligned b c : Bool)
+        → ltb 0 new.addresses.start ≡ a
+        → ltb (end_of new.addresses) (address_space target) ≡ b
+        → IfDone (IsAddress target new.addresses.start) (
+            and_then
+              (assume (a && aligned))
+              λ _. and_then (assume b) λ _. and_then (assume c) λ _. done made)
+    three_checks _ true true true true low high = (grind only low, grind only high)
+    three_checks _ _ _ _ _ _ _ = tt
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  abbrev pub HaveAddresses : List Static → Type 0
+  HaveAddresses [] = Unit {0}
+  HaveAddresses (one ∷ rest) =
+      IsAddress program.declarations.target (placement.of_static one.id) × HaveAddresses rest
+
+  abbrev no_bytes : Static → Context → Layout → Option Bytes
+  no_bytes _ _ _ = some λ _. uninit
+
+  one_address : (one : Static) (memory : Memory)
+      → IfDone
+          (IsAddress program.declarations.target (placement.of_static one.id))
+          (add_static program placement no_bytes one memory)
+  one_address one memory =
+      let Q = IsAddress program.declarations.target (placement.of_static one.id) in
+      let new = λ (layout : Layout).
+        let addresses = range (placement.of_static one.id) layout.size in
+        record (RattleMemory.Memory.new_block (RattleMemory.Memory.static one.id) addresses
+          (overwrite addresses (λ _. uninit) λ _. uninit)) { writable = one.writable } in
+      let placing = λ (layout : Layout).
+        allocate program.declarations.target (new layout) layout.align memory in
+      let with_layout = λ (layout : Layout). and_then {B = Memory} (placing layout) λ r. done r.1 in
+      let laid_out =
+        λ (e : Environment). required (type_layout (context_with program placement e) one.type) in
+      let with_terms = λ (e : Environment). and_then (laid_out e) with_layout in
+      let terms = required (terms_of program placement one) in
+      done_later Q (require (all (λ old. not (holds_static one.id old)) memory))
+        (λ _. and_then terms with_terms)
+        λ _. done_later Q terms with_terms λ e. done_later Q (laid_out e) with_layout λ layout.
+          done_then {B = Memory} Q Q (placing layout) (λ r. done r.1)
+            (has_an_address program.declarations.target (new layout) layout.align memory) λ _ h. h
+
+  all_addresses : (items : List Static) (memory : Memory)
+      → IfDone (HaveAddresses items) (add_statics program placement no_bytes items memory)
+  all_addresses [] _ = tt
+  all_addresses (one ∷ rest) memory =
+      done_then _ (HaveAddresses (one ∷ rest)) (add_static program placement no_bytes one memory)
+        (add_statics program placement no_bytes rest) (one_address one memory)
+        λ larger h.
+          (elim (add_statics program placement no_bytes rest larger)
+              as (λ r. IfDone (HaveAddresses rest) r → IfDone (HaveAddresses (one ∷ rest)) r) [
+                | done _ ↦ λ more. (h, more)
+                | undefined ↦ λ _. tt
+                | impossible ↦ λ _. tt
+              ])
+            (all_addresses rest larger)
+
+-- The values need to exist only once the first pass has placed every static.
+pub placed_never_fails : (program : Program) (placement : Placement program.declarations.target)
+    → can_add program placement (λ _ _ _. some λ _. uninit) program.statics ≡ true
+    → (HaveAddresses program placement program.statics
+        → (memory : Memory)
+        → add_statics program placement (λ _ _ _. some λ _. uninit) program.statics [] ≡ done memory
+        → can_add program placement (initial_bytes program placement) program.statics ≡ true)
+    → ¬ (initial_memory program placement ≡ undefined)
+placed_never_fails program placement have_layouts have_values bad =
+    let first_pass =
+      add_statics program placement (no_bytes program placement) program.statics [] in
+    let second_pass =
+      add_statics program placement (initial_bytes program placement) program.statics [] in
+    let IsDefined = Defined {A = Memory} λ _. Unit {0} in
+    subst IsDefined bad (
+      (elim first_pass
+          as (λ r.
+            first_pass ≡ r
+            → IsDefined r
+            → IfDone (HaveAddresses program placement program.statics) r
+            → IsDefined (and_then r λ _. second_pass)) [
+              | done memory ↦ λ e _ placed.
+                  all_added program placement (initial_bytes program placement) program.statics []
+                    (have_values placed memory e) (none_yet program.statics)
+              | undefined ↦ λ _ never _. never
+              | impossible ↦ λ _ _ _. tt
+            ])
+        refl
+        (all_added program placement (no_bytes program placement) program.statics [] have_layouts
+          (none_yet program.statics))
+        (all_addresses program placement program.statics []))
+
+-- The first two premises are `refl`.
+pub addresses_load : (program : Program)
+    → is_loaded (initial_memory program (packed program)) ≡ true
+    → ((placement : Placement program.declarations.target)
+        → can_add program placement (λ _ _ _. some λ _. uninit) program.statics ≡ true)
+    → ((placement : Placement program.declarations.target)
+        → HaveAddresses program placement program.statics
+        → can_add program placement (initial_bytes program placement) program.statics ≡ true)
+    → Loads program
+addresses_load program loads have_layouts have_values = record {
+  never_fails = λ placement.
+      placed_never_fails program placement (have_layouts placement)
+        λ placed _ _. have_values placement placed;
+  somewhere =
+      let (memory, found) = loaded_memory (initial_memory program (packed program)) loads in
+      (packed program, memory, found);
+}
+
+-- ---- The first value
+
+found_in : {A B : Type 0} (o : Option A) (f : A → Option B) (b : B)
+    → bind o f ≡ some b
+    → (a : A) × (o ≡ some a) × (f a ≡ some b)
+found_in (some a) f b e = (a, refl, e)
+found_in none f b e = absurd (none-ne-some b e)
+
+same_parts :
+    (terms : Option Environment) (type : Environment → Option Concrete)
+    (lay_out : Concrete → Option Layout) (value : Environment → Option Value) (e : Environment)
+    (layout : Layout) (nans : ℕ) (bytes : Bytes) (c : Concrete) (v : Value)
+    → terms ≡ some e
+    → bind (type e) lay_out ≡ some layout
+    → bind (value e) (layout.encode nans) ≡ some bytes
+    → ◌≡◌ {A = Option (Concrete × Value)}
+        (bind terms λ x. bind (type x) λ d. bind (value x) λ w. some (d, w))
+        (some (c, v))
+    → (lay_out c ≡ some layout) × (layout.encode nans v ≡ some bytes)
+same_parts terms type lay_out value e layout nans bytes c v has_terms laid_out encoded is_value =
+    let paired : Environment → Concrete → Option (Concrete × Value) =
+      λ x d. bind (value x) λ w. some (d, w) in
+    let d =
+      found_in (type e) (paired e) (c, v)
+        (ap (λ o. bind o λ x. bind (type x) (paired x)) (sym has_terms) ∙ is_value) in
+    let w = found_in {B = Concrete × Value} (value e) (λ y. some (d.0, y)) (c, v) d.2 in
+    subst
+      (λ (o : Option (Concrete × Value)).
+        (lay_out (or_else (c, v) o).0 ≡ some layout)
+        × (layout.encode nans (or_else (c, v) o).1 ≡ some bytes))
+      w.2 (ap (λ o. bind o lay_out) (sym d.1) ∙ laid_out,
+        ap (λ o. bind o (layout.encode nans)) (sym w.1) ∙ encoded)
+
+mod _ ⦃D : Declarations⦄ where
+  stored :
+      (valid : IsValidTarget D.target) (c : Concrete) (p : Pointer) (v : Value) (layout : Layout)
+      (nans : ℕ) (bytes : Bytes)
+      → layout_of D c ≡ some layout
+      → layout.encode nans v ≡ some bytes
+      → Placed p layout.size layout.align
+      → Represents c p v bytes
+  stored valid c p v layout nans bytes laid_out encoded placed =
+      let same_layout = layout_is c layout laid_out in
+      let encodes = ap (λ (l : Layout). l.encode nans v) same_layout ∙ encoded in
+      let typed : HasType c v = typed_by nans (has_layout_if c layout laid_out) encodes in
+      let written = stored_with nans typed in
+      let same_bytes : written.bytes ≡ bytes = ap (or_else bytes) (sym written.encodes ∙ encodes) in
+      let here = subst (λ (l : Layout). Placed p l.size l.align) (sym same_layout) placed in
+      record {
+        place = record {
+          valid_target = valid;
+          has_layout = typed.has_layout;
+          aligned = here.aligned;
+          not_null = here.not_null;
+          in_space = here.fits;
+        };
+        typed = typed;
+        decodes = subst (λ b. (layout_for c).decode b ≡ some v) same_bytes written.decodes;
+        are_bytes = subst AreBytes same_bytes written.are_bytes;
+      }
+
+as_place :
+    ⦃R : Resources⦄ ⦃M : Machine⦄ ⦃D : Declarations⦄ (valid : IsValidTarget D.target) (c : Concrete)
+    (q : Share) (p : Pointer) (v : Value) (layout : Layout) (nans : ℕ) (bytes : Bytes)
+    → layout_of D c ≡ some layout
+    → layout.encode nans v ≡ some bytes
+    → Placed p layout.size layout.align
+    → bytes_at q p layout.size bytes ⊢ points c q p v
+unfolding points
+as_place valid c q p v layout nans bytes laid_out encoded placed =
+    along (λ (l : Layout). bytes_at q p l.size bytes) (sym (layout_is c layout laid_out))
+    ⨾ choosing _ bytes (give (stored valid c p v layout nans bytes laid_out encoded placed))
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- The second equation is `refl`. The pointer is the one that another static's first value has.
+  pub placed_static_points :
+      {c : Concrete} {v : Value} (program : Program)
+      (placement : Placement program.declarations.target) (one : Static)
+      → program.declarations ≡ S.declarations
+      → first_value program placement one ≡ some (c, v)
+      → static_bytes program placement one
+        ⊢ exists
+            λ (z : (p : Pointer) × (static_from program placement 0 program.statics one.id
+                  ≡ some p)).
+              static_at one.id z.0 ∗ points c (cond one.writable whole (half whole)) z.0 v
+  placed_static_points {c} {v} program placement one same_types is_value =
+      for_each λ (it : Loaded program placement one). for_each λ is_at.
+        let p = loaded_at program placement it in
+        let q = cond one.writable whole (half whole) in
+        let facts =
+          same_parts (terms_of program placement one)
+            (λ e. concrete (context_with program placement e) one.type)
+            (layout_of program.declarations)
+            (λ e.
+              value_of_constant program placement one.id (context_with program placement e)
+                one.initial)
+            it.environment it.layout (placement.of_nans one.id) it.bytes c v it.terms it.laid_out
+            it.encoded is_value in
+        as_place ⦃D = program.declarations⦄
+          (subst (λ (d : Declarations). IsValidTarget d.target) (sym same_types) S.valid_target) c q
+          p v it.layout (placement.of_nans one.id) it.bytes facts.0 facts.1 it.placed
+        ⨾ along (λ (d : Declarations). points ⦃D = d⦄ c q p v) same_types
+        ⨾ choosing _ (p, sym (is_at.1 one.id) ∙ is_at.0) (add_emp ⨾ mono (give is_at.0) itself)
+
+  pub static_points :
+      {c : Concrete} {v : Value} (program : Program)
+      (placement : Placement program.declarations.target) (one : Static)
+      → program.declarations ≡ S.declarations
+      → first_value program placement one ≡ some (c, v)
+      → static_bytes program placement one
+        ⊢ exists λ p. static_at one.id p ∗ points c (cond one.writable whole (half whole)) p v
+  static_points program placement one same_types is_value =
+      placed_static_points program placement one same_types is_value
+      ⨾ for_each λ z. choosing _ z.0 itself

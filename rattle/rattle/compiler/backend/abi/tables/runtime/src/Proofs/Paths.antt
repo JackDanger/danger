@@ -1,0 +1,637 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `follow_path` finds a field as MIR does.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Types use Concrete, Declarations, a_const, from_args, scalar
+from RattleTableRuntime.Language use field_offset, field_type, follow_path
+from RattleTableRuntime.Meaning use Caller, InFunctionFrame, Memory, Postcondition, in_cache
+from RattleTableRuntime.Proofs.Layouts use lays_out
+from RattleTableRuntime.Proofs.Rules use Returns, counts, enter
+from RattleTableRuntime.Proofs.Shapes.BuiltIn use count_word, elements_fit
+from RattleTableRuntime.Proofs.Shapes.Definitions use is_among_all
+from RattleTableRuntime.Proofs.Shapes.Drafts use Words, with_words, ◌&◌
+from RattleTableRuntime.Proofs.Shapes.Headers use built_from
+from RattleTableRuntime.Proofs.Shapes.Opening use finds_slots, in_item, opens_one
+from RattleTableRuntime.Proofs.Shapes.Origins use
+    HasShape, IsNamed, has_own_shape, is_field, origin_of, recipe_of_type_spec, undeclared
+from RattleTableRuntime.Proofs.Shapes.Rows use has_header, has_variant
+from RattleTableRuntime.Proofs.Steps.Forcing use owns_its_slots
+from RattleTableRuntime.Proofs.Steps.Recipes use argument_word, type_header_at, unit_fits
+from RattleTableRuntime.Proofs.Tables use table_fits
+from RattleTableRuntime.Protocol use IsCache
+from RattleTableRuntime.Runtime use Calls
+from RattleTables.Encoding use HasUnit, past
+from RattleTables.Format use field_type_step, maybe_uninit_head, offset_step
+from RattleTables.Metadata use HasLayout, is_scalar_type
+from RattleTables.Prepared use IsLaidOut
+from RattleTables.Proofs.Growing use still_laid_out
+from RattleTables.Proofs.Lists use element_at, inspect, is_inside, value_in
+from RattleTables.Proofs.View use same_view, ◌then◌
+from RattleTables.Recipe use slots_owner
+from RattleTables.Requests use FieldPath, along, field_in
+from RattleTables.Steps use arguments_of
+from RattleTables.Stored use Tables
+from RattleTables.Table use Table, value_table, word_at
+from RattleTables.View use Extends, Represents, View
+from native.Bool use ltb
+from native.Decide use dec_lt
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+record HasElements (declarations : Declarations) (ty inner : Concrete) (count : ℕ) : Type 0 where
+  arguments : arguments_of (value_table ty) ≡ [ value_table inner, value_table (a_const count) ]
+  layout : Layout
+  has_layout : layout_of declarations inner ≡ some layout
+  fits : count * layout.size ≤ max_type_size x86_64
+  field : (variant index : ℕ)
+      → field_in declarations ty variant index
+        ≡ only_if (ltb index (max 1 count)) (index * layout.size, inner)
+
+has_elements : (declarations : Declarations)
+    → declarations.target ≡ x86_64
+    → (inner : Concrete) (count : ℕ) (layout : Layout) (head : ℕ)
+    → 0 < head × head < maybe_uninit_head
+    → layout_of declarations (built_from head inner count) ≡ some layout
+    → HasElements declarations (built_from head inner count) inner count
+has_elements declarations on_x86_64 inner count layout (suc zero) _ found =
+    let own = elements_fit declarations on_x86_64 inner count layout true found in
+    record {
+      arguments = refl;
+      layout = own.0;
+      has_layout = own.1;
+      fits = own.2;
+      field = λ _ index j.
+          bind (own.1 j) λ one. only_if (ltb index (max 1 count)) (index * one.size, inner);
+    }
+has_elements declarations on_x86_64 inner count layout (suc (suc zero)) _ found =
+    let own = elements_fit declarations on_x86_64 inner count layout false found in
+    record {
+      arguments = refl;
+      layout = own.0;
+      has_layout = own.1;
+      fits = own.2;
+      field = λ _ index j.
+          bind (own.1 j) λ one. only_if (ltb index (max 1 count)) (index * one.size, inner);
+    }
+has_elements _ _ _ _ _ _ among _ = absurd (omega only among)
+
+no_scalar_field : (declarations : Declarations) (variant index : ℕ) (ty : Concrete)
+    → is_scalar_type ty ≡ true
+    → field_in declarations ty variant index ≡ none
+no_scalar_field _ _ _ (scalar _) _ = refl
+no_scalar_field _ _ _ _ wrong = absurd (cc only wrong)
+
+mod _ (caller : Caller) (may_run_out : caller.MayRunOut) where
+  -- What follows a call that leaves the function's frame alone.
+  abbrev Continues : Tables → Words → (Ensures : ℕ → View → Type 0) → Postcondition → Type 0
+  Continues tables words Ensures Then =
+      (n : ℕ) (later : Tables) (new : Words)
+      → IsCache caller.is_linked later
+      → Extends tables.view later.view
+      → ((index : ℕ) → InFunctionFrame index → new index ≡ words index)
+      → Ensures n later.view
+      → Then n (with_words later new)
+
+  mod _ {tables : Tables} (is_cache : IsCache caller.is_linked tables) (words : Words) {table : ℕ}
+      {ty : Concrete} (laid_out : IsLaidOut caller.executable tables.view table ty)
+      (variant number : ℕ) where
+    as_elements :
+        (head : ℕ)
+        (built : 0 < head
+          × head ≤ maybe_uninit_head
+          × (inner : Concrete) × (count : ℕ) × (ty ≡ built_from head inner count))
+        → ¬ (head ≡ maybe_uninit_head)
+        → HasElements caller.executable.program.declarations ty built.2 built.3
+    as_elements head built other =
+        subst⁻¹ (λ one. HasElements caller.executable.program.declarations one built.2 built.3)
+          built.4
+          (has_elements caller.executable.program.declarations caller.is_linked.is_placed.is_x86_64
+            built.2 built.3 laid_out.1.layout head (omega only (built.0, built.1, other))
+            (ap (layout_of caller.executable.program.declarations) (sym built.4)
+              ∙ laid_out.1.has_layout))
+
+    first_element : {inner : Concrete} {count : ℕ}
+        → HasElements caller.executable.program.declarations ty inner count
+        → (address : ℕ) × (tables.view.word (word_at table 3) ≡ some address)
+          × Represents tables.view address inner
+    first_element it =
+        argument_word caller.is_linked is_cache (value_table ty) laid_out.0 0 _
+          (ap (λ (list : List Table). get_elem? list 0) it.arguments)
+
+    abbrev ShapeOf : {recipe : ℕ} → IsNamed caller recipe ty → Type 0
+    ShapeOf it =
+        HasShape caller.executable.program.declarations it.id it.arguments it.at.definition
+          it.at.is_declared
+
+    shape_of_named : {recipe : ℕ} (it : IsNamed caller recipe ty) → ShapeOf it
+    shape_of_named it =
+        has_own_shape caller.executable.program.declarations it.id it.arguments it.at.definition
+          it.at.is_declared caller.is_linked.is_placed.is_x86_64 laid_out.1.layout
+          (ap (layout_of caller.executable.program.declarations) (sym it.is_instance)
+            ∙ laid_out.1.has_layout)
+
+    field_offset_spec : {room : ℕ} {Then : Postcondition}
+        → 16 < room
+        → (field_in caller.executable.program.declarations ty variant number ≡ none
+            → caller.MayAbort)
+        → Continues tables words
+            (λ n _.
+              (own : Concrete) × (field_in caller.executable.program.declarations ty variant number
+                ≡ some (n, own))
+              × (is_some (layout_of caller.executable.program.declarations own) ≡ true))
+            Then
+        → Calls caller room field_offset [ table, variant, number ] (with_words tables words) Then
+    field_offset_spec deep fails done = enter caller (omega only deep) (refl,
+        λ _ _. (_, in_cache laid_out.1.words.1, (omega only, (omega only,
+          (λ is_scalar. fails (
+            no_scalar_field caller.executable.program.declarations variant number ty
+              (grind_qf only (is_scalar, laid_out.1.flags.0))),
+          λ composite.
+            let origin =
+              origin_of caller is_cache laid_out (grind_qf only (composite, laid_out.1.flags.0)) in
+            (recipe_of_type_spec caller table origin.recipe (omega only deep) origin.is_at).next
+              (λ same.
+                  let built = origin.if_built (omega only same) in
+                  fails (
+                    ap (λ one. field_in caller.executable.program.declarations one variant number)
+                      (built.4 ∙ λ j. built_from (same j) built.2 built.3)),
+                λ other.
+                  (λ low.
+                      let built = origin.if_built low in
+                      let it = as_elements origin.recipe built other in
+                      let counted =
+                        count_word caller ty built.3 is_cache laid_out.0
+                          (ap (λ (list : List Table). get_elem? list 1) it.arguments) in
+                      let given = λ (b : Bool) (test : ltb number (max 1 built.3) ≡ b).
+                        it.field variant number
+                        ∙ ap (λ c. only_if {A = ℕ × Concrete} c (number * it.layout.size, built.2))
+                            test in
+                      (_, in_cache counted.1, (_, in_cache counted.2,
+                        (λ beyond. fails (given false (grind_qf only beyond)),
+                        λ inside.
+                          let inner = first_element it in
+                          (_, in_cache inner.1,
+                            lays_out caller may_run_out inner.0 built.2 (omega only deep) is_cache
+                              inner.2
+                              (λ lacks. absurd (none-ne-some it.layout (sym lacks ∙ it.has_layout)))
+                              λ later new later_cache grows own kept.
+                                let sum : built.3 ≡ number + (built.3 - number) =
+                                  omega only inside in
+                                (it.layout.size,
+                                  in_cache (
+                                    own.1.words.0 ∙ λ j.
+                                    some
+                                      (some-injective own.1.layout it.layout
+                                        (sym own.1.has_layout ∙ it.has_layout) j).size),
+                                  (omega only (it.fits, ap (λ n. n * it.layout.size) sum),
+                                  done _ later new later_cache grows kept (built.2,
+                                    given true (grind_qf only inside),
+                                    ap is_some it.has_layout))))))),
+                    λ high.
+                      let it = origin.if_named high in
+                      let known = shape_of_named it in
+                      let definition = it.at.definition in
+                      let alike =
+                        ap
+                          (λ one.
+                            field_in caller.executable.program.declarations one variant number)
+                          it.is_instance in
+                      let absent =
+                        undeclared caller.executable.program.declarations it.id it.arguments
+                          definition it.at.is_declared known variant number in
+                      (_, (has_header caller it.at).variants,
+                        (λ beyond. fails (
+                          alike
+                          ∙ absent λ _ listed.
+                            absurd
+                              (omega only (beyond, is_inside definition.variants variant listed))),
+                        λ inside.
+                          let (fields, has_fields) =
+                            element_at definition.variants variant inside in
+                          let row = has_variant caller it.at variant fields has_fields in
+                          (_, row.has_position, (omega only row.fits, (_, row.has_count,
+                            (λ beyond. fails (
+                              alike
+                              ∙ absent λ list listed. omega only (beyond,
+                                  ap length
+                                    (some-injective list fields (sym listed ∙ has_fields)))),
+                            λ within.
+                              let field =
+                                is_field caller.executable.program.declarations it.id it.arguments
+                                  definition it.at.is_declared known variant number fields _
+                                  has_fields (element_at fields number within).1 in
+                              let own =
+                                subst
+                                  (HasLayout caller.executable.program.declarations tables.view.word
+                                    table)
+                                  it.is_instance laid_out.1 in
+                              (_, row.first, (_,
+                                in_cache (
+                                  (own.members definition known.shape it.at.is_declared
+                                      known.has_shape).offsets
+                                    variant number field.field field.in_shape),
+                                done _ tables words is_cache (same_view _) (λ _ _. refl) (field.own,
+                                    alike ∙ field.is_found, field.has_layout))))))))))))))))
+
+    field_type_spec : {room : ℕ} {Then : Postcondition} (offset : ℕ) (own : Concrete)
+        → 16 < room
+        → field_in caller.executable.program.declarations ty variant number ≡ some (offset, own)
+        → (layout_of caller.executable.program.declarations own ≡ none → caller.MayAbort)
+        → Continues tables words (λ n later. IsLaidOut caller.executable later n own) Then
+        → Calls caller room field_type [ table, variant, number ] (with_words tables words) Then
+    field_type_spec {room} {Then} offset own deep found fails done =
+        let exists : ¬ (field_in caller.executable.program.declarations ty variant number ≡ none) =
+          λ lacks. none-ne-some _ (sym lacks ∙ found) in
+        let origin = origin_of caller is_cache laid_out (
+          elim (is_scalar_type ty) as (λ b. ¬ (b ≡ true) → b ≡ false) [
+            | true ↦ λ wrong. absurd (wrong refl)
+            | false ↦ λ _. refl
+          ]
+            λ is_scalar. exists (
+              no_scalar_field caller.executable.program.declarations variant number ty
+                is_scalar)) in
+        enter caller (omega only deep) (refl,
+          λ _ _.
+            (recipe_of_type_spec caller table origin.recipe (omega only deep) origin.is_at).next
+              (λ low.
+                  let built = origin.if_built low in
+                  let it = as_elements origin.recipe built λ same. exists (
+                    ap (λ one. field_in caller.executable.program.declarations one variant number)
+                      (built.4 ∙ λ j. built_from (same j) built.2 built.3)) in
+                  let inner = first_element it in
+                  (_, in_cache inner.1,
+                    lays_out caller may_run_out inner.0 own (omega only deep) is_cache
+                      (subst (Represents tables.view inner.0)
+                        (is_second (ltb number (max 1 built.3)) _ built.2
+                          (sym (it.field variant number) ∙ found))
+                        inner.2)
+                      fails
+                      λ later new later_cache grows result kept.
+                        done _ later new later_cache grows kept result),
+                λ high.
+                  let it = origin.if_named high in
+                  let known = shape_of_named it in
+                  let definition = it.at.definition in
+                  let alike =
+                    ap (λ one. field_in caller.executable.program.declarations one variant number)
+                      it.is_instance in
+                  let absent =
+                    undeclared caller.executable.program.declarations it.id it.arguments definition
+                      it.at.is_declared known variant number in
+                  elim (inspect (get_elem? definition.variants variant)) [
+                    | inl lacks ↦ absurd (exists (
+                          alike
+                          ∙ absent λ list listed. absurd (none-ne-some list (sym lacks ∙ listed))))
+                    | inr (fields, has_fields) ↦ elim (dec_lt number (length fields)) [
+                      | no beyond ↦ absurd (exists (
+                            alike
+                            ∙ absent λ list listed. omega only (beyond,
+                                ap length (some-injective list fields (sym listed ∙ has_fields)))))
+                      | yes within ↦
+                          let (declared, has_declared) = element_at fields number within in
+                          let row = has_variant caller it.at variant fields has_fields in
+                          let header = has_header caller it.at in
+                          let field =
+                            is_field caller.executable.program.declarations it.id it.arguments
+                              definition it.at.is_declared known variant number fields declared
+                              has_fields has_declared in
+                          let open_in =
+                            λ (now : Tables) (valid : IsCache caller.is_linked now)
+                                (scratch : Words) (owner : ℕ)
+                                (is_owner : now.view.table_at owner
+                                  ≡ some (slots_owner it.id (from_args it.arguments))).
+                              opens_one caller it.at it.arguments it.right_count it.has_recipe
+                                may_run_out valid scratch owner is_owner (room - 1) _ declared own
+                                (omega only deep)
+                                (λ lacks. none-ne-some _ (
+                                  sym lacks
+                                  ∙ ap (layout_of caller.executable.program.declarations)
+                                      (sym it.is_instance)
+                                  ∙ laid_out.1.has_layout))
+                                (is_among_all caller.executable.program.declarations it.id
+                                  it.arguments definition variant number has_fields has_declared)
+                                (field.has_type ∙ λ j. some (
+                                  is_second true field.field.offset field.own
+                                    (sym (alike ∙ field.is_found) ∙ found) j)) in
+                          let ends =
+                            λ (middle : Tables) (opened : Words)
+                                (valid : IsCache caller.is_linked middle)
+                                (step : Extends tables.view middle.view)
+                                (same : (index : ℕ)
+                                  → InFunctionFrame index
+                                  → opened index ≡ words index)
+                                (address : ℕ) (represents : Represents middle.view address own).
+                              lays_out caller may_run_out {words = opened} {room = room - 1}
+                                {Then = Then} address own (omega only deep) valid represents fails
+                                λ later new later_cache grows result kept.
+                                  done _ later new later_cache (step then grows)
+                                    (λ index inside. kept index inside ∙ same index inside)
+                                    result in
+                          (_, row.has_position, (_, row.first, (omega only (row.fits, within), (_,
+                            header.variants, (omega only (row.fits, within, header.are_few), (_,
+                            (type_header_at caller.is_linked it.at).1,
+                            (λ plain.
+                              finds_slots caller it.at it.arguments it.right_count it.has_recipe
+                                may_run_out is_cache words table (room - 1) (omega only deep) plain
+                                _
+                                λ owner after grown made.
+                                  let (_, _, has_position, has_operand, fits, opens) =
+                                    open_in after.tables grown.is_cache after.scratch_word owner
+                                      made.0 in
+                                  in_item caller refl & in_item caller refl & (_, has_position,
+                                    (fits,
+                                    opens _ λ _ middle opened valid step outer fetches. (_,
+                                      has_operand,
+                                      fetches _ (
+                                        ends middle opened valid (grown.extends then step)
+                                          λ index inside.
+                                            outer.same index (inl inside) ∙ λ j. made.1 j index)))),
+                            λ generic.
+                              let (_, _, has_position, has_operand, fits, opens) =
+                                open_in tables is_cache words table (
+                                  subst (Represents tables.view table) it.is_instance laid_out.0
+                                  ∙ ap some (
+                                      sym (
+                                        owns_its_slots caller it.at it.arguments
+                                          (omega only (generic, it.right_count))))) in
+                              in_item caller refl & in_item caller refl & (_, has_position, (fits,
+                                opens _ λ _ middle opened valid step outer fetches. (_, has_operand,
+                                  fetches _ (
+                                    ends middle opened valid step
+                                      λ index inside. outer.same index (inl inside))))))))))))
+                    ]
+                  ]))
+      where
+        is_second : (b : Bool) (n : ℕ) (inner : Concrete)
+            → only_if {A = ℕ × Concrete} b (n, inner) ≡ some (offset, own)
+            → inner ≡ own
+        is_second true _ _ same = λ j. (some-injective _ _ same j).1
+        is_second false _ _ wrong = absurd (none-ne-some _ wrong)
+
+  -- The walk has come to this type and offset, with the rest of the path to go.
+  record Walked (whole : Concrete) (path : FieldPath) (view : View) (passed table offset : ℕ)
+      : Type 0 where
+    ty : Concrete
+    rest : FieldPath
+    laid_out : IsLaidOut caller.executable view table ty
+    is_rest :
+        (passed + length rest ≡ length path)
+        × ((j : ℕ) → get_elem? rest j ≡ get_elem? path (passed + j))
+    is_positive : 0 < offset
+    succeeds : (own : ℕ × Concrete)
+        → along caller.executable.program.declarations rest ty ≡ some own
+        → is_some (along caller.executable.program.declarations path whole) ≡ true
+    fails : along caller.executable.program.declarations rest ty ≡ none → caller.MayAbort
+    leads : (last : ℕ × Concrete)
+        → along caller.executable.program.declarations path whole ≡ some last
+        → (own : ℕ × Concrete) × (along caller.executable.program.declarations rest ty ≡ some own)
+          × (offset + own.0 ≡ last.0 + 1)
+          × (own.1 ≡ last.1)
+
+  abbrev at_start : Concrete → Option (ℕ × Concrete)
+  at_start ty = some (0, ty)
+
+  abbrev moved_by : (offset : ℕ) → ℕ × Concrete → Option (ℕ × Concrete)
+  moved_by offset last = some (offset + last.0, last.1)
+
+  abbrev from_field : FieldPath → ℕ × Concrete → Option (ℕ × Concrete)
+  from_field rest field =
+      bind (along caller.executable.program.declarations rest field.1) (moved_by field.0)
+
+  split : (path : FieldPath)
+      → 0 < length path
+      → (first : ℕ × ℕ) × (rest : FieldPath) × (path ≡ first ∷ rest)
+  split [] positive = absurd (omega only positive)
+  split (first ∷ rest) _ = (first, rest, refl)
+
+  at_the_end : (path : FieldPath) (ty : Concrete) (last : ℕ × Concrete)
+      → length path ≡ 0
+      → along caller.executable.program.declarations path ty ≡ some last
+      → (0 ≡ last.0) × (ty ≡ last.1)
+  at_the_end [] ty last _ found =
+      let same =
+        some-injective _ last
+          (bind_found (layout_of caller.executable.program.declarations ty) (λ _. at_start ty)
+            found).2 in
+      (λ j. (same j).0, λ j. (same j).1)
+  at_the_end (_ ∷ _) _ _ empty _ = absurd (omega only empty)
+
+  ends_here : (path : FieldPath) (ty : Concrete)
+      → length path ≡ 0
+      → is_some (layout_of caller.executable.program.declarations ty) ≡ true
+      → along caller.executable.program.declarations path ty ≡ at_start ty
+  ends_here [] ty _ is_sized =
+      ap (λ (found : Option Layout). bind found λ _. at_start ty)
+        (value_in (layout_of caller.executable.program.declarations ty) is_sized).1
+  ends_here (_ ∷ _) _ empty _ = absurd (omega only empty)
+
+  needs_layout : (path : FieldPath) (ty : Concrete)
+      → layout_of caller.executable.program.declarations ty ≡ none
+      → along caller.executable.program.declarations path ty ≡ none
+  needs_layout [] ty lacks = ap (λ (found : Option Layout). bind found λ _. at_start ty) lacks
+  needs_layout (first ∷ rest) ty lacks =
+      ap
+        (λ (found : Option Layout).
+          bind (bind found λ _. field_in caller.executable.program.declarations ty first.0 first.1)
+            (from_field rest))
+        lacks
+
+  pub follow_path_spec :
+      {room : ℕ} {memory : Memory} (table at opcode : ℕ) (ty : Concrete) (path : FieldPath)
+      → 18 ≤ room
+      → IsCache caller.is_linked memory.tables
+      → Represents memory.tables.view table ty
+      → (opcode ≡ offset_step) ⊎ (opcode ≡ field_type_step)
+      → HasUnit caller.executable (past at 0) (opcode + 16 * (2 * length path))
+      → ((i : ℕ) (pair : ℕ × ℕ)
+          → get_elem? path i ≡ some pair
+          → HasUnit caller.executable (past at (i * 2 + 4)) pair.0
+            × HasUnit caller.executable (past at (i * 2 + 5)) pair.1)
+      → (along caller.executable.program.declarations path ty ≡ none → caller.MayAbort)
+      → Returns caller room follow_path [ table, at ] memory λ result after.
+        0 < result
+        × ((is_some (layout_of caller.executable.program.declarations ty) ≡ true)
+            × (is_some (along caller.executable.program.declarations path ty) ≡ true))
+        × ((last : ℕ × Concrete)
+            → along caller.executable.program.declarations path ty ≡ some last
+            → (opcode ≡ offset_step → result ≡ last.0 + 1)
+              × (opcode ≡ field_type_step
+                  → IsLaidOut caller.executable after.tables.view result last.1))
+        × ((i : ℕ) → InFunctionFrame i → after.scratch_word i ≡ memory.scratch_word i)
+  follow_path_spec {room} {memory} table at opcode ty path deep is_cache represents is_opcode
+        has_head has_pair fails Then done =
+      enter caller (omega only deep) (refl,
+        λ _ any_index any_variant any_number _.
+          lays_out caller may_run_out {tables = memory.tables} {words = memory.scratch_word} table
+            ty (omega only deep) is_cache represents (λ lacks. fails (needs_layout path ty lacks))
+            λ first words first_cache grows laid_out kept.
+              let few = (unit_fits caller.is_linked _ _ has_head).2 in
+              let count : (opcode + 16 * (2 * length path)) / 16 / 2 ≡ length path =
+                omega only is_opcode in
+              let has_layout = ap is_some laid_out.1.has_layout in
+              counts (length path)
+                (λ i.
+                  (address offset variant number n : ℕ) × (now : Tables) × (new : Words) × IsCache
+                    caller.is_linked now
+                  × Extends memory.tables.view now.view
+                  × ((index : ℕ) → InFunctionFrame index → new index ≡ memory.scratch_word index)
+                  × Walked ty path now.view i address offset)
+                (λ _ state. ([ state.0, at, state.1, any_index, state.2, state.3, state.4 ],
+                  with_words state.5 state.6))
+                (table, 1, any_variant, any_number, table, first, words, first_cache, grows, kept,
+                  record {
+                    ty = ty;
+                    rest = path;
+                    laid_out = laid_out;
+                    is_positive = omega only;
+                    fails = fails;
+                    succeeds = λ _. ap is_some;
+                    is_rest = (omega only,
+                        λ j. let same : j ≡ 0 + j = omega only in ap (get_elem? path) same);
+                    leads = λ last found. (last, found, omega only, refl);
+                  })
+                (λ _ _ Limit limit.
+                  (_, has_head, (omega only, (omega only, subst⁻¹ Limit count limit))))
+                (λ i (address, offset, _, _, _, now, new, now_cache, so_far, still, it) inside Again
+                    again.
+                  let (pair, rest, is_split) = split it.rest (omega only (inside, it.is_rest.0)) in
+                  let unmoved : i ≡ i + 0 = omega only in
+                  let units = has_pair i pair (
+                    ap (get_elem? path) unmoved
+                    ∙ sym (it.is_rest.1 0)
+                    ∙ ap (λ (list : FieldPath). get_elem? list 0) is_split) in
+                  let by_field : along caller.executable.program.declarations it.rest it.ty
+                      ≡ bind (field_in caller.executable.program.declarations it.ty pair.0 pair.1)
+                          (from_field rest) =
+                    ap (λ list. along caller.executable.program.declarations list it.ty) is_split
+                    ∙ ap
+                        (λ (found : Option Layout).
+                          bind
+                            (bind found λ _.
+                              field_in caller.executable.program.declarations it.ty pair.0 pair.1)
+                            (from_field rest))
+                        it.laid_out.1.has_layout in
+                  (_, units.0, (_, units.1,
+                    field_offset_spec now_cache new it.laid_out pair.0 pair.1 (omega only deep)
+                      (λ lacks. it.fails (by_field ∙ λ j. bind (lacks j) (from_field rest)))
+                      λ n middle other middle_cache step same_frame (own, found, is_sized).
+                        let by_rest : along caller.executable.program.declarations it.rest it.ty
+                            ≡ from_field rest (n, own) =
+                          by_field ∙ λ j. bind (found j) (from_field rest) in
+                        let further =
+                          λ (lacks : along caller.executable.program.declarations rest own ≡ none).
+                            it.fails (by_rest ∙ λ j. bind (lacks j) (moved_by n)) in
+                        let succeeds =
+                          λ (one : ℕ × Concrete)
+                              (is_one : along caller.executable.program.declarations rest own
+                                ≡ some one).
+                            it.succeeds _ (by_rest ∙ λ j. bind (is_one j) (moved_by n)) in
+                        let leads : (last : ℕ × Concrete)
+                            → along caller.executable.program.declarations path ty ≡ some last
+                            → (one : ℕ × Concrete) × (along caller.executable.program.declarations
+                                  rest own
+                                ≡ some one)
+                              × (offset + n + one.0 ≡ last.0 + 1)
+                              × (one.1 ≡ last.1) =
+                          λ last is_last.
+                            let (here, is_here, sum, same) = it.leads last is_last in
+                            let (one, is_one, is_moved) =
+                              bind_found (along caller.executable.program.declarations rest own)
+                                (moved_by n) (sym by_rest ∙ is_here) in
+                            let alike = some-injective _ here is_moved in
+                            (one, is_one,
+                              omega only (sum, ap (λ (both : ℕ × Concrete). both.0) alike),
+                              ap (λ (both : ℕ × Concrete). both.1) alike ∙ same) in
+                        let goes_on =
+                          field_type_spec middle_cache other
+                            (still_laid_out step caller.executable it.laid_out) pair.0 pair.1
+                            {room = room - 1}
+                            {Then = λ result.
+                              Again [ result, at, offset + n, i, pair.0, pair.1, n ]}
+                            n own (omega only deep) found
+                            (λ lacks. further (needs_layout rest own lacks))
+                            λ result later last later_cache more also is_laid_out. again (result,
+                              offset + n, pair.0, pair.1, n, later, last, later_cache,
+                              (so_far then step) then more,
+                              λ index within.
+                                also index within ∙ same_frame index within ∙ still index within,
+                              record {
+                                ty = own;
+                                rest = rest;
+                                laid_out = is_laid_out;
+                                is_positive = omega only it.is_positive;
+                                fails = further;
+                                leads = leads;
+                                succeeds = succeeds;
+                                is_rest = (omega only (it.is_rest.0, ap length is_split),
+                                    λ j.
+                                      let same : i + suc j ≡ suc i + j = omega only in
+                                      ap (λ (list : FieldPath). get_elem? list (suc j))
+                                        (sym is_split)
+                                      ∙ it.is_rest.1 (suc j)
+                                      ∙ ap (get_elem? path) same);
+                              }) in
+                        (λ _. may_run_out,
+                          λ small. (omega only small, (_, has_head, (omega only,
+                            (λ wants_offset. (_, has_head, (omega only, (omega only,
+                              (omega only (inside, few),
+                              (λ is_last.
+                                done _ (with_words middle other)
+                                  (record { is_cache = middle_cache; extends = so_far then step })
+                                  (omega only it.is_positive, (has_layout,
+                                      succeeds _ (
+                                        ends_here rest own
+                                          (omega only
+                                            (is_last, count, it.is_rest.0, ap length is_split))
+                                          is_sized)),
+                                    λ last found_last.
+                                      (λ _.
+                                          let (one, is_one, sum, _) = leads last found_last in
+                                          omega only (sum,
+                                            (at_the_end rest own one
+                                              (omega only
+                                                (is_last, count, it.is_rest.0, ap length is_split))
+                                              is_one).0),
+                                        λ wrong. absurd (omega only (wrong, wants_offset))),
+                                    λ index within. same_frame index within ∙ still index within),
+                              λ _. goes_on))))),
+                            λ _. goes_on))))))))
+                λ (address, offset, _, _, _, now, new, now_cache, so_far, still, it).
+                  let is_found = it.succeeds _ (
+                    ends_here it.rest it.ty (omega only it.is_rest.0)
+                      (ap is_some it.laid_out.1.has_layout)) in
+                  let ends =
+                    λ (last : ℕ × Concrete)
+                        (found : along caller.executable.program.declarations path ty ≡ some last).
+                      at_the_end it.rest it.ty (it.leads last found).0 (omega only it.is_rest.0)
+                        (it.leads last found).1 in
+                  (_, has_head, (omega only,
+                    (λ wants_offset.
+                      done _ (with_words now new)
+                        (record { is_cache = now_cache; extends = so_far }) (it.is_positive,
+                          (has_layout, is_found),
+                          λ last found.
+                            (λ _. omega only ((it.leads last found).2, (ends last found).0),
+                              λ wrong. absurd (omega only (wrong, wants_offset))),
+                          still),
+                    λ wants_type.
+                      done _ (with_words now new)
+                        (record { is_cache = now_cache; extends = so_far })
+                        (omega only (table_fits caller.is_linked now_cache it.laid_out.0),
+                          (has_layout, is_found),
+                          λ last found. (λ wrong. absurd (omega only (wrong, wants_type)),
+                            λ _.
+                              subst (IsLaidOut caller.executable now.view address)
+                                ((ends last found).1 ∙ (it.leads last found).3) it.laid_out),
+                          still)))))

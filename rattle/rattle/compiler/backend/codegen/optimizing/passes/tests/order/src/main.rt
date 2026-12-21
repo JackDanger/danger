@@ -1,0 +1,199 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A function's code doesn't depend on what was compiled before it.
+
+use ids::{At, Class, Label, Run};
+use machine::{Size, Width};
+use mid::{BinOp, Block, Cond, Inst, Operand, Reg, Term, Test};
+use o3_graph::{Callee, EMPTY, Graph, Target};
+use o3_pipeline::{Options, Tables, optimize};
+use simplify::PHIS;
+
+const ARGUMENT: Reg = Reg { id: 0 };
+
+const LONG: u32 = 5000;
+
+/// How many registers each branch of `merges` writes.
+const MERGED: u32 = 16;
+
+/// With this many branches, SSA form has no room for its phis.
+const CROWDED: u32 = PHIS as u32 / MERGED + 1;
+
+const ALL: Options = Options {
+    simplifies: true,
+    unrolls: true,
+    vectorizes: true,
+    doubles: true,
+    splits_live_ranges: true,
+    shares_tails: true,
+};
+
+fn main() {
+    let graphs = [
+        doubles(1),
+        doubles(LONG),
+        merges(CROWDED),
+        merges(5),
+        merges(CROWDED + 1),
+        doubles(40),
+    ];
+    let (forward, backward) = (zeroed(), zeroed());
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    for index in 0..graphs.len() {
+        first.push(compile(&graphs[index], forward));
+        second.push(compile(&graphs[graphs.len() - 1 - index], backward));
+    }
+    second.reverse();
+    expect("both orders give the same code", first == second);
+
+    expect("a short function skips no step", !first[0].1);
+    expect("nor does a long one", !first[1].1);
+    expect("one with too many phis skips one", first[2].1);
+}
+
+/// Gives the code, and whether `simplify` skipped a step.
+fn compile(graph: &Graph, tables: &mut Tables) -> (Vec<u8>, bool) {
+    let Ok(code) = optimize(graph, ALL, tables) else {
+        panic!("each graph compiles");
+    };
+    let bytes = code.bytes().to_vec();
+    (bytes, tables.passes.skipped().count > 0)
+}
+
+/// Each branch adds the argument to every other register, or to none.
+fn merges(branches: u32) -> Graph {
+    let mut graph = Graph::new();
+    graph.classes = vec![Class::Int; MERGED as usize + 1];
+    graph.results.push(ARGUMENT);
+    graph.operands = vec![register(Reg { id: 1 })];
+    graph.parameters = run(0, 1);
+    graph.locations = vec![At::Gpr { n: 7 }, At::Gpr { n: 0 }];
+    add_callee(&mut graph, run(0, 1), run(1, 1));
+    add_callee(&mut graph, EMPTY, EMPTY);
+
+    let start = add_to_each(&mut graph, |_| ARGUMENT);
+    add_block(
+        &mut graph,
+        start,
+        Term::Jump {
+            to: Label { id: 1 },
+        },
+    );
+    for branch in 0..branches {
+        let next = Label { id: 2 * branch + 3 };
+        let term = Term::Branch {
+            test: Test::Int {
+                cond: Cond::Ult,
+                w: Width::W64,
+                lhs: register(Reg {
+                    id: branch % MERGED + 1,
+                }),
+                rhs: register(ARGUMENT),
+            },
+            yes: Label { id: next.id - 1 },
+            no: next,
+        };
+        add_block(&mut graph, EMPTY, term);
+        let arm = add_to_each(&mut graph, |own| own);
+        add_block(&mut graph, arm, Term::Jump { to: next });
+    }
+
+    let first = graph.instructions.len() as u32;
+    for id in 2..=MERGED {
+        add(&mut graph, Reg { id: 1 }, Reg { id: 1 }, Reg { id });
+    }
+    let term = Term::Return { values: run(0, 1) };
+    add_block(&mut graph, run(first, MERGED - 1), term);
+    graph
+}
+
+fn add_to_each(graph: &mut Graph, from: impl Drop + Fn(Reg) -> Reg) -> Run {
+    let first = graph.instructions.len() as u32;
+    for id in 1..=MERGED {
+        add(graph, Reg { id }, from(Reg { id }), ARGUMENT);
+    }
+    run(first, MERGED)
+}
+
+fn add(graph: &mut Graph, dst: Reg, lhs: Reg, rhs: Reg) {
+    graph.instructions.push(Inst::Bin {
+        op: BinOp::Add,
+        s: Size::S64,
+        dst,
+        lhs: register(lhs),
+        rhs: register(rhs),
+    });
+}
+
+fn add_block(graph: &mut Graph, insts: Run, term: Term) {
+    graph.blocks.push(Block { insts, term });
+}
+
+/// Doubles its argument up to `length` times, each time in a block and a register of its own.
+fn doubles(length: u32) -> Graph {
+    let mut graph = Graph::new();
+    graph.classes = vec![Class::Int; length as usize + 1];
+    graph.results.push(ARGUMENT);
+    graph.operands = vec![register(ARGUMENT), register(Reg { id: length })];
+    graph.parameters = run(0, 1);
+    graph.locations = vec![At::Gpr { n: 7 }, At::Gpr { n: 0 }];
+    add_callee(&mut graph, run(0, 1), run(1, 1));
+    add_callee(&mut graph, EMPTY, EMPTY);
+
+    for block in 0..length {
+        let (last, next) = (Reg { id: block }, Reg { id: block + 1 });
+        graph.instructions.push(Inst::Bin {
+            op: BinOp::Add,
+            s: Size::S64,
+            dst: next,
+            lhs: register(last),
+            rhs: register(last),
+        });
+        let term = Term::Branch {
+            test: Test::Int {
+                cond: Cond::Ult,
+                w: Width::W64,
+                lhs: register(next),
+                rhs: register(ARGUMENT),
+            },
+            yes: Label { id: length + 1 },
+            no: Label { id: block + 1 },
+        };
+        let insts = run(block, 1);
+        graph.blocks.push(Block { insts, term });
+    }
+    for term in [
+        Term::Return { values: run(1, 1) },
+        Term::Return { values: run(0, 1) },
+    ] {
+        graph.blocks.push(Block { insts: EMPTY, term });
+    }
+    graph
+}
+
+fn add_callee(graph: &mut Graph, parameters: Run, results: Run) {
+    graph.callees.push(Callee {
+        target: Target::Code,
+        parameters,
+        results,
+        leaves: false,
+    });
+}
+
+fn run(first: u32, len: u32) -> Run {
+    Run { first, len }
+}
+
+fn register(reg: Reg) -> Operand {
+    Operand::Reg { reg }
+}
+
+fn zeroed() -> &'static mut Tables {
+    Box::leak(Box::new(o3_worker::zeroed::tables().expect("room for the tables")))
+}
+
+fn expect(claim: &str, holds: bool) {
+    assert!(holds, "{}", claim);
+    println!("ok: {}", claim);
+}

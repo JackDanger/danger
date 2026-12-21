@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that this processor's functions emit, and what select leaves.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.ids.types use At, Class
+from Rattle.low_func.types use regs-Locs as Locs
+from Rattle.machine.types use Float, Reg as XReg, Size, Width
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Shape use operand_regs
+from Rattle.mid.types use Operand, Reg-Type as MidReg
+use Rattle.select_base.specs.Steps as Walk
+from Rattle.select_base.specs.Views use out
+from Rattle.selected.specs.Lemmas.Registers use mov_code
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst
+from Rattle.x64.types use AluOp, Cond, Imm, Mem-Type as Mem, Op-Type as Op, Rm, WideOp
+from Rattle.x64_select.specs.At use Cx, choice_now, frame_of
+from Rattle.x64_select.specs.Flags use FlagsSized
+from Rattle.x64_select.specs.Views use Held, HeldX, ImmediateOf, IsWord, Noted, Placed
+from Rattle.x64_select.types use Scratch, memory-Held as Held'
+from Rattle.x64_select_theory.specs.At use Choice, Selected
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg, vxmm
+from Rattle.x64_select_theory.specs.Lemmas.Operands use set_code
+from Rattle.x64_select_theory.specs.Lemmas.Rules.FloatKit use take_of
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Ints use zext_op
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Wide use rax_reg, rdx_reg
+from Rattle.x64_select_theory.specs.Lemmas.Sources use rm_names
+from Rattle.x64_select_theory.specs.Swept use Swept
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width as MirWidth, w32, w64
+from native.Bool use eqb
+from native.List use take
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+-- ---- the code of the small emitters
+-- cx::move_result
+abbrev pub take_gpr : Class → MidReg → XReg → List LowInst
+take_gpr Class.Int d t = mov_code (vreg d) t
+take_gpr Class.Float d t = [ Inst.Op (Op.ToXmm Size.S64 (vxmm d) t) ]
+take_gpr Class.Low d t = []
+take_gpr Class.High d t = []
+
+-- a flag as 0 or 1
+abbrev pub flag_code : Cx → Cond → XReg → List LowInst
+flag_code c k g = set_code (choice_now c) g (Operand.Imm 0) ++ [ Inst.Op (Op.Set k (Rm.Reg g)) ]
+
+-- dst op= by, by a constant of the instruction or by a register that is filled first
+abbrev pub Applied : Cx → Cx → List LowInst → AluOp → Width → Rm → Operand → Type 0
+Applied c c' code o w p a =
+    ((i : Imm) × (code ≡ Inst.Op (Op.AluImm o p i) ∷ []) × ImmediateOf w a (Option.some i))
+    ⊎ ((pre : List LowInst) × (g : XReg) × (code ≡ pre ++ [ Inst.Op (Op.AluTo o w p g) ])
+        × Held c c' pre g a
+        × ImmediateOf w a Option.none)
+
+-- a piece of a copy, stored from its register
+abbrev pub piece_store : Width → Mem → Held' → LowInst
+piece_store w m (Held'.Gpr g) = Inst.Op (Op.Store w m g)
+piece_store w m (Held'.Xmm x) = Inst.Op (Op.VecStore m x)
+
+abbrev pub width_of : Size → Width
+width_of Size.S32 = Width.W32
+width_of Size.S64 = Width.W64
+
+abbrev pub cond_tag : Cond → ℕ
+cond_tag Cond.O = 0
+cond_tag Cond.No = 1
+cond_tag Cond.B = 2
+cond_tag Cond.Ae = 3
+cond_tag Cond.E = 4
+cond_tag Cond.Ne = 5
+cond_tag Cond.Be = 6
+cond_tag Cond.A = 7
+cond_tag Cond.S = 8
+cond_tag Cond.Ns = 9
+cond_tag Cond.P = 10
+cond_tag Cond.Np = 11
+cond_tag Cond.L = 12
+cond_tag Cond.Ge = 13
+cond_tag Cond.Le = 14
+cond_tag Cond.G = 15
+
+abbrev pub cond_same : Cond → Cond → Bool
+cond_same a b = eqb (cond_tag a) (cond_tag b)
+
+-- choose::pick's moves, with one Cmov where the two conditions are one
+abbrev pub pick_code : Cond → Cond → XReg → XReg → List LowInst
+pick_code a b d g =
+    Inst.Op (Op.Cmov a Size.S64 d (Rm.Reg g))
+    ∷ cond (cond_same a b) [] [ Inst.Op (Op.Cmov b Size.S64 d (Rm.Reg g)) ]
+
+abbrev pub width_of_piece : ℕ → Width
+width_of_piece n =
+    cond (eqb n 1) Width.W8 (cond (eqb n 2) Width.W16 (cond (eqb n 4) Width.W32 Width.W64))
+
+-- a piece of a copy, loaded into a new register
+abbrev pub piece_load : ℕ → Mem → Held' → List LowInst
+piece_load n m (Held'.Gpr g) = [ Inst.Op (zext_op (width_of_piece n) g (Rm.Mem m)) ]
+piece_load n m (Held'.Xmm x) = [ Inst.Op (Op.VecLoad x m) ]
+
+-- the code of a wide operation: the lines that fill rax and rdx, and the operation on the operand
+abbrev pub rdx_code : Choice → WideOp → Size → List LowInst
+rdx_code κ WideOp.Div s = set_code κ rdx_reg (Operand.Imm 0)
+rdx_code κ WideOp.Idiv s = [ Inst.Op (Op.Cdq s) ]
+rdx_code κ WideOp.Mul s = []
+rdx_code κ WideOp.Imul s = []
+
+abbrev pub Paired : Cx → Cx → List LowInst → WideOp → Size → Operand → Operand → Type 0
+Paired c c' code o s a b =
+    (pre : List LowInst) × (p : Rm) × Placed c c' pre (width_of s) p b
+    × Noted c' (operand_regs a)
+    × IsWord c a
+    × (code ≡ pre
+          ++ (set_code (choice_now c) rax_reg a
+              ++ (rdx_code (choice_now c) o s ++ [ Inst.Op (Op.Wide o s p) ])))
+
+-- ---- the words of a call, by place
+abbrev pub PutsCode : Cx → Cx → List LowInst → At → Operand → Type 0
+PutsCode c c' code (At.Gpr n) w =
+    (code ≡ set_code (choice_now c) (record { n = n }) w) × Noted c' (operand_regs w) × IsWord c w
+PutsCode c c' code (At.Xmm n) w = HeldX c c' code (record { n = n }) w
+PutsCode c c' code (At.Stack k) w =
+    (pre : List LowInst) × (g : XReg) × Held c c' pre g w
+    × (code ≡ pre ++ [ Inst.Move (Loc.Out k) (Loc.Gpr g) ])
+
+abbrev pub TakesCode : Cx → Cx → List LowInst → At → MidReg → Type 0
+TakesCode c c' code (At.Gpr n) d = code ≡ take_gpr ((frame_of c).class d.id) d (record { n = n })
+TakesCode c c' code (At.Xmm n) d = code ≡ take_of ((frame_of c).class d.id) d (record { n = n })
+TakesCode c c' code (At.Stack k) d =
+    (g : XReg) × (g.n ≡ (out c).nregs)
+    × (code ≡ Inst.Move (Loc.Gpr g) (Loc.In k) ∷ take_gpr ((frame_of c).class d.id) d g)
+
+-- what select leaves: a selected function, swept of compares that say what the flags say
+abbrev pub SelectedThen : ℕ → (ℕ → Places) → Mid.Graph → Graph → Type 0
+SelectedThen id π G L' = (L'.id ≡ id) × (L : Graph) × Selected π G L × ((L' ≡ L) ⊎ Swept L L')
+
+abbrev pub logic_op : AluOp → Type 0
+logic_op AluOp.And = Unit {0}
+logic_op AluOp.Or = Unit {0}
+logic_op AluOp.Xor = Unit {0}
+logic_op AluOp.Add = ⊥
+logic_op AluOp.Sub = ⊥
+logic_op AluOp.Cmp = ⊥
+logic_op AluOp.Adc = ⊥
+logic_op AluOp.Sbb = ⊥
+
+abbrev pub locs_of : Locs → List Loc
+locs_of l = take l.len l.locs
+
+-- an operation that writes its destination
+abbrev pub Writing : AluOp → Type 0
+Writing AluOp.Cmp = ⊥
+Writing AluOp.Adc = ⊥
+Writing AluOp.Sbb = ⊥
+Writing AluOp.Add = Unit {0}
+Writing AluOp.Or = Unit {0}
+Writing AluOp.And = Unit {0}
+Writing AluOp.Sub = Unit {0}
+Writing AluOp.Xor = Unit {0}
+
+abbrev pub Commuting : AluOp → Type 0
+Commuting AluOp.Cmp = ⊥
+Commuting AluOp.Adc = ⊥
+Commuting AluOp.Sbb = ⊥
+Commuting AluOp.Sub = ⊥
+Commuting AluOp.Add = Unit {0}
+Commuting AluOp.Or = Unit {0}
+Commuting AluOp.And = Unit {0}
+Commuting AluOp.Xor = Unit {0}
+
+-- a piece in a register of its own
+abbrev pub NewHeld : Cx → Cx → Held' → Type 0
+NewHeld c c' (Held'.Gpr g) = (g.n ≡ (out c).nregs) × (g.n < (out c').nregs)
+NewHeld c c' (Held'.Xmm x) = (x.n ≡ (out c).nxmms) × (x.n < (out c').nxmms)
+
+-- a piece of 16 bytes goes by a vector register, and any other by a general one
+abbrev pub HeldBytes : ℕ → Held' → Type 0
+HeldBytes n (Held'.Gpr g) = n ≢ 16
+HeldBytes n (Held'.Xmm x) = n ≡ 16
+
+-- ---- what the callers of the rows and tables must show
+abbrev pub RmBelow : Cx → Rm → Type 0
+RmBelow c p = (q : ℕ) → Passes (rm_names p q) → q < (out c).nregs
+
+abbrev pub float_width : Float → MirWidth
+float_width Float.F32 = w32
+float_width Float.F64 = w64
+
+-- the tables of the pass have their sizes
+pub record ScratchSized (s : Scratch) : Type 0 where
+  pub walk : Walk.ScratchSized s.walk
+  pub flags : FlagsSized s.flags

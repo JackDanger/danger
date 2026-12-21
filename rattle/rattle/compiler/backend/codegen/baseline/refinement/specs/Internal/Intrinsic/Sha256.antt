@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/vector/sha256.rt` emits.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌
+from Rattle.assembler.specs.Assembler use ForEach, Fragment, Is, Nothing, ◌▹◌
+from Rattle.x64_refinement.specs.Instructions use
+    Add, Address, Alu, AluOp, And, Bits32, Load, Mov, Or, R8, R9, Rax, Rbp, Rcx, Rdx, Reg, Register,
+    ShiftImm, Shl, Shr, Store, Xor
+from Rattle.x64_refinement.specs.Internal.Codegen use Read, Using, Write
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, below, deeper, plus
+from RattleLanguage.Syntax use Local, Operand
+from std.Bool use Bool, cond, false, true
+
+abbrev pub word_in : (words : Address) (index : ℕ) → Address
+word_in words index = plus words (index * 4)
+
+abbrev pub Start : (from : Address) → Fragment
+Start from = Is (Load Rax Bits32 from)
+
+abbrev pub Apply : AluOp → (from : Address) → Fragment
+Apply op from = Is (Load Rcx Bits32 from) ▹ Is (Alu op Rax (Reg Rcx))
+
+abbrev pub StoreSum : (to : Address) (other : Register) → Fragment
+StoreSum to other = Is (Alu Add Rax (Reg other)) ▹ Is (Store Bits32 to Rax)
+
+abbrev pub Double : (from : Address) → Fragment
+Double from =
+    Start from ▹ Is (Mov Rdx (Reg Rax)) ▹ Is (ShiftImm Shl Rdx 32) ▹ Is (Alu Or Rdx (Reg Rax))
+
+abbrev pub XorRotation : (to : Register) (amount : ℕ) → Fragment
+XorRotation to amount =
+    Is (Mov Rax (Reg Rdx)) ▹ Is (ShiftImm Shr Rax amount) ▹ Is (Alu Xor to (Reg Rax))
+
+abbrev pub Sigma :
+    (to : Register) (from : Address) (first second last : ℕ) (last_rotates : Bool) → Fragment
+Sigma to from first second last last_rotates =
+    Double from
+    ▹ Is (Mov to (Reg (cond last_rotates Rdx Rax)))
+    ▹ Is (ShiftImm Shr to last)
+    ▹ XorRotation to first
+    ▹ XorRotation to second
+
+-- ## Rounds
+
+-- The window's first word is for the new `a`, and the variables `a` to `h` follow it.
+mod _ (window : Address) where
+  abbrev pub FirstSum : (sum : Address) → Fragment
+  FirstSum sum =
+      Sigma R8 (word_in window 5) 6 11 25 true
+      ▹ Start (word_in window 6)
+      ▹ Apply Xor (word_in window 7)
+      ▹ Apply And (word_in window 5)
+      ▹ Apply Xor (word_in window 7)
+      ▹ Apply Add (word_in window 8)
+      ▹ Apply Add sum
+      ▹ Is (Alu Add R8 (Reg Rax))
+
+  abbrev pub Majority : Fragment
+  Majority =
+      Start (word_in window 1)
+      ▹ Apply And (word_in window 2)
+      ▹ Is (Mov R9 (Reg Rax))
+      ▹ Start (word_in window 1)
+      ▹ Apply Or (word_in window 2)
+      ▹ Apply And (word_in window 3)
+      ▹ Is (Alu Or Rax (Reg R9))
+
+  abbrev pub Round : (sum : Address) → Fragment
+  Round sum =
+      FirstSum sum
+      ▹ Start (word_in window 4)
+      ▹ StoreSum (word_in window 4) R8
+      ▹ Sigma R9 (word_in window 1) 2 13 22 true
+      ▹ Is (Alu Add R8 (Reg R9))
+      ▹ Majority
+      ▹ StoreSum (word_in window 0) R8
+
+abbrev pub NthRound : (variables sums : Address) (index : ℕ) → Fragment
+NthRound variables sums index = Round (word_in variables (3 - index)) (word_in sums index)
+
+-- ## The schedule
+
+-- The word that follows these sixteen.
+abbrev pub NextWord : (earlier : Address) → Fragment
+NextWord earlier =
+    Sigma R8 (word_in earlier 14) 17 19 10 false
+    ▹ Sigma R9 (word_in earlier 1) 7 18 3 false
+    ▹ Is (Alu Add R8 (Reg R9))
+    ▹ Start (word_in earlier 0)
+    ▹ Apply Add (word_in earlier 9)
+    ▹ StoreSum (word_in earlier 16) R8
+
+abbrev pub NthWord : (schedule : Address) (index : ℕ) → Fragment
+NthWord schedule index = NextWord (word_in schedule index)
+
+mod _ (plan : Plan) (depth : ℕ) (local : Local) where
+  abbrev pub RoundsCode : (state words : Operand) → Fragment
+  RoundsCode state words =
+      let first = deeper depth 48 8 in
+      let second = deeper first 16 8 in
+      Using plan first Nothing
+      ▹ Using plan second Nothing
+      ▹ Write plan (word_in (below Rbp first) 4) state
+      ▹ Write plan (below Rbp second) words
+      ▹ ForEach 4 (NthRound (below Rbp first) (below Rbp second))
+      ▹ Read plan local (below Rbp first)
+
+  abbrev pub ScheduleCode : (words : Operand) → Fragment
+  ScheduleCode words =
+      let schedule = below Rbp (deeper depth 80 8) in
+      Using plan (deeper depth 80 8) Nothing
+      ▹ Write plan schedule words
+      ▹ ForEach 4 (NthWord schedule)
+      ▹ Read plan local (word_in schedule 16)

@@ -1,0 +1,396 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Iterating over a range.
+
+mod integers;
+
+use crate::intrinsics::wrapping_add;
+use crate::iter::hints;
+use crate::ops::{Range, RangeFrom, RangeInclusive};
+
+/// A type whose values come in a row.
+pub trait Step: Copy {
+    ghost is_before_gives: { Self → Self → Bool → Type 0 };
+    ghost follows: { Self → Self → Type 0 };
+    ghost precedes: { Self → Self → Type 0 };
+    ghost rises: { Self → Self → ℕ → Self → Type 0 };
+    ghost falls: { Self → Self → ℕ → Self → Type 0 };
+    ghost rising: { specs.iter.IsStepwise is_before_gives follows rises };
+    ghost falling: { specs.iter.IsStepwise (λ a b. is_before_gives b a) precedes falls };
+    ghost ending: { specs.iter.IsRow is_before_gives follows precedes rises };
+    ghost distance: { specs.ending.Distance is_before_gives follows precedes } = {
+        specs.remaining.no_distance is_before_gives follows precedes
+    };
+
+    fn greatest() -> Self;
+
+    fn is_before(first: Self, second: Self) -> bool
+        ensures { is_before_gives first second result };
+
+    /// The next value, if `value` is before `end`.
+    fn successor(value: Self, end: Self) -> Option<Self>
+        ensures { specs.iter.StepsOnce (is_before_gives value end) (follows value) result };
+
+    fn predecessor(value: Self, start: Self) -> Option<Self>
+        ensures { specs.iter.StepsOnce (is_before_gives start value) (precedes value) result };
+
+    /// Takes `count` steps, but stops at `end`. It returns where it got to, and how many it took.
+    fn forward(value: Self, end: Self, count: usize) -> (Self, usize)
+        ensures moves { rises end value result.1 result.0 }
+        ensures at_most { result.1 ≤ count }
+        ensures stops { result.1 < count → is_before_gives result.0 end false };
+
+    fn backward(value: Self, start: Self, count: usize) -> (Self, usize)
+        ensures moves { falls start value result.1 result.0 }
+        ensures at_most { result.1 ≤ count }
+        ensures stops { result.1 < count → is_before_gives start result.0 false };
+}
+
+/// One that has no more values than `usize`.
+#[default_in_dyn]
+pub trait CountedStep: Step {
+    ghost steps_between_gives: { Self → Self → ℕ → Type 0 } = { λ _ _ _. ⊤ };
+
+    /// It is 0 unless `start` is before `end`.
+    fn steps_between(start: Self, end: Self) -> usize
+        ensures { steps_between_gives start end result };
+}
+
+fn hint_between<T: Step>(start: T, end: T) -> (usize, Option<usize>) {
+    let (reached, count) = T::forward(start, end, !0);
+    if T::is_before(reached, end) { hints::endless() } else { hints::exactly(count) }
+}
+
+fn has_none<T: Step>(range: &RangeInclusive<T>) -> bool
+    ensures yes {
+        result ≡ true → (range.now.is_exhausted ≡ true) ⊎ T-Step.is_before_gives range.now.end range.now.start true
+    }
+    ensures no {
+        result ≡ false → (range.now.is_exhausted ≡ false) × T-Step.is_before_gives range.now.end range.now.start false
+    }
+{
+    range.is_exhausted || T::is_before(range.end, range.start)
+}
+
+impl<T: Step> Iterator for Range<T> {
+    type Item = T;
+
+    ghost next_gives = {
+        specs.iter.Lifted λ before it after.
+            specs.iter.CountsUp T-Step.is_before_gives T-Step.follows
+                before.start before.end it after.start after.end
+    };
+    ghost remaining = {
+        specs.remaining.counting_up T-Step.distance (λ it. it.start) (λ it. it.end)
+    };
+
+    fn next(&mut self) -> Option<T> {
+        let value = self.start;
+        self.start = T::successor(value, self.end)?;
+        Some(value)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        hint_between(self.start, self.end)
+    }
+
+    fn nth(&mut self, index: usize) -> Option<T> {
+        let (reached, passed) = T::forward(self.start, self.end, index);
+        self.start = reached;
+        if passed < index {
+            return None;
+        }
+        self.next()
+    }
+
+    /// Panics if that doesn't fit.
+    #[partial]
+    fn count(self) -> usize {
+        let (reached, count) = T::forward(self.start, self.end, !0);
+        let has_more = T::is_before(reached, self.end);
+        if has_more {
+            abort();
+        }
+        count
+    }
+
+    fn last(self) -> Option<T> {
+        T::predecessor(self.end, self.start)
+    }
+}
+
+impl<T: Step> DoubleEndedIterator for Range<T> {
+    ghost next_back_gives = {
+        specs.iter.Lifted λ before it after.
+            specs.iter.CountsDown T-Step.is_before_gives T-Step.precedes
+                before.start before.end it after.start after.end
+    };
+    ghost remaining_back = {
+        specs.remaining.counting_down T-Step.distance (λ it. it.start) (λ it. it.end)
+    };
+
+    fn next_back(&mut self) -> Option<T> {
+        self.end = T::predecessor(self.end, self.start)?;
+        Some(self.end)
+    }
+
+    fn nth_back(&mut self, index: usize) -> Option<T> {
+        let (reached, passed) = T::backward(self.end, self.start, index);
+        self.end = reached;
+        if passed < index {
+            return None;
+        }
+        self.next_back()
+    }
+}
+
+impl<T: CountedStep> ExactSizeIterator for Range<T> {
+    ghost len_gives = { λ it. T-CountedStep.steps_between_gives it.start it.end };
+
+    fn len(&self) -> usize {
+        T::steps_between(self.start, self.end)
+    }
+}
+
+/// `next` and `next_back` test the flag in each arm, after the step. So the optimizer sees that the flag stays clear
+/// until the last turn, and can run the turns before it as a counted loop, as for `..`.
+impl<T: Step> Iterator for RangeInclusive<T> {
+    type Item = T;
+
+    ghost next_gives = {
+        specs.iter.Lifted λ before it after.
+            specs.iter.CountsThrough T-Step.is_before_gives T-Step.follows
+                before.start before.end before.is_exhausted it after.start after.end after.is_exhausted
+    };
+    ghost remaining = {
+        specs.remaining.counting_through T-Step.distance
+            (λ it. it.start) (λ it. it.end) (λ it. it.is_exhausted)
+    };
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        let start = self.start;
+        let end = self.end;
+        if T::is_before(end, start) {
+            return None;
+        }
+
+        if let Some(next) = T::successor(start, end) {
+            if self.is_exhausted {
+                return None;
+            }
+            self.start = next;
+        } else if self.is_exhausted {
+            return None;
+        } else {
+            self.is_exhausted = true;
+        }
+        Some(start)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        if self.is_exhausted || T::is_before(self.end, self.start) {
+            return hints::exactly(0);
+        }
+        hints::sum(hint_between(self.start, self.end), hints::exactly(1))
+    }
+
+    fn nth(&mut self, index: usize) -> Option<T> {
+        if self.is_exhausted {
+            return None;
+        }
+
+        let (reached, passed) = T::forward(self.start, self.end, index);
+        self.start = reached;
+        if passed < index {
+            self.is_exhausted = !T::is_before(self.end, reached);
+            return None;
+        }
+        self.next()
+    }
+
+    /// Panics if that doesn't fit.
+    #[partial]
+    fn count(self) -> usize {
+        let is_empty = has_none(&self);
+        if is_empty {
+            return 0;
+        }
+
+        let most = !0;
+        let jump = T::forward(self.start, self.end, most);
+        let steps = jump.1;
+        if most <= steps {
+            abort();
+        }
+        let count = steps + 1;
+        count
+    }
+
+    fn last(self) -> Option<T> {
+        let is_empty = has_none(&self);
+        if is_empty {
+            return None;
+        }
+        Some(self.end)
+    }
+}
+
+impl<T: Step> DoubleEndedIterator for RangeInclusive<T> {
+    ghost next_back_gives = {
+        specs.iter.Lifted λ before it after.
+            specs.iter.CountsThrough (λ a b. T-Step.is_before_gives b a) T-Step.precedes
+                before.end before.start before.is_exhausted it after.end after.start after.is_exhausted
+    };
+    ghost remaining_back = {
+        specs.remaining.counting_back_through T-Step.distance
+            (λ it. it.start) (λ it. it.end) (λ it. it.is_exhausted)
+    };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        let start = self.start;
+        let end = self.end;
+        if T::is_before(end, start) {
+            return None;
+        }
+
+        if let Some(next) = T::predecessor(end, start) {
+            if self.is_exhausted {
+                return None;
+            }
+            self.end = next;
+        } else if self.is_exhausted {
+            return None;
+        } else {
+            self.is_exhausted = true;
+        }
+        Some(end)
+    }
+
+    fn nth_back(&mut self, index: usize) -> Option<T> {
+        if self.is_exhausted {
+            return None;
+        }
+
+        let (reached, passed) = T::backward(self.end, self.start, index);
+        self.end = reached;
+        if passed < index {
+            self.is_exhausted = !T::is_before(reached, self.start);
+            return None;
+        }
+        self.next_back()
+    }
+}
+
+/// It panics instead of yielding the type's last value.
+impl<T: Step> Iterator for RangeFrom<T> {
+    type Item = T;
+
+    ghost next_gives = {
+        specs.iter.Lifted λ before it after.
+            specs.iter.CountsOn T-Step.follows before.start it after.start
+    };
+
+    #[partial]
+    fn next(&mut self) -> Option<T> {
+        let value = self.start;
+        let Some(next) = T::successor(value, T::greatest()) else { abort() };
+        self.start = next;
+        Some(value)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        hints::endless()
+    }
+
+    #[partial]
+    fn nth(&mut self, index: usize) -> Option<T> {
+        let (reached, passed) = T::forward(self.start, T::greatest(), index);
+        if passed < index {
+            abort();
+        }
+        self.start = reached;
+        self.next()
+    }
+}
+
+/// It skips the surrogates.
+impl Step for char {
+    ghost is_before_gives = { specs.row.ComparesChars };
+    ghost follows = { specs.row.FollowsChar };
+    ghost precedes = { specs.row.PrecedesChar };
+    ghost rises = { specs.row.RisesChars };
+    ghost falls = { specs.row.FallsChars };
+
+    fn greatest() -> char {
+        char::MAX
+    }
+
+    #[inline]
+    fn is_before(first: char, second: char) -> bool {
+        first < second
+    }
+
+    #[inline]
+    fn successor(value: char, end: char) -> Option<char> {
+        if value < end { Some(char_at(place_of(value) + 1)) } else { None }
+    }
+
+    #[inline]
+    fn predecessor(value: char, start: char) -> Option<char> {
+        if start < value { Some(char_at(place_of(value) - 1)) } else { None }
+    }
+
+    fn forward(value: char, end: char, count: usize) -> (char, usize) {
+        let (place, taken) = u32::forward(place_of(value), place_of(end), count);
+        (char_at(place), taken)
+    }
+
+    fn backward(value: char, start: char, count: usize) -> (char, usize) {
+        let (place, taken) = u32::backward(place_of(value), place_of(start), count);
+        (char_at(place), taken)
+    }
+}
+
+const FIRST_SURROGATE: u32 = 0xd800;
+const SURROGATES: u32 = 0x800;
+
+/// How many characters come before it.
+#[inline]
+fn place_of(value: char) -> u32
+    ensures is { result ≡ specs.row.place value }
+    ensures inside { result < 0x10_f800 }
+{
+    let code = value as u32;
+    if code < FIRST_SURROGATE { code } else { code - SURROGATES }
+}
+
+#[inline]
+fn char_at(place: u32) -> char
+    requires { place < 0x10_f800 }
+    ensures { specs.row.place result ≡ place }
+{
+    let code = if place < FIRST_SURROGATE { place } else { place + SURROGATES };
+    unsafe { char::from_u32_unchecked(code) }
+}
+
+/// The length of a wider type's inclusive range may not fit a `usize` on every target.
+macro_rules! counted_inclusive {
+    ($($integer:ident)*: $counts:path) => {$(
+        impl ExactSizeIterator for RangeInclusive<$integer> {
+            ghost len_gives = { λ it. $counts it.start it.end it.is_exhausted };
+
+            fn len(&self) -> usize {
+                if self.is_exhausted || self.end < self.start {
+                    return 0;
+                }
+                wrapping_add(<$integer>::steps_between(self.start, self.end), 1)
+            }
+        }
+    )*};
+}
+
+counted_inclusive!(u8 u16: specs::Traits::Iterator::CountsInclusive);
+counted_inclusive!(i8 i16: specs::Traits::Iterator::CountsInclusiveSigned);

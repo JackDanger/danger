@@ -1,0 +1,18 @@
+# The findings of `crates/antt-elab/src/elab/forms/omega.rs`
+
+*Made by `tools/codes-page/codes.py --write` from the declarations in the sources. `devloop.sh` fails if they differ, so do not edit it by hand.*
+
+What `omega`'s own code finds.
+What the columns are: `README.md`.
+
+| Code | Variant | Kind, class | What was found | Fields |
+|---|---|---|---|---|
+| `omega-entry-is-not-read` | `EntryIsNotRead` | `TacticRefused`, `EntryUnusable` | An entry of the list that is no part of the kit, and is neither read as a fact nor as a rule. The name of a definition is told beside the call's own refusal, unless a term is unread too. | `entry: Quoted`; `its_type: ShownTerm`; `fields: NotLookedInto` |
+| `omega-goal-does-not-follow` | `GoalDoesNotFollow` | `TacticRefused`, `NothingFound` | The goal does not follow from what was read: all of that holds, and the goal fails, at these values of the atoms. `fails_at`: Atoms with their values: all of them, if there are few enough; else the first so many that are not 0. `atoms`: how many atoms there are, but for the monomials that the reading writes for itself. `at_zero`: how many of them are at 0. `closed`: The goal, unfolded as far as its statement, if no atom was read and it is short. Left out for `search` and for a tried call. `untied`: An atom that names a variable which is an atom too, so that the values may be no real counterexample. Left out likewise. | `fails_at: Vec<AtomAt>`; `atoms: usize`; `at_zero: usize`; `closed: Option<ShownTerm>`; `untied: Option<Box<Untied>>`; `read: Box<Reading>` |
+| `omega-goal-has-too-many-parts` | `GoalHasTooManyParts` | `TacticRefused`, `BoundMet` | The goal has more than `parts` parts, and from there on the call has taken more than `steps` steps. | `parts: u32`; `steps: u64` |
+| `omega-goal-is-not-determined` | `GoalIsNotDetermined` | `CannotInfer`, `NotDeterminedYet` | The goal is not determined yet. The elaborator's own refusal says which unknown is open. | `refusal: HeldMessage` |
+| `omega-goal-is-not-read` | `GoalIsNotRead` | `TacticRefused`, `CallIllFormed` | The goal, or a part of it, is none of the forms that `omega` reads. `way`: the way to the part; empty of the whole goal. `computes_to`: its head form, where that prints otherwise than the part itself. `is`: what it is by its head form, where `omega` can say. `whole_is`: of a part: what kind of type the whole goal is. `stand_ins`: the variables in those two prints that stand for proofs of earlier parts. | `way: Vec<WayStep>`; `shown: ShownTerm`; `computes_to: Option<ShownTerm>`; `is: Option<Box<NotRead>>`; `whole_is: Option<Box<KindOfType>>`; `stand_ins: Vec<StandsIn>` |
+| `omega-has-no-kit` | `NoKit` | `TacticRefused`, `CallIllFormed` | The call does not have the theorems of the `nat` extension, from which `omega` builds its proofs. `add`: the `use` line that brings them. | `add: Box<Import>` |
+| `omega-mark-on-an-entry` | `MarkOnAnEntry` | `TacticRefused`, `EntryUnusable` | The mark `←` stands on an entry: `omega` takes a fact either way round. | `entry: Quoted` |
+| `omega-reading-stopped` | `ReadingStopped` | `TacticRefused`, `BoundMet` | The reading of the goal and the hypotheses met a bound. `part`: the part of the goal that was to be proved, if it is not the whole. `turned`: what a listed rule has turned the goal, or that part, into. (No word says it. The counts of what was read are not kept: a reading that stopped has not counted.) | `met: Bound`; `part: Option<Box<PartOfTheGoal>>`; `turned: Option<ShownTerm>` |
+| `omega-solving-stopped` | `SolvingStopped` | `TacticRefused`, `BoundMet` | To decide whether all that was read can hold while the goal fails took more steps than one question to the solver may take. | `most: u64`; `read: Box<Reading>` |

@@ -1,0 +1,313 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rows that are alike compute alike, in frames over the same declarations.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Rattle.specializer_rules.specs.Alike use
+    Agrees, AreBound, Arrives, IsFolded, IsLikeRow, SameBits, SameTerm, Stands, has_place,
+    reads_term, reads_type
+from Rattle.specializer_rules.specs.Building use has_list
+from RattleDenotation.Context use Action, Context, concrete, performs, with_layout
+from RattleDenotation.Expressions use
+    Locals, evaluate, needed_align, read, read_as, store_action, with_place
+from RattleDenotation.Operations use on_memory
+from RattleLanguage.MemoryOp use store
+from RattleLanguage.Options use bind, traverse
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Operand, Place, Rvalue, Ty
+from RattleLanguage.Value use unit
+from RattleMirOptimizer.Proofs.Locals.Operands use layout_at_most
+from RattleMirOptimizer.Proofs.Locals.Partial use
+    AtMost, at_most_bind, at_most_equal, at_most_first, at_most_refl, at_most_trans
+from RattleMirOptimizer.Proofs.Locals.Places use next_at_most
+from RattleSpecializer.Code use Constant, Instruction, Op, constant_at, reads_a, reads_b
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use
+    AreOperands, Computes, Each, Frame, IsOperand, IsType, PointsTo, Steps, aligned_as, at,
+    by_folding, by_pointer, of_constant, of_position, stored_to, to_element, to_field, to_further
+from native.Bool use eqb, ltb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub beside : (new other : Frame) → Frame
+beside new other = record other {
+  context = record new.context { environment = other.context.environment };
+}
+
+pub over_one_program : (new old : Frame) (P : Frame → Type 0)
+    → new.context.declarations ≡ old.context.declarations
+    → P (beside new old)
+    → P old
+over_one_program _ old P =
+    subst λ declarations.
+      P (record old { context = record old.context { declarations = declarations } })
+
+pub not_folded :
+    {it : Frame} {value : ℕ} {a : Operand} → IsOperand it value a → ¬ (IsFolded it value)
+not_folded (of_position _ kept) folded = false≢true (sym kept ∙ folded.1)
+not_folded {it} {value} (of_constant own _ found _) folded =
+    none-ne-some own (rw ((ltb-eq-true_iff value (2 ^ 31)).1 folded.0) at found)
+
+mutual
+  pub is_aligned : {it : Frame} {value term : ℕ} {place : Place}
+      → PointsTo it value term place
+      → needed_align place ≡ λ align. align
+  is_aligned (by_pointer _ _) = refl
+  is_aligned (by_folding _ _ step _) = step_is_aligned step
+
+  pub step_is_aligned : {it : Frame} {step : Instruction} {place : Place}
+      → Steps it step place
+      → needed_align place ≡ λ align. align
+  step_is_aligned (to_field _ base) = is_aligned base
+  step_is_aligned (to_element _ base _) = is_aligned base
+  step_is_aligned (to_further _ base _) = is_aligned base
+
+-- A store, with this in place of the alignment that its place needs.
+abbrev storing : Context → Locals → Place → Operand → (nans : ℕ) (align : ℕ → ℕ) → Option Action
+storing context l place source nans align = with_place context l place λ pointer ty.
+    with_layout context ty λ layout.
+      bind (bind (read context l source) (layout.encode nans)) λ bytes.
+        performs (on_memory (store pointer layout.size (align layout.align) bytes)) λ _. some unit
+
+mod _ (new other : Frame) where
+  abbrev old : Frame
+  old = beside new other
+
+  pub like_type : (term own : ℕ) (a b : Ty)
+      → SameTerm new old term own
+      → IsType new term a
+      → IsType old own b
+      → concrete old.context b ≡ concrete new.context a
+  like_type _ _ _ _ same (x, p, q, _, _) (y, r, s, _, _) = s ∙ sym (same y r) ∙ p ∙ sym q
+
+  mod _ (l m : Locals) where
+    each_read : (values owns : List ℕ) (news olds : List Operand)
+        → Each (Agrees new old l m) values owns
+        → Each (IsOperand new) values news
+        → Each (IsOperand old) owns olds
+        → AtMost (traverse (read old.context m) olds) (traverse (read new.context l) news)
+    each_read [] [] [] [] _ _ _ = at_most_refl
+    each_read (_ ∷ values) (_ ∷ owns) (a ∷ news) (b ∷ olds) agree p q =
+        at_most_bind (agree.0.reads a b p.0 q.0)
+          λ _. at_most_first _ (each_read values owns news olds agree.1 p.1 q.1)
+    each_read (_ ∷ _) [] _ _ never _ _ = absurd never
+    each_read [] (_ ∷ _) _ _ never _ _ = absurd never
+    each_read [] [] (_ ∷ _) _ _ never _ = absurd never
+    each_read [] [] [] (_ ∷ _) _ _ never = absurd never
+    each_read (_ ∷ _) (_ ∷ _) [] _ _ never _ = absurd never
+    each_read (_ ∷ _) (_ ∷ _) (_ ∷ _) [] _ _ never = absurd never
+
+    typed_read : (s t : Ty) (a b : Operand)
+        → concrete old.context t ≡ concrete new.context s
+        → AtMost (read old.context m b) (read new.context l a)
+        → AtMost (read_as old.context m t b) (read_as new.context l s a)
+    typed_read _ _ _ _ same reads = at_most_bind reads λ _. at_most_equal (rw same refl)
+
+    base_arrives : {value own term ty : ℕ} {p q : Place}
+        → PointsTo new value term p
+        → PointsTo old own ty q
+        → Stands new old value own
+        → Agrees new old l m value own
+        → (¬ (IsFolded old own) → SameTerm new old term ty)
+        → Arrives new old l m p q
+    base_arrives (by_pointer {term = term} {pointer = a} {ty = s} x is)
+          (by_pointer {term = ty} {pointer = b} {ty = t} y also) _ agrees same =
+        record {
+          leads = λ _.
+              at_most_bind (at_most_first _ (agrees.reads a b x y))
+                λ _. at_most_equal (rw (like_type term ty s t (same (not_folded y)) is also) refl);
+        }
+    base_arrives (by_folding small folds _ _) (by_pointer {pointer = b} y _) stands _ _ =
+        absurd (not_folded (stands.operand b y).1 (small, folds))
+    base_arrives (by_pointer x _) (by_folding small folds _ _) stands _ _ =
+        absurd (not_folded x (stands.folded (small, folds)).0)
+    base_arrives (by_folding _ _ x _) (by_folding small folds y _) _ agrees _ =
+        agrees.arrives _ _ (small, folds) x y
+
+    mod _ {row own : Instruction} (like : IsLikeRow new old row own)
+        (stands : AreBound new old (Stands new old) row own)
+        (agree : AreBound new old (Agrees new old l m) row own) where
+      pub by_base : (op : Op) {p q : Place}
+          → own.op ≡ op
+          → (has_place op ≡ true) × (reads_a op ≡ true)
+          → PointsTo new row.a row.c p
+          → PointsTo old own.a own.c q
+          → Arrives new old l m p q
+      by_base _ is (placed, reads) x y =
+          let first = ap reads_a is ∙ reads in
+          base_arrives x y (stands.first first) (agree.first first)
+            (like.base (ap has_place is ∙ placed)).1
+
+      first_read : (op : Op) (a b : Operand)
+          → own.op ≡ op
+          → reads_a op ≡ true
+          → IsOperand new row.a a
+          → IsOperand old own.a b
+          → AtMost (read old.context m b) (read new.context l a)
+      first_read _ a b is reads = (agree.first (ap reads_a is ∙ reads)).reads a b
+
+      second_read : (op : Op) (a b : Operand)
+          → own.op ≡ op
+          → reads_b op ≡ true
+          → IsOperand new row.b a
+          → IsOperand old own.b b
+          → AtMost (read old.context m b) (read new.context l a)
+      second_read _ a b is reads = (agree.second (ap reads_b is ∙ reads)).reads a b
+
+      pub step_arrives : {p q : Place} → Steps new row p → Steps old own q → Arrives new old l m p q
+      step_arrives (to_field _ x) (to_field is y) = record {
+        leads = λ next. rw (like.key (inr is)) ((by_base Op.field is (refl, refl) x y).leads _);
+      }
+      step_arrives (to_element {index = a} _ x i) (to_element {index = b} is y j) = record {
+        leads = λ next.
+            at_most_bind (at_most_first _ (second_read Op.element a b is refl i j))
+              λ _. (by_base Op.element is (refl, refl) x y).leads _;
+      }
+      step_arrives (to_further {count = a} _ x i) (to_further {count = b} is y j) = record {
+        leads = λ next.
+            at_most_bind (at_most_first _ (second_read Op.further a b is refl i j))
+              λ _. (by_base Op.further is (refl, refl) x y).leads _;
+      }
+      step_arrives (to_field p _) (to_element q _ _) = absurd (cc only (p, q, like.op))
+      step_arrives (to_field p _) (to_further q _ _) = absurd (cc only (p, q, like.op))
+      step_arrives (to_element p _ _) (to_field q _) = absurd (cc only (p, q, like.op))
+      step_arrives (to_element p _ _) (to_further q _ _) = absurd (cc only (p, q, like.op))
+      step_arrives (to_further p _ _) (to_field q _) = absurd (cc only (p, q, like.op))
+      step_arrives (to_further p _ _) (to_element q _ _) = absurd (cc only (p, q, like.op))
+
+      pub list_read : (news olds : List Operand)
+          → has_list own.op ≡ true
+          → AreOperands new row.a row.b news
+          → AreOperands old own.a own.b olds
+          → AtMost (traverse (read old.context m) olds) (traverse (read new.context l) news)
+      list_read news olds listed x y = each_read _ _ news olds (agree.list listed).1 x.1 y.1
+
+      term_of : (op : Op) (s t : Ty)
+          → own.op ≡ op
+          → reads_term op ≡ true
+          → IsType new row.c s
+          → IsType old own.c t
+          → concrete old.context t ≡ concrete new.context s
+      term_of _ s t is reads = like_type row.c own.c s t (like.term (ap reads_term is ∙ reads))
+
+      type_of : (op : Op) (s t : Ty)
+          → own.op ≡ op
+          → reads_type op ≡ true
+          → IsType new row.ty s
+          → IsType old own.ty t
+          → concrete old.context t ≡ concrete new.context s
+      type_of _ s t is reads = like_type row.ty own.ty s t (like.ty (ap reads_type is ∙ reads))
+
+      both : {e f e' f' : Rvalue}
+          → e ≡ e'
+          → f ≡ f'
+          → AtMost (evaluate old.context m f') (evaluate new.context l e')
+          → AtMost (evaluate old.context m f) (evaluate new.context l e)
+      both p q it = rw (p, q) it
+
+      same_bits : (value mine : ℕ) (a b : Constant)
+          → SameBits new old value mine
+          → constant_at new.store value ≡ some a
+          → constant_at old.store mine ≡ some b
+          → b.bits ≡ a.bits
+      same_bits _ _ a b same p q =
+          let (found, r, bits) = same b q in
+          sym bits ∙ ap (λ (it : Constant). it.bits) (some-injective found a (sym r ∙ p))
+
+      pub computes_alike : (op : Op) (e f : Rvalue)
+          → own.op ≡ op
+          → ¬ (op ≡ Op.get)
+          → Computes new row op e
+          → Computes old own op f
+          → AtMost (evaluate old.context m f) (evaluate new.context l e)
+      computes_alike Op.literal _ _ is _ (s, x, a, b, p, q, same) (t, y, c, d, u, v, also) =
+          both same also (
+            at_most_equal (
+              rw (type_of Op.literal s t is refl x y, same_bits _ _ a c (like.bits is).0 p u,
+                  same_bits _ _ b d (like.bits is).1 q v)
+                refl))
+      computes_alike Op.size_of _ _ is _ (s, x, same) (t, y, also) =
+          both same also (at_most_equal (rw (term_of Op.size_of s t is refl x y) refl))
+      computes_alike Op.align_of _ _ is _ (s, x, same) (t, y, also) =
+          both same also (at_most_equal (rw (term_of Op.align_of s t is refl x y) refl))
+      computes_alike Op.const_value _ _ is _ (_, (a, p, q), same) (_, (b, u, v), also) =
+          let equal = sym (like.term (ap reads_term is) b u) ∙ p in
+          both same also (at_most_equal (rw (q, v ∙ equal) refl))
+      computes_alike Op.get _ _ _ never _ _ = absurd (never refl)
+      computes_alike (Op.unary it) _ _ is _ (s, a, x, i, same) (t, b, y, j, also) = both same also (
+          at_most_first _ (
+            at_most_first _ (
+              typed_read s t a b (term_of (Op.unary it) s t is refl x y)
+                (first_read (Op.unary it) a b is refl i j))))
+      computes_alike (Op.binary it) _ _ is _ (c, k, (s, a, x, i, same)) (d, n, (t, b, y, j, also)) =
+          both same also (
+            at_most_bind
+              (typed_read s t a b (term_of (Op.binary it) s t is refl x y)
+                (first_read (Op.binary it) a b is refl i j))
+              λ _. at_most_first _ (second_read (Op.binary it) c d is refl k n))
+      computes_alike Op.cast _ _ is _ (u, k, (s, a, x, i, same)) (v, n, (t, b, y, j, also)) =
+          both same also (
+            at_most_first _ (
+              at_most_bind
+                (typed_read s t a b (term_of Op.cast s t is refl x y)
+                  (first_read Op.cast a b is refl i j))
+                λ _. at_most_equal (rw (type_of Op.cast u v is refl k n) refl)))
+      computes_alike Op.truncating_cast _ _ is _ (u, k, (s, a, x, i, same))
+            (v, n, (t, b, y, j, also)) =
+          both same also (
+            at_most_first _ (
+              at_most_bind
+                (typed_read s t a b (term_of Op.truncating_cast s t is refl x y)
+                  (first_read Op.truncating_cast a b is refl i j))
+                λ _. at_most_equal (rw (type_of Op.truncating_cast u v is refl k n) refl)))
+      computes_alike Op.addr _ _ is _ (a, i, same) (b, j, also) =
+          both same also (at_most_first _ (at_most_first _ (first_read Op.addr a b is refl i j)))
+      computes_alike Op.with_addr _ _ is _ (c, k, (a, i, same)) (d, n, (b, j, also)) =
+          both same also (
+            at_most_first _ (
+              at_most_bind (first_read Op.with_addr a b is refl i j)
+                λ _. at_most_first _ (at_most_first _ (second_read Op.with_addr c d is refl k n))))
+      computes_alike Op.construct _ _ is _ (s, news, x, i, same) (t, olds, y, j, also) =
+          both same also (
+            at_most_bind (at_most_equal (type_of Op.construct s t is refl x y)) λ _.
+              rw (like.variant is) (at_most_first _ (list_read news olds (ap has_list is) i j)))
+      computes_alike Op.extract _ _ is _ (a, i, same) (b, j, also) =
+          both same also
+            (rw (like.key (inl is)) (at_most_first _ (first_read Op.extract a b is refl i j)))
+      computes_alike Op.variant_of _ _ is _ (a, i, same) (b, j, also) =
+          both same also (at_most_first _ (first_read Op.variant_of a b is refl i j))
+      computes_alike Op.load _ _ is _ (_, x, same) (_, y, also) =
+          both same also
+            (rw (is_aligned x, is_aligned y) ((by_base Op.load is (refl, refl) x y).leads _))
+      computes_alike Op.variant_at _ _ is _ (_, x, same) (_, y, also) =
+          both same also
+            (rw (is_aligned x, is_aligned y) ((by_base Op.variant_at is (refl, refl) x y).leads _))
+      computes_alike _ _ _ _ _ never _ = absurd never
+
+      pub stores_alike : {p q : Place} {a b : Operand} (nans : ℕ)
+          → own.op ≡ Op.store
+          → PointsTo new row.a row.c p × IsOperand new row.b a
+          → PointsTo old own.a own.c q × IsOperand old own.b b
+          → AtMost
+              (store_action old.context m (stored_to own q) b nans)
+              (store_action new.context l (stored_to row p) a nans)
+      stores_alike {p} {q} {a} {b} nans is (x, i) (y, j) =
+          rw (like.alignment is) (by_alignment (eqb own.ty 0))
+        where
+          at_this : (align : ℕ → ℕ)
+              → AtMost (storing old.context m q b nans align) (storing new.context l p a nans align)
+          at_this _ = at_most_trans ((by_base Op.store is (refl, refl) x y).leads _) (
+              next_at_most new.context l p _ _ λ _ ty.
+                layout_at_most new.context ty _ _
+                  λ _. at_most_first _ (at_most_first _ (second_read Op.store a b is refl i j)))
+
+          by_alignment : (kind : Bool)
+              → AtMost
+                  (store_action old.context m (aligned_as kind q) b nans)
+                  (store_action new.context l (aligned_as kind p) a nans)
+          by_alignment true = rw (is_aligned x, is_aligned y) (at_this λ align. align)
+          by_alignment false = at_this λ _. 1

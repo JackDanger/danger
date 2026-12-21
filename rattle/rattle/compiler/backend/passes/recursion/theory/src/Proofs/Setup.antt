@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the proofs share: one call of a turned function, and how its two versions are compared.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleDenotation.Denotation use Flow, can_start, context_of, exiting, normally, returning
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Options use any, bind, is_some
+from RattleLanguage.Syntax use Function, FunctionId, Local, Operand, Ty, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMirOptimizer.Proofs.Copying.Guarded use Guarded
+from RattleMirOptimizer.Proofs.Refinement.Relation use
+    Code, ProgramSetting, Same, Setting, for_calls
+from RattleMirOptimizer.Proofs.Renaming use Kept
+from RattleRecursion.Owed use
+    Ending, Held, Holds, Join, Owed, earlier, joined, joined_with, just_result, result, type_of,
+    wrapping_form
+from RattleRecursion.Turning use Scope, can_join
+from RattleTrees.Node use fault, op
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, true
+from std.List use List, [], ◌++◌
+from std.Logic use inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Calls, and requests for tables, stay as they are.
+abbrev pub whole : Program → ProgramSetting
+whole source = record {
+  source = source;
+  leeway = record { Replaces = λ _ _. ⊥; Stands = Same };
+  begins = none;
+}
+
+abbrev pub setting_of : Program → Setting
+setting_of source = for_calls (whole source)
+
+-- A function that has started, with some generic arguments.
+pub record Case : Type 0 where
+  pub source : Program
+  pub id : FunctionId
+  pub f : Function
+  pub join : Option Join
+  pub generic_args : List Concrete
+  pub context : Context
+  pub is_defined : source.functions id ≡ some f
+  pub has_context : context_of source.declarations f generic_args ≡ some context
+  pub starts : can_start context f ≡ true
+  pub joins : can_join f join ≡ true
+
+-- What a round returns, if the rest of the recursion gives `value`.
+abbrev pub total : Option Join → (so_far value : Value) → Option Value
+total (some it) so_far value = binary_value (wrapping_form it.operation) so_far value
+total none _ value = some value
+
+-- The source either leaves a statement as usual, or is at a call that the target turns.
+pub data Stop : Type 0 where
+  flows : Flow → Stop
+  calls : (arguments : List Value) (result_type : Concrete) (next : Value → Code Flow) → Stop
+
+mod _ (c : Case) where
+  abbrev pub types : List Ty
+  types = local_types c.f
+
+  abbrev pub itself : Callee
+  itself = record { id = c.id; generic_args = c.generic_args }
+
+  abbrev pub IsResult : Value → Type 0
+  IsResult value = has_type c.context value c.f.result ≡ true
+
+  -- The context and the locals' types, perhaps inside some `with_witness`.
+  pub record Within (context : Context) (all_types : List Ty) : Type 0 where
+    pub declarations : context.declarations ≡ c.context.declarations
+    pub more : List Ty
+    pub extends : all_types ≡ types ++ more
+
+  -- The target may still have values from earlier rounds, and its gatherer holds `so_far`. There
+  -- are `count` locals in scope.
+  pub record AgreeAmong (count : ℕ) (so_far : Value) (assigned : List Local) (new old : Locals)
+      : Type 0 where
+    pub carries : (x : Local) → Kept (old x) (new x)
+    pub unset : (x : Local) → count ≤ x → old x ≡ none
+    pub parameters : (x : Local) → x < length c.f.parameters → is_some (old x) ≡ true
+    pub variables :
+        (x : Local) → x < length types → any (eqb x) assigned ≡ true → is_some (old x) ≡ true
+    pub typed : (it : Join) (x : Local) (value : Value)
+        → c.join ≡ some it
+        → get_elem? types x ≡ some (type_of it.word)
+        → old x ≡ some value
+        → has_type c.context value (type_of it.word) ≡ true
+    pub gathers : (it : Join)
+        → c.join ≡ some it
+        → (new it.gatherer ≡ some so_far)
+          × (old it.gatherer ≡ none)
+          × (has_type c.context so_far (type_of it.word) ≡ true)
+
+  abbrev pub Agree : (so_far : Value) (assigned : List Local) (new old : Locals) → Type 0
+  Agree = AgreeAmong (length types)
+
+  -- ## After a call that gave `answer`, where the locals were `before`
+
+  mod _ (before : Locals) (answer : Value) where
+    abbrev pub with_earlier : Operand → Option Value
+    with_earlier other = bind (read c.context before other) λ x. total c.join x answer
+
+    abbrev pub value_of : Held → Option Value
+    value_of (earlier it) = read c.context before it
+    value_of result = some answer
+    value_of (joined other) = with_earlier other
+
+    abbrev pub Describes : Holds → Locals → Type 0
+    Describes holds locals =
+        ((x : Local) → Kept (locals x) (value_of (holds.at x)))
+        × ((it : Bool) → holds.tested ≡ some it → answer ≡ Value.bool it)
+
+    abbrev pub amount : Owed → Option Value
+    amount just_result = some answer
+    amount (joined_with other) = with_earlier other
+
+    mod _ (owed : Owed) (next : Ending) (exits : ℕ → Ending) where
+      abbrev pub LeadsTo : Flow → Type 0
+      LeadsTo (normally locals) =
+          (holds : Holds) × (next holds ≡ some owed) × Describes holds locals
+      LeadsTo (exiting depth locals) =
+          (holds : Holds) × (exits depth holds ≡ some owed) × Describes holds locals
+      LeadsTo (returning value) = IsResult value → amount owed ≡ some value
+
+      -- The code does nothing but fault, or go on to return what is owed.
+      abbrev pub Comes : Code Flow → Type 0
+      Comes code = (root code ≡ fault) ⊎ ((flow : Flow) × (code ≡ pure flow) × LeadsTo flow)
+
+  -- The gatherer has taken over what is owed.
+  abbrev pub TakesOver : (before : Locals) → Owed → (so_far later : Value) → Type 0
+  TakesOver before owed so_far later =
+      (answer value : Value)
+      → IsResult answer
+      → IsResult value
+      → amount before answer owed ≡ some value
+      → total c.join later answer ≡ total c.join so_far value
+
+  -- ## Cutting the source at the calls that are turned
+
+  abbrev pub resume : Stop → Code Flow
+  resume (flows flow) = pure flow
+  resume (calls arguments result_type next) =
+      node (op (inr (call itself arguments result_type)) next)
+
+  -- Otherwise the source is sure to fault, and the target may do so sooner.
+  abbrev pub is_good : Stop → Bool
+  is_good (flows (returning value)) = has_type c.context value c.f.result
+  is_good (flows _) = true
+  is_good (calls arguments _ _) = have_types c.context arguments c.f.parameters
+
+  pub record Restarts (scope : Scope) (so_far : Value) (new : Locals) (arguments : List Value)
+      (next : Value → Code Flow) : Type 0 where
+    pub later : Value
+    pub agree : Agree later [] new (get_elem? arguments)
+    pub before : Locals
+    pub owed : Owed
+    pub takes_over : TakesOver before owed so_far later
+    pub comes : (answer : Value)
+        → IsResult answer
+        → Comes before answer owed scope.next scope.exits (next answer)
+
+  -- `after` lists the variables that are assigned if the code is left normally.
+  abbrev pub Stops : Scope → (so_far : Value) (after : List Local) → Flow → Stop → Type 0
+  Stops _ so_far after (normally new) (flows (normally old)) = Agree so_far after new old
+  Stops scope so_far _ (exiting depth new) (flows (exiting other old)) =
+      (depth ≡ other) × Agree so_far scope.assigned new old
+  Stops _ so_far _ (returning new) (flows (returning old)) = total c.join so_far old ≡ some new
+  Stops scope so_far _ (exiting depth new) (calls arguments _ next) =
+      (depth ≡ scope.depth) × Restarts scope so_far new arguments next
+  Stops _ _ _ _ _ = ⊥
+
+  pub record Cut (scope : Scope) (after : List Local) (new old : Locals → Code Flow) : Type 1 where
+    pub first : Locals → Code Stop
+    pub splits : (locals : Locals) → old locals ≡ (first locals >>= resume)
+    pub refines : (so_far : Value) (t s : Locals)
+        → Agree so_far scope.assigned t s
+        → Guarded (setting_of c.source) is_good (Stops scope so_far after) (new t) (first s)

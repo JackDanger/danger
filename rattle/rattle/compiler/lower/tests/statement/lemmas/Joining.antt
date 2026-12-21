@@ -1,0 +1,300 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The library's three constructors meet what the statement of statics assumes of them.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.lower.specs.Statics use Joins, OnlyGives, faults, gives, overflows, reserves
+from Rattle.lower_statement_tests.specs.Initializers use
+    joins, joins_mutably, object, running, wraps
+from RattleDenotation.Context use Action, Context, as_pointer, concrete, have_types
+from RattleDenotation.Denotation use
+    Flow, aborting, check_result, context_of, denotation, goes_on, normally, or_fault, reserving,
+    returned_value, returning, run_action, run_body, run_rvalue, write
+from RattleDenotation.Expressions use Locals, evaluate, update
+from RattleDenotation.Operations use Call, Op, Room, abort
+from RattleDenotation.Program use Program
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Layout.Shapes use Field, Shape
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use ◌⨾◌
+from RattleLanguage.Types use
+    Concrete, Declarations, compare_concrete, same_type, scalar, variants_of
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleTrees.Node use fault, graft, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind-pure, bind_assoc, fault-bind, pure-bind, root-bind, root-node
+from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev Run : Type 0 → Type 0
+Run = Tree (Op ⊕ Call)
+
+record Only {A : Type 0} (tree : Run A) (Post : A → Type 0) : Type 0 where
+  then : (value : Value) (next : A → Run Value)
+      → ((a : A) → Post a → OnlyGives value (next a))
+      → OnlyGives value (tree >>= next)
+
+mod _ {A : Type 0} {Post : A → Type 0} where
+  at_once : (a : A) → Post a → Only (pure a) Post
+  at_once a post = record {
+    then = λ value next rest. subst⁻¹ (OnlyGives value) (pure-bind a next) (rest a post);
+  }
+
+  faulting : Only (node fault) Post
+  faulting = record { then = λ _ next _. faults (ap root (fault-bind next) ∙ root-node fault) }
+
+  overflowing : (never : ⊥ → Run A) → Only (node (op (inl (abort Mir.type_overflow)) never)) Post
+  overflowing never = record {
+    then = λ _ next _.
+        overflows _
+          (root-bind _ next ∙ ap (graft (λ a. root (next a)) λ u. u >>= next) (root-node _));
+  }
+
+  with_room : (needed : Bool) (room : Room) {tree : Run A}
+      → Only tree Post
+      → Only (reserving needed room tree) Post
+  with_room true room it = record {
+    then = λ value next rest.
+        reserves room _
+          (root-bind _ next ∙ ap (graft (λ a. root (next a)) λ u. u >>= next) (root-node _))
+          (it.then value next rest);
+  }
+  with_room false _ it = it
+
+  if_found : (found : Option A) → ((a : A) → found ≡ some a → Post a) → Only (or_fault found) Post
+  if_found (some a) post = at_once a (post a refl)
+  if_found none _ = faulting
+
+  in_turn : {B : Type 0} {first : Run B} {second : B → Run A}
+      → Only first (λ b. Only (second b) Post)
+      → Only (first >>= second) Post
+  in_turn {first} {second} it = record {
+    then = λ value next rest.
+        subst⁻¹ (OnlyGives value) (bind_assoc first second next)
+          (it.then value (λ b. second b >>= next) λ _ its. its.then value next rest);
+  }
+
+  unless_refused : (test : Bool) {tree : Run A}
+      → Only tree Post
+      → Only (cond test tree (aborting Mir.type_overflow)) Post
+  unless_refused true it = it
+  unless_refused false _ = overflowing _
+
+weaker : {A : Type 0} {Was Post : A → Type 0} {tree : Run A}
+    → Only tree Was
+    → ((a : A) → Was a → Post a)
+    → Only tree Post
+weaker it more = record {
+  then = λ value next rest. it.then value next λ a was. rest a (more a was);
+}
+
+acts_on : {A : Type 0} {Post : Value → Type 0} (found : Option A) (next : A → Option Action)
+    → ((a : A) → found ≡ some a → Only (run_action (next a)) Post)
+    → Only (run_action (bind found next)) Post
+acts_on (some a) _ rest = rest a refl
+acts_on none _ _ = faulting
+
+is_same : (a b : Concrete) → same_type a b ≡ true → a ≡ b
+is_same a b =
+    elim (compare_concrete a b)
+      as (λ it. elim it as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ] ≡ true → a ≡ b) [
+        | yes same ↦ λ _. same
+        | no _ ↦ λ clash. absurd (cc only clash)
+      ]
+
+abbrev Returns : Value → Flow → Type 0
+Returns value flow = returning value ≡ flow
+
+mod _ (context : Context) (types : List Mir.Ty) where
+  record Runs (body : Mir.Body) (locals : Locals) (value : Value) : Type 0 where
+    only : Only (run_body context types body locals) (Returns value)
+
+  mod _ {rest : Mir.Body} {locals : Locals} {value : Value} where
+    assigns : {x : Mir.Local} {source : Mir.Rvalue} (it : Value)
+        → Only
+            (run_rvalue context.declarations.target source (evaluate context locals source))
+            (λ found. it ≡ found)
+        → Runs rest (update locals x it) value
+        → Runs (Mir.assign x source ⨾ rest) locals value
+    assigns {x} it first later = record {
+      only = in_turn (
+          with_room _ _ (
+            in_turn (
+              weaker first λ found same.
+                let writes = write context types locals x found in
+                if_found (bind writes λ it. some (normally it)) λ flow is.
+                  let (changed, written, is_flow) =
+                    bind_found writes (λ it. some (normally it)) is in
+                  let (_, _, fits) = bind_found (get_elem? types x) _ written in
+                  let updated : update locals x found ≡ changed = (only_if_found _ _ fits).1 in
+                  rw (← some-injective (normally changed) flow is_flow, ← updated, ← same)
+                    later.only)));
+    }
+
+    returns :
+        {x : Mir.Local} → locals x ≡ some value → Runs (Mir.return (Mir.copy x) ⨾ rest) locals value
+    returns is = record { only = in_turn (rw is (at_once _ (at_once _ refl))) }
+
+abbrev GivesAggregate : Declarations → Mir.Function → List Concrete → Type 0
+GivesAggregate declarations f arguments =
+    (context : Context) (own : Concrete) (a b : Value)
+    → context_of declarations f arguments ≡ some context
+    → concrete context f.result ≡ some own
+    → Runs context (Mir.local_types f) f.body (get_elem? [ a, b ])
+        (aggregate own 0 (to_values [ a, b ]))
+
+by_body : (program : Program) (id : ℕ) (f : Mir.Function) (arguments : List Concrete) (p q : Mir.Ty)
+    → program.functions id ≡ some f
+    → f.parameters ≡ [ p, q ]
+    → GivesAggregate program.declarations f arguments
+    → Joins program (record { id = id; generic_args = arguments })
+by_body program _ f arguments p q is_there has_two runs operands result =
+    let made = aggregate result 0 (to_values operands) in
+    let whole : Only (denotation program.declarations f arguments operands result)
+        (λ it. made ≡ it) =
+      with_room true _ (
+        with_room _ _ (
+          in_turn (
+            if_found _ λ context has. unless_refused (goes_on context f operands result) (
+              in_turn (
+                if_found (check_result context f result) λ _ checked.
+                  let (own, has_own, same) = bind_found (concrete context f.result) _ checked in
+                  let is_result = is_same own result (only_if_found _ tt same).0 in
+                  in_turn (
+                    if_found _ λ locals typed.
+                      let (fits, are) =
+                        only_if_found (have_types context operands f.parameters) _ typed in
+                      let (a, b, two) = are_two context operands (rw has_two at fits) in
+                      rw (← are, ← is_result, two)
+                        (in_turn (
+                          weaker (runs context own a b has has_own).only λ _ returned.
+                            rw (← returned) (if_found _ λ _ is. (only_if_found _ _ is).1))))))))) in
+    rw is_there (
+      subst (OnlyGives made) (bind-pure _)
+        (whole.then made pure λ _ same. rw (← same) (gives (root-node _))))
+  where
+    are_two : (context : Context) (values : List Value)
+        → have_types context values [ p, q ] ≡ true
+        → (a : Value) × (b : Value) × (values ≡ [ a, b ])
+    are_two _ [ a, b ] _ = (a, b, refl)
+    are_two _ [] never = absurd (cc only never)
+    are_two _ [ _ ] never = absurd (grind only never)
+    are_two _ (_ ∷ _ ∷ _ ∷ _) never = absurd (grind only never)
+
+-- ## In any program, and at any generic arguments
+
+mod _ (program : Program) (id : ℕ) (arguments : List Concrete) where
+  pub shared_coercion_joins : (object : ℕ)
+      → program.functions id ≡ some (joins object)
+      → Joins program (record { id = id; generic_args = arguments })
+  shared_coercion_joins object is_there =
+      by_body program id _ arguments _ _ is_there refl λ _ own a b _ has_own.
+        let made = aggregate own 0 (to_values [ a, b ]) in
+        let copies = λ (it : Value). at_once {Post = λ found. it ≡ found} it refl in
+        assigns _ _ a (copies a) (
+          assigns _ _ b (copies b) (
+            assigns _ _ made (rw has_own (copies made)) (
+              assigns _ _ made (copies made) (
+                assigns _ _ made (copies made)
+                  (assigns _ _ made (copies made) (returns _ _ refl))))))
+
+  pub unique_coercion_joins : (object : ℕ)
+      → program.functions id ≡ some (joins_mutably object)
+      → Joins program (record { id = id; generic_args = arguments })
+  unique_coercion_joins object is_there =
+      by_body program id _ arguments _ _ is_there refl λ _ own a b _ has_own.
+        let made = aggregate own 0 (to_values [ a, b ]) in
+        let copies = λ (it : Value). at_once {Post = λ found. it ≡ found} it refl in
+        assigns _ _ a (copies a) (
+          assigns _ _ b (copies b) (
+            assigns _ _ made (rw has_own (copies made)) (
+              assigns _ _ b (copies b) (
+                assigns _ _ a (copies a) (
+                  assigns _ _ made (rw has_own (copies made)) (
+                    assigns _ _ b (copies b) (
+                      assigns _ _ a (copies a) (
+                        assigns _ _ made (rw has_own (copies made)) (
+                          assigns _ _ b (copies b) (
+                            assigns _ _ a (copies a) (
+                              assigns _ _ made (rw has_own (copies made))
+                                (returns _ _ refl))))))))))))
+
+  mod _ (wrapper marker tuple : ℕ) where
+    -- The tuple's `()` is where the tuple starts.
+    abbrev pub StartsWithUnit : Type 0
+    StartsWithUnit =
+        (context : Context) (own : Concrete) (shape : Shape) (field : Field)
+        → context_of program.declarations (wraps wrapper marker tuple) arguments ≡ some context
+        → concrete context (Mir.generic 4) ≡ some own
+        → shape_of context.declarations own ≡ some shape
+        → bind (get_elem? shape.variants 0) (λ fields. get_elem? fields 0) ≡ some field
+        → field.offset ≡ 0
+
+    pub wrapper_joins :
+        program.functions id ≡ some (wraps wrapper marker tuple)
+        → StartsWithUnit
+        → Joins program (record { id = id; generic_args = arguments })
+    wrapper_joins is_there at_start =
+        by_body program id _ arguments _ _ is_there refl λ context own a b has has_own.
+          let made = aggregate own 0 (to_values [ a, b ]) in
+          assigns _ _ a
+            (acts_on (as_pointer a) _ λ pointer points.
+              acts_on (concrete context (Mir.generic 4)) _ λ pair is_pair.
+                laid_out (layout_of context.declarations pair) _ (
+                  acts_on (shape_of context.declarations pair) _ λ shape has_shape.
+                    acts_on (bind (get_elem? shape.variants 0) λ fields. get_elem? fields 0) _
+                      λ field has_field.
+                        acts_on (variants_of context.declarations pair) _ λ variants _.
+                          acts_on (bind (get_elem? variants 0) λ all. get_elem? all 0) _ λ _ _.
+                            let first =
+                              at_start context pair shape field has is_pair has_shape has_field in
+                            let stays : pointer.address ≡ pointer.address + field.offset =
+                              omega only first in
+                            at_once _ (
+                              is_pointer a pointer points
+                              ∙ ap (λ n. ptr (record pointer { address = n })) stays)))
+            (assigns _ _ made (rw has_own (at_once made refl)) (returns _ _ refl))
+      where
+        is_pointer : (value : Value) (pointer : Pointer)
+            → as_pointer value ≡ some pointer
+            → value ≡ ptr pointer
+        is_pointer (ptr own) pointer is = ap ptr (some-injective own pointer is)
+        is_pointer _ pointer never = absurd (none-ne-some pointer never)
+
+        laid_out : {Post : Value → Type 0} (found : Option Layout) (next : Option Action)
+            → Only (run_action next) Post
+            → Only
+                (run_action (elim found [
+                  | some _ ↦ next
+                  | none ↦ some (op (inl (abort Mir.type_overflow)) absurd)
+                ]))
+                Post
+        laid_out (some _) _ it = it
+        laid_out none _ _ = overflowing _
+
+-- ## In the program of the samples
+
+pub library_joins : (arguments : List Concrete)
+    → Joins (running object) (record { id = 2; generic_args = arguments })
+library_joins arguments = shared_coercion_joins (running object) 2 arguments 3 refl
+
+-- MIR has this type for every function pointer.
+pub library_wraps :
+    Joins (running object) (record { id = 4; generic_args = [ scalar Mir.non_null ] })
+library_wraps =
+    wrapper_joins (running object) 4 [ scalar Mir.non_null ] 6 7 8 refl
+      λ context own shape field has is_own has_shape has_field.
+        let offset_in = λ (found : Option Context). bind found λ its.
+          bind (concrete its (Mir.generic 4)) λ ty. bind (shape_of its.declarations ty) λ it.
+            bind (bind (get_elem? it.variants 0) λ fields. get_elem? fields 0)
+              λ (first : Field). some first.offset in
+        let is_offset : offset_in (some context) ≡ some field.offset =
+          rw (is_own, has_shape, has_field) refl in
+        sym (some-injective 0 field.offset (ap offset_in has ∙ is_offset))

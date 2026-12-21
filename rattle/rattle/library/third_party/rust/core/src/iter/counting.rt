@@ -1,0 +1,325 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Adapters that go by an item's position.
+
+use crate::intrinsics::wrapping_add;
+use crate::iter::hints;
+use crate::marker::Model;
+use crate::mem::replace;
+
+#[derive(Clone, Drop)]
+pub struct Enumerate<I> {
+    pub(super) iter: I,
+    pub(super) count: usize,
+}
+
+impl<I> Model for Enumerate<I> {
+    ghost Value = { specs.iter.Enumerating I };
+    ghost Enumerate = { λ iter count. record { source = iter; count = count } };
+}
+
+impl<T, I: Iterator<Item = T>> Iterator for Enumerate<I> {
+    type Item = (usize, T);
+
+    ghost next_gives = { specs.iter.Enumerates I-Iterator.next_gives };
+    ghost remaining = { specs.remaining.enumerating I-Iterator.remaining };
+
+    #[inline]
+    fn next(&mut self) -> Option<(usize, T)>
+        total_if { (new : I) → I-Iterator.next-total_if this-call (record { old = self.old.source; new = new }) }
+        panics_only_if { (it : _) × I-Iterator.next-allows this-call it panic }
+        spec defaults {
+            record {
+              ends = λ bounds. λ _. (bounds.0).0 _;
+              panics = λ cause. inl (inl cause);
+            }
+        }
+    {
+        let item = self.iter.next()?;
+        let index = self.count;
+        self.count = wrapping_add(index, 1);
+        Some((index, item))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>)
+        total_if { (it : _) → I-Iterator.size_hint-total_if this-call it }
+        panics_only_if { (it : _) × I-Iterator.size_hint-allows this-call it panic }
+        spec defaults { record { ends = λ bounds. (bounds.0).1.0; panics = λ cause. inl (inr (inl cause)) } }
+    {
+        self.iter.size_hint()
+    }
+}
+
+impl<T, I> DoubleEndedIterator for Enumerate<I>
+where
+    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,
+{
+    ghost next_back_gives = {
+        specs.iter.EnumeratesBack I-DoubleEndedIterator.next_back_gives I-ExactSizeIterator.len_gives
+    };
+    ghost remaining_back = {
+        specs.remaining.enumerating_back I-DoubleEndedIterator.remaining_back I-ExactSizeIterator.len_gives
+    };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<(usize, T)> {
+        let item = self.iter.next_back()?;
+        Some((wrapping_add(self.count, self.iter.len()), item))
+    }
+}
+
+impl<T, I: Iterator<Item = T> + ExactSizeIterator> ExactSizeIterator for Enumerate<I> {
+    ghost len_gives = { λ it. I-ExactSizeIterator.len_gives it.source };
+
+    fn len(&self) -> usize {
+        self.iter.len()
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Take<I> {
+    pub(super) iter: I,
+    pub(super) count: usize,
+}
+
+impl<I> Model for Take<I> {
+    ghost Value = { specs.iter.Counting I };
+    ghost Take = { λ iter count. record { source = iter; count = count } };
+}
+
+impl<T, I: Iterator<Item = T>> Iterator for Take<I> {
+    type Item = T;
+
+    ghost next_gives = { specs.iter.Limits I-Iterator.next_gives };
+    ghost remaining = { specs.remaining.limiting I-Iterator.next_gives };
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        if self.count == 0 {
+            return None;
+        }
+        self.count -= 1;
+        self.iter.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        hints::lesser(self.iter.size_hint(), hints::exactly(self.count))
+    }
+}
+
+impl<T, I> DoubleEndedIterator for Take<I>
+where
+    T: Drop,
+    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,
+{
+    ghost next_back_gives = {
+        specs.iter.LimitsBack I-DoubleEndedIterator.next_back_gives I-ExactSizeIterator.len_gives
+    };
+    ghost remaining_back = {
+        specs.remaining.limiting_back I-DoubleEndedIterator.next_back_gives I-ExactSizeIterator.len_gives
+    };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        let count = self.count;
+        if count == 0 {
+            return None;
+        }
+        self.count = count - 1;
+
+        let surplus = excess(self.iter.len(), count);
+        self.iter.nth_back(surplus)
+    }
+}
+
+impl<T, I: Iterator<Item = T> + ExactSizeIterator> ExactSizeIterator for Take<I> {
+    ghost len_gives = { λ it. specs.iter.HasLenBy I-ExactSizeIterator.len_gives (λ all. min all it.count) it.source };
+
+    fn len(&self) -> usize {
+        let len = self.iter.len();
+        if len < self.count { len } else { self.count }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Skip<I> {
+    pub(crate) iter: I,
+    pub(crate) count: usize,
+}
+
+impl<I> Model for Skip<I> {
+    ghost Value = { specs.iter.Counting I };
+    ghost Skip = { λ iter count. record { source = iter; count = count } };
+}
+
+impl<T: Drop, I: Iterator<Item = T>> Skip<I> {
+    #[inline]
+    fn nth_of_rest(&mut self, index: usize) -> Option<T>
+        requires { self.old.count ≡ 0 }
+        ensures {
+            specs.iter.SkipsThenYields (specs.iter.Skips I-Iterator.next_gives) self.old index result self.new
+        }
+    {
+        self.iter.nth(index)
+    }
+}
+
+impl<T: Drop, I: Iterator<Item = T>> Iterator for Skip<I> {
+    type Item = T;
+
+    ghost next_gives = { specs.iter.Skips I-Iterator.next_gives };
+    ghost remaining = { specs.remaining.skipping I-Iterator.remaining };
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        if self.count == 0 {
+            return first(&mut self.iter);
+        }
+        self.iter.nth(replace(&mut self.count, 0))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        hints::thinned(self.iter.size_hint(), self.count, 0)
+    }
+
+    fn nth(&mut self, index: usize) -> Option<T> {
+        if self.count == 0 {
+            return self.nth_of_rest(index);
+        }
+
+        let first = Self::next(self);
+        if index == 0 {
+            return first;
+        }
+        first?;
+        let later = index - 1;
+        self.nth_of_rest(later)
+    }
+}
+
+impl<T, I> DoubleEndedIterator for Skip<I>
+where
+    T: Drop,
+    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,
+{
+    ghost next_back_gives = {
+        specs.iter.SkipsBack I-DoubleEndedIterator.next_back_gives I-ExactSizeIterator.len_gives
+    };
+    ghost remaining_back = {
+        specs.remaining.skipping_back I-DoubleEndedIterator.remaining_back I-ExactSizeIterator.len_gives
+    };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        if self.iter.len() <= self.count {
+            return None;
+        }
+        self.iter.next_back()
+    }
+}
+
+impl<T: Drop, I: Iterator<Item = T> + ExactSizeIterator> ExactSizeIterator for Skip<I> {
+    ghost len_gives = { λ it. specs.iter.HasLenBy I-ExactSizeIterator.len_gives (λ all. all - it.count) it.source };
+
+    fn len(&self) -> usize {
+        excess(self.iter.len(), self.count)
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct StepBy<I> {
+    pub(super) iter: I,
+    /// How many items it skips between two that it yields.
+    pub(super) gap: usize,
+    pub(super) has_started: bool,
+}
+
+impl<I> Model for StepBy<I> {
+    ghost Value = { specs.iter.Stepping I };
+    ghost StepBy = { λ iter gap has_started. record { source = iter; gap = gap; has_started = has_started } };
+}
+
+impl<I: ExactSizeIterator> StepBy<I> {
+    /// How many items it has yet to yield, and how many come after the last of those.
+    fn remaining(&self) -> (usize, usize)
+        ensures { specs.iter.HasSteps I-ExactSizeIterator.len_gives self.now result.0 result.1 }
+    {
+        let len = self.iter.len();
+        let from_next = excess(len, if self.has_started { self.gap } else { 0 });
+        if from_next == 0 {
+            return (0, len);
+        }
+
+        let after_next = from_next - 1;
+        if after_next <= self.gap {
+            return (1, after_next);
+        }
+        let step = self.gap + 1;
+        (wrapping_add(after_next / step, 1), after_next % step)
+    }
+}
+
+impl<T: Drop, I: Iterator<Item = T>> Iterator for StepBy<I> {
+    type Item = T;
+
+    ghost next_gives = { specs.iter.StepsBy I-Iterator.next_gives };
+    ghost remaining = { specs.remaining.stepping I-Iterator.remaining };
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        let gap = if replace(&mut self.has_started, true) { self.gap } else { 0 };
+        self.iter.nth(gap)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        hints::thinned(self.iter.size_hint(), if self.has_started { self.gap } else { 0 }, self.gap)
+    }
+}
+
+impl<T, I> DoubleEndedIterator for StepBy<I>
+where
+    T: Drop,
+    I: Iterator<Item = T> + DoubleEndedIterator + ExactSizeIterator,
+{
+    ghost next_back_gives = {
+        specs.iter.StepsBack I-DoubleEndedIterator.next_back_gives I-ExactSizeIterator.len_gives
+    };
+    ghost remaining_back = {
+        specs.remaining.stepping_back I-DoubleEndedIterator.remaining_back I-ExactSizeIterator.len_gives
+    };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        let (_, surplus) = self.remaining();
+        self.iter.nth_back(surplus)
+    }
+}
+
+impl<T: Drop, I: Iterator<Item = T> + ExactSizeIterator> ExactSizeIterator for StepBy<I> {
+    ghost len_gives = {
+        λ it len. (surplus : ℕ) × specs.iter.HasSteps I-ExactSizeIterator.len_gives it len surplus
+    };
+
+    fn len(&self) -> usize {
+        self.remaining().0
+    }
+}
+
+/// `nth(0)`, with no jump.
+#[inline]
+fn first<T, I: Iterator<Item = T>>(iter: &mut I) -> Option<T>
+    ensures { specs.iter.SkipsThenYields I-Iterator.next_gives iter.old 0 result iter.new }
+{
+    iter.next()
+}
+
+/// By how much `count` is above `limit`, or else 0.
+#[inline]
+pub(crate) fn excess(count: usize, limit: usize) -> usize
+    ensures { result ≡ count - limit }
+{
+    if count <= limit {
+        return 0;
+    }
+    count - limit
+}

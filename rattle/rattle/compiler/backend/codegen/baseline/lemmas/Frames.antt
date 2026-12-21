@@ -1,0 +1,227 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for building a frame, one local at a time.
+
+pub mod Vectors
+pub mod Spares
+pub mod Scopes
+pub mod Requiring
+pub mod Pools
+pub mod Keeping
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.types use instruction-Register as Register
+from Rattle.mir.specs.Items use enter
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemEntry use Entry
+from Rattle.mir.types use item-Entry as Entry-variants
+from Rattle.x64_backend.specs.Emits use HasHomes
+from Rattle.x64_backend.specs.Frames.Spares use AreSpares
+from Rattle.x64_backend.specs.Inputs use AddsHome, AreMarked, Lacks
+from Rattle.x64_backend.specs.Meaning use marked, repr_from
+from Rattle.x64_backend.specs.Types.Frame use Frame
+from Rattle.x64_backend.types use frame-Home as Home, frame-Repr as Repr
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, all_types, below, depth_after, home_size, is_away, is_far, is_fixed, local_repr, no_repr,
+    open_repr, repr_of, spare_of, type_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use IsVector, has_lane_spare
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    away_facts, away_is_placed, placed_facts, repr_cases, type_repr-as, unplaced_repr
+from RattleLanguage.Syntax use Function, Ty, local_types
+from RattleLemmas.Proofs.Rules use bounds, common_steps
+from RattleLists.Cases use none_or_some
+from RattleLists.Elements use at_back, is_below, still_at
+from native.List use get_elem?, get_elem? as slice_get, length, length-append
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use some, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A coroutine's entry changes only its body.
+pub enter_keeps_header :
+    (entry : Entry) (f : Function) → enter entry f ≡ record f { body = (enter entry f).body }
+enter_keeps_header Entry-variants.Start _ = refl
+enter_keeps_header (Entry-variants.Resume _ _ _) _ = refl
+
+old_or_last : (homes : List Home) (last : Home) (i : ℕ) (it : Home)
+    → slice_get (homes ++ last ∷ []) i ≡ Some it
+    → (slice_get homes i ≡ Some it) ⊎ ((i ≡ length homes) × (it ≡ last))
+old_or_last [] last zero it found = inr (refl, cc only found)
+old_or_last [] last (suc _) it found = absurd (cc only found)
+old_or_last (_ ∷ _) last zero it found = inl found
+old_or_last (_ ∷ homes) last (suc i) it found = elim (old_or_last homes last i it found) [
+  | inl is_old ↦ inl is_old
+  | inr (is_end, is_last) ↦ inr (ap suc is_end, is_last)
+]
+
+pub lacks_fewer :
+    (plan : Plan) (old new : Frame) (ty : Ty) (rest : List Ty) (repr : Repr) (placed : List Bool)
+    (lends flag : Bool)
+    → Lacks plan old (ty ∷ rest)
+    → repr_from repr ≡ repr_of plan.shapes ty
+    → AreMarked plan placed lends (length old.homes) 1
+    → flag ≡ (
+        marked placed (length old.homes)
+        && cond lends (is_far (repr_from repr)) (is_fixed (repr_from repr)))
+    → new.size ≡ old.size + home_size (cond flag no_repr (repr_from repr))
+    → AddsHome old new repr flag
+    → Lacks plan new rest
+unfolding local_repr depth_after
+lacks_fewer plan old new ty rest repr _ _ flag lacks is_repr marks is_flag has_size added =
+    let has_homes = added.is_last in
+    let local = length old.homes in
+    let grows : length new.homes ≡ suc local = rw (has_homes, length-append) omega in
+    let has_type : get_elem? (all_types plan) local ≡ some ty = grind_qf only (lacks.later 0) in
+    let has_repr : repr_from repr ≡ type_repr plan local = rw has_type is_repr in
+    let same_flag : flag ≡ is_away plan local =
+      rw (is_flag, has_repr) (sym (marks.each local (omega only))) in
+    let size : new.size ≡ depth_after plan (suc local) =
+      rw (has_size, lacks.size, has_repr, same_flag) in
+    record {
+      count = omega only (grows, lacks.count);
+      size = rw grows size;
+      each = λ i it found. elim (old_or_last old.homes _ i it (rw has_homes at found)) [
+        | inl is_old ↦ lacks.each i it is_old
+        | inr (is_local, is_last) ↦
+            rw (is_local, is_last) (added.address ∙ ap (below Register.Rbp) size,
+                rw added.has_repr.0 has_repr, added.has_repr.1 ∙ same_flag)
+      ];
+      later = λ i. grind_qf only (grows, lacks.later (suc i));
+    }
+
+pub lacks_all : (plan : Plan) (frame : Frame)
+    → frame.homes ≡ []
+    → frame.size ≡ 16
+    → Lacks plan frame (all_types plan)
+unfolding depth_after
+lacks_all plan frame is_empty has_size = record {
+  count = rw is_empty omega;
+  size = rw is_empty has_size;
+  each = λ local it found. grind (common_steps, bounds);
+  later = λ i. rw is_empty grind_qf;
+}
+
+pub lacks_spares : (plan : Plan) (frame : Frame)
+    → Lacks plan frame plan.spare
+    → length frame.homes ≡ length (local_types plan.f)
+lacks_spares plan _ lacks = omega only (lacks.count, length-append (local_types plan.f) plan.spare)
+
+unused_or_vector : (plan : Plan)
+    → AreSpares plan.shapes plan.f.generics (local_types plan.f) plan.spare
+    → (local : ℕ) → (local_repr plan (spare_of plan local) ≡ unit_repr) ⊎ IsVector plan local
+unused_or_vector plan spares local =
+    let is_spare = at_back (local_types plan.f) plan.spare local in
+    let of_type = unplaced_repr plan (spare_of plan local) (inr (omega only)) in
+    elim (none_or_some (get_elem? plan.spare local)) [
+      | inl is_missing ↦ inl (rw (of_type, is_spare, is_missing))
+      | inr (spare, found) ↦
+          let (ty, is_own, is_unit_or_lane) = spares.each local spare found in
+          elim is_unit_or_lane [
+            | inl is_unit ↦ inl (rw (of_type, is_spare, found, is_unit))
+            | inr (has_lanes, is_lane) ↦ inr (record {
+              is_own = is_below (local_types plan.f) local is_own;
+              has_lanes =
+                  rw (is_spare, found, still_at (local_types plan.f) plan.spare local is_own)
+                    has_lanes;
+              is_lane = rw (of_type, is_spare, found) is_lane;
+            })
+          ]
+    ]
+
+-- Past the last home there is no spare.
+pub no_spare : (plan : Plan) (frame : Frame) (local : ℕ)
+    → HasHomes plan frame
+    → length frame.homes ≤ frame.own + local
+    → false ≡ has_lane_spare plan local
+no_spare plan _ local has_homes is_past =
+    elim (none_or_some (get_elem? (all_types plan) (spare_of plan local))) [
+      | inl is_missing ↦
+          rw (unplaced_repr plan (spare_of plan local) (inr (omega only)), is_missing)
+      | inr (_, found) ↦
+          absurd (
+            omega only (is_below (all_types plan) _ found, has_homes.count, has_homes.own, is_past))
+    ]
+
+pub lacks_none : (plan : Plan) (frame : Frame) (own own_size : ℕ) (spare : _)
+    → Lacks plan frame []
+    → (own ≡ length (local_types plan.f)) × (own_size ≡ depth_after plan own)
+    → plan.spare ≡ map ty_of spare
+    → AreSpares plan.shapes plan.f.generics (local_types plan.f) plan.spare
+    → HasHomes plan (record frame { own = own; own_size = own_size; spare = spare })
+lacks_none plan frame _ _ _ lacks (is_own, has_size) is_spare spares =
+    let count : length frame.homes ≡ length (all_types plan) = omega only lacks.count in
+    record {
+      count = count;
+      own = is_own;
+      own_size = has_size ∙ ap (depth_after plan) is_own;
+      spare = is_spare;
+      are_spares = spares;
+      size = rw count at lacks.size;
+      each = λ local it home.
+          let (address, repr, flag) = lacks.each local it home.found in
+          (address,
+            elim (repr_cases plan local) [
+              | inl unplaced ↦ repr ∙ sym unplaced.1
+              | inr placed ↦ absurd (cc only (home.is_used, flag, placed.0))
+            ]);
+      types = λ local it found.
+          let (address, repr, flag) = lacks.each local it found in (repr, flag, address);
+      spares = unused_or_vector plan spares;
+    }
+
+-- A slice with no marks suits locals that can't be placed.
+pub none_marked : (plan : Plan) (first count : ℕ)
+    → ((local : ℕ)
+        → (first ≤ local) × (local < first + count)
+        → (0 < plan.room + length plan.spare) ⊎ (length (local_types plan.f) ≤ local))
+    → AreMarked plan [] false first count
+none_marked plan _ _ is_other = record {
+  each = λ local inside. elim (repr_cases plan local) [
+    | inl unplaced ↦ unplaced.0
+    | inr placed ↦
+        let (no_room, is_own, _) = away_facts plan local placed.0 in
+        absurd (omega only (is_other local inside, no_room, is_own))
+  ];
+}
+
+-- A variable's entry is open exactly when it is.
+pub open_entry : (plan : Plan) (frame : Frame) (local term : ℕ) (it : Home)
+    → HasHomes plan frame
+    → slice_get frame.homes local ≡ Some it
+    → (length plan.f.parameters ≤ local
+        → repr_from it.repr ≡ open_repr term
+        → local_repr plan local ≡ open_repr term)
+      × (local_repr plan local ≡ open_repr term → repr_from it.repr ≡ open_repr term)
+open_entry plan _ local term it homes found =
+    let of_type = (homes.types local it found).0 in
+    (λ is_variable is_open. elim (repr_cases plan local) [
+      | inl unplaced ↦ unplaced.1 ∙ sym of_type ∙ is_open
+      | inr placed ↦
+          let is_so = away_is_placed plan local placed.0 is_variable in
+          absurd (cc only (rw (← of_type, is_open) at (placed_facts plan local is_so).1))
+    ],
+      λ is_open. of_type ∙ type_repr-as plan local _ is_open λ never. cc only never)
+
+pub spare_entry : (plan : Plan) (frame : Frame) (local : ℕ) (it : Home)
+    → HasHomes plan frame
+    → slice_get frame.homes (frame.own + local) ≡ Some it
+    → repr_from it.repr ≡ local_repr plan (spare_of plan local)
+spare_entry plan _ local it homes found =
+    (homes.types _ it (rw homes.own at found)).0
+    ∙ sym (unplaced_repr plan (spare_of plan local) (inr (omega only)))
+
+pub used_spare : (plan : Plan) (frame : Frame) (local : ℕ) (it : Home)
+    → HasHomes plan frame
+    → slice_get frame.homes (frame.own + local) ≡ Some it
+    → ¬ (it.repr ≡ Repr.Unit)
+    → IsVector plan local
+used_spare plan frame local it homes found is_used = elim (homes.spares local) [
+  | inl is_unit ↦
+      let by_repr : (repr : Repr) → repr_from repr ≡ unit_repr → repr ≡ Repr.Unit = elim [
+        | Repr.Unit ↦ λ _. refl
+        | _ ↦ λ never. absurd (cc only never)
+      ] in
+      absurd (is_used (by_repr it.repr (spare_entry plan frame local it homes found ∙ is_unit)))
+  | inr is_vector ↦ is_vector
+]

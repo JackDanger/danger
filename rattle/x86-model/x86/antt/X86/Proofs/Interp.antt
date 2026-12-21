@@ -1,0 +1,682 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `InterpreterExact`: each function of the interpreter against its relation.
+use X86.Base.Address.{Bytes-loc, Contents-holds, Loc, PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Lts
+use X86.Base.Prelude.{compareNat, leb_iff, ltb_iff}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{patchUndefined, streamedCodeMissed}
+use X86.Config.Config.{Config, CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Exec.GuestPaging.{GuestTlb-translate}
+use X86.Exec.Interp.{
+  Action, Interp-execute, Interp-propagate, Interp-repeatStore, Oracle, ProcessorAction, answer,
+  answeredEarly, lookUpForGuest, lookingUp, next, platformAnswer, serve, serveFetch, serveMemory,
+  servePlatform, shootdownOrdered, shootdownPrefetch, stepProcessor, translating,
+}
+use X86.Exec.Interp.Action.{
+  device, deviceInterrupt, processor, propagate, repeatStore, shootdown, skipShootdown,
+  splitShootdown, tick, timer,
+}
+use X86.Exec.Interp.ProcessorAction.{
+  answerEarly, evict, evictLinear, evictNested, execute, guestSetDirty, guestWalk, interrupt, lease,
+  lose, prefetch, readAhead, receive, setDirty, walk,
+}
+use X86.Exec.Paging.{TranslateOracle, guardThen}
+use X86.Exec.Run.{Interp-run, Schedule}
+use X86.Init.{
+  Bool, DecidableEq, Fin, List, Nat, Option, [], addNat, eqBits, eqBool, eqFin, eqList, eqNat,
+  eqOption, eqPair, false, inl, inr, modNat, mulNat, none, refl, some, suc, true, zero, !◌, ◌!=◌,
+  ◌#◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌,
+}
+use X86.Machine.Guest.GuestPaging.{GuestTlb-Translate}
+use X86.Machine.Guest.GuestTlb.{GuestTlb}
+use X86.Machine.Label.{Label}
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory
+use X86.Machine.Memory.{
+  Agent, DeviceAccess, DeviceAccess-event, MemEvent, Memory, Prefetched-bytes, x86Memory,
+}
+use X86.Machine.Memory.Fence.{buffered, discardPrefetch, discardRewritten, drain, lfence}
+use X86.Machine.Memory.MemEvent.{fence, fetch, load, prefetch, rmw, store, walkRead, walkUpdate}
+use X86.Machine.Mmu
+use X86.Machine.Mmu.Evict.{host, linear, nested}
+use X86.Machine.Outcome.{Lts-EndsIn, Machine-outcome, Outcome, eqOutcome}
+use X86.Machine.Platform
+use X86.Machine.Platform.{PendingShootdown, Platform}
+use X86.Machine.Processor
+use X86.Machine.Processor.{
+  EntryPoint, Isa, Processor, ProcessorEvent, ProcessorEvent-access, ProcessorEvent-isLocal,
+  Req-lookup, Status,
+}
+use X86.Machine.Processor.ProcessorEvent.{
+  commit, early, evict, interrupt, memory, platform, raise, receive, speculative, tau,
+}
+use X86.Machine.Processor.Status.{ready, running, stopped}
+use X86.Machine.Prog.{Prog, Stop}
+use X86.Machine.Prog.Exit.{raise, resume, stop}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.ReadAhead
+use X86.Machine.ReadAhead.{ReadAhead}
+use X86.Machine.Request.{PlatformReq, PlatformReq-Ans, Req, Req-Ans}
+use X86.Machine.Request.PlatformReq.{
+  clock, eoi, invlpgb, ipi, portIn, portOut, random, readMsr, tlbsync, writeMsr,
+}
+use X86.Machine.Request.Req.{
+  any, changeTlb, choice, fence, fetch, load, persist, platform, readApic, rmw, store, translate,
+  translatePhysical, virt, writeApic,
+}
+use X86.Machine.Shootdown.{Machine-ShootdownOrdered, Machine-ShootdownPrefetch}
+use X86.Machine.Shootdown.Machine-ShootdownOrdered.{drained, skipped}
+use X86.Machine.Shootdown.Machine-ShootdownPrefetch.{dropped, kept}
+use X86.Machine.Step.{Machine-Serve, Platform-Serve, Processor-Answer, Processor-Step, machine}
+use X86.Machine.Step.Machine-Serve.{alone, memory, platform, receive}
+use X86.Machine.Step.Machine-Step.{
+  device, deviceInterrupt, memory, processor, shootdown, skipShootdown, splitShootdown, tick, timer,
+}
+use X86.Machine.Step.Platform-Serve.{
+  clock, eoi, invlpgb, ipi, portIn, portOut, random, readMsr, tlbsync, writeMsr,
+}
+use X86.Machine.Step.Processor-Answer.{
+  any, changeTlb, choice, fence, fetch, load, persist, platform, readApic, rmw, store, translate,
+  translatePhysical, virt, writeApic,
+}
+use X86.Machine.Step.Processor-Step.{
+  answerEarly, commit, evict, interrupt, lease, lose, prefetch, raise, readAhead, receive, resume,
+  setDirty, start, stop, wake, walk,
+}
+use X86.Proofs.Basics.{
+  Always, add_one, always_bind, always_if, always_none, always_some, and_left, and_right, beq_self,
+  by_cases, by_option, eq_of_beq, erase_split, get?_split, length_lt_split, or_true, split_at,
+  split_of_get?, take_split,
+}
+use X86.Proofs.Bytes.{length_loc}
+use X86.Proofs.GuestPaging.{
+  GuestTlb-fill_iff, GuestTlb-mark_iff, GuestTlb-translate_iff, ReadAhead-step_iff,
+}
+use X86.Proofs.Paging.{
+  Tlb-fill_iff, Tlb-mark_iff, Tlb-translate_complete, Tlb-translate_sound, accept_iff,
+  always_provided, provided_true,
+}
+use X86.Proofs.Reachable.{Reachable-head}
+use X86.State.Apic.{ApicSignal, eqApicSignal}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{Lookup, Lookup-linear?, Translation}
+use X86.State.Virt
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Theory.Theorems
+use native.Nat.{mod-eq_of_lt}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+split_at_succ : {α : Type 0} (xs : List α) (k : Nat) (x : α)
+    → List.get? xs k ≡ some x
+    → xs ≡ List.take k xs ++ x ∷ List.drop (k + 1) xs
+split_at_succ xs k x h = rw (add_one k) (split_of_get? xs k x h)
+
+drop_split : {α : Type 0} (xs : List α) (x : α) (ys : List α)
+    → List.drop (suc (List.length xs)) (xs ++ x ∷ ys) ≡ ys
+drop_split [] x ys = refl
+drop_split (y ∷ xs) x ys = drop_split xs x ys
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (m : Memory π) (i : Agent π) where
+  serveFetch_sound : (a : Loc) (b : Option (List Byte)) (k : Nat)
+      → Always (Memory.Serve p m i (fetch a b)) (serveFetch p m i a b k)
+  unfolding serveFetch
+  serveFetch_sound a b zero = always_provided _ _ λ h. rw (eq_of_beq b _ h) (Memory.Serve.fetch a)
+  serveFetch_sound a b (suc zero) = always_provided _ _ λ h.
+      let allowed = Profile.allows p patchUndefined in
+      by_cases (allowed && b == Memory.fetched m i a)
+        (λ c.
+          rw (eq_of_beq b (Memory.fetched m i a) (and_right allowed _ c))
+            (Memory.Serve.fetchKeeping a (and_left _ _ c)))
+        λ c. rw (eq_of_beq b none grind_qf) (
+          by_cases (allowed && List.any (List.flatMap (Memory.stale m i) a) λ x. ! x.rewritten)
+            (λ d. Memory.Serve.fetchPatched a (and_left _ _ d) (and_right _ _ d))
+            λ d.
+              by_cases
+                (Profile.allows p streamedCodeMissed
+                  && (Memory.unsettled m i a
+                      || List.any (List.flatMap (Memory.stale m i) a) λ x. x.streamed))
+                (λ e. Memory.Serve.fetchUnsettled a (and_left _ _ e) (and_right _ _ e))
+                λ e. Memory.Serve.fetchRewritten a grind_qf grind_qf)
+  serveFetch_sound a b (suc (suc k)) = always_bind _ _ λ x found. always_provided _ _ λ h.
+      let bytes = List.take (List.length a) (Prefetched-bytes x) in
+      let at : a ≡ Bytes-loc bytes = eq_of_beq _ _ (and_right _ _ (and_left _ _ h)) in
+      let size : List.length a ≡ List.length bytes = ap List.length at ∙ length_loc bytes in
+      let is : b ≡ some (List.map (λ y. y.1) bytes) = eq_of_beq _ _ (and_right _ _ h) in
+      let fresh : (! x.rewritten) ≡ true = and_left _ _ (and_left _ _ h) in
+      let held = Table.get m.prefetched i in
+      let next = Memory.afterFetch m i (List.take k held) (List.drop (k + 1) held) in
+      subst (λ y. Memory.Serve p m i (fetch y b) next) (sym at)
+        (rw is (
+          Memory.Serve.fetchEarly _ x _ bytes (split_at_succ _ k x found) (grind_qf fresh)
+            (ap (λ j. List.take j (Prefetched-bytes x)) size)))
+
+  pub serveMemory_sound :
+      (k : Nat) (e : MemEvent) → Always (Memory.Serve p m i e) (serveMemory p m i k e)
+  unfolding serveMemory
+  serveMemory_sound _ (load bytes) =
+      always_provided _ _ λ h. Memory.Serve.load bytes (and_left _ _ h) (and_right _ _ h)
+  serveMemory_sound _ (store kind bytes) = always_some (Memory.Serve.store kind bytes)
+  serveMemory_sound _ (rmw who changes) =
+      always_provided _ _ λ h. Memory.Serve.rmw who changes (and_left _ _ h) (and_right _ _ h)
+  serveMemory_sound _ (fence (buffered k)) = always_some (Memory.Serve.buffered k)
+  serveMemory_sound _ (fence lfence) = always_provided _ _ λ h. Memory.Serve.lfence grind_qf
+  serveMemory_sound _ (fence drain) = always_provided _ _ Memory.Serve.drain
+  serveMemory_sound _ (fence discardPrefetch) = always_some Memory.Serve.discardPrefetch
+  serveMemory_sound _ (fence discardRewritten) = always_some Memory.Serve.discardRewritten
+  serveMemory_sound k (fetch a b) = serveFetch_sound a b k
+  serveMemory_sound _ (prefetch a) = always_some (Memory.Serve.prefetch a)
+  serveMemory_sound _ (walkRead _ bytes) = always_provided _ _ λ h.
+      by_cases (Contents-holds (Memory.view m i) bytes) (Memory.Serve.walkRead bytes)
+        λ unseen. Memory.Serve.walkReadPastBuffer bytes grind_qf grind_qf
+  serveMemory_sound _ (walkUpdate changes) =
+      always_provided _ _ λ h. Memory.Serve.walkUpdate changes (and_left _ _ h) (and_right _ _ h)
+
+  pub serveMemory_complete : {e : MemEvent} {m' : Memory π}
+      → Memory.Serve p m i e m'
+      → (k : Nat) × (serveMemory p m i k e ≡ some m')
+  unfolding serveMemory serveFetch Prefetched-bytes
+  serveMemory_complete (Memory.Serve.load bytes r c) = (0, provided_true _ _ (rw r c))
+  serveMemory_complete (Memory.Serve.rmw who changes r c) = (0, provided_true _ _ (rw r c))
+  serveMemory_complete (Memory.Serve.buffered k) = (0, refl)
+  serveMemory_complete (Memory.Serve.lfence r) = (0, provided_true _ _ (rw r))
+  serveMemory_complete (Memory.Serve.drain r) = (0, provided_true _ _ r)
+  serveMemory_complete Memory.Serve.discardPrefetch = (0, refl)
+  serveMemory_complete Memory.Serve.discardRewritten = (0, refl)
+  serveMemory_complete (Memory.Serve.fetch a) =
+      (0, provided_true _ _ (rw (beq_self (Memory.fetched m i a))))
+  serveMemory_complete (Memory.Serve.fetchEarly newer x older bytes a b c) =
+      let whole = c ∙ ap (λ j. List.take j (Prefetched-bytes x)) (sym (length_loc bytes)) in
+      let answer = some (List.map (λ y. y.1) bytes) in
+      let fits =
+        subst
+          (λ z. (Bytes-loc bytes == Bytes-loc z && answer == some (List.map (λ y. y.1) z)) ≡ true)
+          whole (rw (beq_self (Bytes-loc bytes)) (beq_self answer)) in
+      (suc (suc (List.length newer)),
+        rw (add_one (List.length newer), a, get?_split newer x older, take_split newer (x ∷ older),
+            drop_split newer x older, b)
+          (provided_true _ _ fits))
+  serveMemory_complete (Memory.Serve.fetchKeeping a r) =
+      (1, provided_true _ _ (rw (r, beq_self (Memory.fetched m i a))))
+  serveMemory_complete (Memory.Serve.fetchPatched a r c) =
+      (1, provided_true _ _ (rw (r, c, or_true)))
+  serveMemory_complete (Memory.Serve.fetchRewritten a r c) =
+      (1, provided_true _ _ (rw (r, c, or_true)))
+  serveMemory_complete (Memory.Serve.fetchUnsettled a r c) =
+      (1, provided_true _ _ (rw (r, c) (or_true _)))
+  serveMemory_complete (Memory.Serve.walkUpdate changes r c) = (0, provided_true _ _ (rw r c))
+  serveMemory_complete (Memory.Serve.walkRead bytes c) = (0, provided_true _ _ (rw c))
+  serveMemory_complete (Memory.Serve.walkReadPastBuffer bytes a c) =
+      (0, provided_true _ _ (rw (a, c) (or_true _)))
+  serveMemory_complete _ = (0, refl)
+
+  pub serveMemory_device : (k : Nat) (e : DeviceAccess)
+      → serveMemory p m i 0 (DeviceAccess-event e) ≡ serveMemory p m i k (DeviceAccess-event e)
+  unfolding serveMemory DeviceAccess-event
+  serveMemory_device k (DeviceAccess.fence lfence) = refl
+  serveMemory_device k _ = refl
+
+  pub dequeue_sound : (k : Nat) → Always (Memory.Internal p m i) (Interp-propagate p m i k)
+  unfolding Interp-propagate
+  dequeue_sound k = always_bind _ _ λ e found.
+      always_provided _ _ λ h. Memory.Internal.propagate _ e _ (split_at_succ _ k e found) h
+
+  pub repeatStore_sound : (k : Nat) → Always (Memory.Internal p m i) (Interp-repeatStore p m i k)
+  unfolding Interp-repeatStore
+  repeatStore_sound k = always_bind _ _ λ e found. always_provided _ _ λ h.
+      Memory.Internal.repeatStore _ e _ (split_at_succ _ k e found) (and_left _ _ (and_left _ _ h))
+        (and_right _ _ (and_left _ _ h)) (and_right _ _ h)
+
+  pub internal_complete : {m' : Memory π}
+      → Memory.Internal p m i m'
+      → (k : Nat) × ((Interp-propagate p m i k ≡ some m') ⊎ (Interp-repeatStore p m i k ≡ some m'))
+  unfolding Interp-propagate Interp-repeatStore
+  internal_complete (Memory.Internal.propagate older e newer a b) = (List.length older,
+      inl (
+        rw (add_one (List.length older), a, get?_split older e newer, erase_split older e newer,
+            take_split older (e ∷ newer))
+          (provided_true _ _ b)))
+  internal_complete (Memory.Internal.repeatStore older e newer a b c d) = (List.length older,
+      inr (
+        rw (a, get?_split older e newer, take_split older (e ∷ newer))
+          (provided_true _ _ (rw (b, c, d)))))
+
+abbrev Oracle-blank : Oracle
+Oracle-blank = record {
+  number = 0;
+  flag = false;
+  code = none;
+  register = none;
+  entry = 0 # 64;
+  lookup = TranslateOracle.noWalk;
+}
+
+abbrev Oracle-value : {w : Nat} (v : Bits w) → Oracle
+Oracle-value v = record Oracle-blank { number = Bits.toNat v }
+
+Oracle-ofNat_value : {w : Nat} (v : Bits w) → Bits.ofNat w (Oracle-value v).number ≡ v
+Oracle-ofNat_value {w} v =
+    BitVec.ext _ _ (BitVec.toNat_ofNat w (Bits.toNat v) ∙ mod-eq_of_lt (BitVec.toNat_lt v))
+
+platformAnswer_onto :
+    (q : PlatformReq) (a : PlatformReq-Ans q) → (x : Oracle) × (platformAnswer x q ≡ a)
+unfolding platformAnswer
+platformAnswer_onto (portIn _) a = (Oracle-value a, Oracle-ofNat_value a)
+platformAnswer_onto (readMsr _) a = (record Oracle-blank { register = a }, refl)
+platformAnswer_onto random a = (record Oracle-blank { register = a }, refl)
+platformAnswer_onto tlbsync a = (record Oracle-blank { flag = a }, refl)
+platformAnswer_onto clock a = (record Oracle-blank { number = a }, refl)
+platformAnswer_onto _ _ = (Oracle-blank, refl)
+
+module _ (p : Profile) (cpu : CpuModel) (ram : PAddr → Bool) (c : Processor) where
+  guest : (x : Oracle) (q : Lookup) (y : Option MemEvent × Translation × GuestTlb)
+      → GuestTlb-translate p cpu ram (Regs-paging c.regs) c.guestTlb x.entry q x.lookup ≡ some y
+      → GuestTlb-Translate p cpu ram (Regs-paging c.regs) c.guestTlb q y.0 y.1 y.2
+  guest x q y h = (GuestTlb-translate_iff _ _ _ _ _ q y.0 y.1 y.2).1 (x.entry, x.lookup, h)
+
+  answer_sound : (x : Oracle) (q : Req)
+      → Always (λ y. Processor-Answer p cpu ram c q y.0 y.1 y.2) (answer p cpu ram c x q)
+  unfolding answer lookUpForGuest Lookup-linear?
+  answer_sound x (any bound) = always_provided _ _ λ h. any ((leb_iff _ _).0 h)
+  answer_sound x (choice d) = always_provided _ _ choice
+  answer_sound x (translate la acc) =
+      always_if (Virt.inGuest c.regs.virt) _ _
+        (λ g.
+          always_bind _ _
+            λ y h. always_some (translate (Mmu.Translate.guest (guest x _ y h) (rw g))))
+        λ g. always_bind _ _ λ y h. always_some (translate (
+            Mmu.Translate.host
+              (Tlb-translate_sound p cpu ram (Regs-paging c.regs) la acc c.tlb x.entry x.lookup y.0
+                y.1 y.2 h)
+              g))
+  answer_sound x (translatePhysical _ _) =
+      always_bind _ _
+        λ y h. always_some (translatePhysical (Mmu.Translate.guest (guest x _ y h) (or_true _)))
+  answer_sound x (virt _) = always_some virt
+  answer_sound x (fetch _) = always_some fetch
+  answer_sound x (load _) = always_some load
+  answer_sound x (store _ _) = always_some store
+  answer_sound x (rmw _ _ _) = always_some rmw
+  answer_sound x (fence _) = always_some fence
+  answer_sound x (persist _) = always_some persist
+  answer_sound x (changeTlb _) = always_some changeTlb
+  answer_sound x readApic = always_some readApic
+  answer_sound x (writeApic _) = always_some writeApic
+  answer_sound x (platform _) = always_some platform
+
+  answer_complete : {q : Req} (a : Req-Ans q) {e : ProcessorEvent} {c' : Processor}
+      → Processor-Answer p cpu ram c q a e c'
+      → (x : Oracle) × (answer p cpu ram c x q ≡ some (a, e, c'))
+  unfolding answer lookUpForGuest Lookup-linear?
+  answer_complete a (any h) =
+      (record Oracle-blank { number = a }, provided_true _ _ ((leb_iff _ _).1 h))
+  answer_complete a (choice h) = (record Oracle-blank { flag = a }, provided_true _ _ h)
+  answer_complete _ (translate (Mmu.Translate.host h g)) =
+      let k = Tlb-translate_complete _ _ _ _ _ _ _ h in
+      (record Oracle-blank { entry = k.0; lookup = k.1 }, rw (k.2, g))
+  answer_complete _ (translate (Mmu.Translate.guest h g)) =
+      let k = (GuestTlb-translate_iff _ _ _ _ _ _ _ _ _).0 h in
+      let inside : Virt.inGuest c.regs.virt ≡ true = grind_qf in
+      (record Oracle-blank { entry = k.0; lookup = k.1 }, rw (k.2, inside))
+  answer_complete _ (translatePhysical (Mmu.Translate.guest h _)) =
+      let k = (GuestTlb-translate_iff _ _ _ _ _ _ _ _ _).0 h in
+      (record Oracle-blank { entry = k.0; lookup = k.1 }, rw k.2)
+  answer_complete a fetch = (record Oracle-blank { code = a }, refl)
+  answer_complete a load = (Oracle-value a, rw (Oracle-ofNat_value a))
+  answer_complete a rmw = (Oracle-value a, rw (Oracle-ofNat_value a))
+  answer_complete a (platform {q}) = let x = platformAnswer_onto q a in (x.0, rw x.1)
+  answer_complete _ _ = (Oracle-blank, refl)
+
+translating_sound : (status : Status)
+    → Always
+        (λ x.
+          (entry : EntryPoint) × (k : Translation → Prog Regs) × (status ≡ running entry
+              (ask (translate x.0 x.1) k)))
+        (translating status)
+unfolding translating
+translating_sound (running _ (ask (translate _ _) k)) = always_some (_, k, refl)
+translating_sound _ = always_none
+
+lookingUp_sound : (status : Status) (x : Lookup)
+    → lookingUp status ≡ some x
+    → (entry : EntryPoint) × (q : Req) × (k : Req-Ans q → Prog Regs) × (status ≡ running entry
+          (ask q k))
+      × (Req-lookup q ≡ some x)
+unfolding lookingUp
+lookingUp_sound (running _ (ask q k)) x h = (_, q, k, refl, h)
+lookingUp_sound _ x h = absurd cc
+
+linear_sound : (q : Lookup) → Always (λ x. q ≡ Lookup.linear x.0 x.1) (Lookup-linear? q)
+unfolding Lookup-linear?
+linear_sound (Lookup.linear _ _) = always_some refl
+linear_sound _ = always_none
+
+module _ (isa : Isa) (p : Profile) (cpu : CpuModel) (ram : PAddr → Bool) (c : Processor) where
+  execute_sound : (x : Oracle) (status : Status)
+      → c.status ≡ status
+      → Always
+          (λ y. Processor-Step isa p cpu ram c y.0 y.1)
+          (Interp-execute isa p cpu ram c x status)
+  unfolding Interp-execute
+  execute_sound x ready h = always_some (start h)
+  execute_sound x (stopped (Stop.waiting _)) h = always_some (wake h)
+  execute_sound x (running _ (ret r)) h = always_some (commit h)
+  execute_sound x (running _ (exit (raise e))) h = always_some (raise h)
+  execute_sound x (running _ (exit (stop _))) h = always_some (stop h)
+  execute_sound x (running _ (exit resume)) h = always_some (resume h)
+  execute_sound x (running _ (ask q k)) h =
+      always_bind _ _
+        λ y a. always_some (Processor-Step.answer h ((answer_sound p cpu ram c x q).holds y a))
+  execute_sound x _ h = always_none
+
+  early_sound : (x : ReadAhead) (status : Status)
+      → c.status ≡ status
+      → c.readAhead ≡ some x
+      → Always
+          (λ y.
+            Processor-Step isa p cpu ram c
+              (early y.0)
+              (record c { status = y.1; readAhead = some (ReadAhead.pop x) }))
+          (answeredEarly x status)
+  unfolding answeredEarly
+  early_sound x (running _ (ask q k)) h held =
+      by_option (ReadAhead.answer x q) (λ e. rw e always_none)
+        λ a e. rw e (always_some (answerEarly h held e))
+  early_sound x _ h held = always_none
+
+  stepCore_sound : (a : ProcessorAction)
+      → Always (λ y. Processor-Step isa p cpu ram c y.0 y.1) (stepProcessor isa p cpu ram c a)
+  unfolding stepProcessor
+  stepCore_sound (execute x) = execute_sound x c.status refl
+  stepCore_sound (interrupt x) =
+      always_bind _ _
+        λ y a. always_provided _ _ λ h. interrupt h ((accept_iff _ _ _ y.0 y.1).1 (x, a))
+  stepCore_sound (receive m) = always_some receive
+  stepCore_sound (lose page) = always_provided _ _ λ h. lose (and_left _ _ h) (and_right _ _ h)
+  stepCore_sound (walk entry a) = always_bind _ _ λ y h. always_provided _ _ λ g. walk (
+      Mmu.Fill.host ((Tlb-fill_iff p cpu (Regs-paging c.regs) c.tlb y.0 y.1).1 (entry, a, h))
+        grind_qf)
+  stepCore_sound (guestWalk entry a) = always_bind _ _ λ y h.
+      always_provided _ _
+        λ g. walk (Mmu.Fill.guest ((GuestTlb-fill_iff _ _ _ _ y.0 y.1).1 (entry, a, h)) g)
+  stepCore_sound (setDirty entry j k) = always_bind _ _ λ q a. always_bind _ _ λ x l.
+      always_bind _ _ λ y b. always_provided _ _ λ g.
+        let asked = lookingUp_sound c.status q a in
+        setDirty asked.3
+          (Mmu.SetDirty.host
+            ((Tlb-mark_iff p cpu (Regs-paging c.regs) x.0 x.1 c.tlb y.0 y.1).1 (entry, j, k, b))
+            grind_qf)
+          (asked.4 ∙ ap some ((linear_sound q).holds x l))
+  stepCore_sound (guestSetDirty entry k) = always_bind _ _ λ q a. always_bind _ _ λ y b.
+      always_provided _ _ λ g.
+        let asked = lookingUp_sound c.status q a in
+        setDirty asked.3
+          (Mmu.SetDirty.guest ((GuestTlb-mark_iff _ _ _ _ q _ y.0 y.1).1 (entry, k, refl, b)) g)
+          asked.4
+  stepCore_sound (readAhead k) = always_bind _ _ λ x a. always_bind _ _ λ y b.
+      always_provided _ _ λ h. readAhead h ((translating_sound c.status).holds x a).2 (
+        (ReadAhead-step_iff p cpu ram (Regs-paging c.regs) x.0 x.1 c.mmu c.readAhead y.0 y.1 y.2).1
+          (k, b))
+  stepCore_sound answerEarly =
+      always_bind _ _
+        λ x a. always_bind _ _ λ y b. always_some ((early_sound x c.status refl a).holds y b)
+  stepCore_sound (evict k) = always_provided _ _ λ h.
+      let split = split_at c.tlb k ((ltb_iff k (List.length c.tlb)).0 h) in
+      evict (host (List.take k c.tlb) (List.drop (k + 1) c.tlb) split.0 (rw (add_one k) split.1))
+  stepCore_sound (evictLinear k) = always_provided _ _ λ h. evict (linear k ((ltb_iff _ _).0 h))
+  stepCore_sound (evictNested k) = always_provided _ _ λ h. evict (nested k ((ltb_iff _ _).0 h))
+  stepCore_sound (lease e) = always_bind (Processor.useLease c e) _ λ d h. always_some (lease h)
+  stepCore_sound (prefetch a) = always_provided _ _ λ h. prefetch (and_left _ _ h) (and_right _ _ h)
+
+  stepCore_complete : {e : ProcessorEvent} {c' : Processor}
+      → Processor-Step isa p cpu ram c e c'
+      → (a : ProcessorAction) × (stepProcessor isa p cpu ram c a ≡ some (e, c'))
+  unfolding stepProcessor Interp-execute translating answeredEarly lookingUp Lookup-linear?
+      guardThen
+  stepCore_complete (start a) =
+      (execute Oracle-blank, ap (Interp-execute isa p cpu ram c Oracle-blank) a)
+  stepCore_complete (Processor-Step.answer {a = y} a b) =
+      let x = answer_complete p cpu ram c y b in
+      (execute x.0, ap (Interp-execute isa p cpu ram c x.0) a ∙ rw x.1)
+  stepCore_complete (commit a) =
+      (execute Oracle-blank, ap (Interp-execute isa p cpu ram c Oracle-blank) a)
+  stepCore_complete (stop a) =
+      (execute Oracle-blank, ap (Interp-execute isa p cpu ram c Oracle-blank) a)
+  stepCore_complete (resume a) =
+      (execute Oracle-blank, ap (Interp-execute isa p cpu ram c Oracle-blank) a)
+  stepCore_complete (wake a) =
+      (execute Oracle-blank, ap (Interp-execute isa p cpu ram c Oracle-blank) a)
+  stepCore_complete (raise a) =
+      (execute Oracle-blank, ap (Interp-execute isa p cpu ram c Oracle-blank) a)
+  stepCore_complete (interrupt a b) =
+      let x = (accept_iff _ _ _ _ _).0 b in (interrupt x.0, rw x.1 (provided_true _ _ a))
+  stepCore_complete (receive {m}) = (receive m, refl)
+  stepCore_complete (lose {page} a b) = (lose page, provided_true _ _ (rw a b))
+  stepCore_complete (walk (Mmu.Fill.host a g)) =
+      let k = (Tlb-fill_iff _ _ _ _ _ _).0 a in (walk k.0 k.1, rw (k.2, g))
+  stepCore_complete (walk (Mmu.Fill.guest a g)) =
+      let k = (GuestTlb-fill_iff _ _ _ _ _ _).0 a in (guestWalk k.0 k.1, rw (k.2, g))
+  stepCore_complete (setDirty a (Mmu.SetDirty.host b g) x) =
+      let k = (Tlb-mark_iff _ _ _ _ _ _ _ _).0 b in
+      (setDirty k.0 k.1 k.2, rw (ap lookingUp a ∙ x, k.3, g))
+  stepCore_complete (setDirty a (Mmu.SetDirty.guest b g) x) =
+      let k = (GuestTlb-mark_iff _ _ _ _ _ _ _ _).0 b in
+      (guestSetDirty k.0 k.1, rw (ap lookingUp a ∙ x, k.3, k.2, g))
+  stepCore_complete (evict (linear k h)) = (evictLinear k, provided_true _ _ ((ltb_iff _ _).1 h))
+  stepCore_complete (evict (nested k h)) = (evictNested k, provided_true _ _ ((ltb_iff _ _).1 h))
+  stepCore_complete (lease {e} a) = (lease e, rw a)
+  stepCore_complete (readAhead allowed a b) =
+      let k = (ReadAhead-step_iff _ _ _ _ _ _ _ _ _ _ _).0 b in
+      (readAhead k.0, rw (ap translating a, k.1, allowed))
+  stepCore_complete (answerEarly {x} a held b) = (answerEarly, rw (held, ap (answeredEarly x) a, b))
+  stepCore_complete (evict (host before after w a)) = (evict (List.length before),
+      rw (add_one (List.length before), a, erase_split before w after)
+        (provided_true _ _ ((ltb_iff _ _).1 (length_lt_split before w after))))
+  stepCore_complete (prefetch {a = address} a b) = (prefetch address, provided_true _ _ (rw a b))
+
+module _ {n : Nat} (cfg : Config n) (s : Platform n) (i : Fin n) where
+  servePlatform_sound : (q : PlatformReq) (a : PlatformReq-Ans q)
+      → Always (Platform-Serve cfg s i q a) (servePlatform cfg s i q a)
+  unfolding servePlatform
+  servePlatform_sound (invlpgb _) _ = always_some invlpgb
+  servePlatform_sound tlbsync pending = always_provided _ _ λ h. rw (eq_of_beq pending _ h) tlbsync
+  servePlatform_sound (readMsr index) v = always_provided _ _ λ h. rw (eq_of_beq v _ h) readMsr
+  servePlatform_sound (writeMsr _ _) _ = always_some writeMsr
+  servePlatform_sound clock time = always_provided _ _ λ h. rw (eq_of_beq time _ h) clock
+  servePlatform_sound (ipi _) _ = always_some ipi
+  servePlatform_sound (eoi _) _ = always_some eoi
+  servePlatform_sound (portIn _) _ = always_some portIn
+  servePlatform_sound (portOut _ _) _ = always_some portOut
+  servePlatform_sound random _ = always_some random
+
+  servePlatform_complete : {q : PlatformReq} {a : PlatformReq-Ans q} {t : Platform n}
+      → Platform-Serve cfg s i q a t
+      → servePlatform cfg s i q a ≡ some t
+  unfolding servePlatform
+  servePlatform_complete tlbsync = provided_true _ _ (beq_self (Platform.shootdownPending s i))
+  servePlatform_complete (readMsr {index}) =
+      provided_true _ _ (beq_self (Platform.getMsr cfg s i index))
+  servePlatform_complete clock = provided_true _ _ (beq_self (Table.get s.time i))
+  servePlatform_complete _ = refl
+
+module _ {n : Nat} (cfg : Config n) (s : X86Machine n) (i : Fin n) where
+  serve_sound : (k : Nat) (e : ProcessorEvent)
+      → Always (Machine-Serve cfg (x86Memory cfg.profile) s i e) (serve cfg s i k e)
+  unfolding serve ProcessorEvent-access ProcessorEvent-isLocal
+  serve_sound k (memory e) =
+      always_bind _ _ λ m h. always_some (memory refl ((serveMemory_sound _ _ _ k e).holds m h))
+  serve_sound k (speculative e) =
+      always_bind _ _ λ m h. always_some (memory refl ((serveMemory_sound _ _ _ k e).holds m h))
+  serve_sound k (platform q a) =
+      always_bind _ _ λ b h. always_some (platform ((servePlatform_sound _ _ _ q a).holds b h))
+  serve_sound k (receive m) = always_provided _ _ λ h.
+      let sent = s.platform.inFlight in
+      receive _ _
+        (split_at_succ sent k (i, m) (eq_of_beq (List.get? sent k) (some (i, m)) (and_left _ _ h)))
+        (and_right _ _ h)
+  serve_sound k _ = always_some (alone refl)
+
+  serve_local : (e : ProcessorEvent) → ProcessorEvent-isLocal e ≡ true → serve cfg s i 0 e ≡ some s
+  unfolding serve ProcessorEvent-isLocal
+  serve_local tau h = refl
+  serve_local (commit _ _) h = refl
+  serve_local (raise _) h = refl
+  serve_local (interrupt _) h = refl
+  serve_local (early _) h = refl
+  serve_local evict h = refl
+  serve_local _ h = absurd cc
+
+  serve_access : (k : Nat) (e : ProcessorEvent) (x : MemEvent) (m : Memory (Fin n))
+      → ProcessorEvent-access e ≡ some x
+      → serveMemory cfg.profile s.mem (Agent.processor i) k x ≡ some m
+      → serve cfg s i k e ≡ some (record s { mem = m })
+  unfolding serve ProcessorEvent-access
+  serve_access k (memory e) x m h a = let same : e ≡ x = cc in rw (same, a)
+  serve_access k (speculative e) x m h a = let same : e ≡ x = cc in rw (same, a)
+  serve_access k _ x m h a = absurd cc
+
+  serve_complete : {e : ProcessorEvent} {t : X86Machine n}
+      → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+      → (k : Nat) × (serve cfg s i k e ≡ some t)
+  unfolding serve
+  serve_complete {e} (alone a) = (0, serve_local e a)
+  serve_complete {e} (memory x a) =
+      let k = serveMemory_complete _ _ _ a in (k.0, serve_access k.0 e _ _ x k.1)
+  serve_complete (platform a) = (0, rw (servePlatform_complete _ _ _ a))
+  serve_complete (receive before after {m} a b) =
+      let x : Fin n × ApicSignal = (i, m) in
+      (List.length before,
+        rw (add_one (List.length before), a, get?_split before x after, erase_split before x after,
+            take_split before (x ∷ after), b)
+          (provided_true _ _ (rw (beq_self (some x)))))
+
+  waited_sound : (x : PendingShootdown n)
+      → shootdownOrdered cfg s x i ≡ true
+      → Machine-ShootdownOrdered cfg (x86Memory cfg.profile) s x i
+  unfolding shootdownOrdered
+  waited_sound x h =
+      by_cases (Memory.drained s.mem (Agent.processor i)) (λ a. drained (Memory.Serve.drain a))
+        λ a. skipped (rw a at h)
+
+  waited_complete : {x : PendingShootdown n}
+      → Machine-ShootdownOrdered cfg (x86Memory cfg.profile) s x i
+      → shootdownOrdered cfg s x i ≡ true
+  unfolding shootdownOrdered serveMemory guardThen
+  waited_complete (drained a) = grind_qf ((serveMemory_complete _ _ _ a).1)
+  waited_complete (skipped a) = grind_qf
+
+  refetched_sound : (b : Bool)
+      → Always
+          (Machine-ShootdownPrefetch cfg (x86Memory cfg.profile) s.mem i)
+          (shootdownPrefetch cfg s i b)
+  unfolding shootdownPrefetch
+  refetched_sound true = always_provided _ _ kept
+  refetched_sound false = always_some (dropped Memory.Serve.discardPrefetch)
+
+  refetched_complete : {m : Memory (Fin n)}
+      → Machine-ShootdownPrefetch cfg (x86Memory cfg.profile) s.mem i m
+      → (b : Bool) × (shootdownPrefetch cfg s i b ≡ some m)
+  unfolding shootdownPrefetch serveMemory
+  refetched_complete (dropped a) = (false, (serveMemory_complete _ _ _ a).1)
+  refetched_complete (kept a) = (true, provided_true _ _ a)
+
+module _ {n : Nat} (isa : Isa) (cfg : Config n) (s : X86Machine n) where
+  next_sound : (a : Action n) → Always (λ y. machine isa cfg s y.0 y.1) (next isa cfg s a)
+  unfolding next
+  next_sound (processor i a k) = always_bind _ _ λ y step. always_bind _ _ λ t served. always_some (
+      processor ((stepCore_sound _ _ _ _ _ a).holds y step)
+        ((serve_sound cfg s i k y.0).holds t served))
+  next_sound (propagate a k) =
+      always_bind _ _ λ m h. always_some (memory ((dequeue_sound _ _ a k).holds m h))
+  next_sound (repeatStore a k) =
+      always_bind _ _ λ m h. always_some (memory ((repeatStore_sound _ _ a k).holds m h))
+  next_sound (device d e) =
+      always_bind _ _
+        λ m h. always_some (device {d = d} {e = e} ((serveMemory_sound _ _ _ 0 _).holds m h))
+  next_sound (deviceInterrupt m) = always_some deviceInterrupt
+  next_sound (tick i) = always_some tick
+  next_sound (timer i w) = always_some timer
+  next_sound (shootdown k b) = always_bind _ _ λ x sent. always_bind _ _ λ m code.
+      always_provided _ _ λ h.
+        shootdown _ _ (split_at_succ s.platform.shootdowns k x sent) grind_qf
+          (waited_sound cfg s _ _ grind_qf) (waited_sound cfg s _ _ grind_qf)
+          ((refetched_sound cfg s _ b).holds m code)
+  next_sound (skipShootdown k) = always_bind _ _ λ x sent. always_provided _ _ λ h.
+      skipShootdown _ _ (split_at_succ s.platform.shootdowns k x sent) grind_qf grind_qf
+        (waited_sound cfg s _ _ grind_qf)
+  next_sound (splitShootdown k) = always_bind _ _ λ x sent. always_provided _ _ λ h.
+      splitShootdown _ _ (split_at_succ s.platform.shootdowns k x sent) grind_qf grind_qf
+        (waited_sound cfg s _ _ grind_qf)
+
+  next_complete : {l : Label n} {t : X86Machine n}
+      → machine isa cfg s l t
+      → (a : Action n) × (next isa cfg s a ≡ some (l, t))
+  unfolding next
+  next_complete (processor {i} a b) =
+      let x = stepCore_complete _ _ _ _ _ a in
+      let k = serve_complete cfg s i b in (processor i x.0 k.0, rw (x.1, k.1))
+  next_complete (memory {a = i} a) =
+      let k = internal_complete _ _ i a in
+      elim k.1 [ inl h ↦ (propagate i k.0, rw h) | inr h ↦ (repeatStore i k.0, rw h) ]
+  next_complete (device {d} {e} a) =
+      let k = serveMemory_complete _ _ _ a in
+      (device d e, rw (serveMemory_device _ _ _ k.0 e ∙ k.1))
+  next_complete (deviceInterrupt {m}) = (deviceInterrupt m, refl)
+  next_complete (tick {i}) = (tick i, refl)
+  next_complete (timer {i} {which}) = (timer i which, refl)
+  next_complete (shootdown before after {x} sent retired a b c) =
+      let code = refetched_complete cfg s _ c in
+      (shootdown (List.length before) code.0,
+        simp (add_one (List.length before), sent, get?_split before x after, code.1,
+            erase_split before x after)
+          (provided_true _ _ (rw (retired, waited_complete cfg s _ a, waited_complete cfg s _ b))))
+  next_complete (skipShootdown before after {x} sent a b c) = (skipShootdown (List.length before),
+      simp
+        (add_one (List.length before), sent, get?_split before x after, erase_split before x after)
+        (provided_true _ _ (rw (a, b, waited_complete cfg s _ c))))
+  next_complete (splitShootdown before after {x} sent a b c) = (splitShootdown (List.length before),
+      simp
+        (add_one (List.length before), sent, get?_split before x after, erase_split before x after)
+        (provided_true _ _ (rw (a, waited_complete cfg s _ c, b))))
+
+pub interpreterExact : Theorems.InterpreterExact
+interpreterExact n isa cfg s t l =
+    (next_complete isa cfg s, λ h. (next_sound isa cfg s h.0).holds (l, t) h.1)
+
+always_findSome? : {α β : Type 0} {P : β → Type 0} (f : α → Option β)
+    → ((a : α) → Always P (f a))
+    → (xs : List α) → Always P (List.findSome? f xs)
+always_findSome? f each [] = always_none
+always_findSome? f each (x ∷ xs) =
+    by_option (f x) (λ h. rw h (always_findSome? f each xs))
+      λ y h. rw h (always_some ((each x).holds y h))
+
+run_reaches :
+    {n : Nat} (isa : Isa) (cfg : Config n) (schedule : Schedule n) (step fuel : Nat)
+    (s : X86Machine n)
+    → Lts.Reachable (machine isa cfg) s (Interp-run isa cfg schedule step fuel s)
+unfolding Interp-run
+run_reaches isa cfg schedule step zero s = Lts.Reachable.start
+run_reaches isa cfg schedule step (suc fuel) s =
+    by_cases (Machine-outcome s != Outcome.running) (λ final. rw final Lts.Reachable.start)
+      λ moving.
+        by_option (List.findSome? (next isa cfg s) (schedule step s))
+          (λ h. rw (moving, h) Lts.Reachable.start)
+          λ y h.
+            let rest = run_reaches isa cfg schedule (step + 1) fuel y.1 in
+            let first = (always_findSome? _ (next_sound isa cfg s) (schedule step s)).holds y h in
+            rw (moving, h) (Reachable-head y.0 first rest)
+
+-- The machine can reach the state where the interpreter stops, whatever its outcome.
+pub Interp-run_endsIn :
+    {n : Nat} (isa : Isa) (cfg : Config n) (schedule : Schedule n) (step fuel : Nat)
+    (s : X86Machine n)
+    → let t = Interp-run isa cfg schedule step fuel s in
+      Lts-EndsIn (machine isa cfg) s t (Machine-outcome t)
+Interp-run_endsIn isa cfg schedule step fuel s = (run_reaches isa cfg schedule step fuel s, refl)

@@ -1,0 +1,346 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The process asks the kernel for no more than MIR does, and MIR is refused no more than it is.
+--
+-- A thread maps pages a little before MIR's step, and a spawn's region is unmapped long after it.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Ledger, all_asks, at_most, refusals_in, takes_at_most
+from RattleBehavior.Budget use
+    Resource, RuntimeConfig, asks, bytes_for, mapped_bytes, new_threads, unmappings
+from RattleDenotation.Platform use Event, is_refusal, replied, requested
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Proofs.Protocol use
+    Reserve, Spare, being_mapped, discarded, is_ahead, left_over, may_advise, no_spare, reserved
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+refusals_of_both : (has_size counts_spawn : ℕ → Bool) (old new : List Event)
+    → refusals_in has_size counts_spawn (old ++ new)
+      ≡ refusals_in has_size counts_spawn old + refusals_in has_size counts_spawn new
+refusals_of_both _ _ [] _ = omega
+refusals_of_both has_size counts_spawn (_ ∷ rest) new =
+    omega (refusals_of_both has_size counts_spawn rest new)
+
+pub record Excuses (config : RuntimeConfig) (ledger : Ledger) (events : List Event) : Type 0 where
+  pub maps : (has_size : ℕ → Bool)
+      → refusals_in has_size (λ _. false) events ≤ ledger.refused_maps has_size
+  pub both : (most : ℕ)
+      → refusals_in (at_most most) (takes_at_most config most) events
+        ≤ ledger.refused_maps (at_most most) + ledger.refused_threads
+
+mod _ {config : RuntimeConfig} {old : Ledger} {events : List Event}
+    (it : Excuses config old events) where
+  pub excuses_more : (new : Ledger) (event : Event)
+      → ((has_size : ℕ → Bool)
+          → old.refused_maps has_size + refusals_in has_size (λ _. false) [ event ]
+            ≤ new.refused_maps has_size)
+      → ((most : ℕ)
+          → old.refused_maps (at_most most)
+              + old.refused_threads
+              + refusals_in (at_most most) (takes_at_most config most) [ event ]
+            ≤ new.refused_maps (at_most most) + new.refused_threads)
+      → Excuses config new (events ++ [ event ])
+  excuses_more _ event one other = record {
+    maps = λ has_size.
+        omega
+          (it.maps has_size, one has_size, refusals_of_both has_size (λ _. false) events [ event ]);
+    both = λ most. omega (it.both most, other most,
+        refusals_of_both (at_most most) (takes_at_most config most) events [ event ]);
+  }
+
+  pub excuses_call :
+      (event : Event) → is_refusal event ≡ false → Excuses config old (events ++ [ event ])
+  excuses_call (requested thread request) _ =
+      excuses_more old (requested thread request) (λ _. omega) λ _. omega
+  excuses_call (replied thread exchange) _ =
+      excuses_more old (replied thread exchange) (λ _. omega) λ _. omega
+  excuses_call _ never = absurd (false≢true (sym never))
+
+-- The stub asks for one byte where MIR asks for none.
+pub same_pages : (size : ℕ) → bytes_for (max 1 size) ≡ bytes_for size
+same_pages zero = refl
+same_pages (suc size) = let same : max 1 (suc size) ≡ suc size = omega in ap bytes_for same
+
+abbrev pub region_of : Spare → Option Reserve
+region_of (reserved part) = some part
+region_of (left_over part) = some part
+region_of _ = none
+
+-- What a thread may have asked for already, towards MIR's next step. Its spare is `none` unless it
+-- is alive.
+abbrev pub in_advance : RuntimeConfig → Option Thread → Option Spare → Resource → ℕ
+in_advance config (some thread) (some being_mapped) mapped_bytes = asks config thread mapped_bytes
+in_advance config (some thread) (some (reserved _)) mapped_bytes = asks config thread mapped_bytes
+in_advance _ _ _ _ = 0
+
+-- What it has yet to ask for, from MIR's earlier steps. Only `main` keeps its own region.
+abbrev pub in_arrears : ThreadId → Option Spare → Resource → ℕ
+in_arrears id (some (left_over _)) unmappings = min id 1 + 1
+in_arrears id (some may_advise) unmappings = min id 1 + 1
+in_arrears id (some (discarded _)) unmappings = min id 1 + 1
+in_arrears id (some _) unmappings = min id 1
+in_arrears _ _ _ = 0
+
+-- A region that waits in a slot has yet to be unmapped.
+abbrev pub owed_for : (kept : ℕ → Bool) → Resource → ℕ
+owed_for kept unmappings = cond (kept 0) 1 0 + cond (kept 1) 1 0
+owed_for _ _ = 0
+
+pub owed_once_set : (kept : ℕ → Bool) (index : ℕ) (is_full : Bool)
+    → index < 2
+    → owed_for (assigned kept index is_full) unmappings + cond (kept index) 1 0
+      ≡ owed_for kept unmappings + cond is_full 1 0
+owed_once_set _ zero _ _ = omega
+owed_once_set _ (suc zero) _ _ = omega
+owed_once_set _ (suc (suc _)) _ never = absurd (omega never)
+
+abbrev pub leftovers : Option Spare → ℕ
+leftovers (some (left_over _)) = 1
+leftovers _ = 0
+
+pub advance_is_asked :
+    (config : RuntimeConfig) (thread : Thread) (spare : Option Spare) (resource : Resource)
+    → in_advance config (some thread) spare resource ≤ asks config thread resource
+advance_is_asked _ _ (some being_mapped) mapped_bytes = omega
+advance_is_asked _ _ (some (reserved _)) mapped_bytes = omega
+advance_is_asked _ _ _ _ = omega
+
+abbrev pub IsAwakeIfAhead : (sleeps : Bool) → Option Spare → Type 0
+IsAwakeIfAhead sleeps found =
+    (spare : Spare) → found ≡ some spare → is_ahead spare ≡ true → sleeps ≡ false
+
+advance_is_awake :
+    (config : RuntimeConfig) (thread : Thread) (sleeps : Bool) (spare : Option Spare)
+    (resource : Resource)
+    → IsAwakeIfAhead sleeps spare
+    → in_advance config (some thread) spare resource ≤ cond sleeps 0 (asks config thread resource)
+advance_is_awake _ _ _ (some being_mapped) mapped_bytes awake =
+    rw (awake being_mapped refl refl) omega
+advance_is_awake _ _ _ (some (reserved part)) mapped_bytes awake =
+    rw (awake (reserved part) refl refl) omega
+advance_is_awake _ _ _ _ _ _ = omega
+
+pub never_unmaps_early : (config : RuntimeConfig) (thread : Thread) (spare : Spare)
+    → in_advance config (some thread) (some spare) unmappings ≡ 0
+never_unmaps_early _ _ no_spare = refl
+never_unmaps_early _ _ _ = refl
+
+abbrev pub total : (count : ℕ) → (ThreadId → ℕ) → ℕ
+total zero _ = 0
+total (suc count) each = each 0 + total count λ id. each (suc id)
+
+total_same : (count : ℕ) (old new : ThreadId → ℕ)
+    → ((id : ThreadId) → id < count → new id ≡ old id)
+    → total count new ≡ total count old
+total_same zero _ _ _ = refl
+total_same (suc count) old new same = omega (same 0 omega,
+    total_same count (λ id. old (suc id)) (λ id. new (suc id)) λ id below. same (suc id) omega)
+
+total_changes : (count : ℕ) (id : ThreadId) (old new : ThreadId → ℕ)
+    → id < count
+    → ((other : ThreadId) → ¬ (other ≡ id) → new other ≡ old other)
+    → total count new + old id ≡ total count old + new id
+total_changes zero _ _ _ below _ = absurd (omega below)
+total_changes (suc count) zero old new _ same = omega (
+    total_same count (λ id. old (suc id)) (λ id. new (suc id))
+      λ id _. same (suc id) λ never. omega never)
+total_changes (suc count) (suc id) old new below same = omega (same 0 λ never. omega never,
+    total_changes count id (λ it. old (suc it)) (λ it. new (suc it)) omega
+      λ other differs. same (suc other) λ equal. differs (omega equal))
+
+total_grows :
+    (count : ℕ) (each : ThreadId → ℕ) → total (suc count) each ≡ total count each + each count
+total_grows zero _ = omega
+total_grows (suc count) each = omega (total_grows count λ id. each (suc id))
+
+mod _ (config : RuntimeConfig) where
+  abbrev pub advances : List Thread → (ThreadId → Option Spare) → Resource → ThreadId → ℕ
+  advances threads spares resource id =
+      in_advance config (get_elem? threads id) (spares id) resource
+
+  pub record Balances (ledger : Ledger) (threads : List Thread) (used : Resource → ℕ)
+      (spares : ThreadId → Option Spare) (kept : ℕ → Bool) : Type 0 where
+    pub holds : (resource : Resource)
+        → ledger.asked resource
+            + owed_for kept resource
+            + total (length threads) (λ id. in_arrears id (spares id) resource)
+          ≤ used resource + total (length threads) (advances threads spares resource)
+    pub has_tried : (id : ThreadId)
+        → id < length threads
+        → leftovers (spares id) ≤ used new_threads + (length threads - 1)
+    pub has_spawned : (index : ℕ) → kept index ≡ true → 1 < length threads
+
+  advances_are_asked :
+      (threads : List Thread) (sleeps : ThreadId → Bool) (spares : ThreadId → Option Spare)
+      (resource : Resource)
+      → ((id : ThreadId) → IsAwakeIfAhead (sleeps id) (spares id))
+      → total (length threads) (advances threads spares resource)
+        ≤ all_asks config sleeps threads resource
+  advances_are_asked [] _ _ _ _ = omega
+  advances_are_asked (first ∷ rest) sleeps spares resource awake =
+      omega (advance_is_awake config first (sleeps 0) (spares 0) resource (awake 0),
+        advances_are_asked rest (λ id. sleeps (suc id)) (λ id. spares (suc id)) resource
+          λ id. awake (suc id))
+
+  mod _ {ledger : Ledger} {threads : List Thread} {used : Resource → ℕ}
+      {spares : ThreadId → Option Spare} {kept : ℕ → Bool}
+      (it : Balances ledger threads used spares kept) where
+    pub asks_no_more : (sleeps : ThreadId → Bool) (resource : Resource)
+        → ((id : ThreadId) → IsAwakeIfAhead (sleeps id) (spares id))
+        → ledger.asked resource ≤ used resource + all_asks config sleeps threads resource
+    asks_no_more sleeps resource awake =
+        omega (it.holds resource, advances_are_asked threads sleeps spares resource awake)
+
+    -- Only one thread's account changes.
+    pub still_balances :
+        (id : ThreadId) (old_thread : Thread) (old_spare new_spare : Option Spare)
+        (new_ledger : Ledger) (later_threads : List Thread) (new_used : Resource → ℕ)
+        (new_kept : ℕ → Bool)
+        → get_elem? threads id ≡ some old_thread
+        → spares id ≡ old_spare
+        → length later_threads ≡ length threads
+        → ((other : ThreadId)
+            → ¬ (other ≡ id)
+            → get_elem? later_threads other ≡ get_elem? threads other)
+        → ((resource : Resource)
+            → new_ledger.asked resource
+                + owed_for new_kept resource
+                + in_arrears id new_spare resource
+                + used resource
+                + in_advance config (some old_thread) old_spare resource
+              ≤ ledger.asked resource
+                + owed_for kept resource
+                + in_arrears id old_spare resource
+                + new_used resource
+                + in_advance config (get_elem? later_threads id) new_spare resource)
+        → used new_threads ≤ new_used new_threads
+        → leftovers new_spare
+          ≤ max (leftovers old_spare) (new_used new_threads + (length threads - 1))
+        → ((index : ℕ) → new_kept index ≡ true → 1 < length threads)
+        → Balances new_ledger later_threads new_used (assigned spares id new_spare) new_kept
+    still_balances id old_thread old_spare new_spare new_ledger later_threads new_used new_kept
+          found had same_count others affords rises tries has_spawned =
+        record {
+          has_spawned = λ index is_full. omega only (has_spawned index is_full, same_count);
+          has_tried = λ other below.
+              by_equality other id
+                (λ same.
+                  let is_new : assigned spares id new_spare other ≡ new_spare =
+                    grind_qf only same in
+                  omega only (ap leftovers is_new, ap leftovers had, rises, tries, same_count,
+                    it.has_tried id (index_in_bounds threads id old_thread found)))
+                λ differs.
+                  let is_old : assigned spares id new_spare other ≡ spares other =
+                    grind_qf only differs in
+                  omega only (ap leftovers is_old, rises, same_count,
+                    it.has_tried other (omega only (below, same_count)));
+          holds = λ resource.
+              let later = assigned spares id new_spare in
+              let is_new : later id ≡ new_spare = grind_qf only tt in
+              let is_old : (other : ThreadId) → ¬ (other ≡ id) → later other ≡ spares other =
+                λ other differs. grind_qf only differs in
+              let below = index_in_bounds threads id old_thread found in
+              let owed : total (length threads) (λ other. in_arrears other (later other) resource)
+                    + in_arrears id old_spare resource
+                  ≡ total (length threads) (λ other. in_arrears other (spares other) resource)
+                    + in_arrears id new_spare resource =
+                omega
+                  (total_changes (length threads) id
+                      (λ other. in_arrears other (spares other) resource)
+                      (λ other. in_arrears other (later other) resource) below
+                      λ other differs i. in_arrears other (is_old other differs i) resource,
+                    ap (λ spare. in_arrears id spare resource) had,
+                    ap (λ spare. in_arrears id spare resource) is_new) in
+              let early : total (length threads) (advances later_threads later resource)
+                    + in_advance config (some old_thread) old_spare resource
+                  ≡ total (length threads) (advances threads spares resource)
+                    + in_advance config (get_elem? later_threads id) new_spare resource =
+                omega
+                  (total_changes (length threads) id (advances threads spares resource)
+                      (advances later_threads later resource) below
+                      λ other differs i.
+                        in_advance config (others other differs i) (is_old other differs i)
+                          resource,
+                    ap₂ (λ thread spare. in_advance config thread spare resource) found had,
+                    ap (λ spare. in_advance config (get_elem? later_threads id) spare resource)
+                      is_new) in
+              subst
+                (λ count.
+                  new_ledger.asked resource
+                    + owed_for new_kept resource
+                    + total count (λ other. in_arrears other (later other) resource)
+                  ≤ new_used resource + total count (advances later_threads later resource))
+                (sym same_count) (omega (it.holds resource, owed, early, affords resource));
+        }
+
+    -- A new thread takes over an unmapping that was held back for it.
+    pub balances_with_child :
+        (new_ledger : Ledger) (later_threads : List Thread) (later : ThreadId → Option Spare)
+        → length later_threads ≡ suc (length threads)
+        → later (length threads) ≡ some no_spare
+        → ((other : ThreadId)
+            → other < length threads
+            → (get_elem? later_threads other ≡ get_elem? threads other)
+              × (later other ≡ spares other))
+        → ((resource : Resource)
+            → new_ledger.asked resource + in_arrears (length threads) (some no_spare) resource
+              ≤ ledger.asked resource)
+        → Balances new_ledger later_threads used later kept
+    balances_with_child new_ledger later_threads later one_more is_new others held_back = record {
+      has_spawned = λ index is_full. omega only (it.has_spawned index is_full, one_more);
+      has_tried = λ other below.
+          by_equality other (length threads)
+            (λ same. omega only (ap leftovers (ap later same ∙ is_new)))
+            λ differs.
+              let is_old : other < length threads = omega only (below, one_more, differs) in
+              omega only
+                (it.has_tried other is_old, ap leftovers (others other is_old).1, one_more);
+      holds = λ resource.
+          let owed = λ (other : ThreadId). in_arrears other (later other) resource in
+          subst
+            (λ count.
+              new_ledger.asked resource + owed_for kept resource + total count owed
+              ≤ used resource + total count (advances later_threads later resource))
+            (sym one_more)
+            (omega (it.holds resource, held_back resource, total_grows (length threads) owed,
+              total_grows (length threads) (advances later_threads later resource),
+              ap (λ spare. in_arrears (length threads) spare resource) is_new,
+              total_same (length threads) (λ other. in_arrears other (spares other) resource) owed
+                λ other below i. in_arrears other ((others other below).1 i) resource,
+              total_same (length threads) (advances threads spares resource)
+                (advances later_threads later resource)
+                λ other below i.
+                  in_advance config ((others other below).0 i) ((others other below).1 i)
+                    resource));
+    }
+
+  -- This step of MIR's pays for the change to the ledger, and to the thread's spare.
+  pub record Affords (id : ThreadId) (old new : Ledger) (events : List Event) (thread : Thread)
+      (spare new_spare : Spare) : Type 0 where
+    pub excused : Excuses config new events
+    pub paid : (resource : Resource)
+        → new.asked resource
+            + in_arrears id (some new_spare) resource
+            + in_advance config (some thread) (some spare) resource
+          ≤ old.asked resource + in_arrears id (some spare) resource + asks config thread resource
+    pub tries :
+        leftovers (some new_spare) ≤ max (leftovers (some spare)) (asks config thread new_threads)
+
+  pub affords_nothing :
+      {id : ThreadId} {ledger : Ledger} {events : List Event} {thread : Thread} {spare : Spare}
+      → Excuses config ledger events
+      → Affords id ledger ledger events thread spare spare
+  affords_nothing {thread} {spare} excused = record {
+    excused = excused;
+    paid = λ resource. omega (advance_is_asked config thread (some spare) resource);
+    tries = omega;
+  }

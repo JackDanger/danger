@@ -1,0 +1,448 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Marking an instruction that is kept, or a leaf that goes.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌
+from Rattle.specializer_passes.specs.Compacts use is_removable, is_storage
+from Rattle.specializer_passes.specs.Lemmas.Marking.Parts use
+    AreDead, IsCleared, advance, cleared_further, heads_on, loop_goes_on, not_a_target, same_dead,
+    same_loops, so_far
+from Rattle.specializer_passes.specs.Lemmas.Marking.Stable use
+    Change, aims, differs, final_closes, next_here, next_later, readable_opens, with_next
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+from Rattle.specializer_passes.specs.Marking use
+    Always, Holds, IsDead, IsInLoop, IsMarkable, IsOpen, IsOutermost, IsUnread, IsUnstored, IsUsed,
+    Marking, Needs, Reads, Sets, State, Stays, row
+from Rattle.specializer_passes.specs.Nested use c_at, is_final, op_at, start_for
+from Rattle.specializer_rules.specs.Building use can_be_read, is_target
+from Rattle.specializer_rules.specs.Source use closes
+from RattleLanguage.Types use compare_numbers
+from RattleSpecializer.Code use Instruction, Listing, Op, Other, Store, blank, reads_a
+from native.Bool use ltb
+from native.List use get_elem?, get_or-eq_default, length
+from std.Bool use Bool, false, false≢true, not, true, true≢false, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_step : Op → Bool
+is_step Op.call = false
+is_step Op.return = false
+is_step (Op.abort _) = false
+is_step Op.loop = false
+is_step Op.unreachable = false
+is_step Op.storage = false
+is_step Op.exit = false
+is_step Op.block = false
+is_step Op.switch = false
+is_step op = not (closes op)
+
+abbrev pub can_stay : Op → Bool
+can_stay Op.nothing = false
+can_stay Op.exit = false
+can_stay Op.block = false
+can_stay Op.storage = false
+can_stay op = not (closes op)
+
+pub record IsStep (kind : Op) : Type 0 where
+  pub opens_nothing : (is_target kind ≡ false) × (is_storage kind ≡ false) × (closes kind ≡ false)
+  pub no_switch : ¬ (kind ≡ Op.switch) × ¬ (kind ≡ Op.end_switch) × ¬ (kind ≡ Op.case)
+  pub no_loop : ¬ (kind ≡ Op.loop) × ¬ (kind ≡ Op.end_loop)
+
+step_is_plain : (kind : Op)
+    → is_step kind ≡ true
+    → (is_target kind ≡ false) × (is_storage kind ≡ false) × (closes kind ≡ false)
+step_is_plain Op.loop never = absurd (false≢true never)
+step_is_plain Op.storage never = absurd (false≢true never)
+step_is_plain Op.block never = absurd (false≢true never)
+step_is_plain Op.end_storage never = absurd (false≢true never)
+step_is_plain Op.end_block never = absurd (false≢true never)
+step_is_plain Op.end_loop never = absurd (false≢true never)
+step_is_plain Op.case never = absurd (false≢true never)
+step_is_plain Op.end_switch never = absurd (false≢true never)
+step_is_plain _ _ = (refl, refl, refl)
+
+as_step : (kind : Op) → is_step kind ≡ true → IsStep kind
+as_step kind is = record {
+  opens_nothing = step_is_plain kind is;
+  no_switch = (differs is_step kind Op.switch is refl, differs is_step kind Op.end_switch is refl,
+      differs is_step kind Op.case is refl);
+  no_loop = (differs is_step kind Op.loop is refl, differs is_step kind Op.end_loop is refl);
+}
+
+pub stays_open : (kind : Op) → can_stay kind ≡ true → closes kind ≡ false
+stays_open Op.end_storage never = absurd (false≢true never)
+stays_open Op.end_block never = absurd (false≢true never)
+stays_open Op.end_loop never = absurd (false≢true never)
+stays_open Op.case never = absurd (false≢true never)
+stays_open Op.end_switch never = absurd (false≢true never)
+stays_open _ _ = refl
+
+pub never_final : (kind : Op) → closes kind ≡ false → ¬ (is_final kind ≡ true)
+never_final kind plain final = true≢false (sym (final_closes kind final) ∙ plain)
+
+abbrev is_usable : Op → Bool
+is_usable kind = can_be_read kind || is_target kind
+
+usable_opens : (kind : Op) → is_usable kind ≡ true → closes kind ≡ false
+usable_opens Op.block _ = refl
+usable_opens Op.loop _ = refl
+usable_opens kind p = readable_opens kind (grind_qf only p)
+
+mod _ (store : Store) (listing : Listing) (floor count : ℕ)
+    (shape : IsMarkable store listing floor count) where
+  abbrev op : ℕ → Op
+  op = op_at listing
+
+  abbrev c : ℕ → ℕ
+  c = c_at listing
+
+  pub same_leads : (old new : State) (here : ℕ)
+      → ((position : ℕ) → here < position → new.used position ≡ old.used position)
+      → ((position : ℕ)
+          → old.used position ≡ true
+          → ¬ (op position ≡ Op.exit)
+          → new.used position ≡ true)
+      → ((number : ℕ) → old.read number ≡ true → new.read number ≡ true)
+      → ((position : ℕ) → ¬ (op position ≡ Op.storage) → new.leads position ≡ old.leads position)
+      → Change listing old new here
+  same_leads _ _ _ later more reads leads = record {
+    later = later;
+    more = more;
+    reads = reads;
+    aimed = λ position _ is. leads _ (aimed_is_no_storage position (op position) refl is);
+    switches = λ position _ is. leads position λ p. cc only (is, p);
+  }
+    where
+      ended : (position : ℕ) {kind : Op}
+          → op position ≡ kind
+          → (closes kind ≡ true) × (is_storage (start_for kind) ≡ false)
+          → ¬ (op (c position) ≡ Op.storage)
+      ended position is kind p =
+          let start = (shape.nested.starts position (ap closes is ∙ kind.0)).1 in
+          true≢false (ap is_storage (sym p ∙ start ∙ ap start_for is) ∙ kind.1)
+
+      aimed_is_no_storage : (position : ℕ) (kind : Op)
+          → op position ≡ kind
+          → aims kind ≡ true
+          → ¬ (op (c position) ≡ Op.storage)
+      aimed_is_no_storage position Op.exit is _ p =
+          false≢true (ap is_target (sym p) ∙ (shape.nested.exits position is).1)
+      aimed_is_no_storage position Op.end_block is _ p = ended position is (refl, refl) p
+      aimed_is_no_storage position Op.end_loop is _ p = ended position is (refl, refl) p
+      aimed_is_no_storage position Op.case is _ p = ended position is (refl, refl) p
+      aimed_is_no_storage position Op.end_switch is _ p = ended position is (refl, refl) p
+      aimed_is_no_storage _ _ _ never _ = false≢true never
+
+  pub always_same : (old new : State)
+      → ((position : ℕ) → new.used position ≡ old.used position)
+      → ((number : ℕ) → old.read number ≡ true → new.read number ≡ true)
+      → Always store listing old count
+      → Always store listing new count
+  always_same _ _ used reads it = record {
+    parameters = λ here p. used here ∙ it.parameters here p;
+    real = λ here p. it.real here (sym (used here) ∙ p);
+    sets = λ here is p. reads _ (it.sets here is (sym (used here) ∙ p));
+    stores = λ here is p small. used _ ∙ it.stores here is (sym (used here) ∙ p) small;
+  }
+
+  -- The mark of `here` is set, and then more is needed.
+  mod _ (old new : State) (here : ℕ) (middle : ℕ → Bool) (mark : Bool)
+      (set : Sets old.used middle here mark) (needs : Needs listing here middle new.used)
+      (unset : mark ≡ false → op here ≡ Op.exit) where
+    pub marks_later : (position : ℕ) → here < position → new.used position ≡ old.used position
+    marks_later position order =
+        let same = set.1 position λ p. omega (p, order) in
+        by_cases (new.used position)
+          (λ p. elim (needs.fresh position p) [
+            | inl q ↦ p ∙ sym q ∙ same
+            | inr q ↦ absurd (omega (q.0, order))
+          ])
+          λ p.
+            by_cases (middle position) (λ q. absurd (true≢false (sym (needs.more position q) ∙ p)))
+              λ q. p ∙ sym q ∙ same
+
+    pub marks_more : (position : ℕ)
+        → old.used position ≡ true
+        → ¬ (op position ≡ Op.exit)
+        → new.used position ≡ true
+    marks_more position used other = needs.more position (elim (compare_numbers position here) [
+      | yes same ↦
+          ap middle same ∙ set.0 ∙ by_cases mark (λ p. p) λ p. absurd (other (ap op same ∙ unset p))
+      | no differ ↦ set.1 position differ ∙ used
+    ])
+
+    pub always_marked :
+        ((number : ℕ) → old.read number ≡ true → new.read number ≡ true)
+        → (closes (op here) ≡ false) × ¬ (op here ≡ Op.nothing)
+        → (op here ≡ Op.set → new.read (c here) ≡ true)
+        → (op here ≡ Op.store → IsUsed store listing new (row store listing here).a)
+        → Always store listing old count
+        → Always store listing new count
+    always_marked reads real sets stores it =
+        let origin_of : (position : ℕ)
+            → new.used position ≡ true
+            → (position ≡ here)
+              ⊎ (old.used position ≡ true)
+              ⊎ (can_be_read (op position) || is_target (op position) ≡ true) =
+          λ position p. elim (needs.fresh position p) [
+            | inl q ↦ elim (compare_numbers position here) [
+              | yes same ↦ inl same
+              | no differ ↦ inr (inl (sym (set.1 position differ) ∙ q))
+            ]
+            | inr q ↦ inr (inr q.1)
+          ] in
+        record {
+          parameters = λ position p.
+              marks_more position (it.parameters position p)
+                λ q. cc only (q, shape.parameters position p);
+          real = λ position p. elim (origin_of position p) [
+            | inl same ↦ rw same (real.0, λ _. real.1)
+            | inr (inl q) ↦ it.real position q
+            | inr (inr q) ↦ (usable_opens _ q, λ _. differs is_usable _ Op.nothing q refl)
+          ];
+          sets = λ position is p. elim (origin_of position p) [
+            | inl same ↦ rw same (sets (rw same at is))
+            | inr (inl q) ↦ reads _ (it.sets position is q)
+            | inr (inr q) ↦ absurd (differs is_usable _ Op.set q refl is)
+          ];
+          stores = λ position is p. elim (origin_of position p) [
+            | inl same ↦ rw same (stores (rw same at is))
+            | inr (inl q) ↦ λ small.
+                let earlier = shape.orderly.first position (ap reads_a is) small in
+                marks_more _ (it.stores position is q small)
+                  (differs can_be_read _ Op.exit earlier.1 refl)
+            | inr (inr q) ↦ absurd (differs is_usable _ Op.store q refl is)
+          ];
+        }
+
+  pub unread_so_far : (it : State) (position number : ℕ)
+      → Marking store listing it count position
+      → it.read number ≡ false
+      → IsUnread store listing it number position
+  unread_so_far it _ number before unread site p is used same =
+      let inside : site < length listing =
+        by_cases (ltb site (length listing)) (λ q. grind_qf only q)
+          λ q.
+            let past = get_or-eq_default listing blank {n = site} (grind_qf only q) in
+            absurd (cc only (is, ap (λ (i : Instruction). i.op) past)) in
+      let holds =
+        subst (Holds store listing it before.nexts site) is (before.settled site p inside) in
+      true≢false (sym (holds.1 used) ∙ ap it.read same ∙ unread)
+
+  mod _ (old : State) (here : ℕ) (before : Marking store listing old count (suc here)) where
+    abbrev Removable : Type 0
+    Removable =
+        (leaf : Other)
+        → get_elem? store.others (c here) ≡ some leaf
+        → is_removable leaf.statement ≡ true
+
+    holds_dropped : (new : State) (nexts : ℕ → Option ℕ) (kind : Op)
+        → is_step kind ≡ true
+        → new.used here ≡ false
+        → nexts here ≡ nexts (suc here)
+        → (kind ≡ Op.other → Removable)
+        → Holds store listing new nexts here kind
+    holds_dropped _ _ Op.get _ unused same _ =
+        (rw unused (inr same), λ p. absurd (true≢false (sym p ∙ unused)))
+    holds_dropped _ _ Op.other _ unused same removable = (rw unused (inr same), λ _. removable refl)
+    holds_dropped _ _ Op.call never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.return never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ (Op.abort _) never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.loop never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.unreachable never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.storage never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.exit never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.block never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.switch never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.end_storage never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.end_block never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.end_loop never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.case never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ Op.end_switch never _ _ _ = absurd (false≢true never)
+    holds_dropped _ _ _ _ unused same _ = rw unused (inr same)
+
+    drops : (leads dropped_in : ℕ → Option ℕ)
+        → let new : State = record old { leads = leads; dropped_in = dropped_in } in
+          is_step (op here) ≡ true
+          → old.used here ≡ false
+          → (op here ≡ Op.other → Removable)
+          → ((position : ℕ) → ¬ (op position ≡ Op.storage) → leads position ≡ old.leads position)
+          → ((storage : ℕ) → old.leads storage ≡ none → leads storage ≡ none)
+          → (op here ≡ Op.store → IsUnstored store listing new here (row store listing here).a)
+          → ((number : ℕ)
+              → old.read number ≡ false
+              → old.dropped_in number ≡ old.loop
+              → dropped_in number ≡ old.loop)
+          → (op here ≡ Op.set → IsDead store listing new here here)
+          → Marking store listing new count here
+    drops leads dropped_in is unused removable same noted unstored still dies =
+        let new : State = record old { leads = leads; dropped_in = dropped_in } in
+        let kind = as_step _ is in
+        let change = same_leads old new here (λ _ _. refl) (λ _ p _. p) (λ _ p. p) same in
+        let current =
+          so_far store listing floor count shape old new here before change kind.no_loop.1 in
+        let apart =
+          not_a_target store listing floor count shape old new here before change kind.no_loop.1
+            kind.opens_nothing.0 in
+        let nexts = with_next before.nexts here old.next in
+        advance store listing floor count shape old new here before change
+          (always_same old new (λ _. refl) (λ _ p. p) before.always)
+          (holds_dropped new nexts (op here) is unused
+            (next_here before.nexts here old.next
+              ∙ current.0
+              ∙ sym (next_later before.nexts here old.next (suc here) omega))
+            removable)
+          (heads_on store listing floor count shape old new here before change kind.no_loop.1 apart
+            refl)
+          (λ _ _ closed. absurd (never_final _ kind.opens_nothing.2 closed.0))
+          (λ p. p, λ storage _ p. inr (noted storage p, λ _. unused)) (λ p _. unstored p)
+          (cleared_further store listing floor count shape old new here before change kind.no_switch
+            (λ p. p) (λ _. refl) (λ _ _. inr (rw (kind.opens_nothing.1, unused)))
+            λ _ _ _ near. inl near)
+          (same_loops store listing floor count shape old new here before change kind.no_loop.1
+            (λ first p q. kind.no_loop.0 (
+              ap op (sym q)
+              ∙ (subst (IsOutermost store listing old (suc here)) p before.loops).0.0))
+            (refl, refl))
+          (same_dead store listing floor count shape old new here before change (refl, refl)
+            λ number. elim [
+              | inl stale ↦ inl stale
+              | inr (unread, place) ↦ inr (unread, still number unread place)
+            ])
+          λ p _. dies p
+
+    pub drops_value :
+        is_step (op here) ≡ true
+        → ¬ (op here ≡ Op.set) × ¬ (op here ≡ Op.store)
+        → old.used here ≡ false
+        → (op here ≡ Op.other → Removable)
+        → Marking store listing old count here
+    drops_value is other unused removable =
+        drops old.leads old.dropped_in is unused removable (λ _ _. refl) (λ _ p. p)
+          (λ p. absurd (other.1 p)) (λ _ _ p. p) λ p. absurd (other.0 p)
+
+    pub drops_store : (leads : ℕ → Option ℕ)
+        → op here ≡ Op.store
+        → let storage = (row store listing here).a in
+          storage < 2 ^ 31 × (op storage ≡ Op.storage) × (old.used storage ≡ false)
+          → Sets old.leads leads storage none
+          → Marking store listing (record old { leads = leads }) count here
+    drops_store leads is (small, kind, idle) set =
+        let storage = (row store listing here).a in
+        let unused =
+          by_cases (old.used here)
+            (λ p. absurd (true≢false (sym (before.always.stores here is p small) ∙ idle))) λ p. p in
+        drops leads old.dropped_in (ap is_step is) unused (λ p. absurd (cc only (is, p)))
+          (λ position other. set.1 position λ same. other (ap op same ∙ kind))
+          (λ other p. elim (compare_numbers other storage) [
+            | yes same ↦ ap leads same ∙ set.0
+            | no differ ↦ set.1 other differ ∙ p
+          ])
+          (λ _. (small, kind, inr (set.0, λ _. idle))) (λ _ _ p. p) λ p. absurd (cc only (is, p))
+
+    pub drops_set : (dropped_in : ℕ → Option ℕ)
+        → op here ≡ Op.set
+        → old.read (c here) ≡ false
+        → Sets old.dropped_in dropped_in (c here) old.loop
+        → Marking store listing (record old { dropped_in = dropped_in }) count here
+    drops_set dropped_in is unread set =
+        let new : State = record old { dropped_in = dropped_in } in
+        let unused =
+          by_cases (old.used here)
+            (λ p. absurd (true≢false (sym (before.always.sets here is p) ∙ unread))) λ p. p in
+        let later = unread_so_far old (suc here) (c here) before unread in
+        let no_end : ¬ (op here ≡ Op.end_loop) = λ p. cc only (is, p) in
+        let placed : (found : Option ℕ)
+            → old.loop ≡ found
+            → IsInLoop store listing new here
+              ⊎ (¬ (IsInLoop store listing new here)
+                  × ((start end : ℕ) → ¬ (IsOpen store listing Op.loop here start end))) =
+          elim [
+            | some first ↦ λ p.
+                let ((_, _, _, lasts), _) =
+                  subst (IsOutermost store listing old (suc here)) p before.loops in
+                inl (first, p, omega lasts)
+            | none ↦ λ p. inr (λ q. none-ne-some q.0 (sym p ∙ q.1),
+                λ start end it.
+                  subst (IsOutermost store listing old (suc here)) p before.loops start end
+                    (loop_goes_on store listing floor count shape here start end no_end it))
+          ] in
+        drops old.leads dropped_in (ap is_step is) unused (λ p. absurd (cc only (is, p)))
+          (λ _ _. refl) (λ _ p. p) (λ p. absurd (cc only (is, p)))
+          (λ number _ p. elim (compare_numbers number (c here)) [
+            | yes same ↦ ap dropped_in same ∙ set.0
+            | no differ ↦ set.1 number differ ∙ p
+          ])
+          λ _. record {
+            later = λ site p q.
+                by_cases (ltb here site) (λ r. later site (grind_qf only r) q)
+                  λ r.
+                    let same : site ≡ here = grind_qf only (p, r) in
+                    absurd (cc only (is, sym (ap op same) ∙ q));
+            around = elim (placed old.loop refl) [
+              | inl within ↦ inl (within, inr (unread, set.0))
+              | inr (outside, never) ↦ inr (outside, λ start end it. absurd (never start end it))
+            ];
+          }
+
+    holds_kept : (new : State) (nexts : ℕ → Option ℕ) (kind : Op)
+        → can_stay kind ≡ true
+        → Stays store listing new nexts here
+        → (kind ≡ Op.get → new.read (c here) ≡ true)
+        → Holds store listing new nexts here kind
+    holds_kept _ _ Op.get _ (used, nowhere, reads) read = (rw used (nowhere, reads), λ _. read refl)
+    holds_kept _ _ Op.other _ (used, nowhere, reads) _ =
+        (rw used (nowhere, reads), λ p. absurd (true≢false (sym used ∙ p)))
+    holds_kept _ _ Op.call _ it _ = it
+    holds_kept _ _ Op.return _ it _ = it
+    holds_kept _ _ (Op.abort _) _ it _ = it
+    holds_kept _ _ Op.loop _ it _ = it
+    holds_kept _ _ Op.unreachable _ it _ = it
+    holds_kept _ _ Op.nothing never _ _ = absurd (false≢true never)
+    holds_kept _ _ Op.storage never _ _ = absurd (false≢true never)
+    holds_kept _ _ Op.exit never _ _ = absurd (false≢true never)
+    holds_kept _ _ Op.block never _ _ = absurd (false≢true never)
+    holds_kept _ _ Op.end_storage never _ _ = absurd (false≢true never)
+    holds_kept _ _ Op.end_block never _ _ = absurd (false≢true never)
+    holds_kept _ _ Op.end_loop never _ _ = absurd (false≢true never)
+    holds_kept _ _ Op.case never _ _ = absurd (false≢true never)
+    holds_kept _ _ Op.end_switch never _ _ = absurd (false≢true never)
+    holds_kept _ _ _ _ (used, nowhere, reads) _ = rw used (nowhere, reads)
+
+    mod _ (new : State) (middle : ℕ → Bool) (is : can_stay (op here) ≡ true)
+        (set : Sets old.used middle here true) (needs : Needs listing here middle new.used)
+        (more : (number : ℕ) → old.read number ≡ true → new.read number ≡ true)
+        (leads : new.leads ≡ old.leads) where
+      pub keeping : Change listing old new here
+      keeping =
+          let unset : true ≡ false → op here ≡ Op.exit = λ never. absurd (true≢false never) in
+          same_leads old new here (marks_later old new here middle true set needs unset)
+            (marks_more old new here middle true set needs unset) more
+            λ position _ i. leads i position
+
+      pub keeps :
+          Reads store listing new here
+          → (op here ≡ Op.get ⊎ op here ≡ Op.set → new.read (c here) ≡ true)
+          → (new.next ≡ none) × (new.lacks_store ≡ old.lacks_store)
+          → IsCleared store listing floor count shape old new here before keeping
+          → IsOutermost store listing new here new.loop
+          → AreDead store listing floor count shape old new here before keeping
+          → Marking store listing new count here
+      keeps reads read same clean loops dead =
+          let used = needs.more here set.0 in
+          let plain = stays_open _ is in
+          advance store listing floor count shape old new here before keeping
+            (always_marked old new here middle true set needs (λ never. absurd (true≢false never))
+              more (plain, differs can_stay _ Op.nothing is refl) (λ p. read (inr p))
+              (λ p. reads.first (ap reads_a p)) before.always)
+            (holds_kept new (with_next before.nexts here new.next) (op here) is
+              (used, next_here before.nexts here new.next ∙ same.0, reads) λ p. read (inl p))
+            (λ target p. absurd (none-ne-some target (sym same.0 ∙ p)))
+            (λ _ _ closed. absurd (never_final _ plain closed.0)) (λ p. same.1 ∙ p,
+              λ storage kind p. inr ((λ i. leads i storage) ∙ p,
+                λ q. absurd (differs can_stay _ Op.storage is refl (ap op (sym q) ∙ kind))))
+            (λ _ p. absurd (true≢false (sym used ∙ p))) clean loops dead
+            λ _ p. absurd (true≢false (sym used ∙ p))

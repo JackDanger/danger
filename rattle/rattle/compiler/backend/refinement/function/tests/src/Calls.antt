@@ -1,0 +1,193 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for `Goes` at a call of a function or a routine.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌≤◌
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, call
+from RattleFunction.Agreement use Encodes, IsWellFormed, is_private, lies_on
+from RattleFunction.Frames use Frame, call_frame, frames_after
+from RattleFunction.Function use CallSite
+from RattleFunction.Operations use IsRoutine, at_builtin, resumed, routine_result
+from RattleFunction.Processor use Cpu, Routine, Setting, function, program_in
+from RattleFunction.Proofs.Frame use
+    Grows, Slots, callers_stay_private, frame_after_others, whose_block
+from RattleFunction.Proofs.Moves use lies_on_cases
+from RattleFunction.Simulation use IsCall, IsReturn, State, arrives, by_routine
+from RattleFunctionTests.Goes use Activation, Goes, IsReady, Keeps, entered
+from RattleFunctionTests.Rules use enters, given_well_formed, moves_by
+from RattleFunctionTests.Toy use
+    Instruction, PointsToCode, Registers, Represents, get, restored, sp, toy
+from RattleIeee.Compare use below
+from RattleInstances.Program use enter
+from RattleInstances.Thread use returns
+from RattleLanguage.Bytes use Range, end_of, range
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use op, ret
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use refl, subst, subst⁻¹, ◌≡◌
+
+lies_on_more : (low middle high : ℕ) (it : Range)
+    → low ≤ middle
+    → middle ≤ high
+    → lies_on (range middle (high - middle)) it ≡ true
+    → lies_on (range low (high - low)) it ≡ true
+lies_on_more low middle high it first second lies =
+    grind_qf only (lies_on_cases middle high it second lies, first, second)
+
+mod _ {code : List Instruction} {setting : Setting} {address : ℕ} {body : List Value → Computation}
+    {it : Activation code setting address body} where
+  mod _ {slots : Slots} {memory : Memory} {cpu : Cpu Registers} {arguments : List Value}
+      (ready : IsReady it slots memory cpu arguments) where
+    -- What is known once a callee has returned.
+    abbrev pub AfterCall : Value → (Then : Memory → Cpu Registers → Type 0) → Type 0
+    AfterCall value Then =
+        (word : ℕ) (after : Memory) (bytes : ℕ → ℕ)
+        → Represents (Encodes (PointsToCode setting.image) after) value word
+        → Grows setting memory after
+        → Keeps it slots after bytes
+        → ((spilled : ℕ)
+            → get sp cpu ≤ spilled
+            → is_private setting memory spilled ≡ true
+            → bytes spilled ≡ cpu.bytes spilled)
+        → Then after (record { registers = restored cpu.registers.saved word; bytes = bytes })
+
+    abbrev calling :
+        Thread → List Frame → List History.Access → (steps instructions : ℕ) → State (toy code)
+    calling thread frames touched steps instructions = record {
+      thread = thread;
+      memory = memory;
+      frames = frames;
+      touched = touched;
+      steps = steps;
+      cpu = cpu;
+      tables = tt;
+      instructions = instructions;
+    }
+
+    mod _ (routine : Routine) (thread : Thread) (frames : List Frame)
+        (touched : List History.Access) (m n : ℕ) where
+      is_a_call :
+          setting.image.entry routine ≡ some cpu.registers.now.pc
+          → IsCall (toy code) setting routine arguments (calling thread frames touched m n)
+      is_a_call is_at =
+          let (limit_fits, top_fits) = it.is_entry.is_call.passes.1 in
+          let (same_limit, below) = ready.has_stack in
+          record {
+            is_at = is_at;
+            in_sync = ready.keeps.agree;
+            passes = (ready.passes, (omega (limit_fits, same_limit), omega (top_fits, below)));
+            stack_is_free = λ id block found. elim (whose_block ready.keeps id block found) [
+              | inl is_slot ↦ ready.above id block is_slot
+              | inr is_old ↦
+                  lies_on_more (get sp cpu) (entered it).sp (end_of setting.stack) block.addresses
+                    below top_fits (it.is_entry.is_call.stack_is_free id block is_old)
+            ];
+          }
+
+      after_call :
+          (value : Value) (Then : Memory → Cpu Registers → Type 0) (later : State (toy code))
+          → IsWellFormed setting memory cpu.bytes
+          → IsReturn
+              (toy code)
+              setting routine arguments
+              (calling thread frames touched m n)
+              value later
+          → AfterCall value Then
+          → Then later.memory later.cpu
+      after_call _ Then later well_formed is_return rest =
+          subst (λ registers. Then later.memory (record later.cpu { registers = registers }))
+            is_return.returns.2
+            (rest is_return.returns.0 later.memory later.cpu.bytes is_return.returns.1
+              (record { keeps = is_return.memory.same_addresses })
+              (frame_after_others ready.keeps _ (callers_stay_private ready.keeps well_formed)
+                is_return.memory (λ _ above _. grind_qf only (above, ready.has_stack.1))
+                is_return.in_sync)
+              λ spilled above. is_return.memory.same_private_bytes spilled (grind_qf only above))
+
+    pub calls_function :
+        {stepped : ℕ} {callee : Callee} {result : Concrete} {next : Caller} {callers : List Caller}
+        {frames : List Frame} {touched : List History.Access}
+        → setting.image.entry (function callee result 0) ≡ some cpu.registers.now.pc
+        → ((value : Value) (touched_since : List History.Access)
+            → AfterCall value
+                λ after. Goes it 0 1 0 (resumed (next value) callers) frames after touched_since)
+        → Goes it 1 stepped 1
+            (at_node (op (inr (call callee arguments result)) next) callers)
+            frames memory touched cpu
+    calls_function {callee} {result} {next} {callers} {frames} {touched} is_at rest =
+        given_well_formed λ well_formed. enters (record {
+          out = λ origin m n a b.
+              let site : CallSite = record {
+                callee = callee;
+                arguments = arguments;
+                result_type = result;
+                way = 0;
+                callers = next ∷ callers;
+              } in
+              let thread =
+                resumed (enter (program_in setting) (call callee arguments result))
+                  (next ∷ callers) in
+              arrives (
+                inr ((omega a, omega b),
+                  inr (site,
+                    record {
+                      has_entered = refl;
+                      is_call =
+                          is_a_call (function callee result 0) thread (call_frame ∷ frames) touched
+                            m n is_at;
+                      has_frame = refl;
+                    },
+                    λ later exits.
+                      let continued : Goes it 0 0 0 (at_node (ret exits.result) (next ∷ callers))
+                          (call_frame ∷ frames) later.memory later.touched later.cpu =
+                        moves_by (returns exits.result next callers) (
+                          after_call (function callee result 0) thread (call_frame ∷ frames) touched
+                            m n exits.result
+                            (λ after.
+                              Goes it 0 1 0 (resumed (next exits.result) callers) frames after
+                                later.touched)
+                            later well_formed exits.is_return (rest exits.result later.touched)) in
+                      inr (
+                        (subst⁻¹
+                            (λ (pair : Thread × List Frame).
+                              Goes it 0 0 0 pair.0 pair.1 later.memory later.touched later.cpu)
+                            (λ i. (exits.is_returning i, exits.same_frames i)) continued).out
+                          later later.steps later.instructions omega omega))));
+        })
+
+    pub calls_routine :
+        {fuel stepped executed : ℕ} {o : Builtin} {routine : Routine}
+        {next : BuiltinAnswer o → Computation} {callers : List Caller} {frames : List Frame}
+        {touched : List History.Access}
+        → IsRoutine o routine arguments
+        → setting.image.entry routine ≡ some cpu.registers.now.pc
+        → ((answer : BuiltinAnswer o)
+            → AfterCall (routine_result o answer) λ after.
+              Goes it fuel 1 executed
+                (resumed (next answer) callers)
+                (frames_after (at_builtin o next callers) frames)
+                after [])
+        → Goes it fuel stepped executed (at_builtin o next callers) frames memory touched cpu
+    calls_routine {fuel} {executed} {o} {routine} {next} {callers} {frames} {touched} is_routine
+          is_at rest =
+        given_well_formed λ well_formed. record {
+          out = λ origin m n a b.
+              by_routine {o = o} {next = next} refl is_routine
+                (is_a_call routine (at_builtin o next callers) frames touched m n is_at)
+                λ answer later is_return.
+                  (after_call routine (at_builtin o next callers) frames touched m n
+                      (routine_result o answer)
+                      (λ after.
+                        Goes it fuel 1 executed (resumed (next answer) callers)
+                          (frames_after (at_builtin o next callers) frames) after [])
+                      later well_formed is_return (rest answer)).out
+                    origin (suc m) n (omega a) b;
+        }

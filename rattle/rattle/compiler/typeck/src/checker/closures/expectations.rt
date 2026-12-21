@@ -1,0 +1,264 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a closure's context says of its signature and its kind.
+
+ghost { from Rattle.typeck.specs.Ids use Grows, HasAnyTy, HasExpectation, HasTy, HasTys };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use super::{Expectation, is_closure};
+use crate::checker::Checker;
+use base::{SmallVec, Span};
+use types::{Goal, Head, LangItem, Ty};
+use walk::{Preorder, Seen};
+
+impl<'src> Checker<'src> {
+    /// For `&|x| ..` and `Box::new(|x| ..)`, where a `dyn` pointer is expected.
+    pub(crate) fn foresee_dyn(&mut self, inner: syntax::Expr<'src>, expected: Option<Ty>)
+        requires { HasAnyTy self.old.cx expected }
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        let Some(wanted) = expected else {
+            return;
+        };
+        if let Some(object) = self.dyn_argument(wanted) {
+            let tail = innermost_tail(inner);
+            let value = if is_closure(tail) { tail } else { inner };
+            self.cx
+                .set_becomes_dyn(Some((self.at(value.span()), object)));
+        }
+    }
+
+    pub(super) fn expectation_of_closure(
+        &mut self,
+        span: Span,
+        expected: Option<Ty>,
+    ) -> Option<Expectation>
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpectation self.new.cx) }
+    {
+        self.solve();
+        let of_pointer = self.expectation_of_pointer(expected);
+        match of_pointer.or(self.expectation_of_dyn(span)) {
+            None => self.expectation_of_bounds(expected?),
+            found => found,
+        }
+    }
+
+    fn expectation_of_bounds(&mut self, expected: Ty) -> Option<Expectation>
+        requires { HasTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpectation self.new.cx) }
+    {
+        let direct = self.expectation(Some(expected));
+        if matches!(direct, Some(it) if it.kind == LangItem::Fn) {
+            return direct;
+        }
+        self.with_supertraits(direct, expected).or(direct)
+    }
+
+    pub(super) fn expectation_of_dyn(&self, span: Span) -> Option<Expectation>
+        ensures { IfSome result (HasExpectation self.now.cx) }
+    {
+        let (closure, object) = self.cx.becomes_dyn()?;
+        if closure != span {
+            return None;
+        }
+        self.with_bounds(None, self.cx.children(object))
+    }
+
+    fn expectation_of_pointer(&mut self, expected: Option<Ty>) -> Option<Expectation>
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpectation self.new.cx) }
+    {
+        let pointer = expected?;
+        let (binds, result) = self.cx.as_function(pointer)?;
+        let parts = self.cx.pointer_parts(pointer);
+        Some(Expectation {
+            kind: LangItem::Fn,
+            binds,
+            parameters: self.tuple_type(parts.as_slice().get(1..)?),
+            result: Some(result),
+        })
+    }
+
+    /// Call it right after `solve`.
+    pub(crate) fn expectation(&self, expected: Option<Ty>) -> Option<Expectation>
+        requires { HasAnyTy self.now.cx expected }
+        ensures { IfSome result (HasExpectation self.now.cx) }
+    {
+        let (pending, mut found) = (self.bounds_on(expected?), None);
+        for &(bound, _) in pending.as_slice() {
+            found = self.with_bound(found, bound);
+        }
+        found
+    }
+
+    /// They all have to be known, since any of them may be the strictest.
+    fn with_supertraits(&mut self, direct: Option<Expectation>, expected: Ty) -> Option<Expectation>
+        requires { IfSome direct (HasExpectation self.old.cx) × HasTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpectation self.new.cx) }
+    {
+        let mut pending = Preorder::over(self.bounds_on(expected).as_slice());
+        let (mut seen, mut found) = (Seen::new(), direct);
+        while let Some((bound, witness)) = pending.next() {
+            if self.read_bound(bound).is_some() {
+                found = self.with_bound(found, bound);
+            } else if seen.is_new(self.cx.head(bound))
+                && !self.enter_supertraits(&mut pending, bound, witness)
+            {
+                return None;
+            }
+        }
+        found
+    }
+
+    fn enter_supertraits(
+        &mut self,
+        pending: &mut Preorder<(Ty, Ty)>,
+        bound: Ty,
+        witness: Ty,
+    ) -> bool
+        requires {
+            HasTy self.old.cx bound
+            × HasTy self.old.cx witness
+            × All (λ it. HasTy self.old.cx it.0 × HasTy self.old.cx it.1) pending.old
+        }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × All (λ it. HasTy self.new.cx it.0 × HasTy self.new.cx it.1) pending.new
+        }
+    {
+        let Some(supertraits) = self.cx.supertraits(bound, witness) else {
+            return false;
+        };
+        pending.enter(supertraits.as_slice());
+        true
+    }
+
+    /// The pending bounds on a type, oldest first, each with its witness.
+    fn bounds_on(&self, ty: Ty) -> SmallVec<(Ty, Ty)>
+        requires { HasTy self.now.cx ty }
+        ensures { All (λ it. HasTy self.now.cx it.0 × HasTy self.now.cx it.1) result }
+    {
+        let (ids, mut bounds) = (self.goals_about(ty), SmallVec::new());
+        for &id in ids.as_slice() {
+            if let Some(found) = self.bound_at(id, ty) {
+                bounds.push(found);
+            }
+        }
+        bounds
+    }
+
+    /// In order, the numbers of the goals that sleep until this type is known, and of all that are awake.
+    fn goals_about(&self, ty: Ty) -> Vec<usize>
+        requires { HasTy self.now.cx ty }
+    {
+        let mut ids = match self.cx.head(ty) {
+            Head::Unknown(unknown) => self.stuck_goals.waiting_for(unknown).as_slice().to_vec(),
+            _ => Vec::new(),
+        };
+        ids.sort_unstable();
+        for id in self.stuck_goals.len()..self.cx.pending().len() {
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// A pending goal's bound and witness, if it is a bound on this type.
+    fn bound_at(&self, id: usize, subject: Ty) -> Option<(Ty, Ty)>
+        requires { HasTy self.now.cx subject }
+        ensures { IfSome result (λ it. HasTy self.now.cx it.0 × HasTy self.now.cx it.1) }
+    {
+        if let Some(&(_, Goal::Holds { bound, witness })) = self.cx.pending().get(id)
+            && let Some((_, ty)) = self.cx.as_bound(bound)
+            && self.cx.resolve(ty) == self.cx.resolve(subject)
+        {
+            return Some((bound, witness));
+        }
+        None
+    }
+
+    fn with_bounds(&self, earlier: Option<Expectation>, bounds: &[Ty]) -> Option<Expectation>
+        requires { IfSome earlier (HasExpectation self.now.cx) × HasTys self.now.cx bounds.now }
+        ensures { IfSome result (HasExpectation self.now.cx) }
+    {
+        let mut found = earlier;
+        for &bound in bounds {
+            found = self.with_bound(found, bound);
+        }
+        found
+    }
+
+    /// The first `Fn` bound gives the signature, and the strictest gives the kind.
+    fn with_bound(&self, earlier: Option<Expectation>, bound: Ty) -> Option<Expectation>
+        requires { IfSome earlier (HasExpectation self.now.cx) × HasTy self.now.cx bound }
+        ensures { IfSome result (HasExpectation self.now.cx) }
+    {
+        match (earlier, self.read_bound(bound)) {
+            (Some(first), Some(Expectation { kind, .. }))
+                if kind == LangItem::Fn || first.kind == LangItem::FnOnce => {
+                Some(Expectation { kind, ..first })
+            }
+            (_, later) => earlier.or(later),
+        }
+    }
+
+    /// An `Fn` bound, whose parts after any `Self` are its parameters and its result.
+    fn read_bound(&self, bound: Ty) -> Option<Expectation>
+        requires { HasTy self.now.cx bound }
+        ensures { IfSome result (HasExpectation self.now.cx) }
+    {
+        let (head, parts) = self.cx.node(bound);
+        let Head::Bound {
+            trait_id,
+            binds,
+            has_self,
+        } = head
+        else {
+            return None;
+        };
+        let kind = self.cx.kind_of_call(trait_id)?;
+
+        let (parameters, binding) = if has_self {
+            (parts[1], parts.get(2))
+        } else {
+            (parts[0], parts.get(1))
+        };
+        let result = match binding {
+            Some(&fixed) => Some(self.cx.child(fixed, 0)),
+            None => None,
+        };
+        Some(Expectation {
+            kind,
+            binds,
+            parameters,
+            result,
+        })
+    }
+}
+
+/// The expression that gives this one its value, inside any blocks that have no label.
+fn innermost_tail<'src>(source: syntax::Expr<'src>) -> syntax::Expr<'src> {
+    let mut inner = source;
+    while let Some(tail) = tail_of(inner) {
+        inner = tail;
+    }
+    inner
+}
+
+fn tail_of<'src>(source: syntax::Expr<'src>) -> Option<syntax::Expr<'src>> {
+    let statements = match source.kind() {
+        syntax::ExprKind::Block { label: None, block } | syntax::ExprKind::Unsafe(block) => {
+            block.statements()
+        }
+        _ => return None,
+    };
+    match statements.get(statements.len().checked_sub(1)?)?.kind() {
+        syntax::StatementKind::Expr {
+            value,
+            has_semicolon: false,
+        } => Some(value),
+        _ => None,
+    }
+}

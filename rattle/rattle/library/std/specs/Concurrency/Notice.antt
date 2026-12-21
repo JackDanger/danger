@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a promised notification, its waiters and its flag mean.
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+pub from Rattle.core.specs.Threads.Levels use Level
+from Rattle.std.specs.Concurrency.Latch use Latch, Shows, debt_named, flatch, fnamed
+from Rattle.std.specs.Concurrency.Mutex use MaybeLevel, is_some, level_or_zero
+from RattleAssertions.Shares use Share, half, whole
+pub from RattleDescriptions.Locking use Acquires, Debt, MayTake, MayWaitFor, paying
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleMachine.History use Message, View
+from RattleOwnership.Atom use has_credit
+from RattleOwnership.Builtin use datum_model
+from RattleOwnership.Formula use Definition, Formula, fatom, fincluded, ftrue, fvariable, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Formula.Forms use ffalse
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, left_of, model_at, number, number_of, right_of, unlisted
+from RattleOwnership.Name use Name, item
+from RattleOwnership.Values use argument
+from RattleSpecs.Accounts use Account
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+pub record Promise : Type 0 where
+  pub debt : Debt
+  -- It has the credit that moving to another thread costs.
+  pub may_move : Bool
+
+pub record Waiter : Type 0 where
+  pub level : ℕ
+  pub has_waited : Bool
+
+pub record IsNew (level : ℕ) (promise : Promise) (waiter : Waiter) (flag : Bool) : Type 0 where
+  pub is_owed : promise.debt.is_owed ≡ true
+  pub has_level : promise.debt.level ≡ level
+  pub may_move : promise.may_move ≡ true
+  pub is_waiting : waiter ≡ record { level = level; has_waited = false }
+  pub is_unset : flag ≡ false
+
+-- Every debt that is left is above both the promise and the mutex.
+pub record MayWait (waiter : Waiter) (mutex : MaybeLevel) (left : Account) : Type 0 where
+  pub has_level : is_some mutex ≡ true
+  pub may_sleep : MayWaitFor waiter.level left
+  pub may_lock : MayWaitFor (level_or_zero mutex) left
+
+-- ---- The permit is a ghost variable, which the brand names. The promise and the flag have half each.
+
+abbrev pub permit_of {𝓁} : (brand : Name {𝓁}) → ℕ
+permit_of (item _ _ argument) = number_of (datum_model argument)
+permit_of _ = 0
+
+abbrev pub fpending {𝓁} : (brand : Name {𝓁}) → Formula {𝓁}
+fpending brand = fvariable (permit_of brand) (half whole) (number 0)
+
+abbrev pub fkept {𝓁} : (brand : Name {𝓁}) → Formula {𝓁}
+fkept brand = fsome Share λ q. fvariable (permit_of brand) q (number 1)
+
+-- ---- The word is a latch, which tells each reader that the promise was kept.
+
+pub record Site : Type 0 where
+  pub word : Pointer
+  pub start : View
+  pub unset : Message
+  pub setter : ℕ
+  pub credits : ℕ
+
+-- Its taker is its setter, so nobody can take what it carries.
+abbrev pub latch_at : (level : ℕ) → Site → Latch
+latch_at level site = record {
+  flag = site.word;
+  level = some (suc level);
+  credits = site.credits;
+  start = site.start;
+  unset = site.unset;
+  promised = 0;
+  setter = site.setter;
+  taker = site.setter;
+}
+
+abbrev pub debt_at : (level : ℕ) → Site → (name : ℕ) → Debt
+debt_at level site name =
+    record { is_owed = true; level = level; promise = debt_named (latch_at level site) name }
+
+-- ---- Models
+
+abbrev pub level_in : Model → Level
+level_in = number_of
+
+abbrev pub is_on : Model → Bool
+is_on m = eqb (number_of m) 1
+
+abbrev pub waiter_in : Model → Waiter
+waiter_in m = record { level = number_of (left_of m); has_waited = is_on (right_of m) }
+
+abbrev pub debt_in : Model → Debt
+debt_in m =
+    let part = λ (i : ℕ). number_of (model_at (unlisted m) i) in
+    record {
+      is_owed = true;
+      level = part 0;
+      promise = record {
+        name = part 1;
+        futex = record {
+          address = part 2;
+          level = suc (part 0);
+          place = 0;
+          sole = none;
+          credits = part 3;
+        };
+      };
+    }
+
+abbrev pub promise_in : Model → Promise
+promise_in m = record { debt = debt_in (left_of m); may_move = is_on (right_of m) }
+
+-- ---- The types. A `&` to one gives nothing.
+
+abbrev pub when_owned {𝓁} : (Model → Value → Formula {𝓁}) → Definition {𝓁}
+when_owned owned = record { owned = owned; lent = λ _ _ _. ffalse; pinned = none }
+
+abbrev pub Holds : Concrete → (field v : Value) → Type 0
+Holds c field v = (marker : Value) × (aggregate c 0 (to_values [ field, marker ]) ≡ v)
+
+abbrev pub brand_definition {𝓁} : (brand : Name {𝓁}) → Definition {𝓁}
+brand_definition brand = when_owned λ _ _. fvariable (permit_of brand) whole (number 0)
+
+abbrev pub flag_definition {𝓁} : Concrete → (brand : Name {𝓁}) → Definition {𝓁}
+flag_definition c brand = when_owned λ m v.
+    fgiven (Holds c (Value.bool (is_on m)) v) (cond (is_on m) (fkept brand) (fpending brand))
+
+mod _ {𝓁} ⦃D : Declarations⦄ where
+  abbrev pub fnotice : (brand : Name {𝓁}) → Lifetime → (level : ℕ) → Site → Formula {𝓁}
+  fnotice brand κ level site =
+      let l = latch_at level site in
+      fsome (Lifetime × Shows l 0 site.unset.bytes) λ z. fincluded κ z.0 ⋆ flatch z.0 l (fkept brand)
+
+  abbrev pub promise_definition : Concrete → (brand : Name {𝓁}) → Lifetime → Definition {𝓁}
+  promise_definition c brand κ = when_owned λ m v.
+      let it = promise_in m in
+      let level = it.debt.level in
+      let name = it.debt.promise.name in
+      fsome ((site : Site) × (debt_at level site name ≡ it.debt) × Holds c (ptr site.word) v) λ z.
+        fnotice brand κ level z.0
+        ⋆ fnamed (latch_at level z.0) name
+        ⋆ fpending brand
+        ⋆ cond it.may_move (fsome ((i : ℕ) × i < z.0.credits) λ y. fatom (has_credit y.0)) ftrue
+
+  abbrev pub waiter_definition : Concrete → (brand : Name {𝓁}) → Lifetime → Definition {𝓁}
+  waiter_definition c brand κ = when_owned λ m v.
+      let it = waiter_in m in
+      fsome ((site : Site) × Holds c (ptr site.word) v)
+        λ z. fnotice brand κ it.level z.0 ⋆ cond it.has_waited (fkept brand) ftrue

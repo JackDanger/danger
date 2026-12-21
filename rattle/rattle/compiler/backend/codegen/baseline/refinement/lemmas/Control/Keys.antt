@@ -1,0 +1,113 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loading the value of a `switch`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core, bit_count, set_register
+from Rattle.x64_refinement.specs.Instructions use Bits64, Rax, Rdx, Width
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    IsScalar, LoadScalar, ZeroExtendTo, as_scalar, int_width, operand_repr, scalar_width, word_at
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, an_int, is_signed_long
+from Rattle.x64_refinement.specs.Internal.Long use is_long_operand
+from Rattle.x64_refinement.specs.Internal.Statement use LoadAnyKey, LoadKey
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, at_address, go, the_context
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use repr_of_operand, run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use low_bits-to_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use long_operand, run_load_long
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use by_choice
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use halves, long, word
+from Rattle.x64_refinement.specs.Lemmas.Values use IsWordSized, int_is_scalar
+from RattleDenotation.Context use as_bits
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleIntegers.Integer use ℤ
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use IntTy, Operand, i128, u128
+from RattleLanguage.Value use Value, int, width
+from RattleMachine.Thread use Computation
+from std.Bool use Bool, false, true
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub HasKey : (is_long : Bool) → Core → (bits : ℕ) → Type 0
+HasKey true s bits = (s.register Rax ≡ word_at bits 0) × (s.register Rdx ≡ word_at bits 8)
+HasKey false s bits = s.register Rax ≡ bits
+
+long_key : (signed : Bool) (n : ℤ) (bits : ℕ)
+    → as_bits (int (long signed) n) ≡ some bits
+    → (word n 0 ≡ word_at bits 0) × (word n 1 ≡ word_at bits 8)
+long_key true n _ has_bits = grind_qf only (has_bits, halves n)
+long_key false n _ has_bits = grind_qf only (has_bits, halves n)
+
+bit_count-int_width : (ty : IntTy) → IsWordSized ty → bit_count (int_width ty) ≡ width ty
+bit_count-int_width u128 never = absurd never
+bit_count-int_width i128 never = absurd never
+bit_count-int_width _ _ = refl
+
+loads_scalar : (plan : Plan) (source : Operand) (at : Placement) (from to : ℕ)
+    → LoadScalar plan Rax source at from to
+    → IsScalar (operand_repr plan source)
+loads_scalar _ (Mir.copy _) _ _ _ code = code.fact.0
+loads_scalar _ (Mir.constant _ _) _ _ _ code = code.fact
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (to : ℕ) where
+  run_zero_extend : (w : Width) (from word bits : ℕ) (s : Core)
+      → ZeroExtendTo w at from to
+      → word % 2 ^ bit_count w ≡ bits
+      → ((t : Core) → (kept t ≡ kept s) × (t.register Rax ≡ bits) → At aim tree h to t)
+      → At aim tree h from (set_register Rax word s)
+  run_zero_extend Bits64 _ word bits _ code is_key rest = assuming λ _ words.
+      let is_low : word % 2 ^ 64 ≡ bits = is_key in
+      at_address code (rest _ (refl, omega only (is_low, words.register Rax)))
+  run_zero_extend _ _ _ _ _ code is_key rest = go code tt tt refl (rest _ (refl, is_key))
+
+  pub run_load_key : {scope : Scope this} {rsp : ℕ} {locals : Locals} (from : ℕ) (s : Core)
+      → Ready scope rsp locals h.shared (kept s)
+      → (source : Operand) (value : Value) (bits : ℕ) → LoadKey this.plan source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → as_bits value ≡ some bits
+      → ((t : Core) → (kept t ≡ kept s) × (t.register Rax ≡ bits) → At aim tree h to t)
+      → At aim tree h from s
+  run_load_key from s ready source (int ty n) bits code is_read has_bits rest =
+      run_load_scalar at _ ready Rax source (int ty n) code.first is_read
+        λ word (_, is_word, is_sized).
+          let is_kind : as_scalar (operand_repr this.plan source) ≡ an_int ty =
+            cc only (int_is_scalar ty n is_sized,
+              subst (λ repr. HasRepr this repr (int ty n))
+                (loads_scalar this.plan source at from _ code.first)
+                (repr_of_operand ready.frame source (int ty n) is_read)) in
+          let is_key : word % 2 ^ bit_count (int_width ty) ≡ bits =
+            ap₂ (λ a count. a % 2 ^ count) is_word (bit_count-int_width ty is_sized)
+            ∙ low_bits-to_word ty n is_sized
+            ∙ cc only has_bits in
+          run_zero_extend (int_width ty) _ word bits s
+            (subst (λ kind. ZeroExtendTo (scalar_width kind) at code.middle to) is_kind code.rest)
+            is_key rest
+  run_load_key _ _ _ _ _ _ _ _ has_bits _ = absurd (cc only has_bits)
+
+  pub run_load_any_key : {scope : Scope this} {rsp : ℕ} {locals : Locals} (from : ℕ) (s : Core)
+      → Ready scope rsp locals h.shared (kept s)
+      → (source : Operand) (value : Value) (bits : ℕ) → LoadAnyKey this.plan source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → as_bits value ≡ some bits
+      → ((t : Core)
+          → (kept t ≡ kept s) × HasKey (is_long_operand this.plan source) t bits
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_load_any_key from s ready source value bits code is_read has_bits rest =
+      by_choice (is_long_operand this.plan source) _ _ at from to code
+        (λ is loads.
+          let (n, same) = long_operand ready.frame source value is_read is in
+          let signed = is_signed_long this.plan.shapes (operand_repr this.plan source) in
+          run_load_long at to ready Rax Rdx source (long signed) n loads (refl, refl)
+            (is_read ∙ ap some same)
+            λ _ _. rest _ (refl, rw is (long_key signed n bits (rw same at has_bits))))
+        λ is_not loads.
+          run_load_key from s ready source value bits loads is_read has_bits
+            λ t (same, has). rest t (same, rw is_not has)

@@ -1,0 +1,380 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One turn of each loop that reads a word.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Run
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Addr, BinOp, Operand as Word
+from Rattle.o3_rules.specs.Lemmas.Calls.Many use same_bytes
+from Rattle.o3_rules.specs.Lemmas.Values.Bytes use fits_word
+from Rattle.o3_tracking.specs.Words use many_bytes
+from Rattle.to_mid.specs.Internal.Gathering use
+    Adds, AreReadable, CanLoad, Extracts, Gathers, HasLoaded, HasPieces, IsOverlap, IsSlice,
+    IsSmall, ReadsMemory, ReadsPieces, shifted_by, so_far
+from Rattle.to_mid.specs.Internal.Moves use
+    AddressesIn, IsReadable, Part, Reads, ReadsLong, ReadsWords, piece_of
+from Rattle.to_mid.specs.Internal.Temporaries use
+    ComputesWhen, Gives, GivesIn, World, address_at, can_load
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Internal.Words.Pairs use on_words
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use
+    always, always_in, computes_less, computes_nothing, then_both, then_computes, then_when,
+    when_less, when_of_in
+from Rattle.to_mid.specs.Lemmas.Moving.Bytes use joins, masks, placed_fits
+from Rattle.to_mid.specs.Lemmas.Moving.Reading use
+    adds_load, adds_part, adds_piece, bits_beyond, bits_read, loaded, long_read, may_load,
+    memory_read, no_bytes_yet, part_fits, pieces_read, rest_is_low, shift_fits, shifted_left,
+    shifted_right, skips_part, skips_piece, truncates
+from Rattle.to_mid.specs.Lemmas.Moving.Values use
+    allows_part, byte_of_slice, each_clean, is_sliced, piece_in_run, slice_is_readable, sliced
+from Rattle.to_mid.types use
+    builder-Builder as Builder, operator-long-Long as Long, value-Piece as Piece,
+    value-Source as Source, value-Value as Value
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Memory use can_read, load_bytes
+from native.Bits use zero-bit_or
+from native.Bool use ltb
+use native.List
+from native.List use get_elem?, length, length-append, length-map
+from std.List use List, [], append-nil, map, map-append, ◌++◌, ◌∷◌
+from std.Option use Option as prelude-Option, get_or, none as None, some, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub or_zero : (regs : Regs) (joined : prelude-Option Word) (zero result : Word)
+    → result ≡ get_or joined zero
+    → zero ≡ Word.Imm 0
+    → operand regs result ≡ so_far regs joined
+or_zero _ None _ _ same is_zero = rw (same, is_zero) refl
+or_zero _ (Some _) _ _ same _ = rw same refl
+
+mod _ {old shifted : Builder} (piece : Piece) (skipped count : ℕ) (rest : Word)
+    (shifts : Gives old shifted rest λ regs. shifted_by BinOp.Shr (regs piece.reg.id) skipped) where
+  extracts_by : {new : Builder} (result : Word) (cut : ℕ → ℕ)
+      → Gives shifted new result (λ regs. cut (operand regs rest))
+      → ((word : ℕ)
+          → word < 256 ^ piece.size
+          → piece.size ≤ 8
+          → skipped + count ≤ piece.size
+          → cut (word / 256 ^ skipped) ≡ word / 256 ^ skipped % 256 ^ count)
+      → Extracts old new piece skipped count result
+  extracts_by _ cut cuts is_cut =
+      then_computes _ _ _ shifts cuts λ regs is_shifted is_result clean small some_bytes inside.
+        let word = regs piece.reg.id in
+        is_result
+        ∙ ap cut (is_shifted ∙ shifted_right word skipped (fits_word _ word small clean) omega)
+        ∙ is_cut word clean small inside
+
+  pub extracts_rest :
+      (skipped + count ≤ 8 → skipped + count ≡ piece.size)
+      → Extracts old shifted piece skipped count rest
+  extracts_rest whole =
+      extracts_by rest (λ word. word) (λ _ agrees. (agrees, λ runs _. (runs, refl)))
+        λ word clean small inside. rest_is_low word skipped count (rw (whole omega) clean)
+
+  pub extracts_width : {new : Builder} (width : Width) (result : Word)
+      → Words.bytes_in width ≡ count
+      → Gives shifted new result (λ regs. Words.truncate width (operand regs rest))
+      → Extracts old new piece skipped count result
+  extracts_width width result is_count cuts =
+      extracts_by result (Words.truncate width) cuts λ word clean small _.
+        rw (← is_count) (truncates width _ (shift_fits word skipped (fits_word _ word small clean)))
+
+  pub extracts_mask : {new : Builder} (mask : ℕ) (result : Word)
+      → (count ≤ 8 → mask ≡ 256 ^ count - 1)
+      → Gives shifted new result (λ regs. on_words BinOp.And (operand regs rest) mask)
+      → Extracts old new piece skipped count result
+  extracts_mask mask result is_mask cuts =
+      extracts_by result (λ word. on_words BinOp.And word mask) cuts
+        λ word clean small inside.
+          rw (is_mask omega)
+            (masks _ count (shift_fits word skipped (fits_word _ word small clean)) omega)
+
+mod _ {old placed : Builder} (offset : ℕ) (bytes moved : Word)
+    (shifts : Gives old placed moved λ regs. shifted_by BinOp.Shl (operand regs bytes) offset) where
+  pub adds_first : Adds old placed None offset bytes moved
+  adds_first = computes_less _ _ shifts λ regs is_shifted count _ clean some_bytes inside.
+      is_shifted
+      ∙ shifted_left (operand regs bytes) count offset clean some_bytes inside
+      ∙ sym (zero-bit_or _)
+
+  pub adds_next : {new : Builder} (others result : Word)
+      → Gives placed new result
+          (λ regs. on_words BinOp.Or (operand regs others) (operand regs moved))
+      → Adds old new (Some others) offset bytes result
+  adds_next others _ both =
+      then_computes _ _ _ shifts both
+        λ regs is_shifted is_result count small clean some_bytes inside.
+          is_result
+          ∙ rw (is_shifted, shifted_left (operand regs bytes) count offset clean some_bytes inside)
+              (joins _ _ small (placed_fits _ count offset 8 clean inside))
+
+-- ## Pieces
+
+mod _ {old now : Builder} (run : Run) (start size done : ℕ) (joined : prelude-Option Word)
+    (earlier : ReadsPieces old now run start size done joined) (piece : Piece)
+    (inside : done < run.len) (found : get_elem? now.pieces (run.first + done) ≡ some piece)
+    (small : IsSmall piece) (first shared : ℕ)
+    (overlap : IsOverlap start size piece.offset piece.size first shared) where
+  knows_piece :
+      ComputesWhen old now
+        (λ _ _. Unit)
+        λ world regs.
+          HasPieces world regs run start size done (so_far regs joined)
+          × (get_elem? (map piece_of (rows world.pieces run)) done ≡ some (piece_of piece))
+  knows_piece =
+      then_when _ _ earlier (computes_nothing now) (λ _ _ _. (tt, λ _. tt))
+        λ world _ has lists.
+          (has, piece_in_run now.pieces world.pieces run done piece lists.0 inside found)
+
+  pub reads_past_piece : shared ≡ 0 → ReadsPieces old now run start size (suc done) joined
+  reads_past_piece empty =
+      when_less _ _ knows_piece (λ _ _ _. tt)
+        λ _ regs (has, is_next) readable short low.
+          skips_piece _ regs start size done (piece_of piece) is_next first shared
+            (overlap low small.1) _ empty (has readable short low)
+
+  pub reads_piece : {middle new : Builder} (bytes result : Word)
+      → 0 < shared
+      → Extracts now middle piece (first - piece.offset) shared bytes
+      → Adds middle new joined (first - start) bytes result
+      → ReadsPieces old new run start size (suc done) (Some result)
+  reads_piece bytes result overlaps extracts adds =
+      then_when _ _ (then_both (λ _ _. Unit) knows_piece (always _ extracts) λ _ _ _. (tt, λ _. tt))
+        (always _ adds) (λ _ _ _. (tt, λ _. tt))
+        λ _ regs ((has, is_next), extracted) added readable short low.
+          let shares = overlap low small.1 in
+          let before = has readable short low in
+          let is_part =
+            extracted (each_clean _ regs readable.0 done (piece_of piece) is_next) small.0 overlaps
+              (omega only (shares, overlaps)) in
+          rw
+            (added shared (fits_word size _ short before.is_clean) (rw is_part (part_fits _ shared))
+                overlaps (omega only (shares, overlaps, short)),
+              is_part)
+            (adds_piece _ regs start size done (piece_of piece) is_next first shared shares _
+              overlaps readable.1 before)
+
+-- ## Memory
+
+abbrev pub Loads : (old new : Builder) (size : ℕ) → Addr → Word → Type 0
+Loads old new size from result =
+    GivesIn old new result (λ world regs. can_load world regs size (address_at world regs from))
+      λ world regs. load_bytes world.memory.at size (address_at world regs from)
+
+pub reads_at_once : {old new : Builder} (start : Addr) (size : ℕ) (result : Word)
+    → Loads old new size start result
+    → ReadsMemory old new start size size (Some result)
+reads_at_once _ size _ loads =
+    when_less _ _ (when_of_in _ _ loads) (λ world regs can. may_load world regs _ size can.0)
+      λ world _ is_load can _. rw is_load (loaded world.memory.at _ size can.1)
+
+pub reads_more :
+    {old now advanced read new : Builder} (start : Addr) (size done : ℕ)
+    (joined : prelude-Option Word) (count : ℕ) (address : Addr) (bytes result : Word)
+    → ReadsMemory old now start size done joined
+    → (0 < count) × (done + count ≤ size)
+    → AddressesIn now advanced address (λ world regs. address_at world regs start + done)
+    → Loads advanced read count address bytes
+    → Adds read new joined done bytes result
+    → ReadsMemory old new start size (done + count) (Some result)
+reads_more start size done joined count address bytes _ earlier (some_bytes, inside) advances loads
+      adds =
+    let Needs = λ (world : World) (regs : Regs). CanLoad world regs start size in
+    let Located = λ (world : World) (regs : Regs).
+      HasLoaded world regs start size done (so_far regs joined)
+      × (Needs world regs → address_at world regs address ≡ address_at world regs start + done) in
+    let located =
+      then_when Needs Located earlier (always_in _ advances) (λ _ _ can. (can, λ _. tt))
+        λ _ _ has is_at. (has, λ can. omega only (is_at, can.0.0, inside)) in
+    then_when _ _
+      (then_both Needs located (when_of_in _ _ loads) λ world regs can. (can,
+        λ known.
+          may_load world regs _ count
+            (rw (known.1 can) (allows_part can_read world.memory _ size done count can.0 inside))))
+      (always _ adds) (λ _ _ can. (can, λ _. tt))
+      λ world regs ((has, is_at), is_load) added can short.
+        let before = has can short in
+        let is_part : operand regs bytes
+            ≡ load_bytes world.memory.at count (address_at world regs start + done) =
+          is_load ∙ ap (load_bytes world.memory.at count) (is_at can) in
+        rw
+          (added count (fits_word done _ omega before.is_clean)
+              (rw is_part (loaded world.memory.at _ count can.1).is_clean) some_bytes omega,
+            is_part)
+          (adds_load world.memory.at _ done count _ can.1 before)
+
+-- ## Parts
+
+mod _ (old now : Builder) (own : Piece) (parts : List Part) (done : ℕ)
+    (joined : prelude-Option Word) (earlier : Gathers old now own parts done joined) (next : Part)
+    (found : get_elem? parts done ≡ some next) (first shared : ℕ)
+    (overlap : IsOverlap own.offset own.size next.0 next.1.size first shared) where
+  pub gathers_past : shared ≡ 0 → Gathers old now own parts (suc done) joined
+  gathers_past empty small are_small =
+      when_less _ _ (earlier small are_small) (λ _ _ readable. readable)
+        λ world regs has readable separate.
+          skips_part world regs own parts done next found first shared
+            (overlap small.1 (are_small done next found).1) joined (has readable separate) empty
+
+  pub gathers_part : {read new : Builder} (slice : Value) (bytes result : Word)
+      → 0 < shared
+      → IsSlice next.1 (first - next.0) shared slice
+      → Reads now read slice bytes
+      → Adds read new joined (first - own.offset) bytes result
+      → Gathers old new own parts (suc done) (Some result)
+  gathers_part slice bytes result overlaps is_slice reads adds small are_small =
+      let bounds = are_small done next found in
+      let shares = overlap small.1 bounds.1 in
+      let part = sliced next.1 (first - next.0) shared in
+      let may_read : (world : World) (regs : Regs)
+          → AreReadable world regs parts
+          → IsReadable world regs part =
+        λ world regs readable.
+          slice_is_readable world regs next.1 _ shared (omega only (shares, overlaps))
+            (readable done next found) in
+      then_when _ _
+        (then_both (λ world regs. AreReadable world regs parts) (earlier small are_small)
+          (rw (is_sliced next.1 _ shared slice is_slice (omega only (shares, overlaps, bounds.0)))
+            at reads)
+          λ world regs readable. (readable, λ _. may_read world regs readable))
+        (always _ adds) (λ _ _ readable. (readable, λ _. tt))
+        λ world regs (has, is_read) added readable separate.
+          let before = has readable separate in
+          let word = is_read (may_read world regs readable) (omega only (shares, small.0)) in
+          adds_part world regs own parts done next found first shared shares joined before _ result
+            overlaps separate word
+            (added shared (fits_word own.size _ small.0 before.is_clean) word.is_clean overlaps
+              (omega only (shares, overlaps, small.0)))
+
+-- ## Whole values
+
+pub from_source : (value : Value) (source : Source)
+    → value.source ≡ source
+    → value ≡ record { source = source; start = value.start; size = value.size }
+from_source value _ same = ap (λ it. record value { source = it }) same
+
+mod _ (start size : ℕ) where
+  abbrev at_source : Source → Value
+  at_source source = record { source = source; start = start; size = size }
+
+  pub reads_bits : (builder : Builder) (bits word : ℕ)
+      → (bits < 2 ^ 64 → size ≤ 8 → word ≡ bits / 256 ^ start % 256 ^ size)
+      → Reads builder builder (at_source (Source.Bits bits)) (Word.Imm word)
+  reads_bits builder bits _ is_part =
+      when_less _ _ (computes_nothing builder) (λ _ _ _. tt)
+        λ world regs _ small short. rw (is_part small short) (bits_read world regs bits start size)
+
+  pub reads_beyond : (builder : Builder) (bits : ℕ)
+      → 8 ≤ start
+      → Reads builder builder (at_source (Source.Bits bits)) (Word.Imm 0)
+  reads_beyond builder bits beyond =
+      when_less _ _ (computes_nothing builder) (λ _ _ _. tt)
+        λ world regs _ small _. bits_beyond world regs bits start size small beyond
+
+  pub reads_in_pieces : {old new : Builder} (run : Run) (result : Word)
+      → start + size < 2 ^ 32
+      → ReadsPieces old new run start size run.len (Some result)
+      → Reads old new (at_source (Source.Pieces run)) result
+  reads_in_pieces run _ low reads =
+      when_less _ _ reads (λ _ _ _. tt)
+        λ world regs has readable short.
+          pieces_read world regs run start size _ (has readable short low)
+
+  pub reads_in_memory : {old found new : Builder} (from address : Addr) (result : Word)
+      → AddressesIn old found address (λ world regs. address_at world regs from + start)
+      → ReadsMemory found new address size size (Some result)
+      → Reads old new (at_source (Source.Memory from)) result
+  reads_in_memory from address _ advances reads =
+      let is_there : (world : World) (regs : Regs)
+          → IsReadable world regs (at_source (Source.Memory from))
+          → address_at world regs address ≡ (address_at world regs from + start) % 2 ^ 64
+          → address_at world regs address ≡ address_at world regs from + start =
+        λ _ _ readable is_at. omega only (is_at, readable.0.0) in
+      then_when _ _ (always_in _ advances) reads
+        (λ world regs readable. (tt, λ is_at. rw (is_there world regs readable is_at) readable))
+        λ world regs is_at has readable short.
+          let same = is_there world regs readable is_at in
+          memory_read world regs from start size _ (rw same at (has (rw same readable) short))
+
+pub reads_no_words : (builder : Builder) (value : Value) → ReadsWords builder builder value []
+reads_no_words builder _ =
+    when_less _ _ (computes_nothing builder) (λ _ _ _. tt)
+      λ _ _ _ _ _ _ never. absurd (omega only never)
+
+at_end :
+    (front : List ℕ) (last other : ℕ) → List.get_or (front ++ [ last ]) (length front) other ≡ last
+at_end [] _ _ = refl
+at_end (_ ∷ rest) last other = at_end rest last other
+
+pub reads_one_more : {old middle new : Builder} (value : Value) (words : List Word) (word : Word)
+    → ReadsWords old middle value words
+    → let start = min value.size (8 * length words) in
+      Reads middle new (sliced value start (min (value.size - start) 8)) word
+      → ReadsWords old new value (words ++ [ word ])
+reads_one_more value words word earlier reads =
+    let start = min value.size (8 * length words) in
+    let size = min (value.size - start) 8 in
+    let part =
+      λ (world : World) (regs : Regs). slice_is_readable world regs value start size (omega only) in
+    then_when _ _ earlier reads (λ world regs readable. (readable, λ _. part world regs readable))
+      λ world regs so_far last readable i n inside found.
+        let front = map (operand regs) words in
+        let own = operand regs word in
+        let counted : length front ≡ length words = length-map words (operand regs) in
+        let all = map-append (operand regs) words [ word ] in
+        let short : (i < value.size) × (i < 8 * (length words + 1)) =
+          omega only (inside, counted, ap length all, length-append front [ own ]) in
+        ap (λ it. many_bytes it i) all
+        ∙ by_test (ltb i (8 * length words))
+            (λ before.
+              let early : i < 8 * length front = grind_qf only (before, counted) in
+              same_bytes front [ own ] [] i early
+              ∙ ap (λ it. many_bytes it i) (append-nil front)
+              ∙ so_far readable i n (short.0, early) found)
+            λ after.
+              let late : 8 * length words ≤ i = grind_qf only after in
+              let at : (i / 8 ≡ length front) × (start + i % 8 ≡ i) × (i % 8 < size) =
+                omega only (late, short, counted) in
+              ap (λ it. word_bytes it (i % 8)) (rw at.0 (at_end front own _))
+              ∙ (last (part world regs readable) (omega only)).matches.each (i % 8) n at.2
+                  (byte_of_slice world regs value start size (i % 8) ∙ rw at.1 found)
+
+pub from_halves : (it : Long) (low high : Word)
+    → (it.low ≡ low) × (it.high ≡ high)
+    → it ≡ record { low = low; high = high }
+from_halves _ _ _ (low, high) = rw (← low, ← high) refl
+
+mod _ {old middle : Builder} (value : Value) (low : Word)
+    (reads_low : Reads old middle (sliced value 0 (min value.size 8)) low) where
+  low_is_readable : (world : World) (regs : Regs)
+      → IsReadable world regs value
+      → IsReadable world regs (sliced value 0 (min value.size 8))
+  low_is_readable world regs = slice_is_readable world regs value 0 (min value.size 8) omega
+
+  pub reads_short :
+      value.size ≤ 8 → ReadsLong old middle value (record { low = low; high = Word.Imm 0 })
+  reads_short short = when_less _ _ reads_low low_is_readable λ world regs is_low readable small.
+      long_read world regs value _ 0 small (is_low (low_is_readable world regs readable) omega)
+        (record {
+          is_clean = (no_bytes_yet (value.size - 8)).is_clean;
+          matches = record { each = λ _ _ never _. absurd (omega only (never, short)) };
+        })
+
+  pub reads_long : {new : Builder} (high : Word)
+      → 8 ≤ value.size
+      → Reads middle new (sliced value 8 (value.size - 8)) high
+      → ReadsLong old new value (record { low = low; high = high })
+  reads_long _ long reads_high =
+      let rest = λ (world : World) (regs : Regs).
+        slice_is_readable world regs value 8 (value.size - 8) omega in
+      then_when _ _ reads_low reads_high
+        (λ world regs readable.
+          (low_is_readable world regs readable, λ _. rest world regs readable))
+        λ world regs is_low is_high readable short.
+          long_read world regs value _ _ short (is_low (low_is_readable world regs readable) omega)
+            (is_high (rest world regs readable) omega)

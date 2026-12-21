@@ -1,0 +1,301 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Shifts and rotates.
+from Prim.Native.Nat use suc, suc as the-suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Size
+from Rattle.parts.specs.Spells use RealRm
+from Rattle.x64.specs.Bitwise use capped, shift_flags, shift_val, shifted
+from Rattle.x64.specs.Flags use Flags, Known, word
+from Rattle.x64.specs.Instr use op_instr, shift_op
+from Rattle.x64.specs.Meaning use meaning, shift
+use Rattle.x64.specs.Operand as O
+from Rattle.x64.specs.Operand use ss
+from Rattle.x64.specs.Places use Dst, Src, rm, to_rm
+from Rattle.x64.specs.State use Core, isa
+use Rattle.x64.specs.Syntax as S
+from Rattle.x64.types use Coding, Op-Type as Op, Rm, ShiftOp
+from Rattle.x64_performs.specs.Lemmas.General.BitFlags use
+    Ends, W-flagging, W-shiftFlags, flagging, shift_sets
+from Rattle.x64_performs.specs.Lemmas.General.BitRows use at1
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use
+    Acts, Ignores, Spoils, Whole, dull, if_mem, late_for, place, sized_s, view, whole_s
+from RattleLemmas.Instructions use perform, read, to_gpr, write, write_back
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Processor use load, set_flags, set_mem, store
+from RattleLemmas.Proofs.Instructions.Running use reading1_ran, reading2_ran, wrote_before_flags
+from RattleLemmas.Proofs.Memory use store_bytes_inside, store_bytes_outside
+from RattleLemmas.Proofs.Tests use by_order, not-eqb_of_ne
+from RattleLemmas.Widths use Width, bits
+from RattleLemmas.Words use low_part
+from RattleLists.Cases use same_some
+from RattleX86Arithmetic.Proofs.Shifts use ShiftOp-apply-zero
+from RattleX86Execution.Environment use CanFault, Environment, HasBytes, Permits, Post, Wp
+from RattleX86Execution.Proofs.Representation use
+    Represents-set_mem, Represents-with_flags, Represents_of_eq, Represents_of_some
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-if, Wp-pure, Wp-shows, Wp-when, Wp_weaken
+from RattleX86Execution.Representation use CanFaultLate, Represents
+from RattleX86Instructions.Operands use IsOperand, without_lock as the-without_lock
+from RattleX86Instructions.Proofs.Addresses use
+    Represents-IsAddress, Represents-load, Represents-load_fits, Represents-store, Wp-modifyMem,
+    Wp-readMem
+from RattleX86Instructions.Proofs.Operands use Wp-flagsFirst, Wp-modify
+from RattleX86Instructions.Proofs.Registers use IsRegister-rcx, Wp-readGpr
+from RattleX86Words.Proofs.Sizes use Size-bits_bounds, Size-bytes_bounds, pow-Size-bytes
+from RattleX86Words.Proofs.Words use field_value, toNat-ofNat_of_lt
+from X86.Arith.Scalar use ShiftOp-apply, countBits
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, field, ofNat, toNat
+use X86.Base.Size as Z
+from X86.Base.Size use bytes
+from X86.Insn.General.FlagChange use FlagEffect-write, write as FlagChange-write
+use X86.Insn.General.Shift
+from X86.Insn.General.Shift use ShiftCount-masked, shiftBy
+use X86.Insn.Instr
+from X86.Insn.ReadWrite use Ndd-flagsFirst, Ndd-modify, Ndd-unlocked, ShiftCount-read
+from X86.Sem.Sem use showsIf, when
+use X86.State.Control as C
+from X86.State.Regs use Regs
+from X86.State.Translation use AccessKind
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+from X86.Syntax.Operand use Ndd, RegMem, ShiftCount
+from native.Bool use eqb
+from native.Nat use div-div-eq-div-mul
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ---- writing back what was read changes nothing
+
+digit : (mem : ℕ → ℕ) (n a k : ℕ)
+    → ((x : ℕ) → a ≤ x → x < a + n → mem x < 256)
+    → k < n
+    → load_bytes mem n a / 256 ^ k % 256 ≡ mem (a + k)
+unfolding load_bytes
+digit mem zero a k h l = absurd omega
+digit mem (suc n) a zero h l = let e : a + 0 ≡ a = omega in rw e (omega (h a omega omega))
+digit mem (suc n) a (suc k) h l =
+    let rest = load_bytes mem n (suc a) in
+    let e : 256 ^ suc k ≡ 256 * 256 ^ k = omega in
+    let up : (mem a + 256 * rest) / 256 ≡ rest = omega (h a omega omega) in
+    let next : suc a + k ≡ a + suc k = omega in
+    rw (e, ← (div-div-eq-div-mul (mem a + 256 * rest) 256 (256 ^ k)), up)
+      (digit mem n (suc a) k (λ x p q. h x omega omega) omega ∙ ap mem next)
+
+Holds-back : {E : Environment} {mem : ℕ → ℕ} {m : Contents} (n a : ℕ)
+    → HasBytes E mem m
+    → Permits E AccessKind.read a n
+    → HasBytes E (store_bytes mem n a (load_bytes mem n a)) m
+Holds-back {mem} n a h can = record {
+  out = λ x y.
+      let v = load_bytes mem n a in
+      h.out x y
+      ∙ sym (
+          by_order x a (λ l. store_bytes_outside mem n a v x (inl l))
+            λ g.
+              by_order x (a + n)
+                (λ l.
+                  let e : x ≡ a + (x - a) = omega in
+                  subst⁻¹ (λ q. store_bytes mem n a v q ≡ mem q) e
+                    (store_bytes_inside mem n a v (x - a) omega
+                      ∙ digit mem n a (x - a)
+                          (λ q p u. rw (← (h.out q (can.out q p u))) (toNat_lt _)) omega))
+                λ l. store_bytes_outside mem n a v x (inr l));
+}
+
+mod _ {E : Environment} {c u : Core} {pc : ℕ} {r : Regs} {m : Contents}
+    (h : Represents view E c pc r m) where
+  R-back : (n a v : ℕ) → load c n a ≡ some v → store c n a v ≡ some u → Represents view E u pc r m
+  R-back n a v x y =
+      let got = Represents-load h n a x in
+      Represents_of_eq
+        (ap (λ q. set_mem c (store_bytes c.mem n a q)) got.1 ∙ (Represents-store h n a v y).1)
+        (Represents-set_mem h (Holds-back n a h.mem got.0))
+
+  W-shiftBy : {z : Z.Size} {p : Src} {q : Dst} {y : RegMem z} {a : ℕ} {Q : Post (Bits (Z.bits z))}
+      → CanFault E m
+      → Whole z
+      → IsOperand isa z p q y
+      → (op : S.ShiftOp) (k : ℕ) → read c p ≡ some a
+      → write c.gpr c q (toNat (ShiftOp-apply (ofNat (Z.bits z) a) k op)) ≡ some u
+      → ((r' : Regs) (m' : Contents)
+          → Represents view E u pc r' m'
+          → r'.flags ≡ r.flags
+          → Q (ofNat (Z.bits z) a) r' m')
+      → Wp E (shiftBy k (λ x. ShiftOp-apply x k op) (Ndd.inPlace y)) r m Q
+  unfolding shiftBy showsIf Ndd-modify Ndd-unlocked bytes
+  W-shiftBy {a} fr wh (IsOperand.reg {n} t) op k got put then =
+      Wp-modify h fr (IsOperand.reg t) _ got (ap (write c.gpr c (to_gpr n)) (wh a _) ∙ put) then
+  W-shiftBy {z} {a} fr wh (IsOperand.mem {ours = x} {count = n} t e) op zero got put then =
+      let at = isa.address c.gpr x in
+      let lt : a < 2 ^ Z.bits z =
+        rw (← (pow-Size-bytes z).0, e) (Represents-load_fits h n at got) in
+      let same : a ≡ toNat (ShiftOp-apply (ofNat (Z.bits z) a) 0 op) = sym (
+        ap toNat (ShiftOp-apply-zero _ op (omega (Size-bits_bounds z)))
+        ∙ toNat-ofNat_of_lt _ a lt) in
+      Wp-bind (
+        Wp-shows _ λ b.
+          Wp-if b
+            (λ _.
+              Wp-readMem z h fr (Represents-IsAddress h t) e got
+                (then r m (R-back n at a got (ap (store c n at) same ∙ put)) refl))
+            λ _.
+              Wp-modifyMem h fr (Represents-IsAddress h t) e
+                (the-without_lock (omega (Size-bytes_bounds z)) (omega (Size-bytes_bounds z))) _ got
+                put λ m' v. then r m' v refl)
+  W-shiftBy {z} fr wh (IsOperand.mem t e) op (suc k) got put then =
+      rw (not-eqb_of_ne (the-suc k) 0 omega) (
+        Wp-bind (
+          Wp-pure _ (
+            Wp-modifyMem h fr (Represents-IsAddress h t) e
+              (the-without_lock (omega (Size-bytes_bounds z)) (omega (Size-bytes_bounds z))) _ got
+              put λ m' v. then r m' v refl)))
+
+-- ---- the count, the value and the flags
+
+abbrev masked : Size → ℕ → ℕ
+masked s n = field (ofNat 8 n) 0 (countBits (ss s))
+
+masked_is : (s : Size) (n : ℕ) → n % bits (size s) ≡ masked s n
+unfolding countBits
+masked_is Size.S32 n = rw (field_value, toNat_ofNat) omega
+masked_is Size.S64 n = rw (field_value, toNat_ofNat) omega
+
+uncapped : (op : ShiftOp) (s : Size) (n : ℕ) → masked s n ≡ capped op (size s) (n % bits (size s))
+uncapped ShiftOp.Rol Size.S32 n = omega (masked_is Size.S32 n)
+uncapped ShiftOp.Rol Size.S64 n = omega (masked_is Size.S64 n)
+uncapped _ s n = sym (masked_is s n)
+
+value_is : (op : ShiftOp) (s : Size) (a n : ℕ)
+    → toNat (ShiftOp-apply (ofNat (Z.bits (ss s)) a) (masked s n) (shift_op op))
+      ≡ shift_val op (size s) (low_part (size s) a) (n % bits (size s))
+unfolding shift_val
+value_is op s a n =
+    at1 (sized_s s) (λ _ x. toNat (ShiftOp-apply x (masked s n) (shift_op op))) a
+    ∙ ap (λ k. toNat (ShiftOp-apply (word (size s) (low_part (size s) a)) k (shift_op op)))
+        (uncapped op s n)
+
+sets_is : (op : ShiftOp) (w : Width) (a k : ℕ) (f : Flags)
+    → shift_sets op (word w a) k f ≡ shift_flags op w a k f
+unfolding shift_flags
+sets_is op w a zero f = refl
+sets_is op w a (suc k) f = refl
+
+flags_is : (op : ShiftOp) (s : Size) (a n : ℕ) (f : Flags)
+    → shift_sets op (ofNat (Z.bits (ss s)) a) (masked s n) f
+      ≡ shift_flags op (size s) (low_part (size s) a) (n % bits (size s)) f
+flags_is op s a n f =
+    at1 (sized_s s) (λ _ x. shift_sets op x (masked s n) f) a
+    ∙ sets_is op (size s) (low_part (size s) a) (masked s n) f
+    ∙ ap (λ k. shift_flags op (size s) (low_part (size s) a) k f) (sym (masked_is s n))
+
+abbrev pub lost : ShiftOp → ℕ → C.Flag → Bool
+lost op zero x = false
+lost ShiftOp.Rol (suc k) x = elim x [ C.Flag.cf ↦ true | C.Flag.of ↦ true | _ ↦ false ]
+lost _ (suc k) x = true
+
+abbrev pub shift_lost : ShiftOp → Size → ℕ → C.Flag → Bool
+shift_lost op s n = lost op (n % bits (size s))
+
+unread : (op : ShiftOp) (w : Width) (a k : ℕ) (f : Flags)
+    → shift_flags op w a k (dull (lost op k) f) ≡ shift_flags op w a k f
+unfolding shift_flags
+unread op w a zero f = refl
+unread ShiftOp.Rol w a (suc k) f = refl
+unread op w a (suc k) f = refl
+
+pub shift_ignores : (op : ShiftOp) (s : Size) (p : Rm) (n : ℕ)
+    → Ignores (shift_lost op s n) (meaning (Op.Shift op s p n))
+unfolding meaning perform
+shift_ignores op s (Rm.Reg _) n c = rw unread
+shift_ignores op s (Rm.Mem x) n c = simp unread
+
+left : {n : ℕ} (op : ShiftOp) (a : Bits n) (k : ℕ) (f : Flags) (g : C.Flags)
+    → Known g (shifted op a (suc k) f)
+    → Known g (dull (lost op (suc k)) f)
+left ShiftOp.Rol a k f g y = record { cf = tt; pf = y.pf; zf = y.zf; sf = y.sf; of = tt }
+left op a k f g y = record { cf = tt; pf = tt; zf = tt; sf = tt; of = tt }
+
+mod _ (op : ShiftOp) (s : Size) (p : Rm) (real : RealRm p) where
+  W-early :
+      {E : Environment} {c u : Core} {pc a : ℕ} {r : Regs} {m : Contents} {Q : Post Unit}
+      (b d : Bool) (k v : ℕ)
+      → Represents view E c pc r m
+      → CanFault E m
+      → read c (rm (size s) p) ≡ some a
+      → write c.gpr c (to_rm (size s) p) v ≡ some u
+      → (b ≡ true → CanFaultLate view E c.mem (dull (lost op k) c.flags))
+      → Q tt r m
+      → Wp E
+          (when (not (eqb k 0) && b) (
+            Ndd-flagsFirst
+              (λ x. flagging d (shift_op op) x k)
+              (Ndd-unlocked (Ndd.inPlace (O.rm {s = ss s} p)))))
+          r m Q
+  unfolding when Ndd-flagsFirst Ndd-unlocked
+  W-early b d zero v h fr got put late then = Wp-pure tt then
+  W-early {E} {c} {a} b d (suc k) v h fr got put late then =
+      let x = ofNat (Z.bits (ss s)) a in
+      rw (not-eqb_of_ne (the-suc k) 0 omega) (
+        Wp-when b
+          (λ e.
+            Wp-flagsFirst v _ _ h fr (place (sized_s s) p real) got put
+              (late_for E c.mem _ _ _ (left op x k c.flags) (if_mem _ (late e)))
+              (W-flagging h d op x (suc k)) then)
+          λ _. then)
+
+  W-shift :
+      {E : Environment} {c d : Core} {pc : ℕ} {r : Regs} {m : Contents} (count : ShiftCount)
+      (a n : ℕ)
+      → Represents view E c pc r m
+      → CanFault E m
+      → read c (rm (size s) p) ≡ some a
+      → ((Q : Post (Bits 8)) → Q (ofNat 8 n) r m → Wp E (ShiftCount-read count) r m Q)
+      → write_back c [ to_rm (size s) p ] (shift op (size s) a n c.flags) ≡ some d
+      → (Shift.ShiftCount-isConstant count ≡ true
+          → CanFaultLate view E c.mem (dull (lost op (masked s n)) c.flags))
+      → Wp E
+          (Shift.run (S.shift (shift_op op) (ss s) (Ndd.inPlace (O.rm p)) count S.FlagEffect.set))
+          r m
+          (Ends E d pc)
+  unfolding Shift.run FlagEffect-write FlagChange-write Shift.shiftWithFlags ShiftCount-masked
+  W-shift {c} count a n h fr got rd fin late =
+      wrote_before_flags c.gpr (to_rm (size s) p) _ [] c _ fin λ u put last. Wp-bind (Wp-bind (
+          rd _ (
+            Wp-pure _ (
+              Wp-bind (
+                W-early _ _ _ _ h fr got put late (
+                  Wp-bind (
+                    W-shiftBy h fr (whole_s s) (place (sized_s s) p real) (shift_op op) (masked s n)
+                      got (ap (write c.gpr c (to_rm (size s) p)) (value_is op s a n) ∙ put)
+                      λ r' m' q e.
+                        Wp_weaken
+                          (W-shiftFlags
+                            (Represents-with_flags q refl
+                              (subst⁻¹ (λ g. Known g c.flags) e h.flags))
+                            _ op (ofNat (Z.bits (ss s)) a) (masked s n))
+                          λ _ r'' m'' y.
+                            Represents_of_some
+                              (ap (λ f. some (set_flags u f)) (flags_is op s a n c.flags) ∙ last)
+                              y)))))))
+
+  pub shift_acts : (k : Coding) (n : ℕ)
+      → Spoils
+          (shift_lost op s n)
+          (meaning (Op.Shift op s p n))
+          (Instr.exec (op_instr k (Op.Shift op s p n)))
+  unfolding meaning Instr.exec ShiftCount-read
+  shift_acts k n E c pc r m d h fr late e =
+      reading1_ran _ _ (λ a. shift op (size s) a n) c e
+        λ a got fin. W-shift _ a n h fr got (λ Q q. Wp-pure _ q) fin λ _. rw (masked_is s n) at late
+
+  pub shift_cl_acts : (k : Coding)
+      → Acts (meaning (Op.ShiftCl op s p)) (Instr.exec (op_instr k (Op.ShiftCl op s p)))
+  unfolding meaning Instr.exec ShiftCount-read Shift.ShiftCount-isConstant
+  shift_cl_acts k E on c pc r m d h fr e =
+      reading2_ran _ _ _ (shift op (size s)) c e λ a n got held fin.
+        W-shift _ a n h fr got (λ Q q. Wp-readGpr Z.Size.b8 h IsRegister-rcx (same_some held) q) fin
+          λ x. absurd cc

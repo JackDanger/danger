@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The one premise that every contract makes: what a thread has of the program's statics, of its
+-- thread locals and of its cells. Using any of them changes no caller's contract.
+
+mod Ambient {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleAssertions.Shares use whole
+from RattleLanguage.Syntax use StaticId, Ty
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use Pointer, ptr
+from RattleOwnership.Atom {𝓁} use has_cells, has_thread_locals, is_atom_alive, is_static_at
+from RattleOwnership.Formula {𝓁} use Definition, Formula, fatom, fhere, flender, fshared, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Formula.Forms {𝓁} use ffalse, flent_place
+from RattleOwnership.Model use Model, left_of, nil, number_of, right_of
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Needs use Home
+from RattleOwnership.Setting {𝓁} use Setting, the_base, the_declarations
+from RattleOwnership.Shift {𝓁} use Alike
+from RattleOwnership.Stored.Setting {𝓁} use Defines
+from RattleOwnership.Tokens use entire
+from RattleOwnership.Values use HasType, type_size
+from RattleSpecs.Thread {𝓁} use ambient_id, fatom_of, in_row
+from RattleTriples.Memory {𝓁} use ThreadLocal
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A thread local is shared for the life of its thread.
+pub record LocalItem : Type (𝓁 + 1) where
+  pub type : Name
+  pub model : Model
+
+abbrev pub or_no_item : Option LocalItem → LocalItem
+or_no_item (some it) = it
+or_no_item none = record { type = Name.nothing; model = nil }
+
+-- The link gathers these from every crate.
+pub record Globals : Type (𝓁 + 1) where
+  pub statics : List (StaticId × Name × Model)
+  pub locals : StaticId → Option LocalItem
+
+abbrev pub is_among : List ℕ → ℕ → Bool
+is_among [] _ = false
+is_among (key ∷ rest) k = eqb k key || is_among rest k
+
+abbrev pub fkey : Home → (row key : ℕ) → Formula
+fkey home row key =
+    fatom (has_cells home (in_row row λ k. cond (eqb k key) (some (whole, nil)) none))
+
+abbrev pub fkeys_except : Home → (row : ℕ) → List ℕ → Formula
+fkeys_except home row out =
+    fatom (has_cells home (in_row row λ k. cond (is_among out k) none (some (whole, nil))))
+
+-- The right to open any of a thread's cells but these. The clock shows that the thread has seen
+-- whatever was last put in one.
+abbrev pub fcells_except : Home → List ℕ → Formula
+fcells_except home out =
+    (fsome ℕ λ clock. fatom_of home 0 clock ⋆ fatom (is_atom_alive clock entire))
+    ⋆ fkeys_except home 2 out
+
+-- A static is shared forever, so its model never changes.
+abbrev pub fstatic : ⦃D : Declarations⦄ → StaticId → Name → Model → Formula
+fstatic id T m =
+    fsome ((p : Pointer) × HasType (scalar Ty.non_null) (ptr p))
+      λ z. fatom (is_static_at id z.0) ⋆ fshared T [] m z.0
+
+abbrev pub fstatics : ⦃D : Declarations⦄ → List (StaticId × Name × Model) → Formula
+fstatics [] = ftrue
+fstatics (s ∷ rest) = fstatic s.0 s.1 s.2 ⋆ fstatics rest
+
+abbrev pub static_entry : List (StaticId × Name × Model) → StaticId → Option (Name × Model)
+static_entry [] id = none
+static_entry (s ∷ rest) id = cond (eqb s.0 id) (some (s.1, s.2)) (static_entry rest id)
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub flocal_as : LocalItem → (ν : ℕ) → ThreadLocal → Formula
+  flocal_as it ν l =
+      fgiven
+        ((type_size (concrete_of it.type) ≡ l.size) × HasType (scalar Ty.non_null) (ptr l.pointer))
+        (fshared it.type [ ν ] it.model l.pointer
+          ⋆ flender 0 [ ν ] (flent_place it.type whole it.model l.pointer))
+
+  abbrev pub flocal : Globals → (ν : ℕ) → ThreadLocal → Formula
+  flocal G ν l = flocal_as (or_no_item (G.locals l.id)) ν l
+
+  abbrev pub feach_local : Globals → (ν : ℕ) → List ThreadLocal → Formula
+  feach_local G ν [] = ftrue
+  feach_local G ν (l ∷ rest) = flocal G ν l ⋆ feach_local G ν rest
+
+  -- It also shows that the home is that of the thread that reads it, and binds row 5 of `home`
+  -- to `id`, giving a duplicable, functional thread-to-home token for weak fencing.
+  abbrev pub flocals : Globals → (id : ℕ) → Home → Formula
+  flocals G id home =
+      fatom_of home 5 id
+      ⋆ fhere λ reader.
+          fsome (ℕ × List ThreadLocal × (reader ≡ home))
+            λ z. fatom_of home 1 z.0 ⋆ fatom (has_thread_locals id z.1) ⋆ feach_local G z.0 z.1
+
+  abbrev pub ambient_type : Globals → Name → Definition
+  ambient_type G _ = record {
+    owned = λ m _.
+        let home = number_of (right_of m) in
+        fcells_except home [] ⋆ fstatics G.statics ⋆ flocals G (number_of (left_of m)) home;
+    lent = λ _ _ _. ffalse;
+    pinned = none;
+  }
+
+-- A crate assumes this if it has cells, statics or thread locals, or starts threads. It knows of
+-- `globals` only that its own are there.
+pub record HasGlobals ⦃R : Resources⦄ ⦃S : Setting⦄ : Type (𝓁 + 1) where
+  pub globals : Globals
+  pub defines : Defines ambient_id (ambient_type globals)
+  pub are_sync : Alike S.mark (fstatics globals.statics)

@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process starts loose, and stays answerable for as long as it stays loose.
+
+from Prim.Native.Nat use ℕ
+from RattleLists.Cases use by_test
+from RattleX86Process.Proofs.Calls use entries_are_answerable
+from RattleX86Process.Proofs.Rules use structure_rules
+from RattleX86Process.Replies use
+    AllAnswerable, IsAnswerable, IsExpected, IsLoose, IsLooseInside, Proceeds
+from X86.Base.Address use Loc
+from X86.Base.Prelude use compareNat
+from X86.Init use
+    Bool, Option, [], addNat, eqBits, eqList, eqNat, eqOption, none, refl, some, true, ◌==◌, ◌≡◌
+from X86.Machine.Memory use Memory, eqAgent
+from X86.Machine.Processor use Isa
+from X86.State.Regs use UserRegs
+use X86.Std.List
+from X86User.Abi.Flags use isTaskId
+from X86User.Abi.Sysno use eqSysno
+from X86User.Linux.Execve.Loaded use Launch, Launch-loose, ProcessImage, ProcessImage-state
+from X86User.Linux.Interface use eqArg, interface
+from X86User.Linux.Kernel use kernel
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.Monad use M
+use X86User.Linux.State
+from X86User.Linux.State use Boot, Scope, State, focus, onProcess, onProcessOf, spaces, switchTo
+from X86User.Machine.Interface use Event
+from X86User.Machine.Kernel use KernelEntry
+from X86User.Machine.KernelProg use KernelProg, KernelReq, KernelReq-Ans
+from X86User.Machine.Pins use Thread-contest
+from X86User.Machine.Step use
+    KernelAnswer, KernelStep, Step, StepLabel, UserMachine-afterExec, UserMachine-afterFork,
+    UserStep
+from X86User.Machine.UserConfig use UserConfig
+use X86User.Machine.UserMachine
+from X86User.Machine.UserMachine use
+    Pins, Thread, Thread-born, Threads, Threads-get, Threads-set, UserMachine
+from X86User.Proofs.Lent use Threads-get_contest
+from X86User.Proofs.Threads use Threads-get_nil, Threads-get_set
+from std.Path use subst, subst⁻¹
+
+pub starts_loose : (image : ProcessImage) (boot : Boot) (launch : Launch)
+    → Launch-loose launch ≡ true
+    → isTaskId image.pid ≡ true
+    → IsLoose (ProcessImage-state image boot launch)
+unfolding Launch-loose ProcessImage-state
+starts_loose _ _ _ loose is_valid = record {
+  gives_any_fd = grind_qf only loose;
+  forgets_ids = grind_qf only loose;
+  has_no_fd_limit = grind_qf only loose;
+  has_no_parent = refl;
+  may_refuse = grind_qf only loose;
+  has_valid_pid = is_valid;
+}
+
+-- With no other process in the model, every thread has the same view of the kernel.
+pub switchTo_alone :
+    (thread : ℕ) (state : State) → State.alone state ≡ true → switchTo thread state ≡ state
+unfolding State.alone switchTo onProcessOf onProcess focus spaces
+switchTo_alone thread record { current = process; sharers = []; otherSpaces = []; .. } _ =
+    by_test (List.contains process.threads thread) (λ is_own. simp is_own)
+      λ is_foreign. rw is_foreign
+switchTo_alone _ _ is_alone = absurd cc
+
+abbrev MayGoOn : Thread interface State → Type 0
+MayGoOn (Thread.inKernel _ rest) = IsAnswerable rest
+MayGoOn _ = Unit
+
+abbrev AllMayGoOn : Threads interface State → Type 0
+AllMayGoOn threads = (index : ℕ) → MayGoOn (Threads-get threads index)
+
+AllMayGoOn-set : (threads : Threads interface State) (index : ℕ) (thread : Thread interface State)
+    → AllMayGoOn threads
+    → MayGoOn thread
+    → AllMayGoOn (Threads-set threads index thread)
+AllMayGoOn-set threads index thread all new other =
+    subst⁻¹ MayGoOn (Threads-get_set threads index other thread)
+      (by_test (other == index) (λ same. rw same new) λ differs. rw differs (all other))
+
+MayGoOn-contest : (bytes : Loc) (thread : Thread interface State)
+    → MayGoOn thread
+    → MayGoOn (Thread-contest bytes thread)
+unfolding Thread-contest
+MayGoOn-contest _ (Thread.inKernel _ _) answerable = answerable
+MayGoOn-contest _ _ _ = tt
+
+abbrev Continues : M UserRegs → Type 0
+Continues (KernelProg.ask asked rest) =
+    (answer : KernelReq-Ans asked) → IsExpected asked answer → IsAnswerable (rest answer)
+Continues _ = Unit
+
+continues : {code : M UserRegs} → IsAnswerable code → Continues code
+continues (Proceeds.asks _ later) = later
+continues _ = tt
+
+mod _ (allocator : Allocator) (scope : Scope) (isa : Isa) (host : UserConfig) where
+  unfolding UserMachine.setThread UserMachine.seenBy UserMachine-afterFork UserMachine-afterExec
+      Thread-born
+
+  after_UserStep :
+      {machine : UserMachine interface State} {index : ℕ} {old new : Thread interface State}
+      {label : StepLabel interface} {memory : Memory ℕ}
+      → UserStep isa host (kernel allocator scope) machine index old label new memory
+      → MayGoOn new
+  after_UserStep (UserStep.commit _) = tt
+  after_UserStep _ = first_of (assumption tt, search (entries_are_answerable allocator scope))
+
+  after_KernelAnswer :
+      {before : UserMachine interface State} {index : ℕ} {asked : KernelReq interface State}
+      {answer : KernelReq-Ans asked} {event : Option (Event interface)}
+      {after : UserMachine interface State}
+      → KernelAnswer host (kernel allocator scope) before index asked answer event after
+      → IsLoose before.kernel
+      → AllMayGoOn before.threads
+      → IsExpected asked answer × AllMayGoOn after.threads
+  after_KernelAnswer KernelAnswer.getModify loose all = (loose, all)
+  after_KernelAnswer {before} (KernelAnswer.spawn {child} {hold} {j} _) _ all =
+      (tt, AllMayGoOn-set before.threads j _ all (born hold))
+    where
+      born : (wait : Option (State → Bool)) → MayGoOn (Thread-born child wait)
+      born none = tt
+      born (some _) = hlevel structure_rules
+  after_KernelAnswer {before} (KernelAnswer.fork {j} _ _ _ _) _ all = (tt,
+      AllMayGoOn-set before.threads j (Thread.inKernel _ _) all
+        (entries_are_answerable allocator scope j _ KernelEntry.forked))
+  after_KernelAnswer _ _ all = (tt, all)
+
+  after_KernelStep :
+      {before : UserMachine interface State} {index : ℕ} {pins : Pins} {code : M UserRegs}
+      {event : Option (Event interface)} {after : UserMachine interface State}
+      → KernelStep host (kernel allocator scope) before index pins code event after
+      → IsAnswerable code
+      → IsLoose before.kernel
+      → AllMayGoOn before.threads
+      → AllMayGoOn after.threads
+  after_KernelStep (KernelStep.endAll _) _ _ _ = λ other. subst⁻¹ MayGoOn (Threads-get_nil other) tt
+  after_KernelStep {index} (KernelStep.answer {t} answered) answerable loose all =
+      let (expected, others) = after_KernelAnswer answered loose all in
+      AllMayGoOn-set t.threads index (Thread.inKernel _ _) others (continues answerable _ expected)
+  after_KernelStep {before} {index} (KernelStep.copyOut _ _ _ _) answerable _ all =
+      AllMayGoOn-set before.threads index (Thread.inKernel _ _) all (continues answerable tt tt)
+  after_KernelStep {before} {index} _ _ _ all = AllMayGoOn-set before.threads index _ all tt
+
+  after_Step : {before after : UserMachine interface State} {label : StepLabel interface}
+      → Step isa host (kernel allocator scope) before label after
+      → IsLooseInside before
+      → AllMayGoOn before.threads
+      → AllMayGoOn after.threads
+  after_Step {before} (Step.user {i} _ step) _ all =
+      AllMayGoOn-set before.threads i _ all (after_UserStep step)
+  after_Step (Step.kernel {i} inside step _) loose all =
+      after_KernelStep step (subst MayGoOn inside (all i)) (loose i _ _ inside) all
+  after_Step {before} (Step.act _ _ _ _) _ all = λ other.
+      subst⁻¹ MayGoOn (Threads-get_contest before.threads _ other) (MayGoOn-contest _ _ (all other))
+  after_Step {before} (Step.contest {i} _ _ _) _ all =
+      AllMayGoOn-set before.threads i _ all (MayGoOn-contest _ _ (all i))
+  after_Step _ _ all = all
+
+  pub stays_answerable : (before after : UserMachine interface State) (label : StepLabel interface)
+      → Step isa host (kernel allocator scope) before label after
+      → IsLooseInside before
+      → AllAnswerable before
+      → AllAnswerable after
+  stays_answerable before _ _ step loose all index _ _ inside =
+      subst MayGoOn inside
+        (after_Step step loose (λ other. each (Threads-get before.threads other) (all other)) index)
+    where
+      each : (thread : Thread interface State)
+          → ((pins : Pins) (rest : M UserRegs)
+              → thread ≡ Thread.inKernel pins rest
+              → IsAnswerable rest)
+          → MayGoOn thread
+      each (Thread.inKernel pins rest) answerable = answerable pins rest refl
+      each _ _ = tt

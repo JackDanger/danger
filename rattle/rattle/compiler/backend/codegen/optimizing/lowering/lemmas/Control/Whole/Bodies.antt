@@ -1,0 +1,509 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The parts that a shared function's pass writes make its body.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.ids.types use At, Label
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.types use Reg-Type as Reg
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Items use enter, function_of, generics_of, written_function_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemEntry use Entry
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as Source-Function
+from Rattle.mir.types use item-Entry as Entry-variants, ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_tracking.specs.Known use Run, lending
+from Rattle.o3_tracking.specs.Parameters use ReceivesOpen, waiting
+from Rattle.o3_tracking.specs.Statements use jump_to, leaving
+from Rattle.to_mid.specs.Internal.Asking use AreMore
+from Rattle.to_mid.specs.Internal.Builtins.Acting use taken_by
+from Rattle.to_mid.specs.Internal.Calls.Parameters use DeclaresShared, HasAddress
+from Rattle.to_mid.specs.Internal.Code use Before
+from Rattle.to_mid.specs.Internal.Control.Walking use
+    CoversBody, Kind, Nesting, PassesBody, Walks, WalksWhole, kind_of, nesting, storage_of
+from Rattle.to_mid.specs.Internal.Functions use IsFinished
+from Rattle.to_mid.specs.Internal.Moves use Advances
+use Rattle.to_mid.specs.Internal.Shared.Buffers as shared_buffers
+from Rattle.to_mid.specs.Internal.Shared.Chains use IsOpenTerm, closed_type, is_open_at
+from Rattle.to_mid.specs.Internal.Shared.Entry use HasParts
+from Rattle.to_mid.specs.Internal.Shared.Frames use ListsOpenTerms
+from Rattle.to_mid.specs.Internal.Shared.Open use HasOpen
+from Rattle.to_mid.specs.Internal.Shared.Steps use IsSharing
+from Rattle.to_mid.specs.Internal.Shared.Wrapping use chains_of
+from Rattle.to_mid.specs.Internal.Statements use
+    AreTemporaries, Fits, Fixed, IsReady, Setting, exits_in, fixed, labels_of, loans_in, owned_in,
+    register_in, scope_of, setting
+from Rattle.to_mid.specs.Internal.Temporaries use count
+from Rattle.to_mid.specs.Lemmas.Building.Asking use asks_both
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use
+    Extends, both_extend, extends, fits_earlier, still_ready, writes_advance
+from Rattle.to_mid.specs.Lemmas.Building.Lists use get_elem?-map
+from Rattle.to_mid.specs.Lemmas.Building.Structures use same_fits
+from Rattle.to_mid.specs.Lemmas.Building.Writing use ◌▷◌
+from Rattle.to_mid.specs.Lemmas.Calls.Arrivals use Delivers, HasReceived, has_received
+from Rattle.to_mid.specs.Lemmas.Calls.Declared use parameters_are_declared, result_is_declared
+from Rattle.to_mid.specs.Lemmas.Control.Covering use covers_shared, still_covers
+use Rattle.to_mid.specs.Lemmas.Control.Whole.Assembling as First
+from Rattle.to_mid.specs.Lemmas.Control.Whole.Opened use open_by_term
+from Rattle.to_mid.specs.Lemmas.Control.Whole.Overlaying use HasPointer, shared_is_ready
+from Rattle.to_mid.specs.Lemmas.Control.Whole.Parts use HasBody, IsFresh
+from Rattle.to_mid.specs.Lemmas.Control.Whole.Proceeding use proceeds
+from Rattle.to_mid.specs.Lemmas.Control.Whole.Shared use FindsFirst
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use advances_then
+from Rattle.to_mid.specs.Lemmas.Open.Buffers use are_buffers
+from Rattle.to_mid.types use
+    call-arguments-Parameters as Parameters, function-Lowering as Lowering, shared-Shared as Shared
+from Rattle.x64_backend.specs.Inputs use passing_for
+from Rattle.x64_backend.specs.Meaning use passing_from
+from Rattle.x64_refinement.specs.Convention use Passing
+from Rattle.x64_refinement.specs.Internal.Frame use repr_of, returning_of
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from RattleLanguage.Syntax use Function, FunctionId, local_types
+from RattleTables.Proofs.Lists use element_at
+from native.List use get_elem?, length, length-append, length-map
+from std.Bool use true
+from std.List use List, [], map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, Option as prelude-Option, none as None, some, some as Some
+from std.Path use ap, refl, subst, subst⁻¹, subst₂, sym, ◌∙◌, ◌≡◌
+
+same_header :
+    (entry : Entry) (f : Function) → enter entry f ≡ record f { body = (enter entry f).body }
+same_header Entry-variants.Start _ = refl
+same_header (Entry-variants.Resume _ _ _) _ = refl
+
+term_for : (layouts : Layouts) (ty : Ty) → (term : prelude-Option ℕ) × IsOpenTerm layouts ty term
+term_for layouts (Ty.Term term) = by_shape _ refl
+  where
+    by_shape : (found : prelude-Option ShapeId)
+        → (answers_of layouts).shape (Ty.Term term) ≡ found
+        → (own : prelude-Option ℕ) × IsOpenTerm layouts (Ty.Term term) own
+    by_shape None has_none = (Some term, (refl, has_none))
+    by_shape (Some _) has_one = (None, λ _ _ never. cc only (never, has_one))
+term_for _ _ = (None, λ _ never. absurd (cc only never))
+
+mod _ {old new : Lowering} {before after : Shared} {id : FunctionId} {function : Source-Function}
+    {parameters : Parameters} (parts : HasParts old new before after id function parameters)
+    (fresh : IsFresh old before function) where
+  abbrev f : Function
+  f = function_of function
+
+  header : f ≡ record (written_function_of function) { body = f.body }
+  header = same_header function.entry (written_function_of function)
+
+  same_total : length function.parameters ≡ length f.parameters
+  same_total =
+      sym
+        (ap (λ (it : Function). length it.parameters) header ∙ length-map function.parameters ty_of)
+
+  -- ## The parameters
+
+  abbrev begun : Lowering
+  begun = record old { out = parts.bound }
+
+  to_begun : Advances old.out parts.bound × (parts.bound.depth ≡ old.out.depth)
+  to_begun = let writes = parts.names ▷ parts.binds_start in (writes_advance writes, writes.keeps.1)
+
+  abbrev Received : List Ty → (total : ℕ) → Type 1
+  Received types total =
+      (got : HasReceived (is_open_at old.layouts.now types) begun parts.middle total
+        parts.arguments)
+      × (got.passings ≡ map (passing_for (shapes_of old.layouts.now))
+            (map ty_of function.parameters))
+
+  received : Received (function.parameters ++ function.variables) (length function.parameters)
+  received =
+      let ready =
+        shared_is_ready fresh.has_pointer λ _ never. absurd (cc only (never, fresh.has_no_table)) in
+      let got =
+        has_received (is_open_at old.layouts.now (function.parameters ++ function.variables)) begun
+          (length function.parameters) parts.middle parts.arguments
+          (still_ready old begun ready refl (extends to_begun.0))
+          (rw fresh.has_types at parts.receives) in
+      (got,
+        parameters_are_declared function.parameters function.variables got
+          (rw fresh.has_types at fresh.are_declared)
+          λ local ty found is_closed.
+            rw (fresh.are_closed, fresh.has_types)
+              (get_elem?-map (closed_type old.layouts.now) _ local ty found ∙ rw is_closed refl))
+
+  kept :
+      setting parts.declared
+      ≡ record (setting old) { fixed.result_address = parts.declared.result_address }
+  kept =
+      ap setting parts.declares.keeps
+      ∙ ap (λ (it : Setting). record it { fixed.result_address = parts.declared.result_address })
+          received.0.keeps.0
+
+  same_layouts : parts.declared.layouts.now ≡ old.layouts.now
+  same_layouts = ap (λ (it : Setting). it.fixed.layouts) kept
+
+  same_types : parts.declared.types ≡ old.types
+  same_types = ap (λ (it : Setting). it.fixed.types) kept
+
+  same_reserved : parts.declared.reserved ≡ old.reserved
+  same_reserved = ap (λ (it : Setting). it.fixed.reserved) kept
+
+  has_no_table : parts.declared.table ≡ None
+  has_no_table = ap (λ (it : Setting). it.table) kept ∙ fresh.has_no_table
+
+  to_declared : Extends old.out parts.declared.out
+  to_declared =
+      both_extend (both_extend (extends to_begun.0) received.0.extends)
+        (extends (writes_advance parts.declares.writes))
+
+  result_is_next : {passing : Passing} {locations : List At} {registers : List Reg} (it : Reg)
+      → HasAddress parts.middle parts.declared passing locations registers
+      → parts.declared.result_address ≡ Some it
+      → (it.id ≡ count parts.middle.out) × it.id < count parts.declared.out
+  result_is_next _ (HasAddress.in_registers _ same) found = absurd (
+      cc only (found, same, ap (λ (it : Setting). it.fixed.result_address) received.0.keeps.0,
+        fresh.has_no_result))
+  result_is_next it (HasAddress.at_address register _ is_set is_next) found =
+      let same : it ≡ register = cc only (found, is_set) in rw same is_next
+
+  has_pointer : HasPointer parts.declared fresh.laid
+  has_pointer =
+      let was = fresh.has_pointer in
+      let same_homes = ap (λ (it : Setting). it.fixed.homes) kept in
+      let same_zone = ap (λ (it : Setting). it.fixed.zone) kept in
+      let result = λ (it : Reg). result_is_next it parts.declares.has_address in
+      record {
+        locals = record {
+          locals = rw (same_layouts, same_types, same_homes, same_zone) was.locals.locals;
+          has_homes = rw (same_types, same_homes) was.locals.has_homes;
+          has_reserved = refl;
+          extends = both_extend was.locals.extends to_declared;
+          has_result = λ it found. omega only (result it found, was.has_reserved,
+              to_begun.0.registers, received.0.extends.registers);
+        };
+        has_reserved = omega only (same_reserved, was.has_reserved, to_declared.registers);
+        has_result = λ it found. omega only (result it found, same_reserved, was.has_reserved,
+            to_begun.0.registers, received.0.extends.registers);
+        has_no_zone = rw same_zone was.has_no_zone;
+      }
+
+  is_ready : IsReady parts.declared
+  is_ready = shared_is_ready has_pointer λ _ never. absurd (cc only (never, has_no_table))
+
+  temporaries : {it : Run} {graph : Graph}
+      → Fits it graph parts.declared
+      → AreTemporaries it parts.bound parts.middle.out
+  temporaries fits register taken early =
+      fits.temporaries register
+        (omega only (taken, same_reserved, fresh.has_pointer.has_reserved, to_begun.0.registers))
+        (λ planned. omega only (early, parts.declares.writes.grows,
+            (rw has_no_table at fits.has_table) register planned),
+          λ planned.
+            is_not_result parts.declared.result_address refl (sym fits.has_result ∙ planned))
+    where
+      is_not_result : (found : prelude-Option Reg)
+          → parts.declared.result_address ≡ found
+          → ¬ (register_in found ≡ some register)
+      is_not_result None _ never = cc only never
+      is_not_result (Some it) found same =
+          let is_it : it.id ≡ register = cc only same in
+          omega only (is_it, early, result_is_next it parts.declares.has_address found)
+
+  -- ## The walk
+
+  is_bare : nesting parts.declared ≡ record { targets = []; exits = []; owned = []; given = [] }
+  is_bare =
+      ap {B = Nesting}
+        (λ (it : Setting). record {
+          targets = it.targets;
+          exits = it.course.exits;
+          owned = it.owned;
+          given = it.course.given;
+        })
+        kept
+      ∙ rw (fresh.has_no_exits, fresh.owns_nothing, fresh.has_no_storage) refl
+
+  has_no_loans : loans_in parts.declared ≡ []
+  has_no_loans = rw (ap (λ (it : Setting). it.course.loans) kept ∙ fresh.has_no_loans) refl
+
+  sharing : IsSharing parts.declared before
+  sharing = record {
+    is_walking = record {
+      is_ready = is_ready;
+      may_lend = λ _. rw has_no_loans λ _ never. absurd never;
+    };
+    is_generic = fresh.is_generic;
+  }
+
+  copying : Walks parts.declared parts.copied before parts.between λ it _ from to.
+      ReceivesOpen it
+        (taken_by parts.declared.out)
+        from to
+        (length function.parameters)
+        (loans_in parts.declared)
+        (loans_in parts.copied)
+  copying = parts.copies.walks sharing
+
+  as_at_first : nesting parts.copied ≡ record (nesting old) { targets = []; exits = [] }
+  as_at_first = copying.nests ∙ is_bare ∙ rw (fresh.owns_nothing, fresh.has_no_storage) refl
+
+  walking : WalksWhole parts.copied parts.walked parts.between after f.body
+  walking =
+      let same_given = ap (λ (it : Setting). it.course.given) kept in
+      let same_unread = ap (λ (it : Setting). it.fixed.unread) kept in
+      let covers : CoversBody (storage_of parts.declared before) (body_of function.body) =
+        rw (same_layouts, same_given, same_unread) fresh.covers in
+      parts.walks copying.is_walking
+        (covers_shared (ap (λ (it : Kind). it.is_generic) copying.same_kind ∙ fresh.is_generic))
+        (still_covers copying refl (body_of function.body) covers)
+        (inr (ap (λ (it : Nesting). it.owned) (copying.nests ∙ is_bare)))
+        (written_function_of function) refl
+
+  same_kind : kind_of after ≡ kind_of before
+  same_kind = walking.same_kind ∙ copying.same_kind
+
+  pub same_chains : chains_of after.frame.chains ≡ chains_of before.frame.chains
+  same_chains = ap (λ (it : Kind). it.chains) same_kind
+
+  abbrev entered : Lowering
+  entered = record parts.walked { out = parts.entered }
+
+  to_entered : Advances parts.walked.out parts.entered
+  to_entered = advances_then (writes_advance parts.ends) (writes_advance parts.binds_entry)
+
+  goes_on : Advances parts.declared.out parts.entered
+  goes_on =
+      advances_then (advances_then copying.achieves.advances walking.achieves.advances) to_entered
+
+  still_fixed : fixed entered ≡ fixed parts.declared
+  still_fixed = walking.achieves.keeps.same_fixed ∙ copying.achieves.keeps.same_fixed
+
+  still_is_ready : IsReady entered
+  still_is_ready =
+      still_ready parts.walked entered walking.is_walking.is_ready refl (extends to_entered)
+
+  same_slots : new.slots ≡ entered.slots
+  same_slots =
+      ap (λ (it : Lowering). it.slots) parts.keeps
+      ∙ ap (λ (it : Lowering). it.slots) parts.finds.keeps
+      ∙ ap (λ (it : Setting). it.slots) parts.finds.takes.keeps
+
+  pub asks_of : AreMore old.slots new.slots
+  asks_of =
+      rw same_slots
+        (rw (ap (λ (it : Setting). it.slots) kept) at (asks_both copying.adds walking.adds))
+
+  -- ## The first block
+
+  record Ending (graph : Graph) : Type 1 where
+    last : Lowering
+    is_ready : IsReady last
+    same_fixed : fixed last ≡ fixed entered
+    extends : Extends parts.entered last.out
+    same_slots : last.slots ≡ entered.slots
+    fitted : (it : Run) → Fits it graph last → Fits it graph entered
+    code : Code
+    is_before : Before graph parts.entered code
+    finds : FindsFirst graph parts.declared last after id f code (jump_to parts.start.id)
+
+  ending : (graph : Graph) → Before graph parts.found.out (jump_to parts.start.id) → Ending graph
+  ending graph at_jump =
+      let sets = parts.finds in
+      let (code, earlier, finds) =
+        First.finds_first after sets still_is_ready graph parts.declared f goes_on parts.is_late _
+          at_jump in
+      record {
+        last = sets.taken;
+        is_ready = First.taken_is_ready after sets still_is_ready;
+        same_fixed = First.same_fixed after sets still_is_ready;
+        extends = extends (writes_advance sets.takes.writes);
+        same_slots = ap (λ (it : Setting). it.slots) sets.takes.keeps;
+        fitted = λ it. First.fitted after sets still_is_ready it graph;
+        code = code;
+        is_before = earlier;
+        finds = finds;
+      }
+
+  -- ## The whole
+
+  last_types : after.types ≡ function.parameters ++ function.variables
+  last_types = ap (λ (it : Kind). it.types) same_kind ∙ fresh.has_types
+
+  got : Received after.types (length f.parameters)
+  got = subst₂ Received (sym last_types) same_total received
+
+  abbrev Declared : Ty → Reg → Type 0
+  Declared returns pointer =
+      (it : DeclaresShared parts.middle parts.declared parts.arguments parameters returns pointer)
+      × (passing_from it.passing
+          ≡ returning_of (repr_of (shapes_of old.layouts.now) (ty_of function.result)))
+
+  declares : Declared after.returns after.frame.pointer
+  declares =
+      let same = ap (λ (it : Setting). it.fixed.layouts) received.0.keeps.0 in
+      subst₂ Declared (sym (ap (λ (it : Kind). it.returns) same_kind ∙ fresh.has_result))
+        (ap (λ (it : Kind). it.pointer) (sym same_kind)) (parts.declares,
+          rw (← same) (result_is_declared parts.declares (rw same fresh.result_is_declared)))
+
+  are_open : {it : Run}
+      → HasOpen it parts.declared.layouts.now after
+      → (local : ℕ) → local < length got.0.passings
+      → is_open_at old.layouts.now after.types local ≡ it.plan.is_open local
+  are_open has_open local inside =
+      let (ty, found) = element_at after.types local (
+        omega only (inside, got.0.counts.0, same_total, ap length last_types,
+          length-append function.parameters function.variables)) in
+      let (term, is_term) = term_for old.layouts.now ty in
+      rw found (
+        open_by_term old.layouts.now ty term is_term
+        ∙ sym (has_open.knows_open local ty term found (rw same_layouts is_term)))
+
+  own_register : (local : ℕ)
+      → local < length got.0.passings
+      → is_open_at old.layouts.now after.types local ≡ true
+      → get_elem? got.0.groups local ≡ some [ local ]
+  own_register local inside is_open =
+      let (passing, found) = element_at got.0.passings local inside in
+      elim (got.0.are_passed local passing found) [
+        | inl (is_closed, _, _, _) ↦ absurd (cc only (is_open, is_closed))
+        | inr (_, _, own) ↦ own
+      ]
+
+  pub has_body : (graph : Graph)
+      → IsFinished new.out parameters.registers graph
+      → shared_buffers.AreDifferent after.frame.buffers.owners
+      → shared_buffers.AreOpenAt after.frame.buffers.open_terms after.frame.buffers.owners
+          after.frame.buffers.terms
+      → HasBody graph old new before after id function parameters
+  has_body graph finished differ each_is_open =
+      let (_, at_jump, is_jump) = parts.jumps.back graph _ finished.0 in
+      let end = ending graph (subst (Before graph parts.found.out) is_jump at_jump) in
+      let (dead, at_bind, (_, at_entry)) = parts.binds_entry.back graph end.code end.is_before in
+      let (bottom, at_end, is_end) = parts.ends.back graph dead at_bind in
+      let (copied, at_body, walks) = walking.achieves.back graph bottom at_end in
+      let (declared, at_copies, copies) = copying.achieves.back graph copied at_body in
+      let (listed, at_rows, rows) = declares.0.writes.back graph declared at_copies in
+      let (start_code, at_start, delivers) = got.0.back graph listed at_rows in
+      let (earlier, at_label, (_, is_start)) = parts.binds_start.back graph start_code at_start in
+      let (first, at_first, _) = parts.names.back graph earlier at_label in
+      let has_generics : generics_of parts.declared.generics.now ≡ f.generics =
+        ap generics_of (ap (λ (it : Setting). it.fixed.generics) kept ∙ fresh.has_generics)
+        ∙ ap (λ (it : Function). it.generics) (sym header) in
+      record {
+        declared = parts.declared;
+        last = end.last;
+        body = record {
+          laid = fresh.laid;
+          laid_code = first;
+          is_before = fresh.back graph first at_first;
+          has_pointer = has_pointer;
+          is_pointer = ap (λ (it : Kind). it.pointer.id) same_kind ∙ fresh.is_pointer;
+          are_closed =
+              rw (same_types, same_layouts, last_types, ← fresh.has_types) fresh.are_closed;
+          has_types =
+              ap (map ty_of) last_types
+              ∙ map-append ty_of function.parameters function.variables
+              ∙ ap local_types (sym header);
+          has_result =
+              ap ty_of (ap (λ (it : Kind). it.returns) same_kind ∙ fresh.has_result)
+              ∙ ap (λ (it : Function). it.result) (sym header);
+          has_generics = has_generics;
+          begun = begun;
+          middle = parts.middle;
+          before = parts.arguments;
+          after = parameters;
+          has_no_result = fresh.has_no_result;
+          is_plain =
+              (λ _. rw fresh.owns_nothing refl, fresh.has_no_storage, to_begun.1 ∙ fresh.has_depth);
+          received = got.0;
+          declares = declares.0;
+          are_declared = rw (same_layouts, ap (λ (it : Function). it.parameters) header) got.1;
+          result_is_declared =
+              rw (same_layouts, ap (λ (it : Function). it.result) header) declares.1;
+          has_rows = (declared, (refl, rows.1));
+          has_registers = finished.1;
+          is_ready = end.is_ready;
+          same_fixed = end.same_fixed ∙ still_fixed;
+          extends = both_extend (extends goes_on) end.extends;
+          start = parts.start.id;
+          entry_code = end.code;
+          start_code = start_code;
+          at_entry = rw parts.is_first at at_entry;
+          at_start = is_start;
+          finds = end.finds;
+          proceeds = λ it arrival points now is_f fits has_open due settled.
+              let at_walked =
+                fits_earlier parts.walked entered walking.is_walking.is_ready refl
+                  (extends to_entered) it graph (end.fitted it fits) in
+              let (at_copied, walked) = walks it (same_fits parts.copied at_walked) in
+              let is_generic = ap (λ (own : Kind). own.is_generic) same_kind ∙ fresh.is_generic in
+              let (serves, passes) = walked (record {
+                if_direct = λ never. absurd (cc only (never, is_generic));
+                if_shared = λ _.
+                    subst⁻¹ (λ (own : Fixed). HasOpen it own.layouts after)
+                      (walking.achieves.keeps.same_fixed ∙ copying.achieves.keeps.same_fixed)
+                      has_open;
+              }) in
+              let (at_declared, copied_in) = copies it (same_fits parts.declared at_copied) in
+              let total = length got.0.passings in
+              let scope = lending (scope_of begun) (waiting it 0 total) in
+              let area = at_declared.has_graph.has_area in
+              proceeds it graph (is_open_at old.layouts.now after.types) begun parts.middle
+                parts.declared got.0.passings got.0.groups arrival due
+                (got.0.counts.0 ∙ ap (λ (own : Function). length own.parameters) (sym is_f))
+                (are_open has_open) own_register scope (λ _. rw fresh.owns_nothing refl) points now
+                (taken_by parts.declared.out) (loans_in parts.copied) parts.copied.out.depth
+                (leaving [] []) {received = declared} {copied = copied} {bottom = bottom}
+                has_open.is_unshared
+                (record {
+                  is_ready = is_ready;
+                  fits = at_declared;
+                  same_types = same_types;
+                  same_layouts = same_layouts;
+                  same_homes = ap (λ (own : Setting). own.fixed.homes) kept;
+                  extends = both_extend got.0.extends (extends (writes_advance declares.0.writes));
+                })
+                (extends (writes_advance declares.0.writes)) (temporaries at_declared)
+                (omega only (area, got.0.keeps.1, declares.0.writes.keeps.1,
+                  copying.achieves.advances.depth, at_body.others.depth))
+                (subst₂
+                  (λ count to.
+                    Delivers (is_open_at old.layouts.now after.types) begun parts.middle count
+                      got.0.passings got.0.groups graph start_code to)
+                  (sym got.0.counts.0) rows.0 delivers)
+                (subst₂
+                  (λ count loans.
+                    ReceivesOpen it (taken_by parts.declared.out) declared copied count loans
+                      (loans_in parts.copied))
+                  (same_total ∙ sym got.0.counts.0) has_no_loans (copied_in serves).1)
+                (subst
+                  (λ (own : Nesting).
+                    PassesBody it
+                      (record (scope_of parts.copied) {
+                        given = own.given;
+                        owned = owned_in own.owned;
+                      })
+                      (map (λ (label : Label). label.id) own.targets) (leaving [] own.exits)
+                      it.call.function.body copied bottom)
+                  as_at_first
+                  (subst⁻¹
+                    (λ (own : Function).
+                      PassesBody it (scope_of parts.copied) (labels_of parts.copied)
+                        (leaving [] (exits_in parts.copied)) own.body copied bottom)
+                    is_f (passes (rw is_f λ _ is_in. is_in) is_end)))
+                settled;
+        };
+        has_parameters = refl;
+        same_layouts = same_layouts;
+        same_signatures = ap (λ (it : Setting). it.fixed.signatures) kept;
+        same_slots = end.same_slots ∙ sym same_slots;
+        same_chains = same_chains;
+        are_buffers =
+            are_buffers _ _ _ _ _
+              (subst⁻¹ (λ (it : Kind). ListsOpenTerms old.layouts.now it.types it.open_terms)
+                same_kind fresh.has_open_terms)
+              each_is_open;
+        are_different = differ;
+        asks = asks_of;
+      }

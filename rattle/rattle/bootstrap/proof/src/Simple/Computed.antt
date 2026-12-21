@@ -1,0 +1,699 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Expressions that compute a number from numbers.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Machine use negate, wrap as wrap_word
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout
+from RattleDenotation.Context use Action, Context, as_usize, concrete, gives, has_type
+from RattleDenotation.Expressions use Locals, cast_by, evaluate, gives_in, read, read_as
+from RattleDenotation.Intrinsics use intrinsic_action, moved_by
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use difference, modulo, negsuc, pos, ℤ, ◌+ℤ◌
+from RattleLanguage.Operators use
+    as_integer, binary_mode, binary_value, bool_binary, cast_value, clamp, funnel_value, is_shift,
+    reinterpreted_value, saturated_value, truncated_value, unary_mode, unary_value, wrap
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Intrinsic, Operand, Rvalue, Ty, UnaryOp, i64, non_null, raw_pointer, u64
+from RattleLanguage.Target use has_intrinsic, x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bool, eqb_IntTy, fits, float, int, maybe_nan, ptr, to_bits
+use RattleMini.Arithmetic
+from RattleMini.Numbers use Number, of_word
+from RattleMini.Operands use Reader
+from RattleMini.Statements.Scalars use
+    apply_binary, apply_unary, as_int, computed, computed_intrinsic, funneled, if_has_bits,
+    if_whole, on_words, resized
+use RattleMini.Words
+from RattleMini.Words use Word
+from RattleMiniProof.Arithmetic use
+    GivesValue, IsOperand, binary_gives, bool_binary_gives, bool_not_gives, funnel_gives,
+    operand_gives, pointers_give, saturating_cast_gives, unary_gives
+from RattleMiniProof.Arithmetic.Terms use binary_is
+from RattleMiniProof.Machine.Scene use Denotes, Gives, Is, Scene
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Scalars use
+    HasPublicProvenance, IsUsable, gives_of_denotes, low_is, number_of
+from RattleMiniProof.Objects.Typing use encoding_of, is_of_type
+from RattleMiniProof.Operands.Reading use Reads
+from RattleMiniProof.Simple.Signs use absolute_gives, negated_gives
+from RattleMiniProof.Simple.Wholes use
+    IsWhole, binary_is_whole, bool_with_float, comparison_is_whole, funnel_is_whole, given_whole,
+    int_with_float, integer_is_whole, is_bool, is_float, is_int, is_non_null, is_raw, passes,
+    pointer_with_float, unary_is_whole
+from RattleTrees.Node use ret
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub record IsComputed (Public : Provenance → Type 0) (scene : Scene) (result : Number)
+    (action : Action) : Type 0 where
+  pub value : Value
+  pub n : ℤ
+  pub is_value : action ≡ ret value
+  pub is_number : number_of value ≡ some n
+  pub is_public : HasPublicProvenance Public value
+  pub gives : GivesValue scene result value
+
+pub int_found : (ty : Concrete) {own : IntTy} → as_int ty ≡ some own → ty ≡ scalar (Ty.int own)
+int_found (scalar (Ty.int ty)) {own} same =
+    ap (λ it. scalar (Ty.int it)) (some-injective ty own same)
+int_found (scalar _) never = absurd (cc only never)
+int_found _ never = absurd (cc only never)
+
+shift_or_same : (op : BinaryOp) (ty other : IntTy) (n : ℤ)
+    → is_shift op || eqb_IntTy ty other ≡ true
+    → fits other n ≡ true
+    → (is_shift op ≡ true) ⊎ (fits ty n ≡ true)
+shift_or_same op ty other n = by_test (is_shift op)
+  where
+    by_test : (test : Bool)
+        → test || eqb_IntTy ty other ≡ true
+        → fits other n ≡ true
+        → (test ≡ true) ⊎ (fits ty n ≡ true)
+    by_test true _ _ = inl refl
+    by_test false same small =
+        inr (subst⁻¹ (λ it. fits it n ≡ true) (eq_of_eqb_IntTy ty other same) small)
+
+moved_address : (address : ℕ) (bytes : ℤ)
+    → wrap_word (address % 2 ^ 64 + modulo bytes (2 ^ 64)) % 256 ^ 8
+      ≡ modulo (pos address +ℤ bytes) (2 ^ 64) % 256 ^ 8
+moved_address _ (pos _) = omega
+moved_address _ (negsuc _) = grind_qf
+
+address_distance : (a b : ℕ)
+    → wrap_word (a % 2 ^ 64 + negate (b % 2 ^ 64)) % 256 ^ 8
+      ≡ to_bits i64 (wrap i64 (difference a b)) % 256 ^ 8
+address_distance _ _ = grind_qf
+
+usize_found : (context : Context) (value : Value) (n : ℕ)
+    → context.declarations.target ≡ x86_64
+    → as_usize context value ≡ some n
+    → value ≡ int u64 (pos n)
+usize_found _ (int own (pos m)) n is_for_x86 found =
+    let (same, is_n) = only_if_found _ m (rw is_for_x86 at found) in
+    rw (eq_of_eqb_IntTy own u64 same, is_n)
+usize_found _ (int _ (negsuc _)) _ _ never = absurd (cc only never)
+usize_found _ _ _ _ never = absurd (cc only never)
+
+mod _ (Public : Provenance → Type 0) (scene : Scene) where
+  abbrev pub Found : Number → Value → Type 0
+  Found it value = (n : ℤ) → number_of value ≡ some n → Denotes scene it n × IsUsable Public value
+
+  pub operand_of :
+      (it : Number) (value : Value) → IsWhole value → Found it value → IsOperand scene it value
+  operand_of _ (int _ n) _ found = ((found n refl).1, (found n refl).0)
+  operand_of _ (bool _) _ found = (found _ refl).0
+  operand_of _ _ never _ = absurd never
+
+  whole : (value : Value) {result : Number} {action : Action}
+      → IsWhole value
+      → GivesValue scene result value
+      → action ≡ ret value
+      → IsComputed Public scene result action
+  whole (int ty n) _ it same = record {
+    value = int ty n;
+    n = n;
+    is_value = same;
+    is_number = refl;
+    is_public = tt;
+    gives = it;
+  }
+  whole (bool b) _ it same = record {
+    value = bool b;
+    n = _;
+    is_value = same;
+    is_number = refl;
+    is_public = tt;
+    gives = it;
+  }
+  whole _ never _ _ = absurd never
+
+  given : {value : Value} {action : Action} → gives value ≡ some action → action ≡ ret value
+  given same = sym (some-injective _ _ same)
+
+  word_gives : {word : Word} {n bits : ℕ}
+      → Is scene word n
+      → n % 256 ^ 8 ≡ bits % 256 ^ 8
+      → Gives scene 8 (of_word word) bits
+  word_gives it same = record {
+    low = it.can_compute;
+    high = λ never. absurd (omega only never);
+    has_bits = omega only (it.has_value, same);
+  }
+
+  is_public : (value : Value) → IsUsable Public value → HasPublicProvenance Public value
+  is_public (ptr _) usable = usable.0
+  is_public _ _ = tt
+
+  mod _ (declarations : Declarations) {result : Number} where
+    abbrev Both : Value → Type 0
+    Both v = IsWhole v × GivesValue scene result v
+
+    of_float : (format : Format) (bits : ℕ) {v : Value} {action : Action}
+        → GivesValue scene result (float format bits)
+        → some (float format bits) ≡ some v
+        → gives v ≡ some action
+        → IsComputed Public scene result action
+    of_float format bits {v} it same gave = record {
+      value = float format bits;
+      n = pos bits;
+      is_value = given gave ∙ ap ret (sym (some-injective _ v same));
+      is_number = refl;
+      is_public = tt;
+      gives = it;
+    }
+
+    by_unary : (op : UnaryOp) (ty : Concrete) (a : Number) (value v : Value) {action : Action}
+        → IsOf declarations value ty
+        → Found a value
+        → apply_unary op ty a ≡ some result
+        → unary_value op value ≡ some v
+        → gives_in (unary_mode op) v ≡ some action
+        → IsComputed Public scene result action
+    by_unary op (scalar (Ty.int ty)) a value v typed found code computes gave =
+        let (n, same) = is_int declarations ty value typed in
+        let is_whole = unary_is_whole op ty n (rw same at computes) in
+        whole v is_whole
+          (unary_gives ty op (operand_of a (int ty n) tt (subst (Found a) same found))
+            (rw same at computes) code)
+          (given_whole (unary_mode op) v is_whole gave)
+    by_unary UnaryOp.not (scalar Ty.bool) a value v typed found code computes gave =
+        let (b, same) = is_bool declarations value typed in
+        whole (bool (not b)) tt
+          (subst (λ it. GivesValue scene it (bool (not b))) (some-injective _ result code)
+            (bool_not_gives {x = b} (operand_of a (bool b) tt (subst (Found a) same found))))
+          (given gave ∙ ap ret (sym (some-injective _ v (rw same at computes))))
+    by_unary Mir.neg (scalar (Ty.float format)) a value _ typed found code computes gave =
+        let (bits, same, small) = is_float declarations format value typed in
+        let it = negated_gives format bits small scene a (subst (Found a) same found _ refl).0 in
+        of_float format _ (rw (some-injective _ result code) at it) (rw same at computes) gave
+    by_unary (Mir.abs Mir.strict) (scalar (Ty.float format)) a value _ typed found code computes
+          gave =
+        let (bits, same, small) = is_float declarations format value typed in
+        let it = absolute_gives format bits small scene a (subst (Found a) same found _ refl).0 in
+        of_float format _ (rw (some-injective _ result code) at it) (rw same at computes) gave
+    by_unary (Mir.abs _) (scalar (Ty.float _)) _ _ _ _ _ never _ _ = absurd (cc only never)
+    by_unary (Mir.abs _) (scalar _) _ _ _ _ _ never _ _ = absurd (cc only never)
+    by_unary _ (scalar _) _ _ _ _ _ never _ _ = absurd (cc only never)
+    by_unary _ _ _ _ _ _ _ never _ _ = absurd (cc only never)
+
+    mod _ (op : BinaryOp) (a b : Number) (v : Value) where
+      of_ints : (ty : IntTy) (x : ℤ) (other : Value)
+          → Found a (int ty x)
+          → Found b other
+          → Arithmetic.binary ty op a b ≡ some result
+          → binary_value op (int ty x) other ≡ some v
+          → Both v
+      of_ints ty x (int own y) first second code computes =
+          let (may, found) = passes (is_shift op || eqb_IntTy ty own) _ computes in
+          (binary_is_whole op ty x y found,
+            binary_gives ty op (first x refl).1 (shift_or_same op ty own y may (second y refl).1)
+              (first x refl).0 (second y refl).0 found code)
+      of_ints ty x (float format bits) _ _ _ computes =
+          absurd (cc only (computes, int_with_float format bits op ty x))
+      of_ints _ _ _ _ _ _ computes = absurd (cc only computes)
+
+      of_bools : (x : Bool) (other : Value)
+          → Found a (bool x)
+          → Found b other
+          → Arithmetic.bool_binary op a b ≡ some result
+          → binary_value op (bool x) other ≡ some v
+          → Both v
+      of_bools x (bool y) first second code computes =
+          let (z, found, same) = bind_found (bool_binary op x y) _ computes in
+          subst Both (some-injective _ v same)
+            (tt, bool_binary_gives op {x = x} {y = y} (first _ refl).0 (second _ refl).0 found code)
+      of_bools x (float format bits) _ _ _ computes =
+          absurd (cc only (computes, bool_with_float format bits op x))
+      of_bools _ _ _ _ _ computes = absurd (cc only computes)
+
+      of_pointers : (p : Pointer) (other : Value)
+          → Found a (ptr p)
+          → Found b other
+          → Arithmetic.binary u64 op a b ≡ some result
+          → binary_value op (ptr p) other ≡ some v
+          → Both v
+      of_pointers p (ptr q) first second code computes = (comparison_is_whole op _ _ computes,
+          pointers_give op {p = p} {q = q} (grind_qf only (first _ refl).1.1)
+            (grind_qf only (second _ refl).1.1) (first _ refl).0 (second _ refl).0 computes code)
+      of_pointers p (float format bits) _ _ _ computes =
+          absurd (cc only (computes, pointer_with_float format bits op p))
+      of_pointers _ _ _ _ _ computes = absurd (cc only computes)
+
+      by_binary : (ty : Concrete) (value other : Value)
+          → IsOf declarations value ty
+          → Found a value
+          → Found b other
+          → apply_binary op ty a b ≡ some result
+          → binary_value op value other ≡ some v
+          → Both v
+      by_binary (scalar (Ty.int ty)) value other typed first second code =
+          let (n, same) = is_int declarations ty value typed in
+          subst⁻¹ (λ it. Found a it → binary_value op it other ≡ some v → Both v) same
+            (λ has. of_ints ty n other has second code) first
+      by_binary (scalar Ty.bool) value other typed first second code =
+          let (x, same) = is_bool declarations value typed in
+          subst⁻¹ (λ it. Found a it → binary_value op it other ≡ some v → Both v) same
+            (λ has. of_bools x other has second code) first
+      by_binary (scalar raw_pointer) value other typed first second code =
+          let (p, same) = is_raw declarations value typed in
+          subst⁻¹ (λ it. Found a it → binary_value op it other ≡ some v → Both v) same
+            (λ has. of_pointers p other has second code) first
+      by_binary (scalar non_null) value other typed first second code =
+          let (p, same) = is_non_null declarations value typed in
+          subst⁻¹ (λ it. Found a it → binary_value op it other ≡ some v → Both v) same
+            (λ has. of_pointers p other has second code) first
+      by_binary (scalar _) _ _ _ _ _ never = absurd (cc only never)
+      by_binary _ _ _ _ _ _ never = absurd (cc only never)
+
+    whole_found : (ty : Concrete) (a : Number) (value : Value)
+        → IsOf declarations value ty
+        → if_whole ty a ≡ some result
+        → IsWhole value × (a ≡ result)
+    whole_found (scalar (Ty.int ty)) a value typed code =
+        (subst⁻¹ IsWhole (is_int declarations ty value typed).1 tt, some-injective a result code)
+    whole_found (scalar Ty.bool) a value typed code =
+        (subst⁻¹ IsWhole (is_bool declarations value typed).1 tt, some-injective a result code)
+    whole_found (scalar _) _ _ _ never = absurd (cc only never)
+    whole_found _ _ _ _ never = absurd (cc only never)
+
+    casts : (ty : IntTy) (value v : Value)
+        → IsWhole value
+        → Found result value
+        → cast_value (Ty.int ty) value ≡ some v
+        → Both v
+    casts ty (int _ n) v _ found computes =
+        subst Both (only_if_found (fits ty n) (int ty n) computes).1
+          (tt, (operand_gives ty (found n refl).0).0)
+    casts ty (bool b) v _ found computes =
+        subst Both (some-injective _ v computes) (tt, (operand_gives ty (found _ refl).0).0)
+    casts _ _ _ never _ _ = absurd never
+
+    truncates : (ty : IntTy) (value v : Value)
+        → IsWhole value
+        → Found result value
+        → truncated_value (Ty.int ty) value ≡ some v
+        → Both v
+    truncates ty (int _ n) v _ found computes =
+        subst Both (some-injective _ v computes) (tt, (operand_gives ty (found n refl).0).1)
+    truncates ty (bool b) v is found computes = casts ty (bool b) v is found computes
+    truncates _ _ _ never _ _ = absurd never
+
+    has_bits : (ty : Concrete) (a : Number) (format : Format)
+        → IsOf declarations (maybe_nan format none) ty
+        → ¬ (if_has_bits ty a ≡ some result)
+    has_bits (scalar (Ty.maybe_nan _)) _ _ _ never = cc only never
+    has_bits ty _ format typed _ =
+        let (layout, bytes, has_layout, encodes) =
+          encoding_of declarations (maybe_nan format none) ty typed in
+        elim (own_layout declarations ty layout 0 (maybe_nan format none) bytes has_layout
+          encodes).4 [ inl same ↦ cc only same | inr (same, _) ↦ cc only same ]
+
+    kept : (ty : Concrete) (a : Number) → if_has_bits ty a ≡ some result → a ≡ result
+    kept (scalar (Ty.maybe_nan _)) _ never = absurd (cc only never)
+    kept (scalar _) a same = some-injective a result same
+    kept _ a same = some-injective a result same
+
+  reinterprets : (ty : Ty) (value v : Value) {result : Number} {action : Action}
+      → Found result value
+      → reinterpreted_value ty value ≡ some v
+      → action ≡ ret v
+      → IsComputed Public scene result action
+  reinterprets (Ty.int ty) (float format bits) v {result} found computes is_value =
+      whole v (subst IsWhole (only_if_found _ (int ty (pos bits)) computes).1 tt)
+        (subst (GivesValue scene result) (only_if_found _ (int ty (pos bits)) computes).1
+          (operand_gives ty (found _ refl).0).0)
+        is_value
+  reinterprets (Ty.float format) (int ty (pos bits)) v found computes is_value = record {
+    value = float format bits;
+    n = pos bits;
+    is_value = is_value ∙ ap ret (sym (only_if_found _ (float format bits) computes).1);
+    is_number = refl;
+    is_public = tt;
+    gives = gives_of_denotes scene _ (float format bits) (pos bits) refl (found _ refl).0;
+  }
+  reinterprets (Ty.float _) (int _ (negsuc _)) _ _ never _ = absurd (cc only never)
+  reinterprets (Ty.float _) _ _ _ never _ = absurd (cc only never)
+  reinterprets (Ty.int _) _ _ _ never _ = absurd (cc only never)
+  reinterprets _ _ _ _ never _ = absurd (cc only never)
+
+  mod _ (context : Context) (is_for_x86 : context.declarations.target ≡ x86_64) {result : Number}
+      {action : Action} where
+    offsets : (a b : Number) (x y : Value)
+        → Found a x
+        → Found b y
+        → of_word (Words.binary Words.add a.low b.low) ≡ result
+        → intrinsic_action context Mir.offset [ x, y ] ≡ some action
+        → IsComputed Public scene result action
+    offsets a b (ptr p) (int ty n) first second code acts =
+        let moved = moved_by context p n in
+        record {
+          value = ptr moved;
+          n = pos moved.address;
+          is_value = given (passes _ (gives (ptr moved)) acts).1;
+          is_number = refl;
+          is_public = (first _ refl).1.0;
+          gives =
+              subst (λ it. Gives scene 8 it moved.address) code
+                (word_gives
+                  (binary_is Words.add tt (low_is scene a _ (first _ refl).0)
+                    (low_is scene b n (second n refl).0))
+                  (rw is_for_x86 (moved_address p.address n)));
+        }
+    offsets _ _ (ptr _) _ _ _ _ never = absurd (cc only never)
+    offsets _ _ _ _ _ _ _ never = absurd (cc only never)
+
+    distances : (a b : Number) (x y : Value)
+        → Found a x
+        → Found b y
+        → of_word (Words.binary Words.subtract a.low b.low) ≡ result
+        → intrinsic_action context Mir.distance [ x, y ] ≡ some action
+        → IsComputed Public scene result action
+    distances a b (ptr p) (ptr q) first second code acts =
+        let n = wrap i64 (difference p.address q.address) in
+        whole (int i64 n) tt
+          (subst (λ it. GivesValue scene it (int i64 n)) code
+            (word_gives
+              (binary_is Words.subtract tt (low_is scene a _ (first _ refl).0)
+                (low_is scene b _ (second _ refl).0))
+              (address_distance p.address q.address)))
+          (given (passes _ (gives (int i64 n)) (rw is_for_x86 at acts)).1)
+    distances _ _ (ptr _) _ _ _ _ never = absurd (cc only never)
+    distances _ _ _ _ _ _ _ never = absurd (cc only never)
+
+    addresses : (x : Value)
+        → Found result x
+        → intrinsic_action context Mir.addr [ x ] ≡ some action
+        → IsComputed Public scene result action
+    addresses (ptr p) found acts =
+        whole (int u64 (pos p.address)) tt (operand_gives u64 (found _ refl).0).0
+          (given (rw is_for_x86 at acts))
+    addresses _ _ never = absurd (cc only never)
+
+    readdresses : (x y : Value)
+        → IsUsable Public x
+        → Found result y
+        → intrinsic_action context Mir.with_addr [ x, y ] ≡ some action
+        → IsComputed Public scene result action
+    readdresses (ptr p) y usable found acts =
+        let (address, is_address, rest) = bind_found (as_usize context y) _ acts in
+        let new = ptr (record p { address = address }) in
+        let has =
+          subst (Found result) (usize_found context y address is_for_x86 is_address) found in
+        record {
+          value = new;
+          n = pos address;
+          is_value = given rest;
+          is_number = refl;
+          is_public = usable.0;
+          gives = gives_of_denotes scene result new (pos address) refl (has _ refl).0;
+        }
+    readdresses _ _ _ _ never = absurd (cc only never)
+
+  funnels :
+      (to_the_left : Bool) (ty : IntTy) (a b c : Number) (x : ℤ) (y z v : Value) {result : Number}
+      → Found a (int ty x)
+      → Found b y
+      → Found c z
+      → Arithmetic.funnel ty to_the_left a b c ≡ some result
+      → funnel_value to_the_left [ int ty x, y, z ] ≡ some v
+      → IsWhole v × GivesValue scene result v
+  funnels to_the_left ty a b c x y (int own amount) _ first second third code computes =
+      let (_, is_low, _) = bind_found (as_integer ty y) _ computes in
+      (funnel_is_whole to_the_left ty own x amount y computes,
+        funnel_gives ty to_the_left x y (int own amount) (operand_of a (int ty x) tt first,
+            (operand_of b y (integer_is_whole ty y is_low) second,
+            (operand_of c (int own amount) tt third, tt)))
+          computes code)
+  funnels _ _ _ _ _ _ _ _ _ _ _ _ _ never = absurd (cc only never)
+
+mod _ (context : Context) (locals : Locals) where
+  pub one_found : (a : Operand) {values : List Value}
+      → traverse (read context locals) [ a ] ≡ some values
+      → (x : Value) × (read context locals a ≡ some x) × ([ x ] ≡ values)
+  one_found a found =
+      let (x, has, same) = bind_found (read context locals a) _ found in (x, has, cc only same)
+
+  pub next_found : (a : Operand) (rest : List Operand) {values : List Value}
+      → traverse (read context locals) (a ∷ rest) ≡ some values
+      → (x : Value) × (others : List Value) × (read context locals a ≡ some x)
+        × (traverse (read context locals) rest ≡ some others)
+        × (x ∷ others ≡ values)
+  next_found a rest found =
+      let (x, has, more) = bind_found (read context locals a) _ found in
+      let (others, has_others, same) = bind_found (traverse (read context locals) rest) _ more in
+      (x, others, has, has_others, cc only same)
+
+  two_found : (a b : Operand) {values : List Value}
+      → traverse (read context locals) [ a, b ] ≡ some values
+      → (x y : Value) × (read context locals a ≡ some x)
+        × (read context locals b ≡ some y)
+        × ([ x, y ] ≡ values)
+  two_found a b found =
+      let (x, _, has, more, same) = next_found a [ b ] found in
+      let (y, has_y, rest) = one_found b more in (x, y, has, has_y, ap (λ it. x ∷ it) rest ∙ same)
+
+  pub typed_found : (ty : Ty) (own : Concrete) (a : Operand) {value : Value}
+      → concrete context ty ≡ some own
+      → read_as context locals ty a ≡ some value
+      → (read context locals a ≡ some value) × IsOf context.declarations value own
+  typed_found ty own a {value} is_own found =
+      let (x, has, typed) = bind_found (read context locals a) _ found in
+      let (passed, same) = only_if_found (has_type context x ty) x typed in
+      subst (λ it. (read context locals a ≡ some it) × IsOf context.declarations it own) same
+        (has, is_of_type context x ty own is_own passed)
+
+  cast_found : (convert : Ty → Value → Option Value) (from to new : Ty) (a : Operand) {v : Value}
+      → concrete context to ≡ some (scalar new)
+      → cast_by context locals convert from to a ≡ some v
+      → (x : Value) × (read_as context locals from a ≡ some x) × (convert new x ≡ some v)
+  cast_found _ from to _ a is_new found =
+      let (x, has, rest) = bind_found (read_as context locals from a) _ found in
+      (x, has, rw is_new at rest)
+
+  pub int_type_found : (ty : Option Concrete) {own : IntTy}
+      → bind ty as_int ≡ some own
+      → ty ≡ some (scalar (Ty.int own))
+  int_type_found ty found =
+      let (it, has, is_int_type) = bind_found ty as_int found in
+      has ∙ ap some (int_found it is_int_type)
+
+mod _ (context : Context) (locals : Locals) (Public : Provenance → Type 0) (scene : Scene)
+    (reader : Reader) (result : Number) (action : Action)
+    (is_for_x86 : context.declarations.target ≡ x86_64)
+    (reads : Reads context locals Public scene reader) where
+  found : (a : Operand) {it : Number} {value : Value}
+      → reader.number a ≡ some it
+      → read context locals a ≡ some value
+      → Found Public scene it value
+  found a {it} {value} code has n = reads.number a it value n code has
+
+  resizes : (convert : Ty → Value → Option Value)
+      → ((ty : IntTy) (value v : Value)
+          → IsWhole value
+          → Found Public scene result value
+          → convert (Ty.int ty) value ≡ some v
+          → IsWhole v × GivesValue scene result v)
+      → (from to : Ty) (a : Operand) → resized context reader from to a ≡ some result
+      → bind (cast_by context locals convert from to a) gives ≡ some action
+      → IsComputed Public scene result action
+  resizes convert converts from to a code acts =
+      let (old, is_old, more) = bind_found (concrete context from) _ code in
+      let (new, is_new, rest) = bind_found (bind (concrete context to) as_int) _ more in
+      let (it, has_it, kept_it) = bind_found (reader.number a) _ rest in
+      let (v, computes, gave) = bind_found (cast_by context locals convert from to a) gives acts in
+      let (x, has_x, converted) =
+        cast_found context locals convert from to (Ty.int new) a
+          (int_type_found context locals _ is_new) computes in
+      let (is_read, typed) = typed_found context locals from old a is_old has_x in
+      let (is_whole, same) = whole_found Public scene context.declarations old it x typed kept_it in
+      let both =
+        converts new x v is_whole
+          (subst (λ own. Found Public scene own x) same (found a has_it is_read)) converted in
+      whole Public scene v both.0 both.1 (given Public scene gave)
+
+  by_funnel : (to_the_left : Bool) (a b c : Operand) (values : List Value)
+      → funneled context reader to_the_left a b c ≡ some result
+      → traverse (read context locals) [ a, b, c ] ≡ some values
+      → bind (funnel_value to_the_left values) gives ≡ some action
+      → IsComputed Public scene result action
+  by_funnel to_the_left a b c values code has_values acts =
+      let (ty, is_ty, more) = bind_found (bind (reader.type a) as_int) _ code in
+      let (high, has_high, rest) = bind_found (reader.number a) _ more in
+      let (low, has_low, last) = bind_found (reader.number b) _ rest in
+      let (amount, has_amount, shifts) = bind_found (reader.number c) _ last in
+      let (x, others, has_x, has_others, same) = next_found context locals a [ b, c ] has_values in
+      let (y, z, has_y, has_z, also) = two_found context locals b c has_others in
+      let (n, is_n) =
+        is_int context.declarations ty x
+          (reads.type a _ x (int_type_found context locals _ is_ty) has_x) in
+      let (v, computes, gave) = bind_found (funnel_value to_the_left values) gives acts in
+      let both =
+        funnels Public scene to_the_left ty high low amount n y z v
+          (found a has_high (has_x ∙ ap some is_n)) (found b has_low has_y)
+          (found c has_amount has_z) shifts (rw (← is_n, also, same) computes) in
+      whole Public scene v both.0 both.1 (given Public scene gave)
+
+  by_words : (op : Words.Binary) (name : Intrinsic) (a b : Operand) (values : List Value)
+      → ((x y : Number) (v w : Value)
+          → Found Public scene x v
+          → Found Public scene y w
+          → of_word (Words.binary op x.low y.low) ≡ result
+          → intrinsic_action context name [ v, w ] ≡ some action
+          → IsComputed Public scene result action)
+      → on_words context reader op a b ≡ some result
+      → traverse (read context locals) [ a, b ] ≡ some values
+      → intrinsic_action context name values ≡ some action
+      → IsComputed Public scene result action
+  by_words _ name a b _ next code has_values acts =
+      let (x, has_x, more) = bind_found (reader.number a) _ code in
+      let (y, has_y, same) = bind_found (reader.number b) _ more in
+      let (v, w, has_v, has_w, listed) = two_found context locals a b has_values in
+      next x y v w (found a has_x has_v) (found b has_y has_w) (some-injective _ result same)
+        (ap (intrinsic_action context name) listed ∙ acts)
+
+  usable : (it : Number) (value other : Value)
+      → Found Public scene it value
+      → Found Public scene result other
+      → intrinsic_action context Mir.with_addr [ value, other ] ≡ some action
+      → IsComputed Public scene result action
+  usable _ (ptr p) other first second acts =
+      readdresses Public scene context is_for_x86 (ptr p) other (first _ refl).1 second acts
+  usable _ _ _ _ _ never = absurd (cc only never)
+
+  by_intrinsic : (name : Intrinsic) (operands : List Operand) (values : List Value)
+      → computed_intrinsic context reader name operands ≡ some result
+      → traverse (read context locals) operands ≡ some values
+      → intrinsic_action context name values ≡ some action
+      → IsComputed Public scene result action
+  by_intrinsic Mir.offset [ a, b ] values =
+      by_words Words.add Mir.offset a b values (offsets Public scene context is_for_x86)
+  by_intrinsic Mir.distance [ a, b ] values =
+      by_words Words.subtract Mir.distance a b values (distances Public scene context is_for_x86)
+  by_intrinsic Mir.addr [ a ] _ = λ code has_values acts.
+      let (x, has, listed) = one_found context locals a has_values in
+      addresses Public scene context is_for_x86 x (found a code has)
+        (ap (intrinsic_action context Mir.addr) listed ∙ acts)
+  by_intrinsic Mir.with_addr [ a, b ] _ = λ code has_values acts.
+      let (it, has_it, more) = bind_found (reader.number a) _ code in
+      let (x, y, has_x, has_y, listed) = two_found context locals a b has_values in
+      usable it x y (found a has_it has_x) (found b more has_y)
+        (ap (intrinsic_action context Mir.with_addr) listed ∙ acts)
+  by_intrinsic Mir.funnel_shl [ a, b, c ] values = by_funnel true a b c values
+  by_intrinsic Mir.funnel_shr [ a, b, c ] values = by_funnel false a b c values
+  by_intrinsic _ _ _ = λ never. absurd (cc only never)
+
+  by_rvalue : (rvalue : Rvalue)
+      → computed context reader rvalue ≡ some result
+      → evaluate context locals rvalue ≡ some action
+      → IsComputed Public scene result action
+  unfolding computed
+  by_rvalue (Mir.operand a) code acts =
+      let (ty, has_ty, more) = bind_found (reader.type a) _ code in
+      let (it, has_it, rest) = bind_found (reader.number a) _ more in
+      let (x, has_x, gave) = bind_found (read context locals a) gives acts in
+      elim (reads.has_number a it x has_it has_x) [
+        | inl (n, is_number) ↦
+            let (denotes, is_usable) = found a has_it has_x n is_number in
+            record {
+              value = x;
+              n = n;
+              is_value = given Public scene gave;
+              is_number = is_number;
+              is_public = is_public Public scene x is_usable;
+              gives =
+                  subst (λ own. GivesValue scene own x)
+                    (kept Public scene context.declarations ty it rest)
+                    (gives_of_denotes scene it x n is_number denotes);
+            }
+        | inr (format, is_nan) ↦ absurd (
+            has_bits Public scene context.declarations ty it format
+              (reads.type a ty _ has_ty (has_x ∙ ap some is_nan)) rest)
+      ]
+  by_rvalue (Mir.unary op ty a) code acts =
+      let (own, is_own, more) = bind_found (concrete context ty) _ code in
+      let (it, has_it, rest) = bind_found (reader.number a) _ more in
+      let (v, has_v, gave) =
+        bind_found (bind (read_as context locals ty a) (unary_value op)) (gives_in (unary_mode op))
+          acts in
+      let (x, has_x, computes) = bind_found (read_as context locals ty a) _ has_v in
+      let (is_read, typed) = typed_found context locals ty own a is_own has_x in
+      by_unary Public scene context.declarations op own it x v typed (found a has_it is_read) rest
+        computes gave
+  by_rvalue (Mir.binary op ty a b) code acts =
+      let (own, is_own, more) = bind_found (concrete context ty) _ code in
+      let (first, has_first, rest) = bind_found (reader.number a) _ more in
+      let (second, has_second, last) = bind_found (reader.number b) _ rest in
+      let (x, has_x, later) = bind_found (read_as context locals ty a) _ acts in
+      let (y, has_y, ends) = bind_found (read context locals b) _ later in
+      let (v, computes, gave) = bind_found (binary_value op x y) (gives_in (binary_mode op)) ends in
+      let (is_read, typed) = typed_found context locals ty own a is_own has_x in
+      let both =
+        by_binary Public scene context.declarations op first second v own x y typed
+          (found a has_first is_read) (found b has_second has_y) last computes in
+      whole Public scene v both.0 both.1 (given_whole (binary_mode op) v both.0 gave)
+  by_rvalue (Mir.cast from to a) code acts =
+      resizes cast_value (casts Public scene context.declarations) from to a code acts
+  by_rvalue (Mir.truncating_cast from to a) code acts =
+      resizes truncated_value (truncates Public scene context.declarations) from to a code acts
+  by_rvalue (Mir.saturating_cast from to a) code acts =
+      let (old, is_old, more) = bind_found (bind (concrete context from) as_int) _ code in
+      let (new, is_new, rest) = bind_found (bind (concrete context to) as_int) _ more in
+      let (it, has_it, same) = bind_found (reader.number a) _ rest in
+      let (v, computes, gave) =
+        bind_found (cast_by context locals saturated_value from to a) gives acts in
+      let (x, has_x, converted) =
+        cast_found context locals saturated_value from to (Ty.int new) a
+          (int_type_found context locals _ is_new) computes in
+      let (is_read, typed) =
+        typed_found context locals from _ a (int_type_found context locals _ is_old) has_x in
+      let (n, is_n) = is_int context.declarations old x typed in
+      let clamped = int new (clamp new n) in
+      whole Public scene clamped tt
+        (subst (λ own. GivesValue scene own clamped) (some-injective _ result same)
+          (saturating_cast_gives old new
+            (operand_of Public scene it (int old n) tt (found a has_it (is_read ∙ ap some is_n)))))
+        (given Public scene gave ∙ ap ret (sym (some-injective clamped v (rw is_n at converted))))
+  by_rvalue (Mir.bit_cast from to a) code acts =
+      let (v, computes, gave) =
+        bind_found (cast_by context locals reinterpreted_value from to a) gives acts in
+      let (x, has_x, more) = bind_found (read_as context locals from a) _ computes in
+      let (y, has_y, typed) = bind_found (read context locals a) _ has_x in
+      let (new, _, converted) = bind_found (concrete context to) _ more in
+      let is_x = (only_if_found (has_type context y from) y typed).1 in
+      by_type new x v (found a code (has_y ∙ ap some is_x)) converted (given Public scene gave)
+    where
+      by_type : (new : Concrete) (x v : Value)
+          → Found Public scene result x
+          → elim new as (λ _. Option Value) [ scalar ty ↦ reinterpreted_value ty x | _ ↦ none ]
+            ≡ some v
+          → action ≡ ret v
+          → IsComputed Public scene result action
+      by_type (scalar ty) x v = reinterprets Public scene ty x v
+      by_type _ _ _ = λ _ never. absurd (cc only never)
+  by_rvalue (Mir.intrinsic name operands) code acts =
+      let (values, has_values, more) =
+        bind_found (traverse (read context locals) operands) _
+          (passes (has_intrinsic context.declarations.target name) _ acts).1 in
+      by_intrinsic name operands values code has_values more
+  by_rvalue _ never _ = absurd (cc only never)
+
+pub computed_gives :
+    (context : Context) (locals : Locals) (Public : Provenance → Type 0) (scene : Scene)
+    (reader : Reader) (rvalue : Rvalue) (result : Number) (action : Action)
+    → context.declarations.target ≡ x86_64
+    → Reads context locals Public scene reader
+    → computed context reader rvalue ≡ some result
+    → evaluate context locals rvalue ≡ some action
+    → IsComputed Public scene result action
+computed_gives context locals Public scene reader rvalue result action is_for_x86 reads =
+    by_rvalue context locals Public scene reader result action is_for_x86 reads rvalue

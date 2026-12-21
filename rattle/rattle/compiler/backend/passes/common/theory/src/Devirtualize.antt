@@ -1,0 +1,133 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Devirtualizing: naming the function or the witness that a local always points to.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleDenotation.Context use Context
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionRef, GenericArg, Local, Operand, Rvalue, Statement, TermIndex,
+    TraitId, Ty, abort, arm, assign, block, bulk, call, copy, exit, from_table, function_pointer,
+    indirect, known, label, loop, method, otherwise, return, skip, store, switch, table_part,
+    table_pointer, unreachable, vector, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete, lookup, part_of
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Renaming use known_callee
+from native.List use length
+from std.Bool use Bool, false, not, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Pointee : Type 0 where
+  a_function : Callee → Pointee
+  a_table : (witness : Concrete) → Pointee
+
+-- What a local points to whenever it has a value.
+abbrev pub Pointees : Type 0
+Pointees = Local → Option Pointee
+
+mod _ (holds : Pointees) where
+  mod _ (context : Context) where
+    pub data DirectArgument : (old new : GenericArg) → Type 0 where
+      same_argument : (it : GenericArg) → DirectArgument it it
+      known_table : (x : Local) (index : TermIndex) (witness : Concrete)
+          → holds x ≡ some (a_table witness)
+          → lookup context.environment index ≡ some witness
+          → DirectArgument (from_table (copy x)) (known index)
+      known_part : (x : Local) (position : ℕ) (index : TermIndex) (witness part : Concrete)
+          → holds x ≡ some (a_table witness)
+          → part_of context.declarations context.declarations.limits.max_type_depth witness position
+            ≡ some part
+          → lookup context.environment index ≡ some part
+          → DirectArgument (table_part (copy x) position) (known index)
+
+    pub data DirectCallee : (old new : FunctionRef) → Type 0 where
+      same_callee : (it : FunctionRef) → DirectCallee it it
+      known_function : (x : Local) (name : FunctionRef) (callee : Callee)
+          → holds x ≡ some (a_function callee)
+          → known_callee context name ≡ some callee
+          → DirectCallee (indirect (copy x)) name
+      known_method : {old new : GenericArg} (trait : TraitId) (index : ℕ) (more : List GenericArg)
+          → DirectArgument old new
+          → DirectCallee (method old trait index more) (method new trait index more)
+
+    pub data DirectRvalue : (old new : Rvalue) → Type 0 where
+      same_rvalue : (it : Rvalue) → DirectRvalue it it
+
+    -- What the old body may assign to a local.
+    pub data MayGet (x : Local) : Rvalue → Type 0 where
+      anything : (e : Rvalue) → holds x ≡ none → MayGet x e
+      its_function : (name : FunctionRef) (callee : Callee)
+          → holds x ≡ some (a_function callee)
+          → known_callee context name ≡ some callee
+          → MayGet x (function_pointer name)
+      its_table : (index : TermIndex) (witness : Concrete)
+          → holds x ≡ some (a_table witness)
+          → lookup context.environment index ≡ some witness
+          → MayGet x (table_pointer index)
+
+  abbrev pub stays : Statement → Bool
+  stays (vector x _) = not (is_some (holds x))
+  stays (bulk x _ _) = not (is_some (holds x))
+  stays (store _ _) = true
+  stays (exit _) = true
+  stays (return _) = true
+  stays (label _) = true
+  stays (abort _) = true
+  stays unreachable = true
+  stays _ = false
+
+  mutual
+    pub data Direct : Context → (old new : Body) → Type 0 where
+      direct_skip : {context : Context} → Direct context skip skip
+      direct_next : {context : Context} {s t : Statement} {old new : Body}
+          → DirectStatement context s t
+          → Direct context old new
+          → Direct context (s ⨾ old) (t ⨾ new)
+
+    pub data DirectStatement : Context → (old new : Statement) → Type 0 where
+      same_statement :
+          {context : Context} (it : Statement) → stays it ≡ true → DirectStatement context it it
+      direct_assign : {context : Context} {old new : Rvalue} (x : Local)
+          → MayGet context x old
+          → DirectRvalue context old new
+          → DirectStatement context (assign x old) (assign x new)
+      direct_call :
+          {context : Context} {old new : FunctionRef} (x : Local) (arguments : List Operand)
+          → holds x ≡ none
+          → DirectCallee context old new
+          → DirectStatement context (call x old arguments) (call x new arguments)
+      in_storage : {context : Context} {old new : Body} (x : Local) (ty : Ty)
+          → holds x ≡ none
+          → Direct context old new
+          → DirectStatement context (with_storage x ty old) (with_storage x ty new)
+      in_cond : {context : Context} {old new old' new' : Body} (test : Operand)
+          → Direct context old new
+          → Direct context old' new'
+          → DirectStatement context (Statement.cond test old old') (Statement.cond test new new')
+      in_switch : {context : Context} {old new : Arms} (test : Operand)
+          → DirectArms context old new
+          → DirectStatement context (switch test old) (switch test new)
+      in_block : {context : Context} {old new : Body}
+          → Direct context old new
+          → DirectStatement context (block old) (block new)
+      in_loop : {context : Context} {old new : Body}
+          → Direct context old new
+          → DirectStatement context (loop old) (loop new)
+
+    pub data DirectArms : Context → (old new : Arms) → Type 0 where
+      in_arm : {context : Context} {old new : Body} {olds news : Arms} (keys : List ℕ)
+          → Direct context old new
+          → DirectArms context olds news
+          → DirectArms context (arm keys old olds) (arm keys new news)
+      in_otherwise : {context : Context} {old new : Body}
+          → Direct context old new
+          → DirectArms context (otherwise old) (otherwise new)
+
+-- The pass may give `f` this body.
+pub record IsDevirtualized (context : Context) (f : Function) (body : Body) : Type 0 where
+  pub holds : Pointees
+  pub no_parameter : (x : Local) (it : Pointee) → holds x ≡ some it → length f.parameters ≤ x
+  pub of_body : Direct holds context f.body body

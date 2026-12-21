@@ -1,0 +1,133 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What code knows of its tables stays true as the view grows.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Constants use Held, by_static, by_table
+from RattleLanguage.Types use Concrete, Declarations, Environment, witness_of
+from RattleLanguage.Value use Callee, Provenance, to_function, to_table
+from RattleTables.Executable use Executable
+from RattleTables.Metadata use HasLayout
+from RattleTables.Prepared use
+    Answers, CanCall, Describes, Finds, HasMethods, Holds, IsDyn, IsLaidOut, IsPart
+from RattleTables.Requests use
+    Request, callee_request, constant_request, field_request, method_request, offset_request,
+    term_request, vtable_request
+from RattleTables.View use Extends, View
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+
+mod _ {old new : View} (grows : Extends old new) where
+  pub still_has_layout : {declarations : Declarations} {table : ℕ} {ty : Concrete}
+      → HasLayout declarations old.word table ty
+      → HasLayout declarations new.word table ty
+  still_has_layout it = record {
+    layout = it.layout;
+    info = it.info;
+    has_layout = it.has_layout;
+    words = (grows.word _ _ it.words.0, grows.word _ _ it.words.1);
+    is_small = it.is_small;
+    align = it.align;
+    flags = it.flags;
+    explicit_is_named = it.explicit_is_named;
+    depth = it.depth;
+    has_niche = record {
+      offset = it.has_niche.offset;
+      start = it.has_niche.start;
+      words = (grows.word _ _ it.has_niche.words.0, grows.word _ _ it.has_niche.words.1,
+          grows.word _ _ it.has_niche.words.2);
+      if_any = it.has_niche.if_any;
+    };
+    tag = λ shape found.
+        let tag = it.tag shape found in
+        record {
+          size = tag.size;
+          offset = (tag.offset.0, grows.word _ _ tag.offset.1, tag.offset.2);
+          unless_enum = tag.unless_enum;
+          if_enum = λ is_enum is_dense.
+              let (first, packed, has_first, has_packed, decodes) = tag.if_enum is_enum is_dense in
+              (first, packed, grows.word _ _ has_first, grows.word _ _ has_packed, decodes);
+        };
+    members = λ definition shape is_declared found.
+        let members = it.members definition shape is_declared found in
+        record {
+          offsets = λ variant index field is_at.
+              grows.word _ _ (members.offsets variant index field is_at);
+          if_explicit = members.if_explicit;
+        };
+  }
+
+  mod _ (executable : Executable) where
+    pub still_laid_out : {table : ℕ} {ty : Concrete}
+        → IsLaidOut executable old table ty
+        → IsLaidOut executable new table ty
+    still_laid_out it = (grows.table_at _ _ it.0, still_has_layout it.1)
+
+    pub can_still_call : (address : ℕ) (callee : Callee)
+        → CanCall executable old address callee
+        → CanCall executable new address callee
+    can_still_call _ _ (inl is_at) = inl (grows.table_at _ _ is_at)
+    can_still_call _ _ (inr it) = inr (grows.table_at _ _ it.0, it.1, it.2, it.3)
+
+    still_finds : (address : ℕ) (found : Option Callee)
+        → Finds executable old address found
+        → Finds executable new address found
+    still_finds address (some callee) = can_still_call address callee
+    still_finds _ none = λ never. never
+
+    pub still_has_methods : {address : ℕ} {witness : Concrete}
+        → HasMethods executable old address witness
+        → HasMethods executable new address witness
+    still_has_methods it = record {
+      is_vtable = grows.table_at _ _ it.is_vtable;
+      method = λ trait index is_declared.
+          let (n, is_filled, finds) = it.method trait index is_declared in
+          (n, grows.word _ _ is_filled, λ own declares. still_finds n _ (finds own declares));
+    }
+
+    still_part : (address : ℕ) (value : Concrete)
+        → IsPart executable old address value
+        → IsPart executable new address value
+    still_part _ (witness_of _ _) it = still_has_methods it
+    still_part _ _ it = (grows.table_at _ _ it.0, λ exists. still_laid_out (it.1 exists))
+
+    pub still_dyn : {address : ℕ} {witness : Concrete}
+        → IsDyn executable old address witness
+        → IsDyn executable new address witness
+    still_dyn it = record {
+      own = still_has_methods it.own;
+      part = λ index value found.
+          let (n, is_filled, is_part) = it.part index value found in
+          (n, grows.word _ _ is_filled, still_part n value is_part);
+    }
+
+    pub still_describes : (IsInImage : Provenance → Type 0) (it : Provenance)
+        → Describes executable old IsInImage it
+        → Describes executable new IsInImage it
+    still_describes _ (to_table _ _) before = still_dyn before
+    still_describes _ (to_function origin callee) (inl before) =
+        inl (can_still_call origin callee before)
+    still_describes _ (to_function _ _) (inr constant) = inr constant
+    still_describes _ _ before = before
+
+    still_holds : (address : ℕ) (held : Held)
+        → Holds executable old address held
+        → Holds executable new address held
+    still_holds _ (by_static _) before = before
+    still_holds _ (by_table _) before = grows.word _ _ before
+
+    pub still_answers : (environment : Environment) (n : ℕ) (request : Request)
+        → Answers executable old environment n request
+        → Answers executable new environment n request
+    still_answers _ _ (term_request _) it = λ value found. grows.table_at _ _ (it value found)
+    still_answers _ _ (offset_request _ _) it = it
+    still_answers _ _ (field_request _ _) it = λ ty found.
+        (λ last is_last. still_laid_out ((it ty found).0 last is_last),
+          λ missing. grows.word _ _ ((it ty found).1 missing))
+    still_answers _ _ (callee_request _ _) it = λ values found. grows.table_at _ _ (it values found)
+    still_answers _ n (method_request _ _ _) it = λ witness found more are_found trait declares.
+        still_finds n _ (it witness found more are_found trait declares)
+    still_answers _ _ (vtable_request _) it = λ witness found. still_dyn (it witness found)
+    still_answers _ n (constant_request _ _) it =
+        λ witness found trait held is_held. still_holds n held (it witness found trait held is_held)

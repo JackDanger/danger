@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An impl's hidden lifetime may be the meet of several, so a callee may ask that a meet outlive one
+-- of its lifetimes. The checker tests each part.
+mod Meets {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleChecker.Meaning {𝓁} use BoundsHold, lifetime_for
+from RattleChecker.Tables {𝓁} use CalleeInfo
+from RattleDescriptions.Callable {𝓁} use AllOutlive, Regions
+from RattleDescriptions.Calls use Floor
+from RattleDescriptions.Function {𝓁} use Constraint, lasts_the_call
+from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleTypes.Lifetime use ⊑_append
+from RattleTyping.Givens {𝓁} use Givens, Shown, floor_at
+from RattleTyping.Relaxed {𝓁} use
+    IsForTheCall, during_in, floor_is, met_inside, relaxed_as, relaxed_lasts, unrelaxed
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- Each is a position, and a lifetime that outlives the one there.
+abbrev pub Outliving : Type 0
+Outliving = List (ℕ × Lifetime)
+
+abbrev pub unmerged : Regions → List (ℕ × ℕ) → Outliving
+unmerged _ [] = []
+unmerged κ (it ∷ rest) = (it.0, lifetime_for κ it.1) ∷ unmerged κ rest
+
+-- Makes one bound of that at an index and the next, if they are on the same position.
+abbrev pub merged_at : (index : ℕ) → Outliving → Outliving
+merged_at _ [] = []
+merged_at zero [ it ] = [ it ]
+merged_at zero (it ∷ next ∷ rest) =
+    cond (eqb it.0 next.0) ((it.0, it.1 ++ next.1) ∷ rest) (it ∷ next ∷ rest)
+merged_at (suc index) (it ∷ rest) = it ∷ merged_at index rest
+
+abbrev pub merged : List ℕ → Outliving → Outliving
+merged [] all = all
+merged (index ∷ rest) all = merged rest (merged_at index all)
+
+abbrev pub as_pairs : Regions → Outliving → List (Lifetime × Lifetime)
+as_pairs _ [] = []
+as_pairs κ (it ∷ rest) = (lifetime_for κ it.0, it.1) ∷ as_pairs κ rest
+
+-- A callee's bounds, as its contract has them.
+abbrev pub stated_bounds : Regions → CalleeInfo → List (Lifetime × Lifetime)
+stated_bounds κ listed = as_pairs κ (merged listed.merges (unmerged κ listed.bounds))
+
+pub within_both : {κ : Lifetime} (α β : Lifetime) → κ ⊑ α → κ ⊑ β → κ ⊑ (α ++ β)
+within_both α β = ⊑_append {α = α} {β = β}
+
+unmerged_hold : (κ : Regions) (all : List (ℕ × ℕ))
+    → BoundsHold (lifetime_for κ) all
+    → AllOutlive (as_pairs κ (unmerged κ all))
+unmerged_hold _ [] _ = tt
+unmerged_hold κ (_ ∷ rest) hold = (hold.0, unmerged_hold κ rest hold.1)
+
+one_merge_holds : (κ : Regions) (index : ℕ) (all : Outliving)
+    → AllOutlive (as_pairs κ all)
+    → AllOutlive (as_pairs κ (merged_at index all))
+one_merge_holds _ _ [] hold = hold
+one_merge_holds _ zero [ _ ] hold = hold
+one_merge_holds κ zero (it ∷ next ∷ rest) hold =
+    let after =
+      λ (b : Bool). cond {A = Outliving} b ((it.0, it.1 ++ next.1) ∷ rest) (it ∷ next ∷ rest) in
+    (elim (eqb it.0 next.0) as (λ b. eqb it.0 next.0 ≡ b → AllOutlive (as_pairs κ (after b))) [
+      | true ↦ λ e.
+          let same = sym ((eqb-eq-true_iff it.0 next.0).0 e) in
+          let second = subst (λ at. lifetime_for κ at ⊑ next.1) same (hold.1).0 in
+          (within_both it.1 next.1 hold.0 second, (hold.1).1)
+      | false ↦ λ _. hold
+    ])
+      refl
+one_merge_holds κ (suc index) (_ ∷ rest) hold = (hold.0, one_merge_holds κ index rest hold.1)
+
+merges_hold : (κ : Regions) (merges : List ℕ) (all : Outliving)
+    → AllOutlive (as_pairs κ all)
+    → AllOutlive (as_pairs κ (merged merges all))
+merges_hold _ [] _ hold = hold
+merges_hold κ (index ∷ rest) all hold =
+    merges_hold κ rest (merged_at index all) (one_merge_holds κ index all hold)
+
+pub merged_bounds_hold : (κ : Regions) (merges : List ℕ) (bounds : List (ℕ × ℕ))
+    → AllOutlive (as_pairs κ (unmerged κ bounds))
+    → AllOutlive (as_pairs κ (merged merges (unmerged κ bounds)))
+merged_bounds_hold κ merges bounds = merges_hold κ merges (unmerged κ bounds)
+
+pub stated_bounds_hold : (κ : Regions) (listed : CalleeInfo)
+    → BoundsHold (lifetime_for κ) listed.bounds
+    → AllOutlive (stated_bounds κ listed)
+stated_bounds_hold κ listed hold =
+    merges_hold κ listed.merges (unmerged κ listed.bounds) (unmerged_hold κ listed.bounds hold)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ {G : Givens} {α : Lifetime} where
+  pub shown_to_last : (c : Constraint) (κ : Lifetime)
+      → Shown G α [ relaxed_as c (lasts_the_call κ) ]
+      → during_in c (meet α G.budget.witnesses.during) ⊑ κ
+  shown_to_last c κ shown =
+      let is_total = G.budget.wanted.is_total in
+      let floor = floor_at G α shown.height in
+      subst (λ (inner : Floor). inner.during ⊑ κ) (floor_is c floor)
+        (met_inside G.basics is_total c (lasts_the_call κ) floor shown.met.0).satisfied.fact.lower
+
+  -- Here and below, the equations are `refl`.
+  abbrev pub both_last : {c : Constraint} (β κ : Lifetime)
+      → lasts_the_call (β ++ κ) ≡ unrelaxed c
+      → Shown G α [ relaxed_as c (lasts_the_call β) ]
+      → Shown G α [ relaxed_as c (lasts_the_call κ) ]
+      → Shown G α [ c ]
+  both_last {c} β κ e first second =
+      relaxed_lasts e (within_both β κ (shown_to_last c β first) (shown_to_last c κ second))

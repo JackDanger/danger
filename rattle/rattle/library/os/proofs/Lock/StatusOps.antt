@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the bytes of a lock's word say, and the three operations on it.
+mod StatusOps {𝓁} where
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Threads.AtomicWord use a_u32
+from Rattle.os.crate.proofs.Lock.Positions {𝓁} use too_long
+from Rattle.os.specs.Lock.Statuses use
+    AreUpdates, HasStatus, Says, Status, demanded, handed, locked, status_in, status_number,
+    status_of, status_value, unlocked, wanted
+from RattleContracts.AtomicSteps {𝓁} use
+    WordOp, a_load, a_swap, a_u32_exchange, atomic_u32, represents_a_number, u32_fits, u32_read
+from RattleIntegers.Integer use pos, positive_part
+from RattleLanguage.Bytes use read_number
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Intrinsic, Operand, Rvalue, Ty, acquire_release, intrinsic, u32
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleMachine.History use Message, View
+from RattleOwnership.Values use HasType, int_type, integer_of, or_else, type_size
+from RattleSep.Places.Typing use int_typed
+from RattleSep.State.Messages {𝓁} use HoldNumbers, is_claimed
+from RattleSep.Statements.Effects {𝓁} use atomic_in
+from RattleSep.Statements.Symbolic use Frame, type_in
+from RattleTriples.State.Messages use latest_of
+from native.Bool use eqb
+from native.List use drop
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub status_back : (t : Status) → status_of (status_number t) ≡ t
+status_back unlocked = refl
+status_back locked = refl
+status_back wanted = refl
+status_back handed = refl
+status_back demanded = refl
+
+status_fits : (t : Status) → status_number t < 4294967296
+status_fits unlocked = omega
+status_fits locked = omega
+status_fits wanted = omega
+status_fits handed = omega
+status_fits demanded = omega
+
+mod _ ⦃D : Declarations⦄ where
+  pub status_typed : (t : Status) → HasType (int_type u32) (status_value t)
+  status_typed t = int_typed u32 (pos (status_number t)) (u32_fits _ (status_fits t))
+
+mod _ ⦃D : Declarations⦄ (p : Pointer) where
+  pub status_said : (t : Status) (m : Message) → Says p t m → status_in m ≡ t
+  status_said t m it =
+      let (n, is_value, _, is_read) = u32_read m.bytes it.are_bytes it.decodes in
+      ap (λ found. status_of (or_else 0 found))
+        (ap (λ (layout : Layout). read_number D.target.endianness layout.size m.bytes) atomic_u32.is
+          ∙ is_read)
+      ∙ ap (λ v. status_of (positive_part (integer_of v))) is_value
+      ∙ status_back t
+
+  -- An expression that writes `next` of the status that it finds.
+  pub record StatusOp (F : Frame) (r : Rvalue) (values : List Value) (next : Status → Option Status)
+      : Type 1 where
+    pub Wrote : Value → Option Value → Type 0
+    pub op : WordOp F r values (int_type u32) p true Wrote
+    pub follows : (t : Status) (w : Option Value)
+        → Wrote (status_value t) w
+        → w ≡ elim (next t) [ some u ↦ some (status_value u) | none ↦ none ]
+
+  pub latest_or_claimed :
+      (V : View) (m : Message) (older passed : List Message) (found : Message) (rest : List Message)
+      → m ∷ older ≡ passed ++ found ∷ rest
+      → AreUpdates p m older
+      → All (λ (x : Message). V x.access ≡ false) passed
+      → ((passed ≡ []) × (m ∷ older ≡ found ∷ rest))
+        ⊎ (((b : Bool) → is_claimed b passed ≡ true) × HasStatus p found)
+  latest_or_claimed V m older [] found rest e _ _ = inl (refl, e)
+  latest_or_claimed V m [] (x ∷ more) found rest e _ _ =
+      absurd (too_long more found rest (ap (drop 1) e))
+  latest_or_claimed V m (next ∷ earlier) (x ∷ more) found rest e chained unseen =
+      elim (latest_or_claimed V next earlier more found rest (ap (drop 1) e) chained.2 unseen.1) [
+        | inl here ↦
+            inr
+              (λ _.
+                  ap (is_claimed x.is_update) here.0
+                  ∙ ap (λ ms. (latest_of ms).is_update) (sym e)
+                  ∙ chained.0,
+                subst (λ ms. HasStatus p (latest_of ms)) here.1 chained.1)
+        | inr later ↦ inr (λ _. later.0 x.is_update, later.1)
+      ]
+
+  pub chain_of_numbers : (m : Message) (older : List Message)
+      → HasStatus p m × AreUpdates p m older
+      → HoldNumbers (type_size (int_type u32)) (m ∷ older)
+  chain_of_numbers m [] z = (represents_a_number atomic_u32 _ m.bytes z.0.1, tt)
+  chain_of_numbers m (next ∷ rest) z =
+      (represents_a_number atomic_u32 _ m.bytes z.0.1, chain_of_numbers next rest (z.1.1, z.1.2))
+
+abbrev pub exchanged : (old new found : Status) → Option Status
+exchanged old new found = cond (eqb (status_number found) (status_number old)) (some new) none
+
+-- The three operations. The equation is `refl`.
+mod _ ⦃D : Declarations⦄ {F : Frame} {sources : List Operand} {ty : Ty} {p : Pointer}
+    (e : ◌≡◌ {A = Option Layout × Option Concrete}
+      (atomic_in F ty, type_in F ty)
+      (some (int_layout D.target u32), some (int_type u32))) where
+  pub a_status_load :
+      StatusOp p F
+        (intrinsic (Intrinsic.atomic_load acquire_release ty) sources)
+        [ ptr p ]
+        λ _. none
+  a_status_load = record {
+    Wrote = λ _ w. none ≡ w;
+    op = a_load atomic_u32 λ i. (e i).0;
+    follows = λ _ _ is. sym is;
+  }
+
+  pub a_status_swap : (new : Status)
+      → StatusOp p F
+          (intrinsic (Intrinsic.swap acquire_release ty) sources)
+          [ ptr p, status_value new ]
+          λ _. some new
+  a_status_swap new = record {
+    Wrote = λ _ w. some (status_value new) ≡ w;
+    op = a_swap atomic_u32 (λ i. (e i).0) (status_typed new);
+    follows = λ _ _ is. sym is;
+  }
+
+  pub a_status_exchange : (old new : Status)
+      → StatusOp p F
+          (intrinsic (Intrinsic.compare_exchange acquire_release ty) sources)
+          [ ptr p, status_value old, status_value new ]
+          (exchanged old new)
+  a_status_exchange old new = record {
+    Wrote = λ v w.
+        (n : ℕ) × (a_u32 n ≡ v) × (only_if (eqb n (status_number old)) (status_value new) ≡ w);
+    op = a_u32_exchange (status_number old) (λ i. (e i).0) (status_fits old) (status_typed new);
+    follows = λ t _ z.
+        sym z.2
+        ∙ ap
+            (λ v.
+              only_if (eqb (positive_part (integer_of v)) (status_number old)) (status_value new))
+            z.1
+        ∙ elim (eqb (status_number t) (status_number old))
+            as (λ b.
+              only_if b (status_value new)
+              ≡ elim (cond b (some new) none) [ some u ↦ some (status_value u) | none ↦ none ]) [
+                | true ↦ refl
+                | false ↦ refl
+              ];
+  }

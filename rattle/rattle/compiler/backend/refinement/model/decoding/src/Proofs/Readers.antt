@@ -1,0 +1,223 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Readers for the decoder's monad, and for what it asks of the processor and the prefixes.
+
+from RattleLists.Cases use by_test
+from RattleX86Decoding.Encoded use Encoded, IsReadable
+from RattleX86Decoding.Proofs.Decoding use decoder_monad, feed-orLenient-invalid, feed_then
+from RattleX86Decoding.Readers use
+    FieldReader, Includes, Outcome, Progress, Reader, Reads, Unused, and_then, done, either,
+    everywhere, provided, state_at, unknown, unused_fields
+from RattleX86Words.Proofs.Lists use mem_of_contains, passes_of_all
+from X86.Config.Choice use Choice
+from X86.Config.Config use CpuModel-has
+from X86.Config.Feature use Feature, eqFeature
+use X86.Decode.DecodeM
+from X86.Decode.DecodeM use DecodeM, PrefixField, eqPrefixField, pure, ◌>>=◌
+from X86.Decode.Decoder use allUsed
+from X86.Decode.Head use Dialect
+from X86.Decode.Parser use Parser
+from X86.Init use Bool, List, false, inl, inr, refl, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌≡◌
+from X86.Std.List use all, contains, filter
+from X86.Syntax.Instr use Instr
+from std.Path use subst⁻¹, ◌∙◌
+
+-- ## Outcomes
+
+mod _ {A : Type 0} where
+  pub Includes_weaken : {P Q : A → Type 0} (outcome : Outcome A)
+      → Includes outcome P
+      → ((a : A) → P a → Q a)
+      → Includes outcome Q
+  Includes_weaken unknown _ _ = tt
+  Includes_weaken (done a) holds implies = implies a holds
+  Includes_weaken (either left _) (inl holds) implies = inl (Includes_weaken left holds implies)
+  Includes_weaken (either _ right) (inr holds) implies = inr (Includes_weaken right holds implies)
+
+  pub Includes-and_then :
+      {B : Type 0} {P : A → Type 0} {Q : B → Type 0} (first : Outcome A) (next : A → Outcome B)
+      → Includes first P
+      → ((a : A) → P a → Includes (next a) Q)
+      → Includes (and_then first next) Q
+  Includes-and_then unknown _ _ _ = tt
+  Includes-and_then (done a) _ holds continues = continues a holds
+  Includes-and_then (either left _) next (inl holds) continues =
+      inl (Includes-and_then left next holds continues)
+  Includes-and_then (either _ right) next (inr holds) continues =
+      inr (Includes-and_then right next holds continues)
+
+  pub Includes-provided : (P : A → Type 0) (test : Bool) (a : A)
+      → (test ≡ true → P a)
+      → Includes (provided test λ _. done a) P
+  Includes-provided _ true _ holds = holds refl
+  Includes-provided _ false _ _ = tt
+
+  pub Includes-everywhere :
+      (P : A → Type 0) (a : A) (outcome : Outcome A) → Includes (everywhere a outcome) P → P a
+  Includes-everywhere P a (either left _) (inl holds) = Includes-everywhere P a left holds
+  Includes-everywhere P a (either _ right) (inr holds) = Includes-everywhere P a right holds
+  Includes-everywhere _ _ _ holds = holds
+
+-- ## The monad
+
+mod _ {A : Type 0} where
+  pub unsupported : (action : DecodeM A) → Reader action
+  unsupported _ = record { run = λ _ _. unknown; is_sound = λ _ _ _. tt }
+
+  pub read_pure : (value : A) → Reader (pure value)
+  unfolding decoder_monad
+  read_pure value = record { run = λ _ progress. done (value, progress); is_sound = λ _ _ _. refl }
+
+  pub Reads-bind :
+      {B : Type 0} (it : Encoded) (first : DecodeM A) (next : A → DecodeM B) (before : Progress)
+      (a : A × Progress) (b : B × Progress)
+      → Reads it first before a.0 a.1
+      → Reads it (next a.0) a.1 b.0 b.1
+      → Reads it (◌>>=◌ first next) before b.0 b.1
+  unfolding ◌>>=◌
+  Reads-bind _ _ _ _ _ _ starts continues = feed_then _ _ _ starts ∙ continues
+
+  pub read_bind : {B : Type 0} (first : DecodeM A) (next : A → DecodeM B)
+      → Reader first
+      → ((a : A) → Reader (next a))
+      → Reader (◌>>=◌ first next)
+  read_bind first next earlier later = record {
+    run = λ it before. and_then (earlier.run it before) λ a. (later a.0).run it a.1;
+    is_sound = λ it before valid.
+        Includes-and_then (earlier.run it before) _ (earlier.is_sound it before valid) λ a starts.
+          Includes_weaken ((later a.0).run it a.1) ((later a.0).is_sound it a.1 valid)
+            λ b. Reads-bind it first next before a b starts;
+  }
+
+  pub read_if : (test : Bool) (yes no : DecodeM A)
+      → Reader yes
+      → Reader no
+      → Reader (if test then yes else no)
+  read_if true _ _ reader _ = reader
+  read_if false _ _ _ reader = reader
+
+  -- Unlike `subst`, this leaves a reader that still runs.
+  pub read_same : {action other : DecodeM A} → action ≡ other → Reader other → Reader action
+  read_same same reader = record {
+    run = reader.run;
+    is_sound = λ it before valid.
+        subst⁻¹
+          (λ action.
+            Includes (reader.run it before) λ result. Reads it action before result.0 result.1)
+          same (reader.is_sound it before valid);
+  }
+
+  pub read_field : {action : DecodeM A} → FieldReader action → Reader action
+  read_field field = record {
+    run = λ it before.
+        provided (field.can_read it before) λ _. done (field.value it, field.advance it before);
+    is_sound = λ it before valid.
+        Includes-provided _ (field.can_read it before) _ (field.reads it before valid);
+  }
+
+  -- Where the test passes, no processor has a lenient reading of its own.
+  pub read_strictly :
+      (choice : Choice) {strict : DecodeM A} (lenient : DecodeM A) (test : Encoded → Bool)
+      → ((it : Encoded) (progress : Progress)
+          → IsReadable it
+          → test it ≡ true
+          → lenient (state_at it progress) ≡ Parser.invalid)
+      → Reader strict
+      → Reader (DecodeM.orLenient choice strict lenient)
+  unfolding DecodeM.orLenient
+  read_strictly _ _ test rejects reader = record {
+    run = λ it before. provided (test it) λ _. reader.run it before;
+    is_sound = λ it before valid.
+        by_test (test it)
+          (λ passes. rw passes (
+            Includes_weaken (reader.run it before) (reader.is_sound it before valid)
+              λ _ reads. rw (rejects it before valid passes, feed-orLenient-invalid) reads))
+          λ fails. rw fails tt;
+  }
+
+pub read_state : Reader DecodeM.state
+unfolding decoder_monad
+read_state = record {
+  run = λ it progress. done (state_at it progress, progress);
+  is_sound = λ _ _ _. refl;
+}
+
+-- ## The processor
+
+-- Nothing is known of the test, so the simulation follows both answers.
+pub read_unknown :
+    (test : Dialect → Bool) → Reader (◌>>=◌ DecodeM.dialect λ dialect. pure (test dialect))
+unfolding decoder_monad
+read_unknown test = record {
+  run = λ _ progress. either (done (true, progress)) (done (false, progress));
+  is_sound = λ it progress _.
+      by_test (test (state_at it progress).dialect) (λ passes. inl (rw passes))
+        λ fails. inr (rw fails);
+}
+
+pub has_listed : (has : Feature → Bool) (feature : Feature) (listed : List Feature)
+    → all listed has ≡ true
+    → contains listed feature ≡ true
+    → has feature ≡ true
+has_listed has feature listed has_all is_listed =
+    passes_of_all has (mem_of_contains listed feature is_listed) has_all
+
+pub read_feature : (feature : Feature) → Reader (DecodeM.has feature)
+unfolding decoder_monad
+read_feature feature =
+    let otherwise = read_unknown λ dialect. CpuModel-has dialect.cpu feature in
+    record {
+      run = λ it progress.
+          if contains it.fields.features feature
+          then done (true, progress)
+          else otherwise.run it progress;
+      is_sound = λ it progress valid.
+          by_test (contains it.fields.features feature)
+            (λ is_listed.
+              rw (is_listed, has_listed _ feature it.fields.features valid.features is_listed))
+            λ is_unlisted. rw is_unlisted (otherwise.is_sound it progress valid);
+    }
+
+-- ## Using up prefixes
+
+abbrev pub less : PrefixField → Unused → Unused
+less PrefixField.lock unused = record unused { lock = false }
+less PrefixField.vvvv unused = record unused { vvvv = false }
+less PrefixField.v4 unused = record unused { v4 = false }
+less PrefixField.aaa unused = record unused { aaa = false }
+less PrefixField.z unused = record unused { z = false }
+less _ unused = unused
+
+pub filter-unused_fields : (field : PrefixField) (unused : Unused)
+    → filter (◌!= field) (unused_fields unused) ≡ unused_fields (less field unused)
+unfolding unused_fields
+filter-unused_fields PrefixField.lock _ = grind_qf
+filter-unused_fields _ _ = grind_qf
+
+abbrev pub using : PrefixField → Progress → Progress
+using field progress = record progress { unused = less field progress.unused }
+
+pub read_consume : (field : PrefixField) → Reader (DecodeM.consume field)
+unfolding decoder_monad
+read_consume field = record {
+  run = λ _ progress. done (tt, using field progress);
+  is_sound = λ _ progress _. rw (filter-unused_fields field progress.unused);
+}
+
+pub read_all_used : (instruction : Instr) → Reader (allUsed instruction)
+unfolding decoder_monad allUsed unused_fields
+read_all_used _ = read_field (record {
+  can_read = λ _ progress.
+      let unused = progress.unused in
+      ! unused.lock && ! unused.vvvv && ! unused.v4 && ! unused.aaa && ! unused.z;
+  value = λ _. tt;
+  advance = λ _ progress. progress;
+  reads = λ _ _ _ is_all_used. grind_qf;
+})
+
+-- With this unfolded, these readers run.
+unfoldable pub basic_readers : Unit {0}
+unfolding unsupported read_pure read_bind read_if read_same read_field read_strictly read_state
+    read_unknown read_feature read_consume read_all_used
+basic_readers = tt

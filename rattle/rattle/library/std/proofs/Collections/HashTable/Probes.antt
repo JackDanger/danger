@@ -1,0 +1,399 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a write does to a table, and what a probe has yet to try.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.std.crate.proofs.Collections.HashTable.Homes use
+    first_home, is_multiple, is_positive, same_power, will_meet
+from Rattle.std.specs.Collections.HashTable use
+    HasBlock, HasEmpty, HasHome, HasMarks, HasVacancy, IsPending, IsPower, IsProbe, IsTable,
+    IsUnused, IsVacancy, Probe, Reaches, Settles, Table, Toggles, home_after, is_used, next_home,
+    room_in, slot_count, windows
+from Rattle.std.specs.Collections.HashTable.Window use
+    AreLanes, AreTags, IsFirst, IsRest, OnlyMarks, byte, has_lane, is_marked, tag
+from native.Bits use two-pow-le-two-pow, zero-test_bit
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or-set-ne, get_or-set_same, length, length-set, replicate, set
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bytes
+
+pub byte_at :
+    (bytes : List ℕ) (at : ℕ) {value : ℕ} → get_elem? bytes at ≡ some value → byte bytes at ≡ value
+unfolding byte
+byte_at [] _ found = absurd (grind only found)
+byte_at (_ ∷ _) zero found = grind only found
+byte_at (_ ∷ rest) (suc at) found = byte_at rest at found
+
+pub byte_after : (bytes : List ℕ) (slot value : ℕ)
+    → slot < length bytes
+    → (at : ℕ) → byte (set bytes slot value) at ≡ cond (eqb at slot) value (byte bytes at)
+unfolding byte
+byte_after _ _ _ inside _ = grind only (inside, get_or-set_same, get_or-set-ne)
+
+mark_after : (bytes : List ℕ) (slot value mask home : ℕ)
+    → slot < mask + 16
+    → is_marked (set bytes slot value) mask home ≡ is_marked bytes mask home
+unfolding is_marked
+mark_after _ _ _ _ _ inside = grind only (inside, get_or-set-ne)
+
+pub no_bytes : (at : ℕ) → byte [] at ≡ 0
+unfolding byte
+no_bytes _ = refl
+
+pub only_zeros : (count at : ℕ) → byte (replicate count 0) at ≡ 0
+unfolding byte replicate
+only_zeros zero _ = refl
+only_zeros (suc _) zero = refl
+only_zeros (suc count) (suc at) = only_zeros count at
+
+pub is_tag : (hash lane : ℕ) → 2 ≤ tag hash lane
+unfolding tag
+is_tag _ _ = omega
+
+pub no_lanes : (lane : ℕ) → has_lane 0 lane ≡ false
+unfolding has_lane
+no_lanes lane = zero-test_bit lane
+
+-- ---- Marks
+
+pub no_more_marks : (mask : ℕ) (old new : List ℕ) → new ≡ old → OnlyMarks mask old new
+no_more_marks _ _ _ e = record {
+  same_length = ap length e;
+  bytes = λ _ _. cc only e;
+  marks = λ _ was. cc only (e, was);
+}
+
+pub then_marks : {mask : ℕ} {old now new : List ℕ}
+    → OnlyMarks mask old now
+    → OnlyMarks mask now new
+    → OnlyMarks mask old new
+then_marks first second = record {
+  same_length = second.same_length ∙ first.same_length;
+  bytes = λ at low. second.bytes at low ∙ first.bytes at low;
+  marks = λ home was. second.marks home (first.marks home was);
+}
+
+-- ---- Sizes
+
+pub is_home : (mask hash steps : ℕ) → home_after mask hash steps < mask + 1
+unfolding home_after next_home
+is_home _ _ zero = mod-lt _ omega
+is_home _ _ (suc _) = mod-lt _ omega
+
+pub is_whole : {slots : ℕ} → IsPower slots → 16 < slots → (slots ≡ 32) ⊎ (slots % 64 ≡ 0)
+is_whole {slots} power large =
+    let is_above = λ (k : ℕ) (low : 2 ^ k ≤ slots).
+      (is_multiple (record { exponent = k; is = refl }) power low).1 in
+    let k = power.exponent in
+    let least : 5 ≤ k = grind only (power.is, large, two-pow-le-two-pow k 4) in
+    elim (same_or_not k 5) [
+      | inl same ↦ inl (power.is ∙ ap (λ it. 2 ^ it) same)
+      | inr other ↦
+          let low : 64 ≤ slots =
+            omega only (power.is, two-pow-le-two-pow 6 k (omega only (least, other))) in
+          inr (omega only (is_above 6 low))
+    ]
+
+mod _ {table : Table} (valid : IsTable table) where
+  pub has_homes : IsPower (table.mask + 1)
+  has_homes = elim (same_or_not table.mask 0) [
+    | inl small ↦ record { exponent = 0; is = omega only small }
+    | inr large ↦ same_power _ (valid.is_power (grind only large)) (grind only large)
+  ]
+
+  pub has_home :
+      (home : ℕ) → 0 < slot_count table → home ≤ table.mask → HasHome (windows table) home
+  has_home _ any inside =
+      (grind only (any, valid.is_sized), λ large. grind only (large, valid.is_whole), inside)
+
+  pub has_vacancy : HasEmpty table → HasVacancy table.bytes table.mask
+  has_vacancy it = record {
+    is_power = has_homes;
+    home = cond (eqb table.mask 0) 0 it.slot;
+    lane = cond (eqb table.mask 0) it.slot 0;
+    inside = (has_home _ (omega only it.inside) (grind only it.inside),
+        grind only (it.inside, valid.is_small));
+    is_empty = grind only it.is_empty;
+  }
+
+pub is_blank : (table : Table)
+    → IsPower (slot_count table)
+    → HasBlock table × (table.len ≡ 0) × (table.capacity ≡ room_in (slot_count table))
+    → (table.mask ≡ 0 → table.capacity ≤ 16) × (0 < table.mask → 16 ≤ table.mask)
+    → ((at : ℕ)
+        → at < table.mask + 16
+        → byte table.bytes at ≡ cond (ltb 0 table.mask && ltb table.mask at) 1 0)
+    → IsTable table × IsUnused table
+is_blank table power counts sizes each =
+    (record {
+      is_sized = inl (counts.0, is_positive power);
+      is_whole = grind only (sizes, is_whole power);
+      is_power = λ _. power;
+      is_small = sizes.0;
+      counts = grind only counts;
+      ends = λ at after low. grind only (after, each at low);
+    },
+      (counts.1, λ slot. grind only (sizes, each slot)))
+
+-- ---- Looking for an empty slot
+
+abbrev pub AreFull : List ℕ → (mask hash steps : ℕ) → Type 0
+AreFull bytes mask hash steps =
+    (i lane : ℕ) → i < steps → lane < 16 → byte bytes (home_after mask hash i + lane) ≢ 0
+
+pub has_steps_left : {bytes : List ℕ} {mask : ℕ} (hash steps : ℕ)
+    → HasVacancy bytes mask
+    → AreFull bytes mask hash steps
+    → steps ≤ mask
+has_steps_left {mask} hash _ room full =
+    let (j, low, meets) = will_meet mask hash room.home room.is_power room.inside.0.2 in
+    grind only (low, meets, room.is_empty, room.inside.1, full j room.lane)
+
+pub at_first_empty : {bytes : List ℕ} {mask hash home lanes lane : ℕ} (steps : ℕ)
+    → steps ≤ mask
+    → home ≡ home_after mask hash steps
+    → HasMarks bytes mask hash steps
+    → AreLanes 16 (λ i. eqb (byte bytes (home + i)) 0) lanes
+    → IsFirst lanes lane
+    → IsVacancy bytes mask hash home lane
+at_first_empty {mask} {hash} {lane} steps low is_at passes are_empty first = record {
+  steps = steps;
+  is_near =
+      (low, grind only (first.has, are_empty lane), omega only (is_at, is_home mask hash steps));
+  is_at = is_at;
+  passes = passes;
+  is_empty = grind only (first.has, are_empty lane);
+  is_first = λ other inside e. first.least other (grind only (inside, e, are_empty other));
+}
+
+-- ---- Writing a byte
+
+pub record Rewrites (slot value : ℕ) (old : Table) (marked : List ℕ) (new : Table) : Type 0 where
+  pub marks : OnlyMarks old.mask old.bytes marked
+  pub bytes : new.bytes ≡ set marked slot value
+  pub sizes : (new.mask ≡ old.mask) × (slot_count new ≡ slot_count old)
+  pub counts : new.len ≤ new.capacity × new.capacity ≤ old.capacity
+
+mod _ {slot value : ℕ} {old new : Table} {marked : List ℕ} (valid : IsTable old)
+    (it : Rewrites slot value old marked new) (inside : slot < slot_count old) where
+  in_a_window : (at : ℕ) → at < slot_count old → at < old.mask + 16
+  in_a_window _ low = grind only (low, valid.is_small)
+
+  each_byte : (at : ℕ)
+      → at < old.mask + 16
+      → byte new.bytes at ≡ cond (eqb at slot) value (byte old.bytes at)
+  each_byte at low =
+      let fits : slot < length marked =
+        grind only (inside, in_a_window slot inside, valid.is_sized, it.marks.same_length) in
+      cc only (it.bytes, byte_after marked slot value fits at, it.marks.bytes at low)
+
+  each_mark :
+      (home : ℕ) → is_marked marked old.mask home ≡ true → is_marked new.bytes old.mask home ≡ true
+  each_mark home was =
+      cc only (it.bytes, was, mark_after marked slot value old.mask home (in_a_window slot inside))
+
+  pub stays_valid : IsTable new
+  stays_valid = record {
+    is_sized =
+        inl
+          (grind only (inside, valid.is_sized, it.sizes.0, it.marks.same_length,
+              ap length it.bytes ∙ length-set marked slot value),
+            omega only (inside, it.sizes.1));
+    is_whole = grind only (valid.is_whole, it.sizes.0);
+    is_power = λ _. same_power _ (valid.is_power (omega only inside)) it.sizes.1;
+    is_small = λ small. grind only (small, valid.is_small, it.sizes.0, it.counts);
+    counts = (it.counts.0, omega only (it.counts.1, valid.counts.1, it.sizes.1));
+    ends = λ at after low. grind only (after, low, inside, it.sizes, each_byte at, valid.ends at);
+  }
+
+  pub toggles : (is_now : Bool) → is_now ≡ ltb 0 value → Toggles slot is_now old new
+  toggles _ e = record {
+    inside = inside;
+    as_many = it.sizes.1;
+    uses = λ i. grind only (e, inside, it.sizes.1, each_byte i, in_a_window i);
+    pending = λ i other low was. grind only (other, was, each_byte i (in_a_window i low));
+    others = λ hash other differs found.
+        let low : other < old.mask + 16 =
+          omega only (found.is_at, found.is_near, is_home old.mask hash found.steps) in
+        record {
+          steps = found.steps;
+          lane = found.lane;
+          is_near = (omega only (found.is_near, it.sizes.0), found.is_near.1);
+          is_at = cc only (found.is_at, it.sizes.0);
+          has_tag = grind only (differs, found.has_tag, each_byte other low);
+          passes = λ i before.
+              cc only (it.sizes.0, each_mark _ (it.marks.marks _ (found.passes i before)));
+        };
+  }
+
+  pub is_emptied : value ≡ 0 → HasEmpty new
+  is_emptied e = record {
+    slot = slot;
+    inside = omega only (inside, it.sizes.1);
+    is_empty = grind only (e, each_byte slot (in_a_window slot inside));
+  }
+
+pub record Claims (hash slot : ℕ) (old new : Table) : Type 0 where
+  pub is_table : IsTable new
+  pub was_empty : is_used old slot ≡ false
+  pub takes : Toggles slot true old new
+  pub finds : Reaches new hash slot
+
+pub claims : {hash home lane : ℕ} {old new : Table} {marked : List ℕ}
+    → IsTable old
+    → HasEmpty old
+    → IsVacancy marked old.mask hash home lane
+    → Rewrites (home + lane) (tag hash lane) old marked new
+    → Claims hash (home + lane) old new
+claims {hash} {home} {lane} {old} valid empty vacancy it =
+    let low : home + lane < old.mask + 16 = omega only vacancy.is_near in
+    let was : byte old.bytes (home + lane) ≡ 0 = sym (it.marks.bytes _ low) ∙ vacancy.is_empty in
+    -- In a small table, the first empty lane is no later than an empty slot.
+    let inside : home + lane < slot_count old = grind only (low, was, valid.ends (home + lane),
+      valid.is_small, vacancy.is_near, empty.inside, empty.is_empty, vacancy.is_first empty.slot,
+      it.marks.bytes empty.slot) in
+    record {
+      is_table = stays_valid valid it inside;
+      was_empty = grind only was;
+      takes = toggles valid it inside true (grind only (is_tag hash lane));
+      finds = record {
+        steps = vacancy.steps;
+        lane = lane;
+        is_near = (omega only (vacancy.is_near, it.sizes.0), vacancy.is_near.1);
+        is_at = cc only (vacancy.is_at, it.sizes.0);
+        has_tag = grind only (each_byte valid it inside _ low);
+        passes =
+            λ i before. cc only (it.sizes.0, each_mark valid it inside _ (vacancy.passes i before));
+      };
+    }
+
+abbrev pub emptied : Table → (slot : ℕ) → Table
+emptied table slot = record table { bytes = set table.bytes slot 0 }
+
+empties : {old : Table} (slot : ℕ) → IsTable old → Rewrites slot 0 old old.bytes (emptied old slot)
+empties _ valid = record {
+  marks = no_more_marks _ _ _ refl;
+  bytes = refl;
+  sizes = (refl, refl);
+  counts = (valid.counts.0, omega);
+}
+
+pub is_vacated : {old : Table} (slot : ℕ)
+    → IsTable old
+    → slot < slot_count old
+    → HasVacancy (set old.bytes slot 0) old.mask
+is_vacated slot valid inside =
+    let first = empties slot valid in
+    has_vacancy (stays_valid valid first inside) (is_emptied valid first inside refl)
+
+-- The slot is emptied, and then its key is claimed again.
+pub settles : {hash slot home lane : ℕ} {old new : Table} {marked : List ℕ}
+    → IsTable old
+    → slot < slot_count old
+    → IsVacancy marked old.mask hash home lane
+    → Rewrites (home + lane) (tag hash lane) (emptied old slot) marked new
+    → IsTable new × Settles hash slot (home + lane) old new
+settles {slot} {old} valid inside vacancy it =
+    let first = empties slot valid in
+    let claim =
+      claims (stays_valid valid first inside) (is_emptied valid first inside refl) vacancy it in
+    (claim.is_table,
+      record {
+        between = emptied old slot;
+        leaves = toggles valid first inside false refl;
+        was_empty = claim.was_empty;
+        takes = claim.takes;
+        finds = claim.finds;
+      })
+
+pub is_near : {slot value : ℕ} {old new : Table} (hash lane : ℕ)
+    → IsTable old
+    → Rewrites slot value old old.bytes new
+    → slot < slot_count old
+    → (value ≢ 1 → lane < 16 × (value ≡ tag hash lane) × (slot ≡ hash % (old.mask + 1) + lane))
+    → IsPending new slot ⊎ Reaches new hash slot
+is_near {slot} {value} {old} {new} hash lane valid it inside near =
+    let written : byte new.bytes slot ≡ value =
+      grind only (each_byte valid it inside slot (in_a_window valid it inside slot inside)) in
+    elim (same_or_not value 1) [
+      | inl pending ↦ inl (written ∙ pending)
+      | inr tagged ↦
+          let (low, is_tag, is_at) = near tagged in
+          inr (record {
+            steps = 0;
+            lane = lane;
+            is_near = (omega, low);
+            is_at = cc only (is_at, it.sizes.0, first_home old.mask hash);
+            has_tag = written ∙ is_tag;
+            passes = λ _ before. absurd (omega only before);
+          })
+    ]
+
+-- ---- Searching
+
+abbrev pub ReachesFrom : Table → (hash steps slot : ℕ) → Type 0
+ReachesFrom table hash steps slot = (it : Reaches table hash slot) × steps ≤ it.steps
+
+abbrev pub WillTry : Table → (hash : ℕ) → Probe → (lanes slot : ℕ) → Type 0
+WillTry table hash probe lanes slot =
+    ((lane : ℕ) × (has_lane lanes lane ≡ true) × (slot ≡ probe.home + lane))
+    ⊎ ReachesFrom table hash (probe.steps + 1) slot
+
+abbrev pub AreUsed : Table → Probe → (lanes : ℕ) → Type 0
+AreUsed table probe lanes =
+    (lane : ℕ) → has_lane lanes lane ≡ true → is_used table (probe.home + lane) ≡ true
+
+abbrev pub AreMatches : List ℕ → Probe → (tags : List ℕ) (lanes : ℕ) → Type 0
+AreMatches bytes probe tags =
+    AreLanes 16 λ lane. eqb (byte bytes (probe.home + lane)) (byte tags lane)
+
+mod _ {hash : ℕ} {probe : Probe} {tags : List ℕ} (table : Table)
+    (at : IsProbe table.mask hash probe) (are_tags : AreTags hash tags) where
+  pub are_used : {lanes : ℕ}
+      → IsTable table
+      → AreMatches table.bytes probe tags lanes
+      → AreUsed table probe lanes
+  are_used valid matches lane has = grind only (has, matches lane, at.inside, are_tags lane,
+      is_tag hash lane, valid.ends (probe.home + lane))
+
+  pub will_try : {lanes slot : ℕ}
+      → AreMatches table.bytes probe tags lanes
+      → ReachesFrom table hash probe.steps slot
+      → WillTry table hash probe lanes slot
+  will_try matches (found, late) = elim (same_or_not probe.steps found.steps) [
+    | inl same ↦ inl (found.lane,
+        grind only (same, at.home, found.is_at, found.is_near, found.has_tag, matches found.lane,
+          are_tags found.lane),
+        cc only (same, at.home, found.is_at))
+    | inr other ↦ inr (found, omega only (late, other))
+  ]
+
+  pub goes_on : {slot : ℕ}
+      → ReachesFrom table hash (probe.steps + 1) slot
+      → (is_marked table.bytes table.mask probe.home ≡ true) × probe.steps < table.mask
+  goes_on (found, late) = (cc only (at.home, found.passes probe.steps (omega only late)),
+      omega only (late, found.is_near))
+
+pub tries_later : {table : Table} {hash lanes first rest slot : ℕ} (probe : Probe)
+    → IsFirst lanes first
+    → IsRest lanes rest
+    → slot ≢ probe.home + first
+    → WillTry table hash probe lanes slot
+    → WillTry table hash probe rest slot
+tries_later _ is_first is_rest other (inl (lane, has, is_at)) =
+    inl (lane, grind only (has, is_at, other, is_rest _ is_first lane), is_at)
+tries_later _ _ _ _ (inr later) = inr later
+
+pub is_later : {table : Table} {hash lanes slot : ℕ} (probe : Probe)
+    → lanes ≡ 0
+    → WillTry table hash probe lanes slot
+    → ReachesFrom table hash (probe.steps + 1) slot
+is_later _ e (inl (lane, has, _)) = absurd (cc only (e, has, no_lanes lane))
+is_later _ _ (inr later) = later

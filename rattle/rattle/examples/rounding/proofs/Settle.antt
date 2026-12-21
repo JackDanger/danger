@@ -1,0 +1,693 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Runs a method's model on each hard case of its curve. If all pass, the method gives the nearest float.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Basics use is_true
+from Rattle.core.specs.Numbers.Elementary use signed
+from Rattle.rounding.crate.proofs.Balls use
+    Holds, clearance, counts, exact, floored, holds_opposite, holds_rat, holds_signed, holds_zero,
+    lifted, lowered, of_leb, of_rat, opposite, rat-neg, real-add, real-mul, unit, with_sign
+from Rattle.rounding.crate.proofs.Curves use Curve, IsOn, expands_curve, expansion
+from Rattle.rounding.crate.proofs.Ends use
+    Dull, IsDull, IsInReach, ends, far_out, first, flat, huge, last, level, near_zero, share,
+    size_within, tiny, unsigned_dull
+from Rattle.rounding.crate.proofs.Expansions use
+    expands_constant, expands_sum, holds_hull, hull, sum
+from Rattle.rounding.crate.proofs.Lines use both, branch, choose, never, order, otherwise, unless
+from Rattle.rounding.crate.proofs.Misses use Miss, among, mended
+from Rattle.rounding.crate.proofs.Search use IsHard, IsNear, Test, signed_twice, signed_within
+from Rattle.rounding.crate.proofs.Ties use
+    HasSize, IsTie, place, place-is, rounds_between, rounds_but_for_doubt, rounds_stable, same_rat,
+    short_float, short_tie, size_of, tie_is_apart
+use RattleFloats.Ieee as F
+from RattleFloats.Proofs.Held use Held
+from RattleFloats.Proofs.Real use rat-add, rat-mul, rat-sub, rat_mono, rat_reflects, total, ≤_refl
+from RattleFloats.Proofs.RoundRat use
+    fl-nat, round_rat-//, round_rat_mono, round_rat_of_negative, round_rat_over, val-round_rat
+from RattleFloats.Proofs.Rounds use Rounds-one, Rounds-unique, bounds_of_Within
+from RattleFloats.Rounds use Rounds, RoundsWithin, bit, real, round_rat
+use RattleFloats.Solve.Rat as S
+from RattleFloats.Solve.Real use alike, atom, follows, lin, of_≡, ring, to_≡, ◌&◌
+use RattleFloats.Value as V
+from RattleFloats.Value use IsFinite, fl, val
+from RattleIeee.Float use Float, binary32, canonicalize, fin, inf, nan
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits
+from native.Bool use eqb, eqb-eq-true_iff, ltb, ltb-eq-true_iff
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use
+    In, abs, neg, rat, whole, 𝟘, 𝟙, ◌*◌ as ◌*ℝ◌, ◌+◌ as ◌+ℝ◌, ◌-◌ as ◌-ℝ◌, ◌≤±◌, ◌≤◌ as ◌≤ℝ◌
+from reals.Field.Size use abs-≤, whole-suc, ≤±-abs, ≤±_stable
+from reals.Rational.Dec use T
+use reals.Rational.Rat as Q
+from reals.Rational.Rat use nat, whole_part, ℚ, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌//◌
+from reals.Rational.RatLaws use //_nonneg, ≤→leb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub record Method : Type 0 where
+  pub model : Float → Float
+  pub misses : List Miss
+  pub is_left_out : Float → Bool
+
+abbrev pub method : (model : Float → Float) → List Miss → Method
+method model misses = record { model = model; misses = misses; is_left_out = λ _. false }
+
+abbrev same_exponent : ℤ → ℤ → Bool
+same_exponent (pos a) (pos b) = eqb a b
+same_exponent (negsuc a) (negsuc b) = eqb a b
+same_exponent _ _ = false
+
+abbrev same_number : Float → Float → Bool
+same_number (fin s m e) (fin t n d) = cond s t (not t) && (eqb m n && same_exponent e d)
+same_number (inf s) (inf t) = cond s t (not t)
+same_number _ _ = false
+
+abbrev both_round : (lo hi : ℚ) → Float → Bool
+both_round lo hi r = same_number (round_rat binary32 lo) r && same_number (round_rat binary32 hi) r
+
+abbrev pub is_held : ℕ → Bool
+is_held n = Q.eqb (fl binary32 (place n)) (place n)
+
+-- The curve's value at x rounds to r.
+abbrev rounds_value : Curve → (x r : Float) → Bool
+rounds_value curve x r =
+    let b = hull (expansion curve 0 (of_rat (val x)) (exact 0)) in
+    both_round (place b.plus -ℚ place (b.minus + b.error))
+      (place (b.plus + b.error) -ℚ place b.minus) r
+
+-- The curve doesn't take the value y within that many units of the start, on one side.
+unfoldable pub avoids : Curve → (is_below : Bool) (y start : ℚ) (width : ℕ) → Bool
+avoids curve side y start width = ltb 0 (
+    clearance (hull (
+      sum (expansion curve 4 (of_rat start) (with_sign side (exact width)))
+        [ opposite (of_rat y) ])))
+
+-- If the inverse at x is near t, and r is the rounding of a number near t, then it is that of the inverse.
+abbrev rounds_inverse : Curve → (x r : Float) (t : ℚ) (slack : ℕ) → Bool
+rounds_inverse curve x r t slack =
+    let lo = t -ℚ place slack in
+    let hi = t +ℚ place slack in
+    unless (not (F.le (round_rat binary32 lo) r && F.le r (round_rat binary32 hi))) λ _.
+      choose (both_round (t +ℚ place 1) hi r) (λ _. avoids curve false (val x) lo (suc slack))
+        λ _. both_round lo (t -ℚ place 1) r && avoids curve false (val x) (t -ℚ place 1) (suc slack)
+
+-- Where core's result is r, the inverse is between the tie and the float on its other side.
+abbrev is_between : Curve → (x r nearest : Float) (lo hi : ℚ) (room : ℕ) → Bool
+is_between curve x r nearest lo hi room =
+    let least = lo -ℚ place room in
+    let most = hi +ℚ place room in
+    let limit = nat (2 ^ 50) *ℚ place room in
+    ((not (F.le r (round_rat binary32 least)) && not (F.le (round_rat binary32 most) r))
+      && (Q.leb Q.𝟘 (least +ℚ limit) && Q.leb most limit))
+    && ((avoids curve true (val x) lo (suc (room + room))
+          && avoids curve false (val x) hi (suc (room + room)))
+        && both_round lo hi nearest)
+
+abbrev mends_inverse : Curve → Method → (x nearest : Float) → Bool
+mends_inverse curve f x nearest =
+    let r = F.rounded binary32 (f.model x) in
+    let gap = val nearest -ℚ val r in
+    let past = val r +ℚ (2 ^ 99 + 1) // (2 ^ 100) *ℚ gap in
+    is_between curve x r nearest (Q.min past (val nearest)) (Q.max past (val nearest))
+      (2 * whole_part (nat unit *ℚ Q.abs gap))
+
+abbrev mends_direct : Curve → Method → (x nearest : Float) → Bool
+mends_direct curve f x nearest =
+    F.finite (F.rounded binary32 (f.model x)) && rounds_value curve x nearest
+
+abbrev pub all_pass : (check : (x nearest : Float) → Bool) → List Miss → Bool
+all_pass _ [] = true
+all_pass check (it ∷ rest) =
+    check (F.of_bits binary32 it.0) (F.of_bits binary32 it.1) && all_pass check rest
+
+unfoldable pub are_mended : Curve → (direct inverse : Method) → Bool
+are_mended curve direct inverse =
+    all_pass (mends_direct curve direct) direct.misses
+    && all_pass (mends_inverse curve inverse) inverse.misses
+
+abbrev skips : Method → Float → Bool
+skips f x = f.is_left_out x || among f.misses x
+
+abbrev at_size : Method → (size : ℕ) (check : (x r : Float) → Bool) → Bool → Bool
+at_size f n check s =
+    let x = round_rat binary32 (V.signed s (place n)) in
+    unless (skips f x) λ _. check x (F.rounded binary32 (f.model x))
+
+abbrev each_sign : (Bool → Bool) → Bool
+each_sign check = check false && check true
+
+abbrev near_tie : Curve → (tie : ℕ) (x r : Float) → Bool
+near_tie curve t x r =
+    each_sign λ s. rounds_inverse curve x r (V.signed s (place t)) (suc (t / 2 ^ 50))
+
+unfoldable pub settles : Curve → (direct inverse : Method) → Test
+settles curve direct inverse t y =
+    (ltb 0 t && ltb 0 y)
+    && choose (is_held t)
+        (λ _. unless (is_held y) λ _. each_sign (at_size direct t (rounds_value curve)))
+        λ _. unless (not (is_held y)) λ _. each_sign (at_size inverse y (near_tie curve t))
+
+-- ---- What a search shows
+
+abbrev pub IsSweptTo : Curve → (is_negative : Bool) → Test → ℕ → Type 1
+IsSweptTo curve s ok to =
+    (t y : ℕ) → IsHard curve s t y → (first curve ≤ t) × (t < to) → ok t y ≡ true
+
+abbrev pub IsSwept : Curve → Test → Type 1
+IsSwept curve ok = (s : Bool) → IsSweptTo curve s ok (unit * last curve s)
+
+-- ---- What each check shows
+
+sign_checked : (check : Bool → Bool) → each_sign check ≡ true → (s : Bool) → check s ≡ true
+sign_checked _ h false = (both h).0
+sign_checked _ h true = (both h).1
+
+same_exponents : (e d : ℤ) → same_exponent e d ≡ true → e ≡ d
+same_exponents (pos a) (pos b) h = ap pos ((eqb-eq-true_iff a b).0 h)
+same_exponents (negsuc a) (negsuc b) h = ap negsuc ((eqb-eq-true_iff a b).0 h)
+same_exponents (pos _) (negsuc _) h = absurd (never h)
+same_exponents (negsuc _) (pos _) h = absurd (never h)
+
+same_numbers : (x y : Float) → same_number x y ≡ true → x ≡ y
+same_numbers (fin s m e) (fin t n d) h =
+    let (signs, sizes) = both {a = cond s t (not t)} h in
+    let signs : s ≡ t = grind_qf only signs in
+    ap (λ it. fin it m e) signs
+    ∙ ap₂ (fin t) ((eqb-eq-true_iff m n).0 (both sizes).0) (same_exponents e d (both sizes).1)
+same_numbers (fin _ _ _) (inf _) h = absurd (never h)
+same_numbers (fin _ _ _) (nan _ _ _) h = absurd (never h)
+same_numbers (inf s) (inf t) h = let h : cond s t (not t) ≡ true = h in ap inf (grind_qf only h)
+same_numbers (inf _) (fin _ _ _) h = absurd (never h)
+same_numbers (inf _) (nan _ _ _) h = absurd (never h)
+same_numbers (nan _ _ _) _ h = absurd (never h)
+
+enclosed : (lo hi : ℚ) {v : ℝ} (r : Float)
+    → both_round lo hi r ≡ true
+    → In (rat lo) (rat hi) v
+    → Rounds binary32 v r
+enclosed lo hi r h = rounds_between lo hi (same_numbers _ r (both h).0, same_numbers _ r (both h).1)
+
+pub held_passes : (n : ℕ) → Held binary32 (place n) → is_held n ≡ true
+held_passes n h =
+    let same = is_true _ (≤→leb (place n) (place n) (S.lin tt (reify atom) unfold follows in tt)) in
+    subst (λ q. Q.eqb q (place n) ≡ true) (sym h) (ap₂ ◌&&◌ same same)
+
+pub tie_fails : (n : ℕ) → IsTie n → ¬ (is_held n ≡ true)
+tie_fails n tie h =
+    tie_is_apart (place n) tie (same_rat (of_leb (both h).0, of_leb (both h).1))
+      (lin (of_≡ (place-is n) & counts n) (reify atom) unfold follows in tt)
+
+value_rounds : (curve : Curve) (x r : Float) (v : ℝ)
+    → v ≤± whole (2 ^ 130)
+    → IsOn curve (real x) v
+    → rounds_value curve x r ≡ true
+    → Rounds binary32 v r
+value_rounds curve x r v moderate on h =
+    let b = hull (expansion curve 0 (of_rat (val x)) (exact 0)) in
+    let inside : In {R = ℝ} 𝟘 𝟙 𝟘 = lin tt (reify atom) unfold follows in tt in
+    let holds : Holds b v = holds_hull _ inside (
+      expands_curve 0 inside curve (holds_rat (val x)) holds_zero moderate
+        (subst (λ u. IsOn curve u v) (ring (reify atom) unfold alike in tt) on)) in
+    enclosed _ _ r h (
+      lin
+        (holds
+          & of_≡ (real-add b.minus b.error)
+          & of_≡ (real-add b.plus b.error)
+          & of_≡ (gap b.plus (b.minus + b.error))
+          & of_≡ (gap (b.plus + b.error) b.minus))
+        (reify atom) unfold follows in tt)
+  where
+    gap : (m n : ℕ) → whole unit *ℝ rat {R = ℝ} (place m -ℚ place n) ≡ whole m -ℝ whole n
+    gap m n = to_≡ (
+        lin (of_≡ (rat-sub (place m) (place n)) & of_≡ (place-is m) & of_≡ (place-is n))
+          (reify atom) unfold follows in tt)
+
+on_side : (side : Bool) (u a h s : ℝ) → signed side (u -ℝ a) ≡ h *ℝ s → u ≡ a +ℝ signed side h *ℝ s
+on_side false u a h s e =
+    let e : u -ℝ a ≡ h *ℝ s = e in
+    let it : u ≡ a +ℝ h *ℝ s = to_≡ (lin (of_≡ e) (reify atom) unfold follows in tt) in it
+on_side true u a h s e =
+    let e : neg (u -ℝ a) ≡ h *ℝ s = e in
+    let it : u ≡ a +ℝ neg h *ℝ s = to_≡ (lin (of_≡ e) (reify atom) unfold follows in tt) in it
+
+pub avoided : (curve : Curve) (side : Bool) (y start : ℚ) (width : ℕ) (u : ℝ)
+    → rat y ≤± whole {R = ℝ} (2 ^ 130)
+    → IsOn curve u (rat y)
+    → avoids curve side y start (suc width) ≡ true
+    → ¬ In 𝟘 (whole width +ℝ 𝟙) (whole unit *ℝ signed side (u -ℝ rat start))
+unfolding avoids
+avoided curve side y start width u moderate on h between =
+    let n = suc width in
+    let (s, inside, is) =
+      share n (signed side (u -ℝ rat start)) omega
+        (lin (between & of_≡ (whole-suc width)) (reify atom) unfold follows in tt) in
+    let step : Holds (exact n) (rat (1 // unit) *ℝ whole n) =
+      lin tt (reify atom) unfold follows in tt in
+    let p = expansion curve 4 (of_rat start) (with_sign side (exact n)) in
+    let b = hull (sum p [ opposite (of_rat y) ]) in
+    let holds : Holds b (rat y +ℝ neg (rat y)) = holds_hull _ inside (
+      expands_sum p [ opposite (of_rat y) ]
+        (expands_curve 4 inside curve (holds_rat start) (holds_signed side step) moderate (
+          subst (λ x. IsOn curve x (rat y))
+            (on_side side u (rat start) (rat (1 // unit) *ℝ whole n) s
+              (to_≡ (lin (of_≡ is) (reify atom) unfold follows in tt)))
+            on))
+        (expands_constant (holds_opposite (holds_rat y)))) in
+    omega only ((ltb-eq-true_iff 0 (clearance b)).0 h,
+      lowered b.plus (b.minus + b.error)
+        (lin (holds & of_≡ (real-add b.minus b.error)) (reify atom) unfold follows in tt),
+      lowered b.minus (b.plus + b.error)
+        (lin (holds & of_≡ (real-add b.plus b.error)) (reify atom) unfold follows in tt))
+
+inverse_rounds : (curve : Curve) (x : Float) (t q : ℚ) (slack : ℕ) (v : ℝ)
+    → real x ≤± whole (2 ^ 130)
+    → IsOn curve v (real x)
+    → (whole unit *ℝ (v -ℝ rat t) ≤± whole slack)
+      × (whole unit *ℝ (rat {R = ℝ} q -ℝ rat t) ≤± whole slack)
+    → rounds_inverse curve x (round_rat binary32 q) t slack ≡ true
+    → Rounds binary32 v (round_rat binary32 q)
+inverse_rounds curve x t q slack v moderate on close h =
+    let r = round_rat binary32 q in
+    let lo = t -ℚ place slack in
+    let hi = t +ℚ place slack in
+    let known =
+      close
+      & of_≡ (rat-sub t (place slack))
+      & of_≡ (rat-add t (place slack))
+      & of_≡ (place-is slack)
+      & of_≡ (rat-sub t (place 1))
+      & of_≡ (rat-add t (place 1)) in
+    let between =
+      ap₂ ◌&&◌
+        (is_true _ (
+          round_rat_mono binary32 lo q
+            (rat_reflects _ _ (lin known (reify atom) unfold follows in tt))))
+        (is_true _ (
+          round_rat_mono binary32 q hi
+            (rat_reflects _ _ (lin known (reify atom) unfold follows in tt)))) in
+    let is_above = both_round (t +ℚ place 1) hi r in
+    let above = avoids curve false (val x) lo (suc slack) in
+    let below =
+      both_round lo (t -ℚ place 1) r && avoids curve false (val x) (t -ℚ place 1) (suc slack) in
+    let run =
+      otherwise (not (F.le (round_rat binary32 lo) r && F.le r (round_rat binary32 hi)))
+        (choose is_above (λ _. above) λ _. below) h λ it. never (sym (ap not between) ∙ it) in
+    elim (branch is_above above below run) [
+      | inl it ↦
+          enclosed _ hi r it.0
+            (total _ _ λ side.
+                avoided curve false (val x) lo slack v moderate on it.1
+                  (lin (known & side) (reify atom) unfold follows in tt),
+              lin known (reify atom) unfold follows in tt)
+      | inr it ↦
+          enclosed lo (t -ℚ place 1) r (both it.1).0 (lin known (reify atom) unfold follows in tt,
+            total _ _ λ side.
+              avoided curve false (val x) (t -ℚ place 1) slack v moderate on (both it.1).1
+                (lin (known & side) (reify atom) unfold follows in tt))
+    ]
+
+is_canonical : (q : ℚ) → canonicalize (round_rat binary32 q) ≡ round_rat binary32 q
+is_canonical q = go _ (round_rat_mono binary32 q q (S.lin tt (reify atom) unfold follows in tt))
+  where
+    go : (r : Float) → T (F.le r r) → canonicalize r ≡ r
+    go (nan _ _ _) it = absurd it
+    go (inf _) _ = refl
+    go (fin _ _ _) _ = refl
+
+lies_between : (curve : Curve) (x r nearest : Float) (lo hi : ℚ) (room : ℕ) (v : ℝ)
+    → real x ≤± whole (2 ^ 130)
+    → IsOn curve v (real x)
+    → RoundsWithin binary32 52 v r
+    → is_between curve x r nearest lo hi room ≡ true
+    → Rounds binary32 v nearest
+unfolding RoundsWithin
+lies_between curve x r nearest lo hi room v moderate on within h = rounds_stable v nearest λ misses.
+    within λ (q, close, is).
+      let least = lo -ℚ place room in
+      let most = hi +ℚ place room in
+      let limit = nat (2 ^ 50) *ℚ place room in
+      let (before, after) = both h in
+      let (order, sizes) = both before in
+      let (clear, rounds) = both after in
+      let differ =
+        λ (a b : ℚ) (e : not (F.le (round_rat binary32 a) (round_rat binary32 b)) ≡ true).
+          total (rat a) (rat b) λ it.
+            never
+              (sym (ap not (is_true _ (round_rat_mono binary32 a b (rat_reflects _ _ it)))) ∙ e) in
+      let order = both (
+        subst
+          (λ r.
+            (not (F.le r (round_rat binary32 least)) && not (F.le (round_rat binary32 most) r))
+            ≡ true)
+          (sym is) order) in
+      let known =
+        bounds_of_Within 52 v q close
+        & differ q least order.0
+        & differ most q order.1
+        & of_leb (both sizes).0
+        & of_leb (both sizes).1
+        & of_≡ (rat-add least limit)
+        & of_≡ (rat-mul (nat (2 ^ 50)) (place room))
+        & of_≡ (rat-sub lo (place room))
+        & of_≡ (rat-add hi (place room))
+        & of_≡ (place-is room)
+        & of_≡ (real-add room room)
+        & counts room in
+      let known =
+        known
+        & abs-≤ v (rat limit +ℝ rat (bit 52) *ℝ abs v)
+            (lin known (reify atom) unfold follows in tt) in
+      misses (
+        enclosed lo hi nearest rounds
+          (total _ _ λ side.
+              let it : In 𝟘 (whole (room + room) +ℝ 𝟙) (whole unit *ℝ neg (v -ℝ rat lo)) =
+                lin (known & side) (reify atom) unfold follows in tt in
+              avoided curve true (val x) lo (room + room) v moderate on (both clear).0 it,
+            total _ _ λ side.
+              avoided curve false (val x) hi (room + room) v moderate on (both clear).1
+                (lin (known & side) (reify atom) unfold follows in tt)))
+
+as_model : (v : ℝ) (r model : Float)
+    → RoundsWithin binary32 52 v r
+    → canonicalize r ≡ model
+    → RoundsWithin binary32 52 v model
+unfolding RoundsWithin
+as_model v r model h same k =
+    h λ (q, close, is). k (q, close, sym (is_canonical q) ∙ ap canonicalize is ∙ same)
+
+is_moderate : (v : ℝ) (r model : Float)
+    → RoundsWithin binary32 52 v r
+    → canonicalize r ≡ model
+    → F.finite model ≡ true
+    → v ≤± whole (2 ^ 130)
+unfolding RoundsWithin
+is_moderate v r model h same finite = ≤±_stable _ _ λ k. as_model v r model h same λ (q, close, is).
+    let overflows = λ (p : ℚ) (large : whole (2 ^ 128) ≤ℝ rat {R = ℝ} p).
+      round_rat_over binary32 _ p (//_nonneg _ _) (rat_reflects _ _ large)
+        (round_rat-// binary32 (2 ^ 128) 1 omega) in
+    let is_finite = ap F.finite is ∙ finite in
+    let known =
+      bounds_of_Within 52 v q close
+      & of_≡ (rat-neg q)
+      & total (whole (2 ^ 128)) (rat q)
+          (λ large. never (sym (ap F.finite (overflows q large)) ∙ is_finite))
+      & total (whole (2 ^ 128)) (rat (Q.neg q)) λ large.
+        let below = round_rat_of_negative binary32 q λ it.
+          lin (large & of_≡ (rat-neg q) & rat_mono _ _ it) (reify atom) unfold follows in tt in
+        never (sym (ap F.finite (below ∙ ap F.neg (overflows _ large))) ∙ is_finite) in
+    k (
+      lin
+        (known
+          & ≤±-abs v
+          & abs-≤ v (whole (2 ^ 128) +ℝ rat (bit 52) *ℝ abs v)
+              (lin known (reify atom) unfold follows in tt))
+        (reify atom) unfold follows in tt)
+
+pub once_mended : (P : Float → Type 0) (check : Float → Float → Bool) (x : Float)
+    → T (F.fits binary32 x)
+    → ((nearest : Float) → check x nearest ≡ true → P nearest)
+    → (misses : List Miss) (r : Float) → all_pass check misses ≡ true
+    → (among misses x ≡ false → P r)
+    → P (mended misses x r)
+once_mended _ _ _ _ _ [] _ _ h = h refl
+once_mended P check x own passes (it ∷ rest) r all h =
+    once_mended P check x own passes rest _ (both all).1
+      (go (eqb (F.to_bits binary32 x) it.0) refl h)
+  where
+    go : (b : Bool)
+        → eqb (F.to_bits binary32 x) it.0 ≡ b
+        → ((b || among rest x) ≡ false → P r)
+        → among rest x ≡ false
+        → P (cond b (F.of_bits binary32 it.1) r)
+    go false _ k = k
+    go true e _ = λ _.
+        let is =
+          ap (F.of_bits binary32) (sym ((eqb-eq-true_iff _ _).0 e))
+          ∙ of_bits-to_bits binary32 x own in
+        passes _ (subst (λ y. check y (F.of_bits binary32 it.1) ≡ true) is (both all).0)
+
+-- ---- From a doubt to a hard case
+
+pub size_is : {x : Float} {s : Bool} {n : ℕ} → HasSize x s n → signed s (rat (place n)) ≡ real x
+size_is {s = false} h = ap rat (sym h.is)
+size_is {s = true} {n} h = sym (rat-neg (place n)) ∙ ap rat (sym h.is)
+
+signed_back : (s : Bool) (v : ℝ) → signed s (signed s v) ≡ v
+signed_back false _ = refl
+signed_back true v = signed_twice true true v
+
+pub near_place : (n : ℕ) → IsNear (rat (place n)) n
+near_place n = lin (of_≡ (place-is n) & counts n) (reify atom) unfold follows in tt
+
+near_signed : (s : Bool) (v : ℝ) (n : ℕ)
+    → IsNear (signed s v) n
+    → whole unit *ℝ (v -ℝ rat (V.signed s (place n))) ≤± whole (suc (n / 2 ^ 50))
+near_signed s v n h = go s _ (
+    lin (h & floored n (2 ^ 50) omega & of_≡ (whole-suc (n / 2 ^ 50)) & of_≡ (place-is n))
+      (reify atom) unfold follows in tt)
+  where
+    go : (s : Bool) (e : ℝ)
+        → whole unit *ℝ (signed s v -ℝ rat (place n)) ≤± e
+        → whole unit *ℝ (v -ℝ rat (V.signed s (place n))) ≤± e
+    go false _ it = it
+    go true e it =
+        let it : whole unit *ℝ (neg v -ℝ rat (place n)) ≤± e = it in
+        let it : whole unit *ℝ (v -ℝ rat (Q.neg (place n))) ≤± e =
+          lin (it & of_≡ (rat-neg (place n))) (reify atom) unfold follows in tt in
+        it
+
+tested : {curve : Curve} {s : Bool} {t y : ℕ} (ok : Test) (hard : IsHard curve s t y)
+    → IsSwept curve ok
+    → IsInReach curve (signed s hard.argument)
+    → ¬ IsDull hard.argument hard.value
+    → ok t y ≡ true
+tested {curve} {s} {t} {y} ok hard swept reach lively =
+    let known = hard.are_near & counts t & counts y in
+    let not_dull : ¬ Dull hard.argument (signed hard.is_below hard.value) = λ (flip, it). lively (
+      unsigned_dull _ _ _ (lin known (reify atom) unfold follows in tt)
+        (lin known (reify atom) unfold follows in tt)
+        (subst (IsDull hard.argument) (signed_twice flip hard.is_below hard.value) it)) in
+    let moderate =
+      signed_within hard.is_below hard.value (whole (2 ^ 130))
+        (lin (known & lifted _ _ hard.is_moderate) (reify atom) unfold follows in tt) in
+    elim (order (first curve) t) [
+      | inr early ↦ absurd (not_dull (
+            near_zero curve s
+              (lin
+                (known
+                  & lifted t (first curve) (omega only early)
+                  & of_≡ (real-mul 2 (first curve)))
+                (reify atom) unfold follows in tt)
+              moderate hard.is_on reach))
+      | inl begun ↦ elim (order (unit * last curve s) t) [
+        | inr within ↦ swept s t y hard (begun, within)
+        | inl late ↦ absurd (not_dull (
+              far_out curve s
+                (lin
+                  (known
+                    & lifted _ _ late
+                    & of_≡ (real-mul unit (last curve s))
+                    & lifted _ _ (ends curve s).1)
+                  (reify atom) unfold follows in tt)
+                hard.is_on reach))
+      ]
+    ]
+
+checked : {x : Float} {s : Bool} {n : ℕ} (f : Method) (check : Float → Float → Bool) (q : ℚ)
+    → HasSize x s n
+    → 0 < n
+    → skips f x ≡ false
+    → canonicalize (round_rat binary32 q) ≡ F.rounded binary32 (f.model x)
+    → each_sign (at_size f n check) ≡ true
+    → check x (round_rat binary32 q) ≡ true
+checked {x} {s} {n} f check q size positive asked same h =
+    let run =
+      subst (λ x. unless (skips f x) (λ _. check x (F.rounded binary32 (f.model x))) ≡ true)
+        (size.is_rounded positive) (sign_checked (at_size f n check) h s) in
+    subst (λ r. check x r ≡ true) (sym same ∙ is_canonical q)
+      (otherwise (skips f x) _ run λ it. never (sym asked ∙ it))
+
+-- A float's neighbors are more than a part in 2 ^ 27 away.
+only_one : (x : Float) {s : Bool} {n : ℕ}
+    → HasSize x s n
+    → rat (place n) -ℝ 𝟙 ≤± rat {R = ℝ} (1 // (2 ^ 27))
+    → rat {R = ℝ} (place n) ≡ 𝟙
+only_one x {n = n} size close =
+    let r = round_rat binary32 (place n) in
+    let is =
+      Rounds-unique binary32 _ r _
+        (rounds_between (place n) (place n) (refl, refl) (≤_refl _, ≤_refl _))
+        (Rounds-one binary32 (rat (place n)) (lin close (reify atom) unfold follows in tt)
+          (lin close (reify atom) unfold follows in tt)) in
+    ap rat (
+      sym size.is_held
+      ∙ sym (val-round_rat binary32 (place n) (subst IsFinite (sym is) tt))
+      ∙ ap val is
+      ∙ unfold val in refl)
+
+abbrev Improves : Method → (x : Float) (v : ℝ) → Type 0
+Improves f x v =
+    (r : Float)
+    → skips f x ≡ false
+    → canonicalize r ≡ F.rounded binary32 (f.model x)
+    → RoundsWithin binary32 52 v r
+    → Rounds binary32 v r
+
+abbrev pub Mends : Method → (x : Float) (v : ℝ) → Type 0
+Mends f x v =
+    (r : Float)
+    → f.is_left_out x ≡ false
+    → canonicalize r ≡ F.rounded binary32 (f.model x)
+    → RoundsWithin binary32 52 v r
+    → Rounds binary32 v (mended f.misses x r)
+
+mod _ {curve : Curve} {direct inverse : Method}
+    (swept : IsSwept curve (settles curve direct inverse)) (s : Bool) (m : ℕ) (e : ℤ)
+    (own : T (F.fits binary32 (fin s m e))) {v : ℝ} where
+  on_curve :
+      IsOn curve (real (fin s m e)) v
+      → IsInReach curve (real (fin s m e))
+      → Improves direct (fin s m e) v
+  unfolding settles
+  on_curve on reach r asked same within = rounds_but_for_doubt v r within λ doubt.
+      let (n, size) = size_of s m e own in
+      let y = doubt.tie in
+      let w = signed doubt.is_negative v in
+      let known =
+        doubt.are_near.0 & lifted _ _ (short_tie doubt.is_tie).1 & lifted _ _ doubt.is_moderate in
+      let hard : IsHard curve s n y = record {
+        argument = rat (place n);
+        value = w;
+        is_below = doubt.is_negative;
+        is_on = subst₂ (IsOn curve) (sym (size_is size)) (sym (signed_back _ v)) on;
+        are_near = (near_place n, doubt.are_near.0);
+        are_short = ((short_float size.is_float).0, (short_tie doubt.is_tie).0);
+        is_moderate = doubt.is_moderate;
+      } in
+      let run =
+        tested (settles curve direct inverse) hard swept
+          (subst (IsInReach curve) (sym (size_is size)) reach)
+          λ dull. elim dull [
+            | flat it ↦
+                tie_is_apart (place n) doubt.is_tie size.is_held
+                  (lin (known & it) (reify atom) unfold follows in tt)
+            | level it _ ↦
+                tie_is_apart Q.𝟙 doubt.is_tie (fl-nat binary32 1 omega)
+                  (lin (known & it) (reify atom) unfold follows in tt)
+            | huge it ↦ lin (known & it) (reify atom) unfold follows in tt
+            | tiny it _ ↦ lin (known & it) (reify atom) unfold follows in tt
+          ] in
+      let (sizes, run) = both {a = ltb 0 n && ltb 0 y} run in
+      let begun = (ltb-eq-true_iff 0 n).0 (both sizes).0 in
+      let forward = each_sign (at_size direct n (rounds_value curve)) in
+      elim (branch (is_held n) (unless (is_held y) λ _. forward)
+        (unless (not (is_held y)) λ _. each_sign (at_size inverse y (near_tie curve n))) run) [
+          | inr it ↦ absurd (never (sym it.0 ∙ held_passes n size.is_held))
+          | inl it ↦ subst (Rounds binary32 v) doubt.is_rounded (
+              value_rounds curve (fin s m e) _ v
+                (size_within doubt.is_negative v _ (lin known (reify atom) unfold follows in tt)) on
+                (checked direct (rounds_value curve) doubt.estimate size begun asked
+                  (ap canonicalize doubt.is_rounded ∙ same)
+                  (otherwise (is_held y) forward it.1 (tie_fails y doubt.is_tie))))
+        ]
+
+  on_inverse : IsOn curve v (real (fin s m e)) → IsInReach curve v → Improves inverse (fin s m e) v
+  unfolding settles
+  on_inverse on reach r asked same within = rounds_but_for_doubt v r within λ doubt.
+      let x = fin s m e in
+      let (n, size) = size_of s m e own in
+      let t = doubt.tie in
+      let known =
+        doubt.are_near.0
+        & lifted _ _ (short_tie doubt.is_tie).1
+        & lifted _ _ size.is_moderate
+        & counts n
+        & of_≡ (place-is n) in
+      let back = sym (signed_back doubt.is_negative v) in
+      let hard : IsHard curve doubt.is_negative t n = record {
+        argument = signed doubt.is_negative v;
+        value = rat (place n);
+        is_below = s;
+        is_on = subst₂ (IsOn curve) back (sym (size_is size)) on;
+        are_near = (doubt.are_near.0, near_place n);
+        are_short = ((short_tie doubt.is_tie).0, (short_float size.is_float).0);
+        is_moderate = omega only size.is_moderate;
+      } in
+      let run =
+        tested (settles curve direct inverse) hard swept (subst (IsInReach curve) back reach)
+          λ dull. elim dull [
+            | flat it ↦
+                tie_is_apart (place n) doubt.is_tie size.is_held
+                  (lin (known & it) (reify atom) unfold follows in tt)
+            | level it alone ↦
+                lin (known & alone (only_one x size it)) (reify atom) unfold follows in tt
+            | huge it ↦ lin (known & it) (reify atom) unfold follows in tt
+            | tiny it apart ↦ elim (order n 0) [
+              | inl least ↦
+                  apart (to_≡ (lin (known & lifted n 0 least) (reify atom) unfold follows in tt))
+              | inr more ↦
+                  lin (known & it & lifted _ _ ((short_float size.is_float).1 more)) (reify atom)
+                    unfold follows in tt
+            ]
+          ] in
+      let (sizes, run) = both {a = ltb 0 t && ltb 0 n} run in
+      let begun = (ltb-eq-true_iff 0 n).0 (both sizes).1 in
+      let backward = each_sign (at_size inverse n (near_tie curve t)) in
+      elim (branch (is_held t)
+        (unless (is_held n) λ _. each_sign (at_size direct t (rounds_value curve)))
+        (unless (not (is_held n)) λ _. backward) run) [
+          | inl it ↦ absurd (tie_fails t doubt.is_tie it.0)
+          | inr it ↦
+              let r = round_rat binary32 doubt.estimate in
+              let passes =
+                checked inverse (near_tie curve t) doubt.estimate size begun asked
+                  (ap canonicalize doubt.is_rounded ∙ same)
+                  (otherwise (not (is_held n)) backward it.1
+                    λ h. never (sym (ap not (held_passes n size.is_held)) ∙ h)) in
+              subst (Rounds binary32 v) doubt.is_rounded (
+                inverse_rounds curve x _ doubt.estimate _ v
+                  (subst (λ y. y ≤± whole (2 ^ 130)) (size_is size)
+                    (signed_within s (rat (place n)) _
+                      (lin known (reify atom) unfold follows in tt)))
+                  on (near_signed _ v t doubt.are_near.0, near_signed _ _ t doubt.are_near.1)
+                  (sign_checked
+                    (λ s. rounds_inverse curve x r (V.signed s (place t)) (suc (t / 2 ^ 50))) passes
+                    doubt.is_negative))
+        ]
+
+  pub mends_value :
+      are_mended curve direct inverse ≡ true
+      → IsOn curve (real (fin s m e)) v
+      → IsInReach curve (real (fin s m e))
+      → Mends direct (fin s m e) v
+  unfolding are_mended
+  mends_value h on reach r asked same within =
+      once_mended (Rounds binary32 v) (mends_direct curve direct) (fin s m e) own
+        (λ nearest it.
+          value_rounds curve (fin s m e) nearest v (is_moderate v r _ within same (both it).0) on
+            (both it).1)
+        direct.misses r (both h).0 λ it. on_curve on reach r (ap₂ ◌||◌ asked it) same within
+
+  pub mends_argument :
+      are_mended curve direct inverse ≡ true
+      → IsOn curve v (real (fin s m e))
+      → IsInReach curve v
+      → Mends inverse (fin s m e) v
+  unfolding are_mended
+  mends_argument h on reach r asked same within =
+      let (n, size) = size_of s m e own in
+      let moderate =
+        subst (λ y. y ≤± whole (2 ^ 130)) (size_is size)
+          (signed_within s (rat (place n)) _ (
+            lin (lifted _ _ size.is_moderate & counts n & of_≡ (place-is n)) (reify atom)
+              unfold follows in tt)) in
+      once_mended (Rounds binary32 v) (mends_inverse curve inverse) (fin s m e) own
+        (λ nearest.
+          lies_between curve (fin s m e) _ nearest _ _ _ v moderate on (as_model v r _ within same))
+        inverse.misses r (both h).1 λ it. on_inverse on reach r (ap₂ ◌||◌ asked it) same within

@@ -1,0 +1,486 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Vectors. One lives where any value of its size does, so it is read and written a word at a time.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.mir.specs.Meaning use operand_of, rvalue_of, vector_op_of };
+ghost { from Rattle.mir.types use rvalue-Operand as Operand };
+ghost { from Rattle.o3_tracking.specs.Operations use bytes_in };
+ghost { from Rattle.to_mid.specs.Internal.Assigning use Declines };
+ghost {
+  from Rattle.to_mid.specs.Internal.Existing use
+    Has, HasEachPart, IsSet as IsSet_, IsSound, Knows, Makes, Stays, greatest, named_by
+};
+ghost { from Rattle.to_mid.specs.Internal.Inputs use inputs_in, lane_inputs };
+ghost { from Rattle.to_mid.specs.Internal.Shaped use lacked_by };
+ghost { from Rattle.to_mid.specs.Internal.Statements use LowersStatement, setting };
+ghost {
+  from Rattle.to_mid.specs.Internal.Words.Cooking use
+    HasPart, HasParts, HasRecipe, HasSide, HasSideFor, MakesPart
+};
+ghost {
+  from Rattle.to_mid.specs.Internal.Words.Vectors use
+    IsLanesAt, IsLanesOf, IsSideFor, IsSideOf, Shows, YieldsWord, top_bits, width_in, width_of
+};
+ghost {
+  from Rattle.to_mid.specs.Internal.Words.Ways use
+    Chooses, ChoosesByBits, Cooks, FillsWords, IsWay, SetsParts, SetsScalar
+};
+ghost { from Rattle.to_mid.types use vector-Side as Side };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+mod bits;
+mod casts;
+mod drawing;
+mod floats;
+mod folds;
+mod lanes;
+mod lookups;
+mod moves;
+mod shuffles;
+mod words;
+
+use self::lanes::Recipe;
+use self::words::Way;
+pub(crate) use self::words::line;
+use crate::builder::{Builder, Word};
+use crate::function::{Lowering, word_for};
+use crate::scalar::{Scalar, bytes_in};
+use crate::value::{self, Part, Value};
+use crate::{Declined, assign};
+use ids::Class;
+use layout::{Kind, Layouts};
+use machine::Width;
+use mir::{Local, Mask, Operand, Rvalue, Ty, VectorOp};
+
+const MOST_LANES: u64 = 64;
+
+/// The type of a vector whose lanes fit words.
+#[derive(Clone, Copy)]
+pub(crate) struct Lanes {
+    kind: Scalar,
+    width: Width,
+    count: u32,
+}
+
+impl Lanes {
+    fn size(self) -> u32
+        requires { self.count ≤ 64 }
+        ensures { result ≡ self.count * bytes_in self.width }
+    {
+        self.count * bytes_in(self.width)
+    }
+
+    fn fills_words(self) -> bool
+        requires { self.count ≤ 64 }
+        ensures { IsTrue result → FillsWords self }
+    {
+        self.size() % 8 == 0
+    }
+
+    fn holds_integers(self) -> bool {
+        matches!(self.kind, Scalar::Int(_))
+    }
+}
+
+/// An operand. A scalar stands for itself in each lane.
+#[derive(Clone, Copy)]
+pub(crate) enum Side {
+    Lanes(Value, Lanes),
+    Scalar(Word, Width),
+}
+
+impl Side {
+    fn width(self) -> Width
+        ensures { result ≡ width_in self }
+    {
+        match self {
+            Side::Lanes(_, lanes) => lanes.width,
+            Side::Scalar(_, width) => width,
+        }
+    }
+}
+
+pub(crate) fn vector<level l>(pass: &mut Lowering<'_>, local: Local, op: VectorOp<'_>)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (greatest named_by (inputs_in local op))
+        × (greatest (lacked_by pass.old.layouts.now) (inputs_in local op) ≡ 0)
+    }
+    ensures value { LowersStatement pass.old pass.new (Mir.vector local (vector_op_of op)) }
+    ensures exists { Stays pass.old pass.new }
+{
+    match op {
+        VectorOp::FromArray(source) => assign::copy_any(pass, local, source),
+        VectorOp::ToArray(source) => assign::copy_any(pass, local, source),
+        VectorOp::Reinterpret(source) => assign::copy_any(pass, local, source),
+        VectorOp::EachLane(rvalue) => each_lane(pass, local, rvalue, false),
+        VectorOp::AllOnesIf(test) => each_lane(pass, local, test, true),
+        VectorOp::Select(Mask::TopBits(mask), on_true, on_false) => {
+            select(pass, local, mask, on_true, on_false)
+        }
+        VectorOp::Select(Mask::SetBits(mask), on_true, on_false) => {
+            select_by_bits(pass, local, mask, on_true, on_false)
+        }
+        VectorOp::ToBitmask(source) => to_bitmask(pass, local, source),
+        VectorOp::LaneIndices => moves::lane_indices(pass, local),
+        VectorOp::Fold(op, start, source) => moves::fold(pass, local, op, start, source),
+        VectorOp::GetLane(source, index) => moves::get_lane(pass, local, source, index),
+        VectorOp::SetLane(source, index, value) => {
+            moves::set_lane(pass, local, source, index, value)
+        }
+        VectorOp::Shuffle(first, second, indices) => {
+            moves::shuffle(pass, local, first, second, indices)
+        }
+        VectorOp::Swizzle(block, table, indices) => {
+            moves::swizzle(pass, local, block, table, indices)
+        }
+        _ => decline(pass),
+    }
+}
+
+fn width_of(scalar: Scalar) -> Option<Width>
+    ensures { result ≡ width_of scalar }
+{
+    match scalar {
+        Scalar::Bool => Some(Width::W8),
+        Scalar::Int(int) => Some(int.width),
+        Scalar::Float(machine::Float::F32) => Some(Width::W32),
+        Scalar::Float(machine::Float::F64) => Some(Width::W64),
+        Scalar::Long(_) => None,
+    }
+}
+
+fn lanes_of(layouts: &Layouts<'_>, ty: Ty) -> Option<Lanes>
+    ensures { IfSome result (IsLanesOf layouts.now ty) }
+{
+    let shape = layouts.shape(ty)?;
+    let Kind::Simd(count) = layouts.kind(shape) else {
+        return None;
+    };
+    let Kind::Scalar(lane) = layouts.kind(layouts.element(shape)?) else {
+        return None;
+    };
+    let kind = Scalar::of(lane)?;
+    if count > MOST_LANES || matches!(lane, Ty::Bool | Ty::RawPointer | Ty::NonNull) {
+        return None;
+    }
+    Some(Lanes {
+        kind,
+        width: width_of(kind)?,
+        count: count as u32,
+    })
+}
+
+fn target_lanes(pass: &Lowering<'_>, local: Local) -> Option<Lanes>
+    requires { IsSet_ pass.now × Knows pass.now (suc local) }
+    ensures value { IfSome result (IsLanesAt pass.now (Operand.Copy local)) }
+    ensures few { IfSome result λ it. it.count ≤ 64 }
+{
+    lanes_of(pass.layouts, pass.local_type(local))
+}
+
+/// A vector with any number of lanes.
+fn vector_in(pass: &Lowering<'_>, operand: Operand) -> Option<(Value, Lanes)>
+    requires { IsSet_ pass.now × Knows pass.now (named_by operand) }
+    ensures value { IfSome result λ it. IsSideOf pass.now operand (Side.Lanes it.0 it.1) }
+    ensures exists { IfSome result λ it. HasSide pass.now.out (Side.Lanes it.0 it.1) }
+{
+    let Operand::Copy(local) = operand else {
+        return None;
+    };
+    let (lanes, home) = (
+        lanes_of(pass.layouts, pass.local_type(local))?,
+        pass.home(local),
+    );
+    if lanes.size() <= home.size {
+        Some((home, lanes))
+    } else {
+        None
+    }
+}
+
+fn side(pass: &Lowering<'_>, operand: Operand, count: u32) -> Option<Side>
+    requires { IsSet_ pass.now × Knows pass.now (named_by operand) }
+    ensures value { IfSome result (IsSideFor pass.now count operand) }
+    ensures exists { IfSome result (HasSideFor pass.now.out count) }
+{
+    match vector_in(pass, operand) {
+        Some((value, lanes)) if lanes.count == count => Some(Side::Lanes(value, lanes)),
+        Some(_) => None,
+        None => {
+            let width = width_of(pass.scalar_of(operand)?)?;
+            Some(Side::Scalar(word_for(operand), width))
+        }
+    }
+}
+
+fn decline(pass: &mut Lowering<'_>)
+    requires { IsSet_ pass.old }
+    ensures value { (setting pass.new ≡ setting pass.old) × Declines pass.old.out pass.new.out }
+    ensures exists { Stays pass.old pass.new }
+{
+    pass.out.declined = Some(Declined::Vector);
+}
+
+fn each_lane<level l>(pass: &mut Lowering<'_>, local: Local, rvalue: Rvalue<'_>, is_test: bool)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (greatest named_by (lane_inputs local rvalue))
+    }
+    ensures value {
+        LowersStatement pass.old pass.new
+          (Mir.vector local (cond is_test Mir.all_ones_if Mir.each_lane (rvalue_of rvalue)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(made) = target_lanes(pass, local) else {
+        return decline(pass);
+    };
+    let Some(recipe) = lanes::recipe(pass, rvalue, made.count) else {
+        return decline(pass);
+    };
+    let parts = cook(&mut pass.out, recipe, made, is_test);
+    set_parts(pass, local, &parts);
+}
+
+fn way_for(out: &Builder, recipe: Recipe, made: Lanes, is_test: bool) -> Option<Way>
+    requires { made.count ≤ 64 }
+    ensures { IfSome result (IsWay made recipe is_test) }
+{
+    if is_test {
+        words::for_test(recipe, made)
+    } else {
+        words::for_value(out, recipe, made)
+    }
+}
+
+fn cook(out: &mut Builder, recipe: Recipe, made: Lanes, is_test: bool) -> Vec<Part>
+    requires { HasRecipe out.old made.count recipe × IsSound out.old × (made.count ≤ 64) }
+    ensures value { Cooks out.old out.new made result recipe is_test }
+    ensures exists { HasParts out.old out.new result }
+{
+    match way_for(out, recipe, made, is_test) {
+        Some(way) => words::each_word(out, way, made),
+        None if floats::is_for_floats(recipe, made, is_test) => words::each_word(
+            out,
+            Way::Floats(recipe),
+            made,
+        ),
+        None => lanes::each_lane(out, recipe, made, is_test),
+    }
+}
+
+fn select<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    mask: Operand,
+    on_true: Operand,
+    on_false: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by mask)
+        × Knows pass.old (named_by on_true)
+        × Knows pass.old (named_by on_false)
+    }
+    ensures value {
+        LowersStatement pass.old pass.new (
+          Mir.vector local (
+            Mir.VectorOp.select
+              (Mir.top_bits (operand_of mask))
+              (operand_of on_true)
+              (operand_of on_false)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(made) = target_lanes(pass, local) else {
+        return decline(pass);
+    };
+    let (Some(flags), Some(first), Some(second)) = (
+        side(pass, mask, made.count),
+        side(pass, on_true, made.count),
+        side(pass, on_false, made.count),
+    ) else {
+        return decline(pass);
+    };
+    if first.width() != made.width || second.width() != made.width {
+        return decline(pass);
+    }
+    let parts = choose(&mut pass.out, flags, first, second, made);
+    set_parts(pass, local, &parts);
+}
+
+fn choose(out: &mut Builder, flags: Side, first: Side, second: Side, made: Lanes) -> Vec<Part>
+    requires exist {
+        HasSideFor out.old made.count flags
+        × HasSideFor out.old made.count first
+        × HasSideFor out.old made.count second
+        × IsSound out.old
+        × (made.count ≤ 64)
+    }
+    requires widths { (width_in first ≡ made.width) × (width_in second ≡ made.width) }
+    ensures value { Chooses out.old out.new made result flags first second }
+    ensures exists { HasParts out.old out.new result }
+{
+    if flags.width() == made.width && made.fills_words() {
+        words::each_word(out, Way::Select(flags, first, second), made)
+    } else {
+        lanes::select(out, flags, first, second, made)
+    }
+}
+
+fn select_by_bits<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    mask: Operand,
+    on_true: Operand,
+    on_false: Operand,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by mask)
+        × Knows pass.old (named_by on_true)
+        × Knows pass.old (named_by on_false)
+    }
+    ensures value {
+        LowersStatement pass.old pass.new (
+          Mir.vector local (
+            Mir.VectorOp.select
+              (Mir.set_bits (operand_of mask))
+              (operand_of on_true)
+              (operand_of on_false)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(made) = target_lanes(pass, local) else {
+        return decline(pass);
+    };
+    let (Some(Side::Scalar(flags, own)), Some(first), Some(second)) = (
+        side(pass, mask, made.count),
+        side(pass, on_true, made.count),
+        side(pass, on_false, made.count),
+    ) else {
+        return decline(pass);
+    };
+    if first.width() != made.width || second.width() != made.width {
+        return decline(pass);
+    }
+    let parts = choose_by_bits(&mut pass.out, flags, own, first, second, made);
+    set_parts(pass, local, &parts);
+}
+
+fn choose_by_bits(
+    out: &mut Builder,
+    flags: Word,
+    own: Width,
+    first: Side,
+    second: Side,
+    made: Lanes,
+) -> Vec<Part>
+    requires exist {
+        Has out.old flags
+        × HasSideFor out.old made.count first
+        × HasSideFor out.old made.count second
+        × IsSound out.old
+        × (made.count ≤ 64)
+    }
+    requires widths { (width_in first ≡ made.width) × (width_in second ≡ made.width) }
+    ensures value { ChoosesByBits out.old out.new made result flags own first second }
+    ensures exists { HasParts out.old out.new result }
+{
+    if made.fills_words() {
+        words::each_word(out, Way::ByBits(flags, own, first, second), made)
+    } else {
+        lanes::select_by_bits(out, flags, first, second, made)
+    }
+}
+
+fn to_bitmask<level l>(pass: &mut Lowering<'_>, local: Local, source: Operand)
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (suc local) × Knows pass.old (named_by source) }
+    ensures value {
+        LowersStatement pass.old pass.new (Mir.vector local (Mir.to_bitmask (operand_of source)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some((value, lanes)) = vector_in(pass, source) else {
+        return decline(pass);
+    };
+    let bits = tops(&mut pass.out, value, lanes);
+    set_scalar(pass, local, bits);
+}
+
+fn tops(out: &mut Builder, value: Value, lanes: Lanes) -> Word
+    requires { HasSide out.old (Side.Lanes value lanes) }
+    ensures value {
+        YieldsWord out.old out.new result
+          (λ world regs. Shows world regs (Side.Lanes value lanes))
+          λ _. top_bits lanes.width lanes.count
+    }
+    ensures exists { Makes out.old out.new result }
+{
+    if lanes.holds_integers() && lanes.size() % 16 == 0 {
+        words::top_bits(out, value, lanes)
+    } else if lanes.holds_integers() && lanes.size() == 8 {
+        words::top_bits_of_word(out, value, lanes)
+    } else {
+        lanes::bitmask(out, value, lanes)
+    }
+}
+
+fn set_scalar(pass: &mut Lowering<'_>, local: Local, bits: Word)
+    requires { IsSet_ pass.old × Knows pass.old (suc local) × Has pass.old.out bits }
+    ensures value {
+        SetsScalar pass.old pass.new local bits
+        ⊎ ((setting pass.new ≡ setting pass.old) × Declines pass.old.out pass.new.out)
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let size = pass.home(local).size;
+    if size > 8 {
+        return decline(pass);
+    }
+    let whole = part(&mut pass.out, Class::Int, 0, size, bits);
+    set_parts(pass, local, &[whole]);
+}
+
+fn set_parts(pass: &mut Lowering<'_>, local: Local, parts: &[Part])
+    requires { IsSet_ pass.old × Knows pass.old (suc local) × HasEachPart pass.old.out parts.now }
+    ensures value { SetsParts pass.old pass.new local parts.now }
+    ensures exists { Stays pass.old pass.new }
+{
+    let home = pass.home(local);
+    value::assign_parts(&mut pass.out, home, parts);
+}
+
+/// So many bytes of a word, in a register of their own.
+fn part(out: &mut Builder, class: Class, offset: u32, size: u32, bits: Word) -> Part
+    requires { Has out.old bits × IsSound out.old × (size ≤ 8) × (offset ≤ 512) }
+    ensures value { MakesPart out.old out.new offset size bits result }
+    ensures exists { HasPart out.old out.new result }
+{
+    let own = crate::builder::word(out.copy(class, bits));
+    (offset, value::from_words(out, &[own], size))
+}

@@ -1,0 +1,703 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A function's clauses, and its plain ones as terms.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+pub(crate) mod beside;
+pub(crate) mod misread;
+pub(crate) mod special;
+pub(crate) mod triples;
+
+use crate::clauses::beside::{BESIDE, packed};
+use crate::clauses::misread::refuse_last_value;
+use crate::clauses::triples::is_one_rule;
+use crate::contents::{by_contents, by_fields};
+use crate::futures::is_of_future;
+use crate::generics::Generics;
+use crate::terms::{fields, is_of_closure, lambdas, list, opening, record, variable, word};
+use crate::{Error, Written};
+use antt::Term;
+use syntax::{Clause, Parameter, PatternKind};
+use types::location::takes_location;
+use types::{FunctionRef, LangItem, OwnerRef, Signature, TypeRef};
+
+/// A function may have several of each of these kinds.
+const REPEATED: [&str; 6] = [
+    "ghost",
+    "requires",
+    "ensures",
+    "canceled",
+    "requires*",
+    "ensures*",
+];
+
+/// It has at most one of each of these. `spec defaults` is a lemma, and so claims nothing.
+const SINGLE: [&str; 11] = [
+    "total_if",
+    "panics_only_if",
+    "requires io",
+    "always io",
+    "ensures io",
+    "spec",
+    "spec rows",
+    "spec defaults",
+    "for",
+    LIMIT,
+    BESIDE,
+];
+
+/// The kind of `spec { λ run. limited_to allows this-clauses run }`, which stands beside the other clauses.
+pub const LIMIT: &str = "spec of a limit";
+
+/// The prelude's words for a limit.
+const EFFECT_WORDS: [&str; 16] = [
+    "all_but",
+    "any_effects",
+    "at_some",
+    "call_named",
+    "call_on",
+    "futexes",
+    "maps_pages",
+    "no_effects",
+    "only_if",
+    "panic",
+    "panics",
+    "panics_only_if",
+    "runs_out_of_heap",
+    "spawns",
+    "system_calls",
+    "unmaps_pages",
+];
+
+#[derive(Drop)]
+pub struct Clauses<'a> {
+    pub written: Written<'a>,
+    pub function: FunctionRef<'a>,
+    pub signature: &'a Signature,
+    pub result_type: TypeRef<'a>,
+    pub parameter_types: Vec<TypeRef<'a>>,
+    pub parameters: Vec<&'a str>,
+    /// Each with its kind.
+    all: Vec<(String, Clause<'a>)>,
+}
+
+impl<'a> Clauses<'a> {
+    pub fn new(written: Written<'a>, function: FunctionRef<'a>) -> Result<Self, Error>
+        panics_only_if { AnttMayPanic }
+    {
+        let signature = function.get();
+        let result_type = function.signature().output;
+        let parameter_types: Vec<TypeRef<'a>> = function.signature().parameters().collect();
+        let count = parameter_types.len();
+        let mut clauses = Clauses {
+            written,
+            function,
+            signature,
+            result_type,
+            parameter_types,
+            parameters: vec!["_"; count],
+            all: Vec::new(),
+        };
+
+        // A derived function's syntax is its type's, and a future's or a closure's method's is its function's.
+        let syntax::ItemKind::Function(function) = written.syntax.kind() else {
+            return Ok(clauses);
+        };
+        if is_of_future(written.item) || is_of_closure(written.item) {
+            return Ok(clauses);
+        }
+
+        // Only a caller's location makes the type longer than the syntax, and no clause can name that.
+        let (parameters, mut names) = (function.parameters(), Vec::with_capacity(count));
+        let has_location = takes_location(written.item.get());
+        if parameters.len() < count.saturating_sub(has_location as usize) {
+            return Err(Error::NoPlace);
+        }
+        for index in 0..count {
+            names.push(match parameters.get(index) {
+                Some(parameter) => name_of(function, parameter),
+                None => "_",
+            });
+        }
+        clauses.parameters = names;
+
+        let listed = function.clauses();
+        for index in 0..listed.len() {
+            let clause = listed.element(index);
+            let kind = kind_of(&clause);
+            if !REPEATED.contains(&kind.as_str())
+                && (!SINGLE.contains(&kind.as_str()) || clauses.has(&[kind.as_str()]))
+            {
+                return Err(Error::NoPlace);
+            }
+            if (kind.as_str() == "spec" || kind.as_str() == LIMIT || kind.as_str() == BESIDE)
+                && misplaces_a_name(clause.text().as_str(), &clauses.parameters)
+            {
+                return Err(Error::AmbiguousName);
+            }
+            if kind.as_str() == LIMIT && !is_just_a_limit(clause.text().as_str()) {
+                return Err(Error::NoPlace);
+            }
+            if kind.as_str() == BESIDE {
+                let limit = beside::limit_in(clause.text().as_str()).ok_or(Error::MoreThanTriple)?;
+                if written.choices.allowances.contains_key(&written.item.id())
+                    && !beside::limits_only_panics(limit.as_str())
+                {
+                    return Err(Error::NoPlace);
+                }
+            }
+
+            clauses.all.push((kind, clause));
+        }
+
+        for index in 0..parameters.len() {
+            if !clauses.all.is_empty() && is_taken_apart(function, parameters.element(index)) {
+                return Err(Error::AmbiguousName);
+            }
+        }
+
+        clauses.unbind_unused_result();
+        clauses.refuse_last_values()?;
+
+        let is_said_twice = written.has_mark("total")
+            && clauses.has(&["total_if", "panics_only_if"])
+            || written.has_mark("never_panics") && clauses.has(&["panics_only_if"])
+            || clauses.has(&[LIMIT]) && !clauses.may_have_limit()
+            || clauses.has(&[BESIDE]) && !beside::may_stand_beside(&clauses)
+            || written.never_panics()
+                && clauses.has(&["spec"])
+                && (signature.has_body() || written.item.get().is_linked())
+                && (!clauses.is_of_drop() || clauses.method_rule().is_some());
+        if is_said_twice
+            || clauses.has(&["canceled"]) && !clauses.is_async()
+            || clauses.has(&["for"]) && !signature.is_asm()
+        {
+            Err(Error::NoPlace)
+        } else {
+            Ok(clauses)
+        }
+    }
+
+    /// A parameter may be called `result` if no clause has that name.
+    fn unbind_unused_result(&mut self)
+        panics_only_if { AnttMayPanic }
+    {
+        if !self.parameters.contains(&"result") {
+            return;
+        }
+        for (_, clause) in &self.all {
+            if !antt::arguments(clause.text().as_str(), "result.", 0).is_empty() {
+                return;
+            }
+        }
+
+        let mut names = Vec::new();
+        for name in &self.parameters {
+            names.push(if *name == "result" { "_" } else { *name });
+        }
+        self.parameters = names;
+    }
+
+    pub fn ensures_mention(&self, name: &str) -> bool {
+        self.all.iter().any(|it| it.0.as_str() == "ensures" && it.1.text().as_str().contains(name))
+    }
+
+    fn may_have_limit(&self) -> bool {
+        !self.written.has_mark("total")
+            && !self.written.has_mark("never_panics")
+            && !self.has(&["spec", "spec rows"])
+            && !self.is_async()
+    }
+
+    fn refuse_last_values(&self) -> Result<(), Error> {
+        let early = [
+            "requires",
+            "requires io",
+            "always io",
+            "requires*",
+            "ensures*",
+            "total_if",
+            "panics_only_if",
+            BESIDE,
+        ];
+        for (kind, clause) in &self.all {
+            if early.contains(&kind.as_str()) {
+                for (name, ty) in self.parameters.iter().zip(self.parameter_types.iter()) {
+                    refuse_last_value(clause.text().as_str(), *name, *ty)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// If so, all but `requires` are about its future. The call runs none of the body, so it is total.
+    pub fn is_async(&self) -> bool {
+        self.signature.is_async()
+    }
+
+    /// Whether it has a clause of any of these kinds.
+    pub fn has(&self, kinds: &[&str]) -> bool {
+        self.all
+            .iter()
+            .any(|(kind, _)| kinds.contains(&kind.as_str()))
+    }
+
+    /// A crate's mark doesn't reach a function with clauses about IO. A method that the library supplies does nothing.
+    pub fn is_unconfined(&self) -> bool {
+        !self.is_supplied()
+            && (self.written.has_mark("unconfined")
+                || self.written.crate_is_unconfined && !self.has_io())
+    }
+
+    fn is_supplied(&self) -> bool {
+        let item = self.function.item();
+        match self.function.owner() {
+            OwnerRef::Impl(owner) => matches!(owner.trait_of(),
+                Some(of) if item.items().get().is_supplied(of.id().child(item.name()))),
+            _ => false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
+    pub fn has_io(&self) -> bool {
+        self.has(&["requires io", "always io", "ensures io"])
+    }
+
+    pub fn allow_only(&self, kinds: &[&str]) -> Result<(), Error> {
+        if self
+            .all
+            .iter()
+            .all(|(kind, _)| kinds.contains(&kind.as_str()))
+        {
+            Ok(())
+        } else {
+            Err(Error::NoPlace)
+        }
+    }
+
+    /// A trait's method has its clauses as part of the bound.
+    pub fn is_of_trait(&self) -> bool {
+        matches!(self.signature.owner(), types::Owner::Trait(..))
+    }
+
+    /// A `Drop` impl's method has its plain contract even if it has a `spec`.
+    pub fn is_of_drop(&self) -> bool {
+        match self.function.owner() {
+            OwnerRef::Impl(owner) =>
+                matches!(owner.trait_of(), Some(of) if of.item().lang() == Some(LangItem::Drop)),
+            _ => false,
+        }
+    }
+
+    /// The spec of an impl's method, if it only says when that ends and what it does.
+    pub fn method_rule(&self) -> Option<syntax::Term<'a>>
+        panics_only_if { AnttMayPanic }
+    {
+        let spec = self.spec()?;
+        let is_method =
+            matches!(self.function.owner(), OwnerRef::Impl(owner) if owner.trait_of().is_some());
+        if is_method && is_one_rule(spec) {
+            Some(spec)
+        } else {
+            None
+        }
+    }
+
+    pub fn spec(&self) -> Option<syntax::Term<'a>> {
+        for (kind, clause) in &self.all {
+            if kind.as_str() == "spec" {
+                return Some(clause.text());
+            }
+        }
+        None
+    }
+
+    /// The text of each clause of a kind, with its name.
+    pub fn texts(&self, wanted: &str) -> Vec<(&'a str, Term)> {
+        let mut texts = Vec::new();
+        for (kind, clause) in &self.all {
+            if kind.as_str() == wanted {
+                texts.push((
+                    if SINGLE.contains(&wanted) {
+                        ""
+                    } else {
+                        label(clause)
+                    },
+                    self.written.snippet(clause.text()),
+                ));
+            }
+        }
+        texts
+    }
+
+    /// What a `for` clause names, with its quotes.
+    pub fn processor(&self) -> &'a str {
+        for (kind, clause) in &self.all {
+            if kind.as_str() == "for" {
+                return label(clause);
+            }
+        }
+        ""
+    }
+
+    /// Each clause is a field, unless there is just one with no name. A first `ensures` with none is `value`.
+    pub fn all_of(&self, kind: &str) -> Term {
+        let mut texts = self.texts(kind);
+        if texts.len() > 1 || texts.iter().any(|(name, _)| !name.is_empty()) {
+            if let Some((name, _)) = texts.first_mut()
+                && name.is_empty()
+                && kind == "ensures"
+            {
+                *name = "value";
+            }
+            return Term::RecordType(fields(texts));
+        }
+        texts.pop().map_or(word("⊤"), |(_, text)| text)
+    }
+
+    /// The same, at the logic's level.
+    pub fn raised(&self, kind: &str) -> Term {
+        if self.has(&[kind]) {
+            word("Raised").apply(self.all_of(kind))
+        } else {
+            word("Trivial")
+        }
+    }
+
+    /// `members` are those of its trait. A function with no clause may use any names.
+    pub fn check_names(&self, generics: &Generics<'_>, members: &[&'a str]) -> Result<(), Error> {
+        if self.all.is_empty() {
+            return Ok(());
+        }
+
+        let mut names = self.ghost_names();
+        names.extend_from_slice(&self.parameters);
+        names.extend_from_slice(members);
+        if self.has_io() {
+            names.push("io");
+        }
+        if self.has(&["spec", LIMIT, BESIDE]) {
+            names.extend_from_slice(&EFFECT_WORDS);
+        }
+        if self.has(&[LIMIT]) {
+            names.push("limited_to");
+        }
+        if self.has(&[BESIDE]) {
+            names.push("requires");
+            names.push("ensures");
+        }
+        generics.check_names(&names, &self.parameters)
+    }
+
+    pub fn triple(&self) -> Term {
+        let ensured = if self.is_async() {
+            word("Trivial")
+        } else {
+            self.raised("ensures")
+        };
+        record(vec![
+            (
+                "Ghosts",
+                if self.has(&["ghost"]) {
+                    word("Raised").apply(Term::Telescope(fields(self.texts("ghost"))))
+                } else {
+                    word("Trivial")
+                }
+            ),
+            (
+                "requires",
+                self.of_ghosts(self.of_arguments(self.raised("requires")))
+            ),
+            (
+                "ensures",
+                self.of_ghosts(self.of_arguments(Term::lambda("result", ensured)))
+            ),
+        ])
+    }
+
+    /// What `main`'s claim says that the program may do, if it has a limit.
+    pub fn limit_of_main(&self) -> Term {
+        let Some((_, text)) = self.texts(LIMIT).pop() else {
+            return word("none");
+        };
+        let text = lambdas(&["_", "_", "_", "limited_to", "this-clauses"], text);
+        word("some").apply(word("limit_of_main").apply(text).apply(word("refl")))
+    }
+
+    /// `limits` is the type of a limit on its arguments, and `values` lists their types.
+    pub fn guarantee(
+        &self,
+        generics: &mut Generics<'a>,
+        kind: &str,
+        limits: Term,
+        values: Term,
+    ) -> Result<Term, Error> {
+        if let Some((_, text)) = self.texts(BESIDE).pop() {
+            let spec = self.of_ghosts(beside::of_words(text));
+            return Ok(self.within_allowance(kind, beside::read_spec(kind, values, spec)));
+        }
+
+        let guarantee = self.with_limit(kind, limits, values);
+        if !self.names_bounds(kind) {
+            return Ok(guarantee);
+        }
+        let bounds = generics.methods_of_bounds()?;
+        Ok(Term::let_in("these-bounds", bounds, guarantee))
+    }
+
+    fn with_limit(&self, kind: &str, limits: Term, values: Term) -> Term {
+        if kind == "allows"
+            && let Some((_, text)) = self.texts(LIMIT).pop()
+        {
+            let text = lambdas(&["_", "_", "_", "limited_to", "this-clauses"], text);
+            let limit = word("limit_in")
+                .apply(limits)
+                .apply(text)
+                .apply(word("refl"));
+            let others = self.within_allowance(kind, self.without_limit(kind, values));
+            return word("narrowed").apply(self.of_ghosts(limit)).apply(others);
+        }
+        self.without_limit(kind, values)
+    }
+
+    fn without_limit(&self, kind: &str, values: Term) -> Term {
+        if self.is_of_drop()
+            && self.written.is_total()
+            && let Some(claim) = by_contents(self.function, kind)
+        {
+            return self.within_allowance(kind, word("written").apply(self.of_ghosts(claim)));
+        }
+        if self.is_of_drop()
+            && let Some(with_marks) = by_fields(self.written, self.function, kind)
+        {
+            let marks = self.by_marks(kind, &self.parameters, values);
+            return self.within_allowance(kind, with_marks.apply(marks));
+        }
+
+        let claim = if !self.is_async() {
+            self.written_guarantee(kind)
+        } else if kind == "total_if" {
+            Some(word("Trivial"))
+        } else {
+            Some(word("panics_only_if").apply(word("Never")))
+        };
+
+        let guarantee = match claim {
+            Some(claim) => {
+                let claim = self.of_arguments(self.with_bounds(kind, claim));
+                word("written").apply(self.of_ghosts(claim))
+            }
+            None => self.by_marks(kind, &self.parameters, values),
+        };
+        self.within_allowance(kind, guarantee)
+    }
+
+    /// Whether its `total_if` has `bounds-end`, or its `panics_only_if` has `bounds-panic`. Then that guarantee
+    /// needs `these-bounds` in scope.
+    pub fn names_bounds(&self, kind: &str) -> bool {
+        let (keyword, name, _) = bounds_word(kind);
+        for (other, clause) in &self.all {
+            if other.as_str() == keyword
+                && syntax::antt_mentions(clause.text().as_str().as_bytes(), name.as_bytes())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn with_bounds(&self, kind: &str, claim: Term) -> Term {
+        if !self.names_bounds(kind) {
+            return claim;
+        }
+        let (_, name, meaning) = bounds_word(kind);
+        let of_bounds = word(meaning).apply(variable("these-bounds"));
+        Term::let_in(name, of_bounds.apply(variable("this-call")), claim)
+    }
+
+    fn within_allowance(&self, kind: &str, guarantee: Term) -> Term {
+        match self.written.choices.allowances.get(&self.written.item.id()) {
+            Some(allowance) if kind == "allows" && self.written.inherits() => word("with_allowance")
+                .apply(describe_allowance(allowance.as_str()))
+                .apply(guarantee),
+            _ => guarantee,
+        }
+    }
+
+    /// The clause `panics_only_if` gives `allows`.
+    pub fn written_guarantee(&self, kind: &str) -> Option<Term> {
+        if kind == "total_if" && self.has(&[kind]) {
+            Some(self.raised(kind))
+        } else if kind == "allows" && self.has(&["panics_only_if"]) {
+            Some(word("panics_only_if").apply(self.raised("panics_only_if")))
+        } else {
+            None
+        }
+    }
+
+    /// Its marks desugar to a spec, which is read as a written one is. `values` has a type for each parameter.
+    pub fn by_marks(&self, kind: &str, parameters: &[&str], values: Term) -> Term {
+        let (is_total, never_panics) = (self.written.is_total(), self.written.never_panics());
+        let spec = beside::of_words(beside::spec_of_marks(is_total, never_panics, parameters));
+        beside::read_spec(kind, values, Term::lambda("_", spec))
+    }
+
+    pub fn of_ghosts(&self, body: Term) -> Term {
+        Term::lambda("these-ghosts", self.with_ghosts(body))
+    }
+
+    /// `these-ghosts` is in scope.
+    pub fn with_ghosts(&self, body: Term) -> Term {
+        let names = self.ghost_names();
+        if names.is_empty() {
+            return body;
+        }
+        let written = Term::project(variable("these-ghosts"), "lower");
+        Term::let_in(
+            "these-ghosts",
+            written,
+            opening("these-ghosts", &names, body),
+        )
+    }
+
+    pub fn of_arguments(&self, claim: Term) -> Term {
+        Term::lambda("this-call", lambdas(&self.parameters, claim))
+    }
+
+    fn ghost_names(&self) -> Vec<&'a str> {
+        self.texts("ghost").iter().map(|(name, _)| *name).collect()
+    }
+}
+
+/// A guarantee's clause, its name for what a mark would say, and that name's meaning.
+fn bounds_word(kind: &str) -> (&'static str, &'static str, &'static str) {
+    if kind == "total_if" {
+        ("total_if", "bounds-end", "BoundsEnd")
+    } else {
+        ("panics_only_if", "bounds-panic", "BoundsPanic")
+    }
+}
+
+/// Whether the text is `λ run. limited_to (..) this-clauses run` and no more. Anything around that could change the limit.
+fn is_just_a_limit(text: &str) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let found = antt::arguments(text, "limited_to", 0);
+    let [limit] = found.as_slice() else {
+        return false;
+    };
+
+    let (whole, limit) = (packed(text), packed(limit.as_str()));
+    whole == format!("λrun.limited_to{limit}this-clausesrun")
+        || whole == format!("λrun.limited_to({limit})this-clausesrun")
+}
+
+/// A spec's conditions bind `this-call`, the parameters and the result by position. In some
+/// triples the thread's account comes first, so a spec that mentions both sorts is refused.
+fn misplaces_a_name(text: &str, parameters: &[&str]) -> bool
+    panics_only_if { AnttMayPanic }
+{
+    let has = |name: &str| syntax::antt_mentions(text.as_bytes(), name.as_bytes());
+    let binds_account = has("partial_triple") || has("total_triple");
+    let is_plain = has("partial") || has("total") || has("total_if") || has("performs_only");
+    if binds_account && (is_plain || has("acquiring") || has("releasing")) {
+        return true;
+    }
+
+    let mut position: usize = if binds_account { 2 } else { 1 };
+    for name in parameters {
+        if *name != "_" && antt::binds_elsewhere(text, *name, position) {
+            return true;
+        }
+        position = position.saturating_add(1);
+    }
+    antt::binds_elsewhere(text, "result", position)
+}
+
+/// Like `requires`, `requires*` or `requires io`.
+pub fn kind_of(clause: &Clause<'_>) -> String {
+    let (keyword, with_name) = (
+        clause.keyword().as_str(),
+        format!("{} {}", clause.keyword().as_str(), label(clause)),
+    );
+    if clause.has_star() {
+        return format!("{keyword}*");
+    }
+    if keyword == "spec"
+        && clause.name().is_none()
+        && beside::names_clauses(clause.text().as_str())
+    {
+        return String::from(BESIDE);
+    }
+    if keyword == "spec"
+        && clause.name().is_none()
+        && syntax::antt_mentions(clause.text().as_str().as_bytes(), "this-clauses".as_bytes())
+    {
+        return String::from(LIMIT);
+    }
+    if SINGLE.contains(&with_name.as_str()) || keyword == "spec" && clause.name().is_some() {
+        with_name
+    } else {
+        String::from(keyword)
+    }
+}
+
+fn label<'a>(clause: &Clause<'a>) -> &'a str {
+    clause.name().map_or("", |name| name.as_str())
+}
+
+/// A clause has none of the names in such a pattern, so each would mean something else there.
+fn is_taken_apart(function: syntax::Function<'_>, parameter: Parameter<'_>) -> bool {
+    match parameter {
+        Parameter::Receiver { .. } => false,
+        Parameter::Pattern { pattern, .. } => name_of(function, parameter) == "_"
+            && !matches!(pattern.kind(), PatternKind::Wildcard),
+    }
+}
+
+/// A parameter that is a pattern has no name, and nor does one that the clauses' author didn't name.
+pub(crate) fn name_of<'a>(function: syntax::Function<'_>, parameter: Parameter<'a>) -> &'a str {
+    match parameter {
+        Parameter::Receiver { name, .. } => name.as_str(),
+        Parameter::Pattern { pattern, .. } => match pattern.kind() {
+            PatternKind::Binding { name, .. } => if_same_author(function, name),
+            PatternKind::Path(path) => path
+                .as_ident()
+                .map_or("_", |name| if_same_author(function, name)),
+            _ => "_",
+        },
+    }
+}
+
+/// An author is the source, or one use of a macro. All of a function's clauses have the same one.
+fn if_same_author<'a>(function: syntax::Function<'_>, name: syntax::Ident<'a>) -> &'a str {
+    let first = function.clauses().get(0);
+    if name.origin() == first.map_or(syntax::Origin::Source, |it| it.keyword().origin()) {
+        name.as_str()
+    } else {
+        "_"
+    }
+}
+
+/// From a word, or `calling ` and the names of calls, each followed by a space.
+pub fn describe_allowance(text: &str) -> Term {
+    let Some(listed) = text.strip_prefix("calling ") else {
+        return word(text);
+    };
+
+    let (mut names, mut codes) = (Vec::new(), Vec::new());
+    for byte in listed.as_bytes() {
+        if *byte == b' ' {
+            names.push(list(codes));
+            codes = Vec::new();
+        } else {
+            codes.push(Term::Number(*byte as u64));
+        }
+    }
+    word("calling_rows").apply(list(names))
+}

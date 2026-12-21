@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What adequacy concludes of a program's runs. `Proofs/Claim.antt` derives the statement of
+-- `logic/guarantees` from it.
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Invocation, await_reply, on_world
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use NeverReturns
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use IsFair, MayHang, NeverHalts, Run, mover
+from RattleMachine.Machine use
+    Outcome, Starts, State, Step, StepBy, Steps, aborted, faulted, first_step, halted, has_returned,
+    is_asleep, no_steps, performs, returned, running, schedules, stopped, trace_of
+from RattleMachine.Thread use Caller, Thread, at_node
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleSep.Outside use Exchange, SystemRequest, calls_of
+from RattleTrees.Tree use op, root
+from RattleTriples.Fold use Allows, Fold, MayAbort, counts_as, may_deadlock
+from RattleTriples.Outside use Ending, ExitsAs, Outside, is_setback, only_events, with_result
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use Lift, inl, inr
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Guarantee {κ} : Type (κ + 1) where
+  pub fold : Fold
+  -- The calls that any code may make. They aren't logged.
+  pub is_free : SystemRequest → Bool
+  -- What the log may be.
+  pub Allowed : List Event → Type κ
+  pub outside : Outside
+  -- How the program may return or exit.
+  pub Final : Ending → List Exchange → Type κ
+  -- Whether `main` leaves behind only threads that end.
+  pub joins_all : Bool
+  -- Its proof starts `main` with no share. Nothing below depends on this.
+  pub retires_main : Bool
+
+abbrev pub IsPermitted {κ} : Guarantee {κ} → Outcome → (trace : List Event) → Type κ
+IsPermitted g (returned value) trace = g.Final (with_result value) (calls_of trace)
+IsPermitted g stopped trace = ExitsAs g.Final trace
+IsPermitted g (aborted kind) _ = Lift {0, κ} (MayAbort g.fold kind)
+IsPermitted g faulted _ = Lift {0, κ} ⊥
+
+-- ---- What a step does
+
+mod _ {program : Program} {threads : List Thread} {w : World} {me : ThreadId} where
+  abbrev pub own_setback :
+      {thread : Thread} {after : State} → Outside → StepBy program threads w me thread after → Bool
+  own_setback outside (performs request _ _ choice _ _ _) = is_setback outside request choice
+  own_setback _ _ = false
+
+abbrev pub sets_back :
+    {program : Program} {before after : State} → Outside → Step program before after → Bool
+sets_back outside (schedules _ _ _ _ _ _ step) = own_setback outside step
+sets_back _ _ = false
+
+-- ---- Fair runs
+
+abbrev pub Moves : {program : Program} → Run program → ThreadId → (time : ℕ) → Type 0
+Moves run t k = (thread : Thread) × (mover (run.step k) ≡ some (t, thread))
+
+-- The thread takes endlessly many steps.
+abbrev pub KeepsGoing : {program : Program} → Run program → ThreadId → Type 0
+KeepsGoing run t = (k : ℕ) → (j : ℕ) × k ≤ j × Moves run t j
+
+-- It waits for a reply that need never come.
+abbrev pub may_hang : Outside → MayHang
+may_hang outside (at_node (op (inl (on_world (await_reply call))) _) _) =
+    outside.may_hang call.request
+may_hang _ _ = false
+
+-- There are only finitely many setbacks.
+abbrev pub GoesQuiet : {program : Program} → Outside → Run program → Type 0
+GoesQuiet outside run =
+    (left : ℕ → ℕ) × ((k : ℕ)
+      → left k ≡ cond (sets_back outside (run.step k)) (suc (left (suc k))) (left (suc k)))
+
+pub record FairQuietRun (program : Program) (outside : Outside) (initial : State) : Type 0 where
+  pub run : Run program
+  pub starts : initial ≡ run.state 0
+  pub endless : NeverHalts run
+  pub fair : IsFair (may_hang outside) run
+  pub quiet : GoesQuiet outside run
+
+-- ---- Termination
+
+-- A run ends when `main` returns, whatever else is running.
+abbrev pub EndsFairly : Program → (outside : Outside) → State → Type 0
+EndsFairly program outside initial = ¬ (FairQuietRun program outside initial)
+
+-- On a run that lingers, `main` needn't end the program once it has returned.
+abbrev pub is_excused : Outside → (lingers : Bool) → MayHang
+is_excused outside lingers thread = (lingers && has_returned thread) || may_hang outside thread
+
+-- If `main`'s return didn't stop the others, each of them would return too.
+abbrev pub ThreadsReturn : Program → (outside : Outside) → State → Type 0
+ThreadsReturn program outside initial =
+    (run : Run program)
+    → initial ≡ run.state 0
+    → NeverHalts run
+    → IsFair (is_excused outside true) run
+    → GoesQuiet outside run
+    → (t : ThreadId) → ¬ (NeverReturns run t)
+
+abbrev pub thread_in : State → ThreadId → Option Thread
+thread_in (running threads _) t = get_elem? threads t
+thread_in (halted _ _) _ = none
+
+abbrev pub MainHasReturned : State → Type 0
+MainHasReturned (running threads w) =
+    (thread : Thread) × (get_elem? threads 0 ≡ some thread)
+    × (has_returned thread ≡ true)
+    × (is_asleep w 0 ≡ false)
+MainHasReturned (halted _ _) = ⊥
+
+-- The same, of the other threads, on a run on which `main` does return.
+abbrev pub OthersReturn : Program → (outside : Outside) → State → Type 0
+OthersReturn program outside initial =
+    (run : Run program)
+    → initial ≡ run.state 0
+    → NeverHalts run
+    → IsFair (is_excused outside true) run
+    → GoesQuiet outside run
+    → (k : ℕ) → MainHasReturned (run.state k)
+    → (t : ThreadId) → 0 < t
+    → ¬ (NeverReturns run t)
+
+-- ---- One call
+
+abbrev pub StaysInside :
+    {program : Program} → Run program → ThreadId → (since : ℕ) → Caller → List Caller → Type 0
+StaysInside run t since next callers =
+    (k : ℕ) (v : Value)
+    → since < k
+    → ¬ (thread_in (run.state k) t ≡ some (at_node (root (next v)) callers))
+
+-- On a fair, quiet run the call returns, or else the program ends, whatever its caller and the other
+-- threads claim.
+abbrev pub CallReturns : Program → (outside : Outside) → Invocation → (initial : State) → Type 0
+CallReturns program outside invocation initial =
+    (it : FairQuietRun program outside initial) (t : ThreadId) (since : ℕ) (next : Caller)
+    (callers : List Caller)
+    → mover (it.run.step since) ≡ some (t, at_node (op (inr invocation) next) callers)
+    → ¬ (StaysInside it.run t since next callers)
+
+-- ---- What a thread does
+
+abbrev pub IsWithin : Fold → Thread → Type 0
+IsWithin limit (at_node (op (inl o) _) _) = Allows limit (counts_as o)
+IsWithin _ _ = Unit {0}
+
+-- Each of these threads that is awake is about to do only what the fold allows.
+abbrev pub AreWithin : Fold → (these : ThreadId → Bool) → List Thread → World → Type 0
+AreWithin limit these threads w =
+    (u : ThreadId) (thread : Thread)
+    → these u ≡ true
+    → get_elem? threads u ≡ some thread
+    → is_asleep w u ≡ false
+    → ∥ IsWithin limit thread ∥₁
+
+mod _ {program : Program} where
+  -- These threads, and the thread that one of them starts in this step.
+  abbrev pub heirs_after :
+      {before after : State} → Step program before after → (ThreadId → Bool) → ThreadId → Bool
+  heirs_after (schedules threads _ me _ _ _ _) these u =
+      cond (eqb u (length threads)) (these me) (these u)
+  heirs_after _ these u = these u
+
+  abbrev pub heirs_along :
+      {before after : State} → Steps program before after → (ThreadId → Bool) → ThreadId → Bool
+  heirs_along (no_steps _) these = these
+  heirs_along (first_step step rest) these = heirs_along rest (heirs_after step these)
+
+  abbrev pub Throughout :
+      (State → Type 0) → {before after : State} → Steps program before after → Type 0
+  Throughout P (no_steps state) = P state
+  Throughout P {before} (first_step _ rest) = P before × Throughout P rest
+
+-- Thread t hasn't come back to `next`. If `next` starts with this same call, this fails at once, so
+-- `CallIsWithin` says nothing of that call.
+abbrev pub IsInside : ThreadId → Caller → List Caller → State → Type 0
+IsInside t next callers state =
+    (v : Value) → ¬ (thread_in state t ≡ some (at_node (root (next v)) callers))
+
+-- Until the call returns, its thread and those that it starts do only what the fold allows, on
+-- every run. This doesn't limit a thread that was already running, or a new thread after the
+-- return.
+abbrev pub CallIsWithin : Program → (limit : Fold) → Invocation → (initial : State) → Type 0
+CallIsWithin program limit invocation initial =
+    (threads later : List Thread) (w v : World) (t : ThreadId) (next : Caller)
+    (callers : List Caller)
+    → Steps program initial (running threads w)
+    → get_elem? threads t ≡ some (at_node (op (inr invocation) next) callers)
+    → is_asleep w t ≡ false
+    → (steps : Steps program (running threads w) (running later v))
+    → Throughout (IsInside t next callers) steps
+    → AreWithin limit (heirs_along steps (eqb t)) later v
+
+-- ---- The whole claim
+
+pub record Keeps {κ} (program : Program) (g : Guarantee {κ}) (initial : State) : Type κ where
+  pub outcome : (how : Outcome) (calls : List Event)
+      → Steps program initial (halted how calls)
+      → ∥ IsPermitted g how calls ∥₁
+  pub trace : (state : State)
+      → Steps program initial state
+      → ∥ g.Allowed (only_events (λ call. not (g.is_free call)) (trace_of state)) ∥₁
+  pub within : (threads : List Thread) (w : World)
+      → Steps program initial (running threads w)
+      → AreWithin g.fold (λ _. true) threads w
+  pub ends_fairly : may_deadlock g.fold ≡ false → EndsFairly program g.outside initial
+  pub others_return : g.joins_all ≡ true → OthersReturn program g.outside initial
+  pub threads_return :
+      may_deadlock g.fold ≡ false → g.joins_all ≡ true → ThreadsReturn program g.outside initial
+
+-- Wherever the loader puts the program.
+abbrev pub Guarantees {κ} : Program → (main : Invocation) → Guarantee {κ} → Type κ
+Guarantees program main g =
+    (initial : State) → Starts program main initial → Keeps program g initial

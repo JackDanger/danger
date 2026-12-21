@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- How the semantics encodes what a constant can be.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-suc, word_bytes-zero
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, from_list, in_range, overwrite
+from RattleLanguage.Layout use
+    Layout, has_overlaid_fields, if_small, is_overlaid, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Scalars use is_byte, maybe_uninit_layout, restricted
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, elements, encode_fields, encode_variant, field_range,
+    overlaid_layout
+from RattleLanguage.Options use all, bind, pair_up, repeat, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use TypeDefinition
+from RattleLanguage.Types use Concrete, Declarations, GenericArgs, array_of, instance_of, simd_of
+from RattleLanguage.Value use
+    Byte, Values, aggregate, any_bytes, byte, next_value, no_provenance, no_values, uninit
+from RattleMini.Data use as_elements, digits, number_in, spelled
+from RattleMiniProof.Encodings.Choosing use deeper_keeps
+from RattleMiniProof.Encodings.Leaves use is_own_type
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length
+from native.Nat use zero-div
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub length-digits : (count n : ℕ) → length (digits count n) ≡ count
+length-digits zero _ = refl
+length-digits (suc count) n = ap suc (length-digits count (n / 256))
+
+pub digits_are_bytes : (count n i : ℕ) → i < count → get_or (digits count n) i 0 ≡ word_bytes n i
+digits_are_bytes zero _ _ never = absurd (omega only never)
+digits_are_bytes (suc _) n zero _ = sym (word_bytes-zero n)
+digits_are_bytes (suc count) n (suc i) inside =
+    digits_are_bytes count (n / 256) i (omega only inside) ∙ sym (word_bytes-suc n i)
+
+pub paired :
+    {A B C : Type 0} (f : A → B → C) (left : List A) (right : List B) (index : ℕ) (a : A) (b : B)
+    → get_elem? left index ≡ some a
+    → get_elem? right index ≡ some b
+    → get_elem? (pair_up f left right) index ≡ some (f a b)
+paired f (_ ∷ _) (_ ∷ _) zero _ _ is_a is_b =
+    λ i. some (f (some-injective _ _ is_a i) (some-injective _ _ is_b i))
+paired f (_ ∷ left) (_ ∷ right) (suc index) a b is_a is_b = paired f left right index a b is_a is_b
+paired _ [] _ _ _ _ never _ = absurd (cc only never)
+paired _ (_ ∷ _) [] _ _ _ _ never = absurd (cc only never)
+
+pub traversed :
+    {A B : Type 0} (f : A → Option B) (list : List A) (results : List B) (index : ℕ) (a : A)
+    → traverse f list ≡ some results
+    → get_elem? list index ≡ some a
+    → (b : B) × (get_elem? results index ≡ some b) × (f a ≡ some b)
+traversed _ [] _ _ _ _ = λ never. absurd (cc only never)
+traversed {B} f (first ∷ rest) results index a gives =
+    let (own, is_own, more) = bind_found (f first) _ gives in
+    let (others, are_others, same) = bind_found (traverse f rest) _ more in
+    let Found = λ (i : ℕ) (all : List B). (b : B) × (get_elem? all i ≡ some b) × (f a ≡ some b) in
+    elim index as (λ i. get_elem? (first ∷ rest) i ≡ some a → Found i results) [
+      | zero ↦ λ is_a.
+          subst (Found 0) (some-injective _ _ same)
+            (own, refl, ap f (sym (some-injective _ _ is_a)) ∙ is_own)
+      | suc i ↦ λ is_a.
+          subst (Found (suc i)) (some-injective _ _ same)
+            (traversed f rest others i a are_others is_a)
+    ]
+
+none_initialized : (size i : ℕ) → from_list (repeat size uninit) i ≡ uninit
+none_initialized zero _ = refl
+none_initialized (suc _) zero = refl
+none_initialized (suc size) (suc i) = none_initialized size i
+
+all_blank :
+    (size : ℕ) → (length (repeat size uninit) ≡ size) × (all is_byte (repeat size uninit) ≡ true)
+all_blank zero = (refl, refl)
+all_blank (suc size) = (ap suc (all_blank size).0, (all_blank size).1)
+
+pub blank_encodes : (ty : Concrete) (inner : Layout)
+    → (maybe_uninit_layout ty inner).encode 0 (any_bytes ty (repeat inner.size uninit))
+      ≡ some (from_list (repeat inner.size uninit))
+blank_encodes ty inner =
+    let test : eqb (length (repeat inner.size uninit)) inner.size ≡ true =
+      grind_qf only (all_blank inner.size).0 in
+    rw (is_own_type ty, test, (all_blank inner.size).1)
+
+mod _ (Stands : Encoding) (plain : (n : ℕ) → Stands (byte n no_provenance) n)
+    (blank : (n : ℕ) → Stands uninit n) where
+  pub blank_stands : (size i n : ℕ) → Stands (from_list (repeat size uninit) i) n
+  blank_stands size i n = subst⁻¹ (λ it. Stands it n) (none_initialized size i) (blank n)
+
+  number_stands : (it : Byte) (n : ℕ) → number_in it ≡ some n → Stands it n
+  number_stands uninit n _ = blank n
+  number_stands (byte own no_provenance) _ same =
+      subst (Stands (byte own no_provenance)) (some-injective _ _ same) (plain own)
+  number_stands (byte _ _) _ never = absurd (cc only never)
+
+  pub is_spelled : (size : ℕ) (bytes : Bytes) (numbers : List ℕ)
+      → spelled size bytes ≡ some numbers
+      → (length numbers ≡ size) × ((i : ℕ) → i < size → Stands (bytes i) (get_or numbers i 0))
+  is_spelled zero _ _ found =
+      (ap length (sym (some-injective _ _ found)), λ _ never. absurd (omega only never))
+  is_spelled (suc size) bytes _ found =
+      let (first, is_first, more) = bind_found (number_in (bytes 0)) _ found in
+      let (rest, is_rest, same) = bind_found (spelled size λ i. bytes (suc i)) _ more in
+      let (has_length, each) = is_spelled size (λ i. bytes (suc i)) rest is_rest in
+      subst
+        (λ (all : List ℕ).
+          (length all ≡ suc size) × ((i : ℕ) → i < suc size → Stands (bytes i) (get_or all i 0)))
+        (some-injective _ _ same) (ap suc has_length,
+          elim [
+            | zero ↦ λ _. number_stands (bytes 0) first is_first
+            | suc i ↦ λ inside. each i (omega only inside)
+          ])
+
+  mod _ (actual : ℕ → ℕ) where
+    abbrev pub Fit : List Field → Values → Type 0
+    Fit [] no_values = Unit
+    Fit (field ∷ fields) (next_value value values) =
+        ((bytes : Bytes) × (field.layout.encode 0 value ≡ some bytes)
+          × ((i : ℕ) → i < field.layout.size → Stands (bytes i) (actual (field.offset + i))))
+        × Fit fields values
+    Fit _ _ = ⊥
+
+    pub fields_encode : (fields : List Field) (values : Values)
+        → Fit fields values
+        → (bytes : Bytes) × (encode_fields 0 fields values ≡ some bytes)
+          × ((i : ℕ) → Stands (bytes i) (actual i))
+    fields_encode [] no_values _ = (λ _. uninit, refl, λ i. blank (actual i))
+    fields_encode (field ∷ fields) (next_value value values) ((first, is_first, each), fit) =
+        let (rest, is_rest, others) = fields_encode fields values fit in
+        (overwrite (field_range field) first rest,
+          rw (zero-div (256 ^ field.offset), is_first, is_rest),
+          λ i.
+            by_test (in_range (field_range field) i)
+              (λ inside.
+                let same : field.offset + (i - field.offset) ≡ i = grind_qf only inside in
+                rw inside (rw same at (each (i - field.offset) (grind_qf only inside))))
+              λ outside. rw outside (others i))
+    fields_encode [] (next_value _ _) never = absurd never
+    fields_encode (_ ∷ _) no_values never = absurd never
+
+mod _ (declarations : Declarations) where
+  pub record IsRun (whole element : Concrete) (count : ℕ) (layout : Layout) : Type 0 where
+    pub inner : Layout
+    pub has_inner : layout_of declarations element ≡ some inner
+    pub size : layout.size ≡ count * inner.size
+    pub encodes : (values : Values) (bytes : Bytes)
+        → encode_fields 0 (elements inner 0 count) values ≡ some bytes
+        → layout.encode 0 (aggregate whole 0 values) ≡ some bytes
+
+  -- A union's layout is not its aggregate's.
+  of_shape : (ty : Concrete) (layout : Layout) (overlays : Bool) (found : Option Shape)
+      → overlays ≡ false
+      → bind
+          (bind found (if_small declarations))
+          (λ shape.
+            some
+              (cond overlays (overlaid_layout declarations.target ty shape)
+                (aggregate_layout declarations.target ty shape)))
+        ≡ some layout
+      → (shape : Shape) × (found ≡ some shape)
+        × (aggregate_layout declarations.target ty shape ≡ layout)
+  of_shape _ _ overlays found flat gives =
+      let plain = rw flat at gives in
+      let (small, is_small, same) = bind_found (bind found (if_small declarations)) _ plain in
+      let (shape, is_shape, fits) = bind_found found _ is_small in
+      let (_, is_it) = only_if_found _ shape fits in
+      (shape, is_shape, rw is_it (some-injective _ _ same))
+
+  pub is_run : (whole element : Concrete) (count : ℕ) (layout : Layout)
+      → as_elements whole ≡ some (element, count)
+      → layout_of declarations whole ≡ some layout
+      → IsRun whole element count layout
+  is_run (array_of own n) _ _ layout same found =
+      let depth = declarations.limits.max_type_depth in
+      let (shape, is_shape, is_layout) = of_shape (array_of own n) layout false _ refl found in
+      let (inner, has_inner, is_array) =
+        bind_found (layout_within declarations depth own) _ is_shape in
+      subst (λ (it : Concrete × ℕ). IsRun (array_of own n) it.0 it.1 layout)
+        (some-injective _ _ same)
+        (subst (IsRun (array_of own n) own n)
+          (ap (aggregate_layout declarations.target (array_of own n)) (some-injective _ _ is_array)
+            ∙ is_layout)
+          (record {
+            inner = inner;
+            has_inner = (deeper_keeps declarations depth own).keeps inner has_inner;
+            size = refl;
+            encodes = λ _ _ encoded. rw (is_own_type (array_of own n), encoded);
+          }))
+  is_run (simd_of own n) _ _ layout same found =
+      let depth = declarations.limits.max_type_depth in
+      let (shape, is_shape, is_layout) = of_shape (simd_of own n) layout false _ refl found in
+      let (inner, has_lane, is_array) = bind_found _ _ is_shape in
+      let (lane, is_lane, has_inner) = bind_found _ (layout_within declarations depth) has_lane in
+      let (_, is_own) = only_if_found _ own is_lane in
+      subst (λ (it : Concrete × ℕ). IsRun (simd_of own n) it.0 it.1 layout)
+        (some-injective _ _ same)
+        (subst (IsRun (simd_of own n) own n)
+          (ap (aggregate_layout declarations.target (simd_of own n)) (some-injective _ _ is_array)
+            ∙ is_layout)
+          (record {
+            inner = inner;
+            has_inner =
+                (deeper_keeps declarations depth own).keeps inner
+                  (ap (layout_within declarations depth) is_own ∙ has_inner);
+            size = refl;
+            encodes = λ _ _ encoded. rw (is_own_type (simd_of own n), encoded);
+          }))
+  is_run _ _ _ _ never _ = absurd (cc only never)
+
+  pub is_plain :
+      (id : ℕ) (arguments : GenericArgs) (definition : TypeDefinition) (layout : Layout)
+      (shape : Shape)
+      → declarations.types id ≡ some definition
+      → definition.repr.valid ≡ none
+      → is_overlaid definition.repr ≡ false
+      → layout_of declarations (instance_of id arguments) ≡ some layout
+      → shape_of declarations (instance_of id arguments) ≡ some shape
+      → (layout.size ≡ shape.size)
+        × ((variant : ℕ) (values : Values)
+            → layout.encode 0 (aggregate (instance_of id arguments) variant values)
+              ≡ encode_variant declarations.target
+                  (instance_of id arguments)
+                  shape 0 variant values)
+  is_plain id arguments definition layout shape is_defined is_free not_union found has_shape =
+      let ty = instance_of id arguments in
+      let (own, is_own, more) = bind_found (declarations.types id) _ found in
+      let (limited, is_limited, same) = bind_found _ _ more in
+      let (plain, is_plain, is_restricted) = bind_found _ _ is_limited in
+      let flat : has_overlaid_fields declarations ty ≡ false = rw is_defined not_union in
+      let (other, is_other, is_layout) =
+        of_shape ty plain (has_overlaid_fields declarations ty) _ flat is_plain in
+      let same_shape : other ≡ shape = some-injective _ _ (sym is_other ∙ has_shape) in
+      let no_bounds : own.repr.valid ≡ none =
+        ap (λ (it : TypeDefinition). it.repr.valid) (some-injective _ _ (sym is_own ∙ is_defined))
+        ∙ is_free in
+      let whole : aggregate_layout declarations.target ty shape ≡ limited =
+        ap (aggregate_layout declarations.target ty) (sym same_shape)
+        ∙ is_layout
+        ∙ ap (λ valid. restricted declarations.target valid plain) (sym no_bounds)
+        ∙ some-injective _ _ is_restricted in
+      let last = some-injective _ _ same in
+      (ap (λ (it : Layout). it.size) (sym last) ∙ ap (λ (it : Layout). it.size) (sym whole),
+        λ variant values.
+          ap (λ (it : Layout). it.encode 0 (aggregate ty variant values)) (sym last)
+          ∙ ap (λ (it : Layout). it.encode 0 (aggregate ty variant values)) (sym whole)
+          ∙ ap
+              (λ test.
+                cond test (encode_variant declarations.target ty shape 0 variant values) none)
+              (is_own_type ty))

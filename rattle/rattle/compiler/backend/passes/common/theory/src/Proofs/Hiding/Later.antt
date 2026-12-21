@@ -1,0 +1,308 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How two worlds that differ only in private blocks stand after a step.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDenotation.Operations use Request, on_memory, plain
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, find_static, free_thread_local, load, store
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use All, bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use BlockId, Byte, Pointer, no_provenance
+from RattleMachine.History use History
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.World use World, perform_plain
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, find_block, holds_static, is_stack, load_bytes,
+    pointer_into, store_bytes
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done, impossible, required, undefined, ◌>>=◌
+from RattleMemory.ThreadLocals use cleanup
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use Reply, memory_reply, no_reply
+from RattleMirOptimizer.Proofs.BlockIds.Statics use IsFixed, Placed, statics_are_fixed
+from RattleMirOptimizer.Proofs.Hiding.Fixed use fixed_operation
+from RattleMirOptimizer.Proofs.Hiding.Memories use
+    After, KeepsPrivate, SameButPrivate, any_load, in_target, same_find, same_operation
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    IsWithin, Known, KnowsBytes, KnowsMemoryOp, KnowsPointer, KnowsReply, ends_storage
+from RattleMirOptimizer.Proofs.Hiding.Tidy use Tidy
+from RattleMirOptimizer.Proofs.Lists use found_below
+from RattleMirOptimizer.Proofs.Programs.Histories use
+    Mirrors, both_done, mirrors_bind, source_undefined, target_impossible
+from RattleMirOptimizer.Proofs.Refinement.Relation use is_optional
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub with_memory : World → Memory → World
+with_memory world memory = record world { memory = memory }
+
+-- The second world has this memory, and both began with `known` and `before`.
+pub record Later (known : Known) (before : Memory) (target source : World) : Type 0 where
+  pub same_rest : source ≡ with_memory target source.memory
+  pub more : Known
+  pub within : IsWithin known more
+  pub only_new : (id : BlockId) → id < length before → more.has id ≡ known.has id
+  pub same : SameButPrivate more target.memory source.memory
+  pub keeps : KeepsPrivate known before source.memory
+  pub tidy : Tidy more target.history
+
+abbrev pub EndsBlock : Request → Type 0
+EndsBlock (plain o) = ends_storage o ≡ true
+EndsBlock _ = ⊥
+
+mod _ {known : Known} {target source : Memory} (same : SameButPrivate known target source) where
+  -- A test of a block that doesn't look at what it holds.
+  pub same_test : {A : Type 0} (id : BlockId) (f : Block → Option A)
+      → ((b : Block) (contents : ℕ → Byte) → f (record b { contents = contents }) ≡ f b)
+      → bind (get_elem? target id) f ≡ bind (get_elem? source id) f
+  same_test id f blind = by_blocks _ _ refl refl
+    where
+      by_blocks : (a b : Option Block)
+          → get_elem? target id ≡ a
+          → get_elem? source id ≡ b
+          → bind a f ≡ bind b f
+      by_blocks none none _ _ = refl
+      by_blocks (some a) (some b) p q = ap f (same.each id a b p q).0 ∙ blind b a.contents
+      by_blocks none (some b) p q =
+          let (new, r) = in_target same id b q in absurd (none-ne-some new (sym p ∙ r))
+      by_blocks (some a) none p q =
+          let (old, r) =
+            found_below source id (omega only (index_in_bounds target id a p, same.same_count)) in
+          absurd (none-ne-some old (sym q ∙ r))
+
+  abbrev pub unchanged : (w : World) (h : History)
+      → Tidy known h
+      → Later known source
+          (record w { memory = target; history = h })
+          (record w { memory = source; history = h })
+  unchanged _ _ tidy = record {
+    same_rest = refl;
+    more = known;
+    within = λ _ p. p;
+    only_new = λ _ _. refl;
+    same = same;
+    keeps = λ _ _ _ p. p;
+    tidy = tidy;
+  }
+
+  pub both_store : (chip : Target) (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+      → KnowsPointer known pointer × KnowsBytes known bytes
+      → Mirrors
+          (λ (a b : Memory). After chip same {A = Unit {0}} (λ _. no_reply) (tt, a) (tt, b))
+          (store_bytes target pointer size align bytes)
+          (store_bytes source pointer size align bytes)
+  both_store chip pointer size align bytes knows =
+      unwrapped _ _ (same_operation chip same (store pointer size align bytes) tt (inl knows))
+    where
+      unwrapped : {P : Unit {0} × Memory → Unit {0} × Memory → Type 0} (r r' : Result Memory)
+          → Mirrors P (r >>= λ it. done (tt, it)) (r' >>= λ it. done (tt, it))
+          → Mirrors (λ (a b : Memory). P (tt, a) (tt, b)) r r'
+      unwrapped _ undefined _ = source_undefined _
+      unwrapped impossible _ _ = target_impossible _
+      unwrapped (done a) (done b) (both_done _ _ it) = both_done a b it
+      unwrapped undefined (done _) never = elim never [ ]
+      unwrapped (done _) impossible never = elim never [ ]
+      unwrapped undefined impossible never = elim never [ ]
+
+abbrev pub later_still :
+    {known : Known} {m : Memory} {w v w' v' : World} (first : Later known m w v)
+    → Later first.more v.memory w' v'
+    → Later known m w' v'
+later_still {known} {m} {v} first second = record {
+  same_rest = second.same_rest;
+  more = second.more;
+  within = λ id p. second.within id (first.within id p);
+  only_new = λ id early. second.only_new id (remains id early _ refl) ∙ first.only_new id early;
+  same = second.same;
+  keeps = λ id contents p q.
+      second.keeps id contents (first.only_new id (index_in_bounds m id q.0 q.1) ∙ p)
+        (first.keeps id contents p q);
+  tidy = second.tidy;
+}
+  where
+    remains : (id : BlockId) → id < length m → (b : Bool) → known.has id ≡ b → id < length v.memory
+    remains id _ true p = first.same.exist id (first.within id p)
+    remains id early false p =
+        let (block, q) = found_below m id early in
+        let (kept, r, _) = first.keeps id block.contents p (block, q, refl) in
+        index_in_bounds v.memory id kept r
+
+abbrev pub Answer : {A : Type 0} → (A → Reply) → Known → Memory → A × World → A × World → Type 0
+Answer as_reply known m a b =
+    (a.0 ≡ b.0) × (it : Later known m a.1 b.1) × KnowsReply it.more (as_reply a.0)
+
+pub weaker : {A B : Type 0} {P Q : A → B → Type 0} {r : Result A} {r' : Result B}
+    → ((a : A) (b : B) → P a b → Q a b)
+    → Mirrors P r r'
+    → Mirrors Q r r'
+weaker _ (source_undefined _) = source_undefined _
+weaker _ (target_impossible _) = target_impossible _
+weaker f (both_done a b p) = both_done a b (f a b p)
+
+-- What also holds of the first alone.
+pub with_own :
+    {A B : Type 0} {P : A → B → Type 0} {Q : A → A → Type 0} {r : Result A} {r' : Result B}
+    → Mirrors P r r'
+    → Mirrors Q r r
+    → Mirrors (λ a b. P a b × Q a a) r r'
+with_own (source_undefined _) _ = source_undefined _
+with_own (target_impossible _) _ = target_impossible _
+with_own (both_done a b p) (both_done _ _ q) = both_done a b (p, q)
+
+pub after_answer :
+    {A C D : Type 0} {Q : C → D → Type 0} (as_reply : A → Reply) {known : Known} {m : Memory}
+    {r r' : Result (A × World)}
+    → Mirrors (Answer as_reply known m) r r'
+    → (f : A × World → Result C) (g : A × World → Result D)
+    → ((a : A) (w : World) (m' : Memory) (it : Later known m w (with_memory w m'))
+        → KnowsReply it.more (as_reply a)
+        → Mirrors Q (f (a, w)) (g (a, with_memory w m')))
+    → Mirrors Q (r >>= f) (r' >>= g)
+after_answer {Q} _ first f g next = mirrors_bind first f g λ a b (same, it, replied).
+    subst (λ x. Mirrors Q (f a) (g x)) (λ i. (same i, sym it.same_rest i))
+      (next a.0 a.1 b.1.memory
+        (record {
+          same_rest = refl;
+          more = it.more;
+          within = it.within;
+          only_new = it.only_new;
+          same = it.same;
+          keeps = it.keeps;
+          tidy = it.tidy;
+        })
+        replied)
+
+mod _ {known : Known} {target source : Memory} (same : SameButPrivate known target source) where
+  pub same_cleanup : (me id : ℕ) (o : MemoryOp)
+      → bind (get_elem? target id) (cleanup me id) ≡ some o
+      → (bind (get_elem? source id) (cleanup me id) ≡ some o) × KnowsMemoryOp known o
+  same_cleanup me id o p =
+      let also = sym (same_test same id (cleanup me id) λ _ _. refl) ∙ p in
+      let (block, found, cleans) = bind_found (get_elem? source id) (cleanup me id) also in
+      let (new, has_new) = in_target same id block found in
+      (also, by_kind block block.kind ((same.each id new block has_new found).2) cleans)
+    where
+      by_kind : (b : Block) (kind : BlockKind)
+          → (known.has id ≡ false → (is_stack kind ≡ true) × (b.exposed ≡ false))
+          → cleanup me id (record b { kind = kind }) ≡ some o
+          → KnowsMemoryOp known o
+      by_kind b (BlockKind.thread_local _ owner) private q =
+          let has : known.has id ≡ true = grind_qf only private in
+          subst (KnowsMemoryOp known)
+            (only_if_found (eqb owner me && b.live)
+              (free_thread_local (pointer_into id b.addresses.start) b.addresses.size) q).1
+            has
+      by_kind _ _ _ never = absurd (none-ne-some o never)
+
+  pub optional_is_known :
+      (chip : Target) (me : ℕ) (w : World) (o : MemoryOp) (choice : MemoryChoice o)
+      (result : MemoryAnswer o × World)
+      → w.memory ≡ source
+      → is_optional (on_memory o) ≡ true
+      → KnowsMemoryOp known o
+      → perform_plain chip me o choice w ≡ done result
+      → KnowsReply known (memory_reply o result.0)
+  optional_is_known chip me w (load pointer size align) _ result is _ named performed =
+      any_load chip same pointer size align result.0 named
+        (ap (λ it. load_bytes it pointer size align) (sym is) ∙ by_load _ _ performed)
+    where
+      by_load : (r : Result Bytes) (h : Result History)
+          → (do
+            it ← ◌>>=◌ {B = Bytes × Memory} r λ bytes. done (bytes, w.memory)
+            history ← h
+            done (it.0, record w { memory = it.1; history = history }))
+            ≡ done result
+          → r ≡ done result.0
+      by_load (done bytes) (done _) p =
+          λ i. elim (p i) as (λ _. Result Bytes) [ done it ↦ done it.0 | _ ↦ done bytes ]
+      by_load (done _) undefined never = cc
+      by_load (done _) impossible never = cc
+      by_load undefined _ never = cc
+      by_load impossible _ never = cc
+  optional_is_known _ _ w (find_static id) _ result is _ _ performed =
+      by_found _
+        (λ it p.
+          (same_find same (holds_static id) (λ _ _. refl) not_on_stack).1 it
+            (ap (find_block (holds_static id) 0) (sym is) ∙ p))
+        performed
+    where
+      not_on_stack :
+          (b : Block) → is_stack b.kind ≡ true → b.exposed ≡ false → holds_static id b ≡ false
+      not_on_stack b p _ = by_kind b.kind p
+        where
+          by_kind : (kind : BlockKind)
+              → is_stack kind ≡ true
+              → holds_static id (record b { kind = kind }) ≡ false
+          by_kind BlockKind.stack _ = refl
+          by_kind _ never = absurd (false≢true never)
+
+      by_found : (found : Option (BlockId × Block))
+          → ((it : BlockId × Block) → found ≡ some it → known.has it.0 ≡ true)
+          → (do
+            it ←
+                ◌>>=◌ {B = Pointer × Memory}
+                  (required found)
+                  λ one. done (pointer_into one.0 one.1.addresses.start, w.memory)
+            done (it.0, record w { memory = it.1 }))
+            ≡ done result
+          → KnowsPointer known result.0
+      by_found (some it) has p =
+          let own = pointer_into it.0 it.1.addresses.start in
+          subst (KnowsPointer known) (λ i. elim (p i) as (λ _. Pointer) [ done x ↦ x.0 | _ ↦ own ])
+            (has it refl)
+      by_found none _ never = cc
+  optional_is_known _ _ _ _ _ _ _ never _ _ = absurd (false≢true never)
+
+pub at_first :
+    (program : Program) (placement : Placement program.declarations.target) (memory : Memory)
+    → initial_memory program placement ≡ done memory
+    → (known : Known) × SameButPrivate known memory memory
+at_first program placement memory p =
+    let placed : Placed program placement (length program.statics) memory =
+      subst (λ it. IfDone it (Placed program placement (length program.statics))) p
+        (statics_are_fixed program placement) in
+    (known,
+      record {
+        same_count = refl;
+        exist = λ id q. omega only (known.is_below id q, placed.0);
+        each = λ id new old q r.
+            let equal = some-injective new old (sym q ∙ r) in
+            let has : known.has id ≡ true =
+              grind_qf only (index_in_bounds memory id old r, placed.0) in
+            (λ i. record (equal i) { contents = new.contents }, λ _. equal,
+              λ never. absurd (false≢true (sym never ∙ has)),
+              λ _. is_known old (element memory id old placed.1 r));
+      })
+  where
+    known : Known
+    known = record {
+      has = λ id. ltb id (length program.statics);
+      bound = length program.statics;
+      is_below = λ _ q. grind_qf only q;
+      stored = none;
+    }
+
+    element : (blocks : Memory) (id : ℕ) (it : Block)
+        → All (IsFixed program placement) blocks
+        → get_elem? blocks id ≡ some it
+        → IsFixed program placement it
+    element [] _ it _ never = absurd (none-ne-some it never)
+    element (first ∷ _) zero it each q =
+        subst (IsFixed program placement) (some-injective first it q) each.0
+    element (_ ∷ rest) (suc id) it each q = element rest id it each.1 q
+
+    is_known : (it : Block) → IsFixed program placement it → KnowsBytes known it.contents
+    is_known it fixed =
+        let nowhere : Pointer = record { address = 0; provenance = no_provenance } in
+        (fixed_operation known (inl (on_memory (store nowhere 0 0 it.contents))) λ f apart fixes.
+          (ap (λ bytes. inl (on_memory (store nowhere 0 0 bytes)))
+              (fixed f apart λ n early. fixes n (grind_qf only early)),
+            tt)).1

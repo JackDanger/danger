@@ -1,0 +1,458 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for Carries: what moves lanes between words and between widths, and what a load gives.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use Doubles, lane, per, result
+from Rattle.lanes_theory.specs.Lemmas.Moving use
+    lane-Narrow, lane-Pack, lane_pack_signed, lane_zip_high, lane_zip_low, near_signed_fits,
+    near_unsigned_fits, pair, widen_high, widen_low
+from Rattle.lanes_theory.specs.Lemmas.Words use cut-cut
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Addr, LaneOp, Reg-Type as Reg, VectorOp
+from Rattle.vector_theory.specs.Carries use Carries, Group, word_of
+from Rattle.vector_theory.specs.Lemmas.Folding.Sums use index_below
+from Rattle.vector_theory.specs.Lemmas.Memory use Along, load_word
+from Rattle.vector_theory.specs.Turns use Files, Loop, Painted, Ran, loads
+from Rattle.vector_theory.specs.Way use Way, turn_of
+from Rattle.wide_run.specs.Run use Floats, Mem, load
+from RattleLemmas.Lanes use saturate_signed, saturate_unsigned
+from RattleLemmas.Proofs.Tests use Passes-eqb_self, eq_of_Passes-eqb
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits, bytes
+from RattleLemmas.Words use sign_extend, truncate
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb
+from native.Decide use dec_lt
+from native.List use get_elem?
+from native.Nat use
+    add-mul, lt_of_lt_of_le, mod-eq_of_lt, mod-lt, mul-le-mul_right, mul_assoc, mul_left_comm,
+    one-mul, suc-mul
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+whole_word : (q n words : ℕ) → q < words → q * n + n ≤ words * n
+whole_word q n words l =
+    let full : suc q * n ≤ words * n = mul-le-mul_right n l in
+    let spread : suc q * n ≡ q * n + n = suc-mul q n in omega
+
+word_below : (q i n words : ℕ) → q * n + i < words * n → q < words
+word_below q i n words h = elim (dec_lt q words) [
+  | yes few ↦ few
+  | no many ↦ let more : words * n ≤ q * n = mul-le-mul_right n omega in absurd omega
+]
+
+even_index : (q m n i : ℕ) → 2 * m ≡ n → (2 * q) * m + i ≡ q * n + i
+even_index q m n i e = rw (sym e) (omega (mul_assoc 2 q m, mul_left_comm q 2 m))
+
+odd_index : (q m n i : ℕ) → 2 * m ≡ n → (2 * q + 1) * m + i ≡ q * n + (m + i)
+odd_index q m n i e =
+    rw (sym e) (omega (mul_assoc 2 q m, mul_left_comm q 2 m, add-mul (2 * q) 1 m, one-mul m))
+
+two_ways : (n : ℕ) → (n ≡ 2 * (n / 2)) ⊎ (n ≡ 2 * (n / 2) + 1)
+two_ways n = elim (dec_lt (n % 2) 1) [ yes even ↦ inl omega | no odd ↦ inr omega ]
+
+-- a lane of w bits is left as it is at twice the width
+wider : (w u : Width) (y : ℕ)
+    → Doubles w u
+    → truncate (width u) (truncate (width w) y) ≡ truncate (width w) y
+wider w u y d =
+    let whole = (pair w u d).whole in
+    mod-eq_of_lt
+      (lt_of_lt_of_le (mod-lt y (two-pow-pos (bits (width w)))) (two-pow-le-two-pow _ _ omega))
+
+narrower : (w u : Width) (y : ℕ)
+    → Doubles w u
+    → truncate (width w) (truncate (width u) y) ≡ truncate (width w) y
+narrower w u y d =
+    let whole = (pair w u d).whole in cut-cut y (bits (width u)) (bits (width w)) omega
+
+mod _ (k : ℕ) (φ : Floats) (ρ ρ' : Regs) where
+  -- words 2q and 2q + 1 of d are what the two operations made of word q of a and of b
+  abbrev pub Zipped : Group → Width → Group → (ℕ → ℕ) → Type 0
+  Zipped d w a other =
+      (q : ℕ)
+      → q * per w < k
+      → (ρ' (word_of d (2 * q))
+          ≡ result φ (LaneOp.Vector VectorOp.ZipLow) w (ρ (word_of a q)) (other q))
+        × (ρ' (word_of d (2 * q + 1))
+            ≡ result φ (LaneOp.Vector VectorOp.ZipHigh) w (ρ (word_of a q)) (other q))
+
+  widened_even : (d a : Group) (f : ℕ → ℕ) (q i : ℕ)
+      → Doubles a.w d.w
+      → Zipped d a.w a (λ q. 0)
+      → Carries k ρ a f
+      → i < per d.w
+      → (2 * q) * per d.w + i < k
+      → lane d.w (ρ' (word_of d (2 * q))) i
+        ≡ truncate (width d.w) (truncate (width a.w) (f ((2 * q) * per d.w + i)))
+  widened_even d a f q i dbl zips carried small l =
+      let w = a.w in
+      let u = d.w in
+      let double = (pair w u dbl).lanes_double in
+      let index = even_index q (per u) (per w) i double in
+      let below : q * per w + i < k = rw index at l in
+      rw (zips q omega).0 (
+        widen_low φ w u (ρ (word_of a q)) i dbl small
+        ∙ carried q i omega below
+        ∙ ap (λ (n : ℕ). truncate (width w) (f n)) (sym index)
+        ∙ sym (wider w u _ dbl))
+
+  widened_odd : (d a : Group) (f : ℕ → ℕ) (q i : ℕ)
+      → Doubles a.w d.w
+      → Zipped d a.w a (λ q. 0)
+      → Carries k ρ a f
+      → i < per d.w
+      → (2 * q + 1) * per d.w + i < k
+      → lane d.w (ρ' (word_of d (2 * q + 1))) i
+        ≡ truncate (width d.w) (truncate (width a.w) (f ((2 * q + 1) * per d.w + i)))
+  widened_odd d a f q i dbl zips carried small l =
+      let w = a.w in
+      let u = d.w in
+      let double = (pair w u dbl).lanes_double in
+      let index = odd_index q (per u) (per w) i double in
+      let below : q * per w + (per u + i) < k = rw index at l in
+      rw (zips q omega).1 (
+        widen_high φ w u (ρ (word_of a q)) i dbl small
+        ∙ carried q (per u + i) omega below
+        ∙ ap (λ (n : ℕ). truncate (width w) (f n)) (sym index)
+        ∙ sym (wider w u _ dbl))
+
+  -- d holds a's lanes at twice the width
+  pub Carries-widened : (d a : Group) (f : ℕ → ℕ)
+      → Doubles a.w d.w
+      → Zipped d a.w a (λ q. 0)
+      → Carries k ρ a f
+      → Carries k ρ' d λ j. truncate (width a.w) (f j)
+  Carries-widened d a f dbl zips carried = λ n i small l.
+      let at = λ (m : ℕ).
+        lane d.w (ρ' (word_of d m)) i
+        ≡ truncate (width d.w) (truncate (width a.w) (f (m * per d.w + i))) in
+      let below = λ (m : ℕ). m * per d.w + i < k in
+      elim (two_ways n) [
+        | inl even ↦
+            subst at (sym even)
+              (widened_even d a f (n / 2) i dbl zips carried small (subst below even l))
+        | inr odd ↦
+            subst at (sym odd)
+              (widened_odd d a f (n / 2) i dbl zips carried small (subst below odd l))
+      ]
+
+  -- word q of d is the operation on words 2q and 2q + 1 of a
+  abbrev pub Narrowed : Group → LaneOp → Group → Type 0
+  Narrowed d op a =
+      (q : ℕ)
+      → q * per d.w < k
+      → ρ' (word_of d q) ≡ result φ op d.w (ρ (word_of a (2 * q))) (ρ (word_of a (2 * q + 1)))
+
+  pub narrowing : (op : LaneOp) (h : ℕ → ℕ) (d a : Group) (f g : ℕ → ℕ)
+      → Doubles d.w a.w
+      → ((x y i : ℕ)
+          → i < per a.w
+          → (lane d.w (result φ op d.w x y) i ≡ truncate (width d.w) (h (lane a.w x i)))
+            × (lane d.w (result φ op d.w x y) (per a.w + i)
+                ≡ truncate (width d.w) (h (lane a.w y i))))
+      → ((j : ℕ)
+          → j < k
+          → truncate (width d.w) (h (truncate (width a.w) (g j))) ≡ truncate (width d.w) (f j))
+      → Narrowed d op a
+      → Carries k ρ a g
+      → Carries k ρ' d f
+  narrowing op h d a f g dbl lanes fits got carried = λ q i small l.
+      let w = d.w in
+      let u = a.w in
+      let m = per u in
+      let n = per w in
+      let double = (pair w u dbl).lanes_double in
+      let x = ρ (word_of a (2 * q)) in
+      let y = ρ (word_of a (2 * q + 1)) in
+      let r = result φ op w x y in
+      rw (got q omega) (elim (dec_lt i m) [
+        | yes low ↦
+            let index = even_index q m n i double in
+            let below : (2 * q) * m + i < k = rw index l in
+            (lanes x y i low).0
+            ∙ ap (λ (v : ℕ). truncate (width w) (h v)) (carried (2 * q) i low below)
+            ∙ fits ((2 * q) * m + i) below
+            ∙ ap (λ (t : ℕ). truncate (width w) (f t)) index
+        | no high ↦
+            let t = i - m in
+            let back : m + t ≡ i = omega in
+            let inside : t < m = omega in
+            let index = odd_index q m n t double in
+            let below : (2 * q + 1) * m + t < k = rw (index, back) l in
+            let at : lane w r (m + t) ≡ truncate (width w) (f (q * n + (m + t))) =
+              (lanes x y t inside).1
+              ∙ ap (λ (v : ℕ). truncate (width w) (h v)) (carried (2 * q + 1) t inside below)
+              ∙ fits ((2 * q + 1) * m + t) below
+              ∙ ap (λ (c : ℕ). truncate (width w) (f c)) index in
+            subst (λ (c : ℕ). lane w r c ≡ truncate (width w) (f (q * n + c))) back at
+      ])
+
+  pub Carries-Narrowed : (d a : Group) (f : ℕ → ℕ)
+      → Doubles d.w a.w
+      → Narrowed d (LaneOp.Vector VectorOp.Narrow) a
+      → Carries k ρ a f
+      → Carries k ρ' d f
+  Carries-Narrowed d a f dbl =
+      narrowing (LaneOp.Vector VectorOp.Narrow) (λ x. x) d a f f dbl
+        (λ x y i small. lane-Narrow φ d.w a.w x y i dbl small) λ j l. narrower d.w a.w (f j) dbl
+
+  -- a lane that fits the narrower width passes unchanged
+  pub Carries-packed : (d a : Group) (f : ℕ → ℕ)
+      → Doubles d.w a.w
+      → ((j : ℕ) → j < k → truncate (width a.w) (f j) < 2 ^ bits (width d.w))
+      → Narrowed d (LaneOp.Vector VectorOp.Pack) a
+      → Carries k ρ a f
+      → Carries k ρ' d f
+  Carries-packed d a f dbl small =
+      let v = width d.w in
+      narrowing (LaneOp.Vector VectorOp.Pack) (saturate_unsigned v) d a f f dbl
+        (λ x y i h. lane-Pack φ d.w a.w x y i dbl h)
+        λ j l.
+          ap (truncate v) (near_unsigned_fits d.w (truncate (width a.w) (f j)) (small j l))
+          ∙ narrower d.w a.w (f j) dbl
+
+  -- lanes whose sign a shift up and back down has extended, packed with saturation
+  pub Carries-packed_signed : (d a : Group) (f h : ℕ → ℕ)
+      → Doubles d.w a.w
+      → ((j : ℕ)
+          → j < k
+          → truncate (width a.w) (h j)
+            ≡ sign_extend (width d.w) (width a.w) (truncate (width d.w) (f j)))
+      → Narrowed d (LaneOp.Vector VectorOp.PackSigned) a
+      → Carries k ρ a h
+      → Carries k ρ' d f
+  Carries-packed_signed d a f h dbl signed =
+      let v = width d.w in
+      narrowing (LaneOp.Vector VectorOp.PackSigned) (saturate_signed v) d a f h dbl
+        (λ x y i small. lane_pack_signed φ d.w a.w x y i dbl small)
+        λ j l.
+          rw (signed j l, sym (pair d.w a.w dbl).twin)
+            (near_signed_fits d.w (truncate v (f j)) (mod-lt (f j) (two-pow-pos (bits v))))
+
+  -- the lanes of word n of d, where d holds the lanes of a and b in turn
+  zipped_even : (d a b : Group) (f g : ℕ → ℕ) (u : Width) (q i : ℕ)
+      → Doubles d.w u
+      → a.w ≡ d.w
+      → b.w ≡ d.w
+      → Zipped d d.w a (λ q. ρ (word_of b q))
+      → Carries k ρ a f
+      → Carries k ρ b g
+      → i < per u
+      → (2 * q) * per u + i < k
+      → (lane d.w (ρ' (word_of d (2 * q))) (2 * i) ≡ truncate (width d.w) (f ((2 * q) * per u + i)))
+        × (lane d.w (ρ' (word_of d (2 * q))) (2 * i + 1)
+            ≡ truncate (width d.w) (g ((2 * q) * per u + i)))
+  zipped_even d a b f g u q i dbl same_a same_b zips carried_a carried_b small l =
+      let w = d.w in
+      let at_a = rw same_a at carried_a in
+      let at_b = rw same_b at carried_b in
+      let double = (pair w u dbl).lanes_double in
+      let index = even_index q (per u) (per w) i double in
+      let below : q * per w + i < k = rw index at l in
+      let (low, high) = lane_zip_low φ w u (ρ (word_of a q)) (ρ (word_of b q)) i dbl small in
+      rw ((zips q omega).0, index) (low ∙ at_a q i omega below, high ∙ at_b q i omega below)
+
+  Zipped-odd : (d a b : Group) (f g : ℕ → ℕ) (u : Width) (q i : ℕ)
+      → Doubles d.w u
+      → a.w ≡ d.w
+      → b.w ≡ d.w
+      → Zipped d d.w a (λ q. ρ (word_of b q))
+      → Carries k ρ a f
+      → Carries k ρ b g
+      → i < per u
+      → (2 * q + 1) * per u + i < k
+      → (lane d.w (ρ' (word_of d (2 * q + 1))) (2 * i)
+          ≡ truncate (width d.w) (f ((2 * q + 1) * per u + i)))
+        × (lane d.w (ρ' (word_of d (2 * q + 1))) (2 * i + 1)
+            ≡ truncate (width d.w) (g ((2 * q + 1) * per u + i)))
+  Zipped-odd d a b f g u q i dbl same_a same_b zips carried_a carried_b small l =
+      let w = d.w in
+      let at_a = rw same_a at carried_a in
+      let at_b = rw same_b at carried_b in
+      let double = (pair w u dbl).lanes_double in
+      let index = odd_index q (per u) (per w) i double in
+      let below : q * per w + (per u + i) < k = rw index at l in
+      let (low, high) = lane_zip_high φ w u (ρ (word_of a q)) (ρ (word_of b q)) i dbl small in
+      rw ((zips q omega).1, index)
+        (low ∙ at_a q (per u + i) omega below, high ∙ at_b q (per u + i) omega below)
+
+  zipped_at : (d a b : Group) (f g : ℕ → ℕ) (u : Width) (n i : ℕ)
+      → Doubles d.w u
+      → a.w ≡ d.w
+      → b.w ≡ d.w
+      → Zipped d d.w a (λ q. ρ (word_of b q))
+      → Carries k ρ a f
+      → Carries k ρ b g
+      → i < per u
+      → n * per u + i < k
+      → (lane d.w (ρ' (word_of d n)) (2 * i) ≡ truncate (width d.w) (f (n * per u + i)))
+        × (lane d.w (ρ' (word_of d n)) (2 * i + 1) ≡ truncate (width d.w) (g (n * per u + i)))
+  zipped_at d a b f g u n i dbl same_a same_b zips carried_a carried_b small l =
+      let w = d.w in
+      let at = λ (m : ℕ).
+        (lane w (ρ' (word_of d m)) (2 * i) ≡ truncate (width w) (f (m * per u + i)))
+        × (lane w (ρ' (word_of d m)) (2 * i + 1) ≡ truncate (width w) (g (m * per u + i))) in
+      let below = λ (m : ℕ). m * per u + i < k in
+      elim (two_ways n) [
+        | inl even ↦ subst at (sym even) (
+            zipped_even d a b f g u (n / 2) i dbl same_a same_b zips carried_a carried_b small
+              (subst below even l))
+        | inr odd ↦ subst at (sym odd) (
+            Zipped-odd d a b f g u (n / 2) i dbl same_a same_b zips carried_a carried_b small
+              (subst below odd l))
+      ]
+
+  -- word 2q of d has h of the low lanes of word q of a and b, and word 2q + 1 of the high lanes
+  pub parted_lanes : (d a b : Group) (f g : ℕ → ℕ) (h : ℕ → ℕ → ℕ)
+      → Doubles a.w d.w
+      → a.w ≡ b.w
+      → ((q i : ℕ)
+          → q * per a.w < k
+          → i < per d.w
+          → (lane d.w (ρ' (word_of d (2 * q))) i
+              ≡ truncate
+                  (width d.w)
+                  (h (lane a.w (ρ (word_of a q)) i) (lane a.w (ρ (word_of b q)) i)))
+            × (lane d.w (ρ' (word_of d (2 * q + 1))) i
+                ≡ truncate (width d.w) (
+                    h
+                      (lane a.w (ρ (word_of a q)) (per d.w + i))
+                      (lane a.w (ρ (word_of b q)) (per d.w + i)))))
+      → Carries k ρ a f
+      → Carries k ρ b g
+      → Carries k ρ' d λ j. h (truncate (width a.w) (f j)) (truncate (width a.w) (g j))
+  parted_lanes d a b f g h dbl same each carried_a carried_b n i small l =
+      let w = a.w in
+      let u = d.w in
+      let m = per u in
+      let at_b = rw (sym same) at carried_b in
+      let double : 2 * m ≡ per w = (pair w u dbl).lanes_double in
+      let at = λ (x : ℕ).
+        lane u (ρ' (word_of d x)) i
+        ≡ truncate (width u)
+            (h (truncate (width w) (f (x * m + i))) (truncate (width w) (g (x * m + i)))) in
+      let below = λ (x : ℕ). x * m + i < k in
+      elim (two_ways n) [
+        | inl even ↦
+            let q = n / 2 in
+            let index = even_index q m (per w) i double in
+            let inside : q * per w + i < k = rw index at (subst below even l) in
+            subst at (sym even) (
+              rw index (
+                (each q i omega small).0
+                ∙ ap₂ (λ (x y : ℕ). truncate (width u) (h x y)) (carried_a q i omega inside)
+                    (at_b q i omega inside)))
+        | inr odd ↦
+            let q = n / 2 in
+            let index = odd_index q m (per w) i double in
+            let inside : q * per w + (m + i) < k = rw index at (subst below odd l) in
+            subst at (sym odd) (
+              rw index (
+                (each q i omega small).1
+                ∙ ap₂ (λ (x y : ℕ). truncate (width u) (h x y)) (carried_a q (m + i) omega inside)
+                    (at_b q (m + i) omega inside)))
+      ]
+
+  -- words of d hold the lanes of a and b in turn: what `IsStore-both` asks
+  pub in_turns : (d a b : Group) (f g : ℕ → ℕ) (u : Width) (words : ℕ)
+      → Doubles d.w u
+      → a.w ≡ d.w
+      → b.w ≡ d.w
+      → words * per d.w ≡ 2 * k
+      → Zipped d d.w a (λ q. ρ (word_of b q))
+      → Carries k ρ a f
+      → Carries k ρ b g
+      → (n i j : ℕ) → n < words
+      → i < per d.w
+      → (n * per d.w + i ≡ 2 * j → lane d.w (ρ' (word_of d n)) i ≡ truncate (width d.w) (f j))
+        × (n * per d.w + i ≡ 2 * j + 1 → lane d.w (ρ' (word_of d n)) i ≡ truncate (width d.w) (g j))
+  in_turns d a b f g u words dbl same_a same_b count zips carried_a carried_b n i j few small =
+      let w = d.w in
+      let m = per u in
+      let double : 2 * m ≡ per w = (pair w u dbl).lanes_double in
+      let doubled : n * per w ≡ 2 * (n * m) = rw (sym double) (mul_left_comm n 2 m) in
+      let total : n * per w + i < 2 * k = rw count at (index_below n i (per w) words few small) in
+      let t = i / 2 in
+      let lanes = λ (below : n * m + t < k).
+        zipped_at d a b f g u n t dbl same_a same_b zips carried_a carried_b omega below in
+      (λ even.
+          let at_i : 2 * t ≡ i = omega in
+          let at_j : n * m + t ≡ j = omega in
+          subst (λ (c : ℕ). lane w (ρ' (word_of d n)) c ≡ truncate (width w) (f j)) at_i
+            ((lanes omega).0 ∙ ap (λ (c : ℕ). truncate (width w) (f c)) at_j),
+        λ odd.
+          let at_i : 2 * t + 1 ≡ i = omega in
+          let at_j : n * m + t ≡ j = omega in
+          subst (λ (c : ℕ). lane w (ρ' (word_of d n)) c ≡ truncate (width w) (g j)) at_i
+            ((lanes omega).1 ∙ ap (λ (c : ℕ). truncate (width w) (g c)) at_j))
+
+-- the words of g, read as lanes of w
+abbrev pub at_lanes : Group → Width → Group
+at_lanes g w = record { first = g.first; step = g.step; w = w }
+
+-- two series, lane by lane
+abbrev pub in_turn : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ
+in_turn f g x = cond (eqb (x % 2) 0) (f (x / 2)) (g (x / 2))
+
+pub pick_turn : (f g : ℕ → ℕ) (x : ℕ)
+    → ((x % 2 ≡ 0) × (in_turn f g x ≡ f (x / 2))) ⊎ ((x % 2 ≡ 1) × (in_turn f g x ≡ g (x / 2)))
+pick_turn f g x = on (eqb (x % 2) 0) refl
+  where
+    on : (t : Bool)
+        → eqb (x % 2) 0 ≡ t
+        → ((x % 2 ≡ 0) × (in_turn f g x ≡ f (x / 2))) ⊎ ((x % 2 ≡ 1) × (in_turn f g x ≡ g (x / 2)))
+    on true e = inl (eq_of_Passes-eqb _ _ (rw e tt), rw e refl)
+    on false e = elim (dec_lt (x % 2) 1) [
+      | yes low ↦
+          let zero : x % 2 ≡ 0 = omega in absurd (subst Passes (rw zero at e) (Passes-eqb_self 0))
+      | no high ↦ inr (omega, rw e refl)
+    ]
+
+mod _ (k : ℕ) (φ : Floats) (ρ ρ' : Regs) where
+  -- lanes of w, zipped, hold twice as many lanes
+  pub Carries-in_turn : (d a b : Group) (w u : Width) (f g : ℕ → ℕ) (words : ℕ)
+      → Doubles w u
+      → words * per w ≡ 2 * k
+      → Zipped k φ ρ ρ' (at_lanes d w) w (at_lanes a w) (λ q. ρ (word_of b q))
+      → Carries k ρ (at_lanes a w) f
+      → Carries k ρ (at_lanes b w) g
+      → Carries (2 * k) ρ' (at_lanes d w) (in_turn f g)
+  Carries-in_turn d a b w u f g words dbl count zips carried_a carried_b q i small l =
+      let few : q < words = word_below q i (per w) words (rw count l) in
+      let x = q * per w + i in
+      let j = x / 2 in
+      let (at_even, at_odd) =
+        in_turns k φ ρ ρ' (at_lanes d w) (at_lanes a w) (at_lanes b w) f g u words dbl refl refl
+          count zips carried_a carried_b q i j few small in
+      elim (pick_turn f g x) [
+        | inl (even, is) ↦ rw is (at_even omega)
+        | inr (odd, is) ↦ rw is (at_odd omega)
+      ]
+
+-- the words that a row's loads fill
+mod _ (l : Loop) (area : ℕ) (m₀ : Mem) (k : ℕ) (F : Files) (ran : Ran l area m₀ k F) where
+  pub Carries-loaded :
+      (way : Way) (t u : ℕ) (d : Reg) (a : Addr) (base : ℕ) (n : Mem) (words : ℕ) (ρ : Regs)
+      (g : Group)
+      → get_elem? l.rows t ≡ some (loads g.w d a)
+      → u ≤ t
+      → Painted l area m₀ k F u n
+      → Along l area m₀ k F ran way a base (bytes (width g.w))
+      → words * per g.w ≡ k
+      → ((q : ℕ) → q < words → load n 8 (base + 8 * q) ≡ some (ρ (word_of g q)))
+      → Carries k ρ g λ j. F (suc (turn_of way k j)) d.id
+  Carries-loaded way t u d a base n words ρ g row before painted along count filled =
+      λ q i small below.
+        let w = g.w in
+        let few : q < words = word_below q i (per w) words (rw count below) in
+        let room : q * per w + per w ≤ k = rw count at (whole_word q (per w) words few) in
+        let (fits, v, loaded, lanes) =
+          load_word l area m₀ k F ran way t u w d a base n row before painted along q room in
+        let same : v ≡ ρ (word_of g q) = some-injective _ _ (sym loaded ∙ filled q few) in
+        rw (sym same) (lanes i small)

@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Loading data and stack segment registers, and inspecting descriptors without loading them.
+-- SDM 3A 6.6 and 6.10, APM 2 4.10 and 6.4.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{
+  Size, Size16Up-bits, Size16Up-size, Size32Up-bits, Size32Up-size, bits as Size-bits,
+  bytes as Size-bytes, eqSize,
+}
+use X86.Base.Size.Size.{b16, b32, b64}
+use X86.Base.Table
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  arplNeedsWritable, directFarUntracked, heldTrapFree, kernelSelectorFillsSlot, larFreesLimit,
+  larLslSecondEntryInLimit, larSkipsSecondEntry, laterFaultFirst, movSsShadowAfterMovSs,
+  movSsShadowAfterSti, selectorFillsSlot,
+}
+use X86.Config.Quirk.Quirk.{
+  farOffsetAtMost32, selectorSlotNarrow, stackLoadEndsDelay, verwWithoutProtection,
+}
+use X86.Init.{
+  Bool, Nat, Option, [], eqBits, false, none, some, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌,
+  ◌&&&◌, ◌&&◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-plus, LoadableSeg-seg, RegMem-read, RegMem-write, linearPart, readGpr, readMem, writeGpr,
+  writeMem,
+}
+use X86.Sem.ControlFlow.{setTracker}
+use X86.Sem.Fault.{gpIf, udIf, udIn8086Mode}
+use X86.Sem.Order.{loadInTurn, loadLate, readingAhead}
+use X86.Sem.Registers.{setFlag}
+use X86.Sem.SegmentLoad.{findDescriptor, loadData, loadStack, realSegment, setSegment}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, anyBoolIf, maybe, modifyRegs, pure, quirk, regs, shows, showsIf, startRegs,
+  unlessShown, void, when, whenShown, whenShownIf, withRegs, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{moveStack, pushValue, setStack, stackWord}
+use X86.State.Control.Flag.{zf}
+use X86.State.Debug.{PendingBreakpoint}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Mode.{
+  Regs-cetControl, Regs-in64BitMode, Regs-in8086Mode, Regs-inUserMode, Regs-inV86Mode,
+  Regs-tracking, Regs-trapDue,
+}
+use X86.State.Regs
+use X86.State.Regs.{Gpr, InterruptShadow, Seg, eqInterruptShadow, eqSeg}
+use X86.State.Regs.Seg.{fs, gs, ss}
+use X86.State.Segment
+use X86.State.Segment.{
+  CodeSize, Segment, Selector, Selector-ofBits, Selector-toBits, eqCodeSize, visibleAt,
+}
+use X86.State.Translation.{AccessKind}
+use X86.Std.BitVec
+use X86.Std.Option
+use X86.Syntax.General.{BaseSeg, FarPointer, RegMem16, SegmentInstr}
+use X86.Syntax.General.SegmentInstr.{
+  arpl, lar, loadFar, lsl, movFromSeg, movToSeg, popSeg, pushSeg, readBase, verr, verw, writeBase,
+}
+use X86.Syntax.Operand.{Address, LoadableSeg, RegMem}
+use X86.Syntax.Operand.RegMem.{mem, reg}
+
+unfoldable pub LoadableSeg-load : (dst : LoadableSeg) (s : Selector) → Sem Unit
+LoadableSeg-load dst s = do
+  let protectedLoad =
+      if LoadableSeg-seg dst == ss then loadStack s else loadData (LoadableSeg-seg dst) s
+  setSegment (LoadableSeg-seg dst)
+      (← if Regs-in8086Mode (← regs) then realSegment (LoadableSeg-seg dst) s else protectedLoad)
+  r ← regs
+  when (LoadableSeg-seg dst == ss && Segment.codeSize r.cs == CodeSize.code32)
+      (setStack (Table.get r.gpr Gpr.rsp))
+
+-- Of consecutive delays only the first is sure. SDM 3A 7.8.3.
+unfoldable pub delayInterrupts : Sem Unit
+delayInterrupts = do
+  let delay = modifyRegs λ r. record r { interruptShadow = InterruptShadow.movSs }
+  elim (← startRegs).interruptShadow [
+    | InterruptShadow.none ↦ delay
+    | InterruptShadow.sti ↦ whenShown movSsShadowAfterSti delay
+    | InterruptShadow.movSs ↦ whenShown movSsShadowAfterMovSs delay
+  ]
+
+unfoldable pub LoadableSeg-loadAlone : (dst : LoadableSeg) (s : Selector) → Sem Unit
+LoadableSeg-loadAlone dst s = do
+  LoadableSeg-load dst s
+  when (LoadableSeg-seg dst == ss) delayInterrupts
+
+-- Start the instruction again, with interrupts no longer delayed.
+unfoldable pub endDelay : Sem Unit
+endDelay = do
+  start ← startRegs
+  modifyRegs λ _. record start { interruptShadow = InterruptShadow.none }
+
+-- On AMD a second load of SS may end the delay, or lose a held trap while stepping.
+unfoldable pub LoadableSeg-moveFrom : (dst : LoadableSeg) (src : Sem Selector) → Sem Unit
+LoadableSeg-moveFrom dst src = do
+  let delayed = LoadableSeg-seg dst == ss && (← startRegs).interruptShadow != InterruptShadow.none
+  let doubtful = delayed && (← quirk stackLoadEndsDelay)
+  ends ← anyBoolIf doubtful
+  if ends then endDelay else do
+    r ← regs
+    when (doubtful && r.systemFlags.tf && Regs-trapDue r && ! Regs-in8086Mode r) (
+        unlessShown heldTrapFree
+          (modifyRegs λ s. record s { breakpointDue = PendingBreakpoint.no }))
+    LoadableSeg-loadAlone dst (← src)
+
+unfoldable pub RegMem16-write : (v : Bits 64) → RegMem16 → Sem Unit
+RegMem16-write v (RegMem16.reg size r) =
+    writeGpr (Size16Up-size size) r (Bits.zext (Size16Up-bits size) v)
+RegMem16-write v (RegMem16.mem a) = writeMem b16 a (Bits.zext 16 v)
+
+unfoldable pub RegMem16-writeSelector : (dst : RegMem16) (s : Selector) → Sem Unit
+RegMem16-writeSelector dst s = RegMem16-write (Bits.zext 64 (Selector-toBits s)) dst
+
+unfoldable pub BaseSeg-seg : BaseSeg → Seg
+BaseSeg-seg BaseSeg.fs = fs
+BaseSeg-seg BaseSeg.gs = gs
+
+unfoldable pub BaseSeg-segment : (x : BaseSeg) → Sem Segment
+BaseSeg-segment x = do r ← regs; udIf (! r.cr4.fsgsbase); pure (Regs.segment r (BaseSeg-seg x))
+
+pub record FarAddress : Type 0 where
+  pub selector : Selector
+  pub offset : Bits 64
+
+unfoldable pub readFarAddress : (size : Size) (a : Address) → Sem FarAddress
+readFarAddress size a = do
+  let width = if size == b64 && (← quirk farOffsetAtMost32) then b32 else size
+  (offset, selector) ←
+      loadInTurn laterFaultFirst (readMem width a) (readMem b16 (Address-plus a (Size-bytes width)))
+  pure (record { selector = Selector-ofBits selector; offset = Bits.zext 64 offset })
+
+unfoldable pub FarPointer-follow :
+    {size : Size} (transfer : Selector → Sem (Bits 64) → Sem Unit) → FarPointer size → Sem Unit
+FarPointer-follow {size} transfer (FarPointer.mem a) = do
+  pointer ← readFarAddress size a
+  transfer pointer.selector do pure (← loadLate pointer (readFarAddress size a)).offset
+FarPointer-follow transfer (FarPointer.imm selector offset) = do
+  let before = (← regs).cet
+  transfer (Selector-ofBits selector) (pure (Bits.zext 64 offset))
+  r ← regs
+  whenShownIf directFarUntracked (Regs-tracking r)
+      (setTracker (Regs-cetControl (record r { cet = before })).tracker)
+
+-- The whole slot may be used even where a selector usually takes 16 bits of it.
+unfoldable pub selectorWidth : (slot : Size) → Sem Size
+selectorWidth slot = do
+  if (← quirk selectorSlotNarrow)
+      then do
+        let user = Regs-inUserMode (← regs) && ! Regs-inV86Mode (← regs)
+        whole ← shows (if user then selectorFillsSlot else kernelSelectorFillsSlot)
+        pure (if whole then slot else b16)
+      else pure slot
+
+unfoldable pub stackSelector : (size : Size) (offset : Nat) → Sem Selector
+stackSelector size offset = do
+  pure (Selector-ofBits (Bits.zext 16 (← stackWord (← selectorWidth size) offset)))
+
+unfoldable pub popSelector : (size : Size) → Sem Selector
+popSelector size = do s ← stackSelector size 0; moveStack (Bits.ofNat 64 (Size-bytes size)); pure s
+
+unfoldable pub pushSelector : (size : Size) (s : Selector) → Sem Unit
+pushSelector size s = do
+  width ← if size == b32 then selectorWidth size else pure size
+  moveStack (BitVec.neg (Bits.ofNat 64 (Size-bytes size - Size-bytes width)))
+  pushValue (Bits.zext (Size-bits width) (Selector-toBits s))
+
+-- Tables and gates take two entries, and the second must have type zero.
+unfoldable pub wellFormedPair : (s : Selector) → Sem Bool
+wellFormedPair s = do
+  pure (Option.any (λ upper. Descriptor.type upper == 0 # 5) (← findDescriptor s 1))
+
+-- The descriptor, if this privilege level may see it.
+unfoldable pub visibleDescriptor : (s : Selector) → Sem (Option Descriptor)
+visibleDescriptor s = do
+  let cpl = (← regs).cpl
+  pure (
+      Option.filter
+        (λ d.
+          if Descriptor.isSystem d
+          then visibleAt cpl s (Descriptor.dpl d)
+          else Segment.usableAt (Descriptor.segment d s) cpl)
+        (← findDescriptor s 0))
+
+-- Set ZF to whether the descriptor is visible and `accepted`; if so, `report` on it. If
+-- `paired`, it may have a second entry.
+unfoldable pub queryDescriptor :
+    (src : RegMem b16) (paired : Bool) (accepted : Selector → Descriptor → Sem Bool)
+    (report : Descriptor → Sem Unit)
+    → Sem Unit
+queryDescriptor src paired accepted report = do
+  udIn8086Mode
+  let s = Selector-ofBits (← RegMem-read src)
+  readingAhead (if paired && (← regs).efer.lma then [ void (findDescriptor s 1) ] else []) do
+    elim (← visibleDescriptor s) [
+      | none ↦ setFlag zf false
+      | some d ↦ do ok ← accepted s d; setFlag zf ok; when ok (report d)
+    ]
+
+unfoldable pub verifySegment : (src : RegMem b16) (allows : Segment → Bool) → Sem Unit
+verifySegment src allows =
+    queryDescriptor src false
+      (λ s d. pure (! Descriptor.isSystem d && allows (Descriptor.segment d s))) λ _. pure tt
+
+-- On AMD the memory form may run in an 8086 mode, against APM 3 VERW.
+unfoldable pub execVerw : RegMem b16 → Sem Unit
+execVerw (reg r) = verifySegment (reg r) Segment.writable
+execVerw (mem a) = do
+  if Regs-in8086Mode (← regs) && (← quirk verwWithoutProtection)
+      then do
+        free ← shows (Choice.free ChipResult.realVerw)
+        when free (maybe udIn8086Mode)
+        let s = Selector-ofBits (← readMem b16 a)
+        if free
+            then do maybe (void (findDescriptor s 0)); setFlag zf (← anyBool)
+            else do
+              setFlag zf (
+                  Option.any
+                    (λ d. ! Descriptor.isSystem d && Segment.writable (Descriptor.segment d s))
+                    (← visibleDescriptor s))
+      else verifySegment (mem a) Segment.writable
+
+-- Only 64-bit code checks the type of a table's second entry. APM 3 LSL.
+unfoldable pub hasLimit : (s : Selector) (d : Descriptor) → Sem Bool
+hasLimit s d = do
+  r ← regs
+  if Descriptor.isTable d r && Regs-in64BitMode r then wellFormedPair s else do
+    if (← showsIf larLslSecondEntryInLimit (Descriptor.isTable d r && r.efer.lma))
+        then do pure (Option.isSome (← findDescriptor s 1))
+        else pure (Descriptor.isTable d r || ! Descriptor.isSystem d)
+
+unfoldable pub hasRights : (s : Selector) (d : Descriptor) → Sem Bool
+hasRights s d = do
+  r ← regs
+  let gate = Descriptor.hasType d r Descriptor.callGate || Descriptor.isTaskGate d r
+  if (← showsIf larSkipsSecondEntry (r.efer.lma && (gate || Descriptor.isTable d r))) then pure true
+      else if ! gate then hasLimit s d
+      else if r.efer.lma then wellFormedPair s
+      else pure true
+
+unfoldable pub accessRights : (d : Descriptor) → Sem (Bits 32)
+accessRights d = do
+  let rights = Bits.slice d.bits 32 32 &&& 0xFFFF00 # 32
+  if (← shows larFreesLimit)
+      then do pure (Bits.splice rights 16 (← anyBits 4))
+      else pure rights
+
+unfoldable pub mayRefuseSegment : RegMem b16 → Sem Unit
+mayRefuseSegment (reg _) = pure tt
+mayRefuseSegment (mem a) = do
+  whenShownIf arplNeedsWritable (! Segment.writable (Regs.segment (← regs) a.seg))
+      (void (linearPart a 0 2 AccessKind.write))
+
+unfoldable pub run : SegmentInstr → Sem Unit
+run (movToSeg dst src) = LoadableSeg-moveFrom dst do pure (Selector-ofBits (← RegMem-read src))
+run (movFromSeg dst src) = do RegMem16-writeSelector dst (Regs.segment (← regs) src).selector
+run (pushSeg size src) = do pushSelector (Size16Up-size size) (Regs.segment (← regs) src).selector
+run (popSeg size dst) = LoadableSeg-moveFrom dst (popSelector (Size16Up-size size))
+run (loadFar size seg dst src) = do  -- LDS LES LFS LGS LSS
+  let read = withRegs (← regs) (readFarAddress (Size16Up-size size) src)
+  pointer ← read
+  LoadableSeg-load seg pointer.selector
+  writeGpr (Size16Up-size size) dst
+      (Bits.zext (Size16Up-bits size) (← loadLate pointer read).offset)
+run (readBase size dst src) = do  -- RDFSBASE RDGSBASE
+  writeGpr (Size32Up-size size) dst (Bits.zext (Size32Up-bits size) (← BaseSeg-segment src).base)
+run (writeBase size dst src) = do  -- WRFSBASE WRGSBASE
+  old ← BaseSeg-segment dst
+  let base = Bits.zext 64 (← readGpr (Size32Up-size size) src)
+  gpIf (! Segmentation.canonical (← regs) base)
+  setSegment (BaseSeg-seg dst) (record old { base = base })
+run (lar size dst selector) =
+    queryDescriptor selector true hasRights
+      λ d. do writeGpr (Size16Up-size size) dst (Bits.zext (Size16Up-bits size) (← accessRights d))
+run (lsl size dst selector) =
+    queryDescriptor selector true hasLimit
+      λ d. writeGpr (Size16Up-size size) dst (Bits.zext (Size16Up-bits size) (Descriptor.limit d))
+run (verr selector) = verifySegment selector Segment.readable
+run (verw selector) = execVerw selector
+run (arpl dst src) = do
+  udIn8086Mode
+  let level = (Selector-ofBits (← readGpr b16 src)).rpl
+  mayRefuseSegment dst
+  let s = Selector-ofBits (← RegMem-read dst)
+  let raised = Bits.ult s.rpl level
+  when raised (RegMem-write dst (Selector-toBits (record s { rpl = level })))
+  setFlag zf raised

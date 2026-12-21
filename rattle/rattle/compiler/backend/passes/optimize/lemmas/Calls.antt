@@ -1,0 +1,181 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instances of the graph's nodes, and the sources of the jobs.
+
+from Prim.Native.Nat use ℕ
+from Rattle.mir.types use ty-Ty as Written
+from Rattle.mir_library.specs.Functions use has_function
+from Rattle.mir_library.specs.Types.LibraryLent use Lent
+from Rattle.mir_optimizer.specs.Lemmas.Lists use after_push, at_end
+from Rattle.mir_optimizer.specs.Lemmas.TermTables.Terms use callee_of-instance, from_args-to_args
+from Rattle.mir_optimizer.specs.Terms use
+    IsHead, IsInstance, Known, Knows, Learns, StandsFor, as_callee, made, value_of
+from Rattle.mir_optimizer.specs.Waves.Calls use
+    AreFree, AreLent, AreNew, EachJob, HasFunction, HasSourceAt, IsInstanceOf, IsResolved,
+    KeepsSources, is_call_of
+from Rattle.mir_optimizer.types use
+    heuristics-graph-Node as Node, terms-node-Head as Head, terms-node-Instance as Instance,
+    waves-jobs-Job as Job
+from Rattle.rewrite.specs.Internal.Rewrite use Item, has_id
+from RattleDenotation.Context use Context
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use
+    Concrete, GenericArgs, from_args, next_arg, no_args, to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Proofs.Lists.Hints use get_elem?_cases
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from RattleLemmas.Quantifiers use All
+from RattleLists.Elements use at_front
+from RattleLists.Ends use is_empty
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+use std.Option as maybe
+from std.Option use Option, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub HasCallee : Context → (term : ℕ) → FunctionId → (is_instance : Bool) → Type 0
+HasCallee c term function is_instance =
+    (callee : Callee) × IsInstance c term callee
+    × (callee.id ≡ function)
+    × (is_instance ≡ false → callee.generic_args ≡ [])
+
+same_arguments : (one other : List Concrete) → to_args one ≡ to_args other → one ≡ other
+same_arguments one other same =
+    sym (from_args-to_args one) ∙ ap from_args same ∙ from_args-to_args other
+
+to_args-from_args : (arguments : GenericArgs) → to_args (from_args arguments) ≡ arguments
+to_args-from_args no_args = refl
+to_args-from_args (next_arg first rest) = λ i. next_arg first (to_args-from_args rest i)
+
+pub witness_has_values : (c : Context) (head : Head) (values : List Concrete) (callee : Callee)
+    → IsHead head
+    → made c head values ≡ some (witness_of callee.id (to_args callee.generic_args))
+    → callee.generic_args ≡ values
+witness_has_values _ (Head.Scalar (Written.Term _)) _ _ never _ = absurd never
+witness_has_values _ (Head.Applied _) values callee _ same =
+    same_arguments callee.generic_args values (cc only same)
+witness_has_values _ _ _ _ _ never = absurd (cc only never)
+
+mod _ {terms : Known} {term : ℕ} {function : FunctionId} {is_instance : Bool} where
+  pub is_instance_of :
+      Knows terms (λ c. HasCallee c term function is_instance)
+      → IsInstanceOf terms term function is_instance
+  is_instance_of knows = record {
+    calls = λ c fits.
+        let (callee, has_term, has_id, has_none) = knows c fits in
+        ap (is_call_of function is_instance) (callee_of-instance c term callee has_term)
+        ∙ passes callee is_instance has_id has_none;
+  }
+    where
+      passes : (callee : Callee) (counts : Bool)
+          → callee.id ≡ function
+          → (counts ≡ false → callee.generic_args ≡ [])
+          → is_call_of function counts (some callee) ≡ true
+      passes _ true has_id _ = grind_qf only has_id
+      passes _ false has_id has_none = grind_qf only (has_id, ap length (has_none refl))
+
+  pub has_callee :
+      IsInstanceOf terms term function is_instance
+      → Knows terms λ c. HasCallee c term function is_instance
+  has_callee it c fits = by_value (value_of c term) refl (it.calls c fits)
+    where
+      by_value : (value : maybe.Option Concrete)
+          → value_of c term ≡ value
+          → is_call_of function is_instance (bind value as_callee) ≡ true
+          → HasCallee c term function is_instance
+      by_value (some (witness_of id arguments)) same calls =
+          (record { id = id; generic_args = from_args arguments },
+            same ∙ λ i. some (witness_of id (sym (to_args-from_args arguments) i)),
+            grind_qf only calls, λ is_plain. is_empty _ (grind_qf only (calls, is_plain)))
+      by_value _ _ never = absurd (cc only never)
+
+pub still_resolved : {old new : Known} {P : Context → Type 0} (all : List Instance)
+    → Learns old new P
+    → All (IsResolved old) all
+    → All (IsResolved new) all
+still_resolved _ learns each k other inside = record {
+  calls = λ c fits. (each k other inside).calls c (learns c fits).0;
+}
+
+pub resolved_if_found :
+    {old new : Known} (P : Context → Instance → Callee → Type 0) (found : Option Instance)
+    → Learns old new
+        (λ c. IfSome found λ it. (callee : Callee) × P c it callee × StandsFor c it callee)
+    → IfSome found (IsResolved new)
+resolved_if_found _ None _ = tt
+resolved_if_found _ (Some _) learns = is_instance_of λ c fits.
+    let (callee, _, (has_term, has_id)) = (learns c fits).1 in
+    (callee, has_term, has_id, λ never. absurd (cc only never))
+
+pub still_have_functions : {old new : Known} {P : Context → Type 0} (nodes : List Node)
+    → Learns old new P
+    → All (HasFunction old) nodes
+    → All (HasFunction new) nodes
+still_have_functions _ learns each k other inside = record {
+  calls = λ c fits. (each k other inside).calls c (learns c fits).0;
+}
+
+mod _ (P : Item → Type 0) (place : ℕ) where
+  pub source_at : (sources : List Item)
+      → HasSourceAt sources place P
+      → (it : Item) × (get_elem? sources place ≡ Some it) × P it
+  source_at sources (inside, holds) = elim (get_elem?_cases sources place).1 [
+    | inl (it, _, found, _) ↦ (it, found, holds it found)
+    | inr (past, _) ↦ absurd (omega only (inside, past))
+  ]
+
+  pub still_has_source : (old new : List Item)
+      → KeepsSources old new
+      → HasSourceAt old place P
+      → HasSourceAt new place P
+  still_has_source _ _ keeps (inside, holds) =
+      ((keeps place inside).0, λ it found. holds it (sym (keeps place inside).1 ∙ found))
+
+pub has_last_source : (P : Item → Type 0) (old : List Item) (last : Item) {new : List Item}
+    → new ≡ old ++ [ last ]
+    → P last
+    → HasSourceAt new (length old) P
+has_last_source P old last pushed holds = rw pushed (omega only (length-append old [ last ]),
+    λ it found. subst P (cc only (found, at_end old last)) holds)
+
+pub keeps_sources :
+    (old more : List Item) {new : List Item} → new ≡ old ++ more → KeepsSources old new
+keeps_sources old more added place inside =
+    rw added (omega only (inside, length-append old more), at_front old more place inside)
+
+pub each_job_pushed :
+    (P : (node : ℕ) → Job → Type 0) (old : List (Option Job)) (last : Option Job)
+    {new : List (Option Job)}
+    → new ≡ old ++ [ last ]
+    → EachJob old P
+    → IfSome last (P (length old))
+    → EachJob new P
+each_job_pushed P old last pushed each holds node job =
+    after_push old last (λ index it. IfSome it (P index)) pushed before holds node (Some job)
+  where
+    before : (index : ℕ) (it : Option Job) → get_elem? old index ≡ Some it → IfSome it (P index)
+    before _ None _ = tt
+    before index (Some own) found = each index own found
+
+mod _ (library : Lent) where
+  lacks_id : (sources : List Item) (id : FunctionId)
+      → AreLent library sources
+      → has_function library id ≡ false
+      → has_id sources id ≡ false
+  lacks_id [] _ _ _ = refl
+  lacks_id (first ∷ rest) id lent lacks =
+      let IsLent = λ (it : Item). has_function library it.id ≡ true in
+      grind_qf only (All-head IsLent first rest lent, lacks,
+        lacks_id rest id (All-tail IsLent first rest lent) lacks)
+
+  pub are_new : (sources : List Item) (jobs : List (Option Job))
+      → AreLent library sources
+      → AreFree library jobs
+      → AreNew sources jobs
+  are_new sources _ lent free node job is_job is_instance =
+      lacks_id sources job.id lent (free node job is_job is_instance)

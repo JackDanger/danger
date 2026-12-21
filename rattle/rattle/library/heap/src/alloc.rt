@@ -1,0 +1,351 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The allocator for any size. A small block comes from its thread's heap. Any other has pages of its own,
+//! which may be those of a freed block.
+
+mod extending;
+mod growing;
+mod kept;
+mod lent;
+
+pub use kept::{has as has_kept, release as release_kept};
+
+use core::alloc::{AllocError, Allocator, write_zeros};
+use core::marker::Owns;
+use core::operations::{addr, copy_nonoverlapping, map_pages, store, with_addr};
+use crate::size::{MAPPING_UNIT, MAX_SMALL, SEGMENT};
+
+/// These add up to the heap's largest block, since it aligns by taking more.
+const MAX_BLOCK: usize = 258048;
+const MAX_ALIGN: usize = 4096;
+
+/// A larger zeroed block always gets new pages, since most of it may never be touched.
+const MAX_CLEARED: usize = 4194304;
+
+/// A mapped block's header is aligned to this.
+const MIN_BLOCK: usize = 16;
+
+/// A mapped block has more than this before it, which is enough for its header.
+const HEADER: usize = 32;
+
+/// A header points to the start of its mapping, and at this offset to the end.
+const END: usize = 8;
+
+/// A mapped block has this alignment if it can, so that it suits other types later.
+const USUAL_ALIGN: usize = 64;
+
+/// Any thread may use it. It gives `Err` if the host refuses it memory or a request is too large, and on
+/// a new thread once the program has made `usize::MAX` heaps.
+#[derive(Clone, Copy)]
+#[uses(crate::ENDING)]
+pub struct Heap;
+
+unsafe impl Allocator for Heap {
+    ghost heap = { λ _. specs.alloc.the_heap };
+    ghost Extra = { specs.alloc.Rest };
+
+    /// It isn't `inline`, since a build with fuel would compile each layer below it again, as a call of its own.
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let block = HEAPS.allocate(size, align);
+        if unsafe { addr(block) } == 0 {
+            return Err(AllocError);
+        }
+        Ok(block)
+    }
+
+    /// It isn't `inline`, since a build with fuel would copy it into every loop that drops something.
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize) {
+        unsafe { HEAPS.deallocate(block, size, align) }
+    }
+
+    fn allocate_zeroed(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let block = HEAPS.allocate_zeroed(size, align);
+        if unsafe { addr(block) } == 0 {
+            return Err(AllocError);
+        }
+        Ok(block)
+    }
+
+    unsafe fn reallocate(&self, block: *mut u8, size: usize, new_size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let grown = unsafe { HEAPS.reallocate(block, size, new_size, align) };
+        if unsafe { addr(grown) } == 0 {
+            return Err(AllocError);
+        }
+        Ok(grown)
+    }
+}
+
+/// A mapping that is longer than whole units by this declines huge pages. New zeros may be touched here and there.
+const DECLINING: usize = 4096;
+
+/// A smaller block of a usual alignment isn't mapped with the size of a huge page, which would ask for one.
+const LEAST_DECLINING: usize = 3 * MAPPING_UNIT - DECLINING;
+
+/// How much of a huge page a new block may leave unused.
+const MOST_UNFILLED: usize = 65536;
+
+/// Where there is no memory, a method returns null.
+impl Heaps {
+    #[inline(always)]
+    fn allocate(&self, size: usize, align: usize) -> *mut u8
+        requires { specs.IsAlignment align }
+        ensures* { specs.alloc.backed result size align }
+    {
+        if size == 0 {
+            return unsafe { with_addr(0 as *const u8, align) };
+        }
+        if is_small(size, align) {
+            let block = crate::allocate(size, align);
+            if unsafe { addr(block) } != 0 {
+                return block;
+            }
+        }
+        self.allocate_slowly(size, align)
+    }
+
+    /// For a large block, or a small one that the host refused.
+    #[inline(never)]
+    fn allocate_slowly(&self, size: usize, align: usize) -> *mut u8
+        requires { 0 < size × specs.IsAlignment align }
+        ensures* { specs.alloc.backed result size align }
+    {
+        if is_small(size, align) {
+            kept::release();
+            return crate::allocate(size, align);
+        }
+        let block = kept::take(size, size, align);
+        if unsafe { addr(block) } != 0 {
+            return block;
+        }
+        self.map(size, align, 0)
+    }
+
+    /// For a block that moves. One that outgrows the heap's sizes is likely to grow on.
+    #[inline]
+    fn allocate_roomy(&self, size: usize, align: usize, old_size: usize) -> *mut u8
+        requires { specs.IsAlignment align }
+        ensures* { specs.alloc.backed result size align }
+    {
+        if outgrows(old_size, size) {
+            let block = kept::take_roomy(size, align);
+            if unsafe { addr(block) } != 0 {
+                return block;
+            }
+        }
+        self.allocate(size, align)
+    }
+
+    fn allocate_zeroed(&self, size: usize, align: usize) -> *mut u8
+        requires { specs.IsAlignment align }
+        ensures* { specs.alloc.zeroed result size align }
+    {
+        if gets_new_zeros(size) {
+            return self.map(size, align, declining(size));
+        }
+        if is_medium(size, align) {
+            let block = crate::allocate_zeros(size, align);
+            if unsafe { addr(block) } != 0 {
+                return block;
+            }
+        }
+        let block = self.allocate(size, align);
+        unsafe {
+            if addr(block) != 0 {
+                write_zeros(block, size);
+            }
+        }
+        block
+    }
+
+    #[inline(always)]
+    unsafe fn deallocate(&self, block: *mut u8, size: usize, align: usize)
+        requires* { specs.bytes_at block size }
+        requires* { specs.alloc.backing block size align }
+    {
+        if size == 0 {
+            return;
+        }
+        unsafe {
+            if is_small(size, align) {
+                crate::deallocate(block, size, align)
+            } else {
+                kept::keep(block, size)
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn reallocate(&self, block: *mut u8, size: usize, new_size: usize, align: usize) -> *mut u8
+        ghost prefix: { specs.allocator.Prefix }
+        requires { specs.IsAlignment align × prefix.size ≤ new_size }
+        requires* { specs.growing.in_heaps prefix align block size }
+        ensures* { specs.growing.grown (specs.growing.in_heaps prefix align) block size result new_size }
+    {
+        if size <= MAX_BLOCK {
+            let extended = unsafe { extending::extend(block, size, new_size, align) };
+            if unsafe { addr(extended) } != 0 {
+                return extended;
+            }
+        } else if new_size > MAX_BLOCK {
+            let grown = unsafe { growing::grow(block, size, new_size, align, size) };
+            if unsafe { addr(grown) } != 0 {
+                return grown;
+            }
+            let moved = unsafe { self.relocate(block, size, new_size, align) };
+            if unsafe { addr(moved) } != 0 {
+                return moved;
+            }
+            return unsafe { growing::grow(block, size, new_size, align, 0) };
+        }
+        unsafe { self.relocate(block, size, new_size, align) }
+    }
+
+    #[inline]
+    unsafe fn relocate(&self, block: *mut u8, size: usize, new_size: usize, align: usize) -> *mut u8
+        ghost prefix: { specs.allocator.Prefix }
+        requires { specs.IsAlignment align × prefix.size ≤ new_size }
+        requires* { specs.growing.in_heaps prefix align block size }
+        ensures* { specs.growing.grown (specs.growing.in_heaps prefix align) block size result new_size }
+    {
+        let new = self.allocate_roomy(new_size, align, size);
+        if unsafe { addr(new) } == 0 {
+            return new;
+        }
+        unsafe {
+            copy_nonoverlapping(new, block, if size < new_size { size } else { new_size });
+            self.deallocate(block, size, align);
+        }
+        new
+    }
+
+    /// Gives a block new pages. If the host refuses, it unmaps the kept blocks, trims this thread's heap and
+    /// tries once more.
+    ///
+    /// It takes `self` only so that a caller names the heaps, which its proof needs to reach the ledger.
+    #[inline(never)]
+    fn map(&self, size: usize, align: usize, extra: usize) -> *mut u8
+        requires { specs.IsAlignment align × extra ≤ 4096 }
+        ensures* { specs.alloc.mapped result size align }
+    {
+        let align = usual_align(align);
+        crate::make_room(size);
+        let block = map_aligned(size, align, extra);
+        if unsafe { addr(block) } != 0 {
+            return block;
+        }
+        kept::release();
+        crate::trim();
+        map_aligned(size, align, extra)
+    }
+}
+
+#[inline]
+fn outgrows(old_size: usize, size: usize) -> bool
+    ensures { result ≡ true → specs.alloc.max_block < size }
+{
+    old_size < size && size > MAX_BLOCK
+}
+
+/// The host can't merge mappings that differ in this, and limits their number. So only larger ones decline.
+fn declining(size: usize) -> usize
+    ensures { result ≤ 4096 }
+{
+    if size < LEAST_DECLINING { 0 } else { DECLINING }
+}
+
+/// New pages start as zeros, but touching one costs more than clearing a page of a kept block.
+#[inline]
+fn gets_new_zeros(size: usize) -> bool
+    ensures { result ≡ true → specs.alloc.max_block < size }
+{
+    if size <= MAX_BLOCK {
+        return false;
+    }
+    size > MAX_CLEARED || !kept::has(size)
+}
+
+/// An alignment may be more than a page, so this maps more than it needs and aligns the block inside that.
+fn map_aligned(size: usize, align: usize, extra: usize) -> *mut u8
+    requires { specs.IsAlignment align × extra ≤ 4096 }
+    ensures* { specs.alloc.mapped result size align }
+{
+    let most = !0 - HEADER - SEGMENT - DECLINING;
+    if align > most || size > most - align {
+        return 0 as *mut u8;
+    }
+
+    unsafe {
+        let needed = size + align + HEADER;
+        let total = needed + padding(needed) + extra;
+        let start = map_pages(total);
+        if addr(start) == 0 {
+            return start;
+        }
+
+        let latest = addr(start) + align + HEADER;
+        let address = latest - (latest & (align - 1));
+        let header = header_of(address);
+        let end = with_addr(start, addr(start) + total);
+        store(with_addr(start, header) as *mut *mut u8, start);
+        store(with_addr(start, header + END) as *mut *mut u8, end);
+        with_addr(start, address)
+    }
+}
+
+/// Whole units leave room to grow, and gaps that fit other blocks. The size of a huge page asks for one, so only
+/// a block that nearly fills it gets that.
+fn padding(needed: usize) -> usize
+    ensures { result < specs.segment_size }
+{
+    let to_unit = (MAPPING_UNIT - needed % MAPPING_UNIT) % MAPPING_UNIT;
+    if SEGMENT - MAPPING_UNIT < needed && needed < SEGMENT - MOST_UNFILLED {
+        to_unit + MAPPING_UNIT
+    } else {
+        to_unit
+    }
+}
+
+fn header_of(address: usize) -> usize
+    requires { specs.alloc.header_size < address }
+    ensures { result ≡ specs.alloc.header_for address }
+{
+    address - address % MIN_BLOCK - MIN_BLOCK
+}
+
+fn usual_align(align: usize) -> usize
+    requires { specs.IsAlignment align }
+    ensures { specs.IsAlignment result × (result % align ≡ 0) }
+{
+    if align < USUAL_ALIGN { USUAL_ALIGN } else { align }
+}
+
+#[inline]
+fn is_small(size: usize, align: usize) -> bool
+    requires { 0 < align }
+    ensures { (result ≡ true) ↔ specs.alloc.IsSmall size align }
+{
+    size <= MAX_BLOCK && align <= MAX_ALIGN
+}
+
+/// Clearing such a block takes long enough to look for one that is still zeros.
+fn is_medium(size: usize, align: usize) -> bool
+    ensures { result ≡ true → 0 < size × specs.alloc.IsSmall size align }
+{
+    MAX_SMALL < size && size <= MAX_BLOCK && align <= MAX_ALIGN
+}
+
+struct Heaps {
+    /// No code uses this. Proofs file the record of live blocks under its address.
+    ledger: u8,
+}
+
+unsafe impl Owns for Heaps {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.alloc.all_heaps };
+}
+
+unsafe impl Sync for Heaps {}
+
+static HEAPS: Heaps = Heaps { ledger: 0 };

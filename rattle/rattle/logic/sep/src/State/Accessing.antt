@@ -1,0 +1,321 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the machine's loads and stores compute to, where memory is known to have the bytes.
+mod Accessing {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from RattleAssertions.Shares use Share, whole
+from RattleLanguage.Bytes use
+    Bytes, Range, from_offset, in_range, is_inside, overlap, overwrite, range
+from RattleLanguage.Options use any
+from RattleLanguage.Value use BlockId, Byte, Pointer, uninit
+from RattleMemory.Memory use
+    Block, Memory, access, block_id, has_address, load_bytes, store_bytes, write_block
+from RattleMemory.Result use Result, done, require, required, ◌>>=◌ as and_with, ◌>>◌ as and_next
+from RattleSep.State.Spans {𝓁} use by_address
+from RattleSep.State.Values {𝓁} use Contains, may_be_written, replaced
+from RattleTriples.Locations use covers, located
+from RattleTriples.State.Bytes {𝓁} use
+    Contents, Shapes, absent, contents_of, shape, shape_of, shapes, stored, stored_in
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub succeeds : {A : Type 0} → A → Result A
+succeeds a = done a
+
+-- What a load answers.
+abbrev pub trimmed : (size : ℕ) → Bytes → Bytes
+trimmed size xs = overwrite (range 0 size) xs λ _. uninit
+
+abbrev pub with_block : Shapes → BlockId → Block → Shapes
+with_block s b it j = cond (eqb j b) (some it) (s j)
+
+-- What doesn't tell the new block from the old can't tell that it was replaced.
+pub unnoticed : {X : Type 0} (f : Option Block → X) (s : Shapes) (b : BlockId) (it : Block)
+    → f (s b) ≡ f (some it)
+    → ◌≡◌ {A = BlockId → X} (λ j. f (s j)) λ j. f (with_block s b it j)
+unnoticed f s b it e = λ i j. one j (eqb j b) refl i
+  where
+    one : (j : BlockId) (t : Bool) → eqb j b ≡ t → f (s j) ≡ f (cond t (some it) (s j))
+    one j false _ = refl
+    one j true here = let is : j ≡ b = grind only here in ap (λ k. f (s k)) is ∙ e
+
+pub get_set : {A : Type 0} (new : A) (xs : List A) (i j : ℕ) (old : A)
+    → get_elem? xs i ≡ some old
+    → get_elem? (set xs i new) j ≡ cond (eqb j i) (some new) (get_elem? xs j)
+get_set new [] i j old e = absurd cc
+get_set new (x ∷ xs) zero zero old e = refl
+get_set {A} new (x ∷ xs) zero (suc j) old e =
+    let test : false ≡ eqb (suc j) 0 = grind in
+    ap {B = Option A} (λ t. cond t (some new) (get_elem? xs j)) test
+get_set {A} new (x ∷ xs) (suc i) zero old e =
+    let test : false ≡ eqb 0 (suc i) = grind in
+    ap {B = Option A} (λ t. cond t (some new) (some x)) test
+get_set {A} new (x ∷ xs) (suc i) (suc j) old e =
+    let test : eqb j i ≡ eqb (suc j) (suc i) = grind in
+    get_set new xs i j old e ∙ ap {B = Option A} (λ t. cond t (some new) (get_elem? xs j)) test
+
+pub shapes_with : (memory later : Memory) (b : BlockId) (it : Block)
+    → ((j : ℕ) → get_elem? later j ≡ with_block (get_elem? memory) b it j)
+    → with_block (shapes memory) b (shape it) ≡ shapes later
+shapes_with memory later b it e = λ i j. (pushed j (eqb j b) ∙ ap shape_of (sym (e j))) i
+  where
+    pushed : (j : BlockId) (t : Bool)
+        → cond t (some (shape it)) (shapes memory j)
+          ≡ shape_of (cond t (some it) (get_elem? memory j))
+    pushed j true = refl
+    pushed j false = refl
+
+same_shapes : (new old : Block)
+    → shape new ≡ shape old
+    → (memory : Memory) (i : ℕ) → get_elem? memory i ≡ some old
+    → shapes (set memory i new) ≡ shapes memory
+same_shapes new old alike memory i e = sym (
+    unnoticed (λ o. o) (shapes memory) i (shape new)
+      (ap shape_of e ∙ ap {B = Option Block} some (sym alike))
+    ∙ shapes_with memory (set memory i new) i new λ j. get_set new memory i j old e)
+
+pub overwrite_is : (r : Range) (new old : Bytes) (i : ℕ)
+    → overwrite r new old i ≡ cond (in_range r i) (new (i - r.start)) (old i)
+overwrite_is r new old i =
+    elim (in_range r i)
+      as (λ t.
+        (elim t as (λ _. Byte) [ true ↦ new (i - r.start) | false ↦ old i ])
+        ≡ cond t (new (i - r.start)) (old i)) [ true ↦ refl | false ↦ refl ]
+
+pub stored_there : (it : Block) (a : ℕ) (x : Byte) (w : Bool)
+    → stored_in (some it) a ≡ stored x w
+    → (has_address it a ≡ true) × (it.contents a ≡ x) × (it.writable ≡ w)
+stored_there it a x w = by_test (has_address it a)
+  where
+    by_test : (t : Bool)
+        → cond {A = RattleTriples.State.Bytes.Stored {𝓁}} t (stored (it.contents a) it.writable) absent
+          ≡ stored x w
+        → (t ≡ true) × (it.contents a ≡ x) × (it.writable ≡ w)
+    by_test true e = (refl, cc, cc)
+    by_test false e = absurd cc
+
+-- The block that has some bytes.
+pub record Found (memory : Memory) (q : Share) (id start size : ℕ) (f : ℕ → Byte) : Type 0 where
+  pub it : Block
+  pub got : get_elem? memory id ≡ some it
+  pub usable : (it.live && is_inside (range start size) it.addresses) ≡ true
+  pub mapped : (a : ℕ) → in_range (range start size) a ≡ true → has_address it a ≡ true
+  pub contents : (a : ℕ) → in_range (range start size) a ≡ true → it.contents a ≡ f a
+  pub writable : q ≡ whole → it.writable ≡ true
+
+pub find_bytes : (memory : Memory) (q : Share) (id start size : ℕ) (f : ℕ → Byte)
+    → 0 < size
+    → Contains (contents_of memory) q (located id start size) f
+    → Found memory q id start size f
+find_bytes memory q id start size f some_bytes has = by_block (get_elem? memory id) refl has
+  where
+    by_block : (o : Option Block)
+        → get_elem? memory id ≡ o
+        → Contains (λ _. stored_in o) q (located id start size) f
+        → Found memory q id start size f
+    by_block none _ h = let clash = h start (grind only some_bytes) in absurd (cc only clash)
+    by_block (some it) got h =
+        let low = stored_there it start _ _ (h start (grind only some_bytes)) in
+        let bottom = low.0 in
+        let top =
+          (stored_there it (start + size - 1) _ _
+            (h (start + size - 1) (grind only some_bytes))).0 in
+        record {
+          it = it;
+          got = got;
+          usable = grind only (bottom, top, some_bytes);
+          mapped = λ a inside. (stored_there it a _ _ (h a inside)).0;
+          contents = λ a inside. (stored_there it a _ _ (h a inside)).1;
+          writable = λ all. low.2 ∙ ap (λ r. may_be_written r (stored_in (some it) start)) all;
+        }
+
+misses_holes : (r : Range) (holes : List Range)
+    → ((a : ℕ) → in_range r a ≡ true → any (λ hole. in_range hole a) holes ≡ false)
+    → any (overlap r) holes ≡ false
+misses_holes r [] _ = refl
+misses_holes r (hole ∷ rest) outside =
+    let others = misses_holes r rest λ a inside. grind_qf only (outside a inside) in
+    let at_start = outside r.start in
+    let at_hole = outside hole.start in grind_qf only (others, at_start, at_hole)
+
+pub access_done : {memory : Memory} {q : Share} {id size : ℕ} {f : ℕ → Byte} (p : Pointer)
+    → block_id p ≡ some id
+    → (found : Found memory q id p.address size f) → access memory p size ≡ done (id, found.it)
+access_done {memory} {id} {size} p e found =
+    let past_holes = λ (b : BlockId) (it : Block) (hits : Bool).
+      and_next {B = BlockId × Block} (require (not hits)) (done (b, it)) in
+    let within = λ (b : BlockId) (it : Block).
+      and_next {B = BlockId × Block}
+        (require (it.live && is_inside (range p.address size) it.addresses))
+        (past_holes b it (any (overlap (range p.address size)) it.holes)) in
+    ap (λ o. and_with (required o) λ b. and_with (required (get_elem? memory b)) (within b)) e
+    ∙ ap (λ o. and_with (required o) (within id)) found.got
+    ∙ ap
+        (λ t.
+          and_next (require t)
+            (past_holes id found.it (any (overlap (range p.address size)) found.it.holes)))
+        found.usable
+    ∙ ap (past_holes id found.it) (
+        misses_holes (range p.address size) found.it.holes
+          λ a inside. grind_qf only (found.mapped a inside))
+
+pub trimmed_alike : (size : ℕ) (xs ys : Bytes)
+    → ((i : ℕ) → i < size → xs i ≡ ys i)
+    → trimmed size xs ≡ trimmed size ys
+trimmed_alike size xs ys e = fun_ext {f = trimmed size xs} {g = trimmed size ys} λ i.
+    overwrite_is (range 0 size) xs (λ _. uninit) i
+    ∙ one i (in_range (range 0 size) i) refl
+    ∙ sym (overwrite_is (range 0 size) ys (λ _. uninit) i)
+  where
+    one : (i : ℕ) (t : Bool)
+        → in_range (range 0 size) i ≡ t
+        → cond t (xs (i - 0)) uninit ≡ cond t (ys (i - 0)) uninit
+    one i false _ = refl
+    one i true inside = e (i - 0) (grind only inside)
+
+pub trimmed_at : (size : ℕ) (xs : Bytes) (i : ℕ) → i < size → trimmed size xs i ≡ xs i
+trimmed_at size xs i below =
+    let facts : (in_range (range 0 size) i ≡ true) × (i - 0 ≡ i) = grind only below in
+    overwrite_is (range 0 size) xs (λ _. uninit) i
+    ∙ ap (λ t. cond t (xs (i - 0)) uninit) facts.0
+    ∙ ap xs facts.1
+
+-- Both accesses have this form.
+checked : {A : Type 0} (address align size : ℕ) (empty full : Result A)
+    → address % align ≡ 0
+    → (t : Bool) → eqb size 0 ≡ t
+    → and_next (require (eqb (address % align) 0)) (cond (eqb size 0) empty full)
+      ≡ cond t empty full
+checked address align size empty full aligned t e i =
+    and_next (require (eqb (aligned i) 0)) (cond (e i) empty full)
+
+pub load_nothing : (memory : Memory) (p : Pointer) (size align : ℕ) (xs : Bytes)
+    → p.address % align ≡ 0
+    → size ≡ 0
+    → load_bytes memory p size align ≡ done (trimmed size xs)
+load_nothing memory p size align xs aligned none_at_all =
+    checked {A = Bytes} p.address align size (done λ _. uninit) _ aligned true
+      (ap (λ n. eqb n 0) none_at_all)
+    ∙ ap {B = Result Bytes} done (
+        fun_ext {f = λ _. uninit} {g = trimmed size xs} λ i.
+          let outside : false ≡ in_range (range 0 size) i = grind only none_at_all in
+          ap (λ t. cond t (xs (i - 0)) uninit) outside
+          ∙ sym (overwrite_is (range 0 size) xs (λ _. uninit) i))
+
+pub load_done :
+    {id : BlockId} (memory : Memory) (q : Share) (p : Pointer) (size align : ℕ) (xs : Bytes)
+    → block_id p ≡ some id
+    → p.address % align ≡ 0
+    → Contains (contents_of memory) q (located id p.address size) (by_address p xs)
+    → load_bytes memory p size align ≡ done (trimmed size xs)
+load_done {id} memory q p size align xs e aligned has = elim (ℕ_discrete size 0) [
+  | yes empty ↦ load_nothing memory p size align xs aligned empty
+  | no full ↦
+      let found = find_bytes memory q id p.address size (by_address p xs) (omega only full) has in
+      let answer = λ (it : BlockId × Block).
+        succeeds {A = Bytes} (trimmed size (from_offset p.address it.1.contents)) in
+      checked {A = Bytes} p.address align size (done λ _. uninit)
+        (and_with (access memory p size) answer) aligned false (grind only full)
+      ∙ ap (λ r. and_with r answer) (access_done p e found)
+      ∙ ap {B = Result Bytes} done (
+          trimmed_alike size (from_offset p.address found.it.contents) xs λ i below.
+            let back : p.address + i - p.address ≡ i = omega in
+            found.contents (p.address + i) (grind only below) ∙ ap xs back)
+]
+
+pub store_nothing : (memory : Memory) (p : Pointer) (size align : ℕ) (xs : Bytes)
+    → p.address % align ≡ 0
+    → size ≡ 0
+    → store_bytes memory p size align xs ≡ done memory
+store_nothing memory p size align xs aligned none_at_all =
+    checked p.address align size (done memory) _ aligned true (ap (λ n. eqb n 0) none_at_all)
+
+abbrev pub written_at : (id : BlockId) → Pointer → (size : ℕ) → Bytes → Contents → Contents
+written_at id p size xs = replaced (located id p.address size) λ a. stored (by_address p xs a) true
+
+pub record Written (memory : Memory) (id : BlockId) (p : Pointer) (size align : ℕ) (xs : Bytes)
+    : Type 0 where
+  pub after : Memory
+  pub performed : store_bytes memory p size align xs ≡ done after
+  pub contents :
+      ◌≡◌ {A = Contents} (written_at id p size xs (contents_of memory)) (contents_of after)
+  pub alike : shapes memory ≡ shapes after
+
+one_write : (it : Block) (p : Pointer) (size : ℕ) (xs : Bytes) (a : ℕ)
+    → (in_range (range p.address size) a ≡ true → has_address it a ≡ true)
+    → it.writable ≡ true
+    → (t : Bool) → in_range (range p.address size) a ≡ t
+    → cond t (stored (by_address p xs a) true) (stored_in (some it) a)
+      ≡ cond
+          (has_address it a)
+          (stored (cond t (by_address p xs a) (it.contents a)) it.writable)
+          absent
+one_write it p size xs a mapped writable false _ = refl
+one_write it p size xs a mapped writable true inside =
+    let there : true ≡ has_address it a = sym (mapped inside) in
+    λ i. cond (there i) (stored (by_address p xs a) (sym writable i)) absent
+
+abbrev overwritten : Pointer → (size : ℕ) → Bytes → Block → Block
+overwritten p size xs it = record it { contents = overwrite (range p.address size) xs it.contents }
+
+pub store_done :
+    {id : BlockId} (memory : Memory) (p : Pointer) (size align : ℕ) (f : ℕ → Byte) (xs : Bytes)
+    → block_id p ≡ some id
+    → p.address % align ≡ 0
+    → Contains (contents_of memory) whole (located id p.address size) f
+    → Written memory id p size align xs
+store_done {id} memory p size align f xs e aligned has = elim (ℕ_discrete size 0) [
+  | yes empty ↦ record {
+    after = memory;
+    performed = store_nothing memory p size align xs aligned empty;
+    contents = λ i b a.
+        let outside : covers (located id p.address size) b a ≡ false = grind only empty in
+        cond (outside i) (stored (by_address p xs a) true) (contents_of memory b a);
+    alike = refl;
+  }
+  | no full ↦
+      let found = find_bytes memory whole id p.address size f (omega only full) has in
+      record {
+        after = set memory id (overwritten p size xs found.it);
+        performed =
+            checked p.address align size (done memory)
+              (and_with (access memory p size) (write_block memory p size xs)) aligned false
+              (grind only full)
+            ∙ ap (λ r. and_with r (write_block memory p size xs)) (access_done p e found)
+            ∙ ap (λ t. and_next (require t) (done (set memory id (overwritten p size xs found.it))))
+                (found.writable refl);
+        contents = λ i b a.
+            (at_block found b a (eqb b id) refl
+                ∙ ap (λ o. stored_in o a)
+                    (sym (get_set (overwritten p size xs found.it) memory id b found.it found.got)))
+              i;
+        alike =
+            sym (same_shapes (overwritten p size xs found.it) found.it refl memory id found.got);
+      }
+]
+  where
+    at_block : (found : Found memory whole id p.address size f) (b a : ℕ) (t : Bool)
+        → eqb b id ≡ t
+        → cond
+            (t && in_range (range p.address size) a)
+            (stored (by_address p xs a) true)
+            (contents_of memory b a)
+          ≡ stored_in (cond t (some (overwritten p size xs found.it)) (get_elem? memory b)) a
+    at_block found b a false _ = refl
+    at_block found b a true here =
+        let is : b ≡ id = grind only here in
+        ap
+          (λ o.
+            cond (in_range (range p.address size) a) (stored (by_address p xs a) true)
+              (stored_in o a))
+          (ap (get_elem? memory) is ∙ found.got)
+        ∙ one_write found.it p size xs a (found.mapped a) (found.writable refl)
+            (in_range (range p.address size) a) refl
+        ∙ ap (λ x. cond (has_address found.it a) (stored x found.it.writable) absent)
+            (sym (overwrite_is (range p.address size) xs found.it.contents a))

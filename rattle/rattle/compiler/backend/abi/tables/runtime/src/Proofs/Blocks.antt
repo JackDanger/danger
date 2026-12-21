@@ -1,0 +1,488 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The procedures that give a link a block.
+
+from Prim.Native.Nat use bit_and, max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Options use bind
+from RattleLanguage.Value use fits
+from RattleTableRuntime.Keys use count_above, count_below, unit_in
+from RattleTableRuntime.Language use
+    Name, announce, finish, pause, place_block, settle, touch_ahead, words_above, words_below
+from RattleTableRuntime.Meaning use
+    Caller, Exchanges, HasWord, IsCacheWord, Memory, Postcondition, Reads, in_cache
+from RattleTableRuntime.Proofs.Changes use adds, fills, grows_twice, still_link, unchanged
+from RattleTableRuntime.Proofs.Links use
+    above_cases, announces, as_sum, below_cases, counts_block, counts_fit, first_word, is_empty,
+    is_filled, is_marked, is_now_filled, less_mark, link_is_word, link_state, marks_link,
+    new_counter, new_mark, too_large, unit_in_fits
+from RattleTableRuntime.Proofs.Rules use Yields, counts
+from RattleTableRuntime.Proofs.Slots use begin, fills_plain, reads_word, same_word, word_after_fill
+from RattleTableRuntime.Proofs.Words use
+    block_word, fits_in_block, link_is_inside, points_from, same_link
+from RattleTableRuntime.Protocol use
+    Grows, IsCache, IsHead, IsLink, Points, heap, of_block, roots, word_of
+from RattleTableRuntime.Runtime use Calls
+from RattleTables.Encoding use HasUnit, IsLinked
+from RattleTables.Executable use Executable
+from RattleTables.Format use
+    argument_count_unit, depth_unit, first_address, first_argument, marked, method_count_unit,
+    part_count_unit, vtable_flag, word_count_unit
+from RattleTables.Stored use Block, Tables
+from RattleTables.Table use or_zero, word_at
+from native.Bits use bit_and-two-pow-sub-one
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, transport, ◌∙◌, ◌≡◌
+
+-- They leave the scratch words alone.
+mod _ (caller : Caller) (own : ℕ → ℕ) where
+  abbrev executable : Executable
+  executable = caller.executable
+
+  abbrev linked : IsLinked executable
+  linked = caller.is_linked
+
+  abbrev pub memory_of : Tables → Memory
+  memory_of tables = record { tables = tables; scratch_word = own }
+
+  abbrev pub Does : (room : ℕ) → Name → List ℕ → Tables → (Ensures : ℕ → Tables → Type 0) → Type 1
+  Does room name arguments tables Ensures =
+      (Then : Postcondition)
+      → ((result : ℕ) (later : Tables)
+          → Grows linked tables later
+          → Ensures result later
+          → Then result (memory_of later))
+      → Calls caller room name arguments (memory_of tables) Then
+
+  reads_unit : {head : ℕ}
+      → IsHead executable head
+      → (at index : ℕ) → at ≡ head % depth_unit
+      → (vtable_flag ≤ head × index ≤ method_count_unit)
+        ⊎ (first_address ≤ head % depth_unit × index ≤ word_count_unit)
+      → HasUnit executable (at + 2 * index) (unit_in executable (head % depth_unit) index)
+  reads_unit {head} is_head _ index same inside =
+      subst⁻¹
+        (λ at. HasUnit executable (at + 2 * index) (unit_in executable (head % depth_unit) index))
+        same (is_head.is_readable index inside)
+
+  words_below_spec : (room : ℕ) (memory : Memory) {head : ℕ}
+      → 1 ≤ room
+      → IsHead executable head
+      → Yields caller room words_below [ head ] memory (count_below executable head)
+  words_below_spec room memory {head} has_room is_head Then goes_on =
+      let low : bit_and head 0xFFFF_FFFF_FFFF ≡ head % depth_unit =
+        bit_and-two-pow-sub-one 48 head in
+      let gives : (n : ℕ) → count_below executable head ≡ n → Then n memory =
+        λ n same. subst (λ it. Then it memory) same goes_on in
+      let cases =
+        below_cases head (bit_and head 0xFFFF_FFFF_FFFF)
+          (unit_in executable (head % depth_unit) method_count_unit)
+          (unit_in executable (head % depth_unit) word_count_unit) low in
+      begin caller has_room refl
+        (λ large. (large, (_,
+            reads_unit is_head _ method_count_unit (omega only (large, is_head.fits))
+              (inl (large, omega)),
+            gives _ (cases.0 large))),
+          λ plain.
+            (λ recipe. (_,
+                reads_unit is_head _ word_count_unit low (inr (omega only (low, recipe), omega)),
+                gives _ (cases.1 plain recipe)),
+              λ small. (λ few. gives _ (cases.2 plain few),
+                λ more. (λ is_const. gives _ (cases.3 plain is_const),
+                  λ other. gives _ (cases.4 plain small more other)))))
+
+  words_above_spec : (room : ℕ) (memory : Memory) {head : ℕ}
+      → 1 ≤ room
+      → IsHead executable head
+      → Yields caller room words_above [ head ] memory (count_above executable head)
+  words_above_spec room memory {head} has_room is_head Then goes_on =
+      let low : bit_and head 0xFFFF_FFFF_FFFF ≡ head % depth_unit =
+        bit_and-two-pow-sub-one 48 head in
+      let gives : (n : ℕ) → count_above executable head ≡ n → Then n memory =
+        λ n same. subst (λ it. Then it memory) same goes_on in
+      let cases =
+        above_cases head (bit_and head 0xFFFF_FFFF_FFFF)
+          (unit_in executable (head % depth_unit) argument_count_unit)
+          (unit_in executable (head % depth_unit) part_count_unit) low in
+      begin caller has_room refl
+        (λ large. (large, (_,
+            reads_unit is_head _ part_count_unit (omega only (large, is_head.fits))
+              (inl (large, omega)),
+            (omega only (unit_in_fits linked (head % depth_unit) part_count_unit),
+            gives _ (cases.0 large)))),
+          λ plain.
+            (λ recipe. (_,
+                reads_unit is_head _ argument_count_unit low
+                  (inr (omega only (low, recipe), omega)),
+                gives _ (cases.1 plain recipe)),
+              λ small. (λ few. gives _ (cases.2 plain few),
+                λ more. (λ single. gives _ (cases.3 plain more single),
+                  λ other. gives _ (cases.4 plain small other)))))
+
+  is_counter : IsCacheWord caller executable.cache.start
+  is_counter =
+      let large : 4096 ≤ executable.cache.size = linked.cache_fits.1 in
+      (inr (omega, omega), linked.cache_fits.0)
+
+  counter_is : (tables : Tables)
+      → word_of executable tables executable.cache.start ≡ tables.announced * 2 ^ 32 + tables.used
+  counter_is _ = grind_qf
+
+  link_word : {tables : Tables}
+      → IsCache linked tables
+      → (link : ℕ) → IsLink linked tables link
+      → IsCacheWord caller link
+  link_word is_cache link is_link =
+      let inside = link_is_inside linked is_cache link is_link in (inr (omega, inside.1), inside.2)
+
+  -- The code adds an index of zero to these addresses.
+  pub reads_first : (memory : Memory) (address : ℕ) (Then : Postcondition)
+      → Reads caller memory address Then
+      → Reads caller memory (word_at address 0) Then
+  reads_first memory address Then = subst (λ at. Reads caller memory at Then) (first_word address)
+
+  exchanges_first : (memory : Memory) (address old new : ℕ) (Then : Postcondition)
+      → Exchanges caller memory address old new Then
+      → Exchanges caller memory (word_at address 0) old new Then
+  exchanges_first memory address old new Then =
+      subst (λ at. Exchanges caller memory at old new Then) (first_word address)
+
+  pub has_first : (memory : Memory) {address n : ℕ}
+      → memory.tables.view.word address ≡ some n
+      → HasWord caller memory (word_at address 0) n
+  has_first memory {address} has =
+      in_cache (ap memory.tables.view.word (sym (first_word address)) ∙ has)
+
+  announce_spec : (room link head used : ℕ) {tables : Tables}
+      → 2 ≤ room
+      → caller.MayRunOut
+      → IsCache linked tables
+      → tables.mark link ≡ some head
+      → used < 2 ^ 32
+      → Does room announce [ link, head, used ] tables λ _ _. Unit
+  announce_spec room link head used {tables} has_room runs_out is_cache has_mark small Then
+        goes_on =
+      let it = is_cache.marks link head has_mark in
+      let inside = link_is_inside linked is_cache link it.0 in
+      let fit = counts_fit linked head in
+      let index = (link - executable.cache.start) / 8 in
+      begin caller omega refl λ _ _. words_below_spec _ _ omega it.1 _ (
+        words_above_spec _ _ omega it.1 _ (omega only (small, fit), (omega only inside, (omega,
+          (omega, (omega only (small, fit, linked.is_placed.cache_fits), (λ _. runs_out,
+          λ has_space. (λ _. runs_out,
+            λ few. (omega only (few, small),
+              exchanges_first _ _ _ _ _ (record {
+                is_inside = is_counter;
+                fails = λ later grows _. goes_on 0 later grows tt;
+                succeeds = λ later grows same _.
+                    let was : later.announced * 2 ^ 32 + later.used ≡ used =
+                      sym (counter_is later) ∙ same in
+                    let is_used : later.used ≡ used = omega only (was, small) in
+                    let next =
+                      announces linked grows.is_cache index head (omega only (was, small))
+                        (omega only few)
+                        (ap later.mark (omega only (inside, linked.cache_fits.0))
+                          ∙ grows.mark link head has_mark)
+                        (omega only (has_space, is_used), omega only (few, is_used)) in
+                    (_, next.1,
+                      λ other.
+                        new_counter executable later later.used index next.0 _
+                          (λ i. index * 2 ^ 32 + is_used i) other,
+                      goes_on 0 _ (grows_twice linked grows next.1) tt);
+              }))))))))))
+
+  place_block_spec : (room link used table : ℕ) (block : Block) {tables : Tables}
+      → 2 ≤ room
+      → IsCache linked tables
+      → tables.block_at table ≡ some block
+      → block.link ≡ link
+      → (tables.view.word link ≡ some table)
+        ⊎ (table ≡ heap executable + 8 * (used + count_below executable block.head))
+      → Does room place_block
+          [ link, used ]
+          tables
+          λ result later. (result ≡ table) × (later.view.word link ≡ some table)
+  place_block_spec room link used table block {tables} has_room is_cache has_block own_link state
+        Then goes_on =
+      let it = is_cache.blocks table block has_block in
+      let has_mark = ap tables.mark (sym own_link) ∙ it.is_marked in
+      let marks = is_cache.marks link block.head has_mark in
+      let state_in : (later : Tables) (grows : Grows linked tables later)
+          → (later.view.word link ≡ some table)
+              × (word_of executable later link ≡ table)
+              × table < 2 ^ 47
+            ⊎ (later.view.word link ≡ none)
+              × (word_of executable later link ≡ block.head + marked) =
+        λ later grows.
+          elim (link_state linked grows.is_cache link
+            (still_link linked (adds linked grows) link marks.0)) [
+              | is_empty _ unmarked _ ↦
+                  let wrong = sym unmarked ∙ grows.mark _ _ has_mark in absurd (grind_qf only wrong)
+              | is_marked head same has empty ↦ inr (empty,
+                  same ∙ ap (λ found. or_zero found + marked) (sym has ∙ grows.mark _ _ has_mark))
+              | is_filled fits has points ↦
+                  let same =
+                    same_link linked grows.is_cache points.1 (grows.block_at _ _ has_block)
+                      (points.2 ∙ sym own_link) in
+                  inl (has ∙ ap some same, same, subst (λ n. n < 2 ^ 47) same fits.1)
+            ] in
+      let publishes : (seen head at : ℕ) (now : Tables)
+          → block.head + marked ≡ seen
+          → block.head ≡ head
+          → table ≡ at
+          → Grows linked tables now
+          → Exchanges caller (memory_of now) (word_at at 0) 0 head
+              λ _ next. Exchanges caller next (word_at link 0) seen at λ _. Then at =
+        λ seen head at now a b c before.
+          transport
+            (λ i.
+              Exchanges caller (memory_of now) (word_at (c i) 0) 0 (b i)
+                λ _ next. Exchanges caller next (word_at link 0) (a i) (c i) λ _. Then (c i))
+            (exchanges_first _ _ _ _ _ (
+              fills_plain caller (memory_of now) table before.is_cache
+                (λ _ grows.
+                  block_word linked grows.is_cache
+                    (grows.block_at _ _ (before.block_at _ _ has_block)) table
+                    (omega only has_room, omega only has_room) it.fits.1 λ child. omega only child)
+                block.head
+                (λ later grows.
+                  let has = grows.block_at _ _ (before.block_at _ _ has_block) in
+                  (of_block table block has (omega only has_room, omega only has_room) it.fits.1
+                      (record {
+                        if_head = λ _. refl;
+                        if_link = λ child. absurd (omega only child);
+                        if_key = λ low _. absurd (omega only low);
+                        if_own = λ outside. absurd (omega only outside);
+                      }),
+                    λ is_zero_word. sym (
+                      (fits_in_block linked grows.is_cache has table 0
+                          (omega only has_room, omega only has_room) is_zero_word).if_head
+                        refl)))
+                _
+                λ _ n next grown has_head.
+                  let so_far = grows_twice linked before grown in
+                  let is_head =
+                    has_head
+                    ∙ ap some (
+                        (fits_in_block linked grown.is_cache (so_far.block_at _ _ has_block) table n
+                            (omega only has_room, omega only has_room) has_head).if_head
+                          refl) in
+                  exchanges_first _ _ _ _ _ (record {
+                    is_inside = link_word is_cache link marks.0;
+                    fails = λ later grows differs.
+                        let whole = grows_twice linked so_far grows in
+                        elim (state_in later whole) [
+                          | inl done ↦ goes_on table later whole (refl, done.0)
+                          | inr pending ↦ absurd (differs pending.1)
+                        ];
+                    succeeds = λ later grows same fits.
+                        let whole = grows_twice linked so_far grows in
+                        elim (state_in later whole) [
+                          | inl done ↦
+                              let wrong = sym done.1 ∙ same in absurd (omega only (wrong, done.2))
+                          | inr pending ↦
+                              let more = fills linked grows.is_cache link table pending.0 fits (
+                                link_is_word linked grows.is_cache link table
+                                  (still_link linked (adds linked whole) link marks.0) (block,
+                                    whole.block_at _ _ has_block, own_link,
+                                    grows.extends.word _ _ is_head)) in
+                              (_, more,
+                                word_after_fill executable later link table
+                                  (omega only (link_is_inside linked is_cache link marks.0)),
+                                goes_on table _ (grows_twice linked whole more)
+                                  (refl, is_now_filled later.view link table))
+                        ];
+                  }))) in
+      begin caller omega refl λ _ _ _. reads_first _ _ _ (
+        reads_word caller (memory_of tables) link (link_word is_cache link marks.0) _ λ now grows.
+          elim (state_in now grows) [
+            | inl done ↦ (λ _. goes_on _ now grows (done.1, done.0),
+                λ large. absurd (omega only (subst (λ n. marked ≤ n) done.1 large, done.2)))
+            | inr pending ↦
+                let is_head : block.head ≡ word_of executable now link - marked =
+                  less_mark block.head _ pending.1 in
+                let is_at : table ≡ heap executable
+                      + 8 * (used + count_below executable (word_of executable now link - marked)) =
+                  elim state [
+                    | inl has ↦
+                        let wrong = sym pending.0 ∙ grows.extends.word _ _ has in
+                        absurd (grind_qf only wrong)
+                    | inr same ↦ same ∙ λ i.
+                        heap executable + 8 * (used + count_below executable (is_head i))
+                  ] in
+                let sum =
+                  as_sum executable table used
+                    (count_below executable (word_of executable now link - marked)) is_at
+                    (omega only (it.fits.2, linked.is_placed.cache_fits)) in
+                (λ small. absurd (omega only (subst (λ n. n < marked) pending.1 small)),
+                  λ large. (large,
+                    words_below_spec _ _ omega (subst (IsHead executable) is_head marks.1) _
+                      (omega only has_room, (sum.0, (large,
+                        publishes _ _ _ now (sym pending.1) is_head sum.1 grows)))))
+          ])
+
+  touch_ahead_spec : (room old new : ℕ) {tables : Tables}
+      → 1 ≤ room
+      → IsCache linked tables
+      → new < 2 ^ 32
+      → Does room touch_ahead [ old, new ] tables λ _ _. Unit
+  touch_ahead_spec _ _ new {tables} has_room is_cache small Then goes_on =
+      let placed = linked.is_placed.cache_fits in
+      let stays = goes_on 0 tables (unchanged linked is_cache) tt in
+      let at = executable.cache.start + (64 + 8 * roots executable + (new + 8192) * 8) in
+      begin caller has_room refl (omega only small, (omega only small, (λ _. stays,
+        λ _. (omega only small, (omega only (small, placed), (omega only (small, placed),
+          (λ inside. exchanges_first _ at _ _ _ (record {
+            is_inside =
+                (inr (omega only inside, omega only inside), omega only linked.cache_fits.0);
+            fails = λ later grows _. goes_on 0 later grows tt;
+            succeeds = λ later grows same _. (later, unchanged linked grows.is_cache,
+                same_word (word_of executable later) at 0 same, goes_on 0 later grows tt);
+          }),
+          λ _. stays)))))))
+
+  finish_spec : (room state : ℕ) {tables : Tables}
+      → 3 ≤ room
+      → IsCache linked tables
+      → state ≡ tables.announced * 2 ^ 32 + tables.used
+      → 2 ^ 32 ≤ state
+      → Does room finish [ state ] tables λ _ _. Unit
+  finish_spec room state {tables} has_room is_cache is_state large Then goes_on =
+      let low : bit_and state 0xFFFF_FFFF ≡ state % 2 ^ 32 = bit_and-two-pow-sub-one 32 state in
+      let small = is_cache.counter_fits in
+      let found = is_cache.has_announced (omega only (is_state, large, small)) in
+      let table = found.0 in
+      let block = found.1 in
+      let it = is_cache.blocks table block found.2 in
+      let link = executable.cache.start + state / 2 ^ 32 * 8 in
+      let own_link : block.link ≡ link = omega only (found.3, is_state, small) in
+      begin caller omega refl λ _ _ _. (omega,
+        (omega only (is_state, small, linked.is_placed.cache_fits),
+        place_block_spec _ link _ table block omega is_cache found.2 own_link
+          (elim it.state [
+            | inl done ↦ inl (ap tables.view.word (sym own_link) ∙ done.1)
+            | inr pending ↦ inr (omega only (pending.0, low, is_state, small))
+          ])
+          _
+          λ result now before placed.
+            let points =
+              points_from linked before.is_cache link table
+                (subst (IsLink linked now) own_link
+                  (before.is_cache.marks _ _ (before.mark _ _ it.is_marked)).0)
+                placed.1 in
+            let has_head : now.view.word result ≡ some block.head =
+              ap now.view.word placed.0
+              ∙ points.3
+              ∙ ap (λ own. bind own λ (first : Block). some first.head)
+                  (sym points.1 ∙ before.block_at _ _ found.2) in
+            let last =
+              (result - heap executable) / 8 + first_argument + count_above executable block.head in
+            let used = max (bit_and state 0xFFFF_FFFF) last in
+            (block.head, has_first _ has_head,
+              words_above_spec _ _ omega (is_cache.marks _ _ it.is_marked).1 _ (omega only has_room,
+                (omega only linked.is_placed.cache_fits, (omega only (placed.0, it.fits.0),
+                (omega only has_room, (omega only (placed.0, it.fits.0, it.fits.3),
+                exchanges_first _ _ _ _ _ (record {
+                  is_inside = is_counter;
+                  fails = λ later grows differs. (λ same. absurd (differs same),
+                      λ _. goes_on 0 later (grows_twice linked before grows) tt);
+                  succeeds = λ later grows same _.
+                      let was : later.announced * 2 ^ 32 + later.used ≡ state =
+                        sym (counter_is later) ∙ same in
+                      let few = grows.is_cache.counter_fits in
+                      let whole = grows_twice linked before grows in
+                      let more =
+                        counts_block linked grows.is_cache table used block
+                          (whole.block_at _ _ found.2) (omega only (own_link, was, few))
+                          (ap later.view.word own_link ∙ grows.extends.word _ _ placed.1)
+                          (omega only (low, was, few),
+                            omega only (low, placed.0, it.fits.0, it.fits.3),
+                            omega only (placed.0, it.fits.0, it.fits.1, linked.cache_fits.0)) in
+                      (_, more,
+                        new_counter executable later used 0 later.block_at used
+                          (omega only has_room),
+                        (λ _.
+                          touch_ahead_spec _ _ used (omega only has_room) more.is_cache
+                            more.is_cache.counter_fits.0 _
+                            λ _ next further _.
+                              goes_on 0 next
+                                (grows_twice linked (grows_twice linked whole more) further) tt,
+                        λ wrong. absurd (wrong refl)));
+                })))))))))
+
+  pause_spec : (room : ℕ) (memory : Memory) → 1 ≤ room → Yields caller room pause [] memory 0
+  pause_spec _ memory has_room _ goes_on = begin caller has_room refl λ counter.
+      counts 30000 (λ _. ℕ) (λ _ _. ([ counter ], memory)) 0 (λ _ _ _ next. next)
+        (λ _ _ _ _ again. again 0) λ _. goes_on
+
+  pub settle_spec : (room link head : ℕ) {tables : Tables}
+      → 4 ≤ room
+      → caller.MayRunOut
+      → IsCache linked tables
+      → IsLink linked tables link
+      → IsHead executable head
+      → Does room settle
+          [ link, head ]
+          tables
+          λ result later. (later.view.word link ≡ some result) × Points linked later link result
+  settle_spec room link head {tables} has_room runs_out is_cache is_link is_head Then goes_on =
+      begin caller omega refl λ turn a b.
+        counts 0x4000_0000_0000_0000 (λ _. (now : Tables) × Grows linked tables now × ℕ × ℕ)
+          (λ _ it. ([ link, head, turn, it.2, it.3 ], memory_of it.0))
+          (tables, unchanged linked is_cache, a, b) (λ _ _ _ next. next)
+          (λ _ it _ Again again. reads_first _ _ _ (
+            reads_word caller (memory_of it.0) link (link_word is_cache link is_link) _ λ now grown.
+              let before = grows_twice linked it.1 grown in
+              let state_in = λ (later : Tables) (grows : Grows linked tables later).
+                link_state linked grows.is_cache link
+                  (still_link linked (adds linked grows) link is_link) in
+              (λ _. (omega only is_head.fits,
+                  exchanges_first _ _ _ _ _ (record {
+                    is_inside = link_word is_cache link is_link;
+                    fails = λ later grows differs.
+                        (λ _.
+                            pause_spec _ _ omega _
+                              (again (later, grows_twice linked before grows, _, 0)),
+                          λ same. absurd (differs same));
+                    succeeds = λ later grows same _.
+                        let whole = grows_twice linked before grows in
+                        elim (state_in later whole) [
+                          | is_marked other seen _ _ ↦
+                              let wrong = sym seen ∙ same in absurd (omega only wrong)
+                          | is_filled fits _ _ ↦
+                              absurd (omega only (subst (λ n. 0 < n) same fits.0))
+                          | is_empty _ unmarked empty ↦
+                              let more =
+                                marks_link linked grows.is_cache link head
+                                  (still_link linked (adds linked whole) link is_link) is_head
+                                  unmarked in
+                              (_, more,
+                                new_mark executable later link head
+                                  (omega only (link_is_inside linked is_cache link is_link)) empty,
+                                (λ wrong. absurd (wrong refl),
+                                λ _. again (_, grows_twice linked whole more, 0, it.3)))
+                        ];
+                  })),
+                λ nonzero. elim (state_in now before) [
+                  | is_empty seen _ _ ↦ absurd (nonzero seen)
+                  | is_filled fits has points ↦ (λ _. goes_on _ now before (has, points),
+                      λ large. absurd (too_large _ fits.1 large))
+                  | is_marked other seen has _ ↦
+                      (λ small. absurd (omega only (subst (λ n. n < marked) seen small)),
+                        λ large. (λ _. pause_spec _ _ omega _ (again (now, before, _, 0)),
+                          λ _. reads_first _ _ _ (
+                            reads_word caller (memory_of now) _ is_counter _ λ later grows.
+                              let whole = grows_twice linked before grows in
+                              (λ small. (large,
+                                  announce_spec _ link _ _ omega runs_out grows.is_cache
+                                    (grows.mark _ _ has ∙ ap some (less_mark other _ seen)) small _
+                                    λ n last more _.
+                                      again (last, grows_twice linked whole more, _, n)),
+                                λ busy.
+                                  finish_spec _ _ omega grows.is_cache (counter_is later) busy _
+                                    λ n last more _.
+                                      again (last, grows_twice linked whole more, _, n)))))
+                ])))
+          λ _. runs_out

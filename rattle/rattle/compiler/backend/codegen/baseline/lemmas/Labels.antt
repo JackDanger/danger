@@ -1,0 +1,315 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How each step of a statement's code changes the labels that are open.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Label
+from Rattle.assembler.specs.Labels use Closes, IsComplete, IsMade, IsOpen, Opens, open_labels
+from Rattle.assembler.specs.Lemmas.Labels use closes_middle, middle_is_open, open_is_made
+from Rattle.x64_backend.specs.Emits use Adds, Settles, Writes
+from Rattle.x64_backend.specs.Labels use
+    Awaits, CanJump, HasTargets, Holds, Resumes, Shifts, cleared, points_in
+from Rattle.x64_backend.specs.Statements.Cases use OpensAll
+from Rattle.x64_backend.specs.Statements.Scopes use Scopes, point_at
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_backend.types use scopes-Target as Target
+from RattleLemmas.Proofs.Quantifiers use All-push
+from RattleLists.Elements use is_below, or_is
+from RattleLists.Ends use is_empty
+from native.List use get_elem?, length, length-set
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+use std.Option as Maybe
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+infixr 20 ◌↠◌
+pub ◌↠◌ : {first second third : List Label} {a b c : Codegen}
+    → Shifts first second a b
+    → Shifts second third b c
+    → Shifts first third a c
+earlier ↠ later = record {
+  awaits = λ around start. later.awaits around (earlier.awaits around start);
+  grows = omega only (earlier.grows, later.grows);
+  count = later.count ∙ earlier.count;
+}
+
+same_points : (old new : Codegen) {fragment : Fragment}
+    → Writes old new fragment
+    → new.resume_points ≡ old.resume_points
+same_points _ _ writes = ap (λ (pass : Codegen). pass.resume_points) writes.0
+
+mod _ {own : List Label} {old new : Codegen} where
+  pub settled : Settles old new → Shifts own own old new
+  settled ((same, grows), points) = record {
+    awaits = λ _ start. rw (same, points) start;
+    grows = grows;
+    count = rw points;
+  }
+
+  pub added : {fragment : Fragment} → Adds old new fragment → Shifts own own old new
+  added step = settled (step.2, ap (λ (pass : Codegen). pass.resume_points) step.0)
+
+  pub freed : {depth : ℕ} → new ≡ record old { depth = depth } → Shifts own own old new
+  freed same = record { awaits = λ _ start. rw same start; grows = rw same omega; count = rw same }
+
+  pub resumed : Resumes old new → Shifts own own old new
+  resumed step = record {
+    awaits = λ around. step.awaits (own ++ around);
+    grows = step.grows;
+    count = step.count;
+  }
+
+  pub opened_all : {labels : List Label} {fragment : Fragment}
+      → Writes old new fragment
+      → OpensAll old.asm new.asm labels
+      → Shifts own (labels ++ own) old new
+  opened_all {labels} writes opens = record {
+    awaits = λ around start. rw (same_points old new writes) (
+        opens.0
+        ∙ ap (labels ++◌) start
+        ∙ sym (append_assoc labels (own ++ around) _)
+        ∙ ap (◌++ points_in old.resume_points) (sym (append_assoc labels own around)));
+    grows = opens.1;
+    count = rw (same_points old new writes);
+  }
+
+  mod _ {label : Label} {fragment : Fragment} where
+    pub opened :
+        record { writes : Writes old new fragment; labels : Opens old.asm new.asm label }
+        → Shifts own (label ∷ own) old new
+    opened step = record {
+      awaits =
+          λ _ start. rw (same_points old new step.writes) (step.labels.0 ∙ ap (label ∷◌) start);
+      grows = omega only step.labels;
+      count = rw (same_points old new step.writes);
+    }
+
+    pub closed :
+        record { writes : Writes old new fragment; labels : Closes old.asm new.asm label }
+        → Shifts (label ∷ own) own old new
+    closed step = record {
+      awaits = λ _ start.
+          rw (same_points old new step.writes)
+            (closes_middle old.asm [] label _ start new.asm step.labels);
+      grows = omega only step.labels;
+      count = rw (same_points old new step.writes);
+    }
+
+    pub closed_second : {newer : Label}
+        → record { writes : Writes old new fragment; labels : Closes old.asm new.asm label }
+        → Shifts (newer ∷ label ∷ own) (newer ∷ own) old new
+    closed_second {newer} step = record {
+      awaits = λ _ start.
+          rw (same_points old new step.writes)
+            (closes_middle old.asm [ newer ] label _ start new.asm step.labels);
+      grows = omega only step.labels;
+      count = rw (same_points old new step.writes);
+    }
+
+pub resumes : {old new : Codegen} → Shifts [] [] old new → Resumes old new
+resumes steps = record { awaits = steps.awaits; grows = steps.grows; count = steps.count }
+
+mod _ {scopes : Scopes} {old new : Codegen} (can : CanJump scopes old) where
+  pub still_jumps : {own : List Label} → Shifts [] own old new → CanJump scopes new
+  still_jumps {own} steps = record {
+    around = own ++ can.around;
+    awaits = steps.awaits can.around can.awaits;
+    targets = λ k default is_index. omega only (can.targets k default is_index, steps.grows);
+  }
+
+mod _ {before after : List Label} {old new : Codegen} (steps : Shifts before after old new) where
+  pub still_holds : Holds before old → Holds after new
+  still_holds held = record { around = held.around; awaits = steps.awaits held.around held.awaits }
+
+  pub keeps_targets : (scopes : Scopes) → HasTargets scopes old → HasTargets scopes new
+  keeps_targets _ targets k default is_index = omega only (targets k default is_index, steps.grows)
+
+mod _ {own : List Label} {pass : Codegen} where
+  pub first_is_open : {label : Label} → Holds (label ∷ own) pass → IsOpen pass.asm label
+  first_is_open {label} held = middle_is_open pass.asm [] label _ held.awaits
+
+  pub second_is_open :
+      {newer label : Label} → Holds (newer ∷ label ∷ own) pass → IsOpen pass.asm label
+  second_is_open {newer} {label} held = middle_is_open pass.asm [ newer ] label _ held.awaits
+
+  pub last_is_open :
+      {newer label : Label} → Holds (own ++ [ newer, label ]) pass → IsOpen pass.asm label
+  last_is_open {newer} {label} held =
+      let points = points_in pass.resume_points in
+      middle_is_open pass.asm (own ++ [ newer ]) label (held.around ++ points) (
+        held.awaits
+        ∙ append_assoc (own ++ [ newer, label ]) held.around points
+        ∙ append_assoc own [ newer, label ] _
+        ∙ sym (append_assoc own [ newer ] _))
+
+  pub can_jump : (scopes : Scopes) → Holds own pass → HasTargets scopes pass → CanJump scopes pass
+  can_jump _ held targets = record {
+    around = own ++ held.around;
+    awaits = held.awaits;
+    targets = targets;
+  }
+
+pub holds_none : {scopes : Scopes} {pass : Codegen} → CanJump scopes pass → Holds [] pass
+holds_none can = record { around = can.around; awaits = can.awaits }
+
+-- ## Scopes
+
+mod _ {scopes inside : Scopes} {pass : Codegen} (can : CanJump scopes pass) where
+  pub jumps_to : (target : Target)
+      → inside ≡ (scopes.0 ++ [ target ], scopes.1)
+      → IsMade pass.asm target.label
+      → CanJump inside pass
+  jumps_to target pushed is_made = record {
+    around = can.around;
+    awaits = can.awaits;
+    targets =
+        rw pushed (All-push (λ it. IsMade pass.asm it.label) scopes.0 target can.targets is_made);
+  }
+
+pub target_is_made : {scopes : Scopes} {pass : Codegen} {target : Target} (index : ℕ)
+    → CanJump scopes pass
+    → get_elem? scopes.0 index ≡ Some target
+    → IsMade pass.asm target.label
+target_is_made {scopes} {target} index can found =
+    rw (or_is scopes.0 index target {a = target} found) at
+      (can.targets index target (is_below scopes.0 index {a = target} found))
+
+-- ## Storage, inside which no point is bound
+
+mod _ (old inner : Codegen) (is_inner : inner.asm ≡ old.asm)
+    (has_none : inner.resume_points ≡ []) where
+  hides : (around : List Label)
+      → Awaits around old
+      → Awaits (around ++ points_in old.resume_points) inner
+  hides around start = rw (is_inner, has_none, append-nil) start
+
+  pub jumps_in_storage : {scopes : Scopes} → CanJump scopes old → CanJump scopes inner
+  jumps_in_storage can = record {
+    around = _;
+    awaits = hides can.around can.awaits;
+    targets = rw is_inner can.targets;
+  }
+
+  pub resumes_after_storage : {last new : Codegen}
+      → Resumes inner last
+      → new.asm ≡ last.asm
+      → new.resume_points ≡ old.resume_points
+      → Resumes old new
+  resumes_after_storage {last} step is_last restores =
+      let none_left = is_empty last.resume_points (step.count ∙ ap length has_none) in
+      record {
+        awaits = λ around start.
+            rw (is_last, restores)
+              (rw (none_left, append-nil) at (step.awaits _ (hides around start)));
+        grows = rw (is_last, ← is_inner) step.grows;
+        count = rw restores;
+      }
+
+-- ## Resume points
+
+pub points_in-push : (points : List (Option Label)) (label : Label)
+    → points_in (points ++ [ Some label ]) ≡ label ∷ points_in points
+points_in-push [] label = refl
+points_in-push (Some first ∷ rest) label = ap (◌++ [ first ]) (points_in-push rest label)
+points_in-push (None ∷ rest) label = points_in-push rest label
+
+record Around (points : List (Option Label)) (number : ℕ) (label : Label) : Type 0 where
+  front : List Label
+  back : List Label
+  with_it : points_in points ≡ front ++ label ∷ back
+  without_it : points_in (cleared points number) ≡ front ++ back
+
+around_point : (points : List (Option Label)) (number : ℕ) (label : Label)
+    → point_at points number ≡ Maybe.some label
+    → Around points number label
+around_point [] _ _ never = absurd (cc only never)
+around_point (None ∷ _) zero _ never = absurd (cc only never)
+around_point (Some first ∷ rest) zero label same = record {
+  front = points_in rest;
+  back = [];
+  with_it = cc only same;
+  without_it = sym (append-nil (points_in rest));
+}
+around_point (None ∷ rest) (suc number) label found =
+    let later = around_point rest number label found in
+    record {
+      front = later.front;
+      back = later.back;
+      with_it = later.with_it;
+      without_it = later.without_it;
+    }
+around_point (Some first ∷ rest) (suc number) label found =
+    let later = around_point rest number label found in
+    record {
+      front = later.front;
+      back = later.back ++ [ first ];
+      with_it = ap (◌++ [ first ]) later.with_it ∙ append_assoc later.front _ _;
+      without_it = ap (◌++ [ first ]) later.without_it ∙ append_assoc later.front _ _;
+    }
+
+nothing_cleared : (points : List (Option Label)) (number : ℕ)
+    → point_at points number ≡ Maybe.none
+    → points_in (cleared points number) ≡ points_in points
+nothing_cleared [] _ _ = refl
+nothing_cleared (None ∷ _) zero _ = refl
+nothing_cleared (Some _ ∷ _) zero never = absurd (cc only never)
+nothing_cleared (None ∷ rest) (suc number) is_none = nothing_cleared rest number is_none
+nothing_cleared (Some first ∷ rest) (suc number) is_none =
+    ap (◌++ [ first ]) (nothing_cleared rest number is_none)
+
+pub no_points : (points : List (Option Label))
+    → ((number : ℕ) → point_at points number ≡ Maybe.none)
+    → points_in points ≡ []
+no_points [] _ = refl
+no_points (None ∷ rest) none = no_points rest λ number. none (suc number)
+no_points (Some _ ∷ _) none = absurd (cc only (none 0))
+
+mod _ (pass : Codegen) (number : ℕ) {label : Label}
+    (is_point : point_at pass.resume_points number ≡ Maybe.some label) where
+  parts : Around pass.resume_points number label
+  parts = around_point _ number label is_point
+
+  lies_between : (around : List Label)
+      → Awaits around pass
+      → open_labels pass.asm.labels ≡ (around ++ parts.front) ++ label ∷ parts.back
+  lies_between around awaits =
+      awaits ∙ ap (around ++◌) parts.with_it ∙ sym (append_assoc around _ _)
+
+  pub point_is_open : (around : List Label) → Awaits around pass → IsOpen pass.asm label
+  point_is_open around awaits = middle_is_open pass.asm _ label _ (lies_between around awaits)
+
+  pub point_is_made : (around : List Label) → Awaits around pass → IsMade pass.asm label
+  point_is_made around awaits = open_is_made pass.asm label (point_is_open around awaits)
+
+  pub binds_point : {new : Codegen}
+      → Closes pass.asm new.asm label
+      → new.resume_points ≡ cleared pass.resume_points number
+      → Resumes pass new
+  binds_point {new} closes clears = record {
+    awaits = λ around awaits.
+        closes_middle pass.asm _ label _ (lies_between around awaits) new.asm closes
+        ∙ append_assoc around _ _
+        ∙ ap (around ++◌) (sym (ap points_in clears ∙ parts.without_it));
+    grows = omega only closes;
+    count = ap length clears ∙ length-set pass.resume_points number None;
+  }
+
+pub skips_point : {old new : Codegen} (number : ℕ)
+    → point_at old.resume_points number ≡ Maybe.none
+    → new.asm ≡ old.asm
+    → new.resume_points ≡ cleared old.resume_points number
+    → Resumes old new
+skips_point {old} number is_none same clears = record {
+  awaits = λ _ awaits. rw (same, clears, nothing_cleared old.resume_points number is_none) awaits;
+  grows = rw same omega;
+  count = ap length clears ∙ length-set old.resume_points number None;
+}
+
+pub stays_complete : {old new : Codegen}
+    → Resumes old new
+    → IsComplete old.asm × (old.resume_points ≡ [])
+    → IsComplete new.asm
+stays_complete {new} step (is_complete, has_none) =
+    let none_left = is_empty new.resume_points (step.count ∙ ap length has_none) in
+    rw none_left at (step.awaits [] (rw has_none is_complete))

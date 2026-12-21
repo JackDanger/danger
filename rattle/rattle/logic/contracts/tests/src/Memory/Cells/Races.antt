@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two programs that break `Sync` and `Send`. Each has a run with a data race, so neither has a proof.
+-- Each also has a control, in which only one thread acts and the same schedule ends well.
+mod Races {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Target use x86_64
+from RattleContracts.Crate {𝓁} use item_in
+from RattleContractsTests.Memory.Cells.CellInterface {𝓁} use cell_definition, cell_replace_id
+from RattleContractsTests.Memory.Cells.Code use cell_replace, rc_clone, rc_new
+from RattleContractsTests.Memory.Cells.RcInterface {𝓁} use rc_clone_id, rc_new_id
+from RattleContractsTests.Memory.Cells.RefCellInterface {𝓁} use
+    pointer_definition, refcell_definition
+from RattleContractsTests.Queue.Mir.Core use mmap
+from RattleContractsTests.Queue.Mir.Ids use allocate_id
+from RattleContractsTests.Support.Twins use EndsWith, faults
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    Body, Function, Generics, Operand, Statement, Static, Term, aggregate_constant, bool, call,
+    constant, copy, function, function_pointer, generic, int, intrinsic, known, named_term,
+    next_constant, no_constants, non_null, raw_pointer, return, scalar_constant, skip, spawn,
+    static_pointer, store, type_term, u64, u8, unit, with_storage, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use returned
+from RattleMachineTests.Build use at, first_call, fn, generic_fn, over, program, word, ◌≔◌
+from RattleSep.Conclusion use Guarantee, Guarantees
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Path use refl
+
+abbrev finished : Body
+finished = return (constant unit 0) ⨾ skip
+
+-- Function 0 is `main`, and 1 is what the other thread runs. The allocator maps a block at a time.
+abbrev two_threads : (main child : Function) → List Static → Program
+two_threads main child statics =
+    let empty = program x86_64 [] [] in
+    record empty {
+      declarations = record empty.declarations {
+        types =
+            item_in
+              [ (910, cell_definition), (913, refcell_definition), (914, pointer_definition) ];
+      };
+      functions = item_in [
+        (0, main),
+        (1, child),
+        (allocate_id, mmap),
+        (cell_replace_id, cell_replace),
+        (rc_new_id, rc_new),
+        (rc_clone_id, rc_clone),
+      ];
+      statics = statics;
+    }
+
+abbrev idle : Function
+idle = fn [ raw_pointer ] unit [] λ _. finished
+
+abbrev start_child : (entry started : ℕ) → Operand → Body → Body
+start_child entry started argument rest =
+    entry ≔ function_pointer (function 1 [])
+    ⨾ started ≔ intrinsic spawn [ copy entry, argument, constant (int u64) 0 ]
+    ⨾ rest
+
+abbrev HasNoProof : Program → Type (𝓁 + 1)
+HasNoProof it = (g : Guarantee {𝓁}) → ¬ (Guarantees it (first_call it []) g)
+
+abbrev MayEndWell : Program → Type 0
+MayEndWell it = EndsWith it (first_call it []) [ (0, 0), (1, 0) ] (returned Value.unit) []
+
+-- ---- static CELL: Cell<u8> = Cell::new(0);  spawn(|| CELL.replace(1));  CELL.replace(1);
+
+abbrev cell_terms : List Term
+cell_terms = [ type_term (int u8), named_term 910 [ 0 ] ]
+
+abbrev static_cell : Static
+static_cell = record {
+  id = 0;
+  terms = cell_terms;
+  type = generic 1;
+  initial =
+      aggregate_constant (generic 1) 0 (next_constant (scalar_constant (int u8) 0) no_constants);
+  writable = true;
+}
+
+abbrev set_static : (cell old : ℕ) → Body
+set_static cell old =
+    cell ≔ static_pointer 0
+    ⨾ call old (function cell_replace_id [ known 0 ]) [ copy cell, constant (int u8) 1 ]
+    ⨾ finished
+
+abbrev with_static_cell : (child : Function) → Program
+with_static_cell child =
+    two_threads
+      (generic_fn (over 0 cell_terms) [] unit [ non_null, bool, non_null, int u8 ]
+        λ entry started cell old.
+          start_child entry started (constant raw_pointer 0) (set_static cell old))
+      child [ static_cell ]
+
+abbrev pub shared_static : Program
+shared_static =
+    with_static_cell
+      (generic_fn (over 0 cell_terms) [ raw_pointer ] unit [ non_null, int u8 ] λ _. set_static)
+
+pub static_cell_races : HasNoProof shared_static
+static_cell_races =
+    faults shared_static (first_call shared_static []) {events = []} [ (0, 0), (1, 0) ] refl
+
+static_cell_alone : MayEndWell (with_static_cell idle)
+static_cell_alone = refl
+
+-- ---- let a = Rc::new(1);  let b = a.clone();  spawn(move || b.clone());  a.clone();
+
+abbrev of_rc : Generics
+of_rc = over 0 [ type_term (int u8), named_term 914 [ 0 ] ]
+
+abbrev clone : (rc place : ℕ) → Statement
+clone rc place = call rc (function rc_clone_id [ known 0 ]) [ copy place ]
+
+abbrev with_sent_rc : (child : Function) → Program
+with_sent_rc child =
+    two_threads
+      (generic_fn of_rc [] unit [ non_null, raw_pointer, generic 1, non_null, bool ]
+        λ a b rc entry started.
+          with_storage a (generic 1) (
+            call rc (function rc_new_id [ known 0 ]) [ constant (int u8) 1 ]
+            ⨾ store (at a (generic 1)) (copy rc)
+            ⨾ clone rc a
+            ⨾ call b (function allocate_id []) [ word 8 ]
+            ⨾ store (at b (generic 1)) (copy rc)
+            ⨾ start_child entry started (copy b) (clone rc a ⨾ finished))
+          ⨾ skip)
+      child []
+
+abbrev pub sent_rc : Program
+sent_rc =
+    with_sent_rc (generic_fn of_rc [ raw_pointer ] unit [ generic 1 ] λ b rc. clone rc b ⨾ finished)
+
+pub sent_rc_races : HasNoProof sent_rc
+sent_rc_races = faults sent_rc (first_call sent_rc []) {events = []} [ (0, 0), (1, 0) ] refl
+
+sent_rc_unused : MayEndWell (with_sent_rc idle)
+sent_rc_unused = refl

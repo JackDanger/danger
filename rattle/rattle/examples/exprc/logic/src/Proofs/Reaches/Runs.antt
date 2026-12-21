@@ -1,0 +1,88 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every path begins some run, and the rest of a fair run is fair.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from RattleX86Thread.Setup use Outside, Process, linux
+use X86.Base.Lts
+from X86.Base.Lts use Lts
+from X86.Init use none, refl, ◌≡◌
+from X86.Isa use x86Isa
+from X86.Machine.Fair use Often
+from X86.Proofs.Basics use add_one
+use X86User.Machine.Closed
+from X86User.Machine.Properties use Reachable, Run, Run-Fair
+from X86User.Machine.Step use Activity, Step
+from X86User.Machine.UserConfig use UserConfig
+from native.Nat use add_assoc
+from std.Path use ap, subst
+
+abbrev prepend : {A : Type 0} → A → (ℕ → A) → ℕ → A
+prepend first _ zero = first
+prepend _ rest (suc t) = rest t
+
+mod _ {Label State : Type 0} {Steps : Lts Label State} where
+  abbrev with_first_step : {before : State} {label : Label} (run : Lts.Run Steps)
+      → Steps before label (run.state 0)
+      → Lts.Run Steps
+  with_first_step {before} {label} run first = record {
+    state = prepend before run.state;
+    label = prepend label run.label;
+    step = elim [ zero ↦ first | suc t ↦ rw (add_one (suc t)) (rw (add_one t) at (run.step t)) ];
+  }
+
+  lead_into : {start end : State}
+      → Lts.Reachable Steps start end
+      → (run : Lts.Run Steps) → run.state 0 ≡ end
+      → (t : ℕ)
+      → (longer : Lts.Run Steps) × (longer.state 0 ≡ start)
+        × (u : ℕ) × (longer.state u ≡ run.state t)
+  lead_into Lts.Reachable.start run first t = (run, first, t, refl)
+  lead_into (Lts.Reachable.step path step) run first t =
+      lead_into path (with_first_step run (rw (← first) at step)) refl (suc t)
+
+often_later : (Fact : ℕ → Type 0) (u : ℕ) → Often Fact → Often λ t. Fact (u + t)
+often_later Fact u often t =
+    let (v, late, holds) = often (u + t) in
+    let same : v ≡ u + (v - u) = omega in (v - u, omega, subst Fact same holds)
+
+mod _ {config : UserConfig} {world : Outside} {start : Process} where
+  pub run_through : {end : Process}
+      → Reachable x86Isa config linux world start end
+      → (run : Run x86Isa config linux world start) × (t : ℕ) × (run.state t ≡ end)
+  run_through {end} path =
+      let (run, first, t, passes) =
+        lead_into path
+          (record {
+            state = λ _. end;
+            label = λ _. record { activity = Activity.background; task = none };
+            step = λ _. Closed.Step.ofMachine Step.stutter;
+          })
+          refl 0 in
+      (record { run = run; first = first }, t, passes)
+
+  mod _ (run : Run x86Isa config linux world start) where
+    pub path_to : (t : ℕ) → Reachable x86Isa config linux world start (run.state t)
+    path_to zero = rw run.first Lts.Reachable.start
+    path_to (suc t) = Lts.Reachable.step (path_to t) (rw (add_one t) at (run.step t))
+
+    abbrev pub after : (u : ℕ) → Run x86Isa config linux world (run.state u)
+    after u = record {
+      run = record {
+        state = λ t. run.state (u + t);
+        label = λ t. run.label (u + t);
+        step = λ t. rw (add_assoc u t 1) at (run.step (u + t));
+      };
+      first = ap run.state omega;
+    }
+
+    pub fair_after : (u : ℕ) → Run-Fair run → Run-Fair (after u)
+    fair_after u fair = record {
+      runs = λ thread. often_later _ u (fair.runs thread);
+      drains = λ thread t.
+          let (v, late, drained) = often_later _ u (fair.drains thread) t in
+          (v, late, rw (add_assoc u v 1) at drained);
+      moves = λ task. often_later _ u (fair.moves task);
+      delivers = λ thread. often_later _ u (fair.delivers thread);
+    }

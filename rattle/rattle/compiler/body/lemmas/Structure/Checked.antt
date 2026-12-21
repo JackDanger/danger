@@ -1,0 +1,269 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A body that passes `Checking` has `Structure`'s places, flags and `await`s.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.body.specs.Checking use
+    has_one_flag, is_body, is_rvalue, is_well_formed, is_well_formed_coroutine, term_of
+from Rattle.body.specs.Erasure use LangItems
+from Rattle.body.specs.Internal.Locating use
+    FindsPlace, FindsValue, HasTerms, IsErasable, IsLocated, KeepsSlices, ValueHasTerms
+from Rattle.body.specs.Lemmas.Bodies use statements_in_order
+from Rattle.body.specs.Lemmas.Built use built_parts
+from Rattle.body.specs.Lemmas.Structure.CheckedPlaces use
+    is_readable, is_stored, is_writable, owned_is_not_indexed, same_memory, switch_is_on_writable
+from Rattle.body.specs.Lemmas.Structure.Statements use Passes, each_passes
+from Rattle.body.specs.Meaning use
+    body_at, coroutine_of, function_of, place_of, rvalue_of, statement_of
+use Rattle.body.specs.Storage
+from Rattle.body.specs.Storage use after, stored, within
+from Rattle.body.specs.Structure use
+    IsRvalue, IsStatement, IsStructured, IsWritable, is_indexed, is_number
+use Rattle.body.specs.Types
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Types.FunctionCoroutine use Coroutine
+from Rattle.body.specs.Typing use OfPlace, entry_of, head_of
+from Rattle.body.types use
+    function-Node as Node, handle-Extent as Extent, handle-Variable as Variable,
+    place-Place as Place, statement-Rvalue as Rvalue, statement-Statement as Statement
+from Rattle.types.specs.Checks.Kinds use World
+from Rattle.types.types use head-Access as Access, lang-LangItem as LangItem, table-Ty as Ty
+from RattleLanguage.Options use all
+from RattleLemmas.Lists use slice
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Proofs.Quantifiers use All-append, All-cons, All-head, All-nil, All-tail
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Tests use IsTrue
+from RattleLists.Cases use both_true
+from native.List use drop, length, length-drop, take, take-append-drop, take_of_length-le
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use subst, sym, ◌∙◌, ◌≡◌
+
+always : {A : Type 0} (it : Option A) (Holds : A → Type 0) → ((x : A) → Holds x) → IfSome it Holds
+always None _ _ = tt
+always (Some x) _ holds = holds x
+
+mod _ {A B : Type 0} (f : A → B) where
+  pub unmapped :
+      (Holds : B → Type 0) (xs : List A) → All Holds (map f xs) → All (λ x. Holds (f x)) xs
+  unmapped Holds [] _ = All-nil λ x. Holds (f x)
+  unmapped Holds (x ∷ xs) each =
+      All-cons (λ x. Holds (f x)) x xs (All-head Holds (f x) (map f xs) each)
+        (unmapped Holds xs (All-tail Holds (f x) (map f xs) each))
+
+  pub all_mapped : (test : B → Bool) (xs : List A)
+      → IsTrue (all test (map f xs))
+      → All (λ x. IsTrue (test (f x))) xs
+  all_mapped test [] _ = All-nil λ x. IsTrue (test (f x))
+  all_mapped test (x ∷ xs) passes =
+      let (first, rest) = both_true _ _ passes in
+      All-cons (λ x. IsTrue (test (f x))) x xs first (all_mapped test xs rest)
+
+pub in_both_parts : {A : Type 0} (Holds : A → Type 0) (xs : List A) (start middle : ℕ)
+    → start ≡ 0
+    → All Holds (slice xs start middle)
+    → All Holds (slice xs middle (length xs))
+    → All Holds xs
+in_both_parts Holds xs start middle starts front back =
+    let count : middle - 0 ≡ middle = omega in
+    let first : All Holds (take middle xs) = rw (starts, count) at front in
+    let left : length (drop middle xs) ≤ length xs - middle = omega (length-drop middle xs) in
+    subst (All Holds) (take-append-drop middle xs)
+      (All-append Holds _ _ first (subst (All Holds) (take_of_length-le _ left) back))
+
+mod _ (world : World) (lang : LangItem → Option ℕ) (f : Function) where
+  value_from_parts : (value : Rvalue)
+      → FindsValue world lang f value
+      → ValueHasTerms world lang f value
+      → IsRvalue world lang f value
+  value_from_parts (Rvalue.Read _) finds _ = finds
+  value_from_parts (Rvalue.Take _) finds _ = finds
+  value_from_parts (Rvalue.Borrow _ _) finds _ = finds
+  value_from_parts (Rvalue.Address _) finds _ = finds
+  value_from_parts (Rvalue.VariantOf _) finds _ = finds
+  value_from_parts (Rvalue.Reborrow _) finds _ = finds
+  value_from_parts _ _ terms = terms
+
+  statement_from_parts : (may_await : Bool) (statement : Statement)
+      → FindsPlace world lang f may_await statement
+      → HasTerms world lang f statement
+      → IsStatement world lang f may_await statement
+  statement_from_parts _ (Statement.Assign _ value) finds terms = value_from_parts value finds terms
+  statement_from_parts _ (Statement.Write _ _) finds terms = (finds, terms)
+  statement_from_parts _ (Statement.Replace _ _ _) finds (value, shows) = (finds, value, shows)
+  statement_from_parts _ (Statement.Drop _ _) finds terms = (finds, terms)
+  statement_from_parts _ (Statement.Switch _ _ _) finds _ = finds
+  statement_from_parts _ (Statement.Await _ _) (may, in_memory) terms = (may, in_memory, terms)
+  statement_from_parts _ _ _ terms = terms
+
+  pub structured_from_parts : (may_await : Bool)
+      → IsLocated world lang f may_await
+      → IsErasable world lang f may_await
+      → IsStructured world lang f may_await
+  structured_from_parts may_await located rest = record {
+    settled = rest.settled;
+    families = rest.families;
+    drops = rest.drops;
+    result = rest.result;
+    values = rest.values;
+    operands = rest.operands;
+    callees = rest.callees;
+    flags = located.flags;
+    homes = rest.homes;
+    statements = λ index other inside.
+        statement_from_parts may_await _ (located.statements index other inside)
+          (rest.statements index other inside);
+    layouts = rest.layouts;
+  }
+
+  can_switch : (place : Place)
+      → IsWritable world lang f place
+      → OfPlace world f place
+          λ ty. is_number (head_of world f ty) ≡ false → IsWritable world lang f place
+  can_switch place writable =
+      always (entry_of world f place)
+        (λ entry. is_number (head_of world f entry.ty) ≡ false → IsWritable world lang f place)
+        λ _ _. writable
+
+  may_also_await : (statement : Statement)
+      → FindsPlace world lang f false statement
+      → FindsPlace world lang f true statement
+  may_also_await (Statement.Await _ _) (never, _) = absurd (cc only never)
+  may_also_await _ finds = finds
+
+mod _ (world : World) (lang : LangItem → Option ℕ) (known : LangItems) (table : Types.Table)
+    (number : Ty → Types.Ty) where
+  mod _ (f : Function) (slices : KeepsSlices world lang f known table number)
+      (is_coroutine : Bool) where
+    finds_value : (xs : List ℕ) (x : Variable) (value : Rvalue)
+        → IsTrue (
+            is_rvalue known
+              (function_of table number f)
+              is_coroutine xs
+              (rvalue_of number (stored f.tables) x value))
+        → FindsValue world lang f value
+    finds_value xs _ (Rvalue.Read place) passes =
+        is_readable world lang known table number f is_coroutine xs slices place passes
+    finds_value xs _ (Rvalue.Take place) passes =
+        is_readable world lang known table number f is_coroutine xs slices place
+          (both_true _ _ passes).0
+    finds_value xs _ (Rvalue.Borrow Access.Owning place) passes =
+        is_stored world lang known table number f is_coroutine xs slices place
+          (both_true _ _ passes).0
+    finds_value xs _ (Rvalue.Borrow Access.OwningPinned place) passes =
+        is_stored world lang known table number f is_coroutine xs slices place
+          (both_true _ _ passes).0
+    finds_value xs _ (Rvalue.Borrow _ place) passes =
+        is_stored world lang known table number f is_coroutine xs slices place passes
+    finds_value xs _ (Rvalue.Address place) passes =
+        is_stored world lang known table number f is_coroutine xs slices place passes
+    finds_value xs _ (Rvalue.VariantOf place) passes =
+        is_writable world lang known table number f is_coroutine xs slices place passes
+    finds_value xs _ (Rvalue.Reborrow place) passes =
+        is_writable world lang known table number f is_coroutine xs slices place passes
+    finds_value _ _ _ _ = tt
+
+    finds_place : (statement : Statement)
+        → Passes known
+            (function_of table number f)
+            is_coroutine
+            (statement_of number (stored f.tables) statement)
+        → FindsPlace world lang f is_coroutine statement
+    finds_place (Statement.Assign x value) it =
+        finds_value it.in_scope x value (both_true _ _ it.passes).1
+    finds_place (Statement.Write place _) it =
+        is_writable world lang known table number f is_coroutine it.in_scope slices place
+          (both_true _ _ it.passes).0
+    finds_place (Statement.Replace place _ _) it =
+        is_stored world lang known table number f is_coroutine it.in_scope slices place
+          (both_true _ _ it.passes).0
+    finds_place (Statement.Drop place _) it =
+        is_stored world lang known table number f is_coroutine it.in_scope slices place
+          (both_true _ _ (both_true _ _ it.passes).0).0
+    finds_place (Statement.Switch place _ _) it =
+        let typed = place_of number (stored f.tables) place in
+        can_switch world lang f place (
+          is_writable world lang known table number f is_coroutine it.in_scope slices place (
+            switch_is_on_writable world lang known table number f is_coroutine it.in_scope typed
+              (term_of known (function_of table number f) is_coroutine typed)
+              (both_true _ _ it.passes).1))
+    finds_place (Statement.Await its _) it =
+        let (locals, stored_future) =
+          both_true _ _ (both_true _ _ (both_true _ _ (both_true _ _ it.passes).0).0).0 in
+        ((both_true _ _ (both_true _ _ locals).0).0,
+          sym (same_memory world lang known table number f is_coroutine its.future)
+            ∙ (both_true _ _ stored_future).1)
+    finds_place _ _ = tt
+
+    finds_places : (extent : Extent) (xs : List ℕ)
+        → IsTrue (Storage.is_body (stored f.tables) extent)
+        → IsTrue (
+            is_body known
+              (function_of table number f)
+              is_coroutine xs 0
+              (body_at number (stored f.tables) extent))
+        → All
+            (λ (node : Node). FindsPlace world lang f is_coroutine node.statement)
+            (within f.tables.nodes extent)
+    finds_places extent xs whole passes index other inside =
+        let Checked = Passes known (function_of table number f) is_coroutine in
+        finds_place _ (
+          unmapped (λ (node : Node). statement_of number (stored f.tables) node.statement) Checked
+            (within f.tables.nodes extent)
+            (subst (All Checked)
+              (statements_in_order number (stored f.tables) f.body f.is_built extent whole)
+              (each_passes known (function_of table number f) is_coroutine _ xs 0 passes))
+            index other inside)
+
+    flags_are_plain :
+        IsTrue (is_well_formed known (function_of table number f) is_coroutine)
+        → All (λ place. is_indexed world lang f place ≡ false) f.tables.flagged
+    flags_are_plain passes index other inside =
+        let has_one =
+          all_mapped (place_of number (stored f.tables))
+            (has_one_flag known (function_of table number f) is_coroutine) f.tables.flagged
+            (both_true _ _ (both_true _ _ (both_true _ _ passes).0).0).0 index other inside in
+        owned_is_not_indexed world lang known table number f is_coroutine _
+          (both_true _ _ (both_true _ _ (both_true _ _ has_one).0).0).0
+
+    located_with :
+        IsTrue (is_well_formed known (function_of table number f) is_coroutine)
+        → All
+            (λ (node : Node). FindsPlace world lang f is_coroutine node.statement)
+            (within f.tables.nodes (after (stored f.tables) f.body))
+        → IsLocated world lang f is_coroutine
+    located_with passes rest =
+        let parts = built_parts (stored f.tables) f.body f.is_built in
+        record {
+          flags = flags_are_plain passes;
+          statements =
+              in_both_parts (λ (node : Node). FindsPlace world lang f is_coroutine node.statement)
+                f.tables.nodes f.body.field-0.start f.body.field-0.end (eq_of_eqb _ _ parts.starts)
+                (finds_places f.body.field-0 _ parts.whole (both_true _ _ passes).1) rest;
+        }
+
+  -- `Checking` reads nothing after the body of a function.
+  pub function_is_located : (f : Function)
+      → KeepsSlices world lang f known table number
+      → within f.tables.nodes (after (stored f.tables) f.body) ≡ []
+      → IsTrue (is_well_formed known (function_of table number f) false)
+      → IsLocated world lang f false
+  function_is_located f slices ends passes =
+      located_with f slices false passes
+        (rw ends (All-nil λ (node : Node). FindsPlace world lang f false node.statement))
+
+  pub coroutine_is_located : (it : Coroutine)
+      → KeepsSlices world lang it.function known table number
+      → IsTrue (is_well_formed_coroutine known (coroutine_of table number it))
+      → IsLocated world lang it.function true
+  coroutine_is_located it slices passes =
+      let f = it.function in
+      let first_four = (both_true _ _ (both_true _ _ (both_true _ _ passes).0).0).0 in
+      let (body, on_cancel) = both_true _ _ (both_true _ _ (both_true _ _ first_four).0).0 in
+      located_with f slices true body λ index other inside. may_also_await world lang f _ (
+        finds_places f slices false (after (stored f.tables) f.body) _
+          (built_parts (stored f.tables) f.body f.is_built).rest on_cancel index other inside)

@@ -1,0 +1,293 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A type's ghost fields, which every value of it meets. They may name the real fields of their variant.
+
+use crate::clauses::{check_names_of_code, on_one_line};
+use crate::data::kept::{invariants_in, kept_invariant, unkept_names};
+use crate::data::values::field_name;
+use crate::data::{Data, Meaning, ignoring};
+use crate::names::{Library, Named, logic};
+use crate::scope::Sort;
+use crate::stating::Stated;
+use crate::traits::default_bodies::is_in_name;
+use crate::{Error, Feature, Ghost, Summaries, Summary};
+use antt::Term;
+use base::Name;
+use syntax::{FieldKind, Fields, ItemKind};
+use types::{DataRef, Variant};
+
+pub(crate) fn summarize(item: syntax::Item<'_>, variants: &[Variant]) -> Option<Summary> {
+    let mut ghosts = Vec::new();
+    for (position, variant) in variants.iter().enumerate() {
+        if !ghost_fields(item, position).is_empty() {
+            ghosts.push(Ghost {
+                name: Name::new(variant.name()),
+                has_default: false,
+            });
+        }
+    }
+    if ghosts.is_empty() {
+        None
+    } else {
+        Some(Summary::of_trait(ghosts))
+    }
+}
+
+/// Notes the ghost fields' text, and the real fields that they may read. No statement depends on this.
+pub(crate) fn note_constrained(summaries: &mut Summaries, item: syntax::Item<'_>, ty: DataRef<'_>) {
+    for (position, variant) in ty.get().variants().iter().enumerate() {
+        summaries.insert_invariant_text(ty.id(), position, ghost_fields_text(item, position));
+        for (_, claim) in ghost_fields(item, position) {
+            let text = claim.as_str().as_bytes();
+            for field in variant.fields() {
+                if has_word(text, field_name(field).as_bytes())
+                    || has_word(text, "this-value".as_bytes())
+                {
+                    summaries.insert_constrained(ty.id(), position, field.position() as usize);
+                }
+            }
+        }
+    }
+}
+
+fn ghost_fields_text(item: syntax::Item<'_>, position: usize) -> String {
+    let mut text = String::new();
+    for (name, claim) in ghost_fields(item, position) {
+        let joint = if text.is_empty() { "" } else { "; " };
+        text.push_str(&format!("{joint}{name} : {}", on_one_line(claim.as_str())));
+    }
+    text
+}
+
+fn has_word(text: &[u8], word: &[u8]) -> bool {
+    let (mut index, mut may_start) = (0, true);
+    while index < text.len() {
+        if may_start
+            && text.split_at(index).1.starts_with(word)
+            && !matches!(text.get(index.saturating_add(word.len())), Some(&next) if is_in_name(next))
+        {
+            return true;
+        }
+        may_start = !is_in_name(text[index]);
+        index += 1;
+    }
+    false
+}
+
+fn ghost_fields<'a>(item: syntax::Item<'a>, position: usize) -> Vec<(&'a str, syntax::Term<'a>)> {
+    let fields = match item.kind() {
+        ItemKind::Struct(it) => Some(it.fields()),
+        ItemKind::Enum(it) => it.variants().get(position).map(|variant| variant.fields()),
+        _ => None,
+    };
+
+    let mut found = Vec::new();
+    if let Some(Fields::Named(written) | Fields::Tuple(written)) = fields {
+        for index in 0..written.len() {
+            if let FieldKind::Ghost { name, ty } = written.element(index).kind() {
+                found.push((name.as_str(), ty));
+            }
+        }
+    }
+    found
+}
+
+impl<'w, 'a> Data<'w, 'a> {
+    /// Whether it has ghost fields, and a value doesn't show the fields that they are about.
+    pub(crate) fn has_invariant_by_variant(&self) -> bool {
+        self.has_ghost_fields() && !(matches!(self.meaning, Meaning::Fields) && self.is_record())
+    }
+
+    pub(super) fn has_ghost_fields(&self) -> bool {
+        self.written.summaries.of_type(self.id()).is_some()
+    }
+
+    pub(crate) fn define_invariant(&mut self, stated: &mut Stated) -> Result<(), Error> {
+        match self.meaning {
+            Meaning::Owns(_) | Meaning::BuiltIn(_) if self.has_ghost_fields() => {
+                return Err(Error::Unsupported(Feature::OtherInvariant));
+            }
+            Meaning::Owns(_) | Meaning::BuiltIn(_) => return Ok(()),
+            Meaning::Unseen if self.has_ghost_fields() => return Err(Error::NeedsModel),
+            _ if self.has_invariant_by_variant() => return self.define_for_variants(stated),
+            _ => {}
+        }
+
+        let binders = self.invariant_binders()?;
+        let count = binders.len();
+
+        let body = match self.definition.variants() {
+            [only] if self.has_ghost_fields() => {
+                let mut names = Named::new();
+                for field in only.fields() {
+                    names.push(
+                        &field_name(field),
+                        Term::project(Term::Local(count), &field_name(field)),
+                    );
+                }
+                if names.shares_a_name(&binders) {
+                    return Err(Error::AmbiguousName);
+                }
+                names.into_lets(self.claims(only, 0, count)?)
+            }
+            _ => logic("Trivial"),
+        };
+
+        let binders = binders.with("this-value", self.value_at_slots());
+        if !self.has_ghost_fields() {
+            self.written.define(
+                stated,
+                Library::Contracts,
+                "invariant",
+                binders,
+                Term::UniverseAboveLevel(0),
+                body,
+            );
+            return Ok(());
+        }
+
+        let again = self.invariant_binders()?;
+        let again = again.with("this-value", self.value_at_slots());
+        self.define_raised(stated, "invariant", binders, again, body);
+        Ok(())
+    }
+
+    fn value_at_slots(&self) -> Term {
+        let mut value = self.read_values();
+        for slot in &self.type_slots() {
+            value = value.apply(self.terms.variable(slot));
+        }
+        value
+    }
+
+    /// Defines `PART-as-written`, and `PART` at the logic's level. Both take the same binders.
+    fn define_raised(
+        &self,
+        stated: &mut Stated,
+        part: &str,
+        first: Named,
+        again: Named,
+        body: Term,
+    ) {
+        let written = format!("{part}-as-written");
+        let mut claim = self.own(&written);
+        for variable in 0..again.len() {
+            claim = claim.apply(Term::Local(variable));
+        }
+
+        let library = Library::Contracts;
+        self.written.define(stated, library, &written, first, Term::UniverseOfBody, body);
+        let raised = logic("Raised").apply(claim);
+        self.written.define(
+            stated,
+            library,
+            part,
+            again,
+            Term::UniverseAboveLevel(0),
+            raised,
+        );
+    }
+
+    fn define_for_variants(&mut self, stated: &mut Stated) -> Result<(), Error> {
+        for (position, (variant, fields)) in self.ty.variants_with_fields().into_iter().enumerate()
+        {
+            let binders = self.invariant_binders()?;
+            let count = binders.len();
+            let binders = binders.then(self.field_binders(&fields)?);
+
+            let part = format!("invariant-{}", variant.name());
+            let body = self.claims(variant, position, count)?;
+            if self.has_claims(position) {
+                let again = self.invariant_binders()?;
+                let again = again.then(self.field_binders(&fields)?);
+                self.define_raised(stated, &part, binders, again, body);
+                continue;
+            }
+            self.written.define(
+                stated,
+                Library::Contracts,
+                &part,
+                binders,
+                Term::UniverseAboveLevel(0),
+                body,
+            );
+        }
+        Ok(())
+    }
+
+    fn has_claims(&self, position: usize) -> bool {
+        matches!(self.written.syntax, Some(item) if !ghost_fields(item, position).is_empty())
+    }
+
+    /// It is under `count` of `invariant_binders`.
+    fn claims(&self, variant: &Variant, position: usize, count: usize) -> Result<Term, Error> {
+        let mut claims = Named::new();
+        if let Some(item) = self.written.syntax {
+            for (name, ty) in ghost_fields(item, position) {
+                for bound in &unkept_names(self.written.item) {
+                    if has_word(ty.as_str().as_bytes(), bound.as_bytes()) {
+                        return Err(Error::Unsupported(Feature::UnkeptBound));
+                    }
+                }
+                claims.push(name, self.written.snippet(ty));
+            }
+        }
+        if claims.len() == 0 {
+            return Ok(logic("Trivial"));
+        }
+
+        // No claim has a result, so a field may have that name.
+        let mut spellings = Vec::new();
+        for field in variant.fields() {
+            if field.name() != "result" {
+                spellings.push(field.name());
+            }
+        }
+        check_names_of_code(&spellings)?;
+        let body = Term::RecordType(Box::new(claims.into_fields()));
+        Ok(self.members_by_name(count)?.into_lets(body))
+    }
+
+    /// `λ D fixed ends model. ..`, under one variable. A type parameter's values are just models here.
+    pub(crate) fn invariant_of_model(&self) -> Term {
+        let (fixed, model) = (2, || Term::Local(4));
+        if self.takes_members() {
+            let own = kept_invariant(0, invariants_in(fixed));
+            return ignoring(4, own.apply(Term::Local(3)).apply(model()));
+        }
+        if self.has_invariant_by_variant() {
+            let mut holds = self.at_models("holds");
+            for slot in &self.terms.scope.slots_of(Sort::Const) {
+                holds = holds.apply(logic("number_in").apply(self.as_passed(fixed, slot.index)));
+            }
+            return ignoring(4, holds.apply(model()));
+        }
+
+        let mut claim = self.own("invariant");
+        for (index, slot) in self.terms.scope.slots().iter().enumerate() {
+            if slot.sort == Sort::Type {
+                claim = claim.apply(logic("CodeValue"));
+            } else if slot.sort == Sort::Const {
+                claim = claim.apply(logic("number_in").apply(self.as_passed(fixed, index)));
+            }
+        }
+        ignoring(4, claim.apply(self.at_models("read").apply(model())))
+    }
+
+    /// A part that takes what a reader does, in that term.
+    fn at_models(&self, part: &str) -> Term {
+        let (declarations, ends) = (1, 3);
+
+        let mut term = self.own(part).apply(Term::Local(declarations));
+        for _ in self.type_slots() {
+            term = term.apply(logic("CodeValue"));
+        }
+
+        term = term.apply(Term::Local(ends));
+        for _ in self.type_slots() {
+            term = term.apply(logic("read_code"));
+        }
+        term
+    }
+}

@@ -1,0 +1,658 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Why the check of a proposed value is right: what each step of walk/deciding/lookup/agrees.rt
+-- reads from the tables.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, operand, test
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.specs.TheConstants use REGS
+from Rattle.mid.types use BinOp, Cond, Func, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.mid_flow.types use dom-Dom as Dom
+from Rattle.simplify.specs.Lemmas.Walking.Edges.Moves use Move-not_nop
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Reading use
+    Known-Tells, Makes-Select, def_Shown, is_Makes
+from Rattle.simplify.specs.Walk.Conditions use InTest, TestHas
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Lookup use
+    AboveIs, Agrees, BelowEnd, ChosenIs, CombinedIs, ConstantIs, CountIs, Covers, FitsAbove, Here,
+    IsShift, Kept, MaskedIs, NumberIs, Picks, ReadsHere, RuledOut, ShiftsAlike, Stands, TurnedIs,
+    WorthIs
+from Rattle.simplify.specs.Walk.Told use
+    Has, Knows, Live, Told, WalkOk, dom_of, looked, out_of, tables_of
+from Rattle.simplify.specs.Walk.Values use DefIs, KnownIs
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-deciding-lookup-Hint as Hint,
+    walk-deciding-lookup-agrees-Supposed as Supposed, walk-deciding-lookup-arms-Masked as Masked,
+    walk-state-Tables as Tables, walk-state-Walk as Walk, walk-tables-values-Values as Values
+from Rattle.support.specs.Support use width_of
+from Rattle.walk_rules.specs.Lemmas.Bits use and_assoc, and_is, and_low, bits'
+from Rattle.walk_rules.specs.Lemmas.Gives use Makes-Bin, Makes-Move, Makes-zext
+from Rattle.walk_rules.specs.Lemmas.Masks use covered
+from Rattle.walk_rules.specs.Lemmas.Shifts use Shr-zero, shl_zero
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use Sound₁
+from Rattle.walk_rules.specs.Words use at
+from Rattle.walk_theory.specs.Facts use Fact, Meets, Names
+from Rattle.walk_theory.specs.Leaves use Decides, Under
+from Rattle.walk_theory.specs.Lemmas.Defined use Bool-cases
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Proofs.Tests use Passes-eqb_self, Passes-ltb, lt_of_Passes-ltb
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width as W, bits
+from RattleLemmas.Words use truncate
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_and_comm, two-pow-le-two-pow, two-pow-le-two-pow as pow_mono,
+    two-pow-pos
+from native.Bool use eqb, ltb
+from native.List use get_or, set
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- a place written with what it holds
+pub set_own : {A : Type 0} (l : List A) (i : ℕ) (d : A) → set l i (get_or l i d) ≡ l
+set_own [] i d = refl
+set_own (x ∷ xs) zero d = refl
+set_own (x ∷ xs) (suc i) d = ap (λ r. x ∷ r) (set_own xs i d)
+
+pub true_of : (b : Bool) → Passes b → b ≡ true
+true_of true t = refl
+true_of false t = absurd t
+
+pub un_not : (b : Bool) → not b ≡ false → Passes b
+un_not true e = tt
+un_not false e = absurd (true≢false e)
+
+pub lt_dec : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+lt_dec a b = elim (Bool-cases (ltb a b)) [
+  | inl e ↦ inl (lt_of_Passes-ltb a b (rw e tt))
+  | inr e ↦ let n : ¬ (a < b) = λ h. rw e at (Passes-ltb a b h) in inr (omega n)
+]
+
+-- no writer is any of these
+Bin-not_nop : (op : BinOp) (s : Size) (d : Reg) (a b : Operand) → ¬ (Inst.Bin op s d a b ≡ Inst.Nop)
+Bin-not_nop op s d a b e = subst (λ (j : Inst). Passes (looked j)) e tt
+
+zext_not_nop : (w : Width) (d a : Reg) → ¬ (Inst.Zext w d a ≡ Inst.Nop)
+zext_not_nop w d a e = subst (λ (j : Inst). Passes (looked j)) e tt
+
+Select-not_nop : (t : Test) (d : Reg) (a b : Operand) → ¬ (Inst.Select t d a b ≡ Inst.Nop)
+Select-not_nop t d a b e = subst (λ (j : Inst). Passes (looked j)) e tt
+
+-- a writer as told
+pub def_is :
+    (out : Func) (v : Values) (o : Operand) (i j : Inst) → DefIs i out v o → i ≡ j → DefIs j out v o
+def_is out v o i j d e = subst (λ (x : Inst). DefIs x out v o) e d
+
+-- the writer is a move of a number
+pub constant_Move : (out : Func) (v : Values) (o : Operand) (i : Inst) (d : Reg) (n : ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Move d (Operand.Imm n)
+    → ConstantIs out v o (Option.some n)
+constant_Move out v (Operand.Imm x) i d n e is_i =
+    absurd (Move-not_nop (def_is out v (Operand.Imm x) i _ e is_i))
+constant_Move out v (Operand.Reg q) i d n e is_i = λ fs sc k has area ρ ρ' ε m under.
+    let sh =
+      def_Shown fs sc out v q (Inst.Move d (Operand.Imm n)) k has
+        (def_is out v (Operand.Reg q) i _ e is_i) tt in
+    is_Makes area ρ ρ' ε m q.id d.id _ _ (Makes-Move d (Operand.Imm n)) (sh.0 area ρ ρ' ε m under)
+
+pub constant_of :
+    (out : Func) (v : Values) (o : Operand) (i : Inst) (d : Reg) (src : Operand) (r : Option ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Move d src
+    → NumberIs src r
+    → ConstantIs out v o r
+constant_of out v o i d src Option.none e is_i n = tt
+constant_of out v o i d src (Option.some b) e is_i n = constant_Move out v o i d b e (rw n at is_i)
+
+pub chosen_is :
+    (s : Supposed) (t : Test) (y₀ n₀ o : Operand) (c : Cond) (w : Width) (l r₀ : Operand) (b : ℕ)
+    → t ≡ Test.Int c w l r₀
+    → l ≡ Operand.Reg s.key
+    → r₀ ≡ Operand.Imm b
+    → ((o ≡ y₀) × (compare c (width w) (truncate (width w) s.bits) (truncate (width w) b) ≡ true))
+      ⊎ ((o ≡ n₀)
+          × (compare c (width w) (truncate (width w) s.bits) (truncate (width w) b) ≡ false))
+    → ChosenIs s t y₀ n₀ (Option.some o)
+chosen_is s t y₀ n₀ o c w l r₀ b is_t is_l is_r way = (c, w, b, rw (← is_l, ← is_r) is_t, way)
+
+-- ---- worth_of
+pub worth_Move :
+    (out : Func) (v : Values) (s : Supposed) (o : Operand) (i : Inst) (d : Reg) (src : Operand)
+    (r : Option ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Move d src
+    → NumberIs src r
+    → WorthIs out v s o r
+worth_Move out v s o i d src Option.none e is_i n = tt
+worth_Move out v s o i d src (Option.some b) e is_i n = λ fs sc k has area ρ ρ' ε m under x.
+    constant_Move out v o i d b e (rw n at is_i) fs sc k has area ρ ρ' ε m under
+
+pub worth_Bin :
+    (out : Func) (v : Values) (s : Supposed) (o : Operand) (i : Inst) (d : Reg) (op : BinOp)
+    (z : Size) (a b : Operand) (ra rb r : Option ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Bin op z d a b
+    → WorthIs out v s a ra
+    → WorthIs out v s b rb
+    → CombinedIs op z ra rb r
+    → WorthIs out v s o r
+worth_Bin out v s o i d op z a b ra rb Option.none e₀ is_i wa wb c = tt
+worth_Bin out v s (Operand.Imm x) i d op z a b ra rb (Option.some n) e₀ is_i wa wb c =
+    absurd (Bin-not_nop op z d a b (def_is out v (Operand.Imm x) i _ e₀ is_i))
+worth_Bin out v s (Operand.Reg q) i d op z a b ra rb (Option.some n) e₀ is_i wa wb c =
+    λ fs sc k has area ρ ρ' ε m under x.
+      let e = def_is out v (Operand.Reg q) i _ e₀ is_i in
+      let (p₁, p₂, e₁, e₂, is_n) = c in
+      let sh = def_Shown fs sc out v q (Inst.Bin op z d a b) k has e tt in
+      let h₁ : operand ρ' a ≡ p₁ = (rw e₁ at wa) fs sc k sh.1.0 area ρ ρ' ε m under x in
+      let h₂ : operand ρ' b ≡ p₂ = (rw e₂ at wb) fs sc k sh.1.1.0 area ρ ρ' ε m under x in
+      rw (is_n, ← h₁, ← h₂)
+        (is_Makes area ρ ρ' ε m q.id d.id _ _ (Makes-Bin op z d a b) (sh.0 area ρ ρ' ε m under))
+
+width_small : (w : Width) → bits (width w) ≤ 64
+width_small Width.W8 = omega
+width_small Width.W16 = omega
+width_small Width.W32 = omega
+width_small Width.W64 = omega
+
+pub worth_zext :
+    (out : Func) (v : Values) (s : Supposed) (o : Operand) (i : Inst) (d src : Reg) (from : Width)
+    (mask : ℕ) (ra r : Option ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Zext from d src
+    → WorthIs out v s (Operand.Reg src) ra
+    → mask ≡ 2 ^ bits (width from) - 1
+    → CombinedIs BinOp.And Size.S64 ra (Option.some mask) r
+    → WorthIs out v s o r
+worth_zext out v s o i d src from mask ra Option.none e₀ is_i wa is_mask c = tt
+worth_zext out v s (Operand.Imm x) i d src from mask ra (Option.some n) e₀ is_i wa is_mask c =
+    absurd (zext_not_nop from d src (def_is out v (Operand.Imm x) i _ e₀ is_i))
+worth_zext out v s (Operand.Reg q) i d src from mask ra (Option.some n) e₀ is_i wa is_mask c =
+    λ fs sc k has area ρ ρ' ε m under x.
+      let e = def_is out v (Operand.Reg q) i _ e₀ is_i in
+      let (p₁, p₂, e₁, e₂, is_n) = c in
+      let sh = def_Shown fs sc out v q (Inst.Zext from d src) k has e tt in
+      let h₁ : ρ' src.id ≡ p₁ = (rw e₁ at wa) fs sc k sh.1.0 area ρ ρ' ε m under x in
+      let mask₂ : p₂ ≡ mask = worth_bits e₂ in
+      let low = and_low Size.S64 p₁ (bits (width from)) (width_small from) in
+      rw (is_n, mask₂, is_mask, low, ← h₁)
+        (is_Makes area ρ ρ' ε m q.id d.id _ _ (Makes-zext from d src) (sh.0 area ρ ρ' ε m under))
+  where
+    worth_bits : {x y : ℕ} → Option.some x ≡ Option.some y → y ≡ x
+    worth_bits {x} e = sym (ap (λ (r : Option ℕ). elim r [ Option.none ↦ x | Option.some b ↦ b ]) e)
+
+-- what a way taken reads
+pub chosen_Live :
+    (f : Func) (s : Supposed) (t : Test) (y₀ n₀ : Operand) (k : Option Operand) (o : Operand)
+    → ChosenIs s t y₀ n₀ k
+    → k ≡ Option.some o
+    → Live f y₀
+    → Live f n₀
+    → Live f o
+chosen_Live f s t y₀ n₀ k o ch is_k ly ln =
+    let (c, w, b, is_t, way) = subst (ChosenIs s t y₀ n₀) is_k ch in
+    elim way [ inl p ↦ rw p.0 ly | inr p ↦ rw p.0 ln ]
+
+pub worth_Select :
+    (out : Func) (v : Values) (s : Supposed) (o : Operand) (i : Inst) (d : Reg) (t₀ : Test)
+    (y₀ n₀ taken : Operand) (r : Option ℕ) (k₀ : Option Operand)
+    → DefIs i out v o
+    → i ≡ Inst.Select t₀ d y₀ n₀
+    → ChosenIs s t₀ y₀ n₀ k₀
+    → k₀ ≡ Option.some taken
+    → WorthIs out v s taken r
+    → WorthIs out v s o r
+worth_Select out v s o i d t₀ y₀ n₀ taken Option.none k₀ e₀ is_i ch is_k wt = tt
+worth_Select out v s (Operand.Imm x) i d t₀ y₀ n₀ taken (Option.some b) k₀ e₀ is_i ch is_k wt =
+    absurd (Select-not_nop t₀ d y₀ n₀ (def_is out v (Operand.Imm x) i _ e₀ is_i))
+worth_Select out v s (Operand.Reg q) i d t₀ y₀ n₀ taken (Option.some b) k₀ e₀ is_i ch is_k wt =
+    λ fs sc k has area ρ ρ' ε m under x.
+      let (c, w, n, is_t, way) = subst (ChosenIs s t₀ y₀ n₀) is_k ch in
+      let t = Test.Int c w (Operand.Reg s.key) (Operand.Imm n) in
+      let e = def_is out v (Operand.Reg q) i _ e₀ (rw (← is_t) is_i) in
+      let sh = def_Shown fs sc out v q (Inst.Select t d y₀ n₀) k has e tt in
+      let is_it : ρ' q.id ≡ cond (test ρ' t) (operand ρ' y₀) (operand ρ' n₀) =
+        is_Makes area ρ ρ' ε m q.id d.id _ _ (Makes-Select t d y₀ n₀) (sh.0 area ρ ρ' ε m under) in
+      let read : test ρ' t
+          ≡ compare c (width w) (truncate (width w) s.bits) (truncate (width w) n) =
+        ap (λ (y : ℕ). compare c (width w) (truncate (width w) y) (truncate (width w) n)) x in
+      elim way [
+        | inl p ↦
+            is_it ∙ rw (read, p.1, ← p.0) (wt fs sc k (rw p.0 sh.1.1.1.0) area ρ ρ' ε m under x)
+        | inr p ↦
+            is_it ∙ rw (read, p.1, ← p.0) (wt fs sc k (rw p.0 sh.1.1.1.1.0) area ρ ρ' ε m under x)
+      ]
+
+-- ---- constant and value_above
+pub constant_number :
+    (out : Func) (v : Values) (n : ℕ) → ConstantIs out v (Operand.Imm n) (Option.some n)
+constant_number out v n fs sc k has area ρ ρ' ε m under = refl
+
+-- a word at or above the bound of an unsigned test fails it
+below_fails : (x n end : ℕ) → x < 2 ^ 64 → n ≤ end → end ≤ x → ltb (x % 2 ^ 64) (n % 2 ^ 64) ≡ false
+below_fails x n end word p q = elim (Bool-cases (ltb (x % 2 ^ 64) (n % 2 ^ 64))) [
+  | inl e ↦ let l : x % 2 ^ 64 < n % 2 ^ 64 = lt_of_Passes-ltb _ _ (rw e tt) in absurd omega
+  | inr e ↦ e
+]
+
+ult_is : (w : W) (x y : ℕ) → compare Cond.Ult w x y ≡ ltb x y
+unfolding compare
+ult_is w x y = refl
+
+above_of :
+    (out : Func) (v : Values) (key : Reg) (end : ℕ) (o : Operand) (i : Inst) (d : Reg) (t₀ : Test)
+    (y₀ n₀ : Operand) (n b : ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Select t₀ d y₀ n₀
+    → t₀ ≡ Test.Int Cond.Ult Width.W64 (Operand.Reg key) (Operand.Imm n)
+    → n ≤ end
+    → ConstantIs out v n₀ (Option.some b)
+    → (fs : List Fact) (sc : ℕ → Bool) → Knows fs sc out v
+    → Has sc o
+    → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Under fs area ρ ρ' ε m
+    → end ≤ ρ' key.id
+    → operand ρ' o ≡ b
+above_of out v key end (Operand.Imm x) i d t₀ y₀ n₀ n b e₀ is_i is_t low c =
+    absurd (Select-not_nop _ d y₀ n₀ (def_is out v (Operand.Imm x) i _ e₀ is_i))
+above_of out v key end (Operand.Reg q) i d t₀ y₀ n₀ n b e₀ is_i is_t low c =
+    λ fs sc k has area ρ ρ' ε m under high.
+      let t = Test.Int Cond.Ult Width.W64 (Operand.Reg key) (Operand.Imm n) in
+      let e = def_is out v (Operand.Reg q) i _ e₀ (rw (← is_t) is_i) in
+      let sh = def_Shown fs sc out v q (Inst.Select t d y₀ n₀) k has e tt in
+      let is_it : ρ' q.id ≡ cond (test ρ' t) (operand ρ' y₀) (operand ρ' n₀) =
+        is_Makes area ρ ρ' ε m q.id d.id _ _ (Makes-Select t d y₀ n₀) (sh.0 area ρ ρ' ε m under) in
+      let fails : test ρ' t ≡ false =
+        ult_is _ _ _ ∙ below_fails (ρ' key.id) n end (under.0.0 key.id) low high in
+      is_it ∙ rw fails (c fs sc k sh.1.1.1.1.0 area ρ ρ' ε m under)
+
+pub above_Select :
+    (out : Func) (v : Values) (hint : Hint) (i : Inst) (d : Reg) (t₀ : Test) (y₀ n₀ : Operand)
+    (r : Option ℕ)
+    → DefIs i out v hint.picked
+    → i ≡ Inst.Select t₀ d y₀ n₀
+    → BelowEnd hint t₀
+    → ConstantIs out v n₀ r
+    → AboveIs out v hint r
+above_Select out v hint i d t₀ y₀ n₀ Option.none e is_i below c = tt
+above_Select out v hint i d t₀ y₀ n₀ (Option.some b) e is_i below c =
+    above_of out v hint.key hint.end hint.picked i d t₀ y₀ n₀ below.0 b e is_i below.1 below.2 c
+
+-- ---- masks
+-- an and with a word of k bits reads only k bits of the other word
+and_cut : (k x y : ℕ) → y < 2 ^ k → bit_and (x % 2 ^ k) y ≡ bit_and x y
+and_cut k x y small =
+    let cut_y : bit_and (2 ^ k - 1) y ≡ y =
+      bit_and_comm (2 ^ k - 1) y ∙ bit_and-two-pow-sub-one k y ∙ mod-eq_of_lt small in
+    rw (← bit_and-two-pow-sub-one k x, and_assoc x (2 ^ k - 1) y, cut_y) refl
+
+pub word_of_lem :
+    (sc : ℕ → Bool) (o : Operand) (fs : List Fact) (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+    → Has sc o
+    → Under fs area ρ ρ' ε m
+    → operand ρ' o < 2 ^ 64
+word_of_lem sc (Operand.Reg r) fs area ρ ρ' ε m has under = under.0.0 r.id
+word_of_lem sc (Operand.Imm n) fs area ρ ρ' ε m has under = has
+
+pub masked_same : (out : Func) (v : Values) (o : Operand)
+    → Live out o
+    → MaskedIs out v o (record { whole = o; mask = 18446744073709551615 })
+masked_same out v o live = record {
+  indexes = live;
+  word = omega;
+  same = λ fs sc k has. (has,
+      λ area ρ ρ' ε m under.
+        let e₁ : bit_and (operand ρ' o) 18446744073709551615 ≡ operand ρ' o % 2 ^ 64 =
+          bit_and-two-pow-sub-one 64 (operand ρ' o) in
+        sym (e₁ ∙ mod-eq_of_lt (word_of_lem sc o fs area ρ ρ' ε m has under)));
+}
+
+-- an and with a number
+width-bits : (s : Size) → bits (width (width_of s)) ≡ bits' s
+width-bits Size.S32 = refl
+width-bits Size.S64 = refl
+
+small_low : (s : Size) (n : ℕ) → n % 2 ^ bits' s < 2 ^ 64
+small_low Size.S32 n = omega
+small_low Size.S64 n = omega
+
+pub masked_and :
+    (out : Func) (v : Values) (o : Operand) (i : Inst) (x : Reg) (op : BinOp) (s : Size)
+    (l r₀ : Operand) (n m : ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Bin op s x l r₀
+    → op ≡ BinOp.And
+    → r₀ ≡ Operand.Imm n
+    → Live out l
+    → m ≡ n % 2 ^ bits (width (width_of s))
+    → MaskedIs out v o (record { whole = l; mask = m })
+masked_and out v (Operand.Imm c) i x op s l r₀ n m e₀ is_i is_op is_r live is_m =
+    absurd (Bin-not_nop op s x l r₀ (def_is out v (Operand.Imm c) i _ e₀ is_i))
+masked_and out v (Operand.Reg q) i x op s l r₀ n m e₀ is_i is_op is_r live is_m =
+    let e = def_is out v (Operand.Reg q) i _ e₀ (rw (← is_op, ← is_r) is_i) in
+    let is_low : m ≡ n % 2 ^ bits' s = rw (← width-bits s) is_m in
+    record {
+      indexes = live;
+      word = rw is_low (small_low s n);
+      same = λ fs sc k has.
+          let sh = def_Shown fs sc out v q (Inst.Bin BinOp.And s x l (Operand.Imm n)) k has e tt in
+          (sh.1.0,
+            λ area ρ ρ' ε z under.
+              let made =
+                is_Makes area ρ ρ' ε z q.id x.id _ _ (Makes-Bin BinOp.And s x l (Operand.Imm n))
+                  (sh.0 area ρ ρ' ε z under) in
+              let small : n % 2 ^ bits' s < 2 ^ bits' s = omega (two-pow-pos (bits' s)) in
+              made
+              ∙ and_is s (operand ρ' l) n
+              ∙ rw is_low (and_cut (bits' s) (operand ρ' l) (n % 2 ^ bits' s) small));
+    }
+
+pub masked_zext :
+    (out : Func) (v : Values) (o : Operand) (i : Inst) (x src : Reg) (from : Width)
+    (whole : Operand) (m : ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Zext from x src
+    → Live out (Operand.Reg src)
+    → whole ≡ Operand.Reg src
+    → m ≡ 2 ^ bits (width from) - 1
+    → MaskedIs out v o (record { whole = whole; mask = m })
+masked_zext out v (Operand.Imm c) i x src from whole m e₀ is_i live is_w is_m =
+    absurd (zext_not_nop from x src (def_is out v (Operand.Imm c) i _ e₀ is_i))
+masked_zext out v (Operand.Reg q) i x src from whole m e₀ is_i live is_w is_m =
+    let e = def_is out v (Operand.Reg q) i _ e₀ is_i in
+    record {
+      indexes = rw is_w live;
+      word = rw is_m (
+          omega (two-pow-le-two-pow (bits (width from)) 64 (width_small from),
+            two-pow-pos (bits (width from))));
+      same = λ fs sc k has.
+          let sh = def_Shown fs sc out v q (Inst.Zext from x src) k has e tt in
+          (rw is_w sh.1.0,
+            λ area ρ ρ' ε z under.
+              let made =
+                is_Makes area ρ ρ' ε z q.id x.id _ _ (Makes-zext from x src)
+                  (sh.0 area ρ ρ' ε z under) in
+              rw (is_w, is_m)
+                (made ∙ sym (bit_and-two-pow-sub-one (bits (width from)) (ρ' src.id))));
+    }
+
+-- ---- what a shift by the picked word comes to
+shift_word :
+    (out : Func) (v : Values) (o : Operand) (i : Inst) (y : Reg) (op : BinOp) (a : Operand) (n : ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Bin op Size.S64 y a (Operand.Imm n)
+    → (fs : List Fact) (sc : ℕ → Bool) → Knows fs sc out v
+    → Has sc o
+    → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (z : Mem) → Under fs area ρ ρ' ε z
+    → operand ρ' o ≡ at Size.S64 op (operand ρ' a) n
+shift_word out v (Operand.Imm c) i y op a n e₀ is_i =
+    absurd (Bin-not_nop op Size.S64 y a (Operand.Imm n) (def_is out v (Operand.Imm c) i _ e₀ is_i))
+shift_word out v (Operand.Reg q) i y op a n e₀ is_i = λ fs sc k has area ρ ρ' ε z under.
+    let sh =
+      def_Shown fs sc out v q (Inst.Bin op Size.S64 y a (Operand.Imm n)) k has
+        (def_is out v (Operand.Reg q) i _ e₀ is_i) tt in
+    is_Makes area ρ ρ' ε z q.id y.id _ _ (Makes-Bin op Size.S64 y a (Operand.Imm n))
+      (sh.0 area ρ ρ' ε z under)
+
+pub shifts_none :
+    (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (shifted input : Operand)
+    (i : Inst) (x : Reg) (op : BinOp) (a r : Operand)
+    → DefIs i out t.values shifted
+    → i ≡ Inst.Bin op Size.S64 x a r
+    → IsShift op
+    → r ≡ hint.picked
+    → input ≡ a
+    → Picks out t d b hint 0
+    → ShiftsAlike out t d b hint shifted input
+shifts_none out t d b hint (Operand.Imm c) input i x op a r e₀ is_i way is_r is_a picks =
+    absurd (Bin-not_nop op Size.S64 x a r (def_is out t.values (Operand.Imm c) i _ e₀ is_i))
+shifts_none out t d b hint (Operand.Reg q) input i x op a r e₀ is_i way is_r is_a picks =
+    λ fs sc told hk hs hi.
+      let e = def_is out t.values (Operand.Reg q) i _ e₀ is_i in
+      let sh = def_Shown fs sc out t.values q (Inst.Bin op Size.S64 x a r) told.knows hs e tt in
+      let has_p : Has sc hint.picked = rw is_r at sh.1.1.0 in
+      λ area ρ ρ' ε z under.
+        let made =
+          is_Makes area ρ ρ' ε z q.id x.id _ _ (Makes-Bin op Size.S64 x a r)
+            (sh.0 area ρ ρ' ε z under) in
+        let none : operand ρ' r ≡ 0 = rw is_r (picks fs sc told hk has_p area ρ ρ' ε z under) in
+        let word : operand ρ' a < 2 ^ 64 = word_of_lem sc a fs area ρ ρ' ε z sh.1.0 under in
+        let low : operand ρ' a % 2 ^ 64 ≡ operand ρ' a = mod-eq_of_lt word in
+        rw is_a (
+          made
+          ∙ rw none (elim way [
+            | inl p ↦ rw p (shl_zero Size.S64 (operand ρ' a) ∙ low)
+            | inr p ↦ rw p (Shr-zero Size.S64 (operand ρ' a) ∙ low)
+          ]))
+
+pub shifts_by :
+    (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (shifted input : Operand)
+    (i : Inst) (x : Reg) (op : BinOp) (a r : Operand) (n : ℕ) (found : Option ℕ)
+    → DefIs i out t.values shifted
+    → i ≡ Inst.Bin op Size.S64 x a r
+    → r ≡ hint.picked
+    → CountIs out t.values op a input found
+    → found ≡ Option.some n
+    → Picks out t d b hint n
+    → ShiftsAlike out t d b hint shifted input
+shifts_by out t d b hint (Operand.Imm c) input i x op a r n found e₀ is_i is_r count is_f picks =
+    absurd (Bin-not_nop op Size.S64 x a r (def_is out t.values (Operand.Imm c) i _ e₀ is_i))
+shifts_by out t d b hint (Operand.Reg q) input i x op a r n found e₀ is_i is_r count is_f picks =
+    λ fs sc told hk hs hi.
+      let e = def_is out t.values (Operand.Reg q) i _ e₀ is_i in
+      let (i₂, y, d₂, is_i₂) = subst (CountIs out t.values op a input) is_f count in
+      let sh = def_Shown fs sc out t.values q (Inst.Bin op Size.S64 x a r) told.knows hs e tt in
+      let has_p : Has sc hint.picked = rw is_r at sh.1.1.0 in
+      λ area ρ ρ' ε z under.
+        let made =
+          is_Makes area ρ ρ' ε z q.id x.id _ _ (Makes-Bin op Size.S64 x a r)
+            (sh.0 area ρ ρ' ε z under) in
+        let by : operand ρ' r ≡ n = rw is_r (picks fs sc told hk has_p area ρ ρ' ε z under) in
+        made
+        ∙ rw by (
+            sym (
+              shift_word out t.values input i₂ y op a n d₂ is_i₂ fs sc told.knows hi area ρ ρ' ε z
+                under))
+
+-- ---- the two ways to agree, and a number
+pub Agrees-number : (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (n : ℕ)
+    → hint.value ≡ hint.picked
+    → Picks out t d b hint n
+    → Agrees out t d b hint (Operand.Imm n)
+Agrees-number out t d b hint n is_v picks fs sc told hk hv hi area ρ ρ' ε z under =
+    rw is_v (sym (picks fs sc told hk (rw is_v at hv) area ρ ρ' ε z under))
+
+pub Agrees-Masked :
+    (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (input : Operand)
+    (ours theirs : Masked)
+    → MaskedIs out t.values hint.value ours
+    → MaskedIs out t.values input theirs
+    → ours.mask ≡ theirs.mask
+    → ShiftsAlike out t d b hint ours.whole theirs.whole
+    → Agrees out t d b hint input
+Agrees-Masked out t d b hint input ours theirs mo mt same_mask alike fs sc told hk hv hi area ρ ρ' ε
+      z under =
+    let so = mo.same fs sc told.knows hv in
+    let st = mt.same fs sc told.knows hi in
+    let e₁ = so.1 area ρ ρ' ε z under in
+    let e₂ = st.1 area ρ ρ' ε z under in
+    let e₃ = alike fs sc told hk so.0 st.0 area ρ ρ' ε z under in
+    let e₄ : bit_and (operand ρ' ours.whole) ours.mask
+        ≡ bit_and (operand ρ' theirs.whole) theirs.mask =
+      rw (e₃, same_mask) refl in
+    e₂ ∙ sym (e₁ ∙ e₄)
+
+pub Agrees-covered :
+    (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (input : Operand) (ours : Masked)
+    (k lk : Known)
+    → MaskedIs out t.values hint.value ours
+    → KnownIs k t.values input
+    → Sound₁ (truncate (width Width.W64)) (k_of k) (k_of lk)
+    → lk.zeros < 2 ^ 64
+    → bit_and (2 ^ 64 - 1 - lk.zeros) (2 ^ 64 - 1 - ours.mask) ≡ 0
+    → ShiftsAlike out t d b hint ours.whole input
+    → Agrees out t d b hint input
+Agrees-covered out t d b hint input ours k lk mo known sound small none alike fs sc told hk hv hi
+      area ρ ρ' ε z under =
+    let so = mo.same fs sc told.knows hv in
+    let e₁ = so.1 area ρ ρ' ε z under in
+    let e₃ = alike fs sc told hk so.0 hi area ρ ρ' ε z under in
+    let word = word_of_lem sc input fs area ρ ρ' ε z hi under in
+    let meets : Meets (k_of lk) (truncate (width Width.W64) (operand ρ' input)) =
+      sound (operand ρ' input)
+        (Known-Tells fs sc out t.values input k told.knows hi known area ρ ρ' ε z under) in
+    let low : truncate (width Width.W64) (operand ρ' input) ≡ operand ρ' input =
+      mod-eq_of_lt word in
+    let zero : bit_and (operand ρ' input) lk.zeros ≡ 0 = rw low at meets.2 in
+    let kept = covered 64 (operand ρ' input) lk.zeros ours.mask word small mo.word zero none in
+    let e₄ : bit_and (operand ρ' ours.whole) ours.mask ≡ bit_and (operand ρ' input) ours.mask =
+      rw e₃ refl in
+    sym (e₁ ∙ e₄ ∙ kept)
+
+-- ---- a value that the tables rule out
+eq_is : (w : W) (x y : ℕ) → compare Cond.Eq w x y ≡ eqb x y
+unfolding compare
+eq_is w x y = refl
+
+pub ruled_out : (out : Func) (t : Tables) (d : Dom) (b : Label) (s : Supposed) (x y : Operand)
+    → x ≡ Operand.Reg s.key
+    → y ≡ Operand.Imm s.bits
+    → ((fs : List Fact) (sc : ℕ → Bool) (f : Func)
+        → Told fs sc f t.values t.table d b
+        → TestHas sc (Test.Int Cond.Eq Width.W64 x y)
+        → Decides fs (Test.Int Cond.Eq Width.W64 x y) false)
+    → RuledOut out t d b s
+ruled_out out t d b s x y is_x is_y says fs sc told hk area ρ ρ' ε m under e =
+    let word : s.bits < 2 ^ 64 = rw e at (under.0.0 s.key.id) in
+    let has : TestHas sc (Test.Int Cond.Eq Width.W64 x y) = (rw is_x hk, (rw is_y word, tt)) in
+    let no : test ρ' (Test.Int Cond.Eq Width.W64 x y) ≡ false =
+      says fs sc out told has area ρ ρ' ε m under in
+    let yes₁ : test ρ' (Test.Int Cond.Eq Width.W64 x y) ≡ true =
+      rw (is_x, is_y, e) (eq_is _ _ _ ∙ true_of _ (Passes-eqb_self _)) in
+    true≢false (sym yes₁ ∙ no)
+
+pub eq_test : (x y : Operand) (s : Supposed)
+    → x ≡ Operand.Reg s.key
+    → y ≡ Operand.Imm s.bits
+    → s.key.id < REGS
+    → InTest (Test.Int Cond.Eq Width.W64 x y)
+eq_test x y s is_x is_y small = (rw is_x small, (rw is_y tt, tt))
+
+pub below_end : (hint : Hint) (t : Test) (c : Cond) (w : Width) (l r : Operand) (n : ℕ)
+    → t ≡ Test.Int c w l r
+    → c ≡ Cond.Ult
+    → w ≡ Width.W64
+    → l ≡ Operand.Reg hint.key
+    → r ≡ Operand.Imm n
+    → n ≤ hint.end
+    → BelowEnd hint t
+below_end hint t c w l r n is_t is_c is_w is_l is_r low =
+    (n, rw (← is_c, ← is_w, ← is_l, ← is_r) is_t, low)
+
+pub count_is :
+    (out : Func) (v : Values) (op : BinOp) (l o : Operand) (i : Inst) (y : Reg) (other : BinOp)
+    (s : Size) (from rhs : Operand) (r : Option ℕ)
+    → DefIs i out v o
+    → i ≡ Inst.Bin other s y from rhs
+    → other ≡ op
+    → s ≡ Size.S64
+    → from ≡ l
+    → NumberIs rhs r
+    → CountIs out v op l o r
+count_is out v op l o i y other s from rhs Option.none e is_i is_op is_s is_f n = tt
+count_is out v op l o i y other s from rhs (Option.some b) e is_i is_op is_s is_f n =
+    (i, y, e, rw (← is_op, ← is_s, ← is_f, ← n) is_i)
+
+-- ---- picks: each word from lo up to n is covered
+abbrev pub PicksUpTo : Func → Tables → Dom → Label → Hint → ℕ → ℕ → ℕ → Type 0
+PicksUpTo out t d b hint bits lo n = (x : ℕ) → lo ≤ x → x < n → Covers out t d b hint x bits
+
+pub picks_more : (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (bits lo n : ℕ)
+    → PicksUpTo out t d b hint bits lo n
+    → Covers out t d b hint n bits
+    → PicksUpTo out t d b hint bits lo (n + 1)
+picks_more out t d b hint bits lo n up cov x p q = elim (lt_dec x n) [
+  | inl l ↦ up x p l
+  | inr l ↦ let at_n : x ≡ n = omega in rw at_n cov
+]
+
+pub Covers-worth :
+    (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (bits : ℕ) (s : Supposed)
+    (found : Option ℕ)
+    → s.key ≡ hint.key
+    → WorthIs out t.values s hint.picked found
+    → found ≡ Option.some bits
+    → Covers out t d b hint s.bits bits
+Covers-worth out t d b hint bits s found is_k w is_f fs sc told hk hp area ρ ρ' ε m under e =
+    (subst (WorthIs out t.values s hint.picked) is_f w) fs sc told.knows hp area ρ ρ' ε m under
+      (rw is_k e)
+
+pub Covers-out :
+    (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (bits : ℕ) (s : Supposed)
+    → s.key ≡ hint.key
+    → RuledOut out t d b s
+    → Covers out t d b hint s.bits bits
+Covers-out out t d b hint bits s is_k ruled fs sc told hk hp area ρ ρ' ε m under e =
+    absurd (ruled fs sc told (rw is_k hk) area ρ ρ' ε m under (rw is_k e))
+
+pub Picks-done :
+    (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (bits n : ℕ) (k : Known)
+    → PicksUpTo out t d b hint bits k.lo n
+    → KnownIs k t.values (Operand.Reg hint.key)
+    → (hint.end ≤ k.hi → AboveIs out t.values hint (Option.some bits))
+    → (hint.end ≤ n) ⊎ (k.hi < n)
+    → Picks out t d b hint bits
+Picks-done out t d b hint bits n k up known above way fs sc told hk hp area ρ ρ' ε m under =
+    let meets =
+      Known-Tells fs sc out t.values (Operand.Reg hint.key) k told.knows hk known area ρ ρ' ε m
+        under in
+    let low : k.lo ≤ ρ' hint.key.id = meets.0 in
+    let high : ρ' hint.key.id ≤ k.hi = meets.1 in
+    elim (lt_dec (ρ' hint.key.id) n) [
+      | inl l ↦ up (ρ' hint.key.id) low l fs sc told hk hp area ρ ρ' ε m under refl
+      | inr l ↦ elim way [
+        | inl p ↦ above omega fs sc told.knows hp area ρ ρ' ε m under omega
+        | inr p ↦ absurd omega
+      ]
+    ]
+
+pub above_fit : (out : Func) (v : Values) (hint : Hint) (k : Known) (r : Option ℕ) (bits : ℕ)
+    → AboveIs out v hint r
+    → r ≡ Option.some bits
+    → FitsAbove out v hint k bits
+above_fit out v hint k r bits a is_r z = subst (AboveIs out v hint) is_r a
+
+-- ---- turned
+pub reads_here : (w : Walk) → WalkOk w → ReadsHere (out_of w) (tables_of w) (dom_of w) w.block
+reads_here w ok = record {
+  readable = ok.readable;
+  table = ok.table;
+  spans = ok.spans;
+  keys_fit = ok.keys_fit;
+  block = ok.block.0.0;
+}
+
+pub Kept-Has :
+    (fs : List Fact) (sc : ℕ → Bool) (out : Func) (t : Tables) (d : Dom) (b : Label) (o : Operand)
+    → Here fs sc out t d b
+    → Kept t.values o
+    → Has sc o
+Kept-Has fs sc out t d b o told kept = let (i, low, is) = kept in rw (← is) (told.logged i low)
+
+pub turned_hint : (out : Func) (t : Tables) (d : Dom) (b : Label) (hint : Hint) (input : Operand)
+    → Stands out t.values hint
+    → Agrees out t d b hint input
+    → TurnedIs out t d b input hint.value
+turned_hint out t d b hint input st ag = (st.live,
+    λ fs sc told has.
+      let hv : Has sc hint.value = Kept-Has fs sc out t d b hint.value told st.value-kept in
+      let hk : Has sc (Operand.Reg hint.key) =
+        Kept-Has fs sc out t d b (Operand.Reg hint.key) told st.key-kept in
+      (hv, ag fs sc told hk hv has))

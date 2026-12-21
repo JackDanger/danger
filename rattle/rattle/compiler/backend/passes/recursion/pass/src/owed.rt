@@ -1,0 +1,462 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a function still has to do with a call's result.
+
+ghost { from Rattle.mir.specs.Bodies use body_of };
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, operand_of, option_of, rvalue_of, ty_of };
+ghost { from Rattle.mir.types use rvalue-Operand as Operand };
+ghost {
+  from Rattle.recursion.specs.Views use
+    Finds, SameWalk, ending_at, held_of, holds_of, last_entry, maybe_join, operation_of, owed_of,
+    word_of
+};
+ghost { from Rattle.recursion.specs.Walking use Gives, PutsBack, following, held_after, wanted };
+ghost { from Rattle.recursion.types use owed-Held as Held, owed-Task as Task, owed-Walk as Walk };
+ghost { from Rattle.stack.specs.Machine use Goes, lifted };
+ghost { use RattleLanguage.Syntax };
+ghost { from RattleLanguage.Syntax use ◌⨾◌ };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost {
+  from RattleRecursion.Owed use
+    after_call, held_by, in_both, is_first_test, is_form_of, is_truth, join_of, joins, neutral,
+    returned, type_of, wrapping_form
+};
+ghost { from std.Option use some };
+
+use mir::{BinaryOp, Body, IntTy, Local, Mode, Operand, Rvalue, Statement, Ty};
+use stack::{Machine, Step, run};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Sum,
+    Product,
+    ExclusiveOr,
+}
+
+impl Operation {
+    pub fn wrapping_form(self) -> BinaryOp
+        ensures { binary_op_of result ≡ wrapping_form (operation_of self) }
+    {
+        match self {
+            Operation::Sum => BinaryOp::Add(Mode::Wrapping),
+            Operation::Product => BinaryOp::Mul(Mode::Wrapping),
+            Operation::ExclusiveOr => BinaryOp::BitXor,
+        }
+    }
+
+    pub fn neutral(self) -> u64
+        ensures { result ≡ neutral (operation_of self) }
+    {
+        matches!(self, Operation::Product) as u64
+    }
+
+    fn has_form(self, operator: BinaryOp) -> bool
+        ensures { IsTrue result → is_form_of (operation_of self) (binary_op_of operator) ≡ true }
+    {
+        let strict = match self {
+            Operation::Sum => BinaryOp::Add(Mode::Strict),
+            Operation::Product => BinaryOp::Mul(Mode::Strict),
+            Operation::ExclusiveOr => BinaryOp::BitXor,
+        };
+        operator == strict || operator == self.wrapping_form()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Word {
+    Sized(IntTy),
+    Usize,
+    Isize,
+}
+
+impl Word {
+    pub fn of(ty: Ty) -> Option<Word> {
+        match ty {
+            Ty::Int(own) => Some(Word::Sized(own)),
+            Ty::Usize => Some(Word::Usize),
+            Ty::Isize => Some(Word::Isize),
+            _ => None,
+        }
+    }
+
+    pub fn ty(self) -> Ty
+        ensures { ty_of result ≡ type_of (word_of self) }
+    {
+        match self {
+            Word::Sized(own) => Ty::Int(own),
+            Word::Usize => Ty::Usize,
+            Word::Isize => Ty::Isize,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Join {
+    pub operation: Operation,
+    pub word: Word,
+    pub gatherer: Local,
+}
+
+#[derive(Clone, Copy)]
+pub enum Owed {
+    JustResult,
+    JoinedWith(Operand),
+}
+
+/// What lies around a body, from the outside in.
+#[derive(Drop)]
+pub enum Level<'a> {
+    /// The statements after the one that holds the body.
+    Rest(Body<'a>),
+    Block,
+    Loop,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Held {
+    Earlier(Operand),
+    Result,
+    Joined(Operand),
+}
+
+#[derive(Drop)]
+pub(crate) struct Holds {
+    /// The last entry for a local counts.
+    written: Vec<(Local, Held)>,
+    tested: Option<bool>,
+}
+
+impl Holds {
+    fn of(&self, operand: Operand) -> Held
+        ensures { held_of result ≡ held_by (holds_of self.now) (operand_of operand) }
+    {
+        match operand {
+            Operand::Copy(local) => self.of_local(local),
+            Operand::Constant(Ty::Bool, bits) if self.is_truth(bits as u128) => Held::Result,
+            Operand::WideConstant(Ty::Bool, bits) if self.is_truth(bits) => Held::Result,
+            _ => Held::Earlier(operand),
+        }
+    }
+
+    fn of_local(&self, local: Local) -> Held
+        ensures {
+            result ≡ last_entry self.now.written (Held.Earlier (Operand.Copy local)) local
+        }
+    {
+        let mut held = Held::Earlier(Operand::Copy(local));
+        for entry in &self.written {
+            if local == entry.0 {
+                held = entry.1;
+            }
+        }
+        held
+    }
+
+    fn is_truth(&self, bits: u128) -> bool
+        ensures { result ≡ is_truth (option_of self.now.tested) Syntax.Ty.bool bits }
+    {
+        match self.tested {
+            Some(truth) => bits == truth as u128,
+            None => false,
+        }
+    }
+
+    fn is_first_test(&self, test: Operand) -> bool
+        ensures { IsTrue result → is_first_test (holds_of self.now) (operand_of test) ≡ true }
+    {
+        match self.of(test) {
+            Held::Result => self.tested.is_none(),
+            _ => false,
+        }
+    }
+
+    fn in_arm(&self, truth: bool) -> Holds
+        ensures written { result.written ≡ self.now.written }
+        ensures tested { result.tested ≡ Some truth }
+    {
+        Holds {
+            written: self.written.to_vec(),
+            tested: Some(truth),
+        }
+    }
+}
+
+/// Follows the code after a call, for as long as it only moves the result.
+#[derive(Drop)]
+pub struct Walk<'a> {
+    pub join: Option<Join>,
+    pub result: Ty,
+    pub levels: Vec<Level<'a>>,
+}
+
+/// Where to follow the code from. Each has a depth, and only that many of `Walk::levels` are around it.
+#[derive(Drop)]
+pub(crate) enum Task<'a> {
+    Body(usize, Body<'a>, Holds),
+    /// The end of a body.
+    End(usize, Holds),
+    Exit(usize, u32, Holds),
+    Nested(Nested<'a>),
+}
+
+/// A block's body or a branch's arm, with the statements after it.
+#[derive(Drop)]
+pub(crate) struct Nested<'a> {
+    depth: usize,
+    rest: Body<'a>,
+    is_block: bool,
+    inner: Body<'a>,
+    holds: Holds,
+}
+
+#[derive(Drop)]
+pub(crate) enum Frame<'a> {
+    /// After a nested body, put these levels back from this depth on.
+    Inside(usize, Vec<Level<'a>>),
+    /// After the true arm, follow this false arm.
+    OnTrue(Nested<'a>),
+    /// After the false arm, compare with what the true arm owes.
+    OnFalse(Owed),
+}
+
+type Next<'a> = Step<Task<'a>, Frame<'a>, Option<Owed>>;
+
+impl<'a> Machine<Task<'a>> for Walk<'a> {
+    type Frame = Frame<'a>;
+
+    type Value = Option<Owed>;
+
+    ghost contract = { lifted following };
+
+    fn start(&mut self, task: Task<'a>) -> Next<'a> {
+        match task {
+            Task::Body(depth, body, holds) => self.body(depth, body, holds),
+            Task::End(depth, holds) => self.end(depth, holds),
+            Task::Exit(depth, count, holds) => self.exit(depth, count, holds),
+            Task::Nested(it) => self.nested(it),
+        }
+    }
+
+    fn resume(&mut self, frame: Frame<'a>, value: Option<Owed>) -> Next<'a> {
+        match frame {
+            Frame::Inside(depth, above) => {
+                self.put_back(depth, above);
+                Step::Done(value)
+            }
+            Frame::OnTrue(on_false) => match value {
+                Some(if_true) => Step::Call(Task::Nested(on_false), Frame::OnFalse(if_true)),
+                None => Step::Done(None),
+            },
+            Frame::OnFalse(if_true) => match value {
+                Some(if_false) => Step::Done(in_both(if_true, if_false)),
+                None => Step::Done(None),
+            },
+        }
+    }
+}
+
+impl<'a> Walk<'a> {
+    pub fn after_call(&mut self, destination: Local, rest: Body<'a>) -> Option<Owed>
+        ensures walk { SameWalk self.old self.new }
+        ensures owed {
+            Finds result (
+              ending_at self.old
+                (length self.old.levels)
+                (body_of rest)
+                (after_call destination))
+        }
+    {
+        let mut written = Vec::new();
+        written.push((destination, Held::Result));
+        let holds = Holds {
+            written,
+            tested: None,
+        };
+        run(self, Task::Body(self.levels.len(), rest, holds))
+    }
+
+    fn body(&self, depth: usize, mut body: Body<'a>, mut holds: Holds) -> Next<'a>
+        requires { depth ≤ length self.now.levels }
+        ensures { Goes following self.now (Task.Body depth body holds) self.now result }
+    {
+        while let Some(statement) = body.next() {
+            match statement {
+                Statement::Assign(target, value) => {
+                    let Some(held) = self.assigned(&value, &holds) else {
+                        return Step::Done(None);
+                    };
+                    holds.written.push((target, held));
+                }
+                Statement::Label(_) => {}
+                Statement::Block(inner) => {
+                    return Step::Tail(Task::Nested(Nested {
+                        depth,
+                        rest: body,
+                        is_block: true,
+                        inner,
+                        holds,
+                    }));
+                }
+                Statement::Cond(test, on_true, on_false) => {
+                    return branch(depth, body, test, on_true, on_false, &holds);
+                }
+                Statement::Exit(count) => return Step::Tail(Task::Exit(depth, count, holds)),
+                Statement::Return(source) => return Step::Done(self.returned(holds.of(source))),
+                Statement::Unreachable => return Step::Done(Some(Owed::JustResult)),
+                _ => return Step::Done(None),
+            }
+        }
+        Step::Tail(Task::End(depth, holds))
+    }
+
+    fn end(&self, depth: usize, holds: Holds) -> Next<'a>
+        requires { depth ≤ length self.now.levels }
+        ensures { Goes following self.now (Task.End depth holds) self.now result }
+    {
+        let Some(outer) = depth.checked_sub(1) else {
+            return Step::Done(None);
+        };
+        match &self.levels[outer] {
+            Level::Rest(rest) => Step::Tail(Task::Body(outer, rest.clone(), holds)),
+            Level::Block => Step::Tail(Task::End(outer, holds)),
+            Level::Loop => Step::Done(None),
+        }
+    }
+
+    fn exit(&self, depth: usize, count: u32, holds: Holds) -> Next<'a>
+        requires { depth ≤ length self.now.levels }
+        ensures { Goes following self.now (Task.Exit depth count holds) self.now result }
+    {
+        let Some(outer) = depth.checked_sub(1) else {
+            return Step::Done(None);
+        };
+        match &self.levels[outer] {
+            Level::Rest(_) => Step::Tail(Task::Exit(outer, count, holds)),
+            _ if count == 0 => Step::Tail(Task::End(depth, holds)),
+            _ => Step::Tail(Task::Exit(outer, count - 1, holds)),
+        }
+    }
+
+    fn nested(&mut self, it: Nested<'a>) -> Next<'a>
+        requires { it.depth ≤ length self.old.levels }
+        ensures { Goes following self.old (Task.Nested it) self.new result }
+    {
+        let above = self.levels.split_off(it.depth);
+        self.levels.push(Level::Rest(it.rest));
+        if it.is_block {
+            self.levels.push(Level::Block);
+        }
+        Step::Call(
+            Task::Body(self.levels.len(), it.inner, it.holds),
+            Frame::Inside(it.depth, above),
+        )
+    }
+
+    fn put_back(&mut self, depth: usize, mut above: Vec<Level<'a>>)
+        ensures { PutsBack self.old depth above self.new }
+    {
+        self.levels.truncate(depth);
+        self.levels.append(&mut above);
+    }
+
+    fn assigned(&self, value: &Rvalue<'_>, holds: &Holds) -> Option<Held>
+        ensures {
+            Gives result
+              (held_after (maybe_join self.now.join) (holds_of holds.now) (rvalue_of value.now))
+        }
+    {
+        match value {
+            Rvalue::Operand(source) => Some(holds.of(*source)),
+            Rvalue::Binary(operator, ty, left, right) if self.joins(*operator, *ty) => {
+                join_of(holds.of(*left), holds.of(*right))
+            }
+            _ => None,
+        }
+    }
+
+    fn joins(&self, operator: BinaryOp, ty: Ty) -> bool
+        ensures {
+            IsTrue result
+            → joins (maybe_join self.now.join) (binary_op_of operator) (ty_of ty) ≡ true
+        }
+    {
+        match self.join {
+            Some(join) => join.operation.has_form(operator) && join.word.ty() == ty,
+            None => false,
+        }
+    }
+
+    fn returned(&self, held: Held) -> Option<Owed>
+        ensures { Finds result (returned (ty_of self.now.result) (held_of held)) }
+    {
+        match held {
+            Held::Result => Some(Owed::JustResult),
+            Held::Joined(other) => Some(Owed::JoinedWith(other)),
+            Held::Earlier(_) if self.result == Ty::Unit => Some(Owed::JustResult),
+            Held::Earlier(_) => None,
+        }
+    }
+}
+
+fn branch<'a>(
+    depth: usize,
+    rest: Body<'a>,
+    test: Operand,
+    on_true: Body<'a>,
+    on_false: Body<'a>,
+    holds: &Holds,
+) -> Next<'a>
+    ensures {
+        (walk : Walk) (task : Task)
+        → depth ≤ length walk.levels
+        → wanted walk task
+          ≡ ending_at walk depth
+              (Syntax.Statement.cond
+                  (operand_of test)
+                  (body_of on_true)
+                  (body_of on_false)
+                ⨾ body_of rest)
+              (holds_of holds.now)
+        → Goes following walk task walk result
+    }
+{
+    if !holds.is_first_test(test) {
+        return Step::Done(None);
+    }
+    let first = Nested {
+        depth,
+        rest: rest.clone(),
+        is_block: false,
+        inner: on_true,
+        holds: holds.in_arm(true),
+    };
+    let second = Nested {
+        depth,
+        rest,
+        is_block: false,
+        inner: on_false,
+        holds: holds.in_arm(false),
+    };
+    Step::Call(Task::Nested(first), Frame::OnTrue(second))
+}
+
+fn in_both(if_true: Owed, if_false: Owed) -> Option<Owed>
+    ensures { Finds result (in_both (some (owed_of if_true)) (some (owed_of if_false))) }
+{
+    match (if_true, if_false) {
+        (Owed::JustResult, Owed::JustResult) => Some(Owed::JustResult),
+        _ => None,
+    }
+}
+
+fn join_of(left: Held, right: Held) -> Option<Held>
+    ensures { Gives result (join_of (held_of left) (held_of right)) }
+{
+    match (left, right) {
+        (Held::Result, Held::Earlier(other)) | (Held::Earlier(other), Held::Result) => {
+            Some(Held::Joined(other))
+        }
+        _ => None,
+    }
+}

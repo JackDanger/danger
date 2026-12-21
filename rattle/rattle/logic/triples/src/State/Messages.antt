@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An atomic word's messages, latest first.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from RattleAssertions.Views use no_accesses, ◌⊆◌
+from RattleDenotation.Operations use AtomicOp
+from RattleLanguage.Bytes use Bytes, overwrite, range, read_number
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.History use
+    Access, History, Location, Message, View, collide, messages_at, same_location
+from RattleMachine.World use reads, written
+from RattleMemory.Memory use block_id
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What a word holds when it becomes one.
+abbrev pub first_message : (size : ℕ) → Bytes → Message
+first_message size xs = record {
+  access = 0;
+  bytes = overwrite (range 0 size) xs λ _. uninit;
+  view = no_accesses;
+  is_update = false;
+}
+
+abbrev pub latest_of : List Message → Message
+latest_of [] = first_message 0 λ _. uninit
+latest_of (m ∷ _) = m
+
+-- The machine may have older messages, from a time before `start`, which nobody can reach.
+pub data SameMessages (start : View) : (ours theirs : List Message) → Type 0 where
+  same_oldest : {m x : Message} {rest : List Message}
+      → x.bytes ≡ m.bytes
+      → m.view ⊆ x.view
+      → (rest ≡ []) ⊎ (start x.access ≡ true)
+      → SameMessages start [ m ] (x ∷ rest)
+  same_newer : {m : Message} {ours theirs : List Message}
+      → SameMessages start ours theirs
+      → SameMessages start (m ∷ ours) (m ∷ theirs)
+
+pub record WordShape (p : Pointer) (size : ℕ) (latest : Bytes) : Type 0 where
+  pub block : BlockId
+  pub in_block : block_id p ≡ some block
+  pub sized : 0 < size
+  pub aligned : p.address % size ≡ 0
+  pub exact : overwrite (range 0 size) latest (λ _. uninit) ≡ latest
+
+-- In h the word has these messages, and every access to it since `start` was atomic and of its size.
+pub record WordHistory (h : History) (l : Location) (start U : View) (messages : List Message)
+    : Type 0 where
+  pub bounded : (k : ℕ) → U k ≡ true → k < length h.accesses
+  pub alike : SameMessages start messages (messages_at l (latest_of messages).bytes h)
+  pub ordered : (k : ℕ) (a : Access)
+      → get_elem? h.accesses k ≡ some a
+      → collide a.location l ≡ true
+      → (start k || (a.is_atomic && same_location a.location l)) ≡ true
+
+-- A thread with the view V passes over some messages that it hasn't seen, and finds the next.
+pub record Position (V : View) (messages : List Message) : Type 0 where
+  pub passed : List Message
+  pub found : Message
+  pub older : List Message
+  pub parts : messages ≡ passed ++ found ∷ older
+  pub unseen : All (λ (m : Message). V m.access ≡ false) passed
+
+-- Whether an update has read the message after these. `above` says it of the first of them.
+abbrev pub is_claimed : (above : Bool) → List Message → Bool
+is_claimed above [] = above
+is_claimed _ (m ∷ rest) = is_claimed m.is_update rest
+
+abbrev pub stored_by : ⦃D : Declarations⦄ → AtomicOp → (size : ℕ) (old : Bytes) → Option Bytes
+stored_by ⦃D⦄ = written D.target.endianness
+
+-- One way for an atomic operation to go, for a thread with the view V.
+pub record AtomicStep ⦃D : Declarations⦄ (o : AtomicOp) (size : ℕ) (V : View)
+    (messages : List Message) : Type 0 where
+  pub position : Position V messages
+  pub access : ℕ
+  -- The thread's view afterwards.
+  pub view : View
+  pub grows : V ⊆ view
+  pub acquires : reads o ≡ true → position.found.view ⊆ view
+  pub has_access : view access ≡ true
+  pub unclaimed :
+      is_some (stored_by o size position.found.bytes) ≡ true
+      → is_claimed false position.passed ≡ false
+
+mod _ ⦃D : Declarations⦄ {o : AtomicOp} {size : ℕ} {V : View} {messages : List Message}
+    (s : AtomicStep o size V messages) where
+  abbrev pub new_message : Bytes → Message
+  new_message xs = record {
+    access = s.access;
+    bytes = overwrite (range 0 size) xs λ _. uninit;
+    view = s.view;
+    is_update = reads o;
+  }
+
+  abbrev pub after_writing : Option Bytes → List Message
+  after_writing none = messages
+  after_writing (some xs) =
+      s.position.passed ++ new_message xs ∷ s.position.found ∷ s.position.older
+
+  abbrev pub messages_after : List Message
+  messages_after = after_writing (stored_by o size s.position.found.bytes)
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub number_in : Message → Option ℕ
+  number_in m = read_number D.target.endianness 4 m.bytes

@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a static is listed, and that a step from the start of an array to one of its items
+-- wraps only to below the start.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Action, Context, as_pointer, concrete, performs, with_layout
+from RattleDenotation.Expressions use Locals, evaluate, offset_by, with_field, with_place
+from RattleDenotation.Intrinsics use moved_by
+from RattleDenotation.Operations use on_memory
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌
+from RattleLanguage.Layout use Layout, if_small, layout_of, shape_of
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout
+use RattleLanguage.MemoryOp as Memory
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Constant, Local, Ty, array, constant, copy, deref, field_of, further, load, usize
+from RattleLanguage.Target use address_space, max_type_size
+from RattleLanguage.Types use Concrete, Declarations, array_of
+from RattleLanguage.Value use Pointer, ptr
+from RattleMirOptimizer.Proofs.Locals.Elements use at_element
+from RattleMirOptimizer.Proofs.Promote.Moves use array_size, small_count
+from RattleStaticReads.Folded use Reaches, all_of_it, its_element, its_field
+from RattleTables.Table use IsIn
+from native.Bool use leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use get_elem?
+from native.Nat use add-mul-mod_self_left, mod-eq_of_lt, mul-le-mul_right
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub position_in : {A : Type 0} (a : A) (list : List A)
+    → IsIn a list
+    → (position : ℕ) × (get_elem? list position ≡ some a)
+position_in _ [] never = absurd never
+position_in _ (_ ∷ _) (inl here) = (0, ap some (sym here))
+position_in a (_ ∷ rest) (inr later) = let (i, p) = position_in a rest later in (suc i, p)
+
+pub starts_at : {y x : Local} {own ty : Ty} {all part : Constant} {index : ℕ}
+    → Reaches y own all (field_of (deref (copy x) ty) 0 index) part
+    → (y ≡ x) × (own ≡ ty)
+starts_at (its_field all_of_it _) = (refl, refl)
+starts_at (its_element all_of_it _) = (refl, refl)
+
+array_small : (declarations : Declarations) (element : Concrete) (count : ℕ) (whole : Layout)
+    → layout_of declarations (array_of element count) ≡ some whole
+    → whole.size ≤ max_type_size declarations.target
+array_small declarations element count whole found =
+    let ty : Concrete = array_of element count in
+    let (small, a, is_plain) =
+      bind_found (bind (shape_of declarations ty) (if_small declarations))
+        (λ shape. some (aggregate_layout declarations.target ty shape)) found in
+    let (shape, _, is_small) = bind_found (shape_of declarations ty) (if_small declarations) a in
+    let (fits, same) = only_if_found _ shape is_small in
+    let size : shape.size ≡ whole.size =
+      ap (λ (it : Shape). it.size) same
+      ∙ ap (λ (it : Layout). it.size)
+          (some-injective (aggregate_layout declarations.target ty small) whole is_plain) in
+    subst (λ n. n ≤ max_type_size declarations.target) size ((leb-eq-true_iff _ _).0 fits)
+
+before_end : (index count size : ℕ) → index < count → index * size ≤ count * size
+before_end index count size inside = mul-le-mul_right {m = index} {n = count} size omega
+
+wraps_below : (start more space : ℕ)
+    → start < space
+    → more < space
+    → space ≤ start + more
+    → (start + more) % space < start
+wraps_below start more space fits short past =
+    let rest = start + more - space in
+    let parts : start + more ≡ rest + space * 1 = omega in
+    let is : (start + more) % space ≡ rest =
+      ap (λ n. n % space) parts ∙ add-mul-mod_self_left rest space 1 ∙ mod-eq_of_lt omega in
+    omega only (is, short, past)
+
+has_size : (index size : ℕ) → 0 < index * size → 0 < size
+has_size index size some_bytes = by size refl
+  where
+    by : (n : ℕ) → size ≡ n → 0 < size
+    by zero is = absurd (grind only (is, some_bytes))
+    by (suc _) is = omega
+
+either_side : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+either_side a b = by (ltb a b) refl
+  where
+    by : (test : Bool) → ltb a b ≡ test → (a < b) ⊎ (b ≤ a)
+    by true is = inl ((ltb-eq-true_iff a b).0 is)
+    by false is = inr (grind_qf only is)
+
+mod _ (context : Context) (l : Locals) (x : Local) (ty : Ty) where
+  abbrev loading : Pointer → Concrete → Option Action
+  loading at own =
+      with_layout context own λ (found : Layout).
+        performs (on_memory (Memory.load at found.size found.align)) found.decode
+
+  abbrev step : ℤ → Pointer → Concrete → Option Action
+  step n at own =
+      with_layout context own
+        λ (found : Layout). loading (moved_by context at (n *ℤ pos found.size)) own
+
+  abbrev item : ℕ → Option Action
+  item index = evaluate context l (load (further (deref (copy x) ty) (constant usize index)))
+
+  counted : (index : ℕ)
+      → index < 2 ^ 32
+      → item index ≡ with_place context l (deref (copy x) ty) (step (pos index))
+  counted index small =
+      ap (λ found. bind found λ n. with_place context l (deref (copy x) ty) (step n))
+        (small_count context l index small)
+
+  pub item_unset : (index : ℕ) → index < 2 ^ 32 → l x ≡ none → item index ≡ none
+  item_unset index small unset = counted index small ∙ rw unset
+
+  -- The load is that of the array's field, or it starts before the array.
+  pub item_read : (count index : ℕ) (base : Pointer) (own : Concrete) (layout all : Layout)
+      → l x ≡ some (ptr base)
+      → concrete context ty ≡ some own
+      → layout_of context.declarations own ≡ some layout
+      → layout_of context.declarations (array_of own count) ≡ some all
+      → index < count
+      → index < 2 ^ 32
+      → base.address < address_space context.declarations.target
+      → (item index
+          ≡ evaluate context l (load (field_of (deref (copy x) (array ty count)) 0 index)))
+        ⊎ ((moved : Pointer) × (moved.provenance ≡ base.provenance)
+            × (moved.address < base.address)
+            × (0 < layout.size)
+            × (item index
+                ≡ performs (on_memory (Memory.load moved layout.size layout.align)) layout.decode))
+  item_read count index base own layout all points typed laid has_all inside small fits =
+      let size = layout.size in
+      let space = address_space context.declarations.target in
+      let moved = moved_by context base (pos (index * size)) in
+      let steps : item index ≡ loading moved own =
+        counted index small
+        ∙ (λ i. bind (bind (points i) as_pointer) λ at. bind (typed i) (step (pos index) at))
+        ∙ rw laid in
+      elim (either_side (base.address + index * size) space) [
+        | inl stays ↦
+            let (other, has_other, arrives) =
+              at_element context l loading base own count index all has_all inside in
+            let same : loading moved own ≡ loading (offset_by base (index * size)) own =
+              ap (λ (n : ℕ). loading (record base { address = n }) own) (mod-eq_of_lt stays) in
+            inl (
+              steps
+              ∙ same
+              ∙ ap (λ (found : Layout). loading (offset_by base (index * found.size)) own)
+                  (some-injective layout other (sym laid ∙ has_other))
+              ∙ sym arrives
+              ∙ sym λ i. bind (bind (points i) as_pointer) λ at.
+                bind (bind (typed i) λ element. some (array_of element count))
+                  (with_field context l 0 index loading at))
+        | inr wraps ↦
+            let (other, has_other, whole) = array_size context.declarations own count all has_all in
+            let ends : count * size ≡ all.size =
+              ap (λ (found : Layout). count * found.size)
+                (some-injective layout other (sym laid ∙ has_other))
+              ∙ whole in
+            let short : index * size < space = omega only (fits, ends,
+              before_end index count size inside,
+              array_small context.declarations own count all has_all) in
+            inr (moved, refl, wraps_below base.address (index * size) space fits short wraps,
+              has_size index size (omega only (fits, wraps)), steps ∙ rw laid)
+      ]

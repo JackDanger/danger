@@ -1,0 +1,193 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When one whole program is another without the contents of the statics that nothing reaches.
+--
+-- Such a static still takes addresses that the program could otherwise be given. So the first of
+-- them becomes a hole that could hold them all, and the others become empty.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use type_layout
+from RattleDenotation.Program use Program
+from RattleInstances.Program use Instances, IsAmong, no_instances
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Constant, Constants, Function, FunctionId, Impl, Static, StaticId, TermIndex, ThreadLocal, Ty,
+    TypeDefinition, u8
+from RattleLanguage.Target use max_type_size
+from RattleLanguage.Types use Concrete, Declarations, instantiate
+from RattleLanguage.Value use BlockId, Callee
+from RattleLinuxInputs.Inputs use input_bounds_id, input_bytes_id, input_pointers_id
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds
+from RattleMirOptimizer.Foreign use IsTame
+from RattlePruning.Fields use in_fields
+from RattlePruning.Names use Name, in_function, in_static, in_term, in_thread_local
+from RattlePruning.Pruned use MayReplace, starting_at
+from RattlePruning.Selections use Selection, a_method, a_static, by_body
+from RattleTables.Table use IsIn, gather
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev mutual
+  pub pointed_to : Constant → List StaticId
+  pointed_to (Mir.aggregate_constant _ _ fields) = all_pointed_to fields
+  pointed_to (Mir.repeat_constant _ _ element) = pointed_to element
+  pointed_to (Mir.static_constant id _) = [ id ]
+  pointed_to _ = []
+
+  pub all_pointed_to : Constants → List StaticId
+  all_pointed_to Mir.no_constants = []
+  all_pointed_to (Mir.next_constant first rest) = pointed_to first ++ all_pointed_to rest
+
+-- As `Covers`, where only the statics that are `shown` count, and a run finds no other.
+pub record Shows (program : Program) (instance : Instances) (main : FunctionId)
+    (Used : Name → Type 0) (Selected : Selection → Type 0) (shown : StaticId → Bool) : Type 0 where
+  pub has_main : Used main
+  pub has_inputs :
+      (shown input_bytes_id ≡ true)
+      × (shown input_pointers_id ≡ true)
+      × (shown input_bounds_id ≡ true)
+  pub of_selection : (id : StaticId) → Selected (a_static id) → shown id ≡ true
+  pub of_instance :
+      (callee : Callee) (id : FunctionId) → Used callee.id → IsAmong id (instance callee) → Used id
+  pub of_static : (it : Static) (name : Name)
+      → IsIn it program.statics
+      → shown it.id ≡ true
+      → IsIn name (in_static it)
+      → Used name
+  pub of_pointer : (it : Static) (id : StaticId)
+      → IsIn it program.statics
+      → shown it.id ≡ true
+      → IsIn id (pointed_to it.initial)
+      → shown id ≡ true
+  pub of_function : (id : Name) (it : Function) (name : Name)
+      → Used id
+      → program.functions id ≡ some it
+      → IsIn name (in_function it)
+      → Used name
+  pub of_call : (id : Name) (it : Function) (selection : Selection)
+      → Used id
+      → program.functions id ≡ some it
+      → IsIn selection (by_body it.body)
+      → Selected selection
+  pub of_type : (id : Name) (it : TypeDefinition) (name : Name)
+      → Used id
+      → program.declarations.types id ≡ some it
+      → IsIn name (in_fields it)
+      → Used name
+  pub of_impl : (id : Name) (it : Impl) (name : Name)
+      → Used id
+      → program.declarations.impls id ≡ some it
+      → IsIn name (gather in_term it.generics.terms)
+      → Used name
+  pub of_method : (id : Name) (it : Impl) (index : ℕ) (method : FunctionId × List TermIndex)
+      → Used id
+      → program.declarations.impls id ≡ some it
+      → get_elem? it.methods index ≡ some method
+      → Selected (a_method it.trait index)
+      → Used method.0
+  pub of_constant : (id : Name) (it : Impl) (index : ℕ) (found : StaticId)
+      → Used id
+      → program.declarations.impls id ≡ some it
+      → get_elem? it.constants index ≡ some (Mir.in_static found)
+      → shown found ≡ true
+  pub of_thread_local : (id : Name) (it : ThreadLocal) (name : Name)
+      → Used id
+      → program.declarations.thread_locals id ≡ some it
+      → IsIn name (in_thread_local it)
+      → Used name
+
+abbrev pub zeros : StaticId → (count : ℕ) → Static
+zeros id count = record {
+  id = id;
+  terms = [ Mir.type_term (Ty.array (Ty.int u8) count) ];
+  type = Ty.generic 0;
+  initial = Mir.repeat_constant (Ty.generic 0) count (Mir.scalar_constant (Ty.int u8) 0);
+  writable = true;
+}
+
+abbrev pub static_layout : Declarations → Static → Option Layout
+static_layout declarations it =
+    bind (instantiate declarations (record { parameter_count = 0; terms = it.terms }) [])
+      λ terms. type_layout (record { declarations = declarations; environment = terms }) it.type
+
+-- It has room to be aligned, wherever the hole is.
+abbrev pub room_in : Option Layout → ℕ
+room_in (some layout) = layout.size + layout.align
+room_in none = 0
+
+abbrev pub CanAlign : Option Layout → Type 0
+CanAlign (some layout) = 0 < layout.align
+CanAlign none = Unit
+
+mod _ (declarations : Declarations) (shown : StaticId → Bool) where
+  abbrev pub room_for : List Static → ℕ
+  room_for [] = 0
+  room_for (it ∷ rest) =
+      cond (shown it.id) 0 (room_in (static_layout declarations it)) + room_for rest
+
+  pub record MayGo (it : Static) : Type 0 where
+    pub is_hidden : shown it.id ≡ false
+    pub can_align : CanAlign (static_layout declarations it)
+    pub has_arrays : 0 < declarations.limits.max_type_depth
+
+  pub data Vacates : (has_hole : Bool) (old new : List Static) → Type 0 where
+    none_left : {has_hole : Bool} → Vacates has_hole [] []
+    keeps : {has_hole : Bool} {old new : List Static} (it : Static)
+        → shown it.id ≡ true
+        → Vacates has_hole old new
+        → Vacates has_hole (it ∷ old) (it ∷ new)
+    opens : {old new : List Static} (it : Static) (room : ℕ)
+        → MayGo it
+        → room_for (it ∷ old) ≤ room
+        → room ≤ max_type_size declarations.target
+        → Vacates true old new
+        → Vacates false (it ∷ old) (zeros it.id room ∷ new)
+    empties : {old new : List Static} (it : Static)
+        → MayGo it
+        → Vacates true old new
+        → Vacates true (it ∷ old) (zeros it.id 0 ∷ new)
+
+-- A static's block has the static's position.
+abbrev pub is_hidden : List Static → (shown : StaticId → Bool) → BlockId → Bool
+is_hidden statics shown position = elim (get_elem? statics position) [
+  | some it ↦ not (shown it.id)
+  | none ↦ false
+]
+
+abbrev pub with_statics : Program → List Static → Program
+with_statics program statics = record program { statics = statics }
+
+abbrev pub may_select : (used : Name → Bool) → Selection → Bool
+may_select _ (a_method _ _) = true
+may_select used (a_static id) = used id
+
+pub record IsVacated (source : Program) (instance : Instances) (main : FunctionId)
+    (statics : List Static) : Type 0 where
+  pub is_tame : IsTame source.foreign
+  pub ignore_ids : CallsIgnoreIds source.system_calls
+  pub used : Name → Bool
+  pub shows :
+      Shows source instance main (λ id. used id ≡ true) (λ it. may_select used it ≡ true) used
+  pub vacates : Vacates source.declarations used false source.statics statics
+  -- A system call can't tell them apart, so it names neither.
+  pub first : BlockId
+  pub second : BlockId
+  pub are_two :
+      ¬ (first ≡ second)
+      × (is_hidden source.statics used first ≡ true)
+      × (is_hidden source.statics used second ≡ true)
+
+abbrev pub VacatingComposes : Type 0
+VacatingComposes =
+    (config : RuntimeConfig) (source : Program) (main : FunctionId) (statics : List Static)
+    (result : Concrete)
+    → IsVacated source no_instances main statics
+    → MayReplace (starting_at config (with_statics source statics) main result)
+        (starting_at config source main result)

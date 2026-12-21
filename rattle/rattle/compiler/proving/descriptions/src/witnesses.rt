@@ -1,0 +1,339 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Applies a trait's or an impl's description to its arguments.
+
+use crate::Error;
+use crate::futures::is_of_future;
+use crate::implicit::{Mention, subjects_of};
+use crate::terms::{call, cite, library, list, name_of, variable, word};
+use crate::values::{Arguments, Node, Value, Values, if_described};
+use crate::writing::{After, Draft, description, draft, in_mir, members};
+use antt::Term;
+use types::{FAMILY_TYPE, FamilyRef, HeadRef, ItemRef, LangItem, TraitRef};
+
+/// No method's description has this in its name, since `super` is a keyword.
+pub const DEFAULTS_BELOW: &str = "-super-defaults";
+
+impl<'a> Values<'a> {
+    /// A witness's trait, or a definition beside it. Each takes the trait's arguments and then the parts.
+    pub fn of_trait(
+        &mut self,
+        arguments: &Arguments<'a>,
+        witness: &Value<'a>,
+        suffix: &str,
+    ) -> Result<Term, Error> {
+        let of_trait = self.draft_of_trait(arguments, witness, suffix)?;
+        self.write(of_trait)
+    }
+
+    pub fn draft_of_trait(
+        &mut self,
+        arguments: &Arguments<'a>,
+        witness: &Value<'a>,
+        suffix: &str,
+    ) -> Result<Draft<'a>, Error> {
+        let item = self.trait_of(witness).ok_or(Error::NotDescribedYet)?.item();
+        let definition = Term::global(
+            &library(item.krate()),
+            &format!("{}{suffix}", name_of(item.get())),
+        );
+        let passed = self.pass_with_choices(definition, item, arguments);
+        Ok(passed.then(After::PassParts(witness.clone())))
+    }
+
+    /// The caller binds the bound's name to the result.
+    pub fn default_members(
+        &mut self,
+        arguments: &Arguments<'a>,
+        witness: &Value<'a>,
+    ) -> Result<Term, Error> {
+        self.defaulted.push(witness.clone());
+        let defaults = self.draft_defaults(arguments, witness)?;
+        self.write(defaults)
+    }
+
+    fn draft_defaults(
+        &mut self,
+        arguments: &Arguments<'a>,
+        witness: &Value<'a>,
+    ) -> Result<Draft<'a>, Error> {
+        let of = self.trait_of(witness).ok_or(Error::NotDescribedYet)?;
+        if !of.has_defaults_below() {
+            let defaults = self.draft_of_trait(arguments, witness, "-defaults")?;
+            return Ok(draft(word("given")).apply(defaults));
+        }
+        let definition = Term::global(
+            &library(of.item().krate()),
+            &format!("{}{DEFAULTS_BELOW}", name_of(of.item().get())),
+        );
+        let passed = self.pass_with_choices(definition, of.item(), arguments);
+        self.pass_defaulted_parts(passed, witness)
+    }
+
+    pub fn draft_members(&mut self, witness: &Value<'a>) -> Result<Draft<'a>, Error> {
+        match self.node(&self.first_route(witness)) {
+            Node::Bound(name, ..) => Ok(draft(variable(&name))),
+            Node::Defaulted(_, arguments, _) => self.draft_defaults(&arguments, witness),
+            Node::Given(inner, _) => Ok(members(&inner)),
+            Node::BuiltIn(of, subject, arguments) => self.draft_built_in_members(
+                of, &subject, &arguments,
+            ),
+            Node::Built(HeadRef::Impl(it), at) => {
+                let item = it.item();
+                if is_of_future(item) {
+                    return Ok(self.draft_picked(item.name(), item, &at));
+                }
+                Ok(self.pass_with_choices(cite(item), item, &at))
+            }
+            _ => Err(Error::NotDescribedYet),
+        }
+    }
+
+    /// Each choice of `implicit.rt` comes before the first witness that its type doesn't mention.
+    pub fn pass_with_choices(
+        &mut self,
+        function: Term,
+        item: ItemRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Draft<'a> {
+        let mut so_far = at.clone();
+        so_far.values.clear();
+
+        let (mut passed, mut waiting) = (pass_all(function, &so_far), subjects_of(item));
+        for value in &at.values {
+            if self.trait_of(value).is_some() {
+                passed = self.pass_choices(passed, &mut waiting, &so_far);
+            }
+            passed = passed.then(After::Pass(value.clone()));
+            so_far.values.push(value.clone());
+        }
+        passed = self.pass_choices(passed, &mut waiting, at);
+        if waiting.is_empty() {
+            passed
+        } else {
+            Draft::Written(Err(Error::NotDescribedYet))
+        }
+    }
+
+    /// Those that mention a parameter still to come go on waiting.
+    pub fn pass_choices(
+        &mut self,
+        mut passed: Draft<'a>,
+        waiting: &mut Vec<Mention<'a>>,
+        at: &Arguments<'a>,
+    ) -> Draft<'a> {
+        for mention in std::mem::replace(waiting, Vec::new()) {
+            let Ok(subject) = self.subject_at(mention, at) else {
+                waiting.push(mention);
+                continue;
+            };
+            match self.chosen_for(&subject) {
+                Ok(all) => {
+                    for chosen in &all {
+                        passed = passed.apply(self.draft_contract(chosen));
+                    }
+                }
+                Err(error) => return Draft::Written(Err(error)),
+            }
+            if let Node::Pointer(..) = self.node(&subject) {
+                let (is_total, measure) = self.calling_of(&subject);
+                passed = passed.apply(is_total).apply(measure);
+            }
+        }
+        passed
+    }
+
+    /// What MIR has for each part of a witness, with its index.
+    pub fn parts_in_mir(&mut self, witness: &Value<'a>) -> Result<Term, Error> {
+        let family = self.trait_of(witness).and_then(|of| of.as_family());
+        let (is_family, mut parts) = (family.is_some(), Vec::new());
+        let all = self.parts(witness)?;
+        for index in 0..all.len() {
+            if self.is_marker(&all[index])
+                || index == 0 && is_family
+                || self.leaves_out(witness, index)
+            {
+                continue;
+            }
+            let in_mir = self.in_mir(&all[index])?;
+            let mut position = index as u32;
+            if let Some(it) = family {
+                position = it.part_in_mir(position);
+            }
+            parts.push(Term::pair(Term::Number(position as u64), in_mir));
+        }
+        Ok(list(parts))
+    }
+
+    /// Nothing can bind its name, so a description that needs this witness is refused.
+    pub fn left_out(&mut self, of: TraitRef<'a>) -> Value<'a> {
+        self.add(Node::Bound(String::from("super-left-out"), of, Vec::new()))
+    }
+
+    fn leaves_out(&self, witness: &Value<'a>, index: usize) -> bool {
+        matches!(self.trait_of(witness), Some(of) if of.leaves_out(index))
+    }
+
+    /// The parts that a trait's definitions take after its arguments.
+    pub fn passed_parts(&mut self, witness: &Value<'a>) -> Result<Vec<Value<'a>>, Error> {
+        let (all, mut passed) = (self.parts(witness)?, Vec::new());
+        for index in 1..all.len() {
+            if !self.leaves_out(witness, index) {
+                passed.push(all[index].clone());
+            }
+        }
+        Ok(passed)
+    }
+
+    /// A function of an item's generics, at these arguments.
+    pub fn applied(
+        &mut self,
+        function: Term,
+        item: ItemRef<'a>,
+        arguments: &Arguments<'a>,
+    ) -> Result<Term, Error> {
+        let passed = self.pass_with_choices(function, item, arguments);
+        self.write(passed)
+    }
+
+    /// Adds an argument for each variable that `Generics::into_function` binds for a parameter.
+    ///
+    /// It raises `depth` until its draft is written, so that draft can't be a part of a larger one.
+    pub fn pass(&mut self, function: Term, value: &Value<'a>) -> Draft<'a> {
+        // An impl's associated types can have witnesses that lead back to it.
+        let outer = self.depth;
+        if outer >= self.items.get().limits().search_depth() {
+            return Draft::Written(Err(Error::AtSearchLimit));
+        }
+
+        self.depth = outer + 1;
+        draft(self.pass_one(function, value)).then(After::RestoreDepth(outer))
+    }
+
+    fn pass_one(&mut self, function: Term, value: &Value<'a>) -> Result<Draft<'a>, Error> {
+        if self.trait_of(value).is_none() {
+            return Ok(draft(function).apply(description(value)));
+        }
+        if self.is_witness_of(value, LangItem::DynDrop) {
+            let subject = self.part(value, 0)?;
+            if let Node::Type(name) = self.node(&subject) {
+                return Ok(draft(function).apply(variable(&format!("{name}-Drop"))));
+            }
+            let bound = self.drop_in(&subject)?;
+            return Ok(draft(function).apply(self.draft_contract(&bound)));
+        }
+        if self.is_marker(value) {
+            return Ok(draft(function));
+        }
+
+        let witness = if let Node::Bound(name, ..) = self.node(value) {
+            draft(variable(&format!("{name}-witness")))
+        } else {
+            // A bound may fix such a witness, and a future's name has all of its own.
+            in_mir(value).then(After::OrUnusedWitness)
+        };
+        Ok(
+            self.pass_parts(function, value)?
+                .apply(witness)
+                .apply(members(value)),
+        )
+    }
+
+    pub fn pass_defaulted(&mut self, function: Term, part: &Value<'a>) -> Result<Draft<'a>, Error> {
+        if self.trait_of(part).is_none() || self.is_marker(part) {
+            return self.pass_one(function, part);
+        }
+        let witness = match &self.node(part) {
+            Node::Bound(name, ..) if part.is_among(&self.defaulted) => variable(
+                &format!("{name}-witness"),
+            ),
+            Node::Defaulted(..) => word("unused_witness"),
+            _ => return Err(Error::NotDescribedYet),
+        };
+        Ok(
+            self.pass_defaulted_parts(draft(function), part)?
+                .apply(witness),
+        )
+    }
+
+    fn pass_defaulted_parts(
+        &mut self,
+        mut passed: Draft<'a>,
+        witness: &Value<'a>,
+    ) -> Result<Draft<'a>, Error> {
+        for part in self.passed_parts(witness)? {
+            passed = passed.then(After::PassDefaulted(part));
+        }
+        Ok(passed)
+    }
+
+    pub fn pass_family(
+        &mut self,
+        function: Term,
+        family: FamilyRef<'a>,
+        table: &Value<'a>,
+    ) -> Result<Draft<'a>, Error> {
+        let family = if_described(family)?.get();
+        let (mut passed, count) = (draft(function), family.type_count());
+        if family.has_type() && count > 0 {
+            passed = passed.apply(self.draft_family(table, count)?);
+        } else if family.has_type() {
+            passed = passed.apply(description(&self.part(table, FAMILY_TYPE as usize)?));
+        }
+        Ok(passed.apply(match self.node(table) {
+            Node::Bound(name, ..) => variable(&name),
+            _ => word("unused_table"),
+        }))
+    }
+
+    pub fn pass_parts(&mut self, function: Term, witness: &Value<'a>) -> Result<Draft<'a>, Error> {
+        let mut passed = draft(function);
+        for part in self.passed_parts(witness)? {
+            passed = passed.then(match self.trait_of(&part).and_then(|of| of.as_family()) {
+                Some(family) => After::PassFamily(family, part),
+                None => After::Pass(part),
+            });
+        }
+        passed = passed.then(After::PassFamilyBounds(witness.clone()));
+        Ok(passed)
+    }
+
+    pub fn pass_family_bounds(
+        &mut self,
+        function: Term,
+        witness: &Value<'a>,
+    ) -> Result<Draft<'a>, Error> {
+        let mut passed = draft(function);
+        for (family, table) in self.families_of(witness)? {
+            if family.get().type_count() == 0 {
+                passed = passed.then(After::PassTable(family, table));
+            }
+        }
+        Ok(passed)
+    }
+
+    pub fn pass_table(
+        &mut self,
+        function: Term,
+        family: FamilyRef<'a>,
+        table: &Value<'a>,
+    ) -> Result<Draft<'a>, Error> {
+        let mut passed = draft(function);
+        for part in self.parts(table)?.into_iter().skip(1) {
+            if !family.get().has_type() {
+                passed = passed.then(After::Pass(part));
+            }
+        }
+        Ok(passed)
+    }
+}
+
+pub fn pass_all<'a>(function: Term, arguments: &Arguments<'a>) -> Draft<'a> {
+    let function = function.at_levels(arguments.describe_levels());
+    let mut passed = draft(call(function, arguments.describe_regions()));
+    for value in &arguments.values {
+        passed = passed.then(After::Pass(value.clone()));
+    }
+    passed
+}

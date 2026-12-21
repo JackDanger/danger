@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What the fitted x87 functions of all chips share: exact fractions, the reduction of angles,
+-- and the answer that makes the model round as the chip does.
+use X86.Arith.Extended
+use X86.Arith.Extended.{Rounded, X87Value, one}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{ExactResult, FloatValue}
+use X86.Arith.Ieee.FloatValue.{finite, infinity, nan}
+use X86.Arith.Series
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.ChipResult.ChipResult.{
+  atan, cos, exp2m1, log2, log2p1, pairedCos, pairedSin, sin, tan,
+}
+use X86.Init.{
+  Bool, Int, List, Nat, Option, [], addInt, addNat, divNat, eqBits, eqBool, eqNat, false, max,
+  modNat, mulInt, mulNat, none, some, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌,
+  ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Mxcsr.{RoundMode, eqFloatException}
+use X86.State.Mxcsr.FloatException.{overflow, underflow}
+use X86.State.X87.{X87Control, X87Control-ofBits}
+use X86.Std.Int
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+
+pub record Ratio : Type 0 where
+  pub top : Int
+  pub bottom : Nat
+
+unfoldable pub Ratio-signed : (negative : Bool) (a b : Nat) → Ratio
+Ratio-signed negative a b = record {
+  top = if negative then Int.negOfNat a else Int.ofNat a;
+  bottom = b;
+}
+
+unfoldable pub Ratio-plus : (a places : Nat) → Ratio
+Ratio-plus a places = Ratio-signed false a (2 ^ places)
+
+unfoldable pub Ratio-minus : (a places : Nat) → Ratio
+Ratio-minus a places = Ratio-signed true a (2 ^ places)
+
+unfoldable pub Ratio-size : (x : Ratio) → Nat
+Ratio-size x = Int.natAbs x.top
+
+unfoldable pub Ratio-negative : (x : Ratio) → Bool
+Ratio-negative x = Int.toNat x.top != Ratio-size x
+
+unfoldable pub Ratio-flip : (s : Bool) (x : Ratio) → Ratio
+Ratio-flip s x = Ratio-signed (Ratio-negative x != s) (Ratio-size x) x.bottom
+
+unfoldable pub Ratio-add : (x y : Ratio) → Ratio
+Ratio-add x y = record {
+  top = x.top * Int.ofNat y.bottom + y.top * Int.ofNat x.bottom;
+  bottom = x.bottom * y.bottom;
+}
+
+unfoldable pub Ratio-mul : (x y : Ratio) → Ratio
+Ratio-mul x y = record { top = x.top * y.top; bottom = x.bottom * y.bottom }
+
+unfoldable pub Ratio-div : (x y : Ratio) → Ratio
+Ratio-div x y =
+    Ratio-signed (Ratio-negative x != Ratio-negative y) (Ratio-size x * y.bottom)
+      (x.bottom * Ratio-size y)
+
+unfoldable pub Ratio-sub : (x y : Ratio) → Ratio
+Ratio-sub x y = Ratio-add x (Ratio-flip true y)
+
+-- Round the magnitude to `bits` bits, over a power of two.
+unfoldable pub Ratio-round : (mode : RoundMode) (bits : Nat) (x : Ratio) → Ratio
+Ratio-round mode bits x =
+    let up = Nat.log2 x.bottom + bits in
+    let down = Nat.log2 (Ratio-size x * 2 ^ up / x.bottom) - (bits - 1) in
+    let kept = Ieee.roundDiv mode false (Ratio-size x * 2 ^ up) (x.bottom * 2 ^ down) in
+    Ratio-signed (Ratio-negative x) (kept * 2 ^ (down - up)) (2 ^ (up - down))
+
+unfoldable pub Ratio-exact : (x : Ratio) → ExactResult
+Ratio-exact x = ExactResult.ratio (Ratio-negative x) (Ratio-size x * one) x.bottom
+
+-- Exact for significands of up to 68 bits, which covers every x87 operand.
+unfoldable pub Ratio-ofUnits : (s : Bool) (u : Nat) → Ratio
+Ratio-ofUnits s u = Ratio-round RoundMode.nearest 68 (Ratio-signed s u one)
+
+-- The values that a chip rounds. Angles are at most half a right angle, and `low ≤ high`.
+pub record X87Functions : Type 0 where
+  pub sinCos : Ratio → Ratio × Ratio
+  -- The same for FSINCOS.
+  pub pairedSinCos : Ratio → Ratio × Ratio
+  -- The tangent is the quotient of the two.
+  pub tanParts : Ratio → Ratio × Ratio
+  pub arctan : (low high : Nat) → Ratio
+  -- The rounding of an arctangent before it is added to right angles.
+  pub roundAngle : Ratio → Ratio
+  pub f2xm1 : Ratio → Ratio
+  pub log2 : Ratio → Ratio
+  pub log2p1 : Ratio → Ratio
+  -- Whether FSINCOS takes C1 from the cosine rather than the sine.
+  pub cosineSetsC1 : Bool
+
+-- The sine of `± u` plus `turns` right angles, from the sine and cosine of what is left after
+-- the nearest whole number of right angles.
+unfoldable pub sine : (parts : Ratio → Ratio × Ratio) (turns : Nat) (s : Bool) (u : Nat) → Ratio
+sine parts turns s u =
+    let q = Ieee.roundDiv RoundMode.nearest false u Series.rightAngle in
+    let whole = q * Series.rightAngle in
+    let rest = parts (Ratio-ofUnits (s != (u <ᵇ whole)) (Extended.distance u whole)) in
+    let k = (if s then 3 * q else q) + turns in
+    Ratio-flip (2 ≤ᵇ k % 4) (if k % 2 == 0 then rest.0 else rest.1)
+
+unfoldable pub eighthTurns : (k : Nat) → Ratio
+eighthTurns k = Ratio-signed false (k * Series.rightAngle) (2 * one)
+
+-- The angle of the point `(± x, y)`.
+unfoldable pub angle : (m : X87Functions) (left : Bool) (x y : Nat) → Ratio
+angle m left x y =
+    if x <ᵇ y then Ratio-add (eighthTurns 2) (Ratio-flip (! left) (m.roundAngle (m.arctan x y)))
+    else if left then Ratio-sub (eighthTurns 4) (m.roundAngle (m.arctan y (max x 1)))
+    else m.arctan y (max x 1)
+
+unfoldable pub fpatan : (m : X87Functions) (x y : FloatValue) → Ratio
+fpatan m (finite s x) (finite t y) = Ratio-flip t (angle m s x y)
+fpatan m (infinity s) (finite t _) = Ratio-flip t (angle m s 1 0)
+fpatan m (finite s _) (infinity t) = Ratio-flip t (angle m s 0 1)
+fpatan m (infinity s) (infinity t) = Ratio-flip t (eighthTurns (if s then 3 else 1))
+fpatan m _ _ = Ratio-plus 0 0
+
+-- The true value, and the value that the chip rounds.
+unfoldable pub values :
+    (m : X87Functions) → ChipResult → (x y : FloatValue) → Option (ExactResult × Ratio)
+values m sin (finite s u) _ = some (Series.sin (finite s u), sine m.sinCos 0 s u)
+values m cos (finite s u) _ = some (Series.cos (finite s u), sine m.sinCos 1 s u)
+values m pairedSin (finite s u) _ = some (Series.sin (finite s u), sine m.pairedSinCos 0 s u)
+values m pairedCos (finite s u) _ = some (Series.cos (finite s u), sine m.pairedSinCos 1 s u)
+values m tan (finite s u) _ =
+    some (Series.tan (finite s u), Ratio-div (sine m.tanParts 0 s u) (sine m.tanParts 1 s u))
+values m exp2m1 (finite s u) _ = some (Series.f2xm1 (finite s u), m.f2xm1 (Ratio-ofUnits s u))
+values m atan x y = some (Series.fpatan x y, fpatan m x y)
+values m log2 (finite s u) (finite t v) = some (Series.fyl2x (finite s u) (finite t v),
+    Ratio-mul (m.log2 (Ratio-ofUnits s u)) (Ratio-ofUnits t v))
+values m log2p1 (finite s u) (finite t v) = some (Series.fyl2xp1 (finite s u) (finite t v),
+    Ratio-mul (m.log2p1 (Ratio-ofUnits s u)) (Ratio-ofUnits t v))
+values m _ _ _ = none
+
+unfoldable pub operand : X87Value → FloatValue
+operand (X87Value.number v _) = v
+operand _ = nan false
+
+unfoldable pub underflows : (r : Rounded 80) → Bool
+underflows r = List.contains r.raised underflow || Bits.field r.value 64 15 == 0
+
+-- The smallest error, in the sense of `Series.near`, that rounds as `wanted`, or 0 if none
+-- does.
+unfoldable pub step : (c : X87Control) (exact : ExactResult) (wanted : Rounded 80) → Bits 5
+step c exact wanted =
+    let fits : Rounded 80 → Bool = λ r.
+      r.value == wanted.value
+      && (r.up || ! wanted.up)
+      && underflows r == underflows wanted
+      && List.contains r.raised overflow == List.contains wanted.raised overflow in
+    let gives : Bits 5 → Bool = λ k.
+      Option.any (λ e. fits (Extended.round c [] e))
+        (Series.near c.mode 80 none (Bits.toInt k) exact) in
+    Option.getD
+      (List.find? gives [ 0 # 5, 31 # 5, 1 # 5, 30 # 5, 2 # 5, 29 # 5, 3 # 5, 28 # 5, 4 # 5 ])
+      (0 # 5)
+
+unfoldable pub setsC1 : (m : X87Functions) → ChipResult → Bool
+setsC1 m pairedSin = ! m.cosineSetsC1
+setsC1 m pairedCos = m.cosineSetsC1
+setsC1 m _ = true
+
+-- The step, plus 32 if C1 is set. The inputs are the control word and the operands.
+unfoldable pub answer : (m : X87Functions) (f : ChipResult) (inputs : List Nat) → Nat
+answer m f inputs =
+    let c = X87Control-ofBits (Bits.ofNat 16 (List.getD inputs 0 0)) in
+    let reg : Nat → FloatValue =
+      λ i. operand (Extended.unpack (Bits.ofNat 80 (List.getD inputs i 0))) in
+    elim (values m f (reg 1) (reg 2)) [
+      | none ↦ 0
+      | some x ↦
+          let wanted = Extended.round c [] (Ratio-exact x.1) in
+          Bits.toNat (step c x.0 wanted) + (if wanted.up && setsC1 m f then 32 else 0)
+    ]

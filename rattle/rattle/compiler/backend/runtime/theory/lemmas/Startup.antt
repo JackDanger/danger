@@ -1,0 +1,261 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The start code has the table runtime start each item in turn.
+
+from Prim use grind_qf, omega
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Fragment, Placement, RefersToSymbol, from_far, from_near, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass, Chip, Follows, HasCode
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Lemmas.Running use ends_low, starts_low
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, load, set_register, stored
+from Rattle.assembler.specs.Running use Abi, processor_of
+from Rattle.assembler.types use R14, R15, Rbx, Rsp
+from Rattle.object.types use symbol-Symbol as Symbols
+from Rattle.runtime.specs.Routines use StartsItem, StartsItems
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, Changes, before_run
+from Rattle.runtime_theory.specs.Lemmas.Regions use IsOnStack, Stack
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Runs, Site, Task, goes_on, loads_far, stops, symbol_is_low, takes_address, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Starting use
+    CanRunTables, HasTables, is_scratch, starts_item, still_well_formed
+from Rattle.x64_refinement.specs.Convention use reserved_stack
+from Rattle.x64_refinement.specs.Instructions use Call, LoadAddress, Rdi, Rsi
+from Rattle.x64_refinement.specs.Internal.Generic use starting
+from Rattle.x64_refinement.specs.Internal.Startup use IsStartup
+from Rattle.x64_refinement.specs.Internal.TableRuntime use
+    HasTableRuntime, routine_address, table_runner
+from Rattle.x64_refinement.specs.Linking use Linking, cache_of
+from RattleFunction.Cache use Updates, no_updates, then_update
+from RattleFunction.Processor use Cpu, Setting
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleTables.Executable use Executable
+from RattleTables.Prepared use IsStarted
+from RattleTables.Proofs.Growing use still_answers, still_laid_out
+from RattleTables.Proofs.View use same_view, ◌then◌
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn, Table, globals, startup_item
+from RattleTables.View use Extends, View
+from RattleThreads.Buffers use lets_read, lets_write
+from RattleThreads.Machine use Host
+from RattleThreads.Start use Prepares, prepares_more, rights_with
+from native.List use get_or
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+still_started : {old new : View} (executable : Executable) {address : ℕ} {table : Table}
+    → Extends old new
+    → IsStarted executable old address table
+    → IsStarted executable new address table
+still_started executable grows was needs environment has_needs has_environment =
+    let it = was needs environment has_needs has_environment in
+    record {
+      has_values = it.has_values;
+      required = it.required;
+      laid_out = λ term listed ty found.
+          let own = it.laid_out term listed ty found in
+          (own.0, still_laid_out grows executable own.1);
+      asked = λ home request listed.
+          let own = it.asked home request listed in
+          (own.0, grows.word _ _ own.1,
+            still_answers grows executable environment own.0 request own.2);
+    }
+
+abbrev pub AreStarted : Executable → Linked → View → (ids : List ℕ) → Type 0
+AreStarted executable linked view ids =
+    (id : ℕ)
+    → IsIn id ids
+    → IsStarted executable view (linked.address (Symbols.Shortcut id)) (globals (startup_item id))
+
+record IsCalling (linked : Linked) (id back : ℕ) (s : Core) (pc : ℕ) (t : Core) : Type 0 where
+  is_at : (pc ≡ routine_address linked starting) × IsUserAddress back
+  has_item :
+      (t.register Rdi ≡ linked.address (Symbols.Recipe id))
+      × (t.register Rsi ≡ linked.address (Symbols.Shortcut id))
+  has_pushed :
+      (t.register Rsp ≡ s.register Rsp - 8) × (t.bytes ≡ stored 8 (s.register Rsp - 8) back s.bytes)
+  keeps :
+      (t.register Rbx ≡ s.register Rbx)
+      × (t.register R14 ≡ s.register R14)
+      × (t.register R15 ≡ s.register R15)
+
+calls_start : (site : Site) (id : ℕ) {from to : ℕ} (writable : ℕ → Bool) (s : Core)
+    → StartsItem id site.at from to
+    → 8 ≤ s.register Rsp
+    → AllPass writable (range (s.register Rsp - 8) 8)
+    → Runs site.image writable writable (IsCalling site.at.image id to s) from s
+calls_start site id {to} writable s code has_room may_write =
+    let linked = site.at.image in
+    let task : Task = record {
+      site = site;
+      readable = writable;
+      writable = writable;
+      Then = IsCalling linked id to s;
+    } in
+    let Last : Fragment = λ _ start _. start ≡ code.rest.middle in
+    let ready =
+      set_register Rdi (linked.address (Symbols.Recipe id))
+        (set_register Rsi (linked.address (Symbols.Shortcut id)) s) in
+    let is_low : IsUserAddress (routine_address linked starting) = symbol_is_low linked _ in
+    let calls : Runs site.image writable writable task.Then code.rest.middle ready =
+      elim code.rest.rest [
+        | from_near (_, is, target) ↦
+            goes_on site.has_code is (rw target is_low, has_room) may_write
+              λ _. stops (record {
+                is_at = (target, ends_low Call code.rest.rest);
+                has_item = (refl, refl);
+                has_pushed = (refl, refl);
+                keeps = (refl, refl, refl);
+              })
+        | from_far far ↦
+            let (_, is, stub) = far.leaves in
+            goes_on site.has_code is (rw stub (starts_low far.goes_on.first), has_room) may_write
+              λ _. rw stub (
+                loads_far task far.goes_on.first (
+                  goes_on site.has_code far.goes_on.rest is_low tt λ _. stops (record {
+                    is_at = (refl, ends_low Call code.rest.rest);
+                    has_item = (refl, refl);
+                    has_pushed = (refl, refl);
+                    keeps = (refl, refl, refl);
+                  })))
+      ] in
+    let names : Performs task
+        (RefersToSymbol (LoadAddress Rsi) (Symbols.Shortcut id)
+          ▹ RefersToSymbol (LoadAddress Rdi) (Symbols.Recipe id)
+          ▹ Last)
+        s =
+      takes_address ◁ takes_address ◁ record {
+        from =
+            λ same. subst⁻¹ (λ pc. Runs site.image writable writable task.Then pc ready) same calls;
+      } in
+    names.from {to = to} (record {
+      middle = code.middle;
+      first = code.first;
+      rest = record { middle = code.rest.middle; first = code.rest.first; rest = refl };
+    })
+
+mod _ {linked : Linked} {chip : Chip} (follows : Follows chip) (linking : Linking)
+    (setting : Setting) (has_code : HasCode setting.image linked)
+    (runtime : HasTableRuntime linked chip follows linking setting has_code) (abi : Abi chip)
+    {host : Host (processor_of chip abi)} (can : CanRunTables host setting.stack setting)
+    (Then : Range → Cpu chip.Registers → Type 0)
+    (is_loaded : HasCode host.image linked
+      × ((address n : ℕ) → host.image.bytes address ≡ some n → n < 256))
+    (stack : Stack)
+    (is_own : (stack.base ≡ setting.stack.start)
+      × (stack.top ≡ end_of setting.stack)
+      × (stack.reserve ≡ reserved_stack setting.program))
+    (at : Placement) (is_ours : at.image ≡ linked) where
+  abbrev Holds : Tables → (bytes : ℕ → ℕ) → Type 0
+  Holds = HasTables (table_runner linked chip follows linking setting has_code)
+
+  abbrev IsSafe : (pc : ℕ) → Core → Type 0
+  IsSafe = At chip (Prepares host Then (some setting.stack))
+
+  abbrev pub Starts : (ids : List ℕ) (from to : ℕ) → Type 0
+  Starts ids from to =
+      (tables : Tables) (s : Core)
+      → IsOnStack linked stack s
+      → Holds tables s.bytes
+      → ((later : Tables) (t : Core)
+          → Extends tables.view later.view
+          → AreStarted linking.executable linked later.view ids
+          → IsOnStack linked stack t
+          → Holds later t.bytes
+          → Changes (is_scratch setting) s.bytes t.bytes
+          → IsSafe to t)
+      → IsSafe from s
+
+  only_extends : {old new : Tables}
+      → Updates (cache_of linking) (λ _. true) old new
+      → Extends old.view new.view
+  only_extends no_updates = same_view _
+  only_extends (then_update earlier _ _ is_update) =
+      only_extends earlier then linking.growth.extends _ _ is_update
+
+  starts_one : (id : ℕ) {from to : ℕ}
+      → StartsItem id at from to
+      → IsStartup linking.executable linked id
+      → Starts [ id ] from to
+  starts_one id {to} code it tables s on_stack holds rest =
+      let site : Site = record { image = host.image; at = at; has_code = rw is_ours is_loaded.0 } in
+      let has_room : (setting.stack.start + reserved_stack setting.program + 16 ≤ s.register Rsp)
+          × (s.register Rsp ≡ end_of setting.stack)
+          × IsUserAddress (s.register Rsp) =
+        omega only (on_stack.1, on_stack.4, is_own) in
+      let runs = calls_start site id (in_range setting.stack) s code (omega only has_room) (record {
+        each = λ _ above below. grind_qf only (above, below, has_room);
+        is_low = omega only has_room;
+      }) in
+      before_run follows host.image is_loaded.1 (in_range setting.stack) (in_range setting.stack)
+        (lets_read (rights_with host (some setting.stack)))
+        (lets_write (rights_with host (some setting.stack))) (λ _ inside. grind_qf only inside)
+        (λ _ inside. grind_qf only inside) (Prepares host Then (some setting.stack))
+        (λ _ may_run next. prepares_more may_run next) runs holds.well_formed.has_bytes
+        λ pc u there pushed.
+          let calling = subst (λ own. IsCalling own id to s pc u) is_ours there in
+          subst⁻¹ (λ address. IsSafe address u) calling.is_at.0
+            (starts_item follows linking setting has_code runtime abi can Then id to tables u it
+              calling.has_item
+              (record {
+                has_room = omega only (has_room, calling.has_pushed.0);
+                is_free =
+                    λ _ above below. grind_qf only (above, below, has_room, calling.has_pushed.0);
+                goes_back =
+                    ((λ i. load 8 (calling.has_pushed.0 i) (calling.has_pushed.1 i))
+                        ∙ load-stored 8 (s.register Rsp - 8) to s.bytes
+                        ∙ omega only calling.is_at.1,
+                      calling.is_at.1);
+              })
+              (record {
+                well_formed =
+                    still_well_formed (in_range setting.stack) holds.well_formed pushed
+                      λ address inside.
+                        grind_qf only (inside, holds.well_formed.image_is_apart address);
+                is_reachable = holds.is_reachable;
+                holds_tables = λ address inside. grind_qf only (inside, pushed address,
+                    holds.holds_tables address inside, holds.well_formed.image_is_apart address);
+              })
+              λ later t started still changes.
+                let saved = λ (index : ℕ). ap (λ words. get_or words index 0) started.is_back.1 in
+                rest later t (only_extends started.grows)
+                  (λ other. elim [
+                    | inl same ↦
+                        subst⁻¹
+                          (λ own.
+                            IsStarted linking.executable later.view
+                              (linked.address (Symbols.Shortcut own)) (globals (startup_item own)))
+                          same started.is_started
+                    | inr never ↦ absurd never
+                  ])
+                  (saved 0 ∙ calling.keeps.0 ∙ on_stack.0,
+                    omega only (started.is_back.0, calling.has_pushed.0, has_room, on_stack.1),
+                    saved 5 ∙ calling.keeps.2 ∙ on_stack.2, saved 4 ∙ calling.keeps.1 ∙ on_stack.3,
+                    on_stack.4)
+                  still λ address. grind_qf only (pushed address, changes address))
+
+  pub starts_items : (ids : List ℕ) {from to : ℕ}
+      → StartsItems ids at from to
+      → ((id : ℕ) → IsIn id ids → IsStartup linking.executable linked id)
+      → Starts ids from to
+  starts_items [] code _ tables s on_stack holds rest =
+      subst (λ address. IsSafe address s) code
+        (rest tables s (same_view _) (λ _ never. absurd never) on_stack holds λ _. inl refl)
+  starts_items (id ∷ others) code each tables s on_stack holds rest =
+      starts_one id code.first (each id (inl refl)) tables s on_stack holds
+        λ middle u grown first still_on still changes.
+          starts_items others code.rest (λ other listed. each other (inr listed)) middle u still_on
+            still
+            λ later t further started last_on last more.
+              rest later t (grown then further)
+                (λ other. elim [
+                  | inl same ↦ still_started linking.executable further (first other (inl same))
+                  | inr listed ↦ started other listed
+                ])
+                last_on last λ address. grind_qf only (changes address, more address)

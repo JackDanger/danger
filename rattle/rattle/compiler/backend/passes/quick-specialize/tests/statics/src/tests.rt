@@ -1,0 +1,121 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use base::{ItemId, Name};
+use limits::CompilationConfig;
+use mir::{
+    BodyBuf, Constant, Declaration, Entry, Function, FunctionRef, Generics, IntTy, List, Operand,
+    PackedDeclaration, PackedFunction, Rvalue, Statement, Static, Term, TermBuf, Ty,
+};
+use specializer::{DEFAULT_FUEL, Declared, Defined, Hint, Library, Policy, Session, Shelf};
+
+fn id(name: &str) -> ItemId {
+    ItemId::root(name)
+}
+
+fn function(parameter_count: u32, body: &mut BodyBuf) -> PackedFunction {
+    body.push(&Statement::Return(Operand::Constant(Ty::Unit, 0)));
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count,
+            terms: List::empty(),
+        },
+        parameters: List::new(&[Ty::NonNull]),
+        result: Ty::Unit,
+        variables: List::new(&[Ty::Unit, Ty::NonNull]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+fn passes_on(named: ItemId) -> PackedFunction {
+    let (mut body, sink) = (BodyBuf::new(), FunctionRef::Indirect(Operand::Copy(0)));
+    body.push(&Statement::Assign(2, Rvalue::StaticPointer(named)));
+    body.push(&Statement::Call(1, sink, List::new(&[Operand::Copy(2)])));
+    function(0, &mut body)
+}
+
+fn holding(own: ItemId, initial: Constant<'_>) -> PackedDeclaration {
+    let mut terms = TermBuf::new();
+    terms.push(&Term::Type(Ty::Int(IntTy::U8)));
+    PackedDeclaration::new(&Declaration::Static(Static {
+        id: own,
+        terms: terms.as_list(),
+        ty: Ty::NonNull,
+        initial,
+        writable: false,
+    }))
+}
+
+fn defined<'a>(name: &'a Name, body: &'a PackedFunction, is_generic: bool) -> Defined<'a> {
+    Defined {
+        name,
+        header: None,
+        body: Some(body),
+        hint: Hint::Never,
+        is_generic,
+    }
+}
+
+/// How many copies `main` buys if it names this static.
+fn bought(named: &str) -> usize {
+    let statics = [
+        (
+            "pointer",
+            Constant::Function(id("generic"), List::new(&[0])),
+        ),
+        ("outer", Constant::Static(id("pointer"), 0)),
+        ("itself", Constant::Static(id("itself"), 0)),
+    ];
+    let mut declarations = Vec::new();
+    for (own, initial) in statics {
+        declarations.push((id(own), holding(id(own), initial)));
+    }
+    let (main, generic) = (passes_on(id(named)), function(1, &mut BodyBuf::new()));
+    bought_among(&declarations, &main, &generic, &Name::new("item"))
+}
+
+fn bought_among<'a>(
+    declarations: &'a [(ItemId, PackedDeclaration)],
+    main: &'a PackedFunction,
+    generic: &'a PackedFunction,
+    name: &'a Name,
+) -> usize {
+    let mut shelf = Shelf::new();
+    for (own, declaration) in declarations {
+        shelf.declare(*own, Declared { name, declaration });
+    }
+    shelf.define(id("main"), defined(name, main, false));
+    shelf.define(id("generic"), defined(name, generic, true));
+    bought_from(&shelf)
+}
+
+fn bought_from<'s, 'a>(shelf: &'s Shelf<'a>) -> usize {
+    let library = Library::new(shelf, Vec::new(), CompilationConfig::default());
+    bought_in(&library)
+}
+
+fn bought_in<'a>(library: &'a Library<'a, 'a>) -> usize {
+    let mut session = Session::new(id("app"), library, Policy::with_exposed(DEFAULT_FUEL));
+    assert!(is_written(&mut session));
+    let mut count = 0usize;
+    while session.next_exposed().is_some() {
+        count = count.wrapping_add(1);
+    }
+    count
+}
+
+fn is_written(session: &mut Session<'_>) -> bool {
+    session.function(id("main")).is_ok()
+}
+
+#[test]
+fn a_static_exposes_what_it_points_to() {
+    assert_eq!(bought("pointer"), 1);
+    assert_eq!(bought("outer"), 1);
+}
+
+#[test]
+fn a_static_may_point_to_itself() {
+    assert_eq!(bought("itself"), 0);
+}

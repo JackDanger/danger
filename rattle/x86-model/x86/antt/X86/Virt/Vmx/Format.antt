@@ -1,0 +1,302 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The parts of VMCS fields. SDM 3C Tables 27-2 to 27-4 and 27-18, 29.8 and 30.7.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size16To32}
+use X86.Config.Vmx.{Vmcs}
+use X86.Delivery.EventKind.{EventKind}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, eqBits, eqNat, mulNat, none, some, !◌, if◌then◌else◌, ◌!=◌,
+  ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.Masks.{everyBit}
+use X86.Sem.Sem.{Sem}
+use X86.State.Control.{Cr0, Cr0-ofBits, Cr4, Cr4-ofBits, SystemFlags, SystemFlags-ofBits}
+use X86.State.Regs.{InterruptShadow, Regs, Seg, Seg-number, eqInterruptShadow}
+use X86.State.Regs.Seg.{cs, ds, es, fs, gs, ss}
+use X86.State.Virt.{VirtMode}
+use X86.State.Vmcs
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.List
+use X86.Virt.Common.{
+  ActivityState, EventWord, EventWord-isOneOf, EventWord-vector, Virt-persistMode, Virt-setMode,
+  eqActivityState,
+}
+use X86.Virt.Common.ActivityState.{active, halted, shutdown, waitForSipi}
+use X86.Virt.VirtualApic
+
+-- The four fields of a segment register.
+pub record SegmentFields : Type 0 where
+  pub selector : Bits 64
+  pub base : Bits 64
+  pub limit : Bits 64
+  pub rights : Bits 64
+
+unfoldable pub SegmentFields-rpl : (s : SegmentFields) → Nat
+SegmentFields-rpl s = Bits.field s.selector 0 2
+
+unfoldable pub SegmentFields-isLocal : (s : SegmentFields) → Bool
+SegmentFields-isLocal s = Bits.bit s.selector 2
+
+unfoldable pub SegmentFields-type : (s : SegmentFields) → Nat
+SegmentFields-type s = Bits.field s.rights 0 4
+
+unfoldable pub SegmentFields-accessed : (s : SegmentFields) → Bool
+SegmentFields-accessed s = Bits.bit s.rights 0
+
+unfoldable pub SegmentFields-readable : (s : SegmentFields) → Bool
+SegmentFields-readable s = ! Bits.bit s.rights 3 || Bits.bit s.rights 1
+
+unfoldable pub SegmentFields-isSystem : (s : SegmentFields) → Bool
+SegmentFields-isSystem s = ! Bits.bit s.rights 4
+
+unfoldable pub SegmentFields-dpl : (s : SegmentFields) → Nat
+SegmentFields-dpl s = Bits.field s.rights 5 2
+
+unfoldable pub SegmentFields-present : (s : SegmentFields) → Bool
+SegmentFields-present s = Bits.bit s.rights 7
+
+unfoldable pub SegmentFields-long : (s : SegmentFields) → Bool
+SegmentFields-long s = Bits.bit s.rights 13
+
+unfoldable pub SegmentFields-big : (s : SegmentFields) → Bool
+SegmentFields-big s = Bits.bit s.rights 14
+
+unfoldable pub SegmentFields-granular : (s : SegmentFields) → Bool
+SegmentFields-granular s = Bits.bit s.rights 15
+
+unfoldable pub SegmentFields-usable : (s : SegmentFields) → Bool
+SegmentFields-usable s = ! Bits.bit s.rights 16
+
+-- Types of system segments, then of accessed data and code.
+
+unfoldable pub SegmentFields-isLocalTable : (s : SegmentFields) → Bool
+SegmentFields-isLocalTable s = SegmentFields-type s == 2
+
+unfoldable pub SegmentFields-isBusyTask16 : (s : SegmentFields) → Bool
+SegmentFields-isBusyTask16 s = SegmentFields-type s == 3
+
+unfoldable pub SegmentFields-isBusyTask32 : (s : SegmentFields) → Bool
+SegmentFields-isBusyTask32 s = SegmentFields-type s == 11
+
+unfoldable pub SegmentFields-isWritableData : (s : SegmentFields) → Bool
+SegmentFields-isWritableData s = SegmentFields-type s == 3
+
+unfoldable pub SegmentFields-isWritableDown : (s : SegmentFields) → Bool
+SegmentFields-isWritableDown s = SegmentFields-type s == 7
+
+unfoldable pub SegmentFields-isNonconformingCode : (s : SegmentFields) → Bool
+SegmentFields-isNonconformingCode s = SegmentFields-type s == 9 || SegmentFields-type s == 11
+
+unfoldable pub SegmentFields-isConformingCode : (s : SegmentFields) → Bool
+SegmentFields-isConformingCode s = SegmentFields-type s == 13 || SegmentFields-type s == 15
+
+unfoldable pub SegmentFields-taskSize : (s : SegmentFields) → Size16To32
+SegmentFields-taskSize s = if Bits.bit s.rights 3 then Size16To32.b32 else Size16To32.b16
+
+unfoldable pub PendingDebug-hits : Bits 64
+PendingDebug-hits = 0xF # 64
+
+unfoldable pub PendingDebug-busLock : Nat
+PendingDebug-busLock = 11
+
+unfoldable pub PendingDebug-enabled : Nat
+PendingDebug-enabled = 12
+
+unfoldable pub PendingDebug-singleStep : Nat
+PendingDebug-singleStep = 14
+
+unfoldable pub PendingDebug-transaction : Nat
+PendingDebug-transaction = 16
+
+-- Flags in the exit reason, above the basic reason in bits 15:0. SDM 3C Table 27-19.
+
+unfoldable pub ExitReason-busLock : Nat
+ExitReason-busLock = 26
+
+unfoldable pub ExitReason-entryFailed : Nat
+ExitReason-entryFailed = 31
+
+unfoldable pub withResumeFlag : (rflags : Bits 64) (rf : Bool) → Bits 64
+withResumeFlag rflags rf = Bits.setBit rflags 16 rf
+
+unfoldable pub ActivityState-all : List ActivityState
+ActivityState-all = [ active, halted, shutdown, waitForSipi ]
+
+unfoldable pub ActivityState-number : (a : ActivityState) → Bits 64
+ActivityState-number a = Bits.ofNat 64 (List.idxOf a ActivityState-all)
+
+unfoldable pub Regs-interruptibility : (r : Regs) → Bits 64
+Regs-interruptibility r = Bits.ofFlags 64 [
+  (0, r.interruptShadow == InterruptShadow.sti),
+  (1, r.interruptShadow == InterruptShadow.movSs),
+  (3, r.nmiBlocked),
+]
+
+unfoldable pub Vmcs-Slot-ofSeg : Seg → Vmcs.Slot
+Vmcs-Slot-ofSeg es = Vmcs.Slot.es
+Vmcs-Slot-ofSeg cs = Vmcs.Slot.cs
+Vmcs-Slot-ofSeg ss = Vmcs.Slot.ss
+Vmcs-Slot-ofSeg ds = Vmcs.Slot.ds
+Vmcs-Slot-ofSeg fs = Vmcs.Slot.fs
+Vmcs-Slot-ofSeg gs = Vmcs.Slot.gs
+
+unfoldable pub Vmcs-hostSelector : (s : Seg) → Nat
+Vmcs-hostSelector s = Vmcs.hostEsSelector + 2 * Seg-number s
+
+unfoldable pub Vmcs-segmentFields : (v : Vmcs) (k : Vmcs.Slot) → SegmentFields
+Vmcs-segmentFields v k = record {
+  selector = Vmcs.get v (Vmcs.guestSelector k);
+  base = Vmcs.get v (Vmcs.guestBase k);
+  limit = Vmcs.get v (Vmcs.guestLimit k);
+  rights = Vmcs.get v (Vmcs.guestRights k);
+}
+
+unfoldable pub Vmcs-cs : (v : Vmcs) → SegmentFields
+Vmcs-cs v = Vmcs-segmentFields v Vmcs.Slot.cs
+
+unfoldable pub Vmcs-ss : (v : Vmcs) → SegmentFields
+Vmcs-ss v = Vmcs-segmentFields v Vmcs.Slot.ss
+
+unfoldable pub Vmcs-cr0 : (v : Vmcs) → Cr0
+Vmcs-cr0 v = Cr0-ofBits (Vmcs.get v Vmcs.guestCr0)
+
+unfoldable pub Vmcs-cr4 : (v : Vmcs) → Cr4
+Vmcs-cr4 v = Cr4-ofBits (Vmcs.get v Vmcs.guestCr4)
+
+unfoldable pub Vmcs-flags : (v : Vmcs) → SystemFlags
+Vmcs-flags v = SystemFlags-ofBits (Vmcs.get v Vmcs.guestRflags)
+
+unfoldable pub Vmcs-blockedBySti : (v : Vmcs) → Bool
+Vmcs-blockedBySti v = Bits.bit (Vmcs.get v Vmcs.interruptibility) 0
+
+unfoldable pub Vmcs-blockedByMovSs : (v : Vmcs) → Bool
+Vmcs-blockedByMovSs v = Bits.bit (Vmcs.get v Vmcs.interruptibility) 1
+
+unfoldable pub Vmcs-blockedBySmi : (v : Vmcs) → Bool
+Vmcs-blockedBySmi v = Bits.bit (Vmcs.get v Vmcs.interruptibility) 2
+
+unfoldable pub Vmcs-blockedByNmi : (v : Vmcs) → Bool
+Vmcs-blockedByNmi v = Bits.bit (Vmcs.get v Vmcs.interruptibility) 3
+
+unfoldable pub Vmcs-leftEnclave : (v : Vmcs) → Bool
+Vmcs-leftEnclave v = Bits.bit (Vmcs.get v Vmcs.interruptibility) 4
+
+unfoldable pub Vmcs-inState : (v : Vmcs) (a : ActivityState) → Bool
+Vmcs-inState v a = Vmcs.get v Vmcs.activityState == ActivityState-number a
+
+unfoldable pub Vmcs-pends : (v : Vmcs) (bit : Nat) → Bool
+Vmcs-pends v bit = Bits.bit (Vmcs.get v Vmcs.pendingDebug) bit
+
+unfoldable pub Vmcs-injected : (v : Vmcs) → EventWord
+Vmcs-injected v =
+    Bits.splice (Vmcs.get v Vmcs.injectedEvent) 32
+      (Bits.zext 32 (Vmcs.get v Vmcs.injectedErrorCode))
+
+unfoldable pub Vmcs-injects : (v : Vmcs) (kinds : List EventKind) → Bool
+Vmcs-injects v kinds = EventWord-isOneOf (Vmcs-injected v) kinds
+
+unfoldable pub Vmcs-injectsException : (v : Vmcs) (vector : Bits 8) → Bool
+Vmcs-injectsException v vector =
+    Vmcs-injects v [ EventKind.hardwareException ] && EventWord-vector (Vmcs-injected v) == vector
+
+unfoldable pub Vmcs-injectsMonitorTrap : (v : Vmcs) → Bool
+Vmcs-injectsMonitorTrap v =
+    Vmcs-injects v [ EventKind.other ] && EventWord-vector (Vmcs-injected v) == 0 # 8
+
+-- A return from a handler does not unblock NMIs. SDM 3C 28.3.
+unfoldable pub Vmcs-iretKeepsBlocking : (v : Vmcs) → Bool
+Vmcs-iretKeepsBlocking v = Vmcs-has v VmxControl.nmiExiting && ! Vmcs-has v VmxControl.virtualNmis
+
+unfoldable pub Vmcs-shadowVmcs : (v : Vmcs) → Option PAddr
+Vmcs-shadowVmcs v =
+    if Vmcs-has v VmxControl.shadowing && Vmcs.get v Vmcs.linkPointer != everyBit
+    then some (Bits.toNat (Vmcs.get v Vmcs.linkPointer))
+    else none
+
+unfoldable pub Vmcs-virtualTpr : (v : Vmcs) → PAddr
+Vmcs-virtualTpr v = Bits.toNat (Vmcs.get v Vmcs.virtualApic) + VirtualApic.tpr
+
+unfoldable pub VmxGuest-setGuest : (g : VmxGuest) → Sem Unit
+VmxGuest-setGuest g = Virt-setMode (VirtMode.vmxGuest g)
+
+unfoldable pub VmxGuest-persistGuest : (g : VmxGuest) → Sem Unit
+VmxGuest-persistGuest g = Virt-persistMode (VirtMode.vmxGuest g)
+
+-- Errors of VMX instructions. SDM 3C Table 33-1.
+
+unfoldable pub VmxError-callInRoot : Nat
+VmxError-callInRoot = 1
+
+unfoldable pub VmxError-clearBadAddress : Nat
+VmxError-clearBadAddress = 2
+
+unfoldable pub VmxError-clearOwnRegion : Nat
+VmxError-clearOwnRegion = 3
+
+unfoldable pub VmxError-notClear : Nat
+VmxError-notClear = 4
+
+unfoldable pub VmxError-notLaunched : Nat
+VmxError-notLaunched = 5
+
+unfoldable pub VmxError-invalidControls : Nat
+VmxError-invalidControls = 7
+
+unfoldable pub VmxError-invalidHost : Nat
+VmxError-invalidHost = 8
+
+unfoldable pub VmxError-loadBadAddress : Nat
+VmxError-loadBadAddress = 9
+
+unfoldable pub VmxError-loadOwnRegion : Nat
+VmxError-loadOwnRegion = 10
+
+unfoldable pub VmxError-wrongRevision : Nat
+VmxError-wrongRevision = 11
+
+unfoldable pub VmxError-noSuchField : Nat
+VmxError-noSuchField = 12
+
+unfoldable pub VmxError-readOnlyField : Nat
+VmxError-readOnlyField = 13
+
+unfoldable pub VmxError-alreadyOn : Nat
+VmxError-alreadyOn = 15
+
+unfoldable pub VmxError-afterMovSs : Nat
+VmxError-afterMovSs = 26
+
+unfoldable pub VmxError-badInvalidation : Nat
+VmxError-badInvalidation = 28
+
+-- Qualifications of an entry that finds the guest's state invalid.
+
+unfoldable pub EntryFailure-general : Nat
+EntryFailure-general = 0
+
+unfoldable pub EntryFailure-pdptes : Nat
+EntryFailure-pdptes = 2
+
+unfoldable pub EntryFailure-nmiAfterSti : Nat
+EntryFailure-nmiAfterSti = 3
+
+unfoldable pub EntryFailure-link : Nat
+EntryFailure-link = 4
+
+unfoldable pub VmxAbort-storingMsrs : Bits 32
+VmxAbort-storingMsrs = 1 # 32
+
+unfoldable pub VmxAbort-pdptes : Bits 32
+VmxAbort-pdptes = 2 # 32
+
+unfoldable pub VmxAbort-loadingMsrs : Bits 32
+VmxAbort-loadingMsrs = 4 # 32
+
+unfoldable pub VmxAbort-leavingLongMode : Bits 32
+VmxAbort-leavingLongMode = 6 # 32

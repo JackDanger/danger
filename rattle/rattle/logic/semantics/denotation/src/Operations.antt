@@ -1,0 +1,95 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The operations that a function's tree can perform. They form two signatures: `Op`, whose members
+-- are `Builtin`s, and `Call`, whose members are `Invocation`s.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Platform use OpenCall
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use AbortKind, Ordering, StaticId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Pointer, Value
+from RattleTrees.Node use Signature
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option
+
+-- Every atomic read acquires, and every atomic write releases.
+pub data AtomicOp : Type 0 where
+  atomic_load : AtomicOp
+  atomic_store swap : (new : Bytes) → AtomicOp
+  compare_exchange : (expected : ℕ) (new : Bytes) → AtomicOp
+  update : ((old : Bytes) → Bytes) → AtomicOp
+  -- A compare-exchange whose new bytes come from those that it found, so a pointer keeps their
+  -- provenance.
+  update_if : (expected : ℕ) → ((old : Bytes) → Bytes) → AtomicOp
+
+-- All but a store answer what they read.
+abbrev pub AtomicAnswer : AtomicOp → Type 0
+AtomicAnswer (atomic_store _) = Unit
+AtomicAnswer _ = Bytes
+
+-- An operation on the state that threads share.
+pub data Request : Type 0 where
+  plain : MemoryOp → Request
+  remap_pages : Pointer → (size new_size : ℕ) → Request
+  map_file : (descriptor offset size : ℕ) → Request
+  advise_file : Pointer → (size advice : ℕ) → Request
+  find_thread_local : StaticId → (size align : ℕ) → Request
+  atomic : Ordering → AtomicOp → Pointer → (size : ℕ) → Request
+  fence : Request
+  -- A futex. If the `u32` holds `expected`, the thread sleeps until it is woken. It may also wake
+  -- up for no reason, and it must if it has a timeout.
+  wait : Pointer → (expected : ℕ) (has_timeout : Bool) → Request
+  wake : (address : ℕ) (count : Option ℕ) → Request  -- `none` wakes them all
+  await_reply : OpenCall → Request  -- where the machine leaves a thread after a `system_call`
+
+abbrev pub RequestAnswer : Request → Type 0
+RequestAnswer (plain o) = MemoryAnswer o
+RequestAnswer (remap_pages _ _ _) = Option Pointer
+RequestAnswer (map_file _ _ _) = Option Pointer
+RequestAnswer (atomic _ o _ _) = AtomicAnswer o
+RequestAnswer (find_thread_local _ _ _) = Pointer
+RequestAnswer (await_reply _) = ℤ
+RequestAnswer _ = Unit
+
+-- The caller says what type it expects back, since that can change how arguments are passed.
+pub data Invocation : Type 0 where
+  call : Callee → (arguments : List Value) (result : Concrete) → Invocation
+
+pub data Room : Type 0 where
+  for_frame : Room
+  for_tables : Room  -- `Tables.antt` says when
+  for_scope : (size : ℕ) → Room  -- stack for a `with_witness`'s variables
+  end_of_scope : Room  -- gives that back, and never aborts
+
+pub data Builtin : Type 0 where
+  abort : AbortKind → Builtin
+  on_world : Request → Builtin
+  -- Does nothing, or aborts for lack of stack or of room for witness tables.
+  reserve : Room → Builtin
+  -- The size is what the thread asks of the backend, in bytes, and 0 means the default.
+  spawn : Invocation → (stack_size : ℕ) → Builtin
+  system_call : (name : String) (operands : List Value) → Builtin
+
+abbrev pub BuiltinAnswer : Builtin → Type 0
+BuiltinAnswer (abort _) = ⊥
+BuiltinAnswer (on_world request) = RequestAnswer request
+BuiltinAnswer (reserve _) = Unit
+BuiltinAnswer (spawn _ _) = Bool  -- whether the thread started
+BuiltinAnswer (system_call _ _) = ℤ
+
+abbrev pub on_memory : MemoryOp → Builtin
+on_memory o = on_world (plain o)
+
+abbrev pub Op : Signature
+Op = record { Operation = Builtin; Answer = BuiltinAnswer }
+
+-- A call is answered by the value that the callee returns.
+abbrev pub Call : Signature
+Call = record { Operation = Invocation; Answer = λ _. Value }

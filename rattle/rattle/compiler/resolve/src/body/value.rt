@@ -1,0 +1,730 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a path in an expression or a pattern names.
+
+ghost { from Rattle.resolve.specs.Bodies use CanResolve, IsValue, Resolves };
+ghost { from Rattle.resolve.specs.Scopes use Continues, IsReady, items_of };
+ghost { from Rattle.resolve.specs.Terms use HasFact, HasMember, IsOneOf };
+ghost { from Rattle.syntax.specs.Views use path_segments };
+ghost { from Rattle.types.specs.Known use AddsNothing, AreEnough };
+ghost { from Rattle.types.specs.Ranges use AddsGoals, HasAll, count };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::{BodyScope, Value};
+use crate::Error;
+use crate::error::{Outcome, at};
+use crate::names::{Namespace, Target};
+use crate::resolver::Shape;
+use crate::scope::{
+    Fact, ImplName, Omitted, Scope, Subject, fits_named_lifetimes, is_self, last_segment,
+    no_arguments, primitive,
+};
+use crate::terms::{Arguments, trait_arguments};
+use base::{ItemId, SmallVec};
+use syntax::{Path, Segment, SegmentArguments, Type};
+use types::proved::Inference;
+use types::{Goal, Head, Item, ItemKind, LangItem, Lifetime, Parameter, Ty, UnknownKind};
+
+impl<'a> BodyScope<'a> {
+    pub(super) fn value(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+        namespace: Namespace,
+    ) -> Outcome<Value>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        self.scope.set_latest_self(types, None);
+        self.scope.forget_written();
+        let (end, first) = (path.segments().len(), path.segments().element(0));
+        let name = first.name().as_str();
+
+        if let Some(own) = self.scope.own_name
+            && is_member_of_self(path)
+            && let Some(value) = self.member_by_name(types, own, last_segment(path))?
+        {
+            return Ok(value);
+        }
+
+        if let Some(shared) = self.unsized_owner(types, path)? {
+            return self.unsized_member(types, goals, path, shared);
+        }
+
+        if let Some(qualifier) = path.qualifier() {
+            if let Some(as_trait) = qualifier.as_trait()
+                && end == 1
+            {
+                return self.qualified_member(types, qualifier.ty(), as_trait, first);
+            }
+        } else if (end > 1 || namespace == Namespace::Types || name == "Self")
+            && let Some(ty) = self.scope.local_type(types, name)
+        {
+            if end == 1 {
+                return at(path.span(), self.struct_constructor(types, ty));
+            }
+        } else {
+            return self.walked_value(types, goals, path, namespace);
+        }
+        self.member_of_type(types, goals, path)
+    }
+
+    /// For a path that doesn't start with a type of the item's own.
+    fn walked_value(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+        namespace: Namespace,
+    ) -> Outcome<Value>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let (end, first) = (path.segments().len(), path.segments().element(0));
+        let name = first.name().as_str();
+        if end == 1
+            && namespace == Namespace::Values
+            && self.scope.is_const_parameter(name)
+            && let Some(index) = self.scope.parameter_named(name)
+        {
+            no_arguments(first)?;
+            return Ok(Value::ConstParameter(types.leaf(Head::Parameter(index))));
+        }
+        if end == 1
+            && namespace == Namespace::Values
+            && self
+                .scope
+                .definitions()
+                .is_outer_variable(self.item, self.scope.module(), first.name())
+        {
+            return Err((first.name().span(), Error::OuterVariable));
+        }
+
+        let (span, error) = match self.scope.walk(path, end, namespace) {
+            Ok((target, index)) => return self.reached_value(types, goals, path, target, index),
+            Err(failure) => failure,
+        };
+
+        let is_unknown = error == Error::UnknownName;
+        if is_unknown && self.scope.walk(path, end, Namespace::Types).is_ok() {
+            return Err((path.span(), Error::ExpectedValue));
+        }
+
+        // A module may have a primitive type's name, and hides only the members that it has.
+        let is_primitive = name == "str" || primitive(name).is_some();
+        if end == 1 || (span != first.name().span() && !(is_unknown && is_primitive)) {
+            return Err((span, error));
+        }
+
+        // There are no unsized types, so the methods of `str` are those of `&str`.
+        if is_unknown
+            && end == 2
+            && name == "str"
+            && let Some(id) = self.items().known_lang(LangItem::RefStr)
+        {
+            no_arguments(first)?;
+            let ty = types.make(Head::Named(id), &[Lifetime::Inferred], &[]);
+            if self.scope.settings().unsized_syntax {
+                return self.unsized_member(types, goals, path, ty);
+            }
+            return self.last_member(types, goals, path, ty);
+        }
+        // It may start with a primitive type.
+        self.member_of_type(types, goals, path)
+    }
+
+    fn member_of_type(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+    ) -> Outcome<Value>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let ty = self.owner_type(types, path)?;
+        self.last_member(types, goals, path, ty)
+    }
+
+    /// `<Type as Trait>::name`
+    #[inline(never)]
+    fn qualified_member(
+        &mut self,
+        types: &mut Inference,
+        written: Type<'a>,
+        as_trait: Path<'a>,
+        name: Segment<'a>,
+    ) -> Outcome<Value>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let (bound, named) = self.scope.qualifier(types, written, as_trait)?;
+        let known = known_arguments(types, bound.ty, named);
+        let owner = self.scope.trait_named(as_trait)?;
+        self.trait_member(types, owner, known, name)
+    }
+
+    /// The same, for a type that has been resolved.
+    pub(super) fn member_for(
+        &mut self,
+        types: &mut Inference,
+        ty: Ty,
+        as_trait: Path<'a>,
+        name: Segment<'a>,
+    ) -> Outcome<Value>
+        requires ready { CanResolve self.old types.old }
+        requires has { Has types.old.table ty }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let bound = self
+            .scope
+            .trait_bound(types, Subject::Known(ty), as_trait, None)?;
+        let known = known_arguments(types, bound.ty, None);
+        let owner = self.scope.trait_named(as_trait)?;
+        self.trait_member(types, owner, known, name)
+    }
+
+    /// `Name::member`, if one of the name's traits has that member.
+    #[inline(never)]
+    fn member_by_name(
+        &mut self,
+        types: &mut Inference,
+        name: ImplName,
+        member: Segment<'a>,
+    ) -> Outcome<Option<Value>>
+        requires ready { CanResolve self.old types.old }
+        requires name { Has types.old.table name.term }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (λ it. IfSome it (IsValue self.old.items types.new.table)) }
+    {
+        let (text, span) = (member.name().as_str(), member.name().span());
+        let Some(fact) = at(
+            span,
+            self.scope
+                .fact_with_member(types, name, text, Namespace::Values),
+        )?
+        else {
+            return Ok(None);
+        };
+
+        let owner = self.items().known(fact.trait_id);
+        self.scope.note_levels(types.levels(fact.bound));
+        let known = Arguments::of_trait(types, fact.bound, fact.witness).terms;
+        Ok(Some(self.trait_member(types, owner, known, member)?))
+    }
+
+    /// The type that all but the last segment name.
+    pub(super) fn owner_type(&mut self, types: &mut Inference, path: Path<'a>) -> Outcome<Ty>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let end = path.segments().len().saturating_sub(1);
+        self.scope.type_path(types, path, end, Omitted::Inferred)
+    }
+
+    fn last_member(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+        ty: Ty,
+    ) -> Outcome<Value>
+        requires ready { CanResolve self.old types.old }
+        requires has { Has types.old.table ty }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        if matches!(types.head(ty), Head::Unknown(_)) {
+            return Err((path.span(), Error::UnsolvedOwner));
+        }
+        self.member_of_solved(types, goals, path, ty)
+    }
+
+    pub(super) fn member_of_solved(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+        ty: Ty,
+    ) -> Outcome<Value>
+        requires ready { CanResolve self.old types.old }
+        requires has { Has types.old.table ty }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let last = last_segment(path);
+        if no_arguments(last).is_ok() {
+            return self.member(types, goals, ty, last);
+        }
+
+        let value = self.member(types, goals, ty, last)?;
+        if matches!(value, Value::Constructor(..))
+            && !self.starts_with_bare_enum(path, types.head(ty))
+        {
+            no_arguments(last)?;
+        }
+        Ok(value)
+    }
+
+    /// A variant can take its enum's arguments only after the enum's own name, with none.
+    fn starts_with_bare_enum(&mut self, path: Path<'a>, head: Head) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        let end = path.segments().len().saturating_sub(1);
+        if path.qualifier().is_some() {
+            return false;
+        }
+        match self.scope.walk(path, end, Namespace::Types) {
+            Ok((Target::Item(id), index)) => {
+                head == Head::Named(id) && no_arguments(path.segments().element(index)).is_ok()
+            }
+            _ => false,
+        }
+    }
+
+    /// `target` is what the segment at `index` names.
+    fn reached_value(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+        target: Target,
+        index: usize,
+    ) -> Outcome<Value>
+        requires in_range { index < length (path_segments path) }
+        requires ready { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        if matches!(target, Target::Module(_)) {
+            return Err((path.span(), Error::ExpectedValue));
+        }
+
+        let item = at(path.span(), self.scope.item(target.id()))?;
+        let segment = path.segments().element(index);
+        let remaining = path
+            .segments()
+            .len()
+            .saturating_sub(index)
+            .saturating_sub(1);
+        match (target, item.kind(), remaining) {
+            (Target::Variant(_, variant), _, 0) => {
+                let ty = self
+                    .scope
+                    .named_type(types, item, segment, Omitted::Inferred)?;
+                // The arguments may pick a form, which has other variants.
+                if types.head(ty) != Head::Named(item.id()) {
+                    return Err((segment.name().span(), Error::WrongArguments));
+                }
+                Ok(Value::Constructor(ty, variant))
+            }
+            (_, ItemKind::Type(_) | ItemKind::Alias(_), 0) => {
+                let ty = self
+                    .scope
+                    .named_type(types, item, segment, Omitted::Inferred)?;
+                at(path.span(), self.struct_constructor(types, ty))
+            }
+            (_, ItemKind::Trait(_) | ItemKind::Impl(_), 0) => Err((
+                path.span(),
+                Error::ExpectedValue,
+            )),
+            (_, _, 0) => self.instance(types, item, SmallVec::new(), segment),
+
+            (_, ItemKind::Trait(_), 1) => {
+                let (owner, shape) = self.scope.in_form(item, segment)?;
+                let known = self.trait_arguments(types, owner, segment, shape)?;
+                self.trait_member(types, owner, known, last_segment(path))
+            }
+            (_, ItemKind::Impl(_), 1) => {
+                let name = self
+                    .scope
+                    .impl_name(types, item, segment, Omitted::Inferred)?;
+                let member = last_segment(path);
+                self.member_by_name(types, name, member)?
+                    .ok_or((member.name().span(), Error::UnknownMember))
+            }
+            (_, ItemKind::Alias(ty), 1)
+                if no_arguments(segment).is_ok()
+                    && let Some(id) = projected_trait(item, *ty) => {
+                let owner = at(path.span(), self.scope.item(id))?;
+                if !self.can_see(owner.visibility()) {
+                    return Err((last_segment(path).name().span(), Error::Private));
+                }
+                let known = self.trait_arguments(types, owner, segment, None)?;
+                self.trait_member(types, owner, known, last_segment(path))
+            }
+            (Target::Item(_), _, 1) => {
+                let ty = self.owner_named(types, item, segment)?;
+                self.last_member(types, goals, path, ty)
+            }
+            _ => self.member_of_type(types, goals, path),
+        }
+    }
+
+    /// The members of a name with no size are those of a reference to it.
+    fn owner_named(
+        &mut self,
+        types: &mut Inference,
+        item: &'a Item,
+        segment: Segment<'a>,
+    ) -> Outcome<Ty>
+        requires ready { CanResolve self.old types.old }
+        requires item { IsOneOf self.old.items item.now }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        if self.scope.definitions().forms.is_unsized(item.id()) {
+            let reference = self
+                .scope
+                .reference_form(types, item.id(), Lifetime::Inferred);
+            no_arguments(segment)?;
+            return at(segment.name().span(), reference);
+        }
+        self.scope
+            .named_type(types, item, segment, Omitted::Inferred)
+    }
+
+    /// `Origin::name`, as if it were written with this form's name.
+    pub(super) fn value_in_form(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+        form: ItemId,
+    ) -> Outcome<Value>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let Some(index) = path.segments().len().checked_sub(2) else {
+            return Err((path.span(), Error::UnknownMember));
+        };
+        self.scope.set_latest_self(types, None);
+        self.scope.forget_written();
+        self.scope.note_read(form);
+        self.reached_value(types, goals, path, Target::Item(form), index)
+    }
+
+    /// `Self` is left to be inferred.
+    #[inline(never)]
+    fn trait_arguments(
+        &mut self,
+        types: &mut Inference,
+        item: &Item,
+        segment: Segment<'a>,
+        shape: Option<Shape>,
+    ) -> Outcome<SmallVec<Ty>>
+        requires ready { CanResolve self.old types.old }
+        requires item { IsOneOf self.old.items item.now }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAll types.new.table) }
+    {
+        let mut arguments = Arguments::new();
+        arguments.push(types.fresh(UnknownKind::Any));
+        self.scope.push_lifetimes(item, segment, &mut arguments)?;
+        self.scope.push_terms(
+            types,
+            item,
+            segment,
+            Omitted::Inferred,
+            shape,
+            &mut arguments,
+        )?;
+        self.scope.note_levels(arguments.levels.as_slice());
+        Ok(arguments.terms)
+    }
+
+    fn struct_constructor(&self, types: &Inference, ty: Ty) -> Result<Value, Error>
+        requires ready { CanResolve self.now types.now }
+        requires has { Has types.now.table ty }
+        ensures { IfOk result (IsValue self.now.items types.now.table) }
+    {
+        match types.head(ty) {
+            Head::Named(id) if is_built_in(self.items().known(id)) => Err(Error::BuiltInStruct),
+            Head::Named(id) if !self.items().known_definition(id).is_enum() => Ok(
+                Value::Constructor(ty, 0),
+            ),
+            _ => Err(Error::ExpectedValue),
+        }
+    }
+
+    /// `Type::name`
+    fn member(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        ty: Ty,
+        segment: Segment<'a>,
+    ) -> Outcome<Value>
+        requires ready { CanResolve self.old types.old }
+        requires has { Has types.old.table ty }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let (name, span) = (segment.name().as_str(), segment.name().span());
+        if let Head::Named(id) = types.head(ty)
+            && let Some(binding) = self
+                .scope
+                .definitions()
+                .names()
+                .get(id, name, Namespace::Types)
+            && let Target::Variant(_, variant) = binding.target
+        {
+            if no_arguments(segment).is_err() {
+                let item = self.items().known(id);
+                let written = self
+                    .scope
+                    .named_type(types, item, segment, Omitted::Inferred)?;
+                if !types.unify(ty, written) {
+                    return Err((span, Error::WrongArguments));
+                }
+                return Ok(Value::Constructor(written, variant));
+            }
+            return Ok(Value::Constructor(ty, variant));
+        }
+
+        let found = at(span, self.scope.find_member(types, ty, name))?.ok_or((
+            span,
+            Error::UnknownMember,
+        ))?;
+        self.member_in(types, goals, ty, found, segment)
+    }
+
+    /// `found` is an impl or a trait, and its member.
+    pub(super) fn member_in(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        ty: Ty,
+        found: (ItemId, ItemId),
+        segment: Segment<'a>,
+    ) -> Outcome<Value>
+        requires ready { CanResolve self.old types.old }
+        requires found { HasMember self.old.items found }
+        requires has { Has types.old.table ty }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let span = segment.name().span();
+        let (owner, item) = (self.items().known(found.0), self.items().known(found.1));
+        let ItemKind::Impl(header) = owner.kind() else {
+            return self.instance(types, item, SmallVec::from_slice(&[ty]), segment);
+        };
+
+        if owner.generics().parameters().is_empty()
+            && types.children(ty).is_empty()
+            && types.lifetimes(ty).is_empty()
+            && types.levels(ty).is_empty()
+        {
+            return self.instance(types, item, SmallVec::new(), segment);
+        }
+
+        let known = types.fresh_arguments(owner);
+        let self_ty = types.instantiate(
+            owner.own_table(),
+            header.self_ty(),
+            known.as_slice(),
+            goals,
+        );
+        if types.unify(self_ty, ty) {
+            if !fits_named_lifetimes(self.items(), types, owner.id(), ty) {
+                return Err((span, Error::WrongArguments));
+            }
+            self.scope.set_latest_self(types, Some((owner.id(), ty)));
+            self.instance(types, item, known, segment)
+        } else {
+            Err((span, Error::UnknownMember))
+        }
+    }
+
+    fn trait_member(
+        &mut self,
+        types: &mut Inference,
+        owner: &Item,
+        known: SmallVec<Ty>,
+        segment: Segment<'a>,
+    ) -> Outcome<Value>
+        requires ready { CanResolve self.old types.old }
+        requires owner { IsOneOf self.old.items owner.now }
+        requires known { HasAll types.old.table known }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        match self
+            .scope
+            .definitions()
+            .member(owner.id(), segment.name().as_str())
+        {
+            Some(item) => self.instance(types, item, known, segment),
+            None => Err((segment.name().span(), Error::UnknownMember)),
+        }
+    }
+
+    /// `known` has the first arguments, and `segment` may have the item's own.
+    fn instance(
+        &mut self,
+        types: &mut Inference,
+        item: &Item,
+        known: SmallVec<Ty>,
+        segment: Segment<'a>,
+    ) -> Outcome<Value>
+        requires ready { CanResolve self.old types.old }
+        requires item { IsOneOf self.old.items item.now }
+        requires known { HasAll types.old.table known }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        Ok(Value::Item(item.id(), self.arguments(types, item, known, segment)?))
+    }
+
+    #[inline]
+    pub(super) fn arguments(
+        &mut self,
+        types: &mut Inference,
+        item: &Item,
+        known: SmallVec<Ty>,
+        segment: Segment<'a>,
+    ) -> Outcome<SmallVec<Ty>>
+        requires ready { CanResolve self.old types.old }
+        requires item { IsOneOf self.old.items item.now }
+        requires known { HasAll types.old.table known }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAll types.new.table) }
+        ensures enough { IfOk result (AreEnough item.now) }
+    {
+        let mut arguments = Arguments {
+            lifetimes: SmallVec::new(),
+            levels: SmallVec::new(),
+            terms: known,
+        };
+        if !matches!(segment.arguments(), SegmentArguments::None) {
+            add_written(&mut self.scope, types, item, segment, &mut arguments)?;
+        }
+
+        pad(
+            types,
+            &mut arguments.terms,
+            item.generics().parameters().len(),
+        );
+        Ok(arguments.terms)
+    }
+}
+
+fn add_written<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    item: &Item,
+    segment: Segment<'a>,
+    arguments: &mut Arguments,
+) -> Outcome<()>
+    requires ready { IsReady scope.old types.old }
+    requires item { IsOneOf (items_of scope.old) item.now }
+    requires arguments { HasAll types.old.table arguments.old.terms }
+    ensures keeps { Continues scope.old scope.new types.old types.new }
+    ensures arguments { HasAll types.new.table arguments.new.terms }
+{
+    pad(
+        types,
+        &mut arguments.terms,
+        item.generics().inherited() as usize,
+    );
+    scope.note_lifetimes(item, segment)?;
+    let named = scope.push_terms_and_names(
+        types,
+        item,
+        segment,
+        Omitted::Inferred,
+        None,
+        arguments,
+    )?;
+    scope.note_levels(arguments.levels.as_slice());
+    if named.is_empty() {
+        return Ok(());
+    }
+
+    // A bound may name the item's lifetimes, which the borrow checker infers.
+    arguments.lifetimes = SmallVec::from_slice(
+        &vec![Lifetime::Inferred; item.generics().lifetimes().len()],
+    );
+    scope.complete_arguments(types, segment.name().span(), item, &named, arguments)
+}
+
+/// `Self::name` or `<Self>::name`
+fn is_member_of_self(path: Path<'_>) -> bool {
+    let segments = path.segments();
+    match path.qualifier() {
+        Some(it) => segments.len() == 1 && it.as_trait().is_none() && is_self(it.ty()),
+        None => {
+            segments.len() == 2
+                && segments.element(0).name().as_str() == "Self"
+                && no_arguments(segments.element(0)).is_ok()
+        }
+    }
+}
+
+/// These are declared with no fields, but have values that only the compiler can make.
+fn is_built_in(item: &Item) -> bool {
+    matches!(
+        item.lang(),
+        Some(LangItem::NonNull | LangItem::Table | LangItem::Simd)
+    )
+}
+
+fn known_arguments(types: &Inference, bound: Ty, named: Option<Fact>) -> SmallVec<Ty>
+    requires named { IfSome named (HasFact types.now.table) }
+    requires has { Has types.now.table bound }
+    ensures { HasAll types.now.table result }
+{
+    let mut known = SmallVec::from_slice(trait_arguments(types, bound));
+    if let Some(fact) = named {
+        known.push(fact.witness);
+    }
+    known
+}
+
+fn pad(types: &mut Inference, arguments: &mut SmallVec<Ty>, count: usize)
+    requires { HasAll types.old.table arguments.old }
+    ensures keeps { AddsNothing types.old.table types.new.table }
+    ensures arguments { HasAll types.new.table arguments.new }
+    ensures count { count ≤ length arguments.new }
+{
+    while arguments.len() < count {
+        arguments.push(types.fresh(UnknownKind::Any));
+    }
+}
+
+/// An alias of a parameter's associated type names no type until it has its arguments. Without them
+/// it lends the members of that trait, as in `Pin::new`.
+fn projected_trait(alias: &Item, ty: Ty) -> Option<ItemId> {
+    let table = alias.table();
+    if table.has(ty)
+        && let (Head::Part(_), &[witness]) = (table.head_at(ty), table.children_at(ty))
+        && table.has(witness)
+        && let Head::Parameter(index) = table.head_at(witness)
+        && let Some(&Parameter::Witness(bound)) = alias.generics().parameters().get(index as usize)
+        && table.has(bound)
+        && let Head::Bound { trait_id, .. } = table.head_at(bound)
+    {
+        return Some(trait_id);
+    }
+    None
+}

@@ -1,0 +1,594 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The arguments get to their locals' homes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, address
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Frame use top
+from Rattle.o3_interface.specs.Held use memory_of
+from Rattle.o3_interface.specs.Lowered use MirState, held_at
+from Rattle.o3_rules.specs.Lemmas.Open.Lending use closed_is_apart
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use IsClean, spelled_at_home, typed_size
+from Rattle.o3_rules.specs.Lemmas.Writing use Changes, in_padding, scratch_is_own, shows_after_write
+from Rattle.o3_tracking.specs.Activation use Stands, setting as setting_of
+from Rattle.o3_tracking.specs.Admitting use IsFree
+from Rattle.o3_tracking.specs.Arguments use places_for
+use Rattle.o3_tracking.specs.Arriving
+from Rattle.o3_tracking.specs.Arriving use Arrival, IsInCallers, Waits
+use Rattle.o3_tracking.specs.Homes
+from Rattle.o3_tracking.specs.Homes use IsImage, in_area, is_overlaid, uses
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, Run, Scope, Shows, base, is_home_of, size_in, size_of, this, types, with_value
+from Rattle.o3_tracking.specs.Operands use home_byte
+from Rattle.o3_tracking.specs.Statements use Computes, ComputesOn, Facts, Ground, ground_at
+from Rattle.to_mid.specs.Internal.Calls.Parameters use CanReceive, HasReceived, Receives, numbers
+from Rattle.to_mid.specs.Internal.Code use IsStart
+from Rattle.to_mid.specs.Internal.Moves use
+    AreDisjoint, CanRead, CanWrite, HasScratch, IsValue, Spares, Travels, byte_of, is_part_of,
+    pieces_in, start_of, with_bytes, world_at
+from Rattle.to_mid.specs.Internal.Slots use IsInArea, IsSlot
+from Rattle.to_mid.specs.Internal.Statements use AreTemporaries, Fits, IsReady, home_of, types_of
+from Rattle.to_mid.specs.Internal.Temporaries use World, count
+from Rattle.to_mid.specs.Internal.Words.Kinds use covers_word
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use
+    Extends, is_spared, own_is_writable, same_home, same_pieces, travels_computes
+from Rattle.to_mid.specs.Lemmas.Building.Lists use get_elem?-map
+from Rattle.to_mid.specs.Lemmas.Building.Writing use whole_start
+from Rattle.to_mid.specs.Lemmas.Calls.Passing use has_room, has_width, is_direct
+from Rattle.to_mid.specs.Lemmas.Moving.Keeping use own_home, own_is_free
+from Rattle.to_mid.specs.Lemmas.Values.Denoting use home_address, writable_reads
+from Rattle.to_mid.types use
+    builder-Builder as Builder, call-arguments-Parameters as Parameters,
+    function-Lowering as Lowering, value-Piece as Piece, value-Source as Source, value-Value as Held
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Bytes, perm_of
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, direct_passing, none_taken, not_passed, padded, type_of, type_size
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Return use in_padded
+from RattleDenotation.Context use concrete, has_type
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Value
+from RattleLemmas.Memory use can_read, can_write
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use false, false≢true, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Homes
+
+each_is_below : (limit : ℕ) (pieces : List Homes.Piece) (i : ℕ) (piece : Homes.Piece)
+    → all (λ (it : Homes.Piece). ltb it.register limit) pieces ≡ true
+    → get_elem? pieces i ≡ some piece
+    → piece.register < limit
+each_is_below _ [] _ _ _ never = absurd (cc only never)
+each_is_below _ (first ∷ _) zero piece each found =
+    rw (← some-injective first piece found) (grind_qf only each)
+each_is_below limit (_ ∷ rest) (suc i) piece each found =
+    each_is_below limit rest i piece (grind_qf only each) found
+
+value_pieces : (builder : Builder) (home : Held)
+    → IsValue builder home
+    → Homes.AreApart (pieces_in builder home)
+      × ((i : ℕ) (piece : Homes.Piece)
+          → get_elem? (pieces_in builder home) i ≡ some piece
+          → piece.register < count builder)
+value_pieces builder record { source = Source.Pieces _; .. } is_value =
+    (is_value.2, λ i piece. each_is_below (count builder) _ i piece is_value.1)
+value_pieces _ _ _ = (λ _ _ _ _ never. absurd (cc only never), λ _ _ never. absurd (cc only never))
+
+same_uses : (builder : Builder) (home : Held) (register : ℕ)
+    → IsInArea home
+    → is_part_of home builder.pieces register ≡ uses (home_of builder home) register
+same_uses _ record { source = Source.Memory start; .. } _ inside = rw (inside start refl).1 refl
+same_uses _ _ _ _ = refl
+
+any_is_below : (limit register : ℕ) (pieces : List Homes.Piece)
+    → all (λ (it : Homes.Piece). ltb it.register limit) pieces ≡ true
+    → uses (Homes.in_pieces pieces) register ≡ true
+    → register < limit
+any_is_below _ _ [] _ never = absurd (false≢true never)
+any_is_below limit register (first ∷ rest) each used =
+    by_test (eqb first.register register) (λ here. grind_qf only (here, each))
+      λ elsewhere.
+        any_is_below limit register rest (grind_qf only each) (grind_qf only (used, elsewhere))
+
+used_is_early : (builder : Builder) (home : Held) (register : ℕ)
+    → IsValue builder home
+    → IsInArea home
+    → uses (home_of builder home) register ≡ true
+    → register < count builder
+used_is_early builder record { source = Source.Pieces _; .. } register is_value _ used =
+    any_is_below (count builder) register _ is_value.1 used
+used_is_early _ record { source = Source.Memory start; .. } _ _ inside used =
+    absurd (false≢true (rw (inside start refl).1 at used))
+used_is_early _ record { source = Source.Bits _; .. } _ _ _ never = absurd (false≢true never)
+
+is_clean : (builder : Builder) (home : Held) (regs : Regs)
+    → IsInArea home
+    → Homes.AreClean (pieces_in builder home) regs
+    → IsClean (home_of builder home) regs
+is_clean _ record { source = Source.Memory start; .. } _ inside _ = rw (inside start refl).1 tt
+is_clean _ _ _ _ clean = clean
+
+-- Where a home in memory starts.
+start_in_area : (builder : Builder) (world : World) (regs : Regs) (home : Held) (start : ℕ)
+    → (home.start ≡ 0) × IsInArea home
+    → start_of world regs home ≡ some start
+    → (offset : ℕ) × (home_of builder home ≡ in_area offset)
+      × (0 < home.size)
+      × (world.area + offset < 2 ^ 64 → start ≡ world.area + offset)
+unfolding address
+start_in_area _ world regs record { source = Source.Memory at; start = first; .. } start
+      (whole, inside) found =
+    let (offset, is_at, (has_bytes, _)) = inside at refl in
+    (offset, rw is_at refl, has_bytes,
+      λ small. omega only (small, whole, some-injective _ start (rw is_at at found)))
+start_in_area _ _ _ _ _ _ never = absurd (cc only never)
+
+same_byte :
+    (builder : Builder) (world : World) (pin : ℕ → ℕ) (regs : Regs) (home : Held) (i found : ℕ)
+    → world.pieces ≡ builder.pieces
+    → (home.start ≡ 0) × IsInArea home
+    → ((offset : ℕ) → home_of builder home ≡ in_area offset → world.area + offset < 2 ^ 64)
+    → home_byte world.area pin regs world.memory.at (home_of builder home) i ≡ some found
+    → byte_of world regs home i ≡ some found
+unfolding address
+same_byte _ _ _ _ record { source = Source.Bits _; .. } _ _ _ _ _ never = absurd (cc only never)
+same_byte _ _ _ _ record { source = Source.Pieces _; start = first; .. } i _ same (whole, _) _
+      found =
+    let from_start : first + i ≡ i = omega only whole in rw (same, from_start) found
+same_byte _ world _ regs record { source = Source.Memory at; start = first; .. } i _ _
+      (whole, inside) small found =
+    let (offset, is_at, _) = inside at refl in
+    let starts : address world.area regs at + first ≡ world.area + offset =
+      rw is_at (omega only (whole, small offset (rw is_at refl))) in
+    ap (λ start. some (world.memory.at (start + i))) starts ∙ rw is_at at found
+
+typed_concrete : (it : Run) (value : Value) (ty : Mir.Ty)
+    → has_type it.context value ty ≡ true
+    → (own : Concrete) × (concrete it.context ty ≡ some own)
+      × (size_in it.context (some ty) ≡ type_size it.context.declarations own)
+typed_concrete it value ty = by (concrete it.context ty) refl
+  where
+    by : (found : Option Concrete)
+        → concrete it.context ty ≡ found
+        → has_type it.context value ty ≡ true
+        → (own : Concrete) × (concrete it.context ty ≡ some own)
+          × (size_in it.context (some ty) ≡ type_size it.context.declarations own)
+    by none missing typed = absurd (false≢true (rw missing at typed))
+    by (some own) found _ = (own, found, rw found refl)
+
+ends_low : (from size : ℕ)
+    → from < 2 ^ 64
+    → ((i : ℕ) → i < size → from + i < 2 ^ 47)
+    → from + size < 2 ^ 64
+ends_low _ zero small _ = omega only small
+ends_low _ (suc last) _ each = omega only (each last omega)
+
+below_top : (low offset size area high start from : ℕ)
+    → start ≡ low + offset
+    → offset + padded size ≤ area
+    → low + area ≤ high
+    → high ≤ from
+    → start + size ≤ from
+below_top _ _ _ _ _ _ _ is_start inside placed above = omega only (is_start, inside, placed, above)
+
+has_no_room : (passing : Passing) (size total : ℕ)
+    → passing ≡ not_passed
+    → total ≡ length (places_for passing none_taken)
+    → (¬ (passing ≡ by_address) → size ≤ 8 * total)
+    → size ≡ 0
+has_no_room not_passed _ _ _ empty fits = omega only (empty, fits λ never. cc only never)
+has_no_room _ _ _ never _ _ = absurd (cc only never)
+
+mod _ (it : Run) (now : MirState) {any_bytes : Bytes}
+    (valid : IsWellFormed (setting_of it.call) now.memory any_bytes) where
+  callers_is_readable : (at : ℕ) (bytes : Bytes)
+      → is_private (setting_of it.call) now.memory at ≡ true
+      → top it.call.frame ≤ at
+      → let ground = ground_at it now in
+        at < 2 ^ 47 × (can_read (perm_of (memory_of ground.space ground.held bytes) at) ≡ true)
+  callers_is_readable at _ hidden above =
+      let mapped = valid.is_mapped at (grind_qf only hidden) in
+      let apart = valid.image_is_apart at in
+      let no_image : is_some ((setting_of it.call).image.bytes at) ≡ false =
+        grind_qf only (hidden, apart) in
+      let held : can_write (held_at it.call.frame now at) ≡ true =
+        grind_qf only (hidden, above, mapped.1) in
+      (omega only mapped.1, writable_reads _ (rw no_image (grind_qf only held)))
+
+  pub scratch_above : {scope : Scope} {known : Known} (depth area : ℕ)
+      → IsSettled it scope known now
+      → (scope.depth ≤ depth) × (it.call.scene.area ≡ area)
+      → HasScratch (ground_at it now) depth area
+  scratch_above {scope} _ area settled sizes =
+      let placed = it.call.is_placed.is_inside in
+      let on_stack : in_range (setting_of it.call).stack (base it + area) ≡ true =
+        grind_qf only (placed, sizes.1, it.call.is_at_entry.is_on_stack) in
+      record {
+        is_aligned = λ has_area. it.call.is_placed.is_aligned (omega only (has_area, sizes.1));
+        is_low = omega only (valid.is_mapped (base it + area) (grind_qf only on_stack)).1;
+        is_free = λ offset above below.
+            (own_is_writable it valid _ (
+                scratch_is_own it scope valid settled (base it + offset)
+                  (omega only (above, below, sizes)))).1
+              λ _. 0;
+      }
+
+-- ## One argument
+
+-- No code for the first locals' arguments sets it.
+abbrev pub IsSpared : (total first limit register : ℕ) → Type 0
+IsSpared total first limit register =
+    ((first ≤ register) × (register < total))
+    ⊎ ((total + first ≤ register) × (register < 2 * total))
+    ⊎ (limit ≤ register)
+
+-- `fitted` is the pass at a later time, once it knows where the result goes.
+pub record IsLater (it : Run) (graph : Graph) (pass fitted : Lowering) : Type 1 where
+  pub is_ready : IsReady fitted
+  pub fits : Fits it graph fitted
+  pub same_types : fitted.types ≡ pass.types
+  pub same_layouts : fitted.layouts.now ≡ pass.layouts.now
+  pub same_homes : fitted.homes ≡ pass.homes
+  pub extends : Extends pass.out fitted.out
+
+mod _ {old new : Lowering} {before after : Parameters} {local : ℕ}
+    (step : Receives old new before after local) where
+  -- What `moves` says of the code in the finished graph.
+  abbrev pub Moved : Graph → (from to : Code) → Type 0
+  Moved graph from to =
+      (ground : Ground) (pieces : List Piece)
+      → IsStart new.out.pieces pieces
+      → HasScratch ground old.out.depth graph.area
+      → Travels graph ground from to
+          (λ regs bytes.
+            CanReceive old local step.ty step.home step.passing step.registers
+              (world_at graph ground pieces bytes) regs)
+          λ regs bytes new_regs new_bytes.
+            let world = world_at graph ground pieces bytes in
+            Spares old.out new.out ground.base graph.area
+              (λ register. is_part_of step.home pieces register || eqb register local)
+              (λ at.
+                (start : ℕ) × (start_of world regs step.home ≡ some start)
+                × (in_range (range start step.home.size) at ≡ true))
+              regs bytes new_regs new_bytes
+            × HasReceived old local step.ty step.home step.passing step.registers world regs
+                new_regs new_bytes
+
+  mod _ (it : Run) where
+    pub record HasKept (regs : Regs) (bytes : Bytes) (new_regs : Regs) (new_bytes : Bytes)
+        : Type 0 where
+      pub registers : (register : ℕ)
+          → (register < count old.out) ⊎ (count new.out ≤ register)
+          → uses (it.plan.home local) register ≡ false
+          → ¬ (register ≡ local)
+          → new_regs register ≡ regs register
+      pub memory :
+          (address : ℕ) → base it + it.call.scene.area ≤ address → new_bytes address ≡ bytes address
+
+    pub record IsDue (arrival : Arrival) : Type 0 where
+      pub is_free : IsFree it local
+      pub is_plain : is_overlaid (it.plan.home local) ≡ false
+      pub ty : Mir.Ty
+      pub exists : get_elem? (types it) local ≡ some ty
+      pub is_typed : has_type it.context arrival.value ty ≡ true
+      pub passing : arrival.passing ≡ step.passing
+      pub registers : arrival.registers ≡ numbers step.registers
+
+  mod _ (ready : IsReady old) {it : Run} {graph : Graph} {fitted : Lowering}
+      (later : IsLater it graph old fitted) (has_pieces : IsStart new.out.pieces fitted.out.pieces)
+      (temporaries : AreTemporaries it old.out new.out) {scope : Scope} {known : Known}
+      {now : MirState} {any_bytes : Bytes}
+      (valid : IsWellFormed (setting_of it.call) now.memory any_bytes)
+      (settled : IsSettled it scope known now) (has_depth : scope.depth ≤ old.out.depth)
+      {arrival : Arrival} (due : IsDue it arrival) where
+    is_for_x86 : it.context.declarations.target ≡ x86_64
+    is_for_x86 =
+        ap (λ (every : Declarations). every.target) later.fits.has_declarations
+        ∙ it.call.scene.host.is_linked.is_for_x86
+
+    same_type : ty_of step.ty ≡ due.ty
+    same_type = some-injective _ _ (
+        sym (get_elem?-map ty_of old.types local step.ty step.has_type)
+        ∙ ap (λ list. get_elem? (map ty_of list) local) (sym later.same_types)
+        ∙ later.fits.has_types local due.ty due.is_free.is_closed due.exists)
+
+    planned :
+        (step.home.size ≡ size_of it local)
+        × ((it.plan.home local ≡ home_of fitted.out step.home) × IsInArea step.home)
+    planned =
+        let (size, _, home) =
+          later.fits.has_homes local step.home due.is_free.is_closed
+            (ap (λ list. get_elem? list local) later.same_homes ∙ step.has_home) in
+        (size, own_home it fitted.out step.home _ due.is_plain home)
+
+    is_whole : (step.home.start ≡ 0) × IsInArea step.home
+    is_whole = ((ready.homes local step.home step.has_home).1, planned.1.1)
+
+    same_program : (setting_of (this it)).program.declarations ≡ it.context.declarations
+    same_program = sym later.fits.has_declarations
+
+    value_size : Arriving.size_of (this it) now arrival ≡ step.home.size
+    value_size =
+        ap (λ every. type_size every (type_of arrival.value)) same_program
+        ∙ typed_size it.context due.ty arrival.value due.is_typed
+        ∙ ap (size_in it.context) (sym due.exists)
+        ∙ sym planned.0
+
+    own_type :
+        (own : Concrete) × (concrete it.context (ty_of step.ty) ≡ some own)
+        × (step.home.size ≡ type_size it.context.declarations own)
+        × (step.passing ≡ direct_passing it.context.declarations own)
+    own_type =
+        let (own, is_own, size) = typed_concrete it arrival.value due.ty due.is_typed in
+        let found = ap (concrete it.context) same_type ∙ is_own in
+        (own, found, planned.0 ∙ ap (size_in it.context) due.exists ∙ size,
+          is_direct it.context is_for_x86 old.layouts.now
+            (rw (← later.same_layouts) later.fits.is_sound) step.ty step.passing own step.is_passed
+            found)
+
+    fits_words : ¬ (step.passing ≡ by_address) → step.home.size ≤ 8 * length step.registers
+    fits_words differs =
+        let (own, _, size, passing) = own_type in
+        rw (step.has_count, size, passing)
+          (has_room it.context is_for_x86 own λ same. differs (passing ∙ same))
+
+    home_lies : (offset : ℕ)
+        → home_of fitted.out step.home ≡ in_area offset
+        → (offset + padded step.home.size ≤ it.call.scene.area) × (base it + offset < 2 ^ 64)
+    home_lies offset is_there =
+        let low =
+          (scratch_above it now valid scope.depth it.call.scene.area settled
+            (omega only, refl)).is_low in
+        let taken = settled.homes_are_taken local offset (planned.1.0 ∙ is_there) in
+        let inside : offset + padded step.home.size ≤ it.call.scene.area =
+          rw planned.0 (omega only (taken, settled.has_depth)) in
+        (inside, omega only (inside, low))
+
+    pub spared_is_kept : (register : ℕ)
+        → IsSpared (length (types it)) (suc local) (count new.out) register ⊎ (register < local)
+        → ((register < count old.out) ⊎ (count new.out ≤ register))
+          × (uses (it.plan.home local) register ≡ false)
+          × ¬ (register ≡ local)
+    spared_is_kept register spared =
+        let exists = index_in_bounds (types it) local due.ty due.exists in
+        let sizes : 2 * length (types it) ≤ count old.out × count old.out ≤ count new.out =
+          omega only (ready.has_registers, later.fits.has_count, step.moves.advances.registers,
+            ap (λ list. length (map ty_of list)) later.same_types) in
+        let is_value = (ready.homes local step.home step.has_home).0 in
+        (omega only (spared, sizes, exists),
+          by_test (uses (it.plan.home local) register)
+            (λ used. absurd (
+              by_test (ltb register (2 * length (types it)))
+                (λ test.
+                  let low : register < 2 * length (types it) = grind_qf only test in
+                  omega only (spared, sizes, low, exists,
+                    (later.fits.own_registers register low).1 local used))
+                λ test.
+                  let high : 2 * length (types it) ≤ register = grind_qf only test in
+                  omega only (spared, sizes, high, exists,
+                    used_is_early old.out step.home register is_value is_whole.1 (
+                      ap (λ home. uses home register)
+                        (sym (planned.1.0 ∙ same_home later.extends step.home is_value))
+                      ∙ used))))
+            λ unused. unused,
+          λ same. omega only (spared, sizes, same, exists))
+
+    mod _ (regs : Regs) (bytes : Bytes) (shows : Shows it known now regs bytes)
+        (waits : Waits (this it) now arrival regs bytes) where
+      abbrev world : World
+      world = world_at graph (ground_at it now) fitted.out.pieces bytes
+
+      listed : map regs (numbers step.registers) ≡ arrival.words
+      listed = ap (map regs) (sym due.registers) ∙ waits.0
+
+      home_start : (other : Regs) (start : ℕ)
+          → start_of world other step.home ≡ some start
+          → (offset : ℕ) × (it.plan.home local ≡ in_area offset)
+            × (start ≡ base it + offset)
+            × (0 < step.home.size)
+            × (offset + padded step.home.size ≤ it.call.scene.area)
+      home_start other start found =
+          let (offset, is_there, has_bytes, same) =
+            start_in_area fitted.out world other step.home start is_whole found in
+          let (inside, small) = home_lies offset is_there in
+          (offset, planned.1.0 ∙ is_there, same small, has_bytes, inside)
+
+      abbrev IsReadyAt : (from : ℕ) → Type 0
+      IsReadyAt from =
+          CanRead world from step.home.size
+          × AreBytes bytes
+          × ((start : ℕ)
+              → start_of world regs step.home ≡ some start
+              → AreDisjoint from start step.home.size step.home.size)
+
+      ready_at : (from size : ℕ)
+          → from < 2 ^ 64
+          → size ≡ step.home.size
+          → IsInCallers (this it) now (range from (padded size))
+          → IsReadyAt from
+      ready_at from size small same lies =
+          let above : top it.call.frame ≤ from = omega only (lies.is_above.0, it.call.is_below) in
+          let each : (i : ℕ)
+              → i < step.home.size
+              → (from + i < 2 ^ 47) × (can_read (perm_of world.memory (from + i)) ≡ true) =
+            λ i inside.
+              callers_is_readable it now valid (from + i) bytes
+                (lies.each _ (in_padded from size (from + i) (omega only (inside, same))))
+                (omega only above) in
+          ((ends_low from step.home.size small λ i inside. (each i inside).0,
+              λ i inside. (each i inside).1),
+            shows.0.are_bytes,
+            λ start found.
+              let (offset, _, is_start, _, inside) = home_start regs start found in
+              inr (
+                below_top (base it) offset step.home.size it.call.scene.area (top it.call.frame)
+                  start from is_start inside (omega only it.call.is_placed.is_inside) above))
+
+      can_receive : CanReceive old local step.ty step.home step.passing step.registers world regs
+      can_receive =
+          let is_value = (ready.homes local step.home step.has_home).0 in
+          let same = same_pieces later.extends step.home is_value in
+          let (apart, early) = value_pieces old.out step.home is_value in
+          record {
+            are_words = subst⁻¹ AreWords listed waits.1.are_words;
+            is_whole = is_whole;
+            fits = fits_words;
+            is_slot = λ covered.
+                subst⁻¹
+                  (IsSlot local (length (types_of old)) (covers_word (ty_of step.ty))
+                    step.home.size)
+                  same
+                  (ready.slots local (ty_of step.ty) step.home
+                    (get_elem?-map ty_of old.types local step.ty step.has_type) step.has_home
+                    covered);
+            has_width = λ covered.
+                let (own, found, size, _) = own_type in
+                size ∙ has_width it.context is_for_x86 (ty_of step.ty) own covered found;
+            are_apart = subst⁻¹ Homes.AreApart same apart;
+            are_early =
+                λ i piece found. early i piece (ap (λ list. get_elem? list i) (sym same) ∙ found);
+            can_write = λ start found.
+                let (offset, is_home, is_start, has_bytes, _) = home_start regs start found in
+                subst⁻¹ (λ at. CanWrite world at step.home.size) is_start
+                  (subst⁻¹ (CanWrite world (base it + offset)) planned.0
+                    (home_address later.is_ready later.fits settled valid fitted.out.pieces
+                      (whole_start _) shows local offset is_home
+                      (omega only (has_bytes, planned.0))).1);
+            can_read = λ by_place.
+                subst⁻¹ (λ every. IsReadyAt (get_or every 0 0)) listed
+                  (ready_at (get_or arrival.words 0 0) (Arriving.size_of (this it) now arrival)
+                    (waits.1.are_words 0) value_size (waits.1.lies (due.passing ∙ by_place)));
+          }
+
+      mod _ (new_regs : Regs) (new_bytes : Bytes)
+          (spares : Spares old.out new.out
+            (base it)
+            graph.area
+            (λ register. is_part_of step.home fitted.out.pieces register || eqb register local)
+            (λ at.
+              (start : ℕ) × (start_of world regs step.home ≡ some start)
+              × (in_range (range start step.home.size) at ≡ true))
+            regs bytes new_regs new_bytes) where
+        has_kept : HasKept it regs bytes new_regs new_bytes
+        has_kept = record {
+          registers = λ register outside unused differs.
+              let part : is_part_of step.home fitted.out.pieces register ≡ false =
+                same_uses fitted.out step.home register is_whole.1
+                ∙ ap (λ home. uses home register) (sym planned.1.0)
+                ∙ unused in
+              spares.registers register outside (rw part (grind_qf only differs));
+          memory = λ at above. elim (spares.memory at) [
+            | inl same ↦ same
+            | inr (inl scratch) ↦
+                absurd (omega only (scratch, above, later.fits.has_graph.has_area))
+            | inr (inr (start, is_start, inside)) ↦
+                let (_, _, same, _, fits) = home_start regs start is_start in
+                absurd (grind_qf only (same, fits, inside, above))
+          ];
+        }
+
+        changes :
+            Changes it scope
+              (uses (it.plan.home local))
+              (λ at. is_home_of it local at ≡ true)
+              regs bytes new_regs new_bytes
+        changes = record {
+          registers = λ register matters unused.
+              let exists = index_in_bounds (types it) local due.ty due.exists in
+              let (_, users) = later.fits.own_registers local (omega only exists) in
+              let unpinned =
+                own_is_free later.fits local exists (due.is_free.is_closed, due.is_plain) in
+              has_kept.registers register
+                (is_spared it old.out new.out register temporaries matters) unused
+                λ same. elim (rw same at matters) [
+                  | inl pinned ↦ false≢true (sym unpinned ∙ pinned)
+                  | inr (other, used) ↦
+                      let is_own : other ≡ local = omega only (users other used, exists) in
+                      false≢true (sym (rw same at unused) ∙ rw is_own at used)
+                ];
+          memory = λ at. elim (spares.memory at) [
+            | inl same ↦ inl same
+            | inr (inl scratch) ↦
+                inr (inl (omega only (scratch, has_depth, later.fits.has_graph.has_area)),
+                  spares.are_bytes at)
+            | inr (inr (start, is_start, inside)) ↦
+                let (offset, is_home, same, _, _) = home_start regs start is_start in
+                inr
+                  (inr (
+                      rw (is_home, ← same, ← planned.0)
+                        (in_padding (some start) step.home.size at inside)),
+                    spares.are_bytes at)
+          ];
+        }
+
+        shows_argument :
+            HasReceived old local step.ty step.home step.passing step.registers world regs new_regs
+              new_bytes
+            → Shows it (with_value known local arrival.value arrival.image) now new_regs new_bytes
+        shows_argument received =
+            shows_after_write it scope valid settled shows local arrival.value arrival.image
+              (closed_is_apart it local settled due.is_free.is_closed) changes
+              (λ other address is_read at_home.
+                absurd (due.is_free.is_clear other address is_read at_home))
+              (spelled_at_home (Stands (this it) now) (base it) it.pin new_regs new_bytes _ _ _
+                (rw planned.1.0
+                  (is_clean fitted.out step.home new_regs is_whole.1 received.are_clean))
+                (λ pieces i is_home.
+                  later.fits.are_covered local due.ty pieces due.exists is_home arrival.value
+                    arrival.image i due.is_typed
+                    (subst (λ every. IsImage every arrival.value arrival.image) same_program
+                      waits.1.is_image))
+                λ i found inside is_there.
+                  let within : i < step.home.size = omega only (inside, planned.0) in
+                  let is_found = received.each i found within (
+                    same_byte fitted.out (with_bytes world new_bytes) it.pin new_regs step.home i
+                      found refl is_whole (λ offset home. (home_lies offset home).1)
+                      (rw planned.1.0 at is_there)) in
+                  rw (is_found, listed, ← due.passing)
+                    (waits.1.spells i
+                      (λ unpassed. omega only (within,
+                        has_no_room step.passing step.home.size _ (sym due.passing ∙ unpassed)
+                          step.has_count fits_words))
+                      (subst⁻¹ (i <◌) value_size within)))
+
+    pub receives_argument : (from to : Code) (First Then : Facts)
+        → Moved graph from to
+        → ((regs : Regs) (bytes : Bytes)
+            → First regs bytes
+            → Shows it known now regs bytes × Waits (this it) now arrival regs bytes)
+        → ((regs : Regs) (bytes : Bytes) (new_regs : Regs) (new_bytes : Bytes)
+            → First regs bytes
+            → HasKept it regs bytes new_regs new_bytes
+            → Shows it (with_value known local arrival.value arrival.image) now new_regs new_bytes
+            → Then new_regs new_bytes)
+        → Computes it now from to First Then
+    receives_argument from to First Then moved begins then =
+        let ground = ground_at it now in
+        subst⁻¹ (λ own. ComputesOn own ground from to First Then) later.fits.has_graph.is_graph
+          (travels_computes graph ground from to _ First Then _
+            (moved ground fitted.out.pieces has_pieces (
+              scratch_above it now valid old.out.depth graph.area settled
+                (has_depth, later.fits.has_graph.has_area)))
+            (λ regs bytes first.
+              let (shows, waits) = begins regs bytes first in
+              (shows.0.are_bytes, can_receive regs bytes shows waits))
+            λ regs bytes new_regs new_bytes first (spares, received).
+              let (shows, waits) = begins regs bytes first in
+              then regs bytes new_regs new_bytes first
+                (has_kept regs bytes shows waits new_regs new_bytes spares)
+                (shows_argument regs bytes shows waits new_regs new_bytes spares received))

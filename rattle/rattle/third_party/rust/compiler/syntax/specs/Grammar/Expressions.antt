@@ -1,0 +1,398 @@
+-- Modified by Anthropic, 2026-12-14
+-- Modified by Jack Danger for Danger, 2026
+
+-- The grammar of expressions, statements, blocks and clauses.
+from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.String use String
+from Rattle.base.specs.Text use Text
+from Rattle.syntax.specs.Ast use Ast, Sort, name_path
+from Rattle.syntax.specs.Contextual use
+    at_after, at_atomic, at_aux_block, at_aux_let, at_cas, at_choose, at_danger_block,
+    at_danger_global, at_defer, at_fence, at_from, at_goto, at_label, at_load, at_lock,
+    at_quantifier, at_send, at_start_call, at_step, at_to, at_until, at_update
+from Rattle.syntax.specs.Grammar.Patterns use
+    alternative, at_fields_end, at_range, is_inclusive, pat
+from Rattle.syntax.specs.Grammar.Types use block_like, expr, operand, path, segment, type
+from Rattle.syntax.specs.Grammar.Words use
+    antt, at_literal, at_path, at_plain_path, borrow_access, const_or_mut, hinted, hints,
+    identifier, lifetime
+from Rattle.syntax.specs.Input use Input, front
+from Rattle.syntax.specs.ItemText use item_len
+from Rattle.syntax.specs.Lookahead use
+    Test, at, at_block, at_clause, at_list_end, at_word, closure_is_second, holds, next, non,
+    second, second_is, starts_braced_call, ◌and◌, ◌or◌
+from Rattle.syntax.specs.Notation use
+    Rule, any_token, bytes, chain, fail, flag, fragment, group, is, its_kind, just, list,
+    maybe_token, measured, only_if, optional, separator, token, until, when, while, with_next, ◌<·◌,
+    ◌>>=◌, ◌~◌, ◌·◌, ◌⇒◌, ◌∣◌
+from Rattle.syntax.specs.Operators use at_operator, at_second_comparison, precedence
+from Rattle.syntax.specs.TheConstants use
+    operator-ASSIGNMENT as ASSIGNMENT, operator-CAST as CAST, operator-COMPARISON as COMPARISON,
+    operator-PREFIX as PREFIX, operator-RANGE as RANGE
+from Rattle.syntax.specs.Tokens use word_end
+from Rattle.syntax.types use
+    CloseBrace, CloseFragment, End, Identifier, Lifetime, Number, OpenBlock, OpenBlockLike,
+    OpenExpression, Quoted
+from RattleLemmas.Tests use if◌then◌else◌, ◌==◌
+from RattleLemmas.Text use codes
+from native.Bool use leb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none as None, some as Some
+
+-- Operators, statements and blocks
+
+abbrev pub condition : Rule (Ast Sort.expr)
+condition = operand ASSIGNMENT false
+
+abbrev pub at_const_block : Test
+at_const_block = next "const" and (second "{" or second_is OpenBlock)
+
+abbrev pub at_block_like : Test
+at_block_like =
+    at_block
+    or at OpenBlockLike
+    or next "if"
+    or next "match"
+    or next "while"
+    or next "loop"
+    or next "for"
+    or next "unsafe"
+    or next "do"
+    or at_const_block
+    or at Lifetime
+    or at_danger_block
+
+abbrev pub at_suffix : Test
+at_suffix = next "(" or next "[" or next "?" or next "."
+
+unfoldable pub suffix : (left : Ast Sort.expr) → Rule (Ast Sort.expr)
+suffix left =
+    "." ⇒ (
+      "await" ⇒ is (Ast.await left)
+      ∣ when (at Number) (is (Ast.field left) · bytes λ input. word_end (front input) 0)
+      ∣ when (second "(" or second "::")
+          (is (Ast.method_call left) · segment false ~ "(" · list expr ")")
+      ∣ is (Ast.field left) · identifier)
+    ∣ "?" ⇒ is (Ast.try left)
+    ∣ "[" ⇒ is (Ast.index left) · expr ~ "]"
+    ∣ is (Ast.call left) <· any_token · list expr ")"
+
+abbrev pub maybe_operand : (lowest : ℕ) (structs : Bool) → Rule (Ast (Sort.maybe Sort.expr))
+maybe_operand lowest structs =
+    when
+      (next ";"
+        or next ","
+        or next ")"
+        or next "]"
+        or next "}"
+        or at CloseFragment
+        or next "=>"
+        or at End
+        or non (holds structs) and next "{")
+      (is Ast.none)
+    ∣ is Ast.some · operand lowest structs
+
+abbrev pub range : (structs : Bool) (start : Ast (Sort.maybe Sort.expr)) → Rule (Ast Sort.expr)
+range structs start =
+    is (Ast.range start)
+    · is_inclusive
+    · maybe_operand (RANGE + 1) structs
+    <· only_if (non (at_operator ASSIGNMENT))
+
+-- Only assignments group to the right.
+unfoldable pub operator : (structs : Bool) (left : Ast Sort.expr) → Rule (Ast Sort.expr)
+operator structs left = with_next λ kind.
+    let tightness = precedence kind in
+    when (holds (leb CAST tightness))
+      (is (Ast.cast left) <· any_token · type <· only_if (non at_suffix))
+    ∣ when (holds (tightness == RANGE)) (range structs (Ast.some left))
+    ∣ is (Ast.binary left)
+      · its_kind
+      · operand (if tightness == ASSIGNMENT then tightness else tightness + 1) structs
+      <· only_if (non (at_second_comparison tightness))
+
+abbrev pub at_end : (end : String) → Rule Text
+at_end end = only_if (next end or at_list_end CloseBrace)
+
+-- A statement or an arm ends at a block's `}`, unless a `.` or a `?` follows.
+abbrev pub after_block : (end : String) → Ast Sort.expr → Rule (Ast Sort.expr)
+after_block end it =
+    when (next "." or next "?")
+      ((chain at_suffix suffix it >>= chain (at_operator ASSIGNMENT) (operator true)) <· at_end end)
+    ∣ is it
+
+abbrev pub ended_by : (end : String) → Rule (Ast Sort.expr)
+ended_by end = when at_block_like (block_like >>= after_block end) ∣ expr <· at_end end
+
+abbrev pub macro_call : {A : Type 0} → (Ast Sort.path → Input → A) → Rule A
+macro_call form = is form · path false ~ "!" · group
+
+abbrev pub at_macro_rules : Test
+at_macro_rules = at_word (codes "macro_rules") and second "!"
+
+abbrev pub at_prove : Test
+at_prove = at_word (codes "prove") and second "!"
+
+abbrev pub prove : Rule (Ast Sort.expr)
+prove = is Ast.ghost_macro · (is name_path · any_token) <· any_token · antt
+
+abbrev pub at_asm : Test
+at_asm = at_word (codes "asm") and second "fn"
+
+abbrev pub at_shared : Test
+at_shared = at_word (codes "shared") and second_is Identifier
+
+abbrev pub at_item : Test
+at_item =
+    next "#"
+    or next "pub"
+    or next "async" and (second "fn" or second "unsafe")
+    or next "const" and non at_const_block
+    or next "final"
+    or next "unsafe" and non (second "{") and non (second_is OpenBlock)
+    or next "fn"
+    or next "struct"
+    or next "enum"
+    or next "trait"
+    or next "impl"
+    or next "type"
+    or next "static"
+    or next "mod"
+    or next "ghost"
+    or next "use"
+    or next "extern"
+    or at_macro_rules
+    or at_asm
+    or at_shared
+    or at_danger_global
+
+abbrev pub else_block : Rule (Ast (Sort.many Sort.statement))
+else_block = λ inner. inner.else_block
+
+unfoldable pub statement : Rule (Ast Sort.statement)
+statement =
+    "let" ⇒ is Ast.let_statement
+        · pat
+        · optional ":" type
+        · optional "=" expr
+        · optional "else" else_block
+        ~ ";"
+    ∣ ";" ⇒ is (Ast.evaluate (Ast.tuple Ast.nil) true)
+    ∣ when at_item (is Ast.item_statement · measured item_len)
+    ∣ is Ast.evaluate
+      · (when at_block_like (ended_by ";")
+          ∣ when at_prove prove
+          ∣ when (at_plain_path and starts_braced_call) (macro_call Ast.macro >>= after_block ";")
+          ∣ ended_by ";")
+      · flag ";"
+
+abbrev pub statements : Rule (Ast (Sort.many Sort.statement))
+statements = just <· token at_block · until (at_list_end CloseBrace) (hinted statement)
+
+unfoldable pub block : Rule (Ast (Sort.many Sort.statement))
+block = statements ~ "}"
+
+unfoldable pub arm : Rule (Ast Sort.arm)
+arm = is Ast.match_arm · pat · optional "if" expr ~ "=>" · ended_by ","
+
+unfoldable pub labeled : Rule (Ast Sort.expr)
+labeled = (when (at Lifetime) (is Some · any_token ~ ":") ∣ is None) >>= λ label.
+    "loop" ⇒ is (Ast.loop label) · block
+    ∣ "while" ⇒ is (Ast.while label) · condition · block
+    ∣ "for" ⇒ is (Ast.for label) · pat ~ "in" · condition · block
+    ∣ is (Ast.labeled label) · block
+
+unfoldable pub receive_arm : Rule (Ast Sort.declaration)
+receive_arm =
+    when at_defer (is Ast.defer_item <· any_token · alternative ~ ";")
+    ∣ "else" ⇒ is Ast.receive_timeout
+        · (when at_after (is Ast.some <· any_token · expr) ∣ is Ast.none)
+        ~ "=>"
+        · block
+    ∣ is Ast.receive_arm
+        · pat
+        · (when at_from (is Some <· any_token · identifier) ∣ is None)
+        · optional "if" expr
+        ~ "=>"
+        · block
+
+unfoldable pub any_block_like : Rule (Ast Sort.expr)
+any_block_like =
+    when at_block (is Ast.block · block)
+    ∣ "if" ⇒ is Ast.if_else
+        · condition
+        · block
+        · optional "else" (when (next "if" or at_block) block_like ∣ fail)
+    ∣ "match" ⇒ is Ast.match
+        · condition
+        ~ "{"
+        · until (at_list_end CloseBrace) (hinted arm <· flag ",")
+        ~ "}"
+    ∣ "unsafe" ⇒ is Ast.unsafe · block
+    ∣ "do" ⇒ is Ast.do_finally · block <· token (at_word (codes "finally")) · block
+    ∣ fragment OpenBlockLike block_like
+    ∣ "const" ⇒ is Ast.const_block · block
+    ∣ when at_danger_block
+      (when at_lock
+        (is Ast.lock_expr
+          <· any_token
+          · identifier
+          ~ "="
+          · operand PREFIX false
+          · (when at_until (is Ast.some <· any_token · condition) ∣ is Ast.none)
+          · block)
+      ∣ when at_choose
+        (is Ast.choose
+          <· any_token
+          ~ "{"
+          · until (at_list_end CloseBrace) (hinted arm <· flag ",")
+          ~ "}")
+      ∣ when at_aux_block (is Ast.aux_block <· any_token · block)
+      ∣ is Ast.receive <· any_token ~ "{" · until (at_list_end CloseBrace) receive_arm ~ "}")
+    ∣ labeled
+
+-- Other expressions
+
+unfoldable pub field_value : Rule (Ast Sort.field_expr)
+field_value =
+    when (at Number) (is Ast.field_value · any_token ~ ":" · expr)
+    ∣ (identifier >>= λ it. is (Ast.field_value it) · (":" ⇒ expr ∣ is (Ast.named (name_path it))))
+
+-- The `..` of `S { a, .. } = s` is read as a range, like that of `(a, ..) = t`.
+abbrev pub struct_base : Rule (Ast (Sort.maybe Sort.expr))
+struct_base = when (next ".." and second "}") (is Ast.some · expr) ∣ optional ".." expr
+
+unfoldable pub path_expr : (structs : Bool) → Rule (Ast Sort.expr)
+path_expr structs = path false >>= λ it.
+    "!" ⇒ is (Ast.macro it) · group
+    ∣ when (holds structs and next "{") (
+        is (Ast.struct it)
+        ~ "{"
+        · until at_fields_end (hinted field_value <· separator "," (next "}"))
+        · struct_base
+        ~ "}")
+    ∣ is (Ast.named it)
+
+unfoldable pub clause : Rule (Ast Sort.clause)
+clause =
+    when (next "ghost")
+      (is Ast.contract_clause · any_token · is false · (is Some · identifier) ~ ":" · antt)
+    ∣ when (next "for")
+        (is Ast.contract_clause · any_token · is false · (is Some · token (at Quoted)) · antt)
+    ∣ is Ast.contract_clause · any_token · flag "*" · maybe_token (at Identifier) · antt
+
+unfoldable pub clauses : Rule (Ast (Sort.many Sort.clause))
+clauses = while at_clause clause
+
+unfoldable pub pattern_parameter : Rule (Ast Sort.parameter)
+pattern_parameter = is Ast.pattern_parameter · alternative · optional ":" type
+
+unfoldable pub closure : (structs : Bool) → Rule (Ast Sort.expr)
+closure structs =
+    is Ast.closure
+      · flag "move"
+      · ("||" ⇒ is Ast.nil ∣ just ~ "|" · list (hinted pattern_parameter) "|")
+    >>= λ head.
+        when (next "->" or at_clause)
+          (is head · optional "->" type · clauses · (is Ast.block · block))
+        ∣ is (head Ast.none Ast.nil) · operand ASSIGNMENT structs
+
+unfoldable pub keyword_expr : (structs : Bool) → Rule (Ast Sort.expr)
+keyword_expr structs =
+    "return" ⇒ is Ast.return · maybe_operand ASSIGNMENT true
+    ∣ "break" ⇒ is Ast.break
+        · lifetime
+        · (when (non (holds structs) and next "{") (is Ast.none) ∣ maybe_operand ASSIGNMENT true)
+    ∣ "continue" ⇒ is Ast.continue · lifetime
+    ∣ "let" ⇒ is Ast.let_test · pat ~ "=" · operand COMPARISON structs
+    ∣ when (next "async" and closure_is_second)
+        (is Ast.async_closure <· any_token · closure structs)
+    ∣ "async" ⇒ is Ast.async · flag "move" · clauses · block
+    ∣ when (next "#")
+        (hints true >>= λ _. when (next "|" or next "||" or next "move") (closure structs) ∣ fail)
+    ∣ fail
+
+abbrev pub ordering : Rule (List Text)
+ordering =
+    "@" ⇒ is (λ first rest. first ∷ rest)
+      · token (at Identifier)
+      · ("/" ⇒ is (λ second. second ∷ []) · token (at Identifier) ∣ is [])
+    ∣ is []
+
+unfoldable pub atomic : (structs : Bool) → Rule (Ast Sort.expr)
+atomic structs =
+    when at_load
+      (is Ast.load_expr
+        <· any_token
+        · ordering
+        · operand PREFIX false
+        · (when at_until (is Ast.some <· any_token · operand ASSIGNMENT structs) ∣ is Ast.none))
+    ∣ when at_update
+      (is Ast.update_expr · token (at Identifier) · ordering · operand ASSIGNMENT structs)
+    ∣ when at_cas
+      (is Ast.cas_expr
+        · token (at Identifier)
+        · ordering
+        · operand PREFIX false
+        ~ ":"
+        · operand ASSIGNMENT structs
+        ~ "=>"
+        · operand ASSIGNMENT structs)
+    ∣ only_if at_fence >>= λ _. is Ast.fence_expr · token (at Identifier)
+
+unfoldable pub step : (structs : Bool) → Rule (Ast Sort.expr)
+step structs =
+    when at_send
+      (is Ast.send_expr
+        <· any_token
+        <· token at_to
+        · operand ASSIGNMENT structs
+        ~ ":"
+        · operand ASSIGNMENT structs)
+    ∣ when at_goto (is Ast.goto_expr <· any_token · identifier)
+    ∣ when at_label (is Ast.label_expr <· any_token · identifier)
+    ∣ when at_start_call
+      (is Ast.start_expr <· any_token · identifier · ("[" ⇒ is Ast.some · expr ~ "]" ∣ is Ast.none))
+    ∣ when at_aux_let
+      (is Ast.aux_let <· any_token <· any_token · pat · optional ":" type ~ "=" · expr)
+    ∣ only_if at_quantifier >>= λ _.
+        is Ast.quantifier · identifier · identifier ~ "in" · condition · block
+
+unfoldable pub primary : (structs : Bool) → Rule (Ast Sort.expr)
+primary structs =
+    when at_prove prove
+    ∣ when at_atomic (atomic structs)
+    ∣ when at_step (step structs)
+    ∣ when at_path (path_expr structs)
+    ∣ when at_literal (is Ast.literal · any_token)
+    ∣ when (next "_") (is (λ it. Ast.named (name_path it)) · any_token)
+    ∣ "(" ⇒ (
+        ")" ⇒ is (Ast.tuple Ast.nil)
+        ∣ expr >>= λ first.
+            ")" ⇒ is first ∣ is Ast.tuple · (is (Ast.cons first) ~ "," · list expr ")"))
+    ∣ "[" ⇒ (
+        "]" ⇒ is (Ast.array Ast.nil)
+        ∣ expr >>= λ first.
+            ";" ⇒ is (Ast.repeat first) · expr ~ "]"
+            ∣ is Ast.array · (is (Ast.cons first) <· separator "," (next "]") · list expr "]"))
+    ∣ when at_block_like block_like
+    ∣ when (next "|" or next "||" or next "move") (closure structs)
+    ∣ fragment OpenExpression expr
+    ∣ keyword_expr structs
+
+unfoldable pub borrow : (structs : Bool) → Rule (Ast Sort.expr)
+borrow structs =
+    just
+    <· bytes (λ _. 1)
+    · (when (at_word (codes "raw") and (second "const" or second "mut"))
+          (is Ast.raw_borrow <· any_token · const_or_mut)
+        ∣ is Ast.borrow · borrow_access)
+    · operand PREFIX structs
+
+unfoldable pub unary : (structs : Bool) → Rule (Ast Sort.expr)
+unary structs =
+    when (next "-" or next "!" or next "*") (is Ast.unary · its_kind · operand PREFIX structs)
+    ∣ when (next "&" or next "&&") (borrow structs)
+    ∣ when at_range (range structs Ast.none)
+    ∣ primary structs >>= chain at_suffix suffix

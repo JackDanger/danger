@@ -1,0 +1,140 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Operations on the lanes of vector registers, by the model's functions. A lane of width w has `bits w` bits.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌/◌, ◌^◌
+from Rattle.machine.specs.Sizes use format, width
+from Rattle.x64.specs.Floats use across, converted, float_lanes, ints_to, to_ints
+unfoldable pub from Rattle.x64.specs.Floats use float_lane, fused_lanes
+from Rattle.x64.specs.Shuffles use align_fn, broadcast_val, bytes_fn, distance_fn, pair_sum_fn
+use Rattle.x64.specs.Syntax as X
+from Rattle.x64.types use
+    ShiftOp, vector-LaneOp as LaneOp, vector-PackedOp as PackedOp, vector-Whole as Whole
+from RattleIeee.Float use binary32, binary64
+from RattleLemmas.Lanes use lanewise, map_lanes
+from RattleLemmas.Widths use Width, bits, bytes
+from RattleLemmas.Words use twice
+from X86.Arith.Crypto.Polynomial use mul as carryless
+from X86.Arith.Lanes use blockBits, mapLanes, zipLanes
+from X86.Arith.Packed use IntPredicate-holds, PackedOp-apply, PackedUnaryOp-apply, filled
+from X86.Arith.Scalar use ShiftOp-apply, Sign-extend
+from X86.Arith.Shuffle use packBlock, unpackBlock
+from X86.Base.Bits use Bits, lane, ofLanes, ofNat, toNat
+from X86.Decode.SimdField use halfAt
+from X86.Insn.Simd.VecOperand use VecFn
+from X86.Syntax.General use Sign
+from X86.Syntax.Operand use Half, Length
+from X86.Syntax.Simd use IntPredicate, PackSize, PmaddOp
+from X86.Syntax.VecShape use Half-index
+from std.Bool use Bool, false, true
+
+abbrev pub sign : Bool → Sign
+sign true = Sign.signed
+sign false = Sign.unsigned
+
+abbrev pub lane_shift : ShiftOp → X.ShiftOp
+lane_shift ShiftOp.Rol = X.ShiftOp.rol
+lane_shift ShiftOp.Shl = X.ShiftOp.shl
+lane_shift ShiftOp.Shr = X.ShiftOp.shr
+lane_shift ShiftOp.Sar = X.ShiftOp.sar
+
+abbrev pub binary_fn : X.PackedOp → ℕ → VecFn
+binary_fn op k = λ _ _. zipLanes k λ a b. PackedOp-apply a b op
+
+abbrev pub unary_fn : X.PackedUnaryOp → ℕ → VecFn
+unary_fn op k = λ _ _ _. mapLanes k λ a. PackedUnaryOp-apply a op
+
+abbrev pub test_fn : IntPredicate → ℕ → VecFn
+test_fn t k = λ _ _. zipLanes k λ a b. filled k (IntPredicate-holds a b t)
+
+abbrev pub unpack_fn : Half → ℕ → VecFn
+unpack_fn h k = λ n _. zipLanes (blockBits n) (unpackBlock h k)
+
+abbrev pub pack_fn : Sign → PackSize → VecFn
+pack_fn g z = λ n _. zipLanes (blockBits n) (packBlock g z)
+
+-- n bits: the lowest lanes of u bits of x, each at v bits
+abbrev pub widened : {m : ℕ} (n : ℕ) → Sign → (u v : ℕ) → Bits m → Bits n
+widened n g u v x = ofLanes n v λ i. Sign-extend v (lane x u i) g
+
+abbrev pub lane_fn : LaneOp → Width → VecFn
+lane_fn LaneOp.Add w = binary_fn X.PackedOp.padd (bits w)
+lane_fn LaneOp.Sub w = binary_fn X.PackedOp.psub (bits w)
+lane_fn LaneOp.Mul w = binary_fn X.PackedOp.pmull (bits w)
+lane_fn LaneOp.Eq w = test_fn IntPredicate.equal (bits w)
+lane_fn LaneOp.Gt w = test_fn IntPredicate.greater (bits w)
+lane_fn LaneOp.MinSigned w = binary_fn (X.PackedOp.pmin Sign.signed) (bits w)
+lane_fn LaneOp.MaxSigned w = binary_fn (X.PackedOp.pmax Sign.signed) (bits w)
+lane_fn LaneOp.MinUnsigned w = binary_fn (X.PackedOp.pmin Sign.unsigned) (bits w)
+lane_fn LaneOp.MaxUnsigned w = binary_fn (X.PackedOp.pmax Sign.unsigned) (bits w)
+lane_fn LaneOp.UnpackLow w = unpack_fn Half.low (bits w)
+lane_fn LaneOp.UnpackHigh w = unpack_fn Half.high (bits w)
+lane_fn LaneOp.AddClamped w = binary_fn (X.PackedOp.padds Sign.unsigned) (bits w)
+lane_fn LaneOp.SubClamped w = binary_fn (X.PackedOp.psubs Sign.unsigned) (bits w)
+lane_fn LaneOp.AddClampedSigned w = binary_fn (X.PackedOp.padds Sign.signed) (bits w)
+lane_fn LaneOp.SubClampedSigned w = binary_fn (X.PackedOp.psubs Sign.signed) (bits w)
+lane_fn LaneOp.Magnitude w = unary_fn X.PackedUnaryOp.pabs (bits w)
+lane_fn LaneOp.Extend w = λ n _ _. widened n Sign.signed (bits w) (bits (twice w))
+
+abbrev pub on128 : VecFn → ℕ → ℕ → ℕ
+on128 f a b = toNat (f 128 (ofNat 128 0) (ofNat 128 a) (ofNat 128 b))
+
+unfoldable pub lane_val : LaneOp → Width → ℕ → ℕ → ℕ
+lane_val op w = on128 (lane_fn op w)
+
+unfoldable pub packed_val : PackedOp → ℕ → ℕ → ℕ
+packed_val PackedOp.Andps = on128 (binary_fn X.PackedOp.pand 32)
+packed_val PackedOp.Andnps = on128 (binary_fn X.PackedOp.pandn 32)
+packed_val PackedOp.Orps = on128 (binary_fn X.PackedOp.por 32)
+packed_val PackedOp.Xorps = on128 (binary_fn X.PackedOp.pxor 32)
+packed_val PackedOp.Packsswb = on128 (pack_fn Sign.signed PackSize.wb)
+packed_val PackedOp.Packssdw = on128 (pack_fn Sign.signed PackSize.dw)
+packed_val PackedOp.Packuswb = on128 (pack_fn Sign.unsigned PackSize.wb)
+packed_val PackedOp.Packusdw = on128 (pack_fn Sign.unsigned PackSize.dw)
+packed_val PackedOp.Pshufb = on128 bytes_fn
+packed_val PackedOp.Pmulhuw = on128 (binary_fn (X.PackedOp.pmulh Sign.unsigned) 16)
+packed_val PackedOp.Pmulhw = on128 (binary_fn (X.PackedOp.pmulh Sign.signed) 16)
+packed_val PackedOp.Pmuludq = on128 (binary_fn (X.PackedOp.pmuldq Sign.unsigned) 64)
+packed_val PackedOp.Pmuldq = on128 (binary_fn (X.PackedOp.pmuldq Sign.signed) 64)
+packed_val PackedOp.Pmaddwd = on128 (pair_sum_fn PmaddOp.pmaddwd)
+packed_val PackedOp.Pmaddubsw = on128 (pair_sum_fn PmaddOp.pmaddubsw)
+packed_val PackedOp.Psadbw = on128 distance_fn
+packed_val PackedOp.Cvtdq2ps = λ _. converted (ints_to binary32) 4
+packed_val PackedOp.Cvttps2dq = λ _. converted (to_ints binary32) 4
+packed_val PackedOp.Cvtps2pd = λ _. converted (across binary64) 2
+packed_val PackedOp.Cvtpd2ps = λ _. converted (across binary32) 2
+packed_val PackedOp.Cvtdq2pd = λ _. converted (ints_to binary64) 2
+packed_val PackedOp.Cvttpd2dq = λ _. converted (to_ints binary64) 2
+
+unfoldable pub align_val : ℕ → ℕ → ℕ → ℕ
+align_val n = on128 (align_fn n)
+
+-- A count is not masked.
+unfoldable pub shift_by : ShiftOp → Width → ℕ → ℕ → ℕ
+shift_by op w x count = toNat (ShiftOp-apply (ofNat (bits w) x) count (lane_shift op))
+
+-- The carry-less product of the halves of two blocks that bits 0 and 4 of `k` pick, as `pclmulqdq` reads them.
+abbrev pub clmul_block : ℕ → Bits 128 → Bits 128 → Bits 128
+clmul_block k x y =
+    carryless (lane x 64 (Half-index (halfAt (ofNat 8 k) 0)))
+      (lane y 64 (Half-index (halfAt (ofNat 8 k) 4)))
+
+unfoldable pub clmul_val : ℕ → ℕ → ℕ → ℕ
+clmul_val k a b = toNat (clmul_block k (ofNat 128 a) (ofNat 128 b))
+
+abbrev pub whole_val : Whole → ℕ → ℕ → ℕ
+whole_val (Whole.Lanes op w) = lane_val op (width w)
+whole_val (Whole.Floats op t) = float_lanes 16 op (format t)
+whole_val (Whole.Packed op) = packed_val op
+whole_val (Whole.Align n) = align_val n
+whole_val (Whole.ShiftBy op w) = lanewise 16 (width w) (shift_by op (width w))
+whole_val (Whole.Spread w) = λ _. broadcast_val Length.v128 (width w)
+whole_val (Whole.Clmul k) = clmul_val k
+whole_val (Whole.ShiftAll op w) =
+    λ a b. map_lanes 16 (width w) (λ x. shift_by op (width w) x (b % 2 ^ 64)) a
+
+-- the lanes of width w of n bytes, each brought to the width v
+unfoldable pub grown : ℕ → Bool → Width → Width → ℕ → ℕ
+grown n signed w v a =
+    toNat (widened (n / bytes w * bits v) (sign signed) (bits w) (bits v) (ofNat (8 * n) a))

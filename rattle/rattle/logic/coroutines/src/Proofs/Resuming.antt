@@ -1,0 +1,236 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Going on from a label is going on from where the body's own proof stands at that label.
+mod Resuming {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, reserving, run_body, run_statement
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Arms, Body, IntTy, Operand, Statement, block, label, loop, seq, skip, switch
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value, to_bits
+from RattleOwnership.Values use int_type, integer_of
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Cut, Executes, Result, Stack, about, at_join, before_body, before_join, context_for,
+    in_block, in_loop, post_of, resume, same_code, to_go_on, to_run
+from RattleSep.Statements.Loops use absorb
+from RattleSep.Statements.Rules {𝓁} use switch_runs
+from RattleSep.Statements.Symbolic use Assigned, Frame, chosen_arm, operand_in
+from RattleSep.Triple {𝓁} use bind_rule, pure_rule
+from RattleSpecs.Proofs.SepScript {𝓁} use held
+from RattleSpecs.Proofs.SepTripleStarting use from_each
+from RattleTrees.Proofs.Tree use bind-pure, bind_assoc, pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Code, Logic
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The innermost loop or join of a position, and everything around that.
+abbrev pub innermost_cut : ⦃R : Resources⦄ → Stack → Stack
+innermost_cut (before_body _ s) = innermost_cut s
+innermost_cut (in_block s) = innermost_cut s
+innermost_cut s = s
+
+-- The code from a position to that cut, after the given part.
+abbrev pub up_to_cut : ⦃R : Resources⦄ → Stack → (part : Body) → Body
+up_to_cut (before_body rest s) part = up_to_cut s (append part rest)
+up_to_cut (in_block s) part = up_to_cut s (seq (block part) skip)
+up_to_cut _ part = part
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  mod _ (F : Frame) where
+    abbrev run : Body → Locals → Code Flow
+    run = run_body (context_for F) F.locals
+
+    abbrev run_one : Statement → Locals → Code Flow
+    run_one next l =
+        reserving (is_some (late_method next)) for_tables
+          (run_statement (context_for F) F.locals next l)
+
+    first_statement : (next : Statement) (rest : Body) (s : Stack) (l : Locals)
+        → resume F (before_body (seq next rest) s) (Flow.normally l)
+          ≡ (run_one next l >>= resume F (before_body rest s))
+    first_statement next rest s l = bind_assoc (run_one next l) (and_then (run rest)) (resume F s)
+
+    appended : (a b : Body) (s : Stack) (flow : Flow)
+        → resume F (before_body (append a b) s) flow
+          ≡ resume F (before_body a (before_body b s)) flow
+    appended skip b s (Flow.normally l) =
+        sym (pure-bind (Flow.normally l) (resume F (before_body b s)))
+    appended (seq next a) b s (Flow.normally l) =
+        first_statement next (append a b) s l
+        ∙ (λ i. run_one next l >>= λ flow. appended a b s flow i)
+        ∙ sym (first_statement next a (before_body b s) l)
+    appended a b s (Flow.exiting depth l) =
+        sym (pure-bind (Flow.exiting depth l) (resume F (before_body b s)))
+    appended a b s (Flow.returning v) =
+        sym (pure-bind (Flow.returning v) (resume F (before_body b s)))
+
+    into_block : (part rest : Body) (s : Stack) (l : Locals)
+        → resume F (before_body (seq (block part) rest) s) (Flow.normally l)
+          ≡ resume F (before_body part (in_block (before_body rest s))) (Flow.normally l)
+    into_block part rest s l =
+        first_statement (block part) rest s l
+        ∙ bind_assoc (run part l) (λ flow. pure (after_block flow)) (resume F (before_body rest s))
+        ∙ λ i. run part l >>= λ flow. pure-bind (after_block flow) (resume F (before_body rest s)) i
+
+    past_skip : (s : Stack) (flow : Flow) → resume F (before_body skip s) flow ≡ resume F s flow
+    past_skip s (Flow.normally l) = pure-bind (Flow.normally l) (resume F s)
+    past_skip s (Flow.exiting depth l) = pure-bind (Flow.exiting depth l) (resume F s)
+    past_skip s (Flow.returning v) = pure-bind (Flow.returning v) (resume F s)
+
+    past_label : (k : ℕ) (rest : Body) (s : Stack) (flow : Flow)
+        → resume F (before_body (seq (label k) rest) s) flow ≡ resume F (before_body rest s) flow
+    past_label k rest s (Flow.normally l) =
+        first_statement (label k) rest s l
+        ∙ pure-bind (Flow.normally l) (resume F (before_body rest s))
+    past_label _ _ _ _ = refl
+
+    -- At a cut, control either goes on with `next` or has left.
+    abbrev onward : {B : Type 0} (next : Locals → Code B) → Locals ⊎ B → Code B
+    onward next (inl l) = next l
+    onward next (inr r) = pure r
+
+    has_left : {B : Type 0} (next : Locals → Code B) (t : Code B)
+        → ((t >>= λ r. pure (inr r)) >>= onward next) ≡ t
+    has_left next t =
+        bind_assoc t (λ r. pure (inr r)) (onward next)
+        ∙ (λ i. t >>= λ r. pure-bind (inr r) (onward next) i)
+        ∙ bind-pure t
+
+    abbrev going_on : (s : Stack) → Locals → Code (Result s)
+    going_on s l = resume F s (Flow.normally l)
+
+    past_join : (s : Stack) (flow : Flow)
+        → (absorb (resume F s) (at_join flow) >>= onward (going_on s)) ≡ resume F s flow
+    past_join s (Flow.normally l) = pure-bind (inl l) (onward (going_on s))
+    past_join s flow = has_left (going_on s) (resume F s flow)
+
+    past_iteration : (again : Body) (s : Stack) (flow : Flow)
+        → (absorb (resume F s) (after_iteration flow) >>= onward (going_on (before_body again s)))
+          ≡ resume F (before_body again s) (after_block flow)
+    past_iteration again s (Flow.normally l) =
+        pure-bind (inl l) (onward (going_on (before_body again s)))
+    past_iteration again s (Flow.exiting zero l) =
+        pure-bind (inl l) (onward (going_on (before_body again s)))
+    past_iteration again s (Flow.exiting (suc depth) l) =
+        has_left (going_on (before_body again s)) (resume F s (Flow.exiting depth l))
+        ∙ sym (pure-bind (Flow.exiting depth l) (resume F s))
+    past_iteration again s (Flow.returning v) =
+        has_left (going_on (before_body again s)) (resume F s (Flow.returning v))
+        ∙ sym (pure-bind (Flow.returning v) (resume F s))
+
+  abbrev pub RunsPart : Activation → Assertion → Assigned → Body → Stack → Type (𝓁 + 2)
+  RunsPart X P A part s = Executes X P A (about to_go_on (before_body part s))
+
+  mod _ {X : Activation} {P : Assertion} {A : Assigned} where
+    pub out_to_cut : (s : Stack) (part : Body)
+        → RunsPart X P A part s
+        → RunsPart X P A (up_to_cut s part) (innermost_cut s)
+    out_to_cut (before_body rest s) part h = out_to_cut s (append part rest) (record {
+      it = λ begun l knows _.
+          same_code (appended X.frame part rest s (Flow.normally l)) (h.it begun l knows tt);
+    })
+    out_to_cut (in_block s) part h = out_to_cut s (seq (block part) skip) (record {
+      it = λ begun l knows _.
+          same_code
+            (into_block X.frame part skip s l ∙ λ i.
+              run X.frame part l >>= λ flow. past_skip X.frame s (after_block flow) i)
+            (h.it begun l knows tt);
+    })
+    out_to_cut _ part h = h
+
+    pub before_skip :
+        (s : Stack) (part : Body) → RunsPart X P A part s → RunsPart X P A part (before_body skip s)
+    before_skip s part h = record {
+      it = λ begun l knows _.
+          same_code (λ i. run X.frame part l >>= λ flow. past_skip X.frame s flow i)
+            (h.it begun l knows tt);
+    }
+
+    pub after_skip : (s : Stack) → Executes X P A (about to_go_on s) → RunsPart X P A skip s
+    after_skip s h = record {
+      it = λ begun l knows _.
+          same_code (past_skip X.frame s (Flow.normally l)) (h.it begun l knows tt);
+    }
+
+    pub before_label : (statement : Statement) (k : ℕ) (rest : Body) (s : Stack)
+        → Executes X P A (about (to_run statement) (before_body rest s))
+        → Executes X P A (about (to_run statement) (before_body (seq (label k) rest) s))
+    before_label statement k rest s h = record {
+      it = λ begun l knows _.
+          same_code
+            (λ i. run_statement (context_for X.frame) X.frame.locals statement l >>= λ flow.
+              past_label X.frame k rest s flow i)
+            (h.it begun l knows tt);
+    }
+
+    pub by_arm : (source : Operand) (arms : Arms) (t : IntTy) (v : Value) (s : Stack)
+        → operand_in A source ≡ some (int_type t, v)
+        → RunsPart X P A (chosen_arm (to_bits t (integer_of v)) arms) s
+        → Executes X P A (about (to_run (switch source arms)) s)
+    by_arm source arms t v s is h = record {
+      it = λ begun l knows _.
+          same_code
+            (ap (λ code. code >>= resume X.frame s)
+              (switch_runs X.frame A source arms t v l knows is))
+            (h.it begun l knows tt);
+    }
+
+    pub out_of_join : (cut : Cut) (s : Stack) (part : Body)
+        → ((g : cut.Ghost)
+            → Executes X (cut.holds g ∗ held cut.kept) (cut.assigned g) (about to_go_on s))
+        → RunsPart X P A part (before_join cut s)
+        → RunsPart X P A part s
+    out_of_join cut s part after h = record {
+      it = λ begun l knows _.
+          let F = X.frame in
+          let next = onward F (going_on F s) in
+          same_code
+            (sym (
+              bind_assoc (run F part l) (resume F (before_join cut s)) next ∙ λ i.
+              run F part l >>= λ flow. past_join F s flow i))
+            (bind_rule next (h.it begun l knows tt) (elim [
+              | inl now ↦ from_each λ z. (after z.0).it begun now z.2 tt
+              | inr r ↦ pure_rule r (post_of X s)
+            ]));
+    }
+
+    -- The rest of one iteration, and then the whole loop.
+    pub out_of_loop : (cut : Cut) (body : Body) (s : Stack) (part : Body)
+        → ((g : cut.Ghost)
+            → Executes X
+                (cut.holds g ∗ held cut.kept)
+                (cut.assigned g)
+                (about (to_run (loop body)) s))
+        → RunsPart X P A part (in_loop cut s)
+        → RunsPart X P A (seq (block part) (seq (loop body) skip)) s
+    out_of_loop cut body s part each h = record {
+      it = λ begun l knows _.
+          let F = X.frame in
+          let again = seq (loop body) skip in
+          let next = onward F (going_on F (before_body again s)) in
+          same_code
+            (into_block F part again s l
+              ∙ sym (
+                  bind_assoc (run F part l) (resume F (in_loop cut s)) next ∙ λ i.
+                  run F part l >>= λ flow. past_iteration F again s flow i))
+            (bind_rule next (h.it begun l knows tt) (elim [
+              | inl now ↦ from_each λ z.
+                  same_code
+                    (first_statement F (loop body) skip s now ∙ λ i.
+                      run_statement (context_for F) F.locals (loop body) now >>= λ flow.
+                      past_skip F s flow i)
+                    ((each z.0).it begun now z.2 tt)
+              | inr r ↦ pure_rule r (post_of X s)
+            ]));
+    }

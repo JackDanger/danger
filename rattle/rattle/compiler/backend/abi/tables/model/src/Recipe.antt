@@ -1,0 +1,278 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Recipes, and when one is right for its item.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleLanguage.Options use all, bind, is_some, traverse
+from RattleLanguage.Syntax use
+    FunctionId, Generics, Impl, ImplConstant, ImplId, TermIndex, Ty, TypeDefinition, TypeId,
+    const_parameter, generic
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, concrete_type, environment_by, instance_of, lookup,
+    no_args, part_of, scalar, to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleTables.Executable use Executable, IsNested, environment_of, item_of
+from RattleTables.Format use layout_slots, no_variant, plain_kind, ready_slot, scope_kind
+from RattleTables.Metadata use all_fields
+from RattleTables.Requests use
+    Home, Needs, Request, callee_request, constant_request, field_request, has_layouts, in_argument,
+    in_slot, method_request, offset_request, term_request, vtable_request
+from RattleTables.Steps use
+    CanFollow, Found, HaveValues, Progress, Source, Step, a_constant, a_dyn, a_field, a_method,
+    a_table, a_value, after_steps, an_offset, arguments_of, assigned, destinations, found_at,
+    from_argument, from_register, from_slot, is_term, no_progress, values_after
+from RattleTables.Table use
+    IsIn, Item, Table, descriptor, fields_of, function_item, impl_item, scope_item, type_item,
+    value_table
+from RattleUsable.Conditions use is_plain_repr, is_valid_repr
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Row : Type 0 where
+  pub steps : List Step
+  pub result : Source
+
+pub record MethodRow : Type 0 where
+  pub steps : List Step
+  pub function : FunctionId
+  pub arguments : List Source
+
+pub data Contents : Type 0 where
+  -- The row's result goes in slot 0.
+  of_code : (kind : ℕ) (thunk : Option FunctionId) → Option Row → Contents
+  of_impl : (parts : List Row) → List MethodRow → List ImplConstant → Contents
+  -- All its fields have the same steps.
+  of_type : TypeDefinition → (shared : List Step) (fields : List Row) → Contents
+
+pub record Recipe : Type 0 where
+  pub argument_count : ℕ
+  pub word_count : ℕ  -- for an item with globals, one more than it has of those
+  pub contents : Contents
+
+-- Each slot has one step, so threads that race to fill it agree.
+pub record AreDestinations (first limit : ℕ) (all : List Source) : Type 0 where
+  pub fit : (it : Source)
+      → IsIn it all
+      → (index : ℕ) × (((it ≡ from_register index) × index < 32)
+          ⊎ ((it ≡ from_slot index) × first ≤ index × index < limit))
+  pub differ : (i j slot : ℕ)
+      → get_elem? all i ≡ some (from_slot slot)
+      → get_elem? all j ≡ some (from_slot slot)
+      → i ≡ j
+
+abbrev pub NamesParameter : Generics → ImplConstant → Type 0
+NamesParameter _ (ImplConstant.in_static _) = Unit
+NamesParameter generics (ImplConstant.forwarded parameter _ _) =
+    parameter < generics.parameter_count
+NamesParameter generics (const_parameter parameter) = parameter < generics.parameter_count
+
+abbrev pub is_enum : TypeDefinition → Bool
+is_enum it = is_some it.repr.tag || not (eqb (length it.variants) 1)
+
+-- The table whose slots a type's steps fill.
+abbrev pub slots_owner : TypeId → List Concrete → Table
+slots_owner id [] = fields_of id
+slots_owner id (first ∷ rest) = value_table (instance_of id (to_args (first ∷ rest)))
+
+abbrev pub is_constant : Concrete → Bool
+is_constant (scalar _) = true
+is_constant (instance_of _ no_args) = true
+is_constant _ = false
+
+mod _ (environment : Environment) where
+  -- A step fills a slot with a constant table by taking its empty path.
+  abbrev pub Meets : Found → Request → Type 0
+  Meets found (term_request term) =
+      (value : Concrete)
+      → lookup environment term ≡ some value
+      → (found ≡ a_value value) ⊎ ((found ≡ a_field value []) × (is_constant value ≡ true))
+  Meets found (offset_request term path) =
+      bind (lookup environment term) (λ ty. some (an_offset ty path)) ≡ some found
+  Meets found (field_request term path) =
+      bind (lookup environment term) (λ ty. some (a_field ty path)) ≡ some found
+  Meets found (callee_request id terms) =
+      bind (traverse (lookup environment) terms)
+        (λ values. some (a_table (descriptor (record { id = id; generic_args = values }))))
+      ≡ some found
+  Meets found (method_request term index terms) =
+      bind (lookup environment term) (λ witness.
+        bind (traverse (lookup environment) terms) λ more. some (a_method witness index more))
+      ≡ some found
+  Meets found (vtable_request term) =
+      bind (lookup environment term) (λ witness. some (a_dyn witness)) ≡ some found
+  Meets found (constant_request term index) =
+      bind (lookup environment term) (λ witness. some (a_constant witness index)) ≡ some found
+
+abbrev pub source_for : Home → Source
+source_for (in_argument index) = from_argument index
+source_for (in_slot index) = from_slot (ready_slot + index)
+
+mod _ (declarations : Declarations) where
+  abbrev limit : ℕ
+  limit = declarations.limits.max_type_depth
+
+  -- The steps give these types of the item's, and fail if one has no value. That holds at every depth,
+  -- so they evaluate no part that isn't needed.
+  abbrev pub Computes :
+      (owner : List Concrete → Table) → Generics → List Step → List Source → List Ty → Type 0
+  Computes owner generics steps sources types =
+      (all is_term steps ≡ true)
+      × ((depth : ℕ) (arguments : List Concrete) (environment : Environment)
+          → environment_by declarations.target (part_of declarations depth) generics arguments
+            ≡ some environment
+          → let table = owner arguments in
+            CanFollow declarations depth table steps no_progress
+              (λ last. HaveValues declarations depth table last sources)
+            × (values_after declarations depth table steps sources
+                ≡ traverse (concrete_type declarations.target environment) types))
+
+  pub record IsImplRecipe (id : ImplId) (it : Impl) (word_count : ℕ) (parts : List Row)
+      (methods : List MethodRow) : Type 0 where
+    pub as_many :
+        (length parts ≡ length it.parts)
+        × (length methods ≡ length it.methods)
+        × length parts ≤ word_count
+    pub part : (index : ℕ) (row : Row) (term : TermIndex)
+        → get_elem? parts index ≡ some row
+        → get_elem? it.parts index ≡ some term
+        → Computes
+            (λ own. value_table (witness_of id (to_args own)))
+            it.generics row.steps
+            [ row.result ]
+            [ generic term ]
+    pub method : (index : ℕ) (row : MethodRow) (entry : FunctionId × List TermIndex)
+        → get_elem? methods index ≡ some row
+        → get_elem? it.methods index ≡ some entry
+        → (row.function ≡ entry.0)
+          × Computes
+              (λ own. value_table (witness_of id (to_args own)))
+              it.generics row.steps row.arguments
+              (map generic entry.1)
+    pub constant : (index : ℕ) (own : ImplConstant)
+        → get_elem? it.constants index ≡ some own
+        → NamesParameter it.generics own
+    pub writes : AreDestinations (length parts) word_count (
+        destinations (all_fields
+          (map (λ (row : Row). row.steps) parts ++ map (λ (row : MethodRow). row.steps) methods)))
+
+  pub record IsTypeRecipe (id : TypeId) (it : TypeDefinition) (word_count : ℕ) (shared : List Step)
+      (fields : List Row) : Type 0 where
+    pub repr :
+        (is_valid_repr it.repr (map length it.variants) ≡ true)
+        × (0 < it.generics.parameter_count → is_plain_repr it.repr ≡ true)
+    pub are_few :
+        (length fields ≡ length (all_fields it.variants))
+        × length fields ≤ no_variant
+        × length it.variants < no_variant
+    pub are_shared : (row : Row) → IsIn row fields → row.steps ≡ shared
+    pub computes :
+        Computes
+          (slots_owner id)
+          it.generics shared
+          (map (λ (row : Row). row.result) fields)
+          (all_fields it.variants)
+    pub if_generic :
+        0 < it.generics.parameter_count
+        → let own = layout_slots + length fields + cond (is_enum it) 2 0 in
+          own ≤ word_count × AreDestinations own word_count (destinations shared)
+    pub if_plain :
+        it.generics.parameter_count ≡ 0 → AreDestinations 0 word_count (destinations shared)
+
+  -- What a function's steps have done, once its slot 0 is filled too.
+  pub record Satisfies (table : Table) (needs : Needs) (environment : Environment) (last : Progress)
+      : Type 0 where
+    pub has_values : (term : TermIndex)
+        → needs.first_checked ≤ term
+        → term < length environment
+        → is_some (lookup environment term) ≡ true
+    pub required : has_layouts declarations environment needs.required ≡ true
+    pub laid_out : (term : TermIndex) (ty : Concrete)
+        → IsIn term needs.required
+        → lookup environment term ≡ some ty
+        → IsIn ty last.laid_out
+    pub asked : (home : Home) (request : Request)
+        → IsIn (home, request) needs.asked
+        → (found : Found) × (found_at declarations limit table last (source_for home) ≡ some found)
+          × Meets environment found request
+
+  -- Slot 0 can't be zero, and an offset can.
+  abbrev pub is_offset : Found → Bool
+  is_offset (an_offset _ _) = true
+  is_offset _ = false
+
+  abbrev pub Starts :
+      (copies : Callee → List FunctionId) → Table → Needs → Environment → Option Row → Type 0
+  Starts _ table needs environment none = Satisfies table needs environment no_progress
+  Starts copies table needs environment (some row) =
+      CanFollow declarations limit table row.steps no_progress (λ last.
+        (first : Found) × (found_at declarations limit table last row.result ≡ some first)
+        × (is_offset first ≡ false)
+        × Satisfies table needs environment (assigned (from_slot ready_slot) first last))
+      × (after_steps declarations limit table row.steps no_progress ≡ none
+          → all is_some environment && has_layouts declarations environment needs.required ≡ false)
+      × ((count : ℕ) (now : Progress)
+          → after_steps declarations limit table (take count row.steps) no_progress ≡ some now
+          → (it : Callee × FunctionId) → IsIn it now.copies
+          → IsIn it.1 (copies it.0))
+
+mod _ (executable : Executable) where
+  abbrev pub kind_of : Item → Needs → ℕ
+  kind_of (scope_item _) _ = scope_kind
+  kind_of _ needs = cond (eqb needs.generics.parameter_count 0) plain_kind 0
+
+  pub record IsCodeRecipe (item : Item) (needs : Needs) (argument_count word_count : ℕ)
+      (row : Option Row) : Type 0 where
+    pub is_code : elim item [ type_item _ ↦ ⊥ | impl_item _ ↦ ⊥ | _ ↦ Unit ]
+    pub has_row : is_some row ≡ ltb 0 needs.slot_count
+    pub has_room : needs.slot_count < word_count
+    pub counts : (id : FunctionId)
+        → item ≡ function_item id
+        → argument_count ≡ needs.generics.parameter_count
+    pub writes : (it : Row)
+        → row ≡ some it
+        → AreDestinations (suc ready_slot) word_count (destinations it.steps)
+    pub starts : (table : Table) (environment : Environment)
+        → item_of executable table ≡ some item
+        → IsNested executable table
+        → environment_of executable table ≡ some environment
+        → (length (arguments_of table) ≡ argument_count)
+          × Starts executable.program.declarations executable.copies table needs environment row
+
+  pub data IsRecipeOf : Item → Recipe → Type 0 where
+    for_type :
+        {id : TypeId} {word_count : ℕ} {shared : List Step} {fields : List Row}
+        (it : TypeDefinition)
+        → executable.program.declarations.types id ≡ some it
+        → IsTypeRecipe executable.program.declarations id it word_count shared fields
+        → IsRecipeOf (type_item id) (record {
+          argument_count = it.generics.parameter_count;
+          word_count = word_count;
+          contents = of_type it shared fields;
+        })
+    for_impl :
+        {id : ImplId} {word_count : ℕ} {parts : List Row} {methods : List MethodRow} (it : Impl)
+        → executable.program.declarations.impls id ≡ some it
+        → IsImplRecipe executable.program.declarations id it word_count parts methods
+        → IsRecipeOf (impl_item id) (record {
+          argument_count = it.generics.parameter_count;
+          word_count = word_count;
+          contents = of_impl parts methods it.constants;
+        })
+    for_code :
+        {item : Item} {argument_count word_count : ℕ} {thunk : Option FunctionId} {row : Option Row}
+        (needs : Needs)
+        → executable.needs item ≡ some needs
+        → ((id : FunctionId) → thunk ≡ some id → item ≡ function_item id)
+        → IsCodeRecipe item needs argument_count word_count row
+        → IsRecipeOf item (record {
+          argument_count = argument_count;
+          word_count = word_count;
+          contents = of_code (kind_of item needs) thunk row;
+        })

@@ -1,0 +1,396 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A pure expression can be left out.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use
+    Action, Context, as_pointer, as_usize, concrete, gives, has_type, type_layout
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Expressions use
+    Locals, cast_by, evaluate, gives_in, offset_by, read, read_as, read_callee, union_value,
+    with_bits, with_field, with_place
+from RattleDenotation.Intrinsics use as_struct, as_word, in_one_block, intrinsic_action
+from RattleLanguage.Layout use
+    composite_layout, has_overlaid_fields, is_vector, layout_of, layout_within, shape_by, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Shape
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, funnel_value, mul_add_value, reinterpreted_value,
+    rounded_value, saturated_value, truncated_value, unary_mode, unary_value, wide_values
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    FunctionRef, Intrinsic, Mode, Place, Rvalue, Ty, addr, address_of, align_of, any_nan, binary,
+    bit_cast, c_function_pointer, cast, choose_bits, const_value, construct, deref, distance,
+    element_of, extract, field_of, function_pointer, funnel_shl, funnel_shr, further, intrinsic,
+    load, mul_add, offset, operand, rounding_cast, saturating_cast, size_of, static_pointer,
+    table_pointer, transmute, truncating_cast, unaligned, unary, variant_at, variant_of, wide,
+    with_addr
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, as_const, instance_of, lookup, maybe_uninit_of, scalar,
+    simd_of, variants_of
+from RattleLanguage.Value use
+    Pointer, Value, aggregate, eqb_IntTy, from_values, has_nan, ptr, to_values
+from RattleMirOptimizer.Copying use is_pure, is_pure_intrinsic
+from RattleMirOptimizer.Operands use root_type
+from RattleMirOptimizer.Proofs.Refinement use drop_choice, drop_op, refines_fault, refines_pure
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Setting, is_optional
+from RattleMirOptimizer.Proofs.Renaming use
+    Kept, kept_after, kept_bind, kept_found, kept_then, or_overflow, unchanged, was_faulty
+from RattleTrees.Node use Arity, Choice, choose, fault, fin, op, ret, ω
+from RattleTrees.Tree use pure
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+kept_all : {A B : Type 0} (f g : A → Option B)
+    → ((a : A) → Kept (f a) (g a))
+    → (list : List A) → Kept (traverse f list) (traverse g list)
+kept_all _ _ _ [] = unchanged refl
+kept_all f g each (a ∷ rest) = kept_bind (each a) λ _. kept_then _ (kept_all f g each rest)
+
+mod _ (declarations : Declarations) where
+  kept_shape : (f g : Concrete → Option Layout)
+      → ((ty : Concrete) → Kept (f ty) (g ty))
+      → (ty : Concrete) → Kept (shape_by declarations f ty) (shape_by declarations g ty)
+  kept_shape _ _ each (array_of element _) = kept_then _ (each element)
+  kept_shape _ _ each (simd_of lane count) =
+      kept_then _ (kept_after (only_if (is_vector lane count) lane) each)
+  kept_shape f g each (instance_of id arguments) = kept_after (declarations.types id) λ _.
+      kept_after (variants_of declarations (instance_of id arguments))
+        λ variants. kept_then _ (kept_all (traverse f) (traverse g) (kept_all f g each) variants)
+  kept_shape _ _ _ _ = unchanged refl
+
+  kept_composite : (f g : Concrete → Option Layout)
+      → ((ty : Concrete) → Kept (f ty) (g ty))
+      → (ty : Concrete)
+      → Kept (composite_layout declarations f ty) (composite_layout declarations g ty)
+  kept_composite f g each ty = kept_then _ (kept_then _ (kept_shape f g each ty))
+
+  deeper_step : (m n : ℕ)
+      → ((ty : Concrete) → Kept (layout_within declarations m ty) (layout_within declarations n ty))
+      → (ty : Concrete)
+      → Kept (layout_within declarations (suc m) ty) (layout_within declarations (suc n) ty)
+  deeper_step _ _ _ (scalar _) = unchanged refl
+  deeper_step _ _ each (maybe_uninit_of ty) = kept_then _ (each ty)
+  deeper_step m n each (instance_of id arguments) = kept_after (declarations.types id) λ _.
+      kept_then _ (
+        kept_then _ (
+          kept_composite (layout_within declarations m) (layout_within declarations n) each
+            (instance_of id arguments)))
+  deeper_step m n each ty =
+      kept_composite (layout_within declarations m) (layout_within declarations n) each ty
+
+  pub deeper : (depth : ℕ) (ty : Concrete)
+      → Kept (layout_within declarations depth ty) (layout_within declarations (suc depth) ty)
+  deeper zero = λ _. was_faulty refl
+  deeper (suc depth) = deeper_step depth (suc depth) (deeper depth)
+
+each_found : {A B : Type 0} (f : A → Option B) (list : List A) (results : List B)
+    → traverse f list ≡ some results
+    → (index : ℕ) (a : A) → get_elem? list index ≡ some a
+    → (b : B) × (f a ≡ some b)
+each_found _ [] _ _ _ a p = absurd (none-ne-some a p)
+each_found f (first ∷ _) _ found zero a p =
+    let (b, head, _) = bind_found (f first) _ found in
+    (b, ap f (sym (some-injective first a p)) ∙ head)
+each_found f (first ∷ rest) _ found (suc index) a p =
+    let (_, _, more) = bind_found (f first) _ found in
+    let (others, tail, _) = bind_found (traverse f rest) _ more in
+    each_found f rest others tail index a p
+
+repeated : {A : Type 0} (count : ℕ) (a : A) (index : ℕ) (b : A)
+    → get_elem? (RattleLanguage.Options.repeat count a) index ≡ some b
+    → a ≡ b
+repeated zero _ _ b p = absurd (none-ne-some b p)
+repeated (suc _) a zero b p = some-injective a b p
+repeated (suc count) a (suc index) b p = repeated count a index b p
+
+abbrev field_in : List (List Concrete) → (variant index : ℕ) → Option Concrete
+field_in variants variant index = bind (get_elem? variants variant) λ types. get_elem? types index
+
+element_in : (count : ℕ) (element : Concrete) (variant index : ℕ) (field : Concrete)
+    → field_in [ RattleLanguage.Options.repeat count element ] variant index ≡ some field
+    → element ≡ field
+element_in count element zero index field p = repeated count element index field p
+element_in _ _ (suc _) _ field p = absurd (none-ne-some field p)
+
+field_found :
+    (declarations : Declarations) (f : Concrete → Option Layout) (ty : Concrete) (shape : Shape)
+    (variant index : ℕ) (field : Concrete)
+    → shape_by declarations f ty ≡ some shape
+    → bind (variants_of declarations ty) (λ variants. field_in variants variant index) ≡ some field
+    → (layout : Layout) × (f field ≡ some layout)
+field_found _ f (array_of element count) _ variant index field p q =
+    let (layout, found, _) = bind_found (f element) _ p in
+    (layout, ap f (sym (element_in count element variant index field q)) ∙ found)
+field_found _ f (simd_of lane count) _ variant index field p q =
+    let (layout, both, _) = bind_found (bind (only_if (is_vector lane count) lane) f) _ p in
+    let (own, is_lane, found) = bind_found (only_if (is_vector lane count) lane) f both in
+    (layout,
+      ap f (
+          sym (element_in count lane variant index field q)
+          ∙ (only_if_found (is_vector lane count) lane is_lane).1)
+        ∙ found)
+field_found declarations f (instance_of id arguments) _ variant index field p q =
+    let (_, _, defined) = bind_found (declarations.types id) _ p in
+    let (variants, has_variants, arranged) =
+      bind_found (variants_of declarations (instance_of id arguments)) _ defined in
+    let (layouts, all_found, _) = bind_found (traverse (traverse f) variants) _ arranged in
+    let is_field : field_in variants variant index ≡ some field =
+      (λ i. bind (sym has_variants i) λ it. field_in it variant index) ∙ q in
+    let (types, has_types, has_field) = bind_found (get_elem? variants variant) _ is_field in
+    let (own, found) = each_found (traverse f) variants layouts all_found variant types has_types in
+    each_found f types own found index field has_field
+field_found _ _ _ shape _ _ _ p _ = absurd (none-ne-some shape p)
+
+abbrev pub is_quiet : Option Action → Bool
+is_quiet (some (op (inl o) _)) = is_optional o
+is_quiet (some (op (inr _) _)) = false
+is_quiet _ = true
+
+-- It is at most a choice, or an operation that the target may leave out.
+pub record Quiet (action : Option Action) : Type 0 where
+  pub out : is_quiet action ≡ true
+
+quiet : {action : Option Action} → is_quiet action ≡ true → Quiet action
+quiet p = record { out = p }
+
+quiet_after : {A : Type 0} (first : Option A) {f : A → Option Action}
+    → ((a : A) → first ≡ some a → Quiet (f a))
+    → Quiet (bind first f)
+quiet_after (some a) next = next a refl
+quiet_after none _ = quiet refl
+
+quiet_value : (value : Option Value) → Quiet (bind value gives)
+quiet_value value = quiet_after value λ _ _. quiet refl
+
+quiet_bits : (value : Value) → Quiet (with_bits value)
+quiet_bits (Value.maybe_nan _ (some _)) = quiet refl
+quiet_bits _ = quiet refl
+
+quiet_in : (mode : Mode) (value : Option Value) → Quiet (bind value (gives_in mode))
+quiet_in any_nan value = quiet_after value λ it _. quiet_bits it
+quiet_in _ value = quiet_value value
+
+quiet_layout : (it : Option Layout) {f : Layout → Option Action}
+    → is_some it ≡ true
+    → ((layout : Layout) → Quiet (f layout))
+    → Quiet (or_overflow it f)
+quiet_layout (some layout) _ next = next layout
+quiet_layout none p _ = absurd (false≢true p)
+
+pub quiet_if : (test : Bool) {action : Option Action} → Quiet action → Quiet (cond test action none)
+quiet_if true h = h
+quiet_if false _ = quiet refl
+
+quiet_cond : (test : Bool) {yes no : Option Action} → Quiet yes → Quiet no → Quiet (cond test yes no)
+quiet_cond true h _ = h
+quiet_cond false _ h = h
+
+mod _ (context : Context) (locals : Locals) where
+  abbrev LaidOut : (Pointer → Concrete → Option Action) → Type 0
+  LaidOut next =
+      (pointer : Pointer) (ty : Concrete)
+      → is_some (layout_of context.declarations ty) ≡ true
+      → Quiet (next pointer ty)
+
+  quiet_field : (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+      → LaidOut next
+      → LaidOut (with_field context locals variant index next)
+  quiet_field variant index _ next pointer ty has_layout =
+      quiet_layout (layout_of context.declarations ty) has_layout λ _.
+        quiet_after (shape_of context.declarations ty) λ shape has_shape.
+          quiet_after (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index)
+            λ it _. quiet_after (variants_of context.declarations ty) λ variants has_variants.
+              quiet_after (field_in variants variant index) λ field has_field.
+                let (_, found) =
+                  field_found context.declarations
+                    (layout_within context.declarations context.declarations.limits.max_type_depth)
+                    ty shape variant index field has_shape
+                    ((λ i. bind (has_variants i) λ all_fields. field_in all_fields variant index)
+                      ∙ has_field) in
+                next (offset_by pointer it.offset) field (
+                  ap is_some (
+                    kept_found
+                      (deeper context.declarations context.declarations.limits.max_type_depth field)
+                      found))
+
+  quiet_place : (place : Place)
+      → is_some (type_layout context (root_type place)) ≡ true
+      → (next : Pointer → Concrete → Option Action) → LaidOut next
+      → Quiet (with_place context locals place next)
+  quiet_place (deref source ty) p _ next =
+      quiet_after (bind (read context locals source) as_pointer) λ pointer _.
+        quiet_after (concrete context ty) λ own found.
+          next pointer own
+            ((λ i. is_some (bind (sym found i) (layout_of context.declarations))) ∙ p)
+  quiet_place (field_of place variant index) p f next =
+      quiet_place place p _ (quiet_field variant index f next)
+  quiet_place (element_of place source) p f next =
+      quiet_after (bind (read context locals source) (as_usize context)) λ index _.
+        quiet_place place p _ λ pointer. elim [
+          | array_of element count ↦ quiet_field 0 index f next pointer (array_of element count)
+          | simd_of lane count ↦ quiet_field 0 index f next pointer (simd_of lane count)
+          | _ ↦ λ _. quiet refl
+        ]
+  quiet_place (further place source) p _ next =
+      quiet_after (bind (read context locals source) (as_word context)) λ _ _.
+        quiet_place place p _ λ _ ty has_layout.
+          quiet_layout (layout_of context.declarations ty) has_layout λ _. next _ ty has_layout
+  quiet_place (unaligned place) p f next = quiet_place place p f next
+
+  quiet_addr : (values : List Value) → Quiet (intrinsic_action context addr values)
+  quiet_addr [ ptr _ ] = quiet refl
+  quiet_addr _ = quiet refl
+
+  quiet_with_addr : (values : List Value) → Quiet (intrinsic_action context with_addr values)
+  quiet_with_addr [ ptr _, value ] = quiet_after (as_usize context value) λ _ _. quiet refl
+  quiet_with_addr _ = quiet refl
+
+  quiet_offset : (values : List Value) → Quiet (intrinsic_action context offset values)
+  quiet_offset [ ptr _, Value.int ty _ ] =
+      quiet_if (eqb_IntTy ty (RattleLanguage.Target.signed_word context.declarations.target))
+        (quiet refl)
+  quiet_offset _ = quiet refl
+
+  quiet_distance : (values : List Value) → Quiet (intrinsic_action context distance values)
+  quiet_distance [ ptr to, ptr from ] =
+      quiet_if (in_one_block to.provenance from.provenance || eqb to.address from.address)
+        (quiet refl)
+  quiet_distance _ = quiet refl
+
+  quiet_select : (ty : Ty) (values : List Value)
+      → Quiet (intrinsic_action context (Intrinsic.select ty) values)
+  quiet_select ty [ Value.bool _, a, b ] =
+      quiet_if (has_type context a ty && has_type context b ty) (quiet refl)
+  quiet_select _ _ = quiet refl
+
+  quiet_repeat : (ty : Ty) (values : List Value)
+      → Quiet (intrinsic_action context (Intrinsic.repeat ty) values)
+  quiet_repeat ty [ value ] = quiet_after (concrete context ty) (elim [
+    | array_of element _ ↦ λ _.
+        quiet_after (layout_of context.declarations element)
+          λ layout _. quiet_after (layout.encode 0 value) λ _ _. quiet refl
+    | _ ↦ λ _. quiet refl
+  ])
+  quiet_repeat _ _ = quiet refl
+
+  quiet_either : (test : Bool) {a b : Option Action} → Quiet a → Quiet b → Quiet (cond test a b)
+  quiet_either true h _ = h
+  quiet_either false _ h = h
+
+  quiet_transmute : (from to : Ty) (values : List Value)
+      → Quiet (intrinsic_action context (transmute from to) values)
+  quiet_transmute from to [ value ] = quiet_after (type_layout context from) λ old _.
+      quiet_after (type_layout context to) λ new _.
+        quiet_either (has_nan value) (quiet refl)
+          (quiet_value (cond (eqb old.size new.size) (bind (old.encode 0 value) new.decode) none))
+  quiet_transmute _ _ _ = quiet refl
+
+  quiet_intrinsic : (name : Intrinsic)
+      → is_pure_intrinsic name ≡ true
+      → (values : List Value) → Quiet (intrinsic_action context name values)
+  quiet_intrinsic (wide it pair) _ values =
+      quiet_after (bind (concrete context pair) (as_struct context))
+        λ _ _. quiet_after (wide_values it values) λ _ _. quiet refl
+  quiet_intrinsic funnel_shl _ values = quiet_value (funnel_value true values)
+  quiet_intrinsic funnel_shr _ values = quiet_value (funnel_value false values)
+  quiet_intrinsic (Intrinsic.select ty) _ values = quiet_select ty values
+  quiet_intrinsic (Intrinsic.repeat ty) _ values = quiet_repeat ty values
+  quiet_intrinsic (transmute from to) _ values = quiet_transmute from to values
+  quiet_intrinsic offset _ values = quiet_offset values
+  quiet_intrinsic distance _ values = quiet_distance values
+  quiet_intrinsic addr _ values = quiet_addr values
+  quiet_intrinsic with_addr _ values = quiet_with_addr values
+  quiet_intrinsic _ p _ = absurd (false≢true p)
+
+  pub pure_is_quiet : (e : Rvalue) → is_pure context e ≡ true → Quiet (evaluate context locals e)
+  pure_is_quiet (operand a) _ = quiet_value (read context locals a)
+  pure_is_quiet (unary it ty a) _ =
+      quiet_in (unary_mode it) (bind (read_as context locals ty a) (unary_value it))
+  pure_is_quiet (binary it ty a b) _ = quiet_after (read_as context locals ty a) λ u _.
+      quiet_after (read context locals b) λ v _. quiet_in (binary_mode it) (binary_value it u v)
+  pure_is_quiet (mul_add mode ty a b c) _ = quiet_after (read_as context locals ty a) λ u _.
+      quiet_after (read context locals b)
+        λ v _. quiet_after (read context locals c) λ w _. quiet_in mode (mul_add_value mode u v w)
+  pure_is_quiet (cast s t a) _ = quiet_value (cast_by context locals cast_value s t a)
+  pure_is_quiet (truncating_cast s t a) _ =
+      quiet_value (cast_by context locals truncated_value s t a)
+  pure_is_quiet (saturating_cast s t a) _ =
+      quiet_value (cast_by context locals saturated_value s t a)
+  pure_is_quiet (bit_cast s t a) _ = quiet_value (cast_by context locals reinterpreted_value s t a)
+  pure_is_quiet (rounding_cast mode s t a) _ =
+      quiet_in mode (cast_by context locals (rounded_value mode) s t a)
+  pure_is_quiet (choose_bits format a) _ =
+      quiet_after (read_as context locals (Ty.maybe_nan format) a) λ value _. quiet_bits value
+  pure_is_quiet (construct ty variant fields) _ =
+      quiet_after (concrete context ty)
+        λ own _. quiet_after (traverse (read context locals) fields) λ values _.
+          quiet_cond (has_overlaid_fields context.declarations own)
+            (quiet_value (union_value context.declarations own variant (to_values values)))
+            (quiet refl)
+  pure_is_quiet (extract a variant index) _ = quiet_after (read context locals a) (elim [
+    | aggregate _ own fields ↦
+        λ _. quiet_if (eqb own variant) (quiet_value (get_elem? (from_values fields) index))
+    | _ ↦ λ _. quiet refl
+  ])
+  pure_is_quiet (variant_of a) _ =
+      quiet_after (read context locals a)
+        (elim [ aggregate _ _ _ ↦ λ _. quiet refl | _ ↦ λ _. quiet refl ])
+  pure_is_quiet (load place) p =
+      quiet_place place p _ λ _ ty has_layout.
+        quiet_layout (layout_of context.declarations ty) has_layout λ _. quiet refl
+  pure_is_quiet (address_of place) p = quiet_place place p _ λ _ _ _. quiet refl
+  pure_is_quiet (variant_at place) p = quiet_place place p _ λ _ ty has_layout.
+      quiet_layout (layout_of context.declarations ty) has_layout
+        λ _. quiet_after (shape_of context.declarations ty) λ _ _. quiet refl
+  pure_is_quiet (size_of ty) p = quiet_after (concrete context ty) λ own found.
+      quiet_layout (layout_of context.declarations own)
+        ((λ i. is_some (bind (sym found i) (layout_of context.declarations))) ∙ p) λ _. quiet refl
+  pure_is_quiet (align_of ty) p = quiet_after (concrete context ty) λ own found.
+      quiet_layout (layout_of context.declarations own)
+        ((λ i. is_some (bind (sym found i) (layout_of context.declarations))) ∙ p) λ _. quiet refl
+  pure_is_quiet (const_value index) _ =
+      quiet_after (bind (lookup context.environment index) as_const) λ _ _. quiet refl
+  pure_is_quiet (table_pointer index) _ =
+      quiet_after (lookup context.environment index) λ _ _. quiet refl
+  pure_is_quiet (function_pointer (FunctionRef.function id arguments)) _ =
+      quiet_after (read_callee context locals (FunctionRef.function id arguments)) λ _ _. quiet refl
+  pure_is_quiet (c_function_pointer _) _ = quiet refl
+  pure_is_quiet (static_pointer _) _ = quiet refl
+  pure_is_quiet (intrinsic name sources) p =
+      quiet_if (RattleLanguage.Target.has_intrinsic context.declarations.target name) (
+        quiet_after (traverse (read context locals) sources)
+          λ values _. quiet_intrinsic name p values)
+  pure_is_quiet _ p = absurd (false≢true p)
+  -- Storing an unassigned local can't abort, if the place has a layout.
+
+pub any_choice : (arity : Arity) → Choice arity
+any_choice (fin _) = (0, omega)
+any_choice ω = 0
+
+mod _ (setting : Setting) where
+  abbrev Skips : Code Value → Type 1
+  Skips = Refines setting (λ (_ : Unit {0}) (_ : Value). Unit {0}) (pure tt)
+
+  skip_result : (value : Option Value) → Skips (or_fault value)
+  skip_result (some value) = refines_pure tt value tt
+  skip_result none = refines_fault
+
+  pub skip_quiet : (action : Option Action)
+      → Quiet action
+      → Refines setting (λ (_ : Unit {0}) (_ : Value). Unit {0}) (pure tt) (run_action action)
+  skip_quiet none _ = refines_fault
+  skip_quiet (some (ret value)) _ = refines_pure tt value tt
+  skip_quiet (some fault) _ = refines_fault
+  skip_quiet (some (choose arity next)) _ =
+      drop_choice arity _ (any_choice arity) (skip_result (next (any_choice arity)))
+  skip_quiet (some (op (inl o) next)) h = drop_op o h.out λ answer. skip_result (next answer)
+  skip_quiet (some (op (inr _) _)) h = absurd (false≢true h.out)

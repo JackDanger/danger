@@ -1,0 +1,103 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A stored float reads back, and `some_nan` gives exactly the NaNs.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌^◌
+from RattleIeee.Bits use nan_bits, to_bits
+from RattleIeee.Float use Format, binary32, binary64, canonical_nan
+from RattleLanguage.Bytes use Bytes, number_bytes
+from RattleLanguage.Floats use float_size, is_pattern, some_nan
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use float_layout, maybe_nan_layout, pattern_bytes, read_pattern
+from RattleLanguage.Proofs.Bytes use Agree, read_written_number
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Value, eqb_Format, float, maybe_nan, no_provenance
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+canonical_is_nan : (format : Format) → nan_bits format (to_bits format canonical_nan) ≡ true
+canonical_is_nan binary32 = refl
+canonical_is_nan binary64 = refl
+
+pub choices_are_nans :
+    (format : Format) (choice : ℕ) → nan_bits format (some_nan format choice) ≡ true
+choices_are_nans format choice = by_bits (choice % 256 ^ float_size format) _ refl
+  where
+    by_bits : (bits : ℕ) (b : Bool)
+        → nan_bits format bits ≡ b
+        → nan_bits format (cond b bits (to_bits format canonical_nan)) ≡ true
+    by_bits _ true is_nan = is_nan
+    by_bits _ false _ = canonical_is_nan format
+
+pub nans_are_choices : (format : Format) (bits : ℕ)
+    → is_pattern format bits ≡ true
+    → nan_bits format bits ≡ true
+    → some_nan format bits ≡ bits
+nans_are_choices format bits small is_nan =
+    let same =
+      native.Nat.mod-eq_of_lt
+        ((native.Bool.ltb-eq-true_iff bits (256 ^ float_size format)).0 small) in
+    ap (λ n. cond (nan_bits format n) n (to_bits format canonical_nan)) same
+    ∙ ap (λ b. cond b bits (to_bits format canonical_nan)) is_nan
+
+abbrev pub ReadsBack : Layout → Value → Type 0
+ReadsBack layout value =
+    (nans : ℕ) (encoded bytes : Bytes)
+    → layout.encode nans value ≡ some encoded
+    → Agree layout.size bytes encoded
+    → layout.decode bytes ≡ some value
+
+-- A value of another format has no encoding.
+in_own_format :
+    (Holds : Format → Type 0) (own format : Format) (encoding : Option Bytes) (encoded : Bytes)
+    → cond (eqb_Format own format) encoding none ≡ some encoded
+    → (encoding ≡ some encoded → Holds format)
+    → Holds own
+in_own_format _ binary32 binary32 _ _ encodes holds = holds encodes
+in_own_format _ binary64 binary64 _ _ encodes holds = holds encodes
+in_own_format _ _ _ _ encoded never _ = absurd (none-ne-some encoded never)
+
+mod _ (target : Target) (format : Format) where
+  pattern_reads_back : (bits : ℕ) (encoded bytes : Bytes)
+      → pattern_bytes target format bits ≡ some encoded
+      → Agree (float_size format) bytes encoded
+      → read_pattern target format bytes ≡ some bits
+  pattern_reads_back bits encoded bytes encodes agree =
+      let (small, same) =
+        only_if_found (is_pattern format bits)
+          (number_bytes target.endianness (float_size format) bits no_provenance) encodes in
+      read_written_number target.endianness (float_size format) bits no_provenance bytes
+        ((native.Bool.ltb-eq-true_iff bits _).0 small)
+        (subst⁻¹ (Agree (float_size format) bytes) same agree)
+
+  pub float_reads_back : (value : Value) → ReadsBack (float_layout target format) value
+  float_reads_back (float own bits) = λ nans encoded bytes encodes agree.
+      in_own_format (λ it. (float_layout target format).decode bytes ≡ some (float it bits)) own
+        format (pattern_bytes target format bits) encoded encodes
+        λ written. rw (pattern_reads_back bits encoded bytes written agree)
+  float_reads_back _ = λ _ encoded _ never _. absurd (none-ne-some encoded never)
+
+  number_reads_back : (bits : ℕ) (encoded bytes : Bytes) (b : Bool)
+      → nan_bits format bits ≡ b
+      → cond b none (pattern_bytes target format bits) ≡ some encoded
+      → Agree (float_size format) bytes encoded
+      → (maybe_nan_layout target format).decode bytes ≡ some (maybe_nan format (some bits))
+  number_reads_back _ encoded _ true _ never _ = absurd (none-ne-some encoded never)
+  number_reads_back bits encoded bytes false no_nan written agree =
+      rw (pattern_reads_back bits encoded bytes written agree, no_nan)
+
+  pub maybe_nan_reads_back : (value : Value) → ReadsBack (maybe_nan_layout target format) value
+  maybe_nan_reads_back (maybe_nan own (some bits)) = λ nans encoded bytes encodes agree.
+      in_own_format
+        (λ it. (maybe_nan_layout target format).decode bytes ≡ some (maybe_nan it (some bits))) own
+        format (cond (nan_bits format bits) none (pattern_bytes target format bits)) encoded encodes
+        λ written. number_reads_back bits encoded bytes (nan_bits format bits) refl written agree
+  maybe_nan_reads_back (maybe_nan own none) = λ nans encoded bytes encodes agree.
+      in_own_format (λ it. (maybe_nan_layout target format).decode bytes ≡ some (maybe_nan it none))
+        own format (pattern_bytes target format (some_nan format nans)) encoded encodes
+        λ written. rw (pattern_reads_back (some_nan format nans) encoded bytes written agree,
+          choices_are_nans format nans)
+  maybe_nan_reads_back _ = λ _ encoded _ never _. absurd (none-ne-some encoded never)

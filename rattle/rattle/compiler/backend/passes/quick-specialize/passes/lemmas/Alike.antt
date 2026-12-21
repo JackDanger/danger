@@ -1,0 +1,207 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Leaves of the same form, whose operands are the same values under other names.
+
+from Prim.Native.Nat use ℕ
+from Rattle.specializer_passes.specs.Lemmas.Reading use
+    named_in, operand_reads_named, rvalue_reads_named, store_reads_named
+from Rattle.specializer_rules.specs.Following use Follows, Side, Widens
+from Rattle.specializer_rules.specs.Lemmas.Calls use by_calling
+from Rattle.specializer_rules.specs.Lemmas.Memory use by_store
+from Rattle.specializer_rules.specs.Lemmas.Values use by_same_action
+from Rattle.specializer_rules.specs.Lemmas.Values.Leaves use ReadsAlike
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use
+    Flow, finish_with, normally, or_fault, returning, run_action, run_rvalue
+from RattleDenotation.Expressions use Locals, read, scalar_value, update
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use FunctionRef, Local, Operand, Place, Rvalue, Ty, skip, ◌⨾◌
+from RattleLanguage.Value use Callee, Value, to_values
+from RattleMirOptimizer.Copying use local_type
+from RattleMirOptimizer.Matching use Pairs, SamePlace, SameRvalue, next_pair, no_pairs
+from RattleMirOptimizer.Proofs.Hiding.Confined use
+    KnowsFlow, KnowsLocals, StaysIn, statement_is_confined
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Known, KnowsValue, KnowsValues, Relation, Secrets, knowing
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits
+from RattleMirOptimizer.Proofs.Refinement.Relation use Setting
+from RattleMirOptimizer.Proofs.Renaming use
+    Carries, kept_found, kept_operands, kept_rvalue, kept_store, unchanged, with_two
+from RattleMirOptimizer.Renaming use
+    Renaming, SameOperand, known_callee, matching, new_context, old_context, same_constant,
+    same_copy
+from RattleSpecializer.Meaning use Each, Target
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use root, ◌>>=◌
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Each local with a new name holds the same under that, and names no private block.
+abbrev pub Agree : Renaming → Relation Locals Locals
+Agree r now l m =
+    (x y : Local)
+    → r.local x ≡ some y
+    → (m x ≡ l y) × ((value : Value) → m x ≡ some value → KnowsValue now.known value)
+
+abbrev pub is_plain : Rvalue → Bool
+is_plain (Mir.intrinsic Mir.addr _) = true
+is_plain (Mir.intrinsic Mir.with_addr _) = true
+is_plain (Mir.intrinsic _ _) = false
+is_plain (Mir.function_pointer _) = false
+is_plain _ = true
+
+runs_plainly : (target : RattleLanguage.Target.Target) (x : Local) (e : Rvalue)
+    → is_plain e ≡ true
+    → (late_method (Mir.assign x e) ≡ none) × (run_rvalue target e ≡ run_action)
+runs_plainly _ _ (Mir.intrinsic Mir.addr _) _ = (refl, refl)
+runs_plainly _ _ (Mir.intrinsic Mir.with_addr _) _ = (refl, refl)
+runs_plainly _ _ (Mir.intrinsic _ _) never = absurd (false≢true never)
+runs_plainly _ _ (Mir.function_pointer _) never = absurd (false≢true never)
+runs_plainly _ _ _ _ = (refl, refl)
+
+pub constant_is_known : (known : Known) (context : Context) (ty : Ty) (bits : ℕ) (value : Value)
+    → read context (λ _. none) (Mir.constant ty bits) ≡ some value
+    → KnowsValue known value
+constant_is_known known context ty bits value found =
+    let returned =
+      statement_is_confined context [] (Mir.return (Mir.constant ty bits)) (λ _. none) known
+        λ _ it never. absurd (none-ne-some it never) in
+    subst (StaysIn KnowsFlow returned.Holds known)
+      (ap (λ (it : Option Value). root (or_fault (bind it λ v. some (returning v)))) found
+        ∙ root-node (ret (returning value)))
+      (returned.stays known _ returned.start)
+
+mod _ (r : Renaming) (now : Secrets) (l m : Locals) (agree : Agree r now l m) where
+  pub agree_carries : Carries r m l
+  agree_carries x y p = unchanged (agree x y p).0
+
+  knows_named : KnowsLocals now.known (named_in r m)
+  knows_named x value found = by_name (r.local x) refl
+    where
+      by_name : (name : Option Local) → r.local x ≡ name → KnowsValue now.known value
+      by_name (some y) p =
+          (agree x y p).1 value ((λ i. cond (is_some (sym p i)) (m x) none) ∙ found)
+      by_name none p =
+          absurd (none-ne-some value ((λ i. cond (is_some (sym p i)) (m x) none) ∙ found))
+
+  pub reads_same :
+      {a b : Operand} → SameOperand r a b → read (new_context r) l b ≡ read (old_context r) m a
+  reads_same (same_copy {x} {y} p) = sym (agree x y p).0
+  reads_same (same_constant {bits} p) =
+      λ i. scalar_value (with_two r.declarations (sym p i) none) (Mir.generic 0) bits
+
+  pub reads_known : {a b : Operand}
+      → SameOperand r a b
+      → (value : Value) → read (old_context r) m a ≡ some value
+      → KnowsValue now.known value
+  reads_known (same_copy {x} {y} p) = (agree x y p).1
+  reads_known (same_constant {s} {bits} _) =
+      λ value. constant_is_known now.known (old_context r) s bits value
+
+  all_known : {olds news : List Operand}
+      → Pairs (SameOperand r) olds news
+      → (values : List Value) → traverse (read (old_context r) m) olds ≡ some values
+      → KnowsValues now.known (to_values values)
+  all_known no_pairs values found =
+      subst (λ it. KnowsValues now.known (to_values it)) (some-injective [] values found) tt
+  all_known (next_pair {a} {olds} h rest) values found =
+      let (first, is_first, more) = bind_found (read (old_context r) m a) _ found in
+      let (others, are_others, whole) =
+        bind_found (traverse (read (old_context r) m) olds) _ more in
+      subst (λ it. KnowsValues now.known (to_values it))
+        (some-injective (first ∷ others) values whole)
+        (reads_known h first is_first, all_known rest others are_others)
+
+  pub each_reads_alike : (new_types old_types : List Ty) {olds news : List Operand}
+      → Pairs (SameOperand r) olds news
+      → Each
+          (ReadsAlike
+            (record { context = new_context r; types = new_types })
+            (record { context = old_context r; types = old_types })
+            now l m)
+          news olds
+  each_reads_alike _ _ no_pairs = tt
+  each_reads_alike new_types old_types (next_pair h rest) =
+      (λ value found. (reads_same h ∙ found, reads_known h value found),
+        each_reads_alike new_types old_types rest)
+
+mod _ (setting : Setting) (r : Renaming) (new_types old_types : List Ty)
+    (Before : Relation Locals Locals) (After : Relation Flow Flow)
+    (agree : (now : Secrets) (l m : Locals) → Before now l m → Agree r now l m) where
+  abbrev new : Side
+  new = record { context = new_context r; types = new_types }
+
+  abbrev old : Side
+  old = record { context = old_context r; types = old_types }
+
+  abbrev pub Writes : (x y : Local) → Type 0
+  Writes x y =
+      (now : Secrets) (more : Known) (l m : Locals) (value : Value)
+      → Before now l m
+      → Widens now more
+      → KnowsValue more value
+      → Fits old.context old.types y value
+      → After (knowing now more) (normally (update l x value)) (normally (update m y value))
+
+  pub by_alike_assign : (x y : Local) {e f : Rvalue}
+      → SameRvalue (matching r) f e
+      → (is_plain e ≡ true) × (is_plain f ≡ true)
+      → ((value : Value) → Fits old.context old.types y value → Fits new.context new.types x value)
+      → Writes x y
+      → Follows setting new old Before (Mir.assign x e ⨾ skip) (Mir.assign y f ⨾ skip) After
+  by_alike_assign x y {e} {f} same plain fits writes =
+      let (early, runs) = runs_plainly r.declarations.target x e plain.0 in
+      let (was_early, ran) = runs_plainly r.declarations.target y f plain.1 in
+      by_same_action setting new old Before After x y e f (named_in r) (early, was_early)
+        (λ now l m h. (knows_named r now l m (agree now l m h), rvalue_reads_named r m same,
+          λ action found.
+            let is_new =
+              kept_found (kept_rvalue r m l (agree_carries r now l m (agree now l m h)) same)
+                found in
+            λ i. (runs ∙ sym ran) i (is_new i) >>= finish_with new.context new.types l x))
+        λ now more l m value h widens _ known fit.
+          (fits value fit, writes now more l m value h widens known fit)
+
+  pub by_alike_store : {p q : Place} {a b : Operand}
+      → SamePlace (matching r) q p
+      → SameOperand r b a
+      → ((now : Secrets) (more : Known) (l m : Locals)
+          → Before now l m
+          → Widens now more
+          → After (knowing now more) (normally l) (normally m))
+      → Follows setting new old Before (Mir.store p a ⨾ skip) (Mir.store q b ⨾ skip) After
+  by_alike_store {p} {q} {a} {b} place value =
+      by_store setting new old Before After p q a b (named_in r) λ now l m h.
+        let it = agree now l m h in
+        (knows_named r now l m it, reads_same r now l m it value, operand_reads_named r m value,
+          λ nans. (store_reads_named r m place value nans,
+            λ _. kept_found (kept_store r m l (agree_carries r now l m it) place value nans)))
+
+  pub by_alike_call :
+      (x y : Local) (name other : FunctionRef) (callee : Callee) {news olds : List Operand}
+      → (known_callee new.context name ≡ some callee)
+        × (known_callee old.context other ≡ some callee)
+      → Pairs (SameOperand r) olds news
+      → local_type new.context new.types x ≡ local_type old.context old.types y
+      → Writes x y
+      → Follows setting new old Before
+          (Mir.call x name news ⨾ skip)
+          (Mir.call y other olds ⨾ skip)
+          After
+  by_alike_call x y name other callee {news} {olds} named same typed writes =
+      by_calling setting new old Before After x y name other news olds callee callee named
+        (inl refl) typed refl
+        (λ now l m values h found.
+          let it = agree now l m h in
+          (kept_found (kept_operands r m l (agree_carries r now l m it) same) found,
+            all_known r now l m it same values found))
+        λ now more l m value h grows.
+          writes now more l m value h (record { keeps = grows.keeps; hides = λ _. grows.hides })

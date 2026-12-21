@@ -1,0 +1,128 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- A guest's interrupt controller as a page of memory that the processor keeps up to date.
+-- SDM 3C 32, APM 2 15.29.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{Bool, Nat, addNat, mulNat, ◌#◌, ◌*◌, ◌+◌, ◌^◌}
+use X86.Sem.Sem.{Sem, parAll, pure, void, ◌>>=◌}
+use X86.State.Apic.{VectorSet}
+use X86.Std.List
+use X86.Virt.ControlMemory.{Virt-loadPhysical, Virt-storePhysical, Virt-updatePhysical}
+
+-- The address of the page. Registers have 32 bits and lie 16 bytes apart.
+abbrev pub VirtualApic : Type 0
+VirtualApic = PAddr
+
+unfoldable pub apicId : Nat
+apicId = 0x20
+
+unfoldable pub version : Nat
+version = 0x30
+
+unfoldable pub tpr : Nat
+tpr = 0x80
+
+unfoldable pub apr : Nat
+apr = 0x90
+
+unfoldable pub ppr : Nat
+ppr = 0xA0
+
+unfoldable pub eoi : Nat
+eoi = 0xB0
+
+unfoldable pub remoteRead : Nat
+remoteRead = 0xC0
+
+unfoldable pub ldr : Nat
+ldr = 0xD0
+
+unfoldable pub dfr : Nat
+dfr = 0xE0
+
+unfoldable pub svr : Nat
+svr = 0xF0
+
+unfoldable pub isr : Nat
+isr = 0x100
+
+unfoldable pub tmr : Nat
+tmr = 0x180
+
+unfoldable pub irr : Nat
+irr = 0x200
+
+unfoldable pub esr : Nat
+esr = 0x280
+
+unfoldable pub icrLow : Nat
+icrLow = 0x300
+
+unfoldable pub icrHigh : Nat
+icrHigh = 0x310
+
+unfoldable pub timer : Nat
+timer = 0x320
+
+unfoldable pub currentCount : Nat
+currentCount = 0x390
+
+unfoldable pub divider : Nat
+divider = 0x3E0
+
+unfoldable pub selfIpi : Nat
+selfIpi = 0x3F0
+
+unfoldable pub extended : Nat
+extended = 0x400
+
+unfoldable pub extendedLvt : Nat
+extendedLvt = 0x500
+
+-- The register behind an MSR of x2APIC mode.
+unfoldable pub ofMsr : (index : Bits 32) → Nat
+ofMsr index = 16 * Bits.field index 0 8
+
+unfoldable pub read : (p : VirtualApic) (register : Nat) → Sem (Bits 32)
+read p register = Virt-loadPhysical 32 (p + register)
+
+unfoldable pub write : (p : VirtualApic) (register : Nat) (v : Bits 32) → Sem Unit
+write p register v = Virt-storePhysical (p + register) v
+
+-- The set held in eight registers.
+unfoldable pub vectors : (p : VirtualApic) (first : Nat) → Sem VectorSet
+vectors p first = do
+  words ← parAll (List.map (λ k. read p (first + 16 * k)) (List.range 8))
+  pure (List.foldl (λ x w. Bits.splice x (32 * w.1) w.0) (0 # 256) (List.zipIdx words))
+
+-- Change one member of a set atomically.
+unfoldable pub assign : (p : VirtualApic) (first : Nat) (vector : Bits 8) (on : Bool) → Sem Unit
+assign p first vector on = void (
+    Virt-updatePhysical (p + first + 16 * Bits.field vector 5 3)
+      λ (x : Bits 32). Bits.setBit x (Bits.field vector 0 5) on)
+
+-- The same by a load and a store, for registers that the processor owns.
+unfoldable pub assignOwned :
+    (p : VirtualApic) (first : Nat) (vector : Bits 8) (on : Bool) → Sem Unit
+assignOwned p first vector on = do
+  let register = first + 16 * Bits.field vector 5 3
+  write p register (Bits.setBit (← read p register) (Bits.field vector 0 5) on)
+
+-- Wait for a write to reach the page, by an update that changes nothing.
+unfoldable pub awaitWrite : (p : VirtualApic) (register : Nat) → Sem Unit
+awaitWrite p register = void (Virt-updatePhysical (p + register) λ (v : Bits 32). v)
+
+-- Stands for the controller's page, above all memory.
+unfoldable pub Virt-apicWindow : PAddr
+Virt-apicWindow = 2 ^ 64
+
+-- An access to the page, by offset and size.
+pub record Virt-ApicUse : Type 0 where
+  pub offset : Nat
+  pub size : Nat
+  pub reads : Bool
+  pub writes : Bool
+  pub locks : Bool

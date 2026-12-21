@@ -1,0 +1,184 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Infers the universe levels in a function's bodies. antt checks every term that cites them, so nothing
+//! here is trusted. `README.md` has the rules.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+mod error;
+mod order;
+mod own_items;
+mod reading;
+mod relating;
+mod rules;
+mod solution;
+mod solver;
+
+use base::{ItemId, Span};
+use body::{Coroutine, Ranged};
+pub use error::Error;
+use order::Order;
+pub use own_items::{OwnItems, with_types_of_body};
+use reading::Body;
+use relating::{Relating, Shared, Used};
+use rules::Walk;
+pub use solution::{Leveled, Solution, Tree};
+use solver::Solver;
+use statements::{Arguments, Level, LevelVariable, Terms};
+use types::{ClosedItems, Item, KindRef, Ty};
+
+/// One of the bodies that a function becomes.
+#[derive(Clone, Copy)]
+pub struct Source<'a> {
+    pub id: ItemId,
+    pub function: Ranged<'a>,
+    /// If it is `async`.
+    pub coroutine: Option<&'a Coroutine>,
+}
+
+#[derive(Drop)]
+pub struct Inferred {
+    /// In the order of the bodies.
+    pub solutions: Vec<Solution>,
+    pub own: OwnItems,
+}
+
+/// The items that a function's bodies add.
+#[derive(Clone, Copy)]
+pub struct Own<'a> {
+    pub unchanged: &'a [Item],
+    /// What [`OwnItems::with_unknowns`] made of those.
+    pub unknown: &'a OwnItems,
+    /// The impls that its result promises, with the real types in place.
+    pub promised: &'a [Item],
+}
+
+/// The function's own body is first, and `items` has those of `own.unknown`. A body whose item isn't
+/// there gets no levels.
+pub fn infer<'a>(
+    items: ClosedItems<'a>,
+    bodies: &[Source<'a>],
+    own: Own<'a>,
+) -> Result<Inferred, Vec<(Span, Error)>> {
+    let ill_formed = || vec![(Span::new(0, 0), Error::IllFormed)];
+    let function = bodies.first().and_then(|it| items.find(it.id));
+    let function = function.ok_or_else(ill_formed)?;
+    let mut shared = Shared {
+        function,
+        own: &own.unknown.items,
+        solver: Solver::new(Order::of(function), own.unknown.unknowns),
+        used: Vec::new(),
+    };
+
+    let mut unsolved = Vec::new();
+    for (position, source) in bodies.iter().enumerate() {
+        let body = Body::read(source.function);
+        let item = items.find(source.id);
+        let Some((item, terms)) = item.and_then(|it| Some((it, Terms::new(it).ok()?))) else {
+            unsolved.push(Leveled::bare());
+            continue;
+        };
+
+        let origin = body.actions.first().map_or(Span::new(0, 0), |it| it.1);
+        if has_huge_witness(
+            source.function.table(),
+            items.get().limits().max_goal_types(),
+        ) {
+            return Err(vec![(origin, Error::Reached(limits::Limit::SearchDepth))]);
+        }
+        let mut walk = Walk::new(Relating::new(&mut shared, &body, terms, origin));
+        if position == 0 {
+            keep_promises(items, own.promised, &mut walk).ok_or_else(ill_formed)?;
+        }
+        walk.run(item, source.coroutine);
+        unsolved.push(walk.into_solution());
+    }
+
+    let Shared {
+        mut solver,
+        used,
+        ..
+    } = shared;
+    solver.finish();
+    for it in &used {
+        check_bounds(&mut solver, it);
+    }
+    if !solver.errors.is_empty() {
+        return Err(std::mem::take(&mut solver.errors));
+    }
+
+    let too_large = || vec![(Span::new(0, 0), Error::TooLarge)];
+    let (mut solutions, mut unknowns) = (Vec::new(), Vec::new());
+    for it in unsolved {
+        solutions.push(it.solved(&solver).ok_or_else(too_large)?);
+    }
+    for number in 0..own.unknown.unknowns {
+        unknowns.push(Level::variable(LevelVariable::Unknown(number)));
+    }
+    let found = solver.in_header(&unknowns).ok_or_else(too_large)?;
+    let own = OwnItems::with_levels(items.get(), own.unchanged, &found);
+    Ok(Inferred {
+        solutions,
+        own: own.ok_or_else(ill_formed)?,
+    })
+}
+
+fn keep_promises<'a>(
+    items: ClosedItems<'a>,
+    promised: &'a [Item],
+    walk: &mut Walk<'_, 'a>,
+) -> Option<()> {
+    for item in promised {
+        let KindRef::Impl(it) = items.check(item).ok()?.kind() else {
+            return None;
+        };
+        walk.keep_promise(it.with_trait()?.bound, items.real_of(item.id())?);
+    }
+    Some(())
+}
+
+/// The solver shares a witness's parts, but the prover visits each use of one.
+fn has_huge_witness(table: &types::Table, most: u32) -> bool {
+    let mut counts: Vec<u32> = Vec::new();
+    for index in 0..table.len() {
+        let ty = Ty::from_index(index);
+        let mut count = matches!(table.head_at(ty), types::Head::Impl(_)) as u32;
+        for child in table.children_at(ty) {
+            if let Some(&inner) = counts.get(child.index() as usize) {
+                count = count.saturating_add(inner);
+            }
+        }
+        if count > most {
+            return true;
+        }
+        counts.push(count);
+    }
+    false
+}
+
+/// The logic's level rises to any number that a proof needs, so a bound on it only has to have its variables.
+fn check_bounds(solver: &mut Solver, used: &Used<'_>) {
+    let (generics, mut at) = (used.item.generics(), Arguments::none());
+    at.levels = solver.values(&used.levels);
+    let name = || base::Name::new(used.item.path().as_str());
+
+    for (parameter, given) in generics.levels().iter().zip(at.levels.iter()) {
+        let (order, least) = (solver.order(), at.level(parameter.least()));
+        let is_met = order.is_at_most(&least, given)
+            || given.mentions(LevelVariable::Logic) && order.terms_are_below(&least, given);
+        if !is_met {
+            let error = Error::TooLow(name(), least, given.clone());
+            solver.errors.push((used.origin, error));
+        }
+    }
+
+    let least = at.level(generics.least_level());
+    if !solver.order().terms_are_below(&least, &Level::logic()) {
+        solver
+            .errors
+            .push((used.origin, Error::AboveLogic(name(), least)));
+    }
+}

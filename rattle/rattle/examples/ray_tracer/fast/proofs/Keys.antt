@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A key is the bits of a time, and the least key has the least time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.fast.crate.proofs.Light.Tests use split
+from Rattle.kernel.specs.Steps use LANES, PARTS, Words, across, count, first, least, nearest, search
+from Rattle.kernel.specs.Tests use
+    Numbers, ball_time, bits, box_time, crossing, float, middle, square
+from Rattle.lanes.specs.Lanes use greater, lesser, lt, minus, nought
+from Rattle.lemmas.specs.Floats use IsFinite, real
+use Rattle.optics.specs.Space as Real
+from Rattle.optics.specs.Space use ℝ_field
+from RattleFloats.Ieee use fits
+from RattleFloats.Proofs.FloatOps use HasVal-of_HasValue
+from RattleFloats.Proofs.Fractions use //_mono
+from RattleFloats.Proofs.Real use rat_mono
+from RattleFloats.Support.Numbers use T
+from RattleFloats.Value use val
+from RattleIeee.Arithmetic use sqrt
+from RattleIeee.Bits use of_bits, of_fields
+from RattleIeee.Float use Float, binary32, canonicalize, nan, neg
+from RattleIeee.Round use odd
+from RattleSep.Proofs.Ieee.Bits use of_bits-to_bits
+from RattleSep.Proofs.Ieee.Exact use odd_sign
+from RattleSep.Proofs.Ieee.Fits use mul_add-fits, sub-fits
+from RattleSep.Proofs.Ieee.Numbers use pow_mono
+from native.Bool use eqb, leb, ltb
+from native.Nat use mul-le-mul
+from reals.Rational.Rat use ◌//◌
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ---- Floats with no sign sort as their bits do.
+
+-- The value, in units of the least float.
+abbrev units : (exponent digits : ℕ) → ℕ
+units zero t = t * 2 ^ 0
+units (suc x) t = (2 ^ 23 + t) * 2 ^ x
+
+units_mono : (x s y t : ℕ)
+    → (s < 2 ^ 23) × (t < 2 ^ 23) × (x * 2 ^ 23 + s ≤ y * 2 ^ 23 + t)
+    → units x s ≤ units y t
+units_mono zero _ zero _ _order = omega
+units_mono (suc _) _ zero _ _never = omega
+units_mono zero s (suc y) t _order =
+    let digits : s ≤ 2 ^ 23 + t = omega in mul-le-mul digits (pow_mono {i = 0} {j = y} omega)
+units_mono (suc x) s (suc y) t _order =
+    let cases : (x < y) ⊎ ((2 ^ 23 + s ≤ 2 ^ 23 + t) × (x ≤ y)) = omega in
+    elim cases [
+      | inr same ↦ mul-le-mul same.0 (pow_mono same.1)
+      | inl lower ↦
+          let digits : 2 ^ 23 + s ≤ 2 * (2 ^ 23 + t) = omega in
+          let powers : 2 * 2 ^ x ≤ 2 ^ y = omega only (pow_mono {i = suc x} {j = y} omega) in
+          omega only (mul-le-mul digits powers)
+    ]
+
+fields_val : (x t : ℕ)
+    → IsFinite (of_fields binary32 false x t)
+    → val (of_fields binary32 false x t) ≡ units x t // (2 ^ 149)
+fields_val zero t _ =
+    (HasVal-of_HasValue (odd 24 false t 0 149) false _ (2 ^ 149) omega
+      (odd_sign 24 false t 0 149)).1
+fields_val (suc x) t finite =
+    split (eqb (suc x) 255)
+      (λ top.
+        split (eqb t 0) (λ is. absurd (rw (top, is) at finite))
+          λ is. absurd (rw (top, is) at finite))
+      λ is.
+        rw is
+          (HasVal-of_HasValue (odd 24 false (2 ^ 23 + t) x 149) false _ (2 ^ 149) omega
+            (odd_sign 24 false (2 ^ 23 + t) x 149)).1
+
+pub canonical : (a : Float) → IsFinite (canonicalize a) → canonicalize a ≡ a
+canonical (nan _ _ _) never = absurd never
+canonical _ _ = refl
+
+key_val : (n : ℕ)
+    → n < 2 ^ 31
+    → IsFinite (float n)
+    → val (float n) ≡ units (n % 2 ^ 31 / 2 ^ 23) (n % 2 ^ 23) // (2 ^ 149)
+unfolding float
+key_val n small finite =
+    let sign : leb (2 ^ 31) n ≡ false = grind_qf only small in
+    let is =
+      canonical (of_bits binary32 n) finite
+      ∙ ap (λ s. of_fields binary32 s (n % 2 ^ 31 / 2 ^ 23) (n % 2 ^ 23)) sign in
+    ap val is ∙ fields_val _ _ (subst IsFinite is finite)
+
+pub keys_sort : (a b : ℕ)
+    → (a ≤ b) × (b < 2 ^ 31)
+    → IsFinite (float a)
+    → IsFinite (float b)
+    → real (float a) Real.≤ real (float b)
+keys_sort a b order h k = rat_mono (val (float a)) (val (float b)) (
+    rw (key_val a (omega only order) h, key_val b order.1 k)
+      (//_mono _ _ _ (
+        units_mono (a % 2 ^ 31 / 2 ^ 23) (a % 2 ^ 23) (b % 2 ^ 31 / 2 ^ 23) (b % 2 ^ 23)
+          (omega only order))))
+
+-- ---- A test's time has no sign, and its bits give it back.
+
+abbrev pub IsKey : Float → Type 0
+IsKey t = (bits t < 2 ^ 31) × (float (bits t) ≡ t)
+
+either_way : (P : Float → Type 0) (test : Bool) (a b : Float) → P a → P b → P (cond test a b)
+either_way _ true _ _ h _ = h
+either_way _ false _ _ _ k = k
+
+odd_signed : (q k : ℕ) → lt nought (odd 24 true q k 149) ≡ false
+odd_signed zero _ = refl
+odd_signed (suc _) _ = refl
+
+signed : (x t : ℕ) → lt nought (of_fields binary32 true x t) ≡ false
+signed zero t = odd_signed t 0
+signed (suc x) t =
+    split (eqb (suc x) 255)
+      (λ top. split (eqb t 0) (λ is. rw (top, is) refl) λ is. rw (top, is) refl)
+      λ is. rw is (odd_signed (2 ^ 23 + t) x)
+
+unsigned : (n : ℕ) → lt nought (of_bits binary32 n) ≡ true → n < 2 ^ 31
+unsigned n positive =
+    split (leb (2 ^ 31) n)
+      (λ is. absurd (cc (rw is at positive, signed (n % 2 ^ 31 / 2 ^ 23) (n % 2 ^ 23))))
+      λ is. grind_qf only is
+
+no_nan : (a : Float) → lt nought a ≡ true → canonicalize a ≡ a
+no_nan (nan _ _ _) _never = absurd cc
+no_nan _ _ = refl
+
+abbrev pub IsHeld : Float → Type 0
+IsHeld a = T (fits binary32 a)
+
+pub float-bits : (a : Float) → IsHeld a → float (bits a) ≡ canonicalize a
+unfolding float
+float-bits a held = ap canonicalize (of_bits-to_bits binary32 a held)
+
+clamped : (a : Float) → IsHeld a → IsKey (greater a nought)
+clamped a held =
+    split (lt nought a)
+      (λ is. rw is (unsigned (bits a) (ap (lt nought) (of_bits-to_bits binary32 a held) ∙ is),
+        float-bits a held ∙ no_nan a is))
+      λ is. rw is (omega only, unfold float in refl)
+
+pub box_key : (ray box : Numbers) → IsKey (box_time ray box)
+unfolding box_time
+box_key ray box =
+    let at = crossing ray box in
+    let enter = λ (a : ℕ). lesser (at a a) (at a (3 + a)) in
+    let fused = λ (a face : ℕ). mul_add-fits binary32 (ray a) (box face) (neg (ray (3 + a))) in
+    let held = λ (a : ℕ).
+      either_way IsHeld (lt (at a a) (at a (3 + a))) (at a a) (at a (3 + a)) (fused a a)
+        (fused a (3 + a)) in
+    let most = λ (a b : Float). either_way IsHeld (lt b a) a b in
+    let rest = greater (enter 1) (enter 2) in
+    clamped (greater (enter 0) rest)
+      (most (enter 0) rest (held 0) (most (enter 1) (enter 2) (held 1) (held 2)))
+
+pub ball_key : (ray ball : Numbers) → IsKey (ball_time ray ball)
+unfolding ball_time
+ball_key ray ball =
+    let half = sqrt binary32 (square ray ball) in
+    clamped (minus (middle ray ball) half) (sub-fits binary32 (middle ray ball) half)
+
+-- ---- All lanes
+
+-- P says what a value has gathered from a set of lanes.
+mod _ {ℓ} {A : Type 0} (P : (ℕ → Type 0) → A → Type ℓ) (f : A → A → A) (a : ℕ → A)
+    (one : (k : ℕ) → k < LANES → P (λ lane. lane ≡ k) (a k))
+    (both : (S U : ℕ → Type 0) (x y : A)
+      → P S x
+      → P U y
+      → P (λ lane. S lane ⊎ U lane) (f x y)) where
+  record Gathers (Lanes : ℕ → Type 0) (x : A) : Type (ℓ ⊔ 1) where
+    Set : ℕ → Type 0
+    has : (lane : ℕ) → lane < LANES → Lanes lane → Set lane
+    holds : P Set x
+
+  parts : (alone : Bool) (k : ℕ)
+      → (LANES ≡ cond alone 8 16) × (k < 8)
+      → Gathers (λ lane. lane % 8 ≡ k) (cond alone (a k) (f (a k) (a (k + 8))))
+  parts true k _sizes = record {
+    Set = λ lane. lane ≡ k;
+    has = λ _ _few _is. omega;
+    holds = one k omega;
+  }
+  parts false k _sizes = record {
+    Set = λ lane. (lane ≡ k) ⊎ (lane ≡ k + 8);
+    has = λ _ _few _is. omega;
+    holds = both _ _ _ _ (one k omega) (one (k + 8) omega);
+  }
+
+  join : {S U : ℕ → Type 0} {x y : A}
+      → Gathers S x
+      → Gathers U y
+      → Gathers (λ lane. S lane ⊎ U lane) (f x y)
+  join h k = record {
+    Set = λ lane. h.Set lane ⊎ k.Set lane;
+    has = λ lane few way. elim way [
+      | inl s ↦ inl (h.has lane few s)
+      | inr u ↦ inr (k.has lane few u)
+    ];
+    holds = both _ _ _ _ h.holds k.holds;
+  }
+
+  pub gathered : (Set : ℕ → Type 0) × ((lane : ℕ) → lane < LANES → Set lane) × P Set (across f a)
+  gathered =
+      let part = λ (k : ℕ). parts (eqb PARTS 1) (k % 8) (refl, omega only) in
+      let pair = λ (k : ℕ). join (part k) (part (k + 4)) in
+      let all = join (join (pair 0) (pair 2)) (join (pair 1) (pair 3)) in
+      (all.Set, λ lane few. all.has lane few (omega only), all.holds)
+
+searched : (f : ℕ → Bool) (lane later j : ℕ)
+    → (lane ≤ j) × (j ≤ lane + later) × (f j ≡ true)
+    → (search f lane later ≤ j) × (f (search f lane later) ≡ true)
+unfolding search
+searched _ _ zero _ h = grind_qf only h
+searched f lane (suc later) j h = grind_qf only (h, searched f (lane + 1) later j)
+
+abbrev Occurs : (ℕ → Bool) → Type 0
+Occurs f = (j : ℕ) × ((j < LANES) × (f j ≡ true))
+
+found : (f : ℕ → Bool) → Occurs f → (first f < LANES) × (f (first f) ≡ true)
+found f (j, h) = grind_qf only (h, searched f 0 (LANES - 1) j)
+
+pub least_below : (keys : Words) (lane : ℕ) → lane < LANES → least keys ≤ keys lane
+unfolding least
+least_below keys lane few =
+    let (_, has, below) =
+      gathered (λ S n. S lane → n ≤ keys lane) (λ a b. cond (ltb a b) a b) keys
+        (λ _ _ is. grind_qf only is) λ _ _ _ _ h k way. grind_qf only (h, k, way) in
+    below (has lane few)
+
+pub nearest_is : (keys : Words) → (nearest keys < LANES) × (keys (nearest keys) ≡ least keys)
+nearest_is keys =
+    let occurs : Occurs (λ lane. eqb (least keys) (keys lane)) =
+      unfold least in
+      (gathered (λ _ n. Occurs λ lane. eqb n (keys lane)) (λ a b. cond (ltb a b) a b) keys
+        (λ k few. (k, (few, grind_qf only)))
+        λ _ _ a b h k. split (ltb a b) (λ is. rw is h) λ is. rw is k).2 in
+    grind_qf only (found (λ lane. eqb (least keys) (keys lane)) occurs)
+
+pub some_lane : (f : ℕ → Bool) → 0 < count f → (first f < LANES) × (f (first f) ≡ true)
+unfolding count
+some_lane f some =
+    let (_, _, occurs) =
+      gathered (λ _ n. 0 < n → Occurs f) ◌+◌ (λ lane. cond (f lane) 1 0)
+        (λ k few h. (k, (few, grind_qf only h)))
+        λ _ _ a _ h k sum.
+          split (ltb 0 a) (λ is. h (grind_qf only is)) λ is. k (grind_qf only (is, sum)) in
+    found f (occurs some)
+
+pub counted : (f : ℕ → Bool) (j k : ℕ)
+    → (j < LANES) × (f j ≡ true)
+    → (k < LANES) × (f k ≡ true)
+    → (0 < count f) × (count f < 2 → j ≡ k)
+unfolding count
+counted f j k one other =
+    let (_, has, counts) =
+      gathered (λ S n. (S j → 0 < n) × (S k → 0 < n) × (S j → S k → n < 2 → j ≡ k)) ◌+◌
+        (λ lane. cond (f lane) 1 0) (λ _ _. grind_qf only (one, other))
+        λ _ _ _ _ h l. grind_qf only (h, l) in
+    (counts.0 (has j one.0), counts.2 (has j one.0) (has k other.0))

@@ -1,0 +1,319 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two lines that are apart do the same in either order.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Lemmas.Effects use bound
+from Rattle.lower_theory.specs.Rules use after
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use plain
+from Rattle.mid.specs.Meaning use Effect, Regs, address, effect, havoc, nothing, operand, set, write
+from Rattle.mid.types use Addr, Inst, Operand, Reg-Type as Reg
+from Rattle.packs_theory.specs.Packed use Apart, Beside, Misses, Reads
+from Rattle.simplify_theory.specs.Blocks use mem_after, regs_after
+from Rattle.simplify_theory.specs.Dropped use Clear
+from Rattle.simplify_theory.specs.Fused use Quiet
+from Rattle.simplify_theory.specs.Lemmas.Fused use Quiet-effect, Quiet-keeps
+from Rattle.simplify_theory.specs.Lemmas.Passing use
+    Fits, load_fits, load_past, put, size, store_view
+from Rattle.simplify_theory.specs.Lemmas.Uses use All-map, Same, changed, effect_writes, same_effect
+from Rattle.simplify_theory.specs.Sunk use Spares
+from Rattle.simplify_theory.specs.Uses use OfReg, inputs
+from Rattle.wide_run.specs.Run use Mem, load, perm_of, refill, store
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use allowed, can_write, store_bytes, update
+from RattleLemmas.Proofs.Memory use
+    store_bytes_inside, store_bytes_outside, update_other, update_same
+from RattleLemmas.Proofs.Tests use eq_of_eqb, ne_of_not-eqb
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- registers
+updates_turn :
+    (ρ : Regs) (d v e u : ℕ) → d ≢ e → update (update ρ d v) e u ≡ update (update ρ e u) d v
+updates_turn ρ d v e u other = λ i r. each r i
+  where
+    on : (r : ℕ) (s t : Bool)
+        → eqb r d ≡ s
+        → eqb r e ≡ t
+        → update (update ρ d v) e u r ≡ update (update ρ e u) d v r
+    on r true true p q = absurd (other (sym (eq_of_eqb _ _ p) ∙ eq_of_eqb _ _ q))
+    on r true false p q =
+        update_other _ e u r (ne_of_not-eqb _ _ q)
+        ∙ rw (eq_of_eqb _ _ p) (update_same ρ d v ∙ sym (update_same _ d v))
+    on r false true p q =
+        rw (eq_of_eqb _ _ q) (update_same _ e u ∙ sym (update_same ρ e u))
+        ∙ sym (update_other _ d v r (ne_of_not-eqb _ _ p))
+    on r false false p q =
+        update_other _ e u r (ne_of_not-eqb _ _ q)
+        ∙ update_other ρ d v r (ne_of_not-eqb _ _ p)
+        ∙ sym (update_other ρ e u r (ne_of_not-eqb _ _ q))
+        ∙ sym (update_other _ d v r (ne_of_not-eqb _ _ p))
+
+    each : (r : ℕ) → update (update ρ d v) e u r ≡ update (update ρ e u) d v r
+    each r = on r _ _ refl refl
+
+spared : (area : ℕ) (ρ : Regs) (m : Mem) (j : Inst) (d v : ℕ)
+    → Spares j d
+    → effect area (update ρ d v) m j ≡ effect area ρ m j
+spared area ρ m j d v s = same_effect area (update ρ d v) ρ m j (
+    All-map (OfReg λ q. ¬ (q ≡ d)) (Same area (update ρ d v) ρ) (inputs j)
+      (elim [ Operand.Reg q ↦ λ n. update_other ρ d v q.id n | Operand.Imm k ↦ λ t. refl ]) s.0)
+
+-- ---- memory
+mod _ (area : ℕ) (ρ : Regs) where
+  -- it happens in a memory with other bytes too
+  store_again : (m : Mem) (at : ℕ → ℕ) (x : Width) (b : Addr) (v : Operand) (e : Effect)
+      → effect area ρ m (Inst.Store x b v) ≡ some e
+      → effect area ρ (refill m at m.world) (Inst.Store x b v)
+        ≡ some (write (put area ρ (refill m at m.world) x b v))
+  unfolding effect store
+  store_again m at x b v e p = on _ _ refl refl
+    where
+      on : (s t : Bool)
+          → ltb (address area ρ b + size x) (2 ^ 64) ≡ s
+          → allowed can_write (perm_of m) (size x) (address area ρ b) ≡ t
+          → effect area ρ (refill m at m.world) (Inst.Store x b v)
+            ≡ some (write (put area ρ (refill m at m.world) x b v))
+      on false t fits may = absurd (none-ne-some e (rw fits at p))
+      on true false fits may = absurd (none-ne-some e (rw (fits, may) at p))
+      on true true fits may = rw (fits, may) refl
+
+abbrev Out : ℕ → ℕ → ℕ → Type 0
+Out c s p = (p < c) ⊎ (c + s ≤ p)
+
+stores_turn : (at : ℕ → ℕ) (n a v k b u : ℕ)
+    → (a + n ≤ b) ⊎ (b + k ≤ a)
+    → store_bytes (store_bytes at n a v) k b u ≡ store_bytes (store_bytes at k b u) n a v
+stores_turn at n a v k b u apart = λ i p. each p i
+  where
+    inside : (c s p : ℕ) → Out c s p ⊎ ((j : ℕ) × (j < s) × (p ≡ c + j))
+    inside c s p = elim (dec_lt p c) [
+      | yes low ↦ inl (inl low)
+      | no high ↦ elim (dec_lt p (c + s)) [
+        | yes below ↦ inr (p - c, omega, omega)
+        | no above ↦ inl (inr omega)
+      ]
+    ]
+
+    each : (p : ℕ)
+        → store_bytes (store_bytes at n a v) k b u p ≡ store_bytes (store_bytes at k b u) n a v p
+    each p = elim (inside a n p) [
+      | inl out ↦ elim (inside b k p) [
+        | inl away ↦
+            store_bytes_outside _ k b u p away
+            ∙ store_bytes_outside at n a v p out
+            ∙ sym (store_bytes_outside at k b u p away)
+            ∙ sym (store_bytes_outside _ n a v p out)
+        | inr (j, l, is) ↦
+            rw is (store_bytes_inside _ k b u j l ∙ sym (store_bytes_inside at k b u j l))
+            ∙ sym (store_bytes_outside _ n a v p out)
+      ]
+      | inr (j, l, is) ↦
+          let away : Out b k p = elim apart [ inl h ↦ inl omega | inr h ↦ inr omega ] in
+          store_bytes_outside _ k b u p away
+          ∙ rw is (store_bytes_inside at n a v j l ∙ sym (store_bytes_inside _ n a v j l))
+    ]
+
+abbrev pub Sure : Effect → Type 0
+Sure nothing = Unit {0}
+Sure (set d v) = Unit {0}
+Sure (havoc d) = ⊥
+Sure (write m) = Unit {0}
+
+-- ---- the effects of two lines, from the same registers
+-- e and f are what i and then j do; they do the same the other way round
+abbrev Turns : ℕ → Regs → Mem → Inst → Inst → Effect → Effect → Type 0
+Turns area ρ m i j e f =
+    (f' : Effect) × (e' : Effect) × (effect area ρ m j ≡ some f')
+    × (effect area ρ (mem_after m f') i ≡ some e')
+    × (mem_after (mem_after m f') e' ≡ mem_after (mem_after m e) f)
+    × ((σ : Regs) → regs_after σ 0 e' ≡ regs_after σ 0 e)
+    × ((σ : Regs) → regs_after σ 0 f' ≡ regs_after σ 0 f)
+    × (Sure e → Sure e')
+    × (Sure f → Sure f')
+
+mod _ (area : ℕ) (ρ : Regs) (m : Mem) where
+  reads_keep :
+      (i : Inst) (e : Effect) (n k : Mem) → Reads i → effect area ρ n i ≡ some e → mem_after k e ≡ k
+  reads_keep i e n k (inl quiet) p = Quiet-keeps area ρ n i e k quiet p
+  reads_keep i e n k (inr (w, d, a, is)) p = (load_fits area ρ n w d a e (rw is at p)).1 k
+
+  both_read : (i j : Inst) (e f : Effect)
+      → Reads i
+      → Reads j
+      → effect area ρ m i ≡ some e
+      → effect area ρ (mem_after m e) j ≡ some f
+      → Turns area ρ m i j e f
+  both_read i j e f a b p q =
+      let keep = λ (k : Mem). reads_keep i e m k a p in
+      let kept = λ (k : Mem). reads_keep j f _ k b q in
+      (f, e, rw (keep m) at q, rw (kept m) p, rw (keep _, kept m, kept _, keep m) refl, λ σ. refl,
+        λ σ. refl, λ s. s, λ s. s)
+
+  -- a line that writes no memory does the same before the store and after it
+  blind : (i : Inst) (x : Width) (b : Addr) (v : Operand) (e : Effect) (n : Mem)
+      → Fits area ρ x b
+      → effect area ρ n i ≡ some e
+      → Quiet (plain i)
+        ⊎ ((w : Width) × (d : Reg) × (a : Addr) × (i ≡ Inst.Load w d a) × Clear x b w a)
+      → Reads i × (effect area ρ (put area ρ m x b v) i ≡ effect area ρ m i)
+  blind i x b v e n fits p (inl quiet) = (inl quiet, Quiet-effect area ρ _ m i quiet refl)
+  blind i x b v e n fits p (inr (w, d, a, is, clear)) = (inr (w, d, a, is),
+      rw is (load_past area ρ m x b v w d a clear fits (load_fits area ρ n w d a e (rw is at p)).0))
+
+  both_store : (w x : Width) (a b : Addr) (u v : Operand) (e f : Effect)
+      → (Fits area ρ w a
+          → Fits area ρ x b
+          → (address area ρ a + size w ≤ address area ρ b)
+            ⊎ (address area ρ b + size x ≤ address area ρ a))
+      → effect area ρ m (Inst.Store w a u) ≡ some e
+      → effect area ρ (mem_after m e) (Inst.Store x b v) ≡ some f
+      → Turns area ρ m (Inst.Store w a u) (Inst.Store x b v) e f
+  both_store w x a b u v e f clear p q =
+      let (fits, is) = store_view area ρ m w a u e p in
+      let q₁ = rw is at q in
+      let (fits₂, is₂) = store_view area ρ _ x b v f q₁ in
+      let second = put area ρ m x b v in
+      (write second, write (put area ρ second w a u),
+        store_again area ρ (put area ρ m w a u) m.at x b v f q₁,
+        store_again area ρ m second.at w a u e p,
+        rw (is, is₂)
+          (ap (λ (at : ℕ → ℕ). refill m at m.world)
+            (sym (stores_turn m.at _ _ (operand ρ u) _ _ (operand ρ v) (clear fits fits₂)))),
+        λ σ. rw is refl, λ σ. rw is₂ refl, λ s. tt, λ s. tt)
+
+  abbrev Blind : Inst → Width → Addr → Type 0
+  Blind i x b =
+      Quiet (plain i)
+      ⊎ ((w : Width) × (d : Reg) × (a : Addr) × (i ≡ Inst.Load w d a) × Clear x b w a)
+
+  reads_of : (i : Inst) (x : Width) (b : Addr) → Blind i x b → Reads i
+  reads_of i x b (inl quiet) = inl quiet
+  reads_of i x b (inr (w, d, a, is, clear)) = inr (w, d, a, is)
+
+  past : (i : Inst) (x : Width) (b : Addr) (v : Operand) (e f : Effect)
+      → Blind i x b
+      → effect area ρ m i ≡ some e
+      → effect area ρ (mem_after m e) (Inst.Store x b v) ≡ some f
+      → Turns area ρ m i (Inst.Store x b v) e f
+  past i x b v e f h p q =
+      let keep = λ (k : Mem). reads_keep i e m k (reads_of i x b h) p in
+      let q₀ = rw (keep m) at q in
+      let (fits, is) = store_view area ρ m x b v f q₀ in
+      (f, e, q₀, rw is ((blind i x b v e m fits p h).1 ∙ p), rw (keep _, keep m) refl, λ σ. refl,
+        λ σ. refl, λ s. s, λ s. s)
+
+  ahead : (j : Inst) (x : Width) (b : Addr) (v : Operand) (e f : Effect)
+      → Blind j x b
+      → effect area ρ m (Inst.Store x b v) ≡ some e
+      → effect area ρ (mem_after m e) j ≡ some f
+      → Turns area ρ m (Inst.Store x b v) j e f
+  ahead j x b v e f h p q =
+      let (fits, is) = store_view area ρ m x b v e p in
+      let q₁ = rw is at q in
+      let kept = λ (k : Mem). reads_keep j f _ k (reads_of j x b h) q₁ in
+      (f, e, sym (blind j x b v f _ fits q₁ h).1 ∙ q₁, rw (kept m) p, rw (kept m, kept _) refl,
+        λ σ. refl, λ σ. refl, λ s. s, λ s. s)
+
+  -- the second line is the store
+  store_second : (i : Inst) (x : Width) (b : Addr) (v : Operand) (e f : Effect)
+      → Misses i x b
+      → effect area ρ m i ≡ some e
+      → effect area ρ (mem_after m e) (Inst.Store x b v) ≡ some f
+      → Turns area ρ m i (Inst.Store x b v) e f
+  store_second i x b v e f (inr (inr (w, a, u, is, clear))) p q = rw is (
+      both_store w x a b u v e f (λ s t. elim (clear area ρ t s) [ inl h ↦ inr h | inr h ↦ inl h ])
+        (rw is at p) q)
+  store_second i x b v e f (inl quiet) p q = past i x b v e f (inl quiet) p q
+  store_second i x b v e f (inr (inl load)) p q = past i x b v e f (inr load) p q
+
+  -- the first line is the store
+  store_first : (j : Inst) (x : Width) (b : Addr) (v : Operand) (e f : Effect)
+      → Misses j x b
+      → effect area ρ m (Inst.Store x b v) ≡ some e
+      → effect area ρ (mem_after m e) j ≡ some f
+      → Turns area ρ m (Inst.Store x b v) j e f
+  store_first j x b v e f (inr (inr (w, a, u, is, clear))) p q =
+      rw is (both_store x w b a v u e f (clear area ρ) p (rw is at q))
+  store_first j x b v e f (inl quiet) p q = ahead j x b v e f (inl quiet) p q
+  store_first j x b v e f (inr (inl load)) p q = ahead j x b v e f (inr load) p q
+
+  turns : (i j : Inst) (e f : Effect)
+      → (Reads i × Reads j) ⊎ Beside i j ⊎ Beside j i
+      → effect area ρ m i ≡ some e
+      → effect area ρ (mem_after m e) j ≡ some f
+      → Turns area ρ m i j e f
+  turns i j e f (inl (a, b)) p q = both_read i j e f a b p q
+  turns i j e f (inr (inl (x, b, v, is, miss))) p q =
+      rw is (store_second i x b v e f miss p (rw is at q))
+  turns i j e f (inr (inr (x, b, v, is, miss))) p q =
+      rw is (store_first j x b v e f miss (rw is at p) q)
+
+-- ---- one line
+abbrev pub one : ℕ → Inst → Regs → Mem → Option (Regs × Mem)
+one area i ρ m = effect area ρ m i >>= after ρ m
+
+pub after_is : (ρ : Regs) (m : Mem) (e : Effect) (r : Regs × Mem)
+    → after ρ m e ≡ some r
+    → Sure e × (r ≡ (regs_after ρ 0 e, mem_after m e))
+after_is ρ m nothing r p = (tt, sym (some-injective _ _ p))
+after_is ρ m (set d v) r p = (tt, sym (some-injective _ _ p))
+after_is ρ m (havoc d) r p = absurd (none-ne-some r p)
+after_is ρ m (write w) r p = (tt, sym (some-injective _ _ p))
+
+pub sure_after : (ρ : Regs) (m : Mem) (e : Effect)
+    → Sure e
+    → after ρ m e ≡ some (regs_after ρ 0 e, mem_after m e)
+sure_after ρ m nothing s = refl
+sure_after ρ m (set d v) s = refl
+sure_after ρ m (havoc d) s = absurd s
+sure_after ρ m (write w) s = refl
+
+-- a line doesn't see what another writes to a register
+unseen : (area : ℕ) (ρ : Regs) (n : Mem) (j : Inst) (e : Effect) (o : Option ℕ)
+    → Sure e
+    → changed e ≡ o
+    → ((d : ℕ) → o ≡ some d → Spares j d)
+    → effect area (regs_after ρ 0 e) n j ≡ effect area ρ n j
+unseen area ρ n j nothing o s c h = refl
+unseen area ρ n j (set d v) o s c h = spared area ρ n j d v (h d (sym c))
+unseen area ρ n j (havoc d) o s c h = absurd s
+unseen area ρ n j (write w) o s c h = refl
+
+regs_turn : (ρ : Regs) (e f : Effect)
+    → Sure e
+    → Sure f
+    → ((d : ℕ) → changed e ≡ some d → ¬ (changed f ≡ some d))
+    → regs_after (regs_after ρ 0 f) 0 e ≡ regs_after (regs_after ρ 0 e) 0 f
+regs_turn ρ nothing f s t h = refl
+regs_turn ρ (write w) f s t h = refl
+regs_turn ρ (havoc d) f s t h = absurd s
+regs_turn ρ (set d v) nothing s t h = refl
+regs_turn ρ (set d v) (write w) s t h = refl
+regs_turn ρ (set d v) (havoc k) s t h = absurd t
+regs_turn ρ (set d v) (set k u) s t h = updates_turn ρ k u d v λ is. h d refl (ap some is)
+
+pub swap : (area : ℕ) (i j : Inst) (ρ : Regs) (m : Mem) (r₁ r₂ : Regs × Mem)
+    → Apart i j
+    → one area i ρ m ≡ some r₁
+    → one area j r₁.0 r₁.1 ≡ some r₂
+    → (r : Regs × Mem) × (one area j ρ m ≡ some r) × (one area i r.0 r.1 ≡ some r₂)
+swap area i j ρ m r₁ r₂ (spares, spared_by, clear) first second =
+    let (e, p, a) = bound _ _ r₁ first in
+    let (s, is₁) = after_is ρ m e r₁ a in
+    let (f, q, b) = bound _ _ r₂ (rw is₁ at second) in
+    let (t, is₂) = after_is _ _ f r₂ b in
+    let out_e = effect_writes area ρ m i e p in
+    let q₀ = sym (unseen area ρ (mem_after m e) j e _ s out_e spares) ∙ q in
+    let out_f = effect_writes area ρ _ j f q₀ in
+    let (f', e', q', p', mem, same_e, same_f, s', t') = turns area ρ m i j e f clear p q₀ in
+    let seen =
+      unseen area ρ (mem_after m f') i f' _ (t' t) (effect_writes area ρ m j f' q') spared_by in
+    let regs = regs_turn ρ e f s t λ d x y. (spares d (sym out_e ∙ x)).1 (sym out_f ∙ y) in
+    ((regs_after ρ 0 f', mem_after m f'), rw q' (sure_after ρ m f' (t' t)),
+      rw (seen, p', sure_after _ _ e' (s' s), same_e _, same_f ρ, regs, mem, is₂) refl)

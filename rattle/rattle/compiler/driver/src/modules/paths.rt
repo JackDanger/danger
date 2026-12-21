@@ -1,0 +1,304 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Where a file's submodules are. Only a `.rs` file may say so with `#[path]`.
+
+use super::{Child, LoadError, Module, Route};
+use base::ItemId;
+use resolve::{Extension, Unread};
+use std::collections::{HashMap, HashSet};
+use syntax::{ExprKind, Item, ItemKind, Kind, Literal, TokenKind, Walk};
+
+type Failure = (String, LoadError);
+
+/// The modules that expansions have asked for, by their parents.
+pub(crate) type Asked = HashMap<ItemId, Vec<Unread>>;
+
+/// A module that items are written in.
+#[derive(Drop)]
+struct Around {
+    id: ItemId,
+    folder: String,
+    module_path: String,
+    /// Where a `#[path]` starts. Outside any `mod name { .. }`, that is beside the file.
+    start: String,
+    route: Route,
+}
+
+impl Around {
+    /// Where the submodule with this name is, if it has no `#[path]`.
+    fn usual(&self, name: &str) -> (String, String, Route) {
+        let bare = name.strip_prefix("r#").unwrap_or(name);
+        let route = match self.route {
+            Route::ByName => Route::ByName,
+            _ => Route::BelowPath,
+        };
+        (
+            format!("{}/{bare}", self.folder),
+            format!("{}::{bare}", self.module_path),
+            route,
+        )
+    }
+}
+
+/// Each `mod name;`, whose file is yet to be found. `top` is the folder of the crate's root.
+pub(super) fn children_of(
+    top: &str,
+    parent: &Module,
+    asked: &Asked,
+) -> Result<Vec<Child>, Failure> {
+    let root = Around {
+        id: parent.id(),
+        folder: parent.place.folder.clone(),
+        module_path: parent.place.module_path.clone(),
+        start: String::from(folder_of(parent.path())),
+        route: parent.place.route,
+    };
+    let (mut wanted, mut uncertain, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
+    add_asked(top, parent, &root, asked, &mut wanted);
+    let (mut walk, mut children) = (Walk::new(parent.file().file().items(), root), Vec::new());
+    while let Some(item) = walk.next() {
+        let ItemKind::Module { name, items } = item.kind() else {
+            add_uncertain(parent, walk.context(), item, &mut uncertain);
+            continue;
+        };
+        let outer = walk.context();
+        let named = match parent.extension() {
+            Extension::Rs | Extension::Dg => named_by(top, outer.start.as_str(), item),
+            Extension::Rt => Ok(None),
+        };
+
+        let id = outer.id.child(name.as_str());
+        let is_sound = ids.insert(id) && named.is_ok();
+        if !is_sound && !parent.is_certain() {
+            continue;
+        }
+
+        let named = named.map_err(|error| (String::from(parent.path()), error))?;
+        let (written, named) = named.unzip();
+        let (usual, module_path, route) = outer.usual(name.as_str());
+        let route = if named.is_some() {
+            Route::ByPath
+        } else {
+            route
+        };
+        if let Some(items) = items {
+            let folder = named.unwrap_or(usual);
+            let inner = Around {
+                id,
+                start: folder.clone(),
+                folder,
+                module_path,
+                route,
+            };
+            add_asked(top, parent, &inner, asked, &mut wanted);
+            walk.enter(items, inner);
+            continue;
+        }
+
+        // A named file's submodules are beside it, as those of a `mod.rs` are.
+        let folder = match &named {
+            Some(file) => String::from(folder_of(file.as_str())),
+            None => usual,
+        };
+        children.push(Child {
+            id,
+            folder,
+            module_path,
+            route,
+            file: named,
+            named: written,
+            is_asked: false,
+            declared_in: parent.id(),
+            is_certain: parent.is_certain(),
+        });
+    }
+
+    wanted.append(&mut uncertain);
+    for child in wanted {
+        if ids.insert(child.id) {
+            children.push(child);
+        }
+    }
+    Ok(children)
+}
+
+fn add_asked(top: &str, parent: &Module, outer: &Around, asked: &Asked, children: &mut Vec<Child>) {
+    if parent.extension() == Extension::Rs
+        && let Some(all) = asked.get(&outer.id)
+    {
+        for it in all {
+            children.extend(asked_child(top, parent, outer, it));
+        }
+    }
+}
+
+/// There is none if its `#[path]` leaves the crate.
+fn asked_child(top: &str, parent: &Module, outer: &Around, asked: &Unread) -> Option<Child> {
+    let (mut folder, module_path, mut route) = outer.usual(asked.name.as_str());
+    let mut file = None;
+    if let Some(written) = &asked.path {
+        let path = plainly_within(top, outer.start.as_str(), written.as_str())?;
+        (folder, route) = (String::from(folder_of(path.as_str())), Route::ByPath);
+        file = Some(path);
+    }
+    Some(Child {
+        id: outer.id.child(asked.name.as_str()),
+        folder,
+        module_path,
+        route,
+        file,
+        named: asked.path.clone(),
+        is_asked: true,
+        declared_in: parent.id(),
+        is_certain: false,
+    })
+}
+
+/// Adds each `mod name;` in a macro's rules or arguments.
+fn add_uncertain(parent: &Module, outer: &Around, item: Item<'_>, children: &mut Vec<Child>) {
+    if parent.extension() != Extension::Rs
+        || !matches!(item.kind(), ItemKind::Macro { .. } | ItemKind::MacroRules { .. })
+        || !item.written().as_str().contains("mod")
+    {
+        return;
+    }
+
+    let tokens = item.written().tokens().unwrap_or(Vec::new());
+    let mut rest = tokens.as_slice();
+    while let [(_, first), after @ ..] = rest {
+        if let [(_, name), (_, last), ..] = after
+            && first.kind() == Kind::Plain(TokenKind::Mod)
+            && last.kind() == Kind::Plain(TokenKind::Semicolon)
+            && name.kind() == Kind::Plain(TokenKind::Identifier)
+        {
+            let (folder, module_path, route) = outer.usual(name.spelling());
+            children.push(Child {
+                id: outer.id.child(name.spelling()),
+                folder,
+                module_path,
+                route,
+                file: None,
+                named: None,
+                is_asked: false,
+                declared_in: parent.id(),
+                is_certain: false,
+            });
+        }
+        rest = after;
+    }
+}
+
+/// Its `#[path]`, and where that leads.
+fn named_by(top: &str, start: &str, item: Item<'_>) -> Result<Option<(String, String)>, LoadError> {
+    let attributes = item.attributes();
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        if attribute.name().as_str() != "path" {
+            continue;
+        }
+        if let Some(value) = attribute.value()
+            && let ExprKind::Literal(token) = value.kind()
+            && let Ok(Literal::String(written)) = token.value()
+            && let Some(path) = plainly_within(top, start, written)
+        {
+            return Ok(Some((String::from(written), path)));
+        }
+        return Err(LoadError::PathOutside);
+    }
+    Ok(None)
+}
+
+/// It takes no text with an escape.
+fn plainly_within(top: &str, start: &str, written: &str) -> Option<String> {
+    within(top, start, written).filter(|_| !written.contains("\\"))
+}
+
+pub(super) fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or(".", |parts| parts.0)
+}
+
+/// The path from a folder, with no `.` or `..` after `top`, unless it leaves `top`. So a crate reads only its
+/// own files.
+pub(super) fn within(top: &str, folder: &str, written: &str) -> Option<String> {
+    let mut path = String::from(folder);
+    for part in written.split('/') {
+        match part {
+            "" => return None,
+            "." => {}
+            ".." => path = String::from(path.as_str().rsplit_once('/')?.0),
+            _ => path = format!("{path}/{part}"),
+        }
+        let below = path.as_str().strip_prefix(top)?;
+        if !below.is_empty() && !below.starts_with("/") {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// The files that have been read, and which module's file declares each module.
+#[derive(Drop)]
+pub(super) struct Declared {
+    files: HashMap<ItemId, String>,
+    outer: HashMap<ItemId, ItemId>,
+}
+
+impl Declared {
+    pub(super) fn new() -> Self {
+        Declared {
+            files: HashMap::new(),
+            outer: HashMap::new(),
+        }
+    }
+
+    /// Drops the uncertain ones that `add` would refuse.
+    pub(super) fn without_cycles(&self, parent: &Module, children: Vec<Child>) -> Vec<Child> {
+        let mut kept = Vec::new();
+        for child in children {
+            let is_cyclic = matches!(
+                &child.file,
+                Some(file) if file.as_str() == parent.path() || self.leads_to(file, parent.id())
+            );
+            if child.is_certain || !is_cyclic {
+                kept.push(child);
+            }
+        }
+        kept
+    }
+
+    fn leads_to(&self, file: &String, module: ItemId) -> bool {
+        matches!(self.outer.get(&module), Some(&outer) if self.leads_from(file, outer))
+    }
+
+    /// Refuses a `#[path]` to a file that it is in. A link can hide such a cycle, which the limit on files ends.
+    pub(super) fn add(&mut self, read: &[Module], children: &[Child]) -> Result<(), Failure> {
+        for module in read {
+            self.files.insert(module.id(), String::from(module.path()));
+        }
+        for child in children {
+            if let Some(file) = &child.file
+                && self.leads_from(file, child.declared_in)
+            {
+                return Err((file.clone(), LoadError::CyclicPath));
+            }
+        }
+        // Their ids are yet to be checked for repeats.
+        for child in children {
+            self.outer.insert(child.id, child.declared_in);
+        }
+        Ok(())
+    }
+
+    fn leads_from(&self, file: &String, module: ItemId) -> bool {
+        let mut next = Some(module);
+        while let Some(id) = next {
+            if self.files.get(&id) == Some(file) {
+                return true;
+            }
+            next = self.outer.get(&id).copied();
+        }
+        false
+    }
+}

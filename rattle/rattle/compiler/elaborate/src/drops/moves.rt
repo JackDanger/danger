@@ -1,0 +1,650 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whether each part that may be dropped is full, at each place where it is released.
+//!
+//! This only chooses among ways to write the same drop, and the borrow checker checks the choice.
+
+ghost { from Rattle.elaborate.specs.Internal.Balance use IsOpener };
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost {
+  from Rattle.elaborate.specs.Internal.Drafting use
+    FlowSizes, Has, HasAll, HasOp, HasRvalue, IsBalanced
+};
+ghost { from Rattle.elaborate.specs.Internal.Ends use Holds, past, place_end, run_end };
+ghost { from RattleLemmas.Options use IsSome };
+ghost { from native.List use length as vec_len };
+
+use crate::draft::balance::read;
+use crate::draft::{Draft, Level};
+use crate::op::{List, Op, Rvalue, Value};
+use crate::place::{Origin, Place, Places, Step};
+use base::Span;
+use base::checked::to_u32;
+use std::marker::Model;
+use std::mem::replace;
+use types::Access;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fullness {
+    Empty,
+    Full,
+    Either,
+}
+
+const MAY_BE_EMPTY: u64 = 1;
+
+const MAY_BE_FULL: u64 = 2;
+
+const MAY_BE_EITHER: u64 = 3;
+
+const PARTS_PER_WORD: usize = 32;
+
+/// Two bits for each part. Where control can't reach, none is set.
+#[derive(Clone, Drop)]
+struct State {
+    /// Most bodies need only this word, and so allocate nothing.
+    first: u64,
+    /// It may leave out words at the end that have no bit set.
+    others: Vec<u64>,
+}
+
+impl State {
+    fn unreached() -> Self {
+        State {
+            first: 0,
+            others: Vec::new(),
+        }
+    }
+
+    fn word(&self, part: usize) -> u64 {
+        match (part / PARTS_PER_WORD).checked_sub(1) {
+            None => self.first,
+            Some(index) if index < self.others.len() => self.others[index],
+            Some(_) => 0,
+        }
+    }
+
+    fn get(&self, part: usize) -> Fullness {
+        match (self.word(part) >> shift(part)) & MAY_BE_EITHER {
+            MAY_BE_FULL => Fullness::Full,
+            MAY_BE_EITHER => Fullness::Either,
+            _ => Fullness::Empty,
+        }
+    }
+
+    fn set(&mut self, part: usize, bits: u64) {
+        let word = (self.word(part) & !(MAY_BE_EITHER << shift(part))) | (bits << shift(part));
+        let Some(index) = (part / PARTS_PER_WORD).checked_sub(1) else {
+            self.first = word;
+            return;
+        };
+        if self.others.len() <= index {
+            self.others.resize(index + 1, 0);
+        }
+        self.others[index] = word;
+    }
+
+    /// Says whether this grew.
+    fn join(&mut self, other: &State) -> bool {
+        let mut gained = other.first & !self.first;
+        self.first |= other.first;
+        for (index, &theirs) in other.others.iter().enumerate() {
+            if let Some(ours) = self.others.get_mut(index) {
+                gained |= theirs & !*ours;
+                *ours |= theirs;
+            } else {
+                gained |= theirs;
+                self.others.push(theirs);
+            }
+        }
+        gained != 0
+    }
+
+    fn clear(&mut self) {
+        self.first = 0;
+        self.others.clear();
+    }
+}
+
+fn shift(part: usize) -> u32
+    ensures { result < 64 }
+{
+    (part % PARTS_PER_WORD * 2) as u32
+}
+
+/// A part that may be full where it is released.
+#[derive(Clone, Copy)]
+pub(crate) struct Found {
+    /// Of the `Release` or `Store`.
+    pub(crate) position: usize,
+    pub(crate) span: Span,
+    pub(crate) place: Place,
+    pub(crate) needs_flag: bool,
+}
+
+/// A part that moves out of another. That empties the whole, until every piece of it is back.
+#[derive(Clone, Copy)]
+pub(crate) struct Piece {
+    pub(crate) part: u32,
+    pub(crate) whole: u32,
+}
+
+/// Where a chain starts. Each entry of a chain has the link to the one added before it.
+type Link = Option<u32>;
+
+/// The parts that a statement about one place affects.
+#[derive(Clone, Copy)]
+struct Affected {
+    /// Those that are filled and emptied with it.
+    within: Link,
+    released: List,
+}
+
+const UNAFFECTED: Affected = Affected {
+    within: None,
+    released: List { start: 0, len: 0 },
+};
+
+/// A statement that isn't closed yet.
+#[derive(Drop)]
+enum Open {
+    Block,
+    /// With the arms of the branch or switch around it.
+    Choice(Arms),
+    Loop(usize),
+    /// With the state in which the coroutine goes on.
+    Await(State),
+}
+
+#[derive(Drop)]
+struct Arms {
+    /// The state that each begins in.
+    start: State,
+    /// What the earlier ones bring to the end.
+    end: State,
+}
+
+impl Arms {
+    fn starting_in(start: State) -> Self {
+        let end = State::unreached();
+        Arms { start, end }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Flow {
+    /// By place. It ends after the last place that has any.
+    affected: Vec<Affected>,
+    within: Vec<(u32, Link)>,
+    released: Vec<(u32, Place)>,
+    /// The parts of the next place to be released.
+    next_released: Vec<(u32, Place)>,
+    pieces: Vec<Piece>,
+    state: State,
+    /// Of the innermost branch or switch.
+    arms: Arms,
+    /// What the exits to each open statement bring, by its level.
+    exits: Vec<State>,
+    /// The state at the top of each loop, which grows from one pass to the next.
+    loop_tops: Vec<State>,
+    next_loop: usize,
+    has_grown: bool,
+    drops: Vec<Found>,
+    at_awaits: Vec<Fullness>,
+    ghost invariant: {
+        (bound affected (λ x. past x.within) ≤ vec_len within)
+          × (bound affected (λ x. run_end x.released) ≤ vec_len released)
+          × (bound within (λ x. past x.1) ≤ vec_len within)
+          × (bound drops (λ x. place_end x.place)
+              ≤ bound released (λ x. place_end x.1))
+    },
+}
+
+impl Model for Flow {
+    ghost Value = { FlowSizes };
+
+    ghost Flow = {
+        λ affected within released next_released pieces state arms exits loop_tops next_loop has_grown drops at_awaits. record {
+          places =
+              max
+                (bound released (λ x. place_end x.1))
+                (bound next_released (λ x. place_end x.1));
+          within = vec_len within;
+          released = vec_len released;
+        }
+    };
+}
+
+impl Flow {
+    pub fn new() -> Self
+        ensures { result.places ≡ 0 }
+    {
+        Flow {
+            affected: Vec::new(),
+            within: Vec::new(),
+            released: Vec::new(),
+            next_released: Vec::new(),
+            pieces: Vec::new(),
+            state: State::unreached(),
+            arms: Arms::starting_in(State::unreached()),
+            exits: Vec::new(),
+            loop_tops: Vec::new(),
+            next_loop: 0,
+            has_grown: false,
+            drops: Vec::new(),
+            at_awaits: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self)
+        ensures { self.new.places ≡ 0 }
+    {
+        self.affected.clear();
+        self.within.clear();
+        self.released.clear();
+        self.next_released.clear();
+        self.pieces.clear();
+        self.drops.clear();
+        self.at_awaits.clear();
+    }
+
+    pub fn add_released(&mut self, part: u32, place: Place)
+        ensures { self.new.places ≡ max self.old.places (place_end place) }
+    {
+        self.next_released.push((part, place));
+    }
+
+    /// Releasing this place drops the parts that were added since the last one.
+    pub fn end_release(&mut self, place: Place)
+        ensures { self.new.places ≡ self.old.places }
+    {
+        let (start, len) = (
+            to_u32(self.released.len()),
+            to_u32(self.next_released.len()),
+        );
+        self.released.append(&mut self.next_released);
+        let within = self.of(place).within;
+        self.set_affected(
+            place,
+            Affected {
+                within,
+                released: List { start, len },
+            },
+        );
+    }
+
+    pub fn add_piece(&mut self, places: &Places, place: Place, piece: Piece)
+        requires { Holds places.now place }
+    {
+        self.add_within(places, place, piece.whole);
+        self.pieces.push(piece);
+    }
+
+    pub fn run(&mut self, draft: &Draft, parts: &[Place])
+        requires { HasAll draft.now parts.now × IsBalanced draft.now }
+        ensures { self.new.places ≡ self.old.places }
+    {
+        for part in 0..parts.len() {
+            self.add_within(draft.places(), parts[part], to_u32(part));
+        }
+        self.run_again(draft, parts);
+    }
+
+    /// With the same parts.
+    pub fn run_again(&mut self, draft: &Draft, parts: &[Place])
+        requires { IsBalanced draft.now }
+        ensures { self.new.places ≡ self.old.places }
+    {
+        self.state.clear();
+        self.loop_tops.clear();
+        self.has_grown = true;
+        while self.has_grown {
+            self.pass(draft, parts);
+        }
+    }
+
+    /// The parts that releasing a place may drop.
+    pub fn released_with(&self, whole: Place) -> &[(u32, Place)]
+        ensures { bound result.now (λ it. place_end it.1) ≤ self.now.places }
+    {
+        let list = self.of(whole).released;
+        &self.released[list.start as usize..list.end()]
+    }
+
+    /// In order.
+    pub fn drops(&self) -> &[Found]
+        ensures { bound result.now (λ it. place_end it.place) ≤ self.now.places }
+    {
+        &self.drops
+    }
+
+    /// The fullness of each variable that is waiting to be released, at each `await` in turn.
+    pub fn at_awaits(&self) -> &[Fullness] {
+        &self.at_awaits
+    }
+
+    fn set_affected(&mut self, place: Place, it: Affected)
+        requires within { past it.within ≤ self.old.within }
+        requires released { run_end it.released ≤ self.old.released }
+        ensures { self.new ≡ self.old }
+    {
+        if self.affected.len() <= place.index() {
+            self.affected.resize(place.index() + 1, UNAFFECTED);
+        }
+        self.affected[place.index()] = it;
+    }
+
+    /// The fields of a packed value aren't within it, since they are empty until it is unpacked.
+    fn add_within(&mut self, places: &Places, place: Place, part: u32)
+        requires { Holds places.now place }
+        ensures { self.new.places ≡ self.old.places }
+    {
+        let mut current = place;
+        self.link(current, part);
+        while let Origin::Inside(parent, Step::Field(_) | Step::Deref) = places.origin(current) {
+            current = parent;
+            self.link(current, part);
+        }
+    }
+
+    fn link(&mut self, place: Place, part: u32)
+        ensures { self.new.places ≡ self.old.places }
+    {
+        let (earlier, within) = (self.of(place), Some(to_u32(self.within.len())));
+        self.within.push((part, earlier.within));
+        self.set_affected(
+            place,
+            Affected {
+                within,
+                released: earlier.released,
+            },
+        );
+    }
+
+    fn pass(&mut self, draft: &Draft, parts: &[Place])
+        requires { IsBalanced draft.now }
+        ensures { self.new ≡ self.old }
+    {
+        self.has_grown = false;
+        self.next_loop = 0;
+        self.arms = Arms::starting_in(State::unreached());
+        self.drops.clear();
+        self.at_awaits.clear();
+        for part in 0..parts.len() {
+            self.state.set(part, MAY_BE_EMPTY);
+        }
+        for &parameter in draft.parameters() {
+            self.write(draft, parameter.place);
+        }
+        self.follow(draft, parts);
+    }
+
+    /// Follows the outermost scope to its end.
+    fn follow(&mut self, draft: &Draft, parts: &[Place])
+        requires { IsBalanced draft.now }
+        ensures { self.new ≡ self.old }
+    {
+        let (mut around, mut position) = (Vec::new(), 0);
+        while let Some((op, span, _)) = read(draft, position) {
+            if let Op::Close(level) = op {
+                self.close(level, around.pop().unwrap());
+            } else if let Some(opened) = self.open(draft, parts, op) {
+                around.push(opened);
+            } else {
+                self.step(draft, parts, position, span, op);
+            }
+            position += 1;
+        }
+    }
+
+    fn step(&mut self, draft: &Draft, parts: &[Place], position: usize, span: Span, op: Op)
+        requires { HasOp draft.now op }
+        ensures { self.new ≡ self.old }
+    {
+        match op {
+            Op::Assign(place, rvalue) => {
+                self.evaluate(draft, rvalue);
+                self.write(draft, place);
+            }
+            Op::Call(place, _, values) => {
+                self.take_all(draft.values(values));
+                self.write(draft, place);
+            }
+            Op::Store(place, value) => {
+                self.take_all(&[value]);
+                self.release(position, span, place);
+                self.write(draft, place);
+            }
+            Op::Release(place) | Op::DropEarly(place) => self.release(position, span, place),
+            Op::Unpack(place, unpacked) => {
+                self.set(place, MAY_BE_EMPTY);
+                let mut next = draft.places().last_child(place);
+                while let Some(field) = next {
+                    if let Some(Step::Payload { variant, .. }) = draft.places().step(field)
+                        && variant == unpacked
+                    {
+                        self.set(field, MAY_BE_FULL);
+                    }
+                    next = draft.places().earlier_sibling(field);
+                }
+            }
+            Op::Arm(_) => self.next_arm(),
+            Op::Exit(level, _) => self.exit(level),
+            Op::Return(_) | Op::Unreachable => self.state.clear(),
+            _ => {}
+        }
+    }
+
+    fn evaluate(&mut self, draft: &Draft, rvalue: Rvalue)
+        requires { HasRvalue draft.now rvalue }
+        ensures { self.new ≡ self.old }
+    {
+        match rvalue {
+            Rvalue::Value(value) | Rvalue::Cast(value) => self.take_all(&[value]),
+            Rvalue::Construct(_, fields) => self.take_all(draft.values(fields)),
+            Rvalue::Borrow(Access::Owning | Access::OwningPinned, place) => {
+                self.set(place, MAY_BE_EMPTY)
+            }
+            _ => {}
+        }
+    }
+
+    fn take_all(&mut self, values: &[Value])
+        ensures { self.new ≡ self.old }
+    {
+        for &value in values {
+            if let Value::Move(place) = value {
+                self.set(place, MAY_BE_EMPTY);
+            }
+        }
+    }
+
+    /// Writing a field of a packed value replaces it, and so fills nothing.
+    #[inline]
+    fn write(&mut self, draft: &Draft, place: Place)
+        requires { Has draft.now place }
+        ensures { self.new ≡ self.old }
+    {
+        if self.of(place).within.is_some() && !draft.places().is_in_payload(place) {
+            self.set(place, MAY_BE_FULL);
+            self.empty_incomplete_wholes();
+        }
+    }
+
+    #[inline]
+    fn empty_incomplete_wholes(&mut self)
+        ensures { self.new ≡ self.old }
+    {
+        for index in 0..self.pieces.len() {
+            let Piece { part, whole } = self.pieces[index];
+            if self.state.get(part as usize) == Fullness::Empty {
+                self.state.set(whole as usize, MAY_BE_EMPTY);
+            }
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, place: Place, bits: u64)
+        ensures { self.new ≡ self.old }
+    {
+        let mut next = self.of(place).within;
+        while let Some(link) = next {
+            let (part, earlier) = self.within[link as usize];
+            self.state.set(part as usize, bits);
+            next = earlier;
+        }
+    }
+
+    #[inline]
+    fn of(&self, place: Place) -> Affected
+        ensures within { past result.within ≤ self.now.within }
+        ensures released { run_end result.released ≤ self.now.released }
+    {
+        self.affected
+            .get(place.index())
+            .copied()
+            .unwrap_or(UNAFFECTED)
+    }
+
+    fn release(&mut self, position: usize, span: Span, whole: Place)
+        ensures { self.new ≡ self.old }
+    {
+        let list = self.of(whole).released;
+        for index in list.start as usize..list.end() {
+            let (part, place) = self.released[index];
+            let fullness = self.state.get(part as usize);
+            if fullness != Fullness::Empty {
+                self.drops.push(Found {
+                    position,
+                    span,
+                    place,
+                    needs_flag: fullness == Fullness::Either,
+                });
+            }
+            self.state.set(part as usize, MAY_BE_EMPTY);
+        }
+    }
+
+    fn suspend(&mut self, parts: &[Place], live: &[Value])
+        ensures { self.new ≡ self.old }
+    {
+        for &value in live {
+            let fullness = match value {
+                Value::Copy(variable) => self.fullness(parts, variable),
+                _ => Fullness::Full,
+            };
+            self.at_awaits.push(fullness);
+        }
+    }
+
+    /// A variable that isn't a part is never moved whole, so it is full.
+    fn fullness(&self, parts: &[Place], variable: Place) -> Fullness {
+        let mut next = self.of(variable).within;
+        while let Some(link) = next {
+            let (part, earlier) = self.within[link as usize];
+            if parts.get(part as usize) == Some(&variable) {
+                return self.state.get(part as usize);
+            }
+            next = earlier;
+        }
+        Fullness::Full
+    }
+
+    /// Gives the loop's number, in written order.
+    fn enter_loop(&mut self) -> usize
+        ensures { self.new ≡ self.old }
+    {
+        let number = self.next_loop;
+        join_at(&mut self.loop_tops, number, &self.state);
+        self.state.join(&self.loop_tops[number]);
+        self.next_loop = number + 1;
+        number
+    }
+
+    #[inline(always)]
+    fn open(&mut self, draft: &Draft, parts: &[Place], op: Op) -> Option<Open>
+        requires { HasOp draft.now op }
+        ensures same { self.new ≡ self.old }
+        ensures opens { IsSome result ↔ IsOpener op }
+    {
+        Some(match op {
+            Op::Scope(_) | Op::Block => Open::Block,
+            Op::Branch(_) => {
+                let start = self.state.clone();
+                self.open_choice(start)
+            }
+            Op::Switch(_) => {
+                let start = replace(&mut self.state, State::unreached());
+                self.open_choice(start)
+            }
+            Op::Loop => Open::Loop(self.enter_loop()),
+            Op::Await {
+                destination,
+                future,
+                live,
+                ..
+            } => {
+                self.suspend(parts, draft.values(live));
+                let canceled = self.state.clone();
+                self.set(future, MAY_BE_EMPTY);
+                self.write(draft, destination);
+                let after = replace(&mut self.state, canceled);
+                Open::Await(after)
+            }
+            _ => return None,
+        })
+    }
+
+    fn open_choice(&mut self, start: State) -> Open
+        ensures { self.new ≡ self.old }
+    {
+        Open::Choice(replace(&mut self.arms, Arms::starting_in(start)))
+    }
+
+    fn next_arm(&mut self)
+        ensures { self.new ≡ self.old }
+    {
+        self.arms.end.join(&self.state);
+        self.state.clear();
+        self.state.join(&self.arms.start);
+    }
+
+    fn close(&mut self, level: Level, it: Open)
+        ensures { self.new ≡ self.old }
+    {
+        if let Some(of_exits) = self.exits.get_mut(level.index()) {
+            self.state.join(of_exits);
+            of_exits.clear();
+        }
+        match it {
+            Open::Block => {}
+            Open::Choice(outer) => {
+                self.state.join(&self.arms.end);
+                self.arms = outer;
+            }
+            Open::Loop(number) => {
+                self.has_grown |= join_at(&mut self.loop_tops, number, &self.state);
+                self.state.clear();
+            }
+            Open::Await(after) => self.state = after,
+        }
+    }
+
+    fn exit(&mut self, level: Level)
+        ensures { self.new ≡ self.old }
+    {
+        join_at(&mut self.exits, level.index(), &self.state);
+        self.state.clear();
+    }
+}
+
+/// Says whether that state grew. Those past the list's end are unreached.
+fn join_at(states: &mut Vec<State>, index: usize, other: &State) -> bool
+    ensures { index < vec_len states.new }
+{
+    while states.len() <= index {
+        states.push(State::unreached());
+    }
+    states[index].join(other)
+}

@@ -1,0 +1,542 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A local or a constant that takes up to two general registers.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Soundness use HasKind
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.types use rvalue-Operand as Operand, ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Values.Aggregates use operand_size
+from Rattle.o3_rules.specs.Lemmas.Values.Bytes use byte_of_low, fits_word
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use IsClean, constant_bytes, found_or
+from Rattle.o3_tracking.specs.Activation use Stands
+from Rattle.o3_tracking.specs.Admitting use is_closed
+from Rattle.o3_tracking.specs.Homes use
+    AreClean, IsAtHome, IsSpelled, Piece, in_pieces, piece_byte, uses
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, Run, Scope, Shows, base, size_in, size_of, this, types
+use Rattle.o3_tracking.specs.Operands as Tracked
+from Rattle.o3_tracking.specs.Operands use constant_image, home_byte, image_of
+from Rattle.to_mid.specs.Internal.Moves use pieces_in
+from Rattle.to_mid.specs.Internal.Places use offset_of
+from Rattle.to_mid.specs.Internal.Slots use IsSlot
+from Rattle.to_mid.specs.Internal.Statements use
+    Fits, IsReady, home_of, operand_type, pair_for, scalar_of, types_of, width_for
+from Rattle.to_mid.specs.Internal.Words.Kinds use
+    covers_slot, covers_word, is_pair_shape, is_pair_size, is_scalar_kind, is_unit_type
+from Rattle.to_mid.specs.Internal.Words.Pairs use AreWords, HasSize, IsShort, byte_in, pair_byte
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use small_has_registers
+from Rattle.to_mid.specs.Lemmas.Building.Lists use both
+from Rattle.to_mid.specs.Lemmas.Moving.Pairs use HasBits, is_in_slot, normalized
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, operator-long-Long as Long,
+    value-Source as Source, value-Value as Home
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Internal.Shapes use AreSound
+from Rattle.x64_refinement.specs.Lemmas.Layouts use answers_are_sound, shape-ty_of
+from RattleDenotation.Context use concrete
+from RattleDenotation.Expressions use read, scalar_value
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes as Image
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Proofs.Options use index_in_bounds
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value
+from RattleLemmas.Widths use bytes as bytes_in
+from RattleTableRuntime.Proofs.Shapes.Fields use get_or_at
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length, take
+from native.Nat use mod-lt, one-le-pow
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option as prelude-Option, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Pieces
+
+abbrev slot_pieces : (is_word : Bool) (local total size : ℕ) → List Piece
+slot_pieces true local _ size = [ record { offset = 0; size = size; register = local } ]
+slot_pieces false local total size = take ((size + 7) / 8) [
+  record { offset = 0; size = 8; register = local },
+  record { offset = 8; size = 8; register = local + total },
+]
+
+are_slot_pieces : (is_word : Bool) (local total size : ℕ) (pieces : List Piece)
+    → IsSlot local total is_word size pieces
+    → pieces ≡ slot_pieces is_word local total size
+are_slot_pieces true _ _ _ _ same = same
+are_slot_pieces false _ _ _ _ same = same
+
+mod _ (local total size : ℕ) (regs : Regs) where
+  by_count : (Goal : List Piece → Type 0)
+      → size ≤ 16
+      → (size ≡ 0 → Goal [])
+      → ((0 < size) × (size ≤ 8) → Goal [ record { offset = 0; size = 8; register = local } ])
+      → (8 < size
+          → Goal [
+            record { offset = 0; size = 8; register = local },
+            record { offset = 8; size = 8; register = local + total },
+          ])
+      → Goal (slot_pieces false local total size)
+  by_count _ small empty one two =
+      by_test (ltb 8 size)
+        (λ long.
+          let count : (size + 7) / 8 ≡ 2 = grind_qf only (long, small) in
+          rw count (two (grind_qf only long)))
+        λ short.
+          by_test (ltb 0 size)
+            (λ some_bytes.
+              let count : (size + 7) / 8 ≡ 1 = grind_qf only (short, some_bytes) in
+              rw count (one (grind_qf only (short, some_bytes))))
+            λ no_bytes.
+              let count : (size + 7) / 8 ≡ 0 = grind_qf only no_bytes in
+              rw count (empty (grind_qf only no_bytes))
+
+  byte_in_slot : (is_word : Bool) (i : ℕ)
+      → (is_word ≡ true → size ≤ 8) × (size ≤ 16)
+      → i < size
+      → piece_byte (slot_pieces is_word local total size) regs i
+        ≡ some (pair_byte (regs local) (regs (local + total)) i)
+  byte_in_slot true i small inside =
+      let back : i - 0 ≡ i = omega in rw back (grind_qf only (small.0 refl, inside))
+  byte_in_slot false i small inside =
+      let back : i - 0 ≡ i = omega in
+      by_count
+        (λ pieces.
+          piece_byte pieces regs i ≡ some (pair_byte (regs local) (regs (local + total)) i))
+        small.1 (λ empty. absurd (omega only (empty, inside)))
+        (λ short. rw back (grind_qf only (short, inside)))
+        λ _. rw back (grind_qf only (small.1, inside))
+
+  words_in_slot : (is_word : Bool)
+      → (is_word ≡ true → size ≤ 8) × (size ≤ 16)
+      → AreClean (slot_pieces is_word local total size) regs
+      → (0 < size → regs local < 2 ^ 64) × (8 < size → regs (local + total) < 2 ^ 64)
+  words_in_slot true small (clean, _) =
+      (λ _. fits_word size _ (small.0 refl) clean, λ long. absurd (omega only (long, small.0 refl)))
+  words_in_slot false small clean =
+      by_count
+        (λ pieces.
+          AreClean pieces regs
+          → (0 < size → regs local < 2 ^ 64) × (8 < size → regs (local + total) < 2 ^ 64))
+        small.1
+        (λ empty _.
+          (λ long. absurd (omega only (empty, long)), λ long. absurd (omega only (empty, long))))
+        (λ short (first, _). (λ _. first, λ long. absurd (omega only (short, long))))
+        (λ _ (first, (second, _)). (λ _. first, λ _. second)) clean
+
+  has_pieces :
+      (is_word : Bool) → (0 < size) × (size ≤ 16) → ¬ ([] ≡ slot_pieces is_word local total size)
+  has_pieces true _ never = cc only never
+  has_pieces false inside same =
+      by_count (λ pieces. ¬ ([] ≡ pieces)) inside.1 (λ empty _. omega only (empty, inside))
+        (λ _ never. cc only never) (λ _ never. cc only never) same
+
+  pair_is_clean :
+      size ≤ 16
+      → (0 < size → regs local < 2 ^ 64) × (8 < size → regs (local + total) < 2 ^ 64)
+      → AreClean (slot_pieces false local total size) regs
+  pair_is_clean small (first, second) =
+      by_count (λ pieces. AreClean pieces regs) small (λ _. tt) (λ short. (first short.0, tt))
+        λ long. (first (omega only long), (second long, tt))
+
+pair_is_small : (size : ℕ) → is_pair_size size ≡ true → size ≤ 16
+pair_is_small _ is_pair = grind_qf only is_pair
+
+is_false : (test : Bool) → not test ≡ true → test ≡ false
+is_false _ holds = grind_qf only holds
+
+pub get_or_past :
+    (list : List Mir.Ty) (index : ℕ) → length list ≤ index → get_or list index Mir.bool ≡ Mir.bool
+get_or_past [] _ _ = refl
+get_or_past (_ ∷ _) ℕ.zero never = absurd (omega only never)
+get_or_past (_ ∷ rest) (ℕ.suc index) past = get_or_past rest index (omega only past)
+
+pub offset_in_shapes : (layouts : Layouts) (shape : ShapeId) (variant index : ℕ)
+    → (shapes_of layouts).offset shape variant index ≡ offset_of layouts shape variant index
+offset_in_shapes layouts shape variant index = by_shape _ refl
+  where
+    by_shape : (found : prelude-Option Shape)
+        → (answers_of layouts).get shape ≡ found
+        → (shapes_of layouts).offset shape variant index ≡ offset_of layouts shape variant index
+    by_shape None lacks = rw lacks refl
+    by_shape (Some _) has = rw has refl
+
+cut_bytes : (w : Width) (word : ℕ) → normalized false w word ≡ word % 256 ^ bytes_in (width w)
+cut_bytes Width.W8 _ = refl
+cut_bytes Width.W16 _ = refl
+cut_bytes Width.W32 _ = refl
+cut_bytes Width.W64 _ = refl
+
+in_pieces_only : (builder : Builder) (home : Home)
+    → (home_of builder home ≡ in_pieces (pieces_in builder home))
+      ⊎ ((address : _) × (home.source ≡ Source.Memory address) × (pieces_in builder home ≡ []))
+in_pieces_only _ record { source = Source.Memory address; .. } = inr (address, refl, refl)
+in_pieces_only _ record { source = Source.Bits _; .. } = inl refl
+in_pieces_only _ record { source = Source.Pieces _; .. } = inl refl
+
+is_not_scalar : (kind : Kind) (own : Concrete) (ty : Mir.Ty)
+    → is_scalar_kind kind ≡ false
+    → HasKind own kind
+    → ¬ (own ≡ scalar ty)
+is_not_scalar (Kind.Scalar _) _ _ never _ = absurd (cc only never)
+is_not_scalar Kind.Instance _ _ _ (_, _, same) = λ other. cc only (same, other)
+is_not_scalar (Kind.Array _) _ _ _ (_, same) = λ other. cc only (same, other)
+is_not_scalar (Kind.Simd _) _ _ _ (_, same) = λ other. cc only (same, other)
+is_not_scalar Kind.MaybeUninit _ _ _ (_, same) = λ other. cc only (same, other)
+
+mod _ {pass : Lowering} {it : Run} {graph : Graph} (fits : Fits it graph pass) where
+  pub shapes_are_sound :
+      AreSound
+        (shapes_of pass.layouts.now)
+        it.context
+        (StandsFor pass.layouts.now it.context.declarations)
+  shapes_are_sound =
+      answers_are_sound (answers_of pass.layouts.now)
+        (record it.call.scene.host.setting.program { declarations = it.context.declarations })
+        it.context.environment _ fits.is_sound (is_for_x86 it)
+
+  pub same_type : (source : Mir.Operand)
+      → is_closed it.plan.is_open source ≡ true
+      → operand_type (types_of pass) source ≡ Tracked.operand_type (types it) source
+  same_type (Mir.constant _ _) _ = refl
+  same_type (Mir.copy local) closed =
+      let is_shut : it.plan.is_open local ≡ false = grind_qf only closed in
+      by_test (ltb local (length (types it)))
+        (λ inside.
+          let exists = get_or_at (types it) local Mir.bool (grind_qf only inside) in
+          found_or (types_of pass) local _ (fits.has_types local _ is_shut exists))
+        λ outside.
+          get_or_past (types_of pass) local (grind_qf only (outside, fits.has_count))
+          ∙ sym (get_or_past (types it) local (grind_qf only outside))
+
+  pub shape_of_operand : (source : Mir.Operand) (ty : Ty) (shape : ShapeId)
+      → is_closed it.plan.is_open source ≡ true
+      → operand_type (types_of pass) source ≡ ty_of ty
+      → (answers_of pass.layouts.now).shape ty ≡ Some shape
+      → (shapes_of pass.layouts.now).shape (Tracked.operand_type (types it) source) ≡ some shape
+  shape_of_operand source ty _ closed is_type has_shape =
+      ap (shapes_of pass.layouts.now).shape (sym (same_type source closed) ∙ is_type)
+      ∙ shape-ty_of (answers_of pass.layouts.now) ty
+      ∙ ap to_maybe has_shape
+
+  pub size_of_type : (ty : Ty) (size : ℕ)
+      → HasSize pass.layouts.now ty size
+      → size ≡ size_in it.context (some (ty_of ty))
+  size_of_type ty size (has_shape, is_size) = by_shape _ refl
+    where
+      by_shape : (found : prelude-Option ShapeId)
+          → (answers_of pass.layouts.now).shape ty ≡ found
+          → size ≡ size_in it.context (some (ty_of ty))
+      by_shape None lacks = absurd (has_shape lacks)
+      by_shape (Some shape) found =
+          let (own, is_own, stands) = fits.is_sound.shape ty shape found in
+          let is_concrete : concrete it.context (ty_of ty) ≡ some own = rw (is_for_x86 it) is_own in
+          let (layout, has_layout, extent) = fits.is_sound.layout shape own stands in
+          is_size
+          ∙ rw (found, is_concrete, has_layout) (sym (ap (λ (found : Extent). found.size) extent))
+
+  record IsSlotType (ty : Mir.Ty) : Type 0 where
+    is_small :
+        (covers_word ty ≡ true → size_in it.context (some ty) ≤ 8)
+        × (size_in it.context (some ty) ≤ 16)
+    if_word :
+        covers_word ty ≡ true
+        → (size_in it.context (some ty) ≡ bytes_in (width (width_for (scalar_of ty))))
+          × (is_unit_type ty ≡ false)
+    if_unit : is_unit_type ty ≡ true → size_in it.context (some ty) ≡ 0
+    if_pair :
+        covers_word ty ≡ false
+        → is_unit_type ty ≡ false
+        → (width_for (scalar_of ty) ≡ Width.W64)
+          × ((own : Mir.Ty) → ¬ (concrete it.context ty ≡ some (scalar own)))
+
+  word_type : (ty : Mir.Ty)
+      → covers_word ty ≡ true
+      → (size_in it.context (some ty) ≡ bytes_in (width (width_for (scalar_of ty))))
+        × (bytes_in (width (width_for (scalar_of ty))) ≤ 8)
+        × (is_unit_type ty ≡ false)
+  word_type (Mir.int Mir.u128) never = absurd (cc only never)
+  word_type (Mir.int Mir.i128) never = absurd (cc only never)
+  word_type (Mir.int _) _ = (refl, omega, refl)
+  word_type Mir.bool _ = (refl, omega, refl)
+  word_type Mir.usize _ = (rw (is_for_x86 it) refl, omega, refl)
+  word_type Mir.isize _ = (rw (is_for_x86 it) refl, omega, refl)
+  word_type Mir.raw_pointer _ = (rw (is_for_x86 it) refl, omega, refl)
+  word_type Mir.non_null _ = (rw (is_for_x86 it) refl, omega, refl)
+  word_type _ never = absurd (cc only never)
+
+  pair_type : (index : ℕ) (shape : prelude-Option ShapeId)
+      → (answers_of pass.layouts.now).shape (Ty.Term index) ≡ shape
+      → is_pair_shape pass.layouts.now shape ≡ true
+      → IsSlotType (Mir.generic index)
+  pair_type _ None _ never = absurd (cc only never)
+  pair_type index (Some shape) has_shape is_pair =
+      let (own, is_own, stands) = fits.is_sound.shape (Ty.Term index) shape has_shape in
+      let is_concrete : concrete it.context (Mir.generic index) ≡ some own =
+        rw (is_for_x86 it) is_own in
+      let (layout, has_layout, extent) = fits.is_sound.layout shape own stands in
+      let size : size_in it.context (some (Mir.generic index))
+          ≡ ((answers_of pass.layouts.now).layout shape).size =
+        rw (is_concrete, has_layout) (ap (λ (found : Extent). found.size) extent) in
+      record {
+        is_small = (λ never. absurd (cc only never),
+            omega only (size,
+              pair_is_small ((answers_of pass.layouts.now).layout shape).size (both is_pair).1));
+        if_word = λ never. absurd (cc only never);
+        if_unit = λ never. absurd (cc only never);
+        if_pair = λ _ _. (refl,
+            λ ty is_scalar.
+              is_not_scalar _ own ty (is_false _ (both is_pair).0)
+                (fits.is_sound.kind shape own stands)
+                (some-injective own _ (sym is_concrete ∙ is_scalar)));
+      }
+
+  slot_type : (ty : Mir.Ty) → covers_slot pass.layouts.now ty ≡ true → IsSlotType ty
+  slot_type (Mir.generic index) covered = pair_type index _ refl covered
+  slot_type Mir.unit _ =
+      let size : size_in it.context (some Mir.unit) ≡ 0 = refl in
+      record {
+        is_small = (λ _. omega only size, omega only size);
+        if_word = λ never. absurd (cc only never);
+        if_unit = λ _. size;
+        if_pair = λ _ never. absurd (cc only never);
+      }
+  slot_type ty covered =
+      let is_word : covers_word ty ≡ true = grind_qf only covered in
+      let (size, small, has_value) = word_type ty is_word in
+      record {
+        is_small = (λ _. omega only (size, small), omega only (size, small));
+        if_word = λ _. (size, has_value);
+        if_unit = λ never. absurd (cc only (never, has_value));
+        if_pair = λ never. absurd (cc only (never, is_word));
+      }
+
+  mod _ (ready : IsReady pass) (local : ℕ) (ty : Mir.Ty) (closed : it.plan.is_open local ≡ false)
+      (exists : get_elem? (types it) local ≡ some ty)
+      (covered : covers_slot pass.layouts.now ty ≡ true) where
+    has_size : size_of it local ≡ size_in it.context (some ty)
+    has_size = ap (size_in it.context) exists
+
+    pub is_small : (covers_word ty ≡ true → size_of it local ≤ 8) × (size_of it local ≤ 16)
+    is_small = rw has_size (slot_type ty covered).is_small
+
+    is_listed : get_elem? (types_of pass) local ≡ some ty
+    is_listed = fits.has_types local ty closed exists
+
+    slot_home :
+        it.plan.home local
+        ≡ in_pieces (slot_pieces (covers_word ty) local (length (types_of pass)) (size_of it local))
+    slot_home =
+        let inside : local < length pass.homes =
+          omega only (ready.has_homes, index_in_bounds (types_of pass) local ty is_listed) in
+        let home =
+          get_or pass.homes local (record { source = Source.Bits 0; start = 0; size = 0 }) in
+        let found = get_or_at pass.homes local _ inside in
+        let (same_size, _, planned) = fits.has_homes local home closed found in
+        let pieces =
+          are_slot_pieces _ _ _ _ _ (ready.slots local ty home is_listed found covered)
+          ∙ ap (slot_pieces (covers_word ty) local (length (types_of pass))) same_size in
+        elim (in_pieces_only pass.out home) [
+          | inl same ↦ elim planned [
+            | inl (at_home, _) ↦ at_home ∙ same ∙ ap in_pieces pieces
+            | inr (start, is_memory, _) ↦ absurd (
+                omega only
+                  (same_size, is_small.1, ready.are_large local home start found is_memory))
+          ]
+          | inr (address, in_memory, empty) ↦
+              let (_, _, has_bytes) = (ready.homes local home found).2 address in_memory in
+              absurd (
+                has_pieces local _ _ (λ _. 0) _ (omega only (has_bytes, same_size), is_small.1)
+                  (sym empty ∙ pieces))
+        ]
+
+    pub empty_slot : size_of it local ≡ 0 → it.plan.home local ≡ in_pieces []
+    empty_slot is_empty =
+        let has_bytes : (from : Width) → 0 < bytes_in (width from) = elim [
+          | Width.W8 ↦ omega only
+          | _ ↦ omega only
+        ] in
+        by_test (covers_word ty)
+          (λ is_word. absurd (
+            omega only (is_empty, has_size, ((slot_type ty covered).if_word is_word).0,
+              has_bytes (width_for (scalar_of ty)))))
+          λ is_other. slot_home ∙ rw (is_other, is_empty)
+
+    pub spares_others : (pair : Long) (register : ℕ)
+        → (it.plan.is_pinned register ≡ true)
+          ⊎ ((other : ℕ) × (uses (it.plan.home other) register ≡ true))
+        → uses (it.plan.home local) register ≡ false
+        → is_in_slot (types_of pass) local pair register ≡ false
+    spares_others pair register matters unused =
+        let inside = index_in_bounds (types it) local ty exists in
+        let count = fits.has_count in
+        by_test (is_in_slot (types_of pass) local pair register)
+          (λ is_in.
+            let (_, own) = fits.own_registers register (grind_qf only (is_in, inside, count)) in
+            let free =
+              small_has_registers fits local register (inside, is_small.1)
+                (grind_qf only (is_in, count)) in
+            absurd (elim matters [
+              | inl pinned ↦ cc only (pinned, free)
+              | inr (other, used) ↦
+                  let same : other ≡ local = grind_qf only (own other used, is_in, inside, count) in
+                  cc only (used, unused, same)
+            ]))
+          λ is_out. is_out
+
+    pub slot_is_put : (pair : Long) (regs new : Regs) (bytes : Bytes)
+        → HasBits (types_of pass) local pair regs new
+        → (8 < size_of it local → operand regs pair.high < 2 ^ 64)
+        → IsClean (it.plan.home local) new
+          × ((i found : ℕ)
+              → i < size_of it local
+              → home_byte (base it) it.pin new bytes (it.plan.home local) i ≡ some found
+              → found ≡ byte_in regs pair i)
+    slot_is_put pair regs new _ has_bits high_fits =
+        let total = length (types_of pass) in
+        let size = size_of it local in
+        let low = operand regs pair.low in
+        let kind = slot_type ty covered in
+        let first : new local ≡ normalized (is_unit_type ty) (width_for (scalar_of ty)) low =
+          rw (found_or (types_of pass) local ty is_listed) at has_bits.first in
+        let cut_to : (count : ℕ)
+            → is_unit_type ty ≡ false
+            → count ≡ bytes_in (width (width_for (scalar_of ty)))
+            → new local ≡ low % 256 ^ count =
+          λ _ has_value is_count. rw is_count (first ∙ rw has_value (cut_bytes _ low)) in
+        let parts : AreClean (slot_pieces (covers_word ty) local total size) new
+            × ((i : ℕ) → (i < size) × (i < 8) → word_bytes (new local) i ≡ word_bytes low i) =
+          by_test (covers_word ty)
+            (λ is_word.
+              let (is_size, has_value) = kind.if_word is_word in
+              let cut = cut_to size has_value (has_size ∙ is_size) in
+              (rw (is_word, cut) (mod-lt low (one-le-pow size 256 omega), tt),
+                λ i inside. rw cut (byte_of_low size low i inside.0)))
+            λ is_other.
+              by_test (is_unit_type ty)
+                (λ is_unit.
+                  let empty : size ≡ 0 = has_size ∙ kind.if_unit is_unit in
+                  (rw (is_other, empty) tt, λ _ inside. absurd (omega only (inside, empty))))
+                λ has_value.
+                  let cut = cut_to 8 has_value (rw (kind.if_pair is_other has_value).0 refl) in
+                  (rw is_other (
+                      pair_is_clean local total size new is_small.1
+                        (λ _. omega only cut, λ long. rw has_bits.second (high_fits long))),
+                    λ i inside. rw cut (byte_of_low 8 low i inside.1)) in
+        (rw slot_home parts.0,
+          λ i found inside is_there.
+            some-injective _ _ (
+              sym (rw slot_home at is_there)
+              ∙ byte_in_slot local total size new (covers_word ty) i is_small inside)
+            ∙ by_test (ltb i 8) (λ is_low. rw is_low (parts.1 i (inside, grind_qf only is_low)))
+                λ is_high. rw (is_high, has_bits.second) refl)
+
+    at_slot : (Stands : Encoding) (regs : Regs) (bytes : Bytes) (image : Image)
+        → IsAtHome Stands (base it) it.pin regs bytes (it.plan.home local) (size_of it local) image
+        → AreWords regs (pair_for (length (types_of pass)) (Operand.Copy local)) (size_of it local)
+          × ((i : ℕ)
+              → i < size_of it local
+              → Stands
+                  (image i)
+                  (byte_in regs (pair_for (length (types_of pass)) (Operand.Copy local)) i))
+    at_slot Stands regs _ image at_home =
+        let total = length (types_of pass) in
+        let (clean, each) = rw slot_home at at_home in
+        (words_in_slot local total _ regs (covers_word ty) is_small clean,
+          λ i inside.
+            subst (IsSpelled Stands (image i))
+              (byte_in_slot local total _ regs (covers_word ty) i is_small inside) (each i inside))
+
+  constant_in_word : (now : MirState) (ty : Mir.Ty) (bits word : ℕ) (value : Value)
+      → scalar_value it.context ty bits ≡ some value
+      → covers_slot pass.layouts.now ty ≡ true
+      → ((i : ℕ) → i < 8 → word_bytes word i ≡ word_bytes bits i)
+      → (size_in it.context (some ty) ≤ 16)
+        × ((i : ℕ)
+            → i < size_in it.context (some ty)
+            → Stands (this it) now (constant_image it.context ty bits i) (pair_byte word 0 i))
+  constant_in_word _ ty bits _ value found covered same =
+      let kind = slot_type ty covered in
+      (kind.is_small.1,
+        λ i inside. elim (constant_bytes it.context (is_for_x86 it) ty bits value found) [
+          | inl (own, is_scalar, each) ↦
+              let is_low : i < 8 =
+                by_test (covers_word ty) (λ is_word. omega only (inside, kind.is_small.0 is_word))
+                  λ is_other.
+                    by_test (is_unit_type ty) (λ is_unit. omega only (inside, kind.if_unit is_unit))
+                      λ has_value. absurd ((kind.if_pair is_other has_value).1 own is_scalar) in
+              let test : ltb i 8 ≡ true = grind_qf only is_low in
+              rw (each i inside, test) (same i is_low, tt)
+          | inr (_, each) ↦ rw (each i) tt
+        ])
+
+  pub record IsInPair (known : Known) (now : MirState) (regs : Regs) (source : Operand)
+      : Type 0 where
+    pub is_small : operand_size it (operand_of source) ≤ 16
+    pub are_words :
+        AreWords regs
+          (pair_for (length (types_of pass)) source)
+          (operand_size it (operand_of source))
+    pub each : (i : ℕ)
+        → i < operand_size it (operand_of source)
+        → Stands
+            (this it)
+            now
+            (image_of it.context known (operand_of source) i)
+            (byte_in regs (pair_for (length (types_of pass)) source) i)
+
+  pub is_in_pair :
+      {scope : Scope} {known : Known} {now : MirState} {regs : Regs} {bytes : Bytes}
+      (source : Operand) (value : Value)
+      → IsReady pass
+      → IsSettled it scope known now
+      → Shows it known now regs bytes
+      → is_closed it.plan.is_open (operand_of source) ≡ true
+      → read it.context known.locals (operand_of source) ≡ some value
+      → covers_slot pass.layouts.now (operand_type (types_of pass) (operand_of source)) ≡ true
+      → IsShort (pair_for (length (types_of pass)) source).low
+      → IsInPair known now regs source
+  is_in_pair {known = known} {now} {regs} {bytes} (Operand.Copy local) value ready settled shows
+        closed found covered _ =
+      let own = settled.values local value found in
+      let is_shut : it.plan.is_open local ≡ false = grind_qf only closed in
+      let same = found_or (types it) local own.ty own.exists in
+      let is_covered : covers_slot pass.layouts.now own.ty ≡ true =
+        rw (same_type (Mir.copy local) closed, same) at covered in
+      let size : operand_size it (Mir.copy local) ≡ size_of it local = rw (same, own.exists) refl in
+      let (are_words, each) =
+        at_slot ready local own.ty is_shut own.exists is_covered (Stands (this it) now) regs bytes
+          (known.images local) (shows.1.values local value found) in
+      record {
+        is_small = rw size (is_small ready local own.ty is_shut own.exists is_covered).1;
+        are_words = rw size are_words;
+        each = rw size each;
+      }
+  is_in_pair {now = now} (Operand.Constant ty bits) value _ _ _ _ found covered short =
+      let (small, each) =
+        constant_in_word now (ty_of ty) bits bits value found covered λ _ _. refl in
+      record { is_small = small; are_words = (λ _. short, λ _. omega); each = each }
+  is_in_pair {now = now} (Operand.WideConstant ty bits) value _ _ _ _ found covered short =
+      let (small, each) =
+        constant_in_word now (ty_of ty) bits (bits % 2 ^ 64) value found covered
+          (byte_of_low 8 bits) in
+      record { is_small = small; are_words = (λ _. short, λ _. omega); each = each }

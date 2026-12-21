@@ -1,0 +1,393 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lists of steps: each slot has one value, and only a part's step depends on the depth.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleLanguage.Options use all, bind, traverse
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use
+    Declarations, apply_witness, array_of, as_const, maybe_uninit_of, simd_of
+from RattleLanguage.Value use Callee
+from RattleTableRuntime.Contents use
+    count_slot, depth_limit, is_slot, lists_for, role_of, step_word, written_among, written_by
+from RattleTableRuntime.Keys use a_slot, is_global
+from RattleTableRuntime.Proofs.Steps.Decoding use opcode_for
+from RattleTableRuntime.Protocol use HasPosition
+from RattleTables.Encoding use IsLinked
+from RattleTables.Executable use Executable
+from RattleTables.Format use part_step, with_code_step
+from RattleTables.Metadata use all_fields
+from RattleTables.Recipe use AreDestinations
+from RattleTables.Steps use
+    Action, Found, Progress, Source, Step, a_constant, a_dyn, a_field, a_method, a_plain_type,
+    a_scalar, a_table, a_value, after_step, after_steps, an_offset, applied, applying,
+    applying_with_code, applying_witness, as_value, assigned, assigns, copies_by, destinations,
+    finding_field, finding_offset, found_at, from_argument, from_register, from_slot, is_term,
+    lays_out, making_array, making_const, making_maybe_uninit, making_simd, making_vtable,
+    no_progress, result_of, taking_argument, taking_constant, taking_method, taking_part, value_at
+from RattleTables.Table use
+    IsIn, Item, Table, function_item, impl_item, scope_item, startup_item, type_item
+from native.Bool use eqb
+from native.List use get_elem?, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+count_in_both : (index : ℕ) (front back : List Step)
+    → count_slot index (destinations (front ++ back))
+      ≡ count_slot index (destinations front) + count_slot index (destinations back)
+count_in_both _ [] _ = omega
+count_in_both index (assigns _ _ ∷ rest) back = omega only (count_in_both index rest back)
+count_in_both index (lays_out _ ∷ rest) back = count_in_both index rest back
+
+in_either : (it : Source) (front back : List Step)
+    → IsIn it (destinations front) ⊎ IsIn it (destinations back)
+    → IsIn it (destinations (front ++ back))
+in_either _ [] _ = elim [ inl wrong ↦ absurd wrong | inr there ↦ there ]
+in_either it (assigns _ _ ∷ rest) back = elim [
+  | inl (inl here) ↦ inl here
+  | inl (inr later) ↦ inr (in_either it rest back (inl later))
+  | inr there ↦ inr (in_either it rest back (inr there))
+]
+in_either it (lays_out _ ∷ rest) back = in_either it rest back
+
+is_that_slot :
+    (index : ℕ) (source : Source) → is_slot index source ≡ true → source ≡ from_slot index
+is_that_slot _ (from_slot _) same = grind_qf only same
+is_that_slot _ (from_argument _) wrong = absurd (cc only wrong)
+is_that_slot _ (from_register _) wrong = absurd (cc only wrong)
+is_that_slot _ (a_scalar _) wrong = absurd (cc only wrong)
+is_that_slot _ (a_plain_type _) wrong = absurd (cc only wrong)
+
+pub either_way : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either_way true = inl refl
+either_way false = inr refl
+
+somewhere : (index : ℕ) (sources : List Source)
+    → 0 < count_slot index sources
+    → (i : ℕ) × (get_elem? sources i ≡ some (from_slot index))
+somewhere _ [] wrong = absurd (omega only wrong)
+somewhere index (first ∷ rest) some_do = elim (either_way (is_slot index first)) [
+  | inl here ↦ (0, ap some (is_that_slot index first here))
+  | inr later ↦ let it = somewhere index rest (grind_qf only (some_do, later)) in (suc it.0, it.1)
+]
+
+at_most_once : (index : ℕ) (sources : List Source)
+    → ((i j : ℕ)
+        → get_elem? sources i ≡ some (from_slot index)
+        → get_elem? sources j ≡ some (from_slot index)
+        → i ≡ j)
+    → count_slot index sources ≤ 1
+at_most_once _ [] _ = omega
+at_most_once index (first ∷ rest) differ = elim (either_way (is_slot index first)) [
+  | inl here ↦
+      let no_more : ¬ (0 < count_slot index rest) = λ more.
+        let it = somewhere index rest more in
+        omega only (differ 0 (suc it.0) (ap some (is_that_slot index first here)) it.1) in
+      grind_qf only (no_more, here)
+  | inr later ↦
+      grind_qf only
+        (later, at_most_once index rest λ i j a b. omega only (differ (suc i) (suc j) a b))
+]
+
+in_all : (it : Source) (steps : List Step) (lists : List (List Step))
+    → IsIn steps lists
+    → IsIn it (destinations steps)
+    → IsIn it (destinations (all_fields lists))
+in_all _ _ [] wrong _ = absurd wrong
+in_all it steps (first ∷ rest) (inl same) there =
+    in_either it first (all_fields rest)
+      (inl (subst (λ own. IsIn it (destinations own)) same there))
+in_all it steps (first ∷ rest) (inr later) there =
+    in_either it first (all_fields rest) (inr (in_all it steps rest later there))
+
+mod _ (declarations : Declarations) (a b : ℕ) (table : Table) (now : Progress) where
+  pub same_found : found_at declarations a table now ≡ found_at declarations b table now
+  same_found = fun_ext (elim [
+    | from_argument _ ↦ refl
+    | from_slot _ ↦ refl
+    | from_register _ ↦ refl
+    | a_scalar _ ↦ refl
+    | a_plain_type _ ↦ refl
+  ])
+
+  pub same_values : value_at declarations a table now ≡ value_at declarations b table now
+  same_values = λ i source. bind (same_found i source) as_value
+
+  pub same_result : (action : Action)
+      → ¬ (opcode_for action ≡ part_step)
+      → result_of declarations a table now action ≡ result_of declarations b table now action
+  same_result (taking_part _ _) wrong = absurd (wrong refl)
+  same_result (making_const _) _ = refl
+  same_result (applying item sources) _ =
+      λ i. bind (traverse (same_values i) sources) (same_applied item i)
+    where
+      same_applied :
+          (own : Item) → applied declarations a table now own ≡ applied declarations b table now own
+      same_applied = elim [
+        | type_item _ ↦ refl
+        | impl_item _ ↦ refl
+        | function_item _ ↦ refl
+        | scope_item _ ↦ refl
+        | startup_item _ ↦ refl
+      ]
+  same_result (applying_with_code id _ sources) _ = λ i.
+      bind (traverse (same_values i) sources) (applied declarations a table now (function_item id))
+  same_result (applying_witness source sources) _ = λ i.
+      bind (traverse (same_values i) sources)
+        λ more. bind (bind (same_values i source) (apply_witness more)) λ it. some (a_value it)
+  same_result (making_array element count) _ = λ i.
+      bind (same_values i element)
+        λ ty. bind (bind (same_values i count) as_const) λ n. some (a_value (array_of ty n))
+  same_result (making_simd lane count) _ = λ i.
+      bind (same_values i lane)
+        λ ty. bind (bind (same_values i count) as_const) λ n. some (a_value (simd_of ty n))
+  same_result (making_maybe_uninit inner) _ =
+      λ i. bind (same_values i inner) λ ty. some (a_value (maybe_uninit_of ty))
+  same_result (taking_argument source index) _ =
+      on (found_at declarations a table now source) refl (sym λ i. same_found i source)
+    where
+      on : (found : Option Found)
+          → found_at declarations a table now source ≡ found
+          → found_at declarations b table now source ≡ found
+          → result_of declarations a table now (taking_argument source index)
+            ≡ result_of declarations b table now (taking_argument source index)
+      on none first second = grind_qf only (first, second)
+      on (some (a_table _)) first second = grind_qf only (first, second)
+      on (some (a_method _ _ _)) first second = grind_qf only (first, second)
+      on (some (a_constant _ _)) first second = grind_qf only (first, second)
+      on (some (a_dyn _)) first second = grind_qf only (first, second)
+      on (some (an_offset _ _)) first second = grind_qf only (first, second)
+      on (some (a_field _ _)) first second = grind_qf only (first, second)
+  same_result (taking_constant source index) _ =
+      λ i. bind (same_values i source) λ witness. some (a_constant witness index)
+  same_result (taking_method source index sources) _ = λ i.
+      bind (same_values i source) λ witness.
+        bind (traverse (same_values i) sources) λ more. some (a_method witness index more)
+  same_result (making_vtable source) _ =
+      λ i. bind (same_values i source) λ witness. some (a_dyn witness)
+  same_result (finding_offset source path) _ =
+      λ i. bind (same_values i source) λ ty. some (an_offset ty path)
+  same_result (finding_field source path) _ =
+      λ i. bind (same_values i source) λ ty. some (a_field ty path)
+
+mod _ {executable : Executable} (linked : IsLinked executable) (table : Table) where
+  abbrev pub after_action : Progress → (destination : Source) → Action → Found → Progress
+  after_action now destination action found = assigned destination found (record now {
+    copies =
+        copies_by executable.program.declarations (depth_limit executable) table now action found
+        ++ now.copies;
+  })
+
+  pub record IsStepSlot (index : ℕ) : Type 0 where
+    pub has_position : HasPosition linked table (a_slot index)
+    pub has_role : role_of executable table (a_slot index) ≡ step_word index
+    pub if_global : is_global table ≡ true → 0 < index
+
+  abbrev pub CanPut : Source → Found → Type 0
+  CanPut (from_register index) _ = index < 32
+  CanPut (from_slot index) found =
+      IsStepSlot index
+      × (written_among executable table index (lists_for linked table) ≡ some found)
+  CanPut _ _ = ⊥
+
+  abbrev pub AreDeclared : List (Callee × FunctionId) → Type 0
+  AreDeclared copies =
+      (it : Callee × FunctionId) → IsIn it copies → IsIn it.1 (executable.copies it.0)
+
+  -- Each step's value may go in its destination.
+  abbrev pub Agrees : List Step → Progress → Type 0
+  Agrees [] _ = Unit
+  Agrees (assigns destination action ∷ rest) now =
+      (found : Found)
+      → result_of executable.program.declarations (depth_limit executable) table now action
+        ≡ some found
+      → CanPut destination found
+        × (opcode_for action ≡ with_code_step
+            → AreDeclared (
+                copies_by executable.program.declarations (depth_limit executable) table now action
+                  found
+                ++ now.copies))
+        × Agrees rest (after_action now destination action found)
+  Agrees (lays_out sources ∷ rest) now =
+      (next : Progress)
+      → after_step executable.program.declarations (depth_limit executable) table now
+          (lays_out sources)
+        ≡ some next
+      → Agrees rest next
+
+  abbrev pub Declares : List Step → Progress → Type 0
+  Declares steps now =
+      (all is_term steps ≡ true)
+      ⊎ ((count : ℕ) (later : Progress)
+          → after_steps executable.program.declarations (depth_limit executable) table
+              (take count steps) now
+            ≡ some later
+          → AreDeclared later.copies)
+
+  declares_rest : (first : Step) (rest : List Step) (now next : Progress)
+      → after_step executable.program.declarations (depth_limit executable) table now first
+        ≡ some next
+      → Declares (first ∷ rest) now
+      → Declares rest next
+  declares_rest _ _ _ _ _ (inl terms) = inl (grind_qf only terms)
+  declares_rest _ rest _ _ goes (inr each) = inr λ count later found. each (suc count) later (
+      ap
+        (λ it. bind it λ own.
+          after_steps executable.program.declarations (depth_limit executable) table
+            (take count rest) own)
+        goes
+      ∙ found)
+
+  pub term_opcode : (destination : Source) (action : Action)
+      → is_term (assigns destination action) ≡ true
+      → 0 < opcode_for action × opcode_for action ≤ part_step
+  term_opcode _ (applying _ _) _ = (omega, omega)
+  term_opcode _ (applying_witness _ _) _ = (omega, omega)
+  term_opcode _ (making_array _ _) _ = (omega, omega)
+  term_opcode _ (making_simd _ _) _ = (omega, omega)
+  term_opcode _ (making_maybe_uninit _) _ = (omega, omega)
+  term_opcode _ (making_const _) _ = (omega, omega)
+  term_opcode _ (taking_part _ _) _ = (omega, omega)
+  term_opcode _ (taking_argument _ _) wrong = absurd (cc only wrong)
+  term_opcode _ (taking_constant _ _) wrong = absurd (cc only wrong)
+  term_opcode _ (taking_method _ _ _) wrong = absurd (cc only wrong)
+  term_opcode _ (making_vtable _) wrong = absurd (cc only wrong)
+  term_opcode _ (finding_offset _ _) wrong = absurd (cc only wrong)
+  term_opcode _ (finding_field _ _) wrong = absurd (cc only wrong)
+  term_opcode _ (applying_with_code _ _ _) wrong = absurd (cc only wrong)
+
+  same_copies : (destination : Source) (found : Found) (now : Progress)
+      → (assigned destination found now).copies ≡ now.copies
+  same_copies = elim [
+    | from_argument _ ↦ λ _ _. refl
+    | from_slot _ ↦ λ _ _. refl
+    | from_register _ ↦ λ _ _. refl
+    | a_scalar _ ↦ λ _ _. refl
+    | a_plain_type _ ↦ λ _ _. refl
+  ]
+
+  pub written_in : (index : ℕ) (steps : List Step) (lists : List (List Step))
+      → IsIn steps lists
+      → count_slot index (destinations (all_fields lists)) ≤ 1
+      → count_slot index (destinations steps) ≤ count_slot index (destinations (all_fields lists))
+        × (0 < count_slot index (destinations steps)
+            → written_among executable table index lists
+              ≡ written_by executable table index steps no_progress)
+  written_in _ _ [] wrong _ = absurd wrong
+  written_in index steps (first ∷ rest) (inl same) _ =
+      (omega only (count_in_both index first (all_fields rest),
+          ap (λ own. count_slot index (destinations own)) same),
+        λ writes. grind_qf only (same, writes))
+  written_in index steps (first ∷ rest) (inr later) once =
+      let sum = count_in_both index first (all_fields rest) in
+      let others = written_in index steps rest later (omega only (sum, once)) in
+      (omega only (sum, others.0),
+        λ writes.
+          let not_first : count_slot index (destinations first) ≡ 0 =
+            omega only (sum, once, others.0, writes) in
+          grind_qf only (not_first, others.1 writes))
+
+  mod _ (low limit : ℕ)
+      (usable : (index : ℕ) → low ≤ index → index < limit → IsStepSlot index) where
+    abbrev AllFit : List Source → Type 0
+    AllFit sources =
+        (it : Source)
+        → IsIn it sources
+        → (index : ℕ) × (((it ≡ from_register index) × index < 32)
+            ⊎ ((it ≡ from_slot index) × low ≤ index × index < limit))
+
+    abbrev WritesOnce : List Step → Progress → Type 0
+    WritesOnce steps now =
+        (index : ℕ)
+        → count_slot index (destinations steps) ≤ 1
+          × (0 < count_slot index (destinations steps)
+              → written_among executable table index (lists_for linked table)
+                ≡ written_by executable table index steps now)
+
+    agrees_from : (steps : List Step) (now : Progress)
+        → AllFit (destinations steps)
+        → (low < limit → WritesOnce steps now)
+        → Declares steps now
+        → Agrees steps now
+    agrees_from [] _ _ _ _ = tt
+    agrees_from (lays_out sources ∷ rest) now fit once declares = λ next goes.
+        agrees_from rest next fit
+          (λ any index. ((once any index).0,
+            λ writes.
+              (once any index).1 writes
+              ∙ ap (λ it. bind it λ own. written_by executable table index rest own) goes))
+          (declares_rest (lays_out sources) rest now next goes declares)
+    agrees_from (assigns destination action ∷ rest) now fit once declares = λ found gives.
+        let next = after_action now destination action found in
+        let goes : after_step executable.program.declarations (depth_limit executable) table now
+              (assigns destination action)
+            ≡ some next =
+          ap (λ it. bind it λ own. some (after_action now destination action own)) gives in
+        let unfolds : (index : ℕ)
+            → written_by executable table index (assigns destination action ∷ rest) now
+              ≡ cond (eqb (count_slot index [ destination ]) 0)
+                  (written_by executable table index rest next) (next.slot index) =
+          λ index.
+            ap
+              (λ it. bind it λ (own : Progress).
+                cond (eqb (count_slot index [ destination ]) 0)
+                  (written_by executable table index rest own) (own.slot index))
+              goes in
+        let index = (fit destination (inl refl)).0 in
+        (elim (fit destination (inl refl)).1 [
+          | inl it ↦ subst⁻¹ (λ own. CanPut own found) it.0 it.1
+          | inr it ↦
+              let here : is_slot index destination ≡ true = ap (is_slot index) it.0 ∙ grind_qf in
+              let holds : next.slot index ≡ some found =
+                ap (λ own. (after_action now own action found).slot index) it.0 ∙ grind_qf in
+              subst⁻¹ (λ own. CanPut own found) it.0 (usable index it.1 it.2,
+                  (once (omega only (it.1, it.2)) index).1 (grind_qf only here)
+                    ∙ unfolds index
+                    ∙ grind_qf only (here, holds))
+        ],
+          λ with_code. elim declares [
+            | inl terms ↦
+                absurd
+                  (omega only ((term_opcode destination action (grind_qf only terms)).1, with_code))
+            | inr each ↦
+                subst AreDeclared
+                  (same_copies destination found (record now {
+                    copies =
+                        copies_by executable.program.declarations (depth_limit executable) table now
+                          action found
+                        ++ now.copies;
+                  }))
+                  (each 1 next (ap (λ it. bind it λ own. some own) goes))
+          ],
+          agrees_from rest next (λ it there. fit it (inr there))
+            (λ any index. (omega only (once any index).0,
+              λ writes.
+                let elsewhere : count_slot index [ destination ] ≡ 0 =
+                  omega only ((once any index).0, writes) in
+                (once any index).1 (omega only writes)
+                ∙ unfolds index
+                ∙ ap
+                    (λ n.
+                      cond (eqb n 0) (written_by executable table index rest next)
+                        (next.slot index))
+                    elsewhere))
+            (declares_rest (assigns destination action) rest now next goes declares))
+
+    pub agrees : (steps : List Step)
+        → IsIn steps (lists_for linked table)
+        → AreDestinations low limit (destinations (all_fields (lists_for linked table)))
+        → Declares steps no_progress
+        → Agrees steps no_progress
+    agrees steps is_own writes =
+        agrees_from steps no_progress
+          (λ it there. writes.fit it (in_all it steps (lists_for linked table) is_own there))
+          λ _ index.
+            let once =
+              at_most_once index (destinations (all_fields (lists_for linked table)))
+                λ i j. writes.differ i j index in
+            let it = written_in index steps (lists_for linked table) is_own once in
+            (omega only (once, it.0), it.1)

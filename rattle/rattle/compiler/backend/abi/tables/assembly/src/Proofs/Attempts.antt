@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The inside of an `attempt` follows the same rules as the code around it.
+--
+-- It can't write to the frames above it, and the cache only grows. So it can give up at any time.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleTableAssembly.Assembly use
+    Arithmetic, Label, Line, Source, add, arithmetic, call_procedure, compare_swap, divide,
+    immediate, jump, jump_to_abort, jump_unless, keep_larger, keep_low, label, load_built_in,
+    load_cache, load_cache_size, load_entry, load_limit, load_overflow, load_shared, load_target,
+    mask, memory_at, move, move_large, multiply, out_of_room, register, ret, scramble, shift_right,
+    store, subtract
+from RattleTableAssembly.Machine use
+    Activation, Calculates, Executes, IsCallers, IsFrame, IsWritable, Predicate, Registers, Rules,
+    Stack, Supplies, changed, scratch_at
+from RattleTableAssembly.Proofs.Frames use ComesBack
+from RattleTableAssembly.Proofs.Registers use changed-other
+from RattleTableRuntime.Meaning use InFunctionFrame, Memory, Postcondition
+from RattleTableRuntime.Protocol use Grows, IsCache
+from RattleTableRuntime.Runtime use trying
+from RattleTables.Stored use Tables
+from RattleTables.Table use word_at
+from RattleTables.View use Extends
+from std.Bool use Bool, true
+from std.Logic use inl, inr
+from std.Path use refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+mod _ (outer : Activation) (may_fail : Bool) (frame : ℕ) (base : Stack) (start : Tables) where
+  pub record IsInside (stack : Stack) (tables : Tables) : Type 0 where
+    pub keeps : (address : ℕ) → IsCallers outer frame address → stack address ≡ base address
+    pub keeps_frame : (index : ℕ)
+        → InFunctionFrame index
+        → stack (word_at (scratch_at outer) index) ≡ base (word_at (scratch_at outer) index)
+    pub is_cache : IsCache outer.caller.is_linked tables
+    pub extends : Extends start.view tables.view
+
+  abbrev pub inner : Activation
+  inner = record {
+    caller = trying outer.caller may_fail;
+    address_of = outer.address_of;
+    first_frame = frame;
+    handler = frame;
+    IsSafe =
+        λ address now stack tables. IsInside stack tables → outer.IsSafe address now stack tables;
+  }
+
+  growing : {stack : Stack} {old new : Tables}
+      → IsInside stack old
+      → Grows outer.caller.is_linked old new
+      → IsInside stack new
+  growing inside grows = record {
+    keeps = inside.keeps;
+    keeps_frame = inside.keeps_frame;
+    is_cache = grows.is_cache;
+    extends = record {
+      word = λ address n holds. grows.extends.word address n (inside.extends.word address n holds);
+      table_at = λ address table holds.
+          grows.extends.table_at address table (inside.extends.table_at address table holds);
+    };
+  }
+
+  writing : {stack : Stack} {tables : Tables}
+      → IsInside stack tables
+      → (address n : ℕ) → (0 < frame × IsFrame outer frame) × IsWritable inner address
+      → IsInside (changed stack address n) tables
+  writing {stack} inside address n under = record {
+    keeps = λ other above.
+        changed-other stack address n other (omega only (under, above)) ∙ inside.keeps other above;
+    keeps_frame = λ index within.
+        changed-other stack address n _ (omega only (under, within))
+        ∙ inside.keeps_frame index within;
+    is_cache = inside.is_cache;
+    extends = inside.extends;
+  }
+
+  abbrev pub StillInside : Predicate → Predicate
+  StillInside Next now stack tables = IsInside stack tables × Next now stack tables
+
+  mod _ (bounds : 0 < frame × IsFrame outer frame) where
+    supplies :
+        (source : Source) {Then Other : ℕ → Type 0} (now : Registers) (stack : Stack)
+        (tables : Tables)
+        → Supplies inner source Then now stack tables
+        → ((n : ℕ) → Then n → Other n)
+        → Supplies outer source Other now stack tables
+    supplies (register _) _ _ _ holds implies = implies _ holds
+    supplies (immediate n) _ _ _ holds implies = implies n holds
+    supplies (memory_at _ _) _ _ _ (address, n, points, there, holds) implies = (address, n, points,
+        elim there [ inl own ↦ inl (omega only (own.0, bounds), own.1) | inr fixed ↦ inr fixed ],
+        implies n holds)
+
+    calculates : (operator : Arithmetic) (a b : ℕ) (Then Other : ℕ → Type 0)
+        → Calculates inner operator a b Then
+        → ((n : ℕ) → Then n → Other n)
+        → Calculates outer operator a b Other
+    calculates add _ _ _ _ holds implies = implies _ holds
+    calculates multiply _ _ _ _ holds implies = implies _ holds
+    calculates subtract _ _ _ _ holds implies = (holds.0, implies _ holds.1)
+    calculates mask _ _ _ _ holds implies = (holds.0, implies _ holds.1)
+
+    pub stays_inside :
+        (labels : Label → ℕ) (line : Line) (Next : Predicate) (now : Registers) (stack : Stack)
+        (tables : Tables)
+        → IsInside stack tables
+        → Executes inner labels line Next now stack tables
+        → Executes outer labels line (StillInside Next) now stack tables
+    stays_inside _ (move to source) Next now stack tables inside holds =
+        supplies source {Then = λ n. Next (changed now to n) stack tables} now stack tables holds
+          λ _ next. (inside, next)
+    stays_inside _ (move_large _ _) Next now stack tables inside holds =
+        λ fits. (inside, holds fits)
+    stays_inside _ (store _ _ _) Next now stack tables inside holds = (holds.0,
+        (holds.1.0, omega only (holds.1.1, bounds), holds.1.2),
+        (writing inside holds.0 _ (bounds, holds.1.1), holds.2))
+    stays_inside _ (arithmetic operator to source) Next now stack tables inside holds =
+        let Then : ℕ → Type 0 = λ n. Next (changed now to n) stack tables in
+        supplies source {Then = λ b. Calculates inner operator (now to) b Then} now stack tables
+          holds
+          λ b given.
+            calculates operator (now to) b Then (λ n. IsInside stack tables × Then n) given
+              λ _ next. (inside, next)
+    stays_inside _ (shift_right _ _) Next now stack tables inside holds =
+        (holds.0, (inside, holds.1))
+    stays_inside _ (keep_low _ _) Next now stack tables inside holds = (holds.0, (inside, holds.1))
+    stays_inside _ (divide _) Next now stack tables inside holds = (holds.0, (inside, holds.1))
+    stays_inside _ (keep_larger _ _) Next now stack tables inside holds =
+        (holds.0, (inside, holds.1))
+    stays_inside _ (scramble _) Next now stack tables inside holds =
+        (holds.0, λ junk. (inside, holds.1 junk))
+    stays_inside _ (load_entry _ _) Next now stack tables inside holds =
+        (holds.0, holds.1, holds.2, holds.3, (inside, holds.4))
+    stays_inside _ (load_target _ _) Next now stack tables inside holds =
+        (holds.0, holds.1, holds.2, holds.3, (inside, holds.4))
+    stays_inside _ (load_built_in _) Next now stack tables inside holds = (inside, holds)
+    stays_inside _ (load_overflow _) Next now stack tables inside holds = (inside, holds)
+    stays_inside _ (load_cache _) Next now stack tables inside holds = (inside, holds)
+    stays_inside _ (load_cache_size _) Next now stack tables inside holds = (inside, holds)
+    stays_inside _ (load_limit _ _) Next now stack tables inside holds = (inside, holds)
+    stays_inside _ (label _) Next now stack tables inside holds = (inside, holds)
+    stays_inside _ (load_shared _ _) Next now stack tables inside holds = (holds.0, holds.1,
+        record {
+          is_inside = holds.2.is_inside;
+          goes_on = λ seen grows.
+              let (after, update, same, next) = holds.2.goes_on seen grows in
+              (after, update, same, λ fits. (growing (growing inside grows) update, next fits));
+        })
+    stays_inside _ (compare_swap _ _ _) Next now stack tables inside holds = (holds.0, holds.1,
+        holds.2,
+        record {
+          is_inside = holds.3.is_inside;
+          fails = λ seen grows differs fits.
+              (growing inside grows, holds.3.fails seen grows differs fits);
+          succeeds = λ seen grows same small.
+              let (after, update, written, next) = holds.3.succeeds seen grows same small in
+              (after, update, written, λ fits. (growing (growing inside grows) update, next fits));
+        })
+    stays_inside _ (jump_unless _ _ source _) Next now stack tables inside holds =
+        supplies source now stack tables holds
+          λ _ given. (given.0, λ passes. (inside, given.1 passes), λ fails. given.2 fails inside)
+    stays_inside _ (jump _) Next now stack tables inside holds = holds inside
+    stays_inside _ (call_procedure _) Next now stack tables inside holds = (holds.0,
+        (holds.1.0, omega only (holds.1.1, bounds)),
+        λ back junk returning.
+          holds.2 back junk
+            (λ later words after next still. returning later words after (still, next))
+            (writing inside holds.0 back (bounds, holds.1.1)))
+    stays_inside _ ret Next now stack tables inside holds =
+        (omega only (holds.0, bounds), holds.1 inside)
+    stays_inside _ jump_to_abort Next now stack tables inside holds =
+        absurd (omega only (holds.0, bounds))
+    stays_inside _ out_of_room Next now stack tables inside holds = holds
+
+    abbrev pub inner_rules :
+        Rules outer
+        → (Return : Postcondition)
+        → (may_fail ≡ true
+            → (after : Memory) → IsCache outer.caller.is_linked after.tables
+            → Extends start.view after.tables.view
+            → ((index : ℕ)
+                → InFunctionFrame index
+                → after.scratch_word index ≡ base (word_at (scratch_at outer) index))
+            → Return 0 after)
+        → ComesBack (record outer { handler = frame }) frame base Return
+        → Rules inner
+    inner_rules rules Return recovers comes_back = record {
+      IsAt = rules.IsAt;
+      binds = rules.binds;
+      only_if_trying = λ wrong. cc only wrong;
+      executes = λ labels line from to Next is_at rest now stack tables holds inside.
+          rules.executes labels line from to (StillInside Next) is_at
+            (λ later words after next. rest later words after next.1 next.0) now stack tables
+            (stays_inside labels line Next now stack tables inside holds);
+      recovers = λ _ fails. ((refl, bounds.1.1),
+          λ now stack tables facts inside.
+            let after : Memory = record {
+              tables = tables;
+              scratch_word = λ index. stack (word_at (scratch_at outer) index);
+            } in
+            subst⁻¹ (λ at. outer.IsSafe at now stack tables)
+              (inside.keeps frame (omega only bounds))
+              (comes_back after now stack
+                (subst⁻¹ (λ n. Return n after) facts.0
+                  (recovers fails after inside.is_cache inside.extends inside.keeps_frame))
+                (omega only facts) (λ _ _. refl) inside.keeps));
+      assumes = λ from now stack tables safe inside. rules.assumes from now stack tables λ sound.
+          safe
+            (record {
+              stack_fits = sound.stack_fits;
+              top_fits = omega only (sound.top_fits, bounds);
+              fixed_fits = sound.fixed_fits;
+            })
+            inside;
+    }

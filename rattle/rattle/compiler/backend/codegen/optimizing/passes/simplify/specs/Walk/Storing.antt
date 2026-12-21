@@ -1,0 +1,586 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a store and a copy of memory.rt leave, for the step of walk.rt that takes them.
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class, Label
+from Rattle.lanes_theory.specs.Lane use result
+from Rattle.machine.specs.Sizes use factor, width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use plain
+from Rattle.mid.specs.Meaning use Regs, address, base_of, effect, index_of, operand, test, write
+from Rattle.mid.types use
+    Addr, Base, BinOp, Func, Index, Inst, LaneOp, Lengths, Operand, Reg-Type as Reg
+from Rattle.mid_flow.types use dom-Dom as Dom
+from Rattle.simplify.specs.Renaming use ReadsRenamed, name_of
+from Rattle.simplify.specs.Rules.Addressing use AddrHas, AddrLive, AddrPremise
+from Rattle.simplify.specs.Walk.Between use
+    At, Forgot, LineIs, Moved, Point, Ready, Setting, Whole, block_at
+from Rattle.simplify.specs.Walk.Conditions use LiveTest, TestHas
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Table use DomAbove, Finds, IsIndexed, Tells, fact_of, row
+from Rattle.simplify.specs.Walk.Told use
+    Appended, Fixed, Has, Held, Knows, Live, Speaks, Stepped, Targeted, ToldAt, Valued, WalkOk,
+    dom_of, inst_word, no_reg, out_of, roles_of, table_of, values_of, widen
+from Rattle.simplify.specs.Walk.Told.Sides use Reads, Stands, both_of
+from Rattle.simplify.specs.Walk.Told.Tops use Ran, no_state
+from Rattle.simplify.specs.Walk.Values use KnownIs, known_at
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-lanes-sides-Sides as Sides,
+    walk-memory-chosen-Choice as Choice, walk-memory-patched-Found as Found,
+    walk-memory-patched-Patch as Patch, walk-memory-patched-Row as Row,
+    walk-memory-reach-Reach as Reach, walk-state-Dest as Dest, walk-state-Walk as Walk,
+    walk-tables-value_table-Entry as Entry, walk-tables-value_table-Key as Key,
+    walk-tables-value_table-Table as Table, walk-tables-values-Values as Values
+from Rattle.simplify_theory.specs.Uses use All, inputs
+from Rattle.walk_rules.specs.Lemmas.Addresses use Near, sum_of
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use Fits, known, mask_of
+from Rattle.walk_theory.specs.Defined use source_names
+from Rattle.walk_theory.specs.Facts use
+    AllHold, Fact, Holds, Meets, Names, current, loaded, named, within
+from Rattle.walk_theory.specs.Leaves use Under
+from Rattle.walk_theory.specs.Walked use NameFree
+from Rattle.wide_run.specs.Run use Floats, Mem, load
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from RattleLemmas.Integers use leb_by_signs
+from RattleLemmas.Widths use FitsSigned, bits, bytes, of_ℤ, w32, w64
+from RattleLemmas.Words use truncate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- the operand that a store may write in place of src: they agree in the width that is stored
+pub record StoredAs (fs : List Fact) (sc : ℕ → Bool) (w : Width) (src r : Operand) : Type 0 where
+  pub has : Has sc r
+  pub same : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+      → Under fs area ρ ρ' ε m
+      → truncate (width w) (operand ρ' r) ≡ truncate (width w) (operand ρ' src)
+
+-- What stands for the word that a store is given, and the lines that may come first. Under the
+-- facts of a later point both read the same in the width.
+pub record GivenFor (w w' : Walk) (wd : Width) (src r : Operand) : Type 0 where
+  pub ok : WalkOk w'
+  pub stepped : Stepped w w'
+  pub indexes : Live (out_of w') r
+  pub held :
+      (out_of w').full ≡ false
+      → (fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w
+      → Has sc src
+      → (g : Held fs sc w w') × Has (widen sc g.lines) r
+  pub same : (fs : List Fact) (sc : ℕ → Bool)
+      → Knows fs sc (out_of w') (values_of w')
+      → Has sc src
+      → Has sc r
+      → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Under fs area ρ ρ' ε m
+      → truncate (width wd) (operand ρ' r) ≡ truncate (width wd) (operand ρ' src)
+
+-- stored_part: for all facts told of the output and the values
+abbrev pub StoredPart : Func → Values → Width → Operand → Operand → Type 0
+StoredPart f v w src r =
+    Live f r
+    × ((fs : List Fact) (sc : ℕ → Bool) → Knows fs sc f v → Has sc src → StoredAs fs sc w src r)
+
+-- to_store: a store may write r in the place of a, for all facts told at w
+abbrev pub ToStore : Walk → Width → Operand → Operand → Type 0
+ToStore w u a r =
+    Live (out_of w) r
+    × ((fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w → Has sc a → StoredAs fs sc u a r)
+
+-- What store and copy write, read by the target's registers: they take the instruction already
+-- renamed, and the caller makes Writes of this and of its renaming.
+abbrev pub StoreLike : Width → Addr → Operand → List Fact → Inst → Type 0
+StoreLike w a v fs y =
+    (a' : Addr) × (v' : Operand) × (y ≡ Inst.Store w a' v')
+    × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+        → Under fs area ρ ρ' ε m
+        → (address area ρ' a ≡ address area ρ' a')
+          × (truncate (width w) (operand ρ' v) ≡ truncate (width w) (operand ρ' v')))
+
+abbrev pub CopyLike : Addr → Addr → ℕ → Bool → List Fact → Inst → Type 0
+CopyLike d s n p fs y =
+    (d' s' : Addr) × (y ≡ Inst.Copy d' s' n p)
+    × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+        → Under fs area ρ ρ' ε m
+        → (address area ρ' d ≡ address area ρ' d') × (address area ρ' s ≡ address area ρ' s'))
+
+-- a copy of a length in a register: where the length is known, the copy of that many bytes between
+-- the registers' addresses
+abbrev pub reg_at : Reg → Addr
+reg_at r = record { base = Base.Reg r; index = Index.None; disp = pos 0 }
+
+-- the same work, from the fewest bytes that were asked or that are known
+abbrev pub Raised : Values → Reg → Lengths → Lengths → Type 0
+Raised v c ws ws' =
+    (ws'.work ≡ ws.work)
+    × (ws'.most ≡ ws.most)
+    × ((ws'.least ≡ ws.least) ⊎ (ws'.least ≡ (known_at v c.id).lo))
+
+-- the same work, up to the most bytes that were asked or that are known
+abbrev pub Narrowed : Values → Reg → Lengths → Lengths → Type 0
+Narrowed v c ws ws' =
+    (ws'.work ≡ ws.work)
+    × (ws'.least ≡ ws.least)
+    × ((ws'.most ≡ ws.most) ⊎ (ws'.most ≡ (known_at v c.id).hi))
+
+abbrev pub ShortLike : Reg → Reg → Reg → Lengths → List Fact → Inst → Type 0
+ShortLike d a c ws fs y =
+    ((ws' : Lengths) × (y ≡ Inst.Bulk d a c ws')
+      × (ws'.work ≡ ws.work)
+      × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+          → Under fs area ρ ρ' ε m
+          → ws.least ≤ ρ' c.id
+          → ws'.least ≤ ρ' c.id)
+      × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+          → Under fs area ρ ρ' ε m
+          → ρ' c.id ≤ ws.most
+          → ρ' c.id ≤ ws'.most))
+    ⊎ ((k : ℕ) × CopyLike (reg_at d) (reg_at a) k false fs y
+        × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Under fs area ρ ρ' ε m → ρ' c.id ≡ k))
+
+-- the blocks, cases and register count stand
+pub record OutKept (f f' : Func) : Type 0 where
+  pub blocks : f'.blocks ≡ f.blocks
+  pub nregs : f'.nregs ≡ f.nregs
+  pub ncases : f'.ncases ≡ f.ncases
+  pub cases : f'.cases ≡ f.cases
+
+-- forget: memory has a new name, and all else stands
+pub record Forgets (w w' : Walk) : Type 0 where
+  pub new : Forgot w w'
+  pub home : w'.version.home ≡ w.block
+  pub source : w'.f ≡ w.f
+  pub analyses : w'.analyses ≡ w.analyses
+  pub stage : w'.stage ≡ w.stage
+  pub block : w'.block ≡ w.block
+  pub out : w'.out ≡ w.out
+  pub roles : w'.roles ≡ w.roles
+  pub t : w'.t ≡ w.t
+
+-- Two ranges that share no byte: the addresses differ in the displacement alone, by enough.
+abbrev pub Apart : Width → Addr → Width → Addr → Type 0
+Apart w a x b =
+    (a.base ≡ b.base)
+    × (a.index ≡ b.index)
+    × FitsSigned w32 a.disp
+    × FitsSigned w32 b.disp
+    × ((leb_by_signs (a.disp +ℤ pos (bytes (width w))) b.disp ≡ true)
+        ⊎ (leb_by_signs (b.disp +ℤ pos (bytes (width x))) a.disp ≡ true))
+
+-- the index holds what the values know of it
+abbrev pub IndexMeets : Values → Regs → Index → Type 0
+IndexMeets v ρ Index.None = Unit {0}
+IndexMeets v ρ (Index.Scaled r k) = Meets (k_of (known_at v r.id)) (ρ r.id)
+
+-- the access lies between the two distances, where its index holds what is known
+abbrev pub Reaches : Values → Width → Index → Option Reach → Type 0
+Reaches v w i Option.none = Unit {0}
+Reaches v w i (Option.some r) =
+    (r.from < 2 ^ 32)
+    × (r.to < 2 ^ 32)
+    × ((area : ℕ) (ρ : Regs)
+        → IndexMeets v ρ i
+        → (r.from ≤ index_of area ρ i) × (index_of area ρ i + bytes (width w) ≤ r.to))
+
+abbrev pub InOrder : ℤ → ℕ → ℤ → ℕ → Type 0
+InOrder d to e from =
+    FitsSigned w32 d × FitsSigned w32 e × (leb_by_signs (d +ℤ pos to) (e +ℤ pos from) ≡ true)
+
+-- where the indexes hold what is known, the two accesses share no byte
+abbrev pub StayApart : Values → Width → Addr → Width → Addr → Type 0
+StayApart v w a x b =
+    (area : ℕ) (ρ : Regs)
+    → IndexMeets v ρ a.index
+    → IndexMeets v ρ b.index
+    → address area ρ a + bytes (width w) < 2 ^ 64
+    → address area ρ b + bytes (width x) < 2 ^ 64
+    → (address area ρ b + bytes (width x) ≤ address area ρ a)
+      ⊎ (address area ρ a + bytes (width w) ≤ address area ρ b)
+
+-- A step that adds rows to the table alone. Each new row stands in this block, and meets good.
+pub record Lasted (w w' : Walk) (good : Entry → Type 0) : Type 0 where
+  pub fixed : Fixed w w'
+  pub out : out_of w' ≡ out_of w
+  pub values : values_of w' ≡ values_of w
+  pub roles : roles_of w' ≡ roles_of w
+  pub more : (table_of w).nentries ≤ (table_of w').nentries
+  pub kept : (i : ℕ) → i < (table_of w).nentries → row (table_of w') i ≡ row (table_of w) i
+  pub added : (i : ℕ)
+      → (table_of w).nentries ≤ i
+      → i < (table_of w').nentries
+      → ((row (table_of w') i).block ≡ w.block) × good (row (table_of w') i)
+
+-- a row of this version that says what a row of the version before says, of a range that the store
+-- did not touch
+pub record Copies (v : Values) (d : Dom) (b : Label) (before after : ℕ) (wd : Width) (at : Addr)
+    (old new : Entry) : Type 0 where
+  pub read : Width
+  pub addr : Addr
+  pub class : Class
+  pub from : old.key ≡ Key.Load read addr class before
+  pub to : new.key ≡ Key.Load read addr class after
+  pub value : new.value ≡ old.value
+  pub above : DomAbove d old.block b
+  pub apart : StayApart v wd at read addr
+
+abbrev pub CopiesRow : Walk → ℕ → Width → Addr → ℕ → Entry → Type 0
+CopiesRow w before wd at i e =
+    Copies (values_of w) (dom_of w) w.block before w.version.nth wd at (row (table_of w) i) e
+
+abbrev pub CopiesSome : Walk → ℕ → Width → Addr → Entry → Type 0
+CopiesSome w before wd at e = (i : ℕ) × (i < (table_of w).nentries) × CopiesRow w before wd at i e
+
+-- a row of this version that holds the stored word, which fits the width
+abbrev pub WordRow : Walk → Width → Addr → Operand → Entry → Type 0
+WordRow w wd at o e =
+    (c : Class) × (k : Known) × (e.key ≡ Key.Load wd at c w.version.nth)
+    × (e.value ≡ o)
+    × KnownIs k (values_of w) o
+    × Fits (width wd) (k_of k)
+
+-- What a load of the word o gives: the operand r, which agrees with o in the width, from held
+-- lines.
+pub record AsLoaded (w w' : Walk) (wd : Width) (o r : Operand) : Type 0 where
+  pub ok : WalkOk w'
+  pub stepped : Stepped w w'
+  pub indexes : Live (out_of w') r
+  pub held : (whole : (out_of w').full ≡ false) (fs : List Fact) (sc : ℕ → Bool)
+      → ToldAt fs sc w
+      → Has sc o
+      → Held fs sc w w'
+  pub has :
+      (whole : (out_of w').full ≡ false) (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w)
+      (pre : Has sc o)
+      → Has (widen sc (held whole fs sc told pre).lines) r
+  pub same :
+      (whole : (out_of w').full ≡ false) (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w)
+      (pre : Has sc o) (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+      → Under ((held whole fs sc told pre).facts ++ fs) area ρ ρ' ε m
+      → truncate (width wd) (operand ρ' r) ≡ truncate (width wd) (operand ρ' o)
+
+-- What a new row comes to: a load of the new version, which the store y leaves true.
+pub record Lasts (fs : List Fact) (sc : ℕ → Bool) (old n : ℕ) (y : Inst) (e : Entry) : Type 0 where
+  pub read : Width
+  pub addr : Addr
+  pub class : Class
+  pub key : e.key ≡ Key.Load read addr class n
+  pub speaks : Speaks sc (loaded n e.value read addr)
+  pub has : Has sc e.value
+  pub fits : Tells fs (within e.value (known 0 (mask_of (width read)) 0))
+  pub holds : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m m' : Mem)
+      → Under (current old ∷ fs) area ρ ρ' ε m
+      → effect area ρ' m y ≡ some (write m')
+      → Holds area ρ ρ' (named ε n m') m' (loaded n e.value read addr)
+
+-- what k rows from row i say
+abbrev pub row_facts : Table → ℕ → ℕ → List Fact
+row_facts t i zero = []
+row_facts t i (suc k) = fact_of (row t i).key (row t i).value ∷ row_facts t (suc i) k
+
+-- The source's x became the held lines, then y, and memory has a new name.
+pub record Stored (keep : ℕ → Type 0) (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk)
+    (like : List Fact → Inst → Type 0) : Type 0 where
+  pub mid : Walk
+  pub held : Held fs sc w mid
+  pub y : Inst
+  pub moved : Moved keep sc w w' (held.lines ++ plain y ∷ [])
+  pub appended : Appended (out_of w) (out_of w') (held.lines ++ plain y ∷ [])
+  pub forgot : Forgot mid w'
+  pub more : w.versions < w'.versions
+  pub roles : roles_of w' ≡ roles_of mid
+  pub home : w'.version.home ≡ w.block
+  pub alike : like (current w.version.nth ∷ held.facts ++ fs) y
+  -- what the rows of the new version say, which the store leaves true
+  pub new : List Fact
+  pub lasting : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m m' : Mem)
+      → Under (current w.version.nth ∷ held.facts ++ fs) area ρ ρ' ε m
+      → effect area ρ' m y ≡ some (write m')
+      → AllHold area ρ ρ' (named ε w'.version.nth m') m' new
+  pub sourceless : All (λ f. source_names f ≡ []) new
+  pub named : All (λ f. (x : ℕ) → w'.versions < x → NameFree x f) new
+  pub told : ToldAt (new ++ (held.facts ++ fs)) (widen sc held.lines) w'
+
+-- copy and bulk: for all facts told of the first walk
+abbrev pub Stores : Walk → Walk → ((ℕ → Bool) → Type 0) → (List Fact → Inst → Type 0) → Type 0
+Stores w w' has like =
+    (out_of w').full ≡ false
+    → (fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w
+    → has sc
+    → Stored (λ r. Unit {0}) fs sc w w' like
+
+abbrev pub ShortHas : Reg → Reg → Reg → (ℕ → Bool) → Type 0
+ShortHas d a c sc = Has sc (Operand.Reg d) × Has sc (Operand.Reg a) × Has sc (Operand.Reg c)
+
+-- The word lies there already: the held lines stand for the store y, which would leave memory as it
+-- is.
+pub record AlreadyThere (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk)
+    (like : List Fact → Inst → Type 0) : Type 0 where
+  pub held : Held fs sc w w'
+  pub stepped : Stepped w w'
+  pub y : Inst
+  pub alike : like (current w.version.nth ∷ held.facts ++ fs) y
+  pub there : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m m' : Mem)
+      → Under (current w.version.nth ∷ held.facts ++ fs) area ρ ρ' ε m
+      → effect area ρ' m y ≡ some (write m')
+      → m' ≡ m
+
+-- store: it writes, or the word lies there already
+abbrev pub StoresAnew : Walk → Walk → ((ℕ → Bool) → Type 0) → (List Fact → Inst → Type 0) → Type 0
+StoresAnew w w' has like =
+    (out_of w').full ≡ false
+    → (fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w
+    → has sc
+    → Stored (λ r. Unit {0}) fs sc w w' like ⊎ AlreadyThere fs sc w w' like
+
+abbrev pub StoreHas : Addr → Operand → (ℕ → Bool) → Type 0
+StoreHas a v sc = AddrHas sc a × Has sc v
+
+abbrev pub CopyHas : Addr → Addr → (ℕ → Bool) → Type 0
+CopyHas d s sc = AddrHas sc d × AddrHas sc s
+
+-- One arm of rewrite: the arm takes the instruction after with_reads_renamed, and the source's x is
+-- a line of the block.
+abbrev pub RewritesAs : Walk → Walk → Inst → Type 0
+RewritesAs w w' read =
+    (S : Setting) (i k : ℕ) (g : Point) (x : Inst) (o : Func)
+    → Ready S
+    → i < S.a.graph.norder
+    → At S i k w g
+    → LineIs S (block_at S i) k x
+    → ReadsRenamed (name_of (values_of w).names) S.f o (out_of w) x read
+    → Whole w'
+    → (g' : Point) × At S i (k + 1) w' g'
+
+-- ---- a number that the memory holds, stored whole or in parts
+-- the load gives n, where the tables of w are told
+abbrev pub Loads : Walk → Width → Addr → ℕ → Type 0
+Loads w u a n =
+    (fs : List Fact) (sc : ℕ → Bool)
+    → ToldAt fs sc w
+    → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+    → Under (current w.version.nth ∷ fs) area ρ ρ' ε m
+    → (address area ρ' a + bytes (width u) < 2 ^ 64)
+      × (load m (bytes (width u)) (address area ρ' a) ≡ some n)
+
+abbrev pub NumberIs : Walk → Width → Addr → Option ℕ → Type 0
+NumberIs w u a Option.none = Unit {0}
+NumberIs w u a (Option.some n) = (n < 2 ^ bits (width u)) × Loads w u a n
+
+-- two of h make w
+abbrev pub HalfIs : Width → Option Width → Type 0
+HalfIs w Option.none = Unit {0}
+HalfIs w (Option.some h) =
+    (bytes (width w) ≡ bytes (width h) + bytes (width h))
+    × (bits (width w) ≡ bits (width h) + bits (width h))
+    × (bits (width h) ≤ 32)
+
+-- the address of the upper of two halves of width h
+abbrev pub UpperIs : Width → Addr → Option Addr → Type 0
+UpperIs h a Option.none = Unit {0}
+UpperIs h a (Option.some up) =
+    (up.base ≡ a.base)
+    × (up.index ≡ a.index)
+    × Near (of_ℤ w64 up.disp) (of_ℤ w64 a.disp + bytes (width h))
+
+-- ---- a word of lanes that a store changes
+abbrev pub kept_mask : ℕ → Width → ℕ
+kept_mask by wd = 2 ^ 64 - 1 - (2 ^ bits (width wd) - 1) * 2 ^ (8 * by)
+
+-- the word x with the part v in the width at byte by
+abbrev pub spliced : ℕ → Width → ℕ → ℕ → ℕ
+spliced by wd x v = bit_or (bit_and x (kept_mask by wd)) (v * 2 ^ (8 * by))
+
+-- a load of the word: no row holds it whole in the register, and the lines make it
+abbrev pub Assembled : Walk → Walk → Reg → Addr → Option Operand → Type 0
+Assembled w w' dst a Option.none = w' ≡ w
+Assembled w w' dst a (Option.some r) =
+    Valued w w' (Dest.Reg dst) (AddrPremise a) (inst_word (Inst.Load Width.W64 no_reg a)) r
+
+abbrev pub OffsetIs : Addr → ℕ → Option Addr → Type 0
+OffsetIs a by Option.none = Unit {0}
+OffsetIs a by (Option.some b) =
+    (b.base ≡ a.base) × (b.index ≡ a.index) × Near (of_ℤ w64 b.disp) (of_ℤ w64 a.disp + by)
+
+-- the low word first
+abbrev pub Ordered : Bool → Operand → Operand → Sides → Type 0
+Ordered true own other s = (s.own ≡ own) × (s.mate ≡ other)
+Ordered false own other s = (s.own ≡ other) × (s.mate ≡ own)
+
+-- the part in a register of lanes
+abbrev pub InVector : Walk → Walk → Operand → Operand → Type 0
+InVector w w' part r = Stands w w' (Reads [ part ]) [ r ] λ τ m. operand τ r ≡ operand τ part
+
+-- the part at its place
+abbrev pub Placed : Walk → Walk → Operand → ℕ → Operand → Type 0
+Placed w w' part by r =
+    Stands w w' (Reads [ part ]) [ r ]
+      λ τ m. operand τ part * 2 ^ (8 * by) < 2 ^ 64 → operand τ r ≡ operand τ part * 2 ^ (8 * by)
+
+abbrev pub word_and : Floats → ℕ → ℕ → ℕ
+word_and φ a b = result φ (LaneOp.Each BinOp.And) Width.W64 a b
+
+abbrev pub word_or : Floats → ℕ → ℕ → ℕ
+word_or φ a b = result φ (LaneOp.Each BinOp.Or) Width.W64 a b
+
+-- each word, cleared by its mask, with its part
+abbrev pub TwoWords : Walk → Walk → Sides → Sides → Sides → Sides → Type 0
+TwoWords w w' a b c r = Stands w w' (Reads (both_of a ++ both_of b ++ both_of c)) (both_of r) λ τ m.
+    (operand τ r.own
+      ≡ word_or m.space.floats (word_and m.space.floats (operand τ a.own) (operand τ b.own))
+          (operand τ c.own))
+    × (operand τ r.mate
+        ≡ word_or m.space.floats (word_and m.space.floats (operand τ a.mate) (operand τ b.mate))
+            (operand τ c.mate))
+
+-- the two words of a register of lanes
+abbrev pub Mates : Addr → Addr → Type 0
+Mates a b =
+    (b.base ≡ a.base)
+    × (b.index ≡ a.index)
+    × (Near (of_ℤ w64 b.disp) (of_ℤ w64 a.disp + 8) ⊎ Near (of_ℤ w64 a.disp) (of_ℤ w64 b.disp + 8))
+
+abbrev pub BesideIs : Addr → Option Addr → Type 0
+BesideIs a Option.none = Unit {0}
+BesideIs a (Option.some b) = Mates a b
+
+abbrev pub FoundBeside : Walk → Addr → Option Found → Type 0
+FoundBeside w a Option.none = Unit {0}
+FoundBeside w a (Option.some f) =
+    Finds (dom_of w) (table_of w) (Key.Load Width.W64 f.at Class.Float w.version.nth) w.block
+      (Option.some f.word)
+    × Mates a f.at
+
+-- what the patch says of the word beside
+abbrev pub MateOf : Walk → Row → Option Row → Type 0
+MateOf w own Option.none = Unit {0}
+MateOf w own (Option.some b) =
+    Finds (dom_of w) (table_of w) (Key.Load Width.W64 b.at Class.Float w.version.nth) w.block
+      (Option.some b.old)
+    × Mates own.at b.at
+
+-- the rows that a store's patch finds
+pub record Patches (w : Walk) (wd : Width) (a : Addr) (part : Operand) (p : Patch) : Type 0 where
+  pub by : ℕ
+  pub room : by + bytes (width wd) ≤ 8
+  pub base : p.own.at.base ≡ a.base
+  pub index : p.own.at.index ≡ a.index
+  pub near : Near (of_ℤ w64 a.disp) (of_ℤ w64 p.own.at.disp + by)
+  pub found :
+      Finds
+        (dom_of w)
+        (table_of w)
+        (Key.Load Width.W64 p.own.at Class.Float w.version.nth)
+        w.block
+        (Option.some p.own.old)
+  pub k : Known
+  pub known : KnownIs k (values_of w) part
+  pub fits : Fits (width wd) (k_of k)
+  pub mate : MateOf w p.own p.beside
+
+abbrev pub rows_beside : Operand → Option Row → List Operand
+rows_beside o Option.none = [ o ]
+rows_beside o (Option.some b) = [ o, b.value ]
+
+abbrev pub rows_of : Patch → List Operand
+rows_of p = rows_beside p.own.value p.beside
+
+abbrev pub SaysBeside : Option Row → Regs → Type 0
+SaysBeside Option.none τ = Unit {0}
+SaysBeside (Option.some b) τ = operand τ b.old < 2 ^ 64 → operand τ b.value ≡ operand τ b.old
+
+-- what the lines leave, where the old words are words and the part fits
+abbrev pub PatchSays : ℕ → Width → Operand → Patch → Regs → Type 0
+PatchSays by wd part p τ =
+    (operand τ p.own.old < 2 ^ 64
+      → operand τ part < 2 ^ bits (width wd)
+      → operand τ p.own.value ≡ spliced by wd (operand τ p.own.old) (operand τ part))
+    × SaysBeside p.beside τ
+
+abbrev pub Prepared : Walk → Walk → Width → Addr → Operand → Option Patch → Type 0
+Prepared w w' wd a part Option.none = Stands w w' (Reads [ part ]) [] λ τ m. Unit {0}
+Prepared w w' wd a part (Option.some p) =
+    (i : Patches w wd a part p) × Stands w w' (Reads [ part ]) (rows_of p)
+      λ τ m. PatchSays i.by wd part p τ
+
+abbrev pub BesideIndexed : Option Row → Type 0
+BesideIndexed Option.none = Unit {0}
+BesideIndexed (Option.some b) = IsIndexed b.at.index
+
+abbrev pub PatchLive : Walk → Option Patch → Type 0
+PatchLive w Option.none = Unit {0}
+PatchLive w (Option.some p) =
+    All (Live (out_of w)) (rows_of p) × IsIndexed p.own.at.index × BesideIndexed p.beside
+
+-- a row of the patch, of this version
+abbrev pub IsRow : Walk → Row → Entry → Type 0
+IsRow w r e = (e.key ≡ Key.Load Width.W64 r.at Class.Float w.version.nth) × (e.value ≡ r.value)
+
+abbrev pub BesideRow : Walk → Option Row → Entry → Type 0
+BesideRow w Option.none e = ⊥
+BesideRow w (Option.some b) e = IsRow w b e
+
+abbrev pub PatchRow : Walk → Option Patch → Entry → Type 0
+PatchRow w Option.none e = ⊥
+PatchRow w (Option.some p) e = IsRow w p.own e ⊎ BesideRow w p.beside e
+
+-- ---- a load from a place that a select picks
+abbrev pub slot_in : ℕ → Regs → Index → Base → ℕ
+slot_in area ρ (Index.Scaled r k) b = ρ r.id
+slot_in area ρ Index.None b = base_of area ρ b
+
+-- what the index of the address holds, or its base where it has none
+abbrev pub slot_of : ℕ → Regs → Addr → ℕ
+slot_of area ρ a = slot_in area ρ a.index a.base
+
+abbrev pub sum_in : ℕ → Regs → Index → Base → ℕ → ℕ → ℕ
+sum_in area ρ (Index.Scaled r k) b d n = base_of area ρ b + n * factor k + d
+sum_in area ρ Index.None b d n = n + 0 + d
+
+-- the sum of the address with n in that place
+abbrev pub sum_with : ℕ → Regs → Addr → ℕ → ℕ
+sum_with area ρ a n = sum_in area ρ a.index a.base (of_ℤ w64 a.disp) n
+
+-- the select wrote that place
+abbrev pub PicksPlace : Func → Values → Addr → Option Choice → Type 0
+PicksPlace out v at Option.none = Unit {0}
+PicksPlace out v at (Option.some c) =
+    LiveTest out c.test
+    × Live out c.yes
+    × Live out c.no
+    × ((fs : List Fact) (sc : ℕ → Bool)
+        → Knows fs sc out v
+        → AddrHas sc at
+        → TestHas sc c.test
+          × Has sc c.yes
+          × Has sc c.no
+          × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+              → Under fs area ρ ρ' ε m
+              → slot_of area ρ' at ≡ cond (test ρ' c.test) (operand ρ' c.yes) (operand ρ' c.no)))
+
+-- the lines leave the second address, with the side's word in that place of the first
+pub record PlaceWith (w w' : Walk) (at : Addr) (side : Operand) (b : Addr) : Type 0 where
+  pub ok : WalkOk w'
+  pub stepped : Stepped w w'
+  pub indexes : AddrLive (out_of w') b
+  pub gave :
+      (out_of w').full ≡ false
+      → (fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w
+      → AddrHas sc at
+      → Has sc side
+      → (G : Held fs sc w w') × AddrHas (widen sc G.lines) b
+        × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+            → Under (current w.version.nth ∷ G.facts ++ fs) area ρ ρ' ε m
+            → Near (sum_of area ρ' b) (sum_with area ρ' at (operand ρ' side)))
+
+-- a register for the select, or nothing done
+abbrev pub TargetOf : Walk → Walk → Option Reg → Type 0
+TargetOf w w' Option.none = w' ≡ w
+TargetOf w w' (Option.some r) = WalkOk w' × Targeted w w' Dest.Fresh r × (r.id < (out_of w').nregs)
+
+-- what chosen::load leaves: lines that only ran, or the load's word
+abbrev pub LoadsChosen : Walk → Walk → Width → Addr → Option Operand → Type 0
+LoadsChosen w w' width at Option.none =
+    Ran w w' (AddrPremise at) (inputs (Inst.Lea no_reg at)) no_state
+LoadsChosen w w' width at (Option.some r) =
+    Valued w w' Dest.Fresh (AddrPremise at) (inst_word (Inst.Load width no_reg at)) r

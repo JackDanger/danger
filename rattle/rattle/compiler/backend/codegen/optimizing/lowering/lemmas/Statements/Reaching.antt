@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that load or store a local's own registers.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use line_of, plain
+from Rattle.mid.specs.Meaning use Effect, Regs, effect, operand
+from Rattle.mid.types use Addr, Func, Inst, Operand as Word, Reg-Type as Reg
+from Rattle.to_mid.specs.Internal.Code use Instructions, Writes
+from Rattle.to_mid.specs.Internal.Moves use Allows, CanRead, Moves, Nowhere, mentions
+from Rattle.to_mid.specs.Internal.Places use Addresses, is_based, loading, size_for
+from Rattle.to_mid.specs.Internal.Places.Accesses use FindsVariant, only, tag_address
+from Rattle.to_mid.specs.Internal.Places.Tags use Bounds, Decodes, IsTag, IsVariant
+from Rattle.to_mid.specs.Internal.Temporaries use World, address_in, count
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use always, in_any_area, then_when
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    moves_by_computing, moves_less, moves_once, moves_then
+from Rattle.to_mid.specs.Lemmas.Moving.Values use mentions_earlier, same_address
+from Rattle.to_mid.types use builder-Builder as Builder, value-Piece as Piece
+from Rattle.wide_run.specs.Run use Bytes, Mem, load, perm_of, store
+from RattleLemmas.Memory use Permission, allowed, can_read, load_bytes, update
+from RattleLemmas.Proofs.Memory use allowed_of_each, update_other, update_same
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from native.Bool use ltb
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option as prelude-Option, none as None, some, some as Some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ## One instruction
+
+is_allowed : (can : Permission → Bool) (memory : Mem) (start size : ℕ)
+    → Allows can memory start size
+    → (ltb (start + size) (2 ^ 64) ≡ true) × (allowed can (perm_of memory) size start ≡ true)
+is_allowed can memory start size allows = (grind_qf only allows.0,
+    true_of_Passes _
+      (allowed_of_each can (perm_of memory) size start λ i inside. rw (allows.1 i inside) tt))
+
+kept_by : (regs other : Regs) (it : Addr)
+    → is_based it ≡ true
+    → ((register : ℕ) → mentions it register ≡ true → other register ≡ regs register)
+    → address_in other it ≡ address_in regs it
+kept_by regs other it has_base same =
+    sym (in_any_area 0 other it has_base)
+    ∙ same_address 0 regs other it same
+    ∙ in_any_area 0 regs it has_base
+
+mod _ {old new : Builder} (writes : List Piece → ℕ → Bool) (May : World → Regs → ℕ → Type 0)
+    (Needs : World → Regs → Type 0) where
+  pub moves_setting : (instruction : Inst) (own : Reg) (value : World → Regs → ℕ)
+      → Writes old new (Instructions [ instruction ])
+      → ((func : Func) → line_of func instruction ≡ plain instruction)
+      → ((table : List Piece) → writes table own.id ≡ true)
+      → ((world : World) (regs : Regs)
+          → Needs world regs
+          → effect world.area regs world.memory instruction
+            ≡ some (Effect.set own.id (value world regs)))
+      → Moves old new writes May Needs λ world regs new_regs new_bytes.
+        (new_bytes ≡ world.memory.at) × (new_regs ≡ update regs own.id (value world regs))
+  moves_setting instruction own value written is_plain may sets =
+      moves_once instruction writes May Needs _ written is_plain λ world regs are_bytes needs.
+        rw (sets world regs needs)
+          (record {
+            registers = λ register _ spared.
+                update_other regs own.id _ register
+                  λ same. grind_qf only (same, spared, may world.pieces);
+            memory = λ _. inl refl;
+            are_bytes = are_bytes;
+          },
+            (refl, refl))
+
+  pub moves_loading : (own : Reg) (w : prelude-Option Width) (from : Addr)
+      → Writes old new (Instructions [ loading own w from ])
+      → ((table : List Piece) → writes table own.id ≡ true)
+      → ((world : World) (regs : Regs)
+          → Needs world regs
+          → (is_based from ≡ true) × CanRead world (address_in regs from) (size_for w))
+      → Moves old new writes May Needs λ world regs new_regs new_bytes.
+        (new_bytes ≡ world.memory.at)
+        × (new_regs ≡ update regs own.id
+              (load_bytes world.memory.at (size_for w) (address_in regs from)))
+  unfolding effect load load_bytes
+  moves_loading own None from written may _ =
+      moves_setting (Inst.Move own (Word.Imm 0)) own (λ _ _. 0) written (λ _. refl) may
+        λ _ _ _. refl
+  moves_loading own (Some w) from written may can =
+      moves_setting (Inst.Load w own from) own
+        (λ world regs. load_bytes world.memory.at (size_for (Some w)) (address_in regs from))
+        written (λ _. refl) may
+        λ world regs needs.
+          let (has_base, may_read) = can world regs needs in
+          let allows = is_allowed can_read world.memory _ _ may_read in
+          rw (in_any_area world.area regs from has_base, allows.0, allows.1)
+
+-- ## Tags
+
+pub finds_variant :
+    {old located loaded decoded bounded new : Builder} (own : Reg) (shape : Shape)
+    (start address : Addr) (w : prelude-Option Width) (found : Word)
+    → size_for w ≡ shape.tag.size
+    → (is_based start ≡ true
+        → Addresses old located address λ regs. address_in regs start + shape.tag.offset)
+    → Writes located loaded (Instructions [ loading own w address ])
+    → Decodes loaded decoded shape (256 ^ size_for w) (Word.Reg own) found
+    → Bounds decoded bounded shape found
+    → Writes bounded new (Instructions [ Inst.Move own found ])
+    → FindsVariant old new own shape start
+unfolding effect
+finds_variant {old} {located} {loaded} own shape start address w found has_size locates loads
+      decodes bounds sets (has_base, is_earlier) =
+    let size = shape.tag.size in
+    let tag = λ (world : World) (regs : Regs).
+      load_bytes world.memory.at size (tag_address regs shape start) in
+    let Same =
+      λ (Then : World → (regs last : Regs) → Type 0) (world : World) (regs last : Regs)
+          (bytes : Bytes).
+        (bytes ≡ world.memory.at) × Then world regs last in
+    let (is_at_register, computes) = locates has_base in
+    let advancing = moves_by_computing (always _ computes) (only own) Nowhere in
+    let bound = 256 ^ size_for w in
+    let both =
+      then_when (λ _ regs. IsTag shape bound (regs own.id))
+        (λ _ regs. IsVariant shape bound (regs own.id) (operand regs found)) (always _ decodes)
+        bounds
+        (λ _ regs (fit, small, variant, is).
+          (tt, λ decoded. (regs own.id, rw (decoded variant fit small is) is)))
+        λ _ _ decoded _. decoded in
+    let decoding = moves_by_computing both (only own) Nowhere in
+    let loading =
+      moves_loading (only own) Nowhere
+        (λ world regs. CanRead world (address_in regs address) (size_for w)) own w address loads
+        (λ _. grind_qf) λ _ _ needs. (is_at_register, needs) in
+    let setting =
+      moves_setting (only own) Nowhere (λ _ _. Unit) (Inst.Move own found) own
+        (λ _ regs. operand regs found) sets (λ _. refl) (λ _. grind_qf) λ _ _ _. refl in
+    let first =
+      moves_less (only own) Nowhere
+        (λ world regs.
+          CanRead world (tag_address regs shape start) size
+          × IsTag shape (256 ^ size) (tag world regs)
+          × (own.id < count old))
+        (Same λ _ regs last. address_in last address ≡ tag_address regs shape start) advancing
+        λ _ regs _ _. (λ _ _ _. tt, λ _ same. same, λ _ never. never,
+          λ last _ _ (same, keeps, is_moved).
+            let kept = kept_by regs last start has_base λ register used.
+              keeps register (inl (mentions_earlier (count old) start register is_earlier used)) in
+            (same, rw (is_moved, kept))) in
+    let second =
+      moves_then (Same λ world regs last. last own.id ≡ tag world regs) first loading
+        λ _ _ later _ _ can _ (same, is_at). record {
+          needs = rw (same, is_at, has_size) can.0;
+          may = λ _ never. never;
+          gives = λ _ _ _ (still, is_set).
+              (still ∙ same, rw (is_set, same, is_at, has_size) (update_same later own.id _));
+        } in
+    let third =
+      moves_then
+        (Same λ world regs last.
+          own.id < count old → IsVariant shape (256 ^ size) (tag world regs) (operand last found))
+        second decoding
+        λ _ _ _ _ _ (_, is_tag, known) _ (same, has). record {
+          needs = λ _ keeps _.
+              let later : own.id < count loaded =
+                omega only (known, advancing.advances.registers, loading.advances.registers) in
+              rw (keeps own.id (inl later) ∙ has, has_size) is_tag;
+          may = λ _ never. never;
+          gives = λ _ _ _ (still, keeps, decoded). (still ∙ same,
+              λ exists.
+                let later : own.id < count loaded =
+                  omega only (exists, advancing.advances.registers, loading.advances.registers) in
+                rw (keeps own.id (inl later) ∙ has, has_size) at decoded);
+        } in
+    moves_then _ third setting λ _ _ later _ _ _ _ (same, is_found). record {
+      needs = tt;
+      may = λ _ never. never;
+      gives =
+          λ _ _ _ (still, is_set). (still ∙ same, rw (is_set, update_same later own.id _) is_found);
+    }

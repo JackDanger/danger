@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two programs that take different numbers of steps between the states that go together.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, calls, copies, goes, halts, move, reads, returns, writes
+from Rattle.flat_ir.specs.Program use Placement, Program
+from Rattle.flat_rules.specs.Lemmas.Moving use slides_then
+from Rattle.flat_rules.specs.Lemmas.Sound use After
+from Rattle.flat_rules.specs.Lemmas.Stepping use Changes, Makes
+from Rattle.flat_rules.specs.Lockstep use Follows, Together, both_move, source_goes, source_halts
+from Rattle.flat_stages.specs.Building use Slides, stays, steps
+from native.List use length
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+mod _ (program : Program) (placement : Placement) (symbol : ℕ → ℕ) (now : State) where
+  abbrev pub Comes : State → Type 0
+  Comes later = Changes program placement symbol now later ⊎ (later.position ≡ length program.ops)
+
+  pub what_comes : (own : Move) → Makes program placement symbol now own → After own Comes
+  what_comes (goes _) makes = λ junk. inl (makes junk)
+  what_comes (reads _ _ _) makes = λ bits later found. inl (makes bits later found)
+  what_comes (writes _ _ _ _) makes = inl makes
+  what_comes (copies _ _ _ _) makes = inl makes
+  what_comes (calls _ _ _) makes =
+      λ results. elim (makes results) [ inl gave_up ↦ inr gave_up.1 | inr changes ↦ inl changes ]
+  what_comes _ _ = tt
+
+pub after_both : {First Second : State → Type 0} (own : Move)
+    → After own First
+    → After own Second
+    → After own λ later. First later × Second later
+after_both (goes _) one other = λ junk. (one junk, other junk)
+after_both (reads _ _ _) one other =
+    λ bits later found. (one bits later found, other bits later found)
+after_both (writes _ _ _ _) one other = (one, other)
+after_both (copies _ _ _ _) one other = (one, other)
+after_both (calls _ _ _) one other = λ results. (one results, other results)
+after_both _ _ _ = tt
+
+mod _ (old new : Program) (placement : Placement) (symbol : ℕ → ℕ)
+    (Level : (s t : State) → Type 0) where
+  data Ahead : (rank : ℕ) (from to : State) → Type 0 where
+    there : {now : State} → Ahead 0 now now
+    further : {rank : ℕ} {now next last : State}
+        → move old placement now symbol ≡ goes (λ _. next)
+        → Ahead rank next last
+        → Ahead (suc rank) now last
+
+  abbrev pub Meets : (last t : State) → Type 0
+  Meets last t =
+      (move old placement last symbol ≡ halts)
+      ⊎ (ready : State) × Slides new placement symbol t ready × Level last ready
+
+  pub record Related (rank : ℕ) (s t : State) : Type 0 where
+    last : State
+    ahead : Ahead rank s last
+    meets : Meets last t
+
+  abbrev pub Both : (s t : State) → Type 0
+  Both s t =
+      Together old new placement symbol Related (move old placement s symbol)
+        (move new placement t symbol)
+
+  abbrev pub Goal : (s t : State) → Type 0
+  Goal s t =
+      (move old placement s symbol ≡ halts)
+      ⊎ (ready : State) × Slides new placement symbol t ready × Both s ready
+
+  counted :
+      {from to : State} → Slides old placement symbol from to → (rank : ℕ) × Ahead rank from to
+  counted stays = (0, there)
+  counted (steps is_move rest) =
+      let (rank, ahead) = counted rest in (suc rank, further is_move ahead)
+
+  pub on_the_way : (s t last : State)
+      → Slides old placement symbol s last
+      → Meets last t
+      → (rank : ℕ) × Related rank s t
+  on_the_way _ _ last slides meets =
+      let (rank, ahead) = counted slides in
+      (rank, record { last = last; ahead = ahead; meets = meets })
+
+  pub already : (s t : State) → Level s t → (rank : ℕ) × Related rank s t
+  already s t level = on_the_way s t s stays (inr (t, stays, level))
+
+  pub still_related : (Near : ℕ → State → State → Type 0) (Fine : State → Type 0)
+      → ((rank : ℕ) (s t : State) → Near rank s t → Fine s → Level s t)
+      → (mine theirs : Move) → After mine Fine
+      → Together old new placement symbol Near mine theirs
+      → Together old new placement symbol Related mine theirs
+  still_related _ _ level (goes _) (goes _) fine both = λ mine.
+      let (junk, (rank, near)) = both mine in (junk, already _ _ (level rank _ _ near (fine junk)))
+  still_related _ _ level (reads _ _ _) (reads _ _ _) fine (size, address, both) = (size, address,
+      λ bits s found.
+        let (t, also, (rank, near)) = both bits s found in
+        (t, also, already s t (level rank s t near (fine bits s found))))
+  still_related _ _ level (writes _ _ _ _) (writes _ _ _ _) fine (size, address, bits, near) =
+      (size, address, bits, already _ _ (level near.0 _ _ near.1 fine))
+  still_related _ _ level (copies _ _ _ _) (copies _ _ _ _) fine (size, from, to, near) =
+      (size, from, to, already _ _ (level near.0 _ _ near.1 fine))
+  still_related _ _ level (calls _ _ _) (calls _ _ _) fine (callee, words, both) = (callee, words,
+      λ results are_words.
+        let (rank, near) = both results are_words in
+        already _ _ (level rank _ _ near (fine results)))
+  still_related _ _ _ (returns _) (returns _) _ same = same
+  still_related _ _ _ _ _ _ never = absurd never
+
+  pub both_stay : (Near : ℕ → State → State → Type 0) (Fine Sound : State → Type 0)
+      → ((rank : ℕ) (s t : State) → Near rank s t → Fine s → Sound t → Level s t)
+      → (mine theirs : Move) → After mine Fine
+      → After theirs Sound
+      → Together old new placement symbol Near mine theirs
+      → Together old new placement symbol Related mine theirs
+  both_stay _ _ _ level (goes _) (goes _) fine sound both = λ mine.
+      let (junk, (rank, near)) = both mine in
+      (junk, already _ _ (level rank _ _ near (fine junk) (sound mine)))
+  both_stay _ _ _ level (reads _ _ _) (reads _ _ _) fine sound (size, address, both) = (size,
+      address,
+      λ bits s found.
+        let (t, also, (rank, near)) = both bits s found in
+        (t, also, already s t (level rank s t near (fine bits s found) (sound bits t also))))
+  both_stay _ _ _ level (writes _ _ _ _) (writes _ _ _ _) fine sound (size, address, bits, near) =
+      (size, address, bits, already _ _ (level near.0 _ _ near.1 fine sound))
+  both_stay _ _ _ level (copies _ _ _ _) (copies _ _ _ _) fine sound (size, from, to, near) =
+      (size, from, to, already _ _ (level near.0 _ _ near.1 fine sound))
+  both_stay _ _ _ level (calls _ _ _) (calls _ _ _) fine sound (callee, words, both) = (callee,
+      words,
+      λ results are_words.
+        let (rank, near) = both results are_words in
+        already _ _ (level rank _ _ near (fine results) (sound results)))
+  both_stay _ _ _ _ (returns _) (returns _) _ _ same = same
+  both_stay _ _ _ _ _ _ _ _ never = absurd never
+
+  -- Each takes at least one step.
+  pub both_slide : {s t last other : State}
+      → Slides old placement symbol s last
+      → Slides new placement symbol t other
+      → ¬ (last.position ≡ s.position) × ¬ (other.position ≡ t.position)
+      → Meets last other
+      → Both s t
+  both_slide stays _ moved _ = absurd (moved.0 refl)
+  both_slide (steps _ _) stays moved _ = absurd (moved.1 refl)
+  both_slide {last = last} (steps is_move rest) (steps also slides) _ meets =
+      rw (is_move, also)
+        λ junk. (junk,
+          on_the_way _ _ last rest (elim meets [
+            | inl stops ↦ inl stops
+            | inr (ready, more, level) ↦ inr (ready, slides_then _ _ _ slides more, level)
+          ]))
+
+  mod _ (moves : (s t : State) → Level s t → Goal s t) where
+    follows_ahead : (t : State) {rank : ℕ} {s last : State}
+        → Ahead rank s last
+        → Meets last t
+        → Follows old new placement symbol Related rank s t
+    follows_ahead _ there (inl stops) = source_halts stops
+    follows_ahead _ {s = s} there (inr (ready, slides, level)) = elim (moves s ready level) [
+      | inl stops ↦ source_halts stops
+      | inr (later, more, both) ↦ both_move later (slides_then _ _ _ slides more) both
+    ]
+    follows_ahead t {last = last} (further {rank = less} {next = next} is_move ahead) meets =
+        source_goes (λ _. next) (λ _. 0) t less is_move stays (omega only)
+          (record { last = last; ahead = ahead; meets = meets })
+
+    pub follows : (rank : ℕ) (s t : State)
+        → Related rank s t
+        → Follows old new placement symbol Related rank s t
+    follows _ _ t related = follows_ahead t related.ahead related.meets

@@ -1,0 +1,646 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A frame's operands: reading one, and filling a destination.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use gives
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use TypeId
+from RattleLanguage.Types use instance_of, no_args, scalar
+from RattleLanguage.Value use fits
+from RattleTableRuntime.Contents use
+    Plays, Role, Stands, depth_limit, role_of, step_word, still_stands
+from RattleTableRuntime.Keys use Position, a_slot, head_for, is_global, location
+from RattleTableRuntime.Language use Name, fetch, fill, put
+from RattleTableRuntime.Meaning use
+    Caller, CanWrite, Exchanges, HasWord, Memory, Postcondition, Reads, in_cache, in_scratch,
+    with_scratch
+from RattleTableRuntime.Proofs.Rules use Returns, Since, enter, since_scratch
+from RattleTableRuntime.Proofs.Slots use fills_own, reads_own
+from RattleTableRuntime.Proofs.Steps.Decoding use as_numbers, same_inside
+from RattleTableRuntime.Proofs.Steps.Lists use CanPut, after_action, either_way
+from RattleTableRuntime.Proofs.Steps.Recipes use
+    TypeAt, argument_word, leads_to, moved_word, plain_type_at, recipe_at, type_header_at
+from RattleTableRuntime.Proofs.Tables use content_of, table_fits
+from RattleTableRuntime.Protocol use Grows, HasPosition, IsCache, in_block, in_globals
+from RattleTableRuntime.Runtime use Calls
+from RattleTableRuntime.Scratch use function_frame, item_frame, part_frame, scratch_words
+from RattleTables.Encoding use HasUnit, IsOperand, Leads, is_plain_type, is_scalar, past
+from RattleTables.Executable use Executable
+from RattleTables.Format use layout_slots, plain_kind, scalar_words
+from RattleTables.Proofs.View use same_view, ◌then◌
+from RattleTables.Steps use
+    Action, Found, Progress, Source, a_constant, a_dyn, a_field, a_method, a_plain_type, a_scalar,
+    a_table, a_value, an_offset, arguments_of, found_at, from_argument, from_register, from_slot,
+    no_progress, scalars
+from RattleTables.Stored use Tables
+from RattleTables.Table use
+    Table, descriptor, fields_of, globals, or_zero, scope_table, type_item, uncallable, value_table,
+    vtable, word_at
+from RattleTables.View use Extends, Represents, View
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use Path, ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- These words of scratch haven't changed.
+pub record Keeps (low high : ℕ) (before after : ℕ → ℕ) : Type 0 where
+  pub same : (index : ℕ) → low ≤ index → index < high → after index ≡ before index
+
+pub keeps_all : {low high : ℕ} {before after : ℕ → ℕ} → after ≡ before → Keeps low high before after
+keeps_all same = record { same = λ index _ _ i. same i index }
+
+pub keeps_both :
+    {low high : ℕ} {a b c : ℕ → ℕ} → Keeps low high a b → Keeps low high b c → Keeps low high a c
+keeps_both first second = record {
+  same = λ index from to. second.same index from to ∙ first.same index from to;
+}
+
+pub keeps_less : {low high from to : ℕ} {before after : ℕ → ℕ}
+    → Keeps low high before after
+    → low ≤ from
+    → to ≤ high
+    → Keeps from to before after
+keeps_less it a b = record {
+  same = λ index c d. it.same index (omega only (a, c)) (omega only (b, d));
+}
+
+abbrev pub with_tables : Memory → Tables → Memory
+with_tables memory tables = record memory { tables = tables }
+
+mod _ (executable : Executable) where
+  pub record HasFrame (view : View) (scratch : ℕ → ℕ) (frame address recipe : ℕ) (table : Table)
+      (now : Progress) : Type 0 where
+    pub fits : function_frame ≤ frame × frame ≤ part_frame
+    pub has_address : scratch frame ≡ address
+    pub has_recipe : scratch (frame + 1) ≡ recipe
+    pub is_table : view.table_at address ≡ some table
+    pub kind : (n : ℕ) × HasUnit executable (past recipe 0) n × (eqb n plain_kind ≡ is_global table)
+    pub register : (index : ℕ) (found : Found)
+        → now.register index ≡ some found
+        → index < 32 × Stands executable view (scratch (frame + 2 + index)) found
+    pub slot : (index : ℕ) (found : Found)
+        → now.slot index ≡ some found
+        → (is_global table ≡ true → 0 < index)
+          × (n : ℕ) × (view.word (location table address (a_slot index)) ≡ some n)
+          × Stands executable view n found
+
+  pub new_frame : {view : View} {scratch : ℕ → ℕ} {frame address recipe : ℕ} {table : Table}
+      → function_frame ≤ frame × frame ≤ part_frame
+      → scratch frame ≡ address
+      → scratch (frame + 1) ≡ recipe
+      → view.table_at address ≡ some table
+      → (n : ℕ) → HasUnit executable (past recipe 0) n
+      → eqb n plain_kind ≡ is_global table
+      → HasFrame view scratch frame address recipe table no_progress
+  new_frame fits has_address has_recipe is_table n has_kind is_plain = record {
+    fits = fits;
+    has_address = has_address;
+    has_recipe = has_recipe;
+    is_table = is_table;
+    kind = (n, has_kind, is_plain);
+    register = λ _ _ wrong. absurd (none-ne-some _ wrong);
+    slot = λ _ _ wrong. absurd (none-ne-some _ wrong);
+  }
+
+  pub same_frame :
+      {old new : View} {before after : ℕ → ℕ} {frame address recipe : ℕ} {table : Table}
+      {now : Progress}
+      → HasFrame old before frame address recipe table now
+      → (later : Progress) → later.register ≡ now.register
+      → later.slot ≡ now.slot
+      → Extends old new
+      → Keeps frame (frame + 34) before after
+      → HasFrame new after frame address recipe table later
+  same_frame {old} {new} {before} {after} {frame} it _ registers slots grows keeps = record {
+    fits = it.fits;
+    has_address = keeps.same frame omega omega ∙ it.has_address;
+    has_recipe = keeps.same (frame + 1) omega omega ∙ it.has_recipe;
+    is_table = grows.table_at _ _ it.is_table;
+    kind = it.kind;
+    register = λ index found holds.
+        let own = it.register index found (sym (λ i. registers i index) ∙ holds) in
+        (own.0,
+          subst⁻¹ (λ n. Stands executable new n found)
+            (keeps.same (frame + 2 + index) omega (omega only own.0))
+            (still_stands executable grows _ found own.1));
+    slot = λ index found holds.
+        let own = it.slot index found (sym (λ i. slots i index) ∙ holds) in
+        (own.0, own.1, grows.word _ _ own.2, still_stands executable grows own.1 found own.3);
+  }
+
+  pub still_framed :
+      {old new : View} {before after : ℕ → ℕ} {frame address recipe : ℕ} {table : Table}
+      {now : Progress}
+      → HasFrame old before frame address recipe table now
+      → Extends old new
+      → Keeps frame (frame + 34) before after
+      → HasFrame new after frame address recipe table now
+  still_framed it = same_frame it _ refl refl
+
+  pub record Names (recipe n : ℕ) (source : Source) : Type 0 where
+    pub if_argument : n % 4 ≡ 0 → source ≡ from_argument (n / 4)
+    pub if_slot : n % 4 ≡ 1 → source ≡ from_slot (n / 4)
+    pub if_register : n % 4 ≡ 2 → source ≡ from_register (n / 4)
+    pub if_scalar : n % 4 ≡ 3 → n / 4 < 32 → source ≡ a_scalar (n / 4)
+    pub if_type :
+        n % 4 ≡ 3
+        → 32 ≤ n / 4
+        → (id : TypeId) × (source ≡ a_plain_type id)
+          × Leads executable
+              (past recipe ((n / 4 - 32) * 4))
+              (executable.recipe_address (type_item id))
+
+  pub what_it_names : (recipe n : ℕ) (source : Source)
+      → IsOperand executable recipe n source
+      → Names recipe n source
+  what_it_names recipe n (from_argument own) same = record {
+    if_argument = λ _. ap from_argument (omega only same);
+    if_slot = λ a. absurd (omega only (same, a));
+    if_register = λ a. absurd (omega only (same, a));
+    if_scalar = λ a b. absurd (omega only (same, a, b));
+    if_type = λ a b. absurd (omega only (same, a, b));
+  }
+  what_it_names recipe n (from_slot own) same = record {
+    if_argument = λ a. absurd (omega only (same, a));
+    if_slot = λ _. ap from_slot (omega only same);
+    if_register = λ a. absurd (omega only (same, a));
+    if_scalar = λ a b. absurd (omega only (same, a, b));
+    if_type = λ a b. absurd (omega only (same, a, b));
+  }
+  what_it_names recipe n (from_register own) same = record {
+    if_argument = λ a. absurd (omega only (same, a));
+    if_slot = λ a. absurd (omega only (same, a));
+    if_register = λ _. ap from_register (omega only same);
+    if_scalar = λ a b. absurd (omega only (same, a, b));
+    if_type = λ a b. absurd (omega only (same, a, b));
+  }
+  what_it_names recipe n (a_scalar own) same = record {
+    if_argument = λ a. absurd (omega only (same.0, same.1, a));
+    if_slot = λ a. absurd (omega only (same.0, same.1, a));
+    if_register = λ a. absurd (omega only (same.0, same.1, a));
+    if_scalar = λ _ _. ap a_scalar (omega only (same.0, same.1));
+    if_type = λ a b. absurd (omega only (same.0, same.1, a, b));
+  }
+  what_it_names recipe n (a_plain_type own) same = record {
+    if_argument = λ a. absurd (omega only (same.1, a));
+    if_slot = λ a. absurd (omega only (same.1, a));
+    if_register = λ a. absurd (omega only (same.1, a));
+    if_scalar = λ a b. absurd (omega only (same.1, a, b));
+    if_type = λ _ _. (own, refl,
+        subst
+          (λ at.
+            Leads executable (past recipe (at * 4)) (executable.recipe_address (type_item own)))
+          (as_numbers same.0 (n / 4 - 32) (omega only same.1)) same.2);
+  }
+
+mod _ (caller : Caller) where
+  pub loads : (memory : Memory) (index n : ℕ)
+      → index < scratch_words
+      → memory.scratch_word index ≡ n
+      → HasWord caller memory (word_at caller.scratch_address index) n
+  loads _ index _ inside same = in_scratch index (record { is_below = inside }) refl same
+
+  pub writable : {index : ℕ}
+      → (index < function_frame) ⊎ (item_frame ≤ index × index < scratch_words)
+      → CanWrite caller index
+  writable outside = record {
+    is_below = omega only outside;
+    if_trying = λ inside. absurd (omega only (outside, inside.0, inside.1));
+  }
+
+  pub below_frames : {index : ℕ} → index < function_frame → CanWrite caller index
+  below_frames low = writable (inl low)
+
+  pub above_function :
+      {index : ℕ} → item_frame ≤ index → index < scratch_words → CanWrite caller index
+  above_function a b = writable (inr (a, b))
+
+  pub unchanged : (memory : Memory)
+      → IsCache caller.is_linked memory.tables
+      → Since caller.is_linked memory.tables.view memory
+  unchanged _ is_cache = record { is_cache = is_cache; extends = same_view _ }
+
+  pub grown : {base : View} {memory : Memory} {tables : Tables} {own : ℕ → ℕ}
+      → Since caller.is_linked base memory
+      → Grows caller.is_linked memory.tables tables
+      → Since caller.is_linked base (record { tables = tables; scratch_word = own })
+  grown before grows = record {
+    is_cache = grows.is_cache;
+    extends = before.extends then grows.extends;
+  }
+
+  -- The call changes nothing, and gives a word for this.
+  abbrev pub Fetches : (room : ℕ) → Name → List ℕ → Memory → Found → Type 1
+  Fetches room name arguments memory found =
+      (Then : Postcondition)
+      → ((n : ℕ) → Stands caller.executable memory.tables.view n found → Then n memory)
+      → Calls caller room name arguments memory Then
+
+  pub plain_type_table : {tables : Tables}
+      → IsCache caller.is_linked tables
+      → (id recipe : ℕ) → caller.executable.recipe_address (type_item id) ≡ some recipe
+      → HasUnit caller.executable (past recipe 1) 0
+      → (position : ℕ) × HasUnit caller.executable (past recipe 3) position
+        × past recipe position < 2 ^ 64
+        × Represents tables.view (past recipe position) (instance_of id no_args)
+  plain_type_table is_cache id recipe has_recipe is_plain =
+      let it = plain_type_at caller.is_linked id recipe has_recipe is_plain in
+      let is_table = is_cache.has_constants.table_at _ _ (
+        caller.is_linked.all_constants (past recipe it.0) _
+          (is_plain_type id recipe it.0 has_recipe is_plain it.1 refl)) in
+      (it.0, it.1, omega only (table_fits caller.is_linked is_cache is_table).1, is_table)
+
+  pub fetch_spec :
+      {room frame address recipe : ℕ} {table : Table} {now : Progress} (memory : Memory)
+      → 0 < room
+      → caller.MayRunOut
+      → IsCache caller.is_linked memory.tables
+      → HasFrame caller.executable memory.tables.view memory.scratch_word frame address recipe table
+          now
+      → (n : ℕ) (source : Source) (found : Found) → IsOperand caller.executable recipe n source
+      → found_at caller.executable.program.declarations
+          (depth_limit caller.executable)
+          table now source
+        ≡ some found
+      → Fetches room fetch [ frame, n ] memory found
+  fetch_spec {room} {frame} {address} {recipe} {table} {now} memory has_room may_run_out is_cache it
+        n source found is_operand gives Then goes_on =
+      let names = what_it_names caller.executable recipe n source is_operand in
+      let found_as : (own : Source)
+          → source ≡ own
+          → found_at caller.executable.program.declarations (depth_limit caller.executable) table
+              now own
+            ≡ some found =
+        λ _ same.
+          ap
+            (found_at caller.executable.program.declarations (depth_limit caller.executable) table
+              now)
+            (sym same)
+          ∙ gives in
+      let ends : (result : ℕ) (own : Table)
+          → memory.tables.view.table_at result ≡ some own
+          → Path (Option Found) (some (a_table own)) (some found)
+          → Then result memory =
+        λ result _ is_table same. goes_on result (
+          subst (Stands caller.executable memory.tables.view result) (same_inside same) is_table) in
+      enter caller has_room (refl,
+        λ _ _ _. (omega, (omega,
+          (λ is_register.
+            let own = it.register (n / 4) found (found_as _ (names.if_register is_register)) in
+            (_, loads memory (frame + 2 + n / 4) _ (omega only (own.0, it.fits.1)) refl,
+              goes_on _ own.1),
+          λ no_register. (address, loads memory frame address (omega only it.fits.1) it.has_address,
+            (λ is_argument.
+              let own =
+                bind_found (get_elem? (arguments_of table) (n / 4)) (λ own. some (a_table own))
+                  (found_as _ (names.if_argument is_argument)) in
+              let word =
+                argument_word caller.is_linked is_cache table it.is_table (n / 4) own.0 own.1 in
+              (word.0, in_cache word.1, ends word.0 own.0 word.2 own.2),
+            λ no_argument. (recipe,
+              loads memory (frame + 1) recipe (omega only it.fits.1) it.has_recipe,
+              (λ in_slot.
+                let own = it.slot (n / 4) found (found_as _ (names.if_slot in_slot)) in
+                (it.kind.0, it.kind.1,
+                  (λ is_plain.
+                    let global : is_global table ≡ true = grind_qf only (it.kind.2, is_plain) in
+                    (omega only (own.0 global), (own.1,
+                      in_cache (moved_word caller.is_linked is_cache (grind_qf only global) own.2),
+                      goes_on own.1 own.3)),
+                  λ is_generic. (own.1,
+                    in_cache (
+                      moved_word caller.is_linked is_cache (grind_qf only (it.kind.2, is_generic))
+                        own.2),
+                    goes_on own.1 own.3))),
+              λ no_slot.
+                let is_fixed : n % 4 ≡ 3 = omega only (no_register, no_argument, no_slot) in
+                (λ is_small.
+                    let ty =
+                      bind_found (get_elem? scalars (n / 4)) (λ ty. some (a_value (scalar ty)))
+                        (found_as _ (names.if_scalar is_fixed is_small)) in
+                    let at =
+                      caller.executable.built_in_address
+                      + (n / 4 * scalar_words + layout_slots) * 8 in
+                    let is_table =
+                      is_cache.has_constants.table_at _ _
+                        (caller.is_linked.all_constants at _ (is_scalar (n / 4) ty.0 ty.1 omega)) in
+                    (omega only (table_fits caller.is_linked is_cache is_table).1,
+                      ends at _ is_table ty.2),
+                  λ is_large.
+                    let own = names.if_type is_fixed is_large in
+                    let to =
+                      leads_to caller.is_linked _
+                        (caller.executable.recipe_address (type_item own.0)) own.2 in
+                    let at : TypeAt caller.is_linked own.0 to.0 =
+                      recipe_at caller.is_linked (type_item own.0) to.0 to.1 in
+                    (is_large, (to.0, to.2, (_, (type_header_at caller.is_linked at).1,
+                      (λ _. may_run_out,
+                      λ is_plain.
+                        let place =
+                          plain_type_table is_cache own.0 to.0 to.1
+                            ((type_header_at caller.is_linked at).1 ∙ ap some is_plain) in
+                        (place.0, place.1, (place.2,
+                          ends _ _ place.3 (found_as _ own.1))))))))))))))))
+
+  pub stands_for_zero : {tables : Tables}
+      → IsCache caller.is_linked tables
+      → (view : View) (n : ℕ) (found : Found) → Stands caller.executable view n found
+      → Stands caller.executable tables.view 0 found
+      → n ≡ 0
+  stands_for_zero is_cache _ _ (a_table _) _ wrong =
+      omega only (table_fits caller.is_linked is_cache wrong).0
+  stands_for_zero _ _ _ (a_method _ _ _) _ wrong = omega only wrong.0
+  stands_for_zero _ _ _ (a_constant _ _) _ wrong = omega only wrong.0
+  stands_for_zero is_cache _ _ (a_dyn _) _ wrong =
+      omega only (table_fits caller.is_linked is_cache wrong.own.is_vtable).0
+  stands_for_zero _ _ _ (an_offset _ _) own other = own ∙ sym other
+  stands_for_zero _ _ _ (a_field _ _) _ wrong = omega only wrong.0
+
+  -- A word of a table, and what it is for.
+  pub record IsWordFor (view : View) (address : ℕ) (table : Table) (position : Position)
+      (role : Role) : Type 0 where
+    pub is_table : view.table_at address ≡ some table
+    pub has_position : HasPosition caller.is_linked table position
+    pub has_role : role_of caller.executable table position ≡ role
+
+  mod _ {base : View} {address : ℕ} {table : Table} {position : Position} {role : Role}
+      (it : IsWordFor base address table position role) where
+    pub plays : {memory : Memory}
+        → Since caller.is_linked base memory
+        → (n : ℕ) → memory.tables.view.word (location table address position) ≡ some n
+        → Plays caller.is_linked memory.tables.view table address n role
+    plays {memory} now n holds =
+        subst (Plays caller.is_linked memory.tables.view table address n) it.has_role
+          (content_of caller.is_linked now.is_cache (now.extends.table_at _ _ it.is_table)
+            it.has_position holds).plays
+
+    pub reads_word : (memory : Memory)
+        → Since caller.is_linked base memory
+        → (at : ℕ) → location table address position ≡ at
+        → {Then : Postcondition}
+        → ((n : ℕ) (tables : Tables)
+            → Grows caller.is_linked memory.tables tables
+            → (0 < n
+                → (tables.view.word at ≡ some n)
+                  × Plays caller.is_linked tables.view table address n role)
+            → Then n (with_tables memory tables))
+        → Reads caller memory at Then
+    reads_word memory now _ same {Then} goes_on =
+        subst (λ own. Reads caller memory own Then) same
+          (reads_own caller memory address table position now.is_cache
+            (now.extends.table_at _ _ it.is_table) it.has_position Then
+            λ tables grows.
+              let word = tables.view.word (location table address position) in
+              goes_on (or_zero word) tables grows λ is_set.
+                let holds : word ≡ some (or_zero word) = is_filled word is_set in
+                (ap tables.view.word (sym same) ∙ holds,
+                  plays {memory = with_tables memory tables} (grown now grows) _ holds))
+      where
+        is_filled : (word : Option ℕ) → 0 < or_zero word → word ≡ some (or_zero word)
+        is_filled (some _) _ = refl
+        is_filled none wrong = absurd (omega only wrong)
+
+    pub fills_word : (memory : Memory)
+        → Since caller.is_linked base memory
+        → (at value : ℕ) → location table address position ≡ at
+        → Plays caller.is_linked memory.tables.view table address value role
+        → ((tables : Tables)
+            → IsCache caller.is_linked tables
+            → Plays caller.is_linked tables.view table address 0 role
+            → value ≡ 0)
+        → {Then : Postcondition}
+        → ((old n : ℕ) (tables : Tables)
+            → Grows caller.is_linked memory.tables tables
+            → tables.view.word (location table address position) ≡ some n
+            → Plays caller.is_linked tables.view table address n role
+            → Then old (with_tables memory tables))
+        → Exchanges caller memory at 0 value Then
+    fills_word memory now _ value same is_right if_zero {Then} goes_on =
+        subst (λ own. Exchanges caller memory own 0 value Then) same
+          (fills_own caller memory address table position now.is_cache
+            (now.extends.table_at _ _ it.is_table) it.has_position value
+            (record {
+              plays =
+                  subst⁻¹ (Plays caller.is_linked memory.tables.view table address value)
+                    it.has_role is_right;
+            })
+            (λ tables grows empty.
+              if_zero tables grows.is_cache (
+                subst (Plays caller.is_linked tables.view table address 0) it.has_role empty.plays))
+            Then
+            λ old n tables grows holds.
+              goes_on old n tables grows holds
+                (plays {memory = with_tables memory tables} (grown now grows) n holds))
+
+  pub record Filled (memory after : Memory) (address : ℕ) (table : Table) (index : ℕ) (role : Role)
+      : Type 0 where
+    pub n : ℕ
+    pub holds : after.tables.view.word (location table address (a_slot index)) ≡ some n
+    pub plays : Plays caller.is_linked after.tables.view table address n role
+    pub scratch : after.scratch_word ≡ memory.scratch_word
+
+  mod _ {room : ℕ} {base : View} {address index : ℕ} {table : Table} {role : Role}
+      (it : IsWordFor base address table (a_slot index) role) (memory : Memory)
+      (has_room : 0 < room) (now : Since caller.is_linked base memory) (value : ℕ)
+      (is_right : Plays caller.is_linked memory.tables.view table address value role)
+      (if_zero : (tables : Tables)
+        → IsCache caller.is_linked tables
+        → Plays caller.is_linked tables.view table address 0 role
+        → value ≡ 0) where
+    pub fill_spec :
+        is_global table ≡ false
+        → Returns caller room fill
+            [ address, index, value ]
+            memory
+            λ _ after. Filled memory after address table index role
+    fill_spec is_cached _ goes_on = enter caller has_room (refl,
+        λ _.
+          fills_word it memory now _ value (grind_qf only is_cached) is_right if_zero
+            λ _ n tables grows holds right.
+              goes_on 0 (with_tables memory tables) (grown (unchanged memory now.is_cache) grows)
+                (record { n = n; holds = holds; plays = right; scratch = refl }))
+
+    pub put_in_slot : {frame recipe : ℕ} {progress : Progress}
+        → HasFrame caller.executable memory.tables.view memory.scratch_word frame address recipe
+            table progress
+        → (n : ℕ) → n ≡ 4 * index + 1
+        → Returns caller room put
+            [ frame, n, value ]
+            memory
+            λ _ after. Filled memory after address table index role
+    put_in_slot {frame} {recipe} framed n is_slot Then goes_on =
+        let ends : (old own : ℕ) (tables : Tables)
+            → Grows caller.is_linked memory.tables tables
+            → tables.view.word (location table address (a_slot index)) ≡ some own
+            → Plays caller.is_linked tables.view table address own role
+            → Then 0 (with_tables memory tables) =
+          λ _ own tables grows holds right.
+            goes_on 0 (with_tables memory tables) (grown (unchanged memory now.is_cache) grows)
+              (record { n = own; holds = holds; plays = right; scratch = refl }) in
+        let is_index : n / 4 ≡ index = omega only is_slot in
+        enter caller has_room (refl,
+          λ _ _ _. (omega, (omega, (λ wrong. absurd (omega only (wrong, is_slot)),
+            λ _. (address, loads memory frame address (omega only framed.fits.1) framed.has_address,
+              (recipe, loads memory (frame + 1) recipe (omega only framed.fits.1) framed.has_recipe,
+              (framed.kind.0, framed.kind.1,
+              (λ is_plain.
+                let global : is_global table ≡ true = grind_qf only (framed.kind.2, is_plain) in
+                (omega only (is_index, past_code table it.has_position global),
+                  fills_word it memory now _ value (grind_qf only (global, is_index)) is_right
+                    if_zero ends),
+              λ is_generic.
+                fills_word it memory now _ value
+                  (grind_qf only (framed.kind.2, is_generic, is_index)) is_right if_zero
+                  ends))))))))
+      where
+        past_code : (own : Table)
+            → HasPosition caller.is_linked own (a_slot index)
+            → is_global own ≡ true
+            → 0 < index
+        past_code own has = by_position own (a_slot index) has refl
+          where
+            no_head : (other : Table) (head : ℕ)
+                → head_for caller.executable other ≡ some head
+                → ¬ (is_global other ≡ true)
+            no_head (globals _) _ wrong _ = none-ne-some _ wrong
+            no_head (value_table _) _ _ wrong = cc only wrong
+            no_head (vtable _) _ _ wrong = cc only wrong
+            no_head (descriptor _) _ _ wrong = cc only wrong
+            no_head uncallable _ _ wrong = cc only wrong
+            no_head (fields_of _) _ _ wrong = cc only wrong
+            no_head (scope_table _ _ _) _ _ wrong = cc only wrong
+
+            by_position : (other : Table) (position : Position)
+                → HasPosition caller.is_linked other position
+                → position ≡ a_slot index
+                → is_global other ≡ true
+                → 0 < index
+            by_position other _ (in_block head has_head _ _) _ global =
+                absurd (no_head other head has_head global)
+            by_position _ _ (in_globals positive _) same _ = grind_qf only (positive, same)
+
+  pub record HasPut (memory after : Memory) (frame address recipe : ℕ) (table : Table)
+      (next : Progress) : Type 0 where
+    pub framed :
+        HasFrame caller.executable after.tables.view after.scratch_word frame address recipe table
+          next
+    pub below : Keeps 0 frame memory.scratch_word after.scratch_word
+    pub above : Keeps (frame + 34) scratch_words memory.scratch_word after.scratch_word
+
+  -- An attempt can't use the function's frame.
+  abbrev pub MayUse : (frame : ℕ) → Type 0
+  MayUse frame = frame < item_frame → caller.is_trying ≡ false
+
+  pub put_spec : {room frame address recipe : ℕ} {table : Table} {now : Progress} (memory : Memory)
+      → 0 < room
+      → MayUse frame
+      → IsCache caller.is_linked memory.tables
+      → HasFrame caller.executable memory.tables.view memory.scratch_word frame address recipe table
+          now
+      → (n value : ℕ) (action : Action) (found : Found)
+      → Stands caller.executable memory.tables.view value found
+      → (destination : Source) → IsOperand caller.executable recipe n destination
+      → CanPut caller.is_linked table destination found
+      → Returns caller room put [ frame, n, value ] memory λ _ after.
+        HasPut memory after frame address recipe table
+          (after_action caller.is_linked table now destination action found)
+  put_spec _ _ _ _ _ _ _ _ _ _ (from_argument _) _ wrong = absurd wrong
+  put_spec _ _ _ _ _ _ _ _ _ _ (a_scalar _) _ wrong = absurd wrong
+  put_spec _ _ _ _ _ _ _ _ _ _ (a_plain_type _) _ wrong = absurd wrong
+  put_spec {room} {frame} {address} {recipe} {table} {now} memory has_room may_use is_cache it n
+        value _ found stands (from_register index) is_operand small =
+      λ _ goes_on.
+        let at = frame + 2 + n / 4 in
+        let is_at : at ≡ frame + 2 + index = omega only is_operand in
+        let after = with_scratch caller at value memory in
+        enter caller has_room (refl,
+          λ _ _ _. (omega, (omega,
+            (λ _. (omega only (is_at, small, it.fits.1),
+              (record {
+                is_below = omega only (is_at, small, it.fits.1);
+                if_trying = λ inside. may_use (omega only inside.1);
+              },
+              goes_on 0 after (since_scratch caller.is_linked (unchanged memory is_cache)) (record {
+                framed = record {
+                  fits = it.fits;
+                  has_address = grind_qf only it.has_address;
+                  has_recipe = grind_qf only it.has_recipe;
+                  is_table = it.is_table;
+                  kind = it.kind;
+                  slot = it.slot;
+                  register = λ other own holds. elim (either_way (eqb other index)) [
+                    | inl same ↦ (grind_qf only (same, small),
+                        both value _ found own (grind_qf only (same, is_at))
+                          (grind_qf only (same, holds)) stands)
+                    | inr differs ↦
+                        let before = it.register other own (grind_qf only (differs, holds)) in
+                        (before.0,
+                          both (memory.scratch_word (frame + 2 + other)) _ own own
+                            (grind_qf only (differs, is_at)) refl before.1)
+                  ];
+                };
+                below = record { same = λ _ _ low. grind_qf only low };
+                above = record { same = λ _ high _. grind_qf only (high, is_at, small) };
+              }))),
+            λ wrong. absurd (omega only (wrong, is_operand))))))
+    where
+      both : (a b : ℕ) (first second : Found)
+          → a ≡ b
+          → first ≡ second
+          → Stands caller.executable memory.tables.view a first
+          → Stands caller.executable memory.tables.view b second
+      both a _ _ second numbers values own =
+          subst (λ m. Stands caller.executable memory.tables.view m second) numbers
+            (subst (Stands caller.executable memory.tables.view a) values own)
+  put_spec {room} {frame} {address} {recipe} {table} {now} memory has_room _ is_cache it n value _
+        found stands (from_slot index) is_operand can_put =
+      λ Then goes_on.
+        let own : (view : View) (m : ℕ)
+            → Plays caller.is_linked view table address m (step_word index)
+            → Stands caller.executable view m found =
+          λ view m right.
+            subst (Stands caller.executable view m) (same_inside (sym right.1 ∙ can_put.1))
+              right.2 in
+        let word : IsWordFor memory.tables.view address table (a_slot index) (step_word index) =
+          record {
+            is_table = it.is_table;
+            has_position = can_put.0.has_position;
+            has_role = can_put.0.has_role;
+          } in
+        put_in_slot word memory has_room (unchanged memory is_cache) value
+          (found, can_put.1, stands)
+          (λ tables valid empty.
+            stands_for_zero valid memory.tables.view value found stands (own tables.view 0 empty))
+          it n is_operand Then
+          λ result after later filled.
+            let before =
+              still_framed caller.executable it later.extends (keeps_all filled.scratch) in
+            goes_on result after later (record {
+              framed = record {
+                fits = it.fits;
+                has_address = before.has_address;
+                has_recipe = before.has_recipe;
+                is_table = before.is_table;
+                kind = it.kind;
+                register = before.register;
+                slot = λ other wanted holds. elim (either_way (eqb other index)) [
+                  | inl same ↦
+                      let is_same : index ≡ other = grind_qf only same in
+                      (λ global. omega only (can_put.0.if_global global, is_same), filled.n,
+                        ap (λ k. after.tables.view.word (location table address (a_slot k)))
+                            (sym is_same)
+                          ∙ filled.holds,
+                        subst (Stands caller.executable after.tables.view filled.n)
+                          (let equal : found ≡ wanted = grind_qf only (same, holds) in equal)
+                          (own after.tables.view filled.n filled.plays))
+                  | inr differs ↦ before.slot other wanted (grind_qf only (differs, holds))
+                ];
+              };
+              below = keeps_all filled.scratch;
+              above = keeps_all filled.scratch;
+            })

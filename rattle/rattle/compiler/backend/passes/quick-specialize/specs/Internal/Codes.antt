@@ -1,0 +1,237 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What decoding a function gives, and what walking it does.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer.specs.Internal.Building use IfFolds, callee_at
+from Rattle.specializer.specs.Internal.Tables use code_of
+from Rattle.specializer.specs.Internal.Terms.Meaning use
+    AreIn, Evaluates, Graph, Scope, bound_by, closed, is_type, meant, of_callee, scope_at, value_in
+from Rattle.specializer.specs.Internal.Terms.Steps use HasKind, IsBefore, IsUsable
+from Rattle.specializer.specs.Internal.Terms.Table use AreClosedFunctions, IsGraph, IsInside, within
+from Rattle.specializer.types use code-Code as Code, table-Span as Span, terms-Kind as Kind
+from Rattle.specializer_rules.specs.Finished use
+    IsScalar, IsTidy, KeepsTo, Mentions, ReturnsLast, by_themselves
+from Rattle.specializer_rules.specs.Scoping use IsBased, IsNear, IsScopedIn
+from Rattle.specializer_rules.specs.Writable use CanWrite
+from RattleDenotation.Program use Program
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Function
+from RattleLanguage.Types use Concrete, Declarations, Environment
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Copying use Instances, Starts
+from RattleSpecializer.Code use
+    Instruction as Row, Listing, Op, Reading, Store, is_address, listing_of, reached
+from RattleSpecializer.Meaning use IsCodeOf
+from RattleSpecializer.Specialized use AreInstances, IsVersion
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub Fits : {A : Type 0} → Span → List A → Type 0
+Fits span items = IsInside span items × (span.start + span.len < 2 ^ 32)
+
+abbrev pub ListsTerms : (lists : List ℕ) → Code → Type 0
+ListsTerms lists code =
+    Fits code.terms lists
+    × Fits code.types lists
+    × ((position : ℕ) → IsIn position (within lists code.types) → position < code.terms.len)
+
+abbrev pub is_called : Kind → Bool
+is_called Kind.Function = true
+is_called Kind.Method = true
+is_called _ = false
+
+abbrev pub ListsSites : Graph → (lists : List ℕ) (sites : List (ℕ × ℕ)) → Code → Span → Type 0
+ListsSites graph lists sites code span =
+    Fits span sites
+    × ((site : ℕ × ℕ)
+        → IsIn site (within sites span)
+        → (site.0 < code.terms.len)
+          × HasKind graph (get_or lists (code.terms.start + site.0) 0)
+              λ kind. is_called kind ≡ true)
+
+mod _ (declarations : Declarations) (graph : Graph) (parameter_count : ℕ) where
+  abbrev pub CallsNothing : (term : ℕ) → Type 0
+  CallsNothing term =
+      (term < length graph)
+      × ((arguments : List Concrete) (callee : Callee)
+          → length arguments ≡ parameter_count
+          → ¬ (
+              meant (scope_at declarations declarations.limits.max_type_depth arguments) graph term
+              ≡ some (of_callee callee)))
+
+  -- Each term that may be a callee is at a site.
+  pub record CoversCalls (lists : List ℕ) (sites : List (ℕ × ℕ)) (code : Code) (span : Span)
+      : Type 0 where
+    pub each : (position : ℕ)
+        → position < code.terms.len
+        → ((loops : ℕ) × IsIn (position, loops) (within sites span))
+          ⊎ CallsNothing (get_or lists (code.terms.start + position) 0)
+    pub plain :
+        parameter_count ≡ 0
+        → (code.types.len ≡ 0) × AreClosedFunctions graph (within lists code.terms)
+
+-- ## An instance's terms
+
+mod _ (declarations : Declarations) (graph : Graph) (instance : ℕ) where
+  abbrev pub IsValueOf : (term value : ℕ) → Type 0
+  IsValueOf term value =
+      Evaluates declarations graph instance term value × IsUsable declarations graph value
+
+  -- `values` has one for each of the code's terms.
+  pub record AreUsable (lists : List ℕ) (code : Code) (parameter_count : ℕ) (values : List ℕ)
+      : Type 0 where
+    pub arguments : List Concrete
+    pub has_arguments : bound_by graph instance ≡ some arguments
+    pub count : length arguments ≡ parameter_count
+    pub are_inside : ListsTerms lists code
+    pub has_each : length values ≡ code.terms.len
+    pub each : (index : ℕ)
+        → index < code.terms.len
+        → IsValueOf (get_or lists (code.terms.start + index) 0) (get_or values index 0)
+    pub types : (position : ℕ)
+        → IsIn position (within lists code.types)
+        → (value : ℕ) × (get_elem? values position ≡ some value)
+          × HasKind graph value λ kind. is_type kind ≡ true
+
+-- The first listed terms have the values that were recorded for them.
+abbrev pub AreKnown :
+    (lists : List ℕ) (listed : Span) (evaluated : List ℕ) (values : Span) (known : List ℕ)
+    (count : ℕ)
+    → Type 0
+AreKnown lists listed evaluated values known count =
+    (index : ℕ)
+    → index < count
+    → let term = get_or lists (listed.start + index) 0 in
+      (term < length known)
+      × (other : ℕ) × (other < listed.len)
+      × (get_or lists (listed.start + other) 0 ≡ term)
+      × (get_elem? (within evaluated values) other ≡ some (get_or known term 0))
+
+-- ## Code
+
+-- It has a value, unless it is left to the walk.
+abbrev pub IsValuedIn : Reading → (term : ℕ) → Type 0
+IsValuedIn reading term =
+    ((own : Concrete) × (reading.value term ≡ some own))
+    ⊎ ((reading.is_open ≡ true) × (term ≡ reached))
+
+mod _ (store : Store) (reading : Reading) (code : Code) where
+  abbrev pub rows_of : Listing
+  rows_of = listing_of store (code_of code)
+
+  -- All that a walk reads of the code that it copies.
+  pub record IsSpelled (declarations : Declarations) : Type 0 where
+    pub f : Function
+    pub is_code : IsCodeOf store (by_themselves reading) (code_of code) declarations f
+    pub tidy : IsTidy store rows_of
+    pub returns : code.returns_early ≡ false → ReturnsLast rows_of
+    pub awake : code.sleeps ≡ false → (row : Row) → IsIn row rows_of → KeepsTo store false row
+    pub content : code.asks ≡ false → (row : Row) → IsIn row rows_of → KeepsTo store true row
+    pub apart : code.sleeps && code.asks ≡ false
+    pub addresses :
+        reading.is_open ≡ true
+        → (row : Row) → IsIn row rows_of
+        → (is_address row.op ≡ true) × (row.folds ≡ true)
+        → row.ty ≡ reached
+    pub valued : (row : Row) → IsIn row rows_of → IfFolds (IsValuedIn reading) row
+    pub near : reading.is_open ≡ true → IsNear rows_of
+    pub based : reading.is_open ≡ true → reading.value reached ≡ none → IsBased rows_of
+    pub is_small : length rows_of ≤ 2 ^ 31
+
+pub record IsWalked (store : Store) (reading : Reading) (code : Code) (source : Program)
+    (callee : Callee) : Type 1 where
+  pub spelled : IsSpelled store reading code source.declarations
+  pub is_closed : reading.is_open ≡ false
+  pub is_version : (instances : Instances)
+      → AreInstances source instances
+      → IsVersion source instances callee spelled.f
+
+abbrev pub scope_for : Declarations → (parameter_count : ℕ) → List Concrete → Scope
+scope_for declarations count arguments =
+    cond (eqb count 0) closed (scope_at declarations declarations.limits.max_type_depth arguments)
+
+-- The reading gives each value, and each callee that is listed, the meaning that it has at these
+-- arguments.
+pub record ReadsAt (declarations : Declarations) (graph : Graph) (parameter_count : ℕ)
+    (arguments : List Concrete) (listed : List ℕ) (reading : Reading) : Type 0 where
+  pub values : (term : ℕ) (own : Concrete)
+      → value_in (scope_for declarations parameter_count arguments) graph term ≡ some own
+      → reading.value term ≡ some own
+  pub callees : (term : ℕ) (own : Callee)
+      → IsIn term listed
+      → callee_at (scope_for declarations parameter_count arguments) graph term ≡ some own
+      → reading.callee term ≡ some own
+  pub is_open : reading.is_open ≡ ltb 0 parameter_count
+
+-- Each of the code's terms means something, and each type among them has a layout.
+abbrev pub AreMeant : Declarations → Scope → Graph → Store → Code → Type 0
+AreMeant declarations scope graph store code =
+    (position term : ℕ)
+    → get_elem? (within store.lists code.terms) position ≡ some term
+    → (is_some (meant scope graph term) ≡ true)
+      × (HasKind graph term (λ kind. is_type kind ≡ true)
+            ⊎ IsIn position (within store.lists code.types)
+          → (own : Concrete) × (value_in scope graph term ≡ some own)
+            × (is_some (layout_of declarations own) ≡ true))
+
+abbrev pub IsListed : Store → Code → (term : ℕ) → Type 0
+IsListed store code term =
+    IsScalar term ⊎ (term ≡ reached) ⊎ IsIn term (within store.lists code.terms)
+
+-- So the walk evaluates only terms that are known to have values.
+pub record ListsAll (store : Store) (code : Code) : Type 0 where
+  pub result : IsListed store code code.result
+  pub variables :
+      (term : ℕ) → IsIn term (within store.lists code.variables) → IsListed store code term
+  pub rows : (row : Row)
+      → IsIn row (listing_of store (code_of code))
+      → Mentions store (IsListed store code) row
+        × (row.op ≡ Op.call → IsIn row.c (within store.lists code.terms))
+
+pub record IsInstance (store : Store) (reading : Reading) (code : Code) (source : Program)
+    (callee : Callee) : Type 1 where
+  pub spelled : IsSpelled store reading code source.declarations
+  pub is_version : (instances : Instances)
+      → AreInstances source instances
+      → IsVersion source instances callee spelled.f
+  pub scoped : IsScopedIn store (listing_of store (code_of code))
+  pub listed : reading.is_open ≡ true → ListsAll store code
+
+pub record IsTemplate (store : Store) (graph : Graph) (code : Code) (parameter_count : ℕ)
+    (source : Program) (id : ℕ) : Type 1 where
+  pub f : Function
+  pub is_function : source.functions id ≡ some f
+  pub has_count : f.generics.parameter_count ≡ parameter_count
+  pub lists_terms : ListsTerms store.lists code
+  pub is_inside :
+      IsInside code.instructions store.instructions × IsInside code.variables store.lists
+  pub terms_in : AreIn graph (within store.lists code.terms)
+  pub starts_closed :
+      parameter_count ≡ 0 → (terms : Environment) × Starts source.declarations f [] terms
+  pub closed_terms : parameter_count ≡ 0 → AreMeant source.declarations closed graph store code
+  pub starts :
+      (later : Graph) (instance : ℕ) (values : List ℕ)
+      (usable : AreUsable source.declarations later instance store.lists code parameter_count
+        values)
+      → IsBefore graph later
+      → IsGraph later
+      → (terms : Environment) × Starts source.declarations f usable.arguments terms
+  pub at : (arguments : List Concrete) (terms : Environment) (reading : Reading)
+      → Starts source.declarations f arguments terms
+      → ((it : Concrete) → IsIn it arguments → CanWrite source.declarations.target it)
+      → ReadsAt source.declarations graph parameter_count arguments
+          (within store.lists code.terms)
+          reading
+      → AreMeant source.declarations
+          (scope_for source.declarations parameter_count arguments)
+          graph store code
+      → IsInstance store reading code source (record { id = id; generic_args = arguments })

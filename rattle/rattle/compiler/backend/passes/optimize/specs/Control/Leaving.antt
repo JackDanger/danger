@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the shapes of a body say of it, and what is asked of the exits that leave it.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsLeaf
+from Rattle.mir_optimizer.types use passes-control-shapes-Shape as Shape
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Syntax use
+    Arms, Body, Statement, arm, assign, block, exit, loop, otherwise, skip, switch, with_storage,
+    with_witness, ◌⨾◌
+from RattleMirOptimizer.Copying use is_skip
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub has_shape : Statement → Bool
+has_shape (with_storage _ _ _) = true
+has_shape (with_witness _ _ _ _ _) = true
+has_shape (Statement.cond _ _ _) = true
+has_shape (switch _ _) = true
+has_shape (block _) = true
+has_shape (loop _) = true
+has_shape _ = false
+
+-- Only assignments come before a branch.
+abbrev pub leads_to_test : Body → Bool
+leads_to_test skip = false
+leads_to_test (assign _ _ ⨾ rest) = leads_to_test rest
+leads_to_test (Statement.cond _ _ _ ⨾ _) = true
+leads_to_test (switch _ _ ⨾ _) = true
+leads_to_test _ = false
+
+abbrev pub starts_copied : List Shape → Bool
+starts_copied [] = false
+starts_copied (first ∷ _) = first.is_copied
+
+abbrev pub MayCopy : Body → List Shape → Type 0
+MayCopy body shapes = starts_copied shapes ≡ true → leads_to_test body ≡ true
+
+-- The first shape, those inside it, and those after them.
+pub record Split (shapes : List Shape) : Type 0 where
+  pub own : Shape
+  pub inside : List Shape
+  pub after : List Shape
+  pub parts : shapes ≡ own ∷ (inside ++ after)
+  pub count : own.inside ≡ length inside
+
+-- What is asked of an exit, by its depth from the body. It is last if it gets where the body's end
+-- does, and here if it is in no storage of the body.
+abbrev pub Rule : Type 1
+Rule = (depth : ℕ) (is_last is_here : Bool) → Type 0
+
+abbrev pub no_exit : Rule
+no_exit _ _ _ = ⊥
+
+abbrev pub any_exit : Rule
+any_exit _ _ _ = ⊤
+
+abbrev pub last_if : Bool → Rule → Rule
+last_if test P depth is_last = P depth (test && is_last)
+
+abbrev pub is_tail : Shape → (rest : Body) → Bool
+is_tail own rest = is_skip rest && not own.is_copied
+
+abbrev pub IsMarked : Shape → (is_last is_here : Bool) → Type 0
+IsMarked own is_last is_here =
+    (is_last ≡ false → own.needs_block ≡ true) × (is_here ≡ false → own.is_pinned ≡ true)
+
+abbrev pub in_block : Shape → Rule → Rule
+in_block own _ zero = IsMarked own
+in_block own P (suc depth) = last_if (not own.is_pinned) P depth
+
+abbrev pub in_loop : Rule → Rule
+in_loop _ zero = any_exit 0
+in_loop P (suc depth) = last_if false P depth
+
+abbrev pub in_storage : Rule → Rule
+in_storage P depth _ _ = P depth false false
+
+abbrev pub LeafObeys : Rule → Statement → Type 0
+LeafObeys P (exit depth) = P depth true true
+LeafObeys _ it = IsLeaf 0 it
+
+-- The shapes are those of the body, and each exit meets the rule.
+unfoldable mutual
+  pub Obeys : Rule → Body → List Shape → Type 0
+  Obeys _ skip _ = ⊤
+  Obeys P (it ⨾ rest) shapes =
+      cond (has_shape it)
+        ((split : Split shapes) × ObeysInside (last_if (is_tail split.own rest) P) it split.own
+            split.inside
+          × MayCopy rest split.after
+          × Obeys P rest split.after)
+        (LeafObeys P it × Obeys P rest shapes)
+
+  pub ObeysInside : Rule → Statement → (own : Shape) (inside : List Shape) → Type 0
+  ObeysInside P (block body) own inside = Obeys (in_block own P) body inside
+  ObeysInside P (loop body) _ inside = Obeys (in_loop P) body inside
+  ObeysInside P (with_storage _ _ body) _ inside = Obeys (in_storage P) body inside
+  ObeysInside P (Statement.cond _ on_true on_false) _ inside =
+      (first : Split inside) × Obeys P on_true first.inside
+      × ((second : Split first.after) × Obeys P on_false second.inside × ⊤)
+  ObeysInside P (switch _ arms) _ inside = CasesObey P arms inside
+  ObeysInside _ _ _ _ = ⊥
+
+  pub CasesObey : Rule → Arms → List Shape → Type 0
+  CasesObey P (arm _ body rest) shapes =
+      (split : Split shapes) × Obeys P body split.inside × CasesObey P rest split.after
+  CasesObey P (otherwise body) shapes = (split : Split shapes) × Obeys P body split.inside × ⊤
+
+unfoldable pub ArmsObey : Rule → List Body → List Shape → Type 0
+ArmsObey _ [] _ = ⊤
+ArmsObey P (body ∷ rest) shapes =
+    (split : Split shapes) × Obeys P body split.inside × ArmsObey P rest split.after
+
+abbrev pub IsShaped : Body → List Shape → Type 0
+IsShaped = Obeys any_exit

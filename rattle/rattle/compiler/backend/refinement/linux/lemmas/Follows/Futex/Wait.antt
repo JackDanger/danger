@@ -1,0 +1,715 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel's code for a futex wait.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.linux.specs.Lemmas.Follows.Calls use HasResult, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Always, Becomes, Guards, Stay, Wp, is_steady
+from Rattle.linux.specs.Lemmas.Follows.Futex.Faults use guarded_is_low, wp_fail_if_faults
+from Rattle.linux.specs.Lemmas.Follows.Futex.Queue use
+    Entry, MayWake, is_queued, private_key, queue_grows, queue_shrinks, requeues, with_queue,
+    without_slots
+from Rattle.linux.specs.Lemmas.Follows.Group use calm, hurried, is_doomed, is_quiet
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    as_last_step, assigned_other, assigned_own, logs, own_task, queue_keeps, seating_keeps,
+    unchanged, wp_await, wp_bind, wp_chance, wp_demand, wp_fail_if, wp_get, wp_get_modify, wp_if,
+    wp_pure, wp_request, wp_weaken, wp_when, ◌◁◌
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsQueue, Local, Scene, Sees, Setup, ends_with, host_of, is_leaving, one_seat, pages_in,
+    processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Quiet use
+    ending_signals, knows_hurried, quiet_not_woken, quiet_signals, wp_fail_interrupted,
+    wp_may_be_interrupted
+from Rattle.linux.specs.Lemmas.Follows.Space use in_task_size, layout_has_pages
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Service, waits
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    KernelStep, Phase, Task, answered, asleep, by_kernel, entered, in_kernel, retries, settles,
+    skips_sleep, sleeps, stops_sleeping
+from RattleThreads.Runs use is_stuck, is_waiting_on, stays, then_steps
+from RattleX86Words.Proofs.Words use word_arithmetic
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, ofNat, toNat
+from X86.Init use eqBits, eqNat, ◌!=◌, ◌#◌, ◌==◌
+from X86.Proofs.Basics use and_left, and_right, by_cases, by_option, eq_of_beq
+from X86.State.Translation use AccessKind, eqAccessKind
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Abi.Errno use EAGAIN, ETIMEDOUT
+from X86User.Abi.Flags use FUTEX_BITSET_MATCH_ANY
+from X86User.Linux.Choose use choose
+from X86User.Linux.External.Marshal use
+    TimeLimit, pinTimespec, readNow, readTimeLimit, rereadTime, waitWithTimeout
+from X86User.Linux.Futex use
+    FutexKey-malformed, State-futexFile, State-isExternalFutex, State-isInternalFutex, State-queued,
+    State-validKey, checkWaitKey, enqueueIfEqual, finishWait, futexWait, joinQueue, mayEndWait,
+    mayTimeOut, retryWait, sleepUntil, unqueue, wakesSpuriously
+from X86User.Linux.Interface use KernelChoice, Request
+from X86User.Linux.Mm.Pages use MmState-mustFault, State-isUserAddress, State-spacePages
+from X86User.Linux.Monad use
+    M, anyBits, askWorld, awaitReply, block, drain, forM, load32, negErrno, peek, pinRead,
+    unpinReads
+from X86User.Linux.Signal.Pending use State-signalPending, mayBeInterrupted
+use X86User.Linux.State
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use get, getModifyState
+from X86User.Machine.KernelProg use KernelReq
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub low_bits : (address : U64) → Bits.field address 0 2 ≡ toNat address % 4
+unfolding word_arithmetic Bits.field
+low_bits address = omega
+
+pub is_malformed :
+    (address : U64) → FutexKey-malformed (private_key address) ≡ not (eqb (toNat address % 4) 0)
+is_malformed address =
+    let has_mask : (FUTEX_BITSET_MATCH_ANY == 0 # 32) ≡ false = unfold word_arithmetic in refl in
+    grind_qf only (has_mask, low_bits address)
+
+pub is_internal : (kernel : State) (address : U64)
+    → eqb (toNat address % 4) 0 && ltb (toNat address + 4096) (2 ^ 47) ≡ true
+    → State-isInternalFutex kernel (private_key address) ≡ true
+unfolding State-isInternalFutex State-validKey State-futexFile State-isUserAddress State-spacePages
+is_internal _ _ usable = grind_qf
+
+pub is_not_external :
+    (kernel : State) (address : U64) → State-isExternalFutex kernel (private_key address) ≡ false
+unfolding State-isExternalFutex State-futexFile
+is_not_external _ _ = grind_qf
+
+abbrev IsFutex : U64 → Type 0
+IsFutex address = (toNat address % 4 ≡ 0) × toNat address + 4096 < 2 ^ 47
+
+futex_is_internal : (kernel : State) (address : U64)
+    → IsFutex address
+    → State-isInternalFutex kernel (private_key address) ≡ true
+futex_is_internal kernel address valid =
+    is_internal kernel address (grind_qf only (valid.0, valid.1))
+
+is_aligned :
+    (address : U64) → FutexKey-malformed (private_key address) ≡ false → toNat address % 4 ≡ 0
+is_aligned address well_formed = grind_qf only (sym (is_malformed address) ∙ well_formed)
+
+is_positive : (word : U64) → ltb 0 (toNat word) ≡ not (word == 0 # 64)
+unfolding word_arithmetic
+is_positive _ = grind_qf
+
+abbrev for_read : U64 → (size : ℕ) → Buffer
+for_read start size = record { start = start; size = size; kind = AccessKind.read }
+
+abbrev AreReads : List Buffer → Type 0
+AreReads pins = List.filter (λ (it : Buffer). it.kind == AccessKind.write) pins ≡ []
+
+in_time : (time : U64) (offset : Bits 4)
+    → toNat time + 4096 < 2 ^ 47
+    → (at : ℕ) → in_range (range (toNat (BitVec.add time (ofNat 64 (toNat offset)))) 1) at ≡ true
+    → in_range (range (toNat time) 16) at ≡ true
+in_time time offset low _ inside =
+    let small = BitVec.toNat_lt offset in
+    let same : toNat (BitVec.add time (ofNat 64 (toNat offset))) ≡ toNat time + toNat offset =
+      unfold word_arithmetic in omega (small, low) in
+    grind_qf only (small, same, inside)
+
+unless_some : {A : Type 0} (it : Option A) → ¬ (is_some it ≡ true) → it ≡ none
+unless_some none _ = refl
+unless_some (some _) never = absurd (never refl)
+
+at_stay :
+    {setup : Setup} {slot : ℕ} {A : Type 0} {Returns : A → Stay setup → Type 0}
+    {Fails : ℕ → Stay setup → Type 0} {program : M A} {stay known : Stay setup}
+    → stay ≡ known
+    → Wp slot Returns Fails program known
+    → Wp slot Returns Fails program stay
+at_stay {slot} {Returns} {Fails} {program} same = subst (Wp slot Returns Fails program) (sym same)
+
+either_is_quiet : (is_hurried : Bool) → is_quiet (cond is_hurried hurried calm) ≡ true
+either_is_quiet true = refl
+either_is_quiet false = refl
+
+mod _ (setup : Setup) (slot : ℕ) (id : ThreadId) (registers : Registers) (address : U64)
+    (expected : Bits 32) (limit : Option Range) where
+  abbrev pub the_wait : Service
+  the_wait = waits (toNat address) (toNat expected) limit
+
+  abbrev task_in : Phase → Task (processor_of setup)
+  task_in phase = in_kernel registers the_wait phase
+
+  abbrev stay_in : Phase → (is_hurried is_drained : Bool) → Stay setup
+  stay_in phase is_hurried is_drained = record (entering setup id (task_in phase)) {
+    local.mood = cond is_hurried hurried calm;
+    local.is_drained = is_drained;
+  }
+
+  abbrev pub Gives : U64 → Stay setup → Type 0
+  Gives = HasResult slot registers the_wait
+
+  abbrev pub Failed : ℕ → Stay setup → Type 0
+  Failed code = Gives (negErrno code)
+
+  abbrev pub Done : Unit {0} → Stay setup → Type 0
+  Done _ = Gives (0 # 64)
+
+  abbrev with_result : U64 → Phase
+  with_result result = answered (from_bits i64 (toNat result))
+
+  -- ## Steps
+
+  mod _ (is_hurried is_drained : Bool) {now : Scene setup} (before after : Phase) where
+    changes_phase : (queue : List Entry)
+        → Sees slot (stay_in before is_hurried is_drained).local now
+        → now.process.tasks id ≡ task_in before
+        → KernelStep (host_of setup) now.process id registers the_wait before after now.process
+        → IsQueue now.seats (assigned now.process.tasks id (task_in after)) queue
+        → Becomes slot
+            (stay_in before is_hurried is_drained)
+            now
+            (with_queue now.kernel queue)
+            now.events
+            (stay_in after is_hurried is_drained).local
+    changes_phase queue sees found step is_queue =
+        requeues sees queue (assigned now.process.tasks id (task_in after)) (task_in after)
+          (then_steps id sees.scene.is_running (by_kernel found step) stays) is_queue
+          (seating_keeps id (task_in after) slot sees.scene.seating sees.knows.seat
+            (ap (ends_with {processor = processor_of setup}) found)
+            (ap (is_leaving {processor = processor_of setup}) found))
+          (λ other differ. inl (assigned_other now.process.tasks id other (task_in after) differ))
+          (inl (assigned_own now.process.tasks id (task_in after))) λ _. refl
+
+  -- Another thread has woken this one, so any phase that allows for that describes it.
+  was_woken :
+      (is_hurried is_drained : Bool) {now : Scene setup} (before after : Phase) (queue : List Entry)
+      → Sees slot (stay_in before is_hurried is_drained).local now
+      → IsQueue now.seats now.process.tasks queue
+      → MayWake (task_in after) (now.process.tasks id)
+      → Becomes slot
+          (stay_in before is_hurried is_drained)
+          now
+          (with_queue now.kernel queue)
+          now.events
+          (stay_in after is_hurried is_drained).local
+  was_woken _ _ {now} _ after queue sees is_queue found =
+      requeues sees queue now.process.tasks (task_in after) stays is_queue sees.scene.seating
+        (λ _ _. inl refl) found λ _. refl
+
+  mod _ {local : Local setup} {now : Scene setup} (sees : Sees slot local now) where
+    queued_if_asleep :
+        State-queued now.kernel slot ≡ is_some (sleeps_on (now.process.tasks local.id))
+    unfolding State-queued
+    queued_if_asleep =
+        is_queued sees.scene.queue slot local.id sees.knows.seat
+          λ other seated. one_seat sees.scene.seating other slot local.id seated sees.knows.seat
+
+    leaves_queue : (new : ThreadId → Task (processor_of setup))
+        → sleeps_on (new local.id) ≡ none
+        → ((other : ThreadId) → other ≢ local.id → new other ≡ now.process.tasks other)
+        → IsQueue now.seats new (without_slots [ slot ] now.kernel.futexQueue)
+    leaves_queue new awake others =
+        let is_own : (other : ThreadId) → other ≡ local.id → sleeps_on (new other) ≡ none =
+          λ _ same. ap (λ who. sleeps_on (new who)) same ∙ awake in
+        queue_shrinks sees.scene.queue [ slot ] new
+          (λ place other seated is_left. ap (sleeps_on {processor = processor_of setup}) (
+            others other λ same. grind_qf only (is_left,
+              one_seat sees.scene.seating place slot local.id (seated ∙ ap some same)
+                sees.knows.seat)))
+          (λ place other seated is_gone.
+            let same : place ≡ slot = grind_qf only is_gone in
+            is_own other
+              (some-injective other local.id (sym seated ∙ ap now.seats same ∙ sees.knows.seat)))
+          λ other at found.
+            ap (sleeps_on {processor = processor_of setup})
+              (sym (others other λ same. none-ne-some at (sym (is_own other same) ∙ found)))
+            ∙ found
+
+  mod _ (is_hurried is_drained may_retry : Bool) {Fails : ℕ → Stay setup → Type 0}
+      {Returns : State → Stay setup → Type 0} where
+    -- The thread takes itself off the queue, and learns whether it was still there.
+    wp_unqueue : (after if_woken : Phase)
+        → MayWake (task_in if_woken) (task_in (answered (pos 0)))
+        → sleeps_on (task_in after) ≡ none
+        → ((process : Middle.Process (processor_of setup))
+            → KernelStep
+                (host_of setup)
+                process id registers the_wait
+                (asleep may_retry)
+                after process)
+        → ((kernel : State) (learns : Bool)
+            → State-queued kernel slot ≡ true
+            → (State-signalPending kernel slot || List.contains kernel.spuriouslyWoken slot ≡ true
+                → learns ≡ true)
+            → Returns kernel (stay_in after learns is_drained))
+        → ((kernel : State)
+            → State-queued kernel slot ≡ false
+            → Returns kernel (stay_in if_woken is_hurried is_drained))
+        → Wp slot Returns Fails
+            (getModifyState (unqueue [ slot ]))
+            (stay_in (asleep may_retry) is_hurried is_drained)
+    unfolding unqueue
+    wp_unqueue after if_woken covers awake step still woken = wp_get_modify _ λ now sees.
+        let queue = without_slots [ slot ] now.kernel.futexQueue in
+        let is_asleep = λ (task : Task (processor_of setup)). is_some (sleeps_on task) in
+        elim sees.knows.task [
+          | inl found ↦
+              let queued = queued_if_asleep sees ∙ ap is_asleep found in
+              let moved =
+                changes_phase is_hurried is_drained (asleep may_retry) after queue sees found
+                  (step now.process)
+                  (leaves_queue sees (assigned now.process.tasks id (task_in after))
+                    (ap (sleeps_on {processor = processor_of setup})
+                        (assigned_own now.process.tasks id (task_in after))
+                      ∙ awake)
+                    λ other. assigned_other now.process.tasks id other (task_in after)) in
+              by_cases (State-signalPending now.kernel slot)
+                (λ due. ((stay_in after true is_drained).local,
+                  record {
+                    process = moved.process;
+                    reserved = moved.reserved;
+                    moves = moved.moves;
+                    knows =
+                        knows_hurried moved.knows (either_is_quiet is_hurried)
+                          unfold State.task in quiet_signals sees (either_is_quiet is_hurried) due;
+                    same_count = moved.same_count;
+                    table = moved.table;
+                    opens = λ _ _ _ found. inl found;
+                    keeps_window = λ _ _ never. absurd (false≢true never);
+                    guards = λ _ member. elim member [ ];
+                  },
+                  still now.kernel true queued λ _. refl))
+                λ not_due. ((stay_in after is_hurried is_drained).local, moved,
+                  still now.kernel is_hurried queued λ either. absurd (
+                    grind_qf only
+                      (either, not_due, quiet_not_woken sees (either_is_quiet is_hurried))))
+          | inr found ↦ ((stay_in if_woken is_hurried is_drained).local,
+              was_woken is_hurried is_drained (asleep may_retry) if_woken queue sees
+                (leaves_queue sees now.process.tasks
+                  (ap (sleeps_on {processor = processor_of setup}) found.1) λ _ _. refl)
+                (subst (MayWake (task_in if_woken)) (sym found.1) covers),
+              woken now.kernel (queued_if_asleep sees ∙ ap is_asleep found.1))
+        ]
+
+  -- ## Results
+
+  -- A wait that isn't asleep may end with any result.
+  gives_any : (is_hurried is_drained : Bool) (pins : List Buffer) (result : U64)
+      → Gives result (record (stay_in entered is_hurried is_drained) { pins = pins })
+  gives_any true _ _ _ = (refl, inl refl)
+  gives_any false is_drained _ result = (refl,
+      inr (refl,
+        λ now sees.
+          let found = own_task sees refl in
+          ((stay_in (with_result result) false is_drained).local,
+            as_last_step
+              ◁ changes_phase false is_drained entered (with_result result) now.kernel.futexQueue
+                  sees found (skips_sleep _)
+                  (queue_keeps id (task_in (with_result result)) sees.scene.queue
+                    (ap (sleeps_on {processor = processor_of setup}) (sym found))),
+            (refl, refl))))
+
+  gives_own : (is_hurried is_drained : Bool) (result : U64)
+      → Gives result (stay_in (with_result result) is_hurried is_drained)
+  gives_own true _ _ = (refl, inl refl)
+  gives_own false is_drained result = (refl,
+      inr (refl,
+        λ _ sees.
+          ((stay_in (with_result result) false is_drained).local, unchanged sees, (refl, refl))))
+
+  gives_zero : (is_hurried is_drained : Bool)
+      → Gives (0 # 64) (stay_in (answered (pos 0)) is_hurried is_drained)
+  unfolding word_arithmetic
+  gives_zero is_hurried is_drained = gives_own is_hurried is_drained (0 # 64)
+
+  -- ## Joining the queue
+
+  -- The thread is on the queue, unless it has been woken.
+  abbrev Joined : Unit {0} → Stay setup → Type 0
+  Joined _ stay = (is_hurried : Bool) × (stay ≡ stay_in (asleep true) is_hurried true)
+
+  wp_enqueue :
+      IsFutex address
+      → (is_hurried is_drained : Bool) {Returns : Unit {0} → Stay setup → Type 0}
+      → Returns tt (stay_in (asleep true) is_hurried true)
+      → Wp slot Returns Failed
+          (enqueueIfEqual slot (private_key address) expected)
+          (stay_in entered is_hurried is_drained)
+  unfolding enqueueIfEqual drain load32
+  wp_enqueue valid is_hurried _ h = wp_bind _ _ (
+      wp_request KernelReq.drain (
+        wp_bind _ _ (
+          wp_request (KernelReq.load address _) (refl, refl,
+            λ now sees word same.
+              let found = own_task sees refl in
+              by_cases (word == expected)
+                (λ matches. ((stay_in (asleep true) is_hurried true).local,
+                  rw matches (
+                    changes_phase is_hurried true entered (asleep true)
+                      (now.kernel.futexQueue ++ [ (slot, private_key address) ]) sees found
+                      (sleeps (sees.knows.drained refl)
+                        (sym same ∙ ap toNat (eq_of_beq word expected matches)))
+                      (queue_grows sees.scene.queue slot id (task_in (asleep true)) address
+                        sees.knows.seat (ap (sleeps_on {processor = processor_of setup}) found) refl
+                        valid.0 valid.1)),
+                  wp_fail_if (word != expected) EAGAIN
+                    (λ differs. absurd (false≢true (ap not (sym matches) ∙ differs))) λ _. h))
+                λ differs. ((stay_in entered is_hurried true).local, rw differs (unchanged sees),
+                  wp_fail_if (word != expected) EAGAIN
+                    (λ _. gives_any is_hurried true [] (negErrno EAGAIN))
+                    λ matches. absurd (false≢true (sym matches ∙ ap not differs)))))))
+
+  abbrev MayEnd : M (Unit {0}) → Type 0
+  MayEnd program =
+      (is_hurried : Bool)
+      → Wp slot (λ _ stay. (learns : Bool) × (stay ≡ stay_in entered learns true)) Failed program
+          (stay_in entered is_hurried true)
+
+  mod _ (is_hurried is_drained : Bool) {now : Scene setup}
+      (sees : Sees slot (stay_in entered is_hurried is_drained).local now) where
+    is_present : (pages_in now).is_present (toNat address) ≡ true
+    is_present =
+        let is_first : in_range (range (toNat address) 4) (toNat address) ≡ true = grind_qf only in
+        ((sees.sound id).futex (toNat address) (
+          ap (λ (task : Task (processor_of setup)). is_waiting_on task (toNat address))
+            (own_task sees refl)
+          ∙ is_first)).is_mapped
+
+    never_faults : ¬ (MmState-mustFault now.kernel.mm AccessKind.read address ≡ true)
+    unfolding MmState-mustFault
+    never_faults =
+        rw ((layout_has_pages sees.scene.layout).looks_up AccessKind.read _ is_present) false≢true
+
+  wp_recheck :
+      IsFutex address
+      → (is_hurried : Bool) {Returns : Unit {0} → Stay setup → Type 0}
+      → Returns tt (stay_in entered is_hurried true)
+      → Wp slot Returns Failed
+          (checkWaitKey (private_key address))
+          (stay_in entered is_hurried true)
+  unfolding checkWaitKey
+  wp_recheck valid is_hurried h = wp_bind _ _ (
+      wp_fail_if _ _ (λ _. gives_any is_hurried true [] _)
+        λ _. wp_bind _ _ (
+          wp_get λ now sees. wp_bind _ _ (
+            wp_when _ _ (λ faults. absurd (never_faults is_hurried true sees faults))
+              λ _.
+                wp_when _ _
+                  (λ outside. absurd (false≢true
+                      (ap not (sym (futex_is_internal now.kernel address valid)) ∙ outside)))
+                  λ _. h)))
+
+  wp_retry :
+      IsFutex address
+      → (may_end : M (Unit {0})) → MayEnd may_end
+      → (times : ℕ) (is_hurried : Bool)
+      → Wp slot Joined Failed
+          (retryWait slot (private_key address) expected may_end times)
+          (stay_in (asleep true) is_hurried true)
+  unfolding retryWait
+  wp_retry _ _ _ zero is_hurried = wp_pure (is_hurried, refl)
+  wp_retry valid may_end ends_well (suc times) is_hurried = wp_bind _ _ (
+      wp_chance _ λ again.
+        wp_when again _
+          (λ _. wp_bind _ _ (
+            wp_unqueue is_hurried true true entered (asleep true) (inr (refl, refl)) refl
+              (λ _. retries)
+              (λ kernel learns queued _.
+                wp_when _ _
+                  (λ _. wp_bind _ _ (
+                    wp_demand _ (futex_is_internal kernel address valid) (
+                      wp_bind _ _ (
+                        wp_weaken (ends_well learns)
+                          (λ _ _ next. at_stay next.1 (
+                            wp_bind _ _ (
+                              wp_recheck valid next.0 (
+                                wp_bind _ _ (
+                                  wp_enqueue valid next.0 true
+                                    (wp_retry valid may_end ends_well times next.0))))))
+                          λ _ _ it. it))))
+                  λ gone. absurd (false≢true (sym gone ∙ queued)))
+              λ kernel gone.
+                wp_when _ _ (λ queued. absurd (false≢true (sym gone ∙ queued)))
+                  λ _. (is_hurried, refl)))
+          λ _. (is_hurried, refl))
+
+  wp_join : (may_end : M (Unit {0}))
+      → MayEnd may_end
+      → Wp slot Joined Failed
+          (joinQueue slot (private_key address) expected may_end)
+          (stay_in entered false false)
+  unfolding joinQueue checkWaitKey choose
+  wp_join may_end ends_well = wp_bind _ _ (
+      wp_bind _ _ (
+        wp_fail_if _ _ (λ _. gives_any false false [] _)
+          λ well_formed. wp_bind _ _ (
+            wp_get λ now sees.
+              let valid : IsFutex address = (is_aligned address well_formed,
+                in_task_size sees.scene.layout _ (is_present false false sees)) in
+              wp_bind _ _ (
+                wp_when _ _ (λ faults. absurd (never_faults false false sees faults))
+                  λ _.
+                    wp_when _ _
+                      (λ outside. absurd (false≢true
+                          (ap not (sym (futex_is_internal now.kernel address valid)) ∙ outside)))
+                      λ _. wp_bind _ _ (
+                        wp_request (KernelReq.choose KernelChoice.retries) λ times _. wp_bind _ _ (
+                          wp_enqueue valid false false
+                            (wp_retry valid may_end ends_well times false)))))))
+
+  interrupts_end_well : (code : ℕ) → MayEnd (mayBeInterrupted slot (λ it. it) code)
+  interrupts_end_well code is_hurried =
+      wp_may_be_interrupted (λ it. it) code
+        (λ _ sees. quiet_signals sees (either_is_quiet is_hurried)) (either_is_quiet is_hurried)
+        (is_hurried, refl) (true, refl) (gives_any true true [] (negErrno code))
+
+  -- ## Sleeping
+
+  wp_settle : (is_hurried : Bool) {Returns : Bool → Stay setup → Type 0}
+      → Returns false (stay_in (asleep false) is_hurried true)
+      → Wp slot Returns Failed (wakesSpuriously slot) (stay_in (asleep true) is_hurried true)
+  unfolding wakesSpuriously get
+  wp_settle is_hurried h = wp_bind _ _ (
+      wp_get_modify _ λ now sees. ((stay_in (asleep false) is_hurried true).local,
+        elim sees.knows.task [
+          | inl found ↦
+              changes_phase is_hurried true (asleep true) (asleep false) now.kernel.futexQueue sees
+                found settles
+                (queue_keeps id (task_in (asleep false)) sees.scene.queue
+                  (ap (sleeps_on {processor = processor_of setup}) (sym found)))
+          | inr found ↦
+              was_woken is_hurried true (asleep true) (asleep false) now.kernel.futexQueue sees
+                sees.scene.queue (inr (refl, found.1))
+        ],
+        wp_if (List.contains now.kernel.spuriouslyWoken slot) _ _
+          (λ woken.
+            absurd (false≢true (sym (quiet_not_woken sees (either_is_quiet is_hurried)) ∙ woken)))
+          λ _. wp_pure h))
+
+  wp_finish : (is_hurried : Bool) (code : ℕ) (is_late : Bool)
+      → Wp slot Done Failed (finishWait slot code is_late) (stay_in (asleep false) is_hurried true)
+  unfolding finishWait
+  wp_finish is_hurried code is_late =
+      let result = cond is_late (negErrno ETIMEDOUT) (0 # 64) in
+      let gives = λ (learns : Bool) (late : Bool) (same : is_late ≡ late).
+        subst
+          (λ b.
+            Gives (cond b (negErrno ETIMEDOUT) (0 # 64)) (stay_in (with_result result) learns true))
+          same (gives_own learns true result) in
+      wp_bind _ _ (
+        wp_unqueue is_hurried true false (with_result result) (answered (pos 0)) (inl refl) refl
+          (λ _. stops_sleeping _)
+          (λ kernel learns queued informed. wp_bind _ _ (
+            wp_fail_if _ _ (λ late. gives learns true (ap (◌&& is_late) (sym queued) ∙ late))
+              λ on_time.
+                wp_when _ _
+                  (λ due.
+                    let is_hurried_now =
+                      ap (λ b. cond b hurried calm)
+                        (informed (and_right (State-queued kernel slot) _ due)) in
+                    wp_fail_interrupted code is_hurried_now
+                      (refl, inl (ap is_doomed is_hurried_now)))
+                  λ _. gives learns false (ap (◌&& is_late) (sym queued) ∙ on_time)))
+          λ kernel gone. wp_bind _ _ (
+            wp_fail_if _ _
+              (λ late. absurd (false≢true (sym gone ∙ and_left (State-queued kernel slot) _ late)))
+              λ _.
+                wp_when _ _
+                  (λ due.
+                    absurd (false≢true (sym gone ∙ and_left (State-queued kernel slot) _ due)))
+                  λ _. gives_zero is_hurried true))
+
+  abbrev Finishes : (code : ℕ) → Bool → Stay setup → Type 0
+  Finishes code is_late = Wp slot Done Failed (finishWait slot code is_late)
+
+  abbrev sleep : Option TimeLimit → M Bool
+  sleep time = sleepUntil slot time λ it. not (State-queued it slot)
+
+  not_over : {local : Local setup} {now : Scene setup}
+      → Sees slot local now
+      → not (State-queued now.kernel slot) || State-signalPending now.kernel slot ≡ false
+      → (now.kernel.groupExit ≡ none) × (is_some (sleeps_on (now.process.tasks local.id)) ≡ true)
+  not_over {now} sees goes_on =
+      (unless_some now.kernel.groupExit
+          λ ending. grind_qf only (goes_on, ending_signals slot now.kernel ending),
+        sym (queued_if_asleep sees) ∙ grind_qf only goes_on)
+
+  wp_sleep :
+      limit ≡ none
+      → (code : ℕ) (is_hurried : Bool)
+      → Wp slot (Finishes code) Failed (sleep none) (stay_in (asleep true) is_hurried true)
+  unfolding sleepUntil block
+  wp_sleep no_limit code is_hurried = wp_bind _ _ (
+      wp_settle is_hurried (
+        wp_bind _ _ (
+          wp_request (KernelReq.block _) λ now sees.
+            (λ goes_on. ((not_over sees goes_on).0,
+                elim sees.knows.task [
+                  | inl found ↦
+                      ap (is_stuck {processor = processor_of setup}) found
+                      ∙ ap
+                          (λ it. is_stuck {processor = processor_of setup} (
+                            in_kernel registers (waits (toNat address) (toNat expected) it)
+                              (asleep false)))
+                          no_limit
+                  | inr found ↦ absurd (false≢true (
+                        ap (λ (task : Task (processor_of setup)). is_some (sleeps_on task))
+                          (sym found.1)
+                        ∙ (not_over sees goes_on).1))
+                ]),
+              λ _. ((stay_in (asleep false) is_hurried true).local, unchanged sees,
+                wp_pure (wp_finish is_hurried code false))))))
+
+  wp_await_time :
+      (stay : Stay setup) (time : List Byte) (is_over : State → Bool)
+      {Returns : Option (Unit {0}) → Stay setup → Type 0}
+      → ((now : Scene setup)
+          → Sees slot stay.local now
+          → is_over now.kernel ≡ false
+          → now.kernel.groupExit ≡ none)
+      → ((found : Option (Unit {0})) → Returns found stay)
+      → Wp slot Returns Failed
+          (awaitReply (Request.timeout false false time) (λ _. true) is_over)
+          stay
+  wp_await_time stay time is_over goes_on h =
+      wp_await (Request.timeout false false time) (λ _. true) is_over (tt,
+          λ now sees. (goes_on now sees, λ _. (stay.local, unchanged sees, h none),
+            λ found _ _. (stay.local, logs sees _ refl refl refl, h (some found))))
+
+  wp_sleep_until : (time : List Byte) (code : ℕ) (is_hurried : Bool)
+      → Wp slot
+          (Finishes code)
+          Failed
+          (sleep (some (record { realtime = false; absolute = false; timespec = time })))
+          (stay_in (asleep true) is_hurried true)
+  unfolding sleepUntil waitWithTimeout askWorld
+  wp_sleep_until time code is_hurried = wp_bind _ _ (
+      wp_settle is_hurried (
+        wp_bind _ _ (
+          wp_bind _ _ (
+            wp_request (KernelReq.send (Request.timeout false false time) λ it. it) λ _ sees.
+              ((stay_in (asleep false) is_hurried true).local, logs sees _ refl refl refl,
+                wp_await_time _ time _ (λ _ later goes_on. (not_over later goes_on).0)
+                  λ _. wp_pure (wp_finish is_hurried code _))))))
+
+  -- ## Reading the time limit
+
+  abbrev pinning : List Buffer → Stay setup
+  pinning pins = record (stay_in entered false false) { pins = pins }
+
+  abbrev PinsReads : List Byte → Stay setup → Type 0
+  PinsReads _ stay = (pins : List Buffer) × AreReads pins × (stay ≡ pinning pins)
+
+  wp_read_now : (start : U64) (size : ℕ) (pins : List Buffer)
+      → AreReads pins
+      → Always slot (pinning pins) (λ _. Guards setup (task_in entered) (for_read start size))
+      → Wp slot PinsReads Failed (readNow start size) (pinning pins)
+  unfolding readNow peek pinRead
+  wp_read_now start size pins reads guards = wp_bind _ _ (
+      wp_request (KernelReq.peek (for_read start size)) λ now sees. (guards now sees,
+        λ found _. ((pinning pins).local, unchanged sees,
+          by_option found
+            (λ missed. rw missed (
+              wp_request (KernelReq.pinRead (for_read start size)) (guards now sees,
+                λ _ later _ _. ((pinning pins).local, unchanged later, (for_read start size ∷ pins,
+                  reads, refl)))))
+            λ _ seen. rw seen (wp_pure (pins, reads, refl)))))
+
+  mod _ (time : U64) (guards : Guards setup (task_in entered) (for_read time 16)) where
+    wp_reread : (left : ℕ) (bytes : List Byte) (pins : List Buffer)
+        → AreReads pins
+        → Wp slot PinsReads Failed (rereadTime time bytes left) (pinning pins)
+    unfolding rereadTime anyBits choose
+    wp_reread zero _ pins reads = wp_pure (pins, reads, refl)
+    wp_reread (suc left) _ pins reads = wp_bind _ _ (
+        wp_request (KernelReq.choose (KernelChoice.bits 4)) λ offset _. wp_bind _ _ (
+          wp_weaken
+            (wp_read_now _ 1 pins reads λ _ sees. (refl,
+              λ at inside. guards.1 at (
+                in_time time offset
+                  (guarded_is_low sees (for_read time 16) guards (toNat time) (grind_qf only)) at
+                  inside)))
+            (λ _ _ next. at_stay next.2 (wp_reread left _ next.0 next.1)) λ _ _ it. it))
+
+    wp_pin_time : {Returns : List Byte → Stay setup → Type 0}
+        → ((bytes : List Byte) → Returns bytes (stay_in entered false false))
+        → Wp slot Returns Failed (pinTimespec time) (stay_in entered false false)
+    unfolding pinTimespec anyBits choose unpinReads
+    wp_pin_time h = wp_bind _ _ (
+        wp_fail_if_faults (for_read time 16) guards (
+          wp_bind _ _ (
+            wp_weaken (wp_read_now time 16 [] refl λ _ _. guards)
+              (λ first _ next. at_stay next.2 (
+                wp_bind _ _ (
+                  wp_request (KernelReq.choose (KernelChoice.bits 4)) λ times _. wp_bind _ _ (
+                    wp_weaken (wp_reread (toNat times) first next.0 next.1)
+                      (λ bytes _ last. at_stay last.2 (
+                        wp_bind _ _ (
+                          wp_fail_if _ _ (λ _. gives_any false false last.0 _)
+                            λ _. wp_bind _ _ (
+                              wp_request (KernelReq.unpin _)
+                                (at_stay (ap pinning last.1) (wp_pure (h bytes)))))))
+                      λ _ _ it. it))))
+              λ _ _ it. it)))
+
+  -- ## The whole call
+
+  pub wp_wait : (time : U64)
+      → limit ≡ only_if (ltb 0 (toNat time)) (range (toNat time) 16)
+      → Wp slot
+          (λ it. Wp slot Done Failed (futexWait slot (private_key address) expected it))
+          Failed
+          (readTimeLimit false false time)
+          (entering setup id (in_kernel registers the_wait entered))
+  unfolding readTimeLimit futexWait mayEndWait mayTimeOut forM
+  wp_wait time has_limit =
+      wp_if (time == 0 # 64) _ _
+        (λ is_null. wp_pure (
+          wp_bind _ _ (
+            wp_weaken
+              (wp_join _ λ is_hurried. wp_bind _ _ (wp_pure (interrupts_end_well _ is_hurried)))
+              (λ _ _ joined. at_stay joined.1 (
+                wp_bind _ _ (
+                  wp_sleep
+                    (has_limit
+                      ∙ ap (λ b. only_if b (range (toNat time) 16))
+                          (is_positive time ∙ ap not is_null))
+                    _ joined.0)))
+              λ _ _ it. it)))
+        λ not_null.
+          let is_timed =
+            has_limit
+            ∙ ap (λ b. only_if b (range (toNat time) 16)) (is_positive time ∙ ap not not_null) in
+          wp_bind _ _ (
+            wp_pin_time time (refl,
+                λ at inside. inl (refl,
+                  ap
+                      (λ it.
+                        is_steady setup
+                          (in_kernel registers (waits (toNat address) (toNat expected) it) entered)
+                          at)
+                      is_timed
+                    ∙ grind_qf only inside))
+              λ bytes. wp_pure (
+                wp_bind _ _ (
+                  wp_weaken
+                    (wp_join _ λ is_hurried. wp_bind _ _ (
+                      wp_bind _ _ (
+                        wp_bind _ _ (
+                          wp_await_time _ bytes _ (λ _ _ never. absurd (true≢false never))
+                            λ _.
+                              wp_fail_if _ _ (λ _. gives_any is_hurried true [] _)
+                                λ _. wp_pure (interrupts_end_well _ is_hurried)))))
+                    (λ _ _ joined. at_stay joined.1 (wp_bind _ _ (wp_sleep_until bytes _ joined.0)))
+                    λ _ _ it. it)))

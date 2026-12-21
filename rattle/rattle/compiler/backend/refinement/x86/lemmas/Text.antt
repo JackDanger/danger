@@ -1,0 +1,214 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which instruction the image has at an address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.x86_processor.specs.Instruction use
+    Host, IsAtSubset, decode_code, has_byte, is_kernel_entry
+from Rattle.x86_processor.specs.Lemmas.Breakpoint use IsGateFault, int3
+from Rattle.x86_processor.specs.Subset use IsInSubset
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use in_range
+from RattleLists.Cases use by_test, not_none, same_some
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Words.Proofs.Words use ofNat-toNat, toNat-ofNat_of_lt
+from X86.Base.Bits use Byte, ofNat, toNat
+from X86.Config.Config use CpuModel, Vendor
+from X86.Decode.Parser use Parser
+from X86.Init use Fin
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.Proofs.Unfold use all
+from X86.State.Interrupt use Exception
+use X86.Std.Fin as Fins
+use X86.Std.List as L
+from X86.Syntax.General use FarInstr, Move
+from X86.Syntax.Instr use Instr
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub HasBytes : Image → (start : ℕ) → List Byte → Type 0
+HasBytes image start bytes =
+    (i : ℕ) (b : Byte)
+    → L.get? bytes i ≡ some b
+    → (image.bytes (start + i) ≡ some (toNat b)) × (in_range image.code (start + i) ≡ true)
+
+-- The image has this instruction from `pc` up to `next`.
+pub record HasInstruction (host : Host) (image : Image) (pc : ℕ) (instruction : Instr) (next : ℕ)
+    : Type 0 where
+  pub bytes : List Byte
+  pub in_image : HasBytes image pc bytes
+  pub decodes :
+      (core : Fin (suc host.config.lastCore)) → Decodes (host.config.cfg.cpu core) bytes instruction
+  pub ends : next ≡ pc + L.length bytes
+
+decodes_as_fed :
+    (image : Image) {result : Instr × List Byte} (parser : Parser Instr) (bytes : List Byte)
+    (address : ℕ)
+    → HasBytes image address bytes
+    → Parser-feed parser bytes ≡ some result
+    → decode_code image parser address ≡ some result.0
+unfolding Parser-feed
+decodes_as_fed _ (Parser.ret _) _ _ _ fed = λ i. some (same_some fed i).0
+decodes_as_fed image (Parser.next rest) (b ∷ bytes) address in_image fed =
+    let same : address + 0 ≡ address = omega in
+    rw (rw same at (in_image 0 b refl).1, rw same at (in_image 0 b refl).0, ofNat-toNat b)
+      (decodes_as_fed image (rest b) bytes (suc address)
+        (λ i other listed.
+          let shift : suc address + i ≡ address + suc i = omega in
+          rw shift (in_image (suc i) other listed))
+        fed)
+decodes_as_fed _ _ _ _ _ fed = absurd cc
+
+pub has_one_instruction :
+    {host : Host} {image : Image} {pc next other_next : ℕ} {instruction other : Instr}
+    → HasInstruction host image pc instruction next
+    → HasInstruction host image pc other other_next
+    → instruction ≡ other
+has_one_instruction {image} {pc} one two = same_some (
+    sym (decodes_as_fed image _ one.bytes pc one.in_image ((one.decodes (Fins.first _)).out false))
+    ∙ decodes_as_fed image _ two.bytes pc two.in_image ((two.decodes (Fins.first _)).out false))
+
+pub is_at_subset : {host : Host} {image : Image} {pc next : ℕ} {instruction : Instr}
+    → HasInstruction host image pc instruction next
+    → IsInSubset host.uses_avx512 instruction
+    → IsAtSubset host image pc
+is_at_subset {image} {pc} {instruction} code is_in = (instruction, is_in,
+    λ core has_apx.
+      decodes_as_fed image _ code.bytes pc code.in_image ((code.decodes core).out has_apx))
+
+-- ## Entering the kernel
+
+reads_syscall :
+    (model : CpuModel) → Decodes model [ ofNat 8 0x0F, ofNat 8 0x05 ] (Instr.far FarInstr.syscall)
+unfolding all Parser-feed
+reads_syscall model =
+    elim model.vendor
+      as (λ it.
+        Decodes (record model { vendor = it }) [ ofNat 8 0x0F, ofNat 8 0x05 ]
+          (Instr.far FarInstr.syscall)) [
+            | Vendor.intel ↦ record { out = λ _. refl }
+            | Vendor.amd ↦ record { out = λ _. refl }
+          ]
+
+reads_ud2 : (model : CpuModel) → Decodes model [ ofNat 8 0x0F, ofNat 8 0x0B ] (Instr.move Move.ud2)
+unfolding all Parser-feed
+reads_ud2 model =
+    elim model.vendor
+      as (λ it.
+        Decodes (record model { vendor = it }) [ ofNat 8 0x0F, ofNat 8 0x0B ]
+          (Instr.move Move.ud2)) [
+            | Vendor.intel ↦ record { out = λ _. refl }
+            | Vendor.amd ↦ record { out = λ _. refl }
+          ]
+
+reads_int3 : (model : CpuModel) → Decodes model [ ofNat 8 0xCC ] int3
+unfolding all Parser-feed
+reads_int3 model =
+    elim model.vendor as (λ it. Decodes (record model { vendor = it }) [ ofNat 8 0xCC ] int3) [
+      | Vendor.intel ↦ record { out = λ _. refl }
+      | Vendor.amd ↦ record { out = λ _. refl }
+    ]
+
+-- A panic and an overflow each end the process with an instruction that always faults.
+abbrev pub trap_instruction : (is_panic : Bool) → Instr
+trap_instruction true = Instr.move Move.ud2
+trap_instruction false = int3
+
+-- The byte after its first.
+abbrev pub trap_byte : (is_panic : Bool) → ℕ
+trap_byte true = 0x0B
+trap_byte false = 0x0F
+
+abbrev pub IsTrapFault : (is_panic : Bool) → Exception → Type 0
+IsTrapFault true fault = fault ≡ Exception.invalidOpcode
+IsTrapFault false fault = IsGateFault fault
+
+pub byte_in_image : (image : Image) (address n : ℕ)
+    → has_byte image address n ≡ true
+    → (image.bytes address ≡ some n) × (in_range image.code address ≡ true)
+byte_in_image image address n found = grind_qf
+
+abbrev HasPair : Image → (pc first second : ℕ) → Type 0
+HasPair image pc first second =
+    (has_byte image pc first ≡ true) × (has_byte image (pc + 1) second ≡ true)
+
+has_one_byte : (image : Image) (pc byte : ℕ)
+    → byte < 256
+    → has_byte image pc byte ≡ true
+    → HasBytes image pc [ ofNat 8 byte ]
+has_one_byte image pc byte small has zero _ listed =
+    let same : pc + 0 ≡ pc = omega in
+    rw (same, ← same_some listed, toNat-ofNat_of_lt 8 byte small) (byte_in_image image pc byte has)
+has_one_byte _ _ _ _ _ (suc _) _ listed = absurd (not_none listed)
+
+has_two_bytes : (image : Image) (pc first second : ℕ)
+    → (first < 256) × (second < 256)
+    → HasPair image pc first second
+    → HasBytes image pc [ ofNat 8 first, ofNat 8 second ]
+has_two_bytes image pc first _ small has zero b listed =
+    let same : pc + 0 ≡ pc = omega in
+    rw (same, ← same_some listed, toNat-ofNat_of_lt 8 first small.0)
+      (byte_in_image image pc first has.0)
+has_two_bytes image pc _ second small has (suc zero) b listed =
+    rw (← same_some listed, toNat-ofNat_of_lt 8 second small.1)
+      (byte_in_image image (pc + 1) second has.1)
+has_two_bytes _ _ _ _ _ _ (suc (suc _)) _ listed = absurd (not_none listed)
+
+pub entry_instruction : (host : Host) (image : Image) (pc : ℕ)
+    → is_kernel_entry image pc ≡ true
+    → ((has_byte image (pc + 1) 0x05 ≡ true)
+        × HasInstruction host image pc (Instr.far FarInstr.syscall) (pc + 2))
+      ⊎ ((is_panic : Bool) × (has_byte image (pc + 1) (trap_byte is_panic) ≡ true)
+          × HasInstruction host image pc (trap_instruction is_panic) (pc + cond is_panic 2 1))
+entry_instruction host image pc is_entry =
+    let cases : HasPair image pc 0x0F 0x05
+        ⊎ HasPair image pc 0x0F 0x0B
+        ⊎ HasPair image pc 0xCC 0x0F =
+      grind_qf only is_entry in
+    elim cases [
+      | inl has ↦ inl (has.1, spells 0x0F 0x05 omega has reads_syscall)
+      | inr (inl has) ↦ inr (true, has.1, spells 0x0F 0x0B omega has reads_ud2)
+      | inr (inr has) ↦ inr (false, has.1,
+          record {
+            bytes = _;
+            in_image = has_one_byte image pc 0xCC omega has.0;
+            decodes = λ _. reads_int3 _;
+            ends = refl;
+          })
+    ]
+  where
+    spells : {instruction : Instr} (first second : ℕ)
+        → (first < 256) × (second < 256)
+        → HasPair image pc first second
+        → ((model : CpuModel) → Decodes model [ ofNat 8 first, ofNat 8 second ] instruction)
+        → HasInstruction host image pc instruction (pc + 2)
+    spells first second small has reads = record {
+      bytes = _;
+      in_image = has_two_bytes image pc first second small has;
+      decodes = λ _. reads _;
+      ends = refl;
+    }
+
+abbrev pub enters_kernel : Instr → Bool
+enters_kernel (Instr.far FarInstr.syscall) = true
+enters_kernel (Instr.move Move.ud2) = true
+enters_kernel (Instr.far FarInstr.int3) = true
+enters_kernel _ = false
+
+pub is_no_entry : {host : Host} {image : Image} {pc next : ℕ} {instruction : Instr}
+    → HasInstruction host image pc instruction next
+    → enters_kernel instruction ≡ false
+    → is_kernel_entry image pc ≡ false
+is_no_entry {host} {image} {pc} code stays =
+    by_test (is_kernel_entry image pc)
+      (λ is_entry.
+        is_entry ∙ elim (entry_instruction host image pc is_entry) as (λ _. true ≡ false) [
+          | inl found ↦ ap enters_kernel (has_one_instruction found.1 code) ∙ stays
+          | inr (true, _, found) ↦ ap enters_kernel (has_one_instruction found code) ∙ stays
+          | inr (false, _, found) ↦ ap enters_kernel (has_one_instruction found code) ∙ stays
+        ])
+      λ is_not. is_not

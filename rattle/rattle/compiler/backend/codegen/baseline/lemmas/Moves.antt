@@ -1,0 +1,249 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the steps of compiling a statement fit together.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Assembler use Fragment, Label, Nothing, WithLabel, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Appends use appends_nothing, weaken, ◌▸◌
+from Rattle.assembler.types use instruction-Address as Address, instruction-Register as Register
+from Rattle.x64_backend.specs.Emits use Adds, Emits, EmitsUsing, Writes
+from Rattle.x64_backend.specs.Statements.Scopes use
+    AreScopes, IsIn, Moves, Scopes, point_at, target_from
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_backend.types use scopes-Target as Target
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, below
+from Rattle.x64_refinement.specs.Internal.Nesting use Nesting, with_target
+from RattleLists.Ends use map_next
+from native.List use length, length-map
+from std.List use List, [], map, reverse, reverse_aux, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+reverse-snoc : {A : Type 0} (xs : List A) (x : A) (done : List A)
+    → reverse_aux (xs ++ [ x ]) done ≡ x ∷ reverse_aux xs done
+reverse-snoc [] x done = refl
+reverse-snoc (first ∷ rest) x done = reverse-snoc rest x (first ∷ done)
+
+pub innermost_first : (items : List Target) (last : Target)
+    → reverse (map target_from (items ++ [ last ]))
+      ≡ target_from last ∷ reverse (map target_from items)
+innermost_first items last =
+    ap reverse (map_next target_from items last) ∙ reverse-snoc (map target_from items) _ []
+
+mod _ {plan : Plan} where
+  pub stays : {nesting : Nesting} {pass : Codegen} → Moves plan nesting nesting pass pass Nothing
+  stays = record {
+    keeps = λ _. refl;
+    arrives = λ is_in. is_in;
+    appends = λ _ room. (room, appends_nothing);
+  }
+
+  pub weaker : {before after : Nesting} {old new : Codegen} {Strong Weak : Fragment}
+      → Moves plan before after old new Strong
+      → ((at : _) (from to : ℕ) → Strong at from to → Weak at from to)
+      → Moves plan before after old new Weak
+  weaker moves implies = record {
+    keeps = moves.keeps;
+    arrives = moves.arrives;
+    appends = λ is_in room.
+        let (earlier, code) = moves.appends is_in room in (earlier, weaken code implies);
+  }
+
+  pub labeled :
+      {before after : Nesting} {old new : Codegen} {fragment : Label → Fragment} (label : Label)
+      → Moves plan before after old new (fragment label)
+      → Moves plan before after old new (WithLabel fragment)
+  labeled label moves = weaker moves λ _ _ _ code. record { label = label; code = code }
+
+  pub assuming : {before after : Nesting} {old new : Codegen} {fragment : Fragment}
+      → (IsIn plan before old → Moves plan before after old new fragment)
+      → Moves plan before after old new fragment
+  assuming moves = record {
+    keeps = λ is_in. (moves is_in).keeps is_in;
+    arrives = λ is_in. (moves is_in).arrives is_in;
+    appends = λ is_in. (moves is_in).appends is_in;
+  }
+
+  pub pointwise : {before after : Nesting} {old new : Codegen} {fragment : Fragment}
+      → Moves plan before after old new fragment
+      → (other : Nesting) → ((number : ℕ) → after.resume_points number ≡ other.resume_points number)
+      → Moves plan before (record after { resume_points = other.resume_points }) old new fragment
+  pointwise moves other same = record {
+    keeps = moves.keeps;
+    arrives = λ start.
+        let is_in = moves.arrives start in
+        record {
+          agrees = is_in.agrees;
+          depth = is_in.depth;
+          resume_points = λ number. is_in.resume_points number ∙ same number;
+        };
+    appends = moves.appends;
+  }
+
+mod _ {plan : Plan} {before between after : Nesting} {a b c : Codegen} where
+  infixr 20 ◌▷◌
+  pub ◌▷◌ : {First Rest : Fragment}
+      → Moves plan before between a b First
+      → Moves plan between after b c Rest
+      → Moves plan before after a c (First ▹ Rest)
+  ◌▷◌ first rest = record {
+    keeps = λ is_in. rest.keeps (first.arrives is_in) ∙ first.keeps is_in;
+    arrives = λ is_in. rest.arrives (first.arrives is_in);
+    appends = λ is_in room.
+        let (middle, later) = rest.appends (first.arrives is_in) room in
+        let (start, earlier) = first.appends is_in middle in (start, earlier ▸ later);
+  }
+
+  -- The same, where one side emits nothing.
+  infixr 20 ◌∘▷◌
+  pub ◌∘▷◌ : {fragment : Fragment}
+      → Moves plan before between a b Nothing
+      → Moves plan between after b c fragment
+      → Moves plan before after a c fragment
+  ◌∘▷◌ {fragment} first rest =
+      weaker (first ▷ rest) λ at _ to code. subst (λ from. fragment at from to) code.first code.rest
+
+  infixl 21 ◌▷∘◌
+  pub ◌▷∘◌ : {fragment : Fragment}
+      → Moves plan before between a b fragment
+      → Moves plan between after b c Nothing
+      → Moves plan before after a c fragment
+  ◌▷∘◌ {fragment} first rest =
+      weaker (first ▷ rest) λ at from _ code. subst⁻¹ (fragment at from) code.rest code.first
+
+mod _ {plan : Plan} {nesting : Nesting} {old new : Codegen} where
+  -- A step that changes only the depth or the resume points.
+  shifts : {after : Nesting} (changed : Codegen)
+      → new ≡ record changed {
+        asm = old.asm;
+        greatest_depth = old.greatest_depth;
+        table = old.table;
+        id = old.id;
+      }
+      → (IsIn plan nesting old
+          → IsIn plan after (record changed {
+            asm = old.asm;
+            greatest_depth = old.greatest_depth;
+            table = old.table;
+            id = old.id;
+          }))
+      → Moves plan nesting after old new Nothing
+  shifts {after} changed same arrives =
+      subst⁻¹ (λ pass. Moves plan nesting after old pass Nothing) same
+        (record {
+          keeps = λ _. refl;
+          arrives = arrives;
+          appends = λ _ room. (room, appends_nothing);
+        })
+
+mod _ {plan : Plan} {nesting : Nesting} {old new : Codegen} where
+  pub emits : {fragment : Plan → Fragment}
+      → Emits old new fragment
+      → Moves plan nesting nesting old new (fragment plan)
+  emits step = record {
+    keeps = λ is_in. ap (λ (pass : Codegen). pass.id) (step.1 plan is_in.agrees).0;
+    arrives = λ is_in. subst⁻¹ (IsIn plan nesting) (step.1 plan is_in.agrees).0 (record {
+      agrees = is_in.agrees;
+      depth = is_in.depth;
+      resume_points = is_in.resume_points;
+    });
+    appends = λ is_in. (step.1 plan is_in.agrees).1;
+  }
+
+  pub writes :
+      {fragment : Fragment} → Writes old new fragment → Moves plan nesting nesting old new fragment
+  writes {fragment} (same, code) =
+      subst⁻¹ (λ pass. Moves plan nesting nesting old pass fragment) same
+        (record {
+          keeps = λ _. refl;
+          arrives = λ is_in. record {
+            agrees = is_in.agrees;
+            depth = is_in.depth;
+            resume_points = is_in.resume_points;
+          };
+          appends = λ _ room. (room, code);
+        })
+
+  pub adds :
+      {fragment : Fragment} → Adds old new fragment → Moves plan nesting nesting old new fragment
+  adds step = writes (step.0, step.1)
+
+  pub uses : {fragment : Plan → Fragment}
+      → EmitsUsing old new fragment
+      → Moves plan nesting (record nesting { depth = new.depth }) old new (fragment plan)
+  uses step = record {
+    keeps = λ is_in. ap (λ (pass : Codegen). pass.id) (step.1 plan is_in.agrees).0;
+    arrives = λ is_in.
+        let same = (step.1 plan is_in.agrees).0 in
+        subst⁻¹ (IsIn plan (record nesting { depth = new.depth })) same
+          (record { agrees = is_in.agrees; depth = refl; resume_points = is_in.resume_points });
+    appends = λ is_in. (step.1 plan is_in.agrees).1;
+  }
+
+  pub frees : {depth : ℕ}
+      → new ≡ record old { depth = depth }
+      → Moves plan nesting (record nesting { depth = depth }) old new Nothing
+  frees {depth} same =
+      shifts (record old { depth = depth }) same
+        λ is_in. record { agrees = is_in.agrees; depth = refl; resume_points = is_in.resume_points }
+
+  pub sets_points : {points : _}
+      → new ≡ record old { resume_points = points }
+      → (other : Nesting)
+      → (IsIn plan nesting old
+          → (number : ℕ)
+          → point_at (record old { resume_points = points }).resume_points number
+            ≡ other.resume_points number)
+      → Moves plan nesting (record nesting { resume_points = other.resume_points }) old new Nothing
+  sets_points {points} same other are_right =
+      shifts (record old { resume_points = points }) same
+        λ is_in. record {
+          agrees = is_in.agrees;
+          depth = is_in.depth;
+          resume_points = are_right is_in;
+        }
+
+-- The pass itself doesn't hold the scopes.
+pub rescopes : {plan : Plan} {pass : Codegen} (before after : Nesting)
+    → after.depth ≡ before.depth
+    → after.resume_points ≡ before.resume_points
+    → Moves plan before after pass pass Nothing
+rescopes _ _ depth points = record {
+  keeps = λ _. refl;
+  arrives = λ is_in. record {
+    agrees = is_in.agrees;
+    depth = is_in.depth ∙ sym depth;
+    resume_points = rw points is_in.resume_points;
+  };
+  appends = λ _ room. (room, appends_nothing);
+}
+
+mod _ {old new : Scopes} {nesting : Nesting} (are : AreScopes old nesting) where
+  pub same_scopes : (other : Nesting)
+      → new ≡ old
+      → other.targets ≡ nesting.targets
+      → other.allocations ≡ nesting.allocations
+      → AreScopes new other
+  same_scopes _ same targets allocations = record {
+    targets = rw (same, targets) are.targets;
+    allocations = rw (same, allocations) are.allocations;
+  }
+
+  pub inside_target : {label : Label}
+      → new ≡ (old.0 ++ [ record { label = label; allocations = length old.1 } ], old.1)
+      → AreScopes new (with_target label nesting)
+  inside_target pushes = record {
+    targets = rw (pushes, innermost_first, are.targets, are.allocations, length-map);
+    allocations = rw pushes are.allocations;
+  }
+
+  pub inside_allocation : {saved : Address} (depth : ℕ) (inner : Nesting)
+      → new ≡ (old.0, old.1 ++ [ saved ])
+      → saved ≡ below Register.Rbp depth
+      → inner.targets ≡ nesting.targets
+      → inner.allocations ≡ nesting.allocations ++ [ depth ]
+      → AreScopes new inner
+  inside_allocation _ _ pushes is_saved targets allocations = record {
+    targets = rw (pushes, targets) are.targets;
+    allocations = rw (pushes, is_saved, allocations, are.allocations, map_next);
+  }

@@ -1,0 +1,320 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The prologue, and the code of a function that isn't compiled.
+
+pub mod Referring
+pub mod Slots
+pub mod Start
+pub mod Opening
+pub mod Receiving
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Instructions use Alu, Cmp, Jump, JumpIf, Lea, Less, R15, Rax, Reg, Rsp
+from Rattle.assembler.specs.Lemmas.Running use
+    assume_valid, forget_instruction, forget_step, from_state, has_aborted, has_faulted, run_branch,
+    run_jump, same_address, take_step, world_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, flip_sign, set_register
+from Rattle.assembler.specs.Running use From, Goal, World, the_processor
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Lemmas.Values use eq_of_same_type
+from RattleDenotation.Context use concrete, have_types
+from RattleDenotation.Denotation use
+    aborting, check_result, goes_on, or_fault, reserving, returned_value, run_body, run_function
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use call, for_frame, for_tables, reserve
+use RattleDenotation.Program as Mir
+from RattleDenotation.Tables use builds_tables
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Function use CallSite, IsOwnEntry
+from RattleFunction.Operations use HasFaulted, at_builtin, resumed
+from RattleFunction.Processor use overflow
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use Reaches, State
+from RattleInstances.Thread use reserves
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Function, local_types, stack_overflow, type_overflow
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Computation, Thread, at_node
+from RattleMini.Code use Code, assemble, below, nothing, size_of, ◌++◌
+from RattleMini.Commands use command_code
+from RattleMini.Item use routine_item
+from RattleMini.Statements.Calls use
+    or_invalid, prologue, receive_all, spill_registers, stub, to_overflow
+from RattleMini.Words use Command
+from RattleMiniProof.Activation.Changes use is_ordered, with_scratch
+from RattleMiniProof.Control.Entering.Opening use
+    IsOpen, ends_after, first_heap, is_laid_out, runs_opening, runs_spills
+from RattleMiniProof.Control.Entering.Receiving use receives_all
+from RattleMiniProof.Control.Entering.Referring use refers_to_overflow
+pub from RattleMiniProof.Control.Entering.Start use Entered, Planned, activation_of, outermost
+from RattleMiniProof.Control.Running use run_command
+from RattleMiniProof.Host use Host, runner_of
+from RattleMiniProof.Invariant use Activation, At, Heap, Ready, is_temporary
+use RattleMiniProof.Machine.Placed as Placed
+from RattleMiniProof.Machine.Placed use
+    first_of, not_invalid, past, past-join, rest_of, size_of-join, size_of-nothing
+from RattleMiniProof.Machine.X64.Steps use step
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The test passes only if the frame fits above the limit.
+has_room_if : (rsp limit size lowered : ℕ)
+    → (rsp < 2 ^ 47) × (limit < 2 ^ 47) × (size < 2 ^ 30)
+    → lowered ≡ (rsp + (2 ^ 64 - (size + 8))) % 2 ^ 64
+    → ltb (flip_sign lowered) (flip_sign limit) ≡ false
+    → (limit + size + 8 ≤ rsp) × (lowered ≡ rsp - 8 - size)
+has_room_if _ _ _ _ low is_lowered passes = grind_qf only (low, is_lowered, passes)
+
+lowers : (size : ℕ) (s : Core)
+    → effective (below Rsp (size + 8)) s ≡ (s.register Rsp + (2 ^ 64 - (size + 8))) % 2 ^ 64
+lowers size s = by_offset (size + 8) omega
+  where
+    by_offset : (offset : ℕ)
+        → 0 < offset
+        → effective (below Rsp offset) s ≡ (s.register Rsp + (2 ^ 64 - offset)) % 2 ^ 64
+    by_offset zero never = absurd (omega only never)
+    by_offset (suc _) _ = omega only
+
+mod _ {linked : Linked} (host : Host linked) (site : CallSite)
+    (start : State (the_processor (runner_of host)))
+    (is_entry : IsOwnEntry (the_processor (runner_of host)) host.setting site start)
+    (goal : Goal (runner_of host))
+    (counts : (goal.steps ≤ start.steps) × (goal.instructions ≤ start.instructions)) (offset : ℕ)
+    (is_at : host.chip.program_counter start.cpu.registers ≡ linked.start + offset) where
+  abbrev with_thread : Thread → World (runner_of host)
+  with_thread thread = record (world_of (runner_of host) start) { thread = thread }
+
+  abbrev Running : Computation → (pc : ℕ) → Core → Type 0
+  Running tree = From goal (with_thread (resumed tree site.callers))
+
+  waits_in : (found : Option Function)
+      → (next : Computation) × (Mir.tree_for host.setting.program found
+            (call site.callee site.arguments site.result_type)
+          ≡ reserving true for_frame next)
+  waits_in (some _) = (_, refl)
+  waits_in none = (_, refl)
+
+  is_waiting : (next : Computation)
+      → Mir.enter host.setting.program (call site.callee site.arguments site.result_type)
+        ≡ reserving true for_frame next
+      → start.thread ≡ at_builtin (reserve for_frame) (λ _. next) site.callers
+  is_waiting next same =
+      is_entry.has_entered
+      ∙ ap (λ tree. resumed tree site.callers) same
+      ∙ ap (λ n. at_node n site.callers) (root-node (op (inl (reserve for_frame)) λ _. next))
+
+  overflows : (target : ℕ) (s : Core)
+      → host.places (routine_item Runtime.Overflow) ≡ some target
+      → From goal (world_of (runner_of host) start) (linked.start + target) s
+  overflows target _ found =
+      let (next, same) = waits_in (host.setting.program.functions site.callee.id) in
+      has_aborted (host.entry overflow _ _ refl (target, found, refl))
+        (inr (inl (ap runs_out (is_waiting next same))))
+
+  overflow_is_low : (target : ℕ)
+      → host.places (routine_item Runtime.Overflow) ≡ some target
+      → linked.start + target < 2 ^ 47
+  overflow_is_low target found = omega only (host.places_fit _ target found)
+
+  pub stub_runs :
+      Placed.At linked.text (stub host.places offset) (linked.start + offset)
+      → Reaches (the_processor (runner_of host)) host.setting goal.Holds start
+  unfolding stub
+  stub_runs code =
+      let (target, found, jumps) =
+        refers_to_overflow Jump 5 offset refl host.places overflow_is_low code in
+      from_state goal start counts (
+        same_address (sym is_at) (
+          run_jump jumps (overflow_is_low target found)
+            (forget_instruction (overflows target _ found))))
+
+  mod _ {pc : ℕ} {s : Core} where
+    along : {tree same : Computation} → tree ≡ same → Running same pc s → Running tree pc s
+    along equal = subst⁻¹ (λ t. Running t pc s) equal
+
+    unless_fault : {A : Type 0} (option : Option A) (next : A → Computation)
+        → ((a : A) → option ≡ some a → Running (next a) pc s)
+        → Running (or_fault option >>= next) pc s
+    unless_fault none next _ =
+        along (fault-bind next)
+          (has_faulted (subst⁻¹ (λ n. HasFaulted (at_node n site.callers)) (root-node fault) tt))
+    unless_fault (some a) next rest = along (pure-bind a next) (rest a refl)
+
+    past_tables : (needed : Bool) (next : Computation)
+        → Running next pc s
+        → Running (reserving needed for_tables next) pc s
+    past_tables false _ rest = rest
+    past_tables true next rest =
+        subst⁻¹ (λ n. From goal (with_thread (at_node n site.callers)) pc s)
+          (root-node (op (inl (reserve for_tables)) λ _. next))
+          (take_step _ (reserves for_tables (λ _. next) site.callers) (forget_step rest))
+
+  mod _ (planned : Planned host site start is_entry) where
+    abbrev whole_body : Locals → Computation
+    whole_body locals =
+        run_body planned.context (local_types planned.f) planned.f.body locals >>= λ flow.
+        or_fault (returned_value planned.context planned.f.result flow)
+
+    -- MIR passes its reserves, and faults unless the call is well typed.
+    begins : {pc : ℕ} {s : Core}
+        → (concrete planned.context planned.f.result ≡ some site.result_type
+            → have_types planned.context site.arguments planned.f.parameters ≡ true
+            → Running (whole_body (get_elem? site.arguments)) pc s)
+        → From goal (world_of (runner_of host) start) pc s
+    begins {pc} {s} rest =
+        let context = planned.context in
+        let entered =
+          ap
+            (λ found.
+              Mir.tree_for host.setting.program found
+                (call site.callee site.arguments site.result_type))
+            planned.has_function in
+        let goes : goes_on context planned.f site.arguments site.result_type ≡ true =
+          grind_qf only planned.has_started in
+        let checked = or_fault (check_result context planned.f site.result_type) >>= λ _.
+        run_function context planned.f site.arguments in
+        subst⁻¹ (λ thread. From goal (with_thread thread) pc s) (is_waiting _ entered)
+          (take_step _ (reserves for_frame _ site.callers) (
+            forget_step (
+              past_tables (builds_tables planned.f) _ (
+                unless_fault _ _ λ own is_own.
+                  let same : own ≡ context = cc only (is_own, planned.has_context) in
+                  rw same (
+                    along (ap (λ b. cond b checked (aborting type_overflow)) goes) (
+                      unless_fault _ _ λ _ checks.
+                        let (result, is_result, passes) =
+                          bind_found (concrete context planned.f.result) _ checks in
+                        let is_expected =
+                          eq_of_same_type result site.result_type (only_if_found _ tt passes).0 in
+                        unless_fault _ _ λ locals is_typed.
+                          let (typed, same_locals) =
+                            only_if_found _ (get_elem? site.arguments) is_typed in
+                          subst (λ it. Running (whole_body it) pc s) same_locals
+                            (rest (is_result ∙ ap some is_expected) typed)))))))
+
+    abbrev receiving : Option Command → Code
+    receiving found = or_invalid (bind found λ it. some (command_code host.places it))
+
+    has_command : (found : Option Command) {from : ℕ}
+        → Placed.At linked.text (receiving found) from
+        → (command : Command) × (found ≡ some command)
+    has_command (some command) _ = (command, refl)
+    has_command none never = absurd (not_invalid never)
+
+    mod _ (entered : Entered host site start is_entry planned) where
+      abbrev this : Activation linked
+      this = activation_of host site start is_entry planned entered
+
+      receives : (from : ℕ) (s : Core) (tree : Computation)
+          → let count = length planned.f.parameters in
+            let last = receiving (receive_all planned.plan count) in
+            have_types planned.context site.arguments planned.f.parameters ≡ true
+            → Placed.At linked.text (spill_registers count ++ last) from
+            → IsOpen this 0 s
+            → ((t : Core)
+                → Ready this (outermost this) (get_elem? site.arguments) start.memory t
+                → Running tree (past (spill_registers count ++ last) from) t)
+            → Running tree from s
+      receives from s _ typed code opened rest =
+          let count = length planned.f.parameters in
+          let order = is_ordered this in
+          let (command, found) = has_command _ (rest_of code) in
+          let same = ap receiving found in
+          let middle = past (spill_registers count) from in
+          runs_spills this count from s (first_of code) opened λ t now. assume_valid λ valid.
+            let (can_run, frame) = receives_all this typed t now valid.well_formed command found in
+            run_command command (is_laid_out this now)
+              (subst (λ it. Placed.At linked.text it middle) same (rest_of code)) now.registers
+              now.has_image can_run
+              λ u registers agrees.
+                same_address (past-join _ _ from ∙ ap (λ it. past it middle) same) (
+                  rest u (record {
+                    registers = registers;
+                    frame = with_scratch frame valid.well_formed u.bytes λ address.
+                        by_test (is_temporary this address)
+                          (λ is. inr (inl (
+                              grind_qf only
+                                (is, order.has_reserve, order.has_frame, order.has_plan))))
+                          λ is_not. inl (agrees address is_not);
+                  }))
+
+  pub prologue_runs : (planned : Planned host site start is_entry)
+      → let code = prologue host.places planned.plan (length planned.f.parameters) offset in
+        Placed.At linked.text code (linked.start + offset)
+        → ((entered : Entered host site start is_entry planned) (h : Heap) (s : Core)
+            → let this = activation_of host site start is_entry planned entered in
+              Ready this (outermost this) (get_elem? site.arguments) h.memory s
+              → At this goal start.frames
+                  (run_body planned.context
+                      (local_types planned.f)
+                      planned.f.body
+                      (get_elem? site.arguments)
+                    >>= λ flow. or_fault (returned_value planned.context planned.f.result flow))
+                  h
+                  (past code (linked.start + offset))
+                  s)
+        → Reaches (the_processor (runner_of host)) host.setting goal.Holds start
+  unfolding prologue
+  prologue_runs planned code rest =
+      let from = linked.start + offset in
+      let first = core_of host.chip start.cpu in
+      let size = planned.plan.size in
+      let lower = Lea Rax (below Rsp (size + 8)) in
+      let test = assemble [ lower, Alu Cmp Rax (Reg R15) ] in
+      let jump = to_overflow host.places (JumpIf Less) 6 (offset + size_of test) in
+      let testing = first_of (first_of code) in
+      let (target, found, jumps) =
+        refers_to_overflow (JumpIf Less) 6 (offset + size_of test) (omega only) host.places
+          overflow_is_low (rest_of (first_of code)) in
+      let passed = is_entry.is_call.passes in
+      from_state goal start counts (
+        same_address (sym is_at) (
+          assume_valid λ valid.
+            let bounds : (host.setting.stack.start + 4112 ≡ first.register R15)
+                × (first.register R15 ≤ first.register Rsp + 8)
+                × (first.register Rsp + 8 ≤ end_of host.setting.stack) =
+              (omega only passed.has_limit, passed.is_above_limit,
+                omega only passed.has_result_place.is_above) in
+            let mapped = valid.well_formed.is_mapped (first.register Rsp) (grind_qf only bounds) in
+            step lower (first_of testing) tt tt refl (
+              step (Alu Cmp Rax (Reg R15)) (first_of (rest_of testing)) tt tt refl (
+                same_address (ends_after _ _ from) (
+                  run_branch jumps (overflow_is_low target found) refl
+                    (λ _. overflows target _ found)
+                    λ passes.
+                      let (has_room, lowered) =
+                        has_room_if (first.register Rsp) (first.register R15) size _
+                          (omega only (bounds, mapped, planned.is_planned.is_ordered))
+                          (lowers size first) passes in
+                      begins planned λ has_result typed.
+                        let entered : Entered host site start is_entry planned = record {
+                          is_valid = valid.well_formed;
+                          has_result = has_result;
+                          has_room = has_room;
+                        } in
+                        let this = activation_of host site start is_entry planned entered in
+                        same_address (past-join test jump from) (
+                          runs_opening this _ _ _ _ (omega only) (rest_of code)
+                            (ap (λ word. (set_register Rax word first).register) lowered) refl
+                            λ t opened.
+                              receives planned entered _ t _ typed
+                                (rest_of (rest_of (rest_of (rest_of code)))) opened
+                                λ u ready.
+                                  same_address
+                                    (past-join _ _ from
+                                      ∙ past-join _ _ _
+                                      ∙ past-join _ _ _
+                                      ∙ past-join _ _ _)
+                                    (rest entered (first_heap this) u ready).from))))))

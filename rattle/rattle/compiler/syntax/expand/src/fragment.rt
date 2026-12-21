@@ -1,0 +1,689 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds where a fragment such as `$x:expr` ends, mostly by asking the parser.
+
+ghost { from Rattle.expansion.specs.Arguments use AreRead, CanCut, HasToken };
+ghost { from Rattle.syntax.specs.Positions use is_edge };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::arguments::Arguments;
+use crate::token::{Cursor, Tokens, is_closer, starts_word};
+use crate::trace::Traces;
+use crate::{Error, Fuel};
+use syntax::Fragment::{
+    self, Block, Expr, Ident, Item, Lifetime, Literal, Meta, Pat, PatParam, Path, Stmt, Tt, Ty, Vis,
+};
+use syntax::Kind::{self, Open, Plain};
+use syntax::{Bracket, Input, Nonterminal, Origin, Token, TokenBuf, TokenKind, Trace};
+
+/// What a variable matched: the tokens from `first` up to the position `end`.
+#[derive(Clone, Copy)]
+pub(crate) struct Value<'a> {
+    pub(crate) tokens: &'a Tokens,
+    pub(crate) first: Cursor,
+    pub(crate) end: usize,
+    /// Whether it was a fragment already.
+    pub(crate) is_passed_on: bool,
+    pub(crate) bracket: Bracket,
+}
+
+impl Value<'_> {
+    pub(crate) fn is_one_token(self) -> bool {
+        self.first.start < self.end && self.end <= self.tokens.at(self.first.index + 1).start
+    }
+
+    /// A call needs a `!`, an attribute a `#`, and an item or a contract a brace.
+    pub(crate) fn is_plain(self) -> bool {
+        let mut index = self.first.index;
+        while index < self.tokens.len() && self.tokens.at(index).start < self.end {
+            if matches!(self.tokens.spelling(index), "!" | "#" | "{") {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    /// For a type's definition: whether it lacks parameters, `where` and `logic`.
+    pub(crate) fn has_plain_header(self) -> bool {
+        let mut token = self.first;
+        while token.index < self.tokens.len() && token.start < self.end {
+            if matches!(token.kind, Open(_))
+                || matches!(
+                    self.tokens.spelling(token.index),
+                    "<" | "<<" | "where" | "logic"
+                )
+            {
+                return false;
+            }
+            token = self.tokens.at(token.after);
+        }
+        true
+    }
+
+    /// A trace that stands for all of it.
+    pub(crate) fn trace(self, traces: &mut Traces) -> Trace {
+        let mut last = self.first.index;
+        while last < self.tokens.len() && self.tokens.at(last + 1).start < self.end {
+            last += 1;
+        }
+        let tokens = self.tokens;
+        traces.for_tokens(
+            tokens.trace(self.first.index),
+            tokens.trace(last),
+            tokens.spelling(last).len(),
+        )
+    }
+
+    /// Writes it for an `ident` variable, which has this trace.
+    pub(crate) fn substitute_name(self, variable: Trace, traces: &mut Traces, out: &mut TokenBuf) {
+        if let Some(name) = self.tokens.get(self.first.index) {
+            let trace = traces.for_name(self.tokens.trace(self.first.index), variable);
+            out.push_traced(name, name.origin(), false, trace);
+        }
+    }
+
+    /// Writes it for any other variable. Any brackets get the traces of that variable's `ends`.
+    pub(crate) fn substitute(
+        self,
+        fragment: Fragment,
+        ends: (Trace, Trace),
+        out: &mut TokenBuf,
+    ) -> Result<(), Error> {
+        if matches!(fragment, Lifetime | Tt) {
+            // Token trees are mostly written out as they came.
+            let was_joint =
+                matches!(self.tokens.get(self.first.after - 1), Some(last) if last.is_joint());
+            return self.write_ending(Some(fragment == Tt && was_joint), out);
+        }
+
+        out.push(&Token::open(fragment, self.bracket).with_trace(ends.0));
+        if fragment == Block {
+            let was_joint =
+                matches!(self.tokens.get(self.first.index), Some(brace) if brace.is_joint());
+            out.push_traced(
+                &Token::open_block(),
+                Origin::Source,
+                was_joint,
+                self.tokens.trace(self.first.index),
+            );
+            self.starting_at(self.tokens.at(self.first.index + 1))
+                .write(out)?;
+        } else {
+            self.write(out)?;
+        }
+        out.push_with(
+            &Token::close(self.bracket).with_trace(ends.1),
+            Origin::Source,
+            false,
+        );
+        Ok(())
+    }
+
+    /// Its tokens from this one on.
+    pub(crate) fn starting_at(self, first: Cursor) -> Self {
+        Value {
+            first,
+            is_passed_on: false,
+            bracket: Bracket::Unseen,
+            ..self
+        }
+    }
+
+    pub(crate) fn write(self, out: &mut TokenBuf) -> Result<(), Error> {
+        self.write_ending(None, out)
+    }
+
+    fn write_ending(self, is_last_joint: Option<bool>, out: &mut TokenBuf) -> Result<(), Error> {
+        let mut cursor = self.first;
+        while cursor.start < self.end
+            && let Some(token) = self.tokens.get(cursor.index)
+        {
+            if cursor.taken == 0 && cursor.end <= self.end {
+                let is_last = self.end <= self.tokens.at(cursor.index + 1).start;
+                let is_joint = is_last_joint
+                    .filter(|_| is_last)
+                    .unwrap_or(token.is_joint());
+                self.tokens.keep_apart(cursor.index, out);
+                out.push_traced(
+                    token,
+                    token.origin(),
+                    is_joint,
+                    self.tokens.trace(cursor.index),
+                );
+            } else {
+                let len = self.end.min(cursor.end) - cursor.start;
+                let part = part_of(token, cursor.taken, cursor.taken + len);
+                out.push(&part.ok_or(Error::UnsupportedInput)?);
+            }
+            cursor = self.tokens.at(cursor.index + 1);
+        }
+        Ok(())
+    }
+}
+
+fn part_of(token: &Token, start: usize, end: usize) -> Option<Token> {
+    Token::first(token.spelling().get(start..end)?)
+}
+
+fn is_literal(kind: Kind) -> bool {
+    use TokenKind::{False, Number, Quoted, True};
+
+    matches!(kind, Plain(Number | Quoted | True | False))
+}
+
+/// `None` if no such fragment can start with the token.
+type End = Result<Option<usize>, Error>;
+
+pub(crate) fn fragment_end(
+    fragment: Fragment,
+    arguments: &Arguments<'_>,
+    token: Cursor,
+    fuel: &mut Fuel,
+) -> End
+    requires { AreRead arguments.now × HasToken arguments.now token }
+    ensures { IfOk result (λ end. IfSome end (CanCut arguments.now)) }
+{
+    if fragment != Stmt {
+        return other_end(fragment, arguments, token, fuel);
+    }
+    match token.kind {
+        Open(Stmt) => other_end(Tt, arguments, token, fuel),
+        Plain(TokenKind::Pound | TokenKind::Semicolon) => Err(Error::UnsupportedInput),
+        Plain(TokenKind::Let) => Ok(Some(let_end(arguments, token, fuel)?)),
+        _ if starts_item(&arguments.tokens, token) => other_end(Item, arguments, token, fuel),
+        _ => expression_statement_end(arguments, token, fuel),
+    }
+}
+
+/// It leaves out the semicolon.
+fn let_end(arguments: &Arguments<'_>, keyword: Cursor, fuel: &mut Fuel) -> Result<usize, Error>
+    requires { AreRead arguments.now × HasToken arguments.now keyword }
+    ensures { IfOk result (CanCut arguments.now) }
+{
+    let mut token = keyword;
+    let mut end = take_after(PatParam, arguments, &mut token, fuel)?;
+    if token.kind == Plain(TokenKind::Colon) {
+        end = take_after(Ty, arguments, &mut token, fuel)?;
+    }
+    if token.kind != Plain(TokenKind::Eq) {
+        return Ok(end);
+    }
+    end = take_after(Expr, arguments, &mut token, fuel)?;
+    if token.kind == Plain(TokenKind::Else) {
+        end = take_after(Block, arguments, &mut token, fuel)?;
+    }
+    Ok(end)
+}
+
+/// Moves past this token and the fragment that has to follow it.
+fn take_after(
+    fragment: Fragment,
+    arguments: &Arguments<'_>,
+    token: &mut Cursor,
+    fuel: &mut Fuel,
+) -> Result<usize, Error>
+    requires { AreRead arguments.now × HasToken arguments.now token.old }
+    ensures moves { HasToken arguments.now token.new }
+    ensures ends { IfOk result (CanCut arguments.now) }
+{
+    *token = arguments.after_tree(*token);
+    let Some(end) = other_end(fragment, arguments, *token, fuel)? else {
+        return Err(Error::UnsupportedInput);
+    };
+    take(Tt, arguments, end, token);
+    Ok(end)
+}
+
+/// One that starts like a block ends with it, unless a `.` or a `?` follows.
+fn expression_statement_end(arguments: &Arguments<'_>, first: Cursor, fuel: &mut Fuel) -> End
+    requires { AreRead arguments.now × HasToken arguments.now first }
+    ensures { IfOk result (λ end. IfSome end (CanCut arguments.now)) }
+{
+    if may_be_block_like(first.kind)
+        && let Ok(Some(end)) = parsed_end(Nonterminal::BlockLike, arguments, first, fuel)
+        && !matches!(
+            arguments.input.kind_after(end),
+            TokenKind::Dot | TokenKind::Question
+        )
+    {
+        return Ok(Some(end));
+    }
+    // A passed-on path would be a struct's name here, though an `$e:expr` ends before the brace.
+    let names_struct = first.kind == Open(Path)
+        && arguments.tokens.at(first.after).kind == Plain(TokenKind::OpenBrace);
+    if names_struct || goes_on_after_braced_macro(&arguments.tokens, first) {
+        return Err(Error::UnsupportedInput);
+    }
+    other_end(Expr, arguments, first, fuel)
+}
+
+/// `m! { .. }` ends a statement as a block does, which the grammar of expressions doesn't know.
+fn goes_on_after_braced_macro(input: &Tokens, first: Cursor) -> bool {
+    use TokenKind::{Bang, Dot, OpenBrace, Question};
+
+    let token = after_name(input, first);
+    let brace = input.at(token.after);
+    let next = input.at(brace.after).kind;
+    token.kind == Plain(Bang)
+        && brace.kind == Plain(OpenBrace)
+        && !ends_fragment(next)
+        && !matches!(next, Plain(Dot | Question))
+}
+
+fn is_macro_call(input: &Tokens, first: Cursor, end: usize) -> bool {
+    let token = after_name(input, first);
+    token.index != first.index
+        && token.kind == Plain(TokenKind::Bang)
+        && input.tree_end(input.at(token.after)) == end
+}
+
+fn after_name(input: &Tokens, first: Cursor) -> Cursor {
+    use TokenKind::{ColonColon, Crate, Identifier, SelfValue, Super};
+
+    let mut token = first;
+    while token.index < input.len()
+        && matches!(
+            token.kind,
+            Plain(ColonColon | Crate | Identifier | SelfValue | Super) | Open(Path)
+        )
+    {
+        token = input.at(token.after);
+    }
+    token
+}
+
+fn starts_item(input: &Tokens, first: Cursor) -> bool {
+    use TokenKind::{
+        Async, Bang, Const, Enum, Extern, Fn, Identifier, Impl, Mod, OpenBrace, Pound, Pub, Static,
+        Struct, Trait, TypeKeyword, Unsafe, Use,
+    };
+
+    match (first.kind, input.at(first.after).kind) {
+        (Plain(Enum | Extern | Fn | Impl | Mod | Pound | Pub), _)
+        | (Plain(Static | Struct | Trait | TypeKeyword | Use), _)
+        | (Open(Item | Vis), _)
+        | (Plain(Async), Plain(Fn | Unsafe)) => true,
+        (Plain(Const | Unsafe), next) => !matches!(next, Plain(OpenBrace) | Open(Block)),
+        (Plain(Identifier), Plain(Bang)) => input.spelling(first.index) == "macro_rules",
+        (Plain(Identifier), Plain(Identifier)) => input.spelling(first.index) == "union",
+        _ => false,
+    }
+}
+
+fn other_end(fragment: Fragment, arguments: &Arguments<'_>, token: Cursor, fuel: &mut Fuel) -> End
+    requires { AreRead arguments.now × HasToken arguments.now token }
+    ensures { IfOk result (λ end. IfSome end (CanCut arguments.now)) }
+{
+    let input = &arguments.tokens;
+    if is_closer(token.kind) {
+        return Ok(None);
+    }
+    let (tree, is_word) = (Some(input.tree_end(token)), is_word(input, token));
+
+    let nonterminal = match (fragment, token.kind) {
+        (Tt, _) | (Lifetime, Plain(TokenKind::Lifetime)) => return Ok(tree),
+        (Item, _) | (Expr | Pat | PatParam, Plain(TokenKind::DotDot)) if token.starts_pair() => {
+            return Err(Error::UnsupportedInput);
+        }
+        _ if token.starts_pair() => return Ok(None),
+        (Meta, Open(Meta)) | (Vis, Open(Vis)) | (Ty, Open(Ty)) => return Ok(tree),
+        (Block, Open(Block)) => return Ok(tree),
+        (Expr | Pat | PatParam, Open(Expr))
+        | (Expr, Plain(TokenKind::Identifier | TokenKind::Number | TokenKind::Quoted))
+            if ends_fragment(input.at(token.after).kind) => {
+            return Ok(tree);
+        }
+        (Ident, _) => return Ok(if is_word { tree } else { None }),
+        (Literal, Open(Expr)) if input.is(token.index + 1, TokenKind::Pound) => {
+            return Err(Error::UnsupportedInput);
+        }
+        (Literal, _) => return Ok(literal_end(arguments, token.index)),
+        (Vis, Open(_) | Plain(TokenKind::Comma)) => return Ok(Some(token.start)),
+        (Vis, _) => {
+            // A visibility may be empty, but only before a word or a type.
+            if !is_word
+                && !may_start(Nonterminal::Type, token.kind)
+                && matches!(
+                    parsed_end(Nonterminal::Type, arguments, token, fuel),
+                    Ok(None)
+                )
+            {
+                return Ok(None);
+            }
+            Nonterminal::Visibility
+        }
+
+        (Expr, Plain(TokenKind::Let)) | (Path | Meta, Plain(TokenKind::Lt | TokenKind::Shl)) => {
+            return Ok(None);
+        }
+        (Pat | PatParam, Plain(TokenKind::DotDotEq)) => return Ok(None),
+        (Expr, Plain(_) | Open(Expr | Literal | Block | Path)) => Nonterminal::Expression,
+        (Pat, Plain(_) | Open(Pat | PatParam | Expr | Literal | Path)) => Nonterminal::Pattern,
+        (PatParam, Plain(_) | Open(Pat | PatParam | Expr | Literal | Path)) =>
+            Nonterminal::Alternative,
+        (Ty, Plain(_) | Open(Path)) => Nonterminal::Type,
+        (Path, Plain(_) | Open(Path | Ty)) => Nonterminal::Path,
+        (Meta, Plain(_) | Open(Path | Ty)) => Nonterminal::Meta,
+        (Block, Plain(TokenKind::OpenBrace)) => Nonterminal::Block,
+        (Item, _) => Nonterminal::Item,
+        _ => return Ok(None),
+    };
+
+    let end = parsed_end(nonterminal, arguments, token, fuel)?;
+    let may_differ = match end {
+        Some(position) => may_go_on(nonterminal, arguments.input, position),
+        None if is_word && matches!(fragment, Path | Meta) => true,
+        None => may_start(nonterminal, token.kind),
+    };
+    if may_differ {
+        Err(Error::UnsupportedInput)
+    } else {
+        Ok(end)
+    }
+}
+
+fn ends_fragment(kind: Kind) -> bool {
+    is_closer(kind)
+        || matches!(
+            kind,
+            Plain(TokenKind::Comma | TokenKind::Semicolon | TokenKind::FatArrow)
+        )
+}
+
+fn is_word(input: &Tokens, token: Cursor) -> bool {
+    let first = input
+        .spelling(token.index)
+        .as_bytes()
+        .first()
+        .copied()
+        .unwrap_or(0);
+    starts_word(first) && !matches!(token.kind, Plain(TokenKind::Underscore | TokenKind::Quoted))
+}
+
+fn literal_end(arguments: &Arguments<'_>, index: usize) -> Option<usize>
+    requires { AreRead arguments.now }
+    ensures { IfSome result (CanCut arguments.now) }
+{
+    let input = &arguments.tokens;
+    let token = past_sign(input, index);
+    let is_literal = match token.kind {
+        Open(Expr) => {
+            let inner = past_sign(input, token.index + 1);
+            (is_literal(inner.kind) || inner.kind == Open(Literal))
+                && inner.after + 1 == token.after
+        }
+        Open(Literal) => true,
+        kind => is_literal(kind),
+    };
+    is_literal.then_some(input.tree_end(token))
+}
+
+fn past_sign(input: &Tokens, index: usize) -> Cursor {
+    let token = input.at(index);
+    if token.kind == Plain(TokenKind::Minus) {
+        input.at(token.after)
+    } else {
+        token
+    }
+}
+
+fn parsed_end(
+    nonterminal: Nonterminal,
+    arguments: &Arguments<'_>,
+    first: Cursor,
+    fuel: &mut Fuel,
+) -> End
+    requires { AreRead arguments.now × HasToken arguments.now first }
+    ensures { IfOk result (λ end. IfSome end (CanCut arguments.now)) }
+{
+    let rest = arguments.after(first.start);
+    let (read, outcome) = match parsed_len(nonterminal, arguments, first.start, rest) {
+        Ok(len) => (len as usize, Ok(Some(first.start + len as usize))),
+        Err((0, _)) => return Ok(None),
+        // The token at which it failed counts as read.
+        Err((position, error)) => (position as usize + 1, Err(Error::Syntax(error))),
+    };
+
+    match earlier_end(nonterminal, arguments, first, first.start + read, fuel)? {
+        Some(end) => Ok(Some(end)),
+        None => outcome,
+    }
+}
+
+/// The grammar may have read past a tree after which the fragment, if it is complete, has to end.
+fn earlier_end(
+    nonterminal: Nonterminal,
+    arguments: &Arguments<'_>,
+    first: Cursor,
+    reached: usize,
+    fuel: &mut Fuel,
+) -> End
+    requires { AreRead arguments.now × HasToken arguments.now first }
+    ensures { IfOk result (λ end. IfSome end (CanCut arguments.now)) }
+{
+    use TokenKind::{Bang, DotDot, Gt, OpenBrace, OpenParen, Or, Pound, Shr};
+
+    let is_pattern = matches!(nonterminal, Nonterminal::Pattern | Nonterminal::Alternative);
+    let mut token = first;
+    loop {
+        let next = arguments.after_tree(token);
+        if next.start >= reached || is_closer(next.kind) {
+            return Ok(None);
+        }
+
+        // An attribute's value is an expression, and its name isn't.
+        let is_in_expression = nonterminal == Nonterminal::Expression
+            || (nonterminal == Nonterminal::Meta && token.index != first.index);
+        let may_end = match (token.kind, next.kind) {
+            // That depends on whether the path is a value or a cast's type.
+            (Open(Path), Plain(Bang)) if is_in_expression => return Err(Error::UnsupportedInput),
+            // The parser reads any `A<B>(C)` as it does `Fn<l>(C)`.
+            (Plain(Gt | Shr), Plain(OpenParen))
+                if matches!(nonterminal, Nonterminal::Type | Nonterminal::Path) => {
+                return Err(Error::UnsupportedInput);
+            }
+            (Open(Path), Plain(OpenBrace)) => is_in_expression,
+            // The parser would take a lone `..` for the start of a range.
+            (Open(Pat | PatParam), after) if is_pattern => after != Plain(Or),
+            // The parser may not have been shown this attribute.
+            (_, Plain(Pound)) => nonterminal != Nonterminal::Item,
+            (before, after) => {
+                may_be_misread(before, after, arguments.tokens.is(next.index + 1, DotDot))
+            }
+        };
+
+        if may_end {
+            fuel.spend(reached.saturating_sub(first.start) / 16)?;
+            let before = arguments.between(first.start, next.start);
+            if let Ok(len) = parsed_len(nonterminal, arguments, first.start, before) {
+                return Ok(Some(first.start + len as usize));
+            }
+        }
+        token = next;
+    }
+}
+
+/// Whether the grammar could mistake `after` for more of something that is complete.
+fn may_be_misread(before: Kind, after: Kind, starts_with_dots: bool) -> bool {
+    use TokenKind::{Bang, Break, DotDot, Dyn, Impl, Plus, Return, Underscore};
+
+    match (before, after) {
+        // It doesn't see these brackets.
+        (_, Open(Item | Meta | Stmt | Vis)) => true,
+        (_, Open(Pat | PatParam)) if starts_with_dots => true,
+        // An operand or a bound is optional here.
+        (
+            Plain(Return | Break | TokenKind::Lifetime | DotDot | Dyn | Impl | Plus),
+            Open(Pat | PatParam | Ty) | Plain(Underscore),
+        ) => true,
+        // It takes some types for paths.
+        (Open(Ty), Plain(Bang)) => true,
+        _ => false,
+    }
+}
+
+/// How much the nonterminal takes of a part of the arguments, which begins at `start`, or else where it fails.
+fn parsed_len(
+    nonterminal: Nonterminal,
+    arguments: &Arguments<'_>,
+    start: usize,
+    input: Input<'_>,
+) -> Result<u32, (u32, syntax::Error)>
+    ensures { IfOk result (λ len. is_edge input.text.now len ≡ true) }
+{
+    let failure = match syntax::parse_piece(nonterminal, input) {
+        Ok(piece) => return Ok(piece.end()),
+        Err((span, error)) => (span.start(), error),
+    };
+
+    // If it failed at once, an attribute is to blame only before an expression.
+    if (failure.0 > 0
+        || matches!(
+            nonterminal,
+            Nonterminal::BlockLike | Nonterminal::Expression
+        ))
+        && let Some(blanked) = arguments.blanked(start, input)
+        && let Ok(piece) = &syntax::parse_piece(nonterminal, blanked)
+        && follows_ascii(input.as_str(), piece.end() as usize)
+    {
+        return Ok(piece.end());
+    }
+    Err(failure)
+}
+
+/// Every token ends with such a byte.
+fn follows_ascii(text: &str, end: usize) -> bool
+    ensures { result ≡ true → is_edge text.now end ≡ true }
+{
+    0 < end && end <= text.len() && text.as_bytes()[end - 1] < 128
+}
+
+/// Whether this token may start a form of the fragment that the parser lacks.
+fn may_start(nonterminal: Nonterminal, kind: Kind) -> bool {
+    use TokenKind::{
+        Const, Ensures, Extern, Ghost, Impl, Pound, Question, Requires, Reserved, Unsafe,
+    };
+
+    matches!(
+        (nonterminal, kind),
+        (Nonterminal::Item, _)
+            | (_, Open(_) | Plain(Reserved | Ghost | Requires | Ensures))
+            | (Nonterminal::Expression, Plain(Pound | Const))
+            | (
+                Nonterminal::Type,
+                Plain(Extern | Impl | Question | TokenKind::Lifetime)
+            )
+            | (Nonterminal::Meta, Plain(Unsafe))
+    )
+}
+
+/// Whether a form that the parser lacks goes on past `end`: a type `A + B`, a pattern `1..$e` with a
+/// block for its end, or a `...`.
+fn may_go_on(nonterminal: Nonterminal, input: Input<'_>, end: usize) -> bool {
+    use TokenKind::{Dot, DotDot, Eq, OpenBlockLike, Plus};
+
+    match (nonterminal, input.kind_after(end)) {
+        (Nonterminal::Type, Plus) => true,
+        (_, Dot) => input.kind_after(end.saturating_sub(2)) == DotDot,
+        (Nonterminal::Pattern | Nonterminal::Alternative, OpenBlockLike) => {
+            matches!(input.kind_after(end.saturating_sub(1)), Dot | Eq)
+        }
+        _ => false,
+    }
+}
+
+/// Moves past the token trees that start before `end`.
+pub(crate) fn take<'a>(
+    fragment: Fragment,
+    arguments: &'a Arguments<'_>,
+    end: usize,
+    token: &mut Cursor,
+) -> Value<'a>
+    requires { AreRead arguments.now × HasToken arguments.now token.old × CanCut arguments.now end }
+    ensures { HasToken arguments.now token.new }
+{
+    let (tokens, first, mut stop) = (&arguments.tokens, *token, token.start);
+    while token.start < end && !is_closer(token.kind) {
+        if end < token.end {
+            // A type may end in the middle of a `>>`.
+            stop = end;
+            *token = token.rest(arguments.input.kind_after(end), end);
+        } else {
+            stop = tokens.tree_end(*token);
+            *token = arguments.after_tree(*token);
+        }
+    }
+
+    // A fragment that is passed on gets new brackets. A path keeps its own too, so that it stays one.
+    let is_passed_on = first.after == token.index
+        && match (fragment, first.kind) {
+            (Tt, _) | (Expr, Open(Path)) | (Pat | PatParam, Open(Path | Expr)) => false,
+            (_, kind) => matches!(kind, Open(_)),
+        };
+    let (first, end) = if is_passed_on && first.index + 1 < first.after {
+        arguments.inside(first)
+    } else {
+        (first, stop)
+    };
+
+    let input = arguments.between(first.start, end);
+    Value {
+        tokens,
+        first,
+        end,
+        is_passed_on,
+        bracket: bracket_for(fragment, arguments, first, input),
+    }
+}
+
+/// A block has its own brace, and items, visibilities and attributes need no bracket. A lone literal or
+/// `..` can stand where no other expression or pattern can, and a path where no other type can.
+fn bracket_for(
+    fragment: Fragment,
+    arguments: &Arguments<'_>,
+    first: Cursor,
+    input: Input<'_>,
+) -> Bracket {
+    let is_alone = first.end - first.start == input.as_str().len();
+    match fragment {
+        Expr | Literal if is_alone && is_literal(first.kind) => Bracket::Unseen,
+        Stmt
+            if first.kind == Plain(TokenKind::Let)
+                || starts_item(&arguments.tokens, first)
+                || is_macro_call(
+                    &arguments.tokens,
+                    first,
+                    first.start.saturating_add(input.as_str().len()),
+                ) => Bracket::Unseen,
+        Expr | Stmt
+            if may_be_block_like(first.kind)
+                && is_whole(Nonterminal::BlockLike, arguments, first.start, input) =>
+            Bracket::BlockLike,
+        Expr | Literal | Stmt => Bracket::Expression,
+        Pat | PatParam if !is_alone || first.kind != Plain(TokenKind::DotDot) => Bracket::Pattern,
+        Ty
+            if matches!(first.kind, Plain(TokenKind::Lt | TokenKind::Shl))
+                || !is_whole(Nonterminal::Path, arguments, first.start, input) => Bracket::Type,
+        Path | Ty => Bracket::Path,
+        _ => Bracket::Unseen,
+    }
+}
+
+/// This spares a parse for most expressions.
+fn may_be_block_like(first: Kind) -> bool {
+    use TokenKind::{And, Bang, Identifier, Number, SelfValue};
+
+    !matches!(first, Plain(And | Bang | Identifier | Number | SelfValue))
+}
+
+fn is_whole(
+    nonterminal: Nonterminal,
+    arguments: &Arguments<'_>,
+    start: usize,
+    input: Input<'_>,
+) -> bool {
+    matches!(parsed_len(nonterminal, arguments, start, input), Ok(len) if input.kind_after(len as usize) == TokenKind::End)
+}

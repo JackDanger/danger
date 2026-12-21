@@ -1,0 +1,150 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What code can ask of the kernel.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Status
+from RattleDenotation.Platform use SystemRequest
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use all, any
+from native.Bool use leb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+use std.Option
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Some of the kernel's code is called like a function, and runs on its caller's stack.
+pub record LentStack : Type 0 where
+  pub bytes : Range
+  pub returns_to : ℕ  -- what their last word holds
+
+abbrev pub in_lent : Option LentStack → (address : ℕ) → Bool
+in_lent (some it) address = in_range it.bytes address
+in_lent none _ = false
+
+-- A system call that shows in the trace.
+pub record Transfer : Type 0 where
+  pub name : String
+  pub arguments : List ℕ
+  pub sent : List Range
+  pub unshown : ℕ  -- how many of those, at the front, are a header or a list of buffers
+  pub filled : List Range
+  pub lent : Option LentStack
+
+abbrev pub request_for : Transfer → (sent : List (List ℕ)) → SystemRequest
+request_for it sent = record {
+  name = it.name;
+  arguments = it.arguments;
+  sent = drop it.unshown sent;
+}
+
+-- What the process asks about before it claims its stack.
+pub data Size : Type 0 where
+  stack_limit memory_size : Size
+
+abbrev pub answer_at : Size → (place : ℕ) → Range
+answer_at stack_limit place = range place 16
+answer_at memory_size place = range place 112
+
+pub data Service : Type 0 where
+  maps : (size : ℕ) → Service
+  unmaps : Range → Service
+  remaps : Range → (size : ℕ) → Service
+  advises : Range → Service  -- on how to back these pages, which changes none of them
+  discards : Range → Service  -- the contents of these pages, which are unmapped next
+  starts_thread ends_thread : Service
+  ends_process : Status → Service
+  waits : (address expected : ℕ) (timeout : Option Range) → Service  -- where the timeout is stored
+  wakes : (address : ℕ) (count : Option ℕ) → Service  -- `none` wakes them all
+  yields : Service
+  transfers : Transfer → Service
+  finds_transfer : ((bytes : ℕ → ℕ) → Option Transfer) → Service  -- as memory says where a path ends
+  sets_up : (settings : Range) → Service  -- as the process must before its first transfer
+  reads_size : Size → (place : ℕ) → Service
+  claims_stack : (probe : ℕ) → Service  -- as the process must before it changes any pages
+
+-- The service that a thread gets if it sees these bytes. A sound thread always finds a transfer.
+abbrev pub found_in : (bytes : ℕ → ℕ) → Service → Service
+found_in bytes (finds_transfer find) = transfers (
+    Option.get_or (find bytes)
+      (record { name = ""; arguments = []; sent = []; unshown = 0; filled = []; lent = none }))
+found_in _ service = service
+
+-- Only the bytes that are sent decide it.
+abbrev pub IsFound : (find : (ℕ → ℕ) → Option Transfer) (seen : ℕ → ℕ) → Transfer → Type 0
+IsFound find seen it =
+    (bytes : ℕ → ℕ)
+    → ((address : ℕ)
+        → any (λ part. in_range part address) it.sent ≡ true
+        → bytes address ≡ seen address)
+    → find bytes ≡ some it
+
+-- How a processor's registers name a service, and take its result.
+pub record Kernel (processor : Processor) : Type 1 where
+  pub service_at : processor.Registers → Option Service  -- if the next instruction asks for one
+  pub Resumes : (before : processor.Registers) (result : ℤ) (after : processor.Registers) → Type 0
+  pub Forks : (parent child : processor.Registers) → Type 0
+
+-- Waking more threads than were asked for does no harm.
+abbrev pub IsEnough : (wanted asked : Option ℕ) → Type 0
+IsEnough _ none = Unit
+IsEnough (some wanted) (some asked) = wanted ≤ asked
+IsEnough none (some _) = ⊥
+
+abbrev pub changes_pages : Service → Bool
+changes_pages (maps _) = true
+changes_pages (unmaps _) = true
+changes_pages (remaps _ _) = true
+changes_pages (advises _) = true
+changes_pages (discards _) = true
+changes_pages _ = false
+
+abbrev pub in_ranges : List Range → (address : ℕ) → Bool
+in_ranges parts address = any (λ part. in_range part address) parts
+
+-- The kernel may use these bytes at any time until it has answered.
+abbrev pub kernel_reads : Service → (address : ℕ) → Bool
+kernel_reads (transfers it) = in_ranges it.sent
+kernel_reads (waits _ _ (some timeout)) = in_range timeout
+kernel_reads (sets_up settings) = in_range settings
+kernel_reads _ = λ _. false
+
+abbrev pub kernel_writes : Service → (address : ℕ) → Bool
+kernel_writes (transfers it) = λ address. in_lent it.lent address || in_ranges it.filled address
+kernel_writes (reads_size size place) = in_range (answer_at size place)
+kernel_writes _ = λ _. false
+
+-- Those that take its answer.
+abbrev pub kernel_fills : Service → (address : ℕ) → Bool
+kernel_fills (transfers it) = in_ranges it.filled
+kernel_fills service = kernel_writes service
+
+abbrev pub bytes_in : (bytes : ℕ → ℕ) (start size : ℕ) → List ℕ
+bytes_in _ _ zero = []
+bytes_in bytes start (suc size) = bytes start ∷ bytes_in bytes (suc start) size
+
+abbrev pub sent_from : (bytes : ℕ → ℕ) → Transfer → List (List ℕ)
+sent_from bytes it = map (λ (part : Range). bytes_in bytes part.start part.size) it.sent
+
+-- Each list goes at the start of its buffer.
+abbrev pub filled_with : List Range → (received : List (List ℕ)) (old : ℕ → ℕ) (address : ℕ) → ℕ
+filled_with (part ∷ parts) (first ∷ rest) old = filled_with parts rest λ address.
+    cond (in_range (range part.start (length first)) address)
+      (get_or first (address - part.start) 0) (old address)
+filled_with _ _ old = old
+
+abbrev pub fits_buffers : List Range → (received : List (List ℕ)) → Bool
+fits_buffers _ [] = true
+fits_buffers [] (_ ∷ _) = false
+fits_buffers (part ∷ parts) (first ∷ rest) =
+    leb (length first) part.size && all (λ n. ltb n 256) first && fits_buffers parts rest
+
+-- The range, up to the end of its last page.
+abbrev pub whole_pages : Range → Range
+whole_pages part = range part.start ((part.size + 4095) / 4096 * 4096)

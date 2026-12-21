@@ -1,0 +1,246 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for the proofs of `src/statement.rt` and `src/statement/coroutine.rt`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Assembler use Binds, Fragment, Label, Placement, RefersToLabel, ◌▹◌
+from Rattle.assembler.types use
+    instruction-Register as Register, instruction-RelativeOp as RelativeOp
+from Rattle.x64_backend.specs.Emits use Adds, Agrees, EmitsUsing, Writes
+from Rattle.x64_backend.specs.Lemmas.Moves use
+    adds, assuming, frees, pointwise, same_scopes, stays, uses, weaker, writes, ◌▷∘◌, ◌▷◌
+from Rattle.x64_backend.specs.Statements.Forms use IsOnResult
+from Rattle.x64_backend.specs.Statements.Scopes use
+    BindsPoints, CompilesArms, CompilesBody, CompilesKeyed, CompilesStatement, HasPoints, Moves,
+    RestoreFrom, ResumesAt, Scopes, flatten, or_zero, point_at, target_from
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_backend.types use scopes-Target as Target
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, below, is_kept, is_lent
+from Rattle.x64_refinement.specs.Internal.Nesting use
+    Nesting, RestoreRsp, ResumeHere, past_body, past_statement
+from Rattle.x64_refinement.specs.Internal.Statement use BodyCode, StatementCode
+from Rattle.x64_refinement.specs.Internal.Statement.Placed use OnResult
+from RattleDenotation.Coroutine use first_of, from_label, inside
+from RattleLanguage.Options use bind, is_some, only_if
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Body, Statement
+from RattleLemmas.Options use IsSome
+from RattleLists.Ends use map_next
+from native.Bool use ltb
+from native.List use get_elem?, get_elem? as slice_get, length, length-append
+from std.Bool use cond, false
+from std.List use List, [], map, reverse, reverse_aux, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+use std.Option as Maybe
+from std.Option use Option, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (point : Maybe.Option Label) where
+  pub past_both : (first second : Maybe.Option Body)
+      → cond (is_some second) none (cond (is_some first) none point)
+        ≡ cond (is_some (first_of first second)) none point
+  past_both (some _) (some _) = refl
+  past_both (some _) none = refl
+  past_both none _ = refl
+
+  pub past_inner : (found : Maybe.Option Body) (f : Body → Body)
+      → cond (is_some found) none point
+        ≡ cond (is_some (bind found λ part. some (f part))) none point
+  past_inner (some _) _ = refl
+  past_inner none _ = refl
+
+  past_seq : (first second : Maybe.Option Body) (f : Body → Body)
+      → cond (is_some second) none (cond (is_some first) none point)
+        ≡ cond (is_some (first_of (bind first λ part. some (f part)) second)) none point
+  past_seq (some _) (some _) _ = refl
+  past_seq (some _) none _ = refl
+  past_seq none _ _ = refl
+
+pub no_statements : {scopes : Scopes} {pass : Codegen} → CompilesBody scopes pass pass Mir.skip
+no_statements = record { moves = λ _ _ _. stays }
+
+pub then_body : {scopes : Scopes} {a b c : Codegen} {first : Statement} {rest : Body}
+    → CompilesStatement scopes a b first
+    → CompilesBody scopes b c rest
+    → CompilesBody scopes a c (Mir.seq first rest)
+then_body {first} {rest} one others = record {
+  moves = λ plan nesting are.
+      let later = past_statement first nesting in
+      pointwise
+        (weaker
+          (one.moves plan nesting are
+            ▷ others.moves plan later (same_scopes are later refl refl refl))
+          λ _ _ _ code. inl code)
+        (past_body (Mir.seq first rest) nesting)
+        λ number.
+          past_seq (nesting.resume_points number) (inside number first) (from_label number rest) _;
+}
+
+pub keyed_then_body :
+    {scopes : Scopes} {a b c : Codegen} (key : ℕ) {rvalue : Mir.Rvalue} {arms : Mir.Arms}
+    {rest : Body}
+    → ((plan : Plan) → Agrees plan a → (is_kept plan key ≡ false) × (is_lent plan key ≡ false))
+    → CompilesKeyed scopes a b rvalue arms
+    → CompilesBody scopes b c rest
+    → CompilesBody scopes a c
+        (Mir.seq (Mir.assign key rvalue) (Mir.seq (Mir.switch (Mir.copy key) arms) rest))
+keyed_then_body key {rvalue} {arms} {rest} is_elided one others = record {
+  moves = λ plan nesting are. assuming λ is_in.
+      let second = Mir.switch (Mir.copy key) arms in
+      let later = past_statement second nesting in
+      pointwise
+        (weaker
+          (one.moves plan nesting are
+            ▷ others.moves plan later (same_scopes are later refl refl refl))
+          λ _ _ _ code. inr (inl (record {
+            fact = ((is_elided plan is_in.agrees).0, refl, (is_elided plan is_in.agrees).1);
+            code = code;
+          })))
+        (past_body (Mir.seq (Mir.assign key rvalue) (Mir.seq second rest)) nesting)
+        λ number.
+          past_seq (nesting.resume_points number) (inside number second) (from_label number rest) _;
+}
+
+pub placed_then_body :
+    {scopes : Scopes} {a b c d : Codegen} {whole rest : Body} (Build : Plan → ℕ → Fragment)
+    → EmitsUsing a b (λ plan. Build plan a.depth)
+    → c ≡ record b { depth = a.depth }
+    → CompilesBody scopes c d rest
+    → ((plan : Plan) (nesting : Nesting) (at : Placement) (from to : ℕ)
+        → (Build plan nesting.depth ▹ BodyCode plan nesting rest) at from to
+        → BodyCode plan nesting whole at from to)
+    → ((nesting : Nesting) → past_body whole nesting ≡ past_body rest nesting)
+    → CompilesBody scopes a d whole
+placed_then_body {a} {b} {c} Build step restores others is_pair is_past = record {
+  moves = λ plan nesting are. assuming λ is_in.
+      let builds : Moves plan nesting nesting a c (Build plan nesting.depth) =
+        subst
+          (λ depth. Moves plan nesting (record nesting { depth = depth }) a c (Build plan depth))
+          is_in.depth (uses {old = a} {new = b} step ▷∘ frees {old = b} restores) in
+      rw (is_past nesting) (weaker (builds ▷ others.moves plan nesting are) (is_pair plan nesting));
+}
+
+pub sole_then_body : {scopes : Scopes} {a b c d : Codegen} (first : Statement) {rest : Body}
+    → IsOnResult first
+    → EmitsUsing a b (λ plan. OnResult plan a.depth first)
+    → c ≡ record b { depth = a.depth }
+    → CompilesBody scopes c d rest
+    → CompilesBody scopes a d (Mir.seq first rest)
+sole_then_body (Mir.assign local rvalue) _ step restores others =
+    placed_then_body (λ plan depth. OnResult plan depth (Mir.assign local rvalue)) step restores
+      others (λ _ _ _ _ _ code. inr (inr code)) λ _. refl
+sole_then_body (Mir.call local callee arguments) _ step restores others =
+    placed_then_body (λ plan depth. OnResult plan depth (Mir.call local callee arguments)) step
+      restores others (λ _ _ _ _ _ code. inr (inr code)) λ _. refl
+sole_then_body (Mir.return source) _ step restores others =
+    placed_then_body (λ plan depth. OnResult plan depth (Mir.return source)) step restores others
+      (λ _ _ _ _ _ code. inr (inr code)) λ _. refl
+sole_then_body _ never _ _ _ = absurd never
+
+pub only_otherwise :
+    {scopes : Scopes} {a b c : Codegen} {default done : Label} {body : Body} {labels : List Label}
+    → Writes a b (Binds default)
+    → CompilesBody scopes b c body
+    → CompilesArms scopes a c default done (Mir.otherwise body) labels
+only_otherwise binds compiles = record {
+  moves = λ plan nesting are. writes binds ▷ compiles.moves plan nesting are;
+}
+
+-- Temporaries last only as long as their statement.
+pub with_temporaries : {plan : Plan} {a b c : Codegen} (nesting : Nesting) (statement : Statement)
+    → EmitsUsing a b (λ own. StatementCode own (record nesting { depth = a.depth }) statement)
+    → c ≡ record b { depth = a.depth }
+    → Moves plan nesting nesting a c (StatementCode plan nesting statement)
+with_temporaries {plan} {a} {b} {c} nesting statement step restores = assuming λ is_in.
+    subst
+      (λ depth.
+        Moves plan nesting (record nesting { depth = depth }) a c
+          (StatementCode plan (record nesting { depth = depth }) statement))
+      is_in.depth (uses {old = a} {new = b} step ▷∘ frees {old = b} restores)
+
+get_elem-map : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) {x : A}
+    → slice_get xs i ≡ Some x
+    → get_elem? (map f xs) i ≡ some (f x)
+get_elem-map f [] _ is_there = cc only is_there
+get_elem-map f (_ ∷ _) zero is_there = cc only is_there
+get_elem-map f (_ ∷ rest) (suc i) is_there = get_elem-map f rest i is_there
+
+reverse-map : {A B : Type 0} (f : A → B) (xs done : List A)
+    → reverse_aux (map f xs) (map f done) ≡ map f (reverse_aux xs done)
+reverse-map f [] done = refl
+reverse-map f (first ∷ rest) done = reverse-map f rest (first ∷ done)
+
+restores_rsp : (depths : List ℕ) (i : ℕ) (at : _) (from to : ℕ)
+    → RestoreFrom (slice_get (map (below Register.Rbp) depths) i) at from to
+    → RestoreRsp (get_elem? depths i) at from to
+restores_rsp [] _ _ _ _ code = code
+restores_rsp (_ ∷ _) zero _ _ _ code = code
+restores_rsp (_ ∷ rest) (suc i) at from to code = restores_rsp rest i at from to code
+
+pub exits : {scopes : Scopes} {a b c : Codegen} {count : ℕ} {target : Target}
+    → slice_get (reverse scopes.0) count ≡ Some target
+    → Adds a b (RestoreFrom (slice_get scopes.1 target.allocations))
+    → Adds b c (RefersToLabel RelativeOp.Jump target.label)
+    → CompilesStatement scopes a c (Mir.exit count)
+exits {scopes} {count} {target} is_target restores jumps = record {
+  moves = λ plan nesting are. weaker (adds restores ▷ adds jumps) λ at from to code.
+      (target_from target,
+        ap (λ all. get_elem? all count) (sym are.targets ∙ reverse-map target_from scopes.0 [])
+          ∙ get_elem-map target_from _ count is_target,
+        record {
+          middle = code.middle;
+          first = restores_rsp nesting.allocations target.allocations at from code.middle (
+              subst (λ saved. RestoreFrom (slice_get saved target.allocations) at from code.middle)
+                are.allocations code.first);
+          rest = code.rest;
+        });
+}
+
+all_points : (labels : List Label) (number : ℕ)
+    → point_at (map Some labels) number
+      ≡ only_if (ltb number (length labels)) (or_zero (point_at (map Some labels) number))
+all_points [] number = grind_qf
+all_points (_ ∷ _) zero = grind_qf
+all_points (_ ∷ rest) (suc number) = grind_qf only (all_points rest number)
+
+pub has_points : {points : List (Option Label)} {count : ℕ}
+    → HasPoints points count
+    → (number : ℕ)
+    → point_at points number ≡ only_if (ltb number count) (or_zero (point_at points number))
+has_points it number = rw (it.are_all, ← it.has_count) (all_points it.labels number)
+
+pub finds_point : {points : List (Option Label)} {count : ℕ}
+    → HasPoints points count
+    → (number : ℕ) → number < count
+    → (found : Option Label) → flatten (Some found) ≡ point_at points number
+    → IsSome found
+finds_point _ _ _ (Some _) _ = refl
+finds_point it number is_counted None same =
+    absurd (grind_qf only (same, is_counted, has_points it number))
+
+pub one_more_point : {points : List (Option Label)} {count : ℕ}
+    → HasPoints points count
+    → (label : Label) → HasPoints (points ++ [ Some label ]) (count + 1)
+one_more_point it label = record {
+  labels = it.labels ++ [ label ];
+  are_all = rw (it.are_all, map_next);
+  has_count = omega only (it.has_count, length-append it.labels [ label ]);
+}
+
+pub binds_next : {a b c : Codegen} {count : ℕ}
+    → BindsPoints a b count
+    → ResumesAt b c count
+    → BindsPoints a c (suc count)
+binds_next {count} earlier last = record {
+  moves = λ plan nesting.
+      let without : ℕ → Nesting = λ bound. record nesting {
+        resume_points = λ number. cond (ltb number bound) none (nesting.resume_points number);
+      } in
+      let is_left : (without count).resume_points count ≡ nesting.resume_points count = grind_qf in
+      pointwise
+        (earlier.moves plan nesting
+          ▷ weaker (last.moves plan (without count))
+              λ at from to. subst (λ point. ResumeHere point at from to) is_left)
+        (without (suc count)) λ _. grind_qf;
+}

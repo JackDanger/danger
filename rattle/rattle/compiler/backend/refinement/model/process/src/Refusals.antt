@@ -1,0 +1,93 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The replies by which the proofs answer the kernel.
+
+from Prim.Native.Nat use ℕ
+from RattleLemmas.Tests use Passes
+from RattleX86Process.Replies use IsLoose
+from X86.Base.Prelude use compareNat
+from X86.Init use
+    Bool, List, Option, [], addNat, eqBits, eqList, eqNat, eqOption, none, some, true, !◌,
+    if◌then◌else◌, ◌#◌, ◌==◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Machine.Memory use eqAgent
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Errno use EINVAL, EPERM, Errno
+from X86User.Abi.Sysno use Sysno, eqSysno
+from X86User.Linux.External.Marshal use Marshalled, OutBuffer, Signature-refusals
+from X86User.Linux.External.Signature use Signature
+from X86User.Linux.Interface use Request, Request-Reply, SyscallReply, eqArg
+from X86User.Linux.Monad use negErrno
+from X86User.Linux.State use State
+from X86User.Machine.Interface use OrError, U64
+
+abbrev pub buffers_of : List Marshalled → List OutBuffer
+buffers_of = List.filterMap λ argument. argument.out
+
+-- The reply with this result that writes so many zeros to each buffer.
+abbrev pub zeros_reply : (result : U64) (count : OutBuffer → ℕ) → List Marshalled → SyscallReply
+zeros_reply result count arguments = record {
+  result = result;
+  outputs =
+      List.map (λ buffer. List.map (λ _. 0 # 8) (List.range (count buffer))) (buffers_of arguments);
+  signal = none;
+}
+
+-- ## Calls that can be refused
+
+abbrev pub refusal : List Marshalled → SyscallReply
+refusal = zeros_reply (negErrno EPERM) λ _. 0
+
+abbrev pub IsRefusal : SyscallReply → Type 0
+IsRefusal reply =
+    (reply.result ≡ negErrno EPERM) × (List.all reply.outputs (λ bytes. List.isEmpty bytes) ≡ true)
+
+abbrev pub may_stay_empty : Marshalled → Bool
+may_stay_empty argument = Option.all (λ (buffer : OutBuffer). buffer.valid []) argument.out
+
+-- A wrapper maps a reply to the next state, or to `none` to reject it. The model admits a refusal
+-- even then, so rejecting one does no harm.
+pub data LetsThrough (reply : SyscallReply) : Option State → Type 0 where
+  accepted : {after : State} → IsLoose after → LetsThrough reply (some after)
+  rejected : IsRefusal reply → LetsThrough reply none
+
+-- ## Calls that can't
+
+-- The first of these errors, or else success.
+abbrev pub least_result : List (Errno × Bool) → U64
+least_result [] = 0 # 64
+least_result (error ∷ _) = negErrno error.0
+
+-- The call fails only if its arguments make it, and writes as little as it may.
+abbrev pub least_reply : Signature → (words : List U64) → List Marshalled → SyscallReply
+least_reply row words arguments =
+    let errors = Signature-refusals row words (List.map (λ argument. argument.arg) arguments) in
+    zeros_reply (least_result errors)
+      (λ buffer. if List.isEmpty errors then buffer.minWritten 0 else 0) arguments
+
+-- ## The reply that is chosen
+
+-- The kernel narrows the results of these calls once more, outside the table.
+abbrev pub narrowed_calls : List Sysno
+narrowed_calls = [ Sysno.kill, Sysno.msync, Sysno.pidfd_open, Sysno.rt_sigqueueinfo, Sysno.seccomp,
+    Sysno.setsid, Sysno.wait4, Sysno.waitid ]
+
+abbrev pub passes_outside : Sysno → SyscallReply → Bool
+passes_outside call reply =
+    if call == Sysno.getppid then reply.result == 0 # 64 else ! List.contains narrowed_calls call
+
+abbrev pub IsChosen : Sysno → SyscallReply → Type 0
+IsChosen call reply = IsRefusal reply ⊎ (passes_outside call reply ≡ true)
+
+-- ## Requests that aren't system calls
+
+-- `fits` accepts the simplest reply to the request: `EINVAL` if it can fail, and else an empty one.
+abbrev pub TakesPlainReply : (asked : Request) → (Request-Reply asked → Bool) → Type 0
+TakesPlainReply (Request.syscall _ _ _) _ = ⊥
+TakesPlainReply (Request.execve _ _ _ _ _) fits = Passes (fits (OrError.error EINVAL))
+TakesPlainReply (Request.openMapping _ _ _ _ _) fits = Passes (fits (OrError.error EINVAL, true))
+TakesPlainReply (Request.openSegment _ _) fits = Passes (fits (OrError.error EINVAL))
+TakesPlainReply Request.threadId fits = Passes (fits (OrError.error EINVAL))
+TakesPlainReply (Request.readMapping _ _ _) fits = Passes (fits [])
+TakesPlainReply _ fits = Passes (fits tt)

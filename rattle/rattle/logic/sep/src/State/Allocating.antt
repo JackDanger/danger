@@ -1,0 +1,673 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- How adding and freeing a block change the machine's side of memory.
+mod Allocating {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Quantifiers use truth
+from RattleAssertions.Shares use half, whole
+from RattleAssertions.Views use no_accesses
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, is_inside, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, unmap_pages
+from RattleLanguage.Options use all, any
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use BlockId, Byte, Pointer
+from RattleMachine.History use History, record_access
+from RattleMachine.World use World, access_at, perform_plain, plain_access, refusals
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, deallocate,
+    has_address, is_clear_of, is_pages, new_block, pages, perform_memory, pointer_into
+from RattleMemory.Proofs.Memory use is_clear
+from RattleMemory.Result use
+    Result, assume, done, impossible, require, ◌>>=◌ as and_with, ◌>>◌ as and_next
+from RattleSep.Assertion {𝓁} use ⊆_least
+from RattleSep.Memory {𝓁} use untouched_later
+from RattleSep.Obtaining use learn
+from RattleSep.Script {𝓁} use ◌▸◌
+from RattleSep.State.Accessing {𝓁} use
+    Found, access_done, get_set, shapes_with, stored_there, succeeds, unnoticed, with_block
+from RattleSep.State.Blocks {𝓁} use
+    described, layout_add, layout_change, layout_empty_writable, layout_knows
+from RattleSep.State.Bytes {𝓁} use change_values, own_access, replaced_keeps, state_contains
+from RattleSep.State.Log {𝓁} use accessed
+from RattleSep.State.Spans {𝓁} use by_address, bytes_close, bytes_open
+from RattleSep.State.Steps {𝓁} use
+    after_plain, access_is, heap_step, plain_done, plainly, stepped, with_heap
+from RattleSep.State.Values {𝓁} use replaced, values_insert, values_remove
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, assoc, assoc', at_join, at_mono, first, forget, itself, mono, same,
+    second, to_view, ◌⨾◌
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Locations use covers, located
+from RattleTriples.Memory {𝓁} use
+    BlockState, Machine, allocation, bytes_at, freed, in_use, untouched, values_at
+from RattleTriples.State {𝓁} use heap_state
+from RattleTriples.State.Blocks {𝓁} use
+    Labels, addresses_at, blocks_state, description, label_by, label_of, lasting_state,
+    layout_state, occupies
+from RattleTriples.State.Bytes {𝓁} use
+    Contents, Shapes, Stored, absent, bytes_state, contents_of, shape, shape_of, shapes, share_of,
+    stored, stored_in
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, get_elem?-eq-none, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub get_snoc : {A : Type 0} (new : A) (xs : List A) (j : ℕ)
+    → get_elem? (xs ++ [ new ]) j ≡ cond (eqb j (length xs)) (some new) (get_elem? xs j)
+get_snoc new [] zero = refl
+get_snoc {A} new [] (suc j) =
+    let test : false ≡ eqb (suc j) 0 = grind in ap {B = Option A} (λ t. cond t (some new) none) test
+get_snoc {A} new (x ∷ xs) zero =
+    let test : false ≡ eqb 0 (suc (length xs)) = grind in
+    ap {B = Option A} (λ t. cond t (some new) (some x)) test
+get_snoc {A} new (x ∷ xs) (suc j) =
+    let test : eqb j (length xs) ≡ eqb (suc j) (suc (length xs)) = grind in
+    get_snoc new xs j ∙ ap {B = Option A} (λ t. cond t (some new) (get_elem? xs j)) test
+
+pub unborn : (memory : Memory) → get_elem? memory (length memory) ≡ none
+unborn memory = get_elem?-eq-none memory {n = length memory} omega
+
+and_left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and_left a b e = grind_qf only e
+
+and_right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and_right a b e = grind_qf only e
+
+clear_unused : (r : Range) (a : ℕ)
+    → in_range r a ≡ true
+    → (memory : Memory) → all (is_clear_of r) memory ≡ true
+    → (b : BlockId) → ¬ (occupies (shapes memory b) a ≡ true)
+clear_unused r a inside [] _ b e = cc only e
+clear_unused r a inside (it ∷ rest) clear zero e =
+    let away = is_clear r it a (and_left (is_clear_of r it) _ clear) inside in
+    false≢true (sym away ∙ e)
+clear_unused r a inside (it ∷ rest) clear (suc b) e =
+    clear_unused r a inside rest (and_right (is_clear_of r it) _ clear) b e
+
+mod _ ⦃D : Declarations⦄ where
+  -- Where the machine may put a block.
+  pub record Placed (p : Pointer) (size align : ℕ) : Type 0 where
+    pub not_null : 0 < p.address
+    pub aligned : p.address % align ≡ 0
+    pub fits : p.address + size < address_space D.target
+
+  -- Some whole pages of a mapping, but not all of it. The mapping's last page may be short.
+  pub record ArePages (part mapping : Range) : Type 0 where
+    pub inside : is_inside part mapping ≡ true
+    pub not_all : part.size < mapping.size
+    pub starts_a_page : part.start % D.target.page_size ≡ 0
+    pub ends_a_page : (part.size % D.target.page_size ≡ 0) ⊎ (end_of part ≡ end_of mapping)
+
+  pub plain_impossible : (me : ThreadId) (o : MemoryOp) (choice : MemoryChoice o) (w : World)
+      → perform_memory D.target o choice w.memory ≡ impossible
+      → perform_plain D.target me o choice w ≡ impossible
+  plain_impossible me o choice w e i = and_with (e i) λ r.
+      and_with
+        (elim (plain_access o r.0) as (λ _. Result History) [
+          | some it ↦ record_access me it w.history
+          | none ↦ done w.history
+        ])
+        λ later. done (r.0, after_plain o r.0 w r.1 later)
+
+  pub allocate_cases : (new : Block) (align : ℕ) (memory : Memory)
+      → (allocate D.target new align memory ≡ impossible)
+        ⊎ ((allocate D.target new align memory
+              ≡ done (pointer_into (length memory) new.addresses.start, memory ++ [ new ]))
+            × Placed (pointer_into (length memory) new.addresses.start) new.addresses.size align
+            × (all (is_clear_of new.addresses) memory ≡ true))
+  allocate_cases new align memory =
+      elim (three (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)
+        (ltb (end_of new.addresses) (address_space D.target))
+        (all (is_clear_of new.addresses) memory)
+        (done (pointer_into (length memory) new.addresses.start, memory ++ [ new ]))) [
+          | inl e ↦ inl e
+          | inr h ↦
+              let low = h.1 in
+              let high = h.2 in
+              inr (h.0,
+                record {
+                  not_null = grind only low;
+                  aligned = grind only low;
+                  fits = grind only high;
+                },
+                h.3)
+        ]
+    where
+      three : (a b c : Bool) (r : Result (Pointer × Memory))
+          → (and_next (assume a) (and_next (assume b) (and_next (assume c) r)) ≡ impossible)
+            ⊎ ((and_next (assume a) (and_next (assume b) (and_next (assume c) r)) ≡ r)
+                × (a ≡ true)
+                × (b ≡ true)
+                × (c ≡ true))
+      three false b c r = inl refl
+      three true false c r = inl refl
+      three true true false r = inl refl
+      three true true true r = inr (refl, refl, refl, refl)
+
+-- The contents of memory once one block is replaced.
+contents_with :
+    (memory later : Memory) (b : BlockId) (it : Block) (old : Option Block) (r : Range)
+    (new : ℕ → Stored)
+    → get_elem? memory b ≡ old
+    → ((j : ℕ) → get_elem? later j ≡ with_block (get_elem? memory) b it j)
+    → ((a : ℕ) → cond (in_range r a) (new a) (stored_in old a) ≡ stored_in (some it) a)
+    → ◌≡◌ {A = Contents}
+        (replaced (located b r.start r.size) new (contents_of memory))
+        (contents_of later)
+contents_with memory later b it old r new got e inside =
+    λ i j a. (one j a (eqb j b) refl ∙ ap (λ o. stored_in o a) (sym (e j))) i
+  where
+    one : (j a : ℕ) (t : Bool)
+        → eqb j b ≡ t
+        → cond (t && in_range r a) (new a) (contents_of memory j a)
+          ≡ stored_in (cond t (some it) (get_elem? memory j)) a
+    one j a false _ = refl
+    one j a true here =
+        let is : j ≡ b = grind only here in
+        ap (λ o. cond (in_range r a) (new a) (stored_in o a)) (ap (get_elem? memory) is ∙ got)
+        ∙ inside a
+
+abbrev pub fresh_block : BlockKind → Range → (ℕ → Byte) → (writable : Bool) → Block
+fresh_block kind r contents writable = record (new_block kind r contents) { writable = writable }
+
+-- The live block that an `allocation` describes. It may have holes, whose bytes nobody owns.
+pub record Described (memory : Memory) (b : BlockId) (kind : BlockKind) (r : Range) : Type 0 where
+  pub contents : ℕ → Byte
+  pub holes : List Range
+  pub exposed : Bool
+  pub writable : Bool
+  pub got :
+      get_elem? memory b
+      ≡ some (record (fresh_block kind r contents writable) { holes = holes; exposed = exposed })
+
+abbrev pub block_of : {memory : Memory} {b : BlockId} {kind : BlockKind} {r : Range}
+    → Described memory b kind r
+    → Block
+block_of {kind} {r} d = record (fresh_block kind r d.contents d.writable) {
+  holes = d.holes;
+  exposed = d.exposed;
+}
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  -- The heap, less what it knows of statics and thread locals.
+  abbrev pub heap_core : Memory → History → Assertion
+  heap_core memory h = bytes_state (contents_of memory) h ∗ layout_state (shapes memory)
+
+  abbrev pub labels_of : Memory → Labels
+  labels_of memory b = label_of (shapes memory b)
+
+  pub heap_apart : (memory : Memory) (h : History)
+      → heap_state memory h ⊢ heap_core memory h ∗ lasting_state (labels_of memory)
+  unfolding heap_state blocks_state
+  heap_apart memory h = assoc' _ _ _
+
+  pub heap_together : (memory : Memory) (h : History)
+      → heap_core memory h ∗ lasting_state (labels_of memory) ⊢ heap_state memory h
+  unfolding heap_state blocks_state
+  heap_together memory h = assoc _ _ _
+
+  pub same_labels : (memory later : Memory) (b : BlockId) (it : Block)
+      → ((j : ℕ) → get_elem? later j ≡ with_block (get_elem? memory) b it j)
+      → label_of (shapes memory b) ≡ label_of (some it)
+      → labels_of memory ≡ labels_of later
+  same_labels memory later b it e alike =
+      unnoticed label_of (shapes memory) b (shape it) alike
+      ∙ ap {B = Labels} (λ (s : Shapes) j. label_of (s j)) (shapes_with memory later b it e)
+
+  pub core_add :
+      (memory : Memory) (h : History) (kind : BlockKind) (r : Range) (f : ℕ → Byte) (w : Bool)
+      → all (is_clear_of r) memory ≡ true
+      → (is_pages kind ≡ true → r.size ≡ 0 → w ≡ true)
+      → Update emp (heap_core memory h) (
+          heap_core (memory ++ [ fresh_block kind r f w ]) h
+          ∗ described (length memory) (in_use (kind, r))
+          ∗ values_at (share_of w) (located (length memory) r.start r.size) f
+          ∗ untouched whole (located (length memory) r.start r.size) no_accesses
+          ∗ addresses_at whole r.start r.size)
+  core_add memory h kind r f w clear writable_if_empty = by do
+    begin [ "bytes", "layout" ]
+    let b = length memory
+    let it = fresh_block kind r f w
+    let l = located b r.start r.size
+    let c = contents_of memory
+    let new : ℕ → Stored = λ a. stored (f a) w
+    update [ "bytes" ] [ "bytes", "values" ] (
+        change_values c (replaced l new c) h (values_at (share_of w) l f)
+          (λ j a x _ e. replaced_keeps l new c j a x (elsewhere j a x e) e)
+          (values_insert c l f w λ a _. ap (λ o. stored_in o a) (unborn memory)))
+    update [ "layout" ] [ "layout", "token", "rest" ] (
+        layout_add (shapes memory) b (shape it) (ap shape_of (unborn memory))
+          (λ a inside. sym (no_holes (in_range r a)) ∙ inside) refl
+          (λ a inside used. clear_unused r a inside memory clear used.0 used.1)
+          writable_if_empty)
+    have [ "bytes", "layout" ] [ "core" ] (
+        mono
+          (along (λ d. bytes_state d h)
+            (contents_with memory (memory ++ [ it ]) b it none r new (unborn memory)
+              (get_snoc it memory)
+              λ a. ap (λ t. cond t (stored (f a) w) absent) (no_holes (in_range r a))))
+          (along layout_state (shapes_with memory (memory ++ [ it ]) b it (get_snoc it memory))))
+    finish [ "core", "token", "values", "rest" ] itself
+    where
+      no_holes : (t : Bool) → t ≡ (t && true)
+      no_holes true = refl
+      no_holes false = refl
+
+      elsewhere : (j a : ℕ) (x : Byte)
+          → contents_of memory j a ≡ stored x true
+          → covers (located (length memory) r.start r.size) j a ≡ false
+      elsewhere j a x e =
+          let differ : ¬ (j ≡ length memory) = λ is.
+            let clash =
+              sym (ap (λ o. stored_in o a) (ap (get_elem? memory) is ∙ unborn memory)) ∙ e in
+            cc only clash in
+          grind only differ
+
+  pub core_knows : (memory : Memory) (h : History) (b : BlockId) (kind : BlockKind) (r : Range)
+      → heap_core memory h ∗ described b (in_use (kind, r)) ⊢ truth (Described memory b kind r)
+  core_knows memory h b kind r =
+      mono (second _) itself
+      ⨾ layout_knows (shapes memory) b (in_use (kind, r))
+      ⨾ for_each λ z. give (by_block z.0 z.2 (get_elem? memory b) refl z.1)
+    where
+      by_life : (it : Block)
+          → get_elem? memory b ≡ some it
+          → (t : Bool) → it.live ≡ t
+          → cond {A = BlockState} t (in_use (it.kind, it.addresses)) (freed (it.kind, it.addresses))
+            ≡ in_use (kind, r)
+          → Described memory b kind r
+      by_life it got false _ e = absurd (cc only e)
+      by_life it got true live e =
+          let both : ◌≡◌ {A = BlockKind × Range} (it.kind, it.addresses) (kind, r) = cc only e in
+          let is : it ≡ record it { kind = kind; addresses = r; live = true } =
+            λ i. record it { kind = (both i).0; addresses = (both i).1; live = live i } in
+          record {
+            contents = it.contents;
+            holes = it.holes;
+            exposed = it.exposed;
+            writable = it.writable;
+            got = got ∙ ap {B = Option Block} some is;
+          }
+
+      by_block : (seen_as : Block)
+          → description seen_as ≡ in_use (kind, r)
+          → (o : Option Block) → get_elem? memory b ≡ o
+          → shape_of o ≡ some seen_as
+          → Described memory b kind r
+      by_block seen_as d none _ e = absurd (cc only e)
+      by_block seen_as d (some it) got e =
+          let is : shape it ≡ seen_as = cc only e in
+          by_life it got it.live refl (ap description is ∙ d)
+
+  mod _ ⦃D : Declarations⦄ (me : ThreadId) (w : World) where
+    -- An operation that allocates a block of like bytes, which counts as writing them.
+    pub heap_allocate :
+        (o : MemoryOp) (choice : MemoryChoice o) (Φ : MemoryAnswer o → Assertion)
+        (answer : Pointer → MemoryAnswer o) (kind : BlockKind) (r : Range) (align : ℕ) (x : Byte)
+        → label_by kind r ≡ none
+        → perform_memory D.target o choice w.memory
+          ≡ and_with
+              (allocate D.target (new_block kind r λ _. x) align w.memory)
+              (λ made. done (answer made.0, made.1))
+        → ((p : Pointer) → plain_access o (answer p) ≡ access_at p r.size true false)
+        → ((p : Pointer) → refusals o (answer p) w.trace ≡ w.trace)
+        → ((p : Pointer)
+            → Placed p r.size align
+            → bytes_at whole p r.size (λ _. x) ∗ allocation kind p r.size ⊢ Φ (answer p))
+        → Update emp
+            (heap_state w.memory w.history)
+            (heap_step me w Φ (perform_plain D.target me o choice w))
+    unfolding allocation
+    heap_allocate o choice Φ answer kind r align x unlabeled on_memory is_access silent post =
+        let it = new_block kind r λ _. x in
+        let answered = λ (y : Result (Pointer × Memory)).
+          and_with y λ made. succeeds {A = MemoryAnswer o × Memory} (answer made.0, made.1) in
+        elim (allocate_cases it align w.memory) [
+          | inl refused ↦ entailed (
+              forget
+              ⨾ along (heap_step me w Φ)
+                  (sym (plain_impossible me o choice w (on_memory ∙ ap answered refused))))
+          | inr made ↦ by do
+            begin [ "heap" ]
+            let b = length w.memory
+            let p = pointer_into b r.start
+            let later = w.memory ++ [ it ]
+            let new = plainly b p r.size true
+            let h = accessed me new w.history
+            have [ "heap" ] [ "core", "lasting" ] (heap_apart _ _)
+            update [ "core" ] [ "core", "token", "values", "rights", "addresses" ]
+                (core_add w.memory w.history kind r (λ _. x) true made.2 λ _ _. refl)
+            have [ "core" ] [ "state", "layout" ] itself
+            have [ "rights" ] [ "nothing", "rights" ]
+                (untouched_later {W = w.history.views me} whole new.location ⊆_least ⨾ add_emp)
+            update [ "state", "nothing", "rights" ] [ "after" ] (
+                own_access (contents_of later) (contents_of later) w.history me new whole emp emp
+                  (λ _. refl) (λ _ _ _ _ e. e) (entailed itself))
+            recorded ← obtain "after" itself
+            have [ "after" ] [ "state", "_", "rights" ] itself
+            have [ "values", "rights", "addresses" ] [ "bytes" ]
+                (bytes_close {id = b} whole p r.size (λ _. x) (h.views me) refl)
+            have [ "token" ] [ "token" ] (
+                to_view (h.views me) (variable_objective _ _ _ _)
+                ⨾ at_mono _ (choosing _ (b, refl) itself ⨾ same (allocation kind p r.size)))
+            have [ "lasting" ] [ "lasting" ] (
+                along lasting_state (
+                  same_labels w.memory later b it (get_snoc it w.memory)
+                    (ap (λ y. label_of (shape_of y)) (unborn w.memory) ∙ sym unlabeled)))
+            have [ "state", "layout", "lasting" ] [ "heap" ] (assoc' _ _ _ ⨾ heap_together later h)
+            finish [ "heap", "bytes", "token" ] (
+                mono itself (at_join _ _ _ ⨾ at_mono _ (post p made.1))
+                ⨾ stepped me w Φ (answer p) later h
+                    (plain_done me o choice w _ _ (some new) _ (on_memory ∙ ap answered made.0)
+                        (is_access p) recorded
+                      ∙ ap
+                          (λ trace.
+                            succeeds {A = MemoryAnswer o × World}
+                              (answer p, record (with_heap w later h) { trace = trace }))
+                          (silent p))
+                    refl)
+        ]
+
+    -- An operation that takes some bytes out of a block, by a hole or by ending its life.
+    heap_remove :
+        (o : MemoryOp) (choice : MemoryChoice o) (answer : MemoryAnswer o) (kind : BlockKind)
+        (r : Range) (holes : List Range → List Range) (lives : Bool) (b : BlockId) (p : Pointer)
+        (size : ℕ) (xs : Bytes)
+        → block_id p ≡ some b
+        → is_inside (range p.address size) r ≡ true
+        → ((d : Described w.memory b kind r) (a : ℕ)
+            → has_address (record (block_of d) { holes = holes d.holes; live = lives }) a
+              ≡ (has_address (block_of d) a && not (in_range (range p.address size) a)))
+        → ((d : Described w.memory b kind r)
+            → access w.memory p size ≡ done (b, block_of d)
+            → perform_memory D.target o choice w.memory
+              ≡ done (answer,
+                  set w.memory b (record (block_of d) { holes = holes d.holes; live = lives })))
+        → (Described w.memory b kind r → plain_access o answer ≡ access_at p size true false)
+        → refusals o answer w.trace ≡ w.trace
+        → Update emp
+            (heap_state w.memory w.history
+              ∗ bytes_at whole p size xs at w.history.views me
+              ∗ described b (in_use (kind, r)))
+            (heap_step me w
+              (λ _. described b (cond lives (in_use (kind, r)) (freed (kind, r))))
+              (perform_plain D.target me o choice w))
+    heap_remove o choice answer kind r holes lives b p size xs in_block within loses on_memory
+          is_access silent =
+        by do
+          begin [ "heap", "bytes", "token" ]
+          let part = range p.address size
+          let new = plainly b p size true
+          let l = new.location
+          let h = accessed me new w.history
+          let c = contents_of w.memory
+          have [ "heap" ] [ "core", "lasting" ] (heap_apart _ _)
+          d ← learn [ "core", "token" ] (core_knows w.memory w.history b kind r)
+          let old = block_of d
+          let it : Block = record old { holes = holes d.holes; live = lives }
+          let later = set w.memory b it
+          let changed = λ (j : ℕ). get_set it w.memory b j old d.got
+          have [ "core" ] [ "state", "layout" ] itself
+          have [ "bytes" ] [ "values", "rights", "addresses" ]
+              (bytes_open _ whole p size xs in_block)
+          has ← learn [ "state", "values" ] (state_contains _ _ whole l (by_address p xs))
+          let found : Found w.memory (half whole) b p.address size d.contents = record {
+            it = old;
+            got = d.got;
+            usable = within;
+            mapped = λ a inside.
+                (stored_there old a _ _ (ap (λ y. stored_in y a) (sym d.got) ∙ has a inside)).0;
+            contents = λ _ _. refl;
+            writable = λ e. absurd (cc only e);
+          }
+          update [ "state", "values", "rights" ] [ "after" ] (
+              own_access c (replaced l (λ _. absent) c) w.history me new whole
+                (values_at whole l (by_address p xs)) emp (λ _. refl)
+                (replaced_keeps l (λ _. absent) c)
+                (values_remove c l (by_address p xs) ▸ entailed alone))
+          recorded ← obtain "after" itself
+          have [ "after" ] [ "state" ] (
+              first _
+              ⨾ along (λ y. bytes_state y h)
+                  (contents_with w.memory later b it (some old) part (λ _. absent) d.got changed
+                    λ a.
+                      gone (stored (d.contents a) d.writable) (has_address old a) (in_range part a)
+                      ∙ ap (λ t. cond t (stored (d.contents a) d.writable) absent)
+                          (sym (loses d a))))
+          update [ "layout", "token", "addresses" ] [ "layout", "token" ] (
+              layout_change (shapes w.memory) b (shape old) (shape it) (in_use (kind, r)) p.address
+                size (ap shape_of d.got) refl refl refl refl
+                (λ a e. and_left (has_address old a) _ (sym (loses d a) ∙ e))
+                λ a e outside. loses d a ∙ λ i. e i && not (is_outside a outside i))
+          have [ "layout" ] [ "layout" ]
+              (along layout_state (shapes_with w.memory later b it changed))
+          have [ "lasting" ] [ "lasting" ] (
+              along lasting_state
+                (same_labels w.memory later b it changed (ap (λ y. label_of (shape_of y)) d.got)))
+          have [ "state", "layout", "lasting" ] [ "heap" ] (assoc' _ _ _ ⨾ heap_together later h)
+          finish [ "heap", "token" ] (
+              mono itself (to_view _ (variable_objective _ _ _ _))
+              ⨾ stepped me w (λ _. described b (description it)) answer later h
+                  (plain_done me o choice w _ _ (some new) _
+                      (on_memory d (access_done p in_block found))
+                      (is_access d ∙ access_is p size true in_block) recorded
+                    ∙ ap
+                        (λ trace.
+                          succeeds {A = MemoryAnswer o × World}
+                            (answer, record (with_heap w later h) { trace = trace }))
+                        silent)
+                  refl)
+      where
+        is_outside : (a : ℕ)
+            → (p.address ≤ a → a < p.address + size → ⊥)
+            → in_range (range p.address size) a ≡ false
+        is_outside a outside =
+            (elim (in_range (range p.address size) a)
+                as (λ t.
+                  in_range (range p.address size) a ≡ t
+                  → in_range (range p.address size) a ≡ false) [
+                    | false ↦ λ e. e
+                    | true ↦ λ e. absurd (outside (grind only e) (grind only e))
+                  ])
+              refl
+
+        gone : (s : Stored) (had lost : Bool)
+            → cond lost absent (cond had s absent) ≡ cond (had && not lost) s absent
+        gone s true true = refl
+        gone s true false = refl
+        gone s false true = refl
+        gone s false false = refl
+
+    -- An operation that ends a block's life. Its owner keeps the knowledge that the block is gone.
+    heap_end :
+        (o : MemoryOp) (choice : MemoryChoice o) (answer : MemoryAnswer o) (kind : BlockKind)
+        (holes : List Range → List Range) (b : BlockId) (p : Pointer) (size : ℕ) (xs : Bytes)
+        → block_id p ≡ some b
+        → ((d : Described w.memory b kind (range p.address size))
+            → access w.memory p size ≡ done (b, block_of d)
+            → perform_memory D.target o choice w.memory
+              ≡ done (answer,
+                  set w.memory b (record (block_of d) { holes = holes d.holes; live = false })))
+        → (Described w.memory b kind (range p.address size)
+            → plain_access o answer ≡ access_at p size true false)
+        → refusals o answer w.trace ≡ w.trace
+        → Update emp
+            (heap_state w.memory w.history
+              ∗ bytes_at whole p size xs at w.history.views me
+              ∗ described b (in_use (kind, range p.address size)))
+            (heap_step me w
+              (λ _. described b (freed (kind, range p.address size)))
+              (perform_plain D.target me o choice w))
+    heap_end o choice answer kind holes b p size xs in_block =
+        heap_remove o choice answer kind (range p.address size) holes false b p size xs in_block
+          (inside_itself (range p.address size))
+          λ d a.
+            nothing_left (in_range (range p.address size) a)
+              (not (any (λ hole. in_range hole a) d.holes))
+      where
+        inside_itself : (r : Range) → is_inside r r ≡ true
+        inside_itself r = grind
+
+        nothing_left : (inside mapped : Bool) → false ≡ ((inside && mapped) && not inside)
+        nothing_left false _ = refl
+        nothing_left true true = refl
+        nothing_left true false = refl
+
+    abbrev pub Frees : (o : MemoryOp)
+        → MemoryChoice o
+        → BlockKind
+        → BlockId
+        → Pointer
+        → (size : ℕ) → Bytes
+        → Type (𝓁 + 1)
+    Frees o choice kind b p size xs =
+        Update emp
+          (heap_state w.memory w.history
+            ∗ bytes_at whole p size xs at w.history.views me
+            ∗ described b (in_use (kind, range p.address size)))
+          (heap_step me w (λ _. described b (freed (kind, range p.address size)))
+            (perform_plain D.target me o choice w))
+
+    pub heap_free :
+        (o : MemoryOp) (choice : MemoryChoice o) (answer : MemoryAnswer o) (kind : BlockKind)
+        (may_free : BlockKind → Bool) (b : BlockId) (p : Pointer) (size : ℕ) (xs : Bytes)
+        → block_id p ≡ some b
+        → may_free kind ≡ true
+        → perform_memory D.target o choice w.memory
+          ≡ and_with (deallocate w.memory p size may_free) (λ changed. done (answer, changed))
+        → plain_access o answer ≡ access_at p size true false
+        → refusals o answer w.trace ≡ w.trace
+        → Frees o choice kind b p size xs
+    heap_free o choice answer kind may_free b p size xs in_block may on_memory is_access =
+        heap_end o choice answer kind (λ holes. holes) b p size xs in_block
+          (λ d found.
+            let allowed : (eqb size size && may_free kind) ≡ true = grind only may in
+            let freeing = λ (y : BlockId × Block) (t : Bool).
+              and_next (require t) (succeeds (set w.memory y.0 (record y.1 { live = false }))) in
+            on_memory
+            ∙ ap (λ y. and_with y λ m. succeeds {A = MemoryAnswer o × Memory} (answer, m))
+                (ap
+                    (λ x. and_with x λ (y : BlockId × Block).
+                      freeing y (eqb size y.1.addresses.size && may_free y.1.kind))
+                    found
+                  ∙ ap (freeing (b, block_of d)) allowed))
+          λ _. is_access
+
+    unmaps : (b : BlockId) (p : Pointer) (size : ℕ) (r : Range) (lives : Bool)
+        → p.address % D.target.page_size ≡ 0
+        → (size % D.target.page_size ≡ 0) ⊎ (p.address + size ≡ end_of r)
+        → ltb size r.size ≡ lives
+        → (d : Described w.memory b pages r) → access w.memory p size ≡ done (b, block_of d)
+        → perform_memory D.target (unmap_pages p size) tt w.memory
+          ≡ done (tt,
+              set w.memory b
+                (record (block_of d) { holes = range p.address size ∷ d.holes; live = lives }))
+    unmaps b p size r lives starts ends is_part d found =
+        let page = D.target.page_size in
+        let test = λ (it : Block).
+          is_pages it.kind
+          && eqb (p.address % page) 0
+          && (eqb (size % page) 0 || eqb (p.address + size) (end_of it.addresses)) in
+        let unmapping = λ (y : BlockId × Block) (t live : Bool). and_next (require t) (
+          succeeds (
+            set w.memory y.0
+              (record y.1 { holes = range p.address size ∷ y.1.holes; live = live }))) in
+        let allowed : test (block_of d) ≡ true = elim ends [
+          | inl e ↦ grind_qf only (starts, e)
+          | inr e ↦ grind_qf only (starts, e)
+        ] in
+        ap (λ y. and_with y λ m. succeeds {A = Unit {0} × Memory} (tt, m))
+          (ap
+              (λ x. and_with x λ (y : BlockId × Block).
+                unmapping y (test y.1) (y.1.live && ltb size y.1.addresses.size))
+              found
+            ∙ λ i. unmapping (b, block_of d) (allowed i) (is_part i))
+
+    pub heap_writable_pages : (b : BlockId) (p : Pointer) (size : ℕ) (xs : Bytes)
+        → block_id p ≡ some b
+        → heap_state w.memory w.history
+          ∗ bytes_at whole p size xs at w.history.views me
+          ∗ described b (in_use (pages, range p.address size))
+          ⊢ truth
+              ((found : BlockId × Block)
+                × (access w.memory p size ≡ done found)
+                × (found.1.writable ≡ true))
+    heap_writable_pages b p size xs in_block = by do
+      from [ "heap", "bytes", "token" ]
+      have [ "heap" ] [ "core", "lasting" ] (heap_apart _ _)
+      d ← learn [ "core", "token" ] (core_knows w.memory w.history b pages (range p.address size))
+      have [ "core" ] [ "state", "layout" ] itself
+      empty_writable ← learn [ "layout" ] (layout_empty_writable (shapes w.memory))
+      have [ "bytes" ] [ "values", "rights", "addresses" ]
+          (bytes_open _ whole p size xs in_block)
+      has ←
+          learn [ "state", "values" ]
+            (state_contains _ _ whole (located b p.address size) (by_address p xs))
+      let old = block_of d
+      let within : is_inside (range p.address size) (range p.address size) ≡ true = grind
+      let found : Found w.memory (half whole) b p.address size d.contents = record {
+        it = old;
+        got = d.got;
+        usable = within;
+        mapped = λ a inside.
+            (stored_there old a _ _ (ap (λ y. stored_in y a) (sym d.got) ∙ has a inside)).0;
+        contents = λ _ _. refl;
+        writable = λ e. absurd (cc only e);
+      }
+      let is_writable : old.writable ≡ true = elim (ℕ_discrete size 0) [
+        | yes empty ↦ empty_writable b (shape old) (ap shape_of d.got) refl empty
+        | no nonempty ↦
+            (stored_there old p.address _ _
+              (ap (λ y. stored_in y p.address) (sym d.got)
+                ∙ has p.address (grind only nonempty))).2
+      ]
+      exact [ "state", "layout", "lasting", "values", "rights", "addresses", "token" ]
+          (forget ⨾ give ((b, old), access_done p in_block found, is_writable))
+
+    -- Unmapping the whole of a mapping.
+    pub heap_unmap : (b : BlockId) (p : Pointer) (size : ℕ) (xs : Bytes)
+        → block_id p ≡ some b
+        → p.address % D.target.page_size ≡ 0
+        → Frees (unmap_pages p size) tt pages b p size xs
+    heap_unmap b p size xs in_block aligned =
+        let dies : ltb size size ≡ false = grind_qf in
+        heap_end (unmap_pages p size) tt tt pages (λ holes. range p.address size ∷ holes) b p size
+          xs in_block (unmaps b p size (range p.address size) false aligned (inr refl) dies)
+          (λ _. refl) refl
+
+    pub heap_unmap_part : (b : BlockId) (mapping : Range) (p : Pointer) (size : ℕ) (xs : Bytes)
+        → block_id p ≡ some b
+        → ArePages (range p.address size) mapping
+        → Update emp
+            (heap_state w.memory w.history
+              ∗ bytes_at whole p size xs at w.history.views me
+              ∗ described b (in_use (pages, mapping)))
+            (heap_step me w
+              (λ _. described b (in_use (pages, mapping)))
+              (perform_plain D.target me (unmap_pages p size) tt w))
+    heap_unmap_part b mapping p size xs in_block part =
+        let hole = range p.address size in
+        let smaller = part.not_all in
+        let lives : ltb size mapping.size ≡ true = grind_qf only smaller in
+        heap_remove (unmap_pages p size) tt tt pages mapping (λ holes. hole ∷ holes) true b p size
+          xs in_block part.inside
+          (λ d a.
+            one_more (in_range mapping a) (in_range hole a) (any (λ old. in_range old a) d.holes))
+          (unmaps b p size mapping true part.starts_a_page part.ends_a_page lives) (λ _. refl) refl
+      where
+        one_more : (inside new old : Bool)
+            → (inside && not (new || old)) ≡ ((inside && not old) && not new)
+        one_more inside new old = grind_qf

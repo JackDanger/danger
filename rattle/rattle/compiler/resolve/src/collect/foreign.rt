@@ -1,0 +1,389 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The items of an `extern` block, which belong to the module around it.
+
+use crate::attributes::{Attributes, check_marks_agree, check_on_item, find, refuse, string};
+use crate::collect::{Collector, Declared, Kind, bind, visibility};
+use crate::definitions::Home;
+use crate::error::Outcome;
+use crate::names::{Namespace, Target};
+use crate::{Diagnostic, Error, Feature, ForeignError};
+use base::Name;
+use syntax::{
+    Function, GenericKind, Ident, Item, ItemKind, Literal, LiteralToken, Parameter, PatternKind,
+    Predicate,
+};
+use types::{FullName, Implementation};
+
+/// What an item of an `extern` block stands for.
+#[derive(Clone, Drop)]
+pub(crate) enum Foreign {
+    Function {
+        implementation: Implementation,
+        is_unsafe: bool,
+    },
+    Static {
+        is_mutable: bool,
+    },
+    /// It has this foreign path.
+    Type(Name),
+    LinkedType,
+}
+
+#[derive(Clone, Copy)]
+struct Block<'s> {
+    /// Only an `extern "Rust"` block has one.
+    rust_path: Option<&'s str>,
+    is_linked: bool,
+    is_unsafe: bool,
+}
+
+impl<'a, 's> Collector<'a, 's> {
+    pub(super) fn collect_extern(
+        &mut self,
+        module: &FullName,
+        item: Item<'s>,
+        abi: LiteralToken<'s>,
+        members: &[syntax::ItemIn<'s>],
+    ) -> Outcome<()> {
+        let block = Block::new(item, abi, self.has_implicitly_unsafe_externs)?;
+        for index in 0..members.len() {
+            if let Err((span, error)) = self.collect_foreign(module, block, members[index]) {
+                let file = self.file;
+                self.found.errors.push(Diagnostic::new(file, span, error));
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_foreign(
+        &mut self,
+        module: &FullName,
+        block: Block<'s>,
+        origin: syntax::ItemIn<'s>,
+    ) -> Outcome<()> {
+        let item = origin.item();
+        let (name, kind, namespace, foreign) = match item.kind() {
+            ItemKind::Function(it) => (
+                it.name(),
+                Kind::Function,
+                Namespace::Values,
+                block.function(item, it)?,
+            ),
+            ItemKind::TypeAlias {
+                name,
+                generics,
+                predicates,
+                later_predicates,
+                bounds,
+                ty: None,
+                ..
+            } => {
+                if !generics.is_empty() {
+                    return Err((name.span(), Error::Foreign(ForeignError::GenericImport)));
+                }
+                if !predicates.is_empty() || !later_predicates.is_empty() {
+                    return Err((name.span(), Error::MisplacedBound));
+                }
+                if block.is_linked && !bounds.is_empty() {
+                    return Err((name.span(), Error::MisplacedBound));
+                }
+                (
+                    name,
+                    Kind::Type,
+                    Namespace::Types,
+                    block.opaque_type(item, name)?,
+                )
+            }
+            ItemKind::Static {
+                name,
+                is_mutable,
+                value: None,
+                ..
+            } if block.rust_path.is_none() && !block.is_linked && block.is_unsafe => (
+                name,
+                Kind::Static,
+                Namespace::Values,
+                Foreign::Static { is_mutable },
+            ),
+            ItemKind::Static { name, .. } => {
+                return Err((name.span(), Error::Unsupported(Feature::ForeignStatic)));
+            }
+            ItemKind::Broken => return Ok(()),
+            _ => return Err((item.span(), Error::MisplacedItem)),
+        };
+
+        let visibility = visibility(&self.names, module.id(), item.visibility())?;
+        // The crate that defines it can't have an item with such a name.
+        let prefix = if block.is_linked { "extern-" } else { "" };
+        let path = self.path_for(module, item, &format!("{prefix}{}", name.as_str()));
+        bind(
+            &mut self.names,
+            module.id(),
+            name,
+            &[namespace],
+            Target::Item(path.id()),
+            visibility,
+        )?;
+
+        let (home, file) = (
+            Home {
+                module: module.id(),
+                owner: None,
+            },
+            self.file,
+        );
+        let foreign = Some(Box::new(foreign));
+        self.found.declared.push(Declared {
+            item,
+            origin,
+            kind,
+            path,
+            visibility,
+            home,
+            file,
+            foreign,
+        });
+        Ok(())
+    }
+}
+
+impl<'s> Block<'s> {
+    fn new(item: Item<'s>, abi: LiteralToken<'s>, is_implicitly_unsafe: bool) -> Outcome<Self> {
+        let span = abi.span();
+        if has_other_modifier(item)
+            || item.is_safe()
+            || !matches!(item.visibility(), syntax::Visibility::Private)
+        {
+            return Err((span, Error::MisplacedModifier));
+        }
+
+        let is_c = matches!(
+            abi.value(),
+            Ok(Literal::String(
+                "C"
+                | "C-unwind"
+                | "system"
+                | "system-unwind"
+                | "efiapi"
+                | "win64"
+                | "sysv64"
+                | "stdcall"
+                | "cdecl"
+                | "aapcs"
+            ))
+        );
+        let is_unsafe = item.is_unsafe() || (is_implicitly_unsafe && is_c);
+        let attributes = item.attributes();
+        let is_linked = matches!(abi.value(), Ok(Literal::String("Rattle")));
+        let rust_path = match abi.value() {
+            Ok(Literal::String(
+                "C"
+                | "C-unwind"
+                | "system"
+                | "system-unwind"
+                | "efiapi"
+                | "win64"
+                | "sysv64"
+                | "stdcall"
+                | "cdecl"
+                | "aapcs"
+                | "Rattle",
+            )) if is_unsafe => None,
+            Ok(Literal::String(
+                "C"
+                | "C-unwind"
+                | "system"
+                | "system-unwind"
+                | "efiapi"
+                | "win64"
+                | "sysv64"
+                | "stdcall"
+                | "cdecl"
+                | "aapcs"
+                | "Rattle",
+            )) => {
+                return Err((span, Error::Foreign(ForeignError::SafeExtern)));
+            }
+            Ok(Literal::String("Rust")) => Some(path_in(attributes, "rust_path")?.ok_or((
+                span,
+                Error::Foreign(ForeignError::MissingRustPath),
+            ))?),
+            _ => return Err((span, Error::Unsupported(Feature::Abi))),
+        };
+        check_only(attributes, rust_path.and(Some("rust_path")), Kind::Other)?;
+        Ok(Block {
+            rust_path,
+            is_linked,
+            is_unsafe,
+        })
+    }
+
+    fn function(self, item: Item<'s>, function: Function<'s>) -> Outcome<Foreign> {
+        let (name, attributes) = (function.name(), item.attributes());
+        let is_marked = item.is_safe() || item.is_unsafe();
+        if has_other_modifier(item)
+            || (item.is_safe() && item.is_unsafe())
+            || (is_marked && !self.is_unsafe)
+        {
+            return Err((name.span(), Error::MisplacedModifier));
+        }
+        if let Some(body) = function.body() {
+            return Err((body.span(), Error::Foreign(ForeignError::ImportWithBody)));
+        }
+        if is_generic(function) {
+            return Err((name.span(), Error::Foreign(ForeignError::GenericImport)));
+        }
+        check_patterns(function)?;
+        if !self.is_unsafe && has_contract(attributes, function) {
+            return Err((
+                name.span(),
+                Error::Foreign(ForeignError::AssumedOutsideUnsafe),
+            ));
+        }
+
+        let implementation = match self.rust_path {
+            Some(parent) => Implementation::Rust(path_below(
+                parent,
+                attributes,
+                name,
+                Kind::Function,
+            )?),
+            None if self.is_linked => {
+                check_marks(attributes)?;
+                Implementation::Linked
+            }
+            None => Implementation::C(link_name(attributes, name)?),
+        };
+        let is_unsafe = self.is_unsafe && !item.is_safe();
+        Ok(Foreign::Function {
+            implementation,
+            is_unsafe,
+        })
+    }
+
+    fn opaque_type(self, item: Item<'s>, name: Ident<'s>) -> Outcome<Foreign> {
+        if has_other_modifier(item) || item.is_safe() || item.is_unsafe() {
+            return Err((name.span(), Error::MisplacedModifier));
+        }
+        if self.is_linked {
+            check_only(item.attributes(), None, Kind::Type)?;
+            return Ok(Foreign::LinkedType);
+        }
+        let parent = self.rust_path.ok_or((name.span(), Error::MisplacedItem))?;
+        Ok(Foreign::Type(path_below(parent, item.attributes(), name, Kind::Type)?))
+    }
+}
+
+fn has_other_modifier(item: Item<'_>) -> bool {
+    item.is_final() || item.is_const() || item.is_async() || item.is_asm()
+}
+
+fn has_contract<'s>(attributes: Attributes<'s>, function: Function<'s>) -> bool {
+    !function.clauses().is_empty()
+        || find(attributes, "total").is_some()
+        || find(attributes, "never_panics").is_some()
+}
+
+fn check_patterns(function: Function<'_>) -> Outcome<()> {
+    for index in 0..function.parameters().len() {
+        if let Parameter::Pattern { pattern, .. } = function.parameters().element(index) {
+            match pattern.kind() {
+                PatternKind::Wildcard => {}
+                PatternKind::Path(path) if path.as_ident().is_some() => {}
+                _ => {
+                    return Err((
+                        pattern.span(),
+                        Error::Foreign(ForeignError::PatternInImport),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_generic(function: Function<'_>) -> bool {
+    for index in 0..function.generics().len() {
+        if !matches!(
+            function.generics().element(index).kind(),
+            GenericKind::Lifetime { .. } | GenericKind::Level
+        ) {
+            return true;
+        }
+    }
+    for index in 0..function.predicates().len() {
+        if !matches!(
+            function.predicates().element(index),
+            Predicate::Logic { .. }
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Allows one attribute of the given name, and on a function the marks that a written one may have.
+fn check_only(attributes: Attributes<'_>, mut allowed: Option<&str>, kind: Kind) -> Outcome<()> {
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        if attribute.is_inner() {
+            return refuse(attribute);
+        } else if allowed == Some(attribute.name().as_str()) {
+            allowed = None;
+        } else if attribute.changes_contracts() {
+            check_on_item(attribute, kind, false)?;
+        } else {
+            return refuse(attribute);
+        }
+    }
+    check_marks_agree(attributes)
+}
+
+/// Those of a foreign function that has no name to give.
+pub(crate) fn check_marks(attributes: Attributes<'_>) -> Outcome<()> {
+    check_only(attributes, None, Kind::Function)
+}
+
+fn link_name<'s>(attributes: Attributes<'s>, name: Ident<'s>) -> Outcome<Name> {
+    check_only(attributes, Some("link_name"), Kind::Function)?;
+    let symbol = string(attributes, "link_name")?.unwrap_or(name.bare());
+    let base = symbol.split_once('@').map_or(symbol, |(it, _)| it);
+    if !is_identifier(base) {
+        return Err((name.span(), Error::MalformedAttribute));
+    }
+    Ok(Name::new(base))
+}
+
+fn path_below<'s>(
+    parent: &str,
+    attributes: Attributes<'s>,
+    name: Ident<'s>,
+    kind: Kind,
+) -> Outcome<Name> {
+    check_only(attributes, Some("rust_name"), kind)?;
+    let below = path_in(attributes, "rust_name")?.unwrap_or(name.as_str());
+    Ok(Name::from_string(format!("{parent}::{below}")))
+}
+
+/// A path is copied into a shim's source, so it may have nothing but names.
+fn path_in<'s>(attributes: Attributes<'s>, name: &str) -> Outcome<Option<&'s str>> {
+    let path = string(attributes, name)?;
+    if let Some(text) = path
+        && let Some(attribute) = find(attributes, name)
+        && !text.split("::").all(|it| is_identifier(it))
+    {
+        return Err((attribute.name().span(), Error::MalformedAttribute));
+    }
+    Ok(path)
+}
+
+pub(crate) fn is_identifier(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.first().is_some_and(|it| !it.is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|it| it.is_ascii_alphanumeric() || *it == b'_')
+}

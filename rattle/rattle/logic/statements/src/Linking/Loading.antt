@@ -1,0 +1,345 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program's statics load. The check takes each in turn, where the loader compares every two.
+
+mod Loading {𝓁} where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleContracts.Link {𝓁} use Loads
+from RattleContracts.Proofs.Loading {𝓁} use
+    HaveAddresses, address_among, addresses_from, bytes_for, can_add, first_fit, is_other,
+    layout_in, packed, placed_never_fails
+from RattleContracts.Proofs.Program {𝓁} use both_true
+from RattleDenotation.Context use Context
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, Range, end_of, overlap, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use Declarations, Environment
+from RattleLanguage.Value use Pointer, uninit
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, position_of
+from RattleMemory.Memory use
+    Block, Memory, allocate, has_address, holds_static, is_clear_of, new_block, pointer_into, static
+from RattleMemory.Result use
+    Result, assume, done, impossible, require, required, undefined, ◌>>=◌ as and_then
+from RattleSep.State.Initial {𝓁} use initial_bytes
+from RattleSpecs.Loading {𝓁} use context_with, terms_in, terms_of
+from RattleStatements.Linking.Statics {𝓁} use
+    bound_in, has_static, is_there_with, is_typed_among, there_with, typed_has_bytes
+from native.Bool use all_below, eqb, leb, ltb, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub HaveOwnIds : List Static → Type 0
+HaveOwnIds [] = Unit {0}
+HaveOwnIds (s ∷ others) = (is_other s.id others ≡ true) × HaveOwnIds others
+
+abbrev pub fits_in : Range → Layout → Bool
+fits_in r l = leb l.size r.size && eqb (r.start % l.align) 0
+
+mod _ (D : Declarations) where
+  abbrev pub has_room : Range → Static → Bool
+  has_room r s = is_there_with (terms_in D s) λ e. is_there_with (layout_in D s e) (fits_in r)
+
+  -- They fit where `packed` would put them, from `start` on.
+  abbrev pub have_room_from : (start : ℕ) → List Static → Bool
+  have_room_from _ [] = true
+  have_room_from start (s ∷ others) =
+      let r = addresses_from D start s in
+      (ltb (end_of r) (address_space D.target) && has_room r s) && have_room_from (end_of r) others
+
+  abbrev pub have_room : List Static → Bool
+  have_room = have_room_from 1
+
+  record FirstFits (r : Range) (s : Static) (others : List Static) : Type 0 where
+    in_space : end_of r < address_space D.target
+    room : has_room r s ≡ true
+    later : have_room_from (end_of r) others ≡ true
+
+  first_fits : (start : ℕ) (s : Static) (others : List Static)
+      → have_room_from start (s ∷ others) ≡ true
+      → FirstFits (addresses_from D start s) s others
+  first_fits start s others e =
+      let r = addresses_from D start s in
+      let is_low = ltb (end_of r) (address_space D.target) in
+      let it = both_true (is_low && has_room r s) (have_room_from (end_of r) others) e in
+      let a = both_true is_low (has_room r s) it.0 in
+      record {
+        in_space = (ltb-eq-true_iff (end_of r) (address_space D.target)).0 a.0;
+        room = a.1;
+        later = it.1;
+      }
+
+  starts_later : (start : ℕ) (s : Static) → start ≤ (addresses_from D start s).start
+  starts_later start s =
+      elim (bind (terms_in D s) (layout_in D s)) as (λ o. start ≤ (first_fit start o).start) [
+        | some _ ↦ omega
+        | none ↦ omega
+      ]
+
+mod _ (P : Program) (placement : Placement P.declarations.target) where
+  -- This computes without reading the placement.
+  abbrev pub has_a_value : (is_static : StaticId → Bool) → Static → Bool
+  has_a_value = is_typed_among P placement
+
+  abbrev pub have_values : List Static → Bool
+  have_values = all (has_a_value (has_static P))
+
+  abbrev pub loads_anywhere : Bool
+  loads_anywhere = have_room P.declarations P.statics && have_values P.statics
+
+  abbrev pub blank : Static → Context → Layout → Option Bytes
+  blank _ _ _ = some λ _. uninit
+
+  pub all_laid_out : (start : ℕ) (items : List Static)
+      → HaveOwnIds items
+      → have_room_from P.declarations start items ≡ true
+      → can_add P placement blank items ≡ true
+  all_laid_out _ [] _ _ = refl
+  all_laid_out start (s ∷ others) ids fit =
+      let r = addresses_from P.declarations start s in
+      let it = first_fits P.declarations start s others fit in
+      let laid_out = layout_in P.declarations s in
+      let e =
+        there_with (terms_of P placement s) (λ e. is_there_with (laid_out e) (fits_in r)) it.room in
+      let l = there_with (laid_out e.0) (fits_in r) e.2 in
+      let is_ready =
+        ap (λ o. is_some (bind o (bytes_for P placement blank s))) e.1
+        ∙ ap (λ o. is_some (bind o (blank s (context_with P placement e.0)))) l.1 in
+      λ i. (is_ready i && ids.0 i) && all_laid_out (end_of r) others ids.1 it.later i
+
+  pub all_encode :
+      HaveAddresses P placement P.statics
+      → (items : List Static) → HaveOwnIds items
+      → have_values items ≡ true
+      → can_add P placement (initial_bytes P placement) items ≡ true
+  all_encode _ [] _ _ = refl
+  all_encode addresses (s ∷ others) ids values =
+      let it = both_true (has_a_value (has_static P) s) (have_values others) values in
+      let encodes = typed_has_bytes P placement addresses s it.0 in
+      λ i. (encodes i && ids.0 i) && all_encode addresses others ids.1 it.1 i
+
+-- ---- The loader takes one placement, which is `packed`
+
+abbrev Possible : {A : Type 0} → (A → Type 0) → Result A → Type 0
+Possible Q (done a) = Q a
+Possible _ undefined = Unit {0}
+Possible _ impossible = ⊥
+
+mod _ {A B : Type 0} (Q : B → Type 0) (next : A → Result B) where
+  possible_then : (O : A → Type 0) (r : Result A)
+      → Possible O r
+      → ((a : A) → O a → Possible Q (next a))
+      → Possible Q (and_then r next)
+  possible_then _ (done a) h k = k a h
+  possible_then _ undefined _ _ = tt
+  possible_then _ impossible h _ = h
+
+  possible_with : (o : Option A) (test : A → Bool)
+      → is_there_with o test ≡ true
+      → ((a : A) → test a ≡ true → Possible Q (next a))
+      → Possible Q (and_then (required o) next)
+  possible_with (some a) _ h k = k a h
+  possible_with none _ _ _ = tt
+
+  possible_with_any :
+      (o : Option A) → ((a : A) → Possible Q (next a)) → Possible Q (and_then (required o) next)
+  possible_with_any (some a) k = k a
+  possible_with_any none _ = tt
+
+abbrev IsBelow : (start : ℕ) → Memory → Type 0
+IsBelow start m = (r : Range) → start ≤ r.start → all (is_clear_of r) m ≡ true
+
+all_with_last : (test : Block → Bool) (b : Block) (m : Memory)
+    → all test m ≡ true
+    → test b ≡ true
+    → all test (m ++ [ b ]) ≡ true
+all_with_last _ _ [] _ h = λ i. h i && true
+all_with_last test b (a ∷ m) e h =
+    let it = both_true (test a) (all test m) e in λ i. it.0 i && all_with_last test b m it.1 h i
+
+clear_above : (b : Block) (r : Range) → end_of b.addresses ≤ r.start → is_clear_of r b ≡ true
+clear_above b r h =
+    let is_apart : (b.live && overlap b.addresses r) ≡ false = grind in
+    let is_free = all_below r.size λ i. not (has_address b (r.start + i)) in
+    ap (λ (c : Bool). elim c as (λ _. Bool) [ true ↦ is_free | false ↦ true ]) is_apart
+
+allocates : (target : Target) (b : Block) (l : Layout) (m : Memory) (size : ℕ)
+    → let start = b.addresses.start in
+      0 < start × start + size < address_space target
+      → b.addresses.size ≡ l.size
+      → fits_in (range start size) l ≡ true
+      → IsBelow start m
+      → Possible
+          (λ (r : Pointer × Memory). IsBelow (start + size) r.1)
+          (allocate target b l.align m)
+allocates target b l m size in_space same_size room is_below =
+    let start = b.addresses.start in
+    let it = both_true (leb l.size size) (eqb (start % l.align) 0) room in
+    let is_small : end_of b.addresses ≤ start + size = grind only (same_size, it.0) in
+    let is_positive : ltb 0 start ≡ true = grind only in_space.0 in
+    let is_low : ltb (end_of b.addresses) (address_space target) ≡ true =
+      grind only (is_small, in_space.1) in
+    let made : Pointer × Memory = (pointer_into (length m) start, m ++ [ b ]) in
+    let Q = λ (r : Pointer × Memory). IsBelow (start + size) r.1 in
+    subst
+      (λ (c : Bool × Bool × Bool). Possible Q (
+        and_then (assume c.0) λ _. and_then (assume c.1) λ _. and_then (assume c.2) λ _. done made))
+      {x = (true, true, true)}
+      (sym λ i. (is_positive i && it.1 i, is_low i, is_below b.addresses omega i))
+      λ r above.
+        all_with_last (is_clear_of r) b m (is_below r (omega only above))
+          (clear_above b r (omega only (above, is_small)))
+
+mod _ (P : Program) (placement : Placement P.declarations.target) where
+  abbrev ArePacked : (start : ℕ) → List Static → Type 0
+  ArePacked _ [] = Unit {0}
+  ArePacked start (s ∷ others) =
+      let r = addresses_from P.declarations start s in
+      (r.start ≡ placement.of_static s.id) × 0 < r.start × ArePacked (end_of r) others
+
+  mod _ (contents : Static → Context → Layout → Option Bytes) where
+    one_fits : (s : Static) (m : Memory) (size : ℕ)
+        → let start = placement.of_static s.id in
+          0 < start × start + size < address_space P.declarations.target
+          → has_room P.declarations (range start size) s ≡ true
+          → IsBelow start m
+          → Possible (IsBelow (start + size)) (add_static P placement contents s m)
+    one_fits s m size in_space room is_below =
+        let start = placement.of_static s.id in
+        let Q = IsBelow (start + size) in
+        let made = λ (l : Layout) (xs : Bytes).
+          let r = range start l.size in
+          record (new_block (static s.id) r (overwrite r xs λ _. uninit)) {
+            writable = s.writable;
+          } in
+        let placing =
+          λ (l : Layout) (xs : Bytes). allocate P.declarations.target (made l xs) l.align m in
+        let with_bytes =
+          λ (l : Layout) (xs : Bytes). and_then {B = Memory} (placing l xs) λ r. done r.1 in
+        let filled = λ (e : Environment). contents s (context_with P placement e) in
+        let with_layout =
+          λ (e : Environment) (l : Layout). and_then (required (filled e l)) (with_bytes l) in
+        let laid_out = layout_in P.declarations s in
+        let with_terms = λ (e : Environment). and_then (required (laid_out e)) (with_layout e) in
+        let after = and_then (required (terms_of P placement s)) with_terms in
+        elim (all (λ b. not (holds_static s.id b)) m)
+          as (λ c. Possible Q (and_then (require c) λ _. after)) [
+            | false ↦ tt
+            | true ↦
+                possible_with Q with_terms (terms_of P placement s)
+                  (λ e. is_there_with (laid_out e) (fits_in (range start size))) room
+                  λ e h.
+                    possible_with Q (with_layout e) (laid_out e) (fits_in (range start size)) h
+                      λ l fit. possible_with_any Q (with_bytes l) (filled e l) λ xs.
+                        possible_then {A = Pointer × Memory} Q (λ r. done r.1) (λ r. Q r.1)
+                          (placing l xs)
+                          (allocates P.declarations.target (made l xs) l m size in_space refl fit
+                            is_below)
+                          λ _ it. it
+          ]
+
+    all_fit : (start : ℕ) (items : List Static) (m : Memory)
+        → ArePacked start items
+        → have_room_from P.declarations start items ≡ true
+        → IsBelow start m
+        → Possible (λ _. Unit {0}) (add_statics P placement contents items m)
+    all_fit _ [] _ _ _ _ = tt
+    all_fit start (s ∷ others) m are fit is_below =
+        let r = addresses_from P.declarations start s in
+        let it = first_fits P.declarations start s others fit in
+        let Fits = λ (n : ℕ).
+          0 < n × n + r.size < address_space P.declarations.target
+          → has_room P.declarations (range n r.size) s ≡ true
+          → IsBelow n m
+          → Possible (IsBelow (n + r.size)) (add_static P placement contents s m) in
+        possible_then (λ _. Unit {0}) (add_statics P placement contents others) (IsBelow (end_of r))
+          (add_static P placement contents s m)
+          (subst Fits (sym are.0) (one_fits s m r.size) (are.1, it.in_space) it.room
+            λ other above. is_below other (omega only (above, starts_later P.declarations start s)))
+          λ larger. all_fit (end_of r) others larger are.2 it.later
+
+  is_not_first : (own id n : ℕ) (items : List Static)
+      → is_other own items ≡ true
+      → position_of id items ≡ some n
+      → eqb own id ≡ false
+  is_not_first _ _ n [] _ = λ e. absurd (none-ne-some n e)
+  is_not_first own id n (s ∷ others) h =
+      let it = both_true (not (eqb own s.id)) (is_other own others) h in
+      let after : ℕ → Option ℕ = λ m. some (m + 1) in
+      (elim (eqb s.id id)
+          as (λ b.
+            eqb s.id id ≡ b
+            → cond b (some 0) (bind (position_of id others) after) ≡ some n
+            → eqb own id ≡ false) [
+              | true ↦ λ is_it _. grind only (is_it, it.0)
+              | false ↦ λ _ e.
+                  let m = bound_in (position_of id others) after n e in
+                  is_not_first own id m.0 others it.1 m.1
+            ])
+        refl
+
+  are_packed : (start : ℕ) (items : List Static)
+      → HaveOwnIds items
+      → ((id m : ℕ)
+          → position_of id items ≡ some m
+          → address_among P.declarations items start id ≡ placement.of_static id)
+      → 0 < start
+      → ArePacked start items
+  are_packed _ [] _ _ _ = tt
+  are_packed start (s ∷ others) ids is_at is_positive =
+      let r = addresses_from P.declarations start s in
+      let found = λ (b : Bool) (o : Option ℕ). cond b (some 0) (bind {B = ℕ} o λ m. some (m + 1)) in
+      let address = λ (id : ℕ) (b : Bool). elim b as (λ _. ℕ) [
+        | true ↦ r.start
+        | false ↦ address_among P.declarations others (end_of r) id
+      ] in
+      let is_own : eqb s.id s.id ≡ true = grind only tt in
+      let still_positive : 0 < r.start =
+        omega only (is_positive, starts_later P.declarations start s) in
+      (ap (address s.id) (sym is_own)
+          ∙ is_at s.id 0 λ i. found (is_own i) (position_of s.id others),
+        still_positive,
+        are_packed (end_of r) others ids.1
+          (λ id m e.
+            let differs = is_not_first s.id id m others ids.0 e in
+            ap (address id) (sym differs) ∙ is_at id (m + 1) λ i. found (differs i) (e i))
+          (omega only still_positive))
+
+pub load_if_defined : (P : Program)
+    → HaveOwnIds P.statics
+    → have_room P.declarations P.statics ≡ true
+    → ((placement : Placement P.declarations.target) → ¬ (initial_memory P placement ≡ undefined))
+    → Loads P
+load_if_defined P ids room never_fails =
+    let a = packed P in
+    let are = are_packed P a 1 P.statics ids (λ _ _ _. refl) omega in
+    let pass = λ (f : Static → Context → Layout → Option Bytes). add_statics P a f P.statics [] in
+    let fit = λ (f : Static → Context → Layout → Option Bytes).
+      all_fit P a f 1 P.statics [] are room λ _ _. refl in
+    (elim (initial_memory P a)
+        as (λ r. initial_memory P a ≡ r → Possible (λ _. Unit {0}) r → Loads P) [
+          | done memory ↦ λ e _. record { never_fails = never_fails; somewhere = (a, memory, e) }
+          | undefined ↦ λ e _. absurd (never_fails a e)
+          | impossible ↦ λ _ h. absurd h
+        ])
+      refl
+      (possible_then (λ _. Unit {0}) (λ _. pass (initial_bytes P a)) (λ _. Unit {0})
+        (pass (blank P a)) (fit (blank P a)) λ _ _. fit (initial_bytes P a))
+
+-- The last premise is `λ _. refl`.
+pub all_load : (P : Program)
+    → HaveOwnIds P.statics
+    → ((placement : Placement P.declarations.target) → loads_anywhere P placement ≡ true)
+    → Loads P
+all_load P ids loads =
+    let both = λ (a : Placement P.declarations.target).
+      both_true (have_room P.declarations P.statics) (have_values P a P.statics) (loads a) in
+    load_if_defined P ids (both (packed P)).0 λ a.
+      placed_never_fails P a (all_laid_out P a 1 P.statics ids (both a).0)
+        λ addresses _ _. all_encode P a addresses P.statics ids (both a).1

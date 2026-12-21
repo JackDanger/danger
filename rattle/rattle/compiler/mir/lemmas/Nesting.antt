@@ -1,0 +1,157 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A nested list is shorter than the list around it, so `nested` never runs out of depth.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Internal.Nesting use fold_with, nested, nested_within
+from Rattle.mir.specs.Internal.Parser use
+    Bytes, Parser, Raw, byte, counted_bytes, items, list, one_of, parse, raw, raw_after, repeat,
+    return, take_bytes, variant, ◌>>=◌
+from native.Bool use eqb
+from native.List use length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each _ [] = Unit {0}
+Each P (first ∷ rest) = P first × Each P rest
+
+-- On at most `n` bytes, the parser gives a value that meets `P`.
+pub record Gives {A : Type 0} (n : ℕ) (P : A → Type 0) (parser : Parser A) : Type 0 where
+  pub on : (input : Bytes) → length input ≤ n → P (parse parser input)
+
+mod _ {A : Type 0} {n : ℕ} {P : A → Type 0} where
+  unfolding return ◌>>=◌
+
+  pub Gives-return : (a : A) → P a → Gives n P (return a)
+  Gives-return _ holds = record { on = λ _ _. holds }
+
+  pub Gives-bind : {B : Type 0} {Q : B → Type 0} (first : Parser B) (next : B → Parser A)
+      → Gives n Q first
+      → ((b : B) → Q b → Gives n P (next b))
+      → Gives n P (first >>= next)
+  Gives-bind first _ x y = record {
+    on = λ input short.
+        (y (parse first input) (x.on input short)).on (first.run input).1
+          (omega (first.shrinks input));
+  }
+
+  pub Gives-any : {B : Type 0} (first : Parser B) (next : B → Parser A)
+      → ((b : B) → Gives n P (next b))
+      → Gives n P (first >>= next)
+  Gives-any first next y =
+      Gives-bind {Q = λ _. Unit {0}} first next (record { on = λ _ _. tt }) λ b _. y b
+
+  Gives-cond : (b : Bool) {x y : Parser A} → Gives n P x → Gives n P y → Gives n P (cond b x y)
+  Gives-cond true x _ = x
+  Gives-cond false _ y = y
+
+  Gives-variant : (tag number : ℕ) (first : Parser A) (others : List (Parser A))
+      → Gives n P first
+      → Each (Gives n P) others
+      → Gives n P (variant tag number first others)
+  Gives-variant _ _ _ [] gives _ = gives
+  Gives-variant tag number first (_ ∷ others) gives each =
+      Gives-cond (eqb tag number) each.0 (Gives-variant tag (number + 1) first others gives each.1)
+
+  Each-repeat : {element : Parser A}
+      → Gives n P element
+      → (count : ℕ) (input : Bytes) → length input ≤ n
+      → Each P (repeat element count input).0
+  Each-repeat _ zero _ _ = tt
+  Each-repeat {element} gives (suc count) input short = (gives.on input short,
+      Each-repeat gives count (element.run input).1 (omega (element.shrinks input)))
+
+-- The tag takes a byte, so the variants see fewer than `n`. No bytes at all give the first variant.
+pub Gives-one_of :
+    {A : Type 0} {n : ℕ} {P : A → Type 0} (first : Parser A) (others : List (Parser A))
+    → variant 0 1 first others ≡ first
+    → ((m : ℕ) → Gives m P first)
+    → ((m : ℕ) → m < n → Each (Gives m P) others)
+    → Gives n P (one_of first others)
+unfolding one_of ◌>>=◌ byte
+Gives-one_of first others zero_is gives each = record {
+  on = elim [
+    | [] ↦ λ _. rw zero_is ((gives 0).on [] omega)
+    | tag ∷ rest ↦ λ short.
+        (Gives-variant tag 1 first others (gives (length rest)) (each (length rest) omega)).on rest
+          omega
+  ];
+}
+
+abbrev pub IsShorter : ℕ → Raw → Type 0
+IsShorter n packed = length packed.bytes < n
+
+take_shrinks : (n : ℕ) (input : Bytes) → length (take n input) ≤ length input
+take_shrinks zero _ = omega
+take_shrinks (suc _) [] = omega
+take_shrinks (suc n) (_ ∷ rest) = omega (take_shrinks n rest)
+
+Gives-raw_after : {m n : ℕ} → m < n → (first : ℕ) → Gives m (IsShorter n) (raw_after first)
+unfolding counted_bytes take_bytes
+Gives-raw_after less zero = Gives-return _ omega
+Gives-raw_after {n} less (suc _) =
+    Gives-bind {Q = λ bytes. length bytes < n} _ _
+      (Gives-any _ _ λ count. record { on = λ input short. omega (take_shrinks count input) })
+      λ _ shorter. Gives-return _ shorter
+
+pub Gives-raw : {m n : ℕ} → m < n → Gives m (IsShorter n) raw
+unfolding raw
+Gives-raw less = Gives-any _ raw_after (Gives-raw_after less)
+
+pub Gives-list : {A : Type 0} {n : ℕ} {P : A → Type 0} {element : Parser A}
+    → Gives n P element
+    → Gives n (Each P) (list element)
+unfolding list items
+Gives-list {n} gives =
+    Gives-bind _ _ (Gives-raw {n = suc n} omega)
+      λ packed shorter. Gives-return _ (Each-repeat gives packed.count packed.bytes omega)
+
+mod _ {A B : Type 0} (element : Parser A) (nil : B) (cons : (Raw → B) → A → B → B) where
+  -- The element's meaning depends only on inner lists of fewer than `n` bytes.
+  abbrev pub IsWithin : ℕ → A → Type 0
+  IsWithin n a =
+      (f g : Raw → B)
+      → ((inner : Raw) → IsShorter n inner → f inner ≡ g inner)
+      → (rest : B) → cons f a rest ≡ cons g a rest
+
+  fold_with_agrees : (n : ℕ) (f g : Raw → B)
+      → ((inner : Raw) → IsShorter n inner → f inner ≡ g inner)
+      → (xs : List A) → Each (IsWithin n) xs
+      → fold_with element nil cons f xs ≡ fold_with element nil cons g xs
+  fold_with_agrees _ _ _ _ [] _ = refl
+  fold_with_agrees n f g agree (_ ∷ rest) each =
+      rw (fold_with_agrees n f g agree rest each.1) (each.0 f g agree _)
+
+  mod _ (within : (n : ℕ) → Gives n (IsWithin n) element) where
+    unfolding items nested
+
+    items_agree : (packed : Raw) (f g : Raw → B)
+        → ((inner : Raw) → IsShorter (length packed.bytes) inner → f inner ≡ g inner)
+        → fold_with element nil cons f (items element packed)
+          ≡ fold_with element nil cons g (items element packed)
+    items_agree packed f g agree =
+        fold_with_agrees (length packed.bytes) f g agree (items element packed)
+          (Each-repeat (within (length packed.bytes)) packed.count packed.bytes omega)
+
+    any_depth : (m n : ℕ) (packed : Raw)
+        → IsShorter m packed
+        → IsShorter n packed
+        → nested_within element nil cons m packed ≡ nested_within element nil cons n packed
+    any_depth zero _ packed short _ = absurd (omega short)
+    any_depth (suc _) zero packed _ short = absurd (omega short)
+    any_depth (suc m) (suc n) packed below_m below_n =
+        items_agree packed (λ inner. nested_within element nil cons m inner)
+          (λ inner. nested_within element nil cons n inner)
+          λ inner shorter. any_depth m n inner omega omega
+
+    pub nested_unfolds : (packed : Raw)
+        → nested element nil cons packed
+          ≡ fold_with element nil cons (nested element nil cons) (items element packed)
+    nested_unfolds packed =
+        items_agree packed (λ inner. nested_within element nil cons (length packed.bytes) inner)
+          (nested element nil cons)
+          λ inner shorter.
+            any_depth (length packed.bytes) (suc (length inner.bytes)) inner shorter omega

@@ -1,0 +1,398 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arithmetic, as the builder folds it.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Adding use always, class_of, ideal, known_value, moved, reached, the_word
+from Rattle.flat.specs.Lemmas.Folds.Addresses use is_moved, was_reached
+from Rattle.flat.specs.Lemmas.Folds.Numbers use
+    IsAlu, adds, alu_fits, alu_narrows, alu_swaps, four_or_eight, more_bytes, subtracts, which_alu,
+    wide_range
+from Rattle.flat.types use fold-Address as Address
+from Rattle.flat_ir.specs.Lemmas.Equations use alu_result, multiply_result
+from Rattle.flat_ir.specs.Meaning use State, alu_mark, on_numbers
+from Rattle.flat_ir.specs.Operators use alu_of, is_wide, width_of
+from Rattle.flat_ir.specs.Program use Program, op_at
+from Rattle.flat_ir.specs.Words use Word, number_in, plain, pointing
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Giving use
+    At, Pushes, Scene, has_any, yields_less, yields_then, yields_through, yields_word
+from Rattle.flat_rules.specs.Lemmas.Operands use
+    below_class, constant_number, mark_at, number_at, result, word_at
+from Rattle.flat_rules.specs.Lemmas.Pointing use
+    IsWithin, number_in_narrower, number_is_short, number_of_more, pointing_alike, same_word,
+    short_ends, target_of-pointing, target_of_more
+from Rattle.flat_rules.specs.Lemmas.Words use number_in-pointing
+from Rattle.flat_stages.specs.Building use HasValue, Reading, Yields, result_of
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLemmas.Widths use w64
+from native.Bool use eqb, leb
+from native.Nat use mul_comm
+from std.Bool use cond, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Operands
+
+pub record Reads (it : Scene) (now : State) (width a b left right : ℕ) : Type 0 where
+  pub is_wide : is_wide width ≡ true
+  pub has_left : number_at it now width a ≡ some left
+  pub has_right : number_at it now width b ≡ some right
+
+mod _ (it : Scene) (now : State) where
+  pub number_fits : (width index n : ℕ) → number_at it now width index ≡ some n → n < 256 ^ width
+  number_fits width index n has =
+      let (own, _, is_number) = bind_found (word_at it now index) (number_in width) has in
+      number_is_short width n own is_number
+
+  pub low_number : (width wide index n : ℕ)
+      → width ≤ wide
+      → number_at it now wide index ≡ some n
+      → number_at it now width index ≡ some (n % 256 ^ width)
+  low_number width wide index n short has =
+      let (own, is_word, is_number) = bind_found (word_at it now index) (number_in wide) has in
+      rw is_word (number_in_narrower width wide n own short is_number)
+
+  mod _ (op : Op) (f : ℕ → ℕ → Option ℕ) where
+    pub was_on_numbers : (bits : ℕ)
+        → on_numbers it.whole it.placement now op f ≡ some bits
+        → (left : ℕ) × (right : ℕ) × Reads it now op.width op.a op.b left right
+          × (f left right ≡ some bits)
+    was_on_numbers _ found =
+        by_test (is_wide op.width)
+          (λ wide.
+            let (left, has_left, rest) =
+              bind_found (number_at it now op.width op.a) _ (rw wide at found) in
+            let (right, has_right, last) = bind_found (number_at it now op.width op.b) _ rest in
+            (left, right, record { is_wide = wide; has_left = has_left; has_right = has_right },
+              last))
+          λ narrow. absurd (cc only (rw narrow at found))
+
+    pub is_on_numbers : (left right : ℕ)
+        → Reads it now op.width op.a op.b left right
+        → on_numbers it.whole it.placement now op f ≡ f left right
+    is_on_numbers _ _ reads = rw (reads.is_wide, reads.has_left, reads.has_right)
+
+  mod _ (op : Op) (kind : op.kind ≡ Kind.Alu) where
+    abbrev alu_word : BinOp → (left right : ℕ) → Word
+    alu_word operator left right =
+        pointing (alu_mark it.whole it.placement now op)
+          (bin operator (width_of op.width) left right)
+
+    pub is_alu : (operator : BinOp) (left right : ℕ)
+        → alu_of op.x ≡ some operator
+        → Reads it now op.width op.a op.b left right
+        → result it now op ≡ some (alu_word operator left right)
+    is_alu _ left right is_operator reads =
+        alu_result it.whole it.placement now it.symbol op kind
+        ∙ rw (is_operator, is_on_numbers op _ left right reads)
+
+    pub was_alu : (found : Word)
+        → result it now op ≡ some found
+        → (operator : BinOp) × (left : ℕ) × (right : ℕ) × (alu_of op.x ≡ some operator)
+          × Reads it now op.width op.a op.b left right
+          × (found ≡ alu_word operator left right)
+    was_alu found is_found =
+        let (operator, is_operator, rest) =
+          bind_found (alu_of op.x) _
+            (sym (alu_result it.whole it.placement now it.symbol op kind) ∙ is_found) in
+        let f = λ (left right : ℕ). some (bin operator (width_of op.width) left right) in
+        let (bits, is_bits, _) = bind_found (on_numbers it.whole it.placement now op f) _ rest in
+        let (left, right, reads, _) = was_on_numbers op f bits is_bits in
+        (operator, left, right, is_operator, reads,
+          some-injective _ _ (sym is_found ∙ is_alu operator left right is_operator reads))
+
+  mod _ (op : Op) (kind : op.kind ≡ Kind.Multiply) where
+    pub is_multiply : (left right : ℕ)
+        → Reads it now op.width op.a op.b left right
+        → result it now op ≡ some (plain (bin BinOp.Mul (width_of op.width) left right))
+    is_multiply left right reads =
+        multiply_result it.whole it.placement now it.symbol op kind
+        ∙ rw (is_on_numbers op _ left right reads)
+
+    pub was_multiply : (found : Word)
+        → result it now op ≡ some found
+        → (left : ℕ) × (right : ℕ) × Reads it now op.width op.a op.b left right
+          × (found ≡ plain (bin BinOp.Mul (width_of op.width) left right))
+    was_multiply found is_found =
+        let f = λ (left right : ℕ). some (bin BinOp.Mul (width_of op.width) left right) in
+        let (bits, is_bits, _) =
+          bind_found (on_numbers it.whole it.placement now op f) _
+            (sym (multiply_result it.whole it.placement now it.symbol op kind) ∙ is_found) in
+        let (left, right, reads, _) = was_on_numbers op f bits is_bits in
+        (left, right, reads, some-injective _ _ (sym is_found ∙ is_multiply left right reads))
+
+abbrev pub bits_of : Op → ℕ
+bits_of op = op.c + 2 ^ 32 * op.d
+
+abbrev pub IsConstant : Program → (index bits : ℕ) → Type 0
+IsConstant part index bits =
+    HasValue part index
+    × ((op_at part index).kind ≡ Kind.Constant)
+    × (bits ≡ bits_of (op_at part index))
+
+pub read_constant : {it : Scene} {part : Program} {now : State} (width index bits n : ℕ)
+    → At it part now
+    → IsConstant part index bits
+    → is_wide width ≡ true
+    → number_at it now width index ≡ some n
+    → (n ≡ bits % 256 ^ width) × (mark_at it now index ≡ none)
+read_constant {it} width index _ n here (has, kind, same) wide found =
+    rw same (constant_number it here index has width n kind (wide_range width wide) found)
+
+unmarked : (it : Scene) (now : State) (width x a b : ℕ) (other : Option ℕ)
+    → mark_at it now a ≡ none
+    → IsWithin (alu_mark it.whole it.placement now (ideal Kind.Alu width x a b 0)) other
+unmarked _ _ width x _ _ _ no_mark _ marked = absurd (grind_qf only (rw no_mark at marked))
+
+-- ## `alu`
+
+abbrev pub the_alu : (width x a b : ℕ) → Reading
+the_alu width x a b = result_of (ideal Kind.Alu width x a b 0)
+
+mod _ {old new : Program} {given : Reading} (width x left right : ℕ) where
+  pub swaps_alu : (bits : ℕ)
+      → ¬ (x ≡ 5)
+      → IsConstant old left bits
+      → Yields old new given (the_alu width x right left)
+      → Yields old new given (the_alu width x left right)
+  swaps_alu bits other constant swapped = yields_less _ swapped λ it now less here is_wanted.
+      let (operator, first, second, is_operator, reads, same) =
+        was_alu it now (ideal Kind.Alu width x left right 0) refl less is_wanted in
+      let (_, no_mark) =
+        read_constant width left bits first here constant reads.is_wide reads.has_left in
+      (_,
+        is_alu it now (ideal Kind.Alu width x right left 0) refl operator second first is_operator
+          (record {
+            is_wide = reads.is_wide;
+            has_left = reads.has_right;
+            has_right = reads.has_left;
+          }),
+        rw (same, alu_swaps width first second (which_alu x operator is_operator) other)
+          (pointing_alike _ _ _ _ refl (unmarked it now width x left right _ no_mark)))
+
+  pub folds_alu : (first second bits : ℕ)
+      → IsConstant old left first × IsConstant old right second
+      → ((operator : BinOp)
+          → alu_of x ≡ some operator
+          → is_wide width ≡ true
+          → bits ≡ bin operator (width_of width) (first % 256 ^ width) (second % 256 ^ width))
+      → Yields old new given (always (plain bits))
+      → Yields old new given (the_alu width x left right)
+  folds_alu first second _ constants folds made = yields_less _ made λ it now less here is_wanted.
+      let (operator, one, other, is_operator, reads, same) =
+        was_alu it now (ideal Kind.Alu width x left right 0) refl less is_wanted in
+      let (is_one, no_mark) =
+        read_constant width left first one here constants.0 reads.is_wide reads.has_left in
+      let (is_other, _) =
+        read_constant width right second other here constants.1 reads.is_wide reads.has_right in
+      (_, refl,
+        rw (same, folds operator is_operator reads.is_wide, is_one, is_other)
+          (pointing_alike _ _ _ _ refl (unmarked it now width x left right _ no_mark)))
+
+as_sum : {x : ℕ} {operator : BinOp} (left right bytes : ℕ)
+    → IsAlu x operator
+    → ((x ≡ 0) × (bytes ≡ right)) ⊎ ((x ≡ 5) × ((bytes + right) % 2 ^ 64 ≡ 0))
+    → bin operator w64 left (right % 256 ^ 8) % 2 ^ 64 ≡ (left + bytes % 256 ^ 8 * 1) % 2 ^ 64
+unfolding bin
+as_sum _ _ _ adds (inl (_, same)) = omega only same
+as_sum _ _ _ subtracts (inr (_, opposite)) = omega only opposite
+as_sum _ _ _ _ (inl (never, _)) = absurd (omega only never)
+as_sum _ _ _ _ (inr (never, _)) = absurd (omega only never)
+
+pub adds_by_address :
+    {old middle new : Program} {given : Reading} (at sum : Address) (x left right second bytes : ℕ)
+    → IsConstant old right second
+    → ((x ≡ 0) × (bytes ≡ second)) ⊎ ((x ≡ 5) × ((bytes + second) % 2 ^ 64 ≡ 0))
+    → Yields old old (reached at) (known_value left)
+    → Yields old middle (reached sum) (moved (reached at) (always (plain bytes)) 1)
+    → Yields middle new given (reached sum)
+    → Yields old new given (the_alu 8 x left right)
+adds_by_address at _ x left right second bytes constant amount takes advances points =
+    yields_then _ takes (yields_through advances points) λ it now less here is_wanted.
+      let (operator, one, other, is_operator, reads, same) =
+        was_alu it now (ideal Kind.Alu 8 x left right 0) refl less is_wanted in
+      let (is_other, _) = read_constant 8 right second other here constant refl reads.has_right in
+      let keeps_mark : eqb x 0 || eqb x 5 ≡ true = grind_qf only amount in
+      (pointing (mark_at it now left) one, rw reads.has_left,
+        λ later found _ _ is_found more.
+          let (base, index, sums, is_sum) = was_reached it later at found is_found in
+          let total = some-injective _ _ (
+            sym (number_of_more 8 _ one found (omega only) more)
+            ∙ ap (number_in 8) is_sum
+            ∙ number_in-pointing 8 _ _) in
+          (_,
+            is_moved it later at (always (plain bytes)) 1 base index _ sums
+              (number_in-pointing 8 bytes none),
+            rw (same, is_other, keeps_mark)
+              (pointing_alike _ _ _ _
+                (omega only (total,
+                  as_sum one second bytes (which_alu x operator is_operator) amount,
+                  number_fits it now 8 left one reads.has_left))
+                (rw (is_sum, target_of-pointing) at (target_of_more _ one found more)))))
+
+mod _ {old new : Program} {op : Op} {made : ℕ} (pushes : Pushes old new op made)
+    (width x left right : ℕ) (has : HasValue old left × HasValue old right) where
+  pub pushes_alu :
+      let class = min width (class_of x (op_at old left).class (op_at old right).class) in
+      op ≡ record (ideal Kind.Alu (cond (leb class 4) 4 8) x left right 0) { class = class }
+      → Yields old new (the_word made) (the_alu width x left right)
+  pushes_alu is_op =
+      let class = min width (class_of x (op_at old left).class (op_at old right).class) in
+      yields_word (the_alu width x left right) pushes (has_any old left has.0) (rw is_op)
+        λ it now less here is_wanted.
+          let (operator, one, other, is_operator, reads, same) =
+            was_alu it now (ideal Kind.Alu width x left right 0) refl less is_wanted in
+          let range = wide_range width reads.is_wide in
+          let which = which_alu x operator is_operator in
+          let fits =
+            alu_fits width one other _ _ which (four_or_eight width reads.is_wide)
+              (below_class it here left has.0 width one range reads.has_left,
+                number_fits it now width left one reads.has_left)
+              (below_class it here right has.1 width other range reads.has_right,
+                number_fits it now width right other reads.has_right) in
+          let short : class ≤ 8 = omega only range in
+          let bits = bin operator (width_of width) one other in
+          let has_class = λ (mark : Option ℕ). short_ends class bits mark fits in
+          let is_short : leb class 8 ≡ true = grind_qf only short in
+          rw is_op (
+            by_test (eqb (cond (leb class 4) 4 8) width)
+              (λ same_width.
+                let is_same : cond (leb class 4) 4 8 ≡ width = grind_qf only same_width in
+                rw is_same
+                  (record {
+                    found = less;
+                    is_found =
+                        alu_result it.whole it.placement now it.symbol _ refl
+                        ∙ sym (alu_result it.whole it.placement now it.symbol _ refl)
+                        ∙ is_wanted;
+                    has_class = rw (same, is_short, has_class);
+                    is_more = same_word less;
+                  },
+                    short))
+              λ narrower.
+                let (is_eight, is_low) : (width ≡ 8) × (leb class 4 ≡ true) =
+                  grind_qf only (narrower, four_or_eight width reads.is_wide) in
+                let by_bits : ¬ (x ≡ 0) × ¬ (x ≡ 5) =
+                  (λ never. grind_qf only (never, is_eight, is_low),
+                    λ never. grind_qf only (never, is_eight, is_low)) in
+                let small = more_bytes bits class 4 (grind_qf only is_low) fits in
+                let alike = alu_narrows one other which by_bits (rw is_eight at small) in
+                let no_mark : eqb x 0 || eqb x 5 ≡ false = grind_qf only by_bits in
+                rw is_low
+                  (record {
+                    found = less;
+                    is_found =
+                        is_alu it now (record (ideal Kind.Alu 4 x left right 0) { class = class })
+                          refl operator _ _ is_operator
+                          (record {
+                            is_wide = refl;
+                            has_left =
+                                low_number it now 4 8 left one (omega only)
+                                  (rw is_eight at reads.has_left);
+                            has_right =
+                                low_number it now 4 8 right other (omega only)
+                                  (rw is_eight at reads.has_right);
+                          })
+                        ∙ rw (same, is_eight, no_mark) (ap (λ n. some (plain n)) alike);
+                    has_class = rw (same, is_short, has_class);
+                    is_more = same_word less;
+                  },
+                    short))
+
+pub pushes_sum : {old new : Program} {op : Op} {made : ℕ} (left right : ℕ)
+    → Pushes old new op made
+    → HasValue old left
+    → op ≡ ideal Kind.Alu 8 0 left right 0
+    → Yields old new (the_word made) (the_alu 8 0 left right)
+pushes_sum {old} left right pushes has is_op =
+    yields_word (the_alu 8 0 left right) pushes (has_any old left has) (rw is_op)
+      λ _ _ less _ is_wanted.
+        rw is_op
+          (record {
+            found = less;
+            is_found = is_wanted;
+            has_class = refl;
+            is_more = same_word less;
+          },
+            omega only)
+
+-- ## `multiply`
+
+abbrev pub the_product : (width a b : ℕ) → Reading
+the_product width a b = result_of (ideal Kind.Multiply width 0 a b 0)
+
+product_swaps : (width left right : ℕ)
+    → bin BinOp.Mul (width_of width) left right ≡ bin BinOp.Mul (width_of width) right left
+unfolding bin
+product_swaps _ left right = rw (mul_comm left right)
+
+product_fits : (width left right : ℕ)
+    → (width ≡ 4) ⊎ (width ≡ 8)
+    → bin BinOp.Mul (width_of width) left right < 256 ^ width
+unfolding bin
+product_fits _ _ _ (inl four) = rw four (omega only)
+product_fits _ _ _ (inr eight) = rw eight (omega only)
+
+mod _ {old new : Program} {given : Reading} (width left right : ℕ) where
+  pub swaps_product :
+      Yields old new given (the_product width right left)
+      → Yields old new given (the_product width left right)
+  swaps_product swapped = yields_less _ swapped λ it now less _ is_wanted.
+      let (first, second, reads, same) =
+        was_multiply it now (ideal Kind.Multiply width 0 left right 0) refl less is_wanted in
+      (_,
+        is_multiply it now (ideal Kind.Multiply width 0 right left 0) refl second first (record {
+          is_wide = reads.is_wide;
+          has_left = reads.has_right;
+          has_right = reads.has_left;
+        }),
+        rw (same, product_swaps width first second) (same_word _))
+
+  pub folds_product : (first second bits : ℕ)
+      → IsConstant old left first × IsConstant old right second
+      → (is_wide width ≡ true
+          → bits ≡ bin BinOp.Mul (width_of width) (first % 256 ^ width) (second % 256 ^ width))
+      → Yields old new given (always (plain bits))
+      → Yields old new given (the_product width left right)
+  folds_product first second _ constants folds made =
+      yields_less _ made λ it now less here is_wanted.
+        let (one, other, reads, same) =
+          was_multiply it now (ideal Kind.Multiply width 0 left right 0) refl less is_wanted in
+        let (is_one, _) =
+          read_constant width left first one here constants.0 reads.is_wide reads.has_left in
+        let (is_other, _) =
+          read_constant width right second other here constants.1 reads.is_wide reads.has_right in
+        (_, refl, rw (same, folds reads.is_wide, is_one, is_other) (same_word _))
+
+pub pushes_product : {old new : Program} {op : Op} {made : ℕ} (width left right : ℕ)
+    → Pushes old new op made
+    → HasValue old left
+    → op ≡ record (ideal Kind.Multiply width 0 left right 0) { class = width }
+    → Yields old new (the_word made) (the_product width left right)
+pushes_product {old} width left right pushes has is_op =
+    yields_word (the_product width left right) pushes (has_any old left has) (rw is_op)
+      λ it now less _ is_wanted.
+        let (one, other, reads, same) =
+          was_multiply it now (ideal Kind.Multiply width 0 left right 0) refl less is_wanted in
+        let short = (wide_range width reads.is_wide).1 in
+        let is_short : leb width 8 ≡ true = grind_qf only short in
+        rw is_op
+          (record {
+            found = less;
+            is_found =
+                multiply_result it.whole it.placement now it.symbol _ refl
+                ∙ sym (multiply_result it.whole it.placement now it.symbol _ refl)
+                ∙ is_wanted;
+            has_class = rw (same, is_short,
+                short_ends width _ none
+                  (product_fits width one other (four_or_eight width reads.is_wide)));
+            is_more = same_word less;
+          },
+            short)

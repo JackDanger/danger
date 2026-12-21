@@ -1,0 +1,358 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Blocks, statements, and the expressions that end in a block.
+
+ghost { from Rattle.syntax.specs.Input use size };
+ghost {
+  from Rattle.syntax.specs.Internal.Productions use
+    after_block_like, arm, arm_body, arm_list, arms_up_to, block, block_like, else_branch,
+    expression_end, finally, if_else, initializer, labeled, let_else, let_statement, loop_label,
+    open_block, semicolon, statement, statements_up_to, whole_body
+};
+ghost {
+  from Rattle.syntax.specs.Internal.State use
+    Advances, Begins, Continues, Extends, IsMark, Parses, passes, rounds
+};
+ghost { from Rattle.syntax.specs.Contextual use at_danger_block };
+ghost { from Rattle.syntax.specs.Internal.Tasks use rank };
+ghost { from Rattle.syntax.specs.Internal.Tests use at_block, at_block_like, at_const_block };
+
+use crate::error::Error;
+use crate::form::Form;
+use crate::operator::ASSIGNMENT;
+use crate::parser::danger::{at_danger_block, danger_block};
+use crate::parser::expressions::{WITH_STRUCTS, condition, expression};
+use crate::parser::hints::hints;
+use crate::parser::item_text::item_text;
+use crate::parser::items::at_item;
+use crate::parser::macros::{braced_call, starts_braced_call};
+use crate::parser::patterns::pattern;
+use crate::parser::primaries::{at_prove, prove};
+use crate::parser::tasks::Task;
+use crate::parser::types::at_plain_path;
+use crate::parser::{Mark, Parser};
+use crate::token::TokenKind::{self, *};
+use limits::MAX_FILE_BYTES;
+
+/// Its `}` must be the last byte, so that it is the one at which `braced_code` stopped.
+pub(super) fn whole_body(parser: &mut Parser<'_>)
+    ensures { Parses whole_body parser.old parser.new }
+{
+    let start = parser.mark();
+    open_block(parser);
+    parser.run(Task::Statements(MAX_FILE_BYTES));
+    if parser.at(CloseBrace) && !parser.at_last_byte() {
+        parser.fail(Error::Expected(End));
+    }
+    parser.expect(CloseBrace);
+    parser.close(start, Form::Block);
+}
+
+pub(super) fn at_block(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_block parser.now }
+{
+    parser.at(OpenBrace) || parser.at(OpenBlock)
+}
+
+fn open_block(parser: &mut Parser<'_>)
+    ensures parses { Parses open_block parser.old parser.new }
+    ensures reads { Advances parser.old parser.new }
+{
+    if at_block(parser) {
+        parser.skip()
+    } else {
+        parser.fail(Error::Expected(OpenBrace))
+    }
+}
+
+pub(super) fn block(parser: &mut Parser<'_>)
+    ensures { Begins block (rank 1) parser.old parser.new }
+{
+    let start = parser.mark();
+    open_block(parser);
+    parser.later(&[Task::CloseAfter(CloseBrace, start, Form::Block)]);
+    statements(parser, MAX_FILE_BYTES);
+}
+
+pub(super) fn statements(parser: &mut Parser<'_>, limit: u32)
+    ensures { Begins (statements_up_to limit) (rounds limit 13 parser.old) parser.old parser.new }
+{
+    if parser.allows(limit) && !parser.at_list_end(CloseBrace) {
+        parser.later(&[Task::Statements(limit - 1)]);
+        hints(parser);
+        statement(parser);
+    }
+}
+
+fn statement(parser: &mut Parser<'_>)
+    ensures { Begins statement (rank 12) parser.old parser.new }
+{
+    let start = parser.mark();
+    if parser.at(Let) {
+        let_statement(parser);
+    } else if parser.at(Semicolon) {
+        // A lone `;` reads as `();`.
+        parser.close(start, Form::Tuple);
+        semicolon(parser, start);
+    } else if at_item(parser) {
+        item_text(parser);
+        parser.close(start, Form::ItemStatement);
+    } else if at_block_like(parser) {
+        parser.later(&[
+            Task::BlockLike,
+            Task::AfterBlockLike(start, Semicolon),
+            Task::Semicolon(start),
+        ]);
+    } else if at_prove(parser) {
+        prove(parser);
+        semicolon(parser, start);
+    } else if at_plain_path(parser) && starts_braced_call(parser) {
+        parser.later(&[
+            Task::AfterBlockLike(start, Semicolon),
+            Task::Semicolon(start),
+        ]);
+        braced_call(parser);
+    } else {
+        parser.later(&[Task::StatementEnd(start)]);
+        expression(parser);
+    }
+}
+
+/// A statement or an arm ends at a block-like expression's `}`, unless a `.` or a `?` follows.
+pub(super) fn after_block_like(parser: &mut Parser<'_>, start: Mark, separator: TokenKind)
+    requires { IsMark start parser.old }
+    ensures {
+        Extends start (after_block_like start.stack_len separator) (rank 10) parser.old parser.new
+    }
+{
+    if parser.at(Dot) || parser.at(Question) {
+        parser.later(&[
+            Task::Suffixes(start, ASSIGNMENT, WITH_STRUCTS, MAX_FILE_BYTES),
+            Task::ExpressionEnd(separator),
+        ]);
+    }
+}
+
+pub(super) fn expression_end(parser: &mut Parser<'_>, separator: TokenKind)
+    ensures { Parses (expression_end separator) parser.old parser.new }
+{
+    if !parser.at(separator) && !parser.at_list_end(CloseBrace) {
+        parser.fail(Error::Expected(separator));
+    }
+}
+
+pub(super) fn semicolon(parser: &mut Parser<'_>, start: Mark)
+    requires { IsMark start parser.old }
+    ensures { Continues start (semicolon start.stack_len) parser.old parser.new }
+{
+    if parser.eat(Semicolon) {
+        parser.close(start, Form::Statement);
+    }
+}
+
+fn let_statement(parser: &mut Parser<'_>)
+    ensures { Begins let_statement (rank 6) parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(Let);
+    parser.later(&[
+        Task::Annotation,
+        Task::Initializer,
+        Task::LetElse,
+        Task::CloseAfter(Semicolon, start, Form::LetStatement),
+    ]);
+    pattern(parser);
+}
+
+pub(super) fn initializer(parser: &mut Parser<'_>)
+    ensures { Begins initializer (rank 0) parser.old parser.new }
+{
+    if parser.eat(Eq) {
+        expression(parser)
+    } else {
+        parser.absent()
+    }
+}
+
+pub(super) fn let_else(parser: &mut Parser<'_>)
+    ensures { Begins let_else (rank 0) parser.old parser.new }
+{
+    if parser.eat(Else) {
+        block(parser)
+    } else {
+        parser.absent()
+    }
+}
+
+pub(super) fn at_const_block(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_const_block parser.now }
+{
+    parser.at(Const) && (parser.second_is(OpenBrace) || parser.second_is(OpenBlock))
+}
+
+pub(super) fn at_block_like(parser: &Parser<'_>) -> bool
+    ensures { result ≡ passes at_block_like parser.now }
+{
+    at_block(parser)
+        || parser.at(OpenBlockLike)
+        || parser.at(If)
+        || parser.at(Match)
+        || parser.at(While)
+        || parser.at(Loop)
+        || parser.at(For)
+        || parser.at(Unsafe)
+        || parser.at(Do)
+        || at_const_block(parser)
+        || parser.at(Lifetime)
+        || at_danger_block(parser)
+}
+
+pub(super) fn block_like(parser: &mut Parser<'_>)
+    ensures { Begins block_like (rank 2) parser.old parser.new }
+{
+    let start = parser.mark();
+    if at_block(parser) {
+        block(parser);
+    } else if parser.at(If) {
+        if_else(parser);
+    } else if parser.eat(Match) {
+        parser.later(&[Task::ArmList, Task::Close(start, Form::Match)]);
+        condition(parser);
+    } else if parser.eat(Unsafe) {
+        parser.later(&[Task::Close(start, Form::Unsafe)]);
+        block(parser);
+    } else if parser.eat(Do) {
+        parser.later(&[
+            Task::Finally,
+            Task::Block,
+            Task::Close(start, Form::DoFinally),
+        ]);
+        block(parser);
+    } else if parser.eat(OpenBlockLike) {
+        parser.later(&[Task::BlockLike, Task::Expect(CloseFragment)]);
+    } else if parser.eat(Const) {
+        parser.later(&[Task::Close(start, Form::ConstBlock)]);
+        block(parser);
+    } else if at_danger_block(parser) {
+        danger_block(parser);
+    } else {
+        labeled(parser);
+    }
+}
+
+pub(super) fn finally(parser: &mut Parser<'_>)
+    ensures { Parses finally parser.old parser.new }
+{
+    if parser.at_word("finally") {
+        parser.skip()
+    } else {
+        parser.fail(Error::ExpectedFinally)
+    }
+}
+
+fn if_else(parser: &mut Parser<'_>)
+    requires { 0 < size parser.old.tokens.rest }
+    ensures { Begins if_else (rank 0) parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(If);
+    parser.later(&[Task::Block, Task::ElseBranch, Task::Close(start, Form::If)]);
+    condition(parser);
+}
+
+pub(super) fn else_branch(parser: &mut Parser<'_>)
+    ensures { Begins else_branch (rank 0) parser.old parser.new }
+{
+    if !parser.eat(Else) {
+        parser.absent();
+    } else if parser.at(If) || at_block(parser) {
+        block_like(parser);
+    } else {
+        parser.fail(Error::Expected(OpenBrace));
+    }
+}
+
+/// A loop, or a block with a label.
+fn loop_label(parser: &mut Parser<'_>)
+    ensures { Parses loop_label parser.old parser.new }
+{
+    if parser.at(Lifetime) {
+        parser.keep();
+        parser.expect(Colon);
+    } else {
+        parser.absent();
+    }
+}
+
+fn labeled(parser: &mut Parser<'_>)
+    ensures { Begins labeled (rank 2) parser.old parser.new }
+{
+    let start = parser.mark();
+    loop_label(parser);
+
+    if parser.eat(Loop) {
+        parser.later(&[Task::Close(start, Form::Loop)]);
+        block(parser);
+    } else if parser.eat(While) {
+        parser.later(&[Task::Block, Task::Close(start, Form::While)]);
+        condition(parser);
+    } else if parser.eat(For) {
+        parser.later(&[
+            Task::Expect(In),
+            Task::Condition,
+            Task::Block,
+            Task::Close(start, Form::For),
+        ]);
+        pattern(parser);
+    } else {
+        parser.later(&[Task::Close(start, Form::Labeled)]);
+        block(parser);
+    }
+}
+
+pub(super) fn arm_list(parser: &mut Parser<'_>)
+    ensures { Begins arm_list (rank 1) parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.expect(OpenBrace);
+    parser.later(&[Task::CloseAfter(CloseBrace, start, Form::List)]);
+    arms(parser, MAX_FILE_BYTES);
+}
+
+pub(super) fn arms(parser: &mut Parser<'_>, limit: u32)
+    ensures { Begins (arms_up_to limit) (rounds limit 14 parser.old) parser.old parser.new }
+{
+    if parser.allows(limit) && !parser.at_list_end(CloseBrace) {
+        parser.later(&[Task::MoreArms(limit - 1)]);
+        hints(parser);
+        arm(parser);
+    }
+}
+
+fn arm(parser: &mut Parser<'_>)
+    ensures { Begins arm (rank 13) parser.old parser.new }
+{
+    let start = parser.mark();
+    parser.later(&[
+        Task::OptionalExpression(If),
+        Task::Expect(FatArrow),
+        Task::ArmBody,
+        Task::Close(start, Form::Arm),
+    ]);
+    pattern(parser);
+}
+
+pub(super) fn arm_body(parser: &mut Parser<'_>)
+    ensures { Begins arm_body (rank 12) parser.old parser.new }
+{
+    let start = parser.mark();
+    if at_block_like(parser) {
+        parser.later(&[Task::AfterBlockLike(start, Comma)]);
+        block_like(parser);
+    } else {
+        parser.later(&[Task::ExpressionEnd(Comma)]);
+        expression(parser);
+    }
+}

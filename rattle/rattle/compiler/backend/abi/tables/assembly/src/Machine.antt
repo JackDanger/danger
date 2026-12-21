@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each line does, as a weakest precondition. The crate's proofs show that x86-64 follows
+-- these.
+--
+-- A register holds any number here, and the processor has that number's low 64 bits. So sums and
+-- products needn't fit until they are compared or stored.
+
+from Prim.Native.Nat use bit_and, max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleTableAssembly.Assembly use
+    Arithmetic, Code, Label, Line, Offset, Register, Source, add, arithmetic, call_procedure,
+    compare_swap, divide, down, emit, immediate, jump, jump_to_abort, jump_unless, keep_larger,
+    keep_low, label, load_built_in, load_cache, load_cache_size, load_entry, load_limit,
+    load_overflow, load_shared, load_target, mask, memory_at, move, move_large, multiply, nothing,
+    out_of_room, r11, rax, rdx, register, ret, rsp, scramble, shift_right, store, subtract, up, ◌▸◌
+from RattleTableAssembly.Reserve use frames_bytes, stack_bytes
+from RattleTableRuntime.Language use Name
+from RattleTableRuntime.Meaning use
+    Caller, Exchanges, Fails, Holds, Memory, Reads, limits_of, value_of_limit
+from RattleTableRuntime.Scratch use function_frame, item_frame
+from RattleTables.Encoding use HasUnit, Leads
+from RattleTables.Stored use Tables
+from native.Bool use eqb
+from std.Bool use cond, false
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub Registers : Type 0
+Registers = Register → ℕ
+
+-- The word at each address of the runtime's part of the stack.
+abbrev pub Stack : Type 0
+Stack = (address : ℕ) → ℕ
+
+abbrev pub Predicate : Type 1
+Predicate = Registers → Stack → Tables → Type 0
+
+unfoldable pub changed : (ℕ → ℕ) → (at n : ℕ) → ℕ → ℕ
+changed old at n other = cond (eqb other at) n (old other)
+
+abbrev pub Points : (base : ℕ) → Offset → (address : ℕ) → Type 0
+Points base (up n) address = address ≡ base + n
+Points base (down n) address = address + n ≡ base
+
+-- One call of the runtime, or one `attempt` inside it.
+pub record Activation : Type 1 where
+  pub caller : Caller
+  pub address_of : Name → ℕ
+  pub first_frame : ℕ
+  pub handler : ℕ  -- that frame in an `attempt`, and otherwise 0
+  -- From this address and state, the code goes on as it should.
+  pub IsSafe : (address : ℕ) → Predicate
+
+mod _ (it : Activation) where
+  abbrev pub scratch_at : ℕ
+  scratch_at = it.caller.scratch_address
+
+  abbrev pub bottom : ℕ
+  bottom = scratch_at - frames_bytes
+
+  -- Compiled code's return address is here.
+  abbrev pub ceiling : ℕ
+  ceiling = bottom + stack_bytes
+
+  -- The first procedure's return address is here.
+  abbrev pub top : ℕ
+  top = it.first_frame
+
+  abbrev pub IsFrame : (frame : ℕ) → Type 0
+  IsFrame frame =
+      frame ≤ top
+      × (frame % 8 ≡ bottom % 8)
+      × top + 8 ≤ scratch_at
+      × (scratch_at ≡ bottom + frames_bytes)
+
+  -- A procedure with this frame leaves such a word alone.
+  abbrev pub IsCallers : (frame address : ℕ) → Type 0
+  IsCallers frame address = frame ≤ address × ((address < scratch_at) ⊎ (ceiling ≤ address))
+
+  abbrev pub IsReadable : (address : ℕ) → Type 0
+  IsReadable address = bottom ≤ address × address ≤ ceiling × (address % 8 ≡ bottom % 8)
+
+  -- An attempt leaves its callers' frames and the function's frame alone.
+  abbrev pub IsWritable : (address : ℕ) → Type 0
+  IsWritable address =
+      bottom ≤ address
+      × address < ceiling
+      × (address % 8 ≡ bottom % 8)
+      × ((it.handler ≡ 0)
+          ⊎ (address < top)
+          ⊎ (scratch_at ≤ address × address < scratch_at + 8 * function_frame)
+          ⊎ (scratch_at + 8 * item_frame ≤ address))
+
+  abbrev pub IsFixed : Tables → (address n : ℕ) → Type 0
+  IsFixed tables address n = (tables.view.word address ≡ some n) ⊎ (it.caller.word address ≡ some n)
+
+  -- What always holds.
+  pub record IsWellFormed (stack : Stack) (tables : Tables) : Type 0 where
+    pub stack_fits : (address : ℕ) → stack address < 2 ^ 64
+    pub top_fits : 0 < bottom × top < 2 ^ 47 × ceiling < 2 ^ 47
+    pub fixed_fits : (address n : ℕ) → IsFixed tables address n → 0 < address × n < 2 ^ 64
+
+  abbrev pub Supplies : Source → (ℕ → Type 0) → Predicate
+  Supplies (register from) Then registers _ _ = Then (registers from)
+  Supplies (immediate n) Then _ _ _ = Then n
+  Supplies (memory_at base offset) Then registers stack tables =
+      (address n : ℕ) × Points (registers base) offset address
+      × ((IsReadable address × (stack address ≡ n)) ⊎ IsFixed tables address n)
+      × Then n
+
+  abbrev pub Calculates : Arithmetic → (a b : ℕ) → (ℕ → Type 0) → Type 0
+  Calculates add a b Then = Then (a + b)
+  Calculates multiply a b Then = Then (a * b)
+  Calculates subtract a b Then = b ≤ a × Then (a - b)
+  Calculates mask a b Then = (a < 2 ^ 64 × b < 2 ^ 64) × Then (bit_and a b)
+
+  abbrev pub with_tables : Tables → Memory
+  with_tables tables = record { tables = tables; scratch_word = λ _. 0 }
+
+  mod _ (labels : Label → ℕ) where
+    abbrev pub Executes : Line → (Next : Predicate) → Predicate
+    Executes (move to source) Next now stack tables =
+        Supplies source (λ n. Next (changed now to n) stack tables) now stack tables
+    Executes (move_large to n) Next now stack tables =
+        n < 2 ^ 64 → Next (changed now to n) stack tables
+    Executes (store base offset from) Next now stack tables =
+        (address : ℕ) × (Points (now base) offset address × IsWritable address × now from < 2 ^ 64)
+        × Next now (changed stack address (now from)) tables
+    Executes (arithmetic operator to source) Next now stack tables =
+        Supplies source
+          (λ b. Calculates operator (now to) b λ n. Next (changed now to n) stack tables) now stack
+          tables
+    Executes (shift_right to bits) Next now stack tables =
+        now to < 2 ^ 64 × Next (changed now to (now to / 2 ^ bits)) stack tables
+    Executes (keep_low to bits) Next now stack tables =
+        now to < 2 ^ 64 × Next (changed now to (now to % 2 ^ bits)) stack tables
+    Executes (divide by) Next now stack tables =
+        (rdx < by × now rax < 2 ^ 64 × now by < 2 ^ 64 × 0 < now by)
+        × Next (changed (changed now rax (now rax / now by)) rdx (now rax % now by)) stack tables
+    Executes (keep_larger to from) Next now stack tables =
+        (now to < 2 ^ 64 × now from < 2 ^ 64)
+        × Next (changed now to (max (now to) (now from))) stack tables
+    Executes (scramble to) Next now stack tables =
+        rax < to
+        × ((junk : ℕ)
+            → Next (changed (changed now rax junk) to (now to * 0x9E3779B97F4A7C15 % 2 ^ 64)) stack
+                tables)
+    Executes (load_entry to offset) Next now stack tables =
+        (address n : ℕ) × Points (now to) offset address
+        × HasUnit it.caller.executable address n
+        × Next (changed now to n) stack tables
+    Executes (load_target to offset) Next now stack tables =
+        (address n : ℕ) × Points (now to) offset address
+        × Leads it.caller.executable address (some n)
+        × Next (changed now to n) stack tables
+    Executes (load_built_in to) Next now stack tables =
+        Next (changed now to it.caller.executable.built_in_address) stack tables
+    Executes (load_overflow to) Next now stack tables =
+        Next (changed now to it.caller.executable.overflow_address) stack tables
+    Executes (load_cache to) Next now stack tables =
+        Next (changed now to it.caller.executable.cache.start) stack tables
+    Executes (load_cache_size to) Next now stack tables =
+        Next (changed now to it.caller.executable.cache.size) stack tables
+    Executes (load_limit to which) Next now stack tables =
+        Next (changed now to (value_of_limit (limits_of it.caller.executable) which)) stack tables
+    Executes (load_shared to offset) Next now stack tables =
+        (address : ℕ) × Points (now to) offset address
+        × Reads it.caller (with_tables tables) address
+            λ n after. n < 2 ^ 64 → Next (changed now to n) stack after.tables
+    Executes (compare_swap base offset from) Next now stack tables =
+        (address : ℕ) × Points (now base) offset address
+        × (now rax < 2 ^ 64 × now from < 2 ^ 64)
+        × Exchanges it.caller (with_tables tables) address (now rax) (now from)
+            λ n after. n < 2 ^ 64 → Next (changed now rax n) stack after.tables
+    Executes (jump_unless comparison left source otherwise) Next now stack tables =
+        Supplies source
+          (λ b.
+            (now left < 2 ^ 64 × b < 2 ^ 64)
+            × (Holds comparison (now left) b → Next now stack tables)
+            × (Fails comparison (now left) b → it.IsSafe (labels otherwise) now stack tables))
+          now stack tables
+    Executes (jump to) _ now stack tables = it.IsSafe (labels to) now stack tables
+    Executes (label _) Next now stack tables = Next now stack tables
+    Executes (call_procedure name) Next now stack tables =
+        (address : ℕ) × ((address + 8 ≡ now rsp) × IsWritable address)
+        × ((back junk : ℕ)
+            → ((later : Registers) (words : Stack) (after : Tables)
+                → Next later words after
+                → it.IsSafe back later words after)
+            → it.IsSafe (it.address_of name) (changed (changed now rax junk) rsp address)
+                (changed stack address back) tables)
+    Executes ret _ now stack tables =
+        IsReadable (now rsp)
+        × it.IsSafe (stack (now rsp)) (changed now rsp (now rsp + 8)) stack tables
+    Executes jump_to_abort _ _ _ _ = (it.handler ≡ 0) × it.caller.MayAbort
+    Executes out_of_room _ _ _ _ = it.caller.MayRunOut
+
+    abbrev pub Performs : Code → (Next : Predicate) → Predicate
+    Performs nothing Next = Next
+    Performs (emit line) Next = Executes line Next
+    Performs (first ▸ second) Next = Performs first (Performs second Next)
+
+  -- A processor that has the lines in memory, and follows these rules.
+  pub record Rules : Type 1 where
+    pub IsAt : (labels : Label → ℕ) → Line → (from to : ℕ) → Type 0
+    pub binds : (labels : Label → ℕ) (name : Label) (from to : ℕ)
+        → IsAt labels (label name) from to
+        → labels name ≡ to
+    pub executes : (labels : Label → ℕ) (line : Line) (from to : ℕ) (Next : Predicate)
+        → IsAt labels line from to
+        → ((now : Registers) (stack : Stack) (tables : Tables)
+            → Next now stack tables
+            → it.IsSafe to now stack tables)
+        → (now : Registers) (stack : Stack) (tables : Tables)
+        → Executes labels line Next now stack tables
+        → it.IsSafe from now stack tables
+    pub only_if_trying : it.caller.is_trying ≡ false → it.handler ≡ 0
+    pub recovers :
+        ¬ (it.handler ≡ 0)
+        → it.caller.MayAbort
+        → ((it.handler ≡ top) × (top % 8 ≡ bottom % 8))
+          × ((now : Registers) (stack : Stack) (tables : Tables)
+              → (now rax ≡ 0) × (now rsp ≡ top + 8) × (now r11 ≡ scratch_at) × (now rdx ≡ top)
+              → it.IsSafe (stack top) now stack tables)
+    pub assumes : (from : ℕ) (now : Registers) (stack : Stack) (tables : Tables)
+        → (IsWellFormed stack tables → it.IsSafe from now stack tables)
+        → it.IsSafe from now stack tables
+
+abbrev pub Spans : (IsAt : Line → (from to : ℕ) → Type 0) → Code → (from to : ℕ) → Type 0
+Spans _ nothing from to = from ≡ to
+Spans IsAt (emit line) from to = IsAt line from to
+Spans IsAt (first ▸ second) from to =
+    (middle : ℕ) × Spans IsAt first from middle × Spans IsAt second middle to

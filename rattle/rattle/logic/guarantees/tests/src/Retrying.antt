@@ -1,0 +1,308 @@
+-- A program that retries an interrupted call isn't total, unless the claim assumes that the call returns,
+-- and that interruptions stop.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+use RattleDenotation.Operations as Operations
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, OpenCall, SystemCall, SystemRequest, replied, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count
+from RattleGuarantees.Guarantee use Assumptions, IsCorrect, main_call, may_block, usual_assumptions
+from RattleGuarantees.Proofs.Termination use on_fair_runs
+from RattleGuaranteesTests.Endings use on_linux
+from RattleGuaranteesTests.Endless use terminating, untouched
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use
+    Statement, binary, bool, call, constant, copy, function, int, intrinsic, isize, ne, return,
+    skip, system_call, u8, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleLinux.Translation use no_load
+from RattleMachine.Fairness use Run, is_runnable, missed_writes
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    State, Step, StepBy, calls_platform, moves, pauses, performs, running, schedules
+from RattleMachine.Thread use at_node
+from RattleMachine.World use World
+from RattleMachineTests.Build use fn, ◌≔◌
+from RattleMachineTests.Run use
+    ScriptCaller, ScriptThread, at_root, callers_of, move, placement, thread_of
+from RattleMachineTests.Script use Script, no_scripts, op_script, ret_script, tree_of
+from RattleMemory.Result use Result, assume, done, ◌>>◌
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from native.Bool use leb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- Linux's EINTR.
+abbrev interrupted : ℤ
+interrupted = negsuc 3
+
+-- Like Linux's own calls, it may be interrupted any number of times.
+abbrev with_no_operands : SystemCall
+with_no_operands = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _ _. some (record { arguments = []; sent = []; filled = [] });
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ _. true;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+-- fn main() -> u8 { if attempt() == -EINTR { main() } else { 0 } }
+-- It recurs, since the tests' runner unrolls a loop only so far.
+abbrev retrying : Program
+retrying =
+    record (on_linux [
+      (0,
+          fn [] (int u8) [ isize, bool, int u8 ] λ answer is_done status.
+            answer ≔ intrinsic (system_call "attempt") []
+            ⨾ is_done ≔ binary ne isize (copy answer) (constant isize 0xfffffffffffffffc)
+            ⨾ Statement.cond (copy is_done) (return (constant (int u8) 0) ⨾ skip) skip
+            ⨾ call status (function 0 []) []
+            ⨾ return (copy status)
+            ⨾ skip),
+    ]) { system_calls = λ _. some with_no_operands }
+
+-- Its one thread, and the trace.
+abbrev Point : Type 0
+Point = ScriptThread × List Event
+
+abbrev world_at : Point → World
+world_at it = record untouched { trace = it.1 }
+
+abbrev state_at : Point → State
+state_at it = running [ thread_of it.0 ] (world_at it)
+
+abbrev Leads : Point → Point → Type 0
+Leads it next = StepBy retrying [ thread_of it.0 ] (world_at it) 0 (thread_of it.0) (state_at next)
+
+abbrev Next : Point → Type 0
+Next it = Option ((next : Point) × (Unit {0} → Leads it next))
+
+mod _ (row : SystemCall) (request : SystemRequest) (next : ℤ → Script Value)
+    (callers : List ScriptCaller) (trace : List Event) where
+  abbrev reply : Exchange
+  reply = record { request = request; received = []; result = interrupted }
+
+  abbrev awaiting : (filled : List Buffer) → OpenCall
+  awaiting filled = record { row = row; request = request; filled = filled }
+
+  abbrev in_the_call : (filled : List Buffer) → Point
+  in_the_call filled =
+      ((op_script (inl (Operations.on_world (Operations.await_reply (awaiting filled)))) next,
+          callers),
+        trace)
+
+  abbrev interrupting : (filled : List Buffer) (is_allowed : Bool)
+      → row.allows trace reply ≡ is_allowed
+      → Next (in_the_call filled)
+  interrupting [] true allowed =
+      let it = in_the_call [] in
+      let later : Point = ((next interrupted, callers), trace ++ [ replied 0 reply ]) in
+      some (later,
+        λ _.
+          at_root
+            (λ thread. StepBy retrying [ thread_of it.0 ] (world_at it) 0 thread (state_at later)) _
+            (callers_of callers)
+            (performs (Operations.await_reply (awaiting [])) (λ a. tree_of (next a)) _
+              ([], interrupted) interrupted (world_at later)
+              (ap {B = Result (ℤ × World)} (λ b. assume b >> done (interrupted, world_at later))
+                allowed)))
+  interrupting _ _ _ = none
+
+-- Every call is interrupted.
+abbrev advance : (it : Point) → Next it
+advance ((op_script (inl (Operations.system_call name operands)) next, callers), trace) =
+    let it : Point =
+      ((op_script (inl (Operations.system_call name operands)) next, callers), trace) in
+    let pending : OpenCall = record {
+      row = with_no_operands;
+      request = record { name = name; arguments = []; sent = [] };
+      filled = [];
+    } in
+    let waiting = op_script (inl (Operations.on_world (Operations.await_reply pending))) next in
+    let later : Point = ((waiting, callers), trace ++ [ requested 0 pending.request ]) in
+    some (later,
+      λ _.
+        at_root
+          (λ thread.
+            StepBy retrying [ thread_of it.0 ] (world_at it) 0 (thread_of it.0)
+              (running [ thread ] (world_at later)))
+          _ (callers_of callers)
+          (at_root
+            (λ thread. StepBy retrying [ thread_of it.0 ] (world_at it) 0 thread (
+              running
+                [ at_node
+                    (op (inl (Operations.on_world (Operations.await_reply pending)))
+                      λ a. tree_of (next a))
+                    (callers_of callers) ]
+                (world_at later)))
+            _ (callers_of callers)
+            (calls_platform name operands (λ a. tree_of (next a)) _ (λ _. 0) pending
+              (world_at later) refl)))
+advance ((op_script (inl (Operations.on_world (Operations.await_reply pending))) next, callers),
+        trace) =
+    interrupting pending.row pending.request next callers trace pending.filled _ refl
+advance ((script, callers), trace) = elim (move retrying (no_scripts retrying) script callers) [
+  | some found ↦ some ((found.0, trace), λ _. moves (found.1 tt))
+  | none ↦ none
+]
+
+mod _ (it : Point) where
+  abbrev reached : Next it → Point
+  reached (some found) = found.0
+  reached none = it
+
+  abbrev IsPossible : Next it → Type 0
+  IsPossible (some _) = Unit {0}
+  IsPossible none = ⊥
+
+  its_step : (found : Next it) → IsPossible found → Leads it (reached found)
+  its_step (some found) _ = found.1 tt
+  its_step none never = absurd never
+
+abbrev after : (time : ℕ) → Point → Point
+after zero it = it
+after (suc time) it = after time (reached it (advance it))
+
+abbrev calling_main : ScriptCaller → List ScriptCaller → List Event → Point
+calling_main next callers trace = ((op_script (inr (main_call 0)) next, callers), trace)
+
+abbrev MovesAt : (time : ℕ) → Point → Type 0
+MovesAt time it = IsPossible (after time it) (advance (after time it))
+
+-- Four steps later it is about to call `main` again.
+keeps_moving : (time : ℕ) (next : ScriptCaller) (callers : List ScriptCaller) (trace : List Event)
+    → MovesAt time (calling_main next callers trace)
+keeps_moving (suc (suc (suc (suc time)))) next callers trace =
+    let later = after 4 (calling_main next callers trace) in
+    keeps_moving time
+      (elim later.0.0 as (λ _. ScriptCaller) [ op_script (inr _) rest ↦ rest | _ ↦ next ]) later.0.1
+      later.1
+keeps_moving _ _ _ _ = tt
+
+step_at : (time : ℕ) (it : Point) → MovesAt time it → Leads (after time it) (after (suc time) it)
+step_at zero it = its_step it (advance it)
+step_at (suc time) it = step_at time (reached it (advance it))
+
+abbrev start : Point
+start = calling_main ret_script [] []
+
+abbrev forever : Run retrying
+forever = record {
+  state = λ time. state_at (after time start);
+  step = λ time.
+      let it = after time start in
+      schedules [ thread_of it.0 ] (world_at it) 0 (thread_of it.0) refl refl
+        (step_at time start (keeps_moving time ret_script [] []));
+}
+
+none_is_earlier :
+    (writes : List Message) → all (λ (write : Message). leb 0 write.access) writes ≡ true
+none_is_earlier [] = refl
+none_is_earlier (first ∷ rest) =
+    let is_later : leb 0 first.access ≡ true = grind_qf in λ i. is_later i && none_is_earlier rest i
+
+abbrev IsTotalIf : Assumptions → Type 0
+IsTotalIf it = IsCorrect retrying 0 (record terminating { total = some it })
+
+abbrev it_returns : Assumptions
+it_returns = record usual_assumptions { returns = λ _ _. true }
+
+endless_retries : ¬ (IsTotalIf it_returns)
+endless_retries correct =
+    on_fair_runs correct it_returns refl forever
+      (placement retrying (no_scripts retrying), rw root-node)
+      (record {
+        to_threads = elim [
+          | zero ↦ λ now. (now, omega, λ _. (_, refl))
+          | suc _ ↦ λ now. (now, omega, λ (runs : false ≡ true). absurd (cc only runs))
+        ];
+        to_writes = λ _. (0, λ time _. none_is_earlier (missed_writes (forever.step time)));
+      })
+      0 (λ time _. counts_none (calls_of (after time start).1)) λ _. (_, _, refl)
+  where
+    counts_none : (calls : List Exchange) → count usual_assumptions.finitely_many calls ≡ 0
+    counts_none [] = refl
+    counts_none (_ ∷ rest) = let others = counts_none rest in omega only others
+
+-- ---- Its first call may never return
+
+abbrev capped : (time cap : ℕ) → ℕ
+capped zero _ = 0
+capped (suc _) zero = 0
+capped (suc time) (suc cap) = suc (capped time cap)
+
+stays_capped : (time cap : ℕ) → cap ≤ time → capped time cap ≡ cap
+stays_capped zero _ late = omega only late
+stays_capped (suc _) zero _ = refl
+stays_capped (suc time) (suc cap) late = ap suc (stays_capped time cap (omega only late))
+
+steps_then_pauses : (time cap : ℕ) (run : Run retrying)
+    → Step retrying (run.state (capped time cap)) (run.state (capped (suc time) cap))
+steps_then_pauses zero zero _ = pauses _
+steps_then_pauses zero (suc _) run = run.step 0
+steps_then_pauses (suc _) zero _ = pauses _
+steps_then_pauses (suc time) (suc cap) run =
+    steps_then_pauses time cap
+      (record { state = λ it. run.state (suc it); step = λ it. run.step (suc it) })
+
+abbrev few_calls : Assumptions
+few_calls = record usual_assumptions { finitely_many = λ _. true }
+
+abbrev is_waiting : Script Value → Bool
+is_waiting (op_script (inl (Operations.on_world (Operations.await_reply _))) _) = true
+is_waiting _ = false
+
+abbrev first_wait : (fuel time : ℕ) → ℕ
+first_wait zero time = time
+first_wait (suc fuel) time = elim (is_waiting (after time start).0.0) [
+  | true ↦ time
+  | false ↦ first_wait fuel (suc time)
+]
+
+blocks_from : (asked : ℕ)
+    → is_runnable (may_block few_calls) (forever.state asked) 0 ≡ false
+    → ¬ (IsTotalIf few_calls)
+blocks_from asked waits correct =
+    let blocked : Run retrying = record {
+      state = λ time. forever.state (capped time asked);
+      step = λ time. steps_then_pauses time asked forever;
+    } in
+    on_fair_runs correct few_calls refl blocked
+      (placement retrying (no_scripts retrying), rw root-node)
+      (record {
+        to_threads = elim [
+          | zero ↦ λ now. (now + asked, omega,
+              λ runs.
+                let still =
+                  subst (λ time. is_runnable (may_block few_calls) (forever.state time) 0 ≡ true)
+                    (stays_capped (now + asked) asked omega) runs in
+                absurd (cc only (still, waits)))
+          | suc _ ↦ λ now. (now, omega, λ (runs : false ≡ true). absurd (cc only runs))
+        ];
+        to_writes = λ _. (0, λ time _. none_is_earlier (missed_writes (blocked.step time)));
+      })
+      asked
+      (λ time late.
+        let now = stays_capped time asked late in
+        let first = stays_capped asked asked omega in
+        let same : capped time asked ≡ capped asked asked = cc only (now, first) in
+        ap (λ it. count few_calls.finitely_many (calls_of (after it start).1)) same)
+      λ _. (_, _, refl)
+
+endless_wait : ¬ (IsTotalIf few_calls)
+endless_wait =
+    let asked = first_wait 30 0 in
+    blocks_from asked (
+      at_root
+        (λ thread.
+          is_runnable (may_block few_calls) (running [ thread ] (world_at (after asked start))) 0
+          ≡ false)
+        _ _ refl)

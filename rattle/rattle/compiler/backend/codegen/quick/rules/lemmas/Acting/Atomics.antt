@@ -1,0 +1,552 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One operation makes one atomic access.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+use Rattle.flat_ir.specs.Meaning
+from Rattle.flat_ir.specs.Meaning use is_as, word
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use atomic_call, atomic_of
+from Rattle.flat_ir.specs.Words use Word, low_part, number_in, plain, settled, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Acting.Answering use
+    AnswersOnly, answers_if, faulting, fits_in, is_scalar, performing
+from Rattle.flat_rules.specs.Lemmas.Acting.Inputs use
+    AreBefore, AreUnmarked, by_width, in_full, input_number
+from Rattle.flat_rules.specs.Lemmas.Acting.Rules use
+    acts_by_narrowing, acts_faulting, acts_if_shared, acts_learning, either
+from Rattle.flat_rules.specs.Lemmas.Exit use settled_number
+from Rattle.flat_rules.specs.Lemmas.Reading.Calls.Calling use line_is_call
+from Rattle.flat_rules.specs.Lemmas.Reading.Calls.Lines use atomic_is_line, line_less
+from Rattle.flat_rules.specs.Lemmas.Words use number_spelled, plain_byte, settled-lt
+from Rattle.flat_rules.specs.Reading.Acting use Acts, AreInputs
+from Rattle.flat_rules.specs.Reading.Data use Regs
+from Rattle.flat_rules.specs.Reading.Known use Code, Run, operand, reader_of
+from Rattle.flat_rules.specs.Reading.Lines use AreWords, Settles, words_of
+from Rattle.flat_rules.specs.Reading.Moving use Made, taken_of
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use atomic
+from Rattle.o3_rules.specs.Lemmas.Builtins.Atomics.Layouts use
+    IsAtomic, is_atomic, of_bool, of_int, of_non_null, of_pointer
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Atomics.Adding use fetch_add_operates
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Atomics.Plain use
+    compare_exchange_operates, load_operates, never_given, ordered_store_operates,
+    release_store_operates, swap_operates
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Operating use faults
+from Rattle.o3_rules.specs.Lemmas.Reading.Calling use call_less
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use on_x86
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Reading.Builtins.Assigning use TakeWords
+use Rattle.o3_tracking.specs.Reading.Builtins.Operating as Any
+from Rattle.o3_tracking.specs.Reading.Builtins.Operating use Operates
+from Rattle.o3_tracking.specs.Reading.Calling use
+    AreWhole, GetsAny, GetsLow, IsCall, IsInLine, Receiving, Sending, SendsFirst, callee_at
+from Rattle.o3_tracking.specs.Reading.Reader use Taken
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use type_of, type_size
+from Rattle.x64_refinement.specs.Lemmas.Values use size_of_layout
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use run_action
+from RattleDenotation.Intrinsics use atomic_layout, intrinsic_action
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use read_digits
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use scalar_layout
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Intrinsic, Ordering, Ty, acquire_release, add, seq_cst, wrapping
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Value, from_bits, int, ptr, unit, width
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from native.Nat use mod-mod
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## What MIR may find
+
+mod _ (declarations : Declarations) (is_x86 : declarations.target ≡ x86_64) where
+  sized : (ty : Ty) (layout : Layout) (own found : Value)
+      → (own ≡ found) × (is_scalar own ≡ true) × (type_of own ≡ scalar ty)
+      → scalar_layout x86_64 ty ≡ some layout
+      → fits_in declarations layout.size found ≡ true
+  sized ty layout own _ (same, is, typed) has_layout =
+      let short : leb (min layout.size 8) layout.size ≡ true = grind_qf only in
+      let size =
+        ap (type_size declarations) typed
+        ∙ size_of_layout declarations (scalar ty) layout
+            (on_x86 declarations is_x86 ty ∙ has_layout) in
+      subst (λ it. fits_in declarations layout.size it ≡ true) same
+        (ap (λ count. is_scalar own && leb (min count 8) layout.size) size ∙ rw (is, short))
+
+  unit_fits : fits_in declarations 0 unit ≡ true
+  unit_fits = sized Syntax.unit _ unit unit (refl, refl, refl) refl
+
+  pub decoded_fits : {own : Concrete} {layout : Layout} (bytes : Mir.Bytes) (found : Value)
+      → IsAtomic own layout
+      → layout.decode bytes ≡ some found
+      → fits_in declarations layout.size found ≡ true
+  decoded_fits bytes _ of_bool found =
+      let (n, _, is_value) = bind_found (read_digits 1 bytes) _ found in
+      sized Syntax.bool _ _ _ ((only_if_found (ltb n 2) _ is_value).1, refl, refl) refl
+  decoded_fits bytes own (of_int ty _) found =
+      let (n, _, is_value) = bind_found (read_digits (width ty / 8) bytes) _ found in
+      sized (Syntax.int ty) _ _ _
+        (some-injective (int ty (from_bits ty n)) own is_value, refl, refl) refl
+  decoded_fits bytes _ of_pointer found =
+      let (n, _, is_value) = bind_found (read_digits 8 bytes) _ found in
+      sized Syntax.raw_pointer _ _ _ ((only_if_found (leb 0 n) _ is_value).1, refl, refl) refl
+  decoded_fits bytes _ of_non_null found =
+      let (n, _, is_value) = bind_found (read_digits 8 bytes) _ found in
+      sized Syntax.raw_pointer _ _ _ ((only_if_found (leb 1 n) _ is_value).1, refl, refl) refl
+
+abbrev pub HasSize : Context → Ty → (size : ℕ) → Type 0
+HasSize context ty size =
+    (layout : Layout) → atomic_layout context ty ≡ some layout → layout.size ≡ size
+
+mod _ (context : Context) (is_x86 : context.declarations.target ≡ x86_64) (order : Ordering)
+    (ty : Ty) where
+  abbrev Answers : (size : ℕ) → Intrinsic → List Value → Type 0
+  Answers size name values =
+      AnswersOnly (fits_in context.declarations size) (intrinsic_action context name values)
+
+  stores_unit : (values : List Value) → Answers 0 (Intrinsic.atomic_store order ty) values
+  stores_unit [ ptr _, own ] = answers_if (atomic_layout context ty) _ λ layout _.
+      answers_if (layout.encode 0 own) _ λ _ _.
+        performing _ _
+          λ _ found is. rw (← some-injective unit found is) (unit_fits context.declarations is_x86)
+  stores_unit _ = faulting
+
+  mod _ (size : ℕ) (has_size : HasSize context ty size) where
+    old_fits : (layout : Layout)
+        → atomic_layout context ty ≡ some layout
+        → (bytes : Mir.Bytes) (found : Value) → layout.decode bytes ≡ some found
+        → fits_in context.declarations size found ≡ true
+    old_fits layout has_layout bytes found is =
+        let (_, _, is_for) = is_atomic context ty layout is_x86 has_layout in
+        rw (← has_size layout has_layout)
+          (decoded_fits context.declarations is_x86 bytes found is_for is)
+
+    loads_old : (values : List Value) → Answers size (Intrinsic.atomic_load order ty) values
+    loads_old [ ptr _ ] =
+        answers_if (atomic_layout context ty) _
+          λ layout has_layout. performing _ _ (old_fits layout has_layout)
+    loads_old _ = faulting
+
+    swaps_old : (values : List Value) → Answers size (Intrinsic.swap order ty) values
+    swaps_old [ ptr _, own ] = answers_if (atomic_layout context ty) _ λ layout has_layout.
+        answers_if (layout.encode 0 own) _ λ _ _. performing _ _ (old_fits layout has_layout)
+    swaps_old _ = faulting
+
+    exchanges_old :
+        (values : List Value) → Answers size (Intrinsic.compare_exchange order ty) values
+    exchanges_old [ ptr _, _, own ] = answers_if (atomic_layout context ty) _ λ layout has_layout.
+        answers_if _ _ λ _ _.
+          answers_if (layout.encode 0 own) _ λ _ _. performing _ _ (old_fits layout has_layout)
+    exchanges_old _ = faulting
+
+    fetches_old :
+        (values : List Value) → Answers size (Intrinsic.fetch (add wrapping) order ty) values
+    fetches_old [ ptr _, _ ] =
+        answers_if (atomic_layout context ty) _
+          λ layout has_layout. answers_if _ _ λ _ _. performing _ _ (old_fits layout has_layout)
+    fetches_old _ = faulting
+
+abbrev is_access : Intrinsic → Bool
+is_access (Intrinsic.atomic_load _ _) = true
+is_access (Intrinsic.atomic_store _ _) = true
+is_access (Intrinsic.swap _ _) = true
+is_access (Intrinsic.compare_exchange _ _) = true
+is_access (Intrinsic.fetch _ _ _) = true
+is_access _ = false
+
+takes_few : (context : Context) (name : Intrinsic) (values : List Value)
+    → is_access name ≡ true
+    → 3 < length values
+    → intrinsic_action context name values ≡ none
+takes_few _ (Intrinsic.atomic_load _ _) (ptr _ ∷ _ ∷ _ ∷ _ ∷ _) _ _ = refl
+takes_few _ _ (ptr _ ∷ _ ∷ _ ∷ _ ∷ _) is _ = cc only is
+takes_few _ _ (_ ∷ _ ∷ _ ∷ _ ∷ _) is _ = cc only is
+takes_few _ _ _ _ never = absurd (omega only never)
+
+-- ## The line
+
+mod _ (it : Run) where
+  call_by_width :
+      {taken : Taken} {from to : Code it} {number : ℕ} {Needs : Regs → Type 0}
+      {Sends : Sending (reader_of it)} {Got : Receiving (reader_of it)}
+      → IsCall (reader_of it) taken from to number Needs Sends Got
+      → IsCall (by_width it) taken from to number Needs Sends Got
+  call_by_width is_call = record {
+    finds =
+        λ known now tree Given Answer onward IsAnswer Gives needs ends points scope Extra fits lasts
+            settled given rest.
+          record {
+            goes =
+                (is_call.finds known now tree Given Answer onward IsAnswer Gives needs
+                  (λ points scope regs bytes words next calling has sent resumed.
+                    ends points scope regs bytes words next
+                      (record {
+                        fits = calling.fits;
+                        settled = calling.settled;
+                        any_bytes = calling.any_bytes;
+                        valid = calling.valid;
+                        shows = calling.shows;
+                        is_running = calling.is_running;
+                        are_in_frame = calling.are_in_frame;
+                      })
+                      has sent (record { resume = resumed.resume }))
+                  points scope Extra fits
+                  (λ old regs bytes later new_regs new leaves.
+                    lasts old regs bytes later new_regs new (record {
+                      memory = leaves.memory;
+                      tables = leaves.tables;
+                      registers = leaves.registers;
+                      temporaries = leaves.temporaries;
+                    }))
+                  settled given
+                  λ answer later is_later still is_answer. record {
+                    goes =
+                        (rest answer later
+                          (record {
+                            slots = is_later.slots;
+                            frames = is_later.frames;
+                            memory = is_later.memory;
+                            tables = is_later.tables;
+                          })
+                          still is_answer).goes;
+                  }).goes;
+          };
+  }
+
+  abbrev first_three : List ℕ → List ℕ
+  first_three words = [ get_or words 0 0, get_or words 1 0, get_or words 2 0 ]
+
+  mod _ (regs : Regs) where
+    whole_word : (at : ℕ)
+        → operand it regs at < 2 ^ 64
+        → (own : Word) × (word it.program it.placement regs.state at ≡ some own)
+          × ((fill : ℕ) → settled 8 own fill ≡ operand it regs at)
+    whole_word at small = by (word it.program it.placement regs.state at) refl
+      where
+        by : (found : Option Word)
+            → word it.program it.placement regs.state at ≡ found
+            → (own : Word) × (word it.program it.placement regs.state at ≡ some own)
+              × ((fill : ℕ) → settled 8 own fill ≡ operand it regs at)
+        by none missing = absurd (omega only (rw missing at small))
+        by (some own) found =
+            let known : (it_is : Option ℕ)
+                → number_in 8 own ≡ it_is
+                → (fill : ℕ) → settled 8 own fill ≡ operand it regs at =
+              elim [
+                | none ↦ λ missing. absurd (omega only (rw (found, missing) at small))
+                | some n ↦ λ is fill. settled_number 8 n fill own is ∙ rw (found, is)
+              ] in
+            (own, found, known _ refl)
+
+    are_sent : (words : List ℕ)
+        → length words ≤ 3
+        → AreWhole (by_width it) (in_full it words) regs
+        → AreWords it (first_three words) regs
+          × ((sent : List ℕ)
+              → Settles it (words_of it regs (first_three words)) sent
+              → SendsFirst (by_width it) (in_full it words) regs sent × AreUnmarked it words regs)
+    are_sent [] _ _ =
+        ((refl, (refl, (refl, tt))), λ sent _. ((sent, refl), λ _ _ never. absurd never))
+    are_sent [ a ] _ (first, _) =
+        let (_, is_a, a_is) = whole_word a first in
+        ((rw is_a, (refl, (refl, tt))),
+          λ _ (clear, junk, same). ((_, rw (is_a, a_is (junk 1)) at same),
+            λ _ _ listed found. elim listed [
+              | inl is ↦ grind_qf only (rw (rw is at found) at clear)
+              | inr never ↦ absurd never
+            ]))
+    are_sent [ a, b ] _ (first, (second, _)) =
+        let (_, is_a, a_is) = whole_word a first in
+        let (_, is_b, b_is) = whole_word b second in
+        ((rw is_a, (rw is_b, (refl, tt))),
+          λ _ (clear, junk, same). ((_, rw (is_a, is_b, a_is (junk 1), b_is (junk 2)) at same),
+            λ _ _ listed found. elim listed [
+              | inl is ↦ grind_qf only (rw (rw is at found) at clear)
+              | inr (inl is) ↦ grind_qf only (rw (rw is at found) at clear)
+              | inr (inr never) ↦ absurd never
+            ]))
+    are_sent [ a, b, c ] _ (first, (second, (third, _))) =
+        let (_, is_a, a_is) = whole_word a first in
+        let (_, is_b, b_is) = whole_word b second in
+        let (_, is_c, c_is) = whole_word c third in
+        ((rw is_a, (rw is_b, (rw is_c, tt))),
+          λ _ (clear, junk, same). (([],
+              rw (is_a, is_b, is_c, a_is (junk 1), b_is (junk 2), c_is (junk 3)) at same),
+            λ _ _ listed found. elim listed [
+              | inl is ↦ grind_qf only (rw (rw is at found) at clear)
+              | inr (inl is) ↦ grind_qf only (rw (rw is at found) at clear)
+              | inr (inr (inl is)) ↦ grind_qf only (rw (rw is at found) at clear)
+              | inr (inr (inr never)) ↦ absurd never
+            ]))
+    are_sent (_ ∷ _ ∷ _ ∷ _ ∷ _) never _ = absurd (omega only never)
+
+  mod _ (now : MirState) (regs : Regs) (bytes : Bytes) where
+    pub inputs_are_whole : (words : List ℕ) (values : List Value)
+        → AreInputs it now words values regs bytes
+        → AreWhole (by_width it) (in_full it words) regs × (length values ≡ length words)
+    inputs_are_whole [] [] _ = (tt, refl)
+    inputs_are_whole (first ∷ words) (own ∷ values) (input, rest) =
+        let (whole, count) = inputs_are_whole words values rest in
+        (((input_number it now regs first own input).1, whole), ap suc count)
+    inputs_are_whole _ _ never = absurd never
+
+  -- The operation at this position takes the words.
+  pub record IsAccess (position : ℕ) (words : List ℕ) (which size : ℕ) : Type 0 where
+    pub op : Op
+    pub found : get_elem? it.program.ops position ≡ some op
+    pub kind : (op.kind ≡ Kind.Atomic) × (op.x ≡ which) × (op.width ≡ size) × (op.class ≡ 8)
+    pub operands : (op.a ≡ get_or words 0 0) × (op.b ≡ get_or words 1 0) × (op.c ≡ get_or words 2 0)
+    pub is_valid : (is_width size ≡ true) × (which ≤ 4)
+
+  mod _ (made : Made) {words : List ℕ} {which size : ℕ}
+      (access : IsAccess made.position words which size) where
+    abbrev number : ℕ
+    number = atomic_call which size
+
+    pub is_action : (callee_at (by_width it) number).action ≡ atomic (atomic_of which) size
+    is_action =
+        let parts : (number % 4 ≡ 3)
+            × (number / 4 ≡ which + 8 * size)
+            × ((which + 8 * size) % 8 ≡ which)
+            × ((which + 8 * size) / 8 ≡ size) =
+          omega only access.is_valid.1 in
+        rw (it.is_running.has_names, parts.0, parts.1, parts.2, parts.3)
+
+    abbrev pub found_in : (results : List ℕ) → Word
+    found_in results =
+        cond (eqb which 1) unknown (low_part size (plain (get_or results 0 0)) unknown)
+
+    abbrev pub HasResult : List ℕ → Regs → Type 0
+    HasResult results new =
+        word it.program it.placement new.state made.position ≡ some (found_in results)
+
+    pub is_call :
+        length words ≤ 3
+        → IsCall
+            (reader_of it)
+            (taken_of made)
+            (some made.position)
+            (some (suc made.position))
+            number
+            (AreWhole (by_width it) (in_full it words))
+            (λ regs sent.
+              SendsFirst (by_width it) (in_full it words) regs sent × AreUnmarked it words regs)
+            λ _ results new. HasResult results new
+    is_call few =
+        let (kind, x, wide, class) = access.kind in
+        let same = op_found it.program made.position access.op access.found in
+        let side : is_as it.program it.placement false made.position ≡ true =
+          rw (same, class) (grind_qf only) in
+        call_less _ _ _ (λ _ has. has) (λ _ _ sent. sent) (λ _ _ _ _ (_, got). rw side got)
+          (line_is_call it (taken_of made)
+            (line_less it _ _ _ (λ regs whole. (are_sent regs words few whole).0)
+              (λ regs sent whole. (are_sent regs words few whole).1 sent) (λ _ _ _ got. got)
+              (rw (x, wide, access.operands.0, access.operands.1, access.operands.2) at
+                (atomic_is_line it made.position access.op (access.found, kind)
+                  (rw (x, wide, class) (grind_qf only access.is_valid)))))
+            (omega only, λ loop. cc only (rw same at loop, kind)))
+
+    gets_any : (old : Regs) (results : List ℕ) (new : Regs)
+        → HasResult results new
+        → GetsAny (by_width it) (made.position, 0) old results new
+    gets_any _ results _ has = rw has (omega only (settled-lt 0 (found_in results) 0))
+
+    pub low_result : (results : List ℕ) (new : Regs)
+        → eqb which 1 ≡ false
+        → HasResult results new
+        → Meaning.number it.program it.placement new.state size made.position
+          ≡ some (get_or results 0 0 % 256 ^ size)
+    low_result results _ reads has =
+        let n = get_or results 0 0 in
+        rw (has, reads)
+          (number_spelled size n (low_part size (plain n) unknown) λ i inside.
+            let early : ltb i size ≡ true = grind_qf only inside in rw early (plain_byte n i none))
+
+    gets_low :
+        eqb which 1 ≡ false
+        → (old : Regs) (results : List ℕ) (new : Regs) → HasResult results new
+        → GetsLow (by_width it) size (made.position, size) old results new
+    gets_low reads _ results new has =
+        let n = get_or results 0 0 in
+        let small : n % 256 ^ size < 2 ^ 64 = grind_qf only access.is_valid.0 in
+        rw (low_result results new reads has) (mod-mod n (256 ^ size), small)
+
+  mod _ (made : Made) (known : Known) (now : MirState) (words : List ℕ) (values : List Value)
+      (is_made : (made.objects ≤ length it.program.objects) × AreBefore made.position words)
+      (take : TakeWords values) {which size : ℕ}
+      (access : IsAccess made.position words which size) where
+    accesses : (name : Intrinsic) (count : ℕ) (Got : Receiving (by_width it))
+        → is_access name ≡ true
+        → AnswersOnly
+            (fits_in it.context.declarations count)
+            (intrinsic_action it.context name values)
+        → ((old : Regs) (results : List ℕ) (new : Regs)
+            → HasResult made access results new
+            → Got old results new)
+        → (IsInLine
+              (by_width it)
+              (taken_of made)
+              (some made.position)
+              (some (suc made.position))
+              (atomic_call which size)
+              (in_full it words)
+              Got
+            → Operates
+                (by_width it)
+                (taken_of made)
+                (some made.position)
+                (some (suc made.position))
+                known now
+                (run_action (intrinsic_action it.context name values))
+                (λ regs _. Any.AreInputs (by_width it) now regs (in_full it words) values)
+                (made.position, count))
+        → Acts it made
+            (some (suc made.position))
+            known now
+            (intrinsic_action it.context name values)
+            (AreInputs it now words values)
+            made.position
+    accesses name count _ is answers gets operates =
+        acts_learning it (eqb (length values) (length words))
+          (λ regs bytes inputs.
+            grind_qf only (inputs_are_whole now regs bytes words values inputs).1)
+          λ counted.
+            either (leb (length words) 3)
+              (λ few.
+                let calls = is_call made access (grind_qf only few) in
+                acts_if_shared it words values is_made take calls
+                  (λ regs bytes inputs. (inputs_are_whole now regs bytes words values inputs).0)
+                  (λ _ _ sent. sent.1)
+                  λ shared. acts_by_narrowing it words values is_made take count shared answers (
+                    operates (
+                      call_less _ _ _ (λ _ has. has) (λ _ _ sent. sent.0)
+                        (λ old results new _. gets old results new) (call_by_width calls))))
+              λ many.
+                rw (takes_few it.context name values is (grind_qf only (counted, many)))
+                  (acts_faulting it)
+
+    mod _ (order : Ordering) (ty : Ty) (has_size : HasSize it.context ty size) where
+      pub loads :
+          which ≡ 0
+          → Acts it made
+              (some (suc made.position))
+              known now
+              (intrinsic_action it.context (Intrinsic.atomic_load order ty) values)
+              (AreInputs it now words values)
+              made.position
+      loads is =
+          accesses (Intrinsic.atomic_load order ty) size _ refl
+            (loads_old it.context (is_for_x86 (reader_of it)) order ty size has_size values)
+            (gets_low made access (rw is))
+            (load_operates ty size _ has_size order _ _ values (is_action made access ∙ rw is))
+
+      pub swaps :
+          which ≡ 2
+          → Acts it made
+              (some (suc made.position))
+              known now
+              (intrinsic_action it.context (Intrinsic.swap order ty) values)
+              (AreInputs it now words values)
+              made.position
+      swaps is =
+          accesses (Intrinsic.swap order ty) size _ refl
+            (swaps_old it.context (is_for_x86 (reader_of it)) order ty size has_size values)
+            (gets_low made access (rw is))
+            (swap_operates ty size _ has_size order _ _ values (is_action made access ∙ rw is))
+
+      pub exchanges :
+          which ≡ 4
+          → Acts it made
+              (some (suc made.position))
+              known now
+              (intrinsic_action it.context (Intrinsic.compare_exchange order ty) values)
+              (AreInputs it now words values)
+              made.position
+      exchanges is =
+          accesses (Intrinsic.compare_exchange order ty) size _ refl
+            (exchanges_old it.context (is_for_x86 (reader_of it)) order ty size has_size values)
+            (gets_low made access (rw is))
+            (compare_exchange_operates ty size _ has_size order _ _ values
+              (is_action made access ∙ rw is))
+
+      pub fetches :
+          which ≡ 3
+          → Acts it made
+              (some (suc made.position))
+              known now
+              (intrinsic_action it.context (Intrinsic.fetch (add wrapping) order ty) values)
+              (AreInputs it now words values)
+              made.position
+      fetches is =
+          accesses (Intrinsic.fetch (add wrapping) order ty) size _ refl
+            (fetches_old it.context (is_for_x86 (reader_of it)) order ty size has_size values)
+            (gets_low made access (rw is)) (by (in_full it words) values)
+        where
+          by : (operands : List (ℕ × ℕ)) (own : List Value)
+              → IsInLine
+                  (by_width it)
+                  (taken_of made)
+                  (some made.position)
+                  (some (suc made.position))
+                  (atomic_call which size)
+                  operands
+                  (GetsLow (by_width it) size (made.position, size))
+              → Operates
+                  (by_width it)
+                  (taken_of made)
+                  (some made.position)
+                  (some (suc made.position))
+                  known now
+                  (run_action
+                    (intrinsic_action it.context (Intrinsic.fetch (add wrapping) order ty) own))
+                  (λ regs _. Any.AreInputs (by_width it) now regs operands own)
+                  (made.position, size)
+          by [ address, source ] own in_line =
+              fetch_add_operates order ty size _ address source _ own has_size
+                (is_action made access ∙ rw is) in_line
+          by [] [ ptr _, _ ] _ = never_given λ _ _ given. given
+          by [ _ ] [ ptr _, _ ] _ = never_given λ _ _ given. given.1
+          by (_ ∷ _ ∷ _ ∷ _) [ ptr _, _ ] _ = never_given λ _ _ given. given.1.1
+          by _ _ _ = faults
+
+    mod _ (ty : Ty) (has_size : HasSize it.context ty size) where
+      pub releases :
+          which ≡ 1
+          → Acts it made
+              (some (suc made.position))
+              known now
+              (intrinsic_action it.context (Intrinsic.atomic_store acquire_release ty) values)
+              (AreInputs it now words values)
+              made.position
+      releases is =
+          accesses (Intrinsic.atomic_store acquire_release ty) 0 _ refl
+            (stores_unit it.context (is_for_x86 (reader_of it)) acquire_release ty values)
+            (gets_any made access)
+            (release_store_operates ty size _ has_size _ _ values (is_action made access ∙ rw is))
+
+      pub stores :
+          which ≡ 2
+          → Acts it made
+              (some (suc made.position))
+              known now
+              (intrinsic_action it.context (Intrinsic.atomic_store seq_cst ty) values)
+              (AreInputs it now words values)
+              made.position
+      stores is =
+          accesses (Intrinsic.atomic_store seq_cst ty) 0 _ refl
+            (stores_unit it.context (is_for_x86 (reader_of it)) seq_cst ty values)
+            (gets_any made access)
+            (ordered_store_operates ty size _ has_size _ _ values (is_action made access ∙ rw is))

@@ -1,0 +1,216 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calls that take no instruction of their own.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Rattle.assembler.specs.Machine use wrap
+from Rattle.o3_interface.specs.Boundary use HasWaited, IsAfter, IsReadyFor
+from Rattle.o3_interface.specs.Frame use CpuOf, processor_of
+from Rattle.o3_interface.specs.Lowered use GoesOn, IsFrom, MirState, Points, Soon, beside, mir_of
+from Rattle.o3_interface.specs.Names use Action, barrier, is_jump, thread_offset
+from Rattle.o3_refinement.specs.Lemmas.Traps use only_jumps_stop
+from Rattle.o3_rules.specs.Lemmas.Machine.Passing use agrees_when_shown, passed
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use synced
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Agrees, Ends, Goes, IsLaidOut, Passed, Public, setting
+from Rattle.o3_tracking.specs.Tracks use Halts
+from Rattle.wide_run.specs.Run use AreWords, Bytes, Junk, call
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use Frame, frames_after
+from RattleFunction.Operations use Finds, finds_exposed, finds_thread_local
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Frame use Slots, grows_reflexive
+from RattleFunction.Simulation use Reaches, State
+from RattleLanguage.Value use Pointer, Provenance
+from RattleMachine.Thread use Thread
+from std.Bool use Bool, false, false≢true, or-false, or-true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+keeps_frames : {it : Setting} {thread : Thread} {address : ℕ} {next : Pointer → Thread}
+    → Finds it thread address next
+    → (frames : List Frame) → frames_after thread frames ≡ frames
+keeps_frames finds_exposed _ = refl
+keeps_frames (finds_thread_local _) _ = refl
+
+mod _ (this : Activation) (number : ℕ) (words results : List ℕ)
+    (kind : (((this.scene.names.callee number).action ≡ barrier) × (results ≡ []))
+      ⊎ (((this.scene.names.callee number).action ≡ thread_offset)
+          × (results ≡ [ wrap (setting this).thread_pointer ]))) where
+  is_no_jump : is_jump (this.scene.names.callee number).action ≡ false
+  is_no_jump = elim kind [ inl it ↦ ap is_jump it.0 | inr it ↦ ap is_jump it.0 ]
+
+  is_ready : (readable : ℕ → Bool) (bytes : Bytes)
+      → IsReadyFor this.frame
+          (this.scene.names.callee number)
+          words
+          (this.scene.names.callee number).action
+          readable bytes
+  is_ready readable bytes =
+      let Ready : Action → Type 0 = λ action.
+        IsReadyFor this.frame (this.scene.names.callee number) words action readable bytes in
+      elim kind [ inl it ↦ subst⁻¹ Ready it.0 tt | inr it ↦ subst⁻¹ Ready it.0 tt ]
+
+  are_small : AreWords results
+  are_small = elim kind [
+    | inl it ↦ rw it.1 λ _. omega
+    | inr it ↦ rw it.1 (elim [ zero ↦ omega only | suc _ ↦ omega ])
+  ]
+
+  is_after : (before after : CpuOf this.scene)
+      → HasWaited this.frame (this.scene.names.callee number) words before results after results
+      → IsAfter this.frame
+          (this.scene.names.callee number)
+          words before results after
+          (this.scene.names.callee number).action
+  is_after before after waited =
+      let After = IsAfter this.frame (this.scene.names.callee number) words before results after in
+      elim kind [
+        | inl it ↦ subst⁻¹ After it.0 (record {
+          has_results = it.1;
+          same_registers = waited.same_registers;
+          keeps_frame = waited.keeps_frame;
+        })
+        | inr it ↦ subst⁻¹ After it.0 (record {
+          has_results = it.1;
+          same_registers = waited.same_registers;
+          keeps_frame = waited.keeps_frame;
+        })
+      ]
+
+mod _ (this : Activation) {points : Points this.mid} {mir : Bool} {now : MirState} {bytes : Bytes}
+    {slots : Slots} {number : ℕ} {words : List ℕ} {next : List ℕ → Junk → this.mid.S} where
+  -- A thread local, or a cast from an integer to a pointer.
+  pub by_finding : (address : ℕ) (onward : Pointer → Thread) (results : List ℕ)
+      → Finds (setting this) now.thread address onward
+      → (((this.scene.names.callee number).action ≡ barrier) × (results ≡ []))
+        ⊎ (((this.scene.names.callee number).action ≡ thread_offset)
+            × (results ≡ [ wrap (setting this).thread_pointer ]))
+      → IsLaidOut this slots now
+      → Agrees this now bytes
+      → ((provenance : Provenance) (later : MirState) (new : Bytes)
+          → later.thread ≡ onward (record { address = address; provenance = provenance })
+          → Public this later provenance
+          → Passed this slots (λ _. false) now bytes later new
+          → Goes this points true true later (IsFrom (next results) new))
+      → Ends this points mir now bytes (call number words next)
+  by_finding address onward results finds kind laid_out agrees rest =
+      let Back : List ℕ → State (processor_of this.scene) → Type 0 = λ given later.
+        (given ≡ results)
+        × (provenance : Provenance) × (later.thread ≡ onward
+              (record { address = address; provenance = provenance }))
+        × Public this (mir_of this.scene later) provenance
+        × Passed this slots (λ _. false) now bytes (mir_of this.scene later) later.cpu.bytes in
+      Halts.calls true (λ ready. ready ≡ now) Back
+        (λ jumps. absurd (false≢true (sym (is_no_jump this number words results kind) ∙ jumps)))
+        (λ _ _ _. Reaches.arrives (refl, (refl, laid_out.spills_are_private,
+          is_ready this number words results kind _ bytes)))
+        (λ _ cpu count same at_call.
+          subst⁻¹
+            (λ ready.
+              Soon this.scene (GoesOn this.frame number words Back ready cpu true)
+                (beside this.scene ready cpu count))
+            same
+            (Reaches.assumes λ valid.
+              Reaches.by_finding finds (agrees_when_shown this laid_out agrees cpu.bytes at_call.0)
+                λ later provenance synchronized is_public.
+                  let it = synced synchronized in
+                  let thread = onward (record { address = address; provenance = provenance }) in
+                  let last = record (mir_of this.scene later) {
+                    thread = thread;
+                    frames = frames_after later.thread later.frames;
+                    steps = suc later.steps;
+                  } in
+                  let has_passed =
+                    passed this laid_out agrees cpu.bytes at_call.0 last later.cpu.bytes (λ _. true)
+                      (λ _. false) valid.0 it.is_valid.0 it.is_valid.2 it.becomes it.grown
+                      it.in_sync
+                      (ap (λ waiting. frames_after waiting later.frames) it.thread
+                        ∙ keeps_frames finds later.frames
+                        ∙ it.frames)
+                      (λ _ _ _ _. refl) λ _ never. absurd (false≢true never) in
+                  Reaches.arrives (
+                    inl (λ _. omega only it.steps, (results,
+                      are_small this number words results kind,
+                      is_after this number words results kind cpu later.cpu (record {
+                        has_results = refl;
+                        same_registers = it.registers;
+                        keeps_frame = λ at _ spilled.
+                            it.becomes.same_private_bytes at refl
+                              (laid_out.spills_are_private at spilled);
+                      }),
+                      has_passed.is_laid_out.spills_are_private, (refl, provenance, refl, is_public,
+                      has_passed))))))
+        (λ _ _ _ _ stopped.
+          absurd (only_jumps_stop stopped (is_no_jump this number words results kind)))
+        λ got later (is_given, provenance, thread, is_public, has_passed).
+          subst⁻¹
+            (λ moved.
+              Goes this points moved true (mir_of this.scene later)
+                (IsFrom (next got) later.cpu.bytes))
+            (or-true mir)
+            (subst⁻¹
+              (λ given.
+                Goes this points true true (mir_of this.scene later)
+                  (IsFrom (next given) later.cpu.bytes))
+              is_given
+              (rest provenance (mir_of this.scene later) later.cpu.bytes thread is_public
+                has_passed))
+
+  -- MIR stands still.
+  pub by_pausing : (results : List ℕ)
+      → (((this.scene.names.callee number).action ≡ barrier) × (results ≡ []))
+        ⊎ (((this.scene.names.callee number).action ≡ thread_offset)
+            × (results ≡ [ wrap (setting this).thread_pointer ]))
+      → IsLaidOut this slots now
+      → Agrees this now bytes
+      → ((new : Bytes)
+          → Passed this slots (λ _. false) now bytes now new
+          → Goes this points mir true now (IsFrom (next results) new))
+      → Ends this points mir now bytes (call number words next)
+  by_pausing results kind laid_out agrees rest =
+      let Back : List ℕ → State (processor_of this.scene) → Type 0 = λ given later.
+        (given ≡ results)
+        × (mir_of this.scene later ≡ now)
+        × Passed this slots (λ _. false) now bytes now later.cpu.bytes in
+      Halts.calls false (λ ready. ready ≡ now) Back
+        (λ jumps. absurd (false≢true (sym (is_no_jump this number words results kind) ∙ jumps)))
+        (λ _ _ _. Reaches.arrives (refl, (refl, laid_out.spills_are_private,
+          is_ready this number words results kind _ bytes)))
+        (λ _ cpu count same at_call.
+          subst⁻¹
+            (λ ready.
+              Soon this.scene (GoesOn this.frame number words Back ready cpu false)
+                (beside this.scene ready cpu count))
+            same
+            (Reaches.assumes λ valid. Reaches.arrives (
+              inl (λ never. absurd (false≢true never), (results,
+                are_small this number words results kind,
+                is_after this number words results kind cpu cpu (record {
+                  has_results = refl;
+                  same_registers = refl;
+                  keeps_frame = λ _ _ _. refl;
+                }),
+                laid_out.spills_are_private, (refl, refl,
+                passed this laid_out agrees cpu.bytes at_call.0 now cpu.bytes (λ _. true)
+                  (λ _. false) valid.0 valid.0 valid.2
+                  (record {
+                    same_addresses = (grows_reflexive {setting = setting this}).keeps;
+                    same_stack_blocks = λ _. refl;
+                    same_private_bytes = λ _ _ _. refl;
+                  })
+                  no_updates (agrees_when_shown this laid_out agrees cpu.bytes at_call.0) refl
+                  (λ _ _ _ _. refl) λ _ never. absurd (false≢true never)))))))
+        (λ _ _ _ _ stopped.
+          absurd (only_jumps_stop stopped (is_no_jump this number words results kind)))
+        λ given later (is_given, same, has_passed).
+          subst⁻¹
+            (λ moved.
+              Goes this points moved true (mir_of this.scene later)
+                (IsFrom (next given) later.cpu.bytes))
+            (or-false mir)
+            (subst⁻¹ (λ it. Goes this points mir true it (IsFrom (next given) later.cpu.bytes)) same
+              (subst⁻¹ (λ it. Goes this points mir true now (IsFrom (next it) later.cpu.bytes))
+                is_given (rest later.cpu.bytes has_passed)))

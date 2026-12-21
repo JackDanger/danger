@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What keeps the indices of the pass's tables in bounds. The pass is a search, so these are bounds
+-- and no more.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.register_alloc.specs.TheConstants use
+    clusters-CLUSTERS as CLUSTERS, order-POINTS as POINTS, vregs-MAX_VREGS as MAX_VREGS,
+    vregs-RANGES as RANGES
+from Rattle.register_alloc.types use
+    Scratch, assign-SlotEnds as SlotEnds, operands-Operand as Operand,
+    operands-Operands as Operands, order-Link as Link, rewrite-RewriteCx as Cx,
+    vregs-Assignment as Assignment, vregs-Kind as Kind, vregs-LiveRange as LiveRange,
+    vregs-Origin as Origin, vregs-VReg as VReg, vregs-VRegs as VRegs, vregs-Walk as Walk
+from Rattle.wide_low.specs.Func use Func
+from Rattle.wide_low.specs.Grown use IsOpen, Sized
+from Rattle.wide_low.specs.TheConstants use BLOCKS
+from native.List use get_or, length
+from std.Bool use false
+from std.List use List
+from std.Option use Option
+from std.Path use ◌≡◌
+
+abbrev pub Linked : ℕ → Link → Type 0
+Linked n Link.End = Unit {0}
+Linked n (Link.To r) = r < n
+
+abbrev pub OriginOk : ℕ → Origin → Type 0
+OriginOk n Origin.LiveIn = Unit {0}
+OriginOk n (Origin.Copy x) = x.id < n
+OriginOk n Origin.Removable = Unit {0}
+OriginOk n Origin.Computed = Unit {0}
+
+abbrev pub RangeOk : VRegs → LiveRange → Type 0
+RangeOk v x = (x.end ≤ POINTS) × Linked v.nranges x.next × OriginOk v.count x.origin
+
+-- The default that a read of a row gives.
+abbrev pub no_range : LiveRange
+no_range = record { start = 0; end = 0; origin = Origin.LiveIn; next = Link.End }
+
+-- Each row in use names only rows in use.
+pub record Ranged (v : VRegs) : Type 0 where
+  pub gprs : v.gprs ≤ v.count
+  pub first : v.files.first ≤ 32
+  pub count : v.count ≤ MAX_VREGS
+  pub nranges : v.nranges ≤ RANGES
+  pub bundles : (i : ℕ) → i < v.count → (get_or v.bundles i (record { id = 0 })).id < v.count
+  pub firsts : (i : ℕ) → i < v.count → Linked v.nranges (get_or v.firsts i Link.End)
+  pub lasts : (i : ℕ) → i < v.count → get_or v.lasts i 0 < RANGES
+  pub ranges : (r : ℕ) → r < v.nranges → RangeOk v (get_or v.ranges r no_range)
+
+-- What a change to the ranges keeps. A new row keeps what the old rows said.
+abbrev pub Kept : VRegs → VRegs → Type 0
+Kept v v' = (v'.gprs ≡ v.gprs) × (v'.count ≡ v.count) × (v.nranges ≤ v'.nranges)
+
+abbrev pub Same : VRegs → VRegs → Type 0
+Same v v' = (v'.gprs ≡ v.gprs) × (v'.count ≡ v.count) × (v'.nranges ≡ v.nranges)
+
+abbrev pub no_operand : Operand
+no_operand = record { bundle = record { id = 0 }; reads = false; writes = false; folds = false }
+
+abbrev pub KindOk : VRegs → Kind → Type 0
+KindOk v (Kind.Physical bit) = bit < 64
+KindOk v (Kind.Virtual x) = x.id < v.count
+KindOk v Kind.Stack = Unit {0}
+
+-- Of a register in a class of virtual ones numbered from id on.
+abbrev pub NumberedOk : Kind → ℕ → ℕ → Type 0
+NumberedOk (Kind.Physical bit) id registers = bit < 64
+NumberedOk (Kind.Virtual x) id registers = x.id < id + registers
+NumberedOk Kind.Stack id registers = Unit {0}
+
+abbrev pub WalkOk : VRegs → Walk → Type 0
+WalkOk v w = Linked v.nranges w.at
+
+-- Each row of the table of operands is of a register that exists.
+pub record Listed (n : ℕ) (os : Operands) : Type 0 where
+  pub len : os.len ≤ 4
+  pub rows : (k : ℕ) → k < os.len → (get_or os.rows k no_operand).bundle.id < n
+
+-- What `row` leaves: `r` is a row of the table, and the bundle's own if it was added.
+abbrev pub RowAdded : Operands → Operands → VReg → ℕ → Type 0
+RowAdded os os' b r =
+    (r < 4) × (r < os'.len) × (os'.len ≤ 4) × ((n : ℕ) → Listed n os → b.id < n → Listed n os')
+
+-- No cost has passed `limit`.
+abbrev pub Costed : ℕ → VRegs → Type 0
+Costed limit v = (i : ℕ) → i < v.count → get_or v.spill_costs i 0 ≤ limit
+
+-- Each cost has grown by at most `by`.
+abbrev pub CostsGrew : VRegs → VRegs → ℕ → Type 0
+CostsGrew v v' by = (n : ℕ) → Costed n v → Costed (n + by) v'
+
+abbrev pub AssignedOk : Assignment → Type 0
+AssignedOk (Assignment.Reg bit) = bit < 64
+AssignedOk Assignment.Spilled = Unit {0}
+AssignedOk (Assignment.Slot n) = Unit {0}
+
+-- The ends of the slots after a turn of 32 from `base`.
+abbrev pub EndsIn : SlotEnds → SlotEnds → Type 0
+EndsIn base ends = (ends.gprs ≤ base.gprs + 32) × (ends.xmms ≤ base.xmms + 32)
+
+-- A range in hand is one of the table's.
+abbrev pub StepOk : VRegs → Option LiveRange → Type 0
+StepOk v (Option.some x) = RangeOk v x
+StepOk v Option.none = Unit {0}
+
+abbrev pub alive : Option LiveRange → ℕ
+alive (Option.some x) = 1
+alive Option.none = 0
+
+-- What a rewrite keeps of its context.
+abbrev pub CxOk : {O C : Type 0} → VRegs → Func O C → List ℕ → Type 0
+CxOk v out reserved = Ranged v × Sized out × (length reserved ≡ POINTS)
+
+-- The same within a block, whose rows are being written.
+abbrev pub InBlock : {M O C : Type 0} → Cx M O C → Type 0
+InBlock c =
+    Ranged c.vregs.now
+    × Sized c.out.old
+    × (length c.reserved.old ≡ POINTS)
+    × ((c.block.id < BLOCKS) × IsOpen c.out.old c.block.id)
+
+-- The table of bundles and what the context has borrowed are the same.
+abbrev pub SameLoans : {M O C : Type 0} → Cx M O C → Cx M O C → Type 0
+SameLoans c c' =
+    (c'.vregs.now ≡ c.vregs.now)
+    × (c'.out.new ≡ c.out.new)
+    × (c'.reserved.new ≡ c.reserved.new)
+    × (c'.fixed.new ≡ c.fixed.new)
+
+-- A step within one instruction.
+abbrev pub Stepped : {M O C : Type 0} → Cx M O C → Cx M O C → Type 0
+Stepped c c' = InBlock c' × (c'.point ≡ c.point) × SameLoans c c'
+
+-- the table of the scratch that the pass lends as a slice has its length
+abbrev pub ScratchSized : Scratch → Type 0
+ScratchSized s = length s.reserved ≡ POINTS
+
+-- a row of the table of clusters
+abbrev pub IsRow : Option ℕ → Type 0
+IsRow Option.none = Unit {0}
+IsRow (Option.some row) = row < CLUSTERS

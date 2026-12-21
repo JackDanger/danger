@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instructions that an executable may run, and what those of AVX-512 need of the host.
+-- This file is trusted, unlike the rest of the crate.
+--
+-- The model's claim leaves out a nested `enter`, some masked accesses and some system instructions.
+-- A file that ran one could do anything on a real machine.
+
+from RattleLanguage.Options use is_some
+from X86.Base.Size use Size, Size16Down
+from X86.Config.Feature use
+    Feature, avx512bw, avx512cd, avx512dq, avx512f, avx512vbmi, avx512vbmi2, avx512vnni,
+    avx512vpopcntdq
+from X86.Insn.ExecUnit use ExecUnit, Instr-unit
+from X86.Syntax.General use FarInstr, Sign, StackInstr
+from X86.Syntax.Instr use Instr
+from X86.Syntax.LaneSize use IeeePrecision-precision
+from X86.Syntax.Operand use
+    Encoding, FloatSource, Length, MaskOperands, Masking, OrMmx, Packed, Rounding, Unary, Unmasked,
+    VecDest, VecForm, VecMem, VecSource
+from X86.Syntax.Simd use
+    Conversion, FloatUnaryOp, IeeePrecision, MaskMove, Opmask, PackedUnaryOp, Precision, Shifted,
+    SimdCompare, SimdConvert, SimdFloat, SimdInt, SimdMath, SimdMove, SimdShuffle
+from X86.Syntax.System use StateInstr
+from X86User.Machine.UserConfig use Supports, UserConfig
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub is_masked : SimdMove → Bool
+is_masked (SimdMove.maskmovdqu _ _ _ _ _) = true
+is_masked (SimdMove.vmaskmovLoad _ _ _ _ _) = true
+is_masked (SimdMove.vmaskmovStore _ _ _ _ _) = true
+is_masked _ = false
+
+abbrev pub is_ordinary_family : Instr → Bool
+is_ordinary_family (Instr.stack (StackInstr.enter _ _ _)) = false
+is_ordinary_family (Instr.far FarInstr.syscall) = true
+is_ordinary_family (Instr.far FarInstr.int3) = true
+is_ordinary_family (Instr.simdMove it) = not (is_masked it)
+is_ordinary_family (Instr.state StateInstr.vzeroupper) = true
+is_ordinary_family (Instr.move _) = true
+is_ordinary_family (Instr.exchange _) = true
+is_ordinary_family (Instr.stack _) = true
+is_ordinary_family (Instr.arithmetic _) = true
+is_ordinary_family (Instr.shift _) = true
+is_ordinary_family (Instr.bitOps _) = true
+is_ordinary_family (Instr.branch _) = true
+is_ordinary_family (Instr.string _) = true
+is_ordinary_family (Instr.cache _) = true
+is_ordinary_family (Instr.simdInt _) = true
+is_ordinary_family (Instr.simdCompare _) = true
+is_ordinary_family (Instr.simdShuffle _) = true
+is_ordinary_family (Instr.simdFloat _) = true
+is_ordinary_family (Instr.simdMath _) = true
+is_ordinary_family (Instr.simdConvert _) = true
+is_ordinary_family (Instr.crypto _) = true
+is_ordinary_family _ = false
+
+-- This leaves out gathers and AVX-512, which have masks too.
+abbrev pub is_ordinary_unit : ExecUnit → Bool
+is_ordinary_unit ExecUnit.general = true
+is_ordinary_unit (ExecUnit.simd Encoding.legacy) = true
+is_ordinary_unit (ExecUnit.simd Encoding.vex) = true
+is_ordinary_unit _ = false
+
+-- ## AVX-512
+
+abbrev pub is_unmasked : Packed VecMem → Bool
+is_unmasked (Packed.evex Length.v512 Masking.none _ _ _) = true
+is_unmasked _ = false
+
+abbrev pub is_unmasked_unary : Unary VecMem → Bool
+is_unmasked_unary (Unary.evex Length.v512 Masking.none _ _) = true
+is_unmasked_unary _ = false
+
+abbrev pub is_whole : VecSource → Bool
+is_whole (VecSource.broadcast _) = false
+is_whole _ = true
+
+abbrev pub is_plain_pair : Packed VecSource → Bool
+is_plain_pair (Packed.evex Length.v512 Masking.none _ _ last) = is_whole last
+is_plain_pair _ = false
+
+abbrev pub is_plain_single : Unary VecSource → Bool
+is_plain_single (Unary.evex Length.v512 Masking.none _ last) = is_whole last
+is_plain_single _ = false
+
+abbrev pub is_in_registers : VecDest → Bool
+is_in_registers (VecDest.reg (VecForm.evex Length.v512 _) _ _) = true
+is_in_registers _ = false
+
+abbrev pub is_plain_move : SimdMove → Bool
+is_plain_move (SimdMove.mov _ _ (VecForm.evex Length.v512 Masking.none) _ _) = true
+is_plain_move (SimdMove.movStore _ _ (VecForm.evex Length.v512 none) _ _) = true
+is_plain_move (SimdMove.vinsert _ _ it _) = is_unmasked it
+is_plain_move (SimdMove.vextract _ _ it _) = is_in_registers it
+is_plain_move (SimdMove.widen _ _ it) = is_unmasked_unary it
+is_plain_move (SimdMove.narrow _ _ it) = is_in_registers it
+is_plain_move _ = false
+
+abbrev pub is_plain_arithmetic : SimdInt → Bool
+is_plain_arithmetic (SimdInt.binary _ _ (OrMmx.vec it)) = is_plain_pair it
+is_plain_arithmetic (SimdInt.floatLogic _ _ it) = is_plain_pair it
+is_plain_arithmetic (SimdInt.unary PackedUnaryOp.vplzcnt _ (OrMmx.vec it)) = is_plain_single it
+is_plain_arithmetic (SimdInt.unary PackedUnaryOp.vpopcnt Size.b32 (OrMmx.vec it)) =
+    is_plain_single it
+is_plain_arithmetic (SimdInt.unary PackedUnaryOp.vpopcnt Size.b64 (OrMmx.vec it)) =
+    is_plain_single it
+is_plain_arithmetic (SimdInt.shiftImm _ _ (Shifted.evex Length.v512 Masking.none _ last) _) =
+    is_whole last
+is_plain_arithmetic (SimdInt.pmadd _ (OrMmx.vec it)) = is_unmasked it
+is_plain_arithmetic (SimdInt.psadbw (OrMmx.vec (Unmasked.evex Length.v512 _ _ _))) = true
+is_plain_arithmetic (SimdInt.vpdp Size16Down.b8 Sign.unsigned Sign.signed _ it) = is_plain_pair it
+is_plain_arithmetic (SimdInt.vpternlog _ it _) = is_plain_pair it
+is_plain_arithmetic _ = false
+
+abbrev pub is_plain_shuffle : SimdShuffle → Bool
+is_plain_shuffle (SimdShuffle.pack _ _ (OrMmx.vec it)) = is_plain_pair it
+is_plain_shuffle (SimdShuffle.unpck _ _ (OrMmx.vec it)) = is_plain_pair it
+is_plain_shuffle (SimdShuffle.pshufb (OrMmx.vec it)) = is_unmasked it
+is_plain_shuffle (SimdShuffle.palignr (OrMmx.vec it) _) = is_unmasked it
+is_plain_shuffle (SimdShuffle.shuffle _ (OrMmx.vec it) _) = is_plain_single it
+is_plain_shuffle (SimdShuffle.vshuf _ it _) = is_plain_pair it
+is_plain_shuffle (SimdShuffle.vperm _ _ it) = is_plain_pair it
+is_plain_shuffle (SimdShuffle.valign _ it _) = is_plain_pair it
+is_plain_shuffle (SimdShuffle.vblendm _ (Packed.evex Length.v512 _ _ _ (VecSource.reg _))) = true
+is_plain_shuffle (SimdShuffle.vbroadcast _ it) = is_unmasked_unary it
+is_plain_shuffle (SimdShuffle.vpbroadcastGpr _ Length.v512 Masking.none _ _) = true
+is_plain_shuffle (SimdShuffle.vbroadcastBlock _ _ (VecForm.evex Length.v512 Masking.none) _ _) =
+    true
+is_plain_shuffle (SimdShuffle.vcompress _ it) = is_in_registers it
+is_plain_shuffle _ = false
+
+abbrev pub is_plain_test : Length → MaskOperands VecSource → Bool
+is_plain_test Length.v512 it = not (is_some it.mask) && is_whole it.right
+is_plain_test _ _ = false
+
+abbrev pub is_plain_on_masks : Opmask → Bool
+is_plain_on_masks (Opmask.kmov _ (MaskMove.fromGpr _ _)) = true
+is_plain_on_masks (Opmask.kmov _ (MaskMove.toGpr _ _)) = true
+is_plain_on_masks (Opmask.binary _ _ _ _ _) = true
+is_plain_on_masks (Opmask.kshift _ _ _ _ _) = true
+is_plain_on_masks (Opmask.kortest _ _ _) = true
+is_plain_on_masks (Opmask.signsToMask _ Length.v512 _ _) = true
+is_plain_on_masks (Opmask.maskToLanes _ Length.v512 _ _) = true
+is_plain_on_masks _ = false
+
+abbrev pub are_floats : Precision → Length → FloatSource → Bool
+are_floats Precision.half _ _ = false
+are_floats Precision.bfloat16 _ _ = false
+are_floats _ Length.v512 (FloatSource.reg Rounding.mxcsr _) = true
+are_floats _ Length.v512 (FloatSource.mem _) = true
+are_floats _ _ _ = false
+
+abbrev pub is_float_pair : Precision → Packed FloatSource → Bool
+is_float_pair p (Packed.evex length Masking.none _ _ last) = are_floats p length last
+is_float_pair _ _ = false
+
+abbrev pub is_float_single : Precision → Unary FloatSource → Bool
+is_float_single p (Unary.evex length Masking.none _ last) = are_floats p length last
+is_float_single _ _ = false
+
+abbrev pub is_plain_float : SimdFloat → Bool
+is_plain_float (SimdFloat.packed _ p it) = is_float_pair p it
+is_plain_float (SimdFloat.fmaPacked _ _ p it) = is_float_pair p it
+is_plain_float (SimdFloat.sqrtPacked p it) = is_float_single p it
+is_plain_float (SimdFloat.cmpPackedToMask _ p it) =
+    not (is_some it.mask) && are_floats p it.length it.right
+is_plain_float _ = false
+
+abbrev pub is_plain_conversion : Conversion → Unary FloatSource → Bool
+is_plain_conversion (Conversion.float IeeePrecision.half _) _ = false
+is_plain_conversion (Conversion.float _ p) it = is_float_single (IeeePrecision-precision p) it
+is_plain_conversion (Conversion.fromInt _ _ p) it = is_float_single (IeeePrecision-precision p) it
+is_plain_conversion (Conversion.toInt _ p _ _) it = is_float_single (IeeePrecision-precision p) it
+is_plain_conversion _ _ = false
+
+-- No floats of 16 bits, gather, scatter, or embedded broadcast or rounding, and no access to memory
+-- under a mask. This sees decoded instructions, so it passes a rounding that the processor ignores,
+-- as on the exact conversion from 32-bit integers to doubles.
+abbrev pub is_plain_avx512 : Instr → Bool
+is_plain_avx512 (Instr.simdMove it) = is_plain_move it
+is_plain_avx512 (Instr.simdInt it) = is_plain_arithmetic it
+is_plain_avx512 (Instr.simdShuffle it) = is_plain_shuffle it
+is_plain_avx512 (Instr.simdCompare (SimdCompare.vpcmp _ _ it)) = is_plain_test it.length it
+is_plain_avx512 (Instr.simdFloat it) = is_plain_float it
+is_plain_avx512 (Instr.simdMath (SimdMath.unaryPacked (FloatUnaryOp.round _) p it)) =
+    is_float_single p it
+is_plain_avx512 (Instr.simdConvert (SimdConvert.packed kind it)) = is_plain_conversion kind it
+is_plain_avx512 (Instr.opmask it) = is_plain_on_masks it
+is_plain_avx512 _ = false
+
+abbrev pub IsInSubset : (uses_avx512 : Bool) → Instr → Type 0
+IsInSubset uses_avx512 it =
+    ((is_ordinary_family it ≡ true) × (is_ordinary_unit (Instr-unit it) ≡ true))
+    ⊎ ((uses_avx512 ≡ true) × (is_plain_avx512 it ≡ true))
+
+abbrev pub AVX512 : List Feature
+AVX512 =
+    [ avx512f, avx512cd, avx512bw, avx512dq, avx512vnni, avx512vbmi, avx512vbmi2, avx512vpopcntdq ]
+
+-- The processors have those parts of AVX-512, and Linux has turned on its registers.
+pub record HasAvx512 (host : UserConfig) : Type 0 where
+  pub has_features : Supports host AVX512
+  pub is_enabled : host.xcr0.opmask && host.xcr0.zmmHi256 && host.xcr0.hi16Zmm ≡ true

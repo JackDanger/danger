@@ -1,0 +1,430 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Moving a variable's loads and stores to locals. Its storage stays, so addresses don't change.
+--
+-- A heuristic chooses which storage to promote, how far to split it, and which variants to keep
+-- track of.
+
+pub mod Parts
+pub mod Reads
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use all, any, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Function, Local, Operand, Place, Rvalue, Statement, Ty, abort, assign, block, bulk,
+    call, constant, copy, deref, element_of, exit, extract, field_of, function, further, known,
+    label, load, local_types, loop, method, operand, read_constant, return, skip, store, switch,
+    unreachable, usize, variant_at, variant_of, vector, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete, array_of, maybe_uninit_of
+from RattleMirOptimizer.Operands use have_layouts, with_body
+from RattleMirOptimizer.Promote.Parts use
+    Fits, Gathers, HasNoPlace, HasType, InStructs, Initializes, NewLocals, Part, Scatters, Uses,
+    arm_for, blank_value, can_split, field_type, is_enum, new_cond, new_switch, split, stays,
+    variant_count, variant_in, whole
+from RattleMirOptimizer.Promote.Reads use
+    callee_operands, operands_of, place_operands, table_operands, vector_operands
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- What is known of promoted storage
+
+-- The variant and field at each step from the storage's start.
+abbrev pub Steps : Type 0
+Steps = List (ℕ × ℕ)
+
+abbrev pub is_prefix : Steps → Steps → Bool
+is_prefix [] _ = true
+is_prefix (a ∷ shorter) (b ∷ longer) = eqb a.0 b.0 && eqb a.1 b.1 && is_prefix shorter longer
+is_prefix _ [] = false
+
+-- The enum there has this variant.
+abbrev pub Known : Type 0
+Known = (pointer : Local) → Steps → (variant : ℕ) → Bool
+
+abbrev pub Implies : Known → Known → Type 0
+Implies more fewer =
+    (pointer : Local) (steps : Steps) (variant : ℕ)
+    → fewer pointer steps variant ≡ true
+    → more pointer steps variant ≡ true
+
+abbrev pub after_store : Local → Steps → Known → Known
+after_store stored at facts pointer steps variant =
+    facts pointer steps variant && not (eqb pointer stored && is_prefix at steps)
+
+abbrev pub after_test : Local → Steps → (found : ℕ) → Known → Known
+after_test tested at found facts pointer steps variant =
+    facts pointer steps variant
+    || eqb pointer tested && is_prefix at steps && is_prefix steps at && eqb variant found
+
+-- ---- The rewrite
+
+pub record Storage : Type 0 where
+  pub type : Concrete
+  pub part : Part
+
+pub record Promotion : Type 0 where
+  pub frame : NewLocals
+  pub old_types : List Ty  -- of the locals that were there before
+  pub storage : (pointer : Local) → Option Storage
+
+mod _ (it : Promotion) where
+  abbrev pub is_kept : Local → Bool
+  is_kept local = ltb local (length it.old_types) && not (is_some (it.storage local))
+
+  abbrev pub are_kept : List Operand → Bool
+  are_kept = all (elim [ copy local ↦ is_kept local | constant _ _ ↦ true ])
+
+  -- A statement that has no body and no exit, and has nothing to do with promoted storage.
+  abbrev pub is_unrelated : Statement → Bool
+  is_unrelated (assign target rvalue) = is_kept target && are_kept (operands_of rvalue)
+  is_unrelated (store place source) = are_kept (source ∷ place_operands place)
+  is_unrelated (vector target operation) = is_kept target && are_kept (vector_operands operation)
+  is_unrelated (read_constant target witness _ _) =
+      is_kept target && are_kept (table_operands witness)
+  is_unrelated (bulk target _ sources) = is_kept target && are_kept sources
+  is_unrelated (call target callee arguments) =
+      is_kept target && are_kept (callee_operands callee ++ arguments)
+  is_unrelated (label _) = true
+  is_unrelated _ = false
+
+  abbrev pub is_final : Statement → Bool
+  is_final (return source) = are_kept [ source ]
+  is_final (abort _) = true
+  is_final unreachable = true
+  is_final _ = false
+
+  -- The new locals follow the old ones, and no two parts share one.
+  pub record IsLaidOut : Type 0 where
+    pub keeps_types : (local : Local)
+        → local < length it.old_types
+        → get_elem? it.frame.types local ≡ get_elem? it.old_types local
+    pub scratch_is_new : length it.old_types ≤ it.frame.scratch
+    pub fits : (pointer : Local) (own : Storage)
+        → it.storage pointer ≡ some own
+        → Fits it.frame own.part own.type
+    pub in_structs :
+        (pointer : Local) (own : Storage) → it.storage pointer ≡ some own → InStructs own.part
+    pub parts_are_new : (pointer local : Local) (own : Storage)
+        → it.storage pointer ≡ some own
+        → Uses own.part local
+        → (length it.old_types ≤ local) × (local < it.frame.scratch)
+    pub apart : (p q local : Local) (a b : Storage)
+        → it.storage p ≡ some a
+        → it.storage q ≡ some b
+        → Uses a.part local
+        → Uses b.part local
+        → p ≡ q
+
+-- What a statement is inside of, innermost first.
+pub record Around : Type 0 where
+  pub pointers : List Local  -- of promoted storage
+  pub exits : List Known  -- what is known at the end of each block, or the top of each loop
+
+-- The last place is this element of the array, reached by constant steps that stay inside it.
+pub data Moves (place : Place) (count : ℕ) : (index : ℕ) → Place → Type 0 where
+  at_element : (first : ℕ) → first < count → Moves place count first (field_of place 0 first)
+  moved : {first : ℕ} {p : Place} (more : ℕ)
+      → Moves place count first p
+      → more < 2 ^ 32
+      → first + more < count
+      → Moves place count (first + more) (further p (constant usize more))
+
+-- The place is this part of a storage. Each enum on the way is known to have the variant named.
+pub data Names (it : Promotion) (pointers : List Local) (facts : Known) (pointer : Local)
+    : Place → Steps → Part → Concrete → Type 0 where
+  the_storage : (ty : Ty) (own : Storage) (position : ℕ)
+      → get_elem? pointers position ≡ some pointer
+      → it.storage pointer ≡ some own
+      → concrete it.frame.context ty ≡ some own.type
+      → Names it pointers facts pointer (deref (copy pointer) ty) [] own.part own.type
+  a_field :
+      {place : Place} {steps : Steps} {tag : Option Local} {fields : ℕ → ℕ → Part} {ty : Concrete}
+      (variant index : ℕ) (inner : Concrete)
+      → Names it pointers facts pointer place steps (split tag fields) ty
+      → not (is_some tag) || facts pointer steps variant ≡ true
+      → field_type it.frame.context.declarations ty variant index ≡ some inner
+      → Names it pointers facts pointer
+          (field_of place variant index)
+          (steps ++ [ (variant, index) ])
+          (fields variant index)
+          inner
+  an_element :
+      {place p : Place} {steps : Steps} {tag : Option Local} {fields : ℕ → ℕ → Part}
+      {element : Concrete} {count index : ℕ}
+      → Names it pointers facts pointer place steps (split tag fields) (array_of element count)
+      → Moves place count index p
+      → Names it pointers facts pointer p (steps ++ [ (0, index) ]) (fields 0 index) element
+
+-- The place is inside a part that is kept whole, and the code takes its value out into the target.
+pub data Sees (it : Promotion) (pointers : List Local) (facts : Known) (pointer : Local)
+    : Place → Steps → Concrete → (target : Local) → Body → Type 0 where
+  the_whole : {place : Place} {steps : Steps} {ty : Concrete} (local target : Local)
+      → Names it pointers facts pointer place steps (whole local) ty
+      → Sees it pointers facts pointer place steps ty target
+          (assign target (operand (copy local)) ⨾ skip)
+  its_field :
+      {place : Place} {steps : Steps} {ty : Concrete} {first : Body} (variant index : ℕ)
+      (inner : Concrete) (value target : Local)
+      → Sees it pointers facts pointer place steps ty value first
+      → it.frame.scratch ≤ value
+      → HasType it.frame value ty
+      → can_split it.frame.context.declarations ty ≡ true
+      → (variant_count it.frame.context.declarations ty ≡ 1)
+        ⊎ (is_enum it.frame.context.declarations ty && facts pointer steps variant ≡ true)
+      → field_type it.frame.context.declarations ty variant index ≡ some inner
+      → Sees it pointers facts pointer
+          (field_of place variant index)
+          (steps ++ [ (variant, index) ])
+          inner target
+          (append first (assign target (extract (copy value) variant index) ⨾ skip))
+
+-- After the code, the expression gives the variant of the enum at the place.
+pub data Tags (it : Promotion) (pointers : List Local) (facts : Known) (pointer : Local)
+    (place : Place) (steps : Steps) (ty : Concrete) : Body → Rvalue → Type 0 where
+  of_part : {part : Part}
+      → Names it pointers facts pointer place steps part ty
+      → Tags it pointers facts pointer place steps ty skip (variant_in part)
+  of_seen : {first : Body} (value : Local)
+      → Sees it pointers facts pointer place steps ty value first
+      → it.frame.scratch ≤ value
+      → HasType it.frame value ty
+      → Tags it pointers facts pointer place steps ty first (variant_of (copy value))
+
+-- The last place is inside the first, whatever the indexes are.
+pub data Within (it : Promotion) (start : Place) : Place → Type 0 where
+  all_of_it : Within it start start
+  in_field : {place : Place} (variant index : ℕ)
+      → Within it start place
+      → Within it start (field_of place variant index)
+  in_element : {place : Place} (index : Operand)
+      → Within it start place
+      → are_kept it [ index ] ≡ true
+      → Within it start (element_of place index)
+
+-- The statement reads or writes the place, and names only kept locals besides.
+pub data Accesses (it : Promotion) (place : Place) : Statement → Type 0 where
+  by_load :
+      (target : Local) → is_kept it target ≡ true → Accesses it place (assign target (load place))
+  by_tag : (target : Local)
+      → is_kept it target ≡ true
+      → Accesses it place (assign target (variant_at place))
+  by_store :
+      (source : Operand) → are_kept it [ source ] ≡ true → Accesses it place (store place source)
+
+abbrev pub inside : Known → Around → Around
+inside facts around = record around { exits = facts ∷ around.exits }
+
+-- From what is known before the old body, to the new body and what is known after it.
+pub data Promotes (it : Promotion) : Around → Known → (old new : Body) → Known → Type 0 where
+  at_end : (around : Around) (facts : Known) → Promotes it around facts skip skip facts
+  forgetting : {around : Around} {before fewer after : Known} {old new : Body}
+      → Implies before fewer
+      → Promotes it around fewer old new after
+      → Promotes it around before old new after
+  -- Promoted storage.
+  promoting :
+      {around : Around} {before inner after : Known} {body rest first later : Body}
+      (pointer : Local) (ty : Ty) (own : Storage) (started : Body)
+      → it.storage pointer ≡ some own
+      → (concrete it.frame.context ty ≡ some own.type)
+        ⊎ (concrete it.frame.context ty ≡ some (maybe_uninit_of own.type))
+      → any (eqb pointer) around.pointers ≡ false
+      → Initializes it.frame own.part own.type started
+      → Promotes it
+          (record around { pointers = pointer ∷ around.pointers })
+          (after_store pointer [] before)
+          body first inner
+      → Promotes it around inner rest later after
+      → Promotes it around before
+          (with_storage pointer ty body ⨾ rest)
+          (with_storage pointer ty (append started first) ⨾ later)
+          after
+  loading :
+      {around : Around} {before after : Known} {rest later new : Body} {pointer : Local}
+      {place : Place} {steps : Steps} {part : Part} {ty : Concrete} (target : Local) (first : Body)
+      → is_kept it target ≡ true
+      → Names it around.pointers before pointer place steps part ty
+      → HasNoPlace part
+      → Gathers it.frame part ty it.frame.scratch target first
+      → Promotes it around before rest later after
+      → new ≡ append first later
+      → Promotes it around before (assign target (load place) ⨾ rest) new after
+  -- Fresh storage has no such value, so the whole part has been stored.
+  viewing :
+      {around : Around} {before after : Known} {rest later new : Body} {pointer : Local}
+      {place : Place} {steps : Steps} {ty : Concrete} (target : Local) (first : Body)
+      → is_kept it target ≡ true
+      → Sees it around.pointers before pointer place steps ty target first
+      → blank_value it.frame.context.declarations ty ≡ none
+      → Promotes it around before rest later after
+      → new ≡ append first later
+      → Promotes it around before (assign target (load place) ⨾ rest) new after
+  storing :
+      {around : Around} {before after : Known} {rest later new : Body} {pointer : Local}
+      {place : Place} {steps : Steps} {part : Part} {ty : Concrete} (source : Operand)
+      (first : Body)
+      → are_kept it [ source ] ≡ true
+      → Names it around.pointers before pointer place steps part ty
+      → HasNoPlace part
+      → Scatters it.frame part ty it.frame.scratch source first
+      → Promotes it around (after_store pointer steps before) rest later after
+      → new ≡ append first later
+      → Promotes it around before (store place source ⨾ rest) new after
+  -- The store stays, for what stays in the part.
+  storing_too :
+      {around : Around} {before after : Known} {rest later new : Body} {pointer : Local}
+      {place : Place} {steps : Steps} {part : Part} {ty : Concrete} (source : Operand)
+      (first : Body)
+      → are_kept it [ source ] ≡ true
+      → Names it around.pointers before pointer place steps part ty
+      → Scatters it.frame part ty it.frame.scratch source first
+      → Promotes it around (after_store pointer steps before) rest later after
+      → new ≡ (store place source ⨾ append first later)
+      → Promotes it around before (store place source ⨾ rest) new after
+  -- The constant is uninitialized. Its type nests deeper than the part's, so may have no layout.
+  clearing :
+      {around : Around} {before after : Known} {rest later new : Body} (pointer : Local) (name : Ty)
+      (own : Storage) (position : ℕ) (first : Body)
+      → get_elem? around.pointers position ≡ some pointer
+      → it.storage pointer ≡ some own
+      → concrete it.frame.context name ≡ some (maybe_uninit_of own.type)
+      → is_some (type_layout it.frame.context name) ≡ true
+      → HasNoPlace own.part
+      → Initializes it.frame own.part own.type first
+      → Promotes it around (after_store pointer [] before) rest later after
+      → new ≡ append first later
+      → Promotes it around before
+          (store (deref (copy pointer) name) (constant name 0) ⨾ rest)
+          new after
+  reading_variant :
+      {around : Around} {before after : Known} {rest later first new : Body} {pointer : Local}
+      {place : Place} {steps : Steps} {ty : Concrete} {tag : Rvalue} (target : Local)
+      → is_kept it target && is_enum it.frame.context.declarations ty ≡ true
+      → Tags it around.pointers before pointer place steps ty first tag
+      → Promotes it around before rest later after
+      → new ≡ append first (assign target tag ⨾ later)
+      → Promotes it around before (assign target (variant_at place) ⨾ rest) new after
+  testing_variant :
+      {around : Around} {before joined after : Known} {rest later first code : Body}
+      {pointer : Local} {place : Place} {steps : Steps} {ty : Concrete} {tag : Rvalue}
+      (target : Local) (old new : Arms)
+      → is_kept it target && is_enum it.frame.context.declarations ty ≡ true
+      → Tags it around.pointers before pointer place steps ty first tag
+      → ((variant : ℕ)
+          → variant < variant_count it.frame.context.declarations ty
+          → Promotes it around
+              (after_test pointer steps variant before)
+              (arm_for old variant)
+              (arm_for new variant)
+              joined)
+      → Promotes it around joined rest later after
+      → code ≡ append first (assign target tag ⨾ append (new_switch (copy target) new) later)
+      → Promotes it around before
+          (assign target (variant_at place) ⨾ switch (copy target) old ⨾ rest)
+          code after
+  -- An earlier test has found the variant, so the other arms never run.
+  testing_again :
+      {around : Around} {before joined after : Known} {rest later first code : Body}
+      {pointer : Local} {place : Place} {steps : Steps} {ty : Concrete} {tag : Rvalue}
+      (target : Local) (old new : Arms) (found : ℕ)
+      → is_kept it target && is_enum it.frame.context.declarations ty ≡ true
+      → Tags it around.pointers before pointer place steps ty first tag
+      → before pointer steps found ≡ true
+      → (found < variant_count it.frame.context.declarations ty
+          → Promotes it around
+              (after_test pointer steps found before)
+              (arm_for old found)
+              (arm_for new found)
+              joined)
+      → Promotes it around joined rest later after
+      → code ≡ append first (assign target tag ⨾ append (new_switch (copy target) new) later)
+      → Promotes it around before
+          (assign target (variant_at place) ⨾ switch (copy target) old ⨾ rest)
+          code after
+  staying :
+      {around : Around} {before after : Known} {rest later : Body} {pointer : Local}
+      {start place : Place} {steps : Steps} {ty : Concrete} (leaf : Statement)
+      → Names it around.pointers before pointer start steps stays ty
+      → Within it start place
+      → Accesses it place leaf
+      → Promotes it around before rest later after
+      → Promotes it around before (leaf ⨾ rest) (leaf ⨾ later) after
+  -- Everything else stays.
+  same_leaf : {around : Around} {before after : Known} {rest new : Body} (leaf : Statement)
+      → is_unrelated it leaf ≡ true
+      → Promotes it around before rest new after
+      → Promotes it around before (leaf ⨾ rest) (leaf ⨾ new) after
+  same_final : (around : Around) (before after : Known) (last : Statement) (rest new : Body)
+      → is_final it last ≡ true
+      → Promotes it around before (last ⨾ rest) (last ⨾ new) after
+  same_exit : (around : Around) (before after : Known) (depth : ℕ) (rest new : Body)
+      → Implies before (get_or around.exits depth λ _ _ _. false)
+      → Promotes it around before (exit depth ⨾ rest) (exit depth ⨾ new) after
+  same_storage :
+      {around : Around} {before inner after : Known} {old new rest later : Body} (pointer : Local)
+      (ty : Ty)
+      → is_kept it pointer ≡ true
+      → Promotes it around before old new inner
+      → Promotes it around inner rest later after
+      → Promotes it around before
+          (with_storage pointer ty old ⨾ rest)
+          (with_storage pointer ty new ⨾ later)
+          after
+  same_cond :
+      {around : Around} {before joined after : Known} {a b c d rest later : Body} (test : Operand)
+      → are_kept it [ test ] ≡ true
+      → Promotes it around before a c joined
+      → Promotes it around before b d joined
+      → Promotes it around joined rest later after
+      → Promotes it around before
+          (Statement.cond test a b ⨾ rest)
+          (append (new_cond test c d) later)
+          after
+  same_switch :
+      {around : Around} {before joined after : Known} {rest later : Body} (test : Operand)
+      (old new : Arms)
+      → are_kept it [ test ] ≡ true
+      → ((bits : ℕ) → Promotes it around before (arm_for old bits) (arm_for new bits) joined)
+      → Promotes it around joined rest later after
+      → Promotes it around before
+          (switch test old ⨾ rest)
+          (append (new_switch test new) later)
+          after
+  same_block : {around : Around} {before joined after : Known} {old new rest later : Body}
+      → Promotes it (inside joined around) before old new joined
+      → Promotes it around joined rest later after
+      → Promotes it around before (block old ⨾ rest) (block new ⨾ later) after
+  same_loop :
+      {around : Around} {before : Known} {old new : Body} (rest later : Body) (after : Known)
+      → Promotes it (inside before around) before old new before
+      → Promotes it around before (loop old ⨾ rest) (loop new ⨾ later) after
+
+-- The pass may turn `f` into `with_body f more body`.
+pub record IsPromotion (context : Context) (f : Function) (more : List Ty) (body : Body)
+    : Type 0 where
+  pub has_layouts : have_layouts context more ≡ true
+  pub scratch : Local
+  pub storage : Local → Option Storage
+  pub rewrite :
+      let it : Promotion = record {
+        frame = record {
+          context = context;
+          types = local_types (with_body f more body);
+          scratch = scratch;
+        };
+        old_types = local_types f;
+        storage = storage;
+      } in
+      IsLaidOut it
+      × Promotes it
+          (record { pointers = []; exits = [] })
+          (λ _ _ _. false)
+          f.body body
+          λ _ _ _. false

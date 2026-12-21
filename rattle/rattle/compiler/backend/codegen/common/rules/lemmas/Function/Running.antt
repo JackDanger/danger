@@ -1,0 +1,177 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From a function's first code to its body.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code, plain
+from Rattle.mid.specs.Meaning use Regs, effect, meaning, operand, step
+from Rattle.mid.types use Inst, Operand
+from Rattle.o3_interface.specs.Lowered use MirState, Points, leads_now
+from Rattle.o3_rules.specs.Lemmas.Following use by_computing, knowing
+from Rattle.o3_rules.specs.Lemmas.Function.Beginning use
+    shows_with_table, shows_with_word, with_table, with_word
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use assuming
+from Rattle.o3_rules.specs.Lemmas.Machine.Spares use spare_is_same
+use Rattle.o3_rules.specs.Lemmas.Reading.Function as Reading
+from Rattle.o3_rules.specs.Lemmas.Reading.Function use whole_body
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Writing use shows_after_scratch
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, this, types
+from Rattle.o3_tracking.specs.Shared.Loans use Loans
+from Rattle.o3_tracking.specs.Statements use At, Facts, Passes, reader_of
+from Rattle.o3_tracking.specs.Within use IsTemporary
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Denotation use Flow, prologue, run_body
+from RattleFunction.Proofs.Frame use no_slots
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleMachine.Thread use Computation
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- MIR passes its reserves, and the body runs.
+pub runs_body :
+    (it : Run) (scope : Scope) (known : Known) (now : MirState) (points : Points (meaning it.graph))
+    {left : Flow → Loans} {first bottom : Code}
+    → Passes it scope [] left (run_body it.context (types it) it.call.function.body) first bottom
+    → (known.slots ≡ no_slots) × (known.frames ≡ it.call.start.frames)
+    → IsSettled it scope known now
+    → At it points
+        (prologue it.call.function (whole_body it.context it.call.function known.locals))
+        now first
+        (Shows it known now)
+runs_body it scope known now points = Reading.runs_body (reader_of it) scope known now points
+
+-- The table's address moves to its register.
+pub pins_table_with :
+    (it : Run) (table n : ℕ) (is_free : IsTemporary it table) (scope : Scope) (known : Known)
+    (now : MirState) (points : Points (meaning it.graph)) (tree : Computation) (found : Operand)
+    (next : Code) (Extra : Facts)
+    → IsSettled it scope known now
+    → ((regs : Regs) (bytes : Bytes) (word : ℕ)
+        → Extra regs bytes
+        → Extra (update regs table word) bytes)
+    → At (with_table it table n is_free) points tree now next (λ regs bytes.
+      Shows (with_table it table n is_free) known now regs bytes × Extra regs bytes)
+    → At it points tree now
+        (plain (Inst.Move (record { id = table }) found) ∷ next.0, next.1)
+        λ regs bytes.
+          (Shows it known now regs bytes × Extra regs bytes) × (operand regs found ≡ n) × n < 2 ^ 64
+unfolding step effect
+pins_table_with it table n is_free scope known now points tree found next Extra settled keeps
+      onward =
+    record {
+      goes = λ is_running. assuming (this it) settled.is_laid_out λ any_bytes valid.
+          (by_computing {it = it} {points = points} {now = now}
+              {After = λ regs bytes.
+                Shows (with_table it table n is_free) known now regs bytes × Extra regs bytes}
+              (inr λ regs bytes ((shows, extra), is_found, small) _.
+                let new = update regs table (operand regs found) in
+                leads_now (new, refl,
+                  (shows_with_table it table n is_free known now new bytes
+                    (update_same regs table _ ∙ is_found, small)
+                    (shows_after_scratch it scope valid settled shows (record {
+                      registers = λ register matters _. update_other regs table _ register λ same.
+                          elim matters [
+                            | inl pinned ↦ cc only (is_free.0, pinned, same)
+                            | inr (local, used) ↦ cc only (is_free.1 local, used, same)
+                          ];
+                      memory = λ _. inl refl;
+                    })),
+                  keeps regs bytes _ extra)))
+              (record { goes = onward.goes })).goes
+            is_running;
+    }
+
+pub pins_table :
+    (it : Run) (table n : ℕ) (is_free : IsTemporary it table) (scope : Scope) (known : Known)
+    (now : MirState) (points : Points (meaning it.graph)) (tree : Computation) (found : Operand)
+    (next : Code)
+    → IsSettled it scope known now
+    → At
+        (with_table it table n is_free)
+        points tree now next
+        (Shows (with_table it table n is_free) known now)
+    → At it points tree now
+        (plain (Inst.Move (record { id = table }) found) ∷ next.0, next.1)
+        λ regs bytes. Shows it known now regs bytes × (operand regs found ≡ n) × n < 2 ^ 64
+pins_table it table n is_free scope known now points tree found next settled onward =
+    knowing _ (λ _ _ (shows, is_found, small). ((shows, tt), is_found, small))
+      (pins_table_with it table n is_free scope known now points tree found next (λ _ _. Unit)
+        settled (λ _ _ _ _. tt)
+        (record {
+          goes =
+              (knowing {it = reader_of (with_table it table n is_free)} _ (λ _ _ both. both.0)
+                onward).goes;
+        }))
+
+-- A word moves to a register that keeps it.
+pub pins_word :
+    (it : Run) (own n : ℕ) (is_free : IsTemporary it own) (scope : Scope) (known : Known)
+    (now : MirState) (points : Points (meaning it.graph)) (tree : Computation) (found : Operand)
+    (next : Code)
+    → IsSettled it scope known now
+    → At
+        (with_word it own n is_free)
+        points tree now next
+        (Shows (with_word it own n is_free) known now)
+    → At it points tree now
+        (plain (Inst.Move (record { id = own }) found) ∷ next.0, next.1)
+        λ regs bytes. Shows it known now regs bytes × (operand regs found ≡ n) × n < 2 ^ 64
+unfolding step effect
+pins_word it own n is_free scope known now points tree found next settled onward = record {
+  goes = λ is_running. assuming (this it) settled.is_laid_out λ any_bytes valid.
+      (by_computing {it = it} {points = points} {now = now}
+          {After = Shows (with_word it own n is_free) known now}
+          (inr λ regs bytes (shows, is_found, small) _.
+            let new = update regs own (operand regs found) in
+            leads_now (new, refl,
+              shows_with_word it own n is_free known now new bytes
+                (update_same regs own _ ∙ is_found, small)
+                (shows_after_scratch it scope valid settled shows (record {
+                  registers = λ register matters _. update_other regs own _ register λ same.
+                      elim matters [
+                        | inl pinned ↦ cc only (is_free.0, pinned, same)
+                        | inr (local, used) ↦ cc only (is_free.1 local, used, same)
+                      ];
+                  memory = λ _. inl refl;
+                }))))
+          (record { goes = onward.goes })).goes
+        is_running;
+}
+
+-- The code has taken more of the area.
+pub settled_deeper : {it : Run} {scope : Scope} {known : Known} {now : MirState} (depth : ℕ)
+    → (scope.depth ≤ depth) × (depth ≤ it.call.scene.area)
+    → IsSettled it scope known now
+    → IsSettled it (record scope { depth = depth }) known now
+settled_deeper _ fits settled = record {
+  is_placed = settled.is_placed;
+  is_laid_out = settled.is_laid_out;
+  are_in_frame = settled.are_in_frame;
+  has_frames = settled.has_frames;
+  has_call = settled.has_call;
+  has_depth = fits.1;
+  homes_are_taken =
+      λ local offset is_home. omega only (settled.homes_are_taken local offset is_home, fits.0);
+  spots_are_taken =
+      λ local start found. omega only (settled.spots_are_taken local start found, fits.0);
+  spots_are_hidden = settled.spots_are_hidden;
+  slots_are_taken = λ id part found. elim (settled.slots_are_taken id part found) [
+    | inl inside ↦ inl (omega only (inside, fits.0))
+    | inr (inl above) ↦ inr (inl above)
+    | inr (inr hidden) ↦ inr (inr (omega only (hidden, fits.0)))
+  ];
+  slots_are_apart = settled.slots_are_apart;
+  result_is_own = settled.result_is_own;
+  values = settled.values;
+  spares = λ local pointer is_it.
+      spare_is_same (settled.spares local pointer is_it) _ _ refl (refl, refl, refl, refl)
+        λ listed. (listed, refl);
+  has_table = settled.has_table;
+  given_is_laid_out = settled.given_is_laid_out;
+  has_loans = settled.has_loans;
+  lent = settled.lent;
+}

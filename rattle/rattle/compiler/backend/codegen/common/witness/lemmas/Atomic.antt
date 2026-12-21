@@ -1,0 +1,355 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an instruction accesses first tells that it isn't atomic.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.o3_witness.specs.Lemmas.Machine use
+    CanAttempt, beside_gate, contents_of, is_identity, on_host, plain_machine,
+    translates_beside_gate, under_way, unpaged
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, GetsTo, Host, IsAccess, IsAllowed, IsGranted, IsSafe, MayRun, Progress, Registers,
+    Translates, at_first, begins, chooses, continues, fetches, flushes, grants, is_code, location,
+    picks, saves, translates
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLists.Cases use by_test
+from RattleX86Words.Proofs.Lists use length-map, length-range'
+from RattleX86Words.Proofs.Words use eq-ofNat
+from X86.Base.Address use Contents, Loc
+from X86.Base.Bits use Bits, ofNat, toNat
+use X86.Base.Table
+from X86.Cycle use instructionCycle
+from X86.Init use ◌∈◌
+from X86.Machine.Memory use RmwKind
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+use X86.Proofs.Unfold
+use X86.Sem.Sem
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use Access as PageAccess, AccessKind, PageFaultCause, Translation
+use X86.Std.Fin
+use X86.Std.List
+from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves, plainModel, plainVendor
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+use std.List as Lists
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub cycle : Host → Registers → Prog Regs
+cycle host registers =
+    Sem.run instructionCycle (host.config.cfg.cpu (Fin.first host.config.lastCore))
+      (on_host host registers)
+
+mod _ (is_missing : (address : ℕ) → Bool) where
+  -- Fetching from a missing address faults.
+  abbrev pub translation : Bits 64 → PageAccess → Translation
+  translation address record { kind = AccessKind.execute; .. } =
+      cond (is_missing (toNat address)) (Translation.pageFault PageFaultCause.notPresent)
+        (Translation.ok (toNat address))
+  translation address access = beside_gate address access (toNat address)
+
+  -- What is left at the first access to data, or at the end if there is none.
+  unfoldable pub first_access : Contents → Prog Regs → Prog Regs
+  first_access contents (Prog.ask (Req.any _) next) = first_access contents (next 0)
+  first_access contents (Prog.ask (Req.choice _) next) = first_access contents (next false)
+  first_access contents (Prog.ask (Req.translate address access) next) =
+      first_access contents (next (translation address access))
+  first_access contents (Prog.ask (Req.fetch loc) next) =
+      first_access contents (next (some (List.map (Table.get contents) loc)))
+  first_access contents (Prog.ask (Req.persist _) next) = first_access contents (next tt)
+  first_access contents (Prog.ask (Req.changeTlb _) next) = first_access contents (next tt)
+  first_access _ rest = rest
+
+abbrev is_passed : Prog Regs → Bool
+is_passed (Prog.ask (Req.any _) _) = true
+is_passed (Prog.ask (Req.choice _) _) = true
+is_passed (Prog.ask (Req.translate _ _) _) = true
+is_passed (Prog.ask (Req.fetch _) _) = true
+is_passed (Prog.ask (Req.persist _) _) = true
+is_passed (Prog.ask (Req.changeTlb _) _) = true
+is_passed _ = false
+
+mod _ (host : Host) {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (can : CanAttempt image rights cpu) (may_run : MayRun host image rights cpu)
+    (is_missing : ℕ → Bool)
+    (is_no_code : (address : ℕ) → is_missing address ≡ true → is_code image address ≡ false) where
+  abbrev attempt : Attempt host image rights cpu
+  attempt = unpaged host can
+
+  is_safe : (now : Progress) → GetsTo attempt now → IsSafe attempt now
+  unfolding MayRun
+  is_safe now = may_run.1 cpu attempt now at_first
+
+  may_translate : (address : Bits 64) (access : PageAccess)
+      → Translates attempt address access (translation is_missing address access)
+  may_translate address record { kind = AccessKind.execute; privilege = privilege; width = width } =
+      by_presence (is_missing (toNat address)) refl
+    where
+      by_presence : (is_absent : Bool)
+          → is_missing (toNat address) ≡ is_absent
+          → Translates attempt address
+              (record { kind = AccessKind.execute; privilege = privilege; width = width })
+              (cond is_absent
+                (Translation.pageFault PageFaultCause.notPresent)
+                (Translation.ok (toNat address)))
+      by_presence true absent = λ granted. sym (is_no_code _ absent) ∙ granted
+      by_presence false _ = (λ _. sym (is_identity _), λ reads. cc only reads.1)
+  may_translate address access =
+      translates_beside_gate attempt address access _ (sym (is_identity _))
+
+  mod _ (other : ℕ → ℕ)
+      (has_code : (address n : ℕ) → image.bytes address ≡ some n → other address ≡ n) where
+    same_code : (loc : Loc)
+        → IsGranted attempt AccessKind.execute loc
+        → List.map (Table.get (contents_of other)) loc
+          ≡ List.map (Table.get (contents_of cpu.bytes)) loc
+    same_code [] _ = refl
+    same_code (first ∷ rest) granted =
+        let (address, is_first, is_there) = granted first ◌∈◌.head in
+        let same : (found : Option ℕ) → image.bytes first ≡ found → other first ≡ cpu.bytes first =
+          elim [
+            | some n ↦ λ found. has_code first n found ∙ sym (can.has_image first n found).0
+            | none ↦ λ found. absurd (
+                grind_qf only
+                  (found, is_there, ap image.bytes (sym (is_identity address) ∙ is_first)))
+          ] in
+        ap₂ ◌∷◌ (rw (Table.get_ofFn, Table.get_ofFn, same _ refl))
+          (same_code rest λ it listed. granted it (◌∈◌.tail listed))
+
+    abbrev Stops : Prog Regs → Type 0
+    Stops rest =
+        (is_passed rest ≡ false)
+        × (saved : Regs) × GetsTo attempt (under_way rest saved (contents_of cpu.bytes) false)
+
+    stops : (rest : Prog Regs) (saved : Regs)
+        → GetsTo attempt (under_way rest saved (contents_of cpu.bytes) false)
+        → Stops (first_access is_missing (contents_of other) rest)
+    unfolding first_access
+    stops (Prog.ask (Req.any _) next) _ gets =
+        stops (next 0) _ (continues gets (picks {n = 0} omega))
+    stops (Prog.ask (Req.choice _) next) _ gets =
+        stops (next false) _
+          (continues gets (chooses {taken = false} λ never. absurd (cc only never)))
+    stops (Prog.ask (Req.translate address access) next) _ gets =
+        stops (next _) _ (continues gets (translates (may_translate address access)))
+    stops (Prog.ask (Req.fetch loc) next) _ gets =
+        rw (same_code loc (is_safe _ gets).1) (stops (next _) _ (continues gets fetches))
+    stops (Prog.ask (Req.persist _) next) _ gets = stops (next _) _ (continues gets saves)
+    stops (Prog.ask (Req.changeTlb _) next) _ gets = stops (next _) _ (continues gets flushes)
+    stops _ saved gets = (refl, saved, gets)
+
+    -- Only the code's bytes matter on the way there.
+    first_is_safe :
+        let rest = first_access is_missing (contents_of other) (cycle host cpu.registers) in
+        (is_passed rest ≡ false)
+        × (saved : Regs) × IsSafe attempt (under_way rest saved (contents_of cpu.bytes) false)
+    first_is_safe =
+        let (is_stopped, saved, gets) = stops _ _ begins in (is_stopped, saved, is_safe _ gets)
+
+mod _ (host : Host) {image : Image} {access : Access} {cpu : Cpu Registers}
+    (can : CanAttempt image (atomic access) cpu) where
+  abbrev pub Makes : Prog Regs → Type 0
+  Makes (Prog.ask request _) = IsAccess (unpaged host can) access request
+  Makes _ = ⊥
+
+  makes : (rest : Prog Regs) (saved : Regs)
+      → is_passed rest ≡ false
+      → IsSafe (unpaged host can) (under_way rest saved (contents_of cpu.bytes) false)
+      → Makes rest
+  makes (Prog.ret _) _ _ safe = cc only (safe.2 access refl)
+  makes (Prog.exit (Exit.raise (Exception.pageFault _ _ _))) _ _ safe = cc only safe.1.1
+  makes (Prog.ask (Req.load _) _) _ _ safe = ((safe.2 access refl).1 refl).0
+  makes (Prog.ask (Req.store _ _) _) _ _ safe = ((safe.2 access refl).1 refl).0
+  makes (Prog.ask (Req.rmw _ _ _) _) _ _ safe = ((safe.2 access refl).1 refl).0
+  makes (Prog.ask (Req.fence _) _) _ _ safe = ((safe.2 access refl).1 refl).0
+  makes (Prog.ask (Req.any _) _) _ never _ = absurd (cc only never)
+  makes (Prog.ask (Req.choice _) _) _ never _ = absurd (cc only never)
+  makes (Prog.ask (Req.translate _ _) _) _ never _ = absurd (cc only never)
+  makes (Prog.ask (Req.fetch _) _) _ never _ = absurd (cc only never)
+  makes (Prog.ask (Req.persist _) _) _ never _ = absurd (cc only never)
+  makes (Prog.ask (Req.changeTlb _) _) _ never _ = absurd (cc only never)
+  makes _ _ _ safe = absurd safe.1
+
+  -- An atomic instruction's first access is the one that its rights name.
+  pub atomic_comes_first : (is_missing : ℕ → Bool) (other : ℕ → ℕ)
+      → ((address : ℕ) → is_missing address ≡ true → is_code image address ≡ false)
+      → ((address n : ℕ) → image.bytes address ≡ some n → other address ≡ n)
+      → MayRun host image (atomic access) cpu
+      → Makes (first_access is_missing (contents_of other) (cycle host cpu.registers))
+  atomic_comes_first is_missing other is_no_code has_code may_run =
+      let (is_stopped, saved, safe) =
+        first_is_safe host can may_run is_missing is_no_code other has_code in
+      makes _ saved is_stopped safe
+
+abbrev pub word_of : Access → Range
+word_of (reads word) = word
+word_of (writes word) = word
+word_of (updates word) = word
+
+abbrev pub kind_of : Access → AccessKind
+kind_of (reads _) = AccessKind.read
+kind_of _ = AccessKind.write
+
+mod _ (host : Host) {image : Image} {readable writable : ℕ → Bool} {other : Cpu Registers}
+    (can_plainly : CanAttempt image (plain readable writable) other) where
+  start_is_granted : (kind : AccessKind) (start size : ℕ)
+      → 0 < size
+      → IsGranted
+          (unpaged host can_plainly)
+          kind
+          (location (unpaged host can_plainly) (record { start = start; size = size }))
+      → grants image (plain readable writable) kind start ≡ true
+  start_is_granted _ _ zero never _ = absurd (omega only never)
+  start_is_granted kind start (suc _) _ granted =
+      let (address, same, is_granted) = granted _ ◌∈◌.head in
+      let is_start : start ≡ address = omega only same in
+      ap (grants image (plain readable writable) kind) is_start ∙ is_granted
+
+  access_is_granted :
+      {access : Access} {cpu : Cpu Registers} (can : CanAttempt image (atomic access) cpu)
+      (rest : Prog Regs)
+      → 0 < (word_of access).size
+      → Makes host can rest
+      → IsAllowed (unpaged host can_plainly) rest
+      → grants image (plain readable writable) (kind_of access) (word_of access).start ≡ true
+  access_is_granted {access = reads word} _ (Prog.ask (Req.load _) _) has_bytes same allowed =
+      start_is_granted AccessKind.read word.start word.size has_bytes
+        (subst (IsGranted (unpaged host can_plainly) AccessKind.read) same allowed)
+  access_is_granted {access = writes word} _ (Prog.ask (Req.store kind bytes) next) has_bytes same
+        allowed =
+      start_is_granted AccessKind.write word.start word.size has_bytes (
+        subst (IsGranted (unpaged host can_plainly) AccessKind.write) same.1 (
+          subst (λ it. IsAllowed (unpaged host can_plainly) (Prog.ask (Req.store it bytes) next))
+            same.0 allowed))
+  access_is_granted {access = updates word} _ (Prog.ask (Req.rmw RmwKind.lock _ _) _) has_bytes same
+        allowed =
+      start_is_granted AccessKind.write word.start word.size has_bytes
+        (subst (IsGranted (unpaged host can_plainly) AccessKind.write) same allowed)
+  access_is_granted {access = updates _} _ (Prog.ask (Req.rmw RmwKind.implicit _ _) _) _ _ never =
+      absurd never
+  access_is_granted _ _ _ never _ = absurd never
+
+  -- An instruction that runs without a right to the word isn't atomic on it, whatever memory holds.
+  pub plain_is_not_atomic : {access : Access} {cpu : Cpu Registers}
+      → CanAttempt image (atomic access) cpu
+      → other.registers ≡ cpu.registers
+      → 0 < (word_of access).size
+      → grants image (plain readable writable) (kind_of access) (word_of access).start ≡ false
+      → MayRun host image (plain readable writable) other
+      → ¬ MayRun host image (atomic access) cpu
+  plain_is_not_atomic {cpu} can same_registers has_bytes is_refused may_run atomically =
+      let has_code = λ (address n : ℕ) (found : image.bytes address ≡ some n).
+        (can.has_image address n found).0 in
+      let (_, _, safe) =
+        first_is_safe host can_plainly may_run (λ _. false) (λ _ never. absurd (cc only never))
+          cpu.bytes has_code in
+      let made =
+        atomic_comes_first host can (λ _. false) cpu.bytes (λ _ never. absurd (cc only never))
+          has_code atomically in
+      cc only (is_refused,
+        access_is_granted can _ has_bytes
+          (subst⁻¹
+            (λ registers.
+              Makes host can
+                (first_access (λ _. false) (contents_of cpu.bytes) (cycle host registers)))
+            same_registers made)
+          safe.1)
+
+-- ## Running known code
+
+abbrev pub with_code : (base : ℕ) (code : Lists.List ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+with_code base code bytes address =
+    cond (in_range (range base (length code)) address) (get_or code (address - base) 0)
+      (bytes address)
+
+-- Nothing follows the code.
+abbrev pub first_access_at :
+    (base : ℕ) (code : Lists.List ℕ) (offset : ℕ) → Cpu Registers → Prog Regs
+first_access_at base code offset cpu =
+    first_access (λ address. eqb address (base + length code))
+      (contents_of (with_code base code cpu.bytes))
+      (cycle plain_machine (record cpu.registers { rip = ofNat 64 (base + offset) }))
+
+abbrev pub loads_word_or_updates : Prog Regs → Bool
+loads_word_or_updates (Prog.ask (Req.load loc) _) = eqb (List.length loc) 8
+loads_word_or_updates (Prog.ask (Req.rmw _ _ _) _) = true
+loads_word_or_updates _ = false
+
+-- Names for an `unfolding` line: what it takes to run `plain_machine`.
+unfoldable pub running : Unit {0}
+unfolding Unfold.all first_access plain_machine plainVendor plainModel plainLeaves plainCpu
+    plainHost UserConfig-systemRegs
+running = tt
+
+abbrev pub IsQuietAt : (base : ℕ) (code : Lists.List ℕ) (offset : ℕ) → Type 0
+IsQuietAt base code offset =
+    (cpu : Cpu Registers) → loads_word_or_updates (first_access_at base code offset cpu) ≡ false
+
+abbrev pub IsWordOrUpdate : Access → Type 0
+IsWordOrUpdate (reads word) = word.size ≡ 8
+IsWordOrUpdate (writes _) = ⊥
+IsWordOrUpdate (updates _) = Unit
+
+pub record EndsWith (image : Image) (base : ℕ) (code : Lists.List ℕ) : Type 0 where
+  pub each : (i : ℕ) → i < length code → image.bytes (base + i) ≡ some (get_or code i 0)
+  pub nothing_follows : image.bytes (base + length code) ≡ none
+
+mod _ {image : Image} {access : Access} {cpu : Cpu Registers}
+    (can : CanAttempt image (atomic access) cpu) where
+  shows_code : (base : ℕ) (code : Lists.List ℕ)
+      → EndsWith image base code
+      → (address n : ℕ) → image.bytes address ≡ some n
+      → with_code base code cpu.bytes address ≡ n
+  shows_code base code ends address n found =
+      by_test (in_range (range base (length code)) address)
+        (λ inside.
+          let bounds : (base ≤ address) × (address < base + length code) = grind_qf only inside in
+          let same : address ≡ base + (address - base) = omega only bounds in
+          let own = ap image.bytes same ∙ ends.each (address - base) (omega only bounds) in
+          rw inside (cc only (own, found)))
+        λ outside. rw outside (can.has_image address n found).0
+
+is_seen :
+    {image : Image} {cpu : Cpu Registers} (access : Access)
+    (can : CanAttempt image (atomic access) cpu) (rest : Prog Regs)
+    → IsWordOrUpdate access
+    → Makes plain_machine can rest
+    → loads_word_or_updates rest ≡ true
+is_seen (reads word) _ (Prog.ask (Req.load _) _) is_word same =
+    rw (same, length-map, length-range', is_word)
+is_seen (updates _) _ (Prog.ask (Req.rmw _ _ _) _) _ _ = refl
+is_seen (writes _) _ _ never _ = absurd never
+is_seen _ _ _ _ never = absurd never
+
+pub quiet_is_not_atomic :
+    {image : Image} {access : Access} {cpu : Cpu Registers} (base : ℕ) (code : Lists.List ℕ)
+    (offset : ℕ)
+    → CanAttempt image (atomic access) cpu
+    → EndsWith image base code
+    → toNat cpu.registers.rip ≡ base + offset
+    → IsWordOrUpdate access
+    → IsQuietAt base code offset
+    → ¬ MayRun plain_machine image (atomic access) cpu
+quiet_is_not_atomic {image} {access} {cpu} base code offset can ends is_at is_wide quiet may_run =
+    let is_missing = λ (address : ℕ). eqb address (base + length code) in
+    let made =
+      atomic_comes_first plain_machine can is_missing (with_code base code cpu.bytes)
+        (λ address missing.
+          let same : address ≡ base + length code = grind_qf only missing in
+          rw (same, ends.nothing_follows))
+        (shows_code can base code ends) may_run in
+    let seen : loads_word_or_updates (first_access_at base code offset cpu) ≡ true =
+      subst
+        (λ rip.
+          loads_word_or_updates (
+            first_access is_missing (contents_of (with_code base code cpu.bytes))
+              (cycle plain_machine (record cpu.registers { rip = rip })))
+          ≡ true)
+        (eq-ofNat cpu.registers.rip (base + offset) is_at) (is_seen access can _ is_wide made) in
+    cc only (seen, quiet cpu)

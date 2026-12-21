@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding a place either stops, or arrives at one pointer whatever is done next.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use
+    Action, Context, as_pointer, as_usize, concrete, gives, performs, with_layout
+from RattleDenotation.Expressions use Locals, offset_by, read, with_field, with_place
+from RattleDenotation.Intrinsics use as_word, moved_by
+from RattleIntegers.Integer use pos, ◌*ℤ◌
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Place, deref, element_of, field_of, further, type_overflow, unaligned
+from RattleLanguage.Types use Concrete, array_of, simd_of, variants_of
+from RattleLanguage.Value use Pointer, Value
+from RattleMirOptimizer.Proofs.Locals.Operands use Next
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost, at_most_equal
+from RattleMirOptimizer.Propagate use type_of_element, type_of_field, type_of_place
+from RattleTrees.Node use Node
+from native.List use get_elem?
+from std.List use List
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- It faults or aborts.
+abbrev pub Stops : Option Action → Type 0
+Stops none = Unit
+Stops (some (Node.op (inl (RattleDenotation.Operations.abort _)) _)) = Unit
+Stops _ = ⊥
+
+pub stops_never_gives :
+    (result : Option Action) (value : Value) → Stops result → result ≡ gives value → ⊥
+stops_never_gives _ _ stops same = subst Stops same stops
+
+pub data Arrives (HasType : Concrete → Type 0) (finding : Next → Option Action) : Type 0 where
+  stopped : (result : Option Action)
+      → Stops result
+      → ((next : Next) → finding next ≡ result)
+      → Arrives HasType finding
+  arrived : (pointer : Pointer) (ty : Concrete)
+      → HasType ty
+      → ((next : Next) → finding next ≡ next pointer ty)
+      → Arrives HasType finding
+
+mod _ {P : Concrete → Type 0} where
+  arrives_bind : {A : Type 0} (first : Option A) (rest : A → Next → Option Action)
+      → ((a : A) → first ≡ some a → Arrives P (rest a))
+      → Arrives P λ next. bind first λ a. rest a next
+  arrives_bind none _ _ = stopped none tt λ _. refl
+  arrives_bind (some a) _ each = each a refl
+
+  arrives_layout : (context : Context) (ty : Concrete) (rest : Layout → Next → Option Action)
+      → ((layout : Layout) → Arrives P (rest layout))
+      → Arrives P λ next. with_layout context ty λ layout. rest layout next
+  arrives_layout context ty rest each = by_cases (layout_of context.declarations ty)
+    where
+      by_cases : (found : Option Layout)
+          → Arrives P λ next. elim found [
+            | some layout ↦ rest layout next
+            | none ↦ performs (RattleDenotation.Operations.abort type_overflow) absurd
+          ]
+      by_cases (some layout) = each layout
+      by_cases none =
+          stopped (performs (RattleDenotation.Operations.abort type_overflow) absurd) tt λ _. refl
+
+  arrives_then : {Q : Concrete → Type 0} {first : Next → Option Action}
+      → Arrives Q first
+      → (rest : Pointer → Concrete → Next → Option Action)
+      → ((pointer : Pointer) (ty : Concrete) → Q ty → Arrives P (rest pointer ty))
+      → Arrives P λ next. first λ pointer ty. rest pointer ty next
+  arrives_then (stopped result stops same) _ _ = stopped result stops λ _. same _
+  arrives_then (arrived pointer ty typed same) rest each =
+      subst (Arrives P) (fun_ext λ next. sym (same λ p t. rest p t next)) (each pointer ty typed)
+
+pub get_elem?-repeat : {A : Type 0} (count index : ℕ) (a b : A)
+    → get_elem? (RattleLanguage.Options.repeat count a) index ≡ some b
+    → a ≡ b
+get_elem?-repeat zero _ _ b found = absurd (none-ne-some b found)
+get_elem?-repeat (suc _) zero a b found = some-injective a b found
+get_elem?-repeat (suc count) (suc index) a b found = get_elem?-repeat count index a b found
+
+mod _ (context : Context) (locals : Locals) where
+  field_arrives : (P : Concrete → Type 0) (variant index : ℕ) (pointer : Pointer) (ty : Concrete)
+      → ((own : Concrete) → type_of_field context variant index ty ≡ some own → P own)
+      → Arrives P λ next. with_field context locals variant index next pointer ty
+  field_arrives P variant index pointer ty typed = arrives_layout context ty _ λ _.
+      arrives_bind (shape_of context.declarations ty) _ λ shape _.
+        arrives_bind (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+          λ field _. arrives_bind (variants_of context.declarations ty) _ λ variants has_variants.
+            arrives_bind (bind (get_elem? variants variant) λ types. get_elem? types index) _
+              λ own has_own.
+                arrived (offset_by pointer field.offset) own
+                  (typed own (
+                    ap
+                      (λ (it : Option (List (List Concrete))).
+                        bind it
+                          λ each. bind (get_elem? each variant) λ types. get_elem? types index)
+                      has_variants
+                    ∙ has_own))
+                  λ _. refl
+
+  pub place_arrives : (place : Place)
+      → Arrives (λ ty. type_of_place context place ≡ some ty) (with_place context locals place)
+  place_arrives (deref a ty) = arrives_bind (bind (read context locals a) as_pointer) _ λ pointer _.
+      arrives_bind (concrete context ty) (λ own next. next pointer own)
+        λ own found. arrived pointer own found λ _. refl
+  place_arrives (field_of place variant index) =
+      arrives_then (place_arrives place)
+        (λ pointer ty next. with_field context locals variant index next pointer ty)
+        λ pointer ty typed. field_arrives _ variant index pointer ty λ own found.
+          ap (λ (it : Option Concrete). bind it (type_of_field context variant index)) typed ∙ found
+  place_arrives (further place a) =
+      let inner = place_arrives place in
+      arrives_bind (bind (read context locals a) (as_word context)) _ λ count _.
+        arrives_then inner
+          (λ pointer ty next.
+            with_layout context ty
+              λ layout. next (moved_by context pointer (count *ℤ pos layout.size)) ty)
+          λ pointer ty typed. arrives_layout context ty _ λ layout.
+            arrived (moved_by context pointer (count *ℤ pos layout.size)) ty typed λ _. refl
+  place_arrives (unaligned place) = place_arrives place
+  place_arrives (element_of place a) =
+      let inner = place_arrives place in
+      arrives_bind (bind (read context locals a) (as_usize context)) _
+        λ index _. arrives_then inner (element index) (by_cases index)
+    where
+      element : ℕ → Pointer → Concrete → Next → Option Action
+      element index pointer ty next = elim ty [
+        | array_of own count ↦ with_field context locals 0 index next pointer (array_of own count)
+        | simd_of own count ↦ with_field context locals 0 index next pointer (simd_of own count)
+        | _ ↦ none
+      ]
+
+      by_cases : (index : ℕ) (pointer : Pointer) (ty : Concrete)
+          → type_of_place context place ≡ some ty
+          → Arrives
+              (λ own. type_of_place context (element_of place a) ≡ some own)
+              (element index pointer ty)
+      by_cases index pointer (array_of own count) typed =
+          field_arrives _ 0 index pointer (array_of own count) λ it found.
+            ap (λ (whole : Option Concrete). bind whole type_of_element) typed
+            ∙ ap some (get_elem?-repeat count index own it found)
+      by_cases index pointer (simd_of own count) typed =
+          field_arrives _ 0 index pointer (simd_of own count) λ it found.
+            ap (λ (whole : Option Concrete). bind whole type_of_element) typed
+            ∙ ap some (get_elem?-repeat count index own it found)
+      by_cases _ _ _ _ = stopped none tt λ _. refl
+
+  pub next_at_most : (place : Place) (f g : Next)
+      → ((pointer : Pointer) (ty : Concrete) → AtMost (f pointer ty) (g pointer ty))
+      → AtMost (with_place context locals place f) (with_place context locals place g)
+  next_at_most place f g each = elim (place_arrives place) [
+    | stopped _ _ same ↦ at_most_equal (same f ∙ sym (same g))
+    | arrived pointer ty _ same ↦ subst₂ AtMost (sym (same f)) (sym (same g)) (each pointer ty)
+  ]

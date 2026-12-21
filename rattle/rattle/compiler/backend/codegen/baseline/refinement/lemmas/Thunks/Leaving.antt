@@ -1,0 +1,234 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a thunk gives its result back.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ForEach, Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Running use set_register-same
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, set_register
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, bytes_from, in_float, in_many_words, in_two_words, in_word,
+    result_register, returning_by_size, word_bytes
+from Rattle.x64_refinement.specs.Instructions use
+    Lea, Mem, Mov, R11, Rax, Rbp, Rdx, Register, Ret, Rsp, Xmm0
+from Rattle.x64_refinement.specs.Internal.Frame use above
+from Rattle.x64_refinement.specs.Internal.Thunk use
+    GiveResult, NeedsNoTable, Returning, as_it_is, frame_word, from_float, parameter_total,
+    spilled_if_small
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, DescribedIn, Heap, HoldsIn, assuming, at_address, at_core,
+    entry_core, frame_base, go, stack_limit, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Calls.Returning use
+    keeps_result, large_by_address, position-result_register, result_in, result_keeps_frame, spread,
+    spread_by_size
+from Rattle.x64_refinement.specs.Lemmas.Control.Continuations use ending
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept, bounds, kept, the_start
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use read_private
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Forwarding use byte_of_word
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Saving use
+    HasExitWords, frame_word_is, table_place, thunk_bottom
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, value_size
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Proofs.Frame use InFrame, is_spill, no_slots
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Syntax use TermIndex
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from std.List use List
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub returned_bytes : Passing → (address : ℕ) → Core → ℕ → ℕ
+returned_bytes passing address s = elim passing [
+  | by_address ↦ bytes_from address s.bytes
+  | in_float ↦ word_bytes (s.xmm Xmm0)
+  | in_two_words ↦ word_bytes (s.register Rax + 2 ^ 64 * s.register Rdx)
+  | in_many_words _ ↦ spread s
+  | _ ↦ word_bytes (s.register Rax)
+]
+
+as_result_in : (passing : Passing) (address : ℕ) (s : Core)
+    → result_in passing address s ≡ returned_bytes passing address s
+as_result_in by_address _ _ = refl
+as_result_in _ _ _ = refl
+
+-- How the direct call's result, of this size, becomes the thunk's.
+pub data Gives (Found : TermIndex → Type 0) (size : ℕ)
+    : (outer inner : Passing) → Returning → Type 0 where
+  keeping : (way : Passing) → Gives Found size way way as_it_is
+  taking_float : Gives Found size in_word in_float from_float
+  spilling : (term : TermIndex) (outer : Passing)
+      → Found term
+      → (size ≤ 56) × (outer ≡ returning_by_size size)
+      → Gives Found size outer by_address (spilled_if_small term)
+  not_spilled : (term : TermIndex)
+      → Found term
+      → 56 < size
+      → Gives Found size by_address by_address (spilled_if_small term)
+
+-- Where the direct call is told to put its result.
+abbrev pub result_address :
+    {linked : Linked} → Activation linked → (outer : Passing) → Returning → ℕ
+result_address this by_address _ = (entry_core this).register R11
+result_address this _ (spilled_if_small _) = table_place this - 48
+result_address this _ _ = (entry_core this).register R11
+
+pub spill_address :
+    {linked : Linked} (this : Activation linked) (size : ℕ) (outer : Passing) (term : TermIndex)
+    → (size ≤ 56) × (outer ≡ returning_by_size size)
+    → result_address this outer (spilled_if_small term) ≡ table_place this - 48
+spill_address _ size by_address _ facts =
+    absurd (omega only (facts.0, large_by_address size (sym facts.1)))
+spill_address _ _ _ _ _ = refl
+
+pub callers_address :
+    {linked : Linked} (this : Activation linked) (outer : Passing) (way : Returning)
+    → NeedsNoTable way
+    → (entry_core this).register R11 ≡ result_address this outer way
+callers_address _ _ (spilled_if_small _) never = absurd never
+callers_address _ by_address _ _ = refl
+callers_address _ _ _ _ = refl
+
+mod _ (at : Placement) (this : Activation at.image) (aim : Aim this) (tree : Computation)
+    (h : Heap) where
+  pub record IsEnding (bytes : ℕ → ℕ) (rbp : ℕ) (others : List ℕ) : Type 0 where
+    pub has_rbp : rbp ≡ frame_base this
+    pub keeps_others : others ≡ (kept (entry_core this)).others
+    pub has_words : HasExitWords this bytes
+    pub has_return_address :
+        load 8 (frame_base this + 8) bytes ≡ load 8 (frame_base this + 8) this.start.cpu.bytes
+    pub in_frame :
+        InFrame (the_start this) (DescribedIn this h.shared.tables) no_slots h.shared.memory bytes
+
+  abbrev pub Ends : Core → Type 0
+  Ends s = IsEnding s.bytes (s.register Rbp) (kept s).others
+
+  mod _ (fits : stack_limit this + 80 + 32 * parameter_total this.plan ≤ frame_base this) where
+    reads_own : (s : Core)
+        → Ends s
+        → IsWellFormed this.host.setting h.shared.memory s.bytes
+        → (address : ℕ) → (thunk_bottom this ≤ address) × (address ≤ frame_base this + 8)
+        → CanRead this h address 8
+    reads_own s ending well_formed address inside = read_private this h address 8 λ a here.
+        let limits : (this.host.setting.stack.start ≤ a) × (a < end_of this.host.setting.stack) =
+          omega only (here, inside, fits, bounds this) in
+        is_spill ending.in_frame well_formed a (omega only (here, inside, bounds this))
+          (grind_qf only limits) λ _ _ never. cc only never
+
+    loads_words : (from : ℕ) (s : Core)
+        → Ends s
+        → (count to : ℕ) → count ≤ 7
+        → ForEach count
+            (λ index. Is (
+              Mov
+                (result_register index)
+                (Mem (frame_word (parameter_total this.plan + 9 - index)))))
+            at from to
+        → ((register : Register → ℕ)
+            → kept (record s { register = register }) ≡ kept s
+            → ((index : ℕ)
+                → index < count
+                → register (result_register index)
+                  ≡ load 8 (table_place this - 48 + 8 * index) s.bytes)
+            → At aim tree h to (record s { register = register }))
+        → At aim tree h from s
+    loads_words _ s _ zero _ _ code rest =
+        at_address code (rest s.register refl λ _ never. absurd (omega only never))
+    loads_words from s ending (suc count) to inside code rest =
+        loads_words from s ending count code.middle (omega only inside) code.first
+          λ register keeps so_far. assuming λ well_formed _.
+            let t = record s { register = register } in
+            let r = result_register count in
+            let still : Ends t =
+              subst⁻¹ (λ (k : Kept). IsEnding k.bytes k.rbp k.others) keeps ending in
+            let address = effective (frame_word (parameter_total this.plan + 9 - count)) t in
+            let is_address : address ≡ table_place this - 48 + 8 * count =
+              frame_word_is this t _ still.has_rbp (omega only (fits, inside))
+              ∙ omega only (fits, inside) in
+            let word = load 8 address s.bytes in
+            go code.rest tt
+              (reads_own t still well_formed address (omega only (is_address, fits, inside))) refl
+              (rest (set_register r word t).register (result_keeps_frame count word t ∙ keeps)
+                λ index within.
+                  by_equality index count
+                    (λ same.
+                      rw same (set_register-same r word t ∙ ap (λ a. load 8 a s.bytes) is_address))
+                    λ differs.
+                      keeps_result r word t index
+                        (omega only (differs, within, inside, position-result_register count))
+                      ∙ so_far index (omega only (differs, within)))
+
+    pub gives_result :
+        (Found : TermIndex → Type 0) (value : Value) {outer inner : Passing} {way : Returning}
+        → Gives Found (value_size (the_declarations this) value) outer inner way
+        → (from to : ℕ) (s : Core) → Ends s
+        → GiveResult this.plan way at from to
+        → HoldsIn this h.shared value (returned_bytes inner (result_address this outer way) s)
+        → ((t : Core)
+            → Ends t
+            → HoldsIn this h.shared value (returned_bytes outer ((entry_core this).register R11) t)
+            → At aim tree h to t)
+        → At aim tree h from s
+    gives_result _ value (keeping way) from to s ending code holds rest = at_address code (
+        rest s ending (
+          subst⁻¹ (λ a. HoldsIn this h.shared value (returned_bytes way a s))
+            (callers_address this way as_it_is tt) holds))
+    gives_result _ _ taking_float from to s ending code holds rest =
+        go code tt tt refl (rest (set_register Rax (s.xmm Xmm0) s) ending holds)
+    gives_result _ _ (not_spilled _ _ _) from to s ending code holds rest =
+        loads_words from s ending 7 to (omega only) code λ register keeps _.
+          rest _ (subst⁻¹ (λ (k : Kept). IsEnding k.bytes k.rbp k.others) keeps ending) holds
+    gives_result _ value (spilling term outer _ facts) from to s ending code holds rest =
+        let size = value_size (the_declarations this) value in
+        let start = table_place this - 48 in
+        let r11 = (entry_core this).register R11 in
+        loads_words from s ending 7 to (omega only) code λ register keeps loaded.
+          assuming λ well_formed words.
+            let t = record s { register = register } in
+            rest t (subst⁻¹ (λ (k : Kept). IsEnding k.bytes k.rbp k.others) keeps ending) (
+              holds_moves _ holds λ i within.
+                let here : start + 8 * (i / 8) + i % 8 ≡ start + i = omega only in
+                ap (λ it. returned_bytes it r11 t i) facts.1
+                ∙ ap (λ it. it i) (sym (as_result_in (returning_by_size size) r11 t))
+                ∙ sym (spread_by_size size r11 t i (within, facts.0, words.register Rax))
+                ∙ ap (λ word. word_bytes word (i % 8))
+                    (loaded (i / 8) (omega only (within, facts.0)))
+                ∙ byte_of_word _ (i % 8) s.bytes well_formed.has_bytes (omega only)
+                ∙ ap s.bytes here
+                ∙ ap (λ a. s.bytes (a + i)) (sym (spill_address this size outer term facts)))
+
+    pub leaves_thunk : (from to : ℕ) (s : Core)
+        → Ends s
+        → (Is (Lea Rsp (above Rbp 8)) ▹ Is (Mov Rbp (Mem (above Rbp 0))) ▹ Is Ret) at from to
+        → At aim tree h (load 8 ((entry_core this).register Rsp) this.start.cpu.bytes) (
+            set_register Rsp ((entry_core this).register Rsp + 8) (
+              set_register Rbp
+                ((entry_core this).register Rbp)
+                (set_register Rsp ((entry_core this).register Rsp) s)))
+        → At aim tree h from s
+    leaves_thunk from to s ending code rest = assuming λ well_formed _.
+        let limits = bounds this & ending.has_rbp & fits in
+        let top = effective (above Rbp 8) s in
+        let base = effective (above Rbp 0) s in
+        let is_top : top ≡ frame_base this + 8 = omega only limits in
+        let is_base : base ≡ frame_base this = omega only limits in
+        let has_rsp = sym (is_top ∙ (bounds this).1) in
+        let has_rbp = sym (ending.has_words 0 base refl (omega only is_base)) in
+        let is_back =
+          ap (λ a. load 8 a s.bytes) is_top
+          ∙ ending.has_return_address
+          ∙ ap (λ a. load 8 a this.start.cpu.bytes) (bounds this).1 in
+        go code.first tt tt refl (
+          go code.rest.first tt (reads_own s ending well_formed base (omega only is_base)) refl (
+            go code.rest.rest
+              (subst⁻¹ IsUserAddress is_back this.is_entry.is_call.passes.can_return)
+              (reads_own s ending well_formed top (omega only is_top)) refl
+              (at_address (sym is_back) (
+                at_core
+                  (λ i.
+                    set_register Rsp (has_rsp i + 8)
+                      (set_register Rbp (has_rbp i) (set_register Rsp (has_rsp i) s)))
+                  rest))))

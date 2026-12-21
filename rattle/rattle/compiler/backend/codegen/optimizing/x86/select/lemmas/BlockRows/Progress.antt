@@ -1,0 +1,368 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- flags::drop_redundant_compares: what has been swept, block by block, and how that makes a Swept
+-- function.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Run, Signatures
+from Rattle.mid_flow.types use graph-Graph as FlowGraph
+from Rattle.select_base.specs.Emits use decide_eq, get_or-set_here, get_or-set_other
+from Rattle.select_base.specs.Lemmas.Places.Placed use at_map, at_take, get_or_at, to_map, to_take
+from Rattle.selected.specs.Lemmas.Compare use order
+from Rattle.wide_low.specs.Graph use end_of, graph as graph_at
+from Rattle.wide_low.specs.Grown use Sized
+from Rattle.wide_low.specs.TheConstants use BLOCKS
+from Rattle.wide_low.types use Inst, Term
+from Rattle.wide_x64_low.specs.Low use Block, Func, LowEnd, LowInst, LowTerm, Regs, graph
+from Rattle.x64_select.specs.Flags use
+    BlockIn, BlockSwept, Clear, IsTable, KnownFrom, RowsFit, end_at, known_of, no_block, sole_of,
+    with_insts
+from Rattle.x64_select.specs.Lemmas.BlockRows.Walking use Span, Span-ext, end_with
+from Rattle.x64_select.types use flags-FlagState as FlagState
+from Rattle.x64_select_theory.specs.Lemmas.SweepRules use Covers-refl, Hands-nothing, Walk-kept
+from Rattle.x64_select_theory.specs.Swept use
+    Goes, Known, Leaves, Says, Swept, Walk, end_reads, nothing, reads as lines_read, unknown
+from RattleLemmas.Proofs.Tests use eqb_of_eq, not-eqb_of_ne
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, set, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map
+from std.Logic use inl, inr, ⊎_elim, ◌≢◌, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the rows of a block
+abbrev pub fst_of : Func → ℕ → ℕ
+fst_of f b = (get_or f.blocks b no_block).insts.first
+
+abbrev pub last_of : Func → ℕ → ℕ
+last_of f b = (get_or f.blocks b no_block).insts.first + (get_or f.blocks b no_block).insts.len
+
+abbrev pub Sp : Func → List LowInst → ℕ → List LowInst
+Sp f l b = Span l (fst_of f b) (last_of f b)
+
+abbrev pub left_at : List FlagState → ℕ → Known
+left_at left b = known_of (get_or left b FlagState.Nothing)
+
+-- a block that has a walk, and what its end says
+abbrev pub Walked : Func → List LowInst → List FlagState → (ℕ → Known) → ℕ → Type 0
+Walked f l left entry b =
+    (k : Known) × Walk (end_reads (end_at f b)) (entry b) (Sp f f.insts b) (Sp f l b) k
+    × ((t : Regs) → Says k t → Says (left_at left b) t)
+    × (IsTable (get_or f.blocks b no_block).term → left_at left b ≡ unknown)
+
+-- a block that has not been swept
+abbrev pub Fresh : Func → List LowInst → List FlagState → (ℕ → Known) → ℕ → Type 0
+Fresh f l left entry b =
+    (entry b ≡ unknown)
+    × (get_or left b FlagState.Nothing ≡ FlagState.Nothing)
+    × ((r : ℕ) → fst_of f b ≤ r → r < last_of f b → get_or l r Inst.Nop ≡ get_or f.insts r Inst.Nop)
+
+-- where what a block starts from came from
+abbrev pub Link : FlowGraph → List FlagState → (ℕ → Known) → ℕ → ℕ → Type 0
+Link g left entry i x =
+    (entry x ≡ unknown)
+    ⊎ ((s : ℕ) × (sole_of g x ≡ some s)
+        × (s < BLOCKS)
+        × (get_or g.rank s 0 < i)
+        × (entry x ≡ left_at left s))
+
+pub record Progress (f : Func) (l : List LowInst) (g : FlowGraph) (left : List FlagState) (i : ℕ)
+    : Type 0 where
+  pub entry : ℕ → Known
+  pub first : entry 0 ≡ unknown
+  pub walked : (b : ℕ) → b < f.nblocks → Walked f l left entry b
+  pub fresh : (b : ℕ) → b < f.nblocks → Fresh f l left entry b ⊎ (get_or g.rank b 0 < i)
+  pub links : (x : ℕ) → Link g left entry i x
+
+-- nothing swept yet
+pub Progress-start : (f : Func) (g : FlowGraph) (left : List FlagState)
+    → ((b : ℕ) → b < f.nblocks → get_or left b FlagState.Nothing ≡ FlagState.Nothing)
+    → Sized f
+    → Progress f f.insts g left 0
+Progress-start f g left clear z = record {
+  entry = λ b. unknown;
+  first = refl;
+  walked = λ b l. (unknown, Walk-kept (end_reads (end_at f b)) (Sp f f.insts b),
+      λ t s. rw (clear b l) tt, λ h. rw (clear b l) refl);
+  fresh = λ b l. inl (refl, clear b l, λ r x y. refl);
+  links = λ x. inl refl;
+}
+
+-- two blocks do not share a row
+rows_apart : (f : Func) (g : FlowGraph) (sigs : Signatures) (a b r : ℕ)
+    → Clear f g sigs f.nblocks
+    → a < f.nblocks
+    → b < f.nblocks
+    → a ≢ b
+    → fst_of f b ≤ r
+    → r < last_of f b
+    → (r < fst_of f a) ⊎ (last_of f a ≤ r)
+rows_apart f g sigs a b r c la lb n x y =
+    ⊎_elim (λ l. let e = c.apart a b l lb in inr omega)
+      (λ h.
+        ⊎_elim (λ q. absurd (n (sym q))) (λ q. let e = c.apart b a omega la in inl omega)
+          (decide_eq b a))
+      (order a b)
+
+-- the entry with one block's start
+abbrev swapped : (ℕ → Known) → ℕ → Known → ℕ → Known
+swapped entry x k b = cond (eqb b x) k (entry b)
+
+swapped_here : (entry : ℕ → Known) (x : ℕ) (k : Known) → swapped entry x k x ≡ k
+swapped_here entry x k = rw (eqb_of_eq x x refl)
+
+swapped_other : (entry : ℕ → Known) (x b : ℕ) (k : Known) → b ≢ x → swapped entry x k b ≡ entry b
+swapped_other entry x b k n = rw (not-eqb_of_ne b x n)
+
+left_here : (left : List FlagState) (x : ℕ) (s : FlagState)
+    → x < length left
+    → left_at (set left x s) x ≡ known_of s
+left_here left x s h = rw (get_or-set_here left x s FlagState.Nothing h)
+
+left_other : (left : List FlagState) (x b : ℕ) (s : FlagState)
+    → b ≢ x
+    → left_at (set left x s) b ≡ left_at left b
+left_other left x b s n = rw (get_or-set_other left x b s FlagState.Nothing n)
+
+swapped-zero :
+    (entry : ℕ → Known) (x : ℕ) (k : Known) → x ≡ 0 → k ≡ unknown → swapped entry x k 0 ≡ unknown
+swapped-zero entry x k e u = rw e (swapped_here entry 0 k ∙ u)
+
+-- a link stands when one block that no link names changes
+Link-on :
+    (g : FlowGraph) (left : List FlagState) (entry : ℕ → Known) (i x y : ℕ) (k : Known)
+    (s : FlagState)
+    → get_or g.rank x 0 ≡ i
+    → y ≢ x
+    → Link g left entry i y
+    → Link g (set left x s) (swapped entry x k) (i + 1) y
+Link-on g left entry i x y k s rank n (inl e) = inl (swapped_other entry x y k n ∙ e)
+Link-on g left entry i x y k s rank n (inr u) =
+    let other : u.0 ≢ x = λ e. let same = rw e at u.3 in omega in
+    inr (u.0, u.1, u.2, omega u.3,
+      swapped_other entry x y k n ∙ u.4 ∙ sym (left_other left x u.0 s other))
+
+Link-here :
+    (g : FlowGraph) (left : List FlagState) (entry : ℕ → Known) (i x : ℕ) (s : FlagState)
+    (k : Known)
+    → get_or g.rank x 0 ≡ i
+    → KnownFrom g left x i k
+    → Link g (set left x s) (swapped entry x k) (i + 1) x
+Link-here g left entry i x s k rank (inl e) = inl (swapped_here entry x k ∙ e)
+Link-here g left entry i x s k rank (inr u) =
+    let other : u.1 ≢ x = λ e. let same = rw e at u.4 in omega in
+    inr
+      (u.1, u.2, u.3, omega u.4, swapped_here entry x k ∙ u.5 ∙ sym (left_other left x u.1 s other))
+
+-- one block more
+pub Progress-step :
+    (f : Func) (l l' : List LowInst) (g : FlowGraph) (sigs : Signatures) (left : List FlagState)
+    (i x : ℕ) (known res : FlagState)
+    → Sized f
+    → length l ≡ length f.insts
+    → x < length left
+    → Clear f g sigs f.nblocks
+    → Progress f l g left i
+    → x < f.nblocks
+    → get_or g.rank x 0 ≡ i
+    → KnownFrom g left x i (known_of known)
+    → BlockSwept (with_insts f l) (with_insts f l') x (known_of known) (known_of res)
+    → length l' ≡ length f.insts
+    → Progress f l' g (set left x res) (i + 1)
+Progress-step f l l' g sigs left i x known res z long room clear p lx rank from swept long' =
+    let k = known_of known in
+    let entry = swapped p.entry x k in
+    let left' = set left x res in
+    let fresh : Fresh f l left p.entry x = ⊎_elim (λ u. u) (λ u. absurd omega) (p.fresh x lx) in
+    let in_table : last_of f x ≤ length f.insts = omega (clear.fits x lx, z.ninsts, z.insts) in
+    let ordered : fst_of f x ≤ last_of f x = omega in
+    let same_x : Sp f l x ≡ Sp f f.insts x =
+      Span-ext f.insts l (fst_of f x) (last_of f x) Inst.Nop in_table ordered long fresh.2 in
+    let walk_x : Walk (end_reads (end_at f x)) k (Sp f f.insts x) (Sp f l' x) swept.final =
+      subst (λ (e : LowEnd). Walk (end_reads e) k (Sp f f.insts x) (Sp f l' x) swept.final)
+        (end_with f l (get_or f.blocks x no_block).term)
+        (subst
+          (λ (a : List LowInst).
+            Walk (end_reads (end_at (with_insts f l) x)) k a (Sp f l' x) swept.final)
+          same_x swept.walk) in
+    let keeps : (b r : ℕ)
+        → b < f.nblocks
+        → b ≢ x
+        → fst_of f b ≤ r
+        → r < last_of f b
+        → get_or l' r Inst.Nop ≡ get_or l r Inst.Nop =
+      λ b r lb n u v.
+        swept.outside r (rows_apart f g sigs x b r clear lx lb (λ e. n (sym e)) u v) in
+    let same_b : (b : ℕ) → b < f.nblocks → b ≢ x → Sp f l' b ≡ Sp f l b = λ b lb n.
+      Span-ext l l' (fst_of f b) (last_of f b) Inst.Nop
+        (omega (clear.fits b lb, z.ninsts, z.insts, long)) omega (long' ∙ sym long)
+        λ r a c. keeps b r lb n a c in
+    let here : Walked f l' left' entry x = (swept.final, rw (swapped_here p.entry x k) walk_x,
+      λ t s. rw (left_here left x res room) (swept.says t s),
+      λ h. left_here left x res room ∙ swept.table h) in
+    let other : (b : ℕ) → b < f.nblocks → b ≢ x → Walked f l' left' entry b = λ b lb n.
+      let w = p.walked b lb in
+      (w.0, rw (swapped_other p.entry x b k n, same_b b lb n) w.1,
+        λ t s. rw (left_other left x b res n) (w.2 t s), λ h. left_other left x b res n ∙ w.3 h) in
+    record {
+      entry = entry;
+      first =
+          ⊎_elim (λ e. swapped-zero p.entry x k e (⊎_elim (λ u. u) (λ u. absurd (u.0 e)) from))
+            (λ q. swapped_other p.entry x 0 k (λ e. q (sym e)) ∙ p.first) (decide_eq x 0);
+      walked = λ b lb. ⊎_elim (λ e. rw e here) (other b lb) (decide_eq b x);
+      fresh = λ b lb.
+          ⊎_elim (λ e. inr (rw e (omega rank)))
+            (λ n.
+              ⊎_elim
+                (λ u. inl (swapped_other p.entry x b k n ∙ u.0,
+                  get_or-set_other left x b res FlagState.Nothing n ∙ u.1,
+                  λ r a c. keeps b r lb n a c ∙ u.2 r a c))
+                (λ u. inr omega) (p.fresh b lb))
+            (decide_eq b x);
+      links = λ y.
+          ⊎_elim (λ e. rw e (Link-here g left p.entry i x res k rank from))
+            (λ n. Link-on g left p.entry i x y k res rank n (p.links y)) (decide_eq y x);
+    }
+
+-- the line of blocks of a function that is whole
+abbrev pub block_line : Func → Block → List LowInst × LowEnd
+block_line f b = (rows f.insts b.insts, end_of f b.term)
+
+pub graph_line :
+    (f : Func) → (graph f).blocks ≡ cond f.full [] (map (block_line f) (take f.nblocks f.blocks))
+unfolding graph_at
+graph_line f = refl
+
+-- a block of the graph is a row of the table
+pub block_at : (f : Func) (b : ℕ) (y : List LowInst × LowEnd)
+    → get_elem? (graph f).blocks b ≡ some y
+    → (f.full ≡ false)
+      × (b < f.nblocks)
+      × (get_elem? f.blocks b ≡ some (get_or f.blocks b no_block))
+      × (y ≡ block_line f (get_or f.blocks b no_block))
+block_at f b y e = by f.full refl
+  where
+    by : (full : Bool)
+        → f.full ≡ full
+        → (f.full ≡ false)
+          × (b < f.nblocks)
+          × (get_elem? f.blocks b ≡ some (get_or f.blocks b no_block))
+          × (y ≡ block_line f (get_or f.blocks b no_block))
+    by true is = absurd (none-ne-some _ (rw (graph_line f, is) at e))
+    by false is =
+        let m = at_map (block_line f) (take f.nblocks f.blocks) b y (rw (graph_line f, is) at e) in
+        let t = at_take f.blocks f.nblocks b m.0 m.1 in
+        let same : get_or f.blocks b no_block ≡ m.0 = get_or_at f.blocks b m.0 no_block t.1 in
+        (is, t.0, rw same t.1, rw same m.2)
+
+-- the same block with other rows
+pub block_with : (f : Func) (l : List LowInst) (b : ℕ)
+    → f.full ≡ false
+    → b < f.nblocks
+    → get_elem? f.blocks b ≡ some (get_or f.blocks b no_block)
+    → get_elem? (graph (with_insts f l)).blocks b
+      ≡ some (block_line (with_insts f l) (get_or f.blocks b no_block))
+block_with f l b full less at =
+    rw (graph_line (with_insts f l), full)
+      (to_map (block_line (with_insts f l)) (take f.nblocks f.blocks) b _
+        (to_take f.blocks f.nblocks b _ less at))
+
+-- the rows of a run, by its two ends
+pub Span-run : (l : List LowInst) (r : Run) → rows l r ≡ Span l r.first (r.first + r.len)
+Span-run l r = let e : r.first + r.len - r.first ≡ r.len = omega in rw e
+
+-- what a block's end hands on
+Leaves-of : (f : Func) (t : LowTerm) (k k' : Known)
+    → ((r : Regs) → Says k r → Says k' r)
+    → (IsTable t → k' ≡ unknown)
+    → Leaves (end_of f t) k k'
+Leaves-of f (Term.Jmp l) k k' s u = s
+Leaves-of f (Term.Jcc c a b) k k' s u = s
+Leaves-of f (Term.JccEither c d a b) k k' s u = s
+Leaves-of f (Term.Table i b r cases) k k' s u = u tt
+Leaves-of f Term.Ret k k' s u = tt
+Leaves-of f Term.Trap k k' s u = tt
+
+Leaves-none : (f : Func) (t : LowTerm) (k : Known) → Leaves (end_of f t) k unknown
+Leaves-none f t k = Leaves-of f t k unknown (λ r s. tt) λ h. refl
+
+-- the sweep done
+pub Swept-of :
+    (f : Func) (l : List LowInst) (g : FlowGraph) (sigs : Signatures) (left : List FlagState)
+    (i : ℕ)
+    → Clear f g sigs f.nblocks
+    → Progress f l g left i
+    → Swept (graph f) (graph (with_insts f l))
+unfolding graph_at
+Swept-of f l g sigs left i clear p = record {
+  id = refl;
+  outgoing = refl;
+  area = refl;
+  entry = p.entry;
+  first = p.first;
+  needs = λ b. nothing;
+  block = λ b ls e at.
+      let a = block_at f b (ls, e) at in
+      let B = get_or f.blocks b no_block in
+      let w = p.walked b a.1 in
+      let ls_is : ls ≡ Sp f f.insts b =
+        ap (λ (y : List LowInst × LowEnd). y.0) a.3 ∙ Span-run f.insts B.insts in
+      let e_is : e ≡ end_at f b = ap (λ (y : List LowInst × LowEnd). y.1) a.3 in
+      let same_line : block_line (with_insts f l) B ≡ (Sp f l b, e) =
+        rw (e_is, Span-run l B.insts, end_with f l B.term) in
+      let line : get_elem? (graph (with_insts f l)).blocks b ≡ some (Sp f l b, e) =
+        block_with f l b a.0 a.1 a.2 ∙ ap some same_line in
+      let walk : Walk (end_reads e) (p.entry b) ls (Sp f l b) w.0 =
+        subst (λ (y : LowEnd). Walk (end_reads y) (p.entry b) ls (Sp f l b) w.0) (sym e_is)
+          (subst (λ (y : List LowInst). Walk (end_reads (end_at f b)) (p.entry b) y (Sp f l b) w.0)
+            (sym ls_is) w.1) in
+      let starts : lines_read ls e ≡ nothing =
+        ap (λ (y : List LowInst). lines_read y e) ls_is
+        ∙ ap (λ (y : LowEnd). lines_read (Sp f f.insts b) y) e_is
+        ∙ clear.starts b a.1 in
+      (Sp f l b, w.0, end_reads e, line, walk, rw starts (Covers-refl nothing),
+        Covers-refl (end_reads e),
+        λ x go.
+          let goes = clear.goes b x a.1 (subst (λ (y : LowEnd). Goes y x) e_is go) in
+          let leaves : Leaves e w.0 (p.entry x) =
+            subst (λ (y : LowEnd). Leaves y w.0 (p.entry x)) (sym e_is)
+              (⊎_elim (λ q. rw q (Leaves-none f B.term w.0))
+                (λ u.
+                  ⊎_elim (λ n. absurd (none-ne-some _ (sym n ∙ u.1)))
+                    (λ y.
+                      let same = some-injective _ _ (sym u.1 ∙ y) in
+                      rw (u.4, same) (Leaves-of f B.term w.0 (left_at left b) w.2 w.3))
+                    goes)
+                (p.links x)) in
+          (leaves, Hands-nothing e (end_reads e)));
+}
+
+-- what flags::block asks of the next block of the order, which has not been swept
+pub block_needs :
+    (f₀ f : Func) (g : FlowGraph) (sigs : Signatures) (left : List FlagState) (i x : ℕ)
+    → f ≡ with_insts f₀ f.insts
+    → Sized f₀
+    → Clear f₀ g sigs f₀.nblocks
+    → Progress f₀ f.insts g left i
+    → x < f.nblocks
+    → get_or g.rank x 0 ≡ i
+    → BlockIn f x × RowsFit f sigs x
+block_needs f₀ f g sigs left i x e z clear p less rank =
+    let lx : x < f₀.nblocks = rw (ap (λ (h : Func). h.nblocks) e) at less in
+    let fresh = ⊎_elim (λ u. u) (λ u. absurd omega) (p.fresh x lx) in
+    let needs : BlockIn (with_insts f₀ f.insts) x × RowsFit (with_insts f₀ f.insts) sigs x =
+      ((omega z.nblocks, omega (clear.fits x lx, z.ninsts)),
+        λ r a b. rw (fresh.2 r a b) (clear.calls x lx r a b)) in
+    subst (λ (h : Func). BlockIn h x × RowsFit h sigs x) (sym e) needs
+
+-- flags::block's answer, over rows of the function the sweep began with
+pub swept_as : (f₀ f f' : Func) (x : ℕ) (k left : Known)
+    → f ≡ with_insts f₀ f.insts
+    → BlockSwept f f' x k left
+    → BlockSwept (with_insts f₀ f.insts) (with_insts f₀ f'.insts) x k left
+swept_as f₀ f f' x k left e sw =
+    let e' : f' ≡ with_insts f₀ f'.insts = sw.others ∙ ap (λ (h : Func). with_insts h f'.insts) e in
+    subst (λ (h : Func). BlockSwept (with_insts f₀ f.insts) h x k left) e'
+      (subst (λ (h : Func). BlockSwept h f' x k left) e sw)

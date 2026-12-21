@@ -1,0 +1,423 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The dialect's `?Sized`, and its impls for `str` and `[T]`. `traits/src/sizes.rt` has the idea.
+
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Grows, HasCallee, HasExpr, HasItem, HasMethod, HasTy, HasTys
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::Checker;
+use super::methods::Probe;
+use crate::{Callee, Error, Expr, ExprKind, Feature};
+use base::{ItemId, SmallVec};
+use resolve::Method;
+use types::{Access, Head, Item, ItemKind, Items, LangItem, Owner, Receiver, Ty};
+use walk::{Preorder, Seen};
+
+impl<'src> Checker<'src> {
+    /// That of a reference to text, to a slice or to a `dyn`.
+    #[inline]
+    pub(super) fn wide_access(&self, ty: Ty) -> Option<Access>
+        requires { HasTy self.now.cx ty }
+    {
+        match self.lang_of(ty)? {
+            LangItem::RefDyn | LangItem::RefSlice | LangItem::RefStr => Some(Access::Shared),
+            LangItem::MutDyn | LangItem::MutSlice => Some(Access::Unique),
+            _ => None,
+        }
+    }
+
+    /// A trait's method whose `Self` is what a wide reference points to.
+    pub(super) fn probe_unsized(
+        &mut self,
+        reference: Ty,
+        name: &str,
+        in_scope: &[Method<'src>],
+    ) -> Probe<'src>
+        requires { HasTy self.old.cx reference × All (HasMethod self.old.cx) in_scope.now }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfOk result
+                (λ found. IfSome found (λ it. HasMethod self.new.cx it.0 × HasTy self.new.cx it.1))
+        }
+    {
+        let Some(access) = self.wide_access(reference) else {
+            return Ok(None);
+        };
+        let shared = self.as_shared(reference);
+        match self.unsized_method(shared, access, name, in_scope)? {
+            Some(method) => Ok(Some((method, shared))),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn as_shared(&mut self, reference: Ty) -> Ty
+        requires { HasTy self.old.cx reference }
+        ensures { Grows self.old.cx self.new.cx × HasTy self.new.cx result }
+    {
+        if let Some((types::Access::Unique, element)) = self.cx.as_slice(reference)
+            && let Some(shared) = self.wide_type(LangItem::RefSlice, element)
+        {
+            return shared;
+        }
+        if let Some((LangItem::MutDyn, object)) = self.cx.as_wide(reference)
+            && let Some(shared) = self.wide_type(LangItem::RefDyn, object)
+        {
+            return shared;
+        }
+        reference
+    }
+
+    fn unsized_method(
+        &mut self,
+        shared: Ty,
+        access: Access,
+        name: &str,
+        in_scope: &[Method<'src>],
+    ) -> Result<Option<Method<'src>>, resolve::Error>
+        requires { HasTy self.old.cx shared × All (HasMethod self.old.cx) in_scope.now }
+        ensures {
+            (self.new.cx ≡ self.old.cx) × IfOk result (λ it. IfSome it (HasMethod self.old.cx))
+        }
+    {
+        let mut found = None;
+        for &declared in in_scope {
+            let Some(trait_id) = declared.signature.owner().enclosing_trait() else {
+                continue;
+            };
+            if declared.signature.receiver() != Some(Receiver::Reference(access)) {
+                continue;
+            }
+
+            if let Some(method) = self.cx.unsized_method(trait_id, shared, name)? {
+                if found.is_some() {
+                    return Err(resolve::Error::AmbiguousName);
+                }
+                found = Some(method);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Borrows a `&str` or a `&[T]` that is passed as a `&P`, if it can stand in for the callee's `P`.
+    /// A `&mut [T]` lends a `&[T]` first. `place` counts the callee's parameters, with its receiver.
+    #[inline]
+    pub(super) fn as_stand_in(&mut self, callee: Callee, place: u32, value: Expr) -> Expr
+        requires { HasCallee self.old.cx callee × HasExpr self.old.cx value }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let Some(shared) = self.stand_in_type(callee, place, self.cx.ty(value)) else {
+            return value;
+        };
+        let lent = if shared == self.cx.ty(value) {
+            value
+        } else {
+            self.coerce(value, shared)
+        };
+        self.borrow(Access::Shared, lent)
+    }
+
+    #[inline]
+    fn stand_in_type(&mut self, callee: Callee, place: u32, given: Ty) -> Option<Ty>
+        requires { HasCallee self.old.cx callee × HasTy self.old.cx given }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasTy self.new.cx) }
+    {
+        let Callee::Item(id, run) = callee else {
+            return None;
+        };
+        let (function, signature) = self.cx.signature(id);
+        if signature.owner().enclosing_trait().is_some() && self.cx.settings().unsized_syntax {
+            let arguments = SmallVec::from_slice(self.cx.types(run));
+            let found = self.stand_in_for_trait(function, arguments.as_slice(), place, given);
+            if found.is_some() {
+                return found;
+            }
+        }
+
+        self.wide_access(given)?;
+        let shared = self.as_shared(given);
+        self.cx
+            .takes_stand_in(function, place, self.cx.head(shared))
+            .then_some(shared)
+    }
+
+    /// As in `Display::fmt(text, f)`. If the path names the type, as `<str as Display>::fmt` does, another
+    /// reference is coerced to it first.
+    fn stand_in_for_trait(
+        &mut self,
+        method: &Item,
+        arguments: &[Ty],
+        place: u32,
+        given: Ty,
+    ) -> Option<Ty>
+        requires {
+            HasItem self.old.cx method.now
+            × HasTys self.old.cx arguments.now
+            × HasTy self.old.cx given
+        }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasTy self.new.cx) }
+    {
+        let shared = self.as_shared(given);
+        let subject = match self.cx.head(*arguments.first()?) {
+            Head::Unknown(_) => self.cx.head(shared),
+            known => known,
+        };
+        let index = self.cx.stand_in_of_method(method, place, subject)?;
+        let named = *arguments.get(index as usize)?;
+        if self.points_to_unsized(named) {
+            return self.needs_coercion(given, named).then_some(named);
+        }
+        self.points_to_unsized(shared).then_some(shared)
+    }
+
+    fn points_to_unsized(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.wide_access(ty).is_some()
+            || matches!(self.cx.head(ty), Head::Named(id) if self.cx.scope().is_reference_form(id))
+    }
+
+    /// Whether `expected` has a `&_` where `found` has a reference to what has no size.
+    pub(super) fn asks_for_unsized(&self, expected: Ty, found: Ty) -> bool
+        requires { HasTy self.now.cx expected × HasTy self.now.cx found }
+    {
+        let (mut pairs, mut seen) = (Preorder::new((expected, found)), Seen::new());
+        while let Some((wanted, given)) = pairs.next() {
+            if self.cx.as_reference(wanted).is_some()
+                && self.holds_unknown(wanted)
+                && self.points_to_unsized(given)
+            {
+                return true;
+            }
+            if self.cx.head(wanted) == self.cx.head(given) && seen.is_new(self.cx.resolve(wanted)) {
+                pairs.enter_pairs(self.cx.children(wanted), self.cx.children(given));
+            }
+        }
+        false
+    }
+
+    /// Whether the type holds a reference to what has no size, and has a method of this name under a
+    /// `?Sized` parameter.
+    pub(super) fn has_method_for_unsized(&self, ty: Ty, name: &str) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.cx.scope().has_relaxed_member(self.cx.head(ty), name)
+            && self
+                .cx
+                .any_part(self.cx.children(ty), |part| self.points_to_unsized(part))
+    }
+
+    /// Whether it is known not to be a `&named` already.
+    fn needs_coercion(&self, given: Ty, named: Ty) -> bool
+        requires { HasTy self.now.cx given × HasTy self.now.cx named }
+    {
+        let head = match self.cx.as_reference(given) {
+            Some((_, target)) if self.cx.head(target) == self.cx.head(named) => return false,
+            Some((_, target)) => self.cx.head(target),
+            None => self.cx.head(given),
+        };
+        !matches!(head, Head::Unknown(_))
+    }
+
+    /// Refuses what would differ if a `?Sized` parameter had no size.
+    pub(super) fn check_sizes(&mut self)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let relaxed = self.relaxed_parameters();
+        if relaxed.is_empty() {
+            return;
+        }
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if self.needs_size(&relaxed, expr) {
+                self.report(
+                    self.cx.span(expr),
+                    Error::Unsupported(Feature::UnsizedPlace),
+                );
+            }
+        }
+    }
+
+    /// Those that are `?Sized`. A trait's `Self` counts only if the trait has an impl for such a parameter.
+    fn relaxed_parameters(&self) -> Vec<u32> {
+        let own = self.cx.item(self.cx.own_id());
+        let mut relaxed = Vec::new();
+        for &index in own.generics().maybe_sized() {
+            if index > 0
+                || !matches!(owner_of(own).enclosing_trait(), Some(id) if !self.cx.has_unsized_blanket(id))
+            {
+                relaxed.push(index);
+            }
+        }
+        relaxed
+    }
+
+    fn needs_size(&self, relaxed: &[u32], expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        match self.cx.kind(expr) {
+            ExprKind::Address(place) => is_among(relaxed, self.cx.head(self.cx.ty(place))),
+            ExprKind::Deref(_) => self.is_at_number(expr)
+                && self.mentions_any(relaxed, self.cx.ty(expr)),
+            ExprKind::Call(Callee::Item(id, run), _)
+            | ExprKind::Function(id, run)
+            | ExprKind::Const(id, run) => self.item_needs_size(relaxed, id, self.cx.types(run)),
+            ExprKind::Table(run) => self.prints_an_address(relaxed, self.cx.types(run)),
+            _ => false,
+        }
+    }
+
+    fn item_needs_size(&self, relaxed: &[u32], id: ItemId, arguments: &[Ty]) -> bool
+        requires { HasTys self.now.cx arguments.now }
+    {
+        let Some(item) = self.cx.items().find(id) else {
+            return false;
+        };
+        (item.is_in_library() && self.tells_stand_in(relaxed, item, arguments))
+            || self.prints_an_address(relaxed, arguments)
+    }
+
+    /// Whether the library's function measures what may be a stand-in, or takes its address.
+    fn tells_stand_in(&self, relaxed: &[u32], function: &Item, arguments: &[Ty]) -> bool
+        requires { HasTys self.now.cx arguments.now }
+    {
+        let (mut has_reference, mut has_pointer) = (false, false);
+        let measure = measure_of(self.cx.items(), function);
+        for &argument in arguments {
+            if self.is_measured(relaxed, measure, argument) {
+                return true;
+            }
+            if let Some((_, pointee)) = self.cx.as_reference(argument) {
+                has_reference |= is_among(relaxed, self.cx.head(pointee));
+            } else if let Some(pointee) = self.raw_pointee(argument) {
+                has_pointer |= is_among(relaxed, self.cx.head(pointee));
+            }
+        }
+        has_reference && has_pointer
+    }
+
+    /// Whether a witness among these is for `{:p}` of a pointer to what may be a stand-in.
+    fn prints_an_address(&self, relaxed: &[u32], arguments: &[Ty]) -> bool
+        requires { HasTys self.now.cx arguments.now }
+    {
+        self.cx.any_part(
+            arguments,
+            |part: Ty|
+                requires { HasTy self.now.cx part }
+            {
+                matches!(self.cx.head(part), Head::Impl(id) if formats_a_pointer(self.cx.items(), id))
+                    && self.starts_with_any(relaxed, part)
+            },
+        )
+    }
+
+    fn starts_with_any(&self, relaxed: &[u32], witness: Ty) -> bool
+        requires { HasTy self.now.cx witness }
+    {
+        match self.cx.children(witness).first() {
+            Some(&first) => is_among(relaxed, self.cx.head(first)),
+            None => false,
+        }
+    }
+
+    fn is_measured(&self, relaxed: &[u32], measure: Measure, argument: Ty) -> bool
+        requires { HasTy self.now.cx argument }
+    {
+        match measure {
+            Measure::Nothing => false,
+            Measure::Itself => is_among(relaxed, self.cx.head(argument)),
+            Measure::Type => self.mentions_any(relaxed, argument),
+            Measure::Size => {
+                !is_among(relaxed, self.cx.head(argument)) && self.holds_pointer(relaxed, argument)
+            }
+            Measure::Value => self.holds_pointer(relaxed, argument),
+        }
+    }
+
+    /// Whether it is such a parameter, or may hold a pointer to one.
+    fn holds_pointer(&self, relaxed: &[u32], ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        !self.cx.ends_with_parameter(relaxed, ty) && self.mentions_any(relaxed, ty)
+    }
+
+    fn mentions_any(&self, relaxed: &[u32], ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.cx
+            .any_part(&[ty], |part| is_among(relaxed, self.cx.head(part)))
+    }
+
+    fn raw_pointee(&self, ty: Ty) -> Option<Ty>
+        requires { HasTy self.now.cx ty }
+        ensures { IfSome result (HasTy self.now.cx) }
+    {
+        match self.cx.as_pointer(ty) {
+            Some((_, pointee)) => Some(pointee),
+            None => self.cx.only_argument(LangItem::NonNull, ty),
+        }
+    }
+}
+
+fn is_among(parameters: &[u32], head: Head) -> bool {
+    matches!(head, Head::Parameter(index) if parameters.contains(&index))
+}
+
+/// What a library function tells of its type argument. A pointer to a stand-in is one word, where one to
+/// what has no size would be two, so a size tells at any depth.
+#[derive(Clone, Copy)]
+enum Measure {
+    Nothing,
+    /// What differs only for the parameter itself.
+    Itself,
+    Type,
+    /// The size of a type, which has to have one.
+    Size,
+    /// The size of a value, which has to exist.
+    Value,
+}
+
+fn measure_of(items: &Items, function: &Item) -> Measure {
+    match function.name() {
+        "align_of_val" | "from_mut" | "from_ref" => Measure::Itself,
+        "needs_drop" | "type_name" | "type_name_of_val" => Measure::Type,
+        "size_of" | "transmute_copy" => Measure::Size,
+        "array" | "new" if is_of_layout(items, function) => Measure::Size,
+        "for_value" | "size_of_val" => Measure::Value,
+        _ => Measure::Nothing,
+    }
+}
+
+fn formats_a_pointer(items: &Items, id: ItemId) -> bool {
+    if let Some(trait_id) = items.implemented_by(id)
+        && let (Some(own), Some(implemented)) = (items.find(id), items.find(trait_id))
+    {
+        return own.is_in_library() && implemented.name() == "Pointer";
+    }
+    false
+}
+
+fn is_of_layout(items: &Items, function: &Item) -> bool {
+    if let Owner::Impl(owner) = owner_of(function)
+        && let Some(item) = items.find(owner)
+        && let ItemKind::Impl(it) = item.kind()
+        && let Head::Named(id) = item.own_table().head_at(it.self_ty())
+        && let Some(subject) = items.find(id)
+    {
+        return subject.name() == "Layout";
+    }
+    false
+}
+
+fn owner_of(item: &Item) -> Owner {
+    match (item.kind(), item.constant()) {
+        (ItemKind::Function(signature), _) => signature.owner(),
+        (_, Some((owner, _))) => owner,
+        _ => Owner::Module,
+    }
+}

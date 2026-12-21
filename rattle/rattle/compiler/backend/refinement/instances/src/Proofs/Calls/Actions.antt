@@ -1,0 +1,280 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Only the intrinsic makes a system call.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleDenotation.Bulk use Transfer, bulk_transfer, comparing, finally, loading, transfer_of
+from RattleDenotation.Context use
+    Action, Context, as_pointer, as_usize, concrete, gives, performs, with_layout
+from RattleDenotation.Expressions use
+    Locals, begin_storage, end_storage, evaluate, gives_in, load_from, offset_by, read,
+    store_action, with_field, with_place
+from RattleDenotation.Intrinsics use as_word, intrinsic_action, moved_by
+from RattleDenotation.Operations use abort
+from RattleDenotation.Vectors use Plan, as_all_ones, build, for_lanes, in_lane, plan_for, stores
+from RattleInstances.Calls use rvalue_calls_only
+from RattleInstances.Proofs.Calls.Trees use may_perform
+from RattleIntegers.Integer use pos, ◌*ℤ◌
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BulkOp, Intrinsic, Mode, Operand, Place, Rvalue, Ty, VectorOp, works_on_lanes
+from RattleLanguage.Types use Concrete, array_of, scalar, simd_of, variants_of
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleTrees.Node use op
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+pub data IfSome {A : Type 0} (P : A → Type 0) : Option A → Type 0 where
+  is_none : IfSome P none
+  holds : {a : A} → P a → IfSome P (some a)
+
+only_when : {A : Type 0} (P : A → Type 0) (test : Bool) (it : Option A)
+    → (test ≡ true → IfSome P it)
+    → IfSome P (cond test it none)
+only_when _ true _ if_so = if_so refl
+only_when _ false _ _ = is_none
+
+pub bound : {A B : Type 0} (P : B → Type 0) (first : Option A) (next : A → Option B)
+    → ((a : A) → IfSome P (next a))
+    → IfSome P (bind first next)
+bound _ (some a) _ each = each a
+bound _ none _ _ = is_none
+
+mod _ (may_call : (name : String) → Bool) where
+  abbrev pub is_allowed : Action → Bool
+  is_allowed (op o _) = may_perform may_call o
+  is_allowed _ = true
+
+  abbrev pub IsAllowed : Option Action → Type 0
+  IsAllowed = IfSome λ action. is_allowed action ≡ true
+
+  abbrev pub AreAllowed : List (Option Action) → Type 0
+  AreAllowed [] = Unit
+  AreAllowed (first ∷ rest) = IsAllowed first × AreAllowed rest
+
+  abbrev pub EndsAllowed : Transfer → Type 0
+  EndsAllowed (loading _ _ next) = (bytes : _) → EndsAllowed (next bytes)
+  EndsAllowed (finally action) = IsAllowed action
+
+  abbrev pub PlansAllowed : Option Plan → Type 0
+  PlansAllowed = IfSome λ (plan : Plan). AreAllowed plan.lanes
+
+  then : {A : Type 0} (first : Option A) (next : A → Option Action)
+      → ((a : A) → IsAllowed (next a))
+      → IsAllowed (bind first next)
+  then = bound λ action. is_allowed action ≡ true
+
+  abbrev passes : Option Action → Bool
+  passes (some action) = is_allowed action
+  passes none = true
+
+  tested : (it : Option Action) → passes it ≡ true → IsAllowed it
+  tested (some _) allowed = holds allowed
+  tested none _ = is_none
+
+  at_once : (action : Action) → is_allowed action ≡ true → IsAllowed (some action)
+  at_once action = tested (some action)
+
+  nothing : IsAllowed none
+  nothing = is_none
+
+  either : (test : Bool) (if_so if_not : Option Action)
+      → IsAllowed if_so
+      → IsAllowed if_not
+      → IsAllowed (cond test if_so if_not)
+  either true _ _ it _ = it
+  either false _ _ _ it = it
+
+  of_all_ones : (ty : Ty) (action : Action) → IsAllowed (as_all_ones ty action)
+  of_all_ones _ _ = tested _ grind_qf
+
+  of_mode : (mode : Mode) (value : Value) → IsAllowed (gives_in mode value)
+  of_mode _ _ = tested _ grind_qf
+
+  of_transfer : (it : BulkOp) (first : Pointer) (second : Value) (size : ℕ)
+      → IfSome EndsAllowed (transfer_of it first second size)
+  of_transfer Mir.copy_bytes _ (ptr _) _ = holds λ _. holds refl
+  of_transfer Mir.copy_nonoverlapping _ (ptr _) _ =
+      only_when EndsAllowed _ _ λ _. holds λ _. holds refl
+  of_transfer Mir.fill_bytes _ _ _ = bound EndsAllowed _ _ λ _. holds (holds refl)
+  of_transfer Mir.compare_bytes _ (ptr _) size =
+      holds λ left right. tested (comparing size left right) grind_qf
+  of_transfer _ _ _ _ = is_none
+
+  each_lane : (count : ℕ) (action : ℕ → Option Action)
+      → ((lane : ℕ) → IsAllowed (action lane))
+      → AreAllowed (for_lanes count action)
+  each_lane zero _ _ = tt
+  each_lane (suc count) action each =
+      (each 0, each_lane count (λ lane. action (suc lane)) λ lane. each (suc lane))
+
+  pub then_plan : {A : Type 0} (first : Option A) (next : A → Option Plan)
+      → ((a : A) → PlansAllowed (next a))
+      → PlansAllowed (bind first next)
+  then_plan = bound λ (plan : Plan). AreAllowed plan.lanes
+
+  by_lanes : (count : ℕ) (action : ℕ → Option Action) (result : List Value → Value)
+      → ((lane : ℕ) → IsAllowed (action lane))
+      → PlansAllowed (some (record { lanes = for_lanes count action; result = result }))
+  by_lanes count action _ each = holds (each_lane count action each)
+
+  one_lane : (action : Option Action) (result : List Value → Value)
+      → IsAllowed action
+      → PlansAllowed (some (record { lanes = [ action ]; result = result }))
+  one_lane action result allowed =
+      holds {a = record { lanes = [ action ]; result = result }} (allowed, tt)
+
+  abbrev has_no_lanes : Option Plan → Bool
+  has_no_lanes (some record { lanes = _ ∷ _; result = _ }) = false
+  has_no_lanes _ = true
+
+  no_lanes : (it : Option Plan) → has_no_lanes it ≡ true → PlansAllowed it
+  no_lanes (some record { lanes = []; result = _ }) _ = holds tt
+  no_lanes (some record { lanes = _ ∷ _; result = _ }) never = absurd (cc only never)
+  no_lanes none _ = is_none
+
+  mod _ (context : Context) where
+    pub of_bulk :
+        (it : BulkOp) (values : List Value) → IfSome EndsAllowed (bulk_transfer context it values)
+    of_bulk it [ ptr first, second, _ ] = bound EndsAllowed _ _ (of_transfer it first second)
+    of_bulk _ _ = is_none
+
+    of_layout : (ty : Concrete) (next : Layout → Option Action)
+        → ((layout : Layout) → IsAllowed (next layout))
+        → IsAllowed (with_layout context ty next)
+    of_layout ty next each =
+        elim (layout_of context.declarations ty)
+          as (λ found. IsAllowed (elim found [
+            | some layout ↦ next layout
+            | none ↦ performs (abort Mir.type_overflow) absurd
+          ])) [ some layout ↦ each layout | none ↦ holds refl ]
+
+    of_intrinsic : (it : Intrinsic) (sources : List Operand)
+        → rvalue_calls_only may_call (Mir.intrinsic it sources) ≡ true
+        → (values : List Value) → IsAllowed (intrinsic_action context it values)
+    of_intrinsic (Mir.system_call _) _ allowed _ = holds allowed
+    of_intrinsic _ _ _ _ = tested _ grind_qf
+
+    pub of_load : (ty : Ty) (pointer : Pointer) → IsAllowed (load_from context ty pointer)
+    of_load _ _ = then _ _ λ _. holds refl
+
+    pub of_begin : (ty : Ty) → IsAllowed (begin_storage context ty)
+    of_begin _ = tested _ grind_qf
+
+    pub of_end : (ty : Ty) (value : Value) → IsAllowed (end_storage context ty value)
+    of_end _ _ = tested _ grind_qf
+
+    abbrev GoesOn : (Pointer → Concrete → Option Action) → Type 0
+    GoesOn next = (pointer : Pointer) (ty : Concrete) → IsAllowed (next pointer ty)
+
+    mod _ (locals : Locals) where
+      of_field : (variant index : ℕ) (next : Pointer → Concrete → Option Action)
+          → GoesOn next
+          → GoesOn (with_field context locals variant index next)
+      of_field variant index _ each pointer ty = of_layout ty _ λ _.
+          then (shape_of context.declarations ty) _ λ shape.
+            then (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+              λ field. then (variants_of context.declarations ty) _ λ variants.
+                then (bind (get_elem? variants variant) λ types. get_elem? types index) _
+                  (each (offset_by pointer field.offset))
+
+      of_place : (place : Place) (next : Pointer → Concrete → Option Action)
+          → GoesOn next
+          → IsAllowed (with_place context locals place next)
+      of_place (Mir.deref source ty) _ each =
+          then (bind (read context locals source) as_pointer) _
+            λ pointer. then (concrete context ty) _ (each pointer)
+      of_place (Mir.field_of place variant index) next each =
+          of_place place _ (of_field variant index next each)
+      of_place (Mir.further place source) _ each =
+          then (bind (read context locals source) (as_word context)) _ λ count.
+            of_place place _ λ pointer ty.
+              of_layout ty _ λ layout. each (moved_by context pointer (count *ℤ pos layout.size)) ty
+      of_place (Mir.unaligned place) next each = of_place place next each
+      of_place (Mir.element_of place source) next each =
+          then (bind (read context locals source) (as_usize context)) _ λ index.
+            of_place place
+              (λ pointer. elim [
+                | array_of element count ↦
+                    with_field context locals 0 index next pointer (array_of element count)
+                | simd_of lane count ↦
+                    with_field context locals 0 index next pointer (simd_of lane count)
+                | _ ↦ none
+              ])
+              λ pointer. elim [
+                | array_of element count ↦
+                    of_field 0 index next each pointer (array_of element count)
+                | simd_of lane count ↦ of_field 0 index next each pointer (simd_of lane count)
+                | _ ↦ is_none
+              ]
+
+      pub of_store : (place : Place) (source : Operand) (nans : ℕ)
+          → IsAllowed (store_action context locals place source nans)
+      of_store place _ _ = of_place place _ λ _ ty. of_layout ty _ λ _. then _ _ λ _. holds refl
+
+      pub of_rvalue : (it : Rvalue)
+          → rvalue_calls_only may_call it ≡ true
+          → IsAllowed (evaluate context locals it)
+      of_rvalue (Mir.load place) _ = of_place place _ λ _ ty. of_layout ty _ λ _. holds refl
+      of_rvalue (Mir.address_of place) _ = of_place place _ λ _ _. holds refl
+      of_rvalue (Mir.variant_at place) _ =
+          of_place place _ λ _ ty. of_layout ty _ λ _. then _ _ λ _. holds refl
+      of_rvalue (Mir.intrinsic it sources) allowed =
+          search (either, nothing, then, of_intrinsic it sources allowed)
+      of_rvalue (Mir.extract _ _ _) _ = tested _ grind_qf
+      of_rvalue (Mir.variant_of _) _ = tested _ grind_qf
+      of_rvalue _ _ =
+          search (then, of_mode, of_mode Mir.any_nan, of_layout, either, at_once, refl) depth 10
+
+  on_lanes : (it : Rvalue) → works_on_lanes it ≡ true → rvalue_calls_only may_call it ≡ true
+  on_lanes _ works = grind_qf only works
+
+  mod _ (context : Context) (locals : Locals) (ty : Ty) (nans : ℕ) where
+    of_build : (action : Ty → (count lane : ℕ) → Option Action)
+        → ((own : Ty) (count lane : ℕ) → IsAllowed (action own count lane))
+        → PlansAllowed (build context locals ty nans action)
+    of_build action each = then_plan (concrete context ty) _ (elim [
+      | simd_of (scalar own) count ↦ by_lanes count (action own count) _ (each own count)
+      | _ ↦ is_none
+    ])
+
+    of_lane :
+        (it : Rvalue) (count lane : ℕ) → IsAllowed (in_lane context locals ty nans it count lane)
+    of_lane it _ _ = only_when _ _ _ λ works. of_rvalue context _ it (on_lanes it works)
+
+    of_stores : (is_scattered : Bool) (mask : Mir.Mask) (pointer source : Operand)
+        → PlansAllowed (stores context locals ty nans is_scattered mask pointer source)
+    of_stores _ _ _ _ = search (then_plan, by_lanes, then, either, at_once, refl) depth 10
+
+    pub of_plan : (it : VectorOp) → PlansAllowed (plan_for context locals ty nans it)
+    of_plan (Mir.each_lane it) = of_build _ λ _. of_lane it
+    of_plan (Mir.all_ones_if _) = search (of_build, then, of_all_ones)
+    of_plan VectorOp.lane_indices =
+        of_build (λ own _ lane. elim own [ Ty.int it ↦ gives (Value.int it (pos lane)) | _ ↦ none ])
+          λ _ _ _. tested _ grind_qf
+    of_plan (VectorOp.select _ _ _) =
+        search (of_build, then, either, at_once, nothing, refl) depth 10
+    of_plan (VectorOp.set_lane _ _ _) =
+        search (of_build, then, either, at_once, nothing, refl) depth 10
+    of_plan (VectorOp.shuffle _ _ _) =
+        search (of_build, then, either, at_once, nothing, refl) depth 10
+    of_plan (VectorOp.shuffle_by _ _ _) =
+        search (of_build, then, either, at_once, nothing, refl) depth 10
+    of_plan (VectorOp.swizzle _ _ _) =
+        search (of_build, then, either, at_once, nothing, refl) depth 10
+    of_plan (VectorOp.to_bools _) = search (of_build, then, either, at_once, nothing, refl) depth 10
+    of_plan (VectorOp.masked_load _ _ _) =
+        search (of_build, then, either, at_once, nothing, refl) depth 10
+    of_plan (VectorOp.gather _ _ _) =
+        search (of_build, then, either, at_once, nothing, refl) depth 10
+    of_plan (Mir.masked_store mask pointer source) = of_stores false mask pointer source
+    of_plan (Mir.scatter mask pointers source) = of_stores true mask pointers source
+    of_plan (VectorOp.fold _ _ _) = search (then_plan, one_lane, of_mode) depth 10
+    of_plan _ = no_lanes _ grind_qf

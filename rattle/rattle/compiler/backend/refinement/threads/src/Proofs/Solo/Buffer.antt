@@ -1,0 +1,121 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The main thread's store buffer.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Patch, Store, after_action, assigned, loads, locks, no_patch, patched,
+    seen_by, stores, through, written_by
+from RattleThreads.Machine use with_bytes
+from RattleThreads.Runs use is_buffered
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+through_at : (buffer : List Store) (a b : ℕ → ℕ) (address : ℕ)
+    → a address ≡ b address
+    → through buffer a address ≡ through buffer b address
+through_at [] _ _ _ same = same
+through_at (first ∷ rest) a b address same =
+    through_at rest (patched first.patch a) (patched first.patch b) address
+      λ i. patched first.patch (λ _. same i) address
+
+through_last : (buffer : List Store) (last : Store) (ram : ℕ → ℕ)
+    → through (buffer ++ [ last ]) ram ≡ patched last.patch (through buffer ram)
+through_last [] _ _ = refl
+through_last (first ∷ rest) last ram = through_last rest last (patched first.patch ram)
+
+pub through_leak :
+    (older : List Store) (patch : Patch) (newer : List Store) (is_kept : Bool)
+    (before after : ℕ → ℕ) (address : ℕ)
+    → after address ≡ patched patch before address
+    → (is_some (patch address) ≡ true
+        → not (any (λ (it : Store). is_some (it.patch address)) older) ≡ true)
+    → through
+        (older ++ record { patch = cond is_kept patch no_patch; is_unordered = true } ∷ newer)
+        after address
+      ≡ through (older ++ record { patch = patch; is_unordered = true } ∷ newer) before address
+through_leak [] patch newer true before after address same _ =
+    through_at newer (patched patch after) (patched patch before) address (grind_qf only same)
+through_leak [] patch newer false before after address same _ =
+    through_at newer (patched no_patch after) (patched patch before) address same
+through_leak (first ∷ rest) patch newer is_kept before after address same apart =
+    through_leak rest patch newer is_kept (patched first.patch before) (patched first.patch after)
+      address (grind_qf only (same, apart)) λ is_in. grind_qf only (apart is_in)
+
+pub seen_after : (memory : Buffered) (action : Action)
+    → CanAct memory 0 action
+    → seen_by (after_action memory 0 action) 0 ≡ patched (written_by action) (seen_by memory 0)
+seen_after _ (loads _) _ = refl
+seen_after memory (stores it) _ = through_last (memory.buffers 0) it memory.ram
+seen_after memory (locks _ new) can =
+    ap (λ it. through it (patched new memory.ram)) (can.is_drained tt)
+    ∙ ap (λ it. patched new (through it memory.ram)) (sym (can.is_drained tt))
+
+pub not_main : {A : Type 0} (table : ThreadId → A) (new : A) (n : ℕ)
+    → assigned table 0 new (suc n) ≡ table (suc n)
+not_main table new n =
+    let test : eqb (suc n) 0 ≡ false = grind_qf in ap (λ it. cond it new (table (suc n))) test
+
+pub others_after : (memory : Buffered) (action : Action) (n : ℕ)
+    → (after_action memory 0 action).buffers (suc n) ≡ memory.buffers (suc n)
+others_after memory (stores it) n = not_main memory.buffers (memory.buffers 0 ++ [ it ]) n
+others_after _ _ _ = refl
+
+abbrev pub covers : List Store → (address : ℕ) → Bool
+covers buffer address = any (λ (it : Store). is_some (it.patch address)) buffer
+
+covers_both : (a b : List Store) (address : ℕ)
+    → covers (a ++ b) address ≡ covers a address || covers b address
+covers_both [] _ _ = refl
+covers_both (_ ∷ rest) b address = grind_qf only (covers_both rest b address)
+
+pub covers_leak :
+    (older : List Store) (patch : Patch) (newer : List Store) (is_kept : Bool) (address : ℕ)
+    → covers
+        (older ++ record { patch = cond is_kept patch no_patch; is_unordered = true } ∷ newer)
+        address
+      ≡ true
+    → covers (older ++ record { patch = patch; is_unordered = true } ∷ newer) address ≡ true
+covers_leak _ _ _ true _ is_in = is_in
+covers_leak older patch newer false address is_in = grind_qf only (is_in,
+    covers_both older (record { patch = no_patch; is_unordered = true } ∷ newer) address,
+    covers_both older (record { patch = patch; is_unordered = true } ∷ newer) address)
+
+through_uncovered : (buffer : List Store) (ram : ℕ → ℕ) (address : ℕ)
+    → covers buffer address ≡ false
+    → through buffer ram address ≡ ram address
+through_uncovered [] _ _ _ = refl
+through_uncovered (first ∷ rest) ram address apart =
+    through_uncovered rest (patched first.patch ram) address (grind_qf only apart)
+    ∙ grind_qf only apart
+
+pub through_new : (buffer : List Store) (new ram : ℕ → ℕ) (pages : Range) (address : ℕ)
+    → (in_range pages address ≡ true → covers buffer address ≡ false)
+    → through buffer (with_bytes pages new ram) address
+      ≡ with_bytes pages new (through buffer ram) address
+through_new buffer new ram pages address apart =
+    by_test (in_range pages address)
+      (λ inside.
+        through_uncovered buffer (with_bytes pages new ram) address (apart inside) ∙ rw inside)
+      λ outside. through_at buffer (with_bytes pages new ram) ram address (rw outside) ∙ rw outside
+
+pub buffered_after : (memory : Buffered) (action : Action) (address : ℕ)
+    → is_buffered (after_action memory 0 action) 0 address ≡ true
+    → (is_buffered memory 0 address ≡ true) ⊎ (is_some (written_by action address) ≡ true)
+buffered_after memory (stores it) address is_in =
+    by_test (is_buffered memory 0 address) inl
+      λ was_not. inr (grind_qf only (is_in, was_not, covers_both (memory.buffers 0) [ it ] address))
+buffered_after _ _ _ is_in = inl is_in
+
+pub is_not_empty :
+    (older : List Store) (it : Store) (newer : List Store) → ¬ (older ++ it ∷ newer ≡ [])
+is_not_empty [] _ _ never = false≢true (ap (any λ _. true) (sym never))
+is_not_empty (_ ∷ _) _ _ never = false≢true (ap (any λ _. true) (sym never))

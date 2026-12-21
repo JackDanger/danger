@@ -1,0 +1,594 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `relaying` follows `relay`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.o3_interface.specs.Boundary use HasJumped
+from Rattle.o3_interface.specs.Frame use CpuOf, Frame, Scene, core, frame_at, processor_of, top
+from Rattle.o3_interface.specs.Held use ◌≼◌
+use Rattle.o3_interface.specs.Lowered as Lowering
+from Rattle.o3_interface.specs.Lowered use
+    Follows, GoesOn, IsFrom, MirState, Points, Resumes, Soon, beside, by_mid, by_mir, by_stopping,
+    calls, held_at, leads_now, memory_at, mir_of, returns
+from Rattle.o3_refinement.specs.Lemmas.Traps use has_overflowed, only_jumps_stop, overflows_at_call
+from Rattle.o3_refinement_tests.specs.Lemmas.Boundaries use
+    block_is_shown, exits, frame_top, holds_the_same
+from Rattle.o3_refinement_tests.specs.Lemmas.Entering use has_faulted, with_thread
+use Rattle.o3_refinement_tests.specs.Lemmas.RelayTrees as Trees
+from Rattle.o3_refinement_tests.specs.Lemmas.RelayTrees use decode, decodes, word
+from Rattle.o3_refinement_tests.specs.Lemmas.Syncing use
+    Describes, Running, acquires_word, after_others, reads_word, shown
+from Rattle.o3_refinement_tests.specs.Lemmas.Words use all_allowed, load_le-load
+from Rattle.o3_refinement_tests.specs.Relay use
+    Stage, calling, found, leaving, names, relay, relaying, testing, waiting
+use Rattle.wide_run.specs.Run
+from Rattle.wide_run.specs.Run use AreBytes, Bytes, perm_of
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi
+from Rattle.x64_refinement.specs.Lemmas.Activation use EndsCall, StartsCall
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_of_represents
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use or_fault
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use Encodes, IsPublic, IsWellFormed, has_byte
+from RattleFunction.Frames use frames_after
+from RattleFunction.Function use CallSite, IsExit, routine_of
+from RattleFunction.Operations use resumed, touched_after
+from RattleFunction.Processor use program_in
+from RattleFunction.Proofs.Blocks use any_at, load_is_possible
+from RattleFunction.Proofs.Frame use whose_block
+from RattleFunction.Proofs.Moves use
+    lies_on_cases, loaded_from, mapped_done, may_follow_shared, public_is_shared
+from RattleFunction.Simulation use State, after_step, arrives, assumes, by_memory, by_step
+from RattleInstances.Program use enter
+use RattleInstances.Thread as Threads
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use end_of, read_number
+from RattleLanguage.MemoryOp use load
+from RattleLanguage.Syntax use FunctionId, Ty, u64
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleLemmas.Memory use allowed, can_read, load_bytes as load_le
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Memory, load_bytes
+from RattleMemory.Result use done
+from RattleTrees.Node use choose, fault, fin, op, ret
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub site_for : FunctionId → List Caller → Pointer → CallSite
+site_for id callers pointer = record {
+  callee = record { id = id; generic_args = [] };
+  arguments = [ ptr pointer ];
+  result_type = scalar (Ty.int u64);
+  way = 0;
+  callers = callers;
+}
+
+mod _ (own : Scene) (other : FunctionId) where
+  abbrev pub scene : Scene
+  scene = record own { names = names other; area = 0 }
+
+mod _ (own : Scene) (other id : FunctionId) (callers : List Caller) (pointer : Pointer)
+    (start : State (processor_of own))
+    (starts : StartsCall own.host (site_for id callers pointer) start)
+    (same_top : top (frame_at (scene own other) start.cpu 0)
+      ≡ frame_top (scene own other) (relay other) (site_for id callers pointer) start starts)
+    (base : ℕ) where
+  abbrev here : Scene
+  here = scene own other
+
+  abbrev site : CallSite
+  site = site_for id callers pointer
+
+  abbrev declarations : Declarations
+  declarations = own.host.setting.program.declarations
+
+  abbrev frame : Frame here
+  frame = frame_at here start.cpu base
+
+  abbrev Done : State (processor_of here) → Type 0
+  Done = EndsCall own.host (relay other) site start
+
+  abbrev Runs : MirState → Bytes → Type 0
+  Runs = Running here (relay other) site start starts base same_top
+
+  abbrev Public : MirState → Type 0
+  Public now = IsPublic (Describes here now.tables) now.memory pointer.provenance
+
+  pub record AtHead (now : MirState) : Type 0 where
+    pub locals : Locals
+    pub has_pointer : locals 0 ≡ some (ptr pointer)
+    pub thread : now.thread ≡ resumed (Trees.head declarations other locals) callers
+    pub is_public : Public now
+
+  abbrev pub points : Points relaying
+  points = record {
+    At = AtHead;
+    Related = λ {now} _ s bytes. (s ≡ waiting pointer.address) × Runs now bytes;
+  }
+
+  abbrev Goes : (mir mid : Bool) → MirState → (Stage → Bytes → Type 0) → Type 1
+  Goes = Follows frame relaying Done points
+
+  abbrev Is : Stage → Bytes → Stage → Bytes → Type 0
+  Is stage = IsFrom λ _. stage
+
+  faulting : {mir mid : Bool} {now : MirState} {Known : Stage → Bytes → Type 0}
+      → now.thread ≡ resumed (node fault) callers
+      → Goes mir mid now Known
+  faulting is_fault =
+      by_mir false (λ _. ⊥) (λ _ _. has_faulted callers is_fault) λ _ never. absurd never
+
+  decoding :
+      {mir mid : Bool} {now : MirState} {Known : Stage → Bytes → Type 0} (bytes : Mir.Bytes)
+      (next : Value → Computation) (n : ℕ)
+      → now.thread ≡ resumed (or_fault (decode bytes) >>= next) callers
+      → n < 2 ^ 64
+      → ((it : ℕ) → read_number little_endian 8 bytes ≡ some it → n ≡ it)
+      → (now.thread ≡ resumed (next (word n)) callers → Goes mir mid now Known)
+      → Goes mir mid now Known
+  decoding {mir} {mid} {now} {Known} bytes next n thread fits is_number rest = by_number _ refl
+    where
+      by_number :
+          (read : Option ℕ) → read_number little_endian 8 bytes ≡ read → Goes mir mid now Known
+      by_number none is =
+          let has_none : decode bytes ≡ none = rw is in
+          faulting (
+            thread
+            ∙ ap (λ tree. resumed tree callers)
+                (ap (λ it. or_fault it >>= next) has_none ∙ fault-bind next))
+      by_number (some it) is =
+          let has_word = decodes bytes n fits (is ∙ ap some (sym (is_number it is))) in
+          rest (
+            thread
+            ∙ ap (λ tree. resumed tree callers)
+                (ap (λ it. or_fault it >>= next) has_word ∙ pure-bind (word n) next))
+
+  -- ## Returning
+
+  returning : (now : MirState) (locals : Locals) (result : Value) (n : ℕ) (bytes : Bytes)
+      → now.thread ≡ resumed (Trees.returned declarations other locals result) callers
+      → Runs now bytes
+      → Holds declarations (Encodes (Describes here now.tables) now.memory) result (word_bytes n)
+      → Goes true true now (Is (leaving n) bytes)
+  returning now locals result n bytes thread running holds = by_case _ refl
+    where
+      by_case : (b : Bool)
+          → has_type (Trees.context declarations other) result (Ty.int u64) ≡ b
+          → Goes true true now (Is (leaving n) bytes)
+      by_case false is_not = faulting (
+          thread
+          ∙ ap (λ tree. resumed tree callers)
+              (Trees.returns_badly declarations other locals result is_not))
+      by_case true is_typed = by_stopping λ s last (_, is_leaving, same).
+          rw (is_leaving, same)
+            (returns refl λ cpu count at_return.
+              let has_word : (core here cpu).register Rax ≡ n = cc only at_return.has_results in
+              arrives (
+                exits here (relay other) site start starts base same_top (beside here now cpu count)
+                  result [ n ] bytes
+                  (thread
+                    ∙ ap (λ tree. resumed tree callers)
+                        (Trees.returns declarations other locals result is_typed)
+                    ∙ ap (λ it. at_node it callers) (root-node (ret result)))
+                  running.frames running.tables running.spills running.in_frame at_return
+                  (subst⁻¹
+                    (λ it.
+                      Holds declarations (Encodes (Describes here now.tables) now.memory) result
+                        (word_bytes it))
+                    has_word holds)
+                  λ context has_context.
+                    subst (λ it. has_type it result (Ty.int u64) ≡ true)
+                      (some-injective _ context has_context) is_typed))
+
+  -- ## Calling
+
+  record HasReturned (locals : Locals) (results : List ℕ) (later : State (processor_of here))
+      : Type 0 where
+    result : Value
+    thread : later.thread ≡ resumed (Trees.returned declarations other locals result) callers
+    running : Runs (mir_of here later) later.cpu.bytes
+    holds :
+        Holds declarations
+          (Encodes (Describes here later.tables) later.memory)
+          result
+          (word_bytes (get_or results 0 0))
+
+  mod _ (now : MirState) (locals : Locals) (n : ℕ) (fits : n < 2 ^ 64) (cpu : CpuOf here)
+      (count : ℕ) (bytes : Bytes) (running : Runs now cpu.bytes)
+      (jumped : HasJumped frame ((names other).callee 1) [ n ] bytes cpu)
+      (well_formed : IsWellFormed own.host.setting now.memory cpu.bytes) where
+    abbrev next : Caller
+    next = Trees.returned declarations other locals
+
+    abbrev asking : State (processor_of here)
+    asking =
+        beside here
+          (record now {
+            thread = at_node (op (inr (Trees.invocation declarations other n)) next) callers;
+          })
+          cpu count
+
+    abbrev inner : CallSite
+    inner = record {
+      callee = record { id = other; generic_args = [] };
+      arguments = [ word n ];
+      result_type = scalar (Ty.int u64);
+      way = 0;
+      callers = next ∷ callers;
+    }
+
+    abbrev entered : State (processor_of here)
+    entered =
+        after_step (processor_of here) own.host.setting asking
+          (resumed (enter (program_in own.host.setting) (Trees.invocation declarations other n))
+            (next ∷ callers))
+          now.memory
+
+    comes_back : (after : State (processor_of here))
+        → IsExit (processor_of here) own.host.setting inner entered after
+        → Soon here (Resumes frame 1 [ n ] (HasReturned locals) now cpu) after
+    comes_back after exit = assumes λ valid.
+        let returned = exit.is_return in
+        let is_below = jumped.is_below.0 in
+        let later =
+          after_step (processor_of here) own.host.setting
+            (record after { thread = at_node (ret exit.result) (next ∷ callers) })
+            (resumed (next exit.result) callers) after.memory in
+        let still =
+          after_others here (relay other) site start starts base same_top (mir_of here later)
+            after.cpu.bytes _ running well_formed returned.memory
+            (λ address above _. grind_qf only (above, is_below, same_top)) returned.in_sync valid.0
+            returned.tables (rw exit.same_frames) in
+        with_thread exit.is_returning (
+          by_step (Threads.returns exit.result next callers) (
+            arrives ([ (core here after.cpu).register Rax ],
+              elim [ zero ↦ own.host.follows.are_words after.cpu.registers Rax | suc _ ↦ omega ],
+              record {
+                is_back = record {
+                  is_at = returned.returns.is_back.0;
+                  has_popped = returned.returns.is_back.1;
+                  keeps_registers = returned.returns.keeps_registers;
+                };
+                has_results = refl;
+                keeps_frame = λ address above spilled.
+                    returned.memory.same_private_bytes address (grind_qf only above)
+                      (running.spills address spilled);
+              },
+              still.spills,
+              record {
+                result = exit.result;
+                thread = refl;
+                running = still;
+                holds = returned.returns.has_result;
+              })))
+
+    goes_on : Soon here (GoesOn frame 1 [ n ] (HasReturned locals) now cpu true) asking
+    goes_on =
+        let has_word : (core here cpu).register Rdi ≡ n = cc only jumped.has_words in
+        let is_on_stack = starts.is_call.passes.has_result_place.is_above in
+        let is_below = jumped.is_below.0 in
+        by_step (Threads.calls (Trees.invocation declarations other n) next callers) (
+          arrives (
+            inr (refl, omega, (inner,
+              record {
+                has_entered = refl;
+                is_call = record {
+                  is_at = own.host.is_linked.entry (routine_of inner) ∙ ap some (sym jumped.is_at);
+                  in_sync = running.in_frame.agree;
+                  passes = record {
+                    has_arguments =
+                        (holds_of_represents declarations own.host.is_linked.is_for_x86
+                            (Describes here now.tables) now.memory _ (word n)
+                            (grind_qf only fits, omega only (has_word, fits), tt),
+                          tt);
+                    has_descriptor = λ _ never. absurd (omega only never);
+                    has_result_place = record {
+                      is_above = omega only (is_below, same_top, is_on_stack);
+                      each = λ _ never. absurd (grind_qf only never);
+                    };
+                    can_return = jumped.is_called.can_return;
+                    is_aligned = jumped.is_called.is_aligned;
+                    has_thread_pointer = jumped.is_called.has_thread_pointer;
+                    has_limit = jumped.is_called.has_limit;
+                    is_above_limit = jumped.is_called.is_above_limit;
+                  };
+                  stack_is_free = λ block part is_own.
+                      elim (whose_block running.in_frame block part is_own) [
+                        | inl never ↦ absurd (none-ne-some part never)
+                        | inr is_old ↦
+                            let cases =
+                              lies_on_cases _ (end_of own.host.setting.stack) part.addresses
+                                (omega only is_on_stack)
+                                (starts.is_call.stack_is_free block part is_old) in
+                            grind_qf only (cases, is_below, same_top, is_on_stack)
+                      ];
+                };
+                has_frame = refl;
+              },
+              comes_back))))
+
+  passing_on : (now : MirState) (locals : Locals) (n : ℕ) (bytes : Bytes)
+      → n < 2 ^ 64
+      → now.thread ≡ resumed
+          (node (
+            op
+              (inr (Trees.invocation declarations other n))
+              (Trees.returned declarations other locals)))
+          callers
+      → Runs now bytes
+      → Goes true true now (Is (calling n) bytes)
+  passing_on now locals n bytes fits thread running = by_stopping λ s last (_, is_calling, same).
+      rw (is_calling, same)
+        (calls true (λ ready. ready ≡ now) (HasReturned locals) (λ _. refl)
+          (λ _ _ _. arrives (refl, (refl, running.spills, tt)))
+          (λ ready cpu count is_now. rw is_now λ (shows, jumped). assumes λ valid.
+            with_thread (thread ∙ ap (λ it. at_node it callers) (root-node _)) (
+              goes_on now locals n fits cpu count bytes
+                (shown here (relay other) site start starts base same_top cpu running shows) jumped
+                valid.0))
+          (λ ready cpu count is_now stopped.
+            overflows_at_call here _ _ _ (beside here ready cpu count)
+              (ap (λ (it : MirState). it.thread) is_now
+                ∙ thread
+                ∙ ap (λ it. at_node it callers) (root-node _))
+              (has_overflowed stopped refl).1.is_at)
+          λ results later back.
+            returning (mir_of here later) locals back.result (get_or results 0 0) later.cpu.bytes
+              back.thread back.running back.holds)
+
+  -- ## Loading
+
+  record HasLoaded (now : MirState) (then : Mir.Bytes → Computation) (later : MirState)
+      : Type 0 where
+    loaded : Mir.Bytes
+    went : load_bytes now.memory pointer 8 8 ≡ done loaded
+    is_later : later ≡ record now {
+      thread = resumed (then loaded) callers;
+      steps = suc now.steps;
+      touched = touched_after (plain_access (load pointer 8 8) loaded) now.touched;
+    }
+    is_low : pointer.address + 4096 < 2 ^ 47
+
+  mod _ (now : MirState) (bytes : Bytes) (running : Runs now bytes) (is_public : Public now)
+      (loaded : Mir.Bytes) (went : load_bytes now.memory pointer 8 8 ≡ done loaded) where
+    abbrev touching : MirState
+    touching = record now {
+      touched = touched_after (plain_access (load pointer 8 8) loaded) now.touched;
+    }
+
+    holds_more : held_at frame now ≼ held_at frame touching
+    holds_more =
+        let (_, _, has_id, _, _, _) =
+          loaded_from now.memory pointer 8 8 loaded
+            (public_is_shared (Describes here now.tables) now.memory pointer is_public) went 0
+            omega in
+        rw has_id λ address. grind_qf
+
+    may_load :
+        pointer.address + 4096 < 2 ^ 47
+        → Run.load (memory_at frame touching bytes) 8 pointer.address
+          ≡ some (load_le bytes 8 pointer.address)
+    unfolding Run.load
+    may_load is_low =
+        let each : allowed can_read (perm_of (memory_at frame touching bytes)) 8 pointer.address
+            ≡ true =
+          all_allowed can_read _ 8 pointer.address λ address high low.
+            let same : pointer.address + (address - pointer.address) ≡ address = omega only high in
+            let (block_id, block, has_id, has_block, has, _) =
+              loaded_from now.memory pointer 8 8 loaded
+                (public_is_shared (Describes here now.tables) now.memory pointer is_public) went
+                (address - pointer.address) (omega only (high, low)) in
+            let has_it : has_byte address block ≡ true =
+              ap (λ it. has_byte it block) (sym same) ∙ has in
+            let some_has = any_at (has_byte address) now.memory block_id block has_block has_it in
+            let is_seen =
+              block_is_shown frame now.memory block_id block address running.spills has_block
+                has_it in
+            rw has_id (grind_qf only (some_has, is_seen, high, low, is_low)) in
+        rw each
+
+  loading : (now : MirState) (locals : Locals) (bytes : Bytes)
+      → now.thread ≡ resumed
+          (node (op (inl (on_memory (load pointer 8 8))) (Trees.loaded declarations other locals)))
+          callers
+      → Runs now bytes
+      → Public now
+      → AreBytes bytes
+      → Goes true true now (Is (found pointer.address) bytes)
+  loading now locals bytes thread running is_public are_bytes =
+      let then = Trees.loaded declarations other locals in
+      let is_shared = public_is_shared (Describes here now.tables) now.memory pointer is_public in
+      let n = load_le bytes 8 pointer.address in
+      by_mir false (HasLoaded now then)
+        (λ cpu count. assumes λ valid.
+          let at_load = thread ∙ ap (λ it. at_node it callers) (root-node _) in
+          by_memory at_load tt (may_follow_shared own.host.setting now.memory pointer is_shared)
+            (λ _. load_is_possible now.memory pointer 8 8)
+            λ _ answer memory performed.
+              let (loaded, went, same) =
+                mapped_done (load_bytes now.memory pointer 8 8) (λ it. (it, now.memory))
+                  (answer, memory) performed in
+              let (block_id, block, _, has_block, has, _) =
+                loaded_from now.memory pointer 8 8 loaded is_shared went 0 (omega only) in
+              let some_has =
+                any_at (has_byte (pointer.address + 0)) now.memory block_id block has_block has in
+              subst
+                (λ (it : Mir.Bytes × Memory).
+                  Soon here
+                    (λ later.
+                      (later.cpu ≡ cpu)
+                      × (HasLoaded now then (mir_of here later)
+                          × (false ≡ true → now.steps < later.steps)
+                          × held_at frame now ≼ held_at frame (mir_of here later)
+                          × Lowering.SpillsArePrivate frame later.memory))
+                    (record (after_step (processor_of here) own.host.setting
+                      (beside here now cpu count) (resumed (then it.0) callers) it.1) {
+                        touched = touched_after (plain_access (load pointer 8 8) it.0) now.touched;
+                      }))
+                same
+                (arrives (refl,
+                  (record {
+                    loaded = loaded;
+                    went = went;
+                    is_later = λ i. record now {
+                      thread = resumed (then loaded) callers;
+                      steps = suc now.steps;
+                      frames = frames_after (at_load i) now.frames;
+                      touched = touched_after (plain_access (load pointer 8 8) loaded) now.touched;
+                    };
+                    is_low =
+                        omega only
+                          (valid.0.is_mapped (pointer.address + 0) (grind_qf only some_has));
+                  },
+                  λ never. absurd (cc only never),
+                  holds_more now bytes running is_public loaded went, running.spills))))
+        λ later it.
+          let fits : n < 2 ^ 64 =
+            omega only
+              (load_le-load 8 pointer.address bytes are_bytes, load-lt 8 pointer.address bytes) in
+          let still : Runs (touching now bytes running is_public it.loaded it.went) bytes = record {
+            in_frame = running.in_frame;
+            frames = running.frames;
+            tables = running.tables;
+            spills = running.spills;
+          } in
+          rw it.is_later (
+            decoding it.loaded _ n refl fits
+              (λ m.
+                reads_word here now.tables now.memory bytes pointer it.loaded m is_shared
+                  running.in_frame.agree are_bytes it.went)
+              λ has_word.
+                by_mid (Is (calling n) bytes)
+                  (λ s last (_, is_found, same).
+                    rw (is_found, same,
+                        may_load now bytes running is_public it.loaded it.went it.is_low)
+                      λ junk. leads_now (junk, refl, refl))
+                  (passing_on _ (update locals 1 (word n)) n bytes fits
+                    (has_word
+                      ∙ ap (λ tree. resumed tree callers)
+                          (Trees.calls declarations other locals n fits))
+                    (record {
+                      in_frame = running.in_frame;
+                      frames = running.frames;
+                      tables = running.tables;
+                      spills = running.spills;
+                    })))
+
+  -- ## The loop
+
+  record HasAcquired (locals : Locals) (results : List ℕ) (later : State (processor_of here))
+      : Type 0 where
+    old : Mir.Bytes
+    thread : later.thread ≡ resumed (Trees.acquired declarations other locals old) callers
+    running : Runs (mir_of here later) later.cpu.bytes
+    are_bytes : AreBytes later.cpu.bytes
+    is_public : Public (mir_of here later)
+    fits : get_or results 0 0 < 2 ^ 64
+    is_number : (n : ℕ) → read_number little_endian 8 old ≡ some n → get_or results 0 0 ≡ n
+
+  testing_it : (now : MirState) (locals : Locals) (n : ℕ) (bytes : Bytes)
+      → locals 0 ≡ some (ptr pointer)
+      → n < 2 ^ 64
+      → now.thread ≡ resumed (Trees.tests declarations other locals (word n)) callers
+      → Runs now bytes
+      → Public now
+      → AreBytes bytes
+      → Goes true true now (Is (testing pointer.address n) bytes)
+  testing_it now locals n bytes has_pointer fits thread running is_public are_bytes = by_case _ refl
+    where
+      by_case : (b : Bool) → eqb n 0 ≡ b → Goes true true now (Is (testing pointer.address n) bytes)
+      by_case false is_other =
+          by_mid (Is (found pointer.address) bytes)
+            (λ s last (_, is_testing, same).
+              rw (is_testing, same, is_other) λ junk. leads_now (junk, refl, refl))
+            (loading now _ bytes
+              (thread
+                ∙ ap (λ tree. resumed tree callers)
+                    (Trees.loads declarations other own.host.is_linked.is_for_x86 locals pointer
+                      has_pointer n fits is_other))
+              running is_public are_bytes)
+      by_case true is_zero =
+          let again = update (update locals 1 (word n)) 2 (Value.bool (not (eqb n 0))) in
+          let next = resumed (Trees.head declarations other again) callers in
+          let at_choice : now.thread ≡ at_node
+                (choose (fin 0) λ _. Trees.head declarations other again) callers =
+            thread
+            ∙ ap (λ tree. resumed tree callers)
+                (Trees.goes_round declarations other own.host.is_linked.is_for_x86 locals pointer
+                  has_pointer n fits is_zero)
+            ∙ ap (λ it. at_node it callers) (root-node _) in
+          by_mid (Is (waiting pointer.address) bytes)
+            (λ s last (_, is_testing, same).
+              rw (is_testing, same, is_zero) λ junk. leads_now (junk, refl, refl))
+            (by_mir false (λ later. later ≡ record now { thread = next; steps = suc now.steps })
+              (λ _ _. with_thread at_choice (
+                by_step
+                  (Threads.chooses (fin 0) (λ _. Trees.head declarations other again) callers
+                    (0, omega))
+                  (arrives (refl, (refl, λ never. absurd (cc only never), holds_the_same frame now,
+                    running.spills)))))
+              λ later is_later. rw is_later (
+                Lowering.arrives
+                  (record {
+                    locals = again;
+                    has_pointer = has_pointer;
+                    thread = refl;
+                    is_public = is_public;
+                  })
+                  λ s last (_, is_waiting, same). (is_waiting,
+                    rw same (record {
+                      in_frame = running.in_frame;
+                      frames = running.frames;
+                      tables = running.tables;
+                      spills = running.spills;
+                    }))))
+
+  pub is_kept : (now : MirState) (point : AtHead now) → Goes false false now (points.Related point)
+  is_kept now point = by_stopping λ s bytes (is_waiting, running).
+      let then = Trees.acquired declarations other point.locals in
+      rw is_waiting (
+        calls true (λ ready. ready ≡ now) (HasAcquired point.locals)
+          (λ never. absurd (cc only never)) (λ _ _ _. arrives (refl, (refl, running.spills, tt)))
+          (λ ready cpu count is_now. rw is_now λ (shows, at_atomic). assumes λ valid.
+            with_thread
+              (point.thread
+                ∙ ap (λ tree. resumed tree callers)
+                    (Trees.acquires declarations other own.host.is_linked.is_for_x86 point.locals
+                      pointer point.has_pointer)
+                ∙ ap (λ it. at_node it callers) (root-node _))
+              (acquires_word here (relay other) site start starts base same_top now cpu count
+                pointer then callers ((names other).callee 0)
+                (shown here (relay other) site start starts base same_top cpu running shows)
+                point.is_public at_atomic valid.0 _
+                λ old n later thread still are_bytes is_public moved fits is_number accessed.
+                  inl (λ _. moved, ([ n ], elim [ zero ↦ fits | suc _ ↦ omega ], accessed,
+                    still.spills,
+                    record {
+                      old = old;
+                      thread = thread;
+                      running = still;
+                      are_bytes = are_bytes;
+                      is_public = is_public;
+                      fits = fits;
+                      is_number = is_number;
+                    }))))
+          (λ _ _ _ _ stopped. absurd (only_jumps_stop stopped refl))
+          λ results later back.
+            decoding back.old _ (get_or results 0 0) back.thread back.fits back.is_number
+              λ has_word.
+                testing_it (mir_of here later) point.locals (get_or results 0 0) later.cpu.bytes
+                  point.has_pointer back.fits has_word back.running back.is_public back.are_bytes)

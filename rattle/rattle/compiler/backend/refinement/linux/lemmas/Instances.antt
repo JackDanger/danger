@@ -1,0 +1,242 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- With no instances, the backend's theorem is the trusted one.
+
+from Prim.Native.Nat use ℕ
+use Rattle.linux.specs.Executable as Trusted
+from Rattle.linux.specs.Executable use IsCallFor, are_clear, linux_with
+from Rattle.linux.specs.Internal.Executable use IsExecutableOf, IsHost, MayShow
+from Rattle.linux.specs.Internal.Settings use launched
+use Rattle.linux.specs.Settings
+from Rattle.linux.specs.Subset use KeepsToSubset
+use RattleBehavior.Behavior as Given
+from RattleBehavior.Behavior use Behavior, HangingCalls, Snapshot
+from RattleBehavior.Proofs.Locals use HasNoMoreLocals
+from RattleDenotation.Operations use Builtin, system_call
+from RattleInstances.Behavior use Allows, IsSafe, MayReach, Source
+from RattleInstances.Declaring use plain_source
+use RattleInstances.Proofs.FromMir
+from RattleInstances.Proofs.ToMir use allows, may_reach, was_safe
+from RattleLanguage.Value use Value
+from RattleLinux.SystemCalls use kinds_named
+from RattleLinux.Translation use Kind
+from RattleThreads.Proofs.Endless.Extend use goes_on
+from X86User.Abi.Elf use File
+from X86User.Abi.Sysno use
+    Sysno, number as x86_user-specs-Abi-Sysno-number, numbers as x86_user-specs-Abi-Sysno-numbers
+from X86User.Linux.Execve.Loaded use Launch
+from X86User.Linux.Host use Host
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Machine.Interface use U64
+from X86User.Machine.UserConfig use UserConfig
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What an optimizer proves of the program that it gives the backend.
+pub record StandsFor (new : Source) (old : Given.Source) : Type 0 where
+  pub is_safe : IsSafe new
+  pub same_processor : new.config.uses_avx512 ≡ old.config.uses_avx512
+  pub needs_no_more : (operation : Builtin) (call : Sysno) (args : List U64)
+      → IsCallFor operation call args
+      → MayReach new operation
+      → Given.MayReach old operation
+  pub allows_no_more : (may_hang : HangingCalls) (behavior : Behavior)
+      → Allows new may_hang behavior
+      → Given.Allows old may_hang behavior
+
+none_are_dirty : (kinds : List Kind) → are_clear kinds [] ≡ true
+none_are_dirty (Kind.narrow ∷ _) = refl
+none_are_dirty _ = refl
+
+is_clock_call : (operands : List Value)
+    → IsCallFor (system_call "clock_gettime" operands) Sysno.clock_gettime []
+unfolding RattleCallTable.Abi.Sysno.number RattleCallTable.Abi.Sysno.numbers
+    x86_user-specs-Abi-Sysno-number x86_user-specs-Abi-Sysno-numbers
+is_clock_call _ = (refl, none_are_dirty (kinds_named "clock_gettime"))
+
+shows_first :
+    (source : Given.Source) {may_hang : HangingCalls} (behavior : Behavior) (seen : Snapshot)
+    → behavior 0 ≡ seen
+    → Given.Allows source may_hang behavior
+    → Trusted.MayShow source seen
+shows_first source _ _ same allowed = ∥∥₁_map allowed λ it. (it.run, it.clock 0, it.starts,
+    subst (Given.Explains source it.run (it.clock 0)) same (it.explains 0))
+
+mod _ {new : Source} {old : Given.Source} where
+  shows_no_more :
+      StandsFor new old → (seen : Snapshot) → MayShow new seen → Trusted.MayShow old seen
+  shows_no_more stands seen shown = ∥∥₁_elim shown ∥∥₁_prop λ (run, time, starts, explains).
+      let (behavior, why, same) =
+        goes_on {source = new} stands.is_safe (λ _ _. true) run time seen starts explains in
+      shows_first old behavior seen same (stands.allows_no_more _ behavior ∣ why ∣₁)
+
+  is_its_host : {host : Host} {launch : Launch}
+      → StandsFor new old
+      → Trusted.IsHost old host launch
+      → IsHost new host launch
+  is_its_host stands it = record {
+    evidence = it.evidence;
+    is_modeled = it.is_modeled;
+    has_features = it.has_features;
+    enables_avx = it.enables_avx;
+    has_avx512 = λ uses. it.has_avx512 (sym stands.same_processor ∙ uses);
+    lets_sigpipe_in = it.lets_sigpipe_in;
+    is_loose = it.is_loose;
+    is_unfiltered = λ call args. elim [
+      | inl always ↦ it.is_unfiltered call args (inl always)
+      | inr (operation, reached, is_for) ↦
+          it.is_unfiltered call args
+            (inr (operation, stands.needs_no_more operation call args is_for reached, is_for))
+    ];
+    lists_clock = λ vdso operands has_vdso reached. it.lists_clock vdso operands has_vdso (
+        stands.needs_no_more (system_call "clock_gettime" operands) Sysno.clock_gettime []
+          (is_clock_call operands) reached);
+  }
+
+mod _ (new : Source) (old : Given.Source) where
+  pub is_executable_of_old : (file : File)
+      → ((launch : Launch) (size : ℕ)
+          → Given.IsSafe (Settings.launched launch size old)
+          → StandsFor (launched launch size new) (Settings.launched launch size old))
+      → HasNoMoreLocals new.program.declarations old.program.declarations
+      → IsExecutableOf new file
+      → Trusted.IsExecutableOf old file
+  is_executable_of_old _ stands fewer it = record {
+    loads = it.loads;
+    no_writable_code = it.no_writable_code;
+    locals_size = it.locals_size;
+    locals_need_it = fewer _ it.locals_need_it;
+    runs = λ host launch may_hang start safe is_host starts allocator.
+        let for_it = stands launch it.locals_size safe in
+        let runs =
+          it.runs host launch may_hang start for_it.is_safe (is_its_host for_it is_host) starts
+            allocator in
+        record {
+          is_defined = runs.is_defined;
+          keeps_to_subset = λ now reached.
+              subst (λ it. KeepsToSubset it host.config now.machine) for_it.same_processor
+                (runs.keeps_to_subset now reached);
+          has_rights = runs.has_rights;
+          waits_for_return = runs.waits_for_return;
+          follows_table = runs.follows_table;
+          is_explained = λ now reached. shows_no_more for_it _ (runs.is_explained now reached);
+          is_allowed = λ run fair unkilled.
+              for_it.allows_no_more may_hang _ (runs.is_allowed run fair unkilled);
+        };
+  }
+
+pub with_no_instances : (source : Given.Source) (file : File)
+    → IsExecutableOf (plain_source source) file
+    → Trusted.IsExecutableOf source file
+with_no_instances source file =
+    is_executable_of_old (plain_source source) source file
+      (λ launch size safe.
+        let own = Settings.launched launch size source in
+        record {
+          is_safe = was_safe own safe;
+          same_processor = refl;
+          needs_no_more = λ _ _ _ _. may_reach own;
+          allows_no_more = λ _ _. allows own;
+        })
+      λ _ it. it
+
+-- ## A pass from MIR to MIR
+
+with_no_instances_shows : (source : Given.Source) (seen : Snapshot)
+    → Trusted.MayShow source seen
+    → MayShow (plain_source source) seen
+with_no_instances_shows source seen shown = ∥∥₁_map shown λ (run, time, starts, explains).
+    (FromMir.run {program = source.program} run, time, starts,
+      FromMir.explains source run time seen explains)
+
+is_trusted_host : (source : Given.Source) {host : Host} {launch : Launch}
+    → IsHost (plain_source source) host launch
+    → Trusted.IsHost source host launch
+is_trusted_host source it = record {
+  evidence = it.evidence;
+  is_modeled = it.is_modeled;
+  has_features = it.has_features;
+  enables_avx = it.enables_avx;
+  has_avx512 = it.has_avx512;
+  lets_sigpipe_in = it.lets_sigpipe_in;
+  is_loose = it.is_loose;
+  is_unfiltered = λ call args. elim [
+    | inl always ↦ it.is_unfiltered call args (inl always)
+    | inr (operation, reached, is_for) ↦
+        it.is_unfiltered call args (inr (operation, FromMir.may_reach source reached, is_for))
+  ];
+  lists_clock = λ vdso operands has_vdso reached.
+      it.lists_clock vdso operands has_vdso (FromMir.may_reach source reached);
+}
+
+-- The converse of `with_no_instances`.
+pub declares_no_instances : (source : Given.Source) (file : File)
+    → Trusted.IsExecutableOf source file
+    → IsExecutableOf (plain_source source) file
+declares_no_instances source _ it = record {
+  loads = it.loads;
+  no_writable_code = it.no_writable_code;
+  locals_size = it.locals_size;
+  locals_need_it = it.locals_need_it;
+  runs = λ host launch may_hang start safe is_host starts allocator.
+      let own = Settings.launched launch it.locals_size source in
+      let runs =
+        it.runs host launch may_hang start (FromMir.was_safe own safe) (is_trusted_host own is_host)
+          starts allocator in
+      record {
+        is_defined = runs.is_defined;
+        keeps_to_subset = runs.keeps_to_subset;
+        has_rights = runs.has_rights;
+        waits_for_return = runs.waits_for_return;
+        follows_table = runs.follows_table;
+        is_explained = λ now reached. with_no_instances_shows own _ (runs.is_explained now reached);
+        is_allowed = λ run fair unkilled. FromMir.allows own (runs.is_allowed run fair unkilled);
+      };
+}
+
+abbrev pub GoesOnFrom : Given.Source → HangingCalls → Snapshot → Type 0
+GoesOnFrom source may_hang seen =
+    ∥ ((behavior : Behavior) × Given.Explanation source may_hang behavior × (behavior 0 ≡ seen)) ∥₁
+
+pub on_a_fair_run : (source : Given.Source)
+    → Given.IsSafe source
+    → (may_hang : HangingCalls) (seen : Snapshot) → Trusted.MayShow source seen
+    → GoesOnFrom source may_hang seen
+on_a_fair_run source safe may_hang seen shown =
+    ∥∥₁_elim (with_no_instances_shows source seen shown) ∥∥₁_prop λ (run, time, starts, explains).
+      let (behavior, why, same) =
+        goes_on {source = plain_source source} (was_safe source safe) may_hang run time seen starts
+          explains in
+      ∥∥₁_map (allows source ∣ why ∣₁) λ it. (behavior, it, same)
+
+pub runs_as_old :
+    {new old : Given.Source} {host : UserConfig} {may_hang : HangingCalls} {start : Trusted.Process}
+    → new.config.uses_avx512 ≡ old.config.uses_avx512
+    → Given.IsSafe new
+    → ((hangs : HangingCalls) (behavior : Behavior)
+        → Given.Allows new hangs behavior
+        → Given.Allows old hangs behavior)
+    → ((allocator : Allocator) → Trusted.RunsAs new host may_hang start (linux_with allocator))
+    → (allocator : Allocator) → Trusted.RunsAs old host may_hang start (linux_with allocator)
+runs_as_old {new} {old} {host} {may_hang} same_processor safe allows_no_more each allocator =
+    let runs = each allocator in
+    record {
+      is_defined = runs.is_defined;
+      keeps_to_subset = λ now reached.
+          subst (λ it. KeepsToSubset it host now.machine) same_processor
+            (runs.keeps_to_subset now reached);
+      has_rights = runs.has_rights;
+      waits_for_return = runs.waits_for_return;
+      follows_table = runs.follows_table;
+      is_explained = λ now reached.
+          ∥∥₁_elim
+            (on_a_fair_run new safe may_hang (Trusted.snapshot now) (runs.is_explained now reached))
+            ∥∥₁_prop
+            λ (behavior, why, same).
+              shows_first old behavior _ same (allows_no_more may_hang behavior ∣ why ∣₁);
+      is_allowed =
+          λ run fair unkilled. allows_no_more may_hang _ (runs.is_allowed run fair unkilled);
+    }

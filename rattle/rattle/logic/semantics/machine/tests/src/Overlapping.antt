@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What other threads can do between a system call's request and its reply.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Platform use Event, SystemCall, SystemRequest, replied, requested
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, any
+from RattleLanguage.Syntax use
+    Body, Local, Rvalue, acquire_release, array, atomic_load, bool, constant, copy, element_of,
+    function, function_pointer, int, intrinsic, isize, load, map_pages, non_null, raw_pointer,
+    return, skip, spawn, store, u64, unit, unreachable, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use faulted, returned, stopped
+from RattleMachineTests.Build use at, fn, long, program, word, ◌≔◌
+from RattleMachineTests.Linux use counts, fallible, linux, same_name, transfer
+from RattleMachineTests.SystemCalls use answer, asking, sys
+from RattleMachineTests.Threads use Finds, Scheduled, scheduled
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl
+
+-- A thread's code, given pointers to two shared numbers and a variable for each kind of result.
+abbrev Code : Type 0
+Code = (x y count value : Local) → Body
+
+abbrev name_cells : (page x y : Local) → Body → Body
+name_cells page x y rest =
+    let cell =
+      λ (index : ℕ). Rvalue.address_of (element_of (at page (array long 2)) (word index)) in
+    x ≔ cell 0 ⨾ y ≔ cell 1 ⨾ rest
+
+-- `main` puts 120 in `x` and starts the child.
+abbrev both : (main child : Code) → Program
+both main child =
+    program x86_64 []
+      [ fn [] unit [ raw_pointer, non_null, bool, non_null, non_null, isize, long ]
+          λ page entry started x y count value.
+            page ≔ intrinsic map_pages [ word 4096 ]
+            ⨾ store (at page long) (constant long 120)
+            ⨾ entry ≔ function_pointer (function 1 [])
+            ⨾ started ≔ intrinsic spawn [ copy entry, copy page, constant (int u64) 0 ]
+            ⨾ name_cells page x y (main x y count value),
+        fn [ raw_pointer ] unit [ non_null, non_null, isize, long ]
+          λ page x y count value. name_cells page x y (child x y count value) ]
+
+abbrev finish : Body
+finish = return (constant unit 0) ⨾ skip
+
+abbrev writes_x : Code
+writes_x x _ count _ = count ≔ sys "write" [ word 4, copy x, word 1 ] ⨾ finish
+
+abbrev reads_into_y : Code
+reads_into_y _ y count _ = count ≔ sys "read" [ word 3, copy y, word 1 ] ⨾ finish
+
+abbrev the_write : SystemRequest
+the_write = asking "write" [ 4, 1 ] [ [ 120 ] ]
+
+abbrev the_read : SystemRequest
+the_read = asking "read" [ 3, 1 ] []
+
+-- ## A pipe
+
+abbrev has_sent : (byte : ℕ) → Event → Bool
+has_sent byte (requested _ request) = any (any (eqb byte)) request.sent
+has_sent _ _ = false
+
+-- A read that succeeds gives only bytes that some request has sent by then.
+abbrev from_pipe : SystemCall
+from_pipe = fallible (transfer false) λ trace it result.
+    counts it.received result && all (all λ byte. any (has_sent byte) trace) it.received
+
+abbrev over_a_pipe : Program
+over_a_pipe = record (both reads_into_y writes_x) {
+  system_calls = λ name. cond (same_name name "read") (some from_pipe) (linux name);
+}
+
+abbrev read_returns_first : List Event
+read_returns_first = [ requested 0 the_read, requested 1 the_write,
+    replied 0 (answer the_read [ [ 120 ] ] 1), replied 1 (answer the_write [] 1) ]
+
+-- The read gets the byte while the write is still under way.
+a_read_can_return_first : Scheduled over_a_pipe (returned Value.unit) read_returns_first
+a_read_can_return_first =
+    scheduled {outcome = returned Value.unit} {trace = read_returns_first}
+      [ (0, 0), (0, 0), (1, 0), (0, 120), (1, 0) ] refl
+
+but_not_before_the_request : Finds over_a_pipe [ (0, 0), (0, 0), (0, 120), (1, 0), (1, 0) ] none
+but_not_before_the_request = refl
+
+abbrev read_comes_first : List Event
+read_comes_first = [ requested 0 the_read, replied 0 (answer the_read [ [ 120 ] ] 1),
+    requested 1 the_write, replied 1 (answer the_write [] 1) ]
+
+-- It is the pipe that rules that out, and not the schedule.
+another_file_can : Scheduled (both reads_into_y writes_x) (returned Value.unit) read_comes_first
+another_file_can =
+    scheduled {outcome = returned Value.unit} {trace = read_comes_first}
+      [ (0, 0), (0, 0), (0, 120), (1, 0), (1, 0) ] refl
+
+-- ## Using a buffer during a call
+
+changing_what_is_sent_races :
+    Scheduled
+      (both (λ x _ _ _. store (at x long) (constant long 1) ⨾ finish) writes_x)
+      faulted
+      [ requested 1 the_write ]
+changing_what_is_sent_races = scheduled [ (0, 0), (1, 0) ] refl
+
+-- The atomic only ends `main`'s turn.
+abbrev yields : (cell value : Local) → Body
+yields cell value = value ≔ intrinsic (atomic_load acquire_release long) [ copy cell ] ⨾ finish
+
+abbrev peeks : (cell other value : Local) → Body
+peeks cell other value = value ≔ load (at cell long) ⨾ yields other value
+
+reading_what_is_filled_races :
+    Scheduled (both (λ x y _. peeks y x) reads_into_y) faulted [ requested 1 the_read ]
+reading_what_is_filled_races = scheduled [ (0, 0), (1, 0), (0, 0), (1, 0) ] refl
+
+changing_what_is_filled_races :
+    Scheduled
+      (both (λ x y _ value. store (at y long) (constant long 1) ⨾ yields x value) reads_into_y)
+      faulted
+      [ requested 1 the_read ]
+changing_what_is_filled_races = scheduled [ (0, 0), (1, 0), (0, 0), (1, 0) ] refl
+
+abbrev whole_write : List Event
+whole_write = [ requested 1 the_write, replied 1 (answer the_write [] 1) ]
+
+reading_what_is_sent_does_not :
+    Scheduled (both (λ x y _. peeks x y) writes_x) (returned Value.unit) whole_write
+reading_what_is_sent_does_not =
+    scheduled {outcome = returned Value.unit} {trace = whole_write}
+      [ (0, 0), (1, 0), (0, 0), (1, 0) ] refl
+
+two_reads_into_one_buffer_race :
+    Scheduled
+      (both reads_into_y reads_into_y)
+      faulted
+      [ requested 0 the_read, requested 1 the_read, replied 0 (answer the_read [] 0) ]
+two_reads_into_one_buffer_race = scheduled [ (0, 0), (0, 0), (1, 0), (0, 0), (1, 0) ] refl
+
+-- ## Ending during a call
+
+a_write_cut_short_is_in_the_trace :
+    Scheduled
+      (both (λ _ _ count _. count ≔ sys "exit_group" [ word 3 ] ⨾ unreachable ⨾ skip) writes_x)
+      stopped
+      [ requested 1 the_write, requested 0 (asking "exit_group" [ 3 ] []) ]
+a_write_cut_short_is_in_the_trace = scheduled [ (0, 0), (1, 0) ] refl
+
+so_it_is_when_main_returns :
+    Scheduled (both (λ _ _ _ _. finish) writes_x) (returned Value.unit) [ requested 1 the_write ]
+so_it_is_when_main_returns = scheduled [ (0, 0), (1, 0) ] refl

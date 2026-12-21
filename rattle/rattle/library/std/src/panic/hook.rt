@@ -1,0 +1,151 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What runs before a panic ends the program.
+
+use core::any::Any;
+use core::marker::Unconditional;
+use crate::boxed::Box;
+use crate::fmt::{self, Display, Formatter};
+use crate::io::STANDARD_ERROR;
+use crate::io::shared_stream::write_directly;
+use crate::panic::Location;
+use crate::sync::Mutex;
+
+type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Unconditional + Drop + Send + Sync>;
+
+/// `None` is the default hook.
+static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+#[partial]
+#[unconfined]
+pub fn set_hook(hook: Hook) {
+    // The old hook's drop may panic, and so needs the lock.
+    let old = HOOK.lock().replace(hook);
+    drop(old);
+}
+
+/// It puts the default hook back.
+#[partial]
+#[unconfined]
+pub fn take_hook() -> Hook {
+    let hook = HOOK.lock().take();
+    match hook {
+        Some(hook) => hook,
+        None => Box::new(print),
+    }
+}
+
+/// It takes the hook out, so a panic inside the hook is only printed. A panic runs no destructor.
+#[cfg(panic = "abort")]
+#[partial]
+#[unconfined]
+#[inline(never)]
+pub(crate) fn report(
+    payload: &(dyn Any + Drop + Send),
+    text: Option<&str>,
+    location: Location<'_>,
+) {
+    let info = PanicHookInfo {
+        payload,
+        text,
+        location,
+    };
+    let hook = HOOK.lock().take();
+    match hook {
+        Some(hook) => {
+            hook(&info);
+            core::mem::forget(hook);
+        }
+        None => print(&info),
+    }
+}
+
+/// It takes the hook out, so a panic inside the hook is only printed.
+#[cfg(panic = "unwind")]
+#[partial]
+#[unconfined]
+#[inline(never)]
+pub(crate) fn report(
+    payload: &(dyn Any + Drop + Send),
+    text: Option<&str>,
+    location: Location<'_>,
+) {
+    let info = PanicHookInfo {
+        payload,
+        text,
+        location,
+    };
+    let hook = HOOK.lock().take();
+    match hook {
+        Some(hook) => {
+            hook(&info);
+            after_running(hook);
+        }
+        None => print(&info),
+    }
+}
+
+/// A caught panic leaves the program running, so the hook goes back, unless another was set meanwhile.
+#[cfg(panic = "unwind")]
+#[partial]
+#[unconfined]
+fn after_running(hook: Hook) {
+    let mut slot = HOOK.lock();
+    if slot.is_none() {
+        *slot = Some(hook);
+    } else {
+        drop(hook);
+    }
+}
+
+#[partial]
+#[unconfined]
+fn print(info: &PanicHookInfo<'_>) {
+    let text = crate::format!("{info}\n");
+    let mut bytes = text.as_bytes();
+    write_directly(STANDARD_ERROR, &mut bytes);
+}
+
+#[derive(Drop)]
+pub struct PanicHookInfo<'a> {
+    payload: &'a (dyn Any + Drop + Send),
+    /// The caller finds this, so that a program that only uses the macros links no downcast.
+    text: Option<&'a str>,
+    location: Location<'a>,
+}
+
+impl<'a> PanicHookInfo<'a> {
+    /// It is a `String` for each macro that panics.
+    pub fn payload(&self) -> &'a (dyn Any + Drop + Send) {
+        self.payload
+    }
+
+    pub fn payload_as_str(&self) -> Option<&'a str> {
+        self.text
+    }
+
+    /// A call in a crate that isn't unconfined has none.
+    pub fn location(&self) -> Option<&Location<'a>> {
+        if self.location.is_known() {
+            Some(&self.location)
+        } else {
+            None
+        }
+    }
+}
+
+impl Display for PanicHookInfo<'_> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if self.location.is_known() {
+            f.write_str("panicked at ")?;
+            f.write_str(self.location.as_str())?;
+            f.write_str(":\n")?;
+        } else {
+            f.write_str("panicked: ")?;
+        }
+        f.write_str(self.payload_as_str().unwrap_or("Box<dyn Any>"))
+    }
+}

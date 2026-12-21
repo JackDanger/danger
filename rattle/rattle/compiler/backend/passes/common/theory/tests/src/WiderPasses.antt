@@ -1,0 +1,140 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Propagating in functions that have vectors and constants of witnesses.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context
+from RattleLanguage.Syntax use
+    Body, Function, Local, Operand, Ty, TypeDefinition, add, assign, binary, bool, constant, copy,
+    default_repr, each_lane, from_table, int, operand, raw_pointer, read_constant, return, simd,
+    skip, u32, vector, wrapping, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleMirOptimizer.Operands use in_binary, in_operand, in_read_constant, in_table, in_vector
+from RattleMirOptimizer.Propagate use
+    Assigned, Fact, Facts, IsPropagation, Knows, Yields, by_fact, by_itself, equals, ignores,
+    in_turn, of_assign, of_definition, of_return, stays, yields_equal
+from RattleMirOptimizer.Vectors use same_each_lane
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr, ◌≢◌, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+abbrev wrapper : TypeDefinition
+wrapper = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ [ bool ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev context : Context
+context = record {
+  declarations = record {
+    target = x86_64;
+    limits = record { max_type_depth = 128 };
+    types = λ _. some wrapper;
+    impls = λ _. none;
+    any_trait = 0;
+    thread_locals = λ _. none;
+  };
+  environment = [];
+}
+
+abbrev function_of : (parameters variables : List Ty) (result : Ty) → Body → Function
+function_of parameters variables result body = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = parameters;
+  result = result;
+  variables = variables;
+  body = body;
+}
+
+knows_nothing : {P : Type 0} {y : Local} {fact : Fact} → Knows [] y fact → P
+knows_nothing {y} {fact} it = absurd (none-ne-some (y, fact) it.found)
+
+forgets : {x : Local} {New : Fact → Type 0} {before : Facts} → Assigned x New before []
+forgets = record { each = λ _ _ it. knows_nothing it }
+
+learns : (x : Local) (a : Operand)
+    → ignores x (equals a) ≡ true
+    → Assigned x (Yields context [] (operand a)) [] [ (x, equals a) ]
+learns x a apart = record { each = λ y fact it. by_position y fact it.position it.found }
+  where
+    by_position : (y : Local) (fact : Fact) (position : ℕ)
+        → get_elem? {A = Local × Fact} [ (x, equals a) ] position ≡ some (y, fact)
+        → (ignores x fact ≡ true)
+          × (((y ≢ x) × Knows [] y fact) ⊎ ((y ≡ x) × Yields context [] (operand a) fact))
+    by_position _ _ zero found =
+        subst
+          (λ (it : Local × Fact).
+            (ignores x it.1 ≡ true)
+            × (((it.0 ≢ x) × Knows [] it.0 it.1)
+                ⊎ ((it.0 ≡ x) × Yields context [] (operand a) it.1)))
+          (some-injective _ _ found) (apart, inr (refl, yields_equal a))
+    by_position _ _ (suc _) found = absurd (none-ne-some _ found)
+
+-- ## A constant reaches every lane
+
+abbrev word : ℕ → Operand
+word = constant (int u32)
+
+abbrev adding : Operand → Body
+adding step =
+    assign 1 (operand (word 3))
+    ⨾ vector 0 (each_lane (binary (add wrapping) (int u32) (copy 0) step))
+    ⨾ return (copy 0)
+    ⨾ skip
+
+into_lanes :
+    IsPropagation context
+      (function_of [ simd (int u32) 4 ] [ int u32 ] (simd (int u32) 4) (adding (copy 1)))
+      []
+      (adding (word 3))
+into_lanes = record {
+  has_layouts = refl;
+  ending = none;
+  of_body =
+      in_turn {a = assign 1 (operand (word 3)) ⨾ skip} {a' = assign 1 (operand (word 3)) ⨾ skip}
+        (of_assign 1 (in_operand (by_itself _ refl)) (stays _) (learns 1 (word 3) refl))
+        (in_turn
+          {a = vector 0 (each_lane (binary (add wrapping) (int u32) (copy 0) (copy 1))) ⨾ skip}
+          {a' = vector 0 (each_lane (binary (add wrapping) (int u32) (copy 0) (word 3))) ⨾ skip}
+          (of_definition 0
+            (in_vector (same_each_lane (
+                in_binary _ _ (by_itself _ refl)
+                  (by_fact 1 (word 3) omega (record { position = 0; found = refl })))))
+            forgets)
+          (of_return (by_itself _ refl)));
+}
+
+-- ## A copy of a table is read through the original
+
+abbrev reading : (table : Local) → Body
+reading table =
+    assign 1 (operand (copy 0))
+    ⨾ read_constant 2 (from_table (copy table)) 7 0
+    ⨾ return (copy 2)
+    ⨾ skip
+
+into_constant :
+    IsPropagation context
+      (function_of [ raw_pointer ] [ raw_pointer, int u32 ] (int u32) (reading 1))
+      []
+      (reading 0)
+into_constant = record {
+  has_layouts = refl;
+  ending = none;
+  of_body =
+      in_turn {a = assign 1 (operand (copy 0)) ⨾ skip} {a' = assign 1 (operand (copy 0)) ⨾ skip}
+        (of_assign 1 (in_operand (by_itself _ refl)) (stays _) (learns 1 (copy 0) refl))
+        (in_turn {a = read_constant 2 (from_table (copy 1)) 7 0 ⨾ skip}
+          {a' = read_constant 2 (from_table (copy 0)) 7 0 ⨾ skip}
+          (of_definition 2
+            (in_read_constant 7 0
+              (in_table (by_fact 1 (copy 0) omega (record { position = 0; found = refl }))))
+            forgets)
+          (of_return (by_itself _ refl)));
+}

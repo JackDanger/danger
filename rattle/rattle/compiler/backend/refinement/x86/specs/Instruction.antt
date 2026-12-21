@@ -1,0 +1,392 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one instruction does to a thread that runs alone, by the x86 model's own definition of it.
+--
+-- There it runs by making requests, such as to translate an address or to load from a physical one.
+-- Linux may have paged anything out, so an instruction can take several attempts.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x86_processor.specs.Subset use HasAvx512, IsInSubset
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use is_some
+from X86.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-place, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Choice use Choice
+use X86.Config.Feature
+from X86.Config.Profile use allows
+from X86.Cycle use instructionCycle
+from X86.Decode.Decoder use decode
+from X86.Decode.Parser use Parser
+from X86.Init use Fin, ◌∈◌
+from X86.Machine.Memory use Fence, RmwKind, StoreKind
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.Sem.Segmentation use canonical
+use X86.Sem.Sem
+from X86.State.Control use Flags
+from X86.State.Interrupt use Exception
+from X86.State.Mode use Mode
+use X86.State.Mxcsr
+from X86.State.Regs use Gpr, KReg, Regs, UserRegs, VReg
+use X86.State.Segment
+from X86.State.Segment use CodeSize
+from X86.State.Translation use
+    Access as PageAccess, Access-isShadow, Access-isUser, AccessKind, TlbOp, Translation
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from X86User.Machine.Entry use NothingPending, nullDataSegments, readsBreakpointGate
+from X86User.Machine.UserConfig use Supports, UserConfig, UserMode
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Registers
+
+-- The registers that compiled code uses.
+pub record Registers : Type 0 where
+  pub rip : Bits 64
+  pub gpr : Table Gpr (Bits 64)
+  pub flags : Flags
+  pub vec : Table VReg (Bits 512)
+  pub mask : Table KReg (Bits 64)
+  -- The resume flag is known to be set, so a `rep` has to make progress. The kernel may set it.
+  pub resumes : Bool
+
+abbrev pub registers_with : (resumes : Bool) → UserRegs → Registers
+registers_with resumes u = record {
+  rip = u.rip;
+  gpr = u.gpr;
+  flags = u.flags;
+  vec = u.vec;
+  mask = u.mask;
+  resumes = resumes;
+}
+
+abbrev pub registers_of : UserRegs → Registers
+registers_of u = registers_with u.systemFlags.rf u
+
+abbrev pub MayResume : (resumes : Bool) → UserRegs → Type 0
+MayResume resumes u = resumes ≡ true → u.systemFlags.rf ≡ true
+
+-- The others are as Linux starts a process.
+pub record IsOrdinary (u : UserRegs) : Type 0 where
+  pub is_64_bit : (Segment.codeSize u.cs ≡ CodeSize.code64) × (u.systemFlags.vm ≡ false)
+  pub is_flat : nullDataSegments u ≡ true
+  pub has_no_thread_segment : u.fs.base ≡ Bits.ofNat 64 0
+  pub copies_forward : u.flags.df ≡ false
+  pub has_no_traps : (u.systemFlags.tf ≡ false) × (u.systemFlags.ac ≡ false)
+  pub has_default_floats : record u.mxcsr { raised = Table.const false } ≡ Mxcsr.initial
+  pub has_default_keys : Bits.slice u.pkru 0 2 ≡ Bits.ofNat 2 0
+
+-- Blanks out all that an instruction may change.
+unfoldable pub control_state : Regs → Regs
+control_state r = record r {
+  user = record r.user {
+    gpr = Table.const (Bits.ofNat 64 0);
+    rip = Bits.ofNat 64 0;
+    vec = Table.const (Bits.ofNat 512 0);
+    mask = Table.const (Bits.ofNat 64 0);
+    flags = record r.flags {
+      cf = false;
+      pf = false;
+      af = false;
+      zf = false;
+      sf = false;
+      of = false;
+    };
+    mxcsr = record r.mxcsr { raised = Table.const false };
+    systemFlags = record r.systemFlags { rf = false };
+  };
+}
+
+-- ## Processors
+
+-- The processors and Linux's settings for them. Every x86-64 processor has these features.
+pub record Host : Type 0 where
+  pub config : UserConfig
+  pub has_baseline : Supports config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
+  pub uses_avx512 : Bool  -- whether the program may
+  pub has_avx512 : uses_avx512 ≡ true → HasAvx512 config
+
+-- ## Memory
+
+abbrev pub grants_write : Rights → (address : ℕ) → Bool
+grants_write (plain _ writable) = writable
+grants_write (atomic (reads _)) = λ _. false
+grants_write (atomic (writes word)) = in_range word
+grants_write (atomic (updates word)) = in_range word
+
+abbrev pub grants_read : Rights → (address : ℕ) → Bool
+grants_read (plain readable _) = readable
+grants_read (atomic (reads word)) = in_range word
+grants_read (atomic _) = λ _. false
+
+abbrev pub is_code : Image → (address : ℕ) → Bool
+is_code image address = is_some (image.bytes address) && in_range image.code address
+
+abbrev pub grants : Image → Rights → AccessKind → (address : ℕ) → Bool
+grants image _ AccessKind.execute address = is_code image address
+grants _ rights AccessKind.write address = grants_write rights address
+grants image rights AccessKind.read address =
+    grants_write rights address || is_code image address || grants_read rights address
+grants _ _ _ _ = false
+
+abbrev pub physical : (frame_of : (page : ℕ) → ℕ) (address : ℕ) → PAddr
+physical frame_of address = frame_of (address / 4096) * 4096 + address % 4096
+
+-- ## Instructions
+
+-- `int3` reads the table of interrupts. That always faults, and Linux emulates the rest.
+abbrev pub ReadsGate : Bits 64 → PageAccess → Type 0
+ReadsGate address access =
+    (readsBreakpointGate address access ≡ true) × (access.kind ≡ AccessKind.read)
+
+-- An instruction under way.
+pub record Progress : Type 0 where
+  pub rest : Prog Regs
+  pub saved : Regs  -- what a page fault restores
+  pub contents : Contents  -- by physical address
+  pub has_accessed : Bool
+
+abbrev pub is_access : Req → Bool
+is_access (Req.load _) = true
+is_access (Req.store _ _) = true
+is_access (Req.rmw _ _ _) = true
+is_access (Req.fence _) = true
+is_access _ = false
+
+mod _ (host : Host) (image : Image) (rights : Rights) where
+  -- All that the model leaves open when an attempt starts.
+  pub record Attempt (cpu : Cpu Registers) : Type 0 where
+    pub core : Fin (suc host.config.lastCore)
+    pub start : Regs
+    pub has_registers : registers_with cpu.registers.resumes start.user ≡ cpu.registers
+    pub resumes : MayResume cpu.registers.resumes start.user
+    pub is_ordinary :
+        IsOrdinary start.user × UserMode host.config start.system × NothingPending start.hidden
+    pub may_page : Bool  -- whether anything is paged out
+    pub frame_of : (page : ℕ) → ℕ
+    pub contents : Contents
+    pub has_bytes : (address : ℕ)
+        → grants image rights AccessKind.read address ≡ true
+        → (Bits.toNat (Table.get contents (physical frame_of address)) ≡ cpu.bytes address)
+          × 64 ≤ address
+          × address + 64 < 2 ^ 47
+    pub has_image : (address n : ℕ)
+        → image.bytes address ≡ some n
+        → in_range image.code address ≡ true
+        → (cpu.bytes address ≡ n) × (grants_write rights address ≡ false)
+    pub has_no_aliases : (a b : ℕ)
+        → grants image rights AccessKind.read a ≡ true
+        → grants image rights AccessKind.read b ≡ true
+        → physical frame_of a ≡ physical frame_of b
+        → a ≡ b
+
+mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt host image rights cpu) where
+  -- An address that isn't granted may translate to anything.
+  abbrev pub Translates : Bits 64 → PageAccess → Translation → Type 0
+  Translates address access (Translation.ok found) =
+      (grants image rights access.kind (Bits.toNat address) ≡ true
+        → found ≡ physical attempt.frame_of (Bits.toNat address))
+      × ¬ ReadsGate address access
+  Translates address access (Translation.pageFault _) =
+      grants image rights access.kind (Bits.toNat address) ≡ true → attempt.may_page ≡ true
+  Translates _ _ Translation.unmodelled = ⊥
+
+  pub data Answers (saved : Regs) (contents : Contents)
+      : (request : Req) → Req-Ans request → Regs → Contents → Type 0 where
+    picks : {bound n : ℕ} → n ≤ bound → Answers saved contents (Req.any bound) n saved contents
+    chooses : {choice : Choice} {taken : Bool}
+        → (taken ≡ true → allows host.config.cfg.profile choice ≡ true)
+        → Answers saved contents (Req.choice choice) taken saved contents
+    translates : {address : Bits 64} {access : PageAccess} {found : Translation}
+        → Translates address access found
+        → Answers saved contents (Req.translate address access) found saved contents
+    fetches : {loc : Loc}
+        → Answers saved contents
+            (Req.fetch loc)
+            (some (List.map (Table.get contents) loc))
+            saved contents
+    loads : {loc : Loc}
+        → Answers saved contents (Req.load loc) (Contents-read contents _ loc) saved contents
+    stores : {kind : StoreKind} {bytes : Bytes}
+        → Answers saved contents (Req.store kind bytes) tt saved (Contents-write contents bytes)
+    modifies : {who : RmwKind} {loc : Loc} {f : Loc-Value loc → Loc-Value loc}
+        → Answers saved contents
+            (Req.rmw who loc f)
+            (Contents-read contents _ loc)
+            saved
+            (Contents-write contents (Loc-place loc (f (Contents-read contents _ loc))))
+    fences : {fence : Fence} → Answers saved contents (Req.fence fence) tt saved contents
+    saves : {f : Regs → Regs} → Answers saved contents (Req.persist f) tt (f saved) contents
+    flushes : {o : TlbOp} → Answers saved contents (Req.changeTlb o) tt saved contents
+
+  abbrev pub beginning : Progress
+  beginning = record {
+    rest = Sem.run instructionCycle (host.config.cfg.cpu attempt.core) attempt.start;
+    saved = attempt.start;
+    contents = attempt.contents;
+    has_accessed = false;
+  }
+
+  pub data GetsTo : Progress → Type 0 where
+    begins : GetsTo beginning
+    continues :
+        {request : Req} {next : Req-Ans request → Prog Regs} {answer : Req-Ans request}
+        {saved new_saved : Regs} {contents new_contents : Contents} {has_accessed : Bool}
+        → GetsTo (record {
+          rest = Prog.ask request next;
+          saved = saved;
+          contents = contents;
+          has_accessed = has_accessed;
+        })
+        → Answers saved contents request answer new_saved new_contents
+        → GetsTo (record {
+          rest = next answer;
+          saved = new_saved;
+          contents = new_contents;
+          has_accessed = is_access request || has_accessed;
+        })
+
+  abbrev pub IsGranted : AccessKind → Loc → Type 0
+  IsGranted kind loc =
+      (it : PAddr)
+      → it ∈ loc
+      → (address : ℕ) × (physical attempt.frame_of address ≡ it)
+        × (grants image rights kind address ≡ true)
+
+  abbrev pub KeepsControl : Regs → Type 0
+  KeepsControl r = control_state r ≡ control_state attempt.start
+
+  -- What an instruction may do next.
+  abbrev pub IsAllowed : Prog Regs → Type 0
+  IsAllowed (Prog.ret r) = KeepsControl r
+  IsAllowed (Prog.exit (Exit.raise (Exception.pageFault address access _))) =
+      (grants image rights access.kind (Bits.toNat address) ≡ true) × (attempt.may_page ≡ true)
+  IsAllowed (Prog.ask (Req.translate address access) _) =
+      ((Access-isUser access ≡ true)
+        × (Access-isShadow access ≡ false)
+        × ((canonical attempt.start address ≡ true)
+            × (grants image rights access.kind (Bits.toNat address) ≡ true)))
+      ⊎ ReadsGate address access
+  IsAllowed (Prog.ask (Req.fetch loc) _) = IsGranted AccessKind.execute loc
+  IsAllowed (Prog.ask (Req.load loc) _) = IsGranted AccessKind.read loc
+  IsAllowed (Prog.ask (Req.store StoreKind.nonTemporal _) _) = ⊥
+  IsAllowed (Prog.ask (Req.store _ bytes) _) = IsGranted AccessKind.write (Bytes-loc bytes)
+  IsAllowed (Prog.ask (Req.rmw RmwKind.lock loc _) _) = IsGranted AccessKind.write loc
+  IsAllowed (Prog.ask (Req.any _) _) = Unit
+  IsAllowed (Prog.ask (Req.choice _) _) = Unit
+  IsAllowed (Prog.ask (Req.fence _) _) = Unit
+  IsAllowed (Prog.ask (Req.persist _) _) = Unit
+  IsAllowed (Prog.ask (Req.changeTlb o) _) = o ≡ TlbOp.dropFailedWalks
+  IsAllowed _ = ⊥
+
+  abbrev pub location : Range → Loc
+  location word = List.map (physical attempt.frame_of) (List.range' word.start word.size)
+
+  abbrev pub IsAccess : Access → Req → Type 0
+  IsAccess (reads word) (Req.load loc) = loc ≡ location word
+  IsAccess (writes word) (Req.store kind bytes) =
+      (kind ≡ StoreKind.plain) × (Bytes-loc bytes ≡ location word)
+  IsAccess (updates word) (Req.rmw _ loc _) = loc ≡ location word
+  IsAccess _ _ = ⊥
+
+  -- An atomic instruction fetches itself, makes its one access and retires.
+  abbrev pub IsAtomic : Access → (has_accessed : Bool) → Prog Regs → Type 0
+  IsAtomic _ has_accessed (Prog.ret _) = has_accessed ≡ true
+  IsAtomic _ has_accessed (Prog.exit _) = has_accessed ≡ false
+  IsAtomic access has_accessed (Prog.ask request next) =
+      (has_accessed ≡ false)
+      × (is_access request ≡ true
+          → IsAccess access request
+            × ((answer : Req-Ans request) → (r : Regs) × (next answer ≡ Prog.ret r)))
+
+  abbrev pub IsSafe : Progress → Type 0
+  IsSafe now =
+      KeepsControl now.saved
+      × IsAllowed now.rest
+      × ((access : Access) → rights ≡ atomic access → IsAtomic access now.has_accessed now.rest)
+
+  abbrev pub left_by : Regs → Contents → Cpu Registers
+  left_by r contents = record {
+    registers = registers_of r.user;
+    bytes = λ address.
+        cond (grants_write rights address)
+          (Bits.toNat (Table.get contents (physical attempt.frame_of address))) (cpu.bytes address);
+  }
+
+abbrev pub has_byte : Image → (address byte : ℕ) → Bool
+has_byte image address byte =
+    in_range image.code address && elim (image.bytes address) [ some n ↦ eqb n byte | none ↦ false ]
+
+-- `syscall`, `ud2`, or `int3` before a `ud2`.
+abbrev pub is_kernel_entry : Image → (address : ℕ) → Bool
+is_kernel_entry image address =
+    has_byte image address 0x0F
+      && (has_byte image (address + 1) 0x05 || has_byte image (address + 1) 0x0B)
+    || has_byte image address 0xCC && has_byte image (address + 1) 0x0F
+
+abbrev pub decode_code : Image → Parser Instr → (address : ℕ) → Option Instr
+decode_code _ (Parser.ret it) _ = some it
+decode_code image (Parser.next rest) address =
+    elim (cond (in_range image.code address) (image.bytes address) none) [
+      | some n ↦ decode_code image (rest (Bits.ofNat 8 n)) (suc address)
+      | none ↦ none
+    ]
+decode_code _ _ _ = none
+
+abbrev pub IsAtSubset : Host → Image → (address : ℕ) → Type 0
+IsAtSubset host image address =
+    (it : Instr) × IsInSubset host.uses_avx512 it
+    × ((core : Fin (suc host.config.lastCore)) (has_apx : Bool)
+        → decode_code image
+            (decode (record {
+              cpu = host.config.cfg.cpu core;
+              mode = Mode.long64;
+              apxEnabled = has_apx;
+              allSegments = false;
+            }))
+            address
+          ≡ some it)
+
+mod _ (host : Host) (image : Image) (rights : Rights) (cpu : Cpu Registers) where
+  -- The state after any number of attempts that ended in a page fault.
+  pub data Retries : Cpu Registers → Type 0 where
+    at_first : Retries cpu
+    after_fault :
+        {last : Cpu Registers} {fault : Exception} (attempt : Attempt host image rights last)
+        (now : Progress)
+        → Retries last
+        → GetsTo attempt now
+        → now.rest ≡ Prog.exit (Exit.raise fault)
+        → Retries (left_by attempt now.saved now.contents)
+
+  unfoldable pub MayRun : Type 0
+  MayRun =
+      (is_kernel_entry image (Bits.toNat cpu.registers.rip) ≡ false)
+      × ((last : Cpu Registers) (attempt : Attempt host image rights last) (now : Progress)
+          → Retries last
+          → GetsTo attempt now
+          → IsSafe attempt now)
+      × ((last : Cpu Registers)
+          → Retries last
+          → IsAtSubset host image (Bits.toNat last.registers.rip))
+
+  pub data Step : Cpu Registers → Type 0 where
+    retires :
+        {last : Cpu Registers} (attempt : Attempt host image rights last) (now : Progress)
+        (r : Regs)
+        → Retries last
+        → GetsTo attempt now
+        → now.rest ≡ Prog.ret r
+        → Step (left_by attempt r now.contents)

@@ -1,0 +1,115 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the rules ask of an instruction.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleLemmas.Memory use can_fetch, can_read
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Execution.Environment use CanPage, Environment, HasBytes, Wp
+from RattleX86Execution.User use IsUserState
+from RattleX86Thread.Setup use Outside, Setup
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Config.Config use CpuModel
+from X86.Init use List, [], false, none, some, true, ◌#◌, ◌∷◌, ◌≡◌, ◌⊎◌
+use X86.Insn.Instr
+from X86.State.Control use Flags
+from X86.State.Regs use Gpr, Regs, UserRegs, eqGpr
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+from X86User.Abi.Limits use taskSize
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.External.Signature use Param, Param-truncate
+from X86User.Linux.Interface use Arg, Request, SyscallReply
+from X86User.Linux.Monad use isErrno
+from X86User.Machine.Interface use U64
+
+-- The instruction's bytes run from `first` to `next`.
+pub record IsCode (setup : Setup) (bytes : ℕ → ℕ) (first : ℕ) (instruction : Instr) (next : ℕ)
+    : Type 0 where
+  pub code : List Byte
+  pub decodes : (cpu : CpuModel) → Decodes cpu code instruction
+  pub ends : next ≡ first + List.length code
+  pub in_memory : (index : ℕ) (byte : Byte)
+      → List.get? code index ≡ some byte
+      → (can_fetch (setup.permissions (first + index)) ≡ true)
+        × (Bits.toNat byte ≡ bytes (first + index))
+
+-- ## Instructions on integers
+
+pub record Integers : Type 0 where
+  pub gpr : Table Gpr U64
+  pub rip : U64
+  pub flags : Flags
+
+abbrev pub integers : UserRegs → Integers
+integers user = record { gpr = user.gpr; rip = user.rip; flags = user.flags }
+
+abbrev pub with_integers : Regs → Integers → Regs
+with_integers regs new = record regs {
+  user.gpr = new.gpr;
+  user.rip = new.rip;
+  user.flags = new.flags;
+}
+
+-- The instruction changes only these registers and memory, and leaves the direction flag clear.
+-- `before.rip` is the address after it.
+abbrev pub Computes :
+    Setup → Instr → (before : Integers) (bytes : ℕ → ℕ) → (Integers → (ℕ → ℕ) → Type 0) → Type 1
+Computes setup instruction before bytes Then =
+    (env : Environment) (regs : Regs) (memory : Contents)
+    → env.permissions ≡ setup.permissions
+    → IsUserState regs
+    → integers regs.user ≡ before
+    → HasBytes env bytes memory
+    → CanPage env memory
+    → Wp env (Instr.dispatch instruction) regs memory λ _ last left.
+      (after : Integers) × (new : ℕ → ℕ) × (last ≡ with_integers regs after)
+      × (after.flags.df ≡ false)
+      × HasBytes env new left
+      × Then after new
+
+-- ## `write`
+
+-- The registers ask for these bytes of memory to be written.
+pub record AsksToWrite (setup : Setup) (gpr : Table Gpr U64) (bytes : ℕ → ℕ) (fd : U64)
+    (text : List Byte) : Type 0 where
+  pub call : Table.get gpr Gpr.rax ≡ 1 # 64
+  pub file : Param-truncate (Table.get gpr Gpr.rdi) Param.int ≡ fd
+  pub count : Bits.toNat (Table.get gpr Gpr.rdx) ≡ List.length text
+  pub is_low : Bits.toNat (Table.get gpr Gpr.rsi) ≤ taskSize
+  pub in_memory : (index : ℕ) (byte : Byte)
+      → List.get? text index ≡ some byte
+      → let address = Bits.toNat (Table.get gpr Gpr.rsi) + index in
+        (can_read (setup.permissions address) ≡ true) × (Bits.toNat byte ≡ bytes address)
+
+abbrev pub writing : (fd : U64) (text : List Byte) (count : U64) → Request
+writing fd text count =
+    Request.syscall Sysno.write [ Arg.value fd, Arg.input text, Arg.value count ] false
+
+-- The replies that Linux accepts.
+pub record IsSent (size : ℕ) (reply : SyscallReply) : Type 0 where
+  pub no_outputs : reply.outputs ≡ []
+  pub at_most : (isErrno reply.result ≡ true) ⊎ (Bits.toNat reply.result ≤ size)
+
+-- The world is sure to reply, with no signal.
+pub record Accepts (world : Outside) (fd : U64) (text : List Byte) (count : U64) : Type 0 where
+  pub describes : world.describes tt 0 (writing fd text count) ≡ true
+  pub will_reply : world.willReply tt 0 (writing fd text count) ≡ true
+  pub can_reply :
+      (reply : SyscallReply) × IsSent (List.length text) reply
+      × world.Replies tt 0 (writing fd text count) reply tt
+  pub no_signal : (reply : SyscallReply)
+      → world.Replies tt 0 (writing fd text count) reply tt
+      → reply.signal ≡ none
+
+-- The registers after a call, which loses `rcx` and `r11`.
+pub record Returns (before : Table Gpr U64) (result : U64) (after : Table Gpr U64) : Type 0 where
+  pub has_result : Table.get after Gpr.rax ≡ result
+  pub keeps : (register : Gpr)
+      → List.contains [ Gpr.rax, Gpr.rcx, Gpr.r11 ] register ≡ false
+      → Table.get after register ≡ Table.get before register

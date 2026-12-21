@@ -1,0 +1,353 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Evaluates a type in some item's table, at that item's arguments.
+
+use super::inherited::{fixed_at, open_routes};
+use super::{Arguments, Node, Region, Value, Values, fixed_part, if_described};
+use crate::Error;
+use stack::Machine;
+use std::sync::Arc;
+use types::{Children, Head, HeadRef, Lifetime, PartRef, ShapeRef, TraitRef, TypeRef};
+
+type Step<'a> = stack::Step<Task<'a>, Frame<'a>, Result<Value<'a>, Error>>;
+
+#[derive(Drop)]
+pub enum Task<'a> {
+    Evaluate(TypeRef<'a>, Arc<Arguments<'a>>),
+    Part(Value<'a>, usize),
+}
+
+/// Each is named after the value that it waits for.
+#[derive(Drop)]
+pub enum Frame<'a> {
+    /// With the index of the part to take.
+    Witness(usize),
+    FirstChild(Leading<'a>, TypeRef<'a>, Arc<Arguments<'a>>),
+    Argument(Building<'a>),
+    Family(Arguments<'a>),
+    /// With the index of the trait's next part.
+    FixedType(Building<'a>, usize),
+    /// A part of a witness that is given these lifetimes.
+    UngivenPart(Vec<Region>),
+}
+
+/// A type that needs its first child's value apart from its arguments, which start with it too.
+#[derive(Clone, Copy)]
+pub enum Leading<'a> {
+    Apply(u32),
+    BuiltIn(TraitRef<'a>),
+    Pointer(Head),
+}
+
+/// A type whose arguments are being evaluated.
+#[derive(Drop)]
+pub struct Building<'a> {
+    ty: TypeRef<'a>,
+    at: Arc<Arguments<'a>>,
+    first: Option<(Leading<'a>, Value<'a>)>,
+    gathered: Gathered<'a>,
+}
+
+/// A type's arguments so far, and its other children.
+#[derive(Drop)]
+struct Gathered<'a> {
+    arguments: Arguments<'a>,
+    rest: Children<'a>,
+}
+
+impl<'a> Gathered<'a> {
+    /// `first` is the value of its first child, if that is known.
+    fn new(
+        ty: TypeRef<'a>,
+        first: Option<&Value<'a>>,
+        at: &Arguments<'a>,
+    ) -> Result<Gathered<'a>, Error> {
+        let (mut arguments, mut rest) = (Arguments::none(), ty.children());
+        if let Some(value) = first {
+            arguments.values.push(value.clone());
+            rest.next();
+        }
+        for lifetime in ty.lifetimes() {
+            arguments.regions.push(at.region(*lifetime)?);
+        }
+        arguments.levels = at.levels_of(ty);
+        Ok(Gathered { arguments, rest })
+    }
+
+    /// Skips the types that a bound fixes.
+    fn next_child(&mut self) -> Option<TypeRef<'a>> {
+        self.rest
+            .find(|child| !matches!(child.head(), Head::Binding(_)))
+    }
+}
+
+impl<'a> Machine<Task<'a>> for Values<'a> {
+    type Frame = Frame<'a>;
+
+    type Value = Result<Value<'a>, Error>;
+
+    fn start(&mut self, task: Task<'a>) -> Step<'a> {
+        Step::or_error(match task {
+            Task::Evaluate(ty, at) => self.start_type(ty, at),
+            Task::Part(witness, index) => self.start_part(&witness, index),
+        })
+    }
+
+    fn resume(&mut self, frame: Frame<'a>, value: Result<Value<'a>, Error>) -> Step<'a> {
+        Step::or_error(match value {
+            Ok(value) => self.go_on(frame, value),
+            Err(error) => Err(error),
+        })
+    }
+}
+
+impl<'a> Values<'a> {
+    pub fn evaluate(&mut self, ty: TypeRef<'a>, at: &Arguments<'a>) -> Result<Value<'a>, Error> {
+        stack::run(self, Task::Evaluate(ty, Arc::new(at.clone())))
+    }
+
+    /// A witness's `Self`, associated type or supertrait.
+    pub fn part(&mut self, witness: &Value<'a>, index: usize) -> Result<Value<'a>, Error> {
+        stack::run(self, Task::Part(witness.clone(), index))
+    }
+
+    /// For a bound, these leave out the types that it fixes.
+    pub fn arguments_of(
+        &mut self,
+        ty: TypeRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<Arguments<'a>, Error> {
+        self.gather(Gathered::new(ty, None, at)?, at)
+    }
+
+    /// `first` is the type's first child. The arguments start with its value.
+    pub fn first_and_arguments(
+        &mut self,
+        ty: TypeRef<'a>,
+        first: TypeRef<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<(Value<'a>, Arguments<'a>), Error> {
+        let value = self.evaluate(first, at)?;
+        let arguments = self.gather(Gathered::new(ty, Some(&value), at)?, at)?;
+        Ok((value, arguments))
+    }
+
+    fn gather(
+        &mut self,
+        mut gathered: Gathered<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<Arguments<'a>, Error> {
+        while let Some(child) = gathered.next_child() {
+            gathered.arguments.values.push(self.evaluate(child, at)?);
+        }
+        Ok(gathered.arguments)
+    }
+
+    fn go_on(&mut self, frame: Frame<'a>, value: Value<'a>) -> Result<Step<'a>, Error> {
+        match frame {
+            Frame::Witness(index) => Ok(Step::Tail(Task::Part(value, index))),
+            Frame::FirstChild(leading, ty, at) => self.build(Building {
+                gathered: Gathered::new(ty, Some(&value), &at)?,
+                first: Some((leading, value)),
+                ty,
+                at,
+            }),
+            Frame::Argument(mut building) => {
+                building.gathered.arguments.values.push(value);
+                self.build(building)
+            }
+            Frame::Family(arguments) => Ok(Step::Done(match arguments.values.get(1..) {
+                Some(own) if !own.is_empty() => self.root(&value, own),
+                _ => Ok(self.given(&value, arguments.regions.clone())),
+            })),
+            Frame::FixedType(mut building, next) => {
+                building.gathered.arguments.values.push(value);
+                self.fix_types(building, next)
+            }
+            Frame::UngivenPart(regions) => Ok(Step::Done(Ok(self.given(&value, regions)))),
+        }
+    }
+
+    fn start_type(&mut self, ty: TypeRef<'a>, at: Arc<Arguments<'a>>) -> Result<Step<'a>, Error> {
+        let (leading, first, at) = match ty.shape() {
+            ShapeRef::Other(HeadRef::Plain(Head::Parameter(index))) => {
+                return Ok(Step::Done(
+                    at.values
+                        .get(index as usize)
+                        .cloned()
+                        .ok_or(Error::NotDescribedYet),
+                ));
+            }
+            // A part has no lifetimes of its own here, so it would be described at `'static`.
+            ShapeRef::Part(..) if ty.taken_at().iter().any(|it| *it != Lifetime::Static) => {
+                return Err(Error::NotDescribedYet);
+            }
+            ShapeRef::Part(index, first) => {
+                return Ok(Step::Call(Task::Evaluate(first, at), Frame::Witness(index as usize)));
+            }
+            ShapeRef::Apply(index, first) => (Leading::Apply(index), first, at),
+            ShapeRef::BuiltIn(of, first) => (Leading::BuiltIn(of), first, at),
+            ShapeRef::Function(_, signature) => (
+                Leading::Pointer(ty.head()),
+                signature.output,
+                Arc::new(at.under_binder()),
+            ),
+            ShapeRef::Other(head) => {
+                let at = if head.get().binds_lifetimes() {
+                    Arc::new(at.under_binder())
+                } else {
+                    at
+                };
+                return self.build(Building {
+                    gathered: Gathered::new(ty, None, &at)?,
+                    first: None,
+                    ty,
+                    at,
+                });
+            }
+        };
+        Ok(Step::Call(
+            Task::Evaluate(first, at.clone()),
+            Frame::FirstChild(leading, ty, at),
+        ))
+    }
+
+    fn build(&mut self, mut building: Building<'a>) -> Result<Step<'a>, Error> {
+        if let Some(child) = building.gathered.next_child() {
+            return Ok(Step::Call(
+                Task::Evaluate(child, building.at.clone()),
+                Frame::Argument(building),
+            ));
+        }
+
+        let Some((leading, first)) = building.first.take() else {
+            if building.ty.head().binds_lifetimes() {
+                building.gathered.arguments.inner = building.at.inner;
+            }
+            return self.fix_types(building, 1);
+        };
+        let mut arguments = building.gathered.arguments;
+        Ok(match leading {
+            Leading::Apply(index)
+                if let Some(table) = self.find_applied(
+                    &first,
+                    index as usize,
+                    &arguments.regions,
+                ) => Step::Done(Ok(table)),
+            Leading::Apply(index) => Step::Call(
+                Task::Part(first, index as usize),
+                Frame::Family(arguments),
+            ),
+            Leading::BuiltIn(of) => Step::Done(Ok(self.add(Node::BuiltIn(of, first, arguments)))),
+            Leading::Pointer(head) => {
+                arguments.inner = building.at.inner;
+                Step::Done(Ok(self.add(Node::Pointer(head, first, arguments))))
+            }
+        })
+    }
+
+    /// Evaluates the associated types that a `dyn` fixes, from the part `next` on. Its supertraits' are
+    /// numbered after its last part. One that it leaves open becomes an empty `Binding`.
+    fn fix_types(
+        &mut self,
+        mut building: Building<'a>,
+        mut next: usize,
+    ) -> Result<Step<'a>, Error> {
+        let head = building.ty.head_ref();
+        if let HeadRef::Bound { of, .. } = head {
+            let parts = of.parts();
+            while let Some(part) = parts.get(next).copied() {
+                let index = next;
+                next += 1;
+
+                let binding = building.ty.children().find(
+                    |it| matches!(it.head(), Head::Binding(fixed) if fixed as usize == index),
+                );
+                match (part, binding) {
+                    (PartRef::Witness(_), _) => {}
+                    (PartRef::Family(it), None) if !if_described(it)?.has_type() => {}
+                    (PartRef::Family(it), None) if of.awaited_at(it.index()).is_some() => {}
+                    (_, Some(binding)) => {
+                        let (value, inside) = building.at.inside_binding(binding)?;
+                        return Ok(Step::Call(
+                            Task::Evaluate(value, Arc::new(inside)),
+                            Frame::FixedType(building, next),
+                        ));
+                    }
+                    (PartRef::Type(_), None) => {
+                        let open = self.left_open(index);
+                        building.gathered.arguments.values.push(open);
+                    }
+                    _ => return Err(Error::NotDescribedYet),
+                }
+            }
+
+            if let Some(route) = open_routes(of).get(next.saturating_sub(parts.len())) {
+                let ty = fixed_at(building.ty, route).ok_or(Error::NotDescribedYet)?;
+                return Ok(Step::Call(
+                    Task::Evaluate(ty, building.at.clone()),
+                    Frame::FixedType(building, next.saturating_add(1)),
+                ));
+            }
+        }
+        let built = Node::Built(head, building.gathered.arguments);
+        Ok(Step::Done(Ok(self.add(built))))
+    }
+
+    fn left_open(&mut self, index: usize) -> Value<'a> {
+        let head = HeadRef::Plain(Head::Binding(base::checked::to_u32(index)));
+        self.add(Node::Built(head, Arguments::none()))
+    }
+
+    fn start_part(&mut self, witness: &Value<'a>, index: usize) -> Result<Step<'a>, Error> {
+        for (owner, its_index, part) in &self.inner {
+            if owner.is(witness) && *its_index == index {
+                return Ok(Step::Done(Ok(part.clone())));
+            }
+        }
+
+        let (implementation, arguments) = match self.node(witness) {
+            Node::Bound(_, _, parts) | Node::Defaulted(_, _, parts) => {
+                return Ok(Step::Done(parts.get(index).cloned().ok_or(Error::NotDescribedYet)));
+            }
+            Node::Built(HeadRef::Impl(it), arguments) => (it, arguments),
+            Node::Given(inner, arguments) => {
+                return Ok(Step::Call(
+                    Task::Part(inner, index),
+                    Frame::UngivenPart(arguments.regions.clone()),
+                ));
+            }
+            Node::BuiltIn(_, subject, _arguments) => {
+                // A function pointer's one other part is its result.
+                let ty = self.node(&subject);
+                return Ok(Step::Done(Ok(match &ty {
+                    Node::Pointer(_, output, _) if index > 0 => output.clone(),
+                    _ => subject.clone(),
+                })));
+            }
+            _ => return Err(Error::NotDescribedYet),
+        };
+
+        if let Some((family, hidden)) = implementation.hidden_impl(index) {
+            let family = if_described(family)?.get();
+            let inside = arguments.with_arguments(family.lifetime_count());
+            let built = Node::Built(HeadRef::Impl(hidden.implementation), inside);
+            return Ok(Step::Done(Ok(self.add(built))));
+        }
+
+        let mut found = if index == 0 {
+            Some(implementation.self_ty())
+        } else {
+            implementation
+                .implements()
+                .and_then(|bound| fixed_part(bound, index))
+        };
+        for (part, witness) in implementation.witnesses() {
+            if part as usize == index {
+                found = Some(witness);
+            }
+        }
+        Ok(Step::Tail(Task::Evaluate(found.ok_or(Error::NotDescribedYet)?, Arc::new(arguments))))
+    }
+}

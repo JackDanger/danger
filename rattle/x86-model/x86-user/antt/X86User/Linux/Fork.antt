@@ -1,0 +1,550 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `fork`, `vfork` and `clone`.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqBool, eqNat, false, mulNat, none, some,
+  subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌, ◌^◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Regs.{UserRegs, eqGpr}
+use X86.State.Regs.Gpr.{rax, rsp}
+use X86.State.Tiles
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Commands.{FileKind, O_RDWR}
+use X86User.Abi.Errno.{E2BIG, EAGAIN, EINVAL, ERESTARTNOINTR, ERESTARTSYS}
+use X86User.Abi.Flags.{
+  CLONE_ARGS_SIZE_VER0, CLONE_ARGS_SIZE_VER2, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID,
+  CLONE_CLEAR_SIGHAND, CLONE_DETACHED, CLONE_FILES, CLONE_FS, CLONE_INTO_CGROUP, CLONE_IO,
+  CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWTIME,
+  CLONE_NEWUSER, CLONE_NEWUTS, CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PIDFD, CLONE_PTRACE,
+  CLONE_SETTLS, CLONE_SIGHAND, CLONE_SYSVSEM, CLONE_THREAD, CLONE_UNTRACED, CLONE_VFORK, CLONE_VM,
+  CSIGNAL, has, hasFlags, isTaskId,
+}
+use X86User.Abi.Signal.{SIGRTMAX, SIG_IGN, Signo}
+use X86User.Abi.Sysno.{Sysno}
+use X86User.Linux.Attr
+use X86User.Linux.Attr.{Attrs-without}
+use X86User.Linux.Children.{State-childrenSince, addChild, countBirth}
+use X86User.Linux.Descriptors.{
+  FdTable-call, FdTable-copy, FdTable-finish, FdTable-forChild, FdTable-note, FdTable-touch,
+  State-fdInfo, State-fdTop, State-since, fdsIn, giveFds, loseFiles, onFds, onTable, ownFds,
+  tryOnFds,
+}
+use X86User.Linux.Exit.{unpinAndDrain}
+use X86User.Linux.External.Marshal.{
+  Marshalled, Marshalled-value, askUninterruptibly, expose, marshalArg, outputs, pinBuffer,
+}
+use X86User.Linux.External.Signature.{Param}
+use X86User.Linux.Interface.{Request, SyscallReply, TimerState, interface}
+use X86User.Linux.Interface.Notice.{childVisible, forked, refused, started}
+use X86User.Linux.Mm.Allocator.{Allocator, mayStart}
+use X86User.Linux.Mm.FileMap.{MmState-stillMaps}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{nowhere, pageOf}
+use X86User.Linux.Mm.Pages.{
+  MmState-mayGrowTo, MmState-relocate, PageState-settled, State-spacePages, State-userEnd,
+  demandUserAddress, noteChange,
+}
+use X86User.Linux.Mm.Stack.{liftStack, setAsideFrames}
+use X86User.Linux.Mm.UserCopy.{copyFromUser}
+use X86User.Linux.Monad.{
+  M, awaitReply, block, copyOut, demand, drain, failAny, failIf, forM, isErrno, modifyState, notify,
+  ofWord, onFail, orFail, pinRead, store32, u64At, unpinReads, void, when,
+}
+use X86User.Linux.Return.{clobberOnReturn, deliverSignal}
+use X86User.Linux.Signal.Pending.{
+  KernelTask-accepts, State-signalPending, failInterrupted, mayBeInterrupted, unpick,
+}
+use X86User.Linux.State
+use X86User.Linux.State.{
+  FdFiles-of, FdInfo, FdInfo-unknown, FdTable, FdTable-of, FdWork, FileMap, KernelTask,
+  KernelTask-new, MmState, NewFds, OpenFiles-empty, PageState, ProcessState, Scope, Sigaction,
+  Sigaction-initial, Signals, State, SyscallArgs, ThreadGroup, ThreadGroup-dying, UserPage,
+  eqPageState, onPid,
+}
+use X86User.Linux.State.PageState.{guard, guarding, lazyFree, lost, normal, unguarding}
+use X86User.Machine.Interface.{OrError, U64}
+use X86User.Machine.KernelOps.{get, getModifyState, request}
+use X86User.Machine.KernelProg.{ForkChild, pure, ◌>>=◌, ◌>>◌}
+use X86User.Machine.KernelProg.KernelReq.{fork, spawn}
+
+pub record CloneArgs : Type 0 where
+  pub flags : U64
+  pub stack : U64
+  pub parentTid : U64
+  pub childTid : U64
+  pub tls : U64
+  pub pidfd : U64
+  pub cgroup : U64
+
+abbrev pub CloneArgs-has : (c : CloneArgs) (flag : U64) → Bool
+CloneArgs-has c flag = has c.flags flag
+
+-- The word to clear when the child ends, or zero.
+abbrev pub CloneArgs-clearTid : (c : CloneArgs) → U64
+CloneArgs-clearTid c = if CloneArgs-has c CLONE_CHILD_CLEARTID then c.childTid else 0 # 64
+
+-- ## Threads
+
+unfoldable pub isThreadClone : (flags : U64) → Bool
+isThreadClone flags =
+    hasFlags flags (CLONE_VM ||| CLONE_FS ||| CLONE_FILES ||| CLONE_SIGHAND ||| CLONE_THREAD) (
+      CLONE_SYSVSEM ||| CLONE_SETTLS ||| CLONE_PARENT_SETTID ||| CLONE_CHILD_SETTID
+      ||| CLONE_CHILD_CLEARTID ||| CLONE_DETACHED ||| CLONE_PARENT ||| CLONE_UNTRACED ||| CLONE_IO
+      ||| CLONE_PTRACE ||| CSIGNAL)
+
+unfoldable pub State-pidInUse : (x : State) (id : U64) → Bool
+State-pidInUse x id =
+    List.any (State.processes x) λ y. y.pid == id || List.any y.tasks λ t. t.tid == id
+
+-- Linux may still find a thread that is ending.
+unfoldable pub State-pidKnown : (x : State) (id : U64) → Bool
+State-pidKnown x id =
+    State-pidInUse x id || List.any (State.processes x) λ y. List.any y.ending λ t. t.tid == id
+
+-- Fails if the number `id` is in use or the process is dying. The new thread is woken for a
+-- signal only if its creator is.
+unfoldable pub addTask : (i : Nat) (id clearTid : U64) (j : Nat) (x : State) → Option State
+addTask i id clearTid j x =
+    let t = State.task x i in
+    let task = record (KernelTask-new j id clearTid t.blocked) {
+      seccomp = t.seccomp;
+      filterAdders = t.filterAdders;
+      attrs = t.attrs;
+    } in
+    if State-pidInUse x id || List.any x.ending (λ y. y.tid == id) || ThreadGroup-dying x.group
+    then none
+    else some (record x {
+      threads = j ∷ x.threads;
+      tasks = task ∷ x.tasks;
+      spuriouslyWoken =
+          if State-signalPending x i || List.contains x.spuriouslyWoken i
+          then j ∷ x.spuriouslyWoken
+          else List.filter (◌!= j) x.spuriouslyWoken;
+    })
+
+unfoldable pub isThreadReply : OrError U64 → Bool
+isThreadReply (OrError.error error) = 0 <ᵇ error && error <ᵇ ERESTARTSYS
+isThreadReply (OrError.ok id) = isTaskId id
+
+-- The world gives the number or refuses. In a dying process it need not reply.
+unfoldable pub askThreadId : M U64
+askThreadId = do
+  elim (← awaitReply Request.threadId isThreadReply λ x. ThreadGroup-dying x.group) [
+    | none ↦ failAny
+    | some a ↦ orFail a
+  ]
+
+unfoldable pub spawnThread :
+    (id : U64) (admit : Nat → State → Option State) (child : UserRegs)
+    (hold : Option (State → Bool))
+    → M Unit
+spawnThread id admit child hold = do
+  drain
+  failIf
+      (! (← request {I = interface}
+        (spawn (λ j. started j id) admit (← clobberOnReturn child) hold)))
+      EAGAIN
+
+-- As `addTask`, for a thread that waits for `setBorn`.
+abbrev pub addUnborn : (i : Nat) (id clearTid : U64) (j : Nat) (x : State) → Option State
+addUnborn i id clearTid j x = addTask i id clearTid j (record x { unborn = id ∷ x.unborn })
+
+unfoldable pub setBorn : (id : U64) (x : State) → State
+setBorn id x = record x { unborn = List.filter (◌!= id) x.unborn }
+
+-- The thread can get signals before its number is stored at `a`, and runs after.
+unfoldable pub spawnParentSettid :
+    (i : Nat) (id : U64) (child : UserRegs) (clearTid a : U64) → M Unit
+spawnParentSettid i id child clearTid a = do
+  spawnThread id (addUnborn i id clearTid) child (some λ x. ! List.contains x.unborn id)
+  store32 a (Bits.slice id 0 32)
+  drain
+  modifyState (setBorn id)
+
+-- The thread starts in `retFromFork`, where it stores its number at `childTid`. Its creator may
+-- store it at `parentTid`.
+unfoldable pub spawnChildSettid : (i : Nat) (id : U64) (child : UserRegs) (c : CloneArgs) → M Unit
+spawnChildSettid i id child c = do
+  let storing : KernelTask → KernelTask =
+      λ t. if t.tid == id then record t { setChildTid = some c.childTid } else t
+  drain
+  failIf
+      (! (← request {I = interface} (
+        fork (record {
+          regs = child;
+          inModel = true;
+          copied = λ _. 0;
+          admit = λ j _ x. addUnborn i id (CloneArgs-clearTid c) j x;
+          notice = λ j _. started (Option.getD j 0) id;
+        }))))
+      EAGAIN
+  when (CloneArgs-has c CLONE_PARENT_SETTID) (store32 c.parentTid (Bits.slice id 0 32))
+  drain
+  modifyState λ x. setBorn id (record x { tasks = List.map storing x.tasks })
+
+-- The number of the new thread may be stored by the thread itself, by its creator, by both or by
+-- neither. No thread starts if a signal was due.
+unfoldable pub cloneThread : (i : Nat) (child : UserRegs) (c : CloneArgs) → M U64
+cloneThread i child c = do
+  x ← get
+  demand (isThreadClone c.flags && c.stack != 0 # 64 && ! x.inVfork)
+  id ← askThreadId
+  when (List.any x.pending (KernelTask-accepts (State.task x i))) (failInterrupted i ERESTARTNOINTR)
+  if CloneArgs-has c CLONE_CHILD_SETTID then spawnChildSettid i id child c
+      else if CloneArgs-has c CLONE_PARENT_SETTID
+      then spawnParentSettid i id child (CloneArgs-clearTid c) c.parentTid
+      else spawnThread id (addTask i id (CloneArgs-clearTid c)) child none
+  pure id
+
+-- ## Processes
+
+-- Optional for `isForkClone` and `isVforkClone`.
+unfoldable pub forkOptionFlags : U64
+forkOptionFlags =
+    CSIGNAL ||| CLONE_PIDFD ||| CLONE_SETTLS ||| CLONE_CHILD_CLEARTID ||| CLONE_CLEAR_SIGHAND
+    ||| CLONE_FS ||| CLONE_PARENT ||| CLONE_SYSVSEM ||| CLONE_UNTRACED ||| CLONE_IO ||| CLONE_NEWNS
+    ||| CLONE_NEWCGROUP ||| CLONE_NEWUTS ||| CLONE_NEWIPC ||| CLONE_NEWUSER ||| CLONE_NEWPID
+    ||| CLONE_NEWNET ||| CLONE_PTRACE ||| CLONE_DETACHED ||| CLONE_INTO_CGROUP ||| CLONE_FILES
+
+unfoldable pub isForkClone : (flags : U64) → Bool
+isForkClone flags =
+    hasFlags flags (0 # 64) (forkOptionFlags ||| CLONE_PARENT_SETTID ||| CLONE_CHILD_SETTID)
+
+unfoldable pub isVforkClone : (flags : U64) → Bool
+isVforkClone flags = hasFlags flags (CLONE_VM ||| CLONE_VFORK) forkOptionFlags
+
+unfoldable pub flushSignalHandlers : (actions : Table Signo Sigaction) → Table Signo Sigaction
+flushSignalHandlers actions =
+    Table.ofFn λ signo. Sigaction-initial ((Table.get actions signo).handler == SIG_IGN)
+
+-- For a child that runs as thread `j`. Its `actions` are copied before its memory. It may be woken
+-- for a signal of its parent.
+unfoldable pub childSignals :
+    (flags : U64) (actions : Table Signo Sigaction) (j : Nat) (x : Signals) → Signals
+childSignals flags actions j x = record x {
+  actions = if has flags CLONE_CLEAR_SIGHAND then flushSignalHandlers actions else actions;
+  pending = [];
+  timers = Table.const TimerState.once;
+  spuriouslyWoken = [ j ];
+  picked = none;
+  halting = [];
+  stopped = false;
+  unkillable = false;
+}
+
+-- The child of thread `i`, as thread `j`.
+unfoldable pub childGroup : (i : Nat) (id : U64) (c : CloneArgs) (j : Nat) (x : State) → ThreadGroup
+childGroup i id c j x =
+    let t = State.task x i in
+    let sharesVm = CloneArgs-has c CLONE_VM in
+    let task = record (KernelTask-new j id (CloneArgs-clearTid c) t.blocked) {
+      setChildTid = if CloneArgs-has c CLONE_CHILD_SETTID then some c.childTid else none;
+      altStack = t.altStack;
+      rseq = if sharesVm then 0 # 64 else t.rseq;
+      rseqLen = t.rseqLen;
+      rseqSig = t.rseqSig;
+      rseqBytes = t.rseqBytes;
+      seccomp = t.seccomp;
+      attrs = Attrs-without (if CloneArgs-has c CLONE_NEWUSER then Attr.creds else []) t.attrs;
+    } in
+    record x.group {
+      pid = id;
+      isRoot = false;
+      threads = [ j ];
+      tasks = [ task ];
+      unborn = [ id ];
+      lastMasks = [];
+      lastStacks = [];
+      ending = [];
+      groupExit = none;
+      inVfork = sharesVm;
+      madeBy = t.tid;
+      wakeFirst = [];
+      endsLate = false;
+      readings = [];
+      firstThread = j;
+      openFiles = OpenFiles-empty;
+      addingFilter = [];
+      parent = if CloneArgs-has c CLONE_PARENT then x.parent else some x.firstThread;
+    }
+
+-- ## Copying the address space
+
+-- In the child no call is changing a page, so a guard that was changing is `lost`. Wiping removes a
+-- guard.
+unfoldable pub copyPageState : (wipe : Bool) (state : PageState) → PageState
+copyPageState wipe state =
+    if List.contains [ guarding, unguarding ] state then lost
+    else if wipe && List.contains [ lazyFree, guard ] state then normal
+    else PageState-settled state
+
+-- The child lacks the page, gets an unused frame for it, or has it as it is. No page lies past
+-- `stop`.
+unfoldable pub copyPage : (stop : Nat) (x : MmState) (page : Nat) (m : UserPage) → Option UserPage
+copyPage stop x page m =
+    let mark = Table.get x.forkAdvice page in
+    let state =
+      copyPageState mark.wipeOnFork (if Table.get x.borrowed page then lazyFree else m.state) in
+    if mark.dontFork || stop ≤ᵇ page
+    then none
+    else some (record m {
+      frame = if mark.wipeOnFork then x.nextFrame + page else m.frame;
+      state = state;
+    })
+
+-- The mappings of files that a child gets.
+unfoldable pub MmState-inheritedFiles : (x : MmState) → List FileMap
+MmState-inheritedFiles x =
+    List.filter
+      (λ v.
+        List.any (PageRange.toList v.pages)
+          λ page. MmState-stillMaps x v page && ! (Table.get x.forkAdvice page).dontFork)
+      x.files
+
+-- The stack of the child starts higher if it lacks the lowest page. It grows into frames above
+-- those for wiped pages.
+unfoldable pub dupMm : (barriers : List Nat) (stop : Nat) (x : MmState) → MmState
+dupMm barriers stop x =
+    liftStack (λ page. Option.isSome (Table.get x.pages page))
+      (setAsideFrames (record (noteChange Sysno.fork nowhere x) {
+        nextFrame = x.nextFrame + stop;
+        pages = Table.ofFn λ page. Option.bind (Table.get x.pages page) (copyPage stop x page);
+        sealed = Table.ofFn λ page.
+            Table.get x.sealed page
+            && Option.isSome (Option.bind (Table.get x.pages page) (copyPage stop x page));
+        files = MmState-inheritedFiles x;
+        barriers = barriers;
+        locked = Table.const false;
+        locksNew = false;
+        remapping = [];
+        expectedFaults = [];
+        borrowed = Table.const false;
+        futexQueue = [];
+        waitingOnMany = [];
+        piLocks = [];
+      }))
+
+-- A new space for the child, whose private frames are `shift` above those of its parent. In
+-- another time namespace it cannot go on with a function of the vDSO.
+unfoldable pub addCopy :
+    (child : ProcessState) (barriers : List Nat) (shift : Nat) (x : State) → State
+addCopy child barriers shift x =
+    let stopped = if has x.unshared CLONE_NEWTIME then [] else x.interruptedVdso in
+    let copy = dupMm barriers (State-spacePages x) x.mm in
+    record x {
+      nextFrame = copy.nextFrame + shift;
+      touched =
+          Table.ofFn λ frame. Table.get x.touched (if frame <ᵇ shift then frame else frame - shift);
+      otherSpaces =
+          record {
+            vm = MmState-relocate copy shift;
+            vdsoMap = record x.vdsoMap { interruptedVdso = stopped; seeds = [] };
+            users = [ child ];
+          }
+          ∷ x.otherSpaces;
+    }
+
+-- ## The calls
+
+-- A child in the model needs a free number and a parent that is not dying. It runs once it is
+-- visible, and the parent gets any descriptor for it.
+unfoldable pub startChild :
+    (i : Nat) (flags id : U64) (pidfd : NewFds) (child : ForkChild interface State) → M Unit
+startChild i flags id pidfd child = do
+  let admit : Nat → Nat → State → Option State = λ j shift x.
+      Option.filter (λ _. ! State-pidInUse x id && ! ThreadGroup-dying x.group)
+        (child.admit j shift x)
+  when (! (← request (fork (record child { admit = admit }))))
+      do modifyState (onFds (FdTable-finish i)); failAny
+  modifyState (addChild flags id child.inModel)
+  notify (childVisible id)
+  when child.inModel (modifyState (onPid id (setBorn id)))
+  modifyState λ x. countBirth id (
+      loseFiles (
+        Option.getD (giveFds i 0 pidfd x) (
+          onFds
+            (λ t.
+              FdTable-finish i (List.foldr (λ y u. FdTable-touch y.0 (FdTable-note y u)) t pidfd))
+            x)))
+
+-- The barriers are copied before the pages. The words that the call fills stay pinned, so the
+-- child may find anything in them.
+unfoldable pub forkCopy :
+    (i : Nat) (flags id : U64) (pidfd : NewFds) (child : (thread : Nat) → State → ProcessState)
+    (regs : UserRegs) (inModel : Bool)
+    → M Unit
+forkCopy i flags id pidfd child regs inModel = do
+  let barriers = (← get).barriers
+  drain
+  startChild i flags id pidfd (record {
+    regs = regs;
+    inModel = inModel;
+    copied = λ x. x.nextFrame;
+    admit = λ j shift x. some (addCopy (child j x) barriers shift x);
+    notice = λ j x. forked id j (some (List.map (λ v. v.number) (MmState-inheritedFiles x.mm)));
+  })
+
+-- The caller waits until the child gives the address space back.
+unfoldable pub forkShare :
+    (i : Nat) (flags id : U64) (pidfd : NewFds) (child : (thread : Nat) → State → ProcessState)
+    (regs : UserRegs)
+    → M Unit
+forkShare i flags id pidfd child regs = do
+  unpinAndDrain
+  startChild i flags id pidfd (record {
+    regs = regs;
+    inModel = true;
+    copied = λ _. 0;
+    admit = λ j _ x. some (record x { sharers = child j x ∷ x.sharers });
+    notice = λ j _. forked id j none;
+  })
+  block
+      λ x. ! List.any x.sharers (λ y. y.madeBy == (State.task x i).tid) || ThreadGroup-dying x.group
+
+-- The first steps of a child.
+unfoldable pub retFromFork : (i : Nat) (u : UserRegs) → M UserRegs
+retFromFork i u = do
+  block λ x. ! List.contains x.unborn (State.task x i).tid
+  let t = State.task (← get) i
+  forM (λ a. store32 a (Bits.slice t.tid 0 32)) (List.ofOption t.setChildTid)
+  deliverSignal i u
+
+-- Linux stores to the word later than the model does, so the stack must have grown to it.
+unfoldable pub demandReached : (used : Bool) (a : U64) → M Unit
+demandReached used a = when used do demand (! MmState-mayGrowTo (← get).mm (pageOf a))
+
+-- Linux takes the number of the child and the descriptor for it after the reply, so other threads
+-- may free them first.
+unfoldable pub askClone : (i holds : Nat) (args : List Marshalled) → M SyscallReply
+askClone i holds args =
+    let ends : SyscallReply → State → Option State = λ a x.
+      let pidfd = fdsIn (List.headD a.outputs []) in
+      let fits =
+        List.all pidfd (λ n. n <ᵇ 2 ^ 31)
+        && (List.length x.tasks != 1
+            || Option.isSome (giveFds i 0 (List.map (λ n. (n, FdInfo-unknown)) pidfd) x))
+        && ! List.contains [ 1 # 64, x.pid, (State.task x i).tid ] a.result
+        && (List.length x.tasks != 1
+            || ! List.any (State-childrenSince x i x) λ c. c.pid == a.result) in
+      if isErrno a.result then some (onFds (FdTable-finish i) x)
+      else if fits then tryOnFds (λ t. Option.map (FdTable-copy i t) (FdTable-call i t)) x
+      else none in
+    onTable i FdWork.copies holds ends
+      (askUninterruptibly Sysno.clone (λ id. isErrno id || isTaskId id) args)
+
+-- The world copies or shares the descriptors and gives the number of the child. A child in the
+-- model must stay in the PID namespace. No one else may write the word for its descriptor.
+unfoldable pub cloneProcess : (scope : Scope) (i : Nat) (regs : UserRegs) (c : CloneArgs) → M U64
+cloneProcess scope i regs c = do
+  failIf
+      (CloneArgs-has c CLONE_PIDFD
+        && (CloneArgs-has c CLONE_DETACHED
+            || (CloneArgs-has c CLONE_PARENT_SETTID && c.pidfd == c.parentTid)))
+      EINVAL
+  demand (isForkClone c.flags || (isVforkClone c.flags && ! (← get).inVfork))
+  demandReached (CloneArgs-has c CLONE_PIDFD) c.pidfd
+  room ←
+      marshalArg []
+        (Param.outEvenOnError 4, if CloneArgs-has c CLONE_PIDFD then c.pidfd else 0 # 64)
+  forM pinBuffer (outputs [ room ])
+  old ← getModifyState (expose i)
+  let table = old.fds
+  let alone = List.length old.tasks == 1
+  drain
+  let group = if CloneArgs-has c CLONE_INTO_CGROUP then [ Marshalled-value c.cgroup ] else []
+  a ←
+      askClone i (if CloneArgs-has c CLONE_PIDFD then 1 else 0)
+        (Marshalled-value c.flags ∷ room ∷ group)
+  id ← ofWord a.result
+  modifyState
+      λ x. record (loseFiles x) { fds = Option.filter (λ _. ! CloneArgs-has c CLONE_FILES) x.fds }
+  let apart = has (c.flags ||| (← get).unshared) CLONE_NEWPID
+  demand (! (apart && (CloneArgs-has c CLONE_VM || scope.children regs)))
+  demandReached (CloneArgs-has c CLONE_PARENT_SETTID) c.parentTid
+  when (CloneArgs-has c CLONE_PARENT_SETTID)
+      (copyOut c.parentTid (Bits.toBytes (Bits.slice id 0 32)))
+  let signals = childSignals c.flags (← get).actions
+  let fds : State → Option FdTable = λ x.
+      let files = FdFiles-of (Table.ofFn (State-fdInfo (State-since x i table))) (State-fdTop x) in
+      if CloneArgs-has c CLONE_FILES
+      then none
+      else (ownFds (onFds (λ t. FdTable-of (FdTable-forChild i t) files) x)).fds
+  let child : Nat → State → ProcessState = λ j x. record {
+    signals = signals j x.signals;
+    group = record (childGroup i id c j x) { fds = fds x };
+  }
+  let file : FdInfo =
+      if alone
+      then record { kind = some FileKind.pidfd; access = some O_RDWR; cloexec = some true }
+      else FdInfo-unknown
+  let pidfd : NewFds = List.map (λ n. (n, file)) (fdsIn (List.headD a.outputs []))
+  if CloneArgs-has c CLONE_VM
+      then forkShare i c.flags id pidfd child regs
+      else forkCopy i c.flags id pidfd child regs (scope.children regs)
+  pure id
+
+-- The child gets the shapes of the tiles without their data.
+unfoldable pub clone : (scope : Scope) (i : Nat) (u : UserRegs) (c : CloneArgs) → M U64
+clone scope i u c = do
+  let fs = if CloneArgs-has c CLONE_SETTLS then record u.fs { base = c.tls } else u.fs
+  let sp = if c.stack == 0 # 64 then Table.get u.gpr rsp else c.stack
+  let child = record u {
+    gpr = Table.set (Table.set u.gpr rax (0 # 64)) rsp sp;
+    fs = fs;
+    tiles = Tiles.withConfig Tiles.initial (Tiles.config u.tiles);
+  }
+  demandUserAddress fs.base
+  if ! CloneArgs-has c CLONE_THREAD then cloneProcess scope i child c else cloneThread i child c
+
+-- A failure to start a thread or process shows in the trace, as does a late restart.
+unfoldable pub cloneLike :
+    (A : Allocator) (cause : SyscallArgs) (i : Nat) (flags : U64) (c : M U64) → M U64
+cloneLike A cause i flags c = do
+  let start = do mayStart A cause flags; c
+  mayBeInterrupted i unpick ERESTARTNOINTR
+  onFail start λ _. notify (refused cause.call)
+
+-- The arguments are up to eleven words in memory, and those for chosen numbers must be zero. Linux
+-- first tests that any later bytes are zero, so a longer buffer must not fault.
+unfoldable pub clone3 :
+    (A : Allocator) (scope : Scope) (cause : SyscallArgs) (i : Nat) (u : UserRegs) (a size : U64)
+    → M U64
+clone3 A scope cause i u a size = do
+  failIf (Bits.toNat size <ᵇ CLONE_ARGS_SIZE_VER0) EINVAL
+  failIf (pageBytes <ᵇ Bits.toNat size) E2BIG
+  when (CLONE_ARGS_SIZE_VER2 <ᵇ Bits.toNat size) (void (pinRead a (Bits.toNat size)))
+  bytes ← copyFromUser a (Bits.toNat size)
+  let word : Nat → U64 = λ n. u64At bytes (8 * n)
+  let flags = word 0
+  let exitSignal = word 4
+  let stack = word 5
+  let stackSize = word 6
+  let cgroup = word 10
+  failIf (List.any (List.drop CLONE_ARGS_SIZE_VER2 bytes) (◌!= 0 # 8)) E2BIG
+  demand (word 8 ||| word 9 == 0 # 64 && ! has flags CLONE_NEWTIME)
+  failIf
+      (has flags (CLONE_DETACHED ||| CSIGNAL)
+        || SIGRTMAX <ᵇ Bits.toNat exitSignal
+        || (has flags (CLONE_THREAD ||| CLONE_PARENT) && exitSignal != 0 # 64)
+        || (has flags CLONE_INTO_CGROUP
+            && (2 ^ 31 ≤ᵇ Bits.toNat cgroup || Bits.toNat size <ᵇ CLONE_ARGS_SIZE_VER2))
+        || (stack == 0 # 64) != (stackSize == 0 # 64))
+      EINVAL
+  demand (Bits.toNat stack + Bits.toNat stackSize ≤ᵇ State-userEnd (← get))
+  unpinReads
+  cloneLike A cause i flags (
+      clone scope i u (record {
+        flags = flags ||| exitSignal;
+        stack = stack + stackSize;
+        parentTid = word 3;
+        childTid = word 2;
+        tls = word 7;
+        pidfd = word 1;
+        cgroup = cgroup;
+      }))

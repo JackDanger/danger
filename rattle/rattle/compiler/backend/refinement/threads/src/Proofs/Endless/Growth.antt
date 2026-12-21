@@ -1,0 +1,266 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR's history never gets shorter.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Request, atomic, await_reply, fence, find_thread_local, on_world, plain, remap_pages,
+    wait, wake
+from RattleDenotation.Platform use Buffer, SystemCall
+from RattleFunction.Operations use at_builtin
+from RattleInstances.Machine use
+    Step, StepBy, calls_platform, cleans_up, moves, pauses, performs, schedules, spawn_fails,
+    spawns, wakes_up
+from RattleInstances.Program use Program
+from RattleLanguage.Bytes use from_list, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryOp, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use Pointer, Value, byte, fits, no_provenance, uninit
+from RattleMachine.History use
+    Access, History, Message, View, insert_message, join, learn, message_at_age, messages_at,
+    record_access, sees_conflicts
+from RattleMachine.Machine use State, halted, running, stopped
+from RattleMachine.Thread use Thread
+from RattleMachine.World use
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, may_write, needs_a_number,
+    perform, perform_atomic, perform_plain, plain_access, reads, send_buffers, skips_nothing_fenced,
+    start_call, written
+from RattleMemory.Memory use MemoryChoice, ThreadId, load_bytes, store_bytes
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌
+from RattleMemory.ThreadLocals use own_copy
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length, length-append, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use subst, ◌≡◌
+
+mod _ (n : ℕ) where
+  abbrev IsLong : History → Type 0
+  IsLong history = n ≤ length history.accesses
+
+  abbrev pub HasHistory : State → Type 0
+  HasHistory (running _ world) = n ≤ length world.history.accesses
+  HasHistory (halted _ _) = Unit
+
+  abbrev Keeps : {A : Type 0} → A × World → Type 0
+  Keeps result = IsLong result.1.history
+
+record Ensures {A : Type 0} (result : Result A) (P : A → Type 0) : Type 0 where
+  holds : IfDone result P
+
+chain : {A B : Type 0} {P : A → Type 0} {Q : B → Type 0} {first : Result A} (next : A → Result B)
+    → Ensures first P
+    → ((a : A) → P a → Ensures (next a) Q)
+    → Ensures (first >>= next) Q
+chain {first = done a} _ so_far rest = rest a so_far.holds
+chain {first = undefined} _ _ _ = record { holds = tt }
+chain {first = impossible} _ _ _ = record { holds = tt }
+
+past : {A B : Type 0} {Q : B → Type 0} (first : Result A) (next : A → Result B)
+    → ((a : A) → Ensures (next a) Q)
+    → Ensures (first >>= next) Q
+past (done a) _ rest = rest a
+past undefined _ _ = record { holds = tt }
+past impossible _ _ = record { holds = tt }
+
+either_way :
+    {A B : Type 0} {P : B → Type 0} (found : Option A) (if_none : Result B) (if_some : A → Result B)
+    → Ensures if_none P
+    → ((a : A) → Ensures (if_some a) P)
+    → Ensures (elim found as (λ _. Result B) [ none ↦ if_none | some a ↦ if_some a ]) P
+either_way none _ _ holds _ = holds
+either_way (some a) _ _ _ holds = holds a
+
+if_done : {A : Type 0} (P : A → Type 0) (result : Result A) (a : A)
+    → result ≡ done a
+    → Ensures result P
+    → P a
+if_done P _ _ same so_far = subst (λ it. IfDone it P) same so_far.holds
+
+mod _ (n : ℕ) (target : Target) (me : ThreadId) where
+  record_grows : (new : Access) (history : History)
+      → IsLong n history
+      → Ensures (record_access me new history) (IsLong n)
+  record_grows new history long =
+      past (require (sees_conflicts (history.views me) new 0 history.accesses)) _
+        λ a. record { holds = omega (length-append history.accesses [ new ]) }
+
+  plain_grows : (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+      → IsLong n world.history
+      → Ensures (perform_plain target me o choice world) (Keeps n)
+  plain_grows o choice world long =
+      past _ _ λ result. chain _ (maybe (plain_access o result.0)) λ after it. record { holds = it }
+    where
+      maybe : (found : Option Access)
+          → Ensures
+              (elim found as (λ _. Result History) [
+                | some new ↦ record_access me new world.history
+                | none ↦ done world.history
+              ])
+              (IsLong n)
+      maybe (some new) = record_grows new world.history long
+      maybe none = record { holds = long }
+
+  acquiring : (acquires : Bool) (view : View) (history : History)
+      → IsLong n history
+      → IsLong n (cond acquires (learn me view history) history)
+  acquiring true _ _ long = long
+  acquiring false _ _ long = long
+
+  atomic_grows : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+      → IsLong n world.history
+      → Ensures (perform_atomic target me o pointer size age world) (Keeps n)
+  atomic_grows o pointer size age world long =
+      past (load_bytes world.memory pointer size size) _ λ current.
+        past (required (access_at pointer size false true)) _ λ as_read.
+          let messages = messages_at as_read.location current world.history in
+          past (message_at_age (world.history.views me) age messages) _ λ found.
+            past
+              (require (
+                not (needs_a_number o) || is_some (read_number target.endianness size found.bytes)))
+              _
+              λ checked.
+                let acquired = cond (reads o) (learn me found.view world.history) world.history in
+                let still = acquiring (reads o) found.view world.history long in
+                past
+                  (cond (may_write o) (store_bytes world.memory pointer size size current)
+                    (done world.memory))
+                  _
+                  λ a.
+                    either_way (written target.endianness o size found.bytes) _ _
+                      (chain _ (record_grows as_read acquired still)
+                        λ after it. record { holds = it })
+                      λ bytes. past (insert_message found age messages) _ λ a.
+                        chain _ (record_grows (record as_read { writes = true }) acquired still)
+                          λ after it.
+                            let new : Message = record {
+                              access = length world.history.accesses;
+                              bytes = overwrite (range 0 size) bytes λ _. uninit;
+                              view = after.views me;
+                              is_update = reads o;
+                            } in
+                            past (insert_message new age messages) _ λ inserted.
+                              past
+                                (store_bytes world.memory pointer size size
+                                  (cond (eqb age 0) bytes current))
+                                _ λ memory. record { holds = it }
+
+  send_grows : (junk : ℕ → ℕ) (buffers : List Buffer) (world : World)
+      → IsLong n world.history
+      → Ensures (send_buffers target me junk buffers world) (Keeps n)
+  send_grows _ [] _ long = record { holds = long }
+  send_grows junk (buffer ∷ rest) world long =
+      chain _ (plain_grows (load buffer.start buffer.size 1) tt world long) λ loaded still.
+        chain _ (send_grows junk rest loaded.1 still) λ after it. record { holds = it }
+
+  abbrev IsLongIn : World → Type 0
+  IsLongIn world = IsLong n world.history
+
+  fill_grows : (buffers : List Buffer) (received : List (List ℕ)) (world : World)
+      → IsLongIn world
+      → Ensures (fill_buffers target me buffers received world) IsLongIn
+  fill_grows [] received world long =
+      past (assume (eqb (length received) 0)) _ λ a. record { holds = long }
+  fill_grows (buffer ∷ rest) received world long =
+      let new = map (λ it. byte it no_provenance) (get_or received 0 []) in
+      past (assume (leb (length new) buffer.size && all is_byte new)) _ λ a.
+        past (load_bytes world.memory buffer.start buffer.size 1) _ λ old.
+          chain _
+            (plain_grows
+              (store buffer.start buffer.size 1
+                (overwrite (range 0 (length new)) (from_list new) old))
+              tt world long)
+            λ stored still. fill_grows rest (drop 1 received) stored.1 still
+
+  perform_grows : (request : Request) (choice : RequestChoice request) (world : World)
+      → IsLong n world.history
+      → Ensures (perform target me request choice world) (Keeps n)
+  perform_grows (plain o) choice world long = plain_grows o choice world long
+  perform_grows (atomic acquire_release o pointer size) age world long =
+      chain _ (atomic_grows o pointer size age world long) λ after it. record { holds = it }
+  perform_grows (atomic seq_cst o pointer size) age world long = past _ _ λ a.
+      chain _ (atomic_grows o pointer size age (before_seq_cst target me o world) long)
+        λ after it. record { holds = it }
+  perform_grows (remap_pages _ _ _) none _ long = record { holds = long }
+  perform_grows (remap_pages pointer size new_size) (some address) world long =
+      chain _ (plain_grows (load pointer size 1) tt world long) λ loaded once.
+        chain _ (plain_grows (unmap_pages pointer size) tt loaded.1 once) λ freed twice.
+          chain _ (plain_grows (map_pages new_size) (some address) freed.1 twice) λ mapped thrice.
+            past (assumed mapped.0) _ λ moved.
+              chain _ (plain_grows (store moved new_size 1 loaded.0) tt mapped.1 thrice)
+                λ _ it. record { holds = it }
+  perform_grows (find_thread_local id size align) address world long =
+      past (own_copy target me id size align address world.memory) _ λ a. record { holds = long }
+  perform_grows fence _ _ long = record { holds = long }
+  perform_grows (wait pointer expected has_timeout) age world long =
+      past (assume (skips_nothing_fenced world pointer 4 age)) _ λ a.
+        past (load_bytes world.memory pointer 4 4) _ λ current.
+          past (required (access_at pointer 4 false true)) _ λ new.
+            let view = join (world.history.views me) (world.history.woken pointer.address) in
+            past (message_at_age view age (messages_at new.location current world.history)) _
+              λ found. past (required (read_number target.endianness 4 found.bytes)) _ λ held.
+                chain _ (record_grows new world.history long) λ after it. record { holds = it }
+  perform_grows (wake _ _) _ _ long = record { holds = long }
+  perform_grows (await_reply it) (received, result) world long =
+      chain _ (fill_grows it.filled received world long) λ _ still.
+        past
+          (assume (
+            fits (signed_word target) result
+            && it.row.allows world.trace
+                (record { request = it.request; received = received; result = result })))
+          _ λ _. record { holds = still }
+
+  call_grows :
+      (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ)
+      (world : World)
+      → IsLongIn world
+      → Ensures (start_call target me found name operands junk world) (Keeps n)
+  call_grows found _ operands junk world long = past (required found) _ λ row.
+      let first = row.header operands in
+      chain _ (plain_grows (load first.start first.size 1) tt world long) λ header held.
+        let list = row.list header.0 operands in
+        chain _ (plain_grows (load list.start list.size 1) tt header.1 held) λ loaded kept.
+          past (required (row.footprint header.0 loaded.0 operands)) _ λ footprint.
+            chain _ (send_grows junk footprint.sent loaded.1 kept)
+              λ sent still. past (require (row.accepts sent.0)) _ λ _. record { holds = still }
+
+mod _ (n : ℕ) {program : Program} where
+  own_step_grows :
+      {threads : List Thread} {world : World} {me : ThreadId} {thread : Thread} {after : State}
+      → StepBy program threads world me thread after
+      → IsLong n world.history
+      → HasHistory n after
+  own_step_grows (moves _) long = long
+  own_step_grows {world} {me} (performs request _ _ choice _ _ is_done) long =
+      if_done (Keeps n) _ _ is_done
+        (perform_grows n program.declarations.target me request choice world long)
+  own_step_grows {threads} {world} {me}
+        (calls_platform name operands next callers junk it later is_done) long =
+      elim it.row.exits
+        as (λ stops. HasHistory n (
+          cond stops (halted stopped later.trace) (
+            running (set threads me (at_builtin (on_world (await_reply it)) next callers))
+              later))) [
+                | true ↦ tt
+                | false ↦ if_done (Keeps n) _ _ is_done (
+                    call_grows n program.declarations.target me (program.system_calls name) name
+                      operands junk world long)
+              ]
+  own_step_grows (cleans_up _ _ _ _) long = long
+  own_step_grows (spawns _ _ _) long = long
+  own_step_grows (spawn_fails _ _ _) long = long
+  own_step_grows _ _ = tt
+
+  pub step_grows :
+      {before after : State} → Step program before after → HasHistory n before → HasHistory n after
+  step_grows (schedules _ _ _ _ _ _ step) long = own_step_grows step long
+  step_grows (wakes_up _ _ _ _) long = long
+  step_grows (pauses _) long = long

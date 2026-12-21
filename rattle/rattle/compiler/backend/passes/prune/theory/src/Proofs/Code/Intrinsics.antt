@@ -1,0 +1,272 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Intrinsics and bulk operations.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Bulk use Transfer, bulk_transfer, finally, loading, transfer_of
+from RattleDenotation.Context use Action, as_number, as_usize, concrete, has_type, usize_value
+from RattleDenotation.Intrinsics use as_struct, atomic_layout, fetched, intrinsic_action, updating
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.Layout use scalar_layout
+from RattleLanguage.Operators use binary_value, ordering
+from RattleLanguage.Options use bind, only_if
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BinaryOp, BulkOp, Intrinsic, Ordering, Ty, can_fetch, i8, u32, u64, u8
+from RattleLanguage.Target use big_endian
+from RattleLanguage.Types use Concrete, Environment, array_of, instance_of, scalar
+from RattleLanguage.Value use Pointer, Value, bool, byte, has_nan, int, no_provenance, ptr, uninit
+from RattlePruning.Names use in_intrinsic, in_type
+from RattlePruning.Proofs.Code.Contexts use layouts_agree, same_has_type, type_layouts_agree
+from RattlePruning.Proofs.Code.Encoding use decodes, encodes, scalar_layout_is_live
+from RattlePruning.Proofs.Code.Operands use callee_is_live, to_values_is_live
+from RattlePruning.Proofs.Code.Operators use binary_is_live, funnel_is_live, wide_is_live
+from RattlePruning.Proofs.Code.Types use concrete_is_live, definitions_agree
+from RattlePruning.Proofs.Live use
+    Agree, Every, IfSome, LiveAction, LiveBytes, LiveLayout, LiveNames, LivePointer, LiveTerms,
+    LiveType, LiveValue, Scene, new_context, old, old_context
+from RattlePruning.Proofs.Options use
+    Holds, agree_bind, agree_cond, agree_none, agree_only_if, agree_some, every_head, every_left,
+    every_repeat, every_right, every_tail, whatever
+from RattleTrees.Node use ret
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub LiveTransfer : Scene → Transfer → Type 0
+LiveTransfer scene (loading from _ next) =
+    LivePointer scene from
+    × ((bytes : Bytes) → LiveBytes scene bytes → LiveTransfer scene (next bytes))
+LiveTransfer scene (finally action) = IfSome (LiveAction scene) action
+
+mod _ (scene : Scene) (terms : Environment) (live_terms : LiveTerms scene terms) where
+  small_is_live : (ty : Ty)
+      → Holds (LiveLayout scene) (
+          bind
+            (scalar_layout (old scene).target ty)
+            λ layout. only_if (leb layout.size (old scene).target.max_atomic_size) layout)
+  small_is_live ty =
+      agree_bind _ _ _ _ (scalar_layout_is_live scene ty)
+        λ layout it. agree_only_if _ _ layout refl it
+
+  atomic_layout_is_live :
+      (ty : Ty) → Holds (LiveLayout scene) (atomic_layout (old_context scene terms) ty)
+  atomic_layout_is_live ty =
+      agree_bind _ _ _ _ (whatever (concrete (old_context scene terms) ty)) (elim [
+        | scalar Ty.unit ↦ λ _. agree_none
+        | scalar (Ty.float _) ↦ λ _. agree_none
+        | scalar (Ty.maybe_nan _) ↦ λ _. agree_none
+        | scalar known ↦ λ _. small_is_live known
+        | _ ↦ λ _. agree_none
+      ])
+
+  fetched_is_live : (operator : BinaryOp) (value found : Value)
+      → LiveValue scene found
+      → Holds (LiveValue scene) (fetched (old_context scene terms) operator found value)
+  fetched_is_live operator value (ptr pointer) live =
+      agree_bind _ _ _ _
+        (whatever (
+          bind (binary_value operator (usize_value (old_context scene terms) pointer.address) value)
+            (as_usize (old_context scene terms))))
+        λ _ _. agree_some _ live
+  fetched_is_live operator value found _ = binary_is_live scene operator found value
+
+  or_uninit : (found : Option Bytes)
+      → Holds (LiveBytes scene) found
+      → LiveBytes scene (elim found [ some new ↦ new | none ↦ λ _. uninit ])
+  or_uninit (some _) it = it.holds
+  or_uninit none _ = λ _. tt
+
+  pub updates_agree :
+      (operator : BinaryOp) (order : Ordering) (ty : Ty) (pointer : Pointer) (value : Value)
+      → LivePointer scene pointer
+      → Agree
+          (LiveAction scene)
+          (updating (new_context scene terms) operator order ty pointer value)
+          (updating (old_context scene terms) operator order ty pointer value)
+  updates_agree operator _ ty _ value at =
+      agree_bind _ _ _ _ (atomic_layout_is_live ty) λ layout it.
+        let change = λ (bytes : Bytes).
+          bind
+            (bind (layout.decode bytes)
+              λ found. fetched (old_context scene terms) operator found value)
+            (layout.encode 0) in
+        agree_bind _ _ _ _
+          (whatever (cond (can_fetch operator) (change λ _. byte 0 no_provenance) none))
+          λ _ _. agree_some _ ((at,
+              λ bytes live. or_uninit (change bytes) (
+                agree_bind _ _ _ _
+                  (agree_bind _ _ _ _ (decodes scene it bytes live)
+                    (fetched_is_live operator value))
+                  (encodes scene it 0))),
+            it.decodes)
+
+  structs_agree : (ty : Concrete)
+      → LiveType scene ty
+      → Agree
+          (LiveType scene)
+          (as_struct (new_context scene terms) ty)
+          (as_struct (old_context scene terms) ty)
+  structs_agree (instance_of id _) live =
+      agree_bind _ _ _ _ (definitions_agree scene id live.0) λ _ _. agree_only_if _ _ _ refl live
+  structs_agree _ _ = agree_none
+
+  either : (test : Bool) (a b : Value)
+      → LiveValue scene a
+      → LiveValue scene b
+      → LiveValue scene (cond test a b)
+  either true _ _ first _ = first
+  either false _ _ _ second = second
+
+  typed : (value : Value) (ty : Ty)
+      → LiveNames scene (in_type ty)
+      → has_type (new_context scene terms) value ty ≡ has_type (old_context scene terms) value ty
+  typed = same_has_type scene terms live_terms
+
+  abbrev Does : Option Action → Type 0
+  Does = Holds (LiveAction scene)
+
+  after : {A : Type 0} (first : Option A) {next : A → Option Action}
+      → ((a : A) → Does (next a))
+      → Does (bind first next)
+  after first next = agree_bind _ _ _ _ (whatever first) λ a _. next a
+
+  second :
+      {a b : Value} {rest : List Value} → Every (LiveValue scene) (a ∷ b ∷ rest) → LiveValue scene b
+  second live = every_head (every_tail live)
+
+  pub intrinsics_agree : (name : Intrinsic) (operands : List Value)
+      → LiveNames scene (in_intrinsic name)
+      → Every (LiveValue scene) operands
+      → Agree
+          (LiveAction scene)
+          (intrinsic_action (new_context scene terms) name operands)
+          (intrinsic_action (old_context scene terms) name operands)
+  intrinsics_agree (Mir.wide operator pair) operands names _ =
+      agree_bind _ _ _ _
+        (agree_bind _ _ _ _ (concrete_is_live scene terms pair live_terms names) structs_agree)
+        λ _ own.
+          agree_bind _ _ _ _ (wide_is_live scene operator operands)
+            λ fields it. agree_some _ (own, to_values_is_live scene fields it)
+  intrinsics_agree Mir.funnel_shl operands _ _ =
+      agree_bind _ _ _ _ (funnel_is_live scene true operands) λ _ it. agree_some _ it
+  intrinsics_agree Mir.funnel_shr operands _ _ =
+      agree_bind _ _ _ _ (funnel_is_live scene false operands) λ _ it. agree_some _ it
+  intrinsics_agree (Intrinsic.select ty) [ bool test, a, b ] names live =
+      agree_cond _ _ _ _ _ _ (λ i. typed a ty names i && typed b ty names i)
+        (agree_some _ (either test a b (second live) (second (every_tail live)))) agree_none
+  intrinsics_agree (Intrinsic.repeat ty) [ value ] names live =
+      agree_bind _ _ _ _ (concrete_is_live scene terms ty live_terms names) (elim [
+        | array_of element count ↦ λ own.
+            agree_bind _ _ _ _ (layouts_agree scene element own) λ layout _.
+              agree_bind _ _ _ _ (whatever (layout.encode 0 value)) λ _ _.
+                agree_some _
+                  (own, to_values_is_live scene _ (every_repeat count value (every_head live)))
+        | _ ↦ λ _. agree_none
+      ])
+  intrinsics_agree (Mir.transmute from to) [ value ] names live =
+      agree_bind _ _ _ _ (type_layouts_agree scene terms live_terms from (every_left _ _ names))
+        λ before a.
+          agree_bind _ _ _ _ (type_layouts_agree scene terms live_terms to (every_right _ _ names))
+            λ later b.
+              let result = λ (nans : ℕ).
+                agree_cond (eqb before.size later.size) _ _ _ _ _ refl
+                  (agree_bind _ _ _ _ (encodes scene a nans value (every_head live))
+                    (decodes scene b))
+                  agree_none in
+              agree_cond (has_nan value) _ _ _ _ _ refl (agree_some _ λ nans. (result nans).holds)
+                (agree_bind _ _ _ _ (result 0) λ _ it. agree_some _ it)
+  intrinsics_agree (Mir.black_box ty) [ value ] names live =
+      agree_cond _ _ _ _ _ _ (typed value ty names) (agree_some _ (every_head live)) agree_none
+  intrinsics_agree Mir.prefetch [ ptr _ ] _ _ = agree_some _ tt
+  intrinsics_agree Mir.spin_loop [] _ _ = agree_some _ tt
+  intrinsics_agree Mir.offset [ ptr _, int _ _ ] _ live =
+      agree_cond _ _ _ _ _ _ refl (agree_some _ (every_head live)) agree_none
+  intrinsics_agree Mir.distance [ ptr _, ptr _ ] _ _ =
+      agree_cond _ _ _ _ _ _ refl (agree_some _ tt) agree_none
+  intrinsics_agree Mir.addr [ ptr _ ] _ _ = agree_some _ tt
+  intrinsics_agree Mir.with_addr [ ptr _, value ] _ live =
+      after (as_usize (old_context scene terms) value) λ _. agree_some _ (every_head live)
+  intrinsics_agree Mir.expose_provenance [ ptr _ ] _ live =
+      agree_some _ (every_head live, λ _ _. tt)
+  intrinsics_agree Mir.with_exposed_provenance [ value ] _ _ =
+      after (as_usize (old_context scene terms) value) λ _. agree_some _ (tt, λ _ it. it)
+  intrinsics_agree Mir.map_pages [ value ] _ _ =
+      after (as_usize (old_context scene terms) value)
+        λ _. agree_some _ (tt, elim [ some _ ↦ λ it. it | none ↦ λ _. tt ])
+  intrinsics_agree Mir.unmap_pages [ ptr _, value ] _ live =
+      after (as_usize (old_context scene terms) value)
+        λ _. agree_some _ (every_head live, λ _ _. tt)
+  intrinsics_agree Mir.remap_pages [ ptr _, old, new ] _ live =
+      after (as_usize (old_context scene terms) old) λ _.
+        after (as_usize (old_context scene terms) new)
+          λ _. agree_some _ (every_head live, elim [ some _ ↦ λ it. it | none ↦ λ _. tt ])
+  intrinsics_agree (Mir.atomic_load _ ty) [ ptr _ ] _ live =
+      agree_bind _ _ _ _ (atomic_layout_is_live ty)
+        λ _ it. agree_some _ ((every_head live, tt), it.decodes)
+  intrinsics_agree (Mir.atomic_store _ ty) [ ptr _, value ] _ live =
+      agree_bind _ _ _ _ (atomic_layout_is_live ty) λ _ it.
+        agree_bind _ _ _ _ (encodes scene it 0 value (second live))
+          λ _ bytes. agree_some _ ((every_head live, bytes), λ _ _. tt)
+  intrinsics_agree (Mir.swap _ ty) [ ptr _, value ] _ live =
+      agree_bind _ _ _ _ (atomic_layout_is_live ty) λ _ it.
+        agree_bind _ _ _ _ (encodes scene it 0 value (second live))
+          λ _ bytes. agree_some _ ((every_head live, bytes), it.decodes)
+  intrinsics_agree (Mir.compare_exchange _ ty) [ ptr _, expected, value ] _ live =
+      agree_bind _ _ _ _ (atomic_layout_is_live ty) λ layout it.
+        after
+          (bind (layout.encode 0 expected) (read_number (old scene).target.endianness layout.size))
+          λ _.
+            agree_bind _ _ _ _ (encodes scene it 0 value (second (every_tail live)))
+              λ _ bytes. agree_some _ ((every_head live, bytes), it.decodes)
+  intrinsics_agree (Mir.fetch operator order ty) [ ptr pointer, value ] _ live =
+      updates_agree operator order ty pointer value (every_head live)
+  intrinsics_agree Mir.fence [] _ _ = agree_some _ (tt, λ _ _. tt)
+  intrinsics_agree Mir.spawn [ entry, ptr argument, size ] _ live =
+      agree_bind _ _ _ _ (callee_is_live scene entry (every_head live)) λ _ it.
+        after (as_number u64 size) λ _.
+          agree_some _ ((it, every_left [ ptr argument ] [ size ] (every_tail live)), λ _ _. tt)
+  intrinsics_agree Mir.wait [ ptr _, expected ] _ live =
+      after (as_number u32 expected) λ _. agree_some _ (every_head live, λ _ _. tt)
+  intrinsics_agree Mir.wait [ ptr _, expected, nanoseconds ] _ live =
+      after (as_number u64 nanoseconds)
+        λ _. after (as_number u32 expected) λ _. agree_some _ (every_head live, λ _ _. tt)
+  intrinsics_agree Mir.wake [ ptr _ ] _ _ = agree_some _ (tt, λ _ _. tt)
+  intrinsics_agree Mir.wake [ ptr _, value ] _ _ =
+      after (as_number u32 value) λ _. agree_some _ (tt, λ _ _. tt)
+  intrinsics_agree (Mir.system_call _) _ _ live = agree_some _ (live, λ _ _. tt)
+  intrinsics_agree _ _ _ _ = agree_none
+
+  transfer_is_live : (operation : BulkOp) (to : Pointer) (value : Value) (size : ℕ)
+      → LivePointer scene to
+      → LiveValue scene value
+      → Holds (LiveTransfer scene) (transfer_of operation to value size)
+  transfer_is_live Mir.copy_bytes _ (ptr _) _ to from =
+      agree_some _ (from, λ _ bytes. ((to, bytes), λ _ _. tt))
+  transfer_is_live Mir.copy_nonoverlapping _ (ptr _) _ to from =
+      agree_only_if _ _ _ refl (from, λ _ bytes. ((to, bytes), λ _ _. tt))
+  transfer_is_live Mir.fill_bytes _ value _ to _ =
+      agree_bind _ _ _ _ (whatever (as_number u8 value))
+        λ _ _. agree_some _ ((to, λ _. tt), λ _ _. tt)
+  transfer_is_live Mir.compare_bytes _ (ptr _) size to from = agree_some _ (to,
+      λ a _. (from,
+        λ b _.
+          (after (read_number big_endian size a) λ m.
+            after (read_number big_endian size b)
+              λ n. agree_some (ret (int i8 (ordering (pos m) (pos n)))) tt).holds))
+  transfer_is_live _ _ _ _ _ _ = agree_none
+
+  pub transfers_agree : (operation : BulkOp) (operands : List Value)
+      → Every (LiveValue scene) operands
+      → Agree
+          (LiveTransfer scene)
+          (bulk_transfer (new_context scene terms) operation operands)
+          (bulk_transfer (old_context scene terms) operation operands)
+  transfers_agree operation [ ptr first, other, size ] live =
+      agree_bind _ _ _ _ (whatever (as_usize (old_context scene terms) size))
+        λ count _. transfer_is_live operation first other count (every_head live) (second live)
+  transfers_agree _ _ _ = agree_none

@@ -1,0 +1,310 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finding the items in a function's body.
+
+ghost { from Rattle.syntax.specs.Internal.Subtree use IsPlaced };
+
+use crate::form::Form;
+use crate::input::Input;
+use crate::scan::{self, byte_at};
+use crate::token::TokenKind::*;
+use crate::tree::Scratch;
+use crate::view::any::AnyNode;
+use crate::view::expressions::{Block, Expr};
+use crate::view::items::{BodyText, Item};
+use crate::view::macros::Piece;
+use crate::view::{Body, Subtree};
+use base::Span;
+use std::simd::prelude::*;
+
+const LANES: usize = 32;
+
+impl BodyText<'_> {
+    /// This is true of every body that has an item, and much faster than parsing one.
+    pub fn may_have_items(self) -> bool {
+        let (mut pieces, mut may_start) = (self.input().pieces(), false);
+        for _ in 0..self.as_str().len() {
+            let Some((text, is_token)) = pieces.next() else {
+                break;
+            };
+            let text = text.as_bytes();
+            if is_token {
+                if may_start && starts_as_item(text) && may_be_item(text) {
+                    return true;
+                }
+                may_start = may_follow(byte_at(text, 0), may_start);
+                continue;
+            }
+            if may_start_item(text, may_start) {
+                return true;
+            }
+            // A comment also ends where its stretch of source does.
+            may_start = true;
+        }
+        false
+    }
+}
+
+/// Whether a statement may follow the token that starts with this byte. A fragment's brackets are
+/// spelled as spaces.
+#[inline(always)]
+fn may_follow(first: u8, may_start: bool) -> bool {
+    if first == b' ' {
+        may_start
+    } else {
+        ends_statement(first)
+    }
+}
+
+/// A statement comes after a brace or a semicolon, or else after a comment.
+fn may_start_item(text: &[u8], may_start: bool) -> bool {
+    let (mut may, mut index) = (may_start, 0);
+    while index < text.len() {
+        match text[index] {
+            b' ' | b'\t' | b'\r' => {}
+            b'\n' => {
+                may = true;
+                index = before_indented(text, index);
+            }
+            byte if ends_statement(byte) => may = true,
+            _ if may && starts_as_item(&text[index..]) && may_be_item(&text[index..]) => {
+                return true;
+            }
+            _ => {
+                may = false;
+                index = before_statement_end(text, index);
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The last position before the next byte that may end a statement.
+#[inline]
+fn before_statement_end(text: &[u8], start: usize) -> usize
+    requires { start < length text.now }
+    ensures { (start ≤ result) × (result < length text.now) }
+{
+    let mut index = start;
+    while text.len() - index > LANES {
+        let len = len_before_end(&text[index + 1..]);
+        index += len;
+        if len < LANES {
+            return index;
+        }
+    }
+    while index + 1 < text.len() && !ends_statement(text[index + 1]) {
+        index += 1;
+    }
+    index
+}
+
+/// How many of the first bytes come before one that may end a statement.
+#[inline(always)]
+fn len_before_end(text: &[u8]) -> usize
+    requires { 32 ≤ length text.now }
+    ensures { result ≤ 32 }
+{
+    let bytes = u8x32::from_slice(text);
+    let braces = bytes.simd_eq(u8x32::splat(b'{')) | bytes.simd_eq(u8x32::splat(b'}'));
+    let lines = bytes.simd_eq(u8x32::splat(b';')) | bytes.simd_eq(u8x32::splat(b'\n'));
+    let ends = braces | lines | bytes.simd_eq(u8x32::splat(b'/'));
+    ends.first_set().unwrap_or(LANES)
+}
+
+/// The last position before what follows a line's indentation, if that is short.
+#[inline(always)]
+fn before_indented(text: &[u8], start: usize) -> usize
+    requires { start < length text.now }
+    ensures { (start ≤ result) × (result < length text.now) }
+{
+    if text.len() - start <= LANES {
+        return start;
+    }
+    start + spaces_len(&text[start + 1..])
+}
+
+/// How many of the first bytes are spaces.
+#[inline(always)]
+fn spaces_len(text: &[u8]) -> usize
+    requires { 32 ≤ length text.now }
+    ensures { result ≤ 32 }
+{
+    let others = u8x32::from_slice(text).simd_ne(u8x32::splat(b' '));
+    others.first_set().unwrap_or(LANES)
+}
+
+/// It has no branch, since most bytes are in the middle of a statement.
+#[inline(always)]
+fn ends_statement(byte: u8) -> bool {
+    const LOW: u64 = 1 << b';' | 1 << b'\n' | 1 << b'/';
+    const HIGH: u64 = 1 << (b'{' - 64) | 1 << (b'}' - 64);
+    let half = if byte < 64 { LOW } else { HIGH };
+    (byte < 128) & (half >> (byte & 63) & 1 == 1)
+}
+
+/// Most statements differ from every item in their first two bytes. Each word of `may_be_item` is listed here.
+#[inline(always)]
+fn starts_as_item(text: &[u8]) -> bool {
+    match (byte_at(text, 0), byte_at(text, 1)) {
+        (b'#', _) | (b'a', b's') | (b'c', b'o') | (b'e', b'n' | b'x') | (b'f', b'i' | b'n') => true,
+        (b'g', b'h') | (b'i', b'm') | (b'm', b'a' | b'o') | (b'p', b'u') | (b's', b't') => true,
+        (b't', b'r' | b'y') | (b'u', b'n' | b's') => true,
+        _ => false,
+    }
+}
+
+fn may_be_item(text: &[u8]) -> bool {
+    let (kind, len) = scan::token(text);
+    match kind {
+        Async | Unsafe => {
+            let rest = &text[len.min(text.len())..];
+            let next = scan::token(&rest[scan::trivia_len(rest)..]).0;
+            !matches!((kind, next), (_, OpenBrace) | (Async, Move))
+        }
+        Pound | Pub | Final | Extern => true,
+        Const | Enum | Fn | Ghost | Impl | Mod | Static | Struct | Trait | TypeKeyword | Use => {
+            true
+        }
+        _ => text.starts_with("macro_rules".as_bytes()) || text.starts_with("asm".as_bytes()),
+    }
+}
+
+/// An item in a block, which is parsed apart from it.
+#[derive(Clone, Copy)]
+pub struct InnerItem<'a> {
+    span: Span,
+    written: Input<'a>,
+}
+
+impl<'a> InnerItem<'a> {
+    pub(super) fn of(node: AnyNode<'a>) -> Self {
+        let (span, written) = (node.span(), node.node().written());
+        InnerItem { span, written }
+    }
+
+    pub fn span(self) -> Span {
+        self.span
+    }
+
+    pub fn written(self) -> Input<'a> {
+        self.written
+    }
+}
+
+impl<'a> Body<'a> {
+    /// Those of one block are in order.
+    pub fn items(&self) -> Vec<InnerItem<'a>> {
+        let mut items = Vec::new();
+        for index in 0..self.tree.nodes.len() {
+            if self.tree.nodes[index].form == Form::ItemStatement {
+                items.push(self.item_at(index));
+            }
+        }
+        items
+    }
+
+    fn item_at(&self, index: usize) -> InnerItem<'a>
+        requires { index < length self.now.tree.nodes }
+    {
+        let node = self.tree.nodes[index];
+        let span = Span::new(node.start, node.len);
+        let written = self.input.piece(span);
+        InnerItem { span, written }
+    }
+}
+
+impl Piece<'_> {
+    /// Each item that is directly in one of its blocks, or of its functions' bodies.
+    pub fn items_in_bodies(&self) -> Vec<Input<'_>> {
+        let mut items = Vec::new();
+        for (node, _) in self.nodes_if_any_item() {
+            if let Some(body) = node.function_body() {
+                add_items(body, &mut items);
+            } else if node.form() == Form::ItemStatement {
+                items.push(InnerItem::of(node).written());
+            }
+        }
+        items
+    }
+}
+
+fn add_items<'a>(written: BodyText<'a>, items: &mut Vec<Input<'a>>) {
+    if written.may_have_items()
+        && let Ok(body) = &crate::parse_body_text(written, &mut Scratch::new())
+    {
+        for item in body.items() {
+            items.push(item.written());
+        }
+    }
+}
+
+impl Block<'_> {
+    #[inline]
+    pub fn has_items(self) -> bool {
+        has_items(self.node())
+    }
+
+    /// Where each block with items is, in the function's body that has this one. They are in no
+    /// particular order.
+    pub fn all_with_items(self) -> Vec<Span> {
+        let (tree, mut spans) = (self.node().tree, Vec::new());
+        for index in 0..tree.nodes.len() {
+            let node = Subtree { tree, index };
+            if node.has_form(Form::Block) && has_items(node) {
+                spans.push(node.span());
+            }
+        }
+        spans
+    }
+}
+
+impl Expr<'_> {
+    /// The same for the value of a constant or a static.
+    pub fn blocks_with_items(self) -> Vec<Span> {
+        with_items_in(self.node())
+    }
+}
+
+impl Item<'_> {
+    /// The same for an item, outside its functions' bodies.
+    pub fn blocks_with_items(self) -> Vec<Span> {
+        with_items_in(self.node())
+    }
+}
+
+fn with_items_in(outer: Subtree<'_>) -> Vec<Span>
+    requires { IsPlaced outer }
+{
+    let (mut spans, mut pending) = (Vec::new(), Vec::new());
+    pending.push(outer);
+    // No node is met twice.
+    for _ in 0..outer.tree.nodes.len() {
+        let Some(node) = pending.pop() else {
+            break;
+        };
+        if node.has_form(Form::Block) && has_items(node) {
+            spans.push(node.span());
+        }
+        let (first, count) = node.children();
+        for index in 0..count {
+            pending.push(first.sibling(index));
+        }
+    }
+    spans
+}
+
+#[inline]
+fn has_items(block: Subtree<'_>) -> bool
+    requires { IsPlaced block }
+{
+    let (first, count) = block.children();
+    for index in 0..count {
+        if first.sibling(index).has_form(Form::ItemStatement) {
+            return true;
+        }
+    }
+    false
+}

@@ -1,0 +1,717 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What is known on the way to a goal. A goal takes a record, with one entry for each named step.
+
+use std::marker::Model;
+use crate::Role;
+use crate::builder::{Builder, State};
+use crate::certificate::paths::{OnPaths, Path, add_under};
+use crate::flow::joins::Varying;
+use crate::flow::ways::Sum;
+use crate::handles::Point;
+use crate::ownership::values::{Typed, Value};
+use crate::terms::expr::{Binder, Braces, Expr, Exprs, Node, Word, count, plus};
+use crate::terms::instances::Type;
+use statements::FIRST_ENSURES;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+#[derive(Clone, Drop)]
+pub(crate) struct Part<'a> {
+    pub(crate) binder: Binder<'a>,
+    pub(crate) ty: Expr<'a>,
+    /// What it is in the run that made it, from the models and the facts.
+    pub(crate) witness: Expr<'a>,
+    /// How a goal cites it.
+    pub(crate) term: Expr<'a>,
+    /// Only a join's or a loop's parts have it.
+    pub(crate) stands_for: Option<Varying<'a>>,
+    /// Goals see it as the only field of a record, under this name.
+    under: Option<Binder<'a>>,
+}
+
+impl<'a> Part<'a> {
+    fn shown(&self, x: &'a Exprs, braces: Braces, inside: Expr<'a>) -> (Binder<'a>, Expr<'a>) {
+        match self.under {
+            Some(name) => (self.binder, x.record(braces, &[(name, inside)])),
+            None => (self.binder, inside),
+        }
+    }
+}
+
+/// If it has only one part, and that has no name, then the entry is that part.
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) struct Entry<'a> {
+    /// A later entry has a greater one.
+    pub(crate) number: u32,
+    pub(crate) binder: Binder<'a>,
+}
+
+/// Those that each entry has been given so far.
+#[derive(Drop)]
+pub(crate) struct Parts<'a> {
+    /// By the entry's number, if it has any.
+    by_entry: HashMap<u32, Vec<Part<'a>>>,
+    entries: Vec<Entry<'a>>,
+    /// How goals cite the parts of each type, by the type's number.
+    by_type: HashMap<u32, OnPaths<Expr<'a>>>,
+    /// The same, for those that are `⊥`.
+    absurd: OnPaths<Expr<'a>>,
+    /// The entries that have each name, by the name's number.
+    by_name: HashMap<u32, OnPaths<()>>,
+    /// The count that each entry got, by the number of the name that it asked for.
+    repeats: HashMap<u32, OnPaths<u32>>,
+    /// By the number of a join's entry.
+    sums: HashMap<u32, Sum<'a>>,
+    /// The records that have a `let`, by its binder's number.
+    named: HashMap<u32, Expr<'a>>,
+    /// The facts that values have by their types, by their claims' numbers.
+    of_types: HashSet<u32>,
+}
+
+impl<'a> Parts<'a> {
+    pub(crate) fn new() -> Self {
+        Parts {
+            by_entry: HashMap::new(),
+            entries: Vec::new(),
+            by_type: HashMap::new(),
+            absurd: OnPaths::new(),
+            by_name: HashMap::new(),
+            repeats: HashMap::new(),
+            sums: HashMap::new(),
+            named: HashMap::new(),
+            of_types: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn entry_count(&self) -> u32 {
+        count(self.entries.len())
+    }
+
+    pub(crate) fn entries(&self) -> &[Entry<'a>] {
+        &self.entries
+    }
+
+    /// Its name is `wanted` with this count.
+    fn begin(&mut self, binder: Binder<'a>, wanted: Word<'a>, repeats: u32) -> Entry<'a> {
+        let entry = Entry {
+            number: self.entry_count(),
+            binder,
+        };
+        self.entries.push(entry);
+        add_under(&mut self.by_name, binder.name.number(), entry, ());
+        add_under(&mut self.repeats, wanted.number(), entry, repeats);
+        entry
+    }
+
+    fn add(&mut self, entry: Entry<'a>, part: Part<'a>, is_absurd: bool) -> Expr<'a> {
+        let (term, mut parts) = (
+            part.term,
+            self.by_entry.remove(&entry.number).unwrap_or_default(),
+        );
+        add_under(&mut self.by_type, part.ty.number(), entry, term);
+        if is_absurd {
+            self.absurd.add(entry, term);
+        }
+        parts.push(part);
+        self.by_entry.insert(entry.number, parts);
+        term
+    }
+
+    pub(crate) fn of(&self, entry: Entry<'a>) -> &[Part<'a>] {
+        match self.by_entry.get(&entry.number) {
+            Some(parts) => parts.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// For an answer that goes before the `let`.
+    pub(crate) fn record_named(&self, binder: Binder<'a>) -> Option<Expr<'a>> {
+        self.named.get(&binder.number).copied()
+    }
+
+    pub(crate) fn set_sum(&mut self, entry: Entry<'a>, sum: Sum<'a>) {
+        self.sums.insert(entry.number, sum);
+    }
+
+    pub(crate) fn sum_of(&self, entry: Entry<'a>) -> Option<&Sum<'a>> {
+        self.sums.get(&entry.number)
+    }
+
+    pub(crate) fn set_of_a_type(&mut self, fact: Expr<'a>) {
+        self.of_types.insert(fact.number());
+    }
+
+    pub(crate) fn is_of_a_type(&self, fact: Expr<'a>) -> bool {
+        self.of_types.contains(&fact.number())
+    }
+
+    /// The path's first part of this type.
+    pub(crate) fn of_type(&self, ty: Expr<'a>, path: &Path) -> Option<Expr<'a>> {
+        self.by_type.get(&ty.number())?.first_on(path)
+    }
+
+    pub(crate) fn absurd_one(&self, path: &Path) -> Option<Expr<'a>> {
+        self.absurd.first_on(path)
+    }
+
+    fn has_name(&self, name: Word<'a>, path: &Path) -> bool {
+        matches!(self.by_name.get(&name.number()), Some(it) if it.last_on(path).is_some())
+    }
+
+    /// The count of the path's last entry that asked for this name. Each smaller one is taken too.
+    fn last_repeat(&self, wanted: Word<'a>, path: &Path) -> Option<u32> {
+        self.repeats.get(&wanted.number())?.last_on(path)
+    }
+
+    fn only_part(&self, x: &'a Exprs, entry: Entry<'a>) -> Option<&Part<'a>> {
+        match self.of(entry).first() {
+            Some(part) if part.binder.name == x.word("") => Some(part),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ty(&self, x: &'a Exprs, entry: Entry<'a>) -> Expr<'a> {
+        if let Some(part) = self.only_part(x, entry) {
+            return part.ty;
+        }
+        let mut fields = Vec::new();
+        for part in self.of(entry) {
+            fields.push(part.shown(x, Braces::Telescope, part.ty));
+        }
+        x.record(Braces::Telescope, &fields)
+    }
+
+    /// That of one part, as goals see it.
+    pub(crate) fn witness_of(
+        &self,
+        x: &'a Exprs,
+        entry: Entry<'a>,
+        binder: Binder<'a>,
+    ) -> Option<Expr<'a>> {
+        let part = self.of(entry).iter().find(|it| it.binder == binder)?;
+        Some(part.shown(x, Braces::Value, part.witness).1)
+    }
+
+    pub(crate) fn witness(&self, x: &'a Exprs, entry: Entry<'a>) -> Expr<'a> {
+        if let Some(part) = self.only_part(x, entry) {
+            return part.witness;
+        }
+        let mut fields = Vec::new();
+        for part in self.of(entry) {
+            fields.push(part.shown(x, Braces::Value, part.witness));
+        }
+        x.record(Braces::Value, &fields)
+    }
+}
+
+/// A declared record. It opens the one before it, and adds the entries since.
+pub(crate) struct Record<'a> {
+    /// A later record has a greater one.
+    pub(crate) number: u32,
+    earlier: Option<NamedRecord<'a>>,
+    entries: Vec<Entry<'a>>,
+    pub(crate) ty: Expr<'a>,
+    /// What later records call it. A goal's is `at-GOAL`, so a lemma about it can be used at any later goal.
+    name: Cell<Option<Binder<'a>>>,
+}
+
+impl<'a> Drop for Record<'a> {
+    fn drop(&mut self) {
+        while let Some(NamedRecord { record, .. }) = self.earlier.take() {
+            if let Some(mut last_use) = Arc::into_inner(record) {
+                self.earlier = last_use.earlier.take();
+            }
+        }
+    }
+}
+
+impl<'a> Record<'a> {
+    /// Oldest first, and without those of the record whose number is `after`.
+    pub(crate) fn entries_after(&self, after: Option<u32>) -> Vec<Entry<'a>> {
+        let (mut all, mut record) = (Vec::new(), self);
+        while after != Some(record.number) {
+            all.extend(record.entries.iter().rev().copied());
+            let Some(earlier) = &record.earlier else {
+                break;
+            };
+            record = &earlier.record;
+        }
+        all.reverse();
+        all
+    }
+
+    /// Takes a value of `wanted` from one of this record, if it is or opens that one.
+    pub(crate) fn project(
+        &self,
+        x: &'a Exprs,
+        mut value: Expr<'a>,
+        wanted: &Record<'a>,
+    ) -> Option<Expr<'a>> {
+        let mut record = self;
+        while record.number > wanted.number {
+            let earlier = record.earlier.as_ref()?;
+            value = x.project(value, earlier.binder.name);
+            record = &earlier.record;
+        }
+        (record.number == wanted.number).then_some(value)
+    }
+
+    /// Makes a value of this record from one of `earlier`, if it is or opens that one.
+    pub(crate) fn extending(
+        &self,
+        x: &'a Exprs,
+        earlier: &Record<'a>,
+        mut value: Expr<'a>,
+    ) -> Option<Expr<'a>> {
+        let (mut later, mut record) = (Vec::new(), self);
+        while record.number != earlier.number {
+            let opened = record.earlier.as_ref()?;
+            later.push((opened.binder, record));
+            record = &opened.record;
+        }
+        while let Some((opened, next)) = later.pop() {
+            value = next.with_entries(x, vec![(opened, value)]);
+        }
+        Some(value)
+    }
+
+    fn with_entries(&self, x: &'a Exprs, mut fields: Vec<(Binder<'a>, Expr<'a>)>) -> Expr<'a> {
+        for entry in &self.entries {
+            fields.push((entry.binder, x.known(*entry, None)));
+        }
+        x.record(Braces::Value, &fields)
+    }
+
+    pub(crate) fn name(&self) -> Option<Binder<'a>> {
+        self.name.get()
+    }
+
+    pub(crate) fn name_of_earlier(&self) -> Option<Binder<'a>> {
+        Some(self.earlier.as_ref()?.binder)
+    }
+
+    pub(crate) fn own_entries(&self) -> &[Entry<'a>] {
+        &self.entries
+    }
+
+    fn opened(&self) -> Option<Arc<Record<'a>>> {
+        Some(self.earlier.as_ref()?.record.clone())
+    }
+}
+
+/// Only a record with a name can be opened.
+#[derive(Clone, Drop)]
+pub(crate) struct NamedRecord<'a> {
+    pub(crate) record: Arc<Record<'a>>,
+    pub(crate) binder: Binder<'a>,
+}
+
+#[derive(Drop)]
+pub(crate) struct AskedGoal<'a> {
+    pub(crate) binder: Binder<'a>,
+    pub(crate) claim: Expr<'a>,
+    /// The record that the claim takes, if it takes one.
+    pub(crate) known: Option<Arc<Record<'a>>>,
+    /// The statement that it is for.
+    pub(crate) point: Point<'a>,
+    /// The lines to print under it.
+    pub(crate) advice: String,
+    /// Its answer, unless the author writes one.
+    pub(crate) by_default: Option<Expr<'a>>,
+    /// It is an invariant that a join or a loop's head can't leave broken.
+    pub(crate) is_early: bool,
+}
+
+impl<'a> State<'a> {
+    /// Forgets the entries since a record on this path.
+    pub(crate) fn go_back_to(&mut self, record: &Arc<Record<'a>>) {
+        self.path.keep_to(record.entries.last().copied());
+        self.record = Some(record.clone());
+        self.new_entries.clear();
+        self.this_poll = None;
+    }
+
+    pub(crate) fn knows(&self, wanted: &Record<'a>) -> bool {
+        let mut next = self.record.clone();
+        while let Some(record) = next.take() {
+            if record.number <= wanted.number {
+                return record.number == wanted.number;
+            }
+            next = record.opened();
+        }
+        false
+    }
+
+    /// Those on this path with a greater number, oldest first.
+    pub(crate) fn records_after(&self, number: u32) -> Vec<Arc<Record<'a>>> {
+        let (mut all, mut next) = (Vec::new(), self.record.clone());
+        while let Some(record) = next.take() {
+            if record.number > number {
+                next = record.opened();
+                all.push(record);
+            }
+        }
+        all.reverse();
+        all
+    }
+
+    /// Oldest first.
+    pub(crate) fn entries(&self) -> Vec<Entry<'a>> {
+        self.entries_after(None)
+    }
+
+    /// Without those of the record whose number is `after`.
+    pub(crate) fn entries_after(&self, after: Option<u32>) -> Vec<Entry<'a>> {
+        let mut all = match &self.record {
+            Some(record) => record.entries_after(after),
+            None => Vec::new(),
+        };
+        all.extend_from_slice(&self.new_entries);
+        all
+    }
+}
+
+/// A declared record may take these, and antt refuses a field that is named like a parameter.
+pub(crate) fn is_parameter(name: &str) -> bool {
+    name == "generics" || name == "ghosts"
+}
+
+impl<'a> Builder<'a> {
+    /// A repeated name gets a count.
+    pub(crate) fn begin_entry(&mut self, name: &str) -> Entry<'a> {
+        let (wanted, mut unique) = (self.exprs.word(name), String::from(name));
+        let last = self.asked.parts.last_repeat(wanted, &self.state.path);
+        let mut repeats = last.unwrap_or(1);
+        while self.is_taken(&unique) {
+            repeats = plus(repeats, 1);
+            unique = format!("{name}-{repeats}");
+        }
+        let binder = self.exprs.fresh(&unique);
+        let entry = self.asked.parts.begin(binder, wanted, repeats);
+        self.state.new_entries.push(entry);
+        self.state.path.add(entry);
+        entry
+    }
+
+    fn is_taken(&self, name: &str) -> bool {
+        let word = self.exprs.word(name);
+        name == "before" || is_parameter(name) || self.asked.parts.has_name(word, &self.state.path)
+    }
+
+    pub(crate) fn add_part(
+        &mut self,
+        entry: Entry<'a>,
+        name: &str,
+        ty: Expr<'a>,
+        witness: Expr<'a>,
+    ) -> Expr<'a> {
+        self.add_written_part(entry, name, ty, self.exprs.convert(ty, witness, false))
+    }
+
+    /// The same, with a witness of the type as goals write it.
+    pub(crate) fn add_written_part(
+        &mut self,
+        entry: Entry<'a>,
+        name: &str,
+        ty: Expr<'a>,
+        witness: Expr<'a>,
+    ) -> Expr<'a> {
+        let part = self.new_part(entry, name, ty, witness);
+        let is_absurd = self.is_absurd(part.ty);
+        let known = self.asked.parts.add(entry, part, is_absurd);
+        self.exprs.convert(ty, known, true)
+    }
+
+    /// It has no witness, since each way in has its own.
+    pub(crate) fn add_varying(
+        &mut self,
+        entry: Entry<'a>,
+        name: &str,
+        ty: Expr<'a>,
+        varying: Varying<'a>,
+    ) -> Expr<'a> {
+        let mut part = self.new_part(entry, name, ty, self.exprs.unit());
+        part.stands_for = Some(varying);
+        let is_absurd = self.is_absurd(part.ty);
+        let known = self.asked.parts.add(entry, part, is_absurd);
+        self.exprs.convert(ty, known, true)
+    }
+
+    pub(crate) fn part_names(&self, entry: Entry<'a>) -> Vec<String> {
+        let mut names = Vec::new();
+        for part in self.asked.parts.of(entry) {
+            names.push(self.exprs.text(part.binder.name));
+        }
+        names
+    }
+
+    fn new_part(&self, entry: Entry<'a>, name: &str, ty: Expr<'a>, witness: Expr<'a>) -> Part<'a> {
+        let (x, binder) = (self.exprs, self.exprs.fresh(name));
+        Part {
+            binder,
+            ty: x.as_written(ty),
+            witness,
+            term: x.known(entry, if name.is_empty() { None } else { Some(binder) }),
+            stands_for: None,
+            under: None,
+        }
+    }
+
+    /// Gives goals a name for what a model decodes to.
+    pub(crate) fn add_unknown(
+        &mut self,
+        entry: Entry<'a>,
+        name: &str,
+        ty: &Type<'a>,
+        model: Expr<'a>,
+    ) -> Value<'a> {
+        let (value_type, decoded) = (self.value_type(ty), self.decode(ty, model));
+        Value {
+            model,
+            typed: Typed::fixed(self.add_part(entry, name, value_type, decoded)),
+        }
+    }
+
+    /// `proof` shows the claim of the decoded models.
+    pub(crate) fn add_fact(
+        &mut self,
+        entry: Entry<'a>,
+        name: &str,
+        claim: Typed<'a>,
+        proof: Expr<'a>,
+    ) -> Expr<'a> {
+        self.add_part(entry, name, claim.term, claim.forward(self.exprs, proof))
+    }
+
+    /// What a call ensures. Goals cite each clause by its name, even if it is the only one and has none.
+    pub(crate) fn add_ensured(
+        &mut self,
+        entry: Entry<'a>,
+        clause_names: &[base::Name],
+        claim: Typed<'a>,
+        proof: Expr<'a>,
+    ) -> Expr<'a> {
+        if !clause_names.is_empty() {
+            return self.add_fact(entry, "ensures", claim, proof);
+        }
+        let x = self.exprs;
+        let witness = x.convert(claim.term, claim.forward(x, proof), false);
+        let mut part = self.new_part(entry, "ensures", claim.term, witness);
+        part.under = Some(x.common(FIRST_ENSURES));
+        part.term = x.field(part.term, FIRST_ENSURES);
+        let is_absurd = self.is_absurd(part.ty);
+        let known = self.asked.parts.add(entry, part, is_absurd);
+        x.convert(claim.term, known, true)
+    }
+
+    // Records
+
+    /// It keeps the first name that it gets.
+    pub(crate) fn name_record(&self, record: &Arc<Record<'a>>, name: &str) -> NamedRecord<'a> {
+        let binder = match record.name.get() {
+            Some(it) => it,
+            None if self.ties.keeps_all => self.exprs.common(name),
+            None => self.exprs.fresh(name),
+        };
+        record.name.set(Some(binder));
+        NamedRecord {
+            record: record.clone(),
+            binder,
+        }
+    }
+
+    /// The record of all that is known now.
+    pub(crate) fn record_now(&mut self) -> Arc<Record<'a>> {
+        let (x, mut earlier, mut fields) = (self.exprs, None, Vec::new());
+        if let Some(record) = &self.state.record {
+            if self.state.new_entries.is_empty() {
+                return record.clone();
+            }
+            let named = self.name_record(record, "before");
+            fields.push((named.binder, x.add(Node::Opened(record.ty))));
+            earlier = Some(named);
+        }
+
+        let entries = std::mem::take(&mut self.state.new_entries);
+        for entry in &entries {
+            let ty = match &earlier {
+                Some(it) => self.declared_type(*entry, &it.record, x.bound(it.binder)),
+                None => self.asked.parts.ty(x, *entry),
+            };
+            fields.push((entry.binder, ty));
+        }
+
+        let number = count(self.asked.records.len());
+        let ty = self.declare_plain(
+            &format!("known-{number}"),
+            Role::Abbreviation,
+            x.add(Node::UniverseAboveLevel(0)),
+            x.record(Braces::Declared, &fields),
+        );
+        self.note_helper();
+        let record = Arc::new(Record {
+            number,
+            earlier,
+            entries,
+            ty,
+            name: Cell::new(None),
+        });
+        self.asked.records.push(record.clone());
+        self.state.record = Some(record.clone());
+        record
+    }
+
+    /// A value of a record on this path, from the facts.
+    pub(crate) fn witness(&self, record: &Record<'a>) -> Expr<'a> {
+        let (mut later, mut first) = (Vec::new(), record);
+        let mut value = loop {
+            if let Some(value) = self.at_hand(first) {
+                break value;
+            }
+            let Some(earlier) = &first.earlier else {
+                break first.with_entries(self.exprs, Vec::new());
+            };
+            later.push((earlier.binder, first));
+            first = &earlier.record;
+        };
+        while let Some((earlier, next)) = later.pop() {
+            value = next.with_entries(self.exprs, vec![(earlier, value)]);
+        }
+        value
+    }
+
+    /// Takes it from the record of the last cut, if that is or opens it.
+    fn at_hand(&self, record: &Record<'a>) -> Option<Expr<'a>> {
+        for (number, variable) in &self.state.since_cut.bound {
+            if *number == record.number {
+                return Some(*variable);
+            }
+        }
+        let (x, known) = (self.exprs, self.state.since_cut.record.as_ref()?);
+        known.project(x, x.field(x.the("known"), "0"), record)
+    }
+
+    /// So that later goals needn't write it again.
+    fn bind_record(&mut self, record: &Record<'a>) {
+        if !self.has_one_entry() || self.at_hand(record).is_some() {
+            return;
+        }
+        let (x, binder, rest) = (self.exprs, self.exprs.fresh("record"), self.exprs.hole());
+        let witness = self.witness(record);
+        self.asked.parts.named.insert(binder.number, witness);
+        let value = x.call("as_typed", &[record.ty, witness]);
+        let bound = x.add(Node::Let(binder, value, x.at(rest)));
+        x.fill(self.state.rest.proof, bound);
+        self.state.rest.proof = rest;
+        let all = &mut self.state.since_cut.bound;
+        all.push((record.number, x.bound(binder)));
+    }
+
+    // Goals
+
+    /// Makes a goal, and gives the author's answer here.
+    pub(crate) fn answer(&mut self, name: &str, claim: Expr<'a>) -> Expr<'a> {
+        let (x, record, unique) = (self.exprs, self.record_now(), self.unused_goal_name(name));
+        self.name_record(&record, &format!("at-{unique}"));
+        self.declare_plain(
+            &format!("at-{unique}"),
+            Role::Abbreviation,
+            x.add(Node::UniverseAboveLevel(0)),
+            record.ty,
+        );
+        let written = x.pi(x.common("before"), record.ty, x.as_written(claim));
+        let answer = self.add_goal(&unique, written, Some(record.clone()));
+        self.bind_record(&record);
+        x.convert(claim, x.apply(answer, &[self.witness(&record)]), true)
+    }
+
+    /// Gives the author's answer.
+    pub(crate) fn add_goal(
+        &mut self,
+        name: &str,
+        claim: Expr<'a>,
+        known: Option<Arc<Record<'a>>>,
+    ) -> Expr<'a> {
+        let x = self.exprs;
+        self.asked.goals.push(AskedGoal {
+            binder: x.fresh(name),
+            claim,
+            known,
+            point: self.walk.point,
+            advice: self.asked.advice.clone(),
+            by_default: None,
+            is_early: false,
+        });
+        x.field(x.the("needs"), name)
+    }
+
+    /// A repeated name gets a count.
+    pub(crate) fn unused_goal_name(&self, name: &str) -> String {
+        let (mut unique, mut repeats) = (String::from(name), 1u32);
+        while self.has_goal(&unique) {
+            repeats = plus(repeats, 1);
+            unique = format!("{name}-{repeats}");
+        }
+        unique
+    }
+
+    fn has_goal(&self, name: &str) -> bool {
+        let word = self.exprs.word(name);
+        self.asked.goals.iter().any(|goal| goal.binder.name == word)
+            || self.requires_of_caller(name)
+    }
+
+    /// Each clause is a goal of its own. If there are none, the whole claim is one.
+    pub(crate) fn ask_each(
+        &mut self,
+        name: &str,
+        whole: Typed<'a>,
+        clauses: &[(&str, Typed<'a>)],
+    ) -> Expr<'a> {
+        if clauses.is_empty() {
+            return self.ask(name, whole);
+        }
+        let mut answers = Vec::new();
+        for (clause, claim) in clauses {
+            let goal = if *clause == FIRST_ENSURES {
+                String::from(name)
+            } else {
+                format!("{name}-clause-{clause}")
+            };
+            answers.push((*clause, self.ask(&goal, *claim)));
+        }
+        self.exprs
+            .convert(whole.term, self.exprs.value(&answers), true)
+    }
+
+    /// The same, but about the decoded models.
+    pub(crate) fn ask(&mut self, name: &str, claim: Typed<'a>) -> Expr<'a> {
+        match self.require_of_caller(name, claim.term) {
+            Some(proof) => claim.backward(self.exprs, proof),
+            None => self.ask_here(name, claim),
+        }
+    }
+
+    /// Likewise, but a closure never leaves it to its caller.
+    pub(crate) fn ask_here(&mut self, name: &str, claim: Typed<'a>) -> Expr<'a> {
+        let answer = if let Some(proof) = self.plain_proof(claim.term) {
+            self.exprs.convert(claim.term, proof, true)
+        } else if let Some(proof) = self.same_guarantee(claim.term) {
+            proof
+        } else {
+            self.answer(name, claim.term)
+        };
+        claim.backward(self.exprs, answer)
+    }
+}
+
+/// It recurs through an `Arc`, so without this no clause could have it in its signature. None reads it.
+impl<'a> Model for Record<'a> {
+    ghost Value = { Unit };
+    ghost Record = { λ _ _ _ _ _. tt };
+    ghost any = { tt };
+}

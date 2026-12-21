@@ -1,0 +1,408 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running the table runtime before MIR has begun.
+--
+-- Its theorem is about a thread of MIR, so this makes one up. That thread has no memory, and can only
+-- run out of room for tables.
+
+from Prim use grind_qf, omega
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Follows use Chip, Follows, HasCode
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+use Rattle.assembler.specs.Running
+from Rattle.assembler.specs.Running use
+    Abi, From, Runner, World, already, processor_of, the_processor
+from Rattle.object.types use symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Lemmas.Bridge use At, Changes
+pub from Rattle.runtime_theory.specs.Lemmas.Theorem.Early use CanRunTables, HasTables, is_scratch
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi, Rsi
+from Rattle.x64_refinement.specs.Internal.Generic use starting
+from Rattle.x64_refinement.specs.Internal.Startup use IsStartup
+from Rattle.x64_refinement.specs.Internal.TableRuntime use
+    HasCalled, HasTableRuntime, IsBack, KeepsBytes, routine_address, table_runner
+from Rattle.x64_refinement.specs.Linking use Linking
+from RattleDenotation.Denotation use aborting
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, abort, for_tables, reserve
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Cache use Updates, no_updates, then_update
+from RattleFunction.Frames use call_frame
+from RattleFunction.Operations use
+    Finds, HasFaulted, IsAtomic, IsOverflowing, IsPanicking, IsRoutine, at_builtin, finds_exposed,
+    is_fence, is_readable, is_writable, resumed
+from RattleFunction.Processor use
+    Access, Cpu, Rights, Routine, Setting, atomic, in_cache, plain, writes
+from RattleFunction.Simulation use
+    Reaches, State, aborts, arrives, assumes, by_atomic, by_cache, by_finding, by_instruction,
+    by_memory, by_routine, by_step, faults, is_cache_word, panics, the_cache, with_tables
+from RattleInstances.Program use Program
+from RattleInstances.Thread use ThreadStep, reserves
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use table_overflow, user_abort
+from RattleLanguage.Types use instantiate
+from RattleLanguage.Value use Pointer, Value
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMemory.Memory use Memory
+from RattleTables.Prepared use IsStarted
+from RattleTables.Queries use start_query
+from RattleTables.Requests use Needs
+from RattleTables.Stored use Tables
+from RattleTables.Table use globals, startup_item
+from RattleThreads.Buffers use lets_write
+from RattleThreads.Machine use Host, code_bytes
+from RattleThreads.Start use AreWithin, Prepares, WritesOnly, gives_up, prepares_within
+from RattleTrees.Proofs.Tree use root-node
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev IsWaiting : Thread → Type 0
+IsWaiting (at_builtin (reserve _) next callers) = IsOverflowing (resumed (next tt) callers)
+IsWaiting (at_builtin (abort kind) next callers) =
+    IsOverflowing (at_builtin (abort kind) next callers)
+IsWaiting _ = ⊥
+
+overflow_waits : (thread : Thread) → IsOverflowing thread → IsWaiting thread
+overflow_waits (at_builtin (abort _) _ _) it = it
+overflow_waits _ never = absurd never
+
+still_waits : {program : Program} {old new : Thread}
+    → ThreadStep program old new
+    → IsWaiting old
+    → IsWaiting new
+still_waits (reserves _ next callers) it = overflow_waits (resumed (next tt) callers) it
+still_waits _ never = absurd never
+
+never_faults : (thread : Thread) → IsWaiting thread → ¬ HasFaulted thread
+never_faults (at_builtin _ _ _) _ never = never
+never_faults _ never _ = never
+
+never_panics : (thread : Thread) → IsWaiting thread → ¬ IsPanicking thread
+never_panics (at_builtin (abort user_abort) _ _) never _ = never
+never_panics _ _ never = never
+
+never_finds : {setting : Setting} {thread : Thread} {address : ℕ} {next : Pointer → Thread}
+    → Finds setting thread address next
+    → ¬ IsWaiting thread
+never_finds finds_exposed never = never
+never_finds _ never = never
+
+never_synchronizes : {setting : Setting} {memory : Memory} {thread : Thread} {access : Access}
+    → IsAtomic setting memory thread access
+    → ¬ IsWaiting thread
+never_synchronizes (is_fence _) never = never
+never_synchronizes _ never = never
+
+never_asks : {o : Builtin} {routine : Routine} {arguments : List Value}
+    → IsRoutine o routine arguments
+    → (next : BuiltinAnswer o → Computation) (callers : List Caller)
+    → ¬ IsWaiting (at_builtin o next callers)
+never_asks IsRoutine.maps _ _ never = never
+never_asks _ _ _ never = never
+
+mod _ {linked : Linked} (runner : Runner linked) where
+  abbrev idle_world : runner.abi.Tables → World runner
+  idle_world tables = record {
+    thread = at_builtin (reserve for_tables) (λ _. aborting table_overflow) [];
+    memory = [];
+    frames = [ call_frame ];
+    touched = [];
+    tables = tables;
+  }
+
+pub still_well_formed : {setting : Setting} {old new : ℕ → ℕ} (may_change : ℕ → Bool)
+    → IsWellFormed setting [] old
+    → Changes may_change old new
+    → ((address : ℕ) → may_change address ≡ true → is_some (setting.image.bytes address) ≡ false)
+    → IsWellFormed setting [] new
+still_well_formed _ it changes is_apart = record {
+  has_bytes = λ address. grind_qf only (it.has_bytes address, changes address);
+  has_image = λ address n found.
+      grind_qf only
+        (it.has_image address n found, ap is_some found, changes address, is_apart address);
+  is_mapped = it.is_mapped;
+  image_is_apart = it.image_is_apart;
+  cache_is_apart = it.cache_is_apart;
+  has_statics = it.has_statics;
+  are_disjoint = it.are_disjoint;
+  owns_stack = it.owns_stack;
+}
+
+mod _ {linked : Linked} (runner : Runner linked) (abi : Abi runner.chip)
+    {host : Host (processor_of runner.chip abi)} {pages : Range}
+    (can : CanRunTables host pages runner.setting)
+    (Then : Range → Cpu runner.chip.Registers → Type 0) where
+  abbrev Safe : Cpu runner.chip.Registers → Type 0
+  Safe = Prepares host Then (some pages)
+
+  record IsModest (rights : Rights) : Type 0 where
+    are_within : AreWithin host (some pages) rights
+    in_scratch :
+        (address : ℕ) → lets_write rights address ≡ true → is_scratch runner.setting address ≡ true
+
+  writes_stack : (memory : Memory) (touched : List History.Access) (address : ℕ)
+      → memory ≡ []
+      → is_writable runner.setting memory touched address ≡ true
+      → in_range runner.setting.stack address ≡ true
+  writes_stack _ touched address is_empty holds =
+      grind_qf only
+        (ap (λ it. is_writable runner.setting it touched address) (sym is_empty) ∙ holds)
+
+  plain_is_modest : (touched : List History.Access) (is_fixed : ℕ → Bool)
+      → IsModest (
+          plain
+            (λ address.
+              is_readable runner.setting [] touched address
+              || in_cache runner.setting.image address && is_fixed address)
+            (is_writable runner.setting [] touched))
+  plain_is_modest _ _ = record {
+    are_within = record {
+      reads = λ address holds.
+          grind_qf only
+            (holds, can.has_image address, can.has_cache address, can.has_stack address);
+      writes = λ address holds. grind_qf only (holds, can.has_stack address);
+      reads_enough = λ address _ holds.
+          let same : is_some (code_bytes runner.setting.image address)
+              ≡ is_some (code_bytes host.image address) =
+            λ i. is_some (can.same_code.bytes i address) in
+          grind_qf only (holds, same);
+    };
+    in_scratch = λ _ holds. grind_qf only holds;
+  }
+
+  cache_word_is_modest : (access : Access)
+      → is_cache_word runner.setting.image access ≡ true
+      → IsModest (atomic access)
+  cache_word_is_modest (writes _) never = absurd (grind_qf only never)
+  cache_word_is_modest _ is_word = record {
+    are_within = record {
+      reads = λ address holds. grind_qf only (holds, is_word, can.has_cache address);
+      writes = λ address holds. grind_qf only (holds, is_word, can.has_cache address);
+      reads_enough = λ _ never _. absurd never;
+    };
+    in_scratch = λ _ holds. grind_qf only (holds, is_word);
+  }
+
+  mod _ (first : ℕ → ℕ) where
+    record IsIdle (now : State (the_processor runner)) : Type 0 where
+      is_waiting : IsWaiting now.thread
+      no_memory : now.memory ≡ []
+      has_tables : HasTables runner now.tables now.cpu.bytes
+      changes : Changes (is_scratch runner.setting) first now.cpu.bytes
+
+    takes_step : (rights : Rights) (cpu : Cpu runner.chip.Registers)
+        → IsModest rights
+        → IsWellFormed runner.setting [] cpu.bytes
+        → Changes (is_scratch runner.setting) first cpu.bytes
+        → runner.chip.MayRun runner.setting.image rights cpu
+        → ((after : Cpu runner.chip.Registers)
+            → runner.chip.Step runner.setting.image rights cpu after
+            → WritesOnly rights cpu.bytes after.bytes
+            → IsWellFormed runner.setting [] after.bytes
+            → Changes (is_scratch runner.setting) first after.bytes
+            → Safe after)
+        → Safe cpu
+    takes_step rights cpu modest well_formed so_far may_run rest =
+        prepares_within rights modest.are_within (can.same_code.may_run rights cpu may_run)
+          λ after step wrote.
+            rest after (can.same_code.step rights cpu after step) wrote
+              (still_well_formed (lets_write rights) well_formed wrote λ address holds.
+                grind_qf only (modest.in_scratch address holds, well_formed.image_is_apart address,
+                  well_formed.cache_is_apart address))
+              λ address. grind_qf only (wrote address, so_far address, modest.in_scratch address)
+
+    abbrev IsDone : State (the_processor runner) → Type 0
+    IsDone now = IsIdle now → Safe now.cpu
+
+    reaches_prepares : {now : State (the_processor runner)}
+        → Reaches (the_processor runner) runner.setting IsDone now
+        → IsIdle now
+        → Safe now.cpu
+    reaches_prepares (arrives done) idle = done idle
+    reaches_prepares {now} (aborts is_at _) _ = gives_up (can.overflows now.cpu.registers is_at)
+    reaches_prepares {now} (assumes rest) idle =
+        reaches_prepares
+          (rest
+            (subst⁻¹ (λ memory. IsWellFormed runner.setting memory now.cpu.bytes) idle.no_memory
+                idle.has_tables.well_formed,
+              idle.has_tables.is_reachable, idle.has_tables.holds_tables))
+          idle
+    reaches_prepares {now} (by_instruction may_run rest) idle =
+        let had = idle.has_tables in
+        let is_fixed = (the_cache (the_processor runner) runner.setting).is_fixed now.tables in
+        let rights = λ (memory : Memory).
+          plain
+            (λ address.
+              is_readable runner.setting memory now.touched address
+              || in_cache runner.setting.image address && is_fixed address)
+            (is_writable runner.setting memory now.touched) in
+        takes_step (rights now.memory) now.cpu
+          (subst⁻¹ (λ memory. IsModest (rights memory)) idle.no_memory
+            (plain_is_modest now.touched is_fixed))
+          had.well_formed idle.changes may_run
+          λ after step wrote well_formed changes. reaches_prepares (rest after step) (record {
+            is_waiting = idle.is_waiting;
+            no_memory = idle.no_memory;
+            has_tables = record {
+              well_formed = well_formed;
+              is_reachable = had.is_reachable;
+              holds_tables = λ address inside. elim (wrote address) [
+                | inl same ↦ same ∙ had.holds_tables address inside
+                | inr new ↦ absurd (
+                    grind_qf only (inside, well_formed.image_is_apart address,
+                      writes_stack now.memory now.touched address idle.no_memory new.0))
+              ];
+            };
+            changes = changes;
+          })
+    reaches_prepares {now} (by_cache {access} {callee} _ is_word _ next executes rest) idle =
+        let had = idle.has_tables in
+        let cache = the_cache (the_processor runner) runner.setting in
+        let same_byte : (address : ℕ)
+            → cond (in_cache runner.setting.image address) (cache.bytes now.tables address)
+                (now.cpu.bytes address)
+              ≡ now.cpu.bytes address =
+          λ address. grind_qf only (had.holds_tables address) in
+        let same : (with_tables (the_processor runner) runner.setting now now.tables).cpu
+            ≡ now.cpu =
+          λ i. record { registers = now.cpu.registers; bytes = λ address. same_byte address i } in
+        let (grows, (may_run, holds)) = executes now.tables no_updates in
+        takes_step (atomic access) now.cpu (cache_word_is_modest access is_word) had.well_formed
+          idle.changes
+          (subst (runner.chip.MayRun runner.setting.image (atomic access)) same may_run)
+          λ after step _ well_formed changes.
+            let went =
+              subst⁻¹ (λ cpu. runner.chip.Step runner.setting.image (atomic access) cpu after) same
+                step in
+            reaches_prepares (rest now.tables after no_updates went) (record {
+              is_waiting = idle.is_waiting;
+              no_memory = idle.no_memory;
+              has_tables = record {
+                well_formed = well_formed;
+                is_reachable = elim grows [
+                  | inl stays ↦
+                      subst⁻¹ (Updates cache (λ _. true) cache.empty) stays had.is_reachable
+                  | inr update ↦
+                      then_update had.is_reachable (record { callee = callee }) refl update
+                ];
+                holds_tables = holds after went;
+              };
+              changes = changes;
+            })
+    reaches_prepares (by_step step rest) idle = reaches_prepares rest (record {
+      is_waiting = still_waits step idle.is_waiting;
+      no_memory = idle.no_memory;
+      has_tables = idle.has_tables;
+      changes = idle.changes;
+    })
+    reaches_prepares {now} (faults it) idle = absurd (never_faults now.thread idle.is_waiting it)
+    reaches_prepares {now} (panics _ it) idle = absurd (never_panics now.thread idle.is_waiting it)
+    reaches_prepares (by_memory is_at _ _ _ _) idle = absurd (subst IsWaiting is_at idle.is_waiting)
+    reaches_prepares (by_finding it _ _) idle = absurd (never_finds it idle.is_waiting)
+    reaches_prepares (by_atomic it _ _ _) idle = absurd (never_synchronizes it idle.is_waiting)
+    reaches_prepares (by_routine {next} {callers} is_at it _ _) idle =
+        absurd (never_asks it next callers (subst IsWaiting is_at idle.is_waiting))
+
+  -- A rule for a routine holds before MIR too. `Gives` is what it says of the routine's end.
+  runs_early :
+      (Gives : runner.abi.Tables → Core → Type 0) (from back : ℕ) (tables : runner.abi.Tables)
+      (s : Core)
+      → ((goal : Running.Goal runner)
+          → ((later : runner.abi.Tables) (t : Core)
+              → Gives later t
+              → From goal (idle_world runner later) back t)
+          → From goal (idle_world runner tables) from s)
+      → HasTables runner tables s.bytes
+      → ((later : runner.abi.Tables) (t : Core)
+          → Gives later t
+          → HasTables runner later t.bytes
+          → Changes (is_scratch runner.setting) s.bytes t.bytes
+          → At runner.chip Safe back t)
+      → At runner.chip Safe from s
+  runs_early _ _ _ _ s rule has_tables rest registers shows =
+      let runs =
+        rule (record { Holds = IsDone s.bytes; steps = 0; instructions = 0 })
+          λ later t gives. record {
+            reaches = λ last _ _ is_back _.
+                arrives λ idle. rest later t gives idle.has_tables idle.changes last is_back;
+          } in
+      reaches_prepares s.bytes (runs.reaches registers 0 0 shows omega) (record {
+        is_waiting = subst⁻¹ (λ it. IsOverflowing (at_node it [])) (root-node _) tt;
+        no_memory = refl;
+        has_tables = has_tables;
+        changes = λ _. inl refl;
+      })
+
+mod _ {linked : Linked} {chip : Chip} (follows : Follows chip) (linking : Linking)
+    (setting : Setting) (has_code : HasCode setting.image linked) where
+  abbrev early_runner : Runner linked
+  early_runner = table_runner linked chip follows linking setting has_code
+
+  pub record HasStarted (id : ℕ) (tables : Tables) (s : Core) (later : Tables) (t : Core)
+      : Type 0 where
+    pub has_result : t.register Rax ≡ linked.address (Symbols.Shortcut id)
+    pub is_started :
+        IsStarted linking.executable later.view
+          (linked.address (Symbols.Shortcut id))
+          (globals (startup_item id))
+    pub grows : Updates (the_cache (the_processor early_runner) setting) (λ _. true) tables later
+    pub is_back : IsBack s t
+    pub keeps_bytes : KeepsBytes setting [] s t
+
+  pub starts_item :
+      HasTableRuntime linked chip follows linking setting has_code
+      → (abi : Abi chip) {host : Host (processor_of chip abi)} {pages : Range}
+      → CanRunTables host pages setting
+      → (Then : Range → Cpu chip.Registers → Type 0) (id back : ℕ) (tables : Tables) (s : Core)
+      → IsStartup linking.executable linked id
+      → (s.register Rdi ≡ linked.address (Symbols.Recipe id))
+        × (s.register Rsi ≡ linked.address (Symbols.Shortcut id))
+      → HasCalled setting [] back s
+      → HasTables early_runner tables s.bytes
+      → ((later : Tables) (t : Core)
+          → HasStarted id tables s later t
+          → HasTables early_runner later t.bytes
+          → Changes (is_scratch setting) s.bytes t.bytes
+          → At chip (Prepares host Then (some pages)) back t)
+      → At chip (Prepares host Then (some pages)) (routine_address linked starting) s
+  starts_item runtime abi can Then id back tables s it (has_recipe, has_globals) called has_tables =
+      let (environment, has_environment, fills) = it.fills in
+      let table = globals (startup_item id) in
+      let are_tables = runtime.data_agree.are_tables tables has_tables.is_reachable in
+      runs_early early_runner abi can Then (HasStarted id tables s) _ back tables s
+        (λ goal rest.
+          let w = idle_world early_runner tables in
+          runtime.answers goal w back s (start_query table it.needs environment) starting
+            (λ _. none) called (record { id = 0; generic_args = [] }, 0, refl) refl true w.thread
+            (record { may_run_out = λ _. already (inr refl); may_abort = λ stops. stops })
+            (λ _ n never. absurd (none-ne-some n never))
+            (record {
+              may_run_out = refl;
+              is_nested = tt;
+              has_recipe = it.has_recipe ∙ ap some (sym has_recipe);
+              has_needs = it.has_needs;
+              has_environment =
+                  ap
+                    (λ (found : Option Needs).
+                      bind found
+                        λ own. instantiate linking.executable.program.declarations own.generics [])
+                    it.has_needs
+                  ∙ has_environment;
+              may_abort = λ fails. absurd (false≢true (sym fails ∙ fills));
+            },
+              ap tables.view.table_at has_globals ∙ are_tables.has_globals _ _ it.has_globals)
+            λ later t answer grows is_back keeps_bytes. rest later t (record {
+              has_result = answer.0 ∙ has_globals;
+              is_started =
+                  subst (λ address. IsStarted linking.executable later.view address table)
+                    has_globals answer.1;
+              grows = grows;
+              is_back = is_back;
+              keeps_bytes = keeps_bytes;
+            }))
+        has_tables

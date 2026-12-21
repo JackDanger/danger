@@ -1,0 +1,123 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means to compile the parts of a `with_witness`.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Given, Is, Label, ◌▹◌
+use Rattle.assembler.specs.Labels
+from Rattle.assembler.specs.Labels use IsMade
+from Rattle.assembler.types use instruction-Register as Register
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.x64_backend.specs.Emits use HasHomes
+from Rattle.x64_backend.specs.Labels use CanJump, Resumes
+from Rattle.x64_backend.specs.Statements.Scopes use
+    AreScopes, CompilesBody, IsIn, Moves, Scopes, target_from
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_backend.specs.Types.Frame use Frame
+from Rattle.x64_backend.types use scopes-witness-Saved as Saved
+from Rattle.x64_refinement.specs.Instructions use Mem, Mov
+from Rattle.x64_refinement.specs.Internal.Codegen use LoadScalar
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, below, tables_home
+from Rattle.x64_refinement.specs.Internal.Generic use WithRecipe, entering_scope
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use has_lane_spare
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Internal.Nesting use ExitTarget, Nesting
+from Rattle.x64_refinement.specs.Internal.Statement use BodyCode
+from Rattle.x64_refinement.specs.Internal.Witness use
+    Detour, Detours, SetUpScope, SkipDetours, SuitsScope, saved_rsp, saved_table, scope_plan
+from RattleLanguage.Syntax use Body, Generics, Operand, Term, Ty, local_types
+from native.List use length
+from std.Bool use true
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+pub record AreSaved (saved : Saved) (depth : ℕ) : Type 0 where
+  pub rsp : saved.rsp ≡ below Register.Rbp (saved_rsp depth)
+  pub table : saved.table ≡ below Register.Rbp (saved_table depth)
+
+abbrev pub targets_of : Scopes → List ExitTarget
+targets_of scopes = reverse (map target_from scopes.0)
+
+mod _ (scopes : Scopes) (saved : Saved) (old new : Codegen) where
+  abbrev pub WritesOutside : (Nesting → Fragment) → Type 0
+  WritesOutside fragment =
+      (plan : Plan) (nesting : Nesting) (depth : ℕ)
+      → AreScopes scopes nesting
+      → AreSaved saved depth
+      → Moves plan nesting nesting old new (fragment (record nesting { depth = depth }))
+
+  pub record AddsDetour (count : ℕ) (label : Label) : Type 0 where
+    pub moves : WritesOutside λ nesting. Detour nesting count label
+    pub labels : Resumes old new
+    pub is_made : IsMade new.asm label
+
+  pub record WritesDetours (count : ℕ) (inside : Scopes) : Type 0 where
+    pub moves : WritesOutside λ nesting. Detours nesting count (targets_of inside)
+    pub labels : Resumes old new
+    pub jumps : CanJump inside new
+    pub no_allocations : inside.1 ≡ []
+
+  pub record SkipsDetours (inside : Scopes) : Type 0 where
+    pub moves : WritesOutside λ nesting. SkipDetours nesting (targets_of inside)
+    pub labels : Resumes old new
+    pub jumps : CanJump inside new
+    pub no_allocations : inside.1 ≡ []
+
+-- The outer pass takes over again from the body's.
+abbrev pub Resuming : (outer old new : Codegen) → Type 0
+Resuming outer old new =
+    (new ≡ record outer {
+      asm = old.asm;
+      greatest_depth = old.greatest_depth;
+      table.scoped = record old.table.scoped { finished = new.table.scoped.finished };
+    })
+    × (new.table.scoped.finished ≡ old.table.scoped.finished ++ [ old.table.slots ])
+
+abbrev pub AskForScope : Plan → (table : Operand) (id : ℕ) → Fragment
+AskForScope plan table id =
+    LoadScalar plan Register.Rdx table
+    ▹ Is (Mov Register.Rsi (Mem tables_home))
+    ▹ WithRecipe id entering_scope
+
+pub record CompilesInside (scopes : Scopes) (old new : Codegen) (id : ℕ) (terms : List Term)
+    (variables : List Ty) (body : Body) : Type 0 where
+  pub moves : (plan : Plan) (nesting inside : Nesting)
+      → AreScopes scopes inside
+      → (inside.depth ≡ nesting.depth) × (inside.resume_points ≡ λ _. none)
+      → IsIn plan nesting old
+      → (own : Plan) × let inner = scope_plan plan own terms variables body in
+          Moves plan nesting nesting old new (
+            Given
+              (SuitsScope plan inner id terms)
+              (SetUpScope plan inner variables ▹ BodyCode inner inside body))
+
+abbrev pub KeepsRooms : (plan inner : Plan) → Type 0
+KeepsRooms plan inner =
+    (local : ℕ)
+    → local < length (local_types plan.f)
+    → has_lane_spare inner local ≡ true
+    → has_lane_spare plan local ≡ true
+
+-- The frame for a scope's body.
+pub record IsFrameInside (outer : Frame) (variables : List Ty) (generics : Generics) (it : Frame)
+    : Type 0 where
+  pub homes : (plan own : Plan) (terms : List Term) (body : Body)
+      → shapes_of outer.layouts ≡ plan.shapes
+      → generics ≡ (scope_plan plan own terms variables body).f.generics
+      → own.spare ≡ map ty_of it.spare
+      → 0 < plan.room
+      → HasHomes plan outer
+      → HasHomes (scope_plan plan own terms variables body) it
+        × KeepsRooms plan (scope_plan plan own terms variables body)
+
+-- The pass for a scope's body, as that starts.
+pub record IsInner (outer : Codegen) (id : ℕ) (terms : List Term) (variables : List Ty)
+    (it : Codegen) : Type 0 where
+  pub no_points : it.resume_points ≡ []
+  pub settles : Labels.Settles outer.asm it.asm
+  pub finishes : (scopes : Scopes) (body : Body) (ended new : Codegen)
+      → CompilesBody scopes it ended body
+      → Resuming outer ended new
+      → CompilesInside scopes outer new id terms variables body

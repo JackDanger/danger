@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A life takes a new slot, or one whose lives have ended.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Scan use
+    AreSlots, AreTenants, Changes, IsLongBefore, IsVacated, MovesIn, Plan, tenant_at, with_slot
+from Rattle.flat.types use allocate-slots-Tenant as Tenant
+from RattleLemmas.Proofs.Lists.Appending use get_or-append-cons
+from RattleLemmas.Proofs.Lists.Edits use get_or-set_other
+from RattleLists.Cases use below_or_beyond, same_or_not
+from native.List use
+    get_or-append, get_or-eq_default, get_or-replicate, get_or-set_same, length, length-append,
+    length-replicate, length-set, replicate, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev nobody : Tenant
+nobody = tenant_at [] 0
+
+pub none_lives : (count word : ℕ) → tenant_at (replicate count nobody) word ≡ nobody
+none_lives count word = elim (below_or_beyond word count) [
+  | inl inside ↦ get_or-replicate nobody nobody count inside
+  | inr beyond ↦
+      get_or-eq_default (replicate count nobody) nobody {n = word} (rw length-replicate beyond)
+]
+
+pushed : (tenants : List Tenant) (it : Tenant) (word : ℕ)
+    → ¬ (word ≡ length tenants)
+    → tenant_at (tenants ++ [ it ]) word ≡ tenant_at tenants word
+pushed tenants it word other = elim (below_or_beyond word (length tenants)) [
+  | inl inside ↦ get_or-append tenants [ it ] nobody word inside
+  | inr beyond ↦
+      get_or-eq_default (tenants ++ [ it ]) nobody {n = word}
+        (rw length-append (grind_qf only (beyond, other)))
+      ∙ sym (get_or-eq_default tenants nobody {n = word} beyond)
+]
+
+mod _ (tenants : List Tenant) (it : Tenant) where
+  by_side : (Then : List Tenant → Bool → Type 0)
+      → Then ((tenants ++ [ it ]) ++ [ nobody ]) true
+      → Then (tenants ++ [ it ]) false
+      → (side : Bool)
+      → Then (cond side ((tenants ++ [ it ]) ++ [ nobody ]) (tenants ++ [ it ])) side
+  by_side _ wide _ true = wide
+  by_side _ _ narrow false = narrow
+
+  longer : length (tenants ++ [ it ]) ≡ length tenants + 1
+  longer = rw length-append refl
+
+  is_counted : 8 * length (with_slot tenants it) ≡ 8 * length tenants + cond it.is_float 16 8
+  is_counted =
+      by_side (λ all side. 8 * length all ≡ 8 * length tenants + cond side 16 8)
+        (rw (length-append, longer) (grind_qf only)) (rw longer (omega only)) it.is_float
+
+  is_added : tenant_at (with_slot tenants it) (length tenants) ≡ it
+  is_added =
+      let last = get_or-append-cons tenants it [] nobody (length tenants) refl in
+      by_side (λ all _. tenant_at all (length tenants) ≡ it)
+        (pushed (tenants ++ [ it ]) nobody _ (omega only longer) ∙ last) last it.is_float
+
+  others_stay : (word : ℕ)
+      → ¬ (word ≡ length tenants)
+      → tenant_at (with_slot tenants it) word ≡ tenant_at tenants word
+  others_stay word other =
+      let early = pushed tenants it word other in
+      by_side (λ all _. tenant_at all word ≡ tenant_at tenants word)
+        (elim (same_or_not word (length (tenants ++ [ it ]))) [
+          | inl next ↦
+              get_or-append-cons (tenants ++ [ it ]) nobody [] nobody word (sym next)
+              ∙ sym (get_or-eq_default tenants nobody {n = word} (omega only (next, longer)))
+          | inr later ↦ pushed (tenants ++ [ it ]) nobody word later ∙ early
+        ])
+        early it.is_float
+
+mod _ (plan : Plan) {slot new : ℕ → ℕ} {size : ℕ} {tenants : List Tenant}
+    (old : AreSlots plan slot size tenants) (small : size < 0xffffffff) (index : ℕ)
+    (had_none : slot index ≡ 0xffffffff) {is_float : Bool} {end call : ℕ}
+    (moves : MovesIn plan index is_float end call) where
+  abbrev tenant : Tenant
+  tenant = record { life = index; end = end; is_float = is_float }
+
+  -- The life is the tenant at this word now.
+  moved_in : (word more : ℕ) (now : List Tenant)
+      → Changes slot new index (8 * word)
+      → 8 * length now ≡ more
+      → tenant_at now word ≡ tenant
+      → ((other : ℕ) → ¬ (other ≡ word) → tenant_at now other ≡ tenant_at tenants other)
+      → ((life : ℕ) → slot life ≡ 8 * word → ¬ (slot life ≡ 0xffffffff) → plan.end life ≤ end)
+      → AreTenants plan new more now
+  moved_in word _ _ changes count here others earlier = record {
+    count = count;
+    are_there = λ other. elim (same_or_not other word) [
+      | inl same ↦ rw (same, here) (inr (changes.0, moves.kind))
+      | inr differs ↦ rw (others other differs) (elim (old.has_tenants.are_there other) [
+        | inl vacant ↦ inl vacant
+        | inr (lives, side) ↦
+            let stays =
+              changes.1 (tenant_at tenants other).life
+                λ same. omega only (rw same at lives, had_none) in
+            inr (stays ∙ lives, side)
+      ])
+    ];
+    are_last = λ life has. elim (same_or_not life index) [
+      | inl same ↦
+          let at : new index / 8 ≡ word = omega only changes.0 in
+          rw (same, at, here) (omega only moves.ends)
+      | inr differs ↦
+          let stays = changes.1 life differs in
+          let had : ¬ (slot life ≡ 0xffffffff) = rw stays at has in
+          rw stays (elim (same_or_not (slot life / 8) word) [
+            | inl same ↦
+                rw (same, here) (earlier life (omega only (same, (old.inside life had).2)) had)
+            | inr other ↦ rw (others _ other) (old.has_tenants.are_last life had)
+          ])
+    ];
+  }
+
+  pub takes_new_slot :
+      Changes slot new index size
+      → AreTenants plan new (size + cond is_float 16 8) (with_slot tenants tenant)
+  takes_new_slot changes =
+      let count = old.has_tenants.count in
+      moved_in (length tenants) _ _ (rw count changes) (rw (← count) (is_counted tenants tenant))
+        (is_added tenants tenant) (others_stay tenants tenant)
+        λ life top has. absurd (omega only (top, count, (old.inside life has).1))
+
+  mod _ (word : ℕ) (vacated : IsVacated tenants word is_float end call) (fits : call < 2 ^ 32)
+      (changes : Changes slot new index (8 * word)) where
+    abbrev last : ℕ
+    last = (tenant_at tenants word).life
+
+    lived : (slot last ≡ 8 * word) × (plan.is_float last ≡ (tenant_at tenants word).is_float)
+    lived = elim (old.has_tenants.are_there word) [
+      | inl vacant ↦ absurd (omega only (vacant, vacated.1, fits))
+      | inr there ↦ there
+    ]
+
+    had_slot : ¬ (slot last ≡ 0xffffffff)
+    had_slot none = omega only (none, lived.0)
+
+    ended : (life : ℕ) → slot life ≡ 8 * word → (plan.end life < call) × (plan.end life ≤ end)
+    ended life there =
+        let at : slot life / 8 ≡ word = omega only there in
+        let before = rw at at (old.has_tenants.are_last life (omega only there)) in
+        omega only (before, vacated.1, vacated.3)
+
+    long_before : (life : ℕ) → slot life ≡ 8 * word → IsLongBefore plan life index
+    long_before life there = elim moves.is_after [
+      | inl never ↦ absurd (omega only (never, vacated.1))
+      | inr (listed, after) ↦ (call, listed, (ended life there).0, after)
+    ]
+
+    was_taken : (life : ℕ) → (other : ℕ) × (slot other ≡ new life)
+    was_taken life = elim (same_or_not life index) [
+      | inl same ↦ (last, lived.0 ∙ sym (ap new same ∙ changes.0))
+      | inr other ↦ (life, sym (changes.1 life other))
+    ]
+
+    pub takes_old_slot : AreSlots plan new size (set tenants word tenant)
+    takes_old_slot = record {
+      has_tenants =
+          moved_in word _ _ changes (rw length-set old.has_tenants.count)
+            (get_or-set_same tenants word tenant nobody vacated.0)
+            (λ other differs. get_or-set_other tenants word other tenant nobody differs)
+            λ life there _. (ended life there).1;
+      size_fits = old.size_fits;
+      inside = λ life has.
+          let (other, same) = was_taken life in rw (← same) (old.inside other (rw same has));
+      differ = λ life other has same. elim (same_or_not life index) [
+        | inl is ↦ elim (same_or_not other index) [
+          | inl also ↦ inl (is ∙ sym also)
+          | inr differs ↦ inr (inr (
+                rw is (
+                  long_before other
+                    (sym (changes.1 other differs) ∙ sym same ∙ ap new is ∙ changes.0))))
+        ]
+        | inr differs ↦
+            let stays = changes.1 life differs in
+            elim (same_or_not other index) [
+              | inl is ↦
+                  inr (inl (rw is (long_before life (sym stays ∙ same ∙ ap new is ∙ changes.0))))
+              | inr also ↦
+                  old.differ life other (rw stays at has) (sym stays ∙ same ∙ changes.1 other also)
+            ]
+      ];
+      are_needed = λ life unneeded.
+          changes.1 life (λ same. cc only (rw same at unneeded, moves.is_needed))
+          ∙ old.are_needed life unneeded;
+      are_wide = λ life has float.
+          let wide : (before : ℕ) × (slot before ≡ new life) × (plan.is_float before ≡ true) =
+            elim (same_or_not life index) [
+              | inl same ↦ (last, lived.0 ∙ sym (ap new same ∙ changes.0),
+                  lived.1 ∙ vacated.2 ∙ sym moves.kind ∙ rw same at float)
+              | inr other ↦ (life, sym (changes.1 life other), float)
+            ] in
+          let (before, same, was) = wide in
+          let (high, alone) = old.are_wide before (rw same has) was in
+          (rw (← same) high,
+            λ other next.
+              let (earlier, also) = was_taken other in
+              alone earlier (omega only (also, next, same)));
+    }

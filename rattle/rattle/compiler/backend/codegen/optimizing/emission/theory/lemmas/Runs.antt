@@ -1,0 +1,186 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for runs of ordinary instructions.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.o3_bytes.specs.Behaves use Comes, From, under
+from Rattle.o3_emission.specs.Internal.Setup use Setup, ShownAt, frame, scene
+from Rattle.o3_interface.specs.Emitted use HoldsNext, Performs, Runs
+from Rattle.o3_interface.specs.Frame use CpuOf, Frame, GrantsSpills, Scene
+from Rattle.o3_interface.specs.Held use Held
+from Rattle.wide_run.specs.Run use Act, Bytes, Fun, Junk, call, go, ret, stuck
+from Rattle.x64.specs.State use Core, State
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu, plain
+from RattleLemmas.Processor use IsWellFormed
+from std.Bool use Bool
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+mod _ {scene : Scene} {readable writable : ℕ → Bool} where
+  pub runs_then : {First Goal : ℕ → CpuOf scene → Type 0} {count : ℕ} {cpu : CpuOf scene}
+      → Runs scene readable writable First count cpu
+      → ((more : ℕ) (later : CpuOf scene)
+          → count ≤ more
+          → First more later
+          → Runs scene readable writable Goal more later)
+      → Runs scene readable writable Goal count cpu
+  runs_then (Runs.arrives first) rest = rest _ _ omega first
+  runs_then (Runs.assumes given) rest =
+      Runs.assumes λ sane mapped. runs_then (given sane mapped) rest
+  runs_then (Runs.executes may next) rest =
+      Runs.executes may
+        λ later step. runs_then (next later step) λ more last grows. rest more last omega
+
+  -- A run may start from any count, if its goal holds of the larger counts.
+  pub recount : {First Goal : ℕ → CpuOf scene → Type 0} {cpu : CpuOf scene} (count : ℕ)
+      → ((old new : ℕ) (later : CpuOf scene)
+          → count ≤ new
+          → old ≤ new
+          → First old later
+          → Goal new later)
+      → Runs scene readable writable First 0 cpu
+      → Runs scene readable writable Goal count cpu
+  recount {First} {Goal} count implies run = from 0 count omega omega run
+    where
+      from : {cpu : CpuOf scene} (old new : ℕ)
+          → old ≤ new
+          → count ≤ new
+          → Runs scene readable writable First old cpu
+          → Runs scene readable writable Goal new cpu
+      from old new below above (Runs.arrives first) =
+          Runs.arrives (implies old new _ above below first)
+      from old new below above (Runs.assumes given) =
+          Runs.assumes λ sane mapped. from old new below above (given sane mapped)
+      from old new below above (Runs.executes may next) =
+          Runs.executes may λ later step. from (suc old) (suc new) omega omega (next later step)
+
+mod _ {scene : Scene} (frame : Frame scene) (f : Fun)
+    (Holds : ℕ → f.S → Bytes → CpuOf scene → Type 0) (held : Held) (bytes : Bytes) where
+  -- From `old` instructions under the rank `other` to `new` under `rank`.
+  abbrev Covers : (rank other old new : ℕ) → Type 0
+  Covers rank other old new = old ≤ new × ((0 < new) ⊎ (other ≤ rank))
+
+  holds_next : (rank other old new : ℕ) (next : Junk → f.S) (now : Bytes) (cpu : CpuOf scene)
+      → Covers rank other old new
+      → HoldsNext frame f Holds other next now old cpu
+      → HoldsNext frame f Holds rank next now new cpu
+  holds_next _ _ _ _ _ _ _ (more, inl moved) (junk, new_rank, _, holds) =
+      (junk, new_rank, inl moved, holds)
+  holds_next _ _ _ _ _ _ _ (more, inr _) (junk, new_rank, inl moved, holds) =
+      (junk, new_rank, inl omega, holds)
+  holds_next _ _ _ _ _ _ _ (_, inr below) (junk, new_rank, inr falls, holds) =
+      (junk, new_rank, inr omega, holds)
+
+  covers_later : (rank other count old new : ℕ)
+      → (0 < count) ⊎ (other ≤ rank)
+      → count ≤ new
+      → old ≤ new
+      → Covers rank other old new
+  covers_later _ _ _ _ _ (inl moved) above below = (below, inl omega)
+  covers_later _ _ _ _ _ (inr lower) _ below = (below, inr lower)
+
+  abbrev Before : (rank other : ℕ) → CpuOf scene → Act f.S → Type 0
+  Before rank other cpu action =
+      (readable writable : ℕ → Bool)
+      → GrantsSpills frame readable writable
+      → Runs scene readable writable
+          (λ count later.
+            ((0 < count) ⊎ (other ≤ rank)) × Performs frame f Holds other held bytes later action)
+          0 cpu
+
+  performs_later : (action : Act f.S) (rank other : ℕ) (cpu : CpuOf scene)
+      → Before rank other cpu action
+      → Performs frame f Holds rank held bytes cpu action
+  performs_later stuck _ _ _ _ = tt
+  performs_later (go next after) rank other _ before = λ readable writable within grants.
+      runs_then (before readable writable grants) λ count _ _ (why, performs).
+        recount count
+          (λ old new later above below.
+            holds_next rank other old new next after.at later
+              (covers_later rank other count old new why above below))
+          (performs readable writable within grants)
+  performs_later (call _ _ next) rank other _ before = λ readable writable grants ready.
+      runs_then (before readable writable grants) λ count _ _ (why, performs).
+        recount count
+          (λ old new _ above below. elim [
+            | inl stopped ↦ inl stopped
+            | inr (at_call, jumped, resumes) ↦ inr (at_call, λ jumps. omega (jumped jumps),
+                λ results after words back may_read may_write spills.
+                  runs_then (resumes results after words back may_read may_write spills)
+                    λ more last _ holds. Runs.arrives (
+                      holds_next rank other (old + more) (new + more) (next results) after.bytes
+                        last (covers_later rank other count _ _ why omega omega) holds))
+          ])
+          (performs readable writable grants ready)
+  performs_later (ret _) _ _ _ before = λ readable writable grants.
+      runs_then (before readable writable grants) λ count _ _ (_, performs).
+        recount count (λ _ _ _ _ _ returned. returned) (performs readable writable grants)
+
+  mod _ (action : Act f.S) (rank other : ℕ) (cpu : CpuOf scene) where
+    pub performs_below :
+        other ≤ rank
+        → Performs frame f Holds other held bytes cpu action
+        → Performs frame f Holds rank held bytes cpu action
+    performs_below lower performs =
+        performs_later action rank other cpu λ _ _ _. Runs.arrives (inr lower, performs)
+
+    -- After an instruction, the rank doesn't matter.
+    pub performs_after :
+        ((readable writable : ℕ → Bool)
+          → GrantsSpills frame readable writable
+          → Runs scene readable writable
+              (λ count later. 0 < count × Performs frame f Holds other held bytes later action)
+              0 cpu)
+        → Performs frame f Holds rank held bytes cpu action
+    performs_after before = performs_later action rank other cpu λ readable writable grants.
+        runs_then (before readable writable grants)
+          λ _ _ _ (moved, performs). Runs.arrives (inl moved, performs)
+
+  -- Under the same rank, any number of instructions may come first.
+  pub performs_then : (action : Act f.S) (rank : ℕ) (cpu : CpuOf scene)
+      → ((readable writable : ℕ → Bool)
+          → GrantsSpills frame readable writable
+          → Runs scene readable writable
+              (λ _ later. Performs frame f Holds rank held bytes later action)
+              0 cpu)
+      → Performs frame f Holds rank held bytes cpu action
+  performs_then action rank cpu before =
+      performs_later action rank rank cpu λ readable writable grants.
+        runs_then (before readable writable grants)
+          λ _ _ _ performs. Runs.arrives (inr omega, performs)
+
+-- The core with the permissions that an ordinary instruction has.
+abbrev pub granted : Setup → (readable writable : ℕ → Bool) → Core → Core
+granted it readable writable = under it.x86.machine it.x86.setting.image (plain readable writable)
+
+pub run_from :
+    (it : Setup) {readable writable : ℕ → Bool} {Goal : ℕ → Cpu Registers → Type 0}
+    {address count : ℕ} (effect : Core → Option State) (core : Core) (cpu : Cpu Registers)
+    (after : State)
+    → From it.x86.machine it.x86.setting.image address effect
+    → IsWellFormed core
+    → ShownAt it address core cpu
+    → effect (granted it readable writable core) ≡ some after
+    → ((more : ℕ) (later : Cpu Registers)
+        → count < more
+        → ShownAt it after.pc after.core later
+        → Runs (scene it) readable writable Goal more later)
+    → Runs (scene it) readable writable Goal count cpu
+run_from it {readable} {writable} {Goal} {count = count} effect core cpu after from fits shown ran
+      rest =
+    let (may, next) = from readable writable core cpu after fits shown ran in
+    Runs.executes may λ later step. onward _ later omega (next later step)
+  where
+    onward : (more : ℕ) (later : Cpu Registers)
+        → count < more
+        → Comes it.x86.machine it.x86.setting.image
+            (plain readable writable)
+            (ShownAt it after.pc after.core)
+            later
+        → Runs (scene it) readable writable Goal more later
+    onward more later moved (Comes.has_come done) = rest more later moved done
+    onward more _ moved (Comes.goes_on may next) =
+        Runs.executes may λ last step. onward (suc more) last omega (next last step)

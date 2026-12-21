@@ -1,0 +1,456 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The backend keeps lanes in lists, and we in functions.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembly_theory.specs.Lemmas.Bits use nearest-eq, shift_lane-eq
+from Rattle.assembly_theory.specs.Lemmas.Numbers use
+    Fits, bits-eq, bytes-eq, extend-eq, signed_less-eq, to_w
+from Rattle.assembly_theory.specs.Translation use to_whole, to_width
+from Rattle.x64.specs.Packed use whole_val
+from Rattle.x64.specs.Vectors use four
+from Rattle.x64_theory.specs.Lemmas.Packed use
+    add_clamped_law, add_law, and_law, and_not_law, eq_law, gt_law, max_signed_law,
+    max_unsigned_law, min_signed_law, min_unsigned_law, mul_law, or_law, packed-lt, pmaddubsw_law,
+    pmaddwd_law, pmulhuw_law, pmuludq_law, psadbw_law, sub_clamped_law, sub_law, xor_law
+from Rattle.x64_theory.specs.Lemmas.Shuffles use byte_sums, pshufd_law, shuffled
+from RattleAssembly.Forms use integer_opcode
+from RattleAssembly.Operands use invert, sign_extended, wrap
+from RattleAssembly.Proofs.Bits use total-cong
+from RattleAssembly.Proofs.Lanes use
+    joined-add, joined-cong, joined-lanes, joined-lt, joined-one, lane-first, lane-joined,
+    lane-lane, lane-lt
+from RattleAssembly.State use Size, bits, bytes, joined, lane, size16, size32, size64, size8
+use RattleAssembly.Vector as V
+from RattleLanguage.Options use pair_up
+from RattleLemmas.Digits use of_digits, to_digits
+from RattleLemmas.Lanes use
+    distance_sums, join_lanes, lanes, lanewise, lanewise3, map_lanes, product_sums, saturate_signed
+from RattleLemmas.Lists use pick
+from RattleLemmas.Widths use w128, w16, w32, w64, w8
+from RattleLemmas.Words use sign_extend
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_or-div-two-pow, bit_or-mod-two-pow,
+    bit_xor-div-two-pow, bit_xor-mod-two-pow, two-pow-pos
+from native.Bool use ltb
+from native.List use get_or
+from native.Nat use div-div-eq-div-mul, mod-eq_of_lt, mod-mod, mul-add, pow-add
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub listed : {A : Type 0} → ℕ → (ℕ → A) → List A
+listed zero _ = []
+listed (suc count) f = f 0 ∷ listed count λ k. f (suc k)
+
+pub map-listed : {A B : Type 0} (g : A → B) (count : ℕ) (f : ℕ → A)
+    → map g (listed count f) ≡ listed count λ k. g (f k)
+map-listed _ zero _ = refl
+map-listed g (suc count) f = ap (λ rest. g (f 0) ∷ rest) (map-listed g count λ k. f (suc k))
+
+zip-listed : {A B C : Type 0} (g : A → B → C) (count : ℕ) (f : ℕ → A) (h : ℕ → B)
+    → pair_up g (listed count f) (listed count h) ≡ listed count λ k. g (f k) (h k)
+zip-listed _ zero _ _ = refl
+zip-listed g (suc count) f h =
+    ap (λ rest. g (f 0) (h 0) ∷ rest) (zip-listed g count (λ k. f (suc k)) λ k. h (suc k))
+
+pub lane-div : (size : Size) (first k a : ℕ)
+    → lane size k (a / 2 ^ (bits size * first)) ≡ lane size (first + k) a
+unfolding lane
+lane-div size first k a =
+    rw (div-div-eq-div-mul, mul-add (bits size) first k,
+      pow-add 2 (bits size * first) (bits size * k))
+
+pub joined-own : (size : Size) (count a : ℕ)
+    → joined size count (λ k. lane size k a) ≡ a % 2 ^ (bits size * count)
+joined-own size count a =
+    let none : bits size * 0 ≡ 0 = omega in
+    joined-cong size count _ _ (λ k _. ap (λ it. lane size it a) omega)
+    ∙ joined-lanes size 0 count a
+    ∙ ap (λ it. it % 2 ^ (bits size * count)) (rw none omega)
+
+pub lane-mod : (size : Size) (count k a : ℕ)
+    → k < count
+    → lane size k (a % 2 ^ (bits size * count)) ≡ lane size k a
+lane-mod size count k a is_in =
+    rw (← joined-own size count a, lane-joined size k count _ is_in)
+      (mod-eq_of_lt (lane-lt size k a))
+
+pub bytes-pow : (n : ℕ) → 2 ^ (8 * n) ≡ 256 ^ n
+bytes-pow zero = refl
+bytes-pow (suc n) =
+    ap (λ it. 2 ^ it) omega ∙ pow-add 2 (8 * n) 8 ∙ omega (bytes-pow n, pow-add 256 n 1)
+
+pub byte-eq : (k value : ℕ) → lane size8 k value ≡ value / 256 ^ k % 256
+unfolding lane
+byte-eq k value = ap (λ it. value / it % 256) (bytes-pow k)
+
+pub joined-wraps : (size : Size) (count : ℕ) (f g : ℕ → ℕ)
+    → ((k : ℕ) → k < count → wrap size (f k) ≡ wrap size (g k))
+    → joined size count f ≡ joined size count g
+unfolding joined
+joined-wraps _ zero _ _ _ = refl
+joined-wraps size (suc count) f g same =
+    rw (joined-wraps size count f g λ k _is_in. same k omega, same count omega)
+
+digits-eq : (size : Size) (count a : ℕ)
+    → to_digits (2 ^ bits size) count a ≡ listed count λ k. lane size k a
+digits-eq _ zero _ = refl
+digits-eq size (suc count) a =
+    rw (digits-eq size count (a / 2 ^ bits size), lane-first size 0 a omega)
+      λ j. a % 2 ^ bits size ∷ listed count λ k. later k j
+  where
+    later : (k : ℕ) → lane size k (a / 2 ^ bits size) ≡ lane size (suc k) a
+    later k =
+        ap (λ it. lane size k (a / 2 ^ it)) omega
+        ∙ lane-div size 1 k a
+        ∙ ap (λ it. lane size it a) omega
+
+pub lanes-eq :
+    (size : Size) (n a : ℕ) → lanes n (to_w size) a ≡ listed (n / bytes size) λ k. lane size k a
+unfolding lanes
+lanes-eq size n a = rw (bits-eq size, bytes-eq size) (digits-eq size _ a)
+
+pub joined-zero : (size : Size) (f : ℕ → ℕ) → joined size 0 f ≡ 0
+unfolding joined
+joined-zero _ _ = refl
+
+pub joined-suc : (size : Size) (count : ℕ) (f : ℕ → ℕ)
+    → joined size (suc count) f ≡ wrap size (f 0) + 2 ^ bits size * joined size count λ k. f (suc k)
+joined-suc size count f =
+    let once : bits size * 1 ≡ bits size = omega in
+    ap (λ it. joined size it f) omega
+    ∙ joined-add size 1 count f
+    ∙ rw (joined-one size f, once,
+        joined-cong size count (λ k. f (1 + k)) (λ k. f (suc k)) λ _ _. ap f omega)
+
+number-eq : (size : Size) (count : ℕ) (f : ℕ → ℕ)
+    → of_digits (2 ^ bits size) (map (wrap size) (listed count f)) ≡ joined size count f
+number-eq size zero f = sym (joined-zero size f)
+number-eq size (suc count) f = rw (joined-suc size count f, number-eq size count λ k. f (suc k))
+
+pub joined-eq : (size : Size) (count : ℕ) (f : ℕ → ℕ)
+    → join_lanes (to_w size) (listed count f) ≡ joined size count f
+unfolding join_lanes
+joined-eq size8 = number-eq size8
+joined-eq size = number-eq size
+
+pub mapped-eq : (from to : Size) (n : ℕ) (g : ℕ → ℕ) (a : ℕ)
+    → join_lanes (to_w to) (map g (lanes n (to_w from) a))
+      ≡ joined to (n / bytes from) λ k. g (lane from k a)
+mapped-eq from to n g a = rw (lanes-eq from n a, map-listed g) (joined-eq to _ _)
+
+pub lanewise-eq : (size : Size) (n : ℕ) (g : ℕ → ℕ → ℕ) (a b : ℕ)
+    → lanewise n (to_w size) g a b
+      ≡ joined size (n / bytes size) λ k. g (lane size k a) (lane size k b)
+lanewise-eq size n g a b =
+    rw (lanes-eq size n a, lanes-eq size n b, zip-listed g) (joined-eq size _ _)
+
+pub by_three-eq : (size : Size) (n : ℕ) (g : ℕ → ℕ → ℕ → ℕ) (a b d : ℕ)
+    → lanewise3 n (to_w size) g a b d
+      ≡ joined size (n / bytes size) λ k. g (lane size k a) (lane size k b) (lane size k d)
+by_three-eq size n g a b d =
+    rw (lanes-eq size n a, lanes-eq size n b, lanes-eq size n d, zip-listed g,
+        zip-listed λ (h : ℕ → ℕ) (z : ℕ). h z)
+      (joined-eq size _ _)
+
+-- ## Halves
+
+abbrev pub per_half : Size → ℕ
+per_half size = 16 / bytes size
+
+half_bits : (size : Size) → 128 ≡ bits size * per_half size
+half_bits size8 = refl
+half_bits _ = refl
+
+pub lane-low :
+    (size : Size) (k a : ℕ) → k < per_half size → lane size k (a % 2 ^ 128) ≡ lane size k a
+lane-low size8 = lane-mod size8 16
+lane-low size = lane-mod size (per_half size)
+
+pub lane-long :
+    (size : Size) (k a : ℕ) → k < 32 / bytes size → lane size k (a % 2 ^ 256) ≡ lane size k a
+lane-long size8 = lane-mod size8 32
+lane-long size = lane-mod size (32 / bytes size)
+
+pub lane-high : (size : Size) (k a : ℕ)
+    → k < per_half size
+    → lane size k (a / 2 ^ 128 % 2 ^ 128) ≡ lane size (per_half size + k) a
+lane-high size8 k a is_in = lane-low size8 k _ is_in ∙ lane-div size8 16 k a
+lane-high size k a is_in = lane-low size k _ is_in ∙ lane-div size (per_half size) k a
+
+pub from_halves : (size : Size) (h : ℕ → ℕ) {x y : ℕ}
+    → x ≡ joined size (per_half size) h
+    → y ≡ joined size (per_half size) (λ k. h (per_half size + k))
+    → join_lanes w128 [ x, y ] ≡ joined size (32 / bytes size) h
+unfolding join_lanes
+from_halves size8 h _first _second =
+    omega (joined-add size8 16 16 h, joined-lt size8 16 h, joined-lt size8 16 λ k. h (16 + k))
+from_halves size h _first _second =
+    let n = per_half size in
+    omega (joined-add size n n h, joined-lt size n h, joined-lt size n λ k. h (n + k))
+
+pub halves-eq : (a : ℕ) → lanes 32 w128 a ≡ [ a % 2 ^ 128, a / 2 ^ 128 % 2 ^ 128 ]
+unfolding lanes
+halves-eq _ = refl
+
+abbrev pub IsLanewise : Size → (whole one : ℕ → ℕ → ℕ) → Type 0
+IsLanewise size whole one =
+    (a b : ℕ)
+    → a < 2 ^ 128
+    → b < 2 ^ 128
+    → whole a b ≡ joined size (per_half size) λ k. one (lane size k a) (lane size k b)
+
+mod _ (size : Size) (whole one : ℕ → ℕ → ℕ) (is_lanewise : IsLanewise size whole one)
+    (a b : ℕ) where
+  pub on_low_half :
+      whole (a % 2 ^ 128) (b % 2 ^ 128)
+      ≡ joined size (per_half size) λ k. one (lane size k a) (lane size k b)
+  on_low_half =
+      is_lanewise _ _ omega omega
+      ∙ joined-cong size _ _ _ λ k is_in. rw (lane-low size k a is_in, lane-low size k b is_in)
+
+  pub on_both_halves :
+      lanewise 32 w128 whole a b
+      ≡ joined size (32 / bytes size) λ k. one (lane size k a) (lane size k b)
+  on_both_halves =
+      rw (halves-eq a, halves-eq b)
+        (from_halves size _ on_low_half (
+          is_lanewise _ _ omega omega
+          ∙ joined-cong size _ _ _
+              λ k is_in. rw (lane-high size k a is_in, lane-high size k b is_in)))
+
+-- ## Shuffles
+
+pub get-listed : (count : ℕ) (f : ℕ → ℕ) (k : ℕ) → k < count → get_or (listed count f) k 0 ≡ f k
+get-listed zero _ _ _given = absurd omega
+get-listed (suc _) _ zero _ = refl
+get-listed (suc count) f (suc k) _given = get-listed count (λ i. f (suc i)) k omega
+
+picks-eq : (size : Size) (order a : ℕ)
+    → join_lanes (to_w size) (pick 0 (listed 4 λ k. lane size k a) (to_digits 4 4 order))
+      ≡ joined size 4 λ k. lane size (V.picked order k) a
+picks-eq size order a =
+    let f = λ (k : ℕ). lane size k a in
+    (λ j. join_lanes (to_w size) [ one (order % 4) 0 omega omega j,
+      one (order / 4 % 4) 1 omega omega j, one (order / 4 / 4 % 4) 2 omega omega j,
+      one (order / 4 / 4 / 4 % 4) 3 omega omega j ])
+    ∙ joined-eq size 4 λ k. f (V.picked order k)
+  where
+    one : (digit k : ℕ)
+        → digit < 4
+        → digit ≡ V.picked order k
+        → get_or (listed 4 λ i. lane size i a) digit 0 ≡ lane size (V.picked order k) a
+    one digit _ small same =
+        get-listed 4 (λ i. lane size i a) digit small ∙ ap (λ i. lane size i a) same
+
+pub four-eq : (order a : ℕ) → four order a ≡ joined size32 4 λ k. lane size32 (V.picked order k) a
+four-eq order a = pshufd_law order a ∙ rw (lanes-eq size32 16 a) (picks-eq size32 order a)
+
+pub permute-eq :
+    (order a : ℕ) → shuffled 32 order w64 a ≡ joined size64 4 λ k. lane size64 (V.picked order k) a
+permute-eq order a = rw (lanes-eq size64 32 a) (picks-eq size64 order a)
+
+pub four_low :
+    (order a : ℕ) → four order (a % 2 ^ 128) ≡ joined size32 4 λ k. lane size32 (V.picked order k) a
+four_low order a =
+    four-eq order _
+    ∙ joined-cong size32 4 _ _ λ k _is_in. lane-low size32 (V.picked order k) a omega
+
+pub four_both : (order a : ℕ)
+    → map_lanes 32 w128 (four order) a ≡ joined size32 8 λ k. lane size32 (V.picked order k) a
+four_both order a = rw (halves-eq a) (
+    from_halves size32 _ (four_low order a) (
+      four-eq order _
+      ∙ joined-cong size32 4 _ _ λ k _is_in.
+        let same : (4 + k) % 4 ≡ k % 4 = omega in
+        lane-high size32 (V.picked order k) a omega ∙ ap (λ i. lane size32 i a) (rw same omega)))
+
+-- ## Integers
+
+by_law : (size : Size) (whole theirs one : ℕ → ℕ → ℕ)
+    → ((a b : ℕ) → whole a b ≡ lanewise 16 (to_w size) theirs a b)
+    → ((x y : ℕ) → Fits size x → Fits size y → wrap size (theirs x y) ≡ wrap size (one x y))
+    → IsLanewise size whole one
+by_law size _ theirs _ law same a b _ _ =
+    law a b
+    ∙ lanewise-eq size 16 theirs a b
+    ∙ joined-wraps size _ _ _ λ k _. same _ _ (lane-lt size k a) (lane-lt size k b)
+
+by_lanes : (size : Size) (n : ℕ) (f : ℕ → ℕ)
+    → n < 2 ^ 128
+    → ((k : ℕ) → k < per_half size → lane size k n ≡ f k)
+    → n ≡ joined size (per_half size) f
+by_lanes size n f small each =
+    sym (mod-eq_of_lt small)
+    ∙ ap (λ it. n % 2 ^ it) (half_bits size)
+    ∙ sym (joined-own size (per_half size) n)
+    ∙ joined-cong size _ _ _ each
+
+lane-and :
+    (size : Size) (k a b : ℕ) → lane size k (bit_and a b) ≡ bit_and (lane size k a) (lane size k b)
+unfolding lane
+lane-and _ _ _ _ = rw (bit_and-div-two-pow, bit_and-mod-two-pow)
+
+lane-or :
+    (size : Size) (k a b : ℕ) → lane size k (bit_or a b) ≡ bit_or (lane size k a) (lane size k b)
+unfolding lane
+lane-or _ _ _ _ = rw (bit_or-div-two-pow, bit_or-mod-two-pow)
+
+lane-xor :
+    (size : Size) (k a b : ℕ) → lane size k (bit_xor a b) ≡ bit_xor (lane size k a) (lane size k b)
+unfolding lane
+lane-xor _ _ _ _ = rw (bit_xor-div-two-pow, bit_xor-mod-two-pow)
+
+joined-invert : (size : Size) (count a : ℕ)
+    → joined size count (λ k. invert size (lane size k a))
+        + joined size count (λ k. lane size k a)
+        + 1
+      ≡ 2 ^ (bits size * count)
+joined-invert size zero _ =
+    let empty : bits size * 0 ≡ 0 = omega in rw (empty, joined-zero, joined-zero)
+joined-invert size (suc count) a =
+    let split : suc count ≡ count + 1 = omega in
+    let once : bits size * 1 ≡ bits size = omega in
+    let x = lane size (count + 0) a in
+    let inverted : invert size x % 2 ^ bits size ≡ invert size x =
+      mod-eq_of_lt (omega (two-pow-pos (bits size))) in
+    rw (split, joined-add size count 1 λ k. invert size (lane size k a),
+        joined-add size count 1 λ k. lane size k a,
+        joined-one size λ k. invert size (lane size (count + k) a),
+        joined-one size λ k. lane size (count + k) a, inverted,
+        mod-eq_of_lt (lane-lt size (count + 0) a), mul-add (bits size) count 1, once,
+        pow-add 2 (bits size * count) (bits size))
+      (fills _ _ _ _ _ _ (joined-invert size count a) (omega (lane-lt size (count + 0) a)))
+  where
+    fills : (p q scale x y base : ℕ)
+        → p + q + 1 ≡ scale
+        → x + y + 1 ≡ base
+        → p + scale * x + (q + scale * y) + 1 ≡ scale * base
+    fills _ _ _ _ _ _ _given second = rw (← second) omega
+
+lane-invert : (size : Size) (k a : ℕ)
+    → a < 2 ^ 128
+    → k < per_half size
+    → lane size k (2 ^ 128 - 1 - a) ≡ invert size (lane size k a)
+lane-invert size k a small is_in =
+    let whole : 2 ^ 128 - 1 - a ≡ joined size (per_half size) (λ i. invert size (lane size i a)) =
+      omega (joined-invert size (per_half size) a ∙ ap (λ it. 2 ^ it) (sym (half_bits size)),
+        by_lanes size a (λ i. lane size i a) small λ _ _. refl) in
+    rw (whole, lane-joined size k _ _ is_in) (mod-eq_of_lt (omega (two-pow-pos (bits size))))
+
+two_terms : (f : ℕ → ℕ) → f 0 + f 1 ≡ V.total 2 f
+two_terms _ = omega
+
+eight_terms : (f : ℕ → ℕ) → f 0 + f 1 + (f 2 + f 3) + (f 4 + f 5 + (f 6 + f 7)) ≡ V.total 8 f
+eight_terms _ = omega
+
+distances-eq : IsLanewise size64 (distance_sums 16) (V.on_integers V.byte_distances size64)
+distances-eq a b _ _ =
+    let f = λ (k j : ℕ).
+      let i = 8 * k + j in (lane size8 i a - lane size8 i b) + (lane size8 i b - lane size8 i a) in
+    rw (lanes-eq size8 16 a, lanes-eq size8 16 b)
+      (joined-eq size64 2 (λ k. f k 0 + f k 1 + (f k 2 + f k 3) + (f k 4 + f k 5 + (f k 6 + f k 7)))
+        ∙ joined-cong size64 2 _ _ λ k _.
+          eight_terms (f k)
+          ∙ total-cong 8 (f k)
+              (λ j.
+                let at = λ (n : ℕ). lane size8 j (lane size64 k n) in (at a - at b) + (at b - at a))
+              λ j is_in. rw (lane-lane size8 size64 8 j k a refl is_in,
+                lane-lane size8 size64 8 j k b refl is_in))
+
+products-eq : IsLanewise size32 (product_sums 16) (V.on_integers V.signed_products size32)
+products-eq a b _ _ =
+    let f = λ (k j : ℕ).
+      sign_extend w16 w32 (lane size16 (2 * k + j) a)
+      * sign_extend w16 w32 (lane size16 (2 * k + j) b) in
+    rw (lanes-eq size16 16 a, lanes-eq size16 16 b)
+      (joined-eq size32 4 (λ k. f k 0 + f k 1)
+        ∙ joined-cong size32 4 _ _ λ k _.
+          two_terms (f k)
+          ∙ total-cong 2 (f k)
+              (λ j.
+                sign_extended size16 size32 (lane size16 j (lane size32 k a))
+                * sign_extended size16 size32 (lane size16 j (lane size32 k b)))
+              λ j is_in.
+                rw (lane-lane size16 size32 2 j k a refl is_in,
+                    lane-lane size16 size32 2 j k b refl is_in)
+                  λ i.
+                    extend-eq size16 size32 _ omega (lane-lt size16 (2 * k + j) a) i
+                    * extend-eq size16 size32 _ omega (lane-lt size16 (2 * k + j) b) i)
+
+byte_products-eq : IsLanewise size16 (byte_sums 16) (V.on_integers V.byte_products size16)
+byte_products-eq a b _ _ =
+    let f = λ (k j : ℕ). lane size8 (2 * k + j) a * sign_extend w8 w32 (lane size8 (2 * k + j) b) in
+    rw (lanes-eq size8 16 a, lanes-eq size8 16 b)
+      (joined-eq size16 8 (λ k. saturate_signed w16 (wrap size32 (f k 0 + f k 1)))
+        ∙ joined-wraps size16 8 _ _ λ k _.
+          nearest-eq true size16 _ omega omega
+          ∙ ap (λ n. wrap size16 (V.nearest true size16 (wrap size32 n)))
+              (two_terms (f k)
+                ∙ total-cong 2 (f k)
+                    (λ j.
+                      lane size8 j (lane size16 k a)
+                      * sign_extended size8 size32 (lane size8 j (lane size16 k b)))
+                    λ j is_in.
+                      rw (lane-lane size8 size16 2 j k a refl is_in,
+                          lane-lane size8 size16 2 j k b refl is_in)
+                        λ i.
+                          lane size8 (2 * k + j) a
+                          * extend-eq size8 size32 _ omega (lane-lt size8 (2 * k + j) b) i))
+
+pub integers-eq : (o : V.OnIntegers) (size : Size)
+    → ltb 0 (integer_opcode o size) ≡ true
+    → IsLanewise size (whole_val (to_whole o (to_width size))) (V.on_integers o size)
+integers-eq V.sum size _ =
+    by_law size _ _ (V.on_integers V.sum size) (add_law (to_width size))
+      λ _ _ _ _. rw (bits-eq size, mod-mod)
+integers-eq V.difference size _ =
+    by_law size _ _ (V.on_integers V.difference size) (sub_law (to_width size))
+      λ _ _ _ _. rw (bits-eq size, mod-mod)
+integers-eq V.product size _ = by_law size _ _ _ (mul_law (to_width size)) λ _ _ _ _. refl
+integers-eq V.product_of_halves size64 _ =
+    by_law size64 _ _ (V.on_integers V.product_of_halves size64) pmuludq_law λ _ _ _ _. refl
+integers-eq V.product_of_halves _ has_opcode = absurd (cc only has_opcode)
+integers-eq V.clamped_sum size _given =
+    by_law size _ _ (V.on_integers V.clamped_sum size) (add_clamped_law (to_width size))
+      λ _ _ _ _. ap (wrap size) (rw (bits-eq size) grind_qf)
+integers-eq V.clamped_difference size _ =
+    by_law size _ _ _ (sub_clamped_law (to_width size)) λ _ _ _ _. refl
+integers-eq (V.least false) size _ =
+    by_law size _ _ (V.on_integers (V.least false) size) (min_unsigned_law (to_width size))
+      λ _ _ _ _. refl
+integers-eq (V.least true) size _ =
+    by_law size _ _ (V.on_integers (V.least true) size) (min_signed_law (to_width size))
+      λ x y first second. rw (signed_less-eq size x y first second)
+integers-eq (V.greatest false) size _ =
+    by_law size _ _ (V.on_integers (V.greatest false) size) (max_unsigned_law (to_width size))
+      λ _ _ _ _. refl
+integers-eq (V.greatest true) size _ =
+    by_law size _ _ (V.on_integers (V.greatest true) size) (max_signed_law (to_width size))
+      λ x y first second. rw (signed_less-eq size y x second first)
+integers-eq V.are_equal size _ =
+    by_law size _ _ (V.on_integers V.are_equal size) (eq_law (to_width size))
+      λ _ _ _ _. rw (bits-eq size)
+integers-eq V.is_greater size _ =
+    by_law size _ _ (V.on_integers V.is_greater size) (gt_law (to_width size))
+      λ x y first second. rw (signed_less-eq size y x second first, bits-eq size)
+integers-eq V.both_bits size _ = λ a b first second.
+    by_lanes size _ _ (packed-lt _ a b) λ k _. rw (and_law a b first second) (lane-and size k a b)
+integers-eq V.only_second_bits size _ = λ a b first second.
+    by_lanes size _ _ (packed-lt _ a b) λ k is_in.
+      rw (and_not_law a b first second, lane-and size k _ b, lane-invert size k a first is_in)
+integers-eq V.any_bits size _ = λ a b first second.
+    by_lanes size _ _ (packed-lt _ a b) λ k _. rw (or_law a b first second) (lane-or size k a b)
+integers-eq V.differing_bits size _ = λ a b first second.
+    by_lanes size _ _ (packed-lt _ a b) λ k _. rw (xor_law a b first second) (lane-xor size k a b)
+integers-eq (V.shifted_by o) size _ =
+    by_law size _ _ (V.on_integers (V.shifted_by o) size) (λ _ _. refl)
+      λ x y small _. ap (wrap size) (shift_lane-eq o size x y small)
+integers-eq V.high_product size16 _ =
+    by_law size16 _ _ (V.on_integers V.high_product size16) pmulhuw_law λ _ _ _ _. refl
+integers-eq V.byte_distances size64 _ = λ a b x y. psadbw_law a b ∙ distances-eq a b x y
+integers-eq V.signed_products size32 _ = λ a b x y. pmaddwd_law a b ∙ products-eq a b x y
+integers-eq V.byte_products size16 _ = λ a b x y. pmaddubsw_law a b ∙ byte_products-eq a b x y
+integers-eq _ _ has_opcode = absurd (cc only has_opcode)

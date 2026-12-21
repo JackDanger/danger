@@ -1,0 +1,64 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- MMX operands. An MMX instruction marks every x87 register in use and resets the stack top.
+-- SDM 3A 15.2, APM 1 5.12.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Init.{eqBits, true, !◌, ◌!=◌, ◌#◌, ◌&&◌, ◌+++◌}
+use X86.Insn.ReadWrite.{readMem}
+use X86.Insn.Simd.VecOperand.{Operands-run, VecFn}
+use X86.Insn.X87.Wait.{x87Wait}
+use X86.Sem.Fault.{nmIf, udIf}
+use X86.Sem.Sem.{
+  Sem, modifyRegs, persist, pure, raise, regs, startRegs, void, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Interrupt.{Exception}
+use X86.State.Regs.{MReg, Regs}
+use X86.State.X87
+use X86.Syntax.Operand.{MmxMem, OrMmx}
+use X86.Syntax.VecShape.{Operands, Shape}
+
+unfoldable pub resetTop : (r : Regs) → Regs
+resetTop r = record r { x87.status.top = 0 # 3 }
+
+unfoldable pub enterMmx : (r : Regs) → Regs
+enterMmx r = resetTop (record r { x87.inUse = Table.const true })
+
+-- SSSE3 acts as if CR0.NE were set (SDM 1 12.8.2). Here any MMX instruction may.
+unfoldable pub beginMmx : Sem Unit
+beginMmx = do
+  r ← regs
+  udIf r.cr0.em
+  nmIf r.cr0.ts
+  whenShownIf Choice.errorSignalFree (X87.pending r.x87 && ! r.cr0.ne) (raise Exception.x87Error)
+  x87Wait
+  modifyRegs enterMmx
+
+-- A load that succeeds may be made again, and then fault with the stack top reset.
+unfoldable pub loadForMmx : {α : Type 0} (m : Sem α) → Sem α
+loadForMmx m = do
+  let moved = (← regs).x87.status.top != (← startRegs).x87.status.top
+  whenShownIf Choice.mmxResetsTopFirst moved do void m; persist resetTop
+  m
+
+unfoldable pub readMmx : (m : MReg) → Sem (Bits 64)
+readMmx m = do pure (Bits.zext 64 (Table.get (← regs).x87.reg m.number))
+
+unfoldable pub writeMmx : (m : MReg) (x : Bits 64) → Sem Unit
+writeMmx m x =
+    modifyRegs λ r. record r { x87.reg = Table.set r.x87.reg m.number (Bits.allOnes 16 +++ x) }
+
+unfoldable pub MmxMem-read : MmxMem → Sem (Bits 64)
+MmxMem-read (MmxMem.reg m) = readMmx m
+MmxMem-read (MmxMem.mem a) = loadForMmx (readMem Size.b64 a)
+
+unfoldable pub OrMmx-run :
+    {α : Type 0} (operands : α → Operands) (source : Shape → Shape) (f : VecFn) → OrMmx α → Sem Unit
+OrMmx-run operands source f (OrMmx.vec v) = Operands-run (operands v) source f
+OrMmx-run operands source f (OrMmx.mmx dst src) = do
+  old ← readMmx dst
+  writeMmx dst (f 64 old old (← MmxMem-read src))

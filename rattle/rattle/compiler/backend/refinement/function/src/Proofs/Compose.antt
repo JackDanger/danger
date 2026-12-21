@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Functions' statements compose: together they cover a whole thread, with no call left assumed.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleDenotation.Intrinsics use waiting
+from RattleFunction.Function use BothMoved, CallSite, Implements, IsEntry, IsExit, Simulation
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Simulation use
+    Reaches, State, Synchronizes, aborts, arrives, assumes, by_atomic, by_cache, by_finding,
+    by_instruction, by_memory, by_routine, by_step, faults, panics, synchronizes
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Proofs.Progress use finishes
+from RattleTrees.Proofs.Tree use again
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+mod _ {processor : Processor} {setting : Setting} where
+  pub synchronizes_counts : {now later : State processor}
+      → Synchronizes processor setting now later
+      → (later.steps ≡ now.steps) × (later.instructions ≡ now.instructions)
+  synchronizes_counts (synchronizes _ _ _ _) = (refl, refl)
+
+  mod _ {First Second : State processor → Type 0} (m n : ℕ)
+      (rest : (middle : State processor)
+        → m ≤ middle.steps
+        → n ≤ middle.instructions
+        → First middle
+        → Reaches processor setting Second middle) where
+    -- One stretch after another. The counts of moves never fall.
+    pub reaches_then : {now : State processor}
+        → Reaches processor setting First now
+        → m ≤ now.steps
+        → n ≤ now.instructions
+        → Reaches processor setting Second now
+    reaches_then {now} (arrives goal) a b = rest now a b goal
+    reaches_then (faults has_faulted) _ _ = faults has_faulted
+    reaches_then (panics is_at why) _ _ = panics is_at why
+    reaches_then (aborts is_at why) _ _ = aborts is_at why
+    reaches_then (assumes next) a b = assumes λ holds. reaches_then (next holds) a b
+    reaches_then (by_instruction safe next) a b =
+        by_instruction safe λ cpu went. reaches_then (next cpu went) a omega
+    reaches_then (by_cache depth is_word has_frame chosen safe next) a b =
+        by_cache depth is_word has_frame chosen safe
+          λ tables cpu others went. reaches_then (next tables cpu others went) a omega
+    reaches_then (by_step move next) a b = by_step move (reaches_then next omega b)
+    reaches_then (by_memory is_at choice is_local possible next) a b =
+        by_memory is_at choice is_local possible
+          λ skipped answer memory went. reaches_then (next skipped answer memory went) omega b
+    reaches_then (by_finding finds in_sync next) a b =
+        by_finding finds in_sync λ later provenance synced is_public.
+          let same = synchronizes_counts synced in
+          reaches_then (next later provenance synced is_public) (omega same.0) (omega same.1)
+    reaches_then (by_atomic is_at in_sync safe next) a b =
+        by_atomic is_at in_sync safe λ before after thread memory cpu first performed went second.
+          let one = synchronizes_counts first in
+          let two = synchronizes_counts second in
+          reaches_then (next before after thread memory cpu first performed went second)
+            (omega (one.0, two.0)) (omega (one.1, two.1))
+    reaches_then (by_routine is_at routine is_call next) a b =
+        by_routine is_at routine is_call
+          λ answer later is_return. reaches_then (next answer later is_return) omega b
+
+-- A `Simulation` that follows each call into the callee.
+pub record WholeSimulation (processor : Processor) (setting : Setting) (start : State processor)
+    (Done : State processor → Type 0) : Type 1 where
+  pub Invariant : State processor → Type 0
+  pub at_start : Invariant start
+  pub is_kept : (now : State processor)
+      → Invariant now
+      → Reaches processor setting
+          (λ next. Done next ⊎ (BothMoved processor setting now next × Invariant next))
+          now
+
+mod _ {processor : Processor} {setting : Setting}
+    (each : (id : FunctionId) → Implements processor setting id) where
+  record Activation : Type 0 where
+    site : CallSite
+    start : State processor
+    is_entry : IsEntry processor setting site start
+
+  abbrev Exits : Activation → State processor → Type 0
+  Exits it = IsExit processor setting it.site it.start
+
+  abbrev proof_of : (it : Activation) → Simulation processor setting it.start (Exits it)
+  proof_of it = each _ it.site it.start refl it.is_entry
+
+  mod _ (Done : State processor → Type 0) where
+    -- The calls under way, each waiting for the one inside it.
+    data CallStack : (innermost : Activation) → Type 0 where
+      outermost :
+          {it : Activation} → ((now : State processor) → Exits it now → Done now) → CallStack it
+      called_by : {it : Activation} (caller : Activation)
+          → CallStack caller
+          → ((now : State processor) → Exits it now → (proof_of caller).Invariant now)
+          → CallStack it
+
+    abbrev InSomeCall : State processor → Type 0
+    InSomeCall now = (it : Activation) × CallStack it × (proof_of it).Invariant now
+
+    mod _ (origin : State processor) where
+      abbrev GoesOn : State processor → Type 0
+      GoesOn now =
+          origin.steps ≤ now.steps
+          → origin.instructions ≤ now.instructions
+          → Reaches processor setting
+              (λ next. Done next ⊎ (BothMoved processor setting origin next × InSomeCall next)) now
+
+      within_call : (it : Activation)
+          → CallStack it
+          → (on_exit : (now : State processor) → Exits it now → GoesOn now) (now : State processor)
+          → (proof_of it).Invariant now
+          → GoesOn now
+      within_call it waiting on_exit now holds a b =
+          reaches_then now.steps now.instructions
+            (λ middle c d. elim [
+              | inl exits ↦ on_exit middle exits omega omega
+              | inr (moved, inl again) ↦
+                  arrives (inr ((omega moved.0, omega moved.1), (it, waiting, again)))
+              | inr (moved, inr (site, is_entry, resumes)) ↦
+                  let inner : Activation = record {
+                    site = site;
+                    start = middle;
+                    is_entry = is_entry;
+                  } in
+                  arrives (
+                    inr ((omega moved.0, omega moved.1), (inner, called_by it waiting resumes,
+                      (proof_of inner).at_start)))
+            ])
+            ((proof_of it).is_kept now holds) omega omega
+
+      goes_on : (it : Activation)
+          → CallStack it
+          → (now : State processor) → (proof_of it).Invariant now
+          → GoesOn now
+      goes_on it (outermost finishes) =
+          within_call it (outermost finishes) λ now exits _ _. arrives (inl (finishes now exits))
+      goes_on it (called_by caller waiting resumes) =
+          within_call it (called_by caller waiting resumes)
+            λ now exits. goes_on caller waiting now (resumes now exits)
+
+  -- Recursion and calls through pointers need nothing more.
+  pub functions_compose : (site : CallSite) (start : State processor)
+      → IsEntry processor setting site start
+      → WholeSimulation processor setting start (IsExit processor setting site start)
+  functions_compose site start is_entry =
+      let first : Activation = record { site = site; start = start; is_entry = is_entry } in
+      record {
+        Invariant = InSomeCall (Exits first);
+        at_start = (first, outermost λ _ exits. exits, (proof_of first).at_start);
+        is_kept =
+            λ now inside. goes_on (Exits first) now inside.0 inside.1 now inside.2 omega omega;
+      }

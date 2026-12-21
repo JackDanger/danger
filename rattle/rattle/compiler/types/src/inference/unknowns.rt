@@ -1,0 +1,724 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unification. It ignores lifetimes, which the borrow checker infers.
+
+ghost { from Rattle.types.specs.Arity use NoneLacksChildren };
+ghost { from Rattle.types.specs.Known use AddsNothing };
+ghost { from Rattle.types.specs.Ranges use HasAll, HasBoth, HasPairs, HasSlots, slot_needs };
+ghost { from Rattle.types.specs.Table use Has, HasAny, node_at };
+ghost { from Rattle.types.specs.Layout.Trail use Covers };
+ghost {
+  from Rattle.types.specs.Unify use
+    Always, AreAllEqual, AreEqual, FitsSlots, FitsTable, HaveSameForm, IsKnown, IsOpen, IsResolved,
+    Narrows, Solution, admits, as_unknown, head_of, is_error, size
+};
+ghost {
+  from Rattle.types.types use head-Head as Head, inference-unknowns-Slot as Slot, table-Ty as Ty
+};
+ghost { from RattleLemmas.Options use IfSome, OnNone, map_or as option_map_or };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as slice_get, set };
+
+use crate::inference::trail::Trail;
+use crate::{Head, Lifetime, Scalar, Table, Ty};
+use base::checked;
+use std::marker::Model;
+use walk::{Postorder, Preorder, Seen, Step};
+
+/// A type is measured once a search has met this many of its nodes.
+const LONG_SEARCH: u32 = 64;
+
+/// The types that an unknown may still become.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnknownKind {
+    Any,
+    Integer,
+    Float,
+}
+
+impl UnknownKind {
+    pub(crate) fn admits(self, head: Head) -> bool
+        ensures { result ≡ admits self head }
+    {
+        match self {
+            UnknownKind::Any => true,
+            UnknownKind::Integer => matches!(head, Head::Scalar(Scalar::Int(_))),
+            UnknownKind::Float => matches!(head, Head::Scalar(Scalar::Float(_))),
+        }
+    }
+
+    /// The kind that admits what both do, unless nothing is of both.
+    pub(crate) fn meet(self, other: UnknownKind) -> Option<UnknownKind>
+        ensures {
+            (head : Head)
+            → option_map_or (λ kind. admits kind head) result false
+              ≡ (admits self head && admits other head)
+        }
+    {
+        match (self, other) {
+            (UnknownKind::Any, _) => Some(other),
+            (UnknownKind::Integer, UnknownKind::Float)
+            | (UnknownKind::Float, UnknownKind::Integer) => None,
+            _ => Some(self),
+        }
+    }
+}
+
+/// What is known of one unknown.
+#[derive(Clone, Copy)]
+pub(crate) enum Slot {
+    Open(UnknownKind),
+    Equal(Ty),
+}
+
+#[derive(Clone, Copy)]
+enum Extent {
+    Unmeasured,
+    /// It has no open unknown.
+    Size(u32),
+    /// It has this unknown, which was open when it was measured, and at least this many nodes.
+    Reaches(u32, u32),
+}
+
+impl Extent {
+    /// That of a type with one more child. It keeps the first unknown.
+    #[inline]
+    fn with_child(self, child: Extent) -> Extent {
+        match (self, child) {
+            (Extent::Unmeasured, _) | (_, Extent::Unmeasured) => Extent::Unmeasured,
+            (Extent::Size(size), Extent::Size(more)) => Extent::Size(size.saturating_add(more)),
+            (Extent::Size(size), Extent::Reaches(unknown, more))
+            | (Extent::Reaches(unknown, size), Extent::Size(more) | Extent::Reaches(_, more)) =>
+                Extent::Reaches(unknown, size.saturating_add(more)),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Unknowns {
+    /// It never shrinks, so every unknown that a type mentions has one.
+    slots: Vec<Slot>,
+    /// How many of them are in use.
+    len: u32,
+    trail: Trail,
+    /// What measuring found for each entry.
+    extents: Vec<Extent>,
+    ghost invariant: {
+        Covers trail slots × (len ≤ length slots)
+    },
+}
+
+impl Model for Unknowns {
+    ghost Value = { List Slot };
+
+    ghost Unknowns = {
+        λ slots len trail extents. slots
+    };
+}
+
+impl Unknowns {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ [] }
+    {
+        Unknowns {
+            slots: Vec::new(),
+            len: 0,
+            trail: Trail::new(),
+            extents: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> u32
+        ensures { result ≤ length self.now }
+    {
+        self.len
+    }
+
+    /// Keeps the first `len` unknowns, and unsets any that is one of the types from `first` on.
+    pub(crate) fn truncate(&mut self, len: u32, first: u32)
+        ensures slots { All (λ slot. slot_needs slot ≤ first) self.new }
+        ensures length { length self.new ≡ length self.old }
+    {
+        self.len = self.len.min(len);
+        self.extents.truncate(first as usize);
+        while let Some(step) = self.trail.pop_from(first) {
+            if step.unknown < len {
+                self.extents.clear();
+            }
+            reopen(self.slots.as_mut_slice(), step.unknown, step.kind);
+        }
+    }
+
+    /// Adds an unknown, and the type that stands for it.
+    #[inline(always)]
+    pub(crate) fn push(
+        &mut self,
+        table: &mut Table,
+        kind: UnknownKind,
+        lifetimes: &[Lifetime],
+    ) -> Ty
+        requires { HasSlots table.old self.old × NoneLacksChildren table.old }
+        ensures slots { HasSlots table.new self.new }
+        ensures known { AddsNothing table.old table.new }
+        ensures arity { NoneLacksChildren table.new }
+        ensures has { Has table.new result }
+    {
+        let unknown = self.len;
+        if (unknown as usize) < self.slots.len() {
+            self.open(unknown, kind);
+        } else {
+            self.slots.push(Slot::Open(kind));
+        }
+        self.len = checked::to_u32(unknown as usize + 1);
+        table.push(Head::Unknown(unknown), lifetimes, &[])
+    }
+
+    #[inline]
+    fn get(&self, unknown: u32) -> Slot
+        requires { unknown < length self.now }
+        ensures { slice_get self.now unknown ≡ Some result }
+    {
+        self.slots[unknown as usize]
+    }
+
+    #[inline]
+    fn open(&mut self, unknown: u32, kind: UnknownKind)
+        requires { unknown < length self.old }
+        ensures { self.new ≡ set self.old unknown (Slot.Open kind) }
+    {
+        self.slots[unknown as usize] = Slot::Open(kind);
+    }
+
+    #[inline]
+    fn set(&mut self, unknown: u32, kind: UnknownKind, ty: Ty)
+        requires { unknown < length self.old }
+        ensures { self.new ≡ set self.old unknown (Slot.Equal ty) }
+    {
+        self.trail.push(unknown, kind, ty);
+        self.slots[unknown as usize] = Slot::Equal(ty);
+    }
+
+    pub(crate) fn kind(&self, unknown: u32) -> UnknownKind
+        requires { IsOpen self.now unknown }
+        ensures { slice_get self.now unknown ≡ Some (Slot.Open result) }
+    {
+        match self.slots[unknown as usize] {
+            Slot::Open(kind) => kind,
+            Slot::Equal(_) => unreachable!(),
+        }
+    }
+
+    pub(crate) fn is_settled(&self) -> bool {
+        self.slots[..self.len as usize]
+            .iter()
+            .all(|slot| matches!(slot, Slot::Equal(_)))
+    }
+
+    pub(crate) fn default_numbers(&mut self, table: &Table, integer: Ty, float: Ty)
+        requires slots { HasSlots table.now self.old }
+        requires has { HasBoth table.now integer float }
+        ensures { HasSlots table.now self.new }
+    {
+        for unknown in 0..self.len() {
+            match self.slots[unknown as usize] {
+                Slot::Open(UnknownKind::Integer) => {
+                    self.set(unknown, UnknownKind::Integer, integer)
+                }
+                Slot::Open(UnknownKind::Float) => self.set(unknown, UnknownKind::Float, float),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn change_count(&self) -> usize {
+        self.trail.steps().len()
+    }
+
+    pub(crate) fn change(&self, table: &Table, index: usize) -> Option<(u32, Option<u32>)>
+        requires { HasSlots table.now self.now }
+    {
+        let step = *self.trail.steps().get(index)?;
+        if matches!(step.kind, UnknownKind::Any) {
+            return Some((step.unknown, None));
+        }
+        match self.end_of_chain(table, step.unknown) {
+            Some(ty) => Some((step.unknown, unknown_at(table, ty))),
+            None => Some((step.unknown, None)),
+        }
+    }
+
+    /// It is `None` if the unknown is open.
+    fn end_of_chain(&self, table: &Table, unknown: u32) -> Option<Ty>
+        requires { HasSlots table.now self.now }
+        ensures { HasAny table.now result }
+    {
+        if unknown >= self.len() {
+            return None;
+        }
+        match self.get(unknown) {
+            Slot::Equal(next) => Some(self.resolve(table, next)),
+            Slot::Open(_) => None,
+        }
+    }
+
+    /// Each unknown points to an earlier one, whose chain is short by then.
+    pub(crate) fn shorten_chains(&mut self, table: &Table)
+        requires { HasSlots table.now self.old }
+        ensures { HasSlots table.now self.new }
+    {
+        for unknown in 0..self.len() {
+            if let Some(end) = self.end_of_chain(table, unknown)
+                && !matches!(self.get(unknown), Slot::Equal(next) if next.index() == end.index())
+            {
+                self.set(unknown, UnknownKind::Any, end);
+            }
+        }
+    }
+
+    /// Follows unknowns that have been found.
+    #[inline]
+    pub(crate) fn resolve(&self, table: &Table, ty: Ty) -> Ty
+        requires slots { HasSlots table.now self.now }
+        requires has { Has table.now ty }
+        ensures equal { Always table.now self.now (AreEqual result ty) }
+        ensures resolved { IsResolved table.now self.now result }
+        ensures has { Has table.now result }
+    {
+        let mut current = ty;
+        while let Some(found) = self.found(table, current) {
+            current = found;
+        }
+        current
+    }
+
+    #[inline]
+    fn found(&self, table: &Table, ty: Ty) -> Option<Ty>
+        requires slots { HasSlots table.now self.now }
+        requires has { Has table.now ty }
+        ensures equal { IfSome result (λ found. Always table.now self.now (AreEqual found ty)) }
+        ensures resolved { result ≡ None → IsResolved table.now self.now ty }
+        ensures has { HasAny table.now result }
+    {
+        let Some(unknown) = unknown_at(table, ty) else {
+            return None;
+        };
+        match self.get(unknown) {
+            Slot::Equal(found) => Some(found),
+            Slot::Open(_) => None,
+        }
+    }
+
+    pub(crate) fn unify(&mut self, table: &Table, left: Ty, right: Ty) -> bool
+        requires slots { HasSlots table.now self.old }
+        requires has { HasBoth table.now left right }
+        ensures solutions { Narrows table.now self.old self.new result (AreEqual left right) }
+        ensures slots { HasSlots table.now self.new }
+    {
+        let a = self.resolve(table, left);
+        let b = self.resolve(table, right);
+        match self.unify_unknown(table, a, b) {
+            Some(succeeds) => succeeds,
+            None => self.unify_parts(table, left, right),
+        }
+    }
+
+    fn unify_parts(&mut self, table: &Table, left: Ty, right: Ty) -> bool
+        requires slots { HasSlots table.now self.old }
+        requires has { HasBoth table.now left right }
+        ensures solutions { Narrows table.now self.old self.new result (AreEqual left right) }
+        ensures slots { HasSlots table.now self.new }
+    {
+        let mut pairs = Preorder::new((left, right));
+        while let Some((first, second)) = pairs.next() {
+            if !self.unify_heads(table, first, second, &mut pairs) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Adds what is left to unify to `pairs`.
+    #[inline]
+    fn unify_heads(
+        &mut self,
+        table: &Table,
+        left: Ty,
+        right: Ty,
+        pairs: &mut Preorder<(Ty, Ty)>,
+    ) -> bool
+        requires slots { HasSlots table.now self.old }
+        requires has { HasBoth table.now left right × HasPairs table.now pairs.old }
+        ensures solutions {
+            (it : Solution)
+            → FitsTable it table.now
+            → (FitsSlots it self.old × AreAllEqual ((left, right) ∷ pairs.old) it)
+              ↔ (IsTrue result × FitsSlots it self.new × AreAllEqual pairs.new it)
+        }
+        ensures slots { HasSlots table.now self.new }
+        ensures has { HasPairs table.now pairs.new }
+    {
+        let a = self.resolve(table, left);
+        let b = self.resolve(table, right);
+        match self.unify_unknown(table, a, b) {
+            Some(succeeds) => succeeds,
+            None => pair_children(table, a, b, pairs),
+        }
+    }
+
+    /// It is `None` if they are different entries, and neither is an unknown.
+    #[inline]
+    fn unify_unknown(&mut self, table: &Table, a: Ty, b: Ty) -> Option<bool>
+        requires first { IsResolved table.now self.old a }
+        requires second { IsResolved table.now self.old b }
+        requires slots { HasSlots table.now self.old }
+        requires has { HasBoth table.now a b }
+        ensures solutions {
+            IfSome result (λ succeeds. Narrows table.now self.old self.new succeeds (AreEqual a b))
+        }
+        ensures known {
+            OnNone result ((self.new ≡ self.old) × IsKnown table.now a × IsKnown table.now b)
+        }
+        ensures slots { HasSlots table.now self.new }
+    {
+        if a.index() == b.index() {
+            return Some(true);
+        }
+
+        // Of two unknowns, the later points to the earlier, which keeps chains short.
+        let first = unknown_at(table, a);
+        let second = unknown_at(table, b);
+        match first {
+            Some(x) => match second {
+                Some(y) if x == y => Some(true),
+                Some(y) if x < y => Some(self.solve(table, y, a)),
+                _ => Some(self.solve(table, x, b)),
+            },
+            None => match second {
+                Some(y) => Some(self.solve(table, y, a)),
+                None => None,
+            },
+        }
+    }
+
+    fn solve(&mut self, table: &Table, unknown: u32, ty: Ty) -> bool
+        requires open { IsOpen self.old unknown }
+        requires resolved { IsResolved table.now self.old ty }
+        requires other { as_unknown (node_at table.now ty).head ≢ Some unknown }
+        requires slots { HasSlots table.now self.old }
+        requires has { Has table.now ty }
+        ensures solutions {
+            Narrows table.now self.old self.new result (λ it. it.of_unknown unknown ≡ it.of_type ty)
+        }
+        ensures slots { HasSlots table.now self.new }
+    {
+        let mut met = 0;
+        if self.occurs_inside(table, unknown, ty, &mut met) {
+            return false;
+        }
+        self.measure_if(met >= LONG_SEARCH, table, ty);
+
+        let kind = self.kind(unknown);
+        self.set(unknown, kind, ty);
+        if self.restrict(table, ty, kind) {
+            return true;
+        }
+
+        // The error's message should show the unknown as it was.
+        self.open(unknown, kind);
+        false
+    }
+
+    /// Requires a type to be of this kind.
+    fn restrict(&mut self, table: &Table, ty: Ty, kind: UnknownKind) -> bool
+        requires resolved { IsResolved table.now self.old ty }
+        requires slots { HasSlots table.now self.old }
+        requires has { Has table.now ty }
+        ensures length { length self.new ≡ length self.old }
+        ensures solutions {
+            Narrows table.now self.old self.new result
+              (λ it. IsTrue (admits kind (head_of (it.of_type ty))))
+        }
+        ensures slots { HasSlots table.now self.new }
+    {
+        let Some(unknown) = unknown_at(table, ty) else {
+            return table.head_at(ty).is_error() || kind.admits(table.head_at(ty).without_binder());
+        };
+        let Some(both) = self.kind(unknown).meet(kind) else {
+            return false;
+        };
+        self.open(unknown, both);
+        true
+    }
+
+    fn occurs_inside(&self, table: &Table, unknown: u32, ty: Ty, met: &mut u32) -> bool
+        requires slots { HasSlots table.now self.now }
+        requires has { Has table.now ty }
+        ensures {
+            IsTrue result
+            → Always table.now self.now (λ it. size (it.of_unknown unknown) < size (it.of_type ty))
+        }
+    {
+        let None = unknown_at(table, ty) else {
+            return false;
+        };
+
+        if table.children_at(ty).is_empty() {
+            return false;
+        }
+
+        let mut walk = Preorder::over(table.children_at(ty));
+        let mut seen = Seen::new();
+        while let Some(part) = walk.next() {
+            let resolved = self.resolve(table, part);
+            if self.settled_size(resolved) > 0 || !seen.is_new(resolved) {
+                continue;
+            }
+            *met = met.saturating_add(1);
+            match unknown_at(table, resolved) {
+                Some(other) if other == unknown => return true,
+                Some(_) => {}
+                None => walk.enter(table.children_at(resolved)),
+            }
+        }
+        false
+    }
+
+    /// Whether any of these types is an open unknown, or has one.
+    pub(crate) fn any_has_open(&self, table: &Table, types: &[Ty]) -> bool
+        requires slots { HasSlots table.now self.now }
+        requires has { HasAll table.now types.now }
+    {
+        let (mut walk, mut seen) = (Preorder::over(types), Seen::new());
+        while let Some(written) = walk.next() {
+            let part = self.resolve(table, written);
+            if unknown_at(table, part).is_some() {
+                return true;
+            }
+            if self.settled_size(part) == 0 && seen.is_new(part) {
+                walk.enter(table.children_at(part));
+            }
+        }
+        false
+    }
+
+    /// It is 0 unless the type was measured and has no open unknown.
+    #[inline]
+    pub(crate) fn settled_size(&self, resolved: Ty) -> u32 {
+        match self.extents.get(resolved.index() as usize) {
+            Some(&Extent::Size(size)) => size,
+            _ => 0,
+        }
+    }
+
+    /// It is 0 unless the type was measured.
+    pub(crate) fn least_size(&self, resolved: Ty) -> u32 {
+        match self.extents.get(resolved.index() as usize) {
+            Some(&(Extent::Size(size) | Extent::Reaches(_, size))) => size,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    fn extent(&self, table: &Table, resolved: Ty) -> Extent
+        requires { Has table.now resolved }
+    {
+        if let Some(unknown) = unknown_at(table, resolved) {
+            return Extent::Reaches(unknown, 1);
+        }
+        match self.extents.get(resolved.index() as usize) {
+            Some(&Extent::Reaches(unknown, _))
+                if !matches!(self.slots.get(unknown as usize), Some(Slot::Open(_))) =>
+                Extent::Unmeasured,
+            Some(&extent) => extent,
+            None => Extent::Unmeasured,
+        }
+    }
+
+    #[inline]
+    fn measure_if(&mut self, is_large: bool, table: &Table, ty: Ty)
+        requires slots { HasSlots table.now self.old }
+        requires has { Has table.now ty }
+        ensures { self.new ≡ self.old }
+    {
+        if is_large {
+            self.measure(table, ty);
+        }
+    }
+
+    /// Lets later searches pass over the parts with no open unknown.
+    #[inline(never)]
+    pub(crate) fn measure(&mut self, table: &Table, ty: Ty)
+        requires slots { HasSlots table.now self.old }
+        requires has { Has table.now ty }
+        ensures { self.new ≡ self.old }
+    {
+        let resolved = self.resolve(table, ty);
+        if matches!(self.measure_shallow(table, resolved), Extent::Unmeasured) {
+            self.measure_deep(table, resolved);
+        }
+    }
+
+    /// Measures the entries that have children, with or without the witnesses by an impl or a rule,
+    /// until one is larger than this. What an unknown stands for is an entry too.
+    pub(crate) fn any_is_larger(&mut self, table: &Table, limit: u32, with_witnesses: bool) -> bool
+        requires { HasSlots table.now self.old }
+        ensures { self.new ≡ self.old }
+    {
+        if self.extents.len() < table.len() as usize {
+            self.extents
+                .resize(table.len() as usize, Extent::Unmeasured);
+        }
+        for index in 0..table.len() {
+            let ty = Ty::from_index(index);
+            let is_witness = table.head_at(ty).is_impl_or_rule();
+            if table.children_at(ty).is_empty() || (is_witness && !with_witnesses) {
+                continue;
+            }
+            if matches!(self.measure_shallow(table, ty), Extent::Unmeasured) {
+                self.measure_deep(table, ty);
+            }
+            if self.least_size(ty) > limit {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// It is `Unmeasured` if some child that has children has to be measured first.
+    #[inline(always)]
+    fn measure_shallow(&mut self, table: &Table, resolved: Ty) -> Extent
+        requires slots { HasSlots table.now self.old }
+        requires has { Has table.now resolved }
+        ensures { self.new ≡ self.old }
+    {
+        let known = self.extent(table, resolved);
+        if !matches!(known, Extent::Unmeasured) {
+            return known;
+        }
+
+        let mut whole = Extent::Size(1);
+        for &written in table.children_at(resolved) {
+            let child = self.resolve(table, written);
+            let mut extent = self.extent(table, child);
+            if matches!(extent, Extent::Unmeasured) {
+                if !table.children_at(child).is_empty() {
+                    return Extent::Unmeasured;
+                }
+                extent = Extent::Size(1);
+                self.note_extent(child, extent);
+            }
+            whole = whole.with_child(extent);
+        }
+        self.note_extent(resolved, whole);
+        whole
+    }
+
+    fn measure_deep(&mut self, table: &Table, ty: Ty)
+        requires slots { HasSlots table.now self.old }
+        requires has { Has table.now ty }
+        ensures { self.new ≡ self.old }
+    {
+        let mut walk = Postorder::new(ty);
+        'parts: loop {
+            match walk.step() {
+                Step::Enter(written) => {
+                    let part = self.resolve(table, written);
+                    match self.measure_shallow(table, part) {
+                        Extent::Unmeasured => walk.open(part, table.children_at(part)),
+                        extent => walk.finish(extent),
+                    }
+                }
+                Step::Leave(part) => {
+                    let extent = extent_above(walk.results());
+                    self.note_extent(part, extent);
+                    walk.finish(extent);
+                }
+                Step::Done => return,
+            }
+        }
+    }
+
+    fn note_extent(&mut self, ty: Ty, extent: Extent)
+        ensures { self.new ≡ self.old }
+    {
+        let index = ty.index() as usize;
+        if self.extents.len() <= index {
+            self.extents.resize(index + 1, Extent::Unmeasured);
+        }
+        self.extents[index] = extent;
+    }
+}
+
+fn extent_above(children: &[Extent]) -> Extent {
+    let mut whole = Extent::Size(1);
+    for &child in children {
+        whole = whole.with_child(child);
+    }
+    whole
+}
+
+/// Leaves the children to be unified, if the types have the same form. An error unifies with anything.
+fn pair_children(table: &Table, a: Ty, b: Ty, pairs: &mut Preorder<(Ty, Ty)>) -> bool
+    requires known { IsKnown table.now a × IsKnown table.now b }
+    requires has { HasBoth table.now a b × HasPairs table.now pairs.old }
+    ensures solutions {
+        (it : Solution)
+        → FitsTable it table.now
+        → (AreEqual a b it × AreAllEqual pairs.old it) ↔ (IsTrue result × AreAllEqual pairs.new it)
+    }
+    ensures has { HasPairs table.now pairs.new }
+{
+    if either_is_error(table, a, b) {
+        return true;
+    }
+    if !have_same_form(table, a, b) {
+        return false;
+    }
+    pairs.enter_pairs(table.children_at(a), table.children_at(b));
+    true
+}
+
+/// The unknown may be one that has been forgotten.
+#[inline]
+fn reopen(slots: &mut [Slot], unknown: u32, kind: UnknownKind)
+    ensures {
+        (other : _) (ty : Ty)
+        → slice_get slots.new other ≡ Some (Slot.Equal ty)
+        → (unknown ≢ other) × (slice_get slots.old other ≡ Some (Slot.Equal ty))
+    }
+{
+    if (unknown as usize) < slots.len() {
+        slots[unknown as usize] = Slot::Open(kind);
+    }
+}
+
+#[inline]
+pub(crate) fn unknown_at(table: &Table, ty: Ty) -> Option<u32>
+    requires { Has table.now ty }
+    ensures { result ≡ as_unknown (node_at table.now ty).head }
+{
+    table.head_at(ty).as_unknown()
+}
+
+pub(crate) fn either_is_error(table: &Table, a: Ty, b: Ty) -> bool
+    requires { HasBoth table.now a b }
+    ensures {
+        result ≡ (is_error (node_at table.now a).head || is_error (node_at table.now b).head)
+    }
+{
+    table.head_at(a).is_error() || table.head_at(b).is_error()
+}
+
+/// Whether two types have the same head, and as many children.
+pub(crate) fn have_same_form(table: &Table, a: Ty, b: Ty) -> bool
+    requires { HasBoth table.now a b }
+    ensures { IsTrue result ↔ HaveSameForm (node_at table.now a) (node_at table.now b) }
+{
+    table
+        .head_at(a)
+        .without_binder()
+        .is(table.head_at(b).without_binder())
+        && table.children_at(a).len() == table.children_at(b).len()
+}

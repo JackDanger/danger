@@ -1,0 +1,441 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Writing memory. Mid stores a word, and the bytes that the store keeps are the word's low bits, so
+-- a register that has those bits will do.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Reg as XReg, Size, Width
+from Rattle.mid.specs.Graph use Graph as MidGraph, Line
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.specs.Meaning use Effect, Regs as Words, effect, operand, write
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use Addr, BinOp, Inst as MidInst, Operand, Reg-Type as Reg
+from Rattle.selected.specs.Lemmas.Facts use Since
+from Rattle.selected.specs.Lemmas.Fit use op-Fit
+from Rattle.selected.specs.Lemmas.Folds use Names, operand_same
+from Rattle.selected.specs.Lemmas.Kit use Keeps, Runs-Fit, Runs-append, Runs-map, runs-op, stood
+from Rattle.selected.specs.Lemmas.Memory use
+    AddrNames, address_same, guard_drop, load-some, load_fact, load_shorter, store_gave, store_same
+from Rattle.selected.specs.Lemmas.Values use Commutes, bin-Commutes, cut-cut
+from Rattle.selected.specs.Selected use After, Becomes, Live, Moment, Runs
+from Rattle.wide_low.specs.Meaning use core, from_core
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Lemmas.Lending use writes_reads
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use AreBytes, Mem, load, perm_of, refill
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst, Regs
+from Rattle.x64.specs.Flags use Flags
+from Rattle.x64.specs.Meaning use exec_op, meaning as row
+from Rattle.x64.specs.Places use imm_val, imm_width
+use Rattle.x64.specs.State as X
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use alu_flags, alu_val
+from Rattle.x64.types use AluOp, Imm, Mem-Type as Address, Op-Type as Op, Rm
+from Rattle.x64_select_theory.specs.At use Choice, Past
+from Rattle.x64_select_theory.specs.Chip use chip
+from Rattle.x64_select_theory.specs.Lemmas.Loads use read-load
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Alu use Pairs, alu_answer, alu_low
+from Rattle.x64_theory.specs.Lemmas.Alu use alu_val-lt
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use mem, perform, read
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Processor use set_flags, set_mem, store
+from RattleLemmas.Proofs.Memory use allowed_at, allowed_of_each
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width as MirW, bits, bytes
+from RattleLemmas.Words use low_part, truncate
+from native.Bits use two-pow-pos
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub bind-some : (o : Option Core) → (o >>= λ c. some c) ≡ o
+bind-some none = refl
+bind-some (some c) = refl
+
+pub exec-store : (w : Width) (a : Address) (g : XReg) (c : Core)
+    → exec_op (Op.Store w a g) c ≡ (
+        store
+          (set_flags c c.flags)
+          (bytes (width w))
+          (X.address c.gpr a)
+          (low_part (width w) (c.gpr g.n)))
+unfolding perform row
+exec-store w a g c = bind-some _
+
+pub exec_store_imm : (a : Address) (i : Imm) (c : Core)
+    → exec_op (Op.StoreImm a i) c
+      ≡ store (set_flags c c.flags) (bytes (imm_width i)) (X.address c.gpr a) (imm_val i)
+unfolding perform row
+exec_store_imm a i c = bind-some _
+
+refilled : (m₁ m : Mem) (n a₁ a u v : ℕ)
+    → m₁ ≡ m
+    → a₁ ≡ a
+    → u % 256 ^ n ≡ v % 256 ^ n
+    → refill m₁ (store_bytes m₁.at n a₁ u) m₁.world ≡ refill m (store_bytes m.at n a v) m.world
+refilled m₁ m n a₁ a u v e f g =
+    subst₂
+      (λ (y : Mem) (b : ℕ).
+        refill y (store_bytes y.at n b u) y.world ≡ refill m (store_bytes m.at n a v) m.world)
+      (sym e) (sym f) (ap (λ (x : ℕ → ℕ). refill m x m.world) (store_same m.at n a u v g))
+
+ok_load : (m : Mem) (n a : ℕ)
+    → Passes (allowed can_read (perm_of m) n a)
+    → load m n a ≡ some (load_bytes m.at n a)
+unfolding load
+ok_load m n a h = rw (true_of_Passes (allowed can_read (perm_of m) n a) h)
+
+-- an operation on a place in memory: it reads u, and writes what the operation makes of it
+pub exec_update : {b : BinOp} {o : AluOp}
+    → Pairs b o
+    → (w : Width) (a : Address) (g : XReg) (c : Core) (u : ℕ)
+    → read c (mem a (bytes (width w))) ≡ some u
+    → exec_op (Op.AluTo o w (Rm.Mem a) g) c
+      ≡ store
+          (set_flags c
+            (alu_flags o 0 (width w) (low_part (width w) u) (low_part (width w) (c.gpr g.n))))
+          (bytes (width w))
+          (X.address c.gpr a)
+          (alu_answer o (width w) u (c.gpr g.n))
+unfolding perform row
+exec_update Pairs.adds w a g c u e = rw e (bind-some _)
+exec_update Pairs.subs w a g c u e = rw e (bind-some _)
+exec_update Pairs.ands w a g c u e = rw e (bind-some _)
+exec_update Pairs.ors w a g c u e = rw e (bind-some _)
+exec_update Pairs.xors w a g c u e = rw e (bind-some _)
+
+pub exec_update_imm : {b : BinOp} {o : AluOp}
+    → Pairs b o
+    → (a : Address) (i : Imm) (c : Core) (u : ℕ) → read c (mem a (bytes (imm_width i))) ≡ some u
+    → exec_op (Op.AluImm o (Rm.Mem a) i) c
+      ≡ store
+          (set_flags c (
+            alu_flags o 0
+              (imm_width i)
+              (low_part (imm_width i) u)
+              (low_part (imm_width i) (imm_val i))))
+          (bytes (imm_width i))
+          (X.address c.gpr a)
+          (alu_answer o (imm_width i) u (imm_val i))
+unfolding perform row
+exec_update_imm Pairs.adds a i c u e = rw e (bind-some _)
+exec_update_imm Pairs.subs a i c u e = rw e (bind-some _)
+exec_update_imm Pairs.ands a i c u e = rw e (bind-some _)
+exec_update_imm Pairs.ors a i c u e = rw e (bind-some _)
+exec_update_imm Pairs.xors a i c u e = rw e (bind-some _)
+
+-- memory that can be written can be read
+write_read : (m : Mem) (n a : ℕ)
+    → Passes (allowed can_write (perm_of m) n a)
+    → Passes (allowed can_read (perm_of m) n a)
+write_read m n a h =
+    allowed_of_each can_read (perm_of m) n a
+      λ k l. writes_reads _ (allowed_at can_write (perm_of m) n a h k l)
+
+mod _ (π : ℕ → Places) (G : MidGraph) (L : Graph) (κ : Choice) where
+  -- an operation that stores a word at a', in place of Mid's store. d is a register that is not
+  -- live after.
+  pub store-core :
+      (past : List Line) (live after : Live) (d : ℕ) (w : Width) (a : Addr) (v : Operand)
+      (a' : Address) (op : Op) (pre : List LowInst)
+      → ¬ (Passes (after d))
+      → ((r : ℕ) → Passes (after r) → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first. (e : Effect)
+          → effect area ρ m (MidInst.Store w a v) ≡ some e
+          → Runs pre t m λ t₁ m₁.
+            (m₁ ≡ m)
+            × Keeps κ after d t t₁
+            × (X.address t₁.gpr a' ≡ Mid.address area ρ a)
+            × (f : Flags) × (val : ℕ) × (exec_op op (core t₁ m₁)
+                ≡ store (set_flags (core t₁ m₁) f) (bytes (width w)) (X.address t₁.gpr a') val)
+            × (val % 256 ^ bytes (width w) ≡ operand ρ v % 256 ^ bytes (width w)))
+      → Becomes π G L κ past live (MidInst.Store w a v) (pre ++ [ Inst.Op op ]) after
+  unfolding effect Runs
+  store-core past live after d w a v a' op pre dead more prepared area ρ m t first p st e q =
+      let n = bytes (width w) in
+      let addr = Mid.address area ρ a in
+      let s =
+        store_gave m n addr (operand ρ v) e (guard_drop (ltb (addr + n) (2 ^ 64)) addr _ e q) in
+      let m'' = refill m (store_bytes m.at n addr (operand ρ v)) m.world in
+      let goal : Regs → Mem → Type 0 = After π G L κ after ρ area m (write m'') first in
+      subst
+        (λ (x : Effect). Runs (pre ++ [ Inst.Op op ]) t m (After π G L κ after ρ area m x first))
+        (sym s.1)
+        (Runs-append pre [ Inst.Op op ] t m goal (
+          Runs-map pre t m _ _
+            (λ t₁ m₁ h.
+              let u = h.0 in
+              let c₁ = set_flags (core t₁ m₁) u.3 in
+              let a₁ = X.address t₁.gpr a' in
+              let c₂ = set_mem c₁ (store_bytes m₁.at n a₁ u.4) in
+              let allow : Passes (allowed can_write (perm_of m₁) n a₁) =
+                subst₂ (λ (y : Mem) (b : ℕ). Passes (allowed can_write (perm_of y) n b)) (sym u.0)
+                  (sym u.2) s.0 in
+              let ran : exec_op op (core t₁ m₁) ≡ some c₂ =
+                u.5 ∙ rw (true_of_Passes (allowed can_write (perm_of m₁) n a₁) allow) refl in
+              let k = op-Fit chip op t₁ m₁ c₂ h.1 h.2 ran in
+              let keep : Keeps κ after d t (from_core t₁ c₂) = record {
+                general = u.1.general;
+                vector = u.1.vector;
+              } in
+              runs-op op [] t₁ m₁ goal c₂ ran
+                (refilled m₁ m n a₁ addr u.4 (operand ρ v) u.0 u.2 u.6,
+                  stood π G L κ d st k.0 k.1 keep dead more))
+            (Runs-Fit chip pre t m _ st.fit st.bytes (prepared area ρ m t first p st e q))))
+
+  -- ---- a word from a register, and a constant
+  pub Store-Line :
+      (past : List Line) (live after : Live) (d : ℕ) (w : Width) (a : Addr) (v : Operand)
+      (a' : Address) (g : XReg) (pre : List LowInst)
+      → ¬ (Passes (after d))
+      → ((r : ℕ) → Passes (after r) → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first. Runs pre t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps κ after d t t₁
+        × (X.address t₁.gpr a' ≡ Mid.address area ρ a)
+        × (low_part (width w) (t₁.gpr g.n) % 256 ^ bytes (width w)
+            ≡ operand ρ v % 256 ^ bytes (width w)))
+      → Becomes π G L κ past live (MidInst.Store w a v) (pre ++ [ Inst.Op (Op.Store w a' g) ]) after
+  Store-Line past live after d w a v a' g pre dead more prepared =
+      store-core past live after d w a v a' (Op.Store w a' g) pre dead more
+        λ area ρ m t first p st e q.
+          Runs-map pre t m _ _
+            (λ t₁ m₁ h. (h.0, h.1, h.2, t₁.flags, low_part (width w) (t₁.gpr g.n),
+              exec-store w a' g (core t₁ m₁), h.3))
+            (prepared area ρ m t first p st)
+
+  pub Store-imm_Line :
+      (past : List Line) (live after : Live) (d : ℕ) (w : Width) (a : Addr) (v : Operand)
+      (a' : Address) (i : Imm) (pre : List LowInst)
+      → imm_width i ≡ width w
+      → ¬ (Passes (after d))
+      → ((r : ℕ) → Passes (after r) → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first. Runs pre t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps κ after d t t₁
+        × (X.address t₁.gpr a' ≡ Mid.address area ρ a)
+        × (imm_val i % 256 ^ bytes (width w) ≡ operand ρ v % 256 ^ bytes (width w)))
+      → Becomes π G L κ past live
+          (MidInst.Store w a v)
+          (pre ++ [ Inst.Op (Op.StoreImm a' i) ])
+          after
+  Store-imm_Line past live after d w a v a' i pre iw dead more prepared =
+      store-core past live after d w a v a' (Op.StoreImm a' i) pre dead more
+        λ area ρ m t first p st e q.
+          Runs-map pre t m _ _
+            (λ t₁ m₁ h. (h.0, h.1, h.2, t₁.flags, imm_val i,
+              rw (← iw) (exec_store_imm a' i (core t₁ m₁)), h.3))
+            (prepared area ρ m t first p st)
+
+  -- ---- an operation on memory in place of a load, an operation and a store: the word to store is
+  -- what the operation makes of what memory holds now
+  pub update_Line : (past : List Line) (live after : Live) (d : ℕ) (b : BinOp) (o : AluOp)
+      → Pairs b o
+      → (w : Width) (a : Addr) (v : Operand) (a' : Address) (g : XReg) (pre : List LowInst)
+      → ¬ (Passes (after d))
+      → ((r : ℕ) → Passes (after r) → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first. Runs pre t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps κ after d t t₁
+        × (X.address t₁.gpr a' ≡ Mid.address area ρ a)
+        × (alu_answer o
+                (width w)
+                (load_bytes m₁.at (bytes (width w)) (Mid.address area ρ a))
+                (t₁.gpr g.n)
+              % 256 ^ bytes (width w)
+            ≡ operand ρ v % 256 ^ bytes (width w)))
+      → Becomes π G L κ past live
+          (MidInst.Store w a v)
+          (pre ++ [ Inst.Op (Op.AluTo o w (Rm.Mem a') g) ])
+          after
+  unfolding effect
+  update_Line past live after d b o k w a v a' g pre dead more prepared =
+      store-core past live after d w a v a' (Op.AluTo o w (Rm.Mem a') g) pre dead more
+        λ area ρ m t first p st e q.
+          let n = bytes (width w) in
+          let addr = Mid.address area ρ a in
+          let s =
+            store_gave m n addr (operand ρ v) e (guard_drop (ltb (addr + n) (2 ^ 64)) addr _ e q) in
+          Runs-map pre t m _ _
+            (λ t₁ m₁ h.
+              let u = load_bytes m₁.at n addr in
+              let readable : Passes (allowed can_read (perm_of m₁) n (X.address t₁.gpr a')) =
+                subst₂ (λ (y : Mem) (x : ℕ). Passes (allowed can_read (perm_of y) n x)) (sym h.0)
+                  (sym h.2) (write_read m n addr s.0) in
+              let at : read (core t₁ m₁) (mem a' n) ≡ some u =
+                read-load t₁ m₁ a' n
+                ∙ rw h.2 (
+                    ok_load m₁ n addr (
+                      subst (λ (x : ℕ). Passes (allowed can_read (perm_of m₁) n x)) h.2
+                        readable)) in
+              (h.0, h.1, h.2,
+                alu_flags o 0 (width w) (low_part (width w) u) (low_part (width w) (t₁.gpr g.n)),
+                alu_answer o (width w) u (t₁.gpr g.n), exec_update k w a' g (core t₁ m₁) u at, h.3))
+            (prepared area ρ m t first p st)
+
+  -- ---- the same with a constant
+  pub update_imm_Line : (past : List Line) (live after : Live) (d : ℕ) (b : BinOp) (o : AluOp)
+      → Pairs b o
+      → (w : Width) (a : Addr) (v : Operand) (a' : Address) (i : Imm) (pre : List LowInst)
+      → imm_width i ≡ width w
+      → ¬ (Passes (after d))
+      → ((r : ℕ) → Passes (after r) → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first. Runs pre t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps κ after d t t₁
+        × (X.address t₁.gpr a' ≡ Mid.address area ρ a)
+        × (alu_answer o
+                (width w)
+                (load_bytes m₁.at (bytes (width w)) (Mid.address area ρ a))
+                (imm_val i)
+              % 256 ^ bytes (width w)
+            ≡ operand ρ v % 256 ^ bytes (width w)))
+      → Becomes π G L κ past live
+          (MidInst.Store w a v)
+          (pre ++ [ Inst.Op (Op.AluImm o (Rm.Mem a') i) ])
+          after
+  unfolding effect
+  update_imm_Line past live after d b o k w a v a' i pre iw dead more prepared =
+      store-core past live after d w a v a' (Op.AluImm o (Rm.Mem a') i) pre dead more
+        λ area ρ m t first p st e q.
+          let n = bytes (width w) in
+          let addr = Mid.address area ρ a in
+          let s =
+            store_gave m n addr (operand ρ v) e (guard_drop (ltb (addr + n) (2 ^ 64)) addr _ e q) in
+          Runs-map pre t m _ _
+            (λ t₁ m₁ h.
+              let u = load_bytes m₁.at n addr in
+              let readable : Passes (allowed can_read (perm_of m₁) n addr) =
+                subst (λ (y : Mem). Passes (allowed can_read (perm_of y) n addr)) (sym h.0)
+                  (write_read m n addr s.0) in
+              let at : read (core t₁ m₁) (mem a' (bytes (imm_width i))) ≡ some u =
+                rw iw (read-load t₁ m₁ a' n ∙ rw h.2 (ok_load m₁ n addr readable)) in
+              (h.0, h.1, h.2,
+                alu_flags o 0 (imm_width i) (low_part (imm_width i) u)
+                  (low_part (imm_width i) (imm_val i)),
+                alu_answer o (width w) u (imm_val i),
+                subst
+                  (λ (y : MirW).
+                    exec_op (Op.AluImm o (Rm.Mem a') i) (core t₁ m₁)
+                    ≡ store
+                        (set_flags (core t₁ m₁) (
+                          alu_flags o 0 (imm_width i) (low_part (imm_width i) u)
+                            (low_part (imm_width i) (imm_val i))))
+                        (bytes y) (X.address t₁.gpr a') (alu_answer o y u (imm_val i)))
+                  iw (exec_update_imm k a' i (core t₁ m₁) u at),
+                h.3))
+            (prepared area ρ m t first p st)
+
+low_small :
+    (w : Width) (x : ℕ) → x < 2 ^ bits (width w) → low_part (width w) x ≡ truncate (width w) x
+low_small Width.W8 x h = refl
+low_small Width.W16 x h = refl
+low_small Width.W32 x h = refl
+low_small Width.W64 x h = sym (mod-eq_of_lt h)
+
+cut_twice : (w : Width) (x : ℕ) → truncate (width w) (truncate (width w) x) ≡ truncate (width w) x
+cut_twice Width.W8 x = omega
+cut_twice Width.W16 x = omega
+cut_twice Width.W32 x = omega
+cut_twice Width.W64 x = omega
+
+-- a result of the width replaces a word of the width
+answer_word : (o : AluOp) (w : Width) (u g : ℕ)
+    → u < 2 ^ bits (width w)
+    → alu_answer o (width w) u g
+      ≡ alu_val o 0 (width w) (low_part (width w) u) (low_part (width w) g)
+answer_word o Width.W8 u g h = omega
+answer_word o Width.W16 u g h = omega
+answer_word o Width.W32 u g h = refl
+answer_word o Width.W64 u g h = refl
+
+-- the bytes of a width are its bits
+bytes_bits : (w : Width) (x : ℕ) → x % 256 ^ bytes (width w) ≡ truncate (width w) x
+bytes_bits Width.W8 x = refl
+bytes_bits Width.W16 x = refl
+bytes_bits Width.W32 x = refl
+bytes_bits Width.W64 x = refl
+
+-- What the operation in memory stores, from what the load, the operation and the store in Mid came
+-- to. The operation found r, of which memory holds the low bits u, and y, of which g has the low
+-- bits. Lines between the operation and the store may have passed its word on, so x is known in its
+-- low bits alone.
+pub update_word : {b : BinOp} {o : AluOp}
+    → Pairs b o
+    → (s : Size) (w : Width) → bits (width w) ≤ bits (size s)
+    → (r u y x g : ℕ) → u ≡ truncate (width w) r
+    → low_part (width w) g ≡ truncate (width w) y
+    → truncate (width w) x
+      ≡ truncate (width w) (bin b (size s) (truncate (size s) r) (truncate (size s) y))
+    → alu_answer o (width w) u g % 256 ^ bytes (width w) ≡ x % 256 ^ bytes (width w)
+update_word {b} {o} k s w h r u y x g eu e z =
+    let cu = truncate (width w) r in
+    let cy = truncate (width w) y in
+    let n = bits (width w) in
+    let fits_u : cu < 2 ^ n = mod-lt r (two-pow-pos n) in
+    let right : x % 256 ^ bytes (width w) ≡ alu_val o 0 (width w) cu cy =
+      bytes_bits w x
+      ∙ z
+      ∙ alu_low k s w h (truncate (size s) r) (truncate (size s) y)
+          (mod-lt y (two-pow-pos (bits (size s))))
+      ∙ ap₂ (alu_val o 0 (width w)) (cut-cut s w h r) (cut-cut s w h y) in
+    let left : alu_answer o (width w) u g ≡ alu_val o 0 (width w) cu cy =
+      answer_word o w u g (subst (λ (q : ℕ). q < 2 ^ n) (sym eu) fits_u)
+      ∙ ap₂ (alu_val o 0 (width w)) (rw eu (low_small w cu fits_u ∙ cut_twice w r)) e in
+    rw left (bytes_bits w _ ∙ mod-eq_of_lt (alu_val-lt o 0 (width w) cu cy)) ∙ sym right
+
+-- the registers of an address or an operand
+abbrev pub Reads : Addr → Operand → ℕ → Type 0
+Reads a y q = AddrNames a q ⊎ Names y q
+
+-- The fold of a load, an operation and a store, from the state that the operation found, ρ₀ and m₀.
+-- There r held what a load of got bytes left, and memory, the address and y stand since.
+pub update_found : {area : ℕ} {b : BinOp} {o : AluOp} {past : List Line} {ρ ρ₀ : Words} {m m₀ : Mem}
+    → Pairs b o
+    → (s : Size) (w got : Width) (a : Addr) (r : Reg) (y : Operand) (k g x : ℕ)
+    → bits (width w) ≤ bits (size s)
+    → bytes (width got) ≡ bytes (width w) + k
+    → AreBytes m.at
+    → ¬ (AddrNames a r.id)
+    → Past area past ρ₀ m₀
+    → m ≡ m₀
+    → ((q : ℕ) → Reads a y q → ρ q ≡ ρ₀ q)
+    → Since (MidInst.Load got r a) r.id (AddrNames a) true past
+    → low_part (width w) g ≡ truncate (width w) (operand ρ y)
+    → truncate (width w) x
+      ≡ truncate
+          (width w)
+          (bin b (size s) (truncate (size s) (ρ₀ r.id)) (truncate (size s) (operand ρ₀ y)))
+    → alu_answer o (width w) (load_bytes m.at (bytes (width w)) (Mid.address area ρ a)) g
+        % 256 ^ bytes (width w)
+      ≡ x % 256 ^ bytes (width w)
+update_found {area} {b} {o} {past} {ρ} {ρ₀} {m} {m₀} pair s w got a r y k g x wide sized fit own p
+      same_m agree since eg ex =
+    let n = bytes (width w) in
+    let same_a : Mid.address area ρ a ≡ Mid.address area ρ₀ a =
+      sym (address_same a area ρ ρ₀ λ q h. sym (agree q (inl h))) in
+    let found = load_fact got r a own p since in
+    let there : load m (n + k) (Mid.address area ρ a) ≡ some (ρ₀ r.id) =
+      subst₂ (λ (y₁ : Mem) (z : ℕ). load y₁ (n + k) z ≡ some (ρ₀ r.id)) (sym same_m) (sym same_a)
+        (rw (← sized) found) in
+    let shorter = load_shorter m n k _ _ there fit in
+    let u_is : load_bytes m.at n (Mid.address area ρ a) ≡ truncate (width w) (ρ₀ r.id) =
+      load-some m n _ _ shorter ∙ bytes_bits w (ρ₀ r.id) in
+    let y_same : operand ρ y ≡ operand ρ₀ y = operand_same y ρ₀ ρ λ q h. agree q (inr h) in
+    update_word pair s w wide (ρ₀ r.id) _ (operand ρ₀ y) x g u_is
+      (eg ∙ ap (truncate (width w)) y_same) ex
+
+-- the word of an operation the other way round, for one that commutes: memory is its right operand
+pub right_operand : {b : BinOp}
+    → Commutes b
+    → (s : Size) (w : Width) (x p q : ℕ)
+    → truncate (width w) x ≡ truncate (width w) (bin b (size s) p q)
+    → truncate (width w) x ≡ truncate (width w) (bin b (size s) q p)
+right_operand k s w x p q e = e ∙ ap (truncate (width w)) (bin-Commutes k (size s) p q)

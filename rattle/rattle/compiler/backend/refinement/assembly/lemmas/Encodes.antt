@@ -1,0 +1,446 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Our bytes for an operation are the backend's for its instruction.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembler_theory.specs.Lemmas.Executes use is_below
+from Rattle.assembly_theory.specs.Lemmas.Numbers use Fits, by_sign, is_less, number-lt
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.assembly_theory.specs.Translation use
+    is_translated, to_alu, to_cond, to_constant, to_imm, to_inst, to_mem, to_reg, to_rm, to_xm,
+    with_index
+use Rattle.parts.specs.Forms as Parts
+use Rattle.parts.specs.Lay
+from Rattle.parts.specs.Lay use
+    fits8, high_bits, is_zero, lay_disp, lay_head, lay_mem, lay_rm, lay_vex, little, mode_of,
+    optionally, rm_numbers
+use Rattle.parts.specs.Spells as Spelling
+from Rattle.parts.specs.Spells use Encodable
+from Rattle.parts.specs.Table use Fit
+from Rattle.parts.types use Prefix as Prefixes-Prefix
+from Rattle.x64.specs.Valid use FitImm, RealMem, RealRm
+from RattleAssembly.Bytes use
+    Form, Place, Prefix, address_bytes, bit, bytes_of, direct, evex, exactly, extensions, fits,
+    index_number, indirect, legacy, load_constant, low_bytes, mode, no_prefix, offset_bytes,
+    operand_bytes, prefix_66, prefix_bytes, prefix_code, prefix_f2, prefix_f3, rex_bytes, vex
+from RattleAssembly.Forms use
+    binary_code, block_opcode, condition_code, constant_form, form_of, integer_opcode, is_address,
+    is_constant, is_index, is_source, place_of, scalar_form, vector_form, with_constant,
+    with_whole_constant
+from RattleAssembly.Operands use
+    Address, Operand, Width, imm, mem, reg, size_of, width32, width64, wrap
+from RattleAssembly.Operations use Operation, clear_high_halves, scalar, vector, wide
+use RattleAssembly.Scalar as S
+from RattleAssembly.State use Register, Size, bits, number, size16, size32, size64, size8
+use RattleAssembly.Vector as V
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use FitsSigned, of_bool, of_ℤ, to_ℤ, w32, w64, w8
+from native.Bits use two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-lt, mod-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub low_bytes-eq : (count n : ℕ) (rest : List ℕ) → little count n rest ≡ low_bytes count n ++ rest
+unfolding little
+low_bytes-eq zero _ _ = refl
+low_bytes-eq (suc count) n rest = ap (λ it. n % 256 ∷ it) (low_bytes-eq count (n / 256) rest)
+
+pub four_bytes :
+    (a b : ℕ) (rest : List ℕ) → a % 2 ^ 32 ≡ b % 2 ^ 32 → little 4 a rest ≡ low_bytes 4 b ++ rest
+four_bytes a b rest same =
+    let first : a % 256 ≡ b % 256 = omega in
+    let second : a / 256 % 256 ≡ b / 256 % 256 = omega in
+    let third : a / 256 / 256 % 256 ≡ b / 256 / 256 % 256 = omega in
+    let fourth : a / 256 / 256 / 256 % 256 ≡ b / 256 / 256 / 256 % 256 = omega in
+    low_bytes-eq 4 a rest ∙ λ j. first j ∷ second j ∷ third j ∷ fourth j ∷ rest
+
+-- How the backend sees a constant of 64 bits that fits in 32.
+record IsSigned (n : ℕ) (z : ℤ) : Type 0 where
+  in_range : FitsSigned w32 z
+  if_zero : is_zero z ≡ eqb n 0
+  if_small : fits8 z ≡ fits 8 64 n
+  one_byte : fits 8 64 n ≡ true → of_ℤ w8 z ≡ n % 256
+  four : of_ℤ w32 z % 2 ^ 32 ≡ n % 2 ^ 32
+
+is_signed : (n : ℕ) → n < 2 ^ 64 → fits 32 64 n ≡ true → IsSigned n (to_ℤ w64 n)
+is_signed n _first _second =
+    by_sign w64 n (IsSigned n)
+      (λ _low. record {
+        in_range = grind_qf;
+        if_zero = refl;
+        if_small = grind_qf;
+        one_byte = λ _small. grind_qf;
+        four = refl;
+      })
+      λ _high. record {
+        in_range = grind_qf;
+        if_zero = grind_qf;
+        if_small = grind_qf;
+        one_byte = λ _small. grind_qf;
+        four = grind_qf;
+      }
+
+offset_is_signed : (a : Address) → is_address a ≡ true → IsSigned a.offset (to_ℤ w64 a.offset)
+offset_is_signed a is_valid = is_signed a.offset (grind_qf only is_valid) (grind_qf only is_valid)
+
+-- ## Forms
+
+abbrev pub is_real : Place → Bool
+is_real (direct r) = ltb r 16
+is_real (indirect a) = is_address a
+
+offset-eq : (a : Address) (rest : List ℕ)
+    → is_address a ≡ true
+    → lay_disp (mode a) (to_ℤ w64 a.offset) rest ≡ offset_bytes a ++ rest
+unfolding lay_disp
+offset-eq a rest is_valid = by_mode _ _
+  where
+    by_mode : (is_none is_short : Bool)
+        → let m = cond is_none 0 (cond is_short 1 2) in
+          lay_disp m (to_ℤ w64 a.offset) rest ≡ low_bytes (m * m) a.offset ++ rest
+    by_mode true _ = refl
+    by_mode false true =
+        low_bytes-eq 1 _ rest ∙ ap (λ it. it ∷ rest) (omega (offset_is_signed a is_valid).four)
+    by_mode false false = four_bytes _ a.offset rest (offset_is_signed a is_valid).four
+
+operands-eq : (r : ℕ) (place : Place) (rest : List ℕ)
+    → is_real place ≡ true
+    → lay_rm r (to_rm place) rest ≡ operand_bytes r place ++ rest
+unfolding lay_rm
+operands-eq _ (direct _) _ _ = refl
+operands-eq r (indirect a) rest is_valid = by_index a.index
+  where
+    mode-eq : mode_of (number a.base) (to_ℤ w64 a.offset) ≡ mode a
+    mode-eq = rw ((offset_is_signed a is_valid).if_zero, (offset_is_signed a is_valid).if_small)
+
+    by_index : (index : Option (Register × Size))
+        → lay_mem r (with_index (to_reg a.base) index (to_ℤ w64 a.offset)) rest
+          ≡ (address_bytes (mode a) r (number a.base) index ++ offset_bytes a) ++ rest
+    by_index (some (_, size8)) = rw (mode-eq, offset-eq a rest is_valid)
+    by_index (some (_, _)) = rw (mode-eq, offset-eq a rest is_valid)
+    by_index none =
+        rw (mode-eq, offset-eq a rest is_valid)
+          (by_cases (eqb (number a.base % 8) 4) (λ it. rw it) λ it. rw it)
+
+extensions-eq :
+    (r : ℕ) (place : Place) → high_bits (rm_numbers r (to_rm place)) ≡ extensions r place
+extensions-eq _ (direct _) = omega
+extensions-eq r (indirect a) = by_index a.index
+  where
+    by_index : (index : Option (Register × Size))
+        → high_bits (Lay.mem_numbers r (with_index (to_reg a.base) index (to_ℤ w64 a.offset)))
+          ≡ r / 8 * 4 + index_number index / 8 * 2 + number a.base / 8
+    by_index none = refl
+    by_index (some _) = refl
+
+index_number-lt : (index : Option (Register × Size)) → index_number index < 16
+index_number-lt none = omega
+index_number-lt (some it) = number-lt it.0
+
+extensions-lt : (r : ℕ) (place : Place) → r < 16 → is_real place ≡ true → extensions r place < 8
+extensions-lt _ (direct _) _given is_valid = omega (is_less is_valid)
+extensions-lt _ (indirect a) _first _second = omega (number-lt a.base, index_number-lt a.index)
+
+abbrev pub to_prefix : Prefix → Prefixes-Prefix
+to_prefix no_prefix = Prefixes-Prefix.Bare
+to_prefix prefix_66 = Prefixes-Prefix.P66
+to_prefix prefix_f3 = Prefixes-Prefix.PF3
+to_prefix prefix_f2 = Prefixes-Prefix.PF2
+
+-- A form as the backend lays it out.
+abbrev pub laid : Form → List ℕ
+laid (legacy prefix needs_rex is_wide opcode r place constant) =
+    lay_head (to_prefix prefix) needs_rex is_wide (rm_numbers r (to_rm place)) opcode
+      (lay_rm r (to_rm place) constant)
+laid (vex prefix is_long is_wide opcode r second place constant) =
+    lay_vex (to_prefix prefix) is_wide (rm_numbers r (to_rm place)) second is_long (0xc000 + opcode)
+      (lay_rm r (to_rm place) constant)
+laid (load_constant is_wide r constant) =
+    lay_head Prefixes-Prefix.Bare false is_wide (0, 0, r) (0xb8 + r % 8) constant
+laid (exactly all) = all
+laid (evex _ _ _ _ _ _ _ _) = []
+
+abbrev pub is_form : Form → Bool
+is_form (legacy _ _ _ opcode _ place _) = ltb opcode 0x1000 && is_real place
+is_form (vex _ _ _ opcode r _ place _) = (ltb opcode 0x400 && ltb r 16) && is_real place
+is_form (evex _ _ _ _ _ _ _ _) = false
+is_form _ = true
+
+head-eq : (prefix : Prefix) (has_rex is_long : Bool) (rex last : ℕ) (rest : List ℕ)
+    → Lay.lay_prefix
+        (to_prefix prefix)
+        (optionally has_rex rex (optionally is_long 0x0f (last ∷ rest)))
+      ≡ prefix_bytes prefix ++ cond has_rex [ rex ] [] ++ cond is_long [ 0x0f ] [] ++ last ∷ rest
+head-eq no_prefix _ _ _ _ _ = grind_qf
+head-eq _ _ _ _ _ _ = grind_qf
+
+prefix_code-eq : (prefix : Prefix) → Lay.prefix_bits (to_prefix prefix) ≡ prefix_code prefix
+prefix_code-eq no_prefix = refl
+prefix_code-eq _ = refl
+
+bit-eq : (it : Bool) → of_bool it ≡ bit it
+bit-eq true = refl
+bit-eq false = refl
+
+pub laid-eq : (form : Form) → is_form form ≡ true → laid form ≡ bytes_of form
+unfolding lay_head lay_vex
+laid-eq (legacy prefix needs_rex is_wide opcode r place constant) is_valid =
+    let is_short : ltb 0x0fff opcode ≡ false = grind_qf only is_valid in
+    rw (operands-eq r place constant (grind_qf only is_valid), extensions-eq r place,
+        bit-eq is_wide, is_short)
+      let rex = bit is_wide * 8 + extensions r place in
+        head-eq prefix (needs_rex || ltb 0 rex) (ltb 255 opcode) (0x40 + rex) (opcode % 256)
+          (operand_bytes r place ++ constant)
+laid-eq (vex prefix is_long is_wide opcode r second place constant) is_valid =
+    let has_place : is_real place ≡ true = grind_qf only is_valid in
+    let small : opcode < 0x400 = grind_qf only is_valid in
+    let few = extensions-lt r place (grind_qf only is_valid) has_place in
+    let e = extensions r place in
+    let table : (0xc000 + opcode) / 256 % 32 ≡ opcode / 256 = omega in
+    let last : (0xc000 + opcode) % 256 ≡ opcode % 256 = omega in
+    let is_short : eqb ((7 - e) % 4) 3 ≡ eqb (e % 4) 0 = grind_qf only few in
+    let high : (7 - e) / 4 ≡ 1 - e / 4 = omega in
+    let sums : (first : ℕ)
+        → first + (15 - second) * 8 + bit is_long * 4 + prefix_code prefix
+          ≡ first + ((15 - second) * 8 + bit is_long * 4 + prefix_code prefix) =
+      λ _. omega in
+    rw (operands-eq r place constant has_place, extensions-eq r place, bit-eq is_wide,
+        bit-eq is_long, prefix_code-eq prefix, table, last, is_short, high,
+        sums ((1 - e / 4) * 128), sums (bit is_wide * 128))
+      (by_cases (eqb (opcode / 256) 1 && eqb (e % 4) 0 && not is_wide) (λ it. rw it) λ it. rw it)
+laid-eq (load_constant is_wide r constant) _given =
+    let is_short : ltb 0x0fff (0xb8 + r % 8) ≡ false = grind_qf in
+    let is_single : ltb 255 (0xb8 + r % 8) ≡ false = grind_qf in
+    let last : (0xb8 + r % 8) % 256 ≡ 0xb8 + r % 8 = omega in
+    let high : high_bits (0, 0, r) ≡ r / 8 = omega in
+    rw (is_short, is_single, last, high, bit-eq is_wide)
+      (by_cases (ltb 0 (bit is_wide * 8 + r / 8)) (λ it. rw it) λ it. rw it)
+laid-eq (exactly _) _ = refl
+laid-eq (evex _ _ _ _ _ _ _ _) never = absurd (cc only never)
+
+-- ## Operations
+
+is_number : (r : Register) → ltb (number r) 16 ≡ true
+is_number r = is_below (number-lt r)
+
+condition_code-lt : (c : S.Condition) → condition_code c < 16
+condition_code-lt S.below = omega
+condition_code-lt _ = omega
+
+binary_code-lt : (o : S.Binary) → binary_code o < 8
+binary_code-lt S.plus = omega
+binary_code-lt _ = omega
+
+integer_opcode-lt : (o : V.OnIntegers) (size : Size) → integer_opcode o size < 0x400
+integer_opcode-lt V.sum _ = grind_qf
+integer_opcode-lt _ _ = grind_qf
+
+block_opcode-lt : (o : V.InBlocks) → block_opcode o < 0x400
+block_opcode-lt V.look_up = omega
+block_opcode-lt _ = grind_qf
+
+scalar_is_form :
+    (it : S.Scalar) → is_translated (scalar it) ≡ true → is_form (scalar_form it) ≡ true
+scalar_is_form (S.move_if c _ _ _) _given = grind (number-lt, condition_code-lt c)
+scalar_is_form (S.set_if c _) _given = grind (number-lt, condition_code-lt c)
+scalar_is_form (S.binary o _ _ _) _given = grind (number-lt, binary_code-lt o)
+scalar_is_form (S.update o size8 _ _) _given = grind_qf (binary_code-lt o)
+scalar_is_form (S.update o _ _ _) _given = grind_qf (binary_code-lt o)
+scalar_is_form _ _given = grind number-lt
+
+vector_is_form :
+    (it : V.Vector) → is_translated (vector it) ≡ true → is_form (vector_form it) ≡ true
+vector_is_form (V.integers o size _ _ _ _) _given = grind_qf (integer_opcode-lt o size)
+vector_is_form (V.blocks o _ _ _ _) _given = grind_qf (block_opcode-lt o)
+vector_is_form _ _given = grind number-lt
+
+abbrev Spelled : Operation → Type 0
+Spelled it = Spelling.bytes_of (to_inst it) ≡ laid (form_of it)
+
+pub condition_code-eq : (c : S.Condition) → Parts.cond_code (to_cond c) ≡ condition_code c
+condition_code-eq S.below = refl
+condition_code-eq _ = refl
+
+binary_code-eq : (o : S.Binary) → Parts.alu_digit (to_alu o) ≡ binary_code o
+binary_code-eq S.plus = refl
+binary_code-eq _ = refl
+
+constant_spelled : (r : Register) (n : ℕ)
+    → Spelling.bytes_of (X.Inst.Op X.Coding.Plain (X.Op.Const (to_reg r) n))
+      ≡ laid (constant_form (number r) n)
+constant_spelled r n =
+    let is_short : leb n 0xffff_ffff ≡ ltb n (2 ^ 32) = grind_qf in
+    by_cases (ltb n (2 ^ 32)) (λ small. rw (is_short ∙ small, small, low_bytes-eq 4 n))
+      λ large.
+        let is_high : leb 0xffff_ffff_8000_0000 n ≡ fits 32 64 n = grind_qf in
+        by_cases (fits 32 64 n)
+          (λ high.
+            rw (is_short ∙ large, large, high, is_high ∙ high, four_bytes (n % 2 ^ 32) n [] omega))
+          λ wide. rw (is_short ∙ large, large, wide, is_high ∙ wide, low_bytes-eq 8 n)
+
+immediate_spelled : (o : S.Binary) (w : Width) (r : Register) (n : ℕ)
+    → Fits (size_of w) n
+    → fits 32 (bits (size_of w)) n ≡ true
+    → Spelling.bytes_of
+        (X.Inst.Op X.Coding.Plain (X.Op.AluImm (to_alu o) (X.Rm.Reg (to_reg r)) (to_imm w n)))
+      ≡ laid (with_constant w (binary_code o) (direct (number r)) n)
+immediate_spelled o width32 _ n _ _ =
+    rw (binary_code-eq o)
+      (by_cases (fits 8 32 n) (λ small. rw small) λ large. rw (large, low_bytes-eq 4 n))
+immediate_spelled o width64 _ n is_word is_short =
+    let it = is_signed n is_word is_short in
+    rw (binary_code-eq o, it.if_small)
+      (by_cases (fits 8 64 n) (λ small. rw (small, it.one_byte small))
+        λ large. rw (large, four_bytes _ n [] it.four))
+
+whole_spelled : (size : Size) (place : Place) (opcode code n : ℕ)
+    → is_constant size n ≡ true
+    → Lay.lay (Parts.with_imm opcode code (to_rm place) (to_constant size (wrap size n))) []
+      ≡ laid (with_whole_constant size opcode code place (wrap size n))
+whole_spelled size8 (direct _) _ _ _ _ = rw mod-mod
+whole_spelled size8 (indirect _) _ _ _ _ = rw mod-mod
+whole_spelled size16 _ _ _ n _ = rw (low_bytes-eq 2 (wrap size16 n))
+whole_spelled size32 _ _ _ n _ = rw (low_bytes-eq 4 (wrap size32 n))
+whole_spelled size64 _ _ _ n is_short =
+    rw (four_bytes _ (wrap size64 n) [] (is_signed (wrap size64 n) omega is_short).four)
+
+update_spelled : (size : Size) (o : S.Binary) (a : Address) (n : ℕ)
+    → is_constant size n ≡ true
+    → Spelled (scalar (S.update o size a (imm n)))
+update_spelled size8 o a n _ =
+    rw (binary_code-eq o) (whole_spelled size8 (indirect a) 0x80 _ n refl)
+update_spelled size64 o a n is_short =
+    let it = is_signed (wrap size64 n) omega is_short in
+    rw (binary_code-eq o, it.if_small)
+      (by_cases (fits 8 64 (wrap size64 n)) (λ small. rw (small, it.one_byte small))
+        λ large. rw large (whole_spelled size64 (indirect a) 0x80 _ n is_short))
+update_spelled size o a n _ = rw (binary_code-eq o) (
+    by_cases (fits 8 (bits size) (wrap size n)) (λ small. rw small)
+      λ large. rw large (whole_spelled size (indirect a) 0x80 _ n refl))
+
+product_spelled : (w : Width) (to : Register) (from : Operand) (n : ℕ)
+    → is_constant (size_of w) n ≡ true
+    → Spelled (scalar (S.multiply_constant w to from n))
+product_spelled width32 _ _ n _ =
+    let x = wrap size32 n in
+    let it : (fits8 (to_ℤ w32 x) ≡ fits 8 32 x)
+        × (fits 8 32 x ≡ true → of_ℤ w8 (to_ℤ w32 x) ≡ x % 256)
+        × (of_ℤ w32 (to_ℤ w32 x) ≡ x) =
+      by_sign w32 x
+        (λ z.
+          (fits8 z ≡ fits 8 32 x) × (fits 8 32 x ≡ true → of_ℤ w8 z ≡ x % 256) × (of_ℤ w32 z ≡ x))
+        (λ _low. grind_qf) λ _high. grind_qf in
+    rw it.0 (
+      by_cases (fits 8 32 x) (λ small. rw (small, it.1 small))
+        λ large. rw (large, it.2, low_bytes-eq 4 x))
+product_spelled width64 _ _ n is_short =
+    let x = wrap size64 n in
+    let it = is_signed x omega is_short in
+    rw it.if_small (
+      by_cases (fits 8 64 x) (λ small. rw (small, it.one_byte small))
+        λ large. rw (large, four_bytes _ x [] it.four))
+
+swap_laid : (is_wide : Bool) (r : ℕ)
+    → lay_head Prefixes-Prefix.Bare false is_wide (0, 0, r) (0x0fc8 + r % 8) []
+      ≡ rex_bytes false (bit is_wide * 8 + r / 8) ++ [ 0x0f, 0xc8 + r % 8 ]
+unfolding lay_head
+swap_laid is_wide r =
+    let is_short : ltb 0x0fff (0x0fc8 + r % 8) ≡ false = grind_qf in
+    let is_double : ltb 255 (0x0fc8 + r % 8) ≡ true = grind_qf in
+    let last : (0x0fc8 + r % 8) % 256 ≡ 0xc8 + r % 8 = omega in
+    let high : high_bits (0, 0, r) ≡ r / 8 = omega in
+    rw (is_short, is_double, last, high, bit-eq is_wide)
+      (by_cases (ltb 0 (bit is_wide * 8 + r / 8)) (λ it. rw it) λ it. rw it)
+
+scalar_spelled : (it : S.Scalar) → is_translated (scalar it) ≡ true → Spelled (scalar it)
+scalar_spelled (S.move size to (imm n)) _ = constant_spelled to (wrap size n)
+scalar_spelled (S.binary o w to (imm n)) is_valid =
+    immediate_spelled o w to _ (mod-lt n (two-pow-pos (bits (size_of w)))) is_valid
+scalar_spelled (S.binary S.plus _ _ _) _given = grind_qf
+scalar_spelled (S.move_if c _ _ _) _given = rw (condition_code-eq c) grind_qf
+scalar_spelled (S.set_if c _) _ = rw (condition_code-eq c)
+scalar_spelled (S.reverse_bytes width32 r) _ = swap_laid false (number r)
+scalar_spelled (S.reverse_bytes width64 r) _ = swap_laid true (number r)
+scalar_spelled (S.test_constant size from n) is_valid =
+    whole_spelled size (place_of from) 0xf6 0 n (grind_qf only is_valid)
+scalar_spelled (S.multiply_constant w to from n) is_valid =
+    product_spelled w to from n (grind_qf only is_valid)
+scalar_spelled (S.put_constant size a n) is_valid =
+    whole_spelled size (indirect a) 0xc6 0 n (grind_qf only is_valid)
+scalar_spelled (S.update o size a (imm n)) is_valid =
+    update_spelled size o a n (grind_qf only is_valid)
+scalar_spelled (S.update o _ _ (reg _)) _given = rw (binary_code-eq o) grind_qf
+scalar_spelled (S.update _ _ _ (mem _)) never = absurd (grind_qf only never)
+scalar_spelled _ _given = grind_qf
+
+integers_spelled : (o : V.OnIntegers) (size : Size) (length : V.Length) (to a : ℕ) (b : V.Source)
+    → ltb 0 (integer_opcode o size) ≡ true
+    → Spelled (vector (V.integers o size length to a b))
+integers_spelled V.sum _ _ _ _ _ _given = grind_qf
+integers_spelled _ _ _ _ _ _ _given = grind_qf
+
+vector_spelled : (it : V.Vector) → is_translated (vector it) ≡ true → Spelled (vector it)
+vector_spelled (V.integers o size length to a b) is_valid =
+    integers_spelled o size length to a b (grind_qf only is_valid)
+vector_spelled _ _given = grind_qf
+
+pub bytes_of-eq : (it : Operation)
+    → is_translated it ≡ true
+    → Spelling.bytes_of (to_inst it) ≡ bytes_of (form_of it)
+unfolding lay_vex
+bytes_of-eq (scalar it) is_valid =
+    scalar_spelled it is_valid ∙ laid-eq (scalar_form it) (scalar_is_form it is_valid)
+bytes_of-eq (vector it) is_valid =
+    vector_spelled it is_valid ∙ laid-eq (vector_form it) (vector_is_form it is_valid)
+bytes_of-eq (wide _) never = absurd (cc only never)
+bytes_of-eq clear_high_halves _ = refl
+
+-- ## The backend's conditions
+
+constant_fits :
+    (size : Size) (n : ℕ) → is_constant size n ≡ true → FitImm (to_constant size (wrap size n))
+constant_fits size64 n is_short = (is_signed (wrap size64 n) omega is_short).in_range
+constant_fits _ _ _ = omega
+
+pub is_fit : (it : Operation) → is_translated it ≡ true → Fit (to_inst it)
+is_fit (scalar (S.move size8 _ (imm _))) _given = omega
+is_fit (scalar (S.move _ _ (imm _))) _given = omega
+is_fit (scalar (S.binary _ width64 _ (imm n))) is_valid =
+    (is_signed (wrap size64 n) omega is_valid).in_range
+is_fit (scalar (S.test_constant size _ n)) is_valid = constant_fits size n (grind_qf only is_valid)
+is_fit (scalar (S.put_constant size _ n)) is_valid = constant_fits size n (grind_qf only is_valid)
+is_fit (scalar (S.update _ size _ (imm n))) is_valid = constant_fits size n (grind_qf only is_valid)
+is_fit (scalar (S.multiply_constant width64 _ _ n)) is_valid =
+    constant_fits size64 n (grind_qf only is_valid)
+is_fit (vector (V.copy _ _ _)) _given = grind_qf
+is_fit _ _given = grind_qf
+
+pub is_real_mem : (a : Address) → is_address a ≡ true → RealMem (to_mem a)
+is_real_mem a is_valid = by_index a.index (grind_qf only is_valid)
+  where
+    by_index : (index : Option (Register × Size))
+        → is_index index ≡ true
+        → RealMem (with_index (to_reg a.base) index (to_ℤ w64 a.offset))
+    by_index none _ = (number-lt a.base, (offset_is_signed a is_valid).in_range)
+    by_index (some it) is_other = (number-lt a.base, number-lt it.0,
+        λ same. grind_qf only (is_other, same), (offset_is_signed a is_valid).in_range)
+
+is_real_source : (from : V.Source) → is_source from ≡ true → RealRm (Parts.vector (to_xm from))
+is_real_source (V.vreg _) is_valid = is_less is_valid
+is_real_source (V.vaddress a) is_valid = is_real_mem a is_valid
+
+pub is_encodable : (it : Operation) → is_translated it ≡ true → Encodable (to_inst it)
+is_encodable (scalar (S.move _ to (imm _))) _given = grind_qf (number-lt to)
+is_encodable (scalar (S.binary S.plus _ _ _)) _given = grind (number-lt, is_real_mem)
+is_encodable (vector (V.integers V.sum _ _ _ _ b)) _given = grind (is_real_source b)
+is_encodable (vector (V.integers _ _ _ _ _ b)) _given = grind (is_real_source b)
+is_encodable (vector (V.blocks V.look_up _ _ _ b)) _given = grind (is_real_source b)
+is_encodable (vector (V.blocks _ _ _ _ b)) _given = grind (is_real_source b)
+is_encodable (vector (V.first_float _ _ _ _ b)) _given = grind (is_real_source b)
+is_encodable (vector _) _given = grind (number-lt, is_real_mem)
+is_encodable _ _given = grind (number-lt, is_real_mem)

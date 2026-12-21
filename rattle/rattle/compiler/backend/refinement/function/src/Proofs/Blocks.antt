@@ -1,0 +1,260 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each of MIR's memory operations does, in terms of looking up blocks.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌
+from RattleLanguage.Bytes use Bytes, from_offset, is_inside, overlap, overwrite, range
+from RattleLanguage.MemoryOp use free_stack, load, store
+from RattleLanguage.Options use any, repeat
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMemory.Memory use
+    Block, Memory, access, block_id, deallocate, is_stack, load_bytes, new_block, pages,
+    perform_memory, store_bytes, write_block
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done, impossible, require, ◌>>=◌, ◌>>◌
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub when_done : {A : Type 0} (P : A → Type 0) (result : Result A) {a : A}
+    → result ≡ done a
+    → IfDone result P
+    → P a
+when_done P _ went = subst (λ it. IfDone it P) went
+
+pub by_test : {Goal : Type 0} (test : Bool) → (test ≡ true → Goal) → (test ≡ false → Goal) → Goal
+by_test true holds _ = holds refl
+by_test false _ otherwise = otherwise refl
+
+pub by_equality : {Goal : Type 0} (a b : ℕ) → (a ≡ b → Goal) → (¬ (a ≡ b) → Goal) → Goal
+by_equality a b same different =
+    by_test (eqb a b) (λ test. same (grind_qf only test)) λ test. different (grind_qf only test)
+
+mod _ {A : Type 0} where
+  pub any_at : (test : A → Bool) (list : List A) (index : ℕ) (a : A)
+      → get_elem? list index ≡ some a
+      → test a ≡ true
+      → any test list ≡ true
+  any_at _ [] _ a found _ = absurd (none-ne-some a found)
+  any_at test (first ∷ rest) zero a found passes = grind_qf
+  any_at test (first ∷ rest) (suc index) a found passes =
+      grind_qf only (any_at test rest index a found passes)
+
+  pub any_found : (test : A → Bool) (list : List A)
+      → any test list ≡ true
+      → (index : ℕ) × (a : A) × (get_elem? list index ≡ some a) × (test a ≡ true)
+  any_found _ [] never = absurd (false≢true never)
+  any_found test (first ∷ rest) passes =
+      by_test (test first) (λ here. (0, first, refl, here))
+        λ not_here.
+          let later = any_found test rest (grind_qf only (passes, not_here)) in
+          (suc later.0, later.1, later.2, later.3)
+
+  get_set_same : (list : List A) (index : ℕ) (old new : A)
+      → get_elem? list index ≡ some old
+      → get_elem? (set list index new) index ≡ some new
+  get_set_same [] _ old _ found = absurd (none-ne-some old found)
+  get_set_same (_ ∷ _) zero _ _ _ = refl
+  get_set_same (_ ∷ rest) (suc index) old new found = get_set_same rest index old new found
+
+  get_set_other : (list : List A) (index other : ℕ) (new : A)
+      → ¬ (other ≡ index)
+      → get_elem? (set list index new) other ≡ get_elem? list other
+  get_set_other [] _ _ _ _ = refl
+  get_set_other (_ ∷ _) zero zero _ differs = absurd (differs refl)
+  get_set_other (_ ∷ _) zero (suc _) _ _ = refl
+  get_set_other (_ ∷ _) (suc _) zero _ _ = refl
+  get_set_other (_ ∷ rest) (suc index) (suc other) new differs =
+      get_set_other rest index other new λ same. differs (ap suc same)
+
+  get_last : (list : List A) (new : A) → get_elem? (list ++ [ new ]) (length list) ≡ some new
+  get_last [] _ = refl
+  get_last (_ ∷ rest) new = get_last rest new
+
+  get_before_last : (list : List A) (new : A) (other : ℕ)
+      → ¬ (other ≡ length list)
+      → get_elem? (list ++ [ new ]) other ≡ get_elem? list other
+  get_before_last [] _ zero differs = absurd (differs refl)
+  get_before_last [] _ (suc _) _ = refl
+  get_before_last (_ ∷ _) _ zero _ = refl
+  get_before_last (_ ∷ rest) new (suc other) differs =
+      get_before_last rest new other λ same. differs (ap suc same)
+
+  get_past : (list more : List A) → get_elem? list (length (list ++ more)) ≡ none
+  get_past [] _ = refl
+  get_past (_ ∷ rest) more = get_past rest more
+
+  get_repeated : (count : ℕ) (filler : A) (index : ℕ)
+      → (get_elem? (repeat count filler) index ≡ none)
+        ⊎ (get_elem? (repeat count filler) index ≡ some filler)
+  get_repeated zero _ _ = inl refl
+  get_repeated (suc _) _ zero = inr refl
+  get_repeated (suc count) filler (suc index) = get_repeated count filler index
+
+  get_padded : (list : List A) (count : ℕ) (filler : A) (index : ℕ)
+      → (get_elem? (list ++ repeat count filler) index ≡ get_elem? list index)
+        ⊎ ((get_elem? list index ≡ none)
+            × (get_elem? (list ++ repeat count filler) index ≡ some filler))
+  get_padded [] count filler index = elim (get_repeated count filler index) [
+    | inl past ↦ inl past
+    | inr inside ↦ inr (refl, inside)
+  ]
+  get_padded (_ ∷ _) _ _ zero = inl refl
+  get_padded (_ ∷ rest) count filler (suc index) = get_padded rest count filler index
+
+-- What stands for a block that another thread has made.
+abbrev pub unknown_block : Block
+unknown_block = record (new_block pages (range 0 0) λ _. uninit) { live = false }
+
+-- One block is made or replaced.
+pub record Changes (memory : Memory) (id : BlockId) (block : Block) (after : Memory) : Type 0 where
+  pub here : get_elem? after id ≡ some block
+  pub elsewhere : (other : BlockId)
+      → ¬ (other ≡ id)
+      → (get_elem? after other ≡ get_elem? memory other)
+        ⊎ ((get_elem? memory other ≡ none) × (get_elem? after other ≡ some unknown_block))
+
+pub set_changes : (memory : Memory) (id : BlockId) (old new : Block)
+    → get_elem? memory id ≡ some old
+    → Changes memory id new (set memory id new)
+set_changes memory id old new found = record {
+  here = get_set_same memory id old new found;
+  elsewhere = λ other differs. inl (get_set_other memory id other new differs);
+}
+
+pub append_changes : (memory : Memory) (skipped : ℕ) (new : Block)
+    → let padded = memory ++ repeat skipped unknown_block in
+      (get_elem? memory (length padded) ≡ none)
+      × Changes memory (length padded) new (padded ++ [ new ])
+append_changes memory skipped new =
+    let padded = memory ++ repeat skipped unknown_block in
+    (get_past memory (repeat skipped unknown_block),
+      record {
+        here = get_last padded new;
+        elsewhere = λ other differs.
+            let same = get_before_last padded new other differs in
+            elim (get_padded memory skipped unknown_block other) [
+              | inl old ↦ inl (same ∙ old)
+              | inr (missing, filler) ↦ inr (missing, same ∙ filler)
+            ];
+      })
+
+-- The pointer reaches these bytes of this block.
+abbrev pub PointsInto : Memory → Pointer → (size : ℕ) → BlockId × Block → Type 0
+PointsInto memory pointer size found =
+    (block_id pointer ≡ some found.0)
+    × (get_elem? memory found.0 ≡ some found.1)
+    × (found.1.live && is_inside (range pointer.address size) found.1.addresses ≡ true)
+    × (any (overlap (range pointer.address size)) found.1.holes ≡ false)
+
+mod _ (memory : Memory) (pointer : Pointer) (size : ℕ) where
+  access_reaches : IfDone (access memory pointer size) (PointsInto memory pointer size)
+  access_reaches = grind_qf
+
+  after_access : {A : Type 0} (next : BlockId × Block → Result A) (P : BlockId → Block → A → Type 0)
+      → ((id : BlockId) (block : Block) → IfDone (next (id, block)) (P id block))
+      → (first : Result (BlockId × Block)) → IfDone first (PointsInto memory pointer size)
+      → IfDone (first >>= next) λ a.
+        (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block) × P id block a
+  after_access {A} next P rest (done (id, block)) reaches =
+      finish (next (id, block)) (rest id block)
+    where
+      finish : (last : Result A)
+          → IfDone last (P id block)
+          → IfDone last λ a.
+            (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+            × P id block a
+      finish (done _) holds = (id, block, reaches, holds)
+      finish _ _ = tt
+  after_access _ _ _ _ _ = tt
+
+  when_aligned : {A : Type 0} (P : A → Type 0) (is_aligned is_empty : Bool) (empty rest : Result A)
+      → is_empty ≡ false
+      → IfDone rest P
+      → IfDone (require is_aligned >> cond is_empty empty rest) P
+  when_aligned _ false _ _ _ _ _ = tt
+  when_aligned _ true false _ _ _ holds = holds
+  when_aligned _ true true _ _ never _ = absurd (false≢true (sym never))
+
+  when_allowed : (is_allowed : Bool) (after : Memory)
+      → IfDone (require is_allowed >> done after) λ it. after ≡ it
+  when_allowed true _ = refl
+  when_allowed false _ = tt
+
+  pub load_reads : (align : ℕ) (loaded : Bytes)
+      → 0 < size
+      → load_bytes memory pointer size align ≡ done loaded
+      → (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+        × (overwrite (range 0 size) (from_offset pointer.address block.contents) (λ _. uninit)
+            ≡ loaded)
+  load_reads align loaded is_positive went =
+      let P : BlockId → Block → Bytes → Type 0 = λ _ block it.
+        overwrite (range 0 size) (from_offset pointer.address block.contents) (λ _. uninit) ≡ it in
+      let Q : Bytes → Type 0 = λ it.
+        (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+        × P id block it in
+      let next : BlockId × Block → Result Bytes = λ found.
+        done
+          (overwrite (range 0 size) (from_offset pointer.address found.1.contents) λ _. uninit) in
+      when_done Q (load_bytes memory pointer size align) went (
+        when_aligned Q (eqb (pointer.address % align) 0) (eqb size 0) (done λ _. uninit)
+          (access memory pointer size >>= next) (grind_qf only is_positive)
+          (after_access next P (λ _ _. refl) (access memory pointer size) access_reaches))
+
+  pub store_writes : (align : ℕ) (bytes : Bytes) (after : Memory)
+      → 0 < size
+      → store_bytes memory pointer size align bytes ≡ done after
+      → (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+        × (set memory id (record block {
+          contents = overwrite (range pointer.address size) bytes block.contents;
+        })
+            ≡ after)
+  store_writes align bytes after is_positive went =
+      let P : BlockId → Block → Memory → Type 0 = λ id block it.
+        set memory id
+          (record block { contents = overwrite (range pointer.address size) bytes block.contents })
+        ≡ it in
+      let Q : Memory → Type 0 = λ it.
+        (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+        × P id block it in
+      let next = write_block memory pointer size bytes in
+      when_done Q (store_bytes memory pointer size align bytes) went (
+        when_aligned Q (eqb (pointer.address % align) 0) (eqb size 0) (done memory)
+          (access memory pointer size >>= next) (grind_qf only is_positive)
+          (after_access next P (λ _ block. when_allowed block.writable _)
+            (access memory pointer size) access_reaches))
+
+  pub free_kills : (after : Memory)
+      → deallocate memory pointer size is_stack ≡ done after
+      → (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+        × (set memory id (record block { live = false }) ≡ after)
+  free_kills after went =
+      let P : BlockId → Block → Memory → Type 0 =
+        λ id block it. set memory id (record block { live = false }) ≡ it in
+      let Q : Memory → Type 0 = λ it.
+        (id : BlockId) × (block : Block) × PointsInto memory pointer size (id, block)
+        × P id block it in
+      when_done Q (deallocate memory pointer size is_stack) went (
+        after_access
+          (λ found.
+            require (eqb size found.1.addresses.size && is_stack found.1.kind)
+            >> done (set memory found.0 (record found.1 { live = false })))
+          P (λ _ block. when_allowed (eqb size block.addresses.size && is_stack block.kind) _)
+          (access memory pointer size) access_reaches)
+
+  pub load_is_possible :
+      (align : ℕ) → ¬ (perform_memory x86_64 (load pointer size align) tt memory ≡ impossible)
+  load_is_possible align never = grind_qf
+
+  pub store_is_possible : (align : ℕ) (bytes : Bytes)
+      → ¬ (perform_memory x86_64 (store pointer size align bytes) tt memory ≡ impossible)
+  store_is_possible align bytes never = grind_qf
+
+  pub free_is_possible : ¬ (perform_memory x86_64 (free_stack pointer size) tt memory ≡ impossible)
+  free_is_possible never = grind_qf

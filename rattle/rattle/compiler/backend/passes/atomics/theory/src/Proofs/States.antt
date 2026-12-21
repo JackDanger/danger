@@ -1,0 +1,345 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the one thread of the new program stands to that of the old.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Call, Op, Request, RequestAnswer, atomic, await_reply, on_world, plain
+from RattleDenotation.Platform use Event, OpenCall
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use any, without
+from RattleLanguage.Proofs.Information use AreBytes
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.Machine use
+    Outcome, State, Step, Steps, awaken, faulted, first_step, halted, halts, is_asleep, no_steps,
+    performs, running, schedules, violates, wakes_up
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use Sleeper, World, atomic_answer, written
+from RattleMemory.Memory use load_bytes
+from RattleMemory.Result use done
+from RattleMirOptimizer.Proofs.Refinement.Relation use Root, Same
+from RattleOneThread.Proofs.Alone use Alike, Faults, IsAlone, atomic_goes, with_sleepers
+from RattleOneThread.Proofs.Bytes use InBytes
+from RattleOneThread.Proofs.Following use
+    Closed, Follows, FollowsFrom, GivesBytes, InStep, Meanwhile, Pending, Site, WritesBytes,
+    atomically, both_choose, both_perform, both_return, commits, is_doomed, is_shared, loads,
+    source_faults
+from RattleOneThread.Proofs.Trees use follows_op
+from RattleTrees.Node use Arity, Choice, choose, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure, root
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub data Never : Type 1 where
+
+abbrev pub HoldsAt : World → Site → Bytes → Type 0
+HoldsAt world at bytes = load_bytes world.memory at.pointer at.size at.align ≡ done bytes
+
+none_left : (id : ℕ) (sleepers : List Sleeper)
+    → any
+        (λ (it : Sleeper). eqb it.thread id)
+        (without (λ (it : Sleeper). eqb it.thread id) sleepers)
+      ≡ false
+none_left _ [] = refl
+none_left id (first ∷ rest) = by_test _ refl (none_left id rest)
+  where
+    by_test : (test : Bool)
+        → eqb first.thread id ≡ test
+        → any
+            (λ (it : Sleeper). eqb it.thread id)
+            (without (λ (it : Sleeper). eqb it.thread id) rest)
+          ≡ false
+        → any
+            (λ (it : Sleeper). eqb it.thread id)
+            (cond test
+              (without (λ (it : Sleeper). eqb it.thread id) rest)
+              (first ∷ without (λ (it : Sleeper). eqb it.thread id) rest))
+          ≡ false
+    by_test true _ later = later
+    by_test false other later = rw (other, later)
+
+pub alike_awake : (id : ℕ) (new old : World) → Alike new old → Alike (awaken id new) (awaken id old)
+alike_awake id new old it = record {
+  memory = it.memory;
+  sleepers = λ i. without (λ (own : Sleeper). eqb own.thread id) (it.sleepers i);
+  trace = it.trace;
+  new_alone = with_sleepers new _ it.new_alone;
+  old_alone = with_sleepers old _ it.old_alone;
+}
+
+like_itself : (world : World) → IsAlone world → Alike world world
+like_itself _ alone = record {
+  memory = refl;
+  sleepers = refl;
+  trace = refl;
+  new_alone = alone;
+  old_alone = alone;
+}
+
+mod _ (source : Program) where
+  abbrev pub Goes : Computation → Computation → Type 1
+  Goes = Follows source.declarations.target Same
+
+  abbrev pub Relation : Type 1
+  Relation = Closed source.declarations.target (Same {A = Value})
+
+  pub goes_by : (by : Relation) (t s : Computation) → by.Related t s → Goes t s
+  goes_by by t s related = record { by = by; now = by.closed t s related }
+
+  pub data Callers : (new old : List Caller) → Type 1 where
+    no_callers : Callers [] []
+    next_caller : {new old : Caller} {news olds : List Caller}
+        → ((value : Value) → Goes (new value) (old value))
+        → Callers news olds
+        → Callers (new ∷ news) (old ∷ olds)
+
+  pub data Paired (world : World) : (new old : Thread) → Type 1 where
+    following : {n m : Root Value} {cs ds : List Caller}
+        → FollowsFrom source.declarations.target Same n m
+        → Callers cs ds
+        → Paired world (at_node n cs) (at_node m ds)
+    pending : {n m : Root Value} {cs ds : List Caller} (by : Relation) (at : Site) (old : Bytes)
+        → Pending source.declarations.target by.Related at old n m
+        → HoldsAt world at old
+        → Callers cs ds
+        → Paired world (at_node n cs) (at_node m ds)
+
+  pub data Similar : (new old : State) → Type 1 where
+    both_running : (t s : Thread) (new old : World)
+        → Paired old t s
+        → Alike new old
+        → InBytes new
+        → Similar (running [ t ] new) (running [ s ] old)
+    both_halted : (outcome : Outcome) (trace : List Event)
+        → Similar (halted outcome trace) (halted outcome trace)
+
+  -- After any operation, both only return.
+  pub then_returns : (o : (Op ⊕ Call).Operation) (result : (Op ⊕ Call).Answer o → Value)
+      → is_shared o ≡ true
+      → WritesBytes o
+      → FollowsFrom source.declarations.target Same
+          (op o λ answer. pure (result answer))
+          (op o λ answer. pure (result answer))
+  then_returns o result shared writes = record {
+    by = record {
+      Related = λ t s. (value : Value) × (root t ≡ ret value) × (root s ≡ ret value);
+      closed = λ t s (value, p, q).
+          coe 1 0
+            (i.
+              InStep source.declarations.target Same
+                (λ u v. (own : Value) × (root u ≡ ret own) × (root v ≡ ret own)) (p i) (q i))
+            (both_return value value refl);
+    };
+    now = both_perform o _ _ shared writes λ answer _. (result answer, root-node _, root-node _);
+  }
+
+  -- Both wait for the same reply.
+  pub both_await : (it : OpenCall) (t s : ℤ → Computation)
+      → ((answer : ℤ) → Goes (t answer) (s answer))
+      → FollowsFrom source.declarations.target Same
+          (op (inl (on_world (await_reply it))) t)
+          (op (inl (on_world (await_reply it))) s)
+  both_await it t s h =
+      subst
+        (λ (nodes : Root Value × Root Value).
+          FollowsFrom source.declarations.target Same nodes.0 nodes.1)
+        (λ i. (root-node (op (inl (on_world (await_reply it))) t) i,
+          root-node (op (inl (on_world (await_reply it))) s) i))
+        (follows_op (inl (on_world (await_reply it))) t s refl tt λ answer _. h answer)
+
+  abbrev pub NeverFaults : State → Type 0
+  NeverFaults state = (trace : List Event) → ¬ Steps source state (halted faulted trace)
+
+  pub safe_after : {a b : State} → Step source a b → NeverFaults a → NeverFaults b
+  safe_after step safe trace steps = safe trace (first_step step steps)
+
+  -- It is enough to fault once awake.
+  when_awake : (s : Thread) (world : World)
+      → IsAlone world
+      → ((later : World)
+          → later.memory ≡ world.memory
+          → IsAlone later
+          → is_asleep later 0 ≡ false
+          → ¬ NeverFaults (running [ s ] later))
+      → ¬ NeverFaults (running [ s ] world)
+  when_awake s world alone faults safe = by_test _ refl
+    where
+      by_test : (test : Bool) → is_asleep world 0 ≡ test → ⊥
+      by_test false awake = faults world refl alone awake safe
+      by_test true asleep =
+          faults (awaken 0 world) refl (with_sleepers world _ alone) (none_left 0 world.sleepers)
+            (safe_after (wakes_up [ s ] world 0 asleep) safe)
+
+  faults_awake : (ds : List Caller) (world : World)
+      → is_asleep world 0 ≡ false
+      → ¬ NeverFaults (running [ at_node fault ds ] world)
+  faults_awake ds world awake safe = safe world.trace (
+      first_step (schedules _ world 0 (at_node fault ds) refl awake (halts _ faulted refl))
+        (no_steps _))
+
+  faults_anyway :
+      (ds : List Caller) (world : World) → ¬ NeverFaults (running [ at_node fault ds ] world)
+  faults_anyway ds world safe = by_test _ refl
+    where
+      by_test : (test : Bool) → is_asleep world 0 ≡ test → ⊥
+      by_test false awake = faults_awake ds world awake safe
+      by_test true asleep =
+          faults_awake ds (awaken 0 world) (none_left 0 world.sleepers)
+            (safe_after (wakes_up [ at_node fault ds ] world 0 asleep) safe)
+
+  pub request_faults :
+      (request : Request) (next : RequestAnswer request → Computation) (ds : List Caller)
+      (world : World)
+      → is_asleep world 0 ≡ false
+      → Faults source.declarations.target request world
+      → ¬ NeverFaults (running [ at_node (op (inl (on_world request)) next) ds ] world)
+  request_faults request next ds world awake faults safe = safe world.trace (
+      first_step (schedules _ world 0 _ refl awake (violates request next ds faults.0 faults.1))
+        (no_steps _))
+
+  pub doomed :
+      (at : Site) (order : Ordering) (o : AtomicOp) (s : AtomicAnswer o → Computation) (old : Bytes)
+      (ds : List Caller) (world : World)
+      → root (s (atomic_answer o old)) ≡ fault
+      → HoldsAt world at old
+      → IsAlone world
+      → ¬ NeverFaults (running [ at_node (atomically at order o s) ds ] world)
+  doomed at order o s old ds world is_fault holds alone =
+      let request = atomic order o at.pointer at.size in
+      when_awake _ world alone λ later same still awake safe.
+        elim (atomic_goes source.declarations.target later later (like_itself later still) at order
+          o old
+          (subst (λ memory. load_bytes memory at.pointer at.size at.align ≡ done old) (sym same)
+            holds)) [
+              | inl faults ↦ request_faults request s ds later awake faults safe
+              | inr (choice, after, is_done, _, _) ↦ faults_anyway ds after (
+                  subst (λ n. NeverFaults (running [ at_node n ds ] after)) is_fault
+                    (safe_after
+                      (schedules _ later 0 _ refl awake
+                        (performs request s ds choice (atomic_answer o old) after is_done))
+                      safe))
+            ]
+
+  -- ## What the old thread looks like, by what the new one does next
+
+  abbrev pub site : (pointer : Pointer) (size align : ℕ)
+      → 0 < size
+      → (pointer.address % size ≡ 0 → pointer.address % align ≡ 0)
+      → Site
+  site pointer size align is_not_empty is_aligned = record {
+    pointer = pointer;
+    size = size;
+    align = align;
+    is_not_empty = is_not_empty;
+    is_aligned = is_aligned;
+  }
+
+  mod _ (world : World) (cs : List Caller) where
+    pub data Together (o : (Op ⊕ Call).Operation) (next : (Op ⊕ Call).Answer o → Computation)
+        : Thread → Type 1 where
+      together : (other : (Op ⊕ Call).Answer o → Computation) (ds : List Caller)
+          → is_shared o ≡ true
+          → WritesBytes o
+          → ((answer : (Op ⊕ Call).Answer o)
+              → GivesBytes o answer
+              → Goes (next answer) (other answer))
+          → Callers cs ds
+          → Together o next (at_node (op o other) ds)
+
+    pub data Loads (pointer : Pointer) (size align : ℕ) (next : Bytes → Computation)
+        : Thread → Type 1 where
+      loads_for :
+          (a : 0 < size) (b : pointer.address % size ≡ 0 → pointer.address % align ≡ 0)
+          (by : Relation) (order : Ordering) (o : AtomicOp) (other : AtomicAnswer o → Computation)
+          (ds : List Caller)
+          → ((old : Bytes)
+              → AreBytes old
+              → Meanwhile source.declarations.target by.Related
+                  (site pointer size align a b)
+                  old
+                  (next old)
+                  order o other)
+          → Callers cs ds
+          → Loads pointer size align next
+              (at_node (atomically (site pointer size align a b) order o other) ds)
+
+    pub data Stores (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+        (next : Unit {0} → Computation) : Thread → Type 1 where
+      stores_for :
+          (a : 0 < size) (b : pointer.address % size ≡ 0 → pointer.address % align ≡ 0)
+          (order : Ordering) (o : AtomicOp) (other : AtomicAnswer o → Computation)
+          (ds : List Caller) (old : Bytes)
+          → written source.declarations.target.endianness o size old ≡ some bytes
+          → AreBytes bytes
+          → HoldsAt world (site pointer size align a b) old
+          → Goes (next tt) (other (atomic_answer o old))
+          → Callers cs ds
+          → Stores pointer size align bytes next
+              (at_node (atomically (site pointer size align a b) order o other) ds)
+
+    abbrev pub Differs :
+        (o : (Op ⊕ Call).Operation) → ((Op ⊕ Call).Answer o → Computation) → Thread → Type 1
+    Differs (inl (on_world (plain (load pointer size align)))) next s =
+        Loads pointer size align next s
+    Differs (inl (on_world (plain (store pointer size align bytes)))) next s =
+        Stores pointer size align bytes next s
+    Differs _ _ _ = Never
+
+    pub data Chooses (arity : Arity) (next : Choice arity → Computation) : Thread → Type 1 where
+      chooses_too : (other : Choice arity → Computation) (ds : List Caller)
+          → ((choice : Choice arity) → Goes (next choice) (other choice))
+          → Callers cs ds
+          → Chooses arity next (at_node (choose arity other) ds)
+
+    pub data Returns (value : Value) : Thread → Type 1 where
+      returns_too : (ds : List Caller) → Callers cs ds → Returns value (at_node (ret value) ds)
+
+  abbrev pub Like : World → (new old : Thread) → Type 1
+  Like world (at_node (op o next) cs) s = Together world cs o next s ⊎ Differs world cs o next s
+  Like world (at_node (choose arity next) cs) s = Chooses world cs arity next s
+  Like world (at_node (ret value) cs) s = Returns world cs value s
+  Like _ (at_node fault _) _ = Never
+
+  mod _ (world : World) (alone : IsAlone world) where
+    like_in_step : (by : Relation) {n m : Root Value} {cs ds : List Caller}
+        → InStep source.declarations.target Same by.Related n m
+        → Callers cs ds
+        → NeverFaults (running [ at_node m ds ] world)
+        → Like world (at_node n cs) (at_node m ds)
+    like_in_step _ {ds} (source_faults _) _ safe = absurd (faults_anyway ds world safe)
+    like_in_step _ {cs} {ds} (both_return a _ same) callers _ =
+        subst (λ it. Returns world cs a (at_node (ret it) ds)) same (returns_too ds callers)
+    like_in_step by {ds} (both_choose _ _ s h) callers _ =
+        chooses_too s ds (λ choice. goes_by by _ _ (h choice)) callers
+    like_in_step by {ds} (both_perform _ _ s shared writes h) callers _ =
+        inl (together s ds shared writes (λ answer it. goes_by by _ _ (h answer it)) callers)
+    like_in_step by {ds} (loads at _ order o s _ h) callers _ =
+        inr (loads_for at.is_not_empty at.is_aligned by order o s ds h callers)
+
+    like_pending :
+        (by : Relation) (at : Site) (old : Bytes) {n m : Root Value} {cs ds : List Caller}
+        → Pending source.declarations.target by.Related at old n m
+        → HoldsAt world at old
+        → Callers cs ds
+        → NeverFaults (running [ at_node m ds ] world)
+        → Like world (at_node n cs) (at_node m ds)
+    like_pending by at old {ds} (commits order o _ _ s writes valid h) holds callers _ = inr (
+        stores_for at.is_not_empty at.is_aligned order o s ds old writes valid holds
+          (goes_by by _ _ h) callers)
+    like_pending _ at old {ds} (is_doomed _ order o s is_fault) holds _ safe =
+        absurd (doomed at order o s old ds world is_fault holds alone safe)
+
+    pub like :
+        {t s : Thread} → Paired world t s → NeverFaults (running [ s ] world) → Like world t s
+    like (following it callers) = like_in_step it.by it.now callers
+    like (pending by at old it holds callers) = like_pending by at old it holds callers

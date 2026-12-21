@@ -1,0 +1,141 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Propagation names only locals that the function has.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.mir.specs.Bodies use Body as Packed, body_of
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use after_statement
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Branches use with_arm
+from Rattle.mir_optimizer.specs.Propagating.Knowledge use room
+from Rattle.mir_optimizer.specs.Propagating.Propagation use
+    KeepsScope, StaysReady, arms_left, taken_by, taken_from
+from Rattle.mir_optimizer.specs.Traversal.Scoping use
+    IsAllowed, IsScoped, Lists, NamesOnly, StaysScoped, WholeNames, below
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsBranchOf, cond_branch, switch_branch
+from Rattle.mir_optimizer.specs.Traversal.Writing use
+    Closes, arm_bodies, keyed_bodies, optional, text
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateJoin use Join
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagatePropagator use Propagator
+from Rattle.mir_optimizer.types use walk-Branch as Branch, writer-Writer as Writer
+from RattleLanguage.Options use any, find, is_some
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Body, Local, Statement, skip
+from RattleLists.Cases use by_test
+from RattleLists.Tests use any-append
+from native.Bool use eqb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none as None, some as Some
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+mod _ (P : Local → Type 0) where
+  pub lists_nothing : Lists P []
+  lists_nothing _ never = absurd (cc only never)
+
+  pub lists_first : {all rest : List Local} {first : Local}
+      → all ≡ first ∷ rest
+      → Lists P all
+      → P first × Lists P rest
+  lists_first {first} same each =
+      (each first (grind_qf only same), λ x found. each x (grind_qf only (same, found)))
+
+  pub lists_joined :
+      (front back : List Local) → Lists P front → Lists P back → Lists P (front ++ back)
+  lists_joined front back first second x found =
+      by_test (any (eqb x) front) (first x)
+        λ other. second x (grind_qf only (found, other, any-append (eqb x) front back))
+
+  pub lists_dropped : (count : ℕ) (all : List Local) → Lists P all → Lists P (drop count all)
+  lists_dropped zero _ each = each
+  lists_dropped (suc _) [] each = each
+  lists_dropped (suc count) (_ ∷ rest) each = lists_dropped count rest (lists_first refl each).1
+
+  pub lists_taken : (count : ℕ) (all : List Local) → Lists P all → Lists P (take count all)
+  lists_taken zero _ _ = lists_nothing
+  lists_taken (suc _) [] each = each
+  lists_taken (suc count) (first ∷ rest) each =
+      let (holds, later) = lists_first refl each in
+      lists_joined [ first ] (take count rest)
+        (λ x found. let same : first ≡ x = grind_qf only found in subst P same holds)
+        (lists_taken count rest later)
+
+  pub joined_if : (is_reached : Bool) (join : Join) (value : _) (more : List Local)
+      → Lists P join.assigned
+      → Lists P more
+      → Lists P (with_arm is_reached join value more).assigned
+  joined_if true join _ more before added = lists_joined join.assigned more before added
+  joined_if false _ _ _ before _ = before
+
+  pub test_is_named : {it : Statement} {branch : Branch}
+      → IsBranchOf it branch
+      → NamesOnly P it
+      → IsAllowed P (operand_of branch.test)
+  test_is_named (cond_branch _ _ _) names = names.0.0
+  test_is_named (switch_branch _ _) names = names.0.0
+
+mod _ (P : Body → Type 0) where
+  abbrev InEach : List Arm → Type 0
+  InEach = All λ (it : Arm). P (body_of it.body)
+
+  either : (test : Bool) (first second : Body) → P first → P second → P (cond test first second)
+  either true _ _ holds _ = holds
+  either false _ _ _ holds = holds
+
+  of_taken_from : (first : Arm) (rest : List Arm) (bits : ℕ)
+      → InEach (first ∷ rest)
+      → P (taken_from first rest bits)
+  of_taken_from _ [] _ each = each.0
+  of_taken_from first (next ∷ rest) bits each =
+      either (is_some (find (eqb bits) first.keys)) _ _ each.0 (of_taken_from next rest bits each.1)
+
+  of_keyed : (it : Branch) (keyed : List Arm)
+      → All P (keyed_bodies keyed (optional it.otherwise []))
+      → InEach (arms_left (record it { on_true = None; keyed = keyed }))
+  of_keyed it (_ ∷ rest) each = (each.0, of_keyed it rest each.1)
+  of_keyed record { otherwise = Some _; .. } [] each = each
+  of_keyed record { otherwise = None; .. } [] _ = tt
+
+  of_arms : (it : Branch) → All P (arm_bodies it) → InEach (arms_left it)
+  of_arms record { test = test; on_true = Some body; keyed = keyed; otherwise = last } each =
+      (each.0,
+        of_keyed (record { test = test; on_true = None; keyed = keyed; otherwise = last }) keyed
+          each.1)
+  of_arms record { test = test; on_true = None; keyed = keyed; otherwise = last } each =
+      of_keyed (record { test = test; on_true = None; keyed = keyed; otherwise = last }) keyed each
+
+  of_taken_by : (arms : List Arm) (bits : ℕ) → P skip → InEach arms → P (taken_by arms bits)
+  of_taken_by [] _ nothing _ = nothing
+  of_taken_by (first ∷ rest) bits _ each = of_taken_from first rest bits each
+
+  pub of_taken :
+      (it : Branch) (bits : ℕ) → P skip → All P (arm_bodies it) → P (taken_by (arms_left it) bits)
+  of_taken it bits nothing each = of_taken_by (arms_left it) bits nothing (of_arms it each)
+
+pub ready_later : {a b c : Propagator} → StaysReady a b → StaysReady b c → StaysReady a c
+ready_later first second = record {
+  is_ready = second.is_ready;
+  same_room = second.same_room ∙ first.same_room;
+}
+
+pub keeps_later : {a b c : Propagator} (start middle end : Writer)
+    → KeepsScope a b start middle
+    → KeepsScope b c middle end
+    → KeepsScope a c start end
+keeps_later _ middle end first second = (ready_later first.0 second.0,
+    λ it. subst (StaysScoped middle end) first.0.same_room second.1 (first.1 it))
+
+-- What was written between opening a body and closing it.
+pub scoped_around :
+    (count : ℕ) (around : Body → Statement) (start opened ended end : Writer) (outer : Packed)
+    → (text opened ≡ skip) × (outer ≡ start.body)
+    → Closes ended end outer around
+    → StaysScoped opened ended count
+    → (IsScoped count (text ended) → WholeNames (below count) (around (text ended)))
+    → StaysScoped start end count
+scoped_around count around start _ ended _ _ (is_empty, is_outer) closes inside names before =
+    after_statement count (around (text ended)) (text start) (rw is_outer at closes)
+      (names (inside (rw is_empty tt))) before

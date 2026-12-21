@@ -1,0 +1,252 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR of the tests on weak memory. Each `main` runs two functions by `join`, and returns a `u32`.
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Queue.Mir.Core use is_overaligned, no_room_if
+from RattleContractsTests.Queue.Mir.Ids use allocate_id, drop_for_ptr_id, fn_trait, free_id, join_id
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, Generics, Impl, Intrinsic, Local, Place, Statement, Ty,
+    TypeDefinition, abort, acquire_release, add, addr, address_of, align_of, arm, atomic_load,
+    atomic_store, binary, bool, call, cast, compare_exchange, constant, construct, copy, eq, exit,
+    fence, fetch, field_of, function, impl_term, int, intrinsic, known, load, loop, lt, named,
+    non_null, otherwise, raw_pointer, return, seq_cst, size_of, skip, store, strict, swap, switch,
+    type_term, u32, u8, unit, unreachable, user_abort, usize, with_storage, wrapping, ◌⨾◌
+from RattleLanguageTests.Layouts use struct
+from RattleMachineTests.Build use at, fn, generic_fn, over, ◌≔◌
+from std.List use [], ◌∷◌
+
+abbrev pub small : Ty
+small = int u32
+
+-- A closure that only calls the function with this id. The impl has the same id.
+abbrev pub calls_function : ℕ → Impl
+calls_function id = record {
+  trait = fn_trait;
+  generics = over 0 [ type_term raw_pointer ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (id, []) ];
+}
+
+-- In each test `main` is 600, its two sides are 601 and 602, and its one struct is 600.
+abbrev pub both_sides : Generics
+both_sides =
+    over 0
+      [ type_term raw_pointer, impl_term drop_for_ptr_id [], impl_term 601 [], impl_term 602 [] ]
+
+abbrev pub join_on : (result pointer : Local) → Statement
+join_on result p =
+    call result (function join_id [ known 0, known 1, known 2, known 0, known 1, known 3 ])
+      [ copy p, copy p ]
+
+abbrev pub field : (pointer : Local) (index : ℕ) → Place
+field p = field_of (at p (named 600)) 0
+
+abbrev done : Body
+done = return (constant unit 0) ⨾ skip
+
+-- ---- A borrowed local: let mut x = 0; join(|| x = 1, || ()); x
+
+abbrev pub set_one : Function
+set_one = fn [ non_null ] unit [] λ x. store (at x small) (constant small 1) ⨾ done
+
+abbrev pub do_nothing : Function
+do_nothing = fn [ non_null ] unit [] λ _. done
+
+abbrev pub borrowing_main : Function
+borrowing_main =
+    generic_fn both_sides [] (int u8) [ non_null, small, unit, int u8 ] λ x result nothing status.
+      with_storage x small (
+        store (at x small) (constant small 0)
+        ⨾ join_on nothing x
+        ⨾ result ≔ load (at x small)
+        ⨾ status ≔ cast small (int u8) (copy result)
+        ⨾ return (copy status)
+        ⨾ skip)
+      ⨾ skip
+
+-- ---- Store buffering. The struct has two flags, and what each side read of the other's.
+
+abbrev pub board_definition : TypeDefinition
+board_definition = struct [ small, small, small, small ]
+
+abbrev pub raise_and_look : Function
+raise_and_look = fn [ non_null, non_null ] small [ small, unit ] λ mine theirs found nothing.
+    nothing ≔ intrinsic (atomic_store acquire_release small) [ copy mine, constant small 1 ]
+    ⨾ nothing ≔ intrinsic fence []
+    ⨾ found ≔ intrinsic (atomic_load acquire_release small) [ copy theirs ]
+    ⨾ return (copy found)
+    ⨾ skip
+
+abbrev pub write_and_look : (write look : Intrinsic) (old : Ty) → Function
+write_and_look write look old =
+    fn [ non_null, non_null ] small [ small, old ] λ mine theirs found ignored.
+      ignored ≔ intrinsic write [ copy mine, constant small 1 ]
+      ⨾ found ≔ intrinsic look [ copy theirs ]
+      ⨾ return (copy found)
+      ⨾ skip
+
+abbrev pub store_and_look : Function
+store_and_look = write_and_look (atomic_store seq_cst small) (atomic_load seq_cst small) unit
+
+abbrev pub swap_and_look : Function
+swap_and_look = write_and_look (swap seq_cst small) (atomic_load seq_cst small) small
+
+abbrev pub buffering_side : (mine theirs result : ℕ) → Function
+buffering_side i j k = fn [ non_null ] unit [ non_null, non_null, small ] λ board mine theirs found.
+    mine ≔ address_of (field board i)
+    ⨾ theirs ≔ address_of (field board j)
+    ⨾ call found (function 603 []) [ copy mine, copy theirs ]
+    ⨾ store (field board k) (copy found)
+    ⨾ done
+
+-- It returns the first side's result, or the second's if that isn't 1.
+abbrev pub buffering_main : Function
+buffering_main =
+    generic_fn both_sides [] (int u8) [ non_null, named 600, small, unit, int u8 ]
+      λ board zeros result nothing status.
+        with_storage board (named 600) (
+          zeros ≔ construct (named 600) 0
+              [ constant small 0, constant small 0, constant small 0, constant small 0 ]
+          ⨾ store (at board (named 600)) (copy zeros)
+          ⨾ join_on nothing board
+          ⨾ result ≔ load (field board 2)
+          ⨾ switch (copy result) (arm [ 1 ] skip (otherwise (result ≔ load (field board 3) ⨾ skip)))
+          ⨾ status ≔ cast small (int u8) (copy result)
+          ⨾ return (copy status)
+          ⨾ skip)
+        ⨾ skip
+
+-- ---- An `Arc<u32>`, which points to a count and a value
+
+abbrev pub counted_definition : TypeDefinition
+counted_definition = struct [ small, small ]
+
+abbrev pub arc_new : Function
+arc_new =
+    fn [ small ] non_null [ usize, raw_pointer, named 600, non_null, Ty.bool ]
+      λ value size raw inner arc test.
+        size ≔ align_of (named 600)
+        ⨾ test ≔ is_overaligned size
+        ⨾ no_room_if test
+        ⨾ size ≔ size_of (named 600)
+        ⨾ call raw (function allocate_id []) [ copy size ]
+        ⨾ inner ≔ construct (named 600) 0 [ constant small 1, copy value ]
+        ⨾ store (at raw (named 600)) (copy inner)
+        ⨾ arc ≔ address_of (at raw (named 600))
+        ⨾ return (copy arc)
+        ⨾ skip
+
+-- Adding first and aborting afterwards would let the count wrap for a moment.
+abbrev pub arc_clone : Function
+arc_clone =
+    fn [ non_null ] unit [ non_null, small, small, small, bool ] λ arc count old new found ok.
+      count ≔ address_of (field arc 0)
+      ⨾ loop (
+          old ≔ intrinsic (atomic_load acquire_release small) [ copy count ]
+          ⨾ ok ≔ binary lt small (copy old) (constant small 4294967295)
+          ⨾ Statement.cond (copy ok) skip (abort user_abort ⨾ skip)
+          ⨾ new ≔ binary (add strict) small (copy old) (constant small 1)
+          ⨾ found ≔ intrinsic (compare_exchange acquire_release small)
+              [ copy count, copy old, copy new ]
+          ⨾ ok ≔ binary eq small (copy found) (copy old)
+          ⨾ Statement.cond (copy ok) done skip
+          ⨾ skip)
+      ⨾ skip
+
+-- Reads the value and drops the handle. The last one frees the block.
+abbrev pub arc_take : Function
+arc_take =
+    fn [ non_null ] small [ small, non_null, small, raw_pointer, usize, unit ]
+      λ arc value count old raw size nothing.
+        value ≔ load (field arc 1)
+        ⨾ count ≔ address_of (field arc 0)
+        ⨾ old ≔ intrinsic (fetch (BinaryOp.add wrapping) acquire_release small)
+            [ copy count, constant small 4294967295 ]
+        ⨾ switch (copy old) (
+            arm [ 1 ]
+              (raw ≔ address_of (at arc (named 600))
+                ⨾ size ≔ size_of (named 600)
+                ⨾ call nothing (function free_id []) [ copy raw, copy size ]
+                ⨾ skip)
+              (otherwise skip))
+        ⨾ return (copy value)
+        ⨾ skip
+
+abbrev pub expect_seven : Function
+expect_seven = fn [ non_null ] unit [ small ] λ arc value.
+    call value (function 605 []) [ copy arc ]
+    ⨾ switch (copy value) (arm [ 7 ] done (otherwise (unreachable ⨾ skip)))
+    ⨾ skip
+
+abbrev pub counting_main : Function
+counting_main = generic_fn both_sides [] (int u8) [ non_null, unit ] λ arc nothing.
+    call arc (function 603 []) [ constant small 7 ]
+    ⨾ call nothing (function 604 []) [ copy arc ]
+    ⨾ join_on nothing arc
+    ⨾ return (constant (int u8) 1)
+    ⨾ skip
+
+-- ---- Helping. The struct has a flag, a slot for a request to set it, and the client's result.
+
+abbrev pub desk_definition : TypeDefinition
+desk_definition = struct [ small, raw_pointer, small ]
+
+-- Has another thread set the flag. It returns 1 if the flag was unset, and otherwise 2.
+abbrev pub test_and_set : Function
+test_and_set =
+    fn [ non_null ] small [ raw_pointer, non_null, small, unit ] λ desk reply slot answer nothing.
+      with_storage reply small (
+        store (at reply small) (constant small 0)
+        ⨾ slot ≔ address_of (field desk 1)
+        ⨾ nothing ≔ intrinsic (atomic_store acquire_release raw_pointer) [ copy slot, copy reply ]
+        ⨾ loop (
+            answer ≔ intrinsic (atomic_load acquire_release small) [ copy reply ]
+            ⨾ switch (copy answer) (arm [ 0 ] skip (otherwise (return (copy answer) ⨾ skip)))
+            ⨾ skip)
+        ⨾ skip)
+      ⨾ skip
+
+abbrev pub serve_one : Function
+serve_one =
+    fn [ non_null ] unit [ non_null, non_null, raw_pointer, usize, small, unit ]
+      λ desk flag slot reply address old nothing.
+        flag ≔ address_of (field desk 0)
+        ⨾ slot ≔ address_of (field desk 1)
+        ⨾ loop (
+            reply ≔ intrinsic (swap acquire_release raw_pointer)
+                [ copy slot, constant raw_pointer 0 ]
+            ⨾ address ≔ intrinsic addr [ copy reply ]
+            ⨾ switch (copy address) (arm [ 0 ] (exit 0 ⨾ skip) (otherwise skip))
+            ⨾ old ≔ intrinsic (swap acquire_release small) [ copy flag, constant small 1 ]
+            ⨾ switch (copy old) (
+                arm [ 0 ]
+                  (nothing ≔ intrinsic (atomic_store acquire_release small)
+                        [ copy reply, constant small 1 ]
+                    ⨾ done)
+                  (otherwise (
+                    nothing ≔ intrinsic (atomic_store acquire_release small)
+                        [ copy reply, constant small 2 ]
+                    ⨾ done)))
+            ⨾ skip)
+        ⨾ skip
+
+abbrev pub ask_once : Function
+ask_once = fn [ non_null ] unit [ small ] λ desk answer.
+    call answer (function 603 []) [ copy desk ] ⨾ store (field desk 2) (copy answer) ⨾ done
+
+abbrev pub helping_main : Function
+helping_main =
+    generic_fn both_sides [] (int u8) [ non_null, named 600, small, unit, int u8 ]
+      λ desk zeros result nothing status.
+        with_storage desk (named 600) (
+          zeros ≔ construct (named 600) 0
+              [ constant small 0, constant raw_pointer 0, constant small 0 ]
+          ⨾ store (at desk (named 600)) (copy zeros)
+          ⨾ join_on nothing desk
+          ⨾ result ≔ load (field desk 2)
+          ⨾ status ≔ cast small (int u8) (copy result)
+          ⨾ return (copy status)
+          ⨾ skip)
+        ⨾ skip

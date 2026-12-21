@@ -1,0 +1,599 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Expressions as places, and what may be done with each.
+
+mod indexing;
+mod uses;
+
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use OwesPlace, Settles };
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    Has, HasAny, HasExpr, HasRvalue, HasStep, HasTy, HasVariable, IsReady, Keeps, scope_count
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::draft::ScopeId;
+use crate::op::Rvalue;
+use crate::place::{Local, Part, Place, Step, Use};
+use crate::walk::task::Task;
+use crate::walk::tasks::{Tasks, then};
+use crate::walk::{Walk, unnamed};
+use crate::{Error, Flaw};
+use base::{SmallVec, Span};
+use typeck::{Expr, ExprKind, Variable};
+use types::{Access, Head, LangItem, Ty};
+
+/// The most that is about to be done with a place, which picks among `Deref` and its subtraits.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Need {
+    Read,
+    Write,
+    Move,
+}
+
+pub(crate) fn need_for(access: Access) -> Need {
+    match access {
+        Access::Shared => Need::Read,
+        Access::Unique | Access::Pinned => Need::Write,
+        Access::Owning | Access::OwningPinned => Need::Move,
+    }
+}
+
+impl<'a> Walk<'a> {
+    pub(crate) fn place(&mut self, todo: &mut Tasks<'a>, expr: Expr, need: Need)
+        requires known { IsReady self.old × HasExpr self.old expr }
+        requires todo { OwesPlace self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if let Some(place) = self.short_path(expr) {
+            return todo.give_place(self, place);
+        }
+        let (ty, span) = (self.tree.ty(expr), self.tree.span(expr));
+        if let Some(id) = self.static_at(expr, need) {
+            let pointer = if self.cx.types.find(id).is_some_and(|it| it.is_mutable_static()) {
+                self.cx.types.raw_pointer(true, ty)
+            } else {
+                self.cx.types.reference(Access::Shared, ty)
+            };
+            let place = self.behind(span, pointer, Rvalue::Static(id), ty);
+            return todo.give_place(self, place);
+        }
+        match self.tree.kind(expr) {
+            ExprKind::ThreadLocal(id) => {
+                let reference = self.cx.types.reference(Access::Shared, ty);
+                let place = self.behind(span, reference, Rvalue::ThreadLocal(id), ty);
+                todo.give_place(self, place);
+            }
+            ExprKind::Field(base, index) => {
+                then!(
+                    self,
+                    todo,
+                    [Task::PlaceForFields(base, need), Task::Field(index, ty)]
+                );
+            }
+            ExprKind::Deref(base) => {
+                let through = self.need_of_pointer(span, base, need);
+                then!(self, todo, [Task::Place(base, through), Task::Deref(ty)]);
+            }
+            ExprKind::Index(base, index) => {
+                if self.only_opens_boxes(base, need) && !self.is_quiet(index) {
+                    return self.index_first(todo, span, base, need, index, ty);
+                }
+                then!(
+                    self,
+                    todo,
+                    [
+                        Task::Place(base, need.min(Need::Write)),
+                        Task::Index(span, base, index, ty),
+                    ]
+                );
+            }
+            ExprKind::Elements(_) | ExprKind::Subslice(..) => self.slice_holder(todo, expr, need),
+            ExprKind::OverloadedDeref(base) => self.overloaded_deref(todo, expr, base, need),
+            ExprKind::OverloadedIndex(base, index) => {
+                let lang = if need == Need::Write {
+                    LangItem::IndexMut
+                } else {
+                    LangItem::Index
+                };
+                self.through_method(todo, expr, lang, need, base, Some(index));
+            }
+            _ => {
+                let scope = self.open.draft.scope_of_temporary(expr);
+                let place = self.open.draft.declare(scope, unnamed(span), ty);
+                then!(
+                    self,
+                    todo,
+                    [Task::Expr(Some(place), expr), Task::Temporary(scope, place)]
+                );
+            }
+        }
+    }
+
+    /// A long constant that is only read is its static.
+    #[inline]
+    fn static_at(&mut self, expr: Expr, need: Need) -> Option<base::ItemId>
+        requires known { IsReady self.old × HasExpr self.old expr }
+        ensures { Keeps self.old self.new }
+    {
+        match self.tree.kind(expr) {
+            ExprKind::Static(id) => Some(id),
+            ExprKind::Const(id, _) if need == Need::Read => self.cx.types.static_behind(id),
+            _ => None,
+        }
+    }
+
+    /// What a use of `*pointer` needs of the pointer.
+    fn need_of_pointer(&mut self, span: Span, pointer: Expr, need: Need) -> Need
+        requires known { IsReady self.old × HasExpr self.old pointer }
+        ensures { Keeps self.old self.new }
+    {
+        match self.cx.access(self.tree.ty(pointer)) {
+            None | Some(Access::Shared) if need == Need::Write => self.need_behind_pointer(
+                span, pointer,
+            ),
+            Some(access) => need.min(need_for(access)),
+            None => Need::Read,
+        }
+    }
+
+    /// One of this function's own.
+    pub(crate) fn variable(&mut self, variable: Variable) -> Place
+        requires known { IsReady self.old × HasVariable self.old variable }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        if let Some(place) = self.open.draft.variable(variable) {
+            return place;
+        }
+        let (local, ty) = self.local_for(variable);
+        self.cx.flaw(local.span, Flaw::UndeclaredVariable);
+        self.open.draft.add_variable(local, ty)
+    }
+
+    /// A write prefers `deref_mut` and `index_mut` even on the way to a pointer.
+    fn need_behind_pointer(&mut self, span: Span, pointer: Expr) -> Need
+        requires known { IsReady self.old × HasExpr self.old pointer }
+        ensures { Keeps self.old self.new }
+    {
+        let (mut has_mutable, mut has_shared) = (false, false);
+        let mut current = pointer;
+        loop {
+            let (base, is_mutable) = match self.tree.kind(current) {
+                ExprKind::Field(base, _) | ExprKind::Index(base, _) | ExprKind::Deref(base) => {
+                    (base, None)
+                }
+                ExprKind::OverloadedDeref(base) => (base, self.has_deref_mut(base)),
+                ExprKind::OverloadedIndex(base, index) => {
+                    (base, Some(self.has_index_mut(base, index)))
+                }
+                _ => break,
+            };
+            has_mutable |= is_mutable == Some(true);
+            has_shared |= is_mutable == Some(false);
+            current = base;
+        }
+
+        if has_mutable && has_shared {
+            self.cx.report(span, Error::PartlyMutablePath);
+        }
+        if has_mutable && !has_shared {
+            Need::Write
+        } else {
+            Need::Read
+        }
+    }
+
+    /// A box counts as neither, since its `*` is treated as built in.
+    fn has_deref_mut(&mut self, pointer: Expr) -> Option<bool>
+        requires known { IsReady self.old × HasExpr self.old pointer }
+        ensures { Keeps self.old self.new }
+    {
+        let ty = self.tree.ty(pointer);
+        if self.cx.witness(LangItem::DerefMove, ty).is_some() {
+            return None;
+        }
+        Some(self.cx.witness(LangItem::DerefMut, ty).is_some())
+    }
+
+    fn has_index_mut(&mut self, base: Expr, index: Expr) -> bool
+        requires known { IsReady self.old × HasExpr self.old base × HasExpr self.old index }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(trait_id) = self.cx.types.lang(LangItem::IndexMut)
+            && let Some(method) = self.cx.method_of(self.tree.span(base), trait_id)
+        {
+            let (self_ty, other) = (self.tree.ty(base), Some(self.tree.ty(index)));
+            return self
+                .cx
+                .method_arguments(method.id, self_ty, other)
+                .is_some();
+        }
+        false
+    }
+
+    /// What patterns are matched against. A closure's use of it counts from this offset.
+    pub(crate) fn subject_place(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        expr: Expr,
+        need: Need,
+        used_at: u32,
+    )
+        requires known { IsReady self.old × HasExpr self.old expr }
+        requires todo { OwesPlace self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if let Some(place) = self.path_used_at(expr, used_at) {
+            return todo.give_place(self, place);
+        }
+        if used_at == u32::MAX && self.first_box(expr).is_some() {
+            let place = self.stand_in(expr);
+            return todo.give_place(self, place);
+        }
+        if used_at == u32::MAX && !self.checks_at_run_time() && self.is_array_element(expr) {
+            let span = self.tree.span(expr);
+            return then!(self, todo, after self.place(todo, expr, need), [Task::CheckIndex(span)]);
+        }
+        self.place_for_fields(todo, expr, need);
+    }
+
+    fn is_array_element(&self, expr: Expr) -> bool
+        requires known { IsReady self.now × HasExpr self.now expr }
+    {
+        matches!(self.tree.kind(expr), ExprKind::Index(base, _) if self.cx.types.head(self.tree.ty(base)) == Head::Array)
+    }
+
+    /// Patterns that read nothing open no box, and so capture none. They get a place that is never declared.
+    fn stand_in(&mut self, expr: Expr) -> Place
+        requires known { IsReady self.old × HasExpr self.old expr }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let (ty, span) = (self.tree.ty(expr), self.tree.span(expr));
+        let reference = self.cx.types.reference(Access::Shared, ty);
+        let pointer = self.open.draft.add_variable(unnamed(span), reference);
+        self.step(pointer, Step::Deref, ty)
+    }
+
+    fn path_used_at(&mut self, expr: Expr, offset: u32) -> Option<Place>
+        requires known { IsReady self.old × HasExpr self.old expr }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasAny self.new result }
+    {
+        let (start, parts) = self.parts_taken(expr, false);
+        let ExprKind::Variable(variable) = self.tree.kind(start) else {
+            return None;
+        };
+        let whole = self.mention(variable, offset);
+        Some(self.back_along(whole, parts.as_slice()))
+    }
+
+    /// What `place` gives for a read, if finding it runs no code.
+    pub(crate) fn path_place(&mut self, expr: Expr) -> Option<Place>
+        requires known { IsReady self.old × HasExpr self.old expr }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasAny self.new result }
+    {
+        let (start, parts) = self.parts_taken(expr, true);
+        let ExprKind::Variable(variable) = self.tree.kind(start) else {
+            return None;
+        };
+        let whole = self.mention(variable, self.tree.span(start).start());
+        Some(self.back_along(whole, parts.as_slice()))
+    }
+
+    /// Splits `a.b.c` into `a` and the parts that are taken from it, the last one first.
+    fn parts_taken(&self, expr: Expr, follows_pointers: bool) -> (Expr, SmallVec<(Part, Ty)>)
+        requires known { IsReady self.now × HasExpr self.now expr }
+        ensures typed { HasExpr self.now result.0 × All (λ it. HasTy self.now it.1) result.1 }
+    {
+        let mut parts = SmallVec::new();
+        let mut current = expr;
+        loop {
+            let (base, part) = match self.tree.kind(current) {
+                ExprKind::Field(base, index) => (base, Part::Field { variant: 0, index }),
+                ExprKind::Deref(base) if follows_pointers => (base, Part::Deref),
+                _ => return (current, parts),
+            };
+            parts.push((part, self.tree.ty(current)));
+            current = base;
+        }
+    }
+
+    fn back_along(&mut self, whole: Place, parts: &[(Part, Ty)]) -> Place
+        requires whole { Has self.old whole }
+        requires known { IsReady self.old × All (λ it. HasTy self.old it.1) parts.now }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let mut place = whole;
+        for &part in parts.iter().rev() {
+            place = self.along(place, &[part]);
+        }
+        place
+    }
+
+    /// Its own variable, or one that it captures.
+    pub(crate) fn mention(&mut self, variable: Variable, written_at: u32) -> Place
+        requires known { IsReady self.old × HasVariable self.old variable }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let place = self.find_variable(variable, written_at);
+        self.close_boxes_in(place);
+        place
+    }
+
+    /// Like `mention`, but leaves its boxes open.
+    pub(crate) fn find_variable(&mut self, variable: Variable, written_at: u32) -> Place
+        requires known { IsReady self.old × HasVariable self.old variable }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        if let Some(place) = self.open.draft.variable(variable) {
+            return place;
+        }
+        let (local, ty) = self.local_for(variable);
+        self.mention_outer(variable, local, ty, written_at)
+    }
+
+    pub(crate) fn mention_outer(
+        &mut self,
+        variable: Variable,
+        local: Local,
+        ty: Ty,
+        written_at: u32,
+    ) -> Place
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let offset = if written_at == u32::MAX {
+            written_at
+        } else {
+            written_at.wrapping_add(self.open.shift)
+        };
+        self.open.draft.capture(variable, local, ty, offset)
+    }
+
+    pub(crate) fn along(&mut self, whole: Place, path: &[(Part, Ty)]) -> Place
+        requires whole { Has self.old whole }
+        requires known { IsReady self.old × All (λ it. HasTy self.old it.1) path.now }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let mut place = whole;
+        for &(part, ty) in path {
+            place = match part {
+                Part::Deref => self.step(place, Step::Deref, ty),
+                Part::Field { variant, index } => self.field(place, variant, index, ty),
+            };
+        }
+        place
+    }
+
+    pub(crate) fn local_for(&self, variable: Variable) -> (Local, Ty)
+        requires known { HasVariable self.now variable × IsReady self.now }
+        ensures typed { HasTy self.now result.1 }
+    {
+        let declared = self.tree.variable(variable);
+        (
+            Local {
+                name: declared.name(),
+                span: declared.name(),
+                is_mutable: declared.is_mutable(),
+            },
+            declared.ty(),
+        )
+    }
+
+    pub(crate) fn contents(&mut self, pointer: Place) -> Place
+        requires pointer { Has self.old pointer }
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        self.step(pointer, Step::Deref, self.cx.types.unit())
+    }
+
+    pub(crate) fn field(&mut self, whole: Place, variant: u32, index: u32, ty: Ty) -> Place
+        requires whole { Has self.old whole }
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let whole_ty = self.ty_of(whole);
+        let step = if self.cx.is_union(whole_ty) {
+            Step::Payload {
+                variant: index,
+                index: 0,
+            }
+        } else if self.cx.is_dropped_whole(whole_ty) {
+            Step::Payload { variant, index }
+        } else {
+            Step::Field(index)
+        };
+        self.step(whole, step, ty)
+    }
+
+    #[inline(always)]
+    pub(crate) fn step(&mut self, parent: Place, step: Step, ty: Ty) -> Place
+        requires parent { Has self.old parent }
+        requires step { HasStep self.old step }
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        if let Some(place) = self.open.draft.places().find(parent, step) {
+            return place;
+        }
+        self.new_step(parent, step, ty)
+    }
+
+    pub(crate) fn new_step(&mut self, parent: Place, step: Step, ty: Ty) -> Place
+        requires parent { Has self.old parent }
+        requires step { HasStep self.old step }
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let place = self.open.draft.add_child(parent, step, ty);
+        if self.stays_pinned(parent, step) {
+            self.open.draft.mark(place, Use::Pinned);
+        }
+        place
+    }
+
+    /// The first box on the way to a place, if opening boxes is all the code that finding it runs.
+    pub(crate) fn first_box(&mut self, expr: Expr) -> Option<Expr>
+        requires known { IsReady self.old × HasExpr self.old expr }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { IfSome result (HasExpr self.old) }
+    {
+        let mut current = expr;
+        loop {
+            current = match self.tree.kind(current) {
+                ExprKind::OverloadedDeref(base) => {
+                    if self.has_deref_mut(base).is_some() {
+                        return None;
+                    }
+                    if self.is_path(base) {
+                        return Some(base);
+                    }
+                    base
+                }
+                ExprKind::Field(base, _) | ExprKind::Deref(base) => base,
+                _ => return None,
+            };
+        }
+    }
+
+    /// Whether finding a place runs no code.
+    fn is_path(&self, expr: Expr) -> bool
+        requires known { IsReady self.now × HasExpr self.now expr }
+    {
+        let mut kind = self.tree.kind(expr);
+        while let ExprKind::Field(base, _) | ExprKind::Deref(base) = kind {
+            kind = self.tree.kind(base);
+        }
+        matches!(kind, ExprKind::Variable(_))
+    }
+
+    pub(crate) fn behind(&mut self, span: Span, pointer_ty: Ty, pointer: Rvalue, ty: Ty) -> Place
+        requires pointer { HasRvalue self.old pointer }
+        requires known { IsReady self.old × HasTy self.old pointer_ty × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let holder = self.temporary(span, pointer_ty);
+        self.assign(span, holder, pointer);
+        self.pending(holder);
+        self.step(holder, Step::Deref, ty)
+    }
+
+    fn overloaded_deref(&mut self, todo: &mut Tasks<'a>, expr: Expr, base: Expr, need: Need)
+        requires known { IsReady self.old × HasExpr self.old expr × HasExpr self.old base }
+        requires todo { OwesPlace self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if let Some(content) = self.content_of(base) {
+            return todo.give_place(self, content);
+        }
+
+        let (ty, span) = (self.tree.ty(expr), self.tree.span(expr));
+        if self.takes_content(need, ty, span)
+            && self
+                .cx
+                .witness(LangItem::DerefMove, self.tree.ty(base))
+                .is_some()
+        {
+            let scope = self.open.draft.keeper();
+            let content = self.open.draft.declare(scope, unnamed(span), ty);
+            return then!(
+                self,
+                todo,
+                after self.call_method(todo, span, content, LangItem::DerefMove, base, None),
+                [Task::Unboxed(scope, content, base)]
+            );
+        }
+        self.borrowed_deref(todo, expr, base, need);
+    }
+
+    fn borrowed_deref(&mut self, todo: &mut Tasks<'a>, expr: Expr, base: Expr, need: Need)
+        requires known { IsReady self.old × HasExpr self.old expr × HasExpr self.old base }
+        requires todo { OwesPlace self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let is_written = need == Need::Write;
+        if (is_written || self.open.draft.has_opened())
+            && let Some(boxed) = self.box_place(base)
+        {
+            self.close_if_overwritten(boxed);
+            if let Some(content) = self.open.draft.opened_content(boxed, is_written)
+                && !self.may_change_unseen(base)
+            {
+                return todo.give_place(self, content);
+            }
+            if is_written {
+                return self.open_box(todo, expr, base, boxed);
+            }
+        }
+        let lang = if is_written {
+            LangItem::DerefMut
+        } else {
+            LangItem::Deref
+        };
+        self.through_method(todo, expr, lang, need, base, None);
+    }
+
+    pub(crate) fn unboxed(&mut self, scope: ScopeId, content: Place, base: Expr)
+        requires scope { scope < scope_count self.old }
+        requires content { Has self.old content }
+        requires known { IsReady self.old × HasExpr self.old base }
+        ensures { Keeps self.old self.new }
+    {
+        self.release_later(scope, content);
+        if self.tree.kind(base).is_place() || self.open.draft.scope_of_temporary(base) != scope {
+            self.open.draft.mark(content, Use::Unboxed);
+        }
+    }
+
+    /// What the reference that a trait's method returns points to.
+    fn through_method(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        expr: Expr,
+        lang: LangItem,
+        need: Need,
+        base: Expr,
+        argument: Option<Expr>,
+    )
+        requires known {
+            IsReady self.old
+            × HasExpr self.old expr
+            × HasExpr self.old base
+            × IfSome argument (HasExpr self.old)
+        }
+        requires todo { OwesPlace self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (ty, span) = (self.tree.ty(expr), self.tree.span(expr));
+        let reference = self.cx.types.reference(
+            if need == Need::Write {
+                Access::Unique
+            } else {
+                Access::Shared
+            },
+            ty,
+        );
+        let holder = self.temporary(span, reference);
+        then!(self, todo, after self.call_method(todo, span, holder, lang, base, argument), [
+            Task::Holder(holder),
+            Task::Deref(ty),
+        ]);
+    }
+}

@@ -1,0 +1,396 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A table that is split by key, so that several threads can fill it with no lock.
+
+ghost { from Rattle.base.specs.ItemIndex use IsUpdated };
+ghost { from Rattle.parallel.specs.Shards use HasOnly, shard, shard_of };
+
+use crate::{Job, run_all};
+use base::{ItemId, ItemIndex};
+use limits::{CHEAP_STEPS_PER_TASK, MAX_SHARDS};
+use pool::Pool;
+use std::collections::HashMap;
+
+/// An entry with its key, and its position among those being added.
+#[derive(Clone, Copy)]
+pub struct Numbered<E> {
+    pub key: ItemId,
+    pub number: usize,
+    pub entry: E,
+}
+
+pub trait Table: Send + Drop {
+    fn empty() -> Self;
+
+    fn make_room(&mut self, additional: usize);
+}
+
+impl Table for ItemIndex {
+    #[never_panics]
+    fn empty() -> Self {
+        ItemIndex::new()
+    }
+
+    #[never_panics]
+    fn make_room(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+}
+
+impl<E: Copy + Send> Table for HashMap<ItemId, E> {
+    #[never_panics]
+    fn empty() -> Self {
+        HashMap::new()
+    }
+
+    #[never_panics]
+    fn make_room(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
+}
+
+pub trait Shard<E>: Table {
+    /// Says whether every entry went in.
+    fn add_all(&mut self, entries: &[Numbered<E>]) -> bool;
+}
+
+impl<E: Copy + Send> Shard<E> for HashMap<ItemId, E> {
+    #[never_panics]
+    fn add_all(&mut self, entries: &[Numbered<E>]) -> bool {
+        for it in entries {
+            self.insert(it.key, it.entry);
+        }
+        true
+    }
+}
+
+/// How many shards suit a table of about this many entries.
+#[never_panics]
+pub fn shard_count(pool: &Pool, entries: usize) -> usize {
+    (entries / CHEAP_STEPS_PER_TASK)
+        .min(pool.threads())
+        .min(MAX_SHARDS)
+        .max(1)
+}
+
+#[derive(Drop)]
+pub struct Shards<S> {
+    /// Most tables have no other, and then a lookup costs almost nothing more.
+    last: S,
+    others: Vec<S>,
+}
+
+impl<S: Table> Shards<S> {
+    #[never_panics]
+    pub fn new(count: usize) -> Self {
+        let mut others = Vec::new();
+        for _index in 1..count {
+            others.push(S::empty());
+        }
+        Shards {
+            last: S::empty(),
+            others,
+        }
+    }
+
+    /// Each has to hold just the keys that lead to it, or else the same for every key.
+    #[never_panics]
+    pub fn of_parts(last: S, others: Vec<S>) -> Self {
+        Shards { last, others }
+    }
+
+    #[never_panics]
+    pub fn reserve(&mut self, additional: usize) {
+        let share = additional / self.count();
+        self.last.make_room(share);
+        for shard in &mut self.others {
+            shard.make_room(share);
+        }
+    }
+
+    #[inline]
+    pub fn count(&self) -> usize
+        ensures { result ≡ (length self.now.others + 1) % 2 ^ 64 }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        self.others.len().wrapping_add(1)
+    }
+
+    #[inline]
+    pub fn of(&self, key: ItemId) -> &S
+        ensures { result.now ≡ shard self.now.last self.now.others key }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        if self.others.is_empty() {
+            return &self.last;
+        }
+        self.others
+            .get(shard_of(key, self.count()))
+            .unwrap_or(&self.last)
+    }
+
+    #[inline]
+    pub fn of_mut(&mut self, key: ItemId) -> &mut S
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        let index = shard_of(key, self.count());
+        if index < self.others.len() {
+            &mut self.others[index]
+        } else {
+            &mut self.last
+        }
+    }
+
+    /// Adds the entries, numbered in order from `first`, and says whether every one went in.
+    #[never_panics]
+    pub fn extend<E: Copy + Send + Sync>(
+        &mut self,
+        pool: &Pool,
+        first: usize,
+        lists: &[&[(ItemId, E)]],
+    ) -> bool
+    where
+        S: Shard<E>,
+        requires make_room_never_panics { (call : _) (it : _) (more : _) → S-Table-2.make_room-allows call it more panic → ⊥ }
+        requires add_all_never_panics { (call : _) (it : _) (entries : _) → S-Shard.add_all-allows call it entries panic → ⊥ }
+    {
+        let (count, mut total) = (self.count(), 0usize);
+        for list in lists {
+            total = total.saturating_add(list.len());
+        }
+
+        if total == 0 {
+            return true;
+        }
+
+        let mut jobs = Vec::with_capacity(count);
+        self.others
+            .push(std::mem::replace(&mut self.last, S::empty()));
+        for shard in std::mem::replace(&mut self.others, Vec::with_capacity(count)) {
+            let index = jobs.len();
+            jobs.push(Filling {
+                shard,
+                index,
+                count,
+                first,
+                total,
+                lists,
+            });
+        }
+        let filled = if total < CHEAP_STEPS_PER_TASK {
+            run_in_order(jobs)
+        } else {
+            run_all(pool, jobs)
+        };
+
+        let mut is_complete = true;
+        for (shard, has_all) in filled {
+            self.others.push(shard);
+            is_complete &= has_all;
+        }
+        self.last = self.others.pop().unwrap();
+        is_complete
+    }
+}
+
+impl Shards<ItemIndex> {
+    ghost { from Rattle.base.specs.ItemIndex use positions };
+
+    /// `None` removes the id.
+    #[inline]
+    #[never_panics]
+    pub fn set(&mut self, id: ItemId, position: Option<usize>)
+        ensures {
+            (key : ℕ)
+            → let now = positions (shard self.new.last self.new.others key) key in
+              ((key ≡ id → ⊥)
+                × (now ≡ positions (shard self.old.last self.old.others key) key))
+              ⊎ ((key ≡ id) × (now ≡ position))
+        }
+    {
+        let index = shard_of(id, self.count());
+        if index < self.others.len() {
+            set_in(&mut self.others[index], id, position);
+        } else {
+            set_in(&mut self.last, id, position);
+        }
+    }
+}
+
+impl<E: Copy + Send + Sync> Shards<HashMap<ItemId, E>> {
+    ghost { from Rattle.parallel.specs.Shards use HasOnly, IsListed, entry };
+    ghost { from RattleLemmas.Options use IfSome };
+
+    #[never_panics]
+    pub fn empty() -> Self
+        ensures { (key : ℕ) → entry result.last result.others key ≡ None }
+    {
+        Shards {
+            last: HashMap::new(),
+            others: Vec::new(),
+        }
+    }
+
+    /// Of the entries for one key, the last counts.
+    #[never_panics]
+    pub fn filled(pool: &Pool, count: usize, lists: &[Vec<(ItemId, E)>]) -> Self
+        ensures {
+            (key : ℕ) → IfSome (entry result.last result.others key) (IsListed lists.now key)
+        }
+    {
+        let (count, mut total) = (count.max(1), 0usize);
+        for list in lists {
+            total = total.saturating_add(list.len());
+        }
+
+        let alone = pool.alone();
+        let pool = if total < CHEAP_STEPS_PER_TASK {
+            &alone
+        } else {
+            pool
+        };
+        let indices: Vec<usize> = (0..count).collect();
+        let share = total / count;
+        let mut others = pool.map(
+            &indices,
+            |index: &usize| -> HashMap<ItemId, E>
+                ensures { HasOnly lists.now result }
+                panics_only_if { ⊥ }
+            { fill(lists, *index, count, share) },
+        );
+        let last = others.pop().unwrap();
+        Shards { last, others }
+    }
+
+    #[inline]
+    #[total]
+    pub fn get(&self, key: ItemId) -> Option<E>
+        ensures { result ≡ entry self.now.last self.now.others key }
+    {
+        self.of(key).get(&key).copied()
+    }
+
+    #[inline]
+    #[never_panics]
+    pub fn insert(&mut self, id: ItemId, value: E)
+        ensures {
+            (key : ℕ)
+            → let now = entry self.new.last self.new.others key in
+              (now ≡ entry self.old.last self.old.others key)
+              ⊎ ((key ≡ id) × (now ≡ Some value))
+        }
+    {
+        let index = shard_of(id, self.count());
+        if index < self.others.len() {
+            self.others[index].insert(id, value);
+        } else {
+            self.last.insert(id, value);
+        }
+    }
+}
+
+/// The shard at `index`, which gets about `share` of the entries.
+fn fill<E: Copy>(
+    lists: &[Vec<(ItemId, E)>],
+    index: usize,
+    count: usize,
+    share: usize,
+) -> HashMap<ItemId, E>
+    ensures { HasOnly lists.now result }
+    panics_only_if { ⊥ }
+{
+    let mut shard = HashMap::with_capacity(share.saturating_add(share / 4));
+    'lists: for list in lists {
+        'entries: for &(key, entry) in list {
+            if shard_of(key, count) == index {
+                shard.insert(key, entry);
+            }
+        }
+    }
+    shard
+}
+
+#[never_panics]
+fn run_in_order<J: Job>(jobs: Vec<J>) -> Vec<J::Output>
+    ensures { length result ≡ length jobs }
+{
+    let mut outputs = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        outputs.push(job.run());
+    }
+    outputs
+}
+
+/// `ItemIndex` uses lower bits of the same product.
+#[inline]
+#[total]
+fn shard_of(key: ItemId, count: usize) -> usize
+    ensures { result ≡ shard_of key count }
+{
+    let top = key.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15) / 0x100_0000_0000_0000;
+    (top as usize).wrapping_mul(count) / 0x100
+}
+
+/// Each shard reads every key, which costs less than sorting them while there are few shards.
+struct Filling<'a, 'b, S, E> {
+    shard: S,
+    index: usize,
+    count: usize,
+    first: usize,
+    total: usize,
+    lists: &'a [&'b [(ItemId, E)]],
+    ghost has_shards: { 0 < count },
+}
+
+/// A derive would bound every parameter.
+impl<'a, 'b, S: Drop, E> Drop for Filling<'a, 'b, S, E> {
+    fn drop(&mut self);
+}
+
+impl<'a, 'b, S: Shard<E>, E: Copy + Sync> Job for Filling<'a, 'b, S, E> {
+    type Output = (S, bool);
+
+    fn run(self) -> (S, bool)
+        panics_only_if { (it : _) × (((more : _) × S-Table.make_room-allows this-call it more panic) ⊎ ((entries : _) × S-Shard.add_all-allows this-call it entries panic)) }
+    {
+        let Filling {
+            mut shard,
+            index,
+            count,
+            first,
+            total,
+            lists,
+        } = self;
+        let share = total / count;
+        let (mut own, mut number) = (Vec::with_capacity(share.saturating_add(share / 4)), first);
+        for list in lists {
+            for &(key, entry) in *list {
+                if shard_of(key, count) == index {
+                    own.push(Numbered { key, number, entry });
+                }
+                number = number.saturating_add(1);
+            }
+        }
+
+        shard.make_room(own.len());
+        let has_all = shard.add_all(&own);
+        (shard, has_all)
+    }
+}
+
+#[inline]
+#[never_panics]
+fn set_in(table: &mut ItemIndex, id: ItemId, position: Option<usize>)
+    ensures { IsUpdated table.old table.new id position }
+{
+    match position {
+        Some(position) => table.insert(id, position),
+        None => {
+            table.remove(id);
+        }
+    }
+}

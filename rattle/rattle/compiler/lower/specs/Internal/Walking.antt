@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a walk through nested bodies has left to write.
+
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use single
+from Rattle.body.specs.Meaning use arms_with, body_at, operand_of, statement_of
+from Rattle.body.specs.Storage use is_body, stored, within
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use
+    handle-Arm as Arm, handle-Arms as Arms, handle-Body as Body, handle-Extent as Extent,
+    handle-Variable as Variable, statement-Operand as Operand, statement-Statement as Statement,
+    walk-Walk as Walk
+from Rattle.lower.specs.Internal.Emitting use IsNested, Keeps, Refuses, Writes
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, number, tables, typed
+from Rattle.lower.types use
+    context-Error as Error, emitter-Emitter as Emitter, emitter-Open as Open, emitter-Part as Part,
+    emitter-Switch as Switch
+from Rattle.mir.specs.Bodies use append, body_of
+from Rattle.mir.specs.Types.BodyArm use Arm as mir-Arm
+from RattleGenerated.Prelude use Result
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Results use MatchResult
+from RattleLemmas.Tests use IsTrue
+from native.List use drop, get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- `in_order (first ∷ rest)` is `followed_by first (in_order rest)`.
+abbrev pub followed_by : Option Mir.Body → Option Mir.Body → Option Mir.Body
+followed_by first rest = bind first λ a. bind rest λ b. some (append a b)
+
+abbrev pub in_front : List mir-Arm → Mir.Arms → Mir.Arms
+in_front [] rest = rest
+in_front (first ∷ others) rest = Mir.arm first.keys (body_of first.body) (in_front others rest)
+
+-- The switch, with these arms after those that are lowered.
+abbrev pub switch_with : Switch → Mir.Arms → Mir.Body
+switch_with it rest = single (Mir.switch (Mir.copy it.key) (in_front it.lowered rest))
+
+mod _ (s : Scene) where
+  abbrev pub lowering : Extent → Option Mir.Body
+  lowering extent =
+      Lower.lower_body (lang s) (typed s) s.convention (body_at (number s) (tables s) extent)
+
+  abbrev pub lowering_one : Statement → Option Mir.Body
+  lowering_one statement =
+      Lower.lower_statement (lang s) (typed s) s.convention
+        (statement_of (number s) (tables s) statement)
+
+  abbrev pub lowering_arms : List Arm → (otherwise : Body) → Option Mir.Arms
+  lowering_arms arms otherwise =
+      Lower.lower_arms (lang s) (typed s) s.convention
+        (arms_with (number s) (tables s) (body_at (number s) (tables s)) arms otherwise)
+
+  abbrev pub later_arms : Switch → Option Mir.Arms
+  later_arms it =
+      lowering_arms (drop it.entered (within (tables s).arms it.arms.field-0)) it.otherwise
+
+  abbrev pub storage_for : Variable → Mir.Body → Mir.Body
+  storage_for x inner =
+      let ty : Mir.Ty = elim (get_elem? (typed s).variables x.field-0) [
+        | some it ↦ Lower.mir_ty (lang s) (typed s) s.convention it.ty
+        | none ↦ Mir.unit
+      ] in
+      single (Mir.with_storage (Lower.local_of (lang s) (typed s) s.convention x.field-0) ty inner)
+
+  abbrev pub branch_on : Operand → (on_true on_false : Mir.Body) → Mir.Body
+  branch_on condition on_true on_false =
+      let test =
+        Lower.lower_operand (lang s) (typed s) s.convention
+          (operand_of (number s) (tables s) condition) in
+      single (Mir.Statement.cond test on_true on_false)
+
+  -- The statement that has this body for the part.
+  abbrev pub completed : Part → Mir.Body → Option Mir.Body
+  completed (Part.Storage x) inner = some (storage_for x inner)
+  completed Part.Block inner = some (single (Mir.block inner))
+  completed Part.Loop inner = some (single (Mir.loop inner))
+  completed (Part.OnTrue condition on_false) inner =
+      bind (lowering on_false.field-0) λ second. some (branch_on condition inner second)
+  completed (Part.OnFalse condition on_true) inner =
+      some (branch_on condition (body_of on_true) inner)
+  completed (Part.Arm arm it) inner =
+      bind (later_arms it)
+        λ others. some (switch_with it (Mir.arm (within (tables s).keys arm.keys) inner others))
+  completed (Part.Otherwise it) inner = some (switch_with it (Mir.otherwise inner))
+
+  -- What the body around this one has once it ends.
+  abbrev pub closed : Open → Mir.Body → Option Mir.Body
+  closed Open.Scope inner = some inner
+  closed (Open.Part part outer) inner = followed_by (some (body_of outer)) (completed part inner)
+
+  -- The outermost body, from the whole of the innermost.
+  abbrev pub unwound : List (Open × Body) → Option Mir.Body → Option Mir.Body
+  unwound [] innermost = innermost
+  unwound ((frame, rest) ∷ deeper) innermost =
+      followed_by (bind (unwound deeper innermost) (closed frame)) (lowering rest.field-0)
+
+  -- The outermost body, if `next` is written and then all that the walk has left.
+  abbrev pub outcome : Emitter → (next : Option Mir.Body) → Walk Open → Option Mir.Body
+  outcome it next walk =
+      unwound walk.open
+        (followed_by (followed_by (some (body_of it.work.out)) next) (lowering walk.rest.field-0))
+
+mod _ (f : Function) where
+  abbrev pub HasBody : Body → Type 0
+  HasBody body = IsTrue (is_body (stored f.tables) body.field-0)
+
+  abbrev pub AreNested : Arms → (otherwise : Body) → Type 0
+  AreNested arms otherwise =
+      All (λ (arm : Arm). HasBody arm.body) (within f.tables.arms arms.field-0) × HasBody otherwise
+
+  -- The bodies that come after the part.
+  abbrev pub HasNested : Part → Type 0
+  HasNested (Part.OnTrue _ on_false) = HasBody on_false
+  HasNested (Part.Arm _ switch) = AreNested switch.arms switch.otherwise
+  HasNested _ = Unit
+
+  abbrev pub CanResume : Open × Body → Type 0
+  CanResume (Open.Scope, rest) = HasBody rest
+  CanResume (Open.Part part _, rest) = HasBody rest × HasNested part
+
+abbrev pub IsWalking : Emitter → Walk Open → Type 0
+IsWalking it walk = IsNested it walk.rest × All (CanResume it.function.function.now) walk.open
+
+pub record Enters (old new : Emitter) (before after : Walk Open) (body : Body) (part : Part)
+    : Type 0 where
+  pub keeps : Keeps old new
+  pub out : body_of new.work.out ≡ Mir.skip
+  pub rest : after.rest ≡ body
+  pub frames : after.open ≡ before.open ++ [ (Open.Part part old.work.out, before.rest) ]
+
+-- What `spec` gives is written, or left to the walk.
+abbrev pub Defers :
+    (old new : Emitter) (before after : Walk Open) → (Scene → Option Mir.Body) → Type 0
+Defers old new before after spec =
+    (IsWalking old before → IsWalking new after)
+    × ((s : Scene)
+        → Fits s old
+        → outcome s old (spec s) before ≡ outcome s new (some Mir.skip) after)
+
+abbrev pub IsEntered : Statement → Type 0
+IsEntered (Statement.Scope _ _) = Unit
+IsEntered (Statement.Branch _ _ _) = Unit
+IsEntered (Statement.Switch _ _ _) = Unit
+IsEntered (Statement.Block _) = Unit
+IsEntered (Statement.Loop _) = Unit
+IsEntered _ = ⊥
+
+abbrev pub Begins :
+    (old new : Emitter) (before after : Walk Open) → Statement → Result (Unit {0}) Error → Type 0
+Begins old new before after statement result =
+    let spec = λ (s : Scene). lowering_one s statement in
+    MatchResult result
+      (λ _.
+        ((after ≡ before) × Writes old new spec)
+        ⊎ (IsEntered statement × Defers old new before after spec))
+      (Refuses old spec)
+
+abbrev pub Finishes : (old new : Emitter) → Walk Open → Result (Unit {0}) Error → Type 0
+Finishes old new walk result =
+    let spec = λ (s : Scene). outcome s old (some Mir.skip) walk in
+    MatchResult result (λ _. (s : Scene) → Fits s old → spec s ≡ some (body_of new.work.out))
+      (Refuses old spec)

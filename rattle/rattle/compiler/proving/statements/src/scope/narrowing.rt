@@ -1,0 +1,359 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a proof picks for a callee's hidden lifetime, where its type's own would be too long.
+//!
+//! The callee asks for bounds and tokens throughout the pick, and some of the caller's hold for less. No contract
+//! depends on this, and antt checks the pick as part of the proof.
+
+use super::{Arguments, Form, Region, Scope, Sort, Value};
+use crate::Error;
+use crate::closures::unused::unused_witnesses;
+use crate::terms::Terms;
+use types::{HeadRef, Origin};
+
+impl<'a> Terms<'a> {
+    /// Whether `narrowed_life` may give anything.
+    pub fn may_narrow(&self, callee: &Scope<'a>, slot: usize) -> bool {
+        callee.is_outlived(slot) || !self.scope.bounds.is_empty()
+    }
+
+    /// The pick is the meet of these. There are none if the type's own lifetime will do.
+    pub fn narrowed_life(
+        &mut self,
+        callee: &Scope<'a>,
+        slot: usize,
+        at: &Arguments<'a>,
+    ) -> Result<Vec<Region>, Error> {
+        if self.the_call == Region::Static || !self.may_narrow(callee, slot) {
+            return Ok(Vec::new());
+        }
+        let Some(value) = self.value_for(callee, Region::Slot(slot), at)? else {
+            return Ok(Vec::new());
+        };
+
+        // The callee's associated types have to outlive the pick for their trait's argument.
+        let (mut reached, mut limits) = (vec![Region::Slot(slot)], self.limits_in(&value)?);
+        self.add_limits_above(callee, at, &mut reached, &mut limits)?;
+        self.add_joint_limits(callee, at, &mut reached, &mut limits)?;
+        if callee.lives.of_witnesses.iter().any(|it| it.1 == slot) {
+            limits.append(&mut self.ends_of_witness(&value)?);
+        }
+        for (life, limit) in self.limits_of_bounds(callee, at)? {
+            if reached.contains(&life) {
+                limits.push(limit);
+            }
+        }
+
+        let mut all = self.life_of(&value)?;
+        let whole = all.len();
+        for limit in limits {
+            if self.may_end_first(limit, &all) {
+                all.push(limit);
+            }
+        }
+        Ok(if all.len() > whole { all } else { Vec::new() })
+    }
+
+    /// Reaches each of the callee's lifetimes that has to outlive one that is reached, and adds what it ends with.
+    fn add_limits_above(
+        &mut self,
+        callee: &Scope<'a>,
+        at: &Arguments<'a>,
+        reached: &mut Vec<Region>,
+        limits: &mut Vec<Region>,
+    ) -> Result<(), Error> {
+        for &(shorter, longer) in &callee.lives.related {
+            if reached.contains(&shorter) {
+                self.reach(callee, longer, at, reached, limits)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The same for one that has to outlive a meet. Only the last of that is picked shorter, if none ends in time.
+    fn add_joint_limits(
+        &mut self,
+        callee: &Scope<'a>,
+        at: &Arguments<'a>,
+        reached: &mut Vec<Region>,
+        limits: &mut Vec<Region>,
+    ) -> Result<(), Error> {
+        for (meet, longer) in &callee.joint_lives() {
+            if !matches!(meet.last(), Some(last) if reached.contains(last)) {
+                continue;
+            }
+
+            let (mut picked, mut ends) = (self.picked_for(callee, meet, at)?, Vec::new());
+            picked.append(&mut self.given_to_owner(callee, *longer, at)?);
+            self.reach(callee, *longer, at, reached, &mut ends)?;
+            self.add_limits_above(callee, at, &mut vec![*longer], &mut ends)?;
+            for end in ends {
+                if self.may_end_first(end, &picked) {
+                    limits.push(end);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The lifetimes of the bound that is passed for the one which leaves this associated type open.
+    fn given_to_owner(
+        &mut self,
+        callee: &Scope<'a>,
+        life: Region,
+        at: &Arguments<'a>,
+    ) -> Result<Vec<Region>, Error> {
+        if let Region::Slot(index) = life
+            && let Some(slot) = callee.slots().get(index)
+            && let [owner @ .., _] = slot.path.as_slice()
+            && owner.len() > 0
+        {
+            return Ok(self.scope.follow(owner, at)?.regions().to_vec());
+        }
+        Ok(Vec::new())
+    }
+
+    fn reach(
+        &mut self,
+        callee: &Scope<'a>,
+        life: Region,
+        at: &Arguments<'a>,
+        reached: &mut Vec<Region>,
+        limits: &mut Vec<Region>,
+    ) -> Result<(), Error> {
+        if let Some(associated) = self.value_for(callee, life, at)? {
+            reached.push(life);
+            limits.append(&mut self.life_of(&associated)?);
+            limits.append(&mut self.limits_in(&associated)?);
+        }
+        Ok(())
+    }
+
+    /// The type or the witness that has this hidden lifetime.
+    fn value_for(
+        &mut self,
+        callee: &Scope<'a>,
+        life: Region,
+        at: &Arguments<'a>,
+    ) -> Result<Option<Value<'a>>, Error> {
+        if let Region::Slot(index) = life
+            && let Some(slot) = callee.slots().get(index)
+            && slot.sort == Sort::HiddenLifetime
+            && slot.path.len() > 0
+        {
+            return Ok(Some(self.scope.follow(&slot.path, at)?));
+        }
+        Ok(None)
+    }
+
+    /// Only one of the function's own can, since an impl takes any other from its trait's arguments.
+    fn may_end_first(&self, region: Region, others: &[Region]) -> bool {
+        (region == self.the_call || matches!(region, Region::Slot(_)))
+            && !self.outliving_meet(others).contains(&region)
+    }
+
+    /// These, and each lifetime that the function's bounds say to outlive their meet.
+    fn outliving_meet(&self, meet: &[Region]) -> Vec<Region> {
+        let (joint, mut known) = (self.scope.joint_lives(), meet.to_vec());
+        loop {
+            let before = known.len();
+            for (shorter, longer) in &self.scope.lives.related {
+                if known.contains(shorter) && !known.contains(longer) {
+                    known.push(*longer);
+                }
+            }
+            for (shorter, longer) in &joint {
+                if shorter.iter().all(|it| known.contains(it)) && !known.contains(longer) {
+                    known.push(*longer);
+                }
+            }
+            if known.len() == before {
+                return known;
+            }
+        }
+    }
+
+    // What a type or a witness needs besides its own lifetimes
+
+    fn limits_in(&mut self, value: &Value<'a>) -> Result<Vec<Region>, Error> {
+        let types = match value.form() {
+            Form::Assumed(_) if !value.is_among(&self.scope.lives.bounds) => Vec::new(),
+            Form::Assumed(_) | Form::Impl(_) => self.lent_types(value)?,
+            _ => self.associated_types(value)?,
+        };
+        let mut limits = Vec::new();
+        for ty in &types {
+            limits.append(&mut self.life_of(ty)?);
+        }
+        Ok(limits)
+    }
+
+    /// A bound with a lifetime of its own says only that `Self` outlives a borrow. These may have to as well.
+    fn lent_types(&mut self, witness: &Value<'a>) -> Result<Vec<Value<'a>>, Error> {
+        let ((of, at), mut types) = (self.scope.bound_of(witness)?, Vec::new());
+        for method in of.methods() {
+            let inside = crate::callable::method_arguments(method.item(), at.clone());
+            for it in method.outliving_in_call() {
+                if it.ty.head() != types::Head::Parameter(0) {
+                    types.push(self.scope.evaluate(it.ty, &inside)?);
+                }
+            }
+        }
+        Ok(types)
+    }
+
+    /// What it holds throughout, for a callee that asks for it throughout its own lifetime.
+    fn ends_of_witness(&mut self, witness: &Value<'a>) -> Result<Vec<Region>, Error> {
+        if witness.is_among(&self.scope.lives.bounds) {
+            return Ok(self.span_of(witness)?.unwrap_or(vec![self.the_call]));
+        }
+        let mut ends = Vec::new();
+        if let Form::Impl(_) = witness.form() {
+            for ty in witness.others() {
+                ends.append(&mut self.life_of(ty)?);
+            }
+        }
+        Ok(ends)
+    }
+
+    /// A struct's or an enum's name has those of its bounds, so its token needs theirs.
+    fn associated_types(&mut self, outer: &Value<'a>) -> Result<Vec<Value<'a>>, Error> {
+        let (mut parts, mut types) = (outer.within(), Vec::new());
+        while let Some(ty) = parts.next() {
+            if let Form::Other(HeadRef::Named(data)) = ty.form()
+                && matches!(data.get().origin(), Origin::Written)
+                && ty
+                    .others()
+                    .iter()
+                    .any(|it| matches!(it.form(), Form::Assumed(_) | Form::Impl(_)))
+            {
+                for slot in Scope::new(data.item())?.slots_of(Sort::Type) {
+                    if slot.path.len() > 1 {
+                        types.push(self.scope.follow(&slot.path, &ty.arguments())?);
+                    }
+                }
+            }
+        }
+        Ok(types)
+    }
+
+    // Bounds that end before their types do
+
+    /// A callee may ask for one while its types live. This gives the last of those lives, with what it has to end with.
+    fn limits_of_bounds(
+        &mut self,
+        callee: &Scope<'a>,
+        at: &Arguments<'a>,
+    ) -> Result<Vec<(Region, Region)>, Error> {
+        let (brief, mut limits) = (self.brief_bounds()?, Vec::new());
+        if brief.is_empty() && self.scope.slots_of(Sort::Family).is_empty() {
+            return Ok(limits);
+        }
+
+        let (mut inside, unused) = (Terms::new(callee.item())?, self.unused_by(callee));
+        let mut all = inside.scope.lives.bounds.clone();
+        all.extend_from_slice(&inside.scope.lives.with_families);
+        for asked in &all {
+            if let Some(span) = inside.span_of(asked)?
+                && inside
+                    .scope
+                    .lives_of_bound(asked)
+                    .or(inside.scope.lives_with_families(asked))
+                    .is_some_and(|it| it == span)
+                && let [.., last] = span.as_slice()
+            {
+                let slot = inside.find_slot(asked, Sort::Witness)?;
+                if slot.path.len() == 0 || unused.contains(&slot.path[0]) {
+                    continue;
+                }
+                let (given, picked) = (
+                    self.scope.follow(&slot.path, at)?,
+                    self.picked_for(callee, &span, at)?,
+                );
+                if has_family(&given) && self.may_end_first(self.the_call, &picked) {
+                    limits.push((*last, self.the_call));
+                }
+                for (witness, end) in &brief {
+                    if has_part(&given, witness) && self.may_end_first(*end, &picked) {
+                        limits.push((*last, *end));
+                    }
+                }
+            }
+        }
+        Ok(limits)
+    }
+
+    /// A closure has its function's bounds, but asks only for those that it uses.
+    fn unused_by(&self, callee: &Scope<'a>) -> Vec<u32> {
+        match self.summaries {
+            Some(summaries) => summaries.unused_bounds(callee.item().id()),
+            None => Vec::new(),
+        }
+    }
+
+    /// Before any narrowing.
+    fn picked_for(
+        &mut self,
+        callee: &Scope<'a>,
+        lives: &[Region],
+        at: &Arguments<'a>,
+    ) -> Result<Vec<Region>, Error> {
+        let mut picked = Vec::new();
+        for &life in lives {
+            if let Some(ty) = self.value_for(callee, life, at)? {
+                picked.append(&mut self.life_of(&ty)?);
+            }
+        }
+        Ok(picked)
+    }
+
+    /// Each such bound of the function's, with a lifetime that it ends with. That is the `'a` of a written `T: 'a`, or
+    /// for a generic method's own bound the call or its own lifetime.
+    fn brief_bounds(&mut self) -> Result<Vec<(Value<'a>, Region)>, Error> {
+        let (is_written, mut brief) = (!self.item.outliving_types().is_empty(), Vec::new());
+        let unused = unused_witnesses(self)?;
+        for witness in &self.scope.bounds.clone() {
+            if self.is_marker(witness)?
+                || witness.is_among(&unused)
+                || !is_written && witness.is_among(&self.scope.lives.bounds)
+            {
+                continue;
+            }
+
+            let mut ends = self.span_of(witness)?.unwrap_or(vec![self.the_call]);
+            ends.push(self.lifetime_of_self(witness)?);
+            let mut lives = witness.regions().to_vec();
+            for ty in witness.others() {
+                lives.append(&mut self.life_of(ty)?);
+            }
+            for end in ends {
+                if self.may_end_first(end, &lives) {
+                    brief.push((witness.clone(), end));
+                }
+            }
+        }
+        Ok(brief)
+    }
+}
+
+/// What an associated type that takes types declares holds only for the call.
+fn has_family(witness: &Value<'_>) -> bool {
+    let mut parts = witness.within();
+    while let Some(part) = parts.next() {
+        if matches!(part.form(), Form::Variable(slot) if slot.sort == Sort::Family) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_part(outer: &Value<'_>, wanted: &Value<'_>) -> bool {
+    let mut parts = outer.within();
+    while let Some(part) = parts.next() {
+        if part.is(wanted) {
+            return true;
+        }
+    }
+    false
+}

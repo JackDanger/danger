@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Instructions that drop cached translations. SDM 3A 5.10.4.1, APM 2 5.5.3.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{Size, bits as Size-bits}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel, CpuModel-addressLeaf, CpuModel-canonical, CpuModel-has}
+use X86.Config.Feature
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqBits, eqNat, false, modNat, mulNat, none, some, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌==◌, ◌>>>◌, ◌^◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{linearStart}
+use X86.Machine.Guest.NestedEntry.{Paging-asid}
+use X86.Machine.Guest.TlbFlush
+use X86.Machine.Request.{PlatformReq}
+use X86.Machine.Walk
+use X86.Sem.Access.{serialize}
+use X86.Sem.Fault.{checkHiddenSvm, gpIf, mayGpIf}
+use X86.Sem.PageRoot.{changeTlbAfter}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{Sem, askPlatform, cpu, regs, shows, showsIf, when, ◌>>=◌, ◌>>◌}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Paging
+use X86.State.Regs.{Gpr, Regs, Seg, eqSeg}
+use X86.State.Translation.{Asids, TlbFlush, TlbOp}
+use X86.State.Translation.NestedReach.{bothTables, guestTables, nothing}
+use X86.State.Translation.TlbOp.{
+  dropAll, dropAllButGlobal, flush, invlpg, invpcidAddress, invpcidContext,
+}
+use X86.State.Virt
+use X86.Std.List
+use X86.Syntax.Operand.{Address}
+
+unfoldable pub CpuModel-asidCount : (c : CpuModel) → Bits 32
+CpuModel-asidCount c = (c.cpuid 0x8000000A 0).ebx
+
+unfoldable pub invalidate : (v : TlbOp) → Sem Unit
+invalidate v = changeTlbAfter (λ r. r) v
+
+-- A non-canonical address does nothing, so it may not serialize. With EFER.UAIE, an address in DS
+-- or ES first loses its tag. SDM 2 and APM 3 INVLPG, APM 2 5.10.2.
+unfoldable pub execInvlpg : (a : Address) → Sem Unit
+execInvlpg a = do
+  r ← regs
+  whole ← linearStart a
+  let drops = r.efer.uaie && (a.seg == Seg.ds || a.seg == Seg.es)
+  let la = if drops then Segmentation.untag r whole else whole
+  when (Segmentation.canonical r la) (invalidate (invlpg la))
+
+-- Nothing is cached for an address that paging cannot use. SDM 3A 4.5.4.
+unfoldable pub invalidatePageIn : (pcid : Bits 12) (la : Bits 64) → Sem Unit
+invalidatePageIn pcid la = do
+  if Walk.translatable (Regs-paging (← regs)) la
+      then invalidate (invpcidAddress pcid la)
+      else serialize
+
+-- Kinds 0 to 3 drop one address, one context, everything, and all but global pages.
+unfoldable pub execInvpcid : (kind context la : Bits 64) → Sem Unit
+execInvpcid kind context la = do
+  let pcid = Bits.slice context 0 12
+  gpIf (context >>> 12 != 0 # 64)
+  gpIf (! Bits.bit kind 1 && ! (← regs).cr4.pcide && pcid != 0 # 12)
+  match pcid (Bits.bit kind 1) (Bits.bit kind 0)
+  where
+    match : (pcid : Bits 12) → Bool → Bool → Sem Unit
+    match pcid false false = do gpIf (! CpuModel-canonical (← cpu) la); invalidatePageIn pcid la
+    match pcid false true = invalidate (invpcidContext pcid)
+    match pcid true false = invalidate dropAll
+    match pcid true true = invalidate dropAllButGlobal
+
+-- Guest 0 is the host. In the running space, other contexts may keep the page.
+-- APM 2 5.5.3, 15.16.2 and 15.25.1.
+unfoldable pub execInvlpga : (guest : Bits 32) (la : Bits 64) → Sem Unit
+execInvlpga guest la = do
+  let r = Regs-paging (← regs)
+  if guest == Paging-asid r
+      then invalidate (flush
+          (record (TlbFlush.invlpga guest la guestTables) { pcid = some (Paging.pcid r) }))
+      else do
+        spares ← shows Choice.invlpgaSparesNested
+        invalidate (flush (TlbFlush.invlpga guest la (if spares then nothing else guestTables)))
+
+-- The operands of INVLPGB. APM 3 INVLPGB.
+pub record Invlpgb : Type 0 where
+  pub rax : Bits 64
+  pub ecx : Bits 32
+  pub edx : Bits 32
+
+unfoldable pub Invlpgb-validVa : (x : Invlpgb) → Bool
+Invlpgb-validVa x = Bits.bit x.rax 0
+
+unfoldable pub Invlpgb-validPcid : (x : Invlpgb) → Bool
+Invlpgb-validPcid x = Bits.bit x.rax 1
+
+unfoldable pub Invlpgb-validAsid : (x : Invlpgb) → Bool
+Invlpgb-validAsid x = Bits.bit x.rax 2
+
+unfoldable pub Invlpgb-includeGlobal : (x : Invlpgb) → Bool
+Invlpgb-includeGlobal x = Bits.bit x.rax 3
+
+unfoldable pub Invlpgb-finalOnly : (x : Invlpgb) → Bool
+Invlpgb-finalOnly x = Bits.bit x.rax 4
+
+-- Nested translations, an option that needs EFER bit 24, then reserved bits.
+unfoldable pub Invlpgb-options : (x : Invlpgb) → Bits 7
+Invlpgb-options x = Bits.slice x.rax 5 7
+
+unfoldable pub Invlpgb-extraPages : (x : Invlpgb) → Nat
+Invlpgb-extraPages x = Bits.field x.ecx 0 16
+
+unfoldable pub Invlpgb-largeStride : (x : Invlpgb) → Bool
+Invlpgb-largeStride x = Bits.bit x.ecx 31
+
+unfoldable pub Invlpgb-asid : (x : Invlpgb) → Nat
+Invlpgb-asid x = Bits.field x.edx 0 16
+
+unfoldable pub Invlpgb-pcid : (x : Invlpgb) → Bits 12
+Invlpgb-pcid x = Bits.slice x.edx 16 12
+
+-- The addresses named, until they wrap; only the first if it is not aligned to the stride.
+unfoldable pub Invlpgb-addresses : (x : Invlpgb) (size : Size) → List (Bits 64)
+Invlpgb-addresses x size =
+    let stride = if Invlpgb-largeStride x then 512 * pageBytes else pageBytes in
+    let more = if Bits.toNat x.rax % stride <ᵇ pageBytes then Invlpgb-extraPages x else 0 in
+    let all = List.map (λ k. Bits.toNat x.rax + k * stride) (List.range (more + 1)) in
+    List.map (Bits.ofNat 64) (List.filter (λ y. y <ᵇ 2 ^ Size-bits size) all)
+
+-- Global pages may stay if a context is named (AMD erratum 1455), and 4 MiB pages if an address
+-- is. A guest reaches only itself.
+unfoldable pub Invlpgb-flush : (x : Invlpgb) (r : Regs) (size : Size) → TlbFlush
+Invlpgb-flush x r size =
+    let pages = if Invlpgb-validVa x then some (Invlpgb-addresses x size) else none in
+    record {
+      pages = pages;
+      tables = if Invlpgb-finalOnly x then some [] else if r.efer.tce then pages else none;
+      pcid = if Invlpgb-validPcid x then some (Invlpgb-pcid x) else none;
+      globals = Invlpgb-includeGlobal x && ! Invlpgb-validPcid x;
+      widePages = ! Invlpgb-validVa x;
+      asids =
+          if Virt.inGuest r.virt then Asids.only (Paging-asid (Regs-paging r))
+          else if Invlpgb-validAsid x then Asids.only (Bits.ofNat 32 (Invlpgb-asid x))
+          else Asids.all;
+      nested = if Bits.bit (Invlpgb-options x) 0 then bothTables else guestTables;
+    }
+
+-- Every processor drops the translations by the end of the issuer's next TLBSYNC. Nothing is
+-- cached for a non-canonical address.
+unfoldable pub Invlpgb-run : (x : Invlpgb) (size : Size) → Sem Unit
+Invlpgb-run x size = do
+  c ← cpu
+  r ← regs
+  let known = Bits.ofFlags 7 [ (0, CpuModel-has c Feature.invlpgbNested), (1, r.efer.enhancedTlbi) ]
+  let asids = if r.efer.svme then Bits.toNat (CpuModel-asidCount c) else 0
+  gpIf (
+      Invlpgb-options x &&& ~~~ known != 0 # 7
+      || Bits.field (CpuModel-addressLeaf c).edx 0 16 <ᵇ Invlpgb-extraPages x)
+  when (Invlpgb-asid x != 0) checkHiddenSvm
+  gpIf (x.edx >>> (if r.cr4.pcide then 28 else 16) != 0 # 32 || asids <ᵇ Invlpgb-asid x)
+  gpIf (r.cr0.pg && r.cr4.pse && ! r.cr4.pae)
+  mayGpIf (
+      Bits.bit (Invlpgb-options x) 1
+      || ! Segmentation.canonical r x.rax
+      || Bits.field x.ecx 16 15 != 0)
+  mayGpIf (! r.cr4.pae || (Invlpgb-asid x != 0 && Invlpgb-asid x == asids))
+  stray ←
+      showsIf Choice.invlpgbSeesHighBits
+        (Bits.field (Table.get r.gpr Gpr.rax) 52 5 != Bits.field x.rax 52 5)
+  when (! Invlpgb-validVa x || (Segmentation.canonical r x.rax && ! stray))
+      (askPlatform (PlatformReq.invlpgb (Invlpgb-flush x r size)))

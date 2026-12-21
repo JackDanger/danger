@@ -1,0 +1,548 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The lanes that a clamp before a pack leaves as they would be.
+from Prim.Native.Nat use bit_and, suc, ℕ, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use Doubles, lane, per, result, units
+from Rattle.lanes_theory.specs.Lemmas.Bits use is_false, is_true, lane_and_not, signed_top
+from Rattle.lanes_theory.specs.Lemmas.Moving use lane-Pack, lane_pack_signed, near_unsigned_fits
+from Rattle.lanes_theory.specs.Lemmas.Signed.Wraps use
+    msb_high, msb_low, near_below, near_in, near_over, near_under, room, wrapped_under
+from Rattle.lanes_theory.specs.Lemmas.Words use lane-lt, lane_splat
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Lanes use on_lanes
+from Rattle.mid.specs.Meaning use operand
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use Cond, LaneOp, Operand, VectorOp
+from Rattle.mid_func.specs.Lanes use twice_of
+from Rattle.simplify.specs.Lemmas.Walking.Lanes.Masks.Clamps use choose_lane, sign_mask
+from Rattle.simplify.specs.Lemmas.Walking.Lanes.Widths.Packs use halves_equal
+from Rattle.simplify.specs.Walk.Told.Clamps use Past, Unclamped, chosen
+from Rattle.simplify.specs.Walk.Told.Units use Defined, IsWord, SameWord
+from Rattle.simplify.types use walk-lanes-Line as Line, walk-state-Walk as Walk
+from Rattle.walk_theory.specs.Lemmas.Defined use Bool-cases
+from Rattle.wide_run.specs.Run use Floats
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Integers use ltb_by_signs
+from RattleLemmas.Lanes use join_lanes, lanes, ones_if, saturate_signed, saturate_unsigned
+from RattleLemmas.Proofs.Tests use Passes-ltb, Passes-not-ltb as le→nltb, lt_of_Passes-ltb
+from RattleLemmas.Proofs.Widths use to_ℤ-negsuc, to_ℤ-pos, two-pow-bits
+from RattleLemmas.Proofs.Words use truncate-lt
+from RattleLemmas.Widths use Width as W, bits, sign_place, to_ℤ, w16, w32, w64
+from RattleLemmas.Words use sign_bit, truncate, twice
+from native.Bits use bit_and-two-pow-sub-one, bit_and_comm, two-pow-pos, zero-bit_and
+from native.Bool use ltb
+from native.Decide use dec_lt
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- what a choice by a bound leaves
+pub splat_fits : (u : Width) (x : ℕ) → x < 2 ^ bits (width u) → x * units u < 2 ^ 64
+splat_fits Width.W8 x h = omega
+splat_fits Width.W16 x h = omega
+splat_fits Width.W32 x h = omega
+splat_fits Width.W64 x h = omega
+
+bound_lane : (u : Width) (bound i : ℕ)
+    → i < per u
+    → lane u (truncate (width u) bound * units u) i ≡ truncate (width u) bound
+bound_lane u bound i h =
+    ap (λ (n : ℕ). lane u n i)
+      (sym (mod-eq_of_lt (splat_fits u (truncate (width u) bound) (truncate-lt (width u) bound))))
+    ∙ lane_splat u bound i h
+
+-- two signed numbers are not each less than the other
+less_one_way : (a b : ℤ) → ltb_by_signs a b ≡ true → ltb_by_signs b a ≡ false
+less_one_way (pos a) (pos b) e =
+    is_false (ltb b a) (le→nltb b a let l : a < b = lt_of_Passes-ltb a b (rw e tt) in omega)
+less_one_way (pos a) (negsuc b) e = absurd (false≢true e)
+less_one_way (negsuc a) (pos b) e = refl
+less_one_way (negsuc a) (negsuc b) e =
+    is_false (ltb a b) (le→nltb a b let l : b < a = lt_of_Passes-ltb b a (rw e tt) in omega)
+
+one_way : (c : Cond)
+    → (c ≡ Cond.Slt) ⊎ (c ≡ Cond.Sgt)
+    → (w : W) (b x : ℕ) → compare c w b x ≡ true
+    → compare c w x b ≡ false
+unfolding compare
+one_way c (inl is) w b x e = rw is (less_one_way (to_ℤ w b) (to_ℤ w x) (rw is at e))
+one_way c (inr is) w b x e = rw is (less_one_way (to_ℤ w x) (to_ℤ w b) (rw is at e))
+
+-- a choice of a bound and a word, in either order
+order_flat : (c : Cond)
+    → (c ≡ Cond.Slt) ⊎ (c ≡ Cond.Sgt)
+    → (w : W) (b x : ℕ) (f : ℕ → ℕ) → f (cond (compare c w x b) x b) ≡ f x
+    → f (cond (compare c w b x) b x) ≡ f x
+order_flat c side w b x f flat = elim (Bool-cases (compare c w b x)) [
+  | inl e ↦ rw e (rw (one_way c side w b x e) at flat)
+  | inr e ↦ rw e refl
+]
+
+pub past_right : (w : Walk) (c : Cond) (u : Width) (bound : ℕ) (a : Operand) (l : Line)
+    → Defined w a (Option.some l)
+    → l.op ≡ LaneOp.Choose c
+    → l.w ≡ u
+    → IsWord w l.rhs (truncate (width u) bound * units u)
+    → Past w c u bound a l.lhs
+past_right w c u bound a l d op is_width word = (d.0,
+    λ fs sc told pre area ρ ρ' ε m under f flat i h.
+      let b = word fs sc told (d.1.1 fs sc told pre) area ρ ρ' ε m under in
+      let e = rw (op, is_width, b) at (d.2 fs sc told pre area ρ ρ' ε m under) in
+      let x = lane u (operand ρ' l.lhs) i in
+      let same : lane u (operand ρ' a) i ≡ chosen c u x (truncate (width u) bound) =
+        rw e (choose_lane m.space.floats c u _ _ i h ∙ rw (bound_lane u bound i h) refl) in
+      ap f same ∙ flat x (lane-lt u (operand ρ' l.lhs) i))
+
+pub past_left : (w : Walk) (c : Cond) (u : Width) (bound : ℕ) (a : Operand) (l : Line)
+    → (c ≡ Cond.Slt) ⊎ (c ≡ Cond.Sgt)
+    → Defined w a (Option.some l)
+    → l.op ≡ LaneOp.Choose c
+    → l.w ≡ u
+    → IsWord w l.lhs (truncate (width u) bound * units u)
+    → Past w c u bound a l.rhs
+past_left w c u bound a l side d op is_width word = (d.1,
+    λ fs sc told pre area ρ ρ' ε m under f flat i h.
+      let b = word fs sc told (d.0.1 fs sc told pre) area ρ ρ' ε m under in
+      let e = rw (op, is_width, b) at (d.2 fs sc told pre area ρ ρ' ε m under) in
+      let x = lane u (operand ρ' l.rhs) i in
+      let B = truncate (width u) bound in
+      let same : lane u (operand ρ' a) i ≡ cond (compare c (width u) B x) B x =
+        rw e (choose_lane m.space.floats c u _ _ i h ∙ rw (bound_lane u bound i h) refl) in
+      ap f same ∙ order_flat c side (width u) B x f (flat x (lane-lt u (operand ρ' l.rhs) i)))
+
+kept_lane : (w : W) (t : Bool) (x : ℕ)
+    → x < 2 ^ bits w
+    → bit_and (2 ^ bits w - 1 - ones_if w t) x ≡ cond t 0 x
+kept_lane w true x small =
+    let none : 2 ^ bits w - 1 - (2 ^ bits w - 1) ≡ 0 = omega in
+    ap (λ (m : ℕ). bit_and m x) none ∙ zero-bit_and x
+kept_lane w false x small =
+    let whole : 2 ^ bits w - 1 - 0 ≡ 2 ^ bits w - 1 = omega in
+    ap (λ (m : ℕ). bit_and m x) whole
+    ∙ bit_and_comm (2 ^ bits w - 1) x
+    ∙ bit_and-two-pow-sub-one (bits w) x
+    ∙ mod-eq_of_lt small
+
+cond_same : (t : Bool) (x : ℕ) → cond t x x ≡ x
+cond_same true x = refl
+cond_same false x = refl
+
+-- what is raised to 0 where it is negative, by the test of the other way
+zero_chosen : (w : W) (x : ℕ)
+    → x < 2 ^ bits w
+    → cond (sign_bit w x) 0 x ≡ cond (compare Cond.Sgt w x (truncate w 0)) x (truncate w 0)
+unfolding compare
+zero_chosen w x h =
+    let double = two-pow-bits w in
+    let some_bits = two-pow-pos (bits w) in
+    let some_top = two-pow-pos (sign_place w) in
+    let none : truncate w 0 ≡ 0 = mod-eq_of_lt some_bits in
+    elim (dec_lt x (2 ^ sign_place w)) [
+      | yes low ↦ elim (dec_lt 0 x) [
+        | yes positive ↦
+            rw (none, msb_low w x low, to_ℤ-pos w 0 some_top, to_ℤ-pos w x low,
+                is_true (ltb 0 x) (Passes-ltb 0 x positive))
+              refl
+        | no zero ↦
+            let is_zero : x ≡ 0 = omega in rw (none, msb_low w x low, is_zero) (sym (cond_same _ 0))
+      ]
+      | no high ↦ rw (none, msb_high w x omega, to_ℤ-pos w 0 some_top, signed_top w x omega h) refl
+    ]
+
+pub past_zero_found : (w : Walk) (u : Width) (a : Operand) (kept test : Line)
+    → Defined w a (Option.some kept)
+    → kept.op ≡ LaneOp.Vector VectorOp.AndNot
+    → Defined w kept.lhs (Option.some test)
+    → test.op ≡ LaneOp.Test Cond.Sgt
+    → IsWord w test.lhs 0
+    → test.w ≡ u
+    → test.rhs ≡ kept.rhs
+    → Past w Cond.Sgt u 0 a kept.rhs
+past_zero_found w u a kept test d op t test_op zero is_width same = (d.1,
+    λ fs sc told pre area ρ ρ' ε m under f flat i h.
+      let φ = m.space.floats in
+      let mask_has = d.0.1 fs sc told pre in
+      let z = zero fs sc told (t.0.1 fs sc told mask_has) area ρ ρ' ε m under in
+      let mask = rw (test_op, is_width, z, same) at (t.2 fs sc told mask_has area ρ ρ' ε m under) in
+      let e = rw op at (d.2 fs sc told pre area ρ ρ' ε m under) in
+      let x = lane u (operand ρ' kept.rhs) i in
+      let small = lane-lt u (operand ρ' kept.rhs) i in
+      let same_lane : lane u (operand ρ' a) i ≡ chosen Cond.Sgt u x (truncate (width u) 0) = rw e (
+        lane_and_not φ u kept.w (operand ρ' kept.lhs) (operand ρ' kept.rhs) i h
+        ∙ rw (sign_mask φ u (operand ρ' kept.rhs) (operand ρ' kept.lhs) i mask h)
+            (kept_lane (width u) _ x small ∙ zero_chosen (width u) x small)) in
+      ap f same_lane ∙ flat x small)
+
+pub unclamped_then : (w : Walk) (u : Width) (least most : ℕ) (a m r : Operand)
+    → Past w Cond.Slt u most a m
+    → Past w Cond.Sgt u least m r
+    → Unclamped w u least most a r
+unclamped_then w u least most a m r p q = ((q.0.0,
+      λ fs sc told pre. q.0.1 fs sc told (p.0.1 fs sc told pre)),
+    λ fs sc told pre area ρ ρ' ε μ under f top bottom i h.
+      p.1 fs sc told pre area ρ ρ' ε μ under f top i h
+      ∙ q.1 fs sc told (p.0.1 fs sc told pre) area ρ ρ' ε μ under f bottom i h)
+
+-- ---- what a pack makes of a lane of twice its width
+abbrev pub unsigned_near : Width → ℕ → ℕ
+unsigned_near u x = truncate (width u) (saturate_unsigned (width u) x)
+
+abbrev pub signed_near : Width → ℕ → ℕ
+signed_near u x = truncate (width u) (saturate_signed (width u) x)
+
+-- the two packs that bring a lane of 32 bits to a byte
+abbrev pub byte_near : ℕ → ℕ
+byte_near x = unsigned_near Width.W8 (signed_near Width.W16 x)
+
+-- a lane at the top of the range, or over it
+unsigned_over : (u : Width) (x : ℕ)
+    → 2 ^ bits (width u) - 1 ≤ x
+    → x < 2 ^ sign_place (twice (width u))
+    → saturate_unsigned (width u) x ≡ 2 ^ bits (width u) - 1
+unsigned_over u x l h =
+    let w = width u in
+    elim (dec_lt x (2 ^ bits w)) [
+      | yes small ↦
+          let same : x ≡ 2 ^ bits w - 1 = omega in
+          rw (msb_low (twice w) x h, is_true (ltb x (2 ^ bits w)) (Passes-ltb x (2 ^ bits w) small))
+            same
+      | no large ↦
+          rw (msb_low (twice w) x h, is_false (ltb x (2 ^ bits w)) (le→nltb x (2 ^ bits w) omega))
+            refl
+    ]
+
+pub most_unsigned : (u : Width) (x : ℕ)
+    → x < 2 ^ bits (twice (width u))
+    → unsigned_near u (
+        cond
+          (compare Cond.Slt (twice (width u)) x (2 ^ bits (width u) - 1))
+          x
+          (2 ^ bits (width u) - 1))
+      ≡ unsigned_near u x
+unfolding compare
+most_unsigned u x h =
+    let w = width u in
+    let t = twice w in
+    let m = 2 ^ bits w - 1 in
+    let more = room u in
+    let double = two-pow-bits w in
+    let wide = two-pow-bits t in
+    let some_bits = two-pow-pos (bits w) in
+    let top = to_ℤ-pos t m omega in
+    elim (dec_lt x (2 ^ sign_place t)) [
+      | yes low ↦ elim (dec_lt x m) [
+        | yes l ↦ rw (top, to_ℤ-pos t x low, is_true (ltb x m) (Passes-ltb x m l)) refl
+        | no g ↦
+            rw (top, to_ℤ-pos t x low, is_false (ltb x m) (le→nltb x m omega),
+                near_unsigned_fits u m omega, unsigned_over u x omega low)
+              refl
+      ]
+      | no high ↦ rw (top, signed_top t x omega h) refl
+    ]
+
+pub zero_unsigned : (u : Width) (x : ℕ)
+    → x < 2 ^ bits (twice (width u))
+    → unsigned_near u (cond (compare Cond.Sgt (twice (width u)) x 0) x 0) ≡ unsigned_near u x
+unfolding compare
+zero_unsigned u x h =
+    let w = width u in
+    let t = twice w in
+    let some_top = two-pow-pos (sign_place t) in
+    let some_bits = two-pow-pos (bits w) in
+    let zero = to_ℤ-pos t 0 some_top in
+    elim (dec_lt x (2 ^ sign_place t)) [
+      | yes low ↦ elim (dec_lt 0 x) [
+        | yes positive ↦
+            rw (zero, to_ℤ-pos t x low, is_true (ltb 0 x) (Passes-ltb 0 x positive)) refl
+        | no none ↦ let is_zero : x ≡ 0 = omega in rw is_zero (ap (unsigned_near u) (cond_same _ 0))
+      ]
+      | no high ↦
+          rw (zero, signed_top t x omega h, near_unsigned_fits u 0 some_bits, msb_high t x omega)
+            refl
+    ]
+
+pub most_signed : (u : Width) (x : ℕ)
+    → x < 2 ^ bits (twice (width u))
+    → signed_near u (
+        cond
+          (compare Cond.Slt (twice (width u)) x (2 ^ sign_place (width u) - 1))
+          x
+          (2 ^ sign_place (width u) - 1))
+      ≡ signed_near u x
+unfolding compare
+most_signed u x h =
+    let w = width u in
+    let t = twice w in
+    let m = 2 ^ sign_place w - 1 in
+    let more = room u in
+    let double = two-pow-bits w in
+    let wide = two-pow-bits t in
+    let some_top = two-pow-pos (sign_place w) in
+    let top = to_ℤ-pos t m omega in
+    elim (dec_lt x (2 ^ sign_place t)) [
+      | yes low ↦ elim (dec_lt x m) [
+        | yes l ↦
+            let less : compare Cond.Slt t x m ≡ true =
+              rw (top, to_ℤ-pos t x low, is_true (ltb x m) (Passes-ltb x m l)) refl in
+            rw less refl
+        | no g ↦
+            let more_than : compare Cond.Slt t x m ≡ false =
+              rw (top, to_ℤ-pos t x low, is_false (ltb x m) (le→nltb x m omega)) refl in
+            elim (dec_lt x (2 ^ sign_place w)) [
+              | yes small ↦ let same : x ≡ m = omega in rw more_than (ap (signed_near u) (sym same))
+              | no large ↦ rw (more_than, near_in u m omega, near_over u x omega low) refl
+            ]
+      ]
+      | no high ↦
+          let less : compare Cond.Slt t x m ≡ true = rw (top, signed_top t x omega h) refl in
+          rw less refl
+    ]
+
+pub least_signed : (u : Width) (x : ℕ)
+    → x < 2 ^ bits (twice (width u))
+    → signed_near u (
+        cond
+          (compare Cond.Sgt
+            (twice (width u))
+            x
+            (2 ^ bits (twice (width u)) - suc (2 ^ sign_place (width u) - 1)))
+          x
+          (2 ^ bits (twice (width u)) - suc (2 ^ sign_place (width u) - 1)))
+      ≡ signed_near u x
+unfolding compare
+least_signed u x h =
+    let w = width u in
+    let t = twice w in
+    let m = 2 ^ sign_place w - 1 in
+    let l = 2 ^ bits t - suc m in
+    let more = room u in
+    let double = two-pow-bits w in
+    let wide = two-pow-bits t in
+    let some_top = two-pow-pos (sign_place w) in
+    let bottom = to_ℤ-negsuc t m omega in
+    elim (dec_lt x (2 ^ sign_place t)) [
+      | yes low ↦
+          let above : compare Cond.Sgt t x l ≡ true = rw (bottom, to_ℤ-pos t x low) refl in
+          rw above refl
+      | no high ↦
+          let n = 2 ^ bits t - suc x in
+          let back : x ≡ 2 ^ bits t - suc n = omega in
+          let signed = signed_top t x omega h in
+          elim (dec_lt n m) [
+            | yes near ↦
+                let above : compare Cond.Sgt t x l ≡ true =
+                  rw (bottom, signed, is_true (ltb n m) (Passes-ltb n m near)) refl in
+                rw above refl
+            | no far ↦
+                let below : compare Cond.Sgt t x l ≡ false =
+                  rw (bottom, signed, is_false (ltb n m) (le→nltb n m omega)) refl in
+                elim (dec_lt n (2 ^ sign_place w)) [
+                  | yes edge ↦ let same : l ≡ x = omega in rw below (ap (signed_near u) same)
+                  | no past ↦
+                      let left = near_under u m omega in
+                      let right : signed_near u x ≡ 2 ^ sign_place w =
+                        ap (signed_near u) back
+                        ∙ rw (near_below u n omega omega) (mod-eq_of_lt omega) in
+                      rw (below, left, wrapped_under u m omega) ((omega) ∙ sym right)
+                ]
+          ]
+    ]
+
+-- two packs hold a lane to a byte
+byte_over : (x : ℕ) → 255 ≤ x → x < 2 ^ 31 → byte_near x ≡ 255
+byte_over x l h = elim (dec_lt x (2 ^ 15)) [
+  | yes small ↦
+      let kept : truncate w16 x ≡ x = mod-eq_of_lt omega in
+      rw (near_in Width.W16 x small, kept, unsigned_over Width.W8 x omega small) refl
+  | no large ↦ rw (near_over Width.W16 x omega h, unsigned_over Width.W8 32767 omega omega) refl
+]
+
+byte_under : (x : ℕ) → 2 ^ 31 ≤ x → x < 2 ^ 32 → byte_near x ≡ 0
+byte_under x l h =
+    let n = 2 ^ 32 - suc x in
+    let back : x ≡ 2 ^ 32 - suc n = omega in
+    let under : byte_near (2 ^ 32 - suc n) ≡ 0 = elim (dec_lt n (2 ^ 15)) [
+      | yes small ↦
+          rw (near_under Width.W16 n small, wrapped_under Width.W16 n omega,
+              msb_high w16 (2 ^ 16 - suc n) omega)
+            refl
+      | no large ↦ rw (near_below Width.W16 n omega omega) refl
+    ] in
+    ap byte_near back ∙ under
+
+pub most_bytes :
+    (x : ℕ) → x < 2 ^ 32 → byte_near (cond (compare Cond.Slt w32 x 255) x 255) ≡ byte_near x
+unfolding compare
+most_bytes x h =
+    let top = to_ℤ-pos w32 255 omega in
+    elim (dec_lt x (2 ^ 31)) [
+      | yes low ↦ elim (dec_lt x 255) [
+        | yes l ↦
+            let less : compare Cond.Slt w32 x 255 ≡ true =
+              rw (top, to_ℤ-pos w32 x low, is_true (ltb x 255) (Passes-ltb x 255 l)) refl in
+            rw less refl
+        | no g ↦
+            let more : compare Cond.Slt w32 x 255 ≡ false =
+              rw (top, to_ℤ-pos w32 x low, is_false (ltb x 255) (le→nltb x 255 omega)) refl in
+            rw (more, byte_over 255 omega omega, byte_over x omega low) refl
+      ]
+      | no high ↦
+          let less : compare Cond.Slt w32 x 255 ≡ true = rw (top, signed_top w32 x omega h) refl in
+          rw less refl
+    ]
+
+pub zero_bytes :
+    (x : ℕ) → x < 2 ^ 32 → byte_near (cond (compare Cond.Sgt w32 x 0) x 0) ≡ byte_near x
+unfolding compare
+zero_bytes x h =
+    let zero = to_ℤ-pos w32 0 omega in
+    elim (dec_lt x (2 ^ 31)) [
+      | yes low ↦ elim (dec_lt 0 x) [
+        | yes positive ↦
+            let above : compare Cond.Sgt w32 x 0 ≡ true =
+              rw (zero, to_ℤ-pos w32 x low, is_true (ltb 0 x) (Passes-ltb 0 x positive)) refl in
+            rw above refl
+        | no none ↦
+            let is_zero : x ≡ 0 = omega in
+            rw is_zero (ap byte_near (cond_same (compare Cond.Sgt w32 0 0) 0))
+      ]
+      | no high ↦
+          let below : compare Cond.Sgt w32 x 0 ≡ false = rw (zero, signed_top w32 x omega h) refl in
+          rw (below, byte_under x omega h) refl
+    ]
+
+-- ---- packs that agree on each lane
+pub pack_same : (φ : Floats) (w u : Width) (a a₂ b b₂ : ℕ)
+    → Doubles w u
+    → ((i : ℕ) → i < per u → unsigned_near w (lane u a i) ≡ unsigned_near w (lane u a₂ i))
+    → ((i : ℕ) → i < per u → unsigned_near w (lane u b i) ≡ unsigned_near w (lane u b₂ i))
+    → result φ (LaneOp.Vector VectorOp.Pack) w a b ≡ result φ (LaneOp.Vector VectorOp.Pack) w a₂ b₂
+pack_same φ w u a a₂ b b₂ d left right =
+    halves_equal w u _ _ d (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+      let p = lane-Pack φ w u a b i d h in
+      let q = lane-Pack φ w u a₂ b₂ i d h in (p.0 ∙ left i h ∙ sym q.0, p.1 ∙ right i h ∙ sym q.1)
+
+pub pack_signed_same : (φ : Floats) (w u : Width) (a a₂ b b₂ : ℕ)
+    → Doubles w u
+    → ((i : ℕ) → i < per u → signed_near w (lane u a i) ≡ signed_near w (lane u a₂ i))
+    → ((i : ℕ) → i < per u → signed_near w (lane u b i) ≡ signed_near w (lane u b₂ i))
+    → result φ (LaneOp.Vector VectorOp.PackSigned) w a b
+      ≡ result φ (LaneOp.Vector VectorOp.PackSigned) w a₂ b₂
+pack_signed_same φ w u a a₂ b b₂ d left right =
+    halves_equal w u _ _ d (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+      let p = lane_pack_signed φ w u a b i d h in
+      let q = lane_pack_signed φ w u a₂ b₂ i d h in
+      (p.0 ∙ left i h ∙ sym q.0, p.1 ∙ right i h ∙ sym q.1)
+
+-- a pack to lanes of 64 bits takes no lanes
+pub pack_whole : (φ : Floats) (a b : ℕ) → result φ (LaneOp.Vector VectorOp.Pack) Width.W64 a b ≡ 0
+unfolding on_lanes lanes join_lanes
+pack_whole φ a b = refl
+
+pub pack_signed_whole :
+    (φ : Floats) (a b : ℕ) → result φ (LaneOp.Vector VectorOp.PackSigned) Width.W64 a b ≡ 0
+unfolding on_lanes lanes join_lanes
+pack_signed_whole φ a b = refl
+
+-- ---- a pack whose operands were held to its own range
+pub pack_pair : (u : Width) → (u ≡ Width.W64) ⊎ Doubles u (twice_of u)
+pack_pair Width.W8 = inr Doubles.bytes_halves
+pack_pair Width.W16 = inr Doubles.halves_quarters
+pack_pair Width.W32 = inr Doubles.quarters_word
+pack_pair Width.W64 = inl refl
+
+top_unsigned : (u v : Width)
+    → Doubles u v
+    → (x : ℕ) → x < 2 ^ bits (width v)
+    → unsigned_near u (chosen Cond.Slt v x (truncate (width v) (2 ^ bits (width u) - 1)))
+      ≡ unsigned_near u x
+top_unsigned u v Doubles.bytes_halves x h = most_unsigned Width.W8 x h
+top_unsigned u v Doubles.halves_quarters x h = most_unsigned Width.W16 x h
+top_unsigned u v Doubles.quarters_word x h = most_unsigned Width.W32 x h
+
+bottom_unsigned : (u v : Width)
+    → Doubles u v
+    → (x : ℕ) → x < 2 ^ bits (width v)
+    → unsigned_near u (chosen Cond.Sgt v x (truncate (width v) 0)) ≡ unsigned_near u x
+bottom_unsigned u v Doubles.bytes_halves x h = zero_unsigned Width.W8 x h
+bottom_unsigned u v Doubles.halves_quarters x h = zero_unsigned Width.W16 x h
+bottom_unsigned u v Doubles.quarters_word x h = zero_unsigned Width.W32 x h
+
+top_signed : (u v : Width)
+    → Doubles u v
+    → (x : ℕ) → x < 2 ^ bits (width v)
+    → signed_near u (chosen Cond.Slt v x (truncate (width v) ((2 ^ bits (width u) - 1) / 2)))
+      ≡ signed_near u x
+top_signed u v Doubles.bytes_halves x h = most_signed Width.W8 x h
+top_signed u v Doubles.halves_quarters x h = most_signed Width.W16 x h
+top_signed u v Doubles.quarters_word x h = most_signed Width.W32 x h
+
+bottom_signed : (u v : Width)
+    → Doubles u v
+    → (x : ℕ) → x < 2 ^ bits (width v)
+    → signed_near u
+        (chosen Cond.Sgt v x (truncate (width v) (2 ^ 64 - 1 - (2 ^ bits (width u) - 1) / 2)))
+      ≡ signed_near u x
+bottom_signed u v Doubles.bytes_halves x h = least_signed Width.W8 x h
+bottom_signed u v Doubles.halves_quarters x h = least_signed Width.W16 x h
+bottom_signed u v Doubles.quarters_word x h = least_signed Width.W32 x h
+
+pub absorbed_pack : (w : Walk) (l : Line) (v : Width) (a b : Operand)
+    → l.op ≡ LaneOp.Vector VectorOp.Pack
+    → v ≡ twice_of l.w
+    → Unclamped w v 0 (2 ^ bits (width l.w) - 1) l.lhs a
+    → Unclamped w v 0 (2 ^ bits (width l.w) - 1) l.rhs b
+    → SameWord w l (record { op = l.op; w = l.w; lhs = a; rhs = b })
+absorbed_pack w l v a b op wide left right = record {
+  left = left.0.0;
+  right = right.0.0;
+  scope = λ fs sc told pre. (left.0.1 fs sc told pre.0, right.0.1 fs sc told pre.1);
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let φ = m.space.floats in
+      ap some (
+        rw op (elim (pack_pair l.w) [
+          | inl whole ↦ rw whole (pack_whole φ _ _ ∙ sym (pack_whole φ _ _))
+          | inr d ↦
+              let d₂ : Doubles l.w v = rw wide d in
+              pack_same φ l.w v _ _ _ _ d₂
+                (left.1 fs sc told pre.0 area ρ ρ' ε m under (unsigned_near l.w)
+                  (top_unsigned l.w v d₂) (bottom_unsigned l.w v d₂))
+                (right.1 fs sc told pre.1 area ρ ρ' ε m under (unsigned_near l.w)
+                  (top_unsigned l.w v d₂) (bottom_unsigned l.w v d₂))
+        ]));
+}
+
+pub absorbed_signed : (w : Walk) (l : Line) (v : Width) (a b : Operand)
+    → l.op ≡ LaneOp.Vector VectorOp.PackSigned
+    → v ≡ twice_of l.w
+    → Unclamped w v
+        (2 ^ 64 - 1 - (2 ^ bits (width l.w) - 1) / 2)
+        ((2 ^ bits (width l.w) - 1) / 2)
+        l.lhs a
+    → Unclamped w v
+        (2 ^ 64 - 1 - (2 ^ bits (width l.w) - 1) / 2)
+        ((2 ^ bits (width l.w) - 1) / 2)
+        l.rhs b
+    → SameWord w l (record { op = l.op; w = l.w; lhs = a; rhs = b })
+absorbed_signed w l v a b op wide left right = record {
+  left = left.0.0;
+  right = right.0.0;
+  scope = λ fs sc told pre. (left.0.1 fs sc told pre.0, right.0.1 fs sc told pre.1);
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let φ = m.space.floats in
+      ap some (
+        rw op (elim (pack_pair l.w) [
+          | inl whole ↦ rw whole (pack_signed_whole φ _ _ ∙ sym (pack_signed_whole φ _ _))
+          | inr d ↦
+              let d₂ : Doubles l.w v = rw wide d in
+              pack_signed_same φ l.w v _ _ _ _ d₂
+                (left.1 fs sc told pre.0 area ρ ρ' ε m under (signed_near l.w) (top_signed l.w v d₂)
+                  (bottom_signed l.w v d₂))
+                (right.1 fs sc told pre.1 area ρ ρ' ε m under (signed_near l.w)
+                  (top_signed l.w v d₂) (bottom_signed l.w v d₂))
+        ]));
+}

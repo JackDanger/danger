@@ -1,0 +1,554 @@
+-- Modified by Anthropic, 2026-12-21
+-- Modified by Jack Danger for Danger, 2026
+
+-- Every layout's size fits an `isize`, and its alignment is a power of two that does too, if the
+-- target's alignments are.
+
+from Prim.Native.Nat use bit_and, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Layout use extent_of, is_vector, layout_of, layout_within, shape_by
+from RattleLanguage.Layout.Rules use
+    Case, Extent, Plan, best_plan, capped, cases_align, cases_from, discriminants, fits_in,
+    in_memory, largest, last_best, overlaid_plan, present, smallest, tag_size, takes_no_room,
+    with_no_tag, with_payloads_after, with_tag_in_front, with_tag_in_niche
+from RattleLanguage.Layout.Scalars use
+    Layout, float_layout, int_layout, maybe_nan_layout, pointer_layout, scalar_layout
+from RattleLanguage.Layout.Shapes use Shape, array_shape
+from RattleLanguage.Options use bind, find, only_if, traverse, without
+from RattleLanguage.Proofs.EveryLayout use arranged, of_every_layout
+from RattleLanguage.Proofs.Options use
+    All, all_at, bind_found, find_found, only_if_found, traverse_found
+from RattleLanguage.Syntax use
+    Form, IntTy, Repr, Ty, c_payloads, non_null, overlaid, raw_pointer, rust, u8
+from RattleLanguage.Target use
+    PointerSize, Target, address_space, bits32, bits64, int_align, max_align, max_type_size,
+    word_bytes
+from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, scalar, simd_of
+from RattleLanguage.Value use bits_type, width
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub PowerOfTwo : (most n : ℕ) → Type 0
+PowerOfTwo most n = (log : ℕ) × (log ≤ most) × (n ≡ 2 ^ log)
+
+abbrev pub is_power : (most n : ℕ) → Bool
+is_power zero n = eqb n 1
+is_power (suc most) n = eqb n (2 ^ suc most) || is_power most n
+
+pub power_found : (most n : ℕ) → is_power most n ≡ true → PowerOfTwo most n
+power_found zero n one = (0, omega, (native.Bool.eqb-eq-true_iff n 1).0 one)
+power_found (suc most) n found =
+    (elim (eqb n (2 ^ suc most))
+        as (λ b. eqb n (2 ^ suc most) ≡ b → b || is_power most n ≡ true → PowerOfTwo (suc most) n) [
+          | true ↦
+              λ same _. (suc most, omega, (native.Bool.eqb-eq-true_iff n (2 ^ suc most)).0 same)
+          | false ↦
+              λ _ smaller. let it = power_found most n smaller in (it.0, omega only it.1, it.2)
+        ])
+      refl found
+
+half_of_a_product : (a b n : ℕ) → a % 2 ≡ 0 → a * b ≡ 2 * n → a / 2 * b ≡ n
+half_of_a_product a b n even product =
+    let twice : 2 * (a / 2) ≡ a = omega only even in
+    omega only (sym (native.Nat.mul_assoc 2 (a / 2) b) ∙ ap (λ m. m * b) twice ∙ product)
+
+factor_of_a_power : (most a b : ℕ) → a * b ≡ 2 ^ most → PowerOfTwo most a
+factor_of_a_power zero a zero product = absurd (omega only product)
+factor_of_a_power zero zero (suc b) product = absurd (omega only product)
+factor_of_a_power zero (suc a) (suc b) product =
+    (0, omega, omega only (product, native.Nat.mul-suc (suc a) b))
+factor_of_a_power (suc most) a b product =
+    let double : a * b ≡ 2 * 2 ^ most = product ∙ native.Nat.pow-succ' 2 most in
+    (elim (eqb (a % 2) 0) as (λ even. eqb (a % 2) 0 ≡ even → PowerOfTwo (suc most) a) [
+      | true ↦ λ test.
+          let even : a % 2 ≡ 0 = grind_qf only test in
+          let it =
+            factor_of_a_power most (a / 2) b (half_of_a_product a b (2 ^ most) even double) in
+          (suc it.0, omega only it.1, omega only (even, it.2, native.Nat.pow-succ' 2 it.0))
+      | false ↦ λ test.
+          let odd : a % 2 ≡ 1 = grind_qf only test in
+          let even : b % 2 ≡ 0 =
+            omega only (double, native.Nat.mul-mod a b 2 ∙ ap (λ m. m * (b % 2) % 2) odd) in
+          let it = factor_of_a_power most a (b / 2) (
+            native.Nat.mul_comm a (b / 2)
+            ∙ half_of_a_product b a (2 ^ most) even (native.Nat.mul_comm b a ∙ double)) in
+          (it.0, omega only it.1, it.2)
+    ])
+      refl
+
+of_cond : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → P x → P y → P (cond b x y)
+of_cond _ true _ _ first _ = first
+of_cond _ false _ _ _ second = second
+
+one_bit_below :
+    (bound n : ℕ) → n < bound → 0 < n → bit_and n (n - 1) ≡ 0 → (log : ℕ) × (n ≡ 2 ^ log)
+one_bit_below zero n below _ _ = absurd (omega only below)
+one_bit_below (suc bound) n below positive clear =
+    let halves : bit_and (n / 2) ((n - 1) / 2) ≡ 0 =
+      omega only (clear, native.Bits.bit_and_step n (n - 1)) in
+    elim (native.Decide.ℕ_discrete (n % 2) 0) [
+      | yes even ↦
+          let before : (n - 1) / 2 ≡ n / 2 - 1 = omega only (even, positive) in
+          let half =
+            one_bit_below bound (n / 2) (omega only (below, positive)) (omega only (even, positive))
+              (ap (bit_and (n / 2)) (sym before) ∙ halves) in
+          (suc half.0, omega only (even, half.1, native.Nat.pow-succ' 2 half.0))
+      | no odd ↦
+          let before : (n - 1) / 2 ≡ n / 2 = omega only odd in
+          let nothing : n / 2 ≡ 0 =
+            sym (native.Bits.bit_and_self (n / 2)) ∙ ap (bit_and (n / 2)) (sym before) ∙ halves in
+          (0, omega only (nothing, odd))
+    ]
+
+mod _ (target : Target) where
+  abbrev pub Alignment : ℕ → Type 0
+  Alignment = PowerOfTwo (8 * word_bytes target - 2)
+
+  of_words : (size : PointerSize)
+      → let it = record target { pointer_size = size } in
+        PowerOfTwo 5 (word_bytes it)
+        × (4 * 2 ^ (8 * word_bytes it - 2) ≡ address_space it)
+        × (4 ≤ word_bytes it)
+  of_words bits32 = (power_found 5 4 refl, refl, omega)
+  of_words bits64 = (power_found 5 8 refl, refl, omega)
+
+  pub is_alignment : (n : ℕ) → PowerOfTwo 5 n → Alignment n
+  is_alignment _ it = (it.0, omega only (it.1, (of_words target.pointer_size).2), it.2)
+
+  pub alignment_is_small : (n : ℕ) → Alignment n → n < address_space target / 2
+  alignment_is_small n it =
+      let bounded : 2 ^ it.0 ≤ 2 ^ (8 * word_bytes target - 2) =
+        native.Nat.pow-le-pow_right (native.Nat.zero-lt-suc 1) it.1 in
+      omega only (bounded, it.2, (of_words target.pointer_size).1,
+        native.Bits.two-pow-pos (8 * word_bytes target - 2))
+
+  small_power : (log : ℕ) → 2 ^ log ≤ max_type_size target → log ≤ 8 * word_bytes target - 2
+  small_power log small =
+      let most = 8 * word_bytes target - 2 in
+      elim (native.Decide.dec_le log most) [
+        | yes it ↦ it
+        | no over ↦
+            let large : 2 ^ suc most ≤ 2 ^ log =
+              native.Nat.pow-le-pow_right (native.Nat.zero-lt-suc 1) (omega only over) in
+            absurd (
+              omega only (small, large, native.Nat.pow-succ' 2 most, native.Bits.two-pow-pos most,
+                (of_words target.pointer_size).1))
+      ]
+
+  of_max : (a b : ℕ) → Alignment a → Alignment b → Alignment (max a b)
+  of_max a b first second =
+      let same : cond (leb a b) b a ≡ max a b = grind_qf in
+      subst Alignment same (of_cond Alignment (leb a b) b a second first)
+
+  of_min : (a b : ℕ) → Alignment a → Alignment b → Alignment (min a b)
+  of_min a b first second =
+      let same : cond (leb a b) a b ≡ min a b = grind_qf in
+      subst Alignment same (of_cond Alignment (leb a b) a b first second)
+
+  mod _ {A : Type 0} (f : A → ℕ) where
+    of_largest : (least : ℕ) (list : List A)
+        → Alignment least
+        → All (λ a. Alignment (f a)) list
+        → Alignment (max least (largest f list))
+    of_largest least [] aligned _ =
+        let same : least ≡ max least 0 = omega in subst Alignment same aligned
+    of_largest least (first ∷ rest) aligned each =
+        let same : max (max least (f first)) (largest f rest)
+            ≡ max least (max (f first) (largest f rest)) =
+          omega in
+        subst Alignment same
+          (of_largest (max least (f first)) rest (of_max least (f first) aligned each.0) each.1)
+
+    of_smallest : (most : ℕ) (list : List A)
+        → Alignment most
+        → All (λ a. Alignment (f a)) list
+        → Alignment (smallest f most list)
+    of_smallest _ [] aligned _ = aligned
+    of_smallest most (first ∷ rest) aligned each =
+        of_min (f first) (smallest f most rest) each.0 (of_smallest most rest aligned each.1)
+
+  mod _ {A : Type 0} (P : A → Type 0) where
+    all_without : (test : A → Bool) (list : List A) → All P list → All P (without test list)
+    all_without _ [] _ = tt
+    all_without test (first ∷ rest) each =
+        let others = all_without test rest each.1 in
+        of_cond (All P) (test first) (without test rest) (first ∷ without test rest) others
+          (each.0, others)
+
+    all_weaker : (Q : A → Type 0) (list : List A) → ((a : A) → P a → Q a) → All P list → All Q list
+    all_weaker _ [] _ _ = tt
+    all_weaker Q (first ∷ rest) implies each =
+        (implies first each.0, all_weaker Q rest implies each.1)
+
+  abbrev IsAligned : Extent → Type 0
+  IsAligned extent = Alignment extent.align
+
+  abbrev CaseIsAligned : Case → Type 0
+  CaseIsAligned case = Alignment case.align × All IsAligned case.extents
+
+  of_extents : (layouts : List Layout)
+      → All (λ (it : Layout). Alignment it.align) layouts
+      → All IsAligned (map extent_of layouts)
+  of_extents [] _ = tt
+  of_extents (_ ∷ rest) each = (each.0, of_extents rest each.1)
+
+  -- Packing lowers an alignment to a power of two, which is then below the alignment it was.
+  of_capped : (a most : ℕ)
+      → Alignment a
+      → (log : ℕ) × (most ≡ 2 ^ log)
+      → Alignment (min a (max 1 most))
+  of_capped a most aligned power =
+      let log = power.0 in
+      let is_power = power.1 in
+      let positive = native.Bits.two-pow-pos log in
+      elim (native.Decide.dec_le a (max 1 most)) [
+        | yes below ↦
+            let same : a ≡ min a (max 1 most) = omega only below in subst Alignment same aligned
+        | no above ↦
+            let within : log ≤ 8 * word_bytes target - 2 =
+              elim (native.Decide.dec_le aligned.0 log) [
+                | yes over ↦
+                    absurd (
+                      omega only (above, aligned.2, is_power, positive,
+                        native.Nat.pow-le-pow_right (native.Nat.zero-lt-suc 1) over))
+                | no under ↦ omega only (under, aligned.1)
+              ] in
+            (log, within, omega only (above, is_power, positive))
+      ]
+
+  abbrev Packs : Option ℕ → Type 0
+  Packs pack = (most : ℕ) → pack ≡ some most → (log : ℕ) × (most ≡ 2 ^ log)
+
+  capped_aligned : (pack : Option ℕ) (extent : Extent)
+      → Packs pack
+      → IsAligned extent
+      → IsAligned (capped pack extent)
+  capped_aligned none _ _ aligned = aligned
+  capped_aligned (some most) extent power aligned =
+      of_capped extent.align most aligned (power most refl)
+
+  of_capped_extents : (pack : Option ℕ) (extents : List Extent)
+      → Packs pack
+      → All IsAligned extents
+      → All IsAligned (map (capped pack) extents)
+  of_capped_extents _ [] _ _ = tt
+  of_capped_extents pack (first ∷ rest) power each =
+      (capped_aligned pack first power each.0, of_capped_extents pack rest power each.1)
+
+  of_cases : (repr : Repr) (index : ℕ) (variants : List (List Layout))
+      → Alignment repr.align
+      → Packs repr.pack
+      → All (All λ (it : Layout). Alignment it.align) variants
+      → All CaseIsAligned
+          (cases_from repr index (map (map (capped repr.pack)) (map (map extent_of) variants)))
+  of_cases _ _ [] _ _ _ = tt
+  of_cases repr index (first ∷ rest) least power each =
+      let extents =
+        of_capped_extents repr.pack (map extent_of first) power (of_extents first each.0) in
+      ((of_largest (λ (it : Extent). it.align) (max 1 repr.align)
+            (map (capped repr.pack) (map extent_of first))
+            (of_max 1 repr.align (is_alignment 1 (power_found 5 1 refl)) least) extents,
+          extents),
+        of_cases repr (index + 1) rest least power each.1)
+
+  of_in_memory : (case : Case) → All IsAligned case.extents → All IsAligned (in_memory case)
+  of_in_memory case each = by_order (traverse (get_elem? case.extents) case.order) refl
+    where
+      by_order : (found : Option (List Extent))
+          → traverse (get_elem? case.extents) case.order ≡ found
+          → All IsAligned (in_memory case)
+      by_order none same = rw same each
+      by_order (some []) same = rw same each
+      by_order (some (first ∷ rest)) same = rw same (
+          traverse_found IsAligned (get_elem? case.extents)
+            (λ index extent. all_at IsAligned case.extents index extent each) case.order
+            (first ∷ rest) same)
+
+  of_first : (test : Extent → Bool) (list : List Extent) (found : Option Extent)
+      → All IsAligned list
+      → find test list ≡ found
+      → Alignment (elim found [ some extent ↦ extent.align | none ↦ 32 ])
+  of_first _ _ none _ _ = is_alignment 32 (power_found 5 32 refl)
+  of_first test list (some extent) each found = (find_found IsAligned test list extent each found).0
+
+  int_size : (ty : IntTy) → PowerOfTwo 5 (width ty / 8)
+  int_size u8 = power_found 5 _ refl
+  int_size _ = power_found 5 _ refl
+
+  pub record AlignsByPowers : Type 0 where
+    pub pointers : Alignment target.pointer_align
+    pub integers : Alignment target.int_max_align
+
+  pub record Sized (layout : Layout) : Type 0 where
+    pub size : layout.size < address_space target / 2
+    pub align : Alignment layout.align
+
+  lane_size : (count : ℕ) (ty : Ty)
+      → is_vector (scalar ty) count ≡ true
+      → (is_vector (scalar Ty.bool) count ≡ true)
+        × elim (scalar_layout target ty) as (λ _. Type 0) [
+          | some layout ↦ PowerOfTwo 5 layout.size
+          | none ↦ Unit
+        ]
+  lane_size _ Ty.unit never = absurd (false≢true never)
+  lane_size _ Ty.bool counts = (counts, power_found 5 1 refl)
+  lane_size _ (Ty.int ty) counts = (counts, int_size ty)
+  lane_size _ (Ty.float format) counts = (counts, int_size (bits_type format))
+  lane_size _ (Ty.maybe_nan format) counts = (counts, int_size (bits_type format))
+  lane_size _ raw_pointer counts = (counts, (of_words target.pointer_size).0)
+  lane_size _ non_null counts = (counts, (of_words target.pointer_size).0)
+  lane_size _ _ counts = (counts, tt)
+
+  mod _ (powers : AlignsByPowers) where
+    of_int_align : (size : ℕ) → Alignment size → Alignment (int_align target size)
+    of_int_align size aligned = of_min size target.int_max_align aligned powers.integers
+
+    like_an_integer : (layout : Layout)
+        → PowerOfTwo 5 layout.size
+        → int_align target layout.size ≡ layout.align
+        → Sized layout
+    like_an_integer layout size same =
+        let aligned = is_alignment layout.size size in
+        record {
+          size = alignment_is_small layout.size aligned;
+          align = subst Alignment same (of_int_align layout.size aligned);
+        }
+
+    pointer_sized : (lowest : ℕ) → Sized (pointer_layout target lowest)
+    pointer_sized _ = record {
+      size =
+          alignment_is_small _ (is_alignment (word_bytes target) (of_words target.pointer_size).0);
+      align = powers.pointers;
+    }
+
+    scalar_sized : (ty : Ty) → elim (scalar_layout target ty) as (λ _. Type 0) [
+      | some layout ↦ Sized layout
+      | none ↦ Unit
+    ]
+    scalar_sized Ty.unit = record {
+      size = omega only (alignment_is_small 1 (is_alignment 1 (power_found 5 1 refl)));
+      align = is_alignment 1 (power_found 5 1 refl);
+    }
+    scalar_sized Ty.bool = record {
+      size = omega only (alignment_is_small 1 (is_alignment 1 (power_found 5 1 refl)));
+      align = is_alignment 1 (power_found 5 1 refl);
+    }
+    scalar_sized (Ty.int ty) = like_an_integer (int_layout target ty) (int_size ty) refl
+    scalar_sized (Ty.float format) =
+        like_an_integer (float_layout target format) (int_size (bits_type format)) refl
+    scalar_sized (Ty.maybe_nan format) =
+        like_an_integer (maybe_nan_layout target format) (int_size (bits_type format)) refl
+    scalar_sized raw_pointer = pointer_sized 0
+    scalar_sized non_null = pointer_sized 1
+    scalar_sized _ = tt
+
+    mod _ (cases : List Case) (each : All CaseIsAligned cases) where
+      of_cases_align : Alignment (cases_align target cases)
+      of_cases_align =
+          of_largest (λ (case : Case). case.align) 1 cases (is_alignment 1 (power_found 5 1 refl))
+            (all_weaker CaseIsAligned _ cases (λ _ it. it.0) each)
+
+      of_tag_size : Alignment (tag_size target cases)
+      of_tag_size =
+          let takes_room = λ (extent : Extent). not (takes_no_room extent) in
+          let first : Case → ℕ = λ case. elim (find takes_room (in_memory case)) [
+            | some extent ↦ extent.align
+            | none ↦ 32
+          ] in
+          let room = smallest first 32 cases in
+          let too_narrow = λ (size : ℕ). not (fits_in size (discriminants target cases)) in
+          let narrowest = smallest (λ size. size) 8 (without too_narrow [ 1, 2, 4 ]) in
+          let of_room = of_smallest first 32 cases (is_alignment 32 (power_found 5 32 refl)) (
+            all_weaker CaseIsAligned (λ case. Alignment (first case)) cases
+              (λ case it. of_first takes_room (in_memory case) _ (of_in_memory case it.1) refl)
+              each) in
+          let of_narrowest =
+            of_smallest (λ size. size) 8 (without too_narrow [ 1, 2, 4 ])
+              (is_alignment 8 (power_found 5 8 refl))
+              (all_without Alignment too_narrow [ 1, 2, 4 ] (is_alignment 1 (power_found 5 1 refl),
+                (is_alignment 2 (power_found 5 2 refl), (is_alignment 4 (power_found 5 4 refl),
+                tt)))) in
+          of_cond Alignment (leb room 16 && eqb (int_align target room) room)
+            (max narrowest (min room 8)) narrowest
+            (of_max narrowest (min room 8) of_narrowest
+              (of_min room 8 of_room (is_alignment 8 (power_found 5 8 refl))))
+            of_narrowest
+
+      in_front : (size : ℕ) → Alignment size → Alignment (with_tag_in_front target cases size).align
+      in_front size aligned =
+          of_max (int_align target size) (cases_align target cases) (of_int_align size aligned)
+            of_cases_align
+
+      abbrev PlanIsAligned : Plan → Type 0
+      PlanIsAligned plan = Alignment plan.align
+
+      abbrev IfPlanned : Option Plan → Type 0
+      IfPlanned (some plan) = PlanIsAligned plan
+      IfPlanned none = Unit
+
+      record Planned (found : Option Plan) : Type 0 where
+        holds : IfPlanned found
+
+      if_passes : (b : Bool) (plan : Plan) → PlanIsAligned plan → Planned (only_if b plan)
+      if_passes true _ aligned = record { holds = aligned }
+      if_passes false _ _ = record { holds = tt }
+
+      by_host : (found : Option Case) (next : Case → Option Plan)
+          → ((host : Case) → Planned (next host))
+          → Planned (bind found next)
+      by_host (some host) _ planned = planned host
+      by_host none _ _ = record { holds = tt }
+
+      of_better : (plain : Plan) (found : Option Plan)
+          → PlanIsAligned plain
+          → Planned found
+          → PlanIsAligned (elim found [
+            | some other ↦
+                cond
+                  (ltb other.size plain.size
+                    || eqb other.size plain.size
+                      && ltb plain.niche.numbers.size other.niche.numbers.size)
+                  other plain
+            | none ↦ plain
+          ])
+      of_better _ none aligned _ = aligned
+      of_better plain (some other) aligned planned =
+          of_cond PlanIsAligned
+            (ltb other.size plain.size
+              || eqb other.size plain.size && ltb plain.niche.numbers.size other.niche.numbers.size)
+            other plain planned.holds aligned
+
+      of_plan : (tag : Option IntTy)
+          → PlanIsAligned (elim tag [
+            | some ty ↦ with_tag_in_front target cases (width ty / 8)
+            | none ↦ best_plan target cases
+          ])
+      of_plan (some ty) = in_front (width ty / 8) (is_alignment _ (int_size ty))
+      of_plan none =
+          of_cond PlanIsAligned (leb (length (present cases)) 1) (with_no_tag target cases) _
+            of_cases_align
+            (of_better (with_tag_in_front target cases (tag_size target cases))
+              (with_tag_in_niche target cases) (in_front _ of_tag_size)
+              (by_host (last_best (λ (case : Case). case.size) cases) _
+                λ _. if_passes _ _ of_cases_align))
+
+      of_payloads : (tag : Option IntTy)
+          → PlanIsAligned (elim tag [
+            | some ty ↦ with_payloads_after target cases (width ty / 8)
+            | none ↦ with_payloads_after target cases 4
+          ])
+      of_payloads (some ty) = in_front (width ty / 8) (is_alignment _ (int_size ty))
+      of_payloads none = in_front 4 (is_alignment 4 (power_found 5 4 refl))
+
+      of_form : (form : Form) (tag : Option IntTy)
+          → PlanIsAligned (elim form [
+            | rust ↦ elim tag [
+              | some ty ↦ with_tag_in_front target cases (width ty / 8)
+              | none ↦ best_plan target cases
+            ]
+            | c_payloads ↦ elim tag [
+              | some ty ↦ with_payloads_after target cases (width ty / 8)
+              | none ↦ with_payloads_after target cases 4
+            ]
+            | overlaid ↦ overlaid_plan target cases
+          ])
+      of_form rust tag = of_plan tag
+      of_form c_payloads tag = of_payloads tag
+      of_form overlaid _ = of_cases_align
+
+mod _ (declarations : Declarations) (powers : AlignsByPowers declarations.target) where
+  of_vector : (count : ℕ) (layout : Layout) (lane : Concrete) (depth : ℕ)
+      → is_vector lane count ≡ true
+      → layout_within declarations depth lane ≡ some layout
+      → count * layout.size ≤ max_type_size declarations.target
+      → Alignment declarations.target (count * layout.size)
+  of_vector count layout (scalar ty) (suc _) valid found small =
+      let (counts, of_lane) = lane_size declarations.target count ty valid in
+      let size : PowerOfTwo 5 layout.size =
+        subst
+          (λ (it : Option Layout). elim it as (λ _. Type 0) [
+            | some own ↦ PowerOfTwo 5 own.size
+            | none ↦ Unit
+          ])
+          found of_lane in
+      let lanes =
+        one_bit_below (suc count) count omega (grind_qf only counts) (grind_qf only counts) in
+      let is : count * layout.size ≡ 2 ^ (lanes.0 + size.0) =
+        (λ i. lanes.1 i * size.2 i) ∙ sym (native.Nat.pow-add 2 lanes.0 size.0) in
+      (lanes.0 + size.0,
+        small_power declarations.target (lanes.0 + size.0) (omega only (is, small)), is)
+  of_vector _ layout (scalar _) zero _ never _ = absurd (none-ne-some layout never)
+  of_vector _ _ _ _ never _ _ = absurd (false≢true never)
+
+  shape_is_aligned : (depth : ℕ) (ty : Concrete) (shape : Shape)
+      → ((field : Concrete) (layout : Layout)
+          → layout_within declarations depth field ≡ some layout
+          → Alignment declarations.target layout.align)
+      → shape_by declarations (layout_within declarations depth) ty ≡ some shape
+      → shape.size ≤ max_type_size declarations.target
+      → Alignment declarations.target shape.align
+  shape_is_aligned depth (array_of element count) shape each found _ =
+      let (layout, has, same) =
+        bind_found (layout_within declarations depth element) (λ it. some (array_shape it count))
+          found in
+      subst (λ (it : Shape). Alignment declarations.target it.align)
+        (some-injective (array_shape layout count) shape same) (each element layout has)
+  shape_is_aligned depth (simd_of lane count) shape _ found small =
+      let aligned = λ (it : Layout). record (array_shape it count) { align = count * it.size } in
+      let (layout, checked, same) =
+        bind_found (bind (only_if (is_vector lane count) lane) (layout_within declarations depth))
+          (λ it. some (aligned it)) found in
+      let (own, passes, has) =
+        bind_found (only_if (is_vector lane count) lane) (layout_within declarations depth)
+          checked in
+      let (valid, is_lane) = only_if_found (is_vector lane count) lane passes in
+      let is = some-injective (aligned layout) shape same in
+      subst (λ (it : Shape). Alignment declarations.target it.align) is
+        (of_vector count layout lane depth valid
+          (ap (layout_within declarations depth) is_lane ∙ has)
+          (subst (λ (it : Shape). it.size ≤ max_type_size declarations.target) (sym is) small))
+  shape_is_aligned depth (instance_of id arguments) shape each found _ =
+      let it = arranged declarations depth id arguments shape found in
+      let Aligned = λ (layout : Layout). Alignment declarations.target layout.align in
+      let fields =
+        traverse_found (All Aligned) (traverse (layout_within declarations depth))
+          (traverse_found Aligned (layout_within declarations depth) each) it.types it.variants
+          it.laid_out in
+      let target = declarations.target in
+      let divides : max_align target % it.repr.align ≡ 0 = grind_qf only it.supported in
+      let least =
+        factor_of_a_power (8 * word_bytes target - 2) it.repr.align
+          (max_align target / it.repr.align)
+          (omega only (divides, native.Nat.div-add-mod (max_align target) it.repr.align,
+            (of_words target target.pointer_size).1)) in
+      let packs : Packs target it.repr.pack = λ most given.
+        let test : (0 < most) × (bit_and most (most - 1) ≡ 0) =
+          grind_qf only (rw given at it.supported) in
+        one_bit_below (suc most) most omega test.0 test.1 in
+      subst (λ (own : Shape). Alignment declarations.target own.align) it.is_shape
+        (of_form declarations.target powers _
+          (of_cases target it.repr 0 it.variants least packs fields) it.repr.form it.repr.tag)
+  shape_is_aligned _ _ shape _ never _ = absurd (none-ne-some shape never)
+
+  pub layout_is_sized : (ty : Concrete) (layout : Layout)
+      → layout_of declarations ty ≡ some layout
+      → Sized declarations.target layout
+  layout_is_sized =
+      let target = declarations.target in
+      of_every_layout declarations (Sized target) (record {
+        of_scalar = scalar_sized target powers;
+        of_maybe_uninit = λ _ _ it. record { size = it.size; align = it.align };
+        of_shape = λ depth ty shape each found small. record {
+          size =
+              omega only
+                (small, alignment_is_small target 1 (is_alignment target 1 (power_found 5 1 refl)));
+          align =
+              shape_is_aligned depth ty shape (λ field layout has. (each field layout has).align)
+                found small;
+        };
+        of_restricted = λ _ _ _ _ _ _ it. record { size = it.size; align = it.align };
+        with_niche = λ _ _ it. record { size = it.size; align = it.align };
+      })

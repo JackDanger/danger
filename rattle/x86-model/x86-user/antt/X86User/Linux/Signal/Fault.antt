@@ -1,0 +1,115 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Faults that become signals.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, [], addBits, eqBits, eqList, eqNat, false, max, none, some, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌+◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Interrupt.{Exception, Exception-vector}
+use X86.State.Mxcsr.{FloatException, FloatExceptions}
+use X86.State.Mxcsr.FloatException.{denormal, inexact, invalid, overflow, underflow, zeroDivide}
+use X86.State.Regs.{UserRegs}
+use X86.State.Translation.{AccessKind, eqAccessKind}
+use X86.State.Translation.AccessKind.{execute, read, write}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Sigframe
+use X86User.Abi.Signal.{
+  BUS_ADRERR, FPE_FLTDIV, FPE_FLTINV, FPE_FLTOVF, FPE_FLTRES, FPE_FLTUND, ILL_ILLOPC, SEGV_ACCERR,
+  SEGV_MAPERR, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, SI_KERNEL, Signo,
+}
+use X86User.Linux.Choose.{choose}
+use X86User.Linux.Interface.{Chance, KernelChoice}
+use X86User.Linux.Mm.PageRange.{pageOf}
+use X86User.Linux.Mm.Pages.{MmState-pastEof}
+use X86User.Linux.Monad.{M, chance, demand, modifyState, pinRead, u64At}
+use X86User.Linux.Return.{deliver, deliverSignal, exitToUser}
+use X86User.Linux.Signal.Pending.{forceSignal}
+use X86User.Linux.State
+use X86User.Linux.State.{MmState, PageState, eqPageState, updateTask}
+use X86User.Machine.AddressSpace.{Buffer-addresses}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get}
+use X86User.Machine.KernelProg.{◌>>=◌, ◌>>◌}
+
+-- The frame shows the vector, and an error code of zero unless `more` has another.
+unfoldable pub signalFault :
+    (i : Nat) (u : UserRegs) (vector : Byte) (more : List (Nat × U64)) (signo : Signo)
+    (code : Bits 32) (address : U64)
+    → M UserRegs
+signalFault i u vector more signo code address = do
+  let words = (Sigframe.trapno, Bits.zext 64 vector) ∷ (Sigframe.err, 0 # 64) ∷ more
+  let trap = List.map (λ x. (x.0, Bits.toBytes x.1)) words
+  modifyState (forceSignal i signo code (Bits.zext 256 address))
+  deliver i trap λ _. u
+
+-- A guard may count as mapped or not. The error code shows the access, and may
+-- also show a present page (bit 0), a reserved bit (3) or a protection key (5).
+unfoldable pub signalPageFault :
+    (i : Nat) (u : UserRegs) (la : U64) (kind : AccessKind) (x : MmState) → M UserRegs
+signalPageFault i u la kind x = do
+  let access = Bits.ofFlags 64 [ (2, true), (1, kind == write), (4, kind == execute) ]
+  let reason = access ||| ((← choose (KernelChoice.faultCode la)) &&& 0x29 # 64)
+  let page = pageOf la
+  counts ← chance Chance.countsAsMapped
+  let mapped = Option.any (λ m. m.state != PageState.guard || counts) (Table.get x.pages page)
+  let signal = signalFault i u (14 # 8) [ (Sigframe.err, reason), (Sigframe.cr2, la) ]
+  if MmState-pastEof x kind page
+      then signal SIGBUS BUS_ADRERR la
+      else signal SIGSEGV (if mapped then SEGV_ACCERR else SEGV_MAPERR) la
+
+-- A trap clears the resume flag, and #GP may.
+unfoldable pub clearResume : (u : UserRegs) → UserRegs
+clearResume u = record u { systemFlags.rf = false }
+
+-- INT3 has one byte, and INT 3 two.
+unfoldable pub breakpoint : (i : Nat) (u : UserRegs) → M UserRegs
+breakpoint i u = do
+  let size : Nat = if (← pinRead u.rip 1) == [ 0xCD # 8 ] then 2 else 1
+  demand (List.contains [ [ 0xCC # 8 ], [ 0xCD # 8, 3 # 8 ] ] (← pinRead u.rip size))
+  signalFault i (record (clearResume u) { rip = u.rip + Bits.ofNat 64 size }) (3 # 8) [] SIGTRAP
+      SI_KERNEL (0 # 64)
+
+-- The first exception that is raised and not masked. With none, the fault is ignored.
+unfoldable pub floatFault :
+    (i : Nat) (u : UserRegs) (e : Exception) (raised masked : FloatExceptions) → M UserRegs
+floatFault i u e raised masked =
+    let codes : List (FloatException × Bits 32) = [
+      (invalid, FPE_FLTINV),
+      (zeroDivide, FPE_FLTDIV),
+      (overflow, FPE_FLTOVF),
+      (denormal, FPE_FLTUND),
+      (underflow, FPE_FLTUND),
+      (inexact, FPE_FLTRES),
+    ] in
+    elim (List.find? (λ x. Table.get raised x.0 && ! Table.get masked x.0) codes) [
+      | none ↦ exitToUser i u
+      | some x ↦ signalFault i u (Exception-vector e) [] SIGFPE x.1 u.rip
+    ]
+
+-- With permission, the thread gets tile data and the instruction starts again.
+unfoldable pub tileFault : (i : Nat) (u : UserRegs) → M UserRegs
+tileFault i u = do
+  if Option.isSome (← get).tileGrant
+      then do modifyState (updateTask i λ t. record t { hasTiles = true }); exitToUser i u
+      else do modifyState (forceSignal i SIGILL ILL_ILLOPC (Bits.zext 256 u.rip)); deliverSignal i u
+
+-- Undefined if Linux may emulate the instruction (UMIP: opcode 0F 00 or 0F 01, also after a prefix
+-- of Xen or KVM, which starts with 0F 0B) or skip it (CLI and STI, with I/O privilege).
+unfoldable pub demandNotEmulated : (rip : U64) → M Unit
+demandNotEmulated rip = do
+  let space = State.space (← get)
+  let size : AccessKind → Nat = λ kind. List.length (
+      List.takeWhile Option.isSome
+        (Buffer-addresses (record { start = rip; size = 15; kind = kind }) space))
+  let isPrefix : Byte → Bool = λ b.
+      Bits.field b 4 4 == 4
+      || List.contains [ 0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3 ]
+          (Bits.toNat b)
+  let opcode = u64At (List.dropWhile isPrefix (← pinRead rip (max (size read) (size execute)))) 0
+  demand (
+      ! List.contains [ 0x000F, 0x010F, 0x0B0F ] (Bits.field opcode 0 16)
+      && ! List.contains [ 0xFA, 0xFB ] (Bits.field opcode 0 8))

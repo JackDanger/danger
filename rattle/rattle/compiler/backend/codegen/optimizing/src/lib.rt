@@ -1,0 +1,113 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The O3 backend: MIR to x86-64 machine code, through the optimizer.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
+ghost { from Rattle.o3_graph.specs.Halves use MayLower };
+ghost { from Rattle.o3_interface.specs.Compiled use IsCompiled, IsJoinOf };
+ghost { from Rattle.o3_pipeline.specs.Ready use Ready as Ready_ };
+ghost { from RattleLemmas.Results use IfOk };
+
+pub mod causes;
+
+use base::ItemId;
+use layout::Layouts;
+use limits::MAX_OFFSET;
+use mir::Function;
+pub use o3_pipeline::{Options, Tables};
+use object::{Code, Relocation};
+use to_mid::Lowered;
+use x64_backend::{Compiled, Signatures};
+
+/// Why a function is left to the one-pass backend.
+#[derive(Clone, Copy, Debug)]
+pub enum Declined {
+    /// A type is too large, or nests too deeply.
+    CannotStart,
+    Lowering(to_mid::Declined),
+    Optimizing(o3_pipeline::Declined),
+    /// The code is over `MAX_OFFSET`.
+    LargeCode,
+}
+
+/// How often the blocks of the next function ran in training, when it had this shape and these marks.
+pub fn take_counts(tables: &mut Tables, shape: u32, counts: &[u8], marks: &[u16])
+    requires { Ready_ tables.old }
+    ensures { Ready_ tables.new }
+{
+    o3_pipeline::take_counts(tables, shape, counts, marks);
+}
+
+/// Stands in for `x64_backend::compile`.
+pub fn compile<'a, level l>(
+    id: ItemId,
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+    options: Options,
+    tables: &mut Tables,
+) -> Result<Compiled, Declined>
+where
+    l >= 1,
+    logic l
+    requires { Ready_ tables.old }
+    ensures ready { Ready_ tables.new }
+    ensures has_shapes { IfOk result λ _. MayLower function.now layouts.now }
+    ensures has_bytes { IfOk result λ it. 0 < length it.code.bytes }
+    ensures is_compiled {
+        IfOk result λ it. IsCompiled id function.now layouts.now signatures.now it.code it.slots
+    }
+{
+    if function.generics.parameter_count == 0 && !x64_backend::can_start(function, layouts) {
+        return Err(Declined::CannotStart);
+    }
+
+    let lowered = to_mid::lower(id, function, layouts, signatures);
+    let Lowered {
+        graph,
+        wrapper,
+        slots,
+        refused_plan,
+    } = match lowered {
+        Ok(lowered) => lowered,
+        Err(reason) => return Err(Declined::Lowering(reason)),
+    };
+
+    o3_pipeline::note_plan(tables, refused_plan);
+    let body = match o3_pipeline::optimize(&graph, options, tables) {
+        Ok(body) => body,
+        Err(reason) => return Err(Declined::Optimizing(reason)),
+    };
+    if wrapper.bytes().len() + body.bytes().len() > MAX_OFFSET as usize {
+        return Err(Declined::LargeCode);
+    }
+
+    let code = join(&wrapper, body);
+    Ok(Compiled { code, slots })
+}
+
+fn join(first: &Code, second: Code) -> Code
+    requires { length first.now.bytes + length second.bytes ≤ MAX_OFFSET }
+    ensures joins { IsJoinOf first.now second result }
+    ensures has_second { length second.bytes ≤ length result.bytes }
+{
+    let mut relocations = first.relocations().to_vec();
+    if first.bytes().is_empty() {
+        return second;
+    }
+
+    let start = first.bytes().len();
+    let mut bytes = first.bytes().to_vec();
+    bytes.extend_from_slice(second.bytes());
+
+    for relocation in second.relocations() {
+        let offset = start as u32 + relocation.offset();
+        relocations.push(Relocation::new(offset, relocation.field(), relocation.target()));
+    }
+    Code::new(bytes, relocations)
+}

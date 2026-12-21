@@ -1,0 +1,145 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The parts from which the code puts an intrinsic's expansion together.
+
+from Prim.Native.Nat use ℕ
+from Rattle.body.specs.Erasure use erase, is_marker, term_index
+use Rattle.body.specs.Intrinsics as it
+from Rattle.body.specs.Intrinsics use Intrinsic, drops, nothing
+from Rattle.lower.specs.Internal.Emitting use Writes
+from Rattle.lower.specs.Internal.Erasures.Erasing use HasEntry, IsVisited
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, number, typed
+from Rattle.lower.specs.Known use bind, known_of
+from Rattle.lower.types use context-Error as Error, emitter-Emitter as Emitter
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as mir-Ty
+from Rattle.types.types use lang-LangItem as LangItem, table-Ty as Ty
+from RattleGenerated.Prelude use Result
+from RattleLanguage.Options use without
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Results use MatchResult
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.List use List, map
+from std.Option use Option, map as option_map, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- Whether `expand` may give something for so many generic arguments and operands.
+abbrev pub allows_by : (is_count : ℕ → ℕ → Bool) → Option Intrinsic → (types operands : ℕ) → Bool
+allows_by is_count found types operands =
+    let has = λ (m n : ℕ). is_count types m && is_count operands n in
+    elim found [
+      | Some it.size_of ↦ has 1 0
+      | Some it.align_of ↦ has 1 0
+      | Some it.uninit ↦ has 1 0
+      | Some (it.bulk _) ↦ is_count operands 3
+      | Some it.load ↦ has 1 1
+      | Some (it.unary _) ↦ has 1 1
+      | Some it.store ↦ has 1 2
+      | Some (it.binary _) ↦ has 1 2
+      | Some it.mul_add ↦ has 1 3
+      | Some it.load_unaligned ↦ has 1 1
+      | Some it.store_unaligned ↦ has 1 2
+      | Some it.select_one ↦ has 1 3
+      | Some it.reread ↦ has 2 1
+      | Some it.hide ↦ has 1 1
+      | Some it.drop_in_place ↦ has 2 1
+      | Some it.bit_cast ↦ has 2 1
+      | Some it.truncating_cast ↦ has 2 1
+      | Some it.saturating_cast ↦ has 2 1
+      | Some it.rounding_cast ↦ has 2 1
+      | Some it.table_of ↦ has 2 0
+      | Some it.is_same ↦ is_count operands 2
+      | Some it.retype ↦ is_count operands 1
+      | Some it.choose_bits ↦ is_count operands 1
+      | Some it.size_from ↦ is_count operands 1
+      | Some it.align_from ↦ is_count operands 1
+      | Some it.drop_from ↦ is_count operands 2
+      | _ ↦ true
+    ]
+
+abbrev pub allows : Option Intrinsic → (types operands : ℕ) → Bool
+allows = allows_by eqb
+
+abbrev pub atomic_of : Option Intrinsic → Mir.Ty → Option Mir.Intrinsic
+atomic_of (Some (it.atomic op)) ty = cond (it.has_atomics ty) (Some (op ty)) None
+atomic_of _ _ = None
+
+abbrev pub operation_of : Option Intrinsic → (ty pair : Option Mir.Ty) → Option Mir.Intrinsic
+operation_of (Some (it.of_mir op)) _ _ = Some op
+operation_of (Some it.select_one) ty _ = option_map Mir.Intrinsic.select ty
+operation_of (Some it.hide) ty _ = option_map Mir.Intrinsic.black_box ty
+operation_of (Some (it.wide op)) _ pair = option_map (Mir.wide op) pair
+operation_of (Some (it.atomic op)) ty _ =
+    bind (bind ty (atomic_of (Some (it.atomic op)))) it.if_typed
+operation_of _ _ _ = None
+
+abbrev pub unary_in : Option Intrinsic → Option Mir.UnaryOp
+unary_in (Some (it.unary op)) = Some op
+unary_in _ = None
+
+abbrev pub binary_in : Option Intrinsic → Option Mir.BinaryOp
+binary_in (Some (it.binary op)) = Some op
+binary_in _ = None
+
+abbrev pub table_for : Option Mir.GenericArg → Option Mir.Rvalue
+table_for (Some (Mir.known witness)) = Some (Mir.table_pointer witness)
+table_for _ = None
+
+abbrev pub chosen_bits : Mir.Ty → Option Mir.Operand → Option Mir.Rvalue
+chosen_bits (Mir.maybe_nan format) a = option_map (Mir.choose_bits format) a
+chosen_bits _ _ = None
+
+abbrev pub value_of :
+    Option Intrinsic → (ty other : Option Mir.Ty) (a b c : Option Mir.Operand) → Option Mir.Rvalue
+value_of found ty other a b c =
+    let between = λ (cast : Mir.Ty → Mir.Ty → Mir.Operand → Mir.Rvalue).
+      bind ty λ from. bind other λ to. option_map (cast from to) a in
+    elim found [
+      | Some it.size_of ↦ option_map Mir.size_of ty
+      | Some it.align_of ↦ option_map Mir.align_of ty
+      | Some it.uninit ↦ option_map (λ its. Mir.operand (Mir.constant its 0)) ty
+      | Some it.size_from ↦ option_map (λ table. Mir.size_from (Mir.table_part table 0)) a
+      | Some it.align_from ↦ option_map (λ table. Mir.align_from (Mir.table_part table 0)) a
+      | Some it.retype ↦ option_map Mir.operand a
+      | Some it.forget ↦ Some nothing
+      | Some it.inputs ↦ Some (Mir.static_pointer 2001)
+      | Some (it.binary op) ↦ bind ty λ its. bind a λ left. option_map (Mir.binary op its left) b
+      | Some (it.unary op) ↦ bind ty λ its. option_map (Mir.unary op its) a
+      | Some it.mul_add ↦
+          bind ty λ its. bind a λ x. bind b λ y. option_map (Mir.mul_add Mir.strict its x y) c
+      | Some it.bit_cast ↦ between Mir.bit_cast
+      | Some it.truncating_cast ↦ between Mir.truncating_cast
+      | Some it.saturating_cast ↦ between Mir.saturating_cast
+      | Some it.rounding_cast ↦ between (Mir.rounding_cast Mir.strict)
+      | Some it.choose_bits ↦ bind ty λ its. chosen_bits its a
+      | _ ↦ None
+    ]
+
+-- The generic arguments that `expand` takes.
+abbrev pub erased_pairs : Scene → List Ty → List (Mir.Ty × Mir.TermIndex)
+erased_pairs s types =
+    let table = (typed s).table in
+    map (λ ty. (erase (lang s) table ty, term_index (lang s) table ty))
+      (without (is_marker (lang s) table) (map (number s) types))
+
+abbrev pub AreVisited : Emitter → List Ty → Type 0
+AreVisited emitter = All λ ty. HasEntry emitter.erasure.now ty IsVisited
+
+abbrev pub IsTypeArgument : Emitter → List Ty → (index : ℕ) → Option mir-Ty → Type 0
+IsTypeArgument emitter types index result =
+    (s : Scene)
+    → Fits s emitter
+    → option_map ty_of result
+      ≡ option_map (λ (pair : Mir.Ty × Mir.TermIndex). pair.0)
+          (get_elem? (erased_pairs s types) index)
+
+abbrev pub DropsBy :
+    (old new : Emitter) → Result (Unit {0}) Error → (to : ℕ) → Mir.GenericArg → Mir.Operand → Type 0
+DropsBy old new result to witness target =
+    MatchResult result
+      (λ _. Writes old new λ s. drops (lang s).drop old.temporaries.cursor to witness target)
+      λ _. (known_of old.items.now old.local_items.all.now).lang LangItem.Drop ≡ None

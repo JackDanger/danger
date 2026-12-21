@@ -1,0 +1,303 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A slice on the heap.
+
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::iter::FromIterator;
+use core::ops::{DerefSlice, DerefSliceMut, FromArray};
+use core::marker::Model;
+use core::mem;
+use core::option::ToTarget;
+use core::slice::{Iter, IterMut};
+use crate::boxed::Box;
+use crate::alloc::{checked_size, out_of_memory};
+use crate::intrinsics;
+use crate::slot::{self, Slots};
+use crate::vec::{IntoIter, Vec};
+
+/// A contract sees the list of its elements.
+pub struct BoxSlice<T> {
+    slots: Slots<T>,
+    ghost are_full: { specs.slot.AreFull slots },
+}
+
+impl<T> Model for BoxSlice<T> {
+    ghost Value = { List T };
+    ghost BoxSlice = { λ slots. specs.slot.contents slots };
+}
+
+impl<T> Vec<T> {
+    pub fn into_boxed_slice(mut self) -> BoxSlice<T>
+        ensures { result ≡ self }
+    {
+        self.shrink_to_fit();
+        let len = self.len();
+        let slots = Slots::from_vec(self);
+
+        // The heap may have refused the smaller block.
+        if slots.capacity() != len {
+            out_of_memory();
+        }
+        BoxSlice { slots }
+    }
+}
+
+impl<T> BoxSlice<T> {
+    #[inline]
+    pub fn into_vec(mut self) -> Vec<T>
+        ensures { result ≡ self }
+    {
+        let elements = self.take();
+
+        // It is empty now, and `T` may have no drop.
+        unsafe { mem::forget_linear(self) };
+        elements
+    }
+
+    #[inline]
+    pub fn as_ref(&self) -> &[T]
+        ensures { result.now ≡ self.now }
+    {
+        slot::values(self.slots.as_slice())
+    }
+
+    #[inline]
+    pub fn as_mut(&mut self) -> &mut [T]
+        ensures before { result.old ≡ self.old }
+        ensures after { self.new ≡ result.new }
+    {
+        slot::values_mut(self.slots.as_mut_slice())
+    }
+}
+
+impl<#[may_dangle] T> BoxSlice<T> {
+    #[inline]
+    fn take(&mut self) -> Vec<T>
+        ensures { result ≡ self.old }
+    {
+        let slots = mem::replace(&mut self.slots, Slots::new());
+        let len = slots.capacity();
+        slots.into_vec(len)
+    }
+}
+
+unsafe impl<#[may_dangle] T: Drop> Drop for BoxSlice<T> {
+    fn drop(&mut self) {
+        let _elements = self.take();
+    }
+}
+
+impl<T: Clone> Clone for BoxSlice<T> {
+    ghost is_clone = { specs.clone.AreClones T-Clone.is_clone };
+    ghost exact = { specs.clone.if_each T-Clone.is_clone T-Clone.exact };
+
+    fn clone(&self) -> BoxSlice<T> {
+        BoxSlice::<T>::from(self.as_ref())
+    }
+}
+
+impl<T> AsSlice<T> for BoxSlice<T> {
+    ghost as_ref_gives = { λ it items. items ≡ it };
+
+    fn as_ref(&self) -> &[T] {
+        BoxSlice::as_ref(self)
+    }
+}
+
+impl<T> AsMutSlice<T> for BoxSlice<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        BoxSlice::as_mut(self)
+    }
+}
+
+impl<T> DerefSlice for BoxSlice<T> {
+    type Elem = T;
+
+    ghost has_elements = { λ boxed elements. elements ≡ boxed };
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        BoxSlice::as_ref(self)
+    }
+}
+
+impl<T> DerefSliceMut for BoxSlice<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        BoxSlice::as_mut(self)
+    }
+}
+
+impl<'a, T> ToTarget for &'a BoxSlice<T> {
+    type Target = &'a [T];
+
+    ghost to_target_gives = { λ it target. target.now ≡ it.now };
+
+    fn to_target(it: &'a BoxSlice<T>) -> &'a [T] {
+        it.as_ref()
+    }
+}
+
+impl<'a, T> ToTarget for &'a mut BoxSlice<T> {
+    type Target = &'a mut [T];
+
+    ghost to_target_gives = { λ it target. (target.old ≡ it.old) × (it.new ≡ target.new) };
+
+    fn to_target(it: &'a mut BoxSlice<T>) -> &'a mut [T] {
+        it.as_mut()
+    }
+}
+
+// ---- It is compared as a `Vec` is.
+
+impl<T: PartialEq> PartialEq for BoxSlice<T> {
+    ghost eq = { λ x y. specs.cmp.list_eq T-PartialEq.eq x y };
+
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl<T: Eq> Eq for BoxSlice<T> {}
+
+impl<T: PartialOrd> PartialOrd for BoxSlice<T> {
+    ghost partial_cmp = { λ x y. specs.cmp.list_partial_cmp T-PartialOrd.partial_cmp x y };
+
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.as_ref().partial_cmp(&other.as_ref())
+    }
+}
+
+impl<T: Ord> Ord for BoxSlice<T> {
+    ghost cmp = { λ x y. specs.cmp.list_cmp T-Ord.cmp x y };
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_ref().cmp(&other.as_ref())
+    }
+}
+
+impl<T: Hash> Hash for BoxSlice<T> {
+    ghost hash = { specs.hash.slice T-Hash.is_byte T-Hash.hash };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_ref().hash(state);
+    }
+}
+
+core::lang::rust::loose_like!([] BoxSlice<T>, |it| &it.as_ref());
+
+// ---- Conversions
+
+impl<T> Default for BoxSlice<T> {
+    ghost is_default = { λ it. it ≡ [] };
+
+    fn default() -> BoxSlice<T> {
+        BoxSlice {
+            slots: Slots::new(),
+        }
+    }
+}
+
+impl<T> From<Vec<T>> for BoxSlice<T> {
+    ghost from_gives = { λ elements boxed. boxed ≡ elements };
+
+    fn from(elements: Vec<T>) -> BoxSlice<T> {
+        elements.into_boxed_slice()
+    }
+}
+
+impl<'a, T: Clone> From<&'a [T]> for BoxSlice<T> {
+    ghost from_gives = { λ elements copy. specs.clone.AreClones T-Clone.is_clone elements.now copy };
+
+    fn from(elements: &'a [T]) -> BoxSlice<T> {
+        let mut copy = Vec::with_capacity(elements.len());
+        copy.extend_from_slice(elements);
+        copy.into_boxed_slice()
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for BoxSlice<T> {
+    ghost from_gives = { λ array boxed. boxed ≡ array };
+
+    fn from(array: [T; N]) -> BoxSlice<T> {
+        Vec::<T>::from(array).into_boxed_slice()
+    }
+}
+
+impl<T, const N: usize> FromArray<Box<[T; N]>> for BoxSlice<T> {
+    ghost coerces = { λ boxed elements. elements ≡ boxed };
+
+    fn from_array(boxed: Box<[T; N]>) -> BoxSlice<T> {
+        in_same_block(boxed).into_boxed_slice()
+    }
+}
+
+#[inline]
+pub(super) fn in_same_block<T, const N: usize>(boxed: Box<[T; N]>) -> Vec<T>
+    ensures { result ≡ boxed }
+{
+    // Elements with no size may be too many for a vector.
+    checked_size::<T>(N);
+    unsafe { Vec::from_parts(intrinsics::retype(Box::into_raw_linear(boxed)), N, N) }
+}
+
+impl<T> From<BoxSlice<T>> for Vec<T> {
+    ghost from_gives = { λ boxed elements. elements ≡ boxed };
+
+    fn from(boxed: BoxSlice<T>) -> Vec<T> {
+        boxed.into_vec()
+    }
+}
+
+// ---- Iteration
+
+impl<T> FromIterator<T> for BoxSlice<T> {
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> BoxSlice<T>
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = Vec::new();
+        for item in items {
+            collected.push(item);
+        }
+        collected.into_boxed_slice()
+    }
+}
+
+impl<T> IntoIterator for BoxSlice<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    ghost into_iter_gives = { λ it made. made ≡ it };
+
+    fn into_iter(self) -> IntoIter<T> {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a BoxSlice<T> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    ghost into_iter_gives = { λ it made. made ≡ it.now };
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.as_ref().iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut BoxSlice<T> {
+    type Item = &'a mut T;
+    type IntoIter = IterMut<'a, T>;
+
+    ghost into_iter_gives = { specs.iter.LendsAll };
+
+    fn into_iter(self) -> IterMut<'a, T> {
+        self.as_mut().iter_mut()
+    }
+}

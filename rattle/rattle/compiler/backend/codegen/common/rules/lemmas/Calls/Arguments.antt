@@ -1,0 +1,326 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call's words in order are the arguments and the result that the convention asks for.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use Place
+from Rattle.o3_rules.specs.Lemmas.Calls.Places use
+    IsFree, argument_is_next, first_word, free_before, next_is_free, past_next, pointer_found,
+    result_place_found, stack_count
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use still_stands
+from Rattle.o3_tracking.specs.Activation use Activation, IsOwn, setting
+from Rattle.o3_tracking.specs.Arguments use
+    ArePassedAt, ArePassedIn, IsInWords, IsPassedAt, IsPassedIn, last_places, last_words,
+    next_place, places_for, places_of
+from Rattle.o3_tracking.specs.Words use
+    AreArguments, Has, IsAboveCallee, IsArgument, Received, Sends, Sent, Use, is_lent, room_at,
+    the_signature, word_in
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    HasDescriptor, Passing, Taken, after_argument, by_address, in_float, in_many_words,
+    in_two_words, in_word, none_taken, not_passed, take_next
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, holds_weaken
+from Rattle.x64_refinement.specs.Linking use callee_of, result_of
+from RattleFunction.Processor use Routine
+from RattleFunction.Proofs.Frame use Grows
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Value use Value
+from RattleTables.View use Extends
+from native.List use length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- The second of two words comes after the first.
+second_word : (taken : Taken) (places : List Place) (low high : ℕ) (words : List ℕ)
+    → word_in
+        (places_for in_two_words taken ++ places)
+        (low ∷ high ∷ words)
+        (next_place in_word (take_next in_word taken))
+      ≡ some high
+second_word taken places low high words =
+    let second = next_place in_word (take_next in_word taken) in
+    past_next taken _ [ next_place in_word taken ] (second ∷ places) [ low ] (high ∷ words) second
+      (argument_is_next in_word taken) refl (next_is_free (take_next in_word taken) in_word)
+    ∙ first_word second places high words
+
+mod _ (this : Activation) (now : MirState) (bytes : Bytes) where
+  -- ## Lengths
+
+  pub passed_count :
+      (Lies : Range → Type 0) (passing : Passing) (value : Value) (words : List ℕ) (taken : Taken)
+      → IsPassedAt this now bytes Lies passing value words
+      → length words ≡ length (places_for passing taken)
+  passed_count _ not_passed _ _ _ same = ap length same
+  passed_count _ in_word _ [ _ ] _ _ = refl
+  passed_count _ in_float _ [ _ ] _ _ = refl
+  passed_count _ (in_many_words _) _ [ _ ] _ _ = refl
+  passed_count _ by_address _ [ _ ] _ _ = refl
+  passed_count _ in_two_words _ [ _, _ ] _ _ = refl
+  passed_count _ _ _ _ _ never = absurd never
+
+  pub arguments_count :
+      (Lies : Range → Type 0) (passings : List Passing) (values : List Value) (words : List ℕ)
+      (taken : Taken)
+      → ArePassedAt this now bytes Lies passings values words
+      → (length words ≡ length (places_of passings taken)) × (length passings ≤ length values)
+  arguments_count _ [] _ _ _ same = (ap length same, omega only)
+  arguments_count _ (_ ∷ _) [] _ _ never = absurd never
+  arguments_count Lies (passing ∷ others) (value ∷ rest) _ taken (own, later, same, first, more) =
+      let after = after_argument passing taken in
+      omega only (ap length same, length-append own later,
+        length-append (places_for passing taken) (places_of others after),
+        passed_count Lies passing value own taken first,
+        arguments_count Lies others rest later after more)
+
+  -- ## Words in order, and words by place
+
+  -- Only the places that are still free matter.
+  mod _ (With Other : Use) where
+    abbrev Implies : Taken → Type 1
+    Implies taken =
+        (place : Place) (Then : ℕ → Type 0)
+        → IsFree taken place
+        → With place Then
+        → Other place Then
+
+    argument_with :
+        (change : (place : Place) (First Then : ℕ → Type 0)
+          → ((n : ℕ) → First n → Then n)
+          → With place First
+          → With place Then)
+        (passing : Passing) (value : Value) (taken : Taken)
+        → Implies taken
+        → IsArgument this now bytes With passing value taken
+        → IsArgument this now bytes Other passing value taken
+    argument_with _ not_passed _ _ _ _ = tt
+    argument_with change in_two_words _ taken implies it =
+        let is_free =
+          free_before taken _ (places_for in_word taken) _ (argument_is_next in_word taken)
+            (next_is_free (take_next in_word taken) in_word) in
+        implies _ _ (next_is_free taken in_word) (change _ _ _ (λ _. implies _ _ is_free) it)
+    argument_with _ in_float _ taken implies it = implies _ _ (next_is_free taken in_float) it
+    argument_with _ _ _ taken implies it = implies _ _ (next_is_free taken in_word) it
+
+    arguments_with :
+        (change : (place : Place) (First Then : ℕ → Type 0)
+          → ((n : ℕ) → First n → Then n)
+          → With place First
+          → With place Then)
+        (passings : List Passing) (values : List Value) (taken : Taken)
+        → Implies taken
+        → AreArguments this now bytes With passings values taken
+        → AreArguments this now bytes Other passings values taken
+    arguments_with _ [] _ _ _ _ = tt
+    arguments_with _ (_ ∷ _) [] _ _ _ = tt
+    arguments_with change (passing ∷ others) (value ∷ rest) taken implies each =
+        (argument_with change passing value taken implies each.0,
+          arguments_with change others rest (after_argument passing taken)
+            (λ place Then free. implies place Then (
+              free_before taken _ (places_for passing taken) place (argument_is_next passing taken)
+                free))
+            each.1)
+
+  sent_argument :
+      (passing : Passing) (value : Value) (own : List ℕ) (taken : Taken) (places : List Place)
+      (words : List ℕ)
+      → IsPassedIn this now bytes passing value own
+      → IsArgument this now bytes
+          (Sent (places_for passing taken ++ places) (own ++ words))
+          passing value taken
+  sent_argument not_passed _ _ _ _ _ _ = tt
+  sent_argument in_word _ [ word ] taken places words has =
+      (word, first_word (next_place in_word taken) places word words, has)
+  sent_argument in_float _ [ word ] taken places words has =
+      (word, first_word (next_place in_float taken) places word words, has)
+  sent_argument (in_many_words _) _ [ word ] taken places words has =
+      (word, first_word (next_place in_word taken) places word words, has)
+  sent_argument by_address _ [ word ] taken places words has =
+      (word, first_word (next_place in_word taken) places word words, has)
+  sent_argument in_two_words _ [ low, high ] taken places words has = (low,
+      first_word (next_place in_word taken) (next_place in_word (take_next in_word taken) ∷ places)
+        low (high ∷ words),
+      (high, second_word taken places low high words, has))
+  sent_argument _ _ _ _ _ _ never = absurd never
+
+  pub sent_arguments :
+      (passings : List Passing) (values : List Value) (words : List ℕ) (taken : Taken)
+      (last : List Place) (more : List ℕ)
+      → ArePassedIn this now bytes passings values words
+      → AreArguments this now bytes
+          (Sent (places_of passings taken ++ last) (words ++ more))
+          passings values taken
+  sent_arguments [] _ _ _ _ _ _ = tt
+  sent_arguments (_ ∷ _) [] _ _ _ _ _ = tt
+  sent_arguments (passing ∷ others) (value ∷ rest) _ taken last more
+        (own, later, same, first, each) =
+      let after = after_argument passing taken in
+      let places = places_of others after ++ last in
+      subst₂
+        (λ all_places all_words.
+          AreArguments this now bytes (Sent all_places all_words) (passing ∷ others) (value ∷ rest)
+            taken)
+        (sym (append_assoc (places_for passing taken) (places_of others after) last))
+        (sym (ap (◌++ more) same ∙ append_assoc own later more))
+        (sent_argument passing value own taken places (later ++ more) first,
+          arguments_with (Sent places (later ++ more))
+            (Sent (places_for passing taken ++ places) (own ++ (later ++ more)))
+            (λ _ _ _ implies (n, found, holds). (n, found, implies n holds)) others rest after
+            (λ place _ free (n, found, holds). (n,
+              past_next taken after (places_for passing taken) places own (later ++ more) place
+                  (argument_is_next passing taken)
+                  (passed_count (IsAboveCallee this now bytes) passing value own taken first) free
+                ∙ found,
+              holds))
+            (sent_arguments others rest later after last more each))
+
+  -- The row may have more places.
+  pub sent_among :
+      (passings : List Passing) (values : List Value) (words : List ℕ) (taken : Taken)
+      (row : List Place) (all : List ℕ)
+      → ((place : Place) (n : ℕ)
+          → word_in (places_of passings taken) words place ≡ some n
+          → word_in row all place ≡ some n)
+      → ArePassedIn this now bytes passings values words
+      → AreArguments this now bytes (Sent row all) passings values taken
+  sent_among passings values words taken row all among passed =
+      arguments_with (Sent (places_of passings taken ++ []) (words ++ [])) (Sent row all)
+        (λ _ _ _ implies (n, found, holds). (n, found, implies n holds)) passings values taken
+        (λ place _ _ (n, found, holds). (n,
+          among place n (rw (append-nil words, append-nil (places_of passings taken)) at found),
+          holds))
+        (sent_arguments passings values words taken [] [] passed)
+
+  -- ## One more argument
+
+  mod _ (Lies : Range → Type 0) (passing : Passing) (value : Value) where
+    pub one_more_argument :
+        (passings : List Passing) (values others : List Value) (words own : List ℕ)
+        → length passings ≡ length values
+        → ArePassedAt this now bytes Lies passings (values ++ (value ∷ others)) words
+        → IsPassedAt this now bytes Lies passing value own
+        → ArePassedAt this now bytes Lies
+            (passings ++ [ passing ])
+            (values ++ (value ∷ others))
+            (words ++ own)
+    one_more_argument [] [] _ _ own _ same last =
+        (own, [], ap (◌++ own) same ∙ sym (append-nil own), last, refl)
+    one_more_argument [] (_ ∷ _) _ _ _ never _ _ = absurd (omega only never)
+    one_more_argument (_ ∷ _) [] _ _ _ never _ _ = absurd (omega only never)
+    one_more_argument (_ ∷ passings) (_ ∷ values) others _ own count (first, later, same, it, rest)
+          last =
+        (first, later ++ own, ap (◌++ own) same ∙ append_assoc first later own, it,
+          one_more_argument passings values others later own (omega only count) rest last)
+
+-- ## As the state changes
+
+mod _ (this : Activation) (now later : MirState) (bytes new : Bytes)
+    (memory : Grows (setting this) now.memory later.memory)
+    (tables : Extends now.tables.view later.tables.view) where
+  pub still_has : (value : Value) (actual : ℕ → ℕ)
+      → Has this now bytes value actual
+      → Has this later new value actual
+  still_has _ _ = holds_weaken (still_stands this now later memory tables)
+
+  pub still_in_words : (passing : Passing) (value : Value) (words : List ℕ)
+      → IsInWords this now bytes passing value words
+      → IsInWords this later new passing value words
+  still_in_words in_word value [ _ ] = still_has value _
+  still_in_words in_float value [ _ ] = still_has value _
+  still_in_words in_two_words value [ _, _ ] = still_has value _
+  still_in_words (in_many_words _) value [ _ ] = still_has value _
+  still_in_words _ _ _ = absurd
+
+  mod _ (Lies Stays : Range → Type 0)
+      (kept : (part : Range)
+        → Lies part
+        → Stays part
+          × ((address : ℕ) → in_range part address ≡ true → new address ≡ bytes address)) where
+    pub still_passed : (passing : Passing) (value : Value) (words : List ℕ)
+        → IsPassedAt this now bytes Lies passing value words
+        → IsPassedAt this later new Stays passing value words
+    still_passed not_passed _ _ same = same
+    still_passed by_address value [ address ] (lies, has) =
+        let (stays, same) = kept _ lies in
+        (stays,
+          holds_moves _ (still_has value _ has)
+            λ i inside. same (address + i) (grind_qf only inside))
+    still_passed by_address _ _ never = absurd never
+    still_passed passing value words it = still_in_words passing value words it
+
+    pub all_still_passed : (passings : List Passing) (values : List Value) (words : List ℕ)
+        → ArePassedAt this now bytes Lies passings values words
+        → ArePassedAt this later new Stays passings values words
+    all_still_passed [] _ _ same = same
+    all_still_passed (_ ∷ _) [] _ never = never
+    all_still_passed (passing ∷ others) (value ∷ rest) _ (own, more, same, first, each) = (own,
+        more, same, still_passed passing value own first, all_still_passed others rest more each)
+
+-- ## A whole call
+
+mod _ (this : Activation) (now : MirState) (bytes : Bytes) (routine : Routine)
+    (arguments : List Value) where
+  abbrev pub parameters_of : List Passing
+  parameters_of = (the_signature this now bytes routine arguments (Received [] [])).parameters
+
+  abbrev pub result_passing : Passing
+  result_passing = (the_signature this now bytes routine arguments (Received [] [])).result
+
+  pub sends : (words : List ℕ) (has_result_place has_pointer : Bool) (address pointer : ℕ)
+      → ArePassedIn this now bytes parameters_of arguments words
+      → (0 < length (callee_of routine).generic_args
+          → (has_pointer ≡ true) × HasDescriptor now.tables.view (callee_of routine) pointer)
+      → (result_passing ≡ by_address
+          → (has_result_place ≡ true)
+            × IsAboveCallee this now bytes (room_at this now bytes (result_of routine) address))
+      → ((it : ℕ) → is_lent this now bytes routine arguments address it ≡ true → IsOwn this now it)
+      → Sends this now bytes routine arguments
+          (places_of parameters_of none_taken ++ last_places has_result_place has_pointer)
+          (words ++ last_words has_result_place has_pointer address pointer)
+          address
+  sends words has_result_place has_pointer address pointer passed descriptor result lends =
+      let count =
+        (arguments_count this now bytes (IsAboveCallee this now bytes) parameters_of arguments words
+          none_taken passed).0 in
+      record {
+        passes = record {
+          has_arguments =
+              sent_arguments this now bytes parameters_of arguments words none_taken
+                (last_places has_result_place has_pointer)
+                (last_words has_result_place has_pointer address pointer) passed;
+          has_descriptor = λ is_generic.
+              let (has, describes) = descriptor is_generic in
+              (pointer,
+                rw has (pointer_found parameters_of words count address pointer has_result_place),
+                describes);
+          has_result_place = λ is_by_address.
+              let (has, is_above) = result is_by_address in
+              (address,
+                rw has (result_place_found parameters_of words count address pointer has_pointer),
+                (refl, is_above));
+        };
+        stack_count = stack_count parameters_of has_result_place has_pointer;
+        lends_its_own = lends;
+      }
+
+  -- With no descriptor and no result by address, as for the linker's routines.
+  pub sends_only_arguments : (words : List ℕ) (address : ℕ)
+      → ArePassedIn this now bytes parameters_of arguments words
+      → length (callee_of routine).generic_args ≡ 0
+      → ¬ (result_passing ≡ by_address)
+      → Sends this now bytes routine arguments (places_of parameters_of none_taken) words address
+  sends_only_arguments words address passed is_plain in_registers =
+      subst₂ (λ places all_words. Sends this now bytes routine arguments places all_words address)
+        (append-nil _) (append-nil words)
+        (sends words false false address 0 passed (λ never. absurd (omega only (never, is_plain)))
+          (λ never. absurd (in_registers never)) λ it. not_lent result_passing _ in_registers)
+    where
+      not_lent : {Goal : Type 0} (passing : Passing) (test : Bool)
+          → ¬ (passing ≡ by_address)
+          → elim passing as (λ _. Bool) [ by_address ↦ test | _ ↦ false ] ≡ true
+          → Goal
+      not_lent by_address _ never _ = absurd (never refl)
+      not_lent _ _ _ never = absurd (cc only never)

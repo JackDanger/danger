@@ -1,0 +1,415 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Storage, labels and aborts, from what the builder wrote.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.ids.types use Label
+from Rattle.mid.specs.Graph use Code
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Names use Callee
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Serving use either_way
+from Rattle.o3_rules.specs.Lemmas.Control use abort_rule, label_rule, starting_fewer, then_jumps
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Scopes use storage_rule
+from Rattle.o3_tracking.specs.Known use IsUnmirrored, Run
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, AreHidden, AreOfOthers
+from Rattle.o3_tracking.specs.Statements use leaving
+from Rattle.o3_tracking.specs.Within use AreUsed
+from Rattle.to_mid.specs.Internal.Calls use Traps
+from Rattle.to_mid.specs.Internal.Code use Binds, Nothing, Writes
+from Rattle.to_mid.specs.Internal.Control.Resuming use BindsBelow, ResumesHere
+from Rattle.to_mid.specs.Internal.Control.Walking use
+    CoversBody, IsClosed, IsWalking, Nesting, OwnsNothing, PassesBody, Resumes, Serves, Strides,
+    WalksBody, WalksStatement, bare, is_ahead, is_here, is_past, left_by, nesting, storage_of
+from Rattle.to_mid.specs.Internal.Operands use Allocates, GivesStorage, HidesStorage
+from Rattle.to_mid.specs.Internal.Shared.Chains use added_by
+from Rattle.to_mid.specs.Internal.Shared.Storing use
+    AllocatesIn, FreesStorage, HideExits, given_after, is_shadowed
+from Rattle.to_mid.specs.Internal.Slots use IsReady, fixed, is_away_in, is_unread, setting
+from Rattle.to_mid.specs.Internal.Statements use
+    Achieves, LowersLeaf, MayWrite, Setting, exits_in, labels_of, loans_in, owned_in, point_in,
+    resume_point, scope_of
+from Rattle.to_mid.specs.Lemmas.Building.Asking use asks_none, same_slots
+from Rattle.to_mid.specs.Lemmas.Building.Sequencing use Plainly, both_used, conclude, leaf, writing
+from Rattle.to_mid.specs.Lemmas.Building.Structures use found_block, same_ready, with_out
+from Rattle.to_mid.specs.Lemmas.Building.Writing use no_code, ◌▷◌
+from Rattle.to_mid.specs.Lemmas.Control.Covering use
+    covers_inside, covers_none, covers_parts, storage_after
+from Rattle.to_mid.specs.Lemmas.Control.Passing use
+    append_passes, ending_fewer, keeps_loans, left_hidden, skip_passes
+from Rattle.to_mid.specs.Lemmas.Control.Spares.Mirrors use is_unmirrored
+from Rattle.to_mid.specs.Lemmas.Control.Walking use
+    achieving, arrive, beside, fewer_loans, moved_back, moves_to, relends, resumes_onward, writes,
+    ◌⊳◌
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, shared-Shared as Shared,
+    shared-wrapper-Chain as Chain
+from Rattle.x64_refinement.specs.Internal.Uses use body_uses
+from RattleDenotation.Coroutine use from_label, inside
+from RattleFunction.Proofs.Blocks use by_test
+use RattleLanguage.Syntax as Mir
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option as prelude-Option, none, none as None, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Storage
+
+pub owned_pushed : (owned : List (ℕ × Ty)) (pointer : ℕ) (ty : Ty) (local : ℕ)
+    → owned_in owned pointer ≡ none
+    → owned_in (owned ++ [ (pointer, ty) ]) local
+      ≡ cond (eqb pointer local) (some (ty_of ty)) (owned_in owned local)
+owned_pushed [] _ _ _ _ = refl
+owned_pushed ((own, other) ∷ rest) pointer ty local is_free =
+    let differs : eqb own pointer ≡ false = grind_qf only is_free in
+    let later = owned_pushed rest pointer ty local (rw differs at is_free) in
+    grind_qf only (differs, later)
+
+-- The plan has no spot for the storage.
+abbrev pub IsOrdinary : Lowering → Shared → (pointer : ℕ) → Type 1
+IsOrdinary pass shared pointer =
+    (it : Run)
+    → Serves it (fixed pass) shared
+    → (it.plan.cedes pointer ≡ none) × IsUnmirrored it pointer
+
+pub is_ordinary_if_open : (pass : Lowering) (shared : Shared) (pointer : ℕ)
+    → shared.is_generic ≡ true
+    → IsOrdinary pass shared pointer
+is_ordinary_if_open _ _ pointer generic _ serves =
+    let plain = (serves.if_shared generic).has_no_spares in
+    ((plain pointer).0, λ spare never. cc only (never, (plain spare).1))
+
+allocates_giving :
+    (old new : Lowering) (shared : Shared) (pointer : ℕ) (ty : Mir.Ty) (Needs : Run → Type 0)
+    (in_shadow : Bool)
+    → (is_shadowed old shared pointer ≡ true → in_shadow ≡ true)
+    → (shared.is_generic ≡ true → [] ≡ added_by old.layouts.now ty)
+    → IsOrdinary old shared pointer
+    → ((it : Run)
+        → Serves it (fixed old) shared
+        → AreUsed it [ Mir.with_storage pointer ty Mir.skip ]
+        → Needs it)
+    → (IsReady old
+        → owned_in old.owned pointer ≡ none
+        → (setting new ≡ setting old)
+          × Achieves old new
+              λ it _ from to. Needs it → GivesStorage old new in_shadow pointer ty it from to)
+    → AllocatesIn old new shared shared pointer ty None
+allocates_giving old new _ pointer ty _ _ lies is_added plain needs allocates walking _ is_free =
+    let (same, achieves) = allocates walking.is_ready is_free in
+    let same_owned = ap (λ (own : Setting). own.owned) same in
+    (ap (λ (own : Setting). own.course.resume_points) same, [], refl, is_added,
+      arrive _ (achieving walking (same_slots old new same) achieves) refl
+        λ it _ from to _ serves gives used targets left body end hidden is_body. record {
+          runs = λ points rest known now settled.
+              let (_, layout, start, has_layout, high, is_aligned, opens, sets) =
+                gives (needs it serves used)
+                  (it.call.is_at_entry, settled.is_placed, (plain it serves).0) in
+              (storage_rule {it = it} {scope = scope_of old} {targets = targets} start
+                  (λ flow. elim (hidden flow) [
+                    | inl none_seen ↦ inl none_seen
+                    | inr shadowed ↦ inr (high (lies shadowed))
+                  ])
+                  pointer ty body layout _ {from = from} {middle = to} {to = end} has_layout
+                  is_aligned (plain it serves).1 opens
+                  (λ other state given own bytes is_at public is_settled.
+                    sets other state given own bytes is_at public (rw same_owned is_settled))
+                  is_body).runs
+                points rest known now settled;
+        })
+
+pub allocates_closed : (old new : Lowering) (shared : Shared) (pointer : ℕ) (ty : Mir.Ty)
+    → (shared.is_generic ≡ true → [] ≡ added_by old.layouts.now ty)
+    → is_shadowed old shared pointer ≡ false
+    → IsOrdinary old shared pointer
+    → IsClosed old shared (Mir.copy pointer)
+    → Allocates old new pointer ty
+    → AllocatesIn old new shared shared pointer ty None
+allocates_closed old new shared pointer ty is_added plain ordinary closed =
+    allocates_giving old new shared pointer ty _ false (λ never. sym plain ∙ never) is_added
+      ordinary
+      λ it serves used. record { is_used = used; is_closed = closed it serves; spares = tt }
+
+mod _ (old new : Lowering) (shared : Shared) (pointer : ℕ) (ty : Mir.Ty)
+    (direct : shared.is_generic ≡ false) (is_own : is_away_in (fixed old) pointer ≡ false)
+    (unwanted : get_or old.ceding pointer None ≡ None) where
+  ordinary : IsOrdinary old shared pointer
+  ordinary _ serves =
+      let over = serves.if_direct direct in
+      (over.cedes pointer ∙ rw unwanted refl,
+        λ spare is_it.
+          is_unmirrored (fixed old) pointer (grind_qf only is_own) spare
+            (sym (over.is_lending.has_mirrors spare) ∙ is_it))
+
+  not_shared : shared.is_generic ≡ true → [] ≡ added_by old.layouts.now ty
+  not_shared generic = absurd (false≢true (sym direct ∙ generic))
+
+  pub allocates_directly :
+      is_unread (fixed old) pointer ≡ false
+      → Allocates old new pointer ty
+      → AllocatesIn old new shared shared pointer ty None
+  allocates_directly is_read =
+      allocates_closed old new shared pointer ty not_shared (grind_qf only (is_read, is_own))
+        ordinary
+        λ _ serves.
+          rw ((serves.if_direct direct).are_open pointer (grind_qf only is_own))
+            (grind_qf only (is_own, is_read))
+
+  pub hides_directly :
+      is_unread (fixed old) pointer ≡ true
+      → AreOfOthers (loans_in old) pointer
+      → HidesStorage old new pointer ty
+      → AllocatesIn old new shared shared pointer ty None
+  hides_directly is_hidden others hides walking covers =
+      let can_hide = (covers.if_direct direct).each _ (inl refl) is_hidden in
+      allocates_giving old new shared pointer ty _ true (λ _. refl) not_shared ordinary
+        (λ _ serves _.
+          ((serves.if_direct direct).have_no_home pointer (grind_qf only is_own)
+              (rw is_hidden refl),
+            others))
+        (hides can_hide) walking covers
+
+frees_storage : {pass : Lowering} {shared : Shared}
+    → IsWalking pass shared
+    → (new : Lowering) (outer : List ℕ) → new ≡ record pass { given = new.given }
+    → new.given ≡ outer
+    → Strides (λ it. record it { given = outer }) pass new shared shared (Plainly Nothing)
+frees_storage {pass} {shared} walking new outer is_new is_outer =
+    subst⁻¹
+      (λ last.
+        Strides (λ it. record it { given = outer }) pass last shared shared (Plainly Nothing))
+      is_new
+      (record {
+        nests = ap (λ given. record (nesting pass) { given = given }) is_outer;
+        is_walking = record {
+          is_ready = same_ready (record pass { given = new.given }) walking.is_ready;
+          may_lend = walking.may_lend;
+        };
+        same_kind = refl;
+        adds = asks_none;
+        achieves =
+            conclude _ (writing walking.is_ready (no_code pass.out))
+              λ _ _ _ _ _ written serves. (serves, written);
+      })
+
+pub walks_storage :
+    (old allocated pushed middle popped freed : Lowering) (before between after : Shared)
+    (pointer : ℕ) (ty : Ty) (saved : prelude-Option Chain) (body : Mir.Body)
+    → let entered = record allocated { owned = pushed.owned } in
+      AllocatesIn old allocated before between pointer (ty_of ty) saved
+      → pushed.owned ≡ allocated.owned ++ [ (pointer, ty) ]
+      → WalksBody entered middle between after body
+      → (middle.owned ≡ pushed.owned → popped.owned ≡ allocated.owned)
+      → AreAmong (loans_in popped) (loans_in middle)
+      → (is_shadowed old before pointer ≡ false → AreHidden (loans_in popped) × HideExits old)
+      → FreesStorage (record middle { owned = popped.owned; loans = popped.loans }) freed saved
+      → MayWrite old (Mir.with_storage pointer (ty_of ty) body)
+      → WalksStatement old freed before after (Mir.with_storage pointer (ty_of ty) body)
+walks_storage old allocated pushed middle popped freed before between _ pointer ty saved body
+      allocates is_pushed walks pops among hidden (is_freed, gives_back) may_write walking covers =
+    let statement = Mir.with_storage pointer (ty_of ty) body in
+    let is_free = may_write pointer refl in
+    let (covers_own, covers_body) =
+      covers_parts _ _ [ Mir.with_storage pointer (ty_of ty) Mir.skip ] _ covers in
+    let (points, extra, restores, is_added, begun) = allocates walking covers_own is_free in
+    let is_given = ap (λ (it : Nesting). it.given) begun.nests in
+    let entered = record allocated { owned = pushed.owned } in
+    let entering = moves_to begun.is_walking entered begun.is_walking.may_lend in
+    let within = λ (given : List ℕ). record (storage_of old before) { given = given } in
+    let (_, inner) = walks entering.is_walking (
+      subst⁻¹ (λ it. CoversBody it body) (storage_after begun ∙ ap within is_given)
+        (covers_inside (storage_of old before) (ty_of ty) extra body is_added covers_body)) in
+    let left = record middle { owned = popped.owned; loans = popped.loans } in
+    let leaving_it =
+      moves_to inner.is_walking left
+        (fewer_loans (loans_in popped) among inner.is_walking.may_lend) in
+    let freeing = frees_storage leaving_it.is_walking freed old.given is_freed (
+      gives_back
+      ∙ ap (given_after saved) (ap (λ (it : Nesting). it.given) inner.nests ∙ is_given)
+      ∙ restores) in
+    let same_owned = ap (λ (it : Nesting). it.owned) begun.nests in
+    let same_targets = ap (λ (it : Nesting). it.targets) begun.nests in
+    let labels : labels_of entered ≡ labels_of old =
+      ap (map λ (own : Label). own.id) same_targets in
+    let exits : exits_in entered ≡ exits_in old = ap (λ (it : Nesting). it.exits) begun.nests in
+    let owned : owned_in pushed.owned
+        ≡ (λ local. cond (eqb pointer local) (some (ty_of ty)) (owned_in old.owned local)) =
+      fun_ext λ local.
+        ap (λ all. owned_in all local) (is_pushed ∙ ap (◌++ [ (pointer, ty) ]) same_owned)
+        ∙ owned_pushed old.owned pointer ty local is_free in
+    let ends_with : loans_in freed ≡ loans_in popped = ap loans_in is_freed in
+    arrive _ (begun ⊳ entering ⊳ inner ⊳ leaving_it ⊳ freeing)
+      (λ i. record {
+        targets = (ap (λ (it : Nesting). it.targets) inner.nests ∙ same_targets) i;
+        exits = (ap (λ (it : Nesting). it.exits) inner.nests ∙ exits) i;
+        owned = (pops (ap (λ (it : Nesting). it.owned) inner.nests) ∙ same_owned) i;
+        given = old.given;
+      })
+      λ it graph from to _ _
+          (_, (bottom, (_, (halfway, is_allocated, (enters, _)), is_body), (stays, _)), (ends, _))
+          used.
+        let parts =
+          both_used it [ Mir.with_storage pointer (ty_of ty) Mir.skip ] (body_uses body) used in
+        let (passes, resumes) = is_body parts.1 in
+        let none_inside : (number : ℕ)
+            → Resumes entered middle (labels_of entered) (left_by entered middle)
+                (λ own. from_label own body) it graph bottom number
+            → Resumes old freed (labels_of old) (left_by old freed) (λ own. inside own statement) it
+                graph to number =
+          λ number.
+            let first = ap (λ all. point_in all number) points in
+            let last = ap (λ own. resume_point own number) is_freed in
+            elim [
+              | is_past before after ↦ is_past (sym first ∙ before) (last ∙ after)
+              | is_ahead same _ ↦ is_ahead (last ∙ same ∙ first) refl
+              | is_here _ _ _ _ _ _ _ free _ ↦
+                  let never = sym (ap (λ all. all pointer) owned) ∙ free pointer in
+                  absurd (grind_qf only never)
+            ] in
+        (rw ends_with (
+            is_allocated parts.0 (labels_of old) (leaving (loans_in popped) (exits_in old)) body to
+              (λ flow. by_test (is_shadowed old before pointer) inr λ plain. inl (
+                left_hidden (loans_in popped) (exits_in old) (hidden plain).0 (hidden plain).1
+                  flow))
+              (rw (← owned, ← labels, ← exits, enters, ← (stays ∙ ends))
+                (ending_fewer (exits_in entered) (loans_in middle) (loans_in popped) among
+                  passes))),
+          λ number. none_inside number (resumes number))
+
+-- ## Labels
+
+mod _ (old other : Lowering) (number : ℕ) (is_gone : resume_point other number ≡ none)
+    (others : (own : ℕ) → ¬ (own ≡ number) → resume_point other own ≡ resume_point old own) where
+  abbrev pub past : Builder → Lowering
+  past out = record old { resume_points = other.resume_points; out = out }
+
+  abbrev Found : Builder → Run → Graph → Code → ℕ → Type 1
+  Found out =
+      Resumes old (past out) (labels_of old) (left_by old old) λ own. inside own (Mir.label number)
+
+  resumes_elsewhere : (out : Builder) {it : Run} {graph : Graph} {to : Code}
+      → Found out it graph to number
+      → (own : ℕ) → Found out it graph to own
+  resumes_elsewhere out {it} {graph} {to} here own =
+      either_way (eqb number own)
+        (λ is_it. subst (Found out it graph to) (grind_qf only is_it) here)
+        λ differs. is_ahead (others own (grind_qf only differs)) (rw differs refl)
+
+  pub passes_label : resume_point old number ≡ none → ResumesHere old (past old.out) number
+  passes_label was_gone _ _ _ = (refl, refl,
+      λ walking _.
+        arrive _ (relends walking (past old.out) walking.may_lend) refl λ _ _ _ _ _ _ (falls, _) _.
+          (keeps_loans (exits_in old) (label_rule number falls),
+            resumes_elsewhere old.out (is_past was_gone is_gone)))
+
+  pub binds_label : (label : Label) (out : Builder)
+      → resume_point old number ≡ some label
+      → Writes old.out out (Binds label)
+      → ResumesHere old (past out) number
+  binds_label label out is_point binds _ free no_loans = (binds.keeps.1, refl,
+      λ walking _.
+        let moved = relends walking (past old.out) walking.may_lend in
+        arrive _ (moved ⊳ writes moved.is_walking binds) refl
+          λ _ _ _ to fits _ (_, (falls, _), ((jumps, found), _)) _.
+            let is_it : eqb number number ≡ true = grind_qf in
+            (then_jumps label.id (keeps_loans (exits_in old) (label_rule number refl))
+                (falls ∙ jumps) (found_block fits label found),
+              resumes_elsewhere out (
+                is_here label Mir.skip to is_point is_gone (rw is_it refl) found free
+                  (rw no_loans (skip_passes (exits_in old) refl)))))
+
+pub walks_label : (old cleared new : Lowering) (shared : Shared) (number : ℕ)
+    → OwnsNothing (bare old)
+    → loans_in cleared ≡ []
+    → ResumesHere (record old { loans = cleared.loans }) new number
+    → WalksStatement old new shared shared (Mir.label number)
+walks_label old cleared _ shared _ free no_loans resumes_here walking _ =
+    let forgetting =
+      relends walking (record old { loans = cleared.loans })
+        λ _. rw no_loans λ _ never. absurd never in
+    let (_, _, walks) = resumes_here shared free no_loans in
+    arrive _ (forgetting ⊳ walks forgetting.is_walking covers_none) refl
+      λ _ _ _ _ _ _ (_, (stays, _), is_label) used.
+        let (passes, resumes) = is_label used in
+        (rw stays (starting_fewer (loans_in cleared) (rw no_loans λ _ never. absurd never) passes),
+          λ number. resumes_onward refl refl refl (λ _ _ is_part. is_part) (resumes number))
+
+pub binds_none : (pass : Lowering) → BindsBelow pass pass 0
+binds_none pass _ _ _ walking = (refl, refl,
+    arrive _ (writes walking (no_code pass.out)) refl λ _ _ _ _ _ _ (same, _). record {
+      falls = skip_passes (exits_in pass) same;
+      each = λ _ _ never. absurd (omega only never);
+      others = λ _ _. refl;
+    })
+
+pub binds_one_more : (old middle new : Lowering) (count : ℕ)
+    → BindsBelow old middle count
+    → ResumesHere middle new count
+    → BindsBelow old new (count + 1)
+binds_one_more old middle new count binds resumes shared free no_loans walking =
+    let (level, loans, first) = binds shared free no_loans walking in
+    let near = beside old middle first.nests level in
+    let still_none = loans ∙ no_loans in
+    let (later_level, later_loans, walks) =
+      resumes shared (subst⁻¹ OwnsNothing near.scope free) still_none in
+    let none_left = later_loans ∙ still_none in
+    (later_level ∙ level, later_loans ∙ loans,
+      let both = first ⊳ walks first.is_walking covers_none in
+        arrive _ both refl λ it _ from to _ _ (halfway, lead, is_label).
+          let (passes, found) = is_label λ _ never. absurd never in
+          let left = leaving [] (exits_in old) in
+          let falls : PassesBody it (bare old) (labels_of old) left Mir.skip halfway to =
+            moved_back [] [] near (record { runs = (rw (still_none, none_left) at passes).runs }) in
+          let onward : (code : Code)
+              → PassesBody it (bare old) (labels_of old) left Mir.skip code halfway
+              → PassesBody it (bare old) (labels_of old) left Mir.skip code to =
+            λ _ before. append_passes (exits_in old) Mir.skip Mir.skip [] [] before falls in
+          let is_it : eqb count count ≡ true = grind_qf in
+          record {
+            falls = onward from lead.falls;
+            each = λ number label below is_point.
+                either_way (eqb number count)
+                  (λ is_last.
+                    let same : number ≡ count = grind_qf only is_last in
+                    elim (found count) [
+                      | is_past gone _ ↦
+                          absurd (cc only (gone, lead.others count omega, same, is_point))
+                      | is_ahead _ missing ↦ absurd (grind_qf only (rw is_it at missing))
+                      | is_here own part code there _ is_part at _ goes ↦
+                          let is_label : own ≡ label =
+                            cc only (there, lead.others count omega, same, is_point) in
+                          let is_skip : part ≡ Mir.skip = cc only (rw is_it at is_part) in
+                          (code, rw (← is_label) at,
+                            moved_back [] [] near (rw (is_skip, none_left) at goes))
+                    ])
+                  λ earlier.
+                    let (code, at, goes) =
+                      lead.each number label (grind_qf only (below, earlier)) is_point in
+                    (code, at, onward code goes);
+            others = λ number above.
+                let differs : eqb count number ≡ false = grind_qf only above in
+                let before = lead.others number omega in
+                elim (found number) [
+                  | is_past gone after ↦ after ∙ sym gone ∙ before
+                  | is_ahead stays _ ↦ stays ∙ before
+                  | is_here _ _ _ _ _ is_part _ _ _ ↦ absurd (grind_qf only (rw differs at is_part))
+                ];
+          })
+
+-- ## Aborting
+
+pub lowers_abort : (old : Lowering) (last : Builder) (kind : Mir.AbortKind)
+    → Writes old.out last (Traps kind)
+    → LowersLeaf old (with_out old last) (Mir.abort kind)
+lowers_abort old _ kind traps ready =
+    leaf (Mir.abort kind) ready (refl, traps)
+      λ it graph _ _ fits _ (callee, beyond, row, is_call).
+        abort_rule kind callee.id [] beyond.0 beyond.1 is_call
+          (rw fits.has_graph.has_names (ap (λ (own : Callee). own.action) row))
+          (rw fits.has_graph.has_names (ap (λ (own : Callee). own.parameters) row))

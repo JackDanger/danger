@@ -1,0 +1,395 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Linux's system calls, as MIR sees them. The linker has to prove that Linux does no more.
+
+from Prim.Native.Nat use bit_and, eq, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Prim.Native.String use String, compare
+use RattleCallTable.Abi.Commands as Abi
+from RattleCallTable.Abi.Sysno use Sysno, number
+from RattleCallTable.Base.Bits use ofNat
+from RattleCallTable.Linux.External.Rows use Signature-find
+from RattleCallTable.Linux.External.Signature use Param, Result, Signature, lockless
+from RattleDenotation.Platform use Footprint, SystemCall
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all, any, bind, find, repeat
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Value, int, ptr
+from RattleLinux.Attributes use with_attribute
+from RattleLinux.Calls use
+    Vetted, any_arguments, command_index, command_place, commands, no_address, so_linger, vetted
+pub from RattleLinux.Calls use Entry, allowed
+from RattleLinux.Messages use message
+from RattleLinux.Translation use Kind, call_with, kind_of, no_load, room_size
+from RattleLinux.Vectored use at_cursor, at_offset, vectored, with_flags
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+abbrev pub has_flag : (flags flag : ℕ) → Bool
+has_flag flags flag = eqb (flags / flag % 2) 1
+
+abbrev pub has_only : (flags mask : ℕ) → Bool
+has_only flags mask = eqb (bit_and flags (0xffff_ffff - mask)) 0
+
+abbrev pub starts_with : (start whole : List ℕ) → Bool
+starts_with [] _ = true
+starts_with (first ∷ start) (n ∷ whole) = eqb n first && starts_with start whole
+starts_with _ [] = false
+
+abbrev pub is_family : ℕ → Bool
+is_family family = any (eqb family) [ Abi.AF_UNIX, Abi.AF_INET, Abi.AF_INET6 ]
+
+-- Another type or protocol can give a socket of another family, or start the loader of modules.
+abbrev pub is_plain_socket : (arguments : List ℕ) → Bool
+is_plain_socket (family ∷ kind ∷ protocol ∷ _) =
+    let is_stream = eqb (kind % 16) 1 && any (eqb protocol) [ 0, Abi.SOL_TCP ] in
+    let has_datagrams = eqb (kind % 16) 2 && any (eqb protocol) [ 0, Abi.SOL_UDP ] in
+    let has_packets = eqb (kind % 16) 5 && eqb protocol 0 && eqb family Abi.AF_UNIX in
+    is_family family && (is_stream || has_datagrams || has_packets)
+is_plain_socket _ = false
+
+-- A new limit could bring a signal, and the model overwrites the answer for the stack.
+abbrev pub reads_own_limit : (process resource new : ℕ) → Bool
+reads_own_limit process resource new =
+    eqb process 0 && has_only resource 15 && not (eqb resource Abi.RLIMIT_STACK) && eqb new 0
+
+-- Its sets have `room_size` bytes, and it can't change the signal mask.
+abbrev pub is_plain_select : (count mask : ℕ) → Bool
+is_plain_select count mask = eqb count (8 * room_size) && eqb mask 0
+
+abbrev pub may_open : (flags mode : ℕ) → Bool
+may_open flags mode =
+    has_flag flags 0x100  -- O_NOCTTY, or the process could gain a terminal and its signals
+    && not (has_flag flags 0x2000)  -- O_ASYNC asks for signals
+    && not (has_flag flags 0x4000)  -- O_DIRECT lends the process's pages to a device
+    -- Only O_CREAT and O_TMPFILE take a mode.
+    && (has_flag flags 0x40 || has_flag flags 0x40_0000 || eqb mode 0)
+
+abbrev pub may_send : (flags : ℕ) → Bool
+may_send flags =
+    has_only flags (0x7fff_ffff - Abi.MSG_PROBE - Abi.MSG_ZEROCOPY)
+    && not (has_flag flags 0x2000_0000)  -- MSG_FASTOPEN
+
+abbrev pub may_receive : (flags : ℕ) → Bool
+may_receive flags = has_only flags (0x7fff_ffff - Abi.MSG_OOB - Abi.MSG_TRUNC - Abi.MSG_SOCK_DEVMEM)
+
+-- A call with other arguments is undefined. The backend's proof needs some of these tests. The
+-- others protect what its theorem assumes, and no proof fails if one is dropped.
+-- A call with a list of buffers doesn't consult this, and has its tests in its own row.
+abbrev pub may_pass : Sysno → (six_arguments : List ℕ) → Bool
+may_pass Sysno.open_ (flags ∷ mode ∷ _) = may_open flags mode
+may_pass Sysno.openat (_ ∷ flags ∷ mode ∷ _) = may_open flags mode
+may_pass Sysno.renameat2 (_ ∷ _ ∷ flags ∷ _) = leb flags 2  -- RENAME_WHITEOUT makes a device
+may_pass Sysno.mknod (mode ∷ _) = not (has_flag mode 0x2000)  -- that bit makes a device
+may_pass Sysno.mknodat (_ ∷ mode ∷ _) = not (has_flag mode 0x2000)
+may_pass Sysno.ioctl (descriptor ∷ _) = leb descriptor 0x7fff_ffff
+may_pass Sysno.flock (_ ∷ operation ∷ _) = has_only operation 15
+may_pass Sysno.memfd_create (flags ∷ _) =
+    has_only flags (Abi.MFD_CLOEXEC + Abi.MFD_ALLOW_SEALING + Abi.MFD_NOEXEC_SEAL + Abi.MFD_EXEC)
+may_pass Sysno.pidfd_open (_ ∷ flags ∷ _) = has_only flags 0x800  -- a process, and not a thread
+may_pass Sysno.landlock_restrict_self (_ ∷ flags ∷ _) = has_only flags 7
+may_pass Sysno.clock_gettime (clock ∷ _) = has_only clock 7
+may_pass Sysno.clock_getres (clock ∷ _) = has_only clock 7
+may_pass Sysno.socket arguments = is_plain_socket arguments
+may_pass Sysno.socketpair arguments = is_plain_socket arguments
+may_pass Sysno.sendto (_ ∷ _ ∷ flags ∷ has_address ∷ size ∷ _) =
+    may_send flags && (eqb has_address 1 || eqb size 0)
+may_pass Sysno.setsockopt (_ ∷ level ∷ option ∷ has_value ∷ size ∷ _) =
+    starts_with so_linger [ level, option ] && eqb has_value 1 && eqb size 8
+-- With a flag it gives a version, and not a descriptor.
+may_pass Sysno.landlock_create_ruleset (_ ∷ _ ∷ flags ∷ _) = eqb flags 0
+-- A buffer whose size is in memory can't be null.
+may_pass Sysno.accept (_ ∷ has_room ∷ _) = eqb has_room 1
+may_pass Sysno.accept4 (_ ∷ has_room ∷ _) = eqb has_room 1
+may_pass Sysno.getsockname (_ ∷ has_room ∷ _) = eqb has_room 1
+may_pass Sysno.getpeername (_ ∷ has_room ∷ _) = eqb has_room 1
+may_pass Sysno.getsockopt (_ ∷ _ ∷ _ ∷ has_room ∷ _) = eqb has_room 1
+may_pass Sysno.lsm_list_modules (has_room ∷ _) = eqb has_room 1
+may_pass Sysno.recvfrom (_ ∷ _ ∷ flags ∷ has_room ∷ _) = may_receive flags && eqb has_room 1
+-- A sleep on a thread's CPU clock can bring a signal. Only a relative sleep gives the time left.
+may_pass Sysno.clock_nanosleep (clock ∷ flags ∷ _ ∷ has_time_left ∷ _) =
+    has_only clock 7 && (eqb flags 0 || eqb has_time_left 0)
+-- These can't change the signal mask.
+may_pass Sysno.ppoll (_ ∷ _ ∷ mask ∷ _) = eqb mask 0
+may_pass Sysno.epoll_pwait (_ ∷ _ ∷ _ ∷ mask ∷ _) = eqb mask 0
+may_pass Sysno.epoll_pwait2 (_ ∷ _ ∷ _ ∷ mask ∷ _) = eqb mask 0
+-- The trace wouldn't show the old mask.
+may_pass Sysno.rt_sigprocmask (_ ∷ has_set ∷ old ∷ size ∷ _) =
+    eqb has_set 1 && eqb old 0 && eqb size 8
+may_pass Sysno.signalfd4 (_ ∷ has_set ∷ _) = eqb has_set 1
+may_pass Sysno.prlimit64 (process ∷ resource ∷ new ∷ _) = reads_own_limit process resource new
+-- Only O_CREAT takes a mode.
+may_pass Sysno.mq_open (flags ∷ mode ∷ _) = has_flag flags 0x40 || eqb mode 0
+-- A process may close itself to debuggers, but not open itself again.
+may_pass Sysno.prctl (option ∷ value ∷ _) = not (eqb option Abi.PR_SET_DUMPABLE) || eqb value 0
+may_pass Sysno.setpriority (which ∷ who ∷ _) = eqb which 0 && eqb who 0  -- the calling thread
+may_pass Sysno.sched_setaffinity (thread ∷ _ ∷ has_mask ∷ _) = eqb thread 0 && eqb has_mask 1
+may_pass Sysno.splice (_ ∷ _ ∷ _ ∷ _ ∷ size ∷ _) = ltb 0 size
+may_pass Sysno.tee (_ ∷ _ ∷ size ∷ _) = ltb 0 size
+may_pass Sysno.select (count ∷ _) = is_plain_select count 0
+may_pass Sysno.pselect6 (count ∷ _ ∷ _ ∷ _ ∷ _ ∷ mask ∷ _) = is_plain_select count mask
+-- A longer struct could have fields that we don't know.
+may_pass Sysno.openat2 (_ ∷ has_options ∷ size ∷ _) = eqb has_options 1 && eqb size 24
+may_pass Sysno.capset (has_header ∷ _) = eqb has_header 1
+-- Neither IPC_PRIVATE nor IPC_CREAT. New queues would outlive the process, and by default their
+-- messages can take about 30 GiB.
+may_pass Sysno.msgget (key ∷ flags ∷ _) = ltb 0 key && not (has_flag flags Abi.IPC_CREAT)
+may_pass Sysno.msgrcv (_ ∷ _ ∷ _ ∷ flags ∷ _) =
+    has_only flags (Abi.IPC_NOWAIT + Abi.MSG_NOERROR + Abi.MSG_EXCEPT)
+-- For these the model reads a size from memory, and shows it as one more argument. So a program
+-- passes that too, and Linux ignores it.
+may_pass Sysno.statmount (has_request ∷ _ ∷ room ∷ _ ∷ size ∷ _) =
+    eqb has_request 1 && eqb size room_size && leb 512 room  -- the buffer must hold the struct
+may_pass Sysno.listmount (has_request ∷ _ ∷ _ ∷ size ∷ _) = eqb has_request 1 && eqb size room_size
+may_pass Sysno.name_to_handle_at (_ ∷ _ ∷ flags ∷ size ∷ _) =
+    has_only flags (0xffff_ffff - Abi.AT_HANDLE_MNT_ID_UNIQUE) && eqb size room_size
+may_pass Sysno.lsm_get_self_attr (_ ∷ flags ∷ size ∷ _) =
+    has_only flags Abi.LSM_FLAG_SINGLE && eqb size room_size
+-- With no room these give the size that they need, which MIR's bound on the result rules out.
+may_pass Sysno.getxattr (room ∷ _) = ltb 0 room
+may_pass Sysno.lgetxattr (room ∷ _) = ltb 0 room
+may_pass Sysno.fgetxattr (_ ∷ room ∷ _) = ltb 0 room
+may_pass Sysno.listxattr (room ∷ _) = ltb 0 room
+may_pass Sysno.llistxattr (room ∷ _) = ltb 0 room
+may_pass Sysno.flistxattr (_ ∷ room ∷ _) = ltb 0 room
+may_pass Sysno.listxattrat (_ ∷ _ ∷ room ∷ _) = ltb 0 room
+may_pass Sysno.getxattrat (_ ∷ _ ∷ room ∷ flags ∷ _) = ltb 0 room && eqb flags 0
+may_pass Sysno.msgsnd _ = true  -- `is_joined` has its test
+may_pass _ _ = false
+
+-- The `u32` that one of the buffers starts with.
+abbrev pub first_word : (sent : List (List ℕ)) (buffer : ℕ) → ℕ
+first_word sent buffer =
+    let byte = λ (index : ℕ). get_or (get_or sent buffer []) index 0 in
+    byte 0 + 256 * (byte 1 + 256 * (byte 2 + 256 * byte 3))
+
+-- Of signals 1 to 32, only SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGTERM and SIGWINCH. None of
+-- those reports a fault, or stops or continues the process. Any higher one may be blocked too.
+abbrev pub may_block : (signals : ℕ) → Bool
+may_block signals = has_only signals 0x800_4a07
+
+-- A `struct linger` is two `u32`s: whether to linger, and for how long.
+abbrev pub is_off_or_zero : (value : List ℕ) → Bool
+is_off_or_zero value = all (eqb 0) (take 4 value) || all (eqb 0) (drop 4 value)
+
+-- A call is also undefined unless the buffers that it sends pass this. A path is one of them.
+abbrev pub may_start : Sysno → (command : List ℕ) (sent : List (List ℕ)) → Bool
+-- O_PATH opens no terminal, and here takes only O_DIRECTORY, O_NOFOLLOW and O_CLOEXEC.
+may_start Sysno.openat2 _ sent =
+    let flags = first_word sent 1 in
+    may_open flags 0 || (has_flag flags 0x20_0000 && has_only flags 0x2b_0000)
+may_start Sysno.capset _ sent = eqb (first_word sent 0) Abi.LINUX_CAPABILITY_VERSION_3
+may_start Sysno.statmount _ sent = eqb (first_word sent 0) room_size
+may_start Sysno.listmount _ sent = eqb (first_word sent 0) room_size
+-- A handle's size leaves out its header.
+may_start Sysno.name_to_handle_at _ sent = eqb (first_word sent 1) (room_size - 8)
+may_start Sysno.rt_sigprocmask _ sent = may_block (first_word sent 0)
+may_start Sysno.signalfd4 _ sent = may_block (first_word sent 0)
+may_start Sysno.setsockopt command sent =
+    not (starts_with so_linger command) || is_off_or_zero (get_or sent 0 [])
+-- Linux reads at most 15 bytes of a name, so the trace wouldn't show the rest of a longer one.
+may_start Sysno.prctl command sent =
+    not (starts_with [ Abi.PR_SET_NAME ] command) || leb (length (get_or sent 0 [])) 16
+may_start _ _ _ = true
+
+abbrev pub address_at : (operands : List Value) (index : ℕ) → ℕ
+address_at operands index = elim (get_elem? operands index) [ some (ptr it) ↦ it.address | _ ↦ 0 ]
+
+-- The model shows a message's type and its text as two buffers. So a program also passes the text's
+-- address, which Linux ignores.
+abbrev pub is_joined : Sysno → (address : (index : ℕ) → ℕ) → Bool
+is_joined Sysno.msgsnd address = ltb 0 (address 1) && eqb (address 4) (address 1 + 8)
+is_joined Sysno.msgrcv address = ltb 0 (address 1) && eqb (address 5) (address 1 + 8)
+is_joined _ _ = true
+
+abbrev pub exit_operands : List Value → Option Footprint
+exit_operands [ int u8 (pos code) ] = some (record { arguments = [ code ]; sent = []; filled = [] })
+exit_operands _ = none
+
+-- The model's table has no row for this one.
+abbrev pub exit_group : SystemCall
+exit_group = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. exit_operands;
+  accepts = λ _. true;
+  exits = true;
+  allows = λ _ _. true;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub ends_quietly : (signal : ℕ) → Bool
+ends_quietly signal =
+    any (eqb signal) [ 1, 2, 10, 12, 14, 15, 16, 26, 27, 29, 30 ] || (leb 34 signal && leb signal 64)
+
+abbrev pub signal_operands : List Value → Option Footprint
+signal_operands [ int u8 (pos signal) ] =
+    cond (ends_quietly signal)
+      (some (record { arguments = [ signal ]; sent = []; filled = [] })) none
+signal_operands _ = none
+
+abbrev pub end_by_signal : SystemCall
+end_by_signal = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. signal_operands;
+  accepts = λ _. true;
+  exits = true;
+  allows = λ _ _. true;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev pub same_name : String → String → Bool
+same_name a b = elim (compare a b) [ eq ↦ true | _ ↦ false ]
+
+abbrev pub command_of : (name : String) → List ℕ
+command_of name = elim (find (λ (it : String × List ℕ). same_name it.0 name) commands) [
+  | some it ↦ it.1
+  | none ↦ []
+]
+
+abbrev pub padded : (arguments : List ℕ) → List ℕ
+padded arguments = map (λ index. get_or arguments index 0) [ 0, 1, 2, 3, 4, 5 ]
+
+abbrev pub has_command : Entry → (arguments : List ℕ) → Bool
+has_command it arguments =
+    starts_with (command_of it.0) (drop (command_index it.1) (padded arguments))
+
+abbrev pub may_pass_no_address : Sysno → (six_arguments : List ℕ) → Bool
+may_pass_no_address Sysno.accept4 (_ ∷ address ∷ size ∷ _) = eqb address 0 && eqb size 0
+may_pass_no_address Sysno.recvfrom (_ ∷ _ ∷ flags ∷ address ∷ _) =
+    may_receive flags && eqb address 0
+may_pass_no_address _ _ = false
+
+abbrev pub has_no_address : Entry → Bool
+has_no_address it = elim (find (λ (own : Vetted). same_name own.0 it.0) vetted) [
+  | some (_, _, no_address) ↦ true
+  | _ ↦ false
+]
+
+abbrev pub has_whole_command : Entry → Bool
+has_whole_command it = eqb (length (command_of it.0)) (command_place it.1).1
+
+abbrev pub passes_own_test : Entry → (six_arguments : List ℕ) → Bool
+passes_own_test it = elim (find (λ (own : Vetted). same_name own.0 it.0) vetted) [
+  | some (_, _, any_arguments) ↦ λ _. true
+  | some (_, _, no_address) ↦ may_pass_no_address it.1
+  | _ ↦ may_pass it.1
+]
+
+abbrev pub passes_test : Entry → (six_arguments : List ℕ) → Bool
+passes_test it arguments = has_whole_command it && passes_own_test it arguments
+
+abbrev pub may_take : Entry → (arguments : List ℕ) → Bool
+may_take it arguments = has_command it arguments && passes_test it (padded arguments)
+
+-- Arguments that pick the call's row. Earlier rows are for a null address, a length of 0,
+-- `RLIMIT_NOFILE`, some flags of `getrandom`, and some clocks or a relative sleep.
+abbrev pub sample : Entry → List ℕ
+sample (_, Sysno.accept) = [ 0, 1 ]
+sample (name, Sysno.accept4) = cond (has_no_address (name, Sysno.accept4)) [] [ 0, 1 ]
+sample (name, Sysno.recvfrom) = cond (has_no_address (name, Sysno.recvfrom)) [] [ 0, 0, 0, 0, 1 ]
+sample (_, Sysno.gettimeofday) = [ 1 ]
+sample (_, Sysno.splice) = [ 0, 0, 0, 0, 1 ]
+sample (_, Sysno.tee) = [ 0, 0, 1 ]
+sample (_, Sysno.select) = repeat 6 0  -- the row for an ordinary wait
+sample (_, Sysno.prlimit64) = [ 0, 0 ]
+sample (_, Sysno.getrandom) = [ 0, 0, 1 ]
+sample (_, Sysno.clock_nanosleep) = [ 2, 1 ]
+sample it = repeat (command_index it.1) 0 ++ command_of it.0
+
+-- The model answers these three itself, so its table has no rows for them.
+abbrev pub row_of : Entry → Option Signature
+row_of (_, Sysno.getpid) = some (lockless Sysno.getpid Result.small [])
+row_of (_, Sysno.gettid) = some (lockless Sysno.gettid Result.small [])
+row_of (_, Sysno.rt_sigprocmask) = some (
+    lockless Sysno.rt_sigprocmask Result.zero
+      [ Param.int, Param.inStruct 8, Param.long, Param.long ])
+row_of it = Signature-find it.1 (map (ofNat 64) (sample it))
+
+-- `may_pass` fixes the size of these calls' request.
+abbrev pub with_size : Sysno → Param → Param
+with_size Sysno.statmount (Param.inSized _) = Param.inStruct room_size
+with_size Sysno.listmount (Param.inSized _) = Param.inStruct room_size
+with_size _ param = param
+
+-- A `struct tcp_info` is larger than `room_size`.
+abbrev pub room_of : Entry → ℕ
+room_of (name, Sysno.getsockopt) = cond (same_name name "getsockopt_tcp_info") 512 room_size
+room_of _ = room_size
+
+abbrev pub by_row : Entry → Result → List Param → SystemCall
+by_row it result params =
+    let call = call_with (may_take it) result (map (kind_of (room_of it)) params) in
+    record call {
+      footprint = λ header list operands.
+          cond (is_joined it.1 (address_at operands)) (call.footprint header list operands) none;
+      accepts = λ sent. may_start it.1 (command_of it.0) sent && call.accepts sent;
+    }
+
+abbrev pub by_its_row : Entry → Option SystemCall
+by_its_row it =
+    bind (row_of it) λ row. some (by_row it row.result (map (with_size it.1) row.params))
+
+abbrev pub meaning : Entry → Option SystemCall
+meaning (_, Sysno.exit_group) = some exit_group
+meaning (_, Sysno.readv) = some (vectored true at_cursor)
+meaning (_, Sysno.writev) = some (vectored false at_cursor)
+meaning (_, Sysno.preadv) = some (vectored true at_offset)
+meaning (_, Sysno.pwritev) = some (vectored false at_offset)
+meaning (_, Sysno.preadv2) = some (vectored true with_flags)
+meaning (_, Sysno.pwritev2) = some (vectored false with_flags)
+meaning (_, Sysno.sendmsg) = some (message false may_send)
+meaning (_, Sysno.recvmsg) = some (message true may_receive)
+meaning (name, Sysno.getxattrat) =
+    bind (by_its_row (name, Sysno.getxattrat)) λ call. some (with_attribute call)
+meaning (name, Sysno.setxattrat) =
+    bind (by_its_row (name, Sysno.setxattrat)) λ call. some (with_attribute call)
+meaning it = by_its_row it
+
+-- It sends a panic's message, and is like `write` with no descriptor.
+abbrev pub report : SystemCall
+report =
+    call_with (λ _. true) Result.wide (map (kind_of room_size) [ Param.inCounted 1, Param.long ])
+
+-- Linux sees a report as a `pwritev2` to descriptor 2, of one buffer, with the reserved options.
+abbrev pub has_report_form : (arguments : List ℕ) → Bool
+has_report_form = starts_with [ 2, 1, 0xffff_ffff_ffff_ffff, 0, 0 ]
+
+abbrev pub linux_calls : (name : String) → Option SystemCall
+linux_calls name =
+    cond (same_name "report" name) (some report)
+      (cond (same_name "end_by_signal" name) (some end_by_signal)
+        (bind (find (λ (it : Entry). same_name it.0 name) allowed) meaning))
+
+-- What its registers hold. The model's row for a message has its header's fields instead.
+-- For `getxattrat` and `setxattrat` it is the row's, whose fifth and sixth are a pointer and a
+-- `u32`, as the header and its size are.
+abbrev pub params_of : Entry → List Param
+params_of (_, Sysno.sendmsg) = [ Param.int, Param.long, Param.int ]
+params_of (_, Sysno.recvmsg) = [ Param.int, Param.long, Param.int ]
+params_of it = elim (row_of it) [ some row ↦ map (with_size it.1) row.params | none ↦ [] ]
+
+abbrev pub kinds_named : (name : String) → List Kind
+kinds_named name = elim (find (λ (it : Entry). same_name it.0 name) allowed) [
+  | some it ↦ map (kind_of (room_of it)) (params_of it)
+  | none ↦ []
+]
+
+-- This matters only for `recvfrom` and `accept4`.
+abbrev pub lacks_address : (wanted : ℕ) (arguments : List ℕ) → Bool
+lacks_address wanted arguments =
+    eqb (get_or arguments (cond (eqb wanted (number Sysno.recvfrom)) 4 1) 0) 0
+
+abbrev pub name_for : (wanted : ℕ) (arguments : List ℕ) (is_null : Bool) → Option String
+name_for wanted arguments is_null =
+    let fits = λ (it : Entry). (not (has_no_address it) || is_null) && has_command it arguments in
+    bind (find (λ (it : Entry). eqb (number it.1) wanted && fits it) allowed) λ it. some it.0
+
+abbrev pub call_name : (wanted : ℕ) (arguments : List ℕ) → Option String
+call_name wanted arguments = name_for wanted arguments (lacks_address wanted arguments)

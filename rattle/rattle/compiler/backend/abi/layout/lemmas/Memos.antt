@@ -1,0 +1,700 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- `layout_within`, one kind of type at a time.
+
+from Prim.Native.Nat use max, suc, zero, zero-le, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Errors use Relates
+from Rattle.layout.specs.Handles use Meaning, value_of
+from Rattle.layout.specs.Internal.Arrays use array_extent, shape_of_elements
+from Rattle.layout.specs.Internal.Composite use
+    IsInstanceOfShape, extents_in, field_extents, instance_layout
+from Rattle.layout.specs.Internal.Memos use
+    AreFields, AreVariants, Has, HasLayout, HasShape, IsField, IsInstance, IsRoot, Measures, Reach,
+    field_values, resolved
+from Rattle.layout.specs.Internal.SoFar use FieldsSoFar, VariantsSoFar
+from Rattle.layout.specs.Lemmas.Lists use
+    Traverses-end, Traverses-fail_later, Traverses-start, Traverses-step, each_of_none,
+    each_with_last, fails_with_last, traverse-map
+from Rattle.layout.specs.Lemmas.Terms use from_args-to_args
+from Rattle.layout.specs.Shape use Matches, as_extent, multiples, types_in
+from Rattle.layout.specs.Types.Item use Item
+from Rattle.layout.specs.Types.ItemRoot use Root
+from Rattle.layout.specs.Types.MemoMeasured use Measured
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.layout.specs.Types.ShapeParts use Parts
+from Rattle.layout.types use
+    concrete-Concrete as Concrete, layout-Layout as Layout, shape-Parts as Parts-variants,
+    variant-Field as Field, variant-Variant as Variant
+from Rattle.mir.specs.Items use generics_of, type_definition_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemTypeDefinition use TypeDefinition
+from Rattle.mir.types use ty-Ty as Ty
+from RattleGenerated.Prelude use Ok
+from RattleLanguage.Layout use
+    arrange, composite_layout, extent_of, has_overlaid_fields, if_small, is_overlaid, is_vector,
+    layout_within, scalar_layout, shape_by
+from RattleLanguage.Layout.Rules use Extent
+use RattleLanguage.Layout.Scalars
+from RattleLanguage.Layout.Scalars use maybe_uninit_layout, no_niche, restricted
+use RattleLanguage.Layout.Shapes
+from RattleLanguage.Layout.Shapes use aggregate_layout, array_shape, elements, overlaid_layout
+from RattleLanguage.Options use bind, only_if, repeat, traverse
+from RattleLanguage.Proofs.Usable.Layouts use simd_is_proper
+from RattleLanguage.Proofs.Usable.Lists use each_rest, split_bool
+use RattleLanguage.Syntax
+from RattleLanguage.Target use Target, max_type_size, x86_64
+use RattleLanguage.Types
+from RattleLanguage.Types use
+    Declarations, GenericArgs, array_of, concrete_type, environment_by, instance_of,
+    maybe_uninit_of, part_of, scalar, simd_of, to_args, variants_of
+from RattleLemmas.Proofs.Tests use leb_of_le, lt_of_numerals, not-eqb_of_ne
+from RattleLists.Ends use map_next
+from RattleUsable.Conditions use Each, IsPowerOfTwo, IsProper
+from native.Bool use leb
+from native.List use length
+from native.Nat use le_trans, suc-mul, zero-mul
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+use std.Option as maybe
+from std.Option use none, some, some as Some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub if_small_is : (m : Meaning) (shape : Shapes.Shape)
+    → if_small m.program shape ≡ only_if (leb shape.size (max_type_size x86_64)) shape
+if_small_is m shape =
+    ap (λ target. only_if (leb shape.size (max_type_size target)) shape) m.is_x86_64
+
+kept_if_small : (m : Meaning) (option : maybe.Option Shapes.Shape) (shape : Shapes.Shape)
+    → bind option (if_small m.program) ≡ some shape
+    → option ≡ some shape
+kept_if_small m none _ kept = kept
+kept_if_small m (some own) shape kept = grind_qf only (sym (if_small_is m own) ∙ kept)
+
+-- The layout of a composite's shape: a union's, or an aggregate's.
+abbrev pub composed : (m : Meaning) → Types.Concrete → Shapes.Shape → Scalars.Layout
+composed m ty own =
+    cond (has_overlaid_fields m.program ty) (overlaid_layout m.program.target ty own)
+      (aggregate_layout m.program.target ty own)
+
+mod _ (m : Meaning) (fields : Types.Concrete → maybe.Option Scalars.Layout) (ty : Types.Concrete)
+    (shape : Shapes.Shape) (found : shape_by m.program fields ty ≡ some shape) where
+  composite_is :
+      composite_layout m.program fields ty
+      ≡ bind (only_if (leb shape.size (max_type_size x86_64)) shape) λ own. some (composed m ty own)
+  composite_is =
+      ap (λ it. bind {B = Scalars.Layout} it λ own. some (composed m ty own))
+        (ap (λ it. bind it (if_small m.program)) found ∙ if_small_is m shape)
+
+  -- Only an instance can be a union, so an array's or a `simd`'s layout is an aggregate's.
+  pub small_composite :
+      shape.size ≤ max_type_size x86_64
+      → composite_layout m.program fields ty ≡ some (composed m ty shape)
+  small_composite small = composite_is ∙ rw (leb_of_le _ _ small)
+
+  pub large_composite :
+      max_type_size x86_64 < shape.size → composite_layout m.program fields ty ≡ none
+  large_composite large =
+      let test : leb shape.size (max_type_size x86_64) ≡ false = grind_qf only large in
+      composite_is ∙ rw test
+
+mod _ (program : Declarations) (depth : ℕ) where
+  pub array_fails : (element : Types.Concrete) (count : ℕ)
+      → layout_within program depth element ≡ none
+      → layout_within program (suc depth) (array_of element count) ≡ none
+  array_fails _ _ fails = rw fails
+
+  pub simd_fails : (lane : Types.Concrete) (count : ℕ)
+      → layout_within program depth lane ≡ none
+      → layout_within program (suc depth) (simd_of lane count) ≡ none
+  simd_fails lane count fails = elim (split_bool (is_vector lane count)) [
+    | inl vector ↦ rw (vector, fails)
+    | inr other ↦ rw other
+  ]
+
+  pub maybe_uninit_fails : (inner : Types.Concrete)
+      → layout_within program depth inner ≡ none
+      → layout_within program (suc depth) (maybe_uninit_of inner) ≡ none
+  maybe_uninit_fails _ fails = rw fails
+
+  pub undefined_fails : (id : ℕ) (arguments : GenericArgs)
+      → program.types id ≡ none
+      → layout_within program (suc depth) (instance_of id arguments) ≡ none
+  undefined_fails _ _ missing = rw missing
+
+-- What is needed of a type with fields, when they may nest this deep.
+pub record IsComposite (m : Meaning) (ty : Types.Concrete) (own : Shape) (extent : Extent)
+    (depth : ℕ) : Type 0 where
+  pub shape : Shapes.Shape
+  pub layout : Scalars.Layout
+  pub has_shape : shape_by m.program (layout_within m.program depth) ty ≡ some shape
+  pub matches : Matches own shape
+  pub has_layout : layout_within m.program (suc depth) ty ≡ some layout
+  pub has_extent : extent_of layout ≡ extent
+
+pub HasLayout-around :
+    (program : Declarations) (ty : Types.Concrete) (measured : Measured) (height : ℕ)
+    → measured.height ≡ suc height
+    → height ≤ program.limits.max_type_depth
+    → IsProper (as_extent measured.layout)
+    → ((depth : ℕ)
+        → height ≤ depth
+        → (layout : Scalars.Layout) × (layout_within program (suc depth) ty ≡ some layout)
+          × (extent_of layout ≡ as_extent measured.layout))
+    → ((depth : ℕ) → depth < height → layout_within program (suc depth) ty ≡ none)
+    → HasLayout program ty measured
+HasLayout-around program ty measured height is_next shallow is_proper within exact = record {
+  is_proper = is_proper;
+  is_shallow = omega only (is_next, shallow);
+  within = elim [
+    | zero ↦ λ enough. absurd (omega only (is_next, enough))
+    | suc depth ↦ λ enough. within depth (omega only (is_next, enough))
+  ];
+  exact = elim [ zero ↦ λ _. refl | suc depth ↦ λ low. exact depth (omega only (is_next, low)) ];
+}
+
+-- A type has one height.
+pub no_higher : {program : Declarations} {ty : Types.Concrete} {one other : Measured}
+    → HasLayout program ty one
+    → HasLayout program ty other
+    → (depth : ℕ) → depth < one.height
+    → other.height ≤ depth
+    → ⊥
+no_higher high low depth above below =
+    let (_, found, _) = low.within depth below in cc only (high.exact depth above, found)
+
+pub composite_is_right :
+    (m : Meaning) (ty : Types.Concrete) (own : Shape) (measured : Measured) (height : ℕ)
+    → measured.height ≡ suc height
+    → height ≤ m.program.limits.max_type_depth
+    → IsProper (as_extent measured.layout)
+    → variants_of m.program ty ≡ some (map (map (value_of m)) (types_in own.parts))
+    → ((depth : ℕ) → height ≤ depth → IsComposite m ty own (as_extent measured.layout) depth)
+    → ((depth : ℕ) → depth < height → layout_within m.program (suc depth) ty ≡ none)
+    → HasLayout m.program ty measured × HasShape m ty own
+composite_is_right m ty own measured height is_next shallow is_proper fields within exact =
+    let deepest = within m.program.limits.max_type_depth shallow in
+    (HasLayout-around m.program ty measured height is_next shallow is_proper
+        (λ depth enough. let it = within depth enough in (it.layout, it.has_layout, it.has_extent))
+        exact,
+      record {
+        shape = deepest.shape;
+        found = deepest.has_shape;
+        matches = deepest.matches;
+        fields = fields;
+      })
+
+-- ---- Arrays and vectors
+
+element_offsets : (layout : Scalars.Layout) (start count : ℕ)
+    → multiples layout.size start count
+      ≡ map (λ (field : Shapes.Field). field.offset) (elements layout start count)
+element_offsets _ _ zero = refl
+element_offsets layout start (suc count) = rw (element_offsets layout (start + layout.size) count)
+
+map-repeat :
+    {A B : Type 0} (f : A → B) (count : ℕ) (a : A) → map f (repeat count a) ≡ repeat count (f a)
+map-repeat f zero a = refl
+map-repeat f (suc count) a = rw (map-repeat f count a)
+
+abbrev shape_extent : Shapes.Shape → Extent
+shape_extent shape = record {
+  size = shape.size;
+  align = shape.align;
+  inhabited = shape.inhabited;
+  niche = shape.niche;
+}
+
+array_extent_is : (layout : Scalars.Layout) (count : ℕ)
+    → shape_extent (array_shape layout count) ≡ array_extent (extent_of layout) count
+array_extent_is layout zero = rw (zero-mul layout.size)
+array_extent_is layout (suc count) = rw (not-eqb_of_ne (suc count) 0 λ same. omega)
+
+pub array_size :
+    (element : Extent) (count : ℕ) → (array_extent element count).size ≡ count * element.size
+array_size element zero = sym (zero-mul element.size)
+array_size element (suc _) = refl
+
+pub array_extent_is_proper :
+    (element : Extent) (count : ℕ) → IsProper element → IsProper (array_extent element count)
+array_extent_is_proper element zero proper = record {
+  align = proper.align;
+  niche = record { inside = omega; narrow = inl refl; few = omega; wraps_once = omega };
+}
+array_extent_is_proper element (suc count) proper = record {
+  align = proper.align;
+  niche = record {
+    inside = omega only (proper.niche.inside, suc-mul count element.size);
+    narrow = proper.niche.narrow;
+    few = proper.niche.few;
+    wraps_once = proper.niche.wraps_once;
+  };
+}
+
+vector_size_is_power :
+    (m : Meaning) (depth : ℕ) (lane : Types.Concrete) (count : ℕ) (layout : Scalars.Layout)
+    → is_vector lane count ≡ true
+    → layout_within m.program (suc depth) lane ≡ some layout
+    → IsPowerOfTwo (count * layout.size)
+vector_size_is_power m _ (scalar ty) count layout vector found =
+    (simd_is_proper x86_64 ty count layout vector
+      (ap (λ target. scalar_layout target ty) (sym m.is_x86_64) ∙ found)).align
+vector_size_is_power _ _ _ _ _ vector _ = absurd (true≢false (sym vector))
+
+mod _ (m : Meaning) (element : Concrete) (inner : Measured) (count : ℕ)
+    (has : HasLayout m.program (value_of m element) inner) where
+  pub array_is_right : (measured : Measured)
+      → measured.height ≡ suc inner.height
+      → inner.height ≤ m.program.limits.max_type_depth
+      → as_extent measured.layout ≡ array_extent (as_extent inner.layout) count
+      → count * inner.layout.size ≤ max_type_size x86_64
+      → HasLayout m.program (array_of (value_of m element) count) measured
+        × HasShape m
+            (array_of (value_of m element) count)
+            (shape_of_elements element inner.layout.size count)
+  array_is_right measured is_next shallow extent small =
+      let ty = array_of (value_of m element) count in
+      composite_is_right m ty _ measured inner.height is_next shallow
+        (subst IsProper (sym extent) (array_extent_is_proper _ count has.is_proper))
+        (rw (map-repeat (value_of m) count element))
+        (λ depth enough.
+          let (layout, found, same) = has.within depth enough in
+          let size = ap (λ (it : Extent). it.size) same in
+          let has_shape : shape_by m.program (layout_within m.program depth) ty
+              ≡ some (array_shape layout count) =
+            rw found in
+          record {
+            shape = array_shape layout count;
+            layout = aggregate_layout m.program.target ty (array_shape layout count);
+            has_shape = has_shape;
+            matches = record {
+              offsets = rw (← size, element_offsets layout 0 count);
+              tag = refl;
+              tags = refl;
+              untagged = refl;
+            };
+            has_layout =
+                small_composite m (layout_within m.program depth) ty _ has_shape (rw size small);
+            has_extent =
+                array_extent_is layout count ∙ ap (λ it. array_extent it count) same ∙ sym extent;
+          })
+        λ depth low. array_fails m.program depth _ count (has.exact depth low)
+
+  pub array_is_large : (depth : ℕ)
+      → inner.height ≤ depth
+      → max_type_size x86_64 < count * inner.layout.size
+      → layout_within m.program (suc depth) (array_of (value_of m element) count) ≡ none
+  array_is_large depth enough large =
+      let (layout, found, same) = has.within depth enough in
+      large_composite m (layout_within m.program depth) (array_of (value_of m element) count)
+        (array_shape layout count) (rw found) (rw (ap (λ (it : Extent). it.size) same) large)
+
+  pub simd_is_right : (measured : Measured)
+      → measured.height ≡ suc inner.height
+      → inner.height ≤ m.program.limits.max_type_depth
+      → is_vector (value_of m element) count ≡ true
+      → as_extent measured.layout
+        ≡ record (array_extent (as_extent inner.layout) count) { align = count * inner.layout.size }
+      → count * inner.layout.size ≤ max_type_size x86_64
+      → HasLayout m.program (simd_of (value_of m element) count) measured
+        × HasShape m
+            (simd_of (value_of m element) count)
+            (shape_of_elements element inner.layout.size count)
+  simd_is_right measured is_next shallow vector extent small =
+      let ty = simd_of (value_of m element) count in
+      let aligned = λ (it : Extent) (size : ℕ). record it { align = count * size } in
+      let proper : IsProper
+          (aligned (array_extent (as_extent inner.layout) count) inner.layout.size) =
+        record {
+          align =
+              let (layout, found, same) = has.within (suc inner.height) omega in
+              rw (← ap (λ (it : Extent). it.size) same) (
+                vector_size_is_power m inner.height (value_of m element) count layout vector found);
+          niche = (array_extent_is_proper _ count has.is_proper).niche;
+        } in
+      composite_is_right m ty _ measured inner.height is_next shallow
+        (subst IsProper (sym extent) proper) (rw (map-repeat (value_of m) count element))
+        (λ depth enough.
+          let (layout, found, same) = has.within depth enough in
+          let size = ap (λ (it : Extent). it.size) same in
+          let shape = record (array_shape layout count) { align = count * layout.size } in
+          let has_shape : shape_by m.program (layout_within m.program depth) ty ≡ some shape =
+            rw (vector, found) in
+          record {
+            shape = shape;
+            layout = aggregate_layout m.program.target ty shape;
+            has_shape = has_shape;
+            matches = record {
+              offsets = rw (← size, element_offsets layout 0 count);
+              tag = refl;
+              tags = refl;
+              untagged = refl;
+            };
+            has_layout =
+                small_composite m (layout_within m.program depth) ty shape has_shape
+                  (rw size small);
+            has_extent =
+                ap₂ aligned (array_extent_is layout count ∙ ap (λ it. array_extent it count) same)
+                  size
+                ∙ sym extent;
+          })
+        λ depth low. simd_fails m.program depth _ count (has.exact depth low)
+
+  pub simd_is_large : (depth : ℕ)
+      → inner.height ≤ depth
+      → is_vector (value_of m element) count ≡ true
+      → max_type_size x86_64 < count * inner.layout.size
+      → layout_within m.program (suc depth) (simd_of (value_of m element) count) ≡ none
+  simd_is_large depth enough vector large =
+      let (layout, found, same) = has.within depth enough in
+      large_composite m (layout_within m.program depth) (simd_of (value_of m element) count)
+        (record (array_shape layout count) { align = count * layout.size }) (rw (vector, found))
+        (rw (ap (λ (it : Extent). it.size) same) large)
+
+pub maybe_uninit_is_right :
+    (program : Declarations) (held : Types.Concrete) (inner measured : Measured)
+    → HasLayout program held inner
+    → measured.height ≡ suc inner.height
+    → inner.height ≤ program.limits.max_type_depth
+    → as_extent measured.layout
+      ≡ record (as_extent inner.layout) { inhabited = true; niche = no_niche }
+    → HasLayout program (maybe_uninit_of held) measured
+maybe_uninit_is_right program held inner measured has is_next shallow extent =
+    HasLayout-around program _ measured inner.height is_next shallow
+      (subst IsProper (sym extent) (record {
+        align = has.is_proper.align;
+        niche = record {
+          inside = zero-le;
+          narrow = inl refl;
+          few = lt_of_numerals tt;
+          wraps_once = lt_of_numerals tt;
+        };
+      }))
+      (λ depth enough.
+        let (layout, found, same) = has.within depth enough in
+        (maybe_uninit_layout held layout, rw found,
+          ap (λ (it : Extent). record it { inhabited = true; niche = no_niche }) same ∙ sym extent))
+      λ depth low. maybe_uninit_fails program depth held (has.exact depth low)
+
+-- ---- Structs and enums
+
+mod _ (m : Meaning) (height : ℕ) where
+  abbrev pub HasFields : Variant → Type 0
+  HasFields variant = Each (IsField m height) variant.fields
+
+  field_layouts_exist : (depth : ℕ) (fields : List Field)
+      → height ≤ depth
+      → Each (IsField m height) fields
+      → (layouts : List Scalars.Layout) × (traverse
+            (layout_within m.program depth)
+            (field_values m fields)
+          ≡ some layouts)
+        × (map extent_of layouts ≡ field_extents fields)
+  field_layouts_exist depth [] _ _ = ([], refl, refl)
+  field_layouts_exist depth (first ∷ rest) enough each =
+      let (own, lower, has) = each first (0, refl) in
+      let (layout, found, same) = has.within depth (le_trans lower enough) in
+      let (layouts, others, same_others) =
+        field_layouts_exist depth rest enough (each_rest (IsField m height) first rest each) in
+      (layout ∷ layouts, rw (found, others), λ i. same i ∷ same_others i)
+
+  pub layouts_exist : (depth : ℕ) (variants : List Variant)
+      → height ≤ depth
+      → Each HasFields variants
+      → (layouts : List (List Scalars.Layout)) × (traverse
+            (traverse (layout_within m.program depth))
+            (map (map (value_of m)) (types_in (Parts-variants.Variants variants)))
+          ≡ some layouts)
+        × (map (map extent_of) layouts ≡ extents_in variants)
+  layouts_exist depth [] _ _ = ([], refl, refl)
+  layouts_exist depth (first ∷ rest) enough each =
+      let (own, found, same) =
+        field_layouts_exist depth first.fields enough (each first (0, refl)) in
+      let (layouts, others, same_others) =
+        layouts_exist depth rest enough (each_rest HasFields first rest each) in
+      (own ∷ layouts, rw (found, others), λ i. same i ∷ same_others i)
+
+pub IsField-higher : (m : Meaning) (low high : ℕ) (fields : List Field)
+    → low ≤ high
+    → Each (IsField m low) fields
+    → Each (IsField m high) fields
+IsField-higher m low high fields higher each field is_in =
+    let it = each field is_in in (it.0, le_trans it.1 higher, it.2)
+
+-- Whether a type found by its id is a union, as `has_overlaid_fields` says of an instance.
+abbrev overlaid_in : maybe.Option Syntax.TypeDefinition → Bool
+overlaid_in found = elim found [ some definition ↦ is_overlaid definition.repr | none ↦ false ]
+
+mod _ (m : Meaning) (id : ℕ) (arguments : GenericArgs) (definition : Syntax.TypeDefinition)
+    (found : m.program.types id ≡ some definition) where
+  abbrev pub instance_shape : (depth : ℕ) → List (List Types.Concrete) → maybe.Option Shapes.Shape
+  instance_shape depth types =
+      bind (traverse (traverse (layout_within m.program depth)) types)
+        (arrange m.program definition.repr types)
+
+  instance_shape_is : (depth : ℕ)
+      → shape_by m.program (layout_within m.program depth) (instance_of id arguments)
+        ≡ bind (variants_of m.program (instance_of id arguments)) (instance_shape depth)
+  instance_shape_is depth = rw found
+
+  instance_layout_is : (depth : ℕ)
+      → layout_within m.program (suc depth) (instance_of id arguments)
+        ≡ bind
+            (bind
+              (shape_by m.program (layout_within m.program depth) (instance_of id arguments))
+              (if_small m.program))
+            λ shape. some (instance_layout definition (instance_of id arguments) shape)
+  instance_layout_is depth =
+      let ty = instance_of id arguments in
+      let finish =
+        λ (target : Target) (own : Syntax.TypeDefinition) (overlays : Bool)
+            (shape : maybe.Option Shapes.Shape).
+          bind {B = Scalars.Layout}
+            (bind {B = Scalars.Layout}
+              (bind {B = Scalars.Layout} shape λ it.
+                some (cond overlays (overlaid_layout target ty it) (aggregate_layout target ty it)))
+              λ plain. some (restricted target own.repr.valid plain))
+            λ layout. some (record layout { niche = cond own.hides_niche no_niche layout.niche }) in
+      let shape =
+        bind (shape_by m.program (layout_within m.program depth) ty) (if_small m.program) in
+      let overlays : overlaid_in (m.program.types id) ≡ is_overlaid definition.repr =
+        ap overlaid_in found in
+      (λ i. bind (found i) λ own. finish (m.is_x86_64 i) own (overlays i) shape)
+      ∙ elim shape
+          as (λ it.
+            finish x86_64 definition (is_overlaid definition.repr) it
+            ≡ bind it λ own. some (instance_layout definition ty own)) [
+              | none ↦ refl
+              | some _ ↦ refl
+            ]
+
+  pub instance_fails : (depth : ℕ)
+      → bind
+          (variants_of m.program (instance_of id arguments))
+          (traverse (traverse (layout_within m.program depth)))
+        ≡ none
+      → layout_within m.program (suc depth) (instance_of id arguments) ≡ none
+  instance_fails depth fails =
+      let no_shape =
+        (elim (variants_of m.program (instance_of id arguments))
+            as (λ it.
+              bind it (traverse (traverse (layout_within m.program depth))) ≡ none
+              → bind it (instance_shape depth) ≡ none) [
+                | none ↦ λ _. refl
+                | some types ↦ λ it. rw it
+              ])
+          fails in
+      instance_layout_is depth
+      ∙ ap
+          (λ it.
+            bind {B = Scalars.Layout} (bind it (if_small m.program))
+              λ shape. some (instance_layout definition (instance_of id arguments) shape))
+          (instance_shape_is depth ∙ no_shape)
+
+  mod _ (depth : ℕ) (types : List (List Types.Concrete)) (layouts : List (List Scalars.Layout))
+      (has_types : variants_of m.program (instance_of id arguments) ≡ some types)
+      (has_layouts : traverse (traverse (layout_within m.program depth)) types ≡ some layouts) where
+    arranged :
+        shape_by m.program (layout_within m.program depth) (instance_of id arguments)
+        ≡ arrange m.program definition.repr types layouts
+    arranged =
+        instance_shape_is depth
+        ∙ ap (λ it. bind it (instance_shape depth)) has_types
+        ∙ ap (λ it. bind it (arrange m.program definition.repr types)) has_layouts
+
+    pub instance_gives : (outcome : maybe.Option Shapes.Shape)
+        → bind (arrange m.program definition.repr types layouts) (if_small m.program) ≡ outcome
+        → layout_within m.program (suc depth) (instance_of id arguments)
+          ≡ bind outcome λ shape. some (instance_layout definition (instance_of id arguments) shape)
+    instance_gives outcome is =
+        instance_layout_is depth
+        ∙ ap
+            (λ it.
+              bind {B = Scalars.Layout} it
+                λ shape. some (instance_layout definition (instance_of id arguments) shape))
+            (ap (λ it. bind it (if_small m.program)) arranged ∙ is)
+
+    pub instance_is_composite : (own : Layout × Shape)
+        → Relates {A = Layout × Shape}
+            (Ok own)
+            (IsInstanceOfShape definition)
+            (bind (arrange m.program definition.repr types layouts) (if_small m.program))
+        → IsComposite m (instance_of id arguments) own.1 (as_extent own.0) depth
+    instance_is_composite own (shape, is, holds) = record {
+      shape = shape;
+      layout = instance_layout definition (instance_of id arguments) shape;
+      has_shape = arranged ∙ kept_if_small m _ shape is;
+      matches = holds.matches;
+      has_layout = instance_gives (some shape) is;
+      has_extent = holds.extent (instance_of id arguments);
+    }
+
+pub variants_are :
+    (m : Meaning) (id : ℕ) (arguments : List Types.Concrete) (definition : TypeDefinition)
+    → m.program.types id ≡ some (type_definition_of definition)
+    → (outcome : maybe.Option Types.Environment)
+    → environment_by x86_64
+        (part_of m.program m.program.limits.max_type_depth)
+        (generics_of definition.generics)
+        arguments
+      ≡ outcome
+    → variants_of m.program (instance_of id (to_args arguments))
+      ≡ bind outcome λ environment. traverse (resolved environment) definition.variants
+variants_are m id arguments definition found outcome is =
+    let unfolded : variants_of m.program (instance_of id (to_args arguments))
+        ≡ bind
+            (environment_by x86_64 (part_of m.program m.program.limits.max_type_depth)
+              (generics_of definition.generics) arguments)
+            λ environment.
+              traverse (traverse (concrete_type x86_64 environment))
+                (map (map ty_of) definition.variants) =
+      λ i. bind (found i) λ own.
+        bind
+          (environment_by (m.is_x86_64 i) (part_of m.program m.program.limits.max_type_depth)
+            own.generics (from_args-to_args arguments i))
+          λ environment.
+            traverse (traverse (concrete_type (m.is_x86_64 i) environment)) own.variants in
+    unfolded
+    ∙ ap₂ (bind {A = Types.Environment} {B = List (List Types.Concrete)}) is (
+        fun_ext λ environment.
+          traverse-map (map ty_of) (traverse (concrete_type x86_64 environment))
+            (resolved environment)
+            (traverse-map ty_of (concrete_type x86_64 environment)
+              (λ ty. concrete_type x86_64 environment (ty_of ty)) λ _. refl)
+            definition.variants)
+
+pub shared_is_right :
+    (m : Meaning) (item : Item) (id : ℕ) (ty : Types.Concrete) (arguments : List Types.Concrete)
+    (count depth : ℕ) (measured : Measured)
+    → item.id ≡ id
+    → Has m.program item
+    → ty ≡ instance_of id (to_args arguments)
+    → length arguments ≡ count
+    → ((root : Root) × (item.root ≡ Some root)
+        × (root.measured ≡ measured)
+        × (root.parameter_count ≡ count)
+        × (measured.height ≤ depth + 1))
+    → (measured.height ≤ suc depth) × (HasLayout m.program ty measured × IsInstance m.program id ty)
+shared_is_right m item id ty arguments count depth measured same_id has is counted
+      (root, has_root, same, parameters, enough) =
+    let is_root =
+      subst (λ it. IsRoot m.program it item.memo.entries root) same_id
+        (has.root root has_root m.is_x86_64) in
+    let is_instance : IsInstance m.program id ty = record {
+      definition = is_root.definition;
+      arguments = arguments;
+      found = is_root.found;
+      count = counted ∙ sym (is_root.count ∙ parameters);
+      is = is;
+    } in
+    (omega only enough, (subst (HasLayout m.program ty) same (is_root.instances ty is_instance).0,
+      is_instance))
+
+-- ---- The loops over fields and variants
+
+reach_with_last :
+    {A B : Type 0} (within : ℕ → A → maybe.Option B) (list : List A) (last : A) (height own : ℕ)
+    → Reach within list height
+    → ((depth : ℕ) → depth < own → within depth last ≡ none)
+    → Reach within (list ++ [ last ]) (max height own)
+reach_with_last within list last height own earlier exact depth low =
+    let cases : (depth < height) ⊎ (depth < own) = omega only low in
+    fails_with_last (within depth) list last
+      (elim cases [ inl below ↦ inl (earlier depth below) | inr below ↦ inr (exact depth below) ])
+
+pub Fields-start :
+    (m : Meaning) (depth : ℕ) (environment : Types.Environment) (whole rest : List Ty)
+    → rest ≡ whole
+    → FieldsSoFar m depth environment whole rest [] 0
+Fields-start m _ _ _ _ same = record {
+  types = Traverses-start same;
+  enough = zero-le;
+  each = each_of_none (IsField m 0);
+  reach = λ _ never. absurd (omega only never);
+}
+
+mod _ {m : Meaning} {depth : ℕ} {environment : Types.Environment} {whole rest : List Ty}
+    {fields : List Field} {height : ℕ}
+    (so_far : FieldsSoFar m depth environment whole rest fields height) where
+  pub Fields-fail : {next : Ty} {later : List Ty}
+      → rest ≡ next ∷ later
+      → bind (concrete_type x86_64 environment (ty_of next)) (layout_within m.program depth) ≡ none
+      → bind (resolved environment whole) (traverse (layout_within m.program depth)) ≡ none
+  Fields-fail is fails = Traverses-fail_later (layout_within m.program depth) so_far.types is fails
+
+  pub Fields-step : {next : Ty} {later : List Ty}
+      → rest ≡ next ∷ later
+      → (ty : Concrete) (measured : Measured) (highest : ℕ)
+      → concrete_type x86_64 environment (ty_of next) ≡ some (value_of m ty)
+      → Measures m.program depth (value_of m ty) (Ok measured)
+      → highest ≡ max height measured.height
+      → FieldsSoFar m depth environment whole later
+          (fields ++ [ record { ty = ty; layout = measured.layout; offset = 0 } ])
+          highest
+  Fields-step is ty measured highest found (enough, has) is_max = record {
+    types = simp map_next (Traverses-step so_far.types is found);
+    enough = omega only (so_far.enough, enough, is_max);
+    each =
+        each_with_last (IsField m highest) fields
+          (record { ty = ty; layout = measured.layout; offset = 0 })
+          (IsField-higher m height highest fields (omega only is_max) so_far.each)
+          (measured.height, omega only is_max, has);
+    reach =
+        simp (map_next, is_max)
+          (reach_with_last (layout_within m.program) (field_values m fields) (value_of m ty) height
+            measured.height so_far.reach has.exact);
+  }
+
+  pub Fields-end : rest ≡ [] → AreFields m depth environment whole (Ok (fields, height))
+  Fields-end ended = (Traverses-end so_far.types ended, so_far.enough, so_far.each, so_far.reach)
+
+pub Variants-start :
+    (m : Meaning) (depth : ℕ) (environment : Types.Environment) (whole rest : List (List Ty))
+    → rest ≡ whole
+    → VariantsSoFar m depth environment whole rest [] 0
+Variants-start m _ _ _ _ same = record {
+  types = Traverses-start same;
+  enough = zero-le;
+  each = each_of_none (HasFields m 0);
+  reach = λ _ never. absurd (omega only never);
+}
+
+mod _ {m : Meaning} {depth : ℕ} {environment : Types.Environment} {whole rest : List (List Ty)}
+    {variants : List Variant} {height : ℕ}
+    (so_far : VariantsSoFar m depth environment whole rest variants height) where
+  pub Variants-fail : {next : List Ty} {later : List (List Ty)}
+      → rest ≡ next ∷ later
+      → bind (resolved environment next) (traverse (layout_within m.program depth)) ≡ none
+      → bind
+          (traverse (resolved environment) whole)
+          (traverse (traverse (layout_within m.program depth)))
+        ≡ none
+  Variants-fail is fails =
+      Traverses-fail_later (traverse (layout_within m.program depth)) so_far.types is fails
+
+  pub Variants-step : {next : List Ty} {later : List (List Ty)}
+      → rest ≡ next ∷ later
+      → (variant : Variant) (own highest : ℕ)
+      → AreFields m depth environment next (Ok (variant.fields, own))
+      → highest ≡ max height own
+      → VariantsSoFar m depth environment whole later (variants ++ [ variant ]) highest
+  Variants-step is variant own highest (found, enough, fields, reach) is_max = record {
+    types = simp map_next (Traverses-step so_far.types is found);
+    enough = omega only (so_far.enough, enough, is_max);
+    each =
+        each_with_last (HasFields m highest) variants variant
+          (λ other is_in.
+            IsField-higher m height highest other.fields (omega only is_max)
+              (so_far.each other is_in))
+          (IsField-higher m own highest variant.fields (omega only is_max) fields);
+    reach =
+        simp (map_next, is_max)
+          (reach_with_last (λ depth. traverse (layout_within m.program depth))
+            (map (map (value_of m)) (types_in (Parts-variants.Variants variants)))
+            (field_values m variant.fields) height own so_far.reach reach);
+  }
+
+  pub Variants-end : rest ≡ [] → AreVariants m depth environment whole (Ok (variants, height))
+  Variants-end ended = (Traverses-end so_far.types ended, so_far.enough, so_far.each, so_far.reach)

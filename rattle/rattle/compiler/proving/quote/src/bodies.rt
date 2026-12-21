@@ -1,0 +1,239 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Statements and constants.
+
+ghost { from Rattle.antt.specs.Term use term_of, ◌·◌ };
+ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
+ghost { from Rattle.mir.specs.Constants use constant_of, constants_of };
+ghost { use Rattle.mir.specs.Meaning };
+ghost { use Rattle.quote.specs.Bodies as spec };
+ghost { from Rattle.quote.specs.Internal.Parts use outcome, quote_part, quoting };
+ghost { from Rattle.stack.specs.Machine use lifted };
+
+use crate::basic::{
+    constructor, quote_bits, quote_id, quote_index, quote_indices, quote_keys, quote_wide,
+};
+use crate::operators::quote_bulk_op;
+use crate::rvalues::{
+    quote_function_ref, quote_generic_arg, quote_operand, quote_operands, quote_place,
+    quote_rvalue, quote_vector_op,
+};
+use crate::types::{quote_terms, quote_ty, quote_types};
+use antt::Term;
+use mir::{AbortKind, Arm, Body, Constant, Constants, List, Statement};
+use stack::Machine;
+
+fn quote_abort_kind(kind: AbortKind) -> Term
+    ensures { term_of result ≡ spec.quote_abort_kind (Meaning.abort_kind_of kind) }
+{
+    match kind {
+        AbortKind::UserAbort => constructor("user_abort"),
+        AbortKind::StackOverflow => constructor("stack_overflow"),
+        AbortKind::HeapOverflow => constructor("heap_overflow"),
+        AbortKind::TypeOverflow => constructor("type_overflow"),
+        AbortKind::TableOverflow => constructor("table_overflow"),
+    }
+}
+
+pub fn quote_statement(statement: Statement<'_>) -> Term
+    ensures { term_of result ≡ spec.quote_statement (statement_of statement) }
+{
+    stack::run(&mut Quoter, Part::Statement(statement))
+}
+
+pub fn quote_body(body: Body<'_>) -> Term
+    ensures { term_of result ≡ spec.quote_body (body_of body) }
+{
+    stack::run(&mut Quoter, Part::Body(body))
+}
+
+pub fn quote_constant(constant: Constant<'_>) -> Term
+    ensures { term_of result ≡ spec.quote_constant (constant_of constant) }
+{
+    stack::run(&mut Quoter, Part::Constant(constant))
+}
+
+#[derive(Drop)]
+struct Quoter;
+
+/// MIR that may nest to any depth.
+#[derive(Drop)]
+enum Part<'a> {
+    Statement(Statement<'a>),
+    Body(Body<'a>),
+    Arms(List<'a, Arm<'a>>, Body<'a>),
+    Constant(Constant<'a>),
+    Constants(Constants<'a>),
+}
+
+/// A term that waits for its next argument, and then for `last`.
+#[derive(Drop)]
+struct Head<'a> {
+    term: Term,
+    last: Option<Part<'a>>,
+}
+
+type Step<'a> = stack::Step<Part<'a>, Head<'a>, Term>;
+
+impl<'a> Machine<Part<'a>> for Quoter {
+    type Frame = Head<'a>;
+
+    type Value = Term;
+
+    ghost contract = { lifted quoting };
+
+    fn start(&mut self, part: Part<'a>) -> Step<'a> {
+        match part {
+            Part::Statement(statement) => open_statement(statement),
+            Part::Body(body) => open_body(body),
+            Part::Arms(arms, otherwise) => open_arms(arms, otherwise),
+            Part::Constant(constant) => open_constant(constant),
+            Part::Constants(constants) => open_constants(constants),
+        }
+    }
+
+    fn resume(&mut self, head: Head<'a>, argument: Term) -> Step<'a> {
+        let term = head.term.apply(argument);
+        match head.last {
+            Some(last) => apply_to(term, last),
+            None => Step::Done(term),
+        }
+    }
+}
+
+fn apply_to(term: Term, part: Part<'_>) -> Step<'_>
+    ensures { outcome result ≡ term_of term · quote_part part }
+{
+    Step::Call(part, Head { term, last: None })
+}
+
+fn apply_to_both<'a>(term: Term, first: Part<'a>, last: Part<'a>) -> Step<'a>
+    ensures { outcome result ≡ term_of term · quote_part first · quote_part last }
+{
+    let last = Some(last);
+    Step::Call(first, Head { term, last })
+}
+
+fn open_statement(statement: Statement<'_>) -> Step<'_>
+    ensures { outcome result ≡ spec.quote_statement (statement_of statement) }
+{
+    let leaf = match statement {
+        Statement::Assign(local, value) => constructor("assign")
+            .apply(quote_index(local))
+            .apply(quote_rvalue(value)),
+        Statement::Store(place, x) => constructor("store")
+            .apply(quote_place(place))
+            .apply(quote_operand(x)),
+        Statement::Vector(destination, op) => constructor("vector")
+            .apply(quote_index(destination))
+            .apply(quote_vector_op(op)),
+        Statement::Bulk(destination, op, operands) => constructor("bulk")
+            .apply(quote_index(destination))
+            .apply(quote_bulk_op(op))
+            .apply(quote_operands(operands)),
+        Statement::Call(destination, callee, arguments) => constructor("call")
+            .apply(quote_index(destination))
+            .apply(quote_function_ref(callee))
+            .apply(quote_operands(arguments)),
+        Statement::ReadConstant(destination, witness, trait_id, index) => constructor(
+            "read_constant",
+        ).apply(quote_index(destination))
+            .apply(quote_generic_arg(witness))
+            .apply(quote_id(trait_id))
+            .apply(quote_index(index)),
+        Statement::WithStorage(pointer, ty, body) => {
+            let head = constructor("with_storage")
+                .apply(quote_index(pointer))
+                .apply(quote_ty(ty));
+            return apply_to(head, Part::Body(body));
+        }
+        Statement::WithWitness(table, id, terms, variables, body) => {
+            let head = constructor("with_witness")
+                .apply(quote_operand(table))
+                .apply(quote_id(id))
+                .apply(quote_terms(terms))
+                .apply(quote_types(variables));
+            return apply_to(head, Part::Body(body));
+        }
+        Statement::Cond(condition, on_true, on_false) => {
+            let head = constructor("cond").apply(quote_operand(condition));
+            return apply_to_both(head, Part::Body(on_true), Part::Body(on_false));
+        }
+        Statement::Switch(x, arms, otherwise) => {
+            let head = constructor("switch").apply(quote_operand(x));
+            return apply_to(head, Part::Arms(arms, otherwise));
+        }
+        Statement::Block(body) => return apply_to(constructor("block"), Part::Body(body)),
+        Statement::Loop(body) => return apply_to(constructor("loop"), Part::Body(body)),
+        Statement::Exit(depth) => constructor("exit").apply(quote_index(depth)),
+        Statement::Return(x) => constructor("return").apply(quote_operand(x)),
+        Statement::Label(n) => constructor("label").apply(quote_index(n)),
+        Statement::Abort(kind) => constructor("abort").apply(quote_abort_kind(kind)),
+        Statement::Unreachable => constructor("unreachable"),
+    };
+    Step::Done(leaf)
+}
+
+fn open_body(mut body: Body<'_>) -> Step<'_>
+    ensures { outcome result ≡ spec.quote_body (body_of body) }
+{
+    match body.next() {
+        None => Step::Done(constructor("skip")),
+        Some(first) => apply_to_both(constructor("seq"), Part::Statement(first), Part::Body(body)),
+    }
+}
+
+fn open_arms<'a>(mut arms: List<'a, Arm<'a>>, otherwise: Body<'a>) -> Step<'a>
+    ensures { outcome result ≡ spec.quote_arms (arms_with body_of arms otherwise) }
+{
+    match arms.next() {
+        None => apply_to(constructor("otherwise"), Part::Body(otherwise)),
+        Some(Arm { keys, body }) => {
+            let head = constructor("arm").apply(quote_keys(keys));
+            apply_to_both(head, Part::Body(body), Part::Arms(arms, otherwise))
+        }
+    }
+}
+
+fn open_constant(constant: Constant<'_>) -> Step<'_>
+    ensures { outcome result ≡ spec.quote_constant (constant_of constant) }
+{
+    let leaf = match constant {
+        Constant::Scalar(ty, bits) => constructor("scalar_constant")
+            .apply(quote_ty(ty))
+            .apply(quote_wide(bits)),
+        Constant::Aggregate(ty, variant, fields) => {
+            let head = constructor("aggregate_constant")
+                .apply(quote_ty(ty))
+                .apply(quote_index(variant));
+            return apply_to(head, Part::Constants(fields));
+        }
+        Constant::Repeat(ty, count, element) => {
+            let head = constructor("repeat_constant")
+                .apply(quote_ty(ty))
+                .apply(quote_bits(count));
+            return apply_to(head, Part::Constant(element.get()));
+        }
+        Constant::Function(id, arguments) => constructor("function_constant")
+            .apply(quote_id(id))
+            .apply(quote_indices(arguments)),
+        Constant::Table(witness) => constructor("table_constant").apply(quote_index(witness)),
+        Constant::Static(id, offset) => constructor("static_constant")
+            .apply(quote_id(id))
+            .apply(quote_bits(offset)),
+    };
+    Step::Done(leaf)
+}
+
+fn open_constants(mut constants: Constants<'_>) -> Step<'_>
+    ensures { outcome result ≡ spec.quote_constants (constants_of constants) }
+{
+    match constants.next() {
+        None => Step::Done(constructor("no_constants")),
+        Some(first) => {
+            let head = constructor("next_constant");
+            apply_to_both(head, Part::Constant(first), Part::Constants(constants))
+        }
+    }
+}

@@ -1,0 +1,495 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mnemonics, with the destination first. A vector register is its number.
+--
+-- One on general registers works on 64 bits, or under `narrow` on 32. One on vectors works on 256
+-- bits, or under `narrow` on 128. `narrow` leaves alone one that has no such form.
+-- `WideNotation` has AVX-512.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+use RattleAssembly.Floats as F
+from RattleAssembly.Machine use jump_if, perform
+pub from RattleAssembly.Machine use Instruction, jump as jmp, label, ret
+from RattleAssembly.Operands use
+    Address, Operand, Width, left, right, right_signed, width32, width64
+pub from RattleAssembly.Operands use imm, mem, reg
+from RattleAssembly.Operations use clear_high_halves, scalar, vector
+use RattleAssembly.Scalar as S
+pub from RattleAssembly.Scalar use
+    above, above_or_equal, below, below_or_equal, equal, greater, greater_or_equal, less,
+    less_or_equal, negative, not_equal, not_negative
+from RattleAssembly.State use Register, Size
+pub from RattleAssembly.State use
+    r10, r11, r12, r13, r14, r15, r8, r9, rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp, size16, size32,
+    size64, size8
+use RattleAssembly.Vector as V
+pub from RattleAssembly.Vector use vaddress, vreg
+from std.Bool use false, true
+from std.Option use none, some
+
+-- ## Operands
+
+abbrev pub minus : ℕ → ℕ
+minus n = 2 ^ 64 - n
+
+abbrev pub at : Register → (offset : ℕ) → Address
+at base offset = record { base = base; index = none; offset = offset }
+
+abbrev pub indexed : (base index : Register) → Size → (offset : ℕ) → Address
+indexed base index size offset = record { base = base; index = some (index, size); offset = offset }
+
+abbrev narrow_scalar : S.Scalar → S.Scalar
+narrow_scalar (S.move size64 to from) = S.move size32 to from
+narrow_scalar (S.move_if c _ to from) = S.move_if c width32 to from
+narrow_scalar (S.binary o _ to from) = S.binary o width32 to from
+narrow_scalar (S.test_bits _ a b) = S.test_bits width32 a b
+narrow_scalar (S.unary o _ r) = S.unary o width32 r
+narrow_scalar (S.multiply _ to from) = S.multiply width32 to from
+narrow_scalar (S.shift o _ r count) = S.shift o width32 r count
+narrow_scalar (S.shift_by o _ to from count) = S.shift_by o width32 to from count
+narrow_scalar (S.rotate_right _ to from count) = S.rotate_right width32 to from count
+narrow_scalar (S.count_bits o _ to from) = S.count_bits o width32 to from
+narrow_scalar (S.keep_low_bits _ to from count) = S.keep_low_bits width32 to from count
+narrow_scalar (S.pick_bits o _ to from mask) = S.pick_bits o width32 to from mask
+narrow_scalar (S.lowest_one keeps_it _ to from) = S.lowest_one keeps_it width32 to from
+narrow_scalar (S.test_bit sets_it _ r index) = S.test_bit sets_it width32 r index
+narrow_scalar (S.reverse_bytes _ r) = S.reverse_bytes width32 r
+narrow_scalar (S.multiply_constant _ to from n) = S.multiply_constant width32 to from n
+narrow_scalar it = it
+
+abbrev narrow_vector : V.Vector → V.Vector
+narrow_vector (V.copy _ to from) = V.copy V.bits128 to from
+narrow_vector (V.put_all _ a from) = V.put_all V.bits128 a from
+narrow_vector (V.integers o size _ to a b) = V.integers o size V.bits128 to a b
+narrow_vector (V.shift_lanes o size _ to from n) = V.shift_lanes o size V.bits128 to from n
+narrow_vector (V.floats o w _ to a b) = V.floats o w V.bits128 to a b
+narrow_vector (V.of_floats o w _ to from) = V.of_floats o w V.bits128 to from
+narrow_vector (V.blend w _ to a b by) = V.blend w V.bits128 to a b by
+narrow_vector (V.shuffle _ to from order) = V.shuffle V.bits128 to from order
+narrow_vector (V.blocks o _ to a b) = V.blocks o V.bits128 to a b
+narrow_vector (V.signs size _ r from) = V.signs size V.bits128 r from
+narrow_vector it = it
+
+-- An instruction that has no 32- or 128-bit form stays as it is.
+abbrev pub narrow : Instruction → Instruction
+narrow (perform (scalar it)) = perform (scalar (narrow_scalar it))
+narrow (perform (vector it)) = perform (vector (narrow_vector it))
+narrow it = it
+
+-- ## General registers
+
+abbrev on_scalars : S.Scalar → Instruction
+on_scalars it = perform (scalar it)
+
+abbrev pub Two : Type 0
+Two = Register → Operand → Instruction
+
+abbrev two : S.Binary → Two
+two o to from = on_scalars (S.binary o width64 to from)
+
+abbrev pub mov : Two
+mov to from = on_scalars (S.move size64 to from)
+
+abbrev pub movzx : Size → Two
+movzx size to from = on_scalars (S.move size to from)
+
+abbrev pub movsx : Size → Two
+movsx size to from = on_scalars (S.move_signed size to from)
+
+abbrev pub store : Size → Address → Register → Instruction
+store size a r = on_scalars (S.put size a r)
+
+abbrev pub lea : Register → Address → Instruction
+lea to a = on_scalars (S.move_address to a)
+
+abbrev pub cmov : S.Condition → Two
+cmov c to from = on_scalars (S.move_if c width64 to from)
+
+abbrev pub setcc : S.Condition → Register → Instruction
+setcc c r = on_scalars (S.set_if c r)
+
+abbrev pub jcc : S.Condition → (target : ℕ) → Instruction
+jcc = jump_if
+
+abbrev pub add : Two
+add = two S.plus
+
+abbrev pub adc : Two
+adc = two S.plus_carry
+
+abbrev pub sub : Two
+sub = two S.minus
+
+abbrev pub sbb : Two
+sbb = two S.minus_carry
+
+abbrev pub cmp : Two
+cmp = two S.compare
+
+abbrev pub and : Two
+and = two S.and_bits
+
+abbrev pub or : Two
+or = two S.or_bits
+
+abbrev pub xor : Two
+xor = two S.xor_bits
+
+abbrev pub test : Register → Register → Instruction
+test a b = on_scalars (S.test_bits width64 a b)
+
+abbrev pub inc : Register → Instruction
+inc r = on_scalars (S.unary S.increment width64 r)
+
+abbrev pub dec : Register → Instruction
+dec r = on_scalars (S.unary S.decrement width64 r)
+
+abbrev pub neg : Register → Instruction
+neg r = on_scalars (S.unary S.negate width64 r)
+
+abbrev pub not : Register → Instruction
+not r = on_scalars (S.unary S.complement width64 r)
+
+abbrev pub imul : Two
+imul to from = on_scalars (S.multiply width64 to from)
+
+abbrev pub mul : Operand → Instruction
+mul from = on_scalars (S.multiply_rax from)
+
+abbrev pub mulx : (high : Register) → Two
+mulx high low from = on_scalars (S.multiply_rdx high low from)
+
+abbrev pub shl : Register → (count : ℕ) → Instruction
+shl r count = on_scalars (S.shift left width64 r count)
+
+abbrev pub shlx : Register → Operand → (count : Register) → Instruction
+shlx to from count = on_scalars (S.shift_by left width64 to from count)
+
+abbrev pub shr : Register → (count : ℕ) → Instruction
+shr r count = on_scalars (S.shift right width64 r count)
+
+abbrev pub shrx : Register → Operand → (count : Register) → Instruction
+shrx to from count = on_scalars (S.shift_by right width64 to from count)
+
+abbrev pub sar : Register → (count : ℕ) → Instruction
+sar r count = on_scalars (S.shift right_signed width64 r count)
+
+abbrev pub sarx : Register → Operand → (count : Register) → Instruction
+sarx to from count = on_scalars (S.shift_by right_signed width64 to from count)
+
+abbrev pub rorx : Register → Operand → (count : ℕ) → Instruction
+rorx to from count = on_scalars (S.rotate_right width64 to from count)
+
+abbrev pub bzhi : Register → Operand → (count : Register) → Instruction
+bzhi to from count = on_scalars (S.keep_low_bits width64 to from count)
+
+abbrev pub popcnt : Two
+popcnt to from = on_scalars (S.count_bits S.of_ones width64 to from)
+
+abbrev pub lzcnt : Two
+lzcnt to from = on_scalars (S.count_bits S.of_leading_zeros width64 to from)
+
+abbrev pub tzcnt : Two
+tzcnt to from = on_scalars (S.count_bits S.of_trailing_zeros width64 to from)
+
+abbrev pub andn : (to : Register) → Two
+andn to from mask = on_scalars (S.pick_bits S.and_not width64 to from mask)
+
+abbrev pub pext : (to : Register) → Two
+pext to from mask = on_scalars (S.pick_bits S.extract width64 to from mask)
+
+abbrev pub pdep : (to : Register) → Two
+pdep to from mask = on_scalars (S.pick_bits S.deposit width64 to from mask)
+
+abbrev pub blsi : Two
+blsi to from = on_scalars (S.lowest_one true width64 to from)
+
+abbrev pub blsr : Two
+blsr to from = on_scalars (S.lowest_one false width64 to from)
+
+abbrev pub bt : (r index : Register) → Instruction
+bt r index = on_scalars (S.test_bit false width64 r index)
+
+abbrev pub bts : (r index : Register) → Instruction
+bts r index = on_scalars (S.test_bit true width64 r index)
+
+abbrev pub bswap : Register → Instruction
+bswap r = on_scalars (S.reverse_bytes width64 r)
+
+abbrev pub cmp_low : Size → Two
+cmp_low size r from = on_scalars (S.compare_part size r from)
+
+abbrev pub test_imm : Size → Operand → ℕ → Instruction
+test_imm size from n = on_scalars (S.test_constant size from n)
+
+abbrev pub imul_imm : Register → Operand → ℕ → Instruction
+imul_imm to from n = on_scalars (S.multiply_constant width64 to from n)
+
+abbrev pub store_imm : Size → Address → ℕ → Instruction
+store_imm size a n = on_scalars (S.put_constant size a n)
+
+abbrev pub prefetcht0 : Address → Instruction
+prefetcht0 a = on_scalars (S.prefetch a)
+
+-- The operand is a register or a constant.
+abbrev pub OnMemory : Type 0
+OnMemory = Size → Address → Operand → Instruction
+
+abbrev pub add_mem : OnMemory
+add_mem size a from = on_scalars (S.update S.plus size a from)
+
+abbrev pub sub_mem : OnMemory
+sub_mem size a from = on_scalars (S.update S.minus size a from)
+
+abbrev pub cmp_mem : OnMemory
+cmp_mem size a from = on_scalars (S.update S.compare size a from)
+
+abbrev pub and_mem : OnMemory
+and_mem size a from = on_scalars (S.update S.and_bits size a from)
+
+abbrev pub or_mem : OnMemory
+or_mem size a from = on_scalars (S.update S.or_bits size a from)
+
+abbrev pub xor_mem : OnMemory
+xor_mem size a from = on_scalars (S.update S.xor_bits size a from)
+
+-- ## Vectors
+
+abbrev on_vectors : V.Vector → Instruction
+on_vectors it = perform (vector it)
+
+abbrev pub Three : Type 0
+Three = (to a : ℕ) → V.Source → Instruction
+
+abbrev three : V.OnIntegers → Size → Three
+three o size to a b = on_vectors (V.integers o size V.bits256 to a b)
+
+abbrev pub vzeroupper : Instruction
+vzeroupper = perform clear_high_halves
+
+abbrev pub vmov : (to : ℕ) → V.Source → Instruction
+vmov to from = on_vectors (V.copy V.bits256 to from)
+
+abbrev pub vstore : Address → (from : ℕ) → Instruction
+vstore a from = on_vectors (V.put_all V.bits256 a from)
+
+abbrev pub vmovss : (to : ℕ) → Address → Instruction
+vmovss to a = on_vectors (V.get_first width32 to a)
+
+abbrev pub vstoress : Address → (from : ℕ) → Instruction
+vstoress a from = on_vectors (V.put_first width32 a from)
+
+abbrev pub vmovd : (to : ℕ) → Register → Instruction
+vmovd to r = on_vectors (V.from_general width32 to r)
+
+abbrev pub vmovd_out : Register → (from : ℕ) → Instruction
+vmovd_out r from = on_vectors (V.to_general width32 r from)
+
+abbrev pub vmovsd : (to : ℕ) → Address → Instruction
+vmovsd to a = on_vectors (V.get_first width64 to a)
+
+abbrev pub vstoresd : Address → (from : ℕ) → Instruction
+vstoresd a from = on_vectors (V.put_first width64 a from)
+
+abbrev pub vmovq : (to : ℕ) → Register → Instruction
+vmovq to r = on_vectors (V.from_general width64 to r)
+
+abbrev pub vmovq_out : Register → (from : ℕ) → Instruction
+vmovq_out r from = on_vectors (V.to_general width64 r from)
+
+abbrev pub vpadd : Size → Three
+vpadd = three V.sum
+
+abbrev pub vpsub : Size → Three
+vpsub = three V.difference
+
+abbrev pub vpmull : Size → Three
+vpmull = three V.product
+
+abbrev pub vpaddus : Size → Three
+vpaddus = three V.clamped_sum
+
+abbrev pub vpsubus : Size → Three
+vpsubus = three V.clamped_difference
+
+abbrev pub vpminu : Size → Three
+vpminu = three (V.least false)
+
+abbrev pub vpmins : Size → Three
+vpmins = three (V.least true)
+
+abbrev pub vpmaxu : Size → Three
+vpmaxu = three (V.greatest false)
+
+abbrev pub vpmaxs : Size → Three
+vpmaxs = three (V.greatest true)
+
+abbrev pub vpcmpeq : Size → Three
+vpcmpeq = three V.are_equal
+
+abbrev pub vpcmpgt : Size → Three
+vpcmpgt = three V.is_greater
+
+abbrev pub vand : Size → Three
+vand = three V.both_bits
+
+abbrev pub vandn : Size → Three
+vandn = three V.only_second_bits
+
+abbrev pub vor : Size → Three
+vor = three V.any_bits
+
+abbrev pub vxor : Size → Three
+vxor = three V.differing_bits
+
+abbrev pub vpmuludq : Three
+vpmuludq = three V.product_of_halves size64
+
+abbrev pub vpmulhuw : Three
+vpmulhuw = three V.high_product size16
+
+abbrev pub vpsadbw : Three
+vpsadbw = three V.byte_distances size64
+
+abbrev pub vpmaddwd : Three
+vpmaddwd = three V.signed_products size32
+
+abbrev pub vpmaddubsw : Three
+vpmaddubsw = three V.byte_products size16
+
+abbrev pub vpsllv : Size → Three
+vpsllv = three (V.shifted_by left)
+
+abbrev pub vpsrlv : Size → Three
+vpsrlv = three (V.shifted_by right)
+
+abbrev pub vpsrav : Size → Three
+vpsrav = three (V.shifted_by right_signed)
+
+abbrev by_blocks : V.InBlocks → Three
+by_blocks o to a b = on_vectors (V.blocks o V.bits256 to a b)
+
+abbrev pub vpshufb : Three
+vpshufb = by_blocks V.look_up
+
+abbrev pub vpalignr : (skip : ℕ) → Three
+vpalignr skip = by_blocks (V.align skip)
+
+abbrev pub vpunpckl : Size → Three
+vpunpckl size = by_blocks (V.interleave false size)
+
+abbrev pub vpunpckh : Size → Three
+vpunpckh size = by_blocks (V.interleave true size)
+
+-- The size is that of the results.
+abbrev pub vpackus : Size → Three
+vpackus size = by_blocks (V.pack false size)
+
+abbrev pub vpackss : Size → Three
+vpackss size = by_blocks (V.pack true size)
+
+abbrev pub vpmovmsk : Size → Register → (from : ℕ) → Instruction
+vpmovmsk size r from = on_vectors (V.signs size V.bits256 r from)
+
+abbrev pub vpsll : Size → (to from count : ℕ) → Instruction
+vpsll size to from n = on_vectors (V.shift_lanes left size V.bits256 to from n)
+
+abbrev pub vpsrl : Size → (to from count : ℕ) → Instruction
+vpsrl size to from n = on_vectors (V.shift_lanes right size V.bits256 to from n)
+
+abbrev pub vpsra : Size → (to from count : ℕ) → Instruction
+vpsra size to from n = on_vectors (V.shift_lanes right_signed size V.bits256 to from n)
+
+abbrev pub vaddps : Three
+vaddps to a b = on_vectors (V.floats F.sum width32 V.bits256 to a b)
+
+abbrev pub vaddss : Three
+vaddss to a b = on_vectors (V.first_float F.sum width32 to a b)
+
+abbrev pub vaddpd : Three
+vaddpd to a b = on_vectors (V.floats F.sum width64 V.bits256 to a b)
+
+abbrev pub vaddsd : Three
+vaddsd to a b = on_vectors (V.first_float F.sum width64 to a b)
+
+abbrev pub vsubps : Three
+vsubps to a b = on_vectors (V.floats F.difference width32 V.bits256 to a b)
+
+abbrev pub vsubss : Three
+vsubss to a b = on_vectors (V.first_float F.difference width32 to a b)
+
+abbrev pub vsubpd : Three
+vsubpd to a b = on_vectors (V.floats F.difference width64 V.bits256 to a b)
+
+abbrev pub vsubsd : Three
+vsubsd to a b = on_vectors (V.first_float F.difference width64 to a b)
+
+abbrev pub vmulps : Three
+vmulps to a b = on_vectors (V.floats F.product width32 V.bits256 to a b)
+
+abbrev pub vmulss : Three
+vmulss to a b = on_vectors (V.first_float F.product width32 to a b)
+
+abbrev pub vmulpd : Three
+vmulpd to a b = on_vectors (V.floats F.product width64 V.bits256 to a b)
+
+abbrev pub vmulsd : Three
+vmulsd to a b = on_vectors (V.first_float F.product width64 to a b)
+
+abbrev pub vdivps : Three
+vdivps to a b = on_vectors (V.floats F.quotient width32 V.bits256 to a b)
+
+abbrev pub vdivss : Three
+vdivss to a b = on_vectors (V.first_float F.quotient width32 to a b)
+
+abbrev pub vdivpd : Three
+vdivpd to a b = on_vectors (V.floats F.quotient width64 V.bits256 to a b)
+
+abbrev pub vdivsd : Three
+vdivsd to a b = on_vectors (V.first_float F.quotient width64 to a b)
+
+abbrev pub vfmadd231ps : Three
+vfmadd231ps to a b = on_vectors (V.floats (F.fused false false F.roles231) width32 V.bits256 to a b)
+
+abbrev pub vfmadd231ss : Three
+vfmadd231ss to a b = on_vectors (V.first_float (F.fused false false F.roles231) width32 to a b)
+
+abbrev pub vfmadd231pd : Three
+vfmadd231pd to a b = on_vectors (V.floats (F.fused false false F.roles231) width64 V.bits256 to a b)
+
+abbrev pub vfmadd231sd : Three
+vfmadd231sd to a b = on_vectors (V.first_float (F.fused false false F.roles231) width64 to a b)
+
+abbrev pub on_floats : F.OnFloats → Width → Three
+on_floats o w to a b = on_vectors (V.floats o w V.bits256 to a b)
+
+abbrev pub of_floats : F.OfFloat → Width → (to : ℕ) → V.Source → Instruction
+of_floats o w to from = on_vectors (V.of_floats o w V.bits256 to from)
+
+abbrev pub vblendv : Width → (to if_clear : ℕ) (if_set : V.Source) (signs : ℕ) → Instruction
+vblendv w to a b by = on_vectors (V.blend w V.bits256 to a b by)
+
+abbrev pub vpermd : Three
+vpermd to indices table = on_vectors (V.permute_by to indices table)
+
+abbrev pub vpshufd : (to from order : ℕ) → Instruction
+vpshufd to from order = on_vectors (V.shuffle V.bits256 to from order)
+
+abbrev pub vpermq : (to from order : ℕ) → Instruction
+vpermq to from order = on_vectors (V.permute to from order)
+
+abbrev pub vpbroadcast : Size → (to : ℕ) → V.Source → Instruction
+vpbroadcast size to from = on_vectors (V.broadcast size to from)
+
+abbrev pub vpmovzx : Size → (to : ℕ) → V.Source → Instruction
+vpmovzx size to from = on_vectors (V.widen false size to from)
+
+abbrev pub vpmovsx : Size → (to : ℕ) → V.Source → Instruction
+vpmovsx size to from = on_vectors (V.widen true size to from)
+
+abbrev pub vextract : (to from : ℕ) → Instruction
+vextract to from = on_vectors (V.high_half to from)
+
+abbrev pub vinsert : (to low high : ℕ) → Instruction
+vinsert to low high = on_vectors (V.join_halves to low high)

@@ -1,0 +1,129 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Readers that only a few general-purpose instructions use.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up, Size16Up-size, Size32Down, bits as Size-bits, eqSize, eqSize16Up}
+use X86.Base.Size.Size.{b16, b8}
+use X86.Base.Size.Size16Up.{b16, b32, b64}
+use X86.Base.Size.Size32Down.{b16, b32, b8}
+use X86.Decode.DecodeM.{
+  DecodeM, PrefixField, consume, dataSeg, head, isRegister, modrm, opSizeOrByte, orInvalid, pure,
+  regOrMem, require, ◌>>=◌, ◌>>◌,
+}
+use X86.Decode.Field.{
+  cond, condOf, flagEffect, imm8, immSource, nd, nf, regGpr, rm, rmGpr, unsigned, vvvvGpr,
+  vvvvNumber,
+}
+use X86.Decode.Head.{regOf}
+use X86.Init.{
+  Bool, [], addNat, eqNat, false, mulNat, true, if◌then◌else◌, ~~~◌, ◌!=◌, ◌&&◌, ◌*◌, ◌+◌, ◌==◌,
+  ◌∷◌,
+}
+use X86.State.Regs.{Gpr, Seg, eqGpr, eqSeg}
+use X86.State.Regs.Seg.{cs, ds, es, fs, gs, ss}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{
+  Arithmetic, BitOps, CfcmovOperands, FarPointer, Guard, Move, SourceCond, Times, Tracking,
+}
+use X86.Syntax.Operand.{Cond, LoadableSeg, Ndd, Reg, RegImm, RegMem, Rep, eqRep}
+use X86.Syntax.Operand.LoadableSeg.{ds, es, fs, gs, ss}
+
+unfoldable pub halfOf : Size16Up → Size32Down
+halfOf b16 = b8
+halfOf b32 = b16
+halfOf b64 = b32
+
+-- The register form, which only EVEX has, swaps into the `rm` register.
+unfoldable pub movbeStore : (sz : Size16Up) → DecodeM Move
+movbeStore sz = do
+  src ← regGpr
+  regOrMem (do pure (Move.movbeLoad sz (← rmGpr) (RegMem.reg (Reg.low src))))
+      λ x. Move.movbeStore sz x src
+
+-- In map 4 ND and NF select one of four moves. APX 3.1.3.2.2.
+unfoldable pub promotedMove : (c : Cond) (sz : Size16Up) → DecodeM Move
+promotedMove c sz = do r ← regGpr; match r (← nd) (← nf)
+  where
+    match : (r : Gpr) → Bool → Bool → DecodeM Move
+    match r false false = do pure (Move.cfcmovcc c sz (CfcmovOperands.toReg r (← rm)))
+    match r false true = do
+      let toReg = do pure (CfcmovOperands.toReg (← rmGpr) (RegMem.reg (Reg.low r)))
+      pure (Move.cfcmovcc c sz (← regOrMem toReg λ x. CfcmovOperands.toMem x r))
+    match r true false = do pure (Move.cmovcc c sz (Ndd.into (← vvvvGpr) r) (← rm))
+    match r true true = do pure (Move.cfcmovcc c sz (CfcmovOperands.select (← vvvvGpr) r (← rm)))
+
+-- Memory is always locked, so the prefix changes nothing.
+unfoldable pub exchanged : {sz : Size} → DecodeM (RegMem sz)
+exchanged = do if (← isRegister) then rm else do consume PrefixField.lock; rm
+
+-- Two registers other than RSP. APX 3.1.3.1.1.
+unfoldable pub registerPair : DecodeM (Gpr × Gpr)
+registerPair = do
+  consume PrefixField.nd
+  first ← vvvvGpr
+  second ← rmGpr
+  require ((← head).nd && first != Gpr.rsp && second != Gpr.rsp)
+  pure (first, second)
+
+-- `vvvv` holds the default flags value (dfv); its fifth bit and the mask hold the condition.
+-- APX 3.1.3.2.1.
+unfoldable pub dfv : DecodeM Guard
+dfv = do
+  consume PrefixField.aaa
+  let v = ~~~ Bits.ofNat 5 (← vvvvNumber)
+  let code = 8 * Bits.field v 4 1 + Bits.toNat (← head).aaa
+  let premise =
+      Option.getD (List.lookup code [ (10, SourceCond.always), (11, SourceCond.never) ])
+        (SourceCond.cond (condOf code))
+  pure (record {
+    cond = premise;
+    of = Bits.bit v 3;
+    sf = Bits.bit v 2;
+    zf = Bits.bit v 1;
+    cf = Bits.bit v 0;
+  })
+
+unfoldable pub multiplyBy :
+    (factor : (sz : Size) → DecodeM (Bits (Size-bits sz))) (sz : Size16Up) → DecodeM Arithmetic
+multiplyBy factor sz = do
+  if (← nd) && sz == b16
+      then do pure (Arithmetic.imulzu (← regGpr) (← rm) (← factor b16) (← flagEffect))
+      else do
+        pure (Arithmetic.imulImm sz (← regGpr) (← rm) (← factor (Size16Up-size sz)) (← flagEffect))
+
+unfoldable pub bitIndex : {sz : Size} → DecodeM (RegImm sz)
+bitIndex {sz} = immSource do pure (Bits.zext (Size-bits sz) (← imm8))
+
+unfoldable pub setOrSetzu : DecodeM BitOps
+setOrSetzu = do
+  if (← nd) && (← isRegister)
+      then do pure (BitOps.setzucc (← cond) (← rmGpr))
+      else do pure (BitOps.setcc (← cond) (← rm))
+
+-- Prefix 3E exempts a branch unless another prefix selects the segment. SDM 1 18.3.1.
+unfoldable pub tracking : DecodeM Tracking
+tracking = do
+  pure (if (← head).prefix3E && (← dataSeg) == ds then Tracking.noTrack else Tracking.tracked)
+
+unfoldable pub farConstant : (sz : Size) → DecodeM (FarPointer sz)
+farConstant sz = do offset ← unsigned (Size-bits sz); pure (FarPointer.imm (← unsigned 16) offset)
+
+unfoldable pub rep : DecodeM Rep
+rep = do pure (← head).rep
+
+-- REPNE repeats like REP where nothing is compared.
+unfoldable pub times : DecodeM Times
+times = do pure (if (← rep) == Rep.none then Times.once else Times.counted)
+
+unfoldable pub portSize : DecodeM Size32Down
+portSize = do sz ← opSizeOrByte; pure (if sz == b8 then b8 else if sz == b16 then b16 else b32)
+
+unfoldable pub loadableSeg : DecodeM LoadableSeg
+loadableSeg = do
+  orInvalid (List.lookup (regOf (← modrm)) [ (0, es), (2, ss), (3, ds), (4, fs), (5, gs) ])
+
+unfoldable pub segReg : DecodeM Seg
+segReg = do orInvalid (List.get? [ es, cs, ss, ds, fs, gs ] (regOf (← modrm)))

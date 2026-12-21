@@ -1,0 +1,380 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a jump is left out, the run is already where it would lead.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Finished use
+    AreSized, IsShort, before_of, jump_in, offset_of, point_in, resumes, spelled
+from Rattle.flat.specs.Internal.Writing.Routed use
+    AreRouted, IsSame, IsSolid, at, gone, is_dropped, is_gone, kept, resolved, turned
+from Rattle.flat.specs.Lemmas.Writing.Encoding.Jumping use
+    IsBound, IsLineFor, always, at_length, jump_behaves, on
+from Rattle.flat.specs.Lemmas.Writing.Encoding.Routing use is_left, other_is_small, why_gone
+from Rattle.flat.specs.Lemmas.Writing.Encoding.Sizes use
+    adds_exactly, before_is_less, before_is_small
+from Rattle.flat.specs.Lemmas.Writing.Words.Weighing use holds_other
+from Rattle.flat.specs.Written use jump_at
+from Rattle.flat.types use
+    encode-Jump as Jump, encode-Point as Point, encode-routes-Routes as Routes
+from Rattle.flat_emission.specs.Lemmas.Encoding.Reaching use Has
+from Rattle.flat_machine.specs.Internal.Selected use condition_of
+from Rattle.flat_machine.specs.Lines use
+    Line, LineBehaves, RunsOrIsEmpty, branch, effect, entry as entry_line, jump
+from Rattle.o3_interface.specs.Compiled use IsVersion3
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Host
+from RattleFunction.Processor use Image
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Processor use at as Machine-at
+from native.List use length
+from std.Bool use Bool, cond, false, not, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Turning a branch
+
+either_way : {A : Type 0} (answer : Option Bool) (first second : ℕ) (then : ℕ → Option A)
+    → ((answer >>= λ it. some (not it)) >>= λ taken. then (cond taken second first))
+      ≡ (answer >>= λ taken. then (cond taken first second))
+either_way none _ _ _ = refl
+either_way (some true) _ _ _ = refl
+either_way (some false) _ _ _ = refl
+
+turns : {A : Type 0} (condition : ℕ) (flags : Flags) (first second : ℕ) (then : ℕ → Option A)
+    → condition < 16
+    → (holds (condition_of (bit_xor condition 1)) flags >>= λ taken. then (cond taken second first))
+      ≡ (holds (condition_of condition) flags >>= λ taken. then (cond taken first second))
+turns condition flags first second then small =
+    rw (holds_other condition flags small)
+      (either_way (holds (condition_of condition) flags) first second then)
+
+pub turned_effect :
+    (old new : ℕ → ℕ) (place : Symbol → ℕ) (condition label other over next : ℕ) (core : Core)
+    → condition < 16
+    → old label ≡ over
+    → new other ≡ next
+    → effect new place (branch (condition_of (bit_xor condition 1)) other) over core
+      ≡ effect old place (branch (condition_of condition) label) next core
+turned_effect _ _ _ condition _ _ over next core small is_over is_next =
+    rw (is_over, is_next)
+      (turns condition core.flags over next (λ it. some (Machine-at it core)) small)
+
+-- ## Addresses
+
+abbrev pub address_of : List Jump → Routes → (sized : List Jump) (entry : ℕ) → Point → ℕ
+address_of jumps routes sized entry it = entry + offset_of sized (resolved jumps routes.finals it)
+
+mod _ (jumps : List Jump) (labels : List Point) (size : ℕ) (routes : Routes)
+    (routed : AreRouted jumps labels size routes 0) (sized : List Jump)
+    (is_sized : AreSized routes.targets routes.jumps sized (length jumps)) where
+  starts : before_of sized 0 ≡ 0
+  starts = is_sized.same_start ∙ routed.unsized 0
+
+  pub same_bytes :
+      (index : ℕ) → index < length jumps → (jump_in sized index).bytes ≡ (jump_in jumps index).bytes
+  same_bytes index inside =
+      ap (λ (it : Jump). it.bytes) (is_sized.same_jumps index)
+      ∙ (routed.each index (omega only, inside)).stays.0
+
+  same_label : (index : ℕ) → index < length jumps → (jump_in sized index).label ≡ index
+  same_label index inside =
+      ap (λ (it : Jump). it.label) (is_sized.same_jumps index)
+      ∙ (routed.each index (omega only, inside)).stays.1
+
+  same_condition :
+      (index : ℕ) → (jump_in sized index).condition ≡ (jump_in routes.jumps index).condition
+  same_condition index = ap (λ (it : Jump). it.condition) (is_sized.same_jumps index)
+
+  follows_jump : (index : ℕ)
+      → is_dropped routes.finals index ≡ true
+      → (0 < index) × ((jump_in jumps (index - 1)).bytes ≡ (jump_in jumps index).bytes)
+  follows_jump index dropped =
+      let inside : index < length jumps = omega only (routed.lead_on index dropped) in
+      elim (routed.each index (omega only, inside)).fate [
+        | kept (stays, _) _ _ _ ↦ absurd (cc only (stays, dropped))
+        | turned (stays, _, _) _ _ ↦ absurd (cc only (stays, dropped))
+        | gone _ _ (later, bytes, _) ↦ (later, bytes)
+      ]
+
+  pub at_entry : (entry : ℕ) → address_of jumps routes sized entry (at 0 0) ≡ entry
+  at_entry _ =
+      let stays : is_dropped routes.finals 0 ≡ false =
+        by_test (is_dropped routes.finals 0)
+          (λ dropped. absurd (omega only (follows_jump 0 dropped).0)) λ it. it in
+      rw (is_left jumps labels size routes.finals (at 0 0) stays) (omega only starts)
+
+  mod _ (is_small : IsShort size (length jumps)) (entry : ℕ) where
+    abbrev address : Point → ℕ
+    address = address_of jumps routes sized entry
+
+    exactly : (it : Point)
+        → (it.bytes ≤ size) × (it.jumps ≤ length jumps)
+        → (offset_of sized it ≡ it.bytes + before_of sized it.jumps)
+          × (offset_of sized it ≤ size + before_of sized (length jumps))
+    exactly it inside = omega only (inside, is_small,
+        before_is_small routes.targets sized _ is_small.1 starts is_sized.each it.jumps inside.1,
+        before_is_less routes.targets sized _ is_small.1 starts is_sized.each it.jumps inside.1)
+
+    pub is_within : (it : Point)
+        → (it.bytes ≤ size) × (it.jumps ≤ length jumps)
+        → address it ≤ entry + (size + before_of sized (length jumps))
+    is_within it inside =
+        by_test (is_gone jumps routes.finals it)
+          (λ is_so.
+            let after = routed.lead_on it.jumps (grind_qf only is_so) in
+            rw is_so (omega only (exactly _ (after.3, after.1)).1))
+          λ is_not. rw is_not (omega only (exactly it inside).1)
+
+    as_laid : (it : Point)
+        → is_gone jumps routes.finals it ≡ false
+        → (it.bytes ≤ size) × (it.jumps ≤ length jumps)
+        → address it ≡ entry + (it.bytes + before_of sized it.jumps)
+    as_laid it stays inside = rw stays (ap (entry +◌) (exactly it inside).0)
+
+    resumes_at : (count : ℕ)
+        → (0 < count) × (count ≤ length jumps)
+        → resumes sized count ≡ (jump_in jumps (count - 1)).bytes
+    resumes_at zero never = absurd (omega only never)
+    resumes_at (suc index) inside =
+        let back : suc index - 1 ≡ index = omega only in
+        rw back (same_bytes index (omega only inside))
+
+    pub between_bytes : (end later count : ℕ)
+        → (end < later) × (resumes sized count ≤ end)
+        → (count < length jumps → later ≤ (jump_in jumps count).bytes)
+          × ((later ≤ size) × (count ≤ length jumps))
+        → (address (at end count) ≡ entry + (end + before_of sized count))
+          × (address (at later count) ≡ entry + (later + before_of sized count))
+    between_bytes end later count (grows, resumed) (early, inside) =
+        let stays =
+          λ (bytes : ℕ)
+              (never : is_dropped routes.finals count ≡ true
+                → ¬ ((jump_in jumps count).bytes ≡ bytes)).
+            let is_not : is_gone jumps routes.finals (at bytes count) ≡ false =
+              by_test (is_gone jumps routes.finals (at bytes count))
+                (λ is_so. absurd (never (grind_qf only is_so) (grind_qf only is_so))) λ it. it in
+            is_not in
+        (as_laid (at end count)
+            (stays end λ dropped same.
+              omega only (same, grows, early (omega only (routed.lead_on count dropped))))
+            (omega only (grows, inside)),
+          as_laid (at later count)
+            (stays later λ dropped same.
+              let (positive, bytes) = follows_jump count dropped in
+              omega only (same, bytes, grows, resumed, resumes_at count (positive, inside.1)))
+            inside)
+
+    has_no_size : (index : ℕ)
+        → is_dropped routes.finals index ≡ true
+        → before_of sized (suc index) ≡ before_of sized index
+    has_no_size index dropped =
+        let after = routed.lead_on index dropped in
+        let inside : index < length jumps = omega only after in
+        elim (routed.each index (omega only, inside)).fate [
+          | kept (stays, _) _ _ _ ↦ absurd (cc only (stays, dropped))
+          | turned (stays, _, _) _ _ ↦ absurd (cc only (stays, dropped))
+          | gone (_, _, is_jump) (_, _, target) _ ↦
+              let none =
+                (is_sized.each index inside).is_enough.is_none (same_condition index ∙ is_jump)
+                  (rw (same_label index inside, target, same_bytes index inside) (refl, refl)) in
+              omega only (none,
+                adds_exactly routes.targets sized _ is_small.1 starts is_sized.each index inside)
+        ]
+
+    have_no_size : (from more : ℕ)
+        → IsSolid jumps routes.finals from (from + more)
+        → before_of sized (from + more) ≡ before_of sized from
+    have_no_size from zero _ = let same : from + 0 ≡ from = omega only in rw same
+    have_no_size from (suc more) (_, inside, each) =
+        let next : from + suc more ≡ suc (from + more) = omega only in
+        rw next (
+          has_no_size (from + more) (each (from + more) (omega only))
+          ∙ have_no_size from more
+              (omega only, omega only inside, λ index among. each index (omega only among)))
+
+    same_place : (first second : Point)
+        → IsSame jumps routes.finals first second
+        → offset_of sized first ≡ offset_of sized second
+    same_place _ _ (inl same) = rw same
+    same_place first second (inr (bytes, solid)) =
+        let more = second.jumps - first.jumps in
+        let all : first.jumps + more ≡ second.jumps = omega only solid.0 in
+        rw (bytes, rw all at (have_no_size first.jumps more (rw all solid)))
+
+    mod _ (index : ℕ) (inside : index < length jumps) (place : Symbol → ℕ) (IsAhead : ℕ → Type 0)
+        (host : Host) (image : Image) (version : IsVersion3 host)
+        (is_low : entry + size + before_of sized (length jumps) < 2 ^ 47) where
+      abbrev target : Point
+      target = point_in routes.targets index
+
+      abbrev aimed_at : (label : ℕ) → ℕ
+      aimed_at label = entry + offset_of sized (point_in routes.targets label)
+
+      -- What the bytes do.
+      written : (line : Line) (end condition : ℕ)
+          → ((jump_in jumps index).bytes ≡ end) × (end ≤ size)
+          → (jump_in routes.jumps index).condition ≡ condition
+          → IsLineFor index line condition
+          → Has host image
+              (entry + (end + before_of sized index))
+              (spelled sized routes.targets index)
+          → RunsOrIsEmpty aimed_at place
+              (λ _. index < target.jumps)
+              host image
+              (entry + (end + before_of sized index))
+              (entry + (end + before_of sized (suc index)))
+              line index
+            × (condition ≡ 17 → before_of sized (suc index) ≡ before_of sized index + 5)
+      written line end condition (bytes, within) is_so is_line has =
+          let has_end = same_bytes index inside ∙ bytes in
+          let has_label = same_label index inside in
+          let has_condition = same_condition index ∙ is_so in
+          let (beside, near) = (routed.each index (omega only, inside)).is_near in
+          let bound : IsBound routes.targets sized _ _ is_small starts is_sized.each index inside =
+            record {
+              within = rw (has_label, has_end) (within, near, routed.follow index);
+              follows = rw (has_label, has_end, ← bytes) beside.0;
+              precedes = rw (has_label, has_end, ← bytes) beside.1;
+            } in
+          let (runs, long) =
+            jump_behaves routes.targets sized _ _ is_small starts is_sized.each index inside place
+              (λ _. index < target.jumps) host image entry line version is_low
+              (rw (has_label, has_condition) is_line) bound (rw has_label λ ahead. ahead)
+              (rw has_end has) in
+          (rw (has_label, has_end) at runs, λ is. long (has_condition ∙ is))
+
+      mod _ (end label : ℕ) (ends_here : ((jump_in jumps index).bytes ≡ end) × (end ≤ size))
+          (has : Has host image
+            (entry + (end + before_of sized index))
+            (spelled sized routes.targets index)) where
+        abbrev Goal : Line → Type 0
+        Goal =
+            LineBehaves (λ it. address (point_in labels it)) place IsAhead host image
+              (address (at end index)) (address (at end (suc index)))
+
+        abbrev start : ℕ
+        start = entry + (end + before_of sized index)
+
+        abbrev after : ℕ
+        after = entry + (end + before_of sized (suc index))
+
+        as_kept : {own : Line} {code : ℕ}
+            → IsLineFor label own code
+            → (jump_in routes.jumps index).condition ≡ code
+            → address (at end index) ≡ start
+            → (¬ (code ≡ 16) → address (at end (suc index)) ≡ after)
+            → aimed_at index ≡ address (point_in labels label)
+            → (index < target.jumps → IsAhead label)
+            → Goal own
+        as_kept always is_so from _ aim later =
+            rw from (elim (written (jump index) end 16 ends_here is_so always has).0 [
+              | inl runs ↦ inl (rw (← aim) runs)
+              | inr (_, there, far) ↦ inr (refl, sym aim ∙ there, later far)
+            ])
+        as_kept at_length is_so from to aim _ =
+            let (runs, long) = written (entry_line index) end 17 ends_here is_so at_length has in
+            rw (from, to (omega only))
+              (elim runs [
+                | inl goes ↦ (rw (← aim) goes, omega only (long refl))
+                | inr empty ↦ absurd (omega only (empty.0, long refl))
+              ])
+        as_kept (on code small) is_so from to aim later =
+            rw (from, to (omega only small))
+              (elim (written (branch (condition_of code) index) end code ends_here is_so
+                (on code small) has).0 [
+                  | inl runs ↦ inl (rw (← aim) runs)
+                  | inr (empty, there, far) ↦ inr (empty, sym aim ∙ there, later far)
+                ])
+
+        as_turned : {own : Line} {code : ℕ}
+            → IsLineFor label own code
+            → code < 16
+            → (jump_in routes.jumps index).condition ≡ bit_xor code 1
+            → address (at end index) ≡ start
+            → aimed_at index ≡ address (at end (suc index))
+            → address (point_in labels label) ≡ after
+            → IsAhead label
+            → Goal own
+        as_turned always never _ _ _ _ _ = absurd (omega only never)
+        as_turned at_length never _ _ _ _ _ = absurd (omega only never)
+        as_turned (on code small) _ is_so from aim over later =
+            let other = bit_xor code 1 in
+            rw (from, ← aim)
+              (elim (written (branch (condition_of other) index) end other ends_here is_so
+                (on other (other_is_small code small)) has).0 [
+                  | inl runs ↦ inl λ readable writable core cpu state fits shown ran.
+                      runs readable writable core cpu state fits shown (
+                        turned_effect (λ it. address (point_in labels it)) aimed_at place code label
+                          index after (aimed_at index) _ small over refl
+                        ∙ ran)
+                  | inr (empty, there, _) ↦ inr (there, over ∙ empty, later)
+                ])
+
+        as_gone : {own : Line} {code : ℕ}
+            → IsLineFor label own code
+            → code ≡ 16
+            → address (point_in labels label) ≡ address (at end index)
+            → IsAhead label
+            → Goal own
+        as_gone always _ there later = inr (refl, there, later)
+        as_gone at_length never _ _ = absurd (omega only never)
+        as_gone (on _ small) never _ _ = absurd (omega only (never, small))
+
+      pub routed_behaves : (line : Line) (end label condition : ℕ)
+          → jump_in jumps index ≡ jump_at end label condition
+          → IsLineFor label line condition
+          → end ≤ size
+          → (index < (point_in labels label).jumps → IsAhead label)
+          → Has host image
+              (entry + (end + before_of sized index))
+              (spelled sized routes.targets index)
+          → LineBehaves
+              (λ it. address (point_in labels it))
+              place IsAhead host image
+              (address (at end index))
+              (address (at end (suc index)))
+              line
+      routed_behaves line end label condition listed is_line within ahead has =
+          let bytes : (jump_in jumps index).bytes ≡ end = rw listed in
+          let to = point_in labels label in
+          let here = λ (stays : is_dropped routes.finals index ≡ false).
+            as_laid (at end index) (rw stays) (within, omega only inside) in
+          let next = λ (stays : is_gone jumps routes.finals (at end (suc index)) ≡ false).
+            as_laid (at end (suc index)) stays (within, omega only inside) in
+          elim (routed.each index (omega only, inside)).fate [
+            | kept (stays, same) reaches falls way ↦
+                let is_so : (jump_in routes.jumps index).condition ≡ condition = same ∙ rw listed in
+                let aim : aimed_at index ≡ address to =
+                  ap (entry +◌) (same_place target _ (rw listed at reaches)) in
+                let later : index < target.jumps → IsAhead label = λ far. elim way [
+                  | inl forward ↦ ahead (rw listed at forward)
+                  | inr (_, back) ↦ ahead (rw (back, listed) at far)
+                ] in
+                let goes_on : ¬ (condition ≡ 16)
+                    → is_gone jumps routes.finals (at end (suc index)) ≡ false =
+                  λ other. rw (← bytes) (falls λ never. other (sym is_so ∙ never)) in
+                as_kept end label (bytes, within) has is_line is_so (here stays)
+                  (λ other. next (goes_on other)) aim later
+            | turned (stays, other, same) is_so aim ↦
+                elim (why_gone jumps labels size routes index routed (omega only) is_so) [
+                  | inl never ↦ absurd (other never)
+                  | inr (small, over, reaches) ↦
+                      as_turned end label (bytes, within) has is_line (rw listed at small)
+                        (same ∙ rw listed) (here stays) (rw (aim, bytes))
+                        (ap (entry +◌) (
+                          sym (same_place _ _ (rw listed at reaches))
+                          ∙ (exactly (at end (suc index)) (within, omega only inside)).0))
+                        (ahead (omega only (rw listed at over)))
+                ]
+            | gone (dropped, is_jump, _) (forward, ends, _) _ ↦
+                let is_so : is_gone jumps routes.finals (at end index) ≡ true =
+                  grind_qf only (dropped, bytes) in
+                as_gone end label (bytes, within) has is_line (rw listed at is_jump)
+                  (rw (is_so, ends, listed)) (ahead (rw listed at forward))
+          ]

@@ -1,0 +1,670 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for reading and writing, derived from the logic's one rule for a system call.
+mod Io {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update, never
+from RattleAssertions.Quantifiers use exists, truth
+from RattleAssertions.Shares use Share, whole
+from RattleContractsTests.Support.Files use
+    Event, GoesByFile, as_a_read, as_a_write, event_of, events_of, file_for, file_of, has_file,
+    idles_at, input, input_ends, is_interrupted, is_on, output, read_error, read_sets_back_at,
+    same_file, write_error, write_sets_back_at
+from RattleDenotation.Operations use system_call
+from RattleDenotation.Platform use Event as TraceEntry, SystemRequest, replied, requested
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negative, negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, from_list, in_range, range
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use u32, u8
+from RattleLanguage.Target use unsigned_word
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Byte, Pointer, Value, byte, int, no_provenance, ptr
+from RattleMachine.World use World
+from RattleOwnership.Atom {𝓁} use Atom, has_trace, is_assumed
+from RattleOwnership.Formula {𝓁} use Formula, fatom
+from RattleOwnership.Formula.Binders use fsome
+from RattleSep.Memory {𝓁} use every_call
+from RattleSep.Operations.SystemCalls {𝓁} use
+    CanCall, MayRecord, Sent, by_call, call_made, called_with, exit_rule as stopping_rule,
+    exits_after as exits_after_calls, nothing_sent, trace_agrees as calls_agree,
+    trace_objective as calls_objective, with_no_spec as unclaimed
+pub from RattleSep.Operations.SystemCalls {𝓁} use
+    Answers, Spells, answered_then, asking, exits, exits_freely, idle_rule, overwrite_start,
+    prompt_rule, setback_bound, setback_bound_after, spells_alike
+from RattleSep.Outside use Exchange, calls_of, only_calls
+from RattleSep.Script {𝓁} use ◌▸◌
+from RattleSep.State.Accessing {𝓁} use trimmed
+from RattleSep.State.Trace {𝓁} use log_freely, log_reply, log_request
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, comm, first, forget, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use
+    choosing, exists_objective, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, entailed, finish, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepTriple {𝓁} use weaken
+from RattleSpecs.SystemCalls use
+    IsAnswer, filling, fills_bytes, returns_count, sending, sends_bytes, stops_program, takes_u32,
+    with_u32
+from RattleTriples.Fold use Allows
+from RattleTriples.Memory {𝓁} use Granted, Machine, Protocol, bytes_at, trace
+from RattleTriples.Outside use exited
+from RattleTriples.Permissions use Permissions
+from RattleTriples.Rule {𝓁} use Claim, Logic
+from RattleTriples.State {𝓁} use machine_state
+from RattleTriples.State.Trace {𝓁} use log_state
+from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use Lift, inl
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Replies
+
+pub data KernelReply : Type 0 where
+  transferred : (bytes : List ℕ) → KernelReply
+  failed : (error : ℕ) → KernelReply
+
+abbrev pub is_valid_reply : (size : ℕ) → KernelReply → Bool
+is_valid_reply size (transferred bytes) = leb (length bytes) size && all (λ n. ltb n 256) bytes
+is_valid_reply _ (failed error) = in_range (range 1 4095) error
+
+-- The bytes that a write sends come from memory, so only their number is the kernel's choice.
+abbrev pub fits_buffer : (size : ℕ) → KernelReply → Bool
+fits_buffer size (transferred bytes) = leb (length bytes) size
+fits_buffer size reply = is_valid_reply size reply
+
+abbrev pub bytes_moved : KernelReply → List ℕ
+bytes_moved (transferred numbers) = numbers
+bytes_moved (failed _) = []
+
+abbrev pub reply_code : KernelReply → ℤ
+reply_code (transferred numbers) = pos (length numbers)
+reply_code (failed error) = negative error
+
+abbrev pub read_event : (file : ℕ) → KernelReply → Event
+read_event file (transferred numbers) = input file numbers
+read_event file (failed error) = read_error file error
+
+abbrev pub write_event : (file : ℕ) → KernelReply → Event
+write_event file (transferred numbers) = output file numbers
+write_event file (failed error) = write_error file error
+
+-- A write may fail, or send only the start of its buffer.
+abbrev pub MayAnswerWrite : (numbers : List ℕ) → KernelReply → Type 0
+MayAnswerWrite numbers reply =
+    (fits_buffer (length numbers) reply ≡ true)
+    × (take (length (bytes_moved reply)) numbers ≡ bytes_moved reply)
+
+abbrev pub read_setback : KernelReply → Bool
+read_setback (transferred _) = false
+read_setback (failed error) = is_interrupted error
+
+abbrev pub write_setback : (size : ℕ) → KernelReply → Bool
+write_setback size (transferred []) = not (eqb size 0)
+write_setback _ (transferred (_ ∷ _)) = false
+write_setback _ (failed error) = is_interrupted error
+
+-- A count of some of these bytes, or an error.
+abbrev Counts : (bytes : List ℕ) (result : Option ℤ) → Type 0
+Counts bytes (some (pos count)) = count ≤ length bytes
+Counts _ (some (negsuc n)) = n < 4095
+Counts _ none = ⊥
+
+as_count : (sends : Bool) (call : Exchange) (code : ℤ)
+    → IsAnswer (returns_count [ takes_u32, cond sends sends_bytes fills_bytes ]) call code
+    → Counts (get_or (cond sends call.request.sent call.received) 0 []) (some code)
+as_count true _ (pos _) h = h.0
+as_count false _ (pos _) h = h.0
+as_count _ _ (negsuc _) h = h
+
+abbrev reply_for : (bytes : List ℕ) (code : ℤ) → KernelReply
+reply_for bytes (pos count) = transferred (take count bytes)
+reply_for _ (negsuc n) = failed (suc n)
+
+length_taken :
+    (count : ℕ) (bytes : List ℕ) → count ≤ length bytes → length (take count bytes) ≡ count
+length_taken zero _ _ = refl
+length_taken (suc _) [] h = absurd (omega only h)
+length_taken (suc count) (_ ∷ rest) h = ap suc (length_taken count rest (omega only h))
+
+taken_twice :
+    (count : ℕ) (bytes : List ℕ) → take (length (take count bytes)) bytes ≡ take count bytes
+taken_twice zero _ = refl
+taken_twice (suc _) [] = refl
+taken_twice (suc count) (n ∷ rest) = λ i. n ∷ taken_twice count rest i
+
+all_taken : (count : ℕ) (bytes : List ℕ)
+    → all (λ n. ltb n 256) bytes ≡ true
+    → all (λ n. ltb n 256) (take count bytes) ≡ true
+all_taken zero _ _ = refl
+all_taken (suc _) [] _ = refl
+all_taken (suc count) (n ∷ rest) h =
+    elim (ltb n 256)
+        as (λ b.
+          (b && all (λ k. ltb k 256) rest) ≡ true
+          → (b && all (λ k. ltb k 256) (take count rest)) ≡ true) [
+            | true ↦ all_taken count rest
+            | false ↦ λ e. e
+          ]
+      h
+
+code_of_reply : (bytes : List ℕ) (code : ℤ)
+    → Counts bytes (some code)
+    → reply_code (reply_for bytes code) ≡ code
+code_of_reply bytes (pos count) h = ap pos (length_taken count bytes h)
+code_of_reply _ (negsuc _) _ = refl
+
+is_error : (n : ℕ) → n < 4095 → in_range (range 1 4095) (suc n) ≡ true
+is_error n h = grind only h
+
+is_short : (count size : ℕ) (bytes : List ℕ)
+    → count ≤ length bytes
+    → length bytes ≤ size
+    → leb (length (take count bytes)) size ≡ true
+is_short count size bytes h short =
+    let fits : leb count size ≡ true = grind only (h, short) in
+    ap (λ k. leb k size) (length_taken count bytes h) ∙ fits
+
+valid_read : (size : ℕ) (bytes : List ℕ)
+    → length bytes ≤ size
+    → all (λ n. ltb n 256) bytes ≡ true
+    → (code : ℤ) → Counts bytes (some code)
+    → is_valid_reply size (reply_for bytes code) ≡ true
+valid_read size bytes short small (pos count) h =
+    λ i. is_short count size bytes h short i && all_taken count bytes small i
+valid_read _ _ _ _ (negsuc n) h = is_error n h
+
+valid_write : (bytes : List ℕ) (code : ℤ)
+    → Counts bytes (some code)
+    → MayAnswerWrite bytes (reply_for bytes code)
+valid_write bytes (pos count) h =
+    (is_short count (length bytes) bytes h omega, taken_twice count bytes)
+valid_write _ (negsuc n) h = (is_error n h, refl)
+
+read_as : (file size : ℕ) (it : Exchange)
+    → 0 < size
+    → (code : ℤ)
+    → read_event file (reply_for (get_or it.received 0 []) code)
+      ≡ as_a_read file
+          (record it { request = record it.request { arguments = [ file, size ] } })
+          code
+read_as _ zero _ not_empty _ = absurd (omega only not_empty)
+read_as _ (suc _) _ _ (pos _) = refl
+read_as _ (suc _) _ _ (negsuc _) = refl
+
+written_as : (file : ℕ) (it : Exchange) (code : ℤ)
+    → write_event file (reply_for (get_or it.request.sent 0 []) code) ≡ as_a_write file it code
+written_as _ _ (pos _) = refl
+written_as _ _ (negsuc _) = refl
+
+abbrev byte_of : List ℕ → (index : ℕ) → Byte
+byte_of numbers = from_list (map (λ n. byte (n % 256) no_provenance) numbers)
+
+taken_at : (count : ℕ) (bytes : List ℕ) (i : ℕ)
+    → i < length (take count bytes)
+    → i < length bytes × (byte_of bytes i ≡ byte_of (take count bytes) i)
+taken_at zero _ _ h = absurd (omega only h)
+taken_at (suc _) [] _ h = absurd (omega only h)
+taken_at (suc _) (_ ∷ _) zero _ = (omega, refl)
+taken_at (suc count) (_ ∷ rest) (suc i) h =
+    let (below, same) = taken_at count rest i (omega only h) in (omega only below, same)
+
+already_there : (start bytes : List ℕ) (old : Bytes)
+    → ((i : ℕ) → i < length start → i < length bytes × (byte_of bytes i ≡ byte_of start i))
+    → (i : ℕ) → overwrite_start bytes old i ≡ overwrite_start start (overwrite_start bytes old) i
+already_there start bytes old agrees i = by_test (in_range (range 0 (length start)) i) refl
+  where
+    by_test : (b : Bool)
+        → in_range (range 0 (length start)) i ≡ b
+        → overwrite_start bytes old i ≡ elim b as (λ _. Byte) [
+          | true ↦ byte_of start (i - 0)
+          | false ↦ overwrite_start bytes old i
+        ]
+    by_test false _ = refl
+    by_test true e =
+        let (below, same) = agrees (i - 0) (grind only e) in
+        let inside : in_range (range 0 (length bytes)) i ≡ true = grind only below in
+        ap (λ b. elim b as (λ _. Byte) [ true ↦ byte_of bytes (i - 0) | false ↦ old i ]) inside
+        ∙ same
+
+reply_is_there : (bytes : List ℕ) (old : Bytes) (code : ℤ)
+    → overwrite_start bytes old
+      ≡ overwrite_start (bytes_moved (reply_for bytes code)) (overwrite_start bytes old)
+reply_is_there bytes old (pos count) =
+    fun_ext (already_there (take count bytes) bytes old (taken_at count bytes))
+reply_is_there bytes old (negsuc _) =
+    fun_ext (already_there [] bytes old λ _ h. absurd (omega only h))
+
+-- ---- Why a function may use a file
+
+-- Some files, and the traces that their events may form.
+pub record FileProtocol : Type (𝓁 + 1) where
+  pub files : List ℕ
+  pub Allowed : List Event → Type 0
+
+abbrev pub on_calls : FileProtocol → Protocol
+on_calls P = record {
+  covers = is_on (has_file P.files);
+  Allowed = λ calls. Lift {0, 𝓁} (P.Allowed (events_of calls));
+}
+
+-- An exit's request is always free, and its status is still held to the claim.
+abbrev pub file_permissions : (exits : Bool) (files : ℕ → Bool) → Permissions
+file_permissions may_exit files = record {
+  exits = may_exit;
+  calls = λ call. is_on files call || is_named "exit_group" call.name;
+  detaches = false;
+}
+
+abbrev pub ftrace : FileProtocol → List Event → Formula
+ftrace P events =
+    fsome ((calls : List Exchange) × (events_of calls ≡ events))
+      λ z. fatom (has_trace (on_calls P) z.0)
+
+abbrev pub is_prompt_file : (file : ℕ) → Atom
+is_prompt_file file = is_assumed λ outside. idles_at outside file ≡ false
+
+abbrev pub is_finite_input : (file : ℕ) → Atom
+is_finite_input file = is_assumed λ outside. input_ends outside file ≡ true
+
+pub data Permit : Type (𝓁 + 1) where
+  by_protocol : FileProtocol → (so_far : List Event) → Permit
+  -- The whole log, as `io` clauses hold it.
+  by_clauses : (Allowed : List Exchange → Type 𝓁) (old : List Exchange) → Permit
+  -- The program claims nothing about the file.
+  with_no_spec : Permit
+
+one_more_event : (call : Exchange) (calls : List Exchange)
+    → events_of (calls ++ [ call ]) ≡ events_of calls ++ [ event_of call ]
+one_more_event _ [] = refl
+one_more_event call (head ∷ rest) = λ i. event_of head ∷ one_more_event call rest i
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  abbrev pub file_trace : FileProtocol → List Event → Assertion
+  file_trace P events =
+      exists λ (z : (calls : List Exchange) × (events_of calls ≡ events)). trace (on_calls P) z.0
+
+  pub no_events_yet : (P : FileProtocol) → trace (on_calls P) [] ⊢ file_trace P []
+  no_events_yet _ = choosing _ ([], refl) itself
+
+  abbrev pub IsFreeFile : (file : ℕ) → Type 0
+  IsFreeFile file = (call : SystemRequest) → file_for call ≡ file → M.is_free call ≡ true
+
+  abbrev pub MayLog : Permit → Event → Type 𝓁
+  MayLog (by_protocol P so_far) event =
+      (has_file P.files (file_of event) ≡ true) × Lift {0, 𝓁} (P.Allowed (so_far ++ [ event ]))
+  MayLog (by_clauses Allowed old) event =
+      (now : List Exchange) → events_of old ++ [ event ] ≡ events_of now → Allowed now
+  MayLog with_no_spec event = Lift {0, 𝓁} (IsFreeFile (file_of event))
+
+  abbrev pub permit : Permit → Assertion
+  permit (by_protocol P so_far) = file_trace P so_far
+  permit (by_clauses Allowed old) = trace (every_call Allowed) old
+  permit with_no_spec = emp
+
+  abbrev pub permit_after : Permit → Event → Assertion
+  permit_after (by_protocol P so_far) event = file_trace P (so_far ++ [ event ])
+  permit_after (by_clauses Allowed old) event =
+      exists λ (z : (now : List Exchange) × (events_of old ++ [ event ] ≡ events_of now)).
+        trace (every_call Allowed) z.0
+  permit_after with_no_spec _ = emp
+
+  pub logs_request :
+      {W : Assertion} (why : Permit) (thread : ℕ) (call : SystemRequest) (earlier : List TraceEntry)
+      (event : Event)
+      → file_for call ≡ file_of event
+      → MayLog why event
+      → Update W
+          (log_state earlier ∗ permit why)
+          (log_state (earlier ++ [ requested thread call ]) ∗ permit why)
+  logs_request (by_protocol P _) thread call earlier _ same may = by do
+    begin [ "state", "mine" ]
+    z ← obtain "mine" itself
+    update [ "state", "mine" ] [ "state", "mine" ]
+        (log_request (on_calls P) thread call earlier z.0 (ap (has_file P.files) same ∙ may.0))
+    finish [ "state", "mine" ] (mono itself (choosing _ z itself))
+  logs_request (by_clauses Allowed old) thread call earlier _ _ _ =
+      log_request (every_call Allowed) thread call earlier old refl
+  logs_request with_no_spec thread call earlier _ same may =
+      entailed
+        (mono (log_freely (requested thread call) earlier (ap not (may.lower call same))) itself)
+
+  pub logs :
+      {W : Assertion} (why : Permit) (thread : ℕ) (call : Exchange) (earlier : List TraceEntry)
+      → MayLog why (event_of call)
+      → Update W
+          (log_state earlier ∗ permit why)
+          (log_state (earlier ++ [ replied thread call ]) ∗ permit_after why (event_of call))
+  logs (by_protocol P _) thread call earlier may = by do
+    begin [ "state", "mine" ]
+    z ← obtain "mine" itself
+    let grown =
+        one_more_event call z.0 ∙ ap (λ (events : List Event). events ++ [ event_of call ]) z.1
+    update [ "state", "mine" ] [ "state", "mine" ] (
+        log_reply (on_calls P) thread call earlier z.0
+          (ap (has_file P.files) (same_file call) ∙ may.0)
+          (record { lower = subst P.Allowed (sym grown) may.1.lower }))
+    finish [ "state", "mine" ] (mono itself (choosing _ (z.0 ++ [ call ], grown) itself))
+  logs (by_clauses Allowed old) thread call earlier may =
+      let grown = sym (one_more_event call old) in
+      log_reply (every_call Allowed) thread call earlier old refl (may (old ++ [ call ]) grown)
+      ▸ entailed (mono itself (choosing _ (old ++ [ call ], grown) itself))
+  logs with_no_spec thread call earlier may = entailed (
+      mono
+        (log_freely (replied thread call) earlier
+          (ap not (may.lower call.request (same_file call))))
+        itself)
+
+  pub trace_objective : (P : FileProtocol) (so_far : List Event) → Objective (file_trace P so_far)
+  trace_objective _ _ = exists_objective λ _. calls_objective _ _
+
+  -- This is how a claim about the final trace is proved.
+  pub trace_agrees : (w : World) (n : ℕ) (P : FileProtocol) (so_far : List Event)
+      → machine_state w n ∗ file_trace P so_far
+        ⊢ truth (events_of (only_calls (on_calls P).covers (calls_of w.trace)) ≡ so_far)
+  trace_agrees w n P so_far =
+      comm _ _
+      ⨾ for_each_beside _ _ λ z.
+        comm _ _
+        ⨾ calls_agree w n (on_calls P) z.0
+        ⨾ for_each λ same. give (ap events_of same ∙ z.1)
+
+  pub record CanTransfer ⦃D : Declarations⦄ (sends : Bool) : Type 0 where
+    pub call :
+        CanCall
+          (cond sends "write" "read")
+          (returns_count [ takes_u32, cond sends sends_bytes fills_bytes ])
+    pub by_file : GoesByFile M.outside
+
+  abbrev pub CanRead : ⦃D : Declarations⦄ → Type 0
+  CanRead = CanTransfer false
+
+  abbrev pub CanWrite : ⦃D : Declarations⦄ → Type 0
+  CanWrite = CanTransfer true
+
+  pub record CanExit ⦃D : Declarations⦄ : Type 0 where
+    pub call : CanCall "exit_group" stops_program
+    pub is_free : (status : ℕ)
+        → M.is_free (record { name = "exit_group"; arguments = [ status ]; sent = [] }) ≡ true
+
+  -- Besides interruptions, a finite input's bytes count as setbacks.
+  abbrev pub read_sets_back : (file : ℕ) → KernelReply → Bool
+  read_sets_back file (transferred bytes) =
+      read_sets_back_at (input_ends M.outside file) (pos (length bytes))
+  read_sets_back file (failed error) = is_interrupted error
+
+  abbrev pub write_sets_back : (file size : ℕ) → KernelReply → Bool
+  write_sets_back file size (transferred bytes) = write_sets_back_at size (pos (length bytes))
+  write_sets_back file _ (failed error) = is_interrupted error
+
+  read_counted : (file : ℕ) (bytes : List ℕ) (code : ℤ)
+      → Counts bytes (some code)
+      → read_sets_back_at (input_ends M.outside file) code
+        ≡ read_sets_back file (reply_for bytes code)
+  read_counted _ [] (pos (suc _)) h = absurd (omega only h)
+  read_counted _ (_ ∷ _) (pos (suc _)) _ = refl
+  read_counted _ _ (pos zero) _ = refl
+  read_counted _ _ (negsuc _) _ = refl
+
+  write_counted : (file size : ℕ) (bytes : List ℕ) (code : ℤ)
+      → Counts bytes (some code)
+      → write_sets_back_at size code ≡ write_sets_back file size (reply_for bytes code)
+  write_counted _ _ [] (pos (suc _)) h = absurd (omega only h)
+  write_counted _ _ (_ ∷ _) (pos (suc _)) _ = refl
+  write_counted _ _ _ (pos zero) _ = refl
+  write_counted _ _ _ (negsuc _) _ = refl
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  -- ---- Reading and writing
+
+  abbrev pub transferring : (file : ℕ) → Pointer → (size : ℕ) → List Value
+  transferring file p size = [ int u32 (pos file), ptr p, int (unsigned_word D.target) (pos size) ]
+
+  abbrev pub read_request : (file size : ℕ) → SystemRequest
+  read_request file size = record { name = "read"; arguments = [ file, size ]; sent = [] }
+
+  abbrev pub write_request : (file : ℕ) (numbers : List ℕ) → SystemRequest
+  write_request file numbers = record {
+    name = "write";
+    arguments = [ file, length numbers ];
+    sent = [ numbers ];
+  }
+
+  -- Every reply has to be permitted beforehand. The kernel may leave junk after what it reads.
+  pub reads :
+      CanRead
+      → (c : Claim) (why : Permit) (bound : Option ℕ) (file : ℕ) (p : Pointer) (size : ℕ)
+        ⦃allowed : Allows c.fold (system_call "read" (transferring file p size))⦄ (old : Bytes)
+      → 0 < size
+      → ((reply : KernelReply)
+          → is_valid_reply size reply ≡ true
+          → MayLog why (read_event file reply))
+      → Answers c "read"
+          (transferring file p size)
+          (read_request file size)
+          (bytes_at whole p size old ∗ permit why ∗ setback_bound bound)
+          (permit why)
+          λ answer.
+            exists
+              λ (z : (reply : KernelReply) × (junk : List ℕ) × (is_valid_reply size reply ≡ true)
+                  × (reply_code reply ≡ answer)).
+                bytes_at whole p size
+                  (overwrite_start (bytes_moved z.0) (overwrite_start z.1 (trimmed size old)))
+                ∗ permit_after why (read_event file z.0)
+                ∗ setback_bound_after bound (read_sets_back file z.0)
+  reads can c why bound file p size old not_empty may =
+      let it =
+        called_with can.call [ with_u32 file, filling p size ] refl (inl not_empty, tt) refl in
+      let made = λ (received : List (List ℕ)) (code : ℤ). call_made it nothing_sent received code in
+      let after = λ (call : Exchange). permit_after why (event_of call) in
+      let may_record : MayRecord it nothing_sent c.thread (permit why) (permit why) after = record {
+        returns = can.call.stops;
+        request = λ earlier.
+            logs_request why c.thread (read_request file size) earlier (read_error file 1) refl
+              (may (failed 1) refl);
+        reply = λ earlier received code h.
+            let bytes = get_or received 0 [] in
+            let counts =
+              as_count false (made received code) code (can.call.answers earlier _ h.2) in
+            logs why c.thread (made received code) earlier (
+              subst (MayLog why) (read_as file size (made received code) not_empty code)
+                (may (reply_for bytes code) (valid_read size bytes h.0.0 h.0.1 code counts)));
+      } in
+      answered_then
+        (by_call it nothing_sent (λ _. old) c may_record bound tt (can.call.accepts [] tt))
+        (mono (alone ⨾ add_emp) itself)
+        λ code. for_each λ z.
+          let bytes = get_or z.0 0 [] in
+          let counts = as_count false (made z.0 code) code (can.call.answers z.1 _ z.2.2) in
+          choosing _ (reply_for bytes code, bytes,
+              valid_read size bytes z.2.0.0 z.2.0.1 code counts, code_of_reply bytes code counts)
+            (mono
+              (second _
+                ⨾ first _
+                ⨾ along (bytes_at whole p size) (reply_is_there bytes (trimmed size old) code))
+              (mono
+                (along (permit_after why) (sym (read_as file size (made z.0 code) not_empty code)))
+                (along (setback_bound_after bound) (
+                  (λ i. (can.by_file i).1 (made z.0 code)) ∙ read_counted file bytes code counts))))
+
+  pub writes :
+      CanWrite
+      → (c : Claim) (why : Permit) (bound : Option ℕ) (file : ℕ) (q : Share) (p : Pointer)
+        (numbers : List ℕ)
+        ⦃allowed : Allows c.fold (system_call "write" (transferring file p (length numbers)))⦄
+        (xs : Bytes)
+      → 0 < length numbers
+      → Spells numbers xs
+      → ((reply : KernelReply) → MayAnswerWrite numbers reply → MayLog why (write_event file reply))
+      → Answers c "write"
+          (transferring file p (length numbers))
+          (write_request file numbers)
+          (bytes_at q p (length numbers) xs ∗ permit why ∗ setback_bound bound)
+          (permit why)
+          λ answer.
+            exists
+              λ (z : (reply : KernelReply) × MayAnswerWrite numbers reply
+                  × (reply_code reply ≡ answer)).
+                bytes_at q p (length numbers) xs
+                ∗ permit_after why (write_event file z.0)
+                ∗ setback_bound_after bound (write_sets_back file (length numbers) z.0)
+  writes can c why bound file q p numbers xs not_empty spells may =
+      let size = length numbers in
+      let it =
+        called_with can.call [ with_u32 file, sending p size ] refl (inl not_empty, tt) refl in
+      let sent : ℕ → Sent = λ _. record { share = q; bytes = xs; numbers = numbers } in
+      let made = λ (received : List (List ℕ)) (code : ℤ). call_made it sent received code in
+      let after = λ (call : Exchange). permit_after why (event_of call) in
+      let may_record : MayRecord it sent c.thread (permit why) (permit why) after = record {
+        returns = can.call.stops;
+        request = λ earlier.
+            logs_request why c.thread (write_request file numbers) earlier (write_error file 1) refl
+              (may (failed 1) (refl, refl));
+        reply = λ earlier received code h.
+            let counts = as_count true (made received code) code (can.call.answers earlier _ h.2) in
+            logs why c.thread (made received code) earlier (
+              subst (MayLog why) (written_as file (made received code) code)
+                (may (reply_for numbers code) (valid_write numbers code counts)));
+      } in
+      answered_then
+        (by_call it sent (λ _. xs) c may_record bound (refl, spells, tt)
+          (can.call.accepts [ numbers ] tt))
+        (mono (alone ⨾ alone) itself)
+        λ code. for_each λ z.
+          let counts = as_count true (made z.0 code) code (can.call.answers z.1 _ z.2.2) in
+          choosing _ (reply_for numbers code, valid_write numbers code counts,
+              code_of_reply numbers code counts)
+            (mono (first _ ⨾ first _) (
+              mono (along (permit_after why) (sym (written_as file (made z.0 code) code))) (
+                along (setback_bound_after bound) (
+                  (λ i. (can.by_file i).1 (made z.0 code))
+                  ∙ write_counted file size numbers code counts))))
+
+  -- ---- Code uses `idle_rule` at an idle file, and counts on any other.
+
+  abbrev pub WillReturn : (file : ℕ) → Type 0
+  WillReturn file = idles_at M.outside file ≡ false
+
+  no_hang : (moves listed : Bool) → listed ≡ false → ¬ ((moves && listed) ≡ true)
+  no_hang moves listed h hangs = grind
+
+  bound_weaker : (bound : Option ℕ) (a b : Bool)
+      → (b ≡ true → a ≡ true)
+      → setback_bound_after bound a ⊢ setback_bound_after bound b
+  bound_weaker none a b h = itself
+  bound_weaker (some n) true true h = itself
+  bound_weaker (some n) false false h = itself
+  bound_weaker (some n) true false h =
+      for_each λ left. for_each λ less. choosing _ left (give omega)
+  bound_weaker (some n) false true h = let clash = h refl in absurd cc
+
+  pub read_rule : {c : Claim}
+      → CanRead
+      → (why : Permit) (bound : Option ℕ) (file : ℕ) ⦃returns : WillReturn file⦄ (p : Pointer)
+        (size : ℕ) ⦃allowed : Allows c.fold (system_call "read" (transferring file p size))⦄
+        (old : Bytes)
+      → 0 < size
+      → ((reply : KernelReply)
+          → is_valid_reply size reply ≡ true
+          → MayLog why (read_event file reply))
+      → Triple c
+          (bytes_at whole p size old ∗ permit why ∗ setback_bound bound)
+          (asking "read" (transferring file p size))
+          λ answer.
+            exists
+              λ (z : (reply : KernelReply) × (junk : List ℕ) × (is_valid_reply size reply ≡ true)
+                  × (reply_code reply ≡ answer)).
+                bytes_at whole p size
+                  (overwrite_start (bytes_moved z.0) (overwrite_start z.1 (trimmed size old)))
+                ∗ permit_after why (read_event file z.0)
+                ∗ setback_bound_after bound (read_setback z.0)
+  read_rule {c} can why bound file ⦃returns⦄ p size old not_empty may =
+      weaken
+        (prompt_rule (reads can c why bound file p size old not_empty may) λ h.
+          no_hang (not (eqb size 0)) (idles_at M.outside file) returns
+            (sym (λ i. (can.by_file i).0 (read_request file size)) ∙ h))
+        λ answer.
+          for_each
+            λ z. choosing _ z (mono itself (mono itself (bound_weaker bound _ _ (counted z.0))))
+    where
+      counted : (reply : KernelReply) → read_setback reply ≡ true → read_sets_back file reply ≡ true
+      counted (transferred _) h = absurd cc
+      counted (failed _) h = h
+
+  pub write_rule : {c : Claim}
+      → CanWrite
+      → (why : Permit) (bound : Option ℕ) (file : ℕ) ⦃returns : WillReturn file⦄ (q : Share)
+        (p : Pointer) (numbers : List ℕ)
+        ⦃allowed : Allows c.fold (system_call "write" (transferring file p (length numbers)))⦄
+        (xs : Bytes)
+      → 0 < length numbers
+      → Spells numbers xs
+      → ((reply : KernelReply) → MayAnswerWrite numbers reply → MayLog why (write_event file reply))
+      → Triple c
+          (bytes_at q p (length numbers) xs ∗ permit why ∗ setback_bound bound)
+          (asking "write" (transferring file p (length numbers)))
+          λ answer.
+            exists
+              λ (z : (reply : KernelReply) × MayAnswerWrite numbers reply
+                  × (reply_code reply ≡ answer)).
+                bytes_at q p (length numbers) xs
+                ∗ permit_after why (write_event file z.0)
+                ∗ setback_bound_after bound (write_setback (length numbers) z.0)
+  write_rule {c} can why bound file ⦃returns⦄ q p numbers xs not_empty spells may =
+      let size = length numbers in
+      weaken
+        (prompt_rule (writes can c why bound file q p numbers xs not_empty spells may) λ h.
+          no_hang (not (eqb size 0)) (idles_at M.outside file) returns
+            (sym (λ i. (can.by_file i).0 (write_request file numbers)) ∙ h))
+        λ answer.
+          for_each
+            λ z. choosing _ z (mono itself (mono itself (bound_weaker bound _ _ (counted z.0))))
+    where
+      counted : (reply : KernelReply)
+          → write_setback (length numbers) reply ≡ true
+          → write_sets_back file (length numbers) reply ≡ true
+      counted (transferred []) h = h
+      counted (transferred (_ ∷ _)) h = absurd cc
+      counted (failed _) h = h
+
+  -- ---- Exiting
+
+  pub exit_rule : {c : Claim}
+      → CanExit
+      → (status : ℕ) ⦃allowed : Allows c.fold (system_call "exit_group" [ int u8 (pos status) ])⦄
+      → Triple c (exits status) (asking "exit_group" [ int u8 (pos status) ]) λ _. never
+  exit_rule can status = stopping_rule can.call status unclaimed (can.is_free status) forget itself
+
+  -- What `exit_rule` asks of a function that may not exit freely.
+  pub exits_after : (status : ℕ) (P : FileProtocol) (so_far : List Event)
+      → ((calls : List Exchange)
+          → events_of (only_calls (on_calls P).covers calls) ≡ so_far
+          → M.Final (exited status) calls)
+      → file_trace P so_far ⊢ exits status
+  exits_after status P _ final = for_each λ z.
+      exits_after_calls status (on_calls P) z.0 λ calls same. final calls (ap events_of same ∙ z.1)
+
+  pub is_free_file : (may_exit : Bool) (files : ℕ → Bool) (file : ℕ)
+      → Granted (file_permissions may_exit files)
+      → files file ≡ true
+      → IsFreeFile file
+  is_free_file _ files _ granted may call on_it =
+      granted.calls call (ap (λ b. b || is_named "exit_group" call.name) (ap files on_it ∙ may))
+
+  pub reads_freely : (file : ℕ)
+      → IsFreeFile file
+      → (reply : KernelReply) → MayLog with_no_spec (read_event file reply)
+  reads_freely _ is_free (transferred _) = record { lower = is_free }
+  reads_freely _ is_free (failed _) = record { lower = is_free }
+
+  pub writes_freely : (file : ℕ)
+      → IsFreeFile file
+      → (reply : KernelReply) → MayLog with_no_spec (write_event file reply)
+  writes_freely _ is_free (transferred _) = record { lower = is_free }
+  writes_freely _ is_free (failed _) = record { lower = is_free }

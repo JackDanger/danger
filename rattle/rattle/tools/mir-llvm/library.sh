@@ -1,0 +1,109 @@
+#!/bin/bash
+set -euo pipefail
+
+usage="usage: library.sh --rattle COMPILER --sources RATTLE_DIR --library BAZEL_BIN_LIBRARY --mode debug|release [--panic unwind] --output DIR
+
+Writes the standard library into DIR/CRATE/, in the files that \`rattle build\` and compile.sh read:
+each crate's interface, objects and MIR, with the MIR's .references beside it. In debug mode the
+crates' Bazel outputs are copied, leaving out the proofs, and only the MIR is written. In release mode every crate is
+built again without debug assertions, as Rust builds its release standard library, so that its
+integer overflow wraps. With --panic unwind, or when BAZEL_BIN_LIBRARY has no interfaces, as when the
+compiler reads another interface format than Bazel's, every crate's interface and MIR are written
+again, and with --panic unwind the facts that \`mir-llvm emit --unwind\` reads beside each MIR; no
+objects, since only the LLVM back end reads such a library. DIR appears whole or not at all, so a finished DIR can be
+reused."
+rattle= sources= library= mode= output= panic=abort
+while [ $# -gt 0 ]; do
+  case $1 in
+    --rattle) rattle=$2; shift 2 ;;
+    --sources) sources=$2; shift 2 ;;
+    --library) library=$2; shift 2 ;;
+    --mode) mode=$2; shift 2 ;;
+    --output) output=$2; shift 2 ;;
+    --panic) panic=$2; shift 2 ;;
+    -h|--help) echo "$usage"; exit 0 ;;
+    *) echo "$usage" >&2; exit 2 ;;
+  esac
+done
+[ -n "$rattle" ] && [ -n "$sources" ] && [ -n "$library" ] && [ -n "$output" ] || { echo "$usage" >&2; exit 2; }
+case $mode in debug|release) ;; *) echo "$usage" >&2; exit 2 ;; esac
+case $panic in abort|unwind) ;; *) echo "$usage" >&2; exit 2 ;; esac
+[ -d "$output" ] && exit 0
+writes_interfaces=false
+[ "$panic" = unwind ] || [ ! -e "$library/core/core.rti" ] && writes_interfaces=true
+
+crates=(core os access heap global alloc std)
+built_extensions=(rti rtc rtb rtg rto baseline.rto rts)
+crate_list=$(IFS=,; echo "${crates[*]}")
+deps_of() {
+  case "$1" in
+    core) echo "" ;;
+    os) echo "core" ;;
+    access) echo "core os" ;;
+    heap) echo "core access os" ;;
+    global) echo "core" ;;
+    alloc) echo "core global" ;;
+    std) echo "core access alloc global heap os" ;;
+    *) echo "unknown library crate $1" >&2; return 1 ;;
+  esac
+}
+building=$output.$$
+mkdir -p "$building"
+
+step() {
+  local crate=$1 step=$2 extension=$3
+  shift 3
+  local mode_options=()
+  [ "$mode" = release ] && mode_options=(--no-debug-assertions "$crate")
+  [ "$panic" = unwind ] && mode_options+=(--panic unwind)
+  "$rattle" "$step" --crate-name "$crate" --library-crates "$crate_list" \
+    ${mode_options[@]+"${mode_options[@]}"} \
+    --output "$building/$crate/$crate.$extension" "$@"
+}
+
+crate_files() {
+  local crate
+  for crate in "$@"; do
+    echo --interface "$building/$crate/$crate.rti" --codegen-interface "$building/$crate/$crate.rtc"
+  done
+}
+
+for crate in "${crates[@]}"; do
+  mkdir -p "$building/$crate"
+  root=$sources/library/$crate/src/lib.rt
+  lower_crates=$(deps_of "$crate")
+  if [ "$writes_interfaces" = true ]; then
+    interfaces=()
+    for lower in $lower_crates; do
+      interfaces+=(--interface "$building/$lower/$lower.rti" --codegen-interface "$building/$lower/$lower.rtc")
+    done
+    step "$crate" interface rti ${interfaces[@]+"${interfaces[@]}"} --codegen-output "$building/$crate/$crate.rtc" "$root"
+  elif [ "$mode" = debug ]; then
+    for extension in "${built_extensions[@]}"; do
+      [ ! -e "$library/$crate/$crate.$extension" ] || cp -L -- "$library/$crate/$crate.$extension" "$building/$crate/"
+    done
+  else
+    interfaces=()
+    codegen_interfaces=()
+    bodies_below=()
+    for lower in $lower_crates; do
+      interfaces+=(--interface "$building/$lower/$lower.rti")
+      codegen_interfaces+=(--codegen-interface "$building/$lower/$lower.rtc")
+      bodies_below+=("$building/$lower/$lower.rtb")
+    done
+    step "$crate" interface rti ${interfaces[@]+"${interfaces[@]}"} ${codegen_interfaces[@]+"${codegen_interfaces[@]}"} \
+      --codegen-output "$building/$crate/$crate.rtc" "$root"
+    step "$crate" bodies rtb ${interfaces[@]+"${interfaces[@]}"} ${codegen_interfaces[@]+"${codegen_interfaces[@]}"} \
+      --export-output "$building/$crate/$crate.rtg" "$root"
+    step "$crate" object baseline.rto --baseline ${interfaces[@]+"${interfaces[@]}"} ${codegen_interfaces[@]+"${codegen_interfaces[@]}"} "$root"
+    step "$crate" object rto "$building/$crate/$crate.rtb" ${bodies_below[@]+"${bodies_below[@]}"} -O3
+    ln -s "$crate.rto" "$building/$crate/$crate.rts"
+  fi
+  step "$crate" mir rtm $(crate_files $lower_crates) "$root"
+done
+if mv -T -- "$building" "$output" 2>/dev/null; then
+  :
+elif [[ ! -d $output ]] && mv -- "$building" "$output" 2>/dev/null; then
+  :
+fi
+[ -d "$output" ]

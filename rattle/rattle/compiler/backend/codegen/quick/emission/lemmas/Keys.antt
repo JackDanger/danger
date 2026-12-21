@@ -1,0 +1,150 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words that come and go by key, as the convention's places hold them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use word_for
+from Rattle.flat_ir.specs.Program use
+    is_among, is_passed_in, parameter_keys, place_of, result_keys, stack_keys
+from Rattle.flat_machine.specs.Allocated use is_kept
+from Rattle.flat_machine.specs.Internal.Selected use sent_word
+from Rattle.flat_machine.specs.Internal.Shows use
+    Setup, depth, incoming_place, register_word, word_in
+from Rattle.o3_emission.specs.Rewritten use where_of
+from Rattle.wide_run.specs.Processor use word_at
+from Rattle.x64.specs.State use Core
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-lt, load_bytes_alike
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, map-map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+-- ## Lists of keys
+
+among_either : (front back : List ℕ) (key : ℕ)
+    → is_among (front ++ back) key ≡ is_among front key || is_among back key
+among_either [] _ _ = refl
+among_either (first ∷ rest) back key = grind_qf only (among_either rest back key)
+
+pub map_among : (left right : ℕ → ℕ) (keys : List ℕ)
+    → ((key : ℕ) → is_among keys key ≡ true → left key ≡ right key)
+    → map left keys ≡ map right keys
+map_among _ _ [] _ = refl
+map_among left right (first ∷ rest) same =
+    ap₂ ◌∷◌ (same first grind_qf)
+      (map_among left right rest λ key among. same key (grind_qf only among))
+
+found_is_among :
+    (keys : List ℕ) (index key : ℕ) → get_elem? keys index ≡ some key → is_among keys key ≡ true
+found_is_among [] _ _ never = cc
+found_is_among (_ ∷ _) zero _ found = grind_qf only found
+found_is_among (_ ∷ rest) (suc index) key found =
+    grind_qf only (found_is_among rest index key found)
+
+pub saved_is_kept : (it : Setup) (index register : ℕ)
+    → get_elem? it.layout.saved index ≡ some register
+    → is_kept register ≡ true
+saved_is_kept it index register found =
+    it.is_allocated.is_laid_out.saves_kept register
+      (found_is_among it.layout.saved index register found)
+
+pub among_stack_keys :
+    (count key : ℕ) → is_among (stack_keys count) key ≡ true → (32 ≤ key) × (key < 32 + count)
+among_stack_keys zero _ never = cc
+among_stack_keys (suc count) key among =
+    grind_qf only
+      (among, among_either (stack_keys count) [ 32 + count ] key, among_stack_keys count key)
+
+-- A register that carries words, or one of the first stack slots.
+abbrev pub Travels : (slots key : ℕ) → Type 0
+Travels slots key = (is_passed_in key ≡ true) ⊎ ((32 ≤ key) × (key < 32 + slots))
+
+pub parameter_travels :
+    (slots key : ℕ) → is_among (parameter_keys slots) key ≡ true → Travels slots key
+parameter_travels slots key among = grind_qf only (among, among_stack_keys slots key)
+
+pub result_travels : (key : ℕ) → is_among result_keys key ≡ true → Travels 0 key
+result_travels _ among = inl (grind_qf only among)
+
+pub word_for_found : (words : ℕ → ℕ) (keys : List ℕ) (key n : ℕ)
+    → word_for keys (map words keys) key ≡ some n
+    → (is_among keys key ≡ true) × (n ≡ words key % 2 ^ 64)
+word_for_found _ [] _ _ never = cc
+word_for_found words (first ∷ rest) key n found =
+    grind_qf only (found, word_for_found words rest key n)
+
+-- ## Words
+
+-- The stack slots begin at `slots`.
+abbrev pub keyed : Core → (slots key : ℕ) → ℕ
+keyed core slots key =
+    cond (ltb key 32) (register_word core key) (load_bytes core.mem 8 (slots + 8 * (key - 32)))
+
+pub keyed_is_word :
+    (core : Core) (slots key : ℕ) → IsWellFormed core → keyed core slots key < 2 ^ 64
+keyed_is_word core slots key fits =
+    grind_qf only (fits.0 key, load_bytes-lt core.mem fits.2 8 (slots + 8 * (key - 32)))
+
+pub keyed_alike : (core other : Core) (slots others count key : ℕ)
+    → (is_passed_in key ≡ true → core.gpr key ≡ other.gpr key)
+    → core.vec ≡ other.vec
+    → ((offset : ℕ) → offset < 8 * count → core.mem (slots + offset) ≡ other.mem (others + offset))
+    → Travels count key
+    → keyed core slots key ≡ keyed other others key
+keyed_alike core other _ _ _ key register xmms _ (inl passed) =
+    let is_register : ltb key 32 ≡ true = grind_qf only passed in
+    rw (is_register, register passed, xmms) refl
+keyed_alike core other _ _ _ key _ _ bytes (inr (above, below)) =
+    let is_slot : ltb key 32 ≡ false = grind_qf only above in
+    rw is_slot (
+      load_bytes_alike core.mem other.mem 8 _ _
+        λ k small. ap core.mem omega ∙ bytes (8 * (key - 32) + k) omega ∙ ap other.mem omega)
+
+mod _ (it : Setup) (core : Core) (key : ℕ) where
+  pub sent_is_keyed : sent_word it core key ≡ keyed core (core.gpr 4) key
+  sent_is_keyed = by (ltb key 32) refl
+    where
+      by : (is_register : Bool)
+          → ltb key 32 ≡ is_register
+          → sent_word it core key ≡ keyed core (core.gpr 4) key
+      by true is_register = rw is_register refl
+      by false is_slot = rw is_slot refl
+
+  pub incoming_is_keyed :
+      word_in core (incoming_place it key) ≡ keyed core (core.gpr 4 + depth it + 8) key
+  incoming_is_keyed = by (ltb key 32) refl
+    where
+      by : (is_register : Bool)
+          → ltb key 32 ≡ is_register
+          → word_in core (incoming_place it key) ≡ keyed core (core.gpr 4 + depth it + 8) key
+      by true is_register = rw is_register refl
+      by false is_slot = rw is_slot (ap (load_bytes core.mem 8) omega)
+
+mod _ (core : Core) where
+  abbrev at_places : List ℕ → List ℕ
+  at_places keys = map (word_at core) (map where_of (map place_of keys))
+
+  slots_are_keyed : (count : ℕ)
+      → at_places (stack_keys count) ≡ map (keyed core (core.gpr 4 + 8)) (stack_keys count)
+  slots_are_keyed count =
+      ap (map (word_at core)) (map-map where_of place_of (stack_keys count))
+      ∙ map-map (word_at core) (λ key. where_of (place_of key)) (stack_keys count)
+      ∙ map_among _ _ (stack_keys count) λ key among.
+        let above = (among_stack_keys count key among).0 in
+        let is_high : ltb key 16 ≡ false = grind_qf only above in
+        let is_slot : ltb key 32 ≡ false = grind_qf only above in rw (is_high, is_slot) refl
+
+  -- At a function's first instruction.
+  pub parameters_are_keyed : (count : ℕ)
+      → at_places (parameter_keys count) ≡ map (keyed core (core.gpr 4 + 8)) (parameter_keys count)
+  parameters_are_keyed count =
+      ap (map (keyed core 0) (parameter_keys 0) ++◌) (slots_are_keyed count)
+
+  pub results_are_keyed : (slots : ℕ) → at_places result_keys ≡ map (keyed core slots) result_keys
+  results_are_keyed _ = refl

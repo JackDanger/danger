@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Types and bounds, as trees without lifetimes.
+
+from Rattle.body.specs.Types use Access
+from Rattle.limits.specs.TheConstants use DEFAULT_SEARCH_DEPTH, TUPLE_WIDTH
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use compare_numbers
+from RattleReference.Prelude use
+    Bool, List, [], any, false, get_or, length, skip, suc, take, true, zero, ℕ, if◌then◌else◌, ◌*◌,
+    ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌
+
+-- What inference may put for an unknown.
+pub data Range : Type 0 where
+  any_type any_integer any_float : Range
+
+-- A comment lists the parts.
+pub data Head : Type 0 where
+  of_scalar : Mir.Ty → Head  -- `bool` and the numbers
+  of_char of_never of_tuple : Head
+  of_reference : Access → Head  -- the pointee
+  of_pointer : (is_mutable : Bool) → Head
+  of_array : Head  -- the element and the length
+  of_slice of_str : Head  -- only a place has these types
+  of_function : (is_unsafe : Bool) → Head  -- a tuple of the parameters, and the result
+  of_named : (item : ℕ) → Head  -- a struct's or an enum's arguments
+  -- A closure's type as a function or a coroutine's output, then the enclosing item's arguments.
+  of_closure of_coroutine : (id : ℕ) → Head
+  of_dyn : Head  -- bounds on `of_hidden`
+  of_hidden : Head
+  of_projection : (item : ℕ) → Head  -- of an associated type: its trait's arguments
+  of_parameter of_number : ℕ → Head
+  of_hole : Head  -- what the source leaves out, or writes as `_`
+  of_unknown : ℕ → Range → Head
+  -- Bounds
+  of_trait : (item : ℕ) → Head  -- `Self`, then the trait's other arguments
+  of_equation : Head  -- a projection and its value
+
+mutual
+  pub data Ty : Type 0 where
+    node : Head → Parts → Ty
+
+  -- antt doesn't let a type hold a `List` of itself.
+  pub data Parts : Type 0 where
+    no_parts : Parts
+    and_part : Ty → Parts → Parts
+
+abbrev pub Bound : Type 0
+Bound = Ty
+
+-- For a walk that no option of the compiler bounds, such as through constants that name constants.
+abbrev pub fuel : ℕ
+fuel = DEFAULT_SEARCH_DEPTH
+
+abbrev to_parts : List Ty → Parts
+to_parts [] = no_parts
+to_parts (first ∷ rest) = and_part first (to_parts rest)
+
+abbrev pub from_parts : Parts → List Ty
+from_parts no_parts = []
+from_parts (and_part first rest) = first ∷ from_parts rest
+
+abbrev pub shape : Head → List Ty → Ty
+shape top below = node top (to_parts below)
+
+pattern abbrev pub leaf : Head → Ty
+leaf top = node top no_parts
+
+pattern abbrev pub reference_ty : Access → (pointee : Ty) → Ty
+reference_ty access pointee = node (of_reference access) (and_part pointee no_parts)
+
+pattern abbrev pub pointer_ty : (is_mutable : Bool) (pointee : Ty) → Ty
+pointer_ty is_mutable pointee = node (of_pointer is_mutable) (and_part pointee no_parts)
+
+pattern abbrev pub array_ty : (element count : Ty) → Ty
+array_ty element count = node of_array (and_part element (and_part count no_parts))
+
+pattern abbrev pub slice_ty : (element : Ty) → Ty
+slice_ty element = node of_slice (and_part element no_parts)
+
+pattern abbrev pub tuple_ty : Parts → Ty
+tuple_ty fields = node of_tuple fields
+
+pattern abbrev pub function_ty : (is_unsafe : Bool) (parameters result : Ty) → Ty
+function_ty is_unsafe parameters result =
+    node (of_function is_unsafe) (and_part parameters (and_part result no_parts))
+
+pattern abbrev pub closure_ty : (id : ℕ) (parameters result : Ty) (enclosing : Parts) → Ty
+closure_ty id parameters result enclosing =
+    node (of_closure id) (and_part (function_ty false parameters result) enclosing)
+
+pattern abbrev pub coroutine_ty : (id : ℕ) (output : Ty) (enclosing : Parts) → Ty
+coroutine_ty id output enclosing = node (of_coroutine id) (and_part output enclosing)
+
+pattern abbrev pub equation : (projection value : Ty) → Ty
+equation projection value = node of_equation (and_part projection (and_part value no_parts))
+
+abbrev pub head : Ty → Head
+head (node top _) = top
+
+abbrev pub parts : Ty → List Ty
+parts (node _ below) = from_parts below
+
+abbrev pub part : Ty → ℕ → Ty
+part τ index = get_or (parts τ) index (leaf of_hole)
+
+abbrev compare : Discrete Ty
+compare = hlevel compare_numbers
+
+-- A number that no other head has, or else 0. It is quicker to compare.
+abbrev pub code : Head → ℕ
+code (of_named n) = 64 + 8 * n
+code (of_closure n) = 65 + 8 * n
+code (of_coroutine n) = 66 + 8 * n
+code (of_projection n) = 67 + 8 * n
+code (of_parameter n) = 68 + 8 * n
+code (of_number n) = 69 + 8 * n
+code (of_trait n) = 70 + 8 * n
+code (of_unknown n range) =
+    71 + 8 * (3 * n + elim range [ any_type ↦ 0 | any_integer ↦ 1 | any_float ↦ 2 ])
+code (of_scalar it) = elim it [
+  | Mir.bool ↦ 1
+  | Mir.usize ↦ 2
+  | Mir.isize ↦ 3
+  | Mir.int k ↦ elim k [
+    | Mir.u8 ↦ 4
+    | Mir.u16 ↦ 5
+    | Mir.u32 ↦ 6
+    | Mir.u64 ↦ 7
+    | Mir.u128 ↦ 8
+    | Mir.i8 ↦ 9
+    | Mir.i16 ↦ 10
+    | Mir.i32 ↦ 11
+    | Mir.i64 ↦ 12
+    | Mir.i128 ↦ 13
+  ]
+  | _ ↦ 0
+]
+code of_char = 19
+code of_never = 20
+code of_tuple = 21
+code (of_reference Access.shared) = 22
+code (of_reference _) = 0
+code (of_pointer true) = 24
+code (of_pointer false) = 25
+code of_array = 26
+code of_slice = 27
+code (of_function true) = 28
+code (of_function false) = 29
+code of_dyn = 30
+code of_hidden = 31
+code of_hole = 32
+code of_equation = 33
+code of_str = 34
+
+-- A scalar's `code` is below this.
+abbrev pub scalar_codes : ℕ
+scalar_codes = 20
+
+abbrev same_head : Head → Head → Bool
+same_head a b = elim (code a + code b) [
+  | zero ↦ elim (compare (leaf a) (leaf b)) [ yes _ ↦ true | no _ ↦ false ]
+  | suc _ ↦ code a == code b
+]
+
+abbrev mutual
+  pub same : Ty → Ty → Bool
+  same (node a left) (node b right) = elim (same_head a b) [
+    | true ↦ same_parts left right
+    | false ↦ false
+  ]
+
+  same_parts : Parts → Parts → Bool
+  same_parts no_parts no_parts = true
+  same_parts (and_part a left) (and_part b right) = elim (same a b) [
+    | true ↦ same_parts left right
+    | false ↦ false
+  ]
+  same_parts _ _ = false
+
+abbrev pub has_head : Head → Ty → Bool
+has_head top (node other _) = same_head top other
+
+mod _ {A : Type 0} (step : Head → List A → A) where
+  -- From the leaves up.
+  abbrev mutual
+    pub fold : Ty → A
+    fold (node top below) = step top (fold_parts below)
+
+    fold_parts : Parts → List A
+    fold_parts no_parts = []
+    fold_parts (and_part first rest) = fold first ∷ fold_parts rest
+
+abbrev pub mentions : (Head → Bool) → Ty → Bool
+mentions test = fold λ top below. test top || any (λ it. it) below
+
+-- It may still be any type.
+abbrev pub is_unknown : Ty → Bool
+is_unknown τ = elim (head τ) [ of_unknown _ any_type ↦ true | _ ↦ false ]
+
+abbrev pub has_parameter : Ty → Bool
+has_parameter = mentions (elim [ of_parameter _ ↦ true | _ ↦ false ])
+
+abbrev pub substitute : (arguments : List Ty) → Ty → Ty
+substitute arguments = fold λ top below. elim top [
+  | of_parameter index ↦ get_or arguments index (leaf (of_parameter index))
+  | other ↦ shape other below
+]
+
+abbrev pub implements : (trait : ℕ) (arguments : List Ty) → Bound
+implements trait = shape (of_trait trait)
+
+abbrev pub unit : Ty
+unit = leaf of_tuple
+
+-- A tuple of over `TUPLE_WIDTH` fields holds that many, and then a tuple of the rest.
+
+abbrev pub inner_count : (field_count : ℕ) → ℕ
+inner_count count = (count - 1) / TUPLE_WIDTH
+
+mod _ {A : Type 0} (make : List A → A) where
+  abbrev nested_in : (inner : ℕ) → List A → A
+  nested_in zero fields = make fields
+  nested_in (suc inner) fields =
+      make (take TUPLE_WIDTH fields ++ [ nested_in inner (skip TUPLE_WIDTH fields) ])
+
+  abbrev pub as_nested : List A → A
+  as_nested fields = nested_in (inner_count (length fields)) fields
+
+abbrev pub tuple_of : List Ty → Ty
+tuple_of = as_nested (shape of_tuple)
+
+abbrev mutual
+  -- Outermost first. In a `#[long_tuples]` impl the rest is a parameter, which counts as a field.
+  pub inner_tuples : Ty → List Ty
+  inner_tuples (node _ below) = inner_after below TUPLE_WIDTH
+
+  inner_after : Parts → ℕ → List Ty
+  inner_after no_parts _ = []
+  inner_after (and_part rest _) zero =
+      if has_head of_tuple rest then rest ∷ inner_tuples rest else []
+  inner_after (and_part _ later) (suc count) = inner_after later count
+
+abbrev fields_around : Ty → (inner : List Ty) → List Ty
+fields_around τ [] = parts τ
+fields_around τ (rest ∷ inner) = take TUPLE_WIDTH (parts τ) ++ fields_around rest inner
+
+abbrev pub tuple_fields : Ty → List Ty
+tuple_fields τ = fields_around τ (inner_tuples τ)
+
+abbrev pub never : Ty
+never = leaf of_never
+
+abbrev pub bool : Ty
+bool = leaf (of_scalar Mir.bool)
+
+abbrev pub char : Ty
+char = leaf of_char
+
+abbrev pub u8 : Ty
+u8 = leaf (of_scalar (Mir.int Mir.u8))
+
+abbrev pub usize : Ty
+usize = leaf (of_scalar Mir.usize)

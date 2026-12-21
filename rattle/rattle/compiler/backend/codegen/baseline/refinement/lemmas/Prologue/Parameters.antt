@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which slots a function's parameters come in, and where their homes are.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Convention use
+    HasArgument, HasArguments, Passing, Signature, Slot, Taken, after_argument, after_arguments,
+    by_address, float_slot, in_float, in_many_words, in_two_words, in_word, next_slot, none_taken,
+    not_passed, padded, passing_by_size, stack_slot, take_next, take_slot, word_slot
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, a_float, depth_after, fixed_repr, home_size, local_ty, own_signature, passing_of,
+    repr_of, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Prologue use local_passing, taken_by
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    depth_after-suc, depth_after-zero, same_passing
+from RattleFunction.Agreement use is_private
+from RattleFunction.Processor use Encoding, Setting
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use Local, Ty, local_types
+from RattleLanguage.Value use Value
+from RattleLists.Cases use either_way
+from RattleLists.Elements use at_below, still_at
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Gathers facts for a tactic, without writing out their types.
+infixr 5 ◌&◌
+pub ◌&◌ : {A B : Type 0} → A → B → A × B
+a & b = (a, b)
+
+abbrev pub word_count : Passing → ℕ
+word_count not_passed = 0
+word_count in_two_words = 2
+word_count _ = 1
+
+-- The sizes that each way of passing is for.
+abbrev pub SuitsSize : Passing → (size : ℕ) → Type 0
+SuitsSize not_passed size = size ≡ 0
+SuitsSize in_word size = (0 < size) × (size ≤ 8)
+SuitsSize in_two_words size = (8 < size) × (size ≤ 16)
+SuitsSize by_address size = 16 < size
+SuitsSize in_float _ = ⊥
+SuitsSize (in_many_words _) _ = ⊥
+
+pub suits_size : (size : ℕ) → SuitsSize (passing_by_size size) size
+suits_size size =
+    by_test (eqb size 0) (λ is_empty. rw is_empty (grind_qf only is_empty))
+      λ not_empty.
+        by_test (leb size 8)
+          (λ is_word. rw (not_empty, is_word) (grind_qf only (not_empty, is_word)))
+          λ not_word.
+            by_test (leb size 16)
+              (λ is_two. rw (not_empty, not_word, is_two) (grind_qf only (not_word, is_two)))
+              λ is_more. rw (not_empty, not_word, is_more) (grind_qf only is_more)
+
+pub words_fit_home : (repr : Repr) → 8 * word_count (passing_of repr) ≤ home_size repr
+words_fit_home (fixed_repr size _) = fit (passing_by_size size) (suits_size size)
+  where
+    fit : (passing : Passing) → SuitsSize passing size → 8 * word_count passing ≤ padded size
+    fit in_float suits = absurd suits
+    fit (in_many_words _) suits = absurd suits
+    fit _ suits = omega only suits
+words_fit_home (scalar_repr (a_float _)) = omega
+words_fit_home _ = omega
+
+-- ## Slots
+
+-- The slot is among the first `count` on the stack, if it is there at all.
+abbrev pub IsWithin : (count : ℕ) → Slot → Type 0
+IsWithin count (stack_slot index) = index < count
+IsWithin _ _ = Unit
+
+by_slot : (P : Slot → Type 0) (passing : Passing) (taken : Taken)
+    → P (word_slot taken.words)
+    → P (float_slot taken.floats)
+    → P (stack_slot taken.stack)
+    → P (next_slot passing taken)
+by_slot P passing taken if_word if_float if_stack = choose_by passing
+  where
+    choose_by : (own : Passing) → P (next_slot own taken)
+    choose_by in_float =
+        either_way P (ltb taken.floats 8) _ _ if_float
+          (either_way P (ltb taken.words 6) _ _ if_word if_stack)
+    choose_by _ = either_way P (ltb taken.words 6) _ _ if_word if_stack
+
+pub take_next-stack : (passing : Passing) (taken : Taken)
+    → (taken.stack ≤ (take_next passing taken).stack)
+      × ((take_next passing taken).stack ≤ taken.stack + 1)
+take_next-stack passing taken =
+    by_slot
+      (λ slot.
+        (taken.stack ≤ (take_slot slot taken).stack)
+        × ((take_slot slot taken).stack ≤ taken.stack + 1))
+      passing taken omega omega omega
+
+pub next_is_within : (passing : Passing) (taken : Taken) (count : ℕ)
+    → (take_next passing taken).stack ≤ count
+    → IsWithin count (next_slot passing taken)
+next_is_within passing taken count =
+    by_slot (λ slot. (take_slot slot taken).stack ≤ count → IsWithin count slot) passing taken
+      (λ _. tt) (λ _. tt) λ is_below. omega only is_below
+
+pub after_argument-stack : (passing : Passing) (taken : Taken)
+    → (taken.stack ≤ (after_argument passing taken).stack)
+      × ((after_argument passing taken).stack ≤ taken.stack + 2)
+after_argument-stack not_passed _ = omega
+after_argument-stack in_two_words taken =
+    omega only (take_next-stack in_word taken, take_next-stack in_word (take_next in_word taken))
+after_argument-stack in_float taken = omega only (take_next-stack in_float taken)
+after_argument-stack _ taken = omega only (take_next-stack in_word taken)
+
+pub is_monotone : (f : ℕ → ℕ) → ((n : ℕ) → f n ≤ f (suc n)) → (a b : ℕ) → a ≤ b → f a ≤ f b
+is_monotone f _ a zero is_below = let same : a ≡ 0 = omega only is_below in omega only (ap f same)
+is_monotone f grows a (suc b) is_below =
+    by_equality a (suc b) (λ same. omega only (ap f same))
+      λ differs. omega only (is_monotone f grows a b (omega only (is_below, differs)), grows b)
+
+-- ## Lists
+
+mod _ {A : Type 0} where
+  pub length_before : (first rest : List A) → length first ≤ length (first ++ rest)
+  length_before [] _ = omega
+  length_before (_ ∷ others) rest = omega only (length_before others rest)
+
+mod _ (passing : Ty → Passing) where
+  abbrev Counts : List Ty → (taken : ℕ → Taken) → Type 0
+  Counts types taken =
+      (index : ℕ) (ty : Ty)
+      → get_elem? types index ≡ some ty
+      → after_argument (passing ty) (taken index) ≡ taken (suc index)
+
+  after_all : (types : List Ty) (taken : ℕ → Taken)
+      → Counts types taken
+      → after_arguments (map passing types) (taken 0) ≡ taken (length types)
+  after_all [] _ _ = refl
+  after_all (ty ∷ rest) taken counts =
+      ap (after_arguments (map passing rest)) (counts 0 ty refl)
+      ∙ after_all rest (λ i. taken (suc i)) (λ i. counts (suc i))
+      ∙ ap taken omega
+
+  argument_at :
+      (setting : Setting) (signature : Signature) (start : Core) (Stands : Encoding)
+      (is_private : ℕ → Bool) (types : List Ty) (values : List Value) (taken : ℕ → Taken)
+      → Counts types taken
+      → HasArguments setting signature start Stands is_private (map passing types) values (taken 0)
+      → (index : ℕ) (ty : Ty) (value : Value) → get_elem? types index ≡ some ty
+      → get_elem? values index ≡ some value
+      → HasArgument setting signature start Stands is_private (passing ty) value (taken index)
+  argument_at _ _ _ _ _ [] _ _ _ _ _ _ _ found _ = absurd (cc only found)
+  argument_at _ _ _ _ _ (_ ∷ _) [] _ _ _ _ _ _ _ found = absurd (cc only found)
+  argument_at setting signature start Stands is_private (first ∷ _) (own ∷ _) taken _ passes zero ty
+        value has_ty has_value =
+      let same_ty : ty ≡ first = cc only has_ty in
+      let same_value : value ≡ own = cc only has_value in rw (same_ty, same_value) passes.0
+  argument_at setting signature start Stands is_private (first ∷ types) (_ ∷ values) taken counts
+        passes (suc index) ty value has_ty has_value =
+      argument_at setting signature start Stands is_private types values (λ i. taken (suc i))
+        (λ i. counts (suc i))
+        (subst (HasArguments setting signature start Stands is_private (map passing types) values)
+          (counts 0 first refl) passes.1)
+        index ty value has_ty has_value
+
+mod _ (plan : Plan) where
+  pub depth_grows :
+      (a b : ℕ) → a ≤ b → (16 ≤ depth_after plan a) × (depth_after plan a ≤ depth_after plan b)
+  depth_grows a b is_below =
+      let grows = is_monotone (depth_after plan) λ n. omega only (depth_after-suc plan n) in
+      omega only (depth_after-zero plan, grows 0 a omega, grows a b is_below)
+
+  pub taken_grows : (a b : ℕ) → a ≤ b → (taken_by plan a).stack ≤ (taken_by plan b).stack
+  taken_grows =
+      is_monotone (λ n. (taken_by plan n).stack)
+        λ n. (after_argument-stack (local_passing plan n) (taken_by plan n)).0
+
+  pub parameter_exists :
+      (local : Local) → local < length plan.f.parameters → local < length (local_types plan.f)
+  parameter_exists _ is_parameter =
+      omega only (is_parameter, length_before plan.f.parameters plan.f.variables)
+
+  pub type_of_local : (local : Local) (ty : Ty)
+      → get_elem? (local_types plan.f) local ≡ some ty
+      → local_ty plan local ≡ ty
+  type_of_local local ty found = rw (still_at (local_types plan.f) plan.spare local found)
+
+  pub passing_of_parameter : (local : Local) (ty : Ty)
+      → get_elem? plan.f.parameters local ≡ some ty
+      → passing_of (repr_of plan.shapes ty) ≡ local_passing plan local
+  passing_of_parameter local ty found = sym (
+      same_passing plan local (index_in_bounds plan.f.parameters local ty found)
+      ∙ ap (λ it. passing_of (repr_of plan.shapes it))
+          (type_of_local local ty (still_at plan.f.parameters plan.f.variables local found)))
+
+  counts_slots :
+      Counts (λ ty. passing_of (repr_of plan.shapes ty)) plan.f.parameters (taken_by plan)
+  counts_slots local ty found =
+      ap (λ passing. after_argument passing (taken_by plan local))
+        (passing_of_parameter local ty found)
+
+  pub taken_by_all :
+      after_arguments (own_signature plan).parameters none_taken
+      ≡ taken_by plan (length plan.f.parameters)
+  taken_by_all = after_all _ plan.f.parameters (taken_by plan) counts_slots
+
+  pub has_argument :
+      (setting : Setting) (start : Core) (Stands : Encoding) (is_private : ℕ → Bool)
+      (values : List Value)
+      → HasArguments setting
+          (own_signature plan)
+          start Stands is_private
+          (own_signature plan).parameters
+          values none_taken
+      → (local : Local) (value : Value) → local < length plan.f.parameters
+      → get_elem? values local ≡ some value
+      → HasArgument setting
+          (own_signature plan)
+          start Stands is_private
+          (local_passing plan local)
+          value
+          (taken_by plan local)
+  has_argument setting start Stands is_private values passes local value is_parameter has_value =
+      let (ty, has_ty) = at_below plan.f.parameters local is_parameter in
+      subst
+        (λ passing.
+          HasArgument setting (own_signature plan) start Stands is_private passing value
+            (taken_by plan local))
+        (passing_of_parameter local ty has_ty)
+        (argument_at _ setting _ start Stands is_private plan.f.parameters values (taken_by plan)
+          counts_slots passes local ty value has_ty has_value)

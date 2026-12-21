@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulating the whole decoder. To use `decodes_as_simulated`, or `decodes_as_encoded` for AVX-512,
+-- unfold `simulation` and prove the last premise by `refl`.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleX86Decoding.Decoding use user_dialect
+from RattleX86Decoding.Encoded use Encoded, IsReadable, NamesOperand, with_limits
+from RattleX86Decoding.Fields use
+    Fields, HasOperand, IsValid, Operand, after_opcode, has_modrm, in_memory, in_register
+from RattleX86Decoding.Heads use parse_head
+from RattleX86Decoding.Proofs.Decoding use decoder_monad, feed-upTo
+from RattleX86Decoding.Proofs.Lines use line_readers, read_by_table
+from RattleX86Decoding.Proofs.Masks use mask_readers
+from RattleX86Decoding.Proofs.Operands use operand_readers
+from RattleX86Decoding.Proofs.Readers use
+    Includes-and_then, Includes-everywhere, Includes-provided, basic_readers, read_bind,
+    read_strictly
+from RattleX86Decoding.Proofs.Table use composites, simple_rules, table, table_readers
+from RattleX86Decoding.Readers use
+    Includes, Outcome, Progress, Reader, and_then, at_immediate, at_modrm, bytes_at, done,
+    everywhere, provided, state_at, unused_fields
+from X86.Base.Bits use Byte, ofNat
+from X86.Config.Choice use Choice
+from X86.Decode.DecodeM use DecodeState, TupleType-unscaled, eqTupleType
+use X86.Decode.Decoder
+from X86.Decode.Decoder use
+    Head-isUdWithOperand, Head-setFields, decode, decodeLenient, onSomeAmd, onSomeIntel
+from X86.Decode.Head use empty, eqMandatoryPrefix, maxLength, opcodeKey, p66
+from X86.Decode.Parser use Parser
+from X86.Init use
+    Bool, List, [], eqBits, eqNat, false, none, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌==◌, ◌≡◌
+from X86.Proofs.Encode.Feed use Parser-feed, Parser-feed_bind, Parser-feed_unlessOmitted
+from X86.Std.List use isEmpty, length
+from X86.Syntax.Instr use Instr
+from std.Path use subst
+
+-- ## Opcodes that only some processors accept
+
+abbrev is_strict_on_amd : Encoded → Bool
+is_strict_on_amd it = opcodeKey it.fields.head != 0x0F01
+
+abbrev is_strict_on_intel : Encoded → Bool
+is_strict_on_intel it = ! (opcodeKey it.fields.head == 0x0FAE && it.fields.head.pp == p66)
+
+mod _ (it : Encoded) (progress : Progress) (valid : IsReadable it) where
+  unfolding decoder_monad
+
+  pub amd_rejects : is_strict_on_amd it ≡ true → onSomeAmd (state_at it progress) ≡ Parser.invalid
+  unfolding opcodeKey onSomeAmd Decoder.withoutPrefix
+  amd_rejects is_strict = grind_qf only (is_strict, valid.head.no_broadcast)
+
+  pub intel_rejects :
+      is_strict_on_intel it ≡ true → onSomeIntel (state_at it progress) ≡ Parser.invalid
+  unfolding opcodeKey onSomeIntel
+  intel_rejects is_strict = grind_qf only is_strict
+
+-- ## The simulation
+
+pub read_instruction : Reader decodeLenient
+unfolding decodeLenient Decoder.amdChoice Decoder.checkHighRegister composites
+read_instruction =
+    let on_amd = λ (choice : Choice).
+      read_strictly choice onSomeAmd is_strict_on_amd amd_rejects (read_by_table table) in
+    read_bind _ _
+      (read_strictly _ onSomeIntel is_strict_on_intel intel_rejects (hlevel (simple_rules, on_amd)))
+      λ _. hlevel simple_rules
+
+abbrev start : Encoded → Progress
+start it = record {
+  stage = if has_modrm it.fields.operand then at_modrm else at_immediate;
+  tuple = TupleType-unscaled;
+  unused = record {
+    lock = it.fields.head.lock;
+    vvvv = it.fields.head.vvvv != 0;
+    v4 = it.fields.head.v4 != 0;
+    aaa = it.fields.head.aaa != ofNat 3 0;
+    z = it.fields.head.z;
+  };
+}
+
+-- No byte is left, and the opcode is one that the decoder looks up.
+abbrev is_complete : Encoded → Progress → Bool
+is_complete it progress =
+    isEmpty (bytes_at it progress.stage) && ! Head-isUdWithOperand it.fields.head
+
+unfoldable pub simulate_encoded : Encoded → Outcome Instr
+simulate_encoded it =
+    and_then (read_instruction.run it (start it))
+      λ result. provided (is_complete it result.1) λ _. done result.0
+
+unfoldable pub simulate : Fields → Outcome Instr
+simulate fields = simulate_encoded (with_limits 16 16 16 fields)
+
+unfoldable pub simulation : Unit {0}
+unfolding simulate simulate_encoded read_instruction basic_readers operand_readers mask_readers
+    line_readers table_readers
+simulation = tt
+
+-- ## Its soundness
+
+mod _ (it : Encoded) (valid : IsReadable it) where
+  abbrev first_state : DecodeState
+  first_state = record {
+    dialect = user_dialect it.fields.cpu it.fields.has_apx;
+    head = it.fields.head;
+    tuple = TupleType-unscaled;
+    address = none;
+    unused = Head-setFields it.fields.head;
+  }
+
+  starts_there :
+      (first_state ≡ state_at it (start it))
+      × (after_opcode it.fields ≡ bytes_at it (start it).stage)
+  unfolding Head-setFields unused_fields
+  starts_there = (grind_qf only valid.head, grind_qf only)
+
+  abbrev IsAfterHead : Instr → Type 0
+  IsAfterHead instruction =
+      Parser-feed (Decoder.afterHead (user_dialect it.fields.cpu it.fields.has_apx) it.fields.head)
+        (after_opcode it.fields)
+      ≡ some (instruction, [])
+
+  simulate_is_sound : Includes (simulate_encoded it) IsAfterHead
+  unfolding simulate_encoded Decoder.afterHead Parser-feed
+  simulate_is_sound =
+      Includes-and_then (read_instruction.run it (start it)) _
+        (read_instruction.is_sound it (start it) valid)
+        λ result reads. Includes-provided IsAfterHead (is_complete it result.1) result.0 λ complete.
+          let (no_bytes, is_looked_up) : (bytes_at it result.1.stage ≡ [])
+              × (Head-isUdWithOperand it.fields.head ≡ false) =
+            grind_qf only complete in
+          let from_start = rw (← starts_there.0, ← starts_there.1, no_bytes) at reads in
+          simp (is_looked_up, Parser-feed_bind, Parser-feed_unlessOmitted, from_start)
+
+  pub decodes_as_encoded : (bytes : List Byte) (instruction : Instr)
+      → length bytes ≤ 15
+      → parse_head it.fields.cpu it.fields.has_apx 15 empty bytes
+        ≡ some (it.fields.head, after_opcode it.fields)
+      → simulate_encoded it ≡ everywhere instruction (simulate_encoded it)
+      → Parser-feed (decode (user_dialect it.fields.cpu it.fields.has_apx)) bytes
+        ≡ some (instruction, [])
+  unfolding decode maxLength
+  decodes_as_encoded bytes instruction is_short has_head is_simulated =
+      let has_rest =
+        Includes-everywhere IsAfterHead instruction (simulate_encoded it)
+          (subst (λ outcome. Includes outcome IsAfterHead) is_simulated simulate_is_sound) in
+      feed-upTo _ 15 bytes is_short
+        (simp (Parser-feed_bind, Parser-feed_unlessOmitted, has_head, has_rest))
+
+mod _ (fields : Fields) (valid : IsValid fields) where
+  mod _ (reg vvvv operand : ℕ) where
+    abbrev pub IsWithin : Operand → Type 0
+    IsWithin (in_register number) = number < operand × (operand ≤ 8 → fields.head.b ≡ 0)
+    IsWithin _ = Unit
+
+    names_operand : (it : Operand)
+        → HasOperand fields it
+        → IsWithin it
+        → NamesOperand (with_limits reg vvvv operand fields) it
+    names_operand (in_memory _ _) has _ = (has.0,
+        λ tuple unused is_unscaled.
+          rw (eqTupleType.eq_of_beq tuple TupleType-unscaled is_unscaled) (has.1 unused))
+    names_operand _ has is_within = grind_qf only (has, is_within, valid.head.no_evex.0)
+
+    pub IsReadable-with_limits :
+        (has_modrm fields.operand ≡ true → fields.reg < reg)
+        → fields.head.vvvv < vvvv
+        → IsWithin fields.operand
+        → IsReadable (with_limits reg vvvv operand fields)
+    IsReadable-with_limits first second last = record {
+      features = valid.features;
+      head = grind_qf only valid.head;
+      vvvv = omega only (second, valid.head.no_evex.1);
+      reg = λ has. grind_qf only (valid.reg has, first has);
+      operand = names_operand fields.operand valid.operand last;
+      immediate = valid.immediate;
+    }
+
+  pub decodes_as_simulated : (bytes : List Byte) (instruction : Instr)
+      → length bytes ≤ 15
+      → parse_head fields.cpu fields.has_apx 15 empty bytes
+        ≡ some (fields.head, after_opcode fields)
+      → simulate fields ≡ everywhere instruction (simulate fields)
+      → Parser-feed (decode (user_dialect fields.cpu fields.has_apx)) bytes ≡ some (instruction, [])
+  unfolding simulate
+  decodes_as_simulated = decodes_as_encoded _ (
+      IsReadable-with_limits 16 16 16 (λ has. omega only (valid.reg has)) valid.vvvv
+        (grind_qf only valid.operand))

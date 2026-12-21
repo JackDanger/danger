@@ -1,0 +1,241 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- A processor remembers page lookups and may use them after the tables change, until software
+-- invalidates them. Finished lookups (the TLB), cached upper levels and lookups in progress are one
+-- list of walks. The processor also writes the tables: it sets an entry's accessed flag before
+-- using it and its dirty flag before a write. SDM 3A 5.8 and 5.10, APM 2 5.4.2 and 5.5.
+use X86.Base.Address.{Loc, Loc-change, Loc-place, PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  dirtyMarkedApart, earlyWalkFault, refusingEntryMarked, spuriousPageFault,
+}
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Config.Quirk.{CpuModel-hasQuirk, Quirk}
+use X86.Init.{
+  Bool, List, Option, [], eqNat, false, none, some, true, !◌, if◌then◌else◌, ◌&&◌, ◌++◌, ◌==◌, ◌||◌,
+  ◌∈◌, ◌∷◌, ◌≡◌,
+}
+use X86.Machine.Memory.{MemEvent}
+use X86.Machine.PageEntry
+use X86.Machine.PageEntry.{PageEntry, PageLevel, eqPageLevel}
+use X86.Machine.Walk
+use X86.Machine.Walk.{Page, PhysFrame, Walk, Walk-failed, WalkResult, eqPagePart}
+use X86.State.Paging.{Paging}
+use X86.State.Translation.{
+  Access, Access-isFetch, Access-needsDirty, Access-stores, PageFaultCause, TlbOp, Translation,
+}
+use X86.State.Translation.TlbOp.{addPdptes, faulted, newControls}
+use X86.State.Translation.Translation.{ok, pageFault, unmodelled}
+use X86.Std.List
+use X86.Std.Option
+
+abbrev pub Tlb : Type 0
+Tlb = List Walk
+
+-- ## Held walks
+
+-- A failed lookup is noted in the walks that it concerns. Only `afterFault` drops them for it.
+unfoldable pub noteFault : (t : Tlb) (r : Paging) (la : Bits 64) (acc : Access) → Tlb
+noteFault t r la acc =
+    let x = Walk.part r la acc in
+    List.map
+      (λ w.
+        if Walk.faultedBy w r la acc
+        then record w { failures = x ∷ List.erase w.failures x }
+        else w)
+      t
+
+-- A page fault that is raised drops the walks that noted it (SDM 3A 5.10.4.1, APM 2 5.5.3). Chips
+-- may keep every part of a page but the one that faulted.
+unfoldable pub afterFault : (t : Tlb) (r : Paging) (la : Bits 64) (acc : Access) → Tlb
+afterFault t r la acc =
+    let x = Walk.part r la acc in
+    List.filterMap
+      (λ w.
+        if Walk.faultedBy w r la acc && List.contains w.failures x
+        then Walk.without w x
+        else some w)
+      t
+
+unfoldable pub change : (t : Tlb) (r : Paging) → TlbOp → Tlb
+change t r newControls = t ++ List.filterMap (λ x. Walk.reread x r) t
+change t r (addPdptes top) = t ++ List.map (λ x. Walk.ofPdpte r x.0 x.1) (List.zipIdx top)
+change t r (faulted la acc) = afterFault t r la acc
+change t r v = List.filter (λ w. ! Walk.droppedBy w r v) t
+
+-- The walks usable for `la`.
+unfoldable pub lookup : (t : Tlb) (r : Paging) (la : Bits 64) → List Walk
+lookup t r la = if r.cr0.pg then List.filter (λ x. Walk.covers x r la) (Walk.root r ∷ t) else []
+
+-- A cached walk lets code run at this address, or paging is off.
+unfoldable pub executable : (t : Tlb) (isRam : PAddr → Bool) (r : Paging) (a : PAddr) → Bool
+executable t isRam r a = isRam a && (! r.cr0.pg || List.any t λ w. Walk.executes w r a)
+
+-- The entries that a walk for `la` may read next, with their levels.
+unfoldable pub entries : (t : Tlb) (r : Paging) (la : Bits 64) → List (PAddr × PageLevel)
+entries t r la =
+    List.filterMap
+      (λ w. elim w.result [
+        | WalkResult.table table ↦ some (Walk.entryAddress w table la, w.level)
+        | _ ↦ none
+      ])
+      (lookup t r la)
+
+-- Finished walks for `la`, and the cacheable addresses to which they lead.
+unfoldable pub targets : (t : Tlb) (r : Paging) (la : Bits 64) → List (Walk × PAddr)
+targets t r la =
+    List.filterMap
+      (λ w. elim w.result [
+        | WalkResult.page page ↦
+            if w.permissions.accessed && page.writeBack
+            then some (w, Walk.target w page la)
+            else none
+        | _ ↦ none
+      ])
+      (lookup t r la)
+
+-- ## Walking and translating
+
+unfoldable pub read : (faults : Bool) (loc : Loc) (e : PageEntry) → MemEvent
+read faults loc e = MemEvent.walkRead faults (Loc-place loc e)
+
+unfoldable pub markEvent : (loc : Loc) (e : PageEntry) (f : PageEntry → PageEntry) → MemEvent
+markEvent loc e f = MemEvent.walkUpdate (Loc-change loc e (f e))
+
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (t : Tlb) where
+  -- At any time and for any address, the walker may read the entry below a table it holds, or
+  -- mark that entry accessed.
+  pub data Fill : MemEvent → Tlb → Type 0 where
+    extend :
+        (w : Walk) (table : PhysFrame) (la : Bits 64) (e : PageEntry) (held : w ∈ lookup t r la)
+        (reached : w.result ≡ WalkResult.table table)
+        (valid : Walk-failed (Walk.next w cpu r la e) ≡ false)
+        → Fill (read false (Walk.entry w table la) e) (Walk.next w cpu r la e ∷ t)
+    setAccessed :
+        (w : Walk) (table : PhysFrame) (la : Bits 64) (e : PageEntry) (held : w ∈ lookup t r la)
+        (reached : w.result ≡ WalkResult.table table)
+        (valid : Walk-failed (Walk.next w cpu r la e) ≡ false)
+        (above : w.permissions.accessed ≡ true)
+        (clear : (Walk.next w cpu r la e).permissions.accessed ≡ false)
+        → Fill
+            (markEvent (Walk.entry w table la) e PageEntry.setAccessed)
+            (Walk.next w cpu r la (PageEntry.setAccessed e) ∷ t)
+    -- As `extend`, but the entry fails the walk and the failed walk is kept. It needs
+    -- `earlyWalkFault` unless `w.level` is `.paePdpt`.
+    failEarly :
+        (w : Walk) (table : PhysFrame) (la : Bits 64) (e : PageEntry)
+        (allowed : (Profile.allows p earlyWalkFault || w.level == PageLevel.paePdpt) ≡ true)
+        (held : w ∈ lookup t r la) (reached : w.result ≡ WalkResult.table table)
+        (invalid : Walk-failed (Walk.next w cpu r la e) ≡ true)
+        → Fill (read false (Walk.entry w table la) e) (Walk.next w cpu r la e ∷ t)
+
+unfoldable pub unpagedAddress : (isRam : PAddr → Bool) (r : Paging) (la : Bits 64) → Translation
+unpagedAddress isRam r la =
+    if ! r.cr0.cd && isRam (Bits.toNat la) then ok (Bits.toNat la) else unmodelled
+
+-- An Intel processor with CET marks no read-only entry while CR0.WP is set. SDM 3A 5.8.
+unfoldable pub sparesReadOnly : (cpu : CpuModel) → Bool
+sparesReadOnly cpu =
+    CpuModel-hasQuirk cpu Quirk.readOnlyStaysClean
+    && (CpuModel-has cpu Feature.cetSs || CpuModel-has cpu Feature.cetIbt)
+
+-- On a processor that `sparesReadOnly`, a write that a clear CR0.WP lets through need not mark a
+-- read-only page.
+unfoldable pub staysClean : (cpu : CpuModel) (page : Page) → Bool
+staysClean cpu page = sparesReadOnly cpu && ! page.writable
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (la : Bits 64)
+    (acc : Access) (t : Tlb) where
+  -- Answers to a request to translate `la`.
+  pub data Translate : Option MemEvent → Translation → Tlb → Type 0 where
+    unpaged : (off : r.cr0.pg ≡ false) → Translate none (unpagedAddress isRam r la) t
+    -- A held table is not in write-back RAM. It may be on the path to any address, since `Fill` may
+    -- read it. SDM 3A 5.10.3.1, APM 2 5.5.3.
+    tableOutsideRam :
+        (w : Walk) (table : PhysFrame) (other : Bits 64) (held : w ∈ lookup t r other)
+        (reached : w.result ≡ WalkResult.table table)
+        (outside : (table.writeBack && isRam table.base) ≡ false)
+        → Translate none unmodelled t
+    -- A held walk allows the access.
+    hit :
+        (w : Walk) (page : Page) (held : w ∈ lookup t r la)
+        (reached : w.result ≡ WalkResult.page page)
+        (kept : Walk.keeps w (Walk.part r la acc) ≡ true) (permits : Walk.permits w r acc ≡ true)
+        (marked : (page.dirty || ! Access-needsDirty acc || staysClean cpu page) ≡ true)
+        → Translate none (Walk.address w page isRam la) t
+    -- The last entry is read and marked dirty in the step that answers a write.
+    setDirty :
+        (w last : Walk) (table : PhysFrame) (page : Page) (e : PageEntry) (held : w ∈ lookup t r la)
+        (reached : w.result ≡ WalkResult.table table) (write : Access-needsDirty acc ≡ true)
+        (clear : PageEntry.dirty e ≡ false)
+        (step : last ≡ Walk.next w cpu r la (PageEntry.setDirty e))
+        (leaf : last.result ≡ WalkResult.page page) (permits : Walk.permits last r acc ≡ true)
+        → Translate
+            (some (markEvent (Walk.entry w table la) e PageEntry.setDirty))
+            (Walk.address last page isRam la)
+            (last ∷ t)
+    -- The entry below a held table refuses the access.
+    fault :
+        (w : Walk) (table : PhysFrame) (e : PageEntry) (cause : PageFaultCause)
+        (held : w ∈ lookup t r la) (reached : w.result ≡ WalkResult.table table)
+        (refused : Walk.faultCause (Walk.next w cpu r la e) r acc ≡ some cause)
+        → Translate
+            (some (read (! Access-isFetch acc) (Walk.entry w table la) e))
+            (pageFault cause)
+            (noteFault t r la acc)
+    -- A held walk refuses the access, whatever the tables now say.
+    stalePermissions :
+        (w : Walk) (cause : PageFaultCause) (allowed : Profile.allows p spuriousPageFault ≡ true)
+        (held : w ∈ lookup t r la) (valid : Walk-failed w ≡ false)
+        (kept : Walk.keeps w (Walk.part r la acc) ≡ true)
+        (refused : Walk.faultCause w r acc ≡ some cause)
+        → Translate none (pageFault cause) (noteFault t r la acc)
+    -- As `stalePermissions`, for a held walk that failed. It refuses a fetch, or any access if the
+    -- walk is `pinned`.
+    staleFailure :
+        (w : Walk) (cause : PageFaultCause) (held : w ∈ lookup t r la)
+        (invalid : Walk-failed w ≡ true) (usable : (Access-isFetch acc || Walk.pinned w r) ≡ true)
+        (refused : Walk.faultCause w r acc ≡ some cause)
+        → Translate none (pageFault cause) (noteFault t r la acc)
+
+unfoldable pub markable : (cpu : CpuModel) (r : Paging) (acc : Access) (e : PageEntry) → Bool
+markable cpu r acc e =
+    PageEntry.writable e || ! (Access-stores acc && r.cr0.wp) || ! sparesReadOnly cpu
+
+-- The choice that allows marking dirty before the write, by whether the walk `now` through the
+-- marked entry permits it. SDM 3A 5.8, first note.
+unfoldable pub marking : (now : Walk) (r : Paging) (acc : Access) → Choice
+marking now r acc = if Walk.permits now r acc then dirtyMarkedApart else refusingEntryMarked
+
+-- The walk `old` counts as dirty if the marked entry maps the same page and is still writable.
+unfoldable pub afterSetDirty :
+    (t : Tlb) (old : Walk) (page : Page) (level : PageLevel) (marked : Page) → Tlb
+afterSetDirty t old page level marked =
+    if old.level == level && page.base == marked.base && marked.writable
+    then record old { result = WalkResult.page (record page { dirty = true }) } ∷ t
+    else t
+
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (la : Bits 64) (acc : Access) (t : Tlb) where
+  -- While a write waits for its translation, an entry for its address may be marked dirty.
+  -- SDM 3A 5.8.
+  pub data SetDirty : MemEvent → Tlb → Type 0 where
+    dirty :
+        (old w : Walk) (table : PhysFrame) (page now : Page) (e : PageEntry)
+        (allowed : Profile.allows p (marking (Walk.next w cpu r la (PageEntry.setDirty e)) r acc)
+          ≡ true)
+        (oldHeld : old ∈ lookup t r la) (oldReached : old.result ≡ WalkResult.page page)
+        (write : Access-needsDirty acc ≡ true)
+        (permits : Option.isNone (Walk.faultCause old r acc) ≡ true)
+        (kept : Walk.keeps old (Walk.part r la acc) ≡ true)
+        (unmarked : (page.dirty && old.permissions.accessed) ≡ false) (held : w ∈ lookup t r la)
+        (reached : w.result ≡ WalkResult.table table) (above : w.permissions.accessed ≡ true)
+        (leaf : (Walk.next w cpu r la e).result ≡ WalkResult.page now)
+        (marks : markable cpu r acc e ≡ true)
+        → SetDirty
+            (markEvent (Walk.entry w table la) e PageEntry.setDirty)
+            (afterSetDirty t old page w.level now)

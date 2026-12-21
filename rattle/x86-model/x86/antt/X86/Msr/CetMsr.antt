@@ -1,0 +1,73 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The MSRs of control-flow enforcement. SDM 4 Table 2-2, APM 2 18.12.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Config.Config.{CpuModel, CpuModel-asReported, CpuModel-canonical, CpuModel-has}
+use X86.Config.Feature.{cetIbt, cetSs, fred}
+use X86.Init.{
+  Bool, Option, [], eqBits, some, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌==◌, ◌>>>◌,
+  ◌||◌, ◌∷◌,
+}
+use X86.Msr.MsrSpec
+use X86.Msr.MsrSpec.{MsrSpec}
+use X86.Sem.Fault.{gpIf, mayGpIf}
+use X86.Sem.Sem.{Sem, cpu, modifyRegs, pure, ◌>>=◌, ◌>>◌}
+use X86.State.Cet
+use X86.State.Cet.{Cet, CetControl-ofBits, CetControl-toBits}
+use X86.State.Segment.{ring0}
+use X86.Std.List
+
+pub data CetMsr : Type 0 where
+  uCet sCet isstAddr : CetMsr
+  plSsp : (level : Bits 2) → CetMsr
+
+unfoldable pub ofIndex : (index : Bits 32) → Option CetMsr
+ofIndex index =
+    if index &&& ~~~ 3 # 32 == 0x6A4 # 32
+    then some (plSsp (Bits.slice index 0 2))
+    else List.lookup index [ (0x6A0 # 32, uCet), (0x6A2 # 32, sCet), (0x6A8 # 32, isstAddr) ]
+
+unfoldable pub implemented : (c : CpuModel) → CetMsr → Bool
+implemented c uCet = CpuModel-has c cetSs || CpuModel-has c cetIbt
+implemented c sCet = CpuModel-has c cetSs || CpuModel-has c cetIbt
+implemented c isstAddr = CpuModel-has c cetSs
+implemented c (plSsp level) = CpuModel-has c cetSs || (CpuModel-has c fred && level == ring0)
+
+unfoldable pub read : (x : Cet) → CetMsr → Bits 64
+read x uCet = CetControl-toBits x.user
+read x sCet = CetControl-toBits x.kernel
+read x isstAddr = x.isstAddr
+read x (plSsp level) = Table.get x.plSsp level
+
+unfoldable pub assign : (x : Cet) (v : Bits 64) → CetMsr → Cet
+assign x v uCet = record x { user = CetControl-ofBits v }
+assign x v sCet = record x { kernel = CetControl-ofBits v }
+assign x v isstAddr = record x { isstAddr = v }
+assign x v (plSsp level) = Cet.save x level v
+
+unfoldable pub lacksBits : (c : CpuModel) (v : Bits 64) → Bool
+lacksBits c v =
+    (! CpuModel-has c cetSs && Bits.slice v 0 2 != 0 # 2)
+    || (! CpuModel-has c cetIbt && v >>> 2 != 0 # 64)
+
+-- Reserved bits, and a tracker both waiting and suppressed, do not survive `ofBits`.
+unfoldable pub admitControl : (c : CpuModel) (v : Bits 64) → Sem Unit
+admitControl c v = do
+  gpIf (CetControl-toBits (CetControl-ofBits v) != v || ! CpuModel-canonical c v)
+  gpIf (lacksBits c v)
+  mayGpIf (lacksBits (CpuModel-asReported c) v)
+
+unfoldable pub admit : (c : CpuModel) (v : Bits 64) → CetMsr → Sem Unit
+admit c v uCet = admitControl c v
+admit c v sCet = admitControl c v
+admit c v isstAddr = gpIf (! CpuModel-canonical c v)
+admit c v (plSsp _) = gpIf (Bits.slice v 0 2 != 0 # 2 || ! CpuModel-canonical c v)
+
+unfoldable pub write : (reg : CetMsr) (v : Bits 64) → Sem Unit
+write reg v = do admit (← cpu) v reg; modifyRegs λ r. record r { cet = assign r.cet v reg }
+
+unfoldable pub spec : (reg : CetMsr) → MsrSpec
+spec reg = MsrSpec.serializing (λ x. implemented x reg) (λ r. pure (read r.cet reg)) (write reg)

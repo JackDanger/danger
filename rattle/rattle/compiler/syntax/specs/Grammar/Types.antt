@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The grammar of types, bounds, generic arguments and paths.
+from Prim.Native.Nat use ℕ
+from Rattle.base.specs.Text use Text
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
+from Rattle.syntax.specs.Ast use Ast, Sort
+from Rattle.syntax.specs.Grammar.Words use
+    abi, at_literal, at_name, at_path, at_plain_path, borrow_access, const_or_mut, lifetime, name
+from Rattle.syntax.specs.Lookahead use
+    Test, at, at_block, at_byte, at_clause, at_word, holds, next, non, second, second_is, ◌and◌,
+    ◌or◌
+from Rattle.syntax.specs.Notation use
+    Rule, any_token, bytes, each_after, fail, flag, fragment, group, is, its_kind, just, list,
+    optional, repeat, separator, token, until, when, while, ◌<·◌, ◌>>=◌, ◌~◌, ◌·◌, ◌⇒◌, ◌⇛◌, ◌∣◌
+from Rattle.syntax.specs.TheConstants use operator-ASSIGNMENT as ASSIGNMENT
+from Rattle.syntax.types use
+    End, Identifier, Lifetime, Number, OpenBlockLike, OpenExpression, OpenPath, OpenType
+from RattleLemmas.Text use codes
+from std.Bool use Bool, true
+from std.List use List, []
+from std.Option use none as None, some as Some
+
+-- `any_type`, one level deeper. `within` ties each such rule to its definition.
+abbrev pub type : Rule (Ast Sort.type)
+type = λ inner. inner.type
+
+abbrev pub trait : Rule (Ast Sort.path)
+trait = λ inner. inner.trait
+
+abbrev pub closing_angle : Rule Text
+closing_angle = b'>' ⇛ is [] ∣ fail
+
+abbrev pub at_angle_end : Test
+at_angle_end = at_byte b'>' or at End
+
+abbrev pub angle_comma : Rule Text
+angle_comma = separator "," (at_byte b'>')
+
+-- An expression whose operators have at least this precedence, with struct literals or without.
+abbrev pub operand : (lowest : ℕ) (structs : Bool) → Rule (Ast Sort.expr)
+operand lowest structs = λ inner. inner.operand lowest structs
+
+abbrev pub expr : Rule (Ast Sort.expr)
+expr = operand ASSIGNMENT true
+
+abbrev pub block_like : Rule (Ast Sort.expr)
+block_like = λ inner. inner.block_like
+
+unfoldable pub binder : Rule (List Text)
+binder =
+    "for" ⇒ just
+        ~ "<"
+        · repeat MAX_FILE_BYTES at_angle_end (token (at Lifetime) <· angle_comma)
+        <· closing_angle
+    ∣ is []
+
+abbrev pub at_logic : Test
+at_logic = at_word (codes "logic") and second_is Identifier
+
+abbrev pub at_bound : Test
+at_bound =
+    at Lifetime
+    or next "("
+    or next "?"
+    or next "for"
+    or next "use" and second "<"
+    or at_plain_path and non at_clause and non at_logic
+
+abbrev pub captures : Rule (List Text)
+captures =
+    just
+    ~ "<"
+    · repeat MAX_FILE_BYTES at_angle_end (token (at Lifetime or at_name) <· angle_comma)
+    <· closing_angle
+
+abbrev pub trait_bound : Rule (Ast Sort.bound)
+trait_bound = is Ast.trait_bound · flag "?" · binder · trait
+
+unfoldable pub bound : Rule (Ast Sort.bound)
+bound =
+    when (at Lifetime) (is Ast.lifetime_bound · any_token)
+    ∣ "use" ⇒ is Ast.use_bound · captures
+    ∣ "(" ⇒ trait_bound ~ ")"
+    ∣ trait_bound
+
+unfoldable pub bounds : Rule (Ast (Sort.many Sort.bound))
+bounds = while at_bound (bound <· separator "+" (non at_bound))
+
+unfoldable pub argument : Rule (Ast Sort.argument)
+argument =
+    when (at Lifetime) (is Ast.lifetime_argument · any_token)
+    ∣ when at_literal (is Ast.literal_argument · any_token)
+    ∣ when (next "-")
+        (is Ast.const_argument · (is Ast.unary · its_kind · (is Ast.literal · token (at Number))))
+    ∣ when (at Identifier and second "=") (is Ast.associated_type · any_token <· any_token · type)
+    ∣ when (at_block or at OpenBlockLike) (is Ast.const_argument · block_like)
+    ∣ fragment OpenExpression (is Ast.const_argument · expr)
+    ∣ type >>= λ it.
+        "=" ⇒ is (Ast.generic_associated_type it) · type
+        ∣ ":" ⇒ is (Ast.associated_bound it) · bounds
+        ∣ is (Ast.type_argument it)
+
+abbrev pub angle_arguments : Rule (Ast (Sort.many Sort.argument))
+angle_arguments =
+    just <· bytes (λ _. 1) · until at_angle_end (argument <· angle_comma) <· closing_angle
+
+-- Outside a type, arguments follow a `::`.
+abbrev pub segment : (in_type : Bool) → Rule (Ast Sort.segment)
+segment in_type = name >>= λ it.
+    when (holds in_type and next "(")
+      (is (Ast.fn_segment it) ~ "(" · list type ")" · optional "->" type)
+    ∣ when (next "::" and (second "<" or second "<<"))
+        (is (Ast.plain_segment it) ~ "::" · angle_arguments)
+    ∣ when (holds in_type and (next "<" or next "<<")) (
+        angle_arguments >>= λ arguments.
+        when (next "(")
+          (is (Ast.level_fn_segment it arguments) ~ "(" · list type ")" · optional "->" type)
+        ∣ is (Ast.plain_segment it arguments))
+    ∣ is (Ast.plain_segment it Ast.nil)
+
+-- A leading `::` is a segment of its own.
+unfoldable pub path : (in_type : Bool) → Rule (Ast Sort.path)
+path in_type =
+    let segments = is Ast.cons · segment in_type · each_after "::" (segment in_type) in
+    b'<' ⇛ is Ast.qualified_path · type · optional "as" trait <· closing_angle ~ "::" · segments
+    ∣ fragment OpenPath trait
+    ∣ when (next "::") (
+        is (λ root rest. Ast.plain_path (Ast.cons (Ast.plain_segment root Ast.nil) rest))
+        · any_token
+        · segments)
+    ∣ is Ast.plain_path · segments
+
+abbrev pub any_trait : Rule (Ast Sort.path)
+any_trait = when at_plain_path (path true) ∣ fail
+
+unfoldable pub array_length : Rule (Ast Sort.argument)
+array_length = is Ast.const_argument · expr
+
+-- Its name means nothing.
+abbrev pub fn_input : Rule (Ast Sort.type)
+fn_input =
+    when ((at Identifier or next "_") and second ":") (just <· any_token <· any_token · type) ∣ type
+
+unfoldable pub any_type : Rule (Ast Sort.type)
+any_type =
+    when at_path (path true >>= λ it. "!" ⇒ is (Ast.macro_type it) · group ∣ is (Ast.named_type it))
+    ∣ b'&' ⇛ is Ast.reference_type · lifetime · borrow_access · type
+    ∣ "*" ⇒ is Ast.pointer_type · const_or_mut · type
+    ∣ "(" ⇒ (
+        ")" ⇒ is (Ast.tuple_type Ast.nil)
+        ∣ type >>= λ first.
+            ")" ⇒ is first ∣ is Ast.tuple_type · (is (Ast.cons first) ~ "," · list type ")"))
+    ∣ "[" ⇒ (
+        type >>= λ element.
+        (";" ⇒ is (Ast.array_type element) · array_length ∣ is (Ast.slice_type element)) ~ "]")
+    ∣ "dyn" ⇒ is Ast.dyn_type · bounds
+    ∣ when (next "fn" or next "for" or next "unsafe" or next "extern") (
+        is Ast.fn_type
+        · binder
+        · flag "unsafe"
+        · ("extern" ⇒ is Some · abi ∣ is None)
+        ~ "fn"
+        · (when (next "<") angle_arguments ∣ is Ast.nil)
+        ~ "("
+        · list fn_input ")"
+        · optional "->" type)
+    ∣ "!" ⇒ is Ast.never_type
+    ∣ "_" ⇒ is Ast.inferred_type
+    ∣ fragment OpenType type
+    ∣ is Ast.impl_type ~ "impl" · bounds

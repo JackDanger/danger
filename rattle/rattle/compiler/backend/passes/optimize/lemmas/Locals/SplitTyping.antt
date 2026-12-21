@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that splits locals names only terms that the table has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.types use ty-Ty as MirTy
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Typing use type_more, typed_after, types_more
+from Rattle.mir_optimizer.specs.Lemmas.Lists use found_at
+from Rattle.mir_optimizer.specs.Locals.Splitting use
+    AddsTyped, ArePartsIn, AreShapesIn, JobIn, added_by, code_for, flattened, parts_in
+from Rattle.mir_optimizer.specs.Terms use IsTypeBelow
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use
+    AreTyped, IsTyped, OperandIn, RvalueIn, TypeIn
+from Rattle.mir_optimizer.specs.Traversal.Writing use after_writing
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPart use Part as Pieces
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPlanShape use Shape
+from Rattle.mir_optimizer.types use passes-split-part-Job as Job, writer-Writer as Writer
+from RattleLanguage.Proofs.Options use All, all_at
+from RattleLanguage.Syntax use Body, Local, Operand, Rvalue, constant, copy, extract, unit
+from RattleLanguage.Value use unit
+from RattleLemmas.Proofs.Quantifiers use All-append, All-cons, All-head, All-nil, All-tail
+from RattleMirOptimizer.Split use Part, assign_each, copy_each, set_tag, variant_in
+from native.List use get_elem?, get_or
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use
+    Option, Option as Maybe, none, none as None, none-ne-some, some, some as Some, some-injective
+from std.Path use subst, ◌≡◌
+
+-- ## More terms
+
+mod _ {count larger : ℕ} (more : count ≤ larger) where
+  pub rows_more :
+      (rows : List (List MirTy)) → All (AreTyped count) rows → All (AreTyped larger) rows
+  rows_more [] _ = tt
+  rows_more (row ∷ rest) each = (types_more more row each.0, rows_more rest each.1)
+
+  pub shapes_more : (shapes : List Shape) → AreShapesIn count shapes → AreShapesIn larger shapes
+  shapes_more [] _ = tt
+  shapes_more (it ∷ rest) each = (rows_more it.rows each.0, shapes_more rest each.1)
+
+  pub parts_more : (parts : List (Maybe Pieces)) → ArePartsIn count parts → ArePartsIn larger parts
+  parts_more [] _ = tt
+  parts_more (None ∷ rest) each = (tt, parts_more rest each.1)
+  parts_more (Some it ∷ rest) each = (type_more more (ty_of it.ty) each.0, parts_more rest each.1)
+
+mod _ (count : ℕ) where
+  -- ## Parts
+
+  pub type_at : (types : List MirTy) (index : ℕ) {ty : MirTy}
+      → AreTyped count types
+      → get_elem? types index ≡ Some ty
+      → IsTypeBelow count ty
+  type_at types index {ty} each found =
+      all_at (IsTypeBelow count) types index ty (all_items types each) (found_at types index found)
+    where
+      all_items : (all : List MirTy) → AreTyped count all → All (IsTypeBelow count) all
+      all_items [] _ = tt
+      all_items (first ∷ rest) it = (All-head (IsTypeBelow count) first rest it,
+          all_items rest (All-tail (IsTypeBelow count) first rest it))
+
+  flattened_are_typed :
+      (rows : List (List MirTy)) → All (AreTyped count) rows → AreTyped count (flattened rows)
+  flattened_are_typed [] _ = All-nil (IsTypeBelow count)
+  flattened_are_typed (row ∷ rest) each =
+      All-append (IsTypeBelow count) row (flattened rest) each.0 (flattened_are_typed rest each.1)
+
+  pub added_are_typed : (old : List MirTy) (rows : List (List MirTy)) {new : List MirTy}
+      → new ≡ old ++ added_by rows
+      → All (AreTyped count) rows
+      → AreTyped count old
+      → AreTyped count new
+  added_are_typed old rows same each before = rw same (
+      All-append (IsTypeBelow count) old (added_by rows) before
+        (All-cons (IsTypeBelow count) _ (flattened rows) tt (flattened_are_typed rows each)))
+
+  pub part_is_typed : (parts : List (Maybe Pieces)) (x : Local) (part : Part)
+      → ArePartsIn count parts
+      → parts_in parts x ≡ some part
+      → TypeIn count part.ty
+  part_is_typed [] _ part _ found = absurd (none-ne-some part found)
+  part_is_typed (None ∷ _) zero part _ found = absurd (none-ne-some part found)
+  part_is_typed (Some _ ∷ _) zero part each found =
+      subst (λ (it : Part). TypeIn count it.ty) (some-injective _ part found) each.0
+  part_is_typed (_ ∷ rest) (suc x) part each found = part_is_typed rest x part each.1 found
+
+  -- ## What is written
+
+  pub variant_is_typed : (part : Part) → OperandIn count (variant_in part)
+  variant_is_typed part = by_tag part.tag
+    where
+      by_tag : (tag : Option Local) → OperandIn count (variant_in (record part { tag = tag }))
+      by_tag none = tt
+      by_tag (some _) = tt
+
+  tag_is_typed : (part : Part) (value : Rvalue) (tag : Option Local)
+      → RvalueIn count value
+      → IsTyped count (set_tag (record part { tag = tag }) value)
+  tag_is_typed _ _ none _ = tt
+  tag_is_typed _ _ (some _) h = (h, tt, tt)
+
+  pub typed_after_tag : (part : Part) (value : Rvalue) (old : Body) {new : Body}
+      → new ≡ after_writing (set_tag part value) old
+      → RvalueIn count value
+      → IsTyped count old
+      → IsTyped count new
+  typed_after_tag part value old wrote h =
+      typed_after count _ old wrote (tag_is_typed part value part.tag h)
+
+  each_is_typed : (targets : List Local) (value : ℕ → Rvalue)
+      → ((index : ℕ) → RvalueIn count (value index))
+      → IsTyped count (assign_each targets value)
+  each_is_typed [] _ _ = tt
+  each_is_typed (_ ∷ rest) value each =
+      (each 0, tt, each_is_typed rest (λ index. value (suc index)) λ index. each (suc index))
+
+  source_is_typed : (sources : List Operand)
+      → All (OperandIn count) sources
+      → (index : ℕ) → OperandIn count (get_or sources index (constant unit 0))
+  source_is_typed [] _ _ = tt
+  source_is_typed (_ ∷ _) each zero = each.0
+  source_is_typed (_ ∷ rest) each (suc index) = source_is_typed rest each.1 index
+
+  pub copies_are_typed : (targets : List Local) (sources : List Operand)
+      → All (OperandIn count) sources
+      → IsTyped count (copy_each targets sources)
+  copies_are_typed targets sources each = each_is_typed targets _ (source_is_typed sources each)
+
+  locals_are_typed : (list : List Local) → All (OperandIn count) (map copy list)
+  locals_are_typed [] = tt
+  locals_are_typed (_ ∷ rest) = (tt, locals_are_typed rest)
+
+  pub code_is_typed : (job : Job) (own other : Part) (variant : ℕ) (fields : List Local)
+      → JobIn count job own
+      → IsTyped count (code_for job own other variant fields)
+  code_is_typed (Job.BuildIn _) _ _ _ fields h = ((h, locals_are_typed fields), tt, tt)
+  code_is_typed (Job.ExtractFrom value) _ _ variant fields h =
+      each_is_typed fields (extract (operand_of value) variant) λ _. h
+  code_is_typed Job.CopyOut _ _ _ fields _ = copies_are_typed _ _ (locals_are_typed fields)
+
+pub adds_then : {a b c : Writer} {x y z : List MirTy} {count : ℕ}
+    → AddsTyped a b x y count
+    → AddsTyped b c y z count
+    → AddsTyped a c x z count
+adds_then first second = record {
+  code = λ it. second.code (first.code it);
+  locals = λ it. second.locals (first.locals it);
+}

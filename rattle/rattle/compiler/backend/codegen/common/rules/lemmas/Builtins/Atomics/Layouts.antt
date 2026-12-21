@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The layouts that atomics work on. This follows `Spelling.antt` of the one-pass backend.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Spelling use Spells
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use holds_of_decode
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Intrinsics use atomic_layout
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Processor use Encoding
+from RattleLanguage.Bytes use Bytes, read_digits
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use bool_layout, int_layout, pointer_layout
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use IntTy, Ty, i128, non_null, raw_pointer, u128
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Provenance, Value, from_bits, has_nan, int, width
+from RattleMemory.Memory use Memory
+from native.Bool use leb, ltb
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A Boolean's, an integer's or a pointer's.
+pub data IsAtomic : Concrete → Layout → Type 0 where
+  of_bool : IsAtomic (scalar Ty.bool) (bool_layout x86_64)
+  of_int : (ty : IntTy) → width ty ≤ 64 → IsAtomic (scalar (Ty.int ty)) (int_layout x86_64 ty)
+  of_pointer : IsAtomic (scalar raw_pointer) (pointer_layout x86_64 0)
+  of_non_null : IsAtomic (scalar non_null) (pointer_layout x86_64 1)
+
+is_narrow : (ty : IntTy) → leb (int_layout x86_64 ty).size 8 ≡ true → width ty ≤ 64
+is_narrow u128 small = absurd (cc only small)
+is_narrow i128 small = absurd (cc only small)
+is_narrow _ _ = omega only
+
+of_concrete : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+    → atomic_layout
+        (record {
+          declarations = record declarations { target = x86_64 };
+          environment = [ some ty ];
+        })
+        (Ty.generic 0)
+      ≡ some layout
+    → IsAtomic ty layout
+of_concrete _ (scalar Ty.bool) _ found = subst (IsAtomic _) (only_if_found true _ found).1 of_bool
+of_concrete _ (scalar (Ty.int ty)) _ found =
+    let small = only_if_found (leb (int_layout x86_64 ty).size 8) (int_layout x86_64 ty) found in
+    subst (IsAtomic _) small.1 (of_int ty (is_narrow ty small.0))
+of_concrete _ (scalar raw_pointer) _ found =
+    subst (IsAtomic _) (only_if_found true _ found).1 of_pointer
+of_concrete _ (scalar non_null) _ found =
+    subst (IsAtomic _) (only_if_found true _ found).1 of_non_null
+of_concrete _ _ _ found = absurd (cc only found)
+
+pub is_atomic : (context : Context) (ty : Ty) (layout : Layout)
+    → context.declarations.target ≡ x86_64
+    → atomic_layout context ty ≡ some layout
+    → (own : Concrete) × (concrete context ty ≡ some own) × IsAtomic own layout
+is_atomic context ty layout is_x86 found =
+    let (own, is_own, has_layout) = bind_found (concrete context ty) _ found in
+    (own, is_own,
+      of_concrete context.declarations own layout (
+        subst
+          (λ target.
+            atomic_layout
+              (record {
+                declarations = record context.declarations { target = target };
+                environment = [ some own ];
+              })
+              (Ty.generic 0)
+            ≡ some layout)
+          is_x86 has_layout))
+
+int_is_whole : (ty : IntTy)
+    → width ty ≤ 64
+    → (0 < (int_layout x86_64 ty).size) × (8 % (int_layout x86_64 ty).size ≡ 0)
+int_is_whole u128 narrow = absurd (omega only narrow)
+int_is_whole _ narrow = omega only narrow
+
+pub is_whole : {ty : Concrete} {layout : Layout}
+    → IsAtomic ty layout
+    → (0 < layout.size) × (8 % layout.size ≡ 0)
+is_whole (of_int ty narrow) = int_is_whole ty narrow
+is_whole _ = omega only
+
+pub is_small : {ty : Concrete} {layout : Layout} (n : ℕ)
+    → IsAtomic ty layout
+    → n < 256 ^ layout.size
+    → n < 2 ^ 64
+is_small _ (of_int u128 narrow) _ = absurd (omega only narrow)
+is_small _ (of_int _ narrow) small = omega only (narrow, small)
+is_small _ _ small = omega only small
+
+pub has_no_nan : {ty : Concrete} {layout : Layout} (bytes : Bytes) (value : Value)
+    → IsAtomic ty layout
+    → layout.decode bytes ≡ some value
+    → has_nan value ≡ false
+has_no_nan bytes _ of_bool found =
+    let (n, _, is_value) = bind_found (read_digits 1 bytes) _ found in
+    ap has_nan (sym (only_if_found (ltb n 2) _ is_value).1)
+has_no_nan bytes value (of_int ty _) found =
+    let (n, _, is_value) = bind_found (read_digits (width ty / 8) bytes) _ found in
+    ap has_nan (sym (some-injective (int ty (from_bits ty n)) value is_value))
+has_no_nan bytes _ of_pointer found =
+    let (n, _, is_value) = bind_found (read_digits 8 bytes) _ found in
+    ap has_nan (sym (only_if_found (leb 0 n) _ is_value).1)
+has_no_nan bytes _ of_non_null found =
+    let (n, _, is_value) = bind_found (read_digits 8 bytes) _ found in
+    ap has_nan (sym (only_if_found (leb 1 n) _ is_value).1)
+
+ignores_nans : {ty : Concrete} {layout : Layout}
+    → IsAtomic ty layout
+    → (nans : ℕ) (value : Value) → layout.encode nans value ≡ layout.encode 0 value
+ignores_nans of_bool _ _ = refl
+ignores_nans _ _ _ = refl
+
+mod _ (declarations : Declarations) (is_x86 : declarations.target ≡ x86_64) where
+  pub has_layout : {ty : Concrete} {layout : Layout}
+      → IsAtomic ty layout
+      → layout_of declarations ty ≡ some layout
+  has_layout of_bool = ap (λ target. some (bool_layout target)) is_x86
+  has_layout (of_int ty _) = ap (λ target. some (int_layout target ty)) is_x86
+  has_layout of_pointer = ap (λ target. some (pointer_layout target 0)) is_x86
+  has_layout of_non_null = ap (λ target. some (pointer_layout target 1)) is_x86
+
+  mod _ {ty : Concrete} {layout : Layout} (atomic : IsAtomic ty layout) (word : ℕ) (value : Value)
+      (bytes : Bytes) where
+    pub spells_encoded : (Stands : Encoding)
+        → Holds declarations Stands value (word_bytes word)
+        → layout.encode 0 value ≡ some bytes
+        → Spells Stands layout.size bytes word
+    spells_encoded Stands held is_bytes i inside =
+        let (own, has_own, same_size, same_code, _) =
+          own_layout declarations ty layout 0 value bytes (has_layout atomic) is_bytes in
+        let is_own : held.layout ≡ own = cc only (held.has_layout, has_own) in
+        let both =
+          sym held.encodes
+          ∙ ap (λ (it : Layout). it.encode held.nans value) is_own
+          ∙ same_code held.nans
+          ∙ ignores_nans atomic held.nans value
+          ∙ is_bytes in
+        let same_bytes : held.bytes ≡ bytes = cc only both in
+        subst (λ (it : Bytes). Stands (it i) (word_bytes word i)) same_bytes
+          (held.each i (omega only (inside, same_size, ap (λ (it : Layout). it.size) is_own)))
+
+    pub holds_decoded : (Describes : Provenance → Type 0) (memory : Memory)
+        → Spells (Encodes Describes memory) layout.size bytes word
+        → layout.decode bytes ≡ some value
+        → Holds declarations (Encodes Describes memory) value (word_bytes word)
+    holds_decoded Describes memory spells is_decoded =
+        (holds_of_decode declarations is_x86 Describes memory ty layout bytes value
+          (word_bytes word) (has_layout atomic) is_decoded
+          λ i inside. (spells i inside, omega only)).0

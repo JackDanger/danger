@@ -1,0 +1,335 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The instructions a kernel uses to set up protection, paging and interrupts.
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size16To32, Size16Up, Size16Up-bits, Size16Up-size, eqSize16Up}
+use X86.Base.Size.Size.{b16, b32, b64}
+use X86.Config.Choice.Choice.{
+  lldtLtrReadTwoEntries, lmswKeepsBuffer, steppedHaltStops, systemChecksReorder,
+}
+use X86.Config.Config.{CpuModel-canonical}
+use X86.Config.Quirk.Quirk.{
+  gdBeforePrivilege, ltrReadsBothFirst, narrowCr3MoveKeeps, sysenterLegacyOnly,
+}
+use X86.Delivery.Tss.{markTaskBusy}
+use X86.Init.{
+  Bool, Nat, [], eqBits, false, max, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌<<<◌, ◌==◌,
+  ◌>>>◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-plus, RegMem-read, locateRun, readEdxEax, readGpr, readMem, writeEdxEax,
+}
+use X86.Insn.System.ControlReg
+use X86.Insn.System.DebugReg
+use X86.Insn.System.FredReturn.{execErets, execEretu}
+use X86.Insn.System.Invalidate.{Invlpgb-run, execInvlpg, execInvlpga, execInvpcid}
+use X86.Insn.System.KernelEntry.{execSysexit, execSysret}
+use X86.Insn.System.MsrList
+use X86.Machine.Prog.{Unmodelled}
+use X86.Machine.Request.{PlatformReq}
+use X86.Msr.IntelMsr
+use X86.Msr.Msr
+use X86.Msr.PlatformMsr
+use X86.Sem.Access.{load, serialize}
+use X86.Sem.Breakpoint.{setDue}
+use X86.Sem.Fault.{checkHiddenSvm, gpIf, mayRequireCpl0, requireCpl0, udIf}
+use X86.Sem.Order.{inTurn, loadInTurn}
+use X86.Sem.Progress.{halt, restart, setResumeFlag, unlessTrapped}
+use X86.Sem.Registers.{gpr, setGpr, setSystemFlags}
+use X86.Sem.SegmentLoad.{loadSegment, markType, readDescriptor, swapGs}
+use X86.Sem.Sem.{
+  Sem, anyBool, askPlatform, cpu, maybe, modifyRegs, pure, quirk, raiseIf, regs, shows, showsIf,
+  startRegs, stuck, unlessShown, usually, void, when, whenQuirkIf, whenShown, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Cr0}
+use X86.State.Debug.{PendingBreakpoint, eqPendingBreakpoint}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Interrupt.{ErrorCode, ErrorIndex}
+use X86.State.Interrupt.Exception.{generalProtection, segmentNotPresent}
+use X86.State.Mode.{Regs-addressWidth, Regs-in64BitMode, Regs-in8086Mode}
+use X86.State.Regs.{Gpr, InterruptShadow, eqInterruptShadow}
+use X86.State.Regs.Gpr.{rax, rcx, rdx}
+use X86.State.Segment
+use X86.State.Segment.{
+  Segment, Selector, Selector-isNull, Selector-ofBits, SystemSegment, SystemSegment-empty,
+  SystemTable, TableRegister, ring0,
+}
+use X86.State.Translation.{AccessKind}
+use X86.Std.Option
+use X86.Syntax.Operand.{Address, ControlReg}
+use X86.Syntax.System.{Privileged}
+use X86.Syntax.System.Privileged.{
+  clac, clts, erets, eretu, hlt, hreset, invd, invlpg, invlpga, invlpgb, invpcid, lgdt, lidt, lkgs,
+  lldt, lmsw, ltr, movFromCr, movFromDr, movToCr, movToDr, rdmsr, rdmsrImm, rdmsrlist, repneWbinvd,
+  stac, swapgs, sysexit, sysret, tlbsync, wbinvd, wbnoinvd, wrmsr, wrmsrlist, wrmsrns, wrmsrnsImm,
+}
+
+-- A 16-bit operand size leaves 24 bits of the base.
+unfoldable pub readTableRegister : (size : Size16Up) (a : Address) → Sem TableRegister
+readTableRegister size a = do
+  let width = if size == Size16Up.b64 then b64 else b32
+  (limit, address) ←
+      loadInTurn systemChecksReorder (readMem b16 a) (readMem width (Address-plus a 2))
+  let base = Bits.zext 64 (Bits.slice address 0 (max 24 (Size16Up-bits size)))
+  gpIf (! CpuModel-canonical (← cpu) base)
+  pure (record { base = base; limit = limit })
+
+-- A local table or task segment, described in the global table, by two entries in 64-bit mode.
+-- APM 2 4.8.3.
+unfoldable pub readSystemSegment : (s : Selector) (type : Bits 5) → Sem (SystemSegment × Size16To32)
+readSystemSegment s type = do
+  let code : ErrorCode = record { index = ErrorIndex.segment s; external = false }
+  let lowerHalf : Bool → Sem Descriptor = λ wide. do
+    whenQuirkIf ltrReadsBothFirst (wide && type != Descriptor.localTable)
+        do maybe (void (readDescriptor s 0 false)); void (readDescriptor s 1 false)
+    lower ← readDescriptor s 0 false
+    raiseIf (! Descriptor.hasType lower (← regs) type) (generalProtection code)
+    raiseIf (! Descriptor.present lower) (segmentNotPresent code)
+    pure lower
+  let upperHalf : Sem Descriptor = do
+    upper ← readDescriptor s 1 false
+    raiseIf (Descriptor.type upper != 0 # 5 || ! CpuModel-canonical (← cpu) (upper.bits <<< 32))
+        (generalProtection code)
+    pure upper
+  raiseIf s.isLocal (generalProtection code)
+  r ← regs
+  wide ← if Regs-in64BitMode r then pure true else showsIf lldtLtrReadTwoEntries r.efer.lma
+  (lower, upper) ←
+      inTurn systemChecksReorder (lowerHalf wide)
+        (if wide then upperHalf else pure (record { bits = 0 # 64 }))
+  let table : SystemTable = record {
+    base = (upper.bits <<< 32) ||| (Descriptor.segment lower s).base;
+    limit = Descriptor.limit lower;
+  }
+  pure (record { selector = s; table = table; accessRights = Bits.slice lower.bits 40 16 },
+      Descriptor.systemSize lower)
+
+unfoldable pub execLldt : (s : Selector) → Sem Unit
+execLldt s = do
+  x ←
+      if Selector-isNull s
+      then pure (SystemSegment-empty s)
+      else do pure (← readSystemSegment s Descriptor.localTable).0
+  modifyRegs λ r. record r { ldtr = x }
+
+-- Marks the task busy. A first attempt may leave the mark as it is and read again.
+unfoldable pub execLtr : (s : Selector) → Sem Unit
+execLtr s = do
+  let read = readSystemSegment s Descriptor.availableTask
+  whenShown systemChecksReorder do void read; void (markType s false 1 true (0 # 64) λ _. true)
+  (segment, size) ← read
+  markTaskBusy s
+  modifyRegs λ r. record r { tr = record { toSystemSegment = segment; size = size } }
+
+-- The SDM both exempts conforming code from the privilege check and does not.
+unfoldable pub execLkgs : (s : Selector) → Sem Unit
+execLkgs s = do
+  strict ← anyBool
+  let valid : Segment → Bool =
+      λ d. Segment.readable d && (Bits.ule s.rpl d.dpl || (Segment.conforming d && ! strict))
+  x ←
+      if Selector-isNull s
+      then pure (Segment.null s.rpl)
+      else loadSegment s false valid segmentNotPresent
+  modifyRegs λ r. record r { gs = record x { base = r.gs.base }; kernelGsBase = x.base }
+
+-- With EFER.INTWB an interrupt may stop the instruction. That differs from one taken before it
+-- only in RF and in a delay after STI or a load of SS, so it restarts only to change those.
+-- APM 3 WBINVD.
+unfoldable pub execWbinvd : Sem Unit
+execWbinvd = do
+  serialize
+  start ← startRegs
+  let delayed = start.interruptShadow != InterruptShadow.none
+  when (start.efer.intwb && (delayed || ! start.systemFlags.rf)) (
+      maybe do
+        let resume = ! delayed || (← anyBool)
+        modifyRegs λ r. record r { rip = start.rip; systemFlags.rf = resume })
+
+unfoldable pub readWord : (a : Address) (offset : Nat) → Sem (Bits 64)
+readWord a offset = do load 64 (← locateRun a offset 8 AccessKind.read)
+
+-- A register at the width of the mode.
+unfoldable pub readNative : (g : Gpr) → Sem (Bits 64)
+readNative g = do pure (Size32Up-wrap (Regs-addressWidth (← regs)) (← gpr g))
+
+-- The value that MOV writes to a control register.
+unfoldable pub movedToCr : (src : Gpr) → ControlReg → Sem (Bits 64)
+movedToCr src ControlReg.cr3 = do
+  let whole = (← regs).cr4.pcide && (← quirk narrowCr3MoveKeeps)
+  pure ((← readNative src) ||| (← gpr src) &&& Bits.ofFlags 64 [ (63, whole) ])
+movedToCr src _ = readNative src
+
+unfoldable pub writeNative : (g : Gpr) (v : Bits 64) → Sem Unit
+writeNative g v = do setGpr g (Size32Up-wrap (Regs-addressWidth (← regs)) v)
+
+unfoldable pub implicitAddress : (size : Size16Up) → Sem (Bits 64)
+implicitAddress size = do pure (Bits.zext 64 (← readGpr (Size16Up-size size) rax))
+
+-- How instructions reach control registers and MSRs. A host may stand in between.
+pub record SystemAccess : Type 0 where
+  pub readCr : ControlReg → Sem (Bits 64)
+  pub writeCr : ControlReg → Bits 64 → Sem Unit
+  -- CLTS, or LMSW with its operand.
+  pub changeCr0 : (Cr0 → Cr0) → (operand : Bits 16) → Sem Unit
+  pub readMsr : Bits 32 → Sem (Bits 64)
+  pub writeMsr : Bits 32 → Bits 64 → Sem Unit
+
+unfoldable pub SystemAccess-direct : SystemAccess
+SystemAccess-direct = record {
+  readCr = λ cr. ControlReg.shown cr;
+  writeCr = λ cr v. ControlReg.write v cr;
+  changeCr0 = λ f _. modifyRegs λ r. record r { cr0 = f r.cr0 };
+  readMsr = λ index. Msr.read (Msr.ofIndex index);
+  writeMsr = λ index. Msr.write (Msr.ofIndex index);
+}
+
+unfoldable pub debugMoveRaisesUd : (dr : Bits 3) → Sem Bool
+debugMoveRaisesUd dr = do
+  let invalid = DebugReg.isAlias dr && (← regs).cr4.de
+  let early = ! invalid && (← quirk gdBeforePrivilege)
+  when (← usually systemChecksReorder early) DebugReg.checkGuard
+  pure invalid
+
+-- Whether the instruction is invalid in this state, which is mostly checked before privilege.
+unfoldable pub raisesUd : Privileged → Sem Bool
+raisesUd (movToDr dr _) = debugMoveRaisesUd dr
+raisesUd (movFromDr _ dr) = debugMoveRaisesUd dr
+raisesUd clac = do pure ((← regs).cpl != ring0)
+raisesUd stac = do pure ((← regs).cpl != ring0)
+raisesUd (lkgs _) = do pure ((← regs).cpl != ring0)
+raisesUd (lldt _) = do pure (Regs-in8086Mode (← regs))
+raisesUd (ltr _) = do pure (Regs-in8086Mode (← regs))
+raisesUd (invlpgb _) = do pure (Regs-in8086Mode (← regs))
+raisesUd tlbsync = do pure (Regs-in8086Mode (← regs))
+raisesUd (invlpga _) = do
+  mayRequireCpl0
+  checkHiddenSvm
+  pure (Regs-in8086Mode (← regs) || ! (← regs).efer.svme)
+raisesUd erets = do pure (! (← regs).cr4.fred || (← regs).cpl != ring0)
+raisesUd eretu = do pure (! (← regs).cr4.fred || (← regs).cpl != ring0)
+raisesUd swapgs = do pure (← regs).cr4.fred
+raisesUd (sysret _) = do pure (! (← regs).efer.sce || (← regs).cr4.fred)
+raisesUd (sysexit _) = do
+  mayRequireCpl0
+  pure ((← regs).cr4.fred || ((← regs).efer.lma && (← quirk sysenterLegacyOnly)))
+raisesUd hlt = pure false
+raisesUd (movToCr _ _) = pure false
+raisesUd (movFromCr _ _) = pure false
+raisesUd (lmsw _) = pure false
+raisesUd clts = pure false
+raisesUd (lgdt _ _) = pure false
+raisesUd (lidt _ _) = pure false
+raisesUd rdmsr = pure false
+raisesUd wrmsr = pure false
+raisesUd wrmsrns = pure false
+raisesUd rdmsrlist = pure false
+raisesUd wrmsrlist = pure false
+raisesUd (rdmsrImm _ _) = pure false
+raisesUd (wrmsrnsImm _ _) = pure false
+raisesUd (invlpg _) = pure false
+raisesUd (invpcid _ _) = pure false
+raisesUd invd = pure false
+raisesUd wbinvd = pure false
+raisesUd wbnoinvd = pure false
+raisesUd repneWbinvd = pure false
+raisesUd hreset = pure false
+
+unfoldable pub execWith : (via : SystemAccess) → Privileged → Sem Unit
+execWith via (sysret size) = execSysret size
+execWith via (sysexit size) = execSysexit size
+execWith via erets = execErets
+execWith via eretu = execEretu
+execWith via swapgs = swapGs
+execWith via clac = setSystemFlags λ f. record f { ac = false }
+execWith via stac = setSystemFlags λ f. record f { ac = true }
+execWith via hlt = do  -- a trap held by a load of SS need not prevent the halt
+  when ((← regs).breakpointDue != PendingBreakpoint.no)
+      (maybe (modifyRegs (setDue PendingBreakpoint.perhaps)))
+  unlessTrapped (shows steppedHaltStops) halt
+execWith via (movToCr cr src) = do via.writeCr cr (← movedToCr src cr); ControlReg.clobberFlags src
+execWith via (movFromCr dst cr) = do writeNative dst (← via.readCr cr); ControlReg.clobberFlags dst
+execWith via (movToDr dr src) = do
+  DebugReg.write (← DebugReg.named dr) (← readNative src)
+  ControlReg.clobberFlags src
+execWith via (movFromDr dst dr) = do
+  first ← DebugReg.named dr
+  writeNative dst (DebugReg.read (← regs).debug first)
+  ControlReg.clobberFlags dst
+execWith via (lmsw src) = do
+  v ← RegMem-read src
+  -- LMSW can set PE but not clear it.
+  via.changeCr0
+      (λ (x : Cr0). record x {
+        pe = x.pe || Bits.bit v 0;
+        mp = Bits.bit v 1;
+        em = Bits.bit v 2;
+        ts = Bits.bit v 3;
+      })
+      v
+  unlessShown lmswKeepsBuffer serialize
+execWith via clts = via.changeCr0 (λ (x : Cr0). record x { ts = false }) (0 # 16)
+execWith via rdmsr = do writeEdxEax (← via.readMsr (← readGpr b32 rcx))
+execWith via wrmsr = do
+  index ← readGpr b32 rcx
+  via.writeMsr index (← readEdxEax)
+  (Msr.spec (Msr.ofIndex index)).afterWrite
+execWith via wrmsrns = do via.writeMsr (← readGpr b32 rcx) (← readEdxEax)
+execWith via rdmsrlist = MsrList.run (MsrList.save via.readMsr)
+execWith via wrmsrlist = MsrList.run (MsrList.restore via.writeMsr)
+execWith via (rdmsrImm dst index) = do setGpr dst (← via.readMsr index)
+execWith via (wrmsrnsImm index src) = do via.writeMsr index (← gpr src)
+execWith via (lgdt size a) = do
+  table ← readTableRegister size a
+  modifyRegs λ r. record r { gdtr = table }
+  serialize
+execWith via (lidt size a) = do
+  table ← readTableRegister size a
+  modifyRegs λ r. record r { idtr = table }
+  serialize
+execWith via (lldt selector) = do execLldt (Selector-ofBits (← RegMem-read selector)); serialize
+execWith via (ltr selector) = do execLtr (Selector-ofBits (← RegMem-read selector)); serialize
+execWith via (lkgs selector) = do execLkgs (Selector-ofBits (← RegMem-read selector))
+execWith via (invlpg a) = execInvlpg a
+execWith via (invlpga size) = do execInvlpga (← readGpr b32 rcx) (← implicitAddress size)
+execWith via (invlpgb size) = do
+  Invlpgb-run
+      (record {
+        rax = (← implicitAddress size);
+        ecx = (← readGpr b32 rcx);
+        edx = (← readGpr b32 rdx);
+      })
+      (Size16Up-size size)
+execWith via tlbsync = do
+  gpIf ((← regs).efer.enhancedTlbi && (← readNative rax) >>> 1 != 0 # 64)
+  serialize
+  -- It runs again while a shootdown that this processor asked for is pending.
+  when (← askPlatform PlatformReq.tlbsync) do setResumeFlag; restart
+execWith via (invpcid kind a) = do
+  k ← readNative kind
+  (_, (context, la)) ←
+      inTurn systemChecksReorder (gpIf (k >>> 2 != 0 # 64))
+        (inTurn systemChecksReorder (readWord a 0) (readWord a 8))
+  execInvpcid k context la
+-- INVD discards modified cache lines, and the model has no data caches.
+execWith via invd = stuck Unmodelled.memory
+execWith via wbinvd = execWbinvd
+execWith via wbnoinvd = execWbinvd
+execWith via repneWbinvd = execWbinvd
+execWith via hreset = do
+  let enabled = Option.getD (← PlatformMsr.setting IntelMsr.hresetEnable) (0 # 64)
+  gpIf (! Bits.subsetOf (Bits.zext 64 (← readGpr b32 rax)) enabled)
+
+-- The faults for mode and privilege.
+unfoldable pub require : (i : Privileged) → Sem Unit
+require i = do udIf (← raisesUd i); requireCpl0
+
+unfoldable pub runWith : (i : Privileged) (via : SystemAccess) → Sem Unit
+runWith i via = do require i; execWith via i
+
+unfoldable pub run : (i : Privileged) → Sem Unit
+run i = runWith i SystemAccess-direct

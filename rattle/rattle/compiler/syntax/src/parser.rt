@@ -1,0 +1,555 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! A top-down parser, with a function for each rule of the grammar.
+//!
+//! A rule reads its text and pushes its nodes. The first error is kept and ends the text, so no
+//! rule has to pass an error on. Nothing recurses: a rule leaves the parts that may nest as
+//! tasks, and one loop runs them.
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES };
+ghost { from Rattle.syntax.specs.Input use from_source, joined, past_trivia, size };
+ghost { from Rattle.syntax.specs.Internal.Cursor use CanRead, input_of };
+ghost { from Rattle.syntax.specs.Internal.Entries use is_spelled };
+ghost { from Rattle.syntax.specs.Internal.Nodes use has_pieces };
+ghost { from Rattle.syntax.specs.Internal.Spans use IsTidy, Truncates };
+ghost {
+  from Rattle.syntax.specs.Internal.State use
+    Advances, Concludes, Continues, HasPieces, IsAtSign, IsMark, IsMarkAt, IsNested, Parses, passes,
+    refusal, run_file, stack_len, state_of
+};
+ghost {
+  from Rattle.syntax.specs.Internal.Steps use
+    absent, braced, braced_antt, braced_code, close, comma, eat, expect, fail, group, keep,
+    keep_bytes, keep_word, nothing, optional_token, report, skip, skip_byte, skip_group, token
+};
+ghost {
+  from Rattle.syntax.specs.Lookahead use
+    at, at_byte, at_last_byte, at_list_end, at_word, next_token, second_is, third_is
+};
+ghost { from Rattle.syntax.specs.Parsing use IsBody, IsFile };
+ghost { from Rattle.syntax.specs.Views use body_text_of, errors_of, file_in };
+ghost { from Rattle.syntax.types use End };
+ghost { from RattleLemmas.Results use OnOk, result_ok };
+ghost { from RattleLemmas.Tests use if◌then◌else◌ };
+ghost { from native.Bool use ltb as nat_lt };
+ghost { from std.Option use get_or as unwrap_or };
+
+mod blocks;
+mod danger;
+mod expressions;
+mod fields;
+mod hints;
+mod item_text;
+mod items;
+pub(crate) mod macros;
+mod patterns;
+mod primaries;
+mod signatures;
+pub(crate) mod tasks;
+mod types;
+
+use crate::error::Error;
+use crate::form::Form;
+use crate::input::Input;
+use crate::lexer::Lexer;
+use crate::parser::tasks::Task;
+use crate::pending::Pending;
+use crate::token::TokenKind;
+use crate::tree::{Builder, Node, Scratch};
+use crate::view::items::BodyText;
+use crate::view::{Body, File, ParsedFile, Tree, TreeText};
+use crate::{antt_text, scan};
+use base::{SourceFile, Span};
+use limits::MAX_FILE_BYTES;
+
+/// Parses a file's items, and skips its functions' bodies.
+/// After an error it goes on with a later item. The file is valid if `File::errors` is empty and
+/// every body parses. A text longer than `MAX_FILE_BYTES` has no items, and one error.
+pub fn parse_file(text: &str) -> File<'_>
+    ensures value { length text.now ≤ MAX_FILE_BYTES → IsFile text.now result }
+    ensures short { length (errors_of result) ≡ 0 → length text.now ≤ MAX_FILE_BYTES }
+{
+    if text.len() > MAX_FILE_BYTES as usize {
+        return too_long("");
+    }
+    let (nodes, errors) = read_file(text);
+    File::new(Tree::of_file(TreeText::Borrowed(text), nodes), errors)
+}
+
+fn too_long(nothing: &str) -> File<'_>
+    requires { length nothing.now ≡ 0 }
+    ensures { 0 < length (errors_of result) }
+{
+    let (nodes, _) = read_file(nothing);
+    File::new(
+        Tree::of_file(TreeText::Borrowed(nothing), nodes),
+        vec![(Span::new(0, 0), Error::TooLong)],
+    )
+}
+
+/// The same for a source file, which is never too long.
+pub fn parse_borrowed(source: &SourceFile) -> File<'_>
+    ensures { IsFile source.now result }
+{
+    let text = source.as_str();
+    let (nodes, errors) = read_file(text);
+    File::new(Tree::of_file(TreeText::Borrowed(text), nodes), errors)
+}
+
+/// The same, but the result keeps the text.
+pub fn parse_source(source: SourceFile) -> ParsedFile
+    ensures { IsFile source (file_in result) }
+{
+    let (nodes, errors) = read_file(source.as_str());
+    ParsedFile::new(File::new(Tree::of_file(TreeText::Owned(source), nodes), errors))
+}
+
+fn read_file(text: &str) -> (Vec<Node>, Vec<(Span, Error)>)
+    requires { length text.now ≤ MAX_FILE_BYTES }
+    ensures { Concludes (run_file text.now) (from_source text.now) result.0 result.1 }
+{
+    let mut scratch = Scratch::new();
+    let mut parser = Parser::new(Input::source(text), text.len() / 16, &mut scratch);
+    match scan::find_forbidden(text.as_bytes()) {
+        Some(index) => parser.refuse_file(index),
+        None => items::file(&mut parser),
+    }
+    parser.finish(&mut scratch)
+}
+
+/// Parses a function's body, from its `{` to its `}`.
+pub fn parse_body(text: &str) -> Result<Body<'_>, (Span, Error)>
+    ensures value { length text.now ≤ MAX_FILE_BYTES → IsBody (from_source text.now) result }
+    ensures short { OnOk result (length text.now ≤ MAX_FILE_BYTES) }
+{
+    if text.len() > MAX_FILE_BYTES as usize {
+        return Err((Span::new(0, 0), Error::TooLong));
+    }
+    read_body(Input::source(text), &mut Scratch::new())
+}
+
+/// The same for a body of a parsed file, which is never too long.
+pub fn parse_body_text<'a>(
+    body: BodyText<'a>,
+    scratch: &mut Scratch,
+) -> Result<Body<'a>, (Span, Error)>
+    ensures { IsBody (body_text_of body) result }
+{
+    read_body(body.input(), scratch)
+}
+
+fn read_body<'a>(input: Input<'a>, scratch: &mut Scratch) -> Result<Body<'a>, (Span, Error)>
+    requires { length input.text.now ≤ MAX_FILE_BYTES }
+    ensures { IsBody (input_of input) result }
+{
+    // Code has about one node for every four bytes, so this rarely has to grow.
+    let text = input.as_str();
+    let mut parser = Parser::new(input, text.len() / 3, scratch);
+    blocks::whole_body(&mut parser);
+
+    let (nodes, errors) = parser.finish(scratch);
+    if !errors.is_empty() {
+        return Err(errors[0]);
+    }
+    Ok(Body::new(Tree::of_input(input, nodes), input))
+}
+
+#[derive(Drop)]
+struct Parser<'src> {
+    tokens: Lexer<'src>,
+    nodes: Builder,
+    tasks: Pending<Task>,
+    /// An allocated stack, which `run` reuses.
+    spare: Pending<Task>,
+    /// The error in the current item, and those in earlier ones.
+    failure: Option<(Span, Error)>,
+    errors: Vec<(Span, Error)>,
+    /// How many bytes were left at the failure.
+    unread: usize,
+}
+
+/// Where a node starts, on the stack and in the text.
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    stack_len: usize,
+    position: u32,
+}
+
+// Looking ahead
+impl Parser<'_> {
+    #[inline(always)]
+    fn peek(&self) -> TokenKind
+        ensures { result ≡ next_token self.now.tokens.rest }
+    {
+        self.tokens.peek()
+    }
+
+    #[inline(always)]
+    fn at(&self, kind: TokenKind) -> bool
+        ensures passes { result ≡ passes (at kind) self.now }
+        ensures text { result ≡ true → kind ≢ End → 0 < size self.now.tokens.rest }
+    {
+        self.tokens.peek() == kind
+    }
+
+    /// Tests for a word that is a keyword only in some places, like `pin`.
+    #[inline(always)]
+    fn at_word(&self, word: &str) -> bool
+        ensures { result ≡ passes (at_word word.now) self.now }
+    {
+        self.tokens.token_text() == word.as_bytes()
+    }
+
+    /// Tests the next token's first byte, so that `>` matches `>>` too.
+    #[inline(always)]
+    fn at_byte(&self, byte: u8) -> bool
+        ensures {
+            (result ≡ passes (at_byte byte) self.now)
+            × (result ≡ true → 0 < byte → 0 < size self.now.tokens.rest)
+        }
+    {
+        self.tokens.first_byte() == byte
+    }
+
+    fn at_last_byte(&self) -> bool
+        ensures { result ≡ passes at_last_byte self.now }
+    {
+        self.tokens.unread() == 1
+    }
+
+    /// Tests the token after the next.
+    fn second_is(&self, kind: TokenKind) -> bool
+        ensures { result ≡ passes (second_is kind) self.now }
+    {
+        self.tokens.second() == kind
+    }
+
+    fn third_is(&self, kind: TokenKind) -> bool
+        ensures { result ≡ passes (third_is kind) self.now }
+    {
+        let mut ahead = self.tokens.checkpoint();
+        ahead.advance(ahead.token_len());
+        ahead.second() == kind
+    }
+}
+
+// Reading tokens that the tree leaves out
+impl Parser<'_> {
+    #[inline(always)]
+    fn skip(&mut self)
+        ensures parses { Parses skip self.old self.new }
+        ensures reads { Advances self.old self.new }
+    {
+        self.tokens.advance(self.tokens.token_len());
+    }
+
+    fn skip_byte(&mut self)
+        requires { IsAtSign self.old }
+        ensures parses { Parses skip_byte self.old self.new }
+        ensures reads { Advances self.old self.new }
+    {
+        self.tokens.advance(1);
+    }
+
+    /// Skips a whole `{ .. }` if there is one, and otherwise one token.
+    fn skip_group(&mut self)
+        ensures { Parses skip_group self.old self.new }
+    {
+        if self.at(TokenKind::OpenBrace) {
+            if let Some(len) = self.tokens.braced_len() {
+                self.tokens.advance(len);
+                return;
+            }
+        }
+        self.skip();
+    }
+
+    /// Skips the token if it is there, and says whether it was.
+    #[inline(always)]
+    fn eat(&mut self, kind: TokenKind) -> bool
+        ensures found { result ≡ passes (at kind) self.old }
+        ensures parses { Parses (eat kind) self.old self.new }
+        ensures reads {
+            result ≡ true
+            → Advances self.old self.new × (kind ≢ End → 0 < size self.old.tokens.rest)
+        }
+    {
+        if !self.at(kind) {
+            return false;
+        }
+        self.skip();
+        true
+    }
+
+    #[inline(always)]
+    fn expect(&mut self, kind: TokenKind)
+        ensures parses { Parses (expect kind) self.old self.new }
+        ensures reads { Advances self.old self.new }
+    {
+        if !self.eat(kind) {
+            self.fail(Error::Expected(kind));
+        }
+    }
+
+    /// Whether a list is over, perhaps because of an error.
+    #[inline(always)]
+    fn at_list_end(&self, closer: TokenKind) -> bool
+        ensures passes { result ≡ passes (at_list_end closer) self.now }
+        ensures text { result ≡ false → 0 < size self.now.tokens.rest }
+    {
+        self.at(closer) || self.at(TokenKind::End)
+    }
+
+    /// The comma after a list's element. The last element needs none.
+    fn comma(&mut self, closer: TokenKind)
+        ensures { Parses (comma closer) self.old self.new }
+    {
+        if !self.eat(TokenKind::Comma) && !self.at(closer) {
+            self.fail(Error::Expected(closer));
+        }
+    }
+}
+
+// Pushing nodes
+impl Parser<'_> {
+    /// Reads `len` bytes as one token.
+    #[inline(always)]
+    fn keep_bytes(&mut self, len: usize)
+        requires { CanRead self.old.tokens len }
+        ensures parses { Parses (keep_bytes len) self.old self.new }
+        ensures reads { size self.new.tokens.rest + len ≤ size self.old.tokens.rest }
+    {
+        let kind = self.peek();
+        let span = self.tokens.advance(len);
+        self.nodes.push_leaf(Form::Token, kind, span);
+    }
+
+    #[inline(never)]
+    fn keep(&mut self)
+        ensures parses { Parses keep self.old self.new }
+        ensures reads { Advances self.old self.new }
+    {
+        self.keep_bytes(self.tokens.token_len());
+    }
+
+    fn keep_word(&mut self)
+        ensures { Parses keep_word self.old self.new }
+    {
+        self.keep_bytes(scan::word_end(self.tokens.front(), 0));
+    }
+
+    #[inline(always)]
+    fn token(&mut self, kind: TokenKind)
+        ensures parses { Parses (token kind) self.old self.new }
+        ensures reads { Advances self.old self.new }
+    {
+        if self.at(kind) {
+            self.keep()
+        } else {
+            self.fail(Error::Expected(kind))
+        }
+    }
+
+    #[inline(always)]
+    fn optional_token(&mut self, kind: TokenKind)
+        ensures { Parses (optional_token kind) self.old self.new }
+    {
+        if self.at(kind) {
+            self.keep()
+        } else {
+            self.absent()
+        }
+    }
+
+    fn absent(&mut self)
+        ensures { Parses absent self.old self.new }
+    {
+        let span = Span::new(self.tokens.previous_end(), 0);
+        self.nodes.push_leaf(Form::Absent, TokenKind::End, span);
+    }
+
+    /// Reads from a `{` to its `}` as one token, given its length.
+    fn braced(&mut self, len: Result<usize, Error>)
+        requires { CanRead self.old.tokens (unwrap_or (result_ok len) 0) }
+        ensures { Parses (braced (result_ok len)) self.old self.new }
+    {
+        if !(self.at(TokenKind::OpenBrace) || self.at(TokenKind::OpenBlock)) {
+            return self.fail(Error::Expected(TokenKind::OpenBrace));
+        }
+        match len {
+            Ok(len) => self.keep_bytes(len),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn braced_code(&mut self)
+        ensures { Parses braced_code self.old self.new }
+    {
+        self.braced(self.tokens.braced_len().ok_or(Error::UnclosedBrace));
+    }
+
+    fn braced_antt(&mut self)
+        ensures { Parses braced_antt self.old self.new }
+    {
+        let front = self.tokens.front();
+        self.braced(match antt_text::len(front) {
+            // A brace that is a piece by itself is a token.
+            Err(_) if front.len() == 1 && self.tokens.unread() > 1 => Err(Error::AnttInMacro),
+            found => found,
+        });
+    }
+
+    /// Reads from any bracket to the one that closes it, as one token.
+    fn group(&mut self)
+        ensures { Parses group self.old self.new }
+    {
+        match self.tokens.group_len() {
+            Some(len) => self.keep_bytes(len),
+            None => self.fail(Error::ExpectedGroup),
+        }
+    }
+
+    #[inline(always)]
+    fn mark(&self) -> Mark
+        ensures {
+            (result.stack_len ≡ length (state_of self.now).stack)
+            × IsMarkAt result self.now
+            × (result.position + size self.now.tokens.rest ≡ size self.now.tokens.input)
+        }
+    {
+        Mark {
+            stack_len: self.nodes.stack_len(),
+            position: self.tokens.position(),
+        }
+    }
+
+    /// Makes one node of all that were pushed since `start`.
+    #[inline(always)]
+    fn close(&mut self, start: Mark, form: Form)
+        requires { IsMark start self.old }
+        ensures { Continues start (close start.stack_len form) self.old self.new }
+    {
+        let len = self.tokens.previous_end().saturating_sub(start.position);
+        self.nodes
+            .push_parent(form, start.stack_len, Span::new(start.position, len));
+    }
+
+    /// Drops the nodes that were pushed since `start`.
+    #[cold]
+    fn discard(&mut self, start: Mark)
+        ensures len { stack_len self.new ≡ min start.stack_len (stack_len self.old) }
+        ensures spans {
+            has_pieces (joined self.old.tokens.input) self.old.nodes ≡ true
+            → has_pieces (joined self.old.tokens.input) self.new.nodes ≡ true
+        }
+        ensures order { Truncates start.stack_len self.old.nodes self.new.nodes }
+        ensures others { self.new ≡ record self.old { nodes = self.new.nodes } }
+        ensures stack { (state_of self.new).stack ≡ take start.stack_len (state_of self.old).stack }
+    {
+        self.nodes.truncate(start.stack_len);
+    }
+}
+
+impl<'src> Parser<'src> {
+    fn new(input: Input<'src>, capacity: usize, scratch: &mut Scratch) -> Self
+        requires { length input.text.now ≤ MAX_FILE_BYTES }
+        ensures input { result.tokens.input ≡ input_of input }
+        ensures spelled { is_spelled (input_of input) ≡ true }
+        ensures spans { HasPieces result }
+        ensures order { IsNested result }
+        ensures state {
+            state_of result ≡ record {
+              rest = past_trivia (input_of input);
+              stack = [];
+              has_failed = false;
+              has_errors = false;
+              unread = 0;
+            }
+        }
+    {
+        Parser {
+            tokens: Lexer::new(input),
+            nodes: Builder::new(capacity, scratch),
+            tasks: Pending::new(),
+            spare: std::mem::replace(&mut scratch.tasks, Pending::new()),
+            failure: None,
+            errors: Vec::new(),
+            unread: 0,
+        }
+    }
+
+    fn finish(self, scratch: &mut Scratch) -> (Vec<Node>, Vec<(Span, Error)>)
+        requires root { (state_of self).has_failed ≡ false → 0 < length (state_of self).stack }
+        requires spans { HasPieces self }
+        requires order { IsTidy self.nodes }
+        ensures {
+            Concludes (state_of self) self.tokens.input result.0 result.1
+        }
+    {
+        let Parser {
+            mut nodes,
+            mut errors,
+            failure,
+            spare,
+            ..
+        } = self;
+        scratch.tasks = spare;
+        if let Some(error) = failure {
+            errors.push(error);
+            nodes.push_leaf(Form::Absent, TokenKind::End, Span::new(0, 0));
+            return (nodes.finish(scratch), errors);
+        }
+
+        let nodes = nodes.finish(scratch);
+        (nodes, errors)
+    }
+
+    /// Whether a list may go on, given how many more elements it may have. It fails if not.
+    #[inline(always)]
+    fn allows(&mut self, limit: u32) -> bool
+        ensures allows { result ≡ nat_lt 0 limit }
+        ensures parses { Parses (if result then nothing else fail) self.old self.new }
+    {
+        if limit == 0 {
+            self.fail(Error::TooLong);
+        }
+        limit > 0
+    }
+
+    fn here(&self, error: Error) -> (Span, Error) {
+        (
+            self.tokens.span(),
+            error.at_token(self.peek(), self.tokens.before(), self.tokens.front()),
+        )
+    }
+
+    #[cold]
+    fn report(&mut self, error: Error)
+        ensures { Parses report self.old self.new }
+    {
+        if self.failure.is_none() {
+            self.errors.push(self.here(error));
+        }
+    }
+
+    #[cold]
+    fn fail(&mut self, error: Error)
+        ensures parses { Parses fail self.old self.new }
+        ensures reads { Advances self.old self.new }
+    {
+        if self.failure.is_none() {
+            self.failure = Some(self.here(error));
+            self.unread = self.tokens.unread();
+        }
+        self.tokens.advance(self.tokens.unread());
+    }
+
+    fn refuse_file(&mut self, index: usize)
+        requires { index ≤ MAX_FILE_BYTES }
+        ensures { Parses refusal self.old self.new }
+    {
+        self.failure = Some((Span::new(index as u32, 0), Error::ForbiddenCharacter));
+    }
+}

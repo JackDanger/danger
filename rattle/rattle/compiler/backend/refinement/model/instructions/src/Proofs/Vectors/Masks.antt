@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for mask registers.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use Core, get_whole, set_gpr, set_mask, set_whole
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleLists.Cases use by_test
+from RattleX86Execution.Environment use Environment, Post, Wp
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-modifyRegs, Wp-pure, Wp-regs
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Execution.User use IsEnabled, fixed_part
+from RattleX86Instructions.Operands use IsRegister
+from RattleX86Instructions.Proofs.Registers use Wp-readGpr, Wp-writeGprZx
+from RattleX86Instructions.Proofs.Vectors.Registers use Wp-writeVec
+from RattleX86Instructions.Proofs.Vectors.Wide use Wp-readVec_512
+from RattleX86Instructions.Vectors use ContinuesFrom, IsMask, IsVector
+from RattleX86Words.Proofs.Equality use get-set_of_ne
+from RattleX86Words.Proofs.Lanes use ofLanes_congr
+from RattleX86Words.Proofs.Lists use contains-range'
+from RattleX86Words.Proofs.Words use eq-ofNat, ofNat-mod, toNat-mod, toNat-zext, zext_self
+from X86.Arith.Packed use MaskOp-apply, filled, signBits
+from X86.Arith.Shuffle use blendLanes
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, bit, lane, ofLanes, ofNat, toNat
+from X86.Base.Size use Size, bits as Size-bits
+use X86.Base.Table
+from X86.Init use eqNat
+use X86.Insn.Simd.Opmask
+from X86.Insn.Simd.Opmask use MaskMove-run, readLowMask, writeLowMask
+use X86.Insn.Simd.SimdShuffle
+from X86.Insn.Simd.VecMemory use activeAmong, activeLanes, readMask, writeMask
+from X86.Insn.Simd.VecOperand use inactiveLanes, readSource
+from X86.Proofs.Basics use get_set_same
+from X86.Sem.Sem use Sem
+from X86.State.Regs use Gpr, KReg, Regs, VReg, eqKReg
+from X86.Std.BitVec use toNat_ofNat
+from X86.Std.List use contains, filter, range
+from X86.Syntax.LaneSize use Lane-bits
+from X86.Syntax.Operand use Encoding, Length, Masking, Packed, VecSource, Writemask
+use X86.Syntax.Simd
+from X86.Syntax.Simd use Lane, MaskMove, MaskOp
+from X86.Syntax.VecShape use Packed-operands, Shape-lanes, Writemask-reg
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+contains-filter : (test : ℕ → Bool) (items : List ℕ) (i : ℕ)
+    → contains (filter test items) i ≡ (test i && contains items i)
+contains-filter _ [] _ = grind_qf
+contains-filter test (first ∷ others) i =
+    by_test (test first) (λ passes. rw passes (grind_qf (contains-filter test others i)))
+      λ fails. rw fails (grind_qf (contains-filter test others i))
+
+-- A lane is among the active ones if it passes the test.
+blendLanes_active : {bits : ℕ} (width : ℕ) (test : ℕ → Bool) (a b : Bits bits)
+    → blendLanes width (contains (filter test (range (bits / width)))) a b
+      ≡ blendLanes width test a b
+unfolding blendLanes
+blendLanes_active {bits} width test a b = ofLanes_congr bits width _ _ λ i inside.
+    ap (λ it. lane (cond it b a) width i)
+      (contains-filter test (range (bits / width)) i
+        ∙ rw (contains-range' 0 (bits / width) i) (grind_qf only inside))
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} (represents : Represents view env core pc regs memory) where
+  mod _ {n : ℕ} {register : KReg} (is_mask : IsMask n register) where
+    pub Wp-readMask : {Then : Post (Bits 64)}
+        → Then (ofNat 64 (core.mask n)) regs memory
+        → Wp env (readMask register) regs memory Then
+    unfolding readMask
+    Wp-readMask rest =
+        let is_word : Table.get regs.mask register ≡ ofNat 64 (core.mask n) =
+          eq-ofNat _ _ (rw is_mask.same (represents.mask n is_mask.exists))
+          ∙ ofNat-mod 64 (core.mask n) in
+        Wp-bind (Wp-regs (Wp-pure _ (rw is_word rest)))
+
+    pub Wp-readLowMask : {Then : Post (Bits 64)}
+        → Then (ofNat 64 (core.mask n)) regs memory
+        → Wp env (readLowMask 64 register) regs memory Then
+    unfolding readLowMask
+    Wp-readLowMask rest = Wp-bind (Wp-readMask (Wp-pure _ (rw zext_self rest)))
+
+    other_mask : (i : ℕ) → i < 8 → i ≢ n → record { number = ofNat 3 i } ≢ register
+    other_mask i exists differs same =
+        let numbers : toNat (ofNat 3 i) ≡ toNat (ofNat 3 n) =
+          ap (λ (it : KReg). toNat it.number) (same ∙ is_mask.same) in
+        differs (omega (toNat_ofNat 3 i, toNat_ofNat 3 n, is_mask.exists))
+
+    pub Wp-writeMask : {Then : Post Unit} (word : Bits 64) (value : ℕ)
+        → toNat word ≡ value % 2 ^ 64
+        → ContinuesFrom view env (set_mask core n value) pc memory Then
+        → Wp env (writeMask register word) regs memory Then
+    unfolding writeMask fixed_part
+    Wp-writeMask word value is_value rest = Wp-modifyRegs _ (rest _ (assumption agrees))
+      where
+        agrees : (i : ℕ)
+            → i < 8
+            → toNat (Table.get (Table.set regs.mask register word) (record { number = ofNat 3 i }))
+              ≡ update core.mask n value i % 2 ^ 64
+        agrees i exists =
+            by_equality i n
+              (λ same.
+                rw (same, ← is_mask.same, get_set_same regs.mask register word,
+                    update_same core.mask n value)
+                  is_value)
+              λ differs.
+                rw (get-set_of_ne regs.mask register _ word (other_mask i exists differs),
+                    update_other core.mask n value i differs)
+                  (represents.mask i exists)
+
+  -- ## Whole instructions
+
+  abbrev Gives : Sem Unit → Core view.isa → Type 0
+  Gives action after = Wp env action regs memory λ _. Represents view env after pc
+
+  abbrev mask_word : (n : ℕ) → Bits 64
+  mask_word n = ofNat 64 (core.mask n)
+
+  abbrev whole_word : (n : ℕ) → Bits 512
+  whole_word n = ofNat 512 (get_whole core n 64)
+
+  mod _ {n : ℕ} {mask : KReg} (is_mask : IsMask n mask) where
+    unfolding Opmask.run MaskMove-run writeLowMask
+
+    pub Wp-kmov_from_gpr : {from : ℕ} {register : Gpr} (size : Size)
+        → IsRegister from register
+        → Gives
+            (Opmask.run (Simd.Opmask.kmov size (MaskMove.fromGpr mask register)))
+            (set_mask core n (core.gpr from % 2 ^ Size-bits size))
+    Wp-kmov_from_gpr size is_register = Wp-bind (
+        Wp-readGpr size represents is_register refl
+          (Wp-writeMask is_mask _ _ (rw (toNat-zext, toNat_ofNat)) λ _ written. written))
+
+    pub Wp-kmov_to_gpr : {to : ℕ} {register : Gpr}
+        → IsRegister to register
+        → Gives
+            (Opmask.run (Simd.Opmask.kmov Size.b64 (MaskMove.toGpr register mask)))
+            (set_gpr core to (core.mask n % 2 ^ 64))
+    Wp-kmov_to_gpr is_register = Wp-bind (
+        Wp-readLowMask is_mask (
+          Wp-writeGprZx represents is_register _ omega (toNat_ofNat 64 (core.mask n))
+            λ _ written. written))
+
+    pub Wp-MaskOp : {a b : ℕ} {left right : KReg} (op : MaskOp)
+        → IsMask a left
+        → IsMask b right
+        → Gives
+            (Opmask.run (Simd.Opmask.binary op Size.b64 mask left right))
+            (set_mask core n (toNat (MaskOp-apply (mask_word a) (mask_word b) op)))
+    Wp-MaskOp _ is_left is_right = Wp-bind (
+        Wp-readLowMask is_left (
+          Wp-bind (
+            Wp-readLowMask is_right
+              (Wp-writeMask is_mask _ _ (toNat-zext 64 _) λ _ written. written))))
+
+    pub Wp-signsToMask : {from : ℕ} {source : VReg} (size : Size)
+        → IsEnabled env.start Encoding.evex
+        → IsVector from source
+        → Gives
+            (Opmask.run (Simd.Opmask.signsToMask size Length.v512 mask source))
+            (set_mask core n (toNat (signBits (Size-bits size) (whole_word from))))
+    Wp-signsToMask _ is_enabled is_source = Wp-bind (
+        Wp-readVec_512 represents is_enabled is_source
+          (Wp-writeMask is_mask _ _ (sym (toNat-mod _)) λ _ written. written))
+
+    pub Wp-maskToLanes : {to : ℕ} {target : VReg} (size : Size)
+        → IsVector to target
+        → let width = Size-bits size in
+          Gives
+            (Opmask.run (Simd.Opmask.maskToLanes size Length.v512 target mask))
+            (set_whole core to (toNat (ofLanes 512 width λ i. filled width (bit (mask_word n) i))))
+    Wp-maskToLanes _ is_target = Wp-bind (
+        Wp-readMask is_mask
+          (Wp-writeVec represents is_target Encoding.evex _ omega omega λ _ written. written))
+
+  pub Wp-vblendm : {to n a b : ℕ} {target left right : VReg} (size : Lane) (mask : Writemask)
+      → IsEnabled env.start Encoding.evex
+      → IsVector to target
+      → IsMask n (Writemask-reg mask)
+      → IsVector a left
+      → IsVector b right
+      → Gives
+          (SimdShuffle.run (
+            Simd.SimdShuffle.vblendm size
+              (Packed.evex Length.v512 (Masking.merge mask) target left (VecSource.reg right))))
+          (set_whole core to
+            (toNat (blendLanes (Lane-bits size) (bit (mask_word n)) (whole_word a) (whole_word b))))
+  unfolding SimdShuffle.run Packed-operands readSource inactiveLanes activeLanes activeAmong
+      Shape-lanes
+  Wp-vblendm {n} {a} {b} size _ is_enabled is_target is_mask is_left is_right = Wp-bind (
+      Wp-readVec_512 represents is_enabled is_right (
+        Wp-bind (
+          Wp-readVec_512 represents is_enabled is_left (
+            Wp-bind (Wp-bind (
+              Wp-readMask is_mask (
+                Wp-pure _ (
+                  rw
+                    (blendLanes_active (Lane-bits size) (bit (mask_word n)) (whole_word a)
+                      (whole_word b))
+                    (Wp-writeVec represents is_target Encoding.evex _ omega omega
+                      λ _ written. written)))))))))

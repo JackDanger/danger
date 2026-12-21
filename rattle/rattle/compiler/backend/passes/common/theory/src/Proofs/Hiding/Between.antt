@@ -1,0 +1,623 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the secrets of two steps make up those of the whole.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from RattleDenotation.Operations use Call, Op, on_world, plain
+from RattleLanguage.Bytes use Bytes, Range, in_range, is_inside, overwrite, range
+from RattleLanguage.MemoryOp use store
+from RattleLanguage.Proofs.Bytes use overwrite_outside
+from RattleLanguage.Value use BlockId, Byte, Provenance, to_block, uninit
+from RattleMirOptimizer.Proofs.Hiding.Extending use IsSound, same_or_not
+from RattleMirOptimizer.Proofs.Hiding.Known use
+    bytes_within, joined, joined_right, overwrite_is_known, with_block
+from RattleMirOptimizer.Proofs.Hiding.Laws use holding-other, holding-same
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Agrees, Carries, Grows, Held, IsWithin, Known, KnowsBytes, KnowsOperation, KnowsProvenance,
+    Private, Secrets, Stored, holding, knowing, read_private, recalling, replaced, replacement,
+    stored_after, stored_by
+from RattleTrees.Node use ◌⊕◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub reads_alike : (part : Range) (a b : ℕ → Byte) (address size : ℕ)
+    → is_inside (range address size) part ≡ true
+    → Agrees part a b
+    → read_private a address size ≡ read_private b address size
+reads_alike part a b address size inside same = fun_ext λ i. by_test i _ refl
+  where
+    by_test : (i : ℕ) (test : Bool)
+        → in_range (range 0 size) i ≡ test
+        → read_private a address size i ≡ read_private b address size i
+    by_test i true p = rw p (same (address + (i - 0)) (grind_qf only (p, inside)))
+    by_test _ false p = rw p refl
+
+pub nothing_written :
+    (start size : ℕ) (new old : Bytes) → size ≡ 0 → old ≡ overwrite (range start size) new old
+nothing_written start size new old p = fun_ext λ i.
+    let outside : in_range (range start size) i ≡ false = grind_qf only p in
+    sym (overwrite_outside (range start size) new old i outside)
+
+pub reads_nothing : (contents : ℕ → Byte) (address size : ℕ)
+    → size ≡ 0
+    → read_private contents address size ≡ λ _. uninit
+reads_nothing _ _ size empty =
+    fun_ext
+      λ i. let outside : in_range (range 0 size) i ≡ false = grind_qf only empty in rw outside refl
+
+abbrev target_of : Held → Option Held → ℕ → Byte
+target_of inner none = inner.target
+target_of _ (some outer) = outer.target
+
+-- What the source holds, and what the target does.
+abbrev pub across : Held → (outer : Option Held) → Held
+across inner outer = record { source = inner.source; target = target_of inner outer }
+
+abbrev pub merged : (inner outer : Option Held) → Option Held
+merged (some inner) outer = some (across inner outer)
+merged none outer = outer
+
+-- The whole recalls the store too, or it went to a block that the inner step keeps private.
+abbrev pub IsShared : (all outer inner : Secrets) → Option Stored → Type 0
+IsShared all outer inner stored =
+    (it : Stored)
+    → stored ≡ some it
+    → ((all.known.stored ≡ some it)
+        × KnowsProvenance inner.known it.provenance
+        × KnowsBytes inner.known it.contents)
+      ⊎ ((id : BlockId) × (held : Held) × (it.provenance ≡ to_block id)
+          × (outer.own id ≡ none)
+          × (inner.own id ≡ some held)
+          × Agrees it.part held.target it.contents)
+
+-- The same, for a block that the outer step keeps private.
+abbrev pub IsKept : (all : Secrets) (inner : Known) → Option Stored → Type 0
+IsKept all inner stored =
+    (it : Stored)
+    → stored ≡ some it
+    → (all.known.stored ≡ some it)
+      ⊎ ((id : BlockId) × (held : Held) × (it.provenance ≡ to_block id)
+          × (inner.has id ≡ true)
+          × (all.own id ≡ some held)
+          × Agrees it.part held.source it.contents)
+
+pub record Between (all outer inner : Secrets) : Type 0 where
+  pub meet : (id : BlockId)
+      → outer.known.has id ≡ true
+      → inner.known.has id ≡ true
+      → all.known.has id ≡ true
+  pub outer_bound :
+      (id : BlockId) → outer.known.has id ≡ true → all.own id ≡ none → all.known.has id ≡ true
+  pub inner_bound :
+      (id : BlockId) → inner.known.has id ≡ true → all.own id ≡ none → all.known.has id ≡ true
+  pub owns : (id : BlockId) → all.own id ≡ merged (inner.own id) (outer.own id)
+  pub sound : IsSound all
+  pub outer_sound : IsSound outer
+  pub inner_sound : IsSound inner
+  pub contents :
+      (id : BlockId) (it : Held) → outer.own id ≡ some it → KnowsBytes inner.known it.source
+  pub shown : (id : BlockId) (it : Held)
+      → inner.own id ≡ some it
+      → outer.own id ≡ none
+      → KnowsBytes outer.known it.target
+  pub middle : (id : BlockId) (a b : Held)
+      → outer.own id ≡ some a
+      → inner.own id ≡ some b
+      → a.source ≡ b.target
+  pub outer_stored : IsShared all outer inner outer.known.stored
+  pub inner_stored : IsKept all inner.known inner.known.stored
+
+provenance_within : (fewer more : Known)
+    → IsWithin fewer more
+    → (it : Provenance) → KnowsProvenance fewer it
+    → KnowsProvenance more it
+provenance_within _ _ within (to_block id) p = within id p
+provenance_within _ _ _ _ _ = tt
+
+in_neither :
+    (inner outer : Option Held) → merged inner outer ≡ none → (inner ≡ none) × (outer ≡ none)
+in_neither none _ p = (refl, p)
+in_neither (some it) outer p = absurd (none-ne-some (across it outer) (sym p))
+
+unless_known : (a b : Bool) → (a ≡ true → b ≡ true) → b ≡ false → a ≡ false
+unless_known false _ _ _ = refl
+unless_known true _ implies p = absurd (false≢true (sym p ∙ implies refl))
+
+mod _ (all : Secrets) (more fewer wider : Known) (within : IsWithin fewer wider)
+    (same : Carries all.known.stored more) {stored : Option Stored} where
+  still_shared : (outer inner : Secrets) (known : Known)
+      → IsShared all outer (knowing inner fewer) stored
+      → IsShared (knowing all more) (knowing outer known) (knowing inner wider) stored
+  still_shared _ _ _ shared it p = elim (shared it p) [
+    | inl (q, named, knows) ↦ inl (same it q, provenance_within fewer wider within _ named,
+        bytes_within fewer wider within it.contents knows)
+    | inr apart ↦ inr apart
+  ]
+
+  still_kept : IsKept all fewer stored → IsKept (knowing all more) wider stored
+  still_kept kept it p = elim (kept it p) [
+    | inl q ↦ inl (same it q)
+    | inr (id, held, is, has, owns, agrees) ↦ inr (id, held, is, within id has, owns, agrees)
+  ]
+
+pub kept_beside :
+    (all : Secrets) (inner : Known) (id : BlockId) (own : Private) {stored : Option Stored}
+    → ((other : BlockId) → ¬ (other ≡ id) → own other ≡ all.own other)
+    → inner.has id ≡ false
+    → IsKept all inner stored
+    → IsKept (record all { own = own }) inner stored
+kept_beside _ inner _ _ others hidden kept it p = elim (kept it p) [
+  | inl q ↦ inl q
+  | inr (other, held, is, has, owns, agrees) ↦ inr (other, held, is, has,
+      others other (λ same. false≢true (sym hidden ∙ ap inner.has (sym same) ∙ has)) ∙ owns, agrees)
+]
+
+pub stored_is_known : (known : Known) (o : (Op ⊕ Call).Operation) (it : Stored)
+    → KnowsOperation known o
+    → replacement o ≡ some (some it)
+    → KnowsProvenance known it.provenance × KnowsBytes known it.contents
+stored_is_known known (inl (on_world (plain (store pointer size _ bytes)))) it knows =
+    by_test (eqb size 0)
+  where
+    by_test : (test : Bool)
+        → cond test none (some (some (stored_by pointer size bytes))) ≡ some (some it)
+        → KnowsProvenance known it.provenance × KnowsBytes known it.contents
+    by_test true never = absurd (none-ne-some _ never)
+    by_test false p =
+        subst (λ (x : Stored). KnowsProvenance known x.provenance × KnowsBytes known x.contents)
+          (some-injective _ it (some-injective _ (some it) p)) (knows.0,
+            overwrite_is_known known (range pointer.address size) bytes (λ _. uninit) knows.1
+              λ _. tt)
+stored_is_known _ _ _ _ = λ never. absurd (cc only never)
+
+mod _ {all outer inner : Secrets} (it : Between all outer inner) where
+  pub is_free : (id : BlockId) → all.own id ≡ none → (inner.own id ≡ none) × (outer.own id ≡ none)
+  is_free id p = in_neither (inner.own id) (outer.own id) (sym (it.owns id) ∙ p)
+
+  pub is_new : (id : BlockId)
+      → all.known.has id ≡ false
+      → all.own id ≡ none
+      → (outer.known.has id ≡ false) × (inner.known.has id ≡ false)
+  is_new id p q = (unless_known _ _ (λ e. it.outer_bound id e q) p,
+      unless_known _ _ (λ e. it.inner_bound id e q) p)
+
+  pub of_inner : (id : BlockId) (held : Held)
+      → inner.own id ≡ some held
+      → all.own id ≡ some (across held (outer.own id))
+  of_inner id held p = it.owns id ∙ ap (λ x. merged x (outer.own id)) p
+
+  pub of_outer : (id : BlockId) → inner.known.has id ≡ true → all.own id ≡ outer.own id
+  of_outer id p = it.owns id ∙ ap (λ x. merged x (outer.own id)) (it.inner_sound id p)
+
+  pub of_both : (id : BlockId) (a b : Held)
+      → outer.own id ≡ some a
+      → inner.own id ≡ some b
+      → all.own id ≡ some (across b (some a))
+  of_both id a b p q = it.owns id ∙ λ i. merged (q i) (p i)
+
+  pub of_inner_alone :
+      (id : BlockId) (b : Held) → outer.own id ≡ none → inner.own id ≡ some b → all.own id ≡ some b
+  of_inner_alone id b p q = it.owns id ∙ λ i. merged (q i) (p i)
+
+  pub inner_stays : Grows inner inner.known
+  inner_stays = record { keeps = λ _ p. p; hides = it.inner_sound }
+
+  pub outer_stays : Grows outer outer.known
+  outer_stays = record { keeps = λ _ p. p; hides = it.outer_sound }
+
+  mod _ (more : Known) (grows : Grows all more) where
+    pub inner_grows :
+        (stored : Option Stored) → Grows inner (recalling stored (joined more inner.known))
+    inner_grows _ = record {
+      keeps = joined_right more inner.known;
+      hides = λ id p. by_test id (more.has id) refl p;
+    }
+      where
+        by_test : (id : BlockId) (b : Bool)
+            → more.has id ≡ b
+            → std.Bool.◌||◌ b (inner.known.has id) ≡ true
+            → inner.own id ≡ none
+        by_test id true p _ = (is_free id (grows.hides id p)).0
+        by_test id false _ q = it.inner_sound id q
+
+    pub outer_grows :
+        (stored : Option Stored) → Grows outer (recalling stored (joined more outer.known))
+    outer_grows _ = record {
+      keeps = joined_right more outer.known;
+      hides = λ id p. by_test id (more.has id) refl p;
+    }
+      where
+        by_test : (id : BlockId) (b : Bool)
+            → more.has id ≡ b
+            → std.Bool.◌||◌ b (outer.known.has id) ≡ true
+            → outer.own id ≡ none
+        by_test id true p _ = (is_free id (grows.hides id p)).1
+        by_test id false _ q = it.outer_sound id q
+
+    pub all_grown : Carries all.known.stored more → Between (knowing all more) outer inner
+    all_grown same = record {
+      meet = λ id p q. grows.keeps id (it.meet id p q);
+      outer_bound = λ id p q. grows.keeps id (it.outer_bound id p q);
+      inner_bound = λ id p q. grows.keeps id (it.inner_bound id p q);
+      owns = it.owns;
+      sound = grows.hides;
+      outer_sound = it.outer_sound;
+      inner_sound = it.inner_sound;
+      contents = it.contents;
+      shown = it.shown;
+      middle = it.middle;
+      outer_stored =
+          still_shared all more inner.known inner.known (λ _ p. p) same outer inner outer.known
+            it.outer_stored;
+      inner_stored = still_kept all more inner.known inner.known (λ _ p. p) same it.inner_stored;
+    }
+
+    pub inner_grown :
+        Carries all.known.stored more
+        → Between (knowing all more) outer (knowing inner (joined more inner.known))
+    inner_grown same = record {
+      meet = λ id p q. grind_qf only (p, q, it.meet id, grows.keeps id);
+      outer_bound = λ id p q. grows.keeps id (it.outer_bound id p q);
+      inner_bound = λ id p q. grind_qf only (p, q, it.inner_bound id, grows.keeps id);
+      owns = it.owns;
+      sound = grows.hides;
+      outer_sound = it.outer_sound;
+      inner_sound = (inner_grows none).hides;
+      contents = λ id held p.
+          bytes_within inner.known (joined more inner.known) (joined_right more inner.known)
+            held.source (it.contents id held p);
+      shown = it.shown;
+      middle = it.middle;
+      outer_stored =
+          still_shared all more inner.known (joined more inner.known)
+            (joined_right more inner.known) same outer inner outer.known it.outer_stored;
+      inner_stored =
+          still_kept all more inner.known (joined more inner.known) (joined_right more inner.known)
+            same it.inner_stored;
+    }
+
+    abbrev wider : Known
+    wider = joined more inner.known
+
+    both_recall : (a b : Option Stored)
+        → IsShared (knowing all more) outer (knowing inner wider) a
+          × IsKept (knowing all more) wider b
+        → Between
+            (knowing all more)
+            (knowing outer (recalling a (joined more outer.known)))
+            (knowing inner (recalling b wider))
+    both_recall _ _ (shared, kept) = record {
+      meet = λ id p q. grind_qf only (p, q, it.meet id, grows.keeps id);
+      outer_bound = λ id p q. grind_qf only (p, q, it.outer_bound id, grows.keeps id);
+      inner_bound = λ id p q. grind_qf only (p, q, it.inner_bound id, grows.keeps id);
+      owns = it.owns;
+      sound = grows.hides;
+      outer_sound = (outer_grows none).hides;
+      inner_sound = (inner_grows none).hides;
+      contents = λ id held p.
+          bytes_within inner.known wider (joined_right more inner.known) held.source
+            (it.contents id held p);
+      shown = λ id held p q.
+          bytes_within outer.known (joined more outer.known) (joined_right more outer.known)
+            held.target (it.shown id held p q);
+      middle = it.middle;
+      outer_stored = shared;
+      inner_stored = kept;
+    }
+
+    pub both_forget :
+        Between
+          (knowing all more)
+          (knowing outer (recalling none (joined more outer.known)))
+          (knowing inner (recalling none wider))
+    both_forget =
+        both_recall none none
+          (λ x never. absurd (none-ne-some x never), λ x never. absurd (none-ne-some x never))
+
+    pub both_keep :
+        Carries all.known.stored more
+        → Between (knowing all more) (knowing outer (joined more outer.known)) (knowing inner wider)
+    both_keep kept =
+        both_recall _ _
+          (still_shared all more inner.known wider (joined_right more inner.known) kept outer inner
+              outer.known it.outer_stored,
+            still_kept all more inner.known wider (joined_right more inner.known) kept
+              it.inner_stored)
+
+    pub both_grown : (o : (Op ⊕ Call).Operation)
+        → KnowsOperation inner.known o
+        → Carries (stored_after o all) more
+        → Between
+            (knowing all more)
+            (knowing outer (recalling (stored_after o outer) (joined more outer.known)))
+            (knowing inner (recalling (stored_after o inner) wider))
+    both_grown o knows same = both_recall _ _ (by_change (replacement o) refl same)
+      where
+        by_change : (change : Option (Option Stored))
+            → replacement o ≡ change
+            → Carries (replaced change all.known.stored) more
+            → IsShared
+                (knowing all more)
+                outer
+                (knowing inner wider)
+                (replaced change outer.known.stored)
+              × IsKept (knowing all more) wider (replaced change inner.known.stored)
+        by_change none _ kept =
+            (still_shared all more inner.known wider (joined_right more inner.known) kept outer
+                inner outer.known it.outer_stored,
+              still_kept all more inner.known wider (joined_right more inner.known) kept
+                it.inner_stored)
+        by_change (some _) is new =
+            (λ x p.
+                let named = stored_is_known inner.known o x knows (is ∙ ap some p) in
+                inl (new x p,
+                  provenance_within inner.known wider (joined_right more inner.known) _ named.0,
+                  bytes_within inner.known wider (joined_right more inner.known) x.contents
+                    named.1),
+              λ x p. inl (new x p))
+
+  pub inner_recalls : (stored : Option Stored)
+      → IsKept all inner.known stored
+      → Between all outer (knowing inner (recalling stored inner.known))
+  inner_recalls _ kept = record {
+    meet = it.meet;
+    outer_bound = it.outer_bound;
+    inner_bound = it.inner_bound;
+    owns = it.owns;
+    sound = it.sound;
+    outer_sound = it.outer_sound;
+    inner_sound = it.inner_sound;
+    contents = it.contents;
+    shown = it.shown;
+    middle = it.middle;
+    outer_stored = it.outer_stored;
+    inner_stored = kept;
+  }
+
+  pub outer_recalls_anew : (stored : Option Stored)
+      → IsShared all outer inner stored
+      → Between all (knowing outer (recalling stored outer.known)) inner
+  outer_recalls_anew _ shared = record {
+    meet = it.meet;
+    outer_bound = it.outer_bound;
+    inner_bound = it.inner_bound;
+    owns = it.owns;
+    sound = it.sound;
+    outer_sound = it.outer_sound;
+    inner_sound = it.inner_sound;
+    contents = it.contents;
+    shown = it.shown;
+    middle = it.middle;
+    outer_stored = shared;
+    inner_stored = it.inner_stored;
+  }
+
+  -- One block has changed, and the whole keeps it private.
+  pub changed_at : (id : BlockId) (held : Held) (x y z : Private)
+      → all.known.has id ≡ false
+      → x id ≡ some held
+      → ((other : BlockId)
+          → ¬ (other ≡ id)
+          → (x other ≡ all.own other) × (y other ≡ outer.own other) × (z other ≡ inner.own other))
+      → merged (z id) (y id) ≡ some held
+      → (outer.known.has id ≡ true → y id ≡ none) × (inner.known.has id ≡ true → z id ≡ none)
+      → ((a : Held) → y id ≡ some a → KnowsBytes inner.known a.source)
+      → ((b : Held) → z id ≡ some b → y id ≡ none → KnowsBytes outer.known b.target)
+      → ((a b : Held) → y id ≡ some a → z id ≡ some b → a.source ≡ b.target)
+      → IsShared all (record outer { own = y }) (record inner { own = z }) outer.known.stored
+      → IsKept (record all { own = x }) inner.known inner.known.stored
+      → Between (record all { own = x }) (record outer { own = y }) (record inner { own = z })
+  changed_at id held x y z unknown here others merges hidden contents shown middle shared kept =
+      record {
+        meet = it.meet;
+        outer_bound = λ other p q. it.outer_bound other p (was_free other q);
+        inner_bound = λ other p q. it.inner_bound other p (was_free other q);
+        owns = λ other. elim (same_or_not other id) [
+          | inl same ↦ rw same (here ∙ sym merges)
+          | inr differs ↦
+              let e = others other differs in
+              e.0 ∙ it.owns other ∙ λ i. merged (sym e.2 i) (sym e.1 i)
+        ];
+        sound = λ other p. elim (same_or_not other id) [
+          | inl same ↦ absurd (false≢true (sym unknown ∙ ap all.known.has (sym same) ∙ p))
+          | inr differs ↦ (others other differs).0 ∙ it.sound other p
+        ];
+        outer_sound = λ other p. elim (same_or_not other id) [
+          | inl same ↦ ap y same ∙ hidden.0 (ap outer.known.has (sym same) ∙ p)
+          | inr differs ↦ (others other differs).1 ∙ it.outer_sound other p
+        ];
+        inner_sound = λ other p. elim (same_or_not other id) [
+          | inl same ↦ ap z same ∙ hidden.1 (ap inner.known.has (sym same) ∙ p)
+          | inr differs ↦ (others other differs).2 ∙ it.inner_sound other p
+        ];
+        contents = λ other a p. elim (same_or_not other id) [
+          | inl same ↦ contents a (ap y (sym same) ∙ p)
+          | inr differs ↦ it.contents other a (sym (others other differs).1 ∙ p)
+        ];
+        shown = λ other b p q. elim (same_or_not other id) [
+          | inl same ↦ shown b (ap z (sym same) ∙ p) (ap y (sym same) ∙ q)
+          | inr differs ↦
+              let e = others other differs in it.shown other b (sym e.2 ∙ p) (sym e.1 ∙ q)
+        ];
+        middle = λ other a b p q. elim (same_or_not other id) [
+          | inl same ↦ middle a b (ap y (sym same) ∙ p) (ap z (sym same) ∙ q)
+          | inr differs ↦
+              let e = others other differs in it.middle other a b (sym e.1 ∙ p) (sym e.2 ∙ q)
+        ];
+        outer_stored = shared;
+        inner_stored = kept;
+      }
+    where
+      was_free : (other : BlockId) → x other ≡ none → all.own other ≡ none
+      was_free other p = elim (same_or_not other id) [
+        | inl same ↦ absurd (none-ne-some held (sym p ∙ ap x same ∙ here))
+        | inr differs ↦ sym (others other differs).0 ∙ p
+      ]
+
+  -- What the outer step recalls of a block that only the inner one hides is as it was.
+  shared_beside : (id : BlockId) (y z : Private)
+      → ((other : BlockId)
+          → ¬ (other ≡ id)
+          → (y other ≡ outer.own other) × (z other ≡ inner.own other))
+      → ((old : Held)
+          → outer.own id ≡ none
+          → inner.own id ≡ some old
+          → (new : Held) × (y id ≡ none) × (z id ≡ some new) × (new.target ≡ old.target))
+      → IsShared all (record outer { own = y }) (record inner { own = z }) outer.known.stored
+  shared_beside id y z others here stored p = elim (it.outer_stored stored p) [
+    | inl shared ↦ inl shared
+    | inr (other, old, is, free, owns, agrees) ↦ elim (same_or_not other id) [
+      | inl same ↦
+          let (new, a, b, c) =
+            here old (ap outer.own (sym same) ∙ free) (ap inner.own (sym same) ∙ owns) in
+          inr (other, new, is, ap y same ∙ a, ap z same ∙ b,
+            λ at inside. (λ i. c i at) ∙ agrees at inside)
+      | inr differs ↦
+          let e = others other differs in inr (other, old, is, e.0 ∙ free, e.1 ∙ owns, agrees)
+    ]
+  ]
+
+  mod _ (id : BlockId) (held : Held) (unknown : all.known.has id ≡ false) where
+    pub outer_holds :
+        inner.own id ≡ none
+        → outer.known.has id ≡ false
+        → KnowsBytes inner.known held.source
+        → IsKept (record all { own = holding id held all.own }) inner.known inner.known.stored
+        → Between
+            (record all { own = holding id held all.own })
+            (record outer { own = holding id held outer.own })
+            inner
+    outer_holds free hidden known =
+        let here = holding-same id held outer.own in
+        changed_at id held _ _ inner.own unknown (holding-same id held all.own)
+          (λ other differs. (holding-other id other held all.own differs,
+            holding-other id other held outer.own differs, refl))
+          (λ i. merged (free i) (here i)) (λ p. absurd (false≢true (sym hidden ∙ p)), λ _. free)
+          (λ a p.
+            subst (λ (x : Held). KnowsBytes inner.known x.source)
+              (some-injective held a (sym here ∙ p)) known)
+          (λ b p. absurd (none-ne-some b (sym free ∙ p)))
+          (λ _ b _ p. absurd (none-ne-some b (sym free ∙ p)))
+          (shared_beside id _ inner.own
+            (λ other differs. (holding-other id other held outer.own differs, refl))
+            λ old _ p. absurd (none-ne-some old (sym free ∙ p)))
+
+  pub shared_still : (id : BlockId) (new : Held) (y : Private)
+      → ((other : BlockId) → ¬ (other ≡ id) → y other ≡ outer.own other)
+      → ((old : Held)
+          → outer.own id ≡ none
+          → inner.own id ≡ some old
+          → (y id ≡ none) × (new.target ≡ old.target))
+      → IsShared all
+          (record outer { own = y })
+          (record inner { own = holding id new inner.own })
+          outer.known.stored
+  shared_still id new y others recalled =
+      shared_beside id y _
+        (λ other differs. (others other differs, holding-other id other new inner.own differs))
+        λ old p q. let r = recalled old p q in (new, r.0, holding-same id new inner.own, r.1)
+
+  -- The inner step hides the block, which now holds `new` there, `y id` in the outer step and
+  -- `held` in the whole.
+  pub inner_holds : (id : BlockId) (held new : Held) (x y : Private)
+      → all.known.has id ≡ false
+      → inner.known.has id ≡ false
+      → x id ≡ some held
+      → ((other : BlockId)
+          → ¬ (other ≡ id)
+          → (x other ≡ all.own other) × (y other ≡ outer.own other))
+      → across new (y id) ≡ held
+      → (outer.known.has id ≡ true → y id ≡ none)
+      → ((a : Held) → y id ≡ some a → KnowsBytes inner.known a.source × (a.source ≡ new.target))
+      → (y id ≡ none → KnowsBytes outer.known new.target)
+      → IsShared all
+          (record outer { own = y })
+          (record inner { own = holding id new inner.own })
+          outer.known.stored
+      → Between
+          (record all { own = x })
+          (record outer { own = y })
+          (record inner { own = holding id new inner.own })
+  inner_holds id held new x y unknown hidden here others merges free both alone shared =
+      let mine = holding-same id new inner.own in
+      let is = λ (b : Held) (p : holding id new inner.own id ≡ some b).
+        some-injective new b (sym mine ∙ p) in
+      changed_at id held x y _ unknown here
+        (λ other differs.
+          let e = others other differs in (e.0, e.1, holding-other id other new inner.own differs))
+        (ap (λ z. merged z (y id)) mine ∙ ap some merges)
+        (free, λ p. absurd (false≢true (sym hidden ∙ p))) (λ a p. (both a p).0)
+        (λ b p q. subst (λ (v : Held). KnowsBytes outer.known v.target) (is b p) (alone q))
+        (λ a b p q. (both a p).1 ∙ ap (λ (v : Held). v.target) (is b q)) shared
+        (kept_beside all inner.known id x (λ other differs. (others other differs).0) hidden
+          it.inner_stored)
+
+  mod _ (id : BlockId) (held : Held) (is_held : all.own id ≡ some held) where
+    with_it :
+        (side : Secrets) → IsSound side → side.own id ≡ none → Grows side (with_block id side.known)
+    with_it side sound free = record {
+      keeps = λ other p. grind_qf only p;
+      hides = λ other p. elim (same_or_not other id) [
+        | inl same ↦ ap side.own same ∙ free
+        | inr differs ↦ sound other (grind_qf only (p, differs))
+      ];
+    }
+
+    pub inner_may_name : inner.own id ≡ none → Grows inner (with_block id inner.known)
+    inner_may_name = with_it inner it.inner_sound
+
+    pub outer_may_name : outer.own id ≡ none → Grows outer (with_block id outer.known)
+    outer_may_name = with_it outer it.outer_sound
+
+    not_it : (other : BlockId) → all.own other ≡ none → ¬ (other ≡ id)
+    not_it other p same = none-ne-some held (sym p ∙ ap all.own same ∙ is_held)
+
+    pub inner_names :
+        inner.own id ≡ none
+        → outer.known.has id ≡ false
+        → Between all outer (knowing inner (with_block id inner.known))
+    inner_names free hidden = record {
+      meet = λ other p q. grind_qf only (p, q, hidden, it.meet other);
+      outer_bound = it.outer_bound;
+      inner_bound = λ other p q. it.inner_bound other (grind_qf only (p, not_it other q)) q;
+      owns = it.owns;
+      sound = it.sound;
+      outer_sound = it.outer_sound;
+      inner_sound = (inner_may_name free).hides;
+      contents = λ other found p.
+          bytes_within inner.known (with_block id inner.known) (inner_may_name free).keeps
+            found.source (it.contents other found p);
+      shown = it.shown;
+      middle = it.middle;
+      outer_stored =
+          still_shared all all.known inner.known (with_block id inner.known)
+            (inner_may_name free).keeps (λ _ p. p) outer inner outer.known it.outer_stored;
+      inner_stored =
+          still_kept all all.known inner.known (with_block id inner.known)
+            (inner_may_name free).keeps (λ _ p. p) it.inner_stored;
+    }
+
+    pub outer_names :
+        outer.own id ≡ none
+        → inner.known.has id ≡ false
+        → Between all (knowing outer (with_block id outer.known)) inner
+    outer_names free hidden = record {
+      meet = λ other p q. grind_qf only (p, q, hidden, it.meet other);
+      outer_bound = λ other p q. it.outer_bound other (grind_qf only (p, not_it other q)) q;
+      inner_bound = it.inner_bound;
+      owns = it.owns;
+      sound = it.sound;
+      outer_sound = (outer_may_name free).hides;
+      inner_sound = it.inner_sound;
+      contents = it.contents;
+      shown = λ other found p q.
+          bytes_within outer.known (with_block id outer.known) (outer_may_name free).keeps
+            found.target (it.shown other found p q);
+      middle = it.middle;
+      outer_stored = it.outer_stored;
+      inner_stored = it.inner_stored;
+    }

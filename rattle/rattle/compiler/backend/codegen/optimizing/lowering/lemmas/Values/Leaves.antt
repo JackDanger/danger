@@ -1,0 +1,469 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ranges that `pieces.rt` finds hold every byte that a value initializes.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Shape use Matches, at_field, field_count_of, offsets_in
+from Rattle.layout.specs.Soundness use AreSound, field_type
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.o3_rules.specs.Lemmas.Values.Covering use held_by_more, held_by_parts, held_whole
+from Rattle.o3_rules.specs.Lemmas.Values.Placing use field_ends_before
+from Rattle.o3_tracking.specs.Padding use IsHeld
+from Rattle.to_mid.specs.Internal.Code use IsStart
+from Rattle.to_mid.specs.Internal.Existing use largest_in_registers
+from Rattle.to_mid.specs.Internal.Places.Leaves use
+    AreInOrder, AreNear, ForTypes, HasField, HasVariant, HoldField, HoldFrom, HoldVariant,
+    HoldWhole, IsNextField, Span, StartsAt, excess, in_leaves, size_of
+from Rattle.to_mid.specs.Lemmas.Building.Existing use one_more_is_within, within_at
+from Rattle.to_mid.types use place-pieces-Cursor as Cursor, place-pieces-Leaf as Leaf
+from Rattle.x64_refinement.specs.Convention use type_size
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrangement use
+    field_found, field_has_layout, tag_is_inside, tag_of_shape
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use size_of_layout
+from RattleFunction.Proofs.Blocks use any_found, by_equality, by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout use shape_of
+from RattleLanguage.Layout.Rules use Extent
+use RattleLanguage.Layout.Shapes
+from RattleLanguage.Options use is_some, is_some as is_found
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
+from RattleLanguage.Proofs.Usable.Lists use map_at, map_found
+from RattleLanguage.Types use Concrete, Declarations, Environment, variants_of
+from RattleLemmas.Options use IsSome, MatchOption
+from RattleLists.Cases use is_there
+from RattleLists.Elements use at_end, at_front
+from native.Bool use ltb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length, length-append
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, Option as Maybe, none, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Lists of ranges
+
+in_front :
+    (old more : List Leaf) (i : ℕ) → in_leaves old i ≡ true → in_leaves (old ++ more) i ≡ true
+in_front [] _ _ never = absurd (cc only never)
+in_front (_ ∷ rest) more i is_in = grind_qf only (is_in, in_front rest more i)
+
+in_back :
+    (old more : List Leaf) (i : ℕ) → in_leaves more i ≡ true → in_leaves (old ++ more) i ≡ true
+in_back [] _ _ is_in = is_in
+in_back (_ ∷ rest) more i is_in = grind_qf only (in_back rest more i is_in)
+
+pub still_in : (old new : List Leaf)
+    → IsStart old new
+    → (i : ℕ) → in_leaves old i ≡ true
+    → in_leaves new i ≡ true
+still_in old _ (more, same) i is_in = rw same (in_front old more i is_in)
+
+no_longer : (old new : List Leaf) → IsStart old new → length old ≤ length new
+no_longer old _ (more, same) = omega only (ap length same, length-append old more)
+
+pub spans_last :
+    (old new : List Leaf) (leaf : Leaf) → new ≡ old ++ [ leaf ] → Span new leaf.offset leaf.size
+spans_last old _ leaf same i above below =
+    rw same (in_back old [ leaf ] i (grind_qf only (above, below)))
+
+pub spans_further : (old new : List Leaf) (leaf : Leaf) (start done more : ℕ)
+    → new ≡ old ++ [ leaf ]
+    → (leaf.offset ≡ start + done) × (more ≤ done + leaf.size)
+    → Span old start done
+    → Span new start more
+spans_further old new leaf start done _ same place before i above below =
+    by_test (ltb i (start + done))
+      (λ early. still_in old new ([ leaf ], same) i (before i above (grind_qf only early)))
+      λ late.
+        spans_last old new leaf same i (grind_qf only (late, place)) (omega only (below, place))
+
+pub starts_itself : (leaves : List Leaf) → IsStart leaves leaves
+starts_itself leaves = ([], sym (append-nil leaves))
+
+pub starts_later : (a b c : List Leaf) → IsStart a b → IsStart b c → IsStart a c
+starts_later a _ _ (first, is_b) (second, is_c) =
+    (first ++ second, is_c ∙ ap (λ it. it ++ second) is_b ∙ append_assoc a first second)
+
+pub all_nested : (leaves outermost : List Leaf)
+    → ((index i : ℕ) (it : Leaf)
+        → index < length leaves
+        → get_elem? leaves index ≡ some it
+        → in_leaves [ it ] i ≡ true
+        → in_leaves outermost i ≡ true)
+    → (i : ℕ) → in_leaves leaves i ≡ true
+    → in_leaves outermost i ≡ true
+all_nested leaves _ each i is_in =
+    let (index, it, found, inside) =
+      any_found (λ (own : Leaf). in_range (range own.offset own.size) i) leaves is_in in
+    each index i it (index_in_bounds leaves index it found) found (grind_qf only inside)
+
+pub near_with : (leaves : List Leaf) (leaf : Leaf)
+    → AreNear leaves
+    → excess leaf ≡ 0
+    → AreNear (leaves ++ [ leaf ])
+near_with leaves leaf near last =
+    omega only (one_more_is_within excess leaves leaf 0 (omega only near) (omega only last))
+
+pub near_at : (leaves : List Leaf) (index : ℕ) (other : Leaf)
+    → AreNear leaves
+    → index < length leaves
+    → excess (get_or leaves index other) ≡ 0
+near_at leaves index other near inside =
+    omega only (near, within_at excess leaves index other inside)
+
+-- The first `count` are in order, and end by `end`.
+pub record AreInOrderBelow (leaves : List Leaf) (count end : ℕ) : Type 0 where
+  pub each : (i : ℕ) (it : Leaf)
+      → i < count
+      → get_elem? leaves i ≡ some it
+      → (it.size ≤ 8) × (it.offset + it.size ≤ end)
+  pub pairs : (i j : ℕ) (a b : Leaf)
+      → j < count
+      → get_elem? leaves i ≡ some a
+      → get_elem? leaves j ≡ some b
+      → i < j
+      → a.offset + a.size ≤ b.offset
+
+one_more_in_order : (leaves : List Leaf) (count end : ℕ) (next : Leaf)
+    → get_elem? leaves count ≡ some next
+    → (end ≤ next.offset) × (next.size ≤ 8)
+    → AreInOrderBelow leaves count end
+    → AreInOrderBelow leaves (count + 1) (next.offset + next.size)
+one_more_in_order leaves count _ next is_next fits before = record {
+  each = λ i it early found.
+      by_test (ltb i count)
+        (λ earlier. omega only (before.each i it (grind_qf only earlier) found, fits))
+        λ last. rw (is_last i it early (grind_qf only last) found) (fits.1, omega only);
+  pairs = λ i j a b early is_a is_b is_before.
+      by_test (ltb j count)
+        (λ earlier. before.pairs i j a b (grind_qf only earlier) is_a is_b is_before)
+        λ last.
+          rw (is_last j b early (grind_qf only last) is_b)
+            (omega only (fits, before.each i a (omega only (early, is_before)) is_a));
+}
+  where
+    is_last :
+        (i : ℕ) (it : Leaf) → i < count + 1 → count ≤ i → get_elem? leaves i ≡ some it → it ≡ next
+    is_last i it early late found =
+        let same : i ≡ count = omega only (early, late) in
+        some-injective it next (sym found ∙ ap (get_elem? leaves) same ∙ is_next)
+
+pub all_in_order :
+    (leaves : List Leaf) (end : ℕ) → AreInOrderBelow leaves (length leaves) end → AreInOrder leaves
+all_in_order leaves _ it =
+    (λ i own found. (it.each i own (index_in_bounds leaves i own found) found).0,
+      λ i j a b is_a is_b. it.pairs i j a b (index_in_bounds leaves j b is_b) is_a is_b)
+
+pub none_in_order : (end : ℕ) → AreInOrderBelow [] 0 end
+none_in_order _ = record {
+  each = λ _ _ never. absurd (omega only never);
+  pairs = λ _ _ _ _ never. absurd (omega only never);
+}
+
+pub pushed_in_order : (leaves : List Leaf) (end : ℕ) (next : Leaf)
+    → (end ≤ next.offset) × (next.size ≤ 8)
+    → AreInOrderBelow leaves (length leaves) end
+    → AreInOrderBelow (leaves ++ [ next ]) (length (leaves ++ [ next ])) (next.offset + next.size)
+pushed_in_order leaves end next fits before =
+    let longer : length (leaves ++ [ next ]) ≡ length leaves + 1 = length-append leaves [ next ] in
+    let earlier = λ (i : ℕ) (early : i < length leaves). sym (at_front leaves [ next ] i early) in
+    rw longer (
+      one_more_in_order _ (length leaves) end next (at_end leaves next) fits (record {
+        each = λ i it early found. before.each i it early (earlier i early ∙ found);
+        pairs = λ i j a b early is_a is_b is_before.
+            before.pairs i j a b early (earlier i (omega only (early, is_before)) ∙ is_a)
+              (earlier j early ∙ is_b) is_before;
+      }))
+
+-- ## What the layouts say of a type
+
+mod _ (layouts : Layouts) (shape : ShapeId) (program : Declarations) (environment : Environment)
+    (ty : Concrete)
+    (sound : AreSound (answers_of layouts) program environment (StandsFor layouts program))
+    (stands : StandsFor layouts program shape ty) where
+  pub has_size : type_size program ty ≡ ((answers_of layouts).layout shape).size
+  has_size =
+      let (layout, has_layout, same) = sound.layout shape ty stands in
+      size_of_layout program ty layout has_layout ∙ ap (λ (it : Extent). it.size) same
+
+  mod _ (own : Shape) (is_own : Some own ≡ (answers_of layouts).get shape) where
+    abbrev IsShape : Shape → Type 0
+    IsShape it = (whole : Shapes.Shape) × (shape_of program ty ≡ some whole) × Matches it whole
+
+    has_shape : IsShape own
+    has_shape =
+        subst⁻¹ (λ found. MatchOption found (shape_of program ty ≡ none) IsShape) is_own
+          (sound.get shape ty stands)
+
+    offset_of_field : (variant index start : ℕ) (inner : Concrete)
+        → field_at program ty variant index ≡ some (start, inner)
+        → (at_field (offsets_in own.parts) variant index ≡ some start)
+          × (field_type program ty variant index ≡ some inner)
+    offset_of_field variant index start inner is_at =
+        let (whole, is_whole, matches) = has_shape in
+        let it = field_found program ty variant index (start, inner) is_at in
+        let same : it.shape ≡ whole = some-injective _ _ (sym it.has_shape ∙ is_whole) in
+        let offsets = map λ (field : Shapes.Field). field.offset in
+        let has_fields =
+          subst (λ (found : Shapes.Shape). get_elem? found.variants variant ≡ some it.fields) same
+            it.has_fields in
+        (rw (matches.offsets, map_at offsets whole.variants variant it.fields has_fields)
+            (map_at (λ (field : Shapes.Field). field.offset) it.fields index it.field it.has_field
+              ∙ ap some it.has_offset),
+          it.has_type)
+
+    field_of_offset : (variant index start : ℕ)
+        → at_field (offsets_in own.parts) variant index ≡ some start
+        → (inner : Concrete) × (field_at program ty variant index ≡ some (start, inner))
+    field_of_offset variant index start found =
+        let (whole, is_whole, matches) = has_shape in
+        let (inner, has_type, _) =
+          sound.field shape ty own variant index start stands (sym is_own) found in
+        let offsets = map λ (field : Shapes.Field). field.offset in
+        let (starts, has_starts, is_start) =
+          bind_found (get_elem? (map offsets whole.variants) variant) _
+            (rw matches.offsets at found) in
+        let (fields, has_fields, are_starts) =
+          map_found offsets whole.variants variant starts has_starts in
+        let (field, has_field, is_offset) =
+          map_found (λ (it : Shapes.Field). it.offset) fields index start
+            (ap (λ list. get_elem? list index) are_starts ∙ is_start) in
+        let (variants, has_variants, is_inner) = bind_found (variants_of program ty) _ has_type in
+        (inner, rw (is_whole, has_fields, has_field, has_variants, is_inner, is_offset) refl)
+
+-- ## The search
+
+mod _ (layouts : Layouts) (shape : ShapeId) (offset : ℕ) where
+  pub field_is_still_held : (old new : List Leaf) (variant index : ℕ)
+      → IsStart old new
+      → HoldField layouts shape offset old variant index
+      → HoldField layouts shape offset new variant index
+  field_is_still_held old new _ _ grows held few fits program environment ty is_for_x86 sound stands
+        start own is_at =
+      held_by_more program (in_leaves old) (in_leaves new) own (offset + start)
+        (still_in old new grows)
+        (held (omega only (few, no_longer old new grows)) fits program environment ty is_for_x86
+          sound stands start own is_at)
+
+  pub whole_is_still_held : (old new : List Leaf)
+      → IsStart old new
+      → HoldWhole layouts shape offset old
+      → HoldWhole layouts shape offset new
+  whole_is_still_held old new grows held few fits program environment ty is_for_x86 sound stands =
+      held_by_more program (in_leaves old) (in_leaves new) ty offset (still_in old new grows) (
+        held (omega only (few, no_longer old new grows)) fits program environment ty is_for_x86
+          sound stands)
+
+  pub held_by_span : (leaves : List Leaf) (size : ℕ)
+      → size ≡ size_of layouts shape
+      → (offset + size < 2 ^ 32 → Span leaves offset size)
+      → HoldWhole layouts shape offset leaves
+  held_by_span leaves _ is_size spans _ fits program environment ty _ sound stands =
+      held_whole program (in_leaves leaves) ty offset λ i inside.
+        spans (omega only (is_size, fits)) (offset + i) (omega only) (
+          omega only
+            (inside, is_size, fits, has_size layouts shape program environment ty sound stands))
+
+  mod _ (own : Shape) (is_own : Some own ≡ (answers_of layouts).get shape) where
+    held_past_fields : (leaves : List Leaf) (variant count index : ℕ)
+        → field_count_of (offsets_in own.parts) variant ≡ some count
+        → count ≤ index
+        → HoldField layouts shape offset leaves variant index
+    held_past_fields _ variant _ index is_count is_past _ _ program environment ty _ sound stands
+          start inner is_at =
+        let found =
+          (offset_of_field layouts shape program environment ty sound stands own is_own variant
+            index start inner is_at).0 in
+        let (starts, has_starts, is_start) =
+          bind_found (get_elem? (offsets_in own.parts) variant) _ found in
+        absurd (
+          omega only (index_in_bounds starts index start is_start, is_past,
+            some-injective _ _ (rw has_starts at is_count)))
+
+    pub held_by_variants : (tagged leaves : List Leaf) (start size : ℕ)
+        → IsStart tagged leaves
+        → (start ≡ offset + own.tag.offset) × (size ≡ own.tag.size)
+        → (start + size < 2 ^ 32 → Span tagged start size)
+        → ((variant : ℕ)
+            → variant < length (offsets_in own.parts)
+            → HoldVariant layouts shape offset leaves variant)
+        → HoldWhole layouts shape offset leaves
+    held_by_variants tagged leaves start size grows place spans each few fits program environment ty
+          is_for_x86 sound stands =
+        let (whole, is_whole, matches) =
+          has_shape layouts shape program environment ty sound stands own is_own in
+        let same = sym (tag_of_shape program is_for_x86 ty whole is_whole) ∙ sym matches.tag in
+        let inside =
+          tag_is_inside program is_for_x86 ty (ap is_some (sound.layout shape ty stands).1) in
+        let total = has_size layouts shape program environment ty sound stands in
+        held_by_parts program (in_leaves leaves) is_for_x86 ty offset whole is_whole
+          (rw same λ i is_in.
+            let ends : own.tag.offset + own.tag.size ≤ type_size program ty = rw same at inside in
+            still_in tagged leaves grows (offset + i) (
+              spans (omega only (place, ends, total, fits)) (offset + i)
+                (grind_qf only (is_in, place, ends, total, fits))
+                (grind_qf only (is_in, place, ends, total, fits))))
+          λ variant index at inner is_at.
+            let found =
+              (offset_of_field layouts shape program environment ty sound stands own is_own variant
+                index at inner is_at).0 in
+            let (starts, has_starts, _) =
+              bind_found (get_elem? (offsets_in own.parts) variant) _ found in
+            each variant (index_in_bounds (offsets_in own.parts) variant starts has_starts) index
+              few fits program environment ty is_for_x86 sound stands at inner is_at
+
+    mod _ (leaves : List Leaf) (variant index start at : ℕ)
+        (starts : StartsAt own variant index start) (is_at : at ≡ offset + start) where
+      is_start : (found : ℕ) → StartsAt own variant index found → start ≡ found
+      is_start found is_found = some-injective start found (sym starts ∙ is_found)
+
+      pub held_as_named : (field : ShapeId)
+          → Some field ≡ (answers_of layouts).field shape variant index
+          → HoldWhole layouts field at leaves
+          → HoldField layouts shape offset leaves variant index
+      held_as_named field is_field held few fits program environment ty is_for_x86 sound stands
+            found inner has_field =
+          let (has_offset, has_type) =
+            offset_of_field layouts shape program environment ty sound stands own is_own variant
+              index found inner has_field in
+          let (other, is_other, described) =
+            sound.field shape ty own variant index found stands (sym is_own) has_offset in
+          let is_described : StandsFor layouts program field inner =
+            subst (StandsFor layouts program field) (some-injective _ _ (sym is_other ∙ has_type))
+              (rw (← is_field) at described) in
+          let ends =
+            (field_has_layout program is_for_x86 ty inner variant index found
+              (ap is_some (sound.layout shape ty stands).1) has_field).1 in
+          let total = has_size layouts shape program environment ty sound stands in
+          let place : at ≡ offset + found =
+            omega only (is_at, is_start found has_offset, ends, total, fits) in
+          subst (IsHeld program (in_leaves leaves) inner) place (
+            held few
+              (omega only (place, ends, total, fits,
+                has_size layouts field program environment inner sound is_described))
+              program environment inner is_for_x86 sound is_described)
+
+      pub held_as_words : (size end : ℕ)
+          → size ≡ size_of layouts shape
+          → IsNextField own variant start size end
+          → (at + (end - start) < 2 ^ 32 → Span leaves at (end - start))
+          → HoldField layouts shape offset leaves variant index
+      held_as_words _ _ is_size is_next spans _ fits program environment ty is_for_x86 sound stands
+            found inner has_field =
+          let has_offset =
+            (offset_of_field layouts shape program environment ty sound stands own is_own variant
+              index found inner has_field).0 in
+          let has_layout = ap is_some (sound.layout shape ty stands).1 in
+          let ends =
+            (field_has_layout program is_for_x86 ty inner variant index found has_layout
+              has_field).1 in
+          let total = has_size layouts shape program environment ty sound stands in
+          let same = is_start found has_offset in
+          let reaches =
+            is_next.1 (found + type_size program inner) (omega only (ends, total, is_size, fits))
+              λ other later is_later is_after.
+                let (type, has_other) =
+                  field_of_offset layouts shape program environment ty sound stands own is_own
+                    variant other later is_later in
+                omega only (ends, total, fits,
+                  field_ends_before program ty variant index other (found, inner) (later, type)
+                    has_field has_other (omega only (is_after, same, ends, total, fits))) in
+          held_whole program (in_leaves leaves) inner (offset + found) λ i inside.
+            spans (omega only (is_at, same, fits, is_size, is_next.0)) (offset + found + i)
+              (omega only (is_at, same, ends, total, fits))
+              (omega only (is_at, same, ends, total, fits, reaches, inside))
+
+mod _ (layouts : Layouts) (at : Cursor) (leaves : List Leaf) where
+  pub held_from_field :
+      HoldField layouts at.shape at.offset leaves at.variant at.index
+      → HoldFrom layouts (record at { index = at.index + 1 }) leaves
+      → HoldFrom layouts at leaves
+  held_from_field here later fields found variant index listed place =
+      by_equality variant at.variant
+        (λ same.
+          by_equality index at.index (λ is_here. rw (same, is_here) here)
+            λ other.
+              later fields found variant index listed (omega only (place.0, place.1 same, other)))
+        λ other. later fields found variant index listed (omega only (place, other))
+
+  mod _ (own : Shape) (is_own : Some own ≡ (answers_of layouts).get at.shape) where
+    pub held_from_variant : (count : ℕ)
+        → field_count_of (offsets_in own.parts) at.variant ≡ some count
+        → count ≤ at.index
+        → HoldFrom layouts (record at { variant = at.variant + 1; index = 0 }) leaves
+        → HoldFrom layouts at leaves
+    held_from_variant count is_count is_past later fields found variant index listed place =
+        by_equality variant at.variant
+          (λ same.
+            held_past_fields layouts at.shape at.offset own is_own leaves variant count index
+              (rw same is_count) (omega only (is_past, place.1 same)))
+          λ other. later fields found variant index listed (omega only (place, other))
+
+mod _ (layouts : Layouts) (shape : ShapeId) (size : ℕ) (chosen : List Leaf) where
+  abbrev HoldAll : Type 0
+  HoldAll =
+      size ≡ ((answers_of layouts).layout shape).size
+      → size ≤ largest_in_registers
+      → ForTypes layouts shape λ program ty. IsHeld program (in_leaves chosen) ty 0
+
+  pub held_by_words : (0 + size < 2 ^ 32 → Span chosen 0 size) → HoldAll
+  held_by_words spans is_size is_small program environment ty _ sound stands =
+      held_whole program (in_leaves chosen) ty 0 λ i inside.
+        spans (omega only is_small) (0 + i) (omega only)
+          (omega only (inside, is_size, has_size layouts shape program environment ty sound stands))
+
+  pub held_by_outermost : (leaves : List Leaf)
+      → length leaves ≤ 256
+      → HoldWhole layouts shape 0 leaves
+      → ((i : ℕ) → in_leaves leaves i ≡ true → in_leaves chosen i ≡ true)
+      → HoldAll
+  held_by_outermost leaves few held nested is_size is_small program environment ty is_for_x86 sound
+        stands =
+      held_by_more program (in_leaves leaves) (in_leaves chosen) ty 0 nested
+        (held few (omega only (is_size, is_small)) program environment ty is_for_x86 sound stands)
+
+-- ## Fields that are listed
+
+pub is_answered : (found : Maybe ℕ) (listed : Option ℕ)
+    → to_maybe found ≡ listed
+    → is_some listed ≡ true
+    → IsSome found
+is_answered (Some _) _ _ _ = refl
+is_answered None _ same never = let missing = rw (← same) at never in absurd (cc only missing)
+
+pub answers : (found : Maybe ℕ) (listed : Option ℕ) (n : ℕ)
+    → to_maybe found ≡ listed
+    → found ≡ Some n
+    → listed ≡ some n
+answers _ _ _ same is = sym same ∙ ap to_maybe is
+
+mod _ (shape : Shape) (variant : ℕ) where
+  abbrev variants : List (List ℕ)
+  variants = offsets_in shape.parts
+
+  pub has_count : HasVariant shape variant → is_some (field_count_of variants variant) ≡ true
+  has_count inside = rw (get_elem?-eq-get_or variants [] inside) refl
+
+  pub has_field : (count index : ℕ)
+      → field_count_of variants variant ≡ some count
+      → index < count
+      → HasField shape variant index
+  has_field count index counted inside =
+      let (fields, found, total) = bind_found (get_elem? variants variant) _ counted in
+      let within : index < length fields = omega only (inside, some-injective _ _ total) in
+      rw (found, get_elem?-eq-get_or fields 0 within) refl
+
+  pub has_variant : (index : ℕ) → HasField shape variant index → HasVariant shape variant
+  has_variant index listed =
+      let (_, found) = is_there _ listed in
+      let (fields, is_at, _) = bind_found (get_elem? variants variant) _ found in
+      index_in_bounds variants variant fields is_at
+
+pub some_shape : (found : Maybe Shape) → is_found found ≡ true → (own : Shape) × (Some own ≡ found)
+some_shape (Some own) _ = (own, refl)
+some_shape None never = absurd (cc only never)

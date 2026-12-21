@@ -1,0 +1,584 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Loops. The author gives an invariant and a measure, which read the variables by name.
+
+mod counters;
+mod ending;
+mod given_up;
+mod hidden;
+mod in_debt;
+mod invariants;
+mod items_left;
+mod measured;
+mod ties;
+pub(crate) mod unnamed;
+mod unused;
+
+use crate::Unsupported;
+use crate::builder::{Binding, Builder, Measure, State};
+use crate::certificate::known::{Entry, NamedRecord};
+use crate::flow::broken::IsBuilt;
+use crate::flow::control::Target;
+use crate::flow::flags::Flag;
+use crate::handles::steps::{Join, Rule};
+use crate::handles::{Body, Place, Step, Variable};
+use crate::ownership::lengths::KeptLength;
+use crate::ownership::values::field_of;
+use crate::terms::expr::{Binder, Braces, Expr, count};
+use crate::terms::instances::Type;
+use crate::terms::refusals::Flaw;
+use borrowck::Atom;
+use counters::{Counter, IS_BETWEEN};
+use items_left::{IS_FINITE, ItemsLeft};
+use std::sync::Arc;
+use types::{Access, Head, Scalar};
+
+pub(crate) struct Loop<'a> {
+    name: String,
+    label: u32,
+    pub(crate) head: State<'a>,
+    before: NamedRecord<'a>,
+    entry: Entry<'a>,
+    changed: Vec<Place<'a>>,
+    built: Vec<IsBuilt<'a>>,
+    kept: Vec<KeptLength<'a>>,
+    counter: Option<Counter<'a>>,
+    invariant: Clause<'a>,
+    measure: Option<Clause<'a>>,
+}
+
+/// It isn't derived, so that a proof sees one call and not each field's drop.
+impl<'a> Drop for Loop<'a> {
+    fn drop(&mut self);
+}
+
+/// A function that the author gives, and the variables that it reads.
+#[derive(Drop)]
+struct Clause<'a> {
+    function: Expr<'a>,
+    /// As they were when it was declared.
+    variables: Vec<(String, Binding<'a>)>,
+    flags: Vec<(String, Place<'a>)>,
+    /// The structs whose hidden fields it reads.
+    opened: Vec<(String, Place<'a>)>,
+    initial: Vec<(Binder<'a>, Expr<'a>)>,
+    /// For a measure that reads a type with a parameter.
+    settled: Option<Settled<'a>>,
+    /// What the author may give in place of that.
+    bound: Option<Expr<'a>>,
+    /// For the measure of a `for` that the author gives none.
+    items_left: Option<ItemsLeft<'a>>,
+}
+
+/// A measure as a function of the ends and the models, and the author's proof that the ends don't matter.
+#[derive(Clone, Copy)]
+struct Settled<'a> {
+    size: Expr<'a>,
+    proof: Expr<'a>,
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn begin_loop(
+        &mut self,
+        body: Body<'a>,
+        join: &Join<'a>,
+        name: &str,
+    ) -> Result<Arc<Loop<'a>>, Unsupported> {
+        self.note_unused_at(join);
+        self.retire_for_head(join)?;
+        self.open_for_head(join)?;
+        self.name_unset_values(join);
+        let by_hand = self.changed_by_hand(body);
+        let lost = self.lost_at_head(&self.changed_places(join, &by_hand));
+        self.restore_before_cut(&lost)?;
+        self.prepare_for_head(join)?;
+        let is_measured = self.has_measure(name);
+        if is_measured {
+            self.note_measured_parameters();
+        }
+        let (x, label, record, outside) = (
+            self.exprs,
+            self.new_label(),
+            self.record_now(),
+            self.state.copy(),
+        );
+        let before = self.name_record(&record, &format!("at-{name}-init"));
+        self.weaken_flags(body, join);
+        self.forget_matched_in(body);
+        let (stated, changed) = (self.head_state(join)?, self.changed_places(join, &by_hand));
+
+        let slices = self.changed_elements(join, &by_hand);
+        let has_io = self.does_io() && self.calls_any_with_io(body);
+        let entry = self.begin_join_entry(&before, name, &changed, &slices, has_io);
+        self.debts_at_head(entry, body, is_measured);
+        let ways = [outside.copy()];
+        let built = self.name_lost_fields(entry, &ways);
+        let kept = self.keep_lengths(entry, &slices, &ways);
+        let invariant = self.declare_invariant(name, &outside);
+        let measure = match self.measure_by_items(name, body) {
+            None if is_measured => Some(self.declare_measure(name, join)),
+            by_items => by_items,
+        };
+        self.keep_finite(entry, &measure);
+        let counter = self.keep_between(entry, body, &outside);
+        let claim = if self.has_trivial_invariants() {
+            x.library("Trivial")
+        } else {
+            self.invariant_now(&invariant)
+        };
+        self.add_part(entry, "invariant", claim, x.unit());
+        let at_head = self.measure_now(&measure);
+        self.state.measures.push(at_head);
+
+        let record = self.record_now();
+        let known = self.restate(&record);
+        let cut = self.head_cut(known, &measure);
+        let turn = self.begin_lemma(label, cut);
+        x.fill(
+            outside.rest.steps,
+            x.call("loop", &[stated, x.number(label.number), turn.steps]),
+        );
+        x.fill(outside.rest.lemmas, turn.lemma);
+
+        let it = Arc::new(Loop {
+            name: String::from(name),
+            label: label.number,
+            head: self.resume(outside),
+            before,
+            entry,
+            changed,
+            built,
+            kept,
+            counter,
+            invariant,
+            measure,
+        });
+        self.hold_as_at(&it.head, name, "init");
+        self.enter_first_turn(&it)?;
+
+        self.resume(it.head.copy());
+        self.note_new_facts(name, &self.places_at_head(&it))?;
+        self.walk.targets.push(Target::Loop(it.clone()));
+        Ok(it)
+    }
+
+    fn enter_first_turn(&mut self, it: &Loop<'a>) -> Result<(), Unsupported> {
+        let finite = self.show_finite(it);
+        let witness = self.known_at_head(it, "init", finite, self.starts_between(it))?;
+        let mut first = self.measure_now(&it.measure);
+        if let Some(measure) = &mut first
+            && let Some(clause) = &it.measure
+            && let Some(bound) = clause.bound
+        {
+            measure.is_size = match self.starts_finite(it, finite) {
+                Some(proof) => proof,
+                None => self.show_bounded(&it.name, measure.term, bound),
+            };
+        }
+        let arrives = self.arrive_at_head(it, witness, first);
+        self.conclude(arrives);
+        Ok(())
+    }
+
+    pub(crate) fn end_loop(&mut self, it: &Loop<'a>) -> Result<(), Unsupported> {
+        self.walk.targets.pop();
+        if self.walk.is_reachable {
+            self.go_again(it, None)?;
+        }
+        Ok(())
+    }
+
+    /// With a depth, it is an `exit`.
+    pub(crate) fn go_again(
+        &mut self,
+        it: &Loop<'a>,
+        depth: Option<u32>,
+    ) -> Result<(), Unsupported> {
+        let mut lost = Vec::new();
+        for place in &self.state.broken {
+            if !self.is_broken_in(&it.head, *place) && self.is_lost_by_change(*place) {
+                lost.push(*place);
+            }
+        }
+        self.restore_before_cut(&lost)?;
+        self.retire_for_next_turn(&it.head)?;
+        self.open_around(&it.head.broken)?;
+        self.guard_like(&it.head)?;
+        self.hold_as_at(&it.head, &it.name, "preserved");
+        let between = self.stays_between(it);
+        self.jump("to_head", it.label, it.head.measures.len(), depth);
+        let (x, old) = (self.exprs, self.state.measures.pop().flatten());
+        let finite = self.show_finite(it);
+        let witness = self.known_at_head(it, "preserved", finite, between)?;
+
+        let (next, falls) = match (old, self.measure_now(&it.measure)) {
+            (Some(old), Some(new)) => {
+                let position = self.asked.goals.len();
+                let (next, falls) = self.show_smaller(&it.name, old, new);
+                self.answer_smaller(it, position, old);
+                (Some(next), falls)
+            }
+            (None, None) => {
+                let never = self.need_not_end(&it.name, x.the("is_total"));
+                (None, x.call("from_never", &[never]))
+            }
+            _ => (None, self.no_term(Flaw::NoTarget)),
+        };
+        let arrives = self.arrive_at_head(it, witness, next);
+        self.conclude(x.pair(arrives, x.function(&["is_total"], falls)));
+        Ok(())
+    }
+
+    pub(crate) fn has_trivial_invariants(&self) -> bool {
+        let with_body = match self.future {
+            Some(future) => future.items.poll,
+            None => self.own,
+        };
+        !self.has_given() && (!with_body.summary().may_be_total || self.has_only_for_loops())
+    }
+
+    fn arrive_at_head(
+        &mut self,
+        it: &Loop<'a>,
+        witness: Expr<'a>,
+        measure: Option<Measure<'a>>,
+    ) -> Expr<'a> {
+        self.state.measures.push(measure);
+        let arrives = self.arrival(&it.head, witness);
+        self.state.measures.pop();
+        arrives
+    }
+
+    /// Asks for the invariant, and gives a value of the head's record.
+    fn known_at_head(
+        &mut self,
+        it: &Loop<'a>,
+        goal: &str,
+        finite: Option<Expr<'a>>,
+        between: Option<Expr<'a>>,
+    ) -> Result<Expr<'a>, Unsupported> {
+        for place in &it.changed {
+            self.rebuild_around(*place);
+        }
+        let holds = if self.has_trivial_invariants() {
+            self.exprs.unit()
+        } else {
+            self.answer(
+                &format!("{}-{goal}", it.name),
+                self.invariant_now(&it.invariant),
+            )
+        };
+        let mut facts = self.show_built(&it.built)?;
+        facts.extend_from_slice(&self.show_lengths(&it.kept)?);
+        if let Some(proof) = finite {
+            facts.push((self.exprs.common(IS_FINITE), proof));
+        }
+        if let Some(proof) = between {
+            facts.push((self.exprs.common(IS_BETWEEN), proof));
+        }
+        facts.push((self.exprs.common("invariant"), holds));
+        Ok(self.join_witness(&it.before, it.entry, &facts))
+    }
+
+    /// With a bound, its `is_size` is still to be shown.
+    fn measure_now(&mut self, measure: &Option<Clause<'a>>) -> Option<Measure<'a>> {
+        let Some(clause) = measure else {
+            return None;
+        };
+        if let Some(it) = self.iterators_measure(clause) {
+            return Some(it);
+        }
+
+        let (x, mut models) = (self.exprs, Vec::new());
+        let mut fields = vec![(x.common("args"), x.the("arguments"))];
+        for (field, declared) in &clause.variables {
+            let model = self.binding(declared.variable).value.model;
+            fields.push((x.common(field), model));
+            models.push(model);
+        }
+        let (values, decoded) = (
+            self.measured_now(clause),
+            self.measured_from(clause, &models),
+        );
+        let (now, size) = (
+            self.measure_of(clause, &values, None),
+            self.measure_of(clause, &decoded, Some(x.the("arguments")))
+                .term,
+        );
+        let (checked, is_same) = match clause.settled {
+            Some(it) => {
+                let ends = x.fresh("ends");
+                let models = [x.record(Braces::Value, &fields)];
+                let at_ends = x.apply(
+                    x.apply(it.size, &[x.the("declarations"), x.bound(ends)]),
+                    &models,
+                );
+                (
+                    x.call("at_no_ends", &[x.lambda(ends, at_ends)]),
+                    x.apply(
+                        x.apply(it.proof, &[x.the("declarations"), x.ends()]),
+                        &models,
+                    ),
+                )
+            }
+            None => (size, x.refl()),
+        };
+        let is_size = x.call(
+            "measured",
+            &[size, now.term, checked, x.along(now.path), is_same],
+        );
+        Some(Measure {
+            term: now.term,
+            has_suspended: None,
+            bound: clause.bound,
+            is_size: x.call("turn_begins", &[is_size]),
+        })
+    }
+
+    fn head_cut(&mut self, known: Expr<'a>, measure: &Option<Clause<'a>>) -> Expr<'a> {
+        let (x, Some(clause)) = (self.exprs, measure) else {
+            return self.exprs.call("a_cut", &[known]);
+        };
+        if let Some(bound) = clause.bound {
+            return x.call("a_countdown", &[known, bound]);
+        }
+
+        let (mut numbers, mut models) = (Vec::new(), Vec::new());
+        for (_, it) in &clause.variables {
+            let position = x.number(count(models.len()));
+            numbers.push(self.local(it.variable));
+            models.push(x.call("measured_model", &[x.the("measured"), position]));
+        }
+        let values = self.measured_from(clause, &models);
+        let size = x.call(
+            "at_no_ends",
+            &[x.function(
+                &["ends"],
+                self.measure_of(clause, &values, Some(x.the("arguments")))
+                    .term,
+            )],
+        );
+        x.call(
+            "a_head",
+            &[known, x.list(&numbers), x.function(&["measured"], size)],
+        )
+    }
+
+    // The head's context
+
+    /// A variable that only a later turn sets needs some value for the invariant to start from.
+    fn name_unset_values(&mut self, head: &Join<'a>) {
+        let mut variables = self.state.variables.clone();
+        for it in &mut variables {
+            if !it.has_value && head.has(it.variable) {
+                let name = self.place_name(self.function.places().of(it.variable));
+                let entry = self.begin_entry(&format!("unset-{name}"));
+                it.value = self.add_unknown(entry, "", &it.ty, it.value.model);
+                it.has_value = true;
+            }
+        }
+        self.state.variables = variables;
+    }
+
+    /// Forgets the variables that the head lacks, and gives the others their types there.
+    fn fit_to_head(&mut self, context: &Join<'a>, alive: &[Expr<'a>]) {
+        let mut kept = Vec::new();
+        for it in &self.state.variables.clone() {
+            if self.is_in_local(it.variable) && !context.has_value(it.variable) {
+                self.forget(it.variable);
+                continue;
+            }
+
+            if !context.has(it.variable) {
+                self.note_moved(self.function.places().of(it.variable));
+            }
+
+            // The context has no lifetime for a part that is only dropped.
+            let mut regions = Vec::new();
+            for own in &self.lifetimes_in(&it.ty) {
+                regions.push(match context.lifetime(it.variable, regions.len()) {
+                    Some(lifetime) => self.region(lifetime),
+                    None => *own,
+                });
+            }
+            let ty = if regions == self.lifetimes_in(&it.ty) {
+                it.ty.clone()
+            } else {
+                self.variable_type(it.variable, &regions)
+            };
+
+            // One that the head lacks keeps its keys, so that it is emptied when one of them begins again.
+            let ty = if context.has(it.variable) {
+                self.retire_ended(it.variable, &ty, alive)
+            } else {
+                ty
+            };
+            kept.push(Binding {
+                ty,
+                has_value: it.has_value && context.has(it.variable),
+                ..*it
+            });
+        }
+        self.state.variables = kept;
+    }
+
+    /// As the checker's `State`. It also fits the variables to it.
+    fn head_state(&mut self, context: &Join<'a>) -> Result<Expr<'a>, Unsupported> {
+        let (x, mut alive, mut variables) = (self.exprs, Vec::new(), Vec::new());
+        let mut locals = context.alive().to_vec();
+        locals.sort_by_key(|local| local.index());
+        while let Some(local) = locals.pop() {
+            alive.push(self.key(Some(Atom::Local(local))));
+        }
+
+        self.fit_to_head(context, &alive);
+        for it in self.state.variables.clone().iter().rev() {
+            let case = self.tied_case(it.variable, context)?;
+            variables.push(x.pair(
+                self.local(it.variable),
+                x.call(
+                    "binding",
+                    &[
+                        self.kind_of_variable(it.variable, &it.ty),
+                        x.truth(!self.is_in_local(it.variable)),
+                        x.list(&[case]),
+                    ],
+                ),
+            ));
+        }
+
+        for flag in self.all_flags() {
+            let owner = self.function.places().root(flag.place);
+            if self.state.binding(owner).is_some() {
+                let (ty, case) = (
+                    self.scalar_type(Scalar::Bool),
+                    x.call("a_case", &[x.list(&[]), x.library("clean")]),
+                );
+                variables.push(x.pair(
+                    flag.local,
+                    x.call(
+                        "binding",
+                        &[self.kind(&ty), x.truth(false), x.list(&[case])],
+                    ),
+                ));
+            }
+        }
+        if let Some(rest) = self.resources.hands.current_rest
+            && self.has_the_body()
+        {
+            variables.push(self.rest_binding(rest));
+        }
+        if self.does_io() {
+            variables.push(self.trace_binding());
+        }
+        if self.takes_locks() {
+            variables.push(self.debts_binding());
+        }
+        let state = self.with_residents(self.with_guards(x.call(
+            "state",
+            &[x.list(&alive), x.list(&variables)],
+        )));
+        Ok(self.with_receiver(state))
+    }
+
+    fn loans(
+        &mut self,
+        variable: Variable<'a>,
+        context: &Join<'a>,
+        flags: &[(Flag<'a>, bool)],
+    ) -> Result<Expr<'a>, Unsupported> {
+        let x = self.exprs;
+        let mut loans = if context.has(variable) {
+            x.library("clean")
+        } else {
+            x.library("moved_out")
+        };
+        for (part, state) in context.may_be() {
+            let change = match *state {
+                _ if part.variable != variable => continue,
+                derivation::State::Lent(Access::Shared, local) => x.call(
+                    "shared_with",
+                    &[self.key(local.map(Atom::Local))],
+                ),
+                derivation::State::Lent(Access::Unique | Access::Pinned, local) => x.call(
+                    "lent_with",
+                    &[self.key(local.map(Atom::Local))],
+                ),
+                derivation::State::NeedsDrop
+                | derivation::State::InvariantBroken
+                | derivation::State::Pinned => continue,
+                derivation::State::Moved => {
+                    loans = self.with_given_up(part.place, flags, loans);
+                    continue;
+                }
+                _ => self.unsupported("this kind of loan at a loop's head")?,
+            };
+            let change = if part.is_elements {
+                x.call("on_contents", &[x.call("on_referent", &[change])])
+            } else {
+                change
+            };
+            loans = x.apply(self.from_root(part.place, change), &[loans]);
+        }
+        Ok(loans)
+    }
+
+    /// Turns a change of a place's loans into one of its variable's.
+    pub(crate) fn from_root(&self, mut place: Place<'a>, mut change: Expr<'a>) -> Expr<'a> {
+        let x = self.exprs;
+        while let Some((parent, step)) = self.function.places().split(place) {
+            change = match field_of(step) {
+                Some((variant, index)) => x.call(
+                    "on_field",
+                    &[x.number(variant), x.number(index), change],
+                ),
+                None if self.is_receiver(parent) || self.is_pinning(parent) => change,
+                None if self.head_of(parent) == Head::Array => x.call("on_elements", &[change]),
+                None if step != Step::Deref => x.call(
+                    "on_contents",
+                    &[x.call("on_referent", &[x.call("on_elements", &[change])])],
+                ),
+                None if self.is_in_memory(parent) => x.call(
+                    "on_contents",
+                    &[x.call("on_referent", &[change])],
+                ),
+                None => x.call("on_referent", &[change]),
+            };
+            place = parent;
+        }
+        change
+    }
+
+    /// A statement that is proved by hand gives back whole variables, so it may change any part of these.
+    fn changed_by_hand(&self, body: Body<'a>) -> Vec<Variable<'a>> {
+        let mut variables = Vec::new();
+        for step in self.derivation.steps() {
+            if let Rule::ByHand(Some(after)) = step.rule()
+                && body.points().contains(&step.point())
+            {
+                for part in after.changed() {
+                    variables.push(part.variable);
+                }
+            }
+        }
+        variables
+    }
+
+    fn changed_places(&self, join: &Join<'a>, by_hand: &[Variable<'a>]) -> Vec<Place<'a>> {
+        let mut changed = Vec::new();
+        for part in join.changed() {
+            if matches!(self.state.binding(part.variable), Some(it) if it.has_value) {
+                let place = if by_hand.contains(&part.variable) {
+                    self.function.places().of(part.variable)
+                } else {
+                    self.named_at_head(part.place)
+                };
+                if !changed.contains(&place) {
+                    changed.push(place);
+                }
+            }
+        }
+        changed
+    }
+}

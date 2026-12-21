@@ -1,0 +1,592 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The readings of a node, given its children's. `src/form.rt` lists each form's children.
+from Prim.Native.Nat use ◌-◌
+from Rattle.base.specs.Text use Text
+from Rattle.syntax.specs.Ast use
+    Access, Ast, Modifiers, Sort, no_modifiers, path_from, to_many, to_maybe
+from Rattle.syntax.specs.Input use Input, joined
+from Rattle.syntax.specs.Internal.Roles use all_fit, is_sound, is_sound_as
+unfoldable pub from Rattle.syntax.specs.Internal.Roles use child, is_literal, is_present, same_form
+from Rattle.syntax.specs.Internal.Tree use
+    Of, Role, Shape, Tree, ast_in, form_in, input_in, kind_in, list_in, text_in
+from Rattle.syntax.specs.Lookahead use same_kind
+from Rattle.syntax.types use
+    Bang, DotDot, DotDotEq, End, Lifetime, Star, Underscore, form-Form as Form,
+    token-TokenKind as TokenKind
+from RattleLanguage.Options use is_some
+from RattleLemmas.Tests use if◌then◌else◌
+from native.List use drop, length
+from std.Bool use false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, map, none as None, some as Some
+
+abbrev pub read : Tree → (shape : Shape) → Of shape
+read tree (Shape.syntax sort) = ast_in tree sort
+read tree Shape.text = text_in tree
+read tree Shape.input = input_in tree
+read tree Shape.kind = kind_in tree
+read tree Shape.flag = is_present tree
+read tree (Shape.option inner) = if is_present tree then Some (read tree inner) else None
+read tree (Shape.list inner) = list_in tree inner
+
+abbrev pub read_all : List Tree → (shape : Shape) → List (Of shape)
+read_all [] shape = []
+read_all (first ∷ rest) shape = read first shape ∷ read_all rest shape
+
+abbrev pub maybe_in : Tree → (sort : Sort) → Ast (Sort.maybe sort)
+maybe_in tree sort = to_maybe (read tree (Shape.option (Shape.syntax sort)))
+
+abbrev pub many_in : Tree → (sort : Sort) → Ast (Sort.many sort)
+many_in tree sort = to_many (list_in tree (Shape.syntax sort))
+
+abbrev pub maybe_many_in : Tree → (sort : Sort) → Ast (Sort.maybe (Sort.many sort))
+maybe_many_in tree sort =
+    to_maybe (map to_many (read tree (Shape.option (Shape.list (Shape.syntax sort)))))
+
+abbrev pub access_in : (pin mutable : Tree) → Access
+access_in pin mutable = record { is_pinned = is_present pin; is_mutable = is_present mutable }
+
+abbrev pub modifiers_in : List Tree → Modifiers
+modifiers_in children = record {
+  is_final = is_present (child children 2);
+  is_const = is_present (child children 3);
+  is_async = is_present (child children 4);
+  is_unsafe = is_present (child children 5);
+  word = read (child children 6) (Shape.option Shape.text);
+}
+
+abbrev pub Reading : Sort → Type 0
+Reading sort = Form → TokenKind → Text → (children : List Tree) → Ast sort
+
+abbrev pub as_segment : Reading Sort.segment
+as_segment Form.Token kind text children = Ast.plain_segment text Ast.nil
+as_segment Form.Segment kind text children =
+    Ast.plain_segment (read (child children 0) Shape.text)
+      (many_in (child children 1) Sort.argument)
+as_segment Form.FnSegment kind text children =
+    Ast.fn_segment (read (child children 0) Shape.text) (many_in (child children 1) Sort.type)
+      (maybe_in (child children 2) Sort.type)
+as_segment Form.LevelFnSegment kind text children =
+    Ast.level_fn_segment (read (child children 0) Shape.text)
+      (many_in (child children 1) Sort.argument) (many_in (child children 2) Sort.type)
+      (maybe_in (child children 3) Sort.type)
+as_segment _ kind text children = Ast.malformed
+
+abbrev pub qualifier_in : Form → List Tree → Option (Ast Sort.qualifier)
+qualifier_in form children =
+    if same_form form Form.Path && same_form (form_in (child children 0)) Form.Qualifier
+    then Some (ast_in (child children 0) Sort.qualifier)
+    else None
+
+abbrev pub segments_in : Form → TokenKind → Text → List Tree → List (Ast Sort.segment)
+segments_in form kind text children =
+    let parts = read_all children (Shape.syntax Sort.segment) in
+    if not (same_form form Form.Path) then [ as_segment form kind text children ]
+    else if is_some (qualifier_in form children) then drop 1 parts
+    else parts
+
+abbrev pub as_path : Reading Sort.path
+as_path form kind text children =
+    path_from (qualifier_in form children) (segments_in form kind text children)
+
+abbrev pub as_type : Reading Sort.type
+as_type Form.ReferenceType kind text children =
+    Ast.reference_type (read (child children 0) (Shape.option Shape.text))
+      (access_in (child children 1) (child children 2)) (ast_in (child children 3) Sort.type)
+as_type Form.PointerType kind text children =
+    Ast.pointer_type (is_present (child children 0)) (ast_in (child children 1) Sort.type)
+as_type Form.SliceType kind text children = Ast.slice_type (ast_in (child children 0) Sort.type)
+as_type Form.ArrayType kind text children =
+    Ast.array_type (ast_in (child children 0) Sort.type) (ast_in (child children 1) Sort.argument)
+as_type Form.TupleType kind text children =
+    Ast.tuple_type (to_many (read_all children (Shape.syntax Sort.type)))
+as_type Form.FnType kind text children =
+    Ast.fn_type (read (child children 0) (Shape.list Shape.text)) (is_present (child children 1))
+      (read (child children 2) (Shape.option Shape.text)) (many_in (child children 3) Sort.argument)
+      (many_in (child children 4) Sort.type) (maybe_in (child children 5) Sort.type)
+as_type Form.DynType kind text children = Ast.dyn_type (many_in (child children 0) Sort.bound)
+as_type Form.ImplType kind text children = Ast.impl_type (many_in (child children 0) Sort.bound)
+as_type Form.MacroType kind text children =
+    Ast.macro_type (ast_in (child children 0) Sort.path) (read (child children 1) Shape.input)
+as_type form kind text children =
+    if same_kind kind Bang then Ast.never_type
+    else if same_kind kind Underscore then Ast.inferred_type
+    else Ast.named_type (as_path form kind text children)
+
+abbrev pub as_argument : Reading Sort.argument
+as_argument Form.AssociatedType kind text children =
+    Ast.associated_type (read (child children 0) Shape.text) (ast_in (child children 1) Sort.type)
+as_argument Form.AssociatedBound kind text children =
+    Ast.associated_bound (ast_in (child children 0) Sort.type)
+      (many_in (child children 1) Sort.bound)
+as_argument Form.GenericAssociatedType kind text children =
+    Ast.generic_associated_type (ast_in (child children 0) Sort.type)
+      (ast_in (child children 1) Sort.type)
+as_argument Form.ConstArgument kind text children =
+    Ast.const_argument (ast_in (child children 0) Sort.expr)
+as_argument form kind text children =
+    if same_kind kind Lifetime then Ast.lifetime_argument text
+    else if is_literal kind then Ast.literal_argument text
+    else Ast.type_argument (as_type form kind text children)
+
+abbrev pub as_bound : Reading Sort.bound
+as_bound Form.UseBound kind text children = Ast.use_bound (read_all children Shape.text)
+as_bound Form.TraitBound kind text children =
+    Ast.trait_bound (is_present (child children 0))
+      (read (child children 1) (Shape.list Shape.text)) (ast_in (child children 2) Sort.path)
+as_bound _ kind text children = Ast.lifetime_bound text
+
+abbrev pub as_pat : Reading Sort.pat
+as_pat Form.Binding kind text children =
+    Ast.binding (is_present (child children 0)) (access_in (child children 1) (child children 2))
+      (read (child children 3) Shape.text)
+as_pat Form.AtPattern kind text children =
+    Ast.at_pattern (ast_in (child children 0) Sort.pat) (ast_in (child children 1) Sort.pat)
+as_pat Form.LiteralPattern kind text children =
+    Ast.literal_pattern (is_present (child children 0)) (read (child children 1) Shape.text)
+as_pat Form.RangePattern kind text children =
+    Ast.range_pattern (maybe_in (child children 0) Sort.pat)
+      (same_kind (kind_in (child children 1)) DotDotEq) (maybe_in (child children 2) Sort.pat)
+as_pat Form.ReferencePattern kind text children =
+    Ast.reference_pattern (is_present (child children 0)) (ast_in (child children 1) Sort.pat)
+as_pat Form.TuplePattern kind text children =
+    Ast.tuple_pattern (to_many (read_all children (Shape.syntax Sort.pat)))
+as_pat Form.SlicePattern kind text children =
+    Ast.slice_pattern (to_many (read_all children (Shape.syntax Sort.pat)))
+as_pat Form.OrPattern kind text children =
+    Ast.or_pattern (to_many (read_all children (Shape.syntax Sort.pat)))
+as_pat Form.VariantPattern kind text children =
+    Ast.variant_pattern (ast_in (child children 0) Sort.path) (many_in (child children 1) Sort.pat)
+as_pat Form.StructPattern kind text children =
+    Ast.struct_pattern (ast_in (child children 0) Sort.path)
+      (many_in (child children 1) Sort.field_pat) (is_present (child children 2))
+as_pat Form.MacroPattern kind text children =
+    Ast.macro_pattern (ast_in (child children 0) Sort.path) (read (child children 1) Shape.input)
+as_pat form kind text children =
+    if same_kind kind Underscore then Ast.wildcard
+    else if same_kind kind DotDot then Ast.rest_pattern
+    else Ast.path_pattern (as_path form kind text children)
+
+abbrev pub as_field_pat : Reading Sort.field_pat
+as_field_pat Form.FieldPattern kind text children =
+    Ast.field_pattern (read (child children 0) Shape.text) (ast_in (child children 1) Sort.pat)
+as_field_pat form kind text children =
+    Ast.field_pattern (read (child children 3) Shape.text) (as_pat form kind text children)
+
+abbrev pub as_expr : Reading Sort.expr
+as_expr Form.Unary kind text children =
+    Ast.unary (kind_in (child children 0)) (ast_in (child children 1) Sort.expr)
+as_expr Form.Borrow kind text children =
+    Ast.borrow (access_in (child children 0) (child children 1))
+      (ast_in (child children 2) Sort.expr)
+as_expr Form.RawBorrow kind text children =
+    Ast.raw_borrow (is_present (child children 0)) (ast_in (child children 1) Sort.expr)
+as_expr Form.Binary kind text children =
+    Ast.binary (ast_in (child children 0) Sort.expr) (kind_in (child children 1))
+      (ast_in (child children 2) Sort.expr)
+as_expr Form.Range kind text children =
+    Ast.range (maybe_in (child children 0) Sort.expr)
+      (same_kind (kind_in (child children 1)) DotDotEq) (maybe_in (child children 2) Sort.expr)
+as_expr Form.Cast kind text children =
+    Ast.cast (ast_in (child children 0) Sort.expr) (ast_in (child children 1) Sort.type)
+as_expr Form.Call kind text children =
+    Ast.call (ast_in (child children 0) Sort.expr) (many_in (child children 1) Sort.expr)
+as_expr Form.MethodCall kind text children =
+    Ast.method_call (ast_in (child children 0) Sort.expr) (ast_in (child children 1) Sort.segment)
+      (many_in (child children 2) Sort.expr)
+as_expr Form.FieldAccess kind text children =
+    Ast.field (ast_in (child children 0) Sort.expr) (read (child children 1) Shape.text)
+as_expr Form.Index kind text children =
+    Ast.index (ast_in (child children 0) Sort.expr) (ast_in (child children 1) Sort.expr)
+as_expr Form.Try kind text children = Ast.try (ast_in (child children 0) Sort.expr)
+as_expr Form.Await kind text children = Ast.await (ast_in (child children 0) Sort.expr)
+as_expr Form.StructLiteral kind text children =
+    Ast.struct (ast_in (child children 0) Sort.path) (many_in (child children 1) Sort.field_expr)
+      (maybe_in (child children 2) Sort.expr)
+as_expr Form.Tuple kind text children =
+    Ast.tuple (to_many (read_all children (Shape.syntax Sort.expr)))
+as_expr Form.Array kind text children =
+    Ast.array (to_many (read_all children (Shape.syntax Sort.expr)))
+as_expr Form.Repeat kind text children =
+    Ast.repeat (ast_in (child children 0) Sort.expr) (ast_in (child children 1) Sort.expr)
+as_expr Form.Closure kind text children =
+    Ast.closure (is_present (child children 0)) (many_in (child children 1) Sort.parameter)
+      (maybe_in (child children 2) Sort.type) (many_in (child children 3) Sort.clause)
+      (ast_in (child children 4) Sort.expr)
+as_expr Form.Macro kind text children =
+    Ast.macro (ast_in (child children 0) Sort.path) (read (child children 1) Shape.input)
+as_expr Form.GhostMacro kind text children =
+    Ast.ghost_macro (ast_in (child children 0) Sort.path) (read (child children 1) Shape.text)
+as_expr Form.Load kind text children =
+    Ast.load_expr (read (child children 0) (Shape.list Shape.text)) (ast_in (child children 1) Sort.expr)
+      (maybe_in (child children 2) Sort.expr)
+as_expr Form.Update kind text children =
+    Ast.update_expr (read (child children 0) Shape.text)
+      (read (child children 1) (Shape.list Shape.text)) (ast_in (child children 2) Sort.expr)
+as_expr Form.Cas kind text children =
+    Ast.cas_expr (read (child children 0) Shape.text)
+      (read (child children 1) (Shape.list Shape.text)) (ast_in (child children 2) Sort.expr)
+      (ast_in (child children 3) Sort.expr) (ast_in (child children 4) Sort.expr)
+as_expr Form.Fence kind text children = Ast.fence_expr (read (child children 0) Shape.text)
+as_expr Form.Send kind text children =
+    Ast.send_expr (ast_in (child children 0) Sort.expr) (ast_in (child children 1) Sort.expr)
+as_expr Form.Goto kind text children = Ast.goto_expr (read (child children 0) Shape.text)
+as_expr Form.Label kind text children = Ast.label_expr (read (child children 0) Shape.text)
+as_expr Form.Start kind text children =
+    Ast.start_expr (read (child children 0) Shape.text) (maybe_in (child children 1) Sort.expr)
+as_expr Form.Lock kind text children =
+    Ast.lock_expr (read (child children 0) Shape.text) (ast_in (child children 1) Sort.expr)
+      (maybe_in (child children 2) Sort.expr) (many_in (child children 3) Sort.statement)
+as_expr Form.Choose kind text children = Ast.choose (many_in (child children 0) Sort.arm)
+as_expr Form.AuxBlock kind text children = Ast.aux_block (many_in (child children 0) Sort.statement)
+as_expr Form.Receive kind text children = Ast.receive (many_in (child children 0) Sort.declaration)
+as_expr Form.AuxLet kind text children =
+    Ast.aux_let (ast_in (child children 0) Sort.pat) (maybe_in (child children 1) Sort.type)
+      (ast_in (child children 2) Sort.expr)
+as_expr Form.Quantifier kind text children =
+    Ast.quantifier (read (child children 0) Shape.text) (read (child children 1) Shape.text)
+      (ast_in (child children 2) Sort.expr) (many_in (child children 3) Sort.statement)
+as_expr Form.Let kind text children =
+    Ast.let_test (ast_in (child children 0) Sort.pat) (ast_in (child children 1) Sort.expr)
+as_expr Form.Return kind text children = Ast.return (maybe_in (child children 0) Sort.expr)
+as_expr Form.Break kind text children =
+    Ast.break (read (child children 0) (Shape.option Shape.text))
+      (maybe_in (child children 1) Sort.expr)
+as_expr Form.Continue kind text children =
+    Ast.continue (read (child children 0) (Shape.option Shape.text))
+as_expr Form.Block kind text children =
+    Ast.block (to_many (read_all children (Shape.syntax Sort.statement)))
+as_expr Form.Labeled kind text children =
+    Ast.labeled (read (child children 0) (Shape.option Shape.text))
+      (many_in (child children 1) Sort.statement)
+as_expr Form.ConstBlock kind text children =
+    Ast.const_block (many_in (child children 0) Sort.statement)
+as_expr Form.Unsafe kind text children = Ast.unsafe (many_in (child children 0) Sort.statement)
+as_expr Form.Async kind text children =
+    Ast.async (is_present (child children 0)) (many_in (child children 1) Sort.clause)
+      (many_in (child children 2) Sort.statement)
+as_expr Form.AsyncClosure kind text children =
+    Ast.async_closure (ast_in (child children 0) Sort.expr)
+as_expr Form.DoFinally kind text children =
+    Ast.do_finally (many_in (child children 0) Sort.statement)
+      (many_in (child children 1) Sort.statement)
+as_expr Form.If kind text children =
+    Ast.if_else (ast_in (child children 0) Sort.expr) (many_in (child children 1) Sort.statement)
+      (maybe_in (child children 2) Sort.expr)
+as_expr Form.Match kind text children =
+    Ast.match (ast_in (child children 0) Sort.expr) (many_in (child children 1) Sort.arm)
+as_expr Form.Loop kind text children =
+    Ast.loop (read (child children 0) (Shape.option Shape.text))
+      (many_in (child children 1) Sort.statement)
+as_expr Form.While kind text children =
+    Ast.while (read (child children 0) (Shape.option Shape.text))
+      (ast_in (child children 1) Sort.expr) (many_in (child children 2) Sort.statement)
+as_expr Form.For kind text children =
+    Ast.for (read (child children 0) (Shape.option Shape.text)) (ast_in (child children 1) Sort.pat)
+      (ast_in (child children 2) Sort.expr) (many_in (child children 3) Sort.statement)
+as_expr form kind text children =
+    if is_literal kind then Ast.literal text else Ast.named (as_path form kind text children)
+
+abbrev pub as_field_expr : Reading Sort.field_expr
+as_field_expr Form.FieldValue kind text children =
+    Ast.field_value (read (child children 0) Shape.text) (ast_in (child children 1) Sort.expr)
+as_field_expr form kind text children = Ast.field_value text (as_expr form kind text children)
+
+abbrev pub as_arm : Reading Sort.arm
+as_arm _ kind text children =
+    Ast.match_arm (ast_in (child children 0) Sort.pat) (maybe_in (child children 1) Sort.expr)
+      (ast_in (child children 2) Sort.expr)
+
+abbrev pub as_parameter : Reading Sort.parameter
+as_parameter Form.Receiver kind text children =
+    Ast.receiver (read (child children 0) (Shape.option Shape.text))
+      (access_in (child children 1) (child children 2)) (read (child children 3) Shape.text)
+as_parameter _ kind text children =
+    Ast.pattern_parameter (ast_in (child children 0) Sort.pat)
+      (maybe_in (child children 1) Sort.type)
+
+abbrev pub as_clause : Reading Sort.clause
+as_clause _ kind text children =
+    Ast.contract_clause (read (child children 0) Shape.text) (is_present (child children 1))
+      (read (child children 2) (Shape.option Shape.text)) (read (child children 3) Shape.text)
+
+abbrev pub as_statement : Reading Sort.statement
+as_statement Form.LetStatement kind text children =
+    Ast.let_statement (ast_in (child children 0) Sort.pat) (maybe_in (child children 1) Sort.type)
+      (maybe_in (child children 2) Sort.expr) (maybe_many_in (child children 3) Sort.statement)
+as_statement Form.ItemStatement kind text children =
+    Ast.item_statement (read (child children 0) Shape.input)
+as_statement Form.Statement kind text children =
+    Ast.evaluate (ast_in (child children 0) Sort.expr) true
+as_statement form kind text children = Ast.evaluate (as_expr form kind text children) false
+
+abbrev pub as_qualifier : Reading Sort.qualifier
+as_qualifier _ kind text children =
+    Ast.as_trait (ast_in (child children 0) Sort.type) (maybe_in (child children 1) Sort.path)
+
+abbrev pub as_attribute : Reading Sort.attribute
+as_attribute _ kind text children =
+    Ast.attribute_named (is_present (child children 0)) (read (child children 1) Shape.text)
+      (maybe_in (child children 2) Sort.expr) (many_in (child children 3) Sort.expr)
+
+abbrev pub as_generic : Reading Sort.generic
+as_generic Form.LifetimeParameter kind text children =
+    Ast.lifetime_parameter (many_in (child children 0) Sort.attribute)
+      (read (child children 1) Shape.text) (many_in (child children 2) Sort.bound)
+as_generic Form.ConstParameter kind text children =
+    Ast.const_parameter (many_in (child children 0) Sort.attribute)
+      (read (child children 1) Shape.text) (ast_in (child children 2) Sort.type)
+      (maybe_in (child children 3) Sort.argument)
+as_generic Form.LevelParameter kind text children =
+    Ast.level_parameter (many_in (child children 0) Sort.attribute)
+      (read (child children 1) Shape.text)
+as_generic _ kind text children =
+    Ast.type_parameter (many_in (child children 0) Sort.attribute)
+      (read (child children 1) Shape.text) (many_in (child children 2) Sort.bound)
+      (maybe_in (child children 3) Sort.type)
+
+abbrev pub as_predicate : Reading Sort.predicate
+as_predicate Form.Logic kind text children = Ast.logic_level (read (child children 0) Shape.text)
+as_predicate Form.LevelBound kind text children =
+    Ast.level_bound (read (child children 0) Shape.text) (ast_in (child children 1) Sort.expr)
+as_predicate _ kind text children =
+    Ast.bounded (read (child children 0) (Shape.list Shape.text))
+      (ast_in (child children 1) Sort.argument) (many_in (child children 2) Sort.bound)
+
+abbrev pub as_visibility : Reading Sort.visibility
+as_visibility Form.Absent kind text children = Ast.private
+as_visibility Form.Restricted kind text children =
+    Ast.restricted (ast_in (child children 1) Sort.path)
+as_visibility _ kind text children = Ast.public
+
+abbrev pub as_field_def : Reading Sort.field_def
+as_field_def Form.GhostField kind text children =
+    Ast.ghost_field (many_in (child children 0) Sort.attribute)
+      (ast_in (child children 1) Sort.visibility) (read (child children 2) Shape.text)
+      (read (child children 3) Shape.text)
+as_field_def _ kind text children =
+    Ast.real_field (many_in (child children 0) Sort.attribute)
+      (ast_in (child children 1) Sort.visibility) (is_present (child children 2))
+      (read (child children 3) (Shape.option Shape.text)) (ast_in (child children 4) Sort.type)
+
+abbrev pub as_fields : Reading Sort.fields
+as_fields Form.TupleFields kind text children =
+    Ast.tuple_fields (to_many (read_all children (Shape.syntax Sort.field_def)))
+as_fields Form.NamedFields kind text children =
+    Ast.named_fields (to_many (read_all children (Shape.syntax Sort.field_def)))
+as_fields _ kind text children = Ast.no_fields
+
+abbrev pub as_variant : Reading Sort.variant
+as_variant _ kind text children =
+    Ast.variant_named (many_in (child children 0) Sort.attribute)
+      (read (child children 1) Shape.text) (ast_in (child children 2) Sort.fields)
+      (maybe_in (child children 3) Sort.expr)
+
+abbrev pub as_import : Reading Sort.import
+as_import Form.ImportAs kind text children =
+    Ast.import_name (read (child children 0) Shape.text)
+      (read (child children 1) (Shape.option Shape.text))
+as_import Form.ImportPath kind text children =
+    Ast.import_within (read (child children 0) Shape.text) (ast_in (child children 1) Sort.import)
+as_import Form.ImportGroup kind text children =
+    Ast.import_group (to_many (read_all children (Shape.syntax Sort.import)))
+as_import _ kind text children =
+    if same_kind kind Star then Ast.import_all else Ast.import_name text None
+
+abbrev pub as_declaration : Reading Sort.declaration
+as_declaration Form.Function kind text children =
+    Ast.function_item (read (child children 0) (Shape.option Shape.text))
+      (read (child children 1) Shape.text) (many_in (child children 2) Sort.generic)
+      (many_in (child children 3) Sort.parameter) (maybe_in (child children 4) Sort.type)
+      (many_in (child children 5) Sort.predicate) (many_in (child children 6) Sort.clause)
+      (read (child children 7) (Shape.option Shape.input))
+as_declaration Form.TupleStruct kind text children =
+    Ast.struct_item (read (child children 0) Shape.text) (many_in (child children 1) Sort.generic)
+      (many_in (child children 3) Sort.predicate) (ast_in (child children 2) Sort.fields)
+as_declaration Form.Struct kind text children =
+    Ast.struct_item (read (child children 0) Shape.text) (many_in (child children 1) Sort.generic)
+      (many_in (child children 2) Sort.predicate) (ast_in (child children 3) Sort.fields)
+as_declaration Form.Enum kind text children =
+    Ast.enum_item (read (child children 0) Shape.text) (many_in (child children 1) Sort.generic)
+      (many_in (child children 2) Sort.predicate) (many_in (child children 3) Sort.variant)
+as_declaration Form.Trait kind text children =
+    Ast.trait_item (read (child children 0) Shape.text) (many_in (child children 1) Sort.generic)
+      (many_in (child children 2) Sort.bound) (many_in (child children 3) Sort.predicate)
+      (many_in (child children 4) Sort.item)
+as_declaration Form.TypeAlias kind text children =
+    Ast.type_alias (read (child children 0) Shape.text) (many_in (child children 1) Sort.generic)
+      (many_in (child children 2) Sort.bound) (many_in (child children 3) Sort.predicate)
+      (maybe_in (child children 4) Sort.type) (many_in (child children 5) Sort.predicate)
+as_declaration Form.Const kind text children =
+    Ast.const_item (read (child children 0) Shape.text) (ast_in (child children 1) Sort.type)
+      (maybe_in (child children 2) Sort.expr)
+as_declaration Form.Shared kind text children =
+    Ast.shared_item (read (child children 0) Shape.text) (ast_in (child children 1) Sort.type)
+      (maybe_in (child children 2) Sort.expr) (maybe_in (child children 3) Sort.expr)
+as_declaration Form.Aux kind text children =
+    Ast.aux_item (read (child children 0) Shape.text) (ast_in (child children 1) Sort.type)
+      (maybe_in (child children 2) Sort.expr)
+as_declaration Form.Param kind text children =
+    Ast.param_item (read (child children 0) Shape.text) (ast_in (child children 1) Sort.type)
+      (maybe_in (child children 2) Sort.expr)
+as_declaration Form.VariantFlag kind text children =
+    Ast.variant_flag (read (child children 0) Shape.text)
+as_declaration Form.Invariant kind text children =
+    Ast.invariant_item (read (child children 0) Shape.text) (ast_in (child children 1) Sort.expr)
+as_declaration Form.Transition kind text children =
+    Ast.transition_item (read (child children 0) Shape.text) (ast_in (child children 1) Sort.expr)
+as_declaration Form.Proc kind text children =
+    Ast.process_item (read (child children 0) Shape.text)
+      (read (child children 1) (Shape.option Shape.text)) (maybe_in (child children 2) Sort.expr)
+      (read (child children 3) (Shape.list Shape.text)) (maybe_in (child children 4) Sort.type)
+      (maybe_in (child children 5) Sort.type) (read (child children 6) (Shape.list Shape.text))
+      (many_in (child children 7) Sort.clause) (read (child children 8) Shape.input)
+as_declaration Form.Property kind text children =
+    Ast.property_item (read (child children 0) Shape.text)
+      (read (child children 1) (Shape.option Shape.text)) (maybe_in (child children 2) Sort.expr)
+      (read (child children 3) (Shape.list Shape.text)) (ast_in (child children 4) Sort.expr)
+      (maybe_in (child children 5) Sort.expr)
+as_declaration Form.Fair kind text children =
+    Ast.fair_item (read (child children 0) Shape.text) (read (child children 1) Shape.text)
+      (maybe_in (child children 2) Sort.expr) (read (child children 3) (Shape.option Shape.text))
+as_declaration Form.Refines kind text children =
+    Ast.refines_item (read (child children 0) Shape.text)
+      (many_in (child children 1) Sort.field_expr)
+as_declaration Form.Model kind text children =
+    Ast.model_item (read (child children 0) (Shape.option Shape.text))
+      (many_in (child children 1) Sort.field_expr) (many_in (child children 2) Sort.expr)
+as_declaration Form.Machine kind text children =
+    Ast.machine_item (read (child children 0) Shape.text)
+      (read (child children 1) (Shape.option Shape.text)) (maybe_in (child children 2) Sort.expr)
+      (read (child children 3) (Shape.list Shape.text)) (maybe_in (child children 4) Sort.type)
+      (maybe_in (child children 5) Sort.type) (read (child children 6) (Shape.list Shape.text))
+      (many_in (child children 7) Sort.declaration)
+as_declaration Form.StateVar kind text children =
+    Ast.state_var (read (child children 0) Shape.text) (ast_in (child children 1) Sort.type)
+      (maybe_in (child children 2) Sort.expr)
+as_declaration Form.State kind text children =
+    Ast.state_item (read (child children 0) (Shape.list Shape.text))
+      (read (child children 1) Shape.text) (many_in (child children 2) Sort.declaration)
+as_declaration Form.Entry kind text children = Ast.entry_item (read (child children 0) Shape.input)
+as_declaration Form.Handler kind text children =
+    Ast.handler_item (ast_in (child children 0) Sort.pat)
+      (read (child children 1) (Shape.option Shape.text)) (maybe_in (child children 2) Sort.expr)
+      (many_in (child children 3) Sort.clause) (read (child children 4) Shape.input)
+as_declaration Form.Defer kind text children = Ast.defer_item (ast_in (child children 0) Sort.pat)
+as_declaration Form.Timeout kind text children =
+    Ast.timeout_item (maybe_in (child children 0) Sort.expr) (read (child children 1) Shape.input)
+as_declaration Form.Spec kind text children =
+    Ast.spec_item (read (child children 0) Shape.text) (many_in (child children 1) Sort.declaration)
+as_declaration Form.Action kind text children =
+    Ast.action_item (read (child children 0) (Shape.list Shape.text))
+      (read (child children 1) Shape.text) (many_in (child children 2) Sort.field_expr)
+      (maybe_in (child children 3) Sort.expr) (read (child children 4) Shape.input)
+as_declaration Form.Monitor kind text children =
+    Ast.monitor_item (read (child children 0) Shape.text) (ast_in (child children 1) Sort.type)
+      (many_in (child children 2) Sort.declaration)
+as_declaration Form.ReceiveArm kind text children =
+    Ast.receive_arm (ast_in (child children 0) Sort.pat) (read (child children 1) (Shape.option Shape.text))
+      (maybe_in (child children 2) Sort.expr) (many_in (child children 3) Sort.statement)
+as_declaration Form.ReceiveTimeout kind text children =
+    Ast.receive_timeout (maybe_in (child children 0) Sort.expr)
+      (many_in (child children 1) Sort.statement)
+as_declaration Form.Expect kind text children =
+    Ast.expect_item (read (child children 0) (Shape.list Shape.text))
+      (read (child children 1) (Shape.option Shape.text)) (read (child children 2) Shape.text)
+      (read (child children 3) (Shape.option Shape.text))
+as_declaration Form.Static kind text children =
+    Ast.static_item (is_present (child children 0)) (read (child children 1) Shape.text)
+      (ast_in (child children 2) Sort.type) (maybe_in (child children 3) Sort.expr)
+as_declaration Form.Module kind text children =
+    Ast.module_item (read (child children 0) Shape.text)
+      (maybe_many_in (child children 1) Sort.item)
+as_declaration Form.Ghost kind text children =
+    Ast.ghost_item (read (child children 0) Shape.text)
+      (read (child children 1) (Shape.option Shape.text))
+      (read (child children 2) (Shape.option Shape.text))
+as_declaration Form.Use kind text children = Ast.use_item (ast_in (child children 0) Sort.import)
+as_declaration Form.Impl kind text children =
+    Ast.impl_item (many_in (child children 0) Sort.generic)
+      (read (child children 1) (Shape.option Shape.kind))
+      (if is_present (child children 3)
+        then Ast.some (ast_in (child children 2) Sort.path)
+        else Ast.none)
+      (if is_present (child children 3)
+        then ast_in (child children 3) Sort.type
+        else ast_in (child children 2) Sort.type)
+      (read (child children 4) (Shape.option Shape.text))
+      (many_in (child children 5) Sort.predicate) (many_in (child children 6) Sort.item)
+as_declaration Form.GhostUse kind text children =
+    Ast.ghost_use (read (child children 0) Shape.text)
+as_declaration Form.ExternCrate kind text children =
+    Ast.extern_crate (read (child children 0) Shape.text)
+      (read (child children 1) (Shape.option Shape.text))
+as_declaration Form.Extern kind text children =
+    Ast.extern_block (read (child children 0) Shape.text) (many_in (child children 1) Sort.item)
+as_declaration Form.Attribute kind text children =
+    Ast.inner_attribute (as_attribute Form.Attribute kind text children)
+as_declaration Form.MacroItem kind text children =
+    Ast.macro_item (ast_in (child children 0) Sort.path) (read (child children 1) Shape.input)
+as_declaration Form.MacroRules kind text children =
+    Ast.macro_rules (read (child children 0) Shape.text) (read (child children 1) Shape.input)
+as_declaration _ kind text children = Ast.malformed
+
+abbrev pub as_item : Reading Sort.item
+as_item form kind text children =
+    if same_form form Form.Item
+    then Ast.declared (many_in (child children 0) Sort.attribute)
+        (ast_in (child children 1) Sort.visibility) (modifiers_in children)
+        (ast_in (child children 7) Sort.declaration)
+    else Ast.declared Ast.nil Ast.private no_modifiers (as_declaration form kind text children)
+
+abbrev pub reading : (sort : Sort) → Reading sort
+reading Sort.path = as_path
+reading Sort.segment = as_segment
+reading Sort.argument = as_argument
+reading Sort.type = as_type
+reading Sort.bound = as_bound
+reading Sort.pat = as_pat
+reading Sort.field_pat = as_field_pat
+reading Sort.expr = as_expr
+reading Sort.field_expr = as_field_expr
+reading Sort.arm = as_arm
+reading Sort.parameter = as_parameter
+reading Sort.clause = as_clause
+reading Sort.statement = as_statement
+reading Sort.qualifier = as_qualifier
+reading Sort.attribute = as_attribute
+reading Sort.generic = as_generic
+reading Sort.predicate = as_predicate
+reading Sort.visibility = as_visibility
+reading Sort.field_def = as_field_def
+reading Sort.fields = as_fields
+reading Sort.variant = as_variant
+reading Sort.import = as_import
+reading Sort.declaration = as_declaration
+reading Sort.item = as_item
+reading _ = λ _ _ _ _. Ast.malformed
+
+abbrev pub any_tree : Form → TokenKind → Text → Input → (children : List Tree) → Tree
+any_tree form kind text input children =
+    Tree.readings form kind text input (λ sort. reading sort form kind text children)
+      (read_all children) (same_form form Form.Absent)
+      (λ _.
+        (same_form form Form.Token || is_sound form kind text children)
+        && all_fit children Role.whole)
+      (λ sort. is_sound_as sort form kind text children) (all_fit children)
+
+abbrev pub make_tree : Form → TokenKind → Text → (children : List Tree) → Tree
+make_tree form kind text = any_tree form kind text []
+
+unfoldable pub leaf_of : Form → TokenKind → Input → Tree
+unfolding joined
+leaf_of form kind input = any_tree form kind (joined input) input []
+
+unfoldable pub parent : Form → (children : List Tree) → Tree
+parent form = make_tree form End []
+
+unfoldable pub last_tree : List Tree → Tree
+last_tree all = child all (length all - 1)

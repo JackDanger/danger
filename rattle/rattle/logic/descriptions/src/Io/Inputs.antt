@@ -1,0 +1,114 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What every thread owns of the three statics that hold the program's inputs.
+
+mod Inputs {𝓁} where
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from RattleDescriptions.Io.Launched use started_in
+from RattleDescriptions.Io.Started use started_with
+from RattleDescriptions.Use {𝓁} use Use, a_static, ownership
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Types use Concrete, array_of, scalar
+from RattleLanguage.Value use Pointer, Value, Values, aggregate, no_provenance, ptr, to_values
+from RattleLinuxInputs.Inputs use Inputs, input_bounds_id, input_bytes, terminated
+from RattleOwnership.Builtin {𝓁} use freadable
+from RattleOwnership.Formula {𝓁} use Definition, Formula, ◌⋆◌
+from RattleOwnership.Formula.Binders use fobservation, fsome
+from RattleOwnership.Formula.Forms {𝓁} use ffalse
+from RattleOwnership.Model use nil
+from RattleOwnership.Name {𝓁} use Name, item, nothing
+from RattleTriples.Locations use offset_by
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub each_value : {A : Type 0} → (A → Value) → List A → Values
+each_value value items = to_values (map value items)
+
+abbrev pub array_from : {A : Type 0} (element : Concrete) → (A → Value) → List A → Value
+array_from element value items =
+    aggregate (array_of element (length items)) 0 (each_value value items)
+
+abbrev pub byte_value : ℕ → Value
+byte_value n = Value.int u8 (pos n)
+
+abbrev pub AreStrings : Inputs → Type 0
+AreStrings inputs =
+    all (all λ byte. ltb 0 byte && ltb byte 256) (inputs.arguments ++ inputs.environment) ≡ true
+
+abbrev pub bytes_type : Inputs → Concrete
+bytes_type inputs = array_of (scalar (Ty.int u8)) (length (input_bytes inputs))
+
+abbrev pub bytes_value : Inputs → Value
+bytes_value inputs = array_from (scalar (Ty.int u8)) byte_value (input_bytes inputs)
+
+-- Where each string starts. `none` stands for the null that ends the list.
+abbrev pub offsets_from : (offset : ℕ) → List (List ℕ) → List (Option ℕ)
+offsets_from _ [] = [ none ]
+offsets_from offset (string ∷ rest) = some offset ∷ offsets_from (offset + length string + 1) rest
+
+abbrev pub argv_offsets : Inputs → List (Option ℕ)
+argv_offsets inputs = offsets_from 0 inputs.arguments
+
+abbrev pub envp_offsets : Inputs → List (Option ℕ)
+envp_offsets inputs = offsets_from (length (terminated inputs.arguments)) inputs.environment
+
+abbrev pub input_offsets : Inputs → List (Option ℕ)
+input_offsets inputs = argv_offsets inputs ++ envp_offsets inputs
+
+abbrev pub string_pointer : (start : Pointer) → Option ℕ → Pointer
+string_pointer start (some offset) = offset_by start offset
+string_pointer _ none = record { address = 0; provenance = no_provenance }
+
+abbrev pub pointers_type : Inputs → Concrete
+pointers_type inputs = array_of (scalar Ty.raw_pointer) (length (input_offsets inputs))
+
+abbrev pub pointers_value : Inputs → (start : Pointer) → Value
+pointers_value inputs start =
+    array_from (scalar Ty.raw_pointer) (λ (it : Option ℕ). ptr (string_pointer start it))
+      (input_offsets inputs)
+
+-- Each bound is an offset into the bytes, or else into the list of pointers.
+abbrev pub input_bounds : Inputs → List (Bool × ℕ)
+input_bounds inputs = [
+  (true, 0),
+  (true, length (terminated inputs.arguments)),
+  (true, length (input_bytes inputs)),
+  (false, 0),
+  (false, 8 * length (argv_offsets inputs)),
+  (false, 8 * length (input_offsets inputs)),
+]
+
+abbrev pub bound_value : (start list : Pointer) → Bool × ℕ → Value
+bound_value start list bound = ptr (offset_by (cond bound.0 start list) bound.1)
+
+abbrev pub bounds_type : Concrete
+bounds_type = array_of (scalar Ty.non_null) 6
+
+abbrev pub bounds_value : Inputs → (start list : Pointer) → Value
+bounds_value inputs start list =
+    array_from (scalar Ty.non_null) (bound_value start list) (input_bounds inputs)
+
+abbrev pub finputs : Pointer → Formula
+finputs p = fsome ((inputs : Inputs) × Pointer × Pointer × AreStrings inputs) λ z.
+    fobservation (λ π. started_in π ≡ started_with z.0)
+    ⋆ freadable bounds_type [] p (bounds_value z.0 z.1 z.2)
+    ⋆ freadable (bytes_type z.0) [] z.1 (bytes_value z.0)
+    ⋆ freadable (pointers_type z.0) [] z.2 (pointers_value z.0 z.1)
+
+abbrev pub inputs_type : Name → Definition
+inputs_type _ = record { owned = λ _ _. ffalse; lent = λ _ _. finputs; pinned = none }
+
+abbrev pub InputBounds : Name
+InputBounds = item (scalar Ty.unit) input_bounds_id nothing
+
+-- What a function uses if it takes their address.
+abbrev pub input_uses : List Use
+input_uses =
+    [ ownership input_bounds_id λ _. inputs_type, a_static input_bounds_id (λ _. InputBounds) nil ]

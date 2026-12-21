@@ -1,0 +1,469 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR of a body returns what the body is folded to, or leaves the rest to what follows it.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.body.specs.Checking use is_body, is_statement
+from Rattle.body.specs.Lowering use
+    enter, enter_all, flags, flags_of, in_order, is_owning_borrow, lower_body, lower_statement,
+    mir_ty, plain, set_flags, single, ◌+++◌
+from Rattle.body.specs.Moves use empties, fills as is_filled
+from Rattle.body.specs.Syntax use
+    Body, Declaration, Home, Place, Statement, Variable, assign, call, drop, in_frame, in_local,
+    inside, note, on_stack, return, root_of, scope, seq, skip, statements, write
+use Rattle.body.specs.Types
+from Rattle.lower.specs.Internal.Statics.Folds use Folds, Held, Returns, Steps, emptied, held_by
+from Rattle.lower.specs.Lemmas.Folding.Blocks use
+    Changes, Kept, after_allocate, after_free, kept_by_change
+from Rattle.lower.specs.Lemmas.Folding.Ending use done_first, same_done
+from Rattle.lower.specs.Lemmas.Folding.Flags use IsFull, clears, fills, narrowed
+from Rattle.lower.specs.Lemmas.Folding.States use
+    Agrees, IsSlot, Stage, Stands, at, context, held_after_set, watch, with_freed, with_slot,
+    without_value
+from Rattle.lower.specs.Lemmas.Folding.Steps use
+    IsJoined, free_operand, gets_full, stays_full, steps
+from Rattle.lower.specs.Lemmas.Folding.Trees use
+    Before, Claim, Runs, acting, acts_on, acts_with_layout, after_found, at_once, by_action,
+    if_found, in_turn, runs_both, runs_less, runs_nothing, runs_on, runs_one, weaker
+from Rattle.lower.specs.Lemmas.Folding.Values use lowered, reads_operand
+from RattleDenotation.Context use concrete, type_layout
+from RattleDenotation.Denotation use Flow, exiting, normally, returning, write as write_local
+from RattleDenotation.Expressions use Locals, read, update
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use any, bind
+from RattleLanguage.Proofs.Options use All, bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Constant
+from RattleLanguage.Value use Pointer, ptr, uninit
+from RattleLists.Cases use both_true, by_test, none_or_some, not_none, same_some
+from RattleLists.Elements use at_other
+from RattleMemory.Memory use Memory, deallocate, is_stack, new_block, pointer_into, stack
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append, set
+from std.Bool use cond, false, false≢true, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+in_parts : {A : Type 0} (P : A → Type 0) (front back : List A)
+    → All P (front ++ back)
+    → All P front × All P back
+in_parts _ [] _ all = (tt, all)
+in_parts P (_ ∷ rest) back all =
+    let later = in_parts P rest back all.1 in ((all.0, later.0), later.1)
+
+pub first_in_order : (first : Option Mir.Body) (rest : List (Option Mir.Body)) (whole : Mir.Body)
+    → in_order (first ∷ rest) ≡ some whole
+    → (a : Mir.Body) × (b : Mir.Body) × (first ≡ some a)
+      × (in_order rest ≡ some b)
+      × (a +++ b ≡ whole)
+first_in_order first rest _ is =
+    let (a, has_a, more) = bind_found first _ is in
+    let (b, has_b, same) = bind_found (in_order rest) _ more in (a, b, has_a, has_b, same_some same)
+
+-- ## Entering a scope
+
+is_emptied : (held : Held) (x y : Variable)
+    → (x ≡ y) ⊎ (held_by held y ≡ none)
+    → held_by (set held x none) y ≡ none
+is_emptied held x y why = elim (none_or_some (held_by (set held x none) y)) [
+  | inl empty ↦ empty
+  | inr (it, holds) ↦ elim (held_after_set held x y none it holds) [
+    | inl (_, never) ↦ absurd (not_none never)
+    | inr (differs, was) ↦ elim why [
+      | inl same ↦ absurd (differs (sym same))
+      | inr empty ↦ absurd (not_none (sym empty ∙ was))
+    ]
+  ]
+]
+
+stays_empty : (xs : List Variable) (held : Held) (y : Variable)
+    → held_by held y ≡ none
+    → held_by (emptied held xs) y ≡ none
+stays_empty [] _ _ empty = empty
+stays_empty (x ∷ rest) held y empty = stays_empty rest _ y (is_emptied held x y (inr empty))
+
+are_emptied : (xs : List Variable) (held : Held) → All (λ x. held_by (emptied held xs) x ≡ none) xs
+are_emptied [] _ = tt
+are_emptied (x ∷ rest) held =
+    (stays_empty rest _ x (is_emptied held x x (inl refl)), are_emptied rest (set held x none))
+
+others_stay : (xs : List Variable) (held : Held) (y : Variable)
+    → any (eqb y) xs ≡ false
+    → held_by (emptied held xs) y ≡ held_by held y
+others_stay [] _ _ _ = refl
+others_stay (x ∷ rest) held y unlisted =
+    others_stay rest _ y (grind_qf only unlisted)
+    ∙ rw (at_other held x y none (grind_qf only unlisted))
+
+mod _ (s : Stage) where
+  abbrev pub Does : Mir.Body → Locals → Memory → Claim Flow → Type 0
+  Does = Runs (watch s) (context s) s.types
+
+  abbrev pub After : (more : List Statement) → Constant → Claim Flow
+  After more result (normally locals) memory =
+      (held : Held) × Folds s.lang s.library s.f s.terms held more result
+      × Agrees s (IsFull held) held locals memory
+  After _ result (returning value) memory = Stands s result value × Kept s.first memory
+  After _ _ (exiting _ _) _ = ⊥
+
+  without_values :
+      {Full : Place → Type 0} {locals : Locals} {memory : Memory} (xs : List Variable) (held : Held)
+      → Agrees s Full held locals memory
+      → Agrees s Full (emptied held xs) locals memory
+  without_values [] _ agrees = agrees
+  without_values (x ∷ rest) _ agrees = without_values rest _ (without_value s agrees x)
+
+  mod _ (more : List Statement) (result : Constant) where
+    after_freeing :
+        {memory later : Memory} {pointer : Pointer} {size : ℕ}
+        (change : Changes memory pointer size later λ old new. new.contents ≡ old.contents)
+        → length s.first ≤ change.id
+        → (flow : Flow) → After more result flow memory
+        → Kept s.first later × After more result flow later
+    after_freeing change is_late (normally _) (held, folds, agrees) =
+        let now = with_freed s agrees change is_late in (now.kept, (held, folds, now))
+    after_freeing change is_late (returning _) (stands, kept) =
+        let now = kept_by_change s.first change is_late kept in (now, (stands, now))
+    after_freeing _ _ (exiting _ _) never = absurd never
+
+    abbrev Accepts : (Place → Type 0) → Held → Mir.Body → Type 0
+    Accepts Full held body =
+        (locals : Locals) (memory : Memory)
+        → Agrees s Full held locals memory
+        → Does body locals memory (After more result)
+
+    mod _ (Full : Place → Type 0) (held : Held) where
+      with_storage : (x : Variable) (ty : Types.Ty) (body : Mir.Body)
+          → IsSlot s x ty
+          → held_by held x ≡ none
+          → Accepts Full held body
+          → Accepts Full held (single (Mir.with_storage (at s x) (mir_ty s.lang s.f plain ty) body))
+      with_storage x ty body slot is_empty accepts locals memory agrees =
+          let its = mir_ty s.lang s.f plain ty in
+          let target = s.program.declarations.target in
+          runs_one _ _ _ _ (
+            in_turn _ (
+              by_action _ (
+                acts_on _ (concrete (context s) its) _ λ own _.
+                  acts_with_layout _ (context s) own _ λ layout _. acting _ _ (tt,
+                    λ address pointer later performed.
+                      let block = new_block stack (range address layout.size) λ _. uninit in
+                      let made = after_allocate target block layout.align memory _ performed in
+                      let start = ptr (pointer_into (length memory) address) in
+                      let inner : Agrees s Full held (update locals (at s x) start) later =
+                        subst (Agrees s Full held _) (λ i. (made i).1)
+                          (with_slot s agrees x ty block address slot is_empty refl) in
+                      let is_late : length s.first ≤ length memory =
+                        omega only
+                          (ap length agrees.kept.is, length-append s.first agrees.kept.more) in
+                      (inner.kept,
+                        λ value is_value.
+                          let is_start : start ≡ value =
+                            (λ i. ptr (made i).0) ∙ same_some is_value in
+                          rw (← is_start) (
+                            after_found _ (write_local (context s) s.types locals (at s x) start)
+                              λ changed is_written.
+                                let (_, _, fits) =
+                                  bind_found (get_elem? s.types (at s x)) _ is_written in
+                                rw (← (only_if_found _ _ fits).1) (
+                                  in_turn _ (
+                                    weaker _ (accepts _ later inner).gives λ flow last post.
+                                      in_turn _ (
+                                        by_action _ (
+                                          acts_on _ (type_layout (context s) its) _ λ at_end _.
+                                            acting _ _ (tt,
+                                              λ _ _ freed is_freed.
+                                                let own_start =
+                                                  pointer_into (length memory) address in
+                                                let (ended, has_ended, same) =
+                                                  done_first
+                                                    (deallocate last own_start at_end.size is_stack)
+                                                    _ is_freed in
+                                                let change =
+                                                  after_free last own_start _ is_stack ended
+                                                    has_ended in
+                                                let same_id = same_some change.is_in.0 in
+                                                let is : (tt, ended) ≡ (tt, freed) =
+                                                  same_done same in
+                                                let (kept, now) =
+                                                  subst
+                                                    (λ it.
+                                                      Kept s.first it × After more result flow it)
+                                                    (λ i. (is i).1)
+                                                    (after_freeing change
+                                                      (omega only (is_late, same_id)) flow post) in
+                                                (kept, λ _ _. at_once _ flow now))))))))))))
+
+      enters_one : (x : Variable) (inner body : Mir.Body)
+          → held_by held x ≡ none
+          → enter s.lang s.f plain x inner ≡ some body
+          → Accepts Full held inner
+          → Accepts Full held body
+      enters_one x inner body is_empty is accepts =
+          let (declared, has, entered) = bind_found (get_elem? s.f.variables x) _ is in
+          by_home declared has declared.home refl entered
+        where
+          by_home : (declared : Declaration)
+              → get_elem? s.f.variables x ≡ some declared
+              → (home : Home) → declared.home ≡ home
+              → elim declared.home as (λ _. Option Mir.Body) [
+                | in_local ↦ some inner
+                | on_stack ↦ some (single
+                      (Mir.with_storage (at s x) (mir_ty s.lang s.f plain declared.ty) inner))
+                | in_frame ↦ none
+              ]
+                ≡ some body
+              → Accepts Full held body
+          by_home _ _ in_local home entered =
+              subst (Accepts Full held) (same_some (rw home at entered)) accepts
+          by_home declared has on_stack home entered =
+              subst (Accepts Full held) (same_some (rw home at entered)) (
+                with_storage x declared.ty inner
+                  (record { has_type = rw has refl; in_memory = rw (has, home) refl }) is_empty
+                  accepts)
+          by_home _ _ in_frame home entered = absurd (not_none (rw home at entered))
+
+      enters : (xs : List Variable) (inner body : Mir.Body)
+          → All (λ x. held_by held x ≡ none) xs
+          → enter_all s.lang s.f plain xs inner ≡ some body
+          → Accepts Full held inner
+          → Accepts Full held body
+      enters [] _ _ _ is accepts = subst (Accepts Full held) (same_some is) accepts
+      enters (x ∷ rest) inner body are_empty is accepts =
+          let (between, entered, last) = bind_found (enter_all s.lang s.f plain rest inner) _ is in
+          enters_one x between body are_empty.0 last
+            (enters rest inner between are_empty.1 entered accepts)
+
+    then_nothing : {body : Mir.Body} {locals : Locals} {memory : Memory}
+        → Does body locals memory (After more result)
+        → Does (body +++ Mir.skip) locals memory (After more result)
+    then_nothing it = runs_on _ _ _ (
+        runs_less _ _ _ it
+          (elim [ normally _ ↦ λ _ post. runs_nothing _ _ _ post | _ ↦ λ _ post. post ]))
+
+    in_scope : (xs : List Variable) (held : Held) (inner : Option Mir.Body) (body : Mir.Body)
+        → bind
+            (in_order [ set_flags s.lang s.f plain 0 (flags_of s.lang s.f plain xs), inner ])
+            (enter_all s.lang s.f plain xs)
+          ≡ some body
+        → ((it : Mir.Body)
+            → inner ≡ some it
+            → Accepts (IsFull (emptied held xs)) (emptied held xs) it)
+        → Accepts (IsFull held) held body
+    in_scope xs held inner body is accepts locals memory agrees =
+        let now = emptied held xs in
+        let (whole, ordered, entered) = bind_found (in_order [ _, inner ]) _ is in
+        let (clear, rest, has_clear, has_rest, same) = first_in_order _ [ inner ] whole ordered in
+        let (own, last, has_own, has_last, same_rest) = first_in_order inner [] rest has_rest in
+        enters (IsFull held) now xs whole body (are_emptied xs held) entered
+          (λ _ _ entering.
+            rw (← same, ← same_rest, ← same_some has_last)
+              (runs_both _ _ _ (clears s entering _ clear has_clear) λ next later cleared.
+                then_nothing (
+                  accepts own has_own next later (
+                    narrowed s cleared λ _ place _ (full, unlisted).
+                      (full.0, others_stay xs held (root_of place) unlisted ∙ full.1, full.2)))))
+          locals memory (without_values xs held agrees)
+
+    -- Sets the flags that a statement fills, and goes on.
+    goes_on : (test : Place → _) (rest : Option Mir.Body) (body : Mir.Body) (held : Held)
+        → in_order [ set_flags s.lang s.f plain 1 (flags s.lang s.f plain test), rest ] ≡ some body
+        → (length held ≡ length s.f.variables
+            → (place : Place) → test place ≡ true
+            → IsFull held place)
+        → ((it : Mir.Body) → rest ≡ some it → Accepts (IsFull held) held it)
+        → Accepts (IsFull held) held body
+    goes_on test rest body held is gets accepts _ _ agrees =
+        let (fill, tail, has_fill, has_tail, same) = first_in_order _ [ rest ] body is in
+        let (own, last, has_own, has_last, same_tail) = first_in_order rest [] tail has_tail in
+        rw (← same, ← same_tail, ← same_some has_last)
+          (runs_both _ _ _ (fills s agrees test fill has_fill) λ next later filled. then_nothing (
+            accepts own has_own next later (
+              narrowed s filled λ _ place _. elim [
+                | inl full ↦ full
+                | inr passes ↦ gets filled.count place passes
+              ])))
+
+  abbrev IsScope : Statement → Type 0
+  IsScope statement = (xs : List Variable) × (inner : Body) × (statement ≡ scope xs inner)
+
+  nothing_inside : (held : Held) (statement : Statement) (later : Held)
+      → Steps s.lang s.library s.f s.terms held statement later
+      → ¬ IsScope statement
+      → inside statement ≡ []
+  nothing_inside _ (assign _ _) _ _ _ = refl
+  nothing_inside _ (call _ _ _) _ _ _ = refl
+  nothing_inside _ (write _ _) _ _ _ = refl
+  nothing_inside _ (drop _ _) _ _ _ = refl
+  nothing_inside _ (note _) _ _ _ = refl
+  nothing_inside _ (scope xs inner) _ _ never = absurd (never (xs, inner, refl))
+  nothing_inside _ _ _ never _ = absurd never
+
+  abbrev clearing : Statement → Option Mir.Body
+  clearing first = set_flags s.lang s.f plain 0 (flags s.lang s.f plain (empties first))
+
+  abbrev filling : Statement → (rest : Option Mir.Body) → List (Option Mir.Body)
+  filling first rest =
+      [ set_flags s.lang s.f plain 1 (flags s.lang s.f plain (is_filled first)), rest ]
+
+  mod _ (xs : List Variable) (targets : ℕ) (first : Statement) (rest : Option Mir.Body)
+      (more : List Statement) (result : Constant) (held later : Held)
+      (fits : is_statement s.lang s.f false xs targets first ≡ true) (joined : IsJoined s first)
+      (step : Steps s.lang s.library s.f s.terms held first later) (is_plain : ¬ IsScope first)
+      (accepts : (it : Mir.Body)
+        → rest ≡ some it
+        → Accepts more result (IsFull later) later it) where
+    abbrev own : Option Mir.Body
+    own = lower_statement s.lang s.f plain first
+
+    abbrev clear : Option Mir.Body
+    clear = clearing first
+
+    abbrev tail : List (Option Mir.Body)
+    tail = filling first rest
+
+    after_both : (body : Mir.Body)
+        → in_order tail ≡ some body
+        → Accepts more result
+            (λ place. IsFull held place × (empties first place ≡ false))
+            later body
+    after_both body is locals memory agrees =
+        goes_on more result (is_filled first) rest body later is
+          (λ count place. gets_full s held first later place count step) accepts locals memory
+          (narrowed s agrees λ flag place found (full, stays).
+            stays_full s flag place found xs targets held first later fits step is_plain stays full)
+
+    clears_later : (body : Mir.Body)
+        → in_order (own ∷ clear ∷ tail) ≡ some body
+        → Accepts more result (IsFull held) held body
+    clears_later body is _ _ agrees =
+        let (a, others, has_a, has_others, same) = first_in_order own (clear ∷ tail) body is in
+        let (b, last, has_b, has_last, same_others) = first_in_order clear tail others has_others in
+        rw (← same, ← same_others)
+          (runs_both _ _ _
+            (steps s agrees xs targets first later a fits joined (λ _ full. full) step is_plain
+              has_a)
+            λ _ _ stepped. runs_both _ _ _ (clears s stepped _ b has_b) (after_both last has_last))
+
+    clears_first : (body : Mir.Body)
+        → in_order (clear ∷ own ∷ tail) ≡ some body
+        → Accepts more result (IsFull held) held body
+    clears_first body is _ _ agrees =
+        let (a, others, has_a, has_others, same) = first_in_order clear (own ∷ tail) body is in
+        let (b, last, has_b, has_last, same_others) = first_in_order own tail others has_others in
+        rw (← same, ← same_others)
+          (runs_both _ _ _ (clears s agrees _ a has_a) λ _ _ cleared.
+            runs_both _ _ _
+              (steps s cleared xs targets first later b fits joined (λ _ full. full.0) step is_plain
+                has_b)
+              (after_both last has_last))
+
+  plain_step :
+      (first : Statement) (xs : List Variable) (targets : ℕ) (rest : Option Mir.Body)
+      (following more : List Statement) (result : Constant) (held : Held)
+      → ¬ IsScope first
+      → ¬ Returns s.lang s.library s.f s.terms held first result
+      → is_statement s.lang s.f false xs targets first ≡ true
+      → All (IsJoined s) (first ∷ inside first ++ following)
+      → Folds s.lang s.library s.f s.terms held (first ∷ (inside first ++ following) ++ more) result
+      → ((later : Held)
+          → All (IsJoined s) following
+          → Folds s.lang s.library s.f s.terms later (following ++ more) result
+          → (it : Mir.Body) → rest ≡ some it
+          → Accepts more result (IsFull later) later it)
+      → (it : Mir.Body)
+      → let own = lower_statement s.lang s.f plain first in
+        in_order (
+            cond (is_owning_borrow first) [ clearing first, own ] [ own, clearing first ]
+            ++ filling first rest)
+          ≡ some it
+        → Accepts more result (IsFull held) held it
+  plain_step _ _ _ _ _ _ _ _ _ never _ _ (inl returns) _ _ _ = absurd (never returns)
+  plain_step first xs targets rest _ more result held is_plain _ fits joined
+        (inr (later, step, folds)) next it is =
+      let empty = nothing_inside held first later step is_plain in
+      let accepts = next later (rw empty at joined.1) (rw empty at folds) in
+      by_test (is_owning_borrow first)
+        (λ owns.
+          clears_first xs targets first rest more result held later fits joined.0 step is_plain
+            accepts it (rw owns at is))
+        λ lends.
+          clears_later xs targets first rest more result held later fits joined.0 step is_plain
+            accepts it (rw lends at is)
+
+  pub runs_body :
+      (body : Body) (xs : List Variable) (targets : ℕ) (more : List Statement) (result : Constant)
+      (held : Held)
+      → is_body s.lang s.f false xs targets body ≡ true
+      → All (IsJoined s) (statements body)
+      → Folds s.lang s.library s.f s.terms held (statements body ++ more) result
+      → (it : Mir.Body) → lower_body s.lang s.f plain body ≡ some it
+      → Accepts more result (IsFull held) held it
+  runs_body skip _ _ more result held _ _ folds _ is = λ locals memory agrees.
+      subst (λ it. Does it locals memory (After more result)) (same_some is)
+        (runs_nothing _ _ _ (held, folds, agrees))
+  runs_body (seq _ (return value) rest) xs _ more result held fits _ folds it is =
+      λ locals memory agrees.
+        let tail = filling (return value) (lower_body s.lang s.f plain rest) in
+        let (_, _, has_own, _, same) =
+          first_in_order (some (single (Mir.return (lowered s value))))
+            (clearing (return value) ∷ tail) it is in
+        let returns : Returns s.lang s.library s.f s.terms held (return value) result = elim folds [
+          | inl now ↦ now
+          | inr never ↦ absurd never.1
+        ] in
+        let reads =
+          reads_operand s agrees value result (free_operand s xs value (both_true _ _ fits).0).0
+            returns in
+        rw (← same, ← same_some has_own)
+          (runs_on _ _ _ (
+            runs_one _ _ _ _ (
+              if_found _ _ λ flow found.
+                let (its, has, is_flow) =
+                  bind_found (read (context s) locals (lowered s value)) _ found in
+                rw (← same_some is_flow) (reads its has, agrees.kept))))
+  runs_body (seq _ (scope ys inner) rest) xs targets more result held fits joined folds it is =
+      λ locals memory agrees.
+        let (fits_inner, fits_rest) = both_true _ _ fits in
+        let (joined_inner, joined_rest) =
+          in_parts (IsJoined s) (statements inner) (statements rest) joined.1 in
+        let later = statements rest ++ more in
+        let folds_inner : Folds s.lang s.library s.f s.terms (emptied held ys)
+            (statements inner ++ later) result =
+          elim folds [
+            | inl never ↦ absurd never
+            | inr (_, same, next) ↦
+                rw (← same, ← append_assoc (statements inner) (statements rest) more) next
+          ] in
+        let first = scope ys inner in
+        let tail = filling first (lower_body s.lang s.f plain rest) in
+        let (own, others, has_own, has_others, same) =
+          first_in_order (lower_statement s.lang s.f plain first) (clearing first ∷ tail) it is in
+        let (clear, last, has_clear, has_last, same_others) =
+          first_in_order (clearing first) tail others has_others in
+        rw (← same, ← same_others)
+          (runs_on _ _ _ (
+            runs_less _ _ _
+              (in_scope later result ys held _ own has_own
+                (runs_body inner (ys ++ xs) targets later result _ fits_inner joined_inner
+                  folds_inner)
+                locals memory agrees)
+              (elim [
+                | normally _ ↦ λ _ (now, folds_rest, left).
+                    runs_both _ _ _ (clears s left _ clear has_clear) λ next its cleared.
+                      goes_on more result _ _ last now has_last
+                        (λ _ _ never. absurd (false≢true never))
+                        (runs_body rest xs targets more result now fits_rest joined_rest folds_rest)
+                        next its (narrowed s cleared λ _ _ _ full. full.0)
+                | _ ↦ λ _ post. post
+              ])))
+  runs_body (seq _ first rest) xs targets more result held fits joined folds it is =
+      let (fits_first, fits_rest) =
+        both_true (is_statement s.lang s.f false xs targets first)
+          (is_body s.lang s.f false xs targets rest) fits in
+      plain_step first xs targets (lower_body s.lang s.f plain rest) (statements rest) more result
+        held (λ never. cc only never.2) (λ never. never) fits_first joined folds
+        (λ later. runs_body rest xs targets more result later fits_rest) it is

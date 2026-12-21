@@ -1,0 +1,349 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Rules for one vendor's processors, chosen by `CpuModel.vendor`. Some fix a result and some leave
+-- it open. A `Choice` in the profile can add a result: the manual's where it disagrees, or the
+-- other vendor's where the manuals are open.
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  debugBitsFree, debugTrapsInexact, frameFaultsReorder, heldTrapFree, longBreakpointFree,
+  narrowTaskMapFree, partOrderFree, plainTrapsInexact, shadowOrderFree, systemChecksReorder,
+  upperRspFree, v86RefusalsReorder, v86SlotsFree, wrapFree,
+}
+use X86.Config.Config.{CpuModel, CpuModel-has, Vendor, eqVendor}
+use X86.Config.Config.Vendor.{amd, intel}
+use X86.Config.Feature.{clwb}
+use X86.Init.{Bool, Option, none, some, !◌, ◌&&◌, ◌==◌}
+
+pub data Quirk : Type 0 where
+  -- ## Intel
+  -- The flags are undefined after a MOV that names CRn or DRn. SDM 2 MOV CR, MOV DR.
+  controlMoveClobbersFlags : Quirk
+  -- 64-bit code faults on clearing CR0.PG. SDM 3A 5.1.2.
+  pagingModeLocked : Quirk
+  -- Entering long mode faults if a 16-bit task is loaded. SDM 3A 12.8.5; APM 2 14.6.2 has no
+  -- such check.
+  longModeChecksTask : Quirk
+  -- No single-step trap follows an instruction that switches tasks. SDM 3B 20.4.3.
+  taskSwitchEndsStep : Quirk
+  -- Some MSR bits that AMD uses or drops are reserved. SDM 3A 2.2.1 and 6.8.8, APM 2 6.1.1.
+  msrBitsReserved : Quirk
+  -- IRET unblocks non-maskable interrupts even if it faults. SDM 3A 7.7.2.
+  faultingIretUnblocksNmi : Quirk
+  -- SYSCALL and SYSRET fault on a bad target before changing level. SDM 3A 4.5.2.
+  syscallChecksTarget : Quirk
+  -- VCVTPH2PS and VCVTPS2PH do not check alignment. SDM 2A 2.5.9, 2.8.10.
+  halfConversionUnchecked : Quirk
+  -- A pop, or 32-bit push, of a selector may use only 16 bits of its slot. SDM 3B 25.31.1.
+  selectorSlotNarrow : Quirk
+  -- A far transfer out of 64-bit mode drops the upper half of its target. SDM 2 CALL.
+  farTargetTruncated : Quirk
+  -- CPUID reports SYSCALL only in 64-bit mode. SDM 1 21.1.5.
+  syscallBitNeeds64 : Quirk
+  -- An MMX store resets the x87 stack top even if it faults.
+  mmxStoreResetsTopFirst : Quirk
+  -- MONITOR checks all of RCX in 64-bit mode. SDM 2 MONITOR.
+  monitorChecksRcx : Quirk
+  -- VREDUCE obeys flush-to-zero even if underflow is unmasked.
+  reduceAlwaysFlushes : Quirk
+  -- CF is undefined after SHL or SHR by the width of the operand or more. SDM 2 SAL.
+  longShiftFreesCarry : Quirk
+  -- x87 records an opcode only when it raises an unmasked exception. SDM 1 8.1.9.
+  opcodeOnException : Quirk
+  -- FSCALE by zero and FPREM by infinity never underflow.
+  identityNeverUnderflows : Quirk
+  -- A logarithm with a factor other than one is less accurate. SDM 1 8.3.10.
+  scaledLogarithmLoose : Quirk
+  -- A restore keeps all 64 bits of the x87 data pointer. SDM 1 8.1.8.
+  dataPointerKeptWhole : Quirk
+  -- With CET a write need not mark a read-only entry dirty. SDM 3A 5.8.
+  readOnlyStaysClean : Quirk
+  -- A register may turn split locks into faults. SDM 3A 11.1.2.3.
+  splitLockControl : Quirk
+  -- FRED is modelled. APM 2 Appendix A only names its registers, so using it on AMD is stuck.
+  fredDocumented : Quirk
+  -- 32-bit paging may use the upper half of CR3, against SDM 3A 5.3, as in erratum HSD64.
+  shortPagingWideRoot : Quirk
+  -- ## Intel, where the manuals are open
+  -- After INT and the fast calls and returns, the trap for held hits does not name them.
+  heldHitsUnnamed : Quirk
+  -- A debug fault also names the hits that a load of SS held.
+  faultNamesHeldHits : Quirk
+  -- The fault for a guarded debug register names breakpoints on its instruction.
+  gdFaultNamesCode : Quirk
+  -- The guard of a valid debug register is checked before privilege. See `systemChecksReorder`.
+  gdBeforePrivilege : Quirk
+  -- DR6 and DR7 keep their bits for transactions that CPUID does not list.
+  rtmBitsKept : Quirk
+  -- MASKMOVQ and MASKMOVDQU match breakpoints on unselected bytes.
+  maskmovWatchedWhole : Quirk
+  -- Each 8 bytes of MASKMOVQ and MASKMOVDQU have their own address.
+  maskmovInHalves : Quirk
+  -- Each lane under an opmask has its own address.
+  opmaskLanesApart : Quirk
+  -- A 16-bit underflow that faults also raises what it would if masked, in VCVTPS2PH only for a
+  -- denormal operand. See `halfFaultFlagsFree`.
+  halfUnderflowAsMasked : Quirk
+  -- BOUND compares the lower bound before the upper one can fault.
+  lowerBoundFirst : Quirk
+  -- LTR reads both entries before it checks the first.
+  ltrReadsBothFirst : Quirk
+  -- The fault for a table entry that only ends at a refused address names nothing. See
+  -- `errorCodeFree`.
+  straddlingEntryUnnamed : Quirk
+  -- The fault for a bad dedicated stack at the same level names SS. See `errorCodeFree`.
+  istFaultNamesSs : Quirk
+  -- A call gate ignores the AC flag when it pushes parameters. See `gateRightsFree`.
+  gateCopiesIgnoreAc : Quirk
+  -- A far RET or IRET reads the descriptor before it refuses the level.
+  refusedReturnReadsCode : Quirk
+  -- A far RET or IRET to a 16-bit stack clears the upper half of RSP.
+  narrowReturnClearsRsp : Quirk
+  -- Entering 64-bit code from 16-bit code or a 16-bit stack clears the upper half of RSP. See
+  -- `upperRspFree`.
+  narrowEntryClearsRsp : Quirk
+  -- A refused POPF reads the stack first.
+  refusedPopfReads : Quirk
+  -- IRET to virtual-8086 mode reads the whole slots of ES, DS, FS and GS.
+  v86SegmentsWide : Quirk
+  -- A handler refused to virtual-8086 code has its stack loaded first.
+  refusedHandlerTriesStack : Quirk
+  -- INT n obeys the redirection map that it finds in a 16-bit task.
+  narrowTaskRedirects : Quirk
+  -- ## AMD
+  -- INIT leaves AMD's state, in which CS may hold code and TR a 16-bit task. APM 2 14.1.3.
+  amdInit : Quirk
+  -- A call gate reads parameters with the rights of the level it enters, as if AC were set. Under
+  -- `gateRightsFree` it may leave AC, or the level too, as it was.
+  gateCopiesAsCallee : Quirk
+  -- Unused bits of CR0 and CR3 may fault or be kept. APM 2 3.1 against APM 3 MOV CRn.
+  unusedControlBitsLoose : Quirk
+  -- EFER may have LMSLE, and a write must keep LMA. APM 2 3.1.7.
+  extendedEfer : Quirk
+  -- The interrupt controller has AMD's registers, fields and errors. APM 2 16.3 to 16.6.
+  amdApic : Quirk
+  -- A null selector for SS may request any privilege level. APM 3 MOV, IRET.
+  nullStackIgnoresRpl : Quirk
+  -- SYSRET changes only the selector of SS. APM 3 SYSRET.
+  sysretKeepsStackSegment : Quirk
+  -- A far pointer in memory has no 64-bit offset. APM 3 CALL (Far), LFS.
+  farOffsetAtMost32 : Quirk
+  -- An interrupt delayed by STI or a load of SS may be taken before a load of SS that follows.
+  stackLoadEndsDelay : Quirk
+  -- SYSENTER and SYSEXIT are invalid in long mode; their registers hold 32 bits. APM 2 6.1.2.
+  sysenterLegacyOnly : Quirk
+  -- Loading a null selector may keep or clear the base, and an interrupt from virtual-8086 mode
+  -- loads null selectors. APM 2 4.5.1 and 4.5.3, APM 3 INT.
+  nullSelectorBaseLoose : Quirk
+  -- RDRAND returns any value when it fails. APM 3 RDRAND.
+  failedRdrandUndefined : Quirk
+  -- PREFETCHW may mark the page dirty. APM 3 PREFETCHW.
+  prefetchSetsDirty : Quirk
+  -- The global bit is reserved in the two top page-table levels. APM 2 5.3.3.
+  topLevelGlobalReserved : Quirk
+  -- A masked vector operand wider than 64 bits may be checked for alignment. APM 4 3.2.2.
+  maskedOperandAlignment : Quirk
+  -- VEX and EVEX encodings may be invalid while SSE is disabled. APM 4 VPERMD and 3.2.1.
+  avxMayNeedSse : Quirk
+  -- VLDMXCSR and VSTMXCSR may run while XCR0 disables AVX, against APM 4 LDMXCSR.
+  mxcsrIgnoresXcr0 : Quirk
+  -- VEX instructions clear bits 256 to 511 even while XCR0 disables them. APM 4 1.2.2.
+  disabledHalfCleared : Quirk
+  -- XSAVES stores MXCSR even if it skips the SSE registers as unmodified.
+  mxcsrSavedApart : Quirk
+  -- VERW on memory may run in the 8086 modes. APM 3 VERW says it is invalid.
+  verwWithoutProtection : Quirk
+  -- Far transfers cancel MONITOR. APM 3 MWAIT.
+  farTransferEndsMonitor : Quirk
+  -- FXSAVE and XSAVE save zero for the x87 pointers and opcode if no exception is pending. APM 2
+  -- 11.5.10.
+  x87PointersNeedException : Quirk
+  -- Of two NaN terms of a dot product the lower lane's is kept. APM 4 DPPS.
+  dotProductLowestNan : Quirk
+  -- BSF and BSR define only ZF. APM 3 BSF.
+  scanFreesFlags : Quirk
+  -- SHA instructions accept a misaligned operand. APM 4 SHA1RNDS4.
+  shaAcceptsMisaligned : Quirk
+  -- A partial remainder leaves an exponent gap that is a multiple of 32. APM 5 FPREM.
+  fixedPartialRemainder : Quirk
+  -- A trap that a load of SS held back may also wait out the delay after STI.
+  stiHoldsTrap : Quirk
+  -- Stepping on branches may also trap on entering a handler. APM 2 13.1.6.2.
+  interruptIsBranch : Quirk
+  -- Outside 64-bit mode some CET checks are not Intel's. APM 3 IRET, AMD erratum 1373.
+  narrowCetDiffers : Quirk
+  -- Task switches can corrupt TR and the shadow stack. AMD errata 1226 and 1227.
+  taskSwitchBreaksShadow : Quirk
+  -- The top entries of PAE paging may go unchecked until they are used. APM 2 5.5.3.
+  pdptesOnDemand : Quirk
+  -- In compatibility mode MOV to CR3 keeps translations if bit 63 of its register is set.
+  narrowCr3MoveKeeps : Quirk
+  -- The MSRs are AMD's (APM 2 Appendix A), not Intel's.
+  amdRegisters : Quirk
+  -- Some opcodes decode differently. APM 3 Appendix A.
+  amdEncodings : Quirk
+  -- ## AMD, where the manuals are open
+  -- Outside long mode a breakpoint of length 8 ignores only address bit 1.
+  longBreakpointSplit : Quirk
+  -- Bit 11 of DR6 stays set while bus locks do not trap.
+  busLockBitStays : Quirk
+  -- A VEX masked load that is tried whole matches breakpoints on unselected lanes.
+  maskedLoadWatchedWhole : Quirk
+  -- A lane with its own address wraps in 64-bit mode and with 16-bit addresses too. See `wrapFree`.
+  lanesWrap : Quirk
+  -- A ten-byte x87 store checks both parts first. See `partOrderFree`.
+  tenBytesCheckedFirst : Quirk
+  -- A near CALL pushes to the shadow stack first.
+  shadowPushedFirst : Quirk
+  -- The XSAVE family checks the start of its area before the end. See `areaChecksFree`, for XSAVES
+  -- and XRSTORS `supervisorAreaChecksFree` and for FXRSTOR `accessesReorder`.
+  areaProbedUpwards : Quirk
+  -- XRSTOR reads all of a standard header. See `areaChecksFree`, for XRSTORS
+  -- `supervisorAreaChecksFree`.
+  headerReadWhole : Quirk
+  -- XRSTOR checks MXCSR first in the compacted layout too. See `mxcsrCheckFree`, for XRSTORS
+  -- `supervisorAreaChecksFree`.
+  compactedMxcsrFirst : Quirk
+  -- The stack selector in a task faults before the pointer.
+  taskSelectorFirst : Quirk
+  -- A task slot at a refused address raises #GP that names nothing. See `errorCodeFree`.
+  taskSlotUnnamed : Quirk
+  -- IRET reads the saved stack before it checks the code segment.
+  iretReadsStackFirst : Quirk
+  -- A far RET or IRET checks its target before the stack segment.
+  targetBeforeStackSegment : Quirk
+  -- With CR4.VME a refused IRET reads its frame first.
+  refusedIretReads : Quirk
+  -- A handler refused to virtual-8086 code is not marked accessed.
+  refusedHandlerUnmarked : Quirk
+
+unfoldable pub vendor : Quirk → Vendor
+vendor controlMoveClobbersFlags = intel
+vendor pagingModeLocked = intel
+vendor longModeChecksTask = intel
+vendor taskSwitchEndsStep = intel
+vendor msrBitsReserved = intel
+vendor faultingIretUnblocksNmi = intel
+vendor syscallChecksTarget = intel
+vendor halfConversionUnchecked = intel
+vendor selectorSlotNarrow = intel
+vendor farTargetTruncated = intel
+vendor syscallBitNeeds64 = intel
+vendor mmxStoreResetsTopFirst = intel
+vendor monitorChecksRcx = intel
+vendor reduceAlwaysFlushes = intel
+vendor longShiftFreesCarry = intel
+vendor opcodeOnException = intel
+vendor identityNeverUnderflows = intel
+vendor scaledLogarithmLoose = intel
+vendor dataPointerKeptWhole = intel
+vendor readOnlyStaysClean = intel
+vendor splitLockControl = intel
+vendor fredDocumented = intel
+vendor shortPagingWideRoot = intel
+vendor heldHitsUnnamed = intel
+vendor faultNamesHeldHits = intel
+vendor gdFaultNamesCode = intel
+vendor gdBeforePrivilege = intel
+vendor rtmBitsKept = intel
+vendor maskmovWatchedWhole = intel
+vendor maskmovInHalves = intel
+vendor opmaskLanesApart = intel
+vendor halfUnderflowAsMasked = intel
+vendor lowerBoundFirst = intel
+vendor ltrReadsBothFirst = intel
+vendor straddlingEntryUnnamed = intel
+vendor istFaultNamesSs = intel
+vendor gateCopiesIgnoreAc = intel
+vendor refusedReturnReadsCode = intel
+vendor narrowReturnClearsRsp = intel
+vendor narrowEntryClearsRsp = intel
+vendor refusedPopfReads = intel
+vendor v86SegmentsWide = intel
+vendor refusedHandlerTriesStack = intel
+vendor narrowTaskRedirects = intel
+vendor amdInit = amd
+vendor gateCopiesAsCallee = amd
+vendor unusedControlBitsLoose = amd
+vendor extendedEfer = amd
+vendor amdApic = amd
+vendor nullStackIgnoresRpl = amd
+vendor sysretKeepsStackSegment = amd
+vendor farOffsetAtMost32 = amd
+vendor stackLoadEndsDelay = amd
+vendor sysenterLegacyOnly = amd
+vendor nullSelectorBaseLoose = amd
+vendor failedRdrandUndefined = amd
+vendor prefetchSetsDirty = amd
+vendor topLevelGlobalReserved = amd
+vendor maskedOperandAlignment = amd
+vendor avxMayNeedSse = amd
+vendor mxcsrIgnoresXcr0 = amd
+vendor disabledHalfCleared = amd
+vendor mxcsrSavedApart = amd
+vendor verwWithoutProtection = amd
+vendor farTransferEndsMonitor = amd
+vendor x87PointersNeedException = amd
+vendor dotProductLowestNan = amd
+vendor scanFreesFlags = amd
+vendor shaAcceptsMisaligned = amd
+vendor fixedPartialRemainder = amd
+vendor stiHoldsTrap = amd
+vendor interruptIsBranch = amd
+vendor narrowCetDiffers = amd
+vendor taskSwitchBreaksShadow = amd
+vendor pdptesOnDemand = amd
+vendor narrowCr3MoveKeeps = amd
+vendor amdRegisters = amd
+vendor amdEncodings = amd
+vendor longBreakpointSplit = amd
+vendor busLockBitStays = amd
+vendor maskedLoadWatchedWhole = amd
+vendor lanesWrap = amd
+vendor tenBytesCheckedFirst = amd
+vendor shadowPushedFirst = amd
+vendor areaProbedUpwards = amd
+vendor headerReadWhole = amd
+vendor compactedMxcsrFirst = amd
+vendor taskSelectorFirst = amd
+vendor taskSlotUnnamed = amd
+vendor iretReadsStackFirst = amd
+vendor targetBeforeStackSegment = amd
+vendor refusedIretReads = amd
+vendor refusedHandlerUnmarked = amd
+
+-- The choice under which chips of either vendor act either way. The other quirks where the
+-- manuals are open name their choice above.
+abbrev pub liftedBy : Quirk → Option Choice
+liftedBy heldHitsUnnamed = some heldTrapFree
+liftedBy faultNamesHeldHits = some debugTrapsInexact
+liftedBy gdFaultNamesCode = some debugTrapsInexact
+liftedBy rtmBitsKept = some debugBitsFree
+liftedBy busLockBitStays = some debugBitsFree
+liftedBy maskmovWatchedWhole = some plainTrapsInexact
+liftedBy maskedLoadWatchedWhole = some plainTrapsInexact
+liftedBy maskmovInHalves = some wrapFree
+liftedBy opmaskLanesApart = some wrapFree
+liftedBy lowerBoundFirst = some partOrderFree
+liftedBy ltrReadsBothFirst = some systemChecksReorder
+liftedBy taskSelectorFirst = some systemChecksReorder
+liftedBy refusedReturnReadsCode = some frameFaultsReorder
+liftedBy iretReadsStackFirst = some frameFaultsReorder
+liftedBy targetBeforeStackSegment = some frameFaultsReorder
+liftedBy narrowReturnClearsRsp = some upperRspFree
+liftedBy refusedPopfReads = some v86RefusalsReorder
+liftedBy refusedHandlerTriesStack = some v86RefusalsReorder
+liftedBy refusedIretReads = some v86RefusalsReorder
+liftedBy refusedHandlerUnmarked = some v86RefusalsReorder
+liftedBy v86SegmentsWide = some v86SlotsFree
+liftedBy narrowTaskRedirects = some narrowTaskMapFree
+liftedBy longBreakpointSplit = some longBreakpointFree
+liftedBy shadowPushedFirst = some shadowOrderFree
+liftedBy _ = none
+
+-- By the vendor alone. `Sem.quirk` also heeds `liftedBy`.
+unfoldable pub CpuModel-hasQuirk : (c : CpuModel) (q : Quirk) → Bool
+CpuModel-hasQuirk c q = c.vendor == vendor q
+
+-- AMD processors without CLWB may run FMA4 although CPUID hides it.
+unfoldable pub CpuModel-hidesFma4 : (c : CpuModel) → Bool
+CpuModel-hidesFma4 c = CpuModel-hasQuirk c amdEncodings && ! CpuModel-has c clwb

@@ -1,0 +1,698 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linux reads a call's buffers, and finds what the middle machine has gathered.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Calls use Never
+from Rattle.linux.specs.Lemmas.Follows.Follows use Guards, Stay, Wp
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    own_task, unchanged, wp_bind, wp_get, wp_if, wp_pure, wp_request
+from Rattle.linux.specs.Lemmas.Follows.Scene use Scene, Sees, Setup
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Gather use
+    AreWithin, HasForms, Rules, WasRead, WereRead, as_input, as_narrow, as_output, as_path,
+    as_polled, as_updated, as_wide, buffer_for, gathered, guards_sent, has_room, is_known,
+    is_missing_there, is_null, is_polled, is_present_there, is_whole, kind_for, limit_for,
+    name_fits, names_fit, next_operand, no_operands, null_is_zero, paired_at, paired_from, size_for,
+    sizes_for, sizes_in, split_within, with_target
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Perform use
+    is_usable_or_empty, pinned_is_low, wp_user_start
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Phases use Caller, filled_is_written, task_in
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use length_of_bytes_in, offset_address
+from Rattle.linux.specs.Lemmas.Operands use
+    Operand, a_path, filling, is_absent, is_lendable, operand_at, operands_from, path_size,
+    resolved, room_for, rooms_of, sending, sent_by, span, updating, wide, word_of
+from Rattle.linux.specs.Observe use numbers
+use RattleCallTable.Linux.External.Signature as Listed
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use all, any
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleLinux.SystemCalls use first_word
+from RattleLinux.Translation use
+    Form, any_bytes, are_unanswered, ends_at_first_zero, has_form, in_room, poll_entries, size_of,
+    size_of_room
+from RattleLists.Cases use both_true, both_true as and_right, by_test, either_true
+from RattleThreads.Buffers use seen_by
+from RattleThreads.Kernel use bytes_in, in_ranges, sent_from
+from RattleThreads.Machine use entered
+from RattleThreads.Proofs.Protocol use same_bytes_in
+from RattleX86Words.Proofs.Equality use beq_by_number
+from RattleX86Words.Proofs.Lanes use ofBytes-eq-ofNat
+from RattleX86Words.Proofs.Words use word_arithmetic
+from X86.Base.Bits use Byte, ofBytes, ofNat, toNat
+from X86.Init use eqBits, eqList, eqNat, if◌then◌else◌, ◌==◌
+from X86.State.Translation use AccessKind
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_ofNat
+use X86.Std.List
+from X86User.Linux.External.Marshal use
+    Extent-bytes, Marshalled, Marshalled-value, OutBuffer, Param-buffer, Param-isNull,
+    Param-marshal, argNat, marshalArg, marshalIn, marshalInout, marshalOut, marshalPollfds,
+    marshalShaped, outAtLeast, outItems, outWhole, pinData, pinReadBuffer, pinString
+from X86User.Linux.External.Signature use Extent, Param, Param-truncate
+from X86User.Linux.Interface use Arg
+from X86User.Linux.Monad use M, getMm, mapM, pinRead, pinReadU32
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelProg use KernelReq
+from native.Bool use eqb, ltb
+from native.List use get_or, take
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, drop, map, reverse-cons, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+both_pass : (first : Operand U64) (rest : List (Operand U64))
+    → any is_null (first ∷ rest) ≡ false
+    → all (is_lendable toNat) (first ∷ rest) ≡ true
+    → (is_null first ≡ false)
+      × (is_lendable toNat first ≡ true)
+      × (any is_null rest ≡ false)
+      × (all (is_lendable toNat) rest ≡ true)
+both_pass _ _ not_null have_bytes = grind_qf only (not_null, have_bytes)
+
+mod _ (a b : ℕ → ℕ) (address : ℕ) where
+  same_byte : (start size : ℕ)
+      → bytes_in a start size ≡ bytes_in b start size
+      → start ≤ address
+      → address < start + size
+      → a address ≡ b address
+  same_byte _ zero _ above below = absurd (omega (above, below))
+  same_byte start (suc size) same above below =
+      by_equality start address
+        (λ is_first. rw is_first at (ap (λ (it : List ℕ). get_or it 0 0) same))
+        λ is_later.
+          same_byte (suc start) size (ap (λ (it : List ℕ). drop 1 it) same)
+            (omega (above, is_later)) (omega below)
+
+  same_sent_byte : (parts : List Range)
+      → map (λ (part : Range). bytes_in a part.start part.size) parts
+        ≡ map (λ (part : Range). bytes_in b part.start part.size) parts
+      → in_ranges parts address ≡ true
+      → a address ≡ b address
+  same_sent_byte [] _ never = absurd (false≢true never)
+  same_sent_byte (part ∷ parts) same inside =
+      elim (either_true (in_range part address) (in_ranges parts address) inside) [
+        | inl here ↦
+            same_byte part.start part.size (ap (λ (it : List (List ℕ)). get_or it 0 []) same)
+              (grind_qf only here) (grind_qf only here)
+        | inr later ↦ same_sent_byte parts (ap (λ (it : List (List ℕ)). drop 1 it) same) later
+      ]
+
+one_byte : (bytes : List Byte) (n : ℕ)
+    → numbers bytes ≡ [ n ]
+    → (byte : Byte) × (bytes ≡ [ byte ]) × (toNat byte ≡ n)
+one_byte [ byte ] _ same = (byte, refl, ap (λ (it : List ℕ). get_or it 0 0) same)
+one_byte _ _ same = cc only same
+
+pub zero_byte : toNat (ofNat 8 0) ≡ 0
+unfolding word_arithmetic
+zero_byte = refl
+
+is_zero_byte : (byte : Byte) → ([ byte ] == [ ofNat 8 0 ]) ≡ eqb (toNat byte) 0
+is_zero_byte byte =
+    beq_by_number (λ (it : List Byte). toNat (get_or it 0 byte)) [ byte ] [ ofNat 8 0 ]
+      (λ same. ap (λ (it : Byte). [ it ]) (BitVec.ext byte (ofNat 8 0) same))
+    ∙ ap (eqb (toNat byte)) zero_byte
+
+numbers_of_both : (front back : List Byte) (rest : List ℕ)
+    → numbers (front ++ back) ++ rest ≡ numbers front ++ (numbers back ++ rest)
+numbers_of_both [] _ _ = refl
+numbers_of_both (first ∷ front) back rest = ap (toNat first ∷◌) (numbers_of_both front back rest)
+
+abbrev unanswered : List Byte → (index : ℕ) → List Byte
+unanswered bytes index =
+    List.map (λ (it : Byte × ℕ). if ltb (it.1 % 8) 6 then it.0 else ofNat 8 0)
+      (List.zipIdxFrom bytes index)
+
+was_unanswered : (bytes : List Byte) (index : ℕ)
+    → index % 8 ≡ 0
+    → are_unanswered (numbers bytes) ≡ true
+    → numbers (unanswered bytes index) ≡ numbers bytes
+was_unanswered [] _ _ _ = refl
+was_unanswered (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ rest) index starts holds = grind_qf only (starts,
+    holds, zero_byte,
+    was_unanswered rest (suc (suc (suc (suc (suc (suc (suc (suc index)))))))) (omega only starts)
+      (grind_qf only holds))
+was_unanswered _ _ _ never = absurd (false≢true never)
+
+pub is_a_word : (bytes : List Byte) (memory : ℕ → ℕ) (start : ℕ)
+    → numbers bytes ≡ bytes_in memory start 4
+    → toNat (ofBytes 32 bytes) ≡ first_word [ bytes_in memory start 4 ] 0 % 2 ^ 32
+is_a_word [ _, _, _, _ ] _ _ same =
+    let is_so = ap (λ own. first_word [ own ] 0) same in
+    ap toNat (ofBytes-eq-ofNat 32 _) ∙ toNat_ofNat 32 _ ∙ grind_qf only is_so
+is_a_word _ _ _ never = cc only never
+
+is_room_size : (bytes : List Byte) (memory : ℕ → ℕ) (start room : ℕ)
+    → numbers bytes ≡ bytes_in memory start 4
+    → has_form (size_of_room room) (bytes_in memory start 4) ≡ true
+    → room < 65536
+    → toNat (ofBytes 32 bytes) ≡ room
+is_room_size [ _, _, _, _ ] _ _ room same holds is_small =
+    let is_so = ap (has_form (size_of_room room)) same ∙ holds in
+    ap toNat (ofBytes-eq-ofNat 32 _) ∙ toNat_ofNat 32 _ ∙ grind_qf only (is_so, is_small)
+is_room_size _ _ _ _ never _ _ = cc only never
+
+-- With a count of 0, a call like `getxattr` only asks for a size.
+is_not_a_question : (count size : ℕ) (is_at_one : Bool)
+    → not (eqb size 1) || ltb 0 count ≡ true
+    → ltb 0 (count * size) || (eqb size 1 && is_at_one) ≡ true
+    → 0 < count
+is_not_a_question zero size _ tested lent =
+    let is_zero : zero * size ≡ 0 = omega in grind_qf only (tested, lent, is_zero)
+is_not_a_question (suc _) _ _ _ _ = omega
+
+mod _ (setup : Setup) (caller : Caller) (old : ℕ → ℕ) where
+  -- No other thread has changed these bytes.
+  pub still_holds : {now : Scene setup}
+      → Sees caller.slot (gathered setup caller old []).local now
+      → (start size : ℕ) → AreWithin [ range start size ] caller.wants.sent
+      → bytes_in (seen_by now.process.memory caller.id) start size ≡ bytes_in old start size
+  still_holds {now} sees start size within =
+      let new = seen_by now.process.memory caller.id in
+      same_bytes_in new old start size λ address above below.
+        same_sent_byte new old address caller.wants.sent
+          ((sees.sound caller.id).gathered caller.registers caller.wants
+            (sent_from old caller.wants) (own_task sees refl))
+          (within address (grind_qf only (above, below)))
+
+  reads_path :
+      {Returns : List Byte → Stay setup → Type 0} (size left : ℕ) (start : U64) (seen : List Byte)
+      (pins : List Buffer)
+      → size ≤ suc left
+      → ends_at_first_zero (bytes_in old (toNat start) size) ≡ true
+      → AreWithin [ range (toNat start) size ] caller.wants.sent
+      → ((bytes : List Byte) (more : List Buffer)
+          → numbers bytes ++ [ 0 ] ≡ numbers (List.reverse seen) ++ bytes_in old (toNat start) size
+          → Returns bytes (gathered setup caller old more))
+      → Wp caller.slot Returns Never (pinString start seen left) (gathered setup caller old pins)
+  unfolding pinString pinRead
+  reads_path zero _ _ _ _ _ never _ _ = absurd (false≢true never)
+  reads_path (suc size) zero start seen pins is_short ends _ next =
+      let is_last : size ≡ 0 = omega only is_short in
+      let is_zero : old (toNat start) ≡ 0 = grind_qf only (rw is_last at ends) in
+      wp_pure (next (List.reverse seen) pins (rw (is_zero, is_last)))
+  reads_path (suc size) (suc left) start seen pins is_short ends within next =
+      let buffer : Buffer = record { start = start; size = 1; kind = AccessKind.read } in
+      let rest = bytes_in old (suc (toNat start)) size in
+      let first_within : AreWithin [ range (toNat start) 1 ] caller.wants.sent =
+        λ address inside. within address (grind_qf only inside) in
+      wp_bind _ _ (
+        wp_request (KernelReq.pinRead buffer) (guards_sent setup caller start 1 first_within,
+          λ _ sees bytes found.
+            let (byte, is_one, is_old) =
+              one_byte bytes (old (toNat start))
+                (found ∙ still_holds sees (toNat start) 1 first_within) in
+            let tested : (bytes == [ ofNat 8 0 ]) ≡ eqb (old (toNat start)) 0 =
+              rw (is_one, is_zero_byte byte, is_old) in
+            (_, unchanged {stay = gathered setup caller old (buffer ∷ pins)} sees,
+              by_test (bytes == [ ofNat 8 0 ])
+                (λ is_zero.
+                  let is_last : (old (toNat start) ≡ 0) × (size ≡ 0) =
+                    grind_qf only
+                      (is_zero, tested, ends, length_of_bytes_in old (suc (toNat start)) size) in
+                  rw is_zero (
+                    wp_pure (next (List.reverse seen) (buffer ∷ pins) (rw (is_last.0, is_last.1)))))
+                λ goes_on.
+                  let is_low =
+                    pinned_is_low sees refl (toNat start)
+                      (grind_qf only (first_within (toNat start))) in
+                  let place : toNat (BitVec.add start (ofNat 64 1)) ≡ suc (toNat start) =
+                    omega (offset_address start 1 (omega is_low.1)) in
+                  rw goes_on (
+                    reads_path size left (BitVec.add start (ofNat 64 1)) (bytes ++ seen)
+                      (buffer ∷ pins) (omega is_short)
+                      (rw place (grind_qf only (goes_on, tested, ends)))
+                      (λ address inside. within address (grind_qf only (inside, place)))
+                      λ all_bytes more same. next all_bytes more (
+                        same
+                        ∙ rw (place, is_one, reverse-cons byte seen,
+                            numbers_of_both (List.reverse seen) [ byte ] rest, is_old))))))
+
+  -- The operand can be read, and then the call goes on.
+  record IsReady (Returns : Marshalled → Stay setup → Type 0) (operand : Operand U64) : Type 0 where
+    not_null : is_null operand ≡ false
+    has_bytes : is_lendable toNat operand ≡ true
+    within : AreWithin (sent_by toNat [ operand ]) caller.wants.sent
+    may_fill : AreWithin (map (span toNat) (rooms_of toNat [ operand ])) caller.wants.filled
+    is_valid : HasForms old [ operand ]
+    next : (arg : Marshalled) (pins : List Buffer)
+        → WasRead old operand arg
+        → Returns arg (gathered setup caller old pins)
+
+  abbrev Reads : (Marshalled → Stay setup → Type 0) → (pins : List Buffer) → M Marshalled → Type 0
+  Reads Returns pins program = Wp caller.slot Returns Never program (gathered setup caller old pins)
+
+  mod _ {Returns : Marshalled → Stay setup → Type 0} (pins : List Buffer) (start : U64) where
+    mod _ {extent : Listed.Extent} {is_counted : Bool} {count : ℕ} where
+      was_sent : {now : Scene setup}
+          → IsReady Returns (sending start extent is_counted count)
+          → (bytes : List Byte) → Sees caller.slot (gathered setup caller old []).local now
+          → numbers bytes
+            ≡ bytes_in (seen_by now.process.memory caller.id) (toNat start) (size_of extent count)
+          → (more : List Buffer)
+          → Returns
+              (record {
+                arg = Arg.input (bytes ++ []);
+                out = none;
+                maxResult = limit_for extent is_counted count;
+              })
+              (gathered setup caller old more)
+      was_sent ready bytes sees found more = ready.next _ more (
+          as_input start extent is_counted count (bytes ++ []) (
+            ap numbers (append-nil bytes)
+            ∙ found
+            ∙ still_holds sees (toNat start) (size_of extent count) ready.within))
+
+      reads_input : (is_loose : Bool)
+          → IsReady Returns (sending start extent is_counted count)
+          → Reads Returns pins (
+              marshalIn
+                (cond is_loose pinData pinReadBuffer)
+                [ buffer_for AccessKind.read start (size_of extent count) ]
+                (limit_for extent is_counted count))
+      unfolding mapM marshalIn pinData pinReadBuffer
+      reads_input true ready =
+          let buffer = buffer_for AccessKind.read start (size_of extent count) in
+          let guards = guards_sent setup caller start buffer.size ready.within in
+          wp_bind _ _ (
+            wp_bind _ _ (
+              wp_bind _ _ (
+                wp_request (KernelReq.pinLoose buffer) (guards,
+                  λ _ sees bytes found. (_,
+                    unchanged {stay = gathered setup caller old (buffer ∷ pins)} sees,
+                    wp_bind _ _ (
+                      wp_user_start buffer
+                        (is_usable_or_empty sees refl buffer guards
+                          (grind_qf only ready.has_bytes)).1.0
+                        (wp_pure (
+                          wp_bind _ _ (
+                            wp_pure (wp_pure (wp_pure
+                              (was_sent ready bytes sees (found refl) (buffer ∷ pins)))))))))))))
+      reads_input false ready =
+          let buffer = buffer_for AccessKind.read start (size_of extent count) in
+          let guards = guards_sent setup caller start buffer.size ready.within in
+          wp_bind _ _ (
+            wp_bind _ _ (
+              wp_bind _ _ (
+                wp_request (KernelReq.pinRead buffer) (guards,
+                  λ _ sees bytes found. (_,
+                    unchanged {stay = gathered setup caller old (buffer ∷ pins)} sees,
+                    wp_bind _ _ (
+                      wp_user_start buffer
+                        (is_usable_or_empty sees refl buffer guards
+                          (grind_qf only ready.has_bytes)).1.0
+                        (wp_pure (
+                          wp_bind _ _ (
+                            wp_pure (wp_pure (wp_pure
+                              (was_sent ready bytes sees found (buffer ∷ pins)))))))))))))
+
+      reads_bytes : {size : ℕ} (is_loose : Bool)
+          → IsReady Returns (sending start extent is_counted count)
+          → size_of extent count ≡ size
+          → Reads Returns pins (
+              marshalIn
+                (cond is_loose pinData pinReadBuffer)
+                [ buffer_for AccessKind.read start size ]
+                (limit_for extent is_counted count))
+      reads_bytes is_loose ready same =
+          subst
+            (λ size. Reads Returns pins (
+              marshalIn (cond is_loose pinData pinReadBuffer)
+                [ buffer_for AccessKind.read start size ] (limit_for extent is_counted count)))
+            same (reads_input is_loose ready)
+
+      gives_room : (target : OutBuffer) (limit : Option ℕ)
+          → IsReady Returns (filling start extent is_counted count)
+          → let room = room_for start extent is_counted count in
+            ((result : ℕ)
+              → ([ buffer_for AccessKind.write start room.size ] ≡ target.ranges)
+                × (room.least result ≡ target.minWritten result)
+                × (limit_for extent is_counted count ≡ limit))
+            → Reads Returns pins (marshalOut target limit)
+      unfolding marshalOut
+      gives_room target _ ready same =
+          let rules : Rules = record { exact = target.exact; valid = target.valid } in
+          wp_pure (
+            transport
+              (λ i.
+                Returns
+                  (with_target
+                    (record target {
+                      ranges = (same 0).0 i;
+                      minWritten = λ result. (same result).1 i;
+                    })
+                    ((same 0).2 i))
+                  (gathered setup caller old pins))
+              (ready.next _ pins (as_output start extent is_counted count rules)))
+
+    reads_update : (size : ℕ) (form : Form) (limit : Option ℕ) (keeps : Byte → Byte → Bool)
+        → is_polled form ≡ false
+        → IsReady Returns (updating start (Listed.Extent.fixed size) form 0)
+        → Reads Returns pins (marshalInout start size limit keeps)
+    unfolding marshalInout pinReadBuffer
+    reads_update size form limit keeps is_plain ready =
+        let buffer = buffer_for AccessKind.write start size in
+        let guards : Guards setup (task_in setup caller entered) buffer = (refl,
+          λ address inside. inr (refl,
+            filled_is_written caller.wants address
+              (ready.may_fill address (grind_qf only inside)))) in
+        wp_bind _ _ (
+          wp_bind _ _ (
+            wp_request (KernelReq.pinRead buffer) (guards,
+              λ _ sees bytes found. (_,
+                unchanged {stay = gathered setup caller old (buffer ∷ pins)} sees,
+                wp_bind _ _ (
+                  wp_user_start buffer
+                    (is_usable_or_empty sees refl buffer guards (grind_qf only ready.has_bytes)).1.0
+                    (wp_pure (wp_pure (
+                        ready.next _ (buffer ∷ pins) (
+                          as_updated start size form bytes
+                            (record {
+                              exact = false;
+                              valid = λ new. List.all (List.zip bytes new) λ it. keeps it.0 it.1;
+                            })
+                            limit is_plain
+                            (found ∙ still_holds sees (toNat start) size ready.within))))))))))
+
+    reads_room : (size : ℕ) (form : Form) (limit : Option ℕ) (keeps : Byte → Byte → Bool)
+        → eqb size 128 ≡ true
+        → is_polled form ≡ false
+        → IsReady Returns (updating start (Listed.Extent.fixed 128) form 0)
+        → Reads Returns pins (marshalInout start size limit keeps)
+    reads_room size form limit keeps has_size is_plain ready =
+        let same : 128 ≡ size = grind_qf only has_size in
+        subst (λ n. Reads Returns pins (marshalInout start n limit keeps)) same
+          (reads_update 128 form limit keeps is_plain ready)
+
+    reads_entries : (index count : ℕ)
+        → IsReady Returns (updating start (Listed.Extent.items index 8) poll_entries count)
+        → Reads Returns pins (marshalPollfds start count)
+    unfolding marshalPollfds pinData outAtLeast
+    reads_entries index count ready =
+        let buffer = buffer_for AccessKind.read start (8 * count) in
+        let size : 8 * count ≡ count * 8 = omega in
+        let within : AreWithin [ range (toNat start) (8 * count) ] caller.wants.sent =
+          λ address inside. ready.within address (grind_qf only inside) in
+        let guards = guards_sent setup caller start (8 * count) within in
+        wp_bind _ _ (
+          wp_bind _ _ (
+            wp_request (KernelReq.pinLoose buffer) (guards,
+              λ _ sees bytes found.
+                let same =
+                  found refl
+                  ∙ still_holds sees (toNat start) (8 * count) within
+                  ∙ ap (bytes_in old (toNat start)) size in
+                (_, unchanged {stay = gathered setup caller old (buffer ∷ pins)} sees,
+                  wp_bind _ _ (
+                    wp_user_start buffer
+                      (is_usable_or_empty sees refl buffer guards
+                        (grind_qf only ready.has_bytes)).1.0
+                      (wp_pure (wp_pure (
+                          ready.next _ (buffer ∷ pins) (
+                            as_polled start index count (unanswered bytes 0) (
+                              was_unanswered bytes 0 refl
+                                (ap are_unanswered same ∙ grind_qf only ready.is_valid)
+                              ∙ same))))))))))
+
+  pub record IsSize (room address : ℕ) : Type 0 where
+    pub within : AreWithin [ range address 4 ] caller.wants.sent
+    pub is_valid : has_form (size_of_room room) (bytes_in old address 4) ≡ true
+    pub is_small : room < 65536
+
+  abbrev pub AreSizes : (room : ℕ) (addresses : List ℕ) → Type 0
+  AreSizes _ [] = Unit {0}
+  AreSizes room (first ∷ rest) = IsSize room first × AreSizes room rest
+
+  pub first_sizes : (room count : ℕ) (addresses : List ℕ)
+      → AreSizes room addresses
+      → AreSizes room (take count addresses)
+  first_sizes room (suc count) (_ ∷ rest) sizes = (sizes.0, first_sizes room count rest sizes.1)
+  first_sizes _ _ _ _ = tt
+
+  pub record AreReady (Returns : List Marshalled → Stay setup → Type 0)
+      (operands : List (Operand U64)) : Type 0 where
+    pub not_null : any is_null operands ≡ false
+    pub have_bytes : all (is_lendable toNat) operands ≡ true
+    pub within : AreWithin (sent_by toNat operands) caller.wants.sent
+    pub may_fill : AreWithin (map (span toNat) (rooms_of toNat operands)) caller.wants.filled
+    pub are_valid : HasForms old operands
+    pub next : (args : List Marshalled) (pins : List Buffer)
+        → WereRead old operands args
+        → Returns args (gathered setup caller old pins)
+
+  first_and_rest : (first : Operand U64) (rest : List (Operand U64))
+      → AreWithin (sent_by toNat (first ∷ rest)) caller.wants.sent
+      → HasForms old (first ∷ rest)
+      → (AreWithin (sent_by toNat [ first ]) caller.wants.sent
+          × AreWithin (sent_by toNat rest) caller.wants.sent)
+        × HasForms old [ first ]
+        × HasForms old rest
+  first_and_rest (a_path start size) rest within is_valid =
+      (split_within (range (toNat start) size) (sent_by toNat rest) caller.wants.sent within,
+        grind_qf only is_valid, grind_qf only is_valid)
+  first_and_rest (sending start extent _ count) rest within is_valid =
+      (split_within (range (toNat start) (size_of extent count)) (sent_by toNat rest)
+          caller.wants.sent within,
+        refl, is_valid)
+  first_and_rest (updating start extent _ count) rest within is_valid =
+      (split_within (range (toNat start) (size_of extent count)) (sent_by toNat rest)
+          caller.wants.sent within,
+        grind_qf only is_valid, grind_qf only is_valid)
+  first_and_rest _ _ within is_valid =
+      ((λ _ never. absurd (false≢true never), within), refl, is_valid)
+
+  split_rooms : (first : Operand U64) (rest : List (Operand U64))
+      → AreWithin (map (span toNat) (rooms_of toNat (first ∷ rest))) caller.wants.filled
+      → AreWithin (map (span toNat) (rooms_of toNat [ first ])) caller.wants.filled
+        × AreWithin (map (span toNat) (rooms_of toNat rest)) caller.wants.filled
+  split_rooms (filling start extent _ count) rest =
+      split_within (range (toNat start) (size_of extent count))
+        (map (span toNat) (rooms_of toNat rest)) caller.wants.filled
+  split_rooms (updating start extent _ count) rest =
+      split_within (range (toNat start) (size_of extent count))
+        (map (span toNat) (rooms_of toNat rest)) caller.wants.filled
+  split_rooms _ _ = λ within. (λ _ never. absurd (false≢true never), within)
+
+  pub has_sizes : (room : ℕ) (operands : List (Operand U64))
+      → AreWithin (sent_by toNat operands) caller.wants.sent
+      → HasForms old operands
+      → AreSizes room (sizes_in room operands)
+  has_sizes _ [] _ _ = tt
+  has_sizes room (updating start (Listed.Extent.fixed size) (size_of_room n) count ∷ rest) within
+        is_valid =
+      let parts =
+        first_and_rest (updating start (Listed.Extent.fixed size) (size_of_room n) count) rest
+          within is_valid in
+      let later = has_sizes room rest parts.0.1 parts.2 in
+      by_test (eqb size 4 && eqb n room && ltb room 65536)
+        (λ is_it.
+          let same : size ≡ 4 = grind_qf only is_it in
+          let same_room : n ≡ room = grind_qf only is_it in
+          let own : IsSize room (toNat start) = record {
+            within = λ address inside. parts.0.0 address (grind_qf only (inside, same));
+            is_valid =
+                (λ i.
+                  has_form (size_of_room (sym same_room i))
+                    (bytes_in old (toNat start) (sym same i)))
+                ∙ (both_true (has_form (size_of_room n) (bytes_in old (toNat start) size)) true
+                    parts.1).0;
+            is_small = grind_qf only is_it;
+          } in
+          rw is_it (own, later))
+        λ is_not. rw is_not later
+  has_sizes room (first ∷ rest) within is_valid =
+      let parts = first_and_rest first rest within is_valid in has_sizes room rest parts.0.1 parts.2
+
+  mod _ (word : ℕ → U64) (given : List U64) (room : ℕ) where
+    split_sizes : (first rest : List ℕ)
+        → AreSizes room (first ++ rest)
+        → AreSizes room first × AreSizes room rest
+    split_sizes [] _ sizes = (tt, sizes)
+    split_sizes (_ ∷ first) rest sizes =
+        let later = split_sizes first rest sizes.1 in ((sizes.0, later.0), later.1)
+
+    reads_operand :
+        {Returns : Marshalled → Stay setup → Type 0} (pins : List Buffer) (i : ℕ) (param : Param)
+        → (is_known param ≡ true)
+          × (has_room given param ≡ true)
+          × AreSizes room (size_for given param)
+          × (name_fits word old i param ≡ true)
+        → IsReady Returns (operand_at toNat word old (argNat given) i (kind_for room param))
+        → Wp caller.slot Returns Never
+            (let it = Param-truncate (word i) param in
+              Param-marshal given it (Param-buffer given it param) param)
+            (gathered setup caller old pins)
+    unfolding Param-truncate Param-marshal Param-buffer Extent-bytes outAtLeast outWhole
+        marshalShaped outItems getMm pinReadU32 pinRead
+    reads_operand pins i Param.int _ ready = wp_pure (ready.next _ pins (as_narrow (word i)))
+    reads_operand pins i Param.long _ ready = wp_pure (ready.next _ pins (as_wide (word i) none))
+    reads_operand pins i Param.maxCount _ ready =
+        wp_pure (ready.next _ pins (as_wide (word i) (some (toNat (word i)))))
+    reads_operand pins i (Param.inout (Extent.fixed size)) _ ready =
+        reads_update pins (word i) size (cond (eqb size 4) (size_of_room room) any_bytes) none
+          (λ _ _. true) grind_qf ready
+    reads_operand pins i (Param.inout (Extent.items index size)) known ready =
+        reads_room pins (word i) (argNat given index * size) in_room _ _ known.1 refl ready
+    reads_operand pins i (Param.fdSet index) known ready =
+        reads_room pins (word i) ((argNat given index + 63) / 64 * 8) any_bytes _ _ known.1 refl
+          ready
+    reads_operand pins i (Param.pollfds index) _ ready =
+        reads_entries pins (word i) index (argNat given index) ready
+    reads_operand pins i (Param.outSizedBy index) known ready =
+        let place = List.getD given index (ofNat 64 0) in
+        let buffer = buffer_for AccessKind.read place 4 in
+        let size = (known.2).0 in
+        wp_bind _ _ (
+          wp_bind _ _ (
+            wp_request (KernelReq.pinRead buffer) (guards_sent setup caller place 4 size.within,
+              λ _ sees bytes found.
+                let is_it =
+                  is_room_size bytes old (toNat place) room
+                    (found ∙ still_holds sees (toNat place) 4 size.within) size.is_valid
+                    size.is_small in
+                (_, unchanged {stay = gathered setup caller old (buffer ∷ pins)} sees,
+                  wp_pure (
+                    gives_room (buffer ∷ pins) (word i) _ _ ready λ _.
+                      (ap (λ n. [ buffer_for AccessKind.write (word i) n ]) (sym is_it), refl,
+                        refl))))))
+    reads_operand pins i (Param.const _) _ ready = wp_pure (ready.next _ pins (as_narrow (word i)))
+    reads_operand pins i (Param.flags _) _ ready = wp_pure (ready.next _ pins (as_narrow (word i)))
+    reads_operand pins i Param.null _ ready = wp_pure (ready.next _ pins (as_wide (word i) none))
+    reads_operand pins i Param.cString _ ready =
+        let size = path_size old 4096 (toNat (word i)) in
+        wp_bind _ _ (
+          reads_path size 4096 (word i) [] pins
+            (grind_qf only (ready.is_valid, length_of_bytes_in old (toNat (word i)) size))
+            (grind_qf only ready.is_valid) ready.within
+            λ bytes more same. wp_pure (ready.next _ more (as_path (word i) size bytes same)))
+    reads_operand pins i Param.taskName known ready =
+        let size = path_size old 4096 (toNat (word i)) in
+        wp_bind _ _ (
+          reads_path size 15 (word i) [] pins
+            (grind_qf only (known.3, length_of_bytes_in old (toNat (word i)) size))
+            (grind_qf only ready.is_valid) ready.within
+            λ bytes more same. wp_pure (ready.next _ more (as_path (word i) size bytes same)))
+    reads_operand pins i (Param.inCounted _) _ ready = reads_bytes pins (word i) true ready omega
+    reads_operand pins i (Param.inSized _) _ ready = reads_bytes pins (word i) false ready omega
+    reads_operand pins i (Param.inStruct _) _ ready = reads_input pins (word i) false ready
+    reads_operand pins i (Param.inArray (Extent.items _ _)) _ ready =
+        reads_input pins (word i) false ready
+    reads_operand pins i (Param.outReceived _) _ ready =
+        gives_room pins (word i) _ _ ready λ _. grind_qf
+    reads_operand pins i (Param.outCounted _ _) _ ready =
+        gives_room pins (word i) _ _ ready λ _. grind_qf
+    reads_operand pins i (Param.outOrCount index size) known ready =
+        let has_items = is_not_a_question (argNat given index) size _ known.1 ready.has_bytes in
+        gives_room pins (word i) _ _ ready λ _. grind_qf only has_items
+    reads_operand pins i (Param.outChecked _ _) _ ready =
+        gives_room pins (word i) _ _ ready λ _. grind_qf
+    reads_operand pins i (Param.outStruct _) _ ready =
+        gives_room pins (word i) _ _ ready λ _. grind_qf
+    reads_operand pins i (Param.outEvenOnError _) _ ready =
+        gives_room pins (word i) _ _ ready λ _. grind_qf
+    reads_operand pins i (Param.outPartial _) _ ready =
+        gives_room pins (word i) _ _ ready λ _. grind_qf
+    reads_operand pins i (Param.outPartialSized _) _ ready =
+        gives_room pins (word i) _ _ ready λ _. grind_qf
+    reads_operand pins i (Param.outStrings _ _) _ ready =
+        gives_room pins (word i) _ _ ready λ _. grind_qf
+    reads_operand pins i (Param.outShaped _ _) _ ready =
+        wp_bind _ _
+          (wp_bind _ _ (wp_get λ _ _. wp_pure (gives_room pins (word i) _ _ ready λ _. grind_qf)))
+    reads_operand pins i (Param.descriptor _ _) _ ready =
+        wp_pure (ready.next _ pins (as_narrow (word i)))
+    reads_operand pins i (Param.checked _ it) known ready = reads_operand pins i it known ready
+    reads_operand pins i (Param.optional it) known ready =
+        rw (is_whole (word i) it known.0) at
+          (reads_operand pins i it ((both_true _ _ known.0).0, known.1, known.2, known.3) ready)
+    reads_operand pins i (Param.perhaps it) known ready =
+        rw (is_whole (word i) it known.0) at
+          (reads_operand pins i it ((both_true _ _ known.0).0, known.1, known.2, known.3) ready)
+    reads_operand _ _ _ never _ = absurd (false≢true never.0)
+
+    reads_or_skips :
+        {Returns : Marshalled → Stay setup → Type 0} (pins : List Buffer) (i : ℕ) (param : Param)
+        → (is_known param ≡ true)
+          × (has_room given param ≡ true)
+          × AreSizes room (size_for given param)
+          × (name_fits word old i param ≡ true)
+        → IsReady Returns
+            (resolved toNat (operand_at toNat word old (argNat given) i (kind_for room param)))
+        → Wp caller.slot Returns Never
+            (marshalArg given (paired_at word i param))
+            (gathered setup caller old pins)
+    unfolding marshalArg
+    reads_or_skips {Returns} pins i param known ready =
+        let it = operand_at toNat word old (argNat given) i (kind_for room param) in
+        let Ready = λ (test : Bool). IsReady Returns (cond test (wide (word_of it)) it) in
+        by_test (is_absent toNat it)
+          (λ absent.
+            let (is_missing, is_zero) =
+              is_missing_there word old (argNat given) room i param known.0 absent in
+            let same = BitVec.ext (word_of it) (ofNat 64 0) (is_zero ∙ sym null_is_zero) in
+            wp_if (Param-isNull param (paired_at word i param).1) _ _
+              (λ _. wp_pure (
+                (subst Ready absent ready).next _ pins (
+                  subst (λ own. WasRead old (wide (word_of it)) (Marshalled-value own)) same
+                    (as_wide (word_of it) none))))
+              λ never. absurd (false≢true (sym never ∙ is_missing)))
+          λ present.
+            let there = subst Ready present ready in
+            rw (is_present_there word old (argNat given) room i param known.0 there.not_null)
+              (reads_operand pins i param known there)
+
+    pub reads_operands :
+        (i : ℕ) (params : List Param) {Returns : List Marshalled → Stay setup → Type 0}
+        (pins : List Buffer)
+        → all is_known params ≡ true
+        → all (has_room given) params ≡ true
+        → AreSizes room (sizes_for given params)
+        → names_fit word old i params ≡ true
+        → AreReady Returns (
+            map
+              (resolved toNat)
+              (operands_from toNat word old (argNat given) i (map (kind_for room) params)))
+        → Wp caller.slot Returns Never
+            (mapM (marshalArg given) (paired_from word i params))
+            (gathered setup caller old pins)
+    unfolding mapM
+    reads_operands _ [] pins _ _ _ _ ready = wp_pure (ready.next [] pins no_operands)
+    reads_operands i (param ∷ params) pins known rooms sizes names ready =
+        let first =
+          resolved toNat (operand_at toNat word old (argNat given) i (kind_for room param)) in
+        let rest =
+          map (resolved toNat)
+            (operands_from toNat word old (argNat given) (suc i) (map (kind_for room) params)) in
+        let parts = first_and_rest first rest ready.within ready.are_valid in
+        let tests = both_pass first rest ready.not_null ready.have_bytes in
+        wp_bind _ _ (
+          reads_or_skips pins i param ((both_true (is_known param) (all is_known params) known).0,
+              (both_true (has_room given param) (all (has_room given) params) rooms).0,
+              (split_sizes (size_for given param) (sizes_for given params) sizes).0,
+              (both_true (name_fits word old i param) (names_fit word old (suc i) params) names).0)
+            (record {
+              not_null = tests.0;
+              has_bytes = tests.1;
+              within = parts.0.0;
+              may_fill = (split_rooms first rest ready.may_fill).0;
+              is_valid = parts.1;
+              next = λ _ more was_read. wp_bind _ _ (
+                  reads_operands (suc i) params more
+                    ((and_right (is_known param) (all is_known params) known).1)
+                    ((and_right (has_room given param) (all (has_room given) params) rooms).1)
+                    (split_sizes (size_for given param) (sizes_for given params) sizes).1
+                    ((and_right (name_fits word old i param) (names_fit word old (suc i) params)
+                      names).1)
+                    (record {
+                      not_null = tests.2;
+                      have_bytes = tests.3;
+                      within = parts.0.1;
+                      may_fill = (split_rooms first rest ready.may_fill).1;
+                      are_valid = parts.2;
+                      next = λ _ most were_read.
+                          wp_pure (ready.next _ most (next_operand was_read were_read));
+                    }));
+            }))

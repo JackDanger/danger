@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the paths in a body mean, once its variables are ruled out. `id` is the body's item.
+
+from Rattle.syntax.specs.Ast use Ast, Sort, name_path
+from RattleReference.Names.Arguments use is_generic, parameter_named
+from RattleReference.Names.Bindings use clashes, is_named, same_namespace
+from RattleReference.Names.Headers use type_in
+from RattleReference.Names.Items use
+    Generic, Id, Item, Items, NameBinding, Namespace, Resolution, a_constant, a_data_type,
+    a_function, a_static, an_impl, braced, is_module_or_enum, is_trait, is_visible, item, no_item,
+    to_item, to_variant, types, values
+from RattleReference.Names.Outlines use
+    Path, Segment, bare_segment, from_here, from_trait, is_just, no_arguments, path_of, terms_of
+from RattleReference.Prelude use
+    Bool, List, Option, Result, Text, [], accepted, all, any, distinct, done, false, filter,
+    flat_map, invalid, is_empty, last_or, map, none, not, pure, require, some, spells, true,
+    try_map, undecided, when, without_last, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Types use Ty, head, leaf, node, of_hole, of_named, of_trait
+mod Lookups (items : Items) (id : Id) where
+from RattleReference.Names.Scopes items use
+    traits_named, scopes_of, names_in, lookup_here, item_of, module_of, prelude, resolve_path,
+    trait_named
+from RattleReference.Names.WrittenTypes items (type_in items) use
+    argument_in, arguments_for, length_in, trait_member, type_found, type_named
+
+abbrev pub here : Item
+here = item items id
+
+abbrev pub type_of : Ast Sort.type → Result Ty
+type_of = type_in items here
+
+abbrev pub length_of : Ast Sort.expr → Result Ty
+length_of = length_in here
+
+pub data Meaning : Type 0 where
+  an_item : Id → (arguments : List Ty) → Meaning  -- a function, a constant or a static
+  a_constructor : Ty → (variant : ℕ) (is_through_type : Bool) → Meaning  -- as `Self::A` is
+  a_const_parameter : Ty → Meaning
+  a_member : Ty → (name : Text) (arguments : List Ty) → Meaning  -- of one of the type's impls
+
+abbrev type_or_number : Ast Sort.argument → Result Ty
+type_or_number argument = elim (argument_in here false argument tt) [
+  | accepted it ↦ pure it.0
+  | _ ↦ argument_in here true argument
+]
+
+-- Those of a method. It isn't known yet, so each is a type if it can be.
+abbrev pub type_arguments : Segment → Result (List Ty)
+type_arguments segment = do
+  require (is_empty segment.equations) "only a bound gives associated types"
+  try_map (terms_of here segment) type_or_number
+
+abbrev definition : Ty → Item
+definition τ = elim (head τ) [ of_named it ↦ item items it | _ ↦ no_item ]
+
+-- `Type::name`. A variant comes before the members of impls.
+abbrev type_relative : (is_through_type : Bool) → Namespace → Path → Result Meaning
+type_relative is_through_type namespace (start, path) = do
+  let last = last_or (bare_segment []) path
+  τ ← type_named true here (start, without_last path)
+  elim (map (λ (it : NameBinding). it.target)
+      (filter (is_named namespace last.name) (definition τ).bindings)) [
+        | [ to_variant _ index ] ↦ no_arguments last >> pure (a_constructor τ index is_through_type)
+        | _ ↦ do pure (a_member τ last.name (← type_arguments last))
+      ]
+
+abbrev struct_constructor : Namespace → Ty → Result Meaning
+struct_constructor namespace τ = elim (definition τ).kind [
+  | a_data_type false [ variant ] ↦ do
+    require (not (definition τ).is_extern) "an extern type has no constructor"
+    when (same_namespace namespace values) do
+      require (all (λ field. is_visible items id field.visibility) variant.fields)
+          "a constructor is private"
+      elim variant.form [ braced ↦ invalid "a struct needs braces" | _ ↦ done ]
+    pure (a_constructor τ 0 false)
+  | _ ↦ invalid "not a struct"
+]
+
+abbrev applied : Segment → Item × List Ty → Result Meaning
+applied segment (target, known) = do
+  pure (an_item target.id (← arguments_for true here target known segment))
+
+abbrev item_named : Namespace → List Segment → Result Meaning
+item_named namespace path = do
+  found ← resolve_path here namespace path
+  let reached = item_of found.binding
+  let type = λ (target : Resolution). type_found true here target found.segment
+  elim found.rest [
+    | [] ↦ elim found.binding.target [
+      | to_variant enum index ↦ do pure (a_constructor (← type (to_item enum)) index false)
+      | target ↦
+          if elim reached.kind [
+            | a_function _ ↦ true
+            | a_constant _ _ ↦ true
+            | a_static _ _ ↦ true
+            | _ ↦ false
+          ]
+          then applied found.segment (reached, [])
+          else type target >>= struct_constructor namespace
+    ]
+    | member ∷ more ↦
+        if is_trait reached && is_empty more
+        then trait_member true here (leaf of_hole) (reached, found.segment) values member.name
+          >>= applied member
+        else type_relative (not (is_module_or_enum reached)) namespace (from_here, path)
+  ]
+
+-- `<T as Trait>::f` takes the trait's defaults, where `Trait::f` infers its arguments.
+abbrev meaning_of : Namespace → Path → Result Meaning
+meaning_of _ (from_trait type trait, [ member ]) = do
+  applied member
+      (← trait_member false here (← type_of type) (← trait_named here trait) values member.name)
+meaning_of namespace (from_here, [ only ]) =
+    if spells "Self" only.name
+    then type_named false here (from_here, [ only ]) >>= struct_constructor namespace
+    else elim (parameter_named here namespace only.name) [
+      | some τ ↦ do
+        require (same_namespace namespace values) "a type parameter isn't a value"
+        pure (a_const_parameter τ)
+      | none ↦ item_named namespace [ only ]
+    ]
+meaning_of namespace (from_here, first ∷ rest) =
+    if is_generic here types first.name
+    then type_relative true namespace (from_here, first ∷ rest)
+    else item_named namespace (first ∷ rest)
+meaning_of namespace path = type_relative true namespace path
+
+abbrev pub value_of : Ast Sort.path → Result Meaning
+value_of path = meaning_of values (path_of path)
+
+-- A path before braces.
+abbrev pub struct_of : Ast Sort.path → Result (Ty × ℕ)
+struct_of path = meaning_of types (path_of path) >>= elim [
+  | a_constructor τ variant _ ↦ pure (τ, variant)
+  | _ ↦ type_of (Ast.named_type path) >> undecided "an associated type stands before braces"
+]
+
+-- A lone name in a pattern binds a variable unless it names a constant or a constructor.
+abbrev pub lone_name : Text → Result (Option Meaning)
+lone_name name =
+    if is_empty (lookup_here here values name) && not (is_generic here values name)
+    then pure none
+    else value_of (name_path name) >>= elim [
+      | an_item found _ ↦ elim (item items found).kind [
+        | a_function _ ↦ pure none
+        | a_constant _ _ ↦ pure (some (an_item found []))
+        | _ ↦ invalid "a pattern names a static"
+      ]
+      | constructor ↦ pure (some constructor)
+    ]
+
+abbrev traits_among : List NameBinding → List Item
+traits_among names = filter is_trait (map item_of names)
+
+-- Those that the module or the prelude names, and the one being declared or implemented.
+abbrev pub traits_in_scope : List Id
+traits_in_scope =
+    let of_prelude = traits_among (distinct clashes (prelude here.crate)) in
+    let named = flat_map traits_named (scopes_of here) ++ of_prelude in
+    let around : Id = elim (item items here.parent).kind [
+      | an_impl record { implements = some (node (of_trait trait) _); .. } ↦ trait
+      | _ ↦ here.parent
+    ] in
+    map (λ (it : Item). it.id) (filter is_trait [ item items around ] ++ named)

@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Both sides take storage from the stack, and give it back.
+
+from Prim.Native.Nat use ◌-◌
+from Rattle.specializer_rules.specs.Following use Side, run
+use Rattle.specializer_rules.specs.Lemmas.Building.Exiting
+from RattleDenotation.Context use Context, concrete, performs
+from RattleDenotation.Denotation use Flow, or_fault, run_action, write
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, update
+use RattleDenotation.Operations
+from RattleDenotation.Operations use Call, on_memory
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.MemoryOp use allocate_stack
+from RattleLanguage.Syntax use Body, Local, Ty, skip, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete
+use RattleLanguage.Value
+from RattleLanguage.Value use Pointer, Value, ptr
+use RattleMirOptimizer.Proofs.Hiding.Laws
+from RattleMirOptimizer.Proofs.Hiding.Laws use acting, hides_at, hides_fault
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Carries, Grows, Hides, Known, KnowsPointer, Relation, Secrets, knowing
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits, run_single, write-fits
+from RattleMirOptimizer.Proofs.Promote.Assignments use accepts, write-accepts
+from RattleMirOptimizer.Proofs.Promote.Matching use accepted_fits
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+use RattleSpecializer.Meaning
+from RattleTrees.Node use op, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from std.Bool use Bool, false, true
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {setting : Setting} {Last : Relation Flow Flow} {now : Secrets} where
+  pub both_free :
+      (context : Context) (ty : Ty) (own : Concrete) (layout : Layout) (pointer : Pointer)
+      {t s : Code Flow}
+      → (concrete context ty ≡ some own) × (layout_of context.declarations own ≡ some layout)
+      → Hides setting Last now t s
+      → let last = run_action (end_storage context ty (ptr pointer)) in
+        Hides setting Last now (last >>= λ _. t) (last >>= λ _. s)
+  both_free _ _ _ layout pointer {t} {s} (is_type, laid) h =
+      rw (is_type, laid)
+        (hides_at (node-bind {E = Operations.Op ⊕ Call} _ λ _. t)
+          (node-bind {E = Operations.Op ⊕ Call} _ λ _. s)
+          (Laws.freeing pointer layout.size _ _
+            (hides_at (pure-bind Value.unit λ _. t) (pure-bind Value.unit λ _. s) h)))
+
+abbrev in_storage_then : Side → Local → Ty → Body → Locals → (Flow → Code Flow) → Value → Code Flow
+in_storage_then side x ty body l k pointer =
+    or_fault (write side.context side.types l x pointer) >>= λ inner.
+    run side body inner >>= λ flow. run_action (end_storage side.context ty pointer) >>= λ _. k flow
+
+storage-then :
+    (side : Side) (x : Local) (ty : Ty) (body : Body) (l : Locals) (k : Flow → Code Flow)
+    (own : Concrete) (layout : Layout)
+    → (concrete side.context ty ≡ some own)
+      × (layout_of side.context.declarations own ≡ some layout)
+    → (run side (with_storage x ty body ⨾ skip) l >>= k)
+      ≡ node (
+          op
+            (inl (on_memory (allocate_stack layout.size layout.align)))
+            λ pointer. in_storage_then side x ty body l k (ptr pointer))
+storage-then side x ty body l k _ layout (is_type, laid) =
+    let begins : begin_storage side.context ty
+        ≡ performs (on_memory (allocate_stack layout.size layout.align)) λ it. some (ptr it) =
+      rw (is_type, laid) refl in
+    ap (λ t. t >>= k) (run_single side.context side.types (with_storage x ty body) l)
+    ∙ bind_assoc _ _ k
+    ∙ (λ i. run_action (begins i) >>= λ pointer. inside pointer i)
+    ∙ node-bind {E = Operations.Op ⊕ Call} _ _
+    ∙ λ i. node (
+        op (inl (on_memory (allocate_stack layout.size layout.align)))
+          λ pointer. pure-bind (ptr pointer) (in_storage_then side x ty body l k) i)
+  where
+    inside : (pointer : Value)
+        → (in_storage_then side x ty body l pure pointer >>= k)
+          ≡ in_storage_then side x ty body l k pointer
+    inside pointer = bind_assoc _ _ k ∙ λ i.
+        or_fault (write side.context side.types l x pointer) >>= λ inner.
+        (bind_assoc (run side body inner) _ k ∙ λ j. run side body inner >>= λ flow.
+        (bind_assoc (run_action (end_storage side.context ty pointer)) (λ _. pure flow) k ∙ λ h.
+        run_action (end_storage side.context ty pointer) >>= λ _. pure-bind flow k h)
+          j)
+          i
+
+pub both_allocate :
+    {setting : Setting} {Last : Relation Flow Flow} {now : Secrets} (new old : Side) (x y : Local)
+    (s t : Ty) (a b : Body) (l m : Locals) (k rest : Flow → Code Flow) (own : Concrete)
+    (layout : Layout)
+    → (concrete new.context s ≡ some own) × (layout_of new.context.declarations own ≡ some layout)
+    → (concrete new.context s ≡ concrete old.context t)
+      × (new.context.declarations ≡ old.context.declarations)
+    → ((more : Known) (pointer : Pointer)
+        → Grows now more
+        → KnowsPointer more pointer
+        → Carries now.known.stored more
+        → Fits old.context old.types y (ptr pointer)
+        → let free =
+            λ (it : Code Flow). run_action (end_storage new.context s (ptr pointer)) >>= λ _. it in
+          Fits new.context new.types x (ptr pointer)
+          × Hides setting Last
+              (knowing now more)
+              (run new a (update l x (ptr pointer)) >>= λ flow. free (k flow))
+              (run old b (update m y (ptr pointer)) >>= λ flow. free (rest flow)))
+    → Hides setting Last now
+        (run new (with_storage x s a ⨾ skip) l >>= k)
+        (run old (with_storage y t b ⨾ skip) m >>= rest)
+both_allocate {setting} {Last} {now} new old x y s t a b l m k rest own layout (is_type, laid)
+      (same_type, same_program) inner =
+    hides_at (storage-then new x s a l k own layout (is_type, laid))
+      (storage-then old y t b m rest own layout (sym same_type ∙ is_type, rw (← same_program) laid))
+      (acting (inl (on_memory (allocate_stack layout.size layout.align))) _ _ tt
+        λ more pointer grows known carries.
+          by_test more pointer (inner more pointer grows known carries) _ refl)
+  where
+    ends_alike : (pointer : Pointer)
+        → end_storage old.context t (ptr pointer) ≡ end_storage new.context s (ptr pointer)
+    ends_alike _ = rw (← same_type, ← same_program) refl
+
+    by_test : (more : Known) (pointer : Pointer)
+        → (Fits old.context old.types y (ptr pointer)
+            → let free = λ (it : Code Flow).
+              run_action (end_storage new.context s (ptr pointer)) >>= λ _. it in
+              Fits new.context new.types x (ptr pointer)
+              × Hides setting Last
+                  (knowing now more)
+                  (run new a (update l x (ptr pointer)) >>= λ flow. free (k flow))
+                  (run old b (update m y (ptr pointer)) >>= λ flow. free (rest flow)))
+        → (test : Bool) → accepts old.context old.types y (ptr pointer) ≡ test
+        → Hides setting Last
+            (knowing now more)
+            (in_storage_then new x s a l k (ptr pointer))
+            (in_storage_then old y t b m rest (ptr pointer))
+    by_test _ pointer _ false refused =
+        hides_at refl
+          (rw (write-accepts old.context old.types m y (ptr pointer), refused) (fault-bind _))
+          hides_fault
+    by_test _ pointer then true accepted =
+        let fit = accepted_fits old.context old.types y (ptr pointer) accepted in
+        let (fits, h) = then fit in
+        hides_at (rw (write-fits new.context new.types l x (ptr pointer) fits) (pure-bind _ _))
+          (rw (write-fits old.context old.types m y (ptr pointer) fit, ends_alike pointer)
+            (pure-bind _ _))
+          h

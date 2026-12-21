@@ -1,0 +1,760 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds and reads tables. `compiler/backend/abi/tables` has their format, and the routines that build them.
+
+ghost { from Rattle.assembler.specs.Assembler use Appends, Given, Is, ◌▹◌ };
+ghost { use Rattle.assembler.specs.Labels };
+ghost { from Rattle.assembler.specs.Labels use IsMade };
+ghost {
+  from Rattle.assembler.types use
+    instruction-AluOp as AluOp, instruction-Condition as Condition, instruction-Register as Register
+};
+ghost { from Rattle.limits.specs.TheConstants use MAX_OFFSET };
+ghost { from Rattle.mir.specs.Meaning use function_ref_of, generic_arg_of };
+ghost { from Rattle.x64_backend.specs.Emits use Adds, Agrees, Emits, EmitsUsing, ReadsSlot };
+ghost { from Rattle.x64_backend.specs.Frames.Slots use first_argument };
+ghost {
+  from Rattle.x64_backend.specs.Frames.Tables use
+    DynConstant, Each, FindMethod, IsInScope, LoadMethod, OverflowIfEqual, StartUnlessReady,
+    StartsAs, TestInfo, WitnessIn, dyn_depth
+};
+ghost { from Rattle.x64_refinement.specs.Instructions use Instruction, Mem };
+ghost { use Rattle.x64_refinement.specs.Internal.Codegen as shared };
+ghost { from Rattle.x64_refinement.specs.Internal.Frame use Plan, above, below };
+ghost { use Rattle.x64_refinement.specs.Internal.Generic as spec };
+ghost { use RattleLanguage.Syntax };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from RattleTables.Requests use constant_request, field_request, vtable_request };
+ghost { from std.List use map };
+
+pub mod needs;
+pub mod pools;
+
+use crate::codegen::Codegen;
+use crate::frame::{TABLES, at, at_depth};
+use crate::refusal::Refusal;
+use crate::scopes::table::ScopeTables;
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::RelativeOp::{Call, JumpIf, LoadAddress};
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, AluOp, Assembler, Condition, Label, Register, ShiftOp};
+use base::ItemId;
+use limits::MAX_OFFSET;
+use mir::{FunctionRef, GenericArg, List, Local, TermIndex};
+use object::{Runtime, Symbol};
+use recipes::Slots;
+pub use recipes::format::{CODE, CONST_VALUE, SIZE};
+use recipes::format::{FIRST_PART, INFO, WITNESS, routine};
+
+/// The flag of a scalar, within a type's info.
+const SCALAR_BIT: i32 = 0x200_0000;
+
+/// What the code so far wants of its function's table.
+#[derive(Drop)]
+pub struct OwnTable {
+    pub(crate) is_read: bool,
+    pub(crate) slots: Slots,
+    pub(crate) scoped: ScopeTables,
+}
+
+/// Leaves a function's own table in `rax`, with its slots filled. That is its descriptor, which is in
+/// `r10`, if it is generic.
+pub fn find_own_table(
+    asm: &mut Assembler,
+    id: ItemId,
+    count: u32,
+    slots: &Slots,
+) -> Result<(), Refusal>
+    ensures appends {
+        OnOk result (
+          (plan : Plan)
+          → plan.f.generics.parameter_count ≡ count
+          → StartsAs plan slots.now
+          → Appends asm.old asm.new (spec.StartWith plan plan.needs.slot_count id))
+    }
+    ensures settles { OnOk result (Labels.Settles asm.old asm.new) }
+{
+    if slots.has_steps() {
+        name_own_table(asm, id, count);
+        start_unless_ready(asm, id, at(Rax, slots.ready()));
+        return Ok(());
+    }
+
+    if count == 0 {
+        return Err(Refusal::IllTyped);
+    }
+    asm.emit(Mov(Rax, Reg(R10)));
+    Ok(())
+}
+
+fn name_own_table(asm: &mut Assembler, id: ItemId, count: u32)
+    ensures appends { (plan : Plan) → Appends asm.old asm.new (spec.NameOwnTable plan count id) }
+    ensures settles { Labels.Settles asm.old asm.new }
+{
+    if count == 0 {
+        asm.refer(LoadAddress(Rax), Symbol::Shortcut(id));
+    } else {
+        asm.emit(Mov(Rax, Reg(R10)));
+    }
+}
+
+fn start_unless_ready(asm: &mut Assembler, id: ItemId, ready: Address)
+    ensures appends { Appends asm.old asm.new (StartUnlessReady ready id) }
+    ensures settles { Labels.Settles asm.old asm.new }
+{
+    let done = asm.new_label();
+    let to_done = done.label();
+    asm.emit(Mov(Rsi, Mem(ready)));
+    jump_if_filled(asm, Rsi, to_done);
+
+    asm.emit(Mov(Rsi, Reg(Rax)));
+    asm.refer(LoadAddress(Rdi), Symbol::Recipe(id));
+    asm.refer(Call, Symbol::Runtime(Runtime::Table(routine::START)));
+    asm.bind(done);
+}
+
+/// Jumps unless the type, whose info can be read, is a scalar.
+pub fn skip_unless_scalar(asm: &mut Assembler, table: Register, scratch: Register, to: Label)
+    requires { IsMade asm.old to }
+    ensures appends { Appends asm.old asm.new (spec.SkipUnlessFlagged table scratch to) }
+    ensures settles { Labels.Settles asm.old asm.new }
+{
+    asm.emit(Mov(scratch, Mem(at(table, INFO))));
+    asm.emit(Alu(AluOp::And, scratch, Imm(SCALAR_BIT)));
+    asm.jump(JumpIf(Condition::Equal), to);
+}
+
+/// A word of the cache is zero until it is filled.
+fn jump_if_filled(asm: &mut Assembler, word: Register, done: Label)
+    requires { IsMade asm.old done }
+    ensures appends {
+        Appends asm.old asm.new (shared.JumpWhen word Condition.NotEqual (shared.small 0) done)
+    }
+    ensures settles { Labels.Settles asm.old asm.new }
+{
+    asm.emit(Alu(AluOp::Cmp, word, Imm(0)));
+    asm.jump(JumpIf(Condition::NotEqual), done);
+}
+
+impl<'a> Codegen<'a> {
+    fn overflow_if(&mut self, word: Register, value: i32)
+        ensures { Adds self.old self.new (OverflowIfEqual word value) }
+    {
+        self.emit(Alu(AluOp::Cmp, word, Imm(value)));
+        self.asm.refer(JumpIf(Condition::Equal), Symbol::Runtime(Runtime::Overflow));
+    }
+
+    fn load_slot(&mut self, to: Register, offset: i32)
+        ensures { ReadsSlot self.old self.new to offset λ word. Is (Instruction.Mov to (Mem word)) }
+    {
+        self.table.is_read = true;
+        self.emit(Mov(to, Mem(TABLES)));
+        self.emit(Mov(to, Mem(at(to, offset))));
+    }
+
+    /// This goes by way of `r8`.
+    pub fn add_slot(&mut self, to: Register, offset: i32)
+        ensures {
+            ReadsSlot self.old self.new Register.R8 offset
+              λ word. Is (Instruction.Alu AluOp.Add to (Mem word))
+        }
+    {
+        self.table.is_read = true;
+        self.emit(Mov(R8, Mem(TABLES)));
+        self.emit(Alu(AluOp::Add, to, Mem(at(R8, offset))));
+    }
+
+    /// The table is laid out if it is a local's type.
+    pub fn load_table(&mut self, to: Register, term: TermIndex) -> Result<(), Refusal>
+        ensures { OnOk result (Emits self.old self.new (λ plan. shared.LoadTable plan to term)) }
+    {
+        let offset = self.table.slots.term(term)?;
+        self.load_slot(to, offset);
+        Ok(())
+    }
+
+    pub fn load_vtable(&mut self, witness: TermIndex) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. shared.LoadSlot plan Register.Rax (vtable_request witness)))
+        }
+    {
+        let offset = self.table.slots.vtable(witness)?;
+        self.load_slot(Rax, offset);
+        Ok(())
+    }
+
+    fn load_field_type(
+        &mut self,
+        to: Register,
+        term: TermIndex,
+        path: &[(u32, u32)],
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. shared.LoadSlot plan to (field_request term path.now)))
+        }
+    {
+        let offset = self.table.slots.field_type(term, path)?;
+        self.load_slot(to, offset);
+        Ok(())
+    }
+
+    /// Loads a generic function's descriptor.
+    pub fn load_site(
+        &mut self,
+        to: Register,
+        id: ItemId,
+        arguments: List<'_, GenericArg>,
+    ) -> Result<(), Refusal>
+        ensures emits {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. spec.LoadSite plan to id (map generic_arg_of arguments)))
+        }
+        ensures depth { OnOk result (self.new.depth ≡ self.old.depth) }
+    {
+        let offset = self.table.slots.callee(id, arguments)?;
+        self.load_slot(to, offset);
+        Ok(())
+    }
+
+    /// Loads the type at the end of a path of fields.
+    pub fn load_type(
+        &mut self,
+        to: Register,
+        term: TermIndex,
+        path: &[(u32, u32)],
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (Emits self.old self.new (λ plan. spec.LoadType plan to term path.now))
+        }
+    {
+        if path.len() == 0 {
+            return Ok(self.load_layout(to, term)?);
+        }
+        Ok(self.load_field_type(to, term, path)?)
+    }
+
+    /// A local's type needs no second slot for its layout.
+    pub fn load_layout(&mut self, to: Register, term: TermIndex) -> Result<(), Refusal>
+        ensures { OnOk result (Emits self.old self.new (λ plan. spec.LoadType plan to term [])) }
+    {
+        if self.table.slots.is_required(term) {
+            return Ok(self.load_table(to, term)?);
+        }
+
+        let offset = self.table.slots.layout(term)?;
+        self.load_slot(to, offset);
+        Ok(())
+    }
+
+    /// Aborts unless the type has a layout. This changes only `rax`.
+    pub fn check_layout(&mut self, term: TermIndex) -> Result<(), Refusal>
+        ensures { OnOk result (Emits self.old self.new (λ plan. spec.CheckLayout plan term)) }
+    {
+        if self.table.slots.is_required(term) {
+            self.table.is_read = true;
+            return Ok(());
+        }
+        Ok(self.test_info(term)?)
+    }
+
+    fn test_info(&mut self, term: TermIndex) -> Result<(), Refusal>
+        ensures { OnOk result (Emits self.old self.new (λ plan. TestInfo plan term)) }
+    {
+        self.load_layout(Rax, term)?;
+        self.emit(Mov(Rax, Mem(at(Rax, INFO))));
+        self.overflow_if(Rax, 0);
+        Ok(())
+    }
+
+    /// Leaves a term's table in `rax`, laid out.
+    pub fn lay_out(&mut self, term: TermIndex) -> Result<(), Refusal>
+        ensures { OnOk result (Emits self.old self.new (λ plan. spec.LayOut plan term)) }
+    {
+        self.check_layout(term)?;
+        self.load_layout(Rax, term)?;
+        Ok(())
+    }
+
+    /// Leaves a generic argument's table in `rax`. For a `dyn`'s witness, that is its vtable.
+    fn table_of(&mut self, argument: GenericArg) -> Result<(), Refusal>
+        ensures {
+            OnOk result
+              (Emits self.old self.new (λ plan. spec.TableOf plan (generic_arg_of argument)))
+        }
+    {
+        match argument {
+            GenericArg::Known(term) => self.load_table(Rax, term)?,
+            GenericArg::FromTable(vtable) => self.load_scalar(Rax, vtable)?,
+            GenericArg::TablePart(vtable, index) => {
+                self.load_scalar(Rax, vtable)?;
+                self.emit(Mov(Rax, Mem(part_word(index)?)));
+                self.overflow_if(Rax, 0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Shifts `rdx` left by the logarithm of the alignment of the type in `rax`, which is the low
+    /// bits of its info.
+    pub fn scale_by_align(&mut self)
+        ensures { Adds self.old self.new spec.ScaleByAlign }
+    {
+        self.emit(Mov(Rcx, Mem(at(Rax, INFO))));
+        self.emit(Shift(ShiftOp::Shl, Rdx));
+    }
+
+    /// Leaves a laid-out type in `rax`.
+    pub fn type_of(&mut self, ty: GenericArg) -> Result<(), Refusal>
+        ensures {
+            OnOk result (Emits self.old self.new (λ plan. spec.TypeOf plan (generic_arg_of ty)))
+        }
+    {
+        match ty {
+            GenericArg::Known(term) => self.lay_out(term)?,
+            GenericArg::FromTable(_) => return Err(Refusal::Unsupported),
+            GenericArg::TablePart(vtable, index) => {
+                self.table_of(GenericArg::TablePart(vtable, index))?
+            }
+        }
+        Ok(())
+    }
+
+    /// Leaves a witness in `rax`.
+    pub fn load_witness(&mut self, witness: GenericArg) -> Result<(), Refusal>
+        ensures {
+            OnOk result
+              (Emits self.old self.new (λ plan. spec.LoadWitness plan (generic_arg_of witness)))
+        }
+    {
+        match witness {
+            GenericArg::Known(term) => self.load_table(Rax, term)?,
+            GenericArg::FromTable(vtable) => self.witness_in(GenericArg::FromTable(vtable))?,
+            GenericArg::TablePart(vtable, index) => {
+                self.witness_in(GenericArg::TablePart(vtable, index))?
+            }
+        }
+        Ok(())
+    }
+
+    fn witness_in(&mut self, vtable: GenericArg) -> Result<(), Refusal>
+        ensures {
+            OnOk result (Emits self.old self.new (λ plan. WitnessIn plan (generic_arg_of vtable)))
+        }
+    {
+        self.table_of(vtable)?;
+        self.emit(Mov(Rax, Mem(at(Rax, WITNESS))));
+        Ok(())
+    }
+
+    /// Lists the arguments' tables in a temporary.
+    pub fn list_tables(&mut self, arguments: List<'_, GenericArg>) -> Result<Address, Refusal>
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new
+                (λ plan. spec.ListTables plan self.old.depth (map generic_arg_of arguments)))
+        }
+        ensures depth {
+            IfOk result λ it. (plan : Plan)
+              → Agrees plan self.old
+              → (self.new.depth ≡ spec.list_depth self.old.depth
+                    (map generic_arg_of arguments))
+                × (it ≡ below Register.Rbp self.new.depth)
+        }
+    {
+        if arguments.len() > limits::MAX_OFFSET as usize / 8 {
+            return Err(Refusal::LargeFrame);
+        }
+
+        let start = self.temporary(8 * arguments.len() as u32, 8)?;
+        self.store_tables(self.depth, arguments)?;
+        Ok(start)
+    }
+
+    /// The first goes `depth` below `rbp`.
+    fn store_tables(
+        &mut self,
+        mut depth: u32,
+        arguments: List<'_, GenericArg>,
+    ) -> Result<(), Refusal>
+        requires { depth ≤ MAX_OFFSET }
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. spec.StoreTables plan depth (map generic_arg_of arguments)))
+        }
+    {
+        for argument in arguments {
+            let GenericArg::Known(term) = argument else {
+                return Err(Refusal::Unsupported);
+            };
+            self.load_argument(term)?;
+            self.store(at_depth(depth), Rax);
+            depth = word_above(depth);
+        }
+        Ok(())
+    }
+
+    fn load_argument(&mut self, term: TermIndex) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan.
+                Given (term < spec.term_count plan) (shared.LoadTable plan Register.Rax term)))
+        }
+    {
+        self.expect_term(term)?;
+        self.load_table(Rax, term)?;
+        Ok(())
+    }
+
+    fn load_position(&mut self, index: u32)
+        ensures {
+            Adds self.old self.new (Given (index < 2 ^ 32) (shared.LoadWord Register.Rsi index))
+        }
+    {
+        self.load_word(Rsi, index as u64);
+    }
+
+    pub fn expect_term(&self, term: TermIndex) -> Result<(), Refusal>
+        ensures { OnOk result ((plan : Plan) → Agrees plan self.now → term < spec.term_count plan) }
+    {
+        let count = self.generics.parameter_count();
+
+        if term >= count && (term - count) as usize >= self.generics.terms().len() {
+            return Err(Refusal::IllTyped);
+        }
+        Ok(())
+    }
+
+    /// Leaves a function's descriptor in `rax`.
+    pub fn descriptor(&mut self, function: FunctionRef<'_>) -> Result<(), Refusal>
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new
+                (λ plan. spec.Descriptor plan self.old.depth (function_ref_of function)))
+        }
+        ensures depth {
+            OnOk result (
+              (plan : Plan)
+              → Agrees plan self.old
+              → self.new.depth ≡ spec.descriptor_depth self.old.depth
+                  (function_ref_of function))
+        }
+    {
+        match function {
+            FunctionRef::Function(id, arguments) => self.function_descriptor(id, arguments)?,
+            FunctionRef::Method(witness, trait_id, index, arguments) => {
+                self.method_descriptor(witness, trait_id, index, arguments)?
+            }
+            FunctionRef::Indirect(pointer) => self.load_scalar(Rax, pointer)?,
+            FunctionRef::IndirectC(_) => return Err(Refusal::Unsupported),
+        }
+        Ok(())
+    }
+
+    fn function_descriptor(
+        &mut self,
+        id: ItemId,
+        arguments: List<'_, GenericArg>,
+    ) -> Result<(), Refusal>
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.Descriptor plan self.old.depth
+                  (Syntax.function id (map generic_arg_of arguments))))
+        }
+        ensures depth {
+            OnOk result ((plan : Plan) → Agrees plan self.old → self.new.depth ≡ self.old.depth)
+        }
+    {
+        if is_empty(&arguments) {
+            self.asm.refer(LoadAddress(Rax), Symbol::Descriptors(id));
+            // The symbol is at the descriptor's code.
+            self.emit(Lea(Rax, at(Rax, 8)));
+        } else {
+            self.load_site(Rax, id, arguments)?;
+        }
+        Ok(())
+    }
+
+    /// Leaves a method's descriptor in `rax`. It aborts if the method has no value.
+    pub fn method_descriptor(
+        &mut self,
+        witness: GenericArg,
+        trait_id: ItemId,
+        index: u32,
+        arguments: List<'_, GenericArg>,
+    ) -> Result<(), Refusal>
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan. spec.Descriptor plan self.old.depth (
+                Syntax.method
+                  (generic_arg_of witness)
+                  trait_id index
+                  (map generic_arg_of arguments))))
+        }
+        ensures depth {
+            OnOk result (
+              (plan : Plan)
+              → Agrees plan self.old
+              → self.new.depth ≡ spec.descriptor_depth self.old.depth (
+                  Syntax.method
+                    (generic_arg_of witness)
+                    trait_id index
+                    (map generic_arg_of arguments)))
+        }
+    {
+        match witness {
+            GenericArg::Known(term) => {
+                self.load_method(term, index, arguments)?;
+            }
+            GenericArg::FromTable(vtable) => {
+                self.dyn_method(GenericArg::FromTable(vtable), index, arguments)?
+            }
+            GenericArg::TablePart(vtable, part) => {
+                self.dyn_method(GenericArg::TablePart(vtable, part), index, arguments)?
+            }
+        }
+        Ok(())
+    }
+
+    fn load_method(
+        &mut self,
+        witness: TermIndex,
+        index: u32,
+        arguments: List<'_, GenericArg>,
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. LoadMethod plan witness index (map generic_arg_of arguments)))
+        }
+    {
+        self.expect_terms(arguments.clone())?;
+        let offset = self.table.slots.method(witness, index, arguments)?;
+        self.load_slot(Rax, offset);
+        Ok(())
+    }
+
+    fn expect_terms(&self, mut arguments: List<'_, GenericArg>) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              (plan : Plan)
+              → Agrees plan self.now
+              → Each (IsInScope plan) (map generic_arg_of arguments))
+        }
+    {
+        while let Some(argument) = arguments.next() {
+            let GenericArg::Known(term) = argument else {
+                return Err(Refusal::Unsupported);
+            };
+            self.expect_term(term)?;
+        }
+        Ok(())
+    }
+
+    fn dyn_method(
+        &mut self,
+        witness: GenericArg,
+        index: u32,
+        arguments: List<'_, GenericArg>,
+    ) -> Result<(), Refusal>
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.DynMethod plan self.old.depth
+                  (generic_arg_of witness)
+                  index
+                  (map generic_arg_of arguments)))
+        }
+        ensures depth {
+            OnOk result (
+              (plan : Plan)
+              → Agrees plan self.old
+              → self.new.depth ≡ dyn_depth self.old.depth (map generic_arg_of arguments))
+        }
+    {
+        if is_empty(&arguments) {
+            self.table_of(witness)?;
+            self.emit(Mov(Rax, Mem(method_word(index)?)));
+        } else {
+            self.name_member(witness, index)?;
+            self.find_method(arguments)?;
+        }
+        Ok(())
+    }
+
+    /// Passes a vtable and an index to a routine.
+    fn name_member(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan. spec.NameMember plan (generic_arg_of witness) index))
+        }
+    {
+        self.table_of(witness)?;
+        self.emit(Mov(Rdi, Reg(Rax)));
+        self.load_position(index);
+        Ok(())
+    }
+
+    fn find_method(&mut self, arguments: List<'_, GenericArg>) -> Result<(), Refusal>
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new
+                (λ plan. FindMethod plan self.old.depth (map generic_arg_of arguments)))
+        }
+        ensures depth {
+            OnOk result (
+              (plan : Plan)
+              → Agrees plan self.old
+              → self.new.depth ≡ spec.list_depth self.old.depth
+                  (map generic_arg_of arguments))
+        }
+    {
+        self.load_count(Rcx, &arguments);
+        let list = self.list_tables(arguments)?;
+        self.emit(Lea(Rdx, list));
+        self.call_runtime(Runtime::Table(routine::METHOD));
+        Ok(())
+    }
+
+    fn load_count(&mut self, to: Register, arguments: &List<'_, GenericArg>)
+        ensures {
+            Adds self.old self.new (shared.LoadWord to (length (map generic_arg_of arguments.now)))
+        }
+    {
+        self.load_word(to, arguments.len() as u64);
+    }
+
+    pub fn read_open_variant(
+        &mut self,
+        start: Address,
+        term: TermIndex,
+        path: &[(u32, u32)],
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result
+              (Emits self.old self.new (λ plan. spec.ReadOpenVariant plan start term path.now))
+        }
+    {
+        self.load_address(Rsi, start);
+        self.load_type(Rdi, term, path)?;
+        self.call_runtime(Runtime::Table(routine::READ_VARIANT));
+        Ok(())
+    }
+
+    /// The value is at `rsi`.
+    pub fn write_open_tag(&mut self, term: TermIndex, variant: u32) -> Result<(), Refusal>
+        ensures {
+            OnOk result (Emits self.old self.new (λ plan. spec.WriteOpenTag plan term variant))
+        }
+    {
+        self.load_layout(Rdi, term)?;
+        self.load_word(Rdx, variant as u64);
+        self.call_runtime(Runtime::Table(routine::WRITE_TAG));
+        Ok(())
+    }
+
+    fn load_constant_address(&mut self, witness: TermIndex, index: u32) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. shared.LoadSlot plan Register.Rsi (constant_request witness index)))
+        }
+    {
+        let offset = self.table.slots.constant(witness, index)?;
+        self.load_slot(Rsi, offset);
+        Ok(())
+    }
+
+    pub fn read_constant(
+        &mut self,
+        local: Local,
+        witness: GenericArg,
+        index: u32,
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan.
+                spec.FindConstant plan (generic_arg_of witness) index
+                ▹ shared.Read plan local (above Register.Rsi 0)))
+        }
+    {
+        self.find_constant(witness, index)?;
+        self.read(local, at(Rsi, 0))?;
+        Ok(())
+    }
+
+    /// Leaves the address of a witness's constant in `rsi`.
+    fn find_constant(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. spec.FindConstant plan (generic_arg_of witness) index))
+        }
+    {
+        match witness {
+            GenericArg::Known(term) => self.load_constant_address(term, index)?,
+            GenericArg::FromTable(vtable) => {
+                self.dyn_constant(GenericArg::FromTable(vtable), index)?
+            }
+            GenericArg::TablePart(vtable, part) => {
+                self.dyn_constant(GenericArg::TablePart(vtable, part), index)?
+            }
+        }
+        Ok(())
+    }
+
+    fn dyn_constant(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal>
+        ensures {
+            OnOk result
+              (Emits self.old self.new (λ plan. DynConstant plan (generic_arg_of witness) index))
+        }
+    {
+        self.name_member(witness, index)?;
+        self.call_runtime(Runtime::Table(routine::CONSTANT));
+        self.emit(Mov(Rsi, Reg(Rax)));
+        Ok(())
+    }
+}
+
+fn word_above(depth: u32) -> u32
+    ensures { result ≡ depth - 8 }
+{
+    depth.saturating_sub(8)
+}
+
+// These two are for a vtable in `rax`.
+
+fn method_word(index: u32) -> Result<Address, Refusal>
+    ensures { IfOk result λ it. it ≡ below Register.Rax (8 + 8 * index) }
+{
+    if index >= limits::MAX_TERMS {
+        return Err(Refusal::LargeTable);
+    }
+    Ok(at(Rax, at_depth(8 + 8 * index).offset))
+}
+
+fn part_word(index: u32) -> Result<Address, Refusal>
+    ensures { IfOk result λ it. it ≡ above Register.Rax (32 + 8 * index) }
+{
+    if index >= limits::MAX_TERMS {
+        return Err(Refusal::LargeTable);
+    }
+    Ok(at(Rax, (FIRST_PART as u32 + 8 * index) as i32))
+}
+
+pub fn is_empty(arguments: &List<'_, GenericArg>) -> bool
+    ensures empty { result ≡ true → arguments.now ≡ [] }
+    ensures not_empty {
+        result ≡ false → arguments.now ≡ first_argument arguments.now ∷ drop 1 arguments.now
+    }
+{
+    arguments.len() == 0
+}

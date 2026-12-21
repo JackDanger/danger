@@ -1,0 +1,693 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- walk/memory/address.rt: an address through the steps of the fold, and the value of the address
+-- where it ends.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.machine.specs.Sizes use factor
+from Rattle.machine.types use Scale
+from Rattle.mid.specs.Graph use Line
+from Rattle.mid.specs.Meaning use Regs, address, base_of, effect, index_of, operand
+from Rattle.mid.types use Addr, Base, Index, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling use
+    After-frame, After-map, Agrees, Apart, Fine, Gave-read, Has-more, Linked, Stepped-self,
+    after_then, widen-Inside, widen_twice
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling.Composing use
+    Apart-of, Gave-Word, Gave-then, Gets-none, Open-next, Stepped-then, Valued-by, Valued-read,
+    Valued-then
+from Rattle.simplify.specs.Rules.Addressing use
+    AddrHas, AddrLive, AddrPremise, Computed, Folded, Folds, OffsetBy, Reaches, StepRead, StepWalk,
+    Turned
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Told use
+    Aimed, Gave, Gets, Has, Held, HeldIn, Holding, Live, Open, Speaks, Stepped, ToldAt, ValueOf,
+    Valued, WalkOk, Word, Worded, expr_word, inst_word, no_reg, no_word, operand_word, out_of,
+    values_of, widen
+from Rattle.simplify.specs.Walk.Values use any_known
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-memory-Version as Version, walk-memory-address-Step as Step,
+    walk-state-Dest as Dest, walk-state-Walk as Walk, walk-tables-value_table-Expr as Expr
+from Rattle.simplify_theory.specs.Uses use All, base, index
+from Rattle.walk_rules.specs.Lemmas.Addresses use
+    Near, Near-add_r, Near-of, Near-same, address_is, plain_word, regrouped, sum_of
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use Within, known
+from Rattle.walk_theory.specs.Facts use AllHold, Fact, Holds, Names, current, value_of
+from Rattle.walk_theory.specs.Leaves use After, Under
+from Rattle.walk_theory.specs.Lemmas.Walks use All-split, all_join
+from Rattle.walk_theory.specs.Walked use Wordy
+from Rattle.wide_run.specs.Run use Mem
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLemmas.Proofs.Tests use eq_of_Passes-eqb
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use FitsSigned, of_ℤ, w32, w64
+from native.Bits use bit_and-zero
+from native.Bool use eqb
+from std.Bool use Bool, false
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- an address unchanged
+pub has_wider : (sc sc' : ℕ → Bool) (i : (x : ℕ) → Passes (sc x) → Passes (sc' x)) (a : Addr)
+    → AddrHas sc a
+    → AddrHas sc' a
+has_wider sc sc' i a h =
+    (Has-more sc sc' i (base a.base) h.0, (Has-more sc sc' i (index a.index) h.1.0, tt))
+
+pub Folds-self : (fs : List Fact) (sc : ℕ → Bool) (w : Walk) (a : Addr)
+    → ToldAt fs sc w
+    → AddrHas sc a
+    → Folds fs sc w w a a
+unfolding Gave-read
+Folds-self fs sc w a told has = record {
+  gave = Gave-read fs sc w Dest.Fresh no_word (Operand.Imm 0) told omega (
+      Gets-none (current w.version.nth ∷ fs) no_word (Operand.Imm 0)
+        λ area ρ ρ' ε m under v e. some-injective _ _ e);
+  has = has_wider sc (widen sc []) (widen-Inside sc []) a has;
+  same = λ area ρ ρ' ε m under. (under, refl);
+  near = λ area ρ ρ' ε m under. refl;
+}
+
+pub Folded-self : (w : Walk) (a : Addr) → WalkOk w → AddrLive (out_of w) a → Folded w w a a
+Folded-self w a ok live = record {
+  ok = ok;
+  stepped = Stepped-self w;
+  indexes = live;
+  folds = λ whole fs sc told has. Folds-self fs sc w a told has;
+}
+
+-- ---- a step that reads
+pub Under-tail : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) (c : Fact) (fs : List Fact)
+    → Under (c ∷ fs) area ρ ρ' ε m
+    → Under fs area ρ ρ' ε m
+Under-tail area ρ ρ' ε m c fs u = (u.0, u.1.1)
+
+pub Folded-read : (w₀ w : Walk) (a b c : Addr)
+    → Folded w₀ w a b
+    → StepRead (out_of w) (values_of w) b (Step.To c)
+    → Folded w₀ w a c
+Folded-read w₀ w a b c f r = record {
+  ok = f.ok;
+  stepped = f.stepped;
+  indexes = r.0;
+  folds = λ whole fs sc told has.
+      let g = f.folds whole fs sc told has in
+      let y = g.gave in
+      let q = r.1 (y.facts ++ fs) (widen sc y.lines) y.told.knows g.has in
+      record {
+        gave = y;
+        has = q.0;
+        same = λ area ρ ρ' ε m under.
+            After-map area m y.lines ρ' _ _
+              (λ τ h. (h.0,
+                sym (
+                    q.1 area ρ τ ε m
+                      (Under-tail area ρ τ ε m (current w₀.version.nth) (y.facts ++ fs) h.0))
+                  ∙ h.1))
+              (g.same area ρ ρ' ε m under);
+        near = λ area ρ ρ' ε m u.
+            sym (
+              q.1 area ρ ρ' ε m
+                (Under-tail area ρ ρ' ε m (current w₀.version.nth) (y.facts ++ fs) u))
+            ∙ g.near area ρ ρ' ε m u;
+      };
+}
+
+pub folded-Turned : (w₀ w : Walk) (a b c : Addr) → Folded w₀ w a b → Turned b c → Folded w₀ w a c
+folded-Turned w₀ w a b c f t = record {
+  ok = f.ok;
+  stepped = f.stepped;
+  indexes = t.2 (out_of w) f.indexes;
+  folds = λ whole fs sc told has.
+      let g = f.folds whole fs sc told has in
+      let y = g.gave in
+      record {
+        gave = y;
+        has = t.1 (widen sc y.lines) g.has;
+        same = λ area ρ ρ' ε m under.
+            After-map area m y.lines ρ' _ _ (λ τ h. (h.0, sym (t.0 area τ) ∙ h.1))
+              (g.same area ρ ρ' ε m under);
+        near = λ area ρ ρ' ε m u. sym (t.0 area ρ') ∙ g.near area ρ ρ' ε m u;
+      };
+}
+
+-- ---- steps in turn
+Under-more : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) (w w₁ : Walk) (fs gs hs : List Fact)
+    → w₁.version ≡ w.version
+    → Under (current w₁.version.nth ∷ hs ++ (gs ++ fs)) area ρ ρ' ε m
+    → Under (current w.version.nth ∷ (hs ++ gs) ++ fs) area ρ ρ' ε m
+Under-more area ρ ρ' ε m w w₁ fs gs hs e u =
+    subst (λ (l : List Fact). Under (current w.version.nth ∷ l) area ρ ρ' ε m)
+      (sym (append_assoc hs gs fs))
+      (subst (λ (x : Version). Under (current x.nth ∷ hs ++ (gs ++ fs)) area ρ ρ' ε m) e u)
+
+under_back : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) (w w₁ : Walk) (fs : List Fact)
+    → w₁.version ≡ w.version
+    → Under (current w.version.nth ∷ fs) area ρ ρ' ε m
+    → Under (current w₁.version.nth ∷ fs) area ρ ρ' ε m
+under_back area ρ ρ' ε m w w₁ fs e u =
+    subst (λ (x : Version). Under (current x.nth ∷ fs) area ρ ρ' ε m) (sym e) u
+
+-- the facts of two rules, apart
+pub Under-split :
+    (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) (w w₁ : Walk) (fs gs hs : List Fact)
+    → w₁.version ≡ w.version
+    → Under (current w.version.nth ∷ (hs ++ gs) ++ fs) area ρ ρ' ε m
+    → Under (current w₁.version.nth ∷ hs ++ (gs ++ fs)) area ρ ρ' ε m
+Under-split area ρ ρ' ε m w w₁ fs gs hs e u =
+    subst (λ (x : Version). Under (current x.nth ∷ hs ++ (gs ++ fs)) area ρ ρ' ε m) (sym e)
+      (subst (λ (l : List Fact). Under (current w.version.nth ∷ l) area ρ ρ' ε m)
+        (append_assoc hs gs fs) u)
+
+pub Under-drop : (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) (c : Fact) (fs gs hs : List Fact)
+    → Under (c ∷ (hs ++ gs) ++ fs) area ρ ρ' ε m
+    → Under (c ∷ gs ++ fs) area ρ ρ' ε m
+Under-drop area ρ ρ' ε m c fs gs hs u =
+    let v = subst (λ (l : List Fact). Under (c ∷ l) area ρ ρ' ε m) (append_assoc hs gs fs) u in
+    (v.0, (v.1.0, (All-split (Holds area ρ ρ' ε m) hs (gs ++ fs) v.1.1).1))
+
+held_link :
+    (sc : ℕ → Bool) (fs gs : List Fact) → Linked sc fs gs no_word (Operand.Imm 0) no_word no_word
+held_link sc fs gs area ρ ρ' ε m under v e = (v, e, λ τ a o h. e)
+
+pub Folded-then :
+    (w w₁ w₂ : Walk) (a b c : Addr) → Folded w w₁ a b → Folded w₁ w₂ b c → Folded w w₂ a c
+unfolding Gave-then
+Folded-then w w₁ w₂ a b c f k = record {
+  ok = k.ok;
+  stepped = Stepped-then w w₁ w₂ f.stepped k.stepped;
+  indexes = k.indexes;
+  folds = λ whole fs sc told has.
+      let g = f.folds (k.stepped.whole whole) fs sc told has in
+      let y = g.gave in
+      let h = k.folds whole (y.facts ++ fs) (widen sc y.lines) y.told g.has in
+      let z = h.gave in
+      let same_version = f.stepped.fixed.version in
+      record {
+        gave =
+            Gave-then fs sc w w₁ w₂ Dest.Fresh no_word no_word no_word (Operand.Imm 0)
+              (Operand.Imm 0) whole told tt y f.stepped k.stepped z
+              (held_link sc (current w.version.nth ∷ fs) y.facts);
+        has =
+            has_wider (widen (widen sc y.lines) z.lines) (widen sc (y.lines ++ z.lines))
+              (widen_twice sc y.lines z.lines) c h.has;
+        same = λ area ρ ρ' ε m under.
+            after_then area m y.lines z.lines ρ' _ _ (g.same area ρ ρ' ε m under) λ τ p.
+              After-map area m z.lines τ _ _
+                (λ σ q.
+                  (Under-more area ρ σ ε m w w₁ fs y.facts z.facts same_version q.0, q.1 ∙ p.1))
+                (h.same area ρ τ ε m
+                  (under_back area ρ τ ε m w w₁ (y.facts ++ fs) same_version p.0));
+        near = λ area ρ ρ' ε m u.
+            h.near area ρ ρ' ε m (Under-split area ρ ρ' ε m w w₁ fs y.facts z.facts same_version u)
+            ∙ g.near area ρ ρ' ε m
+                (Under-drop area ρ ρ' ε m (current w.version.nth) fs y.facts z.facts u);
+      };
+}
+
+-- a fold, and then the value of its address
+pub lea_value : (area : ℕ) (ρ : Regs) (m : Mem) (a : Addr)
+    → value_of area ρ m (Inst.Lea no_reg a) ≡ some (address area ρ a)
+unfolding effect
+lea_value area ρ m a = refl
+
+-- a word that reads an address: where two addresses are the same, so is the word
+abbrev pub Moves : Word → Word → Addr → Addr → Type 0
+Moves p q a b =
+    (area : ℕ) (τ ρ' : Regs) (m : Mem) (v : ℕ)
+    → address area τ b ≡ address area ρ' a
+    → p area ρ' m ≡ some v
+    → q area τ m ≡ some v
+
+pub lea_Moves :
+    (a b : Addr) → Moves (inst_word (Inst.Lea no_reg a)) (inst_word (Inst.Lea no_reg b)) a b
+lea_Moves a b area τ ρ' m v same e =
+    lea_value area τ m b ∙ ap some same ∙ sym (lea_value area ρ' m a) ∙ e
+
+Gets-folded :
+    (sc' : ℕ → Bool) (c : Fact) (fs gs hs : List Fact) (ys zs : List Line) (o : Operand)
+    (a b : Addr) (p q : Word)
+    → Moves p q a b
+    → All (Speaks sc') gs
+    → All Wordy zs
+    → Apart sc' zs
+    → ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+        → Under (c ∷ fs) area ρ ρ' ε m
+        → After area m ys ρ'
+            λ ρ₁. Under (c ∷ gs ++ fs) area ρ ρ₁ ε m × Near (sum_of area ρ₁ b) (sum_of area ρ' a))
+    → Gets (c ∷ gs ++ fs) q zs o hs
+    → Gets (c ∷ fs) p (ys ++ zs) o (hs ++ gs)
+Gets-folded sc' c fs gs hs ys zs o a b p q moves speaks wz az same second area ρ ρ' ε m under v e =
+    after_then area m ys zs ρ' _ _ (same area ρ ρ' ε m under) λ τ h.
+      let u = h.0 in
+      let word : q area τ m ≡ some v =
+        moves area τ ρ' m v (address_is area τ b ∙ h.1 ∙ sym (address_is area ρ' a)) e in
+      let next = second area ρ τ ε m u v word in
+      let facts = (All-split (Holds area ρ τ ε m) gs fs u.1.1).0 in
+      let fine : Fine area m ρ ε sc' gs τ τ = (u.0, facts, λ x t. refl) in
+      After-map area m zs τ _ _ (λ σ r. (r.0.0, all_join (Holds area ρ σ ε m) hs gs r.0.1 r.1.1))
+        (After-frame area m ρ ε sc' gs τ zs τ _ speaks wz az fine next)
+
+Gave-Gets :
+    (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk) (dest : Dest) (p p' : Word) (r : Operand)
+    (g : Gave fs sc w w' dest p r)
+    → Gets (current w.version.nth ∷ fs) p' g.lines r g.facts
+    → Gave fs sc w w' dest p' r
+Gave-Gets fs sc w w' dest p p' r g gets = record {
+  lines = g.lines;
+  facts = g.facts;
+  appended = g.appended;
+  wordy = g.wordy;
+  new = g.new;
+  once = g.once;
+  gets = gets;
+  stable = g.stable;
+  told = g.told;
+  result = g.result;
+  landed = g.landed;
+  history = g.history;
+  stays = g.stays;
+  clean = g.clean;
+  homes = g.homes;
+  roles = g.roles;
+  named = g.named;
+  sourceless = g.sourceless;
+}
+
+abbrev nothing_word : Word
+nothing_word area ρ m = none
+
+pub Valued-Folded_by : (w w₁ w₂ : Walk) (dest : Dest) (a b : Addr) (o : Operand) (p q : Word)
+    → Moves p q a b
+    → Folded w w₁ a b
+    → Valued w₁ w₂ dest (AddrPremise b) q o
+    → Valued w w₂ dest (AddrPremise a) p o
+unfolding Gave-then Gave-Gets
+Valued-Folded_by w w₁ w₂ dest a b o p q moves f v = record {
+  ok = v.ok;
+  stepped = Stepped-then w w₁ w₂ f.stepped v.stepped;
+  indexes = v.indexes;
+  gave = λ whole fs sc told op pre.
+      let g = f.folds (v.stepped.whole whole) fs sc told pre in
+      let y = g.gave in
+      let sc₁ = widen sc y.lines in
+      let op₁ = Open-next sc (out_of w) (out_of w₁) dest y.lines op f.stepped.regs y.new in
+      let k = v.gave whole (y.facts ++ fs) sc₁ y.told op₁ g.has in
+      let never : Gave (y.facts ++ fs) sc₁ w₁ w₂ dest nothing_word o =
+        Gave-Gets (y.facts ++ fs) sc₁ w₁ w₂ dest _ nothing_word o k
+          λ area ρ ρ' ε m u n e. absurd (none-ne-some n e) in
+      let whole_gave =
+        Gave-then fs sc w w₁ w₂ dest no_word nothing_word nothing_word (Operand.Imm 0) o whole told
+          op y f.stepped v.stepped never λ area ρ ρ' ε m u n e. absurd (none-ne-some n e) in
+      let regs₁ = y.told.knows.regs in
+      let speaks_g : All (Speaks sc₁) y.facts =
+        (All-split (Speaks sc₁) y.facts fs y.told.knows.speaks).0 in
+      let apart_z : Apart sc₁ k.lines = Apart-of sc₁ (out_of w₁) dest k.lines regs₁ op₁ k.new in
+      let gets₂ : Gets (current w.version.nth ∷ y.facts ++ fs) q k.lines o k.facts =
+        subst (λ (x : Version). Gets (current x.nth ∷ y.facts ++ fs) q k.lines o k.facts)
+          f.stepped.fixed.version k.gets in
+      Gave-Gets fs sc w w₂ dest nothing_word p o whole_gave (
+        Gets-folded sc₁ (current w.version.nth) fs y.facts k.facts y.lines k.lines o a b p q moves
+          speaks_g k.wordy apart_z g.same gets₂);
+}
+
+pub Valued-Folded : (w w₁ w₂ : Walk) (dest : Dest) (a b : Addr) (o : Operand)
+    → Folded w w₁ a b
+    → Valued w₁ w₂ dest (AddrPremise b) (inst_word (Inst.Lea no_reg b)) o
+    → Valued w w₂ dest (AddrPremise a) (inst_word (Inst.Lea no_reg a)) o
+Valued-Folded w w₁ w₂ dest a b o f v =
+    Valued-Folded_by w w₁ w₂ dest a b o (inst_word (Inst.Lea no_reg a))
+      (inst_word (Inst.Lea no_reg b)) (lea_Moves a b) f v
+
+pub disp_zero : (z : ℤ) → FitsSigned w32 z → Passes (eqb (of_ℤ w32 z) 0) → z ≡ pos 0
+disp_zero (pos n) f t = ap pos (eq_of_Passes-eqb n 0 t)
+disp_zero (negsuc n) f t =
+    let e = eq_of_Passes-eqb (of_ℤ w32 (negsuc n)) 0 t in absurd (omega (e, f.fits))
+
+-- an address that is a register
+pub Computed-Reg : (w : Walk) (dest : Dest) (at : Addr) (b : Reg)
+    → WalkOk w
+    → at.base ≡ Base.Reg b
+    → at.index ≡ Index.None
+    → at.disp ≡ pos 0
+    → Live (out_of w) (Operand.Reg b)
+    → Computed w w dest at (Operand.Reg b)
+Computed-Reg w dest at b ok eb ei ed live = record {
+  valued =
+      Valued-read w dest (AddrPremise at) (inst_word (Inst.Lea no_reg at)) (Operand.Reg b) ok live
+        λ fs sc told pre. (rw eb at pre.0,
+          Gets-none (current w.version.nth ∷ fs) (inst_word (Inst.Lea no_reg at)) (Operand.Reg b)
+            λ area ρ ρ' ε m under v e.
+              let word = under.0.0 b.id in
+              let same : some (address area ρ' at) ≡ some v = sym (lea_value area ρ' m at) ∙ e in
+              let sum : sum_of area ρ' at ≡ ρ' b.id + 0 + 0 = rw (eb, ei, ed) in
+              sym (plain_word (ρ' b.id) word)
+              ∙ ap (λ (n : ℕ). n % 2 ^ 64) (sym sum)
+              ∙ sym (address_is area ρ' at)
+              ∙ some-injective _ _ same);
+  says = λ whole fs sc told op pre area ρ ρ' ε m under.
+      let sum : sum_of area ρ' at ≡ ρ' b.id + 0 + 0 = rw (eb, ei, ed) in
+      rw sum (Near-same _ _ omega);
+}
+
+-- an address that goes to a register of its own
+lea_Worded : (at : Addr) (k : Known) (fs : List Fact) (sc : ℕ → Bool)
+    → Reaches at k
+    → AddrPremise at fs sc
+    → Worded (Expr.Lea at) k fs sc
+lea_Worded at k fs sc reaches pre = (pre,
+    λ area ρ ρ' ε m under v e.
+      let same : some (address area ρ' at) ≡ some v = sym (lea_value area ρ' m at) ∙ e in
+      rw (← some-injective _ _ same) (reaches area ρ' under.0.1.1))
+
+pub Reaches-any : (at : Addr) → Reaches at any_known
+Reaches-any at area ρ _ =
+    let small : address area ρ at < 2 ^ 64 = rw (address_is area ρ at) omega in
+    (omega, omega, bit_and-zero _)
+
+pub Reaches-area : (at : Addr) (d : ℕ) (k : Known)
+    → at.base ≡ Base.Area
+    → at.index ≡ Index.None
+    → of_ℤ w64 at.disp ≡ d
+    → d < 2 ^ 31
+    → Within (known 1 (2 ^ 63 + 2 ^ 31) 0) (k_of k)
+    → Reaches at k
+Reaches-area at d k framed plain disp short within area ρ placed =
+    let sum : sum_of area ρ at ≡ area + 0 + d = rw (framed, plain, disp) in
+    let is : address area ρ at ≡ (area + 0 + d) % 2 ^ 64 =
+      address_is area ρ at ∙ ap (λ (n : ℕ). n % 2 ^ 64) sum in
+    within _ (omega (is, placed.0, placed.1), omega (is, placed.0, placed.1), bit_and-zero _)
+
+pub Computed-value : (w w' : Walk) (dest : Dest) (at : Addr) (k : Known) (r : Operand)
+    → Reaches at k
+    → ValueOf w w' dest (Expr.Lea at) k r
+    → Computed w w' dest at r
+unfolding Valued-by Gave-Word
+Computed-value w w' dest at k r reaches h = record {
+  valued =
+      Valued-by w w' dest (Worded (Expr.Lea at) k) (AddrPremise at) (expr_word (Expr.Lea at))
+        (inst_word (Inst.Lea no_reg at)) r h.valued
+        λ fs sc told pre. (lea_Worded at k fs sc reaches pre, λ area ρ ρ' ε m under v e. e);
+  says = λ whole fs sc told op pre area ρ ρ' ε m under.
+      let read : operand ρ' r ≡ address area ρ' at =
+        h.says whole fs sc told op (lea_Worded at k fs sc reaches pre) area ρ ρ' ε m under
+          (address area ρ' at) (lea_value area ρ' m at) in
+      Near-of _ _ (read ∙ address_is area ρ' at);
+}
+
+-- a register that a rule was given stays a register of the function
+pub Aimed-on :
+    {w w' : Walk} (dest : Dest) → Stepped w w' → Aimed (out_of w) dest → Aimed (out_of w') dest
+Aimed-on {w} {w'} (Dest.Reg d) s a = let more = s.regs in omega
+Aimed-on {w} {w'} Dest.Fresh s a = tt
+
+pub base_Agrees : (sc : ℕ → Bool) (area : ℕ) (ρ σ : Regs) (b : Base)
+    → Has sc (base b)
+    → Agrees sc ρ σ
+    → base_of area σ b ≡ base_of area ρ b
+base_Agrees sc area ρ σ (Base.Reg r) h same = same r.id h
+base_Agrees sc area ρ σ Base.Area h same = refl
+
+index-Agrees : (sc : ℕ → Bool) (area : ℕ) (ρ σ : Regs) (i : Index)
+    → Has sc (index i)
+    → Agrees sc ρ σ
+    → index_of area σ i ≡ index_of area ρ i
+index-Agrees sc area ρ σ Index.None h same = refl
+index-Agrees sc area ρ σ (Index.Scaled r k) h same = rw (same r.id h)
+
+-- ---- the steps of fold
+-- a step that reads, as a step that may write
+pub read_Walk : (w : Walk) (a : Addr) (st : Step)
+    → WalkOk w
+    → AddrLive (out_of w) a
+    → StepRead (out_of w) (values_of w) a st
+    → StepWalk w w a st
+read_Walk w a Step.Done ok live r = Folded-self w a ok live
+read_Walk w a (Step.To b) ok live r = Folded-read w w a a b (Folded-self w a ok live) r
+
+-- a step from another spelling of the address
+pub folded_from : (w w' : Walk) (a b c : Addr) → Turned a b → Folded w w' b c → Folded w w' a c
+folded_from w w' a b c t f = record {
+  ok = f.ok;
+  stepped = f.stepped;
+  indexes = f.indexes;
+  folds = λ whole fs sc told has.
+      let g = f.folds whole fs sc told (t.1 sc has) in
+      record {
+        gave = g.gave;
+        has = g.has;
+        same = λ area ρ ρ' ε m under.
+            After-map area m g.gave.lines ρ' _ _ (λ τ h. (h.0, h.1 ∙ sym (t.0 area ρ')))
+              (g.same area ρ ρ' ε m under);
+        near = λ area ρ ρ' ε m u. g.near area ρ ρ' ε m u ∙ sym (t.0 area ρ');
+      };
+}
+
+-- what lines that gave a word leave
+pub Gave-After :
+    (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk) (dest : Dest) (p : Word) (o : Operand)
+    (g : Gave fs sc w w' dest p o)
+    → ToldAt fs sc w
+    → Open sc (out_of w) dest
+    → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+    → Under (current w.version.nth ∷ fs) area ρ ρ' ε m
+    → (v : ℕ) → p area ρ' m ≡ some v
+    → After area m g.lines ρ' λ σ.
+      (operand σ o ≡ v)
+      × Under (current w.version.nth ∷ g.facts ++ fs) area ρ σ ε m
+      × Agrees sc ρ' σ
+Gave-After fs sc w w' dest p o g told op area ρ ρ' ε m under v e =
+    let c = current w.version.nth in
+    let fine₀ : Fine area m ρ ε sc (c ∷ fs) ρ' ρ' = (under.0, under.1, λ x t. refl) in
+    let apart : Apart sc g.lines = Apart-of sc (out_of w) dest g.lines told.knows.regs op g.new in
+    After-map area m g.lines ρ' _ _
+      (λ σ h.
+        (h.0.0, (h.1.0, (h.1.1.0, all_join (Holds area ρ σ ε m) g.facts fs h.0.1 h.1.1.1)), h.1.2))
+      (After-frame area m ρ ε sc (c ∷ fs) ρ' g.lines ρ' _ (λ x out. tt, told.knows.speaks) g.wordy
+        apart fine₀ (g.gets area ρ ρ' ε m under v e))
+
+-- lines that gave a word, taken only for having run
+unfoldable pub held_of :
+    (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk) (p : Word) (o : Operand)
+    (g : Gave fs sc w w' Dest.Fresh p o)
+    → ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+        → Under (current w.version.nth ∷ fs) area ρ ρ' ε m
+        → (v : ℕ) × (p area ρ' m ≡ some v))
+    → Held fs sc w w'
+held_of fs sc w w' p o g total = record {
+  lines = g.lines;
+  facts = g.facts;
+  appended = g.appended;
+  wordy = g.wordy;
+  new = g.new;
+  once = g.once;
+  gets = λ area ρ ρ' ε m under v e.
+      let t = total area ρ ρ' ε m under in
+      After-map area m g.lines ρ' _ _ (λ σ h. (some-injective _ _ e, h.1))
+        (g.gets area ρ ρ' ε m under t.0 t.1);
+  stable = g.stable;
+  told = g.told;
+  result = omega;
+  landed = tt;
+  history = g.history;
+  stays = g.stays;
+  clean = g.clean;
+  homes = g.homes;
+  roles = g.roles;
+  named = g.named;
+  sourceless = g.sourceless;
+}
+
+-- the sum of an address stays while its registers do
+pub sum_Agrees : (sc : ℕ → Bool) (area : ℕ) (ρ σ : Regs) (a : Addr)
+    → AddrHas sc a
+    → Agrees sc ρ σ
+    → sum_of area σ a ≡ sum_of area ρ a
+sum_Agrees sc area ρ σ a has same =
+    rw (base_Agrees sc area ρ σ a.base has.0 same, index-Agrees sc area ρ σ a.index has.1.0 same)
+
+pub After-on : (area : ℕ) (m : Mem) (ys : List Line) (ρ : Regs) (K L : Regs → Type 0)
+    → After area m ys ρ K
+    → ((τ : Regs) → K τ → L τ)
+    → After area m ys ρ L
+After-on area m ys ρ K L a f = After-map area m ys ρ K L f a
+
+pub Live-on : {w w' : Walk} → Stepped w w' → (o : Operand) → Live (out_of w) o → Live (out_of w') o
+Live-on {w} {w'} s (Operand.Reg d) l = let more = s.regs in omega
+Live-on {w} {w'} s (Operand.Imm n) l = tt
+
+start-Has : (sc : ℕ → Bool) (addr start : Addr) (r x : Reg) (k : Scale)
+    → addr.index ≡ Index.Scaled r k
+    → start.base ≡ addr.base
+    → start.index ≡ Index.Scaled x k
+    → AddrHas sc addr
+    → Has sc (Operand.Reg x)
+    → AddrHas sc start
+start-Has sc addr start r x k ei sb si has hx = (rw sb has.0, (rw si hx, tt))
+
+-- ---- regroup: base + (x + y) * k + d as (base + x * k) + y * k + d
+-- what the pair of the index says, in the order of the code
+abbrev pub PairIs : Walk → Reg → Reg → Reg → Type 0
+PairIs w r x y =
+    (fs : List Fact) (sc : ℕ → Bool)
+    → ToldAt fs sc w
+    → Has sc (Operand.Reg r)
+    → Has sc (Operand.Reg x)
+      × Has sc (Operand.Reg y)
+      × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+          → Under fs area ρ ρ' ε m
+          → Near (ρ' r.id) (ρ' x.id + ρ' y.id))
+
+-- the first sum, then the register that holds it
+pub regroup_value : (w w₁ w₂ w₃ : Walk) (start fixed : Addr) (sum : Operand) (bs : Reg)
+    → Folded w w₁ start fixed
+    → Valued w₁ w₂ Dest.Fresh (AddrPremise fixed) (inst_word (Inst.Lea no_reg fixed)) sum
+    → Valued w₂ w₃ Dest.Fresh (Holding sum) (operand_word sum) (Operand.Reg bs)
+    → Valued w w₃ Dest.Fresh
+        (AddrPremise start)
+        (inst_word (Inst.Lea no_reg start))
+        (Operand.Reg bs)
+regroup_value w w₁ w₂ w₃ start fixed sum bs f v h =
+    Valued-then w w₂ w₃ Dest.Fresh (AddrPremise start) (Holding sum) (AddrPremise start)
+      (inst_word (Inst.Lea no_reg start)) (operand_word sum) (inst_word (Inst.Lea no_reg start)) sum
+      (Operand.Reg bs) (Valued-Folded w w₁ w₂ Dest.Fresh start fixed sum f v) h
+      λ fs sc told pre.
+        (pre, λ g. (g.result, λ area ρ ρ' ε m under n e. (n, e, λ τ a eq facts. ap some eq)))
+
+-- under the facts of the three rules, the register holds the sum of the address
+pub regroup_said :
+    (w w₁ w₂ w₃ : Walk) (start fixed : Addr) (sum : Operand) (bs : Reg)
+    (f : Folded w w₁ start fixed) (cm : Computed w₁ w₂ Dest.Fresh fixed sum)
+    (hi : HeldIn w₂ w₃ Dest.Fresh sum (Operand.Reg bs)) (whole : (out_of w₃).full ≡ false)
+    (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w) (pre : AddrPremise start fs sc)
+    (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+    → Under
+        (current w.version.nth
+            ∷ ((regroup_value w w₁ w₂ w₃ start fixed sum bs f cm.valued hi.valued).gave whole fs sc
+                told tt pre).facts
+          ++ fs)
+        area ρ ρ' ε m
+    → Near (ρ' bs.id) (sum_of area ρ' start)
+unfolding regroup_value Valued-then Valued-Folded Valued-Folded_by Gave-Gets Gave-then
+regroup_said w w₁ w₂ w₃ start fixed sum bs f cm hi whole fs sc told pre area ρ ρ' ε m u =
+    let a = Valued-Folded w w₁ w₂ Dest.Fresh start fixed sum f cm.valued in
+    let whole₂ = hi.valued.stepped.whole whole in
+    let g = a.gave whole₂ fs sc told tt pre in
+    let op₁ = Open-next sc (out_of w) (out_of w₂) Dest.Fresh g.lines tt a.stepped.regs g.new in
+    let b = hi.valued.gave whole (g.facts ++ fs) (widen sc g.lines) g.told op₁ g.result in
+    let fo = f.folds (cm.valued.stepped.whole whole₂) fs sc told pre in
+    let y = fo.gave in
+    let op₂ = Open-next sc (out_of w) (out_of w₁) Dest.Fresh y.lines tt f.stepped.regs y.new in
+    let k = cm.valued.gave whole₂ (y.facts ++ fs) (widen sc y.lines) y.told op₂ fo.has in
+    let c = current w.version.nth in
+    let u₀ =
+      subst (λ (l : List Fact). Under (c ∷ l) area ρ ρ' ε m) (append_assoc b.facts g.facts fs) u in
+    let rest₀ = (All-split (Holds area ρ ρ' ε m) b.facts (g.facts ++ fs) u₀.1.1).1 in
+    let u₁ =
+      subst (λ (l : List Fact). AllHold area ρ ρ' ε m l) (append_assoc k.facts y.facts fs) rest₀ in
+    let rest₁ = (All-split (Holds area ρ ρ' ε m) k.facts (y.facts ++ fs) u₁).1 in
+    let read : operand ρ' sum ≡ ρ' bs.id =
+      hi.says whole (g.facts ++ fs) (widen sc g.lines) g.told op₁ g.result area ρ ρ' ε m
+        (u₀.0, u₀.1.1) in
+    Near-same _ _ (sym read)
+    ∙ cm.says whole₂ (y.facts ++ fs) (widen sc y.lines) y.told op₂ fo.has area ρ ρ' ε m (u₀.0, u₁)
+    ∙ fo.near area ρ ρ' ε m (u₀.0, (u₀.1.0, rest₁))
+
+pub regroup_step :
+    (w w₃ : Walk) (addr start : Addr) (r x y : Reg) (k : Scale) (bs : Reg) (st : Step)
+    → addr.index ≡ Index.Scaled r k
+    → start.base ≡ addr.base
+    → start.index ≡ Index.Scaled x k
+    → start.disp ≡ pos 0
+    → PairIs w r x y
+    → AddrLive (out_of w) addr
+    → Live (out_of w) (Operand.Reg y)
+    → (v : Valued w w₃ Dest.Fresh
+        (AddrPremise start)
+        (inst_word (Inst.Lea no_reg start))
+        (Operand.Reg bs))
+    → ((whole : (out_of w₃).full ≡ false) (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w)
+          (pre : AddrPremise start fs sc) (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+        → Under (current w.version.nth ∷ (v.gave whole fs sc told tt pre).facts ++ fs) area ρ ρ' ε m
+        → Near (ρ' bs.id) (sum_of area ρ' start))
+    → OffsetBy (Base.Reg bs) (Index.Scaled y k) addr.disp 0 st
+    → StepWalk w w₃ addr st
+unfolding held_of
+regroup_step w w₃ addr start r x y k bs Step.Done ei sb si sd pair live ly v said o = record {
+  ok = v.ok;
+  stepped = v.stepped;
+  indexes = (Live-on v.stepped (base addr.base) live.0,
+      (Live-on v.stepped (index addr.index) live.1.0, tt));
+  folds = λ whole fs sc told has.
+      let q = pair fs sc told (rw ei at has.1.0) in
+      let g = v.gave whole fs sc told tt (start-Has sc addr start r x k ei sb si has q.0) in
+      record {
+        gave = held_of fs sc w w₃ _ _ g λ area ρ ρ' ε m under. (_, lea_value area ρ' m start);
+        has = has_wider sc (widen sc g.lines) (widen-Inside sc g.lines) addr has;
+        same = λ area ρ ρ' ε m under.
+            After-map area m g.lines ρ' _ _
+              (λ σ h. (h.1, Near-same _ _ (sum_Agrees sc area ρ' σ addr has h.2)))
+              (Gave-After fs sc w w₃ Dest.Fresh _ _ g told tt area ρ ρ' ε m under _
+                (lea_value area ρ' m start));
+        near = λ area ρ ρ' ε m u. refl;
+      };
+}
+regroup_step w w₃ addr start r x y k bs (Step.To b) ei sb si sd pair live ly v said o = record {
+  ok = v.ok;
+  stepped = v.stepped;
+  indexes = (rw o.0 v.indexes, (rw o.1 (Live-on v.stepped (Operand.Reg y) ly), tt));
+  folds = λ whole fs sc told has.
+      let q = pair fs sc told (rw ei at has.1.0) in
+      let g = v.gave whole fs sc told tt (start-Has sc addr start r x k ei sb si has q.0) in
+      record {
+        gave = held_of fs sc w w₃ _ _ g λ area ρ ρ' ε m under. (_, lea_value area ρ' m start);
+        has = (rw o.0 g.result,
+            (rw o.1 (Has-more sc (widen sc g.lines) (widen-Inside sc g.lines) (Operand.Reg y) q.1),
+            tt));
+        same = λ area ρ ρ' ε m under.
+            After-on area m g.lines ρ' _ _
+              (Gave-After fs sc w w₃ Dest.Fresh _ _ g told tt area ρ ρ' ε m under _
+                (lea_value area ρ' m start))
+              λ σ h.
+                let near_r =
+                  q.2 area ρ ρ' ε m (Under-tail area ρ ρ' ε m (current w.version.nth) fs under) in
+                let held : σ bs.id ≡ address area ρ' start = h.0 in
+                let kept : σ y.id ≡ ρ' y.id = h.2 y.id q.1 in
+                let first : Near (σ bs.id) (base_of area ρ' addr.base + ρ' x.id * factor k + 0) =
+                  Near-of _ _ (held ∙ address_is area ρ' start ∙ rw (sb, si, sd)) in
+                let whole_sum =
+                  regrouped (base_of area ρ' addr.base) (ρ' r.id) (ρ' x.id) (ρ' y.id) (factor k)
+                    (of_ℤ w64 addr.disp) (σ bs.id) near_r first in
+                let zero : of_ℤ w64 addr.disp + 0 ≡ of_ℤ w64 addr.disp = omega in
+                (h.1,
+                  rw (o.0, o.1, ei, kept)
+                    (Near-add_r (σ bs.id + ρ' y.id * factor k) (of_ℤ w64 b.disp)
+                        (of_ℤ w64 addr.disp) (rw zero at o.2)
+                      ∙ sym whole_sum));
+        near = λ area ρ ρ' ε m u.
+            let tail = Under-tail area ρ ρ' ε m (current w.version.nth) (g.facts ++ fs) u in
+            let rest = (All-split (Holds area ρ ρ' ε m) g.facts fs tail.1).1 in
+            let near_r = q.2 area ρ ρ' ε m (tail.0, rest) in
+            let first : Near (ρ' bs.id) (base_of area ρ' addr.base + ρ' x.id * factor k + 0) =
+              rw (sb, si, sd) at
+                (said whole fs sc told (start-Has sc addr start r x k ei sb si has q.0) area ρ ρ' ε
+                  m u) in
+            let whole_sum =
+              regrouped (base_of area ρ' addr.base) (ρ' r.id) (ρ' x.id) (ρ' y.id) (factor k)
+                (of_ℤ w64 addr.disp) (ρ' bs.id) near_r first in
+            let zero : of_ℤ w64 addr.disp + 0 ≡ of_ℤ w64 addr.disp = omega in
+            rw (o.0, o.1, ei)
+              (Near-add_r (ρ' bs.id + ρ' y.id * factor k) (of_ℤ w64 b.disp) (of_ℤ w64 addr.disp)
+                  (rw zero at o.2)
+                ∙ sym whole_sum);
+      };
+}
+
+-- a step from the swapped spelling is a step of the address
+pub Turned-Walk : (w w' : Walk) (a b : Addr) (st : Step)
+    → Turned a b
+    → Turned b a
+    → StepWalk w w' b st
+    → StepWalk w w' a st
+Turned-Walk w w' a b Step.Done t u f = folded_from w w' a b a t (folded-Turned w w' b b a f u)
+Turned-Walk w w' a b (Step.To c) t u f = folded_from w w' a b c t f

@@ -1,0 +1,307 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arithmetic and logic on 512 bits.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembly_theory.specs.Direct use binary, of_size, source, wide_instr, zmm
+from Rattle.assembly_theory.specs.Lemmas.Direct.Performs use
+    IsRight, Wide, by_operands, toNat-lane, toNat-ofLanes
+from Rattle.assembly_theory.specs.Lemmas.Lanes use IsLanewise, integers-eq, lane-div, on_both_halves
+from Rattle.assembly_theory.specs.Lemmas.Numbers use extend-eq, shift-eq, signed_less-eq
+from Rattle.assembly_theory.specs.Lemmas.Vectors use fills-lt
+from Rattle.assembly_theory.specs.Translation use to_shift, to_whole, to_width, to_xm
+from Rattle.x64.specs.Bitwise use shift_val
+from Rattle.x64.specs.Operand use byte
+from Rattle.x64.specs.Packed use lane_shift, lane_val, packed_val, whole_val
+from Rattle.x64.specs.Shuffles use distance_fn, pair_sum_fn
+from Rattle.x64_performs.specs.Lemmas.Vectors.Forms use xm_lanes
+from Rattle.x64_performs.specs.Lemmas.Vectors.LaneValues use same_pairs, same_shift_by
+from RattleAssembly.Forms use are_far, integer_opcode, wide_opcode
+from RattleAssembly.Operands use
+    Shift, Width, invert, left, right_signed, shifted, sign_extended, width32
+from RattleAssembly.Proofs.Lanes use joined-add, joined-cong
+from RattleAssembly.State use Size, bits, bytes, joined, lane, size16, size32, size64, size8
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from RattleLemmas.Lanes use join_lanes, lanes as Digits-lanes, lanewise
+from RattleLemmas.Proofs.Tests use by_order
+from RattleLemmas.Widths use w128, w32, w8
+from RattleX86Arithmetic.Blocks use IsBlockwise
+from RattleX86Arithmetic.Proofs.Lanes use as_truncated
+from RattleX86Arithmetic.Proofs.Packed use
+    Computes-pmaxs, Computes-pmaxu, Computes-pmins, Computes-pminu, Computes-pmull
+from RattleX86Arithmetic.Proofs.Ternary use toNat-vpternlog
+from RattleX86Instructions.Vectors use unmasked_operands
+from RattleX86Words.Conversions use from_Size
+from RattleX86Words.Proofs.Signed use ofInt-add, ofInt-mul, ofInt-ofNat, sext-eq-ofInt
+from RattleX86Words.Proofs.Widths use toNat-sext_at_width
+from RattleX86Words.Proofs.Words use ofNat-toNat, toNat-add, toNat-mul, toNat-ofNat_of_lt
+from X86.Arith.Lanes use mapLanes, zipLanes, zipLanes3
+from X86.Arith.Packed use LogicOp-packedOp, Overflow-add, PackedOp-apply, dotProduct, sumLanes
+from X86.Arith.Scalar use ShiftOp-apply, Sign-toInt
+use X86.Base.Bits
+from X86.Base.Bits use Bits, ofInt, toInt, toNat
+use X86.Base.Size as Z
+from X86.Init use id
+use X86.Insn.Instr as Model
+from X86.Insn.Simd.MmxOperand use OrMmx-run
+use X86.Insn.Simd.SimdInt
+from X86.Insn.Simd.SimdInt use Shifted-source, runTernary
+from X86.Insn.Simd.VecOperand use Operands-run, Shape-noFaultSuppression, VecFn
+use X86.Machine.Prog
+use X86.Sem.Sem
+from X86.Std.BitVec use add, toNat_lt, toNat_ofNat
+use X86.Std.Int as I
+from X86.Syntax.General use ShiftOp, Sign
+from X86.Syntax.Instr use Instr
+from X86.Syntax.LaneSize use PmaddOp-lane
+from X86.Syntax.Operand use Encoding, Length
+from X86.Syntax.Simd use PackedOp, PmaddOp
+from X86.Syntax.VecShape use
+    Packed-operands, Shape, Shape-whole, Shifted-embed, Unary-operands, Unmasked-operands
+from native.Bits use two-pow-le-two-pow
+from native.Bool use ltb
+from native.Nat use div-eq_of_lt
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+runs : Unit {0}
+unfolding Model.exec SimdInt.run OrMmx-run runTernary Packed-operands Unary-operands Shifted-embed
+    Shifted-source Sem.pure Sem.◌>>=◌ Prog.bind LogicOp-packedOp mapLanes zipLanes3
+runs = tt
+
+-- ## By what is known of 128 bits
+
+pub four_blocks : (p q r s low high : ℕ)
+    → join_lanes w128 [ p, q ] ≡ low
+    → join_lanes w128 [ r, s ] ≡ high
+    → join_lanes w128 [ p, q, r, s ] ≡ low + 2 ^ 256 * high
+unfolding join_lanes
+four_blocks _ _ _ _ _ _ _first _second = omega
+
+lane-upper : (size : Size) (k a : ℕ)
+    → lane size k (a / 2 ^ 128 / 2 ^ 128) ≡ lane size (32 / bytes size + k) a
+lane-upper size8 k a = ap (lane size8 k) omega ∙ lane-div size8 32 k a
+lane-upper size k a = ap (lane size k) omega ∙ lane-div size (32 / bytes size) k a
+
+pub joined-halves : (size : Size) (f : ℕ → ℕ)
+    → joined size (64 / bytes size) f
+      ≡ joined size (32 / bytes size) f
+        + 2 ^ 256 * joined size (32 / bytes size) λ k. f (32 / bytes size + k)
+joined-halves size8 = joined-add size8 32 32
+joined-halves size = joined-add size (32 / bytes size) (32 / bytes size)
+
+on_blocks : (size : Size) (whole one : ℕ → ℕ → ℕ)
+    → IsLanewise size whole one
+    → (a b : ℕ)
+    → lanewise 64 w128 whole a b
+      ≡ joined size (64 / bytes size) λ k. one (lane size k a) (lane size k b)
+unfolding Digits-lanes
+on_blocks size whole one is_lanewise a b =
+    four_blocks _ _ _ _ _ _ (on_both_halves size whole one is_lanewise a b) (
+      on_both_halves size whole one is_lanewise (a / 2 ^ 128 / 2 ^ 128) (b / 2 ^ 128 / 2 ^ 128)
+      ∙ joined-cong size _ _ _ λ k _. rw (lane-upper size k a, lane-upper size k b))
+    ∙ sym (joined-halves size λ k. one (lane size k a) (lane size k b))
+
+by_blocks :
+    (o : V.OnIntegers) (size : Size) (to a : ℕ) (b : V.Source) (lanes : Z.Size)
+    (reading : Shape → Shape) (theirs : VecFn)
+    → (ltb 0 (wide_opcode o size) ≡ true → ltb 0 (integer_opcode o size) ≡ true)
+    → Model.exec (wide_instr (W.integers o size to a b))
+      ≡ Operands-run
+          (unmasked_operands Encoding.evex Length.v512 lanes (zmm to) (zmm a) (source b))
+          reading theirs
+    → reading (Shape-whole Encoding.evex Length.v512 lanes)
+      ≡ Shape-whole Encoding.evex Length.v512 lanes
+    → IsBlockwise theirs (whole_val (to_whole o (to_width size)))
+    → IsRight (W.integers o size to a b)
+by_blocks o size to a b lanes reading theirs has_vex is_run is_whole same is_valid =
+    by_operands to a b lanes lanes reading theirs
+      (λ _ x y.
+        joined size (64 / bytes size) λ k. V.on_integers o size (lane size k x) (lane size k y))
+      (grind_qf only is_valid) is_run is_whole
+      (λ x y z.
+        same Length.v512 x y z
+        ∙ on_blocks size _ (V.on_integers o size)
+            (integers-eq o size (has_vex (grind_qf only is_valid))) _ _)
+      λ _ _ _. fills-lt size V.bits512 _
+
+-- ## Lane by lane
+
+lane_counts : (size : Size) → 512 / bits size ≡ 64 / bytes size
+lane_counts size8 = refl
+lane_counts _ = refl
+
+by_lanes :
+    {it : Instr} (size : Size) (to a : ℕ) (b : V.Source)
+    (theirs : (x y z : Bits (bits size)) → Bits (bits size)) (ours : (old a b : ℕ) → ℕ)
+    → are_far to a b ≡ true
+    → Model.exec it
+      ≡ Operands-run
+          (unmasked_operands Encoding.evex Length.v512 (of_size size) (zmm to) (zmm a) (source b))
+          id
+          (λ _. zipLanes3 (bits size) theirs)
+    → ((x y z : Bits (bits size))
+        → toNat (theirs x y z) ≡ ours (toNat x) (toNat y) (toNat z) % 2 ^ bits size)
+    → Wide
+        (λ s. V.fetch 64 b s λ n.
+          W.fill to s size
+            λ k. ours (lane size k (s.vector to)) (lane size k (s.vector a)) (lane size k n))
+        it
+unfolding zipLanes3
+by_lanes size to a b theirs ours is_valid is_run same =
+    by_operands to a b (of_size size) (of_size size) id _
+      (λ x y z.
+        joined size (64 / bytes size) λ k. ours (lane size k x) (lane size k y) (lane size k z))
+      is_valid is_run refl
+      (λ x y z. rw (← lane_counts size) (
+        toNat-ofLanes 512 size _ _
+          λ k _. same _ _ _ ∙ rw (toNat-lane size x k, toNat-lane size y k, toNat-lane size z k)))
+      λ _ _ _. fills-lt size V.bits512 _
+
+shifts : (size : Size) (o : Shift) (count : ℕ) (x : Bits (bits size))
+    → toNat (ShiftOp-apply x count (lane_shift (to_shift o))) ≡ shifted o size (toNat x) count
+unfolding shift_val
+shifts size8 left count x = rw (ofNat-toNat x) at (shift-eq left size8 _ count (toNat_lt x))
+shifts size left count x = rw (ofNat-toNat x) at (shift-eq left size _ count (toNat_lt x))
+shifts size o count x = rw (ofNat-toNat x) at (shift-eq o size _ count (toNat_lt x))
+
+pub shift_lanes :
+    (o : Shift) (size : Size) (to from count : ℕ) → IsRight (W.shift_lanes o size to from count)
+unfolding runs
+shift_lanes _ size8 _ _ _ never = absurd (cc only never)
+shift_lanes o size to from count is_valid =
+    by_lanes size to to (V.vreg from)
+      (λ _ _ z. ShiftOp-apply z (toNat (byte count)) (lane_shift (to_shift o)))
+      (λ _ _ n. shifted o size n count) (grind_qf only is_valid) refl
+      λ _ _ z.
+        as_truncated _ _
+          (rw (toNat-ofNat_of_lt 8 count (grind_qf only is_valid)) (shifts size o count z))
+
+shifted_out : (n count : ℕ) → n < 2 ^ 64 → n / 2 ^ count ≡ n / 2 ^ min count 64
+shifted_out n count small =
+    by_order count 64 (λ _few. ap (λ it. n / 2 ^ it) omega)
+      λ many.
+        div-eq_of_lt (omega (two-pow-le-two-pow 64 count many))
+        ∙ sym (div-eq_of_lt (omega (two-pow-le-two-pow 64 (min count 64) omega)))
+
+shifts_signed : (x y : Bits 64)
+    → toNat (PackedOp-apply x y (PackedOp.shiftv ShiftOp.sar))
+      ≡ V.on_integers (V.shifted_by right_signed) size64 (toNat x) (toNat y) % 2 ^ 64
+unfolding PackedOp-apply
+shifts_signed x y = as_truncated _ _ (
+    shifts size64 right_signed (toNat y) x
+    ∙ rw (shifted_out (toNat x) (toNat y) (toNat_lt x),
+        shifted_out (invert size64 (toNat x)) (toNat y) omega))
+
+-- For the operations on lanes of 64 bits that VEX lacks.
+on_words : (o : V.OnIntegers) (theirs : PackedOp) (to a : ℕ) (b : V.Source)
+    → wide_instr (W.integers o size64 to a b) ≡ binary size64 to a b theirs
+    → ((x y : Bits 64)
+        → toNat (PackedOp-apply x y theirs) ≡ V.on_integers o size64 (toNat x) (toNat y) % 2 ^ 64)
+    → IsRight (W.integers o size64 to a b)
+unfolding runs zipLanes
+on_words o theirs to a b is_it same is_valid =
+    by_lanes size64 to a b (λ _ x y. PackedOp-apply x y theirs) (λ _. V.on_integers o size64)
+      (grind_qf only is_valid) (ap Model.exec is_it) λ _. same
+
+pub integers :
+    (o : V.OnIntegers) (size : Size) (to a : ℕ) (b : V.Source) → IsRight (W.integers o size to a b)
+unfolding runs lane_val packed_val Unmasked-operands PmaddOp-lane Shape-noFaultSuppression
+integers V.are_equal _ _ _ _ = λ never. absurd (cc only never)
+integers V.is_greater _ _ _ _ = λ never. absurd (cc only never)
+integers V.both_bits size to a b =
+    by_blocks V.both_bits size to a b Z.b32 _ _ id refl refl (same_pairs Z.b32 _)
+integers V.only_second_bits size to a b =
+    by_blocks V.only_second_bits size to a b Z.b32 _ _ id refl refl (same_pairs Z.b32 _)
+integers V.any_bits size to a b =
+    by_blocks V.any_bits size to a b Z.b32 _ _ id refl refl (same_pairs Z.b32 _)
+integers V.differing_bits size to a b =
+    by_blocks V.differing_bits size to a b Z.b32 _ _ id refl refl (same_pairs Z.b32 _)
+integers V.product_of_halves size64 to a b =
+    by_blocks V.product_of_halves size64 to a b Z.b64 _ _ id refl refl (same_pairs Z.b64 _)
+integers V.product_of_halves _ _ _ _ = λ never. absurd (cc only never)
+integers V.product size64 to a b =
+    on_words V.product _ to a b refl (Computes-pmull (from_Size Z.b64))
+integers (V.least false) size64 to a b =
+    on_words (V.least false) _ to a b refl (Computes-pminu (from_Size Z.b64))
+integers (V.greatest false) size64 to a b =
+    on_words (V.greatest false) _ to a b refl (Computes-pmaxu (from_Size Z.b64))
+integers (V.least true) size64 to a b = on_words (V.least true) _ to a b refl λ x y.
+    rw (signed_less-eq size64 _ _ (toNat_lt x) (toNat_lt y)) at
+      (Computes-pmins (from_Size Z.b64) x y)
+integers (V.greatest true) size64 to a b = on_words (V.greatest true) _ to a b refl λ x y.
+    rw (signed_less-eq size64 _ _ (toNat_lt y) (toNat_lt x)) at
+      (Computes-pmaxs (from_Size Z.b64) x y)
+integers (V.shifted_by right_signed) size64 to a b =
+    on_words (V.shifted_by right_signed) _ to a b refl shifts_signed
+integers (V.shifted_by o) size8 to a b =
+    by_blocks (V.shifted_by o) size8 to a b Z.b8 _ _ id refl refl (same_shift_by (to_shift o) Z.b8)
+integers (V.shifted_by o) size to a b =
+    by_blocks (V.shifted_by o) size to a b (of_size size) _ _ id refl refl
+      (same_shift_by (to_shift o) (of_size size))
+integers V.high_product size16 to a b =
+    by_blocks V.high_product size16 to a b Z.b16 _ _ id refl refl (same_pairs Z.b16 _)
+integers V.high_product _ _ _ _ = λ never. absurd (cc only never)
+integers V.byte_distances size to a b =
+    by_blocks V.byte_distances size to a b Z.b64 id distance_fn id (rw (xm_lanes (to_xm b))) refl
+      (same_pairs Z.b64 _)
+integers V.signed_products size to a b =
+    by_blocks V.signed_products size to a b Z.b32 Shape-noFaultSuppression
+      (pair_sum_fn PmaddOp.pmaddwd) id (rw (xm_lanes (to_xm b))) refl (same_pairs Z.b32 _)
+integers V.byte_products size to a b =
+    by_blocks V.byte_products size to a b Z.b16 Shape-noFaultSuppression
+      (pair_sum_fn PmaddOp.pmaddubsw) id (rw (xm_lanes (to_xm b))) refl (same_pairs Z.b16 _)
+integers o size8 to a b = by_blocks o size8 to a b Z.b8 _ _ id refl refl (same_pairs Z.b8 _)
+integers o size to a b =
+    by_blocks o size to a b (of_size size) _ _ id refl refl (same_pairs (of_size size) _)
+
+adds_product : (sum : I.Int) (n : ℕ) (x y : Bits 32) (k : ℕ)
+    → toNat (ofInt 32 sum) ≡ n % 2 ^ 32
+    → toNat
+        (ofInt 32 (I.add sum (I.mul (I.ofNat (toNat (Bits.lane x 8 k))) (toInt (Bits.lane y 8 k)))))
+      ≡ (n + lane size8 k (toNat x) * sign_extended size8 size32 (lane size8 k (toNat y))) % 2 ^ 32
+adds_product sum _ x y k so_far =
+    let a = Bits.lane x 8 k in
+    let b = Bits.lane y 8 k in
+    let unsigned : toNat (ofInt 32 (I.ofNat (toNat a))) ≡ lane size8 k (toNat x) =
+      ap toNat (ofInt-ofNat 32 (toNat a))
+      ∙ omega (toNat_ofNat 32 (toNat a), toNat_lt a, toNat-lane size8 x k) in
+    let signed : toNat (ofInt 32 (toInt b)) ≡ sign_extended size8 size32 (lane size8 k (toNat y)) =
+      rw (← sext-eq-ofInt 32 b, ← toNat-lane size8 y k)
+        (toNat-sext_at_width w8 w32 refl refl omega b
+          ∙ extend-eq size8 size32 _ omega (toNat_lt b)) in
+    rw (ofInt-add 32 sum _, ofInt-mul 32 (I.ofNat (toNat a)) (toInt b), toNat-add, toNat-mul,
+        unsigned, signed)
+      (omega only so_far)
+
+products : (x y : Bits 32)
+    → toNat (ofInt 32 (dotProduct 8 Sign.unsigned Sign.signed x y))
+      ≡ W.byte_products (toNat x) (toNat y) % 2 ^ 32
+unfolding dotProduct sumLanes Sign-toInt
+products x y = adds_product _ _ x y 3 (
+    adds_product _ _ x y 2 (
+      adds_product _ _ x y 1
+        (adds_product _ 0 x y 0 (ap toNat (ofInt-ofNat 32 0) ∙ toNat_ofNat 32 0) ∙ omega)))
+
+pub add_byte_products : (to a : ℕ) (b : V.Source) → IsRight (W.add_byte_products to a b)
+unfolding runs Overflow-add
+add_byte_products to a b is_valid =
+    by_lanes size32 to a b (λ x y z. add x (ofInt 32 (dotProduct 8 Sign.unsigned Sign.signed y z)))
+      (λ old x y. old + W.byte_products x y) is_valid refl
+      λ _ y z. toNat-add _ _ ∙ omega (products y z)
+
+pub ternary : (w : Width) (to a : ℕ) (b : V.Source) (table : ℕ) → IsRight (W.ternary w to a b table)
+unfolding runs
+ternary width32 to a b table is_valid =
+    by_lanes size32 to a b _ (W.by_table size32 table 8) (grind_qf only is_valid) refl λ x y z.
+      as_truncated _ _ (
+        toNat-vpternlog (byte table) x y z
+        ∙ rw (toNat-ofNat_of_lt 8 table (grind_qf only is_valid)))
+ternary _ to a b table is_valid =
+    by_lanes size64 to a b _ (W.by_table size64 table 8) (grind_qf only is_valid) refl λ x y z.
+      as_truncated _ _ (
+        toNat-vpternlog (byte table) x y z
+        ∙ rw (toNat-ofNat_of_lt 8 table (grind_qf only is_valid)))

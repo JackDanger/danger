@@ -1,0 +1,194 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Working on many bytes as one vector. Runs of a fixed length cover a slice, and the last one may overlap the
+//! one before it.
+
+use crate::intrinsics::{
+    simd_and, simd_ge, simd_ne, simd_or, simd_saturating_sub, simd_splat, simd_to_array,
+    simd_to_bitmask, simd_wrapping_add, simd_wrapping_sub, simd_xor,
+};
+use crate::simd::Simd;
+use crate::slice::chunk_at_mut;
+use crate::slice::words::{read_lanes, read_word};
+
+/// Fewer bytes than this fill no vector.
+pub(super) const SHORT: usize = 16;
+
+const BLOCK: usize = 32;
+
+/// Four blocks, which share one test.
+const STRIDE: usize = 4 * BLOCK;
+
+pub(super) fn is_ascii(bytes: &[u8]) -> bool
+    requires { 16 ≤ length bytes.now }
+    ensures { result ≡ true ↔ specs.str.IsAscii bytes.now }
+{
+    let len = bytes.len();
+    if len < BLOCK {
+        return is_ascii_half(bytes, 16) & is_ascii_half(bytes, len);
+    }
+
+    let mut passed = 0;
+    'strides: while len - passed > STRIDE {
+        passed += STRIDE;
+        if !is_ascii_stride(bytes, passed) {
+            return false;
+        }
+    }
+    while len - passed > BLOCK {
+        passed += BLOCK;
+        if !is_ascii_block(bytes, passed) {
+            return false;
+        }
+    }
+    is_ascii_block(bytes, len)
+}
+
+pub(super) fn are_same_but_case(one: &[u8], other: &[u8]) -> bool
+    requires { 16 ≤ length one.now × (length one.now ≡ length other.now) }
+    ensures { result ≡ true ↔ specs.str.SameButCase one.now other.now }
+{
+    let len = one.len();
+    if len < BLOCK {
+        return are_same_halves(one, other, 16) & are_same_halves(one, other, len);
+    }
+
+    let mut passed = 0;
+    while len - passed > BLOCK {
+        passed += BLOCK;
+        if !are_same_blocks(one, other, passed) {
+            return false;
+        }
+    }
+    are_same_blocks(one, other, len)
+}
+
+/// Puts the 26 letters from `first` on in the other case. The last run is read first, since reading bytes that
+/// were just written in part is slow.
+#[inline]
+pub(super) fn change_case(bytes: &mut [u8], first: u8)
+    requires { 16 ≤ length bytes.old × specs.cases.StartsLetters first }
+    ensures { bytes.new ≡ specs.simd.map (specs.cases.in_other_case first) bytes.old }
+{
+    let len = bytes.len();
+    if len < BLOCK {
+        let last = half_in_other_case(read_lanes(bytes, len), first);
+        change_case_of_half(bytes, 16, first);
+        *chunk_at_mut(bytes, len - 16) = simd_to_array(last);
+        return;
+    }
+
+    let last = block_in_other_case(read_lanes(bytes, len), first);
+    let mut passed = 0;
+    while len - passed > BLOCK {
+        passed += BLOCK;
+        change_case_of_block(bytes, passed, first);
+    }
+    *chunk_at_mut(bytes, len - BLOCK) = simd_to_array(last);
+}
+
+/// Whether the `count` bytes before `end` are ASCII.
+#[inline(always)]
+pub(super) fn is_ascii_before(bytes: &[u8], end: usize, count: usize) -> bool
+    requires { count ≤ end × end ≤ length bytes.now }
+    ensures { result ≡ true ↔ specs.ascii.IsAsciiIn bytes.now (end - count) end }
+{
+    let at = end - count;
+    let (mut offset, mut bits) = (0, 0);
+    while offset < count {
+        bits |= bytes[at + offset];
+        offset += 1;
+    }
+    bits < 0x80
+}
+
+#[inline]
+pub(crate) fn is_ascii_stride(bytes: &[u8], end: usize) -> bool
+    requires { 128 ≤ end × end ≤ length bytes.now }
+    ensures { result ≡ true ↔ specs.ascii.IsAsciiIn bytes.now (end - 128) end }
+{
+    let front: Simd<u8, BLOCK> = simd_or(
+        read_lanes(bytes, end - 3 * BLOCK),
+        read_lanes(bytes, end - 2 * BLOCK),
+    );
+    let back: Simd<u8, BLOCK> = simd_or(read_lanes(bytes, end - BLOCK), read_lanes(bytes, end));
+    let high: Simd<i8, BLOCK> = simd_ge(simd_or(front, back), simd_splat(0x80));
+    simd_to_bitmask(high) == 0
+}
+
+// A count that is generic would cost an unoptimized build its work on eight lanes at a time.
+macro_rules! runs {
+    ($($count:literal $is_ascii:ident $are_same:ident $change_case:ident $in_other_case:ident;)*) => {$(
+        #[inline]
+        fn $is_ascii(bytes: &[u8], end: usize) -> bool
+            requires { ( $count ) ≤ end × end ≤ length bytes.now }
+            ensures { result ≡ true ↔ specs.ascii.IsAsciiIn bytes.now (end - ( $count )) end }
+        {
+            let high: Simd<i8, $count> = simd_ge(read_lanes(bytes, end), simd_splat(0x80));
+            simd_to_bitmask(high) == 0
+        }
+
+        #[inline]
+        fn $are_same(one: &[u8], other: &[u8], end: usize) -> bool
+            requires { ( $count ) ≤ end × end ≤ length one.now × end ≤ length other.now }
+            ensures { result ≡ true ↔ specs.ascii.SameButCaseIn one.now other.now (end - ( $count )) end }
+        {
+            let ours = $in_other_case(read_lanes(one, end), b'A');
+            let theirs = $in_other_case(read_lanes(other, end), b'A');
+            let differ: Simd<i8, $count> = simd_ne(ours, theirs);
+            simd_to_bitmask(differ) == 0
+        }
+
+        #[inline]
+        fn $change_case(bytes: &mut [u8], end: usize, first: u8)
+            requires { ( $count ) ≤ end × end ≤ length bytes.old × specs.cases.StartsLetters first }
+            ensures { specs.cases.ChangedIn first bytes.old bytes.new (end - ( $count )) end }
+        {
+            let changed = $in_other_case(read_lanes(bytes, end), first);
+            *chunk_at_mut(bytes, end - $count) = simd_to_array(changed);
+        }
+
+        #[inline]
+        fn $in_other_case(lanes: Simd<u8, $count>, first: u8) -> Simd<u8, $count>
+            requires { specs.cases.StartsLetters first }
+            ensures { result ≡ specs.simd.map (specs.cases.in_other_case first) lanes }
+        {
+            // This is 1 to 26 for a letter and else 0, so that 31 more has the bit just for a letter.
+            let to_end = simd_saturating_sub(simd_splat(26), simd_wrapping_sub(lanes, simd_splat(first)));
+            simd_xor(lanes, simd_and(simd_wrapping_add(to_end, simd_splat(31)), simd_splat(0x20)))
+        }
+    )*};
+}
+
+runs! {
+    16 is_ascii_half are_same_halves change_case_of_half half_in_other_case;
+    32 is_ascii_block are_same_blocks change_case_of_block block_in_other_case;
+}
+
+/// The same for the eight bytes before `end`, as two words.
+#[inline]
+pub(super) fn are_same_words(one: &[u8], other: &[u8], end: usize) -> bool
+    requires { 8 ≤ end × end ≤ length one.now × end ≤ length other.now }
+    ensures { result ≡ true ↔ specs.ascii.SameButCaseIn one.now other.now (end - 8) end }
+{
+    lowered(read_word(one, end)) == lowered(read_word(other, end))
+}
+
+/// Each byte in lower case.
+#[inline]
+fn lowered(word: u64) -> u64
+    ensures {
+        (byte : ℕ → ℕ)
+        → ((k : ℕ) → k < 8 → byte k < 256)
+        → word ≡ specs.bytes.from_digits byte 0 8
+        → result ≡ specs.bytes.from_digits (λ k. specs.char.to_ascii_lowercase (byte k)) 0 8
+    }
+{
+    // A sum sets a byte's high bit where its low bits reach `A`, or pass `Z`, and carries into no other byte.
+    let low = word & 0x7f7f_7f7f_7f7f_7f7f;
+    let from_a = low + 0x3f3f_3f3f_3f3f_3f3f;
+    let past_z = low + 0x2525_2525_2525_2525;
+    let capitals = from_a & !(past_z | word) & 0x8080_8080_8080_8080;
+    word | capitals >> 2
+}

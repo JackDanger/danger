@@ -1,0 +1,207 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the main thread and a spawned one both do: enter a stack, and call a function.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, load, push, set_flags, set_register, stored, wrap
+from Rattle.assembler.types use
+    R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp,
+    instruction-Instruction as Instruction, instruction-Register as Register
+from Rattle.object.types use LocalsAlign, LocalsEnd, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Routines use EntersRegion, FindsRegionSize, FindsStackEnd, LoadsLocalsSize
+from Rattle.runtime_theory.specs.Built use
+    first_local, locals_align, locals_end, locals_size, locals_start, region_with
+from Rattle.runtime_theory.specs.Lemmas.Requests use Goal, saved_registers
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Task, adds, clears_low_bits, divides, finds, plainly, regroups, selects, subtracts,
+    symbol_is_low, takes_address, ◌◁◌
+from RattleIntegers.Integer use pos
+from RattleThreads.Build use aligned_up
+from native.Nat use mod-lt
+from std.List use [], map, ◌∷◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+abbrev pub thread_pointer_for : Linked → (locals : ℕ) → ℕ
+thread_pointer_for linked locals = wrap (locals + (2 ^ 64 - first_local linked))
+
+-- A thread's stack, how much of it lies below its limit, and where its thread locals start.
+pub record Stack : Type 0 where
+  pub base : ℕ
+  pub reserve : ℕ
+  pub top : ℕ
+  pub locals : ℕ
+
+abbrev pub IsStack : Stack → Type 0
+IsStack it = (it.base + it.reserve + 16 ≤ it.top) × IsUserAddress it.top
+
+-- The stack is empty, and `rbx` holds its base.
+abbrev pub IsOnStack : Linked → Stack → Core → Type 0
+IsOnStack linked it s =
+    (s.register Rbx ≡ it.base)
+    × (s.register Rsp ≡ it.top)
+    × (s.register R15 ≡ it.base + it.reserve)
+    × (s.register R14 ≡ thread_pointer_for linked it.locals)
+    × IsStack it
+
+pub finds_locals_size : {task : Task} {Rest : Fragment} {s : Core}
+    → let linked = task.site.at.image in
+      0 < locals_size linked
+      → ((flags : Flags)
+          → Performs task Rest (
+              set_flags flags (
+                set_register Rcx (locals_size linked) (
+                  set_register Rax
+                    (locals_start linked)
+                    (set_register Rcx (locals_end linked) s)))))
+      → Performs task (LoadsLocalsSize ▹ Rest) s
+finds_locals_size {task} has_locals next =
+    let linked = task.site.at.image in
+    regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ takes_address
+    ◁ subtracts (locals_size linked) refl
+        (omega only (has_locals, symbol_is_low linked (Symbols.Marker LocalsEnd))) next
+
+-- Memory and these registers don't change.
+abbrev pub KeepsMost : (s after : Core) → Type 0
+KeepsMost s after =
+    (after.bytes ≡ s.bytes)
+    × (map after.register [ Rdx, Rdi, R8, R9, Rsp ] ≡ map s.register [ Rdx, Rdi, R8, R9, Rsp ])
+    × (saved_registers after ≡ saved_registers s)
+
+pub finds_stack_end : {task : Task} {Rest : Fragment} {s : Core} {region : Register} (top : ℕ)
+    → 0 < locals_size task.site.at.image
+    → top + locals_size task.site.at.image ≡ s.register Rsi + s.register region
+    → IsUserAddress top
+    → ((after : Core) → after.register Rsi ≡ top → KeepsMost s after → Performs task Rest after)
+    → Performs task (FindsStackEnd region ▹ Rest) s
+finds_stack_end {task} top has_locals is_top is_low next =
+    let linked = task.site.at.image in
+    let is_small = symbol_is_low linked (Symbols.Marker LocalsEnd) in
+    regroups
+    ◁ adds (top + locals_size linked) refl (omega only (is_top, is_low, is_small)) λ _.
+      regroups
+      ◁ finds_locals_size has_locals λ _.
+        subtracts top refl (omega only (has_locals, is_low, is_small))
+          λ _. next _ refl (refl, refl, refl)
+
+pub finds_region_size : {task : Task} {Rest : Fragment} {s : Core} (reserve size : ℕ)
+    → let locals = locals_size task.site.at.image in
+      (0 < locals) × (reserve < 2 ^ 31)
+      → region_with (s.register Rsi) (locals + reserve + 16) ≡ size
+      → ((after : Core) → after.register Rsi ≡ size → KeepsMost s after → Performs task Rest after)
+      → Performs task (FindsRegionSize (pos reserve) ▹ Rest) s
+finds_region_size {task} {s} reserve size sizes is_size next =
+    let stack = min (s.register Rsi) (2 ^ 47) in
+    let both = stack + locals_size task.site.at.image in
+    let is_small = symbol_is_low task.site.at.image (Symbols.Marker LocalsEnd) in
+    regroups
+    ◁ plainly
+    ◁ regroups
+    ◁ plainly
+    ◁ regroups
+    ◁ selects stack refl (grind_qf only tt)
+    ◁ regroups
+    ◁ finds_locals_size sizes.0 λ _.
+      regroups
+      ◁ adds both refl (omega only (sizes, is_small)) λ _.
+        regroups
+        ◁ adds (both + reserve) refl (omega only (sizes, is_small)) λ _.
+          regroups
+          ◁ adds (both + reserve + 16) refl (omega only (sizes, is_small)) λ _.
+            regroups
+            ◁ adds (both + reserve + 16 + 4095) refl (omega only (sizes, is_small)) λ _.
+              clears_low_bits size (omega only (is_size, sizes, is_small))
+              ◁ next _ refl (refl, refl, refl)
+
+-- They start at the first aligned address after the stack.
+abbrev pub HasLocalsOnTop : Linked → Stack → Type 0
+HasLocalsOnTop linked it =
+    (it.locals ≡ aligned_up it.top (locals_align linked)) × (0 < locals_align linked)
+
+pub enters : {task : Task} {Rest : Fragment} {s : Core} (it : Stack)
+    → (s.register Rbx ≡ it.base) × (s.register Rsi ≡ it.top) × HasLocalsOnTop task.site.at.image it
+    → IsStack it
+    → ((after : Core)
+        → IsOnStack task.site.at.image it after
+        → after.register Rbp ≡ 0
+        → after.bytes ≡ s.bytes
+        → (after.register R8 ≡ s.register R8) × (after.register R9 ≡ s.register R9)
+        → Performs task Rest after)
+    → Performs task (EntersRegion (pos it.reserve) ▹ Rest) s
+unfolding aligned_up
+enters {task} it has is_stack next =
+    let linked = task.site.at.image in
+    let align = locals_align linked in
+    let last = it.top + (align - 1) in
+    let sizes : IsUserAddress (linked.address (Symbols.Marker LocalsAlign))
+        × IsUserAddress (first_local linked)
+        × (last % align < align) =
+      (symbol_is_low linked _, symbol_is_low linked _, mod-lt last has.2.1) in
+    regroups
+    ◁ regroups
+    ◁ finds (it.base + it.reserve) (omega only (has, is_stack))
+    ◁ regroups
+    ◁ plainly
+    ◁ plainly
+    ◁ regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ takes_address
+    ◁ regroups
+    ◁ subtracts align refl (omega only (has, is_stack, sizes)) λ _.
+      regroups
+      ◁ finds (it.top - 1) (omega only (has, is_stack, sizes))
+      ◁ regroups
+      ◁ adds last refl (omega only (has, is_stack, sizes)) λ _.
+        regroups
+        ◁ plainly
+        ◁ regroups
+        ◁ plainly
+        ◁ regroups
+        ◁ divides (refl, λ never. omega only (never, has.2.1))
+        ◁ regroups
+        ◁ subtracts it.locals refl (omega only (has, is_stack, sizes)) λ _.
+          regroups
+          ◁ takes_address
+          ◁ subtracts (thread_pointer_for linked it.locals) refl (omega only (has, is_stack, sizes))
+              λ _. next _ (has.0, has.1, refl, refl, is_stack) refl refl (refl, refl)
+
+-- A thread's function has just been called, and this holds once it returns.
+pub record IsFirstCall (linked : Linked) (it : Stack) (entry : ℕ) (Afterwards : Goal) (pc : ℕ)
+    (s : Core) : Type 0 where
+  pub is_at : pc ≡ entry
+  pub has_stack : (s.register Rsp + 8 ≡ it.top) × (s.register R15 ≡ it.base + it.reserve)
+  pub has_thread_pointer : s.register R14 ≡ thread_pointer_for linked it.locals
+  pub can_return : IsUserAddress (load 8 (s.register Rsp) s.bytes)
+  pub afterwards : (last : Core)
+      → (last.register Rbx ≡ s.register Rbx) × (last.register Rsp ≡ s.register Rsp + 8)
+      → Afterwards (load 8 (s.register Rsp) s.bytes) last
+
+pub is_first_call :
+    {linked : Linked} {it : Stack} {entry : ℕ} {Afterwards : Goal} {i : Instruction}
+    {at : Placement} {from next : ℕ} (s : Core)
+    → Is i at from next
+    → IsOnStack linked it s
+    → ((last : Core)
+        → (last.register Rbx ≡ it.base) × (last.register Rsp ≡ it.top)
+        → Afterwards next last)
+    → IsFirstCall linked it entry Afterwards entry (push next s)
+is_first_call {next} s is inside afterwards =
+    let is_low : IsUserAddress next = omega only (is.ends, is.has_text.in_user_space) in
+    let pushed : load 8 (s.register Rsp - 8) (stored 8 (s.register Rsp - 8) next s.bytes) ≡ next =
+      load-stored 8 _ next s.bytes ∙ omega only is_low in
+    record {
+      is_at = refl;
+      has_stack = (omega only (inside.1, inside.4), inside.2);
+      has_thread_pointer = inside.3;
+      can_return = rw pushed is_low;
+      afterwards = λ last same.
+          rw pushed (afterwards last (same.0 ∙ inside.0, omega only (same.1, inside.1, inside.4)));
+    }

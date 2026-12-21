@@ -1,0 +1,296 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `main`'s thunk starts the copies' tables, and then jumps to `main`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Lemmas.Running use
+    forget_instruction, run_jump_out, run_load_address, symbol_is_low
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, execute, load, push, set_flags, set_register, unknown_flags
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use
+    Signature, callee_saved, descriptor_signature, direct_signature, in_word
+from Rattle.x64_refinement.specs.Instructions use Add, Alu, Rax, Rdi, Rsi, Rsp, Sub
+from Rattle.x64_refinement.specs.Internal.Codegen use small
+from Rattle.x64_refinement.specs.Internal.Frame use above, own_signature
+from Rattle.x64_refinement.specs.Internal.Generic use starting
+from Rattle.x64_refinement.specs.Internal.Startup use IsLikeMain, IsStartup, StartAll, StartupThunk
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, At, DescribedIn, IsWhole, assuming, at_address, entry_core, frame_base,
+    frame_overflows, go, may_run_out, the_context, the_declarations, updates_transitive, world_at
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use is_hidden
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept, bounds, kept, the_start
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_check_stack
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use first_heap, is_free
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Signatures use PassesByTypes
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Start use HasSeen, is_running
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use seen
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use seeing_cache
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use
+    CanCall, HasServed, calling, can_call_at_start, has_served, seeing, served_in_frame
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Forwarding use word_signature
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Launching use
+    CallsBy, IsThunkCall, ReturnsBy, has_left, launch_aim, launches, leaves_room, outer_start
+from RattleDenotation.Context use Context, concrete, have_types
+from RattleFunction.Agreement use Agree
+from RattleFunction.Cache use no_updates
+from RattleFunction.Proofs.Frame use InFrame, frame_at_start, no_slots
+from RattleFunction.Simulation use Reaches
+from RattleLanguage.Bytes use end_of
+use RattleLanguage.Options
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use Function, Ty, u8
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate, scalar
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Computation, at_node
+from RattleTables.Queries use start_query
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn, globals, startup_item
+from RattleTrees.Proofs.Tree use root-node
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev bare : Signature
+bare = record { parameters = []; result = in_word }
+
+no_values :
+    (context : Context) (values : List Value) → have_types context values [] ≡ true → values ≡ []
+no_values _ [] _ = refl
+no_values _ (_ ∷ _) never = absurd (cc only never)
+
+pub main_has_values :
+    (declarations : Declarations) (f : Function) (arguments : List Concrete)
+    (environment : Environment)
+    → IsLikeMain declarations f
+    → instantiate declarations f.generics arguments ≡ some environment
+    → Options.all is_some environment ≡ true
+main_has_values _ _ [] environment it found =
+    ap (Options.all is_some)
+      (some-injective environment it.has_values.0 (sym found ∙ it.has_values.1))
+    ∙ it.has_values.2
+main_has_values _ f (first ∷ rest) _ it found = absurd (
+    grind_qf only (it.is_plain,
+      (only_if_found (eqb (length (first ∷ rest)) f.generics.parameter_count) _ found).0))
+
+mod _ {linked : Linked} (this : Activation linked) {declarations : Declarations}
+    (like_main : IsLikeMain declarations this.plan.f) where
+  own_is_bare : own_signature this.plan ≡ bare
+  own_is_bare = rw (like_main.takes_nothing, like_main.gives_byte) refl
+
+  is_bare_call :
+      concrete (the_context this) this.plan.f.result ≡ some this.site.result_type
+      → have_types (the_context this) this.site.arguments this.plan.f.parameters ≡ true
+      → (this.site.arguments ≡ []) × (this.site.result_type ≡ scalar (Ty.int u8))
+  is_bare_call has_result are_typed =
+      (no_values (the_context this) this.site.arguments (
+          ap (have_types (the_context this) this.site.arguments) (sym like_main.takes_nothing)
+          ∙ are_typed),
+        some-injective this.site.result_type (scalar (Ty.int u8))
+          (sym has_result ∙ ap (concrete (the_context this)) like_main.gives_byte))
+
+  pub main_passes_by_types : PassesByTypes this
+  main_passes_by_types has_result are_typed =
+      let (has_none, is_byte) = is_bare_call has_result are_typed in
+      let is_bare : direct_signature (the_declarations this) this.site.arguments
+            this.site.result_type
+          ≡ bare =
+        λ i. direct_signature (the_declarations this) (has_none i) (is_byte i) in
+      is_bare ∙ sym own_is_bare
+
+mod _ (at : Placement) (this : Activation at.image) (tree : Computation) where
+  run_start_all : (items : List ℕ) (from to : ℕ) (first : Kept) (tables : Tables) (s : Core)
+      → StartAll items at from to
+      → ((id : ℕ) → IsIn id items → IsStartup this.host.linking.executable at.image id)
+      → CanCall this (first_heap this) first
+      → HasServed this (first_heap this) first tables (kept s)
+      → ((last : Tables) (t : Core)
+          → HasServed this (first_heap this) first last (kept t)
+          → At (launch_aim this) tree (seeing last (first_heap this)) to t)
+      → At (launch_aim this) tree (seeing tables (first_heap this)) from s
+  run_start_all [] _ _ _ tables s code _ _ served rest = at_address code (rest tables s served)
+  run_start_all (id ∷ others) _ to first tables s code all can_call served rest =
+      seeing_cache λ cache.
+        let it = all id (inl refl) in
+        let (environment, has_environment, fills) = it.fills in
+        let h = seeing tables (first_heap this) in
+        let w = world_at this this.start.frames tree h in
+        let t =
+          set_register Rdi (at.image.address (Symbol.Recipe id))
+            (set_register Rsi (at.image.address (Symbol.Shortcut id)) s) in
+        let same_rsp : s.register Rsp ≡ first.rsp = ap (λ (k : Kept). k.rsp) served.registers in
+        let can_still : CanCall this h (kept t) = record {
+          has_room = omega only (can_call.has_room, same_rsp);
+          is_free = λ address low high. can_call.is_free address low (omega only (high, same_rsp));
+        } in
+        let calls : At (launch_aim this) tree h code.first.rest.middle t =
+          calling at code.middle t can_still starting code.first.rest.rest λ junk called.
+            this.host.has_table_runtime.answers_early (launch_aim this).goal w code.middle
+              (push code.middle (set_register Rax junk t))
+              (start_query (globals (startup_item id)) it.needs environment) starting (λ _. none)
+              called (this.site.callee, 0, is_running this) refl true w.thread
+              (ap (λ n. runs_out (at_node n this.site.callers)) (root-node _), refl)
+              (λ _ _ never. absurd (cc only never))
+              (record {
+                may_run_out = refl;
+                is_nested = tt;
+                has_recipe = it.has_recipe;
+                has_needs = it.has_needs;
+                has_environment = rw it.has_needs has_environment;
+                may_abort = λ fails. absurd (cc only (fills, fails));
+              },
+                cache.are_tables.has_globals _ _ it.has_globals)
+              λ after u _ updates is_back same_bytes.
+                let again = has_served code.middle t can_still after u updates is_back same_bytes in
+                (run_start_all others code.middle to first after u code.rest
+                  (λ other listed. all other (inr listed)) can_call
+                  (record {
+                    updates = updates_transitive served.updates again.updates;
+                    registers =
+                        again.registers
+                        ∙ ap (λ (k : Kept). record k { bytes = u.bytes }) served.registers;
+                    same_bytes = λ address is_kept.
+                        again.same_bytes address (elim is_kept [
+                          | inl above ↦ inl (omega only (above, same_rsp))
+                          | inr is_mirs ↦ inr is_mirs
+                        ])
+                        ∙ served.same_bytes address is_kept;
+                  })
+                  rest).from in
+        record {
+          from =
+              run_load_address code.first.first (run_load_address code.first.rest.first calls.from);
+        }
+
+  mod _ (whole : IsWhole this) (called : IsThunkCall this tree)
+      (like_main : IsLikeMain this.host.linking.executable.program.declarations this.plan.f) where
+    inner_is_bare : own_signature this.plan ≡ bare
+    inner_is_bare = own_is_bare this like_main
+
+    outer_is_bare : word_signature this ≡ bare
+    outer_is_bare =
+        let (has_none, is_byte) = is_bare_call this like_main called.has_result called.are_typed in
+        λ i. descriptor_signature (the_declarations this) (has_none i) (is_byte i)
+
+    -- The registers and the caller's stack are as they were.
+    enters_main : (tables : Tables) (u : Core)
+        → HasSeen this tables
+        → Agree (DescribedIn this tables) this.start.memory u.bytes
+        → u.register Rsp ≡ (entry_core this).register Rsp
+        → map u.register callee_saved ≡ map (entry_core this).register callee_saved
+        → ((address : ℕ)
+            → u.register Rsp ≤ address
+            → address < end_of this.host.setting.stack
+            → u.bytes address ≡ (entry_core this).bytes address)
+        → At
+            (launch_aim this)
+            tree
+            (seeing tables (first_heap this))
+            (at.image.address (Symbol.Function this.site.callee.id))
+            u
+    enters_main tables u seen agree same_rsp same_saved same_bytes =
+        let before = outer_start this called in
+        let saved = λ (index : ℕ). ap (λ words. get_or words index 0) same_saved in
+        let same_return : load 8 (u.register Rsp) u.bytes
+            ≡ load 8 ((entry_core this).register Rsp) (entry_core this).bytes =
+          load_cong 8 (u.register Rsp) (u.register Rsp) (entry_core this).bytes u.bytes (λ i inside.
+            ap (λ n. n % 256)
+              (same_bytes (u.register Rsp + i) (omega only)
+                (omega only (inside, same_rsp, bounds this))))
+          ∙ ap (λ address. load 8 address (entry_core this).bytes) same_rsp in
+        let calls_by : CallsBy this tables bare (set_flags unknown_flags u) =
+          (record {
+            has_arguments = tt;
+            has_descriptor = λ counts is_generic. absurd (
+                omega only (is_generic, counts this.plan.f whole.has_function, like_main.is_plain));
+            has_result_place = record {
+              is_above = omega only (same_rsp, bounds this);
+              each = λ _ inside. grind_qf only inside;
+            };
+            can_return = omega only (same_return, before.can_return);
+            is_aligned = omega only (same_rsp, before.is_aligned);
+            has_thread_pointer = saved 4 ∙ before.has_thread_pointer;
+            has_limit = saved 5 ∙ before.has_limit;
+            is_above_limit = omega only (saved 5, same_rsp, before.is_above_limit);
+          },
+            leaves_room this _ (omega only (same_rsp, bounds this))) in
+        launches this ⦃whole = whole⦄ tables u called seen agree
+          (subst⁻¹ (λ it. CallsBy this tables it (set_flags unknown_flags u)) inner_is_bare
+            calls_by)
+          λ result after coming by_own.
+            let (returned, becomes) =
+              subst (λ it. ReturnsBy this result after it (set_flags unknown_flags u)) inner_is_bare
+                by_own in
+            let by_words : ReturnsBy this result after bare (entry_core this) =
+              (record {
+                has_result = returned.has_result;
+                is_back =
+                    (returned.is_back.0 ∙ same_return, omega only (returned.is_back.1, same_rsp));
+                keeps_registers = returned.keeps_registers ∙ same_saved;
+              },
+                record {
+                  same_addresses = becomes.same_addresses;
+                  same_stack_blocks = becomes.same_stack_blocks;
+                  same_private_bytes = λ address is_kept is_hidden.
+                      becomes.same_private_bytes address (grind_qf only (is_kept, same_rsp))
+                        is_hidden
+                      ∙ same_bytes address (grind_qf only (is_kept, same_rsp))
+                          (grind_qf only is_hidden);
+                }) in
+            Reaches.arrives (
+              has_left this result after called coming (
+                subst⁻¹ (λ it. ReturnsBy this result after it (entry_core this)) outer_is_bare
+                  by_words))
+
+  pub starts_up :
+      IsWhole this
+      → IsThunkCall this tree
+      → (from to : ℕ)
+      → StartupThunk this.host.linking.executable this.plan this.site.callee.id at from to
+      → At (launch_aim this) tree (first_heap this) from (entry_core this)
+  starts_up whole called _ _ (items, like_main, all, code) = assuming λ well_formed _.
+      let old = (entry_core this).register Rsp in
+      let lower = execute (Alu Sub Rsp (small 8)) code.middle 0 (entry_core this) in
+      let tail = code.rest.rest.rest in
+      go code.first tt tt refl (
+        run_check_stack at _ {s = lower} old 8 code.rest.first
+          (refl, omega only (bounds this), omega only, omega only) (λ _. frame_overflows refl)
+          λ flags has_room.
+            let s = set_flags flags lower in
+            let is_base : s.register Rsp ≡ frame_base this = omega only (bounds this) in
+            let in_frame : InFrame (the_start this) (DescribedIn this this.start.tables) no_slots
+                this.start.memory s.bytes =
+              frame_at_start {start = the_start this} this.is_entry.is_call.in_sync in
+            run_start_all items _ _ (kept s) this.start.tables s code.rest.rest.first all
+              (can_call_at_start this (first_heap this) s in_frame well_formed
+                (omega only (has_room, is_base, bounds this)) (omega only is_base))
+              (record { updates = no_updates; registers = refl; same_bytes = λ _ _. refl })
+              λ tables t served.
+                let same_rsp : t.register Rsp ≡ s.register Rsp =
+                  ap (λ (k : Kept). k.rsp) served.registers in
+                go tail.first tt tt refl (record {
+                  from = run_jump_out tail.rest (symbol_is_low at.image _) λ junk.
+                      forget_instruction
+                        (enters_main whole called like_main tables
+                          (set_register Rax junk (execute (Alu Add Rsp (small 8)) tail.middle 0 t))
+                          (record { updates = served.updates })
+                          (served_in_frame served (omega only is_base) in_frame).agree
+                          (omega only (same_rsp, is_base, bounds this))
+                          (ap
+                            (λ (k : Kept). [ get_or k.others 0 0, k.rbp, get_or k.others 1 0,
+                              get_or k.others 2 0, get_or k.others 3 0, get_or k.others 4 0 ])
+                            served.registers)
+                          λ address low high.
+                            served.same_bytes address
+                              (inl (omega only (low, same_rsp, is_base, bounds this), high))).from;
+                }))

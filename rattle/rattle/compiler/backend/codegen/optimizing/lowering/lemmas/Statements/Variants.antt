@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rule for reading an enum's variant through a pointer.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Shape use offsets_in, tags_in
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.layout.specs.Types.ShapeParts use Parts
+from Rattle.layout.types use shape-Parts as Parts-variants
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, Cond
+from Rattle.to_mid.specs.Internal.Places use size_for
+from Rattle.to_mid.specs.Internal.Places.Tags use
+    IsVariant, compared, counted, or_else, or_untagged, tag_at
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Lemmas.Building.Lists use some_same
+from Rattle.x64_refinement.specs.Internal.Place use IsAfter, IsPicked, IsRun, Run
+from Rattle.x64_refinement.specs.Lemmas.Places.Counting use picks_variant
+use RattleLanguage.Layout.Shapes
+from RattleLanguage.Options use bind
+from RattleLanguage.Value use width
+from native.List use drop, get_elem?, length, length-map
+from std.Bool use Bool, cond, cond as prelude-cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, Option as prelude-Option, none as None, some, some as Some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev tag_in : List (Option ℕ) → (variant : ℕ) → Option ℕ
+tag_in tags variant = bind (get_elem? tags variant) λ tag. tag
+
+abbrev IsFound : List (Option ℕ) → (untagged : Option ℕ) (first tag variant : ℕ) → Type 0
+IsFound tags untagged first tag variant =
+    ((index : ℕ) × (first + index ≡ variant)
+      × (index < length tags)
+      × (tag_in tags index ≡ some tag))
+    ⊎ ((untagged ≡ some variant) × ((index : ℕ) → Shapes.is_number tag (tag_in tags index) ≡ false))
+
+index_found : (tags : List (Option ℕ)) (untagged : Option ℕ) (first tag variant : ℕ)
+    → Shapes.index_of_tag tag first tags untagged ≡ some variant
+    → IsFound tags untagged first tag variant
+index_found [] _ _ _ _ found = inr (found, λ _. refl)
+index_found (own ∷ rest) untagged first tag variant found =
+    let each : (is_this : Bool)
+        → Shapes.is_number tag own ≡ is_this
+        → cond is_this (some first) (Shapes.index_of_tag tag (first + 1) rest untagged)
+          ≡ some variant
+        → IsFound (own ∷ rest) untagged first tag variant =
+      elim [
+        | true ↦ λ is_own same. inl (0, omega only (some_same same), omega, grind_qf only is_own)
+        | false ↦ λ is_other later. elim (index_found rest untagged (first + 1) tag variant later) [
+          | inl (index, is_variant, inside, has_tag) ↦
+              inl (suc index, omega only is_variant, omega only inside, has_tag)
+          | inr it ↦ inr (it.0, elim [ zero ↦ is_other | suc index ↦ it.1 index ])
+        ]
+      ] in
+    each (Shapes.is_number tag own) refl found
+
+pub few_tags : (parts : Parts) → length (tags_in parts) ≤ length (offsets_in parts)
+few_tags (Parts-variants.Elements _) = omega
+few_tags (Parts-variants.Variants _) = grind length-map
+
+steps_are_after : (w : Width) (tag first : ℕ)
+    → let steps = Words.wrapping (record { width = w; signed = false }) BinOp.Sub tag first in
+      let limit = 256 ^ size_for (Some w) in
+      (tag < limit) × (first < limit)
+      → (steps < limit) × (limit ≤ 2 ^ 64) × IsAfter limit first steps tag
+unfolding bin
+steps_are_after Width.W8 tag first fit = (grind_qf, grind_qf, grind_qf)
+steps_are_after _ tag first fit = (grind_qf, grind_qf, grind_qf)
+
+is_picked : (run : Run) (untagged : prelude-Option ℕ) (steps : ℕ)
+    → (steps < 2 ^ 64) × (run.lowest + run.count < 2 ^ 64)
+    → IsPicked run (to_maybe untagged) steps (or_untagged run untagged steps)
+unfolding bin compare
+is_picked _ None _ fit = record {
+  if_inside = λ inside. grind_qf only (inside, fit);
+  if_outside = λ _ never _. absurd (cc only never);
+}
+is_picked _ (Some _) _ fit = record {
+  if_inside = λ inside. grind_qf only (inside, fit);
+  if_outside = λ _ same outside. grind_qf only (same, outside, fit);
+}
+
+pub counts_right : (shape : Shape) (w : Width) (run : Run) (tag : ℕ)
+    → let limit = 256 ^ size_for (Some w) in
+      run.lowest + run.count < 2 ^ 64
+      → IsRun (tag_at shape) (to_maybe shape.untagged) limit run (length (offsets_in shape.parts))
+      → IsVariant shape limit tag
+          (counted run shape.untagged (record { width = w; signed = false }) tag)
+counts_right shape w run tag are_few is_run variant tags_fit is_small found =
+    let (fits, short, is_after) = steps_are_after w tag run.first (is_small, is_run.fits.0) in
+    picks_variant _ _ _ run _ is_run (λ other own _. tags_fit other own) tag _ (is_small, fits)
+      is_after variant _
+      (elim (index_found (tags_in shape.parts) (to_maybe shape.untagged) 0 tag variant found) [
+        | inl (index, is_variant, inside, has_tag) ↦
+            let same : index ≡ variant = omega only is_variant in
+            inl (omega only (inside, same, few_tags shape.parts), rw (← same) has_tag)
+        | inr (is_untagged, has_none) ↦ inr (is_untagged,
+            λ other _ has_tag. absurd (grind_qf only (rw has_tag at (has_none other))))
+      ])
+      (is_picked run shape.untagged _ (omega only (fits, short), are_few))
+
+-- The search through the tags from this one on.
+abbrev pub later_variant : Shape → (default index tag : ℕ) → ℕ
+later_variant shape default index tag =
+    or_else
+      (Shapes.index_of_tag tag index (drop index (tags_in shape.parts)) (to_maybe shape.untagged))
+      default
+
+one_more_tag : (tags : List (Option ℕ)) (untagged : Option ℕ) (default skipped index tag : ℕ)
+    → or_else (Shapes.index_of_tag tag index (drop skipped tags) untagged) default
+      ≡ compared
+          (tag_in tags skipped)
+          index tag
+          (or_else (Shapes.index_of_tag tag (index + 1) (drop (suc skipped) tags) untagged) default)
+one_more_tag [] _ _ zero _ _ = refl
+one_more_tag [] _ _ (suc _) _ _ = refl
+one_more_tag (own ∷ rest) untagged default zero index tag = grind_qf
+one_more_tag (_ ∷ rest) untagged default (suc skipped) index tag =
+    one_more_tag rest untagged default skipped index tag
+
+pub earlier_variant : (shape : Shape) (default index next tag : ℕ)
+    → next ≡ index + 1
+    → compared (tag_at shape index) index tag (later_variant shape default next tag)
+      ≡ later_variant shape default index tag
+earlier_variant shape default index next tag is_next =
+    ap₂
+      (λ a b. compared (tag_at shape index) index tag (
+        or_else (Shapes.index_of_tag tag a (drop b (tags_in shape.parts)) (to_maybe shape.untagged))
+          default))
+      is_next (let same : next ≡ suc index = omega in same)
+    ∙ sym (one_more_tag (tags_in shape.parts) (to_maybe shape.untagged) default index index tag)
+
+no_more_tags : (tags : List (Option ℕ)) (untagged : Option ℕ) (skipped index tag : ℕ)
+    → length tags ≤ skipped
+    → untagged ≡ Shapes.index_of_tag tag index (drop skipped tags) untagged
+no_more_tags [] _ zero _ _ _ = refl
+no_more_tags [] _ (suc _) _ _ _ = refl
+no_more_tags (_ ∷ _) _ zero _ _ never = absurd (omega only never)
+no_more_tags (_ ∷ rest) untagged (suc skipped) index tag is_past =
+    no_more_tags rest untagged skipped index tag (omega only is_past)
+
+pub last_variant : (shape : Shape) (default total tag : ℕ)
+    → total ≡ length (offsets_in shape.parts)
+    → or_else (to_maybe shape.untagged) default ≡ later_variant shape default total tag
+last_variant shape default total tag is_total =
+    ap (λ it. or_else it default)
+      (no_more_tags (tags_in shape.parts) (to_maybe shape.untagged) total total tag
+        (omega only (is_total, few_tags shape.parts)))
+
+pub tag_test : (w : Width) (own tag a b : ℕ)
+    → own < 256 ^ size_for (Some w)
+    → tag < 256 ^ size_for (Some w)
+    → prelude-cond (Words.test Cond.Eq w tag own) a b ≡ compared (some own) a tag b
+unfolding compare
+tag_test Width.W8 own tag a b fits_own is_small = grind_qf
+tag_test _ own tag a b fits_own is_small = grind_qf

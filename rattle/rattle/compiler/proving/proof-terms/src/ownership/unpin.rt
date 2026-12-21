@@ -1,0 +1,216 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! That a type has no pinned state, which is what the bound `T: Unpin` says.
+
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::callees::bounds::Need;
+use crate::terms::expr::{Expr, count};
+use crate::terms::forms::lang_of;
+use crate::terms::instances::Type;
+use crate::terms::naming::cite_type;
+use crate::walks::{Fold, Visit};
+use statements::PinSource;
+use types::{Access, DataRef, Head, HeadRef, Origin, ParameterRef, ProofView};
+
+/// A type that waits for the proofs of its parts.
+#[derive(Drop)]
+enum Waiting<'a> {
+    ForPinFields(Type<'a>),
+    /// Its private fields may be `pin`, so the logic looks for each among its type arguments.
+    ForArguments(Type<'a>, DataRef<'a>),
+}
+
+/// A type that may have a pinned state has no proof.
+type Proof<'a> = Option<Expr<'a>>;
+
+impl<'a> Builder<'a> {
+    /// The logic's `NeverPinned`.
+    pub(crate) fn never_pinned(&mut self, ty: &Type<'a>) -> Result<Expr<'a>, Unsupported> {
+        let (mut fold, mut visit) = (Fold::new(), Visit::Enter(ty.clone()));
+        for _ in 0..self.plan.items().limits().max_goal_types() {
+            visit = match visit {
+                Visit::Enter(ty) => self.enter_unpinned(&mut fold, ty),
+                Visit::Leave(Waiting::ForPinFields(ty), proofs) => fold.value(self.by_pin_fields(
+                    &ty, &proofs,
+                )),
+                Visit::Leave(Waiting::ForArguments(ty, declared), proofs) => fold.value(Some(
+                    self.unpinned_by_arguments(&ty, declared, &proofs),
+                )),
+                Visit::Done(Some(proof)) => return Ok(proof),
+                Visit::Done(None) => break,
+            };
+        }
+        self.unsupported("showing that this type is `Unpin`")
+    }
+
+    /// Whether showing that it is `Unpin` takes more than its own definition.
+    pub(crate) fn unpins_by_more(&mut self, ty: &Type<'a>) -> bool {
+        self.position_of_need(&Need::IsUnpin(ty.clone())).is_some()
+            || !self.pin_fields(ty).is_empty()
+            || self.may_hide_pins(ty)
+            || self.has_no_definition(ty)
+    }
+
+    /// Whatever its arguments are. A future has one, and an `impl Owns` may give one.
+    pub(crate) fn may_have_own_pinned_state(&self, ty: &Type<'a>) -> bool {
+        let HeadRef::Named(it) = ty.named else {
+            return false;
+        };
+        matches!(it.get().origin(), Origin::Coroutine(_))
+            || self
+                .plan
+                .summaries()
+                .has_pin_source(it.id(), PinSource::Owns)
+    }
+
+    /// Another crate's type whose model hides what it owns, such as `String`, or a foreign or linked type.
+    fn has_no_definition(&self, ty: &Type<'a>) -> bool {
+        matches!(ty.head, Head::Named(id) if self.plan.is_unstated(id) || self.plan.is_foreign_type(id))
+            || matches!(ty.named, HeadRef::Named(it) if it.item().get().is_linked())
+    }
+
+    /// The variant and the index of each field that the logic pins.
+    pub(crate) fn pin_fields(&self, ty: &Type<'a>) -> Vec<(u32, u32)> {
+        match self.definition(ty.named) {
+            Some(it) if it.proof_view() != ProofView::Custom => it.pin_fields(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn may_hide_pins(&self, ty: &Type<'a>) -> bool {
+        matches!(ty.named, HeadRef::Named(it) if statements::has_ownership(it.item()))
+            && !self.has_no_definition(ty)
+            && self.has_hidden_fields(ty.named)
+            && self.definition(ty.named).is_some_and(|it| {
+                matches!(it.origin(), Origin::Written) && it.proof_view() != ProofView::Custom
+            })
+            && lang_of(ty.named).is_none()
+    }
+
+    fn enter_unpinned(
+        &mut self,
+        fold: &mut Fold<Type<'a>, Waiting<'a>, Proof<'a>>,
+        ty: Type<'a>,
+    ) -> Visit<Type<'a>, Waiting<'a>, Proof<'a>> {
+        let (x, need) = (self.exprs, Need::IsUnpin(ty.clone()));
+        if let Some(position) = self.position_of_need(&need)
+            && self.own_instance(position, &need).is_none()
+        {
+            let given = x.call("assumed_unpin", &[self.own_givens(), position, x.refl()]);
+            return fold.value(Some(given));
+        }
+
+        let mut parts = Vec::new();
+        if let HeadRef::Named(declared) = ty.named
+            && self.may_hide_pins(&ty)
+        {
+            for (parameter, part) in declared.item().parameters().iter().zip(ty.parts.iter()) {
+                if matches!(parameter, ParameterRef::Witness(_)) {
+                    break;
+                }
+                parts.push(part.clone());
+            }
+            return fold.after(parts, Waiting::ForArguments(ty, declared));
+        }
+
+        for (variant, index) in self.pin_fields(&ty) {
+            parts.push(self.field_type(&ty, variant, index));
+        }
+        if parts.is_empty() {
+            return fold.value(self.never_pinned_itself(&ty));
+        }
+        fold.after(parts, Waiting::ForPinFields(ty))
+    }
+
+    fn never_pinned_itself(&mut self, ty: &Type<'a>) -> Proof<'a> {
+        let x = self.exprs;
+        if self.may_have_own_pinned_state(ty) {
+            return None;
+        }
+
+        Some(match ty.head {
+            Head::Scalar(_) => x.library("scalar_never_pinned"),
+            _ if self.pointer_scalar(ty).is_some() => x.library("scalar_never_pinned"),
+            Head::Reference(Access::Unique) => x.library("mut_never_pinned"),
+            Head::Reference(Access::Shared) => x.library("ref_never_pinned"),
+            _ if self.has_no_definition(ty) => x.call(
+                "unmarked_never_pinned",
+                &[self.type_name(ty), x.refl()],
+            ),
+            Head::Named(_)
+            | Head::Tuple
+            | Head::Array
+            | Head::Never
+            | Head::MaybeUninit
+            | Head::Function { .. }
+            | Head::Reference(Access::Pinned) => x.call(
+                "declared_never_pinned",
+                &[
+                    self.givens_about(ty),
+                    self.type_name(ty),
+                    x.pair(x.refl(), x.constantly(x.refl())),
+                ],
+            ),
+            _ => return None,
+        })
+    }
+
+    fn by_pin_fields(&mut self, ty: &Type<'a>, proofs: &[Proof<'a>]) -> Proof<'a> {
+        let (x, pins, mut proofs) = (self.exprs, self.pin_fields(ty), proofs.iter());
+        let mut each = Vec::new();
+        for variant in self.definition(ty.named)?.variants() {
+            let mut fields = Vec::new();
+            for index in 0..count(variant.fields().len()) {
+                fields.push(if pins.contains(&(count(each.len()), index)) {
+                    x.constantly((*proofs.next()?)?)
+                } else {
+                    x.library("not_a_pin")
+                });
+            }
+            each.push(x.nested(&fields, x.unit()));
+        }
+
+        Some(x.call(
+            "fields_never_pinned",
+            &[
+                self.givens_about(ty),
+                self.description(ty),
+                self.type_name(ty),
+                x.refl(),
+                x.nested(&each, x.unit()),
+            ],
+        ))
+    }
+
+    fn unpinned_by_arguments(
+        &mut self,
+        ty: &Type<'a>,
+        declared: DataRef<'a>,
+        proofs: &[Proof<'a>],
+    ) -> Expr<'a> {
+        let (x, mut positions, mut each) = (self.exprs, Vec::new(), Vec::new());
+        let lifetimes = declared.item().generics().lifetimes().len();
+        for (index, proof) in proofs.iter().enumerate() {
+            if let Some(proof) = proof {
+                positions.push(x.number(count(lifetimes.saturating_add(index))));
+                each.push(*proof);
+            }
+        }
+
+        let description = cite_type(declared, "type", &ty.decided_levels());
+        x.call(
+            "parameters_never_pinned",
+            &[
+                self.givens_about(ty),
+                self.import(&description.apply(statements::logic("no_layout")), &[]),
+                self.type_name(ty),
+                x.list(&positions),
+                x.refl(),
+                x.refl(),
+                x.nested(&each, x.unit()),
+            ],
+        )
+    }
+}

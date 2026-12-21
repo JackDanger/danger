@@ -1,0 +1,85 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- How a processor carries out a broadcast invalidation, and what it waits for.
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{invlpgbKeepsCode, invlpgbSkipsBystander, invlpgbSkipsOtherAsid}
+use X86.Config.Config.{Config}
+use X86.Config.Profile
+use X86.Init.{
+  Bool, Fin, List, Nat, eqBits, eqFin, none, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌||◌, ◌∷◌,
+  ◌≡◌,
+}
+use X86.Machine.Guest.NestedEntry.{Paging-asid}
+use X86.Machine.Machine.{Machine}
+use X86.Machine.Memory.{Agent, Fence, MemEvent, MemorySystem}
+use X86.Machine.Mmu
+use X86.Machine.Platform.{PendingShootdown, PendingShootdown-passing}
+use X86.Machine.Processor.{Processor}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Paging
+use X86.State.Translation.{Asids-has, TlbFlush, TlbOp}
+use X86.Std.Option
+
+-- The target of `x` drops its early reads and the translations that `x` names, only stale ones if
+-- `x` has expired. `rest` is still pending.
+unfoldable pub Machine-shootdown :
+    {n : Nat} {Mem : Type 0} (s : Machine n Mem) (x : PendingShootdown n)
+    (rest : List (PendingShootdown n))
+    → Machine n Mem
+Machine-shootdown s x rest =
+    let c = Table.get s.processors x.target in
+    let mmu =
+      if x.expired
+      then Mmu.sweep (Regs-paging c.regs) c.mmu x.request
+      else Mmu.change (Regs-paging c.regs) c.mmu (TlbOp.flush x.request) in
+    record s {
+      processors = Table.set s.processors x.target (record c { mmu = mmu; readAhead = none });
+      platform.shootdowns = rest;
+    }
+
+-- The translations of `x` expire at its target, and the rest of `x` stays pending.
+unfoldable pub Machine-splitShootdown :
+    {n : Nat} {Mem : Type 0} (s : Machine n Mem) (x : PendingShootdown n)
+    (rest : List (PendingShootdown n))
+    → Machine n Mem
+Machine-splitShootdown s x rest =
+    let c = Table.get s.processors x.target in
+    record s {
+      processors =
+          Table.set s.processors x.target
+            (record c { mmu = Mmu.expire (Regs-paging c.regs) c.mmu x.request });
+      platform.shootdowns = record x { expired = true } ∷ rest;
+    }
+
+-- The processor runs in another context than `x` names, and has nothing left to drop.
+unfoldable pub Processor-bystander : {n : Nat} (c : Processor) (x : PendingShootdown n) → Bool
+Processor-bystander c x =
+    (Option.any (◌!= Paging.pcid (Regs-paging c.regs)) x.request.pcid
+      || ! Asids-has (Paging-asid (Regs-paging c.regs)) x.request.asids)
+    && Mmu.spared (Regs-paging c.regs) (if x.expired then Mmu.stale c.mmu else c.mmu) x.request
+
+-- The choice that lets `f` skip a bystander.
+unfoldable pub Processor-skippedUnder : (c : Processor) (f : TlbFlush) → Choice
+Processor-skippedUnder c f =
+    if Asids-has (Paging-asid (Regs-paging c.regs)) f.asids && ! (Regs-paging c.regs).inGuest
+    then invlpgbSkipsBystander
+    else invlpgbSkipsOtherAsid
+
+module _ {n : Nat} {Mem : Type 0} (cfg : Config n) (M : MemorySystem (Fin n) Mem) where
+  -- A shootdown has waited long enough for the stores of processor `i`.
+  pub data Machine-ShootdownOrdered (s : Machine n Mem) (x : PendingShootdown n) (i : Fin n)
+      : Type 0 where
+    -- Memory could serve a drain. The state after it is not kept.
+    drained : {m : Mem} (served : M s.mem (Agent.processor i, some (MemEvent.fence Fence.drain)) m)
+        → Machine-ShootdownOrdered s x i
+    skipped : (allowed : Profile.allows cfg.profile (PendingShootdown-passing x i) ≡ true)
+        → Machine-ShootdownOrdered s x i
+
+  -- What a shootdown does to the code that processor `i` fetched early.
+  pub data Machine-ShootdownPrefetch (m : Mem) (i : Fin n) : Mem → Type 0 where
+    dropped :
+        {t : Mem} (served : M m (Agent.processor i, some (MemEvent.fence Fence.discardPrefetch)) t)
+        → Machine-ShootdownPrefetch m i t
+    kept : (allowed : Profile.allows cfg.profile invlpgbKeepsCode ≡ true)
+        → Machine-ShootdownPrefetch m i m

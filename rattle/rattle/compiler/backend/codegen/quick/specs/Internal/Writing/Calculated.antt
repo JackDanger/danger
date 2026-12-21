@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the emitter's steps on words do to the numbers in a core.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use CanRead, Runs, Spares, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use IsSize
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Operators use alu_of, widened, width_of
+from Rattle.flat_ir.specs.Words use digit
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use may_hold
+from Rattle.flat_machine.specs.Internal.Selected use condition_of
+from Rattle.flat_machine.specs.Internal.Shows use register_word
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.Values use alu_flags
+from Rattle.x64.types use AluOp
+from RattleLemmas.Widths use of_bool
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub IsWord : Place → Type 0
+IsWord (Place.Register own) = own < 16
+IsWord _ = Unit
+
+-- From the numbers at the two places to the one in `result`.
+abbrev pub Calculates :
+    (first second : Place) (changed : List ℕ) (result : ℕ) (If : (x y : ℕ) → Type 0)
+    (Gives : (x y n : ℕ) → Type 0)
+    → List Line
+    → Type 0
+Calculates first second changed result If Gives =
+    Runs
+      (λ _ core.
+        CanRead core first × CanRead core second × If (word_at core first) (word_at core second))
+      λ _ old new.
+        Spares changed old new
+        × Gives (word_at old first) (word_at old second) (register_word new result)
+
+abbrev pub Changes : (from : Place) (to : ℕ) (Gives : (x n : ℕ) → Type 0) → List Line → Type 0
+Changes from to Gives =
+    Runs (λ _ core. CanRead core from)
+      λ _ old new. Spares [ to ] old new × Gives (word_at old from) (register_word new to)
+
+abbrev pub Applies : (operator width to : ℕ) (from : Place) → List Line → Type 0
+Applies operator width to from =
+    Calculates (Place.Register to) from [ to, 11 ] to (λ _ _. Unit)
+      λ x y n.
+        (it : BinOp)
+        → alu_of operator ≡ some it
+        → n ≡ bin it (width_of width) (x % 256 ^ width) (y % 256 ^ width)
+
+-- No scratch register holds it.
+abbrev pub IsHeld : Place → Type 0
+IsHeld (Place.Register own) = may_hold false own ≡ true
+IsHeld _ = Unit
+
+abbrev pub Weighs : (left right : Place) (bytes : ℕ) → List Line → Type 0
+Weighs left right bytes =
+    Runs (λ _ core. CanRead core left × CanRead core right)
+      λ _ old new.
+        Spares [ 0, 11 ] old new
+        × (new.flags ≡ alu_flags AluOp.Cmp 0 (width_of bytes) (word_at old left % 256 ^ bytes)
+              (word_at old right % 256 ^ bytes))
+
+abbrev pub CanWeigh : (left right : Place) (bytes : ℕ) → Type 0
+CanWeigh left right bytes =
+    ((bytes ≡ 1) ⊎ IsSize bytes)
+    × (IsHeld left × IsHeld right)
+    × (bytes ≡ 1 → (own : ℕ) × (right ≡ Place.Constant own))
+
+-- The places of `left_number` and `right_number`.
+abbrev pub left_place : Op → (first second third : Place) → Place
+left_place op first second third =
+    cond (eqb (op.x / 16) 2) second (cond (eqb (op.x / 16) 4) first third)
+
+abbrev pub right_place : Op → (first second third : Place) → Place
+right_place op first second third =
+    cond (eqb (op.x / 16) 1) (Place.Constant (widened op.d))
+      (cond (eqb (op.x / 16) 3) second (cond (eqb (op.x / 16) 5) first third))
+
+abbrev pub IsTestOf : Op → (first second third : Place) (condition : ℕ) → List Line → Type 0
+IsTestOf op first second third condition lines =
+    (op.x ≡ 0) × (condition ≡ 5) × Weighs third (Place.Constant 0) 1 lines
+    ⊎ ¬ (op.x ≡ 0)
+      × (condition ≡ op.x % 16)
+      × Weighs (left_place op first second third) (right_place op first second third) op.width lines
+
+-- The second is still there once the first is in the register.
+abbrev pub MayFollow : (to : ℕ) (first second : Place) → Type 0
+MayFollow to first second = ¬ (second ≡ Place.Register to) ⊎ (first ≡ Place.Register to)
+
+abbrev pub Replaces : (condition to : ℕ) (first second : Place) → List Line → Type 0
+Replaces condition to first second lines =
+    (answer : Bool)
+    → Runs
+        (λ _ core.
+          (CanRead core first × CanRead core second)
+          × (holds (condition_of condition) core.flags ≡ some answer))
+        (λ _ old new.
+          Spares [ to, 11 ] old new
+          × (register_word new to ≡ word_at old (cond answer second first)))
+        lines
+
+pub record CanCombine (op : Op) (left right : Place) (to : ℕ) : Type 0 where
+  pub are_held : IsHeld left × IsHeld right
+  pub is_target : (to < 16) × ¬ (to ≡ 4) × ¬ (to ≡ 11)
+  pub is_size : IsSize op.width
+  pub is_binary : ((op.kind ≡ Kind.Alu) × IsIn op.x [ 0, 1, 4, 5, 6 ]) ⊎ (op.kind ≡ Kind.Multiply)
+
+abbrev pub IsOperatorOf : Op → BinOp → Type 0
+IsOperatorOf op it =
+    ((op.kind ≡ Kind.Alu) × (alu_of op.x ≡ some it))
+    ⊎ ((op.kind ≡ Kind.Multiply) × (it ≡ BinOp.Mul))
+
+abbrev pub IsCombined : Op → (x y n : ℕ) → Type 0
+IsCombined op x y n =
+    (it : BinOp)
+    → IsOperatorOf op it
+    → n ≡ bin it (width_of op.width) (x % 256 ^ op.width) (y % 256 ^ op.width)
+
+abbrev pub Combines : Op → (left right : Place) (to result : ℕ) → List Line → Type 0
+Combines op left right to result =
+    Calculates left right [ to, 0, 11 ] result (λ _ _. Unit) (IsCombined op)
+
+abbrev pub turn_of : ℕ → BinOp
+turn_of operator =
+    cond (eqb operator 0) BinOp.Rol
+      (cond (eqb operator 4) BinOp.Shl (cond (eqb operator 5) BinOp.Shr BinOp.Sar))
+
+abbrev pub Turns : (operator width register count : ℕ) → List Line → Type 0
+Turns operator width register count = Changes (Place.Register register) register λ x n.
+    (0 < count % 64) ⊎ (width ≡ 8)
+    → n ≡ bin (turn_of operator) (width_of width) (x % 256 ^ width) (count % 64)
+
+abbrev pub Raises : (to : ℕ) (from : Place) (width up : ℕ) → List Line → Type 0
+Raises to from width up = Changes from to λ x n. n ≡ x % 256 ^ width * 256 ^ up % 2 ^ 64
+
+pub record IsCleared (start width : ℕ) (keeps : Bool) (x n : ℕ) : Type 0 where
+  pub below : (i : ℕ) → i < start → digit n i ≡ digit x i
+  pub inside : (i : ℕ) → start ≤ i → i < start + width → digit n i ≡ 0
+  pub above : (i : ℕ) → keeps ≡ true → start + width ≤ i → i < 8 → digit n i ≡ digit x i
+
+abbrev pub Clears : (word : Place) (start width : ℕ) (keeps : Bool) → List Line → Type 0
+Clears word start width keeps = Changes word 11 λ x n. width < 8 → IsCleared start width keeps x n
+
+abbrev pub TakesFlag : (condition to : ℕ) → List Line → Type 0
+TakesFlag condition to lines =
+    (answer : Bool)
+    → Runs (λ _ core. holds (condition_of condition) core.flags ≡ some answer)
+        (λ _ old new. Spares [ to, 0 ] old new × (register_word new to ≡ of_bool answer)) lines

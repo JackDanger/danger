@@ -1,0 +1,250 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which lifetimes belong to an item's generics, and which to each call.
+
+ghost { from Rattle.statements.specs.Lifetimes use IsAtMost };
+
+use crate::names::is_of_closure;
+use crate::scope::implicit::bounds_of;
+use types::{FunctionRef, Item, ItemRef, KindRef, Lifetime, Outlives, OwnerRef, TypeRef};
+use walk::Preorder;
+
+/// A lifetime is early if it is an impl's or a type's, or if a bound or a `T: 'a` mentions it. But a closure's
+/// impl also has those that its signature binds, and they are late.
+pub fn early_lifetimes(item: ItemRef<'_>) -> Vec<bool> {
+    let generics = item.generics();
+    let (inherited, late) = (inherited_count(item), bound_by_closure(item));
+
+    let mut is_early = Vec::new();
+    for index in 0..generics.lifetimes().len() {
+        is_early.push(index < inherited && !late.contains(&index));
+    }
+
+    for bound in bounds_of(item) {
+        mark_within(&mut is_early, bound);
+    }
+    for outlives in generics.outlives() {
+        if let Outlives::Type(_, lifetime) = outlives
+            && !is_in_table(item)
+        {
+            mark(&mut is_early, *lifetime);
+        }
+    }
+    if matches!(item.kind(), KindRef::Function(it) if it.gives_a_future()) && !is_in_table(item) {
+        mark_in_futures(&mut is_early, item);
+    }
+    if item.name() == body::CLOSURE_AS_FUNCTION {
+        mark_equal(&mut is_early, item);
+    }
+    is_early
+}
+
+/// A call can't pick a lifetime that the contract states as another, nor that other one.
+fn mark_equal(is_early: &mut Vec<bool>, item: ItemRef<'_>) {
+    for index in 0..base::checked::to_u32(is_early.len()) {
+        let (own, stated) = (
+            Lifetime::Declared(index),
+            crate::stated_lifetime(item.get(), index),
+        );
+        if stated != own {
+            mark(is_early, own);
+            mark(is_early, stated);
+        }
+    }
+}
+
+/// A future's description takes its type arguments outside of any call.
+fn mark_in_futures(is_early: &mut Vec<bool>, item: ItemRef<'_>) {
+    for ty in item.types() {
+        if matches!(ty.head_ref(), types::HeadRef::Named(it) if crate::is_future(it)) {
+            for argument in ty.children() {
+                mark_within(is_early, argument);
+            }
+        }
+    }
+}
+
+/// The late lifetimes, in the order of a call's regions. A method's own come before those that a
+/// closure's signature binds, as they do in a bound.
+pub fn late_lifetimes(item: ItemRef<'_>) -> Vec<usize> {
+    let (is_early, inherited) = (early_lifetimes(item), inherited_count(item));
+    let (mut late, mut bound) = (Vec::new(), Vec::new());
+
+    for (index, early) in is_early.iter().enumerate() {
+        if !*early {
+            if index < inherited {
+                bound.push(index)
+            } else {
+                late.push(index)
+            }
+        }
+    }
+    late.append(&mut bound);
+    late
+}
+
+/// Whether an impl's method returns `'static`, or one of the impl's lifetimes, where its trait has one of
+/// the call's. Its contract then has the trait's result, which is all that a caller sees.
+pub fn has_longer_result(function: FunctionRef<'_>) -> bool {
+    let Some(declared) = declaration_of(function) else {
+        return false;
+    };
+    let (written, wanted) = (function.item(), declared.item());
+    if own_count(written) != own_count(wanted) {
+        return false;
+    }
+
+    let mut walk = Preorder::new((function.signature().output, declared.signature().output));
+    while let Some((ty, other)) = walk.next() {
+        if ty.head() != other.head() {
+            continue;
+        }
+        for (own, of_trait) in ty.lifetimes().iter().zip(other.lifetimes().iter()) {
+            if !is_own(written, *own) && is_own(wanted, *of_trait) {
+                return true;
+            }
+        }
+        for pair in ty.children().zip(other.children()) {
+            walk.push(pair);
+        }
+    }
+    false
+}
+
+/// For a method of a trait's impl, the trait's.
+fn declaration_of<'a>(function: FunctionRef<'a>) -> Option<FunctionRef<'a>> {
+    let OwnerRef::Impl(owner) = function.owner() else {
+        return None;
+    };
+    let (methods, name) = (owner.trait_of()?.methods(), function.item().name());
+    methods.iter().find(|it| it.item().name() == name).copied()
+}
+
+fn own_count(item: ItemRef<'_>) -> usize {
+    item.generics()
+        .lifetimes()
+        .len()
+        .saturating_sub(inherited_count(item))
+}
+
+fn is_own(item: ItemRef<'_>, lifetime: Lifetime) -> bool {
+    matches!(lifetime, Lifetime::Declared(index) if index as usize >= inherited_count(item))
+}
+
+/// A bound has one contract for a trait's method, so each call picks all of its own lifetimes.
+fn is_in_table(item: ItemRef<'_>) -> bool {
+    match &owner_of(item) {
+        Some(OwnerRef::Trait(..)) => true,
+        Some(OwnerRef::Impl(owner)) => owner.implements().is_some() && !is_of_called(item),
+        _ => false,
+    }
+}
+
+pub(crate) fn inherited_count(item: ItemRef<'_>) -> usize {
+    match &owner_of(item) {
+        Some(OwnerRef::Module | OwnerRef::Final(_)) => 0,
+        Some(OwnerRef::Trait(owner, _)) => owner.item().generics().lifetimes().len(),
+        Some(OwnerRef::Impl(owner)) => owner.item().generics().lifetimes().len(),
+        None => item.generics().lifetimes().len(),
+    }
+}
+
+/// Whether it belongs to a closure's struct, and not to an `async` block's future.
+fn is_of_called(item: ItemRef<'_>) -> bool {
+    is_of_closure(item.path()) && crate::names::block_of(item.path()).is_none()
+}
+
+/// Only a function has one.
+fn owner_of<'a>(item: ItemRef<'a>) -> Option<OwnerRef<'a>> {
+    let KindRef::Function(function) = item.kind() else {
+        return None;
+    };
+    Some(function.owner())
+}
+
+/// For a closure's method, the lifetimes that its signature has and the closure's type lacks. Its impl may have
+/// others, from a captured `impl Trait` whose real type doesn't use them.
+fn bound_by_closure(item: ItemRef<'_>) -> Vec<usize> {
+    let mut bound = Vec::new();
+    if let KindRef::Function(method) = item.kind()
+        && let OwnerRef::Impl(owner) = method.owner()
+        && is_of_called(item)
+    {
+        let in_type = declared_in(owner.self_ty());
+        for index in declared_in(method.ty()) {
+            if !in_type.contains(&index) {
+                bound.push(index);
+            }
+        }
+    }
+    bound
+}
+
+pub(crate) fn declared_in(ty: TypeRef<'_>) -> Vec<usize> {
+    let (mut walk, mut all) = (ty.parts(), Vec::new());
+    while let Some(part) = walk.next() {
+        for lifetime in part.lifetimes() {
+            if let Lifetime::Declared(index) = *lifetime {
+                all.push(index as usize);
+            }
+        }
+    }
+    all
+}
+
+/// A closure's contract has one lifetime for all that outlive each other, since a type that can't vary
+/// needs the very same one.
+pub fn stated_lifetime(item: &Item, index: u32) -> Lifetime
+    ensures { IsAtMost index result }
+{
+    let own = Lifetime::Declared(index);
+    if !is_of_closure(item.path()) {
+        return own;
+    }
+
+    let shorter = outlived_by(item, own);
+    if shorter.contains(&Lifetime::Static) {
+        return Lifetime::Static;
+    }
+    for earlier in 0..index {
+        let other = Lifetime::Declared(earlier);
+        if shorter.contains(&other) && outlived_by(item, other).contains(&own) {
+            return other;
+        }
+    }
+    own
+}
+
+fn outlived_by(item: &Item, lifetime: Lifetime) -> Vec<Lifetime> {
+    let (mut found, mut pending) = (Vec::new(), vec![lifetime]);
+    while let Some(next) = pending.pop() {
+        for outlives in item.generics().outlives() {
+            if let Outlives::Lifetime { longer, shorter } = *outlives
+                && longer == next
+                && !found.contains(&shorter)
+            {
+                found.push(shorter);
+                pending.push(shorter);
+            }
+        }
+    }
+    found
+}
+
+fn mark_within(is_early: &mut Vec<bool>, ty: TypeRef<'_>) {
+    let mut walk = ty.parts();
+    while let Some(part) = walk.next() {
+        for lifetime in part.lifetimes() {
+            mark(is_early, *lifetime);
+        }
+    }
+}
+
+fn mark(is_early: &mut Vec<bool>, lifetime: Lifetime) {
+    if let Lifetime::Declared(index) = lifetime
+        && let Some(early) = is_early.get_mut(index as usize)
+    {
+        *early = true;
+    }
+}

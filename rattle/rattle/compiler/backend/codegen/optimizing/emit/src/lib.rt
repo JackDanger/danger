@@ -1,0 +1,148 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lays out a function whose registers are allocated, and assembles it as relocatable code.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.abi_theory.specs.Signed use places_at };
+ghost { from Rattle.o3_emission.specs.Assembled use IsAssembled };
+ghost { from Rattle.o3_emit.specs.Ready use Ready as Ready_ };
+ghost { from Rattle.o3_graph.specs.Meaning use names_of };
+ghost { from Rattle.refusal.types use Outcome };
+ghost { from Rattle.wide_low.specs.Grown use Sized };
+ghost { from Rattle.wide_x64_low.specs.Low use graph as low };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+mod base;
+mod convention;
+mod delay;
+mod encode;
+mod line;
+mod pieces;
+mod plan;
+mod relocate;
+mod rewrite;
+mod scan;
+mod shift;
+mod stack;
+
+use ids::Signatures;
+use o3_graph::Graph;
+use refusal::Outcome;
+use wide_x64_low::Func;
+
+/// The memory that these passes work in.
+#[derive(Drop)]
+pub struct Tables {
+    pub layout: x64_layout::Scratch,
+    pub laid_out: x64_asm::Code,
+    pub code: x64_asm::Code,
+    pub places: x64_assemble::places::Places,
+    pub image: image::Image,
+    pub refused: Refused,
+    /// How layout ended for the latest function.
+    pub laying: Outcome,
+}
+
+/// The plans for the latest function that their checks refused, so that it got plainer code.
+#[derive(Clone, Copy)]
+pub struct Refused {
+    pub late_frame: bool,
+    pub pushes: bool,
+    pub base: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Declined {
+    LayOut,
+    /// The signatures aren't the graph's, or name a place that the code needs. Or the code names
+    /// a symbol that has no row.
+    Convention,
+    /// An item writes a reserved register, or calls what has to be in line.
+    Scan,
+    Assemble,
+}
+
+pub fn emit(
+    graph: &Graph,
+    function: &Func,
+    signatures: &Signatures,
+    pool: &[u64],
+    tables: &mut Tables,
+) -> Result<object::Code, Declined>
+    requires { Sized function.now × Ready_ tables.old }
+    ensures ready { Ready_ tables.new }
+    ensures has_bytes { IfOk result λ it. 0 < length it.bytes }
+    ensures assembled {
+        IfOk result λ it.
+          IsAssembled (names_of graph.now) (places_at signatures.now) (low function.now) pool.now it
+    }
+{
+    let outcome = x64_layout::lay_out(
+        function,
+        signatures,
+        &mut tables.laid_out,
+        &mut tables.layout,
+    );
+    tables.laying = outcome;
+    if !is_ok(outcome) {
+        return Err(Declined::LayOut);
+    }
+
+    let items = first(&tables.laid_out.items, tables.laid_out.nitems);
+    let size = tables.laid_out.frame;
+    if !convention::receives(graph, signatures, function.id)
+        || !convention::calls_match(graph, signatures, function)
+        || !convention::are_named(graph, items)
+    {
+        return Err(Declined::Convention);
+    }
+    if !scan::is_ordinary(graph, items) {
+        return Err(Declined::Scan);
+    }
+
+    let frame = plan::Frame {
+        size,
+        outgoing: function.outgoing,
+        area: function.area,
+    };
+    let ranks = first(&tables.layout.ranks, function.nblocks);
+    let labels = tables.laid_out.nlabels;
+    let mut refused = Refused {
+        late_frame: false,
+        pushes: false,
+        base: false,
+    };
+    let plan = delay::choose(graph, items, labels, ranks, frame, &mut refused);
+    let bases = base::choose(graph, items, labels, &mut refused);
+    tables.refused = refused;
+    let lines = rewrite::rewrite(graph, items, size, &plan, &bases);
+    let encoded = encode::encode(
+        &lines,
+        &tables.laid_out,
+        &mut tables.code,
+        &mut tables.places,
+        &mut tables.image,
+    )?;
+    let code = relocate::relocate(&lines, encoded, pool)?;
+    hooks::assembled(function, &tables.code, &tables.places, &code);
+    Ok(code)
+}
+
+fn is_ok(outcome: Outcome) -> bool
+    ensures { IsTrue result → outcome ≡ Outcome.Ok }
+{
+    matches!(outcome, Outcome::Ok)
+}
+
+/// A table's rows that are in use.
+fn first<T>(table: &[T], count: usize) -> &[T]
+    requires { count ≤ length table.now }
+    ensures { result.now ≡ take count table.now }
+{
+    &table[..count]
+}

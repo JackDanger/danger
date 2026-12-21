@@ -1,0 +1,127 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Types as trees with no lifetimes, so that those of two tables can be compared.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.body.specs.Types use
+    Access, Bound, Items, Table, Ty, apply, array, dyn, function_type, impl, impl_marker,
+    marker_parameter, maybe_uninit, named, number, part, pointer, reference, scalar, term_at,
+    witness_parameter
+from RattleLanguage.Options use bind, find, is_some, only_if, traverse, without, ◌>>=◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use compare_numbers
+from RattleMachineTests.Build use usual_limits
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Head : Type 0 where
+  of_parameter of_named of_trait of_number of_impl of_part of_apply of_binding : ℕ → Head
+  of_scalar : Mir.Ty → Head
+  of_reference : Access → Head
+  of_pointer : Bool → Head
+  of_function of_array of_uninit of_dyn of_marker : Head
+
+pub data Shape : Type 0 where
+  leaf : Head → Shape
+  applied : Shape → (argument : Shape) → Shape
+
+abbrev compare_shapes : Discrete Shape
+compare_shapes = hlevel compare_numbers
+
+abbrev pub same_shape : Shape → Shape → Bool
+same_shape a b = elim (compare_shapes a b) [ yes _ ↦ true | no _ ↦ false ]
+
+abbrev apply_all : Shape → List Shape → Shape
+apply_all start [] = start
+apply_all start (first ∷ rest) = apply_all (applied start first) rest
+
+abbrev pub shape : Head → List Shape → Shape
+shape head = apply_all (leaf head)
+
+abbrev pub head_of : Shape → Head
+head_of (leaf head) = head
+head_of (applied front _) = head_of front
+
+abbrev pub parts_of : Shape → List Shape
+parts_of (leaf _) = []
+parts_of (applied front last) = parts_of front ++ [ last ]
+
+-- One of a `dyn`'s bounds has the trait's arguments, and then the associated types that it fixes.
+
+abbrev pub trait_arguments : Shape → List Shape
+trait_arguments it =
+    without (λ each. elim (head_of each) [ of_binding _ ↦ true | _ ↦ false ]) (parts_of it)
+
+abbrev fixed_in : (index : ℕ) → Shape → Option Shape
+fixed_in index it =
+    bind (find (λ each. same_shape (leaf (head_of each)) (leaf (of_binding index))) (parts_of it))
+      λ found. get_elem? (parts_of found) 0
+
+abbrev parameters_below : ℕ → List Shape
+parameters_below zero = []
+parameters_below (suc index) = parameters_below index ++ [ leaf (of_parameter index) ]
+
+-- Seen from a body with the table `own`.
+mod _ (items : Items) (own : Table) where
+  abbrev pub own_arguments : List Shape
+  own_arguments = parameters_below (length own.parameters)
+
+  -- The bound that a parameter or an impl meets, with the table and the arguments to read it in.
+  abbrev pub bound_met_by : Shape → Option (Bound × Table × List Shape)
+  bound_met_by witness = elim (head_of witness) [
+    | of_impl id ↦ bind (items.impls id) λ it. some (it.implements, it.table, parts_of witness)
+    | of_parameter index ↦ elim (get_elem? own.parameters index) [
+      | some (witness_parameter it) ↦ some (it, own, own_arguments)
+      | some (marker_parameter it) ↦ some (it, own, own_arguments)
+      | _ ↦ none
+    ]
+    | _ ↦ none
+  ]
+
+  abbrev shape_within : (depth : ℕ) → Table → (arguments : List Shape) → Ty → Option Shape
+  shape_within zero _ _ _ = none
+  shape_within (suc depth) table arguments ty =
+      let over = λ (head : Head) (types : List Ty).
+        bind (traverse (λ it. shape_within depth table arguments it) types)
+          λ parts. some (shape head parts) in
+      elim (term_at table ty) [
+        | none ↦ only_if (ltb ty (length table.parameters)) tt >>= λ _. get_elem? arguments ty
+        | some (scalar it) ↦ over (of_scalar it) []
+        | some (reference _ access pointee) ↦ over (of_reference access) [ pointee ]
+        | some (pointer is_mutable pointee) ↦ over (of_pointer is_mutable) [ pointee ]
+        | some (function_type _ parameters result) ↦ over of_function (result ∷ parameters)
+        | some (array of count) ↦ over of_array [ of, count ]
+        | some (maybe_uninit of) ↦ over of_uninit [ of ]
+        | some (named id given) ↦ over (of_named id) given.terms
+        | some (dyn bounds _) ↦
+            let of_bound = λ (it : Bound). do
+              trait ← over (of_trait it.trait) it.arguments
+              fixed ←
+                  traverse (λ (entry : ℕ × Ty). over (of_binding entry.0) [ entry.1 ]) it.bindings
+              some (apply_all trait fixed)
+            in bind (traverse of_bound bounds) λ parts. some (shape of_dyn parts)
+        | some (number n) ↦ over (of_number n) []
+        | some (impl id given) ↦ over (of_impl id) given.terms
+        | some (impl_marker id given) ↦ over (of_impl id) given.terms
+        | some (apply outer index given) ↦ over (of_apply index) (outer ∷ given.terms)
+        | some (part witness index) ↦
+            let defined = do
+              (it, its_table, its_arguments) ←
+                  bind (shape_within depth table arguments witness) bound_met_by
+              (_, value) ← find (λ (entry : ℕ × Ty). eqb entry.0 index) it.bindings
+              shape_within depth its_table its_arguments value
+            in let in_dyn = bind (shape_within depth table arguments witness) (fixed_in index) in
+              elim (cond (is_some defined) defined in_dyn) [
+                | some found ↦ some found
+                | none ↦ over (of_part index) [ witness ]
+              ]
+        | _ ↦ over of_marker []
+      ]
+
+  -- Associated types are replaced where an impl or a bound fixes them.
+  abbrev pub shape_of : Table → (arguments : List Shape) → Ty → Option Shape
+  shape_of = shape_within usual_limits.max_type_depth

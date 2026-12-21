@@ -1,0 +1,792 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A pattern tests an element's variant in place, and may bind its fields after borrowing it or splitting
+//! it off.
+//!
+//! In between, the enum has no place. So its variant is carried with a route through the model of
+//! whichever temporary holds it, and `Goals/Splits` of the checker takes that across each call.
+
+use super::{Kind, Split};
+use crate::builder::{Builder, State};
+use crate::callees::bounds::Called;
+use crate::callees::recursion::replaced;
+use crate::certificate::cuts::tie;
+use crate::handles::{Callee, CalleeId, Operand, Place, Rvalue, Statement, Step, Variable};
+use crate::ownership::patterns::{Offset, literal, number, read_offset};
+use crate::ownership::values::{KnownVariant, Typed, Value, field_model, field_of};
+use crate::terms::expr::{Expr, Exprs, count};
+use types::{Access, Head};
+
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+enum Hop<'a> {
+    /// With its index.
+    Field(Step<'a>, u32),
+    BehindMut,
+    BehindShared,
+    /// With its index, as a goal has it.
+    Element(Expr<'a>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+enum Holder<'a> {
+    Temporary(Variable<'a>),
+    /// The current statement is passing on this model.
+    Passed(Expr<'a>),
+}
+
+/// What goals call one of an enum's fields, or else its tag.
+#[derive(Clone, Copy)]
+struct Reading<'a> {
+    field: Option<u32>,
+    ty: Expr<'a>,
+    reader: Expr<'a>,
+    value: Typed<'a>,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct Carried<'a> {
+    holder: Holder<'a>,
+    route: Vec<Hop<'a>>,
+    variant: u32,
+    readings: Vec<Reading<'a>>,
+}
+
+/// A call that carries variants.
+#[derive(Clone, Copy)]
+struct Crossing<'a> {
+    split: Split<'a>,
+    decoder: Expr<'a>,
+    /// Those of the slice that is passed.
+    model: Expr<'a>,
+    length: Typed<'a>,
+}
+
+fn follow<'a>(x: &'a Exprs, mut model: Expr<'a>, route: &[Hop<'a>]) -> Expr<'a> {
+    for &hop in route {
+        model = match hop {
+            Hop::Field(_, index) => field_model(x, model, index),
+            Hop::BehindMut => x.call("mut_now", &[model]),
+            Hop::BehindShared => model,
+            Hop::Element(index) => x.call("field_model", &[index, model]),
+        };
+    }
+    model
+}
+
+fn route_after<'r, 'a>(prefix: &[Hop<'a>], mut route: &'r [Hop<'a>]) -> Option<&'r [Hop<'a>]> {
+    for hop in prefix {
+        let (first, rest) = route.split_first()?;
+        if *first != *hop {
+            return None;
+        }
+        route = rest;
+    }
+    Some(route)
+}
+
+impl<'a> Reading<'a> {
+    fn of(self, x: &'a Exprs, model: Expr<'a>) -> Expr<'a> {
+        match self.field {
+            Some(index) => x.apply(self.reader, &[field_model(x, model, index)]),
+            None => x.apply(self.reader, &[model]),
+        }
+    }
+}
+
+impl<'a> Carried<'a> {
+    /// Its new route is `start` and then `rest`.
+    fn moved(&self, holder: Holder<'a>, start: &[Hop<'a>], rest: &[Hop<'a>]) -> Self {
+        let mut route = Vec::new();
+        route.extend_from_slice(start);
+        route.extend_from_slice(rest);
+        Carried {
+            holder,
+            route,
+            variant: self.variant,
+            readings: self.readings.clone(),
+        }
+    }
+
+    fn route_inside<'r>(
+        &'r self,
+        holder: Variable<'a>,
+        prefix: &[Hop<'a>],
+    ) -> Option<&'r [Hop<'a>]> {
+        if self.holder != Holder::Temporary(holder) {
+            return None;
+        }
+        route_after(prefix, &self.route)
+    }
+
+    /// If it is in a slice that is being passed on, its element's index and the route from there.
+    fn passed_element<'r>(&'r self) -> Option<(Expr<'a>, &'r [Hop<'a>])> {
+        let (first, inside) = route_after(&[Hop::BehindMut], &self.route)?.split_first()?;
+        match (self.holder, *first) {
+            (Holder::Passed(_), Hop::Element(index)) => Some((index, inside)),
+            _ => None,
+        }
+    }
+
+    fn at(&self, x: &'a Exprs, place: Place<'a>) -> KnownVariant<'a> {
+        let (mut proof, mut fields) = (x.refl(), Vec::new());
+        for it in &self.readings {
+            match it.field {
+                Some(_) => fields.push(it.value),
+                None => proof = x.along(it.value.path),
+            }
+        }
+        KnownVariant {
+            place,
+            variant: self.variant,
+            proof,
+            fields,
+        }
+    }
+}
+
+impl<'a> State<'a> {
+    fn carried_like(&self, wanted: &Carried<'a>) -> Option<&Carried<'a>> {
+        for it in &self.carried {
+            if it.holder == wanted.holder
+                && it.route.len() == wanted.route.len()
+                && route_after(&it.route, &wanted.route).is_some()
+            {
+                return Some(it);
+            }
+        }
+        None
+    }
+
+    fn passed_model(&self) -> Option<Expr<'a>> {
+        for it in &self.carried {
+            if let Holder::Passed(model) = it.holder {
+                return Some(model);
+            }
+        }
+        None
+    }
+
+    /// Keeps those that another way into a join has too.
+    pub(crate) fn widen_carried(&mut self, other: &State<'a>) {
+        self.carried.retain(|it| other.carried_like(it).is_some());
+    }
+}
+
+impl<'a> Crossing<'a> {
+    /// That the slice has so many elements, of its model.
+    fn has(self, x: &'a Exprs, count: u64) -> Option<Expr<'a>> {
+        let sides = [Typed::fixed(number(x, count)), self.length];
+        let claim = Typed::apply(x, x.library("NaturalAtMost"), &sides);
+        Some(claim.backward(x, self.split.least.shows(x, count)?))
+    }
+
+    /// From the result to the slice that is left.
+    fn to_left(self) -> Vec<Hop<'a>> {
+        match self.split.kind {
+            Kind::First | Kind::Last => vec![Hop::Field(Step::Field(1), 1)],
+            Kind::Middle | Kind::SharedMiddle => Vec::new(),
+        }
+    }
+
+    fn cite(self, x: &'a Exprs, lemma: Expr<'a>, returned: Expr<'a>) -> Expr<'a> {
+        let left = follow(x, returned, &self.to_left());
+        x.apply(lemma, &[self.decoder, x.ends(), self.model, left])
+    }
+
+    fn ends(self, x: &'a Exprs) -> [Expr<'a>; 2] {
+        [number(x, self.split.front), number(x, self.split.back)]
+    }
+
+    /// A tuple of the clauses that goals see, an `IsLeft`, and the model of any element split off.
+    fn outcome(self, x: &'a Exprs, returned: Expr<'a>, ensured: Expr<'a>) -> Expr<'a> {
+        let taken = [field_model(x, returned, 0)];
+        let lemma = match self.split.kind {
+            Kind::First => x.apply(self.cite(x, x.library("first_of_models"), returned), &taken),
+            Kind::Last => x.apply(self.cite(x, x.library("last_of_models"), returned), &taken),
+            Kind::Middle | Kind::SharedMiddle => x.apply(
+                self.cite(x, x.library("middle_of_models"), returned),
+                &self.ends(x),
+            ),
+        };
+        x.apply(lemma, &[ensured])
+    }
+
+    /// The route from the result to the element that had this index, and that its model is the same.
+    fn element(
+        self,
+        x: &'a Exprs,
+        index: Expr<'a>,
+        returned: Value<'a>,
+        outcome: Expr<'a>,
+    ) -> Option<(Vec<Hop<'a>>, Expr<'a>)> {
+        let offset = read_offset(x, index, self.length.term)?;
+        if let Some(is_same) = self.takes(x, offset, returned.model, outcome) {
+            return Some((to_taken(), is_same));
+        }
+
+        let (new, is_same) = match offset {
+            Offset::FromStart(count) => self.left_from_start(x, count, returned.model, outcome)?,
+            Offset::FromEnd(count) => self.left_from_end(x, count, returned, outcome)?,
+        };
+        let mut route = self.to_left();
+        route.extend_from_slice(&[Hop::BehindMut, Hop::Element(new)]);
+        Some((route, is_same))
+    }
+
+    /// That the element which is split off has this one's model.
+    fn takes(
+        self,
+        x: &'a Exprs,
+        offset: Offset,
+        returned: Expr<'a>,
+        outcome: Expr<'a>,
+    ) -> Option<Expr<'a>> {
+        let index = match (self.split.kind, offset) {
+            (Kind::First, Offset::FromStart(0)) => Typed::fixed(x.number(0)),
+            (Kind::Last, Offset::FromEnd(0)) => index_from_end(x, self.length, 0),
+            _ => return None,
+        };
+        let taken = Typed::fixed(follow(x, returned, &to_taken()));
+        let claim = same_models(x, taken, element_model(x, index, self.model));
+        Some(claim.forward(x, x.field(outcome, "2")))
+    }
+
+    /// These two give an element's index in what is left, and that its model is the same.
+    fn left_from_start(
+        self,
+        x: &'a Exprs,
+        count: u64,
+        returned: Expr<'a>,
+        outcome: Expr<'a>,
+    ) -> Option<(Expr<'a>, Expr<'a>)> {
+        let is_long = self.has(x, count.checked_add(self.split.back)?.checked_add(1)?)?;
+        let index = number(x, count.checked_sub(self.split.front)?);
+        let lemma = x.apply(
+            self.cite(x, x.library("model_from_start"), returned),
+            &self.ends(x),
+        );
+        Some((
+            index,
+            x.apply(lemma, &[x.field(outcome, "1"), index, is_long]),
+        ))
+    }
+
+    fn left_from_end(
+        self,
+        x: &'a Exprs,
+        count: u64,
+        returned: Value<'a>,
+        outcome: Expr<'a>,
+    ) -> Option<(Expr<'a>, Expr<'a>)> {
+        let is_long = self.has(x, count.checked_add(self.split.front)?.checked_add(1)?)?;
+        let offset = count.checked_sub(self.split.back)?;
+        let lemma = x.apply(
+            self.cite(x, x.library("model_from_end"), returned.model),
+            &self.ends(x),
+        );
+        let proof = x.apply(lemma, &[x.field(outcome, "1"), number(x, offset), is_long]);
+
+        let left = match self.split.kind {
+            Kind::First | Kind::Last => returned.typed.field(x, "1"),
+            Kind::Middle | Kind::SharedMiddle => returned.typed,
+        };
+        let index = index_from_end(x, length_behind(x, self.split.ty, left), offset);
+        let claim = same_models(
+            x,
+            element_model(x, index, follow(x, returned.model, &self.to_left())),
+            element_model(x, index_from_end(x, self.length, count), self.model),
+        );
+        Some((index.term, claim.forward(x, proof)))
+    }
+}
+
+/// From the pair that a split returns to its element.
+fn to_taken<'a>() -> Vec<Hop<'a>> {
+    vec![Hop::Field(Step::Field(0), 0), Hop::BehindMut]
+}
+
+fn to_element_from_end<'a>(x: &'a Exprs, length: Expr<'a>, less: Expr<'a>) -> [Hop<'a>; 2] {
+    [
+        Hop::BehindMut,
+        Hop::Element(x.call("natural_sub", &[length, less])),
+    ]
+}
+
+fn same_models<'a>(x: &'a Exprs, one: Typed<'a>, other: Typed<'a>) -> Typed<'a> {
+    Typed::apply(x, x.call("Equal", &[x.library("Model")]), &[one, other])
+}
+
+fn length_behind<'a>(x: &'a Exprs, element: Expr<'a>, slice: Typed<'a>) -> Typed<'a> {
+    Typed::apply(x, x.call("length_in", &[element]), &[slice.field(x, "old")])
+}
+
+fn index_from_end<'a>(x: &'a Exprs, length: Typed<'a>, offset: u64) -> Typed<'a> {
+    let less = Typed::fixed(number(x, offset.saturating_add(1)));
+    Typed::apply(x, x.library("natural_sub"), &[length, less])
+}
+
+fn element_model<'a>(x: &'a Exprs, index: Typed<'a>, slice: Expr<'a>) -> Typed<'a> {
+    let all = Typed::fixed(x.call("mut_now", &[slice]));
+    Typed::apply(x, x.library("field_model"), &[index, all])
+}
+
+impl<'a> Builder<'a> {
+    // Routes
+
+    /// There is none through an element that goals have no name for.
+    fn route_between(&self, outer: Place<'a>, mut inner: Place<'a>) -> Option<Vec<Hop<'a>>> {
+        let mut route = Vec::new();
+        while !self.state.indices.is_same(outer, inner) {
+            let (parent, step) = self.function.places().split(inner)?;
+            route.push(self.hop_to(inner, parent, step)?);
+            match self.slice_access(self.named_at(parent)) {
+                Some(true) => route.push(Hop::BehindMut),
+                Some(false) => route.push(Hop::BehindShared),
+                None => {}
+            }
+            inner = parent;
+        }
+        route.reverse();
+        Some(route)
+    }
+
+    fn hop_to(&self, place: Place<'a>, parent: Place<'a>, step: Step<'a>) -> Option<Hop<'a>> {
+        if let Some((_, index)) = field_of(step) {
+            return Some(Hop::Field(step, index));
+        }
+        if step == Step::Deref {
+            let is_shared = self.head_of(parent) == Head::Reference(Access::Shared);
+            return Some(if is_shared {
+                Hop::BehindShared
+            } else {
+                Hop::BehindMut
+            });
+        }
+        Some(Hop::Element(match self.reached_at(place) {
+            Some(it) => it.index,
+            None => self.state.matched_at(place)?.index,
+        }))
+    }
+
+    /// Its variable and the route from there, if anything is being carried.
+    fn route_to(&self, place: Place<'a>) -> Option<(Variable<'a>, Vec<Hop<'a>>)> {
+        if self.state.carried.is_empty() {
+            return None;
+        }
+        let places = self.function.places();
+        let root = places.root(place);
+        Some((root, self.route_between(places.of(root), place)?))
+    }
+
+    /// An element has no place until a statement reaches it.
+    fn place_along(&self, mut place: Place<'a>, route: &[Hop<'a>]) -> Option<Place<'a>> {
+        for &hop in route {
+            let step = match hop {
+                Hop::Field(step, _) => step,
+                Hop::BehindMut | Hop::BehindShared => Step::Deref,
+                Hop::Element(_) => return None,
+            };
+            place = self.function.places().find(place, step)?;
+        }
+        Some(place)
+    }
+
+    // From one temporary to the next
+
+    fn variable_set_by(&self, statement: Statement<'a>) -> Option<Variable<'a>> {
+        let places = self.function.places();
+        match &statement {
+            Statement::Assign(to, _) | Statement::Call(to, ..) => Some(*to),
+            Statement::Write(to, _) if places.split(*to).is_none() => Some(places.root(*to)),
+            _ => None,
+        }
+    }
+
+    /// The temporary that a statement sets.
+    pub(super) fn receiver_of(&self, statement: Statement<'a>) -> Option<Variable<'a>> {
+        let variable = self.variable_set_by(statement)?;
+        self.variable_name(variable).is_empty().then_some(variable)
+    }
+
+    /// The place that a statement moves or lends mutably to a temporary, or passes to be split.
+    fn passed_by(&self, statement: Statement<'a>) -> Option<Place<'a>> {
+        let (places, to) = (self.function.places(), self.receiver_of(statement)?);
+        let operand = match statement {
+            Statement::Assign(_, Rvalue::Take(from) | Rvalue::Borrow(Access::Unique, from)) => {
+                return Some(from);
+            }
+            Statement::Assign(_, Rvalue::Reborrow(from)) => {
+                return self.is_wide_mut(places.of(to)).then_some(from);
+            }
+            Statement::Assign(_, Rvalue::Operand(from) | Rvalue::ToSlice(from, _))
+            | Statement::Write(_, from) => from,
+            Statement::Call(_, callee, operands) if self.splits_mutably(callee) => *self
+                .function
+                .operands(operands)
+                .first()?,
+            _ => return None,
+        };
+        match operand {
+            Operand::Move(from) => Some(places.of(from)),
+            _ => None,
+        }
+    }
+
+    fn splits_mutably(&self, callee: CalleeId<'a>) -> bool {
+        let Callee::Function(declared, _) = self.function.callee(callee) else {
+            return false;
+        };
+        matches!(
+            self.kind_of_split(declared),
+            Some(Kind::First | Kind::Last | Kind::Middle)
+        )
+    }
+
+    /// Whether what the current statement passes on will be split or indexed, or is an element that
+    /// will be entered.
+    fn is_taken_apart_later(&self, place: Place<'a>) -> bool {
+        let (places, mut last) = (
+            self.function.places(),
+            self.function.statement(self.walk.point),
+        );
+        for point in self.function.body().points() {
+            if point.index() > self.walk.point.index()
+                && let Some(holder) = self.receiver_of(last)
+                && !matches!(last, Statement::Call(..))
+                && self.passed_by(self.function.statement(point)) == Some(places.of(holder))
+            {
+                last = self.function.statement(point);
+            }
+        }
+        let Some(holder) = self.receiver_of(last) else {
+            return false;
+        };
+        let is_entered = places.find(places.of(holder), Step::Deref).is_some();
+        matches!(last, Statement::Call(..))
+            || self.is_indexed(places.of(holder))
+            || is_entered && self.reached_at(place).is_some()
+    }
+
+    pub(super) fn is_indexed(&self, slice: Place<'a>) -> bool {
+        let places = self.function.places();
+        for place in places.all() {
+            if matches!(places.split(place), Some((parent, Step::Element(_))) if parent == slice) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The variants with fields that are known in this place, each with its route.
+    fn tested_in(&self, all: Place<'a>) -> Vec<(KnownVariant<'a>, Vec<Hop<'a>>)> {
+        let mut tested = Vec::new();
+        for known in &self.state.variants {
+            if !known.fields.is_empty()
+                && let Some(route) = self.route_between(all, known.place)
+            {
+                tested.push((known.clone(), route));
+            }
+        }
+        tested
+    }
+
+    fn readings(&mut self, known: &KnownVariant<'a>) -> Vec<Reading<'a>> {
+        let (x, ty, mut readings) = (self.exprs, self.type_of(known.place), Vec::new());
+        if self.variant_count(known.place) > 1 {
+            readings.push(Reading {
+                field: None,
+                ty: x.library("Natural"),
+                reader: x.library("variant_number"),
+                value: Typed {
+                    term: x.number(known.variant),
+                    path: x.on(self.proves_tag(known)),
+                },
+            });
+        }
+        for (index, value) in known.fields.iter().enumerate() {
+            let declared = self.field_type(&ty, known.variant, count(index));
+            let field = self.at_static(&declared);
+            readings.push(Reading {
+                field: Some(count(index)),
+                ty: self.value_type(&field),
+                reader: self.reader(&field),
+                value: *value,
+            });
+        }
+        readings
+    }
+
+    /// antt can't infer the type of the proof as it is kept.
+    fn proves_tag(&self, known: &KnownVariant<'a>) -> Expr<'a> {
+        let x = self.exprs;
+        let tag = x.call("variant_number", &[self.value_at(known.place).model]);
+        let claim = x.call(
+            "Equal",
+            &[x.library("Natural"), tag, x.number(known.variant)],
+        );
+        x.call("as_typed", &[claim, known.proof])
+    }
+
+    /// Before a statement, once it has reached its elements.
+    pub(crate) fn pass_variants(&mut self, statement: Statement<'a>) {
+        if self.state.matched.is_empty() && self.state.carried.is_empty() {
+            return;
+        }
+        let Some(place) = self.passed_by(statement) else {
+            return;
+        };
+        let start = match statement {
+            Statement::Assign(_, Rvalue::Borrow(..)) => vec![Hop::BehindMut],
+            _ => Vec::new(),
+        };
+        self.pass_carried(place, &start);
+
+        let tested = self.tested_in(place);
+        if !tested.is_empty() && self.is_taken_apart_later(place) {
+            for (known, rest) in &tested {
+                let mut route = start.clone();
+                route.extend_from_slice(rest);
+                let it = Carried {
+                    holder: Holder::Passed(self.value_at(place).model),
+                    route,
+                    variant: known.variant,
+                    readings: self.readings(known),
+                };
+                self.state.carried.push(it);
+            }
+        }
+    }
+
+    fn pass_carried(&mut self, place: Place<'a>, start: &[Hop<'a>]) {
+        let Some((root, prefix)) = self.route_to(place) else {
+            return;
+        };
+        let mut all = Vec::new();
+        for it in &self.state.carried {
+            all.push(match it.route_inside(root, &prefix) {
+                Some(rest) => it.moved(Holder::Passed(self.value_at(place).model), start, rest),
+                None => it.clone(),
+            });
+        }
+        self.state.carried = all;
+    }
+
+    /// After that statement.
+    pub(crate) fn receive_variants(&mut self, statement: Statement<'a>) {
+        if self.state.passed_model().is_some()
+            && let Some(to) = self.receiver_of(statement)
+        {
+            for it in &mut self.state.carried {
+                if matches!(it.holder, Holder::Passed(_)) {
+                    it.holder = Holder::Temporary(to);
+                }
+            }
+            self.recall_variants(self.function.places().of(to));
+        }
+    }
+
+    fn uses_fields(&self, place: Place<'a>, variant: u32) -> bool {
+        for index in 0..count(self.field_count(place, variant)) {
+            if self.field_place(place, variant, index).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Each enum in this place whose fields are used there is then as after a `switch`.
+    pub(crate) fn recall_variants(&mut self, place: Place<'a>) {
+        let Some((root, prefix)) = self.route_to(place) else {
+            return;
+        };
+        for it in &std::mem::take(&mut self.state.carried) {
+            if let Some(rest) = it.route_inside(root, &prefix)
+                && let Some(found) = self.place_along(place, rest)
+                && self.uses_fields(found, it.variant)
+            {
+                self.state.variants.push(it.at(self.exprs, found));
+            } else {
+                self.state.carried.push(it.clone());
+            }
+        }
+    }
+
+    pub(crate) fn carries_variants(&self, place: Place<'a>) -> bool {
+        let Some((root, prefix)) = self.route_to(place) else {
+            return false;
+        };
+        for it in &self.state.carried {
+            if it.route_inside(root, &prefix).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn forget_carried(&mut self, changed: Place<'a>) {
+        if let Some((root, prefix)) = self.route_to(changed) {
+            self.state
+                .carried
+                .retain(|it| it.route_inside(root, &prefix).is_none());
+        }
+    }
+
+    // Cuts
+
+    pub(crate) fn restate_carried(&mut self, ties: &mut Vec<Expr<'a>>) {
+        let x = self.exprs;
+        for mut it in std::mem::take(&mut self.state.carried) {
+            if let Holder::Temporary(holder) = it.holder {
+                let model = follow(x, self.value_of(&self.state, holder).model, &it.route);
+                for reading in &mut it.readings {
+                    let read = reading.of(x, model);
+                    reading.value.path = x.on(tie(x, reading.ty, read, reading.value.term, ties));
+                }
+                self.state.carried.push(it);
+            }
+        }
+    }
+
+    pub(crate) fn arrive_carried(&self, target: &State<'a>, ties: &mut Vec<Expr<'a>>) {
+        for wanted in &target.carried {
+            if let Some(it) = self.state.carried_like(wanted) {
+                for reading in &it.readings {
+                    ties.push(self.exprs.along(reading.value.path));
+                }
+            }
+        }
+    }
+
+    // Across a call
+
+    fn crossing(&self, called: &Called<'a>, values: &[Typed<'a>]) -> Option<Crossing<'a>> {
+        let (model, split) = (self.state.passed_model()?, self.split_by(called, values)?);
+        Some(Crossing {
+            split,
+            decoder: self.decoder(called.arguments.first()?),
+            model,
+            length: length_behind(self.exprs, split.ty, *values.first()?),
+        })
+    }
+
+    /// A call that carries variants takes the elements' models for their values.
+    pub(crate) fn generics_for_models(&self, generics: Expr<'a>) -> Expr<'a> {
+        if self.state.passed_model().is_none() {
+            return generics;
+        }
+        let (x, element) = (self.exprs, self.exprs.field(generics, "T"));
+        replaced(x, generics, &[(element, x.call("as_models", &[element]))])
+    }
+
+    /// Proves such a call's `requires`.
+    pub(super) fn models_fit(&self, called: &Called<'a>, values: &[Typed<'a>]) -> Option<Expr<'a>> {
+        let (x, it) = (self.exprs, self.crossing(called, values)?);
+        let count = it.split.front.checked_add(it.split.back)?;
+        let given = [
+            it.decoder,
+            x.ends(),
+            number(x, count),
+            it.model,
+            it.has(x, count)?,
+        ];
+        Some(self.at_level(
+            called.function,
+            "requires",
+            x.call("as_many_models", &given),
+        ))
+    }
+
+    fn ensured_as_written(&self, called: &Called<'a>, ensured: Expr<'a>) -> Expr<'a> {
+        if self.is_raised(called.function, "ensures") {
+            self.exprs.lowered(ensured)
+        } else {
+            ensured
+        }
+    }
+
+    /// Takes any variants across a call. Gives what it ensured, of the values that goals see.
+    pub(crate) fn carry_across(
+        &mut self,
+        called: &Called<'a>,
+        values: &[Typed<'a>],
+        returned: Value<'a>,
+        ensured: Expr<'a>,
+    ) -> Expr<'a> {
+        let (x, Some(crossing)) = (self.exprs, self.crossing(called, values)) else {
+            return ensured;
+        };
+        let outcome = crossing.outcome(x, returned.model, self.ensured_as_written(called, ensured));
+        let mut all = Vec::new();
+        for it in &self.state.carried {
+            if matches!(it.holder, Holder::Temporary(_)) {
+                all.push(it.clone());
+            } else if let Some(after) = self.in_result(it, crossing, returned, outcome) {
+                all.push(after);
+            }
+        }
+        self.state.carried = all;
+        self.at_level(called.function, "ensures", x.field(outcome, "0"))
+    }
+
+    /// There is none if the call skipped its element.
+    fn in_result(
+        &self,
+        it: &Carried<'a>,
+        crossing: Crossing<'a>,
+        returned: Value<'a>,
+        outcome: Expr<'a>,
+    ) -> Option<Carried<'a>> {
+        let (x, (index, inside)) = (self.exprs, it.passed_element()?);
+        let (start, is_same) = crossing.element(x, index, returned, outcome)?;
+        Some(self.rerouted(it, &start, x.on(is_same), inside))
+    }
+
+    /// `start` now leads to its element, whose new model has this path to its old one.
+    fn rerouted(
+        &self,
+        it: &Carried<'a>,
+        start: &[Hop<'a>],
+        path: Expr<'a>,
+        inside: &[Hop<'a>],
+    ) -> Carried<'a> {
+        let x = self.exprs;
+        let (mut after, model) = (it.moved(it.holder, start, inside), follow(x, path, inside));
+        for reading in &mut after.readings {
+            reading.value = self.after_equation(x.along(reading.of(x, model)), reading.value);
+        }
+        after
+    }
+
+    // Arrays
+
+    /// An array's elements are tested from its start, but its slice may be split at either end. `is_count`
+    /// shows that the length is that number.
+    pub(super) fn carry_from_end(&mut self, length: Expr<'a>, count: u64, is_count: Expr<'a>) {
+        let mut others = Vec::new();
+        for it in &self.state.carried {
+            if let Some(other) = self.counted_from_end(it, length, count, is_count) {
+                others.push(other);
+            }
+        }
+        self.state.carried.append(&mut others);
+    }
+
+    fn counted_from_end(
+        &self,
+        it: &Carried<'a>,
+        length: Expr<'a>,
+        count: u64,
+        is_count: Expr<'a>,
+    ) -> Option<Carried<'a>> {
+        let (x, Holder::Passed(model)) = (self.exprs, it.holder) else {
+            return None;
+        };
+        let (index, inside) = it.passed_element()?;
+        let less = number(x, count.checked_sub(literal(x, index)?)?);
+        let path = follow(x, model, &to_element_from_end(x, x.on(is_count), less));
+        Some(self.rerouted(it, &to_element_from_end(x, length, less), path, inside))
+    }
+}

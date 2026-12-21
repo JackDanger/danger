@@ -1,0 +1,304 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! An impl's methods and constants, against those that its trait declares.
+
+ghost { from Rattle.traits.specs.Assumptions use HasPairs };
+ghost { from Rattle.traits.specs.Solving use Continues, IsReady };
+ghost {
+  from Rattle.types.specs.Closure.Closed use
+    AreKnown, HasGenerics, HasItsParameters, IsClosed, Knows, KnowsNode
+};
+ghost { from Rattle.types.specs.Known use IsImpl, IsImplIn, IsIn, IsItem, IsTrait };
+ghost { from Rattle.types.specs.Closure.Mentions use members_of };
+ghost { from Rattle.types.specs.Ranges use AddsGoals, Grows, HasAll, HasBounds };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from Rattle.types.types use head-Head as Head };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+
+use crate::bounds::{are_equal, arguments_of, impl_witness, own_parameters};
+use crate::impls::candidate;
+use crate::proved::Solver;
+use crate::{Error, Impls};
+use base::{ItemId, SmallVec};
+use types::proved::Inference;
+use types::{
+    Goal, Head, Implementation, Initializer, Item, ItemKind, Items, Parameter, Receiver, Ty,
+};
+
+pub(super) fn check_complete(items: &Items, item: &Item, trait_id: ItemId) -> Result<(), Error>
+    requires item { IsIn items.now item.now }
+    requires is_trait { IsTrait items.now trait_id }
+{
+    // The real type's impl has the members.
+    if item.is_hidden() {
+        return Ok(());
+    }
+    for &method in items.known_trait(trait_id).methods() {
+        let (name, written) = (items.known(method).name(), items.known_signature(method));
+        let own = member_named(items, item.id(), members(item), name);
+        if matches!(own, Some(id) if items.inherited_default(id).is_none()) {
+            continue;
+        } else if matches!(written.implementation(), Implementation::Required)
+            || items.skips_dyn(item, trait_id, method)
+        {
+            return Err(Error::MissingMethod(method));
+        }
+
+        // Lowering finds an impl's method by its id.
+        if own.is_none() && members(item).contains(&item.id().child(name)) {
+            return Err(Error::IdCollision);
+        }
+    }
+    for &constant in items.known_trait(trait_id).constants() {
+        let declared = items.known(constant);
+        if matches!(declared.constant(), Some((_, Initializer::Required)))
+            && member_named(items, item.id(), members(item), declared.name()).is_none()
+        {
+            return Err(Error::MissingMethod(constant));
+        }
+    }
+    Ok(())
+}
+
+/// A caller passes the method's own arguments as the trait lists them, so its bounds have to be the
+/// trait's, in the same order.
+pub(super) fn check_method(
+    items: &Items,
+    impls: &Impls,
+    inference: &mut Inference,
+    owner: &Item,
+    trait_id: ItemId,
+    header: Ty,
+    member: ItemId,
+) -> Result<(), Error>
+    requires owner { IsImplIn items.now owner.now }
+    requires has { Has owner.now.table header }
+    requires is_trait { IsTrait items.now trait_id }
+    requires member { IsItem items.now member }
+    requires knows { Knows items.now inference.old.table }
+    ensures { Knows items.now inference.new.table }
+{
+    let (in_impl, of_trait) = (items.known(member), items.known_trait(trait_id));
+    let name = in_impl.name();
+    let is_final_override = member_named(items, trait_id, of_trait.final_methods(), name);
+    let candidates = match in_impl.kind() {
+        ItemKind::Const(_) => of_trait.constants(),
+        _ => of_trait.methods(),
+    };
+    let declared = match member_named(items, trait_id, candidates, name) {
+        Some(id) => id,
+        None => match is_final_override {
+            Some(id) => id,
+            None => return Err(Error::NotInTrait),
+        },
+    };
+    let in_trait = items.known(declared);
+    if in_trait.constant().is_some() != in_impl.constant().is_some() && !is_derived(in_impl)
+        || items.is_supplied(declared) && !is_derived(in_impl) && owner.krate() != in_trait.krate()
+    {
+        return Err(Error::NotInTrait);
+    }
+    let trait_own = parameters_after(in_trait, items.known(trait_id))?;
+    let impl_own = parameters_after(in_impl, owner)?;
+
+    let mismatch = Error::SignatureMismatch(declared);
+    if trait_own.len() != impl_own.len() || receiver_of(in_trait) != receiver_of(in_impl) {
+        return Err(mismatch);
+    }
+    if !in_impl.generics().has_const_types_of(in_trait.generics()) {
+        return Err(mismatch);
+    }
+
+    let (Some(expected), Some(found)) = (in_trait.ty(), in_impl.ty()) else {
+        return Err(Error::NotInTrait);
+    };
+    let mut written = SmallVec::from_slice(&[(expected, found)]);
+    if !pair_bounds(trait_own, impl_own, in_impl.generics(), &mut written) {
+        return Err(mismatch);
+    }
+
+    let solver = Solver::new(items, impls, inference, member);
+    if !types_agree(
+        &solver,
+        inference,
+        owner,
+        header,
+        in_trait,
+        in_impl,
+        written.as_slice(),
+    ) {
+        return Err(mismatch);
+    }
+    Ok(())
+}
+
+fn is_derived(member: &Item) -> bool {
+    matches!(member.kind(), ItemKind::Function(it) if matches!(it.implementation(), Implementation::Derived))
+}
+
+/// It is false if two parameters are of different kinds.
+fn pair_bounds(
+    trait_own: &[Parameter],
+    impl_own: &[Parameter],
+    generics: &types::Generics,
+    written: &mut SmallVec<(Ty, Ty)>,
+) -> bool
+    requires { length trait_own.now ≡ length impl_own.now }
+    ensures {
+        (a b : _)
+        → HasBounds a trait_own.now
+        → HasBounds b impl_own.now
+        → HasPairs a b written.old
+        → HasPairs a b written.new
+    }
+{
+    for index in 0..trait_own.len() {
+        let is_copied = generics.is_unwritten(index.saturating_add(generics.inherited() as usize));
+        match (&trait_own[index], &impl_own[index]) {
+            (a, b) if a.is_impl_trait() != b.is_impl_trait() => return false,
+            (Parameter::Type(_), Parameter::Type(_)) | (Parameter::Const(_), Parameter::Const(_)) =>
+                {}
+            (Parameter::Witness(_), Parameter::Witness(_)) if is_copied => {}
+            (Parameter::Witness(a), Parameter::Witness(b)) => written.push((*a, *b)),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Each pair has a type of the trait's member, and one of the impl's.
+fn types_agree(
+    solver: &Solver<'_>,
+    inference: &mut Inference,
+    owner: &Item,
+    header: Ty,
+    in_trait: &Item,
+    in_impl: &Item,
+    written: &[(Ty, Ty)],
+) -> bool
+    requires ready { IsReady solver.now inference.old }
+    requires count { HasItsParameters in_trait.now × HasItsParameters in_impl.now }
+    requires has { Has owner.now.table header }
+    requires inherits {
+        length owner.now.generics.parameters ≤ length in_impl.now.generics.parameters
+    }
+    requires pairs { HasPairs in_trait.now.table in_impl.now.table written.now }
+    requires owner {
+        IsIn solver.now.items.now owner.now × IsImpl solver.now.items.now owner.now.path.id
+    }
+    requires members {
+        Knows solver.now.items.now in_trait.now.table × Knows solver.now.items.now in_impl.now.table
+    }
+    ensures { Continues solver.now inference.old inference.new }
+{
+    let parameters = own_parameters(inference, in_impl);
+
+    let mut goals = inference.take_goals();
+    let arguments = arguments_in_trait(inference, owner, header, parameters.as_slice(), &mut goals);
+
+    let mut pairs = SmallVec::new();
+    for &(a, b) in written {
+        let from_trait = inference.instantiate_counting(
+            in_trait,
+            a,
+            arguments.as_slice(),
+            &mut goals,
+        );
+        pairs.push((
+            from_trait,
+            inference.instantiate(in_impl.table(), b, parameters.as_slice(), &mut goals),
+        ));
+    }
+
+    let is_solved = solver.solve_fully(inference, goals);
+    for &(a, b) in pairs.as_slice() {
+        if !is_solved || !(are_equal(inference, a, b) || inference.has_error(b)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// What the trait's member takes, given the parameters of the impl's.
+fn arguments_in_trait(
+    inference: &mut Inference,
+    owner: &Item,
+    header: Ty,
+    parameters: &[Ty],
+    goals: &mut Vec<Goal>,
+) -> SmallVec<Ty>
+    requires parameters { HasAll inference.old.table parameters.now }
+    requires count { HasItsParameters owner.now }
+    requires has { Has owner.now.table header }
+    requires inherits { length owner.now.generics.parameters ≤ length parameters.now }
+    ensures keeps { Grows inference.old.table inference.new.table }
+    ensures known {
+        (items : _)
+        → Knows items owner.now.table
+        → KnowsNode items (Head.Impl owner.now.path.id) (length owner.now.generics.parameters)
+        → Knows items inference.old.table
+        → Knows items inference.new.table
+    }
+    ensures goals { AddsGoals inference.new.table goals.old goals.new }
+    ensures has { HasAll inference.new.table result }
+{
+    let bound = inference.instantiate(owner.table(), header, parameters, goals);
+    let (inherited, own) = parameters.split_at(owner.generics().parameters().len());
+    let witness = impl_witness(inference, owner, inherited);
+    let mut arguments = SmallVec::from_slice(arguments_of(inference, bound));
+    arguments.push(witness);
+    arguments.extend_from_slice(own);
+    arguments
+}
+
+fn receiver_of(member: &Item) -> Option<Receiver> {
+    match member.kind() {
+        ItemKind::Function(signature) => signature.receiver(),
+        _ => None,
+    }
+}
+
+/// A method's own parameters, which follow those of its trait or impl.
+fn parameters_after<'a>(method: &'a Item, owner: &Item) -> Result<&'a [Parameter], Error>
+    ensures length {
+        OnOk result (length owner.now.generics.parameters ≤ length method.now.generics.parameters)
+    }
+    ensures has { IfOk result (λ it. HasGenerics method.now → HasBounds method.now.table it.now) }
+{
+    let inherited = owner.generics().parameters().len();
+    match method.generics().parameters().get(inherited..) {
+        Some(own) => Ok(own),
+        None => Err(Error::Internal),
+    }
+}
+
+pub(super) fn members(item: &Item) -> &[ItemId]
+    ensures { result.now ≡ members_of item.now.kind }
+{
+    match item.kind() {
+        ItemKind::Impl(it) => it.members(),
+        _ => &[],
+    }
+}
+
+/// The candidates are members of `owner`, so a name gives the only id that could have it.
+pub(super) fn member_named(
+    items: &Items,
+    owner: ItemId,
+    candidates: &[ItemId],
+    name: &str,
+) -> Option<ItemId>
+    requires { IsClosed items.now × AreKnown items.now candidates.now }
+    ensures { IfSome result (IsItem items.now) }
+{
+    let id = owner.child(name);
+    for &candidate in candidates {
+        if candidate == id && items.known(candidate).name() == name {
+            return Some(candidate);
+        }
+    }
+    None
+}

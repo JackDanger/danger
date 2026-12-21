@@ -1,0 +1,618 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The strings that Linux leaves on the first stack.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use load
+pub from Rattle.linux.specs.Lemmas.Follows.Mapping.Stack use
+    pointer_is_below_top, pointer_is_high, segment_is_below, top_is_low, top_is_near_strings
+from Rattle.linux.specs.Observe use numbers
+from Rattle.runtime_theory.specs.Lemmas.Bounds use Bounds, HoldsEach
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from RattleBehavior.Proofs.Arrays use pointer_count
+from RattleLanguage.Bytes use range
+from RattleLinuxInputs.Inputs use pointers_to, terminated
+from X86.Base.Bits use Bits, Byte, ofNat, toBytes, toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Init use eqBits, if◌then◌else◌, ◌#◌, ◌∈◌
+from X86.Proofs.Bytes use Bits-toNat_lane
+use X86.Std.BitVec
+from X86.Std.List use contains, drop, flatMap, isEmpty, length
+from X86User.Abi.Elf use File
+from X86User.Linux.Execve.Loaded use
+    Launch, Launch-strings, Launch-valid, ProcessImage, ProcessImage-Valid, ProcessImage-byteAt,
+    ProcessImage-rsp, loadable
+from X86User.Linux.Execve.Stack use
+    ByteView, ByteView-Contains, argBlock, auxWords, cStrings, pointers
+from X86User.Linux.State use Boot
+from X86User.Proofs.Basics use length_append, length_map, mem_left, mem_right
+from native.Bool use ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev pub byte_or_zero : Option Byte → ℕ
+byte_or_zero (some it) = toNat it
+byte_or_zero none = 0
+
+abbrev pub ram_of : ProcessImage → (address : ℕ) → ℕ
+ram_of process address = byte_or_zero (ProcessImage-byteAt process address)
+
+is_a_byte : (found : Option Byte) → byte_or_zero found < 256
+is_a_byte (some it) = BitVec.toNat_lt it
+is_a_byte none = omega
+
+pub ram_has_bytes : (process : ProcessImage) (address : ℕ) → ram_of process address < 256
+ram_has_bytes process address = is_a_byte (ProcessImage-byteAt process address)
+
+length_of_texts : (front rest : List (List Byte))
+    → length (cStrings (front ++ rest)) ≡ length (cStrings front) + length (cStrings rest)
+unfolding cStrings
+length_of_texts [] _ = omega
+length_of_texts (first ∷ front) rest =
+    let own = first ++ [ 0 # 8 ] in
+    omega only (length_of_texts front rest, length_append own (cStrings (front ++ rest)),
+      length_append own (cStrings front))
+
+with_text : (text : List Byte) (codes : List ℕ) (rest : List Byte)
+    → length codes ≡ length rest
+    → length (numbers text ++ 0 ∷ codes) ≡ length ((text ++ [ 0 # 8 ]) ++ rest)
+with_text [] _ _ same = ap suc same
+with_text (_ ∷ text) codes rest same = ap suc (with_text text codes rest same)
+
+as_long :
+    (texts : List (List Byte)) → length (terminated (map numbers texts)) ≡ length (cStrings texts)
+unfolding cStrings
+as_long [] = refl
+as_long (first ∷ rest) = with_text first _ _ (as_long rest)
+
+abbrev pub bounds_from : (start list : ℕ) (arguments variables : List (List ℕ)) → Bounds
+bounds_from start list arguments variables =
+    let argv = pointers_to 0 arguments in
+    record {
+      start = start + 0;
+      middle = start + length (terminated arguments);
+      end = start + length (terminated arguments ++ terminated variables);
+      argv = list + 0;
+      envp = list + 8 * length argv;
+      after_envp =
+          list + 8 * length (argv ++ pointers_to (length (terminated arguments)) variables);
+    }
+
+-- What `pointers_to` stands for.
+abbrev pub addresses_from : (start : ℕ) → List (List ℕ) → List ℕ
+addresses_from _ [] = [ 0 ]
+addresses_from start (first ∷ rest) = start ∷ addresses_from (start + length first + 1) rest
+
+list_size : (start : ℕ) (texts : List (List Byte)) (words : List (Bits 64))
+    → length (flatMap toBytes (pointers start texts ++ words))
+      ≡ 8 * length texts + 8 + length (flatMap toBytes words)
+unfolding pointers toBytes
+list_size _ [] _ = omega only
+list_size start (first ∷ rest) words = omega only (list_size (start + length first + 1) rest words)
+
+-- Where the auxiliary vector is.
+abbrev pub after_lists : (rsp arguments variables : ℕ) → ℕ
+after_lists rsp arguments variables = rsp + 8 + 8 * arguments + 8 + 8 * variables + 8
+
+mod _ (readable : ℕ → Bool) (ram : ℕ → ℕ) where
+  -- A zero byte ends it.
+  abbrev pub HasText : (address : ℕ) (text : List ℕ) → Type 0
+  HasText address [] = AllPass readable (range address 1) × (load 1 address ram ≡ 0)
+  HasText address (code ∷ rest) =
+      AllPass readable (range address 1)
+      × (load 1 address ram ≡ code)
+      × ¬ (code ≡ 0)
+      × HasText (address + 1) rest
+
+  -- `count` rising addresses, and then a null pointer. The highest is `best` if there are none.
+  abbrev pub Rises : (count address best highest : ℕ) → Type 0
+  Rises zero address best highest =
+      AllPass readable (range address 8) × (load 8 address ram ≡ 0) × (best ≡ highest)
+  Rises (suc count) address best highest =
+      AllPass readable (range address 8)
+      × best < load 8 address ram
+      × Rises count (address + 8) (load 8 address ram) highest
+
+  abbrev pub EndsAt : (start end : ℕ) → Type 0
+  EndsAt start end = (text : List ℕ) × HasText start text × (start + length text + 1 ≡ end)
+
+  -- The pointers to the arguments and to the environment variables, which the path follows.
+  pub record HasStrings (rsp : ℕ) (bounds : Bounds) (end : ℕ) : Type 0 where
+    pub arguments : ℕ
+    pub variables : ℕ
+    pub last_argument : ℕ
+    pub last : ℕ
+    pub has_first : AllPass readable (range (rsp + 8) 8) × (load 8 (rsp + 8) ram ≡ bounds.start)
+    pub has_arguments : Rises arguments (rsp + 8) 0 last_argument
+    pub has_last_argument : EndsAt last_argument bounds.middle
+    pub has_variables : Rises variables (rsp + 8 + 8 * arguments + 8) last_argument last
+    pub has_last : EndsAt last bounds.end
+    pub has_path : EndsAt bounds.end end
+    pub has_lists :
+        (rsp + 8 ≡ bounds.argv)
+        × (rsp + 8 + 8 * arguments + 8 ≡ bounds.envp)
+        × (rsp + 8 + 8 * arguments + 8 + 8 * variables + 8 ≡ bounds.after_envp)
+
+  -- Keys and values, and then a key of zero.
+  abbrev pub HasPairs : (address : ℕ) → List (Bits 64 × Bits 64) → Type 0
+  HasPairs address [] =
+      AllPass readable (range address 8)
+      × AllPass readable (range (address + 8) 8)
+      × (load 8 address ram ≡ 0)
+  HasPairs address (first ∷ rest) =
+      AllPass readable (range address 8)
+      × AllPass readable (range (address + 8) 8)
+      × (load 8 address ram ≡ toNat first.0)
+      × (load 8 (address + 8) ram ≡ toNat first.1)
+      × HasPairs (address + 8 + 8) rest
+
+  abbrev Spells : (address : ℕ) → List Byte → Type 0
+  Spells _ [] = Unit
+  Spells address (first ∷ rest) =
+      (readable address ≡ true)
+      × IsUserAddress (address + 1)
+      × (ram address ≡ toNat first)
+      × Spells (address + 1) rest
+
+  moved : (old new : ℕ) (bytes : List Byte) → old ≡ new → Spells old bytes → Spells new bytes
+  moved _ _ bytes = subst λ address. Spells address bytes
+
+  after_front : (address : ℕ) (front rest : List Byte)
+      → Spells address (front ++ rest)
+      → Spells (address + length front) rest
+  after_front _ [] rest it = moved _ _ rest omega it
+  after_front address (_ ∷ front) rest it =
+      moved _ _ rest omega (after_front (address + 1) front rest it.3)
+
+  front_passes : (address : ℕ) (first : Byte) (front rest : List Byte)
+      → Spells address (first ∷ front ++ rest)
+      → AllPass readable (range address (suc (length front)))
+  front_passes _ _ [] _ it = record {
+    each = λ _ above below. ap readable (omega only (above, below)) ∙ it.0;
+    is_low = it.1;
+  }
+  front_passes address _ (next ∷ front) rest it =
+      let later = front_passes (address + 1) next front rest it.3 in
+      record {
+        each = λ a above below. grind_qf only (above, below, it.0, later.each a);
+        is_low = omega only later.is_low;
+      }
+
+  reads_byte : (address : ℕ) (first : Byte) (rest : List Byte)
+      → Spells address (first ∷ rest)
+      → AllPass readable (range address 1) × (load 1 address ram ≡ toNat first)
+  unfolding load
+  reads_byte address first rest it =
+      (front_passes address first [] rest it, omega only (it.2, BitVec.toNat_lt first))
+
+  reads_word : (address : ℕ) (word : Bits 64) (rest : List Byte)
+      → Spells address (toBytes word ++ rest)
+      → AllPass readable (range address 8)
+        × (load 8 address ram ≡ toNat word)
+        × Spells (address + 8) rest
+  unfolding load toBytes
+  reads_word address word rest it =
+      let lane = λ (i : ℕ) (inside : 8 * i ≤ 64). Bits-toNat_lane word i inside in
+      (front_passes address _ (drop 1 (toBytes word)) rest it,
+        rw (it.2, it.3.2, it.3.3.2, it.3.3.3.2, it.3.3.3.3.2, it.3.3.3.3.3.2, it.3.3.3.3.3.3.2,
+            it.3.3.3.3.3.3.3.2, lane 0 omega, lane 1 omega, lane 2 omega, lane 3 omega,
+            lane 4 omega, lane 5 omega, lane 6 omega, lane 7 omega)
+          (omega only (BitVec.toNat_lt word)),
+        after_front address (toBytes word) rest it)
+
+  has_text : (address : ℕ) (text rest : List Byte)
+      → contains text (0 # 8) ≡ false
+      → Spells address ((text ++ [ 0 # 8 ]) ++ rest)
+      → HasText address (numbers text)
+  has_text address [] rest _ it =
+      let read = reads_byte address _ rest it in (read.0, read.1 ∙ BitVec.toNat_ofNat 8 0)
+  has_text address (first ∷ text) rest no_zero it =
+      let read = reads_byte address first _ it in
+      (read.0, read.1, λ is_zero. grind_qf only (no_zero, is_zero, BitVec.toNat_ofNat 8 0),
+        has_text (address + 1) text rest (grind_qf only no_zero) it.3)
+
+  text_is_low : (address : ℕ) (text : List ℕ) → HasText address text → IsUserAddress address
+  text_is_low _ [] it = omega only it.0.is_low
+  text_is_low _ (_ ∷ _) it = omega only it.0.is_low
+
+  text_is_readable : (address : ℕ) (text : List ℕ) → HasText address text → readable address ≡ true
+  text_is_readable address [] it = it.0.each address omega omega
+  text_is_readable address (_ ∷ _) it = it.0.each address omega omega
+
+  ends_at : (address : ℕ) (text rest : List Byte)
+      → contains text (0 # 8) ≡ false
+      → Spells address ((text ++ [ 0 # 8 ]) ++ rest)
+      → EndsAt address (address + length text + 1)
+  ends_at address text rest no_zero it =
+      (numbers text, has_text address text rest no_zero it, rw (length_map toNat text))
+
+  rises : (address best start : ℕ) (texts more : List (List Byte)) (words : List (Bits 64))
+      → ((text : List Byte) → text ∈ texts → contains text (0 # 8) ≡ false)
+      → best < start
+      → (texts ≡ [] → EndsAt best start)
+      → Spells start (cStrings (texts ++ more))
+      → Spells address (flatMap toBytes (pointers start texts ++ words))
+      → (highest : ℕ) × Rises (length texts) address best highest
+        × EndsAt highest (start + length (cStrings texts))
+  unfolding cStrings pointers
+  rises address best _ [] _ _ _ _ before _ it =
+      let read = reads_word address _ _ it in
+      (best, (read.0, read.1 ∙ BitVec.toNat_ofNat 64 0, refl),
+        subst (EndsAt best) omega (before refl))
+  rises address _ start (first ∷ texts) more words no_zero is_above _ packed it =
+      let read = reads_word address _ _ it in
+      let own = first ++ [ 0 # 8 ] in
+      let text = ends_at start first _ (no_zero first ◌∈◌.head) packed in
+      let points : load 8 address ram ≡ start =
+        omega only (read.1, BitVec.toNat_ofNat 64 start, text_is_low start _ text.1) in
+      let (highest, later, ends) =
+        rises (address + 8) start (start + length first + 1) texts more words
+          (λ other member. no_zero other (◌∈◌.tail member)) omega (λ _. text)
+          (moved _ _ _ (omega only (length_append first [ 0 # 8 ]))
+            (after_front start own _ packed))
+          read.2 in
+      (highest, (read.0, omega only (points, is_above),
+          subst⁻¹ (λ at. Rises (length texts) (address + 8) at highest) points later),
+        subst (EndsAt highest)
+          (omega only (length_append first [ 0 # 8 ], length_append own (cStrings texts))) ends)
+
+  first_pointer : (address start : ℕ) (texts : List (List Byte)) (words : List (Bits 64))
+      → ¬ (texts ≡ [])
+      → IsUserAddress start
+      → Spells address (flatMap toBytes (pointers start texts ++ words))
+      → AllPass readable (range address 8) × (load 8 address ram ≡ start)
+  unfolding pointers
+  first_pointer _ _ [] _ never _ _ = absurd (never refl)
+  first_pointer address start (_ ∷ _) _ _ is_low it =
+      let read = reads_word address _ _ it in
+      (read.0, omega only (read.1, BitVec.toNat_ofNat 64 start, is_low))
+
+  mod _ (later : ℕ → ℕ)
+      (same : (address : ℕ) → readable address ≡ true → later address ≡ ram address) where
+    abbrev Gives : (bytes : List Byte) (codes : List ℕ) → Type 0
+    Gives bytes codes = (address : ℕ) → Spells address bytes → HoldsEach 1 later codes address
+
+    gives_byte : (first : Byte) (code : ℕ) (rest : List Byte) (codes : List ℕ)
+        → toNat first ≡ code
+        → Gives rest codes
+        → Gives (first ∷ rest) (code ∷ codes)
+    gives_byte first _ _ _ is_code more address it =
+        (elim [
+          | zero ↦ λ _.
+              ap later (omega only)
+              ∙ same address it.0
+              ∙ omega only (it.2, is_code, BitVec.toNat_lt first)
+          | suc _ ↦ λ never. absurd (omega only never)
+        ],
+          more (address + 1) it.3)
+
+    gives_text : (rest : List Byte) (codes after : List ℕ) (text : List Byte)
+        → Gives rest (codes ++ after)
+        → Gives ((text ++ [ 0 # 8 ]) ++ rest) ((numbers text ++ 0 ∷ codes) ++ after)
+    gives_text rest codes after [] more =
+        gives_byte (0 # 8) 0 rest (codes ++ after) (BitVec.toNat_ofNat 8 0) more
+    gives_text rest codes after (first ∷ text) more =
+        gives_byte first (toNat first) ((text ++ [ 0 # 8 ]) ++ rest)
+          ((numbers text ++ 0 ∷ codes) ++ after) refl (gives_text rest codes after text more)
+
+    gives_texts : (rest : List (List Byte)) (after : List ℕ) (texts : List (List Byte))
+        → Gives (cStrings rest) after
+        → Gives (cStrings (texts ++ rest)) (terminated (map numbers texts) ++ after)
+    unfolding cStrings
+    gives_texts _ _ [] more = more
+    gives_texts rest after (first ∷ texts) more =
+        gives_text (cStrings (texts ++ rest)) (terminated (map numbers texts)) after first
+          (gives_texts rest after texts more)
+
+    abbrev GivesWords : List (Bits 64) → List ℕ → Type 0
+    GivesWords words codes =
+        (address : ℕ) → Spells address (flatMap toBytes words) → HoldsEach 8 later codes address
+
+    mod _ (are_bytes : (address : ℕ) → ram address < 256) where
+      gives_word : (code : ℕ) (rest : List (Bits 64)) (codes : List ℕ)
+          → code < 2 ^ 64
+          → GivesWords rest codes
+          → GivesWords (ofNat 64 code ∷ rest) (code ∷ codes)
+      gives_word code rest _ is_low more address it =
+          let read = reads_word address (ofNat 64 code) (flatMap toBytes rest) it in
+          let is_code : load 8 address ram ≡ code =
+            omega only (read.1, BitVec.toNat_ofNat 64 code, is_low) in
+          (λ i inside.
+              same (address + i) (read.0.each (address + i) (omega only) (omega only inside))
+              ∙ omega only (word_bytes-load 8 address i ram inside, are_bytes (address + i),
+                  ap (λ word. word_bytes word i) is_code),
+            more (address + 8) read.2)
+
+      gives_pointers :
+          (words : List (Bits 64)) (after : List ℕ) (start : ℕ) (texts : List (List Byte))
+          → start + length (cStrings texts) < 2 ^ 64
+          → GivesWords words after
+          → GivesWords
+              (pointers start texts ++ words)
+              (addresses_from start (map numbers texts) ++ after)
+      unfolding cStrings pointers
+      gives_pointers words after _ [] _ more = gives_word 0 words after (omega only) more
+      gives_pointers words after start (first ∷ texts) is_low more =
+          let next = start + length first + 1 in
+          let codes =
+            λ (size : ℕ). addresses_from (start + size + 1) (map numbers texts) ++ after in
+          gives_word start (pointers next texts ++ words) (codes (length (numbers first)))
+            (omega only is_low)
+            (subst⁻¹ (λ size. GivesWords (pointers next texts ++ words) (codes size))
+              (length_map toNat first)
+              (gives_pointers words after next texts
+                (omega only (is_low, length_append first [ 0 # 8 ],
+                  length_append (first ++ [ 0 # 8 ]) (cStrings texts)))
+                more))
+
+  after_pointers : (address start : ℕ) (texts : List (List Byte)) (words more : List (Bits 64))
+      → Spells address (flatMap toBytes ((pointers start texts ++ words) ++ more))
+      → Spells (address + 8 * length texts + 8) (flatMap toBytes (words ++ more))
+  unfolding pointers
+  after_pointers address _ [] _ _ it = moved _ _ _ omega (reads_word address _ _ it).2
+  after_pointers address _ (_ ∷ texts) words more it =
+      moved _ _ _ omega
+        (after_pointers (address + 8) _ texts words more (reads_word address _ _ it).2)
+
+  has_pairs : (address : ℕ) (pairs : List (Bits 64 × Bits 64))
+      → Spells address (flatMap toBytes (auxWords pairs))
+      → HasPairs address pairs
+  unfolding auxWords
+  has_pairs address [] it =
+      let key = reads_word address _ _ it in
+      (key.0, (reads_word (address + 8) _ _ key.2).0, key.1 ∙ BitVec.toNat_ofNat 64 0)
+  has_pairs address (_ ∷ rest) it =
+      let key = reads_word address _ _ it in
+      let value = reads_word (address + 8) _ _ key.2 in
+      (key.0, value.0, key.1, value.1, has_pairs (address + 8 + 8) rest value.2)
+
+  after_texts : (start : ℕ) (texts later more : List (List Byte))
+      → Spells start (cStrings ((texts ++ later) ++ more))
+      → Spells (start + length (cStrings texts)) (cStrings (later ++ more))
+  unfolding cStrings
+  after_texts _ [] _ _ it = moved _ _ _ omega it
+  after_texts start (first ∷ texts) later more it =
+      let own = first ++ [ 0 # 8 ] in
+      moved _ _ _ (omega only (length_append own (cStrings texts)))
+        (after_texts (start + length own) texts later more (after_front start own _ it))
+
+mod _ {process : ProcessImage} {boot : Boot} {file : File} {launch : Launch}
+    (valid : ProcessImage-Valid process boot file launch) where
+  abbrev pub strings_start : ℕ
+  strings_start = valid.argBlock.0.stringsAddr
+
+  abbrev pub lists_start : ℕ
+  lists_start = ProcessImage-rsp process + 8
+
+  abbrev pub bounds_of : Bounds
+  bounds_of =
+      bounds_from strings_start lists_start (map numbers launch.args) (map numbers launch.env)
+
+  has_lengths :
+      (bounds_of.middle ≡ strings_start + length (cStrings launch.args))
+      × (bounds_of.end ≡ strings_start
+            + length (cStrings launch.args)
+            + length (cStrings launch.env))
+  has_lengths = omega only (as_long launch.args, as_long launch.env,
+      length_append (terminated (map numbers launch.args)) (terminated (map numbers launch.env)))
+
+  has_counts :
+      (bounds_of.envp ≡ lists_start + 8 * length launch.args + 8)
+      × (bounds_of.after_envp ≡ bounds_of.envp + 8 * length launch.env + 8)
+  has_counts =
+      let arguments = map numbers launch.args in
+      let middle = length (terminated arguments) in
+      omega only (pointer_count 0 arguments, pointer_count middle (map numbers launch.env),
+        length_map numbers launch.args, length_map numbers launch.env,
+        length_append (pointers_to 0 arguments) (pointers_to middle (map numbers launch.env)))
+
+  pub lists_are_below : (lists_start % 8 ≡ 0) × (bounds_of.after_envp ≤ strings_start)
+  unfolding ProcessImage-rsp argBlock toBytes
+  lists_are_below =
+      let laid = valid.argBlock.1 in
+      let middle = strings_start + length (cStrings launch.args) in
+      let ends : (words : List (Bits 64)) (limit : ℕ)
+          → ProcessImage-rsp process
+              + length (
+                  flatMap toBytes (
+                    0 # 64 ∷ (pointers strings_start launch.args ++ pointers middle launch.env)
+                    ++ words))
+            ≤ limit
+          → bounds_of.after_envp ≤ limit =
+        λ words _ fits.
+          omega only (rw (append_assoc (pointers strings_start launch.args) _ _) at fits,
+            has_counts, list_size strings_start launch.args (pointers middle launch.env ++ words),
+            list_size middle launch.env words) in
+      omega only (ends _ _ laid.argBlockFirst, laid.stringsLast, laid.aligned)
+
+  pub strings_are_above : ProcessImage-rsp process < strings_start
+  unfolding ProcessImage-rsp argBlock toBytes
+  strings_are_above = omega only (valid.argBlock.1.argBlockFirst, valid.argBlock.1.stringsLast)
+
+mod _ {process : ProcessImage} {boot : Boot} {file : File} {launch : Launch}
+    (valid : ProcessImage-Valid process boot file launch) (readable : ℕ → Bool)
+    (may_read : (address : ℕ)
+      → ProcessImage-rsp process < address
+      → address < process.stackTop
+      → readable address ≡ true) where
+  abbrev view : ByteView
+  view address =
+      if toNat address <ᵇ process.stackTop
+      then ProcessImage-byteAt process (toNat address)
+      else none
+
+  spelled_from : (address : ℕ) (bytes : List Byte)
+      → ProcessImage-rsp process ≤ address
+      → (address < process.stackTop → readable address ≡ true)
+      → ByteView-Contains view address bytes
+      → Spells readable (ram_of process) address bytes
+  spelled_from _ [] _ _ _ = tt
+  spelled_from address (first ∷ rest) above here (fits, each) =
+      let same : toNat (ofNat 64 (address + 0)) ≡ address =
+        omega only (fits, BitVec.toNat_ofNat 64 (address + 0)) in
+      let facts : (address < process.stackTop)
+          × (ProcessImage-byteAt process address ≡ some first) =
+        grind_qf only (rw same at (each 0 omega)) in
+      (here facts.0, omega only (facts.0, top_is_low valid), ap byte_or_zero facts.1,
+        spelled_from (address + 1) rest (omega only above) (may_read _ (omega only above))
+          (omega only fits,
+            λ i inside. ap (λ at. view (ofNat 64 at)) omega ∙ each (suc i) (omega only inside)))
+
+  is_spelled : (address : ℕ) (bytes : List Byte)
+      → ProcessImage-rsp process < address
+      → ByteView-Contains view address bytes
+      → Spells readable (ram_of process) address bytes
+  is_spelled address bytes above =
+      spelled_from address bytes (omega only above) (may_read address above)
+
+  after_count : (count : Bits 64) (rest : List Byte)
+      → ByteView-Contains view (ProcessImage-rsp process) (toBytes count ++ rest)
+      → Spells readable (ram_of process) (ProcessImage-rsp process + 8) rest
+  unfolding toBytes
+  after_count _ rest (fits, each) = is_spelled _ rest (omega only) (omega only fits,
+      λ i inside.
+        ap (λ at. view (ofNat 64 at)) omega
+        ∙ each (suc (suc (suc (suc (suc (suc (suc (suc i)))))))) (omega only inside))
+
+  has_arguments : ¬ (launch.args ≡ [])
+  unfolding Launch-valid loadable
+  has_arguments none_given = grind_qf only (valid.loads, ap isEmpty none_given)
+
+  pub has_strings :
+      (end : ℕ) × (it : HasStrings readable
+        (ram_of process)
+        (ProcessImage-rsp process)
+        (bounds_of valid)
+        end)
+      × (process.stackTop ≤ end + 9216)
+      × HasPairs readable
+          (ram_of process)
+          (after_lists (ProcessImage-rsp process) it.arguments it.variables)
+          process.auxv
+  unfolding ProcessImage-rsp argBlock cStrings Launch-strings
+  has_strings =
+      let layout = valid.argBlock.0 in
+      let laid = valid.argBlock.1 in
+      let rsp = ProcessImage-rsp process in
+      let ram = ram_of process in
+      let start = layout.stringsAddr in
+      let is_above : rsp < start = strings_are_above valid in
+      let lists = after_count _ _ laid.holdsArgBlock in
+      let packed = is_spelled _ _ is_above laid.holdsStrings in
+      let after_arguments =
+        after_texts readable ram _ launch.args launch.env [ launch.path ] packed in
+      let (last_argument, arguments, first_ends) =
+        rises readable ram (rsp + 8) 0 start launch.args (launch.env ++ [ launch.path ]) _
+          (λ text member. laid.noZeroByte text (mem_left _ (mem_left _ member)))
+          (omega only (is_above, pointer_is_high valid)) (λ never. absurd (has_arguments never))
+          (rw (append_assoc launch.args launch.env [ launch.path ]) at packed)
+          (rw (append_assoc (pointers start launch.args) _ _) at lists) in
+      let (last, variables, last_ends) =
+        rises readable ram _ last_argument _ launch.env [ launch.path ] _
+          (λ text member. laid.noZeroByte text (mem_left _ (mem_right launch.args member)))
+          (omega only first_ends.2) (λ _. first_ends) after_arguments
+          (after_pointers readable ram (rsp + 8) _ launch.args _ _ lists) in
+      let path =
+        ends_at readable ram _ launch.path [] (laid.noZeroByte launch.path (mem_right _ ◌∈◌.head)) (
+          after_texts readable ram _ launch.env [] [ launch.path ]
+            (rw (← append-nil launch.env) at after_arguments)) in
+      let end =
+        start
+        + length (cStrings launch.args)
+        + length (cStrings launch.env)
+        + length launch.path
+        + 1 in
+      (end,
+        record {
+          arguments = length launch.args;
+          variables = length launch.env;
+          last_argument = last_argument;
+          last = last;
+          has_first =
+              let first =
+                first_pointer readable ram (rsp + 8) start launch.args _ has_arguments
+                  (omega only (text_is_low readable ram _ _ path.1))
+                  (rw (append_assoc (pointers start launch.args) _ _) at lists) in
+              (first.0, omega only first.1);
+          has_last_argument =
+              subst⁻¹ (EndsAt readable ram last_argument) (has_lengths valid).0 first_ends;
+          has_arguments = arguments;
+          has_lists = omega only (has_counts valid);
+          has_variables = variables;
+          has_last = subst⁻¹ (EndsAt readable ram last) (has_lengths valid).1 last_ends;
+          has_path = subst⁻¹ (λ at. EndsAt readable ram at end) (has_lengths valid).1 path;
+        },
+        omega only (top_is_near_strings valid, length_of_texts launch.args launch.env,
+          length_of_texts (launch.args ++ launch.env) [ launch.path ],
+          length_append (launch.path ++ [ 0 # 8 ]) [], length_append launch.path [ 0 # 8 ]),
+        let variables_start = start + length (cStrings launch.args) in
+          has_pairs readable ram _ process.auxv (
+            after_pointers readable ram _ variables_start launch.env [] (auxWords process.auxv) (
+              rw (append-nil (pointers variables_start launch.env)) (
+                after_pointers readable ram (rsp + 8) start launch.args
+                  (pointers variables_start launch.env) (auxWords process.auxv) lists))))
+
+  pub holds_strings : (later : ℕ → ℕ)
+      → ((address : ℕ) → readable address ≡ true → later address ≡ ram_of process address)
+      → HoldsEach 1 later
+          (terminated (map numbers launch.args) ++ terminated (map numbers launch.env))
+          (strings_start valid)
+  holds_strings later same =
+      let gives = gives_texts readable (ram_of process) later same in
+      let packed =
+        is_spelled (strings_start valid) _ (omega only (strings_are_above valid))
+          valid.argBlock.1.holdsStrings in
+      rw (append-nil (terminated (map numbers launch.env))) at (
+        gives (launch.env ++ [ launch.path ]) (terminated (map numbers launch.env) ++ [])
+          launch.args (gives [ launch.path ] [] launch.env λ _ _. tt) (strings_start valid)
+          (rw (append_assoc launch.args launch.env [ launch.path ]) at packed))
+
+pub strings_are_below :
+    {process : ProcessImage} {boot : Boot} {file : File} {launch : Launch}
+    (valid : ProcessImage-Valid process boot file launch)
+    → (bounds_of valid).end < process.stackTop
+strings_are_below {process} valid =
+    let is_below = λ (address : ℕ). ltb address process.stackTop in
+    let path = (has_strings valid is_below λ _ _ below. grind_qf only below).1.has_path in
+    grind_qf only (text_is_readable is_below (ram_of process) _ path.0 path.1)
+
+pub holds_lists :
+    {process : ProcessImage} {boot : Boot} {file : File} {launch : Launch}
+    (valid : ProcessImage-Valid process boot file launch) (readable : ℕ → Bool)
+    → ((address : ℕ)
+        → ProcessImage-rsp process ≤ address
+        → address < process.stackTop
+        → readable address ≡ true)
+    → (later : ℕ → ℕ)
+    → ((address : ℕ) → readable address ≡ true → later address ≡ ram_of process address)
+    → HoldsEach 8 later
+        (addresses_from (strings_start valid) (map numbers launch.args)
+          ++ (addresses_from (bounds_of valid).middle (map numbers launch.env) ++ []))
+        (lists_start valid)
+unfolding ProcessImage-rsp argBlock
+holds_lists {process} {launch} valid readable may_read later same =
+    let ram = ram_of process in
+    let start = strings_start valid in
+    let middle = start + length (cStrings launch.args) in
+    let gives = gives_pointers readable ram later same (ram_has_bytes process) in
+    let rsp = ProcessImage-rsp process in
+    let count = reads_word readable ram rsp _ _ (
+      spelled_from valid readable (λ a above. may_read a (omega only above)) rsp _ omega
+        (may_read rsp omega) valid.argBlock.1.holdsArgBlock) in
+    let is_low : middle + length (cStrings launch.env) < 2 ^ 64 =
+      omega only (has_lengths valid, strings_are_below valid, top_is_low valid) in
+    let variables = λ (at : ℕ). addresses_from at (map numbers launch.env) ++ [] in
+    subst⁻¹
+      (λ at.
+        HoldsEach 8 later (addresses_from start (map numbers launch.args) ++ variables at)
+          (rsp + 8))
+      (has_lengths valid).0
+      (gives (pointers middle launch.env ++ _) (variables middle) start launch.args
+        (omega only is_low) (gives _ [] middle launch.env is_low λ _ _. tt) (rsp + 8)
+        (rw (append_assoc (pointers start launch.args) _ _) at count.2))

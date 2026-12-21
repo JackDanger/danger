@@ -1,0 +1,90 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Fences and cache control.
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size16Up-size}
+use X86.Config.Choice.Choice.{
+  clflushOrdersNothing, clzeroFaultsInLine, mfenceOrdersDataOnly, prefetchwMarks,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{eqBits, subBits, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌-◌, ◌==◌, ◌||◌}
+use X86.Insn.ReadWrite.{effectiveAddress, locateMem, readGpr}
+use X86.Machine.Memory.{StoreKind}
+use X86.Machine.Memory.BufferedFence.{mfence, sfence}
+use X86.Machine.Memory.Fence.{buffered, drain, lfence}
+use X86.Sem.Access.{
+  checkLass, discardPrefetch, fence, linearAddress, locate, locatePages, serialize, storeAs,
+  translateLinear,
+}
+use X86.Sem.Breakpoint.{watchAsRead}
+use X86.Sem.Fault.{ud}
+use X86.Sem.Physical.{Atomicity}
+use X86.Sem.Sem.{
+  Sem, anyBoolIf, maybe, pure, quirk, regs, shows, toOption, unlessShown, void, whenShownIf, ◌>>=◌,
+  ◌>>◌,
+}
+use X86.State.Mode.{Regs-addressWidth, Regs-in64BitMode}
+use X86.State.Regs
+use X86.State.Regs.{Gpr, Seg, eqSeg}
+use X86.State.Segment
+use X86.State.Translation.AccessKind.{execute, read, write}
+use X86.Syntax.General.{CacheInstr, PrefetchHint}
+use X86.Syntax.General.CacheInstr.{
+  cldemote, clflush, clflushopt, clwb, clzero, lfence, mcommit, mfence, pause, prefetch, sfence,
+}
+use X86.Syntax.Operand.{Address}
+
+-- The translation a store would make, without its faults.
+unfoldable pub touchForWrite : (a : Address) → Sem Unit
+touchForWrite a = void (toOption (locateMem a 1 write))
+
+-- A byte load's checks and breakpoints, but execute-only code passes in CS, and may pass in
+-- another segment register, where only a host can put it.
+unfoldable pub checkLine : (a : Address) → Sem Unit
+checkLine a = do
+  r ← regs
+  let s = Regs.segment r a.seg
+  let code =
+      a.seg == Seg.cs
+      || (← anyBoolIf (! Regs-in64BitMode r && Segment.isCode s && ! Segment.readable s))
+  la ← linearAddress a.seg (← effectiveAddress a) 1 (if code then execute else read)
+  checkLass a.seg la 1 read
+  void (translateLinear la read)
+  watchAsRead la
+
+-- A page fault names the start of the line, or the addressed byte under `clzeroFaultsInLine`.
+unfoldable pub execClzero : (seg : Seg) (offset : Bits 64) → Sem Unit
+execClzero seg offset = do
+  la ← linearAddress seg offset 1 write
+  let inLine = la &&& 63 # 64
+  whenShownIf clzeroFaultsInLine (inLine != 0 # 64) (void (locate seg offset 1 write))
+  let whole =
+      void
+        (linearAddress seg (Size32Up-wrap (Regs-addressWidth (← regs)) (offset - inLine)) 64 write)
+  if Regs-in64BitMode (← regs) then maybe whole else whole
+  storeAs Atomicity.nonTemporal StoreKind.nonTemporal (← locatePages (la - inLine) 64 write)
+      (0 # 512)
+
+-- An MFENCE that serializes, as AMD's does, need not wait for a write through CR8.
+unfoldable pub run : CacheInstr → Sem Unit
+run sfence = fence (buffered sfence)
+run lfence = fence lfence
+run mfence = do
+  if (← shows mfenceOrdersDataOnly)
+      then fence (buffered mfence)
+      else do fence drain; discardPrefetch
+run CacheInstr.serialize = serialize
+run mcommit = ud
+run pause = pure tt
+run (prefetch PrefetchHint.w a) = do
+  whenShownIf prefetchwMarks (← quirk Quirk.prefetchSetsDirty) (touchForWrite a)
+run (prefetch _ _) = pure tt
+run (cldemote _) = pure tt
+run (clflush a) = do checkLine a; unlessShown clflushOrdersNothing (fence (buffered sfence))
+run (clflushopt a) = checkLine a
+run (clwb a) = checkLine a
+run (clzero seg addressSize) = do
+  execClzero seg (Bits.zext 64 (← readGpr (Size16Up-size addressSize) Gpr.rax))

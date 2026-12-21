@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each step of `check_body` needs and finds. The state is the promoted pointers in scope.
+
+from Prim.Native.Nat use ℕ
+from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of
+from Rattle.mir_optimizer.specs.Promote.Checking use
+    AreLasting, AreOfParts, ArmsSoFar, IsSole, SwitchChecks, and_test, left_if, tag_of, test_of,
+    tests_of
+from Rattle.mir_optimizer.specs.Promote.Plans use Has, HasLocal, plan_of
+from Rattle.mir_optimizer.specs.Traversal.Scoping use NamesOnly, WholeNames
+from Rattle.mir_optimizer.specs.Traversal.Taming use AreTame, IsTame
+from Rattle.mir_optimizer.specs.Traversal.Walking use Everywhere, InEachArm
+from Rattle.mir_optimizer.specs.Types.Promoting.PassesPromoteCheckAround use Around
+from Rattle.mir_optimizer.specs.Types.Promoting.PassesPromoteCheckFrame use Frame
+from Rattle.mir_optimizer.specs.Types.Promoting.PassesPromoteCheckRest use Rest
+from Rattle.mir_optimizer.specs.Types.Promoting.PassesPromoteCheckSwitch use Switch
+from Rattle.mir_optimizer.specs.Types.Promoting.PassesPromotePlan use Plan as Table
+from Rattle.mir_optimizer.types use
+    passes-promote-check-Frame as Frame-variants, passes-promote-check-Tag as Tag,
+    passes-promote-tested-Test as Test
+from Rattle.stack.specs.Pieces use Ends, Pieces
+from Rattle.stack.types use step-Step as Step
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Syntax use Arms, Body, Local
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Results use IfErr
+from RattlePlans.Checks use Checks, ChecksInside
+from std.Bool use Bool, cond
+from std.List use List as Items, ◌++◌
+from std.Option use Option, none, none as None
+from std.Path use ◌≡◌
+
+abbrev pub arms_left : Switch → Arms
+arms_left it = arms_with body_of it.arms it.last
+
+abbrev pub past_arm : Switch → (taken : Items ℕ) (goes_on : Bool) → Switch
+past_arm it taken goes_on = record it { going_on = cond goes_on (it.going_on ++ taken) it.going_on }
+
+abbrev pub scope_around : Frame → Items Local → Items Local
+scope_around (Frame-variants.Storage _ has_entered) scope = left_if has_entered scope
+scope_around _ scope = scope
+
+mod _ (plan : Table) where
+  abbrev pub CanWalk : Body → Type 0
+  CanWalk body = Everywhere (NamesOnly (HasLocal plan)) body × ((depth : ℕ) × IsTame depth body)
+
+  pub record CanCheck (it : Rest) : Type 0 where
+    pub known : AreOfParts plan it.known
+    pub previous : IfSome it.previous λ tag. Has plan tag.part
+    pub body : CanWalk (body_of it.body)
+
+  pub record CanGoOn (it : Around) : Type 0 where
+    pub known : AreOfParts plan it.known
+    pub tag : IfSome it.tag λ tag. Has plan tag.part
+    pub names : WholeNames (HasLocal plan) (statement_of it.statement)
+    pub later : CanWalk (body_of it.later)
+
+  pub record CanSwitch (it : Switch) : Type 0 where
+    pub tested : IfSome it.tested (Has plan)
+    pub names : InEachArm (NamesOnly (HasLocal plan)) (arms_left it)
+    pub tame : (depth : ℕ) × AreTame depth (arms_left it)
+
+  abbrev pub CanResume : Frame → Type 0
+  CanResume (Frame-variants.Inner around) = CanGoOn around
+  CanResume (Frame-variants.Storage around _) = CanGoOn around
+  CanResume (Frame-variants.OnTrue around on_false) = CanGoOn around × CanWalk (body_of on_false)
+  CanResume (Frame-variants.Arm around switch _) = CanGoOn around × CanSwitch switch
+  CanResume (Frame-variants.LastArm around switch) =
+      CanGoOn around × IfSome switch.tested (Has plan)
+
+  -- In each of these, the flag says whether control may reach the end of the body.
+  mod _ (scope : Items Local) where
+    abbrev pub Checked : Rest → Bool → Type 0
+    Checked it =
+        Checks (plan_of plan) scope (tests_of it.known) (tag_of it.previous) (body_of it.body)
+
+    abbrev pub LaterChecked : Around → (passed : Option Test) → Bool → Type 0
+    LaterChecked it passed goes_on =
+        (known : Items Test) × AreLasting plan (and_test it.known passed)
+          (statement_of it.statement) known
+        × Checked (record { body = it.later; known = known; previous = it.tag }) goes_on
+
+    abbrev pub CheckedFrom : Around → (previous : Option Tag) → Bool → Type 0
+    CheckedFrom it previous goes_on =
+        (passed : Option Test) × ChecksInside (plan_of plan) scope (tests_of it.known)
+          (tag_of previous) (statement_of it.statement) (test_of passed)
+        × LaterChecked it passed goes_on
+
+    abbrev pub OtherArmsChecked : Around → Switch → Bool → Type 0
+    OtherArmsChecked around it goes_on =
+        (arms : Arms)
+        → ArmsSoFar (plan_of plan) scope (tests_of around.known) it.tested arms (arms_left it)
+            it.left it.going_on
+        → (passed : Option Test) × SwitchChecks (plan_of plan) scope (tests_of around.known)
+            it.tested arms passed
+          × LaterChecked around passed goes_on
+
+  abbrev pub CheckedAfter : Items Local → Frame → (inner_goes_on goes_on : Bool) → Type 0
+  CheckedAfter scope (Frame-variants.Inner around) _ goes_on =
+      LaterChecked scope around None goes_on
+  CheckedAfter scope (Frame-variants.Storage around has_entered) _ goes_on =
+      LaterChecked (left_if has_entered scope) around None goes_on
+  CheckedAfter scope (Frame-variants.OnTrue around on_false) _ goes_on =
+      (other : Bool) × Checks (plan_of plan) scope (tests_of around.known) none (body_of on_false)
+        other
+      × LaterChecked scope around None goes_on
+  CheckedAfter scope (Frame-variants.Arm around switch taken) inner goes_on =
+      OtherArmsChecked scope around (past_arm switch taken inner) goes_on
+  CheckedAfter scope (Frame-variants.LastArm around switch) inner goes_on =
+      (passed : Option Test) × IsSole switch.tested (past_arm switch switch.left inner).going_on
+        passed
+      × LaterChecked scope around passed goes_on
+
+  abbrev pub Gives :
+      (scope : Items Local) → (Bool → Type 0) → (new : Items Local) → Result Bool ℕ → Type 0
+  Gives scope P new (Ok goes_on) = (new ≡ scope) × P goes_on
+  Gives _ _ _ (Err part) = Has plan part
+
+  abbrev pub After : Items Local → Frame → Result Bool ℕ → Bool → Type 0
+  After scope frame (Ok inner) = CheckedAfter scope frame inner
+  After _ _ (Err _) = λ _. ⊥
+
+  abbrev pub checking : Pieces (Items Local) Rest Frame (Result Bool ℕ)
+  checking = record {
+    Pre = λ _ it. CanCheck it;
+    Post = λ old it. Gives old (Checked old it);
+    Resumes = λ _ frame given. CanResume frame × IfErr given (Has plan);
+    After = λ old frame given. Gives (scope_around frame old) (After old frame given);
+  }
+
+  abbrev pub EndsIn : (scope : Items Local)
+      → (Bool → Type 0)
+      → (now : Items Local) → Step Rest Frame (Result Bool ℕ)
+      → Type 0
+  EndsIn scope P = Ends checking (Gives scope P)

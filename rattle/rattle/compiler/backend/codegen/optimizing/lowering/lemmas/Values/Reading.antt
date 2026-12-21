@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The word for an operand.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand, test
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use Cond, Operand as Word, Test-Type as Test
+from Rattle.to_mid.specs.Internal.Places use HoldsWord, IsWord
+from Rattle.to_mid.specs.Internal.Slots use IsCovered, IsWordFor
+from Rattle.to_mid.specs.Internal.Values use bits_of, is_compound
+from Rattle.to_mid.specs.Lemmas.Values.Operands use bool_bits, small_power
+from RattleDenotation.Context use Context, as_bool, concrete, has_type, type_layout
+from RattleDenotation.Expressions use Locals, read, scalar_value
+from RattleLanguage.Floats use is_pattern
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use to_bits-from_bits
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, maybe_uninit_of, scalar
+from RattleLanguage.Value use Value, no_provenance, uninit, width
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+known_is_word : (ty : Mir.Ty) (bits : ℕ) (value : Value)
+    → constant_value ty bits ≡ some value
+    → IsWord value
+    → (bits < 2 ^ 64) × (bits ≡ bits_of value)
+known_is_word Mir.bool bits _ found _ =
+    let (small, same) = only_if_found (ltb bits 2) _ found in
+    (grind_qf only small, bool_bits bits small ∙ ap bits_of same)
+known_is_word (Mir.int own) bits _ found is_word =
+    let (small, same) = only_if_found (ltb bits (2 ^ width own)) _ found in
+    let below = (ltb-eq-true_iff bits (2 ^ width own)).0 small in
+    let sized = (subst IsCovered (sym same) is_word.0).0 in
+    (omega only (below, small_power own sized),
+      sym (to_bits-from_bits own bits below) ∙ ap bits_of same)
+known_is_word Mir.raw_pointer bits value found is_word =
+    let same : Value.ptr (record { address = bits; provenance = no_provenance }) ≡ value =
+      cc only found in
+    let small : bits < 2 ^ 64 = subst IsCovered (sym same) is_word.0 in
+    let fits : bits ≡ bits % 2 ^ 64 = omega only small in (small, fits ∙ ap bits_of same)
+known_is_word Mir.unit bits _ found is_word =
+    absurd (is_word.1.1 (sym (only_if_found (eqb bits 0) _ found).1))
+known_is_word (Mir.Ty.float format) bits _ found is_word =
+    absurd (subst IsCovered (sym (only_if_found (is_pattern format bits) _ found).1) is_word.0)
+known_is_word (Mir.Ty.maybe_nan format) bits _ found is_word =
+    absurd (subst IsCovered (sym (only_if_found (is_pattern format bits) _ found).1) is_word.0)
+known_is_word _ _ _ never _ = absurd (cc only never)
+
+pub constant_is_word : (context : Context) (ty : Mir.Ty) (bits : ℕ) (value : Value)
+    → scalar_value context ty bits ≡ some value
+    → IsWord value
+    → (bits < 2 ^ 64) × (bits ≡ bits_of value)
+constant_is_word context ty bits value found is_word =
+    let made : Concrete → Option Value = elim [
+      | scalar known ↦ constant_value known bits
+      | maybe_uninit_of inner ↦
+          bind (type_layout context ty)
+            λ layout. only_if (eqb bits 0) (Value.any_bytes inner (repeat layout.size uninit))
+      | _ ↦ none
+    ] in
+    let (first, is_made, checked) =
+      bind_found (bind (concrete context ty) made) (λ it. only_if (has_type context it ty) it)
+        found in
+    let same = (only_if_found (has_type context first ty) first checked).1 in
+    let (own, _, is_own) = bind_found (concrete context ty) made is_made in
+    let by_type : (it : Concrete)
+        → made it ≡ some value
+        → (bits < 2 ^ 64) × (bits ≡ bits_of value) =
+      elim [
+        | scalar known ↦ λ built. known_is_word known bits value built is_word
+        | maybe_uninit_of inner ↦ λ built.
+            let (layout, _, any) = bind_found (type_layout context ty) _ built in
+            absurd (false≢true
+              (sym is_word.1.0 ∙ ap is_compound (sym (only_if_found (eqb bits 0) _ any).1)))
+        | _ ↦ λ never. absurd (cc only never)
+      ] in
+    by_type own (is_own ∙ ap some same)
+
+pub reads_own_word :
+    (context : Context) (locals : Locals) (regs : Regs) (source : Mir.Operand) (word : Word)
+    (value : Value)
+    → HoldsWord locals regs source
+    → IsWordFor source word
+    → read context locals source ≡ some value
+    → IsWord value
+    → operand regs word ≡ bits_of value
+reads_own_word _ _ regs (Mir.copy _) _ value holds is_word found plain =
+    ap (operand regs) is_word ∙ holds value found plain
+reads_own_word context _ regs (Mir.constant ty bits) _ value _ is_word found plain =
+    let (small, same) = constant_is_word context ty bits value found plain in
+    ap (operand regs) (is_word small) ∙ same
+
+pub is_flag : (value : Value) (b : Bool) → as_bool value ≡ some b → value ≡ Value.bool b
+is_flag (Value.bool _) _ same = cc only same
+is_flag _ _ never = absurd (cc only never)
+
+pub tested : (regs : Regs) (word : Word) (b : Bool)
+    → operand regs word ≡ bits_of (Value.bool b)
+    → test regs (Test.Int Cond.Ne Width.W8 word (Word.Imm 0)) ≡ b
+unfolding compare
+tested _ _ true same = rw same
+tested _ _ false same = rw same
+
+pub tests_own_flag :
+    (context : Context) (locals : Locals) (regs : Regs) (source : Mir.Operand) (word : Word)
+    (b : Bool)
+    → HoldsWord locals regs source
+    → IsWordFor source word
+    → bind (read context locals source) as_bool ≡ some b
+    → test regs (Test.Int Cond.Ne Width.W8 word (Word.Imm 0)) ≡ b
+tests_own_flag context locals regs source word b holds is_word found =
+    let (value, is_read, is_bool) = bind_found (read context locals source) as_bool found in
+    tested regs word b (
+      reads_own_word context locals regs source word (Value.bool b) holds is_word
+        (is_read ∙ ap some (is_flag value b is_bool)) (tt, (refl, λ never. cc only never)))

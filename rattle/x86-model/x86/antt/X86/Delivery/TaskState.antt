@@ -1,0 +1,250 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The registers that a task switch saves in one task-state segment and loads from another.
+-- SDM 3A 10.2.1 and 10.3, APM 2 12.2.4 and 12.3.2.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{eqSize16To32}
+use X86.Base.Size.Size16To32.{b16, b32}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{taskEffectsFree}
+use X86.Config.Quirk.{Quirk}
+use X86.Delivery.Tss
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, [], addNat, eqBits, false, mulNat, ofDiscrete, subNat, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Request.{Req}
+use X86.Sem.Access.{load}
+use X86.Sem.BusLock.{parModifyLocking}
+use X86.Sem.Fault.{gp, stuckUnless}
+use X86.Sem.PageRoot.{badPdptes, dropPdptes, keepPdptes, pdptes, usedRootBits}
+use X86.Sem.Registers.{gpr}
+use X86.Sem.SegmentLoad.{loadData, loadSegment, loadStack, markBusy, readDescriptor, setSegment}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, anyOf, ask, maybe, modifyRegs, persist, pure, quirk, raiseIf, regs,
+  scratch, showsBare, startRegs, void, when, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Cr3-ofBits, Cr3-toBits, Flags-ofBits, SystemFlags-ofBits}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Interrupt.{ErrorIndex}
+use X86.State.Interrupt.Exception.{invalidTss, segmentNotPresent, stackFault}
+use X86.State.Mode.{Regs-inV86Mode, Regs-paging}
+use X86.State.Regs
+use X86.State.Regs.{Gpr, Gpr-ofNumber, Regs, Seg, Seg-all, eqGpr}
+use X86.State.Regs.Seg.{cs, ds, es, fs, gs, ss}
+use X86.State.Segment
+use X86.State.Segment.{
+  Segment, SegmentKind, Selector, Selector-isNull, Selector-ofBits, Selector-toBits,
+  SystemSegment-empty, Tss, ring3,
+}
+use X86.State.Translation.{AccessKind, TlbOp}
+use X86.Std.BitVec
+use X86.Std.List
+
+pub data TaskField : Type 0 where
+  root ip flags localTable : TaskField
+  general : (g : Gpr) → TaskField
+  selector : (seg : Seg) → TaskField
+
+instance abbrev pub eqTaskField : DecidableEq TaskField
+eqTaskField = ofDiscrete (hlevel BitVec.discreteBits)
+
+unfoldable pub Tss-fieldsAfterRoot : (segments : List Seg) → List TaskField
+Tss-fieldsAfterRoot segments =
+    [ ip, flags ]
+    ++ List.map (λ i. general (Gpr-ofNumber i)) (List.range 8)
+    ++ List.map selector segments
+    ++ [ localTable ]
+
+-- The registers in slot order.
+unfoldable pub Tss-fields : (t : Tss) → List TaskField
+Tss-fields t = elim t.size [
+  | b16 ↦ Tss-fieldsAfterRoot [ es, cs, ss, ds ]
+  | b32 ↦ root ∷ Tss-fieldsAfterRoot Seg-all
+]
+
+-- The registers follow the link and the three stacks.
+abbrev pub Tss-firstField : Nat
+Tss-firstField = 7
+
+unfoldable pub Tss-slots : (t : Tss) → List (Nat × TaskField)
+Tss-slots t = List.zip (List.range' Tss-firstField (List.length (Tss-fields t))) (Tss-fields t)
+
+unfoldable pub Tss-slotOf : (t : Tss) (f : TaskField) → Nat
+Tss-slotOf t f = Tss-firstField + List.length (List.takeWhile (◌!= f) (Tss-fields t))
+
+unfoldable pub Tss-afterFields : (t : Tss) → Nat
+Tss-afterFields t = Tss-firstField + List.length (Tss-fields t)
+
+-- All the slots may be checked for writing. A 32-bit task has one more, with the trap bit.
+unfoldable pub Tss-probe : (t : Tss) → Sem Unit
+Tss-probe t =
+    let count = if t.size == b16 then Tss-afterFields t else Tss-afterFields t + 1 in
+    maybe (void (Tss.locate t 0 (count * Tss.bits t) AccessKind.write))
+
+-- An effect of a task switch that a manual allows and not every chip has.
+unfoldable pub Tss-whenEffectsFree : (m : Sem Unit) → Sem Unit
+Tss-whenEffectsFree m = do when (← showsBare taskEffectsFree) m
+
+-- CR3 and the local table are saved by APM 2 12.3.1 but not by APM 2 12.2.4.
+unfoldable pub Tss-save : (t : Tss) (slot : Nat) → TaskField → Sem Unit
+Tss-save t slot root = do Tss-whenEffectsFree (Tss.write t slot (Cr3-toBits (← regs).cr3))
+Tss-save t slot ip = do Tss.write t slot (← regs).rip
+Tss-save t slot flags = do Tss.write t slot (Regs.rflags (← regs))
+Tss-save t slot localTable = do
+  Tss-whenEffectsFree (Tss.writeSelector t slot (← regs).ldtr.selector)
+Tss-save t slot (general g) = do Tss.write t slot (← gpr g)
+Tss-save t slot (selector seg) = do Tss.writeSelector t slot (Regs.segment (← regs) seg).selector
+
+-- Unused bits may fault as in a move to CR3. Reserved bits in the top entries of PAE paging are
+-- not modelled.
+unfoldable pub Tss-setRoot : (v : Bits 64) → Sem Unit
+Tss-setRoot v = do
+  let used = Bits.splice v 0 (Bits.slice v 0 12 &&& usedRootBits (Regs-paging (← regs)))
+  when (used != v && (← quirk Quirk.unusedControlBitsLoose)) (Tss-whenEffectsFree gp)
+  let kept = if (← showsBare taskEffectsFree) then used else v
+  persist λ r. record r { cr3 = Cr3-ofBits kept }
+  top ← pdptes (Regs-paging (← regs))
+  stuckUnless (List.isEmpty (← badPdptes (Regs-paging (← regs)) top))
+  keepPdptes top
+  dropPdptes
+  ask (Req.changeTlb (TlbOp.invpcidContext (0 # 12)))
+
+-- Takes effect at once. The SDM skips the load if paging is off or nothing changes.
+unfoldable pub Tss-loadRoot : (v : Bits 64) → Sem (Regs → Regs)
+Tss-loadRoot v = scratch do
+  r ← regs
+  if ! r.cr0.pg then Tss-whenEffectsFree (Tss-setRoot v)
+      else if Bits.slice v 0 32 != Bits.slice (Cr3-toBits r.cr3) 0 32 then Tss-setRoot v
+      else maybe (Tss-setRoot v)
+  let loaded = (← regs).cr3
+  pure λ s. record s { cr3 = loaded }
+
+-- The bits of the register above the slot are any value if `free`, else those of `fill`.
+unfoldable pub Tss-widen : (t : Tss) (free : Sem Bool) (fill v : Bits 64) → Sem (Bits 64)
+Tss-widen t free fill v = do
+  let rest = 64 - Tss.bits t
+  high ← if (← free) then anyBits rest else pure (Bits.slice fill (Tss.bits t) rest)
+  pure (Bits.splice v (Tss.bits t) high)
+
+-- Load a register from the value of its slot. Unless `free`, a 16-bit slot sets bits 16 to 31 of
+-- a general register.
+module _ (t : Tss) (free : Sem Bool) (v : Bits 64) where
+  unfoldable pub Tss-assign : TaskField → Sem (Regs → Regs)
+  Tss-assign root = Tss-loadRoot v
+  Tss-assign ip = pure λ r. record r { rip = v }
+  Tss-assign flags = do
+    wide ← Tss-widen t free (0 # 64) v
+    let system = record (SystemFlags-ofBits wide) { vm = (SystemFlags-ofBits v).vm }
+    pure λ r. record r { flags = Flags-ofBits v; systemFlags = system }
+  Tss-assign localTable = pure λ r. record r { ldtr.selector = Selector-ofBits (Bits.slice v 0 16) }
+  Tss-assign (general g) = do
+    wide ← Tss-widen t free (0xFFFFFFFF # 64) v
+    pure λ r. record r { gpr = Table.set r.gpr g wide }
+  Tss-assign (selector seg) = pure λ r.
+      Regs.setSegment r seg
+        (record (Regs.segment r seg) { selector = Selector-ofBits (Bits.slice v 0 16) })
+
+unfoldable pub Tss-readField : (t : Tss) (slot : Nat) → TaskField → Sem (Bits 64)
+Tss-readField t slot localTable = do
+  pure (Bits.zext 64 (Selector-toBits (← Tss.readSelector t slot)))
+Tss-readField t slot (selector _) = do
+  pure (Bits.zext 64 (Selector-toBits (← Tss.readSelector t slot)))
+Tss-readField t slot _ = Tss.read t slot
+
+unfoldable pub Tss-restore : (t : Tss) (slot : Nat) (f : TaskField) → Sem (Regs → Regs)
+Tss-restore t slot f = do Tss-assign t (showsBare taskEffectsFree) (← Tss-readField t slot f) f
+
+-- Reads `n` bits of the slot.
+unfoldable pub Tss-trapsOnEntry : (t : Tss) (n : Nat) → Sem Bool
+Tss-trapsOnEntry t n = do
+  if t.size == b16
+      then pure false
+      else do pure (Bits.bit (← load n (← Tss.locate t (Tss-afterFields t) n AccessKind.read)) 0)
+
+-- A null selector may have nothing to update. The selector's table bit is ignored.
+unfoldable pub Tss-release : (t : Tss) → Sem Unit
+Tss-release t =
+    let clear = void (markBusy (record t.selector { isLocal = false }) false) in
+    if Selector-isNull t.selector then maybe clear else clear
+
+unfoldable pub Tss-loadLocal : (present : Descriptor → Bool) → Sem Unit
+Tss-loadLocal present = do
+  let s = (← regs).ldtr.selector
+  let invalid = invalidTss (record { index = ErrorIndex.segment s; external = false })
+  raiseIf s.isLocal invalid
+  if Selector-isNull s then modifyRegs (λ r. record r { ldtr = SystemSegment-empty s }) else do
+    d ← readDescriptor s 0 false
+    raiseIf (Descriptor.type d != Descriptor.localTable || ! present d) invalid
+    modifyRegs λ r. record r { ldtr = Descriptor.systemSegment d s }
+
+-- An absent stack may be reported before its level is checked. APM 2 8.2.11 lists no privilege
+-- check for data.
+unfoldable pub Tss-checkedSegment : (s : Selector) → Seg → Sem Segment
+Tss-checkedSegment s cs =
+    loadSegment s false (λ d. Segment.isCode d && Segment.runsAt d s.rpl) segmentNotPresent
+Tss-checkedSegment s ss = do
+  maybe (void (loadSegment s false Segment.writable stackFault))
+  loadStack s
+Tss-checkedSegment s seg = do
+  strict ← if Selector-isNull s then pure true else anyBool
+  if strict then loadData seg s else loadSegment s false Segment.readable segmentNotPresent
+
+-- The new local table may be used before it is found to be absent.
+unfoldable pub Tss-enterSegment : (seg : Seg) → Sem (Regs → Regs)
+Tss-enterSegment seg = do
+  r ← regs
+  let s = (Regs.segment r seg).selector
+  x ←
+      if Regs-inV86Mode r
+      then pure (Segment.v86 s)
+      else do when s.isLocal (Tss-loadLocal λ _. true); Tss-checkedSegment s seg
+  pure λ r. Regs.setSegment r seg x
+
+-- A segment that the task does not hold may be loaded again, kept or made unusable.
+unfoldable pub Tss-enterUnsaved : (seg : Seg) → Sem (Regs → Regs)
+Tss-enterUnsaved seg = do
+  let x = Regs.segment (← regs) seg
+  if (← anyBool) then Tss-enterSegment seg else do
+    kind ← anyOf x.kind [ SegmentKind.unusable ]
+    pure λ r. Regs.setSegment r seg (record x { kind = kind })
+
+-- The order of the checks depends on the processor.
+unfoldable pub Tss-enterSegments : (t : Tss) → Sem Unit
+Tss-enterSegments t =
+    let table : Sem (Regs → Regs) =
+      (scratch do
+        Tss-loadLocal Descriptor.present
+        let x = (← regs).ldtr
+        pure λ r. record r { ldtr = x }) in
+    let extra = if t.size == b16 then Tss-enterUnsaved else Tss-enterSegment in
+    parModifyLocking
+      (table ∷ List.map Tss-enterSegment [ es, cs, ss, ds ] ++ List.map extra [ fs, gs ])
+
+unfoldable pub Tss-forgetSegment : (seg : Seg) → Sem Unit
+Tss-forgetSegment seg = do
+  let old = Regs.segment (← regs) seg
+  let d : Descriptor = record { bits = (← anyBits 64) }
+  x ← anyOf old [ Descriptor.segment d old.selector,
+      record (Descriptor.segment d old.selector) { limit = old.limit } ]
+  setSegment seg (if Descriptor.present d then x else record x { kind = SegmentKind.unusable })
+
+-- After a late fault only the selectors are known, and the level only in virtual-8086 mode.
+-- SDM 3A 7.15 (vector 10) and 3B 23.2.7, APM 2 8.10.1.
+unfoldable pub Tss-forgetSegments : Sem Unit
+Tss-forgetSegments = do
+  Sem.forM Tss-forgetSegment Seg-all
+  let table : Descriptor = record { bits = (← anyBits 64) }
+  let others : List (Bits 2) = [ (← startRegs).cpl, (← regs).cpl ]
+  cpl ← anyOf ring3 (if Regs-inV86Mode (← regs) then [] else others)
+  modifyRegs λ r. record r { ldtr = Descriptor.systemSegment table r.ldtr.selector; cpl = cpl }
+
+-- Any value in the registers a 32-bit task holds, other than CR3.
+unfoldable pub Tss-forgetFields : (t : Tss) → Sem Unit
+Tss-forgetFields t =
+    Sem.forM (λ f. do modifyRegs (← Tss-assign t (pure true) (Bits.zext 64 (← anyBits 32)) f))
+      (Tss-fieldsAfterRoot Seg-all)

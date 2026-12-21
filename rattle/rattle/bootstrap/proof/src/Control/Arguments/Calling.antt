@@ -1,0 +1,207 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of a call, up to the callee's first instruction.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use
+    CallIndirect, Lea, R11, R12, R13, R14, R15, Rax, Rbp, Rbx, Register, Rsp
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Lemmas.Running use
+    after_an_instruction, assume_valid, run_counted, same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, push, set_register
+from Rattle.assembler.specs.Running use From, Goal
+from Rattle.x64_refinement.specs.Convention use word_register
+from RattleDenotation.Expressions use Locals
+use RattleFunction.Frames as Stack
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory
+from RattleMini.Code use below, emit, given, nothing, ◌++◌
+from RattleMini.Frames use Home
+from RattleMini.Statements.Calls use Passed, call_code, pass_all
+from RattleMini.Words use Word
+from RattleMini.X64 use word_code
+from RattleMiniProof.Activation.Changes use
+    IsHome, is_ordered, is_unreachable, same_load, with_scratch
+from RattleMiniProof.Activation.Trees use world_on
+from RattleMiniProof.Control.Arguments.Filling use
+    AreFilled, AreInside, passes_all, rank, rank_of, sets_other
+from RattleMiniProof.Control.Arguments.Laying use ArePassed, SameAbove, still_stands
+from RattleMiniProof.Control.Arguments.Starting use HasCalled, HaveArrived, slot
+from RattleMiniProof.Control.Claims use IsAt
+from RattleMiniProof.Control.Passing use stored_elsewhere
+from RattleMiniProof.Control.Running use run_word
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, Heap, Ready, Scope, frame_pointer, rights_in, stack_pointer, the_frame
+from RattleMiniProof.Machine.Commands.Steps use effective-below
+from RattleMiniProof.Machine.Meaning use CanCompute, value
+from RattleMiniProof.Machine.Placed use
+    emitted, ends_low, first_of, given_code, past, rest_of, size_of-join, size_of-nothing,
+    unlabeled, was_given
+from RattleMiniProof.Machine.X64.Steps use step
+from native.Bool use leb, ltb
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+in_register : (u : Core) (place back index : ℕ)
+    → index < 6
+    → (push back (set_register R11 place u)).register (word_register index)
+      ≡ u.register (word_register index)
+in_register u place back index is_early =
+    let own = rank_of index is_early in
+    sets_other Rsp _ _ (set_register R11 place u) (omega only (own, is_early))
+    ∙ sets_other R11 _ place u (omega only (own, is_early))
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {memory : Memory}
+    {old : ℕ → ℕ} where
+  are_inside : (values : List Value) (passed : List Passed)
+      → ArePassed this scope memory old values passed
+      → AreInside this passed × (length values ≡ length passed)
+  are_inside [] [] _ = (tt, refl)
+  are_inside (_ ∷ values) (_ ∷ rest) (first, others) =
+      let later = are_inside values rest others in ((first.0, later.0), ap suc later.1)
+  are_inside [] (_ ∷ _) never = absurd never
+  are_inside (_ ∷ _) [] never = absurd never
+
+  have_arrived :
+      {locals : Locals} (values : List Value) (passed : List Passed) (first : ℕ) (u v : Core)
+      → ArePassed this scope memory old values passed
+      → AreFilled this old u first passed
+      → SameAbove this v.bytes old
+      → ((index : ℕ) → slot this v index ≡ slot this u index)
+      → HaveArrived this scope locals memory v first values
+  have_arrived [] _ _ _ _ _ _ _ _ = tt
+  have_arrived {locals} (value ∷ values) (_ ∷ rest) first u v (own, others) (is_filled, filled)
+        above same =
+      (rw (same first, is_filled) (still_stands this scope memory _ value _ above own.1),
+        have_arrived {locals = locals} values rest (suc first) u v others filled above same)
+  have_arrived (_ ∷ _) [] _ _ _ never _ _ _ = absurd never
+
+mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {frames : List Stack.Frame} {thread : Thread} {h : Heap} {scope : Scope this} {locals : Locals}
+    {from : ℕ} {s : Core} where
+  pub call_runs :
+      (target : Word) (passed : List Passed) (result : Home) (values : List Value) (address : ℕ)
+      → let code = call_code this.host.places this.plan target passed result in
+        IsAt this code from
+        → Ready this scope locals h.memory s
+        → ArePassed this scope h.memory s.bytes values passed
+        → IsHome this result
+        → CanCompute (the_frame this) (rights_in this h) s.bytes target
+        → value (the_frame this) s.bytes target ≡ address
+        → address < 2 ^ 47
+        → ((t : Core)
+            → HasCalled this scope locals h.memory values result (past code from) t
+            → From (after_an_instruction goal) (world_on this frames thread h) address t)
+        → From goal (world_on this frames thread h) from s
+  unfolding call_code
+  call_runs target passed result values address code ready are_passed facts can has_value is_low
+        rest =
+      assume_valid λ valid.
+        let order = is_ordered this in
+        let test = leb (this.plan.limit + 8 * (length passed - 6)) this.plan.size in
+        let first = word_code this.host.places target 0 in
+        let (passes, is_first) = was_given test first (first_of code) in
+        let fits : this.plan.limit + 8 * (0 + length passed - 6) ≤ this.plan.size =
+          grind_qf only passes in
+        let (inside, count) = are_inside values passed are_passed in
+        let second = rest_of code in
+        let third = rest_of second in
+        let back = past (call_code this.host.places this.plan target passed result) from in
+        run_word ready target (given_code test first (first_of code)) can λ t has still same.
+          same_address (ap (λ it. past it from) is_first) (
+            passes_all ready.frame.is_laid_out passed 0 _ t s.bytes (first_of second)
+              (still.registers.rbp, still.registers.rsp) inside
+              (λ a above.
+                same a (grind_qf only (above, order.has_reserve, order.has_frame, order.has_plan)))
+              fits
+              λ u filled done.
+                let kept = λ (r : Register) (is : rank r ≡ 7). done.registers r (inr is) in
+                let has_rbp = kept Rbp refl ∙ still.registers.rbp in
+                let has_rsp = kept Rsp refl ∙ still.registers.rsp in
+                let has_rax : u.register Rax ≡ address = kept Rax refl ∙ has ∙ has_value in
+                let place = frame_pointer this - result.depth in
+                let is_place =
+                  effective-below Rbp result.depth u
+                    (omega only (has_rbp, facts.is_inside, order.is_low)) in
+                let call = rest_of third in
+                let lea = emit (Lea R11 (below Rbp result.depth)) in
+                let tail = lea ++ emit (CallIndirect Rax) ++ nothing in
+                let ends : past (emit (CallIndirect Rax))
+                      (past lea (past (pass_all 0 passed) (past (given test first) from)))
+                    ≡ back =
+                  omega only (size_of-join (given test first) (pass_all 0 passed ++ tail),
+                    size_of-join (pass_all 0 passed) tail,
+                    size_of-join lea (emit (CallIndirect Rax) ++ nothing),
+                    size_of-join (emit (CallIndirect Rax)) nothing, size_of-nothing) in
+                let v = push back (set_register R11 place u) in
+                let pushed : (a : ℕ) → stack_pointer this ≤ a → v.bytes a ≡ u.bytes a = λ a above.
+                  stored_elsewhere 8 _ back u.bytes a
+                    (inr (omega only (above, has_rsp, order.has_reserve))) in
+                let above : SameAbove this v.bytes s.bytes = λ a is_above.
+                  pushed a (omega only (is_above, order.has_frame, order.has_plan))
+                  ∙ done.bytes a (inr (omega only (is_above, fits, order.has_frame)))
+                  ∙ same a (
+                      grind_qf only
+                        (is_above, order.has_reserve, order.has_frame, order.has_plan)) in
+                let called : HasCalled this scope locals h.memory values result back v = record {
+                  has_stack = omega only (has_rsp, order.has_reserve);
+                  registers = record {
+                    rsp = refl;
+                    rbp = has_rbp;
+                    others =
+                        (λ i. [ kept Rbx refl i, kept R12 refl i, kept R13 refl i, kept R14 refl i,
+                          kept R15 refl i ])
+                        ∙ still.registers.others;
+                  };
+                  has_place = refl;
+                  frame = with_scratch ready.frame valid.well_formed v.bytes λ a.
+                      by_test (ltb a this.host.setting.stack.start)
+                        (λ is_below.
+                          let apart : a + 4112 < stack_pointer this =
+                            grind_qf only (is_below, order.has_reserve) in
+                          inl (
+                            stored_elsewhere 8 _ back u.bytes a (inl (omega only (apart, has_rsp)))
+                            ∙ done.bytes a (inl (omega only apart))
+                            ∙ same a (grind_qf only apart)))
+                        λ is_not.
+                          by_test (leb (frame_pointer this) (a + this.plan.limit))
+                            (λ is. inl (above a (grind_qf only is)))
+                            λ is_under. inr (inl (grind_qf only (is_not, is_under, scope.has_top)));
+                  returns_to =
+                      rw (← has_rsp) (
+                        omega only
+                          (load-stored 8 (u.register Rsp - 8) back u.bytes, ends_low code));
+                  can_return = ends_low code;
+                  has_room = omega only (fits, count);
+                  arguments =
+                      have_arrived {locals = locals} values passed 0 u v are_passed filled above
+                        λ index.
+                          by_test (ltb index 6)
+                            (λ is. rw is (in_register u place back index (grind_qf only is)))
+                            λ is_not.
+                              rw is_not (
+                                same_load 8 _ v.bytes u.bytes λ a low _. pushed a (omega only low));
+                } in
+                step (Lea R11 _) (first_of third) tt tt refl (
+                  rw (is_place, has_rbp)
+                    (run_counted {at = unlabeled linked} (emitted _ (first_of call))
+                      (rw has_rax is_low, omega only (has_rsp, order.has_reserve))
+                      (record {
+                        each = λ a low high.
+                            let is_hidden =
+                              is_unreachable ready.frame.is_laid_out valid.well_formed a (
+                                inr (inl (
+                                  omega only (low, high, has_rsp, order.has_reserve,
+                                    order.has_frame, order.has_plan, scope.has_top)))) in
+                            grind_qf only is_hidden;
+                        is_low =
+                            omega only (has_rsp, order.has_reserve, order.has_frame, order.is_low);
+                      })
+                      λ _ _. same_address (sym has_rax) (rw ends (rest v called)))))

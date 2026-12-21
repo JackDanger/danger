@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Propagation and splitting: a rewrite that each allows, and wrong ones that each refuses.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use Flow, returning, run_body
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Statement, Ty, TypeDefinition, assign, bool, constant, construct, copy,
+    default_repr, extract, operand, return, skip, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use bool
+from RattleMirOptimizer.Operands use in_operand
+from RattleMirOptimizer.Proofs.Locals.Propagate use propagated_simulates
+from RattleMirOptimizer.Proofs.Locals.Simulation use Flows, Relation, Sides, Simulates, refines_at
+from RattleMirOptimizer.Proofs.Locals.Split use split_simulates
+from RattleMirOptimizer.Proofs.Refinement use matches_at
+from RattleMirOptimizer.Proofs.Refinement.Relation use Matches, Refines, Setting, both_return
+from RattleMirOptimizer.Propagate use
+    Ending, Fact, Knows, Propagated, Yields, by_fact, by_itself, equals, ignores, in_turn,
+    of_assign, of_return, stays, yields_equal
+from RattleMirOptimizer.Split use IsWellFormed, Part, Split, Splitting
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use pure-bind, root-node
+from RattleTrees.Tree use pure
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+abbrev pair : TypeDefinition
+pair = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ [ bool, bool ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev context : Context
+context = record {
+  declarations = record {
+    target = x86_64;
+    limits = record { max_type_depth = 128 };
+    types = λ _. some pair;
+    impls = λ _. none;
+    any_trait = 0;
+    thread_locals = λ _. none;
+  };
+  environment = [];
+}
+
+abbrev flags : List Ty
+flags = [ bool, bool ]
+
+abbrev on : Operand
+on = constant bool 1
+
+abbrev off : Operand
+off = constant bool 0
+
+abbrev is_true : Flow → Bool
+is_true (returning (bool it)) = it
+is_true _ = false
+
+-- No simulation makes a body that returns `false` return `true`.
+no_other_result : {sides : Sides} {exits : ℕ → Relation} {before after : Relation} {old new : Body}
+    → Simulates sides exits before old new after
+    → before (λ _. none) (λ _. none)
+    → run_body sides.context sides.old_types old (λ _. none) ≡ pure (returning (bool false))
+    → run_body sides.context sides.new_types new (λ _. none) ≡ pure (returning (bool true))
+    → ⊥
+no_other_result {sides} {exits} {after} simulates start of_old of_new =
+    by_match (matches_at (sym (root-node _)) (sym (root-node _)) (it.matches _ _ it.start))
+  where
+    it :
+        Refines sides.setting
+          (Flows after exits)
+          (pure (returning (bool true)))
+          (pure (returning (bool false)))
+    it = refines_at (sym of_new) (sym of_old) (simulates.runs (λ _. none) (λ _. none) start)
+
+    by_match :
+        Matches sides.setting
+          (Flows after exits)
+          it.Related
+          (ret (returning (bool true)))
+          (ret (returning (bool false)))
+        → ⊥
+    by_match (both_return _ _ same) =
+        std.Bool.true≢false (ap (λ value. is_true (returning value)) same)
+
+mod _ (setting : Setting) where
+  not_propagated : (old new : Body) (after : Ending)
+      → run_body context flags old (λ _. none) ≡ pure (returning (bool false))
+      → run_body context flags new (λ _. none) ≡ pure (returning (bool true))
+      → Propagated context flags flags [] [] old new after
+      → ⊥
+  not_propagated _ _ _ of_old of_new it =
+      no_other_result
+        (propagated_simulates
+          (record { setting = setting; context = context; old_types = flags; new_types = flags })
+          (record { each = λ _ _ h. h }) it)
+        (record {
+          same = λ _ _. refl;
+          typed = record { each = λ _ _ h. absurd (none-ne-some _ h) };
+          old_typed = record { each = λ _ _ h. absurd (none-ne-some _ h) };
+          holds = record { each = λ _ _ h. absurd (none-ne-some _ h.found) };
+        })
+        of_old of_new
+
+  -- A copy doesn't outlive an assignment to its source.
+  no_stale_copy : (after : Ending)
+      → Propagated context flags flags [] []
+          (assign 0 (operand off)
+            ⨾ assign 1 (operand (copy 0))
+            ⨾ assign 0 (operand on)
+            ⨾ return (copy 1)
+            ⨾ skip)
+          (assign 0 (operand off)
+            ⨾ assign 1 (operand (copy 0))
+            ⨾ assign 0 (operand on)
+            ⨾ return (copy 0)
+            ⨾ skip)
+          after
+      → ⊥
+  no_stale_copy after = not_propagated _ _ after (simp pure-bind) (simp pure-bind)
+
+  -- What one arm assigns isn't known after the branch.
+  no_fact_from_one_arm : (after : Ending)
+      → Propagated context flags flags [] []
+          (assign 0 (operand off)
+            ⨾ Statement.cond (copy 0) (assign 0 (operand on) ⨾ skip) skip
+            ⨾ return (copy 0)
+            ⨾ skip)
+          (assign 0 (operand off)
+            ⨾ Statement.cond (copy 0) (assign 0 (operand on) ⨾ skip) skip
+            ⨾ return on
+            ⨾ skip)
+          after
+      → ⊥
+  no_fact_from_one_arm after = not_propagated _ _ after (simp pure-bind) (simp pure-bind)
+
+  -- However a pair is split, reading its first field doesn't give its second.
+  no_other_field : (parts : Local → Option Part) (first_temporary : Local)
+      → let s : Splitting = record {
+        context = context;
+        old_types = [ Ty.named 0, bool ];
+        new_types = [ Ty.named 0, bool, bool, bool ];
+        parts = parts;
+        first_temporary = first_temporary;
+      } in
+        IsWellFormed s
+        → Split s
+            (assign 0 (construct (Ty.named 0) 0 [ off, on ])
+              ⨾ assign 1 (extract (copy 0) 0 0)
+              ⨾ return (copy 1)
+              ⨾ skip)
+            (assign 2 (operand off)
+              ⨾ assign 3 (operand on)
+              ⨾ assign 1 (operand (copy 3))
+              ⨾ return (copy 1)
+              ⨾ skip)
+        → ⊥
+  no_other_field _ _ well_formed it =
+      no_other_result
+        (split_simulates setting _ well_formed
+          (record {
+            each = elim [
+              | zero ↦ λ _ h. h
+              | suc zero ↦ λ _ h. h
+              | _ ↦ λ _ h. absurd (none-ne-some _ h)
+            ];
+          })
+          it)
+        (record {
+          same = λ _ _ _. refl;
+          typed = record { each = λ _ _ h. absurd (none-ne-some _ h) };
+          in_parts = λ _ _ _ _ _ h. absurd (none-ne-some _ h);
+        })
+        (simp pure-bind) (simp pure-bind)
+
+a_constant_reaches_its_use :
+    Propagated context flags flags [] []
+      (assign 0 (operand on) ⨾ return (copy 0) ⨾ skip)
+      (assign 0 (operand on) ⨾ return on ⨾ skip)
+      none
+a_constant_reaches_its_use =
+    in_turn {middle = [ (0, equals on) ]} {a = assign 0 (operand on) ⨾ skip}
+      {a' = assign 0 (operand on) ⨾ skip}
+      (of_assign 0 (in_operand (by_itself on refl)) (stays _)
+        (record { each = λ y fact knows. by_position y fact knows.position knows.found }))
+      (of_return (by_fact 0 on omega (record { position = 0; found = refl })))
+  where
+    by_position : (y : Local) (fact : Fact) (position : ℕ)
+        → get_elem? {A = Local × Fact} [ (0, equals on) ] position ≡ some (y, fact)
+        → (ignores 0 fact ≡ true)
+          × (((y ≢ 0) × Knows [] y fact) ⊎ ((y ≡ 0) × Yields context [] (operand on) fact))
+    by_position _ _ zero found =
+        subst
+          (λ (it : Local × Fact).
+            (ignores 0 it.1 ≡ true)
+            × (((it.0 ≢ 0) × Knows [] it.0 it.1)
+                ⊎ ((it.0 ≡ 0) × Yields context [] (operand on) it.1)))
+          (some-injective _ _ found) (refl, inr (refl, yields_equal on))
+    by_position _ _ (suc _) found = absurd (none-ne-some _ found)

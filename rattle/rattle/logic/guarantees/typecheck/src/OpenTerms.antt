@@ -1,0 +1,264 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an item's terms are while its parameters are unknown. This follows `Types.antt`, which says
+-- what they are in each instance.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from RattleLanguage.Options use bind, find, only_if, traverse, ◌>>=◌
+from RattleLanguage.Syntax use
+    Generics, ImplId, Term, TermIndex, TraitId, Ty, TypeId, apply_term, array, array_term,
+    const_term, generic, impl_term, maybe_uninit, named, named_term, part_term, simd, simd_term,
+    type_term
+from RattleLanguage.Types use Declarations, compare_numbers
+from RattleTypeCheck.Headers use
+    FixedPart, Headers, Kind, Scope, Signature, Trait, a_constant, a_family, a_type, a_witness,
+    any_witness
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Open : Type 0 where
+  scalar : Ty → Open
+  array_of simd_of : (element count : Open) → Open
+  maybe_uninit_of : Open → Open
+  number : ℕ → Open
+  type_named : TypeId → Open
+  impl_named : ImplId → Open
+  applied : (head argument : Open) → Open
+  -- Only a kind is known of the rest.
+  parameter : ℕ → Open
+  part : (witness : Open) (index : ℕ) → Open
+  some_witness : TraitId → Open  -- any witness of the trait
+  in_table : TraitId → Open  -- the one in a `dyn`'s table
+  opened : TraitId → TermIndex → Open  -- the one that a `with_witness` names
+  method_parameter : (witness : Open) (method index : ℕ) → Open  -- a generic method's or a family's
+
+abbrev pub compare_open : Discrete Open
+compare_open = hlevel compare_numbers
+
+abbrev pub same : Open → Open → Bool
+same a b = elim (compare_open a b) [ yes _ ↦ true | no _ ↦ false ]
+
+-- It is the same in every instance.
+abbrev pub is_closed : Open → Bool
+is_closed (array_of element count) = is_closed element && is_closed count
+is_closed (simd_of lane count) = is_closed lane && is_closed count
+is_closed (maybe_uninit_of inner) = is_closed inner
+is_closed (applied head argument) = is_closed head && is_closed argument
+is_closed (parameter _) = false
+is_closed (part _ _) = false
+is_closed (opened _ _) = false
+is_closed (method_parameter _ _ _) = false
+is_closed _ = true
+
+-- A part of a `dyn`'s table, opened or called through, other than its `Self`. The `dyn`'s type may fix
+-- it, but MIR doesn't say to what.
+abbrev pub is_opened_part : Open → Bool
+is_opened_part (part (opened _ _) index) = ltb 0 index
+is_opened_part (part (in_table _) index) = ltb 0 index
+is_opened_part (part witness _) = is_opened_part witness
+is_opened_part (applied head _) = is_opened_part head
+is_opened_part _ = false
+
+-- A part of a part of an opened table. If that is a bundle, MIR doesn't say what kind this has.
+abbrev pub is_in_bundled : Open → Bool
+is_in_bundled (part (part (opened _ _) _) _) = true
+is_in_bundled (part witness _) = is_in_bundled witness
+is_in_bundled _ = false
+
+-- Only the table of a `dyn` knows what this is.
+abbrev pub is_hidden : Open → Bool
+is_hidden (in_table _) = true
+is_hidden (part witness index) = is_opened_part (part witness index) || is_hidden witness
+is_hidden (applied head _) = is_hidden head
+is_hidden _ = false
+
+-- Two terms are the same, apart from what is unknown in the first.
+abbrev pub matches : (is_unknown : Open → Bool) (declared own : Open) → Bool
+matches test (array_of a m) (array_of b n) = matches test a b && matches test m n
+matches test (simd_of a m) (simd_of b n) = matches test a b && matches test m n
+matches test (maybe_uninit_of a) (maybe_uninit_of b) = matches test a b
+matches test (applied f a) (applied g b) = test f || matches test f g && matches test a b
+matches test declared own = test declared || same declared own
+
+abbrev pub apply_all : Open → List Open → Open
+apply_all head [] = head
+apply_all head (first ∷ rest) = apply_all (applied head first) rest
+
+abbrev pub head_of : Open → Open
+head_of (applied head _) = head_of head
+head_of head = head
+
+abbrev pub arguments_of : Open → List Open
+arguments_of (applied head last) = arguments_of head ++ [ last ]
+arguments_of _ = []
+
+abbrev pub holds_of : {A : Type 0} → Option A → (A → Bool) → Bool
+holds_of (some a) test = test a
+holds_of none _ = false
+
+-- The lists have one length, and each pair passes.
+abbrev pub pairwise : {A B : Type 0} → (A → B → Bool) → List A → List B → Bool
+pairwise _ [] [] = true
+pairwise test (a ∷ left) (b ∷ right) = test a b && pairwise test left right
+pairwise _ _ _ = false
+
+abbrev pub count_from : (start count : ℕ) → List ℕ
+count_from _ zero = []
+count_from start (suc count) = start ∷ count_from (suc start) count
+
+-- An item's parameters and terms.
+abbrev pub Terms : Type 0
+Terms = List (Option Open)
+
+abbrev pub term_at : Terms → TermIndex → Option Open
+term_at terms index = bind (get_elem? terms index) λ found. found
+
+abbrev pub open_type : Terms → Ty → Option Open
+open_type terms (array ty count) = bind (open_type terms ty) λ it. some (array_of it (number count))
+open_type terms (simd ty count) = bind (open_type terms ty) λ it. some (simd_of it (number count))
+open_type terms (maybe_uninit ty) = bind (open_type terms ty) λ it. some (maybe_uninit_of it)
+open_type _ (named id) = some (type_named id)
+open_type terms (generic index) = term_at terms index
+open_type _ ty = some (scalar ty)
+
+abbrev pub with_arguments : Terms → List TermIndex → (head : Open) → Option Open
+with_arguments terms indices head =
+    bind (traverse (term_at terms) indices) λ found. some (apply_all head found)
+
+mod _ (part_of : Open → ℕ → Option Open) where
+  abbrev pub open_term : Terms → Term → Option Open
+  open_term earlier (type_term ty) = open_type earlier ty
+  open_term earlier (named_term id indices) = with_arguments earlier indices (type_named id)
+  open_term _ (const_term n) = some (number n)
+  open_term earlier (array_term element count) =
+      bind (term_at earlier element) λ ty. bind (term_at earlier count) λ n. some (array_of ty n)
+  open_term earlier (simd_term lane count) =
+      bind (term_at earlier lane) λ ty. bind (term_at earlier count) λ n. some (simd_of ty n)
+  open_term earlier (impl_term id indices) = with_arguments earlier indices (impl_named id)
+  open_term earlier (part_term witness index) =
+      bind (term_at earlier witness) λ it. part_of it index
+  open_term earlier (apply_term family indices) =
+      bind (term_at earlier family) (with_arguments earlier indices)
+
+  abbrev pub add_terms : List Term → Terms → Terms
+  add_terms [] earlier = earlier
+  add_terms (term ∷ rest) earlier = add_terms rest (earlier ++ [ open_term earlier term ])
+
+  abbrev pub terms_by : Generics → (arguments : List Open) → Terms
+  terms_by generics arguments = add_terms generics.terms (map some arguments)
+
+-- A method's generic arguments, with its own left unknown.
+abbrev pub method_arguments : (witness : Open) (method : ℕ) → Signature → List Open
+method_arguments witness method it =
+    witness ∷ map (method_parameter witness method) (count_from 1 (length it.scope.kinds - 1))
+
+-- A kind, with the terms that it names.
+pub record Bound : Type 0 where
+  pub kind : Kind
+  pub terms : Terms
+
+abbrev pub bound : Terms → Option Kind → Option Bound
+bound terms found = bind found λ kind. some (record { kind = kind; terms = terms })
+
+-- Where one item is being checked.
+pub record Site : Type 0 where
+  pub declarations : Declarations
+  pub headers : Headers
+  pub scope : Scope
+
+mod _ (site : Site) where
+  abbrev pub own_parameters : List Open
+  own_parameters = map parameter (count_from 0 (length site.scope.kinds))
+
+  abbrev pub trait_in : Bound → Option Trait
+  trait_in it = elim it.kind [ a_witness id _ ↦ site.headers.traits id | _ ↦ none ]
+
+  abbrev pub family_of : TraitId → (count : ℕ) → List FixedPart → Kind
+  family_of trait zero = a_witness trait
+  family_of trait count = a_family trait count
+
+  mod _ (part_of : Open → ℕ → Option Open) where
+    abbrev pub bound_by : Open → Option Bound
+    bound_by (number _) = bound [] (some a_constant)
+    bound_by (impl_named id) = bound [] (
+        bind (site.declarations.impls id)
+          λ impl. some (family_of impl.trait impl.generics.parameter_count []))
+    bound_by (applied head _) = bind (bound_by head) λ it. elim it.kind [
+      | a_family trait (suc count) parts ↦ bound it.terms (some (family_of trait count parts))
+      | a_type ↦ some it
+      | _ ↦ none
+    ]
+    bound_by (parameter index) =
+        bound (terms_by part_of site.scope.generics own_parameters)
+          (get_elem? site.scope.kinds index)
+    bound_by (part witness index) = bind (bound_by witness) λ outer. elim outer.kind [
+      | any_witness ↦ only_if (is_in_bundled (part witness index)) outer
+      | _ ↦
+          bind (trait_in outer) λ trait.
+            bound (terms_by part_of trait.generics [ witness ]) (get_elem? trait.parts index)
+    ]
+    bound_by (some_witness trait) = bound [] (some (a_witness trait []))
+    bound_by (in_table trait) = bound [] (some (a_witness trait []))
+    bound_by (opened trait _) = bound [] (some (a_witness trait []))
+    bound_by (method_parameter witness method index) = do
+      trait ← bind (bound_by witness) trait_in
+      it ← get_elem? trait.methods method
+      bound (terms_by part_of it.scope.generics (method_arguments witness method it))
+          (get_elem? it.scope.kinds index)
+    bound_by _ = bound [] (some a_type)
+
+    abbrev pub fixed_here : (witness : Open) (path : List ℕ) → Option (Terms × TermIndex)
+    fixed_here witness path = bind (bound_by witness) λ it. elim it.kind [
+      | a_witness _ parts ↦
+          bind (find (λ (fixed : FixedPart). pairwise eqb fixed.path path) parts)
+            λ fixed. some (it.terms, fixed.term)
+      | _ ↦ none
+    ]
+
+    -- The term that fixes a part, in a witness's own bound or that of a witness that it is part of.
+    abbrev pub fixed_by : (witness : Open) (path : List ℕ) → Option (Terms × TermIndex)
+    fixed_by (part outer index) path = elim (fixed_here (part outer index) path) [
+      | some found ↦ some found
+      | none ↦ fixed_by outer (index ∷ path)
+    ]
+    fixed_by witness path = fixed_here witness path
+
+    abbrev pub part_by : (witness : Open) (index : ℕ) → Option Open
+    part_by witness index = elim (head_of witness) [
+      | impl_named id ↦ bind (site.declarations.impls id) λ impl.
+          bind (get_elem? impl.parts index)
+            (term_at (terms_by part_of impl.generics (arguments_of witness)))
+      | _ ↦ elim (get_elem? (arguments_of witness) index) [
+        | some argument ↦ some argument
+        | none ↦ elim (fixed_by witness [ index ]) [
+          | some found ↦ term_at found.0 found.1
+          | none ↦ some (part witness index)
+        ]
+      ]
+    ]
+
+  abbrev pub part_within : (depth : ℕ) (witness : Open) (index : ℕ) → Option Open
+  part_within zero _ _ = none
+  part_within (suc depth) witness index = part_by (λ w i. part_within depth w i) witness index
+
+  abbrev pub part_of : (witness : Open) (index : ℕ) → Option Open
+  part_of = part_within site.declarations.limits.max_type_depth
+
+  abbrev pub terms_of : Generics → (arguments : List Open) → Terms
+  terms_of = terms_by part_of
+
+  abbrev pub kind_of : Open → Option Kind
+  kind_of it = bind (bound_by part_of it) λ found. some found.kind
+
+  -- The fields of each variant of a struct or an enum. A parameter has none to look at.
+  abbrev pub variants_of : Open → Option (List (List Open))
+  variants_of ty = elim (head_of ty) [
+    | type_named id ↦ bind (site.declarations.types id) λ definition.
+        traverse (traverse (open_type (terms_of definition.generics (arguments_of ty))))
+          definition.variants
+    | _ ↦ none
+  ]

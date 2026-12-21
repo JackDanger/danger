@@ -1,0 +1,268 @@
+-- Modified by Jack Danger for Danger, 2026
+-- A program that starts one thread, and returns 1 if that is refused.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌^◌
+from RattleBehavior.Behavior use
+    Allows, Shows, Snapshot, Source, Status, at_most, exited, has_aborted, has_exited, has_returned,
+    refusals_in, takes_at_most
+from RattleBehavior.Proofs.Behavior use steps_to
+from RattleBehaviorTests.Next use AfterStep, after_step, at_root
+from RattleBehaviorTests.OneCall use main, never_hangs, roomy, success, world_with
+from RattleDenotation.Operations use Call, Invocation, Op, call, for_frame, reserve, spawn
+from RattleDenotation.Platform use Event, spawn_refused
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use Ty, u8, user_abort
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, int
+from RattleMachine.Fairness use Run, access_count, missed_writes
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    State, Step, StepBy, Steps, aborted, first_step, halted, halts, moves, no_steps, pauses,
+    returned, running, schedules, spawn_fails, trace_of, wakes_up
+from RattleMachine.Thread use Computation, Thread, at_node, calls, new_thread, reserves, returns
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Node use Node, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.Bool use eqb, leb
+from native.List use get_elem?, set
+from std.Bool use cond, false≢true, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+abbrev failure : Value
+failure = int u8 (pos 1)
+
+abbrev child : Invocation
+child = call (record { id = 1; generic_args = [] }) [] (scalar (Ty.int u8))
+
+abbrev reserving : Computation → Node (Op ⊕ Call) Value Computation
+reserving rest = op (inl (reserve for_frame)) λ _. rest
+
+-- All that it has left to do is return this value.
+data Returns : Value → Thread → Type 0 where
+  is_new : Returns success (new_thread child)
+  has_entered : Returns success (at_node (reserving (pure success)) [ pure ])
+  is_returning : {value : Value} → Returns value (at_node (ret value) [ pure ])
+  has_ended : {value : Value} → Returns value (at_node (ret value) [])
+
+-- It exits with 1, and was only ever refused a map of 1 MiB, which is less than the default stack.
+abbrev refused_a_large_map : Snapshot
+refused_a_large_map = record {
+  status = exited 1;
+  trace = [];
+  ledger = record {
+    asked = λ _. 0;
+    refused_maps = λ has_size. cond (has_size (2 ^ 20)) 1 0;
+    refused_threads = 0;
+  };
+}
+
+mod _ (size : ℕ) where
+  abbrev spawning : Node (Op ⊕ Call) Value Computation
+  spawning = op (inl (spawn child size)) λ started. pure (cond started success failure)
+
+  abbrev one_thread : Program
+  one_thread = record {
+    declarations = record {
+      target = x86_64;
+      limits = record { max_type_depth = 0 };
+      types = λ _. none;
+      impls = λ _. none;
+      thread_locals = λ _. none;
+      any_trait = 0;
+    };
+    functions = λ _. none;
+    statics = [];
+    system_calls = λ _. none;
+    foreign = λ id _ _. cond (eqb id 0) (node spawning) (pure success);
+  }
+
+  abbrev thread_source : Source
+  thread_source = record { program = one_thread; main = main; config = roomy }
+
+  abbrev refusal : List Event
+  refusal = [ spawn_refused size ]
+
+  -- ## It returns 1 only after a refusal
+
+  data WillSpawn : Thread → Type 0 where
+    is_calling : WillSpawn (new_thread main)
+    is_entering : WillSpawn (at_node (reserving (node spawning)) [ pure ])
+    is_spawning : WillSpawn (at_node spawning [ pure ])
+
+  abbrev Invariant : State → Type 0
+  Invariant (running [ only ] world) =
+      (world.memory ≡ [])
+      × ((WillSpawn only × (world.trace ≡ [])) ⊎ (Returns failure only × (world.trace ≡ refusal)))
+  Invariant (running [ first, second ] world) =
+      (world.memory ≡ []) × Returns success first × Returns success second
+  Invariant (halted (returned value) trace) = (success ≡ value) ⊎ (trace ≡ refusal)
+  Invariant (halted (aborted _) _) = Unit
+  Invariant _ = ⊥
+
+  keeps_returning :
+      (threads : List Thread) (world : World) (me : ThreadId) {value : Value} {thread : Thread}
+      → Returns value thread
+      → world.memory ≡ []
+      → ((next : Thread) → Returns value next → Invariant (running (set threads me next) world))
+      → Invariant (halted (returned value) world.trace)
+      → AfterStep one_thread Invariant threads world me thread
+  keeps_returning _ _ _ is_new _ goes_on _ =
+      goes_on _ (at_root (Returns success) _ [ pure ] has_entered)
+  keeps_returning _ _ _ has_entered _ goes_on _ =
+      goes_on _ (at_root (Returns success) _ [ pure ] is_returning)
+  keeps_returning _ _ _ {value} is_returning _ goes_on _ =
+      goes_on _ (at_root (Returns value) _ [] has_ended)
+  keeps_returning _ _ me has_ended empty _ ends =
+      (λ _. ends, λ id i. bind (get_elem? (sym empty i) id) (cleanup me id))
+
+  gets_to_spawn : (only : Thread) (world : World) {thread : Thread}
+      → WillSpawn thread
+      → world.memory ≡ []
+      → world.trace ≡ []
+      → AfterStep one_thread Invariant [ only ] world 0 thread
+  gets_to_spawn _ _ is_calling empty quiet =
+      (empty, inl (at_root WillSpawn _ [ pure ] is_entering, quiet))
+  gets_to_spawn _ _ is_entering empty quiet =
+      (empty, inl (at_root WillSpawn _ [ pure ] is_spawning, quiet))
+  gets_to_spawn _ _ is_spawning empty quiet = ((empty,
+        at_root (Returns success) _ [ pure ] is_returning, is_new),
+      (empty,
+      inr
+        (at_root (Returns failure) _ [ pure ] is_returning, ap (λ trace. trace ++ refusal) quiet)))
+
+  what_follows : (threads : List Thread) (world : World) (me : ThreadId) (thread : Thread)
+      → get_elem? threads me ≡ some thread
+      → Invariant (running threads world)
+      → AfterStep one_thread Invariant threads world me thread
+  what_follows [ only ] world zero thread found (empty, inl (early, quiet)) =
+      gets_to_spawn only world (subst WillSpawn (some-injective only thread found) early) empty
+        quiet
+  what_follows [ only ] world zero thread found (empty, inr (late, refused)) =
+      keeps_returning [ only ] world 0
+        (subst (Returns failure) (some-injective only thread found) late) empty
+        (λ _ next. (empty, inr (next, refused))) (inr refused)
+  what_follows [ _ ] _ (suc _) thread never _ = absurd (none-ne-some thread never)
+  what_follows [ first, second ] world zero thread found (empty, mine, other) =
+      keeps_returning [ first, second ] world 0
+        (subst (Returns success) (some-injective first thread found) mine) empty
+        (λ _ next. (empty, next, other)) (inl refl)
+  what_follows [ first, second ] world (suc zero) thread found (empty, other, mine) =
+      keeps_returning [ first, second ] world 1
+        (subst (Returns success) (some-injective second thread found) mine) empty
+        (λ _ next. (empty, other, next)) (inl refl)
+  what_follows [ _, _ ] _ (suc (suc _)) thread never _ = absurd (none-ne-some thread never)
+  what_follows _ _ _ _ _ never = absurd never
+
+  after_steps :
+      {before after : State} → Steps one_thread before after → Invariant before → Invariant after
+  after_steps (no_steps _) holds = holds
+  after_steps (first_step (schedules threads world me thread found _ move) rest) holds =
+      after_steps rest (
+        after_step one_thread Invariant threads world me move
+          (what_follows threads world me thread found holds) λ _. tt)
+  after_steps (first_step (wakes_up [ _, _ ] _ _ _) rest) holds = after_steps rest holds
+  after_steps (first_step _ rest) holds = after_steps rest holds
+
+  failure_needs_refusal : {state : State} {status : Status} {shown : List Event}
+      → Shows state status shown
+      → Invariant state
+      → status ≡ exited 1
+      → trace_of state ≡ refusal
+  failure_needs_refusal has_returned (inr refused) _ = refused
+  failure_needs_refusal has_returned (inl same) failed = absurd (grind_qf only (same, failed))
+  failure_needs_refusal (has_exited _ _ _ _ _) never _ = absurd never
+  failure_needs_refusal (has_aborted {kind = user_abort}) _ never = absurd (cc never)
+  failure_needs_refusal _ _ never = absurd (cc never)
+
+  -- ## The run in which it is refused
+
+  abbrev state_at : ℕ → State
+  state_at zero = running [ new_thread main ] (world_with [])
+  state_at (suc zero) = running [ at_node (reserving (node spawning)) [ pure ] ] (world_with [])
+  state_at (suc (suc zero)) = running [ at_node spawning [ pure ] ] (world_with [])
+  state_at (suc (suc (suc zero))) = running [ at_node (ret failure) [ pure ] ] (world_with refusal)
+  state_at (suc (suc (suc (suc zero)))) = running [ at_node (ret failure) [] ] (world_with refusal)
+  state_at _ = halted (returned failure) refusal
+
+  arrives :
+      {before : Thread} {old new : List Event} (top : Node (Op ⊕ Call) Value Computation)
+      (callers : List (Value → Computation))
+      → StepBy one_thread
+          [ before ]
+          (world_with old)
+          0 before
+          (running [ at_node (root (node top)) callers ] (world_with new))
+      → Step one_thread
+          (running [ before ] (world_with old))
+          (running [ at_node top callers ] (world_with new))
+  arrives {before} {old} {new} top callers move =
+      subst
+        (λ own.
+          Step one_thread (running [ before ] (world_with old))
+            (running [ at_node own callers ] (world_with new)))
+        (root-node top) (schedules _ _ 0 before refl refl move)
+
+  step_at : (time : ℕ) → Step one_thread (state_at time) (state_at (suc time))
+  step_at zero = arrives _ [ pure ] (moves (calls main pure []))
+  step_at (suc zero) = arrives _ [ pure ] (moves (reserves for_frame _ [ pure ]))
+  step_at (suc (suc zero)) = arrives _ [ pure ] (spawn_fails child _ [ pure ])
+  step_at (suc (suc (suc zero))) = arrives _ [] (moves (returns failure pure []))
+  step_at (suc (suc (suc (suc zero)))) =
+      schedules _ _ 0 _ refl refl (halts _ (returned failure) refl)
+  step_at _ = pauses _
+
+  no_accesses : (time : ℕ) → access_count (state_at time) ≡ 0
+  no_accesses (suc (suc (suc (suc (suc _))))) = refl
+  no_accesses _ = refl
+
+none_too_old : (writes : List Message) → all (λ (write : Message). leb 0 write.access) writes ≡ true
+none_too_old [] = refl
+none_too_old (_ ∷ rest) = grind_qf only (none_too_old rest)
+
+a_larger_map_is_no_excuse : ¬ (Allows (thread_source 4096) never_hangs λ _. refused_a_large_map)
+a_larger_map_is_no_excuse allowed = ∥∥₁_elim allowed ⊥_prop λ why.
+    let holds =
+      after_steps 4096 (steps_to why.run (why.clock 0))
+        (subst (Invariant 4096) (some-injective _ _ why.starts.1) (refl, inl (is_calling, refl))) in
+    omega ((why.explains 0).3 (4096 + 8192),
+      ap (refusals_in (at_most (4096 + 8192)) (takes_at_most roomy (4096 + 8192)))
+        (failure_needs_refusal 4096 (why.explains 0).0 holds refl))
+
+-- With the overhead, this stack takes 1 MiB.
+a_map_as_large_is_one : Allows (thread_source 0xF_E000) never_hangs λ _. refused_a_large_map
+a_map_as_large_is_one =
+    let run : Run (one_thread 0xF_E000) = record {
+      state = state_at 0xF_E000;
+      step = step_at 0xF_E000;
+    } in
+    ∣ record {
+      run = run;
+      starts =
+          (record {
+            of_static = λ _. 0;
+            of_nans = λ _. 0;
+            of_function = λ _ _. (0, omega);
+            of_table = λ _ _. (0, omega);
+          },
+            refl);
+      is_fair = record {
+        to_threads =
+            λ _ now. (suc (suc (suc (suc (suc now)))), omega, λ never. absurd (false≢true never));
+        to_writes = λ now. (0,
+            λ time _. rw (no_accesses 0xF_E000 now) (none_too_old (missed_writes (run.step time))));
+      };
+      clock = λ time. suc (suc (suc (suc (suc time))));
+      never_goes_back = λ time. omega;
+      never_stops = λ target. (target, omega);
+      explains = λ time. (has_returned, tt, λ _. omega, λ _. grind_qf);
+    } ∣₁

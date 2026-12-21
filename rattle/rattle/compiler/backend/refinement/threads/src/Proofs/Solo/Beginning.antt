@@ -1,0 +1,514 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process follows its source if it does so from wherever it has prepared its memory.
+--
+-- MIR's first memory isn't known until then, so this looks at each run by itself.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Behavior, HangingCalls, Shows, Snapshot, has_aborted, is_running, overflowed
+from RattleBehavior.Budget use Usage
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_test
+from RattleInstances.Behavior use Allows, Explains, Explanation, Source, StartsIn
+from RattleInstances.Budget use usage
+from RattleInstances.Fairness use Run, missed_writes
+from RattleInstances.Machine use Step, pauses
+from RattleLanguage.Options use all, any, is_some
+from RattleLanguage.Syntax use stack_overflow
+from RattleMachine.Fairness use in_calls, is_runnable
+from RattleMachine.History use Message
+from RattleMachine.Machine use State, aborted, halted, start
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Buffers use Store, through
+from RattleThreads.Machine use Host, Label, Process
+from RattleThreads.Needs use IsNeeded
+from RattleThreads.Proofs.Forward use
+    IsAccessible, IsAlike, Stretch, accessible, no_stretch, starts_with
+from RattleThreads.Proofs.Solo.Boot use
+    asks_for_needs, booting_is_sound, can_boot, first_state, is_still_running, main_is_busy,
+    overflows_at_once
+from RattleThreads.Proofs.Solo.Booting use
+    HasBooted, IsBooting, IsPreparing, MayBoot, Outcome, bound_of, has_given_up, is_as_far,
+    is_closer, is_done, no_other_step, on_main_step
+from RattleThreads.Proofs.Solo.Ranks use
+    Bound, IsLower, IsUnder, Rank, above, least_bound, ranks_are_well_founded
+from RattleThreads.Proofs.Steps.Forward use ended_as
+from RattleThreads.Runs use
+    AsksOnly, FairRun, FollowsSource, HasStatus, IsShown, IsSound, LooksLike, ProcessSteps,
+    is_advance_of, is_landing_of, may_stay, stays, then_steps
+from RattleThreads.Start use IsStart, Layouts
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+under_both : {Move : Type 0} (Ways : Move → Type 0) (small middle large : Bound Ways)
+    → IsUnder Ways small middle
+    → IsUnder Ways middle large
+    → IsUnder Ways small large
+under_both _ _ _ least_bound _ never = absurd never
+under_both Ways small _ (above _ _) under (way, inl same) =
+    (way, inr (subst (IsUnder Ways small) (sym same) under))
+under_both Ways small middle (above _ parts) under (way, inr deeper) =
+    (way, inr (under_both Ways small middle (parts way) under deeper))
+
+-- ## A run of MIR that halts
+
+mod _ {source : Source} {MayMiss : Message → Type 0} where
+  abbrev state_at : (time : ℕ) {first last : State} {used at_end : Usage} {movers : List ThreadId}
+      → Stretch source MayMiss first used movers last at_end
+      → State
+  state_at zero {first} _ = first
+  state_at (suc _) {first} no_stretch = first
+  state_at (suc time) (starts_with _ _ rest) = state_at time rest
+
+  abbrev step_at :
+      (time : ℕ) {first last : State} {used at_end : Usage} {movers : List ThreadId}
+      (it : Stretch source MayMiss first used movers last at_end)
+      → Step source.program (state_at time it) (state_at (suc time) it)
+  step_at zero {first} no_stretch = pauses first
+  step_at (suc _) {first} no_stretch = pauses first
+  step_at zero (starts_with step _ _) = step
+  step_at (suc time) (starts_with _ _ rest) = step_at time rest
+
+  abbrev run_along : {first last : State} {used at_end : Usage} {movers : List ThreadId}
+      → Stretch source MayMiss first used movers last at_end
+      → Run source.program
+  run_along it = record { state = λ time. state_at time it; step = λ time. step_at time it }
+
+  settles :
+      {first last : State} {used at_end : Usage} {movers : List ThreadId}
+      (it : Stretch source MayMiss first used movers last at_end)
+      → (end : ℕ) × ((time : ℕ)
+          → end < time
+          → (last ≡ state_at time it) × (missed_writes (step_at time it) ≡ []))
+  settles no_stretch =
+      (0, elim [ zero ↦ λ never. absurd (omega only never) | suc _ ↦ λ _. (refl, refl) ])
+  settles (starts_with _ _ rest) =
+      let later = settles rest in
+      (suc later.0,
+        elim [
+          | zero ↦ λ never. absurd (omega only never)
+          | suc time ↦ λ is_late. later.1 time (omega only is_late)
+        ])
+
+mod _ {processor : Processor} {host : Host processor} (boot : MayBoot host) where
+  abbrev IsStillBooting : Process processor → Type 0
+  IsStillBooting now = (bound : Bound (Outcome host)) × IsBooting boot now bound
+
+  -- How the process stopped booting, on its way to this state.
+  data IsPast (last : Process processor) : Type 0 where
+    has_begun : (origin : Process processor) (labels : List Label)
+        → HasBooted boot origin
+        → ProcessSteps host origin labels last
+        → IsPast last
+    has_failed : last.ended ≡ some overflowed → last.trace ≡ [] → IsPast last
+
+  data Crossing (bound : Bound (Outcome host)) (labels : List Label) (last : Process processor)
+      : Type 0 where
+    is_past : IsPast last → Crossing bound labels last
+    comes_closer : (smaller : Bound (Outcome host))
+        → IsUnder (Outcome host) smaller bound
+        → IsBooting boot last smaller
+        → Crossing bound labels last
+    stands :
+        any (is_advance_of 0) labels ≡ false
+        → IsBooting boot last bound
+        → Crossing bound labels last
+
+  stays_ended : {now last : Process processor} {labels : List Label}
+      → ProcessSteps host now labels last
+      → now.ended ≡ some overflowed
+      → now ≡ last
+  stays_ended stays _ = refl
+  stays_ended (then_steps _ is_alive _ _) has_ended =
+      absurd (none-ne-some _ (sym is_alive ∙ has_ended))
+
+  crosses : {now last : Process processor} {labels : List Label}
+      → ProcessSteps host now labels last
+      → (bound : Bound (Outcome host)) → IsBooting boot now bound
+      → Crossing bound labels last
+  crosses stays _ booting = stands refl booting
+  crosses {now} (then_steps (suc n) _ move _) bound booting =
+      absurd (no_other_step boot now bound booting n move)
+  crosses {now} (then_steps zero _ move rest) bound booting =
+      elim (on_main_step boot now bound booting move) [
+        | is_done booted ↦ is_past (has_begun _ _ booted rest)
+        | has_given_up has_ended no_trace ↦
+            is_past (subst IsPast (stays_ended rest has_ended) (has_failed has_ended no_trace))
+        | is_closer middle under still ↦ elim (crosses rest middle still) [
+          | is_past it ↦ is_past it
+          | comes_closer small deeper it ↦
+              comes_closer small (under_both (Outcome host) small middle bound deeper under) it
+          | stands _ it ↦ comes_closer middle under it
+        ]
+        | is_as_far not_now still ↦ elim (crosses rest bound still) [
+          | is_past it ↦ is_past it
+          | comes_closer small under it ↦ comes_closer small under it
+          | stands not_later it ↦ stands (λ i. not_now i || not_later i) it
+        ]
+      ]
+
+  -- Nothing shows until it has booted.
+  looks_the_same : {now origin : Process processor} {seen : Snapshot}
+      → IsStillBooting now
+      → HasBooted boot origin
+      → LooksLike now seen
+      → LooksLike origin seen
+  looks_the_same {now} {origin} {seen} (bound, booting) booted looks =
+      let same = booting.is_early.same_ledger ∙ sym booted.is_early.same_ledger in
+      record {
+        status =
+            subst (HasStatus origin)
+              (is_still_running boot now bound booting seen.status looks.status)
+              booted.is_early.is_running;
+        trace = booted.is_early.no_trace ∙ sym booting.is_early.no_trace ∙ looks.trace;
+        asked = λ resource.
+            transport (λ i. seen.ledger.asked resource ≤ (same i).asked resource)
+              (looks.asked resource);
+        refused_maps = λ has_size.
+            transport (λ i. (same i).refused_maps has_size ≤ seen.ledger.refused_maps has_size)
+              (looks.refused_maps has_size);
+        refused_threads =
+            transport (λ i. (same i).refused_threads ≤ seen.ledger.refused_threads)
+              looks.refused_threads;
+      }
+
+  mod _ (source : Source) (run : Run source.program) {now : Process processor} {seen : Snapshot}
+      (looks : LooksLike now seen) where
+    explains_booting : (statics : Memory) (bound : Bound (Outcome host))
+        → first_state source statics ≡ run.state 0
+        → IsBooting boot now bound
+        → Explains source run 0 seen
+    explains_booting statics bound same booting =
+        subst (λ state. IsAlike source.config state (λ _. 0) seen) same
+          (transport
+              (λ i.
+                Shows (first_state source statics)
+                  (is_still_running boot now bound booting seen.status looks.status i)
+                  ((sym booting.is_early.no_trace ∙ looks.trace) i))
+              is_running,
+            λ resource.
+              grind_qf only (looks.asked resource, booting.is_early.asks_nothing resource),
+            omega only, omega only)
+
+    explains_overflow : (time : ℕ)
+        → halted (aborted stack_overflow) [] ≡ run.state time
+        → now.ended ≡ some overflowed
+        → now.trace ≡ []
+        → Explains source run time seen
+    explains_overflow time same has_ended no_trace =
+        subst (λ state. IsAlike source.config state (usage source.config run time) seen) same
+          (transport
+              (λ i.
+                Shows (halted (aborted stack_overflow) [])
+                  (ended_as now overflowed seen.status has_ended looks.status i)
+                  ((sym no_trace ∙ looks.trace) i))
+              has_aborted,
+            tt, omega only, omega only)
+
+  mod _ {may_hang : HangingCalls} (run : FairRun host may_hang) where
+    abbrev BootsUntil : (end : ℕ) → Type 0
+    BootsUntil end = (time : ℕ) → time ≤ end → IsStillBooting (run.state time)
+
+    abbrev StopsBooting : Type 0
+    StopsBooting = (end : ℕ) × BootsUntil end × IsPast (run.state (suc end))
+
+    boots_longer :
+        (end : ℕ) → BootsUntil end → IsStillBooting (run.state (suc end)) → BootsUntil (suc end)
+    boots_longer end earlier still time is_early =
+        by_test (leb time end) (λ holds. earlier time (grind_qf only holds))
+          λ fails.
+            let same : suc end ≡ time = grind_qf only (fails, is_early) in
+            subst (λ it. IsStillBooting (run.state it)) same still
+
+    abbrev HasTurnAt : (time : ℕ) → Type 0
+    HasTurnAt time =
+        is_some (run.state time).ended
+          || any (is_advance_of 0) (run.labels time)
+          || may_stay may_hang ((run.state time).tasks 0)
+        ≡ true
+
+    abbrev StopsFrom : Bound (Outcome host) → Type 0
+    StopsFrom bound =
+        (time : ℕ) → BootsUntil time → IsBooting boot (run.state time) bound → StopsBooting
+
+    waits_for_turn : (bound : Bound (Outcome host))
+        → ((smaller : Bound (Outcome host))
+            → IsUnder (Outcome host) smaller bound
+            → StopsFrom smaller)
+        → (turn : ℕ) → HasTurnAt turn
+        → (gap time : ℕ) → time ≤ turn
+        → turn < time + gap
+        → BootsUntil time
+        → IsBooting boot (run.state time) bound
+        → StopsBooting
+    waits_for_turn _ _ _ _ zero _ is_later is_near _ _ = absurd (omega only (is_later, is_near))
+    waits_for_turn bound closer turn has_turn (suc gap) time is_later is_near earlier booting =
+        elim (crosses (run.steps time) bound booting) [
+          | is_past it ↦ (time, earlier, it)
+          | comes_closer smaller under still ↦
+              closer smaller under (suc time) (boots_longer time earlier (smaller, still)) still
+          | stands no_advance still ↦
+              by_test (eqb turn time)
+                (λ is_now.
+                  let same : turn ≡ time = grind_qf only is_now in
+                  let now = run.state time in
+                  absurd (
+                    grind_qf only (subst HasTurnAt same has_turn, no_advance,
+                      ap is_some booting.is_early.is_running,
+                      (main_is_busy boot now bound booting (now.tasks 0) booting.is_preparing).2
+                        may_hang)))
+                λ not_yet.
+                  waits_for_turn bound closer turn has_turn gap (suc time)
+                    (grind_qf only (not_yet, is_later)) (omega only is_near)
+                    (boots_longer time earlier (bound, still)) still
+        ]
+
+    stops_from :
+        {rank : Rank (Outcome host)} → IsAccessible (IsLower (Outcome host)) rank → StopsFrom rank.1
+    stops_from {rank} (accessible lower) time =
+        let (turn, is_later, has_turn) = run.to_threads 0 time in
+        waits_for_turn rank.1
+          (λ smaller under. stops_from (lower (rank.0, smaller) (inr (refl, under)))) turn has_turn
+          (suc (turn - time)) time is_later (omega only is_later)
+
+    -- The same run, but waiting at `origin` while this one boots.
+    mod _ (end : ℕ) (origin : Process processor) (labels : List Label)
+        (steps : ProcessSteps host origin labels (run.state (suc end))) where
+      abbrev state_if : (is_early : Bool) (time : ℕ) → Process processor
+      state_if is_early time = cond is_early origin (run.state time)
+
+      abbrev labels_if : (is_early stays_early : Bool) (time : ℕ) → List Label
+      labels_if is_early stays_early time =
+          cond stays_early [] (cond is_early labels (run.labels time))
+
+      later_steps : (time : ℕ) (a b : Bool)
+          → leb time end ≡ a
+          → leb (suc time) end ≡ b
+          → ProcessSteps host (state_if a time) (labels_if a b time) (state_if b (suc time))
+      later_steps _ true true _ _ = stays
+      later_steps time true false now next =
+          let same : end ≡ time = grind_qf only (now, next) in
+          subst (λ it. ProcessSteps host origin labels (run.state (suc it))) same steps
+      later_steps _ false true now next = absurd (grind_qf only (now, next))
+      later_steps time false false _ _ = run.steps time
+
+      stays_fair : (test : Process processor → List Label → Bool)
+          → ((now : ℕ)
+              → (later : ℕ) × now ≤ later × (test (run.state later) (run.labels later) ≡ true))
+          → (now : ℕ)
+          → (later : ℕ) × now ≤ later
+            × (test
+                  (state_if (leb later end) later)
+                  (labels_if (leb later end) (leb (suc later) end) later)
+                ≡ true)
+      stays_fair test is_fair now =
+          let (later, is_late, holds) = is_fair (suc end + now) in
+          let a : leb later end ≡ false = grind_qf only is_late in
+          let b : leb (suc later) end ≡ false = grind_qf only is_late in
+          (later, omega only is_late,
+            (λ i. test (state_if (a i) later) (labels_if (a i) (b i) later)) ∙ holds)
+
+      abbrev later_run : FairRun host may_hang
+      later_run = record {
+        state = λ time. state_if (leb time end) time;
+        labels = λ time. labels_if (leb time end) (leb (suc time) end) time;
+        steps = λ time. later_steps time _ _ refl refl;
+        to_threads = λ id.
+            stays_fair
+              (λ now taken.
+                is_some now.ended
+                || any (is_advance_of id) taken
+                || may_stay may_hang (now.tasks id))
+              (run.to_threads id);
+        to_stores = λ id.
+            stays_fair
+              (λ now taken.
+                is_some now.ended
+                || any (is_landing_of id) taken
+                || eqb (length (now.memory.buffers id)) 0)
+              (run.to_stores id);
+      }
+
+    mod _ (source : Source) (behavior : Behavior)
+        (looks : (time : ℕ) → LooksLike (run.state time) (behavior time)) (end : ℕ)
+        (earlier : BootsUntil end) where
+      allows_begun : (origin : Process processor) (labels : List Label)
+          → HasBooted boot origin
+          → ProcessSteps host origin labels (run.state (suc end))
+          → FollowsSource host source origin
+          → Allows source may_hang behavior
+      allows_begun origin labels booted steps follows =
+          let is_early : leb 0 end ≡ true = grind_qf only tt in
+          let still_looks : (time : ℕ) (a : Bool)
+              → leb time end ≡ a
+              → LooksLike (cond a origin (run.state time)) (behavior time) =
+            λ time. elim [
+              | true ↦
+                  λ holds. looks_the_same (earlier time (grind_qf only holds)) booted (looks time)
+              | false ↦ λ _. looks time
+            ] in
+          follows.is_allowed may_hang (later_run end origin labels steps) behavior
+            (ap (λ a. cond a origin (run.state 0)) is_early) λ time. still_looks time _ refl
+
+      stays_failed :
+          (run.state (suc end)).ended ≡ some overflowed
+          → (more : ℕ) → run.state (suc end) ≡ run.state (suc end + more)
+      stays_failed _ zero = let same : suc end ≡ suc end + 0 = omega only in ap run.state same
+      stays_failed has_ended (suc more) =
+          let so_far = stays_failed has_ended more in
+          let same : suc (suc end + more) ≡ suc end + suc more = omega only in
+          so_far
+          ∙ stays_ended (run.steps (suc end + more)) (sym (λ i. (so_far i).ended) ∙ has_ended)
+          ∙ ap run.state same
+
+      -- MIR waits in its first state, and then finds no room for `main`'s frame.
+      explains_failure : (statics : Memory)
+          → StartsIn source (first_state source statics)
+          → (run.state (suc end)).ended ≡ some overflowed
+          → (run.state (suc end)).trace ≡ []
+          → Explanation source may_hang behavior
+      explains_failure statics starts has_ended no_trace =
+          let stretch = (overflows_at_once source statics (λ _. ⊥) λ _. 0).2 in
+          let mir = run_along stretch in
+          let (last, is_settled) = settles stretch in
+          let clock_if = λ (is_early : Bool) (time : ℕ). cond is_early 0 (suc last + time) in
+          let explains : (time : ℕ) (a : Bool)
+              → leb time end ≡ a
+              → Explains source mir (clock_if a time) (behavior time) =
+            λ time. elim [
+              | true ↦ λ holds.
+                  let (bound, booting) = earlier time (grind_qf only holds) in
+                  explains_booting source mir (looks time) statics bound refl booting
+              | false ↦ λ fails.
+                  let is_late : suc end + (time - suc end) ≡ time = grind_qf only fails in
+                  let same = stays_failed has_ended (time - suc end) ∙ ap run.state is_late in
+                  explains_overflow source mir (looks time) (suc last + time)
+                    (is_settled (suc last + time) (omega only)).0
+                    (sym (λ j. (same j).ended) ∙ has_ended) (sym (λ j. (same j).trace) ∙ no_trace)
+            ] in
+          record {
+            run = mir;
+            starts = starts;
+            is_fair = record {
+              to_threads = λ id now. (suc last + now, omega only,
+                  λ can. absurd (false≢true (
+                      ap (λ state. is_runnable (in_calls may_hang) state id)
+                        (is_settled (suc last + now) (omega only)).0
+                      ∙ can)));
+              to_writes = λ _. (suc last, λ time is_late. ap (all _) (is_settled time is_late).1);
+            };
+            clock = λ time. clock_if (leb time end) time;
+            never_goes_back = λ _. grind_qf only tt;
+            never_stops = λ target. (suc end + target, grind_qf only tt);
+            explains = λ time. explains time _ refl;
+          }
+
+mod _ {processor : Processor} {host : Host processor} {source : Source}
+    {layouts : Layouts host source} (first : Process processor) (it : IsStart host layouts first)
+    (from_boot : (now : Process processor)
+      → HasBooted (can_boot it) now
+      → FollowsSource host source now) where
+  abbrev boot : MayBoot host
+  boot = can_boot it
+
+  starts_booting : IsBooting boot first (bound_of boot it.prepares)
+  starts_booting = record {
+    given = none;
+    is_early = record {
+      one_task = it.is_new.one_task;
+      no_others = it.is_new.no_others;
+      no_other_stores = it.is_new.no_other_stores;
+      has_stack = it.has_no_stack;
+      has_pages = λ _ never. absurd (false≢true never);
+      no_trace = it.is_new.no_trace;
+      is_running = it.is_new.is_running;
+      asks_nothing = it.is_new.asks_nothing;
+      same_ledger = refl;
+    };
+    pages_are_apart = λ _ never. absurd (grind_qf only never);
+    view = first.memory.ram;
+    is_seen = ap (λ buffer. through buffer first.memory.ram) it.no_stores;
+    has_code = (it.has_bytes, it.has_code);
+    stores_fit = λ address never. absurd (false≢true
+          (ap (any λ (old : Store). is_some (old.patch address)) (sym it.no_stores) ∙ never));
+    is_preparing =
+        transport
+          (λ i.
+            IsPreparing boot none first.is_set_up (first.memory.buffers 0) first.memory.ram
+              (first.stable 0) (bound_of boot it.prepares) (sym it.is_ready i))
+          (it.prepares, refl);
+  }
+
+  always : (Holds : Process processor → Type 0)
+      → ((now : Process processor) (bound : Bound (Outcome host))
+          → IsBooting boot now bound
+          → Holds now)
+      → ((origin : Process processor)
+          → FollowsSource host source origin
+          → (labels : List Label) (now : Process processor) → ProcessSteps host origin labels now
+          → now.ended ≡ none
+          → Holds now)
+      → (labels : List Label) (now : Process processor) → ProcessSteps host first labels now
+      → now.ended ≡ none
+      → Holds now
+  always _ while_booting afterward _ now path is_alive = elim (crosses boot path _ starts_booting) [
+    | is_past (has_begun origin labels booted steps) ↦
+        afterward origin (from_boot origin booted) labels now steps is_alive
+    | is_past (has_failed has_ended _) ↦ absurd (none-ne-some _ (sym is_alive ∙ has_ended))
+    | comes_closer bound _ booting ↦ while_booting now bound booting
+    | stands _ booting ↦ while_booting now _ booting
+  ]
+
+  pub follows_from_start : FollowsSource host source first
+  follows_from_start = record {
+    is_sound =
+        always (λ now. (id : ThreadId) → IsSound host now id) (booting_is_sound boot)
+          λ _ follows. follows.is_sound;
+    is_needed =
+        always (λ now. (id : ThreadId) → AsksOnly (IsNeeded source) (now.tasks id))
+          (λ now bound booting. asks_for_needs boot now bound booting source)
+          λ _ follows. follows.is_needed;
+    is_explained = λ _ now path seen looks.
+        let stretch = (overflows_at_once source it.statics (λ _. ⊥) λ _. 0).2 in
+        let mir = run_along stretch in
+        let starts : StartsIn source (mir.state 0) =
+          (it.placement, ap (start source.main) it.is_initial) in
+        let early : (bound : Bound (Outcome host))
+            → IsBooting boot now bound
+            → IsShown source seen =
+          λ bound booting. (mir, 0, starts,
+            explains_booting boot source mir looks it.statics bound refl booting) in
+        elim (crosses boot path _ starts_booting) [
+          | is_past (has_begun origin labels booted steps) ↦
+              (from_boot origin booted).is_explained labels now steps seen looks
+          | is_past (has_failed has_ended no_trace) ↦
+              let (last, is_settled) = settles stretch in
+              (mir, suc last, starts,
+                explains_overflow boot source mir looks (suc last)
+                  (is_settled (suc last) (omega only)).0 has_ended no_trace)
+          | comes_closer _ _ booting ↦ early _ booting
+          | stands _ booting ↦ early _ booting
+        ];
+    is_allowed = λ _ run behavior is_first looks.
+        let bound = bound_of boot it.prepares in
+        let booting = subst (λ now. IsBooting boot now bound) (sym is_first) starts_booting in
+        let (end, earlier, past) =
+          stops_from boot run (ranks_are_well_founded (Outcome host) (false, bound)) 0
+            (elim [ zero ↦ λ _. (bound, booting) | suc _ ↦ λ never. absurd (omega only never) ])
+            booting in
+        elim past [
+          | has_begun origin labels booted steps ↦
+              allows_begun boot run source behavior looks end earlier origin labels booted steps
+                (from_boot origin booted)
+          | has_failed has_ended no_trace ↦
+              ∣ explains_failure boot run source behavior looks end earlier it.statics
+                (it.placement, ap (start source.main) it.is_initial) has_ended no_trace ∣₁
+        ];
+  }

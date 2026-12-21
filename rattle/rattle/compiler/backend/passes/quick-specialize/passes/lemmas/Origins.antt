@@ -1,0 +1,296 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each row that is kept comes from an old one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_passes.specs.Compacts use
+    Compacts, IsAtHand, Moves, is_kept, moved, new_c, rank, renumbered, select
+from Rattle.specializer_passes.specs.Lemmas.Copying use in_slice, item_of_slice
+from Rattle.specializer_passes.specs.Lemmas.Selecting use
+    by_cases, length-select, origin, origin-rank, rank-origin, rank_grows, rank_is_less, rank_mono,
+    selected
+from Rattle.specializer_rules.specs.Building use has_list
+from Rattle.specializer_rules.specs.Finished use mentions_in, operands_in
+from Rattle.specializer_rules.specs.Source use closes
+from RattleSpecializer.Code use
+    Instruction, Listing, Op, Other, Store, blank, reads_a, reads_b, slice
+from RattleSpecializer.Meaning use Written
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length, length-map
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub keeps_c : Op → Bool
+keeps_c Op.get = false
+keeps_c Op.set = false
+keeps_c Op.exit = false
+keeps_c op = not (closes op)
+
+pub record ComesFrom (store later : Store) (old new : Instruction) : Type 0 where
+  pub op : new.op ≡ old.op
+  pub ty : new.ty ≡ old.ty
+  pub folds : new.folds ≡ old.folds
+  pub c : keeps_c old.op ≡ true → new.c ≡ old.c
+  pub a : reads_a old.op ≡ false → new.a ≡ old.a
+  pub b : reads_b old.op ≡ false → new.b ≡ old.b
+  pub terms : (leaf : Other)
+      → old.op ≡ Op.other
+      → get_elem? store.others old.c ≡ some leaf
+      → mentions_in later new leaf ≡ mentions_in store old leaf
+  pub constants : (value : ℕ)
+      → IsIn value (operands_in later new)
+      → 2 ^ 31 ≤ value
+      → IsIn value (operands_in store old)
+
+same_slice : (a b : List ℕ) (count start : ℕ)
+    → ((index : ℕ) → start ≤ index → index < start + count → get_or a index 0 ≡ get_or b index 0)
+    → slice a start count ≡ slice b start count
+same_slice _ _ zero _ _ = refl
+same_slice a b (suc count) start each =
+    ap₂ (λ x rest. x ∷ rest) (each start omega omega)
+      (same_slice a b count (suc start) λ index p q. each index (omega p) (omega q))
+
+mod _ (store : Store) (old : Written) (rows : Listing) (lists : List ℕ) (new : Written)
+    (it : Compacts store old lists new) where
+  abbrev later : Store
+  later = record store { instructions = rows; lists = lists }
+
+  abbrev anew : ℕ → ℕ
+  anew = renumbered store old.listing it.plan
+
+  abbrev moving : Instruction → Instruction
+  moving = moved store old.listing it.plan
+
+  large_is_old : (was value : ℕ) → value ≡ anew was → 2 ^ 31 ≤ value → value ≡ was
+  large_is_old was value same large =
+      by_cases (ltb was (2 ^ 31))
+        (λ p.
+          let test = is_kept store old.listing it.plan in
+          let number : value ≡ rank test was = same ∙ rw p in
+          absurd (grind_qf only (number, large, p, rank_is_less test was)))
+        λ p. same ∙ rw p
+
+  same_c : (kind : Op) (c : ℕ) → keeps_c kind ≡ true → new_c store old.listing it.plan kind c ≡ c
+  same_c Op.get _ never = absurd (false≢true never)
+  same_c Op.set _ never = absurd (false≢true never)
+  same_c Op.exit _ never = absurd (false≢true never)
+  same_c Op.end_storage _ never = absurd (false≢true never)
+  same_c Op.end_block _ never = absurd (false≢true never)
+  same_c Op.end_loop _ never = absurd (false≢true never)
+  same_c Op.case _ never = absurd (false≢true never)
+  same_c Op.end_switch _ never = absurd (false≢true never)
+  same_c _ _ _ = refl
+
+  from_fields : (a b value : ℕ) (first second : Bool)
+      → 2 ^ 31 ≤ value
+      → IsIn value
+          (cond first [ cond first (anew a) a ] [] ++ cond second [ cond second (anew b) b ] [])
+      → IsIn value (cond first [ a ] [] ++ cond second [ b ] [])
+  from_fields a _ value true _ large (inl p) = inl (large_is_old a value p large)
+  from_fields _ b value true true large (inr (inl p)) = inr (inl (large_is_old b value p large))
+  from_fields _ _ _ true true _ (inr (inr never)) = absurd never
+  from_fields _ _ _ true false _ (inr never) = absurd never
+  from_fields _ b value false true large (inl p) = inl (large_is_old b value p large)
+  from_fields _ _ _ false true _ (inr never) = absurd never
+  from_fields _ _ _ false false _ never = absurd never
+
+  mod _ (here : ℕ) (row : Instruction) (value : ℕ) (large : 2 ^ 31 ≤ value) where
+    from_list : (kind : Op)
+        → Moves store old.listing it.plan lists here (record row { op = kind })
+        → has_list kind ≡ true
+        → IsIn value (slice lists row.a row.b)
+        → IsIn value (slice store.lists row.a row.b)
+    from_list _ moves has listed =
+        let (index, low, high, same) = item_of_slice lists row.b row.a value listed in
+        let was = large_is_old _ value (same ∙ (moves.listed has index low high).1) large in
+        rw was (in_slice store.lists row.b row.a index low high)
+
+    by_kind : (kind : Op)
+        → Moves store old.listing it.plan lists here (record row { op = kind })
+        → IsIn value (operands_in later (moving (record row { op = kind })))
+        → IsIn value (operands_in store (record row { op = kind }))
+    by_kind Op.construct moves = from_list Op.construct moves refl
+    by_kind Op.call moves = from_list Op.call moves refl
+    by_kind Op.other moves = from_list Op.other moves refl
+    by_kind kind _ = from_fields row.a row.b value (reads_a kind) (reads_b kind) large
+
+  abbrev stays : ℕ → Bool
+  stays = is_kept store old.listing it.plan
+
+  -- The old position of a new row.
+  abbrev pub source_of : (position : ℕ) → ℕ
+  source_of = origin stays (length old.listing)
+
+  abbrev old_row : (position : ℕ) → Instruction
+  old_row position = get_or old.listing (source_of position) blank
+
+  abbrev new_row : (position : ℕ) → Instruction
+  new_row position = get_or new.listing position blank
+
+  mod _ (position : ℕ) (inside : position < length new.listing) where
+    found :
+        (stays (source_of position) ≡ true)
+        × source_of position < length old.listing
+        × (rank stays (source_of position) ≡ position)
+    found =
+        let size = length old.listing in
+        rank-origin stays size position (
+          omega (inside, ap length it.listing,
+            length-map (select stays size) λ n. moving (get_or old.listing n blank),
+            length-select stays size))
+
+    is_moved : new_row position ≡ moving (old_row position)
+    is_moved =
+        ap₂ (λ l n. get_or l n blank) it.listing (sym found.2)
+        ∙ selected stays (λ n. moving (get_or old.listing n blank)) blank (length old.listing) _
+            found.0 found.1
+
+    moves : Moves store old.listing it.plan lists (source_of position) (old_row position)
+    moves = (it.each _ found.1).moves found.0
+
+    pub source_inside : source_of position < length old.listing
+    source_inside = found.1
+
+    pub source_grows : (earlier : ℕ) → earlier < position → source_of earlier < source_of position
+    source_grows earlier order =
+        let size = length old.listing in
+        let back =
+          (rank-origin stays size earlier
+            (omega (order, found.2, rank_grows stays _ size found.0 found.1))).2 in
+        by_cases (ltb (source_of earlier) (source_of position)) (λ p. grind_qf only p)
+          λ p. absurd (
+            omega (rank_mono stays (source_of earlier) (source_of position) (grind_qf only p), back,
+              found.2, order))
+
+    pub comes_from : ComesFrom store later (old_row position) (new_row position)
+    comes_from =
+        let row = old_row position in
+        subst (ComesFrom store later row) (sym is_moved) (record {
+          op = refl;
+          ty = refl;
+          folds = refl;
+          c = same_c row.op row.c;
+          a = λ p. rw p;
+          b = λ p. rw p;
+          terms = λ leaf kind has.
+              let start : (moving row).a + (moving row).b ≡ row.a + row.b = rw kind in
+              ap (λ n. slice lists n leaf.term_count) start
+              ∙ same_slice lists store.lists leaf.term_count (row.a + row.b)
+                  λ index. moves.terms leaf index kind has;
+          constants = λ value listed large.
+              by_kind (source_of position) row value large row.op moves listed;
+        })
+
+    -- An operand that is a position is the new number of the old operand.
+    abbrev pub IsMapped : (was now : ℕ) → Type 0
+    IsMapped was now = was < 2 ^ 31 → now < position × (source_of now ≡ was)
+
+    mapped : (was : ℕ)
+        → IsAtHand store old.listing it.plan (source_of position) was
+        → IsMapped was (anew was)
+    mapped was at_hand small =
+        let (early, used) = at_hand small in
+        let within : was < length old.listing = omega (early, found.1) in
+        let also : stays was ≡ true =
+          by_cases (closes (get_or old.listing was blank).op)
+            (λ p. absurd (true≢false (sym used ∙ (it.each was within).ends_unused p)))
+            λ p. rw p (grind_qf only used) in
+        let p : ltb was (2 ^ 31) ≡ true = grind_qf only small in
+        rw p (omega (rank_grows stays was _ also early, found.2),
+          origin-rank stays (length old.listing) was also within)
+
+    pub first_mapped :
+        reads_a (old_row position).op ≡ true → IsMapped (old_row position).a (new_row position).a
+    first_mapped p = rw (is_moved, p) (mapped _ (moves.first p))
+
+    pub second_mapped :
+        reads_b (old_row position).op ≡ true → IsMapped (old_row position).b (new_row position).b
+    second_mapped p = rw (is_moved, p) (mapped _ (moves.second p))
+
+    pub listed_mapped :
+        has_list (old_row position).op ≡ true
+        → (index : ℕ) → (old_row position).a ≤ index
+        → index < (old_row position).a + (old_row position).b
+        → IsMapped (get_or store.lists index 0) (get_or lists index 0)
+    listed_mapped has index low high =
+        let (at_hand, same) = moves.listed has index low high in rw same (mapped _ at_hand)
+
+    abbrev pub IsFrom : List ℕ → (value : ℕ) → Type 0
+    IsFrom operands value = (was : ℕ) × IsIn was operands × (was < 2 ^ 31) × (source_of value ≡ was)
+
+    mod _ (value : ℕ) (small : value < 2 ^ 31) where
+      back : (was : ℕ)
+          → IsAtHand store old.listing it.plan (source_of position) was
+          → value ≡ anew was
+          → (was < 2 ^ 31) × (source_of value ≡ was)
+      back was at_hand same =
+          by_cases (ltb was (2 ^ 31))
+            (λ p.
+              let early : was < 2 ^ 31 = grind_qf only p in
+              (early, ap source_of same ∙ (mapped was at_hand early).1))
+            λ p. let is : value ≡ was = same ∙ rw p in absurd (grind_qf only (is, p, small))
+
+      back_fields : (a b : ℕ) (first second : Bool)
+          → (first ≡ true → IsAtHand store old.listing it.plan (source_of position) a)
+          → (second ≡ true → IsAtHand store old.listing it.plan (source_of position) b)
+          → IsIn value
+              (cond first [ cond first (anew a) a ] [] ++ cond second [ cond second (anew b) b ] [])
+          → IsFrom (cond first [ a ] [] ++ cond second [ b ] []) value
+      back_fields a _ true _ p _ (inl is) = let (q, r) = back a (p refl) is in (a, inl refl, q, r)
+      back_fields _ b true true _ p (inr (inl is)) =
+          let (q, r) = back b (p refl) is in (b, inr (inl refl), q, r)
+      back_fields _ _ true true _ _ (inr (inr never)) = absurd never
+      back_fields _ _ true false _ _ (inr never) = absurd never
+      back_fields _ b false true _ p (inl is) =
+          let (q, r) = back b (p refl) is in (b, inl refl, q, r)
+      back_fields _ _ false true _ _ (inr never) = absurd never
+      back_fields _ _ false false _ _ never = absurd never
+
+      back_list : (row : Instruction) (kind : Op)
+          → Moves store old.listing it.plan lists (source_of position) (record row { op = kind })
+          → has_list kind ≡ true
+          → IsIn value (slice lists row.a row.b)
+          → IsFrom (slice store.lists row.a row.b) value
+      back_list row _ own has listed =
+          let (index, low, high, same) = item_of_slice lists row.b row.a value listed in
+          let (at_hand, is) = own.listed has index low high in
+          let (q, r) = back _ at_hand (same ∙ is) in
+          (_, in_slice store.lists row.b row.a index low high, q, r)
+
+      back_by_kind : (row : Instruction) (kind : Op)
+          → Moves store old.listing it.plan lists (source_of position) (record row { op = kind })
+          → IsIn value (operands_in later (moving (record row { op = kind })))
+          → IsFrom (operands_in store (record row { op = kind })) value
+      back_by_kind row Op.construct own = back_list row Op.construct own refl
+      back_by_kind row Op.call own = back_list row Op.call own refl
+      back_by_kind row Op.other own = back_list row Op.other own refl
+      back_by_kind row kind own =
+          back_fields row.a row.b (reads_a kind) (reads_b kind) own.first own.second
+
+      pub operand_mapped :
+          IsIn value (operands_in later (new_row position))
+          → IsFrom (operands_in store (old_row position)) value
+      operand_mapped listed =
+          back_by_kind (old_row position) (old_row position).op moves
+            (subst (λ row. IsIn value (operands_in later row)) is_moved listed)
+
+    pub first_came :
+        reads_a (old_row position).op ≡ true
+        → (new_row position).a < 2 ^ 31
+        → ((old_row position).a < 2 ^ 31) × (source_of (new_row position).a ≡ (old_row position).a)
+    first_came p small = back _ small _ (moves.first p) (rw (is_moved, p) refl)
+
+    pub block_mapped :
+        (old_row position).op ≡ Op.end_block
+        → ((old_row position).c < length old.listing)
+          × ((get_or old.listing (old_row position).c blank).op ≡ Op.block)
+        → source_of (new_row position).c ≡ (old_row position).c
+    block_mapped ends (within, is_block) =
+        let start = (old_row position).c in
+        let kept : stays start ≡ true = rw is_block (rw ends at found.0) in
+        rw (is_moved, ends) (origin-rank stays (length old.listing) start kept within)

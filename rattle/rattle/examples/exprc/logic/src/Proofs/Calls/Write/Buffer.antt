@@ -1,0 +1,76 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel finds the bytes that the program asks it to write.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleX86Thread.Instructions use AsksToWrite
+from RattleX86Thread.Setup use Setup
+from RattleX86Thread.Thread use Shows
+from X86.Base.Address use Contents, PAddr
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use List, Option, [], false, refl, some, true, ◌∷◌, ◌≡◌
+from X86.State.Regs use Gpr, eqGpr
+from X86.State.Translation use AccessKind
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+from X86User.Linux.Mm.Pages use MmState-bufferMustFault, MmState-mustFault
+use X86User.Linux.State
+from X86User.Linux.State use State
+use X86User.Machine.AddressSpace
+from X86User.Machine.AddressSpace use Buffer, Buffer-accessible, Buffer-addresses, Buffer-loc
+from X86User.Machine.Interface use U64
+from native.Nat use add-zero
+from std.Path use sym, ◌∙◌
+
+abbrev pub source : (start : U64) (size : ℕ) → Buffer
+source start size = record { start = start; size = size; kind = AccessKind.read }
+
+mod _ (find : ℕ → Option PAddr) (memory : Contents) where
+  abbrev Finds : (first : ℕ) → List Byte → Type 0
+  Finds first text =
+      (index : ℕ) (byte : Byte)
+      → List.get? text index ≡ some byte
+      → (place : PAddr) × (find (first + index) ≡ some place) × (Table.get memory place ≡ byte)
+
+  finds_all : (text : List Byte) (first : ℕ)
+      → Finds first text
+      → let places = List.map find (List.range' first (List.length text)) in
+        (List.all places Option.isSome ≡ true)
+        × (List.map (Table.get memory) (List.filterMap (λ it. it) places) ≡ text)
+  finds_all [] _ _ = (refl, refl)
+  finds_all (byte ∷ rest) first finds =
+      let (_, found, value) = rw add-zero at (finds 0 byte refl) in
+      let (all, values) = finds_all rest (suc first) λ index it at.
+        let shift : suc first + index ≡ first + suc index = omega in
+        rw shift (finds (suc index) it at) in
+      rw found (all, rw (value, values))
+
+never_faults : (state : State) (start : U64) (size : ℕ)
+    → Buffer-accessible (source start size) (State.space state) ≡ true
+    → MmState-bufferMustFault state.mm (source start size) ≡ false
+unfolding MmState-bufferMustFault MmState-mustFault Buffer-accessible Buffer-addresses
+never_faults _ _ zero _ = refl
+never_faults _ _ (suc _) accessible = grind_qf accessible
+
+pub finds_text :
+    {setup : Setup} {memory : Contents} {bytes : ℕ → ℕ} {gpr : Table Gpr U64} {fd : U64}
+    {text : List Byte}
+    → Shows setup memory bytes
+    → AsksToWrite setup gpr bytes fd text
+    → let buffer = source (Table.get gpr Gpr.rsi) (List.length text) in
+      (MmState-bufferMustFault setup.kernel.mm buffer ≡ false)
+      × (Buffer-accessible buffer (State.space setup.kernel) ≡ true)
+      × (List.map (Table.get memory) (Buffer-loc buffer (State.space setup.kernel)) ≡ text)
+unfolding Buffer-accessible Buffer-addresses Buffer-loc
+finds_text {setup} {memory} {text} shows asks =
+    let (accessible, values) =
+      finds_all (AddressSpace.lookup (State.space setup.kernel) AccessKind.read) memory text _
+        λ index byte at.
+          let (readable, value) = asks.in_memory index byte at in
+          (_, setup.is_mapped AccessKind.read _ readable,
+            BitVec.ext _ _ (shows _ readable ∙ sym value)) in
+    (never_faults setup.kernel _ _ accessible, accessible, values)

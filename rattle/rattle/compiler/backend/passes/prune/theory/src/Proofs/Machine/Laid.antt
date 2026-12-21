@@ -1,0 +1,233 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two first memories, while the statics are added one at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use address_space
+from RattleLanguage.Value use BlockId
+from RattleLists.Elements use front_or_end, still_at
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, has_address, holds_static, is_clear_of, static
+from RattleMemory.Proofs.Memory use is_clear
+from RattleMirOptimizer.Proofs.Lists use snoc_length
+from RattlePruning.Proofs.Live use Every, LiveBytes, Scene, Unseen, Visible, hidden, old
+from RattlePruning.Proofs.Machine.Restoring use clear_if, passes_at
+from RattlePruning.Proofs.Options use every_both, every_cons, no_element
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub lacks : StaticId → Memory → Bool
+lacks id = all λ block. not (holds_static id block)
+
+passes_if : (test : Block → Bool) (memory : Memory)
+    → ((id : ℕ) (block : Block) → get_elem? memory id ≡ some block → test block ≡ true)
+    → all test memory ≡ true
+passes_if _ [] _ = refl
+passes_if test (first ∷ rest) each =
+    let later = passes_if test rest λ id. each (suc id) in λ i. each 0 first refl i && later i
+
+pub lacks-snoc : (id : StaticId) (memory : Memory) (block : Block)
+    → lacks id (memory ++ [ block ]) ≡ lacks id memory && not (holds_static id block)
+lacks-snoc _ [] _ = grind_qf
+lacks-snoc id (_ ∷ rest) block = grind_qf only (lacks-snoc id rest block)
+
+mod _ (scene : Scene) where
+  abbrev Has : Memory → BlockId → Block → Type 0
+  Has memory id block = get_elem? memory id ≡ some block
+
+  pub record Laid (new was : Memory) : Type 0 where
+    pub same_length : length new ≡ length was
+    pub same_statics : (id : StaticId) → lacks id new ≡ lacks id was
+    pub blocks : Every (λ (block : Block). LiveBytes scene block.contents) new
+    pub same : (id : BlockId) → Visible scene id → get_elem? was id ≡ get_elem? new id
+    pub unseen : (id : BlockId) (block : Block)
+        → hidden scene id ≡ true
+        → (Has new id block → Unseen scene block) × (Has was id block → Unseen scene block)
+
+  -- The old program has filled the hole up to `next`, and needs `more` of it.
+  pub record Holed (hole : Range) (next more : ℕ) (new was : Memory) : Type 0 where
+    pub at : BlockId
+    pub is_hidden : hidden scene at ≡ true
+    pub block : Block
+    pub found : Has new at block
+    pub takes : (address : ℕ) → in_range hole address ≡ true → has_address block address ≡ true
+    pub is_possible : (0 < hole.start) × (end_of hole < address_space (old scene).target)
+    pub has_room : (hole.start ≤ next) × (next + more ≤ end_of hole)
+    pub apart : (id : BlockId) (other : Block) (address : ℕ)
+        → Visible scene id
+        → Has new id other
+        → in_range hole address ≡ true
+        → has_address other address ≡ false
+    pub within : (id : BlockId) (other : Block) (address : ℕ)
+        → hidden scene id ≡ true
+        → Has was id other
+        → has_address other address ≡ true
+        → (hole.start ≤ address) × (address < next)
+
+  by_kind : {P : Type 0} (id : BlockId) → (Visible scene id → P) → (hidden scene id ≡ true → P) → P
+  by_kind {P} id visible stored = by_test _ refl
+    where
+      by_test : (test : Bool) → hidden scene id ≡ test → P
+      by_test false is = visible is
+      by_test true is = stored is
+
+  not_both : {id : BlockId} → Visible scene id → ¬ (hidden scene id ≡ true)
+  not_both visible is = false≢true (sym visible ∙ is)
+
+  is_false : (test : Bool) → ¬ (test ≡ true) → test ≡ false
+  is_false false _ = refl
+  is_false true never = absurd (never refl)
+
+  mod _ {new was : Memory} (laid : Laid new was) where
+    same_end : (a b : Block) (id : BlockId)
+        → (id ≡ length new → b ≡ a)
+        → get_elem? was id ≡ get_elem? new id
+        → get_elem? (was ++ [ b ]) id ≡ get_elem? (new ++ [ a ]) id
+    same_end a b = ends new was laid.same_length
+      where
+        ends : (xs ys : Memory)
+            → length xs ≡ length ys
+            → (id : ℕ) → (id ≡ length xs → b ≡ a)
+            → get_elem? ys id ≡ get_elem? xs id
+            → get_elem? (ys ++ [ b ]) id ≡ get_elem? (xs ++ [ a ]) id
+        ends [] [] _ zero last _ = ap some (last refl)
+        ends [] [] _ (suc _) _ _ = refl
+        ends [] (_ ∷ _) never _ _ _ = absurd (omega only never)
+        ends (_ ∷ _) [] never _ _ _ = absurd (omega only never)
+        ends (_ ∷ _) (_ ∷ _) _ zero _ same = same
+        ends (_ ∷ xs) (_ ∷ ys) lengths (suc id) last same =
+            ends xs ys (omega only lengths) id (λ is. last (ap suc is)) same
+
+    pub lays : (a b : Block)
+        → a.kind ≡ b.kind
+        → LiveBytes scene a.contents
+        → (Visible scene (length new) → b ≡ a)
+        → (hidden scene (length new) ≡ true → Unseen scene a × Unseen scene b)
+        → Laid (new ++ [ a ]) (was ++ [ b ])
+    lays a b kinds live visible stored = record {
+      same_length = snoc_length new a ∙ ap suc laid.same_length ∙ sym (snoc_length was b);
+      same_statics = λ id.
+          lacks-snoc id new a
+          ∙ (λ i. laid.same_statics id i && not (holds_static id (record a { kind = kinds i })))
+          ∙ sym (lacks-snoc id was b);
+      blocks = every_both new [ a ] laid.blocks (every_cons live no_element);
+      same = λ id is.
+          same_end a b id (λ last. visible (subst (Visible scene) last is)) (laid.same id is);
+      unseen = λ id block is.
+          (λ found. elim (front_or_end new a id found) [
+            | inl earlier ↦ (laid.unseen id block is).0 earlier
+            | inr (last, same) ↦ subst (Unseen scene) same (stored (rw last at is)).0
+          ],
+            λ found. elim (front_or_end was b id found) [
+              | inl earlier ↦ (laid.unseen id block is).1 earlier
+              | inr (last, same) ↦
+                  subst (Unseen scene) same (stored (rw (last ∙ sym laid.same_length) at is)).1
+            ]);
+    }
+
+    -- What is clear of the new blocks is clear of the old ones.
+    pub clear_of_old : (range : Range)
+        → ((id : BlockId) (block : Block) (address : ℕ)
+            → hidden scene id ≡ true
+            → Has was id block
+            → in_range range address ≡ true
+            → has_address block address ≡ false)
+        → ((id : BlockId) (block : Block)
+            → Visible scene id
+            → Has new id block
+            → is_clear_of range block ≡ true)
+        → all (is_clear_of range) was ≡ true
+    clear_of_old range stored visible = passes_if _ was λ id block found.
+        by_kind id (λ is. visible id block is (sym (laid.same id is) ∙ found))
+          λ is. clear_if range block λ address. stored id block address is found
+
+    mod _ {hole : Range} {next more : ℕ} (holed : Holed hole next more new was) where
+      pub clear_of_both :
+          (range : Range) → all (is_clear_of range) new ≡ true → all (is_clear_of range) was ≡ true
+      clear_of_both range clear =
+          clear_of_old range
+            (λ id block address is found within. is_false _ λ has.
+              let inside = holed.within id block address is found has in
+              false≢true (
+                sym (
+                  is_clear range holed.block address
+                    (passes_at _ new holed.at holed.block clear holed.found) within)
+                ∙ holed.takes address (grind_qf only (inside, holed.has_room))))
+            λ id block _ found. passes_at _ new id block clear found
+
+      pub clear_of_filled : (range : Range)
+          → next ≤ range.start
+          → end_of range ≤ next + more
+          → all (is_clear_of range) was ≡ true
+      clear_of_filled range after before =
+          clear_of_old range
+            (λ id block address is found within.
+              is_false _
+                λ has. grind_qf only (holed.within id block address is found has, within, after))
+            λ id block is found. clear_if range block λ address within.
+              holed.apart id block address is found
+                (grind_qf only (within, after, before, holed.has_room))
+
+      -- Both get a block that is clear of the hole.
+      pub still_holed : (a : Block)
+          → Visible scene (length new)
+          → all (is_clear_of a.addresses) new ≡ true
+          → Holed hole next more (new ++ [ a ]) (was ++ [ a ])
+      still_holed a visible clear = record {
+        at = holed.at;
+        is_hidden = holed.is_hidden;
+        block = holed.block;
+        found = still_at new [ a ] holed.at holed.found;
+        takes = holed.takes;
+        is_possible = holed.is_possible;
+        has_room = holed.has_room;
+        apart = λ id other address is found inside. elim (front_or_end new a id found) [
+          | inl earlier ↦ holed.apart id other address is earlier inside
+          | inr (_, same) ↦ is_false _ λ has.
+              let own : has_address a address ≡ true = rw same has in
+              false≢true (
+                sym (
+                  is_clear a.addresses holed.block address
+                    (passes_at _ new holed.at holed.block clear holed.found) (grind_qf only own))
+                ∙ holed.takes address inside)
+        ];
+        within = λ id other address is found has. elim (front_or_end was a id found) [
+          | inl earlier ↦ holed.within id other address is earlier has
+          | inr (last, _) ↦ absurd (not_both visible (rw (last ∙ sym laid.same_length) at is))
+        ];
+      }
+
+      -- The old block goes into the hole.
+      pub fills : (a b : Block) (less : ℕ)
+          → hidden scene (length new) ≡ true
+          → next ≤ b.addresses.start
+          → end_of b.addresses + less ≤ next + more
+          → Holed hole (end_of b.addresses) less (new ++ [ a ]) (was ++ [ b ])
+      fills a b _ stored after before = record {
+        at = holed.at;
+        is_hidden = holed.is_hidden;
+        block = holed.block;
+        found = still_at new [ a ] holed.at holed.found;
+        takes = holed.takes;
+        is_possible = holed.is_possible;
+        has_room = omega only (holed.has_room, after, before);
+        apart = λ id other address is found inside. elim (front_or_end new a id found) [
+          | inl earlier ↦ holed.apart id other address is earlier inside
+          | inr (last, _) ↦ absurd (not_both (rw last at is) stored)
+        ];
+        within = λ id other address is found has. elim (front_or_end was b id found) [
+          | inl earlier ↦ omega only (holed.within id other address is earlier has, after)
+          | inr (_, same) ↦
+              let own : has_address b address ≡ true = rw same has in
+              grind_qf only (own, after, holed.has_room)
+        ];
+      }

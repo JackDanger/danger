@@ -1,0 +1,157 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operation that goes by the base register does what the one by the stack pointer does.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.machine.specs.Sizes use factor
+from Rattle.machine.types use Size
+from Rattle.o3_emission.specs.Lemmas.Single.Shifting use
+    IsOffFrame, ReadsOffFrame, WritesOffFrame, past_lower
+from Rattle.o3_emission.specs.Stances use
+    Both, IsRebased, RebasesAddress, RebasesSource, RebasesTarget, SameOr, base_register, sets_base
+from Rattle.x64.specs.Exec use Dst, Src, exec_op, meaning
+from Rattle.x64.specs.State use Core, address, rsp
+from Rattle.x64.types use Coding, Mem-Type as Mem, Op-Type as Op
+from Rattle.x64_layout_theory.specs.Agrees use ran_op
+from Rattle.x64_layout_theory.specs.Laid use Each
+from RattleIntegers.Integer use pos
+from RattleLemmas.Instructions use
+    address_of, mem, perform, read, read_all, to_mem, write, write_all
+from RattleLemmas.Proofs.Memory use update_same
+from RattleLemmas.Words use displace
+from std.Bool use false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, ap₂, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (base : ℕ) (registers : ℕ → ℕ) (has_base : registers rsp + base ≡ registers base_register)
+    (small : base < 2 ^ 32) where
+  same_address :
+      (old new : Mem) → RebasesAddress base old new → address registers new ≡ address registers old
+  same_address (Mem.Base _ (pos old)) (Mem.Base _ new) (is_rsp, is_base, lower) =
+      rw (is_rsp, is_base, ← has_base) (past_lower (registers rsp) base old new small lower)
+  same_address (Mem.Indexed _ index scale (pos old)) (Mem.Indexed _ _ _ new)
+        (is_rsp, is_base, (at, by), lower) =
+      let scaled = registers index.n * factor scale in
+      let regrouped : registers base_register + scaled ≡ registers rsp + scaled + base =
+        omega only has_base in
+      rw (at, by, is_rsp, is_base, regrouped)
+        (past_lower (registers rsp + scaled) base old new small lower)
+  same_address _ _ never = absurd never
+
+  same_write : (old new : Dst)
+      → SameOr base (RebasesTarget base) old new
+      → (core : Core) (value : ℕ) → write registers core new value ≡ write registers core old value
+  same_write _ _ (inl same) _ _ = rw same refl
+  same_write (to_mem old _) (to_mem new _) (inr (same, rebases)) _ _ =
+      rw (same, same_address old new rebases) refl
+  same_write _ _ (inr never) _ _ = absurd never
+
+  same_writes : (old new : List Dst)
+      → Both (SameOr base (RebasesTarget base)) old new
+      → write_all registers new ≡ write_all registers old
+  same_writes [] [] _ = refl
+  same_writes (old ∷ rest) (new ∷ more) (first, others) = fun_ext (elim [
+    | [] ↦ refl
+    | value ∷ values ↦
+        fun_ext λ core. rw (same_write old new first core value, same_writes rest more others) refl
+  ])
+  same_writes _ _ never = absurd never
+
+mod _ (base : ℕ) (core : Core) (has_base : core.gpr rsp + base ≡ core.gpr base_register)
+    (small : base < 2 ^ 32) where
+  same_read :
+      (old new : Src) → SameOr base (RebasesSource base) old new → read core new ≡ read core old
+  same_read _ _ (inl same) = rw same refl
+  same_read (mem old _) (mem new _) (inr (same, rebases)) =
+      rw (same, same_address base core.gpr has_base small old new rebases) refl
+  same_read (address_of old) (address_of new) (inr rebases) =
+      rw (same_address base core.gpr has_base small old new rebases) refl
+  same_read _ _ (inr never) = absurd never
+
+  same_reads : (old new : List Src)
+      → Both (SameOr base (RebasesSource base)) old new
+      → read_all core new ≡ read_all core old
+  same_reads [] [] _ = refl
+  same_reads (old ∷ rest) (new ∷ more) (first, others) =
+      rw (same_read old new first, same_reads rest more others) refl
+  same_reads _ _ never = absurd never
+
+  performs : (old new : Op) → IsRebased base old new → exec_op new core ≡ exec_op old core
+  unfolding perform
+  performs old new alike =
+      rw (same_reads _ _ alike.reads, alike.computes,
+          same_writes base core.gpr has_base small _ _ alike.writes)
+        refl
+
+  pub ran_rebased : (coding : Coding) (old new : Op)
+      → IsRebased base old new
+      → ran_op coding new core ≡ ran_op coding old core
+  ran_rebased Coding.Vex old new alike = performs old new alike
+  ran_rebased Coding.Plain old new alike = rw (performs old new alike) refl
+
+pub setting_sets : (base : ℕ) (coding : Coding) (own : Op) (core after : Core)
+    → sets_base base own ≡ true
+    → core.gpr rsp + base < 2 ^ 64
+    → ran_op coding own core ≡ some after
+    → after.gpr base_register ≡ core.gpr rsp + base
+unfolding perform meaning
+setting_sets base coding (Op.Lea Size.S64 to (Mem.Base from (pos distance))) core after sets small
+      ran =
+    let is_own : (to.n ≡ base_register) × (from.n ≡ rsp) × (distance ≡ base) = grind_qf only sets in
+    let by_coding : (it : Coding)
+        → ran_op it (Op.Lea Size.S64 to (Mem.Base from (pos distance))) core ≡ some after
+        → after.gpr to.n ≡ displace (core.gpr from.n) (pos distance) =
+      elim [
+        | Coding.Plain ↦ λ did.
+            ap (λ (it : Core). it.gpr to.n) (sym (some-injective _ _ did))
+            ∙ update_same core.gpr to.n _
+        | Coding.Vex ↦ λ did.
+            ap (λ (it : Core). it.gpr to.n) (sym (some-injective _ _ did))
+            ∙ update_same core.gpr to.n _
+      ] in
+    omega only (rw (is_own.0, is_own.1, is_own.2) at (by_coding coding ran), small)
+setting_sets _ _ _ _ _ never _ _ = absurd (false≢true never)
+
+-- ## Operations with no operand in the frame
+
+mod _ (base : ℕ) where
+  is_on_frame : (old new : Mem) → RebasesAddress base old new → ¬ IsOffFrame old
+  is_on_frame (Mem.Base _ (pos _)) (Mem.Base _ _) rebases other = other rebases.0
+  is_on_frame (Mem.Indexed _ _ _ (pos _)) (Mem.Indexed _ _ _ _) rebases other = other rebases.0
+  is_on_frame _ _ never _ = absurd never
+
+  source_stays : (old new : Src) → RebasesSource base old new → ¬ ReadsOffFrame old
+  source_stays (mem old _) (mem new _) rebases = is_on_frame old new rebases.1
+  source_stays (address_of old) (address_of new) rebases = is_on_frame old new rebases
+  source_stays _ _ never = absurd never
+
+  target_stays : (old new : Dst) → RebasesTarget base old new → ¬ WritesOffFrame old
+  target_stays (to_mem old _) (to_mem new _) rebases = is_on_frame old new rebases.1
+  target_stays _ _ never = absurd never
+
+  all_stay :
+      {A : Type 0} (IsOff : A → Type 0) (Rebases : A → A → Type 0)
+      (apart : (old new : A) → Rebases old new → ¬ IsOff old) (old new : List A)
+      → Each IsOff old
+      → Both (SameOr base Rebases) old new
+      → new ≡ old
+  all_stay _ _ _ [] [] _ _ = refl
+  all_stay IsOff Rebases apart (_ ∷ rest) (_ ∷ more) (_, offs) (inl same, others) =
+      ap₂ ◌∷◌ same (all_stay IsOff Rebases apart rest more offs others)
+  all_stay _ _ apart (old ∷ _) (new ∷ _) (off, _) (inr rebases, _) =
+      absurd (apart old new rebases off)
+  all_stay _ _ _ _ _ _ never = absurd never
+
+  pub rebased_is_same : (old new : Op)
+      → Each ReadsOffFrame (meaning old).reads × Each WritesOffFrame (meaning old).writes
+      → IsRebased base old new
+      → meaning new ≡ meaning old
+  rebased_is_same old new (reads_off, writes_off) alike =
+      let reads =
+        all_stay ReadsOffFrame (RebasesSource base) source_stays _ _ reads_off alike.reads in
+      let writes =
+        all_stay WritesOffFrame (RebasesTarget base) target_stays _ _ writes_off alike.writes in
+      λ i. record { reads = reads i; writes = writes i; run = alike.computes i }

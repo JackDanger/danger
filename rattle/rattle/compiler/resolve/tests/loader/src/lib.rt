@@ -1,0 +1,228 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Reads crates from disk, for the front end's benchmarks and tests.
+
+#![targets("x86_64-linux")]
+
+use base::{ItemId, SourceFile, Span};
+use expansion::{Conditions, Configuration, Tests, erase_in_file};
+use expecting::ExpectInItems;
+use pool::Pool;
+use resolve::{Interface, Resolved, Rounds, Source, resolve_crate, resolve_round};
+use std::collections::HashMap;
+use std::sync::Arc;
+use syntax::{Input, ItemKind, ParsedFile, parse_file};
+use traits::Impls;
+
+#[derive(Drop)]
+pub struct Crate {
+    name: String,
+    modules: Vec<(ItemId, String)>,
+}
+
+/// Each of the program's arguments after the first `skipped` is `NAME=FOLDER`, and depends on those
+/// before it. Gives the last crate, and the others' interfaces.
+#[unconfined]
+pub fn from_arguments(skipped: usize) -> Option<(Crate, Vec<Interface>)> {
+    let mut crates = Vec::new();
+    for argument in std::env::args().skip(skipped.saturating_add(1)) {
+        let (name, folder) = argument
+            .split_once("=")
+            .expect("an argument is NAME=FOLDER");
+        crates.push(Crate::from_folder(name, folder));
+    }
+
+    let last = crates.pop()?;
+    let (pool, mut interfaces) = (Pool::new(1), Vec::new());
+    for krate in &crates {
+        let interface = krate.interface(&pool, &interfaces);
+        interfaces.push(interface);
+    }
+    Some((last, interfaces))
+}
+
+/// Room for what a crate's macros write.
+pub fn macro_rounds() -> Vec<Rounds> {
+    Rounds::enough()
+}
+
+/// Gives each impl the witnesses of its supertraits and associated types.
+pub fn add_witnesses(resolved: &mut Resolved<'_>) -> Impls {
+    let impls = Impls::new(resolved.definitions.items());
+    for location in &resolved.locations {
+        let items = resolved.definitions.items_mut();
+        if matches!(items.get(location.id).kind(), types::ItemKind::Impl(_)) {
+            traits::add_witnesses(items, &impls, &mut types::Inference::new(), location.id);
+        }
+    }
+    impls
+}
+
+impl Crate {
+    #[unconfined]
+    fn from_folder(name: &str, folder: &str) -> Self {
+        let root = read(&format!("{folder}/lib.rt")).or(read(&format!("{folder}/main.rt")));
+
+        let mut modules = Vec::new();
+        load(
+            ItemId::root(name),
+            root.expect("the crate has a root"),
+            folder,
+            &mut modules,
+        );
+        Crate {
+            name: String::from(name),
+            modules,
+        }
+    }
+
+    /// A crate of one file.
+    pub fn from_text(name: &str, text: &str) -> Self {
+        let mut modules = Vec::new();
+        modules.push((ItemId::root(name), String::from(text)));
+        Crate {
+            name: String::from(name),
+            modules,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn text(&self, file: usize) -> &str {
+        self.modules
+            .get(file)
+            .expect("the crate has the file")
+            .1
+            .as_str()
+    }
+
+    pub fn line_count(&self) -> usize {
+        let mut count = 0;
+        for (_, text) in &self.modules {
+            count = text.lines().count().saturating_add(count);
+        }
+        count
+    }
+
+    pub fn parse(&self) -> Vec<Arc<ParsedFile>> {
+        let mut files = Vec::new();
+        for (_, text) in &self.modules {
+            files.push(parsed(text.as_str()));
+        }
+        files
+    }
+
+    /// `files` is what `parse` gave.
+    pub fn sources<'s>(&'s self, files: &'s [Arc<ParsedFile>]) -> Vec<Source<'s>> {
+        let mut sources = Vec::new();
+        for (module, _) in &self.modules {
+            let file = files.get(sources.len()).expect("each module has a file");
+            sources.push(Source::new(*module, file));
+        }
+        sources
+    }
+
+    /// It aborts if a header has an error or calls a macro.
+    #[unconfined]
+    pub fn resolve<'s>(
+        &self,
+        pool: &Pool,
+        sources: &[Source<'s>],
+        dependencies: &[Interface],
+    ) -> Resolved<'s> {
+        let resolved = resolve_crate(pool, self.name(), sources, dependencies);
+        for diagnostic in &resolved.errors {
+            let line = rest_of_line(self.text(diagnostic.file), diagnostic.span);
+            println!("{}: {line}", diagnostic.error.message());
+        }
+        assert!(resolved.errors.is_empty());
+        resolved
+    }
+
+    /// Here a header may call a macro, as core's do, and may have a number that stays uncomputed.
+    #[unconfined]
+    fn interface(&self, pool: &Pool, dependencies: &[Interface]) -> Interface {
+        let (files, rounds) = (self.parse(), macro_rounds());
+        let sources = self.sources(&files);
+
+        let mut resolved = resolve_round(
+            pool,
+            self.name(),
+            &sources,
+            dependencies,
+            Some(HashMap::new()),
+            &rounds,
+            Default::default(),
+        );
+        for diagnostic in &resolved.errors {
+            println!("{}: {}", self.name(), diagnostic.error.message());
+        }
+        assert!(resolved.errors.is_empty());
+
+        add_witnesses(&mut resolved);
+        Interface::new(&resolved.definitions, pool)
+    }
+}
+
+pub fn rest_of_line(text: &str, from: Span) -> &str {
+    let rest = text.get(from.start() as usize..).unwrap_or("");
+    rest.lines().next().unwrap_or("")
+}
+
+#[unconfined]
+fn read(path: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+#[unconfined]
+fn load(module: ItemId, text: String, folder: &str, modules: &mut Vec<(ItemId, String)>) {
+    let text = erased(text);
+    for name in &modules_in(&text) {
+        let inner = read(&format!("{folder}/{name}.rt")).expect("the module has a file");
+        load(
+            module.child(name),
+            inner,
+            &format!("{folder}/{name}"),
+            modules,
+        );
+    }
+    modules.push((module, text));
+}
+
+/// The module as a library build reads it, without its tests, the other panic setting's items or
+/// lint attributes.
+fn erased(text: String) -> String {
+    let configuration = Configuration::without_features(Tests::Erased);
+    let conditions = Conditions {
+        configuration: &configuration,
+        allows_any: false,
+    };
+    match erase_in_file(conditions, Input::source(text.as_str())) {
+        Ok(Some(file)) => file.text,
+        Ok(None) => text,
+        Err(_) => panic!("the module's conditions are well formed"),
+    }
+}
+
+fn modules_in(text: &str) -> Vec<String> {
+    let file = parse_file(text);
+    assert!(file.errors().is_empty());
+
+    let mut names = Vec::new();
+    let listed = file.items();
+    for index in 0..listed.len() {
+        if let ItemKind::Module { name, items: None } = listed.element(index).kind() {
+            names.push(String::from(name.as_str()));
+        }
+    }
+    names
+}
+
+pub fn parsed(text: &str) -> Arc<ParsedFile> {
+    let source = SourceFile::new(String::from(text)).ok();
+    Arc::new(syntax::parse_source(source.expect("the text is small")))
+}

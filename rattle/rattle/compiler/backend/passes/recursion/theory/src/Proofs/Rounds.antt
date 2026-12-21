@@ -1,0 +1,330 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each round of the loop stands for one call.
+
+from Prim.Native.Nat use suc, zero
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    Flow, aborting, after_iteration, and_then, check_result, exiting, goes_on, normally, or_fault,
+    prologue, returned_value, returning, run_body, run_function
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use call, for_frame, for_tables
+from RattleDenotation.Program use enter, tree_for
+from RattleDenotation.Tables use builds_tables
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use Body, loop, skip, type_overflow, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Copying.Guarded use
+    guarded_then_plain, reserving-bind, source_is, target_is
+from RattleMirOptimizer.Proofs.Refinement use
+    EndsRound, Round, drop_reserve, inline_call, refines_fault, refines_pure, refines_recursion
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Same
+from RattleRecursion.Proofs.Cutting use CutBody
+from RattleRecursion.Proofs.Owing use comes_to_return
+from RattleRecursion.Proofs.Setup use
+    Agree, Case, IsResult, Restarts, Stop, Stops, calls, flows, is_good, itself, resume, setting_of,
+    total, types
+from RattleRecursion.Turning use Scope, outermost
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use
+    bind-pure, bind_assoc, fault-bind, node-bind, node-root, pure-bind, root-node
+from RattleTrees.Tree use iterate, node, pure, root, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+faults_then : {A B : Type 0} (code : Code A) (next : A → Code B)
+    → root code ≡ fault
+    → (code >>= next) ≡ node fault
+faults_then code next p = (λ i. (sym (node-root code) ∙ ap node p) i >>= next) ∙ fault-bind next
+
+mod _ (c : Case) where
+  abbrev pub finish : Flow → Code Value
+  finish flow = or_fault (returned_value c.context c.f.result flow)
+
+  abbrev pub whole : Body → Locals → Code Value
+  whole body locals = run_body c.context (types c) body locals >>= finish
+
+  -- What the calls that are still open in the source do with a result.
+  abbrev pub Pays : (so_far : Value) (callers : Value → Code Value) → Type 0
+  Pays so_far callers =
+      (value : Value)
+      → IsResult c value
+      → (root (callers value) ≡ fault)
+        ⊎ ((last : Value) × (callers value ≡ pure last)
+            × IsResult c last
+            × (total c.join so_far value ≡ some last))
+
+  abbrev starting_with : {A : Type 0} → Concrete → Code A → Code A
+  starting_with result next = RattleDenotation.Denotation.reserving true for_frame (
+      RattleDenotation.Denotation.reserving (builds_tables c.f) for_tables
+        (or_fault (check_result c.context c.f result) >>= λ _. next))
+
+  starting_with-bind : {A B : Type 0} (result : Concrete) (code : Code A) (next : A → Code B)
+      → (starting_with result code >>= next) ≡ starting_with result (code >>= next)
+  starting_with-bind result code next =
+      reserving-bind true for_frame _ next
+      ∙ ap (RattleDenotation.Denotation.reserving true for_frame) (
+          reserving-bind (builds_tables c.f) _ _ next
+          ∙ ap (RattleDenotation.Denotation.reserving (builds_tables c.f) _) (bind_assoc _ _ next))
+
+  -- The function has already started with these generic arguments, so it doesn't abort.
+  entered : (values : List Value) (result : Concrete)
+      → enter c.source (call (itself c) values result)
+        ≡ starting_with result (run_function c.context c.f values)
+  entered values result =
+      let go = λ (context : Context).
+        cond (goes_on context c.f values result)
+          (or_fault (check_result context c.f result) >>= λ _. run_function context c.f values)
+          (aborting type_overflow) in
+      let around = prologue c.f in
+      (λ i. tree_for c.source (c.is_defined i) (call (itself c) values result))
+      ∙ ap around (
+          (λ i. or_fault (c.has_context i) >>= go)
+          ∙ pure-bind c.context go
+          ∙ ap
+              (λ (it : Bool).
+                cond it
+                  (or_fault (check_result c.context c.f result) >>= λ _.
+                    run_function c.context c.f values)
+                  (aborting type_overflow))
+              (goes _ c.starts))
+    where
+      goes : {a : Bool} (b : Bool) → a ≡ true → a || b ≡ true
+      goes _ p = grind_qf
+
+  pub runs_whole : (values : List Value)
+      → have_types c.context values c.f.parameters ≡ true
+      → run_function c.context c.f values ≡ whole c.f.body (get_elem? values)
+  runs_whole values p =
+      (λ i. or_fault (only_if (p i) (get_elem? values)) >>= whole c.f.body)
+      ∙ pure-bind (get_elem? values) (whole c.f.body)
+
+  runs_nothing : (values : List Value)
+      → have_types c.context values c.f.parameters ≡ false
+      → run_function c.context c.f values ≡ node fault
+  runs_nothing values p =
+      (λ i. or_fault (only_if (p i) (get_elem? values)) >>= whole c.f.body)
+      ∙ fault-bind (whole c.f.body)
+
+  skips_start : {A B : Type 0} {Q : A → B → Type 0} {t : Code A} {s : Code B} (result : Concrete)
+      → Refines (setting_of c.source) Q t s
+      → Refines (setting_of c.source) Q t (starting_with result s)
+  skips_start {Q} {t} {s} result h =
+      drop_reserve true for_frame refl
+        (drop_reserve (builds_tables c.f) _ refl (by_check (check_result c.context c.f result)))
+    where
+      by_check :
+          (it : Option (Unit {0})) → Refines (setting_of c.source) Q t (or_fault it >>= λ _. s)
+      by_check (some it) = source_is (pure-bind it λ _. s) h
+      by_check none = source_is (fault-bind λ _. s) refines_fault
+
+  record Entry (new : Locals) (source : Code Value) : Type 0 where
+    so_far : Value
+    values : List Value
+    callers : Value → Code Value
+    agree : Agree c so_far [] new (get_elem? values)
+    pays : Pays so_far callers
+    at :
+        (source ≡ (whole c.f.body (get_elem? values) >>= callers))
+        ⊎ ((result : Concrete) × (have_types c.context values c.f.parameters ≡ true)
+            × (source ≡ (enter c.source (call (itself c) values result) >>= callers)))
+
+  abbrev Done : Flow → Code Value → Type 0
+  Done flow rest =
+      (root rest ≡ fault)
+      ⊎ ((value : Value) × (flow ≡ returning value) × IsResult c value × (rest ≡ pure value))
+
+  abbrev Ends : Locals ⊎ Flow → Code Value → Type 0
+  Ends = EndsRound (setting_of c.source) Entry Done
+
+  abbrev top : Scope
+  top = outermost
+
+  abbrev after_loop : Flow → Code Value
+  after_loop flow = and_then (run_body c.context (types c) skip) flow >>= finish
+
+  finish-result : (value : Value) → IsResult c value → finish (returning value) ≡ pure value
+  finish-result value p = λ i. or_fault (only_if (p i) value)
+
+  at_last : (flow : Flow) (rest : Code Value)
+      → Done flow rest
+      → Refines (setting_of c.source) Same (after_loop flow) rest
+  at_last _ rest (inl p) = source_is (sym (node-root rest) ∙ ap node p) refines_fault
+  at_last _ _ (inr (value, is, typed, p)) =
+      target_is (ap after_loop is ∙ pure-bind (returning value) finish ∙ finish-result value typed)
+        (source_is p (refines_pure value value refl))
+
+  mod _ (so_far : Value) (callers : Value → Code Value) (pays : Pays so_far callers) where
+    abbrev rest_of : Stop → Code Value
+    rest_of stop = resume c stop >>= λ flow. finish flow >>= callers
+
+    -- What is left is handed on, unless it has to be run to its fault.
+    abbrev handing : Bool → Stop → Code (Code Value)
+    handing good stop = cond good (pure (rest_of stop)) (rest_of stop >>= λ last. pure (pure last))
+
+    handing-runs : (good : Bool) (stop : Stop) → (handing good stop >>= λ rest. rest) ≡ rest_of stop
+    handing-runs true stop = pure-bind (rest_of stop) λ rest. rest
+    handing-runs false stop =
+        bind_assoc (rest_of stop) (λ last. pure (pure last)) (λ rest. rest)
+        ∙ (λ i. rest_of stop >>= λ last. pure-bind (pure last) (λ rest. rest) i)
+        ∙ bind-pure (rest_of stop)
+
+    falls_off : (flow : Flow) → finish flow ≡ node fault → root (rest_of (flows flow)) ≡ fault
+    falls_off flow p =
+        ap root (pure-bind flow _ ∙ (λ i. p i >>= callers) ∙ fault-bind callers) ∙ root-node fault
+
+    pays_later :
+        {new : Locals} {values : List Value} {next : Value → Code Flow}
+        (it : Restarts c top so_far new values next)
+        → Pays it.later λ answer. next answer >>= λ flow. finish flow >>= callers
+    pays_later {next} it answer typed =
+        let regroup = sym (bind_assoc (next answer) finish callers) in
+        elim (comes_to_return c it.before answer typed it.owed (next answer)
+          (it.comes answer typed)) [
+            | inl p ↦ inl (
+                ap root (regroup ∙ faults_then (next answer >>= finish) callers p)
+                ∙ root-node fault)
+            | inr (value, p, also, amount) ↦
+                let is = regroup ∙ (λ i. p i >>= callers) ∙ pure-bind value callers in
+                elim (pays value also) [
+                  | inl q ↦ inl (ap root is ∙ q)
+                  | inr (last, q, r, s) ↦
+                      inr (last, is ∙ q, r, it.takes_over answer value typed also amount ∙ s)
+                ]
+          ]
+
+    ends_well : (flow : Flow) (stop : Stop)
+        → is_good c stop ≡ true
+        → Stops c top so_far [] flow stop
+        → Ends (after_iteration flow) (rest_of stop)
+    ends_well (normally _) (flows (normally old)) _ _ = inl (falls_off (normally old) refl)
+    ends_well (exiting zero _) (flows (exiting depth old)) _ _ =
+        inl (falls_off (exiting depth old) refl)
+    ends_well (exiting (suc _) _) (flows (exiting depth old)) _ _ =
+        inl (falls_off (exiting depth old) refl)
+    ends_well (returning new) (flows (returning old)) good q =
+        let is =
+          pure-bind (returning old) (λ flow. finish flow >>= callers)
+          ∙ (λ i. finish-result old good i >>= callers)
+          ∙ pure-bind old callers in
+        elim (pays old good) [
+          | inl p ↦ inl (ap root is ∙ p)
+          | inr (last, p, typed, same) ↦
+              inr (last, ap returning (some-injective new last (sym q ∙ same)), typed, is ∙ p)
+        ]
+    ends_well (exiting zero new) (calls values result next) good (_, it) =
+        let later = λ (answer : Value). next answer >>= λ flow. finish flow >>= callers in
+        inr (call (itself c) values result, later, node-bind _ _,
+          record {
+            so_far = it.later;
+            values = values;
+            callers = later;
+            agree = it.agree;
+            pays = pays_later it;
+            at = inr (result, good, refl);
+          })
+    ends_well (exiting (suc _) _) (calls _ _ _) _ (never, _) = absurd (omega only never)
+    ends_well _ _ _ never = absurd never
+
+    ends_badly : (stop : Stop)
+        → is_good c stop ≡ false
+        → (t : Code (Locals ⊎ Flow)) → Refines (setting_of c.source) Ends t (handing false stop)
+    ends_badly (flows (returning value)) bad _ =
+        source_is
+          (faults_then _ _ (falls_off (returning value) λ i. or_fault (only_if (bad i) value)))
+          refines_fault
+    ends_badly (flows (normally _)) never _ = absurd (false≢true (sym never))
+    ends_badly (flows (exiting _ _)) never _ = absurd (false≢true (sym never))
+    ends_badly (calls values result next) bad _ =
+        let later = λ (answer : Value).
+          (next answer >>= λ flow. finish flow >>= callers) >>= λ last. pure (pure last) in
+        source_is
+          ((λ i.
+              node-bind (op (inr (call (itself c) values result)) next)
+                (λ flow. finish flow >>= callers) i
+              >>= λ last. pure (pure last))
+            ∙ node-bind _ _)
+          (inline_call (call (itself c) values result) later (
+            source_is
+              ((λ i. entered values result i >>= later)
+                ∙ starting_with-bind result (run_function c.context c.f values) later)
+              (skips_start result (
+                source_is ((λ i. runs_nothing values bad i >>= later) ∙ fault-bind later)
+                  refines_fault))))
+
+    hands_on : (flow : Flow) (stop : Stop) (good : Bool)
+        → is_good c stop ≡ good
+        → Stops c top so_far [] flow stop
+        → Refines (setting_of c.source) Ends (pure (after_iteration flow)) (handing good stop)
+    hands_on flow stop true p q = refines_pure _ _ (ends_well flow stop p q)
+    hands_on _ stop false p _ = ends_badly stop p _
+
+  mod _ (round : Body) (cut : CutBody c top round c.f.body) where
+    abbrev once : Locals → Code (Locals ⊎ Flow)
+    once locals = run_body c.context (types c) round locals >>= λ flow. pure (after_iteration flow)
+
+    mod _ (new : Locals) (source : Code Value) (it : Entry new source) where
+      abbrev first : Code (Code Value)
+      first = cut.first (get_elem? it.values) >>= λ stop.
+          handing it.so_far it.callers it.pays (is_good c stop) stop
+
+      splits : (whole c.f.body (get_elem? it.values) >>= it.callers) ≡ (first >>= λ rest. rest)
+      splits =
+          let start = cut.first (get_elem? it.values) in
+          bind_assoc _ finish it.callers
+          ∙ (λ i. cut.splits (get_elem? it.values) i >>= λ flow. finish flow >>= it.callers)
+          ∙ bind_assoc start (resume c) _
+          ∙ (λ i. start >>= λ stop.
+              sym (handing-runs it.so_far it.callers it.pays (is_good c stop) stop) i)
+          ∙ sym (bind_assoc start _ λ rest. rest)
+
+      refines : Refines (setting_of c.source) Ends (once new) first
+      refines =
+          guarded_then_plain (cut.refines it.so_far new (get_elem? it.values) it.agree)
+            (λ flow stop. hands_on it.so_far it.callers it.pays flow stop _ refl)
+            λ stop bad t.
+              source_is (λ i. handing it.so_far it.callers it.pays (bad i) stop)
+                (ends_badly it.so_far it.callers it.pays stop bad t)
+
+      one_round : Round (setting_of c.source) Entry Done (once new) source
+      one_round = elim it.at [
+        | inl p ↦ record { first = first; splits = p ∙ splits; refines = refines }
+        | inr (result, typed, p) ↦ record {
+          first = starting_with result first;
+          splits =
+              p
+              ∙ (λ i. entered it.values result i >>= it.callers)
+              ∙ starting_with-bind result (run_function c.context c.f it.values) it.callers
+              ∙ ap (starting_with result)
+                  ((λ i. runs_whole it.values typed i >>= it.callers) ∙ splits)
+              ∙ sym (starting_with-bind result first λ rest. rest);
+          refines = skips_start result refines;
+        }
+      ]
+
+    pub loop_refines :
+        (so_far : Value) (new : Locals) (values : List Value) (callers : Value → Code Value)
+        → Agree c so_far [] new (get_elem? values)
+        → Pays so_far callers
+        → Refines
+            (setting_of c.source)
+            Same
+            (whole (loop round ⨾ skip) new)
+            (whole c.f.body (get_elem? values) >>= callers)
+    loop_refines so_far new values callers agree pays =
+        target_is (bind_assoc (iterate once new) _ finish) (
+          refines_recursion (setting_of c.source) Entry Done once after_loop at_last one_round new _
+            (record {
+              so_far = so_far;
+              values = values;
+              callers = callers;
+              agree = agree;
+              pays = pays;
+              at = inl refl;
+            }))

@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that compares bytes a word at a time.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use BinOp, Cond, Operand as Word, Reg-Type as Reg, UnOp
+from Rattle.o3_tracking.specs.Builtins.Bulk use IsOrdering
+from Rattle.o3_tracking.specs.Operations use test, unary, whole
+from Rattle.o3_words.types use Int
+from Rattle.to_mid.specs.Internal.Branches use Branches
+from Rattle.to_mid.specs.Internal.Existing use needed_by
+from Rattle.to_mid.specs.Internal.Moves use CanRead, Moves, Nowhere, nothing
+from Rattle.to_mid.specs.Internal.Temporaries use ComputesWhen, World, can_load
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.types use builder-Builder as Builder
+from RattleLemmas.Memory use load_bytes
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.Path use ◌≡◌
+
+abbrev pub int_of : Size → Int
+int_of Size.S32 = record { width = Width.W32; signed = false }
+int_of Size.S64 = record { width = Width.W64; signed = false }
+
+abbrev pub shift_of : Size → ℕ
+shift_of Size.S32 = 2
+shift_of Size.S64 = 3
+
+abbrev pub bytes_of : Size → ℕ
+bytes_of Size.S32 = 4
+bytes_of Size.S64 = 8
+
+abbrev pub AreBefore : Reg → (left right count : Word) → Type 0
+AreBefore register left right count =
+    (needed_by left ≤ register.id)
+    × (needed_by right ≤ register.id)
+    × (needed_by count ≤ register.id)
+
+abbrev pub last_start : Size → (count : ℕ) → ℕ
+last_start size count = whole BinOp.Sub count (bytes_of size)
+
+abbrev pub turns_for : Size → (count : ℕ) → ℕ
+turns_for size count = whole BinOp.Add (whole BinOp.Shr (whole BinOp.Sub count 1) (shift_of size)) 1
+
+abbrev pub offset_at : Size → (turn last : ℕ) → ℕ
+offset_at size turn last =
+    let next = whole BinOp.Shl turn (shift_of size) in
+    cond (test Cond.Ult Width.W64 next last) next last
+
+abbrev pub order_of : Size → (first second : ℕ) → ℕ
+order_of size first second =
+    Words.three_way (int_of size) (unary UnOp.SwapBytes size first)
+      (unary UnOp.SwapBytes size second)
+
+mod _ (world : World) (regs : Regs) where
+  abbrev pub CanCompare : (left right count : Word) → Type 0
+  CanCompare left right count =
+      CanRead world (operand regs left) (operand regs count)
+      × CanRead world (operand regs right) (operand regs count)
+
+  abbrev pub Orders : (left right count : Word) (answer : ℕ) → Type 0
+  Orders left right count =
+      IsOrdering (λ i. world.memory.at (operand regs left + i))
+        (λ i. world.memory.at (operand regs right + i)) (operand regs count)
+
+  abbrev pub CanLoadAt : (pointer : Word) (offset : ℕ) → Size → Type 0
+  CanLoadAt pointer offset size =
+      can_load world regs (bytes_of size) ((operand regs pointer + offset) % 2 ^ 64) ≡ true
+
+  abbrev pub word_at : (pointer : Word) (offset : ℕ) → Size → ℕ
+  word_at pointer offset size =
+      load_bytes world.memory.at (bytes_of size) ((operand regs pointer + offset) % 2 ^ 64)
+
+mod _ (old new : Builder) where
+  abbrev pub Plans : (count : Word) → Size → (last turns : Word) → Type 0
+  Plans count size last turns =
+      ComputesWhen old new (λ _ _. Unit)
+        λ _ regs.
+          (operand regs last ≡ last_start size (operand regs count))
+          × (operand regs turns ≡ turns_for size (operand regs count))
+
+  abbrev pub LoadsAt : (pointer offset : Word) → Size → (result : Word) → Type 0
+  LoadsAt pointer offset size result =
+      ComputesWhen old new (λ world regs. CanLoadAt world regs pointer (operand regs offset) size)
+        λ world regs. operand regs result ≡ word_at world regs pointer (operand regs offset) size
+
+  abbrev pub LoadsPair :
+      (left right : Word) (turn : Reg) (last : Word) → Size → (first second : Word) → Type 0
+  LoadsPair left right turn last size first second =
+      let offset = λ (regs : Regs). offset_at size (regs turn.id) (operand regs last) in
+      ComputesWhen old new
+        (λ world regs.
+          CanLoadAt world regs left (offset regs) size
+          × CanLoadAt world regs right (offset regs) size)
+        λ world regs.
+          (operand regs first ≡ word_at world regs left (offset regs) size)
+          × (operand regs second ≡ word_at world regs right (offset regs) size)
+
+  abbrev pub OrdersWords : (first second : Word) → Size → (result : Word) → Type 0
+  OrdersWords first second size result =
+      ComputesWhen old new (λ _ _. Unit)
+        λ _ regs. operand regs result ≡ order_of size (operand regs first) (operand regs second)
+
+  abbrev pub ComparesWords : (left right count : Word) → Size → (result : Word) → Type 0
+  ComparesWords left right count size result =
+      (new.depth ≡ old.depth)
+      × Moves old new nothing Nowhere
+          (λ world regs.
+            CanCompare world regs left right count × bytes_of size ≤ operand regs count)
+          λ world regs new_regs _. Orders world regs left right count (operand new_regs result)
+
+  abbrev pub ComparesIfLong : (left right count : Word) (ordering : Reg) (done : Label) → Type 0
+  ComparesIfLong left right count ordering done =
+      (new.depth ≡ old.depth)
+      × Branches old new done (eqb ordering.id) Nowhere
+          (λ world regs. CanCompare world regs left right count)
+          (λ _ regs new_regs. new_regs ≡ regs)
+          λ world regs new_regs _. Orders world regs left right count (new_regs ordering.id)

@@ -1,0 +1,651 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A mapping, cut into a segment's header and pages, and put together again.
+mod Mapping {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.heap.crate.proofs.Laws.Basics {𝓁} use
+    below_apart, below_fewer, below_mono, below_more, below_out, below_together, below_update,
+    cond_in, cond_out, shares_back, shares_out, token_ends, token_whole
+from Rattle.heap.crate.proofs.Laws.Fields {𝓁} use page_link, segment_link
+from Rattle.heap.crate.proofs.Laws.Shapes {𝓁} use
+    IsLaidOut, page_variants, segment_variants, unpacked
+from Rattle.heap.crate.proofs.Laws.Shares {𝓁} use segment_halves
+from Rattle.heap.crate.proofs.Laws.Spans {𝓁} use all_pages
+from Rattle.heap.crate.proofs.Laws.Unused {𝓁} use unused_raw, unused_split
+from Rattle.heap.crate.proofs.Segment.Statuses {𝓁} use all_unused, nothing_used, slot
+from Rattle.heap.specs.Basics use
+    below, each, has_flag, has_pointer, has_size, room_for, token, unused_bytes
+from Rattle.heap.specs.Layout use
+    IsSegment, IsShape, Padding, PageType, Segment, SegmentType, header_of, inside, page_field,
+    page_header, page_start, room_in, segment_field
+from Rattle.heap.specs.Mapping {𝓁} use mapping
+from Rattle.heap.specs.Pages use
+    back, backs, blank, lent_back, mapped, owner, segment_share, shared_back
+from Rattle.heap.specs.Queue {𝓁} use Link, unlinked
+from Rattle.heap.specs.Segments use Status, backing, loose, unused, used_below
+from Rattle.heap.specs.Sizes use extent, header, segment_size, tail
+from Rattle.heap.specs.Stack use Block
+from Rattle.heap.specs.Vacant use surroundings, vacant
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use exists, given
+from RattleAssertions.Shares use whole
+from RattleLanguage.Options use repeat
+from RattleLanguage.Types use Concrete, array_of, no_args
+from RattleLanguage.Value use Pointer, no_provenance
+from RattleMemory.Memory use pages, pointer_into
+from RattleOwnership.Alive {𝓁} use atom_alive, dead
+from RattleOwnership.Atom {𝓁} use has_allocation, has_remainder
+from RattleOwnership.Formula {𝓁} use Formula, fatom, ftrue, ◌⋆◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Place {𝓁} use points, raw_bytes, remainder, room
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use entire
+from RattleOwnership.Values use a_usize, bool_type, raw_pointer_type, shape_for, type_size
+from RattleSep.Obtaining use learn
+from RattleSep.Place {𝓁} use each_type
+from RattleSep.Places.Fields {𝓁} use room_rooms, rooms_room
+from RattleSep.Places.Laws {𝓁} use points_room, raw_join, raw_room, raw_split, room_place, room_raw
+from RattleSep.Places.Offsets {𝓁} use array_is
+from RattleSep.Places.Typing use array_variants, the_variant
+from RattleSep.Statements.Scalars use usize_type
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, assoc, assoc', assuming, comm, drop_emp, first, itself, mono, rotate,
+    same, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give, there_is
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTypes.Rules.Words {𝓁} use IsAtomic, lend_word, word_back
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌
+
+pub shape_bounds :
+    {shift size count : ℕ} → IsShape shift size count → header < size × 0 < count × count ≤ 32
+shape_bounds (inl small) = omega (small.1, small.2)
+shape_bounds (inr (inl medium)) = omega (medium.1, medium.2)
+shape_bounds (inr (inr large)) = omega (large.1, large.2)
+
+pub later_start : (s : Segment) (j : ℕ) → 0 < j → page_start s j ≡ j * s.page_size
+later_start s j h =
+    let later : eqb j 0 ≡ false = grind in ap (λ b. cond b header (j * s.page_size)) later
+
+abbrev pub null : Pointer
+null = record { address = 0; provenance = no_provenance }
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  abbrev Alike : Assertion → Assertion → Type (𝓁 + 1)
+  Alike P Q = (P ⊢ Q) × (Q ⊢ P)
+
+  below_front : (n : ℕ) (Φ : ℕ → Formula)
+      → Alike (mean (below (suc n) Φ)) (mean (Φ 0) ∗ mean (below n λ j. Φ (suc j)))
+  below_front zero Φ = (itself, itself)
+  below_front (suc n) Φ = (mono itself (below_front n Φ).0 ⨾ rotate _ _ _,
+      rotate _ _ _ ⨾ mono itself (below_front n Φ).1)
+
+  each_element : (n : ℕ) (T : Concrete) (at : ℕ → Pointer) (last : Assertion)
+      → Alike
+          (each_type (λ j c. room c (at j)) (repeat n T) last)
+          (mean (below n λ j. room_for T (at j)) ∗ last)
+  each_element zero T at last = (add_emp, drop_emp)
+  each_element (suc n) T at last =
+      let rest = each_element n T (λ j. at (suc j)) last in
+      let front = below_front n λ j. room_for T (at j) in
+      (mono itself rest.0 ⨾ assoc' _ _ _ ⨾ mono front.1 itself,
+        mono front.0 itself ⨾ assoc _ _ _ ⨾ mono itself rest.1)
+
+  abbrev pub up_to : ℕ → (before after : ℕ → Formula) → ℕ → Formula
+  up_to m Φ Ψ j = cond (ltb j m) (Φ j) (Ψ j)
+
+  first_ones : (m n : ℕ) (Φ Ψ : ℕ → Formula)
+      → m ≤ n
+      → Alike
+          (mean (below n (up_to m Φ Ψ)))
+          (mean (below m Φ) ∗ mean (below n (up_to m (λ _. ftrue) Ψ)))
+  first_ones m n Φ Ψ h =
+      let early = up_to m Φ λ _. ftrue in
+      let late = up_to m (λ _. ftrue) Ψ in
+      let both : (P Q : Formula) (b : Bool)
+          → Alike (mean (cond b P Q)) (mean (cond b P ftrue) ∗ mean (cond b ftrue Q)) =
+        λ P Q. elim [ true ↦ (alone, first _) | false ↦ (add_emp, drop_emp) ] in
+      (below_mono n _ (λ j. early j ⋆ late j) (λ j _. (both (Φ j) (Ψ j) (ltb j m)).0)
+          ⨾ below_apart n early late
+          ⨾ mono
+              (below_fewer m n early h
+                ⨾ below_mono m early Φ λ j l. cond_out true (Φ j) ftrue grind)
+              itself,
+        mono
+            (below_mono m Φ early (λ j l. cond_in true (Φ j) ftrue grind)
+              ⨾ below_more m n early h λ j l _. cond_in false (Φ j) ftrue grind)
+            itself
+          ⨾ below_together n early late
+          ⨾ below_mono n (λ j. early j ⋆ late j) _ λ j _. (both (Φ j) (Ψ j) (ltb j m)).1)
+
+  either_way : (m n : ℕ) (Φ : ℕ → Formula) → Alike (mean (below n Φ)) (mean (below n (up_to m Φ Φ)))
+  either_way m n Φ =
+      let one : (P : Formula) (b : Bool) → Alike (mean P) (mean (cond b P P)) =
+        λ P. elim [ true ↦ (itself, itself) | false ↦ (itself, itself) ] in
+      (below_mono n Φ (up_to m Φ Φ) λ j _. (one (Φ j) (ltb j m)).0,
+        below_mono n (up_to m Φ Φ) Φ λ j _. (one (Φ j) (ltb j m)).1)
+
+  -- ---- A loop that turns each Ψ into Φ
+
+  mod _ (n : ℕ) (Φ Ψ : ℕ → Formula) where
+    pub none_done : mean (below n Ψ) ⊢ mean (below n (up_to 0 Φ Ψ))
+    none_done = below_mono n Ψ (up_to 0 Φ Ψ) λ j _. cond_in false (Φ j) (Ψ j) grind
+
+    pub next_to_do : (i : ℕ)
+        → i < n
+        → mean (below n (up_to i Φ Ψ))
+          ⊢ mean (Ψ i) ∗ (mean (Φ i) -∗ mean (below n (up_to (i + 1) Φ Ψ)))
+    next_to_do i h =
+        let done : ltb i (i + 1) ≡ true = grind in
+        below_out n i (up_to i Φ Ψ) (up_to (i + 1) Φ Ψ) h
+          (λ j _ other. cond_out (ltb j (i + 1)) (Φ j) (Ψ j) grind)
+        ⨾ mono (cond_out false (Φ i) (Ψ i) grind)
+            (along (λ b. mean (cond b (Φ i) (Ψ i)) -∗ mean (below n (up_to (i + 1) Φ Ψ))) done)
+
+    pub all_done : (i : ℕ) → n ≤ i → mean (below n (up_to i Φ Ψ)) ⊢ mean (below n Φ)
+    all_done i h = below_mono n (up_to i Φ Ψ) Φ λ j l. cond_out true (Φ j) (Ψ j) grind
+
+  mod _ (s : Segment) where
+    -- ---- Bytes
+
+    abbrev span : (address size : ℕ) → Assertion
+    span a n = raw_bytes (pointer_into s.block a) n
+
+    cut : (a n m b k : ℕ) → n ≡ m + k → a + m ≡ b → Alike (span a n) (span a m ∗ span b k)
+    cut a n m b k size next =
+        (along (span a) size ⨾ raw_split _ m k ⨾ mono itself (along (λ x. span x k) next),
+          mono itself (along (λ x. span x k) (sym next))
+            ⨾ raw_join _ m k
+            ⨾ along (span a) (sym size))
+
+    abbrev unused_span : (is_new : Bool) (address size : ℕ) → Assertion
+    unused_span b a n = mean (unused_bytes b (pointer_into s.block a) n)
+
+    cut_unused : (is_new : Bool) (a n m b k : ℕ)
+        → n ≡ m + k
+        → a + m ≡ b
+        → unused_span is_new a n ⊢ unused_span is_new a m ∗ unused_span is_new b k
+    cut_unused is_new a n m b k size next =
+        along (unused_span is_new a) size
+        ⨾ unused_split is_new _ m k
+        ⨾ mono itself (along (λ x. unused_span is_new x k) next)
+
+    abbrev area : (is_new : Bool) → ℕ → Formula
+    area b j = unused_bytes b (inside s (page_start s j)) (room_in s j)
+
+    abbrev reach : ℕ → ℕ
+    reach n = s.page_size * n - s.page_size * n / segment_size * tail
+
+    areas_out : (b : Bool) (n : ℕ)
+        → 0 < n
+        → header < s.page_size
+        → s.page_size * n ≤ segment_size
+        → unused_span b (s.address + header) (reach n - header) ⊢ mean (below n (area b))
+    areas_out b zero h _ _ = absurd omega
+    areas_out b (suc zero) _ _ _ =
+        let e : reach 1 - header ≡ room_in s 0 = omega in
+        along (unused_span b (s.address + header)) e ⨾ alone
+    areas_out b (suc (suc n)) _ large within =
+        let start = later_start s (suc n) omega in
+        cut_unused b (s.address + header) (reach (suc (suc n)) - header)
+          (reach (suc n) - header) (s.address + page_start s (suc n)) (room_in s (suc n))
+          omega omega
+        ⨾ comm _ _
+        ⨾ mono itself (areas_out b (suc n) omega large omega)
+
+    areas_in : (n : ℕ)
+        → 0 < n
+        → header < s.page_size
+        → s.page_size * n ≤ segment_size
+        → mean (below n (area false)) ⊢ span (s.address + header) (reach n - header)
+    areas_in zero h _ _ = absurd omega
+    areas_in (suc zero) _ _ _ =
+        let e : reach 1 - header ≡ room_in s 0 = omega in
+        first _ ⨾ along (span (s.address + header)) (sym e)
+    areas_in (suc (suc n)) _ large within =
+        let start = later_start s (suc n) omega in
+        mono itself (areas_in (suc n) omega large omega)
+        ⨾ comm _ _
+        ⨾ (cut (s.address + header) (reach (suc (suc n)) - header)
+            (reach (suc n) - header) (s.address + page_start s (suc n)) (room_in s (suc n))
+            omega omega).1
+
+    -- ---- The pieces
+
+    abbrev pub unwritten : ℕ → Formula
+    unwritten j =
+        room_for usize_type (page_field s j 19)
+        ⋆ room_for bool_type (page_field s j 14)
+        ⋆ room_for bool_type (page_field s j 17)
+        ⋆ room_for bool_type (page_field s j 15)
+        ⋆ room_for raw_pointer_type (page_field s j 9)
+
+    abbrev pub written : (is_new : Bool) → ℕ → Formula
+    written b j =
+        has_size whole (page_field s j 19) 0
+        ⋆ has_flag (page_field s j 14) false
+        ⋆ has_flag (page_field s j 17) false
+        ⋆ has_flag (page_field s j 15) b
+        ⋆ has_pointer whole (page_field s j 9) (inside s (page_start s j))
+
+    abbrev rooms : ℕ → Formula
+    rooms j =
+        each [ 1, 3, 5, 6 ] (λ k. room_for raw_pointer_type (page_field s j k))
+        ⋆ each [ 2, 4, 7, 8, 10, 11, 12 ] (λ k. room_for usize_type (page_field s j k))
+        ⋆ each [ 13, 16, 18 ] (λ k. room_for bool_type (page_field s j k))
+
+    abbrev page_rest : ℕ → Formula
+    page_rest j =
+        unlinked (page_header s j)
+        ⋆ fatom (has_remainder PageType whole (page_header s j) 0)
+        ⋆ rooms j
+
+    abbrev page_room : ℕ → Formula
+    page_room j = room_for PageType (page_header s j)
+
+    -- What `map` and `unmap` don't touch.
+    pub untouched : (is_new : Bool) → Assertion
+    untouched b =
+        room Block (segment_field s 1)
+        ∗ room Padding (segment_field s 8)
+        ∗ mean (below s.page_count page_rest)
+        ∗ mean (below s.page_count (area b))
+        ∗ mean (below 32 (up_to s.page_count (λ _. ftrue) page_room))
+        ∗ mean (surroundings s)
+        ∗ span (s.address + type_size SegmentType) (header - type_size SegmentType)
+        ∗ remainder (array_of PageType 32) whole (segment_field s 9) 0
+
+    abbrev pub in_pieces : (is_new : Bool) → Assertion
+    in_pieces b =
+        room usize_type (segment_field s 3)
+        ∗ room usize_type (segment_field s 4)
+        ∗ room usize_type (segment_field s 2)
+        ∗ room usize_type (segment_field s 5)
+        ∗ room usize_type (segment_field s 7)
+        ∗ mean (below s.page_count unwritten)
+        ∗ untouched b
+
+    abbrev pub past_header : (is_new : Bool) → Assertion
+    past_header b =
+        mean (has_flag (segment_field s 11) b) ∗ unused_span b (s.address + header) (extent - header)
+
+    -- What `vacant` owns, which doesn't depend on the shape.
+    abbrev pub no_pages : Assertion
+    no_pages =
+        mean (surroundings s)
+        ∗ room Block (segment_field s 1)
+        ∗ mean (each [ 2, 3, 4, 5, 7 ] λ k. room_for usize_type (segment_field s k))
+        ∗ room Padding (segment_field s 8)
+        ∗ room (array_of PageType 32) (segment_field s 9)
+        ∗ span (s.address + type_size SegmentType) (header - type_size SegmentType)
+        ∗ exists past_header
+
+    pub vacant_out : mean (vacant s) ⊢ given (IsSegment s) no_pages
+    unfolding vacant
+    vacant_out = itself
+
+    pub vacant_in : IsSegment s → no_pages ⊢ mean (vacant s)
+    unfolding vacant
+    vacant_in it = give it
+
+    mod _ (it : IsSegment s) where
+      abbrev beyond : ℕ
+      beyond = s.mapping + s.mapped - (s.address + extent)
+
+      abbrev regions : (is_new : Bool) → Assertion
+      regions b =
+          span s.mapping (s.address - s.mapping)
+          ∗ span s.address (type_size SegmentType)
+          ∗ span (s.address + type_size SegmentType) (header - type_size SegmentType)
+          ∗ unused_span b (s.address + header) (extent - header)
+          ∗ span (s.address + extent) beyond
+
+      regions_out : unused_span true s.mapping s.mapped ⊢ regions true
+      regions_out =
+          let size = type_size SegmentType in
+          let fits = it.header_fits in
+          let raw = unused_raw true in
+          cut_unused true s.mapping s.mapped (s.address - s.mapping) s.address (extent + beyond)
+            (omega (it.after_start, it.before_end)) (omega it.after_start)
+          ⨾ mono (raw _ _) (
+              cut_unused true s.address (extent + beyond) size (s.address + size)
+                (extent + beyond - size) omega refl
+              ⨾ mono (raw _ _) (
+                  cut_unused true (s.address + size) (extent + beyond - size) (header - size)
+                    (s.address + header) (extent - header + beyond) omega omega
+                  ⨾ mono (raw _ _) (
+                      cut_unused true (s.address + header) (extent - header + beyond)
+                        (extent - header) (s.address + extent) beyond refl omega
+                      ⨾ mono itself (raw _ _))))
+
+      regions_in : regions false ⊢ span s.mapping s.mapped
+      regions_in =
+          let size = type_size SegmentType in
+          let fits = it.header_fits in
+          mono itself (
+            mono itself (
+              mono itself
+                (cut (s.address + header) (extent - header + beyond) (extent - header)
+                  (s.address + extent) beyond refl omega).1
+              ⨾ (cut (s.address + size) (extent + beyond - size) (header - size)
+                  (s.address + header) (extent - header + beyond) omega omega).1)
+            ⨾ (cut s.address (extent + beyond) size (s.address + size) (extent + beyond - size)
+                omega refl).1)
+          ⨾ (cut s.mapping s.mapped (s.address - s.mapping) s.address (extent + beyond)
+              (omega (it.after_start, it.before_end)) (omega it.after_start)).1
+
+      all_reached : extent - header ≡ reach s.page_count - header
+      all_reached = let all = all_pages it.shape in omega
+
+      -- ---- A mapping, with and without its segment
+
+      pub cut_mapping :
+          (shape_for SegmentType).untagged ≡ some 0
+          → let start = pointer_into s.block s.mapping in
+            mean (fatom (has_allocation pages start s.mapped)) ∗ unused_span true s.mapping s.mapped
+            ⊢ room raw_pointer_type (segment_field s 6)
+              ∗ room usize_type (segment_field s 10)
+              ∗ room bool_type (segment_field s 11)
+              ∗ (mean (has_pointer whole (segment_field s 6) start)
+                    ∗ mean (has_size whole (segment_field s 10) s.mapped)
+                    ∗ mean (has_flag (segment_field s 11) true)
+                  -∗ mean (vacant s) ∗ mean (unlinked (header_of s)))
+      cut_mapping untagged = by do
+        from [ "allocation", "all" ]
+        have [ "all" ] [ "before", "header", "gap", "rest", "after" ] regions_out
+        have [ "header" ] [ "0", "1", "2", "3", "4", "5", "6", "7", "pad", "8", "9", "10", "padding" ] (
+            raw_room it.is_place
+            ⨾ room_rooms (header_of s) (segment_variants it.types) untagged
+                (unpacked {arguments = no_args} it.types.segment refl))
+        have [ "0" ] [ "0" ] (along (room Link) (segment_link it))
+        have [ "2", "3", "4", "5", "7", "none" ] [ "sizes" ] itself
+        let others =
+            [ "allocation", "before", "after", "padding", "1", "sizes", "pad", "8", "gap", "rest", "0" ]
+        exact ("6" ∷ "9" ∷ "10" ∷ others) (
+            mono itself (
+              mono itself (
+                mono itself (
+                  assuming _ _ _ (
+                    by do
+                      from [ "others", "6", "9", "10" ]
+                      have [ "others" ] others itself
+                      have [ "allocation", "6", "9", "before", "after", "padding" ] [ "around" ]
+                          itself
+                      have [ "10", "rest" ] [ "rest" ] (there_is past_header true)
+                      have [ "around", "1", "sizes", "pad", "8", "gap", "rest" ] [ "vacant" ]
+                          (vacant_in it)
+                      exact [ "vacant", "0" ] itself)))))
+
+      pub mend_mapping :
+          let start = pointer_into s.block s.mapping in
+          let notes =
+            mean (has_pointer whole (segment_field s 6) start)
+            ∗ mean (has_size whole (segment_field s 10) s.mapped) in
+          no_pages ∗ mean (unlinked (header_of s)) ⊢ notes ∗ (notes -∗ mean (mapping start s.mapped))
+      mend_mapping = by do
+        from [ "vacant", "0" ]
+        have [ "vacant" ] [ "around", "1", "sizes", "pad", "8", "gap", "rest" ] itself
+        b ← obtain "rest" itself
+        have [ "rest" ] [ "10", "rest" ] (mono (points_room _ _ _) (unused_raw b _ _))
+        have [ "around" ] [ "allocation", "6", "9", "before", "after", "padding" ] itself
+        have [ "6", "9" ] [ "notes" ] itself
+        let others = [ "allocation", "before", "after", "padding", "1", "sizes", "pad", "8", "gap", "10",
+            "rest", "0" ]
+        exact ("notes" ∷ others) (
+            mono itself (
+              assuming _ _ _ (
+                by do
+                  from [ "others", "6", "9" ]
+                  have [ "others" ] others itself
+                  have [ "6", "9" ] [ "6", "9" ] (mono (points_room _ _ _) (points_room _ _ _))
+                  have [ "sizes" ] [ "2", "3", "4", "5", "7", "_" ] itself
+                  have [ "0" ] [ "0" ] (along (room Link) (sym (segment_link it)))
+                  have [ "0", "1", "2", "3", "4", "5", "6", "7", "pad", "8", "9", "10", "padding" ]
+                      [ "header" ] (
+                        rooms_room (header_of s) (the_variant (segment_variants it.types) 0 refl)
+                          (unpacked {arguments = no_args} it.types.segment refl)
+                        ⨾ room_raw _ _)
+                  have [ "before", "header", "gap", "rest", "after" ] [ "all" ] regions_in
+                  exact [ "allocation", "all" ]
+                      (choosing _ (s.block, refl, it.on_a_page, it.in_space) itself))))
+
+      -- ---- A segment, with and without its pages
+
+      abbrev all_fields : List String
+      all_fields = [ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+          "15", "16", "17", "18", "19", "padding" ]
+
+      cut_page : IsLaidOut → (j : ℕ) → mean (page_room j) ⊢ mean (unwritten j ⋆ page_rest j)
+      cut_page laid j = by do
+        from [ "page" ]
+        have [ "page" ] all_fields (
+            room_rooms (page_header s j) (page_variants it.types) laid.page_untagged
+              (unpacked {arguments = no_args} it.types.page refl))
+        have [ "0" ] [ "0" ] (along (room Link) (page_link it j))
+        have [ "19", "14", "17", "15", "9" ] [ "words" ] itself
+        have [ "1", "3", "5", "6", "none" ] [ "pointers" ] itself
+        have [ "2", "4", "7", "8", "10", "11", "12", "none" ] [ "sizes" ] itself
+        have [ "13", "16", "18", "none" ] [ "flags" ] itself
+        exact [ "words", "0", "padding", "pointers", "sizes", "flags" ] itself
+
+      mend_page : (j : ℕ) → mean (unwritten j ⋆ page_rest j) ⊢ mean (page_room j)
+      mend_page j = by do
+        from [ "words", "0", "padding", "pointers", "sizes", "flags" ]
+        have [ "0" ] [ "0" ] (along (room Link) (sym (page_link it j)))
+        have [ "words" ] [ "19", "14", "17", "15", "9" ] itself
+        have [ "pointers" ] [ "1", "3", "5", "6", "_" ] itself
+        have [ "sizes" ] [ "2", "4", "7", "8", "10", "11", "12", "_" ] itself
+        have [ "flags" ] [ "13", "16", "18", "_" ] itself
+        exact all_fields (
+            rooms_room (page_header s j) (the_variant (page_variants it.types) 0 refl)
+              (unpacked {arguments = no_args} it.types.page refl))
+
+      pub cut_segment : IsLaidOut
+          → no_pages ⊢ exists λ b. mean (has_flag (segment_field s 11) b) ∗ in_pieces b
+      unfolding untouched
+      cut_segment laid = by do
+        from [ "around", "1", "sizes", "pad", "pages", "gap", "all" ]
+        let (large, some_pages, _) = shape_bounds it.shape
+        let all = all_pages it.shape
+        b ← obtain "all" itself
+        have [ "all" ] [ "10", "areas" ] (
+            mono itself (
+              along (unused_span b (s.address + header)) all_reached
+              ⨾ areas_out b s.page_count some_pages large omega))
+        have [ "sizes" ] [ "2", "3", "4", "5", "7", "_" ] itself
+        array ← learn [ "pages" ] (room_place _ _)
+        have [ "pages" ] [ "pages", "no padding" ] (
+            room_rooms (segment_field s 9) (array_variants PageType 32)
+              (λ i. (sym (array_is array.has_layout).1 i).untagged) refl
+            ⨾ (each_element 32 PageType (page_header s) _).0)
+        have [ "pages" ] [ "pages", "spare" ] (
+            (either_way s.page_count 32 page_room).0
+            ⨾ (first_ones s.page_count 32 page_room page_room (shape_bounds it.shape).2).0)
+        have [ "pages" ] [ "words", "rest" ] (
+            below_mono s.page_count page_room (λ j. unwritten j ⋆ page_rest j)
+              (λ j _. cut_page laid j)
+            ⨾ below_apart s.page_count unwritten page_rest)
+        exact [ "10", "3", "4", "2", "5", "7", "words", "1", "pad", "rest", "areas", "spare", "around",
+              "gap", "no padding" ]
+            (choosing _ b itself)
+
+      pub mend_segment : mean (has_flag (segment_field s 11) false) ∗ in_pieces false ⊢ no_pages
+      unfolding untouched
+      mend_segment = by do
+        let (large, some_pages, _) = shape_bounds it.shape
+        let all = all_pages it.shape
+        from [ "10", "3", "4", "2", "5", "7", "words", "1", "pad", "rest", "areas", "spare", "around", "gap",
+            "no padding" ]
+        have [ "words", "rest" ] [ "pages" ] (
+            below_together s.page_count unwritten page_rest
+            ⨾ below_mono s.page_count (λ j. unwritten j ⋆ page_rest j) page_room λ j _. mend_page j)
+        have [ "pages", "spare" ] [ "pages" ] (
+            (first_ones s.page_count 32 page_room page_room (shape_bounds it.shape).2).1
+            ⨾ (either_way s.page_count 32 page_room).1)
+        have [ "pages", "no padding" ] [ "pages" ] (
+            (each_element 32 PageType (page_header s) _).1
+            ⨾ rooms_room (segment_field s 9) (the_variant (array_variants PageType 32) 0 refl) refl)
+        have [ "2", "3", "4", "5", "7", "none" ] [ "sizes" ] itself
+        have [ "10", "areas" ] [ "all" ] (
+            mono itself (
+              areas_in s.page_count some_pages large omega
+              ⨾ along (span (s.address + header)) (sym all_reached))
+            ⨾ there_is past_header false)
+        exact [ "around", "1", "sizes", "pad", "pages", "gap", "all" ] itself
+
+      -- ---- Sharing the atomic words, and taking them back
+
+      abbrev lent_word : ℕ → Formula
+      lent_word j = fatom (has_remainder PageType whole (page_header s j) 0) ⋆ lent_back s j
+
+      abbrev part : ℕ → Formula
+      part j = segment_share s (suc j)
+
+      share_page :
+          IsAtomic usize_type
+          → (b : Bool) (j : ℕ)
+          → mean (written b j ⋆ page_rest j ⋆ area b j ⋆ part j) ∗ emp
+            ⇛ mean (shared_back s j ⋆ lent_word j ⋆ slot s j unused) ∗ emp
+      unfolding blank
+      share_page atomic b j = by do
+        begin [ "page", "_" ]
+        have [ "page" ] [ "words", "rest", "area", "part" ] itself
+        have [ "words" ] [ "word", "used", "held", "new", "start" ] itself
+        have [ "new", "area" ] [ "area" ]
+            (there_is (λ b. mean (has_flag (page_field s j 15) b ⋆ area b j)) b)
+        have [ "rest" ] [ "link", "padding", "pointers", "sizes", "flags" ] itself
+        have [ "part" ] [ "token", "shift" ] itself
+        have [ "none", "none" ] [ "cargo" ] itself
+        update [ "word", "cargo", "token" ] [ "shared", "lent", "token" ] (
+            lend_word emp (token s.atom (suc j)) (page_field s j 19) (a_usize 0) (back s j) atomic)
+        have [ "padding", "lent" ] [ "lent" ] itself
+        finish [ "shared", "lent", "used", "held", "link", "pointers", "sizes", "flags", "area",
+              "start", "token", "shift" ]
+            alone
+
+      pub assemble :
+          IsAtomic usize_type
+          → (b : Bool)
+          → room bool_type (segment_field s 11)
+              ∗ mean (has_size whole (segment_field s 3) s.page_size)
+              ∗ mean (has_size whole (segment_field s 4) s.page_count)
+              ∗ mean (unlinked (header_of s))
+              ∗ mean (has_size whole (segment_field s 2) s.page_shift)
+              ∗ mean (has_size whole (segment_field s 5) 0)
+              ∗ points usize_type whole (segment_field s 7) (a_usize 0)
+              ∗ mean (below s.page_count (written b))
+              ∗ untouched b
+              ∗ atom_alive s.atom entire
+            ⇛ mean (loose (record { segment = s; status = λ _. unused }))
+      unfolding untouched backs backing
+      assemble atomic_usize b = by do
+        begin [ "10", "3", "4", "0", "2", "5", "7", "words", "rest", "token" ]
+        let n = s.page_count
+        have [ "rest" ] [ "1", "pad", "rest", "areas", "spare", "around", "gap", "no padding" ] itself
+        have [ "5" ] [ "5" ]
+            (along (λ k. mean (has_size whole (segment_field s 5) k)) (sym (nothing_used n)))
+        have [ "token", "2" ] [ "parts", "token", "2" ]
+            (mono (token_whole s.atom) itself ⨾ shares_out (segment_share s) (segment_halves s) n)
+        have [ "words", "rest", "areas", "parts" ] [ "pages" ] (
+            mono itself (mono itself (below_together n (area b) part) ⨾ below_together n page_rest _)
+            ⨾ below_together n (written b) _)
+        update [ "pages", "none" ] [ "pages", "_" ] (
+            below_update n (λ j. written b j ⋆ page_rest j ⋆ area b j ⋆ part j)
+              (λ j. shared_back s j ⋆ lent_word j ⋆ slot s j unused) emp
+              λ j _. share_page atomic_usize b j)
+        have [ "pages" ] [ "shared", "lent", "slots" ] (
+            below_apart n (shared_back s) (λ j. lent_word j ⋆ slot s j unused)
+            ⨾ mono itself (below_apart n lent_word λ j. slot s j unused))
+        have [ "lent", "spare" ] [ "lent" ]
+            (first_ones n 32 lent_word page_room (shape_bounds it.shape).2).1
+        have [ "none", "none" ] [ "cargo" ] itself
+        update [ "7", "cargo", "token" ] [ "owner", "lent owner", "token" ]
+            (lend_word emp (token s.atom n) (segment_field s 7) (a_usize 0) (owner (mapped s)) atomic_usize)
+        have [ "owner", "shared" ] [ "known" ] (give it ⨾ same (mean (backs s)))
+        have [ "token", "2" ] [ "share" ] itself
+        have [ "around", "gap", "10", "pad", "no padding", "lent owner", "lent" ] [ "backing" ]
+            (same (mean (backing s)))
+        have [ "known", "5", "4", "3", "share", "backing", "slots" ] [ "segment" ] itself
+        finish [ "segment", "1", "0" ] itself
+
+      abbrev idle : ℕ → Formula
+      idle j =
+          (room_for bool_type (page_field s j 14)
+            ⋆ room_for bool_type (page_field s j 17)
+            ⋆ room_for bool_type (page_field s j 15)
+            ⋆ room_for raw_pointer_type (page_field s j 9))
+          ⋆ unlinked (page_header s j)
+          ⋆ rooms j
+
+      part_back : (j : ℕ) → mean (slot s j unused) ⊢ mean (part j ⋆ area false j ⋆ idle j)
+      unfolding blank
+      part_back j = by do
+        from [ "used", "held", "link", "pointers", "sizes", "flags", "area", "start", "part" ]
+        b ← obtain "area" itself
+        have [ "area" ] [ "new", "area" ] (mono (points_room _ _ _) (unused_raw b _ _))
+        have [ "used", "held", "new", "start" ] [ "words" ]
+            (mono (points_room _ _ _) (mono (points_room _ _ _) (mono itself (points_room _ _ _))))
+        exact [ "part", "area", "words", "link", "pointers", "sizes", "flags" ] itself
+
+      page_back : (j : ℕ)
+          → mean (lent_word j ⋆ idle j) ∗ dead [ s.atom ]
+            ⇛ mean (unwritten j ⋆ page_rest j) ∗ dead [ s.atom ]
+      page_back j = by do
+        begin [ "page", "dead" ]
+        have [ "page" ] [ "lent", "words", "link", "rooms" ] itself
+        have [ "lent" ] [ "padding", "lent" ] itself
+        update [ "lent", "dead" ] [ "word", "dead" ]
+            (word_back emp [ s.atom ] usize_type (page_field s j 19) (back s j))
+        have [ "word", "words" ] [ "words" ] (mono (for_each (points_room _ _)) itself)
+        have [ "words", "link", "padding", "rooms" ] [ "page" ] itself
+        finish [ "page", "dead" ] itself
+
+      pub dismantle : (status : ℕ → Status)
+          → used_below s.page_count status ≡ 0
+          → mean (loose (record { segment = s; status = status }))
+            ⇛ dead [ s.atom ]
+              ∗ mean (unlinked (header_of s))
+              ∗ room bool_type (segment_field s 11)
+              ∗ in_pieces false
+      unfolding untouched backing
+      dismantle status is_empty = by do
+        begin [ "segment", "1", "0" ]
+        let n = s.page_count
+        have [ "segment" ] [ "_", "5", "4", "3", "share", "backing", "slots" ] itself
+        have [ "backing" ] [ "around", "gap", "10", "pad", "no padding", "lent owner", "lent" ] itself
+        have [ "lent" ] [ "lent", "spare" ]
+            (first_ones n 32 lent_word page_room (shape_bounds it.shape).2).0
+        have [ "slots" ] [ "parts", "areas", "idle" ] (
+            below_mono n (λ j. slot s j (status j)) (λ j. part j ⋆ area false j ⋆ idle j)
+              (λ j h.
+                along (λ x. mean (slot s j x))
+                  (all_unused (record { segment = s; status = status }) is_empty j h)
+                ⨾ part_back j)
+            ⨾ below_apart n part (λ j. area false j ⋆ idle j)
+            ⨾ mono itself (below_apart n (area false) idle))
+        have [ "parts", "share" ] [ "token", "2" ]
+            (shares_back (segment_share s) (segment_halves s) n)
+        update [ "token" ] [ "dead" ] (token_ends s.atom)
+        update [ "lent owner", "dead" ] [ "7", "dead" ]
+            (word_back emp [ s.atom ] usize_type (segment_field s 7) (owner (mapped s)))
+        have [ "lent", "idle" ] [ "pages" ] (below_together n lent_word idle)
+        update [ "pages", "dead" ] [ "pages", "dead" ] (
+            below_update n (λ j. lent_word j ⋆ idle j) (λ j. unwritten j ⋆ page_rest j)
+              (dead [ s.atom ]) λ j _. page_back j)
+        have [ "pages" ] [ "words", "rest" ] (below_apart n unwritten page_rest)
+        have [ "2", "5", "7" ] [ "2", "5", "7" ]
+            (mono (points_room _ _ _) (mono (points_room _ _ _) (for_each (points_room _ _))))
+        have [ "3", "4" ] [ "3", "4" ] (mono (points_room _ _ _) (points_room _ _ _))
+        finish [ "dead", "0", "10", "3", "4", "2", "5", "7", "words", "1", "pad", "rest", "areas", "spare",
+              "around", "gap", "no padding" ]
+            itself

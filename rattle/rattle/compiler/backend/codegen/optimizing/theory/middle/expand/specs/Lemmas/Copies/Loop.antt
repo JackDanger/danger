@@ -1,0 +1,112 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A loop that counts a register down to 0, doing one line each time round: the shape of a long
+-- copy.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Expanded use Flows, steps, there
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Graph use Code, Graph, branch, plain
+from Rattle.mid.specs.Meaning use Regs, State, apply, effect, finish, goto, state, step, test, write
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, Cond, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.wide_run.specs.Run use Mem, go, stuck as wide_run-specs-Run-stuck
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_same
+from RattleLemmas.Proofs.Tests use eq_of_Passes-eqb, false_unless_Passes
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, not, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub more : Reg → Test
+more i = Test.Int Cond.Ne Width.W64 (Operand.Reg i) (Operand.Imm 0)
+
+abbrev pub bump : Reg → ℕ → Inst
+bump i by = Inst.Bin BinOp.Add Size.S64 i (Operand.Reg i) (Operand.Imm by)
+
+-- the block of the loop, which is numbered b and leaves for `next`
+abbrev pub body : Inst → Reg → ℕ → ℕ → ℕ → Code
+body piece i by b next = ([ plain piece, plain (bump i by) ], branch (more i) b next)
+
+-- the counter's value with j turns to go
+pub record Counter (val : ℕ → ℕ) (by limit : ℕ) : Type 0 where
+  pub word : (j : ℕ) → j ≤ limit → val j < 2 ^ 64
+  pub down : (j : ℕ) → j < limit → (val (suc j) + by % 2 ^ 64) % 2 ^ 64 ≡ val j
+  pub end : val 0 ≡ 0
+  pub left : (j : ℕ) → j < limit → ¬ (val (suc j) ≡ 0)
+
+tested : (i : Reg) (ρ : Regs) (v : ℕ) → ρ i.id ≡ v → v < 2 ^ 64 → test ρ (more i) ≡ not (eqb v 0)
+unfolding compare
+tested i ρ v e word = let low : v % 2 ^ 64 ≡ v = omega in rw (e, low)
+
+mod _ (G : Graph) (area : ℕ) (piece : Inst) (i : Reg) (by b next : ℕ) (after : Code) (val : ℕ → ℕ)
+    (limit : ℕ) (c : Counter val by limit)
+    (here : get_elem? G.blocks b ≡ some (body piece i by b next))
+    (there' : get_elem? G.blocks next ≡ some after) (P : ℕ → Regs → Mem → Type 0)
+    (turn : (j : ℕ) (ρ : Regs) (m : Mem)
+      → P (suc j) ρ m
+      → (m' : Mem) × (effect area ρ m piece ≡ some (write m'))
+        × (ρ i.id ≡ val (suc j))
+        × (j < limit)
+        × P j (update ρ i.id (val j)) m') where
+  abbrev pub Left : State → Mem → Type 0
+  Left t m = (t.lines ≡ after.0) × (t.end ≡ after.1) × (t.area ≡ area) × P 0 t.regs m
+
+  abbrev end : Code
+  end = ([], branch (more i) b next)
+
+  -- one line and the count, from P (suc j) to P j
+  turned : (j : ℕ) (ρ : Regs) (m : Mem) (p : P (suc j) ρ m) (Q : State → Mem → Type 0)
+      → Flows G Q (state end (update ρ i.id (val j)) area) (turn j ρ m p).0
+      → Flows G Q (state (body piece i by b next) ρ area) m
+  unfolding step effect bin
+  turned j ρ m p Q k =
+      let (m', wrote, at, below, p') = turn j ρ m p in
+      let word = c.word (suc j) below in
+      let value : (ρ i.id % 2 ^ 64 + by % 2 ^ 64) % 2 ^ 64 ≡ val j = omega (c.down j below) in
+      let ρ₁ = update ρ i.id (val j) in
+      let counted : step G [ plain (bump i by) ] end.1 ρ area m' ≡ go (λ z'. state end ρ₁ area) m' =
+        rw value refl in
+      steps _ m' (ap (apply ([ plain (bump i by) ], end.1) ρ area m) wrote)
+        λ z. steps _ m' counted λ z'. k
+
+  -- leaving the block's end for block l
+  leaves : (ρ : Regs) (m : Mem) (l : ℕ) (x : Code)
+      → cond (test ρ (more i)) b next ≡ l
+      → get_elem? G.blocks l ≡ some x
+      → step G [] end.1 ρ area m ≡ go (λ z. state x ρ area) m
+  unfolding step finish
+  leaves ρ m l x pick found =
+      ap (goto G ρ area m) (ap some pick)
+      ∙ ap
+          (λ (o : Option Code). elim o [
+            | none ↦ wide_run-specs-Run-stuck
+            | some y ↦ go (λ z. state y ρ area) m
+          ])
+          found
+
+  pub loop : (j : ℕ) (ρ : Regs) (m : Mem)
+      → P (suc j) ρ m
+      → Flows G Left (state (body piece i by b next) ρ area) m
+  loop zero ρ m p =
+      let ρ₁ = update ρ i.id (val 0) in
+      let zeroed = c.end in
+      let stop : test ρ₁ (more i) ≡ false =
+        tested i ρ₁ (val 0) (update_same ρ i.id (val 0)) (c.word 0 omega) ∙ rw zeroed refl in
+      turned zero ρ m p Left (
+        steps _ _ (leaves ρ₁ _ next after (rw stop refl) there')
+          λ z. there (refl, refl, refl, (turn zero ρ m p).4))
+  loop (suc j) ρ m p =
+      let ρ₁ = update ρ i.id (val (suc j)) in
+      let below = (turn (suc j) ρ m p).3 in
+      let going : eqb (val (suc j)) 0 ≡ false =
+        false_unless_Passes _ λ t. c.left j omega (eq_of_Passes-eqb _ _ t) in
+      let again : test ρ₁ (more i) ≡ true =
+        tested i ρ₁ (val (suc j)) (update_same ρ i.id (val (suc j))) (c.word (suc j) omega)
+        ∙ rw going refl in
+      turned (suc j) ρ m p Left (
+        steps _ _ (leaves ρ₁ _ b (body piece i by b next) (rw again refl) here)
+          λ z. loop j ρ₁ _ (turn (suc j) ρ m p).4)

@@ -1,0 +1,484 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An ELF file is an executable of its source if the middle machine follows that source from wherever Linux loads it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.linux.specs.Executable use
+    HasNoWritableCode, IsNeverKilled, Process, is_open, linux_with, outside, snapshot,
+    subscription_at, was_killed
+from Rattle.linux.specs.Internal.Executable use IsExecutableOf, IsHost, MayShow, RunsAs
+from Rattle.linux.specs.Internal.Settings use launched
+from Rattle.linux.specs.Lemmas.Follows.Dispatch use kernel_follows
+from Rattle.linux.specs.Lemmas.Follows.Fairness use middle_run
+from Rattle.linux.specs.Lemmas.Follows.Frame use steps_append
+from Rattle.linux.specs.Lemmas.Follows.InSubset use
+    stage_avoids, stage_keeps_to_subset, stage_sees_itself
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Loaded use
+    IsLoadedAs, first_layout, first_mapped, first_memory, first_movable, first_reservations
+from Rattle.linux.specs.Lemmas.Follows.Relation use Tied
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsScene, Scene, Setup, host_of, linux_host, linux_of, one_seat, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.First use
+    first_is_calm, first_is_group, first_is_plain, first_seating, first_seats
+from Rattle.linux.specs.Lemmas.Follows.Signals.Subscribed use subscribed_at_first
+from Rattle.linux.specs.Lemmas.Follows.Space use Loading, promised_frame
+from Rattle.linux.specs.Lemmas.Follows.Stages use
+    HasHeard, Shows, Stage, live, next_stage, stage_follows_table, stage_is_loose, stage_is_modeled,
+    stage_looks_like, still_has_heard, summary_of
+from Rattle.linux.specs.Lemmas.Follows.Table use Balances, IsBalanced, clear, first_balances
+from Rattle.linux.specs.Lemmas.Follows.Waiters use ShowsWaiters, still_shows_waiters
+from Rattle.linux.specs.Lemmas.Needs use passes_needs
+from Rattle.linux.specs.Lemmas.Rights use stage_has_rights
+from Rattle.linux.specs.NewMemory use IsNew, IsOpened, WaitsForReturn
+from Rattle.x86_processor.specs.Instruction use Host, IsOrdinary, registers_of
+from Rattle.x86_processor.specs.Lemmas.User.Thread use before_instruction, is_between
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleBehavior.Behavior use HangingCalls
+from RattleBehavior.Locals use LocalsNeed
+from RattleFunction.Processor use Processor
+from RattleInstances.Behavior use Allows, IsSafe, Source
+from RattleLanguage.Bytes use range
+from RattleMemory.Memory use ThreadId
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task
+from RattleThreads.Runs use FollowsSource, LooksLike, ProcessSteps, stays
+from RattleX86Process.Proofs.Steps use starts_loose, stays_answerable
+from RattleX86Process.Replies use AllAnswerable, IsLoose
+use X86.Base.Lts
+use X86.Config.Feature
+from X86.Isa use x86Isa
+use X86.Machine.Memory
+from X86.Proofs.Unfold use all
+from X86.State.Regs use UserRegs
+use X86.Std.List
+from X86User.Abi.Elf use File
+from X86User.Linux.Execve.Loaded use
+    EntryRegs, Launch, Launch-task, Launch-valid, ProcessImage, ProcessImage-Valid,
+    ProcessImage-machine, ProcessImage-state, WellFormed, loadable
+use X86User.Linux.Host as Linux
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.Mm.Touch use residentSpace
+use X86User.Linux.Settings
+from X86User.Linux.State use Boot, FdTable-of, KernelTask-new
+use X86User.Machine.Closed
+from X86User.Machine.Closed use Closed
+use X86User.Machine.Properties
+from X86User.Machine.Properties use Run-Fair
+from X86User.Machine.UserConfig use Supports, UserConfig, requiredFeatures
+from X86User.Machine.UserMachine use Thread, Threads-get, space
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+abbrev pub first_process : (processor : Processor)
+    → processor.Registers
+    → (ram : ℕ → ℕ) (mapped : ℕ → Bool) → Middle.Process processor
+first_process _ registers ram mapped = record {
+  tasks = elim [ zero ↦ Task.ready registers | suc _ ↦ Task.absent ];
+  task_count = 1;
+  memory = record { ram = ram; buffers = λ _. [] };
+  mapped = mapped;
+  leaving = λ _. false;
+  stable = λ _ _. false;
+  trace = [];
+  ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+  is_set_up = false;
+  has_stack = false;
+  main_stack = range 0 0;
+  ended = none;
+}
+
+pub record FollowsWhenLoaded (source : Source) (chip : Host) (abi : Abi) (loaded : ProcessImage)
+    (boot : Boot) (launch : Launch) : Type 0 where
+  pub loading : Loading
+  pub ram : ℕ → ℕ
+  pub is_loaded : IsLoadedAs loading ram loaded boot launch
+  pub follows :
+      FollowsSource
+        (linux_host chip abi loading)
+        source
+        (first_process (x86 chip abi) (registers_of loaded.regs) ram (first_mapped loading loaded))
+
+pub starts_ordinary :
+    {entry : ℕ} {context : UserRegs} → EntryRegs entry context → IsOrdinary context
+unfolding all
+starts_ordinary it = record {
+  is_64_bit = (rw it.cs, rw it.systemFlags);
+  is_flat = it.«data».0;
+  has_no_thread_segment = it.«data».1;
+  copies_forward = rw it.flags;
+  has_no_traps = (rw it.systemFlags, rw it.systemFlags);
+  has_default_floats = rw it.floats.1;
+  has_default_keys = it.pkru;
+}
+
+mod _ {setup : Setup} {source : Source} (may_hang : HangingCalls) {start : Process}
+    (first : Stage setup start.machine start.trace) (has_heard : HasHeard setup.subscription start)
+    (follows : FollowsSource (host_of setup) source (summary_of first).process) where
+  heard_when_reached : {now : Process}
+      → Properties.Reachable x86Isa setup.chip.config (linux_of setup) (outside may_hang) start now
+      → HasHeard setup.subscription now
+  heard_when_reached Lts.Reachable.start = has_heard
+  heard_when_reached (Lts.Reachable.step before last) =
+      still_has_heard setup.subscription may_hang (heard_when_reached before) last
+
+  steps_when_reached : {now : Process}
+      → Properties.Reachable x86Isa setup.chip.config (linux_of setup) (outside may_hang) start now
+      → (stage : Stage setup now.machine now.trace) × (labels : List Middle.Label) × ProcessSteps
+          (host_of setup)
+          (summary_of first).process
+          labels
+          (summary_of stage).process
+  steps_when_reached Lts.Reachable.start = (first, [], stays)
+  steps_when_reached (Lts.Reachable.step before last) =
+      let (stage, _, steps) = steps_when_reached before in
+      let next =
+        next_stage (kernel_follows setup) may_hang stage (heard_when_reached before) last in
+      (next.1, _, steps_append steps next.2.steps)
+
+  stage_when_reached : {now : Process}
+      → Properties.Reachable x86Isa setup.chip.config (linux_of setup) (outside may_hang) start now
+      → Stage setup now.machine now.trace
+  stage_when_reached reached = (steps_when_reached reached).0
+
+  looks_like : (now : Process)
+      → HasHeard setup.subscription now
+      → (stage : Stage setup now.machine now.trace)
+      → LooksLike (summary_of stage).process (snapshot now)
+  looks_like now same stage =
+      subst
+        (λ world. LooksLike (summary_of stage).process (snapshot (record now { world = world })))
+        (sym same) (stage_looks_like stage)
+
+  shown_when_reached : (now : Process)
+      → Properties.Reachable x86Isa setup.chip.config (linux_of setup) (outside may_hang) start now
+      → MayShow source (snapshot now)
+  shown_when_reached now reached =
+      let (stage, labels, steps) = steps_when_reached reached in
+      ∣ follows.is_explained labels _ steps _ (looks_like now (heard_when_reached reached) stage) ∣₁
+
+  all_answerable : {now : Process}
+      → AllAnswerable start.machine
+      → Properties.Reachable x86Isa setup.chip.config (linux_of setup) (outside may_hang) start now
+      → AllAnswerable now.machine
+  all_answerable each Lts.Reachable.start = each
+  all_answerable each (Lts.Reachable.step before (Closed.ofWorld _ _)) = all_answerable each before
+  all_answerable each (Lts.Reachable.step before (Closed.ofMachine step)) =
+      stays_answerable _ _ _ _ _ _ _ step (stage_is_loose (stage_when_reached before))
+        (all_answerable each before)
+  all_answerable each (Lts.Reachable.step before (Closed.sync step _)) =
+      stays_answerable _ _ _ _ _ _ _ step (stage_is_loose (stage_when_reached before))
+        (all_answerable each before)
+
+  new_is_in_window : {slot page : ℕ} {now : Process}
+      → IsNew setup.chip.config (linux_of setup) (outside may_hang) start slot page now
+      → (stage : Stage setup now.machine now.trace) × HasHeard setup.subscription now
+        × Shows (summary_of stage) slot page
+  unfolding residentSpace space
+  new_is_in_window {slot} {page}
+        (IsNew.opens {before} {now} reached step is_own was_inside opened inside) =
+      let heard = heard_when_reached reached in
+      let next =
+        next_stage (kernel_follows setup) may_hang (stage_when_reached reached) heard step in
+      let (kind, address, place, within, found, is_new) =
+        transport
+          (λ i.
+            IsOpened
+              (space (linux_of setup)
+                (stage_sees_itself (stage_when_reached reached) slot was_inside i))
+              (space (linux_of setup) (stage_sees_itself next.1 slot inside i)) page)
+          opened in
+      let (frame, promised, back) =
+        promised_frame before.kernel.pages now.kernel.pages kind address place found in
+      (next.1, still_has_heard setup.subscription may_hang heard step,
+        elim (next.3.opens slot kind page frame is_own inside (rw within at promised)) [
+          | inl old ↦ absurd (is_new (back (rw within old)))
+          | inr shown ↦ shown
+        ])
+  new_is_in_window {slot} {page} (IsNew.stays earlier step inside) =
+      let (stage, heard, shown) = new_is_in_window earlier in
+      let next = next_stage (kernel_follows setup) may_hang stage heard step in
+      (next.1, still_has_heard setup.subscription may_hang heard step,
+        next.3.keeps slot page shown inside)
+
+  waits_for_return : WaitsForReturn setup.chip.config (linux_of setup) (outside may_hang) start
+  waits_for_return _ slot other page differ is_new =
+      let (stage, _, shown) = new_is_in_window is_new in
+      stage_avoids stage slot other page differ shown
+
+  mod _
+      (run : Properties.Run x86Isa setup.chip.config
+        (linux_of setup)
+        (outside may_hang)
+        start) where
+    step_at : (time : ℕ)
+        → Closed.Step x86Isa setup.chip.config
+            (linux_of setup)
+            (outside may_hang)
+            (run.state time)
+            (run.label time)
+            (run.state (suc time))
+    step_at time =
+        let same : time + 1 ≡ suc time = omega in
+        subst
+          (λ next.
+            Closed.Step x86Isa setup.chip.config (linux_of setup) (outside may_hang)
+              (run.state time) (run.label time) (run.state next))
+          same (run.step time)
+
+    heard_at : (time : ℕ) → HasHeard setup.subscription (run.state time)
+    heard_at zero = subst (HasHeard setup.subscription) (sym run.first) has_heard
+    heard_at (suc time) = still_has_heard setup.subscription may_hang (heard_at time) (step_at time)
+
+    abbrev Begins : Process → Type 0
+    Begins it =
+        (stage : Stage setup it.machine it.trace) × ((summary_of stage).process
+          ≡ (summary_of first).process)
+
+    at_first : Begins (run.state 0)
+    at_first = subst Begins (sym run.first) (first, refl)
+
+    abbrev stage_at : (time : ℕ) → Stage setup (run.state time).machine (run.state time).trace
+    stage_at zero = at_first.0
+    stage_at (suc time) =
+        (next_stage (kernel_follows setup) may_hang (stage_at time) (heard_at time)
+          (step_at time)).1
+
+    run_is_allowed :
+        Run-Fair run
+        → IsNeverKilled run.state
+        → Allows source may_hang λ time. snapshot (run.state time)
+    run_is_allowed fair unkilled =
+        let next = λ (time : ℕ).
+          next_stage (kernel_follows setup) may_hang (stage_at time) (heard_at time)
+            (step_at time) in
+        let (middle, same) =
+          middle_run may_hang run.state run.label step_at fair
+            (λ time.
+              (λ i. was_killed (record (run.state time) { world = sym (heard_at time) i }))
+              ∙ unkilled time)
+            stage_at (λ time. (next time).0) (λ time. (next time).2) λ time. (next time).4 in
+        let at = λ (time : ℕ).
+          ap (λ (states : ℕ → Middle.Process (processor_of setup)). states time) same in
+        follows.is_allowed may_hang middle _ (at 0 ∙ at_first.1) λ time.
+          subst (λ it. LooksLike it (snapshot (run.state time))) (sym (at time))
+            (looks_like (run.state time) (heard_at time) (stage_at time))
+
+mod _ {source : Source} {chip : Host} {abi : Abi} {loaded : ProcessImage} {boot : Boot}
+    {launch : Launch} (given : FollowsWhenLoaded source chip abi loaded boot launch)
+    {host : Linux.Host} {file : File} (is_host : IsHost source host launch)
+    (loose : IsLoose (ProcessImage-state loaded boot launch)) (has_room : boot.vdsoStack + 8 ≤ 4096)
+    (valid : ProcessImage-Valid loaded boot file launch)
+    (formed : WellFormed (ProcessImage-machine loaded boot launch)) (allocator : Allocator) where
+  abbrev the_setup : Setup
+  the_setup = record {
+    chip = chip;
+    abi = abi;
+    loading = given.loading;
+    filter = launch.seccomp;
+    inherited = is_open (ProcessImage-state loaded boot launch);
+    subscription = subscription_at launch;
+    allocator = allocator;
+  }
+
+  abbrev first_scene : Scene the_setup
+  first_scene = record {
+    kernel = ProcessImage-state loaded boot launch;
+    events = [];
+    process =
+        first_process (x86 chip abi) (registers_of loaded.regs) given.ram
+          (first_mapped given.loading loaded);
+    seats = first_seats;
+    reserved = first_reservations loaded;
+    duties = λ _. clear;
+    world = subscription_at launch;
+  }
+
+  nobody_sleeps : (id : ThreadId) → sleeps_on (first_scene.process.tasks id) ≡ none
+  nobody_sleeps zero = refl
+  nobody_sleeps (suc _) = refl
+
+  nobody_waits : ShowsWaiters first_scene.process
+  nobody_waits = record {
+    each = elim [ zero ↦ refl | suc _ ↦ refl ];
+    are_born = elim [ zero ↦ λ _. omega | suc _ ↦ λ never. absurd (false≢true never) ];
+  }
+
+  first_is_scene : IsScene first_scene
+  unfolding ProcessImage-state
+  first_is_scene = record {
+    plain = first_is_plain loaded boot launch given.is_loaded.has_limit loose;
+    group = first_is_group loaded boot launch valid.pid;
+    layout = first_layout valid formed given.is_loaded has_room;
+    movable = first_movable valid formed given.is_loaded has_room _;
+    leaving = record { each = λ _ never. absurd (false≢true never) };
+    queue = record {
+      has_only = λ _ member. elim member [ ];
+      has_all = λ id address asleep_at.
+          absurd (none-ne-some address (sym (nobody_sleeps id) ∙ asleep_at));
+      has_no_repeats = List.Pairwise.nil;
+    };
+    seating =
+        first_seating loaded boot launch first_scene.process.tasks valid.pid
+          (elim [ zero ↦ λ never. absurd omega | suc _ ↦ λ _. refl ]);
+    is_running = refl;
+    set_up = λ never. absurd (false≢true never);
+    ordinary = refl;
+    trace = refl;
+    ledger = record {
+      are_plain = refl;
+      bytes = omega;
+      unmaps = omega;
+      threads = omega;
+      refused_maps = λ _. omega;
+      refused_threads = omega;
+    };
+  }
+
+  first_is_balanced : IsBalanced the_setup.inherited first_scene.kernel.current [] λ _. clear
+  unfolding ProcessImage-state FdTable-of
+  first_is_balanced =
+      subst (λ limit. Balances the_setup.inherited (first_scene.kernel.fds, limit) [] λ _. clear)
+        (sym loose.has_no_fd_limit) (first_balances _ _)
+
+  first_is_tied :
+      Tied [ Thread.ready loaded.regs ] (Memory.initial loaded.contents) first_scene λ _. false
+  unfolding Threads-get
+  first_is_tied = record {
+    scene = first_is_scene;
+    table = first_is_balanced;
+    subscribed =
+        unfold ProcessImage-state Launch-task KernelTask-new in
+        subscribed_at_first launch
+          (Launch-task launch boot.settings loaded.pid loaded.altStackFlags) refl;
+    same_count = refl;
+    matches =
+        first_memory valid formed given.is_loaded has_room first_scene.seats
+          (one_seat first_is_scene.seating);
+    each = elim [
+      | zero ↦ (0, Task.ready (registers_of loaded.regs),
+          record {
+            seat = refl;
+            task = inl refl;
+            mood = first_is_calm loaded boot launch;
+            reserved = tt;
+            drained = λ _. refl;
+            seen =
+                (λ _ never. absurd (false≢true never), λ _ n never. absurd (none-ne-some n never));
+          },
+          is_between (before_instruction (starts_ordinary valid.regs) λ set. set))
+      | suc _ ↦ (refl, refl)
+    ];
+  }
+
+  pub runs_when_loaded : (may_hang : HangingCalls)
+      → chip.uses_avx512 ≡ source.config.uses_avx512
+      → RunsAs source chip.config may_hang
+          (record {
+            machine = ProcessImage-machine loaded boot launch;
+            world = subscription_at launch;
+            trace = [];
+          })
+          (linux_with allocator)
+  unfolding ProcessImage-machine Threads-get
+  runs_when_loaded may_hang same_subset =
+      let start : Process = record {
+        machine = ProcessImage-machine loaded boot launch;
+        world = subscription_at launch;
+        trace = [];
+      } in
+      let first : Stage the_setup start.machine [] =
+        live first_scene (λ _. false) refl refl first_is_tied
+          (λ labels now steps goes_on. (given.follows.is_sound labels now steps goes_on,
+            λ id.
+              passes_needs is_host (now.tasks id)
+                (given.follows.is_needed labels now steps goes_on id),
+            still_shows_waiters steps nobody_waits))
+          refl in
+      record {
+        is_defined = λ _ reached.
+            stage_is_modeled may_hang _
+              (stage_when_reached may_hang {start = start} first refl given.follows reached)
+              (all_answerable may_hang {start = start} first refl given.follows
+                (elim [
+                  | zero ↦ λ _ _ never. absurd (cc only never)
+                  | suc _ ↦ λ _ _ never. absurd (cc only never)
+                ])
+                reached);
+        keeps_to_subset = λ _ reached. rw (← same_subset) (
+            stage_keeps_to_subset
+              (stage_when_reached may_hang {start = start} first refl given.follows reached));
+        has_rights = λ _ reached.
+            stage_has_rights
+              (stage_when_reached may_hang {start = start} first refl given.follows reached);
+        waits_for_return = waits_for_return may_hang {start = start} first refl given.follows;
+        follows_table = λ _ reached.
+            stage_follows_table
+              (stage_when_reached may_hang {start = start} first refl given.follows reached);
+        is_explained = shown_when_reached may_hang {start = start} first refl given.follows;
+        is_allowed = run_is_allowed may_hang {start = start} first refl given.follows;
+      }
+
+pub has_baseline : (config : UserConfig)
+    → Supports config requiredFeatures
+    → Supports config [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
+unfolding requiredFeatures
+has_baseline _ required core = grind_qf only (required core)
+
+vdso_has_room : (host : Linux.Host)
+    → Settings.valid host.settings ≡ true
+    → (Linux.boot host).vdsoStack + 8 ≤ 4096
+unfolding Linux.boot Settings.valid
+vdso_has_room _ is_valid = grind_qf only is_valid
+
+abbrev pub chip_of :
+    {host : Linux.Host} {source : Source} {launch : Launch} → IsHost source host launch → Host
+chip_of {host} {source} is_host = record {
+  config = host.config;
+  has_baseline = has_baseline host.config is_host.is_modeled.config.features;
+  uses_avx512 = source.config.uses_avx512;
+  has_avx512 = is_host.has_avx512;
+}
+
+pub is_executable : (source : Source) (file : File)
+    → ((launch : Launch) → Launch-valid launch ≡ true → loadable file launch ≡ true)
+    → HasNoWritableCode file
+    → (locals_size : ℕ) → LocalsNeed source.program.declarations locals_size
+    → ((host : Linux.Host) (loaded : ProcessImage) (launch : Launch)
+          (is_host : IsHost (launched launch locals_size source) host launch)
+        → IsSafe (launched launch locals_size source)
+        → ProcessImage-Valid loaded (Linux.boot host) file launch
+        → WellFormed (ProcessImage-machine loaded (Linux.boot host) launch)
+        → (abi : Abi) × FollowsWhenLoaded
+            (launched launch locals_size source)
+            (chip_of is_host)
+            abi loaded
+            (Linux.boot host)
+            launch)
+    → IsExecutableOf source file
+is_executable source _ loads is_read_only locals_size needed follows = record {
+  loads = loads;
+  no_writable_code = is_read_only;
+  locals_size = locals_size;
+  locals_need_it = needed;
+  runs = λ host launch may_hang start safe is_host starts allocator.
+      let (loaded, valid, same, formed) = starts.machine in
+      let is_formed = subst WellFormed same formed in
+      let is_start : start ≡ record {
+        machine = ProcessImage-machine loaded (Linux.boot host) launch;
+        world = subscription_at launch;
+        trace = [];
+      } =
+        λ i. record { machine = same i; world = starts.world i; trace = starts.trace i } in
+      subst
+        (λ it.
+          RunsAs (launched launch locals_size source) host.config may_hang it
+            (linux_with allocator))
+        (sym is_start)
+        (runs_when_loaded (follows host loaded launch is_host safe valid is_formed).1 is_host
+          (starts_loose loaded (Linux.boot host) launch is_host.is_loose valid.pid)
+          (vdso_has_room host is_host.is_modeled.settings) valid is_formed allocator may_hang refl);
+}

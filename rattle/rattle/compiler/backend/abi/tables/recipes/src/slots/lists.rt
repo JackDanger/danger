@@ -1,0 +1,279 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Steps on the lists that slots keep.
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_TERMS };
+ghost { from Rattle.mir.types use rvalue-GenericArg as GenericArg };
+ghost { from Rattle.recipes.specs.Slots use HasAt, as_known, is_risky, offset_of, request_of };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleTables.Requests use in_slot };
+ghost { from RattleTables.Table use IsIn };
+ghost { from native.List use get_elem? as get_elem__ };
+ghost { from std.Option use some };
+
+use super::{Ask, Wanted};
+use crate::Error;
+use crate::chains::{Chains, mixed};
+use crate::few::{Few, make_room};
+use limits::{MAX_TERMS, MAX_UNINDEXED_TERMS};
+use mir::{GenericArg, List, Term, TermBuf, TermIndex};
+
+pub(super) fn argument_offset(index: u32) -> i32
+    requires { index < MAX_TERMS }
+    ensures { result ≡ pos (24 + 8 * index) }
+{
+    (24 + 8 * index) as i32
+}
+
+pub(super) fn slot_offset(is_plain: bool, index: usize) -> i32
+    requires { index < MAX_TERMS }
+    ensures { result ≡ offset_of is_plain (in_slot index) }
+{
+    if is_plain {
+        (8 * index) as i32
+    } else {
+        -16 - (8 * index) as i32
+    }
+}
+
+pub(super) fn find_or_add(asks: &mut Vec<Ask>, chains: &mut Chains, ask: Ask) -> usize
+    requires { chains.old ≤ length asks.old }
+    ensures links { chains.new ≤ length asks.new }
+    ensures keeps { (more : _) × (asks.new ≡ asks.old ++ more) }
+    ensures has { HasAt asks.new result (request_of ask) }
+{
+    if let Some(index) = find(asks.as_slice(), chains, &ask) {
+        return index;
+    }
+
+    reserve_first(asks, ask.wanted);
+    let index = asks.len();
+    asks.push(ask);
+    link_asks(asks.as_slice(), chains);
+    index
+}
+
+/// An offset may be zero, and slot 0 may not.
+fn reserve_first(asks: &mut Vec<Ask>, wanted: Wanted)
+    ensures { (more : _) × (asks.new ≡ asks.old ++ more) }
+{
+    make_room(asks, 12);
+    let mut filler = filler_for(asks.len(), wanted);
+    asks.append(&mut filler);
+}
+
+fn filler_for(index: usize, wanted: Wanted) -> Vec<Ask> {
+    let mut filler = Vec::new();
+    if index == 0 && matches!(wanted, Wanted::Offset(_)) {
+        filler.push(Ask {
+            wanted: Wanted::Nothing,
+            arguments: Few::new(0),
+            path: Vec::new(),
+        });
+    }
+    filler
+}
+
+pub(super) fn find(asks: &[Ask], chains: &Chains, ask: &Ask) -> Option<usize>
+    requires { chains.now ≤ length asks.now }
+    ensures { IfSome result λ index. HasAt asks.now index (request_of ask.now) }
+{
+    if chains.len() > 0
+        && let Some(index) = find_linked(asks, chains, ask)
+    {
+        return Some(index);
+    }
+    for index in chains.len()..asks.len() {
+        if is_same(&asks[index], ask) {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn find_linked(asks: &[Ask], chains: &Chains, ask: &Ask) -> Option<usize>
+    requires { chains.now ≤ length asks.now }
+    ensures { IfSome result λ index. HasAt asks.now index (request_of ask.now) }
+{
+    let mut next = chains.latest(key_of(ask));
+    while let Some(index) = next {
+        if is_same(&asks[index], ask) {
+            return Some(index);
+        }
+        next = chains.before(index);
+    }
+    None
+}
+
+fn link_asks(asks: &[Ask], chains: &mut Chains)
+    requires { chains.old ≤ length asks.now }
+    ensures { chains.new ≤ length asks.now }
+{
+    if asks.len() > MAX_UNINDEXED_TERMS {
+        for index in chains.len()..asks.len() {
+            chains.add(key_of(&asks[index]));
+        }
+    }
+}
+
+fn key_of(ask: &Ask) -> u64 {
+    let (kind, first, second) = match ask.wanted {
+        Wanted::Nothing => (0, 0, 0),
+        Wanted::Term(term) => (1, term as u64, 0),
+        Wanted::Offset(term) => (2, term as u64, 0),
+        Wanted::Field(term) => (3, term as u64, 0),
+        Wanted::Callee(id) => (4, id.to_bits(), 0),
+        Wanted::Method(witness, index) => (5, witness as u64, index as u64),
+        Wanted::Vtable(witness) => (6, witness as u64, 0),
+        Wanted::Constant(witness, index) => (7, witness as u64, index as u64),
+    };
+    let mut key = mixed(mixed(mixed(0, kind), first), second);
+    for term in ask.arguments.as_slice() {
+        key = mixed(key, *term as u64);
+    }
+    for (variant, number) in ask.path.as_slice() {
+        key = mixed(mixed(key, *variant as u64), *number as u64);
+    }
+    key
+}
+
+pub(super) fn has_term(terms: &[TermIndex], chains: &Chains, term: TermIndex) -> bool
+    requires { chains.now ≤ length terms.now }
+    ensures { result ≡ true → IsIn term terms.now }
+{
+    // No two terms have the same key, and none comes twice.
+    if chains.len() > 0
+        && let Some(index) = chains.latest(mixed(0, term as u64))
+        && terms[index] == term
+    {
+        return true;
+    }
+    for index in chains.len()..terms.len() {
+        if terms[index] == term {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn link_terms(terms: &[TermIndex], chains: &mut Chains)
+    requires { chains.old ≤ length terms.now }
+    ensures { chains.new ≤ length terms.now }
+{
+    if terms.len() > MAX_UNINDEXED_TERMS {
+        for index in chains.len()..terms.len() {
+            chains.add(mixed(0, terms[index] as u64));
+        }
+    }
+}
+
+#[inline]
+fn is_same(a: &Ask, b: &Ask) -> bool
+    ensures { result ≡ true → request_of a.now ≡ request_of b.now }
+{
+    if a.wanted != b.wanted || !are_same_terms(a.arguments.as_slice(), b.arguments.as_slice()) {
+        return false;
+    }
+    is_same_path(a.path.as_slice(), b.path.as_slice())
+}
+
+fn are_same_terms(a: &[TermIndex], b: &[TermIndex]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    a == b
+}
+
+fn is_same_path(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+
+    for item in 0..a.len() {
+        if !is_same_at(a, b, item) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_same_at(a: &[(u32, u32)], b: &[(u32, u32)], index: usize) -> bool
+    requires { index < length a.now × index < length b.now }
+    ensures { result ≡ true → get_elem__ a.now index ≡ get_elem__ b.now index }
+{
+    is_same_field(field_at(a, index), field_at(b, index))
+}
+
+fn is_same_field(a: (u32, u32), b: (u32, u32)) -> bool
+    ensures { result ≡ true → a ≡ b }
+{
+    a.0 == b.0 && a.1 == b.1
+}
+
+fn field_at(path: &[(u32, u32)], index: usize) -> (u32, u32)
+    requires { index < length path.now }
+    ensures { get_elem__ path.now index ≡ some result }
+{
+    path[index]
+}
+
+pub(crate) fn known_terms(arguments: List<'_, GenericArg>) -> Result<Few<TermIndex, 8>, Error>
+    ensures { IfOk result λ terms. arguments ≡ as_known terms.items }
+{
+    let mut terms = Few::new(0);
+    for argument in arguments {
+        terms.push(known_term(argument)?);
+    }
+    Ok(terms)
+}
+
+fn known_term(argument: GenericArg) -> Result<TermIndex, Error>
+    ensures { IfOk result λ term. argument ≡ GenericArg.Known term }
+{
+    match argument {
+        GenericArg::Known(term) => Ok(term),
+        _ => Err(Error::TableArgument),
+    }
+}
+
+pub(super) fn copy_indices(terms: List<'_, TermIndex>) -> Few<TermIndex, 8>
+    ensures { result.items ≡ terms }
+{
+    let mut copy = Few::new(0);
+    for term in terms {
+        copy.push(term);
+    }
+    copy
+}
+
+pub(super) fn copy_terms(terms: List<'_, Term<'_>>) -> TermBuf
+    ensures { result ≡ terms }
+{
+    let mut copy = TermBuf::new();
+    for term in terms {
+        copy.push(&term);
+    }
+    copy
+}
+
+pub(super) fn any_may_fail(terms: List<'_, Term<'_>>) -> bool {
+    for term in terms {
+        if may_fail(&term) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a term may have no value, though all that it names have.
+pub(crate) fn may_fail(term: &Term<'_>) -> bool
+    ensures { result ≡ is_risky term.now }
+{
+    match term {
+        Term::Part(_, _) | Term::Apply(_, _) | Term::Array(_, _) | Term::Simd(_, _) => true,
+        _ => false,
+    }
+}

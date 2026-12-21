@@ -1,0 +1,279 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for atomics and the fence. `State/Messages.antt` says what a step does to a word.
+mod Atomics {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Quantifiers use exists, given, truth
+from RattleAssertions.Views use ⊆_trans, ◌⊆◌
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, atomic, fence
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Message, View, after_fence, join
+from RattleMachine.Proofs.Messages use NoneBelow
+from RattleMachine.World use
+    World, atomic_answer, latest_writes, needs_a_number, perform, perform_atomic
+from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌ as and_with
+from RattleSep.Milestones {𝓁} use nothing_visible
+from RattleSep.Obtaining use learn
+from RattleSep.Operations.Requests {𝓁} use by_everything, by_fresh_replies, requesting
+from RattleSep.Quantifiers use for_all_facts
+from RattleSep.Script {𝓁} use without_world, ◌▸◌
+from RattleSep.State.Messages {𝓁} use AtomicStep, HoldNumbers, is_stale, messages_after
+from RattleSep.State.Steps {𝓁} use despite_update, heap_step, step_defined
+from RattleSep.State.Wait {𝓁} use heap_after_fence, heap_fenced
+from RattleSep.State.Word {𝓁} use heap_atomic, heap_passed, word_after
+pub from RattleSep.State.Word {𝓁} use bytes_to_word, word_has_shape, word_to_bytes
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, along, assoc, assoc', at_later, at_mono, at_objective, at_split, first, forget,
+    from_view, itself, mono, second, unchanged, under, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use seen_at
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use
+    at_exists, choosing, exists_objective, for_all, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    basic, begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen
+from RattleTriples.Memory {𝓁} use Machine, fenced, snapshot, word_at
+from RattleTriples.Milestones {𝓁} use visible
+from RattleTriples.Rule {𝓁} use Claim, Logic, Reply, everything
+from RattleTriples.State {𝓁} use machine_state
+from RattleTriples.State.Sleep {𝓁} use sleep_state
+from RattleTriples.State.Trace {𝓁} use trace_state
+from RattleTriples.Triple {𝓁} use Triple
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A word as the world has it, at a view that the thread may not have seen.
+pub record OpenWord : Type 0 where
+  pub start : View
+  pub view : View
+  pub messages : List Message
+
+abbrev answering : (o : AtomicOp) → Result (Bytes × World) → Result (AtomicAnswer o × World)
+answering o r = and_with r λ result. done (atomic_answer o result.0, result.1)
+
+still_defined :
+    (o : AtomicOp) (r : Result (Bytes × World)) → ¬ (r ≡ undefined) → ¬ (answering o r ≡ undefined)
+still_defined o undefined h e = h refl
+still_defined o impossible h e = cc only e
+still_defined o (done _) h e = cc only e
+
+answered : (o : AtomicOp) (answer : AtomicAnswer o) (after : World) (r : Result (Bytes × World))
+    → answering o r ≡ done (answer, after)
+    → (old : Bytes) × (r ≡ done (old, after)) × (atomic_answer o old ≡ answer)
+answered o answer after undefined e = absurd cc
+answered o answer after impossible e = absurd cc
+answered o answer after (done result) e =
+    let both : ◌≡◌ {A = AtomicAnswer o × World} (atomic_answer o result.0, result.1)
+        (answer, after) =
+      cc in
+    (result.0, λ i. done (result.0, (both i).1), λ i. (both i).0)
+
+-- An accessor's `numbers`, for a load, a store or a swap.
+pub needs_no_number {ℓ} : {A : Type ℓ} → false ≡ true → A
+needs_no_number clash = absurd (false≢true clash)
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  pub when_needed : {P : Assertion} (needed : Bool) (fact : Type 0)
+      → (needed ≡ true → P ⊢ truth fact)
+      → P ⊢ truth (needed ≡ true → fact)
+  when_needed true _ e = e refl ⨾ for_each λ h. give λ _. h
+  when_needed false _ _ = forget ⨾ give needs_no_number
+
+  pub fenced_objective : (V : View) → Objective (fenced V)
+  unfolding fenced snapshot
+  fenced_objective V =
+      exists_objective
+        λ h. exists_objective λ _. exists_objective λ i. M.snapshots.entry_objective i _
+
+  pub fenced_twice : (V : View) → fenced V ⊢ fenced V ∗ fenced V
+  unfolding fenced snapshot
+  fenced_twice V = for_each λ h. for_each λ within. for_each λ i.
+      let again : M.snapshots.entry i (record { lower = h }) ⊢ fenced V =
+        choosing _ h (choosing _ within (choosing _ i itself)) in
+      M.snapshots.twice i _ ⨾ mono again again
+
+  pub fenced_less : {U V : View} → U ⊆ V → fenced V ⊢ fenced U
+  unfolding fenced
+  fenced_less less = for_each λ h. for_each λ within. choosing _ h (give (⊆_trans less within))
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  -- How a thread with P, at any view V, gets a word out of the world and puts it back after a step.
+  pub record Accessor (o : AtomicOp) (p : Pointer) (size : ℕ) (P : Assertion)
+      (Φ : (stale : Bool) → AtomicAnswer o → Assertion) : Type (𝓁 + 2) where
+    pub Rest : (V : View) → OpenWord → Assertion
+    pub numbers :
+        needs_a_number o ≡ true
+        → (V : View) (x : OpenWord) → Rest V x ⊢ truth (HoldNumbers size x.messages)
+    pub opens : (V : View)
+        → Update emp ((L.world ∗ L.outer) ∗ P at V) (
+            exists λ (x : OpenWord).
+              given (x.start ⊆ V) (word_at p size x.start x.messages at x.view ∗ Rest V x))
+    pub closes : (V : View) (x : OpenWord) (s : AtomicStep o size V x.messages)
+        → Update emp (word_at p size x.start (messages_after s) at join x.view s.view ∗ Rest V x) (
+            (L.world ∗ L.outer)
+            ∗ Φ (is_stale s.position) (atomic_answer o s.position.found.bytes) at s.view)
+
+  -- The same, for a thread that has heard that the writes below `horizon` are visible.
+  pub record FreshAccessor (horizon : ℕ) (o : AtomicOp) (p : Pointer) (size : ℕ) (P : Assertion)
+      (Φ : AtomicAnswer o → Assertion) : Type (𝓁 + 2) where
+    pub Rest : (V : View) → OpenWord → Assertion
+    pub numbers :
+        needs_a_number o ≡ true
+        → (V : View) (x : OpenWord) → Rest V x ⊢ truth (HoldNumbers size x.messages)
+    pub opens : (V : View)
+        → Update emp ((L.world ∗ L.outer) ∗ P at V) (
+            exists λ (x : OpenWord).
+              given (x.start ⊆ V) (word_at p size x.start x.messages at x.view ∗ Rest V x))
+    pub closes : (V : View) (x : OpenWord) (s : AtomicStep o size V x.messages)
+        → NoneBelow horizon s.position.passed
+        → Update emp
+            (word_at p size x.start (messages_after s) at join x.view s.view ∗ Rest V x)
+            ((L.world ∗ L.outer) ∗ Φ (atomic_answer o s.position.found.bytes) at s.view)
+
+  mod _ {horizon : ℕ} {o : AtomicOp} {p : Pointer} {size : ℕ} {P : Assertion}
+      {Φ : AtomicAnswer o → Assertion} (how : FreshAccessor horizon o p size P Φ) where
+    one_reply :
+        (c : Claim) (w : World) (n : ℕ) (x : OpenWord)
+        (r : Reply c.thread (atomic acquire_release o p size) w)
+        → NoneBelow horizon (latest_writes w p size r.choice)
+        → x.start ⊆ w.history.views c.thread
+        → (needs_a_number o ≡ true → HoldNumbers size x.messages)
+        → Update emp
+            (machine_state w n
+              ∗ word_at p size x.start x.messages at x.view
+              ∗ how.Rest (w.history.views c.thread) x)
+            (everything r.after n ∗ Φ r.answer at r.after.history.views c.thread)
+    unfolding machine_state
+    one_reply c w n x r is_fresh since numbers = by do
+      begin [ "state", "word", "rest" ]
+      let result =
+          answered o r.answer r.after (perform_atomic D.target c.thread o p size r.choice w)
+            r.performed
+      have [ "state" ] [ "heap", "sleep", "log", "setbacks" ] itself
+      passed ←
+          learn [ "heap", "word" ]
+            (heap_passed c.thread o p size r.choice w x.start x.view x.messages since)
+      update [ "heap", "word" ] [ "step" ]
+          (heap_atomic c.thread o p size r.choice w x.start x.view x.messages since numbers)
+      kept ← obtain "step" (
+          along
+            (heap_step c.thread w
+              (word_after c.thread o p size r.choice w x.start x.view x.messages since))
+            result.1)
+      have [ "step" ] [ "heap", "word" ] itself
+      y ← obtain "word" (at_exists _ _ _)
+      have [ "word" ] [ "word", "seen" ]
+          (at_split _ _ _ ⨾ mono (from_view _ (at_objective _ _)) (seen_at _ _))
+      later ← obtain "seen" itself
+      update [ "word", "rest" ] [ "world", "post" ] (
+          how.closes (w.history.views c.thread) x y.0 (
+            subst (NoneBelow horizon) (ap (latest_writes w p size) y.2 ∙ passed y.0.position)
+              is_fresh))
+      have [ "sleep" ] [ "sleep" ] (
+          along (λ s. sleep_state s w.history.woken) kept.0
+          ⨾ along (sleep_state r.after.sleepers) kept.1)
+      have [ "log" ] [ "log" ] (along trace_state kept.2)
+      have [ "post" ] [ "post" ]
+          (at_mono _ (along Φ (ap (atomic_answer o) (sym y.1) ∙ result.2)) ⨾ at_later _ later)
+      have [ "world", "heap", "sleep", "log", "setbacks" ] [ "everything" ] itself
+      finish [ "everything", "post" ] itself
+
+    pub fresh_atomic_rule : {c : Claim}
+        → Triple c (visible horizon ∗ P) (requesting (atomic acquire_release o p size)) Φ
+    unfolding machine_state
+    fresh_atomic_rule {c} = by_fresh_replies P horizon (atomic acquire_release o p size) Φ λ w n.
+        assoc _ _ _
+        ⨾ without_world (
+            by do
+              begin [ "world", "state", "p" ]
+              update [ "world", "p" ] [ "word" ] (how.opens (w.history.views c.thread))
+              x ← obtain "word" itself
+              since ← obtain "word" itself
+              have [ "word" ] [ "word", "rest" ] itself
+              numbers ← learn [ "rest" ] (
+                  when_needed (needs_a_number o) _
+                    λ needed. how.numbers needed (w.history.views c.thread) x)
+              safe ← learn [ "state", "word" ] (
+                  for_all_facts
+                    (λ age. ¬ (
+                      perform D.target c.thread (atomic acquire_release o p size) age w
+                      ≡ undefined))
+                    (λ _. hlevel)
+                    λ age.
+                      let r = perform_atomic D.target c.thread o p size age w in
+                      mono (first _) itself
+                      ⨾ despite_update (¬ (r ≡ undefined)) (
+                          without_world (
+                            heap_atomic c.thread o p size age w x.start x.view x.messages since
+                              numbers)
+                          ⨾ under (
+                              step_defined c.thread w
+                                (word_after c.thread o p size age w x.start x.view x.messages since)
+                                r))
+                      ⨾ for_each λ h. give (still_defined o r h))
+              finish [ "state", "word", "rest" ] (
+                  choosing _ safe
+                    (for_all λ r. without_world (one_reply c w n x r.0 r.1 since numbers))))
+
+  none_below_zero : (writes : List Message) → NoneBelow 0 writes
+  none_below_zero [] = refl
+  none_below_zero (_ ∷ rest) = let h = none_below_zero rest in grind
+
+  pub atomic_rule :
+      {o : AtomicOp} {p : Pointer} {size : ℕ} {P : Assertion}
+      {Φ : Bool → AtomicAnswer o → Assertion} (how : Accessor o p size P Φ) {c : Claim}
+      → Triple c P
+          (requesting (atomic acquire_release o p size))
+          λ answer. exists λ stale. Φ stale answer
+  atomic_rule {o} {p} {size} {P} {Φ} how =
+      let any_way : FreshAccessor 0 o p size P (λ answer. exists λ stale. Φ stale answer) = record {
+        Rest = how.Rest;
+        numbers = how.numbers;
+        opens = how.opens;
+        closes = λ V x s _.
+            how.closes V x s
+            ▸ entailed (mono itself (at_mono _ (choosing _ (is_stale s.position) itself)));
+      } in
+      strengthen (add_emp ⨾ mono nothing_visible itself) (fresh_atomic_rule any_way)
+
+  -- A fence publishes the thread's view, and acquires any that the world shows to be published.
+  pub fence_rule : {c : Claim} (P Q : Assertion)
+      → ((V : View)
+          → Update (L.world ∗ L.outer) (P at V ∗ fenced V) (exists λ U. fenced U ∗ Q at join V U))
+      → Triple c P (requesting fence) λ _. Q
+  unfolding machine_state
+  fence_rule {c} P Q e = by_everything fence _ λ w n.
+      choosing _ (λ _ clash. cc only clash)
+        (for_all λ r. assoc _ _ _ ⨾ (fencing w n r).it ⨾ under (assoc' _ _ _))
+      ⨾ unchanged
+    where
+      fencing : (w : World) (n : ℕ) (r : Reply c.thread fence w)
+          → Update
+              (L.world ∗ L.outer)
+              (machine_state w n ∗ P at w.history.views c.thread)
+              (machine_state r.after n ∗ Q at r.after.history.views c.thread)
+      fencing w n r = by do
+        begin [ "state", "p" ]
+        let after : World = record w { history = after_fence c.thread w.history }
+        let performed = r.performed
+        let both : ◌≡◌ {A = Unit {0} × World} (tt, after) (r.answer, r.after) = cc only performed
+        have [ "state" ] [ "heap", "rest" ] itself
+        update [ "heap" ] [ "heap", "mine" ]
+            (basic (without_world (heap_after_fence w.memory w.history c.thread)))
+        update [ "p", "mine" ] [ "q" ] (e (w.history.views c.thread))
+        U ← obtain "q" itself
+        later ←
+            learn [ "heap", "q" ]
+              (mono itself (first _) ⨾ heap_fenced w.memory w.history c.thread U)
+        finish [ "heap", "rest", "q" ] (
+            assoc' _ _ _
+            ⨾ mono itself (second _ ⨾ at_later _ later)
+            ⨾ along {x = after} {y = r.after}
+                (λ (v : World). machine_state v n ∗ Q at v.history.views c.thread) λ i. (both i).1)

@@ -1,0 +1,453 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lines that move up the tree: a source line goes, its word standing already, and a block gains a
+-- line that tells a word.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code, Graph, Line, call, plain
+from Rattle.mid.types use Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Uses use All, inputs
+from Rattle.walk_theory.specs.Defined use
+    Before, DefWalk, Fine, Gone, Hoisted, Once, Raised, Scoped, Standing, ToldBefore, block_lines,
+    comes, dadds, dends, dgone, dstores, ends, has, is_line, leaves, line_sames, lines_sames,
+    lines_told, listed_of, params_at, regs_of_all, restores, same_fact, sames, skips, stays,
+    target_names, tree_for, unjoined
+from Rattle.walk_theory.specs.Facts use Fact, current, is, loaded, never, same, tested, within
+from Rattle.walk_theory.specs.Formed use WrittenAt, line, param, skeleton
+from Rattle.walk_theory.specs.Lemmas.Defined use
+    Above-then, All-not_in, All-with, Defined-Walked, Row-Apart, before_more, mem-has
+from Rattle.walk_theory.specs.Lemmas.Keeping use ◌⊂◌
+from Rattle.walk_theory.specs.Lemmas.Keeping.Lines use
+    Keeping, Keeping-current, Keeping-plain, Keeping-silent
+from Rattle.walk_theory.specs.Lemmas.Keeping.Run use kept_run
+from Rattle.walk_theory.specs.Lemmas.Keeping.Steps use
+    Covered, End-kept, Entered, Keeping-added, Keeping-gone, inputs-Visible, owed_paid
+from Rattle.walk_theory.specs.Lemmas.Kept use Rule-found, Rule-skip
+from Rattle.walk_theory.specs.Lemmas.Lines use
+    Line-is, Option-is_none, Pure-of, grown, in_either, is_of, is_plain, longer, only_one, plains,
+    plains-Stable, plains_in, plains_nameless, row_of, sames_row, told_row, unjoined-All,
+    unjoined_sub, writes_one
+from Rattle.walk_theory.specs.Lemmas.Memory use same_Store
+from Rattle.walk_theory.specs.Lemmas.Rows use Before-here
+from Rattle.walk_theory.specs.Lemmas.Started use Keeping-start, params_at_lem
+from Rattle.walk_theory.specs.Lemmas.Values use value_hoisted
+from Rattle.walk_theory.specs.Lemmas.Walks use all_join
+from Rattle.walk_theory.specs.Lemmas.Whole use
+    Before-stands, Defined-of, Entered-of, T₁, covered_of, in_sames_inv, lines_Code, told_names,
+    tree_free, tree_plain
+from Rattle.walk_theory.specs.Walked use
+    Tree, Visible, Walked, Wordy, here, listed, now, writes, ◌∈◌
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev is_is : Fact → Bool
+is_is (same r o) = false
+is_is (is d x) = true
+is_is (within o k) = false
+is_is (tested t v) = false
+is_is never = false
+is_is (current n) = false
+is_is (loaded n o w a) = false
+
+abbrev of_is : Fact → ℕ
+of_is (same r o) = 0
+of_is (is d x) = d
+of_is (within o k) = 0
+of_is (tested t v) = 0
+of_is never = 0
+of_is (current n) = 0
+of_is (loaded n o w a) = 0
+
+-- a fact that tells a line is never a fact that a register holds the same on both sides
+not_same : (d : ℕ) (x : Inst) (r : ℕ) → is d x ≡ same_fact r → ⊥
+not_same d x r e = true≢false (ap is_is e)
+
+only_Fact : (f g : Fact) → f ∈ (g ∷ []) → f ≡ g
+only_Fact f g m = elim (Memᴰ.cases_cons m) [ inl e ↦ e | inr k ↦ absurd (Memᴰ.not-nil k) ]
+
+-- a line tells only of the register that it writes, and that register is no join register
+told_writes : (join : ℕ → Option (ℕ × ℕ)) (b d : ℕ) (x : Inst) (y : Line)
+    → is d x ∈ is_line join b y
+    → (d ∈ writes y) × (join d ≡ none)
+told_writes join b d x (call g args results) m = absurd (Memᴰ.not-nil m)
+told_writes join b d x (plain i) m = elim (Line-is join b i) [
+  | inl none_told ↦ absurd (Memᴰ.not-nil (rw none_told at m))
+  | inr w ↦
+      let (d₂, told, p, free, no_start) = w in
+      let (pure, computes, out) = Pure-of i d₂ p in
+      let one : is d x ≡ is d₂ i = only_Fact (is d x) (is d₂ i) (rw told at m) in
+      let e : d ≡ d₂ = ap of_is one in rw e (rw (writes_one i d₂ out) (Memᴰ.head refl), free)
+]
+
+mod _ (G G' : Graph) (join : ℕ → Option (ℕ × ℕ)) (order : List ℕ) (parent : ℕ → Option ℕ)
+    (F : Scoped G join order parent) (once' : Once G' join order) (T : Tree) (b : ℕ) (c c' : Code)
+    (in_walk : b ∈ order) (at : get_elem? G.blocks b ≡ some c)
+    (at' : get_elem? G'.blocks b ≡ some c') where
+  -- a block of lines that stay, go or come walks to its target
+  mod _ (pl : (f : Fact) → f ∈ T.facts b → is_plain f ≡ true)
+      (listed_free : (j : ℕ) (a : ℕ × ℕ)
+        → join j ≡ some a
+        → (f : Fact) → f ∈ T.facts b
+        → is_of j f ≡ false)
+      (no_self : (k : ℕ) (d s : Reg) (a : ℕ × ℕ)
+        → get_elem? c.0 k ≡ some (plain (Inst.Move d (Operand.Reg s)))
+        → join s.id ≡ some a
+        → ¬ (s.id ≡ d.id))
+      (name : 0 ∈ T.names b) (same_end : c'.1 ≡ c.1)
+      (covered : Covered G G' join order parent F once' T b c c' in_walk at at')
+      (entered : Entered G G' join order parent F once' T b c c' in_walk at at') where
+    -- a line told before this row is told here: the row that tells it is written once
+    told_Visible : (k k' : ℕ) (local : List Fact) (ps : List (ℕ × Inst))
+        → All (ToldBefore G G' join order parent T b c' k') ps
+        → Keeping G G' join order parent F once' T b c c' in_walk at at' k k' local
+        → All (Visible T b local) (map (λ (p : ℕ × Inst). is p.0 p.1) ps)
+    told_Visible k k' local [] told h = tt
+    told_Visible k k' local (p ∷ ps) told h =
+        (⊎_elim (λ u. let (a, s, m) = u in listed a s m)
+            (λ u.
+              let (m, (i, z, low, row, n)) = u in
+              ⊎_elim (λ l. now l)
+                (⊎_elim
+                  (λ v.
+                    let (i₂, y, far, at₂, n₂) = v in
+                    let (r, in_r, is_f) = in_sames_inv (unjoined join (writes y)) _ n₂ in
+                    absurd (not_same p.0 p.1 r is_f))
+                  λ v.
+                    let (i₂, y, far, at₂, n₂) = v in
+                    let (wz, free) = told_writes join b p.0 p.1 z n in
+                    let (wy, free₂) = told_writes join b p.0 p.1 y n₂ in
+                    let same_row =
+                      (once' p.0 b b (some i) (some i₂) free (line in_walk (c', at', row) wz)
+                        (line in_walk at₂ wy)).1 in
+                    let e : i ≡ i₂ = some-injective i i₂ same_row in absurd omega)
+                (h.owed _ m))
+            told.0,
+          told_Visible k k' local ps told.1 h)
+
+    pub Raised-walk : {xs ls : List Line}
+        → Raised G G' join order parent T b c' xs ls
+        → (k k' : ℕ) (local : List Fact) (done done' : List Line) → c.0 ≡ done ++ xs
+        → c'.0 ≡ done' ++ ls
+        → length done ≡ k
+        → length done' ≡ k'
+        → Keeping G G' join order parent F once' T b c c' in_walk at at' k k' local
+        → DefWalk G G' join order parent T b c'.1 c.1 k k' local xs ls
+    Raised-walk ends k k' local done done' w w' l l' h =
+        let long : length c.0 ≤ k = rw (w, length-append done []) omega in
+        let long' : length c'.0 ≤ k' = rw (w', length-append done' []) omega in
+        dends {e = c.1} {k = k} {k' = k'}
+          (owed_paid G G' join order parent F once' T b c c' in_walk at at' k k' local long long' h)
+          (rw same_end (
+            End-kept G G' join order parent F once' T b c c' in_walk at at' k k' local c.1 long h
+              refl covered entered))
+    Raised-walk (stays xs {ys} {ls} r) k k' local done done' w w' l l' h =
+        kept_run G G' join order parent F once' T b c c' in_walk at at' pl listed_free no_self name
+          xs ys ls c'.1 c.1 k k' local done done' w w' l l' h
+          λ k₂ k₂' l₂ u v h₂.
+            Raised-walk r k₂ k₂' l₂ (done ++ xs) (done' ++ xs) (w ∙ sym (append_assoc done xs ys))
+              (w' ∙ sym (append_assoc done' xs ls)) (rw (length-append done xs) omega)
+              (rw (length-append done' xs) omega) h₂
+    Raised-walk (leaves x d {ys} {ls} g r) k k' local done done' w w' l l' h =
+        let e = row_of c.0 done ys (plain x) k w l in
+        let (pure, computes, out) = Pure-of x d g.pure in
+        let wrote = writes_one x d out in
+        let at_d : d ∈ writes (plain x) = rw wrote (Memᴰ.head refl) in
+        let free_all : All (λ r. join r ≡ none) (writes (plain x)) = rw wrote (g.free, tt) in
+        let gs = [ same_fact d ] in
+        let told : All (Fine G G' join order parent T b (k + 1) k') gs =
+          (inl ((Before-here G join order parent b c in_walk at k d (plain x) g.free e at_d, tt),
+              (g.stands k', tt)),
+            tt) in
+        let sub : line_sames join (plain x) ⊂ gs =
+          λ f m. rw (line_sames, unjoined-All join (writes (plain x)) free_all, wrote) at m in
+        dgone {k = k} {k' = k'} {local = local} (is d x ∷ sames (regs_of_all (inputs x))) gs
+          (listed g.h g.above g.tells,
+            inputs-Visible G G' join order parent F once' T b c c' in_walk at at' k k' local x e h)
+          (Rule-found x d computes out) told (rw wrote (inl g.free, tt))
+          (Raised-walk r (k + 1) k' (gs ++ local) (done ++ plain x ∷ []) done'
+            (grown c.0 done ys (plain x) w) w' (longer done (plain x) k l) l'
+            (Keeping-gone G G' join order parent F once' T b c c' in_walk at at' k k' local gs
+              (plain x) e free_all sub told (λ q m. rw (only_one q d (rw wrote at m)) (g.stands k'))
+              h))
+    Raised-walk (skips {ys} {ls} r) k k' local done done' w w' l l' h =
+        let e = row_of c.0 done ys (plain Inst.Nop) k w l in
+        dgone {k = k} {k' = k'} {local = local} [] [] tt Rule-skip tt tt (
+          Raised-walk r (k + 1) k' local (done ++ plain Inst.Nop ∷ []) done'
+            (grown c.0 done ys (plain Inst.Nop) w) w' (longer done (plain Inst.Nop) k l) l'
+            (Keeping-gone G G' join order parent F once' T b c c' in_walk at at' k k' local []
+              (plain Inst.Nop) e tt (λ f m. m) tt (λ q m. absurd (Memᴰ.not-nil m)) h))
+    Raised-walk (restores wd a s s' {ys} {ls} g r) k k' local done done' w w' l l' h =
+        let x = Inst.Store wd a s in
+        let x' = Inst.Store wd a s' in
+        let e = row_of c.0 done ys (plain x) k w l in
+        let e' = row_of c'.0 done' ls (plain x') k' w' l' in
+        let after =
+          Keeping-silent G G' join order parent F once' T b c c' in_walk at at' k k' local (plain x)
+            (plain x') e e' refl refl refl h in
+        let told = told_Visible k k' local g.lines (rw l' at (g.stands done' w')) h in
+        dstores {k = k} {k' = k'} {local = local}
+          (sames (regs_of_all (inputs x)) ++ map (λ (p : ℕ × Inst). is p.0 p.1) g.lines) []
+          (plains local) 0 name
+          (all_join (Visible T b local) (sames (regs_of_all (inputs x)))
+            (map (λ (p : ℕ × Inst). is p.0 p.1) g.lines)
+            (inputs-Visible G G' join order parent F once' T b c c' in_walk at at' k k' local x e h)
+            told)
+          (same_Store (sames (regs_of_all (inputs x)) ++ map (λ (p : ℕ × Inst). is p.0 p.1) g.lines)
+            [] 0 wd a a s s' g.alike λ area ρ ρ' ε m m' under fit stored. tt)
+          (plains_in local) (plains-Stable local) (plains_nameless 0 local) tt
+          (Raised-walk r (k + 1) (k' + 1) (current 0 ∷ [] ++ plains local) (done ++ plain x ∷ [])
+            (done' ++ plain x' ∷ []) (grown c.0 done ys (plain x) w)
+            (grown c'.0 done' ls (plain x') w') (longer done (plain x) k l)
+            (longer done' (plain x') k' l')
+            (Keeping-current G G' join order parent F once' T b c c' in_walk at at' (k + 1) (k' + 1)
+              0 (plains local)
+              (Keeping-plain G G' join order parent F once' T b c c' in_walk at at' (k + 1) (k' + 1)
+                local pl after)))
+    Raised-walk (comes y d {ys} {ls} g r) k k' local done done' w w' l l' h =
+        let e' = row_of c'.0 done' ls (plain y) k' w' l' in
+        let (pure, computes, out) = Pure-of y d g.pure in
+        let wrote = writes_one y d out in
+        let at_d : d ∈ writes (plain y) = rw wrote (Memᴰ.head refl) in
+        let reads = g.reads k' e' in
+        let apart : All (λ q. ¬ (q ≡ d)) (regs_of_all (inputs y)) =
+          All-with _ _ (regs_of_all (inputs y))
+            (λ q n u.
+              Row-Apart parent order F.parents G' join once' b c' in_walk at' k' q d k' (plain y)
+                omega e' at_d u)
+            reads in
+        let gs = [ is d y ] in
+        let told : All (Fine G G' join order parent T b k (k' + 1)) gs =
+          (inl (tt,
+              (Before-here G' join order parent b c' in_walk at' k' d (plain y) g.free e' at_d,
+              All-with _ _ (regs_of_all (inputs y))
+                (λ q n u. before_more G' join order parent b k' (k' + 1) q omega u) reads)),
+            tt) in
+        let sub : is_line join b (plain y) ⊂ gs =
+          λ f m. rw (is_line, g.pure, g.free, g.no_start) at m in
+        dadds {k = k} {k' = k'} {local = local} [] gs [ plain y ] tt
+          (value_hoisted record { id = d } y pure out (All-not_in d (inputs y) apart) g.total) told
+          (rw wrote (inl g.free, tt), tt)
+          (Raised-walk r k (k' + 1) (gs ++ local) done (done' ++ plain y ∷ []) w
+            (grown c'.0 done' ls (plain y) w') l (longer done' (plain y) k' l')
+            (Keeping-added G G' join order parent F once' T b c c' in_walk at at' k k' local gs
+              (plain y) e' sub told h))
+
+pub Hoisted-Walked :
+    {G G' : Graph} {join : ℕ → Option (ℕ × ℕ)} {order : List ℕ} {parent : ℕ → Option ℕ}
+    → Hoisted G G' join order parent
+    → Walked G G'
+Hoisted-Walked {G} {G'} {join} {order} {parent} H =
+    let F = H.scoped in
+    let once' = H.target_once in
+    let T = T₁ G G' join order parent F once' in
+    Defined-Walked (
+      Defined-of G G' join order parent F once' H.area H.params H.mirror H.told
+        (λ b c inside at.
+          let (c', at', same_end, raised) = H.blocks b c inside at in
+          (c', at',
+            rw (mem-has order b inside) at (
+              Raised-walk G G' join order parent F once' T b c c' inside at at'
+                (tree_plain G G' join order parent F once' b inside)
+                (tree_free G G' join order parent F once' b inside)
+                (λ k d s a e has. F.no_self b k d s a inside (c, at, e) has) (Memᴰ.head refl)
+                same_end (covered_of G G' join order parent F once' b c c' inside at at')
+                (Entered-of G G' join order parent F once' b c c' inside at at') raised 0 0 _ [] []
+                refl refl refl refl
+                (Keeping-start G G' join order parent F once' (λ b₂. [ 0 ]) H.params b c c' inside
+                  at at' (H.mirror b inside)))))
+        H.others H.wordy)
+
+-- ---- what the target writes
+pub at_appended : {A : Type 0} (xs ys : List A) (i : ℕ) (x : A)
+    → get_elem? (xs ++ ys) i ≡ some x
+    → (get_elem? xs i ≡ some x) ⊎ ((i₂ : ℕ) × (i ≡ length xs + i₂) × (get_elem? ys i₂ ≡ some x))
+at_appended [] ys i x e = inr (i, omega, e)
+at_appended (z ∷ zs) ys zero x e = inl e
+at_appended (z ∷ zs) ys (suc i) x e =
+    ⊎_elim (λ u. inl u) (λ w. let (i₂, is_i, at) = w in inr (i₂, omega, at))
+      (at_appended zs ys i x e)
+
+pub at_left : {A : Type 0} (xs ys : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ some x
+    → get_elem? (xs ++ ys) i ≡ some x
+at_left [] ys i x e = absurd (none-ne-some x e)
+at_left (z ∷ zs) ys zero x e = e
+at_left (z ∷ zs) ys (suc i) x e = at_left zs ys i x e
+
+pub at_right :
+    {A : Type 0} (xs ys : List A) (i : ℕ) → get_elem? (xs ++ ys) (length xs + i) ≡ get_elem? ys i
+at_right [] ys i = let e : 0 + i ≡ i = omega in rw e refl
+at_right (z ∷ zs) ys i =
+    let e : length (z ∷ zs) + i ≡ suc (length zs + i) = omega in rw e (at_right zs ys i)
+
+mod _ (G G' : Graph) (join : ℕ → Option (ℕ × ℕ)) (order : List ℕ) (parent : ℕ → Option ℕ) (T : Tree)
+    (b : ℕ) (c' : Code) where
+  -- a register that a line of the source writes, a line of the target writes, or it stands above
+  pub Raised-writes : {xs ls : List Line}
+      → Raised G G' join order parent T b c' xs ls
+      → (i r : ℕ) (y : Line) → get_elem? xs i ≡ some y
+      → r ∈ writes y
+      → ((i' : ℕ) × (y' : Line) × (get_elem? ls i' ≡ some y') × (r ∈ writes y'))
+        ⊎ ((x : Inst) × (d : ℕ) × (r ≡ d) × Gone G G' join order parent T b c' x d)
+  Raised-writes ends i r y e m = absurd (none-ne-some y e)
+  Raised-writes (stays xs {ys} {ls} h) i r y e m = elim (at_appended xs ys i y e) [
+    | inl u ↦ inl (i, y, at_left xs ls i y u, m)
+    | inr w ↦
+        let (i₂, is_i, at) = w in
+        ⊎_elim
+          (λ v. let (i', y', at', n) = v in inl (length xs + i', y', at_right xs ls i' ∙ at', n))
+          (λ g. inr g) (Raised-writes h i₂ r y at m)
+  ]
+  Raised-writes (leaves x d {ys} {ls} g h) zero r y e m =
+      let is_y : plain x ≡ y = some-injective _ y e in
+      let (pure, computes, out) = Pure-of x d g.pure in
+      inr (x, d, only_one r d (rw (writes_one x d out) at (rw (← is_y) at m)), g)
+  Raised-writes (leaves x d {ys} {ls} g h) (suc i) r y e m = Raised-writes h i r y e m
+  Raised-writes (comes y₂ d {ys} {ls} g h) i r y e m =
+      ⊎_elim (λ v. let (i', y', at', n) = v in inl (suc i', y', at', n)) (λ g₂. inr g₂)
+        (Raised-writes h i r y e m)
+  Raised-writes (skips {ys} {ls} h) zero r y e m =
+      let is_y : plain Inst.Nop ≡ y = some-injective _ y e in
+      absurd (Memᴰ.not-nil (rw (← is_y) at m))
+  Raised-writes (skips {ys} {ls} h) (suc i) r y e m = Raised-writes h i r y e m
+  Raised-writes (restores wd a s s' {ys} {ls} g h) zero r y e m =
+      let is_y : plain (Inst.Store wd a s) ≡ y = some-injective _ y e in
+      absurd (Memᴰ.not-nil (rw (← is_y) at m))
+  Raised-writes (restores wd a s s' {ys} {ls} g h) (suc i) r y e m =
+      ⊎_elim (λ v. let (i', y', at', n) = v in inl (suc i', y', at', n)) (λ g₂. inr g₂)
+        (Raised-writes h i r y e m)
+
+-- ---- a whole function, from the blocks
+mod _ (G G' : Graph) (join : ℕ → Option (ℕ × ℕ)) (order : List ℕ) (parent : ℕ → Option ℕ)
+    (F : Scoped G join order parent) (once' : Once G' join order)
+    (told_stands : (a : ℕ) (f : Fact)
+      → a ∈ order
+      → f ∈ lines_told join a (block_lines G' a)
+      → All (Standing G' join order parent a) (target_names f))
+    (same_params : G'.params ≡ G.params)
+    (blocks : (b : ℕ) (c : Code) (inside : b ∈ order) (at : get_elem? G.blocks b ≡ some c)
+      → (c' : Code) × (get_elem? G'.blocks b ≡ some c')
+        × (c'.1 ≡ c.1)
+        × Raised G G' join order parent (tree_for G G' join order parent) b c' c.0 c'.0) where
+  -- what G writes at a stands at a in G'
+  written_stands : (a r : ℕ) (j : Option ℕ)
+      → join r ≡ none
+      → WrittenAt G join order r a j
+      → Standing G' join order parent a r
+  written_stands a r j free (param m) = (free, (0, none, param (rw same_params m), here))
+  written_stands a r j free (line {b} {i} {x} m row w) =
+      let (c, at, e) = row in
+      let (c', at', same_end, raised) = blocks b c m at in
+      ⊎_elim (λ v. let (i', y', e', n) = v in (free, (b, some i', line m (c', at', e') n, here)))
+        (λ g.
+          let (x₂, d, is_r, gone) = g in
+          let st = gone.stands 0 in rw is_r (Before-stands G' join order parent b 0 d st))
+        (Raised-writes G G' join order parent _ b c' raised i r x e w)
+
+  param_of :
+      (a r : ℕ) (j : Option ℕ) → j ≡ none → WrittenAt G join order r a j → (a ≡ 0) × (r ∈ G.params)
+  param_of a r j e (param m) = (refl, m)
+  param_of a r j e (line {b} {i} {x} m row w) = absurd (none-ne-some i (sym e))
+
+  -- what stands above a block in G stands above it in G'
+  pub mirrored : (b r : ℕ) → Before G join order parent b 0 r → Before G' join order parent b 0 r
+  mirrored b r h =
+      let (a, j, w, place) = h.1 in
+      elim place [
+        | inl s ↦
+            let (free, rest) = written_stands a r j h.0 w in
+            let (a₂, j₂, w₂, above) = rest in
+            (free, (a₂, j₂, w₂,
+              inl (record {
+                parent = s.parent;
+                of = s.of;
+                above = Above-then (skeleton parent) above s.above;
+              })))
+        | inr p ↦ elim (Option-is_none j) [
+          | inl is_none ↦
+              let (at_zero, m) = param_of a r j is_none w in
+              (h.0, (0, none, param (rw same_params m),
+                inr (sym at_zero ∙ p.0, λ i e. absurd (none-ne-some i e))))
+          | inr v ↦ absurd let l = p.1 v.0 v.1 in omega
+        ]
+      ]
+
+  -- the target's registers of what a block lists stand there
+  pub target_told : (a : ℕ) (f : Fact)
+      → a ∈ order
+      → f ∈ listed_of G G' join a
+      → All (Standing G' join order parent a) (target_names f)
+  target_told a f inside m =
+      elim (in_either (sames (unjoined join (params_at G a)))
+        (lines_sames join (block_lines G a) ++ lines_told join a (block_lines G' a)) f m) [
+          | inl k ↦
+              let (r, n, is_f) = in_sames_inv (unjoined join (params_at G a)) f k in
+              let (in_params, free) = unjoined_sub join (params_at G a) r n in
+              let (at_zero, param_r) = params_at_lem G a r in_params in
+              let st : Standing G' join order parent a r =
+                subst (λ (u : ℕ). Standing G' join order parent u r) (sym at_zero)
+                  (written_stands 0 r none free (param param_r)) in
+              rw is_f (st, tt)
+          | inr k₀ ↦
+              elim (in_either (lines_sames join (block_lines G a))
+                (lines_told join a (block_lines G' a)) f k₀) [
+                  | inl k ↦
+                      let (i, y, e, n) = sames_row join (block_lines G a) f k in
+                      let (c, at, row) = lines_Code G a i y e in
+                      let (r, n₂, is_f) = in_sames_inv (unjoined join (writes y)) f n in
+                      let (wrote, free) = unjoined_sub join (writes y) r n₂ in
+                      rw is_f
+                        (written_stands a r (some i) free (line inside (c, at, row) wrote), tt)
+                  | inr k ↦ told_stands a f inside k
+                ]
+        ]
+
+  -- the record of the whole function
+  pub Hoisted-by :
+      G'.area ≡ G.area
+      → ((b : ℕ) (c : Code)
+          → has order b ≡ false
+          → get_elem? G.blocks b ≡ some c
+          → (c' : Code) × (get_elem? G'.blocks b ≡ some c'))
+      → ((b : ℕ) (c' : Code) → get_elem? G'.blocks b ≡ some c' → All Wordy c'.0)
+      → Hoisted G G' join order parent
+  Hoisted-by same_area others wordy = record {
+    scoped = F;
+    target_once = once';
+    area = same_area;
+    params = same_params;
+    mirror = λ b inside r h. mirrored b r h;
+    told = target_told;
+    blocks = blocks;
+    others = others;
+    wordy = wordy;
+  }
+
+-- the same, where the target is a whole Scoped function
+pub Hoisted-from :
+    (G G' : Graph) (join : ℕ → Option (ℕ × ℕ)) (order : List ℕ) (parent : ℕ → Option ℕ)
+    (F : Scoped G join order parent) (F' : Scoped G' join order parent)
+    (same_params : G'.params ≡ G.params)
+    (blocks : (b : ℕ) (c : Code) (inside : b ∈ order) (at : get_elem? G.blocks b ≡ some c)
+      → (c' : Code) × (get_elem? G'.blocks b ≡ some c')
+        × (c'.1 ≡ c.1)
+        × Raised G G' join order parent (tree_for G G' join order parent) b c' c.0 c'.0)
+    → G'.area ≡ G.area
+    → ((b : ℕ) (c : Code)
+        → has order b ≡ false
+        → get_elem? G.blocks b ≡ some c
+        → (c' : Code) × (get_elem? G'.blocks b ≡ some c'))
+    → ((b : ℕ) (c' : Code) → get_elem? G'.blocks b ≡ some c' → All Wordy c'.0)
+    → Hoisted G G' join order parent
+Hoisted-from G G' join order parent F F' same_params blocks =
+    Hoisted-by G G' join order parent F F'.once
+      (λ a f inside k.
+        let (i, y, e, n) = told_row join a (block_lines G' a) f k in
+        let (c', at', row) = lines_Code G' a i y e in
+        told_names G' join order parent F' a i y c' inside at' row f n)
+      same_params blocks

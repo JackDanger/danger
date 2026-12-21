@@ -1,0 +1,296 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR loads or stores, and then the code catches up.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.o3_interface.specs.Held use memory_of, ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points, held_at
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use
+    HasStepped, HasStored, IsLive, by_load, by_store
+from Rattle.o3_rules.specs.Lemmas.Machine.Loops use having_moved
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use learning_shared, moved_to, still_agrees
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use finds_moved
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Agrees, Describes, IsLaidOut, Public, Stands, setting
+from Rattle.o3_tracking.specs.Builtins.Memory use MayRead, MayWrite, ground_in
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, IsLater, Leaves, Reader, Taken, steady
+from Rattle.o3_tracking.specs.Reading.Statements use At
+from Rattle.o3_tracking.specs.Reading.Within use Finds
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden
+from Rattle.wide_run.specs.Run use Bytes, perm_of
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_private
+from RattleFunction.Operations use IsShared, MayFollow, resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Slots
+from RattleFunction.Proofs.Moves use may_follow_shared, public_is_shared
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use any
+from RattleLanguage.Value use Pointer
+from RattleLemmas.Memory use can_read
+from RattleMachine.Thread use Computation, Thread, at_node
+from RattleTables.Proofs.View use same_view
+from RattleTables.View use Extends
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node
+from std.Bool use false, true
+from std.Logic use inl
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## What the code may access
+
+mod _ (this : Activation) where
+  pub reads_held : (now : MirState) (address : ℕ)
+      → can_read (held_at this.frame now address) ≡ true
+      → let ground = ground_in this now in
+        can_read (perm_of (memory_of ground.space ground.held λ _. 0) address) ≡ true
+  reads_held now address held = grind_qf only held
+
+  pub still_reads : (now later : MirState) (start size : ℕ)
+      → held_at this.frame now ≼ held_at this.frame later
+      → MayRead (ground_in this now) start size
+      → MayRead (ground_in this later) start size
+  still_reads now later start _ holds_more may i inside =
+      (grind_qf only ((may i inside).0, holds_more (start + i)), (may i inside).1)
+
+  -- The runtime's routines may read these too, unlike the program's code.
+  abbrev pub AreHeld : MirState → (start size : ℕ) → Type 0
+  AreHeld now start size =
+      (i : ℕ)
+      → i < size
+      → (can_read (held_at this.frame now (start + i)) ≡ true) × start + i + 4096 < 2 ^ 47
+
+  pub still_held : (now later : MirState) (start size : ℕ)
+      → held_at this.frame now ≼ held_at this.frame later
+      → AreHeld now start size
+      → AreHeld later start size
+  still_held now later start _ holds_more may i inside =
+      (grind_qf only ((may i inside).0, holds_more (start + i)), (may i inside).1)
+
+  abbrev pub AreShared : MirState → (start size : ℕ) → Type 0
+  AreShared now start size =
+      (i : ℕ) → i < size → is_private (setting this) now.memory (start + i) ≡ false
+
+  -- These bytes are what MIR has just read.
+  pub record HasLoaded (now : MirState) (start size : ℕ) (loaded : Mir.Bytes) : Type 0 where
+    pub may_read : MayRead (ground_in this now) start size
+    pub is_shared : AreShared now start size
+    pub is_in_block : (i : ℕ) → i < size → any (has_byte (start + i)) now.memory ≡ true
+    pub is_held : (i : ℕ) → i < size → can_read (held_at this.frame now (start + i)) ≡ true
+    pub stand : (bytes : Bytes) (i : ℕ)
+        → Agrees this now bytes
+        → i < size
+        → Stands this now (loaded i) (bytes (start + i))
+
+  pub still_loaded : {now later : MirState} {start size : ℕ} {loaded : Mir.Bytes} {next : Thread}
+      → HasStepped this now later next
+      → HasLoaded now start size loaded
+      → HasLoaded later start size loaded
+  still_loaded {now} {later} {start} {size} {loaded} stepped has = record {
+    may_read = still_reads now later start size stepped.holds_more has.may_read;
+    is_shared = λ i inside. rw stepped.memory (has.is_shared i inside);
+    is_in_block = λ i inside. rw stepped.memory (has.is_in_block i inside);
+    is_held = λ i inside. grind_qf only (has.is_held i inside, stepped.holds_more (start + i));
+    stand = λ bytes i agrees inside.
+        moved_to now later stepped.memory stepped.tables
+          (λ s. Stands this s (loaded i) (bytes (start + i)))
+          (has.stand bytes i
+            (still_agrees later now (sym stepped.memory) (sym stepped.tables) this agrees) inside);
+  }
+
+-- ## MIR's side
+
+if_public :
+    {it : Reader} {points : Points it.call.mid} {now : MirState} {code : it.Code} {Holds : Facts it}
+    {tree : Computation} (pointer : Pointer)
+    → ((regs : it.Regs) (bytes : Bytes) → Holds regs bytes → Public it.call now pointer.provenance)
+    → (MayFollow (setting it.call) now.memory pointer × IsShared now.memory pointer
+        → At it points tree now code Holds)
+    → At it points tree now code Holds
+if_public {it} {now} pointer shown rest =
+    learning_shared pointer
+      (λ regs bytes holds.
+        public_is_shared (Describes it.call now) now.memory pointer (shown regs bytes holds))
+      λ is_shared.
+        rest (may_follow_shared (setting it.call) now.memory pointer is_shared, is_shared)
+
+mod _ {it : Reader} {points : Points it.call.mid} {now : MirState} {code : it.Code}
+    {Holds : Facts it} {slots : Slots} where
+  pub at_following_load : (from : Pointer) (size align : ℕ) (next : Mir.Bytes → Computation)
+      → IsLaidOut it.call slots now
+      → MayFollow (setting it.call) now.memory from × (0 < size → IsShared now.memory from)
+      → ((loaded : Mir.Bytes) (later : MirState)
+          → HasStepped it.call now later (resumed (next loaded) it.call.site.callers)
+          → later.frames ≡ now.frames
+          → HasLoaded it.call later from.address size loaded × IsLive later.memory from size
+          → At it points (next loaded) later code Holds)
+      → At it points (node (op (inl (on_memory (load from size align))) next)) now code Holds
+  at_following_load from size align next laid_out may rest = record {
+    goes = λ is_running.
+        let is_at =
+          is_running
+          ∙ ap (λ top. at_node top it.call.site.callers)
+              (root-node (op (inl (on_memory (load from size align))) next)) in
+        by_load it.call from size align next it.call.site.callers is_at laid_out may
+          λ loaded later stepped is_live facts.
+            having_moved it.call.frame it.call.mid _ true false (
+              (rest loaded later stepped (stepped.frames ∙ rw is_at)
+                  (record {
+                    may_read = λ i inside. (reads_held it.call later _ (facts i inside).may_read,
+                        (facts i inside).is_low);
+                    is_shared =
+                        λ i inside. rw stepped.memory (grind_qf only (facts i inside).is_in_block);
+                    is_in_block = λ i inside. rw stepped.memory (facts i inside).is_in_block;
+                    is_held = λ i inside. (facts i inside).may_read;
+                    stand = λ bytes i agrees inside.
+                        moved_to now later stepped.memory stepped.tables
+                          (λ s. Stands it.call s (loaded i) (bytes (from.address + i)))
+                          ((facts i inside).stands bytes (
+                            still_agrees later now (sym stepped.memory) (sym stepped.tables) it.call
+                              agrees));
+                  },
+                    rw stepped.memory is_live)).goes
+                stepped.thread);
+  }
+
+  pub at_following_store :
+      (to : Pointer) (size align : ℕ) (stored : Mir.Bytes) (next : Unit {0} → Computation)
+      → IsLaidOut it.call slots now
+      → MayFollow (setting it.call) now.memory to × (0 < size → IsShared now.memory to)
+      → ((later : MirState)
+          → HasStored it.call slots now to size stored
+              (resumed (next tt) it.call.site.callers)
+              later
+          → At it points (next tt) later code Holds)
+      → At it points (node (op (inl (on_memory (store to size align stored))) next)) now code Holds
+  at_following_store to size align stored next laid_out may rest = record {
+    goes = λ is_running.
+        by_store it.call to size align stored next it.call.site.callers
+          (is_running
+            ∙ ap (λ top. at_node top it.call.site.callers)
+                (root-node (op (inl (on_memory (store to size align stored))) next)))
+          laid_out may
+          λ later has_stored.
+            having_moved it.call.frame it.call.mid _ true false
+              ((rest later has_stored).goes has_stored.goes_on);
+  }
+
+  pub at_load : (from : Pointer) (size align : ℕ) (next : Mir.Bytes → Computation)
+      → IsLaidOut it.call slots now
+      → ((regs : it.Regs) (bytes : Bytes) → Holds regs bytes → Public it.call now from.provenance)
+      → ((loaded : Mir.Bytes) (later : MirState)
+          → HasStepped it.call now later (resumed (next loaded) it.call.site.callers)
+          → later.frames ≡ now.frames
+          → HasLoaded it.call later from.address size loaded
+          → At it points (next loaded) later code Holds)
+      → At it points (node (op (inl (on_memory (load from size align))) next)) now code Holds
+  at_load from size align next laid_out shown rest = if_public from shown λ (may, is_shared).
+      at_following_load from size align next laid_out (may, λ _. is_shared)
+        λ loaded later stepped frames has. rest loaded later stepped frames has.0
+
+  pub at_store :
+      (to : Pointer) (size align : ℕ) (stored : Mir.Bytes) (next : Unit {0} → Computation)
+      → IsLaidOut it.call slots now
+      → ((regs : it.Regs) (bytes : Bytes) → Holds regs bytes → Public it.call now to.provenance)
+      → ((later : MirState)
+          → HasStored it.call slots now to size stored
+              (resumed (next tt) it.call.site.callers)
+              later
+          → At it points (next tt) later code Holds)
+      → At it points (node (op (inl (on_memory (store to size align stored))) next)) now code Holds
+  at_store to size align stored next laid_out shown rest = if_public to shown λ (may, is_shared).
+      at_following_store to size align stored next laid_out (may, λ _. is_shared) rest
+
+-- ## After a store
+
+mod _ (this : Activation) {slots : Slots} {now later : MirState} {to : Pointer} {size : ℕ}
+    {stored : Mir.Bytes} {thread : Thread}
+    (has_stored : HasStored this slots now to size stored thread later) where
+  pub same_tables : Extends now.tables.view later.tables.view
+  same_tables = rw has_stored.tables (same_view now.tables.view)
+
+  pub may_write_stored : MayWrite (ground_in this later) to.address size
+  may_write_stored i inside =
+      let writes = has_stored.writes i inside in
+      (grind_qf only (writes.0, has_stored.is_apart i inside), writes.1)
+
+  -- MIR's pointer doesn't reach the code's own bytes.
+  pub spares_hidden : (address : ℕ)
+      → is_private (setting this) now.memory address ≡ true
+      → in_range (range to.address size) address ≡ false
+  spares_hidden address hidden =
+      by_test (in_range (range to.address size) address)
+        (λ inside.
+          let place : (address - to.address < size)
+              × (to.address + (address - to.address) ≡ address) =
+            grind_qf only inside in
+          let shared = (has_stored.writes _ place.0).2 in
+          absurd (grind_qf only (rw place.1 at shared, hidden)))
+        λ outside. outside
+
+mod _ (it : Reader) (scope : Scope) (known : Known) {now later : MirState} {to : Pointer} {size : ℕ}
+    {stored : Mir.Bytes} {thread : Thread}
+    (has_stored : HasStored it.call known.slots now to size stored thread later) where
+  pub settled_after_store : ⦃laws : Obeys it⦄ {any_bytes : Bytes}
+      → IsWellFormed (setting it.call) now.memory any_bytes
+      → it.IsSettled scope known now
+      → AreHidden known.loans
+      → it.IsSettled scope known later × IsLater it known now known later
+  settled_after_store ⦃laws⦄ {any_bytes} valid settled hidden =
+      (laws.settled_after_growing scope known now later any_bytes valid
+          (record {
+            is_laid_out = has_stored.is_laid_out;
+            same_frames = has_stored.frames;
+            memory = has_stored.grows;
+            tables = same_tables it.call has_stored;
+            stays_private = has_stored.same_private;
+            keeps_blocks = inl hidden;
+          })
+          settled,
+        record {
+          slots = λ _. inl refl;
+          frames = refl;
+          memory = has_stored.grows;
+          tables = same_tables it.call has_stored;
+        })
+
+  pub leaves_after_store : {taken : Taken} {regs new_regs : it.Regs} {bytes new : Bytes}
+      → Leaves it scope taken later regs bytes later new_regs new
+      → Leaves it scope taken now regs bytes later new_regs new
+  leaves_after_store leaves = record {
+    memory = has_stored.grows;
+    tables = same_tables it.call has_stored;
+    registers = leaves.registers;
+    temporaries = leaves.temporaries;
+  }
+
+-- ## The rule
+
+mod _ {it : Reader} ⦃laws : Obeys it⦄ {taken : Taken} {known : Known} {now : MirState}
+    {Given : Facts it} where
+  -- What MIR does next may depend on what it loaded.
+  pub finds_after_load :
+      {from to : it.Code} {Answer : Type 0} {onward : Answer → Computation}
+      {IsAnswer : Answer → MirState → Type 0} {Gives : Answer → MirState → Facts it}
+      (source : Pointer) (size align : ℕ) (next : Mir.Bytes → Computation)
+      → ((regs : it.Regs) (bytes : Bytes) → Given regs bytes → Public it.call now source.provenance)
+      → ((loaded : Mir.Bytes) (later : MirState)
+          → HasStepped it.call now later (resumed (next loaded) it.call.site.callers)
+          → HasLoaded it.call later source.address size loaded
+          → Finds it taken from to known later (next loaded) Given onward IsAnswer Gives)
+      → Finds it taken from to known now
+          (node (op (inl (on_memory (load source size align))) next))
+          Given onward IsAnswer Gives
+  finds_after_load source size align next shown finds points scope Extra fits lasts settled given
+        rest =
+      at_load source size align next (steady it settled).is_laid_out
+        (λ regs bytes shows. shown regs bytes (given regs bytes shows))
+        λ loaded later stepped same_frames has_loaded.
+          finds_moved later stepped.memory stepped.tables same_frames stepped.holds_more
+            (finds loaded later stepped has_loaded) points scope Extra fits lasts settled given rest

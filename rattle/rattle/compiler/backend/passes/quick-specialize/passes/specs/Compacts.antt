@@ -1,0 +1,199 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `sweep.rt` may drop from a listing, and how it numbers the rest.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_rules.specs.Building use has_list
+from Rattle.specializer_rules.specs.Source use closes
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Statement
+from RattleSpecializer.Code use Instruction, Listing, Op, Other, Store, blank, reads_a, reads_b
+from RattleSpecializer.Meaning use Written, variable
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The numbers below `count` that pass the test, in order.
+abbrev pub select : (test : ℕ → Bool) (count : ℕ) → List ℕ
+select _ zero = []
+select test (suc last) = cond (test last) (select test last ++ [ last ]) (select test last)
+
+-- How many of them there are, which is the new number of `count` if that passes.
+abbrev pub rank : (test : ℕ → Bool) (count : ℕ) → ℕ
+rank _ zero = 0
+rank test (suc last) = cond (test last) (suc (rank test last)) (rank test last)
+
+abbrev pub is_storage : Op → Bool
+is_storage Op.storage = true
+is_storage _ = false
+
+abbrev pub is_removable : Statement → Bool
+is_removable (Mir.assign _ (Mir.intrinsic (Mir.repeat _) _)) = true
+is_removable (Mir.assign _ (Mir.intrinsic (Mir.transmute _ _) _)) = true
+is_removable (Mir.assign _ (Mir.bit_cast _ _ _)) = true
+is_removable (Mir.assign _ (Mir.table_pointer _)) = true
+is_removable (Mir.assign _ (Mir.static_pointer _)) = true
+is_removable _ = false
+
+-- What `mark` chose. Nothing is assumed of how.
+pub record Plan : Type 0 where
+  pub is_used : (position : ℕ) → Bool
+  pub is_read : (variable : ℕ) → Bool
+  -- The block or loop whose exit does the same as going on from just before this position.
+  pub next : (position : ℕ) → Option ℕ
+  -- The same, for an exit from a block or a loop, and for the end of a switch.
+  pub leads : (position : ℕ) → Option ℕ
+
+mod _ (store : Store) (listing : Listing) (plan : Plan) where
+  abbrev pub row : (position : ℕ) → Instruction
+  row position = get_or listing position blank
+
+  -- Storage stays even if nothing uses it, and an end goes as its start does.
+  abbrev pub starts_kept : (position : ℕ) → Bool
+  starts_kept position = is_storage (row position).op || plan.is_used position
+
+  abbrev pub is_kept : (position : ℕ) → Bool
+  is_kept position = starts_kept (cond (closes (row position).op) (row position).c position)
+
+  abbrev pub renumbered : (value : ℕ) → ℕ
+  renumbered value = cond (ltb value (2 ^ 31)) (rank is_kept value) value
+
+  abbrev pub new_c : Op → (c : ℕ) → ℕ
+  new_c Op.get c = rank plan.is_read c
+  new_c Op.set c = rank plan.is_read c
+  new_c Op.exit c = elim (plan.leads c) [ some target ↦ rank is_kept target | none ↦ 0 ]
+  new_c op c = cond (closes op) (rank is_kept c) c
+
+  abbrev pub moved : Instruction → Instruction
+  moved it = record it {
+    a = cond (reads_a it.op) (renumbered it.a) it.a;
+    b = cond (reads_b it.op) (renumbered it.b) it.b;
+    c = new_c it.op it.c;
+  }
+
+  abbrev pub IsNoneOr : (found wanted : Option ℕ) → Type 0
+  IsNoneOr found wanted = (found ≡ none) ⊎ (found ≡ wanted)
+
+  -- A step that does something ends the search for `next`.
+  abbrev pub IsStep : (position : ℕ) → Type 0
+  IsStep position =
+      cond (plan.is_used position) (plan.next position ≡ none)
+        (IsNoneOr (plan.next position) (plan.next (suc position)))
+
+  abbrev pub Stays : (position : ℕ) → Type 0
+  Stays position = (plan.is_used position ≡ true) × (plan.next position ≡ none)
+
+  abbrev pub IfUsed : (position : ℕ) (kept dropped : Type 0) → Type 0
+  IfUsed position = cond (plan.is_used position)
+
+  abbrev pub EndsDropped : (position : ℕ) → Type 0
+  EndsDropped position =
+      ((row position).op ≡ Op.end_switch) × (plan.is_used (row position).c ≡ false)
+
+  abbrev pub Suits : (here : ℕ) → Instruction → Op → Type 0
+  Suits here it Op.set = IsStep here × IfUsed here (plan.is_read it.c ≡ true) Unit
+  Suits here it Op.store =
+      IsStep here
+      × IfUsed here Unit
+          (it.a < 2 ^ 31 × ((row it.a).op ≡ Op.storage) × (plan.is_used it.a ≡ false))
+  Suits here it Op.other =
+      IsStep here
+      × IfUsed here Unit (
+          (leaf : Other)
+          → get_elem? store.others it.c ≡ some leaf
+          → is_removable leaf.statement ≡ true)
+  Suits here _ Op.call = Stays here
+  Suits here _ Op.return = Stays here
+  Suits here _ (Op.abort _) = Stays here
+  Suits here _ Op.loop = Stays here
+  Suits here _ Op.unreachable = (plan.next here ≡ none) × IfUsed here Unit (EndsDropped (suc here))
+  Suits here _ Op.storage = plan.next here ≡ none
+  Suits here it Op.exit =
+      IsNoneOr (plan.next here) (plan.leads it.c)
+      × IfUsed here ((target : ℕ) × (plan.leads it.c ≡ some target) × (plan.is_used target ≡ true))
+          (plan.leads it.c ≡ plan.next (suc here))
+  Suits here _ Op.block =
+      IsNoneOr (plan.next here) (plan.next (suc here)) × ¬ (plan.next here ≡ some here)
+  Suits here it Op.switch =
+      IfUsed here (plan.next here ≡ none) (IsNoneOr (plan.next here) (plan.leads here) × 1 < it.b)
+  Suits here _ Op.end_storage = IsNoneOr (plan.next here) (plan.next (suc here))
+  Suits here it Op.end_block =
+      (target : ℕ) × (plan.next here ≡ some target)
+      × (plan.leads it.c ≡ some target)
+      × ((target ≡ it.c) ⊎ (plan.next (suc here) ≡ some target))
+  Suits here it Op.end_loop = (plan.next here ≡ some it.c) × (plan.leads it.c ≡ some it.c)
+  Suits here it Op.case =
+      IsNoneOr (plan.next here) (plan.leads it.c)
+      × IfUsed it.c Unit (
+          (plan.next (suc here) ≡ plan.leads it.c)
+          ⊎ (((row (suc here)).op ≡ Op.unreachable) × ¬ (here ≡ suc it.c)))
+  Suits here it Op.end_switch =
+      IsNoneOr (plan.next here) (plan.leads it.c)
+      × (plan.leads it.c ≡ plan.next (suc here))
+      × IfUsed it.c Unit (rank is_kept here ≡ rank is_kept it.c)
+  Suits here _ _ = IsStep here
+
+  abbrev pub IsAtHand : (here value : ℕ) → Type 0
+  IsAtHand here value = value < 2 ^ 31 → value < here × (plan.is_used value ≡ true)
+
+  -- A kept instruction's operands are kept, and its list is renumbered where it lies.
+  pub record Moves (lists : List ℕ) (here : ℕ) (it : Instruction) : Type 0 where
+    pub first : reads_a it.op ≡ true → IsAtHand here it.a
+    pub second : reads_b it.op ≡ true → IsAtHand here it.b
+    pub listed :
+        has_list it.op ≡ true
+        → (index : ℕ) → it.a ≤ index
+        → index < it.a + it.b
+        → IsAtHand here (get_or store.lists index 0)
+          × (get_or lists index 0 ≡ renumbered (get_or store.lists index 0))
+    pub terms : (leaf : Other) (index : ℕ)
+        → it.op ≡ Op.other
+        → get_elem? store.others it.c ≡ some leaf
+        → it.a + it.b ≤ index
+        → index < it.a + it.b + leaf.term_count
+        → get_or lists index 0 ≡ get_or store.lists index 0
+
+  pub record IsChecked (lists : List ℕ) (here : ℕ) : Type 0 where
+    pub suits : Suits here (row here) (row here).op
+    pub ends_unused : closes (row here).op ≡ true → plan.is_used here ≡ false
+    pub moves : is_kept here ≡ true → Moves lists here (row here)
+
+  -- Where a kept `Get` may still read what a variable holds.
+  pub record Liveness : Type 0 where
+    pub is_live : (position variable : ℕ) → Bool
+    pub is_read : (here number : ℕ) → is_live here number ≡ true → plan.is_read number ≡ true
+    pub before : (here number : ℕ) → is_live (suc here) number ≡ true → is_live here number ≡ true
+    pub gets : (here : ℕ)
+        → (row here).op ≡ Op.get
+        → plan.is_used here ≡ true
+        → is_live here (row here).c ≡ true
+    pub sets : (here : ℕ)
+        → (row here).op ≡ Op.set
+        → plan.is_used here ≡ false
+        → is_live (suc here) (row here).c ≡ false
+    pub loops : (here number : ℕ)
+        → (row here).op ≡ Op.end_loop
+        → is_live (suc (row here).c) number ≡ true
+        → is_live here number ≡ true
+
+pub record Compacts (store : Store) (old : Written) (lists : List ℕ) (new : Written) : Type 0 where
+  pub plan : Plan
+  pub each : (here : ℕ) → here < length old.listing → IsChecked store old.listing plan lists here
+  pub parameters : (here : ℕ) → here < old.parameter_count → plan.is_used here ≡ true
+  pub ends_nowhere : plan.next (length old.listing) ≡ none
+  pub liveness : Liveness store old.listing plan
+  pub more_lists : length store.lists ≤ length lists
+  pub listing :
+      new.listing ≡ map
+        (λ here. moved store old.listing plan (row store old.listing plan here))
+        (select (is_kept store old.listing plan) (length old.listing))
+  pub variables :
+      new.variables ≡ map
+        (λ number. get_or old.variables number 0)
+        (select plan.is_read (length old.variables))
+  pub same_header : (new.parameter_count ≡ old.parameter_count) × (new.result ≡ old.result)

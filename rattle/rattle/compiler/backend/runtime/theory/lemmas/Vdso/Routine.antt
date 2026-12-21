@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The routine for `clock_gettime` calls the address in the settings, unless that is zero.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use HasFragment, Label, When, ◌▹◌
+from Rattle.assembler.specs.Encoding use encode, head, opcode_bytes, rex_prefix
+from Rattle.assembler.specs.Follows use AllPass, Chip, Shows, core_of
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Lemmas.Running use processor_of
+from Rattle.assembler.specs.Loaded use Linked, sign_extend
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.assembler.types use Rax, Rdi, Rsi, Rsp
+from Rattle.linux.specs.Lemmas.Clock use clock_transfer
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Routines use SystemCallCode
+from Rattle.runtime.specs.Vdso use CallCode, CallsClock, LeavesClock, TriesClock
+from Rattle.runtime_theory.specs.Built use IsBuilt, return_point, settings_address
+from Rattle.runtime_theory.specs.Lemmas.Asking use gets_reading
+from Rattle.runtime_theory.specs.Lemmas.Bridge use
+    AreBytes, At, Implies, load_is_long, shows_itself, stored_byte
+from Rattle.runtime_theory.specs.Lemmas.Requests use
+    HasFrame, IsBack, IsRequest, Returning, in_frame, other_word, returns_last, same_word,
+    saved_registers, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Runs, Site, Task, branches_to, does_nothing, finds, goes_on, here, labeled_first,
+    later, loads, looking_ahead, plainly, regroups, stops, stops_reading, takes_address, within,
+    ◌◀◌, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Simple use passed_words, runs_system_call
+from Rattle.runtime_theory.specs.Lemmas.Threads use site_of
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from Rattle.x64_refinement.specs.Interface use Interface, abi_for
+from RattleFunction.Processor use Cpu
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use i32, i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Build use Build
+from RattleThreads.Kernel use Transfer, finds_transfer, in_lent
+from RattleThreads.Machine use HasReturn, long_at
+use RattleThreads.Stubs
+from RattleThreads.Stubs use HasBuilt, OnResult, Requests
+from native.Bool use leb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub returns_inside :
+    {linked : Linked} {address : ℕ} (has : HasFragment linked address (CallCode 228 1))
+    → (last : ℕ) × return_point has ≤ last × (linked.text last ≡ some 0xC3)
+unfolding encode head rex_prefix opcode_bytes
+returns_inside has =
+    let after = has.meets.first.code.rest.first in
+    (after.rest.middle + 0, omega only (after.first.ends, after.rest.first.ends),
+      after.rest.rest.has_text.byte 0 omega)
+
+extends_sign : (word : ℕ)
+    → sign_extend 32 word < 2 ^ 64
+      × (from_bits i64 (sign_extend 32 word) ≡ from_bits i32 (word % 2 ^ 32))
+unfolding sign_extend
+extends_sign _ = (grind_qf, grind_qf)
+
+mod _ (site : Site) {scratch : ℕ → Bool} {start : Core} (frame : HasFrame scratch start)
+    (readable : ℕ → Bool) where
+  abbrev pub FindsAddress : (address : ℕ) → Type 0
+  FindsAddress address =
+      let place = settings_address site.at.image + 24 in
+      AllPass readable (range place 8) × (load 8 place start.bytes ≡ address)
+
+  pub falls_through : (is_clock : Bool) (number narrow : ℕ)
+      → Implies scratch readable
+      → (is_clock ≡ true → FindsAddress 0)
+      → Performs
+          (record {
+            site = site;
+            readable = readable;
+            writable = scratch;
+            Then =
+                IsRequest site.image scratch
+                  (number ∷ passed_words narrow start)
+                  λ result. Returning site.image scratch start λ returned. returned ≡ result;
+          })
+          (When is_clock TriesClock ▹ SystemCallCode number narrow)
+          start
+  falls_through false number narrow may_read _ =
+      does_nothing
+      ◁ stops_reading _ may_read (λ _ _ it. it)
+      ◁ runs_system_call site frame number narrow (refl, refl, refl)
+  falls_through true number narrow may_read has =
+      let (is_readable, is_zero) = has refl in
+      labeled_first λ slow. looking_ahead (within (later (within (later here)))) λ there.
+        regroups
+        ◁ takes_address
+        ◀ loads _ (omega only is_readable.is_low) is_readable is_zero
+        ◀ plainly
+        ◀ branches_to slow refl (λ _.
+          there _
+          ◁ stops_reading _ may_read (λ _ _ it. it)
+          ◁ runs_system_call site frame number narrow (refl, refl, refl))
+        ◀ λ never. cc only never
+
+  record IsAtClock (address returns_to pc : ℕ) (s : Core) : Type 0 where
+    is_at : pc ≡ address
+    has_words :
+        (s.register Rdi ≡ start.register Rdi % 2 ^ 32)
+        × (s.register Rsi ≡ start.register Rsi)
+        × (s.register Rsp ≡ start.register Rsp - 8 - 8)
+    keeps_registers : saved_registers s ≡ saved_registers start
+    are_bytes : AreBytes start.bytes → AreBytes s.bytes
+    has_return : load 8 (start.register Rsp - 8 - 8) s.bytes ≡ returns_to
+    keeps_return : load 8 (start.register Rsp) s.bytes ≡ load 8 (start.register Rsp) start.bytes
+
+  calls_clock : {slow : Label} {from to : ℕ} (address : ℕ)
+      → FindsAddress address
+      → 0 < address × address < 2 ^ 47
+      → CallsClock slow site.at from to
+      → Runs site.image readable scratch (IsAtClock address to) from start
+  calls_clock {slow} {to} address (is_readable, holds) bounds code =
+      let rsp = start.register Rsp in
+      let task : Task = record {
+        site = site;
+        readable = readable;
+        writable = scratch;
+        Then = IsAtClock address to;
+      } in
+      let runs : Performs task (CallsClock slow ▹ λ _ end _. end ≡ to) start =
+        takes_address
+        ◀ loads _ (omega only is_readable.is_low) is_readable holds
+        ◀ plainly
+        ◀ branches_to slow refl (λ is_zero. absurd (grind_qf only (is_zero, bounds)))
+        ◀ λ _. plainly ◀ finds (rsp - 8) (omega only frame.is_low) ◀ record {
+          from = λ last.
+              goes_on site.has_code last.first (bounds.1, omega only frame.is_low)
+                (in_frame frame (rsp - 8 - 8) omega)
+                λ _. stops (record {
+                  is_at = refl;
+                  has_words = (refl, refl, refl);
+                  keeps_registers = refl;
+                  are_bytes = λ were a.
+                      omega only (were a, stored_byte 8 (rsp - 8 - 8) last.middle start.bytes a);
+                  has_return = omega only (load-stored 8 (rsp - 8 - 8) last.middle start.bytes,
+                      last.rest, last.first.ends, last.first.has_text.in_user_space);
+                  keeps_return =
+                      other_word rsp (rsp - 8 - 8) last.middle start.bytes
+                        (omega only frame.is_low);
+                });
+        } in
+      runs.from {to = to} (record { middle = to; first = code; rest = refl })
+
+  leaves_clock : (s : Core)
+      → s.register Rsp + 8 ≡ start.register Rsp
+      → saved_registers s ≡ saved_registers start
+      → load 8 (start.register Rsp) s.bytes ≡ load 8 (start.register Rsp) start.bytes
+      → Performs
+          (task_of site scratch
+            (IsBack start λ returned. returned ≡ sign_extend 32 (s.register Rax)))
+          LeavesClock s
+  leaves_clock _ pops keeps can_return =
+      finds (start.register Rsp) (omega only (pops, frame.is_low))
+      ◁ plainly
+      ◁ returns_last frame (refl, keeps, can_return) refl
+
+mod _ {chip : Chip} {interface : Interface} {linked : Linked}
+    {build : Build (processor_of chip (abi_for chip interface))}
+    (built : IsBuilt chip interface linked build) (start : Cpu chip.Registers) where
+  abbrev first : Core
+  first = core_of chip start
+
+  abbrev pub clock_request : Transfer
+  clock_request =
+      let register = chip.register start.registers in
+      clock_transfer built.clock (register Rdi % 2 ^ 32) (register Rsi) (register Rsp - 8 - 8)
+
+  pub reads_clock : {scratch : ℕ → Bool} (IsResult : ℤ → Type 0) (Done : ℤ → Stubs.Condition build)
+      → HasFrame scratch (core_of chip start)
+      → let rsp = chip.register start.registers Rsp in
+        let symbol =
+          Symbols.Runtime (Runtime.SystemCall (interface.system_call_id "clock_gettime")) in
+        built.routines.has_call "clock_gettime" ≡ true
+        → linked.address symbol ≡ chip.program_counter start.registers
+        → built.clock.is_entry built.clock_address ≡ true
+        → 0 < built.clock_address × chip.register start.registers Rdi % 2 ^ 32 ≤ 23 × 4104 ≤ rsp
+        → ((result : ℤ) (word pc : ℕ) (s : Core)
+            → IsResult result
+            → word < 2 ^ 64
+            → from_bits i64 word ≡ result
+            → Returning build.host.image scratch (core_of chip start) (λ it. it ≡ word) pc s
+            → At chip (Done result) pc s)
+        → Requests build scratch
+            (finds_transfer λ _. some clock_request)
+            (λ cpu.
+              HasBuilt [] (λ _. 0) cpu.bytes
+              × HasReturn clock_request.lent cpu.bytes
+              × ((result : ℤ)
+                  → IsResult result
+                  → OnResult build
+                      (λ address. not (in_lent clock_request.lent address) && scratch address)
+                      result
+                      (Done result)
+                      cpu))
+            start
+  reads_clock {scratch} _ _ frame is_linked is_at is_entry bounds afterwards =
+      let rsp = first.register Rsp in
+      let (routine, is_return) = built.has_clock_routine is_linked in
+      let site = site_of build.host.image built.has_code routine in
+      let code = routine.meets.first.code in
+      let readable = λ (address : ℕ). is_some (build.host.image.bytes address) in
+      gets_reading built readable scratch (λ _. false) _
+        (IsAtClock site frame readable built.clock_address code.middle) _ first
+        (λ _ wanted. grind_qf only wanted)
+        (λ has_image.
+          subst
+            (λ pc.
+              Runs site.image readable scratch
+                (IsAtClock site frame readable built.clock_address code.middle) pc first)
+            is_at
+            (calls_clock site frame readable built.clock_address
+              (built.has_clock_address.0, built.has_clock_address.1 _ has_image)
+              (bounds.0, built.has_clock.is_low _ is_entry) code.first))
+        (λ _ s has_image it waiting shows.
+          let at_clock = ap built.clock.is_entry (shows.is_at ∙ it.is_at) ∙ is_entry in
+          let is_usable : leb (first.register Rdi % 2 ^ 32) 23 && leb 4088 (rsp - 8 - 8) ≡ true =
+            grind_qf only bounds in
+          let slot : rsp - 8 - 8 - 4088 + 4096 - 8 ≡ rsp - 8 - 8 = omega only bounds in
+          (built.has_clock.serves waiting at_clock
+              ∙ rw (shows.register, it.has_words.0, it.has_words.1, it.has_words.2, is_usable),
+            (λ _ never. cc only never, (omega only,
+              ap (long_at s.bytes) slot
+                ∙ sym (load_is_long s.bytes _ (it.are_bytes has_image.0))
+                ∙ it.has_return
+                ∙ is_return),
+            λ result is_result after resumes same.
+              let (is_back, has_result, pops, keeps) =
+                built.has_clock.returns waiting after.registers result at_clock resumes in
+              let now = core_of chip after in
+              let extended = extends_sign (now.register Rax) in
+              let runs =
+                (leaves_clock site frame readable now
+                    (omega only (rw shows.register at pops, it.has_words.2, frame.is_low))
+                    (keeps
+                      ∙ ap (λ register. map register callee_saved) shows.register
+                      ∙ it.keeps_registers)
+                    (same_word {address = rsp} s.bytes after.bytes same (record {
+                      each = λ a above below.
+                          grind_qf only
+                            (above, bounds, frame.is_scratch a (omega only above) below);
+                      is_low = frame.is_low.1;
+                    })
+                      ∙ it.keeps_return)).from
+                  code.rest.first in
+              afterwards result _ _ now is_result extended.0 (extended.1 ∙ has_result) runs
+                after.registers
+                (subst (λ pc. Shows chip after.registers pc now) (is_back ∙ sym is_return)
+                  (shows_itself built.follows after)))))
+        start.registers (shows_itself built.follows start)

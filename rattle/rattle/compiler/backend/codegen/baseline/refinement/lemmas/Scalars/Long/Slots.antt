@@ -1,0 +1,386 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Words in bytes that only the function's code can reach.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use Writes, load-stored, load_unchanged, stored_writes
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, effective, execute, load, set_bytes, set_register, stored
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Alu, AluOp, Mem, Mov, Rax, Rbp, Rdx, Register
+from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord, small
+from Rattle.x64_refinement.specs.Internal.Frame use below, deeper, minus, plus
+from Rattle.x64_refinement.specs.Internal.Long use LoadPair, StorePair
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, CanWrite, Heap, at_core, frame_base, go, go_any
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept, Ready, Scope, bounds, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, can_write_private, effective-below
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use same_source
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use Changes, Spills, is_among
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleIntegers.Integer use negsuc, pos, ◌+ℤ◌ as IntN-+ℤ
+from RattleLists.Cases use of_cond
+from RattleMachine.Thread use Computation
+from native.Bool use leb, ltb
+from std.Bool use false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+minus_plus : (down more : ℕ) → more ≤ down → IntN-+ℤ (minus down) (pos more) ≡ minus (down - more)
+minus_plus zero more is_within = let none : more ≡ 0 = omega only is_within in rw none
+minus_plus (suc n) more is_within =
+    of_cond (λ z. z ≡ minus (suc n - more)) (leb (suc n) more) (pos (more - suc n))
+      (negsuc (suc n - suc more))
+      (λ is_more.
+        ap pos {y = 0} (omega only is_within)
+        ∙ sym (ap minus {y = 0} (grind_qf only (is_more, is_within))))
+      λ is_less. sym (ap minus {y = suc (suc n - suc more)} (grind_qf only is_less))
+
+-- The address means `start` while `base` has this value.
+pub record Place {linked : Linked} (this : Activation linked) (h : Heap) (base : Register)
+    (value : ℕ) (address : Address) (start size : ℕ) : Type 0 where
+  pub down : ℕ
+  pub is_below : address ≡ below base down
+  pub adds_up : (start + down ≡ value) × (size ≤ down) × (value < 2 ^ 64)
+  pub is_hidden :
+      (a : ℕ) → start ≤ a → a < start + size → is_private this.host.setting h.shared.memory a ≡ true
+
+mod _ {linked : Linked} {this : Activation linked} {h : Heap} {base : Register} {value : ℕ}
+    {address : Address} {start size : ℕ} (place : Place this h base value address start size) where
+  pub part_of : (more further less : ℕ)
+      → (further ≡ start + more) × (more + less ≤ size)
+      → Place this h base value (plus address more) further less
+  part_of more further less is_part = record {
+    down = place.down - more;
+    is_below =
+        ap (λ it. plus it more) place.is_below
+        ∙ ap (λ offset. record address { base = base; offset = offset })
+            (minus_plus place.down more (omega only (is_part, place.adds_up)));
+    adds_up = omega only (is_part, place.adds_up);
+    is_hidden =
+        λ a low high. place.is_hidden a (omega only (is_part, low)) (omega only (is_part, high));
+  }
+
+  -- From another register, whose value is further up.
+  pub moved_up : (other : Register) (more less : ℕ)
+      → (more + less ≤ size) × (value + more < 2 ^ 64)
+      → Place this h other (value + more) (record address { base = other }) (start + more) less
+  moved_up other more less is_part = record {
+    down = place.down;
+    is_below = ap (λ (it : Address). record it { base = other }) place.is_below;
+    adds_up = omega only (is_part, place.adds_up);
+    is_hidden = λ a low high. place.is_hidden a (omega only low) (omega only (is_part, high));
+  }
+
+  pub is_at : (s : Core) → s.register base ≡ value → effective address s ≡ start
+  is_at s has_base =
+      ap (λ it. effective it s) place.is_below
+      ∙ effective-below base place.down s (omega only (has_base, place.adds_up))
+      ∙ omega only (has_base, place.adds_up)
+
+  pub can_read :
+      (s : Core) → s.register base ≡ value → 8 ≤ size → CanRead this h (effective address s) 8
+  can_read s has_base has_word =
+      subst⁻¹ (λ a. CanRead this h a 8) (is_at s has_base)
+        (can_read_private this h start 8
+          λ a low high. place.is_hidden a low (omega only (high, has_word)))
+
+-- The temporaries below `depth`.
+pub record Room {linked : Linked} (this : Activation linked) (h : Heap) (depth : ℕ) : Type 0 where
+  pub is_inside : (this.plan.greatest_depth ≤ frame_base this) × (frame_base this < 2 ^ 47)
+  pub place : (down size : ℕ)
+      → (depth + size ≤ down) × (down ≤ this.plan.greatest_depth)
+      → Place this h Rbp (frame_base this) (below Rbp down) (frame_base this - down) size
+
+pub room_of :
+    {linked : Linked} {this : Activation linked} {h : Heap} {scope : Scope this} {locals : Locals}
+    {rsp : ℕ} {k : Kept} {bytes : ℕ → ℕ}
+    → Ready scope rsp locals h.shared k
+    → IsWellFormed this.host.setting h.shared.memory bytes
+    → (depth : ℕ) → scope.depth ≤ depth
+    → Room this h depth
+room_of {this} {scope} ready well_formed _ is_deep = record {
+  is_inside = omega only (scope.places.is_ordered, bounds this);
+  place = λ down size has_room. record {
+    down = down;
+    is_below = refl;
+    adds_up = omega only (has_room, scope.places.is_ordered, bounds this);
+    is_hidden = λ a low high.
+        is_unreachable ready.frame well_formed a
+          (inr (inr (omega only (low, high, has_room, is_deep, scope.places.is_ordered))));
+  };
+}
+
+pub deeper_room : {linked : Linked} {this : Activation linked} {h : Heap} {depth : ℕ}
+    → Room this h depth
+    → (more : ℕ) → depth ≤ more
+    → Room this h more
+deeper_room room _ is_deeper = record {
+  is_inside = room.is_inside;
+  place = λ down size has_room. room.place down size (omega only (has_room, is_deeper));
+}
+
+pub deeper_bound : (depth size : ℕ) → depth + size ≤ deeper depth size 8
+deeper_bound _ _ = omega only
+
+-- ## Sequences of words
+
+pub record HasSlots (start count : ℕ) (words bytes : ℕ → ℕ) : Type 0 where
+  pub each : (i : ℕ) → i < count → load 8 (start + 8 * i) bytes ≡ words i
+
+pub load_stored : (address word : ℕ) (bytes : ℕ → ℕ)
+    → word < 2 ^ 64
+    → load 8 address (stored 8 address word bytes) ≡ word
+load_stored address word bytes is_word = omega only (load-stored 8 address word bytes, is_word)
+
+pub still_has : {address size start count : ℕ} {words old new : ℕ → ℕ}
+    → Writes address size old new
+    → (start + 8 * count ≤ address) ⊎ (address + size ≤ start)
+    → HasSlots start count words old
+    → HasSlots start count words new
+still_has {start} writes is_apart has = record {
+  each = λ i is_inside.
+      load_unchanged 8 (start + 8 * i) writes (omega only (is_apart, is_inside))
+      ∙ has.each i is_inside;
+}
+
+-- One word changes.
+pub with_slot : (start count index address word : ℕ) (new bytes : ℕ → ℕ)
+    → (address ≡ start + 8 * index) × (word ≡ new index) × (word < 2 ^ 64)
+    → ((i : ℕ) → i < count → ¬ (i ≡ index) → load 8 (start + 8 * i) bytes ≡ new i)
+    → HasSlots start count new (stored 8 address word bytes)
+with_slot start _ index address word new bytes is_new others = record {
+  each = λ i is_inside.
+      by_equality i index
+        (λ same.
+          ap (λ a. load 8 a (stored 8 address word bytes)) {y = address} (omega only (same, is_new))
+          ∙ load_stored address word bytes is_new.2
+          ∙ is_new.1
+          ∙ ap new (sym same))
+        λ differ.
+          load_unchanged 8 (start + 8 * i) (stored_writes 8 address word bytes)
+            (omega only (differ, is_new))
+          ∙ others i is_inside differ;
+}
+
+pub writes_more : {a size b more : ℕ} {old middle new : ℕ → ℕ} (address total : ℕ)
+    → Writes a size old middle
+    → Writes b more middle new
+    → ((address ≤ a) × (a + size ≤ address + total)) × (address ≤ b) × (b + more ≤ address + total)
+    → Writes address total old new
+writes_more _ _ first second are_inside = record {
+  keeps = λ it is_outside.
+      second.keeps it (omega only (is_outside, are_inside))
+      ∙ first.keeps it (omega only (is_outside, are_inside));
+}
+
+pub record HasPair (start low high : ℕ) (bytes : ℕ → ℕ) : Type 0 where
+  pub first : load 8 start bytes ≡ low
+  pub second : load 8 (start + 8) bytes ≡ high
+
+pub pair_at : {start count : ℕ} {words bytes : ℕ → ℕ}
+    → HasSlots start count words bytes
+    → (index address : ℕ) → (address ≡ start + 8 * index) × (index + 1 < count)
+    → HasPair address (words index) (words (suc index)) bytes
+pair_at {bytes} has index _ is_inside = record {
+  first = ap (λ a. load 8 a bytes) is_inside.0 ∙ has.each index (omega only is_inside);
+  second =
+      ap (λ a. load 8 a bytes) (omega only is_inside) ∙ has.each (suc index) (omega only is_inside);
+}
+
+pub of_pairs : {start a b c d : ℕ} {bytes : ℕ → ℕ} (words : ℕ → ℕ)
+    → HasPair start a b bytes
+    → HasPair (start + 16) c d bytes
+    → (a ≡ words 0) × (b ≡ words 1) × (c ≡ words 2) × (d ≡ words 3)
+    → HasSlots start 4 words bytes
+of_pairs {start} {bytes} words low high same = record { each = each }
+  where
+    each : (i : ℕ) → i < 4 → load 8 (start + 8 * i) bytes ≡ words i
+    each zero _ = ap (λ a. load 8 a bytes) (omega only) ∙ low.first ∙ same.0
+    each (suc zero) _ = low.second ∙ same.1
+    each (suc (suc zero)) _ = high.first ∙ same.2
+    each (suc (suc (suc zero))) _ = ap (λ a. load 8 a bytes) (omega only) ∙ high.second ∙ same.3
+    each (suc (suc (suc (suc _)))) never = absurd (omega only never)
+
+pub still_pair : {address size start low high : ℕ} {old new : ℕ → ℕ}
+    → Writes address size old new
+    → (start + 16 ≤ address) ⊎ (address + size ≤ start)
+    → HasPair start low high old
+    → HasPair start low high new
+still_pair {start} writes is_apart has = record {
+  first = load_unchanged 8 start writes (omega only is_apart) ∙ has.first;
+  second = load_unchanged 8 (start + 8) writes (omega only is_apart) ∙ has.second;
+}
+
+-- ## What code changes
+
+-- Only these registers and bytes differ.
+pub record Stores (start size : ℕ) (written : List Register) (s t : Core) : Type 0 where
+  pub keeps : kept t ≡ record (kept s) { bytes = t.bytes }
+  pub others : (r : Register) → is_among r written ≡ false → t.register r ≡ s.register r
+  pub writes : Writes start size s.bytes t.bytes
+
+abbrev pub Includes : (all first second : List Register) → Type 0
+Includes all first second =
+    (r : Register)
+    → is_among r all ≡ false
+    → (is_among r first ≡ false) × (is_among r second ≡ false)
+
+pub same_rbp : {start size : ℕ} {written : List Register} {s t : Core}
+    → Stores start size written s t
+    → t.register Rbp ≡ s.register Rbp
+same_rbp stores = ap (λ (k : Kept). k.rbp) stores.keeps
+
+pub same_bytes : {written : List Register} {s t : Core} → Changes written s t → t.bytes ≡ s.bytes
+same_bytes changes = ap (λ (k : Kept). k.bytes) changes.keeps
+
+pub stores_of : {written : List Register} {s t : Core} (start size : ℕ)
+    → Changes written s t
+    → Stores start size written s t
+stores_of {s} _ _ changes = record {
+  keeps =
+      changes.keeps ∙ ap (λ bytes. record (kept s) { bytes = bytes }) (sym (same_bytes changes));
+  others = changes.others;
+  writes = record { keeps = λ a _. ap (λ (bytes : ℕ → ℕ). bytes a) (same_bytes changes) };
+}
+
+pub then_stores :
+    {a size b more : ℕ} {first second : List Register} {s t u : Core} (start total : ℕ)
+    (all : List Register)
+    → Stores a size first s t
+    → Stores b more second t u
+    → ((start ≤ a) × (a + size ≤ start + total)) × (start ≤ b) × (b + more ≤ start + total)
+    → Includes all first second
+    → Stores start total all s u
+then_stores {u} start total _ first second are_inside includes = record {
+  keeps = second.keeps ∙ ap (λ (k : Kept). record k { bytes = u.bytes }) first.keeps;
+  others = λ r is_other.
+      second.others r (includes r is_other).1 ∙ first.others r (includes r is_other).0;
+  writes = writes_more start total first.writes second.writes are_inside;
+}
+
+mod _ {linked : Linked} (this : Activation linked) (depth : ℕ) where
+  pub spills_of : {start size : ℕ} {written : List Register} {s t : Core}
+      → Stores start size written s t
+      → (frame_base this ≤ start + this.plan.greatest_depth)
+        × (start + size + depth ≤ frame_base this)
+      → Spills this depth written s t
+  spills_of {start} {size} stores is_free = record {
+    keeps = stores.keeps;
+    others = stores.others;
+    bytes = λ a.
+        by_test (leb start a && ltb a (start + size))
+          (λ inside. inr (grind_qf only (inside, is_free)))
+          λ outside. inl (stores.writes.keeps a (grind_qf only outside));
+  }
+
+  pub then_spills : {first second : List Register} {s t u : Core} (all : List Register)
+      → Spills this depth first s t
+      → Spills this depth second t u
+      → Includes all first second
+      → Spills this depth all s u
+  then_spills {u} _ first second includes = record {
+    keeps = second.keeps ∙ ap (λ (k : Kept). record k { bytes = u.bytes }) first.keeps;
+    others = λ r is_other.
+        second.others r (includes r is_other).1 ∙ first.others r (includes r is_other).0;
+    bytes = λ a. elim (second.bytes a) [
+      | inr inside ↦ inr inside
+      | inl same ↦ elim (first.bytes a) [ inl it ↦ inl (same ∙ it) | inr inside ↦ inr inside ]
+    ];
+  }
+
+-- ## Instructions
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {base : Register} {value : ℕ} {address : Address} {start size : ℕ}
+    (place : Place this h base value address start size) (has_base : s.register base ≡ value) where
+  pub run_store : {r : Register}
+      → StoreWord address r at from to
+      → 8 ≤ size
+      → At aim tree h to (set_bytes 8 start (s.register r) s)
+      → At aim tree h from s
+  run_store {r} code has_word rest =
+      go code tt
+        (subst⁻¹ (λ a. CanWrite this h a 8) (is_at place s has_base)
+          (can_write_private this h start 8
+            λ a low high. place.is_hidden a low (omega only (high, has_word))))
+        refl
+        (at_core (ap (λ a. set_bytes 8 a (s.register r) s) (sym (is_at place s has_base))) rest)
+
+  pub run_load : {r : Register} (word : ℕ)
+      → Is (Mov r (Mem address)) at from to
+      → 8 ≤ size
+      → load 8 start s.bytes ≡ word
+      → At aim tree h to (set_register r word s)
+      → At aim tree h from s
+  run_load {r} _ code has_word loads rest = go code tt (can_read place s has_base has_word) refl (
+      at_core
+        (ap (λ n. set_register r n s)
+          (sym (ap (λ a. load 8 a s.bytes) (is_at place s has_base) ∙ loads)))
+        rest)
+
+  pub run_on_slot : {o : AluOp} {r : Register} (word : ℕ)
+      → Is (Alu o r (Mem address)) at from to
+      → 8 ≤ size
+      → load 8 start s.bytes ≡ word
+      → CanExecute (Alu o r (Mem address)) to s
+      → At aim tree h to (execute (Alu o r (small word)) 0 0 s)
+      → At aim tree h from s
+  run_on_slot {o} {r} _ code has_word loads can_execute rest =
+      go_any code can_execute (can_read place s has_base has_word) λ result _.
+        at_core
+          (ap (λ n. execute (Alu o r (small n)) 0 0 s)
+              (sym (ap (λ a. load 8 a s.bytes) (is_at place s has_base) ∙ loads))
+            ∙ same_source o r (Mem address) to result s)
+          rest
+
+abbrev pub with_pair : (start low high : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+with_pair start low high bytes = stored 8 (start + 8) high (stored 8 start low bytes)
+
+pub pair_writes :
+    (start low high : ℕ) (bytes : ℕ → ℕ) → Writes start 16 bytes (with_pair start low high bytes)
+pair_writes start low high bytes =
+    writes_more start 16 (stored_writes 8 start low bytes) (stored_writes 8 (start + 8) high _)
+      (omega only)
+
+pub pair_loads : (start low high : ℕ) (bytes : ℕ → ℕ)
+    → (low < 2 ^ 64) × (high < 2 ^ 64)
+    → HasPair start low high (with_pair start low high bytes)
+pair_loads start low high bytes are_words = record {
+  first =
+      load_unchanged 8 start (stored_writes 8 (start + 8) high _) (omega only)
+      ∙ load_stored start low bytes are_words.0;
+  second = load_stored (start + 8) high _ are_words.1;
+}
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {base : Register} {value : ℕ} {address : Address} {start size : ℕ}
+    (place : Place this h base value address start size) (has_base : s.register base ≡ value)
+    (has_pair : 16 ≤ size) where
+  pub run_store_pair :
+      StorePair address at from to
+      → At aim tree h to
+          (record s { bytes = with_pair start (s.register Rax) (s.register Rdx) s.bytes })
+      → At aim tree h from s
+  run_store_pair code rest = run_store place has_base code.first (omega only has_pair) (
+      run_store (part_of place 8 (start + 8) 8 (omega only has_pair)) has_base code.rest
+        (omega only) rest)
+
+  pub run_load_pair : (low high : ℕ)
+      → LoadPair address at from to
+      → (set_register Rax low s).register base ≡ s.register base
+      → HasPair start low high s.bytes
+      → At aim tree h to (set_register Rdx high (set_register Rax low s))
+      → At aim tree h from s
+  run_load_pair low high code same loads rest =
+      run_load place has_base low code.first (omega only has_pair) loads.first (
+        run_load (part_of place 8 (start + 8) 8 (omega only has_pair)) (same ∙ has_base) high
+          code.rest (omega only) loads.second rest)

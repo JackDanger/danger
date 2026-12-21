@@ -1,0 +1,259 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls that open a `dyn` in an `async` body, which has no stack to keep a hidden type on.
+//!
+//! `d.save(a)` becomes `(|d, a| Box::pin(d.save(a)))(d, a)`, whose result is a `dyn Future`.
+
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Column, Grows, HasCallee, HasExpr, HasRun, HasTy, HasTys, NamesData
+};
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use super::opening::opener;
+use crate::checker::Checker;
+use crate::checker::calls::is_unsafe;
+use crate::{Callee, Error, Expr, ExprKind, Feature, Run};
+use base::{ItemId, SmallVec, Span};
+use resolve::Method;
+use traits::Implements;
+use types::{Access, Head, Item, LangItem, Lifetime, Signature, Ty};
+
+/// `Future`'s part after `Self`.
+const OUTPUT: u32 = 1;
+
+impl<'src> Checker<'src> {
+    /// The receiver is still a `dyn`, so that the other operands can await.
+    #[cold]
+    pub(crate) fn call_in_closure(
+        &mut self,
+        span: Span,
+        callee: Callee,
+        operands: Run,
+        ty: Ty,
+    ) -> Expr
+        requires { HasCallee self.old.cx callee × HasRun self.old.cx Column.exprs operands × HasTy self.old.cx ty }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let types = self.operand_types(operands);
+        let is_boxed = self.cx.needs_opening(span, ty);
+        if self.any_stays_inside(span, types.as_slice())
+            || is_boxed && self.lang_bound(LangItem::Future, ty).is_none()
+        {
+            return self.reject(span, Error::Unsupported(Feature::HiddenTypeInFuture));
+        } else if is_boxed && self.lang_bound(LangItem::Drop, ty).is_none() {
+            return self.reject(span, Error::Unsupported(Feature::HiddenLinearFuture));
+        }
+
+        let (parameters, values) = self.unnamed_parameters(span, types.as_slice());
+        let call = self.opening_call(span, callee, values.as_slice(), ty);
+        let body = match call {
+            Some(future) if is_boxed => self.boxed(future),
+            _ => call,
+        };
+        let Some(value) = body else {
+            return self.reject(span, Error::MissingLangItem);
+        };
+
+        let output = self.cx.ty(value);
+        let signature = self.function_of(0, types.as_slice(), output);
+        let closure = self.unwritten_closure(signature, parameters, value, false);
+        let called = if self.is_unsafe_item(callee) {
+            Callee::Pointer(self.as_unsafe_pointer(closure, signature))
+        } else {
+            Callee::Value(closure)
+        };
+        self.cx.add(ExprKind::Call(called, operands), output, span)
+    }
+
+    /// So the caller sees that the call may write through a pointer.
+    fn as_unsafe_pointer(&mut self, closure: Expr, signature: Ty) -> Expr
+        requires { HasExpr self.old.cx closure × HasTy self.old.cx signature }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let safe = self.cx.pointer_to(signature);
+        let parts = SmallVec::from_slice(self.cx.children(safe));
+        let head = Head::Function {
+            binds: 0,
+            is_unsafe: true,
+        };
+        let ty = self.cx.make(head, &[], parts.as_slice());
+        self.cx
+            .add(ExprKind::Cast(closure), ty, self.cx.span(closure))
+    }
+
+    fn is_unsafe_item(&self, callee: Callee) -> bool
+        requires { HasCallee self.now.cx callee }
+    {
+        let Callee::Item(id, _) = callee else {
+            return false;
+        };
+        let (item, signature) = self.cx.signature(id);
+        is_unsafe(item.table().head_at(signature.ty()))
+    }
+
+    fn operand_types(&self, operands: Run) -> SmallVec<Ty>
+        requires { HasRun self.now.cx Column.exprs operands }
+        ensures { HasTys self.now.cx result }
+    {
+        let mut types = SmallVec::new();
+        for &operand in self.cx.exprs(operands) {
+            types.push(self.cx.ty(operand));
+        }
+        types
+    }
+
+    /// A closure can't take the hidden type, or a `pin` parameter.
+    fn any_stays_inside(&self, call: Span, types: &[Ty]) -> bool
+        requires { HasTys self.now.cx types.now }
+    {
+        for &ty in types {
+            if self.cx.needs_opening(call, ty)
+                || matches!(
+                    self.cx.head(ty),
+                    Head::Reference(Access::Owning | Access::OwningPinned)
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn opening_call(&mut self, span: Span, callee: Callee, values: &[Expr], ty: Ty) -> Option<Expr>
+        requires { HasCallee self.old.cx callee × All (HasExpr self.old.cx) values.now × HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let Callee::Item(id, _) = callee else {
+            return None;
+        };
+        if values.is_empty() {
+            return None;
+        }
+        let (item, signature) = self.cx.signature(id);
+        let (hidden, object) = self.cx.opened_at(span)?;
+
+        let mut all = SmallVec::new();
+        let how = (
+            opener(Method { item, signature })?,
+            !takes_itself(item, signature),
+        );
+        all.push(self.open_now(span, how, values[0], hidden, object)?);
+        for index in 1..values.len() {
+            all.push(values[index]);
+        }
+        let operands = self.cx.add_exprs(all.as_slice());
+        Some(self.cx.add(ExprKind::Call(callee, operands), ty, span))
+    }
+
+    fn boxed(&mut self, future: Expr) -> Option<Expr>
+        requires { HasExpr self.old.cx future }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (span, ty) = (self.cx.span(future), self.cx.ty(future));
+        let object = self.dyn_future(span, ty)?;
+        let wide = self.pointer_to(LangItem::PinBoxDyn, object)?;
+        let thin = self.pinned(span, future)?;
+        Some(self.coerce(thin, wide))
+    }
+
+    fn pointer_to(&mut self, kind: LangItem, object: Ty) -> Option<Ty>
+        requires { HasTy self.old.cx object × NamesData kind }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasTy self.new.cx) }
+    {
+        Some(
+            self.cx
+                .make(Head::Named(self.cx.lang(kind)?), &[], &[object]),
+        )
+    }
+
+    fn pinned(&mut self, span: Span, future: Expr) -> Option<Expr>
+        requires { HasExpr self.old.cx future }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        self.open_pointer(span, LangItem::BoxPin, future, &[self.cx.ty(future)])
+    }
+
+    /// It is `Send` or `Sync` only if a bound says so. The traits are in the order of a written `dyn`'s.
+    fn dyn_future(&mut self, span: Span, ty: Ty) -> Option<Ty>
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasTy self.new.cx) }
+    {
+        let mut bounds = SmallVec::new();
+        bounds.push(self.future_bound(span, ty)?);
+        let drop = self.lang_bound(LangItem::Drop, ty);
+        self.add_bare_bound(drop, &mut bounds);
+
+        if matches!(self.cx.head(ty), Head::Part(_)) {
+            let (send, sync) = (
+                self.lang_bound(LangItem::Send, ty),
+                self.lang_bound(LangItem::Sync, ty),
+            );
+            let (first, second) = if bits_of(send) <= bits_of(sync) {
+                (send, sync)
+            } else {
+                (sync, send)
+            };
+            self.add_bare_bound(first, &mut bounds);
+            self.add_bare_bound(second, &mut bounds);
+        }
+        Some(
+            self.cx
+                .make(Head::Dyn, &[Lifetime::Inferred], bounds.as_slice()),
+        )
+    }
+
+    fn future_bound(&mut self, span: Span, ty: Ty) -> Option<Ty>
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasTy self.new.cx) }
+    {
+        let trait_id = self.cx.lang(LangItem::Future)?;
+        let witness = self.require_trait(span, trait_id, &[ty]);
+        let output = self.output_of(span, trait_id, witness);
+        let binding = self.cx.make(Head::Binding(OUTPUT), &[], &[output]);
+        Some(self.cx.bound(trait_id, false, &[binding]))
+    }
+
+    fn add_bare_bound(&mut self, found: Option<ItemId>, bounds: &mut SmallVec<Ty>)
+        requires { HasTys self.old.cx bounds.old }
+        ensures { Grows self.old.cx self.new.cx × HasTys self.new.cx bounds.new }
+    {
+        if let Some(trait_id) = found
+            && self.cx.is_trait(trait_id)
+        {
+            bounds.push(self.cx.bound(trait_id, false, &[]));
+        }
+    }
+
+    /// The trait, if the type may have it.
+    fn lang_bound(&mut self, lang: LangItem, ty: Ty) -> Option<ItemId>
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let trait_id = self.cx.lang(lang)?;
+        if self.cx.is_trait(trait_id) && self.cx.probe(trait_id, ty) != Implements::No {
+            Some(trait_id)
+        } else {
+            None
+        }
+    }
+}
+
+/// Whether a method's receiver has the type `Self`.
+fn takes_itself(method: &Item, signature: &Signature) -> bool
+    requires { Has method.now.table signature.now.ty }
+{
+    let table = method.table();
+    let parts = table.children_at(signature.ty());
+    parts.len() > 1 && table.has(parts[1]) && table.head_at(parts[1]) == Head::Parameter(0)
+}
+
+fn bits_of(id: Option<ItemId>) -> u64 {
+    match id {
+        Some(it) => it.to_bits(),
+        None => 0,
+    }
+}

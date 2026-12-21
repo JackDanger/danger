@@ -1,0 +1,127 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Names each function that an optimizer gave up on, for the build's notes.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+use base::{ItemId, Name};
+use std::collections::BTreeMap;
+
+/// What the function's code loses.
+#[derive(Drop)]
+pub enum Loss {
+    /// The one-pass backend compiles it.
+    OnePass,
+    /// It gets no folding, hoisting, unrolling or vectorizing.
+    Unsimplified,
+    /// It gets some of those.
+    PartlySimplified,
+    /// Its frame is made or shared in the plain way.
+    PlainFrame,
+    /// Its calls are neither specialized nor inlined.
+    Unspecialized,
+    /// It is generic, and this caller runs its shared code.
+    Shared { caller: Name },
+    /// Its locals multiplied until its frame was large, so it is optimized again with less.
+    Outgrown { id: ItemId },
+    /// It asks always to be inlined, and this caller calls it in a loop.
+    Called { caller: Name },
+}
+
+impl Loss {
+    fn has_caller(&self) -> bool {
+        matches!(self, Loss::Shared { .. } | Loss::Called { .. })
+    }
+}
+
+/// The pass that gave up, and its reason, in words for a person.
+#[derive(Clone, Copy)]
+pub struct Cause {
+    pub pass: &'static str,
+    pub reason: &'static str,
+}
+
+#[derive(Drop)]
+pub struct Fallback {
+    pub function: Name,
+    pub loss: Loss,
+    pub cause: Cause,
+}
+
+impl Fallback {
+    pub fn describe(&self) -> String {
+        self.describe_with(0)
+    }
+
+    /// The note of a function that callers share or call names one caller, and counts the others.
+    fn describe_with(&self, other_callers: usize) -> String {
+        let loss = match &self.loss {
+            Loss::OnePass => String::from("is left to the baseline generator"),
+            Loss::Unsimplified => String::from("isn't simplified"),
+            Loss::PartlySimplified => String::from("is simplified only in part"),
+            Loss::PlainFrame => String::from("gets a plain frame"),
+            Loss::Unspecialized => String::from("gets no specializing or inlining"),
+            Loss::Outgrown { .. } => String::from(
+                "grew too much, and is optimized again with less",
+            ),
+            Loss::Shared { caller } => stays("shared", caller, other_callers),
+            Loss::Called { caller } => stays("a call", caller, other_callers),
+        };
+        format!(
+            "`{}` {loss} ({}: {})",
+            self.function.as_str(),
+            self.cause.pass,
+            self.cause.reason
+        )
+    }
+
+    fn has_same_callee(&self, other: &Fallback) -> bool {
+        self.loss.has_caller()
+            && other.loss.has_caller()
+            && self.function.as_str() == other.function.as_str()
+            && self.cause.reason == other.cause.reason
+    }
+}
+
+fn stays(how: &str, caller: &Name, other_callers: usize) -> String {
+    if other_callers == 0 {
+        format!("stays {how} in `{}`", caller.as_str())
+    } else {
+        format!("stays {how} in `{}` and {other_callers} more", caller.as_str())
+    }
+}
+
+/// One line for each, in an order that doesn't depend on the threads that found them.
+pub fn describe_all(fallbacks: &[Fallback]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let (mut first, mut others) = (None, 0usize);
+    for (_, it) in distinct(fallbacks) {
+        match first {
+            Some(known) if it.has_same_callee(known) => others = others.saturating_add(1),
+            _ => {
+                add(first, others, &mut lines);
+                (first, others) = (Some(it), 0);
+            }
+        }
+    }
+    add(first, others, &mut lines);
+    lines
+}
+
+/// In the order of their lines, which puts a function's callers side by side.
+fn distinct(fallbacks: &[Fallback]) -> BTreeMap<String, &Fallback> {
+    let mut all = BTreeMap::new();
+    for it in fallbacks {
+        all.insert(it.describe(), it);
+    }
+    all
+}
+
+fn add(fallback: Option<&Fallback>, other_callers: usize, lines: &mut Vec<String>) {
+    if let Some(it) = fallback {
+        lines.push(it.describe_with(other_callers));
+    }
+}

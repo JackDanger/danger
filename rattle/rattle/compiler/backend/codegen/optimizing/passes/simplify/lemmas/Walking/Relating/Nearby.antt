@@ -1,0 +1,424 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Rewrites of values that lie a number apart: select of a word and the next, and sums of nearby
+-- registers.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Size
+from Rattle.mid.specs.Meaning use Regs, operand, test
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, Func, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.simplify.specs.Lemmas.Walking.Division.Dividing use Valued-narrowed
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Reading use
+    Known-Tells, Makes-Select, Makes-set, is_Makes
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Registering use imm_not-Reg
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Ruling use Makes-word
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling use Agrees-Has, Has-more, widen-Inside
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling.Composing use Valued-by, Valued-then
+from Rattle.simplify.specs.Lemmas.Walking.Words.Setting use Chosen
+from Rattle.simplify.specs.Walk.Conditions use Selecting, TestHolding
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Reading use
+    ByNumber, Excess, Follows, FoundNear, KeepsNumber, Paired, PartsOf, WantedIs
+from Rattle.simplify.specs.Walk.Table use Finds, Tells, fact_of, inst_of
+from Rattle.simplify.specs.Walk.Told use
+    Both, Has, Holding, Live, Narrows, ToldAt, Valued, WalkOk, dom_of, inst_word, no_reg, out_of,
+    table_of, values_of, widen, word_of
+from Rattle.simplify.specs.Walk.Values use KnownIs
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-arith-Parts as Parts, walk-arith-nearby-Nearby as Nearby,
+    walk-arith-nearby-Wanted as Wanted, walk-state-Dest as Dest, walk-state-Walk as Walk,
+    walk-tables-value_table-Expr as Expr, walk-tables-value_table-Key as Key,
+    walk-tables-values-Values as Values
+from Rattle.walk_rules.specs.Lemmas.Arith use
+    P, P_pos, add-zero_word, add_comm, add_is, at_low_l, at_low_r, back, cancel_right, cancels,
+    sub_is
+from Rattle.walk_rules.specs.Lemmas.Arms.Choice use Select
+from Rattle.walk_rules.specs.Lemmas.Arms.Kit use On
+from Rattle.walk_rules.specs.Lemmas.Gives use Makes-Bin
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use Sound₂
+from Rattle.walk_rules.specs.Words use at, low
+from Rattle.walk_theory.specs.Facts use Fact, Holds, Meets, Names, is
+from Rattle.walk_theory.specs.Leaves use Under
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Widths use bits, of_bool
+from native.Nat use
+    add-mod, add-mul, add-mul-mod_self_left, mod-add-div, mod-add-mod, mod-eq_of_lt, mod-lt,
+    mul_assoc, mul_comm
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- an operand that the scope has is a word
+pub operand-word : (sc : ℕ → Bool) (ρ : Regs) (o : Operand)
+    → ((r : ℕ) → ρ r < 2 ^ 64)
+    → Has sc o
+    → operand ρ o < 2 ^ 64
+operand-word sc ρ (Operand.Reg d) sound h = sound d.id
+operand-word sc ρ (Operand.Imm n) sound h = h
+
+pub Follows-of : (out : Func) (v : Values) (a b : Operand) (p : Parts)
+    → PartsOf out v Size.S64 a p
+    → p.by ≡ 1
+    → p.from ≡ b
+    → Follows out v a b
+Follows-of out v a b p P e₁ e₂ fs sc kn has =
+    let q = (P.reads fs sc kn has).1 in
+    subst
+      (λ (n : ℕ).
+        (area : ℕ) (ρ ρ' : Regs) (ε m : _)
+        → Under fs area ρ ρ' ε m
+        → low Size.S64 (operand ρ' a) ≡ On Size.S64 BinOp.Add b (Operand.Imm n) ρ')
+      e₁
+      (subst
+        (λ (o : Operand).
+          (area : ℕ) (ρ ρ' : Regs) (ε m : _)
+          → Under fs area ρ ρ' ε m
+          → low Size.S64 (operand ρ' a) ≡ On Size.S64 BinOp.Add o (Operand.Imm p.by) ρ')
+        e₂ q)
+
+-- a word and the next, picked by a test, are the lower word plus the test's byte
+next_word : (x : Bool) (u y : ℕ)
+    → u < 2 ^ 64
+    → y < 2 ^ 64
+    → low Size.S64 u ≡ at Size.S64 BinOp.Add y 1
+    → at Size.S64 BinOp.Add y (of_bool x) ≡ cond x u y
+next_word true u y hu hy e = sym e ∙ mod-eq_of_lt hu
+next_word false u y hu hy e = add-zero_word Size.S64 y ∙ mod-eq_of_lt hy
+
+pub Valued-Select_next : (w w₁ w₂ : Walk) (dst : Reg) (t t' : Test) (yt nt a b bit r : Operand)
+    → Chosen (out_of w) (values_of w) t yt nt t' a b
+    → Follows (out_of w) (values_of w) a b
+    → Valued w w₁ Dest.Fresh (TestHolding t') (inst_word (Inst.Set t' no_reg)) bit
+    → Valued w₁ w₂ (Dest.Reg dst) (Both b bit) (word_of (On Size.S64 BinOp.Add b bit)) r
+    → Valued w w₂ (Dest.Reg dst) (Selecting t yt nt) (inst_word (Inst.Select t dst yt nt)) r
+Valued-Select_next w w₁ w₂ dst t t' yt nt a b bit r chosen follows hs hp =
+    Valued-then w w₁ w₂ (Dest.Reg dst) (TestHolding t') (Both b bit) (Selecting t yt nt)
+      (inst_word (Inst.Set t' no_reg)) (word_of (On Size.S64 BinOp.Add b bit))
+      (inst_word (Inst.Select t dst yt nt)) bit r hs hp
+      λ fs sc told pre.
+        let q = chosen fs sc told.knows pre in
+        let ha = q.0.1 in
+        let hb = q.0.2 in
+        (q.0.0,
+          λ g. ((Has-more sc (widen sc g.lines) (widen-Inside sc g.lines) b hb, g.result),
+            λ area ρ ρ' ε m under v e. (of_bool (test ρ' t'),
+              rw (Makes-set t' no_reg area ρ' m) refl,
+              λ τ agrees word₀ facts.
+                let u₀ : Under fs area ρ ρ' ε m = (under.0, under.1.1) in
+                let word : Select t yt nt ρ' ≡ v =
+                  Makes-word (Inst.Select t dst yt nt) dst.id (Select t yt nt) area ρ' m v
+                    (Makes-Select t dst yt nt) e in
+                let picked : Select t' a b ρ' ≡ v = sym (q.1 area ρ ρ' ε m u₀) ∙ word in
+                let next : low Size.S64 (operand ρ' a) ≡ at Size.S64 BinOp.Add (operand ρ' b) 1 =
+                  follows fs sc told.knows ha area ρ ρ' ε m u₀ in
+                let same : operand τ b ≡ operand ρ' b = Agrees-Has sc ρ' τ b hb agrees in
+                ap some (
+                  rw (same, word₀)
+                    (next_word (test ρ' t') (operand ρ' a) (operand ρ' b)
+                      (operand-word sc ρ' a under.0.0 ha) (operand-word sc ρ' b under.0.0 hb) next)
+                  ∙ picked))))
+
+-- ---- sums of nearby words
+pub times_mod : (a t p : ℕ) → (a % p) * t % p ≡ a * t % p
+times_mod a t p =
+    let e₁ : a % p + p * (a / p) ≡ a = mod-add-div a p in
+    let e₂ : a * t ≡ (a % p) * t + p * (a / p * t) =
+      ap (λ (n : ℕ). n * t) (sym e₁)
+      ∙ add-mul (a % p) (p * (a / p)) t
+      ∙ ap (λ (n : ℕ). (a % p) * t + n) (mul_assoc p (a / p) t) in
+    sym (ap (λ (n : ℕ). n % p) e₂ ∙ add-mul-mod_self_left ((a % p) * t) p (a / p * t))
+
+mul_is : (s : Size) (x y : ℕ) → at s BinOp.Mul x y ≡ x * y % P s
+unfolding bin
+mul_is s x y =
+    let p = P s in
+    times_mod x (y % p) p
+    ∙ ap (λ (n : ℕ). n % p) (mul_comm x (y % p))
+    ∙ times_mod y x p
+    ∙ ap (λ (n : ℕ). n % p) (mul_comm y x)
+
+pub shl_is : (s : Size) (x y : ℕ) → at s BinOp.Shl x y ≡ x * 2 ^ (low s y % bits (size s)) % P s
+unfolding bin
+shl_is s x y = times_mod x (2 ^ (low s y % bits (size s))) (P s)
+
+add-four : (x m y n p : ℕ) → ((x + m) % p + (y + n) % p) % p ≡ ((x + y) % p + (m + n) % p) % p
+add-four x m y n p =
+    let same : x + m + (y + n) ≡ x + y + (m + n) = omega in
+    sym (add-mod (x + m) (y + n) p) ∙ ap (λ (k : ℕ). k % p) same ∙ add-mod (x + y) (m + n) p
+
+Near-add : (s : Size) (x m y n : ℕ)
+    → at s BinOp.Add (at s BinOp.Add x m) (at s BinOp.Add y n)
+      ≡ at s BinOp.Add (at s BinOp.Add x y) (at s BinOp.Add m n)
+Near-add s x m y n =
+    rw (add_is s (at s BinOp.Add x m) (at s BinOp.Add y n), add_is s x m, add_is s y n,
+        add_is s (at s BinOp.Add x y) (at s BinOp.Add m n), add_is s x y, add_is s m n)
+      (add-four x m y n (P s))
+
+sub_back : (s : Size) (a b : ℕ) → at s BinOp.Add (at s BinOp.Sub a b) b ≡ low s a
+sub_back s a b =
+    rw (add_is s (at s BinOp.Sub a b) b, sub_is s a b)
+      (mod-add-mod (a + back s b) (P s) b ∙ cancels s a b)
+
+add_small : (s : Size) (a b : ℕ) → at s BinOp.Add a b < P s
+add_small s a b = rw (add_is s a b) (mod-lt (a + b) (P_pos s))
+
+pub sub_small : (s : Size) (a b : ℕ) → at s BinOp.Sub a b < P s
+sub_small s a b = rw (sub_is s a b) (mod-lt (a + back s b) (P_pos s))
+
+mul_small : (s : Size) (a b : ℕ) → at s BinOp.Mul a b < P s
+mul_small s a b = rw (mul_is s a b) (mod-lt (a * b) (P_pos s))
+
+shl_small : (s : Size) (a b : ℕ) → at s BinOp.Shl a b < P s
+shl_small s a b = rw (shl_is s a b) (mod-lt (a * 2 ^ (low s b % bits (size s))) (P_pos s))
+
+near_sub : (s : Size) (x m y n : ℕ)
+    → at s BinOp.Sub (at s BinOp.Add x m) (at s BinOp.Add y n)
+      ≡ at s BinOp.Add (at s BinOp.Sub x y) (at s BinOp.Sub m n)
+near_sub s x m y n =
+    let a = at s BinOp.Add x m in
+    let b = at s BinOp.Add y n in
+    let l = at s BinOp.Sub a b in
+    let d = at s BinOp.Sub x y in
+    let e = at s BinOp.Sub m n in
+    let r = at s BinOp.Add d e in
+    let small : low s a ≡ a = mod-eq_of_lt (add_small s x m) in
+    let first : at s BinOp.Add l b ≡ a = sub_back s a b ∙ small in
+    let pair : at s BinOp.Add (low s x) (low s m) ≡ a =
+      at_low_l s BinOp.Add x (low s m) ∙ at_low_r s BinOp.Add x m in
+    let second : at s BinOp.Add r b ≡ a =
+      Near-add s d e y n ∙ rw (sub_back s x y, sub_back s m n) pair in
+    let both : (l + b) % P s ≡ (r + b) % P s =
+      sym (add_is s l b) ∙ first ∙ sym second ∙ add_is s r b in
+    sym (mod-eq_of_lt (sub_small s a b))
+    ∙ cancel_right s l r b both
+    ∙ mod-eq_of_lt (add_small s d e)
+
+near_times : (x m t p : ℕ) → (x + m) % p * t % p ≡ (x * t % p + m * t % p) % p
+near_times x m t p =
+    times_mod (x + m) t p ∙ ap (λ (k : ℕ). k % p) (add-mul x m t) ∙ add-mod (x * t) (m * t) p
+
+Near-mul : (s : Size) (x m k : ℕ)
+    → at s BinOp.Mul (at s BinOp.Add x m) k
+      ≡ at s BinOp.Add (at s BinOp.Mul x k) (at s BinOp.Mul m k)
+Near-mul s x m k =
+    rw (mul_is s (at s BinOp.Add x m) k, add_is s x m,
+        add_is s (at s BinOp.Mul x k) (at s BinOp.Mul m k), mul_is s x k, mul_is s m k)
+      (near_times x m k (P s))
+
+near_shl : (s : Size) (x m k : ℕ)
+    → at s BinOp.Shl (at s BinOp.Add x m) k
+      ≡ at s BinOp.Add (at s BinOp.Shl x k) (at s BinOp.Shl m k)
+near_shl s x m k =
+    rw (shl_is s (at s BinOp.Add x m) k, add_is s x m,
+        add_is s (at s BinOp.Shl x k) (at s BinOp.Shl m k), shl_is s x k, shl_is s m k)
+      (near_times x m (2 ^ (low s k % bits (size s))) (P s))
+
+-- an operation of two words reads its operands cut
+at_cut : (s : Size) (o : BinOp) (a b : ℕ) → at s o a b ≡ at s o (low s a) (low s b)
+at_cut s o a b = sym (at_low_l s o a (low s b) ∙ at_low_r s o a b)
+
+pub Excess-small :
+    (op : BinOp) (s : Size) (m n : ℕ) (b : Operand) (r : ℕ) → Excess op s m n b r → r < P s
+Excess-small BinOp.Add s m n b r e = rw e (add_small s m n)
+Excess-small BinOp.Sub s m n b r e = rw e (sub_small s m n)
+Excess-small BinOp.Mul s m n (Operand.Imm k) r e = rw e (mul_small s m k)
+Excess-small BinOp.Mul s m n (Operand.Reg d) r e = rw e (P_pos s)
+Excess-small BinOp.Shl s m n (Operand.Imm k) r e = rw e (shl_small s m k)
+Excess-small BinOp.Shl s m n (Operand.Reg d) r e = rw e (P_pos s)
+Excess-small BinOp.MulHigh s m n b r e = rw e (P_pos s)
+Excess-small BinOp.And s m n b r e = rw e (P_pos s)
+Excess-small BinOp.Or s m n b r e = rw e (P_pos s)
+Excess-small BinOp.Xor s m n b r e = rw e (P_pos s)
+Excess-small BinOp.Shr s m n b r e = rw e (P_pos s)
+Excess-small BinOp.Sar s m n b r e = rw e (P_pos s)
+Excess-small BinOp.Rol s m n b r e = rw e (P_pos s)
+Excess-small BinOp.Deposit s m n b r e = rw e (P_pos s)
+Excess-small BinOp.Extract s m n b r e = rw e (P_pos s)
+Excess-small BinOp.MulHighSigned s m n b r e = rw e (P_pos s)
+Excess-small BinOp.ClmulLow s m n b r e = rw e (P_pos s)
+Excess-small BinOp.ClmulHigh s m n b r e = rw e (P_pos s)
+
+-- the rule: (x + m) op (y + n) is (x op y) plus the excess, for an excess that is not 0
+pub Excess-word : (op : BinOp) (s : Size) (b : Operand) (u v x y m n r : ℕ)
+    → low s u ≡ at s BinOp.Add x m
+    → low s v ≡ at s BinOp.Add y n
+    → Excess op s m n b r
+    → (r ≡ 0 → ⊥)
+    → ((k : ℕ) → b ≡ Operand.Imm k → (y ≡ k) × (v ≡ k))
+    → at s op u v ≡ at s BinOp.Add (at s op x y) r
+Excess-word BinOp.Add s b u v x y m n r lu lv e nz num =
+    rw e (at_cut s BinOp.Add u v ∙ rw (lu, lv) (Near-add s x m y n))
+Excess-word BinOp.Sub s b u v x y m n r lu lv e nz num =
+    rw e (at_cut s BinOp.Sub u v ∙ rw (lu, lv) (near_sub s x m y n))
+Excess-word BinOp.Mul s (Operand.Reg d) u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.Mul s (Operand.Imm k) u v x y m n r lu lv e nz num =
+    let q = num k refl in
+    rw (e, q.0, q.1) (sym (at_low_l s BinOp.Mul u k) ∙ rw lu (Near-mul s x m k))
+Excess-word BinOp.Shl s (Operand.Reg d) u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.Shl s (Operand.Imm k) u v x y m n r lu lv e nz num =
+    let q = num k refl in
+    rw (e, q.0, q.1) (sym (at_low_l s BinOp.Shl u k) ∙ rw lu (near_shl s x m k))
+Excess-word BinOp.MulHigh s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.And s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.Or s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.Xor s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.Shr s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.Sar s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.Rol s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.Deposit s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.Extract s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.MulHighSigned s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.ClmulLow s b u v x y m n r lu lv e nz num = absurd (nz e)
+Excess-word BinOp.ClmulHigh s b u v x y m n r lu lv e nz num = absurd (nz e)
+
+-- what a found row says: the operation on the two words, with the number, is the result
+found_word :
+    (fs : List Fact) (sc : ℕ → Bool) (w : Walk) (op : BinOp) (s : Size) (a b from : Operand)
+    (by : ℕ) (e : Expr)
+    → ToldAt fs sc w
+    → Has sc a
+    → Has sc b
+    → WantedIs (out_of w) (values_of w) op s a b (Wanted.Sum e by)
+    → Finds (dom_of w) (table_of w) (Key.Pure e) w.block (Option.some from)
+    → Has sc from
+      × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+          → Under fs area ρ ρ' ε m
+          → On s op a b ρ' ≡ On s BinOp.Add from (Operand.Imm by) ρ')
+found_word fs sc w op s a b (Operand.Imm n) by e told ha hb want finds =
+    let says : Tells fs (fact_of (Key.Pure e) (Operand.Imm n)) =
+      rw (finds.2, finds.3) at (told.rows finds.0 finds.1 finds.4) in
+    (rw finds.3 at (told.spoken finds.0 finds.1 finds.4).1,
+      λ area ρ ρ' ε m u. absurd (says area ρ ρ' ε m u))
+found_word fs sc w op s a b (Operand.Reg d) by e told ha hb want finds =
+    let says : Tells fs (is d.id (inst_of e d)) =
+      rw (finds.2, finds.3) at (told.rows finds.0 finds.1 finds.4) in
+    (rw finds.3 at (told.spoken finds.0 finds.1 finds.4).1,
+      λ area ρ ρ' ε m u. want.1 fs sc told.knows ha hb area ρ ρ' ε m u d (says area ρ ρ' ε m u))
+
+pub Valued-Nearby :
+    (w w₁ w₂ : Walk) (dest : Dest) (op : BinOp) (s : Size) (a b from r : Operand) (by : ℕ)
+    (want : Wanted) (k : Known)
+    → WalkOk w
+    → WalkOk w₁
+    → WalkOk w₂
+    → WantedIs (out_of w) (values_of w) op s a b want
+    → FoundNear (dom_of w) (table_of w) w.block want (Nearby.Sum from by)
+    → Valued w w₁ dest (Holding from) (word_of (On s BinOp.Add from (Operand.Imm by))) r
+    → Narrows w₁ w₂ r k
+    → ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → Both a b fs sc
+        → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Under fs area ρ ρ' ε m
+        → Meets (k_of k) (On s op a b ρ'))
+    → Valued w w₂ dest (Both a b) (word_of (On s op a b)) r
+Valued-Nearby w w₁ w₂ dest op s a b from r by want k ok ok₁ ok₂ wants found added narrows bound =
+    let e = found.0 in
+    let told_want : WantedIs (out_of w) (values_of w) op s a b (Wanted.Sum e by) =
+      subst (WantedIs (out_of w) (values_of w) op s a b) found.1 wants in
+    let finds = found.2 in
+    let same : Valued w w₁ dest (Both a b) (word_of (On s op a b)) r =
+      Valued-by w w₁ dest (Holding from) (Both a b) (word_of (On s BinOp.Add from (Operand.Imm by)))
+        (word_of (On s op a b)) r added
+        λ fs sc told pre.
+          let q = found_word fs sc w op s a b from by e told pre.0 pre.1 told_want finds in
+          (q.0,
+            λ area ρ ρ' ε m under v x.
+              ap some (sym (q.1 area ρ ρ' ε m (under.0, under.1.1))) ∙ x) in
+    Valued-narrowed w w₁ w₂ dest (Both a b) (word_of (On s op a b)) r k ok₁ ok₂ same narrows
+      λ fs sc told pre area ρ ρ' ε m under v x.
+        subst (Meets (k_of k)) (some-injective _ _ x)
+          (bound fs sc told pre area ρ ρ' ε m (under.0, under.1.1))
+
+pub Excess-mul : (op : BinOp) (s : Size) (m n : ℕ) (b : Operand) (r : ℕ)
+    → op ≡ BinOp.Mul
+    → ByNumber op s m b r
+    → Excess op s m n b r
+Excess-mul op s m n b r e h =
+    subst (λ (o : BinOp). Excess o s m n b r) (sym e)
+      (subst (λ (o : BinOp). ByNumber o s m b r) e h)
+
+pub Excess-shl : (op : BinOp) (s : Size) (m n : ℕ) (b : Operand) (r : ℕ)
+    → op ≡ BinOp.Shl
+    → ByNumber op s m b r
+    → Excess op s m n b r
+Excess-shl op s m n b r e h =
+    subst (λ (o : BinOp). Excess o s m n b r) (sym e)
+      (subst (λ (o : BinOp). ByNumber o s m b r) e h)
+
+-- the register of a row of the expression holds the operation on the two words
+Paired-word :
+    (op : BinOp) (s : Size) (x y : Operand) (e : Expr) (d : Reg) (area : ℕ) (ρ ρ' : Regs)
+    (ε : Names) (m : Mem)
+    → Paired op s x y e
+    → Holds area ρ ρ' ε m (is d.id (inst_of e d))
+    → ρ' d.id ≡ On s op x y ρ'
+Paired-word op s x y e d area ρ ρ' ε m (inl q) h =
+    is_Makes area ρ ρ' ε m d.id d.id _ _ (Makes-Bin op s d x y)
+      (subst (λ (z : Expr). Holds area ρ ρ' ε m (is d.id (inst_of z d))) q h)
+Paired-word op s x y e d area ρ ρ' ε m (inr q) h =
+    let turned : ρ' d.id ≡ On s op y x ρ' =
+      is_Makes area ρ ρ' ε m d.id d.id _ _ (Makes-Bin op s d y x)
+        (subst (λ (z : Expr). Holds area ρ ρ' ε m (is d.id (inst_of z d))) q.1 h) in
+    turned
+    ∙ subst (λ (o : BinOp). On s o y x ρ' ≡ On s o x y ρ') (sym q.0)
+        (add_comm s (operand ρ' y) (operand ρ' x))
+
+number_is : (ρ : Regs) (b from : Operand)
+    → KeepsNumber b from
+    → (k : ℕ) → b ≡ Operand.Imm k
+    → (operand ρ from ≡ k) × (operand ρ b ≡ k)
+number_is ρ (Operand.Imm n) from keep k e =
+    let same : n ≡ k = ap (λ (o : Operand). operand ρ o) e in (ap (operand ρ) keep ∙ same, same)
+number_is ρ (Operand.Reg d) from keep k e = absurd (imm_not-Reg k d (sym e))
+
+pub want_is :
+    (out : Func) (v : Values) (op : BinOp) (s : Size) (a b : Operand) (x y : Parts) (by : ℕ)
+    (e : Expr)
+    → PartsOf out v s a x
+    → PartsOf out v s b y
+    → KeepsNumber b y.from
+    → Excess op s x.by y.by b by
+    → (by ≡ 0 → ⊥)
+    → Paired op s x.from y.from e
+    → WantedIs out v op s a b (Wanted.Sum e by)
+want_is out v op s a b x y by e px py keep ex nz pair = (Excess-small op s x.by y.by b by ex,
+    λ fs sc kn ha hb area ρ ρ' ε m u d h.
+      let lu : low s (operand ρ' a) ≡ at s BinOp.Add (operand ρ' x.from) x.by =
+        (px.reads fs sc kn ha).1 area ρ ρ' ε m u in
+      let lv : low s (operand ρ' b) ≡ at s BinOp.Add (operand ρ' y.from) y.by =
+        (py.reads fs sc kn hb).1 area ρ ρ' ε m u in
+      let word = Paired-word op s x.from y.from e d area ρ ρ' ε m pair h in
+      rw word (
+        Excess-word op s b (operand ρ' a) (operand ρ' b) (operand ρ' x.from) (operand ρ' y.from)
+          x.by y.by by lu lv ex nz (number_is ρ' b y.from keep)))
+
+-- the value found and the number fit what added asks
+pub near_parts : (w : Walk) (op : BinOp) (s : Size) (a b from : Operand) (by : ℕ) (want : Wanted)
+    → WalkOk w
+    → WantedIs (out_of w) (values_of w) op s a b want
+    → FoundNear (dom_of w) (table_of w) w.block want (Nearby.Sum from by)
+    → Live (out_of w) from × (by < P s)
+near_parts w op s a b from by want ok wants found =
+    let finds = found.2 in
+    let told_want : WantedIs (out_of w) (values_of w) op s a b (Wanted.Sum found.0 by) =
+      subst (WantedIs (out_of w) (values_of w) op s a b) found.1 wants in
+    (subst (Live (out_of w)) finds.3 (ok.found finds.0 finds.1), told_want.0)
+
+-- what is known of the two operands bounds the result
+pub both_Meet : (w : Walk) (op : BinOp) (s : Size) (a b : Operand) (ka kb k : Known)
+    → KnownIs ka (values_of w) a
+    → KnownIs kb (values_of w) b
+    → Sound₂ (at s op) (k_of ka) (k_of kb) (k_of k)
+    → (fs : List Fact) (sc : ℕ → Bool) → ToldAt fs sc w
+    → Both a b fs sc
+    → (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem) → Under fs area ρ ρ' ε m
+    → Meets (k_of k) (On s op a b ρ')
+both_Meet w op s a b ka kb k known_a known_b sound fs sc told pre area ρ ρ' ε m u =
+    sound (operand ρ' a) (operand ρ' b)
+      (Known-Tells fs sc (out_of w) (values_of w) a ka told.knows pre.0 known_a area ρ ρ' ε m u)
+      (Known-Tells fs sc (out_of w) (values_of w) b kb told.knows pre.1 known_b area ρ ρ' ε m u)

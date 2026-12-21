@@ -1,0 +1,441 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- An executable form of the step relation. An `Action` resolves all the nondeterminism of one
+-- step, including a guess at what memory will answer; `next` checks it and computes the step.
+use X86.Base.Address.{
+  Bytes-loc, Contents-holds, Contents-read, Loc, Loc-change, Loc-place, PAddr, newBytes, oldBytes,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size
+use X86.Base.Size.{Size32Down-size}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{
+  invlpgbKeepsCode, invlpgbSplits, loadPassesWalk, patchUndefined, repeatedStores, staleCode,
+  staleOwnCode, startupLost, streamedCodeMissed,
+}
+use X86.Config.Config
+use X86.Config.Config.{Config, CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Policy-admits, Profile}
+use X86.Exec.EarlyReads.{ReadAhead-step, ReadAheadOracle}
+use X86.Exec.GuestPaging.{
+  GuestDirtyOracle, GuestDirtyOracle-isNested, GuestFillOracle, GuestTlb-fill, GuestTlb-setDirty,
+  GuestTlb-translate,
+}
+use X86.Exec.Paging.{
+  AcceptOracle, FillOracle, Tlb-fill, Tlb-setDirty, Tlb-translate, TranslateOracle, accept,
+  guardThen,
+}
+use X86.Init.{
+  Bool, DecidableEq, Fin, List, Nat, Option, [], addNat, eqBits, eqBool, eqFin, eqList, eqNat,
+  eqOption, eqPair, false, mulNat, none, some, suc, true, zero, !◌, if◌then◌else◌, ◌&&◌, ◌*◌, ◌++◌,
+  ◌+◌, ◌==◌, ◌||◌,
+}
+use X86.Machine.ApicRules.{Apic-receive}
+use X86.Machine.Label.{Label}
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory
+use X86.Machine.Memory.{
+  Agent, Agent-isProcessor, BufferEntry, BufferEntry-bytes, BufferEntry-isWrite, BufferEntry-passes,
+  DeviceAccess, DeviceAccess-event, MemEvent, Memory, Prefetched-bytes, RmwKind, RmwKind-noticed,
+  StoreKind, eqRmwKind,
+}
+use X86.Machine.Memory.Fence.{buffered, discardPrefetch, discardRewritten, drain, lfence}
+use X86.Machine.Memory.MemEvent.{fence, fetch, load, rmw, store, walkRead, walkUpdate}
+use X86.Machine.Mmu
+use X86.Machine.PageEntry.{PageEntry}
+use X86.Machine.Platform
+use X86.Machine.Platform.{PendingShootdown, PendingShootdown-passing, Platform}
+use X86.Machine.Processor
+use X86.Machine.Processor.{
+  Isa, Processor, ProcessorEvent, ProcessorEvent-isWalkUpdate, ProcessorEvent-ofTranslation,
+  Req-lookup, Status, Status-accepts, Status-asking, Status-stop?,
+}
+use X86.Machine.Processor.EntryPoint.{accepted, exception, instruction}
+use X86.Machine.Processor.ProcessorEvent.{commit, early, memory, platform, raise, speculative, tau}
+use X86.Machine.Processor.Status.{ready, running, stopped}
+use X86.Machine.Prog.{Stop}
+use X86.Machine.Prog.Exit.{raise, resume, stop}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.ReadAhead
+use X86.Machine.ReadAhead.{ReadAhead}
+use X86.Machine.Request.{PlatformReq, PlatformReq-Ans, Req, Req-Ans}
+use X86.Machine.Request.PlatformReq.{
+  clock, eoi, invlpgb, ipi, portIn, portOut, random, readMsr, tlbsync, writeMsr,
+}
+use X86.Machine.Request.Req.{
+  any, changeTlb, choice, fence, fetch, load, persist, platform, readApic, rmw, store, translate,
+  translatePhysical, virt, writeApic,
+}
+use X86.Machine.Shootdown.{
+  Machine-shootdown, Machine-splitShootdown, Processor-bystander, Processor-skippedUnder,
+}
+use X86.Machine.Timers.{Machine-timerStep}
+use X86.State.Apic.{ApicMessage, ApicSignal, TimerKind, eqApicSignal}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Translation.{Access, Lookup, Lookup-linear?, Translation}
+use X86.State.Virt
+use X86.Std.List
+use X86.Std.Option
+use X86.Std.Option.{pure, ◌>>=◌}
+
+-- An answer for each kind of request.
+pub record Oracle : Type 0 where
+  pub number : Nat
+  pub flag : Bool
+  pub code : Option (List Byte)
+  pub register : Option (Bits 64)
+  pub entry : PageEntry
+  pub lookup : TranslateOracle
+
+pub data ProcessorAction : Type 0 where
+  execute : (reply : Oracle) → ProcessorAction
+  interrupt : (a : AcceptOracle) → ProcessorAction
+  receive : (s : ApicSignal) → ProcessorAction
+  lose : (page : Bits 8) → ProcessorAction
+  walk : (entry : PageEntry) (a : FillOracle) → ProcessorAction
+  setDirty : (entry : PageEntry) (old table : Nat) → ProcessorAction
+  readAhead : (a : ReadAheadOracle) → ProcessorAction
+  answerEarly : ProcessorAction
+  evict : (k : Nat) → ProcessorAction
+  guestWalk : (entry : PageEntry) (a : GuestFillOracle) → ProcessorAction
+  guestSetDirty : (entry : PageEntry) (a : GuestDirtyOracle) → ProcessorAction
+  evictLinear : (k : Nat) → ProcessorAction
+  evictNested : (k : Nat) → ProcessorAction
+  prefetch : (a : PAddr) → ProcessorAction
+  lease : (e : MemEvent) → ProcessorAction
+
+pub data Action (n : Nat) : Type 0 where
+  -- `k` is the position of a received message, or says how a fetch is served.
+  processor : (i : Fin n) (a : ProcessorAction) (k : Nat) → Action n
+  propagate : (a : Agent (Fin n)) (k : Nat) → Action n
+  repeatStore : (a : Agent (Fin n)) (k : Nat) → Action n
+  device : (d : Nat) (e : DeviceAccess) → Action n
+  deviceInterrupt : (m : ApicMessage) → Action n
+  tick : (i : Fin n) → Action n
+  timer : (i : Fin n) (which : TimerKind) → Action n
+  shootdown : (k : Nat) (keepCode : Bool) → Action n
+  skipShootdown : (k : Nat) → Action n
+  splitShootdown : (k : Nat) → Action n
+
+-- 0: from memory, dropping the copies that cannot fail a fetch. 1: from memory or failing, with all
+-- copies kept. Otherwise from copy `k - 2`. `Memory.Serve` has the sources.
+unfoldable pub serveFetch :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (m : Memory π) (i : Agent π) (loc : Loc)
+    (b : Option (List Byte)) (k : Nat)
+    → Option (Memory π)
+serveFetch p m i loc b zero =
+    guardThen (b == Memory.fetched m i loc) (Memory.afterFetch m i [] (Table.get m.prefetched i))
+serveFetch p m i loc b (suc zero) =
+    let stale = List.flatMap (Memory.stale m i) loc in
+    let patched = b == Memory.fetched m i loc || (b == none && List.any stale λ x. ! x.rewritten) in
+    guardThen
+      ((Profile.allows p patchUndefined && patched)
+        || (b == none && Profile.allows p staleOwnCode && List.any stale λ x. x.rewritten)
+        || (b == none
+            && Profile.allows p streamedCodeMissed
+            && (Memory.unsettled m i loc || List.any stale λ x. x.streamed)))
+      m
+serveFetch p m i loc b (suc (suc k)) = do
+  let held = Table.get m.prefetched i
+  x ← List.get? held k
+  let bytes = List.take (List.length loc) (Prefetched-bytes x)
+  guardThen (! x.rewritten && loc == Bytes-loc bytes && b == some (List.map (λ y. y.1) bytes))
+      (Memory.afterFetch m i (List.take k held) (List.drop (k + 1) held))
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (m : Memory π) (i : Agent π)
+    (k : Nat) where
+  unfoldable pub serveMemory : MemEvent → Option (Memory π)
+  serveMemory (load bytes) =
+      guardThen (Memory.canLoad p m i (Bytes-loc bytes) && Contents-holds (Memory.view m i) bytes) m
+  serveMemory (store kind bytes) = some (
+      Memory.noteWrites (Memory.enqueue m i (BufferEntry.write kind bytes)) i kind
+        (Bytes-loc bytes))
+  serveMemory (rmw who changes) =
+      guardThen
+        (Memory.canRmw p m i (List.map (λ x. x.addr) changes) who
+          && Contents-holds m.contents (oldBytes changes))
+        (Memory.noteWrites
+          (Memory.land m (Agent-isProcessor i && who == RmwKind.lock) (newBytes changes)) i
+          StoreKind.plain (RmwKind-noticed changes who))
+  serveMemory (fence (buffered k)) = some (Memory.enqueue m i (BufferEntry.fence k))
+  serveMemory (fence lfence) = guardThen (! Memory.fenced m i) m
+  serveMemory (fence drain) = guardThen (Memory.drained m i) m
+  serveMemory (fence discardPrefetch) = some (Memory.setPrefetched m i [])
+  serveMemory (fence discardRewritten) = some (Memory.dropRewritten m i)
+  serveMemory (fetch loc b) = serveFetch p m i loc b k
+  serveMemory (MemEvent.prefetch a) = some (Memory.addPrefetched m i a)
+  serveMemory (walkRead faults bytes) =
+      guardThen
+        (Contents-holds (Memory.view m i) bytes
+          || (Profile.allows p (Memory.skipChoice faults) && Contents-holds m.contents bytes))
+        m
+  serveMemory (walkUpdate changes) =
+      guardThen
+        (Memory.canWalkUpdate p m i (List.map (λ x. x.addr) changes)
+          && Contents-holds m.contents (oldBytes changes))
+        (Memory.land m false (newBytes changes))
+
+unfoldable pub Interp-propagate :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ (p : Profile) (m : Memory π) (i : Agent π) (k : Nat)
+    → Option (Memory π)
+Interp-propagate p m i k = do
+  let q = Table.get m.buffer i
+  e ← List.get? q k
+  guardThen (List.all (List.take k q) (BufferEntry-passes p e)) (
+      Memory.setBuffer (Memory.land m (Agent-isProcessor i) (BufferEntry-bytes e)) i
+        (List.take k q ++ List.drop (k + 1) q))
+
+unfoldable pub Interp-repeatStore :
+    {π : Type 0} (p : Profile) (m : Memory π) (i : Agent π) (k : Nat) → Option (Memory π)
+Interp-repeatStore p m i k = do
+  let q = Table.get m.buffer i
+  e ← List.get? q k
+  guardThen
+      (List.all (List.take k q) (BufferEntry-passes p e)
+        && Profile.allows p repeatedStores
+        && BufferEntry-isWrite StoreKind.string e)
+      (Memory.land m (Agent-isProcessor i) (BufferEntry-bytes e))
+
+unfoldable pub platformAnswer : (x : Oracle) (q : PlatformReq) → PlatformReq-Ans q
+platformAnswer x (invlpgb _) = tt
+platformAnswer x (writeMsr _ _) = tt
+platformAnswer x (ipi _) = tt
+platformAnswer x (eoi _) = tt
+platformAnswer x (portOut _ _) = tt
+platformAnswer x tlbsync = x.flag
+platformAnswer x (readMsr _) = x.register
+platformAnswer x random = x.register
+platformAnswer x (portIn port) = Bits.ofNat (Size.bits (Size32Down-size port.width)) x.number
+platformAnswer x clock = x.number
+
+unfoldable pub lookUpForGuest :
+    (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (c : Processor) (x : Oracle) (q : Lookup)
+    → Option (Translation × ProcessorEvent × Processor)
+lookUpForGuest p cpu isRam c x q = do
+  y ← GuestTlb-translate p cpu isRam (Regs-paging c.regs) c.guestTlb x.entry q x.lookup
+  pure (y.1, ProcessorEvent-ofTranslation y.0, record c { guestTlb = y.2 })
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (c : Processor) (x : Oracle) where
+  unfoldable pub answer : (q : Req) → Option (Req-Ans q × ProcessorEvent × Processor)
+  answer (any bound) = guardThen (x.number ≤ᵇ bound) (x.number, tau, c)
+  answer (choice d) = guardThen (Policy-admits (p d) x.flag) (x.flag, tau, c)
+  answer (translate la acc) =
+      if Virt.inGuest c.regs.virt then lookUpForGuest p cpu isRam c x (Lookup.linear la acc) else do
+        y ← Tlb-translate p cpu isRam (Regs-paging c.regs) la acc c.tlb x.entry x.lookup
+        pure (y.1, ProcessorEvent-ofTranslation y.0, record c { tlb = y.2 })
+  answer (fetch loc) = some (x.code, memory (fetch loc x.code), c)
+  answer (load loc) =
+      let v = Bits.ofNat (8 * List.length loc) x.number in
+      some (v, memory (load (Loc-place loc v)), c)
+  answer (store kind bytes) = some (tt, memory (store kind bytes), c)
+  answer (rmw who loc f) =
+      let old = Bits.ofNat (8 * List.length loc) x.number in
+      some (old, memory (rmw who (Loc-change loc old (f old))), c)
+  answer (fence f) = some (tt, memory (fence f), c)
+  answer (persist f) = some (tt, tau, record c { regs = f c.regs })
+  answer (translatePhysical a kind) = lookUpForGuest p cpu isRam c x (Lookup.physical a kind)
+  answer (virt q) = some (Processor.answerVirt c isRam q, tau, c)
+  answer (changeTlb v) = some (tt, tau, Processor.changeTlb c v)
+  answer readApic = some (c.apic, tau, c)
+  answer (writeApic f) = some (tt, tau, record c { apic = f c.apic })
+  answer (platform q) = some (platformAnswer x q, platform q (platformAnswer x q), c)
+
+module _ (isa : Isa) (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (c : Processor)
+    (x : Oracle) where
+  unfoldable pub Interp-execute : Status → Option (ProcessorEvent × Processor)
+  Interp-execute ready = some (tau, Processor.enter c isa cpu instruction)
+  Interp-execute (stopped (Stop.waiting _)) = some (tau, record c { status = ready })
+  Interp-execute (running entry (ret r)) =
+      some (commit entry r, record c { regs = r; status = ready })
+  Interp-execute (running entry (exit (stop s))) =
+      some (commit entry c.regs, record c { status = stopped s })
+  Interp-execute (running entry (exit resume)) =
+      some (commit entry c.regs, record c { status = ready; readAhead = none })
+  Interp-execute (running _ (exit (raise e))) =
+      some (raise e, Processor.enter (record c { readAhead = none }) isa cpu (exception e))
+  Interp-execute (running entry (ask q k)) = do
+    y ← answer p cpu isRam c x q
+    let ahead =
+        Option.bind c.readAhead
+          λ z. ReadAhead.after z (Regs-paging c.regs) (ProcessorEvent-isWalkUpdate y.1) q
+    pure (y.1, record y.2 { status = running entry (k y.0); readAhead = ahead })
+  Interp-execute _ = none
+
+unfoldable pub translating : Status → Option (Bits 64 × Access)
+translating (running _ (ask (translate la acc) _)) = some (la, acc)
+translating _ = none
+
+unfoldable pub lookingUp : Status → Option Lookup
+lookingUp (running _ (ask q _)) = Req-lookup q
+lookingUp _ = none
+
+unfoldable pub answeredEarly : (x : ReadAhead) → Status → Option (MemEvent × Status)
+answeredEarly x (running entry (ask q k)) =
+    Option.map (λ y. (y.1, running entry (k y.0))) (ReadAhead.answer x q)
+answeredEarly x _ = none
+
+module _ (isa : Isa) (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (c : Processor) where
+  unfoldable pub stepProcessor : ProcessorAction → Option (ProcessorEvent × Processor)
+  stepProcessor (execute x) = Interp-execute isa p cpu isRam c x c.status
+  stepProcessor (interrupt a) = do
+    y ← accept p c.regs c.apic a
+    guardThen (Status-accepts c.status y.0) (ProcessorEvent.interrupt y.0,
+        Processor.enter (record c { apic = y.1; readAhead = none }) isa cpu
+          (accepted y.0 (Status-stop? c.status)))
+  stepProcessor (receive m) =
+      some (ProcessorEvent.receive m, record c { apic = Apic-receive c.apic m })
+  stepProcessor (lose page) =
+      guardThen
+        (Profile.allows p startupLost && (c.apic.initPending && ! Virt.inVmxGuest c.regs.virt))
+        (ProcessorEvent.receive (ApicSignal.sipi page), c)
+  stepProcessor (walk entry a) = do
+    y ← Tlb-fill p cpu (Regs-paging c.regs) c.tlb entry a
+    guardThen (! Virt.inGuest c.regs.virt) (speculative y.0, record c { tlb = y.1 })
+  stepProcessor (setDirty entry j k) = do
+    x ← Lookup-linear? (← lookingUp c.status)
+    y ← Tlb-setDirty p cpu (Regs-paging c.regs) x.0 x.1 c.tlb entry j k
+    guardThen (! Virt.inGuest c.regs.virt)
+        (speculative y.0, record c { tlb = y.1; readAhead = none })
+  stepProcessor (readAhead a) = do
+    x ← translating c.status
+    y ← ReadAhead-step p cpu isRam (Regs-paging c.regs) x.0 x.1 c.mmu c.readAhead a
+    guardThen (Profile.allows p loadPassesWalk)
+        (speculative y.0, record c { mmu = y.1; readAhead = some y.2 })
+  stepProcessor answerEarly = do
+    x ← c.readAhead
+    y ← answeredEarly x c.status
+    pure (early y.0, record c { status = y.1; readAhead = some (ReadAhead.pop x) })
+  stepProcessor (evict k) =
+      guardThen (k <ᵇ List.length c.tlb)
+        (ProcessorEvent.evict, record c { tlb = List.take k c.tlb ++ List.drop (k + 1) c.tlb })
+  stepProcessor (guestWalk entry a) = do
+    y ← GuestTlb-fill p cpu (Regs-paging c.regs) c.guestTlb entry a
+    guardThen (Virt.inGuest c.regs.virt) (speculative y.0, record c { guestTlb = y.1 })
+  stepProcessor (guestSetDirty entry a) = do
+    y ← GuestTlb-setDirty p cpu (Regs-paging c.regs) c.guestTlb entry (← lookingUp c.status) a
+    guardThen (Virt.inGuest c.regs.virt) (speculative y.0,
+        record c {
+          guestTlb = y.1;
+          readAhead = if GuestDirtyOracle-isNested a then c.readAhead else none;
+        })
+  stepProcessor (evictLinear k) =
+      guardThen (k <ᵇ List.length c.guestTlb.linear)
+        (ProcessorEvent.evict, record c { guestTlb.linear = List.eraseIdx c.guestTlb.linear k })
+  stepProcessor (evictNested k) =
+      guardThen (k <ᵇ List.length c.guestTlb.nested)
+        (ProcessorEvent.evict, record c { guestTlb.nested = List.eraseIdx c.guestTlb.nested k })
+  stepProcessor (prefetch a) =
+      guardThen (Profile.allows p staleCode && Mmu.mayHoldCode p isRam (Regs-paging c.regs) c.mmu a)
+        (speculative (MemEvent.prefetch a), c)
+  stepProcessor (lease e) = do some (speculative e, (← Processor.useLease c e))
+
+module _ {n : Nat} (cfg : Config n) (s : Platform n) (i : Fin n) where
+  unfoldable pub servePlatform : (q : PlatformReq) → PlatformReq-Ans q → Option (Platform n)
+  servePlatform (invlpgb f) _ = some (Platform.startShootdown s i f)
+  servePlatform tlbsync pending = guardThen (pending == Platform.shootdownPending s i) s
+  servePlatform (readMsr index) v = guardThen (v == Platform.getMsr cfg s i index) s
+  servePlatform (writeMsr index v) _ = some (Platform.setMsr cfg s i index v)
+  servePlatform clock time = guardThen (time == Table.get s.time i) s
+  servePlatform (ipi m) _ = some (Platform.post s (Platform.targets cfg m))
+  servePlatform (eoi _) _ = some s
+  servePlatform (portIn _) _ = some s
+  servePlatform (portOut _ _) _ = some s
+  servePlatform random _ = some s
+
+module _ {n : Nat} (cfg : Config n) (s : X86Machine n) (i : Fin n) (k : Nat) where
+  unfoldable pub serve : ProcessorEvent → Option (X86Machine n)
+  serve tau = some s
+  serve (commit _ _) = some s
+  serve (raise _) = some s
+  serve (ProcessorEvent.interrupt _) = some s
+  serve (early _) = some s
+  serve ProcessorEvent.evict = some s
+  serve (memory e) = do
+    pure (record s { mem = (← serveMemory cfg.profile s.mem (Agent.processor i) k e) })
+  serve (speculative e) = do
+    pure (record s { mem = (← serveMemory cfg.profile s.mem (Agent.processor i) k e) })
+  serve (platform q a) = do pure (record s { platform = (← servePlatform cfg s.platform i q a) })
+  serve (ProcessorEvent.receive m) =
+      let sent = s.platform.inFlight in
+      guardThen (List.get? sent k == some (i, m) && Platform.mayArrive cfg (List.take k sent) i m)
+        (record s { platform.inFlight = List.take k sent ++ List.drop (k + 1) sent })
+
+unfoldable pub shootdownOrdered :
+    {n : Nat} (cfg : Config n) (s : X86Machine n) (x : PendingShootdown n) (i : Fin n) → Bool
+shootdownOrdered cfg s x i =
+    Memory.drained s.mem (Agent.processor i)
+    || Profile.allows cfg.profile (PendingShootdown-passing x i)
+
+unfoldable pub shootdownPrefetch :
+    {n : Nat} (cfg : Config n) (s : X86Machine n) (i : Fin n) (keepCode : Bool)
+    → Option (Memory (Fin n))
+shootdownPrefetch cfg s i true = guardThen (Profile.allows cfg.profile invlpgbKeepsCode) s.mem
+shootdownPrefetch cfg s i false = some (Memory.setPrefetched s.mem (Agent.processor i) [])
+
+module _ {n : Nat} (isa : Isa) (cfg : Config n) (s : X86Machine n) where
+  unfoldable pub next : Action n → Option (Label n × X86Machine n)
+  next (processor i a k) = do
+    y ← stepProcessor isa cfg.profile (cfg.cpu i) (Config.isRam cfg) (Table.get s.processors i) a
+    t ← serve cfg s i k y.0
+    pure (Label.processor i y.0, record t { processors = Table.set s.processors i y.1 })
+  next (propagate a k) = do
+    pure (Label.memory a, record s { mem = (← Interp-propagate cfg.profile s.mem a k) })
+  next (repeatStore a k) = do
+    pure (Label.memory a, record s { mem = (← Interp-repeatStore cfg.profile s.mem a k) })
+  next (device d e) = do
+    pure (Label.device d e,
+        record s {
+          mem = (← serveMemory cfg.profile s.mem (Agent.device d) 0 (DeviceAccess-event e));
+        })
+  next (deviceInterrupt m) = some (Label.deviceInterrupt m,
+      record s { platform = Platform.post s.platform (Platform.targets cfg m) })
+  next (tick i) = some (Label.tick i, record s { platform = Platform.tick s.platform i })
+  next (timer i which) = some (Label.timer i which, Machine-timerStep s i which)
+  next (shootdown k keepCode) = do
+    x ← List.get? s.platform.shootdowns k
+    m ← shootdownPrefetch cfg s x.target keepCode
+    let rest = List.take k s.platform.shootdowns ++ List.drop (k + 1) s.platform.shootdowns
+    guardThen
+        (! Status-asking (Table.get s.processors x.target).status
+          && shootdownOrdered cfg s x x.issuer
+          && shootdownOrdered cfg s x x.target)
+        (Label.shootdown x, Machine-shootdown (record s { mem = m }) x rest)
+  next (skipShootdown k) = do
+    x ← List.get? s.platform.shootdowns k
+    let rest = List.take k s.platform.shootdowns ++ List.drop (k + 1) s.platform.shootdowns
+    guardThen
+        (Profile.allows cfg.profile
+            (Processor-skippedUnder (Table.get s.processors x.target) x.request)
+          && Processor-bystander (Table.get s.processors x.target) x
+          && shootdownOrdered cfg s x x.issuer)
+        (Label.shootdown x, record s { platform.shootdowns = rest })
+  next (splitShootdown k) = do
+    x ← List.get? s.platform.shootdowns k
+    let rest = List.take k s.platform.shootdowns ++ List.drop (k + 1) s.platform.shootdowns
+    guardThen
+        (Profile.allows cfg.profile invlpgbSplits
+          && ! x.expired
+          && shootdownOrdered cfg s x x.issuer)
+        (Label.shootdown x, Machine-splitShootdown s x rest)
+
+module _ {n : Nat} (cfg : Config n) (s : X86Machine n) (i : Fin n) (x : Oracle) where
+  -- Fill in the parts of an oracle that memory and the platform determine.
+  unfoldable pub complete : Req → Oracle
+  complete (fetch loc) = record x { code = Memory.fetched s.mem (Agent.processor i) loc }
+  complete (load loc) = record x {
+    number =
+        Bits.toNat
+          (Contents-read (Memory.view s.mem (Agent.processor i)) (8 * List.length loc) loc);
+  }
+  complete (rmw _ loc _) = record x {
+    number = Bits.toNat (Contents-read s.mem.contents (8 * List.length loc) loc);
+  }
+  complete (platform (readMsr index)) = record x {
+    register = Platform.getMsr cfg s.platform i index;
+  }
+  complete (platform tlbsync) = record x { flag = Platform.shootdownPending s.platform i }
+  complete (platform clock) = record x { number = Table.get s.platform.time i }
+  complete _ = x

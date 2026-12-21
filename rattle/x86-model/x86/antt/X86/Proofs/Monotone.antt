@@ -1,0 +1,236 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `ProfileMonotone`, rule by rule.
+use X86.Base.Address.{Loc, PAddr}
+use X86.Config.Choice.Choice.{
+  markKeepsBuffer, markPassesStore, partialForwarding, patchUndefined, postingKeepsBuffer,
+  startupUnordered,
+}
+use X86.Config.Config
+use X86.Config.Config.{Config, CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Init.{Bool, DecidableEq, Fin, Nat, eqFin, mulNat, true, ◌≡◌}
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory
+use X86.Machine.Memory.{
+  Agent, BufferEntry, BufferEntry-passes, BufferEntry-unordered, MemEvent, Memory, RmwKind,
+  x86Memory,
+}
+use X86.Machine.Memory.BufferEntry.{fence, write}
+use X86.Machine.Memory.BufferedFence.{mfence, sfence}
+use X86.Machine.Memory.StoreKind.{nonTemporal, string}
+use X86.Machine.Mmu
+use X86.Machine.Mmu.{Mmu}
+use X86.Machine.Platform
+use X86.Machine.Platform.{PendingShootdown, Platform}
+use X86.Machine.Processor.{Isa, Processor, ProcessorEvent}
+use X86.Machine.Request.{PlatformReq, PlatformReq-Ans, Req, Req-Ans}
+use X86.Machine.Shootdown.{Machine-ShootdownOrdered, Machine-ShootdownPrefetch}
+use X86.Machine.Shootdown.Machine-ShootdownOrdered.{drained, skipped}
+use X86.Machine.Shootdown.Machine-ShootdownPrefetch.{dropped, kept}
+use X86.Machine.Step.{Machine-Serve, Platform-Serve, Processor-Answer, Processor-Step}
+use X86.Machine.Step.Machine-Serve.{alone, memory, platform, receive}
+use X86.Machine.Step.Machine-Step.{
+  device, deviceInterrupt, memory, processor, shootdown, skipShootdown, splitShootdown, tick, timer,
+}
+use X86.Machine.Step.Platform-Serve.{
+  clock, eoi, invlpgb, ipi, portIn, portOut, random, readMsr, tlbsync, writeMsr,
+}
+use X86.Machine.Step.Processor-Answer.{
+  any, changeTlb, choice, fence, fetch, load, persist, platform, readApic, rmw, store, translate,
+  translatePhysical, virt, writeApic,
+}
+use X86.Machine.Step.Processor-Step.{
+  answer, answerEarly, commit, evict, interrupt, lease, lose, prefetch, raise, readAhead, receive,
+  resume, setDirty, start, stop, wake, walk,
+}
+use X86.Proofs.Basics.{all_mono, and_left, and_right}
+use X86.Proofs.GuestPaging.{
+  Mmu-Fill-mono, Mmu-SetDirty-mono, Mmu-Translate-mono, ReadAhead-Step-mono,
+}
+use X86.Proofs.Paging.{Accept-mono}
+use X86.State.Paging.{Paging}
+use X86.Theory.Theorems
+
+module _ (p q : Profile) (le : Profile.Le p q) where
+  unordered_mono :
+      (a b : BufferEntry) → BufferEntry-unordered p a b ≡ true → BufferEntry-unordered q a b ≡ true
+  unfolding BufferEntry-unordered
+  unordered_mono (fence sfence) _ h = h
+  unordered_mono _ (fence sfence) h = h
+  unordered_mono (fence mfence) _ h = h
+  unordered_mono _ (fence mfence) h = h
+  unordered_mono (write nonTemporal _) _ h = le _ _ h
+  unordered_mono _ (write nonTemporal _) h = le _ _ h
+  unordered_mono (write string _) (write string _) h = le _ _ h
+  unordered_mono _ _ h = h
+
+  pub BufferEntry-passes_mono :
+      (a b : BufferEntry) → BufferEntry-passes p a b ≡ true → BufferEntry-passes q a b ≡ true
+  unfolding BufferEntry-passes
+  BufferEntry-passes_mono a b h = rw (unordered_mono a b (and_left _ _ h)) (and_right _ _ h)
+
+  canLoad_mono : {π : Type 0} (m : Memory π) (i : Agent π) (loc : Loc)
+      → Memory.canLoad p m i loc ≡ true
+      → Memory.canLoad q m i loc ≡ true
+  unfolding Memory.canLoad
+  canLoad_mono m i loc h = grind_qf (le partialForwarding true)
+
+  pub Memory-canUpdate_mono : {π : Type 0} (m : Memory π) (i : Agent π) (loc : Loc) (who : RmwKind)
+      → Memory.canRmw p m i loc who ≡ true
+      → Memory.canRmw q m i loc who ≡ true
+  unfolding Memory.canRmw
+  Memory-canUpdate_mono m i loc RmwKind.lock h = h
+  Memory-canUpdate_mono m i loc RmwKind.implicit h = grind_qf (le postingKeepsBuffer true)
+
+  canMark_mono : {π : Type 0} (m : Memory π) (i : Agent π) (loc : Loc)
+      → Memory.canWalkUpdate p m i loc ≡ true
+      → Memory.canWalkUpdate q m i loc ≡ true
+  unfolding Memory.canWalkUpdate
+  canMark_mono m i loc h = grind_qf (le markKeepsBuffer true, le markPassesStore true)
+
+  mayHoldCode_mono : (isRam : PAddr → Bool) (r : Paging) (m : Mmu) (a : PAddr)
+      → Mmu.mayHoldCode p isRam r m a ≡ true
+      → Mmu.mayHoldCode q isRam r m a ≡ true
+  unfolding Mmu.mayHoldCode
+  mayHoldCode_mono isRam r m a h = grind_qf (le patchUndefined true)
+
+  pub Memory-Serve-mono :
+      {π : Type 0} ⦃eqπ : DecidableEq π⦄ {m : Memory π} {i : Agent π} {e : MemEvent} {m' : Memory π}
+      → Memory.Serve p m i e m'
+      → Memory.Serve q m i e m'
+  Memory-Serve-mono (Memory.Serve.load bytes r c) = Memory.Serve.load bytes (canLoad_mono _ _ _ r) c
+  Memory-Serve-mono (Memory.Serve.store kind bytes) = Memory.Serve.store kind bytes
+  Memory-Serve-mono (Memory.Serve.rmw who changes r c) =
+      Memory.Serve.rmw who changes (Memory-canUpdate_mono _ _ _ who r) c
+  Memory-Serve-mono (Memory.Serve.buffered k) = Memory.Serve.buffered k
+  Memory-Serve-mono (Memory.Serve.lfence r) = Memory.Serve.lfence r
+  Memory-Serve-mono (Memory.Serve.drain r) = Memory.Serve.drain r
+  Memory-Serve-mono Memory.Serve.discardPrefetch = Memory.Serve.discardPrefetch
+  Memory-Serve-mono Memory.Serve.discardRewritten = Memory.Serve.discardRewritten
+  Memory-Serve-mono (Memory.Serve.fetch a) = Memory.Serve.fetch a
+  Memory-Serve-mono (Memory.Serve.fetchEarly newer x older bytes a b c) =
+      Memory.Serve.fetchEarly newer x older bytes a b c
+  Memory-Serve-mono (Memory.Serve.fetchKeeping a r) = Memory.Serve.fetchKeeping a (le _ _ r)
+  Memory-Serve-mono (Memory.Serve.fetchPatched a r c) = Memory.Serve.fetchPatched a (le _ _ r) c
+  Memory-Serve-mono (Memory.Serve.fetchRewritten a r c) = Memory.Serve.fetchRewritten a (le _ _ r) c
+  Memory-Serve-mono (Memory.Serve.fetchUnsettled a r c) = Memory.Serve.fetchUnsettled a (le _ _ r) c
+  Memory-Serve-mono (Memory.Serve.prefetch a) = Memory.Serve.prefetch a
+  Memory-Serve-mono (Memory.Serve.walkRead bytes c) = Memory.Serve.walkRead bytes c
+  Memory-Serve-mono (Memory.Serve.walkReadPastBuffer bytes a c) =
+      Memory.Serve.walkReadPastBuffer bytes (le _ _ a) c
+  Memory-Serve-mono (Memory.Serve.walkUpdate changes r c) =
+      Memory.Serve.walkUpdate changes (canMark_mono _ _ _ r) c
+
+  pub Memory-Internal-mono :
+      {π : Type 0} ⦃eqπ : DecidableEq π⦄ {m : Memory π} {i : Agent π} {m' : Memory π}
+      → Memory.Internal p m i m'
+      → Memory.Internal q m i m'
+  Memory-Internal-mono (Memory.Internal.propagate older e newer a b) =
+      Memory.Internal.propagate older e newer a (all_mono older _ _ (BufferEntry-passes_mono e) b)
+  Memory-Internal-mono (Memory.Internal.repeatStore older e newer a b c d) =
+      Memory.Internal.repeatStore older e newer a (all_mono older _ _ (BufferEntry-passes_mono e) b)
+        (le _ _ c) d
+
+  pub Processor-Answer-mono :
+      {cpu : CpuModel} {ram : PAddr → Bool} {c : Processor} {r : Req} {a : Req-Ans r}
+      {e : ProcessorEvent} {c' : Processor}
+      → Processor-Answer p cpu ram c r a e c'
+      → Processor-Answer q cpu ram c r a e c'
+  Processor-Answer-mono (any a) = any a
+  Processor-Answer-mono (choice d) = choice (le _ _ d)
+  Processor-Answer-mono (translate a) = translate (Mmu-Translate-mono le a)
+  Processor-Answer-mono (translatePhysical a) = translatePhysical (Mmu-Translate-mono le a)
+  Processor-Answer-mono fetch = fetch
+  Processor-Answer-mono load = load
+  Processor-Answer-mono store = store
+  Processor-Answer-mono rmw = rmw
+  Processor-Answer-mono fence = fence
+  Processor-Answer-mono persist = persist
+  Processor-Answer-mono changeTlb = changeTlb
+  Processor-Answer-mono readApic = readApic
+  Processor-Answer-mono writeApic = writeApic
+  Processor-Answer-mono platform = platform
+  Processor-Answer-mono virt = virt
+
+  pub Processor-Step-mono :
+      {isa : Isa} {cpu : CpuModel} {ram : PAddr → Bool} {c : Processor} {e : ProcessorEvent}
+      {c' : Processor}
+      → Processor-Step isa p cpu ram c e c'
+      → Processor-Step isa q cpu ram c e c'
+  Processor-Step-mono (start a) = start a
+  Processor-Step-mono (answer a b) = answer a (Processor-Answer-mono b)
+  Processor-Step-mono (commit a) = commit a
+  Processor-Step-mono (stop a) = stop a
+  Processor-Step-mono (resume a) = resume a
+  Processor-Step-mono (wake a) = wake a
+  Processor-Step-mono (raise a) = raise a
+  Processor-Step-mono (interrupt a b) = interrupt a (Accept-mono (le _ _) b)
+  Processor-Step-mono receive = receive
+  Processor-Step-mono (lose a b) = lose (le _ _ a) b
+  Processor-Step-mono (walk a) = walk (Mmu-Fill-mono le a)
+  Processor-Step-mono (setDirty a b h) = setDirty a (Mmu-SetDirty-mono le b) h
+  Processor-Step-mono (evict a) = evict a
+  Processor-Step-mono (readAhead a b c) = readAhead (le _ _ a) b (ReadAhead-Step-mono le c)
+  Processor-Step-mono (answerEarly a b c) = answerEarly a b c
+  Processor-Step-mono (prefetch a b) = prefetch (le _ _ a) (mayHoldCode_mono _ _ _ _ b)
+  Processor-Step-mono (lease a) = lease a
+
+module _ {n : Nat} (cfg : Config n) (q : Profile) where
+  platform_mono :
+      {s : Platform n} {i : Fin n} {r : PlatformReq} {a : PlatformReq-Ans r} {t : Platform n}
+      → Platform-Serve cfg s i r a t
+      → Platform-Serve (record cfg { profile = q }) s i r a t
+  unfolding Platform.getMsr Platform.setMsr Platform.owner Platform.targets
+  platform_mono invlpgb = invlpgb
+  platform_mono tlbsync = tlbsync
+  platform_mono readMsr = readMsr
+  platform_mono writeMsr = writeMsr
+  platform_mono clock = clock
+  platform_mono ipi = ipi
+  platform_mono eoi = eoi
+  platform_mono portIn = portIn
+  platform_mono portOut = portOut
+  platform_mono random = random
+
+  serve_mono : {s : X86Machine n} {i : Fin n} {e : ProcessorEvent} {t : X86Machine n}
+      → Profile.Le cfg.profile q
+      → Machine-Serve cfg (x86Memory cfg.profile) s i e t
+      → Machine-Serve (record cfg { profile = q }) (x86Memory q) s i e t
+  unfolding Platform.mayArrive
+  serve_mono le (alone a) = alone a
+  serve_mono le (memory x a) = memory x (Memory-Serve-mono _ _ le a)
+  serve_mono le (platform a) = platform (platform_mono a)
+  serve_mono le (receive before after a b) =
+      receive before after a (grind_qf (le startupUnordered true))
+
+  waited_mono : {s : X86Machine n} {x : PendingShootdown n} {i : Fin n}
+      → Profile.Le cfg.profile q
+      → Machine-ShootdownOrdered cfg (x86Memory cfg.profile) s x i
+      → Machine-ShootdownOrdered (record cfg { profile = q }) (x86Memory q) s x i
+  waited_mono le (drained a) = drained (Memory-Serve-mono _ _ le a)
+  waited_mono le (skipped a) = skipped (le _ _ a)
+
+  refetched_mono : {m : Memory (Fin n)} {i : Fin n} {t : Memory (Fin n)}
+      → Profile.Le cfg.profile q
+      → Machine-ShootdownPrefetch cfg (x86Memory cfg.profile) m i t
+      → Machine-ShootdownPrefetch (record cfg { profile = q }) (x86Memory q) m i t
+  refetched_mono le (dropped a) = dropped (Memory-Serve-mono _ _ le a)
+  refetched_mono le (kept a) = kept (le _ _ a)
+
+pub profileMonotone : Theorems.ProfileMonotone
+unfolding Platform.targets Config.isRam
+profileMonotone n isa cfg q le s l t (processor c d) =
+    processor (Processor-Step-mono _ _ le c) (serve_mono cfg q le d)
+profileMonotone n isa cfg q le s l t (memory a) = memory (Memory-Internal-mono _ _ le a)
+profileMonotone n isa cfg q le s l t (device a) = device (Memory-Serve-mono _ _ le a)
+profileMonotone n isa cfg q le s l t deviceInterrupt = deviceInterrupt
+profileMonotone n isa cfg q le s l t tick = tick
+profileMonotone n isa cfg q le s l t timer = timer
+profileMonotone n isa cfg q le s l t (shootdown x y a b c d e) =
+    shootdown x y a b (waited_mono cfg q le c) (waited_mono cfg q le d) (refetched_mono cfg q le e)
+profileMonotone n isa cfg q le s l t (skipShootdown x y a b c d) =
+    skipShootdown x y a (le _ _ b) c (waited_mono cfg q le d)
+profileMonotone n isa cfg q le s l t (splitShootdown x y a b c d) =
+    splitShootdown x y a (le _ _ b) c (waited_mono cfg q le d)

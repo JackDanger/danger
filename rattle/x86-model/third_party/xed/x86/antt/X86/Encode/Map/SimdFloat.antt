@@ -1,0 +1,212 @@
+-- Copyright (c) 2016 Intel Corporation
+-- Copyright (c) 2019 Intel Corporation
+-- Copyright (c) 2020 Intel Corporation
+-- Copyright (c) 2021 Intel Corporation
+-- Copyright (c) 2022 Intel Corporation
+-- Copyright (c) 2023 Intel Corporation
+-- Copyright (c) 2024 Intel Corporation
+--
+--   Licensed under the Apache License, Version 2.0 (the "License");
+--   you may not use this file except in compliance with the License.
+--   You may obtain a copy of the License at
+--
+--       http://www.apache.org/licenses/LICENSE-2.0
+--
+--   Unless required by applicable law or agreed to in writing, software
+--   distributed under the License is distributed on an "AS IS" BASIS,
+--   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+--   See the License for the specific language governing permissions and
+--   limitations under the License.
+-- Modified by Anthropic, 2026-12-13
+-- Mirrors the Lean file of the same name.
+-- Forms of floating-point arithmetic and comparison. `code` is the last opcode byte.
+--
+-- Modified from the data files of Intel XED, Copyright (c) 2016-2024 Intel Corporation (NOTICE).
+use X86.Config.Feature
+use X86.Config.Feature.{avx, avx512bf16, avx512fp16, fma, sse2, sse3, sse41}
+use X86.Decode.DecodeM.TupleType.{bytes, full}
+use X86.Decode.Head.MandatoryPrefix.{np, p66, pF2, pF3}
+use X86.Decode.Line.{
+  evex, evex16, evex32, evex64, evexScalar, evexScalar16, evexScalar32, evexScalar64, evexWhen, sse,
+  vex, vexAvx, vexAvx128,
+}
+use X86.Decode.Line.WBit.{w0, w1}
+use X86.Decode.Line.When.{avx10v2}
+use X86.Encode.Field.{
+  er, floatScalar, floatSource, imm8, invalid, maskOperands, maskReg, mergeMask, noEr, packed, sae,
+  scalar, scalarSource, unary, vecReg, vecSource, vvvvVec,
+}
+use X86.Encode.Form.{Form, vector}
+use X86.Encode.Operands.{Operands}
+use X86.Encode.SimdField.{bfloat16Op, floatPredicate}
+use X86.Init.{List, Nat, [], addNat, ◌+++◌, ◌+◌, ◌∷◌}
+use X86.Syntax.LaneSize.{IeeePrecision-precision}
+use X86.Syntax.Operand.{Rounding}
+use X86.Syntax.Simd.{
+  AlternatingOp, CompareKind, ComplexOp, FloatOp, FmaOp, FmaOrder, Format16, IeeePrecision,
+  Precision, SimdFloat, SsePrecision,
+}
+use X86.Syntax.Simd.CompareKind.{quiet, signaling}
+use X86.Syntax.Simd.ComplexOp.{vfcmaddc, vfcmulc, vfmaddc, vfmulc}
+use X86.Syntax.Simd.FmaOp.{fmadd, fmsub, fnmadd, fnmsub}
+use X86.Syntax.Simd.FmaOrder.{o132, o213, o231}
+use X86.Syntax.Simd.HorizontalOp.{hadd, hsub}
+use X86.Syntax.Simd.IeeePrecision.{double, half, single}
+use X86.Syntax.Simd.Precision.{bfloat16, double, half, single}
+use X86.Syntax.Simd.SsePrecision.{double, single}
+
+unfoldable pub floatCode : FloatOp → Nat
+floatCode FloatOp.add = 0x58  -- ADDPS ADDPD ADDSS ADDSD VADDPH VADDSH VADDBF16
+floatCode FloatOp.sub = 0x5C  -- SUBPS SUBPD SUBSS SUBSD VSUBPH VSUBSH VSUBBF16
+floatCode FloatOp.mul = 0x59  -- MULPS MULPD MULSS MULSD VMULPH VMULSH VMULBF16
+floatCode FloatOp.div = 0x5E  -- DIVPS DIVPD DIVSS DIVSD VDIVPH VDIVSH VDIVBF16
+floatCode FloatOp.min = 0x5D  -- MINPS MINPD MINSS MINSD VMINPH VMINSH VMINBF16
+floatCode FloatOp.max = 0x5F  -- MAXPS MAXPD MAXSS MAXSD VMAXPH VMAXSH VMAXBF16
+
+unfoldable pub floatRounding : FloatOp → Rounding → Operands
+floatRounding FloatOp.min = sae
+floatRounding FloatOp.max = sae
+floatRounding _ = er
+
+unfoldable pub floatLowest : (code : Nat) (x : List Operands) → IeeePrecision → List Form
+floatLowest code x half = vector pF3 (0x0500 + code) [ evexScalar16 ] x
+floatLowest code x single =
+    vector pF3 (0x0F00 + code) [ sse [ Feature.sse ], vexAvx, evexScalar32 ] x
+floatLowest code x double = vector pF2 (0x0F00 + code) [ sse [ sse2 ], vexAvx, evexScalar64 ] x
+
+unfoldable pub floatLanes : (code : Nat) (x : List Operands) → Precision → List Form
+floatLanes code x half = vector np (0x0500 + code) [ evex16 ] x
+floatLanes code x single = vector np (0x0F00 + code) [ sse [ Feature.sse ], vexAvx, evex32 ] x
+floatLanes code x double = vector p66 (0x0F00 + code) [ sse [ sse2 ], vexAvx, evex64 ] x
+floatLanes code x bfloat16 = bfloat16Op p66 (0x0500 + code) x
+
+-- VFMADD213PS has row A0 and column 8. The scalar VFMADD213SS is in the next column.
+unfoldable pub fmaRow : FmaOrder → Nat
+fmaRow o132 = 0x90
+fmaRow o213 = 0xA0
+fmaRow o231 = 0xB0
+
+unfoldable pub fmaColumn : FmaOp → Nat
+fmaColumn fmadd = 0x8  -- VFMADD231PD and the other VFMADD forms
+fmaColumn fmsub = 0xA  -- VFMSUB231PD and the other VFMSUB forms
+fmaColumn fnmadd = 0xC  -- VFNMADD231PD and the other VFNMADD forms
+fmaColumn fnmsub = 0xE  -- VFNMSUB231PD and the other VFNMSUB forms
+
+unfoldable pub alternatingColumn : AlternatingOp → Nat
+alternatingColumn AlternatingOp.fmaddsub = 0x6  -- VFMADDSUB231PD and the other VFMADDSUB forms
+alternatingColumn AlternatingOp.fmsubadd = 0x7  -- VFMSUBADD231PD and the other VFMSUBADD forms
+
+unfoldable pub fmaLowest : (code : Nat) (x : List Operands) → IeeePrecision → List Form
+fmaLowest code x half = vector p66 (0x0600 + code) [ evexScalar16 ] x
+fmaLowest code x single = vector p66 (0x0F3800 + code) [ vex [ avx, fma ] w0, evexScalar32 ] x
+fmaLowest code x double = vector p66 (0x0F3800 + code) [ vex [ avx, fma ] w1, evexScalar64 ] x
+
+unfoldable pub fmaLanes : (code : Nat) (x : List Operands) → Precision → List Form
+fmaLanes code x half = vector p66 (0x0600 + code) [ evex16 ] x
+fmaLanes code x single = vector p66 (0x0F3800 + code) [ vex [ avx, fma ] w0, evex32 ] x
+fmaLanes code x double = vector p66 (0x0F3800 + code) [ vex [ avx, fma ] w1, evex64 ] x
+fmaLanes code x bfloat16 = bfloat16Op np (0x0600 + code) x
+
+unfoldable pub dpp : (x : List Operands) → SsePrecision → List Form
+dpp x single = vector p66 0x0F3A40 [ sse [ sse41 ], vexAvx ] x  -- DPPS
+dpp x double = vector p66 0x0F3A41 [ sse [ sse41 ], vexAvx128 ] x  -- DPPD
+
+unfoldable pub cmpScalarToMask : (x : List Operands) → IeeePrecision → List Form
+cmpScalarToMask x half = vector pF3 0x0F3AC2 [ evexScalar16 ] x  -- VCMPSH
+cmpScalarToMask x single = vector pF3 0x0FC2 [ evexScalar32 ] x  -- VCMPSS
+cmpScalarToMask x double = vector pF2 0x0FC2 [ evexScalar64 ] x  -- VCMPSD
+
+unfoldable pub complexScalar : (x : List Operands) → ComplexOp → List Form
+complexScalar x vfmulc = vector pF3 0x06D7 [ evexScalar [ avx512fp16 ] w0 (bytes 4) ] x  -- VFMULCSH
+complexScalar x vfcmulc =  -- VFCMULCSH
+    vector pF2 0x06D7 [ evexScalar [ avx512fp16 ] w0 (bytes 4) ] x
+complexScalar x vfmaddc =  -- VFMADDCSH
+    vector pF3 0x0657 [ evexScalar [ avx512fp16 ] w0 (bytes 4) ] x
+complexScalar x vfcmaddc =  -- VFCMADDCSH
+    vector pF2 0x0657 [ evexScalar [ avx512fp16 ] w0 (bytes 4) ] x
+
+unfoldable pub complexPacked : (x : List Operands) → ComplexOp → List Form
+complexPacked x vfmulc = vector pF3 0x06D6 [ evex [ avx512fp16 ] w0 (full 4) ] x  -- VFMULCPH
+complexPacked x vfcmulc = vector pF2 0x06D6 [ evex [ avx512fp16 ] w0 (full 4) ] x  -- VFCMULCPH
+complexPacked x vfmaddc = vector pF3 0x0656 [ evex [ avx512fp16 ] w0 (full 4) ] x  -- VFMADDCPH
+complexPacked x vfcmaddc = vector pF2 0x0656 [ evex [ avx512fp16 ] w0 (full 4) ] x  -- VFCMADDCPH
+
+unfoldable pub cmpPackedToMask : (x : List Operands) → Precision → List Form
+cmpPackedToMask x half = vector np 0x0F3AC2 [ evex16 ] x  -- VCMPPH
+cmpPackedToMask x single = vector np 0x0FC2 [ evex32 ] x  -- VCMPPS
+cmpPackedToMask x double = vector p66 0x0FC2 [ evex64 ] x  -- VCMPPD
+cmpPackedToMask x bfloat16 = bfloat16Op pF2 0x0F3AC2 x  -- VCMPBF16
+
+unfoldable pub comis : (x : List Operands) → CompareKind → Precision → List Form
+comis x quiet half = vector np 0x052E [ evexScalar16 ] x  -- VUCOMISH
+comis x quiet single = vector np 0x0F2E [ sse [ Feature.sse ], vexAvx, evexScalar32 ] x  -- UCOMISS
+comis x quiet double = vector p66 0x0F2E [ sse [ sse2 ], vexAvx, evexScalar64 ] x  -- UCOMISD
+comis x signaling half = vector np 0x052F [ evexScalar16 ] x  -- VCOMISH
+comis x signaling single =  -- COMISS
+    vector np 0x0F2F [ sse [ Feature.sse ], vexAvx, evexScalar32 ] x
+comis x signaling double = vector p66 0x0F2F [ sse [ sse2 ], vexAvx, evexScalar64 ] x  -- COMISD
+comis x _ _ = []
+
+unfoldable pub vcomx : (x : List Operands) → CompareKind → IeeePrecision → List Form
+vcomx x quiet half = vector pF3 0x052E [ evexWhen avx10v2 w0 (bytes 2) ] x  -- VUCOMXSH
+vcomx x quiet single = vector pF3 0x0F2E [ evexWhen avx10v2 w0 (bytes 4) ] x  -- VUCOMXSS
+vcomx x quiet double = vector pF2 0x0F2E [ evexWhen avx10v2 w1 (bytes 8) ] x  -- VUCOMXSD
+vcomx x signaling half = vector pF3 0x052F [ evexWhen avx10v2 w0 (bytes 2) ] x  -- VCOMXSH
+vcomx x signaling single = vector pF3 0x0F2F [ evexWhen avx10v2 w0 (bytes 4) ] x  -- VCOMXSS
+vcomx x signaling double = vector pF2 0x0F2F [ evexWhen avx10v2 w1 (bytes 8) ] x  -- VCOMXSD
+
+unfoldable pub simdFloatForms : SimdFloat → List Form
+simdFloatForms (SimdFloat.scalar o p x) =
+    floatLowest (floatCode o) [ scalar (floatScalar (floatRounding o)) x ] p
+simdFloatForms (SimdFloat.packed o p x) =
+    floatLanes (floatCode o) [ packed (floatSource (floatRounding o)) x ] p
+simdFloatForms (SimdFloat.sqrtScalar p x) =  -- SQRTSS SQRTSD VSQRTSH
+    floatLowest 0x51 [ scalar (floatScalar er) x ] p
+simdFloatForms (SimdFloat.sqrtPacked p x) =  -- SQRTPS SQRTPD VSQRTPH VSQRTBF16
+    floatLanes 0x51 [ unary (floatSource er) x ] p
+simdFloatForms (SimdFloat.fmaScalar o order p x) =
+    fmaLowest (fmaRow order + fmaColumn o + 1) [ scalar (floatScalar er) x ] p
+simdFloatForms (SimdFloat.fmaPacked o order p x) =
+    fmaLanes (fmaRow order + fmaColumn o) [ packed (floatSource er) x ] p
+simdFloatForms (SimdFloat.fmaAlternating o order p x) =
+    fmaLanes (fmaRow order + alternatingColumn o) [ packed (floatSource er) x ]
+      (IeeePrecision-precision p)
+simdFloatForms (SimdFloat.complexScalar o x) = complexScalar [ scalar (floatScalar er) x ] o
+simdFloatForms (SimdFloat.complexPacked o x) = complexPacked [ packed (floatSource er) x ] o
+simdFloatForms (SimdFloat.addsub single x) =  -- ADDSUBPS
+    vector pF2 0x0FD0 [ sse [ sse3 ], vexAvx ] [ packed invalid x ]
+simdFloatForms (SimdFloat.addsub double x) =  -- ADDSUBPD
+    vector p66 0x0FD0 [ sse [ sse3 ], vexAvx ] [ packed invalid x ]
+simdFloatForms (SimdFloat.horizontal hadd single x) =  -- HADDPS
+    vector pF2 0x0F7C [ sse [ sse3 ], vexAvx ] [ packed invalid x ]
+simdFloatForms (SimdFloat.horizontal hadd double x) =  -- HADDPD
+    vector p66 0x0F7C [ sse [ sse3 ], vexAvx ] [ packed invalid x ]
+simdFloatForms (SimdFloat.horizontal hsub single x) =  -- HSUBPS
+    vector pF2 0x0F7D [ sse [ sse3 ], vexAvx ] [ packed invalid x ]
+simdFloatForms (SimdFloat.horizontal hsub double x) =  -- HSUBPD
+    vector p66 0x0F7D [ sse [ sse3 ], vexAvx ] [ packed invalid x ]
+simdFloatForms (SimdFloat.dpp p x products results) =
+    dpp [ packed invalid x, imm8 (products +++ results) ] p
+simdFloatForms (SimdFloat.dotPairs Format16.half x) =  -- VDPPHPS
+    vector np 0x0F3852 [ evexWhen avx10v2 w0 (full 4) ] [ packed vecSource x ]
+simdFloatForms (SimdFloat.dotPairs Format16.bfloat16 x) =  -- VDPBF16PS
+    vector pF3 0x0F3852 [ evex [ avx512bf16 ] w0 (full 4) ] [ packed vecSource x ]
+simdFloatForms (SimdFloat.cmpScalar q single x) =  -- CMPSS
+    vector pF3 0x0FC2 [ sse [ Feature.sse ], vexAvx ] [ scalar invalid x, floatPredicate q ]
+simdFloatForms (SimdFloat.cmpScalar q double x) =  -- CMPSD
+    vector pF2 0x0FC2 [ sse [ sse2 ], vexAvx ] [ scalar invalid x, floatPredicate q ]
+simdFloatForms (SimdFloat.cmpPacked q single x) =  -- CMPPS
+    vector np 0x0FC2 [ sse [ Feature.sse ], vexAvx ] [ packed invalid x, floatPredicate q ]
+simdFloatForms (SimdFloat.cmpPacked q double x) =  -- CMPPD
+    vector p66 0x0FC2 [ sse [ sse2 ], vexAvx ] [ packed invalid x, floatPredicate q ]
+simdFloatForms (SimdFloat.cmpScalarToMask q p k dst left right) =
+    cmpScalarToMask
+      [ mergeMask k, maskReg dst, vvvvVec left, floatScalar sae right, floatPredicate q ] p
+simdFloatForms (SimdFloat.cmpPackedToMask q p x) =
+    cmpPackedToMask [ maskOperands (floatSource sae) x, floatPredicate q ] p
+simdFloatForms (SimdFloat.comis signaling bfloat16 left right) =  -- VCOMISBF16
+    vector p66 0x052F [ evexWhen avx10v2 w0 (bytes 2) ] [ vecReg left, scalarSource noEr right ]
+simdFloatForms (SimdFloat.comis kind p left right) =
+    comis [ vecReg left, scalarSource sae right ] kind p
+simdFloatForms (SimdFloat.vcomx kind p left right) =
+    vcomx [ vecReg left, floatScalar sae right ] kind p

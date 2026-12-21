@@ -1,0 +1,381 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What ssa::check knows as it goes: of the tree, of what is written so far, and of each line, block
+-- and edge.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use FnId, Label, Run
+from Rattle.mid.specs.Edges use edge_at, edge_count
+from Rattle.mid.specs.Graph use Line, end_of, graph, line_of, plain
+from Rattle.mid.specs.Grown use Sized, block_row
+from Rattle.mid.specs.Shape use Below, end_regs, line_reads
+from Rattle.mid.specs.TheConstants use BLOCKS
+from Rattle.mid.types use Func, Inst, Reg-Type as Reg, Term
+from Rattle.mid_flow.specs.Flow use len_at
+from Rattle.mid_flow.types use dom-Dom as Dom, graph-Graph as FlowGraph
+from Rattle.simplify.specs.TheConstants use ssa-check-PHI as PHI, ssa-roles-PHIS as PHIS
+from Rattle.simplify.specs.View use order_by, parent_by, phi_of
+from Rattle.simplify.types use
+    analyses-Analyses as Analyses, edit-Written as Written, ssa-check-Part as Part,
+    ssa-check-Prologue as Prologue, ssa-check-Tables as Tables, ssa-roles-Role as Role,
+    ssa-roles-Roles as Roles
+from Rattle.simplify_theory.specs.Uses use output
+from Rattle.walk_theory.specs.Formed use Ends, LineAt, Starts, StartsFrom, WrittenAt, skeleton
+from Rattle.walk_theory.specs.Walked use Above, writes, ◌∈◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- the tree
+mod _ (d : Dom) where
+  abbrev pub nth : ℕ → ℕ
+  nth i = (get_or d.preorder i (record { id = 0 })).id
+
+  abbrev pub place : ℕ → ℕ
+  place b = get_or d.first b 0
+
+  abbrev pub extent : ℕ → ℕ
+  extent b = get_or d.size b 0
+
+  abbrev pub idom : ℕ → ℕ
+  idom b = (get_or d.idom b (record { id = 0 })).id
+
+  abbrev pub Up : ℕ → ℕ → Type 0
+  Up a b = Above (skeleton (parent_by d)) a b
+
+  -- the block is among the first i of the preorder
+  abbrev pub Listed : ℕ → ℕ → Type 0
+  Listed i b = (place b < i) × (nth (place b) ≡ b)
+
+  -- the subtree of the jth block ends by i, and the block is above all of it
+  abbrev pub Closed : ℕ → ℕ → Type 0
+  Closed i j =
+      (j + extent (nth j) ≤ i)
+      × ((m : ℕ) → j ≤ m → m < j + extent (nth j) → Up (nth j) (nth m))
+      × (0 < extent (nth j))
+
+  abbrev pub depth_of : ℕ → ℕ
+  depth_of b = get_or d.depth b 0
+
+  abbrev pub on_path : Tables → ℕ → ℕ
+  on_path t k = (get_or t.path k (record { id = 0 })).id
+
+  pub record Path (t : Tables) (i : ℕ) : Type 0 where
+    pub most : i ≤ BLOCKS
+    pub deep : t.depth ≤ i
+    pub placed : (j : ℕ) → j < i → place (nth j) ≡ j
+    pub on : (k : ℕ) → k < t.depth → Listed i (on_path t k) × (on_path t k < BLOCKS)
+    pub below :
+        (k : ℕ) → k < t.depth → (j : ℕ) → place (on_path t k) ≤ j → j < i → Up (on_path t k) (nth j)
+    pub rising : (k m : ℕ) → k ≤ m → m < t.depth → place (on_path t k) ≤ place (on_path t m)
+    pub closed : (j : ℕ) → j < i → ((k : ℕ) × (k < t.depth) × (on_path t k ≡ nth j)) ⊎ Closed i j
+    pub levels : (k : ℕ) → k < t.depth → depth_of (on_path t k) ≡ k
+    pub kin : (j : ℕ)
+        → j < i
+        → 0 < j
+        → (place (idom (nth j)) < j)
+          × (((k : ℕ) × (k < t.depth) × (on_path t k ≡ idom (nth j)))
+              ⊎ (j + extent (nth j) ≤ place (idom (nth j)) + extent (idom (nth j))))
+    pub deeper : (j : ℕ) → j < i → 0 < j → depth_of (nth j) ≡ depth_of (idom (nth j)) + 1
+    pub root : 0 < i → depth_of 0 ≡ 0
+
+  pub record Rooted (i blocks : ℕ) : Type 0 where
+    pub entry : nth 0 ≡ 0
+    pub inside : (j : ℕ) → j < i → nth j < blocks
+    pub parents : (j : ℕ) → j < i → 0 < j → Listed j (idom (nth j))
+    pub under : (j : ℕ) → j < i → Up 0 (nth j)
+
+  pub record Tree (n blocks : ℕ) : Type 0 where
+    pub some_block : 0 < n
+    pub most : (n ≤ blocks) × (blocks ≤ BLOCKS)
+    pub rows : n ≤ length d.preorder
+    pub rooted : Rooted n blocks
+    pub placed : (j : ℕ) → j < n → place (nth j) ≡ j
+    pub closed : (j : ℕ) → j < n → Closed n j
+
+  -- the tree, with each block inside its parent's subtree, depth by depth
+  pub record Leveled (n blocks : ℕ) : Type 0 where
+    pub tree : Tree n blocks
+    pub inside : (j : ℕ)
+        → 0 < j
+        → j < n
+        → (place (idom (nth j)) < j)
+          × (j + extent (nth j) ≤ place (idom (nth j)) + extent (idom (nth j)))
+    pub root : depth_of 0 ≡ 0
+    pub deeper : (j : ℕ) → 0 < j → j < n → depth_of (nth j) ≡ depth_of (idom (nth j)) + 1
+
+  -- a place of writing before the line k of the ith block
+  abbrev pub Earlier : ℕ → ℕ → ℕ → Option ℕ → Type 0
+  Earlier i k b none = Unit {0}
+  Earlier i k b (some x) = (place b < i) ⊎ ((place b ≡ i) × (x < k))
+
+-- the edges of the term among its first k that go to l
+unfoldable pub count_to : Func → Term → ℕ → ℕ → ℕ
+count_to f t l zero = 0
+count_to f t l (suc k) = count_to f t l k + cond (eqb (edge_at f t k) l) 1 0
+
+-- the edges into l from the first i blocks of the preorder
+unfoldable pub edges_into : Func → Dom → ℕ → ℕ → ℕ
+edges_into f d zero l = 0
+edges_into f d (suc i) l =
+    edges_into f d i l
+    + count_to f (block_row f (nth d i)).term l (edge_count (block_row f (nth d i)).term)
+
+-- each phi register has a number in range
+abbrev pub PhisNumbered : Func → Roles → Type 0
+PhisNumbered f roles =
+    (r : ℕ) (b : Label) (h : Reg) (n : ℕ)
+    → r < f.nregs
+    → get_or roles.of r Role.Value ≡ Role.Phi b h n
+    → n < PHIS
+
+-- ---- what is written
+-- the block that wrote the register, BLOCKS if none did, and PHI more for a phi register
+abbrev pub raw_of : Tables → ℕ → ℕ
+raw_of t r = get_or t.homes r 0
+
+abbrev pub is_phi_row : Tables → ℕ → Bool
+is_phi_row t r = leb PHI (raw_of t r)
+
+abbrev pub home_of : Tables → ℕ → ℕ
+home_of t r = cond (is_phi_row t r) (raw_of t r - PHI) (raw_of t r)
+
+abbrev pub is_written : Tables → ℕ → Bool
+is_written t r = ltb (home_of t r) BLOCKS
+
+-- the register's row and its role agree on whether it is a phi register
+abbrev pub Kind : Roles → Tables → ℕ → Type 0
+Kind roles t r =
+    (is_phi_row t r ≡ false → phi_of roles r ≡ none)
+    × (is_phi_row t r ≡ true → (a : ℕ × ℕ) × (phi_of roles r ≡ some a))
+
+abbrev pub Kinds : Roles → Tables → ℕ → Type 0
+Kinds roles t n = (r : ℕ) → r < n → Kind roles t r
+
+abbrev pub entered_at : Tables → ℕ → ℕ
+entered_at t l = get_or t.entered l 0
+
+abbrev pub Stays : Tables → Tables → ℕ → Type 0
+Stays t t' r =
+    (is_written t' r ≡ is_written t r)
+    × (home_of t' r ≡ home_of t r)
+    × (entered_at t' r ≡ entered_at t r)
+    × (is_phi_row t' r ≡ is_phi_row t r)
+
+abbrev pub Fresh : Roles → Tables → ℕ → Type 0
+Fresh roles t r = (is_written t r ≡ false) × (phi_of roles r ≡ none)
+
+-- these registers are now written in b, each with P, and the others are as they were
+abbrev pub Wrote : Tables → Tables → List ℕ → ℕ → (ℕ → Type 0) → Type 0
+Wrote t t' rs b P =
+    (r : ℕ)
+    → (r ∈ rs
+        × (is_written t' r ≡ true)
+        × (home_of t' r ≡ b)
+        × P r
+        × (entered_at t' r ≡ entered_at t r)
+        × (is_phi_row t' r ≡ is_phi_row t r))
+      ⊎ (¬ (r ∈ rs) × Stays t t' r)
+
+-- the edges into each block, of the first i blocks of the preorder and the first k edges of the ith
+abbrev pub CountsIn : Func → Dom → FlowGraph → Tables → ℕ → Term → ℕ → Type 0
+CountsIn f d g t i term k =
+    (l : ℕ)
+    → l < f.nblocks
+    → (entered_at t l ≡ edges_into f d i l + count_to f term l k) × (entered_at t l ≤ len_at g l)
+
+abbrev pub Counts : Func → Dom → FlowGraph → Tables → ℕ → Type 0
+Counts f d g t i =
+    (l : ℕ) → l < f.nblocks → (entered_at t l ≡ edges_into f d i l) × (entered_at t l ≤ len_at g l)
+
+abbrev pub rank_of : Part → ℕ
+rank_of Part.Start = 0
+rank_of Part.Middle = 1
+rank_of Part.End = 2
+
+abbrev pub WrittenIs : Func → Inst → Written → Type 0
+WrittenIs f x Written.None = writes (line_of f x) ≡ []
+WrittenIs f x (Written.One r) = writes (line_of f x) ≡ r.id ∷ []
+WrittenIs f x (Written.Many run) =
+    (writes (line_of f x) ≡ map (λ r. r.id) (rows f.results run))
+    × ((g : FnId) × (args : Run) × (x ≡ Inst.Call g args run))
+
+-- the one register written is the line's output
+abbrev pub OutIs : Inst → Written → Type 0
+OutIs x Written.None = Unit {0}
+OutIs x (Written.One r) = output x ≡ some r.id
+OutIs x (Written.Many run) = Unit {0}
+
+mod _ (f : Func) (roles : Roles) where
+  abbrev pub line_at : ℕ → ℕ → Line
+  line_at b k = line_of f (get_or f.insts ((block_row f b).insts.first + k) Inst.Nop)
+
+  abbrev pub Opens : ℕ → Line → Type 0
+  Opens b x = Starts (graph f) (phi_of roles) b x ⊎ (x ≡ plain Inst.Nop)
+
+  abbrev pub Closes : Line → Type 0
+  Closes x = (r : ℕ) × Ends (graph f) (phi_of roles) x r
+
+  -- what the rank that a block's first k lines have reached says of them
+  abbrev pub Ranked : ℕ → ℕ → ℕ → Type 0
+  Ranked b k reached =
+      (reached ≡ 0 → (i : ℕ) → i < k → Opens b (line_at b i))
+      × ((i : ℕ) → i < k → Closes (line_at b i) → reached ≡ 2)
+
+  abbrev pub PartIs : ℕ → Line → Part → Type 0
+  PartIs b x Part.Start = Starts (graph f) (phi_of roles) b x × ¬ Closes x
+  PartIs b x Part.Middle = ¬ Closes x
+  PartIs b x Part.End = Closes x
+
+  abbrev pub OpeningIs : Line → Prologue → Type 0
+  OpeningIs x Prologue.Nop = x ≡ plain Inst.Nop
+  OpeningIs x (Prologue.Phi r) =
+      r.id ∈ line_reads x × ((b s : ℕ) → StartsFrom (graph f) (phi_of roles) b x s → s ≡ r.id)
+  OpeningIs x Prologue.Past = (b : ℕ) → ¬ Opens b x
+
+  -- the phi registers that the first lines of `to` read were written in `from`
+  abbrev pub Fed : Tables → ℕ → ℕ → ℕ → Type 0
+  Fed t from to n =
+      (k r : ℕ)
+      → k < n
+      → StartsFrom (graph f) (phi_of roles) to (line_at to k) r
+      → ((i : ℕ) → i < k → Opens to (line_at to i))
+      → (is_written t r ≡ true) × (home_of t r ≡ from)
+
+  mod _ (d : Dom) (n : ℕ) where
+    abbrev pub At : ℕ → ℕ → Option ℕ → Type 0
+    At r b j = WrittenAt (graph f) (phi_of roles) (order_by d n) r b j
+
+    pub record Marks (t : Tables) (i k : ℕ) : Type 0 where
+      pub kinds : Kinds roles t f.nregs
+      pub value : (r : ℕ)
+          → r < f.nregs
+          → is_written t r ≡ true
+          → phi_of roles r ≡ none
+          → (j : Option ℕ) × At r (home_of t r) j × Earlier d i k (home_of t r) j
+      pub phi : (r : ℕ) (a : ℕ × ℕ)
+          → r < f.nregs
+          → is_written t r ≡ true
+          → phi_of roles r ≡ some a
+          → (m : ℕ) × (y : Line) × LineAt (graph f) (home_of t r) m y
+            × Ends (graph f) (phi_of roles) y r
+      pub all : (r b : ℕ) (j : Option ℕ) → At r b j → Earlier d i k b j → is_written t r ≡ true
+      pub once : (r b b' : ℕ) (j j' : Option ℕ)
+          → phi_of roles r ≡ none
+          → At r b j
+          → At r b' j'
+          → Earlier d i k b j
+          → Earlier d i k b' j'
+          → (b ≡ b') × (j ≡ j')
+
+    abbrev pub Readable : Tables → ℕ → ℕ → Type 0
+    Readable t b r = (phi_of roles r ≡ none) × (is_written t r ≡ true) × Up d (home_of t r) b
+
+    -- r is read in b before its line k, where it was written above or earlier
+    abbrev pub ReadAt : ℕ → ℕ → ℕ → Type 0
+    ReadAt b k r =
+        (phi_of roles r ≡ none)
+        × ((a : ℕ) × (j : Option ℕ) × At r a j × Up d a b × (a ≡ b → (m : ℕ) → j ≡ some m → m < k))
+
+    pub record LineOk (b k : ℕ) : Type 0 where
+      pub joins : (r : ℕ) (a : ℕ × ℕ)
+          → r ∈ writes (line_at b k)
+          → phi_of roles r ≡ some a
+          → Ends (graph f) (phi_of roles) (line_at b k) r
+      pub reads :
+          ¬ Starts (graph f) (phi_of roles) b (line_at b k)
+          → (r : ℕ) → r ∈ line_reads (line_at b k)
+          → ReadAt b k r
+      pub starts :
+          Starts (graph f) (phi_of roles) b (line_at b k) → (i : ℕ) → i < k → Opens b (line_at b i)
+      pub apart : Starts (graph f) (phi_of roles) b (line_at b k) → ¬ Closes (line_at b k)
+      pub ends : (i : ℕ)
+          → i < k
+          → Closes (line_at b i)
+          → Closes (line_at b k) ⊎ (line_at b k ≡ plain Inst.Nop)
+
+    abbrev pub BlockOk : ℕ → Type 0
+    BlockOk b =
+        ((k : ℕ) → k < (block_row f b).insts.len → LineOk b k)
+        × ((r : ℕ)
+            → r ∈ end_regs (end_of f (block_row f b).term)
+            → ReadAt b (block_row f b).insts.len r)
+
+    abbrev pub EdgeOk : ℕ → ℕ → Type 0
+    EdgeOk b to = Listed d n to × Up d (idom d to) b × ((place d b < place d to) ⊎ Up d to b)
+
+    abbrev pub EdgesOk : Tables → ℕ → ℕ → Type 0
+    EdgesOk t b k =
+        (e : ℕ)
+        → e < k
+        → EdgeOk b (edge_at f (block_row f b).term e)
+          × Fed t b (edge_at f (block_row f b).term e)
+              (block_row f (edge_at f (block_row f b).term e)).insts.len
+
+    -- on an edge, the phi registers that open its target were written by lines that close b
+    abbrev pub Feeds : ℕ → ℕ → Type 0
+    Feeds b to =
+        (k r : ℕ)
+        → k < (block_row f to).insts.len
+        → StartsFrom (graph f) (phi_of roles) to (line_at to k) r
+        → ((i : ℕ) → i < k → Opens to (line_at to i))
+        → (m : ℕ) × (y : Line) × LineAt (graph f) b m y × Ends (graph f) (phi_of roles) y r
+
+    abbrev pub Done : ℕ → Type 0
+    Done b =
+        BlockOk b
+        × ((e : ℕ)
+            → e < edge_count (block_row f b).term
+            → EdgeOk b (edge_at f (block_row f b).term e)
+              × Feeds b (edge_at f (block_row f b).term e))
+
+-- the row is that of a value register, or a number, written at or above the block
+abbrev pub RowAbove : Dom → Tables → ℕ → ℕ → Type 0
+RowAbove d t row b =
+    (raw_of t row < BLOCKS)
+    × (place d (raw_of t row) ≤ place d b)
+    × (place d b < place d (raw_of t row) + extent d (raw_of t row))
+
+-- each of the registers is a value register written at or above the block
+abbrev pub ReadsWell : Dom → Roles → Tables → ℕ → List ℕ → Type 0
+ReadsWell d roles t b rs =
+    (x : ℕ) → x ∈ rs → (phi_of roles x ≡ none) × (is_written t x ≡ true) × Up d (home_of t x) b
+
+-- the registers are some function's, and what the tables say of it is enough to look them up
+abbrev pub CanRead : Dom → Roles → Tables → ℕ → List ℕ → Type 0
+CanRead d roles t b rs =
+    (f : Func) × (n : ℕ) × (k : ℕ) × Sized f
+    × Below f.nregs rs
+    × Tree d n f.nblocks
+    × Listed d n b
+    × Marks f roles d n t (place d b) k
+
+-- What the walk reads of its searches, which `ssa::check::holds` checks: the tree, each block
+-- inside its parent's subtree, depth by depth, no more edges into a block than npreds says, a
+-- number in range for each phi, and no line that both starts and closes a block.
+pub record Numbered (f : Func) (a : Analyses) (roles : Roles) : Type 0 where
+  pub tree : Tree a.dom a.graph.norder f.nblocks
+  pub wide : (j : ℕ) → j < a.graph.norder → 0 < extent a.dom (nth a.dom j)
+  pub inside : (j : ℕ)
+      → 0 < j
+      → j < a.graph.norder
+      → (place a.dom (idom a.dom (nth a.dom j)) < j)
+        × (j + extent a.dom (nth a.dom j)
+            ≤ place a.dom (idom a.dom (nth a.dom j)) + extent a.dom (idom a.dom (nth a.dom j)))
+  pub root : depth_of a.dom 0 ≡ 0
+  pub deeper : (j : ℕ)
+      → 0 < j
+      → j < a.graph.norder
+      → depth_of a.dom (nth a.dom j) ≡ depth_of a.dom (idom a.dom (nth a.dom j)) + 1
+  pub counted : (l : ℕ) → edges_into f a.dom a.graph.norder l ≤ len_at a.graph l
+  pub phi_numbers : PhisNumbered f roles
+  pub starts_apart : (j k : ℕ)
+      → j < a.graph.norder
+      → k < (block_row f (nth a.dom j)).insts.len
+      → Starts (graph f) (phi_of roles) (nth a.dom j) (line_at f roles (nth a.dom j) k)
+      → ¬ Closes f roles (line_at f roles (nth a.dom j) k)

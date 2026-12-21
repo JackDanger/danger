@@ -1,0 +1,228 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole instructions that compute a vector from their operands.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLemmas.Instructions use
+    Destination, MicroOp, Source, gives, move, perform, read, reading3, write
+from RattleLemmas.Processor use Architecture, Core
+from RattleLemmas.Proofs.Instructions.Running use move_ran, reading2_ran, reading3_ran, wrote_one
+from RattleLists.Cases use same_some
+from RattleX86Execution.Environment use Environment, Post, Wp
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp_weaken
+from RattleX86Execution.Representation use Executes, Represents, View
+from RattleX86Instructions.Proofs.Vectors.Operands use
+    Wp-readSource, Wp-readSource_part, Wp-writeLanes_destination, toNat-register_bits_source
+from RattleX86Instructions.Proofs.Vectors.Registers use Wp-readVec
+from RattleX86Instructions.Proofs.Vectors.Shapes use max_bits_at_most
+from RattleX86Instructions.Vectors use
+    IsPartialSource, IsRegisterSource, IsVectorDestination, IsVectorSource, IsWidening,
+    PerformsVector, binary, max_bits, register_bits, unmasked_operands, vector_meaning
+from RattleX86Words.Proofs.Sizes use Length-bits_bounds, lanes_fill
+from RattleX86Words.Proofs.Words use zext_self
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Base.Size use Size
+use X86.Insn.Instr
+use X86.Insn.Simd.SimdMove
+from X86.Insn.Simd.VecOperand use Operands-run, VecFn, readSource, writeLanes
+from X86.Sem.Sem use Sem
+from X86.State.Regs use Regs, VReg
+from X86.Syntax.General use Sign
+from X86.Syntax.Instr use Instr
+from X86.Syntax.LaneSize use Widths-narrow, Widths-narrowBits, Widths-wide
+from X86.Syntax.Operand use Encoding, Length, Unary, VecMem, VecSource
+use X86.Syntax.Simd
+from X86.Syntax.Simd use Widths
+from X86.Syntax.VecShape use
+    Length-bits, Operands, Shape, Shape-bits, Shape-whole, Unary-operands, VecMem-source
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+mod _ {I : Architecture} {Goal : Type 0} {after : Core I} where
+  pub binary_ran : (a b : Source I) (to : Destination I) (f : ℕ → ℕ → ℕ) (core : Core I)
+      → perform (binary a b to f) core ≡ some after
+      → ((x y : ℕ)
+          → read core a ≡ some x
+          → read core b ≡ some y
+          → write core.gpr core to (f x y) ≡ some after
+          → Goal)
+      → Goal
+  binary_ran a b to f core ran rest =
+      reading2_ran a b [ to ] (λ x y. gives (f x y)) core ran
+        λ x y reads_a reads_b writes.
+          rest x y reads_a reads_b (wrote_one core.gpr to (f x y) [] core writes)
+
+  pub ternary_ran : (a b c : Source I) (to : Destination I) (f : ℕ → ℕ → ℕ → ℕ) (core : Core I)
+      → perform (reading3 a b c [ to ] λ x y z. gives (f x y z)) core ≡ some after
+      → ((x y z : ℕ)
+          → read core a ≡ some x
+          → read core b ≡ some y
+          → read core c ≡ some z
+          → write core.gpr core to (f x y z) ≡ some after
+          → Goal)
+      → Goal
+  ternary_ran a b c to f core ran rest =
+      reading3_ran a b c [ to ] (λ x y z. gives (f x y z)) core ran
+        λ x y z reads_a reads_b reads_c writes.
+          rest x y z reads_a reads_b reads_c (wrote_one core.gpr to (f x y z) [] core writes)
+
+mod _ {view : View} {encoding : Encoding} where
+  pub Executes_of_PerformsVector : {operation : MicroOp view.isa} (instruction : Instr)
+      → PerformsVector view encoding operation (Instr.exec instruction)
+      → Executes view encoding (vector_meaning encoding operation) instruction
+  Executes_of_PerformsVector {operation} _ performs = record {
+    out = λ env is_enabled core next regs memory _ represents can_fault ran _.
+        let (after, performed, is_last) = bind_found (perform operation core) _ ran in
+        rw (← same_some is_last)
+          (performs.out env is_enabled core next regs memory after represents can_fault performed);
+  }
+
+  pub PerformsVector_of_eq : {operation : MicroOp view.isa} {action other : Sem Unit}
+      → action ≡ other
+      → PerformsVector view encoding operation other
+      → PerformsVector view encoding operation action
+  PerformsVector_of_eq same performs = rw same performs
+
+  -- An operation on one source is one on two that ignores the first.
+  PerformsVector-move :
+      {action : Sem Unit} (from : Source view.isa) (to : Destination view.isa) (f : ℕ → ℕ)
+      → PerformsVector view encoding (binary from from to λ _. f) action
+      → PerformsVector view encoding (move from to f) action
+  unfolding perform
+  PerformsVector-move from to f performs = record {
+    out = λ env is_enabled core pc regs memory after represents can_fault ran.
+        performs.out env is_enabled core pc regs memory after represents can_fault
+          (move_ran from to f core ran λ _ reads _. rw reads (rw reads at ran));
+  }
+
+-- ## The model's common form
+-- It reads the right operand, the old target and the left operand, and writes a function of them.
+
+pub Wp-Operands-run :
+    {env : Environment} {regs : Regs} {memory : Contents} {Then : Post Unit} (operands : Operands)
+    (reshape : Shape → Shape) (f : VecFn) {shape : Shape}
+    → reshape operands.shape ≡ shape
+    → let bits = Shape-bits operands.shape in
+      Wp env (readSource shape (Shape-bits shape) operands.right) regs memory (λ right after last.
+        let result =
+          f bits
+            (register_bits after bits operands.dst)
+            (register_bits after bits operands.left)
+            (zext bits right) in
+        Wp env (writeLanes operands.shape operands.dst result) after last Then)
+      → Wp env (Operands-run operands reshape f) regs memory Then
+unfolding Operands-run
+Wp-Operands-run _ _ _ reshaped reads =
+    rw reshaped
+      (Wp-bind (Wp_weaken reads λ _ _ _ writes. Wp-bind (Wp-readVec (Wp-bind (Wp-readVec writes)))))
+
+mod _ {view : View} {to : Destination view.isa} {second : Source view.isa} {target : VReg}
+    {right : VecSource} (encoding : Encoding) (length : Length) (size : Size)
+    (reshape : Shape → Shape) (f : VecFn) (right_size : Size)
+    (reshaped : reshape (Shape-whole encoding length size) ≡ Shape-whole encoding length right_size)
+    (at_most : Length-bits length ≤ max_bits encoding)
+    (is_target : IsVectorDestination view.isa (Length-bits length) to target)
+    (is_right : IsVectorSource view.isa encoding (Length-bits length) second right) where
+  abbrev bits : ℕ
+  bits = Length-bits length
+
+  abbrev run_with : (left : VReg) → Sem Unit
+  run_with left = Operands-run (unmasked_operands encoding length size target left right) reshape f
+
+  -- `IsLeft` is what the result needs to know of the left operand.
+  PerformsVector-Operands-run :
+      (first : Source view.isa) (left : VReg) (g : ℕ → ℕ → ℕ) (IsLeft : Bits bits → ℕ → Type 0)
+      → ((env : Environment) (core : Core view.isa) (pc : ℕ) (regs : Regs) (memory : Contents)
+            (x : ℕ)
+          → Represents view env core pc regs memory
+          → read core first ≡ some x
+          → IsLeft (register_bits regs bits left) x)
+      → ((x : ℕ) (old a b : Bits bits) → IsLeft a x → toNat (f bits old a b) ≡ g x (toNat b))
+      → PerformsVector view encoding (binary first second to g) (run_with left)
+  PerformsVector-Operands-run first _ g _ is_left computes = record {
+    out = λ env _ core pc regs memory _ represents can_fault ran.
+        binary_ran first second to g core ran λ x _ reads_first reads_second writes.
+          let has_left = is_left env core pc regs memory x represents reads_first in
+          Wp-Operands-run _ reshape f reshaped (
+            Wp-readSource encoding length right_size represents can_fault
+              (omega (Length-bits_bounds length)) at_most is_right reads_second
+              λ b is_b.
+                Wp-writeLanes_destination encoding length size represents is_target
+                  (lanes_fill length size) at_most _
+                  (rw (zext_self b, ← is_b) (computes x _ _ b has_left)) writes
+                  λ _ written. written);
+  }
+
+  pub PerformsVector_binary : {first : Source view.isa} {left : VReg} (g : ℕ → ℕ → ℕ)
+      → IsRegisterSource view.isa bits first left
+      → ((old a b : Bits bits) → toNat (f bits old a b) ≡ g (toNat a) (toNat b))
+      → PerformsVector view encoding (binary first second to g) (run_with left)
+  PerformsVector_binary {first} {left} g is_left computes =
+      PerformsVector-Operands-run first left g (λ a x. toNat a ≡ x)
+        (λ _ _ _ _ _ _ represents.
+          toNat-register_bits_source represents (omega (max_bits_at_most encoding)) is_left)
+        λ _ old a b is_a. rw (← is_a) (computes old a b)
+
+  pub PerformsVector_of_right : (first : Source view.isa) (left : VReg) (g : ℕ → ℕ → ℕ)
+      → ((x : ℕ) (old a b : Bits bits) → toNat (f bits old a b) ≡ g x (toNat b))
+      → PerformsVector view encoding (binary first second to g) (run_with left)
+  PerformsVector_of_right first left g computes =
+      PerformsVector-Operands-run first left g (λ _ _. Unit) (λ _ _ _ _ _ _ _ _. tt)
+        λ x old a b _. computes x old a b
+
+  pub PerformsVector_unary : (left : VReg) (g : ℕ → ℕ)
+      → ((old a b : Bits bits) → toNat (f bits old a b) ≡ g (toNat b))
+      → PerformsVector view encoding (move second to g) (run_with left)
+  PerformsVector_unary left g computes =
+      PerformsVector-move second to g (PerformsVector_of_right second left (λ _. g) λ _. computes)
+
+-- ## Widening moves
+
+narrowBits_bounds : (widths : Widths) (length : Length)
+    → let narrow = Widths-narrowBits widths (Length-bits length) in
+      0 < narrow × narrow ≤ Length-bits length
+unfolding Widths-narrowBits Widths-narrow Widths-wide
+narrowBits_bounds widths length = grind_qf
+
+mod _ {view : View} {to : Destination view.isa} {from : Source view.isa} {target : VReg}
+    {source : VecSource} (encoding : Encoding) (length : Length) (sign : Sign) (widths : Widths)
+    (operands : Unary VecMem)
+    (is_unmasked : (size : Size)
+      → Unary-operands VecMem-source size operands
+        ≡ unmasked_operands encoding length size target target source)
+    (at_most : Length-bits length ≤ max_bits encoding)
+    (is_target : IsVectorDestination view.isa (Length-bits length) to target)
+    (is_source : IsPartialSource view.isa encoding
+      (Widths-narrowBits widths (Length-bits length))
+      from source) where
+  pub PerformsVector-widen_right : (ignored : Source view.isa) (g : ℕ → ℕ → ℕ)
+      → ((x : ℕ) → IsWidening sign widths (Length-bits length) (g x))
+      → PerformsVector view encoding
+          (binary ignored from to g)
+          (SimdMove.run (Simd.SimdMove.widen sign widths operands))
+  unfolding SimdMove.run SimdMove.shape
+  PerformsVector-widen_right ignored g widens = record {
+    out = λ _ _ core _ _ _ _ represents can_fault ran.
+        binary_ran ignored from to g core ran λ x y _ reads writes.
+          let bounds = narrowBits_bounds widths length in
+          rw (is_unmasked (Widths-narrow widths), is_unmasked (Widths-wide widths))
+            (Wp-bind (
+              Wp-readSource_part encoding length _ represents can_fault bounds.0 (omega bounds.1)
+                is_source reads
+                λ word is_word.
+                  Wp-writeLanes_destination encoding length _ represents is_target
+                    (lanes_fill length (Widths-wide widths)) at_most _ (widens x y word is_word)
+                    writes λ _ written. written));
+  }
+
+  pub PerformsVector-widen : (g : ℕ → ℕ)
+      → IsWidening sign widths (Length-bits length) g
+      → PerformsVector view encoding
+          (move from to g)
+          (SimdMove.run (Simd.SimdMove.widen sign widths operands))
+  PerformsVector-widen g widens =
+      PerformsVector-move from to g (PerformsVector-widen_right from (λ _. g) λ _. widens)

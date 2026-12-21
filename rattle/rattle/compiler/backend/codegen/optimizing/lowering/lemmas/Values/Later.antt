@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operand's value, as Mid reads it after MIR has stored to memory.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Addr, Operand as Word
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Held use ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, held_at
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use constant_bytes, constant_is_typed, typed_size
+from Rattle.o3_rules.specs.Lemmas.Writing use home_is_own, read_in_spot, read_is_seen
+from Rattle.o3_tracking.specs.Activation use setting as setting_of
+from Rattle.o3_tracking.specs.Admitting use is_closed
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, size_in
+from Rattle.o3_tracking.specs.Operands use constant_image, image_of
+from Rattle.o3_tracking.specs.Statements use ground_at
+from Rattle.to_mid.specs.Internal.Moves use
+    AreDisjoint, CanCopy, IsMadeOf, IsReadable, start_of, world_at
+from Rattle.to_mid.specs.Internal.Operands use IsDenoted
+from Rattle.to_mid.specs.Internal.Statements use Fits, IsReady, Pins
+from Rattle.to_mid.specs.Internal.Temporaries use World, address_at
+from Rattle.to_mid.specs.Lemmas.Moving.Keeping use has_size as home_size, is_read_there
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, value-Piece as Piece, value-Source as Source, value-Value as Held
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Expressions use read, scalar_value
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleIeee.Float use binary32
+from RattleLanguage.Layout.Scalars use scalar_layout
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, uninit
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (graph : Graph) (it : Run) (before later : MirState) (pieces : List Piece) (bytes : Bytes)
+    (regs : Regs) where
+  abbrev then : World
+  then = world_at graph (ground_at it before) pieces bytes
+
+  abbrev now : World
+  now = world_at graph (ground_at it later) pieces bytes
+
+  pub still_readable : (held : Held)
+      → held_at it.call.frame before ≼ held_at it.call.frame later
+      → IsReadable then regs held
+      → IsReadable now regs held
+  still_readable record { source = Source.Memory start; start = first; .. } holds_more
+        ((low, can), are_bytes) =
+      ((low,
+          λ i inside.
+            grind_qf only (can i inside, holds_more (address_at then regs start + first + i))),
+        are_bytes)
+  still_readable record { source = Source.Bits _; .. } _ readable = readable
+  still_readable record { source = Source.Pieces _; .. } _ readable = readable
+
+  was_made : (held : Held) (low high : Word)
+      → IsMadeOf now regs held [ low, high ]
+      → IsMadeOf then regs held [ low, high ]
+  was_made record { source = Source.Memory _; .. } _ _ made = absurd (cc only (made.bytes 16))
+  was_made record { source = Source.Bits _; .. } _ _ made = absurd (cc only (made.bytes 16))
+  was_made record { source = Source.Pieces _; .. } _ _ made = record {
+    is_readable = made.is_readable;
+    bytes = made.bytes;
+  }
+
+  pub was_denoted : (pass : Lowering) (source : Operand) (held : Held)
+      → IsDenoted pass source held now regs
+      → IsDenoted pass source held then regs
+  was_denoted _ (Operand.WideConstant _ _) held (first, size, made) =
+      (first, size, was_made held _ _ made)
+  was_denoted _ (Operand.Copy _) _ is_denoted = is_denoted
+  was_denoted _ (Operand.Constant _ _) _ is_denoted = is_denoted
+
+pub made_of_pieces : (world : World) (regs : Regs) (held : Held) (low high : Word)
+    → IsMadeOf world regs held [ low, high ]
+    → start_of world regs held ≡ none
+made_of_pieces _ _ record { source = Source.Memory _; .. } _ _ made =
+    absurd (cc only (made.bytes 16))
+made_of_pieces _ _ record { source = Source.Bits _; .. } _ _ _ = refl
+made_of_pieces _ _ record { source = Source.Pieces _; .. } _ _ _ = refl
+
+pub can_copy : (world : World) (regs : Regs) (held : Held) (to : Addr)
+    → ((from : ℕ)
+        → start_of world regs held ≡ some from
+        → AreDisjoint (address_at world regs to) from held.size held.size)
+    → CanCopy world regs held to
+can_copy _ _ record { source = Source.Memory _; .. } _ apart =
+    inr (elim (apart _ refl) [ inl below ↦ inr below | inr above ↦ inl above ])
+can_copy _ _ record { source = Source.Bits _; .. } _ _ = tt
+can_copy _ _ record { source = Source.Pieces _; .. } _ _ = tt
+
+pub not_in_memory : (world : World) (regs : Regs) (held : Held) (is_number : Bool) (bits : ℕ)
+    → held.source ≡ cond is_number
+        (Source.Bits bits)
+        (Source.Pieces (record { first = 0; len = 0 }))
+    → start_of world regs held ≡ none
+not_in_memory _ _ _ true _ same = rw same
+not_in_memory _ _ _ false _ same = rw same
+
+scalar_is_short : (context : Context) (ty own : Mir.Ty)
+    → context.declarations.target ≡ x86_64
+    → concrete context ty ≡ some (scalar own)
+    → size_in context (some ty) ≤ 16
+scalar_is_short context _ own is_x86 found =
+    rw found (subst⁻¹ (λ target. size_on target own ≤ 16) is_x86 (by_type own))
+  where
+    size_on : Target → Mir.Ty → ℕ
+    size_on target ty = elim (scalar_layout target ty) [ some layout ↦ layout.size | none ↦ 0 ]
+
+    by_type : (ty : Mir.Ty) → size_on x86_64 ty ≤ 16
+    by_type (Mir.int Mir.u8) = omega
+    by_type (Mir.int _) = omega
+    by_type (Mir.float binary32) = omega
+    by_type (Mir.float _) = omega
+    by_type (Mir.maybe_nan binary32) = omega
+    by_type (Mir.maybe_nan _) = omega
+    by_type _ = omega
+
+-- Only an uninitialized constant is longer.
+past_numbers : (context : Context) (ty : Mir.Ty) (bits i : ℕ) (value : Value)
+    → context.declarations.target ≡ x86_64
+    → scalar_value context ty bits ≡ some value
+    → (16 ≤ i) × (i < value_size context.declarations value)
+    → constant_image context ty bits i ≡ uninit
+past_numbers context ty bits i value is_x86 found far =
+    elim (constant_bytes context is_x86 ty bits value found) [
+      | inl (own, is_scalar, _) ↦ absurd (
+          omega only (far, scalar_is_short context ty own is_x86 is_scalar,
+            typed_size context ty value (constant_is_typed context is_x86 ty bits value found)))
+      | inr (_, each) ↦ each i
+    ]
+
+mod _ {pass : Lowering} (ready : IsReady pass) {it : Run} {graph : Graph}
+    (fits : Fits it graph pass) {scope : Scope} {known : Known} {now : MirState}
+    (settled : IsSettled it scope known now) {any_bytes : Bytes}
+    (valid : IsWellFormed (setting_of it.call) now.memory any_bytes) where
+  -- What lies beyond the bytes that the code takes of a value is uninitialized.
+  pub is_blank : (world : World) (regs : Regs) (held : Held) (source : Operand) (value : Value)
+      → is_closed it.plan.is_open (operand_of source) ≡ true
+      → read it.context known.locals (operand_of source) ≡ some value
+      → IsDenoted pass source held world regs
+      → (held.start ≡ 0)
+        × ((i : ℕ)
+            → (held.size ≤ i) × (16 ≤ i) × (i < value_size it.context.declarations value)
+            → image_of it.context known (operand_of source) i ≡ uninit)
+  is_blank _ _ held (Operand.Copy local) value closed found (_, is_home) =
+      let own = settled.values local value found in
+      let size =
+        home_size pass ready it graph fits scope known now any_bytes valid settled local held
+          (grind_qf only closed, is_home) in
+      ((ready.homes local held is_home).1,
+        λ _ far. absurd (
+          omega only (far, size, typed_size it.context own.ty value own.is_typed,
+            ap (size_in it.context) own.exists)))
+  is_blank _ _ _ (Operand.Constant ty bits) value _ found (_, (first, _), _, _) = (first,
+      λ i far. past_numbers it.context (ty_of ty) bits i value (is_for_x86 it) found (far.1, far.2))
+  is_blank _ _ _ (Operand.WideConstant ty bits) value _ found ((first, _), _, _) = (first,
+      λ i far. past_numbers it.context (ty_of ty) bits i value (is_for_x86 it) found (far.1, far.2))
+
+  pub is_own :
+      (later : MirState) (pieces : List Piece) (bytes : Bytes) (regs : Regs) (held : Held)
+      (source : Operand)
+      → is_closed it.plan.is_open (operand_of source) ≡ true
+      → let world = world_at graph (ground_at it later) pieces bytes in
+        IsDenoted pass source held world regs
+        → Pins it regs
+        → (from i : ℕ) → start_of world regs held ≡ some from
+        → i < held.size
+        → is_private (setting_of it.call) now.memory (from + i) ≡ true
+  is_own _ _ bytes regs held (Operand.Copy local) closed (_, is_home) pins from i has_start early =
+      elim (is_read_there pass ready it graph fits scope known now any_bytes valid settled local
+        held (grind_qf only closed, is_home) regs bytes pins from (from + i) has_start
+        (grind_qf only early)) [
+          | inl at_home ↦ (home_is_own it scope valid settled local _ at_home).is_hidden
+          | inr is_read ↦
+              settled.spots_are_hidden local _ (read_in_spot it local _ is_read)
+                (inr (read_is_seen it local _ is_read))
+        ]
+  is_own later pieces bytes regs held (Operand.Constant _ bits) _ (_, _, _, is_plain) _ from _
+        has_start _ =
+      absurd (
+        none-ne-some from (
+          sym (
+            not_in_memory (world_at graph (ground_at it later) pieces bytes) regs held _ bits
+              is_plain)
+          ∙ has_start))
+  is_own _ _ _ regs held (Operand.WideConstant _ _) _ (_, _, made) _ from _ has_start _ =
+      absurd (none-ne-some from (sym (made_of_pieces _ regs held _ _ made) ∙ has_start))

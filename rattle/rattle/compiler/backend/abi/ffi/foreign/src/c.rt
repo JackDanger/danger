@@ -1,0 +1,253 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a C function can take and return.
+
+use crate::Refusal;
+use base::ItemId;
+use limits::Limit;
+use std::collections::HashSet;
+use types::{Access, Definition, Head, Item, ItemKind, Items, LangItem, Scalar, Ty};
+
+/// A type in an item's table.
+#[derive(Clone, Copy)]
+struct Type<'a> {
+    item: &'a Item,
+    ty: Ty,
+    /// For a field's type, the position in the search of the type that has the field.
+    holder: Option<usize>,
+    is_optional: bool,
+}
+
+/// What C can make of a type's outermost layer.
+#[derive(Clone, Copy)]
+enum Form<'a> {
+    Scalar,
+    /// An `Option` of it is a pointer too.
+    NeverNull,
+    Option,
+    Slice,
+    /// A struct or an enum with a `repr`.
+    Fixed(&'a Item, &'a Definition),
+    /// A struct that is laid out as its one field is.
+    Transparent(&'a Item, &'a Definition),
+    /// It is laid out as its first argument is, or as a row of those.
+    Container,
+    Empty,
+    Parameter(u32),
+    Other,
+}
+
+/// This reads no fields, since they are resolved after signatures.
+pub(crate) fn check(items: &Items, item: &Item, function: Ty) -> Result<(), Refusal> {
+    let parts = Type::new(item, function).children();
+    for index in 1..parts.len() {
+        let parameter = Type::new(item, parts[index]);
+        if !can_cross(items, parameter) && !matches!(parameter.form(items), Form::Slice) {
+            return Err(Refusal::Parameter(index.saturating_sub(1)));
+        }
+    }
+
+    let returned = Type::new(item, function).child(0).ok_or(Refusal::Result)?;
+    match returned.head() {
+        Head::Scalar(Scalar::Unit) | Head::Never => Ok(()),
+        _ if can_cross(items, returned) => Ok(()),
+        _ => Err(Refusal::Result),
+    }
+}
+
+fn can_cross<'a>(items: &'a Items, value: Type<'a>) -> bool {
+    match value.form(items) {
+        Form::Scalar | Form::NeverNull => true,
+        Form::Option => match value.child(0) {
+            Some(inner) => matches!(inner.form(items), Form::NeverNull),
+            None => false,
+        },
+        Form::Fixed(..) => has_one_layout(items, value),
+        _ => false,
+    }
+}
+
+/// Whether it names a generic parameter only behind pointers.
+fn has_one_layout<'a>(items: &'a Items, value: Type<'a>) -> bool {
+    let (mut pending, mut seen) = (vec![value], HashSet::new());
+    while let Some(next) = pending.pop() {
+        match next.form(items) {
+            Form::Parameter(_) => return false,
+            Form::Scalar | Form::NeverNull => {}
+            _ if seen.insert(next.ty) => next.add_children(&mut pending),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether C knows the layout of all that a function takes and returns by value. It can't see
+/// another crate's private fields. Generic structs can hold endlessly many types.
+pub(crate) fn knows_fields<'a>(
+    items: &'a Items,
+    item: &'a Item,
+    function: Ty,
+) -> Result<bool, Limit> {
+    let mut search = Search {
+        items,
+        found: Vec::new(),
+        opened: HashSet::new(),
+    };
+    Type::new(item, function).add_children(&mut search.found);
+
+    let most = items.limits().max_foreign_types;
+    for position in 0..most {
+        let Some(&next) = search.found.get(position) else {
+            break;
+        };
+        if search.visit(position, next).is_none() {
+            return Ok(false);
+        }
+    }
+    if search.found.len() > most {
+        return Err(Limit::ForeignTypes);
+    }
+    Ok(true)
+}
+
+#[derive(Drop)]
+struct Search<'a> {
+    items: &'a Items,
+    found: Vec<Type<'a>>,
+    /// The types with no arguments whose fields have been found.
+    opened: HashSet<ItemId>,
+}
+
+impl<'a> Search<'a> {
+    fn visit(&mut self, position: usize, value: Type<'a>) -> Option<()> {
+        match value.form(self.items) {
+            Form::NeverNull => {}
+            Form::Parameter(index) => {
+                let holder = *self.found.get(value.holder?)?;
+                self.found.push(Type {
+                    is_optional: value.is_optional,
+                    ..holder.child(index as usize)?
+                });
+            }
+            _ if value.is_optional => return None,
+            Form::Scalar | Form::Empty | Form::Slice => {}
+            Form::Option => self.found.push(Type {
+                is_optional: true,
+                ..value.child(0)?
+            }),
+            Form::Container => self.found.push(value.child(0)?),
+            Form::Fixed(item, definition) => {
+                if !value.children().is_empty() || self.opened.insert(item.id()) {
+                    self.add_fields(position, item, definition);
+                }
+            }
+            Form::Transparent(item, definition) => {
+                if definition.variants().first()?.has_hidden_fields() {
+                    self.found.push(value.held_by(item)?);
+                } else if !value.children().is_empty() || self.opened.insert(item.id()) {
+                    self.add_fields(position, item, definition);
+                }
+            }
+            Form::Other => return None,
+        }
+        Some(())
+    }
+
+    fn add_fields(&mut self, holder: usize, item: &'a Item, definition: &Definition) {
+        'variants: for variant in definition.variants() {
+            'fields: for field in variant.fields() {
+                self.found.push(Type {
+                    holder: Some(holder),
+                    ..Type::new(item, field.ty())
+                });
+            }
+        }
+    }
+}
+
+impl<'a> Type<'a> {
+    fn new(item: &'a Item, ty: Ty) -> Self {
+        Type {
+            item,
+            ty,
+            holder: None,
+            is_optional: false,
+        }
+    }
+
+    fn head(self) -> Head {
+        head_of(self.item, self.ty)
+    }
+
+    fn children(self) -> &'a [Ty] {
+        children_of(self.item, self.ty)
+    }
+
+    fn child(self, index: usize) -> Option<Type<'a>> {
+        let ty = *self.children().get(index)?;
+        Some(Type { ty, ..self })
+    }
+
+    /// What a transparent struct hides. `MaybeUninit` holds its argument, and others could hold anything.
+    fn held_by(self, wrapper: &Item) -> Option<Type<'a>> {
+        self.child(0).filter(|_| wrapper.path().as_str() == "core::mem::maybe_uninit::MaybeUninit")
+    }
+
+    fn add_children(self, out: &mut Vec<Type<'a>>) {
+        for &ty in self.children() {
+            out.push(Type { ty, ..self });
+        }
+    }
+
+    fn form(self, items: &'a Items) -> Form<'a> {
+        match self.head() {
+            Head::Scalar(Scalar::Unit) | Head::Never => Form::Empty,
+            Head::Scalar(_) | Head::Pointer { .. } => Form::Scalar,
+            Head::Reference(Access::Shared | Access::Unique) => Form::NeverNull,
+            Head::Array | Head::MaybeUninit => Form::Container,
+            Head::Parameter(index) => Form::Parameter(index),
+            Head::Named(id) => match items.find(id) {
+                Some(item) => named_form(item),
+                None => Form::Other,
+            },
+            _ => Form::Other,
+        }
+    }
+}
+
+fn named_form(item: &Item) -> Form<'_> {
+    match item.lang() {
+        Some(LangItem::NonNull | LangItem::ExternFn) => Form::NeverNull,
+        Some(LangItem::Option) => Form::Option,
+        Some(LangItem::RefSlice | LangItem::MutSlice) => Form::Slice,
+        Some(LangItem::UnsafeCell) => Form::Container,
+        Some(LangItem::PhantomData) => Form::Empty,
+        _ => match item.kind() {
+            ItemKind::Type(definition) if definition.has_repr() && definition.align() == 1 =>
+                Form::Fixed(item, definition),
+            ItemKind::Type(definition) if definition.is_transparent() => Form::Transparent(
+                item, definition,
+            ),
+            _ => Form::Other,
+        },
+    }
+}
+
+pub(crate) fn head_of(item: &Item, ty: Ty) -> Head {
+    let table = item.table();
+    if table.has(ty) {
+        table.head_at(ty)
+    } else {
+        Head::Error
+    }
+}
+
+pub(crate) fn children_of(item: &Item, ty: Ty) -> &[Ty] {
+    let table = item.table();
+    if table.has(ty) {
+        table.children_at(ty)
+    } else {
+        &[]
+    }
+}

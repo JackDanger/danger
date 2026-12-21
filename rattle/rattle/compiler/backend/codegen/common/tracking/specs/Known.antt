@@ -1,0 +1,477 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is known between two statements, of MIR's state and of Mid's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Meaning use Regs, meaning
+from Rattle.o3_interface.specs.Frame use top
+from Rattle.o3_interface.specs.Instance use IsInstance
+from Rattle.o3_interface.specs.Lowered use MirState, Points, held_at
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Agrees, AreInFrame, Ends, IsInFrame, IsLaidOut, IsOwn, IsShadowed, Stands, setting,
+    the_start
+from Rattle.o3_tracking.specs.Homes use
+    IsAtHome, IsImage, IsInMemory, IsPlan, Plan, address_of, at_register, in_area, in_result,
+    is_overlaid, is_seen, is_shared, lent_from, pointed, seen_at, shared, spot_of
+from Rattle.o3_tracking.specs.Shared.Loans use
+    AreAmong, AreHidden, Loan, Loans, Source, buffer, caller, memory
+from Rattle.o3_tracking.specs.Words use Every, IsResult, Sent
+from Rattle.wide_run.specs.Run use Bytes, ret
+from Rattle.x64_refinement.specs.Convention use Passing, by_address, padded
+from RattleDenotation.Context use Context, has_type, type_layout
+from RattleDenotation.Denotation use context_of
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Agreement use has_byte, is_private, shadow
+from RattleFunction.Frames use Frame
+from RattleFunction.Proofs.Frame use Slots, no_slots
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use any, bind, is_some
+from RattleLanguage.Syntax use Local, TermIndex, Ty, generic, local_types
+from RattleLanguage.Value use BlockId, Pointer, Value, ptr
+from RattleLemmas.Memory use can_read
+from RattleMachine.Thread use at_node
+from RattleMemory.Memory use Block
+from RattleTables.Table use IsIn
+use RattleTrees.Node
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub over : Activation → Mid.Graph → Activation
+over call graph = record call { mid = meaning graph }
+
+abbrev pub size_in : Context → Option Ty → ℕ
+size_in context found = elim (bind found (type_layout context)) [
+  | some layout ↦ layout.size
+  | none ↦ 0
+]
+
+abbrev pub covers : Option ℕ → (size address : ℕ) → Bool
+covers (some start) size address = in_range (range start size) address
+covers none _ _ = false
+
+abbrev pub HasKept : (kept : ℕ → Option ℕ) → Bytes → Type 0
+HasKept kept bytes = (address n : ℕ) → kept address ≡ some n → bytes address ≡ n
+
+-- One call, once its body is about to start.
+pub record Run : Type 1 where
+  pub call : Activation
+  pub graph : Mid.Graph
+  pub context : Context
+  pub has_context :
+      context_of (setting call).program.declarations call.function call.site.callee.generic_args
+      ≡ some context
+  pub plan : Plan
+  pub is_plan : IsPlan plan
+  pub pin : (register : ℕ) → ℕ
+  pub kept : (address : ℕ) → Option ℕ  -- bytes of the wrapper's, which it needs again
+  -- The wrapper set aside a stack for open storage. These nested ones take it down to here.
+  pub given : (innermost_first : List TermIndex) → ℕ
+  pub result_passing : Passing
+  pub result_address : ℕ
+  pub has_result : (register : ℕ) → plan.result ≡ some register → pin register ≡ result_address
+  -- This has the wrapper's other half, if there is one.
+  pub returns :
+      (points : Points (meaning graph)) (mir : Bool) (now : MirState) (bytes : Bytes)
+      (words : List ℕ) (result : Value)
+      → now.thread ≡ at_node (Node.ret result) call.site.callers
+      → now.frames ≡ call.start.frames
+      → IsLaidOut (over call graph) no_slots now
+      → Agrees (over call graph) now bytes
+      → HasKept kept bytes
+      → length words ≡ length call.scene.names.results
+      → IsResult
+          (over call graph)
+          now bytes
+          (Sent call.scene.names.results words)
+          Every result_passing result_address result
+      → has_type context result call.function.result ≡ true
+      → Ends (over call graph) points mir now bytes (ret words)
+
+abbrev pub this : Run → Activation
+this it = over it.call it.graph
+
+-- What the enclosing statements have taken, as the compiler knows it.
+pub record Scope : Type 0 where
+  pub depth : ℕ  -- bytes of the area, with their shadow
+  pub given : List TermIndex  -- the types of the open storages, innermost first
+  -- No statement may give the local a value: it points to storage of this type, or it is spare.
+  pub owned : Local → Option Ty
+  pub loans : Loans
+
+abbrev pub lending : Scope → Loans → Scope
+lending scope loans = record scope { loans = loans }
+
+pub record Known : Type 0 where
+  pub locals : Locals
+  pub images : Local → Mir.Bytes
+  pub slots : Slots
+  pub named : BlockId → ℕ  -- what the code calls each slot, if it needs to
+  pub frames : List Frame
+  pub storage : Local → Pointer
+  pub loans : Loans
+  pub lent_at : Local → ℕ
+
+pub record HasValueIn (context : Context) (types : List Ty) (known : Known) (local : Local)
+    (value : Value) : Type 0 where
+  pub ty : Ty
+  pub exists : get_elem? types local ≡ some ty
+  pub is_typed : has_type context value ty ≡ true
+  pub has_image : IsImage context.declarations value (known.images local)
+
+mod _ (it : Run) where
+  abbrev pub types : List Ty
+  types = local_types it.call.function
+
+  abbrev pub base : ℕ
+  base = it.call.frame.base
+
+  abbrev pub size_of : Local → ℕ
+  size_of local = size_in it.context (get_elem? types local)
+
+  -- A home in memory is padded, so that it can be lent to a callee.
+  abbrev pub room_of : Local → ℕ
+  room_of local = padded (size_of local)
+
+  abbrev pub is_home_of : Local → (address : ℕ) → Bool
+  is_home_of local = covers (address_of base it.pin (it.plan.home local)) (room_of local)
+
+  abbrev pub is_spot_of : Local → (address : ℕ) → Bool
+  is_spot_of local = covers (spot_of (it.plan.home local)) (room_of local)
+
+  abbrev pub is_read_at : Local → (address : ℕ) → Bool
+  is_read_at local = covers (seen_at (it.plan.home local)) (size_of local)
+
+  -- No local is kept in a spot or in the result's place.
+  abbrev pub IsUnshared : Type 0
+  IsUnshared = (local : Local) → is_overlaid (it.plan.home local) ≡ false
+
+  -- A write to the target's home changes no value in a spot.
+  abbrev pub IsClear : (target : Local) → Type 0
+  IsClear target =
+      (local : Local) (address : ℕ)
+      → is_read_at local address ≡ true
+      → ¬ (is_home_of target address ≡ true)
+
+  -- The write left those values as they were.
+  abbrev pub KeepsSpots : (target : Local) (old new : Bytes) → Type 0
+  KeepsSpots target old new =
+      (local : Local) (address : ℕ)
+      → is_read_at local address ≡ true
+      → is_home_of target address ≡ true
+      → new address ≡ old address
+
+  abbrev pub result_room : Range
+  result_room = range it.result_address (padded (size_in it.context (some it.call.function.result)))
+
+  abbrev pub IsForResult : (address : ℕ) → Type 0
+  IsForResult address = (it.result_passing ≡ by_address) × (in_range result_room address ≡ true)
+
+  -- No local is kept in the result's place.
+  abbrev pub LeavesResult : Type 0
+  LeavesResult =
+      (local : Local) (address : ℕ)
+      → (is_home_of local address ≡ true) ⊎ (is_spot_of local address ≡ true)
+      → ¬ (IsForResult address)
+
+  abbrev pub IsOurs : (address : ℕ) → Type 0
+  IsOurs address =
+      (((base ≤ address) × (address < base + it.call.scene.area))
+        ⊎ ((top it.call.frame ≤ address) × (address < (the_start it.call).top)))
+      × (it.kept address ≡ none)
+      × ¬ (IsForResult address)
+
+  abbrev pub IsInCallers : (start size : ℕ) → Type 0
+  IsInCallers start size =
+      ((the_start it.call).top ≤ start) × (start + size ≤ end_of (setting it.call).stack)
+
+  abbrev pub hidden_start : ℕ
+  hidden_start = (shadow (range base it.call.scene.area)).start
+
+  -- The homes in memory and the wrapper's bytes don't overlap.
+  pub record IsPlaced : Type 0 where
+    pub homes_differ : (a b : Local) (address : ℕ)
+        → is_home_of a address ≡ true
+        → is_home_of b address ≡ true
+        → a ≡ b
+    pub homes_are_ours : (local : Local) (address : ℕ)
+        → is_home_of local address ≡ true
+        → IsOurs address ⊎ ((start : ℕ) × (it.plan.home local ≡ in_result start))
+    -- Even if it has no bytes.
+    pub homes_are_inside : (local : Local) (start : ℕ)
+        → address_of base it.pin (it.plan.home local) ≡ some start
+        → ((0 < it.call.scene.area)
+            × (base ≤ start)
+            × (start + room_of local ≤ base + it.call.scene.area))
+          ⊎ ((top it.call.frame ≤ start) × (start + room_of local ≤ (the_start it.call).top))
+          ⊎ IsInCallers start (room_of local)
+    pub shared_are_apart : (a b : Local) (address : ℕ)
+        → is_shared (it.plan.home a) ≡ true
+        → is_spot_of a address ≡ true
+        → ¬ (is_home_of b address ≡ true)
+    pub given_is_above : (local register offset address : ℕ)
+        → it.plan.home local ≡ at_register register offset
+        → is_home_of local address ≡ true
+        → top it.call.frame ≤ address
+    pub results_are_lent : (local start address : ℕ)
+        → it.plan.home local ≡ in_result start
+        → is_home_of local address ≡ true
+        → IsForResult address
+    pub buffers_are_above : (local : Local) (address : ℕ)
+        → it.plan.is_open local ≡ true
+        → is_home_of local address ≡ true
+        → top it.call.frame ≤ address
+    pub result_is_above : (address : ℕ)
+        → IsForResult address
+        → (top it.call.frame ≤ address) × (it.kept address ≡ none)
+    pub result_is_inside :
+        it.result_passing ≡ by_address
+        → ((the_start it.call).top ≤ result_room.start)
+          × (end_of result_room ≤ end_of (setting it.call).stack)
+    pub kept_is_above : (address n : ℕ)
+        → it.kept address ≡ some n
+        → (top it.call.frame ≤ address) × (address < (the_start it.call).top)
+
+  -- No storage of MIR's has taken it from a spot.
+  abbrev pub IsKept : Scope → (address : ℕ) → Type 0
+  IsKept scope address =
+      (pointer : Local) (part : Range)
+      → it.plan.cedes pointer ≡ some part
+      → is_some (scope.owned pointer) ≡ true
+      → in_range (range (base + part.start) part.size) address ≡ false
+
+  abbrev pub IsTaken : Scope → Range → Type 0
+  IsTaken scope part =
+      ((base ≤ part.start) × (end_of part ≤ base + scope.depth) × (0 < scope.depth))
+      ⊎ ((top it.call.frame ≤ part.start)
+          × (it.given scope.given ≤ part.start)
+          × (end_of part ≤ (the_start it.call).top))
+      ⊎ ((hidden_start ≤ part.start)
+          × (end_of part ≤ hidden_start + 2 ^ 15 * scope.depth)
+          × (0 < scope.depth))
+
+  abbrev pub AreLaidOut : List TermIndex → Type 0
+  AreLaidOut terms =
+      (term : TermIndex) → IsIn term terms → is_some (type_layout it.context (generic term)) ≡ true
+
+  abbrev pub HasValue : Known → Local → Value → Type 0
+  HasValue = HasValueIn it.context types
+
+  -- The pointer's storage is in the shadow, and the spare local is lent its bytes.
+  pub record Mirrors (known : Known) (now : MirState) (pointer spare : Local) : Type 0 where
+    pub points : known.locals pointer ≡ some (ptr (known.storage pointer))
+    pub is_shadowed : IsShadowed (this it) now (known.storage pointer)
+    pub is_named : known.named is_shadowed.id ≡ spare
+    pub lies : (block : Block)
+        → known.slots is_shadowed.id ≡ some block
+        → block.addresses ≡ range (known.storage pointer).address (size_of spare)
+    pub is_same :
+        IsIn (record { local = spare; source = buffer spare; is_whole = true }) known.loans
+        → (block : Block) → known.slots is_shadowed.id ≡ some block
+        → (i : ℕ) → i < size_of spare
+        → known.images spare i ≡ block.contents ((known.storage pointer).address + i)
+
+  pub record IsSpare (scope : Scope) (known : Known) (now : MirState) (pointer spare : Local)
+      : Type 0 where
+    pub is_owned : is_some (scope.owned spare) ≡ true
+    pub is_unset : known.locals spare ≡ none
+    pub mirrors : is_some (scope.owned pointer) ≡ true → Mirrors known now pointer spare
+
+  abbrev pub LiesIn : MirState → (start size : ℕ) (is_whole : Bool) → Source → Type 0
+  LiesIn now start size _ memory =
+      (i : ℕ)
+      → i < size
+      → (any (has_byte (start + i)) now.memory ≡ true)
+        × (can_read (held_at it.call.frame now (start + i)) ≡ true)
+        × start + i + 4096 < 2 ^ 47
+  LiesIn now start size is_whole caller =
+      let end = start + cond is_whole (padded size) size in
+      ((the_start it.call).top ≤ start)
+      × (end ≤ end_of (setting it.call).stack)
+      × ((address : ℕ)
+          → start ≤ address
+          → address < end
+          → is_private (setting it.call) now.memory address ≡ true)
+      × IsUnshared
+  LiesIn now start size is_whole (buffer lender) =
+      (first : ℕ) × (lent_from base it.pin (it.plan.home lender) ≡ some first)
+      × (it.plan.is_open lender ≡ true)
+      × (first ≤ start)
+      × (start + cond is_whole (padded size) size ≤ first + room_of lender)
+      × ((address : ℕ)
+          → is_spot_of lender address ≡ true
+          → is_private (setting it.call) now.memory address ≡ true)
+
+  pub record IsLent (known : Known) (now : MirState) (loan : Loan) : Type 0 where
+    pub is_open : it.plan.is_open loan.local ≡ true
+    pub is_word : known.lent_at loan.local < 2 ^ 64
+    pub lies : LiesIn now (known.lent_at loan.local) (size_of loan.local) loan.is_whole loan.source
+
+  -- This doesn't depend on Mid's state, so MIR's choices may depend on it.
+  pub record IsSettled (scope : Scope) (known : Known) (now : MirState) : Type 0 where
+    pub is_placed : IsPlaced
+    pub is_laid_out : IsLaidOut (this it) known.slots now
+    pub are_in_frame : AreInFrame (this it) known.slots
+    pub has_frames : now.frames ≡ known.frames
+    pub has_call : (index : ℕ) × (get_elem? now.frames index ≡ get_elem? it.call.start.frames 0)
+    pub has_depth : scope.depth ≤ it.call.scene.area
+    pub homes_are_taken : (local offset : ℕ)
+        → it.plan.home local ≡ in_area offset
+        → offset + room_of local ≤ scope.depth
+    pub spots_are_taken : (local : Local) (start : ℕ)
+        → spot_of (it.plan.home local) ≡ some start
+        → ((0 < it.call.scene.area) × (base ≤ start) × (start + room_of local ≤ base + scope.depth))
+          ⊎ IsInCallers start (room_of local)
+    pub spots_are_hidden : (local : Local) (address : ℕ)
+        → is_spot_of local address ≡ true
+        → IsKept scope address ⊎ (is_seen (it.plan.home local) ≡ true)
+        → is_private (setting it.call) now.memory address ≡ true
+    pub slots_are_taken :
+        (id : BlockId) (part : Block) → known.slots id ≡ some part → IsTaken scope part.addresses
+    pub slots_are_apart : (id : BlockId) (part : Block) (address : ℕ)
+        → known.slots id ≡ some part
+        → has_byte address part ≡ true
+        → ((local : Local) → is_home_of local address ≡ false)
+          × (it.kept address ≡ none)
+          × ¬ (IsForResult address)
+    pub result_is_own : (address : ℕ) → IsForResult address → IsOwn (this it) now address
+    pub values : (local : Local) (value : Value)
+        → known.locals local ≡ some value
+        → HasValue known local value
+    pub spares : (local pointer : Local)
+        → it.plan.mirrors local ≡ some pointer
+        → IsSpare scope known now pointer local
+    pub has_table : (register : ℕ)
+        → it.plan.table ≡ some register
+        → IsInstance it.call.scene.host.linking.executable now.tables.view
+            (it.pin register)
+            it.call.site.callee.id it.call.function it.context
+    pub given_is_laid_out : AreLaidOut scope.given
+    pub has_loans : known.loans ≡ scope.loans
+    pub lent : (loan : Loan) → IsIn loan known.loans → IsLent known now loan
+
+  pub record ShowsLoan (known : Known) (now : MirState) (regs : Regs) (bytes : Bytes)
+      (local : Local) : Type 0 where
+    pub points : (value : Value) (register : ℕ) (own : Option ℕ)
+        → known.locals local ≡ some value
+        → it.plan.home local ≡ pointed register own
+        → regs register ≡ known.lent_at local
+    -- While the code builds a value, this is as much as it has written.
+    pub has_image :
+        IsInMemory
+          (Stands (this it) now)
+          base it.pin regs bytes
+          (known.lent_at local)
+          (size_of local)
+          (known.images local)
+
+  -- All of `Shows` but memory that MIR sees, where Mid may be behind.
+  pub record HasLocals (known : Known) (now : MirState) (regs : Regs) (bytes : Bytes) : Type 0 where
+    pub values : (local : Local) (value : Value)
+        → known.locals local ≡ some value
+        → IsAtHome
+            (Stands (this it) now)
+            base it.pin regs bytes
+            (it.plan.home local)
+            (size_of local)
+            (known.images local)
+    pub pins : (register : ℕ)
+        → it.plan.is_pinned register ≡ true
+        → (regs register ≡ it.pin register) × (it.pin register < 2 ^ 64)
+    pub keeps : HasKept it.kept bytes
+    pub lent : (loan : Loan) → IsIn loan known.loans → ShowsLoan known now regs bytes loan.local
+
+  abbrev pub Shows : Known → MirState → Regs → Bytes → Type 0
+  Shows known now regs bytes = Agrees (this it) now bytes × HasLocals known now regs bytes
+
+-- MIR's blocks stay, and Mid may still read them, unless no local borrows from them.
+abbrev pub KeepsBlocksIn : Activation → Known → (now later : MirState) → Type 0
+KeepsBlocksIn call known now later =
+    AreHidden known.loans
+    ⊎ ((address : ℕ)
+        → any (has_byte address) now.memory ≡ true
+        → can_read (held_at call.frame now address) ≡ true
+        → (any (has_byte address) later.memory ≡ true)
+          × (can_read (held_at call.frame later address) ≡ true))
+
+abbrev pub KeepsBlocks : Run → Known → (now later : MirState) → Type 0
+KeepsBlocks it = KeepsBlocksIn (this it)
+
+abbrev pub KeepsTheirBytes : Known → MirState → (bytes new : Bytes) → Type 0
+KeepsTheirBytes known now bytes new =
+    AreHidden known.loans
+    ⊎ ((address : ℕ) → any (has_byte address) now.memory ≡ true → new address ≡ bytes address)
+
+abbrev pub with_loans : Known → Loans → Known
+with_loans known loans = record known { loans = loans }
+
+abbrev pub with_value : Known → Local → Value → Mir.Bytes → Known
+with_value known target value image = record known {
+  locals = update known.locals target value;
+  images = λ local. cond (eqb local target) image (known.images local);
+}
+
+abbrev pub without : Known → Local → Known
+without known target = record known {
+  locals = λ local. cond (eqb local target) none (known.locals local);
+}
+
+abbrev pub IsUnmirrored : Run → (pointer : Local) → Type 0
+IsUnmirrored it pointer = (spare : Local) → ¬ (it.plan.mirrors spare ≡ some pointer)
+
+-- The inner scope has this storage too.
+pub record Opens (it : Run) (outer inner : Scope) (pointer : Local) (ty : Ty) (part : Range)
+    : Type 0 where
+  pub was_free : outer.owned pointer ≡ none
+  pub same_loans : inner.loans ≡ outer.loans
+  pub takes_no_spot : it.plan.cedes pointer ≡ none
+  pub given_is_laid_out : AreLaidOut it inner.given
+  pub owned : (local : Local)
+      → (inner.owned local ≡ outer.owned local)
+        ⊎ ((local ≡ pointer) × (inner.owned local ≡ some ty))
+  pub has_depth : (outer.depth ≤ inner.depth) × (inner.depth ≤ it.call.scene.area)
+  pub grows : (taken : Range) → IsTaken it outer taken → IsTaken it inner taken
+  pub is_real : part.start < 2 ^ 63 → 0 < part.start
+  pub is_taken : IsTaken it inner part
+  pub is_in_frame : IsInFrame (this it) part
+  pub is_new : (taken : Range) → IsTaken it outer taken → overlap taken part ≡ false
+  pub is_apart : (address : ℕ)
+      → in_range part address ≡ true
+      → ((local : Local) → is_home_of it local address ≡ false)
+        × (it.kept address ≡ none)
+        × ¬ (IsForResult it address)
+
+-- The same, where the storage takes a spot from the local that fills it.
+pub record Cedes (it : Run) (outer inner : Scope) (pointer source : Local) (ty : Ty) (part : Range)
+    : Type 0 where
+  pub was_free : outer.owned pointer ≡ none
+  pub was_lent :
+      IsIn (record { local = source; source = buffer source; is_whole = true }) outer.loans
+  pub is_spot :
+      (it.plan.home source ≡ shared (base it + part.start))
+      × (part.size ≡ size_of it source)
+      × (16 < part.size)
+  pub is_in_area : end_of part ≤ outer.depth
+  pub has_layout :
+      (layout : Layout) × (type_layout it.context ty ≡ some layout)
+      × (layout.size ≡ part.size)
+      × ((base it + part.start) % layout.align ≡ 0)
+  pub is_planned : (it.plan.cedes pointer ≡ some part) × IsUnmirrored it pointer
+  pub fewer_loans : AreAmong inner.loans outer.loans × AreHidden inner.loans
+  pub none_seen : (local : Local) → is_seen (it.plan.home local) ≡ false
+  pub are_beside : (loan : Loan) (lender : Local) (address : ℕ)
+      → IsIn loan inner.loans
+      → loan.source ≡ buffer lender
+      → is_spot_of it lender address ≡ true
+      → in_range (range (base it + part.start) part.size) address ≡ false
+  pub owned :
+      (local : Local) → inner.owned local ≡ cond (eqb local pointer) (some ty) (outer.owned local)
+  pub same : (inner.depth ≡ outer.depth) × (inner.given ≡ outer.given)

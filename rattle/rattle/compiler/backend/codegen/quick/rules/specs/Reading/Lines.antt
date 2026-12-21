@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Words go out, one call is made, and words come in.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.flat_ir.specs.Meaning use
+    State, calls, pending, settle_all, stack_words, value, word, word_for
+from Rattle.flat_ir.specs.Program use
+    Program, indirect_call, is_among, key_of, result_keys, symbol_at, symbol_call
+from Rattle.flat_ir.specs.Words use Word, is_marked, low_part, plain, settled, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Reading.Data use Regs
+from Rattle.flat_rules.specs.Reading.Known use IsHere, Run
+from Rattle.flat_rules.specs.Running use Steps, move_at
+from Rattle.o3_interface.specs.Held use Held
+from Rattle.o3_interface.specs.Names use Action, is_jump, to_descriptor, to_pointer, to_symbol
+from Rattle.o3_tracking.specs.Reading.Calling use IsReply
+from Rattle.wide_run.specs.Run use Bytes, Junk
+from RattleLanguage.Options use any, is_some
+from native.Bool use eqb
+from native.List use get_elem?, get_or
+from std.Bool use cond, false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub AreAt : Program → (position : ℕ) → List Op → Type 0
+AreAt _ _ [] = Unit
+AreAt program position (first ∷ rest) =
+    (get_elem? program.ops position ≡ some first) × AreAt program (suc position) rest
+
+abbrev pub AreAll : Kind → List Op → Type 0
+AreAll _ [] = Unit
+AreAll kind (first ∷ rest) = (first.kind ≡ kind) × AreAll kind rest
+
+abbrev pub AreResults : List Op → Type 0
+AreResults [] = Unit
+AreResults (first ∷ rest) =
+    (first.kind ≡ Kind.Incoming) × ((is_among result_keys (key_of first) ≡ true) × AreResults rest)
+
+abbrev pub or_unknown : Option Word → Word
+or_unknown (some it) = it
+or_unknown none = unknown
+
+-- The keys alone say how many words go on the stack.
+abbrev pub stack_of : (outgoing : List Op) → ℕ
+stack_of outgoing = stack_words (map (λ (op : Op). (key_of op, unknown)) outgoing)
+
+abbrev pub number_of : (call : Op) (stack : ℕ) → ℕ
+number_of call stack =
+    cond (eqb call.x 1 || eqb call.x 2) (indirect_call (eqb call.x 2) stack)
+      (symbol_call call.c stack)
+
+abbrev pub action_of : Program → (call : Op) → Action
+action_of program call =
+    cond (eqb call.x 1) to_pointer
+      (cond (eqb call.x 2) to_descriptor (to_symbol (symbol_at program call.c)))
+
+mod _ (it : Run) where
+  abbrev pub AreComputed : List Op → Regs → Type 0
+  AreComputed [] _ = Unit
+  AreComputed (first ∷ rest) regs =
+      (is_some (value it.program it.placement regs.state first.a) ≡ true) × AreComputed rest regs
+
+  -- Latest first.
+  abbrev pub leaving : State → List Op → (earlier : List (ℕ × Word)) → List (ℕ × Word)
+  leaving _ [] earlier = earlier
+  leaving now (first ∷ rest) earlier =
+      leaving now rest
+        ((key_of first, or_unknown (value it.program it.placement now first.a)) ∷ earlier)
+
+  -- None is marked, and their unknown bytes are settled.
+  abbrev pub Settles : List Word → (words : List ℕ) → Type 0
+  Settles kept words =
+      (any (is_marked 8) kept ≡ false) × (junk : Junk) × (words ≡ settle_all kept junk)
+
+  abbrev pub SendsOut : (outgoing : List Op) (keys : List ℕ) → Regs → (words : List ℕ) → Type 0
+  SendsOut outgoing keys regs = Settles (map (pending (leaving regs.state outgoing [])) keys)
+
+  abbrev pub TakesIn : (position : ℕ) (incoming : List Op) (results : List ℕ) → State → Type 0
+  TakesIn _ [] _ _ = Unit
+  TakesIn position (first ∷ rest) results now =
+      ((bits : ℕ) × (word_for result_keys results (key_of first) ≡ some bits)
+        × (value it.program it.placement now position ≡ some (low_part 8 (plain bits) unknown)))
+      × TakesIn (suc position) rest results now
+
+  abbrev pub AreWords : List ℕ → Regs → Type 0
+  AreWords [] _ = Unit
+  AreWords (first ∷ rest) regs =
+      (is_some (word it.program it.placement regs.state first) ≡ true) × AreWords rest regs
+
+  abbrev pub AreFound : List ℕ → Regs → Type 0
+  AreFound [] _ = Unit
+  AreFound (first ∷ rest) regs =
+      (is_some (value it.program it.placement regs.state first) ≡ true) × AreFound rest regs
+
+  -- The first words are these values, which have no mark.
+  abbrev pub GoFirst : List ℕ → Regs → (words : List ℕ) → Type 0
+  GoFirst [] _ _ = Unit
+  GoFirst (first ∷ rest) regs words =
+      let own = or_unknown (value it.program it.placement regs.state first) in
+      (fill : ℕ) × (more : List ℕ) × (words ≡ settled 8 own fill ∷ more)
+      × (is_marked 8 own ≡ false)
+      × GoFirst rest regs more
+
+  abbrev pub words_of : Regs → List ℕ → List Word
+  words_of regs = map λ index. or_unknown (word it.program it.placement regs.state index)
+
+  abbrev pub atomic_result : Op → (results : List ℕ) → Word
+  atomic_result op results =
+      cond (eqb op.x 1) unknown (low_part op.width (plain (get_or results 0 0)) unknown)
+
+  pub record OnlyGains (from : ℕ) (old new : State) : Type 0 where
+    pub values : (index : ℕ) → index < from → new.values index ≡ old.values index
+    pub variables : new.variables ≡ old.variables
+    pub hidden : new.hidden ≡ old.hidden
+
+  mod _ (from to number : ℕ) (Sends : Regs → List ℕ → Type 0)
+      (Got : (results : List ℕ) → State → Type 0) where
+    abbrev pub IsBack : Regs → (results : List ℕ) → State → Type 0
+    IsBack regs results now = IsHere it to now × OnlyGains from regs.state now × Got results now
+
+    -- The next step is the call.
+    pub record IsPoised (regs : Regs) (ready : State) : Type 0 where
+      pub words : List ℕ
+      pub next : List ℕ → State
+      pub is_next : move_at it.call.frame it.program it.placement ready ≡ calls number words next
+      pub sends : Sends regs words
+      pub may_call :
+          is_jump (it.call.scene.names.callee number).action ≡ true → it.placement.may_call ≡ true
+      pub comes_back : (results : List ℕ) (held : Held) (bytes : Bytes)
+          → IsReply (it.call.scene.names.callee number) results
+          → IsBack regs results (next results)
+            ⊎ Steps it.call.frame it.program it.placement held
+                (λ later new. (new ≡ bytes) × IsBack regs results later)
+                (next results)
+                bytes
+
+    pub record IsLine (Needs : Regs → Type 0) : Type 0 where
+      pub goes : (held : Held) (regs : Regs) (bytes : Bytes)
+          → IsHere it from regs.state
+          → Needs regs
+          → Steps it.call.frame it.program it.placement held
+              (λ ready new. (new ≡ bytes) × IsPoised regs ready)
+              regs.state bytes

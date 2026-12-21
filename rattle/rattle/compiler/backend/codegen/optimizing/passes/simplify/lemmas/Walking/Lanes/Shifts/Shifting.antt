@@ -1,0 +1,348 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A shift by the counts of a word whose lanes hold one number, and a signed shift past bits that
+-- were cleared.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use lane, result, units
+from Rattle.lanes_theory.specs.Lemmas.Bits use signed_top
+from Rattle.lanes_theory.specs.Lemmas.Each use lane-sar, lane-shl, lane-shr
+from Rattle.lanes_theory.specs.Lemmas.Multiplying.Quotients use lane_of_units
+from Rattle.lanes_theory.specs.Lemmas.Words use lane-lt, lanes_decide
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, Inst, LaneOp, Operand, Reg-Type as Reg, VectorOp
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Reading use Known-Tells, def_Live, def_Shown
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling use Agrees-Has, Has-more, widen-Inside
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling.Composing use Valued-by, Valued-then
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Reading use lanes_word
+from Rattle.simplify.specs.Walk.Told use
+    Both, HeldIn, Holding, Live, ToldAt, Valued, WalkOk, Word, looked, operand_word, out_of,
+    values_of
+from Rattle.simplify.specs.Walk.Told.Counts use ShiftFor, SpreadIs, SpreadWhole
+from Rattle.simplify.specs.Walk.Told.Totals use MovedFrom
+from Rattle.simplify.specs.Walk.Told.Units use Defined, Moved, SameWord, Unshifted
+from Rattle.simplify.specs.Walk.Values use DefIs, KnownIs
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-lanes-Line as Line, walk-state-Dest as Dest,
+    walk-state-Walk as Walk
+from Rattle.walk_rules.specs.Lemmas.Bits use and_low
+from Rattle.walk_rules.specs.Lemmas.Gives use Makes-Bin, is_Makes
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use Exact, Fits, fitted, the_word
+from Rattle.walk_rules.specs.Words use at
+from Rattle.walk_theory.specs.Facts use Fact
+from Rattle.wide_run.specs.Run use Floats
+from RattleLemmas.Proofs.Widths use bits-eq-suc, to_ℤ-pos, two-pow-bits
+from RattleLemmas.Proofs.Words use truncate-lt
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width as W, bits, sign_place, w64
+from RattleLemmas.Words use shift_left, shift_right, shift_right_signed, truncate
+from native.Bits use two-pow-pos
+from native.Decide use dec_lt
+from native.Nat use
+    add-mul-div_left, div-eq_of_lt, div-le_self, div-mul-le_self, lt_of_le_of_lt, mod-add-div,
+    mod-eq_of_lt, mod-lt, mod-mod, mul-add, mul-div_cancel, mul-le-mul_left, mul-one, mul_assoc,
+    mul_comm, pow-add, zero-add
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub and_op : LaneOp
+and_op = LaneOp.Each BinOp.And
+
+abbrev pub sub_op : LaneOp
+sub_op = LaneOp.Each BinOp.Sub
+
+-- ---- a signed shift of a word whose low bits a shift each way cleared
+
+-- a part below p beside a multiple of p
+above_part : (a e p : ℕ) → 0 < p → a < p → (a + p * e) / p ≡ e
+above_part a e p h l = add-mul-div_left a e h ∙ ap (λ (k : ℕ). k + e) (div-eq_of_lt l) ∙ zero-add e
+
+-- the distance below a multiple of p has one quotient, with the low part of z and without it
+cleared_distance :
+    (N z p Q : ℕ) → 0 < p → N ≡ p * Q → z < N → (N - suc (z / p * p)) / p ≡ (N - suc z) / p
+cleared_distance N z p Q h whole small =
+    let q = z / p in
+    let r = z % p in
+    let parts : r + p * q ≡ z = mod-add-div z p in
+    let less : r < p = mod-lt z h in
+    let few : q < Q = elim (dec_lt q Q) [
+      | yes l ↦ l
+      | no n ↦ let more : p * Q ≤ p * q = mul-le-mul_left p omega in absurd omega
+    ] in
+    let e = Q - suc q in
+    let top : Q ≡ e + (q + 1) = omega in
+    let spread : p * Q ≡ p * e + (p * q + p) =
+      ap (λ (k : ℕ). p * k) top
+      ∙ mul-add p e (q + 1)
+      ∙ ap (λ (k : ℕ). p * e + k) (mul-add p q 1 ∙ ap (λ (k : ℕ). p * q + k) (mul-one p)) in
+    let turned : q * p ≡ p * q = mul_comm q p in
+    let cleared : N - suc (q * p) ≡ (p - 1) + p * e = omega in
+    let whole_z : N - suc z ≡ (p - 1 - r) + p * e = omega in
+    ap (λ (k : ℕ). k / p) cleared
+    ∙ above_part (p - 1) e p h omega
+    ∙ sym (above_part (p - 1 - r) e p h omega)
+    ∙ sym (ap (λ (k : ℕ). k / p) whole_z)
+
+-- clearing bits below a multiple of p leaves z above it
+cleared_stays : (H z p Q : ℕ) → 0 < p → H ≡ p * Q → H ≤ z → H ≤ z / p * p
+cleared_stays H z p Q h whole up =
+    let q = z / p in
+    let r = z % p in
+    let parts : r + p * q ≡ z = mod-add-div z p in
+    let less : r < p = mod-lt z h in
+    let turned : q * p ≡ p * q = mul_comm q p in
+    elim (dec_lt q Q) [
+      | yes l ↦
+          let next : p * (q + 1) ≤ p * Q = mul-le-mul_left p omega in
+          let one : p * (q + 1) ≡ p * q + p =
+            mul-add p q 1 ∙ ap (λ (k : ℕ). p * q + k) (mul-one p) in
+          absurd omega
+      | no n ↦ let more : p * Q ≤ p * q = mul-le-mul_left p omega in omega
+    ]
+
+cleared_sar : (v : W) (z c : ℕ)
+    → z < 2 ^ bits v
+    → c < bits v
+    → shift_right_signed v (z / 2 ^ c * 2 ^ c) c ≡ shift_right_signed v z c
+cleared_sar v z c small few =
+    let h = two-pow-pos c in
+    let down : z / 2 ^ c * 2 ^ c ≤ z = div-mul-le_self z (2 ^ c) in
+    elim (dec_lt z (2 ^ sign_place v)) [
+      | yes l ↦
+          let same : z / 2 ^ c * 2 ^ c / 2 ^ c ≡ z / 2 ^ c = mul-div_cancel (z / 2 ^ c) h in
+          rw (to_ℤ-pos v z l, to_ℤ-pos v (z / 2 ^ c * 2 ^ c) omega) same
+      | no f ↦
+          let e = sign_place v - c in
+          let sizes = bits-eq-suc v in
+          let sum : sign_place v ≡ c + e = omega in
+          let half : 2 ^ sign_place v ≡ 2 ^ c * 2 ^ e = ap (λ (k : ℕ). 2 ^ k) sum ∙ pow-add 2 c e in
+          let whole : 2 ^ bits v ≡ 2 ^ c * (2 ^ e * 2) =
+            two-pow-bits v ∙ ap (λ (k : ℕ). k * 2) half ∙ mul_assoc (2 ^ c) (2 ^ e) 2 in
+          let top = cleared_stays (2 ^ sign_place v) z (2 ^ c) (2 ^ e) h half omega in
+          rw (signed_top v z omega small, signed_top v (z / 2 ^ c * 2 ^ c) top omega)
+            (ap (λ (k : ℕ). 2 ^ bits v - suc k)
+              (cleared_distance (2 ^ bits v) z (2 ^ c) (2 ^ e * 2) h whole small))
+    ]
+
+cleared_lane : (v : W) (z c : ℕ)
+    → z < 2 ^ bits v
+    → c < bits v
+    → truncate v
+        (shift_right_signed v (truncate v (shift_left v (truncate v (shift_right v z c)) c)) c)
+      ≡ truncate v (shift_right_signed v z c)
+cleared_lane v z c small few =
+    let right : truncate v (shift_right v z c) ≡ z / 2 ^ c =
+      mod-eq_of_lt (lt_of_le_of_lt (div-le_self z (2 ^ c)) small) in
+    let left : truncate v (shift_left v (z / 2 ^ c) c) ≡ z / 2 ^ c * 2 ^ c =
+      mod-mod _ _ ∙ mod-eq_of_lt (lt_of_le_of_lt (div-mul-le_self z (2 ^ c)) small) in
+    rw (right, left) (ap (truncate v) (cleared_sar v z c small few))
+
+count_fits : (u : Width) (c : ℕ) → c < bits (width u) → truncate w64 c ≡ c
+count_fits Width.W8 c h = omega
+count_fits Width.W16 c h = omega
+count_fits Width.W32 c h = omega
+count_fits Width.W64 c h = omega
+
+-- the signed shift of what a shift each way left, for a count below the width
+pub sar_past_cleared : (φ : Floats) (u : Width) (x c : ℕ)
+    → c < bits (width u)
+    → result φ
+        (LaneOp.Vector VectorOp.Sar)
+        u
+        (result φ (LaneOp.Vector VectorOp.Shl) u (result φ (LaneOp.Vector VectorOp.Shr) u x c) c)
+        c
+      ≡ result φ (LaneOp.Vector VectorOp.Sar) u x c
+sar_past_cleared φ u x c few = lanes_decide u _ _ (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+    let v = width u in
+    let count = count_fits u c few in
+    let mid = result φ (LaneOp.Vector VectorOp.Shr) u x c in
+    let top = result φ (LaneOp.Vector VectorOp.Shl) u mid c in
+    let first : lane u (result φ (LaneOp.Vector VectorOp.Sar) u top c) i
+        ≡ truncate v (shift_right_signed v (lane u top i) c) =
+      lane-sar φ u top c i h
+      ∙ ap (λ (k : ℕ). truncate v (shift_right_signed v (lane u top i) k)) count in
+    let second : lane u top i ≡ truncate v (shift_left v (lane u mid i) c) =
+      lane-shl φ u mid c i h ∙ ap (λ (k : ℕ). truncate v (shift_left v (lane u mid i) k)) count in
+    let third : lane u mid i ≡ truncate v (shift_right v (lane u x i) c) =
+      lane-shr φ u x c i h ∙ ap (λ (k : ℕ). truncate v (shift_right v (lane u x i) k)) count in
+    let last : lane u (result φ (LaneOp.Vector VectorOp.Sar) u x c) i
+        ≡ truncate v (shift_right_signed v (lane u x i) c) =
+      lane-sar φ u x c i h
+      ∙ ap (λ (k : ℕ). truncate v (shift_right_signed v (lane u x i) k)) count in
+    first
+    ∙ ap (λ (y : ℕ). truncate v (shift_right_signed v y c))
+        (second ∙ ap (λ (y : ℕ). truncate v (shift_left v y c)) third)
+    ∙ cleared_lane v (lane u x i) c (lane-lt u x i) few
+    ∙ sym last
+
+pub unshifted_by : (w : Walk) (a count : Operand) (op : VectorOp) (u : Width) (l : Line)
+    → Defined w a (Option.some l)
+    → l.op ≡ LaneOp.Vector op
+    → l.w ≡ u
+    → l.rhs ≡ count
+    → Unshifted w op u a count (Option.some l.lhs)
+unshifted_by w a count op u l d is width_is by = (d.0,
+    λ fs sc told pre area ρ ρ' ε m under.
+      rw (is, width_is, by) at (d.2 fs sc told pre area ρ ρ' ε m under))
+
+-- the line that reads x for what a shift each way made of it
+abbrev pub past_line : Line → Operand → Line
+past_line l x = record { op = l.op; w = l.w; lhs = x; rhs = l.rhs }
+
+pub past_cleared_same : (w : Walk) (l : Line) (n : ℕ) (low x : Operand)
+    → Live (out_of w) l.rhs
+    → l.op ≡ LaneOp.Vector VectorOp.Sar
+    → l.rhs ≡ Operand.Imm n
+    → n < bits (width l.w)
+    → Unshifted w VectorOp.Shl l.w l.lhs l.rhs (Option.some low)
+    → Unshifted w VectorOp.Shr l.w low l.rhs (Option.some x)
+    → SameWord w l (past_line l x)
+past_cleared_same w l n low x right op count few up down = record {
+  left = down.0.0;
+  right = right;
+  scope = λ fs sc told pre. (down.0.1 fs sc told (up.0.1 fs sc told pre.0), pre.1);
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let φ = m.space.floats in
+      let c = operand ρ' l.rhs in
+      let held = up.0.1 fs sc told pre.0 in
+      let one = up.1 fs sc told pre.0 area ρ ρ' ε m under in
+      let two = down.1 fs sc told held area ρ ρ' ε m under in
+      let small : c < bits (width l.w) = rw count few in
+      ap some (
+        rw op (
+          ap (λ (y : ℕ). result φ (LaneOp.Vector VectorOp.Sar) l.w y c)
+            (one ∙ ap (λ (y : ℕ). result φ (LaneOp.Vector VectorOp.Shl) l.w y c) two)
+          ∙ sar_past_cleared φ l.w (operand ρ' x) c small));
+}
+
+-- ---- the word of a general register
+pub Moved-from : (w : Walk) (a : Operand) (held r : Reg)
+    → a ≡ Operand.Reg held
+    → Moved w held r
+    → MovedFrom w a (Option.some (Operand.Reg r))
+Moved-from w a held r e m = rw e ((m.0, λ fs sc told pre. m.1 fs sc told pre),
+    λ fs sc told pre area ρ ρ' ε mem under.
+      sym (m.2 fs sc told pre area ρ ρ' ε mem (under.0, under.1.1)),
+    λ fs sc told pre area ρ ρ' ε mem under. sym (m.2 fs sc told pre area ρ ρ' ε mem under))
+
+-- ---- a number in each lane, from a product by the units
+units_word : (u : Width) (x : ℕ)
+    → x < 2 ^ 64
+    → at Size.S64 BinOp.Mul x (units u) ≡ truncate w64 (x * units u)
+unfolding bin
+units_word Width.W8 x h = rw (mod-eq_of_lt h) refl
+units_word Width.W16 x h = rw (mod-eq_of_lt h) refl
+units_word Width.W32 x h = rw (mod-eq_of_lt h) refl
+units_word Width.W64 x h = rw (mod-eq_of_lt h) refl
+
+bits_small : (u : Width) → 2 ^ bits (width u) ≤ 2 ^ 64
+bits_small Width.W8 = omega
+bits_small Width.W16 = omega
+bits_small Width.W32 = omega
+bits_small Width.W64 = omega
+
+units_small : (u : Width) (c : ℕ) → c < 2 ^ bits (width u) → c * units u < 2 ^ 64
+units_small Width.W8 c h = omega h
+units_small Width.W16 c h = omega h
+units_small Width.W32 c h = omega h
+units_small Width.W64 c h = omega h
+
+pub Spread-units : (w : Walk)
+    → WalkOk w
+    → (u : Width) (a g x y : Operand) (d : Reg) (k kx : Known) → MovedFrom w a (Option.some g)
+    → DefIs (Inst.Bin BinOp.Mul Size.S64 d x y) (out_of w) (values_of w) g
+    → KnownIs k (values_of w) y
+    → Exact (k_of k)
+    → k.lo ≡ units u
+    → KnownIs kx (values_of w) x
+    → Fits (width u) (k_of kx)
+    → SpreadWhole w u a (Option.some x)
+Spread-units w ok u a (Operand.Imm n) x y d k kx h e ky exact is kn fits =
+    absurd (subst (λ (j : Inst). Passes (looked j)) e tt)
+Spread-units w ok u a (Operand.Reg g) x y d k kx h e ky exact is kn fits =
+    let i = Inst.Bin BinOp.Mul Size.S64 d x y in
+    let shown = λ (fs : List Fact) (sc : ℕ → Bool) (told : ToldAt fs sc w) (pre : Holding a fs sc).
+      def_Shown fs sc (out_of w) (values_of w) g i told.knows (h.0.1 fs sc told pre) e tt in
+    (((def_Live (out_of w) (values_of w) i (Operand.Reg g) ok.readable h.0.0 e).0,
+        λ fs sc told pre. (shown fs sc told pre).1.0),
+      λ fs sc told pre area ρ ρ' ε m under.
+        let z = shown fs sc told pre in
+        let same = h.1 fs sc told pre area ρ ρ' ε m under in
+        let made : ρ' g.id ≡ at Size.S64 BinOp.Mul (operand ρ' x) (operand ρ' y) =
+          is_Makes area ρ ρ' ε m g.id d.id i
+            (λ ρ₀. at Size.S64 BinOp.Mul (operand ρ₀ x) (operand ρ₀ y))
+            (Makes-Bin BinOp.Mul Size.S64 d x y) (z.0 area ρ ρ' ε m (under.0, under.1.1)) in
+        let is_y : operand ρ' y ≡ k.lo = the_word (k_of k) exact (
+          Known-Tells fs sc (out_of w) (values_of w) y k told.knows z.1.1.0 ky area ρ ρ' ε m
+            (under.0, under.1.1)) in
+        let small : operand ρ' x < 2 ^ bits (width u) = fitted (width u) (k_of kx) fits (
+          Known-Tells fs sc (out_of w) (values_of w) x kx told.knows z.1.0 kn area ρ ρ' ε m
+            (under.0, under.1.1)) in
+        let whole : truncate w64 (operand ρ' x * units u) ≡ operand ρ' x * units u =
+          mod-eq_of_lt (units_small u (operand ρ' x) small) in
+        (small,
+          rw
+            (same, made, is_y, is, units_word u (operand ρ' x) (omega (small, bits_small u)), whole)
+            refl))
+
+-- a count that is whole in each lane is also the count that a shift at that width reads
+pub Spread-whole : (w : Walk) (u : Width) (a : Operand) (x : Option Operand)
+    → SpreadWhole w u a x
+    → SpreadIs w u a x
+Spread-whole w u a Option.none h = tt
+Spread-whole w u a (Option.some c) h = (h.0,
+    λ fs sc told pre area ρ ρ' ε m under j few.
+      let e = h.1 fs sc told pre area ρ ρ' ε m under in
+      rw (e.1, lane_of_units u (operand ρ' c) j e.0 few) refl)
+
+-- ---- the shift by the count, cut to the width
+abbrev vector_line : Line → VectorOp → Operand → Line
+vector_line l v o = record { op = LaneOp.Vector v; w = l.w; lhs = l.lhs; rhs = o }
+
+abbrev vector_word : Line → VectorOp → (Regs → ℕ) → Word
+vector_word l v f area ρ m =
+    some (result m.space.floats (LaneOp.Vector v) l.w (operand ρ l.lhs) (f ρ))
+
+pub count_cut : (u : Width) (n : ℕ)
+    → (at Size.S64 BinOp.And n (bits (width u) - 1) ≡ n % bits (width u))
+      × (n % bits (width u) < bits (width u))
+      × (bits (width u) - 1 < 2 ^ 64)
+count_cut Width.W8 n = (and_low Size.S64 n 3 omega, omega, omega)
+count_cut Width.W16 n = (and_low Size.S64 n 4 omega, omega, omega)
+count_cut Width.W32 n = (and_low Size.S64 n 5 omega, omega, omega)
+count_cut Width.W64 n = (and_low Size.S64 n 6 omega, omega, omega)
+
+-- a shift by lane whose lanes all hold one number is the shift by that number
+pub Valued-whole : (w w₂ w₃ : Walk) (dst : Reg) (l : Line) (by v : VectorOp) (c o r : Operand)
+    → l.op ≡ LaneOp.Vector by
+    → ShiftFor by (Option.some v)
+    → SpreadWhole w l.w l.rhs (Option.some c)
+    → HeldIn w w₂ Dest.Fresh c o
+    → Valued w₂ w₃ (Dest.Reg dst) (Both l.lhs o) (lanes_word (vector_line l v o)) r
+    → Valued w w₃ (Dest.Reg dst) (Both l.lhs l.rhs) (lanes_word l) r
+Valued-whole w w₂ w₃ dst l by v c o r is same spread held V =
+    let x = l.lhs in
+    let y = l.rhs in
+    let dest = Dest.Reg dst in
+    let f = λ (ρ : Regs). operand ρ c in
+    let inner =
+      Valued-then w w₂ w₃ dest (Holding c) (Both x o) (Both x c) (operand_word c)
+        (lanes_word (vector_line l v o)) (vector_word l v f) o r held.valued V
+        λ fs sc told pre. (pre.1,
+          λ g. ((Has-more sc _ (widen-Inside sc g.lines) x pre.0, g.result),
+            λ area ρ ρ' ε m under z e.
+              (_, refl, λ τ agrees at facts. rw (Agrees-Has sc ρ' τ x pre.0 agrees, at) e))) in
+    Valued-by w w₃ dest (Both x c) (Both x y) (vector_word l v f) (lanes_word l) r inner
+      λ fs sc told pre. ((pre.0, spread.0.1 fs sc told pre.1),
+        λ area ρ ρ' ε m under z e.
+          let φ = m.space.floats in
+          let whole = spread.1 fs sc told pre.1 area ρ ρ' ε m under in
+          let wide = bits_small l.w in
+          let number = same φ l.w (operand ρ' x) (operand ρ' c) (omega (whole.0, wide)) whole.0 in
+          let given = some-injective _ _ (rw (is, whole.1) at e) in ap some (sym number ∙ given))

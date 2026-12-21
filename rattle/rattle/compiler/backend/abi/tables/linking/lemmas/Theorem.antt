@@ -1,0 +1,535 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the linker does is enough for the runtime.
+
+from Prim use grind_qf, omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.table_linking.specs.Codes use
+    IsLoadedAt, Target, a_descriptor, a_recipe, a_static, a_thunk, address_for, id_of, symbol_for
+from Rattle.table_linking.specs.Loaded use
+    LinksTables, Loaded, Loads, constant_at, constant_in, covers, executable_of, globals_at,
+    owner_of, scalar_address, scalar_at, symbol_at, text_only, type_at, unit_of
+from Rattle.table_linking.specs.Objects use
+    Choices, Defines, HoldsGlobals, HoldsRecipe, HoldsTables, IsKnown, is_scope
+from RattleDenotation.Context use gives
+from RattleDenotation.Coroutine use inside
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Types use a_const, instance_of, no_args, scalar
+from RattleLists.Cases use both_true, none_or_some, not_none, same_found, same_some
+from RattleLists.Elements use is_below
+from RattleTables.Encoding use
+    HasPiece, HasRecipe, HasUnit, IsConstantAt, IsConstantTable, IsLinked, are_globals,
+    is_plain_function, is_plain_type, is_scalar, is_zero, past
+from RattleTables.Executable use Executable, number_at
+from RattleTables.Format use
+    argument_count_unit, code_slot, first_address, plain_kind, scalar_words, scope_kind, table_unit,
+    zero_const
+from RattleTables.Recipe use
+    IsRecipeOf, Recipe, for_code, for_impl, for_type, kind_of, of_code, of_impl, of_type
+from RattleTables.Steps use scalars
+from RattleTables.Table use
+    IsIn, Item, Table, function_item, scope_item, slot_at, startup_item, type_item, value_table,
+    word_at
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+when_true : {test : Bool} {A : Type 0} (a : A) → test ≡ true → only_if test a ≡ some a
+when_true a passes = λ i. only_if (passes i) a
+
+has_argument_count : (executable : Executable) (address : ℕ) (it : Recipe)
+    → HasRecipe executable address it
+    → HasUnit executable (past address argument_count_unit) it.argument_count
+has_argument_count executable address it = by_contents it.contents
+  where
+    by_contents : (contents : _)
+        → HasRecipe executable address (record it { contents = contents })
+        → HasUnit executable (past address argument_count_unit) it.argument_count
+    by_contents (of_code _ _ _) has = (has.header.1).0
+    by_contents (of_impl _ _ _) has = (has.header.1).0
+    by_contents (of_type _ _ _) has = (has.header.1).0
+
+says_if_scope : {executable : Executable} {item : Item} {it : Recipe} (address : ℕ)
+    → IsRecipeOf executable item it
+    → HasRecipe executable address it
+    → (kind : ℕ) × HasUnit executable address kind × (is_scope item ≡ eqb kind scope_kind)
+says_if_scope _ (for_type _ _ _) has = (_, has.header.0, refl)
+says_if_scope _ (for_impl _ _ _) has = (_, has.header.0, refl)
+says_if_scope {executable} {item} _ (for_code needs _ _ _) has = (_, has.header.0, by_item item)
+  where
+    is_no_scope : (test : Bool) → false ≡ eqb (cond test plain_kind 0) scope_kind
+    is_no_scope true = refl
+    is_no_scope false = refl
+
+    by_item : (one : Item) → is_scope one ≡ eqb (kind_of executable one needs) scope_kind
+    by_item (scope_item _) = refl
+    by_item _ = is_no_scope (eqb needs.generics.parameter_count 0)
+
+abbrev IsShared : Symbol → Type 0
+IsShared (Symbol.ThreadLocal _) = ⊥
+IsShared _ = Unit
+
+mod _ (it : Loaded) (choices : Choices) where
+  abbrev bare : Executable
+  bare = text_only it.program it.linked choices
+
+  -- ## Each constant table is found by the definition that it lies in
+
+  abbrev Has : Symbol → Contents → (address : ℕ) → Type 0
+  Has symbol contents address =
+      it.linked.address symbol ≤ address
+      × address / 16 * 16 < it.linked.address symbol + size_of contents
+
+  abbrev Finds : List Definition → (address : ℕ) → Type 0
+  Finds all address =
+      (found : Definition) × IsIn found all
+      × (covers it.program it.linked choices found address ≡ true)
+      × (symbol_at it.program it.linked choices all address ≡ some (symbol_of found))
+
+  finds_one : (all : List Definition) (own : Definition) (address : ℕ)
+      → IsIn own all
+      → covers it.program it.linked choices own address ≡ true
+      → Finds all address
+  finds_one [] _ _ listed _ = absurd listed
+  finds_one (first ∷ rest) own address listed inside =
+      by_test (λ later. finds_one rest own address later inside)
+        (covers it.program it.linked choices first address) refl
+    where
+      by_test :
+          (IsIn own rest → Finds rest address)
+          → (test : Bool) → covers it.program it.linked choices first address ≡ test
+          → (found : Definition) × IsIn found (first ∷ rest)
+            × (covers it.program it.linked choices found address ≡ true)
+            × (cond test
+                  (some (symbol_of first))
+                  (symbol_at it.program it.linked choices rest address)
+                ≡ some (symbol_of found))
+      by_test _ true passes = (first, inl refl, passes, refl)
+      by_test search false fails = elim listed [
+        | inl same ↦ absurd (
+            cc only
+              (fails, inside, ap (λ one. covers it.program it.linked choices one address) same))
+        | inr later ↦
+            let (found, is_listed, has, is_found) = search later in
+            (found, inr is_listed, has, is_found)
+      ]
+
+  mod _ (definitions : List Definition) (holds : HoldsTables it.program choices definitions)
+      (loads : Loads it choices definitions) where
+    abbrev whole : Executable
+    whole = executable_of it choices definitions
+
+    from_text : (size address n : ℕ)
+        → number_at bare size address ≡ some n
+        → number_at whole size address ≡ some n
+    unfolding bind
+    from_text zero _ _ found = found
+    from_text (suc size) address n found =
+        let join =
+          λ (first rest : Option ℕ). bind first λ low. bind rest λ high. some (low + 256 * high) in
+        elim (none_or_some (it.linked.text address)) [
+          | inl lacks ↦ absurd (not_none
+                (sym (ap (λ one. join one (number_at bare size (address + 1))) lacks) ∙ found))
+          | inr (low, has_low) ↦ elim (none_or_some (number_at bare size (address + 1))) [
+            | inl lacks ↦ absurd (not_none (sym (ap₂ join has_low lacks) ∙ found))
+            | inr (high, has_high) ↦
+                ap₂ join (loads.has_text address low has_low ∙ sym has_low)
+                  (from_text size (address + 1) high has_high ∙ sym has_high)
+                ∙ found
+          ]
+        ]
+
+    is_type_at : (address id : ℕ) (table : Table) (count position : Option ℕ)
+        → unit_of it.program it.linked choices id argument_count_unit ≡ count
+        → unit_of it.program it.linked choices id table_unit ≡ position
+        → type_at it.program it.linked choices address id count position ≡ some table
+        → IsConstantAt whole address table
+    is_type_at address id table (some zero) (some position) has_count has_position found =
+        let start = it.linked.address (Symbol.Recipe id) in
+        let (passes, same) =
+          only_if_found (choices.has_recipe (type_item id) && eqb address (past start position)) _
+            found in
+        let exists : choices.has_recipe (type_item id) ≡ true = grind_qf only passes in
+        subst (IsConstantAt whole address) same (
+          is_plain_type id start position (when_true start exists) (from_text 2 _ _ has_count)
+            (from_text 2 _ _ has_position) (grind_qf only passes))
+    is_type_at _ _ _ none _ _ _ found = absurd (cc only found)
+    is_type_at _ _ _ (some zero) none _ _ found = absurd (cc only found)
+    is_type_at _ _ _ (some (suc _)) _ _ _ found = absurd (cc only found)
+
+    is_built_in : (address index : ℕ) (table : Table) (test : Bool)
+        → eqb address (word_at bare.built_in_address zero_const) ≡ test
+        → cond test
+            (some (value_table (a_const 0)))
+            (scalar_at it.program it.linked choices address index)
+          ≡ some table
+        → IsConstantAt whole address table
+    unfolding bind
+    is_built_in address _ table true passes found =
+        subst (IsConstantAt whole address) (same_some found) (is_zero (grind_qf only passes))
+    is_built_in address index table false _ found = by_scalar (get_elem? scalars index) refl found
+      where
+        by_scalar : (own : Option _)
+            → get_elem? scalars index ≡ own
+            → bind own (λ ty.
+              only_if
+                (eqb address (scalar_address it.program it.linked choices index))
+                (value_table (scalar ty)))
+              ≡ some table
+            → IsConstantAt whole address table
+        by_scalar none _ gives = absurd (cc only gives)
+        by_scalar (some ty) listed gives =
+            let (passes, same) =
+              only_if_found (eqb address (scalar_address it.program it.linked choices index)) _
+                gives in
+            subst (IsConstantAt whole address) same
+              (is_scalar index ty listed (grind_qf only passes))
+
+    is_constant_in : (address : ℕ) (table : Table) (symbol : Symbol)
+        → constant_in it.program it.linked choices address symbol ≡ some table
+        → IsConstantAt whole address table
+    is_constant_in address table (Symbol.Recipe id) found =
+        is_type_at address id table _ _ refl refl found
+    is_constant_in address _ (Symbol.Descriptors id) found =
+        let own = it.linked.address (Symbol.Descriptors id) + 8 in
+        let (passes, same) = only_if_found (choices.has_descriptor id && eqb address own) _ found in
+        let exists : choices.has_descriptor id ≡ true = grind_qf only passes in
+        let is_at : own ≡ address = grind_qf only passes in
+        subst (IsConstantAt whole address) same
+          (is_plain_function id (when_true own exists ∙ ap some is_at))
+    is_constant_in address _ (Symbol.Shortcut id) found =
+        let item = owner_of it.program it.linked choices id in
+        let own = it.linked.address (Symbol.Shortcut (id_of item)) in
+        let (passes, same) = only_if_found (choices.has_globals item && eqb address own) _ found in
+        let (exists, test) = both_true (choices.has_globals item) (eqb address own) passes in
+        let is_at : own ≡ address = grind_qf only test in
+        subst (IsConstantAt whole address) same
+          (are_globals item (when_true own exists ∙ ap some is_at))
+    is_constant_in address table _ found =
+        is_built_in address ((address - bare.built_in_address) / (8 * scalar_words)) table _ refl
+          found
+
+    only_constants : (address : ℕ) (table : Table) (symbol : Option Symbol)
+        → bind symbol (constant_in it.program it.linked choices address) ≡ some table
+        → IsConstantAt whole address table
+    unfolding bind
+    only_constants _ _ none found = absurd (cc only found)
+    only_constants address table (some symbol) found = is_constant_in address table symbol found
+
+    is_aligned : {symbol : Symbol} {contents : Contents} ⦃is_shared : IsShared symbol⦄
+        → Defines definitions symbol contents
+        → it.linked.address symbol % 16 ≡ 0
+    is_aligned {symbol} {contents} ⦃is_shared⦄ own = elim (loads.are_aligned symbol contents own) [
+      | inl (_, is_local) ↦ absurd (subst IsShared is_local is_shared)
+      | inr aligned ↦ aligned
+    ]
+
+    lies_in : {symbol : Symbol} {contents : Contents} ⦃is_shared : IsShared symbol⦄ (address : ℕ)
+        → Defines definitions symbol contents
+        → Has symbol contents address
+        → whole.constant_at address ≡ constant_in it.program it.linked choices address symbol
+    unfolding bind constant_at
+    lies_in {symbol} {contents} ⦃is_shared⦄ address own is_near =
+        let line = address / 16 * 16 in
+        let inside : it.linked.address symbol ≤ line
+            × line < it.linked.address symbol + size_of contents =
+          omega only (is_near, is_aligned ⦃is_shared = is_shared⦄ own) in
+        let (found, is_listed, has, is_found) = finds_one definitions own.it line own.is_listed (
+          grind_qf only
+            (inside, ap it.linked.address own.has_symbol, ap size_of own.has_contents)) in
+        let other : Defines definitions (symbol_of found) found.contents = record {
+          it = found;
+          is_listed = is_listed;
+          has_symbol = refl;
+          has_contents = refl;
+        } in
+        elim (loads.are_apart _ _ _ _ other own) [
+          | inl same ↦
+              ap (λ one. bind one (constant_in it.program it.linked choices address))
+                (is_found ∙ ap some same)
+          | inr apart ↦ absurd (grind_qf only (apart, has, inside))
+        ]
+
+    is_defined : (target : Target)
+        → IsKnown choices target
+        → address_for whole target ≡ some (it.linked.address (symbol_for target))
+    unfolding bind
+    is_defined (a_recipe _) known = when_true _ known
+    is_defined (a_thunk _) known = when_true _ known
+    is_defined (a_descriptor id) known =
+        let start = it.linked.address (Symbol.Descriptors id) in
+        let same : start + 8 - 8 ≡ start = omega in
+        ap (λ one. bind one λ own. some (own - 8)) (when_true (start + 8) known) ∙ ap some same
+    is_defined (a_static _) _ = refl
+
+    is_loaded : (item : Item) (own : HoldsRecipe it.program choices definitions item)
+        → IsLoadedAt whole (it.linked.address (Symbol.Recipe (id_of item))) own.code own.targets
+    is_loaded _ own = record {
+      linked = it.linked;
+      is_loaded = loads.code _ _ own.is_defined;
+      reads_text = λ address n text _.
+          let same : address ≡ address + 0 = omega in
+          loads.has_text address n (ap it.linked.text same ∙ text.byte 0 omega);
+      are_defined = λ target listed. is_defined target (own.is_closed target listed);
+    }
+
+    is_in_text : (item : Item) (own : HoldsRecipe it.program choices definitions item)
+        → IsLoadedAt bare (it.linked.address (Symbol.Recipe (id_of item))) own.code own.targets
+    is_in_text _ own = record {
+      linked = it.linked;
+      is_loaded = loads.code _ _ own.is_defined;
+      reads_text = λ address _ text _.
+          let same : address ≡ address + 0 = omega in ap it.linked.text same ∙ text.byte 0 omega;
+      are_defined =
+          λ target listed. same_address target ∙ is_defined target (own.is_closed target listed);
+    }
+      where
+        same_address : (target : Target) → address_for bare target ≡ address_for whole target
+        same_address (a_recipe _) = refl
+        same_address (a_thunk _) = refl
+        same_address (a_descriptor _) = refl
+        same_address (a_static _) = refl
+
+    ids_differ : (a b : Item)
+        → choices.has_recipe a ≡ true
+        → choices.has_recipe b ≡ true
+        → id_of a ≡ id_of b
+        → a ≡ b
+    ids_differ a b has_a has_b same =
+        let kind = λ (item : Item) (own : HoldsRecipe it.program choices definitions item).
+          says_if_scope _ (own.is_right whole refl refl refl)
+            (own.encodes.has_recipe whole _ (is_loaded item own)) in
+        let x = kind a (holds.recipe a has_a) in
+        let y = kind b (holds.recipe b has_b) in
+        let agree =
+          same_found x.1
+            (ap (λ id. number_at whole 2 (it.linked.address (Symbol.Recipe id))) same ∙ y.1) in
+        holds.ids_differ a b has_a has_b (x.2 ∙ ap (λ n. eqb n scope_kind) agree ∙ sym y.2) same
+
+    is_owner : (item : Item) (test : Bool)
+        → choices.has_globals item ≡ true
+        → (item ≡ function_item (id_of item)) ⊎ (item ≡ startup_item (id_of item))
+        → choices.has_globals (function_item (id_of item)) ≡ test
+        → cond test (function_item (id_of item)) (startup_item (id_of item)) ≡ item
+    is_owner item true has _ also =
+        ids_differ _ _ (holds.globals _ also) (holds.globals item has) refl
+    is_owner _ false has (inl same) lacks =
+        absurd (cc only (has, lacks, ap choices.has_globals same))
+    is_owner _ false _ (inr same) _ = sym same
+
+    all_constants : (address : ℕ) (table : Table)
+        → IsConstantAt whole address table
+        → whole.constant_at address ≡ some table
+    unfolding bind
+    all_constants address _ (is_scalar index ty listed is_at) =
+        let (_, own, size) = loads.built_in in
+        let few = is_below scalars index listed in
+        let differs : eqb address (word_at bare.built_in_address zero_const) ≡ false =
+          grind_qf only (is_at, few) in
+        let same : (address - bare.built_in_address) / (8 * scalar_words) ≡ index =
+          omega only is_at in
+        let test : eqb address (scalar_address it.program it.linked choices index) ≡ true =
+          grind_qf only is_at in
+        lies_in address own (omega only (is_at, few, size))
+        ∙ (λ i.
+            cond (differs i) (some (value_table (a_const 0)))
+              (scalar_at it.program it.linked choices address (same i)))
+        ∙ λ i. bind (listed i) λ one. only_if (test i) (value_table (scalar one))
+    all_constants address _ (is_zero is_at) =
+        let (_, own, size) = loads.built_in in
+        let test : eqb address (word_at bare.built_in_address zero_const) ≡ true =
+          grind_qf only is_at in
+        lies_in address own (omega only (is_at, size)) ∙ λ i.
+        cond (test i) (some (value_table (a_const 0))) (
+          scalar_at it.program it.linked choices address
+            ((address - bare.built_in_address) / (8 * scalar_words)))
+    all_constants address _ (is_plain_type id recipe position found has_count has_position is_at) =
+        let start = it.linked.address (Symbol.Recipe id) in
+        let (exists, same) = only_if_found (choices.has_recipe (type_item id)) _ found in
+        let own = holds.recipe (type_item id) exists in
+        let loaded = is_in_text (type_item id) own in
+        let unit = λ (index base : ℕ). number_at whole 2 (past base index) in
+        let count =
+          has_argument_count bare start own.recipe (own.encodes.has_recipe bare start loaded) in
+        let is_plain : own.recipe.argument_count ≡ 0 =
+          same_found (from_text 2 _ _ count) (ap (unit argument_count_unit) same ∙ has_count) in
+        let (other, has_other, _, (_, _, inside)) =
+          own.encodes.has_table id bare start refl is_plain refl loaded in
+        let agree : other ≡ position =
+          same_found (from_text 2 _ _ has_other) (ap (unit table_unit) same ∙ has_position) in
+        let test : choices.has_recipe (type_item id) && eqb address (past start other) ≡ true =
+          grind_qf only (exists, is_at, same, agree) in
+        lies_in address own.is_defined (omega only (is_at, same, agree, inside))
+        ∙ ap₂ (type_at it.program it.linked choices address id) (count ∙ ap some is_plain) has_other
+        ∙ when_true _ test
+    all_constants address _ (is_plain_function id found) =
+        let (exists, same) = only_if_found (choices.has_descriptor id) _ found in
+        let (_, own, size) = loads.descriptor id exists in
+        let test : choices.has_descriptor id
+              && eqb address (it.linked.address (Symbol.Descriptors id) + 8)
+            ≡ true =
+          grind_qf only (exists, same) in
+        lies_in address own (omega only (same, size, is_aligned own)) ∙ when_true _ test
+    all_constants address _ (are_globals item found) =
+        let (exists, same) = only_if_found (choices.has_globals item) _ found in
+        let own = (holds.recipe item (holds.globals item exists)).has_globals exists in
+        let test : choices.has_globals item
+              && eqb address (it.linked.address (Symbol.Shortcut (id_of item)))
+            ≡ true =
+          grind_qf only (exists, same) in
+        lies_in address own.is_defined (omega only (same, own.has_slots))
+        ∙ ap (globals_at it.program it.linked choices address)
+            (is_owner item _ exists own.is_code refl)
+        ∙ when_true _ test
+
+    -- ## The rest
+
+    abbrev recipe_if :
+        (item : Item) (test : Bool) → (test ≡ true → choices.has_recipe item ≡ true) → Recipe
+    recipe_if item true exists = (holds.recipe item (exists refl)).recipe
+    recipe_if _ false _ = record {
+      argument_count = 0;
+      word_count = 0;
+      contents = of_code 0 none none;
+    }
+
+    abbrev recipe_for : Item → Recipe
+    recipe_for item = recipe_if item (choices.has_recipe item) λ exists. exists
+
+    by_holding : (item : Item) (P : Recipe → Type 0)
+        → ((own : HoldsRecipe it.program choices definitions item) → P own.recipe)
+        → choices.has_recipe item ≡ true
+        → P (recipe_for item)
+    by_holding item P each = by_test (choices.has_recipe item) λ exists. exists
+      where
+        by_test : (test : Bool) (exists : test ≡ true → choices.has_recipe item ≡ true)
+            → test ≡ true
+            → P (recipe_if item test exists)
+        by_test true exists _ = each (holds.recipe item (exists refl))
+        by_test false _ passes = absurd (cc only passes)
+
+    globals_of : (item : Item)
+        → choices.has_globals item ≡ true
+        → HoldsGlobals it.program choices definitions item (recipe_for item).word_count
+    globals_of item has =
+        by_holding item
+          (λ recipe. HoldsGlobals it.program choices definitions item recipe.word_count)
+          (λ own. own.has_globals has) (holds.globals item has)
+
+    symbol_fits : (symbol : Symbol)
+        → first_address ≤ it.linked.address symbol × it.linked.address symbol < 2 ^ 47
+    symbol_fits symbol =
+        omega only (it.linked.has_symbol symbol, it.linked.in_user_space, loads.is_mapped)
+
+    has_plain_kind : (item : Item) (word_count : ℕ)
+        → HoldsGlobals it.program choices definitions item word_count
+        → bind (choices.needs item) (λ own. some (kind_of whole item own)) ≡ some plain_kind
+    unfolding bind
+    has_plain_kind item _ own =
+        ap (λ found. bind found λ needs. some (kind_of whole item needs)) own.has_needs
+        ∙ elim own.is_code [
+          | inl same ↦ ap (λ one. some (kind_of whole one own.needs)) same ∙ λ i.
+              some (cond (eqb (own.is_plain i) 0) plain_kind 0)
+          | inr same ↦ ap (λ one. some (kind_of whole one own.needs)) same ∙ λ i.
+              some (cond (eqb (own.is_plain i) 0) plain_kind 0)
+        ]
+
+    is_linked : IsLinked whole
+    unfolding constant_at
+    is_linked =
+        let built_in = loads.built_in_words in
+        record {
+          is_placed = loads.is_placed;
+          cache_fits = loads.cache_fits;
+          depth_fits = loads.depth_fits;
+          overflow_fits = symbol_fits _;
+          targets_fit = λ id address. elim [
+            | inl found ↦
+                omega only
+                  ((only_if_found (choices.has_thunk id) _ found).1, symbol_fits (Symbol.Thunk id))
+            | inr found ↦ omega only (same_some found, symbol_fits (Symbol.Static id))
+          ];
+          only_code = holds.only_code;
+          recipe_of = recipe_for;
+          has_recipe = λ item address found.
+              let (exists, same) = only_if_found (choices.has_recipe item) _ found in
+              by_holding item
+                (λ recipe. IsRecipeOf whole item recipe × HasRecipe whole address recipe)
+                (λ own. (own.is_right whole refl refl refl,
+                  subst (λ base. HasRecipe whole base own.recipe) same
+                    (own.encodes.has_recipe whole _ (is_loaded item own))))
+                exists;
+          recipes_differ = λ a b address first second.
+              let (has_a, at_a) = only_if_found (choices.has_recipe a) _ first in
+              let (has_b, at_b) = only_if_found (choices.has_recipe b) _ second in
+              let x = holds.recipe a has_a in
+              let y = holds.recipe b has_b in
+              elim (loads.are_apart _ _ _ _ x.is_defined y.is_defined) [
+                | inl same ↦ ids_differ a b has_a has_b (cc only same)
+                | inr apart ↦
+                    absurd
+                      (omega only (apart, at_a, at_b, x.encodes.has_bytes, y.encodes.has_bytes))
+              ];
+          has_table = λ id address found.
+              let (exists, same) = only_if_found (choices.has_recipe (type_item id)) _ found in
+              by_holding (type_item id)
+                (λ recipe.
+                  recipe.argument_count ≡ 0
+                  → HasPiece whole address table_unit λ table.
+                    IsConstantTable whole table (instance_of id no_args)
+                    × address ≤ table
+                    × (number_at whole 8 (word_at table 1) ≡ some (table - address)))
+                (λ own is_plain.
+                  let (position, has, positive, (table, back, _)) =
+                    own.encodes.has_table id whole address refl is_plain refl (
+                      subst (λ base. IsLoadedAt whole base own.code own.targets) same
+                        (is_loaded (type_item id) own)) in
+                  (position, has, positive, (table, omega, back)))
+                exists;
+          has_scalar = built_in.has_scalar;
+          has_zero = built_in.has_zero;
+          has_descriptor = λ id address found.
+              let (exists, same) = only_if_found (choices.has_descriptor id) _ found in
+              let (code, is_low) = loads.descriptor_words id exists in
+              let is_first : slot_at address code_slot ≡ it.linked.address (Symbol.Descriptors id) =
+                omega only same in
+              (_, when_true _ (holds.descriptor id exists), ap (number_at whole 8) is_first ∙ code,
+                omega only (same, is_low));
+          all_constants = all_constants;
+          only_constants = λ address table.
+              only_constants address table
+                (symbol_at it.program it.linked choices definitions (address / 16 * 16));
+          has_no_layout = built_in.has_no_layout;
+          has_power = built_in.has_power;
+          globals_fit = λ item address found.
+              let (exists, same) = only_if_found (choices.has_globals item) _ found in
+              let own = globals_of item exists in
+              let fits = loads.words _ _ own.is_defined in
+              (ap is_some (
+                  when_true (it.linked.address (Symbol.Recipe (id_of item)))
+                    (holds.globals item exists)),
+                has_plain_kind item _ own, own.has_slots, omega only (same, fits),
+                omega only (same, fits), omega only (same, fits));
+          globals_differ = λ a b _ _ first second meet.
+              let (has_a, at_a) = only_if_found (choices.has_globals a) _ first in
+              let (has_b, at_b) = only_if_found (choices.has_globals b) _ second in
+              elim (loads.are_apart _ _ _ _ (globals_of a has_a).is_defined
+                (globals_of b has_b).is_defined) [
+                  | inl same ↦
+                      ids_differ a b (holds.globals a has_a) (holds.globals b has_b) (cc only same)
+                  | inr apart ↦ absurd (grind_qf only (apart, at_a, at_b, meet))
+                ];
+        }
+
+pub links_tables : LinksTables
+links_tables = is_linked

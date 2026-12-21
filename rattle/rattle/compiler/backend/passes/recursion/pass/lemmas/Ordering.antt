@@ -1,0 +1,366 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of `schedule` keeps its moves on the way to passing the arguments.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.recursion.specs.Lemmas.Passing use holds_each, passed_at
+from Rattle.recursion.specs.Lemmas.Scheduling use
+    IsAwaited, IsPending, IsScheduling, Scheduling, argument, move_at
+from Rattle.recursion.specs.Moving use
+    GathersInVariable, IsRead, Move, PassArguments, ReadsInstead, passes
+from Rattle.recursion.specs.Views use Describes, maybe_join, move_of
+from Rattle.recursion.types use owed-Join as Join, plan-Header as Header
+from RattleDenotation.Expressions use holds_of
+use RattleLanguage.Syntax
+from RattleLemmas.Proofs.Tests use
+    eq_of_eqb, eqb_of_eq, le_of_not-ltb, lt_of_ltb, ne_of_not-eqb, not-eqb_of_ne
+from RattleLemmas.Quantifiers use All, SameBelow, ShiftedDown
+from RattleRecursion.Moves use Origins, is_passed_as, origin_of
+from RattleRecursion.Turning use is_gatherer
+from native.Bool use eqb, ltb
+from native.List use
+    drop, drop_of_length-le, get_elem?, get_elem?-eq-get_or, get_or, get_or_irrel, length,
+    length-append, take, take_of_length-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none as None, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev after : Origins → Move → Origins
+after origins it local = cond (eqb local it.0) (origin_of origins (operand_of it.1)) (origins local)
+
+at_target :
+    (origins : Origins) (it : Move) → after origins it it.0 ≡ origin_of origins (operand_of it.1)
+at_target origins it =
+    ap (λ test. cond test (origin_of origins (operand_of it.1)) (origins it.0))
+      (eqb_of_eq it.0 it.0 refl)
+
+elsewhere : (origins : Origins) (it : Move) (local : ℕ)
+    → ¬ (local ≡ it.0)
+    → after origins it local ≡ origins local
+elsewhere origins it local differs =
+    ap (λ test. cond test (origin_of origins (operand_of it.1)) (origins local))
+      (not-eqb_of_ne local it.0 differs)
+
+unread : (origins : Origins) (it : Move) (source : Operand)
+    → ¬ (source ≡ Operand.Copy it.0)
+    → origin_of (after origins it) (operand_of source) ≡ origin_of origins (operand_of source)
+unread origins it (Operand.Copy local) differs =
+    elsewhere origins it local λ same. differs (ap Operand.Copy same)
+unread _ _ (Operand.Constant _ _) _ = refl
+unread _ _ (Operand.WideConstant _ _) _ = refl
+
+by_test : {A : Type 0} (test : Bool) → (test ≡ true → A) → (test ≡ false → A) → A
+by_test true holds _ = holds refl
+by_test false _ fails = fails refl
+
+by_same : {A : Type 0} (a b : ℕ) → (a ≡ b → A) → (¬ (a ≡ b) → A) → A
+by_same a b same differs =
+    by_test (eqb a b) (λ p. same (eq_of_eqb a b p)) λ p. differs (ne_of_not-eqb a b p)
+
+still_awaited : (pending fewer : List Move) (index local : ℕ)
+    → index < length pending
+    → length fewer + 1 ≡ length pending
+    → SameBelow pending fewer index
+    → ShiftedDown pending fewer index
+    → ¬ ((move_at pending index).0 ≡ local)
+    → IsAwaited pending local
+    → IsAwaited fewer local
+still_awaited pending fewer index local within shorter below above differs (place, inside, target) =
+    by_test (ltb index place)
+      (λ p.
+        let later = lt_of_ltb index place p in
+        let next : place - 1 + 1 ≡ place = omega only later in
+        (place - 1, omega only (later, inside, shorter),
+          ap (λ (a : Move). a.0)
+              (above (place - 1) _ (omega only later) ∙ ap (move_at pending) next)
+            ∙ target))
+      λ p.
+        let other : ¬ (index ≡ place) =
+          λ same. differs (ap (λ i. (move_at pending i).0) same ∙ target) in
+        let earlier : place < index = omega only (le_of_not-ltb index place p, other) in
+        (place, omega only (earlier, within, shorter),
+          ap (λ (a : Move). a.0) (below place _ earlier) ∙ target)
+
+pub written_back : {A : Type 0} (count : ℕ) (old new : List A)
+    → count ≡ length old
+    → length new ≡ length old
+    → take count (new ++ drop (length new) old) ≡ new
+written_back count old new whole same =
+    ap (λ rest. take count (new ++ rest)) (drop_of_length-le old (omega only same))
+    ∙ ap (take count) (append-nil new)
+    ∙ take_of_length-le new {i = count} (omega only (whole, same))
+
+is_own_argument : (arguments : List Operand) (f : Syntax.Function) (parameter : ℕ)
+    → parameter < length arguments
+    → parameter < length f.parameters
+    → holds_of (get_elem? (Syntax.local_types f) parameter) (λ ty.
+      is_passed_as
+        (operand_of (get_or arguments parameter (Operand.Copy 0)))
+        ty
+        (map operand_of arguments)
+        f.parameters)
+      ≡ true
+is_own_argument arguments f parameter few also =
+    let ty = get_or (f.parameters ++ f.variables) parameter f.result in
+    let found : get_elem? (f.parameters ++ f.variables) parameter ≡ some ty =
+      get_elem?-eq-get_or (f.parameters ++ f.variables) f.result
+        (omega only (also, length-append f.parameters f.variables)) in
+    ap
+      (λ it. holds_of it λ ty.
+        is_passed_as (operand_of (get_or arguments parameter (Operand.Copy 0))) ty
+          (map operand_of arguments) f.parameters)
+      found
+    ∙ passed_at arguments f.parameters f.variables parameter (Operand.Copy 0) ty few also found
+
+mod _ (header : Header) (join : Option Join) (arguments : List Operand) where
+  -- The moves for the first `count` parameters are listed.
+  pub record IsListing (count : ℕ) (pending : List Move) : Type 0 where
+    pub each : All (IsPending header join arguments Syntax.copy) pending
+    pub others : (parameter : ℕ)
+        → parameter < count
+        → IsAwaited pending parameter
+          ⊎ (Syntax.copy parameter ≡ argument header join arguments parameter)
+
+  -- The spare variable holds what the parameter does.
+  abbrev pub Saved : (parameter spare : ℕ) (pending moves : List Move) → Type 0
+  Saved parameter spare pending moves =
+      (origins : Origins) × IsScheduling header join arguments origins pending moves
+      × (origins spare ≡ origins parameter)
+      × (header.parameter_count ≤ spare)
+
+  -- What the theory asks of one move.
+  abbrev IsAllowed : Origins → Move → Type 0
+  IsAllowed origins it =
+      (not (is_gatherer (maybe_join join) it.0) ≡ true)
+      × ((f : Syntax.Function)
+          → Describes header f
+          → holds_of (get_elem? (Syntax.local_types f) it.0) (λ ty.
+            is_passed_as (origin_of origins (operand_of it.1)) ty (map operand_of arguments)
+              f.parameters)
+            ≡ true)
+
+is_no_gatherer : (header : Header) (join : Option Join) (local : ℕ)
+    → GathersInVariable header join
+    → local < header.parameter_count
+    → not (is_gatherer (maybe_join join) local) ≡ true
+is_no_gatherer _ None _ _ _ = refl
+is_no_gatherer _ (Some it) local gathers below =
+    ap not (not-eqb_of_ne local it.gatherer λ same. omega only (same, gathers, below))
+
+mod _ {header : Header} {join : Option Join} {arguments : List Operand} where
+  pub starts : {count : ℕ} {pending : List Move} (moves : List Move)
+      → IsListing header join arguments count pending
+      → header.parameter_count ≤ count
+      → moves ≡ []
+      → Scheduling header join arguments pending moves
+  starts moves it all empty = (Syntax.copy,
+      record {
+        each = it.each;
+        others = λ parameter below. it.others parameter (omega only (below, all));
+        so_far = λ f _ later h.
+            subst
+              (λ front.
+                passes header join arguments f Syntax.copy (map move_of front ++ later) ≡ true)
+              (sym empty) h;
+      })
+
+  pub is_parameter : {pending moves : List Move} (first : Move)
+      → Scheduling header join arguments pending moves
+      → 0 < length pending
+      → first ≡ get_or pending 0 first
+      → first.0 < header.parameter_count
+  is_parameter first (_, it) waiting found =
+      subst (λ (a : Move). a.0 < header.parameter_count) (sym found)
+        (it.each 0 first waiting).target
+
+  pub finishes : {pending moves : List Move}
+      → Scheduling header join arguments pending moves
+      → length arguments ≡ header.parameter_count
+      → length pending ≡ 0
+      → PassArguments header join arguments moves
+  finishes {moves} (origins, it) counted empty f describes =
+      subst (λ list. passes header join arguments f Syntax.copy list ≡ true)
+        (append-nil (map move_of moves))
+        (it.so_far f describes [] (
+          holds_each origins 0 arguments f.parameters (Operand.Copy 0)
+            (counted ∙ describes.parameters)
+            λ index within.
+              ap origins (native.Nat.zero-add index)
+              ∙ elim (it.others index (omega only (within, counted))) [
+                | inl (_, never, _) ↦ absurd (omega only (never, empty))
+                | inr holds ↦ holds
+              ]))
+
+  mod _ {origins : Origins} {pending moves : List Move}
+      (it : IsScheduling header join arguments origins pending moves) (made : Move) where
+    stay_pending :
+        ¬ IsRead pending made.0
+        → (index : ℕ) (default : Move) → index < length pending
+        → IsPending header join arguments (after origins made) (get_or pending index default)
+    stay_pending is_unread index default within =
+        let old = it.each index default within in
+        let differs : ¬ ((get_or pending index default).1 ≡ Operand.Copy made.0) = λ same.
+          is_unread (index, get_or pending index default, within,
+            get_or_irrel pending _ default {n = index} within, same) in
+        record {
+          target = old.target;
+          source = unread origins made _ differs ∙ old.source;
+          unwritten = λ local reads below.
+              elsewhere origins made local (λ same. differs (reads ∙ ap Operand.Copy same))
+              ∙ old.unwritten local reads below;
+        }
+
+    pass_further : (more : List Move)
+        → more ≡ moves ++ made ∷ []
+        → IsAllowed header join arguments origins made
+        → (f : Syntax.Function) → Describes header f
+        → (later : List RattleRecursion.Moves.Move)
+        → passes header join arguments f (after origins made) later ≡ true
+        → passes header join arguments f Syntax.copy (map move_of more ++ later) ≡ true
+    pass_further more pushed (may, typed) f describes later h =
+        subst (λ list. passes header join arguments f Syntax.copy list ≡ true)
+          (sym (
+            ap (λ list. list ++ later)
+              (ap (map move_of) pushed ∙ std.List.map-append move_of moves [ made ])
+            ∙ append_assoc (map move_of moves) [ move_of made ] later))
+          (it.so_far f describes (move_of made ∷ later) λ i. may i && (typed f describes i && h i))
+
+  -- A move that no other waits for is made.
+  pub made : {pending moves : List Move} (index : ℕ) (move : Move) (fewer more : List Move)
+      → Scheduling header join arguments pending moves
+      → length arguments ≡ header.parameter_count
+      → GathersInVariable header join
+      → index < length pending
+      → ¬ IsRead pending move.0
+      → move ≡ get_or pending index move
+      → length fewer + 1 ≡ length pending
+      → SameBelow pending fewer index
+      → ShiftedDown pending fewer index
+      → more ≡ moves ++ move ∷ []
+      → Scheduling header join arguments fewer more
+  made {pending} index move fewer more (origins, it) counted gathers within is_unread found shorter
+        below above pushed =
+      let here : move_at pending index ≡ move =
+        get_or_irrel pending _ move {n = index} within ∙ sym found in
+      let old = subst (IsPending header join arguments origins) here (it.each index _ within) in
+      let stay = stay_pending it move is_unread in
+      let Stays = IsPending header join arguments (after origins move) in
+      (after origins move,
+        record {
+          each = λ other default p.
+              by_test (ltb other index)
+                (λ q.
+                  subst Stays (sym (below other default (lt_of_ltb other index q)))
+                    (stay other default (omega only (p, shorter))))
+                λ q.
+                  subst Stays (sym (above other default (le_of_not-ltb other index q)))
+                    (stay (other + 1) default (omega only (p, shorter)));
+          others = λ local p.
+              by_same local move.0
+                (λ same. inr (
+                  ap (after origins move) same
+                  ∙ at_target origins move
+                  ∙ old.source
+                  ∙ ap (argument header join arguments) (sym same)))
+                λ differs. elim (it.others local p) [
+                  | inl awaited ↦ inl (
+                      still_awaited pending fewer index local within shorter below above
+                        (λ same. differs (sym same ∙ ap (λ (a : Move). a.0) here)) awaited)
+                  | inr holds ↦ inr (elsewhere origins move local differs ∙ holds)
+                ];
+          so_far =
+              pass_further it move more pushed
+                (is_no_gatherer header join move.0 gathers old.target,
+                  λ f describes.
+                    ap
+                      (λ held.
+                        holds_of (get_elem? (Syntax.local_types f) move.0)
+                          λ ty. is_passed_as held ty (map operand_of arguments) f.parameters)
+                      old.source
+                    ∙ is_own_argument arguments f move.0 (omega only (old.target, counted))
+                        (omega only (old.target, describes.parameters)));
+        })
+
+  -- A parameter that a pending move reads is copied to a spare variable.
+  pub saved : {pending moves : List Move} (parameter spare : ℕ) (more : List Move)
+      → Scheduling header join arguments pending moves
+      → parameter < header.parameter_count
+      → IsRead pending parameter
+      → header.parameter_count ≤ spare
+      → is_gatherer (maybe_join join) spare ≡ false
+      → ¬ IsRead pending spare
+      → ((f : Syntax.Function)
+          → Describes header f
+          → holds_of (get_elem? (Syntax.local_types f) spare) (λ ty.
+            is_passed_as (Syntax.copy parameter) ty (map operand_of arguments) f.parameters)
+            ≡ true)
+      → more ≡ moves ++ (spare, Operand.Copy parameter) ∷ []
+      → Saved header join arguments parameter spare pending more
+  saved parameter spare more (origins, it) below (reader, entry, within, found, reads) beyond may
+        is_unread typed pushed =
+      let move : Move = (spare, Operand.Copy parameter) in
+      let first =
+        (it.each reader entry within).unwritten parameter (ap (λ (a : Move). a.1) found ∙ reads)
+          below in
+      let kept = λ (local : ℕ) (p : local < header.parameter_count).
+        elsewhere origins move local λ same. omega only (same, p, beyond) in
+      (after origins move,
+        record {
+          each = stay_pending it move is_unread;
+          others = λ local p. elim (it.others local p) [
+            | inl awaited ↦ inl awaited
+            | inr holds ↦ inr (kept local p ∙ holds)
+          ];
+          so_far = pass_further it move more pushed (ap not may,
+              λ f describes.
+                ap
+                  (λ held.
+                    holds_of (get_elem? (Syntax.local_types f) spare)
+                      λ ty. is_passed_as held ty (map operand_of arguments) f.parameters)
+                  first
+                ∙ typed f describes);
+        },
+        at_target origins move ∙ sym (kept parameter below), beyond)
+
+  -- Pending moves read the spare variable instead.
+  pub redirected : {pending moves : List Move} {parameter spare : ℕ} (new : List Move)
+      → Saved header join arguments parameter spare pending moves
+      → length new ≡ length pending
+      → ((index : ℕ) (default : Move)
+          → ReadsInstead parameter spare (get_or pending index default) (get_or new index default))
+      → Scheduling header join arguments new moves
+  redirected {pending} {parameter} {spare} new (origins, it, same, beyond) long instead =
+      let Stays = IsPending header join arguments origins in
+      let reads_spare =
+        λ (move : Move) (old : Stays move) (reads : move.1 ≡ Operand.Copy parameter).
+          let is_pending : Stays (move.0, Operand.Copy spare) = record {
+            target = old.target;
+            source = same ∙ ap (λ a. origin_of origins (operand_of a)) (sym reads) ∙ old.source;
+            unwritten = λ local is below.
+                let equal : spare ≡ local = cc only is in
+                absurd (omega only (equal, below, beyond));
+          } in
+          is_pending in
+      (origins,
+        record {
+          each = λ index default within.
+              let old = it.each index default (omega only (within, long)) in
+              elim (instead index default) [
+                | inl kept ↦ subst Stays (sym kept) old
+                | inr (reads, changed) ↦ subst Stays (sym changed) (reads_spare _ old reads)
+              ];
+          others = λ local p. elim (it.others local p) [
+            | inl (place, inside, target) ↦ inl (place, omega only (inside, long),
+                elim (instead place (0, Operand.Copy 0)) [
+                  | inl kept ↦ ap (λ (a : Move). a.0) kept ∙ target
+                  | inr (_, changed) ↦ ap (λ (a : Move). a.0) changed ∙ target
+                ])
+            | inr holds ↦ inr holds
+          ];
+          so_far = it.so_far;
+        })

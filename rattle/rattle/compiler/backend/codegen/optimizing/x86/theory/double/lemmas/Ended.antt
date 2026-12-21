@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A walk at the end of a block: the terminator of each function, and the block that it leads to.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.wide_low.specs.Graph use either, jcc, jmp, ret as back, table, trap
+from Rattle.wide_low.specs.Meaning use
+    State, any_flags, finish, goto, meaning, restored, state, step, word_in
+from Rattle.wide_run.specs.Calls use Calls
+from Rattle.wide_run.specs.Lemmas.Lagging use Goal
+from Rattle.wide_run.specs.Places use Places, Where, gpr, stack, vec
+from Rattle.wide_run.specs.Run use Act, AreBytes, Junk, Mem as Memory, go, ret, stuck
+from Rattle.wide_x64_low.specs.Low use Code, Graph, LowEnd, Regs, x64
+from Rattle.x64_double_theory.specs.Doubled use Doubled, Ends, Next
+from Rattle.x64_double_theory.specs.Doubled.Lines use Real
+from Rattle.x64_double_theory.specs.Doubled.Seats use Plan
+from Rattle.x64_double_theory.specs.Doubled.Views use View, start
+from Rattle.x64_double_theory.specs.Lemmas.AsIf use goes, returns
+from Rattle.x64_double_theory.specs.Lemmas.Blocks use
+    Sits, ends-seats, ends-sit, real-seat, sits-rel, start_env
+from Rattle.x64_double_theory.specs.Lemmas.Holds use Rel, Small, Tied
+from Rattle.x64_double_theory.specs.Lemmas.Numbers use Env
+from Rattle.x64_double_theory.specs.Lemmas.Parts use Every-element, map_same, small-two
+use Rattle.x64_double_theory.specs.Lemmas.Related as R
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use update
+from RattleLemmas.Options use IfSome
+from native.Bits use two-pow-pos
+from native.List use get_elem?
+from native.Nat use mod-lt
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use [], map
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (π : ℕ → Places) (G G' : Graph) (H : Doubled π G G') where
+  abbrev P : Plan
+  P = H.plan
+
+  mod _ (X : Calls) (Q : Goal (State x64)) (may_stop : Bool) where
+    abbrev Runs : State x64 → Memory → Type 0
+    Runs = R.Runs π G G' H X Q may_stop
+
+    abbrev Answers : Act (State x64) → Memory → Type 0 → Type 0
+    Answers = R.Answers π G G' H X Q may_stop
+
+    mod _ (old : ℕ → ℕ) (m : Memory) where
+      edge : (e : LowEnd) (ρ ρ' : Junk → Regs) (t : State x64) (l : Option ℕ)
+          → (meaning π G').act t m ≡ goto π G' ρ' old m l
+          → IfSome l (Next P π e)
+          → ((z : Junk) (b : ℕ) → Next P π e b → Sits P b (ρ z) (ρ' z))
+          → ((z : Junk) → Tied (ρ z) (ρ' z))
+          → ((z : Junk) → Small (ρ z))
+          → ((z : Junk) → Small (ρ' z))
+          → AreBytes m.at
+          → Answers (goto π G ρ old m l) m (Runs t m)
+      edge e ρ ρ' t none q d h k s s' a = tt
+      edge e ρ ρ' t (some b) q d h k s s' a = there (get_elem? G.blocks b) refl
+        where
+          there : (o : Option Code)
+              → get_elem? G.blocks b ≡ o
+              → Answers
+                  (elim o [ none ↦ stuck | some c ↦ go (λ z. state c (ρ z) old) m ])
+                  m
+                  (Runs t m)
+          there none found = tt
+          there (some c) found =
+              let (c', found', same, walk) = H.blocks b c found in
+              λ next.
+                goes (λ z. state c' (ρ' z) old) m (q ∙ rw (goto, found'))
+                  λ z. next z _ (
+                    inl (record {
+                      env = start_env (ρ z);
+                      view = start P b;
+                      walk = walk;
+                      ends = same;
+                      first = refl;
+                      rel = sits-rel P H.seated b (ρ z) (ρ' z) m (h z b d) (k z) (s z) (s' z) a;
+                    }))
+
+      abbrev pub Ended : LowEnd → Regs → Regs → Type 0
+      Ended e ρ ρ' = Answers (step π G [] e ρ old m) m (Runs (state ([], e) ρ' old) m)
+
+      pub ended : (e : LowEnd) {σ : View}
+          → Ends P π e σ
+          → (E : Env) (ρ ρ' : Regs) → Rel E σ ρ ρ' m
+          → Ended e ρ ρ'
+      unfolding step finish
+      ended (jmp b) {σ} d E ρ ρ' r =
+          edge (jmp b) (λ z. ρ) (λ z. ρ') _ (some b) refl refl
+            (λ z. ends-sit P E σ ρ ρ' m r π (jmp b) d) (λ z. r.tied) (λ z. r.small) (λ z. r.small')
+            r.bytes
+      ended (jcc c a b) {σ} d E ρ ρ' r =
+          let to : Option Bool → Option ℕ = λ o. o >>= λ t. some (cond t a b) in
+          let tests : x64.holds c ρ.gpr ρ.flags ≡ x64.holds c ρ'.gpr ρ'.flags =
+            ap (x64.holds c ρ.gpr) r.tied.flags in
+          edge (jcc c a b) (λ z. ρ) (λ z. ρ') (state ([], jcc c a b) ρ' old)
+            (to (x64.holds c ρ.gpr ρ.flags))
+            (ap (λ o. goto π G' (λ z. ρ') old m (to o)) (sym tests))
+            (which (x64.holds c ρ.gpr ρ.flags)) (λ z. ends-sit P E σ ρ ρ' m r π (jcc c a b) d)
+            (λ z. r.tied) (λ z. r.small) (λ z. r.small') r.bytes
+        where
+          which : (o : Option Bool) → IfSome (o >>= λ t. some (cond t a b)) (Next P π (jcc c a b))
+          which none = tt
+          which (some true) = inl refl
+          which (some false) = inr refl
+      ended (either c c' a b) {σ} d E ρ ρ' r =
+          let to : Option Bool → Option Bool → Option ℕ =
+            λ o o'. o >>= λ t. o' >>= λ u. some (cond (t || u) a b) in
+          let tests : x64.holds c ρ.gpr ρ.flags ≡ x64.holds c ρ'.gpr ρ'.flags =
+            ap (x64.holds c ρ.gpr) r.tied.flags in
+          let tests' : x64.holds c' ρ.gpr ρ.flags ≡ x64.holds c' ρ'.gpr ρ'.flags =
+            ap (x64.holds c' ρ.gpr) r.tied.flags in
+          edge (either c c' a b) (λ z. ρ) (λ z. ρ') (state ([], either c c' a b) ρ' old)
+            (to (x64.holds c ρ.gpr ρ.flags) (x64.holds c' ρ.gpr ρ.flags))
+            (ap₂ (λ o o'. goto π G' (λ z. ρ') old m (to o o')) (sym tests) (sym tests'))
+            (which (x64.holds c ρ.gpr ρ.flags) (x64.holds c' ρ.gpr ρ.flags))
+            (λ z. ends-sit P E σ ρ ρ' m r π (either c c' a b) d) (λ z. r.tied) (λ z. r.small)
+            (λ z. r.small') r.bytes
+        where
+          which : (o o' : Option Bool)
+              → IfSome
+                  (o >>= λ t. o' >>= λ u. some (cond (t || u) a b))
+                  (Next P π (either c c' a b))
+          which none o' = tt
+          which (some t) none = tt
+          which (some true) (some u) = inl refl
+          which (some false) (some true) = inl refl
+          which (some false) (some false) = inr refl
+      ended (table i x y ls) {σ} d E ρ ρ' r =
+          let after : Regs → Junk → Regs = λ ρ₀ z. record {
+            gpr = update (update ρ₀.gpr x (z 0 % 2 ^ 64)) y (z 1 % 2 ^ 64);
+            vec = ρ₀.vec;
+            high = ρ₀.high;
+            mask = ρ₀.mask;
+            flags = any_flags x64 z;
+            ins = ρ₀.ins;
+            outs = ρ₀.outs;
+          } in
+          let small : (ρ₀ : Regs) (z : Junk) → Small ρ₀ → Small (after ρ₀ z) = λ ρ₀ z s.
+            small-two ρ₀ x y (z 0 % 2 ^ 64) (z 1 % 2 ^ 64) (mod-lt _ (two-pow-pos 64))
+              (mod-lt _ (two-pow-pos 64)) (any_flags x64 z) s in
+          edge (table i x y ls) (after ρ) (after ρ') _ (get_elem? ls (ρ.gpr i))
+            (ap (λ n. goto π G' (after ρ') old m (get_elem? ls n))
+              (sym (ap (λ (f : ℕ → ℕ). f i) r.tied.gpr)))
+            (Every-element _ ls _ λ b q. q)
+            (λ z b n.
+              let S = ends-sit P E σ ρ ρ' m r π (table i x y ls) d b n in
+              record { seats = S.seats; facts = S.facts })
+            (λ z. record {
+              gpr =
+                  ap (λ (f : ℕ → ℕ). update (update f x (z 0 % 2 ^ 64)) y (z 1 % 2 ^ 64))
+                    r.tied.gpr;
+              flags = refl;
+              ins = r.tied.ins;
+              outs = r.tied.outs;
+            })
+            (λ z. small ρ z r.small) (λ z. small ρ' z r.small') r.bytes
+      ended back {σ} d E ρ ρ' r = answer (restored ρ.gpr old x64.saved) refl
+        where
+          same_word : (p : Where) → Real p → word_in ρ ρ.ins p ≡ word_in ρ' ρ'.ins p
+          same_word (gpr q) h = ap (λ (f : ℕ → ℕ). f q) r.tied.gpr
+          same_word (vec x) h =
+              let S = H.seated in
+              let below : x < P.old = omega S.real in
+              ap (λ (a : ℕ). a % 2 ^ 64)
+                (ends-seats P E σ ρ ρ' m r π back d x below (S.kept x h)
+                  ∙ real-seat P ρ' x (P.of x) (S.apart x below) h)
+          same_word (stack k) h = ap (λ (f : ℕ → ℕ). f k) r.tied.ins
+
+          answer : (b : Bool)
+              → restored ρ.gpr old x64.saved ≡ b
+              → Answers
+                  (cond b (ret (map (word_in ρ ρ.ins) (π G.id).results)) stuck)
+                  m
+                  (Runs (state ([], back) ρ' old) m)
+          answer false e = tt
+          answer true e =
+              let kept : restored ρ'.gpr old x64.saved ≡ true =
+                ap (λ (f : ℕ → ℕ). restored f old x64.saved) (sym r.tied.gpr) ∙ e in
+              let words =
+                map_same (word_in ρ ρ.ins) (word_in ρ' ρ'.ins) _
+                  λ p i. same_word p (H.results p i) in
+              let done : step π G' [] back ρ' old m ≡ ret (map (word_in ρ ρ.ins) (π G.id).results) =
+                rw (kept, H.id, words) in
+              returns _ done
+      ended trap d E ρ ρ' r = tt

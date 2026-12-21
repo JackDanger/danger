@@ -1,0 +1,310 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! One parameter's type: a written one, `self`, or the location that nobody writes.
+
+ghost { from Rattle.resolve.specs.Scopes use Declares, IsReady, items_of };
+ghost { from Rattle.resolve.specs.Terms use Adds, HasItem };
+ghost { from Rattle.types.specs.Ranges use Grows };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::collect::Declared;
+use crate::error::Outcome;
+use crate::headers::function::{is_in_drop, is_main, trait_behind};
+use crate::scope::{Scope, access_of};
+use crate::terms::are_same;
+use crate::{Definitions, Error, Feature, attributes};
+use base::{ItemId, Span};
+use syntax::{Function, Pattern, PatternKind};
+use types::location::{location_type, takes_location};
+use types::proved::Inference;
+use types::{Access, Head, Item, ItemKind, Items, LangItem, Lifetime, Receiver, Ty};
+
+/// `#[track_caller]` does nothing where something else fixes the signature. The library marks both a
+/// trait's method and each of its impls.
+fn is_tracked(definitions: &Definitions, entry: &Declared<'_>, written: Function<'_>) -> bool
+    requires { IfSome entry.now.home.owner (HasItem definitions.now.items) }
+{
+    let (item, all) = (entry.item, entry.item.attributes());
+    attributes::find(all, "track_caller").is_some()
+        && !(item.is_async() || item.is_unsafe() || item.is_asm())
+        && !(entry.foreign.is_some() || written.abi().is_some())
+        && !(is_main(definitions, entry) || attributes::find(all, "test").is_some())
+        && (definitions.is_library()
+            || trait_behind(definitions.items(), entry.home.owner).is_none())
+}
+
+/// Every later pass takes a last `Location` for the parameter that nobody writes.
+pub(super) fn check_last_parameter(item: &Item, written: Function<'_>) -> Outcome<()> {
+    let table = item.table();
+    if takes_location(item)
+        && let Some(ty) = item.ty()
+        && table.has(ty)
+        && table.children_at(ty).len().saturating_sub(1) == written.parameters().len()
+    {
+        return Err((written.name().span(), Error::LocationParameter));
+    }
+    Ok(())
+}
+
+pub(super) fn location_parameter(
+    scope: &Scope<'_>,
+    types: &mut Inference,
+    entry: &Declared<'_>,
+    written: Function<'_>,
+) -> Option<Ty>
+    requires ready { IsReady scope.now types.old }
+    requires owner { IfSome entry.now.home.owner (HasItem (items_of scope.now)) }
+    ensures keeps { Adds (items_of scope.now) types.old types.new }
+    ensures has { IfSome result (Has types.new.table) }
+{
+    if !is_tracked(scope.definitions(), entry, written) {
+        return None;
+    }
+    let item = scope.items().find_known(location_type())?;
+    if !matches!(item.kind(), ItemKind::Type(_)) || !item.generics().parameters().is_empty() {
+        return None;
+    }
+    Some(types.make(Head::Named(item.id()), &[], &[]))
+}
+
+/// `self_of` is the trait or the impl, if this parameter may be `self`.
+pub(super) fn parameter<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Parameter<'a>,
+    self_of: Option<ItemId>,
+) -> Outcome<(Ty, Option<Receiver>, Option<Lifetime>)>
+    requires ready { IsReady scope.old types.old }
+    requires owner { IfSome self_of (HasItem (items_of scope.old)) }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (λ it. Has types.new.table it.0) }
+{
+    match written {
+        syntax::Parameter::Receiver {
+            lifetime,
+            access,
+            name,
+        } => {
+            if scope.has_unsized_self && self_of.is_some() {
+                let plain = access_of(access).ok_or((name.span(), Error::Unsized))?;
+                let lifetime = scope.lifetime_or_elided(lifetime, name.span())?;
+                let wide = scope.reference_to_self(types, name.span(), lifetime, plain)?;
+                return Ok((wide, Some(Receiver::Value), Some(lifetime)));
+            }
+
+            let self_ty = self_type(scope, types, self_of, name.span())?;
+            let Some(access) = access_of(access) else {
+                let lifetime = scope.lifetime_or_elided(lifetime, name.span())?;
+                let ty = scope.shared_pin(types, name.span(), lifetime, self_ty)?;
+                return Ok((ty, Some(Receiver::Value), Some(lifetime)));
+            };
+            if access != Access::Shared
+                && !matches!(lifetime, Some(it) if it.as_str() != "'_")
+                && is_in_drop(scope.items(), self_of)
+            {
+                return Ok((
+                    owning(scope, types, Access::Owning, self_ty),
+                    Some(Receiver::Reference(Access::Owning)),
+                    None,
+                ));
+            }
+
+            let lifetime = scope.lifetime_or_elided(lifetime, name.span())?;
+            Ok((
+                types.make(Head::Reference(access), &[lifetime], &[self_ty]),
+                Some(Receiver::Reference(access)),
+                Some(lifetime),
+            ))
+        }
+        syntax::Parameter::Pattern { pattern, ty } if is_self(pattern) => {
+            if let (Some(own), Some(written), Some(_)) = (scope.own_dyn(types), ty, self_of) {
+                let whole = scope.ty(types, written)?;
+                return match dyn_receiver(types, whole, own) {
+                    Some(lifetime) => Ok((whole, Some(Receiver::Value), lifetime)),
+                    None => Err((written.span(), Error::Unsupported(Feature::TypedSelf))),
+                };
+            }
+
+            let self_ty = self_type(scope, types, self_of, pattern.span())?;
+            let is_in_place = is_pinned(pattern) || takes_self_in_place(scope.items(), self_of);
+            if let Some(written) = ty {
+                let whole = scope.ty(types, written)?;
+                return match typed_receiver(
+                    scope.definitions(),
+                    types,
+                    whole,
+                    self_ty,
+                    trait_behind(scope.items(), self_of).is_some(),
+                ) {
+                    Some((receiver, lifetime)) if !is_in_place => Ok((
+                        whole,
+                        Some(receiver),
+                        lifetime,
+                    )),
+                    _ => Err((written.span(), Error::Unsupported(Feature::TypedSelf))),
+                };
+            }
+
+            if is_in_drop(scope.items(), self_of) {
+                return Err((pattern.span(), Error::DropByValue));
+            }
+
+            if is_in_place {
+                let access = if is_pinned(pattern) {
+                    Access::OwningPinned
+                } else {
+                    Access::Owning
+                };
+                return Ok((
+                    owning(scope, types, access, self_ty),
+                    Some(Receiver::Reference(access)),
+                    None,
+                ));
+            }
+            Ok((self_ty, Some(Receiver::Value), None))
+        }
+        syntax::Parameter::Pattern { pattern, ty } => {
+            let ty = scope.declared_type(types, ty.ok_or((pattern.span(), Error::MissingType))?)?;
+            Ok((
+                if is_pinned(pattern) {
+                    owning(scope, types, Access::OwningPinned, ty)
+                } else {
+                    ty
+                },
+                None,
+                None,
+            ))
+        }
+    }
+}
+
+/// How `self: Type` takes `self`, with its lifetime if it borrows. A `Box<Self>`, a `&Arc<Self>`
+/// or a `&pin const Self` is taken by value.
+fn typed_receiver(
+    definitions: &Definitions,
+    types: &Inference,
+    ty: Ty,
+    self_ty: Ty,
+    is_of_trait: bool,
+) -> Option<(Receiver, Option<Lifetime>)>
+    requires { Has types.now.table ty × Has types.now.table self_ty }
+{
+    if are_same(types, ty, self_ty) {
+        return Some((Receiver::Value, None));
+    }
+    let inner = *types.children(ty).first()?;
+    let lifetime = types.lifetimes(ty).first().copied();
+
+    match types.head(ty) {
+        Head::Reference(access) if are_same(types, inner, self_ty) => Some((
+            Receiver::Reference(access),
+            lifetime,
+        )),
+        // Method lookup tells the rest from a plain `self` by this head.
+        head if !is_of_trait && head == types.head(self_ty) => None,
+        Head::Named(id) if definitions.items().lang(LangItem::PinRef) == Some(id) => Some((
+            Receiver::Value,
+            Some(shared_for(types, inner, self_ty)?),
+        )),
+        Head::Reference(Access::Shared) if points_to(definitions, types, inner, self_ty) => Some((
+            Receiver::Value,
+            lifetime,
+        )),
+        _ if points_to(definitions, types, ty, self_ty) => Some((Receiver::Value, None)),
+        _ => None,
+    }
+}
+
+/// If it is a pointer to this `dyn`, or a `&` to one, this gives its lifetime, if it borrows.
+fn dyn_receiver(types: &Inference, ty: Ty, object: Ty) -> Option<Option<Lifetime>>
+    requires { Has types.now.table ty × Has types.now.table object }
+{
+    let (mut inner, lifetime) = (*types.children(ty).first()?, types.lifetimes(ty).first());
+    if types.head(ty) == Head::Reference(Access::Shared) {
+        inner = *types.children(inner).first()?;
+    }
+    are_same(types, inner, object).then_some(lifetime.copied())
+}
+
+/// The lifetime of a `&` to this type.
+fn shared_for(types: &Inference, reference: Ty, target: Ty) -> Option<Lifetime>
+    requires { Has types.now.table reference × Has types.now.table target }
+{
+    let inner = *types.children(reference).first()?;
+    if types.head(reference) != Head::Reference(Access::Shared) || !are_same(types, inner, target) {
+        return None;
+    }
+    types.lifetimes(reference).first().copied()
+}
+
+/// Whether a type is a struct that has `Deref`, with this first argument.
+fn points_to(definitions: &Definitions, types: &Inference, pointer: Ty, pointee: Ty) -> bool
+    requires { Has types.now.table pointer × Has types.now.table pointee }
+{
+    let (head, deref) = (
+        types.head(pointer),
+        definitions.items().lang(LangItem::Deref),
+    );
+    matches!(head, Head::Named(_))
+        && matches!(types.children(pointer).first(), Some(&first) if are_same(types, first, pointee))
+        && deref.is_some()
+        && !definitions.impls(deref, head).is_empty()
+}
+
+fn self_type<'a>(
+    scope: &Scope<'a>,
+    types: &mut Inference,
+    self_of: Option<ItemId>,
+    span: Span,
+) -> Outcome<Ty>
+    requires { IsReady scope.now types.old }
+    ensures keeps { Grows types.old.table types.new.table }
+    ensures has { IfOk result (Has types.new.table) }
+{
+    if scope.has_dyn_self && self_of.is_some() {
+        return Err((span, Error::Unsized));
+    }
+    self_of
+        .and(scope.local_type(types, "Self"))
+        .ok_or((span, Error::MisplacedSelf))
+}
+
+fn owning<'a>(scope: &mut Scope<'a>, types: &mut Inference, access: Access, ty: Ty) -> Ty
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { Has types.new.table result }
+{
+    let lifetime = scope.declare_elided();
+    types.make(Head::Reference(access), &[lifetime], &[ty])
+}
+
+fn is_self(pattern: Pattern<'_>) -> bool {
+    match pattern.kind() {
+        PatternKind::Path(path) => matches!(path.as_ident(), Some(name) if name.as_str() == "self"),
+        PatternKind::Binding { name, .. } => name.as_str() == "self",
+        _ => false,
+    }
+}
+
+fn is_pinned(pattern: Pattern<'_>) -> bool {
+    match pattern.kind() {
+        PatternKind::Binding {
+            by_reference: false,
+            access,
+            ..
+        } => access.is_pinned(),
+        _ => false,
+    }
+}
+
+/// The shim of a `dyn FnOnce` gets its closure where it lies.
+fn takes_self_in_place(items: &Items, owner: Option<ItemId>) -> bool
+    requires { IfSome owner (HasItem items.now) }
+{
+    let trait_id = trait_behind(items, owner);
+    trait_id.is_some() && trait_id == items.lang(LangItem::DynFnOnce)
+}

@@ -1,0 +1,684 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each of the kernel's changes to its table of descriptors keeps it in balance with the trace.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Atomic.Continues use Continues, continues_anyway
+from Rattle.linux.specs.Lemmas.Atomic.Due use closes, closes_one, fills, removes, steps_of
+from Rattle.linux.specs.Lemmas.Follows.Table use
+    Agrees, Balances, Duties, Duty, IsBalanced, IsOwn, assign_duty, clear, doing, is_closing,
+    is_replacing, jobs_in, live_in, marks_in, own_in, weigh, work_of
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Ask use with_reply
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Descriptors.Events use
+    Begins, Ends, Takes, after_replying, after_requesting
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Moments use
+    before_closing, before_closing_unseen, before_finishing, before_gaining, before_giving,
+    before_replacing, owing_the_same
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Reuses use had_none
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Slots use
+    after_giving, begins, closes_it, finishes, gives_all, has_a_call, has_no_call, jobs_if_closed,
+    jobs_if_replaced, jobs_left, starts_it, still_backed, when_forgotten
+from Rattle.linux.specs.Lemmas.Follows.Waiters use is_waiting
+from Rattle.linux.specs.Observe use numbers
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleLinuxDescriptors.Proofs.Steps use
+    acted_on_by_others, bit, close_gives_none, if_close, is_close, only_fills, only_returns,
+    times_in, unless_close
+from RattleLinuxDescriptors.Table use
+    Descriptors, argument, fills_two, given, given_if, given_otherwise, is_close_of, may_remove,
+    numbers_in, returns_one
+from RattleX86Words.Proofs.Words use word_arithmetic as words
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Base.Prelude use compareNat
+from X86.Init use eqNat, if◌then◌else◌, ◌==◌
+from X86.Proofs.Basics use by_cases, by_option
+from X86.Std.BitVec use toNat_lt
+use X86.Std.List
+use X86.Std.Option
+from X86User.Linux.Descriptors use
+    FdTable-begin, FdTable-call, FdTable-close, FdTable-finish, FdTable-forget, FdTable-giveAll,
+    FdTable-note, FdTable-noteUnseen, FdTable-replace, State-refuses, fdsIn, fdsInControl, giveFds,
+    isRefusal, onFds, orRefusal, tryOnFds
+from X86User.Linux.External.Marshal use
+    Marshalled, OutBuffer, OutBuffer-fits, argNat, receivedFds, wellFormedReply, writtenFor
+from X86User.Linux.External.Signature use FdUse
+from X86User.Linux.Interface use SyscallReply
+from X86User.Linux.Monad use isErrno, u64At
+from X86User.Linux.State use FdInfo, FdTable, FdWork, NewFds, ProcessState, State, eqFdState
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use admitIf
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ## Numbers in a reply
+
+first_four : (a b c d : Byte) (rest : List Byte)
+    → Bits.field (u64At (a ∷ b ∷ c ∷ d ∷ rest) 0) 0 32
+      ≡ toNat a + 256 * (toNat b + 256 * (toNat c + 256 * toNat d))
+unfolding words u64At Bits.field Bits.ofBytes Bits.ofList
+first_four a b c d _ = omega (toNat_lt a, toNat_lt b, toNat_lt c, toNat_lt d)
+
+shifted : (f g : ℕ → ℕ)
+    → ((index : ℕ) → f (suc index) ≡ g index)
+    → (count first : ℕ)
+    → List.map f (List.range' (suc first) count) ≡ List.map g (List.range' first count)
+shifted _ _ _ zero _ = refl
+shifted f g same (suc count) first = λ i. same first i ∷ shifted f g same count (suc first) i
+
+abbrev number_at : List Byte → (index : ℕ) → ℕ
+number_at bytes index = Bits.field (u64At bytes (4 * index)) 0 32
+
+pub same_numbers : (bytes : List Byte) → fdsIn bytes ≡ numbers_in (numbers bytes)
+unfolding fdsIn
+same_numbers (a ∷ b ∷ c ∷ d ∷ rest) =
+    let bytes = a ∷ b ∷ c ∷ d ∷ rest in
+    let one_more : List.length bytes / 4 ≡ suc (List.length rest / 4) = omega in
+    let later : (index : ℕ) → number_at bytes (suc index) ≡ number_at rest index = λ index.
+      let offset : 4 * suc index ≡ suc (suc (suc (suc (4 * index)))) = omega in
+      unfold u64At in ap (λ it. Bits.field (u64At bytes it) 0 32) offset in
+    ap (λ count. List.map (number_at bytes) (List.range count)) one_more ∙ λ i.
+    first_four a b c d rest i
+    ∷ (shifted (number_at bytes) (number_at rest) later (List.length rest / 4) 0
+          ∙ same_numbers rest)
+        i
+same_numbers _ = refl
+
+abbrev pub rooms_in : List Marshalled → List OutBuffer
+rooms_in = List.filterMap λ (it : Marshalled). it.out
+
+no_earlier_room : (args : List Marshalled) (index : ℕ)
+    → List.isEmpty (rooms_in (List.eraseIdx args index)) ≡ true
+    → (List.length (rooms_in (List.take index args)) ≡ 0)
+      × (List.isEmpty (rooms_in args)
+          ≡ not (Option.isSome (Option.bind (List.get? args index) λ (it : Marshalled). it.out)))
+no_earlier_room [] zero _ = (refl, refl)
+no_earlier_room [] (suc _) _ = (refl, refl)
+no_earlier_room (record { out = none; .. } ∷ _) zero is_empty = (refl, is_empty)
+no_earlier_room (record { out = some _; .. } ∷ _) zero _ = (refl, refl)
+no_earlier_room (record { out = none; .. } ∷ rest) (suc index) is_empty =
+    no_earlier_room rest index is_empty
+no_earlier_room (record { out = some _; .. } ∷ _) (suc _) never = absurd (false≢true never)
+
+pub in_only_room :
+    (allowed : U64 → Bool) (args : List Marshalled) (index : ℕ) (reply : SyscallReply)
+    → List.isEmpty (rooms_in (List.eraseIdx args index)) ≡ true
+    → wellFormedReply allowed args reply ≡ true
+    → numbers_in (get_or (map numbers reply.outputs) 0 []) ≡ fdsIn (writtenFor args reply index)
+unfolding wellFormedReply writtenFor
+in_only_room _ args index reply is_only fits =
+    let (is_first, has_room) = no_earlier_room args index is_only in
+    rw is_first (of_first _ (rooms_in args) reply.outputs has_room (grind_qf only fits))
+  where
+    of_first : (is_there : Bool) (rooms : List OutBuffer) (outputs : List (List Byte))
+        → List.isEmpty rooms ≡ not is_there
+        → List.length rooms ≡ List.length outputs
+        → numbers_in (get_or (map numbers outputs) 0 [])
+          ≡ fdsIn (if is_there then List.getD outputs 0 [] else [])
+    of_first true _ [] _ _ = sym (same_numbers [])
+    of_first true _ (first ∷ _) _ _ = sym (same_numbers first)
+    of_first false _ [] _ _ = sym (same_numbers [])
+    of_first false [] (_ ∷ _) _ same = absurd (omega only same)
+    of_first false (_ ∷ _) (_ ∷ _) never _ = absurd (false≢true never)
+
+abbrev pub room_at : List Marshalled → (index : ℕ) → Option OutBuffer
+room_at args index = Option.bind (List.get? args index) λ (it : Marshalled). it.out
+
+-- A call that succeeds writes just so many bytes there.
+abbrev pub IsWhole : (size : ℕ) → Option OutBuffer → Type 0
+IsWhole _ none = Unit
+IsWhole size (some room) =
+    (result : U64) (bytes : List Byte)
+    → isErrno result ≡ false
+    → OutBuffer-fits room result bytes ≡ true
+    → List.length bytes ≡ size
+
+has_no_room : (rooms : List OutBuffer) → List.isEmpty rooms ≡ true → rooms ≡ []
+has_no_room [] _ = refl
+has_no_room (_ ∷ _) never = absurd (false≢true never)
+
+only_room : (args : List Marshalled) (index : ℕ)
+    → List.isEmpty (rooms_in (List.eraseIdx args index)) ≡ true
+    → rooms_in args ≡ List.ofOption (room_at args index)
+only_room [] zero _ = refl
+only_room [] (suc _) _ = refl
+only_room (record { out = none; .. } ∷ rest) zero is_empty = has_no_room (rooms_in rest) is_empty
+only_room (record { out = some room; .. } ∷ rest) zero is_empty =
+    ap (room ∷◌) (has_no_room (rooms_in rest) is_empty)
+only_room (record { out = none; .. } ∷ rest) (suc index) is_empty = only_room rest index is_empty
+only_room (record { out = some _; .. } ∷ _) (suc _) never = absurd (false≢true never)
+
+abbrev all_fit : (result : U64) → List OutBuffer → List (List Byte) → Bool
+all_fit result rooms outputs =
+    List.length rooms == List.length outputs
+    && List.all (List.zip rooms outputs) λ it. OutBuffer-fits it.0 result it.1
+
+pub whole_or_none :
+    (allowed : U64 → Bool) (args : List Marshalled) (index size : ℕ) (reply : SyscallReply)
+    → List.isEmpty (rooms_in (List.eraseIdx args index)) ≡ true
+    → IsWhole size (room_at args index)
+    → wellFormedReply allowed args reply ≡ true
+    → isErrno reply.result ≡ false
+    → List.length (writtenFor args reply index) == size ≡ false
+    → writtenFor args reply index ≡ []
+unfolding wellFormedReply writtenFor
+whole_or_none _ args index size reply is_only is_whole fits passed =
+    let do_fit : all_fit reply.result (rooms_in args) reply.outputs ≡ true = grind_qf only fits in
+    rw (no_earlier_room args index is_only).0 (
+      of_first (room_at args index) reply.outputs is_whole (
+        ap (λ rooms. all_fit reply.result rooms reply.outputs) (sym (only_room args index is_only))
+        ∙ do_fit))
+  where
+    of_first : (room : Option OutBuffer) (outputs : List (List Byte))
+        → IsWhole size room
+        → all_fit reply.result (List.ofOption room) outputs ≡ true
+        → let written : List Byte = if Option.isSome room then List.getD outputs 0 [] else [] in
+          List.length written == size ≡ false → written ≡ []
+    of_first none _ _ _ _ = refl
+    of_first (some _) [] _ _ _ = refl
+    of_first (some _) (first ∷ _) whole do_fit differs =
+        absurd (grind_qf only (differs, whole reply.result first passed (grind_qf only do_fit)))
+
+pub failure_gives_none : (reply : SyscallReply) (asked : SystemRequest)
+    → isErrno reply.result ≡ true
+    → given (with_reply reply asked) ≡ []
+unfolding isErrno
+failure_gives_none reply asked fails = of_result _ refl
+  where
+    of_result : (result : ℤ)
+        → from_bits i64 (toNat reply.result) ≡ result
+        → given_if (with_reply reply asked) result ≡ []
+    of_result (negsuc _) _ = refl
+    of_result (pos _) same = absurd (grind_qf only (same, fails, toNat_lt reply.result))
+
+pub failure_receives_none :
+    (kernel : State) (args : List Marshalled) (index : ℕ) (reply : SyscallReply)
+    → isErrno reply.result ≡ true
+    → Option.getD (receivedFds kernel args index reply) [] ≡ []
+unfolding receivedFds
+failure_receives_none _ args index reply failed =
+    rw failed (of_bytes _ (writtenFor args reply index) _)
+  where
+    of_bytes : (is_apart : Bool) (bytes : List Byte) (size : ℕ)
+        → let control = List.take size bytes in
+          Option.getD
+            (if is_apart && (List.isEmpty bytes || false)
+              then some (fdsInControl control (List.length control))
+              else none)
+            []
+          ≡ []
+    of_bytes true [] zero = unfold fdsInControl in refl
+    of_bytes true [] (suc _) = unfold fdsInControl in refl
+    of_bytes _ _ _ = refl
+
+-- What a reply gives if it is no error.
+abbrev pub shown_by : SyscallReply → SystemRequest → List ℕ
+shown_by reply asked =
+    cond (returns_one asked) [ toNat reply.result ] (given_otherwise (with_reply reply asked))
+
+pub given_is_shown : (reply : SyscallReply) (asked : SystemRequest) (number : ℕ)
+    → times_in number (given (with_reply reply asked)) ≤ times_in number (shown_by reply asked)
+given_is_shown reply asked number = of_result _ refl
+  where
+    of_result : (result : ℤ)
+        → from_bits i64 (toNat reply.result) ≡ result
+        → times_in number (given_if (with_reply reply asked) result)
+          ≤ times_in number (shown_by reply asked)
+    of_result (negsuc _) _ = omega
+    of_result (pos own) same =
+        let is_own : own ≡ toNat reply.result = grind_qf only (same, toNat_lt reply.result) in
+        rw is_own omega
+
+pub given_if_small : (reply : SyscallReply) (asked : SystemRequest)
+    → toNat reply.result < 2 ^ 31
+    → given (with_reply reply asked) ≡ shown_by reply asked
+given_if_small reply asked is_small =
+    let same : from_bits i64 (toNat reply.result) ≡ pos (toNat reply.result) =
+      grind_qf only is_small in
+    ap (given_if (with_reply reply asked)) same
+
+-- ## Calls and their work
+
+mod _ (request : SystemRequest) where
+  by_kind : (call : Exchange) (number : ℕ)
+      → call.request ≡ request
+      → returns_one request ≡ false
+      → fills request ≡ false
+      → steps_of call number ≤ bit (removes request number)
+  unfolding fills removes steps_of
+  by_kind call number same =
+      subst
+        (λ it.
+          returns_one it ≡ false
+          → fills it ≡ false
+          → steps_of call number ≤ bit (removes it number))
+        same (acted_on_by_others call number)
+
+  pub others_agree : (work : FdWork)
+      → ((number : ℕ) → is_closing number work || is_replacing work ≡ false)
+      → Agrees request work
+  others_agree _ never = record {
+    if_closing = λ number. grind_qf only (never number);
+    if_replacing = λ _ number _. grind_qf only (never number);
+  }
+
+  pub removal_agrees : (work : FdWork) (own : ℕ)
+      → may_remove request own ≡ true
+      → ((number : ℕ) → is_closing number work ≡ true → is_close_of request number ≡ true)
+      → Agrees request work
+  removal_agrees _ _ may each =
+      let is_other : returns_one request ≡ false =
+        by_cases (returns_one request)
+          (λ is. let it = only_returns request is in absurd (false≢true (rw (it.1, it.2) at may)))
+          λ it. it in
+      let is_no_pipe : fills request ≡ false =
+        unfold fills in
+        by_cases (fills_two request)
+          (λ is. let it = only_fills request is in absurd (false≢true (rw (it.1, it.2) at may)))
+          λ it. it in
+      record {
+        if_closing = unfold closes in each;
+        if_replacing =
+            λ call number same _. grind_qf only (by_kind call number same is_other is_no_pipe);
+      }
+
+-- ## Changes to the table
+
+pub record Updates (Relates : (old new : FdTable) → Type 0) (old new : State) : Type 0 where
+  pub only_table : record old { fds = new.fds } ≡ new
+  pub relates : (table : FdTable)
+      → old.fds ≡ some table
+      → (next : FdTable) × (new.fds ≡ some next) × Relates table next
+
+mod _ (Relates : (old new : FdTable) → Type 0) (old : State) where
+  pub by_nothing : ((table : FdTable) → Relates table table) → Updates Relates old old
+  by_nothing each = record { only_table = refl; relates = λ table same. (table, same, each table) }
+
+  pub by_changing : (f : FdTable → FdTable)
+      → ((table : FdTable) → Relates table (f table))
+      → Updates Relates old (onFds f old)
+  unfolding onFds
+  by_changing f each = record {
+    only_table = refl;
+    relates = λ table same. (f table, ap (Option.map f) same, each table);
+  }
+
+  pub by_trying : (f : FdTable → Option FdTable) (new : State)
+      → tryOnFds f old ≡ some new
+      → ((table next : FdTable) → f table ≡ some next → Relates table next)
+      → Updates Relates old new
+  unfolding tryOnFds
+  by_trying f new same each =
+      let tried = λ (held : Option FdTable). elim held as (λ _. Option State) [
+        | none ↦ some old
+        | some table ↦ Option.map (λ (next : FdTable). record old { fds = some next }) (f table)
+      ] in
+      by_option old.fds
+        (λ shared.
+          subst (Updates Relates old) (some-injective old new (ap tried (sym shared) ∙ same))
+            (record {
+              only_table = refl;
+              relates = λ table own. absurd (none-ne-some table (sym shared ∙ own));
+            }))
+        λ table own.
+          by_option (f table)
+            (λ barred. absurd (none-ne-some new (rw barred at (ap tried (sym own) ∙ same))))
+            λ next found.
+              subst (Updates Relates old)
+                (some-injective (record old { fds = some next }) new
+                  (rw found at (ap tried (sym own) ∙ same)))
+                (record {
+                  only_table = refl;
+                  relates = λ other also. (next, refl,
+                      subst (λ it. Relates it next) (some-injective table other (sym own ∙ also))
+                        (each table next found));
+                })
+
+mod _ (slot : ℕ) where
+  mod _ (asked : SystemRequest) (old : FdTable) where
+    pub begins_plainly : Begins slot [] asked old old
+    begins_plainly is_idle backed = record {
+      others = λ _ _. refl;
+      own = is_idle;
+      at_work = tt;
+      is_backed = backed;
+      undoes = λ _ _ _ it. it;
+    }
+
+    pub begins_work : (work : FdWork) (holds : ℕ)
+        → Agrees asked work
+        → Begins slot [ work ] asked old (FdTable-begin slot work holds old)
+    begins_work work holds agrees is_idle backed =
+        let new = FdTable-begin slot work holds old in
+        let (jobs, marks) = begins slot work holds old in
+        let is_own : slot == slot ≡ true = grind_qf only tt in
+        record {
+          others = λ other differ.
+              let apart : slot == other ≡ false = grind_qf only differ in rw jobs (rw apart);
+          own = rw jobs (rw is_own (ap (work ∷◌) is_idle));
+          at_work = (refl, refl, agrees);
+          is_backed = starts_it slot old backed work holds;
+          undoes = λ callers owed rest later.
+              let it : Continues callers (live_in old) (marks_in new.calls) old.reused owed rest =
+                unfold FdTable-begin in later in
+              continues_anyway it (λ _ is. is) (λ _ _. omega)
+                (λ thread n depth is. marks thread n depth ∙ is) λ _ _ _. refl;
+        }
+
+  never_closes : (work : FdWork) (old new : FdTable)
+      → ((number : ℕ) → is_closing number work ≡ false)
+      → IsOwn [ work ] (work_of slot old)
+      → jobs_in new.calls ≡ jobs_in old.calls
+      → (number : ℕ) → weigh (is_closing number) (work_of slot new) ≡ 0
+  never_closes _ _ _ never does same number =
+      ap (λ jobs. weigh (is_closing number) (own_in slot jobs)) same ∙ elim does [
+        | inl it ↦ ap (weigh (is_closing number)) it
+        | inr it ↦ omega only (ap (weigh (is_closing number)) it, ap bit (never number))
+      ]
+
+  mod _ (call : Exchange) (old : FdTable) where
+    abbrev pub GivesOnly : List ℕ → Type 0
+    GivesOnly shown = (number : ℕ) → times_in number (given call) ≤ times_in number shown
+
+    takes_given : (new : FdTable) (own : ℕ → ℕ)
+        → ((number : ℕ) → times_in number (given call) ≡ own number)
+        → Takes slot call.request own old new
+        → Takes slot call.request (steps_of call) old new
+    takes_given _ own each takes callers rest waits same works later =
+        let it = takes callers rest waits same works later in
+        by_cases (is_close call.request)
+          (λ is.
+            let number = argument call.request 0 in
+            let does : closes call.request number ≡ true =
+              unfold closes in rw is (grind_qf only tt) in
+            let counts : (n : ℕ) → steps_of call n ≡ bit (eqb number n) =
+              λ n. unfold steps_of in if_close call n is in
+            owing_the_same callers slot rest (steps_of call)
+              (before_closing_unseen callers slot rest waits old number (rw (← same) does) (
+                owing_the_same callers slot rest (λ _. 0) it
+                  λ _ n. grind_qf only (sym (each n) ∙ close_gives_none call n is)))
+              λ _ n. grind_qf only (counts n))
+          λ differs.
+            let counts : (n : ℕ) → steps_of call n ≡ own n =
+              λ n. unfold steps_of in unless_close call n differs ∙ each n in
+            owing_the_same callers slot rest (steps_of call) it λ _ n. grind_qf only (counts n)
+
+    pub ends_plainly : GivesOnly [] → Ends slot [] call old old
+    ends_plainly never does backed =
+        (had_none slot (jobs_in old.calls) (elim does [ inl it ↦ it | inr it ↦ it ]), backed,
+          takes_given old (λ _. 0) (λ number. omega only (never number)) λ _ _ _ _ _ it. it)
+
+    pub ends_giving : (work : FdWork) (lowest : ℕ) (shown : List ℕ) (new : FdTable)
+        → ((number : ℕ) → is_closing number work ≡ false)
+        → GivesOnly shown
+        → FdTable-giveAll slot lowest shown old ≡ some new
+        → Ends slot [ work ] call old new
+    ends_giving work lowest shown new never each same does backed =
+        let own = λ (number : ℕ). times_in number (given call) in
+        (after_giving slot lowest shown old new same,
+          gives_all slot lowest shown old new backed (never_closes work old old never does refl)
+            same,
+          takes_given new own (λ _. refl)
+            λ callers rest waits _ works.
+              before_giving callers slot rest waits lowest shown old new own each works same)
+
+    pub ends_forgetting : (work : FdWork)
+        → ((number : ℕ) → is_closing number work ≡ false)
+        → GivesOnly []
+        → Ends slot [ work ] call old (FdTable-finish slot (FdTable-forget old))
+    ends_forgetting work is_other never does backed =
+        let new = FdTable-forget old in
+        let gains = when_forgotten old in
+        let jobs = gains.alike.same_jobs in
+        (jobs_left slot old new jobs,
+          finishes slot new (still_backed slot old backed new jobs gains.same_reuses)
+            (never_closes work old new is_other does jobs),
+          takes_given (FdTable-finish slot new) (λ _. 0) (λ number. omega only (never number))
+            λ callers rest _ _ _ it.
+              before_gaining callers slot rest (λ _. 0) gains
+                (before_finishing callers slot rest new it))
+
+    pub ends_replacing : (own : ℕ)
+        → may_remove call.request own ≡ true
+        → given call ≡ [ own ]
+        → Ends slot
+            [ FdWork.replaces own ]
+            call old
+            (FdTable-finish slot (FdTable-replace slot own old))
+    ends_replacing own may gives does backed =
+        let new = FdTable-replace slot own old in
+        let (jobs, reuses) = jobs_if_replaced slot old own in
+        let does_remove : removes call.request own ≡ true = unfold removes in may in
+        (jobs_left slot old new jobs,
+          finishes slot new (still_backed slot old backed new jobs reuses)
+            (never_closes (FdWork.replaces own) old new (λ _. refl) does jobs),
+          takes_given (FdTable-finish slot new) (λ number. bit (eqb own number))
+            (λ number. omega only (ap (times_in number) gives))
+            λ callers rest waits same works it.
+              before_replacing callers slot rest waits old works own (rw (← same) does_remove) does
+                (before_finishing callers slot rest new it))
+
+    pub ends_closing : (own count : ℕ) (done : Bool)
+        → count ≡ 1
+        → is_close_of call.request own ≡ true
+        → Ends slot [ FdWork.closes own count ] call old (
+            FdTable-finish slot (
+              Option.getD
+                (Option.map (FdTable-close slot own count done old) (FdTable-call slot old))
+                old))
+    ends_closing own count done is_one is =
+        let does : closes call.request own ≡ true = unfold closes in is in
+        let takes_one : (new : FdTable)
+            → Takes slot call.request (λ n. bit (eqb own n)) old new
+            → Takes slot call.request (steps_of call) old (FdTable-finish slot new) =
+          λ new takes callers rest waits same works it.
+            owing_the_same callers slot rest (steps_of call)
+              (takes callers rest waits same works (before_finishing callers slot rest new it))
+              λ _ n. grind_qf only (closes_one call own does n) in
+        by_option (FdTable-call slot old)
+          (λ missing. rw missing λ _ backed. (jobs_left slot old old refl,
+            finishes slot old backed
+              λ number. ap (weigh (is_closing number)) (has_no_call slot old missing),
+            takes_one old λ callers rest waits same _.
+              before_closing_unseen callers slot rest waits old own (rw (← same) does)))
+          λ it found. rw found λ has_work backed.
+            let new = FdTable-close slot own count done old it in
+            let is_own : work_of slot old ≡ [ FdWork.closes own count ] = elim has_work [
+              | inl is_idle ↦ absurd (has_a_call slot old it found is_idle)
+              | inr same ↦ same
+            ] in
+            (jobs_left slot old new (jobs_if_closed slot old own count done it),
+              closes_it slot old backed own count done it is_own,
+              takes_one new λ callers rest waits same works.
+                before_closing callers slot rest waits old works own count done it is_one
+                  (rw (← same) does) is_own backed)
+
+only_files : (table : FdTable) (shown : NewFds)
+    → let noted = List.foldr FdTable-note table shown in
+      noted ≡ record table { files = noted.files }
+unfolding FdTable-note
+only_files _ [] = refl
+only_files table (first ∷ rest) = λ i. record (only_files table rest i) {
+  files = (List.foldr FdTable-note table (first ∷ rest)).files;
+}
+
+mod _ (slot lowest : ℕ) (file : ℕ × ℕ → FdInfo) where
+  abbrev pub with_files : List ℕ → (place : ℕ) → NewFds
+  with_files shown place = List.map (λ (it : ℕ × ℕ). (it.0, file it)) (List.zipIdxFrom shown place)
+
+  without_files : (shown : List ℕ) (place : ℕ)
+      → List.map (λ (it : ℕ × FdInfo). it.0) (with_files shown place) ≡ shown
+  without_files [] _ = refl
+  without_files (first ∷ rest) place = ap (first ∷◌) (without_files rest (suc place))
+
+  -- What `givingFds` does at the reply.
+  abbrev pub when_shown : Option (List ℕ) → State → Option State
+  when_shown shown old = elim shown [
+    | none ↦
+        some (onFds (λ table. FdTable-finish slot (FdTable-forget (FdTable-noteUnseen table))) old)
+    | some all ↦ giveFds slot lowest (with_files all 0) old
+  ]
+
+  pub can_show_none : (shown : Option (List ℕ)) (old : State)
+      → Option.getD shown [] ≡ []
+      → is_some (when_shown shown old) ≡ true
+  unfolding giveFds tryOnFds FdTable-giveAll
+  can_show_none none _ _ = refl
+  can_show_none (some _) old is_empty =
+      subst (λ it. is_some (giveFds slot lowest (with_files it 0) old) ≡ true) (sym is_empty)
+        (by_option old.fds (λ it. rw it) λ _ it. rw it)
+
+  pub by_showing : (shown : Option (List ℕ)) (old new : State) (work : FdWork) (call : Exchange)
+      → ((number : ℕ) → is_closing number work ≡ false)
+      → ((number : ℕ) → times_in number (given call) ≤ times_in number (Option.getD shown []))
+      → when_shown shown old ≡ some new
+      → Updates (Ends slot [ work ] call) old new
+  unfolding giveFds FdTable-noteUnseen
+  by_showing none old new work call never each same =
+      subst (Updates (Ends slot [ work ] call) old) (some-injective _ new same) (
+        by_changing _ old _
+          λ table. ends_forgetting slot call (FdTable-noteUnseen table) work never each)
+  by_showing (some shown) old new work call never each same =
+      by_trying _ old _ new (was_allowed _ _ same) λ table next gave.
+        let files = (List.foldr FdTable-note table (with_files shown 0)).files in
+        let first : ℕ = if old.lowestFds then lowest else 2 ^ 31 in
+        ends_giving slot call (record table { files = files }) work first shown next never each
+          ((λ i.
+              FdTable-giveAll slot first (sym (without_files shown 0) i)
+                (sym (only_files table (with_files shown 0)) i))
+            ∙ gave)
+    where
+      was_allowed :
+          (test : Bool) (it : Option State) → (if test then none else it) ≡ some new → it ≡ some new
+      was_allowed true _ wrong = absurd (none-ne-some new wrong)
+      was_allowed false _ it = it
+
+-- ## The balance
+
+mod _ (inherited : Descriptors) (slot : ℕ) (others : Duties) where
+  abbrev pub IsBalancedAt : Duty → ProcessState → List Event → Type 0
+  IsBalancedAt duty group trace = IsBalanced inherited group trace (assign_duty slot duty others)
+
+  pub after_request :
+      (listed : List FdWork) (group : ProcessState) {trace : List Event} (asked : SystemRequest)
+      → is_waiting slot trace ≡ false
+      → IsBalancedAt (doing asked listed) group trace
+      → IsBalancedAt (doing asked listed) group (trace ++ [ requested slot asked ])
+  after_request listed _ {trace} asked is_idle it =
+      subst
+        (λ held.
+          Balances inherited held (trace ++ [ requested slot asked ])
+            (assign_duty slot (doing asked listed) others))
+        (sym it.has_table)
+        (after_requesting slot (doing asked listed) others it it.table asked listed [] is_idle
+          (inl refl) (begins_plainly slot asked it.table))
+
+  after_update :
+      (Relates : (old new : FdTable) → Type 0) {old new : State} {trace later : List Event}
+      (before after : Duty)
+      → Updates Relates old new
+      → (it : IsBalancedAt before old.current trace)
+      → ((next : FdTable)
+          → Relates it.table next
+          → Balances inherited (some next, none) later (assign_duty slot after others))
+      → IsBalancedAt after new.current later
+  after_update _ {later} _ after updates it each =
+      let (next, has_table, relates) = updates.relates it.table λ i. (it.has_table i).0 in
+      let no_limit = ap (λ (kernel : State). kernel.fdLimit) (sym updates.only_table) ∙ λ i.
+      (it.has_table i).1 in
+      transport
+        (λ i.
+          Balances inherited (sym has_table i, sym no_limit i) later
+            (assign_duty slot after others))
+        (each next relates)
+
+  pub after_beginning :
+      (listed : List FdWork) (asked : SystemRequest) {old new : State} {trace : List Event}
+      → Updates (Begins slot listed asked) old new
+      → is_waiting slot trace ≡ false
+      → IsBalancedAt clear old.current trace
+      → IsBalancedAt (doing asked listed) new.current (trace ++ [ requested slot asked ])
+  after_beginning listed asked updates is_idle it =
+      after_update (Begins slot listed asked) clear (doing asked listed) updates it
+        λ next. after_requesting slot clear others it next asked listed listed is_idle (inr refl)
+
+  pub after_ending :
+      (listed : List FdWork) (after : Duty) (call : Exchange) {old new : State} {trace : List Event}
+      → Updates (Ends slot listed call) old new
+      → is_waiting slot trace ≡ true
+      → IsBalancedAt (doing call.request listed) old.current trace
+      → IsBalancedAt after new.current (trace ++ [ replied slot call ])
+  after_ending listed after call updates waits it =
+      after_update (Ends slot listed call) (doing call.request listed) after updates it λ next.
+        after_replying slot (doing call.request listed) others it next after call listed refl waits
+
+-- ## Rows and their replies
+
+-- The model's row and our table agree about the call.
+abbrev pub Suits :
+    SystemRequest → (words : List U64) (allowed : U64 → Bool) → List Marshalled → FdUse → Type 0
+Suits asked _ _ _ (FdUse.returns _ _ _) = returns_one asked ≡ true
+Suits asked _ _ args (FdUse.fills index count _ _) =
+    (returns_one asked ≡ false)
+    × (List.isEmpty (rooms_in (List.eraseIdx args index)) ≡ true)
+    × ((reply : SyscallReply)
+        → shown_by reply asked ≡ numbers_in (get_or (map numbers reply.outputs) 0 []))
+    × IsWhole (4 * count) (room_at args index)
+Suits asked words allowed _ (FdUse.replaces index _) =
+    ((result : U64)
+      → allowed result ≡ true
+      → isErrno result ≡ false
+      → toNat result ≡ argNat words index)
+    × (argNat words index == argNat words 0 ≡ true
+        → (reply : SyscallReply) → shown_by reply asked ≡ [])
+    × (argNat words index == argNat words 0 ≡ false
+        → (may_remove asked (argNat words index) ≡ true)
+          × ((reply : SyscallReply) → shown_by reply asked ≡ [ argNat words index ]))
+Suits asked words _ _ (FdUse.closes first last) =
+    (last ≡ first) × (is_close_of asked (argNat words first) ≡ true)
+Suits _ _ _ _ FdUse.setsLimit = ⊥
+Suits asked _ _ _ _ =
+    (returns_one asked ≡ false) × ((reply : SyscallReply) → shown_by reply asked ≡ [])
+
+pub was_admitted : (test : Bool) (old new : State)
+    → (if test then some old else none) ≡ some new
+    → (test ≡ true) × (old ≡ new)
+was_admitted true old new same = (refl, some-injective old new same)
+was_admitted false _ new never = absurd (none-ne-some new never)
+
+pub is_allowed : (allowed : U64 → Bool) (args : List Marshalled) (reply : SyscallReply)
+    → wellFormedReply allowed args reply ≡ true
+    → allowed reply.result ≡ true
+unfolding wellFormedReply
+is_allowed _ _ _ fits = grind_qf only fits
+
+-- It takes every error, so none has to come in as a refusal.
+abbrev pub TakesErrors : (SyscallReply → State → Option State) → Type 0
+TakesErrors ends =
+    (reply : SyscallReply) (old : State)
+    → isErrno reply.result ≡ true
+    → is_some (ends reply old) ≡ true
+
+pub not_refused :
+    (ends : SyscallReply → State → Option State) (reply : SyscallReply) (old new : State)
+    → TakesErrors ends
+    → orRefusal ends reply old ≡ some new
+    → ends reply old ≡ some new
+unfolding orRefusal admitIf State-refuses isRefusal
+not_refused ends reply old new takes same =
+    by_option (ends reply old)
+      (λ barred.
+        by_cases (isErrno reply.result)
+          (λ failed. absurd (false≢true (ap is_some (sym barred) ∙ takes reply old failed)))
+          λ passed. absurd (none-ne-some new (rw (barred, passed) at same)))
+      λ _ found. found ∙ rw found at same

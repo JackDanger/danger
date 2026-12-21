@@ -1,0 +1,679 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The recipe at an address, and the one that a table's head leads to.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use FunctionId, Impl, ImplId, TypeDefinition, TypeId
+from RattleLanguage.Types use
+    Concrete, GenericArgs, a_const, array_of, as_const, from_args, instance_of, maybe_uninit_of,
+    next_arg, no_args, scalar, simd_of, to_args, witness_of
+from RattleTableRuntime.Contents use is_witness_value
+from RattleTableRuntime.Keys use
+    count_below, head_for, is_global, key_count, unit_in, with_arguments
+from RattleTableRuntime.Proofs.Steps.Decoding use Indexes, as_numbers, indexed, same_inside
+from RattleTableRuntime.Proofs.Tables use inspect_table, table_fits
+from RattleTableRuntime.Protocol use IsCache
+from RattleTables.Encoding use
+    Entry, HasCode, HasEntries, HasImpl, HasRecipe, HasType, HasUnit, IsConstantAt, IsConstantTable,
+    IsLinked, Leads, a_unit, are_globals, is_plain_function, is_plain_type, is_scalar, is_zero, past
+from RattleTables.Executable use Executable, item_of, number_at
+from RattleTables.Format use
+    const_head, depth_unit, first_address, first_argument, impl_kind, plain_kind, type_kind,
+    vtable_flag, zero_const
+from RattleTables.Proofs.Lists use inspect, is_inside
+from RattleTables.Recipe use
+    IsCodeRecipe, IsImplRecipe, IsRecipeOf, IsTypeRecipe, MethodRow, Recipe, Row, for_code,
+    for_impl, for_type, is_constant, kind_of, of_code, of_impl, of_type
+from RattleTables.Requests use Needs
+from RattleTables.Steps use Step, arguments_of
+from RattleTables.Stored use Tables
+from RattleTables.Table use
+    Item, Table, descriptor, fields_of, function_item, globals, impl_item, or_zero, scope_item,
+    scope_table, startup_item, type_item, uncallable, value_table, vtable, word_at
+from RattleTables.View use Represents, View
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, length-map
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub address_part : ℕ → ℕ
+address_part n = bit_and n 0xFFFF_FFFF_FFFF
+
+pub address_part_is : (n : ℕ) → address_part n ≡ n % 2 ^ 48
+address_part_is = bit_and-two-pow-sub-one 48
+
+pub from_args-to_args : (values : List Concrete) → from_args (to_args values) ≡ values
+from_args-to_args [] = refl
+from_args-to_args (first ∷ rest) = λ i. first ∷ from_args-to_args rest i
+
+pub to_args-from_args : (values : GenericArgs) → to_args (from_args values) ≡ values
+to_args-from_args no_args = refl
+to_args-from_args (next_arg first rest) = ap (next_arg first) (to_args-from_args rest)
+
+pub element_of_map : {A B : Type 0} (f : A → B) (list : List A) (index : ℕ)
+    → get_elem? (map f list) index ≡ bind (get_elem? list index) λ a. some (f a)
+element_of_map _ [] _ = refl
+element_of_map _ (_ ∷ _) zero = refl
+element_of_map f (_ ∷ rest) (suc index) = element_of_map f rest index
+
+pub before_map : {A B : Type 0} (f : A → B) (list : List A) (index : ℕ) (b : B)
+    → get_elem? (map f list) index ≡ some b
+    → (a : A) × (get_elem? list index ≡ some a) × (f a ≡ b)
+before_map f list index b found =
+    let it =
+      bind_found (get_elem? list index) (λ a. some (f a))
+        (sym (element_of_map f list index) ∙ found) in
+    (it.0, it.1, same_inside it.2)
+
+pub is_outside :
+    {A : Type 0} (list : List A) (index : ℕ) → get_elem? list index ≡ none → length list ≤ index
+is_outside [] _ _ = omega
+is_outside (_ ∷ _) zero wrong = absurd (none-ne-some _ (sym wrong))
+is_outside (_ ∷ rest) (suc index) lacks = omega only (is_outside rest index lacks)
+
+mod _ {executable : Executable} (linked : IsLinked executable) where
+  pub byte_at : (size address n : ℕ)
+      → number_at executable (suc size) address ≡ some n
+      → (low : ℕ) × (high : ℕ) × (executable.byte address ≡ some low)
+        × (number_at executable size (address + 1) ≡ some high)
+        × (n ≡ low + 256 * high)
+  byte_at size address n holds =
+      let low =
+        bind_found (executable.byte address)
+          (λ own. bind (number_at executable size (address + 1)) λ rest. some (own + 256 * rest))
+          holds in
+      let high =
+        bind_found (number_at executable size (address + 1)) (λ rest. some (low.0 + 256 * rest))
+          low.2 in
+      (low.0, high.0, low.1, high.1, sym (same_inside high.2))
+
+  pub unit_fits : (address n : ℕ)
+      → HasUnit executable address n
+      → 4096 ≤ address × address < 2 ^ 47 × n < 2 ^ 16
+  unit_fits address n holds =
+      let first = byte_at 1 address n holds in
+      let second = byte_at 0 (address + 1) first.1 first.3 in
+      let a = linked.is_placed.bytes_fit _ _ first.2 in
+      let b = linked.is_placed.bytes_fit _ _ second.2 in
+      (a.0, a.1, omega only (first.4, second.4, same_inside second.3, a.2, b.2))
+
+  pub leads_to : (address : ℕ) (target : Option ℕ)
+      → Leads executable address target
+      → (n : ℕ) × (target ≡ some n) × Leads executable address (some n)
+  leads_to _ _ it = (it.1, it.3, (it.0, it.1, it.2, refl, it.4))
+
+  pub record ImplAt (id : ImplId) (recipe : ℕ) : Type 0 where
+    pub impl : Impl
+    pub word_count : ℕ
+    pub parts : List Row
+    pub methods : List MethodRow
+    pub is_declared : executable.program.declarations.impls id ≡ some impl
+    pub is_recipe : IsImplRecipe executable.program.declarations id impl word_count parts methods
+    pub has :
+        HasImpl executable recipe
+          (record {
+            argument_count = impl.generics.parameter_count;
+            word_count = word_count;
+            contents = of_impl parts methods impl.constants;
+          })
+          parts methods impl.constants
+    pub contents : (linked.recipe_of (impl_item id)).contents ≡ of_impl parts methods impl.constants
+
+  pub record TypeAt (id : TypeId) (recipe : ℕ) : Type 0 where
+    pub definition : TypeDefinition
+    pub word_count : ℕ
+    pub shared : List Step
+    pub fields : List Row
+    pub is_declared : executable.program.declarations.types id ≡ some definition
+    pub is_recipe :
+        IsTypeRecipe executable.program.declarations id definition word_count shared fields
+    pub has :
+        HasType executable recipe
+          (record {
+            argument_count = definition.generics.parameter_count;
+            word_count = word_count;
+            contents = of_type definition shared fields;
+          })
+          definition shared fields
+    pub contents : (linked.recipe_of (type_item id)).contents ≡ of_type definition shared fields
+    pub counts :
+        (linked.recipe_of (type_item id)).argument_count ≡ definition.generics.parameter_count
+
+  pub record CodeAt (item : Item) (recipe : ℕ) : Type 0 where
+    pub needs : Needs
+    pub argument_count : ℕ
+    pub word_count : ℕ
+    pub thunk : Option FunctionId
+    pub row : Option Row
+    pub has_needs : executable.needs item ≡ some needs
+    pub own_thunk : (id : FunctionId) → thunk ≡ some id → item ≡ function_item id
+    pub is_recipe : IsCodeRecipe executable item needs argument_count word_count row
+    pub has :
+        HasCode executable recipe
+          (kind_of executable item needs)
+          (record {
+            argument_count = argument_count;
+            word_count = word_count;
+            contents = of_code (kind_of executable item needs) thunk row;
+          })
+          thunk row
+    pub contents :
+        (linked.recipe_of item).contents ≡ of_code (kind_of executable item needs) thunk row
+    pub counts : (linked.recipe_of item).word_count ≡ word_count
+
+  abbrev pub RecipeAt : Item → (recipe : ℕ) → Type 0
+  RecipeAt (type_item id) = TypeAt id
+  RecipeAt (impl_item id) = ImplAt id
+  RecipeAt item = CodeAt item
+
+  as_code : (recipe : ℕ) (item : Item) → CodeAt item recipe → RecipeAt item recipe
+  as_code _ (type_item _) it = absurd it.is_recipe.is_code
+  as_code _ (impl_item _) it = absurd it.is_recipe.is_code
+  as_code _ (function_item _) it = it
+  as_code _ (scope_item _) it = it
+  as_code _ (startup_item _) it = it
+
+  by_kind : (recipe : ℕ) (item : Item) (it : Recipe)
+      → IsRecipeOf executable item it
+      → HasRecipe executable recipe it
+      → linked.recipe_of item ≡ it
+      → RecipeAt item recipe
+  by_kind _ _ _ (for_type {id} {word_count} {shared} {fields} own declared right) has same =
+      record {
+        definition = own;
+        word_count = word_count;
+        shared = shared;
+        fields = fields;
+        is_declared = declared;
+        is_recipe = right;
+        has = has;
+        contents = λ i. (same i).contents;
+        counts = λ i. (same i).argument_count;
+      }
+  by_kind _ _ _ (for_impl {id} {word_count} {parts} {methods} own declared right) has same =
+      record {
+        impl = own;
+        word_count = word_count;
+        parts = parts;
+        methods = methods;
+        is_declared = declared;
+        is_recipe = right;
+        has = has;
+        contents = λ i. (same i).contents;
+      }
+  by_kind recipe _ _
+        (for_code {item} {argument_count} {word_count} {thunk} {row} needs has_needs own right) has
+        same =
+      as_code recipe item (record {
+        needs = needs;
+        argument_count = argument_count;
+        word_count = word_count;
+        thunk = thunk;
+        row = row;
+        has_needs = has_needs;
+        own_thunk = own;
+        is_recipe = right;
+        has = has;
+        contents = λ i. (same i).contents;
+        counts = λ i. (same i).word_count;
+      })
+
+  pub recipe_at : (item : Item) (recipe : ℕ)
+      → executable.recipe_address item ≡ some recipe
+      → RecipeAt item recipe
+  recipe_at item recipe found =
+      let it = linked.has_recipe item recipe found in
+      by_kind recipe item (linked.recipe_of item) it.0 it.1 refl
+
+  pub header_at : (recipe : ℕ) (entries : List Entry)
+      → HasEntries executable recipe entries recipe
+      → Indexes executable recipe recipe entries (λ _. Unit) 0
+  header_at recipe entries = indexed executable recipe recipe entries λ _. Unit
+
+  pub record ImplHeader (recipe : ℕ) (impl : Impl) (word_count : ℕ) : Type 0 where
+    pub kind : HasUnit executable (past recipe 0) impl_kind
+    pub arguments : HasUnit executable (past recipe 1) impl.generics.parameter_count
+    pub words : HasUnit executable (past recipe 2) word_count
+    pub parts : HasUnit executable (past recipe 3) (length impl.parts)
+    pub methods : HasUnit executable (past recipe 4) (length impl.methods)
+    pub constants : HasUnit executable (past recipe 5) (length impl.constants)
+
+  pub impl_units : {id recipe : ℕ} (it : ImplAt id recipe) → ImplHeader recipe it.impl it.word_count
+  impl_units {id} {recipe} it =
+      let own =
+        header_at recipe
+          (map a_unit [ impl_kind, it.impl.generics.parameter_count, it.word_count, length it.parts,
+            length it.methods, length it.impl.constants ])
+          it.has.header in
+      record {
+        kind = own.0;
+        arguments = own.1.0;
+        words = own.1.1.0;
+        parts = own.1.1.1.0 ∙ ap some it.is_recipe.as_many.0;
+        methods = own.1.1.1.1.0 ∙ ap some it.is_recipe.as_many.1;
+        constants = own.1.1.1.1.1.0;
+      }
+
+  pub type_header_at : {id recipe : ℕ} (it : TypeAt id recipe)
+      → HasUnit executable (past recipe 0) type_kind
+        × HasUnit executable (past recipe 1) it.definition.generics.parameter_count
+  type_header_at {id} {recipe} it =
+      let own =
+        header_at recipe
+          (map a_unit [ type_kind, it.definition.generics.parameter_count, it.word_count ])
+          it.has.header in
+      (own.0, own.1.0)
+
+  pub type_words_at :
+      {id recipe : ℕ} (it : TypeAt id recipe) → HasUnit executable (past recipe 2) it.word_count
+  type_words_at {id} {recipe} it =
+      (header_at recipe
+        (map a_unit [ type_kind, it.definition.generics.parameter_count, it.word_count ])
+        it.has.header).1.1.0
+
+  pub code_header : {item : Item} {recipe : ℕ} (it : CodeAt item recipe)
+      → HasUnit executable (past recipe 0) (kind_of executable item it.needs)
+        × HasUnit executable (past recipe 1) it.argument_count
+        × HasUnit executable
+            (past recipe 2)
+            (cond (eqb (kind_of executable item it.needs) plain_kind) 1 it.word_count)
+  code_header {item} {recipe} it =
+      let kind = kind_of executable item it.needs in
+      let own =
+        header_at recipe
+          (map a_unit [ kind, it.argument_count, cond (eqb kind plain_kind) 1 it.word_count ])
+          it.has.header in
+      (own.0, own.1.0, own.1.1.0)
+
+  pub recipe_fits : (item : Item) (recipe : ℕ)
+      → executable.recipe_address item ≡ some recipe
+      → 4096 ≤ recipe × recipe < 2 ^ 47
+  recipe_fits item recipe found =
+      let own = first item (recipe_at item recipe found) in
+      let fits = unit_fits _ own.0 own.1 in (omega only fits.0, omega only fits.1)
+    where
+      first : (own : Item) → RecipeAt own recipe → (n : ℕ) × HasUnit executable (past recipe 0) n
+      first (type_item _) it = (type_kind, (type_header_at it).0)
+      first (impl_item _) it = (impl_kind, (impl_units it).kind)
+      first (function_item _) it = (_, (code_header it).0)
+      first (scope_item _) it = (_, (code_header it).0)
+      first (startup_item _) it = (_, (code_header it).0)
+
+  pub counts_of : (item : Item) (recipe : ℕ)
+      → executable.recipe_address item ≡ some recipe
+      → (key_count executable recipe ≡ unit_in executable recipe 1)
+        × (count_below executable recipe ≡ unit_in executable recipe 2)
+  counts_of item recipe found =
+      let fits = recipe_fits item recipe found in
+      let same : recipe % depth_unit ≡ recipe = omega only fits.1 in
+      (grind_qf only (same, fits.0, fits.1), grind_qf only (same, fits.0, fits.1))
+
+  pub has_arguments : (item : Item) (count head : ℕ)
+      → with_arguments executable item count ≡ some head
+      → (executable.recipe_address item ≡ some head)
+        × (key_count executable head ≡ count)
+        × 0 < count
+  has_arguments item count head found =
+      let it =
+        bind_found (executable.recipe_address item)
+          (λ recipe. only_if (ltb 0 count && eqb (unit_in executable recipe 1) count) recipe)
+          found in
+      let same : it.0 ≡ head = grind_qf only it.2 in
+      let at = it.1 ∙ ap some same in
+      (at, (counts_of item head at).0 ∙ grind_qf only (it.2, same), grind_qf only it.2)
+
+  pub witness_head : (id : ImplId) (arguments : GenericArgs) (head : ℕ)
+      → head_for executable (value_table (witness_of id arguments)) ≡ some head
+      → (executable.recipe_address (impl_item id) ≡ some head)
+        × length (from_args arguments) ≤ unit_in executable head 1
+  witness_head id arguments head found =
+      let it =
+        bind_found (executable.recipe_address (impl_item id))
+          (λ recipe.
+            only_if (leb (length (from_args arguments)) (unit_in executable recipe 1)) recipe)
+          found in
+      let same : it.0 ≡ head = grind_qf only it.2 in
+      (it.1 ∙ ap some same, grind_qf only (it.2, same))
+
+  pub arguments_fit : (table : Table) (head : ℕ)
+      → head_for executable table ≡ some head
+      → length (arguments_of table) ≤ key_count executable head
+  arguments_fit (value_table (scalar _)) _ _ = omega
+  arguments_fit (value_table (a_const _)) _ _ = omega
+  arguments_fit (value_table (array_of _ _)) _ same =
+      subst (λ n. 2 ≤ key_count executable n) (same_inside same) let two : 2 ≤ 2 = omega in two
+  arguments_fit (value_table (simd_of _ _)) _ same =
+      subst (λ n. 2 ≤ key_count executable n) (same_inside same) let two : 2 ≤ 2 = omega in two
+  arguments_fit (value_table (maybe_uninit_of _)) _ same =
+      subst (λ n. 1 ≤ key_count executable n) (same_inside same) let one : 1 ≤ 1 = omega in one
+  arguments_fit (value_table (instance_of id arguments)) head found =
+      omega only ((has_arguments (type_item id) (length (from_args arguments)) head found).1,
+        length-map (from_args arguments) value_table)
+  arguments_fit (value_table (witness_of id arguments)) head found =
+      let it = witness_head id arguments head found in
+      omega only
+        (it.1, (counts_of (impl_item id) head it.0).0, length-map (from_args arguments) value_table)
+  arguments_fit (vtable (witness_of id _)) head found =
+      let it =
+        bind_found (executable.recipe_address (impl_item id))
+          (λ recipe. some (recipe + vtable_flag)) found in
+      grind_qf only it.2
+  arguments_fit (vtable (scalar _)) _ wrong = absurd (none-ne-some _ wrong)
+  arguments_fit (vtable (a_const _)) _ wrong = absurd (none-ne-some _ wrong)
+  arguments_fit (vtable (array_of _ _)) _ wrong = absurd (none-ne-some _ wrong)
+  arguments_fit (vtable (simd_of _ _)) _ wrong = absurd (none-ne-some _ wrong)
+  arguments_fit (vtable (maybe_uninit_of _)) _ wrong = absurd (none-ne-some _ wrong)
+  arguments_fit (vtable (instance_of _ _)) _ wrong = absurd (none-ne-some _ wrong)
+  arguments_fit (descriptor callee) head found =
+      omega only
+        ((has_arguments (function_item callee.id) (length callee.generic_args) head found).1,
+          length-map callee.generic_args value_table)
+  arguments_fit uncallable _ _ = omega
+  arguments_fit (fields_of _) _ _ = omega
+  arguments_fit (globals _) _ _ = omega
+  arguments_fit (scope_table id witness enclosing) head found =
+      omega only
+        (has_arguments (scope_item id) (length (arguments_of (scope_table id witness enclosing)))
+          head found).1
+
+  -- What a constant can be.
+  pub record ConstantFacts (address : ℕ) (table : Table) : Type 0 where
+    pub has_no_arguments : arguments_of table ≡ []
+    pub is_no_vtable : (witness : Concrete) → ¬ (table ≡ vtable witness)
+    pub if_item : is_global table ≡ false → item_of executable table ≡ none
+    pub if_value : (value : Concrete)
+        → table ≡ value_table value
+        → ((is_constant value ≡ true) × IsConstantTable executable address value)
+          ⊎ ((value ≡ a_const 0)
+              × (number_at executable 8 address ≡ some const_head)
+              × (number_at executable 8 (address + 24) ≡ some 0))
+
+  pub plain_type_at : (id recipe : ℕ)
+      → executable.recipe_address (type_item id) ≡ some recipe
+      → HasUnit executable (past recipe 1) 0
+      → (position : ℕ) × HasUnit executable (past recipe 3) position
+        × IsConstantTable executable (past recipe position) (instance_of id no_args)
+  plain_type_at id recipe found plain =
+      let own : TypeAt id recipe = recipe_at (type_item id) recipe found in
+      let it =
+        linked.has_table id recipe found
+          (own.counts ∙ same_inside (sym (type_header_at own).1 ∙ plain)) in
+      (it.0, it.1, it.3.0)
+
+  pub constant_facts : (address : ℕ) (table : Table)
+      → IsConstantAt executable address table
+      → ConstantFacts address table
+  constant_facts address _ (is_scalar index ty found at) = record {
+    has_no_arguments = refl;
+    is_no_vtable = λ _ wrong. cc only wrong;
+    if_item = λ _. refl;
+    if_value = λ value same. inl (
+        subst (λ it. (is_constant it ≡ true) × IsConstantTable executable address it)
+          (let own : scalar ty ≡ value = cc only same in own) (refl,
+            subst⁻¹ (λ n. IsConstantTable executable n (scalar ty)) at
+              (linked.has_scalar index ty found)));
+  }
+  constant_facts address _ (is_zero at) = record {
+    has_no_arguments = refl;
+    is_no_vtable = λ _ wrong. cc only wrong;
+    if_item = λ _. refl;
+    if_value = λ _ same. inr (cc only same, ap (number_at executable 8) at ∙ linked.has_zero.0,
+        ap (number_at executable 8) (
+            as_numbers (address + 24)
+              (word_at executable.built_in_address (zero_const + first_argument)) (omega only at))
+          ∙ linked.has_zero.1);
+  }
+  constant_facts address _ (is_plain_type id recipe position found plain has_position at) =
+      let own = plain_type_at id recipe found plain in
+      record {
+        has_no_arguments = refl;
+        is_no_vtable = λ _ wrong. cc only wrong;
+        if_item = λ _. refl;
+        if_value = λ value same. inl (
+            subst (λ it. (is_constant it ≡ true) × IsConstantTable executable address it)
+              (let it : instance_of id no_args ≡ value = cc only same in it) (refl,
+                subst (λ n. IsConstantTable executable n (instance_of id no_args))
+                  (as_numbers (past recipe own.0) address
+                    (omega only (at, same_inside (sym own.1 ∙ has_position))))
+                  own.2));
+      }
+  constant_facts _ _ (is_plain_function _ _) = record {
+    has_no_arguments = refl;
+    is_no_vtable = λ _ wrong. cc only wrong;
+    if_item = λ _. refl;
+    if_value = λ _ wrong. absurd (cc only wrong);
+  }
+  constant_facts _ _ (are_globals _ _) = record {
+    has_no_arguments = refl;
+    is_no_vtable = λ _ wrong. cc only wrong;
+    if_item = λ wrong. absurd (cc only wrong);
+    if_value = λ _ wrong. absurd (cc only wrong);
+  }
+
+  -- What a value's head says of it.
+  pub record Tells (head : ℕ) (value : Concrete) : Type 0 where
+    pub if_const : eqb head const_head ≡ is_some (as_const value)
+    pub if_constant : eqb head 0 ≡ is_constant value
+    pub if_small : head < first_address → is_witness_value value ≡ false
+    pub if_large :
+        first_address ≤ head
+        → (kind : ℕ) × HasUnit executable (past head 0) kind
+          × (eqb kind impl_kind ≡ is_witness_value value)
+
+  small_tells : (head own : ℕ) (value : Concrete)
+      → own ≡ head
+      → own < 5
+      → eqb own const_head ≡ is_some (as_const value)
+      → eqb own 0 ≡ is_constant value
+      → is_witness_value value ≡ false
+      → Tells head value
+  small_tells head own value same small a b c =
+      subst (λ n. Tells n value) same
+        (record {
+          if_const = a;
+          if_constant = b;
+          if_small = λ _. c;
+          if_large = λ large. absurd (omega only (small, large));
+        })
+
+  constant_tells :
+      (head : ℕ) (value : Concrete) → 0 ≡ head → is_constant value ≡ true → Tells head value
+  constant_tells head (scalar ty) same _ = small_tells head 0 (scalar ty) same omega refl refl refl
+  constant_tells head (instance_of id arguments) same fixed =
+      small_tells head 0 (instance_of id arguments) same omega refl (sym fixed) refl
+  constant_tells _ (a_const _) _ wrong = absurd (cc only wrong)
+  constant_tells _ (array_of _ _) _ wrong = absurd (cc only wrong)
+  constant_tells _ (simd_of _ _) _ wrong = absurd (cc only wrong)
+  constant_tells _ (maybe_uninit_of _) _ wrong = absurd (cc only wrong)
+  constant_tells _ (witness_of _ _) _ wrong = absurd (cc only wrong)
+
+  head_tells : (head : ℕ) (value : Concrete)
+      → head_for executable (value_table value) ≡ some head
+      → head < 2 ^ 47 × Tells head value
+  head_tells _ (scalar _) wrong = absurd (none-ne-some _ wrong)
+  head_tells head (array_of a b) same = (omega only (same_inside same),
+      small_tells head 1 (array_of a b) (same_inside same) omega refl refl refl)
+  head_tells head (simd_of a b) same = (omega only (same_inside same),
+      small_tells head 2 (simd_of a b) (same_inside same) omega refl refl refl)
+  head_tells head (maybe_uninit_of a) same = (omega only (same_inside same),
+      small_tells head 3 (maybe_uninit_of a) (same_inside same) omega refl refl refl)
+  head_tells head (a_const n) found =
+      let same : 4 ≡ head = grind_qf only found in
+      (omega only same, small_tells head 4 (a_const n) same omega refl refl refl)
+  head_tells head (instance_of id no_args) found =
+      absurd (omega only (has_arguments (type_item id) 0 head found).2)
+  head_tells head (instance_of id (next_arg first rest)) found =
+      let at =
+        (has_arguments (type_item id) (length (from_args (next_arg first rest))) head found).0 in
+      let fits = recipe_fits (type_item id) head at in
+      let own : TypeAt id head = recipe_at (type_item id) head at in
+      (fits.1,
+        record {
+          if_const = grind_qf only fits.0;
+          if_constant = grind_qf only fits.0;
+          if_small = λ _. refl;
+          if_large = λ _. (type_kind, (type_header_at own).0, refl);
+        })
+  head_tells head (witness_of id arguments) found =
+      let at = (witness_head id arguments head found).0 in
+      let fits = recipe_fits (impl_item id) head at in
+      let own : ImplAt id head = recipe_at (impl_item id) head at in
+      (fits.1,
+        record {
+          if_const = grind_qf only fits.0;
+          if_constant = grind_qf only fits.0;
+          if_small = λ small. absurd (omega only (small, fits.0));
+          if_large = λ _. (impl_kind, (impl_units own).kind, refl);
+        })
+
+  pub record HeadAt (view : View) (address : ℕ) (value : Concrete) : Type 0 where
+    pub n : ℕ
+    pub has_word : view.word (word_at address 0) ≡ some n
+    pub tells : Tells (address_part n) value
+    pub if_zero : address_part n ≡ 0 → IsConstantTable executable address value
+
+  pub record WitnessAt (view : View) (address : ℕ) (witness : Concrete) : Type 0 where
+    pub n : ℕ
+    pub has_word : view.word (word_at address 0) ≡ some n
+    pub id : ImplId
+    pub arguments : GenericArgs
+    pub is_witness : witness ≡ witness_of id arguments
+    pub has_recipe : executable.recipe_address (impl_item id) ≡ some (address_part n)
+    pub has_head : head_for executable (value_table witness) ≡ some (address_part n)
+    pub at : ImplAt id (address_part n)
+    pub are_few : length (from_args arguments) ≤ at.impl.generics.parameter_count
+    pub key : (index : ℕ)
+        → index < at.impl.generics.parameter_count
+        → (own : ℕ) × (view.word (word_at address (index + first_argument)) ≡ some own)
+          × (eqb own 1 ≡ leb (length (from_args arguments)) index)
+
+  mod _ {tables : Tables} (is_cache : IsCache linked tables) where
+    pub moved_word : {a b n : ℕ} → a ≡ b → tables.view.word a ≡ some n → tables.view.word b ≡ some n
+    moved_word same holds = ap tables.view.word (sym same) ∙ holds
+
+    pub argument_word : {address : ℕ} (table : Table)
+        → tables.view.table_at address ≡ some table
+        → (index : ℕ) (own : Table) → get_elem? (arguments_of table) index ≡ some own
+        → (n : ℕ) × (tables.view.word (word_at address (index + first_argument)) ≡ some n)
+          × (tables.view.table_at n ≡ some own)
+    argument_word {address} table is_table index own found =
+        elim (inspect_table linked is_cache is_table) [
+          | inl fixed ↦ absurd (
+              none-ne-some _ (
+                ap (λ list. get_elem? list index)
+                  (sym (constant_facts address table fixed).has_no_arguments)
+                ∙ found))
+          | inr it ↦
+              let word = it.key index (
+                omega only (is_inside (arguments_of table) index found,
+                  arguments_fit table it.head it.has_head)) in
+              (word.0, moved_word omega word.1, word.2.if_given own found)
+        ]
+
+    pub head_at : {address : ℕ} (value : Concrete)
+        → Represents tables.view address value
+        → HeadAt tables.view address value
+    head_at {address} value is_table = elim (inspect_table linked is_cache is_table) [
+      | inl fixed ↦ elim ((constant_facts address (value_table value) fixed).if_value value refl) [
+        | inl it ↦ record {
+          n = 0;
+          has_word = moved_word omega (is_cache.has_constants.word address 0 it.1.head);
+          tells = constant_tells 0 value refl it.0;
+          if_zero = λ _. it.1;
+        }
+        | inr it ↦ record {
+          n = 4;
+          has_word = moved_word omega (is_cache.has_constants.word address 4 it.1);
+          tells = subst⁻¹ (Tells 4) it.0 (small_tells 4 4 (a_const 0) refl omega refl refl refl);
+          if_zero = λ wrong. absurd (omega only (as_numbers 4 0 wrong));
+        }
+      ]
+      | inr it ↦
+          let told = head_tells it.head value it.has_head in
+          let n = it.depth * depth_unit + it.head in
+          let same : it.head ≡ address_part n = omega only (address_part_is n, told.0) in
+          record {
+            n = n;
+            has_word = moved_word omega it.head_word.0;
+            tells = subst (λ own. Tells own value) same told.1;
+            if_zero = λ empty. absurd (
+                is_no_constant value it.head it.has_head
+                  (grind_qf only (told.1.if_constant, same, empty)));
+          }
+    ]
+      where
+        is_no_constant : (own : Concrete) (head : ℕ)
+            → head_for executable (value_table own) ≡ some head
+            → ¬ (is_constant own ≡ true)
+        is_no_constant (scalar _) _ wrong _ = none-ne-some _ wrong
+        is_no_constant (instance_of id no_args) head found _ =
+            omega only (has_arguments (type_item id) 0 head found).2
+        is_no_constant (instance_of _ (next_arg _ _)) _ _ wrong = cc only wrong
+        is_no_constant (a_const _) _ _ wrong = cc only wrong
+        is_no_constant (array_of _ _) _ _ wrong = cc only wrong
+        is_no_constant (simd_of _ _) _ _ wrong = cc only wrong
+        is_no_constant (maybe_uninit_of _) _ _ wrong = cc only wrong
+        is_no_constant (witness_of _ _) _ _ wrong = cc only wrong
+
+    pub witness_at : {address : ℕ} (witness : Concrete)
+        → Represents tables.view address witness
+        → is_witness_value witness ≡ true
+        → WitnessAt tables.view address witness
+    witness_at (scalar _) _ wrong = absurd (cc only wrong)
+    witness_at (instance_of _ _) _ wrong = absurd (cc only wrong)
+    witness_at (a_const _) _ wrong = absurd (cc only wrong)
+    witness_at (array_of _ _) _ wrong = absurd (cc only wrong)
+    witness_at (simd_of _ _) _ wrong = absurd (cc only wrong)
+    witness_at (maybe_uninit_of _) _ wrong = absurd (cc only wrong)
+    witness_at {address} (witness_of id arguments) is_table _ =
+        elim (inspect_table linked is_cache is_table) [
+          | inl fixed ↦
+              elim ((constant_facts address _ fixed).if_value (witness_of id arguments) refl) [
+                | inl wrong ↦ absurd (cc only wrong.0)
+                | inr wrong ↦ absurd (cc only wrong.0)
+              ]
+          | inr it ↦
+              let head = witness_head id arguments it.head it.has_head in
+              let n = it.depth * depth_unit + it.head in
+              let same : it.head ≡ address_part n =
+                omega only (address_part_is n, (recipe_fits (impl_item id) it.head head.0).1) in
+              let has_recipe = head.0 ∙ ap some same in
+              let at : ImplAt id (address_part n) =
+                recipe_at (impl_item id) (address_part n) has_recipe in
+              let count : unit_in executable it.head 1 ≡ at.impl.generics.parameter_count =
+                ap (λ own. unit_in executable own 1) same ∙ ap or_zero (impl_units at).arguments in
+              let all = map value_table (from_args arguments) in
+              record {
+                n = n;
+                has_word = moved_word omega it.head_word.0;
+                id = id;
+                arguments = arguments;
+                is_witness = refl;
+                has_recipe = has_recipe;
+                has_head = it.has_head ∙ ap some same;
+                at = at;
+                are_few = omega only (head.1, count);
+                key = λ index inside.
+                    let word =
+                      it.key index
+                        (omega only (inside, count, (counts_of (impl_item id) it.head head.0).0)) in
+                    (word.0, moved_word omega word.1,
+                      elim (inspect (get_elem? all index)) [
+                        | inl lacks ↦ grind_qf only (as_numbers word.0 1 (word.2.otherwise lacks),
+                            is_outside all index lacks,
+                            length-map (from_args arguments) value_table)
+                        | inr own ↦
+                            grind_qf only
+                              ((table_fits linked is_cache (word.2.if_given own.0 own.1)).0,
+                                is_inside all index own.1,
+                                length-map (from_args arguments) value_table)
+                      ]);
+              }
+        ]

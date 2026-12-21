@@ -1,0 +1,172 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- What a `RefCell<T>` and its guards mean.
+mod RefCell {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from Rattle.core.specs.Threads.AtomicWord use a_u32, word_type
+from Rattle.core.specs.Cells.Counting {𝓁} use fcounted, fpiece, halved_times
+from Rattle.core.specs.Objects.DynGuard {𝓁} use Guarding, a_counted_reader, guard_definition
+from Rattle.core.specs.Threads.Guarded use value_in
+from RattleAssertions.Shares use Share, whole
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Atom {𝓁} use is_atom_alive
+from RattleOwnership.Builtin {𝓁} use fmut, freadable
+from RattleOwnership.Formula {𝓁} use
+    Definition, Formula, fatom, fborrow, fdead, fhere, fincluded, fown, fpoints, fshared,
+    fsome_name, fvariable, fwand, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Formula.Forms {𝓁} use fplace
+from RattleOwnership.Lifetime use Lifetime, meet
+from RattleOwnership.Model use Model, nil, number, pair
+from RattleOwnership.Name {𝓁} use Name
+from RattleOwnership.References use mut
+from RattleOwnership.Values use IsPlace, field_pointer
+from RattleSpecs.Ambient {𝓁} use fkey
+from RattleSpecs.Threads {𝓁} use fthread_cell
+from native.Bool use leb
+from std.Bool use cond
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub writing : ℕ
+writing = 4294967295
+
+-- A flag from here on is 2^32 less the number of writers.
+abbrev pub max_writers : ℕ
+max_writers = 2147483648
+
+-- How a cell was shared.
+pub record Sharing : Type 0 where
+  pub flag : Pointer
+  pub value : Pointer
+  pub lifetime : Lifetime
+  -- A ghost variable, which names the atom that the value is lent for.
+  pub phase : ℕ
+
+-- Between writers the value is shared for the atom ν, whose pieces γ counts.
+abbrev pub fphase : Sharing → (ν γ : ℕ) → Share → Formula
+fphase s ν γ r = fatom (is_atom_alive ν λ _. r) ⋆ fvariable s.phase r (pair (number ν) (number γ))
+
+abbrev pub while_writing : (ν γ : ℕ) → Model
+while_writing ν γ = pair (pair (number ν) (number γ)) nil
+
+-- Writers have parts of the value for the atom ν, whose pieces γ counts.
+abbrev pub fwriting : Sharing → (ν γ : ℕ) → Share → Formula
+fwriting s ν γ r = fatom (is_atom_alive ν λ _. r) ⋆ fvariable s.phase r (while_writing ν γ)
+
+-- Which piece a writer has: the counter, and the piece's number.
+abbrev pub Piece : Type 0
+Piece = ℕ × ℕ
+
+abbrev pub share_of : Piece → Share
+share_of k = halved_times (suc k.1)
+
+-- A writer's piece is in two parts, since it lends the atom's.
+abbrev pub fatom_part : (ν : ℕ) → Piece → Formula
+fatom_part ν k = fatom (is_atom_alive ν λ _. share_of k)
+
+abbrev pub fwriter : Sharing → (ν : ℕ) → Piece → Formula
+fwriter s ν k = fvariable s.phase (share_of k) (while_writing ν k.0) ⋆ fkey k.0 0 k.1
+
+abbrev pub guard_value : Concrete → Sharing → Value
+guard_value c s = aggregate c 0 (to_values [ ptr s.flag, ptr s.value ])
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub fcontent : Name → Sharing → Formula
+  fcontent T s = fborrow s.lifetime (fsome Model λ m. fplace T m s.value)
+
+  abbrev pub fcontent_after : Name → Sharing → (ν : ℕ) → Formula
+  fcontent_after T s ν = fwand (fdead (ν ∷ s.lifetime)) (fcontent T s)
+
+  abbrev pub with_readers : Name → Sharing → (count : ℕ) → Formula
+  with_readers T s count = fsome (ℕ × ℕ × Model) λ (ν, γ, m).
+      fcounted (fphase s ν γ) γ count
+      ⋆ fshared T (ν ∷ s.lifetime) m s.value
+      ⋆ fcontent_after T s ν
+
+  abbrev pub with_writers : Name → Sharing → (count : ℕ) → Formula
+  with_writers T s count =
+      fsome (ℕ × ℕ) λ (ν, γ). fcounted (fwriting s ν γ) γ count ⋆ fcontent_after T s ν
+
+  abbrev pub by_flag : Name → Sharing → (flag : ℕ) → Formula
+  by_flag T s flag =
+      cond (leb max_writers flag) (with_writers T s (4294967296 - flag)) (with_readers T s flag)
+
+  -- The flag, and what no guard has.
+  abbrev pub fstate : Name → Sharing → Formula
+  fstate T s = fsome ℕ λ flag. fpoints word_type whole s.flag (a_u32 flag) ⋆ by_flag T s flag
+
+  -- Only this thread can open it, so a `&` or a guard can't go to another.
+  abbrev pub fflag : Name → Sharing → Formula
+  fflag T s = fhere λ home. fthread_cell home 0 (fborrow s.lifetime (fstate T s))
+
+  -- A guard may point to just a part of the cell's content, which has its own type and address.
+  abbrev pub fguards_flag : Sharing → Formula
+  fguards_flag s = fsome_name (λ _. Pointer) λ z. fflag z.0 (record s { value = z.1 })
+
+  abbrev pub sharing_of : Concrete → Lifetime → Pointer → (phase : ℕ) → Sharing
+  sharing_of c β p phase = record {
+    flag = field_pointer c 0 0 p;
+    value = field_pointer c 0 1 p;
+    lifetime = β;
+    phase = phase;
+  }
+
+  -- An owner may find any flag, since a guard can be forgotten.
+  abbrev pub definition : Concrete → Name → Definition
+  definition c T = record {
+    owned = λ _ v. fsome Model λ x. fown T x (value_in v);
+    lent = λ β _ p. fsome (ℕ × IsPlace c p) λ z. fflag T (sharing_of c β p z.0);
+    pinned = none;
+  }
+
+  abbrev pub guard_lent : Concrete → Name → (κ γ : Lifetime) → Model → Pointer → Formula
+  guard_lent c T κ γ m p =
+      fsome Sharing λ s. freadable c γ p (guard_value c s) ⋆ fshared T (meet γ κ) m s.value
+
+  abbrev pub reader_definition : Concrete → Name → Lifetime → Definition
+  reader_definition c T κ = record {
+    owned = λ m v. fsome ((s : Sharing) × ℕ × ℕ × (guard_value c s ≡ v)) λ (s, ν, γ, _).
+        fincluded κ s.lifetime
+        ⋆ fguards_flag s
+        ⋆ fpiece (fphase s ν γ) γ
+        ⋆ fshared T (meet (ν ∷ s.lifetime) κ) m s.value;
+    lent = guard_lent c T κ;
+    pinned = none;
+  }
+
+  abbrev pub writer_definition : Concrete → Name → Lifetime → Definition
+  writer_definition c T κ = record {
+    owned = λ m v. fsome ((s : Sharing) × ℕ × ℕ × Piece × (guard_value c s ≡ v)) λ (s, ν, δ, k, _).
+        fincluded κ s.lifetime
+        ⋆ fguards_flag s
+        ⋆ fwriter s ν k
+        ⋆ fatom_part ν k
+        ⋆ fmut (meet (ν ∷ s.lifetime) κ) T (mut δ m) s.value;
+    lent = guard_lent c T κ;
+    pinned = none;
+  }
+
+  -- ---- The guards of a `dyn`
+
+  abbrev pub sharing_at : Lifetime → (flag value : Pointer) (phase : ℕ) → Sharing
+  sharing_at β flag value phase = record { flag = flag; value = value; lifetime = β; phase = phase }
+
+  abbrev pub reader_holds : (ν i : ℕ) → Guarding
+  reader_holds ν i β T flag value = fsome (ℕ × ℕ) λ (φ, γ).
+      fflag T (sharing_at β flag value φ)
+      ⋆ fvariable φ (halved_times (suc i)) (pair (number ν) (number γ))
+      ⋆ fkey γ 0 i
+
+  abbrev pub writer_holds : Guarding
+  writer_holds κ T flag value = fsome (Lifetime × ℕ × ℕ × ℕ × Piece × Model) λ (β, φ, ν, δ, k, m).
+      let s = sharing_at β flag value φ in
+      fincluded κ β ⋆ fflag T s ⋆ fwriter s ν k ⋆ fatom_part ν k ⋆ fmut (ν ∷ β) T (mut δ m) value
+
+  abbrev pub dyn_reader_definition : Concrete → Name → Lifetime → Definition
+  dyn_reader_definition = guard_definition (a_counted_reader reader_holds)
+
+  abbrev pub dyn_writer_definition : Concrete → Name → Lifetime → Definition
+  dyn_writer_definition = guard_definition writer_holds

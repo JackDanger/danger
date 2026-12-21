@@ -1,0 +1,189 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a layout is, and the layouts of the types that have no fields.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use
+    Bytes, Range, from_list, from_offset, in_range, number_bytes, range, read_number,
+    read_provenance, to_list
+from RattleLanguage.Floats use float_size, forget_nan, is_pattern, some_nan
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Syntax use IntTy, Ty, bool, int, non_null, raw_pointer, unit
+from RattleLanguage.Target use Target, int_align, word_bytes
+from RattleLanguage.Types use Concrete, same_type
+from RattleLanguage.Value use
+    Byte, Value, any_bytes, bits_type, bool, byte, eqb_Format, eqb_IntTy, fits, float, from_bits,
+    int, maybe_nan, no_provenance, ptr, to_bits, uninit, unit, width
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- Numbers that some bytes of a valid value never hold, such as 2 to 255 for a `bool`.
+pub record Niche : Type 0 where
+  pub bytes : Range
+  pub numbers : Range  -- it may run past the largest number, and then wraps around
+
+abbrev pub niche : (bytes numbers : Range) → Niche
+niche bytes numbers = record { bytes = bytes; numbers = numbers }
+
+abbrev pub no_niche : Niche
+no_niche = niche (range 0 0) (range 0 0)
+
+abbrev pub in_niche : Niche → ℕ → Bool
+in_niche gap n = in_range gap.numbers n || in_range gap.numbers (n + 256 ^ gap.bytes.size)
+
+abbrev pub moved_niche : (offset : ℕ) → Niche → Niche
+moved_niche offset gap = niche (range (offset + gap.bytes.start) gap.bytes.size) gap.numbers
+
+pub record Layout : Type 0 where
+  pub size : ℕ
+  pub align : ℕ
+  pub inhabited : Bool  -- false for an enum with no variants, and for what has to hold one
+  pub niche : Niche
+  -- `none` for a value of another type. A NaN with no bits gets them from its own bytes of `nans`.
+  pub encode : (nans : ℕ) → Value → Option Bytes
+  pub decode : Bytes → Option Value  -- `none` for invalid bytes
+
+abbrev pub unit_layout : Layout
+unit_layout = record {
+  size = 0;
+  align = 1;
+  inhabited = true;
+  niche = no_niche;
+  encode = λ _. elim [ unit ↦ some λ _. uninit | _ ↦ none ];
+  decode = λ _. some unit;
+}
+
+abbrev pub bool_layout : Target → Layout
+bool_layout target = record {
+  size = 1;
+  align = 1;
+  inhabited = true;
+  niche = niche (range 0 1) (range 2 254);
+  encode = λ _. elim [
+    | bool b ↦ some (number_bytes target.endianness 1 (cond b 1 0) no_provenance)
+    | _ ↦ none
+  ];
+  decode =
+      λ bytes. bind (read_number target.endianness 1 bytes) λ n. only_if (ltb n 2) (bool (eqb n 1));
+}
+
+abbrev pub int_layout : Target → IntTy → Layout
+int_layout target ty = record {
+  size = width ty / 8;
+  align = int_align target (width ty / 8);
+  inhabited = true;
+  niche = no_niche;
+  encode = λ _. elim [
+    | int own n ↦
+        only_if (eqb_IntTy own ty && fits ty n)
+          (number_bytes target.endianness (width ty / 8) (to_bits ty n) no_provenance)
+    | _ ↦ none
+  ];
+  decode = λ bytes.
+      bind (read_number target.endianness (width ty / 8) bytes)
+        λ bits. some (int ty (from_bits ty bits));
+}
+
+mod _ (target : Target) (format : Format) where
+  abbrev pub pattern_bytes : (bits : ℕ) → Option Bytes
+  pattern_bytes bits =
+      only_if (is_pattern format bits)
+        (number_bytes target.endianness (float_size format) bits no_provenance)
+
+  abbrev pub read_pattern : Bytes → Option ℕ
+  read_pattern = read_number target.endianness (float_size format)
+
+  -- A float has the size, alignment and byte order of its bits.
+  abbrev pub float_layout : Layout
+  float_layout = record (int_layout target (bits_type format)) {
+    encode = λ _. elim [
+      | float own bits ↦ cond (eqb_Format own format) (pattern_bytes bits) none
+      | _ ↦ none
+    ];
+    decode = λ bytes. bind (read_pattern bytes) λ bits. some (float format bits);
+  }
+
+  -- Compiled code stores whichever NaN it has, and any NaN reads back as the one with no bits.
+  abbrev pub maybe_nan_layout : Layout
+  maybe_nan_layout = record float_layout {
+    encode = λ nans. elim [
+      | maybe_nan own (some bits) ↦
+          cond (eqb_Format own format) (cond (nan_bits format bits) none (pattern_bytes bits)) none
+      | maybe_nan own none ↦
+          cond (eqb_Format own format) (pattern_bytes (some_nan format nans)) none
+      | _ ↦ none
+    ];
+    decode = λ bytes. bind (read_pattern bytes) λ bits. some (forget_nan format bits);
+  }
+
+-- A pointer's address is at least `lowest`.
+abbrev pub pointer_layout : Target → (lowest : ℕ) → Layout
+pointer_layout target lowest =
+    let size = word_bytes target in
+    record {
+      size = size;
+      align = target.pointer_align;
+      inhabited = true;
+      niche = niche (range 0 size) (range 0 lowest);
+      encode = λ _. elim [
+        | ptr p ↦
+            only_if (leb lowest p.address && ltb p.address (256 ^ size))
+              (number_bytes target.endianness size p.address p.provenance)
+        | _ ↦ none
+      ];
+      decode = λ bytes. bind (read_number target.endianness size bytes) λ address.
+          only_if (leb lowest address)
+            (ptr (record { address = address; provenance = read_provenance size bytes }));
+    }
+
+abbrev pub scalar_layout : Target → Ty → Option Layout
+scalar_layout target unit = some unit_layout
+scalar_layout target bool = some (bool_layout target)
+scalar_layout target (int ty) = some (int_layout target ty)
+scalar_layout target (Ty.float format) = some (float_layout target format)
+scalar_layout target (Ty.maybe_nan format) = some (maybe_nan_layout target format)
+scalar_layout target raw_pointer = some (pointer_layout target 0)
+scalar_layout target non_null = some (pointer_layout target 1)
+scalar_layout target _ = none
+
+abbrev pub if_outside : Target → Niche → Bytes → Option Bytes
+if_outside target gap bytes =
+    bind (read_number target.endianness gap.bytes.size (from_offset gap.bytes.start bytes))
+      λ n. only_if (not (in_niche gap n)) bytes
+
+-- The same layout, for only the values whose bytes are a number from `first` to `last`.
+abbrev pub restricted : Target → Option (ℕ × ℕ) → Layout → Layout
+restricted _ none layout = layout
+restricted target (some (first, last)) layout =
+    let count = 256 ^ layout.size in
+    let past = min (last + 1) count in
+    let gap = niche (range 0 layout.size) (range (past % count) (count - (past - first))) in
+    record layout {
+      niche = gap;
+      encode = λ nans value. bind (layout.encode nans value) (if_outside target gap);
+      decode = λ bytes. bind (if_outside target gap bytes) layout.decode;
+    }
+
+abbrev pub is_byte : Byte → Bool
+is_byte (byte n _) = ltb n 256
+is_byte _ = true
+
+abbrev pub maybe_uninit_layout : Concrete → (inner : Layout) → Layout
+maybe_uninit_layout ty inner = record {
+  size = inner.size;
+  align = inner.align;
+  inhabited = true;
+  niche = no_niche;
+  encode = λ _. elim [
+    | any_bytes own list ↦
+        cond (same_type own ty)
+          (only_if (eqb (length list) inner.size && all is_byte list) (from_list list)) none
+    | _ ↦ none
+  ];
+  decode = λ bytes. some (any_bytes ty (to_list inner.size bytes));
+}

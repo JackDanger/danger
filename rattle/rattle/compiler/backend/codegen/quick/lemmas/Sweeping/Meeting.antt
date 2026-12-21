@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the builder's tables give each step of the sweep.
+
+from Prim.Native.Nat use bit_xor, max, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Existing use IsIndexed, MayAdd
+from Rattle.flat.specs.Internal.Sweeping use
+    Begins, Fits, HasBit, HasLives, HasRow, IsMet, IsReady, Keeps, Sizes, first_cursor, fixed_of,
+    names_label, seen, sizes_of, tables, view_of
+from Rattle.flat.specs.Lemmas.Existing.Indexing use may_add_again
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.specs.View use IsCounted, number_of, program_of
+from Rattle.flat.types use builder-Builder as Builder, sweep-Cursor as Cursor
+from Rattle.flat_ir.specs.Lemmas.Positions use is_inside
+from Rattle.flat_ir.specs.Meaning use changed
+from Rattle.flat_ir.specs.Program use IsShaped, has_third, nothing, op_at
+from Rattle.flat_ir.specs.Tags.Kind use the_tag
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_sweeping.specs.Markers use StaysMarked, binds_or_jumps
+from Rattle.flat_sweeping.specs.Midway use IsGiven
+from Rattle.flat_sweeping.specs.Steps use
+    Fixed, Step, View, absent, goes_straight, kept, needed_until, negated, reaching, reaching_if
+from native.Bool use eqb
+from native.List use get_elem?-eq-get_or, length
+from std.Bool use Bool, cond, false, not, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub has_row : {b : Builder} {sizes : Sizes} (label : ℕ)
+    → Fits b sizes
+    → label < length b.targets
+    → HasRow sizes label
+has_row _ fits inside = rw fits.rows inside
+
+pub has_lives : {b : Builder} {sizes : Sizes} → Fits b sizes → HasLives sizes (length b.ops)
+has_lives fits = (fits.are_few.0, fits.lives, fits.are_few.1)
+
+pub has_life : {new old : Sizes} {life : ℕ} → new ≡ old → life < old.lives → life < new.lives
+has_life same inside = rw same inside
+
+pub same_fixed : {old new : Builder} {before after : Sweeper}
+    → Keeps old new before after
+    → fixed_of new ≡ fixed_of old
+same_fixed {old} keeps =
+    ap fixed_of keeps.rest ∙ ap (λ count. record (fixed_of old) { count = count }) keeps.count
+
+pub still_fits : {old new : Builder} {before after : Sweeper}
+    → Keeps old new before after
+    → Fits old (sizes_of before)
+    → Fits new (sizes_of after)
+still_fits keeps fits =
+    rw (keeps.sizes, keeps.rest)
+      (record {
+        are_few = rw keeps.count fits.are_few;
+        lives = rw keeps.count fits.lives;
+        rows = fits.rows;
+        aliases = fits.aliases;
+        numbers = fits.numbers;
+      })
+
+label_exists :
+    (b : Builder) (op : Op) → MayAdd b op → names_label op.kind ≡ true → op.c < length b.targets
+label_exists _ record { kind = Kind.Label; .. } names _ = names.0.2
+label_exists _ record { kind = Kind.Loop; .. } names _ = names.0.2
+label_exists _ record { kind = Kind.EndLoop; .. } names _ = names.0.2
+label_exists _ record { kind = Kind.Jump; .. } names _ = names.0.2
+label_exists _ record { kind = Kind.Branch; .. } names _ = names.0.2
+label_exists _ _ _ never = absurd (cc only never)
+
+variable_exists : (b : Builder) (op : Op)
+    → MayAdd b op
+    → (op.kind ≡ Kind.Get) ⊎ (op.kind ≡ Kind.Set)
+    → op.c < length b.variables
+variable_exists _ _ names (inl kind) = rw kind at names.0.2
+variable_exists _ _ names (inr kind) = rw kind at names.0.2
+
+names_at : (b : Builder) (position : ℕ)
+    → IsIndexed b
+    → position < length b.ops
+    → MayAdd b (op_at (program_of b) position)
+names_at b position indexed inside =
+    may_add_again b indexed position _ (get_elem?-eq-get_or b.ops nothing inside)
+
+pub is_met : {old new : Builder} {before after : Sweeper} (position : ℕ)
+    → (0 < position) × (position < length old.ops)
+    → IsReady old before
+    → Keeps old new before after
+    → IsMet new after (op_at (program_of old) position)
+is_met {old} position (later, inside) ready keeps =
+    let op = op_at (program_of old) position in
+    let names = names_at old position ready.is_indexed inside in
+    record {
+      fits = still_fits keeps ready.fits;
+      is_valid = ready.is_given.is_shaped.are_valid position later;
+      operands =
+          let (first, second, last) = ready.is_given.is_shaped.operands_come_first position later in
+          omega only (first.0, second.0, last.0, inside, keeps.count);
+      has_label = rw keeps.rest (label_exists old op names);
+      has_number = rw keeps.rest (ready.is_given.reads_are_numbered position);
+      has_variable = rw keeps.rest (variable_exists old op names);
+    }
+
+is_named : (kind : Kind) → binds_or_jumps kind ≡ true → names_label kind ≡ true
+is_named _ holds = grind_qf only holds
+
+pub starts_marked : (b : Builder) (s : Sweeper)
+    → IsIndexed b
+    → (tables s).alias ≡ (λ _. absent)
+    → StaysMarked (op_at (program_of b)) (length b.targets) (view_of b s first_cursor)
+starts_marked b _ indexed unaliased = record {
+  ops = record {
+    same_loops = λ _. refl;
+    labels_exist = λ position holds.
+        let op = op_at (program_of b) position in
+        let inside = is_inside (program_of b) position λ kind. cc only (rw kind at holds) in
+        label_exists b op (names_at b position indexed inside) (is_named op.kind holds);
+  };
+  aliases = λ label. inr (inl (ap (λ alias. alias label) unaliased));
+  ahead = inr refl;
+}
+
+pub is_given :
+    (b : Builder) → IsShaped (program_of b) × IsCounted b → IsGiven (program_of b) (fixed_of b)
+is_given b (shaped, counted) = record {
+  is_shaped = shaped;
+  has_count = refl;
+  has_floats = λ _. refl;
+  reads_are_numbered = λ position kind.
+      omega only
+        (counted.0.reads_are_numbered position kind, counted.0.reads_are_few, shaped.is_small.0);
+  numbers_fit = λ variable.
+      omega only (counted.0.numbers_fit variable, counted.0.reads_are_few, shaped.is_small.0);
+  numbers_differ = λ first second numbered.
+      counted.0.numbers_differ first second (omega only (numbered, counted.0.numbers_fit first));
+  loops_are_known = λ label start is_it.
+      let (_, _, found, first) = counted.0.loops_are_known label start is_it in rw found first;
+  labels_fit =
+      λ label position named. omega only (counted.0.labels_exist label position named, counted.2);
+}
+
+pub begins_as :
+    (b : Builder) (s : Sweeper) (at : Cursor) {fixed : Fixed} {position : ℕ} {op : Op} {old : View}
+    {result : Bool} (has_code : Bool) {ops : ℕ → Op} {rest : View} {cursor : Cursor}
+    → result ≡ has_code
+    → op_at (program_of b) ≡ ops
+    → tables s ≡ rest
+    → at ≡ cursor
+    → Begins fixed position op old (record (seen b cursor rest) { ops = ops }) has_code
+    → Begins fixed position op old (view_of b s at) result
+begins_as b _ _ {fixed} {position} {op} {old} has_code same ops rest cursor begins = rw same (
+    subst⁻¹ (λ new. Begins fixed position op old new has_code)
+      (λ i. record (seen b (cursor i) (rest i)) { ops = ops i }) begins)
+
+pub ends_as :
+    (b : Builder) (s : Sweeper) (at : Cursor) {fixed : Fixed} {position : ℕ} {op : Op} {old : View}
+    {result : Bool} {ops : ℕ → Op} {rest : View} {cursor : Cursor}
+    → result ≡ false
+    → op_at (program_of b) ≡ ops
+    → tables s ≡ rest
+    → at ≡ cursor
+    → Step fixed position op old (record (seen b cursor rest) { ops = ops })
+    → Begins fixed position op old (view_of b s at) result
+ends_as b s at same ops rest cursor step = begins_as b s at false same ops rest cursor λ _. step
+
+abbrev reading : (test : Bool) (value position : ℕ) → View → View
+reading test value position it = record it {
+  end = reaching_if test it.end value (needed_until it.loops value position);
+}
+
+mod _ (b : Builder) (at : Cursor) (position : ℕ) (op : Op) (end life : ℕ) (old : View) where
+  abbrev pub placed : View
+  placed = record old {
+    end = reaching old.end life end;
+    shared = changed old.shared position life;
+    start = changed old.start (life - length b.ops) position;
+    next_set = changed old.next_set (life - length b.ops) position;
+  }
+
+  pub keeps_by : (straight : Bool) (one two three four last : View)
+      → straight ≡ goes_straight (fixed_of b) position op (seen b at old) end life
+      → one ≡ cond straight placed old
+      → two ≡ record one { end = changed one.end position (max end position) }
+      → three ≡ reading (not (eqb op.a 0)) op.a position two
+      → four ≡ reading (not (eqb op.b 0)) op.b position three
+      → last ≡ reading (has_third op.kind) op.c position four
+      → seen b (record at { ahead = absent; next = position; is_dead_end = false }) last
+        ≡ kept (fixed_of b) position op (seen b at old) end life
+  keeps_by true _ _ _ _ _ is_so one two three four last =
+      rw (last, four, three, two, one, ← is_so) refl
+  keeps_by false _ _ _ _ _ is_so one two three four last =
+      rw (last, four, three, two, one, ← is_so) refl
+
+pub has_room : {b : Builder} {sizes : Sizes} (variable : ℕ)
+    → Fits b sizes
+    → ¬ (number_of b variable ≡ absent)
+    → HasBit sizes (number_of b variable) × (length b.ops + number_of b variable < 2 ^ 32)
+has_room variable fits numbered = omega only (fits.numbers variable, numbered, fits.are_few)
+
+-- The theory knows which variable it is.
+pub other_kind : (kind other : Kind) → false ≡ eqb (the_tag kind) (the_tag other) → ¬ (kind ≡ other)
+other_kind _ _ differs same = grind_qf only (rw same at differs)
+
+pub flips : (condition : ℕ) → condition < 16 → bit_xor condition 1 ≡ negated condition
+flips zero _ = refl
+flips (suc zero) _ = refl
+flips (suc (suc zero)) _ = refl
+flips (suc (suc (suc zero))) _ = refl
+flips (suc (suc (suc (suc zero)))) _ = refl
+flips (suc (suc (suc (suc (suc zero))))) _ = refl
+flips (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+flips (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+flips (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = refl
+flips (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = refl
+flips (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ = refl
+flips (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) _ = refl
+flips (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) _ = refl
+flips (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) _ = refl
+flips (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) _ =
+    refl
+flips (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))))
+      _ =
+    refl
+flips _ never = absurd (omega only never)
+
+pub keeps_on : {a b c : Builder} {first second third : Sweeper}
+    → Keeps a b first second
+    → Keeps b c second third
+    → Keeps a c first third
+keeps_on {c = c} earlier later = record {
+  rest = later.rest ∙ ap (λ (it : Builder). record it { ops = c.ops }) earlier.rest;
+  count = later.count ∙ earlier.count;
+  sizes = later.sizes ∙ earlier.sizes;
+  symbols = omega only (later.symbols, earlier.symbols);
+}

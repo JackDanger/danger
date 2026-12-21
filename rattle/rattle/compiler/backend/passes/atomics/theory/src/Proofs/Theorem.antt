@@ -1,0 +1,358 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Making atomics plain keeps the compiler's theorem.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Behavior, Explanation, HangingCalls, IsSafe, MayReach, Shows, Snapshot, Source, StartsIn,
+    Status, as_loaded, at_most, next_operation, refusals_in, takes_at_most
+from RattleBehavior.Budget use RuntimeConfig, Usage, usage, usage_after
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, Invocation, on_world, plain
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use all
+from RattleMachine.Fairness use HasTurn, IsFair, Run, access_count, in_calls, is_runnable
+from RattleMachine.History use Message, empty_history
+from RattleMachine.Machine use
+    Outcome, State, Steps, faulted, first_step, halted, no_steps, start, trace_of
+from RattleMachine.Statics use initial_memory
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleMirOptimizer.Proofs.Needs use
+    GetsTo, IsNext, NeedsNoMore, after_step, calls_platform, is_there, may_reach
+from RattleOneThread.Plain use IsMadePlain, MakingPlainComposes
+from RattleOneThread.Proofs.Alone use starts_alone
+from RattleOneThread.Proofs.Bytes use HasBytes, starts_in_bytes
+from RattleOneThread.Proofs.Looks use
+    UsesAlike, asks_too, both_use, same_runnable, same_trace, shows_too
+from RattleOneThread.Proofs.States use
+    Differs, Like, NeverFaults, Similar, both_halted, both_running, following, like, no_callers,
+    safe_after, then_returns, together
+from RattleOneThread.Proofs.Steps use Moved, Reply, at_store, both, neither, only_loads, reply
+from RattleTrees.Node use op
+from native.Bool use leb
+from std.Bool use Bool, false, false≢true, true
+from std.HLevel use ⊥_prop
+from std.List use List, []
+from std.Logic use inl, inr, ∥∥₁_elim, ∥∥₁_map, ◌⊎◌
+from std.Option use Option, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Refusals : RuntimeConfig → Snapshot → List Event → Type 0
+Refusals config seen trace =
+    ((has_size : ℕ → Bool)
+      → refusals_in has_size (λ _. false) trace ≤ seen.ledger.refused_maps has_size)
+    × ((most : ℕ)
+        → refusals_in (at_most most) (takes_at_most config most) trace
+          ≤ seen.ledger.refused_maps (at_most most) + seen.ledger.refused_threads)
+
+abbrev IsNoFault : State → Type 0
+IsNoFault (halted faulted _) = ⊥
+IsNoFault _ = Unit
+
+shown_is_no_fault : {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → IsNoFault state
+shown_is_no_fault (Shows.is_deadlocked {state = halted _ _} never) = absurd never
+shown_is_no_fault _ = tt
+
+abbrev Moves : ThreadId → Option (ThreadId × Thread) → Type 0
+Moves id found = (thread : Thread) × (found ≡ some (id, thread))
+
+uses_both : {a b c : Usage} → UsesAlike a b → UsesAlike b c → UsesAlike a c
+uses_both first second = record { asked = λ resource. first.asked resource ∙ second.asked resource }
+
+mod _ (source : Program) (functions : Functions) (made : IsMadePlain source functions) where
+  abbrev target : Program
+  target = with_functions source functions
+
+  moves_or_loads : {a b : State} {new old : Option (ThreadId × Thread)} (id : ThreadId)
+      → Moved source functions made a b new old
+      → Moves id new
+      → Moves id old ⊎ ((id ≡ 0) × (at_store b ≡ true) × (trace_of b ≡ trace_of a))
+  moves_or_loads id (neither _) (thread, never) = absurd (none-ne-some (id, thread) never)
+  moves_or_loads id (both t s _) (thread, same) =
+      inl (s, λ i. some ((some-injective (0, t) (id, thread) same i).0, s))
+  moves_or_loads id (only_loads t _ _ stores quiet) (thread, same) =
+      inr (sym λ i. (some-injective (0, t) (id, thread) same i).0, stores, quiet)
+
+  moves_or_stays : {a b : State} {new old : Option (ThreadId × Thread)}
+      → Moved source functions made a b new old
+      → at_store a ≡ true
+      → Moves 0 old ⊎ ((at_store b ≡ true) × ¬ Moves 0 new)
+  moves_or_stays (neither same) stores =
+      inr (sym same ∙ stores, λ (thread, never). none-ne-some (0, thread) never)
+  moves_or_stays (both _ s _) _ = inl (s, refl)
+  moves_or_stays (only_loads _ _ loads _ _) stores = absurd (false≢true (sym loads ∙ stores))
+
+  ends_alike : {outcome : Outcome} {trace : List Event} {old : State}
+      → Similar source (halted outcome trace) old
+      → old ≡ halted outcome trace
+  ends_alike (both_halted _ _) = refl
+
+  same_end : {a b : State}
+      → Steps target a b
+      → (from : State) → Similar source a from
+      → NeverFaults source from
+      → (outcome : Outcome) (trace : List Event) → b ≡ halted outcome trace
+      → Steps source from (halted outcome trace)
+  same_end (no_steps _) from similar _ _ _ is =
+      subst (Steps source from) (ends_alike (subst (λ a. Similar source a from) is similar))
+        (no_steps _)
+  same_end (first_step step more) from similar safe outcome trace is =
+      let it = reply source functions made step from similar safe in
+      first_step it.answer
+        (same_end more it.state it.similar (safe_after source it.answer safe) outcome trace is)
+
+  does_not_differ :
+      (world : World) (callers : List Caller) (s : Thread) (own : Builtin)
+      (next : BuiltinAnswer own → Computation)
+      → Differs source world callers (inl own) next s
+      → ¬ (calls_platform own ≡ true)
+  does_not_differ _ _ _ (on_world (plain (load _ _ _))) _ _ never = false≢true never
+  does_not_differ _ _ _ (on_world (plain (store _ _ _ _))) _ _ never = false≢true never
+  does_not_differ _ _ _ _ _ never _ = elim never [ ]
+
+  same_operation : (world : World) (t s : Thread) (operation : Builtin)
+      → Like source world t s
+      → calls_platform operation ≡ true
+      → next_operation t ≡ some operation
+      → next_operation s ≡ some operation
+  same_operation _ (at_node (op (inl _) _) _) _ _ (inl (together _ _ _ _ _ _)) _ is = is
+  same_operation world (at_node (op (inl own) next) callers) s operation (inr differs) needs is =
+      absurd (
+        does_not_differ world callers s own next differs
+          (ap calls_platform (some-injective own operation is) ∙ needs))
+  same_operation _ _ _ operation _ _ never = absurd (none-ne-some operation never)
+
+  is_next_too : {new old : State} (id : ℕ) (operation : Builtin)
+      → Similar source new old
+      → NeverFaults source old
+      → calls_platform operation ≡ true
+      → IsNext new id operation
+      → IsNext old id operation
+  is_next_too _ _ (both_halted _ _) _ _ never = never
+  is_next_too zero operation (both_running t s _ old paired alike _) safe needs is_next =
+      same_operation old t s operation (like source old alike.old_alone paired safe) needs is_next
+  is_next_too (suc _) _ (both_running _ _ _ _ _ _ _) _ _ never = never
+
+  gets_there : {a b : State}
+      → Steps target a b
+      → (from : State) → Similar source a from
+      → NeverFaults source from
+      → (id : ℕ) (operation : Builtin) → calls_platform operation ≡ true
+      → IsNext b id operation
+      → GetsTo source from operation
+  gets_there (no_steps _) _ similar safe id operation needs is_next =
+      is_there id (is_next_too id operation similar safe needs is_next)
+  gets_there (first_step step more) from similar safe id operation needs is_next =
+      let it = reply source functions made step from similar safe in
+      after_step it.answer (
+        gets_there more it.state it.similar (safe_after source it.answer safe) id operation needs
+          is_next)
+
+  record Stage (a : State) : Type 1 where
+    state : State
+    similar : Similar source a state
+    safe : NeverFaults source state
+
+  mod _ (main : Invocation) (config : RuntimeConfig) where
+    abbrev new : Source
+    new = record { program = target; main = main; config = config }
+
+    abbrev old : Source
+    old = record { program = source; main = main; config = config }
+
+    at_start : (a : State) (memory : Result Memory)
+        → start main memory ≡ some a
+        → IfDone memory HasBytes
+        → Similar source a a
+    at_start a impossible never _ = absurd (none-ne-some a never)
+    at_start a undefined is _ =
+        subst (λ it. Similar source it it) (some-injective _ a is) (both_halted _ _)
+    at_start a (done memory) is valid =
+        let world : World = record {
+          memory = memory;
+          history = empty_history;
+          sleepers = [];
+          trace = [];
+        } in
+        subst (λ it. Similar source it it) (some-injective _ a is)
+          (both_running _ _ world world
+            (following (then_returns source (inr main) (λ value. value) refl tt) no_callers)
+            (record {
+              memory = refl;
+              sleepers = refl;
+              trace = refl;
+              new_alone = starts_alone memory;
+              old_alone = starts_alone memory;
+            })
+            valid)
+
+    mod _ (safe : IsSafe old) where
+      abbrev first_stage : (a : State) → StartsIn new a → Stage a
+      first_stage a starts = record {
+        state = a;
+        similar =
+            at_start a (initial_memory (as_loaded config target) starts.0) starts.1
+              (starts_in_bytes (as_loaded config target) starts.0);
+        safe = λ trace steps.
+            ∥∥₁_elim (safe faulted trace (a, starts, steps)) ⊥_prop λ it. shown_is_no_fault it.2;
+      }
+
+      stays_safe : IsSafe new
+      stays_safe outcome trace (a, starts, steps) =
+          let it = first_stage a starts in
+          safe outcome trace (a, starts, same_end steps a it.similar it.safe outcome trace refl)
+
+      source_needs : (operation : Builtin)
+          → calls_platform operation ≡ true
+          → MayReach new operation
+          → MayReach old operation
+      source_needs operation needs it =
+          let first = first_stage it.first it.starts in
+          may_reach old it.first operation it.starts
+            (gets_there it.steps it.first first.similar first.safe it.id operation needs it.is_next)
+
+      mod _ (run : Run target) (starts : StartsIn new (run.state 0)) where
+        abbrev stage : (time : ℕ) → Stage (run.state time)
+        stage zero = first_stage (run.state 0) starts
+        stage (suc time) =
+            let before = stage time in
+            let it =
+              reply source functions made (run.step time) before.state before.similar before.safe in
+            record {
+              state = it.state;
+              similar = it.similar;
+              safe = safe_after source it.answer before.safe;
+            }
+
+        abbrev reply_at :
+            (time : ℕ) → Reply source functions made (run.step time) (stage time).state
+        reply_at time =
+            reply source functions made (run.step time) (stage time).state (stage time).similar
+              (stage time).safe
+
+        abbrev copy : Run source
+        copy = record { state = λ time. (stage time).state; step = λ time. (reply_at time).answer }
+
+        after_move : {a b : State} {m n : Option (ThreadId × Thread)} (u v : Usage)
+            → Moved source functions made a b m n
+            → UsesAlike u v
+            → UsesAlike (usage_after config m u) (usage_after config n v)
+        after_move _ _ (neither _) uses = uses
+        after_move u v (both t s count) uses = both_use source config t s u v count uses
+        after_move u _ (only_loads _ quiet _ _ _) uses = uses_both (quiet config u) uses
+
+        uses_alike : (time : ℕ) → UsesAlike (usage config run time) (usage config copy time)
+        uses_alike zero = record { asked = λ _. refl }
+        uses_alike (suc time) = after_move _ _ (reply_at time).moved (uses_alike time)
+
+        mod _ (may_hang : HangingCalls) (fair : IsFair (in_calls may_hang) run) where
+          abbrev Turn : ThreadId → ℕ → Type 0
+          Turn = HasTurn (in_calls may_hang) copy
+
+          runs_too : (id time : ℕ)
+              → is_runnable (in_calls may_hang) (stage time).state id ≡ true
+              → is_runnable (in_calls may_hang) (run.state time) id ≡ true
+          runs_too id time runs =
+              same_runnable source may_hang id (stage time).similar (stage time).safe ∙ runs
+
+          -- The old thread moves with the store.
+          after_waiting : (gap time : ℕ)
+              → at_store (run.state time) ≡ true
+              → HasTurn (in_calls may_hang) run 0 (time + gap)
+              → (later : ℕ) × time ≤ later × Turn 0 later
+          after_waiting zero time stores turn =
+              let now : time + 0 ≡ time = omega in
+              (time, omega,
+                λ runs. elim (moves_or_stays (reply_at time).moved stores) [
+                  | inl moves ↦ moves
+                  | inr (_, stays) ↦ absurd (stays
+                        (subst (HasTurn (in_calls may_hang) run 0) now turn (runs_too 0 time runs)))
+                ])
+          after_waiting (suc gap) time stores turn =
+              let next = after_waiting gap (suc time) in
+              let same : time + suc gap ≡ suc time + gap = omega in
+              elim (moves_or_stays (reply_at time).moved stores) [
+                | inl moves ↦ (time, omega, λ _. moves)
+                | inr (still, _) ↦
+                    let (later, late, it) =
+                      next still (subst (HasTurn (in_calls may_hang) run 0) same turn) in
+                    (later, omega only late, it)
+              ]
+
+          gets_turn : (id now time : ℕ) (test : Bool)
+              → now ≤ time
+              → is_runnable (in_calls may_hang) (stage time).state id ≡ test
+              → HasTurn (in_calls may_hang) run id time
+              → (later : ℕ) × now ≤ later × Turn id later
+          gets_turn _ _ time false late rests _ =
+              (time, late, λ runs. absurd (false≢true (sym rests ∙ runs)))
+          gets_turn id now time true late runs turn =
+              elim (moves_or_loads id (reply_at time).moved (turn (runs_too id time runs))) [
+                | inl moves ↦ (time, late, λ _. moves)
+                | inr (is_first, stores, _) ↦
+                    let (again, after, turn_again) = fair.to_threads 0 (suc time) in
+                    let same : again ≡ suc time + (again - suc time) = omega only after in
+                    let (later, beyond, it) =
+                      after_waiting (again - suc time) (suc time) stores
+                        (subst (HasTurn (in_calls may_hang) run 0) same turn_again) in
+                    (later, omega only (late, beyond),
+                      subst (λ own. Turn own later) (sym is_first) it)
+              ]
+
+          stays_fair : IsFair (in_calls may_hang) copy
+          stays_fair = record {
+            to_threads = λ id now.
+                let (time, late, turn) = fair.to_threads id now in
+                gets_turn id now time _ late refl turn;
+            to_writes = λ now. (0,
+                λ time _.
+                  ap (all λ (write : Message). leb (access_count (stage now).state) write.access)
+                    (reply_at time).misses);
+          }
+
+      source_explains : (may_hang : HangingCalls) (behavior : Behavior)
+          → Explanation new may_hang behavior
+          → Explanation old may_hang behavior
+      source_explains may_hang behavior why = record {
+        run = copy why.run why.starts;
+        starts = why.starts;
+        is_fair = stays_fair why.run why.starts may_hang why.is_fair;
+        clock = why.clock;
+        never_goes_back = why.never_goes_back;
+        never_stops = why.never_stops;
+        explains = λ time.
+            let now = why.clock time in
+            let at = stage why.run why.starts now in
+            let (shown, asked, maps, spawned) = why.explains time in
+            let refusals =
+              coe 0 1 (i. Refusals config (behavior time) (same_trace source at.similar i))
+                (maps, spawned) in
+            (shows_too source shown at.similar at.safe,
+              asks_too source config _ _ _ at.similar at.safe
+                (uses_alike why.run why.starts now).asked asked,
+              refusals.0, refusals.1);
+      }
+
+pub making_plain_composes : MakingPlainComposes
+making_plain_composes config source functions main made safe =
+    (stays_safe source functions made main config safe,
+      λ may_hang behavior allowed.
+        ∥∥₁_map allowed (source_explains source functions made main config safe may_hang behavior))
+
+pub making_plain_needs_no_more :
+    (config : RuntimeConfig) (source : Program) (functions : Functions) (main : Invocation)
+    → IsMadePlain source functions
+    → NeedsNoMore
+        (record { program = with_functions source functions; main = main; config = config })
+        (record { program = source; main = main; config = config })
+making_plain_needs_no_more config source functions main made =
+    source_needs source functions made main config

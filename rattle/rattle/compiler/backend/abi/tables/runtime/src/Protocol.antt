@@ -1,0 +1,278 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The state of the cache, and how a thread may change it.
+--
+-- Its first word counts the words that are used. Then come the roots of its search trees, and then a
+-- block for each table. Nobody blocks, and a race wastes no room:
+--
+-- 1. A thread that finds an empty link marks it with its head, which gives a block's size.
+-- 2. It announces that link in the top half of the first word. Any thread can then give the next
+--    block that head, put it in the link, and count it.
+-- 3. Threads race to write their arguments into it, in order. One that meets another's searches on.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Options use is_some
+from RattleTableRuntime.Contents use IsContent
+from RattleTableRuntime.Keys use
+    IsCodeOf, IsKeyWord, Position, a_part, a_slot, count_above, count_below, head_for, key_count,
+    location, unit_in
+from RattleTables.Encoding use HasUnit, IsLinked, past
+from RattleTables.Executable use Executable, IsNested, number_at
+from RattleTables.Format use
+    bytes_per_root, code_slot, const_head, depth_unit, first_address, first_argument, first_link,
+    marked, max_nesting, method_count_unit, vtable_flag, word_count_unit
+from RattleTables.Stored use Block, Tables
+from RattleTables.Table use
+    Item, Table, fields_of, globals, or_zero, slot_at, value_table, vtable, word_at
+from RattleTables.View use Extends, View
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub mix : ℕ → ℕ → ℕ
+mix hash n = (hash + n) * 0x9E3779B97F4A7C15 % 2 ^ 64
+
+pub record Key : Type 0 where
+  pub head : ℕ  -- with its depth
+  pub word : (index : ℕ) → ℕ
+
+unfoldable pub hash_of : (head : ℕ) (word : ℕ → ℕ) (count : ℕ) → ℕ
+hash_of head _ zero = mix 0 head
+hash_of head word (suc count) = mix (hash_of head word count) (word count)
+
+-- `heads` has the head of each argument that is a table.
+unfoldable pub depth_of : (heads : ℕ → Option ℕ) (count : ℕ) → ℕ
+depth_of _ zero = 0
+depth_of heads (suc count) =
+    max (depth_of heads count)
+      (cond (is_some (heads count)) (or_zero (heads count) / depth_unit + 1) 0)
+
+mod _ (executable : Executable) where
+  abbrev pub roots : ℕ
+  roots = executable.cache.size / bytes_per_root + 1
+
+  abbrev pub heap : ℕ
+  heap = executable.cache.start + (64 + 8 * roots)
+
+  abbrev pub first_view : View
+  first_view = record { word = number_at executable 8; table_at = executable.constant_at }
+
+  abbrev pub first_tables : Tables
+  first_tables = record {
+    view = first_view;
+    used = 0;
+    announced = 0;
+    mark = λ _. none;
+    block_at = λ _. none;
+  }
+
+  -- What a load of a shared word gives.
+  abbrev pub word_of : Tables → (address : ℕ) → ℕ
+  word_of tables address =
+      cond (eqb address executable.cache.start) (tables.announced * 2 ^ 32 + tables.used) (
+        cond (is_some (tables.view.word address)) (or_zero (tables.view.word address))
+          (cond (is_some (tables.mark address)) (or_zero (tables.mark address) + marked) 0))
+
+  -- Any thread can work out its block's size.
+  pub record IsHead (head : ℕ) : Type 0 where
+    pub fits : 0 < head × head < marked
+    pub is_readable : (index : ℕ)
+        → (vtable_flag ≤ head × index ≤ method_count_unit)
+          ⊎ (first_address ≤ head % depth_unit × index ≤ word_count_unit)
+        → HasUnit executable
+            (past (head % depth_unit) index)
+            (unit_in executable (head % depth_unit) index)
+
+  abbrev pub end_of_block : (table : ℕ) → Block → ℕ
+  end_of_block table block = table + 8 * (first_argument + count_above executable block.head)
+
+  abbrev pub IsWithin : (table : ℕ) → Block → (address : ℕ) → Type 0
+  IsWithin table block address =
+      table ≤ address + 8 * count_below executable block.head × address < end_of_block table block
+
+  abbrev pub IsRoot : (address : ℕ) → Type 0
+  IsRoot address = executable.cache.start + 64 ≤ address × address < heap × (address % 8 ≡ 0)
+
+  abbrev pub IsChild : (table address : ℕ) → Type 0
+  IsChild table address = (address ≡ table + 8) ⊎ (address ≡ table + 16)
+
+  abbrev pub HasRoom : (head : ℕ) → Position → Type 0
+  HasRoom head (a_slot index) = index < count_below executable head
+  HasRoom head (a_part index) =
+      key_count executable head ≤ 1 + index × 1 + index < count_above executable head
+
+  mod _ (view : View) where
+    abbrev pub Matches : (table : ℕ) → Key → Type 0
+    Matches table key =
+        (view.word table ≡ some key.head)
+        × ((index : ℕ)
+            → index < key_count executable key.head
+            → view.word (word_at table (first_argument + index)) ≡ some (key.word index))
+
+    abbrev pub Differs : (table : ℕ) → Key → Type 0
+    Differs table key =
+        (n : ℕ) × (((view.word table ≡ some n) × ¬ (n ≡ key.head))
+          ⊎ ((index : ℕ) × index < key_count executable key.head
+              × (view.word (word_at table (first_argument + index)) ≡ some n)
+              × ¬ (n ≡ key.word index)))
+
+    -- From this link and with these bits of its hash left, a search for the key passes that many other
+    -- blocks and comes to the table.
+    abbrev pub LeadsTo : Key → (table passed link hash : ℕ) → Type 0
+    LeadsTo _ table zero link _ = view.word link ≡ some table
+    LeadsTo key table (suc passed) link hash =
+        (other : ℕ) × (view.word link ≡ some other)
+        × Differs other key
+        × LeadsTo key table passed (other + (hash % 2 + first_link) * 8) (hash / 2)
+
+    pub record IsKeyOf (key : Key) (table : Table) : Type 0 where
+      pub head : ℕ
+      pub has_head : head_for executable table ≡ some head
+      pub words : (index : ℕ)
+          → index < key_count executable head
+          → IsKeyWord view table index (key.word index)
+      pub heads : ℕ → Option ℕ
+      pub are_heads : (index : ℕ)
+          → index < key_count executable head
+          → ((head ≡ const_head) ⊎ (key.word index ≡ 1)) × (heads index ≡ none)
+            ⊎ ¬ (head ≡ const_head)
+              × ¬ (key.word index ≡ 1)
+              × (n : ℕ) × (heads index ≡ some n)
+              × (view.word (key.word index) ≡ some n)
+      pub is_shallow : depth_of heads (key_count executable head) ≤ max_nesting
+      pub with_depth :
+          key.head ≡ cond (ltb head vtable_flag) (depth_of heads (key_count executable head)) 0
+              * depth_unit
+            + head
+
+    pub record IsCached (address : ℕ) (table : Table) : Type 0 where
+      pub key : Key
+      pub is_key : IsKeyOf key table
+      pub matches : Matches address key
+      pub passed : ℕ
+      pub is_found :
+          let hash = hash_of is_key.head key.word (key_count executable is_key.head) / 2 ^ 32 in
+          LeadsTo key address passed
+            (executable.cache.start + 64 + 8 * (hash * roots / 2 ^ 32))
+            hash
+      pub code : ℕ
+      pub is_code : IsCodeOf executable table code
+      pub has_code : 0 < code → view.word (slot_at address code_slot) ≡ some code
+      pub is_nested : IsNested executable table
+
+abbrev pub has_code : Table → Bool
+has_code (fields_of _) = false
+has_code (value_table _) = false
+has_code (vtable _) = false
+has_code _ = true
+
+mod _ {executable : Executable} (linked : IsLinked executable) where
+  -- A word of the table that `Contents` describes.
+  pub data HasPosition : Table → Position → Type 0 where
+    in_block : {table : Table} {position : Position} (head : ℕ)
+        → head_for executable table ≡ some head
+        → HasRoom executable head position
+        → (has_code table ≡ true → ¬ (position ≡ a_slot code_slot))
+        → HasPosition table position
+    in_globals : {item : Item} {index : ℕ}
+        → 0 < index
+        → index < (linked.recipe_of item).word_count
+        → HasPosition (globals item) (a_slot index)
+
+  mod _ (tables : Tables) where
+    abbrev pub IsLink : (address : ℕ) → Type 0
+    IsLink address =
+        IsRoot executable address
+        ⊎ ((table : ℕ) × (block : Block) × (tables.block_at table ≡ some block)
+            × IsChild executable table address)
+
+    abbrev pub Points : (link table : ℕ) → Type 0
+    Points link table =
+        (block : Block) × (tables.block_at table ≡ some block)
+        × (block.link ≡ link)
+        × (tables.view.word table ≡ some block.head)
+
+    pub record Fits (table : ℕ) (block : Block) (address n : ℕ) : Type 0 where
+      pub if_head : address ≡ table → n ≡ block.head
+      pub if_link : IsChild executable table address → Points address n
+      pub if_key :
+          table + 24 ≤ address → address < table + 24 + 8 * key_count executable block.head → 0 < n
+      pub if_own :
+          (address < table) ⊎ (table + 24 + 8 * key_count executable block.head ≤ address)
+          → (own : Table) × (tables.view.table_at table ≡ some own)
+            × ((position : Position)
+                → HasPosition own position
+                → address ≡ location own table position
+                → IsContent linked tables.view own table position n)
+
+    pub data IsWord (address n : ℕ) : Type 0 where
+      a_constant_word : number_at executable 8 address ≡ some n → IsWord address n
+      a_root : IsRoot executable address → Points address n → IsWord address n
+      of_block : (table : ℕ) (block : Block)
+          → tables.block_at table ≡ some block
+          → IsWithin executable table block address
+          → address % 8 ≡ 0
+          → Fits table block address n
+          → IsWord address n
+      a_global : (item : Item) (table index : ℕ)
+          → executable.globals_address item ≡ some table
+          → 0 < index
+          → index < (linked.recipe_of item).word_count
+          → address ≡ word_at table (index - 1)
+          → IsContent linked tables.view (globals item) table (a_slot index) n
+          → IsWord address n
+
+    pub record IsBlock (table : ℕ) (block : Block) : Type 0 where
+      pub is_marked : tables.mark block.link ≡ some block.head
+      pub fits :
+          heap executable + 8 * count_below executable block.head ≤ table
+          × (table % 8 ≡ 0)
+          × end_of_block executable table block ≤ end_of executable.cache
+          × end_of_block executable table block < heap executable + 2 ^ 35
+      pub state :
+          (end_of_block executable table block ≤ heap executable + 8 * tables.used
+            × (tables.view.word block.link ≡ some table))
+          ⊎ ((table ≡ heap executable + 8 * (tables.used + count_below executable block.head))
+              × (block.link ≡ executable.cache.start + 8 * tables.announced))
+
+    pub record IsCache : Type 0 where
+      pub has_constants : Extends (first_view executable) tables.view
+      pub counter_fits : tables.used < 2 ^ 32 × tables.announced < 2 ^ 32
+      pub has_announced :
+          0 < tables.announced
+          → (table : ℕ) × (block : Block) × (tables.block_at table ≡ some block)
+            × (block.link ≡ executable.cache.start + 8 * tables.announced)
+      pub marks :
+          (link head : ℕ) → tables.mark link ≡ some head → IsLink link × IsHead executable head
+      pub blocks :
+          (table : ℕ) (block : Block) → tables.block_at table ≡ some block → IsBlock table block
+      pub are_apart : (a b : ℕ) (first second : Block)
+          → tables.block_at a ≡ some first
+          → tables.block_at b ≡ some second
+          → a < b
+          → end_of_block executable a first + 8 * count_below executable second.head ≤ b
+            × ¬ (first.link ≡ second.link)
+      pub words :
+          (address n : ℕ) → tables.view.word address ≡ some n → n < 2 ^ 64 × IsWord address n
+      pub named : (address : ℕ) (table : Table)
+          → tables.view.table_at address ≡ some table
+          → (executable.constant_at address ≡ some table)
+            ⊎ ((is_some (tables.block_at address) ≡ true)
+                × IsCached executable tables.view address table)
+      pub is_unique : (table : Table) (a b : ℕ)
+          → tables.view.table_at a ≡ some table
+          → tables.view.table_at b ≡ some table
+          → a ≡ b
+
+  -- What any thread may do.
+  pub record Grows (old new : Tables) : Type 0 where
+    pub is_cache : IsCache new
+    pub extends : Extends old.view new.view
+    pub mark : (link head : ℕ) → old.mark link ≡ some head → new.mark link ≡ some head
+    pub block_at : (table : ℕ) (block : Block)
+        → old.block_at table ≡ some block
+        → new.block_at table ≡ some block

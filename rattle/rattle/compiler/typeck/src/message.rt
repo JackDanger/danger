@@ -1,0 +1,761 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Errors in words.
+
+mod details;
+mod projections;
+
+ghost { from Rattle.typeck.specs.Closed use CanName, CanWrite };
+ghost { from Rattle.typeck.specs.Ids use error_needs };
+ghost { from Rattle.typeck.types use message-Piece as Piece };
+ghost { from Rattle.types.specs.Closure.Closed use HasGenerics, Knows };
+ghost { from Rattle.types.specs.Known use IsItem, IsTrait, table_at };
+ghost { from Rattle.types.specs.Ranges use HasAll, HasBoth, count };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::{Error, Feature};
+use base::{ItemId, Name, SmallVec, checked};
+pub use details::{name_of_type, unimplemented};
+use limits::Limit;
+use projections::projection_name;
+use syntax::LiteralError;
+use traits::Mixing;
+use traits::proved::named_impl_in;
+use types::proved::Inference;
+use types::{
+    Access, FloatTy, Head, IntTy, Item, ItemKind, Items, LangItem, Parameter, Part, Scalar, Ty,
+    UnknownKind,
+};
+use walk::OwnedPreorder;
+
+/// After this many bytes of a type, its other parts are left out. Shared parts can make one huge.
+const MAX_SHOWN: usize = 1000;
+
+/// It takes the place of a part that should always be there.
+const FLAW: &str = "{compiler bug}";
+
+impl Error {
+    /// `cause` is why its bound fails.
+    fn message(self, names: Names<'_>, name: &Option<Name>, cause: Option<Ty>) -> String
+        requires known { CanName names }
+        requires has { error_needs self ≤ count names.inference.now.table }
+        requires cause { HasAny names.inference.now.table cause }
+    {
+        match self {
+            Error::Unresolved(error) => unresolved(error, name),
+            Error::MismatchedTypes { expected, found } => format!(
+                "expected `{}`, found `{}`",
+                names.of(expected),
+                names.of(found)
+            ),
+            Error::UnsatisfiedBound(bound) =>
+                format!("{}{}", names.unsatisfied(bound), names.reason(cause)),
+            Error::Mixed(mixing) => mixed(names.items, mixing),
+            Error::LiteralOutOfRange(ty) =>
+                format!("this number doesn't fit in `{}`", names.of(ty)),
+            Error::WrongOperand(ty) => format!("this operator doesn't apply to `{}`", names.of(ty)),
+            Error::InvalidCast { from, to } =>
+                format!("`{}` can't be cast to `{}`", names.of(from), names.of(to)),
+            Error::CannotDereference(ty) => format!("`{}` can't be dereferenced", names.of(ty)),
+            Error::CannotIndex(ty) => format!("`{}` can't be indexed", names.of(ty)),
+            Error::CannotLend(ty) =>
+                format!("`{}` can't lend this kind of reference", names.of(ty)),
+            Error::HasNoElements(ty) => format!("`{}` isn't an array or a slice", names.of(ty)),
+            Error::NotCallable(ty) => format!("`{}` can't be called", names.of(ty)),
+            Error::WrongArgumentCount { expected, found } =>
+                format!("this call takes {}, but has {found}", counted(expected, "argument")),
+            Error::WrongGenericCount { expected } =>
+                format!("this method takes {}", counted(expected, "generic argument")),
+            Error::WrongFieldCount { expected } =>
+                format!("this pattern should have {}", counted(expected, "part")),
+            Error::NoSuchMethod(ty) =>
+                format!("`{}` has no method {} in scope", names.of(ty), quoted(name)),
+            Error::UnmetMethod { receiver, bound } => format!(
+                "`{}` doesn't have the method {} of `{}`{}",
+                names.of(receiver),
+                quoted(name),
+                names.trait_of(bound),
+                names.reason(cause)
+            ),
+            Error::NoSuchField(ty) =>
+                format!("`{}` has no visible field {}", names.of(ty), quoted(name)),
+            Error::CannotTry(ty) => format!(
+                "`?` needs an `Option`, a `Result` or a `ControlFlow`, but this is `{}`",
+                names.of(ty)
+            ),
+            Error::Unsupported(Feature::ComplexBound) => Limit::SearchDepth.message().to_string(),
+            Error::Unsupported(feature) => format!("{} aren't supported yet", feature.plural()),
+
+            Error::GenericConstant =>
+                "a constant can't depend on a generic parameter, except to forward a bound's constant, or its impl's const parameter (a `usize` in a trait's impl)".to_string(),
+            Error::VariableInConstant =>
+                "a `const` block can't use a variable from outside it".to_string(),
+            Error::NotConstant =>
+                "only a `const fn` can be called here, and no thread local can be used".to_string(),
+            Error::AddressInConstant => "an address isn't known at compile time".to_string(),
+            Error::AnnotationNeeded => "this needs a type annotation".to_string(),
+            Error::UnsizedArgument =>
+                "a type parameter can't be `str`, a slice or a `dyn`, even with `?Sized`, so write that type in its place, or make the pointer the parameter".to_string(),
+            Error::OtherImpl =>
+                "a type here holds one impl, but a bound or a `dyn` leads to another; try starting the callee's bounds with the type's own, or replacing the type's bound with a parameter for each associated type".to_string(),
+            Error::AmbiguousSelfCall =>
+                "this could mean two impls, so call it through `Self::` or the type's own name".to_string(),
+            Error::BuiltInOperator =>
+                "this is built in, so it can't use the impl that the module imports".to_string(),
+            Error::InvalidLiteral(error) => literal_message(error).to_string(),
+            Error::ZeroInCString => "a C string can't hold a zero byte".to_string(),
+            Error::CStringPattern =>
+                "a C string can't be a pattern, so compare it in a guard".to_string(),
+            Error::UnsizedPattern =>
+                "a slice's elements can be matched one by one, or borrowed with `name @ ..`".to_string(),
+            Error::UnknownSuffix => "this suffix isn't a type of number".to_string(),
+            Error::InclusiveRangeWithNoEnd => String::from("a range with `..=` needs an end"),
+            Error::NotAPlace =>
+                "expected a variable, a field, an element or a dereference".to_string(),
+            Error::UnborrowedSlice => "this has no size, so it has to be borrowed".to_string(),
+            Error::PrivateField => "a field here is private".to_string(),
+            Error::PrivateType(id) =>
+                format!("a type here has `{}`, which is private", names.name_of(id)),
+            Error::RepeatedField => "a field is named twice".to_string(),
+            Error::MissingFields(missing) =>
+                format!("some fields are missing: {}", missing.words(names.items)),
+            Error::HiddenFields => "this type has private fields, or may gain more".to_string(),
+            Error::WrongConstructor =>
+                "this doesn't match how a struct or a variant is declared".to_string(),
+            Error::InconsistentBindings =>
+                "every alternative has to bind the same names, and agree on which are `mut`".to_string(),
+            Error::RepeatedBinding => "this name is bound twice".to_string(),
+            Error::NotAVariableName => "a variable can't have this name".to_string(),
+            Error::ModifierBehindReference =>
+                "this pattern already borrows, so it can't have `ref`, `mut` or `&`".to_string(),
+            Error::MisplacedLet =>
+                "`let` can only be a statement or part of a condition".to_string(),
+            Error::OutsideLoop => "there is no loop here to jump in".to_string(),
+            Error::UnknownLabel => "there is no such label here".to_string(),
+            Error::BreakWithValue => "a `while` or `for` loop has no value".to_string(),
+            Error::MisplacedReturn => "a constant or a `finally` block can't return".to_string(),
+            Error::ExplicitDrop =>
+                "only the compiler calls `Drop::drop`; use `drop(value)`".to_string(),
+
+            Error::TypeTooLarge => "this type is too large for `--search-depth`".to_string(),
+            Error::Reached(limit) => limit.message().to_string(),
+            Error::CircularDeref => "following `Deref` from this goes in a circle".to_string(),
+            Error::UnlabeledJump => "a jump here needs a label".to_string(),
+            Error::ElseWithoutValue => "a `let` with an `else` needs a value".to_string(),
+            Error::AwaitOutsideAsync => "`await` needs an `async` function or block".to_string(),
+            Error::MainNeedsStd =>
+                "without `std`, `main` or a test can return only `()`, `!` or a `u8`".to_string(),
+            Error::MissingLangItem =>
+                "the standard library lacks an item that this needs".to_string(),
+            Error::Internal =>
+                "compiler bug: a check failed in type checking; please report it".to_string(),
+            Error::NeedsUnsafe => "this needs an `unsafe` block".to_string(),
+            Error::LegacyArgumentNotConstant =>
+                "this argument stands for a const parameter, so it has to be a constant, and can't name a variable".to_string(),
+            Error::UnionFieldNeedsUnsafe =>
+                "access to union field is unsafe and requires unsafe block".to_string(),
+            Error::UnionLiteral => "union expressions should have exactly one field".to_string(),
+            Error::UnionPattern => "union patterns should have exactly one field".to_string(),
+            Error::UnionPatternRest => "`..` cannot be used in union patterns".to_string(),
+            Error::ForeignThreadLocal =>
+                "another crate's thread local can be named only in `uses`".to_string(),
+            Error::NoStage => "the argument of `stage` has to be `&raw const NAME`".to_string(),
+            Error::OffsetBehindPointer =>
+                "in `offset_of!`, each name has to be a field of the one before, with no pointer between".to_string(),
+            Error::ThreadLocalInConstant => "a constant can't name a thread local".to_string(),
+        }
+    }
+}
+
+/// The message for a mix of impls, whichever pass finds it.
+pub fn mixed(items: &Items, mixing: Mixing) -> String {
+    match mixing {
+        Mixing::TwoImpls(id) => format!(
+            "two bounds here lead to different impls of `{}`",
+            name_of(items, id)
+        ),
+        Mixing::Replaced(id) => format!(
+            "an impl here rests on another impl of `{}` than this module would use",
+            name_of(items, id)
+        ),
+        Mixing::BuiltIn(id) => format!(
+            "`{}` is built in for the types of a bound here, so a named impl can't meet it",
+            name_of(items, id)
+        ),
+        Mixing::Bypassed(id) => format!(
+            "this would use the default impl of `{}`, which bypasses the named one",
+            name_of(items, id)
+        ),
+        Mixing::DefaultOnly(id, trait_id) => format!(
+            "`{}` doesn't hold its impl of `{}`, so it can't be used with a named one",
+            name_of(items, id),
+            name_of(items, trait_id)
+        ),
+    }
+}
+
+fn name_of(items: &Items, id: ItemId) -> String {
+    match items.find(id) {
+        Some(item) => item.name().to_string(),
+        None => FLAW.to_string(),
+    }
+}
+
+fn unresolved(error: resolve::Error, name: &Option<Name>) -> String {
+    match name {
+        Some(it) => error.message_about(Some(it.as_str())),
+        None => error.message(),
+    }
+}
+
+fn counted(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+}
+
+fn quoted(name: &Option<Name>) -> String {
+    match name {
+        Some(it) => format!("`{}`", it.as_str()),
+        None => "of this name".to_string(),
+    }
+}
+
+impl Feature {
+    fn plural(self) -> &'static str {
+        match self {
+            Feature::UnknownLengthPattern => "patterns for an array of unknown length",
+            Feature::AsyncClosureClause => "clauses on an `async` closure",
+            Feature::ClosureInNumber =>
+                "closures, and pointers to functions with a `pin` parameter or over 16 parameters, in a length, a const argument, a discriminant or a generic function's `const` block",
+            Feature::Macro => "macros",
+            Feature::Atomic => "Danger's atomic operations",
+            Feature::Step => "Danger's statements",
+            Feature::RepeatedDynTrait => "calls of a trait that a `dyn` has at several arguments",
+            Feature::ProjectionThroughDyn => "associated types that a `dyn` doesn't give directly",
+            Feature::ImplThroughDyn =>
+                "calls through a `dyn` whose types hold an impl that it hides",
+            Feature::PinMethod => "calls of this method on a pinned pointer",
+            Feature::TwoWitnesses =>
+                "two routes to one impl or associated type, as through a shared supertrait,",
+            Feature::MissingImpl =>
+                "`Deref` and `Fn` for pointers, and some operators' impls for numbers",
+            Feature::UnsizedPlace =>
+                "the address, the size and the type's name of a `?Sized` value",
+            Feature::ComplexBound => "bounds this large, deep or circular",
+            Feature::ContestedBound => "types that a generic bound suggests but doesn't force",
+            Feature::SelfThroughDyn =>
+                "calls through a `dyn` of a method that pins `self` and names another `Self`",
+            Feature::OwnedSelfThroughDyn =>
+                "calls of a method that owns `self`, through a `dyn` that isn't in a `Box`,",
+            Feature::HiddenType =>
+                "calls through a `dyn` that need its hidden type, in a constant,",
+            Feature::HiddenLinearFuture =>
+                "a `dyn`'s futures that aren't `Drop`, in an `async` body,",
+            Feature::HiddenTypeInFuture =>
+                "values of a `dyn`'s hidden type in an `async` body, other than futures,",
+            Feature::HiddenTypeBesideClosure =>
+                "calls that need the hidden type of a `dyn` whose arguments hold a closure",
+            Feature::HiddenTypeUnderBinder =>
+                "calls that need the hidden type of a `dyn for<..>` that leaves an associated type open",
+            Feature::HiddenTypeBesideFamily =>
+                "calls that need the hidden type of a `dyn` with a binding such as `Of<u8> = ..`",
+            Feature::CallOfMain =>
+                "calls of `main` or of a test with a result, and pointers to them",
+        }
+    }
+}
+
+/// Writes types as source does, without their lifetimes.
+#[derive(Clone, Copy)]
+struct Names<'a> {
+    items: &'a Items,
+    inference: &'a Inference,
+    id: ItemId,
+    /// These get their whole paths.
+    namesakes: &'a [ItemId],
+}
+
+/// Text that is still to be written.
+#[derive(Drop)]
+enum Piece {
+    Text(String),
+    Type(Ty),
+    /// A trait and its arguments.
+    Applied(ItemId, Vec<Ty>),
+}
+
+fn text(it: &str) -> Piece
+    ensures { (owned : _) × (result ≡ Piece.Text owned) }
+{
+    Piece::Text(it.to_string())
+}
+
+impl Names<'_> {
+    fn unsatisfied(self, bound: Ty) -> String
+        requires { CanName self × Has self.inference.now.table bound }
+    {
+        match (self.inference.head(bound), self.inference.children(bound)) {
+            (Head::Bound { trait_id, .. }, [subject])
+                if self.items.lang(LangItem::IsEnum) == Some(trait_id) => {
+                format!(
+                    "only an enum has a discriminant, and `{}` isn't known to be one here",
+                    self.of(*subject)
+                )
+            }
+            // Only what it holds keeps a struct or an enum from being spelled.
+            (Head::Bound { trait_id, .. }, [subject, ..])
+                if self.items.lang(LangItem::Spelled) == Some(trait_id)
+                    && matches!(self.inference.head(*subject), Head::Named(_)) => format!(
+                    "`{}` could have two ids: it holds an impl that comes from a bound or an `impl Trait`, or that clones a tuple or an array",
+                    self.of(*subject)
+                ),
+            (Head::Bound { trait_id, .. }, [subject, arguments @ ..]) => format!(
+                "`{}` doesn't implement `{}`",
+                self.of(*subject),
+                self.write(self.applied(trait_id, arguments))
+            ),
+            (Head::Bound { .. }, []) => FLAW.to_string(),
+            _ => "an associated type here isn't the type that is needed".to_string(),
+        }
+    }
+
+    fn reason(self, cause: Option<Ty>) -> String
+        requires { CanName self × HasAny self.inference.now.table cause }
+    {
+        match cause {
+            Some(bound) => format!(", since {}", self.unsatisfied(bound)),
+            None => String::new(),
+        }
+    }
+
+    fn trait_of(self, bound: Ty) -> String
+        requires { Has self.inference.now.table bound }
+    {
+        match self.inference.head(bound) {
+            Head::Bound { trait_id, .. } => self.name_of(trait_id),
+            _ => FLAW.to_string(),
+        }
+    }
+
+    fn of(self, ty: Ty) -> String
+        requires { CanName self × Has self.inference.now.table ty }
+    {
+        self.write(self.pieces_of(ty))
+    }
+
+    fn write(self, whole: Vec<Piece>) -> String
+        requires { CanName self × All (CanWrite self) whole }
+    {
+        let (mut written, mut pieces) = (String::new(), OwnedPreorder::over(whole));
+        while let Some(piece) = pieces.next() {
+            match piece {
+                Piece::Text(it) => written.push_str(&it),
+                _ if written.len() > MAX_SHOWN => written.push_str(".."),
+                Piece::Type(ty) => pieces.enter(self.pieces_of(ty)),
+                Piece::Applied(id, arguments) => pieces.enter(self.applied(id, &arguments)),
+            }
+        }
+        written
+    }
+
+    fn pieces_of(self, ty: Ty) -> Vec<Piece>
+        requires { CanName self × Has self.inference.now.table ty }
+        ensures { All (CanWrite self) result }
+    {
+        let parts = self.inference.children(ty);
+
+        match self.inference.head(ty) {
+            Head::Reference(Access::Shared) => vec![text("&"), self.first_part(ty)],
+            Head::Reference(Access::Unique) => vec![text("&mut "), self.first_part(ty)],
+            Head::Reference(Access::Pinned) => vec![text("&pin mut "), self.first_part(ty)],
+            Head::Reference(_) | Head::Binding(_) => vec![self.first_part(ty)],
+            Head::Pointer { is_mutable: true } => vec![text("*mut "), self.first_part(ty)],
+            Head::Pointer { is_mutable: false } => vec![text("*const "), self.first_part(ty)],
+            Head::Function { .. } => self.function(
+                ty,
+                "fn(",
+                self.inference.pointer_parts(ty).as_slice(),
+            ),
+            Head::Named(id) if self.items.lang(LangItem::ExternFn) == Some(id) =>
+                match parts.first() {
+                    Some(&signature) => self.function(
+                        signature,
+                        "extern \"C\" fn(",
+                        self.inference.children(signature),
+                    ),
+                    None => vec![text(FLAW)],
+                },
+            Head::Named(id)
+                if self.items.lang(LangItem::PinRef) == Some(id)
+                    && let Some(&reference) = parts.first() => self.pinned(reference),
+            Head::Named(id) if let Some((start, end)) = around_pointee(self.items.known(id)) =>
+                self.list(start, parts, ", ", end),
+            Head::Array => self.list("[", parts, "; ", "]"),
+            Head::MaybeUninit => vec![text("MaybeUninit<"), self.first_part(ty), text(">")],
+            Head::Tuple if parts.len() == 1 => self.list("(", parts, ", ", ",)"),
+            Head::Tuple => self.list("(", self.inference.tuple_fields(ty).as_slice(), ", ", ")"),
+            Head::Named(id)
+                if let types::Origin::Opaque(function) = self.items.known_definition(id).origin() =>
+                vec![Piece::Text(self.returned_name(function, id))],
+            Head::Named(id) | Head::Impl(id) => self.with_impls(self.items.known(id), parts),
+            Head::Bound { trait_id, .. } => self.applied(trait_id, parts),
+            Head::Dyn => self.list("dyn ", parts, " + ", ""),
+            Head::Part(_) if let Some((outer, family, types)) = self.generic_part(ty) => vec![
+                text(&format!("{}::", self.name_of(outer))),
+                Piece::Applied(family, types),
+            ],
+            _ => vec![Piece::Text(self.without_parts(ty))],
+        }
+    }
+
+    fn pinned(self, reference: Ty) -> Vec<Piece>
+        requires { Has self.inference.now.table reference }
+        ensures { All (CanWrite self) result }
+    {
+        match self.inference.head(reference) {
+            Head::Reference(Access::Shared) =>
+                vec![text("&pin const "), self.first_part(reference)],
+            Head::Named(id) if self.items.lang(LangItem::RefSlice) == Some(id) =>
+                vec![text("&pin const ["), self.first_part(reference), text("]")],
+            Head::Named(id) if self.items.lang(LangItem::MutSlice) == Some(id) =>
+                vec![text("&pin mut ["), self.first_part(reference), text("]")],
+            _ => vec![text("PinRef<"), Piece::Type(reference), text(">")],
+        }
+    }
+
+    fn function(self, ty: Ty, start: &str, parts: &[Ty]) -> Vec<Piece>
+        requires { Has self.inference.now.table ty × HasAll self.inference.now.table parts.now }
+        ensures { All (CanWrite self) result }
+    {
+        let prefix = match self.inference.head(ty) {
+            Head::Function {
+                is_unsafe: true,
+                ..
+            } => "unsafe ",
+            _ => "",
+        };
+        let [output, parameters @ ..] = parts else {
+            return vec![text(FLAW)];
+        };
+        let mut pieces = self.list(&format!("{prefix}{start}"), parameters, ", ", ") -> ");
+        pieces.push(Piece::Type(*output));
+        pieces
+    }
+
+    fn without_parts(self, ty: Ty) -> String
+        requires { CanName self × Has self.inference.now.table ty }
+    {
+        match self.inference.head(ty) {
+            Head::Scalar(scalar) => scalar_name(scalar),
+            Head::Never => "!".to_string(),
+            Head::Number(number) => number.to_string(),
+            Head::Parameter(index) => self.parameter(index),
+            Head::Part(_) => projection_name(self.items, self.inference, self.id, ty).unwrap_or(
+                "{associated type}".to_string(),
+            ),
+            Head::Closure(_) => "{closure}".to_string(),
+            Head::AsyncBlock(_) => "{async block}".to_string(),
+            _ if self.inference.unknown_kind(ty) == Some(UnknownKind::Integer) =>
+                "{integer}".to_string(),
+            _ if self.inference.unknown_kind(ty) == Some(UnknownKind::Float) =>
+                "{float}".to_string(),
+            _ => "_".to_string(),
+        }
+    }
+
+    fn first_part(self, ty: Ty) -> Piece
+        requires { Has self.inference.now.table ty }
+        ensures { CanWrite self result }
+    {
+        match self.inference.children(ty).first() {
+            Some(&child) => Piece::Type(child),
+            None => text(FLAW),
+        }
+    }
+
+    /// For `F::Of<u8>`: the trait, the family and its type arguments.
+    fn generic_part(self, ty: Ty) -> Option<(ItemId, ItemId, Vec<Ty>)>
+        requires { CanName self × Has self.inference.now.table ty }
+        ensures {
+            IfSome result (λ it.
+              IsTrait self.items.now it.1 × HasAll self.inference.now.table it.2)
+        }
+    {
+        let witness = *self.inference.children(ty).first()?;
+        let id = trait_shown_by(self.items, self.inference, self.id, witness)?;
+        let family = self.items.as_family(id)?;
+        let types = self
+            .inference
+            .children(witness)
+            .get(1..)?
+            .get(..family.type_count())?;
+        Some((family.outer().id(), id, types.to_vec()))
+    }
+
+    fn name_of(self, id: ItemId) -> String {
+        name_of(self.items, id)
+    }
+
+    fn returned_name(self, function: ItemId, ty: ItemId) -> String {
+        let name = self.name_of(function);
+        match self.items.returned_index(function, ty) {
+            Some(index) if self.items.returned_types(function).len() > 1 =>
+                format!("{{hidden type {} of {name}}}", index.saturating_add(1)),
+            _ => format!("{{the impl Trait of {name}}}"),
+        }
+    }
+
+    fn parameter(self, index: u32) -> String
+        requires { CanName self }
+    {
+        match self
+            .items
+            .known(self.id)
+            .generics()
+            .parameters()
+            .get(index as usize)
+        {
+            Some(Parameter::Type(name) | Parameter::Const(name)) => name.as_str().to_string(),
+            Some(_) => "_".to_string(),
+            None => "{one call's hidden type}".to_string(),
+        }
+    }
+
+    fn applied(self, id: ItemId, arguments: &[Ty]) -> Vec<Piece>
+        requires {
+            CanName self × HasAll self.inference.now.table arguments.now × IsTrait self.items.now id
+        }
+        ensures { All (CanWrite self) result }
+    {
+        let mut pieces = vec![text(shown_name(self.items.known(id), self.namesakes))];
+        for &argument in arguments {
+            pieces.push(text(if pieces.len() == 1 { "<" } else { ", " }));
+            if let Some(name) = self.bound_name(id, argument) {
+                pieces.push(name);
+                pieces.push(text(" = "));
+            }
+            pieces.push(Piece::Type(argument));
+        }
+
+        pieces.push(text(if pieces.len() == 1 { "" } else { ">" }));
+        pieces
+    }
+
+    /// The `Item` of `Item = u8`, if this argument of a trait is such a binding.
+    fn bound_name(self, trait_id: ItemId, argument: Ty) -> Option<Piece>
+        requires {
+            CanName self × Has self.inference.now.table argument × IsTrait self.items.now trait_id
+        }
+        ensures { IfSome result (CanWrite self) }
+    {
+        let (mut owner, mut binding) = (trait_id, argument);
+        while let Head::Binding(index) = self.inference.head(binding) {
+            let children = self.inference.children(binding);
+            match self.items.known_trait(owner).parts().get(index as usize)? {
+                Part::Type(name) => return Some(text(name.as_str())),
+                Part::Family(id) => return Some(Piece::Applied(*id, children.get(1..)?.to_vec())),
+                Part::Witness(bound) => {
+                    owner = trait_of_bound(self.items, owner, *bound)?;
+                    binding = *children.first()?;
+                }
+            }
+        }
+        None
+    }
+
+    /// A struct, an enum or a named impl. Of its witnesses, it shows only those with a name in them.
+    fn with_impls(self, item: &Item, arguments: &[Ty]) -> Vec<Piece>
+        requires { HasAll self.inference.now.table arguments.now × HasGenerics item.now }
+        ensures { All (CanWrite self) result }
+    {
+        let parameters = item.generics().parameters();
+        if arguments.len() < parameters.len() {
+            return vec![text(FLAW)];
+        }
+
+        let mut pieces = vec![text(shown_name(item, self.namesakes))];
+        for index in 0..parameters.len() {
+            if !matches!(&parameters[index], Parameter::Witness(_)) {
+                pieces.push(text(if index == 0 { "<" } else { ", " }));
+                let named = self.named_witness(item, arguments, checked::to_u32(index));
+                let scalar = item.generics().const_type(index);
+                pieces.append(&mut self.argument(arguments[index], scalar, named));
+            }
+        }
+
+        pieces.push(text(if pieces.len() == 1 { "" } else { ">" }));
+        pieces
+    }
+
+    /// `Point`, `ByX`, `Option<Point> using ByX`, or a constant whose type is `scalar`.
+    fn argument(self, ty: Ty, scalar: Scalar, named: Option<(Ty, Ty)>) -> Vec<Piece>
+        requires {
+            Has self.inference.now.table ty
+            × IfSome named (λ it. HasBoth self.inference.now.table it.0 it.1)
+        }
+        ensures { All (CanWrite self) result }
+    {
+        if let Head::Number(bits) = self.inference.head(ty) {
+            return vec![Piece::Text(constant_text(bits, scalar))];
+        }
+        match named {
+            Some((witness, name)) if name == witness => vec![Piece::Type(name)],
+            Some((_, name)) => vec![Piece::Type(ty), text(" using "), Piece::Type(name)],
+            None => vec![Piece::Type(ty)],
+        }
+    }
+
+    /// The first witness for a parameter that has a named impl in it, and that impl.
+    fn named_witness(self, item: &Item, arguments: &[Ty], index: u32) -> Option<(Ty, Ty)>
+        requires known { HasAll self.inference.now.table arguments.now × HasGenerics item.now }
+        requires enough { length item.now.generics.parameters ≤ length arguments.now }
+        ensures { IfSome result (λ it. HasBoth self.inference.now.table it.0 it.1) }
+    {
+        let parameters = item.generics().parameters();
+        for position in 0..parameters.len() {
+            let witness = arguments[position];
+            if let &Parameter::Witness(bound) = &parameters[position]
+                && let Some(&subject) = item.table().children_at(bound).first()
+                && item.table().contains_at(subject, Head::Parameter(index))
+                && let Some(name) = named_impl_in(self.items, self.inference, witness)
+            {
+                return Some((witness, name));
+            }
+        }
+        None
+    }
+
+    fn list(self, start: &str, types: &[Ty], separator: &str, end: &str) -> Vec<Piece>
+        requires { HasAll self.inference.now.table types.now }
+        ensures { All (CanWrite self) result }
+    {
+        let mut pieces = vec![text(start)];
+        for &ty in types {
+            if pieces.len() > 1 {
+                pieces.push(text(separator));
+            }
+            pieces.push(Piece::Type(ty));
+        }
+        pieces.push(text(end));
+        pieces
+    }
+}
+
+/// What source writes around the argument of a wide pointer.
+fn around_pointee(item: &Item) -> Option<(&'static str, &'static str)> {
+    match item.lang()? {
+        LangItem::RefStr => Some(("&str", "")),
+        LangItem::RefCStr => Some(("&CStr", "")),
+        LangItem::RefSlice => Some(("&[", "]")),
+        LangItem::MutSlice => Some(("&mut [", "]")),
+        LangItem::RefDyn => Some(("&", "")),
+        LangItem::MutDyn => Some(("&mut ", "")),
+        LangItem::PinDyn => Some(("&pin mut ", "")),
+        LangItem::BoxDyn => Some(("Box<", ">")),
+        LangItem::PinBoxDyn => Some(("PinBox<", ">")),
+        _ => None,
+    }
+}
+
+fn shown_name<'a>(item: &'a Item, namesakes: &[ItemId]) -> &'a str {
+    match item.kind() {
+        ItemKind::Impl(it) if let Some(name) = it.name() => name.as_str(),
+        _ if namesakes.contains(&item.id()) => item.path().as_str(),
+        _ => item.name(),
+    }
+}
+
+/// For a witness that the function `id` assumes.
+fn trait_shown_by(items: &Items, inference: &Inference, id: ItemId, witness: Ty) -> Option<ItemId>
+    requires known { IsItem items.now id × Knows items.now inference.now.table }
+    requires has { Has inference.now.table witness }
+    ensures { IfSome result (IsTrait items.now) }
+{
+    let (mut whole, mut path) = (witness, SmallVec::new());
+    while let Head::Part(index) | Head::Apply(index) = inference.head(whole) {
+        path.push(index);
+        whole = *inference.children(whole).first()?;
+    }
+
+    let Head::Parameter(index) = inference.head(whole) else {
+        return None;
+    };
+    let parameters = items.known(id).generics().parameters();
+    let Parameter::Witness(assumed) = parameters.get(index as usize)? else {
+        return None;
+    };
+
+    let mut shown = trait_of_bound(items, id, *assumed)?;
+    while let Some(part) = path.pop() {
+        shown = match items.known_trait(shown).parts().get(part as usize)? {
+            Part::Witness(bound) => trait_of_bound(items, shown, *bound)?,
+            Part::Family(family) => *family,
+            Part::Type(_) => return None,
+        };
+    }
+    Some(shown)
+}
+
+/// The trait of a bound that `owner` declares.
+fn trait_of_bound(items: &Items, owner: ItemId, bound: Ty) -> Option<ItemId>
+    requires { IsItem items.now owner × Has (table_at items.now owner) bound }
+    ensures { IfSome result (IsTrait items.now) }
+{
+    match items.known(owner).table().head_at(bound) {
+        Head::Bound { trait_id, .. } => Some(trait_id),
+        _ => None,
+    }
+}
+
+fn literal_message(error: LiteralError) -> &'static str {
+    match error {
+        LiteralError::IntegerTooLarge => "this number doesn't fit in 128 bits",
+        LiteralError::NoDigits => "this number has no digits",
+        LiteralError::FloatNotDecimal => "a float has to be written in decimal",
+        LiteralError::InvalidByte =>
+            "this literal has an invalid escape, or a character that it can't hold",
+    }
+}
+
+/// A const argument is only its value's bits.
+fn constant_text(bits: u64, scalar: Scalar) -> String {
+    let mask = match scalar {
+        Scalar::Bool => return (bits != 0).to_string(),
+        Scalar::Char
+            if let Ok(code) = u32::try_from(bits)
+                && let Some(it) = char::from_u32(code) => {
+            return format!("{it:?}");
+        }
+        Scalar::Int(IntTy::I8) => u8::MAX as u64,
+        Scalar::Int(IntTy::I16) => u16::MAX as u64,
+        Scalar::Int(IntTy::I32) => u32::MAX as u64,
+        Scalar::Int(IntTy::I64 | IntTy::Isize) => u64::MAX,
+        _ => return bits.to_string(),
+    };
+    if bits > mask / 2 {
+        format!("-{}", bits.wrapping_neg() & mask)
+    } else {
+        bits.to_string()
+    }
+}
+
+pub fn scalar_name(scalar: Scalar) -> String {
+    match scalar {
+        Scalar::Unit => "()".to_string(),
+        Scalar::Bool => "bool".to_string(),
+        Scalar::Char => "char".to_string(),
+        Scalar::Int(int) => format!("{int:?}").to_ascii_lowercase(),
+        Scalar::Float(format) => float_name(format).to_string(),
+        Scalar::MaybeNan(format) => format!("MaybeNan<{}>", float_name(format)),
+    }
+}
+
+fn float_name(format: FloatTy) -> &'static str {
+    match format {
+        FloatTy::Binary32 => "f32",
+        FloatTy::Binary64 => "f64",
+    }
+}

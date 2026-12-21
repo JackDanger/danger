@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One heuristic, to show that the corpus has plans.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌
+from RattleDenotation.Expressions use holds_of
+from RattleLanguage.Options use any, bind, find, without
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionId, Local, Operand, Statement, Ty, arm, block, call, copy,
+    local_types, loop, otherwise, skip, switch, ◌⨾◌
+from RattleMirOptimizer.Assigns use assigns
+from RattleRecursion.Moves use Move, is_same_operand
+from RattleRecursion.Owed use Join, Operation, Word, exclusive_or, is_same_type, product, sum
+from RattleRecursion.Turning use calls_in_body, is_gatherer, is_itself
+from RattleRecursionTests.Computed use Plan, turned
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, not, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub first_of : {A : Type 0} → Option A → Option A → Option A
+first_of (some a) _ = some a
+first_of none other = other
+
+abbrev pub count_from : (first count : ℕ) → List ℕ
+count_from _ zero = []
+count_from first (suc count) = first ∷ count_from (suc first) count
+
+abbrev pub numbered : (first : Local) → List Operand → List Move
+numbered _ [] = []
+numbered first (it ∷ rest) = (first, it) ∷ numbered (suc first) rest
+
+abbrev pub is_read : List Move → Local → Bool
+is_read pending local = any (λ (it : Move). is_same_operand it.1 (copy local)) pending
+
+abbrev pub reading : (old new : Local) → Move → Move
+reading old new it = (it.0, cond (is_same_operand it.1 (copy old)) (copy new) it.1)
+
+mod _ (f : Function) where
+  abbrev pub variable_with : Ty → (Local → Bool) → Option Local
+  variable_with ty test =
+      find (λ local. holds_of (get_elem? (local_types f) local) (is_same_type ty) && test local)
+        (count_from (length f.parameters) (length f.variables))
+
+  -- A move goes first if no other reads its parameter. A cycle is broken with a spare variable.
+  mod _ (join : Option Join) where
+    abbrev pub schedule : (fuel : ℕ) (pending : List Move) → List Move
+    schedule zero _ = []
+    schedule _ [] = []
+    schedule (suc fuel) (first ∷ rest) =
+        let pending = first ∷ rest in
+        let spare = bind (get_elem? f.parameters first.0) λ ty.
+          variable_with ty λ local. not (is_read pending local) && not (is_gatherer join local) in
+        elim (find (λ (it : Move). not (is_read pending it.0)) pending) [
+          | some it ↦ it ∷ schedule fuel (without (λ (other : Move). eqb other.0 it.0) pending)
+          | none ↦ elim spare [
+            | some local ↦
+                (local, copy first.0) ∷ schedule fuel (map (reading first.0 local) pending)
+            | none ↦ []
+          ]
+        ]
+
+    abbrev pub moves_for : (arguments : List Operand) → List Move
+    moves_for arguments =
+        schedule (2 * length arguments)
+          (without (λ (it : Move). is_same_operand it.1 (copy it.0)) (numbered 0 arguments))
+
+abbrev pub word_of : Ty → Option Word
+word_of (Ty.int ty) = some (Word.sized ty)
+word_of Ty.usize = some Word.usize
+word_of Ty.isize = some Word.isize
+word_of _ = none
+
+mod _ (id : FunctionId) (f : Function) where
+  abbrev pub plan_with : Option Join → Plan
+  plan_with join = record { join = join; moves = moves_for f join }
+
+  -- The destination of the last call to itself, in the order of the text.
+  abbrev mutual
+    pub last_in_body : Body → Option Local
+    last_in_body skip = none
+    last_in_body (first ⨾ rest) = first_of (last_in_body rest) (last_in first)
+
+    pub last_in : Statement → Option Local
+    last_in (call destination callee _) = cond (is_itself none id f callee) (some destination) none
+    last_in (Statement.cond _ on_true on_false) =
+        first_of (last_in_body on_false) (last_in_body on_true)
+    last_in (switch _ arms) = last_in_arms arms
+    last_in (block body) = last_in_body body
+    last_in (loop body) = last_in_body body
+    last_in _ = none
+
+    pub last_in_arms : Arms → Option Local
+    last_in_arms (arm _ body rest) = first_of (last_in_arms rest) (last_in_body body)
+    last_in_arms (otherwise body) = last_in_body body
+
+  abbrev pub gatherer : Option Local
+  gatherer =
+      first_of (variable_with f f.result λ local. not (assigns local f.body)) (last_in_body f.body)
+
+  abbrev pub gathered_by : Operation → Option Function
+  gathered_by operation = bind (word_of f.result) λ word. bind gatherer λ local.
+      turned (plan_with (some (record { operation = operation; word = word; gatherer = local }))) id
+        f
+
+  abbrev pub fewest_calls : (best : Function) → List (Option Function) → Function
+  fewest_calls best [] = best
+  fewest_calls best (none ∷ rest) = fewest_calls best rest
+  fewest_calls best (some it ∷ rest) =
+      fewest_calls (cond (ltb (calls_in_body it.body) (calls_in_body best.body)) it best) rest
+
+  abbrev pub reference : Function
+  reference = fewest_calls f [ turned (plan_with none) id f, gathered_by sum, gathered_by product,
+      gathered_by exclusive_or ]

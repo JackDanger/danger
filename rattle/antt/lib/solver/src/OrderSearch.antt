@@ -1,0 +1,616 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The search of `Order`: it assumes statements about a preorder R on numbered nodes, and has to meet a contradiction in every case.
+-- For each node it keeps the set of all nodes known to lie above it. A set is a number, read by its binary digits.
+from Prim.Native.Nat use
+    Ordering, bit_and, bit_or, bit_xor, compare, log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bits use test_bit, test_bit-bit_or, test_bit-two-pow, zero-test_bit
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from solver.Algebra use Holds
+from solver.Exponent use at, by_order_ind, cond_ind
+from solver.Tauto use halves, second
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap₂, refl, subst, sym, transport, ◌≡◌
+
+-- `either t n u` has the cases t, and n with u. `mark` says nothing: it stands before the goal.
+pub data Tree : Type 0 where
+  trivial never mark : Tree
+  edge gap apart : ℕ → ℕ → Tree
+  set unset : ℕ → Tree
+  both : Tree → Tree → Tree
+  either : Tree → Tree → Tree → Tree
+
+-- the first node is a join, or a meet, of the other two
+pub data Rule : Type 0 where
+  joined met : ℕ → ℕ → ℕ → Rule
+
+abbrev pub Split : Type 0
+Split = Tree × Tree × Tree
+
+-- the nodes above a node, and those that are assumed not to be
+abbrev pub Cell : Type 0
+Cell = ℕ × ℕ
+
+pub record Known : Type 0 where
+  pub cells : List Cell
+  pub unequal : List (ℕ × ℕ)
+  pub held : ℕ
+  pub failed : ℕ
+  pub later : List Split
+  -- the nodes of which something was assumed since the mark
+  pub focus : ℕ
+
+abbrev pub has : ℕ → ℕ → Bool
+has s i = eqb (s / 2 ^ i % 2) 1
+
+abbrev pub row : List Cell → ℕ → ℕ
+row l i = (at (0, 0) l i).0
+
+abbrev pub reach : List Cell → ℕ → ℕ → Bool
+reach l i j = has (row l i) j
+
+abbrev pub cycle : List Cell → ℕ → ℕ → Bool
+cycle l i j = let back = reach l j i in reach l i j && back
+
+abbrev pub start : ℕ → ℕ → List Cell
+start s zero = []
+start s (suc n) = (2 ^ s, 0) ∷ start (suc s) n
+
+abbrev pub widen : ℕ → ℕ → List Cell → List Cell
+widen a up [] = []
+widen a up (c ∷ l) = (cond (has c.0 a) (bit_or c.0 up) c.0, c.1) ∷ widen a up l
+
+abbrev pub bar : ℕ → List Cell → ℕ → List Cell
+bar j [] i = []
+bar j (c ∷ l) zero = (c.0, bit_or c.1 (2 ^ j)) ∷ l
+bar j (c ∷ l) (suc i) = c ∷ bar j l i
+
+abbrev pub shared : Cell → Bool
+shared c = let j = log2 (bit_and c.0 c.1) in has c.0 j && has c.1 j
+
+abbrev pub clash : List Cell → Bool
+clash [] = false
+clash (c ∷ l) = elim (compare (bit_and c.0 c.1) 0) [
+  | Ordering.lt ↦ clash l
+  | Ordering.eq ↦ clash l
+  | Ordering.gt ↦ shared c
+]
+
+abbrev pub merged : List Cell → List (ℕ × ℕ) → Bool
+merged l [] = false
+merged l (p ∷ u) = let more = merged l u in cycle l p.0 p.1 || more
+
+abbrev pub seen : ℕ → ℕ → Known → ℕ
+seen i j k = bit_or k.focus (bit_or (2 ^ i) (2 ^ j))
+
+abbrev pub assume : Tree → (Known → Bool) → Known → Bool
+assume trivial rest k = rest k
+assume never rest k = true
+assume mark rest k = rest (record k { focus = 0 })
+assume (edge i j) rest k =
+    let l = widen i (row k.cells j) k.cells in
+    let on = rest (record k { cells = l; focus = seen i j k }) in
+    let more = merged l k.unequal || on in
+    let new = clash l || more in let old = rest k in cond (reach k.cells i j) old new
+assume (gap i j) rest k =
+    let on = rest (record k { cells = bar j k.cells i; focus = seen i j k }) in
+    reach k.cells i j || on
+assume (apart i j) rest k =
+    let on = rest (record k { unequal = (i, j) ∷ k.unequal; focus = seen i j k }) in
+    cycle k.cells i j || on
+assume (set n) rest k =
+    let on = rest (record k { held = bit_or k.held (2 ^ n) }) in has k.failed n || on
+assume (unset n) rest k =
+    let on = rest (record k { failed = bit_or k.failed (2 ^ n) }) in has k.held n || on
+assume (both t u) rest k = assume t (assume u rest) k
+assume (either t n u) rest k = rest (record k { later = (t, n, u) ∷ k.later })
+
+-- ---- which split comes next. Nothing is proved of these tests.
+abbrev pub barred : ℕ → ℕ → List Cell → Bool
+barred a up [] = false
+barred a up (c ∷ l) = elim (compare (bit_and up c.1) 0) [
+  | Ordering.lt ↦ barred a up l
+  | Ordering.eq ↦ barred a up l
+  | Ordering.gt ↦ let more = barred a up l in has c.0 a || more
+]
+
+-- i lies below j once a lies below the nodes of `up`
+abbrev pub soon : List Cell → ℕ → ℕ → ℕ → ℕ → Bool
+soon l a up i j = let to = reach l i a in let via = has up j && to in reach l i j || via
+
+abbrev pub merges : List Cell → ℕ → ℕ → List (ℕ × ℕ) → Bool
+merges l a up [] = false
+merges l a up (p ∷ u) =
+    let back = soon l a up p.1 p.0 in
+    let more = merges l a up u in soon l a up p.0 p.1 && back || more
+
+-- an edge from a to b would be a contradiction
+abbrev pub blocked : Known → ℕ → ℕ → Bool
+blocked k a b =
+    let up = row k.cells b in
+    let more = merges k.cells a up k.unequal in barred a up k.cells || more
+
+-- `true`: the tree is known to hold; `false`: to fail. The number bounds how many splits it looks through.
+abbrev pub settled : Known → Bool → Tree → ℕ → Bool
+settled k b trivial d = b
+settled k b never d = not b
+settled k b mark d = b
+settled k b (edge i j) d = elim b [ true ↦ reach k.cells i j | false ↦ blocked k i j ]
+settled k b (gap i j) d = elim b [ true ↦ blocked k i j | false ↦ reach k.cells i j ]
+settled k b (apart i j) d = elim b [
+  | true ↦ let back = blocked k j i in blocked k i j || back
+  | false ↦ cycle k.cells i j
+]
+settled k b (set n) d = has (cond b k.held k.failed) n
+settled k b (unset n) d = has (cond b k.failed k.held) n
+settled k b (both t u) d =
+    let more = settled k b u d in
+    elim b [ true ↦ settled k b t d && more | false ↦ settled k b t d || more ]
+settled k b (either t n u) zero = false
+settled k b (either t n u) (suc d) =
+    let more = settled k b u d in
+    elim b [ true ↦ settled k b t d || more | false ↦ settled k b t d && more ]
+
+abbrev pub either_case : Known → Bool → Split → Bool
+either_case k b s = let more = settled k b s.2 2 in settled k b s.0 2 || more
+
+-- the nodes that lie above or below one in focus; the last number is the set of the first cell's node
+abbrev pub zone : ℕ → List Cell → ℕ → ℕ
+zone f [] m = 0
+zone f (c ∷ l) m =
+    bit_or (cond (eqb (bit_and m f) 0) (cond (eqb (bit_and c.0 f) 0) 0 m) c.0) (zone f l (2 * m))
+
+-- the tree speaks of one of these nodes, or of these atoms
+abbrev pub near : ℕ → ℕ → Tree → ℕ → Bool
+near z a (edge i j) d = has z i || has z j
+near z a (gap i j) d = has z i || has z j
+near z a (apart i j) d = has z i || has z j
+near z a (set n) d = has a n
+near z a (unset n) d = has a n
+near z a (both t u) d = let more = near z a u d in near z a t d || more
+near z a (either t n u) zero = false
+near z a (either t n u) (suc d) = let more = near z a u d in near z a t d || more
+near z a t d = false
+
+-- a split with its rank, and the others
+-- ---- the search
+abbrev pub Choice : Type 0
+Choice = Option (ℕ × Split × List Split)
+
+abbrev pub prefer : ℕ → Split → Choice → Choice
+prefer r s none = some (r, s, [])
+prefer r s (some x) = cond (ltb r x.0) (some (x.0, x.1, s ∷ x.2)) (some (r, s, x.1 ∷ x.2))
+
+-- First comes a split of which a case fails at once, then one near the focus. One of which a case holds is dropped.
+abbrev pub choose : Known → ℕ → List Split → Choice
+choose k z [] = none
+choose k z (s ∷ l) =
+    let more = choose k z l in
+    let behind = prefer (cond (near z (bit_or k.held k.failed) (both s.0 s.2) 2) 1 0) s more in
+    let kept = cond (either_case k false s) (some (2, s, l)) behind in
+    cond (either_case k true s) more kept
+
+-- a node below a and b that is not known to be below m
+abbrev pub under : ℕ → ℕ → ℕ → List Cell → ℕ → ℕ
+under m a b [] i = 0
+under m a b (c ∷ l) i =
+    let more = under m a b l (suc i) in cond (has c.0 a && (has c.0 b && not (has c.0 m))) i more
+
+-- an edge that a rule gives, and that is missing
+abbrev pub due : List Cell → List Rule → Option (ℕ × ℕ)
+due l [] = none
+due l (joined m a b ∷ r) =
+    let c = log2 (bit_xor (bit_or (bit_and (row l a) (row l b)) (row l m)) (row l m)) in
+    let more = due l r in
+    cond (reach l a c && (reach l b c && not (reach l m c))) (some (m, c)) more
+due l (met m a b ∷ r) =
+    let c = under m a b l 0 in
+    let more = due l r in
+    cond (reach l c a && (reach l c b && not (reach l c m))) (some (c, m)) more
+
+abbrev pub split : (Known → Bool) → Known → Choice → Bool
+split rest k none = false
+split rest k (some x) =
+    let left = record k { later = x.2 } in
+    let other = assume (both x.1.1 x.1.2) rest left in assume x.1.0 rest left && other
+
+abbrev pub fire : (Known → Bool) → Known → Option (ℕ × ℕ) → Bool
+fire rest k none = let z = zone k.focus k.cells 1 in split rest k (choose k z k.later)
+fire rest k (some e) = assume (edge e.0 e.1) rest k
+
+abbrev pub search : List Rule → ℕ → Known → Bool
+search r zero k = false
+search r (suc n) k = fire (search r n) k (due k.cells r)
+
+abbrev pub refutes : ℕ → List Rule → Tree → Bool
+refutes n r t =
+    assume t (search r 100000)
+      record { cells = start 0 n; unequal = []; held = 0; failed = 0; later = []; focus = 0 }
+
+-- ---- a statement and its denial
+abbrev pub Both : Type 0
+Both = Tree × Tree
+
+abbrev pub unsplit : Tree → Bool
+unsplit (both t u) = let more = unsplit u in unsplit t && more
+unsplit (either t n u) = false
+unsplit t = true
+
+abbrev pub occurs : ℕ → ℕ → Tree → Bool
+occurs i j (edge a b) = let more = eqb j b in eqb i a && more
+occurs i j (both t u) = let more = occurs i j u in occurs i j t || more
+occurs i j t = false
+
+-- the edges that both trees assume
+abbrev pub common : Tree → Tree → Tree
+common (edge i j) u = cond (occurs i j u) (edge i j) trivial
+common (both s t) u = both (common s u) (common t u)
+common t u = trivial
+
+abbrev pub verum : Both
+verum = (trivial, never)
+
+abbrev pub negated : Both → Both
+negated a = (a.1, a.0)
+
+abbrev pub conj : Both → Both → Both
+conj a b = (both a.0 b.0, both (common a.1 b.1) (either a.1 (cond (unsplit a.0) a.0 trivial) b.1))
+
+abbrev pub disj : Both → Both → Both
+disj a b = negated (conj (negated a) (negated b))
+
+abbrev pub impl : Both → Both → Both
+impl a b = negated (conj a (negated b))
+
+abbrev pub equiv : Both → Both → Both
+equiv a b =
+    (either (both a.0 b.0) trivial (both a.1 b.1), either (both a.0 b.1) trivial (both a.1 b.0))
+
+-- ---- the number of a node is its place in a list
+abbrev pub given : {X : Type 0} → Option ℕ → (ℕ → X) → X → X
+given none f d = d
+given (some i) f d = f i
+
+abbrev pub index : {X : Type 0} → (X → X → Bool) → List X → X → Option ℕ
+index same [] x = none
+index same (y ∷ l) x =
+    let more = given (index same l x) (λ i. some (suc i)) none in cond (same y x) (some 0) more
+
+abbrev Is : {X : Type 0} → X → X → List X → Option ℕ → Type 0
+Is d x m none = Unit
+Is d x m (some i) = at d m i ≡ x
+
+pub given-index {ℓ} :
+    {X Y : Type 0} {same : X → X → Bool} {f : ℕ → Y} {y : Y}
+    (sound : (a b : X) → Holds (same a b) → a ≡ b) (d : X) (P : Y → Type ℓ) (l : List X) (x : X)
+    → ((i : ℕ) → at d l i ≡ x → P (f i))
+    → P y
+    → P (given (index same l x) f y)
+given-index {X} {same} {f} {y} sound d P l x h z = use_it (index same l x) (found l)
+  where
+    further : (w : X) (m : List X) (o : Option ℕ)
+        → Is d x m o
+        → Is d x (w ∷ m) (given o (λ i. some (suc i)) none)
+    further w m none e = tt
+    further w m (some i) e = e
+
+    found : (m : List X) → Is d x m (index same m x)
+    found [] = tt
+    found (w ∷ m) =
+        cond_ind (Is d x (w ∷ m)) (same w x) (sound w x) (further w m (index same m x) (found m))
+
+    use_it : (o : Option ℕ) → Is d x l o → P (given o f y)
+    use_it none e = z
+    use_it (some i) e = h i e
+
+-- ---- soundness
+abbrev pub All {κ} : {X : Type 0} → (X → Type κ) → List X → Type κ
+All P [] = Unit
+All P (x ∷ l) = P x × All P l
+
+abbrev In {κ} : (ℕ → Type κ) → ℕ → Type κ
+In P s = (j : ℕ) → Holds (has s j) → P j
+
+of_or {κ} : {X : Type κ} (a b : Bool) → Holds (a || b) → (Holds a → X) → (Holds b → X) → X
+of_or true b t f g = f tt
+of_or false b t f g = g t
+
+of_eqb : (m n : ℕ) → Holds (eqb m n) → m ≡ n
+of_eqb m n t = go (eqb m n) refl t
+  where
+    go : (b : Bool) → eqb m n ≡ b → Holds b → m ≡ n
+    go true e u = (eqb-eq-true_iff m n).0 e
+    go false e u = absurd u
+
+mod _ {κ} (P : ℕ → Type κ) where
+  In-zero : In P 0
+  unfolding test_bit
+  In-zero j t = absurd (subst Holds (zero-test_bit j) t)
+
+  In-or : (a b : ℕ) → In P a → In P b → In P (bit_or a b)
+  unfolding test_bit
+  In-or a b h k j t = of_or (has a j) (has b j) (subst Holds (test_bit-bit_or a b j) t) (h j) (k j)
+
+  In-pow : (i : ℕ) → P i → In P (2 ^ i)
+  unfolding test_bit
+  In-pow i x j t = subst P (sym (of_eqb j i (subst Holds (test_bit-two-pow i j) t))) x
+
+abbrev Cells {κ} : List Cell → (ℕ → ℕ → Type κ) → Type κ
+Cells [] Q = Unit
+Cells (c ∷ l) Q = In (Q 0) c.0 × In (λ j. ¬ Q 0 j) c.1 × Cells l λ i. Q (suc i)
+
+mod _ {κ} where
+  of_reach : (l : List Cell) (Q : ℕ → ℕ → Type κ) → Cells l Q → (i : ℕ) → In (Q i) (row l i)
+  of_reach [] Q h i = In-zero (Q i)
+  of_reach (c ∷ l) Q h zero = h.0
+  of_reach (c ∷ l) Q h (suc i) = of_reach l (λ n. Q (suc n)) h.2 i
+
+  Cells-start : (n s : ℕ) (Q : ℕ → ℕ → Type κ) → ((i : ℕ) → Q i (s + i)) → Cells (start s n) Q
+  Cells-start zero s Q h = tt
+  Cells-start (suc n) s Q h = (In-pow (Q 0) s (subst (Q 0) omega (h 0)), In-zero λ j. ¬ Q 0 j,
+      Cells-start n (suc s) (λ i. Q (suc i)) λ i. subst (Q (suc i)) omega (h (suc i)))
+
+  Cells-widen : (a up : ℕ) (l : List Cell) (Q : ℕ → ℕ → Type κ)
+      → ((i : ℕ) → Q i a → In (Q i) up)
+      → Cells l Q
+      → Cells (widen a up l) Q
+  Cells-widen a up [] Q s h = tt
+  Cells-widen a up (c ∷ l) Q s h =
+      (cond_ind (In (Q 0)) (has c.0 a) (λ t. In-or (Q 0) c.0 up h.0 (s 0 (h.0 a t))) h.0, h.1,
+        Cells-widen a up l (λ i. Q (suc i)) (λ i. s (suc i)) h.2)
+
+  Cells-bar : (j : ℕ) (l : List Cell) (i : ℕ) (Q : ℕ → ℕ → Type κ)
+      → ¬ Q i j
+      → Cells l Q
+      → Cells (bar j l i) Q
+  Cells-bar j [] i Q n h = tt
+  Cells-bar j (c ∷ l) zero Q n h =
+      (h.0, In-or (λ m. ¬ Q 0 m) c.1 (2 ^ j) h.1 (In-pow (λ m. ¬ Q 0 m) j n), h.2)
+  Cells-bar j (c ∷ l) (suc i) Q n h = (h.0, h.1, Cells-bar j l i (λ m. Q (suc m)) n h.2)
+
+  no_clash : (l : List Cell) (Q : ℕ → ℕ → Type κ) → Cells l Q → ¬ Holds (clash l)
+  no_clash [] Q h = λ t. t
+  no_clash (c ∷ l) Q h =
+      let more = no_clash l (λ i. Q (suc i)) h.2 in
+      let j = log2 (bit_and c.0 c.1) in
+      by_order_ind (λ r. ¬ Holds r) (compare (bit_and c.0 c.1) 0) more (λ _. more)
+        λ t. let u = halves (has c.0 j) (has c.1 j) t in h.1 j u.1 (h.0 j u.0)
+
+mod _ {κ} (R : ℕ → ℕ → Type κ) (P : ℕ → Type κ) where
+  abbrev pub means : Tree → Type κ
+  means trivial = Unit
+  means never = ¬ Unit {κ}
+  means mark = Unit
+  means (edge i j) = R i j
+  means (gap i j) = ¬ R i j
+  means (apart i j) = ¬ (R i j × R j i)
+  means (set n) = P n
+  means (unset n) = ¬ P n
+  means (both t u) = means t × means u
+  means (either t n u) = ¬ (¬ means t × ¬ (means n × means u))
+
+  abbrev pub valid : Rule → Type κ
+  valid (joined m a b) = (c : ℕ) → R a c → R b c → R m c
+  valid (met m a b) = (c : ℕ) → R c a → R c b → R c m
+
+  abbrev Waits : Split → Type κ
+  Waits s = means (either s.0 s.1 s.2)
+
+  abbrev Apart : ℕ × ℕ → Type κ
+  Apart p = ¬ (R p.0 p.1 × R p.1 p.0)
+
+  abbrev Good : Known → Type κ
+  Good k =
+      Cells k.cells R
+      × All Apart k.unequal
+      × In P k.held
+      × In (λ n. ¬ P n) k.failed
+      × All Waits k.later
+
+  abbrev Refutes : (Known → Bool) → Type κ
+  Refutes rest = (k : Known) → Good k → ¬ Holds (rest k)
+
+  of_cycle : (l : List Cell) → Cells l R → (i j : ℕ) → Holds (cycle l i j) → R i j × R j i
+  of_cycle l h i j t =
+      let u = halves (reach l i j) (reach l j i) t in
+      (of_reach l R h i j u.0, of_reach l R h j i u.1)
+
+  no_merged : (l : List Cell) → Cells l R → (u : List (ℕ × ℕ)) → All Apart u → ¬ Holds (merged l u)
+  no_merged l h [] a t = t
+  no_merged l h (p ∷ u) a t =
+      no_merged l h u a.1 (second (cycle l p.0 p.1) _ t λ c. a.0 (of_cycle l h p.0 p.1 c))
+
+  abbrev Chosen : Choice → Type κ
+  Chosen none = Unit
+  Chosen (some x) = Waits x.1 × All Waits x.2
+
+  Chosen-prefer : (r : ℕ) (s : Split) (c : Choice) → Waits s → Chosen c → Chosen (prefer r s c)
+  Chosen-prefer r s none w h = (w, tt)
+  Chosen-prefer r s (some x) w h = cond_ind Chosen (ltb r x.0) (λ _. (h.0, (w, h.1))) (w, h)
+
+  Chosen-choose : (k : Known) (z : ℕ) (l : List Split) → All Waits l → Chosen (choose k z l)
+  Chosen-choose k z [] h = tt
+  Chosen-choose k z (s ∷ l) h =
+      let more = Chosen-choose k z l h.1 in
+      cond_ind Chosen (either_case k true s) (λ _. more)
+        (cond_ind Chosen (either_case k false s) (λ _. h)
+          (Chosen-prefer _ s (choose k z l) h.0 more))
+
+  abbrev Due : Option (ℕ × ℕ) → Type κ
+  Due none = Unit
+  Due (some e) = R e.0 e.1
+
+  Due-due : (l : List Cell) → Cells l R → (r : List Rule) → All valid r → Due (due l r)
+  Due-due l h [] v = tt
+  Due-due l h (joined m a b ∷ r) v =
+      let c = log2 (bit_xor (bit_or (bit_and (row l a) (row l b)) (row l m)) (row l m)) in
+      cond_ind Due (reach l a c && (reach l b c && not (reach l m c)))
+        (λ t.
+          let u = halves (reach l a c) _ t in
+          v.0 c (of_reach l R h a c u.0) (of_reach l R h b c (halves (reach l b c) _ u.1).0))
+        (Due-due l h r v.1)
+  Due-due l h (met m a b ∷ r) v =
+      let c = under m a b l 0 in
+      cond_ind Due (reach l c a && (reach l c b && not (reach l c m)))
+        (λ t.
+          let u = halves (reach l c a) _ t in
+          v.0 c (of_reach l R h c a u.0) (of_reach l R h c b (halves (reach l c b) _ u.1).0))
+        (Due-due l h r v.1)
+
+  mod _ (trans : (i j k : ℕ) → R i j → R j k → R i k) where
+    sound-assume :
+        (t : Tree) → means t → (rest : Known → Bool) → Refutes rest → Refutes (assume t rest)
+    sound-assume trivial x rest r = r
+    sound-assume never x rest r = absurd (x tt)
+    sound-assume mark x rest r = λ k g. r (record k { focus = 0 }) g
+    sound-assume (edge i j) x rest r = λ k g.
+        let l = widen i (row k.cells j) k.cells in
+        let h : Cells l R =
+          Cells-widen i (row k.cells j) k.cells R
+            (λ a y b t. trans a i b y (trans i j b x (of_reach k.cells R g.0 j b t))) g.0 in
+        cond_ind (λ b. ¬ Holds b) (reach k.cells i j) (λ _. r k g)
+          λ t.
+            r (record k { cells = l; focus = seen i j k }) (h, g.1, g.2, g.3, g.4)
+              (second (merged l k.unequal) _ (second (clash l) _ t (no_clash l R h))
+                (no_merged l h k.unequal g.1))
+    sound-assume (gap i j) x rest r = λ k g t.
+        r (record k { cells = bar j k.cells i; focus = seen i j k })
+          (Cells-bar j k.cells i R x g.0, g.1, g.2, g.3, g.4)
+          (second (reach k.cells i j) _ t λ u. x (of_reach k.cells R g.0 i j u))
+    sound-assume (apart i j) x rest r = λ k g t.
+        r (record k { unequal = (i, j) ∷ k.unequal; focus = seen i j k })
+          (g.0, (x, g.1), g.2, g.3, g.4)
+          (second (cycle k.cells i j) _ t λ u. x (of_cycle k.cells g.0 i j u))
+    sound-assume (set n) x rest r = λ k g t.
+        r (record k { held = bit_or k.held (2 ^ n) })
+          (g.0, g.1, In-or P k.held (2 ^ n) g.2 (In-pow P n x), g.3, g.4)
+          (second (has k.failed n) _ t λ u. g.3 n u x)
+    sound-assume (unset n) x rest r = λ k g t.
+        r (record k { failed = bit_or k.failed (2 ^ n) })
+          (g.0, g.1, g.2, In-or (λ m. ¬ P m) k.failed (2 ^ n) g.3 (In-pow (λ m. ¬ P m) n x), g.4)
+          (second (has k.held n) _ t λ u. x (g.2 n u))
+    sound-assume (both t u) x rest r =
+        sound-assume t x.0 (assume u rest) (sound-assume u x.1 rest r)
+    sound-assume (either t n u) x rest r =
+        λ k g. r (record k { later = (t, n, u) ∷ k.later }) (g.0, g.1, g.2, g.3, (x, g.4))
+
+    sound-split : (rest : Known → Bool)
+        → Refutes rest
+        → (k : Known) → Good k
+        → (c : Choice) → Chosen c
+        → ¬ Holds (split rest k c)
+    sound-split rest r k g none h t = t
+    sound-split rest r k g (some x) h t =
+        let left = record k { later = x.2 } in
+        let good : Good left = (g.0, g.1, g.2, g.3, h.1) in
+        let u = halves (assume x.1.0 rest left) (assume (both x.1.1 x.1.2) rest left) t in
+        h.0 (λ a. sound-assume x.1.0 a rest r left good u.0,
+          λ b. sound-assume (both x.1.1 x.1.2) b rest r left good u.1)
+
+    sound-fire : (rest : Known → Bool)
+        → Refutes rest
+        → (k : Known) → Good k
+        → (o : Option (ℕ × ℕ)) → Due o
+        → ¬ Holds (fire rest k o)
+    sound-fire rest r k g none h =
+        sound-split rest r k g _ (Chosen-choose k (zone k.focus k.cells 1) k.later g.4)
+    sound-fire rest r k g (some e) h = sound-assume (edge e.0 e.1) h rest r k g
+
+    sound-search : (r : List Rule) → All valid r → (n : ℕ) → Refutes (search r n)
+    sound-search r v zero = λ k g t. t
+    sound-search r v (suc n) = λ k g.
+        sound-fire (search r n) (sound-search r v n) k g (due k.cells r) (Due-due k.cells g.0 r v)
+
+    pub of_refutes :
+        ((i : ℕ) → R i i)
+        → (n : ℕ) (r : List Rule) → All valid r
+        → (t : Tree) → Holds (refutes n r t)
+        → ¬ means t
+    of_refutes refl' n r v t u x =
+        sound-assume t x (search r 100000) (sound-search r v 100000) _
+          (Cells-start n 0 R λ i. subst (R i) omega (refl' i), tt, In-zero P, In-zero λ m. ¬ P m,
+            tt)
+          u
+
+  of_occurs : (i j : ℕ) (t : Tree) → Holds (occurs i j t) → means t → R i j
+  of_occurs i j (edge a b) h x =
+      let u = halves (eqb i a) (eqb j b) h in
+      transport (ap₂ R (sym (of_eqb i a u.0)) (sym (of_eqb j b u.1))) x
+  of_occurs i j (both t u) h x =
+      of_or (occurs i j t) (occurs i j u) h (λ a. of_occurs i j t a x.0) λ b. of_occurs i j u b x.1
+  of_occurs i j t h x = absurd h
+
+  common_left : (t u : Tree) → means t → means (common t u)
+  common_left (edge i j) u x = cond_ind means (occurs i j u) (λ _. x) tt
+  common_left (both s t) u x = (common_left s u x.0, common_left t u x.1)
+  common_left t u x = tt
+
+  common_right : (t u : Tree) → means u → means (common t u)
+  common_right (edge i j) u y = cond_ind means (occurs i j u) (λ h. of_occurs i j u h y) tt
+  common_right (both s t) u y = (common_right s u y, common_right t u y)
+  common_right t u y = tt
+
+  pub record Sound {μ} (A : Type μ) (a : Both) : Type (κ ⊔ μ) where
+    pub assumed : A → ¬ ¬ means a.0
+    pub denied : ¬ A → ¬ ¬ means a.1
+
+  pub sound-atom : (n : ℕ) → Sound (P n) (set n, unset n)
+  sound-atom n = record { assumed = λ x m. m x; denied = λ x m. m x }
+
+  pub sound-verum {μ} : {A : Type μ} → A → Sound A verum
+  sound-verum x = record { assumed = λ _ m. m tt; denied = λ n. absurd (n x) }
+
+  pub sound-negated {μ} : {A : Type μ} {a : Both} → Sound A a → Sound (¬ A) (negated a)
+  sound-negated s = record { assumed = s.denied; denied = λ n m. n λ x. s.assumed x m }
+
+  pub sound-conj {μ ν} :
+      {A : Type μ} {B : Type ν} {a b : Both} → Sound A a → Sound B b → Sound (A × B) (conj a b)
+  sound-conj {a} {b} s z = record {
+    assumed = λ x m. s.assumed x.0 λ p. z.assumed x.1 λ q. m (p, q);
+    denied = λ n m.
+        let cases : means (either a.1 (cond (unsplit a.0) a.0 trivial) b.1) = λ w.
+          s.denied
+            (λ x.
+              s.assumed x λ p.
+                z.denied (λ y. n (x, y)) λ q. w.1 (cond_ind means (unsplit a.0) (λ _. p) tt, q))
+            w.0 in
+        cases (λ p. m (common_left a.1 b.1 p, cases), λ q. m (common_right a.1 b.1 q.1, cases));
+  }
+
+  pub sound-equiv {μ} :
+      {A B : Type μ} {a b : Both} → Sound A a → Sound B b → Sound ((A → B) × (B → A)) (equiv a b)
+  sound-equiv {A} s z = record {
+    assumed = λ e m. m λ w.
+        let n : ¬ A = λ x. s.assumed x λ p. z.assumed (e.0 x) λ q. w.0 (p, q) in
+        s.denied n λ p. z.denied (λ y. n (e.1 y)) λ q. w.1 (tt, (p, q));
+    denied = λ e m. m λ w.
+        let n : ¬ A = λ x. s.assumed x λ p. z.denied (λ y. e (λ _. y, λ _. x)) λ q. w.0 (p, q) in
+        s.denied n λ p. e (λ x. absurd (n x), λ y. absurd (z.assumed y λ q. w.1 (tt, (p, q))));
+  }
+
+  -- only the double negation counts
+  pub alike {μ ν} :
+      {A : Type μ} {B : Type ν} {a : Both} → (B → ¬ ¬ A) → (¬ B → ¬ A) → Sound A a → Sound B a
+  alike f g s = record { assumed = λ y m. f y λ x. s.assumed x m; denied = λ n. s.denied (g n) }
+
+  pub of_iff {μ ν} :
+      {A : Type μ} {B : Type ν} {a : Both} → (B → A) × (A → B) → Sound A a → Sound B a
+  of_iff e = alike (λ y n. n (e.0 y)) λ n x. n (e.1 x)
+
+  pub sound-disj {μ} : {A B C : Type μ} {a b : Both}
+      → (¬ C → ¬ A × ¬ B) × (¬ A × ¬ B → ¬ C)
+      → Sound A a
+      → Sound B b
+      → Sound C (disj a b)
+  sound-disj e s z =
+      alike (λ c n. n λ w. e.1 w c) (λ n m. m (e.0 n))
+        (sound-negated (sound-conj (sound-negated s) (sound-negated z)))
+
+  pub sound-impl {μ} :
+      {A B : Type μ} {a b : Both} → Sound A a → Sound B b → Sound (A → B) (impl a b)
+  sound-impl s z =
+      alike (λ f n. n λ w. w.1 (f w.0)) (λ n m. n λ x. absurd (m (x, λ y. n λ _. y)))
+        (sound-negated (sound-conj s (sound-negated z)))

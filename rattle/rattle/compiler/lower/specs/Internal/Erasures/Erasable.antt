@@ -1,0 +1,361 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Why each look-up of an `Erasure` finds what it asks for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.body.specs.Admission use IsInView
+from Rattle.body.specs.Ranges use IsInRange
+from Rattle.body.specs.Structure use is_scalar
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.specs.Types.FunctionCoroutine use Coroutine
+from Rattle.body.types use place-Entry as Entry
+from Rattle.lower.specs.Internal.Erasures.Erasing use HasEntry, IsVisited
+from Rattle.lower.specs.Internal.Erasures.Interning use KeepsSetup
+from Rattle.lower.specs.Internal.Ready use
+    CanErase, HasVisited, KnowsTerm, KnowsType, Serves, has_term, witness_reads, world_by
+from Rattle.lower.specs.Order use function_uses
+from Rattle.lower.types use
+    context-Context as Context, erasure-Erased as Erased, erasure-Erasure as Erasure,
+    erasure-Known as Known
+from Rattle.types.specs.Checks.Kinds use
+    World, asked_at, family_at, impl_shows, parameter_shows, part_shows, trait_in
+from Rattle.types.specs.Checks.Settled use HasTerm, is_marker_trait
+from Rattle.types.specs.Closure.Mentions use bound_of
+from Rattle.types.specs.Known use IsIn, IsTrait
+from Rattle.types.specs.Layout.Lookup use item_at
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.specs.Table use Has, HasAny, node_at
+from Rattle.types.specs.Types.Family use Family
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.types use
+    head-Head as Head, item-Generics as Generics, item-parameters-Parameter as Parameter,
+    table-Ty as Ty
+from RattleGenerated.Prelude use ⊤
+from RattleLemmas.Options use IfSome, and_then
+from RattleLemmas.Quantifiers use All, Any
+from RattleLemmas.Tests use IsTrue
+from native.List use drop, get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- ## What it reads
+
+abbrev pub HasView : Context → Type 0
+HasView cx = (marks : List Bool) × IsInView cx.items.now marks cx.local.now
+
+abbrev pub CanRead : Context → Table → Generics → Type 0
+CanRead cx = CanErase cx.items.now cx.local.now
+
+abbrev pub HasTermIn : Context → Table → Generics → Ty → Type 0
+HasTermIn cx = HasTerm (world_by cx)
+
+pub record CanVisit (cx : Context) (f : Function) : Type 0 where
+  pub can : CanRead cx f.table f.generics
+  pub in_range : IsInRange f
+  pub result : HasTermIn cx f.table f.generics f.result
+  pub values :
+      All (λ (entry : Entry). HasTermIn cx f.table f.generics entry.ty) f.tables.places.entries
+
+pub record CanVisitFrame (cx : Context) (it : Coroutine) : Type 0 where
+  pub function : CanVisit cx it.function
+  pub frame :
+      Has it.function.table it.frame × HasTermIn cx it.function.table it.function.generics it.frame
+  pub poll :
+      Has it.function.table it.poll × HasTermIn cx it.function.table it.function.generics it.poll
+  pub shared :
+      All
+        (λ slot.
+          Has it.function.table slot.0 × HasTermIn cx it.function.table it.function.generics slot.0)
+        it.shared
+
+-- These parameters are those of generics that suit the table.
+abbrev pub CanStartOn : Context → List Parameter → Table → Type 0
+CanStartOn cx parameters table =
+    (generics : Generics) × (generics.parameters ≡ parameters) × CanRead cx table generics
+
+-- A trait is an item of the crate, and no local item hides it.
+abbrev pub IsTraitItem : Context → (id : ℕ) → Type 0
+IsTraitItem cx id = IsTrait cx.items.now id × (world_by cx id ≡ item_at cx.items.now id)
+
+abbrev pub is_marker_entry : Erased → Bool
+is_marker_entry Erased.Marker = true
+is_marker_entry _ = false
+
+abbrev pub is_scalar_entry : Erased → Bool
+is_scalar_entry (Erased.Scalar _) = true
+is_scalar_entry _ = false
+
+-- The heads that `add` leaves to `compound`.
+abbrev pub is_compound : Head → Bool
+is_compound (Head.Parameter _) = false
+is_compound (Head.Scalar _) = false
+is_compound (Head.Reference _) = false
+is_compound (Head.Pointer _) = false
+is_compound (Head.Function _ _) = false
+is_compound Head.Dyn = false
+is_compound (Head.Bound _ _ _) = false
+is_compound (Head.Binding _) = false
+is_compound _ = true
+
+-- ## Its own tables
+
+abbrev pub HasArity : Head → (count : ℕ) → Type 0
+HasArity Head.Array count = 2 ≤ count
+HasArity Head.Tuple count = 2 ≤ count
+HasArity Head.MaybeUninit count = 1 ≤ count
+HasArity (Head.Part _) count = 1 ≤ count
+HasArity _ _ = ⊤
+
+mod _ (it : Erasure) where
+  abbrev pub term_count : ℕ
+  term_count = it.parameter_count + length it.known
+
+  abbrev pub IsTerm : ℕ → Type 0
+  IsTerm term = term < term_count
+
+  abbrev pub NamesTerm : Erased → Type 0
+  NamesTerm (Erased.Term term _) = IsTerm term
+  NamesTerm _ = ⊤
+
+  abbrev pub IsRow : ℕ → Type 0
+  IsRow position = position < length it.known
+
+  pub record IsStored (known : Known) : Type 0 where
+    pub ordered : known.start ≤ known.end
+    pub inside : known.end ≤ length it.arguments
+    pub earlier : IfSome known.earlier IsRow
+
+  pub record IsSound : Type 0 where
+    pub room : term_count ≤ 2 ^ 32
+    pub chains : 0 < length it.chains
+    pub latest : All (λ row. IfSome row IsRow) it.chains
+    pub known : All IsStored it.known
+    pub arguments : All IsTerm it.arguments
+    pub entries : All NamesTerm it.entries
+    pub parameters : All (λ (row : Erased × Option ℕ). NamesTerm row.0) it.parameters
+
+  abbrev pub terms_of : Ty → ℕ
+  terms_of ty = elim (get_elem? it.entries ty.index) [ Some Erased.Marker ↦ 0 | _ ↦ 1 ]
+
+  -- How many arguments these add.
+  abbrev pub terms_in : List Ty → ℕ
+  terms_in [] = 0
+  terms_in (ty ∷ rest) = terms_of ty + terms_in rest
+
+-- How many parts MIR puts before those that the witness's trait declares.
+abbrev pub hidden_in : Table → Erasure → (witness : Ty) → ℕ
+hidden_in table it witness = elim (node_at table witness).head [
+  | Head.Apply _ ↦ elim (node_at table witness).children [ _ ∷ own ↦ terms_in it own + 1 | [] ↦ 0 ]
+  | _ ↦ 0
+]
+
+-- It has made terms, and changed no entry.
+pub record OnlyMakes (old new : Erasure) : Type 0 where
+  pub setup : KeepsSetup old new
+  pub entries : new.entries ≡ old.entries
+  pub terms : term_count old ≤ term_count new
+
+pub record Widens (old new : Erasure) : Type 0 where
+  pub setup : KeepsSetup old new
+  pub terms : term_count old ≤ term_count new
+  pub types : (ty : Ty) → KnowsType old ty → KnowsType new ty
+  pub named : (ty : Ty) → KnowsTerm old ty → KnowsTerm new ty
+  pub visited : (ty : Ty) → HasVisited old ty → HasVisited new ty
+
+-- ## Both
+
+-- Its parameters are those of these generics.
+pub record Matches (table : Table) (generics : Generics) (it : Erasure) : Type 0 where
+  pub count : length it.parameters ≡ length generics.parameters
+  pub shown : (index : ℕ) (row : Erased × Option ℕ)
+      → get_elem? it.parameters index ≡ Some row
+      → row.1 ≡ parameter_shows table generics index
+
+mod _ (world : World) (table : Table) (parameters : List (Erased × Option ℕ)) where
+  abbrev pub shown_within : (fuel : ℕ) → Ty → Option ℕ
+  shown_within zero _ = None
+  shown_within (suc fuel) ty =
+      let node = node_at table ty in
+      let outer = and_then (λ first. shown_within fuel first) (get_elem? node.children 0) in
+      elim node.head [
+        | Head.Parameter index ↦
+            and_then (λ (row : Erased × Option ℕ). row.1) (get_elem? parameters index)
+        | Head.Impl id ↦ impl_shows world id
+        | Head.BuiltIn id ↦ Some id
+        | Head.Part index ↦ and_then (λ trait. part_shows world trait index) outer
+        | Head.Apply index ↦ and_then (λ trait. family_at world trait index) outer
+        | _ ↦ None
+      ]
+
+  -- `shows`, by the erasure's own list of parameters.
+  unfoldable pub shown : Ty → Option ℕ
+  shown ty = shown_within (suc ty.index) ty
+
+mod _ (cx : Context) (table : Table) (it : Erasure) where
+  abbrev pub shown_by : Ty → Option ℕ
+  shown_by = shown (world_by cx) table it.parameters
+
+  -- It is no marker's witness.
+  abbrev pub GetsTerm : Ty → Type 0
+  GetsTerm ty = is_marker_trait (world_by cx) (shown_by ty) ≡ false
+
+  abbrev pub IsParameter : Erased × Option ℕ → Type 0
+  IsParameter row = IsVisited row.0 × (is_marker_entry row.0 ≡ is_marker_trait (world_by cx) row.1)
+
+  pub record IsOn : Type 0 where
+    pub generics : Generics
+    pub can : CanRead cx table generics
+    pub matches : Matches table generics it
+    pub sound : IsSound it
+    pub parameters : All IsParameter it.parameters
+    pub entries : length it.entries ≡ length table.entries
+    pub scalars :
+        (ty : Ty) → Has table ty → IsTrue (is_scalar (node_at table ty).head) → KnowsType it ty
+    pub plain : (ty : Ty)
+        → HasEntry it ty (λ erased. IsTrue (is_scalar_entry erased))
+        → IsTrue (is_scalar (node_at table ty).head)
+    pub markers : (ty : Ty)
+        → HasEntry it ty (λ erased. erased ≡ Erased.Marker)
+        → IsTrue (is_marker_trait (world_by cx) (shown_by ty))
+    pub terms : (ty : Ty) → KnowsType it ty → GetsTerm ty
+    pub reads :
+        (ty : Ty) → Has table ty → KnowsTerm it ty → All (HasVisited it) (witness_reads table ty)
+
+  -- All that its term is made from has been visited.
+  pub record CanForm (head : Head) (parts : List Ty) : Type 0 where
+    pub ty : Ty
+    pub has : Has table ty
+    pub its_head : (node_at table ty).head ≡ head
+    pub its_parts : (node_at table ty).children ≡ parts
+    pub inside : All (Has table) parts
+    pub compound : IsTrue (is_compound head) × ((index : ℕ) → head ≡ Head.Apply index → ⊥)
+    pub gets_term : GetsTerm ty
+    pub visited : All (HasVisited it) parts
+    pub contents : (trait : ℕ) (first : Ty)
+        → head ≡ Head.BuiltIn trait
+        → get_elem? parts 0 ≡ Some first
+        → All (HasVisited it) (node_at table first).children
+
+  unfoldable pub HasVisitedAll : Type 0
+  HasVisitedAll = (ty : Ty) → Has table ty → HasVisited it ty
+
+-- What a visit leaves.
+abbrev pub StaysOn : Context → Table → (old new : Erasure) → Type 0
+StaysOn cx table old new = IsOn cx table new × Widens old new
+
+-- What `start` gives, and each visit keeps.
+abbrev pub IsStarted : Context → Table → Generics → Erasure → Type 0
+IsStarted cx table generics it = IsOn cx table it × Matches table generics it
+
+-- It has added arguments.
+pub record AddsArguments (old new : Erasure) (form : Head) : Type 0 where
+  pub sound : IsSound new
+  pub makes : OnlyMakes old new
+  pub known : new.known ≡ old.known
+  pub longer : length old.arguments ≤ length new.arguments
+  pub arity : HasArity form (length (drop (length old.arguments) new.arguments))
+
+abbrev pub IsMade : Erasure → Erased → Type 0
+IsMade it erased = IsTrue (has_term erased) × NamesTerm it erased
+
+abbrev pub ReadsAll : Table → Erasure → Ty → Type 0
+ReadsAll table it ty = All (HasVisited it) (witness_reads table ty)
+
+-- A marker for a marker's witness, and else a term, made of entries that were visited.
+abbrev pub Suits : Context → Table → Erasure → Ty → Erased → Type 0
+Suits cx table it ty Erased.Marker =
+    IsTrue (is_marker_trait (world_by cx) (shown_by cx table it ty))
+Suits cx table it ty (Erased.Term term _) =
+    GetsTerm cx table it ty × IsTerm it term × ReadsAll table it ty
+Suits _ _ _ _ _ = ⊥
+
+abbrev pub HasParts : Context → Table → Erasure → Ty → Type 0
+HasParts cx table it ty = IsTrue (is_compound (node_at table ty).head) × GetsTerm cx table it ty
+
+pub record VisitsBody (cx : Context) (f : Function) (it : Erasure) : Type 0 where
+  pub result : GetsTerm cx f.table it f.result → KnowsType it f.result
+  pub values :
+      All
+        (λ (entry : Entry). GetsTerm cx f.table it entry.ty → KnowsType it entry.ty)
+        f.tables.places.entries
+  pub uses : All (HasVisited it) (function_uses f)
+
+pub record ServesFrame (cx : Context) (c : Coroutine) (it : Erasure) : Type 0 where
+  pub serves : Serves it (world_by cx) c.function
+  pub frame : KnowsType it c.frame
+  pub poll : KnowsType it c.poll
+  pub shared : All (λ slot. KnowsType it slot.0) c.shared
+
+abbrev pub asked_by : Table → Parameter → Option ℕ
+asked_by table parameter = and_then (trait_in table) (bound_of parameter)
+
+abbrev pub AreAsked : Context → Table → List Parameter → Type 0
+AreAsked cx table =
+    All λ it. HasAny table (bound_of it) × IfSome (asked_by table it) (IsTraitItem cx)
+
+-- Its own parameters can be counted.
+abbrev pub IsCounted : Context → (family : Header) → Type 0
+IsCounted cx family =
+    AreAsked cx family.table family.generics.parameters
+    × (family.generics.inherited < length family.generics.parameters)
+
+abbrev pub IsFirst : Table → (index : ℕ) → Erased → Type 0
+IsFirst table index (Erased.Scalar _) =
+    is_scalar (node_at table (record { index = index })).head ≡ true
+IsFirst table index Erased.Unvisited =
+    is_scalar (node_at table (record { index = index })).head ≡ false
+IsFirst _ _ _ = ⊥
+
+-- It has visited nothing.
+pub record IsEmpty (cx : Context) (table : Table) (it : Erasure) : Type 0 where
+  pub sound : IsSound it
+  pub parameters : All (IsParameter cx table it) it.parameters
+  pub entries : length it.entries ≡ length table.entries
+  pub each : (index : ℕ) (erased : Erased)
+      → get_elem? it.entries index ≡ Some erased
+      → IsFirst table index erased
+
+pub record IsEmptyFor (cx : Context) (parameters : List Parameter) (table : Table) (it : Erasure)
+    : Type 0 where
+  pub empty : IsEmpty cx table it
+  pub shown :
+      map (λ (row : Erased × Option ℕ). row.1) it.parameters ≡ map (asked_by table) parameters
+  pub counts :
+      Any (λ row. is_marker_trait (world_by cx) (asked_by table row) ≡ false) parameters
+      → 0 < it.parameter_count
+
+-- Each generics with these parameters matches it.
+abbrev pub IsStartedFor : Context → List Parameter → Table → Erasure → Type 0
+IsStartedFor cx parameters table it =
+    IsOn cx table it
+    × ((generics : Generics) → generics.parameters ≡ parameters → Matches table generics it)
+
+abbrev pub IsWhole : Context → Table → Generics → Erasure → Type 0
+IsWhole cx table generics it = IsStarted cx table generics it × HasVisitedAll cx table it
+
+-- The parameters that a trait's witness holds come first, and its witness has a term.
+pub record IsInTrait (cx : Context) (item : Header) (inherited : ℕ) : Type 0 where
+  pub can : CanRead cx item.table item.generics
+  pub some : 0 < inherited
+  pub inside : inherited ≤ length item.generics.parameters
+  pub types : (index : ℕ) → index + 1 < inherited → asked_at item index ≡ None
+  pub has_term : is_marker_trait (world_by cx) (asked_at item (inherited - 1)) ≡ false
+
+pub record IsInFamily (cx : Context) (it : Family) : Type 0 where
+  pub can : CanRead cx it.item.now.table it.item.now.generics
+  pub some : 0 < it.item.now.generics.inherited
+  pub inside : it.item.now.generics.inherited < length it.item.now.generics.parameters
+  pub types :
+      (index : ℕ) → index + 1 < it.item.now.generics.inherited → asked_at it.item.now index ≡ None
+  pub outer : asked_at it.item.now (it.item.now.generics.inherited - 1) ≡ Some it.outer.now.path.id
+  pub is_in : IsIn cx.items.now it.item.now
+  pub outer_is_trait : IsTraitItem cx it.outer.now.path.id
+  pub outer_has_term : is_marker_trait (world_by cx) (Some it.outer.now.path.id) ≡ false
+  pub has_term :
+      is_marker_trait
+        (world_by cx)
+        (asked_at it.item.now (length it.item.now.generics.parameters - 1))
+      ≡ false

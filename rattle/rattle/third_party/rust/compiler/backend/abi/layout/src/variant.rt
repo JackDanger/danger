@@ -1,0 +1,185 @@
+// Modified by Anthropic, 2026-12-21
+// Modified by Jack Danger for Danger, 2026
+
+//! A struct, or one variant of an enum.
+
+ghost { from Rattle.layout.specs.Internal.Bounds use CanFollow };
+ghost { from Rattle.layout.specs.Internal.Composite use field_extents };
+ghost {
+  from Rattle.layout.specs.Internal.Variants use
+    IsMoved, IsPrepared, IsPreparedAs, as_case, as_slot, cap_all, case_with, field_types,
+    struct_extent
+};
+ghost { from Rattle.layout.specs.Shape use as_extent, first_of_pair, second_of_pair };
+ghost { from Rattle.layout.types use variant-Field as Field };
+ghost { from Rattle.mir.specs.Items use integer_of };
+ghost { from Rattle.mir.specs.Meaning use option_of };
+ghost { from RattleLanguage.Layout.Rules use fields_end, takes_no_room };
+ghost { from RattleLanguage.Options use all };
+ghost { from RattleLanguage.Target use max_type_size, x86_64 };
+ghost { from RattleLemmas.Options use IfSome, MatchOption };
+ghost { from RattleLemmas.Tests use MatchBool };
+ghost { from RattleUsable.Conditions use Each, IsPacking, IsProper, is_order };
+ghost { from native.List use get_elem? as get_elem__ };
+ghost { from std.List use map };
+
+use crate::concrete::Concrete;
+use crate::fields::{
+    all_take_no_room, any_lacks_values, best_niche, cap, fields_end, largest_align, place, round_up,
+};
+use crate::layout::{Layout, NO_NICHE};
+use crate::third_party::enum_layout::plan::Tagging;
+use base::IdVec;
+use limits::MAX_TYPE_BYTES;
+
+#[derive(Drop, PartialEq, Eq)]
+pub(crate) struct Variant {
+    pub(crate) fields: IdVec<Field, Field>,
+    /// The fields' numbers in their order in memory. If it is empty, they lie by number.
+    pub(crate) order: IdVec<u32, u32>,
+    /// The layout that it would have as a struct.
+    pub(crate) layout: Layout,
+    pub(crate) discriminant: i64,
+    pub(crate) tag: Option<u64>,
+    pub(crate) index: u32,
+    /// It has no values and takes no room. One that takes room keeps it, since a program may write
+    /// some of its fields.
+    pub(crate) is_absent: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Field {
+    pub(crate) ty: Concrete,
+    pub(crate) layout: Layout,
+    pub(crate) offset: u64,
+}
+
+impl Variant {
+    #[inline]
+    pub(crate) fn unplaced(fields: IdVec<Field, Field>) -> Self
+        ensures { result.fields ≡ fields }
+    {
+        let layout = Layout {
+            size: 0,
+            align: 1,
+            niche: NO_NICHE,
+            inhabited: true,
+        };
+        Variant {
+            fields,
+            order: IdVec::new(),
+            layout,
+            discriminant: 0,
+            tag: None,
+            index: 0,
+            is_absent: false,
+        }
+    }
+
+    /// Lays it out as a struct, with its fields' alignment capped by the packing, and says whether
+    /// that is small enough.
+    #[inline]
+    pub(crate) fn prepare(
+        &mut self,
+        index: u32,
+        discriminant: i64,
+        order: IdVec<u32, u32>,
+        least_align: u64,
+        pack: Option<u64>,
+    ) -> bool
+        requires order { is_order (length self.old.fields) order ≡ true }
+        requires proper { Each IsProper (field_extents self.old.fields) }
+        requires packing { IsPacking (option_of pack) }
+        ensures {
+            let case =
+              case_with index
+                (integer_of discriminant)
+                order least_align
+                (cap_all (option_of pack) (field_extents self.old.fields)) in
+            MatchBool result
+              (IsPreparedAs case self.old self.new)
+              (max_type_size x86_64 < case.size)
+        }
+    {
+        cap(&mut self.fields, pack);
+        if !place(&mut self.fields, order.as_slice(), 0) {
+            return false;
+        }
+        let Some(layout) = struct_layout(self.fields.as_slice(), least_align) else {
+            return false;
+        };
+
+        self.is_absent = is_absent(self.fields.as_slice(), layout.inhabited);
+        self.order = order;
+        self.layout = layout;
+        self.discriminant = discriminant;
+        self.tag = None;
+        self.index = index;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn follow(&mut self, tagging: &Tagging)
+        requires prepared { IsPrepared self.old }
+        requires fits { CanFollow tagging.now (as_case self.old) }
+        ensures { IsMoved tagging.now self.old self.new }
+    {
+        let start = tagging.start(self);
+        let tag = tagging.tag_of(self);
+        let fits = place(&mut self.fields, self.order.as_slice(), start);
+        prove! { fits ≡ true };
+        self.tag = tag;
+    }
+
+    #[inline]
+    pub(crate) fn field(&self, index: u64) -> Option<(u64, Concrete)>
+        ensures offset {
+            first_of_pair result
+            ≡ get_elem__ (map (λ (field : Field). field.offset) self.now.fields) index
+        }
+        ensures ty { second_of_pair result ≡ get_elem__ (field_types self.now.fields) index }
+    {
+        let fields = self.fields.as_slice();
+        if index as usize >= fields.len() {
+            return None;
+        }
+        let field = &fields[index as usize];
+        Some((field.offset, field.ty))
+    }
+}
+
+#[inline]
+fn is_absent(fields: &[Field], inhabited: bool) -> bool
+    ensures { result ≡ (not inhabited && all takes_no_room (field_extents fields.now)) }
+{
+    !inhabited && all_take_no_room(fields)
+}
+
+/// `None` if it is too large.
+#[inline]
+fn struct_layout(fields: &[Field], least_align: u64) -> Option<Layout>
+    requires proper { Each IsProper (field_extents fields.now) }
+    requires fits { fields_end (map as_slot fields.now) < 2 ^ 64 }
+    ensures small {
+        IfSome result λ layout. (layout.size ≤ max_type_size x86_64) × (layout.align < 2 ^ 64)
+    }
+    ensures extent {
+        let extent =
+          struct_extent least_align (field_extents fields.now) (map as_slot fields.now) in
+        MatchOption result
+          (max_type_size x86_64 < extent.size)
+          (λ layout. as_extent layout ≡ extent)
+    }
+{
+    let align = least_align.max(1).max(largest_align(fields));
+    let size = round_up(fields_end(fields), align)?;
+    if size > MAX_TYPE_BYTES {
+        return None;
+    }
+    Some(Layout {
+        size,
+        align,
+        niche: best_niche(size, fields),
+        inhabited: !any_lacks_values(fields),
+    })
+}

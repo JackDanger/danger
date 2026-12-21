@@ -1,0 +1,324 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a vector owns, which is private to its crate, and how a proof opens it.
+mod Buffers {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Shares use whole
+from RattleContractsTests.Memory.Heap.Interface {𝓁} use fblock
+from RattleContractsTests.Types.Vec.Interface {𝓁} use
+    VecOf, len_of, len_plus, nth_of, vec_of, vec_type, with_last
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Alive {𝓁} use alive
+from RattleOwnership.Atom {𝓁} use has_room
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, freadable
+from RattleOwnership.Formula {𝓁} use Definition, Formula, fatom, fown, fshared, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Formula.Forms {𝓁} use flent_place, fplace
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use defining, mean, own, place, shared
+from RattleOwnership.Model use Model, number, pair
+from RattleOwnership.Name {𝓁} use Name, Subtype, concrete_of, item
+from RattleOwnership.Place {𝓁} use raw_bytes, room
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use Defines, included
+from RattleOwnership.Stored.World {𝓁} use world, ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use HasLayout, a_usize, type_align, type_size
+from RattleSep.Places.Laws {𝓁} use no_raw_bytes, raw_join, raw_room, raw_split, room_raw
+from RattleSep.Places.Typing use regular_for
+from RattleSep.Script {𝓁} use both_twice
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, along, applied, assoc, assoc', assuming, comm, first, forget, itself, mono, rotate,
+    same, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Locations use offset_by
+from RattleTriples.Tests use T
+from RattleTypes.Builtin.Shared {𝓁} use freeze_bytes, lent_place, place_lent, some_twice
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Name {𝓁} use same_concrete
+from RattleTypes.Rules.Borrows {𝓁} use
+    borrow_iff, borrow_open, borrow_split, fractured_included, fractured_twice, lend_one
+from RattleTypes.Rules.Inclusion {𝓁} use included_twice
+from RattleTypes.Rules.Ownership {𝓁} use
+    Shares, look, pack, place_subtype, share, shared_included, shared_subtype, shared_twice, unpack
+from RattleTypes.Setting {𝓁} use borrow
+from RattleTypes.Slice.Elements {𝓁} use same_address
+from native.Nat use add-mod, zero-mod
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ap, subst, ◌∙◌, ◌≡◌
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub step_on : Concrete → Pointer → Pointer
+  step_on c p = offset_by p (type_size c)
+
+  abbrev pub nth_slot : Concrete → Pointer → (index : ℕ) → Pointer
+  nth_slot c p zero = p
+  nth_slot c p (suc index) = nth_slot c (step_on c p) index
+
+  -- So many elements fit from here on.
+  pub record Spans (c : Concrete) (p : Pointer) (count : ℕ) : Type 0 where
+    pub not_null : 0 < p.address
+    pub in_space : p.address + count * type_size c < address_space D.target
+    pub is_small : count * type_size c < 2147483648
+
+  abbrev pub frooms : Concrete → Pointer → (count : ℕ) → Formula
+  frooms c p zero = ftrue
+  frooms c p (suc count) = fatom (has_room c p) ⋆ frooms c (step_on c p) count
+
+  -- The elements, and then room for more. Here and below, c is T's MIR type.
+  abbrev pub fslots : Concrete → Name → Pointer → Model → (spare : ℕ) → Formula
+  fslots c T p (number _) spare = frooms c p spare
+  fslots c T p (pair x rest) spare = fplace T x p ⋆ fslots c T (step_on c p) rest spare
+
+  abbrev pub fviews : Concrete → Name → Lifetime → Pointer → Model → Formula
+  fviews c T κ p (number _) = ftrue
+  fviews c T κ p (pair x rest) = fshared T κ x p ⋆ fviews c T κ (step_on c p) rest
+
+  abbrev pub vec_header : Concrete → (buffer : Pointer) (capacity len : ℕ) → Value
+  vec_header c buffer capacity len =
+      aggregate (vec_of c) 0 (to_values [ ptr buffer, a_usize capacity, a_usize len ])
+
+  -- The fields of a vector that holds m.
+  pub record VecFields (c : Concrete) (m : Model) (v : Value) : Type 0 where
+    pub buffer : Pointer
+    pub spare : ℕ
+    pub spans : Spans c buffer (len_plus m spare)
+    pub is : v ≡ vec_header c buffer (len_plus m spare) (len_of m)
+
+  abbrev pub fbuffer : Concrete → Name → Pointer → Model → (spare : ℕ) → Formula
+  fbuffer c T p m spare = fslots c T p m spare ⋆ fblock p (len_plus m spare * type_size c)
+
+  abbrev pub vec_meaning : Concrete → Name → Definition
+  vec_meaning c T = record {
+    owned = λ m v. fsome (VecFields c m v) λ z. fbuffer c T z.buffer m z.spare;
+    lent = λ κ m p.
+        fsome ((v : Value) × VecFields c m v)
+          λ z. freadable (vec_of c) κ p z.0 ⋆ fviews c T κ z.1.buffer m;
+    pinned = none;
+  }
+
+  -- ---- Numbers
+
+  pub len_plus_is : (m : Model) (spare : ℕ) → len_plus m spare ≡ len_of m + spare
+  len_plus_is (number _) spare = omega
+  len_plus_is (pair _ rest) spare = let e = len_plus_is rest spare in omega
+
+  pub nth_slot_is : (c : Concrete) (index : ℕ) (p : Pointer)
+      → offset_by p (index * type_size c) ≡ nth_slot c p index
+  nth_slot_is c zero p = same_address p (p.address + 0 * type_size c) p.address omega
+  nth_slot_is c (suc index) p =
+      same_address p (p.address + suc index * type_size c)
+        (p.address + type_size c + index * type_size c) grind
+      ∙ nth_slot_is c index (step_on c p)
+
+  pub spans_fewer :
+      {c : Concrete} {p : Pointer} {count : ℕ} (n : ℕ) → n ≤ count → Spans c p count → Spans c p n
+  spans_fewer {c} {count} n below span =
+      let more = count - n in
+      let e : n + more ≡ count = omega in
+      let spread : n * type_size c + more * type_size c ≡ (n + more) * type_size c = grind in
+      let sum = spread ∙ ap (λ k. k * type_size c) e in
+      let a = span.in_space in
+      let b = span.is_small in
+      record {
+        not_null = span.not_null;
+        in_space = omega only (sum, a);
+        is_small = omega only (sum, b);
+      }
+
+  pub spans_elements : {c : Concrete} {p : Pointer} (m : Model) (spare : ℕ)
+      → Spans c p (len_plus m spare)
+      → Spans c p (len_of m)
+  spans_elements m spare =
+      let e = len_plus_is m spare in
+      spans_fewer {count = len_plus m spare} (len_of m) (omega only e)
+
+  pub spans_rest :
+      {c : Concrete} {p : Pointer} (count : ℕ) → Spans c p (suc count) → Spans c (step_on c p) count
+  spans_rest {c} count span =
+      let e : suc count * type_size c ≡ type_size c + count * type_size c = grind in
+      let a = span.not_null in
+      let b = span.in_space in
+      let d = span.is_small in
+      record { not_null = omega only a; in_space = omega only (e, b); is_small = omega only (e, d) }
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  -- ---- Empty places
+
+  pub bytes_of_rooms : (c : Concrete) (count : ℕ) (p : Pointer)
+      → mean (frooms c p count) ⊢ raw_bytes p (count * type_size c)
+  bytes_of_rooms c zero p = no_raw_bytes p ⨾ along {x = 0} {y = 0 * type_size c} (raw_bytes p) omega
+  bytes_of_rooms c (suc count) p =
+      mono (room_raw _ _) (bytes_of_rooms c count (step_on c p))
+      ⨾ raw_join p _ _
+      ⨾ along {x = type_size c + count * type_size c} {y = suc count * type_size c} (raw_bytes p)
+          grind
+
+  pub rooms_of_bytes : {c : Concrete}
+      → HasLayout c
+      → (count : ℕ) (p : Pointer) → p.address % type_align c ≡ 0
+      → Spans c p count
+      → raw_bytes p (count * type_size c) ⊢ mean (frooms c p count)
+  rooms_of_bytes laid zero p is_aligned span = forget
+  rooms_of_bytes {c} laid (suc count) p is_aligned span =
+      let e : suc count * type_size c ≡ type_size c + count * type_size c = grind in
+      let inside = span.in_space in
+      let stride = (regular_for laid).size_aligned S.valid_target in
+      let n = type_align c in
+      along (raw_bytes p) e
+      ⨾ raw_split p _ _
+      ⨾ mono
+          (raw_room (record {
+            has_layout = laid;
+            valid_target = S.valid_target;
+            aligned = is_aligned;
+            not_null = span.not_null;
+            in_space = omega only (e, inside);
+          }))
+          (rooms_of_bytes laid count (step_on c p)
+            (add-mod p.address (type_size c) n ∙ (λ i. (is_aligned i + stride i) % n) ∙ zero-mod n)
+            (spans_rest count span))
+
+  -- ---- The elements
+
+  -- Filling the first spare place adds an element.
+  pub first_spare : (c : Concrete) (T : Name) (x : Model) (spare : ℕ) (m : Model) (p : Pointer)
+      → let slot = nth_slot c p (len_of m) in
+        mean (fslots c T p m (suc spare))
+        ⊢ room c slot ∗ (place T x slot -∗ mean (fslots c T p (with_last m x) spare))
+  first_spare c T x spare (number _) p = mono itself (assuming _ _ _ (comm _ _))
+  first_spare c T x spare (pair y rest) p =
+      mono itself (first_spare c T x spare rest (step_on c p))
+      ⨾ rotate _ _ _
+      ⨾ mono itself (assuming _ _ _ (assoc _ _ _ ⨾ mono itself (applied _)))
+
+  pub nth_view : (c : Concrete) (T : Name) (κ : Lifetime) (m : Model) (index : ℕ) (p : Pointer)
+      → index < len_of m
+      → mean (fviews c T κ p m) ⊢ shared T κ (nth_of m index) (nth_slot c p index)
+  nth_view c T κ (number _) index p below = absurd omega
+  nth_view c T κ (pair x rest) zero p below = first _
+  nth_view c T κ (pair x rest) (suc index) p below =
+      second _ ⨾ nth_view c T κ rest index (step_on c p) omega
+
+  rooms_defining : (c : Concrete) (count : ℕ) (p : Pointer)
+      → mean (frooms c p count) ⊢ defining (frooms c p count)
+  rooms_defining c zero p = itself
+  rooms_defining c (suc count) p = mono itself (rooms_defining c count (step_on c p))
+
+  slots_defining : (c : Concrete) (T : Name) (spare : ℕ) (m : Model) (p : Pointer)
+      → mean (fslots c T p m spare) ⊢ defining (fslots c T p m spare)
+  slots_defining c T spare (number _) p = rooms_defining c spare p
+  slots_defining c T spare (pair x rest) p =
+      mono itself (slots_defining c T spare rest (step_on c p))
+
+  slots_subtype : {U T : Name} (c : Concrete) (spare : ℕ)
+      → Subtype U T
+      → (m : Model) (p : Pointer) → mean (fslots c U p m spare) ⊢ mean (fslots c T p m spare)
+  slots_subtype c spare below (number _) p = itself
+  slots_subtype c spare below (pair x rest) p =
+      mono (place_subtype x p below) (slots_subtype c spare below rest (step_on c p))
+
+  views_twice : (c : Concrete) (T : Name) (κ : Lifetime) (m : Model) (p : Pointer)
+      → mean (fviews c T κ p m) ⊢ mean (fviews c T κ p m) ∗ mean (fviews c T κ p m)
+  views_twice c T κ (number _) p = add_emp
+  views_twice c T κ (pair x rest) p =
+      both_twice (shared_twice T κ x p) (views_twice c T κ rest (step_on c p))
+
+  views_shorten : {U T : Name} (c : Concrete) (κ β : Lifetime)
+      → Subtype U T
+      → (m : Model) (p : Pointer) → included κ β ∗ mean (fviews c U β p m) ⊢ mean (fviews c T κ p m)
+  views_shorten c κ β below (number _) p = forget
+  views_shorten {U} c κ β below (pair x rest) p = by do
+    from [ "included", "first", "rest" ]
+    have [ "included" ] [ "included", "copy" ] (included_twice _ _)
+    have [ "included", "first" ] [ "first" ]
+        (shared_included U κ β x p ⨾ shared_subtype κ x p below)
+    exact [ "first", "copy", "rest" ] (mono itself (views_shorten c κ β below rest (step_on c p)))
+
+  share_slots : {β : Lifetime} (G : Assertion) (σ : Token) (c : Concrete) (T : Name) (spare : ℕ)
+      → σ.lifetime ⊑ β
+      → (m : Model) (p : Pointer)
+      → Update
+          (world G)
+          (borrow β (fslots c T p m spare) ∗ alive σ)
+          (mean (fviews c T β p m) ∗ alive σ)
+  share_slots G σ c T spare lasts (number _) p = entailed (mono forget itself)
+  share_slots {β} G σ c T spare lasts (pair x rest) p = by do
+    begin [ "both" ]
+    update [ "both" ] [ "first", "rest" ]
+        (borrow_split G σ (fplace T x p) (fslots c T (step_on c p) rest spare) lasts)
+    update [ "rest" ] [ "rest", "alive" ]
+        (share_slots {β = β} G σ c T spare lasts rest (step_on c p))
+    update [ "first", "alive" ] [ "first", "alive" ] (
+        borrow_iff G σ (fplace T x p) (flent_place T whole x p) lasts (place_lent x p T)
+          (lent_place x p T))
+    update [ "first" ] [ "first" ] (share G β T whole x p)
+    finish [ "first", "rest", "alive" ] (assoc' _ _ _)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (it : Defines vec_type λ T. vec_meaning (concrete_of T) T) where
+  -- ---- A whole vector
+
+  pub vec_in : (T : Name) (m : Model) (v : Value)
+      → mean ((vec_meaning (concrete_of T) T).owned m v) ⊢ own (VecOf T) m v
+  vec_in T m v =
+      for_each
+        (λ z. choosing _ z (mono (slots_defining (concrete_of T) T z.spare m z.buffer) itself))
+      ⨾ same (defining ((vec_meaning (concrete_of T) T).owned m v))
+      ⨾ pack m v it (vec_of (concrete_of T)) T
+
+  pub vec_out : (T : Name) (m : Model) (v : Value)
+      → own (VecOf T) m v ⊢ mean ((vec_meaning (concrete_of T) T).owned m v)
+  vec_out T m v = unpack _ _ _ it T λ U below.
+      along (λ c. mean ((vec_meaning c U).owned m v)) (same_concrete below)
+      ⨾ for_each
+          λ z. choosing _ z (mono (slots_subtype (concrete_of T) z.spare below m z.buffer) itself)
+
+  pub look_vec : ⦃B : HasBuiltins⦄ {κ : Lifetime} (T : Name) (τ : Token) (m : Model) (p : Pointer)
+      → τ.lifetime ⊑ κ
+      → shared (VecOf T) κ m p ∗ alive τ
+        ⇛ mean ((vec_meaning (concrete_of T) T).lent κ m p) ∗ alive τ
+  look_vec {κ} T τ m p live = look _ _ _ _ _ it T live λ U β below.
+      let c = concrete_of U in
+      subst
+        (λ d.
+          Shares (item (vec_of d) vec_type U) (vec_meaning c U) τ.lifetime κ β m p
+            (mean ((vec_meaning d T).lent κ m p)))
+        (same_concrete below)
+        (record {
+          begins = λ r G σ lasts _. by do
+            begin [ "both" ]
+            update [ "both" ] [ "all" ] (freeze_bytes G σ (VecOf U) r m p lasts)
+            v ← obtain "all" itself
+            _ ← obtain "all" itself
+            have [ "all" ] [ "header", "both" ] itself
+            update [ "both" ] [ "opened", "buffer" ] (borrow_open G σ (fown (VecOf U) m v) lasts)
+            z ← obtain "buffer" (vec_out U m v)
+            update [ "opened", "buffer" ] [ "slots", "_", "alive" ] (
+                lend_one G _ σ (fown (VecOf U) m v) (fslots c U z.buffer m z.spare) (⊑_refl {α = β})
+                  (choosing _ z itself ⨾ vec_in U m v))
+            update [ "slots", "alive" ] [ "views", "alive" ]
+                (share_slots G σ c U z.spare lasts m z.buffer)
+            finish [ "header", "views", "alive" ]
+                (assoc' _ _ _ ⨾ mono (choosing _ (v, z) itself) itself);
+          begins_pinned = tt;
+          twice = some_twice λ z. both_twice (fractured_twice _ _) (views_twice c U β m z.1.buffer);
+          shortens = by do
+            from [ "included", "lent" ]
+            z ← obtain "lent" itself
+            have [ "lent" ] [ "header", "views" ] itself
+            have [ "included" ] [ "included", "copy" ] (included_twice _ _)
+            have [ "included", "header" ] [ "header" ] (fractured_included _ _ _)
+            exact [ "header", "copy", "views" ]
+                (choosing _ z (mono itself (views_shorten c κ β below m z.1.buffer)));
+        })

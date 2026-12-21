@@ -1,0 +1,449 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The convention puts each argument where the tree looks for it.
+
+from Prim use cc, grind_qf, omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Convention use
+    HasArguments, Holds, Passing, Signature, Taken, after_argument, after_arguments, direct_passing,
+    float_register, float_slot, in_float, in_word, next_slot, next_word, slot_word, stack_slot,
+    take_next, take_slot, type_of, word_bytes, word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use Register, Rsp
+from Rattle.x64_refinement.specs.Lemmas.Values use held_number, is_encoded, on_x86
+from Rattle.x64_routines.specs.Lemmas.Numbers use
+    Same, first_lane, load_is_word, read_is_load, same_joined
+from Rattle.x64_routines.specs.Obeys use ours
+use RattleAssembly.Calls
+from RattleAssembly.Calls use Entry, low, on_stack, word_at
+use RattleAssembly.Machine as Asm
+use RattleAssembly.State as Regs
+from RattleAssembly.State use Size, size16, size32, size64, size8
+from RattleFunction.Agreement use Encodes, IsPublic, is_own
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Bytes use number_bytes
+from RattleLanguage.Floats use is_pattern
+from RattleLanguage.Layout use layout_of
+use RattleLanguage.Layout.Scalars
+from RattleLanguage.Layout.Scalars use scalar_layout
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use IntTy, Ty, i128, i16, i32, i64, i8, u128, u16, u32, u64, u8
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bits_type, eqb_IntTy, fits, no_provenance, ptr, to_bits, width
+from RattleMemory.Memory use Memory
+use RattleRoutines.Tree as Routines
+from RattleRoutines.Tree use
+    Parameter, Piece, Place, as_scalar, by_value, floats_in, in_memory, in_register, int_size,
+    passes, pieces_of, places_in, reference, slice, word_count
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev IsOf : Value → Piece → Type 0
+IsOf value (in_register it) = as_scalar value ≡ some it
+IsOf value (in_memory it) = value ≡ ptr it.start
+
+abbrev pub AreOf : List Value → List Piece → Type 0
+AreOf [] [] = Unit
+AreOf (value ∷ values) (piece ∷ pieces) = IsOf value piece × AreOf values pieces
+AreOf _ _ = ⊥
+
+pub are_of : (parameters : List Parameter) (values : List Value) (pieces : List Piece)
+    → pieces_of parameters values ≡ some pieces
+    → AreOf values pieces
+are_of [] [] pieces found = subst (AreOf []) (some-injective [] pieces found) tt
+are_of (by_value ∷ rest) (it ∷ values) pieces found =
+    let (others, are_found, with_first) = bind_found (pieces_of rest values) _ found in
+    let (own, is_own, same) = bind_found (as_scalar it) _ with_first in
+    subst (AreOf (it ∷ values)) (some-injective (in_register own ∷ others) pieces same)
+      (is_own, are_of rest values others are_found)
+are_of (reference size count may_write ∷ rest) (ptr p ∷ values) pieces found =
+    let (others, are_found, same) = bind_found (pieces_of rest values) _ found in
+    subst (AreOf (ptr p ∷ values))
+      (some-injective (Routines.place p size count may_write ∷ others) pieces same)
+      (refl, are_of rest values others are_found)
+are_of (slice size count may_write ∷ rest) (ptr p ∷ Value.int u64 n ∷ values) pieces found =
+    let (others, are_found, same) = bind_found (pieces_of rest values) _ found in
+    subst (AreOf (ptr p ∷ Value.int u64 n ∷ values))
+      (some-injective
+        (Routines.place p size (to_bits u64 n * count) may_write
+          ∷ in_register (Calls.word size64 (to_bits u64 n))
+          ∷ others)
+        pieces same)
+      (refl, (refl, are_of rest values others are_found))
+are_of _ _ pieces never = absurd (none-ne-some pieces never)
+
+abbrev passing_for : Piece → Passing
+passing_for (in_register (Calls.float _ _)) = in_float
+passing_for _ = in_word
+
+abbrev of_found : Option Calls.Scalar → Passing
+of_found (some own) = passing_for (in_register own)
+of_found none = in_word
+
+abbrev HasBits : (word : ℕ) → Calls.Scalar → Type 0
+HasBits word (Calls.word size n) = low size word ≡ n
+HasBits word (Calls.float size n) = low size word ≡ n
+
+abbrev pub ArePublic : (Describes : Provenance → Type 0) → Memory → List Place → Type 0
+ArePublic _ _ [] = Unit
+ArePublic Describes memory (it ∷ rest) =
+    IsPublic Describes memory it.start.provenance × ArePublic Describes memory rest
+
+pub passing_on_x86 : (declarations : Declarations)
+    → declarations.target ≡ x86_64
+    → (ty : Concrete)
+    → direct_passing declarations ty ≡ direct_passing (record declarations { target = x86_64 }) ty
+passing_on_x86 declarations is_x86 ty =
+    λ i. direct_passing (record declarations { target = is_x86 i }) ty
+
+abbrev Counts : Taken → (words floats : ℕ) → Type 0
+Counts taken words floats =
+    (taken.words + taken.stack ≡ words) × (taken.stack ≡ words - 6) × (taken.floats ≡ floats)
+
+after_word : (taken : Taken) (words floats : ℕ)
+    → Counts taken words floats
+    → Counts (take_next in_word taken) (words + 1) floats
+after_word taken words floats counts =
+    let After = λ (has_register : Bool).
+      Counts (take_slot (cond has_register (word_slot taken.words) (stack_slot taken.stack)) taken)
+        (words + 1) floats in
+    by_test (ltb taken.words 6)
+      (λ has.
+        let few : taken.words < 6 = grind_qf only has in
+        subst⁻¹ After has (omega only (counts, few)))
+      λ lacks.
+        let many : 6 ≤ taken.words = grind_qf only lacks in
+        subst⁻¹ After lacks (omega only (counts, many))
+
+is_float_slot :
+    (taken : Taken) → taken.floats < 8 → next_slot in_float taken ≡ float_slot taken.floats
+is_float_slot taken few =
+    let has : ltb taken.floats 8 ≡ true = grind_qf only few in
+    ap (λ b. cond b (float_slot taken.floats) (next_word taken)) has
+
+after_float : (taken : Taken) (words floats : ℕ)
+    → Counts taken words floats
+    → floats < 8
+    → Counts (take_next in_float taken) words (floats + 1)
+after_float taken words floats counts few =
+    subst⁻¹ (λ it. Counts (take_slot it taken) words (floats + 1))
+      (is_float_slot taken (omega only (counts, few))) (omega only counts)
+
+at_least : (pieces : List Piece) (words : ℕ) → words ≤ word_count pieces words
+at_least [] _ = omega only
+at_least (in_register (Calls.float _ _) ∷ rest) words = at_least rest words
+at_least (in_register (Calls.word _ _) ∷ rest) words = omega only (at_least rest (words + 1))
+at_least (in_memory _ ∷ rest) words = omega only (at_least rest (words + 1))
+
+-- The tree has chosen the processor's state.
+pub record IsChosen (entry : Entry) (core : Core) : Type 0 where
+  pub general : (r : Register) → core.register r ≡ entry.general (ours r)
+  pub vector : (n : ℕ) → n < 8 → core.xmm (float_register n) ≡ entry.vector n % 2 ^ 64
+  pub memory : Same entry.memory core.bytes
+  pub are_words : (r : Register) → core.register r < 2 ^ 64
+
+same_register : (n : ℕ)
+    → n < 6
+    → ours (word_register n)
+      ≡ get_or [ Regs.rdi, Regs.rsi, Regs.rdx, Regs.rcx, Regs.r8, Regs.r9 ] n Regs.rdi
+same_register zero _ = refl
+same_register (suc zero) _ = refl
+same_register (suc (suc zero)) _ = refl
+same_register (suc (suc (suc zero))) _ = refl
+same_register (suc (suc (suc (suc zero)))) _ = refl
+same_register (suc (suc (suc (suc (suc zero))))) _ = refl
+same_register (suc (suc (suc (suc (suc (suc _)))))) never = absurd (omega only never)
+
+both_hold : (a b : ℕ) {rest : Bool} → a ≡ b → rest ≡ true → eqb a b && rest ≡ true
+both_hold _ _ same holds = grind_qf only (same, holds)
+
+abbrev Suffices : (word n : ℕ) → Size → (bits : ℕ) → Type 0
+Suffices word n size bits =
+    n < 2 ^ bits → word % 256 ^ (bits / 8) ≡ n % 256 ^ (bits / 8) → low size word ≡ n
+
+low_part : (ty : IntTy) (size : Size) (word n : ℕ)
+    → int_size ty ≡ some size
+    → word < 2 ^ 64
+    → n < 2 ^ width ty
+    → word % 256 ^ (width ty / 8) ≡ n % 256 ^ (width ty / 8)
+    → low size word ≡ n
+low_part ty size word n has_size is_word = by_size size (width ty) (
+    some-injective _ _ (
+      has_width ty (ap is_some has_size)
+      ∙ ap (λ found. bind found λ it. some (Regs.bits it)) has_size))
+  where
+    has_width : (own : IntTy)
+        → is_some (int_size own) ≡ true
+        → some (width own) ≡ bind (int_size own) λ it. some (Regs.bits it)
+    has_width u128 never = absurd (cc only never)
+    has_width i128 never = absurd (cc only never)
+    has_width _ _ = refl
+
+    by_size : (own : Size) (bits : ℕ) → bits ≡ Regs.bits own → Suffices word n own bits
+    by_size size8 _ same =
+        subst⁻¹ (Suffices word n size8) same λ small agree. omega only (small, agree, is_word)
+    by_size size16 _ same =
+        subst⁻¹ (Suffices word n size16) same λ small agree. omega only (small, agree, is_word)
+    by_size size32 _ same =
+        subst⁻¹ (Suffices word n size32) same λ small agree. omega only (small, agree, is_word)
+    by_size size64 _ same =
+        subst⁻¹ (Suffices word n size64) same λ small agree. omega only (small, agree, is_word)
+
+pattern_fits :
+    (format : Format) (n : ℕ) → is_pattern format n ≡ true → n < 2 ^ width (bits_type format)
+pattern_fits binary32 _ holds = grind_qf only holds
+pattern_fits binary64 _ holds = grind_qf only holds
+
+encodes_float : (format : Format) (n : ℕ)
+    → (Scalars.float_layout x86_64 format).encode 0 (Value.float format n)
+      ≡ Scalars.pattern_bytes x86_64 format n
+encodes_float binary32 _ = refl
+encodes_float binary64 _ = refl
+
+mod _ (setting : Setting) (is_x86 : setting.program.declarations.target ≡ x86_64) where
+  abbrev pub passings : List Value → List Passing
+  passings = map λ value. direct_passing setting.program.declarations (type_of value)
+
+  is_passed : (value : Value) (piece : Piece)
+      → IsOf value piece
+      → direct_passing setting.program.declarations (type_of value) ≡ passing_for piece
+  is_passed value (in_memory it) same =
+      ap (λ own. direct_passing setting.program.declarations (type_of own)) same
+      ∙ passing_on_x86 setting.program.declarations is_x86 (type_of (ptr it.start))
+  is_passed value (in_register it) found =
+      passing_on_x86 setting.program.declarations is_x86 (type_of value)
+      ∙ on_any value (ap is_some found)
+      ∙ ap of_found found
+    where
+      on_any : (own : Value)
+          → is_some (as_scalar own) ≡ true
+          → direct_passing (record setting.program.declarations { target = x86_64 }) (type_of own)
+            ≡ of_found (as_scalar own)
+      on_any (Value.bool _) _ = refl
+      on_any (Value.int u8 _) _ = refl
+      on_any (Value.int i8 _) _ = refl
+      on_any (Value.int u16 _) _ = refl
+      on_any (Value.int i16 _) _ = refl
+      on_any (Value.int u32 _) _ = refl
+      on_any (Value.int i32 _) _ = refl
+      on_any (Value.int u64 _) _ = refl
+      on_any (Value.int i64 _) _ = refl
+      on_any (Value.float binary32 _) _ = refl
+      on_any (Value.float binary64 _) _ = refl
+      on_any _ never = absurd (cc only never)
+
+  pub stack_words : (values : List Value) (pieces : List Piece) (taken : Taken) (words floats : ℕ)
+      → AreOf values pieces
+      → Counts taken words floats
+      → floats + floats_in pieces ≤ 8
+      → (after_arguments (passings values) taken).stack ≡ word_count pieces words - 6
+  stack_words [] [] _ _ _ _ counts _ = counts.1
+  stack_words (value ∷ values) (piece ∷ pieces) taken words floats (is_of, others) counts few =
+      ap (λ it. (after_arguments (passings values) (after_argument it taken)).stack)
+        (is_passed value piece is_of)
+      ∙ elim piece
+            as (λ it.
+              floats + floats_in (it ∷ pieces) ≤ 8
+              → (after_arguments (passings values) (after_argument (passing_for it) taken)).stack
+                ≡ word_count (it ∷ pieces) words - 6) [
+                  | in_register (Calls.float _ _) ↦ λ fit.
+                      stack_words values pieces _ words (floats + 1) others
+                        (after_float taken words floats counts (omega only fit)) (omega only fit)
+                  | in_register (Calls.word _ _) ↦
+                      stack_words values pieces _ (words + 1) floats others
+                        (after_word taken words floats counts)
+                  | in_memory _ ↦
+                      stack_words values pieces _ (words + 1) floats others
+                        (after_word taken words floats counts)
+                ]
+          few
+  stack_words _ _ _ _ _ never _ _ = absurd never
+
+  mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+    abbrev InWord : Value → (word : ℕ) → Type 0
+    InWord value word =
+        Holds setting.program.declarations (Encodes Describes memory) value (word_bytes word)
+
+    number_in :
+        (word : ℕ) (value : Value) (ty : Ty) (layout : Scalars.Layout) (n : ℕ)
+        (provenance : Provenance) (test : Bool)
+        → (type_of value ≡ Concrete.scalar ty) × (scalar_layout x86_64 ty ≡ some layout)
+        → ((nans : ℕ)
+            → layout.encode nans value
+              ≡ only_if test (number_bytes little_endian layout.size n provenance))
+        → InWord value word
+        → (test ≡ true)
+          × (word % 256 ^ layout.size ≡ n % 256 ^ layout.size)
+          × (0 < layout.size → IsPublic Describes memory provenance)
+    number_in word value ty layout n provenance test is_typed encodes holds =
+        let declarations = setting.program.declarations in
+        let has_layout =
+          ap (layout_of declarations) is_typed.0
+          ∙ on_x86 declarations is_x86 Describes memory ty
+          ∙ is_typed.1 in
+        held_number declarations is_x86 Describes memory word value layout has_layout holds n
+          provenance test
+          (sym (encodes holds.nans)
+            ∙ is_encoded declarations is_x86 Describes memory word value layout has_layout holds)
+
+    has_pointer : (word : ℕ) (p : Pointer)
+        → word < 2 ^ 64
+        → InWord (ptr p) word
+        → (word ≡ p.address) × IsPublic Describes memory p.provenance
+    has_pointer word p is_word holds =
+        let it =
+          number_in word (ptr p) Ty.raw_pointer _ p.address p.provenance
+            (leb 0 p.address && ltb p.address (256 ^ 8)) (refl, refl) (λ _. refl) holds in
+        (grind_qf only (it.0, it.1, is_word), it.2 omega)
+
+    has_bits : (word : ℕ) (value : Value) (it : Calls.Scalar)
+        → word < 2 ^ 64
+        → as_scalar value ≡ some it
+        → InWord value word
+        → HasBits word it
+    has_bits word (Value.bool b) it _ found holds =
+        subst (HasBits word) (some-injective (Calls.word size8 (cond b 1 0)) it found) (
+          grind_qf only
+            (number_in word (Value.bool b) Ty.bool _ (cond b 1 0) no_provenance true (refl, refl)
+              (λ _. refl) holds).1)
+    has_bits word (Value.int ty n) it is_word found holds =
+        let (size, has_size, same) = bind_found (int_size ty) _ found in
+        subst (HasBits word) (some-injective (Calls.word size (to_bits ty n)) it same) (
+          low_part ty size word (to_bits ty n) has_size is_word (to_bits-lt ty n)
+            (number_in word (Value.int ty n) (Ty.int ty) _ (to_bits ty n) no_provenance
+              (eqb_IntTy ty ty && fits ty n) (refl, refl) (λ _. refl) holds).1)
+    has_bits word (Value.float format n) it is_word found holds =
+        let (size, has_size, same) = bind_found (int_size (bits_type format)) _ found in
+        let held =
+          number_in word (Value.float format n) (Ty.float format)
+            (Scalars.float_layout x86_64 format) n no_provenance (is_pattern format n) (refl, refl)
+            (λ _. encodes_float format n) holds in
+        subst (HasBits word) (some-injective (Calls.float size n) it same) (
+          low_part (bits_type format) size word n has_size is_word (pattern_fits format n held.0)
+            held.1)
+    has_bits _ _ it _ never _ = absurd (none-ne-some it never)
+
+    mod _ (signature : Signature) (core : Core) (is_hidden : ℕ → Bool) (entry : Entry)
+        (chosen : IsChosen entry core) where
+      next_word_is : (taken : Taken) (words floats : ℕ)
+          → Counts taken words floats
+          → core.register Rsp + 8 + 8 * (words + 1 - 6) ≤ 2 ^ 47
+          → let word = slot_word setting signature core (next_word taken) in
+            (word_at entry words ≡ word) × word < 2 ^ 64
+      next_word_is taken words _ counts is_low =
+          let Finds = λ (theirs own : Bool).
+            let word =
+              slot_word setting signature core
+                (cond own (word_slot taken.words) (stack_slot taken.stack)) in
+            (cond theirs
+                (entry.general (
+                  get_or [ Regs.rdi, Regs.rsi, Regs.rdx, Regs.rcx, Regs.r8, Regs.r9 ] words
+                    Regs.rdi))
+                (Calls.element (on_stack entry 0) entry.memory (words - 6))
+              ≡ word)
+            × word < 2 ^ 64 in
+          let same_test : ltb words 6 ≡ ltb taken.words 6 = grind_qf only counts in
+          subst (Finds (ltb words 6)) same_test (
+            by_test (ltb words 6)
+              (λ has.
+                subst⁻¹ (λ b. Finds b b) has
+                  let few : words < 6 = grind_qf only has in
+                    (ap entry.general (sym (same_register words few))
+                        ∙ sym (chosen.general _)
+                        ∙ ap (λ n. core.register (word_register n)) {x = words} {y = taken.words}
+                            (omega only (counts, few)),
+                      chosen.are_words _))
+              λ lacks.
+                subst⁻¹ (λ b. Finds b b) lacks
+                  let many : 6 ≤ words = grind_qf only lacks in
+                    let address = core.register Rsp + 8 + 8 * taken.stack in
+                    (ap (λ a. Asm.read a 8 entry.memory)
+                          {x = entry.general Regs.rsp + 8 + 8 * (words - 6)} {y = address}
+                          (omega only (counts, chosen.general Rsp))
+                        ∙ same_joined 8 (λ k. entry.memory (address + k))
+                            (λ k. core.bytes (address + k))
+                            (λ k inside.
+                              chosen.memory (address + k)
+                                (omega only (inside, many, counts, is_low)))
+                        ∙ read_is_load address core.bytes,
+                      load_is_word address core.bytes))
+
+      pub all_pass : (values : List Value) (pieces : List Piece) (taken : Taken) (words floats : ℕ)
+          → AreOf values pieces
+          → Counts taken words floats
+          → (floats + floats_in pieces ≤ 8)
+            × (core.register Rsp + 8 + 8 * (word_count pieces words - 6) ≤ 2 ^ 47)
+          → HasArguments setting signature core
+              (Encodes Describes memory)
+              is_hidden
+              (passings values)
+              values taken
+          → (passes entry pieces words floats ≡ true)
+            × ArePublic Describes memory (places_in pieces)
+      all_pass [] [] _ _ _ _ _ _ _ = (refl, tt)
+      all_pass (value ∷ values) (piece ∷ pieces) taken words floats (is_of, others) counts bounds
+            passed =
+          let Has = λ (it : Passing).
+            HasArguments setting signature core (Encodes Describes memory) is_hidden
+              (it ∷ passings values) (value ∷ values) taken in
+          let finds =
+            λ (fit : core.register Rsp + 8 + 8 * (word_count pieces (words + 1) - 6) ≤ 2 ^ 47).
+              next_word_is taken words floats counts
+                (omega only (fit, at_least pieces (words + 1))) in
+          elim piece
+              as (λ it.
+                IsOf value it
+                → (floats + floats_in (it ∷ pieces) ≤ 8)
+                  × (core.register Rsp + 8 + 8 * (word_count (it ∷ pieces) words - 6) ≤ 2 ^ 47)
+                → Has (passing_for it)
+                → (passes entry (it ∷ pieces) words floats ≡ true)
+                  × ArePublic Describes memory (places_in (it ∷ pieces))) [
+                    | in_register (Calls.float size n) ↦ λ found fit has.
+                        let few : floats < 8 = omega only fit in
+                        let rest =
+                          all_pass values pieces _ words (floats + 1) others
+                            (after_float taken words floats counts few) (omega only fit.0, fit.1)
+                            has.1 in
+                        let is_word =
+                          ap (slot_word setting signature core) (
+                            is_float_slot taken (omega only (counts, few)) ∙ ap float_slot counts.2)
+                          ∙ chosen.vector floats few in
+                        (both_hold _ n
+                            (first_lane size (entry.vector floats)
+                              ∙ has_bits (entry.vector floats % 2 ^ 64) value (Calls.float size n)
+                                  (omega only) found (subst (InWord value) is_word has.0))
+                            rest.0,
+                          rest.1)
+                    | in_register (Calls.word size n) ↦ λ found fit has.
+                        let rest =
+                          all_pass values pieces _ (words + 1) floats others
+                            (after_word taken words floats counts) fit has.1 in
+                        (both_hold _ n
+                            (ap (low size) (finds fit.1).0
+                              ∙ has_bits _ value (Calls.word size n) (finds fit.1).1 found has.0)
+                            rest.0,
+                          rest.1)
+                    | in_memory it ↦ λ same fit has.
+                        let rest =
+                          all_pass values pieces _ (words + 1) floats others
+                            (after_word taken words floats counts) fit has.1 in
+                        let points = has_pointer _ it.start (finds fit.1).1 (
+                          subst
+                            (λ own. InWord own (slot_word setting signature core (next_word taken)))
+                            same has.0) in
+                        (both_hold _ it.start.address ((finds fit.1).0 ∙ points.0) rest.0,
+                          (points.1, rest.1))
+                  ]
+            is_of bounds (subst Has (is_passed value piece is_of) passed)
+      all_pass _ _ _ _ _ never _ _ _ = absurd never

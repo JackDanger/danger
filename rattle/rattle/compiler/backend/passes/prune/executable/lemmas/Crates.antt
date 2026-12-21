@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Filtering the crates filters their code.
+
+from Prim.Native.Nat use ℕ
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use
+    as_impl, as_static, as_thread_local, as_type, code_of, function_entry, selected, without_id
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.mir.specs.Items use impl_of, static_of, thread_local_of, type_definition_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use item-Declaration as Kinds
+from Rattle.pruned.specs.Lemmas.Theorem use pruned_build
+from Rattle.pruned.specs.Pruned use ArePruned, Prunes, PruningBuilds, goes, pruned_crate
+from RattleGuarantees.Crates use all_code
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use without
+from RattleLanguage.Syntax use FunctionId
+from RattlePruning.Crates use filtered, only
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+either :
+    {A B : Type 0} (f : A → B) (test : Bool) (a b : A) → f (cond test a b) ≡ cond test (f a) (f b)
+either _ true _ _ = refl
+either _ false _ _ = refl
+
+the_same : {A : Type 0} (test : Bool) (a : A) → cond test a a ≡ a
+the_same true _ = refl
+the_same false _ = refl
+
+mod _ (keeps : ℕ → Bool) where
+  only-append : {X : Type 0} (left right : List (ℕ × X))
+      → only keeps (left ++ right) ≡ only keeps left ++ only keeps right
+  only-append [] _ = refl
+  only-append (first ∷ rest) right =
+      let test = not (keeps first.0) in
+      ap (λ it. cond test it (first ∷ it)) (only-append rest right)
+      ∙ sym (either (λ it. it ++ only keeps right) test (only keeps rest) (first ∷ only keeps rest))
+
+  functions_kept : (items : List (Named Function))
+      → map function_entry (without (λ (item : Named Function). not (keeps item.id)) items)
+        ≡ only keeps (map function_entry items)
+  functions_kept [] = refl
+  functions_kept (first ∷ rest) =
+      let test = not (keeps first.id) in
+      either (map function_entry) test _ _
+      ∙ ap (λ it. cond test it (function_entry first ∷ it)) (functions_kept rest)
+
+  types_kept : (items : List (Named Declaration))
+      → selected as_type (without (goes keeps) items) ≡ only keeps (selected as_type items)
+  types_kept [] = refl
+  types_kept (record { id = id; name = _; item = Kinds.«Type» own } ∷ rest) =
+      either (selected as_type) (not (keeps id)) _ _
+      ∙ ap (λ it. cond (not (keeps id)) it ((id, type_definition_of own) ∷ it)) (types_kept rest)
+  types_kept (record { id = _; name = _; item = Kinds.Static _ } ∷ rest) = types_kept rest
+  types_kept (first ∷ rest) =
+      either (selected as_type) (not (keeps first.id)) _ _
+      ∙ the_same (not (keeps first.id)) _
+      ∙ types_kept rest
+
+  impls_kept : (items : List (Named Declaration))
+      → selected as_impl (without (goes keeps) items) ≡ only keeps (selected as_impl items)
+  impls_kept [] = refl
+  impls_kept (record { id = id; name = _; item = Kinds.Impl own } ∷ rest) =
+      either (selected as_impl) (not (keeps id)) _ _
+      ∙ ap (λ it. cond (not (keeps id)) it ((id, impl_of own) ∷ it)) (impls_kept rest)
+  impls_kept (record { id = _; name = _; item = Kinds.Static _ } ∷ rest) = impls_kept rest
+  impls_kept (first ∷ rest) =
+      either (selected as_impl) (not (keeps first.id)) _ _
+      ∙ the_same (not (keeps first.id)) _
+      ∙ impls_kept rest
+
+  thread_locals_kept : (items : List (Named Declaration))
+      → selected as_thread_local (without (goes keeps) items)
+        ≡ only keeps (selected as_thread_local items)
+  thread_locals_kept [] = refl
+  thread_locals_kept (record { id = id; name = _; item = Kinds.ThreadLocal own } ∷ rest) =
+      either (selected as_thread_local) (not (keeps id)) _ _
+      ∙ ap (λ it. cond (not (keeps id)) it ((id, thread_local_of own) ∷ it))
+          (thread_locals_kept rest)
+  thread_locals_kept (record { id = _; name = _; item = Kinds.Static _ } ∷ rest) =
+      thread_locals_kept rest
+  thread_locals_kept (first ∷ rest) =
+      either (selected as_thread_local) (not (keeps first.id)) _ _
+      ∙ the_same (not (keeps first.id)) _
+      ∙ thread_locals_kept rest
+
+  statics_kept : (items : List (Named Declaration))
+      → selected as_static (without (goes keeps) items) ≡ selected as_static items
+  statics_kept [] = refl
+  statics_kept (record { id = id; name = _; item = Kinds.Static own } ∷ rest) =
+      ap (λ it. (id, static_of own) ∷ it) (statics_kept rest)
+  statics_kept (first ∷ rest) =
+      either (selected as_static) (not (keeps first.id)) _ _
+      ∙ the_same (not (keeps first.id)) _
+      ∙ statics_kept rest
+
+  pub code_kept : (crates : List Crate)
+      → all_code (map code_of (map (pruned_crate keeps) crates))
+        ≡ filtered keeps (all_code (map code_of crates))
+  code_kept [] = refl
+  code_kept (first ∷ rest) =
+      let later = code_kept rest in
+      let own = code_of first in
+      let others = all_code (map code_of rest) in
+      let types =
+        (λ i. types_kept first.declarations i ++ (later i).types)
+        ∙ sym (only-append own.types others.types) in
+      let impls =
+        (λ i. impls_kept first.declarations i ++ (later i).impls)
+        ∙ sym (only-append own.impls others.impls) in
+      let functions =
+        (λ i. functions_kept first.functions i ++ (later i).functions)
+        ∙ sym (only-append own.functions others.functions) in
+      let thread_locals =
+        (λ i. thread_locals_kept first.declarations i ++ (later i).thread_locals)
+        ∙ sym (only-append own.thread_locals others.thread_locals) in
+      λ i. record {
+        types = types i;
+        impls = impls i;
+        functions = functions i;
+        statics = map without_id (statics_kept first.declarations i) ++ (later i).statics;
+        thread_locals = thread_locals i;
+      }
+
+pub are_pruned : (limits : CompilationConfig) (old new : List Crate) (main : FunctionId)
+    → Prunes old main new
+    → ArePruned limits (map code_of old) (map code_of new) main
+are_pruned limits old _ _ it = record {
+  keeps = it.keeps;
+  all_reached = it.all_reached limits;
+  only_reached = it.only_reached limits;
+  is_filtered =
+      ap (λ crates. all_code (map code_of crates)) it.is_filtered ∙ code_kept it.keeps old;
+}
+
+pub pruning_builds : PruningBuilds
+pruning_builds limits config old new main bytes it =
+    pruned_build limits config (map code_of old) (map code_of new) main bytes
+      (are_pruned limits old new main it)

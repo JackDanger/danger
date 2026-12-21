@@ -1,0 +1,73 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Where events go in an SVM guest. APM 2 15.13, 15.17, 15.21 and 15.33.2.
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Init.{Bool, !◌, if◌then◌else◌, ◌&&◌, ◌==◌, ◌||◌}
+use X86.Machine.Guest.Arrival.{Arrival, Route, Route-divertIf, Route-unless}
+use X86.Machine.Guest.Arrival.Arrival.{
+  doorbell, init, interrupt, nmi, owed, preemption, sipi, user, virtualNmi,
+}
+use X86.Machine.Guest.Arrival.Route.{deliver, divert}
+use X86.State.Control.{SystemFlags-ofBits}
+use X86.State.Mode.{Regs-trapDue}
+use X86.State.Regs.{InterruptShadow, Regs, eqInterruptShadow}
+use X86.State.SvmExit
+use X86.State.SvmState.{SvmGuest}
+use X86.State.Vmcb
+use X86.State.Vmcb.{
+  avicEnable, vGif, vGifEnable, vIgnTpr, vIntrMasking, vIrq, vNmi, vNmiEnable, vNmiMask,
+}
+use X86.Std.Option
+
+unfoldable pub SvmGuest-interruptFlag : (g : SvmGuest) (r : Regs) → Bool
+SvmGuest-interruptFlag g r =
+    if Vmcb.flag g.vmcb vIntrMasking
+    then (SystemFlags-ofBits (Vmcb.word g.host Vmcb.Save-rflags)).ie
+    else r.systemFlags.ie
+
+unfoldable pub SvmGuest-acceptsEvents : (r : Regs) → Bool
+SvmGuest-acceptsEvents r =
+    r.virt.gif && r.interruptShadow == InterruptShadow.none && ! Regs-trapDue r
+
+unfoldable pub SvmGuest-takesVirtual : (g : SvmGuest) (r : Regs) → Bool
+SvmGuest-takesVirtual g r =
+    SvmGuest-acceptsEvents r && (! Vmcb.flag g.vmcb vGifEnable || Vmcb.flag g.vmcb vGif)
+
+unfoldable pub SvmGuest-nmiPending : (g : SvmGuest) → Bool
+SvmGuest-nmiPending g = Vmcb.flag g.vmcb vNmiEnable && Vmcb.flag g.vmcb vNmi
+
+unfoldable pub SvmGuest-nmiDue : (g : SvmGuest) (r : Regs) → Bool
+SvmGuest-nmiDue g r =
+    SvmGuest-nmiPending g && ! Vmcb.flag g.vmcb vNmiMask && SvmGuest-takesVirtual g r
+
+unfoldable pub SvmGuest-requested : (g : SvmGuest) → Bool
+SvmGuest-requested g =
+    if Vmcb.flag g.vmcb avicEnable then Option.isSome g.offered else Vmcb.flag g.vmcb vIrq
+
+unfoldable pub SvmGuest-interruptOffered : (g : SvmGuest) → Bool
+SvmGuest-interruptOffered g =
+    if Vmcb.flag g.vmcb avicEnable
+    then Option.any (λ x. Vmcb.vTpr g.vmcb <ᵇ Bits.field x 4 4) g.offered
+    else Vmcb.flag g.vmcb vIrq
+      && (Vmcb.flag g.vmcb vIgnTpr || Vmcb.vTpr g.vmcb <ᵇ Vmcb.vIntrPrio g.vmcb)
+
+unfoldable pub SvmGuest-interruptDue : (g : SvmGuest) (r : Regs) → Bool
+SvmGuest-interruptDue g r =
+    SvmGuest-interruptOffered g && r.systemFlags.ie && SvmGuest-takesVirtual g r
+
+unfoldable pub SvmGuest-route : (g : SvmGuest) (r : Regs) → Arrival → Route
+SvmGuest-route g r init = divert
+SvmGuest-route g r nmi = Route-unless (Route-divertIf (Vmcb.intercepts g.vmcb SvmExit.nmi)) (
+    (r.nmiBlocked || r.interruptShadow == InterruptShadow.movSs) && ! g.exitsEarly
+    || Regs-trapDue r)
+SvmGuest-route g r interrupt = Route-unless (Route-divertIf (Vmcb.intercepts g.vmcb SvmExit.intr)) (
+    ! (
+      SvmGuest-interruptFlag g r && (SvmGuest-acceptsEvents r || g.exitsEarly && ! Regs-trapDue r)))
+SvmGuest-route g r sipi = deliver
+SvmGuest-route g r user = deliver
+SvmGuest-route g r preemption = deliver
+SvmGuest-route g r doorbell = Route-unless divert (! Vmcb.flag g.vmcb avicEnable)
+SvmGuest-route g r virtualNmi = Route-unless divert (! SvmGuest-nmiDue g r)
+SvmGuest-route g r owed = Route-unless divert (! SvmGuest-interruptDue g r)

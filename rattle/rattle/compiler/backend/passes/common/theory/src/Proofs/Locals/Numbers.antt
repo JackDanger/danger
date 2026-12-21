@@ -1,0 +1,405 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What integer constants read as, and the arithmetic on addresses that propagation recognizes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌, ◌^◌
+from RattleDenotation.Context use
+    Action, Context, concrete, gives, has_type, performs, type_layout, usize_value, with_layout
+from RattleDenotation.Expressions use Locals, evaluate, gives_in, read, read_as, scalar_value
+from RattleDenotation.Intrinsics use intrinsic_action, moved_by
+from RattleIntegers.Integer use difference, modulo, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-lt
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Operators use binary_mode, binary_value, constant_value, wrap
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use
+    eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, fits_iff, to_bits-from_bits
+from RattleLanguage.Syntax use
+    IntTy, Local, Operand, Ty, add, addr, address_of, binary, bool, copy, deref, float, further,
+    int, intrinsic, maybe_nan, mul, raw_pointer, strict, type_overflow, u32, u64, unit, usize,
+    with_addr, wrapping
+from RattleLanguage.Target use Target, address_space, bits32, bits64, unsigned_word
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, scalar
+from RattleLanguage.Value use
+    Pointer, Value, any_bytes, bool, eqb_IntTy, fits, float, from_bits, int, maybe_nan,
+    no_provenance, ptr, to_bits, uninit, unit, unsigned_of, width
+from RattleMirOptimizer.Proofs.Locals.Simulation use Gives, Reads
+from RattleMirOptimizer.Propagate use HasSize
+from RattleTrees.Node use ret
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from native.Nat use mod-add-mod
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub and_true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and_true true _ h = (refl, h)
+and_true false _ h = absurd (std.Bool.false≢true h)
+
+pub gives_injective : (a b : Value) → gives a ≡ gives b → a ≡ b
+gives_injective a b same =
+    ap (λ (it : Option Action). elim it as (λ _. Value) [ some (ret value) ↦ value | _ ↦ a ]) same
+
+pub is_some-only_if :
+    {A : Type 0} (condition : Bool) (a : A) → is_some (only_if condition a) ≡ condition
+is_some-only_if true _ = refl
+is_some-only_if false _ = refl
+
+-- Whether a value has a concrete type, if there is one.
+abbrev pub is_of : Declarations → Value → Option Concrete → Bool
+is_of declarations value ty =
+    is_some (bind (bind ty (layout_of declarations)) λ layout. layout.encode 0 value)
+
+mod _ (context : Context) (ty : Ty) (own : IntTy)
+    (is_int : concrete context ty ≡ some (scalar (int own))) where
+  pub int_has_type : (other : IntTy) (n : ℤ)
+      → has_type context (int other n) ty ≡ (eqb_IntTy other own && fits own n)
+  int_has_type other n =
+      ap (is_of context.declarations (int other n)) is_int
+      ∙ is_some-only_if (eqb_IntTy other own && fits own n) _
+
+  pub int_of_type : (value : Value)
+      → has_type context value ty ≡ true
+      → (n : ℤ) × (value ≡ int own n) × (fits own n ≡ true)
+  int_of_type (int other n) typed =
+      let (same, is_small) = and_true _ _ (sym (int_has_type other n) ∙ typed) in
+      (n, ap (λ it. Value.int it n) (eq_of_eqb_IntTy other own same), is_small)
+  int_of_type value typed =
+      absurd (std.Bool.false≢true (sym (ap (is_of context.declarations value) is_int) ∙ typed))
+
+  pub int_constant : (bits : ℕ)
+      → bits < 2 ^ width own
+      → scalar_value context ty bits ≡ some (int own (from_bits own bits))
+  int_constant bits is_small =
+      let value = Value.int own (from_bits own bits) in
+      let checked =
+        λ (it : Option Value). bind it λ found. only_if (has_type context found ty) found in
+      ap
+        (λ (it : Option Concrete). checked (
+          bind {B = Value} it (elim [
+            | scalar known_type ↦ constant_value known_type bits
+            | maybe_uninit_of inner ↦ bind (type_layout context ty) λ layout.
+                only_if (eqb bits 0)
+                  (any_bytes inner (RattleLanguage.Options.repeat layout.size uninit))
+            | _ ↦ none
+          ])))
+        is_int
+      ∙ ap (λ it. checked (only_if it value)) ((ltb-eq-true_iff bits (2 ^ width own)).1 is_small)
+      ∙ ap (λ it. only_if it value)
+          (int_has_type own (from_bits own bits)
+            ∙ ap₂ ◌&&◌ (eqb_IntTy_refl own) (fits-from_bits own bits is_small))
+
+pub tag_fits : (variant : ℕ) → variant < 2 ^ 32 → fits u32 (pos variant) ≡ true
+tag_fits variant is_small = (fits_iff u32 (pos variant)).1 (omega, omega)
+
+pub tag_constant : (context : Context) (variant : ℕ)
+    → variant < 2 ^ 32
+    → scalar_value context (int u32) variant ≡ some (int u32 (pos variant))
+tag_constant context variant is_small =
+    int_constant context (int u32) u32 refl variant is_small
+    ∙ ap (λ it. some (Value.int u32 (cond it (pos variant) (difference variant (2 ^ 32)))))
+        (tag_fits variant is_small)
+
+abbrev pub HasBits : ℕ → Value → Type 0
+HasBits bits (bool it) = (it ≡ eqb bits 1) × (bits < 2)
+HasBits bits (int ty n) = (to_bits ty n ≡ bits) × (fits ty n ≡ true)
+HasBits _ _ = Unit
+
+pub constant_bits : (context : Context) (ty : Ty) (bits : ℕ) (value : Value)
+    → scalar_value context ty bits ≡ some value
+    → HasBits bits value
+constant_bits context ty bits value found =
+    let (made, is_made, checked) =
+      bind_found (bind (concrete context ty) of_type) (λ it. only_if (has_type context it ty) it)
+        found in
+    let (own, _, has_made) = bind_found (concrete context ty) of_type is_made in
+    subst (HasBits bits) (only_if_found (has_type context made ty) made checked).1
+      (by_cases own made has_made)
+  where
+    of_type : Concrete → Option Value
+    of_type = elim [
+      | scalar known_type ↦ constant_value known_type bits
+      | maybe_uninit_of inner ↦ bind (type_layout context ty) λ layout.
+          only_if (eqb bits 0) (any_bytes inner (RattleLanguage.Options.repeat layout.size uninit))
+      | _ ↦ none
+    ]
+
+    guarded : (test : Bool) (it made : Value)
+        → (test ≡ true → HasBits bits it)
+        → only_if test it ≡ some made
+        → HasBits bits made
+    guarded test it made each h =
+        subst (HasBits bits) (only_if_found test it h).1 (each (only_if_found test it h).0)
+
+    by_cases : (own : Concrete) (made : Value) → of_type own ≡ some made → HasBits bits made
+    by_cases (scalar unit) made h = guarded _ unit made (λ _. tt) h
+    by_cases (scalar bool) made h =
+        guarded (ltb bits 2) (bool (eqb bits 1)) made
+          (λ is_small. (refl, (ltb-eq-true_iff _ _).0 is_small)) h
+    by_cases (scalar (int it)) made h =
+        guarded (ltb bits (2 ^ width it)) (int it (from_bits it bits)) made
+          (λ test.
+            let is_small = (ltb-eq-true_iff bits (2 ^ width it)).0 test in
+            (to_bits-from_bits it bits is_small, fits-from_bits it bits is_small))
+          h
+    by_cases (scalar (float format)) made h = guarded _ (float format bits) made (λ _. tt) h
+    by_cases (scalar (maybe_nan format)) made h =
+        guarded _ (RattleLanguage.Floats.forget_nan format bits) made (λ _. tt) h
+    by_cases (scalar raw_pointer) made h =
+        guarded true (ptr (record { address = bits; provenance = no_provenance })) made (λ _. tt) h
+    by_cases (maybe_uninit_of inner) made h =
+        let (layout, _, more) = bind_found (type_layout context ty) _ h in
+        guarded _ (any_bytes inner (RattleLanguage.Options.repeat layout.size uninit)) made
+          (λ _. tt) more
+    by_cases _ made h = absurd (none-ne-some made h)
+
+pub word_range : (target : Target) (n : ℤ)
+    → fits (unsigned_word target) n ≡ true
+    → (it : ℕ) × (n ≡ pos it)
+      × (it < address_space target)
+      × (to_bits (unsigned_word target) (pos it) ≡ it)
+word_range record { pointer_size = bits32; .. } (pos it) h =
+    let bound = ((fits_iff u32 (pos it)).0 h).1 in (it, refl, omega only bound, omega only bound)
+word_range record { pointer_size = bits64; .. } (pos it) h =
+    let bound = ((fits_iff u64 (pos it)).0 h).1 in (it, refl, omega only bound, omega only bound)
+word_range record { pointer_size = bits32; .. } (negsuc it) h =
+    absurd (omega only ((fits_iff u32 (negsuc it)).0 h).0)
+word_range record { pointer_size = bits64; .. } (negsuc it) h =
+    absurd (omega only ((fits_iff u64 (negsuc it)).0 h).0)
+
+pub small_remainder : (m n : ℕ) → m < n → m % n ≡ m
+small_remainder m n is_small = grind
+
+word_is_word :
+    (target : Target) → eqb_IntTy (unsigned_of (unsigned_word target)) (unsigned_word target) ≡ true
+word_is_word record { pointer_size = bits32; .. } = refl
+word_is_word record { pointer_size = bits64; .. } = refl
+
+word_wraps : (target : Target) (n : ℤ)
+    → wrap (unsigned_word target) n ≡ pos (modulo n (address_space target))
+word_wraps record { pointer_size = bits32; .. } n = grind_qf (modulo-lt (2 ^ 32) omega n)
+word_wraps record { pointer_size = bits64; .. } n = grind_qf (modulo-lt (2 ^ 64) omega n)
+
+space_is_positive : (target : Target) → 0 < address_space target
+space_is_positive record { pointer_size = bits32; .. } = omega
+space_is_positive record { pointer_size = bits64; .. } = omega
+
+abbrev pub around : Context → ℤ → ℕ
+around context n = modulo n (address_space context.declarations.target)
+
+pub around_twice : (context : Context) (address : ℕ) (bytes : ℤ)
+    → around context (pos address +ℤ pos (around context bytes))
+      ≡ around context (pos address +ℤ bytes)
+around_twice context address bytes =
+    let space = address_space context.declarations.target in
+    sym (
+      modulo-add space (space_is_positive context.declarations.target) (pos address) bytes
+      ∙ mod-add-mod address space (modulo bytes space))
+
+abbrev pub word_of : Context → IntTy
+word_of context = unsigned_word context.declarations.target
+
+abbrev pub number_in : Option Value → ℤ
+number_in (some (int _ n)) = n
+number_in _ = pos 0
+
+mod _ (context : Context) (locals : Locals) where
+  -- A strict sum or product of words.
+  pub exact_result : (is_sum : Bool) (a b : Operand) (result : Value)
+      → Gives context locals (binary (cond is_sum (add strict) (mul strict)) usize a b) result
+      → (m : ℤ) × (n : ℤ) × (read context locals a ≡ some (int (word_of context) m))
+        × (read context locals b ≡ some (int (word_of context) n))
+        × (fits (word_of context) (cond is_sum (m +ℤ n) (m *ℤ n)) ≡ true)
+        × (Value.int (word_of context) (cond is_sum (m +ℤ n) (m *ℤ n)) ≡ result)
+  exact_result is_sum a b result given =
+      let (left, has_left, more) = bind_found (read_as context locals usize a) _ given.is_given in
+      let (right, has_right, computes) = bind_found (read context locals b) _ more in
+      let (own, has_own, checked) = bind_found (read context locals a) _ has_left in
+      let (typed, same) = only_if_found (has_type context own usize) own checked in
+      let (m, is_m, _) = int_of_type context usize (word_of context) refl own typed in
+      let (n, is_n, is_small, is_result) =
+        by_cases is_sum m right
+          (subst (λ it. applied is_sum it right ≡ gives result) (sym same ∙ is_m) computes) in
+      (m, n, has_own ∙ ap some is_m, has_right ∙ ap some is_n, is_small, is_result)
+    where
+      applied : Bool → Value → Value → Option Action
+      applied it left right =
+          bind (binary_value (cond it (add strict) (mul strict)) left right)
+            (gives_in (binary_mode (cond it (add strict) (mul strict))))
+
+      of_exact : (other : IntTy) (n made : ℤ) (is_same : Bool)
+          → eqb_IntTy (word_of context) other ≡ is_same
+          → bind (cond is_same (RattleLanguage.Operators.exact (word_of context) made) none) gives
+            ≡ gives result
+          → (Value.int other n ≡ int (word_of context) n)
+            × (fits (word_of context) made ≡ true)
+            × (Value.int (word_of context) made ≡ result)
+      of_exact other n made true same h =
+          let (value, has_value, is_given) =
+            bind_found (RattleLanguage.Operators.exact (word_of context) made) gives h in
+          let (is_small, is_value) =
+            only_if_found (fits (word_of context) made) (Value.int (word_of context) made)
+              has_value in
+          (ap (λ it. Value.int it n) (sym (eq_of_eqb_IntTy (word_of context) other same)), is_small,
+            is_value ∙ gives_injective value result is_given)
+      of_exact _ _ _ false _ h = absurd (none-ne-some _ h)
+
+      by_cases : (it : Bool) (m : ℤ) (right : Value)
+          → applied it (int (word_of context) m) right ≡ gives result
+          → (n : ℤ) × (right ≡ int (word_of context) n)
+            × (fits (word_of context) (cond it (m +ℤ n) (m *ℤ n)) ≡ true)
+            × (Value.int (word_of context) (cond it (m +ℤ n) (m *ℤ n)) ≡ result)
+      by_cases true m (int other n) h =
+          let (p, q, r) = of_exact other n (m +ℤ n) _ refl h in (n, p, q, r)
+      by_cases false m (int other n) h =
+          let (p, q, r) = of_exact other n (m *ℤ n) _ refl h in (n, p, q, r)
+      by_cases _ _ _ h = absurd (none-ne-some _ h)
+
+  -- A wrapping sum or product of words.
+  pub wrapped_result : (is_sum : Bool) (a b : Operand) (result : Value)
+      → Gives context locals (binary (cond is_sum (add wrapping) (mul wrapping)) usize a b) result
+      → (m : ℤ) × (n : ℤ) × (read context locals a ≡ some (int (word_of context) m))
+        × (read context locals b ≡ some (int (word_of context) n))
+        × (Value.int (word_of context) (pos (around context (cond is_sum (m +ℤ n) (m *ℤ n))))
+            ≡ result)
+  wrapped_result is_sum a b result given =
+      let (left, has_left, more) = bind_found (read_as context locals usize a) _ given.is_given in
+      let (right, has_right, computes) = bind_found (read context locals b) _ more in
+      let (own, has_own, checked) = bind_found (read context locals a) _ has_left in
+      let (typed, same) = only_if_found (has_type context own usize) own checked in
+      let (m, is_m, _) = int_of_type context usize (word_of context) refl own typed in
+      let (n, is_n, is_result) =
+        by_cases is_sum m right
+          (subst (λ it. applied is_sum it right ≡ gives result) (sym same ∙ is_m) computes) in
+      (m, n, has_own ∙ ap some is_m, has_right ∙ ap some is_n, is_result)
+    where
+      applied : Bool → Value → Value → Option Action
+      applied it left right =
+          bind (binary_value (cond it (add wrapping) (mul wrapping)) left right)
+            (gives_in (binary_mode (cond it (add wrapping) (mul wrapping))))
+
+      of_wrapped : (other : IntTy) (n made : ℤ) (is_same : Bool)
+          → eqb_IntTy (word_of context) other ≡ is_same
+          → bind
+              (cond is_same (some (Value.int (word_of context) (wrap (word_of context) made))) none)
+              gives
+            ≡ gives result
+          → (Value.int other n ≡ int (word_of context) n)
+            × (Value.int (word_of context) (pos (around context made)) ≡ result)
+      of_wrapped other n made true same h =
+          (ap (λ it. Value.int it n) (sym (eq_of_eqb_IntTy (word_of context) other same)),
+            ap (Value.int (word_of context)) (sym (word_wraps context.declarations.target made))
+              ∙ gives_injective _ result h)
+      of_wrapped _ _ _ false _ h = absurd (none-ne-some _ h)
+
+      by_cases : (it : Bool) (m : ℤ) (right : Value)
+          → applied it (int (word_of context) m) right ≡ gives result
+          → (n : ℤ) × (right ≡ int (word_of context) n)
+            × (Value.int (word_of context) (pos (around context (cond it (m +ℤ n) (m *ℤ n))))
+                ≡ result)
+      by_cases true m (int other n) h =
+          let (p, q) = of_wrapped other n (m +ℤ n) _ refl h in (n, p, q)
+      by_cases false m (int other n) h =
+          let (p, q) = of_wrapped other n (m *ℤ n) _ refl h in (n, p, q)
+      by_cases _ _ _ h = absurd (none-ne-some _ h)
+
+  exact_is_around : (n : ℤ) → fits (word_of context) n ≡ true → n ≡ pos (around context n)
+  exact_is_around n is_small =
+      let target = context.declarations.target in
+      let (it, is_it, in_space, _) = word_range target n is_small in
+      is_it
+      ∙ ap pos (
+          sym (small_remainder it (address_space target) in_space)
+          ∙ ap (around context) (sym is_it))
+
+  pub address_result : (found : Option Value) (others : Option (List Value)) (result : Value)
+      → bind (bind found λ it. bind others λ rest. some (it ∷ rest)) (intrinsic_action context addr)
+        ≡ gives result
+      → (pointer : Pointer) × (found ≡ some (ptr pointer))
+        × (usize_value context pointer.address ≡ result)
+  address_result (some (ptr pointer)) (some []) result h =
+      (pointer, refl, gives_injective _ result h)
+  address_result (some _) none _ h = absurd (none-ne-some _ h)
+  address_result _ _ _ h = absurd (none-ne-some _ h)
+
+  pub word_constant : (bits : ℕ) (n : ℤ)
+      → scalar_value context usize bits ≡ some (int (word_of context) n)
+      → n ≡ pos bits
+  word_constant bits n found =
+      let (made, _, checked) =
+        bind_found (constant_value (int (word_of context)) bits)
+          (λ it. only_if (has_type context it usize) it) found in
+      let (typed, same) = only_if_found (has_type context made usize) made checked in
+      let is_small =
+        (and_true _ _ (
+          sym (int_has_type context usize (word_of context) refl (word_of context) n)
+          ∙ ap (λ it. has_type context it usize) (sym same)
+          ∙ typed)).1 in
+      let (it, is_it, _, has_bits) = word_range context.declarations.target n is_small in
+      is_it
+      ∙ ap pos (
+          sym has_bits
+          ∙ ap (to_bits (word_of context)) (sym is_it)
+          ∙ (constant_bits context usize bits (int (word_of context) n) found).0)
+
+  -- `with_addr(pointer, addr(pointer) + count * size)` is the address of a place further on.
+  pub counted_around :
+      (pointer count : Operand) (sum : Local) (ty : Ty) (size : ℕ) (p : Pointer) (n : ℤ)
+      → Reads context locals pointer (ptr p)
+      → Reads context locals count (int (word_of context) n)
+      → HasSize context ty size
+      → locals sum
+        ≡ some (int (word_of context) (pos (around context (pos p.address +ℤ n *ℤ pos size))))
+      → evaluate context locals (intrinsic with_addr [ pointer, copy sum ])
+        ≡ evaluate context locals (address_of (further (deref pointer ty) count))
+  counted_around pointer count sum ty size p n has_p has_n sized is_total =
+      let target = context.declarations.target in
+      let address = around context (pos p.address +ℤ n *ℤ pos size) in
+      let (own, has_own, has_layout) =
+        bind_found (concrete context ty) (layout_of context.declarations) sized.of_type in
+      let at_address = λ (it : ℕ). gives (ptr (record p { address = it })) in
+      let by_address : evaluate context locals (intrinsic with_addr [ pointer, copy sum ])
+          ≡ at_address address =
+        ap₂
+          (λ (u v : Option Value).
+            bind (bind u λ c. bind (bind v λ d. some [ d ]) λ rest. some (c ∷ rest))
+              (intrinsic_action context with_addr))
+          has_p.is_read is_total
+        ∙ ap (λ it. bind (only_if it address) at_address) (eqb_IntTy_refl (word_of context)) in
+      let moving = λ (by : ℤ) (it : Concrete).
+        with_layout context it λ layout. gives (ptr (moved_by context p (by *ℤ pos layout.size))) in
+      let by_count : evaluate context locals (address_of (further (deref pointer ty) count))
+          ≡ at_address address =
+        ap₂
+          (λ (u v : Option Value).
+            evaluate context (elim [ zero ↦ u | suc _ ↦ v ])
+              (address_of (further (deref (copy 0) ty) (copy 1))))
+          has_p.is_read has_n.is_read
+        ∙ ap₂
+            (λ (is_word : Bool) (it : Option Concrete).
+              bind (only_if is_word n) λ by. bind it (moving by))
+            (word_is_word target) has_own
+        ∙ ap
+            (λ (it : Option Layout). elim it as (λ _. Option Action) [
+              | some layout ↦ gives (ptr (moved_by context p (n *ℤ pos layout.size)))
+              | none ↦ performs (RattleDenotation.Operations.abort type_overflow) absurd
+            ])
+            has_layout
+        ∙ ap (λ it. at_address (around context (pos p.address +ℤ n *ℤ pos it))) sized.of_layout in
+      by_address ∙ sym by_count
+
+  pub counted : (pointer count : Operand) (sum : Local) (ty : Ty) (size : ℕ) (p : Pointer) (n : ℤ)
+      → Reads context locals pointer (ptr p)
+      → Reads context locals count (int (word_of context) n)
+      → HasSize context ty size
+      → locals sum ≡ some (int (word_of context) (pos p.address +ℤ n *ℤ pos size))
+      → fits (word_of context) (pos p.address +ℤ n *ℤ pos size) ≡ true
+      → evaluate context locals (intrinsic with_addr [ pointer, copy sum ])
+        ≡ evaluate context locals (address_of (further (deref pointer ty) count))
+  counted pointer count sum ty size p n has_p has_n sized is_total is_small =
+      counted_around pointer count sum ty size p n has_p has_n sized
+        (is_total ∙ ap (λ it. some (Value.int (word_of context) it)) (exact_is_around _ is_small))

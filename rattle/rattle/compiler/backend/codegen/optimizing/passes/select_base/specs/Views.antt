@@ -1,0 +1,480 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The selection in hand, read as what the theory of selection speaks of: a frame, a running set,
+-- the point in the block, and what a function has emitted.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class
+use Rattle.mid.specs.Graph as Mid
+use Rattle.mid.specs.Grown as MidGrown
+from Rattle.mid.specs.Shape use
+    Below, Shaped, addr_regs, end_regs, line_reads, line_writes, operand_regs, test_regs
+from Rattle.mid.specs.TheConstants use REGS
+from Rattle.mid.types use
+    Addr, Block-Type as MidBlock, Func as MidFunc, Inst as MidInst, Operand, Reg-Type as MidReg,
+    Term as MidTerm, Test-Type as Test
+from Rattle.mid_flow.specs.Checked use LiveReady
+from Rattle.mid_flow.specs.Closed use Closed, at_entry, at_exit, is_reached
+from Rattle.mid_func.specs.Filled use Room
+from Rattle.refusal.types use Outcome
+from Rattle.select_base.types use
+    cx-Cx as Cx, cx-Seen as Seen, cx-Tables as Tables, defs-Found as Found
+from Rattle.selected.specs.Built use Frame, Selects, SelectsBoth, between, choice_of
+from Rattle.selected.specs.Chip use Chip
+from Rattle.selected.specs.Selected use Choice, Live
+from Rattle.wide_low.specs.Func use Func
+from Rattle.wide_low.specs.Graph use graph
+from Rattle.wide_low.specs.Grown use Appended, Sized
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst, Term
+from Rattle.wide_run.specs.Places use Places
+from RattleLemmas.Tests use Passes, is_one_of
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], map, reverse, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ◌∙◌, ◌≡◌
+
+mod _ {S O C : Type 0} where
+  abbrev pub source : Cx S O C → MidFunc
+  source c = c.f.now
+
+  abbrev pub out : Cx S O C → Func O C
+  out c = c.out.old
+
+  abbrev pub tables : Cx S O C → Tables
+  tables c = c.s.old
+
+  abbrev pub graph_of : Cx S O C → Mid.Graph
+  graph_of c = Mid.graph (source c)
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- the frame of the function in hand
+  abbrev pub frame_of : Cx S O C → Frame χ
+  frame_of c = record {
+    regs = (source c).nregs;
+    fresh = c.kept + length τ.saved;
+    class = λ q. get_or (source c).classes q Class.Int;
+    kept = λ i. c.kept + i;
+    reached = is_reached (tables c).flow (tables c).graph;
+    start = λ b r. ltb r (source c).nregs && at_entry (tables c).flow (tables c).graph b r;
+    exit = λ b r. ltb r (source c).nregs && at_exit (tables c).flow (tables c).graph b r;
+  }
+
+mod _ {S O C : Type 0} where
+  -- the block in hand
+  abbrev pub block_of : Cx S O C → ℕ
+  block_of c = c.block.id
+
+  abbrev pub code_of : Cx S O C → Mid.Code
+  code_of c = get_or (graph_of c).blocks (block_of c) ([], Mid.stuck)
+
+  -- the position in the block of the line in hand, and the lines before it
+  abbrev pub place_of : Cx S O C → ℕ
+  place_of c = c.at - c.first
+
+  abbrev pub past_of : Cx S O C → List Mid.Line
+  past_of c = reverse (take (place_of c) (code_of c).0)
+
+-- the two words of one vector register
+pub record Mates (f : MidFunc) (low high : MidReg) : Type 0 where
+  pub next : high.id ≡ low.id + 1
+  pub low-is : get_or f.classes low.id Class.Int ≡ Class.Low
+  pub high_is : get_or f.classes high.id Class.Int ≡ Class.High
+
+-- what the table says of a register in a block, or what the graph says
+abbrev pub seen_live : Seen → ℕ → Bool → Bool
+seen_live Seen.Never b other = other
+seen_live (Seen.In k live) b other = cond (eqb k.id b) live other
+
+mod _ {S O C : Type 0} where
+  -- what is read after the line in hand, as live::is_live answers
+  abbrev pub live_of : Cx S O C → Live
+  live_of c r =
+      ltb r (source c).nregs
+      && seen_live (get_or (tables c).seen r Seen.Never) (block_of c)
+          (ltb r (source c).nregs && at_exit (tables c).flow (tables c).graph (block_of c) r)
+
+  -- what the code in hand has noted as read
+  abbrev pub noted_of : Cx S O C → List ℕ
+  noted_of c = map (λ r. r.id) (take (tables c).nreads (tables c).reads)
+
+  -- what is read from the line in hand on: what is read after it, and what its code read
+  abbrev pub reading_of : Cx S O C → Live
+  reading_of c r = is_one_of (noted_of c) r || live_of c r
+
+  -- the row where the block in hand starts in Low
+  abbrev pub row_of : Cx S O C → ℕ
+  row_of c =
+      (get_or (out c).blocks (block_of c)
+        (record { insts = record { first = 0; len = 0 }; term = Term.Trap; depth = 0 })).insts.first
+
+-- the tables' lengths, which an array field's record does not carry
+pub record TablesSized (t : Tables) : Type 0 where
+  pub seen : length t.seen ≡ REGS
+  pub reads : length t.reads ≡ 272
+  pub list : Room t.list
+
+mod _ {S O C : Type 0} where
+  -- the block in hand, as the source has it
+  abbrev pub mid_block : Cx S O C → MidBlock
+  mid_block c =
+      get_or (source c).blocks (block_of c)
+        (record { insts = record { first = 0; len = 0 }; term = MidTerm.Stuck })
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- what the head of select has set up
+  pub record Head (c : Cx S O C) : Type 0 where
+    pub kept : c.kept ≡ τ.first + (source c).nregs
+    pub regs : c.kept + length τ.saved ≤ (out c).nregs
+    pub vectors : c.kept ≤ (out c).nxmms
+    pub count : (out c).nblocks ≡ (source c).nblocks
+    pub area : (out c).area ≡ (source c).area
+    pub stack : (out c).outgoing < 2 ^ 32
+
+abbrev pub NoneWrites : ℕ → List Mid.Line → Type 0
+NoneWrites r [] = Unit {0}
+NoneWrites r (l ∷ ls) = Passes (not (is_one_of (line_writes l) r)) × NoneWrites r ls
+
+-- where in the source a line is being selected
+pub record Point : Type 0 where
+  pub func : MidFunc
+  pub block : ℕ
+  pub first : ℕ
+  pub at : ℕ
+
+mod _ {S O C : Type 0} where
+  abbrev pub point_of : Cx S O C → Point
+  point_of c = record { func = source c; block = block_of c; first = c.first; at = c.at }
+
+abbrev pub code_at : Point → Mid.Code
+code_at p = get_or (Mid.graph p.func).blocks p.block ([], Mid.stuck)
+
+abbrev pub block_at : Point → MidBlock
+block_at p =
+    get_or p.func.blocks p.block
+      (record { insts = record { first = 0; len = 0 }; term = MidTerm.Stuck })
+
+abbrev pub line_at : Point → ℕ → Mid.Line
+line_at p row = Mid.line_of p.func (get_or p.func.insts row MidInst.Nop)
+
+-- r is read by a line of the block at or before here with no write since, or by the block's
+-- end when here is the end, or by the next line where this line does not write r
+abbrev pub ReadAt : Point → ℕ → Type 0
+ReadAt p r =
+    ((row : ℕ) × (p.first ≤ row)
+      × (row ≤ p.at)
+      × (row < p.first + (block_at p).insts.len)
+      × Passes (is_one_of (line_reads (Mid.line_of p.func (get_or p.func.insts row MidInst.Nop))) r)
+      × NoneWrites r (between (code_at p).0 (row - p.first) (p.at - p.first)))
+    ⊎ ((p.at ≡ p.first + (block_at p).insts.len) × Passes (is_one_of (end_regs (code_at p).1) r))
+    ⊎ ((p.at + 1 < p.first + (block_at p).insts.len)
+        × Passes (is_one_of (line_reads (line_at p (p.at + 1))) r)
+        × Passes (not (is_one_of (line_writes (line_at p p.at)) r)))
+
+-- registers that the source has, each read here
+pub record ListAt (p : Point) (rs : List ℕ) : Type 0 where
+  pub below : Below p.func.nregs rs
+  pub reads : (r : ℕ) → Passes (is_one_of rs r) → ReadAt p r
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  pub record Base (c : Cx S O C) : Type 0 where
+    pub built : Sized (out c)
+    pub read : MidGrown.Sized (source c)
+    pub shaped : Shaped (source c)
+    pub closed : Closed (tables c).flow (tables c).graph (source c)
+    pub sized : TablesSized (tables c)
+    pub noted : (tables c).nreads ≡ 0
+    pub kept-is : c.kept ≡ τ.first + (source c).nregs
+    pub flowing : LiveReady (tables c).flow (tables c).graph (source c)
+    pub head : (out c).full ≡ false → Head χ c
+    pub at_small : c.at < 2 ^ 32
+
+  -- at the top of a block, and a point in one
+  pub record Ready (c : Cx S O C) : Type 0 where
+    pub built : Sized (out c)
+    pub read : MidGrown.Sized (source c)
+    pub shaped : Shaped (source c)
+    pub closed : Closed (tables c).flow (tables c).graph (source c)
+    pub sized : TablesSized (tables c)
+    pub noted : (tables c).nreads ≤ 272
+    pub noted_small : (r : ℕ) → Passes (is_one_of (noted_of c) r) → r < (source c).nregs
+    pub noted_read : (r : ℕ) → Passes (is_one_of (noted_of c) r) → ReadAt (point_of c) r
+    pub kept-is : c.kept ≡ τ.first + (source c).nregs
+    pub flowing : LiveReady (tables c).flow (tables c).graph (source c)
+    pub head : (out c).full ≡ false → Head χ c
+    pub in_source : block_of c < (source c).nblocks
+    pub reached : Passes ((frame_of χ c).reached (block_of c))
+    pub block_row : c.first ≡ (mid_block c).insts.first
+    pub in_block : c.first ≤ c.at
+    pub to_end : c.at ≤ c.first + (mid_block c).insts.len
+    pub below : (out c).full ≡ false → row_of c ≤ (out c).ninsts
+
+mod _ {S O C : Type 0} where
+  -- the source's register, operand, address or test names only registers that it has
+  abbrev pub RegOk : Cx S O C → MidReg → Type 0
+  RegOk c r = r.id < (source c).nregs
+
+  abbrev pub OperandOk : Cx S O C → Operand → Type 0
+  OperandOk c a = ListAt (point_of c) (operand_regs a)
+
+  -- an operand of some row of the function, which need not stand here
+  abbrev pub OperandIn : Cx S O C → Operand → Type 0
+  OperandIn c a = Below (source c).nregs (operand_regs a)
+
+  abbrev pub AddrIn : Cx S O C → Addr → Type 0
+  AddrIn c a = Below (source c).nregs (addr_regs a)
+
+  abbrev pub ReadOk : Cx S O C → MidReg → Type 0
+  ReadOk c r = ListAt (point_of c) [ r.id ]
+
+  abbrev pub AddrOk : Cx S O C → Addr → Type 0
+  AddrOk c a = ListAt (point_of c) (addr_regs a)
+
+  abbrev pub TestOk : Cx S O C → Test → Type 0
+  TestOk c t = ListAt (point_of c) (test_regs t)
+
+  -- nothing went wrong so far
+  abbrev pub Fine : Cx S O C → Type 0
+  Fine c = ((out c).full ≡ false) × (c.outcome ≡ Outcome.Ok) × ((tables c).full ≡ false)
+
+-- no row of the table of seen registers names the block or a later one
+abbrev pub seen_below : Seen → ℕ → Type 0
+seen_below Seen.Never b = Unit {0}
+seen_below (Seen.In k live) b = k.id < b
+
+abbrev pub TablesSeen : Tables → ℕ → ℕ → Type 0
+TablesSeen t n b = (r : ℕ) → r < n → seen_below (get_or t.seen r Seen.Never) b
+
+mod _ {S O C : Type 0} where
+  abbrev pub SeenBefore : Cx S O C → ℕ → Type 0
+  SeenBefore c b = TablesSeen (tables c) (source c).nregs b
+
+  -- The references that a Cx holds keep their last values, so that the caller who lent them reads what
+  -- they hold at the end.
+  abbrev pub Names : Cx S O C → Cx S O C → Type 0
+  Names c c' = (c'.out.new ≡ c.out.new) × (c'.s.new ≡ c.s.new)
+
+pub names_∙ : {A B : Type 0} {x y z : A} {x' y' z' : B}
+    → (z ≡ y) × (z' ≡ y')
+    → (y ≡ x) × (y' ≡ x')
+    → (z ≡ x) × (z' ≡ x')
+names_∙ p q = (p.0 ∙ q.0, p.1 ∙ q.1)
+
+mod _ {S O C : Type 0} where
+  -- the frame and the point in the block stay
+  pub record SameFrame (c c' : Cx S O C) : Type 0 where
+    pub same_source : source c' ≡ source c
+    pub same_block : c'.block ≡ c.block
+    pub same_first : c'.first ≡ c.first
+    pub same_at : c'.at ≡ c.at
+    pub same_kept : c'.kept ≡ c.kept
+    pub same_names : Names c c'
+    pub same_id : (out c').id ≡ (out c).id
+    pub cases_grew : (out c).ncases ≤ (out c').ncases
+    pub rows_grew : (out c).ninsts ≤ (out c').ninsts
+    pub same_blocks : (out c').blocks ≡ (out c).blocks
+    pub same_flow : (tables c').flow ≡ (tables c).flow
+    pub same_graph : (tables c').graph ≡ (tables c).graph
+    pub seen_stay : SeenBefore c (block_of c + 1) → SeenBefore c' (block_of c + 1)
+    pub same_point : point_of c' ≡ point_of c
+
+  -- c' is c with code after out's rows, and with more noted
+  pub record Emitted (c c' : Cx S O C) (code : List (Inst O)) : Type 0 where
+    pub rows : Appended (out c) (out c') code
+    pub same_live : (r : ℕ) → live_of c' r ≡ live_of c r
+    pub noted_more :
+        (r : ℕ) → Passes (is_one_of (noted_of c) r) → Passes (is_one_of (noted_of c') r)
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- a function of the pass kept Ready, and what it emitted
+  abbrev pub Did : Cx S O C → Cx S O C → List (Inst O) → Type 0
+  Did c c' code = Ready χ c' × SameFrame c c' × (Fine c' → Fine c × Emitted c c' code)
+
+mod _ {S O C : Type 0} where
+  -- a refusal stays
+  abbrev pub Refused : Cx S O C → Type 0
+  Refused c = ¬ (Fine c)
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- the frame's choice, as far as it is known
+  abbrev pub choice_now : Cx S O C → Choice χ
+  choice_now c = choice_of (frame_of χ c) (λ q. false) []
+
+mod _ {S O C : Type 0} where
+  -- what is live after the line i, which live::kill_writes has taken out of live_of c before the
+  -- line's code runs
+  abbrev pub after_of : Cx S O C → MidInst → Live
+  after_of c i r = live_of c r || is_one_of (line_writes (Mid.plain i)) r
+
+mod _ {S O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- the line i, selected as what c' has emitted after c
+  abbrev pub LineSelected : Cx S O C → Cx S O C → MidInst → Type 0
+  LineSelected c c' i =
+      Ready χ c'
+      × SameFrame c c'
+      × (Fine c'
+          → Fine c
+            × (code : List (Inst O)) × Emitted c c' code
+            × ((π : ℕ → Places)
+                → Selects π (graph_of c) (frame_of χ c) (block_of c) (row_of c) (out c') (past_of c)
+                    (reading_of c') i code (after_of c i)))
+
+  -- the lines i and j, selected together, once live::kill_writes has taken what both write
+  -- out of live_of c
+  abbrev pub PairSelected : Cx S O C → Cx S O C → MidInst → MidInst → Type 0
+  PairSelected c c' i j =
+      Ready χ c'
+      × SameFrame c c'
+      × (Fine c'
+          → Fine c
+            × (code : List (Inst O)) × Emitted c c' code
+            × ((π : ℕ → Places)
+                → SelectsBoth π (graph_of c) (frame_of χ c) (block_of c) (row_of c) (out c')
+                    (past_of c) (reading_of c') i j code
+                    λ r. after_of c i r || is_one_of (line_writes (Mid.plain j)) r))
+
+mod _ {S O C : Type 0} where
+  -- ---- looking back
+  -- the lines of the block in hand from row from up to row to, the latest first
+  abbrev pub lines_between : Cx S O C → ℕ → ℕ → List Mid.Line
+  lines_between c from to = between (code_of c).0 (from - c.first) (to - c.first)
+
+abbrev inst_keeps_memory : MidInst → Type 0
+inst_keeps_memory (MidInst.Store w a v) = ⊥
+inst_keeps_memory (MidInst.Copy d a n k) = ⊥
+inst_keeps_memory (MidInst.Bulk d a n k) = ⊥
+inst_keeps_memory (MidInst.Call g args results) = ⊥
+inst_keeps_memory MidInst.Nop = Unit {0}
+inst_keeps_memory (MidInst.Move d a) = Unit {0}
+inst_keeps_memory (MidInst.Bin o s d a b) = Unit {0}
+inst_keeps_memory (MidInst.Div o s d a b) = Unit {0}
+inst_keeps_memory (MidInst.Un o s d a) = Unit {0}
+inst_keeps_memory (MidInst.Zext w d a) = Unit {0}
+inst_keeps_memory (MidInst.Sext w s d a) = Unit {0}
+inst_keeps_memory (MidInst.AssumeFits w d a) = Unit {0}
+inst_keeps_memory (MidInst.AssumeIs d a w) = Unit {0}
+inst_keeps_memory (MidInst.Set t d) = Unit {0}
+inst_keeps_memory (MidInst.Select t d a b) = Unit {0}
+inst_keeps_memory (MidInst.Lea d a) = Unit {0}
+inst_keeps_memory (MidInst.Load w d a) = Unit {0}
+inst_keeps_memory (MidInst.FloatBin o f d a b) = Unit {0}
+inst_keeps_memory (MidInst.Three o d a b f) = Unit {0}
+inst_keeps_memory (MidInst.Block o hi d a b f) = Unit {0}
+inst_keeps_memory (MidInst.Lanes o f d a b) = Unit {0}
+inst_keeps_memory (MidInst.Address d f) = Unit {0}
+inst_keeps_memory (MidInst.FloatNeg f d a) = Unit {0}
+inst_keeps_memory (MidInst.IntToFloat f s d a) = Unit {0}
+inst_keeps_memory (MidInst.FloatToInt f s d a) = Unit {0}
+inst_keeps_memory (MidInst.FloatToFloat f d a) = Unit {0}
+inst_keeps_memory (MidInst.Havoc d) = Unit {0}
+
+abbrev pub WritesNoMemory : Mid.Line → Type 0
+WritesNoMemory (Mid.plain i) = inst_keeps_memory i
+WritesNoMemory (Mid.call g args results) = ⊥
+
+-- no row from from up to to writes memory
+abbrev pub RowsKeepMemory : MidFunc → ℕ → ℕ → Type 0
+RowsKeepMemory f from to =
+    (row : ℕ)
+    → from ≤ row
+    → row < to
+    → WritesNoMemory (Mid.line_of f (get_or f.insts row MidInst.Nop))
+
+mod _ {S O C : Type 0} where
+  -- what defs::unchanged_since answers: nothing writes r from row from to the line in hand
+  abbrev pub Stood : Cx S O C → ℕ → ℕ → Type 0
+  Stood c r from = NoneWrites r (lines_between c from c.at)
+
+  abbrev pub AddrStood : Cx S O C → Addr → ℕ → Type 0
+  AddrStood c a from = (r : ℕ) → Passes (is_one_of (addr_regs a) r) → Stood c r from
+
+  abbrev pub OperandStood : Cx S O C → Operand → ℕ → Type 0
+  OperandStood c a from = (r : ℕ) → Passes (is_one_of (operand_regs a) r) → Stood c r from
+
+  -- what sole_def answers: nothing, or the last line before point to write r
+  abbrev pub Defined : Cx S O C → ℕ → ℕ → Found → Type 0
+  Defined c r point Found.Unseen = Unit {0}
+  Defined c r point (Found.Def i at) =
+      (c.first ≤ at)
+      × (at < point)
+      × (get_elem? (source c).insts at ≡ some i)
+      × Passes (is_one_of (line_writes (Mid.line_of (source c) i)) r)
+      × NoneWrites r (lines_between c (at + 1) point)
+
+  -- ---- what a line writes, and the running set
+  abbrev pub row_line : Cx S O C → ℕ → Mid.Line
+  row_line c row = Mid.line_of (source c) (get_or (source c).insts row MidInst.Nop)
+
+  abbrev pub line_here : Cx S O C → Mid.Line
+  line_here c = row_line c c.at
+
+  abbrev pub written_of : Cx S O C → List ℕ
+  written_of c = line_writes (line_here c)
+
+  -- whether anything later reads what the line in hand writes
+  abbrev pub any_live : Cx S O C → List ℕ → Bool
+  any_live c [] = false
+  any_live c (r ∷ rs) = live_of c r || any_live c rs
+
+  abbrev pub needed : Cx S O C → Bool
+  needed c = any_live c (written_of c)
+
+  -- only the running set changed
+  pub record Kept (c c' : Cx S O C) : Type 0 where
+    pub seen_stay : SeenBefore c (block_of c + 1) → SeenBefore c' (block_of c + 1)
+    pub same_source : source c' ≡ source c
+    pub same_out : out c' ≡ out c
+    pub same_block : c'.block ≡ c.block
+    pub same_first : c'.first ≡ c.first
+    pub same_at : c'.at ≡ c.at
+    pub same_kept : c'.kept ≡ c.kept
+    pub same_names : Names c c'
+    pub same_outcome : c'.outcome ≡ c.outcome
+    pub same_flow : (tables c').flow ≡ (tables c).flow
+    pub same_graph : (tables c').graph ≡ (tables c).graph
+    pub same_noted : noted_of c' ≡ noted_of c
+    pub same_nreads : (tables c').nreads ≡ (tables c).nreads
+    pub same_full : (tables c').full ≡ (tables c).full
+
+-- ---- the tables alone
+-- what live::is_live answers of a block
+abbrev pub live_in : Tables → ℕ → Live
+live_in t b r = seen_live (get_or t.seen r Seen.Never) b (at_exit t.flow t.graph b r)
+
+abbrev pub noted_in : Tables → List ℕ
+noted_in t = map (λ r. r.id) (take t.nreads t.reads)
+
+-- t' is t but for what was noted, and the list
+pub record OnlyNoted (t t' : Tables) (r : ℕ) : Type 0 where
+  pub flow : t'.flow ≡ t.flow
+  pub kept_full : t'.full ≡ false → t.full ≡ false
+  pub list : t'.list ≡ t.list
+  pub graph : t'.graph ≡ t.graph
+  pub seen : t'.seen ≡ t.seen
+  pub more : (q : ℕ) → Passes (is_one_of (noted_in t) q) → Passes (is_one_of (noted_in t') q)
+  pub fewer :
+      (q : ℕ) → Passes (is_one_of (noted_in t') q) → Passes (is_one_of (noted_in t) q) ⊎ (q ≡ r)
+
+-- t' is t but for the list of registers in hand
+pub record OnlyList (t t' : Tables) : Type 0 where
+  pub flow : t'.flow ≡ t.flow
+  pub full : t'.full ≡ t.full
+  pub graph : t'.graph ≡ t.graph
+  pub seen : t'.seen ≡ t.seen
+  pub nreads : t'.nreads ≡ t.nreads
+  pub reads : t'.reads ≡ t.reads
+
+-- t' is t with what is known of r in block b
+pub record Marked (t t' : Tables) (b r : ℕ) (live : Bool) : Type 0 where
+  pub flow : t'.flow ≡ t.flow
+  pub full : t'.full ≡ t.full
+  pub list : t'.list ≡ t.list
+  pub graph : t'.graph ≡ t.graph
+  pub nreads : t'.nreads ≡ t.nreads
+  pub reads : t'.reads ≡ t.reads
+  pub here : live_in t' b r ≡ live
+  pub row : get_or t'.seen r Seen.Never ≡ Seen.In record { id = b } live
+  pub others : (q : ℕ) → q ≢ r → get_or t'.seen q Seen.Never ≡ get_or t.seen q Seen.Never

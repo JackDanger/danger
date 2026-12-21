@@ -1,0 +1,520 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a pass of `mark` begins, and what its last one has chosen.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.specializer_passes.specs.Compacts use
+    IsAtHand, IsStep, Liveness, Plan, Suits, is_kept, is_storage, rank
+from Rattle.specializer_passes.specs.Lemmas.Marking.Stable use aims, differs, ends_inside
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases, rank_skips
+from Rattle.specializer_passes.specs.Marking use
+    Always, Holds, IsChosen, IsEmpty, IsMarkable, IsOutermost, IsUnread, IsUsed, Marking, Reads,
+    State, Stays, Step, ends_switch, is_fault, plan_of, row
+from Rattle.specializer_passes.specs.Nested use IsEnd, c_at, is_final, op_at, start_for
+from Rattle.specializer_passes.specs.Orderly use IsEarlier
+from Rattle.specializer_rules.specs.Building use can_be_read, has_list, is_target
+from Rattle.specializer_rules.specs.Source use closes
+from RattleSpecializer.Code use Instruction, Listing, Op, Store, blank, reads_a, reads_b
+from native.Bool use eqb, ltb
+from native.List use get_or-eq_default, length
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev is_get : Op → Bool
+is_get Op.get = true
+is_get _ = false
+
+abbrev ends_loop : Op → Bool
+ends_loop Op.end_loop = true
+ends_loop _ = false
+
+as_get : (kind : Op) → is_get kind ≡ true → kind ≡ Op.get
+as_get Op.get _ = refl
+as_get _ never = absurd (false≢true never)
+
+as_end : (kind : Op) → ends_loop kind ≡ true → kind ≡ Op.end_loop
+as_end Op.end_loop _ = refl
+as_end _ never = absurd (false≢true never)
+
+as_end_switch : (kind : Op) → ends_switch kind ≡ true → kind ≡ Op.end_switch
+as_end_switch Op.end_switch _ = refl
+as_end_switch _ never = absurd (false≢true never)
+
+no_fault : (kind : Op) → ¬ (kind ≡ Op.unreachable) → is_fault kind ≡ false
+no_fault Op.unreachable other = absurd (other refl)
+no_fault _ _ = refl
+
+same_rank : (test : ℕ → Bool) (low high : ℕ)
+    → low ≤ high
+    → ((it : ℕ) → low ≤ it → it < high → test it ≡ false)
+    → rank test high ≡ rank test low
+same_rank test low zero order _ = let same : 0 ≡ low = omega order in ap (rank test) same
+same_rank test low (suc high) order none_pass =
+    by_cases (ltb high low)
+      (λ p. let same : suc high ≡ low = grind_qf only (p, order) in ap (rank test) same)
+      λ p.
+        rank_skips test high (none_pass high (grind_qf only p) omega)
+        ∙ same_rank test low high (grind_qf only p) λ it q r. none_pass it q (omega r)
+
+mod _ (listing : Listing) where
+  abbrev encloses : (end position : ℕ) → Bool
+  encloses end position =
+      ends_loop (op_at listing end) && (ltb (c_at listing end) position && ltb position (suc end))
+
+  -- The start of the outermost loop around the position that ends before `count`.
+  abbrev level : (count position : ℕ) → ℕ
+  level zero position = position
+  level (suc end) position =
+      cond (encloses end position && ltb (c_at listing end) (level end position)) (c_at listing end)
+        (level end position)
+
+  level_is_early : (count position : ℕ) → level count position ≤ position
+  level_is_early zero _ = omega
+  level_is_early (suc end) position = grind_qf only (level_is_early end position)
+
+  level_is_least : (count position end : ℕ)
+      → end < count
+      → encloses end position ≡ true
+      → level count position ≤ c_at listing end
+  level_is_least zero _ _ never _ = absurd (omega never)
+  level_is_least (suc last) position end inside is =
+      by_cases (ltb end last)
+        (λ p. grind_qf only (level_is_least last position end (grind_qf only p) is))
+        λ p.
+          let same : end ≡ last = grind_qf only (p, inside) in
+          let own : encloses last position ≡ true = rw same at is in rw (same, own) grind_qf
+
+  level_is : (count position : ℕ)
+      → (level count position ≡ position)
+        ⊎ ((end : ℕ) × end < count
+            × (encloses end position ≡ true)
+            × (level count position ≡ c_at listing end))
+  level_is zero _ = inl refl
+  level_is (suc last) position =
+      by_cases (encloses last position && ltb (c_at listing last) (level last position))
+        (λ p. inr (last, omega, grind_qf only p, rw p))
+        λ p. elim (level_is last position) [
+          | inl q ↦ inl (rw p q)
+          | inr (end, inside, is, q) ↦ inr (end, omega inside, is, rw p q)
+        ]
+
+  mod _ (used : ℕ → Bool) (number from : ℕ) where
+    abbrev reads_at : (position : ℕ) → Bool
+    reads_at position =
+        ltb from (suc position)
+        && (used position
+            && (is_get (op_at listing position) && eqb (c_at listing position) number))
+
+    abbrev is_read_from : (count : ℕ) → Bool
+    is_read_from zero = false
+    is_read_from (suc last) = reads_at last || is_read_from last
+
+    found_read : (count : ℕ)
+        → is_read_from count ≡ true
+        → (position : ℕ) × position < count × (reads_at position ≡ true)
+    found_read zero never = absurd (false≢true never)
+    found_read (suc last) is =
+        by_cases (reads_at last) (λ p. (last, omega, p))
+          λ p.
+            let (position, inside, q) = found_read last (rw p at is) in (position, omega inside, q)
+
+    finds_read : (count position : ℕ)
+        → position < count
+        → reads_at position ≡ true
+        → is_read_from count ≡ true
+    finds_read zero _ never _ = absurd (omega never)
+    finds_read (suc last) position inside is =
+        by_cases (ltb position last)
+          (λ p. grind_qf only (finds_read last position (grind_qf only p) is))
+          λ p.
+            let same : position ≡ last = grind_qf only (p, inside) in
+            let own : reads_at last ≡ true = rw same at is in rw own
+
+mod _ (store : Store) (listing : Listing) (floor count : ℕ)
+    (shape : IsMarkable store listing floor count) (it : State) where
+  abbrev op : ℕ → Op
+  op = op_at listing
+
+  abbrev c : ℕ → ℕ
+  c = c_at listing
+
+  abbrev size : ℕ
+  size = length listing
+
+  is_inside :
+      (position : ℕ) {kind : Op} → op position ≡ kind → ¬ (kind ≡ Op.nothing) → position < size
+  is_inside position is real =
+      by_cases (ltb position size) (λ p. grind_qf only p)
+        λ p.
+          let past = get_or-eq_default listing blank {n = position} (grind_qf only p) in
+          absurd (real (sym is ∙ ap (λ (i : Instruction). i.op) past))
+
+  end_is_inside : (start end : ℕ) → IsEnd listing start end → end < size
+  end_is_inside _ end closed = is_inside end refl λ p. false≢true (ap is_final (sym p) ∙ closed.0)
+
+  pub begins :
+      Always store listing it count
+      → (it.next ≡ none) × (it.loop ≡ none)
+      → Marking store listing it count size
+  begins always fresh = record {
+    nexts = λ _. none;
+    is_inside = omega;
+    always = always;
+    last = refl;
+    settled = λ _ p q. absurd (omega (p, q));
+    current = inl (fresh.0, λ target p. absurd (none-ne-some target (sym fresh.0 ∙ p)));
+    aims = λ start end _ p closed. absurd (omega (p, end_is_inside start end closed));
+    stores = λ site p is. absurd (omega (p, is_inside site is λ q. cc only q));
+    clean =
+        λ start end (_, closed, _, lasts). absurd (omega (lasts, end_is_inside start end closed));
+    loops =
+        subst (IsOutermost store listing it size) (sym fresh.1)
+          λ start end (_, closed, _, lasts). omega (lasts, end_is_inside start end closed);
+    sets = λ site p is. absurd (omega (p, is_inside site is λ q. cc only q));
+  }
+
+  mod _ (done : Marking store listing it count 0) (has_stores : it.lacks_store ≡ false) where
+    abbrev plan : Plan
+    plan = plan_of listing it done.nexts
+
+    abbrev kept : ℕ → Bool
+    kept = is_kept store listing plan
+
+    same_use : (here : ℕ) → ¬ (op here ≡ Op.unreachable) → plan.is_used here ≡ it.used here
+    same_use here other = rw (no_fault (op here) other) grind_qf
+
+    use_as : (here : ℕ) {kind : Op}
+        → op here ≡ kind
+        → is_fault kind ≡ false
+        → plan.is_used here ≡ it.used here
+    use_as here is other = same_use here λ p. true≢false (ap is_fault (sym p ∙ is) ∙ other)
+
+    less_use : (here : ℕ) → it.used here ≡ false → plan.is_used here ≡ false
+    less_use _ unused = rw unused
+
+    holds : (here : ℕ) {kind : Op}
+        → op here ≡ kind
+        → ¬ (kind ≡ Op.nothing)
+        → Holds store listing it done.nexts here kind
+    holds here is real =
+        subst (Holds store listing it done.nexts here) is
+          (done.settled here omega (is_inside here is real))
+
+    emptied : (start end : ℕ)
+        → op start ≡ Op.switch
+        → IsEnd listing start end
+        → it.used start ≡ false
+        → IsEmpty store listing it done.nexts start end (suc start)
+    emptied start end is closed unused = (rw unused at (holds start is λ p. cc only p)).2 end closed
+
+    start_kind :
+        (kind : Op) → (closes (start_for kind) ≡ false) × (is_fault (start_for kind) ≡ false)
+    start_kind Op.end_storage = (refl, refl)
+    start_kind Op.end_block = (refl, refl)
+    start_kind Op.end_loop = (refl, refl)
+    start_kind _ = (refl, refl)
+
+    mod _ (start end : ℕ) (is : op start ≡ Op.switch) (closed : IsEnd listing start end)
+        (unused : it.used start ≡ false) where
+      start_goes : (here : ℕ)
+          → closes (op here) ≡ true
+          → start < here × here ≤ end
+          → is_storage (op (c here)) || it.used (c here) ≡ false
+      start_goes here shut range =
+          let own : c here ≡ start → is_storage (op (c here)) || it.used (c here) ≡ false =
+            λ same. rw (same, is, unused) in
+          let (early, kind) = shape.nested.starts here shut in
+          by_cases (ltb here end)
+            (λ p. elim (shape.nested.inside here start end shut closed (range.0, grind_qf only p)) [
+              | inl later ↦
+                  elim ((emptied start end is closed unused).idle (c here) later
+                    (omega (early, range.1)) (ap closes kind ∙ (start_kind (op here)).0)) [
+                      | inl dead ↦ absurd (true≢false
+                            (ap is_fault (sym dead.0 ∙ kind) ∙ (start_kind (op here)).1))
+                      | inr idle ↦ idle
+                    ]
+              | inr same ↦ own (sym same.0)
+            ])
+            λ p. let same : here ≡ end = grind_qf only (p, range.1) in own (ap c same ∙ closed.1)
+
+      nothing_kept : (here : ℕ) → start ≤ here → here < end → kept here ≡ false
+      nothing_kept here low high =
+          by_cases (closes (op here))
+            (λ shut.
+              let late : start < here =
+                by_cases (ltb start here) (λ p. grind_qf only p)
+                  λ p.
+                    let same : here ≡ start = grind_qf only (p, low) in
+                    absurd (true≢false (sym shut ∙ ap closes (ap op same ∙ is))) in
+              let goes = start_goes here shut (late, omega high) in rw shut (grind_qf only goes))
+            λ plain. rw plain (
+              by_cases (ltb start here)
+                (λ p.
+                  elim ((emptied start end is closed unused).idle here (grind_qf only p) high
+                    plain) [
+                      | inl dead ↦
+                          let goes = start_goes (suc here) (ap closes dead.1) (omega low, high) in
+                          let other : it.used (c (suc here)) ≡ false = grind_qf only goes in
+                          rw (dead.0, dead.1, other) grind_qf
+                      | inr idle ↦ grind_qf only idle
+                    ])
+                λ p. let same : here ≡ start = grind_qf only (p, low) in rw (same, is, unused))
+
+    steps_so : (here : ℕ) {kind : Op}
+        → op here ≡ kind
+        → is_fault kind ≡ false
+        → Step store listing it done.nexts here
+        → IsStep store listing plan here
+    steps_so here is other step =
+        rw (use_as here is other)
+          (by_cases (it.used here) (λ p. rw p (rw p at step).0) λ p. rw p (rw p at step))
+
+    stays_so : (here : ℕ) {kind : Op}
+        → op here ≡ kind
+        → is_fault kind ≡ false
+        → Stays store listing it done.nexts here
+        → (plan.is_used here ≡ true) × (done.nexts here ≡ none)
+    stays_so here is other stays = (use_as here is other ∙ stays.0, stays.1)
+
+    closer_start :
+        (here : ℕ) {kind : Op} → op here ≡ kind → closes kind ≡ true → op (c here) ≡ start_for kind
+    closer_start here is shut = (shape.nested.starts here (ap closes is ∙ shut)).1 ∙ ap start_for is
+
+    suits : (here : ℕ) (kind : Op)
+        → op here ≡ kind
+        → Holds store listing it done.nexts here kind
+        → Suits store listing plan here (row store listing here) kind
+    suits here Op.get is (step, _) = steps_so here is refl step
+    suits here Op.set is step = (steps_so here is refl step,
+        rw (use_as here is refl)
+          (by_cases (it.used here) (λ p. rw p (done.always.sets here is p)) λ p. rw p tt))
+    suits here Op.store is step = (steps_so here is refl step,
+        rw (use_as here is refl) (
+          by_cases (it.used here) (λ p. rw p tt)
+            λ p.
+              let (small, kind, why) = done.stores here omega is p in
+              rw p (small, kind,
+                elim why [
+                  | inl lacks ↦ absurd (true≢false (sym lacks ∙ has_stores))
+                  | inr noted ↦ less_use _ (noted.1 omega)
+                ])))
+    suits here Op.other is (step, removable) = (steps_so here is refl step,
+        rw (use_as here is refl) (by_cases (it.used here) (λ p. rw p tt) λ p. rw p (removable p)))
+    suits here Op.call is stays = stays_so here is refl stays
+    suits here Op.return is stays = stays_so here is refl stays
+    suits here (Op.abort _) is stays = stays_so here is refl stays
+    suits here Op.loop is stays = stays_so here is refl stays
+    suits here Op.unreachable is (used, nowhere, _) = (nowhere,
+        by_cases (plan.is_used here) (λ p. rw p tt)
+          λ p.
+            let dead : ends_switch (op (suc here)) && not (it.used (c (suc here))) ≡ true =
+              grind_qf only (p, used, ap is_fault is) in
+            rw p (as_end_switch _ (grind_qf only dead), less_use _ (grind_qf only dead)))
+    suits _ Op.storage _ nowhere = nowhere
+    suits here Op.exit is (goes, lands) = (goes,
+        rw (use_as here is refl) (
+          by_cases (it.used here)
+            (λ p.
+              let (target, leads, _, kind, used) = rw p at lands in
+              rw p (target, leads,
+                same_use target (λ q. false≢true (ap is_target (sym q) ∙ kind)) ∙ used))
+            λ p. rw p (rw p at lands)))
+    suits _ Op.block _ found = found
+    suits here Op.switch is found = rw (use_as here is refl) (
+        by_cases (it.used here) (λ p. rw p (rw p at found).0)
+          λ p. let it = rw p at found in rw p (it.0, it.1))
+    suits _ Op.end_storage _ found = found
+    suits _ Op.end_block _ found = found
+    suits _ Op.end_loop _ found = found
+    suits here Op.case is found =
+        let kind = closer_start here is refl in
+        let (end, closed, _) = shape.nested.cases here is in
+        (found,
+          rw (use_as (c here) kind refl) (
+            by_cases (it.used (c here)) (λ p. rw p tt)
+              λ p. rw p (
+                (emptied _ end kind closed p).arms here (shape.nested.starts here (ap closes is)).0
+                  (is, refl))))
+    suits here Op.end_switch is (goes, leads) =
+        let kind = closer_start here is refl in
+        (goes, leads,
+          rw (use_as (c here) kind refl) (
+            by_cases (it.used (c here)) (λ p. rw p tt)
+              λ p. rw p (
+                same_rank kept (c here) here (omega (shape.nested.starts here (ap closes is)).0)
+                  (nothing_kept (c here) here kind (ap is_final is, refl) p))))
+    suits here _ is step = steps_so here is refl step
+
+    reads_of : (here : ℕ) (kind : Op)
+        → op here ≡ kind
+        → (reads_a kind ≡ true) ⊎ (has_list kind ≡ true)
+        → it.used here ≡ true
+        → Holds store listing it done.nexts here kind
+        → Reads store listing it here
+    reads_of _ Op.get _ _ used found = (rw used at found.0).1
+    reads_of _ Op.other _ _ used found = (rw used at found.0).1
+    reads_of _ Op.call _ _ _ found = found.2
+    reads_of _ Op.return _ _ _ found = found.2
+    reads_of _ (Op.abort _) _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.loop _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.unreachable _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.storage _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.exit _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.block _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.end_storage _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.end_block _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.end_loop _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.case _ never _ _ = absurd (grind_qf only never)
+    reads_of _ Op.end_switch _ never _ _ = absurd (grind_qf only never)
+    reads_of _ _ _ _ used found = (rw used at found).1
+
+    reading_is_plain : (kind : Op)
+        → (reads_a kind ≡ true) ⊎ (has_list kind ≡ true)
+        → (closes kind ≡ false) × (is_storage kind ≡ false) × (is_fault kind ≡ false)
+    reading_is_plain Op.unreachable never = absurd (grind_qf only never)
+    reading_is_plain Op.storage never = absurd (grind_qf only never)
+    reading_is_plain Op.end_storage never = absurd (grind_qf only never)
+    reading_is_plain Op.end_block never = absurd (grind_qf only never)
+    reading_is_plain Op.end_loop never = absurd (grind_qf only never)
+    reading_is_plain Op.case never = absurd (grind_qf only never)
+    reading_is_plain Op.end_switch never = absurd (grind_qf only never)
+    reading_is_plain _ _ = (refl, refl, refl)
+
+    reads : (here : ℕ)
+        → here < size × (kept here ≡ true)
+        → (reads_a (op here) ≡ true) ⊎ (has_list (op here) ≡ true)
+        → Reads store listing it here
+    reads here (inside, stays) reading =
+        let (plain, other, safe) = reading_is_plain (op here) reading in
+        let used : plan.is_used here ≡ true = rw other at (rw plain at stays) in
+        reads_of here (op here) refl reading (sym (use_as here refl safe) ∙ used)
+          (done.settled here omega inside)
+
+    at_hand : (here value : ℕ)
+        → IsEarlier store listing here value
+        → IsUsed store listing it value
+        → IsAtHand store listing plan here value
+    at_hand _ value earlier used small = ((earlier small).0,
+        same_use value (differs can_be_read _ Op.unreachable (earlier small).1 refl) ∙ used small)
+
+    second_too : (kind : Op) → reads_b kind ≡ true → reads_a kind ≡ true
+    second_too (Op.binary _) _ = refl
+    second_too Op.with_addr _ = refl
+    second_too Op.element _ = refl
+    second_too Op.further _ = refl
+    second_too Op.store _ = refl
+    second_too _ never = absurd (false≢true never)
+
+    abbrev is_live : (position number : ℕ) → Bool
+    is_live position number = is_read_from listing it.used number (level listing size position) size
+
+    live_from : (number low high : ℕ)
+        → low ≤ high
+        → is_read_from listing it.used number high size ≡ true
+        → is_read_from listing it.used number low size ≡ true
+    live_from number low high order live =
+        let (position, inside, p) = found_read listing it.used number high size live in
+        finds_read listing it.used number low size position inside (grind_qf only (p, order))
+
+    as_loop : (end position : ℕ)
+        → encloses listing end position ≡ true
+        → (op end ≡ Op.end_loop) × c end < position × position ≤ end
+    as_loop end _ is = (as_end (op end) (grind_qf only is), grind_qf only is, grind_qf only is)
+
+    liveness : Liveness store listing plan
+    liveness = record {
+      is_live = is_live;
+      is_read = λ here number live.
+          let (position, _, p) = found_read listing it.used number _ size live in
+          let is = as_get (op position) (grind_qf only p) in
+          let same : c position ≡ number = grind_qf only p in
+          ap it.read (sym same) ∙ (holds position is λ q. cc only q).1 (grind_qf only p);
+      before = λ here number. live_from number _ _ (elim (level_is listing size (suc here)) [
+        | inl p ↦ omega (p, level_is_early listing size here)
+        | inr (end, inside, is, p) ↦
+            by_cases (ltb (c end) here)
+              (λ q. omega (p, level_is_least listing size here end inside (grind_qf only (is, q))))
+              λ q. grind_qf only (p, q, level_is_early listing size here)
+      ]);
+      gets = λ here is used.
+          finds_read listing it.used (c here) _ size here (is_inside here is λ p. cc only p) (
+            grind_qf only
+              (level_is_early listing size here, sym (use_as here is refl) ∙ used, ap is_get is));
+      sets = λ here is unused.
+          by_cases (is_live (suc here) (c here))
+            (λ live.
+              let dead = done.sets here omega is (sym (use_as here is refl) ∙ unused) in
+              let (position, _, p) = found_read listing it.used (c here) _ size live in
+              let never =
+                λ (from : ℕ) (unread : IsUnread store listing it (c here) from)
+                    (low : from ≤ position).
+                  unread position low (as_get (op position) (grind_qf only p)) (grind_qf only p)
+                    (grind_qf only p) in
+              absurd (elim (level_is listing size (suc here)) [
+                | inl q ↦ never here dead.later (grind_qf only (p, q))
+                | inr (end, _, around, q) ↦ elim dead.around [
+                  | inl (within, _) ↦
+                      omega (subst (IsOutermost store listing it 0) within.1 done.loops).0.2
+                  | inr (_, each) ↦
+                      let (kind, begun, lasts) = as_loop end (suc here) around in
+                      let start = closer_start end kind refl in
+                      let differ : ¬ (c end ≡ here) =
+                        λ same. cc only (is, sym (ap op same) ∙ start) in
+                      never (c end)
+                        (each (c end) end (start, (ap is_final kind, refl),
+                          grind_qf only (begun, differ), omega lasts)).1
+                        (grind_qf only (p, q))
+                ]
+              ]))
+            λ p. p;
+      loops = λ here number is.
+          let early = (shape.nested.starts here (ap closes is)).0 in
+          let inside = is_inside here is λ p. cc only p in
+          let own =
+            level_is_least listing size here here inside (grind_qf only (early, ap ends_loop is)) in
+          live_from number _ _ (elim (level_is listing size (suc (c here))) [
+            | inl p ↦ omega (p, own)
+            | inr (end, within, around, p) ↦
+                by_cases (ltb (c end) (c here))
+                  (λ q.
+                    let (kind, _, lasts) = as_loop end (suc (c here)) around in
+                    let nested =
+                      ends_inside shape.nested (c end) end (c here) here (ap is_final kind, refl)
+                        (ap is_final is, refl) (grind_qf only q, lasts) in
+                    omega (p,
+                      level_is_least listing size here end within
+                        (grind_qf only (q, early, nested, ap ends_loop kind))))
+                  λ q. grind_qf only (p, q, own)
+          ]);
+    }
+
+    pub is_chosen : IsChosen store listing count (plan_of listing it done.nexts)
+    is_chosen = record {
+      suits = λ here inside. suits here (op here) refl (done.settled here omega inside);
+      ends_unused = λ here shut.
+          by_cases (it.used here)
+            (λ p. absurd (true≢false (sym shut ∙ (done.always.real here p).0))) (less_use here);
+      is_real = λ here inside stays nothing.
+          let used : it.used here ≡ true = grind_qf only (rw nothing at (rw nothing at stays)) in
+          (done.always.real here used).1 inside nothing;
+      first = λ here stays p.
+          at_hand here _ (shape.orderly.first here p) ((reads here stays (inl p)).first p);
+      second = λ here stays p.
+          at_hand here _ (shape.orderly.second here p)
+            ((reads here stays (inl (second_too _ p))).second p);
+      listed = λ here index stays p q r.
+          at_hand here _ (shape.orderly.listed here index p q r)
+            ((reads here stays (inr p)).listed index p q r);
+      parameters =
+          λ here p. use_as here (shape.parameters here p) refl ∙ done.always.parameters here p;
+      goes_back = λ here (inside, is) used.
+          let lands = (rw is at (done.settled here omega inside)).1 in
+          let (own, found, early, _, _) = rw (sym (use_as here is refl) ∙ used) at lands in
+          (own, found, early);
+      ends_nowhere = done.last;
+      liveness = liveness;
+    }

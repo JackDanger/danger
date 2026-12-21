@@ -1,0 +1,669 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Whole items, and the program.
+//!
+//! Every type implements this trait, by a generic impl where it has parameters:
+//!
+//! ```
+//! trait Sample {
+//!     type Inner: Sample;
+//!
+//!     fn make(seed: u64) -> Self;
+//!     fn show(self);
+//!     fn show_at(&self);
+//!     fn demonstrate(seed: u64);
+//!     fn pass<U: Sample>(self, other: U) -> U;
+//! }
+//! ```
+
+use crate::generator::{Callee, Generator, WORD};
+use crate::program::{Fixed, Program, function_id, impl_id, method_id, type_id};
+use crate::scalars::bits_type;
+use crate::types::{ARRAY_IMPL, Definition, FIRST_NAMED_IMPL, SCALARS, Type, TypeId, UNINIT_IMPL};
+use crate::values::{Root, VARIANT, place};
+use crate::vectors::Count;
+use base::ItemId;
+use mir::BinaryOp::{Add, BitAnd, BitOr, Mul, Ne, Rem};
+use mir::Mode::{Strict, Wrapping};
+use mir::Operand::{Constant, Copy};
+use mir::{
+    Declaration, Entry, Form, Function, Generics, Impl, IntTy, Intrinsic, List, Method, Operand,
+    OrderBuf, Ordering, PackedDeclaration, PackedFunction, Projection, Repr, Rvalue, Statement,
+    Static, SystemCall, Term, ThreadLocal, Ty, TypeDefinition,
+};
+
+pub const MAKE: u32 = 0;
+
+pub const SHOW: u32 = 1;
+
+pub const SHOW_AT: u32 = 2;
+
+pub const DEMONSTRATE: u32 = 3;
+
+pub const PASS: u32 = 4;
+
+pub fn generate(seed: u64) -> Program {
+    let mut generator = Generator::new(seed);
+    generator.fixed_items();
+
+    for _ in 0..2 + generator.random.below(6) {
+        generator.type_definition();
+    }
+    if generator.is_generic {
+        generator.fixed_generic_functions();
+        generator.vector_function();
+        for index in 0..FIRST_NAMED_IMPL + generator.definitions.len() as u32 {
+            generator.sample_impl(index);
+        }
+    }
+    generator.statics();
+    if generator.is_for_o3 {
+        generator.optimizer_statics();
+        generator.recursive_function();
+        generator.identity_functions();
+        generator.escape_function();
+        generator.row_functions();
+        generator.is_quiet = seed % 3 == 0 && !generator.is_dense;
+    }
+    for _ in 0..2 + generator.random.below(5) {
+        generator.function();
+    }
+    generator.overflow();
+    generator.main();
+
+    std::mem::replace(
+        &mut generator.program,
+        Program {
+            functions: Vec::new(),
+            declarations: Vec::new(),
+        },
+    )
+}
+
+impl Generator {
+    /// Starts an item, whose first generic parameters are this many types with their witnesses.
+    pub fn begin_item(&mut self, type_count: u32, generic_count: u32) {
+        self.generic_count = generic_count;
+        self.terms.clear();
+        self.type_terms.clear();
+        self.witness_terms.clear();
+
+        self.open_types.clear();
+        for index in 0..type_count {
+            let parameter = self.intern(Type::Parameter(2 * index));
+            self.open_types.push(parameter);
+        }
+    }
+
+    fn generics(&self) -> Generics<'_> {
+        Generics {
+            parameter_count: self.generic_count,
+            terms: self.terms.as_list(),
+        }
+    }
+
+    pub fn begin_body(&mut self, parameters: &[TypeId], returns: TypeId) {
+        self.locals.clear();
+        self.assigned.clear();
+        for &ty in parameters {
+            let mir_ty = self.ty(ty);
+            let local = self.local(mir_ty);
+            self.assigned.push((local, ty));
+        }
+
+        self.parameter_count = parameters.len();
+        self.assigned_at_entry = parameters.len();
+        self.result = returns;
+        self.labels = 0;
+        self.may_label = false;
+        self.open();
+    }
+
+    pub fn end_body(&mut self, id: ItemId, value: Operand) {
+        self.push(Statement::Return(value));
+        let (body, result) = (self.close(), self.ty(self.result));
+
+        let entry = if self.labels == 0 {
+            Entry::Start
+        } else {
+            let tag = place(Copy(self.parameter_count as u32 - 1), VARIANT, &[]);
+
+            // The last label is missing from the body.
+            Entry::Resume(tag, self.parameter_count as u32, self.labels + 1)
+        };
+
+        let function = PackedFunction::new(&Function {
+            generics: self.generics(),
+            parameters: List::new(&self.locals[..self.parameter_count]),
+            result,
+            variables: List::new(&self.locals[self.parameter_count..]),
+            entry,
+            body: body.as_body(),
+        });
+        self.program.functions.push((id, function));
+    }
+
+    pub fn fixed_items(&mut self) {
+        let (unit, word) = (self.scalar(Ty::Unit), self.scalar(WORD));
+
+        self.begin_item(0, 2);
+        self.define_type(Fixed::Pair.id(), &[vec![Ty::Term(0), Ty::Term(1)]], false);
+
+        self.begin_item(0, 0);
+        self.define_type(Fixed::Never.id(), &[], false);
+
+        let counter = Static {
+            id: Fixed::Counter.id(),
+            terms: List::new(&[]),
+            ty: WORD,
+            initial: mir::Constant::Scalar(WORD, 0),
+            writable: true,
+        };
+        self.program.declarations.push((
+            Fixed::Counter.id(),
+            PackedDeclaration::new(&Declaration::Static(counter)),
+        ));
+        self.program.declarations.push((
+            Fixed::LocalCounter.id(),
+            PackedDeclaration::new(&Declaration::ThreadLocal(ThreadLocal {
+                terms: List::empty(),
+                ty: WORD,
+            })),
+        ));
+
+        self.begin_body(&[word, word], unit);
+        let pair_ty = Ty::Term(self.add_term(Term::FixedArray(WORD, 2)));
+        let pair = self.compute(
+            pair_ty,
+            Rvalue::Construct(pair_ty, 0, List::new(&[Copy(0), Copy(1)])),
+        );
+        let buffer = self.open_storage();
+        self.store(Copy(buffer), pair_ty, pair);
+        self.intrinsic(
+            Ty::Isize,
+            Intrinsic::SystemCall(SystemCall::new(b"write")),
+            &[
+                Constant(Ty::Usize, 1),
+                Copy(buffer),
+                Constant(Ty::Usize, 16),
+            ],
+        );
+        self.close_storage(buffer, pair_ty);
+        self.end_body(Fixed::Print.id(), Constant(Ty::Unit, 0));
+    }
+
+    /// Its one generic parameter is a number of lanes.
+    fn vector_function(&mut self) {
+        let unit = self.scalar(Ty::Unit);
+
+        self.begin_item(0, 1);
+        self.begin_body(&[], unit);
+        for _ in 0..3 {
+            self.vector_statement(Count::Term(0));
+        }
+        self.end_body(Fixed::Vectors.id(), Constant(Ty::Unit, 0));
+    }
+
+    fn fixed_generic_functions(&mut self) {
+        let (unit, pointer) = (self.scalar(Ty::Unit), self.scalar(Ty::RawPointer));
+        let parameter = self.intern(Type::Parameter(0));
+
+        self.begin_item(0, 1);
+        self.begin_body(&[parameter], parameter);
+        self.end_body(Fixed::Identity.id(), Copy(0));
+
+        self.begin_item(1, 2);
+        self.begin_body(&[pointer], unit);
+        self.assigned.clear();
+        let value = self.value(parameter);
+        self.show(value, parameter);
+
+        let counter = Rvalue::ThreadLocalPointer(Fixed::LocalCounter.id());
+        let counter = self.compute(Ty::NonNull, counter);
+        self.add_at(counter);
+        self.intrinsic(
+            Ty::Unit,
+            Intrinsic::AtomicStore(Ordering::AcquireRelease, VARIANT),
+            &[Copy(0), Constant(VARIANT, 1)],
+        );
+        self.intrinsic(Ty::Unit, Intrinsic::Wake, &[Copy(0), Constant(VARIANT, 1)]);
+        self.end_body(Fixed::Worker.id(), Constant(Ty::Unit, 0));
+    }
+
+    fn type_definition(&mut self) {
+        let counts = if self.is_for_o3 && !self.is_generic {
+            [0; 4]
+        } else {
+            [0, 1, 1, 2]
+        };
+        let parameter_count = self.random.pick(&counts);
+        self.begin_item(parameter_count, parameter_count);
+
+        // A type has no witnesses, so its second parameter comes straight after its first.
+        let second = self.intern(Type::Parameter(2));
+        self.type_terms.push((second, 1));
+
+        let variant_count = if self.random.one_in(12) {
+            300
+        } else {
+            self.random.pick(&[1, 1, 1, 2, 2, 2, 3, 4])
+        };
+        let largest = self.random.below(variant_count);
+        let mut definition = Definition {
+            parameter_count,
+            variants: Vec::new(),
+            used: Vec::new(),
+        };
+        let mut variants = Vec::new();
+
+        for variant in 0..variant_count {
+            let is_spare = variant > 2 && variant + 1 < variant_count && variant != largest;
+            let is_uninhabited = variant != largest && !is_spare && self.random.one_in(8);
+            let field_count = if variant == largest {
+                self.random.pick(&[0, 1, 1, 2, 2, 3, 3, 5])
+            } else if is_spare {
+                0
+            } else {
+                self.random.pick(if self.prefers_bytes {
+                    &[0, 1, 2, 3, 3]
+                } else {
+                    &[0, 0, 0, 1, 2]
+                })
+            };
+
+            let (mut fields, mut mir_fields) = (Vec::new(), Vec::new());
+            for _ in 0..field_count {
+                let ty = self.any_type();
+                fields.push(ty);
+                mir_fields.push(self.ty(ty));
+            }
+
+            if is_uninhabited {
+                mir_fields.push(Ty::Term(self.add_term(Term::Named(
+                    Fixed::Never.id(),
+                    List::new(&[]),
+                ))));
+            } else if !is_spare {
+                definition.used.push(variant);
+            }
+            definition.variants.push(fields);
+            variants.push(mir_fields);
+        }
+
+        let hides_niche = self.random.one_in(10);
+        self.define_type(
+            type_id(self.definitions.len() as u32),
+            &variants,
+            hides_niche,
+        );
+        self.definitions.push(definition);
+    }
+
+    fn define_type(&mut self, id: ItemId, variants: &[Vec<Ty>], hides_niche: bool) {
+        let (mut orders, mut discriminants) = (OrderBuf::new(), Vec::new());
+        let (reverses, renumbers) = (self.random.one_in(4), self.random.one_in(4));
+        for index in 0..variants.len() {
+            if reverses {
+                let order: Vec<u32> = (0..variants[index].len() as u32).rev().collect();
+                orders.push(&List::new(&order));
+            }
+            if renumbers {
+                discriminants.push(3 * index as i64 - 2);
+            }
+        }
+        let tag = if self.random.one_in(6) {
+            Some(self.random.pick(&[IntTy::I16, IntTy::I64]))
+        } else {
+            None
+        };
+        let align = self.random.pick(&[1, 1, 1, 1, 1, 1, 4, if self.is_dense { 16 } else { 32 }]);
+
+        let mut lists = Vec::new();
+        for fields in variants {
+            lists.push(List::new(fields));
+        }
+
+        let declaration = PackedDeclaration::new(&Declaration::Type(TypeDefinition {
+            generics: self.generics(),
+            variants: List::new(&lists),
+            hides_niche,
+            repr: Repr {
+                orders: orders.as_list(),
+                discriminants: List::new(&discriminants),
+                tag,
+                align,
+                valid: None,
+                pack: None,
+                form: Form::Rust,
+            },
+        }));
+        self.program.declarations.push((id, declaration));
+    }
+
+    fn sample_impl(&mut self, index: u32) {
+        let (unit, first, second) = (
+            self.scalar(Ty::Unit),
+            self.intern(Type::Parameter(0)),
+            self.intern(Type::Parameter(2)),
+        );
+
+        let (view, generic_count) = match index {
+            ARRAY_IMPL => (Type::OpenArray, 3),
+            UNINIT_IMPL => (Type::Uninit(first), 2),
+            FIRST_NAMED_IMPL.. => {
+                let definition = index - FIRST_NAMED_IMPL;
+                let count = self.definitions[definition as usize].parameter_count;
+                (
+                    Type::Named(
+                        definition,
+                        if count > 0 { first } else { unit },
+                        if count > 1 { second } else { unit },
+                    ),
+                    2 * count,
+                )
+            }
+            _ => (Type::Scalar(SCALARS[index as usize]), 0),
+        };
+        let ty = self.intern(view);
+
+        let mut own_arguments = Vec::new();
+        for parameter in 0..generic_count {
+            own_arguments.push(parameter);
+        }
+
+        let mut methods = Vec::new();
+        for method in MAKE..=PASS {
+            self.begin_item(
+                0,
+                if method == PASS {
+                    generic_count + 2
+                } else {
+                    generic_count
+                },
+            );
+            self.sample_method(method_id(index, method), method, ty);
+            methods.push(Method {
+                function: method_id(index, method),
+                arguments: List::new(&own_arguments),
+            });
+        }
+
+        self.begin_item(0, generic_count);
+        let inner = self.inner(ty);
+        let parts = [self.term(ty), self.term(inner), self.witness(inner)];
+
+        let declaration = PackedDeclaration::new(&Declaration::Impl(Impl {
+            constants: List::new(&[]),
+            trait_id: Fixed::Sample.id(),
+            generics: self.generics(),
+            parts: List::new(&parts),
+            methods: List::new(&methods),
+        }));
+        self.program
+            .declarations
+            .push((impl_id(index), declaration));
+    }
+
+    fn sample_method(&mut self, id: ItemId, method: u32, ty: TypeId) {
+        let (unit, word, pointer) = (
+            self.scalar(Ty::Unit),
+            self.scalar(WORD),
+            self.scalar(Ty::NonNull),
+        );
+        let mut result = Constant(Ty::Unit, 0);
+
+        match method {
+            MAKE => {
+                self.begin_body(&[word], ty);
+                result = self.make_from(Copy(0), ty);
+            }
+            SHOW => {
+                self.begin_body(&[ty], unit);
+                self.show_self(Copy(0), ty);
+            }
+            SHOW_AT => {
+                self.begin_body(&[pointer], unit);
+
+                // Two runs needn't agree on an address, so nothing may print this one.
+                self.assigned.clear();
+                let mir_ty = self.ty(ty);
+
+                // With no local of its type, a place may be the first to need its layout.
+                if let Type::Named(..) = self.view(ty) {
+                    self.visit_place(
+                        Root {
+                            pointer: Copy(0),
+                            ty: mir_ty,
+                            is_writable: false,
+                        },
+                        &mut Vec::new(),
+                        ty,
+                    );
+                } else {
+                    let value = self.load(Copy(0), mir_ty);
+                    self.show_self(value, ty);
+                }
+            }
+            DEMONSTRATE => {
+                self.begin_body(&[word], unit);
+                let value = self.make(ty, Copy(0));
+                self.show(value, ty);
+            }
+            _ => {
+                let other = self.intern(Type::Parameter(self.generic_count - 2));
+                self.begin_body(&[ty, other], other);
+                self.show(Copy(0), ty);
+                result = self.value(other);
+            }
+        }
+
+        self.end_body(id, result);
+    }
+
+    fn make_from(&mut self, seed: Operand, ty: TypeId) -> Operand {
+        let (mir_ty, element) = (self.ty(ty), self.intern(Type::Parameter(0)));
+
+        match self.view(ty) {
+            Type::Scalar(scalar) => self.scalar_from(seed, scalar),
+            Type::Uninit(inner) => {
+                let value = self.make(inner, seed);
+                self.through_memory(value, inner, ty)
+            }
+            Type::OpenArray => {
+                let array = self.open_storage();
+                let count = self.compute(Ty::Usize, Rvalue::ConstValue(2));
+
+                let index = self.open_loop(count);
+                let step = self.compute(WORD, Rvalue::Cast(Ty::Usize, WORD, index));
+                let step = self.binary(
+                    Mul(Wrapping),
+                    WORD,
+                    step,
+                    Constant(WORD, 0x9E37_79B9_7F4A_7C15),
+                );
+                let own_seed = self.binary(Add(Wrapping), WORD, seed, step);
+                let value = self.make(element, own_seed);
+                self.push(Statement::Store(
+                    place(Copy(array), mir_ty, &[Projection::Element(index)]),
+                    value,
+                ));
+                self.close_loop();
+
+                let whole = self.load(Copy(array), mir_ty);
+                self.close_storage(array, mir_ty);
+                whole
+            }
+            _ => {
+                let used = self.used_variants(ty);
+                let choice = self.binary(
+                    Rem(Strict),
+                    WORD,
+                    seed,
+                    Constant(WORD, used.len() as u64),
+                );
+                let result = self.local(mir_ty);
+
+                let mut arms = Vec::new();
+                for position in 0..used.len() {
+                    self.open();
+                    let value = self.construct(ty, used[position]);
+                    self.push(Statement::Assign(result, Rvalue::Operand(value)));
+                    arms.push((vec![position as u128], self.close()));
+                }
+
+                self.exhaustive_switch(choice, arms);
+                Copy(result)
+            }
+        }
+    }
+
+    pub fn scalar_from(&mut self, seed: Operand, ty: Ty) -> Operand {
+        match ty {
+            Ty::Unit => Constant(ty, 0),
+            Ty::Bool => {
+                let bit = self.binary(BitAnd, WORD, seed, Constant(WORD, 4));
+                self.binary(Ne, WORD, bit, Constant(WORD, 0))
+            }
+            Ty::RawPointer | Ty::NonNull => {
+                let address = self.scalar_from(seed, Ty::Usize);
+                let address = self.binary(BitOr, Ty::Usize, address, Constant(Ty::Usize, 1));
+                self.intrinsic(
+                    ty,
+                    Intrinsic::WithAddr,
+                    &[Constant(Ty::RawPointer, 0), address],
+                )
+            }
+            Ty::Float(format) => {
+                let bits = self.scalar_from(seed, bits_type(format));
+                self.compute(ty, Rvalue::BitCast(bits_type(format), ty, bits))
+            }
+            Ty::MaybeNan(format) => {
+                let float = self.scalar_from(seed, Ty::Float(format));
+                self.compute(
+                    ty,
+                    Rvalue::RoundingCast(Strict, Ty::Float(format), ty, float),
+                )
+            }
+            _ => self.compute(ty, Rvalue::TruncatingCast(WORD, ty, seed)),
+        }
+    }
+
+    fn show_self(&mut self, value: Operand, ty: TypeId) {
+        if self.view(ty) != Type::OpenArray {
+            return self.show_in_place(value, ty);
+        }
+        let (mir_ty, element) = (self.ty(ty), self.intern(Type::Parameter(0)));
+
+        let array = self.open_storage();
+        self.store(Copy(array), mir_ty, value);
+        let count = self.compute(Ty::Usize, Rvalue::ConstValue(2));
+
+        let index = self.open_loop(count);
+        let item = self.compute(
+            Ty::Term(0),
+            Rvalue::Load(place(Copy(array), mir_ty, &[Projection::Element(index)])),
+        );
+        self.show(item, element);
+        self.close_loop();
+
+        self.close_storage(array, mir_ty);
+    }
+
+    fn function(&mut self) {
+        let id = function_id(self.callees.len() as u32);
+        let type_count = if self.is_generic {
+            self.random.pick(&[0, 1, 1, 2])
+        } else {
+            0
+        };
+        self.begin_item(type_count, 2 * type_count);
+
+        for parameter in self.open_types.clone() {
+            let inner = self.inner(parameter);
+            self.open_types.push(inner);
+        }
+
+        // Some have more floats than there are registers for.
+        let prefers_floats = self.random.one_in(6);
+        let mut parameters = Vec::new();
+        for _ in 0..self.random.pick(&[0, 1, 2, 3, 3, 4, 6, 8, 14, 18]) {
+            let is_float = prefers_floats && !self.random.one_in(6);
+            let float = self.random.pick(&SCALARS[16..]);
+            parameters.push(if is_float {
+                self.scalar(float)
+            } else {
+                self.any_type()
+            });
+        }
+
+        let result = if !parameters.is_empty() && self.random.one_in(3) {
+            self.random.pick(&parameters)
+        } else {
+            self.any_type()
+        };
+        self.begin_body(&parameters, result);
+
+        if self.random.one_in(5) && !self.is_dense {
+            self.local(Ty::NonNull);
+            self.parameter_count += 1;
+            self.local(VARIANT);
+            self.may_label = true;
+            self.label();
+        }
+
+        self.calls_left = 2;
+        let value = if self.is_dense {
+            self.dense_function()
+        } else {
+            self.statements(10, 3);
+            self.show_every_local();
+            self.value(result)
+        };
+
+        let labels = self.labels;
+        self.last_scope(3);
+        self.end_body(id, value);
+        self.callees.push(Callee {
+            id,
+            type_count,
+            parameters,
+            result,
+            labels,
+        });
+    }
+
+    pub fn show_every_local(&mut self) {
+        for (local, ty) in self.assigned.clone() {
+            self.show(Copy(local), ty);
+        }
+    }
+
+    fn main(&mut self) {
+        let status = self.scalar(Ty::Int(mir::IntTy::U8));
+        self.begin_item(0, 0);
+        self.begin_body(&[], status);
+
+        for index in 0..2 * self.callees.len() {
+            self.call_function(index / 2, None);
+        }
+        self.calls_left = 2;
+        if self.is_dense {
+            self.print_checksum();
+            let value = self.dense_function();
+            self.print_checksum();
+            self.maybe_abort();
+            return self.end_body(Fixed::Main.id(), value);
+        }
+
+        self.statements(30, 2);
+        self.show_every_local();
+
+        self.print_checksum();
+        self.maybe_abort();
+        let value = self.value(status);
+        self.last_scope(3);
+        self.end_body(Fixed::Main.id(), value);
+    }
+}

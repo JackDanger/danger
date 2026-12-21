@@ -1,0 +1,282 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that reads none of some locals names no block that only those locals point to.
+
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use
+    Flow, aborting, exiting, normally, or_fault, reserving, returning, run_action, run_statement
+from RattleDenotation.Expressions use Locals, begin_storage, read, update
+from RattleDenotation.Operations use Call, Op, Room, abort, on_memory, reserve
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.MemoryOp use allocate_stack
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    AbortKind, Local, Operand, Statement, Ty, constant, copy, return, type_overflow
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, ptr
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use reply
+from RattleMirOptimizer.Proofs.Hiding.Confined use
+    Confined, KnowsFlow, KnowsLocals, StaysIn, confined_bind, statement_is_confined
+from RattleMirOptimizer.Proofs.Hiding.Known use value_within
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    IsWithin, Known, KnowsOperation, KnowsReply, KnowsValue
+from RattleMirOptimizer.Proofs.Promote.Assignments use accepts, finish_with-accepts, update-same
+from RattleMirOptimizer.Proofs.Promote.Leaves use
+    assigned, ending, is_leaf, leaf_runs, reads_of, value_alike, value_of
+from RattleMirOptimizer.Proofs.Promote.Reads use ReadAlike
+from RattleMirOptimizer.Proofs.Promote.Sparing use Spares
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root
+from RattleTrees.Node use choose, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind, root-node
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## More laws of confinement
+
+stays_weaken : {A : Type 0} (P : Known → A → Type 0) (G H : Known → Code A → Type 0)
+    → ((now : Known) (u : Code A) → G now u → H now u)
+    → (now : Known) (n : Root A) → StaysIn P G now n
+    → StaysIn P H now n
+stays_weaken _ _ _ _ _ (ret _) h = h
+stays_weaken _ _ _ _ _ fault h = h
+stays_weaken _ _ _ f now (choose _ _) h = λ c. f now _ (h c)
+stays_weaken _ _ _ f _ (op _ _) h = (h.0, λ more x p q. f more _ (h.1 more x p q))
+
+mod _ {A : Type 0} {P : Known → A → Type 0} {known : Known} where
+  confined_at : {t u : Code A} → t ≡ u → Confined P known u → Confined P known t
+  confined_at p = subst (Confined P known) (sym p)
+
+  confined_fault : Confined P known (node fault)
+  confined_fault = record {
+    Holds = λ _ t. root t ≡ fault;
+    start = root-node _;
+    stays = λ now _ p. subst (StaysIn P (λ _ t. root t ≡ fault) now) (sym p) tt;
+  }
+
+  confined_pure : (a : A) → P known a → Confined P known (pure a)
+  confined_pure a p = record {
+    Holds = λ now t. (root t ≡ ret a) × P now a;
+    start = (root-node _, p);
+    stays = λ now _ h. subst (StaysIn P (λ it t. (root t ≡ ret a) × P it a) now) (sym h.0) h.1;
+  }
+
+  confined_op : (o : (Op ⊕ Call).Operation) (next : (Op ⊕ Call).Answer o → Code A)
+      → KnowsOperation known o
+      → ((more : Known) (answer : (Op ⊕ Call).Answer o)
+          → IsWithin known more
+          → KnowsReply more (reply o answer)
+          → Confined P more (next answer))
+      → Confined P known (node (op o next))
+  confined_op o next knows later = record {
+    Holds = H;
+    start = inl (refl, root-node _);
+    stays = stays;
+  }
+    where
+      H : Known → Code A → Type 0
+      H now t =
+          ((known ≡ now) × (root t ≡ op o next))
+          ⊎ ((more : Known) × (answer : (Op ⊕ Call).Answer o) × (p : IsWithin known more)
+              × (q : KnowsReply more (reply o answer)) × (later more answer p q).Holds now t)
+
+      stays : (now : Known) (t : Code A) → H now t → StaysIn P H now (root t)
+      stays _ _ (inl (same, is)) =
+          coe 0 1 (i. StaysIn P H (same i) (sym is i))
+            (knows, λ more answer p q. inr (more, answer, p, q, (later more answer p q).start))
+      stays now t (inr (more, answer, p, q, h)) =
+          stays_weaken P (later more answer p q).Holds H (λ _ _ it. inr (more, answer, p, q, it))
+            now (root t) ((later more answer p q).stays now t h)
+
+  pub confined_abort : (kind : AbortKind) → Confined P known (aborting kind)
+  confined_abort kind = confined_op (inl (abort kind)) absurd tt λ _ never. absurd never
+
+  pub confined_reserve : (needed : Bool) (room : Room) (t : Code A)
+      → ((more : Known) → IsWithin known more → Confined P more t)
+      → Confined P known (reserving needed room t)
+  confined_reserve true room t h =
+      confined_op (inl (reserve room)) (λ _. t) tt λ more _ p _. h more p
+  confined_reserve false _ _ h = h known λ _ p. p
+
+  confined_found : {B : Type 0} (found : Option B) (next : B → Code A)
+      → ((b : B) → found ≡ some b → Confined P known (next b))
+      → Confined P known (or_fault found >>= next)
+  confined_found none next _ = confined_at (fault-bind next) confined_fault
+  confined_found (some b) next h = confined_at (pure-bind b next) (h b refl)
+
+-- ## Statements
+
+mod _ (is_free : Local → Bool) where
+  pub record KnowsOthers (known : Known) (locals : Locals) : Type 0 where
+    pub each : (x : Local) (value : Value)
+        → is_free x ≡ false
+        → locals x ≡ some value
+        → KnowsValue known value
+
+  abbrev pub KnowsEnd : Known → Flow → Type 0
+  KnowsEnd known (normally locals) = KnowsOthers known locals
+  KnowsEnd known (exiting _ locals) = KnowsOthers known locals
+  KnowsEnd known (returning value) = KnowsValue known value
+
+  pub others_within : (fewer more : Known) (locals : Locals)
+      → IsWithin fewer more
+      → KnowsOthers fewer locals
+      → KnowsOthers more locals
+  others_within fewer more _ within h = record {
+    each = λ x value p q. value_within fewer more within value (h.each x value p q);
+  }
+
+  pub others_update : (known : Known) (locals : Locals) (x : Local) (value : Value)
+      → KnowsOthers known locals
+      → KnowsValue known value
+      → KnowsOthers known (update locals x value)
+  others_update known locals x value h p = record { each = λ y it q. by_test y it q (eqb y x) }
+    where
+      by_test : (y : Local) (it : Value)
+          → is_free y ≡ false
+          → (test : Bool) → cond test (some value) (locals y) ≡ some it
+          → KnowsValue known it
+      by_test _ it _ true found = subst (KnowsValue known) (some-injective value it found) p
+      by_test y it q false found = h.each y it q found
+
+  abbrev masked : Locals → Locals
+  masked locals x = cond (is_free x) none (locals x)
+
+  masked_is_known : (known : Known) (locals : Locals)
+      → KnowsOthers known locals
+      → KnowsLocals known (masked locals)
+  masked_is_known known locals h x value = by_test (is_free x) refl
+    where
+      by_test : (test : Bool)
+          → is_free x ≡ test
+          → cond test none (locals x) ≡ some value
+          → KnowsValue known value
+      by_test true _ never = absurd (none-ne-some value never)
+      by_test false p found = h.each x value p found
+
+  reads_masked : (context : Context) (locals : Locals) (sources : List Operand)
+      → All (Spares is_free) sources
+      → ReadAlike context locals (masked locals) sources
+  reads_masked _ _ [] _ = tt
+  reads_masked context locals (copy x ∷ rest) h =
+      (λ i. cond (sym h.0 i) none (locals x), reads_masked context locals rest h.1)
+  reads_masked context locals (constant _ _ ∷ rest) h = (refl, reads_masked context locals rest h.1)
+
+  abbrev restored : Option Local → Locals → Flow → Code Flow
+  restored (some x) locals (normally changed) =
+      or_fault (changed x) >>= λ value. pure (normally (update locals x value))
+  restored (some _) _ _ = node fault
+  restored none locals _ = pure (normally locals)
+
+  mod _ (context : Context) (types : List Ty) where
+    ends_again : (target : Option Local) (locals : Locals) (value : Value)
+        → ending context types target locals value
+          ≡ (ending context types target (masked locals) value >>= restored target locals)
+    ends_again none locals _ = sym (pure-bind (normally (masked locals)) (restored none locals))
+    ends_again (some x) locals value =
+        finish_with-accepts context types locals x value
+        ∙ by_test (accepts context types x value)
+        ∙ ap (λ (t : Code Flow). t >>= restored (some x) locals)
+            (sym (finish_with-accepts context types (masked locals) x value))
+      where
+        by_test : (b : Bool)
+            → cond b (pure (normally (update locals x value))) (node fault) ≡ (
+                cond b (pure (normally (update (masked locals) x value))) (node fault)
+                >>= restored (some x) locals)
+        by_test false = sym (fault-bind (restored (some x) locals))
+        by_test true =
+            let finish = λ (it : Value). pure {E = Op ⊕ Call} (normally (update locals x it)) in
+            sym (
+              pure-bind (normally (update (masked locals) x value)) (restored (some x) locals)
+              ∙ ap (λ (it : Option Value). or_fault it >>= finish)
+                  (update-same (masked locals) x x value refl)
+              ∙ pure-bind value finish)
+
+    pub leaf_is_confined : (it : Statement) (locals : Locals) (known : Known)
+        → is_leaf it ≡ true
+        → All (Spares is_free) (reads_of it)
+        → KnowsOthers known locals
+        → Confined KnowsEnd known (run_statement context types it locals)
+    leaf_is_confined it locals known leaf spares h =
+        let ty = bind (assigned it) (get_elem? types) in
+        let first = value_of context ty it (masked locals) in
+        let back = restored (assigned it) locals in
+        confined_at
+          (leaf_runs context types it locals leaf
+            ∙ (λ i.
+                value_alike context locals (masked locals) ty it
+                  (reads_masked context locals (reads_of it) spares) i
+                >>= λ value. ends_again (assigned it) locals value i)
+            ∙ sym (bind_assoc first (ending context types (assigned it) (masked locals)) back)
+            ∙ ap (λ (t : Code Flow). t >>= back)
+                (sym (leaf_runs context types it (masked locals) leaf)))
+          (confined_bind
+            (statement_is_confined context types it (masked locals) known
+              (masked_is_known known locals h))
+            λ more flow within.
+              after (assigned it) more flow (others_within known more locals within h))
+      where
+        after : (target : Option Local) (more : Known) (flow : Flow)
+            → KnowsOthers more locals
+            → KnowsFlow more flow
+            → Confined KnowsEnd more (restored target locals flow)
+        after none _ _ p _ = confined_pure (normally locals) p
+        after (some x) more (normally changed) p q = confined_found (changed x) _ λ value found.
+            confined_pure (normally (update locals x value))
+              (others_update more locals x value p (q x value found))
+        after (some _) _ _ _ _ = confined_fault
+
+    pub read_is_known : (locals : Locals) (known : Known) (a : Operand) (value : Value)
+        → Spares is_free a
+        → KnowsOthers known locals
+        → read context locals a ≡ some value
+        → KnowsValue known value
+    read_is_known _ _ (copy x) value spares h found = h.each x value spares found
+    read_is_known locals known (constant ty bits) value _ _ found =
+        subst (λ n. StaysIn KnowsFlow returned.Holds known n)
+          (ap (λ (it : Option Value). root (or_fault (bind it λ v. some (returning v)))) found
+            ∙ root-node (ret (returning value)))
+          (returned.stays known _ returned.start)
+      where
+        returned :
+            Confined KnowsFlow known
+              (run_statement context types (return (constant ty bits)) λ _. none)
+        returned =
+            statement_is_confined context types (return (constant ty bits)) (λ _. none) known
+              λ _ it never. absurd (none-ne-some it never)
+
+    pub begun : (ty : Ty) (known : Known)
+        → Confined KnowsValue known (run_action (begin_storage context ty))
+    begun ty known = by_type (concrete context ty)
+      where
+        by_layout : (found : Option Layout)
+            → Confined KnowsValue known (
+                run_action (elim found [
+                  | some layout ↦
+                      RattleDenotation.Context.performs
+                        (on_memory (allocate_stack layout.size layout.align))
+                        λ p. some (ptr p)
+                  | none ↦ RattleDenotation.Context.performs (abort type_overflow) absurd
+                ]))
+        by_layout none = confined_op (inl (abort type_overflow)) _ tt λ _ never. absurd never
+        by_layout (some layout) =
+            confined_op (inl (on_memory (allocate_stack layout.size layout.align))) _ tt
+              λ _ p _ q. confined_pure (ptr p) q
+
+        by_type : (found : Option Concrete)
+            → Confined KnowsValue known (
+                run_action (
+                  bind found λ own. RattleDenotation.Context.with_layout context own λ layout.
+                    RattleDenotation.Context.performs
+                      (on_memory (allocate_stack layout.size layout.align))
+                      λ p. some (ptr p)))
+        by_type none = confined_fault
+        by_type (some own) = by_layout (layout_of context.declarations own)

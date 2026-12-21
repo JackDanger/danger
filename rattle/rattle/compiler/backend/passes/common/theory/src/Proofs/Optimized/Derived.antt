@@ -1,0 +1,623 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every version of a function refines the callee that it was made from.
+
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    aborting, check_result, goes_on, or_fault, reserving, returned_value, run_body, run_function
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Invocation, call, for_frame, for_tables
+from RattleDenotation.Program use Program, enter, no_foreign_code, tree_for
+from RattleDenotation.Tables use builds_tables
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use Body, Function, FunctionId, local_types, type_overflow
+from RattleLanguage.Types use Concrete, Declarations, Environment
+from RattleLanguage.Value use Callee, Value, to_values
+from RattleMirOptimizer.Copying use CopiesAt, Instances, Starts
+from RattleMirOptimizer.Foreign use IsTame
+from RattleMirOptimizer.Inlined use Functions, origin, plain_callee
+from RattleMirOptimizer.Optimized use
+    Derived, Pass, Shared, after_copying, after_pass, as_shared, as_written, from_alike,
+    from_constant, from_source, offering, or_else
+from RattleMirOptimizer.Proofs.BlockIds.Foreign use tame_ignores_ids
+from RattleMirOptimizer.Proofs.Constants use resolving_refines
+from RattleMirOptimizer.Proofs.Copying use
+    CallsInstance, copy_refines, enters_own, no_arguments, setting_of
+from RattleMirOptimizer.Proofs.Copying.Calls use Enters, after_prologue, after_prologue-starts
+from RattleMirOptimizer.Proofs.Hiding.Calls use
+    ConfinedFrom, Replaces, both_frames, by_refining, confined_reserving, drop_tables, faulty,
+    fewer_tables, in_turn, source_is, target_is
+from RattleMirOptimizer.Proofs.Hiding.Confined use
+    CallsAreConfined, KeepsArguments, arguments_of, calls_are_confined, foreign_is_confined,
+    function_is_confined
+from RattleMirOptimizer.Proofs.Hiding.Relation use Known, KnowsCall, KnowsValues
+from RattleMirOptimizer.Proofs.Hiding.Transitivity use Composes
+from RattleMirOptimizer.Proofs.Optimized.Passes use pass_replaces, pass_starts
+from RattleMirOptimizer.Proofs.Refinement use refines_refl
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Leeway, Setting, callee_of
+from RattleMirOptimizer.Proofs.Transitivity use StandsFor
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use fault-bind
+from RattleTrees.Tree use node, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+runs_alike : (context : Context) (f : Function) (body : Body)
+    → ((locals : Locals)
+        → run_body context (local_types f) body locals
+          ≡ run_body context (local_types f) f.body locals)
+    → (values : List Value) (result : Concrete)
+    → (or_fault (check_result context f result) >>= λ _. run_function context f values) ≡ (
+        or_fault (check_result context f result) >>= λ _.
+        run_function context (record f { body = body }) values)
+runs_alike context f _ alike values result i = or_fault (check_result context f result) >>= λ _.
+    or_fault (only_if (have_types context values f.parameters) (get_elem? values)) >>= λ locals.
+    sym (alike locals) i >>= λ flow. or_fault (returned_value context f.result flow)
+
+-- What a call does once it has its frame, given what the program has for it.
+abbrev after_frame :
+    Declarations → Option Function → (foreign : Code Value) → Invocation → Code Value
+after_frame declarations (some f) _ (call callee values result) =
+    reserving (builds_tables f) for_tables
+      (after_prologue declarations f callee.generic_args values result)
+after_frame _ none foreign _ = foreign
+
+abbrev in_frame : Program → Callee → List Value → Concrete → Code Value
+in_frame program callee values result =
+    after_frame program.declarations (program.functions callee.id)
+      (program.foreign callee.id values result) (call callee values result)
+
+enter-call : (program : Program) (callee : Callee) (values : List Value) (result : Concrete)
+    → enter program (call callee values result)
+      ≡ reserving true for_frame (in_frame program callee values result)
+enter-call program callee values result = by_cases (program.functions callee.id)
+  where
+    by_cases : (found : Option Function)
+        → tree_for program found (call callee values result)
+          ≡ reserving true for_frame (
+              after_frame program.declarations found
+                (program.foreign callee.id values result)
+                (call callee values result))
+    by_cases (some _) = refl
+    by_cases none = refl
+
+frame_is_confined :
+    (declarations : Declarations) (found : Option Function) (foreign : Code Value) (callee : Callee)
+    (values : List Value) (result : Concrete)
+    → ConfinedFrom values foreign
+    → ConfinedFrom values (after_frame declarations found foreign (call callee values result))
+frame_is_confined declarations (some f) _ callee values result _ =
+    confined_reserving values (builds_tables f) _ _
+      (function_is_confined declarations f callee.generic_args values result)
+frame_is_confined _ none _ _ _ _ it = it
+
+knows_arguments : (known : Known) (it : Invocation)
+    → KnowsCall known it
+    → KnowsValues known (to_values (arguments_of it))
+knows_arguments _ (call _ _ _) h = h
+
+pub same_arguments : (instances : Instances) (new old : Invocation)
+    → CallsInstance instances new old
+    → arguments_of new ≡ arguments_of old
+same_arguments _ _ _ (_, _, _, _, _, is_new, is_old) =
+    ap arguments_of is_new ∙ sym (ap arguments_of is_old)
+
+pub faults_on_arguments : {declarations : Declarations} {f : Function} {terms : Environment}
+    → Starts declarations f [] terms
+    → (first : Concrete) (rest : List Concrete) (values : List Value) (result : Concrete)
+    → after_prologue declarations f (first ∷ rest) values result ≡ node fault
+faults_on_arguments {f} starts first rest values result =
+    let go = λ (context : Context).
+      cond (goes_on context f values result)
+        (or_fault (check_result context f result) >>= λ _. run_function context f values)
+        (aborting type_overflow) in
+    (λ i. or_fault (no_arguments starts first rest i) >>= go) ∙ fault-bind go
+
+has_no_arguments :
+    {declarations : Declarations} {f : Function} {terms others : Environment}
+    (arguments : List Concrete)
+    → Starts declarations f [] terms
+    → Starts declarations f arguments others
+    → [] ≡ arguments
+has_no_arguments [] _ _ = refl
+has_no_arguments {declarations} {others} (first ∷ rest) plain given =
+    let in_context : Environment → Option Context =
+      λ terms. some (record { declarations = declarations; environment = terms }) in
+    absurd (
+      none-ne-some _
+        (sym (no_arguments plain first rest) ∙ λ i. bind (given.has_terms i) in_context))
+
+abbrev unless_offered : (offer found : Option Function) → Option Function
+unless_offered (some _) _ = none
+unless_offered none found = found
+
+-- Once both have started, `new` does what the callee does.
+pub record Improves (source : Program) (leeway : Leeway) (callee : Callee) (new : Function)
+    : Type 1 where
+  pub old : Function
+  pub old_terms : Environment
+  pub new_terms : Environment
+  pub is_old : source.functions callee.id ≡ some old
+  pub old_starts : Starts source.declarations old callee.generic_args old_terms
+  pub new_starts : Starts source.declarations new [] new_terms
+  pub refines : (values : List Value) (result : Concrete)
+      → Replaces
+          (setting_of source leeway)
+          values
+          (after_prologue source.declarations new [] values result)
+          (after_prologue source.declarations old callee.generic_args values result)
+
+-- The same, at any generic arguments.
+pub record Shares (source : Program) (leeway : Leeway) (id : FunctionId) (new : Function)
+    : Type 1 where
+  pub old : Function
+  pub is_old : source.functions id ≡ some old
+  pub built_too : builds_tables new ≡ true → builds_tables old ≡ true
+  pub refines : (arguments : List Concrete) (values : List Value) (result : Concrete)
+      → Replaces
+          (setting_of source leeway)
+          values
+          (after_prologue source.declarations new arguments values result)
+          (after_prologue source.declarations old arguments values result)
+
+-- A shared version refines its function from the frame on.
+pub shares_tables :
+    {source : Program} {leeway : Leeway} {id : FunctionId} {new : Function}
+    (it : Shares source leeway id new) (arguments : List Concrete) (values : List Value)
+    (result : Concrete)
+    → Replaces
+        (setting_of source leeway)
+        values
+        (reserving
+          (builds_tables new)
+          for_tables
+          (after_prologue source.declarations new arguments values result))
+        (reserving
+          (builds_tables it.old)
+          for_tables
+          (after_prologue source.declarations it.old arguments values result))
+shares_tables {new} it arguments values result =
+    fewer_tables (builds_tables new) (builds_tables it.old) it.built_too
+      (it.refines arguments values result)
+
+pub unchanged_call : (source : Program) (instances : Instances) (leeway : Leeway)
+    → ((new old : Invocation) → leeway.Replaces new old → CallsInstance instances new old)
+    → IsTame source.foreign
+    → (callee : Callee) (values : List Value) (result : Concrete)
+    → Replaces
+        (setting_of source leeway)
+        values
+        (enter source (call callee values result))
+        (enter source (call callee values result))
+unchanged_call source instances _ replaces_only is_tame callee values result =
+    let confined = calls_are_confined source (tame_ignores_ids source is_tame) in
+    by_refining confined (λ new old p. same_arguments instances new old (replaces_only new old p))
+      (confined (call callee values result)) (refines_refl _)
+
+mod _ (source : Program) (instances : Instances) (leeway : Leeway)
+    (replaces : (new old : Invocation) → CallsInstance instances new old → leeway.Replaces new old)
+    (replaces_only : (new old : Invocation)
+      → leeway.Replaces new old
+      → CallsInstance instances new old)
+    (is_tame : IsTame source.foreign)
+    (are_new : (id : FunctionId) (callee : Callee)
+      → instances id ≡ some callee
+      → source.functions id ≡ none)
+    (are_unused : (id : FunctionId) (callee : Callee)
+      → instances id ≡ some callee
+      → source.foreign id ≡ no_foreign_code id)
+    (of_the_source : (id : FunctionId) (callee : Callee)
+      → instances id ≡ some callee
+      → instances callee.id ≡ none) where
+  abbrev setting : Setting
+  setting = setting_of source leeway
+
+  source_calls_are_confined : CallsAreConfined (enter source)
+  source_calls_are_confined = calls_are_confined source (tame_ignores_ids source is_tame)
+
+  keeps_arguments : KeepsArguments setting
+  keeps_arguments new old p = same_arguments instances new old (replaces_only new old p)
+
+  source_frame_is_confined : (callee : Callee) (values : List Value) (result : Concrete)
+      → ConfinedFrom values (in_frame source callee values result)
+  source_frame_is_confined callee values result =
+      frame_is_confined source.declarations (source.functions callee.id) _ callee values result
+        (foreign_is_confined source (tame_ignores_ids source is_tame) callee.id values result)
+
+  itself : (values : List Value) (code : Code Value)
+      → ConfinedFrom values code
+      → Replaces setting values code code
+  itself _ code confined =
+      by_refining source_calls_are_confined keeps_arguments confined (refines_refl code)
+
+  abbrev stand_in :
+      FunctionId
+      → (offer : Option Function) (instance : Option Callee) → List Value
+      → Concrete
+      → Code Value
+  stand_in _ (some f) _ values result = after_prologue source.declarations f [] values result
+  stand_in _ none (some callee) values result = in_frame source callee values result
+  stand_in id none none values result = source.foreign id values result
+
+  -- The program in which a version's calls run. An offered function asks for no tables there, since
+  -- its callee may have none to ask for, and an instance that isn't offered runs its callee.
+  abbrev with_offers : (closed shared : Functions) → Program
+  with_offers closed shared = record source {
+    functions = λ id. unless_offered (closed id) (or_else (shared id) (source.functions id));
+    foreign = λ id. stand_in id (closed id) (instances id);
+  }
+
+  abbrev among : (closed shared : Functions) → Setting
+  among closed shared =
+      setting_of (with_offers closed shared)
+        (record { Replaces = CallsInstance instances; Stands = λ _ _. ⊥ })
+
+  mod _ (offered shared : Functions)
+      (improves : (id : FunctionId) (f : Function)
+        → offered id ≡ some f
+        → Improves source leeway (origin (instances id) id) f)
+      (shares : (id : FunctionId) (f : Function)
+        → shared id ≡ some f
+        → Shares source leeway id f) where
+    abbrev middle : Program
+    middle = with_offers offered shared
+
+    abbrev running : (offer found : Option Function)
+        → Option Callee
+        → Callee
+        → List Value
+        → Concrete
+        → Code Value
+    running offer found instance callee values result =
+        after_frame source.declarations (unless_offered offer found)
+          (stand_in callee.id offer instance values result) (call callee values result)
+
+    if_defined : (callee : Callee) (f : Function) (values : List Value) (result : Concrete)
+        → source.functions callee.id ≡ some f
+        → in_frame source callee values result ≡ running none (some f) none callee values result
+    if_defined callee _ values result p = λ i.
+        after_frame source.declarations (p i) (source.foreign callee.id values result)
+          (call callee values result)
+
+    if_undefined : (callee : Callee) (values : List Value) (result : Concrete) {t : Code Value}
+        → source.functions callee.id ≡ none
+        → source.foreign callee.id ≡ no_foreign_code callee.id
+        → Replaces setting values t (in_frame source callee values result)
+    if_undefined callee values result p is_unused =
+        source_is
+          (λ i.
+            after_frame source.declarations (p i) (is_unused i values result)
+              (call callee values result))
+          faulty
+
+    runs_version : {callee : Callee} {f : Function}
+        → Improves source leeway callee f
+        → (values : List Value) (result : Concrete)
+        → Replaces setting values
+            (after_prologue source.declarations f [] values result)
+            (in_frame source callee values result)
+    runs_version {callee} it values result =
+        source_is (if_defined callee it.old values result it.is_old)
+          (drop_tables (builds_tables it.old) (it.refines values result))
+
+    same_call :
+        (id : FunctionId) (arguments : List Concrete) (values : List Value) (result : Concrete)
+        (offer share found : Option Function) (instance : Option Callee)
+        → offered id ≡ offer
+        → shared id ≡ share
+        → source.functions id ≡ found
+        → instances id ≡ instance
+        → let callee : Callee = record { id = id; generic_args = arguments } in
+          Replaces setting values
+            (running offer (or_else share found) instance callee values result)
+            (in_frame source callee values result)
+    same_call id arguments values result _ _ _ (some callee) _ _ _ p =
+        if_undefined (record { id = id; generic_args = arguments }) values result
+          (are_new id callee p) (are_unused id callee p)
+    same_call id arguments values result none none none none _ _ p _ =
+        let callee : Callee = record { id = id; generic_args = arguments } in
+        target_is
+          (λ i.
+            after_frame source.declarations (sym p i) (source.foreign id values result)
+              (call callee values result))
+          (itself values _ (source_frame_is_confined callee values result))
+    same_call id _ _ _ none (some f) none none _ is_shared p _ =
+        absurd (none-ne-some _ (sym p ∙ (shares id f is_shared).is_old))
+    same_call id _ _ _ (some f) _ none none is_offered _ p q =
+        let it =
+          subst (λ it. Improves source leeway (origin it id) f) q (improves id f is_offered) in
+        absurd (none-ne-some _ (sym p ∙ it.is_old))
+    same_call id arguments values result none none (some f) none _ _ p _ =
+        let callee : Callee = record { id = id; generic_args = arguments } in
+        target_is (sym (if_defined callee f values result p))
+          (itself values _ (source_frame_is_confined callee values result))
+    same_call id arguments values result none (some f) (some _) none _ p _ _ =
+        let it = shares id f p in
+        source_is
+          (if_defined (record { id = id; generic_args = arguments }) it.old values result it.is_old)
+          (shares_tables it arguments values result)
+    same_call id [] values result (some f) _ (some _) none p _ _ q =
+        runs_version (subst (λ it. Improves source leeway (origin it id) f) q (improves id f p))
+          values result
+    same_call id (first ∷ rest) values result (some f) _ (some _) none p _ _ q =
+        let it = subst (λ it. Improves source leeway (origin it id) f) q (improves id f p) in
+        source_is
+          (if_defined (record { id = id; generic_args = first ∷ rest }) it.old values result
+            it.is_old)
+          (drop_tables (builds_tables it.old)
+            (source_is (faults_on_arguments it.old_starts first rest values result) faulty))
+
+    instance_call :
+        (id : FunctionId) (callee : Callee) (values : List Value) (result : Concrete)
+        (offer : Option Function)
+        → offered id ≡ offer
+        → instances id ≡ some callee
+        → Replaces setting values
+            (running offer none (some callee) (plain_callee id) values result)
+            (in_frame source callee values result)
+    instance_call id _ values result (some f) p q =
+        runs_version (subst (λ it. Improves source leeway (origin it id) f) q (improves id f p))
+          values result
+    instance_call _ callee values result none _ _ =
+        itself values _ (source_frame_is_confined callee values result)
+
+    is_missing : (id : FunctionId) (callee : Callee)
+        → instances id ≡ some callee
+        → (share : Option Function) → shared id ≡ share
+        → or_else share (source.functions id) ≡ none
+    is_missing id callee p none _ = are_new id callee p
+    is_missing id callee p (some f) q =
+        absurd (none-ne-some _ (sym (are_new id callee p) ∙ (shares id f q).is_old))
+
+    calls : (new old : Invocation)
+        → StandsFor setting new old
+        → Replaces setting (arguments_of new) (enter middle new) (enter source old)
+    calls (call callee values result) _ (inl same) =
+        target_is (enter-call middle callee values result) (
+          source_is (ap (enter source) (sym same) ∙ enter-call source callee values result) (
+            both_frames
+              (same_call callee.id callee.generic_args values result _ _ _ _ refl refl refl refl)))
+    calls new old (inr replaced) =
+        let (id, callee, values, result, p, is_new, is_old) = replaces_only new old replaced in
+        subst (λ it. Replaces setting (arguments_of it) (enter middle new) (enter source old))
+          (sym is_new)
+          (target_is (ap (enter middle) is_new ∙ enter-call middle (plain_callee id) values result)
+            (source_is (ap (enter source) is_old ∙ enter-call source callee values result) (
+              both_frames (
+                target_is
+                  (λ i.
+                    running (offered id) (is_missing id callee p _ refl i) (p i) (plain_callee id)
+                      values result)
+                  (instance_call id callee values result _ refl p)))))
+
+    replaces_again : (new between old : Invocation)
+        → CallsInstance instances new between
+        → StandsFor setting between old
+        → leeway.Replaces new old
+    replaces_again new _ old first (inl same) =
+        replaces new old (subst (CallsInstance instances new) same first)
+    replaces_again _ between old (id, callee, _, _, p, _, is_old) (inr again) =
+        let (_, inner, _, _, q, is_new, _) = replaces_only between old again in
+        absurd (
+          none-ne-some inner (
+            sym (of_the_source id callee p)
+            ∙ ap (λ it. instances (callee_of it).id) (sym is_old ∙ is_new)
+            ∙ q))
+
+    stand_in_is_confined :
+        (id : FunctionId) (offer : Option Function) (instance : Option Callee) (values : List Value)
+        (result : Concrete)
+        → ConfinedFrom values (stand_in id offer instance values result)
+    stand_in_is_confined _ (some f) _ values result =
+        function_is_confined source.declarations f [] values result
+    stand_in_is_confined _ none (some callee) values result =
+        source_frame_is_confined callee values result
+    stand_in_is_confined id none none values result =
+        foreign_is_confined source (tame_ignores_ids source is_tame) id values result
+
+    middle_calls_are_confined : CallsAreConfined (enter middle)
+    middle_calls_are_confined (call callee values result) =
+        subst (ConfinedFrom values) (sym (enter-call middle callee values result)) (
+          confined_reserving values true for_frame _ (
+            frame_is_confined source.declarations (middle.functions callee.id) _ callee values
+              result
+              (stand_in_is_confined callee.id (offered callee.id) (instances callee.id) values
+                result)))
+
+    composes : Composes (among offered shared) setting
+    composes = record {
+      replaces = replaces_again;
+      expects = λ _ _ it. it;
+      keeps_arguments = (same_arguments instances, keeps_arguments);
+      calls = λ new old stands known knows.
+          (calls new old stands).from known (knows_arguments known new knows.0);
+      offers = λ _ _ _ never. absurd never;
+    }
+
+    enters_offer : (callee : Callee) (f : Function) (terms : Environment) (offer : Option Function)
+        → offered callee.id ≡ offer
+        → or_else offer (shared callee.id) ≡ some f
+        → Starts source.declarations f callee.generic_args terms
+        → (values : List Value) (result : Concrete)
+        → (needed : Bool) × (in_frame middle callee values result
+            ≡ reserving needed for_tables
+                (after_prologue source.declarations f callee.generic_args values result))
+    enters_offer callee f _ (some own) p q starts values result =
+        let is_offered = p ∙ q in
+        let plain =
+          has_no_arguments callee.generic_args (improves callee.id f is_offered).new_starts
+            starts in
+        (false,
+          (λ i.
+              running (is_offered i) (or_else (shared callee.id) (source.functions callee.id))
+                (instances callee.id) callee values result)
+            ∙ λ i. after_prologue source.declarations f (plain i) values result)
+    enters_offer callee f _ none p q _ values result = (builds_tables f,
+        λ i.
+          running (p i) (or_else (q i) (source.functions callee.id)) (instances callee.id) callee
+            values result)
+
+    enters_offered : Enters (offering source offered shared) (among offered shared)
+    enters_offered = record {
+      each = λ callee f terms is_offered starts values result.
+          let (needed, same) =
+            enters_offer callee f terms (offered callee.id) refl is_offered starts values result in
+          (needed, enter-call middle callee values result ∙ ap (reserving true for_frame) same);
+    }
+
+    copy_among : {old new : Function} {arguments own : List Concrete}
+        → CopiesAt (offering source offered shared) instances old arguments new own
+        → (values : List Value) (result : Concrete)
+        → Replaces
+            (among offered shared)
+            values
+            (after_prologue source.declarations new own values result)
+            (after_prologue source.declarations old arguments values result)
+    copy_among {old} {arguments} copies values result =
+        by_refining middle_calls_are_confined (same_arguments instances)
+          (function_is_confined source.declarations old arguments values result)
+          (copy_refines (among offered shared) copies enters_offered (λ _ _ p. p) values result)
+
+    pass_among : {old new : Function} {arguments : List Concrete} {terms : Environment}
+        → Pass (record { declarations = source.declarations; environment = terms }) old new
+        → Starts source.declarations old arguments terms
+        → (values : List Value) (result : Concrete)
+        → Replaces
+            (among offered shared)
+            values
+            (after_prologue source.declarations new arguments values result)
+            (after_prologue source.declarations old arguments values result)
+    pass_among pass =
+        pass_replaces (among offered shared) pass middle_calls_are_confined
+          (same_arguments instances) λ _ _ _ it. it
+
+    -- One more step keeps a version a version.
+    then_improves : {callee : Callee} {old : Function} (new : Function) (terms : Environment)
+        → Improves source leeway callee old
+        → Starts source.declarations new [] terms
+        → ((values : List Value) (result : Concrete)
+            → Replaces
+                (among offered shared)
+                values
+                (after_prologue source.declarations new [] values result)
+                (after_prologue source.declarations old [] values result))
+        → Improves source leeway callee new
+    then_improves _ terms earlier starts step = record {
+      old = earlier.old;
+      old_terms = earlier.old_terms;
+      new_terms = terms;
+      is_old = earlier.is_old;
+      old_starts = earlier.old_starts;
+      new_starts = starts;
+      refines =
+          λ values result. in_turn composes (step values result) (earlier.refines values result);
+    }
+
+  abbrev nothing : Functions
+  nothing _ = none
+
+  mutual
+    pub derived_improves : {callee : Callee} {f : Function}
+        → Derived source instances callee f
+        → Improves source leeway callee f
+    derived_improves (as_written _ f terms is_old starts) = record {
+      old = f;
+      old_terms = terms;
+      new_terms = terms;
+      is_old = is_old;
+      old_starts = starts;
+      new_starts = starts;
+      refines = λ values result.
+          itself values _ (function_is_confined source.declarations f [] values result);
+    }
+    derived_improves (from_source callee old _ is_old copies) = record {
+      old = old;
+      old_terms = copies.old_terms;
+      new_terms = copies.new_terms;
+      is_old = is_old;
+      old_starts = copies.old_starts;
+      new_starts = copies.new_starts;
+      refines = λ values result.
+          by_refining source_calls_are_confined keeps_arguments
+            (function_is_confined source.declarations old callee.generic_args values result)
+            (copy_refines setting copies (enters_own source leeway) replaces values result);
+    }
+    derived_improves (from_constant callee old _ terms _ is_old starts resolved copies) = record {
+      old = old;
+      old_terms = terms;
+      new_terms = copies.new_terms;
+      is_old = is_old;
+      old_starts = starts;
+      new_starts = copies.new_starts;
+      refines = λ values result.
+          in_turn
+            (composes nothing nothing (λ _ f never. absurd (none-ne-some f never))
+              λ _ f never. absurd (none-ne-some f never))
+            (copy_among nothing nothing (λ _ f never. absurd (none-ne-some f never))
+              (λ _ f never. absurd (none-ne-some f never)) copies values result)
+            (by_refining source_calls_are_confined keeps_arguments
+              (function_is_confined source.declarations old callee.generic_args values result)
+              (resolving_refines setting source.declarations source.statics (λ _ _ it. it) terms
+                starts resolved values result));
+    }
+    derived_improves (from_alike callee old _ body is_old alike copies) =
+        let other = record old { body = body } in
+        let starts : Starts source.declarations old callee.generic_args copies.old_terms = record {
+          has_terms = copies.old_starts.has_terms;
+          has_layouts = copies.old_starts.has_layouts;
+        } in
+        record {
+          old = old;
+          old_terms = copies.old_terms;
+          new_terms = copies.new_terms;
+          is_old = is_old;
+          old_starts = starts;
+          new_starts = copies.new_starts;
+          refines = λ values result.
+              source_is
+                (after_prologue-starts starts values result
+                  ∙ runs_alike _ old body (alike _) values result
+                  ∙ sym (after_prologue-starts copies.old_starts values result))
+                (by_refining source_calls_are_confined keeps_arguments
+                  (function_is_confined source.declarations other callee.generic_args values result)
+                  (copy_refines setting copies (enters_own source leeway) replaces values result));
+        }
+    derived_improves (after_pass {new} terms earlier starts pass) =
+        then_improves nothing nothing (λ _ f never. absurd (none-ne-some f never))
+          (λ _ f never. absurd (none-ne-some f never)) new terms (derived_improves earlier)
+          (pass_starts pass starts)
+          (pass_among nothing nothing (λ _ f never. absurd (none-ne-some f never))
+            (λ _ f never. absurd (none-ne-some f never)) pass starts)
+    derived_improves (after_copying {new} closed shared earlier each others copies) =
+        let improves = λ (id : FunctionId) (f : Function) (p : closed id ≡ some f).
+          derived_improves (each id f p) in
+        let shares = λ (id : FunctionId) (f : Function) (p : shared id ≡ some f).
+          shared_shares (others id f p) in
+        then_improves closed shared improves shares new copies.new_terms (derived_improves earlier)
+          copies.new_starts (copy_among closed shared improves shares copies)
+
+    pub shared_shares :
+        {id : FunctionId} {f : Function} → Shared source instances id f → Shares source leeway id f
+    shared_shares (as_shared _ f is_old) = record {
+      old = f;
+      is_old = is_old;
+      built_too = λ p. p;
+      refines = λ arguments values result.
+          itself values _ (function_is_confined source.declarations f arguments values result);
+    }
+
+-- A version is made from a function of the source.
+pub has_origin : {source : Program} {instances : Instances} {callee : Callee} {f : Function}
+    → Derived source instances callee f
+    → (old : Function) × (source.functions callee.id ≡ some old)
+has_origin (as_written _ f _ p _) = (f, p)
+has_origin (from_source _ old _ p _) = (old, p)
+has_origin (from_constant _ old _ _ _ p _ _ _) = (old, p)
+has_origin (from_alike _ old _ _ p _ _) = (old, p)
+has_origin (after_pass _ earlier _ _) = has_origin earlier
+has_origin (after_copying _ _ earlier _ _ _) = has_origin earlier

@@ -1,0 +1,669 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Propagation keeps a function's meaning.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type
+from RattleDenotation.Denotation use
+    finish_with, normally, or_fault, run_action, run_fetch, run_function, run_rvalue
+from RattleDenotation.Expressions use Locals, evaluate, holds_of, read, scalar_value, update
+from RattleDenotation.Vectors use as_index, becomes_bytes, build, lane_of, plan_for
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, IntTy, Local, Operand, Place, Rvalue, Ty, VectorOp, assign, bool,
+    constant, construct, copy, int, isize, operand, skip, store, unit, unreachable, usize, vector,
+    ◌⨾◌
+from RattleLanguage.Target use Target, signed_word, unsigned_word
+from RattleLanguage.Types use scalar, simd_of
+from RattleLanguage.Value use Value, aggregate, bool, has_nan, int, to_bits, to_values, unit
+from RattleMirOptimizer.Operands use PlaceBy, RvalueBy, arm_for, with_body
+from RattleMirOptimizer.Proofs.Bodies use append-skip
+from RattleMirOptimizer.Proofs.Locals.Alike use
+    ReadAlike, WriteAlike, by_cond, by_definition, by_return, by_storage, by_store, by_switch,
+    finishes_alike
+from RattleMirOptimizer.Proofs.Locals.Lanes use
+    built_numbers, folds_in_lane, index_in_lane, known_index
+from RattleMirOptimizer.Proofs.Locals.Numbers use HasBits, constant_bits, int_constant, int_of_type
+from RattleMirOptimizer.Proofs.Locals.Operands use place_at_most, rvalue_at_most, same_align
+from RattleMirOptimizer.Proofs.Locals.Partial use
+    AtMost, at_most_first, at_most_none, at_most_refl, at_most_trans
+from RattleMirOptimizer.Proofs.Locals.Parts use typed_as
+from RattleMirOptimizer.Proofs.Locals.Picks use by_pick
+from RattleMirOptimizer.Proofs.Locals.Rebuilding use rebuilds
+from RattleMirOptimizer.Proofs.Locals.Running use
+    AsksAlike, asks_nothing, assignment_asks, gives_plainly, run_rvalue-none, runner_of, same_runner
+from RattleMirOptimizer.Proofs.Locals.Simplify use
+    Holds, Settles, TrueOf, by_giving, by_stopping, composed_is_same, holds_after,
+    simplifies_at_most, true_equal, true_lanes, update_other, update_same, yields_settles,
+    yields_truth
+from RattleMirOptimizer.Proofs.Locals.Simulation use
+    Fits, Flows, Gives, Reads, Relation, Sides, Simulates, by_abort, by_append, by_asking, by_block,
+    by_cutting, by_exit, by_exits, by_fault, by_label, by_loop, by_new_assign, by_old_assign,
+    by_old_cond, by_old_switch, by_same_body, by_skip, by_state, by_statement, by_weakening,
+    finish_with-fits, push, refines_at, refines_write
+from RattleMirOptimizer.Proofs.Locals.Turns use by_turn
+from RattleMirOptimizer.Proofs.Locals.Vectors use as_kept, vectors_alike
+from RattleMirOptimizer.Proofs.Locals.WithBody use
+    AreTyped, StartsWith, sides_of, still_fits, typed_update, with_body_refines, with_body_starts
+from RattleMirOptimizer.Proofs.Refinement use
+    refines_bind, refines_fault, refines_op, refines_pure, refines_refl, refines_weaken
+from RattleMirOptimizer.Proofs.Refinement.Relation use Refines, Same, Setting
+from RattleMirOptimizer.Proofs.Vectors use
+    array_refines, built_refines, lane_action, run_vector, shuffle_refines
+from RattleMirOptimizer.Propagate use
+    Assigned, Composed, Covers, Ending, Fact, Facts, GivesLanes, Implies, InArm, IsPropagation,
+    IsVector, NothingNew, Propagated, Replaced, Simplifies, Yields, by_fact, by_itself, by_unit,
+    can_branch_on, cut_short, equals, folded, forgetting, has_lanes, in_turn, nothing_left,
+    of_abort, of_assign, of_block, of_common_arm, of_cond, of_definition, of_exit, of_folded_lanes,
+    of_known_cond, of_known_lanes, of_known_shuffle, of_known_switch, of_label, of_last_turn,
+    of_loop, of_no_change, of_pick, of_rebuilt_store, of_return, of_storage, of_store, of_switch,
+    of_turn, of_unreachable, stays, through_fresh, with_key, without_key
+from RattleMirOptimizer.Vectors use SameVector, same_each_lane, same_lane_indices
+from RattleTrees.Node use Node, ret
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev IsGiven : Option Action → Type 0
+IsGiven (some (ret _)) = Unit
+IsGiven _ = ⊥
+
+-- A value that an action gives is the only one that it can, if it settles.
+action_result : {setting : Setting} (result : Option Action)
+    → Refines setting
+        (λ (a b : Value). (a ≡ b) × (Settles result → result ≡ gives b))
+        (run_action result)
+        (run_action result)
+action_result none = refines_fault
+action_result (some (ret value)) = refines_pure value value (refl, λ _. refl)
+action_result (some (Node.op (inl (RattleDenotation.Operations.abort kind)) _)) =
+    refines_op (inl (RattleDenotation.Operations.abort kind)) λ answer. absurd answer
+action_result result =
+    refines_weaken
+      (λ _ _ same. (same,
+        elim [ by_stopping h ↦ absurd h | by_giving _ h ↦ absurd (subst IsGiven (sym h) tt) ]))
+      (refines_refl (run_action result))
+
+-- A loop of tries starts from an atomic update, which doesn't settle.
+fetch_result : {setting : Setting} (target : Target) (how : BinaryOp) (result : Option Action)
+    → Refines setting
+        (λ (a b : Value). (a ≡ b) × (Settles result → result ≡ gives b))
+        (run_fetch target how result)
+        (run_fetch target how result)
+fetch_result _ _ none = refines_fault
+fetch_result _ _ (some (ret _)) = refines_fault
+fetch_result _ _ (some (Node.op (inl (RattleDenotation.Operations.abort _)) _)) = refines_fault
+fetch_result target how result =
+    refines_weaken
+      (λ _ _ same. (same,
+        elim [ by_stopping h ↦ absurd h | by_giving _ h ↦ absurd (subst IsGiven (sym h) tt) ]))
+      (refines_refl (run_fetch target how result))
+
+rvalue_result : {setting : Setting} (target : Target) (e : Rvalue) (result : Option Action)
+    → Refines setting
+        (λ (a b : Value). (a ≡ b) × (Settles result → result ≡ gives b))
+        (run_rvalue target e result)
+        (run_rvalue target e result)
+rvalue_result target e result = elim (runner_of target e) [
+  | inl same ↦ refines_at (λ i. same i result) (λ i. same i result) (action_result result)
+  | inr (how, same) ↦
+      refines_at (λ i. same i result) (λ i. same i result) (fetch_result target how result)
+]
+
+gives_if_any : (found : Option Value) (action : Action)
+    → bind found gives ≡ some action
+    → (value : Value) × (some action ≡ gives value)
+gives_if_any none action p = absurd (none-ne-some action p)
+gives_if_any (some value) _ p = (value, sym p)
+
+abbrev key_of : Value → ℕ
+key_of (bool it) = cond it 1 0
+key_of (int ty n) = to_bits ty n
+key_of _ = 0
+
+int_key : (context : Context) (ty : Ty) (own : IntTy)
+    → concrete context ty ≡ some (scalar (int own))
+    → (value : Value) → has_type context value ty ≡ true
+    → scalar_value context ty (key_of value) ≡ some value
+int_key context ty own is_int value typed =
+    let (n, is_n, is_small) = int_of_type context ty own is_int value typed in
+    subst (λ it. scalar_value context ty (key_of it) ≡ some it) (sym is_n)
+      (int_constant context ty own is_int (to_bits own n) (to_bits-lt own n)
+        ∙ ap (λ it. some (Value.int own it)) (from_bits-to_bits own n is_small))
+
+-- A constant with the bits of a branch's operand reads as that operand.
+key_constant : (context : Context) (ty : Ty)
+    → can_branch_on ty ≡ true
+    → (value : Value) → has_type context value ty ≡ true
+    → scalar_value context ty (key_of value) ≡ some value
+key_constant context bool _ value typed = by_cases value typed
+  where
+    by_cases : (it : Value)
+        → has_type context it bool ≡ true
+        → scalar_value context bool (key_of it) ≡ some it
+    by_cases (bool true) _ = refl
+    by_cases (bool false) _ = refl
+    by_cases _ h = absurd (std.Bool.false≢true h)
+key_constant context (int own) _ value typed = int_key context (int own) own refl value typed
+key_constant context usize _ value typed =
+    int_key context usize (unsigned_word context.declarations.target) refl value typed
+key_constant context isize _ value typed =
+    int_key context isize (signed_word context.declarations.target) refl value typed
+key_constant _ _ h _ _ = absurd (std.Bool.false≢true h)
+
+mod _ (sides : Sides) where
+  -- The new body has the old one's values, and the facts hold there.
+  pub record Agree (facts : Facts) (l m : Locals) : Type 0 where
+    pub same : (x : Local) → x < length sides.old_types → m x ≡ l x
+    pub typed : AreTyped sides.context sides.new_types l
+    pub old_typed : AreTyped sides.context sides.old_types m
+    pub holds : Holds sides.context facts l
+
+  abbrev pub EndsIn : Ending → Relation
+  EndsIn (some facts) = Agree facts
+  EndsIn none = λ _ _. ⊥
+
+  abbrev pub ExitsTo : List Ending → ℕ → Relation
+  ExitsTo exits depth l m =
+      (wanted : Ending) → get_elem? exits depth ≡ some wanted → EndsIn wanted l m
+
+equal_reads : {context : Context} {locals : Locals} {value : Value} {a : Operand}
+    → TrueOf context locals value (equals a)
+    → Reads context locals a value
+equal_reads (true_equal reads) = reads
+
+unchanged : (l m : Locals) (x y : Local) (value : Value)
+    → l x ≡ some value
+    → m y ≡ l y
+    → (is_x : Bool) → eqb y x ≡ is_x
+    → cond is_x (some value) (m y) ≡ l y
+unchanged l _ x y _ has_value _ true same = sym (ap l ((eqb-eq-true_iff y x).0 same) ∙ has_value)
+unchanged _ _ _ _ _ _ agree false _ = agree
+
+unit_value : (context : Context) (value : Value) → has_type context value unit ≡ true → value ≡ unit
+unit_value _ unit _ = refl
+unit_value _ _ h = absurd (std.Bool.false≢true h)
+
+mod _ (sides : Sides) (starts : StartsWith sides.new_types sides.old_types) where
+  fewer_facts : {more fewer : Facts}
+      → Implies more fewer
+      → (l m : Locals) → Agree sides more l m
+      → Agree sides fewer l m
+  fewer_facts implies _ _ h = record {
+    same = h.same;
+    typed = h.typed;
+    old_typed = h.old_typed;
+    holds = record { each = λ x e found. h.holds.each x e (implies.has x e found) };
+  }
+
+  covered : (more fewer : Ending)
+      → Covers more fewer
+      → (l m : Locals) → EndsIn sides more l m
+      → EndsIn sides fewer l m
+  covered (some _) (some _) implies l m h = fewer_facts implies l m h
+  covered (some _) none h _ _ _ = h
+  covered none _ _ _ _ h = absurd h
+
+  -- An operand reads the same, or else nothing where the new one reads `()`.
+  replaced_cases : {facts : Facts} {l m : Locals} {a b : Operand}
+      → Agree sides facts l m
+      → Replaced sides.old_types facts a b
+      → (P : Option Value → Option Value → Type 0) → ((it : Option Value) → P it it)
+      → P none (some unit)
+      → P (read sides.context m a) (read sides.context l b)
+  replaced_cases {m} h (by_itself (copy x) is_old) P same _ =
+      subst (P (m x)) (h.same x ((ltb-eq-true_iff _ _).0 is_old)) (same _)
+  replaced_cases _ (by_itself (constant _ _) _) _ same _ = same _
+  replaced_cases {m} h (by_fact x a is_old knows) P same _ =
+      let (_, has_value, is_true) = h.holds.each x (equals a) knows in
+      subst (P (m x)) (h.same x is_old ∙ has_value ∙ sym (equal_reads is_true).is_read) (same _)
+  replaced_cases {m} h (by_unit x is_unit) P same unassigned = by_cases (m x) refl
+    where
+      by_cases : (found : Option Value) → m x ≡ found → P found (some unit)
+      by_cases none _ = unassigned
+      by_cases (some value) found =
+          let fit =
+            h.typed.each x value
+              (sym (h.same x (index_in_bounds sides.old_types x unit is_unit)) ∙ found) in
+          subst (λ it. P (some value) (some it))
+            (unit_value sides.context value (
+              subst (λ it. has_type sides.context value it ≡ true)
+                (some-injective fit.ty unit (sym fit.found ∙ starts.each x unit is_unit))
+                fit.typed))
+            (same _)
+
+  replaced_reads :
+      (facts : Facts) → ReadAlike sides.context (Agree sides facts) (Replaced sides.old_types facts)
+  replaced_reads _ = record {
+    at_most = λ _ _ h _ _ r. replaced_cases h r AtMost (λ _. at_most_refl) at_most_none;
+    same_nans = λ _ _ h _ _ r.
+        replaced_cases h r (λ a b. holds_of a has_nan ≡ holds_of b has_nan) (λ _. refl) refl;
+  }
+
+  evaluates_alike : {facts : Facts} {e f g : Rvalue} {l m : Locals}
+      → RvalueBy (Replaced sides.old_types facts) e f
+      → Simplifies sides.context facts f g
+      → Agree sides facts l m
+      → AtMost (evaluate sides.context m e) (evaluate sides.context l g)
+  evaluates_alike {facts} {l} {m} replaced simplified h =
+      at_most_trans
+        (rvalue_at_most sides.context m l ((replaced_reads facts).at_most l m h) replaced)
+        (simplifies_at_most sides.context facts l h.holds simplified)
+
+  -- Unless the old expression faults, both are run in the same way.
+  runs_alike : {facts : Facts} {e f g : Rvalue} {l m : Locals} (x : Local)
+      → RvalueBy (Replaced sides.old_types facts) e f
+      → Simplifies sides.context facts f g
+      → Agree sides facts l m
+      → (action : Action) → evaluate sides.context m e ≡ some action
+      → run_rvalue sides.context.declarations.target e
+        ≡ run_rvalue sides.context.declarations.target g
+  runs_alike {e} {l} {m} x replaced (folded f a folds) h action found =
+      let (value, given) =
+        gives_if_any (read sides.context l a) action
+          ((evaluates_alike replaced (folded f a folds) h).keeps action found) in
+      (gives_plainly sides.context m x e value (found ∙ given)).1
+  runs_alike _ replaced _ _ _ _ = same_runner sides.context.declarations.target replaced
+
+  asks_alike : {facts : Facts} {e f g : Rvalue} {l m : Locals} (x y : Local)
+      → RvalueBy (Replaced sides.old_types facts) e f
+      → Simplifies sides.context facts f g
+      → Agree sides facts l m
+      → AsksAlike sides.context sides.old_types (assign x e) m (assign y g) l
+  asks_alike {facts} {l} {m} x y replaced (stays _) h =
+      assignment_asks sides.context sides.old_types m l ((replaced_reads facts).at_most l m h) x y
+        replaced
+  asks_alike _ _ _ _ _ = asks_nothing refl
+
+  run_alike : {facts : Facts} {e f g : Rvalue} {l m : Locals} (x : Local)
+      → RvalueBy (Replaced sides.old_types facts) e f
+      → Simplifies sides.context facts f g
+      → Agree sides facts l m
+      → (found : Option Action) → evaluate sides.context m e ≡ found
+      → let result = evaluate sides.context l g in
+        Refines sides.setting
+          (λ (a b : Value). (a ≡ b) × (Settles result → result ≡ gives b))
+          (run_rvalue sides.context.declarations.target g result)
+          (run_rvalue sides.context.declarations.target e found)
+  run_alike {e} _ _ _ _ none _ =
+      refines_at refl (run_rvalue-none sides.context.declarations.target e) refines_fault
+  run_alike {g} {l} x replaced simplified h (some action) found =
+      refines_at refl
+        (λ i.
+          runs_alike x replaced simplified h action found i
+            (sym ((evaluates_alike replaced simplified h).keeps action found) i))
+        (rvalue_result sides.context.declarations.target g (evaluate sides.context l g))
+
+  both_written : {facts after : Facts} {l m : Locals} {x : Local} {value : Value}
+      → Agree sides facts l m
+      → Fits sides.context sides.old_types x value
+      → Holds sides.context after (update l x value)
+      → Fits sides.context sides.new_types x value
+        × Agree sides after (update l x value) (update m x value)
+  both_written {x} {value} h fit holds = (still_fits starts fit,
+      record {
+        same = λ y is_old. ap (cond (eqb y x) (some value)) (h.same y is_old);
+        typed = typed_update h.typed (still_fits starts fit);
+        old_typed = typed_update h.old_typed fit;
+        holds = holds;
+      })
+
+  forgets : {x : Local} {facts after : Facts}
+      → Assigned x NothingNew facts after
+      → WriteAlike sides (Agree sides facts) x x (Agree sides after)
+  forgets {x} assigned l _ h value fit =
+      both_written h fit (holds_after sides.context l x value assigned h.holds λ _ it. absurd it)
+
+  assigns_alike :
+      {exits : ℕ → Relation} {facts : Facts} {e f g : Rvalue} (after : Relation) (x y : Local)
+      → RvalueBy (Replaced sides.old_types facts) e f
+      → Simplifies sides.context facts f g
+      → ((l m : Locals)
+          → Agree sides facts l m
+          → (value : Value)
+          → ((fact : Fact) → Yields sides.context facts g fact → TrueOf sides.context l value fact)
+          → Fits sides.context sides.old_types x value
+          → Fits sides.context sides.new_types y value
+            × after (update l y value) (update m x value))
+      → Simulates sides exits (Agree sides facts) (assign x e ⨾ skip) (assign y g ⨾ skip) after
+  assigns_alike {exits} {facts} {e} {g} after x y replaced simplified writes =
+      by_asking (assign x e) (assign y g) (λ _ _ h. asks_alike x y replaced simplified h)
+        λ l m h.
+          let context = sides.context in
+          refines_bind (run_alike x replaced simplified h (evaluate context m e) refl)
+            λ other value (same, settled).
+              refines_write context sides.old_types m x value
+                (λ it. or_fault (bind it λ changed. some (normally changed))) refl
+                λ fit.
+                  let (new_fit, holds) =
+                    writes l m h value
+                      (λ _ yields.
+                        yields_truth context facts l h.holds {value = value} yields
+                          (record { is_given = settled (yields_settles l yields) }))
+                      fit in
+                  refines_at
+                    (ap (finish_with context sides.new_types l y) same
+                      ∙ finish_with-fits context sides.new_types l y value new_fit)
+                    refl
+                    (refines_pure (normally (update l y value)) (normally (update m x value)) holds)
+
+  stores_alike : {exits : ℕ → Relation} {facts : Facts} {p q r : Place} {a b : Operand}
+      → PlaceBy (Replaced sides.old_types facts) p q
+      → Composed sides.context facts q r
+      → Replaced sides.old_types facts a b
+      → Simulates sides exits
+          (Agree sides facts)
+          (store p a ⨾ skip)
+          (store r b ⨾ skip)
+          (Agree sides facts)
+  stores_alike {facts} {p} {r} place composed value =
+      by_store _ (replaced_reads facts) p r value λ l m h.
+        let reads = (replaced_reads facts).at_most l m h in
+        let same = composed_is_same sides.context facts l h.holds composed in
+        (record {
+          leads = λ next.
+              at_most_trans (place_at_most sides.context m l reads place next) (same.leads next);
+          align = same_align sides.context m l reads place ∙ same.align;
+        },
+          h)
+
+  in_arm : (value : Value) {facts inside : Facts} {b : Operand}
+      → InArm sides.new_types (key_of value) facts b inside
+      → (l m : Locals) → Agree sides facts l m × Reads sides.context l b value
+      → Agree sides inside l m
+  in_arm _ (without_key _) _ _ h = h.0
+  in_arm value {facts} (with_key x ty has_ty is_key) l _ (h, reads) = record {
+    same = h.same;
+    typed = h.typed;
+    old_typed = h.old_typed;
+    holds = record { each = λ y fact knows. by_position y fact knows.position knows.found };
+  }
+    where
+      by_position : (y : Local) (fact : Fact) (position : ℕ)
+          → get_elem? {A = Local × Fact} ((x, equals (constant ty (key_of value))) ∷ facts) position
+            ≡ some (y, fact)
+          → (it : Value) × (l y ≡ some it) × TrueOf sides.context l it fact
+      by_position y fact (suc position) found =
+          h.holds.each y fact (record { position = position; found = found })
+      by_position y fact zero found =
+          let fit = h.typed.each x value reads.is_read in
+          let typed =
+            subst (λ it. has_type sides.context value it ≡ true)
+              (some-injective fit.ty ty (sym fit.found ∙ has_ty)) fit.typed in
+          subst
+            (λ (pair : Local × Fact).
+              (it : Value) × (l pair.0 ≡ some it) × TrueOf sides.context l it pair.1)
+            (some-injective _ _ found) (value, reads.is_read,
+              true_equal (record { is_read = key_constant sides.context ty is_key value typed }))
+
+  inner_exits : (wanted : Ending) (exits : List Ending) (depth : ℕ) (l m : Locals)
+      → ExitsTo sides (wanted ∷ exits) depth l m
+      → push (EndsIn sides wanted) (ExitsTo sides exits) depth l m
+  inner_exits wanted _ zero _ _ h = h wanted refl
+  inner_exits _ _ (suc _) _ _ h = h
+
+  -- The old body takes the branch that the constant picks.
+  known_branch :
+      {exits : ℕ → Relation} {facts : Facts} {a : Operand} {ty : Ty} {bits : ℕ} {after : Relation}
+      {new taken : Body} (value : Value) (other : Body)
+      → Replaced sides.old_types facts a (constant ty bits)
+      → (HasBits bits value → other ≡ taken)
+      → Simulates sides exits (Agree sides facts) taken new after
+      → Simulates sides exits
+          (λ l m. Agree sides facts l m × Reads sides.context m a value)
+          other new after
+  known_branch {exits} {facts} {a} {ty} {bits} {after} {new} value _ r is_taken inner =
+      by_state λ l m (h, reads). (Agree sides facts, h,
+        subst (λ it. Simulates sides exits (Agree sides facts) it new after)
+          (sym (is_taken (
+              constant_bits sides.context ty bits value (
+                ((replaced_reads facts).at_most l m h a (constant ty bits) r).keeps value
+                  reads.is_read))))
+          inner)
+
+  mod _ {exits : ℕ → Relation} {own last : Facts} (x : Local) (ty lane : Ty) (lanes : List Operand)
+      (declared : get_elem? sides.old_types x ≡ some ty)
+      (is_vector : IsVector sides.context ty lane (length lanes))
+      (assigned : Assigned x (λ fact. fact ≡ has_lanes lanes) own last) where
+    builds : {old new : VectorOp} (l m : Locals) (action : Ty → ℕ → ℕ → Option Action)
+        → Agree sides own l m
+        → SameVector
+            (Replaced sides.old_types own)
+            (RvalueBy (Replaced sides.old_types own))
+            old new
+        → bind (becomes_bytes old) (read sides.context m)
+          ≡ bind (becomes_bytes new) (read sides.context l)
+        → ((nans : ℕ) → plan_for sides.context m ty nans old ≡ build sides.context m ty nans action)
+        → ((it : Ty) (index : ℕ) (a : Operand)
+            → is_vector.own ≡ scalar it
+            → get_elem? lanes index ≡ some a
+            → AtMost
+                (action it (length lanes) index)
+                (bind (read sides.context (λ _. none) a) gives))
+        → Refines sides.setting
+            (Flows (Agree sides last) exits)
+            (run_vector sides.context l
+              (get_elem? sides.new_types x)
+              new
+              (finish_with sides.context sides.new_types l x))
+            (run_vector sides.context m
+              (get_elem? sides.old_types x)
+              old
+              (finish_with sides.context sides.old_types m x))
+    builds l m action h alike bytes built each =
+        built_refines
+          (vectors_alike sides.context m l ((replaced_reads own).at_most l m h) _ _ (starts.each x))
+          (finish_with sides.context sides.new_types l x)
+          (finish_with sides.context sides.old_types m x) (read sides.context λ _. none) lanes ty
+          is_vector.own action alike bytes built (declared, is_vector.of_vector)
+          (λ it index a p q. as_kept (each it index a p q))
+          λ it values found.
+            let value = aggregate (simd_of (scalar it) (length lanes)) 0 (to_values values) in
+            finishes_alike x x l m value λ fit. both_written h fit (
+              holds_after sides.context l x value assigned h.holds λ _ is_new.
+                subst (TrueOf sides.context l value) (sym is_new)
+                  (true_lanes it (length lanes) values refl found))
+
+    pub lanes_simulate : {old new : VectorOp}
+        → SameVector
+            (Replaced sides.old_types own)
+            (RvalueBy (Replaced sides.old_types own))
+            old new
+        → GivesLanes sides.context sides.old_types own lane old lanes
+        → Simulates sides exits
+            (Agree sides own)
+            (vector x old ⨾ skip)
+            (vector x new ⨾ skip)
+            (Agree sides last)
+    lanes_simulate same_lane_indices each = by_statement _ _ refl λ l m h.
+        builds l m _ h same_lane_indices refl (λ _. refl)
+          λ it index a p q.
+            let (few, is) = each index a q in
+            rw is (index_in_lane sides.context lane it index (is_vector.of_lane ∙ ap some p) few)
+    lanes_simulate (same_each_lane {e} r) each = by_statement _ _ refl λ l m h.
+        builds l m (λ _. lane_action sides.context m e) h (same_each_lane r) refl (λ _. refl)
+          λ _ index a _ q.
+            folds_in_lane sides.context l m (length lanes) index h.holds
+              ((replaced_reads own).at_most l m h) (each index a q)
+    lanes_simulate _ never = absurd never
+
+  pub propagated_simulates : {exits : List Ending} {facts : Facts} {old new : Body} {after : Ending}
+      → Propagated sides.context sides.old_types sides.new_types exits facts old new after
+      → Simulates sides (ExitsTo sides exits) (Agree sides facts) old new (EndsIn sides after)
+  propagated_simulates nothing_left = by_skip λ _ _ h. h
+  propagated_simulates (in_turn first second) =
+      by_append (propagated_simulates first) (propagated_simulates second)
+  propagated_simulates (cut_short b first) = by_cutting b (propagated_simulates first)
+  propagated_simulates (forgetting {more} {after = ending} implies inner covers) =
+      by_weakening (fewer_facts implies) (covered more ending covers) (propagated_simulates inner)
+  propagated_simulates (of_assign x replaced simplified assigned) =
+      assigns_alike _ x x replaced simplified λ l _ h value are_true fit.
+        both_written h fit (holds_after sides.context l x value assigned h.holds are_true)
+  propagated_simulates
+        (through_fresh {middle} {after = last} {e} {g} x fresh replaced simplified is_new
+          has_its_type first second) =
+      let Between : Relation = λ l' m'.
+        (m : Locals) × (value : Value) × Agree sides middle l' m
+        × Fits sides.context sides.old_types x value
+        × (l' fresh ≡ some value)
+        × (update m x value ≡ m') in
+      by_append {a = assign x e ⨾ skip} {a' = assign fresh g ⨾ skip} {b = skip}
+        {b' = assign x (operand (copy fresh)) ⨾ skip}
+        (assigns_alike Between x fresh replaced simplified λ l m h value are_true fit.
+          let new_fit : Fits sides.context sides.new_types fresh value = record {
+            ty = fit.ty;
+            found = sym has_its_type ∙ fit.found;
+            typed = fit.typed;
+          } in
+          (new_fit, (m, value,
+            record {
+              same = λ y is_old.
+                  h.same y is_old
+                  ∙ sym (
+                      update_other l fresh y value (
+                        (eqb-eq-false_iff y fresh).1
+                          λ is_fresh. omega only (is_old, is_new, is_fresh)));
+              typed = typed_update h.typed new_fit;
+              old_typed = h.old_typed;
+              holds = holds_after sides.context l fresh value first h.holds are_true;
+            },
+            fit, update_same l fresh value, refl)))
+        (by_new_assign x (operand (copy fresh)) λ l _ (m, value, h, fit, has_value, is_updated).
+          let given : Gives sides.context l (operand (copy fresh)) value = record {
+            is_given = ap (λ (it : Option Value). bind it gives) has_value;
+          } in
+          let (new_fit, agree) = both_written h fit (
+            holds_after sides.context l x value second h.holds
+              λ _ yields. yields_truth sides.context middle l h.holds yields given) in
+          (value, given, new_fit, subst (Agree sides last (update l x value)) is_updated agree))
+  propagated_simulates (of_no_change {facts = own} {e} x replaced simplified) =
+      by_old_assign x e λ l m h. (l x,
+        record { keeps = (evaluates_alike replaced simplified h).keeps },
+        λ value has_value fit. record {
+          same = λ y is_old. unchanged l m x y value has_value (h.same y is_old) (eqb y x) refl;
+          typed = h.typed;
+          old_typed = typed_update h.old_typed fit;
+          holds = h.holds;
+        })
+  propagated_simulates (of_definition {facts = own} x definition assigned) =
+      by_definition _ (replaced_reads own) x x definition (starts.each x) (forgets assigned)
+  propagated_simulates (of_known_lanes {facts = own} x _ _ _ numbers r built are_numbers assigned) =
+      by_statement _ _ refl λ l m h.
+        array_refines
+          (vectors_alike sides.context m l ((replaced_reads own).at_most l m h) _ _ (starts.each x))
+          (finish_with sides.context sides.new_types l x)
+          (finish_with sides.context sides.old_types m x) r
+          λ lane count variant values found.
+            let value = aggregate (simd_of lane count) 0 values in
+            finishes_alike x x l m value λ fit. both_written h fit (
+              holds_after sides.context l x value assigned h.holds λ _ is_new.
+                subst (TrueOf sides.context l value) (sym is_new) (
+                  built_numbers sides.context l _ _ variant 0 values h.holds built are_numbers
+                    found))
+  propagated_simulates (of_folded_lanes x ty lane lanes same declared is_vector each assigned) =
+      lanes_simulate x ty lane lanes declared is_vector assigned same each
+  propagated_simulates (of_known_shuffle {facts = own} {c} x indices numbers r s t knows assigned) =
+      by_statement _ _ refl λ l m h.
+        let reads = (replaced_reads own).at_most l m h in
+        shuffle_refines (vectors_alike sides.context m l reads _ _ (starts.each x)) _ _ c numbers r
+          s
+          (λ count lane. as_kept (
+            at_most_trans
+              (at_most_first as_index
+                (at_most_first (lane_of count lane) (reads c (copy indices) t)))
+              (known_index sides.context l h.holds knows count lane)))
+          λ result. finishes_alike x x l m result (forgets assigned l m h result)
+  propagated_simulates (of_store place composed value) = stores_alike place composed value
+  propagated_simulates
+        (of_rebuilt_store {facts = own} {p} {r} {a} x ty variant fields place composed stored has_ty
+          built) =
+      by_append {middle = Agree sides own} {a = skip}
+        {a' = assign x (construct ty variant fields) ⨾ skip} {b = store p a ⨾ skip}
+        {b' = store r (copy x) ⨾ skip}
+        (by_new_assign x (construct ty variant fields) λ l m h.
+          let (value, has_value, _) = h.holds.each x _ built.of_variant in
+          let fit = h.typed.each x value has_value in
+          let same : update l x value ≡ l =
+            λ i y. unchanged l l x y value has_value refl (eqb y x) refl i in
+          (value,
+            rebuilds sides.context l ty value h.holds built has_value (typed_as ty fit has_ty), fit,
+            subst (λ it. Agree sides own it m) (sym same) h))
+        (stores_alike place composed stored)
+  propagated_simulates (of_storage x ty assigned inner) =
+      by_storage x ty (forgets assigned) (propagated_simulates inner)
+  propagated_simulates (of_label number) = by_label number
+  propagated_simulates (of_cond {facts = own} r if_true if_false on_true on_false written) =
+      let first =
+        by_weakening (in_arm (bool true) if_true) (λ _ _ h. h) (propagated_simulates on_true) in
+      let second =
+        by_weakening (in_arm (bool false) if_false) (λ _ _ h. h) (propagated_simulates on_false) in
+      by_cond _ (replaced_reads own) r written (elim [ true ↦ first | false ↦ second ])
+  propagated_simulates (of_known_cond {a} {t} {f} _ _ r inner) =
+      let taken = propagated_simulates inner in
+      by_old_cond a t f λ is_true.
+        known_branch (bool is_true) (cond is_true t f) r (λ h. ap (λ it. cond it t f) h.0) taken
+  propagated_simulates (of_switch {facts = own} _ r keys each written) =
+      by_switch _ (replaced_reads own) r written λ ty n.
+        by_weakening (in_arm (int ty n) (keys (to_bits ty n))) (λ _ _ h. h)
+          (propagated_simulates (each (to_bits ty n)))
+  propagated_simulates (of_known_switch {a} arms _ _ r inner) =
+      let taken = propagated_simulates inner in
+      by_old_switch a arms λ ty n.
+        known_branch (int ty n) (arm_for arms (to_bits ty n)) r (λ h. ap (arm_for arms) h.0) taken
+  propagated_simulates (of_common_arm {a} {arms} each inner) =
+      let rest = propagated_simulates inner in
+      by_old_switch a arms λ ty n. elim (each (to_bits ty n)) [
+        | inl same ↦ rw same (by_weakening (λ _ _ h. h.0) (λ _ _ h. h) rest)
+        | inr faults ↦ rw faults (by_fault unreachable λ _ _ _. refl)
+      ]
+  propagated_simulates (of_pick {facts = own} {b} x i picked is_index r picks each written) =
+      by_pick x i picked is_index (λ _ _ h. h.old_typed)
+        (λ l m h. (replaced_reads own).at_most l m h (copy i) b r) picks
+        (λ bits. propagated_simulates (each bits)) written
+  propagated_simulates (of_block {exits = outer} {after = own} inner) =
+      by_block (by_exits (inner_exits own outer) (propagated_simulates inner))
+  propagated_simulates (of_loop {exits = outer} {facts = own} inner) =
+      by_loop (by_exits (inner_exits (some own) outer) (propagated_simulates inner))
+  propagated_simulates (of_turn turn others) =
+      by_turn (propagated_simulates turn) (propagated_simulates others)
+  propagated_simulates (of_last_turn {first} rest turn) = by_same_body (append-skip first) (
+      by_turn {later = skip} (propagated_simulates turn)
+        (record { runs = λ _ _ never. absurd never }))
+  propagated_simulates (of_exit {facts = own} depth covers) =
+      by_exit depth λ l m h wanted found. covered (some own) wanted (covers wanted found) l m h
+  propagated_simulates (of_return {facts = own} r) = by_return _ (replaced_reads own) r
+  propagated_simulates (of_abort kind) = by_abort kind
+  propagated_simulates of_unreachable = by_fault unreachable λ _ _ _. refl
+
+pub propagation_refines :
+    (setting : Setting) (context : Context) (f : Function) (more : List Ty) (body : Body)
+    → IsPropagation context f more body
+    → (arguments : List Value)
+    → Refines setting Same
+        (run_function context (with_body f more body) arguments)
+        (run_function context f arguments)
+propagation_refines setting context f more body it =
+    with_body_refines setting f more body context
+      let sides = sides_of setting f more body context in
+        let starts = with_body_starts f more body in
+        record {
+          before = Agree sides [];
+          after = EndsIn sides it.ending;
+          exits = ExitsTo sides [];
+          starts = λ _ given. record {
+            same = λ _ _. refl;
+            typed = record {
+              each = λ x value has_value. still_fits starts (given.typed.each x value has_value);
+            };
+            old_typed = given.typed;
+            holds = record { each = λ _ _ h. absurd (none-ne-some _ h.found) };
+          };
+          simulates = propagated_simulates sides starts it.of_body;
+        }

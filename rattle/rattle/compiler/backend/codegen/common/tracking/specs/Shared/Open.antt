@@ -1,0 +1,186 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that gives an open local its value.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, address, operand
+from Rattle.mid.types use Addr, Operand as Word
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Homes use IsImage, address_of, in_buffer, uses
+from Rattle.o3_tracking.specs.Known use
+    IsUnshared, Known, Run, Scope, base, result_room, size_in, size_of, types, without
+use Rattle.o3_tracking.specs.Reading.Updating as Reading
+from Rattle.o3_tracking.specs.Shared.Borrowing use Outlasts
+from Rattle.o3_tracking.specs.Shared.Loans use Loan, Loans, Source, buffer, caller
+from Rattle.o3_tracking.specs.Statements use Facts, reader_of
+from Rattle.o3_tracking.specs.Within use Finds, Taken
+from Rattle.x64_refinement.specs.Convention use by_address, padded
+from RattleDenotation.Context use has_type
+from RattleDenotation.Expressions use update
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Local, Ty
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, true
+from std.List use ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub own_loan : Local → Loan
+own_loan local = record { local = local; source = buffer local; is_whole = true }
+
+abbrev pub room_loan : Local → (within : Source) → Loan
+room_loan local within = record { local = local; source = within; is_whole = true }
+
+-- These have the static loans that don't end with the target's value.
+abbrev pub HaveOthers : (actual static : Loans) (target : Local) → Type 0
+HaveOthers actual static target =
+    (loan : Loan) → IsIn loan static → Outlasts loan (buffer target) → IsIn loan actual
+
+-- The loan's local has no value yet, and as much as `image` says is at `start`.
+abbrev pub drafted : Known → Loans → Local → (start : ℕ) → Mir.Bytes → Known
+drafted known loans target start image = record (without known target) {
+  images = λ local. cond (eqb local target) image (known.images local);
+  loans = loans;
+  lent_at = λ local. cond (eqb local target) start (known.lent_at local);
+}
+
+pub record IsDraft (known : Known) (loan : Loan) (start : ℕ) : Type 0 where
+  pub is_unset : known.locals loan.local ≡ none
+  pub is_listed : IsIn loan known.loans
+  pub is_at : known.lent_at loan.local ≡ start
+
+mod _ (it : Run) where
+  abbrev pub buffer_of : Local → Option ℕ
+  buffer_of local = address_of (base it) it.pin (it.plan.home local)
+
+  -- Where the code may build a local's value.
+  pub data IsRoom (target : Local) (start : ℕ) : Source → Type 0 where
+    its_buffer : buffer_of target ≡ some start → IsRoom target start (buffer target)
+    result_place :
+        it.result_passing ≡ by_address
+        → result_room it ≡ range start (padded (size_of it target))
+        → IsUnshared it
+        → IsRoom target start caller
+
+  abbrev pub IsAddress : Addr → (start : ℕ) → Facts
+  IsAddress place start regs _ = address (base it) regs place ≡ start
+
+  -- The value of the loan's local is at `start`, and another local may borrow it so.
+  abbrev pub HasSource : Known → Loan → (start : ℕ) → Type 0
+  HasSource known loan start =
+      ((it.plan.home loan.local ≡ in_buffer start) × (loan ≡ own_loan loan.local))
+      ⊎ (IsIn loan known.loans × (known.lent_at loan.local ≡ start))
+
+  pub record FindsBuffer (taken : Taken) (from to : Code) (local : Local) (result : Addr)
+      : Type 1 where
+    pub start : ℕ
+    pub is_buffer : buffer_of local ≡ some start
+    pub is_open : it.plan.is_open local ≡ true
+    pub finds : (known : Known) (now : MirState) (tree : Computation)
+        → Finds it taken from to known now tree
+            (λ _ _. Unit)
+            (λ (_ : Unit {0}). tree)
+            (λ _ _. Unit)
+            λ _ _. IsAddress result start
+
+  pub record FindsRoom (taken : Taken) (from to : Code) (local : Local) (within : Source)
+      (result : Addr) : Type 1 where
+    pub start : ℕ
+    pub is_room : IsRoom local start within
+    pub finds : (known : Known) (now : MirState) (tree : Computation)
+        → Finds it taken from to known now tree
+            (λ _ _. Unit)
+            (λ (_ : Unit {0}). tree)
+            (λ _ _. Unit)
+            λ _ _. IsAddress result start
+
+  pub record FindsSource (taken : Taken) (from to : Code) (static : Loans) (loan : Loan)
+      (result : Addr) : Type 1 where
+    pub is_open : it.plan.is_open loan.local ≡ true
+    pub start : Known → ℕ
+    pub finds : (known : Known) (now : MirState) (tree : Computation)
+        → (IsIn loan static → IsIn loan known.loans)
+        → is_some (known.locals loan.local) ≡ true
+        → HasSource known loan (start known)
+          × Finds it taken from to known now tree
+              (λ _ _. Unit)
+              (λ (_ : Unit {0}). tree)
+              (λ _ _. Unit)
+              λ _ _. IsAddress result (start known)
+
+  pub record FindsSize (taken : Taken) (from to : Code) (ty : Ty) (result : Word) : Type 1 where
+    pub finds : (known : Known) (now : MirState) (tree : Computation) (value : Value)
+        → has_type it.context value ty ≡ true
+        → Finds it taken from to known now tree
+            (λ _ _. Unit)
+            (λ (_ : Unit {0}). tree)
+            (λ _ _. Unit)
+            λ _ _ regs _. operand regs result ≡ size_in it.context (some ty)
+
+  abbrev pub Updates :
+      Scope
+      → Taken
+      → (from to : Code) → Known
+      → MirState
+      → Computation
+      → (Given : Facts) (IsNext : Known → Type 0) → Type 1
+  Updates = Reading.Updates (reader_of it)
+
+  abbrev pub Settles :
+      Scope
+      → Taken
+      → (from to : Code) → Known
+      → MirState
+      → Computation
+      → (Given : Facts) (IsNext : Known → Type 0) (Then : Regs → Type 0) → Type 1
+  Settles = Reading.Settles (reader_of it)
+
+  abbrev pub IsDefined : Known → Local → Value → (after : Loans) → Known → Type 0
+  IsDefined known target value after next =
+      (next.locals ≡ update known.locals target value)
+      × (next.loans ≡ after)
+      × ((local : Local)
+          → ¬ (local ≡ target)
+          → (next.images local ≡ known.images local) × (next.lent_at local ≡ known.lent_at local))
+
+  -- It speaks only of registers that are taken, and not of the target's.
+  abbrev pub IsBeside : Taken → (target : Local) (Kept : Regs → Type 0) → Type 0
+  IsBeside taken target Kept =
+      (regs new : Regs)
+      → ((register : ℕ)
+          → register < taken.registers
+          → uses (it.plan.home target) register ≡ false
+          → new register ≡ regs register)
+      → Kept regs
+      → Kept new
+
+  -- The draft at this address becomes the local's value, where it is or in the local's buffer.
+  -- Other drafts stay.
+  pub record Defines (taken : Taken) (from to : Code) (loan : Loan) (place : Addr)
+      (before after : Loans) : Type 1 where
+    pub defines :
+        (scope : Scope) (known : Known) (now : MirState) (tree : Computation) (value : Value)
+        (ty : Ty) (start : ℕ) (drafts : Loans) (Kept : Regs → Type 0)
+        → scope.owned loan.local ≡ none
+        → get_elem? (types it) loan.local ≡ some ty
+        → has_type it.context value ty ≡ true
+        → IsImage it.context.declarations value (known.images loan.local)
+        → IsDraft known loan start
+        → HaveOthers known.loans before loan.local
+        → ((other : Loan)
+            → IsIn other drafts
+            → IsIn other known.loans × Outlasts other (buffer loan.local))
+        → IsBeside taken loan.local Kept
+        → Settles scope taken from to known now tree
+            (λ regs bytes. IsAddress place start regs bytes × Kept regs)
+            (IsDefined known loan.local value (after ++ drafts))
+            Kept

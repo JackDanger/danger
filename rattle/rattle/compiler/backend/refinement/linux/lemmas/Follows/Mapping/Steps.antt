@@ -1,0 +1,556 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps of kernel code that change only the address space, and the code that `mmap` and `munmap` share.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+from Rattle.linux.specs.Lemmas.Follows.Calls use HasResult, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Always, Becomes, Folds, Stay, Then, Wp, at_return
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Layouts use with_growth
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Updates use Rest, lifted, only_stack, rest_of
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use Opens, in_window, opens_nothing
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    assigned_other, logs, other_id, own_task, queue_keeps, seating_keeps, unchanged, wp_attempt,
+    wp_bind, wp_demand, wp_fail, wp_get, wp_get_modify, wp_modify, wp_pure, wp_request, wp_weaken,
+    wp_when
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    Accounts, IsQueue, IsSeating, KeepsMemory, Knows, Local, Scene, Sees, Setup, allocator_of,
+    ends_with, host_of, is_leaving, pages_in, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Space use
+    AreLeaving, AreMovable, Growth, IsLayout, Layout, Reservations, Reserves, growth_of, layout_of,
+    layout_with, pages_of, right_is_present
+from Rattle.linux.specs.Lemmas.Follows.Table use same_table
+from Rattle.x86_processor.specs.Instruction use Registers
+from Rattle.x86_processor.specs.Lemmas.User.Changes use pages_match
+from Rattle.x86_processor.specs.Lemmas.User.Matches use Pages
+from RattleBehavior.Behavior use Ledger
+from RattleFunction.Processor use Processor
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Holds, IsWithin, Store, assigned, patched, through
+from RattleThreads.Kernel use Service, changes_pages, waits, whole_pages
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, answered, asleep, in_kernel, woken_up
+from RattleThreads.Runs use ProcessSteps, is_being_filled, is_pinned, service_of, stays
+from X86.Base.Bits use toNat
+from X86.State.Translation use AccessKind
+use X86.Std.Option
+from X86User.Linux.Choose use choose
+from X86User.Linux.Interface use AllocVerdict, KernelChoice
+use X86User.Linux.Mm.Allocator
+from X86User.Linux.Mm.Allocator use
+    AllocRequest-refusal, AllocRequest-removed, AllocRequest-splits, AllocResult, allocate
+from X86User.Linux.Mm.FileMap use releaseFileMaps
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.PageRange use pagesFor
+from X86User.Linux.Mm.Pages use inDoubt
+from X86User.Linux.Mm.Placement use AllocRequest-outcome
+from X86User.Linux.Mm.Remapping use changingSpace, checkedRequest, remapping
+from X86User.Linux.Mm.Stack use liftStack, splitStack
+from X86User.Linux.Monad use M, notify, orFail
+from X86User.Linux.State use AllocRequest, MmState, PageRange, State, onMm
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use get, request
+use X86User.Machine.KernelProg
+from X86User.Machine.KernelProg use KernelReq, ask, exit, ret
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub sees_the_same : (buffer : List Store) (old new : ℕ → ℕ) (address : ℕ)
+    → new address ≡ old address
+    → through buffer new address ≡ through buffer old address
+sees_the_same [] _ _ _ same = same
+sees_the_same (oldest ∷ rest) old new address same =
+    sees_the_same rest (patched oldest.patch old) (patched oldest.patch new) address
+      (grind_qf only same)
+
+sleeper_fills_nothing : {processor : Processor} (task : Task processor) (address : ℕ)
+    → is_some (sleeps_on task) ≡ true
+    → is_being_filled task address ≡ false
+sleeper_fills_nothing (in_kernel _ (waits _ _ _) (asleep _)) _ _ = refl
+sleeper_fills_nothing _ _ never = absurd (false≢true never)
+
+-- The tasks of other threads stay as they are.
+pub record Retasks {setup : Setup} (now : Scene setup) (id : ThreadId)
+    (tasks : ThreadId → Task (processor_of setup)) : Type 0 where
+  pub queue : IsQueue now.seats tasks now.kernel.futexQueue
+  pub seating : IsSeating now.seats tasks now.process.task_count now.kernel.current
+  pub others : (other : ThreadId) → other ≢ id → tasks other ≡ now.process.tasks other
+
+-- Pages may come and go, but no byte that stays is changed.
+pub record KeepsBytes (old new : Pages) (before after : ℕ → ℕ)
+    (was_stable is_stable : ThreadId → ℕ → Bool) : Type 0 where
+  pub same_bytes : (address : ℕ) → old.is_present address ≡ true → after address ≡ before address
+  pub same_frames : (address : ℕ)
+      → old.is_present address ≡ true
+      → new.is_present address ≡ true
+      → new.frame_of (address / 4096) ≡ old.frame_of (address / 4096)
+  pub new_pages : (address : ℕ)
+      → old.is_present address ≡ false
+      → new.is_present address ≡ true
+      → (old.is_spare (new.frame_of (address / 4096)) ≡ true) × (after address ≡ 0)
+  pub fewer_spare : (frame : ℕ) → new.is_spare frame ≡ true → old.is_spare frame ≡ true
+  pub less_stable :
+      (id : ThreadId) (address : ℕ) → is_stable id address ≡ true → was_stable id address ≡ true
+
+pub bytes_unchanged : (pages : Pages) (ram : ℕ → ℕ) (stable : ThreadId → ℕ → Bool)
+    → KeepsBytes pages pages ram ram stable stable
+bytes_unchanged _ _ _ = record {
+  same_bytes = λ _ _. refl;
+  same_frames = λ _ _ _. refl;
+  new_pages = λ _ off on. absurd (false≢true (sym off ∙ on));
+  fewer_spare = λ _ it. it;
+  less_stable = λ _ _ it. it;
+}
+
+kept_in_place :
+    {old new : Pages} {ram : ℕ → ℕ} {was_stable is_stable : ThreadId → ℕ → Bool} (memory : Buffered)
+    → new.image ≡ old.image
+    → KeepsBytes old new memory.ram ram was_stable is_stable
+    → KeepsMemory old new memory (record memory { ram = ram }) was_stable is_stable
+kept_in_place {new} {ram} _ same_image kept = record {
+  same_frames = kept.same_frames;
+  matches = λ _ _ valid in_buffer matches.
+      pages_match valid.0 matches new ram valid.1 same_image kept.same_bytes kept.same_frames
+        kept.new_pages kept.fewer_spare in_buffer;
+  less_stable = kept.less_stable;
+}
+
+-- What a step does to the middle machine, and to the ghost state.
+pub record Change (setup : Setup) : Type 0 where
+  pub tasks : ThreadId → Task (processor_of setup)
+  pub mapped : ℕ → Bool
+  pub leaving : ℕ → Bool
+  pub stable : ThreadId → ℕ → Bool
+  pub ram : ℕ → ℕ
+  pub ledger : Ledger
+  pub has_stack : Bool
+  pub main_stack : Range
+  pub reserved : Reservations
+
+mod _ {setup : Setup} where
+  abbrev pub no_change : Scene setup → Change setup
+  no_change now = record {
+    tasks = now.process.tasks;
+    mapped = now.process.mapped;
+    leaving = now.process.leaving;
+    stable = now.process.stable;
+    ram = now.process.memory.ram;
+    ledger = now.process.ledger;
+    has_stack = now.process.has_stack;
+    main_stack = now.process.main_stack;
+    reserved = now.reserved;
+  }
+
+  abbrev pub changed : Scene setup → MmState → Change setup → Scene setup
+  changed now mm change = record now {
+    kernel = record now.kernel { mm = mm };
+    process = record now.process {
+      tasks = change.tasks;
+      mapped = change.mapped;
+      leaving = change.leaving;
+      stable = change.stable;
+      memory.ram = change.ram;
+      ledger = change.ledger;
+      has_stack = change.has_stack;
+      main_stack = change.main_stack;
+    };
+    reserved = change.reserved;
+  }
+
+  -- The part of a step that is about pages.
+  pub record Repages (slot : ℕ) (now : Scene setup) (layout : Layout) (reserved : Reservations)
+      (mapped gone : ℕ → Bool) (stable : ThreadId → ℕ → Bool) (ram : ℕ → ℕ) (has_stack : Bool)
+      (stack : Range) (growth : Growth) : Type 0 where
+    pub is_layout : IsLayout setup.loading layout reserved mapped has_stack growth
+    pub movable : AreMovable layout reserved mapped has_stack stack
+    pub leaving : AreLeaving setup.loading layout reserved mapped has_stack gone
+    pub keeps_memory :
+        KeepsBytes
+          (pages_in now)
+          (pages_of setup.loading reserved mapped)
+          now.process.memory.ram ram now.process.stable stable
+    pub keeps_stable : (id : ThreadId) (address : ℕ)
+        → stable id address ≡ true
+        → now.process.mapped address ≡ true
+        → mapped address ≡ true
+    pub keeps_holders : (page other : ℕ)
+        → other ≢ slot
+        → now.reserved.holder page ≡ some other
+        → reserved.holder page ≡ some other
+
+pub still_reserves :
+    (old new : Layout) (before after : Reservations) (slot : ℕ) (part : Option PageRange)
+    → ((page : ℕ) → before.holder page ≡ some slot → after.holder page ≡ some slot)
+    → Reserves old before slot part
+    → Reserves new after slot part
+still_reserves _ _ _ _ _ none _ _ = tt
+still_reserves _ _ _ _ _ (some _) keeps held = λ page inside. keeps page (held page inside)
+
+mod _ {setup : Setup} {slot : ℕ} (stay : Stay setup) {now : Scene setup}
+    (sees : Sees slot stay.local now) where
+  still_seen : (ram : ℕ → ℕ) (other : ℕ) (theirs : Local setup)
+      → ((address : ℕ)
+          → (pages_in now).is_present address ≡ true
+          → ram address ≡ now.process.memory.ram address)
+      → Knows other theirs now
+      → Holds (through (now.process.memory.buffers theirs.id) ram) theirs.seen
+  still_seen ram _ theirs same knows address n found =
+      let is_filled = knows.seen.0 address (ap is_some found) in
+      let filled : is_being_filled (now.process.tasks theirs.id) address ≡ true = elim knows.task [
+        | inl it ↦ ap (λ task. is_being_filled task address) it ∙ is_filled
+        | inr it ↦
+            absurd (false≢true (sym (sleeper_fills_nothing theirs.task address it.0) ∙ is_filled))
+      ] in
+      sees_the_same (now.process.memory.buffers theirs.id) now.process.memory.ram ram address (
+        same address (
+          right_is_present sees.scene.layout AccessKind.write address
+            ((sees.sound theirs.id).fills address filled).is_mapped))
+      ∙ knows.seen.1 address n found
+
+  pub changes_space :
+      (mm : MmState) (change : Change setup) (task : Task (processor_of setup))
+      (held : Option PageRange) {labels : List Middle.Label}
+      → ProcessSteps (host_of setup) now.process labels (changed now mm change).process
+      → Retasks now stay.local.id change.tasks
+      → (change.tasks stay.local.id ≡ task)
+        ⊎ ((is_some (sleeps_on task) ≡ true) × (change.tasks stay.local.id ≡ woken_up task))
+      → (is_pinned stay.local.task ≡ is_pinned task)
+        × (is_being_filled stay.local.task ≡ is_being_filled task)
+        × (sleeps_on task ≡ sleeps_on stay.local.task)
+      → Opens setup.loading
+          (layout_of now.kernel)
+          (layout_with now.kernel.vdsoMap mm)
+          (in_window task)
+      → (stay.is_returning ≡ false
+          → (address : ℕ) → in_window stay.local.task address ≡ true
+          → in_window task address ≡ true)
+      → rest_of mm ≡ rest_of now.kernel.mm
+      → Repages slot now
+          (layout_with now.kernel.vdsoMap mm)
+          change.reserved change.mapped change.leaving change.stable change.ram change.has_stack
+          change.main_stack
+          (growth_of mm)
+      → Reserves (layout_with now.kernel.vdsoMap mm) change.reserved slot held
+      → Accounts change.ledger now.events mm.allocHistory
+      → Becomes slot stay now
+          (record now.kernel { mm = mm })
+          now.events
+          (record stay.local { task = task; reserved = held })
+  changes_space mm change _ _ {labels} steps retasks own same_pins opens keeps_window same_rest
+        repages reserves ledger =
+      let plain = sees.scene.plain in
+      record {
+        process = (changed now mm change).process;
+        reserved = change.reserved;
+        moves = record {
+          labels = labels;
+          steps = steps;
+          is_scene = record {
+            plain = (plain.0, plain.1, ap (λ (it : Rest). it.files) same_rest ∙ plain.2, plain.3,
+                ap (λ (it : Rest). it.faults) same_rest ∙ plain.4,
+                ap (λ (it : Rest). it.locks) same_rest ∙ plain.5, plain.6,
+                ap (λ (it : Rest). it.stack_limit) same_rest ∙ plain.7,
+                ap (λ (it : Rest). it.shared) same_rest ∙ plain.8, plain.9);
+            group = sees.scene.group;
+            layout = repages.is_layout;
+            movable = repages.movable;
+            leaving = repages.leaving;
+            queue =
+                subst (λ (it : Rest). IsQueue now.seats change.tasks it.queue) (sym same_rest)
+                  retasks.queue;
+            seating = retasks.seating;
+            is_running = sees.scene.is_running;
+            set_up = sees.scene.set_up;
+            ordinary = sees.scene.ordinary;
+            trace = sees.scene.trace;
+            ledger = ledger;
+          };
+          keeps_memory = kept_in_place now.process.memory refl repages.keeps_memory;
+          keeps_stable = repages.keeps_stable;
+          keeps_ending = λ ending. ending;
+          keeps_held = λ _ it. it;
+          keeps_others = λ other theirs differ knows.
+              let same = retasks.others theirs.id (other_id sees other theirs differ knows) in
+              record {
+                seat = knows.seat;
+                task = elim knows.task [
+                  | inl it ↦ inl (same ∙ it)
+                  | inr it ↦ inr (it.0, same ∙ it.1)
+                ];
+                mood = knows.mood;
+                reserved =
+                    still_reserves (layout_of now.kernel) (layout_with now.kernel.vdsoMap mm)
+                      now.reserved change.reserved other theirs.reserved
+                      (λ page. repages.keeps_holders page other differ) knows.reserved;
+                drained = knows.drained;
+                seen = (knows.seen.0,
+                    still_seen change.ram other theirs repages.keeps_memory.same_bytes knows);
+              };
+        };
+        knows = record {
+          seat = sees.knows.seat;
+          task = own;
+          mood = sees.knows.mood;
+          reserved = reserves;
+          drained = sees.knows.drained;
+          seen = (subst (IsWithin stay.local.seen) same_pins.1 sees.knows.seen.0,
+              still_seen change.ram slot stay.local repages.keeps_memory.same_bytes sees.knows);
+        };
+        same_count = refl;
+        table = same_table;
+        opens = opens;
+        keeps_window = keeps_window;
+        guards = λ _ _ guarded. (same_pins.2 ∙ guarded.0,
+            λ address inside. elim (guarded.1 address inside) [
+              | inl it ↦ inl (it.0,
+                  grind_qf only (ap (λ (pinned : ℕ → Bool). pinned address) same_pins.0, it.1))
+              | inr it ↦ inr (it.0, sym (λ i. same_pins.1 i address) ∙ it.1)
+            ]);
+      }
+
+  pub same_tasks : Retasks now stay.local.id now.process.tasks
+  same_tasks = record {
+    queue = sees.scene.queue;
+    seating = sees.scene.seating;
+    others = λ _ _. refl;
+  }
+
+  pub new_task : (task : Task (processor_of setup))
+      → sleeps_on stay.local.task ≡ none
+      → ends_with stay.local.task ≡ none
+      → is_leaving stay.local.task ≡ false
+      → sleeps_on task ≡ none
+      → Retasks now stay.local.id (assigned now.process.tasks stay.local.id task)
+  new_task task awake no_end no_exit stays_awake =
+      let own = own_task sees awake in
+      record {
+        queue =
+            queue_keeps stay.local.id task sees.scene.queue
+              (stays_awake ∙ sym (ap (sleeps_on {processor = processor_of setup}) own ∙ awake));
+        seating =
+            seating_keeps stay.local.id task slot sees.scene.seating sees.knows.seat
+              (ap (ends_with {processor = processor_of setup}) own ∙ no_end)
+              (ap (is_leaving {processor = processor_of setup}) own ∙ no_exit);
+        others = λ other. assigned_other now.process.tasks stay.local.id other task;
+      }
+
+  pub has_claimed :
+      sleeps_on stay.local.task ≡ none
+      → changes_pages (service_of stay.local.task) ≡ true
+      → now.process.has_stack ≡ true
+  has_claimed awake changes =
+      (sees.sound stay.local.id).has_stack (rw (own_task sees awake) changes)
+
+  pub after_claim : {A : Type 0}
+      → sleeps_on stay.local.task ≡ none
+      → changes_pages (service_of stay.local.task) ≡ true
+      → now.process.has_stack ≡ false
+      → A
+  after_claim awake changes first = absurd (false≢true (sym first ∙ has_claimed awake changes))
+
+  pub same_pages : {layout : Layout} {growth : Growth}
+      → layout_of now.kernel ≡ layout
+      → (now.process.has_stack ≡ false → growth ≡ growth_of now.kernel.mm)
+      → Repages slot now layout now.reserved now.process.mapped now.process.leaving
+          now.process.stable now.process.memory.ram now.process.has_stack now.process.main_stack
+          growth
+  same_pages {growth} same same_growth =
+      subst
+        (λ layout.
+          Repages slot now layout now.reserved now.process.mapped now.process.leaving
+            now.process.stable now.process.memory.ram now.process.has_stack now.process.main_stack
+            growth)
+        same
+        (record {
+          is_layout = with_growth sees.scene.layout growth same_growth;
+          movable = sees.scene.movable;
+          leaving = sees.scene.leaving;
+          keeps_memory = bytes_unchanged (pages_in now) now.process.memory.ram now.process.stable;
+          keeps_stable = λ _ _ _ it. it;
+          keeps_holders = λ _ _ _ it. it;
+        })
+
+  -- The middle machine doesn't move.
+  pub changes_nothing : (mm : MmState)
+      → rest_of mm ≡ rest_of now.kernel.mm
+      → layout_of now.kernel ≡ layout_with now.kernel.vdsoMap mm
+      → (now.process.has_stack ≡ false → growth_of mm ≡ growth_of now.kernel.mm)
+      → mm.allocHistory ≡ now.kernel.allocHistory
+      → Becomes slot stay now (record now.kernel { mm = mm }) now.events stay.local
+  changes_nothing mm same_rest same_layout same_growth same_history =
+      changes_space mm (no_change now) stay.local.task stay.local.reserved stays same_tasks
+        sees.knows.task (refl, refl, refl)
+        (opens_nothing setup.loading (layout_of now.kernel) (layout_with now.kernel.vdsoMap mm)
+          (ap (λ (it : Layout). it.pages) (sym same_layout)))
+        (λ _ _ it. it) same_rest (same_pages same_layout same_growth)
+        (still_reserves (layout_of now.kernel) (layout_with now.kernel.vdsoMap mm) now.reserved
+          now.reserved slot stay.local.reserved (λ _ it. it) sees.knows.reserved)
+        (rw same_history sees.scene.ledger)
+
+pub gives :
+    {setup : Setup} (slot : ℕ) (id : ThreadId) (registers : Registers) (service : Service)
+    (is_drained : Bool) (word : U64) (result : ℤ)
+    → from_bits i64 (toNat word) ≡ result
+    → sleeps_on {processor = processor_of setup} (in_kernel registers service (answered result))
+      ≡ none
+    → HasResult slot registers service word
+        (record (entering setup id (in_kernel registers service (answered result))) {
+          local.is_drained = is_drained;
+        })
+gives {setup} _ id registers service is_drained _ result same awake =
+    let stay = record (entering setup id (in_kernel registers service (answered result))) {
+      local.is_drained = is_drained;
+    } in
+    (awake,
+      inr (refl,
+        λ _ sees. (stay.local, unchanged {stay = at_return stay} sees,
+          (λ i. in_kernel registers service (answered (sym same i)), refl))))
+
+pub page_span : (part : PageRange) (start size address : ℕ)
+    → start ≡ part.first * 4096
+    → part.count ≡ pagesFor size
+    → in_range (whole_pages (range start size)) address ≡ PageRange.contains part (address / 4096)
+unfolding pagesFor PageRange.contains
+page_span _ _ _ _ is_start is_count = grind_qf
+
+-- ## Shared code
+
+abbrev pub handed_over :
+    AllocRequest → (PageRange → MmState → MmState) → MmState → Option PageRange → MmState
+handed_over wanted give old found =
+    let given = Option.getD (Option.map (λ part. lifted wanted (give part old)) found) old in
+    record given {
+      stack.seam = (splitStack (AllocRequest-splits wanted) given).stack.seam;
+      allocHistory = (wanted, found) ∷ old.allocHistory;
+    }
+
+is_handed_over :
+    (wanted : AllocRequest) (give : PageRange → MmState → MmState) (old : MmState)
+    (found : Option PageRange)
+    → let lift = liftStack (PageRange.contains (AllocRequest-removed wanted)) in
+      let given = Option.getD (Option.map (λ part. lift (give part old)) found) old in
+      handed_over wanted give old found ≡ record (splitStack (AllocRequest-splits wanted) given) {
+        allocHistory = (wanted, found) ∷ old.allocHistory;
+      }
+unfolding splitStack
+is_handed_over _ _ _ none = refl
+is_handed_over wanted give old (some part) = λ i.
+    record (splitStack (AllocRequest-splits wanted) (sym (only_stack wanted (give part old)) i)) {
+      allocHistory = (wanted, some part) ∷ old.allocHistory;
+    }
+
+abbrev pub allocation : MmState → AllocVerdict → Option PageRange → AllocResult
+allocation old (AllocVerdict.allow _) (some part) = AllocResult.granted old part
+allocation old (AllocVerdict.allow _) none = AllocResult.refused old none
+allocation old (AllocVerdict.refuse code) _ = AllocResult.refused old (some code)
+
+by_verdict : {A : Type 0} (verdict : AllocVerdict) (found : Option PageRange)
+    → ((first : ℕ) (part : PageRange) → verdict ≡ AllocVerdict.allow first → found ≡ some part → A)
+    → ((first : ℕ) → verdict ≡ AllocVerdict.allow first → found ≡ none → A)
+    → ((code : ℕ) → verdict ≡ AllocVerdict.refuse code → A)
+    → A
+by_verdict (AllocVerdict.allow first) (some part) placed _ _ = placed first part refl refl
+by_verdict (AllocVerdict.allow first) none _ unplaced _ = unplaced first refl refl
+by_verdict (AllocVerdict.refuse code) _ _ _ denied = denied code refl
+
+mod _ {setup : Setup} {slot : ℕ} {Fails : ℕ → Stay setup → Type 0} where
+  pub wp_checked : {Returns : U64 → Stay setup → Type 0} (program : M U64) (stay : Stay setup)
+      → Wp slot Returns Fails program stay
+      → Wp slot Returns Fails (KernelProg.interpret checkedRequest program) stay
+  unfolding KernelProg.interpret checkedRequest
+  wp_checked (ret _) _ h = h
+  wp_checked (exit _) _ h = h
+  wp_checked {Returns} (ask asked next) stay h =
+      wp_bind (checkedRequest asked) (λ it. KernelProg.interpret checkedRequest (next it))
+        (wp_bind (request asked) _ (
+          wp_weaken
+            (wp_request {Fails = Fails} asked {Returns = λ it. Folds slot Returns Fails (next it)}
+              h.holds)
+            (λ it after folds. wp_bind get _ (
+              wp_get λ now sees. wp_bind _ _ (
+                wp_demand _ (rw (sees.scene.plain.3, sees.scene.plain.4))
+                  (wp_pure (wp_checked (next it) after (record { holds = folds }))))))
+            λ _ _ it. it))
+
+  mod _ {stay : Stay setup} where
+    pub wp_remapping :
+        {Returns : U64 → Stay setup → Type 0} (pages : State → PageRange) (program : M U64)
+        → sleeps_on stay.local.task ≡ none
+        → changes_pages (service_of stay.local.task) ≡ true
+        → Wp slot Returns Fails program stay
+        → Wp slot Returns Fails (remapping slot pages program) stay
+    unfolding remapping inDoubt changingSpace orFail
+    wp_remapping _ program awake changes h = wp_checked _ stay (
+        wp_bind _ _ (
+          wp_modify _ λ now sees. (stay.local,
+            changes_nothing stay sees _ refl refl (after_claim stay sees awake changes) refl,
+            wp_bind _ _ (
+              wp_attempt program (
+                wp_weaken h
+                  (λ _ last holds. wp_bind _ _ (
+                    wp_modify _ λ _ later. (last.local,
+                      changes_nothing last later _ refl refl
+                        (λ first. rw (later.scene.layout.unclaimed first).is_sure.1) refl,
+                      wp_pure holds)))
+                  λ code last holds. wp_bind _ _ (
+                    wp_modify _ λ _ later. (last.local,
+                      changes_nothing last later _ refl refl
+                        (λ first. rw (later.scene.layout.unclaimed first).is_sure.1) refl,
+                      wp_fail code holds)))))))
+
+    wp_release : {Returns : Unit {0} → Stay setup → Type 0} (mm : MmState) (part : PageRange)
+        → mm.files ≡ []
+        → Returns tt stay
+        → Wp slot Returns Fails (releaseFileMaps mm part) stay
+    unfolding releaseFileMaps
+    wp_release _ _ no_files h =
+        wp_when _ _ (λ never. absurd (false≢true (rw no_files at never))) λ _. h
+
+    wp_refusal :
+        {Returns : Unit {0} → Stay setup → Type 0} (mm : MmState) (wanted : AllocRequest) (code : ℕ)
+        → Returns tt stay
+        → Wp slot Returns Fails (notify (AllocRequest-refusal mm wanted code)) stay
+    unfolding notify AllocRequest-refusal
+    wp_refusal mm wanted code h =
+        wp_request (KernelReq.notify (AllocRequest-refusal mm wanted code))
+          λ _ sees. (stay.local, logs sees _ refl refl refl, h)
+
+  pub wp_allocate :
+      {stay : Stay setup} {Returns : AllocResult → Stay setup → Type 0} (hint : PageRange)
+      (limit : Option ℕ) (want : MmState → AllocRequest) (give : PageRange → MmState → MmState)
+      → Always slot stay (λ now. (verdict : AllocVerdict)
+          → let wanted = want now.kernel.mm in
+            let found = AllocRequest-outcome now.kernel wanted verdict in
+            Then slot stay now
+              (record now.kernel { mm = handed_over wanted give now.kernel.mm found })
+              now.events
+              (Returns (allocation now.kernel.mm verdict found)))
+      → Wp slot Returns Fails (allocate (allocator_of setup) hint limit want give) stay
+  unfolding allocate choose onMm Allocator.settle
+  wp_allocate {stay} {Returns} hint limit want give h = wp_bind _ _ (
+      wp_request (KernelReq.choose (KernelChoice.verdict hint.first hint.count limit)) λ picked _.
+        wp_bind _ _ (
+          wp_get_modify _ λ now sees.
+            let mm = now.kernel.mm in
+            let wanted = want mm in
+            let verdict = Allocator.answer (allocator_of setup) now.kernel wanted picked in
+            let next = h now sees verdict in
+            (next.0,
+              subst (λ it. Becomes slot stay now (record now.kernel { mm = it }) now.events next.0)
+                (is_handed_over wanted give mm _) next.1,
+              by_verdict verdict (AllocRequest-outcome now.kernel wanted verdict)
+                (λ _ _ a b.
+                  rw (b, a)
+                    (wp_bind _ _
+                      (wp_release mm _ sees.scene.plain.2 (wp_pure (rw (b, a) at next.2)))))
+                (λ _ a b. rw (b, a) (wp_pure (rw (b, a) at next.2)))
+                λ code a.
+                  rw a (wp_bind _ _ (wp_refusal mm wanted code (wp_pure (rw a at next.2)))))))

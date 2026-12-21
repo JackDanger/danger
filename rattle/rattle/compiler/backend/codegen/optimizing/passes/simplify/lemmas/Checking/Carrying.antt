@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the check of moved loads reads of a function, and how its findings make the relation.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.check_reshape.specs.Lemmas.Lists use between_first, first_of
+from Rattle.check_reshape.specs.Lemmas.Ways use block_is, has_block
+from Rattle.check_reshape.specs.Paths use block_at, code_at, line_at, lines
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Label
+from Rattle.mid.specs.Graph use
+    End, Line, branch, call, end_of, graph, jump, line_of, plain, return, stuck, switch
+from Rattle.mid.specs.Grown use Sized, block_row
+from Rattle.mid.specs.Shape use
+    Below, EachLine, addr_regs, end_regs, line_reads, line_writes, operand_regs, operands_regs
+from Rattle.mid.specs.TheConstants use INSTS
+from Rattle.mid.types use
+    Addr, Base, Func, Index, Inst, Operand, Reg-Type as Reg, Term, Test-Type as Test
+from Rattle.mid_func.specs.Fits use Successor-row
+from Rattle.simplify.specs.Bounds.Copying use
+    AvoidsPlans, CarriesAt, Forks, Moved, load_plan, plan_of
+from Rattle.simplify.specs.Kept use Good
+from Rattle.simplify.specs.Lemmas.Checking.HoistChecked use Known-of, code_lines, lines_none
+from Rattle.simplify.types use motion-carried-Load as Load, motion-carried-Plans as Plans
+from Rattle.simplify_theory.specs.Carried use
+    Carried, Low, Reads, Still, Unplanned, choice, fill, fork, head, stays
+from Rattle.simplify_theory.specs.Uses use All, OfReg, end_inputs, of_addr, of_test, output
+from native.List use drop, length, take
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- what a function's shape says of its lines
+mod _ (n : ℕ) where
+  below-append : (xs ys : List ℕ) → Below n (xs ++ ys) → Below n xs × Below n ys
+  below-append [] ys h = (tt, h)
+  below-append (x ∷ xs) ys h = let r = below-append xs ys h.1 in ((h.0, r.0), r.1)
+
+  abbrev Low₁ : ℕ → Type 0
+  Low₁ r = r < n
+
+  Operand-low : (a : Operand) → Below n (operand_regs a) → OfReg Low₁ a
+  Operand-low (Operand.Reg r) h = h.0
+  Operand-low (Operand.Imm v) h = tt
+
+  addr_parts : (b : Base) (x : Index) (disp : _) (rest : List Operand)
+      → Below n (addr_regs (record { base = b; index = x; disp = disp }))
+      → Reads n rest
+      → Reads n (of_addr (record { base = b; index = x; disp = disp }) rest)
+  addr_parts (Base.Reg r) Index.None disp rest h k = (h.0, (tt, k))
+  addr_parts (Base.Reg r) (Index.Scaled y s) disp rest h k = (h.0, (h.1.0, k))
+  addr_parts Base.Area Index.None disp rest h k = (tt, (tt, k))
+  addr_parts Base.Area (Index.Scaled y s) disp rest h k = (tt, (h.0, k))
+
+  addr_low : (a : Addr) (rest : List Operand)
+      → Below n (addr_regs a)
+      → Reads n rest
+      → Reads n (of_addr a rest)
+  addr_low a rest h k = addr_parts a.base a.index a.disp rest h k
+
+  test_low : (t : Test) (rest : List Operand)
+      → Below n (end_regs (branch t 0 0))
+      → Reads n rest
+      → Reads n (of_test t rest)
+  test_low (Test.Int c w a b) rest h k =
+      let q = below-append (operand_regs a) (operand_regs b) h in
+      (Operand-low a q.0, (Operand-low b q.1, k))
+  test_low (Test.Float c f a b) rest h k = (h.0, (h.1.0, k))
+
+  args_low : (args : List Operand) → Below n (operands_regs args) → Reads n args
+  args_low [] h = tt
+  args_low (a ∷ rest) h =
+      let q = below-append (operand_regs a) (operands_regs rest) h in
+      (Operand-low a q.0, args_low rest q.1)
+
+  out₁ : (r d : ℕ) → r < n → some r ≡ some d → d < n
+  out₁ r d l e = rw (← some-injective r d e) l
+
+  pub Line-Low : (x : Line) → Below n (line_reads x) → Below n (line_writes x) → Low n x
+  Line-Low (plain Inst.Nop) h w = (tt, λ d e. absurd (none-ne-some d e))
+  Line-Low (plain (Inst.Move r a)) h w = ((Operand-low a h, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Bin o s r a b)) h w =
+      let q = below-append (operand_regs a) (operand_regs b) h in
+      ((Operand-low a q.0, (Operand-low b q.1, tt)), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Div o s r a b)) h w =
+      let q = below-append (operand_regs a) (operand_regs b) h in
+      ((Operand-low a q.0, (Operand-low b q.1, tt)), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Un o s r a)) h w = ((h.0, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Zext v r a)) h w = ((h.0, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Sext v s r a)) h w = ((h.0, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.AssumeFits v r a)) h w = ((h.0, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.AssumeIs r a v)) h w = ((h.0, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Set t r)) h w = (test_low t [] h tt, λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Select t r a b)) h w =
+      let q = below-append (end_regs (branch t 0 0)) (operand_regs a ++ operand_regs b) h in
+      let u = below-append (operand_regs a) (operand_regs b) q.1 in
+      (test_low t [ a, b ] q.0 (Operand-low a u.0, (Operand-low b u.1, tt)),
+        λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Lea r a)) h w = (addr_low a [] h tt, λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Load v r a)) h w = (addr_low a [] h tt, λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Store v a s)) h w =
+      let q = below-append (addr_regs a) (operand_regs s) h in
+      (addr_low a [ s ] q.0 (Operand-low s q.1, tt), λ d e. absurd (none-ne-some d e))
+  Line-Low (plain (Inst.Copy d a m apart)) h w =
+      let q = below-append (addr_regs d) (addr_regs a) h in
+      (addr_low d (of_addr a []) q.0 (addr_low a [] q.1 tt), λ d e. absurd (none-ne-some d e))
+  Line-Low (plain (Inst.Bulk d a x most)) h w =
+      ((h.0, (h.1.0, (h.1.1.0, tt))), λ y e. absurd (none-ne-some y e))
+  Line-Low (plain (Inst.FloatBin o g r a b)) h w = ((h.0, (h.1.0, tt)), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Three o r a b g)) h w =
+      ((h.0, (h.1.0, (h.1.1.0, tt))), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Block o hi r a b g)) h w = ((h.0, (h.1.0, (h.1.1.0, (h.1.1.1.0,
+        (h.1.1.1.1.0, (h.1.1.1.1.1.0, tt)))))),
+      λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Lanes o s r a b)) h w =
+      let q = below-append (operand_regs a) (operand_regs b) h in
+      ((Operand-low a q.0, (Operand-low b q.1, tt)), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Address r at)) h w = (tt, λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.FloatNeg g r a)) h w = ((h.0, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.IntToFloat g s r a)) h w = ((h.0, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.FloatToInt g s r a)) h w = ((h.0, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.FloatToFloat g r a)) h w = ((h.0, tt), λ d e. out₁ r.id d w.0 e)
+  Line-Low (plain (Inst.Call g args results)) h w = (tt, λ d e. absurd (none-ne-some d e))
+  Line-Low (plain (Inst.Havoc r)) h w = (tt, λ d e. out₁ r.id d w.0 e)
+  Line-Low (call g args results) h w = args_low args h
+
+  pub each-low : (xs : List Line) → EachLine n xs → All (Low n) xs
+  each-low [] h = tt
+  each-low (x ∷ xs) h = (Line-Low x h.0 h.1, each-low xs h.2)
+
+  pub End-low : (e : End) → Below n (end_regs e) → Reads n (end_inputs e)
+  End-low (jump l) h = tt
+  End-low (branch t a b) h = test_low t [] h tt
+  End-low (switch r cases o) h = (h.0, tt)
+  End-low (return vs) h = args_low vs h
+  End-low stuck h = tt
+
+-- a line that writes one register is that instruction
+pub out_line : (f : Func) (x : Inst) (d : ℕ) → output x ≡ some d → line_of f x ≡ plain x
+out_line f Inst.Nop d e = refl
+out_line f (Inst.Move v₁ v₂) d e = refl
+out_line f (Inst.Bin v₁ v₂ v₃ v₄ v₅) d e = refl
+out_line f (Inst.Div v₁ v₂ v₃ v₄ v₅) d e = refl
+out_line f (Inst.Un v₁ v₂ v₃ v₄) d e = refl
+out_line f (Inst.Zext v₁ v₂ v₃) d e = refl
+out_line f (Inst.Sext v₁ v₂ v₃ v₄) d e = refl
+out_line f (Inst.AssumeFits v₁ v₂ v₃) d e = refl
+out_line f (Inst.AssumeIs v₂ v₃ v₁) d e = refl
+out_line f (Inst.Set v₁ v₂) d e = refl
+out_line f (Inst.Select v₁ v₂ v₃ v₄) d e = refl
+out_line f (Inst.Lea v₁ v₂) d e = refl
+out_line f (Inst.Load v₁ v₂ v₃) d e = refl
+out_line f (Inst.Store v₁ v₂ v₃) d e = refl
+out_line f (Inst.Copy v₁ v₂ v₃ v₄) d e = refl
+out_line f (Inst.Bulk v₁ v₂ v₃ v₄) d e = refl
+out_line f (Inst.FloatBin v₁ v₂ v₃ v₄ v₅) d e = refl
+out_line f (Inst.Three v₁ v₃ v₄ v₅ v₂) d e = refl
+out_line f (Inst.Block v₁ hi v₃ v₄ v₅ v₂) d e = refl
+out_line f (Inst.Lanes v₁ v₂ v₃ v₄ v₅) d e = refl
+out_line f (Inst.Address v₃ v₂) d e = refl
+out_line f (Inst.FloatNeg v₁ v₂ v₃) d e = refl
+out_line f (Inst.IntToFloat v₁ v₂ v₃ v₄) d e = refl
+out_line f (Inst.FloatToInt v₁ v₂ v₃ v₄) d e = refl
+out_line f (Inst.FloatToFloat v₁ v₂ v₃) d e = refl
+out_line f (Inst.Call v₁ v₂ v₃) d e = absurd (none-ne-some d e)
+out_line f (Inst.Havoc v₁) d e = refl
+
+-- ---- rows and lines
+line_step : (f : Func) (a e : ℕ)
+    → a < e
+    → a < length f.insts
+    → lines f a e ≡ line_at f a ∷ lines f (a + 1) e
+line_step f a e h k = ap (map (line_of f)) (between_first f.insts a e Inst.Nop h k)
+
+-- the lines of a run: those before a row, the row, and those after it
+pub lines_cut : (f : Func) (a e k : ℕ)
+    → a + k < e
+    → e ≤ length f.insts
+    → lines f a e ≡ lines f a (a + k) ++ line_at f (a + k) ∷ lines f (a + k + 1) e
+lines_cut f a e zero h l =
+    let z : a + zero ≡ a = omega in rw (z, line_step f a e omega omega, lines_none f a a omega) refl
+lines_cut f a e (suc k) h l =
+    let m : a + 1 + k ≡ a + suc k = omega in
+    let rest = lines_cut f (a + 1) e k omega l in
+    rw (line_step f a e omega omega, line_step f a (a + suc k) omega omega, rest, m) refl
+
+same_lines : (f g : Func) (n a b : ℕ)
+    → a + n ≤ length f.insts
+    → b + n ≤ length g.insts
+    → ((k : ℕ) → k < n → line_at g (b + k) ≡ line_at f (a + k))
+    → map (line_of g) (take n (drop b g.insts)) ≡ map (line_of f) (take n (drop a f.insts))
+same_lines f g zero a b p q h = refl
+same_lines f g (suc n) a b p q h =
+    let za : a + 0 ≡ a = omega in
+    let zb : b + 0 ≡ b = omega in
+    let rest = same_lines f g n (suc a) (suc b) omega omega λ k l'.
+      let x : a + suc k ≡ suc a + k = omega in
+      let y : b + suc k ≡ suc b + k = omega in rw (← x, ← y) (h (suc k) omega) in
+    rw (first_of f.insts a n Inst.Nop omega, first_of g.insts b n Inst.Nop omega, rest,
+      rw (za, zb) at (h 0 omega))
+
+pub rows_same : (f g : Func) (a b n : ℕ)
+    → a + n ≤ length f.insts
+    → b + n ≤ length g.insts
+    → ((k : ℕ) → k < n → line_at g (b + k) ≡ line_at f (a + k))
+    → lines g b (b + n) ≡ lines f a (a + n)
+rows_same f g a b n p q h =
+    let ea : a + n - a ≡ n = omega in
+    let eb : b + n - b ≡ n = omega in rw (ea, eb) (same_lines f g n a b p q h)
+
+pub same_Reg : (a b : Reg) → a.id ≡ b.id → a ≡ b
+same_Reg a b e = ap (λ (i : ℕ). record { id = i }) e
+
+-- ---- the relation, block by block
+Unplanned-of : (f : Func) (p : Plans) (b n : ℕ)
+    → AvoidsPlans f p b
+    → Unplanned n (plan_of p) (end_of f (block_row f b).term)
+Unplanned-of f p b n av l s =
+    let q = Successor-row f (block_row f b).term l s in rw (← q.2) (av q.0 q.1)
+
+pub stays_at : (f g : Func) (p : Plans) (b : ℕ)
+    → plan_of p b ≡ none
+    → AvoidsPlans f p b
+    → end_of g (block_row g b).term ≡ end_of f (block_row f b).term
+    → (block_at g b).insts.len ≡ (block_at f b).insts.len
+    → lines g (block_at g b).insts.first ((block_at g b).insts.first + (block_at f b).insts.len)
+      ≡ lines f (block_at f b).insts.first ((block_at f b).insts.first + (block_at f b).insts.len)
+    → CarriesAt f g p b
+stays_at f g p b none_here av et el ls =
+    let same_lines₁ : (code_at g b).0 ≡ (code_at f b).0 =
+      code_lines g b ∙ rw el ls ∙ sym (code_lines f b) in
+    let same_code : code_at g b ≡ code_at f b = rw (same_lines₁, et) refl in
+    rw same_code (stays (code_at f b).0 (code_at f b).1 none_here (Unplanned-of f p b f.nregs av))
+
+mod _ (f g : Func) (p : Plans) (b : ℕ) (l : Load) (sf : Sized f) (sg : Sized g) where
+  abbrev first : ℕ
+  first = (block_at f b).insts.first
+
+  abbrev first₂ : ℕ
+  first₂ = (block_at g b).insts.first
+
+  abbrev len : ℕ
+  len = (block_at f b).insts.len
+
+  pub head_at :
+      (block_at g b).insts.len ≡ len
+      → l.at < len
+      → first + len ≤ INSTS
+      → first₂ + len ≤ INSTS
+      → plan_of p b ≡ load_plan l
+      → f.nregs ≤ l.held.id
+      → AvoidsPlans f p b
+      → end_of g (block_row g b).term ≡ end_of f (block_row f b).term
+      → lines g first₂ (first₂ + l.at) ≡ lines f first (first + l.at)
+      → All (Still l.w l.addr) (lines f first (first + l.at))
+      → Moved f g l (first + l.at) (first₂ + l.at)
+      → lines g (first₂ + (l.at + 1)) (first₂ + (l.at + 1) + (len - (l.at + 1)))
+        ≡ lines f (first + (l.at + 1)) (first + (l.at + 1) + (len - (l.at + 1)))
+      → CarriesAt f g p b
+  head_at el low up up₂ planned high av et before still moved after =
+      let at = l.at in
+      let e₁ : first + at + 1 ≡ first + (at + 1) = omega in
+      let e₂ : first₂ + at + 1 ≡ first₂ + (at + 1) = omega in
+      let e₃ : first + (at + 1) + (len - (at + 1)) ≡ first + len = omega in
+      let e₄ : first₂ + (at + 1) + (len - (at + 1)) ≡ first₂ + len = omega in
+      let after₁ : lines g (first₂ + (at + 1)) (first₂ + len)
+          ≡ lines f (first + (at + 1)) (first + len) =
+        rw (← e₃, ← e₄) after in
+      let cut₁ = lines_cut f first (first + len) at (omega) (omega sf.insts) in
+      let cut₂ = lines_cut g first₂ (first₂ + len) at (omega) (omega sg.insts) in
+      let pre = lines f first (first + at) in
+      let post = lines f (first + (at + 1)) (first + len) in
+      let Load-Line = plain (Inst.Load l.w moved.0 l.addr) in
+      let move_line = plain (Inst.Move moved.0 (Operand.Reg l.held)) in
+      let code₁ : (code_at f b).0 ≡ pre ++ Load-Line ∷ post =
+        code_lines f b ∙ rw (cut₁, moved.1, e₁) refl in
+      let code₂ : (code_at g b).0 ≡ pre ++ move_line ∷ post =
+        code_lines g b ∙ rw (el, cut₂, moved.2, e₂, before, after₁) refl in
+      let whole₁ : code_at f b ≡ (pre ++ Load-Line ∷ post, (code_at f b).1) = rw code₁ refl in
+      let whole₂ : code_at g b ≡ (pre ++ move_line ∷ post, (code_at f b).1) = rw (code₂, et) refl in
+      rw (whole₁, whole₂)
+        (head pre post (code_at f b).1 l.w moved.0 l.addr l.held planned high still
+          (Unplanned-of f p b f.nregs av))
+
+pub empty_code : (f : Func) (b : ℕ) (to : Label)
+    → (block_at f b).insts.len ≡ 0
+    → (block_at f b).term ≡ Term.Jump to
+    → code_at f b ≡ ([], jump to.id)
+empty_code f b to none_here jumps = rw (none_here, jumps) refl
+
+pub one-Line_code : (g : Func) (b : ℕ) (to to₂ : Label) (x : Line)
+    → (block_at g b).insts.len ≡ 1
+    → (block_at g b).insts.first < length g.insts
+    → (block_at g b).term ≡ Term.Jump to₂
+    → to₂.id ≡ to.id
+    → line_at g (block_at g b).insts.first ≡ x
+    → code_at g b ≡ ([ x ], jump to.id)
+one-Line_code g b to to₂ x one inside jumps same line =
+    let first = (block_at g b).insts.first in
+    let end : first + 1 ≡ first + (block_at g b).insts.len = rw one refl in
+    let is : (code_at g b).0 ≡ x ∷ [] =
+      code_lines g b
+      ∙ rw (← end, line_step g first (first + 1) omega inside, line,
+            lines_none g (first + 1) (first + 1) omega)
+          refl in
+    rw (is, jumps, same) refl
+
+pub fill_at : (f g : Func) (p : Plans) (b h : ℕ) (l : Load)
+    → plan_of p b ≡ none
+    → plan_of p h ≡ load_plan l
+    → code_at f b ≡ ([], jump h)
+    → code_at g b ≡ ([ plain (Inst.Load l.w l.held l.addr) ], jump h)
+    → CarriesAt f g p b
+fill_at f g p b h l none_here planned c₁ c₂ =
+    rw (c₁, c₂) (fill h l.w l.addr l.held none_here planned)
+
+-- the lines of a run that ends in one row or two more than another
+pub one_more : (g : Func) (a k : ℕ) (x : Line)
+    → a + k < length g.insts
+    → line_at g (a + k) ≡ x
+    → lines g a (a + k + 1) ≡ lines g a (a + k) ++ x ∷ []
+one_more g a k x inside line =
+    rw (lines_cut g a (a + k + 1) k omega omega, line, lines_none g (a + k + 1) (a + k + 1) omega)
+      refl
+
+pub two_more : (g : Func) (a k : ℕ) (x y : Line)
+    → a + k + 1 < length g.insts
+    → line_at g (a + k) ≡ x
+    → line_at g (a + k + 1) ≡ y
+    → lines g a (a + k + 2) ≡ lines g a (a + k) ++ x ∷ y ∷ []
+two_more g a k x y inside first second =
+    let e : a + k + 1 + 1 ≡ a + k + 2 = omega in
+    rw (lines_cut g a (a + k + 2) k omega omega, first,
+        line_step g (a + k + 1) (a + k + 2) omega inside, second, e,
+        lines_none g (a + k + 2) (a + k + 2) omega)
+      refl
+
+mod _ (f g : Func) (b : ℕ) where
+  abbrev row : ℕ
+  row = (block_at g b).insts.first + (block_at f b).insts.len
+
+  abbrev SameRows : Type 0
+  SameRows =
+      lines g (block_at g b).insts.first row
+      ≡ lines f (block_at f b).insts.first ((block_at f b).insts.first + (block_at f b).insts.len)
+
+  pub code_one_more : (x : Line)
+      → (block_at g b).insts.len ≡ (block_at f b).insts.len + 1
+      → row < length g.insts
+      → SameRows
+      → line_at g row ≡ x
+      → (code_at g b).0 ≡ (code_at f b).0 ++ x ∷ []
+  code_one_more x longer inside same line =
+      let e : (block_at g b).insts.first + ((block_at f b).insts.len + 1) ≡ row + 1 = omega in
+      code_lines g b
+      ∙ rw (longer, e, one_more g _ _ x inside line, same)
+          (ap (λ (xs : List Line). xs ++ x ∷ []) (sym (code_lines f b)))
+
+  pub code_two_more : (x y : Line)
+      → (block_at g b).insts.len ≡ (block_at f b).insts.len + 2
+      → row + 1 < length g.insts
+      → SameRows
+      → line_at g row ≡ x
+      → line_at g (row + 1) ≡ y
+      → (code_at g b).0 ≡ (code_at f b).0 ++ x ∷ y ∷ []
+  code_two_more x y longer inside same first second =
+      let e : (block_at g b).insts.first + ((block_at f b).insts.len + 2) ≡ row + 2 = omega in
+      code_lines g b
+      ∙ rw (longer, e, two_more g _ _ x y inside first second, same)
+          (ap (λ (xs : List Line). xs ++ x ∷ y ∷ []) (sym (code_lines f b)))
+
+pub fork_at : (f g : Func) (p : Plans) (b : ℕ) (t : Test) (y z : Label) (l l' : Load)
+    → plan_of p b ≡ none
+    → plan_of p y.id ≡ load_plan l
+    → plan_of p z.id ≡ load_plan l'
+    → (block_at f b).term ≡ Term.Branch t y z
+    → Forks f g b t l l'
+    → CarriesAt f g p b
+fork_at f g p b t y z l l' none_here to_y to_z term h =
+    let whole₁ : code_at f b ≡ ((code_at f b).0, branch t y.id z.id) = rw term refl in
+    let whole₂ : (ys : List Line) → (code_at g b).0 ≡ ys → code_at g b ≡ (ys, branch t y.id z.id) =
+      λ ys e. rw (e, h.2, term) refl in
+    elim h.3 [
+      | inl same ↦
+          let to_z₁ : plan_of p z.id ≡ some (l.w, l.addr, l.held) =
+            rw (← h.0, ← h.1, ← same.0) to_z in
+          rw (whole₁, whole₂ _ same.1)
+            (fork (code_at f b).0 t y.id z.id l.w l.addr l.held none_here to_y to_z₁)
+      | inr picked ↦
+          let to_z₁ : plan_of p z.id ≡ some (l.w, l'.addr, l.held) = rw (← h.0, ← h.1) to_z in
+          rw (whole₁, whole₂ _ picked.3)
+            (choice (code_at f b).0 t y.id z.id l.w l.addr l'.addr l.held picked.0 none_here to_y
+              to_z₁ picked.2.0 picked.2.1 picked.2.2 picked.1)
+    ]
+
+pub Carried-of : (f g : Func) (p : Plans)
+    → Good f
+    → Good g
+    → g.nblocks ≡ f.nblocks
+    → g.area ≡ f.area
+    → map (λ x. x.id) (rows g.results g.params) ≡ map (λ x. x.id) (rows f.results f.params)
+    → plan_of p 0 ≡ none
+    → ((b : ℕ) → b < f.nblocks → CarriesAt f g p b)
+    → Carried (graph f) (graph g)
+unfolding graph
+Carried-of f g p good good' blocks area params first_none all = record {
+  n = f.nregs;
+  plan = plan_of p;
+  area = area;
+  params = params;
+  first = first_none;
+  low =
+      λ b c e. (each-low f.nregs c.0 (good.1.lines b c e), End-low f.nregs c.1 (good.1.ends b c e));
+  blocks = λ b c e.
+      let is = block_is f good.1.whole b c e in
+      (code_at g b, has_block g (Known-of g good') b (rw blocks is.0), rw (← is.1) (all b is.0));
+}

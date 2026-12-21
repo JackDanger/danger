@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What threads share of an atomic. `Atomic.antt` says what that lets them do.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from RattleAssertions.Views use ◌⊆◌
+from RattleIntegers.Integer use pos, positive_part, ℤ, ◌+ℤ◌
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use IntTy, u32
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, int, is_signed, to_bits, width
+from RattleMachine.History use Message, View, join
+from RattleOwnership.Atom use is_fenced
+from RattleOwnership.Formula use Formula, fat, fatom, fatomic, fincluded, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome, ftruth
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Values use Splits
+from RattleOwnership.Values use
+    HasLayout, HasVariants, Represents, bool_of, bool_type, field_pointer, first_value, int_type,
+    integer_of, pointer_of, raw_pointer_type, values_in
+from RattleOwnership.Word use fseen, fword_with
+from RattleTriples.State.Messages use latest_of
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub word_type : Concrete
+word_type = int_type u32
+
+abbrev pub a_u32 : ℕ → Value
+a_u32 n = int u32 (pos n)
+
+abbrev pub as_number : Value → ℕ
+as_number v = positive_part (integer_of v)
+
+abbrev pub only_field : Value → Value
+only_field v = first_value (values_in v)
+
+-- How an invariant sees what an atomic holds.
+pub record Kind : Type 1 where
+  pub Content : Type 0
+  pub type : Concrete
+  pub value : Content → Value
+  pub content : Value → Content
+  -- What an exchange compares.
+  pub bits : Content → ℕ
+  -- What `fetch_add` writes, if the atomic has that method.
+  pub sum : Content → Content → Content
+
+abbrev pub unsigned : IntTy → Kind
+unsigned t = record {
+  Content = ℕ;
+  type = int_type t;
+  value = λ n. int t (pos n);
+  content = as_number;
+  bits = λ n. n;
+  sum = λ old n. (old + n) % 2 ^ width t;
+}
+
+abbrev pub signed : IntTy → Kind
+signed t = record {
+  Content = ℤ;
+  type = int_type t;
+  value = int t;
+  content = integer_of;
+  bits = to_bits t;
+  sum = λ old n. wrap t (old +ℤ n);
+}
+
+abbrev pub booleans : Kind
+booleans = record {
+  Content = Bool;
+  type = bool_type;
+  value = Value.bool;
+  content = bool_of;
+  bits = λ b. cond b 1 0;
+  sum = λ old _. old;
+}
+
+abbrev pub pointers : Kind
+pointers = record {
+  Content = Pointer;
+  type = raw_pointer_type;
+  value = Value.ptr;
+  content = pointer_of;
+  bits = λ p. p.address;
+  sum = λ old _. old;
+}
+
+pub data IsKind : Kind → Type 1 where
+  is_unsigned : (t : IntTy) → is_signed t ≡ false → IsKind (unsigned t)
+  is_integer : (t : IntTy) → IsKind (signed t)
+  is_boolean : IsKind booleans
+  is_pointer : IsKind pointers
+
+-- Two ways for every operation to find the latest value.
+pub data Writers : Type 0 where
+  only_updates only_seq_cst : Writers
+
+pub record AtomicInvariant {𝓁} ⦃kind : Kind⦄ : Type (𝓁 + 1) where
+  -- This holds of every value that was ever written, since an operation may find an old one.
+  pub each : kind.Content → Formula {𝓁}
+  -- This holds of the latest, and restricts how the atomic is written.
+  pub latest : Option (Writers × (kind.Content → Formula {𝓁}))
+
+abbrev pub AllUpdates : List Message → Type 0
+AllUpdates [] = Unit {0}
+AllUpdates (m ∷ older) = (¬ (older ≡ []) → m.is_update ≡ true) × AllUpdates older
+
+abbrev pub written_by {𝓁} : Writers → List Message → Formula {𝓁}
+written_by only_updates messages = ftruth (AllUpdates messages)
+written_by only_seq_cst (latest ∷ _ ∷ _) = fatom (is_fenced (eqb latest.access))
+written_by only_seq_cst _ = ftrue
+
+-- What holds of the writes so far, latest first, given the view that sharing began with.
+abbrev pub History {𝓁} : Type (𝓁 + 1)
+History = View → List Message → Formula {𝓁}
+
+mod _ ⦃D : Declarations⦄ where
+  -- A struct whose one field is at its start.
+  pub record HasOnlyField (c field : Concrete) : Type 0 where
+    pub hides : Bool
+    pub splits : Splits c
+    pub variants : HasVariants c hides [ [ field ] ]
+    pub at_start : HasLayout c → (p : Pointer) → field_pointer c 0 0 p ≡ p
+
+  abbrev pub IsJustA : (word c : Concrete) → Type 0
+  IsJustA word c =
+      (inner : Concrete) × HasOnlyField c inner
+      × (cell : HasOnlyField inner word) × (cell.hides ≡ true)
+
+mod _ ⦃D : Declarations⦄ ⦃kind : Kind⦄ where
+  abbrev pub WrapsAnAtomic : Concrete → Type 0
+  WrapsAnAtomic c = (inner : Concrete) × HasOnlyField c inner × IsJustA kind.type inner
+
+  -- The atomic is followed by a field that has none, such as a `PhantomData`.
+  abbrev pub MarksAnAtomic : Concrete → Type 0
+  MarksAnAtomic c =
+      (inner marker : Concrete) × HasVariants c false [ [ inner, marker ] ]
+      × HasVariants marker false [ [] ] × Splits c × Splits marker
+      × IsJustA kind.type inner
+
+  abbrev pub HoldsContent : Pointer → kind.Content → Bytes → Type 0
+  HoldsContent p n = Represents kind.type p (kind.value n)
+
+  abbrev pub AllContents : Pointer → List Message → Type 0
+  AllContents p = All λ (m : Message). (n : kind.Content) × HoldsContent p n m.bytes
+
+  abbrev pub any_history {𝓁} : Pointer → History {𝓁}
+  any_history p _ messages = ftruth (AllContents p messages)
+
+  -- I holds of the latest value, at a view that reading it acquires.
+  abbrev pub latest_under {𝓁} : Writers → (I : kind.Content → Formula {𝓁}) → Pointer → History {𝓁}
+  latest_under writers I p born messages =
+      let latest = latest_of messages in
+      fsome
+        ((n : kind.Content) × (V : View) × AllContents p messages
+          × HoldsContent p n latest.bytes
+          × V ⊆ join born latest.view)
+        λ z. written_by writers messages ⋆ fseen z.1 ⋆ fat z.1 (I z.0)
+
+  abbrev pub carries {𝓁} : (K : kind.Content → Formula {𝓁}) → Pointer → (born : View) → Message → Formula {𝓁}
+  carries K p born m =
+      fsome ((n : kind.Content) × (V : View) × HoldsContent p n m.bytes × V ⊆ join born m.view)
+        λ z. fseen z.1 ⋆ fat z.1 (K z.0)
+
+  abbrev pub each_under {𝓁} : (K : kind.Content → Formula {𝓁}) → Pointer → History {𝓁}
+  each_under K p born [] = ftrue
+  each_under K p born (m ∷ older) = carries K p born m ⋆ each_under K p born older
+
+  abbrev pub latest_if_any {𝓁} : Option (Writers × (kind.Content → Formula {𝓁})) → Pointer → History {𝓁}
+  latest_if_any none = any_history
+  latest_if_any (some (writers, I)) = latest_under writers I
+
+  abbrev pub history_under {𝓁} : AtomicInvariant {𝓁} → Pointer → History {𝓁}
+  history_under it p born messages =
+      latest_if_any it.latest p born messages ⋆ each_under it.each p born messages
+
+  abbrev pub shared_word {𝓁} : Lifetime → Pointer → History {𝓁} → Formula {𝓁}
+  shared_word κ p J =
+      fsome (Lifetime × View)
+        λ z. fincluded κ z.0 ⋆ fseen z.1 ⋆ fatomic z.0 (fword_with kind.type p z.1 (J z.1))
+
+-- Import this to speak of an `AtomicU32`.
+instance abbrev pub u32_kind : Kind
+u32_kind = unsigned u32

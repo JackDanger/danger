@@ -1,0 +1,174 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From a function's entry to its body, on MIR's side.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    aborting, can_start, check_result, context_of, goes_on, or_fault, prologue, reserving,
+    returned_value, run_body, run_function
+from RattleDenotation.Operations use for_frame, for_tables, reserve
+from RattleDenotation.Tables use builds_tables
+from RattleFunction.Function use CallSite
+from RattleFunction.Operations use HasFaulted, resumed
+from RattleFunction.Processor use Processor, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use Reaches, State, by_step, faults
+from RattleInstances.Thread use reserves
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use Function, local_types, type_overflow
+from RattleLanguage.Types use Declarations
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use node, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev pub later :
+    {processor : Processor} → State processor → Computation → List Caller → ℕ → State processor
+later now tree callers steps = record now { thread = resumed tree callers; steps = steps }
+
+mod _ {processor : Processor} {setting : Setting} {Goal : State processor → Type 0} where
+  pub with_thread : {now : State processor} {thread : Thread}
+      → now.thread ≡ thread
+      → Reaches processor setting Goal (record now { thread = thread })
+      → Reaches processor setting Goal now
+  with_thread {now} same =
+      subst⁻¹ (λ it. Reaches processor setting Goal (record now { thread = it })) same
+
+  pub has_faulted : {now : State processor} (callers : List Caller)
+      → now.thread ≡ resumed (node fault) callers
+      → Reaches processor setting Goal now
+  has_faulted callers same =
+      faults (subst⁻¹ HasFaulted (same ∙ ap (λ n. at_node n callers) (root-node fault)) tt)
+
+  mod _ (now : State processor) (tree : Computation) (callers : List Caller) where
+    pub past_tables : (is_needed : Bool)
+        → now.thread ≡ resumed (reserving is_needed for_tables tree) callers
+        → ((steps : ℕ)
+            → now.steps ≤ steps
+            → Reaches processor setting Goal (later now tree callers steps))
+        → Reaches processor setting Goal now
+    past_tables false same rest = with_thread same (rest now.steps omega)
+    past_tables true same rest =
+        with_thread
+          (same ∙ ap (λ n. at_node n callers) (root-node (op (inl (reserve for_tables)) λ _. tree)))
+          (by_step (reserves for_tables (λ _. tree) callers) (rest (suc now.steps) omega))
+
+  pub past_prologue :
+      (now : State processor) (f : Function) (tree : Computation) (callers : List Caller)
+      → now.thread ≡ resumed (prologue f tree) callers
+      → ((steps : ℕ)
+          → now.steps < steps
+          → Reaches processor setting Goal (later now tree callers steps))
+      → Reaches processor setting Goal now
+  past_prologue now f tree callers same rest =
+      let is_needed = builds_tables f in
+      let inner = reserving is_needed for_tables tree in
+      with_thread
+        (same ∙ ap (λ n. at_node n callers) (root-node (op (inl (reserve for_frame)) λ _. inner)))
+        (by_step (reserves for_frame (λ _. inner) callers) (
+          past_tables (record now { thread = resumed inner callers; steps = suc now.steps }) tree
+            callers is_needed refl λ steps grown. rest steps (omega only grown)))
+
+mod _ (declarations : Declarations) (f : Function) (site : CallSite) where
+  abbrev pub checking : Context → Computation
+  checking context =
+      cond (goes_on context f site.arguments site.result_type)
+        (or_fault (check_result context f site.result_type) >>= λ _.
+          run_function context f site.arguments)
+        (aborting type_overflow)
+
+  -- What follows the function's reserves.
+  abbrev pub after_prologue : Computation
+  after_prologue = or_fault (context_of declarations f site.callee.generic_args) >>= checking
+
+  abbrev pub whole_body : Context → Computation
+  whole_body context =
+      run_body context (local_types f) f.body (get_elem? site.arguments) >>= λ flow.
+      or_fault (returned_value context f.result flow)
+
+  pub record IsTyped : Type 0 where
+    pub context : Context
+    pub has_context : context_of declarations f site.callee.generic_args ≡ some context
+    pub checks : check_result context f site.result_type ≡ some tt
+    pub are_typed : have_types context site.arguments f.parameters ≡ true
+    pub runs : after_prologue ≡ whole_body context
+
+  mod _ (context : Context)
+      (has_context : context_of declarations f site.callee.generic_args ≡ some context)
+      (starts : can_start context f ≡ true) where
+    goes : after_prologue ≡ (
+        or_fault (check_result context f site.result_type) >>= λ _.
+        run_function context f site.arguments)
+    goes =
+        let does : goes_on context f site.arguments site.result_type ≡ true = rw starts in
+        ap (λ it. or_fault it >>= checking) has_context
+        ∙ pure-bind context checking
+        ∙ ap
+            (λ b.
+              cond b
+                (or_fault (check_result context f site.result_type) >>= λ _.
+                  run_function context f site.arguments)
+                (aborting type_overflow))
+            does
+
+    pub runs_when_typed :
+        check_result context f site.result_type ≡ some tt
+        → have_types context site.arguments f.parameters ≡ true
+        → after_prologue ≡ whole_body context
+    runs_when_typed checks are_typed =
+        goes
+        ∙ ap (λ it. or_fault it >>= λ _. run_function context f site.arguments) checks
+        ∙ pure-bind _ _
+        ∙ ap
+            (λ (b : Bool). or_fault (only_if b (get_elem? site.arguments)) >>= λ locals.
+              run_body context (local_types f) f.body locals >>= λ flow.
+              or_fault (returned_value context f.result flow))
+            are_typed
+        ∙ pure-bind _ _
+
+    by_result : (found : Option (Unit {0}))
+        → check_result context f site.result_type ≡ found
+        → IsTyped ⊎ (after_prologue ≡ node fault)
+    by_result none checks = inr (
+        goes
+        ∙ ap (λ it. or_fault it >>= λ _. run_function context f site.arguments) checks
+        ∙ fault-bind _)
+    by_result (some _) checks =
+        let runs : after_prologue ≡ run_function context f site.arguments =
+          goes
+          ∙ ap (λ it. or_fault it >>= λ _. run_function context f site.arguments) checks
+          ∙ pure-bind _ _ in
+        let with_test = λ (b : Bool). or_fault (only_if b (get_elem? site.arguments)) >>= λ locals.
+        run_body context (local_types f) f.body locals >>= λ flow.
+        or_fault (returned_value context f.result flow) in
+        by_test (have_types context site.arguments f.parameters)
+          (λ are_typed. inl (record {
+            context = context;
+            has_context = has_context;
+            checks = checks;
+            are_typed = are_typed;
+            runs = runs ∙ ap with_test are_typed ∙ pure-bind _ _;
+          }))
+          λ are_not. inr (runs ∙ ap with_test are_not ∙ fault-bind _)
+
+  -- A call of a function that can always start is well typed, or faults.
+  pub typed_or_faults :
+      ((context : Context)
+        → context_of declarations f site.callee.generic_args ≡ some context
+        → can_start context f ≡ true)
+      → IsTyped ⊎ (after_prologue ≡ node fault)
+  typed_or_faults starts = by_context _ refl
+    where
+      by_context : (found : Option Context)
+          → context_of declarations f site.callee.generic_args ≡ found
+          → IsTyped ⊎ (after_prologue ≡ node fault)
+      by_context none has = inr (ap (λ it. or_fault it >>= checking) has ∙ fault-bind _)
+      by_context (some context) has = by_result context has (starts context has) _ refl

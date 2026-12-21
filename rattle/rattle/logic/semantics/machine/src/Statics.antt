@@ -1,0 +1,104 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The memory that a program starts with. It has one block for each static.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Expressions use nonzero_addresses, pointer_to, scalar_value
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use all, bind, repeat, traverse
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, aggregate_constant, function_constant, next_constant,
+    no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, instantiate, lookup
+from RattleLanguage.Value use
+    BlockId, Callee, Value, Values, aggregate, next_value, no_values, ptr, to_function, to_table,
+    to_values, uninit
+from RattleMemory.Memory use Memory, allocate, holds_static, new_block, pointer_into, static
+from RattleMemory.Result use Result, done, require, required, ◌>>=◌, ◌>>◌
+from RattleTrees.Node use Choice
+from native.Bool use eqb
+from std.Bool use cond, not
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- Where the linker and loader put each static, and each function and table that one points to.
+pub record Placement (target : Target) : Type 0 where
+  pub of_static : StaticId → ℕ
+  pub of_nans : StaticId → ℕ
+  pub of_function : (inside : StaticId) → Callee → Choice (nonzero_addresses target)
+  pub of_table : (inside : StaticId) (witness : Concrete) → Choice (nonzero_addresses target)
+
+abbrev pub position_of : StaticId → List Static → Option BlockId
+position_of id [] = none
+position_of id (first ∷ rest) =
+    cond (eqb first.id id) (some 0) (bind (position_of id rest) λ later. some (later + 1))
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  mod _ (inside : StaticId) (context : Context) where
+    abbrev mutual
+      pub value_of_constant : Constant → Option Value
+      value_of_constant (scalar_constant ty bits) = scalar_value context ty bits
+      value_of_constant (aggregate_constant ty variant constants) =
+          bind (concrete context ty) λ own.
+            bind (values_of_constants constants) λ fields. some (aggregate own variant fields)
+      value_of_constant (repeat_constant ty count element) = bind (concrete context ty) λ own.
+          bind (value_of_constant element)
+            λ value. some (aggregate own 0 (to_values (repeat count value)))
+      value_of_constant (function_constant id indices) =
+          bind (traverse (lookup context.environment) indices) λ arguments.
+            let callee : Callee = record { id = id; generic_args = arguments } in
+            some (
+              pointer_to (λ origin. to_function origin callee)
+                (placement.of_function inside callee).0)
+      value_of_constant (table_constant index) = bind (lookup context.environment index) λ witness.
+          some
+            (pointer_to (λ origin. to_table origin witness) (placement.of_table inside witness).0)
+      value_of_constant (static_constant id offset) =
+          bind (position_of id program.statics)
+            λ position. some (ptr (pointer_into position (placement.of_static id + offset)))
+
+      pub values_of_constants : Constants → Option Values
+      values_of_constants no_constants = some no_values
+      values_of_constants (next_constant first rest) =
+          bind (value_of_constant first)
+            λ value. bind (values_of_constants rest) λ values. some (next_value value values)
+
+  mod _ (contents : Static → Context → Layout → Option Bytes) where
+    abbrev pub add_static : Static → Memory → Result Memory
+    add_static item memory = do
+      require (all (λ old. not (holds_static item.id old)) memory)
+      environment ←
+          required (
+            instantiate program.declarations (record { parameter_count = 0; terms = item.terms })
+              [])
+      let context : Context = record {
+        declarations = program.declarations;
+        environment = environment;
+      }
+      layout ← required (type_layout context item.type)
+      bytes ← required (contents item context layout)
+      let addresses = range (placement.of_static item.id) layout.size
+      let block = new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)
+      allocated ←
+          allocate program.declarations.target (record block { writable = item.writable })
+            layout.align memory
+      done allocated.1
+
+    abbrev pub add_statics : List Static → Memory → Result Memory
+    add_statics [] memory = done memory
+    add_statics (item ∷ rest) memory = add_static item memory >>= λ larger. add_statics rest larger
+
+  -- The first pass only checks the placement, since a static may point to a later one.
+  abbrev pub initial_memory : Result Memory
+  initial_memory = do
+    _ ← add_statics (λ _ _ _. some λ _. uninit) program.statics []
+    add_statics
+        (λ item context layout.
+          bind (value_of_constant item.id context item.initial)
+            (layout.encode (placement.of_nans item.id)))
+        program.statics []

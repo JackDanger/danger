@@ -1,0 +1,302 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The value of each MIR expression that an initializer's fold follows.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.body.specs.Lowering use mir_ty, plain
+from Rattle.body.specs.Syntax use Place, Variable
+use Rattle.body.specs.Types
+from Rattle.lower.specs.Internal.Statics.Folds use HasLength, Held, IsNumber, held_by, two
+from Rattle.lower.specs.Lemmas.Folding.Blocks use Kept, after_required, finds_static, loads_stored
+from Rattle.lower.specs.Lemmas.Folding.Ending use done_first, same_done
+from Rattle.lower.specs.Lemmas.Folding.States use
+    Agrees, AllStand, IsSlot, Stage, Stands, at, context, watch
+from Rattle.lower.specs.Lemmas.Folding.Trees use Acts, Claim, acting, acts_on, acts_with_layout
+from Rattle.lower.specs.Statics use IsFlat
+from RattleDenotation.Context use Action, as_pointer, concrete, has_type, usize_value
+from RattleDenotation.Expressions use Locals, evaluate, read, read_callee, read_known
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, repeat, traverse
+from RattleLanguage.Proofs.Layout use layout_sound
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Constant, Constants, IntTy, aggregate_constant, function_constant, next_constant, no_constants,
+    scalar_constant, static_constant, table_constant, u8
+from RattleLanguage.Target use unsigned_word
+from RattleLanguage.Types use Concrete, a_const, array_of, as_const, lookup
+from RattleLanguage.Value use Pointer, Value, aggregate, fits, ptr, to_values, width
+from RattleLists.Cases use not_none, same_found, same_some
+from RattleLists.Traversals use traversed
+from RattleMemory.Memory use Memory, find_block, holds_static, load_bytes, pointer_into
+from native.Bool use eqb, ltb
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub is_pointer :
+    (value : Value) (pointer : Pointer) → as_pointer value ≡ some pointer → ptr pointer ≡ value
+is_pointer (ptr _) _ is = ap ptr (sym (same_some is))
+is_pointer _ _ never = absurd (not_none never)
+
+is_const : (it : Concrete) (n : ℕ) → as_const it ≡ some n → a_const n ≡ it
+is_const (a_const _) _ is = ap a_const (sym (same_some is))
+is_const _ _ never = absurd (not_none never)
+
+has_bits : (ty : IntTy) (n : ℕ) → fits ty (pos n) ≡ true → ltb n (2 ^ width ty) ≡ true
+has_bits u8 _ small = grind_qf only small
+has_bits _ _ small = grind_qf only small
+
+mod _ (s : Stage) where
+  mod _ (locals : Locals) (memory : Memory) where
+    -- It changes no memory.
+    pub record Yields (value : Mir.Rvalue) (Holds : Value → Type 0) : Type 1 where
+      pub acts : (Post : Claim Value)
+          → ((result : Value) → Holds result → Post result memory)
+          → Acts (watch s) (evaluate (context s) locals value) memory Post
+
+    abbrev pub Reads : Mir.Operand → Constant → Type 0
+    Reads source it =
+        (value : Value) → read (context s) locals source ≡ some value → Stands s it value
+
+    abbrev pub ReadAll : List Mir.Operand → Constants → Type 0
+    ReadAll sources constants =
+        (values : List Value)
+        → traverse (read (context s) locals) sources ≡ some values
+        → AllStand s constants values
+
+    pub read_none : ReadAll [] no_constants
+    read_none _ is = subst (AllStand s no_constants) (same_some is) tt
+
+    pub read_more :
+        (source : Mir.Operand) (sources : List Mir.Operand) (it : Constant) (others : Constants)
+        → Reads source it
+        → ReadAll sources others
+        → ReadAll (source ∷ sources) (next_constant it others)
+    read_more source sources it others first rest _ is =
+        let (value, values, has, have, same) = traversed _ source sources is in
+        subst⁻¹ (AllStand s (next_constant it others)) same (first value has, rest values have)
+
+    pub read_two : (a b : Mir.Operand) (first second : Constant)
+        → Reads a first
+        → Reads b second
+        → ReadAll [ a, b ] (two first second)
+    read_two a b first second reads_a reads_b =
+        read_more a [ b ] first (next_constant second no_constants) reads_a
+          (read_more b [] second no_constants reads_b read_none)
+
+    pub an_operand : (source : Mir.Operand) (it : Constant)
+        → Reads source it
+        → Yields (Mir.operand source) (Stands s it)
+    an_operand source _ reads = record {
+      acts = λ _ post.
+          acts_on _ (read (context s) locals source) _
+            λ value has. acting _ _ (post value (reads value has));
+    }
+
+    pub an_aggregate :
+        (ty : Mir.Ty) (variant : ℕ) (sources : List Mir.Operand) (constants : Constants)
+        → IsFlat (context s) ty
+        → ReadAll sources constants
+        → Yields
+            (Mir.construct ty variant sources)
+            (Stands s (aggregate_constant ty variant constants))
+    an_aggregate ty _ sources _ flat read_all = record {
+      acts = λ _ post. acts_on _ (concrete (context s) ty) _ λ own has_own.
+          acts_on _ (traverse (read (context s) locals) sources) _
+            λ values have. rw (flat own has_own)
+              (acting _ _ (post _ (own, values, has_own, read_all values have, refl)));
+    }
+
+    pub a_table : (index : ℕ) → Yields (Mir.table_pointer index) (Stands s (table_constant index))
+    a_table index = record {
+      acts = λ _ post. acts_on _ (lookup s.environment index) _ λ witness has.
+          acting _ _ λ choice value is. post value (witness, choice.0, has, same_some is);
+    }
+
+    are_known : (indices : List ℕ)
+        → traverse (read_known (context s) locals) (map Mir.known indices)
+          ≡ traverse (lookup s.environment) indices
+    are_known [] = refl
+    are_known (_ ∷ rest) = rw (are_known rest)
+
+    pub a_function : (id : ℕ) (indices : List ℕ)
+        → Yields
+            (Mir.function_pointer (Mir.function id (map Mir.known indices)))
+            (Stands s (function_constant id indices))
+    a_function id indices = record {
+      acts = λ _ post.
+          let name = Mir.function id (map Mir.known indices) in
+          acts_on _ (read_callee (context s) locals name) _ λ callee has.
+            let (arguments, have, same) =
+              bind_found (traverse (read_known (context s) locals) (map Mir.known indices)) _ has in
+            acting _ _ λ choice value is. post value (arguments, choice.0,
+              sym (are_known indices) ∙ have, rw (same_some same) (same_some is));
+    }
+
+    pub a_static : (id : ℕ)
+        → Kept s.first memory
+        → Yields (Mir.static_pointer id) (Stands s (static_constant id 0))
+    a_static id kept = record {
+      acts = λ Post post. acting _ _ (tt,
+          λ _ pointer later is.
+            let (found, has, last) = after_required (find_block (holds_static id) 0 memory) _ is in
+            let (position, start) =
+              finds_static s.program s.placement s.first s.loaded id memory found kept has in
+            let same : (pointer_into found.0 found.1.addresses.start, memory) ≡ (pointer, later) =
+              same_done last in
+            (subst (Kept s.first) (λ i. (same i).1) kept,
+              λ value is_value.
+                subst (Post value) (λ i. (same i).1)
+                  (post value (found.0, position,
+                    ap (λ address. ptr (pointer_into found.0 address)) (omega only start)
+                      ∙ (λ i. ptr (same i).0)
+                      ∙ same_some is_value))));
+    }
+
+    pub an_address : (local : Mir.Local) (ty : Mir.Ty) (it : Constant)
+        → Reads (Mir.copy local) it
+        → Yields (Mir.address_of (Mir.deref (Mir.copy local) ty)) (Stands s it)
+    an_address local ty _ reads = record {
+      acts = λ _ post. acts_on _ (bind (locals local) as_pointer) _ λ pointer has.
+          let (value, is, points) = bind_found (locals local) as_pointer has in
+          acts_on _ (concrete (context s) ty) _ λ _ _.
+            acting _ _ (post _ (reads _ (is ∙ ap some (sym (is_pointer value pointer points)))));
+    }
+
+    is_word : (n : ℕ)
+        → has_type (context s) (usize_value (context s) n) Mir.usize ≡ true
+        → Stands s (scalar_constant Mir.usize n) (usize_value (context s) n)
+    is_word n typed =
+        let word = unsigned_word s.program.declarations.target in
+        let small : fits word (pos n) ≡ true = grind_qf only typed in
+        rw (has_bits word n small, small, typed) refl
+
+    pub a_number : (index n : ℕ)
+        → IsNumber s.terms index n
+        → Yields (Mir.const_value index) λ value.
+          has_type (context s) value Mir.usize ≡ true → Stands s (scalar_constant Mir.usize n) value
+    a_number index n is_number = record {
+      acts = λ _ post. acts_on _ (bind (lookup s.environment index) as_const) _ λ m has.
+          let (it, found, is) = bind_found (lookup s.environment index) as_const has in
+          let same : m ≡ n = cc only (is_const it m is, s.numbers index n it is_number found) in
+          acting _ _ (post _ (rw same (is_word n)));
+    }
+
+    pub an_array : (ty : Mir.Ty) (source : Mir.Operand) (n : ℕ) (Holds : Value → Type 0)
+        → HasLength s.terms ty n
+        → ((own : Concrete) (each : Value)
+            → concrete (context s) ty ≡ some own
+            → read (context s) locals source ≡ some each
+            → Holds (aggregate own 0 (to_values (repeat n each))))
+        → Yields (Mir.intrinsic (Mir.repeat ty) [ source ]) Holds
+    an_array ty source n Holds has_length holds = record {
+      acts = λ Post post. by_element Post post (read (context s) locals source) holds;
+    }
+      where
+        by_element : (Post : Claim Value)
+            → ((result : Value) → Holds result → Post result memory)
+            → (found : Option Value)
+            → ((own : Concrete) (each : Value)
+                → concrete (context s) ty ≡ some own
+                → found ≡ some each
+                → Holds (aggregate own 0 (to_values (repeat n each))))
+            → Acts
+                (watch s)
+                (bind
+                  (bind found λ value. some [ value ])
+                  (intrinsic_action (context s) (Mir.repeat ty)))
+                memory Post
+        by_element _ _ none _ = acting _ none tt
+        by_element Post post (some value) repeats = acts_on _ (concrete (context s) ty) _ (elim [
+          | array_of element count ↦ λ has_own.
+              let same = s.lengths ty n element count has_length has_own in
+              acts_on _ (layout_of s.program.declarations element) _ λ layout _.
+                acts_on _ (layout.encode 0 value) _ λ _ _. acting _ _ (
+                  post _ (
+                    subst
+                      (λ it.
+                        Holds (aggregate (array_of element count) 0 (to_values (repeat it value))))
+                      same (repeats _ value has_own refl)))
+          | _ ↦ λ _. acting _ none tt
+        ])
+
+    are_two : (own : Mir.Ty) (first second : Constant) (values : List Value)
+        → AllStand s (two first second) values
+        → (a : Value) × (b : Value) × ([ a, b ] ≡ values) × Stands s first a × Stands s second b
+    are_two _ _ _ [ a, b ] stand = (a, b, refl, stand.0, stand.1.0)
+    are_two _ _ _ [] never = absurd never
+    are_two _ _ _ [ _ ] never = absurd never.1
+    are_two _ _ _ (_ ∷ _ ∷ _ ∷ _) never = absurd never.1.1
+
+    mod _ (local : Mir.Local) (own : Mir.Ty) (first second : Constant)
+        (reads : Reads (Mir.copy local) (aggregate_constant own 0 (two first second))) where
+      words : (value : Value)
+          → locals local ≡ some value
+          → (ty : Concrete) × (a : Value) × (b : Value) × (aggregate ty 0 (to_values [ a, b ])
+              ≡ value)
+            × Stands s first a
+            × Stands s second b
+      words value has =
+          let (ty, values, _, stand, is) = reads value has in
+          let (a, b, same, stands_a, stands_b) = are_two own first second values stand in
+          (ty, a, b, ap (λ it. aggregate ty 0 (to_values it)) same ∙ is, stands_a, stands_b)
+
+      pub a_first_word : Yields (Mir.extract (Mir.copy local) 0 0) (Stands s first)
+      a_first_word = record {
+        acts = λ _ post. acts_on _ (locals local) _ λ value has.
+            let (_, a, _, is, stands, _) = words value has in
+            rw (← is) (acting _ _ (post a stands));
+      }
+
+      pub a_second_word : Yields (Mir.extract (Mir.copy local) 0 1) (Stands s second)
+      a_second_word = record {
+        acts = λ _ post. acts_on _ (locals local) _ λ value has.
+            let (_, _, b, is, _, stands) = words value has in
+            rw (← is) (acting _ _ (post b stands));
+      }
+
+  pub a_load : {Full : Place → Type 0} {held : Held} {locals : Locals} {memory : Memory}
+      → Agrees s Full held locals memory
+      → (x : Variable) (ty : Types.Ty) (it : Constant) → IsSlot s x ty
+      → held_by held x ≡ some it
+      → Yields locals memory
+          (Mir.load (Mir.deref (Mir.copy (at s x)) (mir_ty s.lang s.f plain ty)))
+          (Stands s it)
+  a_load {locals} {memory} agrees x ty it slot holds = record {
+    acts = λ Post post. acts_on _ (bind (locals (at s x)) as_pointer) _ λ pointer has.
+        let (value, is, points) = bind_found (locals (at s x)) as_pointer has in
+        let own = agrees.in_slots x ty value slot is in
+        let same_pointer : own.pointer ≡ pointer =
+          cc only (own.is_pointer, is_pointer value pointer points) in
+        let stored = own.encodes it holds in
+        acts_on _ (concrete (context s) (mir_ty s.lang s.f plain ty)) _ λ its has_type.
+          acts_with_layout _ (context s) its _ λ layout has_layout.
+            let same_layout : stored.layout ≡ layout =
+              same_found (rw (same_found stored.has_type has_type) at stored.has_layout)
+                has_layout in
+            acting _ _ (tt,
+              λ _ bytes later performed.
+                let (loaded, is_loaded, last) =
+                  done_first (load_bytes memory pointer layout.size layout.align) _ performed in
+                let same : (loaded, memory) ≡ (bytes, later) = same_done last in
+                let agree =
+                  loads_stored memory own.pointer stored.layout.size layout.align loaded
+                    stored.bytes (rw (same_pointer, same_layout) is_loaded) stored.stores in
+                let decodes : stored.layout.decode loaded ≡ some stored.value =
+                  ((layout_sound s.program.declarations stored.own stored.layout
+                      stored.has_layout).round_trip
+                    stored.value stored.nans stored.bytes loaded stored.encodes agree).0 in
+                (subst (Kept s.first) (λ i. (same i).1) agrees.kept,
+                  λ result decoded.
+                    let is_result : stored.value ≡ result =
+                      same_found decodes ((λ i. (same_layout i).decode (same i).0) ∙ decoded) in
+                    subst (Post result) (λ i. (same i).1)
+                      (post result (subst (Stands s it) is_result stored.stands))));
+  }

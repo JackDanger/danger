@@ -1,0 +1,754 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Functions and methods.
+
+mod parameter;
+
+ghost { from Rattle.resolve.specs.Scopes use Declares, IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Terms use HasItem, HasSubjects, HaveTheirTraits };
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTraits, HasTraits, ParametersName };
+ghost { from Rattle.types.specs.Fits use FitsGenerics };
+ghost { from Rattle.types.specs.Ranges use Grows, HasAll };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::attributes::{self, string};
+use crate::collect::{Declared, Foreign};
+use crate::error::{Outcome, at};
+use crate::headers::extern_function::with_abi;
+use crate::headers::intrinsic::has_its_signature;
+use crate::headers::linked::with_defined;
+use crate::headers::opaque::{is_opaque, written_drop};
+use crate::headers::returned::opaque_result;
+use crate::headers::signature::signature_parts;
+use crate::headers::sizes::check_unsized_method;
+use crate::headers::{asm_function, elision, finish, scope_in_owner};
+use crate::names::Namespace;
+use crate::scope::{Bounds, Elision, Preset, Scope, impl_types_in, own_count};
+use crate::steps::derive::unwritten_impl;
+use crate::terms::{Arguments, TraitBound, add_item, add_items, function_type, intern, trait_of};
+use crate::{Definitions, Error, Feature, ForeignError};
+use base::{ItemId, Name, Span, checked};
+use parameter::{check_last_parameter, location_parameter, parameter};
+use syntax::{Function, GenericKind};
+use types::proved::Inference;
+use types::{
+    Definition, DropUse, Generics, Head, Implementation, IntTy, Interner, Item, ItemKind, Items,
+    LangItem, Lifetime, Origin, Owner, ProofView, Receiver, Scalar, Signature, Ty, Variance,
+};
+
+/// The name of an `async fn`'s future, inside the function.
+pub(crate) const FUTURE: &str = "future";
+
+/// This also gives the type of a future or of a returned `impl Trait`, with its impls.
+pub(crate) fn function<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+) -> Outcome<(Item, Vec<Item>)>
+    requires given { IfSome entry.now.home.owner (HasItem definitions.now.items) }
+    requires traits { HasTraits definitions.now.items }
+    ensures {
+        IfOk result (λ it.
+          HasItsTraits definitions.now.items it.0
+          × HaveTheirTraits definitions.now.items it.1)
+    }
+{
+    let standalone = function_with(definitions, types, entry, written, None)?;
+    check_last_parameter(&standalone.0, written)?;
+    let Some(owner) = entry.home.owner else {
+        return Ok(standalone);
+    };
+
+    check_unsized_method(definitions.items(), owner, &standalone.0, written)?;
+    match elision::preset(definitions.items(), owner, &standalone.0) {
+        Some(preset) => function_with(definitions, types, entry, written, Some(&preset)),
+        None => Ok(standalone),
+    }
+}
+
+fn function_with<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+    preset: Option<&Preset>,
+) -> Outcome<(Item, Vec<Item>)>
+    requires given { IfSome entry.now.home.owner (HasItem definitions.now.items) }
+    requires traits { HasTraits definitions.now.items }
+    ensures {
+        IfOk result (λ it.
+          HasItsTraits definitions.now.items it.0
+          × HaveTheirTraits definitions.now.items it.1)
+    }
+{
+    let owner = owner_of(definitions.items(), entry);
+    let is_in_table = check_modifiers(definitions, entry, written, owner)?;
+
+    let (implementation, is_unsafe) = match entry.foreign() {
+        Some(
+            Foreign::Function {
+                implementation,
+                is_unsafe,
+            },
+        ) => (implementation.clone(), *is_unsafe),
+        _ if drops_foreign_value(definitions.items(), entry.home.owner) => (
+            written_drop(entry, written)?,
+            entry.item.is_unsafe(),
+        ),
+        _ => (
+            implementation(
+                entry,
+                written,
+                owner,
+                definitions.is_library(),
+                definitions.krate() == "core",
+                is_in_drop(definitions.items(), entry.home.owner),
+            )?,
+            entry.item.is_unsafe(),
+        ),
+    };
+
+    let mut scope = scope_in_owner(definitions, types, entry);
+    scope.is_in_table = is_in_table;
+    let features = target_features(&scope, entry, written, owner, is_in_table)?;
+    let is_unsafe = is_unsafe || features.is_some();
+    let is_legacy = legacy_const_generics(&scope, entry, written, owner)?;
+    let mut unwritten = Vec::new();
+    let (inputs, receiver, output) = signature_parts(
+        &mut scope,
+        types,
+        entry,
+        written,
+        preset,
+        &mut unwritten,
+    )?;
+    let whole = function_type(
+        types,
+        output,
+        inputs.terms.as_slice(),
+        Head::Function {
+            binds: 0,
+            is_unsafe,
+        },
+        types.bare_level(),
+    );
+    let item = function_item(
+        &scope,
+        types,
+        entry,
+        written,
+        whole,
+        receiver,
+        implementation,
+        features,
+        is_legacy,
+    )?;
+    Ok((item, unwritten))
+}
+
+/// What `#[target_feature]` enables beyond the baseline. Calling a function that enables more is
+/// `unsafe`, so no trait's method has the attribute. One that names only baseline features is
+/// written as if it had none, as rustc treats it.
+fn target_features<'a>(
+    scope: &Scope<'a>,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+    owner: Owner,
+    is_in_table: bool,
+) -> Outcome<Option<Name>> {
+    let Some(features) = attributes::target_features(entry.item.attributes())? else {
+        return Ok(None);
+    };
+    let span = written.name().span();
+    if !scope.settings().target_features {
+        return Err((span, Error::Unsupported(Feature::TargetFeature)));
+    }
+    if is_in_table || matches!(owner, Owner::Trait(..) | Owner::Final(_)) {
+        return Err((span, Error::MisplacedAttribute));
+    }
+    Ok(Some(features).filter(|it| !it.as_str().is_empty()))
+}
+
+/// Whether a call may pass the const parameters as its last arguments. The attribute names each
+/// const parameter's position, in order, right after the last parameter, as all of
+/// `core::arch::x86_64`'s do.
+fn legacy_const_generics<'a>(
+    scope: &Scope<'a>,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+    owner: Owner,
+) -> Outcome<bool> {
+    let Some(positions) = attributes::legacy_const_generics(entry.item.attributes())? else {
+        return Ok(false);
+    };
+    let span = written.name().span();
+    if !scope.settings().legacy_const_generics {
+        return Err((span, Error::Unsupported(Feature::LegacyConstGenerics)));
+    }
+    if !matches!(owner, Owner::Module) {
+        return Err((span, Error::MisplacedAttribute));
+    }
+    let (generics, mut constants) = (written.generics(), 0usize);
+    for index in 0..generics.len() {
+        match generics.element(index).kind() {
+            GenericKind::Const { .. } => constants = constants.saturating_add(1),
+            GenericKind::Lifetime { .. } => {}
+            GenericKind::Type { .. } | GenericKind::Level => {
+                return Err((span, Error::LegacyConstGenerics));
+            }
+        }
+    }
+    let first = written.parameters().len() as u64;
+    if positions.len() != constants {
+        return Err((span, Error::LegacyConstGenerics));
+    }
+    for (index, &position) in positions.iter().enumerate() {
+        if position.checked_sub(first) != Some(index as u64) {
+            return Err((span, Error::LegacyConstGenerics));
+        }
+    }
+    Ok(true)
+}
+
+fn function_item<'a>(
+    scope: &Scope<'a>,
+    types: &Inference,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+    whole: Ty,
+    receiver: Option<Receiver>,
+    implementation: Implementation,
+    features: Option<Name>,
+    is_legacy: bool,
+) -> Outcome<Item>
+    requires ready { IsReady scope.now types.now }
+    requires has { Has types.now.table whole }
+    requires owner { IfSome entry.now.home.owner (HasItem (items_of scope.now)) }
+    ensures { IfOk result (HasItsTraits (items_of scope.now)) }
+{
+    let (definitions, span) = (scope.definitions(), written.name().span());
+    let owner = owner_of(definitions.items(), entry);
+    if !has_its_signature(definitions.items(), types, &implementation, whole) {
+        return Err((span, Error::WrongIntrinsicSignature));
+    }
+
+    let (table, generics, ty) = export_type(&scope, types, whole);
+    let inline = attributes::inline(entry.item.attributes())?;
+    let signature = Signature::new(
+        owner,
+        receiver,
+        ty,
+        implementation,
+        entry.item.is_async() && !matches!(owner, Owner::Trait(..)),
+        inline,
+    )
+    .with_const(entry.item.is_const())
+    .with_cold(attributes::is_cold(entry.item.attributes()))
+    .with_target_features(features)
+    .with_legacy_const_generics(is_legacy);
+    let plain = finish_function(definitions, entry, written, table, generics, signature)?;
+    let item = with_defined(definitions, entry, Namespace::Values, plain)?;
+
+    asm_function::check(definitions.items(), &item, ty, entry, written)?;
+    check_foreign(definitions.items(), &item, written)?;
+    Ok(item)
+}
+
+/// Says whether the function is in a trait's table.
+fn check_modifiers<'a>(
+    definitions: &Definitions,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+    owner: Owner,
+) -> Outcome<bool>
+    requires { IfSome entry.now.home.owner (HasItem definitions.now.items) }
+{
+    let span = written.name().span();
+    let is_main = is_main(definitions, entry);
+    if is_main && entry.foreign.is_some() {
+        return Err((span, Error::MissingBody));
+    }
+    if is_main && entry.item.is_unsafe() {
+        return Err((span, Error::UnsafeMain));
+    }
+    if is_main && entry.item.is_asm() {
+        return Err((span, Error::Foreign(ForeignError::MisplacedAsm)));
+    }
+    // No caller would check its bounds.
+    if is_main && !binds_only_a_level(written) {
+        return Err((span, Error::GenericMain));
+    }
+
+    let is_in_table = !matches!(owner, Owner::Final(_))
+        && trait_behind(definitions.items(), entry.home.owner).is_some();
+    // core marks the methods that a coercion in a constant calls.
+    let can_be_const = definitions.is_core() || !is_in_table;
+    if entry.item.is_const() && (entry.item.is_async() || !can_be_const) {
+        return Err((span, Error::MisplacedItem));
+    }
+    if entry.item.is_final() && !matches!(owner, Owner::Final(_)) {
+        return Err((span, Error::MisplacedFinal));
+    }
+    Ok(is_in_table)
+}
+
+fn check_foreign(items: &Items, item: &Item, written: Function<'_>) -> Outcome<()> {
+    let span = written.name().span();
+    match foreign::check(items, item) {
+        Ok(()) => Ok(()),
+        Err(foreign::Refusal::Generic) => Err((span, Error::Foreign(ForeignError::GenericImport))),
+        Err(refusal) => Err((
+            refused_type(written, refusal).unwrap_or(span),
+            Error::Foreign(ForeignError::CannotCross),
+        )),
+    }
+}
+
+/// The item's table and generics, and this type in that table.
+fn export_type(scope: &Scope<'_>, types: &Inference, ty: Ty) -> (Interner, Generics, Ty)
+    requires ready { IsReady scope.now types.now }
+    requires has { Has types.now.table ty }
+    ensures generics { FitsGenerics result.0.table result.1 }
+    ensures names { ParametersName (items_of scope.now) result.0.table result.1.parameters }
+    ensures has { Has result.0.table result.2 }
+{
+    let (mut table, mut generics) = scope.export(types);
+    generics.set_unwritten(scope.unwritten.to_vec());
+    let interned = intern(types, ty, &mut table);
+    (table, generics, interned)
+}
+
+fn finish_function<'a>(
+    definitions: &Definitions,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+    table: Interner,
+    generics: Generics,
+    signature: Signature,
+) -> Outcome<Item>
+    requires generics { FitsGenerics table.table generics }
+    requires has { Has table.table signature.ty }
+    requires owner { IfSome entry.now.home.owner (HasItem definitions.now.items) }
+    requires parameters { ParametersName definitions.now.items table.table generics.parameters }
+    ensures { IfOk result (HasItsTraits definitions.now.items) }
+{
+    let is_plain = !is_main(definitions, entry)
+        && trait_behind(definitions.items(), entry.home.owner).is_none();
+    let marked = signature
+        .with_test_result(is_test_with_result(entry, written))
+        .with_asm(entry.item.is_asm());
+    let whole = with_abi(marked, entry, written, is_plain)?;
+    finish(
+        definitions.items(),
+        entry,
+        table,
+        generics,
+        ItemKind::Function(whole),
+    )
+}
+
+pub(super) fn is_main(definitions: &Definitions, entry: &Declared<'_>) -> bool {
+    entry.path.id() == definitions.names().root().child("main") && entry.path.last() == "main"
+}
+
+fn is_test_with_result(entry: &Declared<'_>, written: Function<'_>) -> bool {
+    written.result().is_some() && attributes::find(entry.item.attributes(), "test").is_some()
+}
+
+fn gives_status(definitions: &Definitions, entry: &Declared<'_>, written: Function<'_>) -> bool {
+    is_main(definitions, entry) || is_test_with_result(entry, written)
+}
+
+pub(super) fn declare_generics<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+) -> Outcome<()>
+    requires ready { IsReady scope.old types.old }
+    requires owner { IfSome entry.now.home.owner (HasItem (items_of scope.old)) }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    let bounds = declare_parameters(scope, types, entry, written)?;
+    let later = scope.assume_most(types, bounds)?;
+    scope.assume_after_drops(types, written.name().span(), later)?;
+    if scope.own_count() > 0 && may_add_bounds(scope, entry) {
+        at(written.name().span(), scope.assume_drops(types))?;
+        scope.assume_unconditional(types);
+        if may_add_bounds(scope, entry) {
+            scope.assume_clones(types);
+        }
+    }
+    Ok(())
+}
+
+/// Gives the bounds on types.
+pub(super) fn declare_parameters<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+) -> Outcome<Bounds<'a>>
+    requires ready { IsReady scope.old types.old }
+    requires owner { IfSome entry.now.home.owner (HasItem (items_of scope.old)) }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (HasSubjects types.new.table) }
+{
+    let mut bounds = scope.declare(types, written.generics(), Some(written.predicates()))?;
+    scope.allow_bare_levels();
+    if !may_bind_further_levels(scope, entry, written) {
+        scope.refuse_further_levels(written.generics())?;
+    }
+    for index in 0..written.parameters().len() {
+        if let syntax::Parameter::Pattern { ty: Some(ty), .. } = written.parameters().element(index)
+        {
+            scope.declare_impl_types(types, ty, &mut bounds)?;
+        }
+    }
+    scope.declare_own_types(types, &bounds);
+    Ok(bounds)
+}
+
+/// For an impl's member, its trait's.
+pub(super) fn declaration<'a>(items: &'a Items, entry: &Declared<'_>) -> Option<&'a Item>
+    requires { IfSome entry.now.home.owner (HasItem items.now) }
+    ensures { HasTraits items.now → IfSome result (λ it. HasItsTraits items.now it.now) }
+{
+    let trait_id = trait_behind(items, entry.home.owner)?;
+    if entry.home.owner == Some(trait_id) {
+        return None;
+    }
+    items.find_child(trait_id, entry.path.last())
+}
+
+/// Nothing would give one to an entry point, or to a method that is called through a table.
+fn may_bind_further_levels(scope: &Scope<'_>, entry: &Declared<'_>, written: Function<'_>) -> bool {
+    !scope.is_in_table
+        && !is_main(scope.definitions(), entry)
+        && entry.foreign.is_none()
+        && written.abi().is_none()
+}
+
+/// Also gives the receiver, and its lifetime if it borrows.
+pub(super) fn parameters<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+) -> Outcome<(Arguments, Option<Receiver>, Option<Lifetime>)>
+    requires ready { IsReady scope.old types.old }
+    requires owner { IfSome entry.now.home.owner (HasItem (items_of scope.old)) }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (λ it. HasAll types.new.table it.0.terms) }
+{
+    let (mut inputs, mut receiver, mut borrow) = (Arguments::new(), None, None);
+    for index in 0..written.parameters().len() {
+        let self_of = if index == 0 { entry.home.owner } else { None };
+        let (ty, taken, lifetime) = parameter(
+            scope,
+            types,
+            written.parameters().element(index),
+            self_of,
+        )?;
+        inputs.push(ty);
+        receiver = receiver.or(taken);
+        borrow = borrow.or(lifetime);
+    }
+    if let Some(ty) = location_parameter(scope, types, entry, written) {
+        inputs.push(ty);
+    }
+    Ok((inputs, receiver, borrow))
+}
+
+/// A trait's method gives each function pointer the default contract anyway.
+pub(super) fn assume_in_inputs(
+    scope: &mut Scope<'_>,
+    types: &mut Inference,
+    entry: &Declared<'_>,
+    written: Function<'_>,
+    inputs: &[Ty],
+)
+    requires ready { IsReady scope.old types.old }
+    requires inputs { HasAll types.old.table inputs.now }
+    requires owner { IfSome entry.now.home.owner (HasItem (items_of scope.old)) }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    let is_extern = entry.foreign.is_some() || written.abi().is_some();
+    if !is_extern && trait_behind(scope.items(), entry.home.owner).is_none() {
+        for &ty in inputs {
+            scope.assume_pointers_unconditional(types, ty);
+        }
+    }
+}
+
+pub(super) fn elide_result(scope: &mut Scope<'_>, borrow: Option<Lifetime>)
+    ensures { Stays scope.old scope.new }
+{
+    let elision = match borrow {
+        Some(lifetime) => Elision::Always(lifetime),
+        None => scope.elision_for_result(),
+    };
+    scope.set_elision(elision);
+}
+
+pub(super) fn result_type<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+    unwritten: &mut Vec<Item>,
+) -> Outcome<Ty>
+    requires ready { IsReady scope.old types.old }
+    requires owner { IfSome entry.now.home.owner (HasItem (items_of scope.old)) }
+    requires list { HaveTheirTraits (items_of scope.old) unwritten.old }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (Has types.new.table) }
+    ensures list { HaveTheirTraits (items_of scope.old) unwritten.new }
+{
+    let Some(ty) = written.result() else {
+        return Ok(types.leaf(Head::Scalar(Scalar::Unit)));
+    };
+    if !returns_impl_trait(written) {
+        return scope.declared_type(types, ty);
+    }
+    if gives_status(scope.definitions(), entry, written) || written.body().is_none() {
+        return Err((ty.span(), Error::Unsupported(Feature::ReturnedImplTrait)));
+    }
+    opaque_result(scope, types, entry, ty, unwritten)
+}
+
+/// What a call gives, if `output` is the written result.
+pub(super) fn called_type<'a>(
+    scope: &Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: Function<'a>,
+    output: Ty,
+    unwritten: &mut Vec<Item>,
+) -> Outcome<Ty>
+    requires ready { IsReady scope.now types.old }
+    requires has { Has types.old.table output }
+    requires list { HaveTheirTraits (items_of scope.now) unwritten.old }
+    ensures keeps { Grows types.old.table types.new.table }
+    ensures has { IfOk result (Has types.new.table) }
+    ensures list { HaveTheirTraits (items_of scope.now) unwritten.new }
+{
+    if entry.item.is_async() {
+        at(
+            written.name().span(),
+            future(scope, types, entry, output, unwritten),
+        )
+    } else if written.parameters().len() == 0 && gives_status(scope.definitions(), entry, written) {
+        // Type checking turns the body's result into the exit status.
+        Ok(types.leaf(Head::Scalar(Scalar::Int(IntTy::U8))))
+    } else {
+        Ok(output)
+    }
+}
+
+fn refused_type(written: Function<'_>, refusal: foreign::Refusal) -> Option<Span> {
+    match refusal {
+        foreign::Refusal::Parameter(index) if index < written.parameters().len() => match written
+            .parameters()
+            .element(index)
+        {
+            syntax::Parameter::Pattern { ty, .. } => Some(ty?.span()),
+            _ => None,
+        },
+        _ => Some(written.result()?.span()),
+    }
+}
+
+/// An impl's method has exactly the bounds of its trait's, which may have other settings.
+fn may_add_bounds(scope: &Scope<'_>, entry: &Declared<'_>) -> bool
+    requires { IfSome entry.now.home.owner (HasItem (items_of scope.now)) }
+{
+    match declaration(scope.items(), entry) {
+        Some(declared) => scope.own_count() < own_count(declared),
+        None => true,
+    }
+}
+
+pub(crate) fn returns_impl_trait(function: Function<'_>) -> bool {
+    function
+        .result()
+        .is_some_and(|it| !impl_types_in(it).is_empty())
+}
+
+/// `drop(&mut self)` owns its value where it lies, and lends it to the body.
+fn is_in_drop(items: &Items, owner: Option<ItemId>) -> bool
+    requires { IfSome owner (HasItem items.now) }
+{
+    let drop = items.lang(LangItem::Drop);
+    drop.is_some() && trait_behind(items, owner) == drop
+}
+
+fn drops_foreign_value(items: &Items, owner: Option<ItemId>) -> bool
+    requires { IfSome owner (HasItem items.now) }
+{
+    is_in_drop(items, owner)
+        && matches!(owner, Some(id) if is_opaque(items, items.present(id).self_head()))
+}
+
+/// A trait itself, or the one that an impl implements.
+pub(super) fn trait_behind(items: &Items, owner: Option<ItemId>) -> Option<ItemId>
+    requires { IfSome owner (HasItem items.now) }
+{
+    let item = items.present(owner?);
+    match item.kind() {
+        ItemKind::Impl(it) => trait_of(item.own_table().head_at(it.implements()?)),
+        _ => owner,
+    }
+}
+
+pub(super) fn owner_of(items: &Items, entry: &Declared<'_>) -> Owner
+    requires { IfSome entry.now.home.owner (HasItem items.now) }
+{
+    let Some(id) = entry.home.owner else {
+        return Owner::Module;
+    };
+    let ItemKind::Trait(it) = items.present(id).kind() else {
+        return Owner::Impl(id);
+    };
+
+    let own = entry.path.id();
+    let members = if it.constants().contains(&own) {
+        it.constants()
+    } else {
+        it.methods()
+    };
+    match members.iter().position(|member| *member == own) {
+        Some(index) => Owner::Trait(id, checked::to_u32(index)),
+        None => Owner::Final(id),
+    }
+}
+
+fn implementation(
+    entry: &Declared<'_>,
+    written: Function<'_>,
+    owner: Owner,
+    is_library: bool,
+    is_core: bool,
+    is_drop: bool,
+) -> Outcome<Implementation> {
+    let built_in = match (
+        string(entry.item.attributes(), "intrinsic")?,
+        string(entry.item.attributes(), "system_call")?,
+    ) {
+        // No claim shows what it prints, so only a panic may use it.
+        (None, Some(name)) if name == "report" && !is_core => {
+            return Err((written.name().span(), Error::OnlyInCore));
+        }
+        (Some(name), _) => Implementation::Intrinsic(Name::new(name)),
+        (None, Some(name)) => Implementation::SystemCall(Name::new(name)),
+        (None, None) if written.body().is_some() => return Ok(Implementation::Written),
+        (None, None) if matches!(owner, Owner::Trait(..)) => return Ok(Implementation::Required),
+        // It only drops the fields.
+        (None, None) if is_drop => return Ok(Implementation::Written),
+        (None, None) => return Err((written.name().span(), Error::MissingBody)),
+    };
+
+    match written.body() {
+        _ if !is_library => Err((written.name().span(), Error::OnlyInLibrary)),
+        Some(body) => Err((body.span(), Error::MisplacedItem)),
+        None if is_bare(entry, written, owner) => Ok(built_in),
+        None => Err((written.name().span(), Error::InvalidIntrinsic)),
+    }
+}
+
+/// A call to an intrinsic is expanded in place, so nothing would check a clause or a mark on it.
+/// `#[lang]` only names it.
+fn is_bare(entry: &Declared<'_>, written: Function<'_>, owner: Owner) -> bool {
+    let allowed = if attributes::find(entry.item.attributes(), "lang").is_some() {
+        2
+    } else {
+        1
+    };
+    matches!(owner, Owner::Module)
+        && !entry.item.is_async()
+        && entry.item.attributes().len() == allowed
+        && written.clauses().is_empty()
+}
+
+/// It holds every argument of the function, and nothing else is known of it.
+pub(super) fn opaque_type(
+    scope: &Scope<'_>,
+    types: &Inference,
+    entry: &Declared<'_>,
+    name: &str,
+    origin: Origin,
+) -> Item
+    requires { IsReady scope.now types.now }
+    ensures { HasItsTraits (items_of scope.now) result }
+{
+    let count = scope.generic_count();
+    let definition = Definition::new(
+        origin,
+        ProofView::Custom,
+        false,
+        matches!(origin, Origin::Coroutine(_)),
+        None,
+        vec![Variance::Invariant; count],
+        vec![DropUse::Uses; count],
+        Vec::new(),
+    );
+    let (table, generics) = scope.export_alone(types);
+    scope.items().item_of(
+        entry.path.child(name),
+        entry.visibility,
+        None,
+        table.finish(),
+        generics,
+        ItemKind::Type(definition),
+    )
+}
+
+fn future<'a>(
+    scope: &Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    output: Ty,
+    items: &mut Vec<Item>,
+) -> Result<Ty, Error>
+    requires ready { IsReady scope.now types.old }
+    requires has { Has types.old.table output }
+    requires list { HaveTheirTraits (items_of scope.now) items.old }
+    ensures keeps { Grows types.old.table types.new.table }
+    ensures has { IfOk result (Has types.new.table) }
+    ensures list { HaveTheirTraits (items_of scope.now) items.new }
+{
+    let (path, origin) = (entry.path.child(FUTURE), Origin::Coroutine(entry.path.id()));
+    add_item(items, opaque_type(scope, types, entry, FUTURE, origin));
+
+    let own = scope.own_arguments(types);
+    let ty = own.make(types, Head::Named(path.id()));
+    let trait_id = scope
+        .lang_trait(LangItem::Future)
+        .ok_or(Error::MissingLangItem(LangItem::Future))?;
+    let parts = [ty, scope.fix(types, trait_id, "Output", output)?];
+    let bound = TraitBound::new(scope.items(), types, trait_id, &parts);
+    add_items(items, unwritten_impl(scope, types, &path, bound, origin, false)?);
+    Ok(ty)
+}
+
+fn binds_only_a_level(written: syntax::Function<'_>) -> bool {
+    for index in 0..written.generics().len() {
+        if !matches!(
+            written.generics().element(index).kind(),
+            syntax::GenericKind::Level
+        ) {
+            return false;
+        }
+    }
+    for index in 0..written.predicates().len() {
+        if let syntax::Predicate::Bounded { .. } = written.predicates().element(index) {
+            return false;
+        }
+    }
+    true
+}

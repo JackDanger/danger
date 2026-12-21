@@ -1,0 +1,99 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the base register points into the frame, and how an operation goes by it.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.o3_emission.specs.Rewritten use SetsBase, SparesBase, register
+from Rattle.o3_emission.specs.Stances use IsRebased, WritesOther, base_register, sets_base
+from Rattle.o3_emit.specs.Shifted use operand_of, with_operand
+from Rattle.o3_emit.types use base-Bases as Bases
+from Rattle.o3_graph.specs.Meaning use callee_of
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Names use is_trap
+from Rattle.x64.specs.Exec use meaning
+from Rattle.x64.specs.State use rsp
+from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Op-Type as Op
+from Rattle.x64_asm.types use Item
+from Rattle.x64_layout_theory.specs.Laid use Each
+from RattleIntegers.Integer use pos, ◌-ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use none as None, some, some as Some
+from std.Path use ◌≡◌
+
+mod _ (base : ℕ) where
+  abbrev pub is_far : Mem → Bool
+  is_far (Mem.Base from (pos old)) = eqb from.n rsp && leb 128 old
+  is_far (Mem.Indexed from _ _ (pos old)) =
+      eqb from.n rsp && leb 128 old && leb base (old + 128) && ltb old (base + 128)
+  is_far _ = false
+
+  abbrev pub rebased : Mem → Mem
+  rebased (Mem.Base _ (pos old)) = Mem.Base (register base_register) (pos old -ℤ pos base)
+  rebased (Mem.Indexed _ index scale (pos old)) =
+      Mem.Indexed (register base_register) index scale (pos old -ℤ pos base)
+  rebased it = it
+
+  abbrev pub rebase_of : Op → Op
+  rebase_of it = elim (operand_of it) [
+    | Some place ↦ cond (is_far place) (with_operand it (rebased place)) it
+    | None ↦ it
+  ]
+
+  abbrev pub MayRebase : Op → Type 0
+  MayRebase it = (rebase_of it ≡ it) ⊎ IsRebased base it (rebase_of it)
+
+mod _ (bases : Bases) where
+  abbrev pub based_at : (item : ℕ) → Bool
+  based_at item = get_or bases.items item false
+
+  abbrev pub based_label : (label : ℕ) → Bool
+  based_label label = get_or bases.labels label false
+
+mod _ (graph : Graph) (items : List Item) (bases : Bases) where
+  abbrev pub Stays : (from to : ℕ) → Type 0
+  Stays from to =
+      based_at bases to ≡ true → (based_at bases from ≡ true) ⊎ SetsBase items bases.base to
+
+  abbrev pub IsSparing : (i : ℕ) → Type 0
+  IsSparing i = (it : Item) → get_elem? items i ≡ some it → SparesBase it
+
+  mod _ (i : ℕ) where
+    abbrev pub Reaches : (label : ℕ) → Type 0
+    Reaches label = based_label bases label ≡ true → based_at bases i ≡ true
+
+    -- What `Rewritten` asks of the base, with the labels' marks from the table.
+    abbrev pub PassesHere : Item → Type 0
+    PassesHere (Item.Here label) = (based_label bases label.id ≡ based_at bases i) × Stays i (suc i)
+    PassesHere (Item.Jmp to) = Reaches to.id
+    PassesHere (Item.Jcc _ to) = Reaches to.id × Stays i (suc i)
+    PassesHere (Item.AddrOf to table) =
+        Reaches table.id
+        × Stays i (suc i)
+        × (based_at bases i ≡ true
+            → ¬ (to.n ≡ base_register) × IsSparing (suc i) × IsSparing (suc (suc i)))
+    PassesHere (Item.Entry table to) =
+        based_label bases to.id ≡ true → based_label bases table.id ≡ true
+    PassesHere (Item.Call it) = is_trap (callee_of graph it.id).action ≡ false → Stays i (suc i)
+    PassesHere (Item.CallVia it) = is_trap (callee_of graph it.id).action ≡ false → Stays i (suc i)
+    PassesHere (Item.Tail _) = Unit
+    PassesHere (Item.Address to _) =
+        Stays i (suc i) × (based_at bases (suc i) ≡ true → ¬ (to.n ≡ base_register))
+    PassesHere (Item.Inst (Inst.Op coding it)) =
+        Stays i (suc i)
+        × (based_at bases (suc i) ≡ true
+            → (sets_base bases.base it ≡ true) ⊎ SparesBase (Item.Inst (Inst.Op coding it)))
+        × (based_at bases i ≡ true → MayRebase bases.base it)
+    PassesHere (Item.Inst Inst.Ret) = Unit
+    PassesHere (Item.Inst (Inst.JmpTo _)) = Unit
+    PassesHere (Item.Inst Inst.Ud2) = Unit
+    PassesHere (Item.Inst _) = Stays i (suc i)
+
+  pub record AreBases : Type 0 where
+    pub is_near : bases.base < 2 ^ 31
+    pub starts_unbased : based_at bases 0 ≡ false
+    pub passes : (i : ℕ) (it : Item) → get_elem? items i ≡ some it → PassesHere i it

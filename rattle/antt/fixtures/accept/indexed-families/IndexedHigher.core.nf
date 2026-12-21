@@ -1,0 +1,1 @@
+λ B k x. λ (j : 𝕀). fcoe 0 1 (z. Z (B 1) k) (hcom 1 0 (Z (B 1) k) [j = 0 ↦ y. fcoe y 0 (z. Z (B 1) k) (fcoe 1 y (z. Z (B 1) k) (pt k (coe y 1 (z. B z) (coe 0 y (z. B z) x)))) | j = 1 ↦ y. fcoe y 0 (z. Z (B 1) k) (fcoe 1 y (z. Z (B 1) k) (pt k (coe y 1 (z. B z) (coe 0 y (z. B z) x))))] (fcoe 1 0 (z. Z (B 1) k) (lp (B 1) k (coe 0 1 (z. B z) x) j)))

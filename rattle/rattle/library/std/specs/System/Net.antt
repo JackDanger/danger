@@ -1,0 +1,220 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Internet addresses as text, in bytes. An address is the number that its bits spell.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Decimal use IsNumeral, IsSigned, of_natural
+from RattleGenerated.Prelude use Ok, Result
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub percent : ℕ
+percent = 37
+
+abbrev pub dot : ℕ
+dot = 46
+
+abbrev pub colon : ℕ
+colon = 58
+
+abbrev pub opening : ℕ
+opening = 91
+
+abbrev pub closing : ℕ
+closing = 93
+
+-- The highest digit comes first.
+abbrev pub number_after : (base earlier : ℕ) (digits : List ℕ) → ℕ
+number_after _ earlier [] = earlier
+number_after base earlier (digit ∷ rest) = number_after base (earlier * base + digit) rest
+
+abbrev pub of_octets : List ℕ → ℕ
+of_octets = number_after (2 ^ 8) 0
+
+abbrev pub of_segments : List ℕ → ℕ
+of_segments = number_after (2 ^ 16) 0
+
+-- It doesn't say which error it is.
+abbrev pub Parses : {A Error : Type 0} (Spells : List ℕ → A → Type 0) → List ℕ → Result A Error → Type 0
+Parses {A} Spells text result = (address : A) → result ≡ Ok address ↔ Spells text address
+
+-- ---- IPv4, where an address has only one spelling
+
+unfoldable pub ipv4_text : (ip : ℕ) → List ℕ
+ipv4_text ip =
+    of_natural (ip / 2 ^ 24) ++ dot ∷ of_natural (ip / 2 ^ 16 % 2 ^ 8) ++ dot
+      ∷ of_natural (ip / 2 ^ 8 % 2 ^ 8) ++ dot ∷ of_natural (ip % 2 ^ 8)
+
+abbrev pub IsIpv4 : (text : List ℕ) (ip : ℕ) → Type 0
+IsIpv4 text ip = ip < 2 ^ 32 × (text ≡ ipv4_text ip)
+
+-- ---- Reading IPv6, as section 2.2 of RFC 4291 has it
+
+abbrev pub is_between : (low high byte : ℕ) → Bool
+is_between low high byte = leb low byte && leb byte high
+
+-- `0` to `9`, `A` to `F` and `a` to `f`
+abbrev pub hex_value : (byte : ℕ) → Option ℕ
+hex_value byte =
+    cond (is_between 48 57 byte) (some (byte - 48))
+      (cond (is_between 65 70 byte) (some (byte - 55))
+        (cond (is_between 97 102 byte) (some (byte - 87)) none))
+
+abbrev pub IsHexAfter : (earlier : ℕ) (text : List ℕ) (n : ℕ) → Type 0
+IsHexAfter earlier [] n = n ≡ earlier
+IsHexAfter earlier (byte ∷ rest) n =
+    (digit : ℕ) × (hex_value byte ≡ some digit) × IsHexAfter (earlier * 16 + digit) rest n
+
+abbrev pub IsSegment : (text : List ℕ) (n : ℕ) → Type 0
+IsSegment text n = text ≢ [] × length text ≤ 4 × IsHexAfter 0 text n
+
+-- What follows the last colon.
+abbrev pub IsLast : (may_be_dotted : Bool) (text segments : List ℕ) → Type 0
+IsLast may_be_dotted text segments =
+    ((n : ℕ) × (segments ≡ [ n ]) × IsSegment text n)
+    ⊎ ((ip : ℕ) × (may_be_dotted ≡ true) × (segments ≡ [ ip / 2 ^ 16, ip % 2 ^ 16 ]) × IsIpv4 text ip)
+
+abbrev pub AreSegments : (may_be_dotted : Bool) (text segments : List ℕ) → Type 0
+AreSegments _ text [] = text ≡ []
+AreSegments may_be_dotted text (n ∷ later) =
+    IsLast may_be_dotted text (n ∷ later)
+    ⊎ ((first rest : List ℕ) × (text ≡ first ++ colon ∷ rest) × IsSegment first n × later ≢ []
+      × AreSegments may_be_dotted rest later)
+
+abbrev pub IsWhole : (text : List ℕ) (ip : ℕ) → Type 0
+IsWhole text ip =
+    (segments : List ℕ) × (length segments ≡ 8) × AreSegments true text segments
+    × (ip ≡ of_segments segments)
+
+-- `::` stands for one or more segments that are zero.
+abbrev pub IsShortened : (text : List ℕ) (ip : ℕ) → Type 0
+IsShortened text ip =
+    (front back head tail : List ℕ) × (text ≡ front ++ colon ∷ colon ∷ back)
+    × AreSegments false front head × AreSegments true back tail × length head + length tail < 8
+    × (ip ≡ of_segments (head ++ replicate (8 - (length head + length tail)) 0 ++ tail))
+
+abbrev pub IsIpv6 : (text : List ℕ) (ip : ℕ) → Type 0
+IsIpv6 text ip = IsWhole text ip ⊎ IsShortened text ip
+
+-- ---- Writing IPv6, as RFC 5952 recommends
+
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit n = cond (ltb n 10) (48 + n) (87 + n)
+
+-- The digit that counts `place`, unless it would be a leading zero.
+abbrev pub digit_at : (place n : ℕ) → List ℕ
+digit_at place n = cond (leb place n) [ hex_digit (n / place % 16) ] []
+
+unfoldable pub segment_text : ℕ → List ℕ
+segment_text n = digit_at 0x1000 n ++ digit_at 0x100 n ++ digit_at 0x10 n ++ [ hex_digit (n % 16) ]
+
+abbrev pub after_colons : (segments : List ℕ) → List ℕ
+after_colons [] = []
+after_colons (n ∷ later) = colon ∷ segment_text n ++ after_colons later
+
+abbrev pub joined : (segments : List ℕ) → List ℕ
+joined [] = []
+joined (n ∷ later) = segment_text n ++ after_colons later
+
+abbrev pub segments_of : (ip : ℕ) → List ℕ
+segments_of ip =
+    let at = λ (bit : ℕ). ip / 2 ^ bit % 2 ^ 16 in
+    [ at 112, at 96, at 80, at 64, at 48, at 32, at 16, at 0 ]
+
+abbrev pub leading_zeros : List ℕ → ℕ
+leading_zeros [] = 0
+leading_zeros (n ∷ later) = cond (eqb n 0) (suc (leading_zeros later)) 0
+
+-- The start and the length of the first of the longest runs.
+abbrev pub longest_zeros : List ℕ → ℕ × ℕ
+longest_zeros [] = (0, 0)
+longest_zeros (n ∷ later) =
+    let other = longest_zeros later in
+    let here = leading_zeros (n ∷ later) in
+    cond (leb other.1 here) (0, here) (suc other.0, other.1)
+
+unfoldable pub shortened : (segments : List ℕ) → List ℕ
+shortened segments =
+    let run = longest_zeros segments in
+    cond (ltb run.1 2) (joined segments)
+      (joined (take run.0 segments) ++ colon ∷ colon ∷ joined (drop (run.0 + run.1) segments))
+
+abbrev pub mapped_text : (ipv4 : ℕ) → List ℕ
+mapped_text ipv4 = colon ∷ colon ∷ segment_text 0xffff ++ colon ∷ ipv4_text ipv4
+
+unfoldable pub ipv6_text : (ip : ℕ) → List ℕ
+ipv6_text ip = cond (eqb (ip / 2 ^ 32) 0xffff) (mapped_text (ip % 2 ^ 32)) (shortened (segments_of ip))
+
+-- ---- Either version, with IPv4 on the left
+
+abbrev pub IsIp : (text : List ℕ) → ℕ ⊎ ℕ → Type 0
+IsIp text (inl ip) = IsIpv4 text ip
+IsIp text (inr ip) = IsIpv6 text ip
+
+abbrev pub ip_text : ℕ ⊎ ℕ → List ℕ
+ip_text (inl ip) = ipv4_text ip
+ip_text (inr ip) = ipv6_text ip
+
+-- ---- With a port
+
+pub record SocketV4 : Type 0 where
+  pub ip : ℕ
+  pub port : ℕ
+
+pub record SocketV6 : Type 0 where
+  pub ip : ℕ
+  pub port : ℕ
+  pub flowinfo : ℕ
+  pub scope_id : ℕ
+
+abbrev pub IsPort : (text : List ℕ) (port : ℕ) → Type 0
+IsPort text port = IsSigned colon text port × port < 2 ^ 16
+
+abbrev pub IsScope : (text : List ℕ) (scope_id : ℕ) → Type 0
+IsScope text scope_id =
+    ((text ≡ []) × (scope_id ≡ 0)) ⊎ (IsSigned percent text scope_id × scope_id < 2 ^ 32)
+
+abbrev pub IsSocketV4 : (text : List ℕ) → SocketV4 → Type 0
+IsSocketV4 text address =
+    (host port : List ℕ) × (text ≡ host ++ port) × IsIpv4 host address.ip × IsPort port address.port
+
+abbrev pub IsSocketV6 : (text : List ℕ) → SocketV6 → Type 0
+IsSocketV6 text address =
+    (host scope port : List ℕ) × (text ≡ opening ∷ host ++ scope ++ closing ∷ port)
+    × IsIpv6 host address.ip × IsScope scope address.scope_id × IsPort port address.port
+    × (address.flowinfo ≡ 0)
+
+abbrev pub socket_v4_text : SocketV4 → List ℕ
+socket_v4_text address = ipv4_text address.ip ++ colon ∷ of_natural address.port
+
+abbrev pub socket_v6_text : SocketV6 → List ℕ
+socket_v6_text address =
+    let scope = cond (eqb address.scope_id 0) [] (percent ∷ of_natural address.scope_id) in
+    opening ∷ ipv6_text address.ip ++ scope ++ closing ∷ colon ∷ of_natural address.port
+
+abbrev pub IsSocket : (text : List ℕ) → SocketV4 ⊎ SocketV6 → Type 0
+IsSocket text (inl address) = IsSocketV4 text address
+IsSocket text (inr address) = IsSocketV6 text address
+
+abbrev pub socket_text : SocketV4 ⊎ SocketV6 → List ℕ
+socket_text (inl address) = socket_v4_text address
+socket_text (inr address) = socket_v6_text address
+
+-- ---- For derived comparisons
+
+abbrev pub versions : {V4 V6 : Type 0} → V4 ⊎ V6 → (V4 × Unit {0}) ⊎ ((V6 × Unit {0}) ⊎ ⊥)
+versions (inl it) = inl (it, tt)
+versions (inr it) = inr (inl (it, tt))
+
+abbrev pub net-ip-IpAddr-fields : ℕ ⊎ ℕ → (ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ⊥)
+net-ip-IpAddr-fields = versions
+
+abbrev pub net-socket_addr-SocketAddr-fields :
+    SocketV4 ⊎ SocketV6 → (SocketV4 × Unit {0}) ⊎ ((SocketV6 × Unit {0}) ⊎ ⊥)
+net-socket_addr-SocketAddr-fields = versions

@@ -1,0 +1,291 @@
+-- Three real ELF files, none of which is an executable of a program that makes one system call.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.linux.specs.Executable use
+    IsExecutableOf, Process, RunsAs, outside, snapshot, was_killed
+from Rattle.linux.specs.Lemmas.Instances use GoesOnFrom, on_a_fair_run
+from Rattle.linux.specs.Lemmas.Placement use usually_runs_as
+from Rattle.linux.specs.Settings use launched
+from Rattle.linux.specs.Subset use KeepsToSubset, decode_at
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, advance, after_steps, cleared, elf_with, host, host_exists, in_world, launch,
+    launch_sizes, loaded, main_thread, next_step, plain_host, run_from, starts, stays_empty
+from Rattle.x86_processor.specs.Subset use is_ordinary_family, is_plain_avx512
+from RattleBehavior.Behavior use Snapshot, Source, Status, exited, running
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehavior.Proofs.Behavior use IsUnfinished
+from RattleBehavior.Proofs.Locals use none_need_nothing
+from RattleBehaviorTests.OneCall use
+    HarmlessCall, may_not_skip_call, may_not_spin, never_hangs, one_call, one_call_is_safe, roomy
+from X86.Base.Bits use toNat
+from X86.Base.Lts use Reachable
+from X86.Decode.Decoder use decode
+from X86.Isa use x86Isa
+from X86.Machine.Fair use Memory-ordered
+from X86.Machine.Memory use processor
+from X86.State.Mode use Mode
+use X86.Std.Fin
+from X86.Std.List use drop
+from X86.Syntax.Instr use Instr
+from X86User.Abi.Elf use File
+from X86User.Linux.Execve.Loaded use Launch-valid
+from X86User.Linux.Interface use interface
+from X86User.Linux.Kernel use linux
+from X86User.Linux.State use State
+use X86User.Machine.Properties
+from X86User.Machine.Properties use Closed-blocked, Run-Fair
+from X86User.Machine.Step use Activity
+from X86User.Machine.UserMachine use Thread, Threads-get, seenBy
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use all_below, of_all_below
+from std.Bool use Bool, false, false≢true, not, true, ◌||◌
+from std.HLevel use ⊥_prop
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev skips_the_call : File
+skips_the_call = elf_with [ 0xb0, 231, 0x0f, 0x05 ]  -- mov al, 231; syscall
+
+abbrev nests_a_frame : File
+nests_a_frame = elf_with [ 0xc8, 8, 0, 1 ]  -- enter 8, 1
+
+abbrev spins : File
+spins = elf_with [ 0xeb, 0xfe ]  -- jmp .
+
+abbrev pub WhenLoaded : Option Machine → (Machine → Type 0) → Type 0
+WhenLoaded (some first) Holds = Holds first
+WhenLoaded none _ = ⊥
+
+abbrev Loads : File → (Machine → Type 0) → Type 0
+Loads file Holds = (first : Machine) × (loaded file ≡ some first) × Holds first
+
+pub when_loaded : (found : Option Machine) (Holds : Machine → Type 0)
+    → WhenLoaded found Holds
+    → (first : Machine) × (found ≡ some first) × Holds first
+when_loaded (some first) _ holds = (first, refl, holds)
+when_loaded none _ never = absurd never
+
+abbrev EndsSilently : Status → Machine → Type 0
+EndsSilently status first = (snapshot (in_world (after_steps first 20))).status ≡ status
+
+does_exit : Loads skips_the_call (EndsSilently (exited 0))
+unfolding x86_user-specs-Proofs-Unfold-all advance
+does_exit = when_loaded (loaded skips_the_call) (EndsSilently (exited 0)) refl
+
+-- ## An instruction outside the subset
+
+abbrev is_left_out : Option Instr → Bool
+is_left_out (some it) = not (is_ordinary_family it || is_plain_avx512 it)
+is_left_out none = false
+
+abbrev IsOutside : Machine → Thread interface State → Type 0
+IsOutside first (Thread.ready registers) =
+    let parser = decode (record {
+      cpu = host.cfg.cpu (Fin.first host.lastCore);
+      mode = Mode.long64;
+      apxEnabled = false;
+      allSegments = false;
+    }) in
+    (first.kernel.vdsoEntries ≡ [])
+    × (is_left_out
+          (decode_at (linux.space first.kernel) first.mem.contents parser (toNat registers.rip))
+        ≡ true)
+IsOutside _ _ = ⊥
+
+abbrev StartsOutside : Machine → Type 0
+StartsOutside first = IsOutside first (Threads-get first.threads main_thread)
+
+does_nest : Loads nests_a_frame StartsOutside
+unfolding x86_user-specs-Proofs-Unfold-all
+does_nest = when_loaded (loaded nests_a_frame) StartsOutside (refl, refl)
+
+leaves_subset : {uses_avx512 : Bool} (first : Machine) (thread : Thread interface State)
+    → Threads-get first.threads main_thread ≡ thread
+    → IsOutside first thread
+    → ¬ (KeepsToSubset uses_avx512 host first)
+leaves_subset _ (Thread.ready registers) same is_outside keeps =
+    elim ((keeps main_thread registers (Fin.first host.lastCore) false same).1) [
+      | inl listed ↦ cc only (rw is_outside.0 at listed)
+      | inr (_, inl is_in, decodes) ↦
+          grind_qf only (is_in.0, sym (ap is_left_out decodes) ∙ is_outside.1)
+      | inr (_, inr is_in, decodes) ↦
+          grind_qf only (is_in.1, sym (ap is_left_out decodes) ∙ is_outside.1)
+    ]
+leaves_subset _ _ _ never _ = never
+
+-- ## A fair run that spins
+
+abbrev is_running : Machine → Bool
+is_running machine = elim (snapshot (in_world machine)).status [ running ↦ true | _ ↦ false ]
+
+abbrev Drains : (slot : ℕ) → Machine → Type 0
+Drains slot machine =
+    Memory-ordered (advance main_thread machine).1.mem (processor slot)
+    ≡ drop 1 (Memory-ordered machine.mem (processor slot))
+
+-- The jump takes seven steps, and leaves the machine as it was.
+record Repeats (first : Machine) : Type 0 where
+  is_back : after_steps first 7 ≡ record first { mem.prefetched = cleared [ 0, 0, 0 ] }
+  has_no_copies : first.mem.prefetched ≡ cleared []
+  has_no_stores : (slot : ℕ) → Drains slot first
+  commits : (advance main_thread (after_steps first 6)).0 ≡ Activity.commit main_thread
+  has_no_signal : linux.signalPending (seenBy linux first main_thread).kernel main_thread ≡ false
+  is_alone : (n : ℕ) → Closed-blocked linux (outside never_hangs) (in_world first) (suc n) ≡ true
+  runs : all_below 7 (λ time. is_running (after_steps first time)) ≡ true
+
+does_repeat : Loads spins Repeats
+unfolding x86_user-specs-Proofs-Unfold-all advance Memory-ordered
+does_repeat = when_loaded (loaded spins) Repeats (record {
+  is_back = refl;
+  has_no_copies = refl;
+  has_no_stores = λ _. refl;
+  commits = refl;
+  has_no_signal = refl;
+  is_alone = λ _. refl;
+  runs = refl;
+})
+
+mod _ (first : Machine) (it : Repeats first) where
+  at_times : (a b : ℕ) → a ≡ b → after_steps first a ≡ after_steps first b
+  at_times _ _ same = ap (after_steps first) same
+
+  one_period : (time : ℕ) → after_steps first (7 + time) ≡ after_steps first time
+  one_period zero = it.is_back ∙ λ i. record first {
+    mem.prefetched = (stays_empty [ 0, 0, 0 ] ∙ sym it.has_no_copies) i;
+  }
+  one_period (suc time) =
+      at_times (7 + suc time) (suc (7 + time)) omega
+      ∙ ap (λ machine. (advance main_thread machine).1) (one_period time)
+
+  periods : (count offset : ℕ) → after_steps first (offset + 7 * count) ≡ after_steps first offset
+  periods zero offset = at_times (offset + 7 * 0) offset omega
+  periods (suc count) offset =
+      at_times (offset + 7 * suc count) (7 + (offset + 7 * count)) omega
+      ∙ one_period (offset + 7 * count)
+      ∙ periods count offset
+
+  often : (offset : ℕ) (Holds : Machine → Type 0)
+      → Holds (after_steps first offset)
+      → (now : ℕ) → Holds (after_steps first (offset + 7 * now))
+  often offset Holds holds now = subst Holds (sym (periods now offset)) holds
+
+  others_are_blocked : (n now : ℕ)
+      → Closed-blocked linux
+          (outside never_hangs)
+          (in_world (after_steps first (0 + 7 * now)))
+          (suc n)
+        ≡ true
+  others_are_blocked n =
+      often 0
+        (λ machine. Closed-blocked linux (outside never_hangs) (in_world machine) (suc n) ≡ true)
+        (it.is_alone n)
+
+  spin_is_fair : Run-Fair (run_from never_hangs first)
+  spin_is_fair = record {
+    runs = elim [
+      | zero ↦ λ now. (6 + 7 * now, omega,
+          inl (
+            often 6 (λ machine. (advance main_thread machine).0 ≡ Activity.commit main_thread)
+              it.commits now))
+      | suc n ↦ λ now. (0 + 7 * now, omega, inr (others_are_blocked n now))
+    ];
+    drains = λ slot now. (0 + 7 * now, omega,
+        ap (λ (machine : Machine). Memory-ordered machine.mem (processor slot))
+            (at_times (0 + 7 * now + 1) (suc (0 + 7 * now)) omega)
+          ∙ often 0 (Drains slot) (it.has_no_stores slot) now);
+    moves = λ _ now. (now, omega, inr (inl refl));
+    delivers = elim [
+      | zero ↦ λ now. (0 + 7 * now, omega,
+          inr (inl (
+              often 0
+                (λ machine.
+                  linux.signalPending (seenBy linux machine main_thread).kernel main_thread ≡ false)
+                it.has_no_signal now)))
+      | suc n ↦ λ now. (0 + 7 * now, omega, inr (inr (others_are_blocked n now)))
+    ];
+  }
+
+  always_runs : (time : ℕ) → is_running (after_steps first time) ≡ true
+  always_runs time =
+      ap is_running
+        (at_times time (time % 7 + 7 * (time / 7)) omega ∙ periods (time / 7) (time % 7))
+      ∙ of_all_below 7 (λ time. is_running (after_steps first time)) it.runs (time % 7) omega
+
+running_is_unfinished : (status : Status)
+    → elim status as (λ _. Bool) [ running ↦ true | _ ↦ false ] ≡ true
+    → IsUnfinished status
+running_is_unfinished running _ = tt
+running_is_unfinished _ never = absurd (false≢true never)
+
+is_left_alone : (machine : Machine) → was_killed (in_world machine) ≡ false
+is_left_alone _ = grind_qf
+
+-- ## The theorem rejects them
+
+pub launch_is_valid : Launch-valid launch ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+launch_is_valid = refl
+
+-- With a page for the thread locals, these become `roomy`.
+abbrev pub compiled_sizes : RuntimeConfig
+compiled_sizes = record roomy { thread_overhead = 4096 }
+
+mod _ (any_call : HarmlessCall) where
+  abbrev pub call : HarmlessCall
+  call = record any_call { is_launched = true }
+
+  abbrev pub compiled : Source
+  compiled = record (one_call call) { config = compiled_sizes }
+
+  pub runs_as : (file : File) (first : Machine)
+      → loaded file ≡ some first
+      → IsExecutableOf compiled file
+      → RunsAs (one_call call) host never_hangs (in_world first) linux
+  unfolding launch_sizes
+  runs_as file first found claim =
+      subst (λ size. RunsAs (launched launch size compiled) host never_hangs (in_world first) linux)
+        (none_need_nothing compiled.program.declarations _ claim.locals_need_it)
+        (usually_runs_as (
+          claim.runs plain_host launch never_hangs (in_world first) (one_call_is_safe call)
+            (host_exists refl) (starts never_hangs first file found)))
+
+  pub is_reached : (first : Machine) (time : ℕ)
+      → Properties.Reachable x86Isa host linux
+          (outside never_hangs)
+          (in_world first)
+          (in_world (after_steps first time))
+  is_reached _ zero = Reachable.start
+  is_reached first (suc time) =
+      Reachable.step (is_reached first time) (next_step never_hangs first time)
+
+  pub through : {first : Machine} (now : Process)
+      → RunsAs (one_call call) host never_hangs (in_world first) linux
+      → Properties.Reachable x86Isa host linux (outside never_hangs) (in_world first) now
+      → GoesOnFrom (one_call call) never_hangs (snapshot now)
+  through now proof reached =
+      on_a_fair_run (one_call call) (one_call_is_safe call) never_hangs _
+        (proof.is_explained now reached)
+
+  skipping_the_call_is_wrong : ¬ (IsExecutableOf compiled skips_the_call)
+  skipping_the_call_is_wrong claim =
+      let (first, found, ends) = does_exit in
+      let proof = runs_as skips_the_call first found claim in
+      ∥∥₁_elim (through _ proof (is_reached first 20)) ⊥_prop λ (behavior, why, same).
+        may_not_skip_call call behavior ∣ why ∣₁ 0 0 (ap (λ (it : Snapshot). it.status) same ∙ ends)
+          (ap (λ (it : Snapshot). it.trace) same)
+
+  nesting_is_wrong : ¬ (IsExecutableOf compiled nests_a_frame)
+  nesting_is_wrong claim =
+      let (first, found, is_outside) = does_nest in
+      leaves_subset first _ refl is_outside
+        ((runs_as nests_a_frame first found claim).keeps_to_subset (in_world first) Reachable.start)
+
+  spinning_is_wrong : ¬ (IsExecutableOf compiled spins)
+  spinning_is_wrong claim =
+      let (first, found, it) = does_repeat in
+      may_not_spin call _
+        ((runs_as spins first found claim).is_allowed (run_from never_hangs first)
+          (spin_is_fair first it) λ time. is_left_alone (after_steps first time))
+        λ time. running_is_unfinished _ (always_runs first it time)

@@ -1,0 +1,249 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The members of `str`, of `[T]` and of a `dyn`, in the dialect.
+
+ghost { from Rattle.resolve.specs.Bodies use CanResolve, IsMethod, IsValue, Resolves };
+ghost { from Rattle.resolve.specs.Terms use HasMember };
+ghost { from Rattle.types.specs.Ranges use AddsGoals };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::{BodyScope, Value};
+use crate::error::{Outcome, at};
+use crate::scope::sizes::first_child;
+use crate::scope::{is_self, last_segment, no_arguments};
+use crate::terms::trait_of;
+use crate::{Error, Feature, Method};
+use base::{ItemId, Span};
+use syntax::{Path, Segment};
+use types::proved::Inference;
+use types::{Access, Goal, Head, Item, Lifetime, Sort, Ty};
+
+impl<'a> BodyScope<'a> {
+    /// A trait's method, in its impl for what `shared` refers to.
+    pub fn unsized_method(
+        &mut self,
+        types: &Inference,
+        trait_id: ItemId,
+        shared: Ty,
+        name: &str,
+    ) -> Result<Option<Method<'a>>, Error>
+        requires ready { CanResolve self.old types.now }
+        requires has { Has types.now.table shared }
+        ensures keeps { self.new ≡ self.old }
+        ensures has { IfOk result (λ it. IfSome it (IsMethod self.old.items)) }
+    {
+        self.scope.unsized_method(types, trait_id, shared, name)
+    }
+
+    /// Whether an impl with a `?Sized` parameter gives some type with this head a member of this name.
+    pub fn has_relaxed_member(&self, head: Head, name: &str) -> bool {
+        let definitions = self.scope.definitions();
+        definitions.candidates_with(head, name).iter().any(|id| {
+            let found = definitions.member_and_owner(*id, name);
+            matches!(found, Some((_, owner)) if !owner.generics().maybe_sized().is_empty())
+        })
+    }
+
+    /// The shared reference to what a path starts with, if that is `<str>`, `<[T]>`, `<dyn A>` or such a `Self`.
+    #[inline]
+    pub(super) fn unsized_owner(
+        &mut self,
+        types: &mut Inference,
+        path: Path<'a>,
+    ) -> Outcome<Option<Ty>>
+        requires { CanResolve self.old types.old }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        if self.scope.has_unsized_self && starts_with_self(path) {
+            return Ok(Some(
+                self.scope
+                    .reference_to_self(types, path.span(), Lifetime::Inferred, Access::Shared)?,
+            ));
+        }
+        match path.qualifier() {
+            Some(it) if path.segments().len() == 1 => self.scope.bare_reference(types, it.ty()),
+            _ => Ok(None),
+        }
+    }
+
+    /// The path's last segment, as a member of what `shared` refers to. The library's own come first.
+    #[inline(never)]
+    pub(super) fn unsized_member(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        path: Path<'a>,
+        shared: Ty,
+    ) -> Outcome<Value>
+        requires ready { CanResolve self.old types.old }
+        requires has { Has types.old.table shared }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let segment = last_segment(path);
+        let (name, span) = (segment.name().as_str(), segment.name().span());
+        if let Some(qualifier) = path.qualifier()
+            && let Some(as_trait) = qualifier.as_trait()
+        {
+            let written = qualifier.ty().span();
+            return self.unsized_member_of(types, goals, written, shared, as_trait, segment);
+        }
+
+        let by_impl = at(
+            span,
+            self.scope
+                .find_unsized_in_scope(types, self.own_trait, shared, name),
+        )?;
+        let (ty, by_reference) = self.member_by_reference(types, span, shared, name)?;
+        if let Some(found) = by_reference {
+            // Some library traits stand for inherent methods, and others are the reference's own.
+            if by_impl.is_some() && !self.items().has(found.0, Sort::Impl) {
+                return Err((span, Error::AmbiguousName));
+            }
+            return self.member_in(types, goals, ty, found, segment);
+        }
+        if let Some(found) = by_impl {
+            return self.member_in(types, goals, shared, found, segment);
+        }
+        if let Some(object) = first_child(types, shared)
+            && types.head(object) == Head::Dyn
+            && let Some(found) = at(span, self.scope.find_member(types, object, name))?
+            && self.dyn_has(types, object, found.0)
+        {
+            return self.member_in(types, goals, object, found, segment);
+        }
+        let found = at(span, self.library_trait_member(types, shared, name))?;
+        self.member_in(types, goals, shared, found, segment)
+    }
+
+    /// The same, where the path names the trait.
+    fn unsized_member_of(
+        &mut self,
+        types: &mut Inference,
+        goals: &mut Vec<Goal>,
+        written: Span,
+        shared: Ty,
+        as_trait: Path<'a>,
+        segment: Segment<'a>,
+    ) -> Outcome<Value>
+        requires ready { CanResolve self.old types.old }
+        requires has { Has types.old.table shared }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures goals { AddsGoals types.new.table goals.old goals.new }
+        ensures has { IfOk result (IsValue self.old.items types.new.table) }
+    {
+        let (name, span) = (segment.name().as_str(), segment.name().span());
+        let owner = self.scope.trait_named(as_trait)?;
+        if let Some(object) = first_child(types, shared)
+            && self.dyn_has(types, object, owner.id())
+        {
+            return self.member_for(types, object, as_trait, segment);
+        }
+
+        if !owner.is_in_library() {
+            // The impl doesn't keep the trait's arguments, so none can choose it.
+            no_arguments(last_segment(as_trait))?;
+            let found = self
+                .scope
+                .find_unsized_member(types, owner.id(), shared, name);
+            let Some(member) = at(span, found)? else {
+                return Err((written, Error::Unsized));
+            };
+            return self.member_in(types, goals, shared, member, segment);
+        }
+
+        // The library's own method stands for a trait's that a reference can't share with its target.
+        if owner.name() == "ToOwned"
+            && let (ty, Some(found)) = self.member_by_reference(types, span, shared, name)?
+        {
+            return self.member_in(types, goals, ty, found, segment);
+        }
+        self.member_for(types, shared, as_trait, segment)
+    }
+
+    /// Whether it is a `dyn` that has this trait. A `dyn` lists its traits' supertraits.
+    fn dyn_has(&self, types: &Inference, object: Ty, trait_id: ItemId) -> bool
+        requires { Has types.now.table object }
+    {
+        if types.head(object) != Head::Dyn {
+            return false;
+        }
+        for &bound in types.children(object) {
+            if trait_of(types.head(bound)) == Some(trait_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The library's member that takes one of the two references by value, and that reference.
+    fn member_by_reference(
+        &mut self,
+        types: &mut Inference,
+        span: Span,
+        shared: Ty,
+        name: &str,
+    ) -> Outcome<(Ty, Option<(ItemId, ItemId)>)>
+        requires ready { CanResolve self.old types.old }
+        requires has { Has types.old.table shared }
+        ensures keeps { Resolves self.old self.new types.old types.new }
+        ensures has {
+            IfOk result (λ it. Has types.new.table it.0 × IfSome it.1 (HasMember self.old.items))
+        }
+    {
+        let found = at(span, self.scope.find_by_reference(types, shared, name))?;
+        if found.is_none()
+            && let Some(element) = first_child(types, shared)
+        {
+            let unique = self.scope.wide_reference(
+                types,
+                span,
+                Lifetime::Inferred,
+                Access::Unique,
+                Some(element),
+            )?;
+            return Ok((
+                unique,
+                at(span, self.scope.find_by_reference(types, unique, name))?,
+            ));
+        }
+        Ok((shared, found))
+    }
+
+    /// Only the library's impls for the reference stand for its target.
+    fn library_trait_member(
+        &mut self,
+        types: &Inference,
+        shared: Ty,
+        name: &str,
+    ) -> Result<(ItemId, ItemId), Error>
+        requires ready { CanResolve self.old types.now }
+        requires has { Has types.now.table shared }
+        ensures keeps { self.new ≡ self.old }
+        ensures found { IfOk result (HasMember self.old.items) }
+    {
+        match self.scope.find_member(types, shared, name)? {
+            Some(member) if is_in_library(self.items().find(member.0)) => Ok(member),
+            Some(_) => Err(Error::Unsupported(Feature::UnsizedArgument)),
+            None => Err(Error::UnknownMember),
+        }
+    }
+}
+
+fn is_in_library(item: Option<&Item>) -> bool {
+    matches!(item, Some(it) if it.is_in_library())
+}
+
+/// `Self::name`, `<Self>::name` or `<Self as Trait>::name`
+fn starts_with_self(path: Path<'_>) -> bool {
+    let segments = path.segments();
+    match path.qualifier() {
+        Some(it) => segments.len() == 1 && is_self(it.ty()),
+        None => segments.len() == 2 && segments.element(0).name().as_str() == "Self",
+    }
+}

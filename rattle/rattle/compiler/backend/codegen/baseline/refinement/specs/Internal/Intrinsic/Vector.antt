@@ -1,0 +1,333 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/vector.rt` emits. It goes a lane at a time, unless the lanes are bytes.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Given, Is, Nothing, RefersToLabel, WithLabel, ◌▹◌
+from Rattle.x64_refinement.specs.Convention use padded
+from Rattle.x64_refinement.specs.Instructions use
+    AboveOrEqual, Add, Alu, Bits8, Equal, Imm, Imul, Jump, Lea, Mem, Mov, NotEqual, Or, Rax, Rbp,
+    Rcx, Rdi, Rdx, Reg, Register, Rsi, Shift, ShiftImm, Shl, Shr, Sub, ZeroExtend
+from Rattle.x64_refinement.specs.Internal.Assign use LongValue, ValueCode, needs_long
+use Rattle.x64_refinement.specs.Internal.Codegen
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    JumpWhen, LoadScalar, LoadWord, Never, Read, Spill, StoreScalar, StoreWord, Using, Write,
+    as_scalar, operand_repr, small
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, Scalar, a_bool, above, an_int, below, deeper, fixed_repr, home, is_signed_long,
+    local_repr, minus, open_repr, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic use LoadOperands, Operate
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Eights use ByEights
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use IsVector
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanewise use
+    CountLanes, EachLane, Fetch, FetchAll, FindLane, LaneOf, LoadBytes, LoadIndex, LoadLane,
+    LoadPlain, NextLane, OnVector, StartLanes, StoreBytes, TestMask, in_lane, index_at, lane_repr,
+    lanes_depth, log_size
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Sha256 use RoundsCode, ScheduleCode
+from Rattle.x64_refinement.specs.Internal.Long use LoadLong, LongBinary, StoreLong, is_long_operand
+from Rattle.x64_refinement.specs.Internal.Memory.Repeat use LoadSize
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use Binary
+from Rattle.x64_refinement.specs.Internal.Value use Transmute
+from Rattle.x64_refinement.specs.Internal.Wide use FunnelValue
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Local, Mask, Operand, Rvalue, VectorOp, copy, u64, works_on_lanes
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- `second` runs if `test` jumps to its label, and otherwise `first`.
+abbrev pub Either : (test : (otherwise : ℕ) → Fragment) (first second : Fragment) → Fragment
+Either test first second = WithLabel λ otherwise. WithLabel λ finished.
+    test otherwise ▹ first ▹ RefersToLabel Jump finished ▹ Binds otherwise ▹ second ▹ Binds finished
+
+abbrev pub operands_of : Rvalue → List Operand
+operands_of (Mir.operand a) = [ a ]
+operands_of (Mir.unary _ _ a) = [ a ]
+operands_of (Mir.binary _ _ a b) = [ a, b ]
+operands_of (Mir.mul_add _ _ a b c) = [ a, b, c ]
+operands_of (Mir.cast _ _ a) = [ a ]
+operands_of (Mir.truncating_cast _ _ a) = [ a ]
+operands_of (Mir.saturating_cast _ _ a) = [ a ]
+operands_of (Mir.rounding_cast _ _ _ a) = [ a ]
+operands_of (Mir.bit_cast _ _ a) = [ a ]
+operands_of (Mir.choose_bits _ a) = [ a ]
+operands_of (Mir.intrinsic _ operands) = operands
+operands_of _ = []
+
+abbrev pub renamed : (Operand → Operand) → Rvalue → Rvalue
+renamed new (Mir.operand a) = Mir.operand (new a)
+renamed new (Mir.unary operator ty a) = Mir.unary operator ty (new a)
+renamed new (Mir.binary operator ty a b) = Mir.binary operator ty (new a) (new b)
+renamed new (Mir.mul_add mode ty a b c) = Mir.mul_add mode ty (new a) (new b) (new c)
+renamed new (Mir.cast from to a) = Mir.cast from to (new a)
+renamed new (Mir.truncating_cast from to a) = Mir.truncating_cast from to (new a)
+renamed new (Mir.saturating_cast from to a) = Mir.saturating_cast from to (new a)
+renamed new (Mir.rounding_cast mode from to a) = Mir.rounding_cast mode from to (new a)
+renamed new (Mir.bit_cast from to a) = Mir.bit_cast from to (new a)
+renamed new (Mir.choose_bits format a) = Mir.choose_bits format (new a)
+renamed new (Mir.intrinsic name operands) = Mir.intrinsic name (map new operands)
+renamed _ other = other
+
+-- The result can be the first operand of the next step.
+abbrev pub keeps_kind : BinaryOp → Scalar → Bool
+keeps_kind _ a_bool = true
+keeps_kind Mir.eq _ = false
+keeps_kind Mir.ne _ = false
+keeps_kind Mir.lt _ = false
+keeps_kind Mir.le _ = false
+keeps_kind Mir.gt _ = false
+keeps_kind Mir.ge _ = false
+keeps_kind Mir.three_way _ = false
+keeps_kind _ _ = true
+
+mod _ (plan : Plan) where
+  -- ## One lane's value, in `rdx:rax`
+
+  abbrev pub ScalarValue : (depth : ℕ) → Rvalue → Fragment
+  ScalarValue _ (Mir.operand source) = LoadPlain plan source
+  ScalarValue depth (Mir.intrinsic Intrinsic.funnel_shl operands) =
+      FunnelValue plan depth true operands
+  ScalarValue depth (Mir.intrinsic Intrinsic.funnel_shr operands) =
+      FunnelValue plan depth false operands
+  ScalarValue _ (Mir.intrinsic name operands) =
+      LoadOperands plan 0 operands ▹ Operate plan name (length operands) ▹ Is (Mov Rdx (small 0))
+  ScalarValue depth rvalue =
+      cond (needs_long plan rvalue) (LongValue plan depth rvalue) (ValueCode plan depth rvalue)
+
+  -- The loop's words start at `loop`, and the lane's own temporaries at `depth`.
+  mod _ (loop depth : ℕ) where
+    abbrev pub InLane : Rvalue → Fragment
+    InLane rvalue = Given (works_on_lanes rvalue ≡ true) (
+        FetchAll plan loop (operands_of rvalue) ▹ ScalarValue depth (renamed (in_lane plan) rvalue))
+
+  abbrev pub LookUp : (size start : Fragment) (table : Local) → Fragment
+  LookUp size start table =
+      Either (λ otherwise. size ▹ JumpWhen Rcx AboveOrEqual (Reg Rax) otherwise)
+        (start ▹ LoadLane plan table) (Is (Mov Rax (small 0)) ▹ Is (Mov Rdx (small 0)))
+
+  mod _ (loop : ℕ) where
+    abbrev pub IfActive : Mask → (first second : Fragment) → Fragment
+    IfActive mask =
+        Either λ otherwise. TestMask plan loop mask ▹ JumpWhen Rax Equal (small 0) otherwise
+
+    -- Where the lane is in memory.
+    abbrev pub LanePointer : Register → (is_scattered : Bool) → Operand → (lane : Repr) → Fragment
+    LanePointer to true pointers _ =
+        Fetch plan loop pointers ▹ LoadScalar plan to (in_lane plan pointers)
+    LanePointer to false pointer lane =
+        LoadScalar plan to pointer
+        ▹ Is (Mov Rcx (Mem (index_at loop)))
+        ▹ Is (ShiftImm Shl Rcx (log_size lane))
+        ▹ Is (Alu Add to (Reg Rcx))
+
+    abbrev pub Loads :
+        (is_scattered : Bool) → Mask → (pointer fallback : Operand) (lane : Repr) → Fragment
+    Loads is_scattered mask pointer fallback lane =
+        IfActive mask (LanePointer Rsi is_scattered pointer lane ▹ LoadBytes lane (above Rsi 0))
+          (LaneOf plan loop fallback)
+
+    abbrev pub IndexInLane : Operand → Fragment
+    IndexInLane indices = Fetch plan loop indices ▹ LoadIndex plan (in_lane plan indices)
+
+    -- Adds the first lane of this lane's block to `rcx`.
+    abbrev pub InBlock : (log : ℕ) → Fragment
+    InBlock log =
+        Is (Mov Rax (Mem (index_at loop)))
+        ▹ Is (ShiftImm Shr Rax log)
+        ▹ Is (ShiftImm Shl Rax log)
+        ▹ Is (Alu Add Rcx (Reg Rax))
+
+    abbrev pub Swizzle : (block : Option ℕ) (table : Local) → Fragment
+    Swizzle none table = LookUp (CountLanes plan table) Nothing table
+    Swizzle (some size) table = λ at from to.
+        (log : ℕ) × (log < 32)
+        × (size ≡ 2 ^ log)
+        × LookUp (LoadWord Rax size) (InBlock log) table at from to
+
+  -- Lane `rcx` of one vector followed by another.
+  abbrev pub Pick : (first second : Operand) → Fragment
+  Pick first second = OnVector plan first λ a. OnVector plan second λ b.
+      Either (λ otherwise. CountLanes plan a ▹ JumpWhen Rcx AboveOrEqual (Reg Rax) otherwise)
+        (LoadLane plan a) (Is (Alu Sub Rcx (Reg Rax)) ▹ LoadLane plan b)
+
+  abbrev pub LaneCode : (loop depth : ℕ) (lane : Repr) → VectorOp → Fragment
+  LaneCode loop depth _ (Mir.each_lane rvalue) = InLane loop depth rvalue
+  LaneCode loop depth _ (Mir.all_ones_if test) =
+      InLane loop depth test
+      ▹ Is (ZeroExtend Rax Bits8)
+      ▹ Is (Imul Rax (Imm (minus 1)))
+      ▹ Is (Mov Rdx (Reg Rax))
+  LaneCode loop _ _ Mir.lane_indices = Is (Mov Rax (Mem (index_at loop))) ▹ Is (Mov Rdx (small 0))
+  LaneCode loop _ _ (VectorOp.select mask on_true on_false) =
+      IfActive loop mask (LaneOf plan loop on_true) (LaneOf plan loop on_false)
+  LaneCode loop _ _ (Mir.set_lane source position new) =
+      Either
+        (λ otherwise.
+          LoadIndex plan position ▹ JumpWhen Rcx NotEqual (Mem (index_at loop)) otherwise)
+        (LoadPlain plan new) (LaneOf plan loop source)
+  LaneCode loop _ _ (Mir.shuffle_by first second indices) =
+      IndexInLane loop indices ▹ Pick first second
+  LaneCode loop _ _ (Mir.swizzle block table indices) =
+      IndexInLane loop indices ▹ OnVector plan table (Swizzle loop block)
+  LaneCode loop _ _ (Mir.to_bools mask) = TestMask plan loop mask
+  LaneCode loop _ lane (Mir.masked_load mask pointer fallback) =
+      Loads loop false mask pointer fallback lane
+  LaneCode loop _ lane (Mir.gather mask pointers fallback) =
+      Loads loop true mask pointers fallback lane
+  LaneCode _ _ _ _ = Never
+
+  -- ## Making a vector
+
+  -- The lanes go into a buffer first, since the destination may be an operand too. A word after the
+  -- loop's has its address.
+  abbrev pub buffer_word : (loop : ℕ) → ℕ
+  buffer_word loop = deeper (lanes_depth loop) 8 8
+
+  abbrev pub buffer_depth : (loop : ℕ) → Repr → ℕ
+  buffer_depth loop (fixed_repr size _) = deeper (buffer_word loop) (padded size) 8
+  buffer_depth loop _ = buffer_word loop
+
+  -- An open vector's is the room that ends where its own bytes start.
+  abbrev pub FindBuffer : (loop : ℕ) → Local → Repr → Fragment
+  FindBuffer loop _ (fixed_repr size shape) =
+      let depth = buffer_depth loop (fixed_repr size shape) in
+      Using plan depth (Is (Lea Rax (below Rbp depth)))
+      ▹ StoreWord (below Rbp (buffer_word loop)) Rax
+  FindBuffer loop local (open_repr term) =
+      LoadSize plan Rcx (open_repr term)
+      ▹ Is (Mov Rax (Mem (home plan local)))
+      ▹ Is (Alu Sub Rax (Reg Rcx))
+      ▹ Using plan (buffer_word loop) (StoreWord (below Rbp (buffer_word loop)) Rax)
+  FindBuffer _ _ _ = Never
+
+  -- The address of the current lane there.
+  abbrev pub InBuffer : Register → (loop : ℕ) (lane : Repr) → Fragment
+  InBuffer to loop lane =
+      Is (Mov to (Mem (below Rbp (buffer_word loop))))
+      ▹ Is (Mov Rcx (Mem (index_at loop)))
+      ▹ Is (ShiftImm Shl Rcx (log_size lane))
+      ▹ Is (Alu Add to (Reg Rcx))
+
+  abbrev pub KeepLane : (loop : ℕ) (lane : Repr) → Fragment
+  KeepLane loop lane = InBuffer Rdi loop lane ▹ StoreBytes lane (above Rdi 0)
+
+  abbrev pub Making : (loop : ℕ) → Local → (lanes : Fragment) → Fragment
+  Making loop local lanes = Given (IsVector plan local) (
+      StartLanes plan loop local
+      ▹ FindBuffer loop local (local_repr plan local)
+      ▹ lanes
+      ▹ Is (Mov Rsi (Mem (below Rbp (buffer_word loop))))
+      ▹ Read plan local (above Rsi 0))
+
+  abbrev pub Build : (loop : ℕ) → Local → VectorOp → Fragment
+  Build loop local operation =
+      let lane = lane_repr plan local in
+      let depth = buffer_depth loop (local_repr plan local) in
+      Making loop local (EachLane loop (LaneCode loop depth lane operation ▹ KeepLane loop lane))
+
+  abbrev pub PickAll : (loop : ℕ) (lane : Repr) (first second : Operand) → List ℕ → Fragment
+  PickAll _ _ _ _ [] = Nothing
+  PickAll loop lane first second (index ∷ rest) =
+      Given (index < 2 ^ 32) (LoadWord Rcx index)
+      ▹ Pick first second
+      ▹ KeepLane loop lane
+      ▹ NextLane loop
+      ▹ PickAll loop lane first second rest
+
+  -- ## The rest
+
+  -- The lanes come from a copy, whose NaNs keep their bits while the loop runs.
+  abbrev pub Stores :
+      (loop : ℕ) (is_scattered : Bool) → Mask → (pointer source : Operand) → Fragment
+  Stores loop is_scattered mask pointer source = OnVector plan source λ from.
+      let lane = lane_repr plan from in
+      StartLanes plan loop from
+      ▹ FindBuffer loop from (local_repr plan from)
+      ▹ Is (Mov Rdi (Mem (below Rbp (buffer_word loop))))
+      ▹ Write plan (above Rdi 0) source
+      ▹ EachLane loop (
+          IfActive loop mask
+            (LanePointer loop Rdi is_scattered pointer lane
+              ▹ InBuffer Rsi loop lane
+              ▹ LoadBytes lane (above Rsi 0)
+              ▹ StoreBytes lane (above Rdi 0))
+            Nothing)
+
+  -- A word after the loop's has the total so far.
+  abbrev pub total_word : (loop : ℕ) → ℕ
+  total_word loop = deeper (lanes_depth loop) 8 8
+
+  abbrev pub Totals : (loop : ℕ) (target from : Local) (start step : Fragment) → Fragment
+  Totals loop target from start step =
+      StartLanes plan loop from
+      ▹ start
+      ▹ Spill plan (lanes_depth loop) Rax
+      ▹ EachLane loop (step ▹ StoreWord (below Rbp (total_word loop)) Rax)
+      ▹ Is (Mov Rax (Mem (below Rbp (total_word loop))))
+      ▹ StoreScalar plan target
+
+  abbrev pub mask_for : (lane : Repr) → Operand → Mask
+  mask_for (scalar_repr a_bool) = Mir.true_lanes
+  mask_for _ = Mir.top_bits
+
+  abbrev pub ToBitmask : (loop : ℕ) → Local → Operand → Fragment
+  ToBitmask loop target source = OnVector plan source λ from.
+      Totals loop target from (Is (Mov Rax (small 0))) (
+        TestMask plan loop (mask_for (lane_repr plan from) source)
+        ▹ Is (Mov Rcx (Mem (index_at loop)))
+        ▹ Is (Shift Shl Rax)
+        ▹ Is (Alu Or Rax (Mem (below Rbp (total_word loop)))))
+
+  abbrev pub FoldWords : (loop : ℕ) → Local → BinaryOp → (start source : Operand) → Fragment
+  FoldWords loop target operator start source = OnVector plan source λ from.
+      let kind = as_scalar (operand_repr plan start) in
+      Given (keeps_kind operator kind ≡ true) (
+        Totals loop target from (LoadScalar plan Rax start) (
+          Fetch plan loop source
+          ▹ Is (Mov Rax (Mem (below Rbp (total_word loop))))
+          ▹ Binary plan operator kind (in_lane plan source)))
+
+  -- A total of 128 bits is kept in the destination.
+  abbrev pub FoldPairs : (loop : ℕ) → Local → BinaryOp → (start source : Operand) → Fragment
+  FoldPairs loop target operator start source = OnVector plan source λ from.
+      let total = copy target in
+      let signed = is_signed_long plan.shapes (operand_repr plan total) in
+      Given ((keeps_kind operator (an_int u64) ≡ true) × (is_long_operand plan total ≡ true)) (
+        StartLanes plan loop from
+        ▹ LoadLong plan Rax Rdx start
+        ▹ StoreLong plan target
+        ▹ EachLane loop (
+            Fetch plan loop source
+            ▹ LongBinary plan (lanes_depth loop) operator signed total (in_lane plan source)
+            ▹ StoreLong plan target))
+
+  abbrev pub Fold : (loop : ℕ) → Local → BinaryOp → (start source : Operand) → Fragment
+  Fold loop target operator start source =
+      cond (is_long_operand plan start) (FoldPairs loop target operator start source)
+        (FoldWords loop target operator start source)
+
+  abbrev pub ByLanes : (depth : ℕ) → Local → VectorOp → Fragment
+  ByLanes _ local (Mir.get_lane source position) =
+      OnVector plan source
+        λ from. LoadIndex plan position ▹ FindLane plan from ▹ Read plan local (above Rsi 0)
+  ByLanes depth local (Mir.shuffle first second indices) =
+      Making depth local (PickAll depth (lane_repr plan local) first second indices)
+  ByLanes depth local (Mir.fold operator start source) = Fold depth local operator start source
+  ByLanes depth local (Mir.to_bitmask source) = ToBitmask depth local source
+  ByLanes depth _ (Mir.masked_store mask pointer source) = Stores depth false mask pointer source
+  ByLanes depth _ (Mir.scatter mask pointers source) = Stores depth true mask pointers source
+  ByLanes _ local (Mir.from_array source) = Transmute plan local source
+  ByLanes _ local (Mir.to_array source) = Transmute plan local source
+  ByLanes _ local (Mir.reinterpret source) = Transmute plan local source
+  ByLanes depth local (Mir.sha256_rounds state words) = RoundsCode plan depth local state words
+  ByLanes depth local (Mir.sha256_schedule words) = ScheduleCode plan depth local words
+  ByLanes depth local operation = Build depth local operation
+
+  abbrev pub VectorCode : (depth : ℕ) → Local → VectorOp → Fragment
+  VectorCode depth local operation =
+      Codegen.Either (ByEights plan local operation) (ByLanes depth local operation)

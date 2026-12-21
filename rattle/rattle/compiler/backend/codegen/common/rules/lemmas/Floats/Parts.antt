@@ -1,0 +1,264 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A float's whole part, against comparisons with powers of two and Mid's conversion to an integer.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use truncated_word
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Float as Kind, Size
+from Rattle.mid.specs.Floats use to_int
+from Rattle.o3_rules.specs.Lemmas.Floats.Instructions use reads
+from Rattle.o3_tracking.specs.Floats use float_to_signed, format_for
+from Rattle.wide_run.specs.Run use Floats
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCasts use HasWholePart
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern, down_is_positive
+from RattleIeee.Bits use of_bits
+use RattleIeee.Compare
+from RattleIeee.Convert use to_signed, to_signed as X-to_signed
+from RattleIeee.Float use
+    Float, canonicalize, down, down as X-down, fin, inf, is_nan, nan, up, up as X-up
+from RattleIntegers.Integer use
+    modulo, neg_ℤ, neg_ℤ as Z-neg_ℤ, negative_part, negsuc, pos, pos as Z-pos, positive_part, ℤ,
+    ℤ as Z-ℤ
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits, to_bits
+from RattleLemmas.Integers use leb_by_signs
+from RattleLemmas.Widths use bits, of_ℤ, sign_place
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Nat use le-div_iff_mul-le
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Comparing
+
+abbrev pub power : (sign : Bool) (exponent : ℕ) → Float
+power sign exponent = fin sign 1 (pos exponent)
+
+abbrev pub plus_zero : Float
+plus_zero = fin false 0 (pos 0)
+
+-- Where a float that isn't a NaN lies, with its whole part cut off at 65 bits.
+abbrev pub above : Float → ℕ
+above x = positive_part (to_signed 65 x)
+
+abbrev pub below : Float → ℕ
+below x = negative_part (to_signed 65 x)
+
+-- The quotient is at least a limit if the dividend is at least that many divisors.
+by_quotient : (a d limit : ℕ)
+    → 0 < d
+    → ((limit * d ≤ a) × (limit ≤ a / d)) ⊎ ((a < limit * d) × (a / d < limit))
+by_quotient a d limit is_positive = grind (le-div_iff_mul-le {k = d})
+
+negated_parts : (k : ℕ) → (positive_part (neg_ℤ (pos k)) ≡ 0) × (negative_part (neg_ℤ (pos k)) ≡ k)
+negated_parts zero = (refl, refl)
+negated_parts (suc _) = (refl, refl)
+
+abbrev pub Decides : Bool → (yes no : Type 0) → Type 0
+Decides test Yes No = (test ≡ true → Yes) × (test ≡ false → No)
+
+pub record Compares (x : Float) (exponent : ℕ) : Type 0 where
+  pub at_least :
+      Decides
+        (Compare.le (power false exponent) x)
+        (2 ^ exponent ≤ above x)
+        (above x < 2 ^ exponent)
+  pub less :
+      Decides
+        (Compare.lt x (power false exponent))
+        (above x < 2 ^ exponent)
+        (2 ^ exponent ≤ above x)
+  pub at_most :
+      Decides (Compare.le x (power true exponent)) (2 ^ exponent ≤ below x) (below x < 2 ^ exponent)
+  pub not_above : Decides (Compare.le x plus_zero) (above x ≡ 0) (below x ≡ 0)
+
+pub compares : (x : Float) (exponent : ℕ) → is_nan x ≡ false → exponent ≤ 64 → Compares x exponent
+compares (nan _ _ _) _ never _ = absurd (cc only never)
+compares x exponent _ is_small =
+    by_kind x tt (two-pow-pos exponent, two-pow-le-two-pow _ _ is_small)
+  where
+    IsNumber : Float → Type 0
+    IsNumber (nan _ _ _) = ⊥
+    IsNumber _ = Unit
+
+    by_kind : (y : Float)
+        → IsNumber y
+        → (0 < 2 ^ exponent) × (2 ^ exponent ≤ 2 ^ 64)
+        → Compares y exponent
+    by_kind (nan _ _ _) never _ = absurd never
+    by_kind (inf false) _ bounds = grind_qf only bounds
+    by_kind (inf true) _ bounds = grind_qf only bounds
+    by_kind (fin false m e) _ bounds = grind_qf only (bounds, down_is_positive e,
+        by_quotient (m * up e) (down e) (2 ^ exponent) (down_is_positive e),
+        by_quotient (m * up e) (down e) 1 (down_is_positive e))
+    by_kind (fin true m e) _ bounds = grind_qf only (bounds, down_is_positive e,
+        by_quotient (m * up e) (down e) (2 ^ exponent) (down_is_positive e),
+        negated_parts (min (m * up e / down e) (2 ^ 65)))
+
+pub above_power : (x : Float) (exponent : ℕ)
+    → is_nan x ≡ false
+    → exponent ≤ 64
+    → Decides (Compare.lt (power true exponent) x) (below x < 2 ^ exponent) (2 ^ exponent ≤ below x)
+above_power x exponent is_number is_small =
+    by_kind x is_number (two-pow-pos exponent, two-pow-le-two-pow _ _ is_small)
+  where
+    by_kind : (y : Float)
+        → is_nan y ≡ false
+        → (0 < 2 ^ exponent) × (2 ^ exponent ≤ 2 ^ 64)
+        → Decides
+            (Compare.lt (power true exponent) y)
+            (below y < 2 ^ exponent)
+            (2 ^ exponent ≤ below y)
+    by_kind (nan _ _ _) never _ = absurd (cc only never)
+    by_kind (inf false) _ bounds = grind_qf only bounds
+    by_kind (inf true) _ bounds = grind_qf only bounds
+    by_kind (fin false m e) _ bounds =
+        grind_qf only (bounds, by_quotient 0 (down e) (2 ^ exponent) (down_is_positive e))
+    by_kind (fin true m e) _ bounds = grind_qf only (bounds, down_is_positive e,
+        by_quotient (m * up e) (down e) (2 ^ exponent) (down_is_positive e),
+        negated_parts (min (m * up e / down e) (2 ^ 65)))
+
+pub above_zero : (x : Float) → Decides (Compare.lt plus_zero x) (below x ≡ 0) (above x ≡ 0)
+above_zero (nan _ _ _) = grind_qf only tt
+above_zero (inf false) = grind_qf only tt
+above_zero (inf true) = grind_qf only tt
+above_zero (fin false m e) =
+    grind_qf only (down_is_positive e, by_quotient (m * up e) (down e) 1 (down_is_positive e))
+above_zero (fin true m e) = grind_qf only (negated_parts (min (m * up e / down e) (2 ^ 65)))
+
+pub above_is_number : (x y : Float) → Compare.lt x y ≡ true → is_nan y ≡ false
+above_is_number (nan _ _ _) _ never = absurd (cc only never)
+above_is_number (inf _) (nan _ _ _) never = absurd (cc only never)
+above_is_number (fin _ _ _) (nan _ _ _) never = absurd (cc only never)
+above_is_number _ (inf _) _ = refl
+above_is_number _ (fin _ _ _) _ = refl
+
+pub below_number : (x : Float) (n : ℕ)
+    → is_nan x ≡ false
+    → (0 < n) × (n < 2 ^ 64)
+    → Decides (Compare.lt x (fin false n (pos 0))) (above x < n) (n ≤ above x)
+below_number (nan _ _ _) _ never _ = absurd (cc only never)
+below_number (inf false) _ _ bounds = grind_qf only bounds
+below_number (inf true) _ _ bounds = grind_qf only bounds
+below_number (fin false m e) n _ bounds =
+    grind_qf only
+      (bounds, down_is_positive e, by_quotient (m * up e) (down e) n (down_is_positive e))
+below_number (fin true m e) n _ bounds = grind_qf only (bounds, down_is_positive e,
+    by_quotient 0 (down e) n (down_is_positive e), negated_parts (min (m * up e / down e) (2 ^ 65)))
+
+pub number_part : (n : ℕ) → n < 2 ^ 64 → HasWholePart (fin false n (pos 0)) (pos n)
+number_part n is_small = record { is_number = refl; is = ap pos (omega only is_small) }
+
+-- ## Converting
+
+at_most_63 : (s : Size) → 2 ^ sign_place (size s) ≤ 2 ^ 63
+at_most_63 Size.S32 = omega
+at_most_63 Size.S64 = omega
+
+abbrev signed_part : (h : ℕ) (sign : Bool) (q : ℕ) → Z-ℤ
+signed_part h sign q = cond sign (Z-neg_ℤ (Z-pos (min q (2 ^ h)))) (Z-pos (min q (2 ^ h - 1)))
+
+abbrev IsWithin : Size → ℤ → Type 0
+IsWithin s n =
+    (negative_part n ≤ 2 ^ sign_place (size s)) × (positive_part n < 2 ^ sign_place (size s))
+
+abbrev IsConverted : Size → (sign : Bool) (q : ℕ) → ℤ → Type 0
+IsConverted s sign q n =
+    let w = size s in
+    (leb_by_signs (Z-pos (2 ^ sign_place w)) (signed_part (suc (sign_place w)) sign q) ≡ false)
+    × (of_ℤ w (signed_part (sign_place w) sign q) ≡ modulo n (2 ^ bits w))
+
+positive_is_converted :
+    (s : Size) (q : ℕ) → q < 2 ^ sign_place (size s) → IsConverted s false q (pos q)
+positive_is_converted Size.S32 q is_small = grind_qf
+positive_is_converted Size.S64 q is_small = grind_qf
+
+negative_is_converted :
+    (s : Size) (q : ℕ) → q ≤ 2 ^ sign_place (size s) → IsConverted s true q (neg_ℤ (pos q))
+negative_is_converted s q is_small =
+    let uncut : min q (2 ^ sign_place (size s)) ≡ q = omega in
+    let also_uncut : min q (2 ^ suc (sign_place (size s))) ≡ q = omega in
+    rw (uncut, also_uncut) (negated s q is_small)
+  where
+    negated : (s : Size) (k : ℕ)
+        → k ≤ 2 ^ sign_place (size s)
+        → (leb_by_signs (Z-pos (2 ^ sign_place (size s))) (Z-neg_ℤ (Z-pos k)) ≡ false)
+          × (of_ℤ (size s) (Z-neg_ℤ (Z-pos k)) ≡ modulo (neg_ℤ (pos k)) (2 ^ bits (size s)))
+    negated Size.S32 zero _ = (refl, refl)
+    negated Size.S64 zero _ = (refl, refl)
+    negated Size.S32 (suc k) at_most = (refl, omega)
+    negated Size.S64 (suc k) at_most = (refl, omega)
+
+is_converted : (s : Size) (sign : Bool) (q : ℕ) (n : ℤ)
+    → cond sign (neg_ℤ (pos (min q (2 ^ 65)))) (pos (min q (2 ^ 65 - 1))) ≡ n
+    → IsWithin s n
+    → IsConverted s sign q n
+is_converted s false q n is bounds =
+    let is_small : 2 ^ sign_place (size s) ≤ 2 ^ 63 = at_most_63 s in
+    let same : min q (2 ^ 65 - 1) ≡ q = omega only (ap positive_part is, bounds, is_small) in
+    subst (IsConverted s false q) (ap pos (sym same) ∙ is)
+      (positive_is_converted s q (omega only (ap positive_part is, bounds, same)))
+is_converted s true q n is bounds =
+    let is_small : 2 ^ sign_place (size s) ≤ 2 ^ 63 = at_most_63 s in
+    let part = sym (negated_parts (min q (2 ^ 65))).1 ∙ ap negative_part is in
+    let same : min q (2 ^ 65) ≡ q = omega only (part, bounds, is_small) in
+    subst (IsConverted s true q) (ap (λ k. neg_ℤ (pos k)) (sym same) ∙ is)
+      (negative_is_converted s q (omega only (part, bounds, same)))
+
+converts : (s : Size) (x : Float) (junk : ℕ) (n : ℤ)
+    → HasWholePart x n
+    → IsWithin s n
+    → let w = size s in
+      cond
+        (is_nan x || leb_by_signs (Z-pos (2 ^ sign_place w)) (X-to_signed (suc (sign_place w)) x))
+        junk
+        (of_ℤ w (X-to_signed (sign_place w) x))
+      ≡ modulo n (2 ^ bits w)
+unfolding is_nan X-to_signed
+converts _ (nan _ _ _) _ _ has _ = absurd (cc only has.is_number)
+converts s (inf true) _ n has bounds =
+    absurd (omega only (ap negative_part has.is, bounds, at_most_63 s))
+converts s (inf false) _ n has bounds =
+    absurd (omega only (ap positive_part has.is, bounds, at_most_63 s))
+converts s (fin sign m e) junk n has bounds =
+    let part = λ (q : ℕ). cond sign (neg_ℤ (pos (min q (2 ^ 65)))) (pos (min q (2 ^ 65 - 1))) in
+    let (is_inside, is_word) = is_converted s sign (m * X-up e / X-down e) n has.is bounds in
+    rw is_inside is_word
+
+pub to_signed_word : (floats : Floats) (f : Kind) (s : Size) (x : ℕ) (n : ℤ)
+    → IsPattern (format_for f) x
+    → HasWholePart (of_bits (format_for f) x) n
+    → (negative_part n ≤ 2 ^ sign_place (size s)) × (positive_part n < 2 ^ sign_place (size s))
+    → float_to_signed floats f s x ≡ modulo n (2 ^ bits (size s))
+unfolding to_int
+to_signed_word floats f s x n is_small has =
+    converts s _ _ n (subst (λ y. HasWholePart y n) (reads f x is_small) has)
+
+pub part_of_same :
+    (x y : Float) (n : ℤ) → canonicalize x ≡ canonicalize y → HasWholePart y n → HasWholePart x n
+part_of_same x y n same has =
+    let (is_number, is) = alike x in
+    let (also_number, also_is) = alike y in
+    record {
+      is_number = is_number ∙ ap is_nan same ∙ sym also_number ∙ has.is_number;
+      is = is ∙ ap (to_signed 65) same ∙ sym also_is ∙ has.is;
+    }
+  where
+    alike : (z : Float)
+        → (is_nan z ≡ is_nan (canonicalize z)) × (to_signed 65 z ≡ to_signed 65 (canonicalize z))
+    alike (inf _) = (refl, refl)
+    alike _ = (refl, refl)
+
+pub part_of_truncated :
+    (x : Float) (k : ℕ) → truncated_word x ≡ k → k < 2 ^ 63 → HasWholePart x (pos k)
+part_of_truncated x k same is_small =
+    let (is_number, is) = by_parts (is_nan x) (to_signed 65 x) same in
+    record { is_number = is_number; is = is }
+  where
+    by_parts : (b : Bool) (n : ℤ)
+        → cond (not b && fits i64 n) (to_bits i64 n) (2 ^ 63) ≡ k
+        → (b ≡ false) × (n ≡ pos k)
+    by_parts b (pos j) found = grind_qf only (found, is_small)
+    by_parts b (negsuc j) found = grind_qf only (found, is_small)

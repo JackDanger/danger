@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- How values are represented as bytes.
+
+pub mod Scalars
+pub mod Shapes
+pub mod Rules
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Layout.Rules use Arrangement, Extent, arrangement_of, fits_in
+from RattleLanguage.Layout.Scalars use maybe_uninit_layout, no_niche, restricted
+pub from RattleLanguage.Layout.Scalars use Layout, scalar_layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, overlaid_layout, tags_differ
+from RattleLanguage.Options use all, any, bind, only_if, pair_up, traverse, ◌>>=◌
+from RattleLanguage.Syntax use Repr, Ty, c_payloads, overlaid, rust, unit
+from RattleLanguage.Target use Target, max_align, max_type_size
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, instance_of, maybe_uninit_of, scalar, simd_of, variants_of
+from RattleLanguage.Value use width
+from native.Bool use all_below, eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub extent_of : Layout → Extent
+extent_of layout = record {
+  size = layout.size;
+  align = layout.align;
+  inhabited = layout.inhabited;
+  niche = layout.niche;
+}
+
+-- A packed type's field is aligned to no more than the packing, as `capped` says of its extent.
+abbrev pub capped_layout : (pack : Option ℕ) → Layout → Layout
+capped_layout none layout = layout
+capped_layout (some most) layout = record layout { align = min layout.align (max 1 most) }
+
+abbrev pub shape_from : Arrangement → List (List Layout) → Shape
+shape_from it variants = record {
+  size = it.extent.size;
+  align = it.extent.align;
+  inhabited = it.extent.inhabited;
+  variants =
+      pair_up (pair_up {C = Field} λ offset layout. record { offset = offset; layout = layout })
+        it.offsets variants;
+  tag = it.tag;
+  tags = it.tags;
+  untagged = it.untagged;
+  niche = it.extent.niche;
+}
+
+-- The shape that the rules give these fields, which keep their layouts but for packing.
+abbrev pub arranged_shape : Target → Repr → List (List Layout) → Shape
+arranged_shape target repr variants =
+    shape_from (arrangement_of target repr (map (map extent_of) variants))
+      (map (map (capped_layout repr.pack)) variants)
+
+abbrev pub is_order : (fields : List Concrete) (order : List ℕ) → Bool
+is_order _ [] = true
+is_order fields order =
+    eqb (length order) (length fields) && all_below (length fields) λ number. any (eqb number) order
+
+abbrev pub can_restrict :
+    (variants : List (List Concrete)) (size : ℕ) (valid : Option (ℕ × ℕ)) → Bool
+can_restrict _ _ none = true
+can_restrict [ [ scalar (Ty.int ty) ] ] size (some (first, last)) =
+    eqb size (width ty / 8) && leb size 8 && leb first last && ltb first (256 ^ size)
+can_restrict _ _ _ = false
+
+abbrev pub is_power_of_two : ℕ → Bool
+is_power_of_two n = ltb 0 n && eqb (Prim.Native.Nat.bit_and n (n - 1)) 0
+
+abbrev pub is_overlaid : Repr → Bool
+is_overlaid repr = elim repr.form [ overlaid ↦ true | _ ↦ false ]
+
+-- Only a struct or a union can be packed, and then it asks for no alignment of its own.
+abbrev pub can_pack : Target → Repr → List (List Concrete) → Bool
+can_pack target repr variants = elim repr.pack [
+  | some most ↦
+      is_power_of_two most && leb most (max_align target) && eqb repr.align 1
+      && (eqb (length variants) 1 || is_overlaid repr)
+      && elim repr.tag [ some _ ↦ false | none ↦ true ]
+  | none ↦ true
+]
+
+-- A C enum has a tag. A union has none, nor discriminants or a valid range, and has a variant.
+abbrev pub fits_form : Repr → List (List Concrete) → Bool
+fits_form repr variants = elim repr.form [
+  | rust ↦ true
+  | c_payloads ↦ elim repr.tag [ some _ ↦ true | none ↦ false ]
+  | overlaid ↦
+      elim repr.tag [ some _ ↦ false | none ↦ true ]
+      && eqb (length repr.discriminants) 0
+      && elim repr.valid [ some _ ↦ false | none ↦ true ]
+      && ltb 0 (length variants)
+]
+
+-- Whether a `repr` makes sense for these variants.
+abbrev pub is_supported : Target → Repr → List (List Concrete) → Shape → Bool
+is_supported target repr variants shape =
+    let tag_size : ℕ = elim repr.tag [ some ty ↦ width ty / 8 | none ↦ 8 ] in
+    all (λ it. it) (pair_up is_order variants repr.orders)
+    && leb tag_size 8
+    && fits_in tag_size repr.discriminants
+    && ltb 0 repr.align
+    && eqb (max_align target % repr.align) 0
+    && can_restrict variants shape.size repr.valid
+    && can_pack target repr variants
+    && fits_form repr variants
+
+abbrev pub is_vector : (lane : Concrete) (count : ℕ) → Bool
+is_vector (scalar unit) _ = false
+is_vector (scalar _) count = ltb 0 count && eqb (Prim.Native.Nat.bit_and count (count - 1)) 0
+is_vector _ _ = false
+
+mod _ (declarations : Declarations) where
+  abbrev pub if_small : Shape → Option Shape
+  if_small shape = only_if (leb shape.size (max_type_size declarations.target)) shape
+
+  abbrev pub arrange : Repr → List (List Concrete) → List (List Layout) → Option Shape
+  arrange repr types variants =
+      let shape = arranged_shape declarations.target repr variants in
+      only_if (tags_differ shape.tags && is_supported declarations.target repr types shape) shape
+
+  abbrev pub shape_by : (field_layout : Concrete → Option Layout) → Concrete → Option Shape
+  shape_by field_layout (array_of element count) =
+      bind (field_layout element) λ layout. some (array_shape layout count)
+  -- A vector lies in memory as an array does, but is aligned to its size.
+  shape_by field_layout (simd_of lane count) = do
+    layout ← bind (only_if (is_vector lane count) lane) field_layout
+    some (record (array_shape layout count) { align = count * layout.size })
+  shape_by field_layout (instance_of id arguments) = do
+    definition ← declarations.types id
+    variants ← variants_of declarations (instance_of id arguments)
+    bind (traverse (traverse field_layout) variants) (arrange definition.repr variants)
+  shape_by _ _ = none
+
+  abbrev pub has_overlaid_fields : Concrete → Bool
+  has_overlaid_fields (instance_of id _) =
+      elim (declarations.types id) [ some definition ↦ is_overlaid definition.repr | none ↦ false ]
+  has_overlaid_fields _ = false
+
+  abbrev pub composite_layout : (field_layout : Concrete → Option Layout) → Concrete → Option Layout
+  composite_layout field_layout ty =
+      bind (bind (shape_by field_layout ty) if_small) λ shape.
+        some
+          (cond (has_overlaid_fields ty) (overlaid_layout declarations.target ty shape)
+            (aggregate_layout declarations.target ty shape))
+
+  abbrev pub layout_within : (depth : ℕ) → Concrete → Option Layout
+  layout_within zero _ = none
+  layout_within (suc depth) (scalar ty) = scalar_layout declarations.target ty
+  layout_within (suc depth) (maybe_uninit_of ty) =
+      bind (layout_within depth ty) λ inner. some (maybe_uninit_layout ty inner)
+  layout_within (suc depth) (instance_of id arguments) = do
+    definition ← declarations.types id
+    layout ←
+        bind (composite_layout (λ field. layout_within depth field) (instance_of id arguments))
+          λ plain. some (restricted declarations.target definition.repr.valid plain)
+    some (record layout { niche = cond definition.hides_niche no_niche layout.niche })
+  layout_within (suc depth) ty = composite_layout (λ field. layout_within depth field) ty
+
+  -- A type has no layout if it nests too deeply or is too large, if its `repr` isn't supported or
+  -- repeats a tag, or if it is a `simd` that fails `is_vector`.
+  abbrev pub layout_of : Concrete → Option Layout
+  layout_of = layout_within (suc declarations.limits.max_type_depth)
+
+  abbrev pub shape_of : Concrete → Option Shape
+  shape_of = shape_by (layout_within declarations.limits.max_type_depth)

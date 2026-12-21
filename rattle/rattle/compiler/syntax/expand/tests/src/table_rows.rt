@@ -1,0 +1,167 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tables of numbers in a `.rs` file. Erasing reads few of their rows, which changes no result.
+
+use base::Span;
+use expansion::{Conditions, Configuration, Error, Tests, erase_in_file, rs_tokens};
+use syntax::Input;
+
+const GONE: &str = "#[cfg(off)] fn gone() {}";
+
+fn erase(text: &str) -> Result<String, Vec<(Span, Error)>> {
+    let configuration = Configuration::without_features(Tests::Erased);
+    let conditions = Conditions {
+        configuration: &configuration,
+        allows_any: true,
+    };
+    let erased = match &rs_tokens(text) {
+        Some(tokens) => erase_in_file(conditions, tokens.input())?,
+        None => erase_in_file(conditions, Input::source(text))?,
+    };
+    match &erased {
+        Some(file) => Ok(file.text.replace("\t", " ")),
+        None => Ok(text.replace("\t", " ")),
+    }
+}
+
+fn words(text: &str) -> String {
+    let all: Vec<&str> = text.split_whitespace().collect();
+    all.join(" ")
+}
+
+/// The words that are left, or `None` if it is refused. A tab ends a run of rows, so the text with tabs
+/// for its spaces is read in full. Both have to give the same bytes, or the same errors.
+fn left(text: &str) -> Option<String> {
+    let result = erase(text);
+    assert_eq!(result, erase(&text.replace(" ", "\t")));
+    match &result {
+        Ok(erased) => Some(words(erased)),
+        Err(_) => None,
+    }
+}
+
+fn row(shape: &str, number: usize) -> String {
+    shape.replace("N", &format!("{number}"))
+}
+
+#[test]
+fn a_condition_erases_one_row_wherever_it_is() {
+    for shape in ["N", "0xN_u8", "[N]", "( N, 7, )", "[N, 1, 2, 3, 4, 5, 6]"] {
+        for last in ["", ","] {
+            for erased in 0..11 {
+                let (mut all, mut kept) = (String::new(), String::new());
+                for number in 0..11 {
+                    let comma = if number == 10 { last } else { "," };
+                    let written = format!("{}{comma}\n ", row(shape, number));
+                    if number == erased {
+                        all.push_str("/// Gone.\n #[cfg(off)] ");
+                    } else {
+                        kept.push_str(&written);
+                    }
+                    all.push_str(&written);
+                }
+                assert_eq!(
+                    left(&format!("static T: &[R] = &[ {all} ];")),
+                    Some(words(&format!("static T: &[R] = &[ {kept} ];")))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_table_of_any_length_stays_between_erased_items() {
+    let mut rows = String::new();
+    for number in 0..8 {
+        for last in ["", "9"] {
+            let table = format!("const T: &[u8] = &[ {rows} {last} ];");
+            assert_eq!(left(&format!("{GONE} {table} {GONE}")), Some(words(&table)));
+        }
+        rows.push_str(&format!("{number}, "));
+    }
+}
+
+#[test]
+fn another_kind_of_row_is_read() {
+    for odd in [
+        "/* ] */ 4",
+        "// #[cfg(off)] 4,\n 4",
+        "x",
+        "4.5",
+        "4.",
+        "4e-5",
+        "-4",
+        "()",
+        "[4]",
+        "(4, -4)",
+        "{ 4 }",
+    ] {
+        for shape in ["N", "(N)"] {
+            let (a, b) = (row(shape, 1), row(shape, 2));
+            let table =
+                format!("const T: R = [{a}, {a}, {a}, {a}, {odd}, {b}, {b}, {b}, {b}, {b}];");
+            assert_eq!(left(&format!("{table} {GONE}")), Some(words(&table)));
+        }
+    }
+}
+
+#[test]
+fn an_error_in_the_middle_is_found() {
+    for item in [
+        "type T = ((), (), (), (4), (), (), ());",
+        "type T = (A, A, A, 4, A, A, A);",
+        "const T: R = [1, 2, 3, 4 5, 6, 7, 8];",
+        "const T: R = [1, 2, 3, , 5, 6, 7];",
+        "const T: R = [1, 2, 3, -, 5, 6, 7];",
+        "const T: R = [1, 2, 3, 4.5., 5, 6, 7];",
+        "const T: R = [[1], [2], [3], [4 4], [5], [6], [7]];",
+        "const T: R = [[1], [2], [3], [,], [5], [6], [7]];",
+    ] {
+        assert_eq!(left(&format!("#[cfg(off)] {item}")), None);
+        assert_eq!(left(&format!("{item} {GONE}")), None);
+    }
+}
+
+#[test]
+fn brackets_have_to_match() {
+    for table in [
+        "[1, 2, 3, 4, 5, 6, 7)",
+        "[[1], [2], [3], [4), [5], [6], [7]]",
+        "[(1), (2), (3), (4], (5), (6), (7)]",
+        "[[1], [2], [3], [4, [5], [6], [7]]",
+        "[[1], [2], [3], 4], [5], [6], [7]]",
+    ] {
+        assert_eq!(left(&format!("#[cfg(off)] const T: R = {table};")), None);
+    }
+
+    // A body isn't parsed, so only its brackets are counted.
+    let body = "#[cfg(off)] fn f() { g([[1], [2], [3], [4, [5], [6], [7]]) } struct S;";
+    assert_eq!(left(body), None);
+}
+
+#[test]
+fn a_table_goes_with_its_item() {
+    let rows = "1, 2, 3, 4, 5, 6, 7";
+    for item in [
+        format!("#[cfg(off)] const T: R = [{rows}];"),
+        format!("#[cfg(off)] fn f() {{ g({rows}) }}"),
+        format!("#[cfg(off)] m! {{ {rows} }}"),
+        format!("#[cfg(off)] #[mark({rows})] struct G;"),
+        format!("#[mark({rows})] mod m {{ #![cfg(off)] const T: R = [{rows}]; }}"),
+    ] {
+        let text = format!("const A: R = [{rows}]; {item} const B: R = [{rows},];");
+        let expected = format!("const A: R = [{rows}]; const B: R = [{rows},];");
+        assert_eq!(left(&text), Some(expected));
+    }
+}
+
+#[test]
+fn a_table_is_found_after_edits_before_it() {
+    let table = "const gen: R = [(100), (200), (300), (400), (500), (600)];";
+    let text = format!(
+        "#[allow(1, 2, 3, 4, 5, 6, 7)] #[cfg_attr(unix, a, b)] struct S; {table} {GONE} {table}"
+    );
+    let expected = format!("#[ a ]#[b ] struct S; {table} {table}");
+    assert_eq!(left(&text), Some(expected));
+}

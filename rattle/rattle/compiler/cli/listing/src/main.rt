@@ -1,0 +1,124 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! `bootstrap`'s steps, and three for rechecking a verdict. `bootstrap/recheck/listing.sh` builds it with antt.
+//!
+//!     listing mir .. < SOURCES > MIR
+//!     listing file|terms CRATES < MIR
+//!
+//! The first is `verified`'s own. The others cut a file of MIR down to the items that a verdict lists, and
+//! write that as a file or as antt's terms. Each line of CRATES has the ids of one crate's items, in order.
+
+#![targets("x86_64-linux")]
+
+mod front;
+mod options;
+mod terms;
+
+use base::IdVec;
+use cli::arguments::Arguments;
+use cli::mir_file::MirFile;
+use codegen::{Named, Unit};
+use options::Options;
+use pool::Pool;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::process::ExitCode;
+
+#[unconfined]
+fn main() -> ExitCode {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    cli::finish(run(&words))
+}
+
+#[unconfined]
+fn run(words: &[String]) -> Result<(), String> {
+    let output = match words.first().map_or("", |it| it.as_str()) {
+        "mir" => mir()?,
+        "file" | "terms" => cut(words)?,
+        _ => {
+            let arguments = Arguments::parse(words)?;
+            cli::disk::remove_old_output(arguments.output)?;
+            return cli::compile(&arguments, &Pool::new(arguments.threads.unwrap_or(1)));
+        }
+    };
+    match std::io::stdout().write_all(output.as_slice()) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(String::from("error: can't write the output")),
+    }
+}
+
+#[unconfined]
+fn read_input() -> Result<Vec<u8>, String> {
+    let mut input = Vec::new();
+    match std::io::stdin().read_to_end(&mut input) {
+        Ok(_) => Ok(input),
+        Err(_) => Err(String::from("error: can't read the input")),
+    }
+}
+
+#[unconfined]
+fn mir() -> Result<Vec<u8>, String> {
+    let Some(options) = Options::parse(std::env::args()) else {
+        return Err(String::from(options::USAGE));
+    };
+    front::run(
+        &options,
+        read_input()?.as_slice(),
+        &Pool::new(options.threads),
+    )
+}
+
+#[unconfined]
+fn cut(words: &[String]) -> Result<Vec<u8>, String> {
+    let (Some(form), Some(path)) = (words.get(0), words.get(1)) else {
+        return Err(String::from("error: expected a list of crates"));
+    };
+    let Ok(wanted) = std::fs::read_to_string(path.as_str()) else {
+        return Err(format!("error: can't read {path}"));
+    };
+    let input = read_input()?;
+    let Ok(file) = encoding::from_bytes::<MirFile>(input.as_slice()) else {
+        return Err(String::from("error: the input isn't a file of MIR"));
+    };
+
+    let ((settings, (crates, hints)), steps) = file;
+    let chosen = choose(crates.as_slice(), wanted.as_str())?;
+    if form.as_str() == "terms" {
+        return Ok(terms::of_crates(chosen.as_slice()).into_bytes());
+    }
+    let cut: MirFile = ((settings, (IdVec::from_vec(chosen), hints)), steps);
+    Ok(encoding::to_bytes(&cut))
+}
+
+fn choose(crates: &[Unit], wanted: &str) -> Result<Vec<Unit>, String> {
+    let (mut functions, mut declarations) = (BTreeMap::new(), BTreeMap::new());
+    for unit in crates {
+        for it in unit.functions() {
+            functions.insert(it.id().to_bits(), it);
+        }
+        for it in unit.declarations() {
+            declarations.insert(it.id().to_bits(), it);
+        }
+    }
+
+    let mut chosen = Vec::new();
+    for line in wanted.lines() {
+        let (mut own_functions, mut own_declarations) = (Vec::new(), Vec::new());
+        for word in line.split_whitespace() {
+            let Ok(id) = word.parse::<u64>() else {
+                return Err(format!("error: `{word}` isn't an id"));
+            };
+            if let Some(it) = functions.get(&id) {
+                own_functions.push(Named::new(it.id(), it.name().clone(), it.item().clone()));
+            } else if let Some(it) = declarations.get(&id) {
+                own_declarations.push(Named::new(it.id(), it.name().clone(), it.item().clone()));
+            } else {
+                return Err(format!("error: the MIR has no item {id}"));
+            }
+        }
+        chosen.push(Unit::new(own_functions, own_declarations));
+    }
+    Ok(chosen)
+}

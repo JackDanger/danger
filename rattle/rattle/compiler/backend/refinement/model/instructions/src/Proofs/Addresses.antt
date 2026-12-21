@@ -1,0 +1,274 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for an operand in memory. Where a backend's `load` or `store` succeeds, the model's
+-- access is permitted and does the same.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleLemmas.Processor use Core, load, set_mem, store
+from RattleX86Execution.Accesses use IsLockable
+from RattleX86Execution.Environment use
+    CanFault, CanPage, Environment, HasBytes, Permits, Post, Wp, context_of, places_of
+from RattleX86Execution.Proofs.Accesses use Wp-load, Wp-locate, Wp-lockedRmw, Wp-store
+from RattleX86Execution.Proofs.Addresses use not-crossesLine, start_of_IsFlat
+from RattleX86Execution.Proofs.Places use Permits_of_allowed, load_bytes_fits
+from RattleX86Execution.Proofs.Representation use
+    Represents-set_mem, Represents_is_user, Represents_of_eq
+from RattleX86Execution.Proofs.Rules use Wp-Yields, Wp-bind, Wp-pure, Wp-shows, Wp_of_same_tree
+from RattleX86Execution.Proofs.Yields use Yields-bind, Yields-pure, Yields-regs, bind_of_Yields
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Execution.User use Yields
+from RattleX86Instructions.Operands use CanReach, IsAddress, StartsAt, SuitsLock, offset_of
+from RattleX86Words.Proofs.Sizes use Size-bytes_bounds
+from X86.Base.Address use Contents, Loc
+from X86.Base.Bits use Bits, ofNat, toNat
+from X86.Base.Size use Size, bits, bytes
+from X86.Init use Bool, false, refl, some, true, if◌then◌else◌, ◌≡◌
+from X86.Insn.ReadWrite use
+    RegMem-write, effectiveAddress, linearStart, loadThenStore, locateLocked, locateMem, modifyMem,
+    readMem
+use X86.Sem.Access
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, ◌>>=◌
+from X86.State.Regs use Regs
+from X86.State.Translation use AccessKind
+from X86.Syntax.Operand use Address, Lock, RegMem
+from std.Path use ◌∙◌
+
+-- ## Sizes
+
+mod _ where
+  unfolding bytes
+
+  pub IsLockable-Size-bytes : (size : Size) → IsLockable (bytes size)
+  IsLockable-Size-bytes Size.b8 = IsLockable.one
+  IsLockable-Size-bytes Size.b16 = IsLockable.two
+  IsLockable-Size-bytes Size.b32 = IsLockable.four
+  IsLockable-Size-bytes Size.b64 = IsLockable.eight
+
+IsLockable_bounds : {count : ℕ} → IsLockable count → 0 < count × count ≤ 16
+IsLockable_bounds IsLockable.sixteen = omega
+IsLockable_bounds _ = omega
+
+-- ## Finding the bytes
+
+pub Yields-effectiveAddress : {context : Sem.Env} {regs : Regs} (address : Address)
+    → Yields context regs (effectiveAddress address) (offset_of address regs)
+unfolding effectiveAddress offset_of
+Yields-effectiveAddress _ = Yields-bind Yields-regs (Yields-pure refl)
+
+pub Wp-effectiveAddress :
+    {env : Environment} {regs : Regs} {memory : Contents} (address : Address)
+    {Then : Post (Bits 64)}
+    → Then (offset_of address regs) regs memory
+    → Wp env (effectiveAddress address) regs memory Then
+Wp-effectiveAddress address = Wp-Yields (Yields-effectiveAddress address)
+
+-- The action gives these places and changes nothing.
+record Locates (env : Environment) (regs : Regs) (memory : Contents) (action : Sem Loc)
+    (places : Loc) : Type 1 where
+  out : (Then : Post Loc) → Then places regs memory → Wp env action regs memory Then
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} {action : Sem Loc} {places : Loc}
+    (locates : Locates env regs memory action places) where
+  Wp-Locates : {A : Type 0} {access : Loc → Sem A} {Then : Post A}
+      → Wp env (access places) regs memory Then
+      → Wp env (◌>>=◌ action access) regs memory Then
+  Wp-Locates rest = Wp-bind (locates.out _ rest)
+
+  -- Some processors translate again between the load and the store of an update.
+  Locates_again :
+      (again : Bool) → Locates env regs memory (if again then action else Sem.pure places) places
+  Locates_again true = locates
+  Locates_again false = record { out = λ _. Wp-pure places }
+
+mod _ {env : Environment} {regs : Regs} {address : Address} {kind : AccessKind} {first count : ℕ}
+    (reaches : CanReach env regs address kind first count) where
+  pub Wp-locateMem : {memory : Contents} {Then : Post Loc}
+      → CanPage env memory
+      → Then (places_of env first count) regs memory
+      → Wp env (locateMem address count kind) regs memory Then
+  unfolding locateMem
+  Wp-locateMem can_page rest =
+      Wp-bind (Wp-effectiveAddress address (Wp-locate reaches.out can_page rest))
+
+  -- Only an access that spans two cache lines has to lock the bus.
+  pub locateLocked_of_aligned : (context : Sem.Env)
+      → IsLockable count
+      → first % count ≡ 0
+      → locateLocked address count context regs
+        ≡ locateMem address count AccessKind.write context regs
+  unfolding locateLocked linearStart
+  locateLocked_of_aligned context is_lockable is_aligned =
+      let starts : Yields context regs (linearStart address) (offset_of address regs) =
+        Yields-bind Yields-regs (
+          Yields-bind (Yields-effectiveAddress address)
+            (Yields-pure (start_of_IsFlat reaches.out.is_user reaches.out.is_flat _))) in
+      bind_of_Yields starts _ ∙ rw (reaches.out.is_at, not-crossesLine is_lockable first is_aligned)
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} where
+  -- ## What a backend's access shows
+
+  mod _ (represents : Represents view env core pc regs memory) where
+    pub Represents-load : {value : ℕ} (count first : ℕ)
+        → load core count first ≡ some value
+        → Permits env AccessKind.read first count × (load_bytes core.mem count first ≡ value)
+    Represents-load count first loads =
+        (Permits_of_allowed env _ first count (rw (← represents.perm) (grind_qf only loads)),
+          grind_qf only loads)
+
+    pub Represents-load_fits :
+        {value : ℕ} (count first : ℕ) → load core count first ≡ some value → value < 256 ^ count
+    Represents-load_fits count first loads =
+        let (permitted, has_value) = Represents-load count first loads in
+        rw (← has_value) (load_bytes_fits permitted represents.mem)
+
+    pub Represents-store : {after : Core view.isa} (count first value : ℕ)
+        → store core count first value ≡ some after
+        → Permits env AccessKind.write first count
+          × (set_mem core (store_bytes core.mem count first value) ≡ after)
+    Represents-store count first _ stores =
+        (Permits_of_allowed env _ first count (rw (← represents.perm) (grind_qf only stores)),
+          grind_qf only stores)
+
+    pub Represents-IsAddress : {ours : view.isa.Address} {address : Address}
+        → IsAddress view.isa ours address
+        → StartsAt regs address (view.isa.address core.gpr ours)
+    Represents-IsAddress is_address = record {
+      is_flat = is_address.is_flat;
+      is_at = is_address.offset regs core.gpr represents.gpr;
+    }
+
+    pub Represents-CanReach : {address : Address} {kind : AccessKind} {first count : ℕ}
+        → StartsAt regs address first
+        → Permits env kind first count
+        → 0 < count × count ≤ 4096
+        → CanReach env regs address kind first count
+    Represents-CanReach starts permitted bounds = record {
+      out = assumption (Represents_is_user represents);
+    }
+
+    -- ## The three steps of an access: locating, loading and storing
+
+    mod _ {address : Address} {first count : ℕ} (can_fault : CanFault env memory)
+        (starts : StartsAt regs address first) where
+      Locates-locateMem : {kind : AccessKind}
+          → Permits env kind first count
+          → 0 < count × count ≤ 4096
+          → Locates env regs memory (locateMem address count kind) (places_of env first count)
+      Locates-locateMem permitted bounds = record {
+        out = λ _. Wp-locateMem (Represents-CanReach starts permitted bounds) can_fault.can_page;
+      }
+
+      Locates-locateLocked :
+          Permits env AccessKind.write first count
+          → IsLockable count
+          → first % count ≡ 0
+          → Locates env regs memory (locateLocked address count) (places_of env first count)
+      Locates-locateLocked permitted is_lockable is_aligned =
+          let reaches =
+            Represents-CanReach starts permitted (omega (IsLockable_bounds is_lockable)) in
+          let as_usual = locateLocked_of_aligned reaches (context_of env) is_lockable is_aligned in
+          record {
+            out = λ _ rest. Wp_of_same_tree as_usual (Wp-locateMem reaches can_fault.can_page rest);
+          }
+
+    mod _ (count start : ℕ) {width : ℕ} where
+      Wp-load_of_core : {value : ℕ} {Then : Post (Bits width)}
+          → load core count start ≡ some value
+          → Then (ofNat width value) regs memory
+          → Wp env (Access.load width (places_of env start count)) regs memory Then
+      Wp-load_of_core loads rest =
+          let (permitted, has_value) = Represents-load count start loads in
+          Wp-load represents.mem permitted (rw has_value rest)
+
+      Represents_after_store : {after : Core view.isa} {new : Contents} (value : Bits width)
+          → store core count start (toNat value) ≡ some after
+          → HasBytes env (store_bytes core.mem count start (toNat value)) new
+          → Represents view env after pc regs new
+      Represents_after_store _ stores has_bytes =
+          Represents_of_eq (Represents-store count start _ stores).1
+            (Represents-set_mem represents has_bytes)
+
+      Wp-store_of_core : {after : Core view.isa} {Then : Post Unit} (value : Bits width)
+          → store core count start (toNat value) ≡ some after
+          → ((new : Contents) → Represents view env after pc regs new → Then tt regs new)
+          → Wp env (Access.store (places_of env start count) value) regs memory Then
+      Wp-store_of_core value stores rest =
+          Wp-store represents.mem value (Represents-store count start _ stores).0
+            λ new stored. rest new (Represents_after_store value stores stored)
+
+  -- ## Whole accesses
+
+  mod _ {address : Address} {first count : ℕ} where
+    pub Wp-readMem : (size : Size) {value : ℕ} {Then : Post (Bits (bits size))}
+        → Represents view env core pc regs memory
+        → CanFault env memory
+        → StartsAt regs address first
+        → bytes size ≡ count
+        → load core count first ≡ some value
+        → Then (ofNat (bits size) value) regs memory
+        → Wp env (readMem size address) regs memory Then
+    unfolding readMem
+    Wp-readMem size represents can_fault starts has_count loads rest =
+        let locates =
+          Locates-locateMem represents can_fault starts (Represents-load represents count _ loads).0
+            (omega (Size-bytes_bounds size)) in
+        rw has_count (Wp-Locates locates (Wp-load_of_core represents count _ loads rest))
+
+    pub Wp-writeMem : (size : Size) {after : Core view.isa} {Then : Post Unit}
+        → Represents view env core pc regs memory
+        → CanFault env memory
+        → StartsAt regs address first
+        → bytes size ≡ count
+        → (value : Bits (bits size)) → store core count first (toNat value) ≡ some after
+        → ((new : Contents) → Represents view env after pc regs new → Then tt regs new)
+        → Wp env (RegMem-write (RegMem.mem address) value) regs memory Then
+    unfolding RegMem-write
+    Wp-writeMem size represents can_fault starts has_count value stores rest =
+        let locates =
+          Locates-locateMem represents can_fault starts
+            (Represents-store represents count _ _ stores).0 (omega (Size-bytes_bounds size)) in
+        rw has_count (Wp-Locates locates (Wp-store_of_core represents count _ value stores rest))
+
+    -- With or without a lock, an update is a load and then a store.
+    pub Wp-modifyMem :
+        {width old : ℕ} {after : Core view.isa} {Then : Post (Bits width)} {lock : Lock}
+        → Represents view env core pc regs memory
+        → CanFault env memory
+        → StartsAt regs address first
+        → width / 8 ≡ count
+        → SuitsLock first count lock
+        → (update : Bits width → Bits width) → load core count first ≡ some old
+        → store core count first (toNat (update (ofNat width old))) ≡ some after
+        → ((new : Contents)
+            → Represents view env after pc regs new
+            → Then (ofNat width old) regs new)
+        → Wp env (modifyMem lock address update) regs memory Then
+    unfolding modifyMem loadThenStore
+    Wp-modifyMem represents can_fault starts has_count (SuitsLock.without_lock not_empty fits_page)
+          _ loads stores rest =
+        let (permitted, _) = Represents-store represents count _ _ stores in
+        let locates =
+          Locates-locateMem represents can_fault starts permitted (not_empty, fits_page) in
+        rw has_count (
+          Wp-Locates locates (
+            Wp-bind (
+              Wp-load_of_core represents count _ loads (
+                Wp-bind (
+                  Wp-shows _ λ again. Wp-Locates (Locates_again locates again) (
+                    Wp-bind (
+                      Wp-store_of_core represents count _ _ stores
+                        λ new stored. Wp-pure _ (rest new stored))))))))
+    Wp-modifyMem represents can_fault starts has_count (SuitsLock.with_lock is_lockable is_aligned)
+          update loads stores rest =
+        let (permitted, _) = Represents-store represents count _ _ stores in
+        let locates =
+          Locates-locateLocked represents can_fault starts permitted is_lockable is_aligned in
+        rw has_count (
+          Wp-Locates locates (
+            Wp-lockedRmw represents.mem update permitted is_lockable is_aligned (
+              rw (Represents-load represents count _ loads).1 λ new stored.
+                rest new (Represents_after_store represents count _ _ stores stored))))

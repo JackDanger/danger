@@ -1,0 +1,549 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A static has bytes, and the value that it denotes, wherever they are.
+
+mod Statics {𝓁} where
+from Prim.Native.Nat use zero, ℕ, ◌+◌, ◌^◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleContracts.Proofs.Loading {𝓁} use HaveAddresses, IsAddress, bytes_for, static_points
+from RattleContracts.Proofs.Program {𝓁} use both_true
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Expressions use pointer_to, scalar_value
+from RattleDenotation.Program use Program
+from RattleDescriptions.Crate {𝓁} use AnyStatic, StartsWith
+from RattleDescriptions.Linking.Constant {𝓁} use
+    AllDenote, Denotes, PointsToCode, PointsToTable, Witnesses, is_plain_scalar, scalar_with,
+    type_of_static, witnesses_of
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use has_overlaid_fields, layout_of
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, is_some, only_if, repeat, traverse
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, function_constant, i32, i64,
+    next_constant, no_constants, repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Target use PointerSize, Target, bits32, bits64, signed_word, unsigned_word
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, array_of, concrete_type, instance_of, lookup, same_type,
+    variants_of
+from RattleLanguage.Value use
+    Callee, Pointer, Value, Values, aggregate, from_bits, next_value, ptr, to_function, to_table,
+    to_values, width
+from RattleMachine.Statics use Placement, position_of, value_of_constant, values_of_constants
+from RattleMemory.Memory use pointer_into
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Values use
+    FieldValues, HasLayout, HasType, HasVariants, IsVariant, hides_niche, layout_for, non_null_type,
+    or_else, pointer_of, valid_range
+from RattleSep.Places.Typing use
+    aggregate_typed, array_variants, checks_as, has_layout_if, has_type_if, if_unrestricted,
+    layout_found, non_null_typed, same_type_equal, stored_with, the_variant
+from RattleSep.State.Initial {𝓁} use initial_bytes, static_bytes, static_from
+from RattleSep.Statements.Pointers {𝓁} use copies, copies_are, copies_typed
+from RattleSep.Statements.Scalars use of_size, space_at_least
+from RattleSep.Typing use HaveTypes, field_values
+from RattleSpecs.Ambient {𝓁} use fstatic
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Loading {𝓁} use context_with, terms_of
+from RattleSpecs.Proofs.SepAssertion {𝓁} use itself, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, update, ◌>>=◌, ◌>>◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub bound_in : {A B : Type 0} (o : Option A) (f : A → Option B) (b : B)
+    → bind o f ≡ some b
+    → (a : A) × (o ≡ some a) × (f a ≡ some b)
+bound_in (some a) _ _ e = (a, refl, e)
+bound_in none _ b e = absurd (none-ne-some b e)
+
+same_contents : {A : Type 0} {a b : A} → ◌≡◌ {A = Option A} (some a) (some b) → a ≡ b
+same_contents {a} e = ap (or_else a) e
+
+kept_if : {A : Type 0} (test : Bool) (a b : A) → only_if test a ≡ some b → (test ≡ true) × (a ≡ b)
+kept_if true _ _ e = (refl, same_contents e)
+kept_if false _ b e = absurd (none-ne-some b e)
+
+-- ---- The first value
+
+small_word : (size : PointerSize) (bits : ℕ)
+    → ltb bits (2 ^ width (unsigned_word (of_size size))) ≡ true
+    → pos bits ≡ from_bits (unsigned_word (of_size size)) bits
+small_word bits32 bits small = grind_qf
+small_word bits64 bits small = grind_qf
+
+signed_word_is : (size : PointerSize) (bits : ℕ) (is_small : Bool)
+    → let u = signed_word (of_size size) in
+      ltb bits (2 ^ 31) ≡ is_small
+      → (is_small || leb (2 ^ 32) bits) ≡ true
+      → ltb bits (2 ^ width u) ≡ true
+      → cond is_small (Value.int u (pos bits)) (Value.int i64 (from_bits i64 bits))
+        ≡ Value.int u (from_bits u bits)
+signed_word_is bits32 bits true e _ _ =
+    ap (Value.int i32) {x = pos bits} {y = from_bits i32 bits} grind_qf
+signed_word_is bits64 bits true e _ _ =
+    ap (Value.int i64) {x = pos bits} {y = from_bits i64 bits} grind_qf
+signed_word_is bits32 _ false _ large small = absurd grind_qf
+signed_word_is bits64 _ false _ _ _ = refl
+
+mod _ (C : Context) (bits : ℕ) (v : Value) where
+  unfiltered : (ty known : Ty)
+      → bind (constant_value known bits) (λ w. only_if (has_type C w ty) w) ≡ some v
+      → constant_value known bits ≡ some v
+  unfiltered ty known e =
+      let w = bound_in (constant_value known bits) (λ w. only_if (has_type C w ty) w) v e in
+      w.1 ∙ ap some (kept_if (has_type C w.0 ty) w.0 v w.2).1
+
+  scalar_denotes : (ty : Ty)
+      → scalar_value C ty bits ≡ some v
+      → is_plain_scalar ty bits ≡ true
+      → scalar_with C.declarations.target ty bits ≡ v
+  scalar_denotes (Ty.array _ _) _ clash = absurd (cc only clash)
+  scalar_denotes (Ty.simd _ _) _ clash = absurd (cc only clash)
+  scalar_denotes (Ty.named _) _ clash = absurd (cc only clash)
+  scalar_denotes (Ty.maybe_uninit _) _ clash = absurd (cc only clash)
+  scalar_denotes (Ty.generic _) _ clash = absurd (cc only clash)
+  scalar_denotes Ty.usize e _ =
+      let u = unsigned_word C.declarations.target in
+      let it =
+        kept_if (ltb bits (2 ^ width u)) (Value.int u (from_bits u bits)) v
+          (unfiltered Ty.usize (Ty.int u) e) in
+      ap (Value.int u) (small_word C.declarations.target.pointer_size bits it.0) ∙ it.1
+  scalar_denotes Ty.isize e is_plain =
+      let u = signed_word C.declarations.target in
+      let it =
+        kept_if (ltb bits (2 ^ width u)) (Value.int u (from_bits u bits)) v
+          (unfiltered Ty.isize (Ty.int u) e) in
+      signed_word_is C.declarations.target.pointer_size bits (ltb bits (2 ^ 31)) refl is_plain it.0
+      ∙ it.1
+  scalar_denotes ty e _ = ap (or_else Value.unit) (unfiltered ty ty e)
+
+mod _ (P : Program) (placement : Placement P.declarations.target) (own : StaticId) (C : Context)
+    (placed : StaticId → Option Pointer)
+    (are_placed : (id : StaticId) → placed id ≡ static_from P placement 0 P.statics id) where
+  code_denotes : (id : ℕ) (found : Option (List Concrete)) (v : Value)
+      → bind found
+          (λ all.
+            let f : Callee = record { id = id; generic_args = all } in
+            some (pointer_to (λ origin. to_function origin f) (placement.of_function own f).0))
+        ≡ some v
+      → PointsToCode id found v
+  code_denotes id (some all) v e =
+      let f : Callee = record { id = id; generic_args = all } in
+      let address = (placement.of_function own f).0 + 1 in
+      let is_origin : eqb address address ≡ true = grind_qf in
+      subst (PointsToCode id (some all)) (same_contents e) λ i. only_if (is_origin i) f
+  code_denotes _ none _ _ = tt
+
+  table_denotes : (found : Option Concrete) (v : Value)
+      → bind found
+          (λ w. some (pointer_to (λ origin. to_table origin w) (placement.of_table own w).0))
+        ≡ some v
+      → PointsToTable found v
+  table_denotes (some w) v e =
+      let address = (placement.of_table own w).0 + 1 in
+      let is_origin : eqb address address ≡ true = grind_qf in
+      subst (PointsToTable (some w)) (same_contents e) λ i. only_if (is_origin i) w
+  table_denotes none _ _ = tt
+
+  abbrev IsDenoted : Constant → Value → Type 0
+  IsDenoted = Denotes C.declarations.target placed (lookup C.environment)
+
+  abbrev AreDenoted : Constants → Values → Type 0
+  AreDenoted = AllDenote C.declarations.target placed (lookup C.environment)
+
+  mutual
+    denotes : (k : Constant) (v : Value)
+        → value_of_constant P placement own C k ≡ some v
+        → IsDenoted k v
+    denotes (scalar_constant ty bits) v e = scalar_denotes C bits v ty e
+    denotes (aggregate_constant ty n ks) v e =
+        let values = values_of_constants P placement own C ks in
+        let c = bound_in (concrete C ty) (λ c. bind values λ w. some (aggregate c n w)) v e in
+        let w = bound_in values (λ w. some (aggregate c.0 n w)) v c.2 in
+        subst (IsDenoted (aggregate_constant ty n ks))
+          (same_contents w.2) (refl, all_denote ks w.0 w.1)
+    denotes (repeat_constant ty count k) v e =
+        let element = value_of_constant P placement own C k in
+        let array =
+          λ (c : Concrete) (w : Value). some (aggregate c 0 (to_values (repeat count w))) in
+        let c = bound_in (concrete C ty) (λ c. bind element (array c)) v e in
+        let w = bound_in element (array c.0) v c.2 in
+        subst (IsDenoted (repeat_constant ty count k))
+          (same_contents w.2) (w.0, refl, denotes k w.0 w.1)
+    denotes (static_constant id zero) v e =
+        let into = λ (n : ℕ). pointer_into n (placement.of_static id + 0) in
+        let n = bound_in (position_of id P.statics) (λ n. some (ptr (into n))) v e in
+        let same_block : n.0 + 0 ≡ n.0 = omega in
+        let no_offset : placement.of_static id ≡ placement.of_static id + 0 = omega in
+        are_placed id
+        ∙ ap (λ o. bind o λ m. some (pointer_into (m + 0) (placement.of_static id))) n.1
+        ∙ (λ i. some (pointer_into (same_block i) (no_offset i)))
+        ∙ ap (λ w. some (pointer_of w)) (same_contents n.2)
+    denotes (function_constant id terms) v e =
+        code_denotes id (traverse (lookup C.environment) terms) v e
+    denotes (table_constant term) v e = table_denotes (lookup C.environment term) v e
+    denotes _ _ _ = tt
+
+    all_denote : (ks : Constants) (values : Values)
+        → values_of_constants P placement own C ks ≡ some values
+        → AreDenoted ks values
+    all_denote no_constants _ e = same_contents e
+    all_denote (next_constant k ks) values e =
+        let others = values_of_constants P placement own C ks in
+        let v =
+          bound_in (value_of_constant P placement own C k)
+            (λ v. bind others λ w. some (next_value v w)) values e in
+        let w = bound_in others (λ w. some (next_value v.0 w)) values v.2 in
+        subst (AreDenoted (next_constant k ks)) (same_contents w.2)
+          (refl, denotes k v.0 v.1, all_denote ks w.0 w.1)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (P : Program) (placement : Placement P.declarations.target)
+    (same_types : P.declarations ≡ S.declarations) where
+  pub starts_as_denoted : (s : AnyStatic)
+      → StartsWith s none
+      → static_bytes P placement s.mir
+        ⇛ mean (fstatic s.mir.id (s.type S.declarations.target) s.model)
+  starts_as_denoted s starts = by do
+    begin [ "bytes" ]
+    it ← obtain "bytes" itself
+    are_placed ← obtain "bytes" itself
+    let C = context_with P placement it.environment
+    let evaluated = λ (e : Environment).
+        value_of_constant P placement s.mir.id (context_with P placement e) s.mir.initial
+    let c = bound_in (concrete C s.mir.type) (layout_of P.declarations) it.layout it.laid_out
+    let v =
+        bound_in (evaluated it.environment) (it.layout.encode (placement.of_nans s.mir.id)) it.bytes
+          it.encoded
+    let typed_by = λ (e : Environment). concrete_type P.declarations.target e s.mir.type
+    let paired = λ (a : Option Concrete) (b : Option Value).
+        bind {B = Concrete × Value} a λ d. bind b λ w. some (d, w)
+    let denoted = λ (target : Target) (E : Witnesses).
+        Denotes target S.machine.static_pointer E s.mir.initial v.0
+    let same_terms : witnesses_of P.declarations s.mir ≡ lookup it.environment =
+        λ i term. bind (it.terms i) λ e. lookup e term
+    p ← obtain "bytes" (
+        choosing _ it (give are_placed)
+        ⨾ static_points {c = c.0} {v = v.0} P placement s.mir same_types (
+            ap (λ o. bind o λ e. paired (typed_by e) (evaluated e)) it.terms ∙ λ i.
+            paired (c.1 i) (v.1 i)))
+    update [ "bytes" ] [ "static" ] (
+        starts c.0 v.0
+          (ap (λ D. type_of_static D s.mir) (sym same_types)
+            ∙ ap (λ o. bind o typed_by) it.terms
+            ∙ c.1)
+          (subst (λ (D : Declarations). denoted D.target (witnesses_of D s.mir)) same_types (
+            subst (denoted P.declarations.target) (sym same_terms)
+              (denotes P placement s.mir.id C S.machine.static_pointer are_placed.1 s.mir.initial
+                v.0 v.1)))
+          p)
+    finish [ "static" ] itself
+
+-- ---- Its bytes
+
+abbrev pub is_there_with : {A : Type 0} → Option A → (A → Bool) → Bool
+is_there_with (some a) test = test a
+is_there_with none _ = false
+
+pub there_with : {A : Type 0} (o : Option A) (test : A → Bool)
+    → is_there_with o test ≡ true
+    → (a : A) × (o ≡ some a) × (test a ≡ true)
+there_with (some a) _ e = (a, refl, e)
+there_with none _ e = absurd (cc only e)
+
+-- Encoding an address reads it, and encoding a repeat takes a step for each element. So a constant
+-- that has either is checked by its types.
+abbrev mutual
+  pub goes_by_type : Constant → Bool
+  goes_by_type (static_constant _ _) = true
+  goes_by_type (function_constant _ _) = true
+  goes_by_type (table_constant _) = true
+  goes_by_type (repeat_constant _ _ _) = true
+  goes_by_type (aggregate_constant _ _ ks) = any_goes_by_type ks
+  goes_by_type _ = false
+
+  pub any_goes_by_type : Constants → Bool
+  any_goes_by_type no_constants = false
+  any_goes_by_type (next_constant k ks) = goes_by_type k || any_goes_by_type ks
+
+abbrev pub declared_range : Declarations → Concrete → Option (ℕ × ℕ)
+declared_range D (instance_of id _) = elim (D.types id) [ some it ↦ it.repr.valid | none ↦ none ]
+declared_range _ _ = none
+
+is_declared_range : (D : Declarations) (c : Concrete) → valid_range ⦃D = D⦄ c ≡ declared_range D c
+unfolding valid_range
+is_declared_range _ (instance_of _ _) = refl
+is_declared_range _ _ = refl
+
+abbrev pub plain_fields : Declarations → Concrete → ℕ → Option (List Concrete)
+plain_fields D c n =
+    cond (has_overlaid_fields D c) none (
+      bind (layout_of D c)
+        λ _. bind (if_unrestricted ⦃D = D⦄ (declared_range D c) (variants_of D c))
+          λ a. get_elem? a n)
+
+when_unrestricted : {A : Type 0} (D : Declarations) (r : Option (ℕ × ℕ)) (o : Option A) (a : A)
+    → if_unrestricted ⦃D = D⦄ r o ≡ some a
+    → (r ≡ none) × (o ≡ some a)
+when_unrestricted _ none _ _ e = (refl, e)
+when_unrestricted _ (some _) _ a e = absurd (none-ne-some a e)
+
+when_flat : {A : Type 0} (b : Bool) (o : Option A) (a : A)
+    → cond b none o ≡ some a
+    → (b ≡ false) × (o ≡ some a)
+when_flat false _ _ e = (refl, e)
+when_flat true _ a e = absurd (none-ne-some a e)
+
+has_plain_fields : (D : Declarations) (c : Concrete) (n : ℕ) (types : List Concrete)
+    → plain_fields D c n ≡ some types
+    → HasLayout ⦃D = D⦄ c
+      × IsVariant ⦃D = D⦄ c (hides_niche ⦃D = D⦄ c) n types
+      × (has_overlaid_fields D c ≡ false)
+has_plain_fields D c n types e =
+    let offered = if_unrestricted ⦃D = D⦄ (declared_range D c) (variants_of D c) in
+    let flat =
+      when_flat (has_overlaid_fields D c)
+        (bind (layout_of D c) λ _. bind offered λ a. get_elem? a n) types e in
+    let l = bound_in (layout_of D c) (λ _. bind offered λ a. get_elem? a n) types flat.1 in
+    let a = bound_in offered (λ a. get_elem? a n) types l.2 in
+    let it = when_unrestricted D (declared_range D c) (variants_of D c) a.0 a.1 in
+    let has : HasVariants ⦃D = D⦄ c (hides_niche ⦃D = D⦄ c) a.0 = record {
+      variants_are = it.1;
+      hides_is = refl;
+      unrestricted = is_declared_range D c ∙ it.0;
+    } in
+    (has_layout_if ⦃D = D⦄ c l.0 l.1, the_variant ⦃D = D⦄ has n a.2, flat.0)
+
+abbrev pub element_type : Declarations → Concrete → (count : ℕ) → Option Concrete
+element_type D (array_of element n) count =
+    bind (layout_of D (array_of element n)) λ _. only_if (eqb n count) element
+element_type _ _ _ = none
+
+copies_fill : (D : Declarations) (c : Concrete) (count : ℕ) (element : Concrete) (v : Value)
+    → element_type D c count ≡ some element
+    → HasType ⦃D = D⦄ element v
+    → HasType ⦃D = D⦄ c (aggregate c 0 (to_values (repeat count v)))
+copies_fill D (array_of each n) count element v e typed =
+    let c = array_of each n in
+    let l = bound_in (layout_of D c) (λ _. only_if (eqb n count) each) element e in
+    let it = kept_if (eqb n count) each element l.2 in
+    let same_count : n ≡ count = grind only it.0 in
+    subst (λ values. HasType ⦃D = D⦄ c (aggregate c 0 values))
+      (sym (copies_are each n v) ∙ ap (λ m. to_values (repeat m v)) same_count)
+      (aggregate_typed ⦃D = D⦄ (has_layout_if ⦃D = D⦄ c l.0 l.1)
+        (the_variant ⦃D = D⦄ (array_variants ⦃D = D⦄ each n) 0 refl) refl (copies each n v)
+        (copies_typed ⦃D = D⦄ each n v (subst (λ d. HasType ⦃D = D⦄ d v) (sym it.1) typed)))
+copies_fill _ _ _ element _ e _ = absurd (none-ne-some element e)
+
+mod _ (P : Program) (placement : Placement P.declarations.target) (is_static : StaticId → Bool)
+    (inside : StaticId) (C : Context) where
+  abbrev pub encodes_as : Concrete → Constant → Bool
+  encodes_as c k =
+      is_there_with (value_of_constant P placement inside C k) (checks_as ⦃D = P.declarations⦄ c)
+
+  abbrev mutual
+    pub constant_is : Concrete → Constant → Bool
+    constant_is c (aggregate_constant ty n ks) =
+        cond (any_goes_by_type ks)
+          (is_there_with (concrete C ty) (λ own. same_type own c)
+            && is_there_with (plain_fields P.declarations c n) λ types. constants_are types ks)
+          (encodes_as c (aggregate_constant ty n ks))
+    constant_is c (repeat_constant ty count k) =
+        is_there_with (concrete C ty) (λ own. same_type own c)
+        && is_there_with (element_type P.declarations c count) λ element. constant_is element k
+    constant_is c (static_constant id zero) = same_type non_null_type c && is_static id
+    constant_is c (function_constant _ terms) =
+        same_type non_null_type c && is_there_with (traverse (lookup C.environment) terms) λ _. true
+    constant_is c (table_constant term) =
+        same_type non_null_type c && is_there_with (lookup C.environment term) λ _. true
+    constant_is c k = encodes_as c k
+
+    pub constants_are : List Concrete → Constants → Bool
+    constants_are [] no_constants = true
+    constants_are (c ∷ types) (next_constant k ks) = constant_is c k && constants_are types ks
+    constants_are _ _ = false
+
+abbrev pub has_static : Program → StaticId → Bool
+has_static P id = is_there_with (position_of id P.statics) λ _. true
+
+mod _ (P : Program) (placement : Placement P.declarations.target) where
+  abbrev pub is_typed_among : (is_static : StaticId → Bool) → Static → Bool
+  is_typed_among is_static s = is_there_with (terms_of P placement s) λ e.
+      let C = context_with P placement e in
+      is_there_with (concrete C s.type) λ c. constant_is P placement is_static s.id C c s.initial
+
+  abbrev pub is_typed_static : Static → Bool
+  is_typed_static = is_typed_among (has_static P)
+
+  abbrev pub has_bytes : Static → Bool
+  has_bytes s =
+      is_some (bind (terms_of P placement s) (bytes_for P placement (initial_bytes P placement) s))
+
+  address_at : (id n : ℕ) (items : List Static)
+      → HaveAddresses P placement items
+      → position_of id items ≡ some n
+      → IsAddress P.declarations.target (placement.of_static id)
+  address_at _ n [] _ = λ e. absurd (none-ne-some n e)
+  address_at id n (s ∷ others) addresses =
+      let after : ℕ → Option ℕ = λ m. some (m + 1) in
+      (elim (eqb s.id id)
+          as (λ b.
+            eqb s.id id ≡ b
+            → cond b (some 0) (bind (position_of id others) after) ≡ some n
+            → IsAddress P.declarations.target (placement.of_static id)) [
+              | true ↦ λ is_it _.
+                  subst (λ m. IsAddress P.declarations.target (placement.of_static m)) {x = s.id}
+                    {y = id} (grind only is_it) addresses.0
+              | false ↦ λ _ e.
+                  let m = bound_in (position_of id others) after n e in
+                  address_at id m.0 others addresses.1 m.1
+            ])
+        refl
+
+  mod _ (addresses : HaveAddresses P placement P.statics) where
+    mod _ (own : StaticId) (C : Context) where
+      abbrev IsTyped : Constant → Concrete → Type 0
+      IsTyped k c =
+          (v : Value) × (value_of_constant P placement own C k ≡ some v)
+          × HasType ⦃D = P.declarations⦄ c v
+
+      encoded_typed : (k : Constant) (c : Concrete)
+          → encodes_as P placement (has_static P) own C c k ≡ true
+          → IsTyped k c
+      encoded_typed k c e =
+          let v =
+            there_with (value_of_constant P placement own C k) (checks_as ⦃D = P.declarations⦄ c)
+              e in
+          (v.0, v.1, has_type_if ⦃D = P.declarations⦄ c v.0 v.2)
+
+      is_type : (ty : Ty) (c : Concrete)
+          → is_there_with (concrete C ty) (λ d. same_type d c) ≡ true
+          → concrete C ty ≡ some c
+      is_type ty c e =
+          let d = there_with (concrete C ty) (λ d. same_type d c) e in
+          d.1 ∙ ap some (same_type_equal d.0 c d.2)
+
+      mutual
+        constant_typed : (k : Constant) (c : Concrete)
+            → constant_is P placement (has_static P) own C c k ≡ true
+            → IsTyped k c
+        constant_typed (aggregate_constant ty n ks) c e =
+            let D = P.declarations in
+            let k = aggregate_constant ty n ks in
+            let is_own = is_there_with (concrete C ty) λ d. same_type d c in
+            let are_own =
+              λ (types : List Concrete). constants_are P placement (has_static P) own C types ks in
+            let by_fields = is_there_with (plain_fields D c n) are_own in
+            (elim (any_goes_by_type ks)
+                as (λ b.
+                  cond b (is_own && by_fields) (encodes_as P placement (has_static P) own C c k)
+                    ≡ true
+                  → IsTyped k c) [
+                    | true ↦ λ both.
+                        let each = both_true is_own by_fields both in
+                        let types = there_with (plain_fields D c n) are_own each.1 in
+                        let it = has_plain_fields D c n types.0 types.1 in
+                        let w = constants_typed ks types.0 types.2 in
+                        (aggregate c n (field_values types.0 w.0),
+                          λ i.
+                            bind (is_type ty c each.0 i)
+                              λ a. bind (w.1 i) λ b. some (aggregate a n b),
+                          aggregate_typed ⦃D = D⦄ it.0 it.1 it.2 w.0 w.2)
+                    | false ↦ encoded_typed k c
+                  ])
+              e
+        constant_typed (repeat_constant ty count k) c e =
+            let found = element_type P.declarations c count in
+            let suits = λ (d : Concrete). constant_is P placement (has_static P) own C d k in
+            let each =
+              both_true (is_there_with (concrete C ty) λ d. same_type d c)
+                (is_there_with found suits) e in
+            let element = there_with found suits each.1 in
+            let w = constant_typed k element.0 element.2 in
+            (aggregate c 0 (to_values (repeat count w.0)),
+              λ i.
+                bind (is_type ty c each.0 i)
+                  λ a. bind (w.1 i) λ b. some (aggregate a 0 (to_values (repeat count b))),
+              copies_fill P.declarations c count element.0 w.0 element.1 w.2)
+        constant_typed (static_constant id zero) c e =
+            let each =
+              both_true (same_type non_null_type c)
+                (is_there_with (position_of id P.statics) λ _. true) e in
+            let n = there_with (position_of id P.statics) (λ _. true) each.1 in
+            let it = address_at id n.0 P.statics addresses n.1 in
+            let p = pointer_into n.0 (placement.of_static id + 0) in
+            (ptr p, λ i. bind (n.1 i) λ m. some (ptr (pointer_into m (placement.of_static id + 0))),
+              subst (λ d. HasType ⦃D = P.declarations⦄ d (ptr p))
+                (same_type_equal non_null_type c each.0)
+                (non_null_typed ⦃D = P.declarations⦄ p (omega only it.0) (omega only it.1)))
+        constant_typed (function_constant id terms) c e =
+            let found = traverse (lookup C.environment) terms in
+            let each = both_true (same_type non_null_type c) (is_there_with found λ _. true) e in
+            let all = there_with found (λ _. true) each.1 in
+            let at = λ (f : Callee).
+              pointer_to (λ origin. to_function origin f) (placement.of_function own f).0 in
+            let f : Callee = record { id = id; generic_args = all.0 } in
+            let n = placement.of_function own f in
+            (at f,
+              λ i. bind (all.1 i) λ given. some (at (record { id = id; generic_args = given })),
+              subst (λ d. HasType ⦃D = P.declarations⦄ d (at f))
+                (same_type_equal non_null_type c each.0)
+                (non_null_typed ⦃D = P.declarations⦄ (pointer_of (at f)) (omega only n.1)
+                  (omega only (n.1, space_at_least P.declarations.target))))
+        constant_typed (table_constant term) c e =
+            let found = lookup C.environment term in
+            let each = both_true (same_type non_null_type c) (is_there_with found λ _. true) e in
+            let w = there_with found (λ _. true) each.1 in
+            let at = λ (witness : Concrete).
+              pointer_to (λ origin. to_table origin witness) (placement.of_table own witness).0 in
+            let n = placement.of_table own w.0 in
+            (at w.0, λ i. bind (w.1 i) λ witness. some (at witness),
+              subst (λ d. HasType ⦃D = P.declarations⦄ d (at w.0))
+                (same_type_equal non_null_type c each.0)
+                (non_null_typed ⦃D = P.declarations⦄ (pointer_of (at w.0)) (omega only n.1)
+                  (omega only (n.1, space_at_least P.declarations.target))))
+        constant_typed k c e = encoded_typed k c e
+
+        constants_typed : (ks : Constants) (types : List Concrete)
+            → constants_are P placement (has_static P) own C types ks ≡ true
+            → (w : FieldValues types) × (values_of_constants P placement own C ks
+                ≡ some (field_values types w))
+              × HaveTypes ⦃D = P.declarations⦄ types w
+        constants_typed no_constants [] _ = (tt, refl, tt)
+        constants_typed (next_constant k ks) (c ∷ types) e =
+            let each =
+              both_true (constant_is P placement (has_static P) own C c k)
+                (constants_are P placement (has_static P) own C types ks) e in
+            let v = constant_typed k c each.0 in
+            let w = constants_typed ks types each.1 in
+            ((v.0, w.0), λ i. bind (v.1 i) λ a. bind (w.1 i) λ b. some (next_value a b), (v.2, w.2))
+        constants_typed _ _ e = absurd (cc only e)
+
+    pub typed_has_bytes : (s : Static) → is_typed_static s ≡ true → has_bytes s ≡ true
+    typed_has_bytes s is_typed =
+        let D = P.declarations in
+        let suits = λ (e : Environment) (c : Concrete).
+          constant_is P placement (has_static P) s.id (context_with P placement e) c s.initial in
+        let e =
+          there_with (terms_of P placement s)
+            (λ e. is_there_with (concrete (context_with P placement e) s.type) (suits e))
+            is_typed in
+        let C = context_with P placement e.0 in
+        let c = there_with (concrete C s.type) (suits e.0) e.2 in
+        let v = constant_typed s.id C s.initial c.0 c.2 in
+        let nans = placement.of_nans s.id in
+        let laid_out : type_layout C s.type ≡ some (layout_for ⦃D = D⦄ c.0) =
+          ap (λ o. bind o (layout_of D)) c.1 ∙ layout_found ⦃D = D⦄ v.2.has_layout in
+        ap (λ o. is_some (bind o (bytes_for P placement (initial_bytes P placement) s))) e.1
+        ∙ (λ i. is_some (bind (laid_out i) λ l. bind (bind (v.1 i) (l.encode nans)) some))
+        ∙ ap (λ (o : Option Bytes). is_some (bind o some)) (stored_with ⦃D = D⦄ nans v.2).encodes

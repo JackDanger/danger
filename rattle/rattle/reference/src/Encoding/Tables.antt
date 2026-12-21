@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Types and bounds as entries in the table of the item `owner`. A bound's entry is its witness.
+--
+-- An entry keeps only what decides a layout. So a pointer doesn't say what it points to, a closure
+-- is the tuple of its captures, and a generic struct's or enum's arguments are its fields' types.
+
+from Rattle.body.specs.Syntax use Callee, Rvalue, dyn_method, function, method, to_table
+from Rattle.body.specs.Types use
+    Arguments, Table, Term, array, dyn_table, impl, inferred, named, number, pointer, reference,
+    scalar, type_parameter
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use compare_numbers
+from RattleReference.Encoding.Numbering use
+    arrays, closures, dyn_parts, has_table, methods, never_type, objects, pointers, slots,
+    table_parts, tuples
+from RattleReference.Names.Items use Id, Item, Items, held_fuel, is_lang, is_trait, item
+from RattleReference.Names.Queries use bound_behind, contents_of, lang_bound, trait_of
+from RattleReference.Prelude use
+    Action, List, [], expect, false, find, for_each, get, get_or, invalid, is_empty, length, lift,
+    map, modify, nested, no_fuel, none, not, position, pure, require, skip, some, suc, take, true,
+    try_map, unwrap, without, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Traits use
+    Closure, ParamEnv, Witness, built_in, by_impl, given, holds, implied, normalize_fully,
+    requirements, subject, with_subject, witness
+from RattleReference.Types use
+    Bound, Ty, array_ty, closure_ty, coroutine_ty, from_parts, function_ty, head, implements,
+    inner_tuples, node, of_char, of_closure, of_coroutine, of_dyn, of_function, of_named, of_never,
+    of_number, of_parameter, of_pointer, of_projection, of_reference, of_scalar, of_trait, of_tuple,
+    parts, same, substitute, tuple_fields, unit
+
+abbrev pub empty_table : Items → (owner : Id) → Table
+empty_table items owner = record {
+  lifetimes = [];
+  parameters = map (λ _. type_parameter "") (slots items owner);
+  outlives = [];
+  terms = [];
+  in_mir = 0;
+}
+
+abbrev compare_terms : Discrete Term
+compare_terms = hlevel compare_numbers
+
+abbrev pub add : Term → Action Table ℕ
+add term = do
+  table ← get
+  elim (position (λ it. elim (compare_terms term it) [ yes _ ↦ true | no _ ↦ false ]) table.terms) [
+    | some index ↦ pure (length table.parameters + index)
+    | none ↦ do
+      modify λ _. record table { terms = table.terms ++ [ term ]; in_mir = table.in_mir + 1 }
+      pure (length table.parameters + length table.terms)
+  ]
+
+abbrev index_of : Ty → List Ty → Action Table ℕ
+index_of τ list = unwrap "a bound has no table" (position (same τ) list)
+
+abbrev sized_id : (family : Id) → List Ty → Id
+sized_id family list = nested family (length list)
+
+mod _ (env : ParamEnv) (owner : Id) where
+  abbrev items : Items
+  items = env.items
+
+  -- Typing couldn't tell which of these a closure meets.
+  abbrev check_markers : List Bound → Action Table Unit
+  check_markers bounds =
+      for_each (without (has_table items) bounds)
+        λ bound. do require (← lift (holds env bound)) "a bound doesn't hold"
+
+  abbrev passed_to : Id → (arguments : List Ty) → Action Table (List Ty)
+  passed_to id arguments = do
+    check_markers (map (substitute arguments) (item items id).generics.bounds)
+    pure (map (substitute arguments) (slots items id))
+
+  abbrev as_tuple : Ty → Action Table (List Ty)
+  as_tuple τ = elim (head τ) [
+    | of_tuple ↦ pure (parts τ)
+    | of_closure id ↦ do
+      pure
+          (← expect "a closure holds itself"
+            (find (λ (it : Closure). it.id == id) env.closures)).holds
+    | _ ↦ pure []
+  ]
+
+  -- The type that one of `BuiltIn`'s impls is for, and that impl's arguments.
+  abbrev built_in_impl : (trait : Item) (self : Ty) → Action Table (Id × List Ty)
+  built_in_impl trait self =
+      let drop = λ (τ : Ty). lang_bound items "drop" [ τ ] in
+      let drop_and_self : List Ty = [ drop self, self ] in
+      let as_mut = λ (inputs : Ty). lang_bound items "fn_mut" [ self, inputs ] in
+      let by_fields : Action Table (Id × List Ty) = (do
+        fields ← as_tuple self
+        pure (sized_id tuples fields, fields ++ map drop fields)) in
+      elim self [
+        | array_ty element count ↦ pure (arrays, [ element, count, drop element ])
+        | function_ty _ inputs output ↦
+            let fields = tuple_fields inputs in
+            pure (sized_id pointers fields, [ inputs, output ] ++ fields ++ inner_tuples inputs)
+        | coroutine_ty id _ enclosing ↦ do pure (id, (← passed_to id (from_parts enclosing)))
+        | closure_ty id inputs output _ ↦ do
+          borrows ← lift (holds env (as_mut inputs))
+          if is_lang "drop" trait then by_fields
+              else if is_lang "fn_once" trait && borrows
+              then pure (closures, [ inputs, output, as_mut inputs ] ++ drop_and_self)
+              else pure (id, slots items owner)
+        | node of_dyn _ ↦ invalid "a dyn doesn't implement its traits"
+        | _ ↦ by_fields
+      ]
+
+  mod _ (entry : Ty → Action Table ℕ) where
+    abbrev entries : List Ty → Action Table Arguments
+    entries list = do pure (record { lifetimes = []; terms = (← try_map list entry) })
+
+    abbrev part_of : Bound → Ty → Action Table ℕ
+    part_of bound wanted = do
+      add (Term.part (← entry bound) (← index_of wanted (table_parts items bound)))
+
+    abbrev witness_entry : Bound → Witness → Action Table ℕ
+    witness_entry _ (given index) =
+        index_of (get_or (item items owner).generics.bounds index unit) (slots items owner)
+    witness_entry _ (implied parent index) =
+        part_of parent (get_or (map (λ it. it.bound) (requirements items parent)) index unit)
+    witness_entry _ (by_impl id arguments) = do add (impl id (← passed_to id arguments >>= entries))
+    witness_entry bound built_in = do
+      let trait = trait_of items bound
+      (type, arguments) ← built_in_impl trait (subject bound)
+      add (impl (nested type trait.id) (← entries arguments))
+
+    abbrev normal_entry : Ty → Action Table ℕ
+    normal_entry (array_ty element count) = do add (array (← entry element) (← entry count))
+    normal_entry τ = elim (head τ) [
+      | of_parameter _ ↦ index_of τ (slots items owner)
+      | of_number n ↦ add (number n)
+      | of_scalar it ↦ add (scalar it)
+      | of_char ↦ add (scalar (Mir.int Mir.u32))
+      | of_reference access ↦ do add (reference inferred access (← entry unit))
+      | of_pointer is_mutable ↦ do add (pointer is_mutable (← entry unit))
+      | of_function _ ↦ add (scalar Mir.non_null)
+      | of_never ↦ do add (named never_type (← entries []))
+      | of_named id ↦
+          if is_lang "maybe_uninit" (item items id)
+          then (do add (Term.maybe_uninit (← entry (RattleReference.Types.part τ 0))))
+          else if is_lang "simd" (item items id) then (do add (named id (← entries (parts τ))))
+          else do
+            add (named id (← entries (if is_empty (parts τ) then [] else contents_of items τ)))
+      | of_coroutine id ↦ do add (named id (← passed_to id (skip 1 (parts τ)) >>= entries))
+      | of_projection _ ↦ part_of (bound_behind items τ) τ
+      | of_trait _ ↦ lift (witness env τ) >>= witness_entry τ
+      | _ ↦ as_tuple τ >>= elim [
+        | [] ↦ add (scalar Mir.unit)
+        | fields ↦ do add (named (sized_id tuples fields) (← entries fields))
+      ]
+    ]
+
+  abbrev entry_within : (depth : ℕ) → Ty → Action Table ℕ
+  entry_within zero _ = no_fuel
+  entry_within (suc depth) τ = lift (normalize_fully env τ) >>= normal_entry (entry_within depth)
+
+  abbrev pub entry : Ty → Action Table ℕ
+  entry = entry_within (held_fuel items)
+
+  abbrev pub callee : Id → (arguments : List Ty) → Action Table Callee
+  callee id arguments = do
+    passed ← passed_to id arguments
+    let parent = item items (item items id).parent
+    if not (is_trait parent) || (item items id).is_final
+        then (do pure (function id (← entries entry passed)))
+        else do
+          let bound = implements parent.id (take (length parent.generics.parameters) arguments)
+          index ← unwrap "not a method" (position (λ it. it.id == id) (methods items parent.id))
+          own ← entries entry (skip (length (slots items parent.id)) passed)
+          elim (head (subject bound)) [
+            | of_dyn ↦ do
+              in_part ← lift (dyn_parts items (subject bound) (subject bound)) >>= index_of bound
+              pure (dyn_method (some in_part) parent.id index own)
+            | _ ↦ do pure (method (← entry bound) parent.id index own)
+          ]
+
+  abbrev pub table_for : (hidden object : Ty) → Action Table Rvalue
+  table_for hidden object = do
+    check_markers (map (with_subject hidden) (parts object))
+    wanted ← lift (dyn_parts items hidden object)
+    witnesses ← try_map (skip 1 wanted) entry
+    pure (to_table (← add (dyn_table (sized_id objects wanted) (← entry hidden) witnesses)) [])
+
+-- How a typed body names its types, its callees and its tables.
+pub record Encoder : Type 0 where
+  pub entry : ParamEnv → (owner : Id) → Ty → Action Table ℕ
+  pub callee : ParamEnv → (owner : Id) → Id → (arguments : List Ty) → Action Table Callee
+  pub table_for : ParamEnv → (owner : Id) (hidden object : Ty) → Action Table Rvalue
+
+abbrev pub for_mir : Encoder
+for_mir = record { entry = entry; callee = callee; table_for = table_for }

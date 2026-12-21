@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A summary shows what a function names, without its code.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.specializer_passes.specs.Uses use ShowsUses
+from Rattle.specializer_rules.specs.Alike use has_place, reads_term
+from Rattle.specializer_rules.specs.Building use can_be_read
+from Rattle.specializer_rules.specs.Finished use mentions_in, names_terms, operands_in
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Program use Program
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Function, Statement, Ty, skip, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Copying use Instances
+from RattleMirOptimizer.Operands use given
+from RattleMirOptimizer.Sleeping use sleeps_apart
+from RattlePruning.Names use in_body, in_function
+from RattleSpecializer.Code use
+    Constant, Instruction, Name, Op, Other, Reading, Store, blank, by_instance, by_itself,
+    constant_at, indices
+from RattleSpecializer.Meaning use IsListingOf, Written, is_simple
+from RattleSpecializer.Specialized use AreInstances, IsVersion
+from RattleSpecializer.Uses use Use, body_uses, names_function
+from RattleTables.Table use IsIn, gather
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- ## Code that needs no tables
+
+abbrev pub is_found_late : Mir.FunctionRef → Bool
+is_found_late (Mir.indirect _) = true
+is_found_late _ = false
+
+abbrev pub is_direct : Statement → Bool
+is_direct (Mir.bulk _ _ _) = true
+is_direct (Mir.call _ callee _) = is_found_late callee
+is_direct it = not (names_terms it)
+
+abbrev pub leaf_names : Statement → List ℕ
+leaf_names (Mir.assign _ (Mir.c_function_pointer id)) = [ id ]
+leaf_names (Mir.assign _ (Mir.thread_local_pointer id)) = [ id ]
+leaf_names _ = []
+
+abbrev pub leaf_uses : Statement → List Use
+leaf_uses (Mir.assign _ (Mir.c_function_pointer id)) = [ names_function id [] ]
+leaf_uses _ = []
+
+pub record AreShownBy (shown : Body) (ids : List ℕ) (used : List Use) : Type 0 where
+  pub names : (id : ℕ) → IsIn id ids → IsIn id (in_body shown)
+  pub uses : (it : Use) → IsIn it used → IsIn it (body_uses shown)
+
+abbrev pub IsCalledIn : (shown : Body) (id : ℕ) → Type 0
+IsCalledIn shown id = AreShownBy shown [ id ] [ names_function id [] ]
+
+abbrev pub IsCalledAmong : (shown : Body) → Callee → Name → Type 0
+IsCalledAmong shown _ (by_instance id) = IsCalledIn shown id
+IsCalledAmong shown callee by_itself = (callee.generic_args ≡ []) × IsCalledIn shown callee.id
+
+abbrev pub IsShownLeaf : (shown : Body) → Statement → Type 0
+IsShownLeaf shown leaf =
+    (is_direct leaf ≡ true) × AreShownBy shown (leaf_names leaf) (leaf_uses leaf)
+
+pub record IsDirectRow (store : Store) (reading : Reading) (shown : Body) (row : Instruction)
+    : Type 0 where
+  pub no_number : ¬ (row.op ≡ Op.const_value)
+  pub callee : (callee : Callee) (name : Name)
+      → row.op ≡ Op.call
+      → reading.callee row.c ≡ some callee
+      → reading.name row.c ≡ some name
+      → IsCalledAmong shown callee name
+  pub leaf : (leaf : Other)
+      → row.op ≡ Op.other
+      → get_elem? store.others row.c ≡ some leaf
+      → IsShownLeaf shown leaf.statement
+
+-- It points to no function, calls none with generic arguments, and opens no scope.
+abbrev mutual
+  pub IsPlainBody : Body → Type 0
+  IsPlainBody skip = Unit
+  IsPlainBody (first ⨾ rest) = IsPlainStatement first × IsPlainBody rest
+
+  pub IsPlainStatement : Statement → Type 0
+  IsPlainStatement (Mir.assign _ (Mir.function_pointer _)) = ⊥
+  IsPlainStatement (Mir.call _ (Mir.function _ (_ ∷ _)) _) = ⊥
+  IsPlainStatement (Mir.with_witness _ _ _ _ _) = ⊥
+  IsPlainStatement (Mir.with_storage _ _ body) = IsPlainBody body
+  IsPlainStatement (Statement.cond _ on_true on_false) = IsPlainBody on_true × IsPlainBody on_false
+  IsPlainStatement (Mir.switch _ arms) = ArePlainArms arms
+  IsPlainStatement (Mir.block body) = IsPlainBody body
+  IsPlainStatement (Mir.loop body) = IsPlainBody body
+  IsPlainStatement _ = Unit
+
+  pub ArePlainArms : Arms → Type 0
+  ArePlainArms (Mir.arm _ body rest) = IsPlainBody body × ArePlainArms rest
+  ArePlainArms (Mir.otherwise body) = IsPlainBody body
+
+-- ## What is written
+
+abbrev pub names_type : Op → Bool
+names_type Op.storage = true
+names_type op = reads_term op || has_place op
+
+abbrev pub value_type : Instruction → List ℕ
+value_type row = cond (can_be_read row.op) [ row.ty ] []
+
+abbrev pub own_term : Instruction → List ℕ
+own_term row = cond (names_type row.op) [ row.c ] []
+
+mod _ (store : Store) where
+  abbrev pub leaf_terms : Instruction → List ℕ
+  leaf_terms row = elim row.op [
+    | Op.other ↦ given (get_elem? store.others row.c) (mentions_in store row)
+    | _ ↦ []
+  ]
+
+  abbrev pub type_of_constant : (value : ℕ) → List ℕ
+  type_of_constant value = given (constant_at store value) λ (own : Constant). [ own.ty ]
+
+  abbrev pub constant_terms : Instruction → List ℕ
+  constant_terms row = gather type_of_constant (operands_in store row)
+
+  -- All that the row may need as a type.
+  abbrev pub terms_of_row : Instruction → List ℕ
+  terms_of_row row = value_type row ++ (own_term row ++ leaf_terms row ++ constant_terms row)
+
+  -- `P` holds of those, but for its constants' types.
+  pub record HoldsOfRow (P : (term : ℕ) → Type 0) (row : Instruction) : Type 0 where
+    pub ty : can_be_read row.op ≡ true → P row.ty
+    pub own : names_type row.op ≡ true → P row.c
+    pub leaf : (term : ℕ) → IsIn term (leaf_terms row) → P term
+
+  pub record HoldsOfTerms (P : (term : ℕ) → Type 0) (written : Written) : Type 0 where
+    pub result : P written.result
+    pub parameters :
+        (index : ℕ) → index < written.parameter_count → P (get_or written.listing index blank).ty
+    pub variables : (term : ℕ) → IsIn term written.variables → P term
+    pub rows : (row : Instruction) → IsIn row written.listing → HoldsOfRow P row
+
+mod _ (reading : Reading) (context : Context) where
+  abbrev pub IsSpelled : (term : ℕ) → Ty → Type 0
+  IsSpelled term ty =
+      (own : Concrete)
+      → reading.value term ≡ some own
+      → is_some (layout_of context.declarations own) ≡ true
+      → (is_simple ty ≡ true) × (concrete context ty ≡ some own)
+
+  abbrev pub CanSpell : (term : ℕ) → Type 0
+  CanSpell term = (ty : Ty) × IsSpelled term ty
+
+abbrev pub context_in : Declarations → Environment → Context
+context_in declarations terms = record { declarations = declarations; environment = terms }
+
+abbrev pub parameter_terms : Written → List ℕ
+parameter_terms it =
+    map (λ index. (get_or it.listing index blank).ty) (indices 0 it.parameter_count)
+
+pub record IsSummary (store : Store) (reading : Reading) (written : Written)
+    (declarations : Declarations) (shown : Function) : Type 0 where
+  pub terms : Environment
+  pub is_closed : shown.generics.parameter_count ≡ 0
+  pub has_terms : instantiate declarations shown.generics [] ≡ some terms
+  pub exist : all is_some terms ≡ true
+  -- How the header spells its terms.
+  pub chosen : (term : ℕ) → Ty
+  pub parameters : shown.parameters ≡ map chosen (parameter_terms written)
+  pub result : shown.result ≡ chosen written.result
+  pub spells_header : (term : ℕ)
+      → IsIn term (written.result ∷ parameter_terms written)
+      → IsSpelled reading (context_in declarations terms) term (chosen term)
+  pub spells_variables : (term : ℕ)
+      → IsIn term written.variables
+      → CanSpell reading (context_in declarations terms) term
+  pub spells_rows : (row : Instruction) (term : ℕ)
+      → IsIn row written.listing
+      → IsIn term (terms_of_row store row)
+      → CanSpell reading (context_in declarations terms) term
+  pub are_direct :
+      (row : Instruction) → IsIn row written.listing → IsDirectRow store reading shown.body row
+
+-- ## What it shows
+
+pub record Shows (declarations : Declarations) (shown f : Function) : Type 0 where
+  pub generics : f.generics ≡ shown.generics
+  pub parameters : f.parameters ≡ shown.parameters
+  pub result : f.result ≡ shown.result
+  pub names : (id : ℕ) → IsIn id (in_function f) → IsIn id (in_function shown)
+  pub uses : ShowsUses shown f
+  pub is_plain : IsPlainBody f.body
+
+-- The listing stands for another function too, which may take the first one's place.
+pub record Summarizes (store : Store) (reading : Reading) (written : Written) (source : Program)
+    (f shown : Function) : Type 1 where
+  pub new : Function
+  pub is_listing : IsListingOf store reading written source.declarations new
+  pub is_version : (instances : Instances) (callee : Callee)
+      → AreInstances source instances
+      → IsVersion source instances callee f
+      → IsVersion source instances callee new
+  pub sleeps_apart : sleeps_apart f ≡ true → sleeps_apart new ≡ true
+  pub shows : Shows source.declarations shown new

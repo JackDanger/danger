@@ -1,0 +1,228 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- An interrupt transfers control to a handler chosen by its vector. Exceptions are raised by the
+-- running instruction; the others come from INT n, INT3, INTO, a system call under FRED, or
+-- outside. SDM 3A 7.15, APM 2 8.2.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+  Bool, DecidableEq, Nat, Option, [], addNat, eqBits, eqNat, false, ofDiscrete, some, true,
+  if◌then◌else◌, ◌#◌, ◌&&◌, ◌+++◌, ◌==◌, ◌|||◌, ◌∷◌,
+}
+use X86.State.Debug.{Dr6}
+use X86.State.Regs.{ExceptionClass, Regs}
+use X86.State.Regs.ExceptionClass.{benign, contributory}
+use X86.State.Segment.{Selector, Selector-toBits}
+use X86.State.Translation.{Access, PageFaultCause}
+use X86.Std.List
+
+-- ## What an exception reports
+
+pub data ErrorIndex : Type 0 where
+  none : ErrorIndex
+  segment : (s : Selector) → ErrorIndex
+  gate : (vector : Bits 8) → ErrorIndex
+
+-- What a protection fault reports. SDM 3A 7.13, APM 2 8.4.1.
+pub record ErrorCode : Type 0 where
+  pub index : ErrorIndex
+  -- Raised while delivering anything but a `software` interrupt.
+  pub external : Bool
+
+unfoldable pub ErrorCode-zero : ErrorCode
+ErrorCode-zero = record { index = none; external = false }
+
+unfoldable pub ErrorCode-toBits : (c : ErrorCode) → Bits 64
+ErrorCode-toBits c = Bits.ofBool 64 c.external ||| elim c.index [
+  | none ↦ 0 # 64
+  | segment s ↦ Bits.zext 64 (Selector-toBits (record s { rpl = 0 # 2 }))
+  | gate vector ↦ Bits.zext 64 (vector +++ 2 # 3)
+]
+
+-- What a control-protection fault reports.
+pub data ControlFault : Type 0 where
+  nearReturn farReturn endbranch rstorssp setssbsy : ControlFault
+
+unfoldable pub ControlFault-toBits : ControlFault → Bits 64
+ControlFault-toBits nearReturn = 1 # 64
+ControlFault-toBits farReturn = 2 # 64
+ControlFault-toBits endbranch = 3 # 64
+ControlFault-toBits rstorssp = 4 # 64
+ControlFault-toBits setssbsy = 5 # 64
+
+-- `memory` is a data or port breakpoint, or a bus lock.
+pub data DebugCause : Type 0 where
+  singleStep memory registerAccess taskSwitch int1 : DebugCause
+  code : (hits : Bits 4) → DebugCause
+
+unfoldable pub DebugCause-isTrap : DebugCause → Bool
+DebugCause-isTrap singleStep = true
+DebugCause-isTrap memory = true
+DebugCause-isTrap taskSwitch = true
+DebugCause-isTrap _ = false
+
+unfoldable pub DebugCause-record : (dr6 : Dr6) (others : Bits 4) → DebugCause → Dr6
+DebugCause-record dr6 others singleStep = record dr6 { hits = others; bs = true }
+DebugCause-record dr6 others registerAccess = record dr6 { hits = others; bd = true }
+DebugCause-record dr6 others taskSwitch = record dr6 { hits = others; bt = true }
+DebugCause-record dr6 others (code hits) = record dr6 { hits = others ||| hits }
+DebugCause-record dr6 others memory = record dr6 { hits = others }
+DebugCause-record dr6 others int1 = record dr6 { hits = others }
+
+-- ## Exceptions
+
+pub data Exception : Type 0 where
+  divideError : Exception
+  debug : (cause : DebugCause) → Exception
+  boundRange : Exception
+  invalidOpcode : Exception
+  deviceNotAvailable : Exception
+  -- The kernel has disabled these register components; delivered as #NM.
+  xfd : (components : Bits 64) → Exception
+  doubleFault : Exception
+  invalidTss : (code : ErrorCode) → Exception
+  segmentNotPresent : (code : ErrorCode) → Exception
+  stackFault : (code : ErrorCode) → Exception
+  generalProtection : (code : ErrorCode) → Exception
+  pageFault : (address : Bits 64) (access : Access) (cause : PageFaultCause) → Exception
+  x87Error : Exception
+  alignmentCheck : (external : Bool) → Exception
+  simdError : Exception
+  -- A refusal by the host's page tables that the guest handles. SDM 3C 28.5.8.
+  virtualization : Exception
+  controlProtection : (cause : ControlFault) → Exception
+
+unfoldable pub Exception-vector : Exception → Bits 8
+Exception-vector divideError = 0 # 8
+Exception-vector (debug _) = 1 # 8
+Exception-vector boundRange = 5 # 8
+Exception-vector invalidOpcode = 6 # 8
+Exception-vector deviceNotAvailable = 7 # 8
+Exception-vector (xfd _) = 7 # 8
+Exception-vector doubleFault = 8 # 8
+Exception-vector (invalidTss _) = 10 # 8
+Exception-vector (segmentNotPresent _) = 11 # 8
+Exception-vector (stackFault _) = 12 # 8
+Exception-vector (generalProtection _) = 13 # 8
+Exception-vector (pageFault _ _ _) = 14 # 8
+Exception-vector x87Error = 16 # 8
+Exception-vector (alignmentCheck _) = 17 # 8
+Exception-vector simdError = 19 # 8
+Exception-vector virtualization = 20 # 8
+Exception-vector (controlProtection _) = 21 # 8
+
+unfoldable pub Exception-withExternal : (external : Bool) → Exception → Exception
+Exception-withExternal external' (invalidTss c) = invalidTss (record c { external = external' })
+Exception-withExternal external' (segmentNotPresent c) =
+    segmentNotPresent (record c { external = external' })
+Exception-withExternal external' (stackFault c) = stackFault (record c { external = external' })
+Exception-withExternal external' (generalProtection c) =
+    generalProtection (record c { external = external' })
+Exception-withExternal external' (alignmentCheck _) = alignmentCheck external'
+Exception-withExternal external' e = e
+
+-- An invalid-task or protection fault, as a protection fault that has no index.
+unfoldable pub Exception-withoutIndex : Exception → Exception
+Exception-withoutIndex (invalidTss c) = generalProtection (record c { index = none })
+Exception-withoutIndex (generalProtection c) = generalProtection (record c { index = none })
+Exception-withoutIndex e = e
+
+-- The fault for a segment that a task-state segment names.
+unfoldable pub Exception-inTask : Exception → Exception
+Exception-inTask (generalProtection c) = invalidTss c
+Exception-inTask e = e
+
+unfoldable pub Exception-protectionIndex : Exception → Option ErrorIndex
+Exception-protectionIndex (generalProtection c) = some c.index
+Exception-protectionIndex _ = Option.none
+
+unfoldable pub Exception-isNestedPageFault : Exception → Bool
+Exception-isNestedPageFault (pageFault _ _ (PageFaultCause.nested _)) = true
+Exception-isNestedPageFault _ = false
+
+-- Two faults leave their cause in a register.
+unfoldable pub Exception-report : (r : Regs) → Exception → Regs
+Exception-report r (pageFault address _ _) = record r { cr2 = address }
+Exception-report r (xfd components) = record r { xfdErr = components }
+Exception-report r _ = r
+
+-- SDM 3A Table 7-4, APM 2 Table 8-2.
+unfoldable pub ExceptionClass-ofVector : (vector : Nat) → ExceptionClass
+ExceptionClass-ofVector vector =
+    if List.contains [ 0, 10, 11, 12, 13, 21, 29, 30 ] vector then contributory
+    else if List.contains [ 14, 20 ] vector then ExceptionClass.pageFault
+    else if vector == 8 then ExceptionClass.doubleFault
+    else benign
+
+unfoldable pub Exception-exceptionClass : (e : Exception) → ExceptionClass
+Exception-exceptionClass e = ExceptionClass-ofVector (Bits.toNat (Exception-vector e))
+
+-- What to deliver when `e` is raised during a delivery of the given class; `none` shuts the
+-- processor down. SDM 3A 7.15 (vector 8), APM 2 8.2.9.
+unfoldable pub Exception-escalate : (e : Exception) (during : ExceptionClass) → Option Exception
+Exception-escalate e during = match during (Exception-exceptionClass e)
+  where
+    match : ExceptionClass → ExceptionClass → Option Exception
+    match benign _ = some e
+    match _ benign = some e
+    match contributory ExceptionClass.pageFault = some e
+    match ExceptionClass.doubleFault _ = Option.none
+    match _ _ = some doubleFault
+
+-- ## Interrupts
+
+pub data SoftwareKind : Type 0 where
+  -- INT n.
+  interrupt : SoftwareKind
+  -- INT3 and INTO.
+  trap : SoftwareKind
+  -- SYSCALL and SYSENTER, with FRED.
+  systemCall : SoftwareKind
+
+-- `int1` is what Intel calls a privileged software exception.
+pub data InjectedKind : Type 0 where
+  exception int1 nmi software : InjectedKind
+
+instance abbrev pub eqInjectedKind : DecidableEq InjectedKind
+eqInjectedKind = ofDiscrete hlevel
+
+-- An event that a host gives its guest. It changes no other register.
+pub record Injected : Type 0 where
+  pub kind : InjectedKind
+  pub vector : Bits 8
+  pub errorCode : Option (Bits 32)
+  pub exceptionClass : ExceptionClass
+
+pub data Interrupt : Type 0 where
+  exception : (e : Exception) → Interrupt
+  software : (kind : SoftwareKind) (vector : Bits 8) → Interrupt
+  external : (vector : Bits 8) → Interrupt
+  nmi : (sources : Bits 16) → Interrupt
+  injected : (x : Injected) → Interrupt
+
+unfoldable pub vector : Interrupt → Bits 8
+vector (exception e) = Exception-vector e
+vector (software _ vector') = vector'
+vector (external vector') = vector'
+vector (injected x) = x.vector
+vector (nmi _) = 2 # 8
+
+unfoldable pub isSoftware : Interrupt → Bool
+isSoftware (software _ _) = true
+isSoftware (injected x) = x.kind == software
+isSoftware _ = false
+
+unfoldable pub isNmi : Interrupt → Bool
+isNmi (nmi _) = true
+isNmi _ = false
+
+unfoldable pub exceptionClass : Interrupt → ExceptionClass
+exceptionClass (exception e) = Exception-exceptionClass e
+exceptionClass (injected x) = x.exceptionClass
+exceptionClass (software _ _) = benign
+exceptionClass (external _) = benign
+exceptionClass (nmi _) = benign
+
+unfoldable pub Regs-notifiedBy : (r : Regs) → Interrupt → Bool
+Regs-notifiedBy r (external vector) = r.cr4.uintr && r.efer.lma && vector == r.uintr.uinv
+Regs-notifiedBy r _ = false

@@ -1,0 +1,192 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A vector of 32-bit words, as a value and as lanes in bytes.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, word_bytes
+from Rattle.x64_refinement.specs.Internal.Frame use an_int
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use number_found
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Sha256.Lanes use HasLanes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use
+    IsLaidOutAs, encoded_vector, holds_lane, holds_of_lanes, vector_layout, vector_of, whole_layout,
+    whole_size
+from Rattle.x64_refinement.specs.Lemmas.Operands use has_encoding
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use from_values-to_values
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use is_well_typed
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_int, holds_moves, scalar_size, size_of_layout, type_of_encoded, value_size,
+    word_bytes-load
+from RattleDenotation.Context use Context, as_number, has_type
+from RattleDenotation.Sha256 use word
+from RattleDenotation.Vectors use Vector, as_vector
+from RattleFunction.Agreement use Encodes
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use Ty, u32
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar, simd_of
+from RattleLanguage.Value use
+    Provenance, Value, Values, aggregate, from_values, int, next_value, no_values, to_values
+from RattleLists.Elements use is_below, mapped_at, mapped_from, or_is
+from RattleLists.Traversals use traversed
+from RattleMemory.Memory use Memory
+from native.List use get_elem?, get_elem?-eq-get_or, length, length-map
+from std.Bool use true
+from std.List use List, [], map
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev as_lane : ℕ → Value
+as_lane n = int u32 (pos n)
+
+abbrev pub vector_of_words : List ℕ → Value
+vector_of_words words =
+    aggregate (simd_of (scalar (Ty.int u32)) (length words)) 0
+      (to_values (map (λ n. int u32 (pos n)) words))
+
+lanes_are_words : (values : Values) (words : List ℕ)
+    → traverse (as_number u32) (from_values values) ≡ some words
+    → values ≡ to_values (map as_lane words)
+lanes_are_words no_values words found =
+    ap (λ it. to_values (map as_lane it)) {x = []} {y = words} (cc only found)
+lanes_are_words (next_value first rest) _ found =
+    let (n, later, is_first, is_rest, is_all) =
+      traversed (as_number u32) first (from_values rest) found in
+    ap₂ next_value (number_found u32 first n is_first) (lanes_are_words rest later is_rest)
+    ∙ sym (ap (λ it. to_values (map as_lane it)) is_all)
+
+listed_lane : (words : List ℕ) (i : ℕ)
+    → i < length words
+    → get_elem? (from_values (to_values (map as_lane words))) i ≡ some (as_lane (word words i))
+listed_lane words i is_inside =
+    ap (λ it. get_elem? it i) (from_values-to_values (map as_lane words))
+    ∙ mapped_at as_lane words i (get_elem?-eq-get_or words 0 is_inside)
+
+mod _ (context : Context) (ty : Ty) where
+  laid_out : (lane : Ty) (count variant : ℕ) (values : Values)
+      → has_type context (aggregate (vector_of lane count) variant values) ty ≡ true
+      → (layout : Layout) × (it : IsLaidOutAs context.declarations lane count layout)
+        × (bytes : Bytes) × ((whole_layout it).encode 0
+              (aggregate (vector_of lane count) variant values)
+            ≡ some bytes)
+  laid_out lane count variant values is_typed =
+      let value = aggregate (vector_of lane count) variant values in
+      let (whole, bytes, has_whole, encodes) = has_encoding context ty value is_typed in
+      let (own, layout, is_own, found) =
+        vector_layout context.declarations (scalar lane) count whole has_whole in
+      let it =
+        subst (λ other. IsLaidOutAs context.declarations other count layout) {x = own} {y = lane}
+          (cc only is_own) found in
+      let same : whole ≡ whole_layout it = cc only (sym has_whole ∙ it.has_whole) in
+      (layout, it, bytes,
+        subst (λ (other : Layout). other.encode 0 value ≡ some bytes) same encodes)
+
+  -- A vector whose lanes are read as words has them as its type says.
+  pub is_vector_of_words : (value : Value) (words : List ℕ)
+      → has_type context value ty ≡ true
+      → bind (as_vector value) (λ (it : Vector). traverse (as_number u32) it.values) ≡ some words
+      → value ≡ vector_of_words words
+  is_vector_of_words (aggregate (simd_of (scalar lane) count) variant values) words is_typed found =
+      let (layout, it, bytes, encodes) = laid_out lane count variant values is_typed in
+      let lanes = encoded_vector it 0 _ bytes encodes in
+      let are_words : lanes.values ≡ to_values (map as_lane words) =
+        let same : lanes.values ≡ values = cc only lanes.is_vector in
+        same ∙ lanes_are_words values words found in
+      let is_count : count ≡ length words =
+        sym lanes.is_counted
+        ∙ ap (λ other. length (from_values other)) are_words
+        ∙ ap length (from_values-to_values (map as_lane words))
+        ∙ length-map words as_lane in
+      let (own, encodes_first, _) = lanes.each 0 (as_lane (word words 0)) (
+        ap (λ other. get_elem? (from_values other) 0) are_words
+        ∙ listed_lane words 0 (omega only (is_count, it.has_lanes))) in
+      let is_lane : lane ≡ Ty.int u32 =
+        elim (type_of_encoded context.declarations layout _ (as_lane (word words 0)) own
+          encodes_first (scalar lane) it.has_lane) [
+            | inl same ↦ cc only same
+            | inr never ↦ absurd (cc only never.0)
+          ] in
+      lanes.is_vector
+      ∙ ap (aggregate (vector_of lane count) 0) are_words
+      ∙ ap₂ (λ other n. aggregate (vector_of other n) 0 (to_values (map as_lane words))) is_lane
+          is_count
+  is_vector_of_words _ _ _ never = absurd (cc only never)
+
+mod _ (context : Context) (is_for_x86 : context.declarations.target ≡ x86_64) (ty : Ty)
+    (words : List ℕ) (is_typed : has_type context (vector_of_words words) ty ≡ true) where
+  of_words :
+      (layout : Layout) × IsLaidOutAs context.declarations (Ty.int u32) (length words) layout
+      × (layout.size ≡ 4)
+  of_words =
+      let (layout, it, _, _) = laid_out context ty (Ty.int u32) (length words) 0 _ is_typed in
+      (layout, it,
+        sym (size_of_layout context.declarations (scalar (Ty.int u32)) layout it.has_lane)
+          ∙ scalar_size context.declarations is_for_x86 (λ _. Unit) [] (as_lane 0) (an_int u32)
+              refl)
+
+  pub size_of_words : value_size context.declarations (vector_of_words words) ≡ 4 * length words
+  size_of_words =
+      let (layout, it, has_size) = of_words in
+      whole_size it ∙ ap (λ size. length words * size) has_size ∙ omega only
+
+  mod _ (Describes : Provenance → Type 0) (memory : Memory) (start : ℕ) (bytes : ℕ → ℕ)
+      (are_bytes : (address : ℕ) → bytes address < 256) where
+    abbrev Has : Value → (actual : ℕ → ℕ) → Type 0
+    Has = Holds context.declarations (Encodes Describes memory)
+
+    loaded_byte : (n size index i : ℕ)
+        → size ≡ 4
+        → i < value_size context.declarations (as_lane n)
+        → word_bytes (load 4 (start + 4 * index) bytes) i ≡ bytes (start + (index * size + i))
+    loaded_byte n size index i has_size is_inside =
+        let is_four =
+          scalar_size context.declarations is_for_x86 Describes memory (as_lane n) (an_int u32)
+            refl in
+        let same : start + 4 * index + i ≡ start + (index * size + i) = rw has_size (omega only) in
+        word_bytes-load 4 (start + 4 * index) i bytes (omega only (is_inside, is_four))
+        ∙ omega only (are_bytes (start + 4 * index + i), ap bytes same)
+
+    pub lanes_of_holds :
+        Has (vector_of_words words) (bytes_from start bytes)
+        → HasLanes start (length words) (word words) bytes
+    lanes_of_holds holds = record {
+      each = λ index is_inside.
+          let (layout, it, has_size) = of_words in
+          let n = word words index in
+          let loaded = load 4 (start + 4 * index) bytes in
+          let lane =
+            holds_lane it (to_values (map as_lane words)) (bytes_from start bytes) index (as_lane n)
+              holds (listed_lane words index is_inside) in
+          let (does_fit, same) =
+            (holds_int context.declarations is_for_x86 Describes memory u32 (pos n) loaded).0 (
+              holds_moves (word_bytes loaded) lane
+                λ i inside. loaded_byte n layout.size index i has_size inside) in
+          omega only (same, (fits_iff u32 (pos n)).0 does_fit, load-lt 4 (start + 4 * index) bytes);
+    }
+
+    pub holds_of_words :
+        HasLanes start (length words) (word words) bytes
+        → Has (vector_of_words words) (bytes_from start bytes)
+    holds_of_words has =
+        let (layout, it, has_size) = of_words in
+        holds_of_lanes it is_for_x86 Describes memory (map as_lane words) (bytes_from start bytes)
+          (is_well_typed context (vector_of_words words) ty is_typed) (λ i. are_bytes (start + i))
+          λ index value is_listed.
+            let (n, is_there, is_value) = mapped_from as_lane words index is_listed in
+            let loaded = load 4 (start + 4 * index) bytes in
+            let is_loaded : loaded ≡ n =
+              has.each index (is_below words index is_there) ∙ or_is words index 0 is_there in
+            let is_small = load-lt 4 (start + 4 * index) bytes in
+            subst (λ other. Has other λ i. bytes (start + (index * layout.size + i))) is_value
+              (holds_moves _
+                ((holds_int context.declarations is_for_x86 Describes memory u32 (pos n) loaded).1
+                  ((fits_iff u32 (pos n)).1 (omega only (is_loaded, is_small)),
+                    omega only is_loaded))
+                λ i inside. sym (loaded_byte n layout.size index i has_size inside))

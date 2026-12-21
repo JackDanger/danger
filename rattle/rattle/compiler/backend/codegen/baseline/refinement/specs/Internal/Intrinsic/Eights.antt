@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/vector/eights.rt` emits: eight lanes of a byte at a time, in a word.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌
+from Rattle.assembler.specs.Assembler use ForEach, Fragment, Given, Is, Nothing, When, ◌▹◌
+from Rattle.x64_refinement.specs.Instructions use
+    Add, Address, Alu, And, Bits8, Imul, Mem, Mov, MovAbs, Or, R8, Rax, Rcx, Rdx, Reg, Rsi,
+    ShiftImm, Shl, Shr, Xor, ZeroExtend
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    LoadScalar, Never, StoreScalar, StoreWord, small
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, an_int, fixed_repr, home, local_repr, plus, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use IsVector
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanewise use lane_repr, log_size
+from Rattle.x64_refinement.specs.Internal.Number.Integer use all_ones
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, IntTy, Local, Operand, Ty, VectorOp, copy, i8, u8
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.Path use ◌≡◌
+
+abbrev pub low_bits : ℕ
+low_bits = 0x0101010101010101
+
+abbrev pub lower_bits : ℕ
+lower_bits = 0x7F7F7F7F7F7F7F7F
+
+-- Its product with a word of low bits has those bits in its top byte.
+abbrev pub gathering : ℕ
+gathering = 0x0102040810204080
+
+-- Each byte of `rax` becomes its top bit, and `rcx` has the low bits.
+abbrev pub TopBits : Fragment
+TopBits = Is (ShiftImm Shr Rax 7) ▹ Is (MovAbs Rcx low_bits) ▹ Is (Alu And Rax (Reg Rcx))
+
+-- ## Tests, whose answers are the top bits of `rax`
+
+abbrev pub Differs : (left right : Address) → Fragment
+Differs left right =
+    Is (Mov Rax (Mem left))
+    ▹ Is (Alu Xor Rax (Mem right))
+    ▹ Is (MovAbs Rsi lower_bits)
+    ▹ Is (Mov Rdx (Reg Rax))
+    ▹ Is (Alu And Rax (Reg Rsi))
+    ▹ Is (Alu Add Rax (Reg Rsi))
+    ▹ Is (Alu Or Rax (Reg Rdx))
+
+-- Both become unsigned, in the same order, and the first is taken from 255.
+abbrev pub Flip : (signed : Bool) → Fragment
+Flip true = Is (Alu Xor Rax (Reg Rsi)) ▹ Is (Alu Xor Rcx (Reg Rsi)) ▹ Is (Alu Xor Rcx all_ones)
+Flip false = Is (Alu Xor Rax all_ones)
+
+-- The average of each pair of bytes, rounded down.
+abbrev pub Average : Fragment
+Average =
+    Is (Mov Rdx (Reg Rax))
+    ▹ Is (Alu And Rdx (Reg Rcx))
+    ▹ Is (Alu Xor Rax (Reg Rcx))
+    ▹ Is (ShiftImm Shr Rax 1)
+    ▹ Is (Alu And Rax (Reg Rsi))
+    ▹ Is (Alu Add Rax (Reg Rdx))
+
+abbrev pub IsLess : (signed : Bool) (left right : Address) → Fragment
+IsLess signed left right =
+    Is (Mov Rax (Mem left))
+    ▹ Is (Mov Rcx (Mem right))
+    ▹ Is (MovAbs Rsi lower_bits)
+    ▹ Flip signed
+    ▹ Average
+
+abbrev pub is_test : BinaryOp → Bool
+is_test Mir.eq = true
+is_test Mir.ne = true
+is_test Mir.lt = true
+is_test Mir.le = true
+is_test Mir.gt = true
+is_test Mir.ge = true
+is_test _ = false
+
+abbrev pub Test : BinaryOp → (signed : Bool) (left right : Address) → Fragment
+Test Mir.eq _ left right = Differs left right
+Test Mir.ne _ left right = Differs left right
+Test Mir.lt signed left right = IsLess signed left right
+Test Mir.ge signed left right = IsLess signed left right
+Test Mir.gt signed left right = IsLess signed right left
+Test Mir.le signed left right = IsLess signed right left
+Test _ _ _ _ = Never
+
+abbrev pub is_opposite : BinaryOp → Bool
+is_opposite Mir.eq = true
+is_opposite Mir.ge = true
+is_opposite Mir.le = true
+is_opposite _ = false
+
+abbrev pub Oppose : BinaryOp → Fragment
+Oppose operator = When (is_opposite operator) (Is (Alu Xor Rax (Reg Rcx)))
+
+abbrev pub CompareWords : BinaryOp → (signed : Bool) (left right : Address) → Fragment
+CompareWords operator signed left right =
+    Test operator signed left right ▹ TopBits ▹ Oppose operator ▹ Is (Imul Rax (small 255))
+
+-- Puts the top bits of a word's bytes below those that `r8` has.
+abbrev pub AddTopBits : Address → Fragment
+AddTopBits word =
+    Is (Mov Rax (Mem word))
+    ▹ TopBits
+    ▹ Is (MovAbs Rcx gathering)
+    ▹ Is (Imul Rax (Reg Rcx))
+    ▹ Is (ShiftImm Shr Rax 56)
+    ▹ Is (ShiftImm Shl R8 8)
+    ▹ Is (Alu Add R8 (Reg Rax))
+
+-- ## Statements
+
+abbrev pub fills_words : Repr → (words : ℕ) → Bool
+fills_words (fixed_repr size _) words = eqb size (8 * words)
+fills_words _ _ = false
+
+abbrev pub is_int : Repr → Bool
+is_int (scalar_repr (an_int _)) = true
+is_int _ = false
+
+abbrev pub is_byte : IntTy → (signed : Bool) → Bool
+is_byte u8 false = true
+is_byte i8 true = true
+is_byte _ _ = false
+
+mod _ (plan : Plan) where
+  -- A vector of bytes in the frame.
+  pub record HasWords (local : Local) (words : ℕ) : Type 0 where
+    pub is_vector : IsVector plan local
+    pub has_bytes : log_size (lane_repr plan local) ≡ 0
+    pub fills : fills_words (local_repr plan local) words ≡ true
+
+  abbrev pub word_in : Local → (index : ℕ) → Address
+  word_in local index = plus (home plan local) (8 * index)
+
+  -- A word depends on no earlier word of an operand, so the destination may be one.
+  abbrev pub EachWord : Local → (words : ℕ) (value : (index : ℕ) → Fragment) → Fragment
+  EachWord local words value =
+      ForEach words λ index. value index ▹ StoreWord (word_in local index) Rax
+
+  abbrev pub Splat : Local → (words : ℕ) → Operand → Fragment
+  Splat local words source =
+      LoadScalar plan Rax source
+      ▹ Is (ZeroExtend Rax Bits8)
+      ▹ Is (MovAbs Rcx low_bits)
+      ▹ Is (Imul Rax (Reg Rcx))
+      ▹ EachWord local words λ _. Nothing
+
+  abbrev pub Compare :
+      Local → (words : ℕ) → BinaryOp → (signed : Bool) (left right : Local) → Fragment
+  Compare local words operator signed left right =
+      EachWord local words
+        λ index. CompareWords operator signed (word_in left index) (word_in right index)
+
+  -- It starts at the last word.
+  abbrev pub Bitmask : Local → (words : ℕ) (source : Local) → Fragment
+  Bitmask local words source =
+      Is (Mov R8 (small 0))
+      ▹ ForEach words (λ done. AddTopBits (word_in source (words - 1 - done)))
+      ▹ Is (Mov Rax (Reg R8))
+      ▹ StoreScalar plan local
+
+  abbrev pub ByEights : Local → VectorOp → Fragment
+  ByEights local (Mir.each_lane (Mir.operand source)) =
+      λ at from to. (words : ℕ) × Given (HasWords local words) (Splat local words source) at from to
+  ByEights local (Mir.all_ones_if (Mir.binary operator (Ty.int ty) (copy left) (copy right))) =
+      λ at from to.
+        (words : ℕ) × (signed : Bool) × Given
+          (HasWords local words
+            × HasWords left words
+            × HasWords right words
+            × (is_test operator ≡ true)
+            × (is_byte ty signed ≡ true))
+          (Compare local words operator signed left right) at from to
+  ByEights local (Mir.to_bitmask (copy source)) = λ at from to.
+      (words : ℕ) × Given (HasWords source words × (is_int (lane_repr plan source) ≡ true))
+        (Bitmask local words source) at from to
+  ByEights _ _ = Never

@@ -1,0 +1,531 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Words, byte by byte.
+
+from Prim.Native.Nat use
+    bit_and, bit_and as native_and, bit_or, bit_or as native_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Numbers use by_width, byte_power, extend_negative, extend_positive
+from Rattle.flat_ir.specs.Operators use is_width, width_of
+from Rattle.flat_ir.specs.Words use
+    Byte, Word, digit, ends_at, inserted, is_blank, is_zero, low_part, moved_down, plain, signs,
+    unknown, unknown_byte, unless_blank
+from Rattle.flat_rules.specs.Lemmas.Words use
+    IsByte, no_digit_beyond, plain_byte, zero_beyond, zero_byte
+from Rattle.flat_stages.specs.Building use IsMore
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use word_bytes-shift
+from Rattle.x64_refinement.specs.Lemmas.Values use bytes_of_low_part
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use is_some
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use sign_extend
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_and-zero, bit_or-div-two-pow, bit_or-mod-two-pow,
+    bit_or-zero, zero-bit_and, zero-bit_or
+from native.Bool use all_below, all_below_of_forall, eq_of_all_below, eqb, leb, ltb, of_all_below
+from native.Nat use
+    div-eq_of_lt, mod-lt, mod-mod, mul-add-div_right, mul-mod_left, one-le-pow, zero-mod
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## One byte
+
+-- The second byte may stand for the first.
+pub record Covers (less more : Byte) : Type 0 where
+  pub bits : (n : ℕ) → less.bits ≡ some n → IsByte more (n % 256)
+  pub mark : (object : ℕ) → less.mark ≡ some object → more.mark ≡ some object
+
+pub covers_itself : (it : Byte) → Covers it it
+covers_itself _ = record { bits = λ n found. (n, found, refl); mark = λ _ found. found }
+
+pub covers_same : {less more : Byte} → less ≡ more → Covers less more
+covers_same {less} same = subst (Covers less) same (covers_itself less)
+
+pub covers_unknown : (more : Byte) → Covers unknown_byte more
+covers_unknown _ = record {
+  bits = λ _ never. absurd (cc only never);
+  mark = λ _ never. absurd (cc only never);
+}
+
+pub covers_on :
+    {first second third : Byte} → Covers first second → Covers second third → Covers first third
+covers_on early late = record {
+  bits = λ n found.
+      let (m, has, same) = early.bits n found in
+      let (k, still, alike) = late.bits m has in (k, still, alike ∙ same);
+  mark = λ object found. late.mark object (early.mark object found);
+}
+
+pub covers_digit : (n i : ℕ) (more : Byte) → IsByte more (digit n i) → Covers (plain n i) more
+covers_digit n i _ (m, has, same) = record {
+  bits = λ own found.
+      let is_own : digit n i ≡ own = some-injective _ _ found in
+      (m, has, omega only (same, is_own));
+  mark = λ _ never. absurd (cc only never);
+}
+
+pub same_digit : (n i m j : ℕ) → digit n i ≡ digit m j → Covers (plain n i) (plain m j)
+same_digit n i m j same = covers_digit n i _ (rw same (plain_byte m j none))
+
+covers_zero : (i : ℕ) (more : Byte) → IsByte more 0 → Covers (plain 0 i) more
+covers_zero i more is_zero =
+    covers_digit 0 i more (rw (no_digit_beyond 0 0 i (omega only) (omega only)) is_zero)
+
+-- ## Words
+
+abbrev pub CoversBelow : (width : ℕ) (less more : Word) → Type 0
+CoversBelow width less more = (i : ℕ) → i < width → Covers (less i) (more i)
+
+pub by_bytes : {less more : Word} → CoversBelow 8 less more → IsMore less more
+by_bytes each = record {
+  bits = λ i n inside. (each i inside).bits n;
+  marks = λ i object inside. (each i inside).mark object;
+}
+
+pub bytes_of : {less more : Word} → IsMore less more → CoversBelow 8 less more
+bytes_of more i inside = record {
+  bits = λ n. more.bits i n inside;
+  mark = λ object. more.marks i object inside;
+}
+
+pub more_than_unknown : (more : Word) → IsMore unknown more
+more_than_unknown more = by_bytes λ i _. covers_unknown (more i)
+
+blank_byte : (less more : Byte)
+    → Covers less more
+    → not (is_some more.bits || is_some more.mark) ≡ true
+    → not (is_some less.bits || is_some less.mark) ≡ true
+blank_byte record { bits = some n; .. } _ covers blank =
+    absurd (cc only (rw (covers.bits n refl).1 at blank))
+blank_byte record { bits = none; mark = some object } more covers blank =
+    absurd (grind_qf only (rw (covers.mark object refl) at blank))
+blank_byte record { bits = none; mark = none } _ _ _ = refl
+
+-- If something is known of the first, then so it is of the second.
+pub still_known : (width wide : ℕ) (less more : Word)
+    → width ≤ wide
+    → CoversBelow width less more
+    → is_blank width less ≡ false
+    → is_blank wide more ≡ false
+still_known width wide less more narrow covers known =
+    by_test (is_blank wide more)
+      (λ blank.
+        let also : is_blank width less ≡ true = all_below_of_forall width _ λ i inside.
+          blank_byte (less i) (more i) (covers i inside)
+            (of_all_below wide _ blank i (omega only (inside, narrow))) in
+        absurd (cc only (also, known)))
+      λ is_known. is_known
+
+pub unless_blank_less : (width : ℕ) (source made more : Word)
+    → (is_blank width source ≡ false → IsMore made more)
+    → IsMore (unless_blank width source made) more
+unless_blank_less width source _ more if_known =
+    by_test (is_blank width source) (λ blank. rw blank (more_than_unknown more))
+      λ known. rw known (if_known known)
+
+pub unless_blank_byte :
+    (width i : ℕ) (source made : Word) → Covers (unless_blank width source made i) (made i)
+unless_blank_byte width i source made =
+    by_test (is_blank width source) (λ blank. rw blank (covers_unknown (made i)))
+      λ known. rw known (covers_itself (made i))
+
+-- A blank word is no more than what is made of it.
+pub blank_or_made : (width i : ℕ) (source made : Word) (less : Byte)
+    → (is_blank width source ≡ true → less ≡ unknown_byte)
+    → Covers less (made i)
+    → Covers less (unless_blank width source made i)
+blank_or_made width i source _ _ if_blank covers =
+    by_test (is_blank width source) (λ blank. rw (blank, if_blank blank) (covers_itself _))
+      λ known. rw known covers
+
+unknown_if : (it : Byte) → not (is_some it.bits || is_some it.mark) ≡ true → it ≡ unknown_byte
+unknown_if record { bits = none; mark = none } _ = refl
+unknown_if record { bits = some _; .. } never = absurd (cc only never)
+unknown_if record { bits = none; mark = some _ } never = absurd (cc only never)
+
+pub blank_at :
+    (width i : ℕ) (word : Word) → i < width → is_blank width word ≡ true → word i ≡ unknown_byte
+blank_at width i word inside blank = unknown_if (word i) (of_all_below width _ blank i inside)
+
+pub in_low_part :
+    (width i : ℕ) (word above : Word) → i < width → low_part width word above i ≡ word i
+in_low_part width i _ _ inside = let is_low : ltb i width ≡ true = grind_qf only inside in rw is_low
+
+pub low_part_less : (width : ℕ) (word above more : Word)
+    → ((i : ℕ) → i < width → i < 8 → Covers (word i) (more i))
+    → ((i : ℕ) → width ≤ i → i < 8 → Covers (above i) (more i))
+    → IsMore (low_part width word above) more
+low_part_less width _ _ _ low high = by_bytes λ i inside.
+    by_test (ltb i width) (λ early. rw early (low i (grind_qf only early) inside))
+      λ late. rw late (high i (grind_qf only late) inside)
+
+pub moved_byte :
+    (start i : ℕ) (word : Word) → i + start < 8 → moved_down start word i ≡ word (i + start)
+moved_byte start i _ inside =
+    let is_in : ltb (i + start) 8 ≡ true = grind_qf only inside in rw is_in
+
+pub moved_covers : (count : ℕ) {less more : Word}
+    → CoversBelow 8 less more
+    → (i : ℕ) → Covers (moved_down count less i) (moved_down count more i)
+moved_covers count has i =
+    by_test (ltb (i + count) 8) (λ inside. rw inside (has (i + count) (grind_qf only inside)))
+      λ beyond. rw beyond (covers_itself _)
+
+pub known_below : (count : ℕ) (word : Word)
+    → is_blank (8 - count) (moved_down count word) ≡ false
+    → is_blank 8 word ≡ false
+known_below count word known =
+    by_test (is_blank 8 word)
+      (λ blank.
+        let also : is_blank (8 - count) (moved_down count word) ≡ true =
+          all_below_of_forall (8 - count) _ λ i early.
+            let inside : i + count < 8 = omega only early in
+            rw (moved_byte count i word inside, blank_at 8 (i + count) word inside blank) refl in
+        absurd (cc only (also, known)))
+      λ other. other
+
+-- ## Extending
+
+abbrev pub filling : (width : ℕ) (is_signed : Bool) → Word → Word
+filling width is_signed word = cond is_signed (signs width word) (plain 0)
+
+abbrev pub widened_from : (width : ℕ) (is_signed : Bool) → Word → Word
+widened_from width is_signed word =
+    unless_blank width word (low_part width word (filling width is_signed word))
+
+abbrev pub is_whole : (width : ℕ) → Bool
+is_whole width = eqb width 1 || eqb width 2 || eqb width 4 || eqb width 8
+
+-- The low bytes, and what comes above them if that is said.
+abbrev pub cut : (width : ℕ) (is_signed : Bool) → Word → Word
+cut width is_signed word =
+    cond (is_whole width) (widened_from width is_signed word) (low_part width word unknown)
+
+abbrev sign_of : Byte → Byte
+sign_of it = elim it.bits [
+  | some n ↦ plain (cond (leb 128 (n % 256)) 255 0) 0
+  | none ↦ unknown_byte
+]
+
+sign_covers : (less more : Byte) → Covers less more → Covers (sign_of less) (sign_of more)
+sign_covers record { bits = none; .. } more _ = covers_unknown (sign_of more)
+sign_covers record { bits = some n; .. } _ covers =
+    let (_, has, same) = covers.bits n refl in rw (has, same) (covers_itself _)
+
+fillings_cover : (width i : ℕ) (is_signed : Bool) (less more : Word)
+    → 0 < width
+    → CoversBelow width less more
+    → Covers (filling width is_signed less i) (filling width is_signed more i)
+fillings_cover width _ true less more some_bytes covers =
+    sign_covers _ _ (covers (width - 1) (omega only some_bytes))
+fillings_cover _ _ false _ _ _ _ = covers_itself _
+
+pub in_widened : (width i : ℕ) (is_signed : Bool) (word : Word)
+    → i < width
+    → Covers (widened_from width is_signed word i) (word i)
+in_widened width i is_signed word inside =
+    covers_on (unless_blank_byte width i word _)
+      (covers_same (in_low_part width i word (filling width is_signed word) inside))
+
+pub cut_less : (width : ℕ) (is_signed : Bool) (word more : Word)
+    → CoversBelow width word more
+    → (is_whole width ≡ true
+        → is_blank width word ≡ false
+        → (i : ℕ) → width ≤ i
+        → i < 8
+        → Covers (filling width is_signed word i) (more i))
+    → IsMore (cut width is_signed word) more
+cut_less width is_signed word more low high =
+    by_test (is_whole width)
+      (λ whole. rw whole (
+        unless_blank_less width word _ more
+          λ known. low_part_less width word _ more (λ i early _. low i early) (high whole known)))
+      λ part. rw part (
+        low_part_less width word unknown more (λ i early _. low i early)
+          λ i _ _. covers_unknown (more i))
+
+pub cut_as_widened : (width : ℕ) (is_signed : Bool) (word more : Word)
+    → 0 < width
+    → CoversBelow width word more
+    → IsMore (cut width is_signed word) (widened_from width is_signed more)
+cut_as_widened width is_signed word more some_bytes covers =
+    cut_less width is_signed word _
+      (λ i early. covers_on (covers i early) (
+        blank_or_made width i more _ (more i) (blank_at width i more early)
+          (covers_same (sym (in_low_part width i more (filling width is_signed more) early)))))
+      λ _ known i late _.
+        let is_high : ltb i width ≡ false = grind_qf only late in
+        rw (still_known width width word more (omega only) covers known, is_high)
+          (fillings_cover width i is_signed word more some_bytes covers)
+
+pub cut_more : (width : ℕ) (is_signed : Bool) (word more : Word)
+    → 0 < width
+    → CoversBelow width word more
+    → IsMore (cut width is_signed word) (cut width is_signed more)
+cut_more width is_signed word more some_bytes covers =
+    by_test (is_whole width)
+      (λ whole.
+        subst⁻¹
+          (λ test.
+            IsMore (cut width is_signed word)
+              (cond test (widened_from width is_signed more) (low_part width more unknown)))
+          whole (cut_as_widened width is_signed word more some_bytes covers))
+      λ part.
+        cut_less width is_signed word _
+          (λ i early. rw part (
+            covers_on (covers i early)
+              (covers_same (sym (in_low_part width i more unknown early)))))
+          λ whole. absurd (cc only (whole, part))
+
+-- Its class says that there is nothing to extend.
+pub cut_is_short : (width class : ℕ) (is_signed : Bool) (word more : Word)
+    → (0 < width) × (width ≤ 8)
+    → class + cond is_signed 1 0 ≤ width
+    → CoversBelow width word more
+    → (ends_at class more || is_blank 8 more) ≡ true
+    → IsMore (cut width is_signed word) more
+cut_is_short width class is_signed word more (some_bytes, few) short covers either =
+    cut_less width is_signed word more covers λ _ known i late inside.
+      let ends : ends_at class more ≡ true =
+        grind_qf only (either, still_known width 8 word more few covers known) in
+      let zeros = λ (index : ℕ) (past : class ≤ index) (within : index < 8).
+        zero_byte (more index) (zero_beyond class index more ends past within) in
+      fills is_signed short i (zeros i (omega only (short, late)) inside) zeros
+  where
+    no_sign : (last top other : Byte)
+        → Covers last top
+        → IsByte top 0
+        → IsByte other 0
+        → Covers (sign_of last) other
+    no_sign record { bits = none; .. } _ other _ _ _ = covers_unknown other
+    no_sign record { bits = some n; .. } _ other covers_last (m, has, top_zero) other_zero =
+        let (k, also, same) = covers_last.bits n refl in
+        let alike : k ≡ m = some-injective _ _ (sym also ∙ has) in
+        let low : leb 128 (n % 256) ≡ false = grind_qf only (same, alike, top_zero) in
+        rw low (covers_zero 0 other other_zero)
+
+    fills : (signed : Bool)
+        → class + cond signed 1 0 ≤ width
+        → (i : ℕ) → IsByte (more i) 0
+        → ((index : ℕ) → class ≤ index → index < 8 → IsByte (more index) 0)
+        → Covers (filling width signed word i) (more i)
+    fills false _ i is_zero _ = covers_zero i (more i) is_zero
+    fills true room i here zeros =
+        no_sign (word (width - 1)) (more (width - 1)) (more i)
+          (covers (width - 1) (omega only some_bytes))
+          (zeros (width - 1) (omega only room) (omega only (some_bytes, few))) here
+
+pub widened_ends : (width : ℕ) (word : Word)
+    → (ends_at width (widened_from width false word) || is_blank 8 (widened_from width false word))
+      ≡ true
+widened_ends width word =
+    by_test (is_blank width word) (λ blank. rw blank (grind_qf only))
+      λ known.
+        let ends : ends_at width (low_part width word (plain 0)) ≡ true =
+          all_below_of_forall 8 (λ i. ltb i width || is_zero (low_part width word (plain 0) i))
+            λ i _.
+              by_test (ltb i width) (λ early. rw early)
+                λ late. rw (late, no_digit_beyond 0 0 i (omega only) (omega only)) in
+        rw (known, ends)
+
+-- ## Numbers
+
+low_digit : (width n i : ℕ) → i < width → digit (n % 256 ^ width) i ≡ digit n i
+low_digit width n = bytes_of_low_part width _ n (mod-mod n (256 ^ width))
+
+some_power : (width : ℕ) → 0 < 256 ^ width
+some_power width = omega only (one-le-pow width 256 (omega only))
+
+high_digit : (width high low j : ℕ)
+    → low < 256 ^ width
+    → digit (high * 256 ^ width + low) (width + j) ≡ digit high j
+high_digit width high low j small =
+    let above : (high * 256 ^ width + low) / 256 ^ width ≡ high =
+      omega only (mul-add-div_right (some_power width) high low, div-eq_of_lt small) in
+    sym (word_bytes-shift _ width j) ∙ ap (λ n. digit n j) above
+
+all_ones : (count j : ℕ) → count ≤ 8 → j < count → digit (256 ^ count - 1) j ≡ 255
+all_ones count j few inside =
+    let each =
+      of_all_below 9 (λ n. all_below 8 λ k. eqb (digit (256 ^ n - 1) k) (cond (ltb k n) 255 0)) refl
+        count (omega only few) in
+    let here =
+      of_all_below 8 (λ k. eqb (digit (256 ^ count - 1) k) (cond (ltb k count) 255 0)) each j
+        (omega only (few, inside)) in
+    grind_qf only (here, inside)
+
+top_digit : (width part : ℕ)
+    → is_width width ≡ true
+    → part < 256 ^ width
+    → leb 128 (digit part (width - 1)) ≡ ltb ((256 ^ width - 1) / 2) part
+top_digit width part is_it =
+    by_width
+      (λ own. part < 256 ^ own → leb 128 (digit part (own - 1)) ≡ ltb ((256 ^ own - 1) / 2) part)
+      (λ small. grind_qf only small) (λ small. grind_qf only small) (λ small. grind_qf only small)
+      (λ small. grind_qf only small) width is_it
+
+-- What `extended` of `flat_ir` ensures.
+pub record IsExtended (n width : ℕ) (is_signed : Bool) (result : ℕ) : Type 0 where
+  pub unsigned : is_signed ≡ false → result ≡ n % 256 ^ width
+  pub low_bytes : result % 256 ^ width ≡ n % 256 ^ width
+  pub signed :
+      is_signed ≡ true
+      → is_width width ≡ true
+      → result ≡ sign_extend (width_of width) w64 (n % 256 ^ width)
+
+pub cut_number : (n width result : ℕ) (is_signed : Bool)
+    → (0 < width) × (width ≤ 8)
+    → IsExtended n width is_signed result
+    → IsMore (cut width is_signed (plain n)) (plain result)
+cut_number n width result is_signed (some_bytes, few) it =
+    cut_less width is_signed (plain n) (plain result)
+      (λ i early.
+        same_digit n i result i (sym (bytes_of_low_part width result n it.low_bytes i early)))
+      λ whole _ i late inside. fills is_signed refl (grind_qf only whole) i late inside
+  where
+    fills : (signed : Bool)
+        → is_signed ≡ signed
+        → is_width width ≡ true
+        → (i : ℕ) → width ≤ i
+        → i < 8
+        → Covers (filling width signed (plain n) i) (plain result i)
+    fills false unsigned _ i late _ =
+        let part = mod-lt n (some_power width) in
+        covers_zero i _ (
+          rw (← no_digit_beyond width result i (rw (it.unsigned unsigned) part) late)
+            (plain_byte result i none))
+    fills true signed is_it i late inside =
+        let part = n % 256 ^ width in
+        let small = mod-lt n (some_power width) in
+        let top : leb 128 (digit n (width - 1) % 256) ≡ ltb ((256 ^ width - 1) / 2) part =
+          ap (leb 128) (mod-mod _ 256 ∙ sym (low_digit width n (width - 1) (omega only some_bytes)))
+          ∙ top_digit width part is_it small in
+        by_test (ltb ((256 ^ width - 1) / 2) part)
+          (λ negative.
+            let at : i ≡ width + (i - width) = omega only late in
+            let ones : digit result i ≡ 255 =
+              ap (λ own. digit own i)
+                (it.signed signed is_it
+                  ∙ extend_negative width is_it part small (grind_qf only negative))
+              ∙ ap (digit _) at
+              ∙ high_digit width _ part (i - width) small
+              ∙ all_ones (8 - width) (i - width) (omega only) (omega only (late, inside)) in
+            rw (top ∙ negative) (same_digit 255 0 result i (sym ones)))
+          λ positive.
+            let same =
+              it.signed signed is_it ∙ extend_positive width is_it part (grind_qf only positive) in
+            rw (top ∙ positive)
+              (same_digit 0 0 result i (sym (no_digit_beyond width result i (rw same small) late)))
+
+pub moved_number : (start n i : ℕ)
+    → i + start < 8
+    → Covers (moved_down start (plain n) i) (plain (n / 256 ^ start) i)
+moved_number start n i inside =
+    let turned : start + i ≡ i + start = omega only in
+    rw (moved_byte start i (plain n) inside)
+      (same_digit n _ _ i (sym (word_bytes-shift n start i ∙ ap (digit n) turned)))
+
+-- ## Inserting
+
+mod _ (word : Word) (start width : ℕ) (part above : Word) where
+  pub below_part : (i : ℕ) → i < start → inserted word start width part above i ≡ word i
+  below_part i early = let is_low : ltb i start ≡ true = grind_qf only early in rw is_low
+
+  pub in_part : (i : ℕ)
+      → (start ≤ i) × (i < start + width)
+      → inserted word start width part above i ≡ part (i - start)
+  in_part i inside =
+      let tests : (ltb i start ≡ false) × (ltb i (start + width) ≡ true) = grind_qf only inside in
+      rw (tests.0, tests.1)
+
+  pub above_part : (i : ℕ) → start + width ≤ i → inserted word start width part above i ≡ above i
+  above_part i late =
+      let tests : (ltb i start ≡ false) × (ltb i (start + width) ≡ false) = grind_qf only late in
+      rw (tests.0, tests.1)
+
+  pub inserted_less : (more : Word)
+      → ((i : ℕ) → i < start → i < 8 → Covers (word i) (more i))
+      → ((i : ℕ) → (start ≤ i) × (i < start + width) → i < 8 → Covers (part (i - start)) (more i))
+      → ((i : ℕ) → start + width ≤ i → i < 8 → Covers (above i) (more i))
+      → IsMore (inserted word start width part above) more
+  inserted_less _ low middle high = by_bytes λ i inside.
+      by_test (ltb i start) (λ early. rw early (low i (grind_qf only early) inside))
+        λ later.
+          by_test (ltb i (start + width))
+            (λ within. rw (later, within) (middle i (grind_qf only (later, within)) inside))
+            λ late. rw (later, late) (high i (grind_qf only late) inside)
+
+is_native_and : (a b : ℕ) → bit_and a b ≡ native_and a b
+is_native_and _ _ = refl
+
+is_native_or : (a b : ℕ) → bit_or a b ≡ native_or a b
+is_native_or _ _ = refl
+
+digit-bit_and : (a b i : ℕ) → i < 8 → digit (bit_and a b) i ≡ bit_and (digit a i) (digit b i)
+digit-bit_and a b i inside =
+    rw (is_native_and a b, is_native_and (digit a i) (digit b i), byte_power i (omega only inside),
+        bit_and-div-two-pow)
+      (bit_and-mod-two-pow 8 (a / 2 ^ (8 * i)) (b / 2 ^ (8 * i)))
+
+digit-bit_or : (a b i : ℕ) → i < 8 → digit (bit_or a b) i ≡ bit_or (digit a i) (digit b i)
+digit-bit_or a b i inside =
+    rw (is_native_or a b, is_native_or (digit a i) (digit b i), byte_power i (omega only inside),
+        bit_or-div-two-pow)
+      (bit_or-mod-two-pow 8 (a / 2 ^ (8 * i)) (b / 2 ^ (8 * i)))
+
+whole_byte : (n : ℕ) → bit_and (n % 256) 255 ≡ n % 256
+whole_byte n = eq_of_all_below 256 (λ it. bit_and it 255) (λ it. it) refl (n % 256) (omega only)
+
+-- The bytes of `x` that `kept` keeps, with those of `y` put in.
+mod _ (x kept y start width : ℕ) where
+  abbrev pub put_in : ℕ
+  put_in = bit_or (bit_and x kept) (y % 256 ^ width * 256 ^ start % 2 ^ 64)
+
+  moved_up : (i : ℕ)
+      → i < 8
+      → digit (y % 256 ^ width * 256 ^ start % 2 ^ 64) i ≡ digit (y % 256 ^ width * 256 ^ start) i
+  moved_up = low_digit 8 _
+
+  from_part : (i : ℕ)
+      → start ≤ i
+      → digit (y % 256 ^ width * 256 ^ start) i ≡ digit (y % 256 ^ width) (i - start)
+  from_part i late =
+      let at : i ≡ start + (i - start) = omega only late in
+      let whole : y % 256 ^ width * 256 ^ start ≡ y % 256 ^ width * 256 ^ start + 0 = omega only in
+      ap (digit _) at
+      ∙ ap (λ n. digit n (start + (i - start))) whole
+      ∙ high_digit start _ 0 (i - start) (some_power start)
+
+  pub keeps_digit : (i : ℕ)
+      → i < 8
+      → digit kept i ≡ 255
+      → (i < start) ⊎ (start + width ≤ i)
+      → digit put_in i ≡ digit x i
+  keeps_digit i inside is_kept outside =
+      let empty : digit (y % 256 ^ width * 256 ^ start) i ≡ 0 = elim outside [
+        | inl early ↦
+            bytes_of_low_part start _ 0
+              (mul-mod_left (y % 256 ^ width) (256 ^ start) ∙ sym (zero-mod (256 ^ start))) i early
+            ∙ no_digit_beyond 0 0 i (omega only) (omega only)
+        | inr late ↦
+            from_part i (omega only late)
+            ∙ no_digit_beyond width _ (i - start) (mod-lt y (some_power width)) (omega only late)
+      ] in
+      digit-bit_or (bit_and x kept) (y % 256 ^ width * 256 ^ start % 2 ^ 64) i inside
+      ∙ rw (moved_up i inside ∙ empty, digit-bit_and x kept i inside, is_kept)
+          (bit_or-zero _ ∙ whole_byte _)
+
+  pub puts_digit : (i : ℕ)
+      → i < 8
+      → digit kept i ≡ 0
+      → (start ≤ i) × (i < start + width)
+      → digit put_in i ≡ digit y (i - start)
+  puts_digit i inside is_dropped within =
+      digit-bit_or (bit_and x kept) (y % 256 ^ width * 256 ^ start % 2 ^ 64) i inside
+      ∙ rw (digit-bit_and x kept i inside, is_dropped, bit_and-zero, zero-bit_or)
+          (moved_up i inside
+            ∙ from_part i within.0
+            ∙ low_digit width y (i - start) (omega only within))

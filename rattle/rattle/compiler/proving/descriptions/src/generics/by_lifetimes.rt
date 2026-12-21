@@ -1,0 +1,215 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a bound binds for an associated type that takes lifetimes: the type, and a table for each of
+//! its two families. Its own bounds come after the trait's other parts, which they may mention.
+
+ghost { from Rattle.descriptions.specs.Internal.Binders use ArePlain, Grows };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::assuming::{Job, Nesting, Opened};
+use super::binding::whole_name;
+use super::{Assumed, Binder, Generics, ListLengths};
+use crate::Error;
+use crate::terms::{call, variable, word};
+use crate::values::{Arguments, Node, Region, Value};
+use antt::Term;
+use types::{BoundRef, FamilyRef, Head, Lifetime, PartRef, TypeRef};
+
+/// The state of the generics before `pass_over`.
+#[derive(Clone, Copy)]
+pub(super) struct PassingOver {
+    binders: usize,
+    unconditional: usize,
+    lists: ListLengths,
+    prefix: &'static str,
+}
+
+impl<'a> Generics<'a> {
+    pub(super) fn bind_family(
+        &mut self,
+        declared: FamilyRef<'a>,
+        outer: &Opened<'a>,
+        fixed: Option<Value<'a>>,
+    ) -> Value<'a>
+        ensures { Grows self.old self.new }
+    {
+        let (family, subject) = (declared.get(), &outer.subject);
+        let (stem, mut parts) = (self.name_for(subject), vec![subject.clone()]);
+        let plain = format!("{stem}-{}", family.item().name());
+        if let Some(ty) = fixed {
+            self.binders.push((String::from("_"), Binder::Fixed));
+            parts.push(ty);
+        } else if family.has_type()
+            && let Some(others) = family.type_count().checked_sub(1)
+        {
+            let name = self.name_type(plain);
+            self.binders
+                .push((name.clone(), Binder::Family(others as u64)));
+            parts.push(self.values.add(Node::Type(name)));
+        } else if family.has_type() {
+            let name = self.name_type(plain);
+            if family.lifetime_count() > 0 {
+                self.lives
+                    .owners
+                    .push((name.clone(), outer.witness.clone()));
+            }
+            parts.push(self.bind_open_type(name, family.lifetime_count()));
+        }
+
+        let name = self.unused_name(format!("{stem}-table"));
+        self.binders
+            .push((name.clone(), Binder::Any(word("AnyTable"))));
+        self.values
+            .add(Node::Bound(name, declared.as_trait(), parts))
+    }
+
+    /// An associated type that a bound leaves open.
+    pub(super) fn bind_open_type(&mut self, name: String, lifetimes: usize) -> Value<'a>
+        ensures { Grows self.old self.new }
+    {
+        if lifetimes == 0 {
+            return self.bind_type(name, false);
+        }
+        self.values.wholes.push(whole_name(&name));
+        self.binders
+            .push((name.clone(), Binder::ByLifetimes(lifetimes)));
+        self.values.add(Node::Type(name))
+    }
+
+    /// The lifetimes of a bound's `Self`, if that is such a type and the bound is for all of them.
+    pub(super) fn given_to_subject(&self, bound: &Assumed<'a>) -> Vec<Region> {
+        let (true, Some(subject)) = (bound.is_by_lifetimes, bound.at.values.first()) else {
+            return Vec::new();
+        };
+        match subject.as_added() {
+            Node::Given(inner, given) if matches!(inner.as_added(), Node::Type(_)) => {
+                given.regions.clone()
+            }
+            Node::Type(name) => {
+                let general = Arguments::none().with_arguments(self.lifetimes_of_type(name));
+                general.regions.clone()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn lifetimes_of_type(&self, name: &String) -> usize {
+        match self.binders.iter().find(|it| it.0 == *name) {
+            Some((_, Binder::ByLifetimes(count))) => *count,
+            _ => 0,
+        }
+    }
+
+    /// A witness that its bound fixes. A header binds nothing for it, but a function of the generics is passed it.
+    pub(super) fn pass_over(
+        &mut self,
+        bound: BoundRef<'a>,
+        at: &Arguments<'a>,
+        nesting: Nesting,
+    ) -> Result<Vec<Job<'a>>, Error>
+        ensures grows { Grows self.old self.new }
+        ensures plain { IfOk result λ it. ArePlain it }
+    {
+        let before = PassingOver {
+            binders: self.binders.len(),
+            unconditional: self.unconditional.len(),
+            lists: self.start_lists(),
+            prefix: std::mem::replace(&mut self.prefix, "this-"),
+        };
+        let (_witness, mut jobs) = self.open(bound, at, &[], nesting.unrelated())?;
+        jobs.push(Job::EndPassingOver(before));
+        Ok(jobs)
+    }
+
+    pub(super) fn end_passing_over(&mut self, before: PassingOver)
+        ensures { Grows self.old self.new }
+    {
+        self.prefix = before.prefix;
+        self.truncate_lists(before.lists);
+        self.unconditional.truncate(before.unconditional);
+        for index in before.binders..self.binders.len() {
+            self.passed_over.push(index);
+        }
+    }
+
+    pub(super) fn assume_family_bounds(&mut self, outer: &Opened<'a>) -> Result<Vec<Job<'a>>, Error>
+        ensures grows { Grows self.old self.new }
+        ensures plain { IfOk result λ it. ArePlain it }
+    {
+        let (mut jobs, mut tables) = (Vec::new(), Vec::new());
+        for (declared, table) in self.values.families_of(&outer.witness)? {
+            let family = declared.get();
+            if family.type_count() > 0 {
+                continue;
+            }
+            let mut inside = outer.inside.clone().with_arguments(family.lifetime_count());
+            inside.values.push(table.clone());
+
+            let mut nesting = outer.deeper;
+            nesting.arguments = family.lifetime_count();
+            nesting.provisos = Some(
+                self.lives
+                    .add_provisos(&mut self.values, declared.provisos(), &inside)?,
+            );
+            for part in declared.as_trait().parts() {
+                if let PartRef::Witness(bound) = part {
+                    jobs.push(Job::AddBound(table.clone(), bound, inside.clone(), nesting));
+                }
+            }
+            tables.push((table, family.lifetime_count()));
+        }
+        jobs.push(Job::AskTables(tables));
+        Ok(jobs)
+    }
+
+    /// Each comes with how many lifetimes its family takes.
+    pub(super) fn ask_tables(&mut self, tables: Vec<(Value<'a>, usize)>) -> Result<(), Error>
+        ensures { Grows self.old self.new }
+    {
+        for (table, lifetimes) in tables {
+            let Node::Bound(name, ..) = self.values.node(&table) else {
+                return Err(Error::NoPlace);
+            };
+            let parts = self.values.parts_in_mir(&table)?;
+            self.ask_always(
+                lifetimes,
+                call(word("has_parts"), vec![variable(&name), parts]),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn ask_always(&mut self, lifetimes: usize, constraints: Term)
+        ensures { Grows self.old self.new }
+    {
+        let all = call(
+            word("at_any_lifetimes"),
+            vec![Term::Number(lifetimes as u64), constraints],
+        );
+        self.add_where(word("where_met").apply(all));
+    }
+}
+
+/// `for<'a> T::Item<'a>: Bound` is described as if the type declared it, so what it binds are arguments.
+/// They also are if the bound leaves an associated type open, which is then a function of them.
+pub(super) fn lifetimes_taken(bound: BoundRef<'_>) -> Vec<Region> {
+    let mut taken = Vec::new();
+    if bound.has_types_by_lifetimes() || is_family_under_binder(bound.subject) {
+        for index in 0..bound.binds as usize {
+            taken.push(Region::OfBound(index));
+        }
+    }
+    taken
+}
+
+fn is_family_under_binder(ty: TypeRef<'_>) -> bool {
+    let Some(family) = ty.only_child() else {
+        return false;
+    };
+    matches!(family.head(), Head::Apply(_))
+        && family
+            .lifetimes()
+            .iter()
+            .any(|it| matches!(it, Lifetime::HigherRanked { .. }))
+}

@@ -1,0 +1,600 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One step of each operation, and the two steps of those that let words out.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    alu_result, call_step, computing_step, constant_step, copy_step, frame_step, gives_up,
+    incoming_result, incoming_step, jump_step, load_step, loop_step, only_computes, outgoing_step,
+    return_step, store_step
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, about_to_send, act, address, after_call, alu_mark, calls, changed, computed,
+    fits_vector, forbidden, giving, has_class, having_loaded, hidden_offset, is_as, is_float_value,
+    meaning, move, next, number, only, onward, pending, perform, returns, sending, settle_all,
+    stack_words, step, value, word, word_for
+from Rattle.flat_ir.specs.Operators use alu_of, is_wide, is_width, widened, width_of
+from Rattle.flat_ir.specs.Program use
+    Placement, Program, callee_of, indirect_call, key_of, never, parameter_keys, result_keys,
+    symbol_call, target
+from Rattle.flat_ir.specs.Words use
+    Word, is_marked, low_part, number_in, plain, pointing, settled, unknown, unknown_byte
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Never use forbidden_is_dropped
+from Rattle.flat_rules.specs.Lemmas.Words use number_in-pointing, number_spelled, plain_byte
+from Rattle.flat_rules.specs.Running use
+    IsAt, IsRunning, OrDropped, Runs, Steps, ground, is_dropped, move_at, moves_on, reading
+from Rattle.flat_stages.specs.Lemmas.Monotone use meaning_is_monotone
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp
+from Rattle.o3_interface.specs.Frame use space
+from Rattle.o3_interface.specs.Held use Held, memory_of, ◌≼◌
+from Rattle.o3_interface.specs.Lowered use
+    EveryStep, MirState, Points, held_at, leads_later, leads_now, memory_at
+from Rattle.o3_interface.specs.Names use Names
+from Rattle.o3_refinement.specs.Lemmas.Stretches use leads_then, steps_with
+from Rattle.o3_tracking.specs.Activation use Activation, Ends, Goes
+from Rattle.o3_tracking.specs.Builtins.Memory use Allows, MayRead, MayWrite
+from Rattle.o3_tracking.specs.Tracks use Tracks
+from Rattle.wide_run.specs.Run use Act, Bytes, Junk, go, load, perm_of, store
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use any, ◌>>=◌
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use allowed_of_each
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub number_is :
+    (program : Program) (placement : Placement) (now : State) (width index n : ℕ) (mark : Option ℕ)
+    → is_as program placement false index ≡ true
+    → value program placement now index ≡ some (pointing mark n)
+    → n < 256 ^ width
+    → number program placement now width index ≡ some n
+number_is program placement now width index n mark is_word has small =
+    let found : word program placement now index ≡ some (pointing mark n) = rw is_word has in
+    ap (λ it. it >>= number_in width) found
+    ∙ number_in-pointing width n mark
+    ∙ ap some (mod-eq_of_lt small)
+
+pub address_is : (program : Program) (placement : Placement) (now : State) (op : Op) (base : ℕ)
+    → eqb op.b 0 ≡ true
+    → leb op.x 3 ≡ true
+    → number program placement now 8 op.a ≡ some base
+    → address program placement now op ≡ some ((base + widened op.d) % 2 ^ 64)
+address_is _ _ _ op base has_no_index small has_base =
+    let same : base + 0 * 2 ^ op.x ≡ base = omega only in rw (has_base, has_no_index, small, same)
+
+pub number_came : (program : Program) (placement : Placement) (now : State) (index n : ℕ)
+    → is_as program placement false index ≡ true
+    → value program placement now index ≡ some (low_part 8 (plain n) unknown)
+    → n < 2 ^ 64
+    → number program placement now 8 index ≡ some n
+number_came program placement now index n is_word has small =
+    let own = low_part 8 (plain n) unknown in
+    let found : word program placement now index ≡ some own = rw is_word has in
+    ap (λ it. it >>= number_in 8) found
+    ∙ number_spelled 8 n own (λ i inside.
+      let early : ltb i 8 ≡ true = grind_qf only inside in rw early (plain_byte n i none))
+    ∙ ap some (omega only small)
+
+mod _ (program : Program) (placement : Placement) (now : State) (symbol : ℕ → ℕ) (op : Op) where
+  pub moves : {it : Move}
+      → IsAt program now op
+      → now.gives_up ≡ false
+      → step program placement now symbol op ≡ some it
+      → move program placement now symbol ≡ it
+  unfolding move
+  moves at goes_on steps = rw (at.has_op, at.may_run, steps, goes_on)
+
+  pub computed-alu : (operator : BinOp) (left right : ℕ)
+      → op.kind ≡ Kind.Alu
+      → alu_of op.x ≡ some operator
+      → is_wide op.width ≡ true
+      → number program placement now op.width op.a ≡ some left
+      → number program placement now op.width op.b ≡ some right
+      → computed program placement now symbol op
+        ≡ some (
+            pointing
+              (alu_mark program placement now op)
+              (bin operator (width_of op.width) left right))
+  computed-alu _ _ _ kind has_operator wide has_left has_right =
+      alu_result program placement now symbol op kind ∙ rw (has_operator, wide, has_left, has_right)
+
+-- A round starts without the values of the one before.
+abbrev pub in_loop : Program → Placement → State → State
+in_loop program placement now = record (onward program placement now) {
+  values = λ index. cond (ltb index now.position) (now.values index) none;
+}
+
+-- Where a call comes back to.
+abbrev pub called_back : Program → Placement → State → Op → (results : List ℕ) → State
+called_back program placement now op results = record (after_call program placement now) {
+  position = cond (eqb op.x 3) (length program.ops) (suc now.position);
+  gives_up = false;
+  incoming = word_for result_keys results;
+}
+
+still_at : {program : Program} (placement : Placement) {now : State} {op : Op}
+    → IsAt program now op
+    → (junk : Junk) (words : List ℕ)
+    → IsAt program (about_to_send program placement now junk words) op
+still_at _ at _ _ = record { has_op = at.has_op; may_run = at.may_run }
+
+mod _ {call : Activation} {program : Program} {placement : Placement}
+    (running : IsRunning call program placement) where
+  is_never : call.scene.names.callee never ≡ callee_of program 0 0
+  is_never = ap (λ (names : Names). names.callee never) running.has_names
+
+  mod _ (held : Held) where
+    is_real : (start width : ℕ) (can : Permission → Bool) (is_float : Bool)
+        → cond is_float (fits_vector width) (is_width width) ≡ true
+        → Allows can (ground call.frame program placement held) start width
+        → leb (2 ^ 63) start ≡ false
+    is_real _ width _ _ fits may =
+        let has_bytes : 0 < width = grind_qf only fits in grind_qf only (may 0 has_bytes).1
+
+    is_allowed : (bytes : Bytes) (start width : ℕ) (can : Permission → Bool)
+        → Allows can (ground call.frame program placement held) start width
+        → allowed can (perm_of (memory_of (space call.frame) held bytes)) width start ≡ true
+    is_allowed _ start width can may =
+        true_of_Passes _ (allowed_of_each can _ width start λ i inside. rw (may i inside).0 tt)
+
+  pub gave_up : {held : Held} {Next : State → Bytes → Type 0} {now : State} {bytes : Bytes}
+      → now.gives_up ≡ true
+      → Steps call.frame program placement held Next now bytes
+  gave_up {now} {bytes} does = is_dropped (
+      forbidden_is_dropped program placement call.scene call.frame now bytes is_never
+        (gives_up program placement now _ does))
+
+  mod _ {held : Held} {Next : State → Bytes → Type 0} where
+    pub arrived : {now : State} {bytes : Bytes}
+        → Next now bytes
+        → Runs call.frame program placement held Next now bytes
+    arrived it = leads_now (inl it)
+
+    pub runs : {now : State} {bytes : Bytes}
+        → Steps call.frame program placement held Next now bytes
+        → Runs call.frame program placement held Next now bytes
+    runs (is_dropped dropped) = leads_now (inr dropped)
+    runs {now} {bytes} (moves_on steps) = by _ refl steps
+      where
+        by : (action : Act State)
+            → act program placement now (memory_of (space call.frame) held bytes) ≡ action
+            → EveryStep (Runs call.frame program placement held Next) action
+            → Runs call.frame program placement held Next now bytes
+        by (go later after) went each = leads_later later after went each
+        by _ _ wrong = absurd wrong
+
+    -- ## One stretch after another
+
+    mod _ {First : State → Bytes → Type 0}
+        (then : (now : State) (bytes : Bytes)
+          → First now bytes
+          → Runs call.frame program placement held Next now bytes) where
+      pub runs_then : {now : State} {bytes : Bytes}
+          → Runs call.frame program placement held First now bytes
+          → Runs call.frame program placement held Next now bytes
+      runs_then {now} {bytes} (leads_now (inl first)) = then now bytes first
+      runs_then (leads_now (inr dropped)) = leads_now (inr dropped)
+      runs_then (leads_later later after went each) =
+          leads_later later after went λ junk. runs_then (each junk)
+
+      pub steps_then : {now : State} {bytes : Bytes}
+          → Steps call.frame program placement held First now bytes
+          → Steps call.frame program placement held Next now bytes
+      steps_then (is_dropped dropped) = is_dropped dropped
+      steps_then (moves_on steps) = moves_on (by _ steps)
+        where
+          by : (action : Act State)
+              → EveryStep (Runs call.frame program placement held First) action
+              → EveryStep (Runs call.frame program placement held Next) action
+          by (go _ _) each = λ junk. runs_then (each junk)
+          by _ wrong = absurd wrong
+
+    mod _ {now : State} {bytes : Bytes} (op : Op) (at : IsAt program now op) where
+      pub by_move : (it : Move)
+          → step program placement now (space call.frame).symbol op ≡ some it
+          → (now.gives_up ≡ false
+              → (it ≡ forbidden program placement now)
+                ⊎ EveryStep
+                    (Runs call.frame program placement held Next)
+                    (perform it (memory_of (space call.frame) held bytes)))
+          → Steps call.frame program placement held Next now bytes
+      by_move it steps then = by_test now.gives_up gave_up λ goes_on.
+          let moved = moves program placement now _ op at goes_on steps in
+          elim (then goes_on) [
+            | inl is_forbidden ↦ is_dropped (
+                forbidden_is_dropped program placement call.scene call.frame now bytes is_never
+                  (moved ∙ is_forbidden))
+            | inr each ↦ moves_on (
+                subst⁻¹
+                  (λ own.
+                    EveryStep (Runs call.frame program placement held Next)
+                      (perform own (memory_of (space call.frame) held bytes)))
+                  moved each)
+          ]
+
+      pub by_going : (later : State)
+          → step program placement now (space call.frame).symbol op
+            ≡ some (only program placement now later)
+          → Runs call.frame program placement held Next later bytes
+          → Steps call.frame program placement held Next now bytes
+      by_going _ steps rest = by_move _ steps λ _. inr λ _. rest
+
+      -- ## Words
+
+      pub at_constant :
+          op.kind ≡ Kind.Constant
+          → Runs call.frame program placement held Next (next program placement now) bytes
+          → Steps call.frame program placement held Next now bytes
+      at_constant kind = by_going _ (constant_step program placement now _ op kind)
+
+      -- The object's scope starts.
+      pub at_frame :
+          op.kind ≡ Kind.Frame
+          → eqb op.x 0 ≡ false
+          → Runs call.frame program placement held Next
+              (record (next program placement now) {
+                hidden = changed now.hidden op.c λ _. unknown_byte;
+              })
+              bytes
+          → Steps call.frame program placement held Next now bytes
+      at_frame kind starts = by_going _ (frame_step program placement now _ op kind ∙ rw starts)
+
+      pub at_incoming : (bits : ℕ)
+          → op.kind ≡ Kind.Incoming
+          → eqb op.class (cond (leb 16 op.x && ltb op.x 32) 16 8) ≡ true
+          → now.incoming (key_of op) ≡ some bits
+          → Runs call.frame program placement held Next
+              (giving program placement now
+                (next program placement now)
+                (low_part 8 (plain bits) unknown))
+              bytes
+          → Steps call.frame program placement held Next now bytes
+      at_incoming _ kind has_class came = by_going _ (
+          incoming_step program placement now _ op kind
+          ∙ rw (incoming_result program placement now (space call.frame).symbol op kind, has_class,
+              came))
+
+      pub at_computed : (it : Word)
+          → only_computes op.kind ≡ true
+          → computed program placement now (space call.frame).symbol op ≡ some it
+          → has_class program placement now op it ≡ true
+          → Runs call.frame program placement held Next
+              (giving program placement now (onward program placement now) it)
+              bytes
+          → Steps call.frame program placement held Next now bytes
+      at_computed _ kind gives fits =
+          by_going _ (computing_step program placement now _ op kind ∙ rw (gives, fits))
+
+      pub at_outgoing : (it : Word)
+          → op.kind ≡ Kind.Outgoing
+          → eqb op.x 32 || is_as program placement (leb 16 op.x) op.a ≡ true
+          → value program placement now op.a ≡ some it
+          → Runs call.frame program placement held Next
+              (record (onward program placement now) { outgoing = (key_of op, it) ∷ now.outgoing })
+              bytes
+          → Steps call.frame program placement held Next now bytes
+      at_outgoing _ kind fits has =
+          by_going _ (outgoing_step program placement now _ op kind ∙ rw (fits, has))
+
+      -- ## Control
+
+      pub at_loop :
+          op.kind ≡ Kind.Loop
+          → Runs call.frame program placement held Next (in_loop program placement now) bytes
+          → Steps call.frame program placement held Next now bytes
+      at_loop kind = by_going _ (loop_step program placement now _ op kind)
+
+      pub at_jump : (position : ℕ)
+          → op.kind ≡ Kind.Jump
+          → target program now.position op.c ≡ some position
+          → Runs call.frame program placement held Next
+              (record (onward program placement now) { position = position })
+              bytes
+          → Steps call.frame program placement held Next now bytes
+      at_jump _ kind lands = by_going _ (jump_step program placement now _ op kind ∙ rw lands)
+
+      -- ## Memory
+
+      pub at_load : (start : ℕ) (later : State)
+          → op.kind ≡ Kind.Load
+          → cond (eqb op.class 16) (fits_vector op.width) (is_width op.width) ≡ true
+          → address program placement now op ≡ some start
+          → MayRead (ground call.frame program placement held) start op.width
+          → having_loaded program placement now op (plain (load_bytes bytes op.width start))
+            ≡ some later
+          → Runs call.frame program placement held Next later bytes
+          → Steps call.frame program placement held Next now bytes
+      unfolding load
+      at_load start later kind fits has_address may loaded rest =
+          let is_low = is_real held start op.width can_read _ fits may in
+          let reads = is_allowed held bytes start op.width can_read may in
+          by_move
+            (Move.reads op.width start λ bits. having_loaded program placement now op (plain bits))
+            (load_step program placement now _ op kind ∙ rw (fits, has_address, is_low))
+            λ _. inr (rw (reads, loaded) λ _. rest)
+
+      pub at_hidden_load : (start object offset : ℕ) (later : State)
+          → op.kind ≡ Kind.Load
+          → cond (eqb op.class 16) (fits_vector op.width) (is_width op.width) ≡ true
+          → address program placement now op ≡ some start
+          → 2 ^ 63 ≤ start
+          → hidden_offset program placement now op.a start op.width ≡ some (object, offset)
+          → having_loaded program placement now op (λ index. now.hidden object (offset + index))
+            ≡ some later
+          → Runs call.frame program placement held Next later bytes
+          → Steps call.frame program placement held Next now bytes
+      at_hidden_load start _ _ _ kind fits has_address is_high reaches loaded =
+          let is_hidden : leb (2 ^ 63) start ≡ true = grind_qf only is_high in
+          by_going _ (
+            load_step program placement now _ op kind
+            ∙ rw (fits, has_address, is_hidden, reaches, loaded))
+
+      pub at_hidden_store : (start object offset : ℕ) (it : Word)
+          → op.kind ≡ Kind.Store
+          → cond (is_float_value program placement op.c) (fits_vector op.width) (is_width op.width)
+            ≡ true
+          → address program placement now op ≡ some start
+          → value program placement now op.c ≡ some it
+          → 2 ^ 63 ≤ start
+          → hidden_offset program placement now op.a start op.width ≡ some (object, offset)
+          → Runs call.frame program placement held Next
+              (record (onward program placement now) {
+                hidden = changed now.hidden object λ other.
+                    cond
+                      (leb offset other && ltb other (offset + op.width))
+                      (it (other - offset))
+                      (now.hidden object other);
+              })
+              bytes
+          → Steps call.frame program placement held Next now bytes
+      at_hidden_store start _ _ _ kind fits has_address has_value is_high reaches =
+          let is_hidden : leb (2 ^ 63) start ≡ true = grind_qf only is_high in
+          by_going _ (
+            store_step program placement now _ op kind
+            ∙ rw (fits, has_address, has_value, is_hidden, reaches))
+
+    -- ## Two steps
+    --
+    -- The first settles the unknown bytes, and may give up.
+
+    mod _ {now : State} {bytes : Bytes} (op : Op) (at : IsAt program now op)
+        (is_first : now.sent ≡ none) where
+      pub at_store : (start : ℕ) (it : Word)
+          → op.kind ≡ Kind.Store
+          → cond (is_float_value program placement op.c) (fits_vector op.width) (is_width op.width)
+            ≡ true
+          → address program placement now op ≡ some start
+          → value program placement now op.c ≡ some it
+          → MayWrite (ground call.frame program placement held) start op.width
+          → (is_marked op.width it ≡ false
+              → (fill : ℕ)
+              → Runs call.frame program placement held Next
+                  (onward program placement now)
+                  (store_bytes bytes op.width start (settled op.width it fill)))
+          → Steps call.frame program placement held Next now bytes
+      unfolding store
+      at_store start it kind fits has_address has_value may rest =
+          let is_low = is_real held start op.width can_write _ fits may in
+          let writes = is_allowed held bytes start op.width can_write may in
+          by_test (is_marked op.width it)
+            (λ marked.
+              by_move op at (forbidden program placement now)
+                (store_step program placement now _ op kind
+                  ∙ rw (fits, has_address, has_value, is_low, marked))
+                λ _. inl refl)
+            λ is_plain.
+              let words = λ (junk : Junk). [ settled op.width it (junk 1) ] in
+              by_move op at
+                (Move.goes λ junk. about_to_send program placement now junk (words junk))
+                (store_step program placement now _ op kind
+                  ∙ rw (fits, has_address, has_value, is_low, is_plain, is_first))
+                λ went_on. inr λ junk.
+                  let ready = about_to_send program placement now junk (words junk) in
+                  let after = record (onward program placement ready) { sent = none } in
+                  runs (
+                    by_move op (still_at placement at junk (words junk))
+                      (Move.writes op.width start (settled op.width it (junk 1)) after)
+                      (store_step program placement ready _ op kind
+                        ∙ rw (fits, has_address, has_value, is_low, is_plain))
+                      λ goes_on.
+                        let same : after ≡ onward program placement now = λ i.
+                          record (onward program placement now) {
+                            gives_up = (goes_on ∙ sym went_on) i;
+                            sent = sym is_first i;
+                          } in
+                        inr (rw (writes, same) λ _. rest is_plain (junk 1)))
+
+      pub at_copy : (to from : Word) (target source : ℕ)
+          → op.kind ≡ Kind.Copy
+          → (word program placement now op.a ≡ some to) × (number_in 8 to ≡ some target)
+          → (word program placement now op.b ≡ some from) × (number_in 8 from ≡ some source)
+          → (is_marked 8 to || is_marked 8 from ≡ false
+              → (leb 16 op.d
+                    && ltb (max target source + op.d) (2 ^ 63)
+                    && (eqb target source
+                        || leb (target + op.d) source
+                        || leb (source + op.d) target)
+                  ≡ true)
+                × MayRead (ground call.frame program placement held) source op.d
+                × MayWrite (ground call.frame program placement held) target op.d
+                × Runs call.frame program placement held Next
+                    (onward program placement now)
+                    (store_bytes bytes op.d target (load_bytes bytes op.d source)))
+          → Steps call.frame program placement held Next now bytes
+      unfolding load store
+      at_copy to from target source kind (has_to, is_target) (has_from, is_source) rest =
+          by_test (is_marked 8 to || is_marked 8 from)
+            (λ marked.
+              by_move op at (forbidden program placement now)
+                (copy_step program placement now _ op kind ∙ rw (has_to, has_from, marked))
+                λ _. inl refl)
+            λ are_plain.
+              let (fits, may_read, may_write, then) = rest are_plain in
+              let reads = is_allowed held bytes source op.d can_read may_read in
+              let writes = is_allowed held bytes target op.d can_write may_write in
+              by_move op at (Move.goes λ junk. about_to_send program placement now junk [])
+                (copy_step program placement now _ op kind
+                  ∙ rw (has_to, has_from, are_plain, is_first))
+                λ went_on. inr λ junk.
+                  let ready = about_to_send program placement now junk [] in
+                  let after = record (onward program placement ready) { sent = none } in
+                  runs (
+                    by_move op (still_at placement at junk [])
+                      (Move.copies op.d source target after)
+                      (copy_step program placement ready _ op kind
+                        ∙ rw (has_to, has_from, are_plain, is_target, is_source, fits))
+                      λ goes_on.
+                        let same : after ≡ onward program placement now = λ i.
+                          record (onward program placement now) {
+                            gives_up = (goes_on ∙ sym went_on) i;
+                            sent = sym is_first i;
+                          } in
+                        inr (rw (reads, writes, same) λ _. then))
+
+      -- Of what the first step changes, `action` depends only on whether it gave up.
+      pub by_sending : (words : List Word) (action : (gives_up : Bool) → List ℕ → Move)
+          → ((junk : Junk) (numbers : List ℕ)
+              → let ready = about_to_send program placement now junk numbers in
+                step program placement ready (space call.frame).symbol op
+                ≡ some (sending program placement ready words (action ready.gives_up)))
+          → step program placement now (space call.frame).symbol op
+            ≡ some (sending program placement now words (action now.gives_up))
+          → (any (is_marked 8) words ≡ false
+              → (junk : Junk) (ready : State)
+              → move_at call.frame program placement ready ≡ action false (settle_all words junk)
+              → Next ready bytes)
+          → Steps call.frame program placement held Next now bytes
+      by_sending words action second first rest = by_move op at _ first λ _.
+          by_test (any (is_marked 8) words) (λ marked. inl (rw marked))
+            λ are_plain. inr (
+              rw (are_plain, is_first)
+                λ junk.
+                  let ready = about_to_send program placement now junk (settle_all words junk) in
+                  by_test ready.gives_up (λ does. runs (gave_up does))
+                    λ goes_on. arrived (
+                      rest are_plain junk ready (
+                        moves program placement ready _ op (still_at placement at junk _) goes_on
+                          (second junk _)
+                        ∙ rw (are_plain, goes_on))))
+
+      pub at_return :
+          op.kind ≡ Kind.Return
+          → let words = map (pending now.outgoing) result_keys in
+            (any (is_marked 8) words ≡ false
+              → (junk : Junk) (ready : State)
+              → move_at call.frame program placement ready ≡ returns (settle_all words junk)
+              → Next ready bytes)
+            → Steps call.frame program placement held Next now bytes
+      at_return kind =
+          by_sending (map (pending now.outgoing) result_keys) (λ _. returns)
+            (λ _ _. return_step program placement _ _ op kind)
+            (return_step program placement now _ op kind)
+
+      pub at_call :
+          op.kind ≡ Kind.Call
+          → let stack = stack_words now.outgoing in
+            let words = map (pending now.outgoing) (parameter_keys stack) in
+            let callee =
+              cond
+                (eqb op.x 1 || eqb op.x 2)
+                (indirect_call (eqb op.x 2) stack)
+                (symbol_call op.c stack) in
+            (eqb op.x 3 || placement.may_call ≡ true
+              → any (is_marked 8) words ≡ false
+              → (junk : Junk) (ready : State)
+              → move_at call.frame program placement ready
+                ≡ calls callee (settle_all words junk) (called_back program placement now op)
+              → Next ready bytes)
+            → Steps call.frame program placement held Next now bytes
+      at_call kind rest =
+          let stack = stack_words now.outgoing in
+          let callee =
+            cond (eqb op.x 1 || eqb op.x 2) (indirect_call (eqb op.x 2) stack)
+              (symbol_call op.c stack) in
+          by_test (eqb op.x 3 || placement.may_call)
+            (λ may.
+              by_sending (map (pending now.outgoing) (parameter_keys stack))
+                (λ flag words. calls callee words λ results.
+                  record (called_back program placement now op results) { gives_up = flag })
+                (λ junk numbers.
+                  call_step program placement (about_to_send program placement now junk numbers) _
+                    op kind
+                  ∙ rw may)
+                (call_step program placement now _ op kind ∙ rw may) (rest may))
+            λ may_not.
+              by_move op at (forbidden program placement now)
+                (call_step program placement now _ op kind ∙ rw may_not) λ _. inl refl
+
+  pub steps_holding_more :
+      {held more : Held} {Next : State → Bytes → Type 0} {now : State} {bytes : Bytes}
+      → held ≼ more
+      → Steps call.frame program placement held Next now bytes
+      → Steps call.frame program placement more Next now bytes
+  steps_holding_more _ (is_dropped dropped) = is_dropped dropped
+  steps_holding_more {held} {more} {Next} {now} {bytes} grows (moves_on steps) =
+      moves_on (by _ refl steps)
+    where
+      by : (action : Act State)
+          → act program placement now (memory_of (space call.frame) held bytes) ≡ action
+          → EveryStep (Runs call.frame program placement held Next) action
+          → EveryStep
+              (Runs call.frame program placement more Next)
+              (act program placement now (memory_of (space call.frame) more bytes))
+      by (go later after) went each =
+          let is_monotone = meaning_is_monotone program placement in
+          subst⁻¹ (EveryStep (Runs call.frame program placement more Next))
+            (steps_with _ (meaning program placement) is_monotone held more now bytes later after
+              grows went)
+            λ junk.
+              leads_then _ (meaning program placement) is_monotone held more grows _
+                (λ _ _ it. leads_now it) (each junk)
+      by _ _ wrong = absurd wrong
+
+  -- ## Beside MIR
+
+  mod _ {points : Points (meaning program placement)} {mir mid : Bool} {now : MirState}
+      {Holds : State → Bytes → Type 0} where
+    pub by_running : (Next : State → Bytes → Type 0)
+        → ((s : State) (bytes : Bytes)
+            → Holds s bytes
+            → Steps call.frame program placement (held_at call.frame now) Next s bytes)
+        → Goes (reading call program placement) points mir true now Next
+        → Goes (reading call program placement) points mir mid now Holds
+    by_running Next steps rest =
+        Tracks.by_dropping
+          (λ s bytes.
+            EveryStep (Runs call.frame program placement (held_at call.frame now) Next)
+              (act program placement s (memory_at call.frame now bytes)))
+          (λ s bytes holds. elim (steps s bytes holds) [
+            | is_dropped dropped ↦ inr dropped
+            | moves_on each ↦ inl each
+          ])
+          (Tracks.by_mid (OrDropped call.frame program placement Next) (λ _ _ each. each)
+            (Tracks.by_dropping Next (λ _ _ it. it) rest))
+
+    -- The program calls or returns.
+    pub by_halting :
+        ((s : State) (bytes : Bytes)
+          → Holds s bytes
+          → (it : Move) × (move_at call.frame program placement s ≡ it)
+            × Ends
+                (reading call program placement)
+                points mir now bytes
+                (perform it (memory_at call.frame now bytes)))
+        → Goes (reading call program placement) points mir mid now Holds
+    by_halting halts = Tracks.by_stopping λ s bytes holds.
+        let (_, moved, it) = halts s bytes holds in
+        subst⁻¹
+          (λ own.
+            Ends (reading call program placement) points mir now bytes
+              (perform own (memory_at call.frame now bytes)))
+          moved it

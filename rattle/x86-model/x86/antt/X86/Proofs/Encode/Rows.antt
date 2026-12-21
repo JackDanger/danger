@@ -1,0 +1,639 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Lines whose forms depend on more than their conditions.
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat}
+use X86.Base.Size.{Size, Size16Up, Size16Up-size as Size-Size16Up-size, eqSize}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Feature.{Feature}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{DecodeM}
+use X86.Decode.Field as DecField
+use X86.Decode.Head
+use X86.Decode.Head.{Dialect, Head, MandatoryPrefix}
+use X86.Decode.Line.{Variant, WBit, When, eqWhen}
+use X86.Encode.Encoder
+use X86.Encode.Field as EncField
+use X86.Encode.Form
+use X86.Encode.Form.{Form}
+use X86.Encode.GeneralField
+use X86.Encode.Map.Confidential.{confidentialForms}
+use X86.Encode.Map.Exchange
+use X86.Encode.Map.Virtualization
+use X86.Encode.Operands.{
+  Need, Operands, RegField-number as Operands-RegField-number,
+  RmField-baseNumber as Operands-RmField-baseNumber,
+  RmField-isRegister as Operands-RmField-isRegister, blank as Operands-blank, join as Operands-join,
+  merge as Operands-merge,
+}
+use X86.Encode.Prefixes
+use X86.Init.{
+  Bool, List, Nat, [], addBits, addNat, divBits, divNat, eqBits, eqBool, eqFin, eqList, eqNat,
+  eqOption, eqPair, false, modBits, modNat, mulBits, mulNat, none, refl, subBits, subNat, suc, true,
+  zero, !◌, if◌then◌else◌, ◌!=◌, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌==◌, ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌,
+}
+use X86.Proofs.Basics.{and_left, and_right, beq_false_of_ne, by_cases, by_option, eq_of_beq}
+use X86.Proofs.Encode.Address.{field_lt}
+use X86.Proofs.Encode.Complete as C
+use X86.Proofs.Encode.Complete.{
+  Covers, Covers-gets, Done, Done-always, Done-entry, Done-left, Done-right, Picks, Seen-earlier,
+  covers, key_parts,
+}
+use X86.Proofs.Encode.Feed.{bits}
+use X86.Proofs.Encode.GetsBase.{
+  Gets-Row-numbered, Undoes-mem, Undoes-opSize, Undoes-opSizeOrByte, Undoes-reg,
+}
+use X86.Proofs.Encode.GetsParts.{byteSlots, opcodeSlots, slots}
+use X86.Proofs.Encode.PutsOperand.{Puts-opcodeReg}
+use X86.Proofs.Encode.PutsPrefix.{Puts-opSize}
+use X86.Proofs.Encode.Reads.{Ctx-h, Puts, Puts-bind, Puts-need, Puts-pure, Puts-widen}
+use X86.Proofs.Encode.Select as Select
+use X86.Proofs.Encode.Slots.{
+  Need-never, Need-steady, Only, RmField-bare, Slot, Slots, align, eqSlot, memSlots, regSlots, seq,
+  sizeSlots,
+}
+use X86.Proofs.Encode.Sound.{
+  Good, Good-entry, Good-extra, Good-nil, Selects, calm, factIf, opRows, portable,
+}
+use X86.Proofs.Encode.Yields.{Gets-bind, Gets-pure, Gets-step, Granted, Seen, all_one, lasting}
+use X86.Proofs.Unfold
+use X86.State.Mode.{Mode}
+use X86.State.Regs.{Gpr, eqGpr}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{Exchange, Move}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{Address, Encoding, Length, Reg, RegMem}
+use X86.Syntax.System.{Confidential, SvmOp}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+checks : Unit {0}
+unfolding Unfold.all slots C.isBytes C.isPrefix C.firstLength C.digitOf C.rmOf C.settled C.stands
+    C.isLengthIn C.allows covers C.precedes Select.readsModrm Select.linesAt Select.rowsAt
+    Select.spans Select.opcodeRows Select.excludes Select.surely Select.never Select.twoSizes
+    Select.possible
+checks = tt
+
+only : {α : Type 0} {a b : α} → a ∈ [ b ] → a ≡ b
+only {α} {a} {b} m = go m refl
+  where
+    go : {xs : List α} → a ∈ xs → xs ≡ [ b ] → a ≡ b
+    go ◌∈◌.head e = cc
+    go (◌∈◌.tail ◌∈◌.head) e = absurd cc
+    go (◌∈◌.tail (◌∈◌.tail _)) e = absurd cc
+
+abbrev variant : Encoding → List When → Variant
+variant e cs = record { encoding = e; conditions = cs; tuple = DecodeM.TupleType-unscaled }
+
+pub Picks-one : {w : Seen} {first : Nat} {u : Variant} (p : Picks w first 1 [ u ])
+    → Head.opcodeKey w.h ≡ first × w.v ≡ u
+Picks-one p = (omega p.key, only p.variant)
+
+pub Done-given :
+    {w : Seen} {fs : List Form} (c : Need) (g : Granted w [ Slot.fails ] c)
+    (l : Only [ Slot.fails ] (EncField.needing c))
+    (h : Done w [ Slot.fails ] fs (EncField.needing c))
+    → Done w [] fs Operands-blank
+unfolding slots EncField.needing Operands-blank
+Done-given {w} c g l h = record {
+  out = λ n seen _ ok. h.out n seen l (record {
+    size = ok.size;
+    addr = ok.addr;
+    seg = ok.seg;
+    rep = ok.rep;
+    low = ok.low;
+    reg = ok.reg;
+    vvvv = ok.vvvv;
+    rm = ok.rm;
+    length = ok.length;
+    rounding = ok.rounding;
+    mask = ok.mask;
+    wide = ok.wide;
+    lock = ok.lock;
+    noTrack = ok.noTrack;
+    broadcast = ok.broadcast;
+    nd = ok.nd;
+    recorded = ok.recorded;
+    needs = λ x m. subst (Granted w [ Slot.fails ]) (sym (only m)) g;
+  });
+}
+
+abbrev pub skinit : Feature → List When
+skinit f = [ When.mandatory MandatoryPrefix.np, When.modrm 0xDE, When.has f ]
+
+abbrev movrs : List When → Variant
+movrs cs =
+    variant Encoding.evex
+      (When.lengthIn [ Length.v128 ] ∷ When.only64 ∷ When.noRep ∷ cs ++ [ When.has Feature.movrs ])
+
+abbrev movrsSlots : Slots
+movrsSlots = seq byteSlots (seq regSlots (seq memSlots []))
+
+checked :
+    let u = variant Encoding.legacy (skinit Feature.svm) in
+    let b = movrs [ When.w WBit.w0 ] in
+    (C.precedes (skinit Feature.svmLock) 0xF01 u ≡ true)
+    × (covers [ Slot.fails ] 0xF01 1 [ u ] [ (0xF01, u) ] ≡ true)
+    × (covers movrsSlots 0x48A 1 [ b ] [ (0x48A, b) ] ≡ true)
+    × (covers movrsSlots 0x48B 1 [ movrs [] ] [ (0x48A, movrs []) ] ≡ true)
+unfolding checks
+checked = (refl, refl, refl, refl)
+
+pub Covers-Row-skinit : Covers Encoder.forms (record {
+  first = 0xF01;
+  count = 1;
+  variants = [
+    record {
+      encoding = Encoding.legacy;
+      conditions = [ When.mandatory MandatoryPrefix.np, When.modrm 0xDE, When.has Feature.svm ];
+      tuple = DecodeM.TupleType-unscaled;
+    },
+  ];
+  read = DecodeM.pure (Instr.svm SvmOp.skinit);
+})
+unfolding slots C.allows C.entry lasting Encoder.forms Virtualization.svmForms Form.op Operands-join
+    Operands-merge Operands-blank EncField.needing
+Covers-Row-skinit =
+    Covers-gets {E = []}
+      (λ w p.
+        let u = variant Encoding.legacy (skinit Feature.svm) in
+        let one = Picks-one p in
+        let e =
+          Seen-earlier w (skinit Feature.svmLock)
+            ((λ i. C.precedes (skinit Feature.svmLock) (one.0 i) (one.1 i)) ∙ checked.0) in
+        let holds = λ (c : When) (m : c ∈ u.conditions).
+          w.holds c (subst (λ (v : Variant). c ∈ v.conditions) (sym one.1) m) in
+        let free = middle _ _ _ (holds _ ◌∈◌.head) (holds _ (◌∈◌.tail ◌∈◌.head)) e in
+        Gets-pure _ (
+          Done-given (Need.fails (When.has Feature.svmLock)) (refl, (λ q. cc, free)) search
+            (Done-right [ _ ] (Done-entry [ (0xF01, u) ] p checked.1))))
+      refl
+  where
+    middle : (a b c : Bool) → a ≡ true → c ≡ true → (a && (c && (b && true))) ≡ false → b ≡ false
+    middle a b c x y e = grind_qf
+
+abbrev tdcall : Feature → List When
+tdcall f = [ When.mandatory MandatoryPrefix.p66, When.modrm 0xCC, When.has f ]
+
+checked_tdcall :
+    let u = variant Encoding.legacy (tdcall Feature.vmx) in
+    (C.precedes (When.intel ∷ tdcall Feature.hypervisor) 0xF01 u ≡ true)
+    × (covers [ Slot.fails ] 0xF01 1 [ u ] [ (0xF01, u) ] ≡ true)
+unfolding checks
+checked_tdcall = (refl, refl)
+
+pub Covers-Row-tdcall : Covers Encoder.forms (record {
+  first = 0xF01;
+  count = 1;
+  variants = [
+    record {
+      encoding = Encoding.legacy;
+      conditions = [ When.mandatory MandatoryPrefix.p66, When.modrm 0xCC, When.has Feature.vmx ];
+      tuple = DecodeM.TupleType-unscaled;
+    },
+  ];
+  read = DecodeM.pure (Instr.confidential Confidential.tdcall);
+})
+unfolding slots C.allows C.entry lasting Encoder.forms confidentialForms Form.op Operands-join
+    Operands-merge Operands-blank EncField.needing
+Covers-Row-tdcall =
+    Covers-gets {E = []}
+      (λ w p.
+        let u = variant Encoding.legacy (tdcall Feature.vmx) in
+        let one = Picks-one p in
+        let first = When.intel ∷ tdcall Feature.hypervisor in
+        let e =
+          Seen-earlier w first ((λ i. C.precedes first (one.0 i) (one.1 i)) ∙ checked_tdcall.0) in
+        let holds = λ (c : When) (m : c ∈ u.conditions).
+          w.holds c (subst (λ (v : Variant). c ∈ v.conditions) (sym one.1) m) in
+        Gets-pure _ (
+          by_cases (Select.test w.d w.h w.m When.intel)
+            (λ k.
+              Done-given (Need.fails (When.has Feature.hypervisor))
+                (refl, (λ q. cc, last _ _ _ _ k (holds _ ◌∈◌.head) (holds _ (◌∈◌.tail ◌∈◌.head)) e))
+                search (Done-left [ _ ] (Done-entry [ (0xF01, u) ] p checked_tdcall.1)))
+            λ k.
+              Done-given (Need.holds When.amd) (refl, other w k) search
+                (Done-right [ _ ] (Done-entry [ (0xF01, u) ] p checked_tdcall.1))))
+      refl
+  where
+    other : (w : Seen)
+        → Select.test w.d w.h w.m When.intel ≡ false
+        → Select.test w.d w.h w.m When.amd ≡ true
+    other w = unfold Select.test in grind_qf
+
+    last : (a b c d : Bool)
+        → a ≡ true
+        → b ≡ true
+        → c ≡ true
+        → (a && (b && (c && (d && true)))) ≡ false
+        → d ≡ false
+    last a b c d x y z e = grind_qf
+
+pub Done-low :
+    {w : Seen} {E : Slots} {o : Operands} {fs : List Form}
+    (h : o.low ≡ Head.opcodeKey w.h % 0x100 % align E → Done w E fs o)
+    → Done w E fs o
+Done-low {w} {E} {o} h = record {
+  out = λ n seen only ok.
+      (h (subst (λ x. o.low ≡ x % align E) (sym (key_parts w.h w.parsed.tidy.map).1.1) ok.low)).out
+        n seen only ok;
+}
+
+unfoldable pub movrsRead : DecodeM Instr
+movrsRead = DecodeM.◌>>=◌ DecodeM.opSizeOrByte λ x.
+    DecodeM.◌>>=◌ (DecField.reg {sz = x})
+      λ x1. DecodeM.◌>>=◌ DecodeM.mem λ x2. DecodeM.pure (Instr.move (Move.movrs x x1 x2))
+
+pub Covers-movrs :
+    {first : Nat} {u : Variant}
+    (k : (w : Seen)
+      → Picks w first 1 [ u ]
+      → (sz : Size) (r : Reg sz) (a : Address) → (EncField.opSizeOrByte sz).low ≡ first % 2
+      → Done w
+          (seq byteSlots (seq regSlots (seq memSlots [])))
+          (X86.Encode.Map.Move.movrs sz
+            [ EncField.opSizeOrByte sz, EncField.reg {sz = sz} r, EncField.mem a ])
+          (Operands-join [ EncField.opSizeOrByte sz, EncField.reg {sz = sz} r, EncField.mem a ]))
+    → Covers Encoder.forms (record { first = first; count = 1; variants = [ u ]; read = movrsRead })
+unfolding slots C.allows movrsRead Encoder.forms X86.Encode.Map.Move.moveForms Operands-join
+    Operands-merge Operands-blank EncField.reg EncField.inReg EncField.mem
+Covers-movrs {first} k =
+    Covers-gets {E = movrsSlots}
+      (λ w p.
+        Gets-step _ Undoes-opSizeOrByte
+          (λ sz.
+            Gets-step _ Undoes-reg
+              (λ r.
+                Gets-step _ Undoes-mem
+                  (λ a. Gets-pure _ (
+                    Done-low λ e. k w p sz r a (
+                      low (EncField.opSizeOrByte sz).low (EncField.addressSize a.addressSize).low
+                        (Head.opcodeKey w.h) e (plain a.addressSize) (Picks-one p).0)))
+                  refl)
+              refl)
+          refl)
+      refl
+  where
+    plain : (s : Size16Up) → (EncField.addressSize s).low ≡ 0
+    plain Size16Up.b16 = unfold EncField.addressSize EncField.needing Operands-blank in refl
+    plain _ = unfold EncField.addressSize EncField.needing Operands-blank in refl
+
+    low :
+        (a b key : Nat) → a + (0 + (b + 0)) ≡ key % 0x100 % 2 → b ≡ 0 → key ≡ first → a ≡ first % 2
+    low a b key e x y = omega
+
+pub Covers-Row-movrsWide : Covers Encoder.forms (record {
+  first = 0x48B;
+  count = 1;
+  variants = [
+    record {
+      encoding = Encoding.evex;
+      conditions =
+          [ When.lengthIn [ Length.v128 ], When.only64, When.noRep, When.has Feature.movrs ];
+      tuple = DecodeM.TupleType-unscaled;
+    },
+  ];
+  read = movrsRead;
+})
+unfolding C.entry X86.Encode.Map.Move.movrs Form.op Form.map4 Form.onlyIf GeneralField.wide
+    EncField.opSizeOrByte Operands-blank
+Covers-Row-movrsWide = Covers-movrs λ _ p. elim [
+  | Size.b8 ↦ λ _ _ e. absurd omega
+  | _ ↦ λ _ _ _. Done-right [ _ ] (Done-entry [ (0x48A, movrs []) ] p checked.3)
+]
+
+pub bytes_rexB :
+    (d : Dialect) (code : Nat) (o : Operands) (r : o.rep ≡ none)
+    (b : (Form.head d (record {
+      opcode = code;
+      variant = record {
+        encoding = Encoding.legacy;
+        conditions = [];
+        tuple = DecodeM.TupleType-unscaled;
+      };
+      operands = o;
+    })).b
+      ≢ 0)
+    → Form.bytes 0 d (record {
+      opcode = code;
+      variant = record {
+        encoding = Encoding.legacy;
+        conditions = [ When.noRep, When.rexB ];
+        tuple = DecodeM.TupleType-unscaled;
+      };
+      operands = o;
+    })
+      ≡ Form.bytes 0 d (record {
+        opcode = code;
+        variant = record {
+          encoding = Encoding.legacy;
+          conditions = [];
+          tuple = DecodeM.TupleType-unscaled;
+        };
+        operands = o;
+      })
+unfolding Form.bytes Form.valid Form.segmentFits Form.broadcastFits Form.roundingFits Form.head
+    Form.meets Form.grants Form.operandBytes Form.writing Form.opcodeKey Form.reg Form.rm Form.vvvv
+    Form.length Form.lengthBits Form.shownLength Form.segOverride Form.prefixIn Form.setsW
+    Form.regBits Form.rmBits Form.shortest Head.MandatoryPrefix-rep
+bytes_rexB d code o r b =
+    let f : Form = record {
+      opcode = code;
+      variant = variant Encoding.legacy [ When.noRep, When.rexB ];
+      operands = o;
+    } in
+    let rep : Form.meets d f When.noRep ≡ true = rw r in
+    let rexB : Form.meets d f When.rexB ≡ true = rw (beq_false_of_ne _ 0 b) in rw (rep, rexB)
+
+shape : (s : Size16Up) (r : Reg (Size-Size16Up-size s))
+    → let n = Operands-RegField-number (EncField.register r) in
+      let parts = [ EncField.opSize s, EncField.opcodeReg r ] in
+      (Exchange.exchangeWithRax (Size-Size16Up-size s) (RegMem.reg r) (Reg.low Gpr.rax)
+        ≡ Form.op 0x90 (if n % 8 == 0 then [ When.noRep, When.rexB ] else []) parts)
+      × ((Operands-join parts).rep ≡ none)
+      × ((d : Dialect)
+          → (Form.head d (record {
+            opcode = 0x90;
+            variant = variant Encoding.legacy [];
+            operands = Operands-join parts;
+          })).b
+            ≡ Form.upper n)
+      × ((Operands-join parts).low ≡ n % 8)
+unfolding Exchange.exchangeWithRax Form.onlyIf GeneralField.wide Form.head Form.rm
+    Operands-RmField-baseNumber Operands-join Operands-merge Operands-blank EncField.opSize
+    EncField.opSize16or32 EncField.needing EncField.opcodeReg EncField.inOpcode
+shape Size16Up.b16 r = (refl, refl, λ _. refl, omega)
+shape _ r = (refl, refl, λ _. refl, omega)
+
+high : (n : Nat) → n ≢ 0 → n < 32 → (n % 8 == 0) ≡ true → Form.upper n ≢ 0
+unfolding Form.upper Prefixes.bit3 Prefixes.bit4
+high n a b c = grind_qf
+
+pub Done-withRax :
+    {w : Seen} {E : Slots} {o : Operands} (s : Size16Up) (r : Reg (Size-Size16Up-size s))
+    (n : Operands-RegField-number (EncField.register {sz = Size-Size16Up-size s} r) ≢ 0)
+    (lt : Operands-RegField-number (EncField.register {sz = Size-Size16Up-size s} r) < 32)
+    (h : Done w E
+      (Form.op 0x90 [] [ EncField.opSize s, EncField.opcodeReg {sz = Size-Size16Up-size s} r ])
+      o)
+    → Done w E (Exchange.exchangeWithRax (Size-Size16Up-size s) (RegMem.reg r) (Reg.low Gpr.rax)) o
+unfolding Form.op
+Done-withRax {w} {E} {o} s r n lt h =
+    let number = Operands-RegField-number (EncField.register r) in
+    subst (λ fs. Done w E fs o) (sym (shape s r).0)
+      (by_cases (number % 8 == 0)
+        (λ c. rw c (record {
+          out = λ k seen x y z t.
+              let (f, found) = h.out k seen x y z t in
+              let up : Form.upper number ≢ 0 = high number n lt c in
+              (_, (◌∈◌.head,
+                ap Option.isSome
+                    (bytes_rexB w.d 0x90 _ (shape s r).1 λ q. up (sym ((shape s r).2 w.d) ∙ q))
+                  ∙ subst (λ g. Option.isSome (Form.bytes 0 w.d g) ≡ true) (only found.0) found.1));
+        }))
+        λ c. rw c h)
+
+-- The register in the opcode is not RAX.
+unfoldable pub notRax : (first count : Nat) (us : List Variant) → Bool
+notRax first count us =
+    List.all (List.range' first count) (λ x. x % 8 != 0)
+    || List.all us λ x1. List.contains x1.conditions When.rexB
+
+of_all :
+    {α : Type 0} (f : α → Bool) {x : α} {xs : List α} → x ∈ xs → List.all xs f ≡ true → f x ≡ true
+of_all f ◌∈◌.head h = and_left _ _ h
+of_all f {xs = y ∷ _} (◌∈◌.tail m) h = of_all f m (and_right (f y) _ h)
+
+in_range : (k n a : Nat) → a ≤ k → k < a + n → k ∈ List.range' a n
+in_range k zero a lo hi = absurd omega
+in_range k (suc n) a lo hi =
+    by_cases (k == a) (λ e. rw (eq_of_beq k a e) ◌∈◌.head)
+      λ e. ◌∈◌.tail (in_range k n (suc a) grind_qf omega)
+
+of_contains : (c : When) (cs : List When) → List.contains cs c ≡ true → c ∈ cs
+of_contains c [] h = absurd cc
+of_contains c (x ∷ cs) h =
+    by_cases (c == x) (λ e. rw (eq_of_beq c x e) ◌∈◌.head)
+      λ e. ◌∈◌.tail (of_contains c cs (rw e at h))
+
+low : (c : Bits.Byte) (key b : Nat)
+    → (key % 8 != 0) ≡ true
+    → key % 0x100 ≡ Bits.toNat c
+    → Bits.field c 0 3 + b ≢ 0
+unfolding bits
+low c key b x y = grind_qf
+
+extended : (a b : Nat) → (b != 0) ≡ true → a + b ≢ 0
+extended a b x = grind_qf
+
+pub Picks-notRax :
+    {w : Seen} {first count : Nat} {us : List Variant} (p : Picks w first count us)
+    (k : notRax first count us ≡ true)
+    → Bits.field w.h.opcode 0 3 + w.h.b ≢ 0
+unfolding notRax Select.test
+Picks-notRax {w} {first} {count} {us} p k =
+    by_cases (List.all (List.range' first count) λ x. x % 8 != 0)
+      (λ a.
+        low w.h.opcode _ w.h.b (of_all (λ x. x % 8 != 0) (in_range _ count first p.key.0 p.key.1) a)
+          (key_parts w.h w.parsed.tidy.map).1.1)
+      λ a. extended _ w.h.b (
+        w.holds When.rexB (
+          of_contains _ _
+            (of_all (λ (v : Variant). List.contains v.conditions When.rexB) p.variant (rw a at k))))
+
+unfoldable pub xchgSlots : Slots
+xchgSlots = seq sizeSlots (seq opcodeSlots [])
+
+unfoldable pub xchgRead : DecodeM Instr
+xchgRead = DecodeM.◌>>=◌ DecodeM.opSize λ x.
+    DecodeM.◌>>=◌ (DecField.opcodeReg {sz = Size-Size16Up-size x}) λ x1. DecodeM.pure (
+      Instr.exchange (Exchange.xchg (Size-Size16Up-size x) (RegMem.reg x1) (Reg.low Gpr.rax)))
+
+pub Covers-Row-xchg :
+    {first count : Nat} {us : List Variant} (n : notRax first count us ≡ true)
+    (k : covers xchgSlots first count us (opRows 0x90 []) ≡ true)
+    → Covers Encoder.forms (record { first = first; count = count; variants = us; read = xchgRead })
+unfolding slots xchgSlots xchgRead opRows C.allows C.entry Encoder.forms Exchange.exchangeForms
+    Form.op Operands-join
+Covers-Row-xchg {us} n k =
+    Covers-gets {E = seq sizeSlots (seq opcodeSlots [])}
+      (λ w p.
+        Gets-step _ Undoes-opSize
+          (λ s.
+            Gets-bind _
+              (Gets-Row-numbered λ r e. Gets-pure _ (
+                Done-left _ (
+                  Done-withRax s r (λ q. Picks-notRax p n (sym e ∙ q))
+                    (small _ _ _ e (field_lt w.h.opcode 0) w.parsed.tidy.b)
+                    (Done-entry [ (0x90, variant Encoding.legacy []) ] p k))))
+              refl)
+          refl)
+      (allowed us)
+  where
+    small : (a b c : Nat) → a ≡ b + c → b < 8 → (c % 8 ≡ 0) × (c < 32) → a < 32
+    small a b c e x y = omega
+
+    allowed :
+        (vs : List Variant) → List.all vs (C.allows (seq sizeSlots (seq opcodeSlots []))) ≡ true
+    allowed [] = refl
+    allowed (_ ∷ vs) = allowed vs
+
+always : (d : Dialect) (mode : Mode) (all : Bool)
+    → let has = λ (i : Move).
+      List.any
+        (Encoder.forms (Instr.move i))
+        (λ f. Option.isSome (Form.bytes 0 (record d { mode = mode; allSegments = all }) f))
+      ≡ true in
+      has Move.nop × has Move.ud2
+unfolding Unfold.all
+always d Mode.long64 true = (refl, refl)
+always d _ _ = (refl, refl)
+
+pub Done-Row-nop :
+    {w : Seen} {E : Slots} {o : Operands} → Done w E (Encoder.forms (Instr.move Move.nop)) o
+Done-Row-nop = Done-always λ d. (always d d.mode d.allSegments).0
+
+pub Done-Row-ud2 :
+    {w : Seen} {E : Slots} {o : Operands} → Done w E (Encoder.forms (Instr.move Move.ud2)) o
+Done-Row-ud2 = Done-always λ d. (always d d.mode d.allSegments).1
+
+featured : (d : Dialect) (mode : Mode) (all : Bool)
+    → d.cpu.features Feature.svm ≡ true
+    → List.any
+        (Encoder.forms (Instr.svm SvmOp.vmmcall))
+        (λ f. Option.isSome (Form.bytes 0 (record d { mode = mode; allSegments = all }) f))
+      ≡ true
+unfolding Unfold.all
+featured d Mode.long64 true e = rw e
+featured d _ _ e = rw e
+
+having :
+    {w : Seen} {first count : Nat} {us : List Variant} (p : Picks w first count us) (x : Feature)
+    → List.all us (λ v. List.contains v.conditions (When.has x)) ≡ true
+    → w.d.cpu.features x ≡ true
+unfolding Select.test CpuModel-has
+having {w} p x k = w.holds (When.has x) (
+    of_contains _ _ (of_all (λ (v : Variant). List.contains v.conditions (When.has x)) p.variant k))
+
+pub Done-Row-vmmcall :
+    {w : Seen} {E : Slots} {o : Operands} {first count : Nat} {us : List Variant}
+    (p : Picks w first count us)
+    (k : List.all us (λ v. List.contains v.conditions (When.has Feature.svm)) ≡ true)
+    → Done w E (Encoder.forms (Instr.svm SvmOp.vmmcall)) o
+Done-Row-vmmcall {w} p k = record {
+  out = λ _ _ _ _ _ _. C.any_mem _ _ (featured w.d w.d.mode w.d.allSegments (having p _ k));
+}
+
+refused : (w : Seen) (E : Slots) (ns : List Need)
+    → List.any ns Need-never ≡ true
+    → ((x : Need) → x ∈ ns → Granted w E x)
+    → ⊥
+unfolding Need-never
+refused w E [] k g = cc
+refused w E (Need.impossible ∷ ns) k g = g _ ◌∈◌.head
+refused w E (_ ∷ ns) k g = refused w E ns k λ x m. g x (◌∈◌.tail m)
+
+pub Done-Row-never :
+    {w : Seen} {E : Slots} {o : Operands} {fs : List Form} (k : List.any o.needs Need-never ≡ true)
+    → Done w E fs o
+Done-Row-never {w} {E} {o} k = record { out = λ _ _ _ ok. absurd (refused w E o.needs k ok.needs) }
+
+pub Done-Row-notRegister :
+    {w : Seen} {E : Slots} {o : Operands} {fs : List Form} {first count : Nat} {us : List Variant}
+    (p : Picks w first count us)
+    (k : List.all us (λ x. List.contains x.conditions When.memory) && ! List.contains E Slot.loose
+      ≡ true)
+    (r : Option.any (λ x1. Operands-RmField-isRegister x1) o.rm ≡ true)
+    → Done w E fs o
+unfolding Select.test RmField-bare
+Done-Row-notRegister {w} {E} {o} {us} p k r = record {
+  out = λ _ _ _ ok.
+      let memory = λ (v : Variant). List.contains v.conditions When.memory in
+      let held = w.holds When.memory (of_contains _ _ (of_all memory p.variant (and_left _ _ k))) in
+      by_option o.rm (λ e. let q = rw e at r in absurd cc)
+        λ x e.
+          let reg : Operands-RmField-isRegister x ≡ true = rw e at r in
+          let kind = (ok.rm.1.1 x e).kind (off _ (and_right (List.all us memory) _ k)) (rw reg) in
+          absurd (cc (off _ held));
+}
+  where
+    off : (b : Bool) → (! b) ≡ true → b ≡ false
+    off b e = grind_qf
+
+-- What the need says of the processor.
+unfoldable pub factsFrom : Need → Select.Facts
+factsFrom (Need.fails (When.has x)) = [ (When.has x, false) ]
+factsFrom (Need.holds When.amd) = [ (When.amd, true) ]
+factsFrom _ = []
+
+abbrev needy : Nat → Variant → Need → Form
+needy code v x = record {
+  opcode = code;
+  variant = v;
+  operands = Operands-merge (EncField.needing x) Operands-blank;
+}
+
+met : (d : Dialect) (code : Nat) (v : Variant) (x : Need)
+    → Form.valid d (needy code v x) ≡ true
+    → Form.grants d (needy code v x) x ≡ true
+unfolding Form.valid Operands-merge Operands-blank EncField.needing
+met d code v x e = grind_qf
+
+told : (d : Dialect) (h : Head) (m : Byte) (f : Form) (x : Need)
+    → Form.grants d f x ≡ true
+    → (y : When × Bool) → y ∈ factsFrom x
+    → Select.test d h m y.0 ≡ y.1
+unfolding factsFrom Form.grants Form.meets Select.test
+told d h m f (Need.fails (When.has g)) e =
+    all_one (λ (y : When × Bool). Select.test d h m y.0 ≡ y.1) grind_qf
+told d h m f (Need.holds When.amd) e = all_one (λ (y : When × Bool). Select.test d h m y.0 ≡ y.1) e
+told d h m f _ e = λ _. elim [ ]
+
+pub Good-Row-given :
+    {i : Instr} (cs : List When) (x : Need) (a : Need-steady [ Slot.fails ] x ≡ true)
+    (s : Selects [ Slot.fails ] (λ _. factsFrom x) (DecodeM.pure i) (opRows 0x0F01 cs))
+    (k : List.all (opRows 0x0F01 cs) (calm [ Slot.fails ]) ≡ true)
+    (p : List.all (opRows 0x0F01 cs) (λ r. portable [ Slot.fails ] r.1 i) ≡ true)
+    → Good i (Form.op 0x0F01 cs [ EncField.needing x ])
+unfolding slots opRows C.entry Form.op Operands-join
+Good-Row-given cs x a s k p =
+    Good-extra (Puts-need x (Puts-widen (Puts-pure refl) refl) a) s k p
+      λ r _ c. told c.d (Ctx-h c) c.m _ x (met c.d r.0 r.1 x c.valid)
+
+with_rax :
+    Selects xchgSlots (λ _. []) xchgRead (opRows 0x90 [ When.noRep, When.rexB ])
+    → Selects xchgSlots (λ low. factIf (low == 0) When.rexB true) xchgRead (opRows 0x90 [])
+    → (s : Size16Up) (r : Reg (Size-Size16Up-size s))
+    → Good
+        (Instr.exchange (Exchange.xchg (Size-Size16Up-size s) (RegMem.reg r) (Reg.low Gpr.rax)))
+        (Exchange.exchangeWithRax (Size-Size16Up-size s) (RegMem.reg r) (Reg.low Gpr.rax))
+unfolding slots xchgSlots xchgRead calm portable opRows C.entry Form.op Operands-join factIf
+with_rax a b s r =
+    let i =
+      Instr.exchange (Exchange.xchg (Size-Size16Up-size s) (RegMem.reg r) (Reg.low Gpr.rax)) in
+    let low = Operands-RegField-number (EncField.register r) % 8 in
+    let h : Puts xchgSlots xchgRead i (Operands-join [ EncField.opSize s, EncField.opcodeReg r ]) =
+      Puts-bind _ Puts-opSize (Puts-bind _ Puts-opcodeReg (Puts-pure refl) refl) refl in
+    subst (Good i) (sym (shape s r).0) (
+      by_cases (low == 0) (λ c. rw c (Good-entry h a refl refl))
+        λ c. rw c (
+          Good-extra h b refl refl
+            λ _ _ _ y m. let n : y ∈ [] = rw ((shape s r).3, c) at m in elim n [ ]))
+
+pub Good-Row-xchg :
+    {sz : Size} {left : RegMem sz} {right : Reg sz}
+    (a : Selects xchgSlots (λ _. []) xchgRead (opRows 0x90 [ When.noRep, When.rexB ]))
+    (b : Selects xchgSlots (λ low. factIf (low == 0) When.rexB true) xchgRead (opRows 0x90 []))
+    → Good (Instr.exchange (Exchange.xchg sz left right)) (Exchange.exchangeWithRax sz left right)
+unfolding Exchange.exchangeWithRax GeneralField.wide Form.onlyIf
+Good-Row-xchg {sz = Size.b16} {left = RegMem.reg r} {right = Reg.low Gpr.rax} a b =
+    with_rax a b Size16Up.b16 r
+Good-Row-xchg {sz = Size.b32} {left = RegMem.reg r} {right = Reg.low Gpr.rax} a b =
+    with_rax a b Size16Up.b32 r
+Good-Row-xchg {sz = Size.b64} {left = RegMem.reg r} {right = Reg.low Gpr.rax} a b =
+    with_rax a b Size16Up.b64 r
+Good-Row-xchg {sz = Size.b8} {left = RegMem.reg r} {right = Reg.low Gpr.rax} a b = Good-nil
+Good-Row-xchg a b = Good-nil

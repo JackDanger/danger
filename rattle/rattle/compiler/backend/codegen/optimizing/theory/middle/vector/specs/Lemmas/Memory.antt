@@ -1,0 +1,697 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loads and stores of k turns, a word at a time.
+pub mod Spaced
+pub mod Bytes
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use lane, per
+from Rattle.lanes_theory.specs.Lemmas.Words use lane_byte, lane_load
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use address, operand
+from Rattle.mid.types use Addr, Operand, Reg-Type as Reg
+from Rattle.vector_theory.specs.Lemmas.Memory.Bytes use
+    byte_split, cut_digit, cut_load, div_below, fits_more, lane_below, lane_inside, lane_place,
+    load_given, load_part, per_size, store_given, value_of, words_size
+from Rattle.vector_theory.specs.Lemmas.Places.Way use turn_below, turn_one, turn_twice
+from Rattle.vector_theory.specs.Lemmas.Ran.Filing use load_view, not-Within, refilled, stores_same
+from Rattle.vector_theory.specs.Lemmas.Ran.Painting use Within-or-not
+from Rattle.vector_theory.specs.Turns use Files, IsStore, Loop, Painted, Ran, Row, loads, stores
+from Rattle.vector_theory.specs.Way use Way, turn_of
+from Rattle.wide_run.specs.Processor use Within
+from Rattle.wide_run.specs.Run use AreBytes, Mem, load, perm_of, refill, store
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use
+    allowed_at, allowed_of_each, load_bytes-lt, load_bytes_alike, store_bytes-lt,
+    store_bytes_inside, store_bytes_outside
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from RattleLemmas.Words use truncate
+from native.Decide use dec_lt
+from native.List use get_elem?
+from native.Nat use
+    add-mul, add-mul-div_left, add-mul-mod_self_left, div-add-mod', div-eq_of_lt, mod-eq_of_lt,
+    mod-lt, mul-le-mul_left, mul-suc, mul_assoc, suc-mul, zero-add, zero-mul
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the first n words, stored one after another from base on
+abbrev pub store_words : Mem → ℕ → (ℕ → ℕ) → ℕ → Option Mem
+store_words m base word zero = some m
+store_words m base word (suc q) =
+    store_words m base word q >>= λ m'. store m' 8 (base + 8 * q) (word q)
+
+mod _ (l : Loop) (area : ℕ) (m₀ : Mem) (k : ℕ) (F : Files) (ran : Ran l area m₀ k F) where
+  -- the address starts at base and moves by this much from place to place
+  abbrev pub Along : Way → Addr → ℕ → ℕ → Type 0
+  Along way a base by =
+      (base < 2 ^ 64)
+      × ((j : ℕ) → j < k → address area (F (suc j)) a ≡ (base + turn_of way k j * by) % 2 ^ 64)
+
+  abbrev spot : ℕ → Addr → ℕ
+  spot j a = address area (F (suc j)) a
+
+  -- where the turn of the place g reads or writes
+  pub lies_Along : (way : Way) (a : Addr) (base by g : ℕ)
+      → Along way a base by
+      → g < k
+      → spot (turn_of way k g) a ≡ (base + g * by) % 2 ^ 64
+  lies_Along way a base by g along low =
+      along.1 (turn_of way k g) (turn_below way k g low) ∙ rw (turn_twice way k g low) refl
+
+  pub Painted-past : (t t' : ℕ) (n : Mem)
+      → t ≤ t'
+      → ((u : ℕ) (x : Row) → t ≤ u → u < t' → get_elem? l.rows u ≡ some x → IsStore x → ⊥)
+      → Painted l area m₀ k F t n
+      → Painted l area m₀ k F t' n
+  Painted-past t t' n low none_between p = record {
+    rest = p.rest;
+    small = p.small;
+    wrote = λ u j b w a v early turn g small. elim (dec_lt u t) [
+      | yes before ↦ p.wrote u j b w a v before turn g small
+      | no after ↦ absurd (none_between u (stores w a v) omega early g tt)
+    ];
+    others = λ z h. p.others z λ u j w a v early turn g in_it. h u j w a v omega turn g in_it;
+  }
+
+  -- two stores of different rows or turns touch no byte in common
+  pub stores_apart : (u j u' j' : ℕ) (w w' : Width) (a a' : Addr) (v v' : Operand) (z : ℕ)
+      → j < k
+      → j' < k
+      → get_elem? l.rows u ≡ some (stores w a v)
+      → get_elem? l.rows u' ≡ some (stores w' a' v')
+      → ((u ≡ u') × (j ≡ j') → ⊥)
+      → Within (spot j a) (bytes (width w)) z
+      → Within (spot j' a') (bytes (width w')) z
+      → ⊥
+  stores_apart u j u' j' w w' a a' v v' z low low' g g' differ first second =
+      let n = bytes (width w) in
+      let n' = bytes (width w') in
+      let x = stores w a v in
+      let x' = stores w' a' v' in
+      let here : Within (ran.place u j) n z = rw (ran.placed j u n x a low g refl) at first in
+      let there : Within (ran.place u' j') n' z =
+        rw (ran.placed j' u' n' x' a' low' g' refl) at second in
+      elim (dec_lt j j') [
+        | yes earlier ↦
+            ran.apart u u' j j' n n' x x' a a' low low' g g' tt refl refl (inl earlier) z here there
+        | no not_Earlier ↦ elim (dec_lt j' j) [
+          | yes later ↦
+              ran.apart u' u j' j n' n x' x a' a low' low g' g tt refl refl (inl later) z there here
+          | no same_turn ↦ elim (dec_lt u u') [
+            | yes above ↦
+                ran.apart u u' j j' n n' x x' a a' low low' g g' tt refl refl (inr above) z here
+                  there
+            | no not_above ↦ elim (dec_lt u' u) [
+              | yes below ↦
+                  ran.apart u' u j' j n' n x' x a' a low' low g' g tt refl refl (inr below) z there
+                    here
+              | no same_row ↦ absurd (differ (omega, omega))
+            ]
+          ]
+        ]
+      ]
+
+  -- ---- a word of loads
+  pub load_told : (t : ℕ) (w : Width) (d : Reg) (a : Addr) (j : ℕ)
+      → get_elem? l.rows t ≡ some (loads w d a)
+      → j < k
+      → (F (suc j) d.id ≡ load_bytes m₀.at (bytes (width w)) (spot j a))
+        × (spot j a + bytes (width w) < 2 ^ 64)
+        × Passes (allowed can_read (perm_of m₀) (bytes (width w)) (spot j a))
+  load_told t w d a j g low =
+      let (is, fits, can) =
+        load_view area (F (suc j)) m₀ w d a _ (ran.touched j t (loads w d a) low g) in
+      (ap value_of is, fits, can)
+
+  load_fits : (way : Way) (t : ℕ) (w : Width) (d : Reg) (a : Addr) (base : ℕ)
+      → get_elem? l.rows t ≡ some (loads w d a)
+      → Along way a base (bytes (width w))
+      → (j : ℕ) → j ≤ k
+      → base + j * bytes (width w) < 2 ^ 64
+  load_fits way t w d a base g along zero low = rw (zero-mul (bytes (width w))) omega
+  load_fits way t w d a base g along (suc j) low =
+      let ih = load_fits way t w d a base g along j omega in
+      let c = turn_of way k j in
+      let (is, fits, can) = load_told t w d a c g (turn_below way k j omega) in
+      rw (suc-mul j (bytes (width w))) (
+        fits_more base (j * bytes (width w)) (bytes (width w)) (spot c a) ih
+          (lies_Along way a base (bytes (width w)) j along omega) fits)
+
+  pub load_word : (way : Way) (t u : ℕ) (w : Width) (d : Reg) (a : Addr) (base : ℕ) (n : Mem)
+      → get_elem? l.rows t ≡ some (loads w d a)
+      → u ≤ t
+      → Painted l area m₀ k F u n
+      → Along way a base (bytes (width w))
+      → (q : ℕ) → q * per w + per w ≤ k
+      → (base + 8 * q + 8 < 2 ^ 64)
+        × (v : ℕ) × (load n 8 (base + 8 * q) ≡ some v)
+        × ((i : ℕ)
+            → i < per w
+            → lane w v i ≡ truncate (width w) (F (suc (turn_of way k (q * per w + i))) d.id))
+  load_word way t u w d a base n g early p along q room =
+      let b = bytes (width w) in
+      let at = base + 8 * q in
+      let perm : perm_of n ≡ perm_of m₀ = ap perm_of p.rest in
+      -- the turn of the place q * per w + i loads from at + i * b
+      let lands : (i : ℕ) → i < per w → spot (turn_of way k (q * per w + i)) a ≡ at + i * b =
+        λ i low.
+          let place = lane_place w q i in
+          let fit = load_fits way t w d a base g along (q * per w + i) omega in
+          lies_Along way a base b (q * per w + i) along omega
+          ∙ rw place (omega (rw place at fit)) in
+      let top : base + (q * per w + per w) * b < 2 ^ 64 =
+        load_fits way t w d a base g along (q * per w + per w) room in
+      let sum : (q * per w + per w) * b ≡ 8 * q + 8 =
+        lane_place w q (per w) ∙ rw (per_size w) refl in
+      let can : Passes (allowed can_read (perm_of n) 8 at) =
+        allowed_of_each can_read (perm_of n) 8 at λ y low.
+          let (i, o, in_word, in_lane, is) = byte_split w y low in
+          let c = turn_of way k (q * per w + i) in
+          let (value, fits, may) = load_told t w d a c g (turn_below way k _ omega) in
+          let place = lands i in_word in
+          let e : at + y ≡ spot c a + o = omega in
+          subst (λ (p₁ : ℕ → Permission). Passes (can_read (p₁ (at + y)))) (sym perm)
+            (rw e (allowed_at can_read (perm_of m₀) b (spot c a) may o in_lane)) in
+      (omega (rw sum at top), load_bytes n.at 8 at, load_given n 8 at can,
+        λ i low.
+          let j = turn_of way k (q * per w + i) in
+          let low_j : j < k = turn_below way k _ omega in
+          let (value, fits, may) = load_told t w d a j g low_j in
+          let place = lands i low in
+          let pinned : spot j a ≡ ran.place t j = ran.placed j t b (loads w d a) a omega g refl in
+          let unpainted : (y : ℕ) → y < b → n.at (at + i * b + y) ≡ m₀.at (spot j a + y) =
+            λ y small.
+              let z = at + i * b + y in
+              let same : z ≡ spot j a + y = omega in
+              p.others z (λ u' j' w' a' v' below turn g' in_it.
+                ran.apart u' t j' j (bytes (width w')) b (stores w' a' v') (loads w d a) a' a turn
+                  omega g' g tt refl refl (inr omega) z
+                  (rw (ran.placed j' u' (bytes (width w')) (stores w' a' v') a' turn g' refl) at
+                    in_it)
+                  (omega, omega))
+              ∙ ap m₀.at same in
+          let bound : F (suc j) d.id < 256 ^ b =
+            rw value (load_bytes-lt m₀.at ran.bytes b (spot j a)) in
+          lane_load w n.at at i p.small low
+          ∙ load_bytes_alike n.at m₀.at b (at + i * b) (spot j a) (λ y small. unpainted y small)
+          ∙ sym value
+          ∙ sym (cut_load w (F (suc j) d.id) bound))
+
+  -- ---- a word of items: the turns move by a width's bytes, and `reads` says that they may read
+  -- each one
+  pub item_word : (W : Width) (base u : ℕ) (n : Mem)
+      → Painted l area m₀ k F u n
+      → ((g o : ℕ)
+          → g < k
+          → o < bytes (width W)
+          → Passes (can_read (perm_of m₀ (base + g * bytes (width W) + o))))
+      → (q : ℕ) → q * per W + per W ≤ k
+      → (v : ℕ) × (load n 8 (base + 8 * q) ≡ some v)
+        × ((i : ℕ)
+            → i < per W
+            → lane W v i
+              ≡ load_bytes n.at (bytes (width W)) (base + (q * per W + i) * bytes (width W)))
+  item_word W base u n p reads q room =
+      let b = bytes (width W) in
+      let at = base + 8 * q in
+      let perm : perm_of n ≡ perm_of m₀ = ap perm_of p.rest in
+      let can : Passes (allowed can_read (perm_of n) 8 at) =
+        allowed_of_each can_read (perm_of n) 8 at λ y low.
+          let (i, o, in_word, in_lane, is) = byte_split W y low in
+          let place = lane_place W q i in
+          let e : at + y ≡ base + (q * per W + i) * b + o = omega in
+          subst (λ (p₁ : ℕ → Permission). Passes (can_read (p₁ (at + y)))) (sym perm)
+            (rw e (reads (q * per W + i) o omega in_lane)) in
+      (load_bytes n.at 8 at, load_given n 8 at can,
+        λ i low.
+          let place = lane_place W q i in
+          let e : at + i * b ≡ base + (q * per W + i) * b = omega in
+          rw (← e) (lane_load W n.at at i p.small low))
+
+  -- the bytes of place g are what the row loads, where its address moves by st from place to place
+  pub place_load : (way : Way) (w : Width) (t u : ℕ) (d : Reg) (a : Addr) (base st g : ℕ) (n : Mem)
+      → get_elem? l.rows t ≡ some (loads w d a)
+      → u ≤ t
+      → Painted l area m₀ k F u n
+      → Along way a base st
+      → base + g * st < 2 ^ 64
+      → g < k
+      → load_bytes n.at (bytes (width w)) (base + g * st)
+        ≡ truncate (width w) (F (suc (turn_of way k g)) d.id)
+  place_load way w t u d a base st g n is early p along fits low =
+      let b = bytes (width w) in
+      let j = turn_of way k g in
+      let low_j : j < k = turn_below way k g low in
+      let (value, top, may) = load_told t w d a j is low_j in
+      let lands : spot j a ≡ base + g * st =
+        lies_Along way a base st g along low ∙ mod-eq_of_lt fits in
+      let pinned : spot j a ≡ ran.place t j = ran.placed j t b (loads w d a) a low_j is refl in
+      let from = base + g * st in
+      let unpainted : (y : ℕ) → y < b → n.at (from + y) ≡ m₀.at (spot j a + y) = λ y small.
+        let z = from + y in
+        let same : z ≡ spot j a + y = omega in
+        p.others z (λ u' j' w' a' v' below turn g' in_it.
+          ran.apart u' t j' j (bytes (width w')) b (stores w' a' v') (loads w d a) a' a turn low_j
+            g' is tt refl refl (inr omega) z
+            (rw (ran.placed j' u' (bytes (width w')) (stores w' a' v') a' turn g' refl) at in_it)
+            (omega, omega))
+        ∙ ap m₀.at same in
+      let bound : F (suc j) d.id < 256 ^ b =
+        rw value (load_bytes-lt m₀.at ran.bytes b (spot j a)) in
+      load_bytes_alike n.at m₀.at b from (spot j a) unpainted
+      ∙ sym value
+      ∙ sym (cut_load w (F (suc j) d.id) bound)
+
+  -- the row's bytes in item g, which lie `before` bytes into it, are what the row loads
+  pub item_field :
+      (way : Way) (W w : Width) (t u : ℕ) (d : Reg) (a : Addr) (base before g : ℕ) (n : Mem)
+      → get_elem? l.rows t ≡ some (loads w d a)
+      → u ≤ t
+      → Painted l area m₀ k F u n
+      → Along way a (base + before) (bytes (width W))
+      → base + before + g * bytes (width W) < 2 ^ 64
+      → before + bytes (width w) ≤ bytes (width W)
+      → g < k
+      → load_bytes n.at (bytes (width W)) (base + g * bytes (width W))
+          / 256 ^ before
+          % 256 ^ bytes (width w)
+        ≡ truncate (width w) (F (suc (turn_of way k g)) d.id)
+  item_field way W w t u d a base before g n is early p along fits short low =
+      let b = bytes (width w) in
+      let st = bytes (width W) in
+      let from = base + g * st in
+      let whole : before + (b + (st - (before + b))) ≡ st = omega in
+      let part : load_bytes n.at st from / 256 ^ before % 256 ^ b
+          ≡ load_bytes n.at b (from + before) =
+        subst
+          (λ (x : ℕ).
+            load_bytes n.at x from / 256 ^ before % 256 ^ b ≡ load_bytes n.at b (from + before))
+          whole (load_part n.at p.small before b (st - (before + b)) from) in
+      let moved : base + before + g * st ≡ from + before = omega in
+      part ∙ rw moved at (place_load way w t u d a (base + before) st g n is early p along fits low)
+
+  -- a load whose address does not move: every turn loads the same word
+  pub load_still : (t u : ℕ) (w : Width) (d : Reg) (a : Addr) (base : ℕ) (n : Mem)
+      → get_elem? l.rows t ≡ some (loads w d a)
+      → u ≤ t
+      → Painted l area m₀ k F u n
+      → 0 < k
+      → ((j : ℕ) → j < k → spot j a ≡ base)
+      → (base + bytes (width w) < 2 ^ 64)
+        × (v : ℕ) × (load n (bytes (width w)) base ≡ some v)
+        × ((j : ℕ) → j < k → F (suc j) d.id ≡ v)
+  load_still t u w d a base n g early p positive still =
+      let b = bytes (width w) in
+      let perm : perm_of n ≡ perm_of m₀ = ap perm_of p.rest in
+      let (first, fits, can) = load_told t w d a 0 g positive in
+      let at_first : spot 0 a ≡ base = still 0 positive in
+      let unpainted : (y : ℕ) → y < b → n.at (base + y) ≡ m₀.at (base + y) = λ y small.
+        let z = base + y in
+        let pinned : spot 0 a ≡ ran.place t 0 = ran.placed 0 t b (loads w d a) a positive g refl in
+        p.others z λ u' j' w' a' v' below turn g' in_it.
+          ran.apart u' t j' 0 (bytes (width w')) b (stores w' a' v') (loads w d a) a' a turn
+            positive g' g tt refl refl (inr omega) z
+            (rw (ran.placed j' u' (bytes (width w')) (stores w' a' v') a' turn g' refl) at in_it)
+            (omega, omega) in
+      (rw at_first at fits, load_bytes n.at b base, load_given n b base (rw (perm, ← at_first) can),
+        λ j low.
+          let (value, fits_j, may) = load_told t w d a j g low in
+          value ∙ rw (still j low) (sym (load_bytes_alike n.at m₀.at b base base unpainted)))
+
+  -- ---- words of stores
+  pub store_told : (u j : ℕ) (w : Width) (a : Addr) (v : Operand)
+      → get_elem? l.rows u ≡ some (stores w a v)
+      → j < k
+      → (spot j a + bytes (width w) < 2 ^ 64)
+        × Passes (allowed can_write (perm_of m₀) (bytes (width w)) (spot j a))
+  store_told u j w a v g low = ran.touched j u (stores w a v) low g
+
+  -- the lane g of the words is the store of the row (row g) in the turn (turn g), at base + g *
+  -- bytes; these are all the stores of the rows from t up to t₂
+  record Cells (t t₂ G base : ℕ) (w : Width) (row turn : ℕ → ℕ) : Type 0 where
+    to : ℕ → Addr
+    from : ℕ → Operand
+    at : (g : ℕ) → g < G → get_elem? l.rows (row g) ≡ some (stores w (to g) (from g))
+    above : (g : ℕ) → g < G → t ≤ row g
+    under : (g : ℕ) → g < G → row g < t₂
+    in-turn : (g : ℕ) → g < G → turn g < k
+    lies : (g : ℕ) → g < G → spot (turn g) (to g) ≡ (base + g * bytes (width w)) % 2 ^ 64
+    differ : (g g' : ℕ) → g < g' → g' < G → (row g ≡ row g') × (turn g ≡ turn g') → ⊥
+    cover : (u j : ℕ) (w' : Width) (a : Addr) (v : Operand)
+        → t ≤ u
+        → u < t₂
+        → j < k
+        → get_elem? l.rows u ≡ some (stores w' a v)
+        → (g : ℕ) × (g < G) × (row g ≡ u) × (turn g ≡ j)
+
+  mod _ (t t₂ G base words : ℕ) (w : Width) (row turn word : ℕ → ℕ) (n : Mem)
+      (cells : Cells t t₂ G base w row turn) (low_base : base < 2 ^ 64) (count : words * per w ≡ G)
+      (lanes : (q i : ℕ)
+        → q < words
+        → i < per w
+        → lane w (word q) i
+          ≡ truncate
+              (width w)
+              (operand (F (suc (turn (q * per w + i)))) (cells.from (q * per w + i))))
+      (early : t ≤ t₂) (painted : Painted l area m₀ k F t n) where
+    abbrev size : ℕ
+    size = bytes (width w)
+
+    abbrev cell : ℕ → ℕ → ℕ
+    cell q i = q * per w + i
+
+    cells_fit : (g : ℕ) → g ≤ G → base + g * size < 2 ^ 64
+    cells_fit zero low = rw (zero-mul size) omega
+    cells_fit (suc g) low =
+        let ih = cells_fit g omega in
+        let (fits, can) =
+          store_told (row g) (turn g) w (cells.to g) (cells.from g) (cells.at g omega)
+            (cells.in-turn g omega) in
+        rw (suc-mul g size)
+          (fits_more base (g * size) size (spot (turn g) (cells.to g)) ih (cells.lies g omega) fits)
+
+    cell_below : (q i : ℕ) → q < words → i < per w → cell q i < G
+    cell_below q i low small = rw (← count) (lane_below w q i words low small)
+
+    lies_at_lem : (q i : ℕ)
+        → q < words
+        → i < per w
+        → spot (turn (cell q i)) (cells.to (cell q i)) ≡ base + 8 * q + i * size
+    lies_at_lem q i low small =
+        let below = cell_below q i low small in
+        let place = lane_place w q i in
+        let fit = cells_fit (cell q i) omega in
+        cells.lies (cell q i) below ∙ rw place (omega (rw place at fit))
+
+    -- the first c lanes are stored, and the rows before t
+    abbrev Marked : ℕ → ℕ → ℕ → Type 0
+    Marked c u j = ((u < t) × (j < k)) ⊎ ((g : ℕ) × (g < c) × (row g ≡ u) × (turn g ≡ j))
+
+    record Marks (c : ℕ) (m : Mem) : Type 0 where
+      rest : m ≡ refill m₀ m.at m₀.world
+      small : AreBytes m.at
+      wrote : (u j b : ℕ) (w' : Width) (a : Addr) (v : Operand)
+          → Marked c u j
+          → get_elem? l.rows u ≡ some (stores w' a v)
+          → b < bytes (width w')
+          → m.at (spot j a + b) ≡ operand (F (suc j)) v / 256 ^ b % 256
+      others : (z : ℕ)
+          → ((u j : ℕ) (w' : Width) (a : Addr) (v : Operand)
+              → Marked c u j
+              → get_elem? l.rows u ≡ some (stores w' a v)
+              → Within (spot j a) (bytes (width w')) z
+              → ⊥)
+          → m.at z ≡ m₀.at z
+
+    Marked-next : (q u j : ℕ)
+        → Marked (q * per w + per w) u j
+        → Marked (q * per w) u j
+          ⊎ ((i : ℕ) × (i < per w) × (row (cell q i) ≡ u) × (turn (cell q i) ≡ j))
+    Marked-next q u j (inl before) = inl (inl before)
+    Marked-next q u j (inr (g, low, r, s)) = elim (dec_lt g (q * per w)) [
+      | yes earlier ↦ inl (inr (g, earlier, r, s))
+      | no later ↦
+          let e : q * per w + (g - q * per w) ≡ g = omega in
+          inr (g - q * per w, omega, rw e r, rw e s)
+    ]
+
+    Marked-more : (c c' u j : ℕ) → c ≤ c' → Marked c u j → Marked c' u j
+    Marked-more c c' u j up (inl before) = inl before
+    Marked-more c c' u j up (inr (g, low, r, s)) = inr (g, omega, r, s)
+
+    Marked-turn : (c u j : ℕ) → c ≤ G → Marked c u j → j < k
+    Marked-turn c u j up (inl (a, b)) = b
+    Marked-turn c u j up (inr (g, low, r, s)) = rw (← s) (cells.in-turn g omega)
+
+    Marked-row : (c u j : ℕ) → c ≤ G → Marked c u j → u < t₂
+    Marked-row c u j up (inl (a, b)) = omega
+    Marked-row c u j up (inr (g, low, r, s)) = rw (← r) (cells.under g omega)
+
+    -- what is marked is no cell from c on
+    Marked-differs : (c g u j : ℕ) → c ≤ g → g < G → Marked c u j → (u ≡ row g) × (j ≡ turn g) → ⊥
+    Marked-differs c g u j up top (inl (a, b)) same =
+        let (e, f) = same in let at_least_lem = cells.above g top in omega
+    Marked-differs c g u j up top (inr (g₁, low, r, s)) same =
+        let (e, f) = same in cells.differ g₁ g omega top (r ∙ e, s ∙ f)
+
+    clear_of_word : (q u j : ℕ) (w' : Width) (a : Addr) (v : Operand) (z : ℕ)
+        → q < words
+        → Marked (q * per w) u j
+        → get_elem? l.rows u ≡ some (stores w' a v)
+        → Within (spot j a) (bytes (width w')) z
+        → (z < base + 8 * q) ⊎ (base + 8 * q + 8 ≤ z)
+    clear_of_word q u j w' a v z low marked g in_it = not-Within (base + 8 * q) 8 z λ inside.
+        let (from, to) = inside in
+        let (i, o, in_word, in_lane, is) = byte_split w (z - (base + 8 * q)) omega in
+        let c = cell q i in
+        let below = cell_below q i low in_word in
+        let place = lies_at_lem q i low in_word in
+        let up : q * per w ≤ c = omega in
+        stores_apart u j (row c) (turn c) w' w a (cells.to c) v (cells.from c) z
+          (Marked-turn (q * per w) u j omega marked) (cells.in-turn c below) g (cells.at c below)
+          (Marked-differs (q * per w) c u j up below marked) in_it (omega, omega)
+
+    word_may : (q : ℕ) (m : Mem)
+        → q < words
+        → Marks (q * per w) m
+        → Passes (allowed can_write (perm_of m) 8 (base + 8 * q))
+    word_may q m low marks = allowed_of_each can_write (perm_of m) 8 (base + 8 * q) λ y small.
+        let (i, o, in_word, in_lane, is) = byte_split w y small in
+        let c = cell q i in
+        let below = cell_below q i low in_word in
+        let place = lies_at_lem q i low in_word in
+        let (fits, can) =
+          store_told (row c) (turn c) w (cells.to c) (cells.from c) (cells.at c below)
+            (cells.in-turn c below) in
+        let perm : perm_of m ≡ perm_of m₀ = ap perm_of marks.rest in
+        let e : base + 8 * q + y ≡ spot (turn c) (cells.to c) + o = omega in
+        subst (λ (p₁ : ℕ → Permission). Passes (can_write (p₁ (base + 8 * q + y)))) (sym perm)
+          (rw e (allowed_at can_write (perm_of m₀) size (spot (turn c) (cells.to c)) can o in_lane))
+
+    next_Marks : (q : ℕ) (m : Mem)
+        → q < words
+        → Marks (q * per w) m
+        → Marks (q * per w + per w) (refill m (store_bytes m.at 8 (base + 8 * q) (word q)) m.world)
+    next_Marks q m low marks =
+        let p = base + 8 * q in
+        record {
+          rest = refilled m₀ m _ marks.rest;
+          small = store_bytes-lt m.at 8 p (word q) marks.small;
+          wrote = λ u j b w' a v marked g small. elim (Marked-next q u j marked) [
+            | inl before ↦
+                store_bytes_outside m.at 8 p (word q) _
+                  (clear_of_word q u j w' a v _ low before g (omega, omega))
+                ∙ marks.wrote u j b w' a v before g small
+            | inr (i, in_word, r, s) ↦
+                let c = cell q i in
+                let below = cell_below q i low in_word in
+                let (same_w, same_a, same_v) =
+                  stores_same w w' (cells.to c) a (cells.from c) v
+                    (some-injective _ _ (sym (cells.at c below) ∙ ap (get_elem? l.rows) r ∙ g)) in
+                let in_lane : b < size = rw same_w small in
+                let inner = i * size + b in
+                let sum : p + inner ≡ p + i * size + b = omega in
+                rw (← s, ← same_a, ← same_v, lies_at_lem q i low in_word)
+                  (ap (store_bytes m.at 8 p (word q)) (sym sum)
+                    ∙ store_bytes_inside m.at 8 p (word q) inner (lane_inside w i b in_word in_lane)
+                    ∙ lane_byte w (word q) i b in_lane
+                    ∙ ap (λ (x : ℕ). x / 256 ^ b % 256) (lanes q i low in_word)
+                    ∙ cut_digit w _ b in_lane)
+          ];
+          others = λ z h. elim (Within-or-not p 8 z) [
+            | inl inside ↦
+                let (from, to) = inside in
+                let (i, o, in_word, in_lane, is) = byte_split w (z - p) omega in
+                let c = cell q i in
+                let below = cell_below q i low in_word in
+                let place = lies_at_lem q i low in_word in
+                absurd (
+                  h (row c) (turn c) w (cells.to c) (cells.from c) (inr (c, omega, refl, refl))
+                    (cells.at c below) (omega, omega))
+            | inr outside ↦
+                store_bytes_outside m.at 8 p (word q) z (not-Within p 8 z outside)
+                ∙ marks.others z λ u j w' a v marked g in_it.
+                  h u j w' a v (Marked-more (q * per w) (q * per w + per w) u j omega marked) g
+                    in_it
+          ];
+        }
+
+    first_Marks : Marks 0 n
+    first_Marks = record {
+      rest = painted.rest;
+      small = painted.small;
+      wrote = λ u j b w' a v marked g small. elim marked [
+        | inl (early_row, turn_below) ↦ painted.wrote u j b w' a v early_row turn_below g small
+        | inr (c, low, r, s) ↦ absurd omega
+      ];
+      others = λ z h. painted.others z λ u j w' a v early_row turn_below g in_it.
+          h u j w' a v (inl (early_row, turn_below)) g in_it;
+    }
+
+    progress :
+        (q : ℕ) → q ≤ words → (m : Mem) × (store_words n base word q ≡ some m) × Marks (q * per w) m
+    progress zero low = (n, refl, subst (λ (c : ℕ). Marks c n) (sym (zero-mul (per w))) first_Marks)
+    progress (suc q) low =
+        let (m, stored, marks) = progress q omega in
+        let p = base + 8 * q in
+        (refill m (store_bytes m.at 8 p (word q)) m.world,
+          rw stored (store_given m 8 p (word q) (word_may q m omega marks)),
+          subst (λ (c : ℕ). Marks c (refill m (store_bytes m.at 8 p (word q)) m.world))
+            (sym (suc-mul q (per w))) (next_Marks q m omega marks))
+
+    store_cells :
+        (base + 8 * words < 2 ^ 64)
+        × (n' : Mem) × (store_words n base word words ≡ some n')
+        × Painted l area m₀ k F t₂ n'
+    store_cells =
+        let (m, stored, marks) = progress words omega in
+        let all : words * per w * size ≡ 8 * words = words_size w words in
+        let fit = cells_fit G omega in
+        (omega (rw (← count, all) at fit), m, stored,
+          record {
+            rest = marks.rest;
+            small = marks.small;
+            wrote = λ u j b w' a v row_Below turn_below g small.
+                marks.wrote u j b w' a v
+                  (elim (dec_lt u t) [
+                    | yes before ↦ inl (before, turn_below)
+                    | no after ↦
+                        let (c, low, r, s) = cells.cover u j w' a v omega row_Below turn_below g in
+                        inr (c, rw count low, r, s)
+                  ])
+                  g small;
+            others = λ z h. marks.others z λ u j w' a v marked g in_it.
+                h u j w' a v (Marked-row (words * per w) u j omega marked)
+                  (Marked-turn (words * per w) u j omega marked) g in_it;
+          })
+
+  pub store_words_lem :
+      (way : Way) (t : ℕ) (w : Width) (a : Addr) (v : Operand) (base words : ℕ) (word : ℕ → ℕ)
+      (n : Mem)
+      → get_elem? l.rows t ≡ some (stores w a v)
+      → Painted l area m₀ k F t n
+      → Along way a base (bytes (width w))
+      → words * per w ≡ k
+      → ((q i : ℕ)
+          → q < words
+          → i < per w
+          → lane w (word q) i
+            ≡ truncate (width w) (operand (F (suc (turn_of way k (q * per w + i)))) v))
+      → (base + 8 * words < 2 ^ 64)
+        × (n' : Mem) × (store_words n base word words ≡ some n')
+        × Painted l area m₀ k F (suc t) n'
+  store_words_lem way t w a v base words word n g painted along count lanes =
+      store_cells t (suc t) k base words w (λ x. t) (turn_of way k) word n
+        (record {
+          to = λ x. a;
+          from = λ x. v;
+          at = λ x low. g;
+          above = λ x low. omega;
+          under = λ x low. omega;
+          in-turn = λ x low. turn_below way k x low;
+          lies = λ x low. lies_Along way a base (bytes (width w)) x along low;
+          differ =
+              λ x y low high same. let e = turn_one way k x y omega high same.1 in absurd omega;
+          cover = λ u j w' a' v' from to turn g'.
+              (turn_of way k j, turn_below way k j turn, omega, turn_twice way k j turn);
+        })
+        along.0 count lanes omega painted
+
+  -- n stores of rows in turn: the item of a turn is their n lanes, and slot i is the store i lanes
+  -- into it
+  pub store_group :
+      (way : Way) (t t' n : ℕ) (slot : ℕ → ℕ) (w : Width) (a : ℕ → Addr) (v : ℕ → Operand)
+      (base words : ℕ) (word : ℕ → ℕ) (m : Mem)
+      → 0 < n
+      → t ≤ t'
+      → base < 2 ^ 64
+      → ((i : ℕ)
+          → i < n
+          → (t ≤ slot i)
+            × (slot i ≤ t')
+            × (get_elem? l.rows (slot i) ≡ some (stores w (a i) (v i))))
+      → ((i i' : ℕ) → i < i' → i' < n → slot i ≡ slot i' → ⊥)
+      → ((u : ℕ) (x : Row)
+          → t ≤ u
+          → u ≤ t'
+          → get_elem? l.rows u ≡ some x
+          → IsStore x
+          → (i : ℕ) × (i < n) × (slot i ≡ u))
+      → Painted l area m₀ k F t m
+      → ((i j : ℕ)
+          → i < n
+          → j < k
+          → spot j (a i)
+            ≡ (base + turn_of way k j * (n * bytes (width w)) + i * bytes (width w)) % 2 ^ 64)
+      → words * per w ≡ n * k
+      → ((q i : ℕ)
+          → q < words
+          → i < per w
+          → lane w (word q) i
+            ≡ truncate
+                (width w)
+                (operand (F (suc (turn_of way k ((q * per w + i) / n)))) (v ((q * per w + i) % n))))
+      → (base + 8 * words < 2 ^ 64)
+        × (m' : Mem) × (store_words m base word words ≡ some m')
+        × Painted l area m₀ k F (suc t') m'
+  store_group way t t' n slot w a v base words word m pos early low rows apart cover painted places
+        count lanes =
+      let size = bytes (width w) in
+      let whole = λ (x : ℕ). div-add-mod' x n in
+      let left = λ (x : ℕ). mod-lt x pos in
+      let over = λ (x : ℕ) (top : x < n * k). div_below n k x pos top in
+      store_cells t (suc t') (n * k) base words w (λ x. slot (x % n)) (λ x. turn_of way k (x / n))
+        word m
+        (record {
+          to = λ x. a (x % n);
+          from = λ x. v (x % n);
+          at = λ x top. (rows (x % n) (left x)).2;
+          above = λ x top. (rows (x % n) (left x)).0;
+          under = λ x top. let high = (rows (x % n) (left x)).1 in omega;
+          in-turn = λ x top. turn_below way k (x / n) (over x top);
+          lies = λ x top.
+              let j = x / n in
+              let i = x % n in
+              let c = turn_of way k j in
+              let back : turn_of way k c ≡ j = turn_twice way k j (over x top) in
+              let sum : j * (n * size) + i * size ≡ x * size =
+                sym (ap (λ (y : ℕ). y + i * size) (mul_assoc j n size))
+                ∙ sym (add-mul (j * n) i size)
+                ∙ ap (λ (y : ℕ). y * size) (whole x) in
+              let total : base + j * (n * size) + i * size ≡ base + x * size = omega in
+              places i c (left x) (turn_below way k j (over x top))
+              ∙ rw back (ap (λ (y : ℕ). y % 2 ^ 64) total);
+          differ = λ x y early₁ top same.
+              let (rows_same, turns_same) = same in
+              let low_y = over y top in
+              let low_x = over x omega in
+              let one_turn : x / n ≡ y / n =
+                turn_one way k (x / n) (y / n) low_x low_y turns_same in
+              let same_slot : x % n ≡ y % n = elim (dec_lt (x % n) (y % n)) [
+                | yes less ↦ absurd (apart (x % n) (y % n) less (left y) rows_same)
+                | no more ↦ elim (dec_lt (y % n) (x % n)) [
+                  | yes less ↦ absurd (apart (y % n) (x % n) less (left x) (sym rows_same))
+                  | no same₁ ↦ omega
+                ]
+              ] in
+              let is_x = whole x in
+              let is_y = whole y in
+              let up : x / n * n ≡ y / n * n = ap (λ (c : ℕ). c * n) one_turn in omega;
+          cover = λ u j w₁ a₁ v₁ from to turn g₁.
+              let (i, below, is) = cover u (stores w₁ a₁ v₁) from omega g₁ tt in
+              let c = turn_of way k j in
+              let low_c = turn_below way k j turn in
+              let g = i + n * c in
+              let at_div : g / n ≡ c =
+                add-mul-div_left i c pos
+                ∙ ap (λ (y : ℕ). y + c) (div-eq_of_lt below)
+                ∙ zero-add c in
+              let at_mod : g % n ≡ i = add-mul-mod_self_left i n c ∙ mod-eq_of_lt below in
+              let few : n * c + n ≤ n * k = rw (sym (mul-suc n c)) (mul-le-mul_left n omega) in
+              (g, omega, rw at_mod is, rw at_div (turn_twice way k j turn));
+        })
+        low count lanes omega painted

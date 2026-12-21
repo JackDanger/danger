@@ -1,0 +1,471 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the role of a row says: a row that steps holds, in the turn n after ρ₀, its start and n
+-- steps.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs, address, base_of, effect, index_of, operand
+from Rattle.mid.types use Addr, Base, BinOp, Func, Index, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Uses use All, OfReg, of_addr
+from Rattle.vector.specs.Sizes use RolesSized
+from Rattle.vector.specs.Turns.Tied use Outer, Reads, Tied
+from Rattle.vector.specs.View use
+    Found, Free, Writer, carried_of, len_of, loop_of, row_at, row_of, rows_of, written_by
+from Rattle.vector.types use
+    roles-Based as Based, roles-Fold as Fold, roles-Indexed as Indexed, roles-Role as Role,
+    roles-Roles as Roles, roles-Sum as Sum, turn-Turn as Turn
+from Rattle.vector_theory.specs.Fixed use Fixed
+from Rattle.vector_theory.specs.Going use Aims, BasePart, Goes, IndexPart, no_disp
+from Rattle.vector_theory.specs.Stepping use Stepper
+from Rattle.vector_theory.specs.Turns use Unwritten, carries
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Widths use bytes, w64
+from RattleLemmas.Words use truncate
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, true
+from std.List use []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- the role that a row was given
+abbrev pub role_at : Roles → ℕ → Role
+role_at r u = get_or r.of u (Role.Step (Operand.Reg record { id = 0 }) 0)
+
+-- what role says of an operand
+abbrev pub RoleOf : Func → Turn → Roles → Operand → Role → Type 0
+RoleOf f t r (Operand.Imm n) x = x ≡ Role.Step (Operand.Imm n) 0
+RoleOf f t r (Operand.Reg d) x =
+    (Unwritten (rows_of f t) d.id × (x ≡ Role.Step (Operand.Reg d) 0))
+    ⊎ ((u : ℕ) × Writer f t d (Option.some u) × (x ≡ role_at r u))
+
+-- no row has this role
+abbrev pub NoStep : Role → Type 0
+NoStep (Role.Step a by) = ⊥
+NoStep Role.Lane = Unit {0}
+NoStep (Role.Sum nth of) = Unit {0}
+NoStep Role.Other = Unit {0}
+NoStep (Role.Paced phi start per ahead) = ⊥
+
+-- the tables have their lengths
+abbrev pub Wf : Roles → Type 0
+Wf r = RolesSized r
+
+-- the table of roles is as it was and stays well made
+abbrev pub Calm : Roles → Roles → Type 0
+Calm r r' =
+    (r'.of ≡ r.of)
+    × (r'.narrow_start ≡ r.narrow_start)
+    × Wf r'
+    × (r.nsums ≤ r'.nsums)
+    × (r'.held ≡ r.held)
+
+-- the register that each turn adds to, as the roles have it
+abbrev pub Steps : Func → Turn → Roles → ℕ → ℕ → Type 0
+Steps f t r p by =
+    (u : ℕ) × (d : Reg) × (a : Operand) × (carried_of (row_of f t u)
+      ≡ Option.some record { id = p })
+    × (u < len_of f t)
+    × (role_at r u ≡ Role.Step a by)
+
+-- what per adds in a turn, round 2 ^ 64, as a number that is never 0
+abbrev pub pace : Regs → Reg → ℕ
+pace ρ₀ per = ρ₀ per.id + 2 ^ 64
+
+-- what a word that moves by per holds in the first turn
+abbrev pub paced_from : Regs → Reg → Reg → Bool → ℕ
+paced_from ρ₀ phi per ahead = ρ₀ phi.id + cond ahead (pace ρ₀ per) 0
+
+-- the register to which each turn adds another
+abbrev pub Paces : Func → Turn → Roles → Regs → ℕ → ℕ → Type 0
+Paces f t r ρ₀ p by =
+    (u : ℕ) × (phi start per : Reg) × (ahead : Bool) × (carried_of (row_of f t u)
+      ≡ Option.some record { id = p })
+    × (u < len_of f t)
+    × (role_at r u ≡ Role.Paced phi start per ahead)
+    × (by ≡ pace ρ₀ per)
+
+-- the register that holds what the row reads, if the row is kept
+abbrev pub held_at : Roles → ℕ → Option Reg
+held_at r u = get_or r.held u Option.none
+
+-- the row u loads, and what it reads was loaded into h before the tests
+abbrev pub KeptRow : Func → Turn → Roles → ℕ → Width → Reg → Addr → Reg → Type 0
+KeptRow f t r u w d a h =
+    (u < len_of f t)
+    × (row_at f t u ≡ Inst.Load w d a)
+    × (held_at r u ≡ Option.some h)
+    × All (OfReg (Unwritten (rows_of f t))) (of_addr a [])
+
+abbrev pub KeptAt : Func → Turn → Roles → ℕ → Type 0
+KeptAt f t r u = (w : Width) × (d : Reg) × (a : Addr) × (h : Reg) × KeptRow f t r u w d a h
+
+-- each kept row reads from where no row writes, and its register is new
+abbrev pub KeptTo : Func → Turn → Roles → ℕ → Type 0
+KeptTo f t r n =
+    (u : ℕ) (h : Reg)
+    → held_at r u ≡ Option.some h
+    → (w : Width) × (d : Reg) × (a : Addr) × KeptRow f t r u w d a h × (h.id < n)
+
+-- an early load was stuck
+abbrev pub Stuck : Func → Turn → Roles → ℕ → Regs → Mem → Type 0
+Stuck f t r area ρ m =
+    (u : ℕ) × (w : Width) × (d : Reg) × (a : Addr) × (h : Reg) × KeptRow f t r u w d a h
+    × (effect area ρ m (Inst.Load w h a) ≡ none)
+
+-- each early load gave what the memory holds
+abbrev pub Loaded : Func → Turn → Roles → ℕ → Regs → Regs → Mem → Type 0
+Loaded f t r area ρ ρ' m =
+    (u : ℕ) (w : Width) (d : Reg) (a : Addr) (h : Reg)
+    → KeptRow f t r u w d a h
+    → load_bytes m.at (bytes (width w)) (address area ρ a) ≡ ρ' h.id
+
+-- the memory holds at each kept place what stands in H
+abbrev pub KeptIn : Func → Turn → Roles → Regs → ℕ → Regs → Mem → Type 0
+KeptIn f t r H area ρ₀ m =
+    (u : ℕ) (w : Width) (d : Reg) (a : Addr) (h : Reg)
+    → KeptRow f t r u w d a h
+    → load_bytes m.at (bytes (width w)) (address area ρ₀ a) ≡ H h.id
+
+-- the same, with what a window's first memory keeps
+abbrev pub Stepping : Func → Turn → Roles → Regs → ℕ → Regs → Stepper
+Stepping f t r H area ρ₀ = record {
+  steps = λ p by. Steps f t r p by ⊎ Paces f t r ρ₀ p by;
+  keeps = KeptIn f t r H area ρ₀;
+  reads = KeptAt f t r;
+}
+
+-- what stands in the kept rows' registers
+abbrev pub HeldIn : Func → Turn → Roles → Regs → Regs → Type 0
+HeldIn f t r H ρ = (u : ℕ) (h : Reg) → held_at r u ≡ Option.some h → ρ h.id ≡ H h.id
+
+-- the count has not reached 2 ^ 32 after N turns
+abbrev pub Narrowed : Roles → ℕ → Regs → Type 0
+Narrowed r N ρ₀ = (p : Reg) → r.narrow_start ≡ Option.some p → truncate w64 (ρ₀ p.id) + N < 2 ^ 32
+
+-- what stride answers
+abbrev pub ArithStride : BinOp → ℕ → ℕ → Operand → ℕ → Type 0
+ArithStride BinOp.Add a b rhs by = by ≡ (a + b) % 2 ^ 64
+ArithStride BinOp.Sub a b rhs by = (b < 2 ^ 64) × (by ≡ (a + 2 ^ 64 - b) % 2 ^ 64)
+ArithStride BinOp.Mul a b rhs by = (e : ℕ) × (rhs ≡ Operand.Imm e) × (b ≡ 0) × (by ≡ a * e % 2 ^ 64)
+ArithStride BinOp.Shl a b rhs by =
+    (e : ℕ) × (rhs ≡ Operand.Imm e) × (b ≡ 0) × (e < 32) × (by ≡ a * 2 ^ e % 2 ^ 64)
+ArithStride BinOp.MulHigh a b rhs by = ⊥
+ArithStride BinOp.And a b rhs by = ⊥
+ArithStride BinOp.Or a b rhs by = ⊥
+ArithStride BinOp.Xor a b rhs by = ⊥
+ArithStride BinOp.Shr a b rhs by = ⊥
+ArithStride BinOp.Sar a b rhs by = ⊥
+ArithStride BinOp.Rol a b rhs by = ⊥
+ArithStride BinOp.Deposit a b rhs by = ⊥
+ArithStride BinOp.Extract a b rhs by = ⊥
+ArithStride BinOp.MulHighSigned a b rhs by = ⊥
+ArithStride BinOp.ClmulLow a b rhs by = ⊥
+ArithStride BinOp.ClmulHigh a b rhs by = ⊥
+
+abbrev pub StrideOf : BinOp → Size → ℕ → ℕ → Operand → ℕ → Type 0
+StrideOf op s a b rhs by =
+    ((a ≡ 0) × (b ≡ 0) × (by ≡ 0)) ⊎ ((s ≡ Size.S64) × ArithStride op a b rhs by)
+
+-- what size_of answers: the row's size, or 64 bits for the counter
+abbrev pub SizeIs : Roles → Turn → Reg → Size → Size → Type 0
+SizeIs r t dst s z =
+    (z ≡ s)
+    ⊎ ((z ≡ Size.S64) × (dst.id ≡ t.count.id) × (p : Reg) × (r.narrow_start ≡ Option.some p))
+
+-- the row is the counter, in 32 bits, and adds 1 to held
+abbrev pub NarrowRow : Func → Turn → Reg → Type 0
+NarrowRow f t held =
+    (t.w ≡ Width.W32)
+    × (v : ℕ) × (a : Reg) × (v < len_of f t)
+    × (row_at f t v ≡ Inst.Bin BinOp.Add Size.S32 a (Operand.Reg held) (Operand.Imm 1))
+    × (a ≡ t.count)
+
+-- the row is the counter, in 32 bits, and takes p from the turn before
+abbrev pub IsNarrow : Func → Turn → Reg → Type 0
+IsNarrow f t p =
+    (u v : ℕ) × (held : Reg) × (carried_of (row_of f t u) ≡ Option.some p)
+    × (written_by (row_at f t u) ≡ Option.some held)
+    × (u < len_of f t)
+    × (v < len_of f t)
+    × (row_at f t v ≡ Inst.Bin BinOp.Add Size.S32 t.count (Operand.Reg held) (Operand.Imm 1))
+    × (t.w ≡ Width.W32)
+
+abbrev pub NarrowOk : Func → Turn → Roles → Type 0
+NarrowOk f t r = (p : Reg) → r.narrow_start ≡ Option.some p → IsNarrow f t p
+
+-- a row takes p for the counter
+abbrev pub TakenBy : Func → Turn → Reg → Type 0
+TakenBy f t p =
+    (u : ℕ) × (held : Reg) × ((u < len_of f t) × (written_by (row_at f t u) ≡ Option.some held))
+    × (get_elem? (rows_of f t) u ≡ some (carries held p))
+    × NarrowRow f t held
+
+-- a start is an older register
+abbrev pub StartUnder : ℕ → Role → Type 0
+StartUnder n (Role.Step a by) = OfReg (λ r. r < n) a
+StartUnder n Role.Lane = Unit {0}
+StartUnder n (Role.Sum nth of) = Unit {0}
+StartUnder n Role.Other = Unit {0}
+StartUnder n (Role.Paced phi start per ahead) = (start.id < n) × (per.id < n)
+
+mod _ (f : Func) (t : Turn) (S : Stepper) (N area : ℕ) (ρ₀ : Regs) where
+  abbrev pub Holds : Regs → ℕ → Operand → Role → Type 0
+  Holds ρ n o (Role.Step start by) =
+      Goes (loop_of f t) S N area ρ₀ n o (operand ρ start) by
+      × ((by ≡ 0) → Fixed (loop_of f t) S N area ρ₀ n o (operand ρ start))
+  Holds ρ n o Role.Lane = Unit {0}
+  Holds ρ n o (Role.Sum nth of) = Unit {0}
+  Holds ρ n o Role.Other = Unit {0}
+  Holds ρ n o (Role.Paced phi start per ahead) =
+      (ρ start.id % 2 ^ 64 ≡ paced_from ρ₀ phi per ahead % 2 ^ 64)
+      × (ρ per.id ≡ ρ₀ per.id)
+      × Unwritten (rows_of f t) per.id
+      × Goes (loop_of f t) S N area ρ₀ n o (paced_from ρ₀ phi per ahead) (pace ρ₀ per)
+
+  -- each row below n holds what its role says
+  abbrev pub StartedTo : Roles → ℕ → Regs → Type 0
+  StartedTo r n ρ =
+      (u : ℕ) (d : Reg)
+      → u < n
+      → written_by (row_at f t u) ≡ Option.some d
+      → Holds ρ (suc u) (Operand.Reg d) (role_at r u)
+
+  -- the state before a row: what the rows before it gave, what ties the registers to the source's,
+  -- and that all this lies below the register m
+  pub record Setting (r : Roles) (n m : ℕ) (ρ : Regs) : Type 0 where
+    pub found : Found f t
+    pub tied : Tied f t ρ₀ ρ
+    pub started : StartedTo r n ρ
+    pub narrow : NarrowOk f t r
+    pub kept : (u : ℕ) (w : Width) (d : Reg) (a : Addr) (h : Reg)
+        → KeptRow f t r u w d a h
+        → (h.id < m)
+          × ((x : Mem) → S.keeps x → load_bytes x.at (bytes (width w)) (address area ρ₀ a) ≡ ρ h.id)
+          × S.reads u
+    pub counter : (p : Reg)
+        → r.narrow_start ≡ Option.some p
+        → S.steps p.id 1 × (truncate w64 (ρ₀ p.id) + N < 2 ^ 32) × TakenBy f t p
+    pub under : (u : ℕ) → u < n → StartUnder m (role_at r u)
+    pub outers : (x : ℕ) → Outer f t x → x < m
+
+-- all the rows
+abbrev pub Started : Func → Turn → Roles → Regs → ℕ → ℕ → Regs → Regs → Type 0
+Started f t r H N area ρ₀ ρ = StartedTo f t (Stepping f t r H area ρ₀) N area ρ₀ r (len_of f t) ρ
+
+-- The row n gives x, in a setting of r, where the roles g that the rows end with have x there and
+-- the roles r' that follow are narrowed.
+abbrev pub Yields : Func → Turn → Roles → Roles → ℕ → ℕ → Role → ℕ → Regs → Regs → Type 0
+Yields f t r r' m n x area ρ ρ' =
+    (g : Roles) (H : Regs) (N : ℕ) (ρ₀ : Regs)
+    → Setting f t (Stepping f t g H area ρ₀) N area ρ₀ r n m ρ
+    → Narrowed r' N ρ₀
+    → role_at g n ≡ x
+    → (d : Reg) → written_by (row_at f t n) ≡ Option.some d
+    → Holds f t (Stepping f t g H area ρ₀) N area ρ₀ ρ' (suc n) (Operand.Reg d) x
+
+abbrev pub AimHolds : Func → Turn → Stepper → ℕ → ℕ → Regs → Regs → ℕ → Addr → Role → Type 0
+AimHolds f t S N area ρ₀ ρ n a (Role.Step start by) =
+    Aims (loop_of f t) S N area ρ₀ n (no_disp a) (operand ρ start) by
+AimHolds f t S N area ρ₀ ρ n a Role.Lane = Unit {0}
+AimHolds f t S N area ρ₀ ρ n a (Role.Sum nth of) = Unit {0}
+AimHolds f t S N area ρ₀ ρ n a Role.Other = Unit {0}
+AimHolds f t S N area ρ₀ ρ n a (Role.Paced phi start per ahead) = Unit {0}
+
+-- the role of an address, for each row whose inputs are written before it
+abbrev pub Aiming : Func → Turn → Roles → ℕ → Addr → Role → ℕ → Regs → Regs → Type 0
+Aiming f t r m a x area ρ ρ' =
+    (g : Roles) (H : Regs) (N : ℕ) (ρ₀ : Regs) (n : ℕ)
+    → Setting f t (Stepping f t g H area ρ₀) N area ρ₀ r n m ρ
+    → All (OfReg (Free f t n)) (of_addr a [])
+    → All (OfReg (Reads f t)) (of_addr a [])
+    → AimHolds f t (Stepping f t g H area ρ₀) N area ρ₀ ρ' n a x
+
+abbrev pub OfBase : (ℕ → Type 0) → Base → Type 0
+OfBase P Base.Area = Unit {0}
+OfBase P (Base.Reg r) = P r.id
+
+abbrev pub OfIndex : (ℕ → Type 0) → Index → Type 0
+OfIndex P Index.None = Unit {0}
+OfIndex P (Index.Scaled r s) = P r.id
+
+-- the part of an address, what it starts at, and its step
+abbrev pub BaseHolds :
+    Func → Turn → Stepper → ℕ → ℕ → Regs → Regs → ℕ → Base → Option Based → Type 0
+BaseHolds f t S N area ρ₀ ρ n a Option.none = Unit {0}
+BaseHolds f t S N area ρ₀ ρ n a (Option.some b) =
+    BasePart (loop_of f t) S N area ρ₀ n a (base_of area ρ b.base) b.by
+
+abbrev pub IndexHolds :
+    Func → Turn → Stepper → ℕ → ℕ → Regs → Regs → ℕ → Index → Option Indexed → Type 0
+IndexHolds f t S N area ρ₀ ρ n a Option.none = Unit {0}
+IndexHolds f t S N area ρ₀ ρ n a (Option.some i) =
+    IndexPart (loop_of f t) S N area ρ₀ n a (index_of area ρ i.index) i.by
+
+abbrev pub BaseYields : Func → Turn → Roles → ℕ → Base → Option Based → ℕ → Regs → Regs → Type 0
+BaseYields f t r m a x area ρ ρ' =
+    (g : Roles) (H : Regs) (N : ℕ) (ρ₀ : Regs) (n : ℕ)
+    → Setting f t (Stepping f t g H area ρ₀) N area ρ₀ r n m ρ
+    → OfBase (Free f t n) a
+    → OfBase (Reads f t) a
+    → BaseHolds f t (Stepping f t g H area ρ₀) N area ρ₀ ρ' n a x
+
+abbrev pub IndexYields : Func → Turn → Roles → ℕ → Index → Option Indexed → ℕ → Regs → Regs → Type 0
+IndexYields f t r m a x area ρ ρ' =
+    (g : Roles) (H : Regs) (N : ℕ) (ρ₀ : Regs) (n : ℕ)
+    → Setting f t (Stepping f t g H area ρ₀) N area ρ₀ r n m ρ
+    → OfIndex (Free f t n) a
+    → OfIndex (Reads f t) a
+    → IndexHolds f t (Stepping f t g H area ρ₀) N area ρ₀ ρ' n a x
+
+abbrev pub BasedUnder : ℕ → Option Based → Type 0
+BasedUnder n Option.none = Unit {0}
+BasedUnder n (Option.some b) = OfBase (λ r. r < n) b.base
+
+abbrev pub IndexedUnder : ℕ → Option Indexed → Type 0
+IndexedUnder n Option.none = Unit {0}
+IndexedUnder n (Option.some i) = OfIndex (λ r. r < n) i.index
+
+-- the roles are as they were, but that the counter may have been marked
+abbrev pub Widened : Func → Turn → Reg → Reg → ℕ → Roles → Roles → Type 0
+Widened f t held phi by r r' =
+    (r'.of ≡ r.of)
+    × Wf r'
+    × (r.nsums ≤ r'.nsums)
+    × ((r'.narrow_start ≡ r.narrow_start)
+        ⊎ ((r.narrow_start ≡ Option.none)
+            × (r'.narrow_start ≡ Option.some phi)
+            × (by ≡ 1)
+            × NarrowRow f t held))
+    × (r'.held ≡ r.held)
+
+-- the row takes phi into held
+abbrev pub CarriedRow : Func → Turn → Reg → Reg → ℕ → Type 0
+CarriedRow f t held phi n =
+    (n < len_of f t)
+    × (carried_of (row_of f t n) ≡ Option.some phi)
+    × (written_by (row_at f t n) ≡ Option.some held)
+
+-- the table is as it was, but for a mark on the counter, which the row n may make
+abbrev pub Marked : Func → Turn → Roles → Roles → ℕ → Role → Type 0
+Marked f t r r' n x =
+    (r'.of ≡ r.of)
+    × Wf r'
+    × (r.nsums ≤ r'.nsums)
+    × ((r'.narrow_start ≡ r.narrow_start)
+        ⊎ ((held p : Reg) × (a : Operand) × (r.narrow_start ≡ Option.none)
+            × (r'.narrow_start ≡ Option.some p)
+            × CarriedRow f t held p n
+            × NarrowRow f t held
+            × (x ≡ Role.Step a 1)))
+    × (r'.held ≡ r.held)
+
+-- the function's registers, and the starts of the rows before n, are under m
+abbrev pub UnderAll : Func → Roles → ℕ → ℕ → Type 0
+UnderAll f r n m = (f.nregs ≤ m) × ((u : ℕ) → u < n → StartUnder m (role_at r u))
+
+abbrev pub RowCloses : Func → Turn → Roles → ℕ → Type 0
+RowCloses f t r u =
+    ((p : Reg) (a : Operand) (by : ℕ)
+      → carried_of (row_of f t u) ≡ Option.some p
+      → role_at r u ≡ Role.Step a by
+      → (b : Operand) × RoleOf f t r (Operand.Reg p) (Role.Step b by))
+    × ((p phi start per : Reg) (ahead : Bool)
+        → carried_of (row_of f t u) ≡ Option.some p
+        → role_at r u ≡ Role.Paced phi start per ahead
+        → (next : Reg) × RoleOf f t r (Operand.Reg p) (Role.Paced p next per true))
+
+-- the row that takes p starts it, and what last writes p steps alike
+abbrev pub Closes : Func → Turn → Roles → Type 0
+Closes f t r = (u : ℕ) → u < len_of f t → RowCloses f t r u
+
+abbrev pub sum_at : Roles → ℕ → Sum
+sum_at r nth = get_or r.sums nth record {
+  phi = record { id = 0 };
+  fold = Fold.Unseen;
+  tip = record { id = 0 };
+  prior = record { id = 0 };
+}
+
+-- a sum that comes to the same if a turn is counted twice
+abbrev pub Idem : Fold → Type 0
+Idem Fold.Unseen = ⊥
+Idem (Fold.By op s) = (op ≡ BinOp.And) ⊎ (op ≡ BinOp.Or)
+Idem (Fold.Picks o first) = ⊥
+Idem Fold.Latest = ⊥
+
+abbrev pub Idems : Roles → Type 0
+Idems r = (nth : ℕ) → nth < r.nsums → Idem (sum_at r nth).fold
+
+-- each sum's phi is a register of the function
+abbrev pub SumsIn : Func → Roles → Type 0
+SumsIn f r = (nth : ℕ) → nth < r.nsums → (sum_at r nth).phi.id < f.nregs
+
+-- each start is a register that no row writes
+abbrev pub RowStands : Func → Turn → Roles → ℕ → Type 0
+RowStands f t r u =
+    ((a : Operand) (by : ℕ) → role_at r u ≡ Role.Step a by → OfReg (Unwritten (rows_of f t)) a)
+    × ((phi start per : Reg) (ahead : Bool)
+        → role_at r u ≡ Role.Paced phi start per ahead
+        → Unwritten (rows_of f t) start.id × Unwritten (rows_of f t) per.id)
+
+abbrev pub StartsStand : Func → Turn → Roles → Type 0
+StartsStand f t r = (u : ℕ) → u < len_of f t → RowStands f t r u
+
+-- what fill leaves, when the registers below n are there
+pub record RolesOk (f : Func) (t : Turn) (r : Roles) (n : ℕ) : Type 0 where
+  pub phis : r.ok ≡ true → SumsIn f r
+  pub under : (u : ℕ) (a : Operand) (by : ℕ)
+      → u < len_of f t
+      → role_at r u ≡ Role.Step a by
+      → OfReg (λ x. x < n) a
+  pub paced : (u : ℕ) (phi start per : Reg) (ahead : Bool)
+      → u < len_of f t
+      → role_at r u ≡ Role.Paced phi start per ahead
+      → (start.id < n) × (per.id < n)
+  pub stand : r.ok ≡ true → StartsStand f t r
+
+-- the register from which the counter that steps in 32 bits starts
+abbrev pub NarrowStart : Func → Turn → Roles → Regs → Regs → Type 0
+NarrowStart f t r ρ₀ ρ =
+    (p : Reg)
+    → r.narrow_start ≡ Option.some p
+    → (t.w ≡ Width.W32) × Outer f t p.id × (p.id < f.nregs) × Steps f t r p.id 1 × TakenBy f t p
+
+-- each sum's number is one that fill gave out
+abbrev pub SumsFew : Func → Turn → Roles → Type 0
+SumsFew f t r =
+    (u nth : ℕ) (of : Reg) → u < len_of f t → role_at r u ≡ Role.Sum nth of → nth < r.nsums
+
+-- what checked gives: the role, or another that does not step, and a sum's number is one that was
+-- given out
+abbrev pub Checked : Roles → Role → Role → Type 0
+Checked r x y =
+    ((y ≡ x) ⊎ (NoStep x × NoStep y)) × ((nth : ℕ) (of : Reg) → y ≡ Role.Sum nth of → nth < r.nsums)
+
+-- what fill's lines give
+abbrev pub Filled : Func → Turn → Roles → ℕ → Regs → Regs → Type 0
+Filled f t r area ρ ρ' =
+    r.ok ≡ true
+    → (ρ₀ : Regs) → Tied f t ρ₀ ρ
+    → NarrowStart f t r ρ₀ ρ'
+      × ((H : Regs) → HeldIn f t r H ρ → (N : ℕ) → Narrowed r N ρ₀ → Started f t r H N area ρ₀ ρ')
+
+-- the sum that latest finds
+abbrev pub IsLatest : Roles → Reg → Option ℕ → Type 0
+IsLatest r phi Option.none =
+    (nth : ℕ)
+    → nth < r.nsums
+    → (sum_at r nth).fold ≡ Fold.Latest
+    → (sum_at r nth).phi.id ≡ phi.id
+    → ⊥
+IsLatest r phi (Option.some nth) =
+    (nth < r.nsums) × ((sum_at r nth).fold ≡ Fold.Latest) × ((sum_at r nth).phi.id ≡ phi.id)
+
+-- the role is the tip of a sum that was given out
+abbrev pub SumUnder : Roles → Role → Type 0
+SumUnder r x = (nth : ℕ) × (nth < r.nsums) × (x ≡ Role.Sum nth (sum_at r nth).tip)

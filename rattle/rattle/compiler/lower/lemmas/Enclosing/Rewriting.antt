@@ -1,0 +1,289 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The walk that encloses a body's openings keeps what the outermost body ends as.
+
+from Prim.Native.Nat use ℕ
+from Rattle.body.specs.Lowering use single
+from Rattle.body.specs.Opening use as_opening, in_statement
+from Rattle.lower.specs.Internal.Renumbering use new_local, new_operand, new_statement, new_type
+from Rattle.lower.specs.Internal.Rewriting use
+    Begins, Ended, Job, Opens, arms_in, body_in, closed, completed, continued, first_argument,
+    is_opened_by, job_of, next_arm, outside, resumed, unwound
+from Rattle.lower.specs.Internal.Scoping use locals_of, opening_of, terms_of
+from Rattle.lower.specs.Internal.Walking use followed_by, in_front
+from Rattle.lower.specs.Lemmas.Sequences use append_assoc
+from Rattle.lower.types use
+    context-Context as Context, openings-Around as Around, openings-Next as Next,
+    openings-Rewriter as Rewriter, openings-numbering-Numbering as Numbering
+from Rattle.mir.specs.Bodies use Body, append, arms_with, body_of, statement_of
+from Rattle.mir.specs.Items use written_function_of
+from Rattle.mir.specs.Meaning use function_ref_of, generic_arg_of, operand_of, ty_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.specs.Types.BodyStatement use Statement
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.specs.Types.Rvalues.RvalueFunctionRef use FunctionRef
+from Rattle.mir.types use
+    body-Statement as Statement-variants, rvalue-FunctionRef as FunctionRef-variants,
+    rvalue-GenericArg as GenericArg, rvalue-Operand as Operand, ty-Ty as Ty
+from RattleLanguage.Options use bind, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use skip, ◌⨾◌
+from RattleLists.Cases use not_none, not_none as none-some, same_some
+from std.Bool use true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use
+    Option, Option as code-Option, map as option_map, none, none as code-None, some, some as Some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- A statement is written, and then the rest.
+pub writes_first : (written : Mir.Body) (first : Option Mir.Statement) (rest : Option Mir.Body)
+    → followed_by (followed_by (some written) (bind first λ it. some (single it))) rest
+      ≡ followed_by (some written) (bind first λ it. bind rest λ later. some (it ⨾ later))
+writes_first _ none _ = refl
+writes_first _ (some _) none = refl
+writes_first written (some first) (some rest) = ap some (append_assoc written (single first) rest)
+
+starts_empty : (inner : Option Mir.Body) (finish : Mir.Body → Option Mir.Statement)
+    → bind (followed_by (some skip) inner) finish ≡ bind inner finish
+starts_empty none _ = refl
+starts_empty (some _) _ = refl
+
+in_last_arm : (inner : Option Mir.Body) (finish : Mir.Arms → Option Mir.Statement)
+    → bind (followed_by (some skip) inner) (λ body. finish (Mir.otherwise body))
+      ≡ bind (bind inner λ body. some (Mir.otherwise body)) finish
+in_last_arm none _ = refl
+in_last_arm (some _) _ = refl
+
+in_first_arm :
+    (keys : List ℕ) (inner : Option Mir.Body) (later : Option Mir.Arms)
+    (finish : Mir.Arms → Option Mir.Statement)
+    → bind (followed_by (some skip) inner)
+        (λ body. bind later λ arms. finish (Mir.arm keys body arms))
+      ≡ bind (bind inner λ body. bind later λ arms. some (Mir.arm keys body arms)) finish
+in_first_arm _ none _ _ = refl
+in_first_arm _ (some _) none _ = refl
+in_first_arm _ (some _) (some _) _ = refl
+
+in_front_of_one : (done : List Arm) (last : Arm) (later : Mir.Arms)
+    → in_front (done ++ [ last ]) later
+      ≡ in_front done (Mir.arm last.keys (body_of last.body) later)
+in_front_of_one [] _ _ = refl
+in_front_of_one (first ∷ done) last later =
+    ap (Mir.arm first.keys (body_of first.body)) (in_front_of_one done last later)
+
+pub ends_switch : (done : List Arm) (last : Body)
+    → arms_with body_of done last ≡ in_front done (Mir.otherwise (body_of last))
+ends_switch [] _ = refl
+ends_switch (first ∷ done) last =
+    ap (Mir.arm first.keys (body_of first.body)) (ends_switch done last)
+
+mod _ (job : Job) where
+  pub unwound_push :
+      (frames : List (Around × Body × Body)) (around : Around) (before after : Body)
+      (innermost : Ended)
+      → unwound job (frames ++ [ (around, before, after) ]) innermost
+        ≡ unwound job frames (closed job around (body_of before) (body_of after) innermost)
+  unwound_push [] _ _ _ _ = refl
+  unwound_push ((outer, its_before, its_after) ∷ frames) around before after innermost =
+      ap (closed job outer (body_of its_before) (body_of its_after))
+        (unwound_push frames around before after innermost)
+
+  pub unwound_fails : (frames : List (Around × Body × Body)) (innermost : Ended)
+      → innermost.1 ≡ none
+      → (unwound job frames innermost).1 ≡ none
+  unwound_fails [] _ fails = fails
+  unwound_fails (_ ∷ frames) innermost fails = rw (unwound_fails frames innermost fails)
+
+  -- The statement is entered by its first part, `body`, which starts with `first`.
+  pub enters :
+      (it : Numbering) (around : Around) (written first body rest : Mir.Body)
+      (whole : Option Mir.Statement)
+      → bind (followed_by (some first) (body_in job it body)) (completed job it around) ≡ whole
+      → closed job around written rest (continued job it first body) ≡ (outside around it,
+          followed_by (some written) (
+            bind whole
+              λ its. bind (body_in job (outside around it) rest) λ later. some (its ⨾ later)))
+  enters it around written first body rest whole is =
+      ap (λ its. (outside around it, its))
+        (ap
+            (λ its.
+              followed_by (followed_by (some written) (bind its λ one. some (single one)))
+                (body_in job (outside around it) rest))
+            is
+          ∙ writes_first written whole (body_in job (outside around it) rest))
+
+  abbrev pub switch_with :
+      Numbering → Operand → (done arms : List Arm) (last : Body) → Option Mir.Statement
+  switch_with it subject done arms last =
+      bind (arms_in job it (arms_with body_of arms last))
+        λ later. some (Mir.switch (operand_of subject) (in_front done later))
+
+  pub enters_arm :
+      (it : Rewriter) (subject : Operand) (done arms : List Arm) (last : Body) (rest : Mir.Body)
+      → body_of it.first ≡ skip
+      → resumed job it (next_arm subject done arms last) rest ≡ (it.numbering,
+          followed_by (some (body_of it.out)) (
+            bind
+              (switch_with it.numbering subject done arms last)
+              λ its. bind (body_in job it.numbering rest) λ later. some (its ⨾ later)))
+  enters_arm it subject done [] last rest is_empty =
+      enters it.numbering (Around.Otherwise subject done) (body_of it.out) (body_of it.first)
+        (body_of last) rest _
+        (rw is_empty (
+          in_last_arm _ λ later. some (Mir.switch (operand_of subject) (in_front done later))))
+  enters_arm it subject done (first ∷ arms) last rest is_empty =
+      enters it.numbering (Around.Arm subject first.keys done arms last) (body_of it.out)
+        (body_of it.first) (body_of first.body) rest _
+        (rw is_empty (
+          in_first_arm first.keys _ (arms_in job it.numbering (arms_with body_of arms last))
+            λ later. some (Mir.switch (operand_of subject) (in_front done later))))
+
+  pub arm_is_done :
+      (it : Rewriter) (subject : Operand) (keys : List ℕ) (done arms : List Arm)
+      (last inside : Body) (rest : Mir.Body)
+      → body_of it.first ≡ skip
+      → resumed job it
+          (next_arm subject (done ++ [ record { keys = keys; body = inside } ]) arms last)
+          rest
+        ≡ closed job
+            (Around.Arm subject keys done arms last)
+            (body_of it.out)
+            rest
+            (it.numbering, some (body_of inside))
+  arm_is_done it subject keys done arms last inside rest is_empty =
+      let arm : Arm = record { keys = keys; body = inside } in
+      let around = Around.Arm subject keys done arms last in
+      let same : switch_with it.numbering subject (done ++ [ arm ]) arms last
+          ≡ completed job it.numbering around (body_of inside) =
+        ap (bind (arms_in job it.numbering (arms_with body_of arms last))) (
+          fun_ext λ later.
+            ap (λ all. some (Mir.switch (operand_of subject) all))
+              (in_front_of_one done arm later)) in
+      enters_arm it subject (done ++ [ arm ]) arms last rest is_empty
+      ∙ ap (λ its. (it.numbering, its))
+          (rw same (
+            sym (
+              writes_first (body_of it.out) (completed job it.numbering around (body_of inside))
+                (body_in job it.numbering rest))))
+
+  abbrev pub opening_in :
+      Mir.Statement → Option (Mir.Local × List Mir.GenericArg × List Mir.Operand)
+  opening_in = as_opening job.opens (map opening_of job.openings) job.cursor job.table job.generic
+
+  abbrev statement_in : Numbering → Mir.Statement → Option Mir.Statement
+  statement_in it =
+      in_statement job.opens (map opening_of job.openings) job.cursor job.table job.generic
+        (terms_of it) (locals_of it)
+
+  is_only_renamed : (it : Numbering) (simple renamed : Mir.Statement)
+      → new_statement it simple ≡ some renamed
+      → statement_in it simple ≡ some renamed
+  is_only_renamed _ (Mir.with_storage _ _ _) _ never = absurd (not_none never)
+  is_only_renamed _ (Mir.Statement.cond _ _ _) _ never = absurd (not_none never)
+  is_only_renamed _ (Mir.switch _ _) _ never = absurd (not_none never)
+  is_only_renamed _ (Mir.block _) _ never = absurd (not_none never)
+  is_only_renamed _ (Mir.loop _) _ never = absurd (not_none never)
+  is_only_renamed _ _ _ is = is
+
+  pub writes_simple :
+      (it : Numbering) (old new : Mir.Body) (simple renamed : Mir.Statement) (rest : Mir.Body)
+      → opening_in simple ≡ none
+      → new_statement it simple ≡ some renamed
+      → new ≡ append old (renamed ⨾ skip)
+      → continued job it new rest ≡ continued job it old (simple ⨾ rest)
+  writes_simple it old _ simple renamed rest opens_nothing is written =
+      ap (λ its. (it, its))
+        (rw (written, opens_nothing, is_only_renamed it simple renamed is)
+          (writes_first old (some renamed) (body_in job it rest)))
+
+  mod _ (it : Rewriter) (rest : Mir.Body) (is_empty : body_of it.first ≡ skip) where
+    abbrev Enters : Around → Body → Mir.Statement → Type 0
+    Enters around body whole =
+        resumed job it (Next.Enter around body) rest
+        ≡ continued job it.numbering (body_of it.out) (whole ⨾ rest)
+
+    enters_empty : (around : Around) (body : Body)
+        → let inner = body_in job it.numbering (body_of body) in
+          let finish = completed job it.numbering around in
+          bind (followed_by (some skip) inner) finish ≡ bind inner finish
+    enters_empty around body =
+        starts_empty (body_in job it.numbering (body_of body)) (completed job it.numbering around)
+
+    pub enters_storage : (x new_x : Mir.Local) (ty new_ty : Ty) (body : Body)
+        → new_local it.numbering x ≡ some new_x
+        → new_type it.numbering (ty_of ty) ≡ some (ty_of new_ty)
+        → Enters (Around.Storage new_x new_ty) body (Mir.with_storage x (ty_of ty) (body_of body))
+    enters_storage x new_x ty new_ty body has_local has_type =
+        enters it.numbering (Around.Storage new_x new_ty) (body_of it.out) (body_of it.first)
+          (body_of body) rest _
+          (rw (is_empty, has_local, has_type) (enters_empty (Around.Storage new_x new_ty) body))
+
+    pub enters_cond : (test renamed : Operand) (on_true on_false : Body)
+        → new_operand it.numbering (operand_of test) ≡ some (operand_of renamed)
+        → Enters
+            (Around.Then renamed on_false)
+            on_true
+            (Mir.Statement.cond (operand_of test) (body_of on_true) (body_of on_false))
+    enters_cond test renamed on_true on_false is =
+        enters it.numbering (Around.Then renamed on_false) (body_of it.out) (body_of it.first)
+          (body_of on_true) rest _
+          (rw (is_empty, is) (enters_empty (Around.Then renamed on_false) on_true))
+
+    pub enters_block : (body : Body) → Enters Around.Block body (Mir.block (body_of body))
+    enters_block body =
+        enters it.numbering Around.Block (body_of it.out) (body_of it.first) (body_of body) rest _
+          (rw is_empty (enters_empty Around.Block body))
+
+    pub enters_loop : (body : Body) → Enters Around.Loop body (Mir.loop (body_of body))
+    enters_loop body =
+        enters it.numbering Around.Loop (body_of it.out) (body_of it.first) (body_of body) rest _
+          (rw is_empty (enters_empty Around.Loop body))
+
+    pub enters_switch : (subject renamed : Operand) (arms : List Arm) (last : Body)
+        → new_operand it.numbering (operand_of subject) ≡ some (operand_of renamed)
+        → resumed job it (next_arm renamed [] arms last) rest
+          ≡ continued job it.numbering
+              (body_of it.out)
+              (Mir.switch (operand_of subject) (arms_with body_of arms last) ⨾ rest)
+    enters_switch subject renamed arms last is =
+        enters_arm it renamed [] arms last rest is_empty ∙ rw is
+
+pub begins_by_opening :
+    (cx : Context) (generic : Function) (old new : Rewriter) (to : Mir.Local) (callee : FunctionRef)
+    (operands : List Operand) (hidden : GenericArg) (values : List Operand)
+    (result : code-Option Around) (rest : Body)
+    → true ≡ is_opened_by cx callee
+    → Some hidden ≡ first_argument callee
+    → traverse (new_operand old.numbering) (map operand_of operands) ≡ some (map operand_of values)
+    → Opens (written_function_of generic) old new to hidden values result
+    → Begins
+        (job_of cx old generic)
+        old new
+        (statement_of (Statement-variants.Call to callee operands) ⨾ body_of rest)
+        (option_map (λ around. Next.Enter around rest) result)
+        skip
+begins_by_opening cx generic old _ _ (FunctionRef-variants.Function id (first ∷ others)) operands
+      hidden _ _ rest is_opened is_first renamed opens =
+    rw (← same_some {a = hidden} {b = first} is_first) (
+      opens (job_of cx old generic).opens id (map generic_arg_of others) (map operand_of operands)
+        rest (sym is_opened) renamed)
+begins_by_opening _ _ _ _ _ (FunctionRef-variants.Function _ []) _ hidden _ _ _ _ never _ _ =
+    absurd (none-some {a = hidden} (sym never))
+begins_by_opening _ _ _ _ _ _ _ hidden _ _ _ _ never _ _ =
+    absurd (none-some {a = hidden} (sym never))
+
+pub opens_no_type :
+    (cx : Context) (generic : Function) (old : Rewriter) (to : Mir.Local) (callee : FunctionRef)
+    (operands : List Mir.Operand) (rest : Mir.Body)
+    → true ≡ is_opened_by cx callee
+    → code-None ≡ first_argument callee
+    → body_in
+        (job_of cx old generic)
+        old.numbering
+        (Mir.call to (function_ref_of callee) operands ⨾ rest)
+      ≡ none
+opens_no_type _ _ _ _ (FunctionRef-variants.Function _ []) _ _ is_opened _ = rw (← is_opened)
+opens_no_type _ _ _ _ (FunctionRef-variants.Function _ (first ∷ _)) _ _ _ never =
+    absurd (none-some {a = first} never)
+opens_no_type _ _ _ _ _ _ _ never _ = absurd (cc only never)

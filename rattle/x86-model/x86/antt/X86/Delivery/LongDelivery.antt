@@ -1,0 +1,114 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Delivery in long mode. SDM 3A 7.14, APM 2 8.9.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{badStackInternal, errorCodeFree, stackTopChecked, systemChecksReorder}
+use X86.Config.Quirk.{Quirk}
+use X86.Delivery.EventKind.{Interrupt-faultCode, Interrupt-setsExt}
+use X86.Delivery.Gate
+use X86.Delivery.Gate.{
+  Delivery-admitGate, Delivery-errorCode, Delivery-saveFrames, Delivery-savedFrame,
+  Delivery-startHandler, Delivery-writeWords, Gate, ReturnFrame-interrupted, ReturnFrame-words,
+  Segment-handlerLevel, framePrivilege,
+}
+use X86.Delivery.Tss
+use X86.Delivery.Tss.{longModeStack}
+use X86.Init.{
+  Bool, Nat, Option, addBits, addNat, eqBits, false, mulNat, none, some, subBits, !◌, if◌then◌else◌,
+  ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌,
+}
+use X86.Sem.Order.{inTurn, loadLate}
+use X86.Sem.Registers.{setGpr}
+use X86.Sem.SegmentLoad.{SystemTable-read, loadSegment, setCode, setSegment}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, pure, quirk, raise, raiseIf, regs, shows, usually, when, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Descriptor
+use X86.State.Descriptor.{Descriptor}
+use X86.State.Interrupt.{ErrorCode-zero, ErrorIndex, Interrupt, vector as Interrupt-vector}
+use X86.State.Interrupt.Exception.{generalProtection, segmentNotPresent, stackFault}
+use X86.State.Regs.{Gpr, Seg}
+use X86.State.Segment
+use X86.State.Segment.{CodeSize, SystemTable, TableRegister-table, eqCodeSize}
+use X86.Std.List
+
+unfoldable pub Delivery-gateHalf : (e : Interrupt) (k : Nat) → Sem Descriptor
+Delivery-gateHalf e k = do
+  let outside = generalProtection (Interrupt-faultCode e (ErrorIndex.gate (Interrupt-vector e)))
+  pure (record {
+    bits =
+        (← SystemTable-read (TableRegister-table (← regs).idtr) 64
+          (16 * Bits.toNat (Interrupt-vector e) + 8 * k) outside);
+  })
+
+-- The first half may be checked before the second is read.
+unfoldable pub Delivery-readGate : (e : Interrupt) → Sem (Descriptor × Descriptor)
+Delivery-readGate e =
+    inTurn systemChecksReorder
+      (do
+        Delivery-admitGate e (Interrupt-faultCode e (ErrorIndex.gate (Interrupt-vector e)))
+            (← Delivery-gateHalf e 0))
+      (Delivery-gateHalf e 1)
+
+unfoldable pub Delivery-handlerStack : (e : Interrupt) (gate : Gate) (cpl : Bits 2) → Sem (Bits 64)
+Delivery-handlerStack e gate cpl = do
+  r ← regs
+  if gate.stack != 0 # 3 then longModeStack (Tss.dedicatedSlot gate.stack) (Interrupt-setsExt e)
+      else if cpl == r.cpl then pure (Table.get r.gpr Gpr.rsp)
+      else longModeStack (Tss.levelSlot cpl) (Interrupt-setsExt e)
+
+-- The table has eight 8-byte entries, indexed by the number of the dedicated stack.
+unfoldable pub Delivery-handlerShadow : (gate : Gate) → Sem (Option (Bits 64))
+Delivery-handlerShadow gate = do
+  r ← regs
+  let entry : SystemTable = record {
+    base = r.cet.isstAddr + Bits.zext 64 (gate.stack +++ 0 # 3);
+    limit = 7 # 32;
+  }
+  if gate.stack != 0 # 3
+      then do pure (some (← SystemTable-read entry 64 0 (generalProtection ErrorCode-zero)))
+      else pure none
+
+-- The manuals give different error codes. SDM 2A INT n, APM 3 INT.
+unfoldable pub Delivery-badStack : (namesStack : Bool) (e : Interrupt) → Sem Unit
+Delivery-badStack namesStack e = do
+  let ss = (← regs).ss.selector
+  let named =
+      if (← usually errorCodeFree namesStack) then ErrorIndex.segment ss else ErrorIndex.none
+  raise (stackFault
+        (record { index = named; external = Interrupt-setsExt e && ! (← shows badStackInternal) }))
+
+-- The mode changes before the frame is built. A non-canonical target faults before the pushes
+-- (SDM) or after them (APM).
+unfoldable pub Delivery-enterLong : (e : Interrupt) → Sem Unit
+Delivery-enterLong e = do
+  r ← regs
+  (lower, upper) ← Delivery-readGate e
+  cs ←
+      loadSegment (Descriptor.gateSelector lower) (Interrupt-setsExt e)
+        (λ d. Segment.codeSize d == CodeSize.code64 && Bits.ule d.dpl r.cpl) segmentNotPresent
+  let targetFault = generalProtection (Interrupt-faultCode e ErrorIndex.none)
+  let cpl = Segment-handlerLevel cs r.cpl
+  setCode cs r.cpl
+  frame ← Delivery-savedFrame e r.cs.selector
+  let words = List.ofOption (← Delivery-errorCode e) ++ ReturnFrame-words frame
+  sp ← Delivery-handlerStack e (Gate.ofEntry r lower upper) cpl
+  let gate = Gate.ofEntry r lower (← loadLate upper (Delivery-gateHalf e 1))
+  let badTarget = ! Segmentation.canonical r gate.target
+  -- The handler's stack is aligned down to 16 bytes.
+  let top = (sp &&& ~~~ 15 # 64) - Bits.ofNat 64 (8 * List.length words)
+  let refused =
+      Delivery-badStack (gate.stack != 0 # 3 && cpl == r.cpl && (← quirk Quirk.istFaultNamesSs)) e
+  whenShownIf stackTopChecked (! Segmentation.canonical r sp) refused
+  setCode cs cpl
+  Delivery-saveFrames e (ReturnFrame-interrupted frame r) Size.b64 (Delivery-handlerShadow gate) (
+      Delivery-writeWords (framePrivilege false cpl) refused top words
+        (raiseIf badTarget targetFault))
+  when (cpl != r.cpl) (setSegment Seg.ss (Segment.null cpl))
+  setGpr Gpr.rsp top
+  Delivery-startHandler gate

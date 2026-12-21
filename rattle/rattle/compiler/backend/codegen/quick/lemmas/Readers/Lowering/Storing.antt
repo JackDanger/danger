@@ -1,0 +1,278 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Storing and copying values.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.flat.specs.Adding
+from Rattle.flat.specs.Adding use extracted, the_word
+from Rattle.flat.specs.Internal.Data use
+    Goes, Holds, IsAddress, IsClear, IsFit, IsThere, IsUnder, IsWord, Leads, MayPut, NoVariable,
+    Runs, Spells, made_of, word_at
+from Rattle.flat.specs.Internal.Fine use Makes, Refines
+from Rattle.flat.specs.Internal.Types use IsType, is_float, is_scalar
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Accessing use stores
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Folding use folds_advance, folds_extract, read_is
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Going use
+    Lasts, all_three_last, behind_avoids, both_last, covers_part, fact_lasts, goes_keeping,
+    goes_less, goes_then, holds_lasts, is_further, leads_lasts, may_put_lasts, nothing_avoids,
+    spells_lasts, under_lasts
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Keeping use
+    kept_alone, kept_blank, of_scalar, spells_word, still_word, word_is_there
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Loading use Advances, IsLeft, IsNext
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Memory use
+    put_fits, put_part, under_more, under_uninit
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Running use runs_as, runs_nowhere, runs_on
+from Rattle.flat.specs.Open use count
+use Rattle.flat.specs.Parts
+from Rattle.flat.types use
+    builder-Builder as Builder, data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer,
+    fold-Address as Address
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use
+    covers_itself, covers_nothing, moves_nothing, moves_when_ready
+from Rattle.flat_rules.specs.Reading.Known use Run
+from Rattle.flat_rules.specs.Reading.Moving use Facts, Made, behind
+from Rattle.o3_interface.specs.Lowered use MirState
+from RattleLanguage.Bytes use Bytes, from_offset
+from native.Nat use add-zero
+from std.Bool use false, true
+from std.Logic use inl, inr
+from std.Option use Option
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub stores_no_object : (old new : Builder) (to : Address) (width value : ℕ)
+    → Parts.Stores old new to width value
+    → new.objects ≡ old.objects
+stores_no_object _ _ _ _ _ stored = elim stored.appends [
+  | inl (_, same) ↦ rw same
+  | inr same ↦ rw same
+]
+
+-- The mark and address of the target, the address of the source, and its bytes.
+abbrev pub Move : Type 0
+Move = Option ℕ × ℕ × ℕ × Bytes
+
+mod _ (old : Lowerer) (to : Address) (value : Datum) where
+  abbrev pub IsStorable : (it : Run) → MirState → Move → Facts
+  IsStorable it now asked regs bytes =
+      Leads it now to asked.0 asked.1 regs bytes
+      × MayPut it now asked.0 asked.1 value.ty.size regs bytes
+      × Holds it now old value asked.2 asked.3 regs bytes
+
+  abbrev pub StoresAll : Lowerer → Type 1
+  StoresAll new = Runs old new NoVariable λ it known now.
+      (mark : Option ℕ) (target source : ℕ) (image : Bytes)
+      → IsClear value source target value.ty.size
+      → Goes old new it known now (behind it mark target value.ty.size)
+          (IsStorable it now (mark, target, source, image))
+          (IsUnder it now mark target value.ty.size image)
+
+  pub stores_scalar : (b : Builder)
+      → (is_scalar value.ty.form ≡ true) × IsType value.ty
+      → IsFit old.b × IsAddress old to
+      → Parts.Stores old.b b to value.ty.size value.at × Refines old.b b
+      → StoresAll (record old { b = b })
+  stores_scalar b (form, is_type) (fit, place) (added, refines) =
+      let alone = of_scalar value.ty.form value.ty.size form in
+      let kind = is_float value.ty.form in
+      runs_as
+        (stores old b to kind value.ty.size value.at added (fit.1, refines, place)
+          (alone.width is_type, λ float. alone.wide float is_type))
+        λ it _ now _ moving mark target _ image _.
+          goes_less it (covers_itself it _ _)
+            (λ regs bytes _ (leads, may, holds).
+              let (own, has, (each, _, short)) =
+                rw (kept_alone old value form, alone.side) at holds in
+              (leads, may, (own, sym (read_is it now regs bytes kind value.at) ∙ has,
+                λ i inside.
+                  let same : i % 8 ≡ i = omega only inside.1 in rw same at (each i inside.0))))
+            (moving (mark, target, image)) λ _ _ _ under. under
+
+  pub stores_nothing : (is_scalar value.ty.form ≡ false) × (value.at ≡ 2 ^ 32 - 1) → StoresAll old
+  stores_nothing (form, unset) = runs_nowhere old λ it _ now _ mark target _ image _.
+      moves_nothing it λ regs bytes _ (_, (_, may, holds)).
+        under_uninit it now regs bytes mark target value.ty.size image may
+          (rw (kept_blank old value form unset) at holds)
+
+  -- ## From words
+
+  abbrev pub HasStored : (done : ℕ) (it : Run) → MirState → Move → Facts
+  HasStored done it now asked regs bytes =
+      IsStorable it now asked regs bytes × IsUnder it now asked.0 asked.1 done asked.3 regs bytes
+
+  pub record StoresSome (new : Lowerer) (done : ℕ) : Type 1 where
+    pub keeps : new ≡ record old { b = new.b }
+    pub objects : new.b.objects ≡ old.b.objects
+    pub runs : Runs old new NoVariable λ it known now. (asked : Move)
+        → Goes old new it known now
+            (behind it asked.0 asked.1 value.ty.size)
+            (IsStorable it now asked)
+            (HasStored done it now asked)
+
+  pub stores_none : StoresSome old 0
+  stores_none = record {
+    keeps = refl;
+    objects = refl;
+    runs = runs_nowhere old λ it _ now _ (mark, target, _, image).
+        moves_nothing it λ regs bytes _ (_, needed). (needed,
+          under_uninit it now regs bytes mark target 0 image
+            (rw (add-zero target) at
+              (put_part it now regs bytes mark target value.ty.size 0 0 (omega only) needed.1))
+            λ _ never. absurd (omega only never));
+  }
+
+  pub stores_all : {new : Lowerer} → StoresSome new value.ty.size → StoresAll new
+  stores_all some_stored = runs_as some_stored.runs λ it _ _ _ moving mark target source image _.
+      goes_less it (covers_itself it _ _) (λ _ _ _ needed. needed)
+        (moving (mark, target, source, image)) λ _ _ _ done_so_far. done_so_far.1
+
+  mod _ (form : value.ty.form ≡ Form.Words) (there : IsThere old value)
+      (place : IsAddress old to) where
+    storable_lasts : (it : Run) (now : MirState) (asked : Move) (made : Made) (allowed : _)
+        → count old.b ≤ made.position
+        → Lasts it made allowed (IsStorable it now asked)
+    storable_lasts it now (mark, target, source, image) _ _ early =
+        all_three_last it
+          (leads_lasts it now to mark target
+            (omega only (place.base.is_there.0, early), omega only (place.index.is_there.0, early)))
+          (may_put_lasts it now mark target value.ty.size)
+          (holds_lasts it now old value source image (there, early)
+            λ other. absurd (cc only (other, form)))
+
+    -- The code so far has the part ready in a word.
+    abbrev pub IsReadyIn : Lowerer → (part done width : ℕ) → Type 1
+    IsReadyIn l part done width =
+        ((l ≡ record old { b = l.b }) × (l.b.objects ≡ old.b.objects))
+        × IsWord l part
+        × Runs old l NoVariable λ it known now.
+          (asked : Move)
+          → Goes old l it known now (behind it asked.0 asked.1 value.ty.size)
+              (IsStorable it now asked)
+              λ regs bytes.
+                HasStored done it now asked regs bytes
+                × Spells it now part width (from_offset done asked.3) regs bytes
+
+    pub word_is_ready : {l : Lowerer} (index part : ℕ)
+        → IsFit old.b
+        → StoresSome l (8 * index)
+        → (part ≡ word_at l value index) × (8 * index + 8 ≤ value.ty.size)
+        → IsReadyIn l part (8 * index) 8
+    word_is_ready index _ fit so_far (is_word, inside) =
+        let below : 8 * index < value.ty.size = omega only inside in
+        rw (rw so_far.keeps at is_word) ((so_far.keeps, so_far.objects),
+          still_word so_far.runs.writes.extends fit.1
+            (word_is_there old value form there index below fit.1),
+          runs_as so_far.runs λ it _ now _ moving asked.
+            goes_less it (covers_itself it _ _) (λ _ _ _ needed. needed) (moving asked)
+              λ regs bytes _ done_so_far.
+                let (own, has, each) =
+                  spells_word old value form there index below it now asked.2 asked.3 regs bytes
+                    done_so_far.0.2 in
+                (done_so_far, (own, has,
+                  λ i within. each i (omega only (within.0, inside), within.1))))
+
+    pub part_is_ready : {l : Lowerer} (b : Builder) (done turns width word part : ℕ)
+        → IsFit old.b
+        → StoresSome l done
+        → IsLeft value.ty.size done turns × IsNext value.ty.size done turns width
+        → word ≡ word_at l value (value.ty.size / 8)
+        → Adding.Finds l.b b (the_word part) (extracted word (done % 8) width false)
+          × Makes l.b b false part
+        → IsReadyIn (record l { b = b }) part done width
+    part_is_ready {l} b done _ width word part fit so_far (left, next) is_word (extracts, makes) =
+        let size = value.ty.size in
+        let some_bytes : 0 < width = grind_qf only next.fits.0 in
+        let below : 8 * (size / 8) < size = omega only (left.0, next.fits.2, some_bytes) in
+        let was = so_far.runs.writes.extends in
+        ((rw so_far.keeps refl, rw extracts.0 so_far.objects), makes.1,
+          runs_on so_far.runs
+            (folds_extract l b word (done % 8) width part false extracts makes
+              (some_bytes, omega only (left.0, next.fits.2)))
+            λ it _ now _ early late asked.
+              goes_then it (made_of l) (λ _ _. Unit) (is_further it was)
+                (covers_itself it _ _, covers_nothing it _ _) (fact_lasts it Unit)
+                (λ _ _ _ needed. (needed, tt)) (early asked)
+                (λ regs bytes _ (done_so_far, _).
+                  let (own, has, each) =
+                    spells_word old value form there (size / 8) below it now asked.2 asked.3 regs
+                      bytes done_so_far.0.2 in
+                  ((own, rw (rw so_far.keeps at is_word) has,
+                      λ i within. each i (omega only (within.0, left.0, next.fits.2), within.1)),
+                    done_so_far))
+                (goes_less it (covers_itself it _ _) (λ _ _ _ needed. needed)
+                  (goes_keeping it
+                    (both_last it (storable_lasts it now asked _ _ was.ops)
+                      (under_lasts it now asked.0 asked.1 done asked.3 (nothing_avoids it _ _)))
+                    (late (from_offset (8 * (size / 8)) asked.3)))
+                  λ _ _ _ ((own, has, each, _), done_so_far). (done_so_far, (own, has,
+                    λ i within.
+                      let same : 8 * (size / 8) + (done % 8 + i) ≡ done + i =
+                        omega only (left.0, left.1) in
+                      rw same at (each i within)))))
+
+    pub stores_more : {l : Lowerer} (moved_on b : Builder) (at : Address) (part done width : ℕ)
+        → IsReadyIn l part done width
+        → Advances l.b moved_on to at done
+        → Parts.Stores moved_on b at width part × Refines moved_on b
+        → (is_width width ≡ true) × (done + width ≤ value.ty.size)
+        → StoresSome (record l { b = b }) (done + width)
+    stores_more {l} moved_on b at part done width ((keeps, objects), side, ready)
+          (advances, refines, address) (added, further) fits =
+        let size = value.ty.size in
+        let some_bytes : 0 < width = grind_qf only fits.0 in
+        let middle = record l { b = moved_on } in
+        let step = folds_advance l moved_on to at done advances (refines, address) in
+        let was = ready.writes.extends in
+        let aimed : Runs old middle NoVariable (λ it known now.
+          (asked : Move)
+          → Goes old middle it known now (behind it asked.0 asked.1 size) (IsStorable it now asked)
+              λ regs bytes.
+                Leads it now at asked.0 (asked.1 + done) regs bytes
+                × (HasStored done it now asked regs bytes
+                    × Spells it now part width (from_offset done asked.3) regs bytes)) =
+          runs_on ready step λ it _ now _ early late asked. moves_when_ready it λ is_ready.
+            goes_then it (made_of l) (λ _ _. Unit) (is_further it was)
+              (covers_itself it _ _, covers_nothing it _ _) (fact_lasts it Unit)
+              (λ _ _ _ needed. (needed, tt)) (early asked)
+              (λ regs bytes has_base (both, _). ((both.0.0.0,
+                  omega only (fits.1, some_bytes,
+                    put_fits it is_ready regs bytes has_base asked.0 asked.1 size
+                      (omega only (fits.1, some_bytes)) both.0.0.1)),
+                both))
+              (goes_keeping it
+                (both_last it
+                  (both_last it (storable_lasts it now asked _ _ was.ops)
+                    (under_lasts it now asked.0 asked.1 done asked.3 (nothing_avoids it _ _)))
+                  (spells_lasts it now part _ _ side.is_there.0))
+                (late (asked.0, asked.1))) in
+        let more = aimed.writes.extends in
+        record {
+          keeps = rw keeps refl;
+          objects = stores_no_object moved_on b at width part added ∙ rw advances.0 objects;
+          runs =
+              runs_on aimed
+                (stores middle b at false width part added (refines.are_fine, further, address)
+                  (fits.0, λ never. absurd (cc only never)))
+                λ it _ now _ early late (mark, target, source, image).
+                  let asked : Move = (mark, target, source, image) in
+                  goes_then it (made_of middle) (λ _ _. Unit) (is_further it more)
+                    (covers_itself it _ _,
+                      covers_part it (made_of old) mark target size done width fits.1)
+                    (fact_lasts it Unit) (λ _ _ _ needed. (needed, tt)) (early asked)
+                    (λ regs bytes _ ((leads, (done_so_far, spells)), _). ((leads,
+                        put_part it now regs bytes mark target size done width fits.1
+                          done_so_far.0.1,
+                        spells),
+                      done_so_far))
+                    (goes_less it (covers_itself it _ _) (λ _ _ _ needed. needed)
+                      (goes_keeping it
+                        (both_last it (storable_lasts it now asked _ _ more.ops) (
+                          under_lasts it now mark target done image (
+                            behind_avoids it mark (target + done) width target done
+                              (inl (omega only)))))
+                        (late (mark, target + done, from_offset done image)))
+                      λ regs bytes _ (new, done_so_far). (done_so_far.0,
+                        under_more it now regs bytes mark target size done width image fits.1
+                          done_so_far.0.1 done_so_far.1 new));
+        }

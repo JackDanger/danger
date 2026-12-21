@@ -1,0 +1,200 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a plan says of each item, and when it is right.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.machine.types use Reg
+from Rattle.o3_emission.specs.Rewritten use
+    Closes, Fits, TakesFrame, comes_back, loading, raises_rsp, storing, unchecked_size
+use Rattle.o3_emission.specs.Stances as Spec
+from Rattle.o3_emission.specs.Stances use IsShifted, Known, Spares, flows, is_bare, red_zone
+from Rattle.o3_emit.specs.Based use AreBases, based_at
+from Rattle.o3_emit.specs.Shifted use shift_of
+from Rattle.o3_emit.types use
+    base-Bases as Bases, plan-Frame as Frame, plan-Mark as Mark, plan-Marks as Marks,
+    plan-Need as Need, plan-Plan as Plan, plan-Stance as Stance
+from Rattle.o3_graph.specs.Meaning use callee_of, names_of
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Names use Action, is_jump, is_trap, may_overflow
+from Rattle.x64.types use Inst, Op-Type as Op
+from Rattle.x64_asm.types use Item
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub stance_of : Stance → Spec.Stance
+stance_of Stance.Framed = Spec.framed
+stance_of Stance.Bare = Spec.bare
+stance_of Stance.Either = Spec.either
+stance_of (Stance.Stacking is_popping height) = Spec.stacking is_popping height
+
+abbrev pub known_of : Mark → (is_based : Bool) → Known
+known_of mark is_based = record {
+  stance = stance_of mark.stance;
+  is_checked = mark.is_checked;
+  is_based = is_based;
+}
+
+abbrev pub need_of : Action → Need
+need_of action =
+    cond (is_trap action) Need.Trap
+      (cond (may_overflow action) Need.Function (cond (is_jump action) Need.Routine Need.Nothing))
+
+abbrev pub NeverReturnsTo : Graph → Item → Type 0
+NeverReturnsTo graph (Item.Call it) = comes_back (callee_of graph it.id).action ≡ false
+NeverReturnsTo graph (Item.CallVia it) = comes_back (callee_of graph it.id).action ≡ false
+NeverReturnsTo _ _ = Unit
+
+mod _ (plan : Plan) where
+  abbrev pub framed_mark : Mark
+  framed_mark = record { stance = Stance.Framed; is_checked = plan.is_checked }
+
+  abbrev pub mark_at : (item : ℕ) → Mark
+  mark_at item = get_or plan.marks item framed_mark
+
+  abbrev pub known_at : Bases → (item : ℕ) → Known
+  known_at bases item = known_of (mark_at item) (based_at bases item)
+
+  abbrev pub label_at : (label : ℕ) → Marks
+  label_at label = get_or plan.labels label record { here = framed_mark; next = framed_mark }
+
+abbrev pub StaysChecked : (from to : Mark) → Type 0
+StaysChecked from to = to.is_checked ≡ true → from.is_checked ≡ true
+
+abbrev pub Follows : (from to : Mark) → Type 0
+Follows from to =
+    (flows (stance_of from.stance) (stance_of to.stance) ≡ true) × StaysChecked from to
+
+abbrev pub Loads : Op → (distance : ℕ) → Type 0
+Loads it distance = (to : Reg) × (it ≡ loading to distance) × ¬ (to.n ≡ 4)
+
+abbrev pub Stores : Op → (distance : ℕ) → Type 0
+Stores it distance = (from : Reg) × (it ≡ storing from distance) × ¬ (from.n ≡ 4)
+
+abbrev pub MayPush : Op → (height : ℕ) (here next : Mark) → Type 0
+MayPush it height here next =
+    (distance : ℕ) × Stores it distance
+    × (distance + 8 ≡ height)
+    × ((next.stance ≡ Stance.Stacking false distance) ⊎ (next.stance ≡ Stance.Framed))
+    × StaysChecked here next
+
+mod _ (size : ℕ) where
+  abbrev pub MayPop : (distance : ℕ) (here next : Mark) (Unmakes : Type 0) → Type 0
+  MayPop distance here next Unmakes =
+      ((next.stance ≡ Stance.Stacking true (distance + 8))
+        ⊎ ((next.stance ≡ Stance.Bare) × (distance + 16 ≡ size) × Unmakes))
+      × StaysChecked here next
+
+  abbrev pub StacksWell : Stance → Option Item → Type 0
+  StacksWell (Stance.Stacking _ height) (some (Item.Inst (Inst.Op _ _))) = height + 8 < size
+  StacksWell (Stance.Stacking _ _) _ = ⊥
+  StacksWell _ _ = Unit
+
+  abbrev pub MaySwitch : (from to : Stance) → Type 0
+  MaySwitch Stance.Framed Stance.Bare = size ≤ red_zone + 8
+  MaySwitch Stance.Bare Stance.Framed = Unit
+  MaySwitch from to = flows (stance_of from) (stance_of to) ≡ true
+
+  abbrev pub MayCall : Need → (here next : Mark) → Type 0
+  MayCall Need.Nothing here next = Follows here next
+  MayCall Need.Trap _ _ = Unit
+  MayCall Need.Function here next =
+      (here.stance ≡ Stance.Framed) × MaySwitch here.stance next.stance
+  MayCall Need.Routine here next =
+      (here.stance ≡ Stance.Framed) × (here.is_checked ≡ true) × MaySwitch here.stance next.stance
+
+  abbrev pub MayOperate :
+      Op → Stance → (here next : Mark) (exits : Bool) (Unmakes : Type 0) → Type 0
+  MayOperate it Stance.Framed here next _ Unmakes =
+      Follows here next ⊎ ((distance : ℕ) × Loads it distance × MayPop distance here next Unmakes)
+  MayOperate it Stance.Either here next _ _ = Spares it × Follows here next
+  MayOperate it Stance.Bare here next exits _ =
+      (raises_rsp it ≡ true → Closes size it × StaysChecked here next × (exits ≡ true))
+      × (raises_rsp it ≡ false
+          → (IsShifted (size - 8) it (shift_of (size - 8) it) × Follows here next)
+            ⊎ MayPush it (size - 8) here next)
+  MayOperate it (Stance.Stacking true height) here next _ Unmakes =
+      Loads it height × MayPop height here next Unmakes
+  MayOperate it (Stance.Stacking false height) here next _ _ = MayPush it height here next
+
+abbrev pub is_closing : Option Item → Bool
+is_closing (some (Item.Inst (Inst.Op _ it))) = raises_rsp it
+is_closing _ = false
+
+abbrev pub is_clearing : Option Item → Bool
+is_clearing (some (Item.Inst Inst.Vzeroupper)) = true
+is_clearing _ = false
+
+abbrev pub closes_at : List Item → (i : ℕ) → Type 0
+closes_at items i =
+    (is_closing (get_elem? items i) ≡ true)
+    ⊎ ((is_clearing (get_elem? items i) ≡ true) × (is_closing (get_elem? items (i + 1)) ≡ true))
+
+abbrev pub is_exit : Option Item → Bool
+is_exit (some (Item.Inst Inst.Ret)) = true
+is_exit (some (Item.Tail _)) = true
+is_exit _ = false
+
+mod _ (graph : Graph) (items : List Item) (plan : Plan) (size i : ℕ) where
+  abbrev here : Mark
+  here = mark_at plan i
+
+  abbrev next : Mark
+  next = mark_at plan (suc i)
+
+  -- `Fits`, with the labels' marks from the plan's table.
+  abbrev pub FitsHere : Item → Type 0
+  FitsHere (Item.Here label) =
+      ((label_at plan label.id).here ≡ here)
+      × ((label_at plan label.id).next ≡ next)
+      × MaySwitch size here.stance next.stance
+      × StaysChecked here next
+  FitsHere (Item.Jmp to) = Follows here (label_at plan to.id).here
+  FitsHere (Item.Jcc _ to) = Follows here (label_at plan to.id).here × Follows here next
+  FitsHere (Item.AddrOf _ table) = Follows here (label_at plan table.id).here × Follows here next
+  FitsHere (Item.Entry table to) =
+      Follows (label_at plan table.id).here (label_at plan table.id).next
+      × Follows (label_at plan table.id).here (label_at plan to.id).here
+  FitsHere (Item.Call it) = MayCall size (need_of (callee_of graph it.id).action) here next
+  FitsHere (Item.CallVia it) = MayCall size (need_of (callee_of graph it.id).action) here next
+  FitsHere (Item.Tail _) = Unit
+  FitsHere (Item.Inst (Inst.Op _ it)) =
+      MayOperate size it here.stance here next (is_exit (get_elem? items (suc i)))
+        (closes_at items (suc i))
+  FitsHere (Item.Inst Inst.Ret) = Unit
+  FitsHere (Item.Inst (Inst.JmpTo _)) = Unit
+  FitsHere (Item.Inst Inst.Ud2) = Unit
+  FitsHere (Item.Inst (Inst.Push _)) = ⊥
+  FitsHere (Item.Inst (Inst.Pop _)) = ⊥
+  FitsHere _ = Follows here next
+
+-- The frame is small, and one instruction makes it.
+pub record IsSound (items : List Item) (frame : Frame) : Type 0 where
+  pub is_small : frame.size ≤ unchecked_size
+  pub takes : TakesFrame items frame.size
+  pub has_room : 8 * frame.outgoing + frame.area + 16 ≤ frame.size
+
+pub record IsPlanned (graph : Graph) (items : List Item) (frame : Frame) (plan : Plan)
+    : Type 0 where
+  pub may_skip : plan.is_checked ≡ false → frame.size ≤ unchecked_size
+  pub fits : (bases : Bases) (is_late : Bool)
+      → AreBases graph items bases
+      → ((mark_at plan 1).stance ≡ Stance.Bare → is_late ≡ false)
+      → (i : ℕ) (it : Item) → get_elem? items i ≡ some it
+      → Fits
+          (names_of graph)
+          items frame.size is_late
+          (shift_of (frame.size - 8))
+          bases.base
+          (known_at plan bases)
+          i it
+  pub may_be_bare :
+      (i : ℕ) → is_bare (stance_of (mark_at plan i).stance) ≡ true → 0 < i × IsSound items frame
+  pub stacks : (i : ℕ) → StacksWell frame.size (mark_at plan i).stance (get_elem? items i)
+  pub is_tested : (i : ℕ)
+      → (mark_at plan i).is_checked ≡ true
+      → (plan.is_checked ≡ true) ⊎ (1 < i × TakesFrame items frame.size)

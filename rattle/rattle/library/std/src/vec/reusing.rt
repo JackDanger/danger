@@ -1,0 +1,72 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+use super::{Literal, Vec, Zeroable};
+use crate::alloc::{checked_size, out_of_memory};
+use crate::ffi::RefCStr;
+
+/// The heap itself clears a freed block for a vector of up to this size.
+const HEAP_CLEARED: usize = 4194304;
+
+/// Clearing more than this costs too much if few of the pages are ever touched.
+const MOST_CLEARED: usize = 33554432;
+
+/// `vec![0; len]`, or that of any other literal. Touching a new page costs more than clearing a freed block.
+/// Both paths end by setting the length to `len`, so that an optimizer keeps a constant length.
+#[inline]
+pub fn from_zero<T: Literal>(value: T, len: usize) -> Vec<T>
+    ensures elements { result ≡ specs.vec.replicate len value }
+    ensures len { length result ≡ len }
+{
+    let size = len.saturating_mul(size_of::<T>());
+    if size <= HEAP_CLEARED || size > MOST_CLEARED || !heap::has_kept(size) {
+        return value.repeated(len);
+    }
+    let mut copies = Vec::with_capacity(len);
+    Vec::extend_with_copies(&mut copies, value, len);
+    unsafe { copies.set_len(len) };
+    copies
+}
+
+impl Literal for RefCStr<'_> {}
+
+/// It is in the prelude, since `alloc` doesn't know the heap.
+pub trait ExtendZeroed {
+    ghost extended: { Self → ℕ → Self };
+
+    /// Adds `additional` zeros. A vector that has to double moves to a freed block, or else to a block of zeros.
+    fn extend_zeroed(&mut self, additional: usize)
+        ensures { self.new ≡ extended self.old additional };
+}
+
+impl<T: Zeroable + Copy> ExtendZeroed for Vec<T> {
+    ghost extended = { λ old count. old ++ specs.vec.replicate count T-Zeroable.zero };
+
+    fn extend_zeroed(&mut self, additional: usize) {
+        let len = self.len();
+        if additional > !len {
+            out_of_memory();
+        }
+        let total = len + additional;
+        if total <= self.capacity() || additional < len {
+            Vec::extend_with_copies(self, T::zeroed(), additional);
+            return;
+        }
+        if heap::has_kept(checked_size::<T>(total)) {
+            self.reserve_exact(additional);
+            Vec::extend_with_copies(self, T::zeroed(), additional);
+            return;
+        }
+
+        // Any crate may implement `Zeroable`, and an impl that isn't proved may give too few.
+        let mut longer = Vec::zeroed(total);
+        let count = len.min(longer.len());
+        longer
+            .as_mut_slice()
+            .split_at_mut(count)
+            .0
+            .copy_from_slice(self.as_slice().split_at(count).0);
+        *self = longer;
+    }
+}

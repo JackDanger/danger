@@ -1,0 +1,571 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds what the crate's returned `impl Trait`s stand for, before any item is lowered.
+//!
+//! Every body is checked with those types hidden, so the bodies that return one are checked in any order.
+//! Lowering and proofs then use a second copy of the items, which has the real types in their place.
+
+ghost { from Rattle.engine.specs.Inputs use AreInputs, IsInput };
+
+use crate::batch::{Batch, Batches, Kind, Member};
+use crate::checked::{Gathering, Output};
+use crate::constants::{Kept, run_put_off};
+use crate::error::{Error, Failure};
+use crate::evaluate::{Loaded, evaluation_key, unnoted_key};
+use crate::passes::{self, ILL_FORMED, Ready};
+use crate::query::Passes;
+use crate::scope::Scope;
+use crate::scratch::{Scratch, SpareTested};
+use crate::session::Session;
+use base::ItemId;
+use engine::Mode;
+use pool::Pool;
+use resolve::{Changes, Definitions, MadeItems};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use traits::Revealer;
+use types::{Item, Items, Lifetime, REAL, Tested, Unrevealed};
+
+/// What one function's body says of its result.
+#[derive(Drop)]
+pub struct Real {
+    pub(crate) function: ItemId,
+    pub(crate) aliases: Vec<Item>,
+    /// The items of the closures in those.
+    pub(crate) closures: Vec<Item>,
+}
+
+/// The same for a batch, with the text that it was found in.
+#[derive(Drop)]
+struct Found {
+    batch: Arc<Batch>,
+    reals: Vec<Real>,
+    failures: Vec<Failure>,
+    reads: Vec<ItemId>,
+}
+
+#[derive(Drop)]
+pub struct Reals {
+    found: HashMap<ItemId, Found>,
+    /// The aliases and the closures' items, revealed.
+    pub(crate) made: MadeItems,
+    /// Why the others are missing, and why any constant that waited for them fails.
+    pub(crate) failures: Vec<Failure>,
+    /// Whether the definitions have changed since they were revealed.
+    is_stale: bool,
+}
+
+impl Reals {
+    pub fn new() -> Self {
+        Reals {
+            found: HashMap::new(),
+            made: MadeItems::new(),
+            failures: Vec::new(),
+            is_stale: true,
+        }
+    }
+
+    /// Says whether it had found any of them from what has changed.
+    pub fn forget(&mut self, changes: &Changes) -> bool {
+        let mut stale = Vec::new();
+        for (id, found) in self.found.iter() {
+            if changes.touches(&found.reads) {
+                stale.push(*id);
+            }
+        }
+        for id in &stale {
+            self.found.remove(id);
+        }
+        self.is_stale = true;
+        !stale.is_empty()
+    }
+
+    /// A returned type's length may come from a `line!`.
+    pub fn forget_batch(&mut self, id: ItemId) {
+        self.found.remove(&id);
+    }
+
+    /// Gives what a batch may have read that has changed.
+    fn refresh(&mut self, passes: &mut Passes, batches: Vec<Arc<Batch>>, pool: &Pool) -> Changes
+        ensures { passes.new.batch_of ≡ passes.old.batch_of }
+    {
+        let (mut unchecked, count) = (Vec::new(), self.found.len());
+        let mut all = self.take_all_current(batches, &mut unchecked);
+        if !self.is_stale
+            && passes.scope.is_revealed
+            && unchecked.is_empty()
+            && all.len() == count
+        {
+            self.keep(all);
+            return Changes::none();
+        }
+
+        // What a body says mustn't depend on an earlier build.
+        set_revealed(passes, false, None);
+        all.append(&mut find_all(passes, &unchecked, pool));
+        all.sort_by_key(|it| it.batch.id.to_bits());
+
+        let mut changes = Changes::none();
+        let revealed = self.update(&passes.scope, &all, &mut changes);
+        set_revealed(passes, true, revealed);
+        if self.failures.is_empty() {
+            self.failures = run_put_off(&mut passes.scope);
+        }
+        self.keep(all);
+        changes
+    }
+
+    /// Gives the second copy of the items, if there is need of one.
+    fn update(&mut self, scope: &Scope, all: &[Found], changes: &mut Changes) -> Option<Items> {
+        let (mut revealed, mut made, mut failures) = (None, MadeItems::new(), Vec::new());
+        if !all.is_empty() {
+            let mut revealing = Revealing::new(scope);
+            revealing.run(all);
+            revealed = Some(revealing.finish(&mut made, &mut failures));
+        }
+
+        made.add_changes(&self.made, changes);
+        if !changes.is_empty() {
+            changes.add(evaluation_key());
+            changes.add(unnoted_key());
+        }
+        self.made = made;
+        self.failures = failures;
+        self.is_stale = false;
+        revealed
+    }
+
+    fn keep(&mut self, all: Vec<Found>) {
+        self.found.clear();
+        for found in all {
+            self.found.insert(found.batch.id, found);
+        }
+    }
+
+    fn take_all_current(
+        &mut self,
+        batches: Vec<Arc<Batch>>,
+        others: &mut Vec<Arc<Batch>>,
+    ) -> Vec<Found> {
+        let mut all = Vec::new();
+        for batch in batches {
+            match self.take_current(&batch) {
+                Some(found) => all.push(found),
+                None => others.push(batch),
+            }
+        }
+        all
+    }
+
+    /// A failure has a position, which an edit elsewhere may move.
+    fn take_current(&mut self, batch: &Batch) -> Option<Found> {
+        let old = self.found.remove(&batch.id)?;
+        if old.failures.is_empty() && old.batch.has_same_text(batch) {
+            Some(old)
+        } else {
+            None
+        }
+    }
+}
+
+/// What was checked to compute a constant or find a real type, until it is lowered. Only a build that records no reads keeps any.
+#[derive(Drop)]
+pub struct Reusable {
+    by_batch: Mutex<HashMap<ItemId, (Arc<Batch>, Vec<Ready>)>>,
+}
+
+impl Reusable {
+    pub fn new() -> Self {
+        Reusable {
+            by_batch: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// With what computing the constants left.
+    pub fn of_constants(mut kept: HashMap<ItemId, Kept>, batches: &Batches) -> Self {
+        let mut by_batch = HashMap::new();
+        for batch in batches.all() {
+            let mut typed = Vec::new();
+            for member in batch.members.iter().rev() {
+                if let Some((bodies, claims)) = kept.remove(&member.id) {
+                    typed.push(Ready::checked(member.clone(), bodies, claims));
+                }
+            }
+            if !typed.is_empty() {
+                by_batch.insert(batch.id, (batch.clone(), typed));
+            }
+            if kept.is_empty() {
+                break;
+            }
+        }
+        Reusable {
+            by_batch: Mutex::new(by_batch),
+        }
+    }
+
+    /// Those of its members, with the first last.
+    pub fn take(&self, batch: &Arc<Batch>) -> Vec<Ready> {
+        let found = self.by_batch.lock().remove(&batch.id);
+        match found {
+            Some((from, typed)) if Arc::ptr_eq(&from, batch) => typed,
+            _ => Vec::new(),
+        }
+    }
+
+    fn keep(&self, batch: &Arc<Batch>, mut typed: Vec<Ready>) {
+        typed.reverse();
+        self.by_batch
+            .lock()
+            .insert(batch.id, (batch.clone(), typed));
+    }
+}
+
+/// Call this once the crate has resolved, and before asking for any MIR.
+pub fn reveal(session: &mut Session, pool: &Pool)
+    ensures { AreInputs session.new.engine.inputs (IsInput session.old.engine.inputs) }
+{
+    let changes = refresh(session, pool);
+    if !changes.is_empty() {
+        session.is_interface_stale = true;
+        session.forget_outputs();
+        session.mark_batches_stale(&changes);
+    }
+}
+
+/// Reveals only the `const fn`s' results, for a round's constants, and gives what that read. Any error comes
+/// again in [`reveal`].
+pub fn reveal_for_constants(scope: &mut Scope) -> Vec<ItemId> {
+    let functions = returning_const_functions(scope);
+    if functions.is_empty() {
+        return Vec::new();
+    }
+
+    // An earlier round may have left one.
+    scope.revealed = None;
+    let mut out = Gathering::new(0, true);
+    out.reals = Some(Vec::new());
+    out = find_each(scope, &functions, out);
+    let reals = out.reals.take().unwrap_or(Vec::new());
+    scope.revealed = Some(with_reals(scope, &reals));
+    out.reads.take().unwrap_or(Vec::new())
+}
+
+fn returning_const_functions(scope: &Scope) -> Vec<Member> {
+    let (items, mut all) = (scope.definitions.items(), Vec::new());
+    for id in &scope.computing.non_constants {
+        if matches!(items.find(*id), Some(item) if items.returns_hidden(item))
+            && let Some(site) = scope.computing.sites.get(id)
+        {
+            all.push(site.member.clone());
+        }
+    }
+    all
+}
+
+fn find_each(scope: &Scope, functions: &[Member], mut out: Output) -> Output {
+    let (mut scratch, mut loaded) = (Scratch::new(), Loaded::new(scope));
+    let mut tested = Tested::new(scope.definitions.items());
+    for member in functions {
+        let (next, _) = passes::find_real(
+            scope,
+            &mut scratch,
+            &mut tested,
+            &mut loaded,
+            member,
+            out,
+        );
+        out = next;
+    }
+    if let Some(reads) = &mut out.reads {
+        reads.extend_from_slice(&scratch.evaluation_reads);
+    }
+    out
+}
+
+fn with_reals(scope: &Scope, reals: &[Real]) -> Items {
+    let mut revealing = Revealing::new(scope);
+    revealing.add_all(reals);
+    revealing.reveal_all();
+    revealing.finish(&mut MadeItems::new(), &mut Vec::new())
+}
+
+/// The `const fn` that returns the closure which this item is a part of.
+pub fn const_returner(scope: &Scope, id: ItemId) -> Option<ItemId> {
+    let (items, part) = (
+        scope.definitions.items(),
+        scope.revealed.as_ref()?.find(id)?,
+    );
+    if items.find(id).is_some() {
+        return None;
+    }
+    let mut innermost: Option<&Item> = None;
+    for function in &scope.computing.non_constants {
+        if let Some(item) = items.find(*function)
+            && is_inside(part, item)
+            && !matches!(innermost, Some(other) if is_inside(other, item))
+        {
+            innermost = Some(item);
+        }
+    }
+    Some(innermost?.id())
+}
+
+fn is_inside(item: &Item, outer: &Item) -> bool {
+    let rest = item.path().as_str().strip_prefix(outer.path().as_str());
+    matches!(rest, Some(it) if it.starts_with("::"))
+}
+
+fn refresh(session: &mut Session, pool: &Pool) -> Changes
+    ensures { session.new.engine.inputs ≡ session.old.engine.inputs }
+{
+    let batches = returning_batches(session);
+    session.reals.refresh(&mut session.passes, batches, pool)
+}
+
+fn set_revealed(passes: &mut Passes, is_revealed: bool, items: Option<Items>)
+    ensures { passes.new.batch_of ≡ passes.old.batch_of }
+{
+    passes.scope.is_revealed = is_revealed;
+    passes.scope.revealed = items;
+}
+
+/// With the aliases and the closures' items, as a dependent has them.
+pub fn with_made_items(scope: Scope) -> Definitions {
+    let Scope {
+        mut definitions,
+        revealed,
+        ..
+    } = scope;
+    if let Some(all) = &revealed {
+        for item in all.added() {
+            if definitions.items().find(item.id()).is_none() {
+                definitions.items_mut().insert(item.clone());
+            }
+        }
+    }
+    definitions
+}
+
+fn returning_batches(session: &Session) -> Vec<Arc<Batch>> {
+    let mut all = Vec::new();
+    for id in session.batches_of(&[Kind::AsyncFunctions]) {
+        if let Some(batch) = session.batches.find(id)
+            && batch.members.iter().any(|it| returns(session.items(), it))
+        {
+            all.push(batch.clone());
+        }
+    }
+    all
+}
+
+fn returns(items: &Items, member: &Member) -> bool {
+    !items.returned_types(member.id).is_empty()
+}
+
+fn find_all(context: &Passes, batches: &[Arc<Batch>], pool: &Pool) -> Vec<Found> {
+    let spare = &SpareTested::new(context.scope.definitions.items(), &context.marks);
+    let (mut tasks, mut bytes) = (Vec::with_capacity(batches.len()), 0u32);
+    for batch in batches {
+        for member in &batch.members {
+            bytes = bytes.saturating_add(member.span.len());
+        }
+        tasks.push((batch, bytes <= limits::BYTES_KEPT_TO_LOWER));
+    }
+    let found = pool.map(&tasks, |task| find(context, spare, task.0, task.1));
+    spare.leave_marks();
+    found
+}
+
+fn find(context: &Passes, spare: &SpareTested<'_>, batch: &Arc<Batch>, may_keep: bool) -> Found {
+    let (scope, mut scratch, mut tested) = (&context.scope, context.scratches.take(), spare.take());
+    let mut out = Gathering::new(0, matches!(context.mode, Mode::Incremental));
+    out.reals = Some(Vec::new());
+
+    let (loaded, mut kept) = (&mut Loaded::new(scope), Vec::new());
+    for member in &batch.members {
+        if returns(tested.items(), member) {
+            let found = passes::find_real(scope, &mut scratch, &mut tested, loaded, member, out);
+            out = found.0;
+            if may_keep && out.reads.is_none() {
+                kept.extend(found.1);
+            }
+        }
+    }
+    context.reusable.keep(batch, kept);
+
+    let mut reads = out.reads.take().unwrap_or(Vec::new());
+    if !scratch.evaluation_reads.is_empty() {
+        reads.push(unnoted_key());
+    }
+    context.scratches.give_back(scratch);
+    spare.give_back(tested);
+    Found {
+        batch: batch.clone(),
+        reals: out.reals.take().unwrap_or(Vec::new()),
+        failures: std::mem::replace(&mut out.failures, Vec::new()),
+        reads,
+    }
+}
+
+/// The second copy of the items, in the making.
+#[derive(Drop)]
+struct Revealing<'a> {
+    scope: &'a Scope,
+    items: Items,
+    /// The aliases that haven't been started on, each with its function.
+    waiting: HashMap<ItemId, (Item, ItemId)>,
+    aliases: Vec<ItemId>,
+    /// The closures' items, each with its function.
+    closures: Vec<(Item, ItemId)>,
+    made: Vec<ItemId>,
+    failures: Vec<Failure>,
+}
+
+impl<'a> Revealing<'a> {
+    fn new(scope: &'a Scope) -> Self {
+        Revealing {
+            scope,
+            items: scope.definitions.items().copy(),
+            waiting: HashMap::new(),
+            aliases: Vec::new(),
+            closures: Vec::new(),
+            made: Vec::new(),
+            failures: Vec::new(),
+        }
+    }
+
+    fn run(&mut self, all: &[Found]) {
+        for found in all {
+            self.failures.extend_from_slice(&found.failures);
+            self.add_all(&found.reals);
+        }
+        self.reveal_all();
+    }
+
+    fn add_all(&mut self, reals: &[Real]) {
+        for real in reals {
+            self.add(real);
+        }
+    }
+
+    fn reveal_all(&mut self) {
+        let aliases = std::mem::replace(&mut self.aliases, Vec::new());
+        let mut others = std::mem::replace(&mut self.closures, Vec::new());
+        for item in self.scope.definitions.items().added() {
+            if !item.is_hidden() && self.items.hides_in(item.table()) {
+                others.push((item.clone(), item.id()));
+            }
+        }
+
+        self.close();
+        for &id in &aliases {
+            self.reveal_alias(id);
+        }
+        for (item, owner) in &others {
+            if let Err(error) = self.reveal(item, *owner, item.blank_lifetime()) {
+                self.report(*owner, error);
+            }
+        }
+        self.close();
+    }
+
+    /// An alias may take a part of a closure's impl, so the closures go in at once.
+    fn add(&mut self, real: &Real) {
+        for alias in &real.aliases {
+            self.aliases.push(alias.id());
+            self.made.push(alias.id());
+            self.waiting
+                .insert(alias.id(), (alias.clone(), real.function));
+        }
+        for item in &real.closures {
+            self.closures.push((item.clone(), real.function));
+            self.made.push(item.id());
+            self.insert_new(item.clone(), real.function);
+        }
+    }
+
+    fn insert_new(&mut self, item: Item, owner: ItemId) {
+        if self.items.add_new(item.id(), item).is_err() {
+            self.collide(owner);
+        }
+    }
+
+    /// It first reveals those that this one mentions.
+    fn reveal_alias(&mut self, id: ItemId) {
+        let (mut open, mut started) = (Vec::new(), HashSet::new());
+        open.extend(self.waiting.remove(&id));
+        while let Some((alias, owner)) = open.pop() {
+            if self.items.find(alias.id()).is_some() {
+                return self.collide(owner);
+            }
+            started.insert(alias.id());
+
+            match self.reveal(&alias, owner, Lifetime::Inferred) {
+                Ok(()) => self.fit(alias.id()),
+                Err(Unrevealed::Unknown(hidden)) if started.contains(&hidden.child(REAL)) => {
+                    let failure = Failure::at_item(owner, Error::InfiniteType);
+                    return self.failures.push(failure);
+                }
+                Err(Unrevealed::Unknown(hidden)) => {
+                    let Some(inner) = self.waiting.remove(&hidden.child(REAL)) else {
+                        return;
+                    };
+                    open.push((alias, owner));
+                    open.push(inner);
+                }
+                Err(error) => return self.report(owner, error),
+            }
+        }
+    }
+
+    fn reveal(&mut self, item: &Item, owner: ItemId, blank: Lifetime) -> Result<(), Unrevealed> {
+        let revealed = Revealer::new(&self.items, &self.scope.impls, owner).item(item, blank)?;
+        self.items.insert(revealed);
+        Ok(())
+    }
+
+    fn fit(&mut self, id: ItemId) {
+        let Some(alias) = self.items.find(id) else {
+            return;
+        };
+        if let Some(fitted) = alias.with_fitted_witnesses(&self.items) {
+            self.items.insert(fitted);
+        }
+    }
+
+    fn close(&mut self) {
+        if let Err((id, _)) = self.items.close() {
+            self.failures.push(Failure::at_item(id, ILL_FORMED));
+        }
+    }
+
+    /// Another failure says why an alias is missing.
+    fn report(&mut self, owner: ItemId, error: Unrevealed) {
+        if !matches!(error, Unrevealed::Unknown(_)) {
+            let failure = Failure::at_item(owner, passes::unrevealed(self.scope, error));
+            self.failures.push(failure);
+        }
+    }
+
+    fn collide(&mut self, owner: ItemId) {
+        let error = Error::Resolve(resolve::Error::IdCollision);
+        self.failures.push(Failure::at_item(owner, error));
+    }
+
+    fn finish(self, all: &mut MadeItems, all_failures: &mut Vec<Failure>) -> Items {
+        let Revealing {
+            items,
+            made,
+            mut failures,
+            ..
+        } = self;
+        for &id in &made {
+            if let Some(item) = items.find(id) {
+                all.insert(item.clone());
+            }
+        }
+        all_failures.append(&mut failures);
+        items
+    }
+}

@@ -1,0 +1,425 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What expressions and statements are evaluated with. See `Context.antt`.
+
+ghost {
+  from Rattle.interpreter.specs.Holding use
+    AllFit, AllOwned, Fits, Gives, HasShape, HaveValues, IsLaidOut, Knows, Owns, Sized, Suits
+};
+ghost { from Rattle.interpreter.specs.Values use IsOfType };
+ghost { from Rattle.layout.specs.Interpreting use Known };
+ghost { from RattleLemmas.Quantifiers use All, Contains };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::denotation::vectors::Lane;
+use crate::language::value::{Value, count_held};
+use crate::machine::world::World;
+use crate::outcome::{Fault, Outcome, require};
+use crate::program::Program;
+use crate::types::Types;
+use layout::{Concrete, Environment, Layout, View};
+use mir::{AbortKind, Declaration, Generics, List, Local, Term, TermIndex, Ty};
+use std::mem;
+
+pub(crate) const TYPE_OVERFLOW: Outcome = Outcome::Aborted(AbortKind::TypeOverflow);
+
+/// The state that every running function shares.
+#[derive(Drop)]
+#[partial]
+pub(crate) struct Evaluator<'a> {
+    pub(crate) types: Types<'a>,
+    pub(crate) program: &'a Program,
+    pub(crate) world: World,
+    /// The values that the running `decode` has begun.
+    pub(crate) decoded: u64,
+}
+
+/// The state of one call.
+#[derive(Drop)]
+#[partial]
+pub(crate) struct Context {
+    pub(crate) environment: Environment,
+    pub(crate) locals: Vec<Variable>,
+    /// While this is set, each vector reads as just that lane.
+    pub(crate) lane: Option<Lane>,
+}
+
+#[derive(Drop)]
+#[partial]
+pub(crate) struct Variable {
+    ty: Concrete,
+    pub(crate) value: Option<Value>,
+}
+
+/// What a context goes back to after a `WithWitness`.
+#[derive(Drop)]
+pub(crate) struct Outer {
+    pub(crate) environment: Environment,
+    pub(crate) local_count: usize,
+}
+
+/// Every term of a running function's environment has a value, so instantiating no terms over
+/// those values gives the same environment.
+pub(crate) fn duplicate_environment(
+    types: &mut Types<'_>,
+    environment: &Environment,
+) -> Result<Environment, Outcome> {
+    let count = environment.len();
+    let mut values = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        values.push(or_fault(environment.lookup(index), Fault::InvalidGenericArgument)?);
+    }
+    let generics = Generics {
+        parameter_count: count,
+        terms: List::empty(),
+    };
+    or_fault(types.instantiate(&generics, &values), Fault::InvalidGenericArgument)
+}
+
+/// Faults if the type, witness or layout doesn't exist.
+pub(crate) fn or_fault<T>(found: Result<T, layout::Error>, fault: Fault) -> Result<T, Outcome>
+    ensures { IfOk result λ it. found ≡ Ok it }
+{
+    or_end(found, Outcome::Faulted(fault))
+}
+
+/// Aborts if it doesn't exist, for the cases that generic code can't rule out.
+pub(crate) fn or_abort<T>(found: Result<T, layout::Error>) -> Result<T, Outcome>
+    ensures { IfOk result λ it. found ≡ Ok it }
+{
+    or_end(found, TYPE_OVERFLOW)
+}
+
+fn or_end<T>(found: Result<T, layout::Error>, outcome: Outcome) -> Result<T, Outcome>
+    ensures { IfOk result λ it. found ≡ Ok it }
+{
+    match found {
+        Ok(value) => Ok(value),
+        Err(layout::Error::Missing(id)) => Err(Outcome::Undeclared(id)),
+        Err(layout::Error::TooComplex) => Err(Outcome::TooComplex),
+        Err(_) => Err(outcome),
+    }
+}
+
+impl Context {
+    /// The arguments are the first locals, and the rest are unassigned.
+    pub(crate) fn new<level l>(
+        environment: Environment,
+        local_types: &[Concrete],
+        arguments: Vec<Value>,
+    ) -> Self
+        logic l
+        ensures suits {
+            (known : Known)
+            → (Knows {l}) known environment
+            → All ((Owns {l}) known) local_types.now
+            → (AllFit {l}) known arguments
+            → (Suits {l}) known result
+        }
+        ensures terms { result.environment ≡ environment }
+    {
+        let mut locals = Vec::with_capacity(local_types.len());
+        let mut arguments = arguments.into_iter();
+        for &ty in local_types {
+            let value = arguments.next();
+            locals.push(Variable { ty, value });
+        }
+
+        Context {
+            environment,
+            locals,
+            lane: None,
+        }
+    }
+
+    /// A copy, whose environment the table makes again from the same values.
+    pub(crate) fn duplicate(&self, types: &mut Types<'_>) -> Result<Context, Outcome> {
+        let mut locals = Vec::with_capacity(self.locals.len());
+        for variable in self.locals.iter() {
+            locals.push(Variable {
+                ty: variable.ty,
+                value: variable.value.as_ref().map(|value| value.copy()),
+            });
+        }
+        Ok(Context {
+            environment: duplicate_environment(types, &self.environment)?,
+            locals,
+            lane: self.lane,
+        })
+    }
+
+    /// Starts a scope with more terms and variables.
+    pub(crate) fn extend<level l>(
+        &mut self,
+        environment: Environment,
+        variables: &[Concrete],
+    ) -> Outer
+        logic l
+        ensures suits {
+            (known : Known)
+            → (Suits {l}) known self.old
+            → (Knows {l}) known environment
+            → All ((Owns {l}) known) variables.now
+            → (Suits {l}) known self.new × (Knows {l}) known result.environment
+        }
+        ensures terms {
+            (self.new.environment ≡ environment) × (result.environment ≡ self.old.environment)
+        }
+    {
+        let local_count = self.locals.len();
+        for &ty in variables {
+            self.locals.push(Variable { ty, value: None });
+        }
+        Outer {
+            environment: mem::replace(&mut self.environment, environment),
+            local_count,
+        }
+    }
+
+    /// The scope's variables lose their values, since next time they may have other types.
+    pub(crate) fn retract<level l>(&mut self, outer: Outer)
+        logic l
+        ensures suits {
+            (known : Known)
+            → (Suits {l}) known self.old
+            → (Knows {l}) known outer.environment
+            → (Suits {l}) known self.new
+        }
+        ensures terms { self.new.environment ≡ outer.environment }
+    {
+        self.locals.truncate(outer.local_count);
+        self.environment = outer.environment;
+    }
+
+    /// The values of the parameters and terms. In a running function, they all have one.
+    pub(crate) fn term_values<level l>(&self) -> Vec<Concrete>
+        logic l
+        requires { (HaveValues {l}) self.now.environment }
+        ensures owned { (known : Known) → (Suits {l}) known self.now → (AllOwned {l}) known result }
+        ensures all { length result ≡ length self.now.environment }
+    {
+        let mut values = Vec::new();
+        for index in 0..self.environment.len() {
+            values.push(self.environment.lookup(index).unwrap());
+        }
+        values
+    }
+
+    pub(crate) fn concrete<level l>(&self, ty: Ty) -> Result<Concrete, Outcome>
+        logic l
+        ensures { (known : Known) → (Suits {l}) known self.now → IfOk result ((Owns {l}) known) }
+    {
+        or_fault(self.environment.resolve(ty), Fault::InvalidGenericArgument)
+    }
+
+    pub(crate) fn lookup<level l>(&self, index: TermIndex) -> Result<Concrete, Outcome>
+        logic l
+        ensures { (known : Known) → (Suits {l}) known self.now → IfOk result ((Owns {l}) known) }
+    {
+        or_fault(
+            self.environment.lookup(index),
+            Fault::InvalidGenericArgument,
+        )
+    }
+
+    #[inline]
+    fn variable(&self, local: Local) -> Result<&Variable, Fault>
+        ensures { IfOk result λ it. Contains self.now.locals it.now }
+    {
+        self.locals
+            .get(local as usize)
+            .ok_or(Fault::UnknownLocal(local))
+    }
+
+    #[inline]
+    pub(crate) fn local_type<level l>(&self, local: Local) -> Result<Concrete, Fault>
+        logic l
+        ensures { (known : Known) → (Suits {l}) known self.now → IfOk result ((Owns {l}) known) }
+    {
+        Ok(self.variable(local)?.ty)
+    }
+
+    #[inline]
+    pub(crate) fn local<level l>(&self, local: Local) -> Result<&Value, Fault>
+        logic l
+        ensures { (known : Known) → (Suits {l}) known self.now → IfOk result λ it. (Fits {l}) known it.now }
+    {
+        match &self.variable(local)?.value {
+            Some(value) => Ok(value),
+            None => Err(Fault::UnassignedLocal(local)),
+        }
+    }
+}
+
+impl Evaluator<'_> {
+    /// The context of an item that has no parameters and no locals.
+    pub(crate) fn item_context<'t, level l>(
+        &mut self,
+        terms: List<'t, Term<'t>>,
+    ) -> Result<Context, Outcome>
+        logic l
+        ensures { (Gives {l}) self.old.types self.new.types (Suits {l}) result }
+    {
+        let instance = self.types.instantiate(
+            &Generics {
+                parameter_count: 0,
+                terms,
+            },
+            &[],
+        );
+        Ok(Context::new(
+            or_fault(instance, Fault::InvalidGenericArgument)?,
+            &[],
+            Vec::new(),
+        ))
+    }
+
+    pub(crate) fn layout<level l>(&mut self, ty: Concrete) -> Result<Layout, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types ty }
+        ensures {
+            (Gives {l}) self.old.types self.new.types
+              (λ known it. (IsLaidOut {l}) known ty × (Sized {l}) known ty it.size)
+              result
+        }
+    {
+        or_abort(self.types.layout(ty))
+    }
+
+    /// Only a struct, an enum, an array or a vector has a shape.
+    pub(crate) fn check_has_shape<level l>(&self, ty: Concrete) -> Result<(), Fault>
+        logic l
+        requires { (Owns {l}) self.now.types ty × (IsLaidOut {l}) self.now.types ty }
+        ensures { OnOk result ((HasShape {l}) self.now.types ty) }
+    {
+        match self.types.view(ty) {
+            View::Scalar(_) | View::MaybeUninit(_) => Err(Fault::WrongType),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn as_scalar<level l>(&self, ty: Concrete) -> Result<Ty, Fault>
+        logic l
+        requires { (Owns {l}) self.now.types ty }
+    {
+        match self.types.view(ty) {
+            View::Scalar(scalar) => Ok(scalar),
+            _ => Err(Fault::InvalidOperands),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_type<level l>(&self, value: &Value, ty: Concrete) -> bool
+        logic l
+        ensures { IsTrue result → (IsOfType {l}) value.now ty }
+    {
+        match value {
+            Value::Unit => ty == Concrete::scalar(Ty::Unit),
+            Value::Bool(_) => ty == Concrete::scalar(Ty::Bool),
+            Value::Int(own, _) => ty == Concrete::scalar(Ty::Int(*own)),
+            Value::Float(float) => ty == Concrete::scalar(float.ty().to_ty()),
+            Value::Pointer(pointer) => {
+                ty == Concrete::scalar(Ty::RawPointer)
+                    || ty == Concrete::scalar(Ty::NonNull) && pointer.address != 0
+            }
+            Value::AnyBytes(own, _) | Value::Aggregate(own, ..) => ty == *own,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn check_type<level l>(&self, value: &Value, ty: Concrete) -> Result<(), Fault>
+        logic l
+        ensures { OnOk result ((IsOfType {l}) value.now ty) }
+    {
+        require(self.has_type(value, ty), Fault::WrongType)
+    }
+
+    #[inline]
+    pub(crate) fn write<level l>(
+        &self,
+        context: &mut Context,
+        target: Local,
+        value: Value,
+    ) -> Result<(), Fault>
+        logic l
+        requires { (Suits {l}) self.now.types context.old × (Fits {l}) self.now.types value }
+        ensures suits { OnOk result ((Suits {l}) self.now.types context.new) }
+        ensures terms { context.new.environment ≡ context.old.environment }
+    {
+        let Some(variable) = context.locals.get_mut(target as usize) else {
+            return Err(Fault::UnknownLocal(target));
+        };
+        self.check_type(&value, variable.ty)?;
+        variable.value = Some(value);
+        Ok(())
+    }
+
+    pub(crate) fn construct<level l>(
+        &mut self,
+        ty: Concrete,
+        variant: u32,
+        fields: Vec<Value>,
+    ) -> Result<Value, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types ty × (AllFit {l}) self.old.types fields }
+        ensures value { (Gives {l}) self.old.types self.new.types (Fits {l}) result }
+        ensures shape { OnOk result ((HasShape {l}) self.new.types ty) }
+    {
+        let size = or_fault(self.types.layout(ty), Fault::WrongType)?.size();
+        self.check_has_shape(ty)?;
+
+        for (index, value) in fields.iter().enumerate() {
+            let (_, field) = self
+                .types
+                .field(ty, variant, index as u64)
+                .ok_or(Fault::WrongType)?;
+            self.check_type(value, field)?;
+        }
+        require(
+            self.types.field_count(ty, variant) == Some(fields.len() as u64),
+            Fault::WrongType,
+        )?;
+        require(self.is_in_range(ty, &fields)?, Fault::InvalidValue)?;
+
+        if self.omits_fields(size) {
+            return Ok(Value::Aggregate(ty, variant, Vec::new(), fields.len() as u64, 0));
+        }
+
+        let held = count_held(&fields);
+        self.check_held(held)?;
+        Ok(Value::Aggregate(ty, variant, fields, 0, held))
+    }
+
+    /// A type of no size has at most one value, which may have exponentially many parts. Only a
+    /// computed value has to be written out.
+    pub(crate) fn omits_fields(&self, size: u64) -> bool {
+        size == 0 && !self.world.is_computing
+    }
+
+    /// Whether one value may hold this many others.
+    pub(crate) fn check_held(&self, count: u64) -> Result<(), Outcome> {
+        if count > self.types.max_elements() {
+            return Err(Outcome::NoRoomForArray);
+        }
+        Ok(())
+    }
+
+    /// A struct of one integer, such as `char`, may allow only some of its values.
+    pub(crate) fn is_in_range<level l>(&self, ty: Concrete, fields: &[Value]) -> Result<bool, Fault>
+        logic l
+        requires { (Owns {l}) self.now.types ty }
+    {
+        if let [Value::Int(own, integer)] = fields
+            && let View::Instance(id) = self.types.view(ty)
+            && let Some(Declaration::Type(definition)) = self.types.declaration(id)
+            && let Some((first, last)) = definition.repr.valid
+        {
+            let bits = integer.to_bits(*own);
+            return Ok(first as u128 <= bits && bits <= last as u128);
+        }
+        Ok(true)
+    }
+}

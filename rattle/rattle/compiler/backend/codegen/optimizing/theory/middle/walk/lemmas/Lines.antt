@@ -1,0 +1,716 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a block's lines say, kind by kind: which are kept by which rule, and which facts the walk
+-- lets go of.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.ids.types use FnId, Run
+from Rattle.mid.specs.Graph use End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use effect
+from Rattle.mid.types use Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Lemmas.Uses use same_test
+from Rattle.simplify_theory.specs.Uses use All, end_inputs, inputs, lhs, output, rhs
+from Rattle.walk_theory.specs.Defined use
+    is_line, line_sames, lines_sames, lines_told, opens_of, pure_out, regs_of_all, same_fact, sames,
+    start_of, unjoined
+from Rattle.walk_theory.specs.Facts use
+    Fact, Stable, current, is, loaded, never, same, tested, within
+from Rattle.walk_theory.specs.Formed use Starts, StartsFrom
+from Rattle.walk_theory.specs.Leaves use Rule, SameWay
+from Rattle.walk_theory.specs.Lemmas.Defined use Bool-cases, all_of
+from Rattle.walk_theory.specs.Lemmas.Frames use Computes
+from Rattle.walk_theory.specs.Lemmas.Kept use
+    Passes-kept, Rule-havoc, Rule-nop, Rule-value, holds-first
+from Rattle.walk_theory.specs.Lemmas.Named use named_Rule
+from Rattle.walk_theory.specs.Lemmas.Values use Pure, value_made
+from Rattle.walk_theory.specs.Walked use
+    Leads, NameFree, NotIn, Tree, Visible, listed, now, writes, ◌∈◌
+from RattleLemmas.Proofs.Tests use Passes-eqb_self, eq_of_Passes-eqb, true_of_Passes
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub in_sames : (rs : List ℕ) (r : ℕ) → r ∈ rs → same_fact r ∈ sames rs
+in_sames [] r m = absurd (Memᴰ.not-nil m)
+in_sames (x ∷ xs) r m = elim (Memᴰ.cases_cons m) [
+  | inl e ↦ rw e (Memᴰ.head refl)
+  | inr k ↦ Memᴰ.tail (in_sames xs r k)
+]
+
+pub in_right : {A : Type 0} (xs ys : List A) (x : A) → x ∈ ys → x ∈ (xs ++ ys)
+in_right [] ys x m = m
+in_right (y ∷ xs) ys x m = Memᴰ.tail (in_right xs ys x m)
+
+pub in_left : {A : Type 0} (xs ys : List A) (x : A) → x ∈ xs → x ∈ (xs ++ ys)
+in_left [] ys x m = absurd (Memᴰ.not-nil m)
+in_left (y ∷ xs) ys x m = elim (Memᴰ.cases_cons m) [
+  | inl e ↦ Memᴰ.head e
+  | inr k ↦ Memᴰ.tail (in_left xs ys x k)
+]
+
+pub Visible-more : (T : Tree) (b : ℕ) (gs local : List Fact) (f : Fact)
+    → Visible T b local f
+    → Visible T b (gs ++ local) f
+Visible-more T b gs local f (now m) = now (in_right gs local f m)
+Visible-more T b gs local f (listed a s m) = listed a s m
+
+pub Option-pair : (o : Option (ℕ × ℕ)) → (o ≡ none) ⊎ ((a : ℕ × ℕ) × (o ≡ some a))
+Option-pair none = inl refl
+Option-pair (some a) = inr (a, refl)
+
+pair_is : (a : ℕ × ℕ) (x y : ℕ) → Dec (a ≡ (x, y))
+pair_is a x y = elim (ℕ_discrete a.0 x) [
+  | yes p ↦ elim (ℕ_discrete a.1 y) [
+    | yes q ↦ yes (rw (← p, ← q) refl)
+    | no n ↦ no λ e. n (ap (λ (u : ℕ × ℕ). u.1) e)
+  ]
+  | no n ↦ no λ e. n (ap (λ (u : ℕ × ℕ). u.0) e)
+]
+
+pub only_one : (r q : ℕ) → r ∈ (q ∷ []) → r ≡ q
+only_one r q m = elim (Memᴰ.cases_cons m) [ inl e ↦ e | inr k ↦ absurd (Memᴰ.not-nil k) ]
+
+-- ---- whether a line starts its block
+abbrev src_of : Line → Option ℕ
+src_of (plain (Inst.Move d (Operand.Reg s))) = some s.id
+src_of (plain Inst.Nop) = none
+src_of (plain (Inst.Bin a b c d e)) = none
+src_of (plain (Inst.Div a b c d e)) = none
+src_of (plain (Inst.Un a b c d)) = none
+src_of (plain (Inst.Zext a b c)) = none
+src_of (plain (Inst.Sext a b c d)) = none
+src_of (plain (Inst.AssumeFits a b c)) = none
+src_of (plain (Inst.AssumeIs b c a)) = none
+src_of (plain (Inst.Set a b)) = none
+src_of (plain (Inst.Select a b c d)) = none
+src_of (plain (Inst.Lea a b)) = none
+src_of (plain (Inst.Load a b c)) = none
+src_of (plain (Inst.Store a b c)) = none
+src_of (plain (Inst.Copy a b c d)) = none
+src_of (plain (Inst.Bulk a b c d)) = none
+src_of (plain (Inst.FloatBin a b c d e)) = none
+src_of (plain (Inst.Three a c d e b)) = none
+src_of (plain (Inst.Block a hi c d e b)) = none
+src_of (plain (Inst.Lanes a b c d e)) = none
+src_of (plain (Inst.Address c b)) = none
+src_of (plain (Inst.FloatNeg a b c)) = none
+src_of (plain (Inst.IntToFloat a b c d)) = none
+src_of (plain (Inst.FloatToInt a b c d)) = none
+src_of (plain (Inst.FloatToFloat a b c)) = none
+src_of (plain (Inst.Call a b c)) = none
+src_of (plain (Inst.Havoc a)) = none
+src_of (plain (Inst.Move d (Operand.Imm n))) = none
+src_of (call g args results) = none
+
+abbrev dst_of : Line → ℕ
+dst_of (plain (Inst.Move d a)) = d.id
+dst_of (plain Inst.Nop) = 0
+dst_of (plain (Inst.Bin a b c d e)) = 0
+dst_of (plain (Inst.Div a b c d e)) = 0
+dst_of (plain (Inst.Un a b c d)) = 0
+dst_of (plain (Inst.Zext a b c)) = 0
+dst_of (plain (Inst.Sext a b c d)) = 0
+dst_of (plain (Inst.AssumeFits a b c)) = 0
+dst_of (plain (Inst.AssumeIs b c a)) = 0
+dst_of (plain (Inst.Set a b)) = 0
+dst_of (plain (Inst.Select a b c d)) = 0
+dst_of (plain (Inst.Lea a b)) = 0
+dst_of (plain (Inst.Load a b c)) = 0
+dst_of (plain (Inst.Store a b c)) = 0
+dst_of (plain (Inst.Copy a b c d)) = 0
+dst_of (plain (Inst.Bulk a b c d)) = 0
+dst_of (plain (Inst.FloatBin a b c d e)) = 0
+dst_of (plain (Inst.Three a c d e b)) = 0
+dst_of (plain (Inst.Block a hi c d e b)) = 0
+dst_of (plain (Inst.Lanes a b c d e)) = 0
+dst_of (plain (Inst.Address c b)) = 0
+dst_of (plain (Inst.FloatNeg a b c)) = 0
+dst_of (plain (Inst.IntToFloat a b c d)) = 0
+dst_of (plain (Inst.FloatToInt a b c d)) = 0
+dst_of (plain (Inst.FloatToFloat a b c)) = 0
+dst_of (plain (Inst.Call a b c)) = 0
+dst_of (plain (Inst.Havoc a)) = 0
+dst_of (call g args results) = 0
+
+mod _ (G : Graph) (join : ℕ → Option (ℕ × ℕ)) (b : ℕ) where
+  pub not_start : (y : Line) → src_of y ≡ none → ¬ Starts G join b y
+  not_start y none_here st =
+      let (d, s, is_y, is_r, has) = st.1 in none-ne-some s.id (sym none_here ∙ rw is_y refl)
+
+  Move-start : (d s : Reg)
+      → Starts G join b (plain (Inst.Move d (Operand.Reg s)))
+        ⊎ ¬ Starts G join b (plain (Inst.Move d (Operand.Reg s)))
+  Move-start d s = elim (Option-pair (join s.id)) [
+    | inl free ↦ inr λ st.
+        let (d₂, s₂, is_y, is_r, has) = st.1 in
+        let same_s : s.id ≡ s₂.id = some-injective _ _ (ap src_of is_y) in
+        none-ne-some (b, d₂.id) (sym free ∙ rw (same_s, is_r) has)
+    | inr some_a ↦
+        let (a, has) = some_a in
+        elim (pair_is a b d.id) [
+          | yes is_a ↦ inl (s.id, (d, s, refl, refl, rw (← is_a) has))
+          | no other ↦ inr λ st.
+              let (d₂, s₂, is_y, is_r, has₂) = st.1 in
+              let same_s : s.id ≡ s₂.id = some-injective _ _ (ap src_of is_y) in
+              let same_d : d.id ≡ d₂.id = ap dst_of is_y in
+              other (some-injective _ _ (sym has ∙ rw (same_s, is_r, same_d) has₂))
+        ]
+  ]
+
+  pub start_dec : (x : Inst) → Starts G join b (plain x) ⊎ ¬ Starts G join b (plain x)
+  start_dec Inst.Nop = inr (not_start _ refl)
+  start_dec (Inst.Bin a b c d e) = inr (not_start _ refl)
+  start_dec (Inst.Div a b c d e) = inr (not_start _ refl)
+  start_dec (Inst.Un a b c d) = inr (not_start _ refl)
+  start_dec (Inst.Zext a b c) = inr (not_start _ refl)
+  start_dec (Inst.Sext a b c d) = inr (not_start _ refl)
+  start_dec (Inst.AssumeFits a b c) = inr (not_start _ refl)
+  start_dec (Inst.AssumeIs b c a) = inr (not_start _ refl)
+  start_dec (Inst.Set a b) = inr (not_start _ refl)
+  start_dec (Inst.Select a b c d) = inr (not_start _ refl)
+  start_dec (Inst.Lea a b) = inr (not_start _ refl)
+  start_dec (Inst.Load a b c) = inr (not_start _ refl)
+  start_dec (Inst.Store a b c) = inr (not_start _ refl)
+  start_dec (Inst.Copy a b c d) = inr (not_start _ refl)
+  start_dec (Inst.Bulk a b c d) = inr (not_start _ refl)
+  start_dec (Inst.FloatBin a b c d e) = inr (not_start _ refl)
+  start_dec (Inst.Three a c d e b) = inr (not_start _ refl)
+  start_dec (Inst.Block a hi c d e b) = inr (not_start _ refl)
+  start_dec (Inst.Lanes a b c d e) = inr (not_start _ refl)
+  start_dec (Inst.Address c b) = inr (not_start _ refl)
+  start_dec (Inst.FloatNeg a b c) = inr (not_start _ refl)
+  start_dec (Inst.IntToFloat a b c d) = inr (not_start _ refl)
+  start_dec (Inst.FloatToInt a b c d) = inr (not_start _ refl)
+  start_dec (Inst.FloatToFloat a b c) = inr (not_start _ refl)
+  start_dec (Inst.Call a b c) = inr (not_start _ refl)
+  start_dec (Inst.Havoc a) = inr (not_start _ refl)
+  start_dec (Inst.Move d (Operand.Reg s)) = Move-start d s
+  start_dec (Inst.Move d (Operand.Imm n)) = inr (not_start _ refl)
+
+abbrev pub move_of : Line → Option Operand
+move_of (plain (Inst.Move d a)) = some a
+move_of (plain Inst.Nop) = none
+move_of (plain (Inst.Bin a b c d e)) = none
+move_of (plain (Inst.Div a b c d e)) = none
+move_of (plain (Inst.Un a b c d)) = none
+move_of (plain (Inst.Zext a b c)) = none
+move_of (plain (Inst.Sext a b c d)) = none
+move_of (plain (Inst.AssumeFits a b c)) = none
+move_of (plain (Inst.AssumeIs b c a)) = none
+move_of (plain (Inst.Set a b)) = none
+move_of (plain (Inst.Select a b c d)) = none
+move_of (plain (Inst.Lea a b)) = none
+move_of (plain (Inst.Load a b c)) = none
+move_of (plain (Inst.Store a b c)) = none
+move_of (plain (Inst.Copy a b c d)) = none
+move_of (plain (Inst.Bulk a b c d)) = none
+move_of (plain (Inst.FloatBin a b c d e)) = none
+move_of (plain (Inst.Three a c d e b)) = none
+move_of (plain (Inst.Block a hi c d e b)) = none
+move_of (plain (Inst.Lanes a b c d e)) = none
+move_of (plain (Inst.Address c b)) = none
+move_of (plain (Inst.FloatNeg a b c)) = none
+move_of (plain (Inst.IntToFloat a b c d)) = none
+move_of (plain (Inst.FloatToInt a b c d)) = none
+move_of (plain (Inst.FloatToFloat a b c)) = none
+move_of (plain (Inst.Call a b c)) = none
+move_of (plain (Inst.Havoc a)) = none
+move_of (call g args results) = none
+
+abbrev pub inst_of : Line → Inst
+inst_of (plain i) = i
+inst_of (call g args results) = Inst.Nop
+
+pub All-sames :
+    (P : Fact → Type 0) (rs : List ℕ) → ((r : ℕ) → r ∈ rs → P (same_fact r)) → All P (sames rs)
+All-sames P [] h = tt
+All-sames P (r ∷ rs) h = (h r (Memᴰ.head refl), All-sames P rs λ q m. h q (Memᴰ.tail m))
+
+-- ---- a line that stays
+abbrev pub NotWrite : Inst → Type 0
+NotWrite (Inst.Store a b c) = ⊥
+NotWrite (Inst.Copy a b c d) = ⊥
+NotWrite (Inst.Bulk a b c d) = ⊥
+NotWrite Inst.Nop = Unit {0}
+NotWrite (Inst.Move a b) = Unit {0}
+NotWrite (Inst.Bin a b c d e) = Unit {0}
+NotWrite (Inst.Div a b c d e) = Unit {0}
+NotWrite (Inst.Un a b c d) = Unit {0}
+NotWrite (Inst.Zext a b c) = Unit {0}
+NotWrite (Inst.Sext a b c d) = Unit {0}
+NotWrite (Inst.AssumeFits a b c) = Unit {0}
+NotWrite (Inst.AssumeIs b c a) = Unit {0}
+NotWrite (Inst.Set a b) = Unit {0}
+NotWrite (Inst.Select a b c d) = Unit {0}
+NotWrite (Inst.Lea a b) = Unit {0}
+NotWrite (Inst.Load a b c) = Unit {0}
+NotWrite (Inst.FloatBin a b c d e) = Unit {0}
+NotWrite (Inst.Three a c d e b) = Unit {0}
+NotWrite (Inst.Block a hi c d e b) = Unit {0}
+NotWrite (Inst.Lanes a b c d e) = Unit {0}
+NotWrite (Inst.Address c b) = Unit {0}
+NotWrite (Inst.FloatNeg a b c) = Unit {0}
+NotWrite (Inst.IntToFloat a b c d) = Unit {0}
+NotWrite (Inst.FloatToInt a b c d) = Unit {0}
+NotWrite (Inst.FloatToFloat a b c) = Unit {0}
+NotWrite (Inst.Call a b c) = Unit {0}
+NotWrite (Inst.Havoc a) = Unit {0}
+
+Rule-Call : (g : FnId) (args results : Run) (fs gs : List Fact) (ys : List Line)
+    → Rule fs (Inst.Call g args results) ys gs
+unfolding effect
+Rule-Call g args results fs gs ys area ρ ρ' ε m under e p = absurd (none-ne-some e p)
+
+pub kept_Rule : (x : Inst)
+    → NotWrite x
+    → Rule (sames (regs_of_all (inputs x))) x [ plain x ] (sames (writes (plain x)))
+kept_Rule Inst.Nop u = Rule-nop
+kept_Rule (Inst.Move a b) u = Rule-value (Inst.Move a b) a.id tt refl
+kept_Rule (Inst.Bin a b c d e) u = Rule-value (Inst.Bin a b c d e) c.id tt refl
+kept_Rule (Inst.Div a b c d e) u = Rule-value (Inst.Div a b c d e) c.id tt refl
+kept_Rule (Inst.Un a b c d) u = Rule-value (Inst.Un a b c d) c.id tt refl
+kept_Rule (Inst.Zext a b c) u = Rule-value (Inst.Zext a b c) b.id tt refl
+kept_Rule (Inst.Sext a b c d) u = Rule-value (Inst.Sext a b c d) c.id tt refl
+kept_Rule (Inst.AssumeFits a b c) u = Rule-value (Inst.AssumeFits a b c) b.id tt refl
+kept_Rule (Inst.AssumeIs b c a) u = Rule-value (Inst.AssumeIs b c a) b.id tt refl
+kept_Rule (Inst.Set a b) u = Rule-value (Inst.Set a b) b.id tt refl
+kept_Rule (Inst.Select a b c d) u = Rule-value (Inst.Select a b c d) b.id tt refl
+kept_Rule (Inst.Lea a b) u = Rule-value (Inst.Lea a b) a.id tt refl
+kept_Rule (Inst.Load a b c) u = Rule-value (Inst.Load a b c) b.id tt refl
+kept_Rule (Inst.Store a b c) u = absurd u
+kept_Rule (Inst.Copy a b c d) u = absurd u
+kept_Rule (Inst.Bulk a b c d) u = absurd u
+kept_Rule (Inst.FloatBin a b c d e) u = Rule-value (Inst.FloatBin a b c d e) c.id tt refl
+kept_Rule (Inst.Three a c d e b) u = Rule-value (Inst.Three a c d e b) c.id tt refl
+kept_Rule (Inst.Block a hi c d e b) u = Rule-value (Inst.Block a hi c d e b) c.id tt refl
+kept_Rule (Inst.Lanes a b c d e) u = Rule-value (Inst.Lanes a b c d e) c.id tt refl
+kept_Rule (Inst.Address c b) u = Rule-value (Inst.Address c b) c.id tt refl
+kept_Rule (Inst.FloatNeg a b c) u = Rule-value (Inst.FloatNeg a b c) b.id tt refl
+kept_Rule (Inst.IntToFloat a b c d) u = Rule-value (Inst.IntToFloat a b c d) c.id tt refl
+kept_Rule (Inst.FloatToInt a b c d) u = Rule-value (Inst.FloatToInt a b c d) c.id tt refl
+kept_Rule (Inst.FloatToFloat a b c) u = Rule-value (Inst.FloatToFloat a b c) b.id tt refl
+kept_Rule (Inst.Call a b c) u =
+    Rule-Call a b c (sames (regs_of_all (inputs (Inst.Call a b c))))
+      (sames (writes (plain (Inst.Call a b c)))) [ plain (Inst.Call a b c) ]
+kept_Rule (Inst.Havoc a) u = Rule-havoc a
+
+-- an end over what is the same goes the same way
+pub same_way : (e : End) → SameWay (sames (regs_of_all (end_inputs e))) e e
+same_way (jump l) area ρ ρ' ε m under x p = p
+same_way (branch t a b) area ρ ρ' ε m under x p =
+    let (on_l, h₁) = holds-first area ρ ρ' ε m (lhs t) [ rhs t ] under.1 in
+    let (on_r, h₂) = holds-first area ρ ρ' ε m (rhs t) [] h₁ in
+    rw (← same_test area ρ ρ' t (sym on_l) (sym on_r)) p
+same_way (switch r cases o) area ρ ρ' ε m under x p = rw (← under.1.0) p
+same_way (return vs) area ρ ρ' ε m under x p = absurd (none-ne-some x p)
+same_way stuck area ρ ρ' ε m under x p = absurd (none-ne-some x p)
+
+pub Leads-any : (T T' : Tree) (b b' : ℕ) (e : End) (l : ℕ) → Leads T b e l → Leads T' b' e l
+Leads-any T T' b b' (jump x) l h = h
+Leads-any T T' b b' (branch t p q) l h = h
+Leads-any T T' b b' (switch r cases o) l h = h
+Leads-any T T' b b' (return vs) l h = h
+Leads-any T T' b b' stuck l h = h
+
+pub out_cases : (x : Inst) → (output x ≡ none) ⊎ ((d : ℕ) × (output x ≡ some d))
+out_cases Inst.Nop = inl refl
+out_cases (Inst.Move a b) = inr (a.id, refl)
+out_cases (Inst.Bin a b c d e) = inr (c.id, refl)
+out_cases (Inst.Div a b c d e) = inr (c.id, refl)
+out_cases (Inst.Un a b c d) = inr (c.id, refl)
+out_cases (Inst.Zext a b c) = inr (b.id, refl)
+out_cases (Inst.Sext a b c d) = inr (c.id, refl)
+out_cases (Inst.AssumeFits a b c) = inr (b.id, refl)
+out_cases (Inst.AssumeIs b c a) = inr (b.id, refl)
+out_cases (Inst.Set a b) = inr (b.id, refl)
+out_cases (Inst.Select a b c d) = inr (b.id, refl)
+out_cases (Inst.Lea a b) = inr (a.id, refl)
+out_cases (Inst.Load a b c) = inr (b.id, refl)
+out_cases (Inst.Store a b c) = inl refl
+out_cases (Inst.Copy a b c d) = inl refl
+out_cases (Inst.Bulk a b c d) = inl refl
+out_cases (Inst.FloatBin a b c d e) = inr (c.id, refl)
+out_cases (Inst.Three a c d e b) = inr (c.id, refl)
+out_cases (Inst.Block a hi c d e b) = inr (c.id, refl)
+out_cases (Inst.Lanes a b c d e) = inr (c.id, refl)
+out_cases (Inst.Address c b) = inr (c.id, refl)
+out_cases (Inst.FloatNeg a b c) = inr (b.id, refl)
+out_cases (Inst.IntToFloat a b c d) = inr (c.id, refl)
+out_cases (Inst.FloatToInt a b c d) = inr (c.id, refl)
+out_cases (Inst.FloatToFloat a b c) = inr (b.id, refl)
+out_cases (Inst.Call a b c) = inl refl
+out_cases (Inst.Havoc a) = inr (a.id, refl)
+
+at_after :
+    {A : Type 0} (xs ys : List A) (i : ℕ) → get_elem? (xs ++ ys) (length xs + i) ≡ get_elem? ys i
+at_after [] ys i = let e : 0 + i ≡ i = omega in rw e refl
+at_after (x ∷ xs) ys i =
+    let e : length (x ∷ xs) + i ≡ suc (length xs + i) = omega in rw e (at_after xs ys i)
+
+pub row_of : (l done xs : List Line) (x : Line) (k : ℕ)
+    → l ≡ done ++ (x ∷ xs)
+    → length done ≡ k
+    → get_elem? l k ≡ some x
+row_of l done xs x k whole long =
+    let e : length done + 0 ≡ k = omega in rw whole (rw (← e) (at_after done (x ∷ xs) 0))
+
+pub grown : (l done xs : List Line) (x : Line) → l ≡ done ++ (x ∷ xs) → l ≡ (done ++ x ∷ []) ++ xs
+grown l done xs x whole = whole ∙ sym (append_assoc done [ x ] xs)
+
+pub longer :
+    (done : List Line) (x : Line) (k : ℕ) → length done ≡ k → length (done ++ x ∷ []) ≡ k + 1
+longer done x k long = rw (length-append done [ x ]) omega
+
+pub writes-none : (x : Inst) → output x ≡ none → writes (plain x) ≡ []
+writes-none x out = rw (writes, out) refl
+
+pub writes_one : (x : Inst) (d : ℕ) → output x ≡ some d → writes (plain x) ≡ d ∷ []
+writes_one x d out = rw (writes, out) refl
+
+-- a fact that names no memory
+abbrev pub is_plain : Fact → Bool
+is_plain (current e) = false
+is_plain (loaded e o w a) = false
+is_plain (same s o) = true
+is_plain (is d i) = true
+is_plain (within o k) = true
+is_plain (tested t v) = true
+is_plain never = true
+
+abbrev pub plains : List Fact → List Fact
+plains [] = []
+plains (f ∷ fs) = cond (is_plain f) (f ∷ plains fs) (plains fs)
+
+pub in_plains : (fs : List Fact) (f : Fact) → f ∈ fs → is_plain f ≡ true → f ∈ plains fs
+in_plains [] f m p = absurd (Memᴰ.not-nil m)
+in_plains (g ∷ gs) f m p = elim (Memᴰ.cases_cons m) [
+  | inl e ↦ rw (← e, p) (Memᴰ.head refl)
+  | inr k ↦ elim (Bool-cases (is_plain g)) [
+    | inl t ↦ rw t (Memᴰ.tail (in_plains gs f k p))
+    | inr n ↦ rw n (in_plains gs f k p)
+  ]
+]
+
+pub plains_sub : (fs : List Fact) (f : Fact) → f ∈ plains fs → f ∈ fs
+plains_sub [] f m = absurd (Memᴰ.not-nil m)
+plains_sub (g ∷ gs) f m = elim (Bool-cases (is_plain g)) [
+  | inl t ↦ elim (Memᴰ.cases_cons (rw t at m)) [
+    | inl e ↦ Memᴰ.head e
+    | inr k ↦ Memᴰ.tail (plains_sub gs f k)
+  ]
+  | inr n ↦ Memᴰ.tail (plains_sub gs f (rw n at m))
+]
+
+plain_Stable : (f : Fact) → is_plain f ≡ true → Stable f
+plain_Stable (same s o) p = tt
+plain_Stable (is d i) p = tt
+plain_Stable (within o k) p = tt
+plain_Stable (tested t v) p = tt
+plain_Stable never p = tt
+plain_Stable (current e) p = absurd (true≢false (sym p))
+plain_Stable (loaded e o w a) p = absurd (true≢false (sym p))
+
+plain_nameless : (n : ℕ) (f : Fact) → is_plain f ≡ true → NameFree n f
+plain_nameless n (same s o) p = tt
+plain_nameless n (is d i) p = tt
+plain_nameless n (within o k) p = tt
+plain_nameless n (tested t v) p = tt
+plain_nameless n never p = tt
+plain_nameless n (current e) p = absurd (true≢false (sym p))
+plain_nameless n (loaded e o w a) p = absurd (true≢false (sym p))
+
+pub plains-All : (P : Fact → Type 0) (fs : List Fact)
+    → ((f : Fact) → is_plain f ≡ true → P f)
+    → All P (plains fs)
+plains-All P [] h = tt
+plains-All P (g ∷ gs) h = elim (Bool-cases (is_plain g)) [
+  | inl t ↦ rw t (h g t, plains-All P gs h)
+  | inr n ↦ rw n (plains-All P gs h)
+]
+
+pub plains-Stable : (fs : List Fact) → All Stable (plains fs)
+plains-Stable fs = plains-All Stable fs plain_Stable
+
+pub plains_nameless : (n : ℕ) (fs : List Fact) → All (NameFree n) (plains fs)
+plains_nameless n fs = plains-All (NameFree n) fs (plain_nameless n)
+
+pub plains_in : (fs : List Fact) → All (λ f. f ∈ fs) (plains fs)
+plains_in fs = all_of _ (plains fs) λ f m. plains_sub fs f m
+
+-- a fact of the source's register j
+abbrev pub is_of : ℕ → Fact → Bool
+is_of j (same s o) = eqb s j
+is_of j (is d i) = false
+is_of j (within o k) = false
+is_of j (tested t v) = false
+is_of j never = false
+is_of j (current e) = false
+is_of j (loaded e o w a) = false
+
+abbrev pub without : ℕ → List Fact → List Fact
+without j [] = []
+without j (f ∷ fs) = cond (is_of j f) (without j fs) (f ∷ without j fs)
+
+pub in_without : (j : ℕ) (fs : List Fact) (f : Fact) → f ∈ fs → is_of j f ≡ false → f ∈ without j fs
+in_without j [] f m p = absurd (Memᴰ.not-nil m)
+in_without j (g ∷ gs) f m p = elim (Memᴰ.cases_cons m) [
+  | inl e ↦ rw (← e, p) (Memᴰ.head refl)
+  | inr k ↦ elim (Bool-cases (is_of j g)) [
+    | inl t ↦ rw t (in_without j gs f k p)
+    | inr n ↦ rw n (Memᴰ.tail (in_without j gs f k p))
+  ]
+]
+
+pub without_sub :
+    (j : ℕ) (fs : List Fact) (f : Fact) → f ∈ without j fs → (f ∈ fs) × (is_of j f ≡ false)
+without_sub j [] f m = absurd (Memᴰ.not-nil m)
+without_sub j (g ∷ gs) f m = elim (Bool-cases (is_of j g)) [
+  | inl t ↦ let r = without_sub j gs f (rw t at m) in (Memᴰ.tail r.0, r.1)
+  | inr n ↦ elim (Memᴰ.cases_cons (rw n at m)) [
+    | inl e ↦ (Memᴰ.head e, rw e n)
+    | inr k ↦ let r = without_sub j gs f k in (Memᴰ.tail r.0, r.1)
+  ]
+]
+
+pub in_either : {A : Type 0} (xs ys : List A) (x : A) → x ∈ (xs ++ ys) → (x ∈ xs) ⊎ (x ∈ ys)
+in_either [] ys x m = inr m
+in_either (y ∷ xs) ys x m = elim (Memᴰ.cases_cons m) [
+  | inl e ↦ inl (Memᴰ.head e)
+  | inr k ↦ ⊎_elim (λ u. inl (Memᴰ.tail u)) (λ u. inr u) (in_either xs ys x k)
+]
+
+pub Option-is_none : (j : Option ℕ) → (j ≡ none) ⊎ ((i : ℕ) × (j ≡ some i))
+Option-is_none none = inl refl
+Option-is_none (some i) = inr (i, refl)
+
+pub in_unjoined : (join : ℕ → Option (ℕ × ℕ)) (rs : List ℕ) (r : ℕ)
+    → r ∈ rs
+    → join r ≡ none
+    → r ∈ unjoined join rs
+in_unjoined join [] r m free = absurd (Memᴰ.not-nil m)
+in_unjoined join (x ∷ xs) r m free = elim (Memᴰ.cases_cons m) [
+  | inl e ↦ let fx : join x ≡ none = rw e at free in rw (unjoined, fx) (Memᴰ.head e)
+  | inr k ↦ elim (Option-pair (join x)) [
+    | inl n ↦ rw (unjoined, n) (Memᴰ.tail (in_unjoined join xs r k free))
+    | inr s ↦ rw (unjoined, s.1) (in_unjoined join xs r k free)
+  ]
+]
+
+pub unjoined_sub : (join : ℕ → Option (ℕ × ℕ)) (rs : List ℕ) (r : ℕ)
+    → r ∈ unjoined join rs
+    → (r ∈ rs) × (join r ≡ none)
+unjoined_sub join [] r m = absurd (Memᴰ.not-nil m)
+unjoined_sub join (x ∷ xs) r m = elim (Option-pair (join x)) [
+  | inl n ↦ elim (Memᴰ.cases_cons (rw (unjoined, n) at m)) [
+    | inl e ↦ (Memᴰ.head e, rw e n)
+    | inr k ↦ let u = unjoined_sub join xs r k in (Memᴰ.tail u.0, u.1)
+  ]
+  | inr s ↦ let u = unjoined_sub join xs r (rw (unjoined, s.1) at m) in (Memᴰ.tail u.0, u.1)
+]
+
+pub unjoined-All :
+    (join : ℕ → Option (ℕ × ℕ)) (rs : List ℕ) → All (λ r. join r ≡ none) rs → unjoined join rs ≡ rs
+unjoined-All join [] h = refl
+unjoined-All join (r ∷ rs) h = rw (unjoined, h.0, unjoined-All join rs h.1) refl
+
+pub in_lines_sames : (join : ℕ → Option (ℕ × ℕ)) (ls : List Line) (i : ℕ) (y : Line) (f : Fact)
+    → get_elem? ls i ≡ some y
+    → f ∈ line_sames join y
+    → f ∈ lines_sames join ls
+in_lines_sames join [] i y f e m = absurd (none-ne-some y e)
+in_lines_sames join (l ∷ ls) zero y f e m =
+    in_left (line_sames join l) (lines_sames join ls) f (rw (some-injective l y e) m)
+in_lines_sames join (l ∷ ls) (suc i) y f e m =
+    in_right (line_sames join l) (lines_sames join ls) f (in_lines_sames join ls i y f e m)
+
+pub sames_row : (join : ℕ → Option (ℕ × ℕ)) (ls : List Line) (f : Fact)
+    → f ∈ lines_sames join ls
+    → (i : ℕ) × (y : Line) × (get_elem? ls i ≡ some y) × (f ∈ line_sames join y)
+sames_row join [] f m = absurd (Memᴰ.not-nil m)
+sames_row join (l ∷ ls) f m = elim (in_either (line_sames join l) (lines_sames join ls) f m) [
+  | inl k ↦ (0, l, refl, k)
+  | inr k ↦ let (i, y, e, n) = sames_row join ls f k in (suc i, y, e, n)
+]
+
+pub in_lines_told :
+    (join : ℕ → Option (ℕ × ℕ)) (b : ℕ) (ls : List Line) (i : ℕ) (y : Line) (f : Fact)
+    → get_elem? ls i ≡ some y
+    → f ∈ is_line join b y
+    → f ∈ lines_told join b ls
+in_lines_told join b [] i y f e m = absurd (none-ne-some y e)
+in_lines_told join b (l ∷ ls) zero y f e m =
+    in_left (is_line join b l) (lines_told join b ls) f (rw (some-injective l y e) m)
+in_lines_told join b (l ∷ ls) (suc i) y f e m =
+    in_right (is_line join b l) (lines_told join b ls) f (in_lines_told join b ls i y f e m)
+
+pub told_row : (join : ℕ → Option (ℕ × ℕ)) (b : ℕ) (ls : List Line) (f : Fact)
+    → f ∈ lines_told join b ls
+    → (i : ℕ) × (y : Line) × (get_elem? ls i ≡ some y) × (f ∈ is_line join b y)
+told_row join b [] f m = absurd (Memᴰ.not-nil m)
+told_row join b (l ∷ ls) f m = elim (in_either (is_line join b l) (lines_told join b ls) f m) [
+  | inl k ↦ (0, l, refl, k)
+  | inr k ↦ let (i, y, e, n) = told_row join b ls f k in (suc i, y, e, n)
+]
+
+-- ---- what a line tells
+opt_cases : (o : Option ℕ) → (o ≡ none) ⊎ ((d : ℕ) × (o ≡ some d))
+opt_cases none = inl refl
+opt_cases (some d) = inr (d, refl)
+
+List-cases : (l : List ℕ) → (l ≡ []) ⊎ ((r : ℕ) × (rs : List ℕ) × (l ≡ r ∷ rs))
+List-cases [] = inl refl
+List-cases (r ∷ rs) = inr (r, rs, refl)
+
+pub Line-is : (join : ℕ → Option (ℕ × ℕ)) (b : ℕ) (x : Inst)
+    → (is_line join b (plain x) ≡ [])
+      ⊎ ((d : ℕ) × (is_line join b (plain x) ≡ is d x ∷ [])
+          × (pure_out x ≡ some d)
+          × (join d ≡ none)
+          × (start_of join b (plain x) ≡ []))
+Line-is join b x = elim (opt_cases (pure_out x)) [
+  | inl n ↦ inl (rw (is_line, n) refl)
+  | inr w ↦
+      let (d, p) = w in
+      elim (Option-pair (join d)) [
+        | inr s ↦ inl (rw (is_line, p, s.1) refl)
+        | inl free ↦ elim (List-cases (start_of join b (plain x))) [
+          | inl none_start ↦ inr (d, rw (is_line, p, free, none_start) refl, p, free, none_start)
+          | inr u ↦ let (r, rs, at) = u in inl (rw (is_line, p, free, at) refl)
+        ]
+      ]
+]
+
+pub Pure-of : (x : Inst) (d : ℕ) → pure_out x ≡ some d → Pure x × Computes x × (output x ≡ some d)
+Pure-of Inst.Nop d e = absurd (none-ne-some d e)
+Pure-of (Inst.Move v₁ v₂) d e = (tt, tt, e)
+Pure-of (Inst.Bin v₁ v₂ v₃ v₄ v₅) d e = (tt, tt, e)
+Pure-of (Inst.Div v₁ v₂ v₃ v₄ v₅) d e = (tt, tt, e)
+Pure-of (Inst.Un v₁ v₂ v₃ v₄) d e = (tt, tt, e)
+Pure-of (Inst.Zext v₁ v₂ v₃) d e = (tt, tt, e)
+Pure-of (Inst.Sext v₁ v₂ v₃ v₄) d e = (tt, tt, e)
+Pure-of (Inst.AssumeFits v₁ v₂ v₃) d e = (tt, tt, e)
+Pure-of (Inst.AssumeIs v₂ v₃ v₁) d e = (tt, tt, e)
+Pure-of (Inst.Set v₁ v₂) d e = (tt, tt, e)
+Pure-of (Inst.Select v₁ v₂ v₃ v₄) d e = (tt, tt, e)
+Pure-of (Inst.Lea v₁ v₂) d e = (tt, tt, e)
+Pure-of (Inst.Load v₁ v₂ v₃) d e = absurd (none-ne-some d e)
+Pure-of (Inst.Store v₁ v₂ v₃) d e = absurd (none-ne-some d e)
+Pure-of (Inst.Copy v₁ v₂ v₃ v₄) d e = absurd (none-ne-some d e)
+Pure-of (Inst.Bulk v₁ v₂ v₃ v₄) d e = absurd (none-ne-some d e)
+Pure-of (Inst.FloatBin v₁ v₂ v₃ v₄ v₅) d e = (tt, tt, e)
+Pure-of (Inst.Three v₁ v₃ v₄ v₅ v₂) d e = (tt, tt, e)
+Pure-of (Inst.Block v₁ hi v₃ v₄ v₅ v₂) d e = (tt, tt, e)
+Pure-of (Inst.Lanes v₁ v₂ v₃ v₄ v₅) d e = (tt, tt, e)
+Pure-of (Inst.Address v₃ v₂) d e = (tt, tt, e)
+Pure-of (Inst.FloatNeg v₁ v₂ v₃) d e = (tt, tt, e)
+Pure-of (Inst.IntToFloat v₁ v₂ v₃ v₄) d e = (tt, tt, e)
+Pure-of (Inst.FloatToInt v₁ v₂ v₃ v₄) d e = (tt, tt, e)
+Pure-of (Inst.FloatToFloat v₁ v₂ v₃) d e = (tt, tt, e)
+Pure-of (Inst.Call v₁ v₂ v₃) d e = absurd (none-ne-some d e)
+Pure-of (Inst.Havoc v₁) d e = absurd (none-ne-some d e)
+
+-- a line that computes its word, and tells it
+pub Rule-told : (x : Inst) (d : ℕ)
+    → pure_out x ≡ some d
+    → All (NotIn d) (inputs x)
+    → Rule (sames (regs_of_all (inputs x))) x [ plain x ] [ same_fact d, is d x ]
+Rule-told x d e free =
+    let (pure, computes, out) = Pure-of x d e in
+    named_Rule (sames (regs_of_all (inputs x))) [ is d x ] x x [ plain x ]
+      (Operand.Reg record { id = d }) d computes out refl (Passes-kept (inputs x)) (tt, tt)
+      (value_made (sames (regs_of_all (inputs x))) record { id = d } x x pure out refl
+        (λ area ρ ρ' ε m under. refl) free)
+
+pub plus_nil : {A : Type 0} (l : List A) → l ++ [] ≡ l
+plus_nil [] = refl
+plus_nil (x ∷ xs) = ap (λ (t : List _). x ∷ t) (plus_nil xs)
+
+-- a start move, as the list of what starts a block has it
+start_Move : (G : Graph) (join : ℕ → Option (ℕ × ℕ)) (b r : ℕ) (d s : Reg)
+    → r ∈ start_of join b (plain (Inst.Move d (Operand.Reg s)))
+    → StartsFrom G join b (plain (Inst.Move d (Operand.Reg s))) r
+start_Move G join b r d s m = elim (Option-pair (join s.id)) [
+  | inl n ↦ absurd (Memᴰ.not-nil (rw (start_of, n) at m))
+  | inr w ↦
+      let (a, has) = w in
+      elim (Bool-cases (eqb a.0 b)) [
+        | inl t₁ ↦ elim (Bool-cases (eqb a.1 d.id)) [
+          | inl t₂ ↦
+              let one : r ≡ s.id = only_one r s.id (rw (start_of, has, t₁, t₂) at m) in
+              let first : a.0 ≡ b = eq_of_Passes-eqb a.0 b (rw t₁ tt) in
+              let second : a.1 ≡ d.id = eq_of_Passes-eqb a.1 d.id (rw t₂ tt) in
+              (d, s, refl, sym one, rw (one, has, first, second) refl)
+          | inr f₂ ↦ absurd (Memᴰ.not-nil (rw (start_of, has, t₁, f₂) at m))
+        ]
+        | inr f₁ ↦ absurd (Memᴰ.not-nil (rw (start_of, has, f₁) at m))
+      ]
+]
+
+pub start_of_lem : (G : Graph) (join : ℕ → Option (ℕ × ℕ)) (b r : ℕ) (y : Line)
+    → r ∈ start_of join b y
+    → StartsFrom G join b y r
+start_of_lem G join b r (plain (Inst.Move d (Operand.Reg s))) m = start_Move G join b r d s m
+start_of_lem G join b r (plain (Inst.Move d (Operand.Imm n))) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain Inst.Nop) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Bin v₁ v₂ v₃ v₄ v₅)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Div v₁ v₂ v₃ v₄ v₅)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Un v₁ v₂ v₃ v₄)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Zext v₁ v₂ v₃)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Sext v₁ v₂ v₃ v₄)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.AssumeFits v₁ v₂ v₃)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.AssumeIs v₂ v₃ v₁)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Set v₁ v₂)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Select v₁ v₂ v₃ v₄)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Lea v₁ v₂)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Load v₁ v₂ v₃)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Store v₁ v₂ v₃)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Copy v₁ v₂ v₃ v₄)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Bulk v₁ v₂ v₃ v₄)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.FloatBin v₁ v₂ v₃ v₄ v₅)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Three v₁ v₃ v₄ v₅ v₂)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Block v₁ hi v₃ v₄ v₅ v₂)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Lanes v₁ v₂ v₃ v₄ v₅)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Address v₃ v₂)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.FloatNeg v₁ v₂ v₃)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.IntToFloat v₁ v₂ v₃ v₄)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.FloatToInt v₁ v₂ v₃ v₄)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.FloatToFloat v₁ v₂ v₃)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Call v₁ v₂ v₃)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (plain (Inst.Havoc v₁)) m = absurd (Memᴰ.not-nil m)
+start_of_lem G join b r (call g args results) m = absurd (Memᴰ.not-nil m)
+
+pub in_start : (G : Graph) (join : ℕ → Option (ℕ × ℕ)) (b r : ℕ) (y : Line)
+    → StartsFrom G join b y r
+    → r ∈ start_of join b y
+in_start G join b r y st =
+    let (d, s, is_y, is_r, has) = st in
+    let has₂ : join s.id ≡ some (b, d.id) = rw is_r has in
+    rw (is_y, start_of, has₂, true_of_Passes (eqb b b) (Passes-eqb_self b),
+        true_of_Passes (eqb d.id d.id) (Passes-eqb_self d.id))
+      (Memᴰ.head (sym is_r))
+
+pub in_opens : (G : Graph) (join : ℕ → Option (ℕ × ℕ)) (b r i : ℕ) (ls : List Line) (y : Line)
+    → get_elem? ls i ≡ some y
+    → StartsFrom G join b y r
+    → r ∈ opens_of join b ls
+in_opens G join b r i [] y e st = absurd (none-ne-some y e)
+in_opens G join b r zero (l ∷ ls) y e st =
+    in_left (start_of join b l) (opens_of join b ls) r
+      (rw (some-injective l y e) (in_start G join b r y st))
+in_opens G join b r (suc i) (l ∷ ls) y e st =
+    in_right (start_of join b l) (opens_of join b ls) r (in_opens G join b r i ls y e st)
+
+pub opens_row : (G : Graph) (join : ℕ → Option (ℕ × ℕ)) (b r : ℕ) (ls : List Line)
+    → r ∈ opens_of join b ls
+    → (i : ℕ) × (y : Line) × (get_elem? ls i ≡ some y) × StartsFrom G join b y r
+opens_row G join b r [] m = absurd (Memᴰ.not-nil m)
+opens_row G join b r (l ∷ ls) m = elim (in_either (start_of join b l) (opens_of join b ls) r m) [
+  | inl k ↦ (0, l, refl, start_of_lem G join b r l k)
+  | inr k ↦ let (i, y, e, st) = opens_row G join b r ls k in (suc i, y, e, st)
+]

@@ -1,0 +1,842 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The laws of `ownership/src/Values.antt`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, number_bytes, overwrite
+from RattleLanguage.Layout use
+    Layout, capped_layout, has_overlaid_fields, layout_of, layout_within, shape_by, shape_of
+from RattleLanguage.Layout.Scalars use
+    bool_layout, int_layout, pointer_layout, restricted, unit_layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, encode_fields, encode_variant, field_range,
+    is_number, overlaid_layout, tag_of_variant, with_tag
+from RattleLanguage.Options use bind, is_some, only_if, repeat, traverse
+from RattleLanguage.Proofs.Layout use both_true, layout_sound
+from RattleLanguage.Proofs.Options use all_at, bind_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+from RattleLanguage.Syntax use IntTy, TypeDefinition
+from RattleLanguage.Target use address_space, word_bytes
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, compare_concrete, concrete_type, from_args,
+    instance_of, instantiate, same_type, simd_of, variants_of
+from RattleLanguage.Value use
+    Pointer, Value, Values, aggregate, bool, eqb_IntTy, fits, int, next_value, no_provenance,
+    no_values, ptr, to_bits, uninit, unit, width
+from RattleOwnership.Place.Alignments use IsAlignment
+pub from RattleOwnership.Values use Splits
+from RattleOwnership.Values use
+    AreBytes, FieldValues, HasLayout, HasType, HasVariants, IsPlace, IsValidTarget, IsVariant,
+    bool_type, field_pointer, fields_for, hides_niche, int_type, layout_for, layout_if_any,
+    non_null_type, offset_in, or_else, raw_pointer_type, shape_for, type_align, type_size,
+    unit_type, valid_range
+from RattleSep.Places.Aggregates use
+    Fits, HasFields, HaveValues, IsLayout, WellShaped, if_some, size_limit
+pub from RattleSep.Places.Aggregates use word_facts
+from RattleSep.Places.Alignments use less_aligned
+from RattleSep.Places.Layouts use
+    composed, fields_have_values, gives_within, has_fields, hiding, if_composite, if_instance,
+    well_shaped
+from RattleSep.Places.Shapes use
+    GivesBytes, IfAny, IsFieldOf, Matches, NicheAligned, PacksSuit, Regular, VariantMatches,
+    capped_decode, capped_encode, capped_niche, capped_size, if_bound, if_found, if_only,
+    no_niche_aligned
+from RattleSep.Places.Variants use Lawful, deeper, layout_lawful, pack_of
+from RattleSep.Typing use HaveTypes, field_values
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub same_type_itself : (c : Concrete) → same_type c c ≡ true
+same_type_itself c =
+    elim (compare_concrete c c)
+      as (λ d. ◌≡◌ {A = Bool} (elim d [ yes _ ↦ true | no _ ↦ false ]) true) [
+        | yes _ ↦ refl
+        | no differs ↦ absurd (differs refl)
+      ]
+
+pub same_type_equal : (a b : Concrete) → same_type a b ≡ true → a ≡ b
+same_type_equal a b =
+    elim (compare_concrete a b)
+      as (λ d. ◌≡◌ {A = Bool} (elim d [ yes _ ↦ true | no _ ↦ false ]) true → a ≡ b) [
+        | yes e ↦ λ _. e
+        | no _ ↦ λ clash. absurd cc
+      ]
+
+found_some : {A : Type 0} (o : Option A) → is_some o ≡ true → (a : A) × (o ≡ some a)
+found_some (some a) _ = (a, refl)
+found_some none h = absurd cc
+
+same_int_type : (ty : IntTy) → eqb_IntTy ty ty ≡ true
+same_int_type IntTy.u8 = refl
+same_int_type _ = refl
+
+pub matched_field : (f : Concrete → Option Layout) (pack : Option ℕ) (types : List Concrete)
+    (fields : List Field) (index : ℕ) (c : Concrete)
+    → Matches f pack types fields
+    → get_elem? types index ≡ some c
+    → (field : Field) × (get_elem? fields index ≡ some field)
+      × IsFieldOf f pack c field.layout
+      × (field.offset ≡ offset_in fields index)
+matched_field f _ [] _ _ _ _ e = absurd cc
+matched_field f _ (_ ∷ _) [] _ _ h _ = absurd h
+matched_field f pack (head ∷ _) (field ∷ _) zero c h e =
+    let same = some-injective head c e in
+    (field, refl, (h.0.0, ap f (sym same) ∙ h.0.1, h.0.2), refl)
+matched_field f pack (_ ∷ types) (_ ∷ fields) (suc index) c h e =
+    matched_field f pack types fields index c h.1 e
+
+mod _ ⦃D : Declarations⦄ where
+  -- ---- Layouts
+
+  pub layout_is :
+      (c : Concrete) (layout : Layout) → layout_of D c ≡ some layout → layout_for c ≡ layout
+  unfolding layout_for layout_if_any
+  layout_is c layout e = ap (or_else unit_layout) e
+
+  pub no_layout_size : (c : Concrete) → layout_of D c ≡ none → type_size c ≡ 0
+  unfolding layout_for layout_if_any
+  no_layout_size c e = λ i. (or_else unit_layout (e i)).size
+
+  pub has_layout_if : (c : Concrete) (layout : Layout) → layout_of D c ≡ some layout → HasLayout c
+  unfolding layout_if_any
+  has_layout_if c layout e = record { found = e ∙ ap some (sym (layout_is c layout e)) }
+
+  pub layout_found : {c : Concrete} → HasLayout c → layout_of D c ≡ some (layout_for c)
+  unfolding layout_if_any
+  layout_found h = h.found
+
+  pub lawful_for : {c : Concrete} → HasLayout c → Lawful (layout_for c)
+  lawful_for {c} h = layout_lawful c _ (layout_found h)
+
+  pub is_layout_for : {c : Concrete} → HasLayout c → IsLayout (layout_for c)
+  is_layout_for {c} h =
+      (gives_within (suc D.limits.max_type_depth)).layout c (layout_for c) (layout_found h)
+
+  pub regular_for : {c : Concrete} → HasLayout c → Regular (layout_for c)
+  regular_for h = (is_layout_for h).regular
+
+  pub size_fits : {c : Concrete} → HasLayout c → type_size c < address_space D.target / 2
+  size_fits h = omega only ((is_layout_for h).small, (word_facts D.target).1)
+
+  pub align_fits : {c : Concrete}
+      → IsValidTarget D.target
+      → HasLayout c
+      → type_align c < address_space D.target / 2
+  align_fits valid h = ((is_layout_for h).modest valid).1
+
+  pub alignment_of :
+      {c : Concrete} → IsValidTarget D.target → HasLayout c → IsAlignment (type_align c)
+  alignment_of valid h = ((is_layout_for h).modest valid).0
+
+  -- A vector can need any alignment, so generic code has to compare its type's with what it has.
+  pub aligned_enough : {c : Concrete} {most : ℕ}
+      → IsValidTarget D.target
+      → (address : ℕ) → HasLayout c
+      → IsAlignment most
+      → type_align c ≤ most
+      → address % most ≡ 0
+      → address % type_align c ≡ 0
+  aligned_enough valid address h = less_aligned address (alignment_of valid h)
+
+  -- ---- Values
+
+  -- This is the test that the semantics makes.
+  abbrev pub checks_as : Concrete → Value → Bool
+  checks_as c v = is_some (bind (layout_of D c) λ layout. layout.encode 0 v)
+
+  pub encoded_by : (c : Concrete) (layout : Layout) (v : Value) (b : Bytes)
+      → layout_of D c ≡ some layout
+      → layout.encode 0 v ≡ some b
+      → HasType c v
+  encoded_by c layout v b e encodes = record {
+    has_layout = has_layout_if c layout e;
+    bytes = b;
+    encodes = ap (λ (l : Layout). l.encode 0 v) (layout_is c layout e) ∙ encodes;
+  }
+
+  pub has_type_if : (c : Concrete) (v : Value) → checks_as c v ≡ true → HasType c v
+  has_type_if c v h =
+      let (b, e) = found_some (bind (layout_of D c) λ layout. layout.encode 0 v) h in
+      let (layout, found, encodes) = bind_found (layout_of D c) (λ (l : Layout). l.encode 0 v) e in
+      encoded_by c layout v b found encodes
+
+  pub type_checks : {c : Concrete} {v : Value} → HasType c v → checks_as c v ≡ true
+  type_checks {v} h =
+      ap (λ o. is_some (bind o λ (l : Layout). l.encode 0 v)) (layout_found h.has_layout)
+      ∙ ap is_some h.encodes
+
+  pub stored_decodes :
+      {c : Concrete} {v : Value} (h : HasType c v) → (layout_for c).decode h.bytes ≡ some v
+  stored_decodes {c} {v} h =
+      ((layout_sound D c _ (layout_found h.has_layout)).round_trip v 0 h.bytes h.bytes h.encodes
+        λ _ _. refl).0
+
+  -- What a store writes, whichever bits the value's NaNs get.
+  pub record Stored (c : Concrete) (v : Value) (nans : ℕ) : Type 0 where
+    pub bytes : Bytes
+    pub encodes : (layout_for c).encode nans v ≡ some bytes
+    pub are_bytes : AreBytes bytes
+    pub decodes : (layout_for c).decode bytes ≡ some v
+
+  pub stored_with : {c : Concrete} {v : Value} (nans : ℕ) → HasType c v → Stored c v nans
+  stored_with {c} {v} nans h =
+      let (b, encodes, are_bytes) =
+        if_found (λ _. GivesBytes ((layout_for c).encode nans v)) h.encodes
+          ((regular_for h.has_layout).gives_bytes 0 nans v) in
+      record {
+        bytes = b;
+        encodes = encodes;
+        are_bytes = are_bytes;
+        decodes =
+            ((layout_sound D c _ (layout_found h.has_layout)).round_trip v nans b b encodes
+              λ _ _. refl).0;
+      }
+
+  pub typed_by : {c : Concrete} {v : Value} {bytes : Bytes} (nans : ℕ)
+      → HasLayout c
+      → (layout_for c).encode nans v ≡ some bytes
+      → HasType c v
+  typed_by {c} {v} nans h encodes =
+      let (b, at_zero, _) =
+        if_found (λ _. GivesBytes ((layout_for c).encode 0 v)) encodes
+          ((regular_for h).gives_bytes nans 0 v) in
+      record { has_layout = h; bytes = b; encodes = at_zero }
+
+  pub stored_are_bytes : {c : Concrete} {v : Value} (h : HasType c v) → AreBytes h.bytes
+  stored_are_bytes h =
+      let it = stored_with 0 h in
+      subst AreBytes (some-injective it.bytes h.bytes (sym it.encodes ∙ h.encodes)) it.are_bytes
+
+  encodes_as : {c : Concrete} {v : Value} (layout : Layout) (h : HasType c v)
+      → layout_of D c ≡ some layout
+      → layout.encode 0 v ≡ some h.bytes
+  encodes_as {c} {v} layout h e =
+      ap (λ (l : Layout). l.encode 0 v) (sym (layout_is c layout e)) ∙ h.encodes
+
+  pub unit_typed : HasType unit_type unit
+  unit_typed = encoded_by unit_type unit_layout unit _ refl refl
+
+  pub bool_typed : (b : Bool) → HasType bool_type (bool b)
+  bool_typed b = encoded_by bool_type (bool_layout D.target) (bool b) _ refl refl
+
+  pub int_typed : (ty : IntTy) (n : ℤ) → fits ty n ≡ true → HasType (int_type ty) (int ty n)
+  int_typed ty n h =
+      let b = number_bytes D.target.endianness (width ty / 8) (to_bits ty n) no_provenance in
+      encoded_by (int_type ty) (int_layout D.target ty) (int ty n) b refl
+        λ j. only_if (same_int_type ty j && h j) b
+
+  pub raw_pointer_typed :
+      (p : Pointer) → p.address < address_space D.target → HasType raw_pointer_type (ptr p)
+  raw_pointer_typed p h =
+      let b = number_bytes D.target.endianness (word_bytes D.target) p.address p.provenance in
+      let test : (leb 0 p.address && ltb p.address (address_space D.target)) ≡ true =
+        grind_qf only h in
+      encoded_by raw_pointer_type (pointer_layout D.target 0) (ptr p) b refl
+        (ap (λ t. only_if t b) test)
+
+  pub non_null_typed : (p : Pointer)
+      → 0 < p.address
+      → p.address < address_space D.target
+      → HasType non_null_type (ptr p)
+  non_null_typed p low high =
+      let b = number_bytes D.target.endianness (word_bytes D.target) p.address p.provenance in
+      let test : (leb 1 p.address && ltb p.address (address_space D.target)) ≡ true =
+        grind_qf only (low, high) in
+      encoded_by non_null_type (pointer_layout D.target 1) (ptr p) b refl
+        (ap (λ t. only_if t b) test)
+
+  pub place_non_null : {c : Concrete} {p : Pointer} → IsPlace c p → HasType non_null_type (ptr p)
+  place_non_null {p} h = non_null_typed p h.not_null (omega only h.in_space)
+
+  pub place_raw_pointer :
+      {c : Concrete} {p : Pointer} → IsPlace c p → HasType raw_pointer_type (ptr p)
+  place_raw_pointer {p} h = raw_pointer_typed p (omega only h.in_space)
+
+  pub is_unit : {v : Value} → HasType unit_type v → unit ≡ v
+  is_unit {v} h =
+      if_found (λ _. unit ≡ v) (encodes_as unit_layout h refl)
+        (elim v as (λ w. IfAny (λ _. ◌≡◌ {A = Value} unit w) (unit_layout.encode 0 w)) [
+          | unit ↦ refl
+          | _ ↦ tt
+        ])
+
+  pub is_bool : {v : Value} → HasType bool_type v → (b : Bool) × (bool b ≡ v)
+  is_bool {v} h =
+      let P = λ (w : Value) (_ : Bytes). (b : Bool) × ◌≡◌ {A = Value} (bool b) w in
+      if_found (P v) (encodes_as (bool_layout D.target) h refl)
+        (elim v as (λ w. IfAny (P w) ((bool_layout D.target).encode 0 w)) [
+          | bool b ↦ (b, refl)
+          | _ ↦ tt
+        ])
+
+  pub is_int : {ty : IntTy} {v : Value}
+      → HasType (int_type ty) v
+      → (n : ℤ) × (int ty n ≡ v) × (fits ty n ≡ true)
+  is_int {ty} {v} h =
+      let P =
+        λ (w : Value) (_ : Bytes). (n : ℤ) × ◌≡◌ {A = Value} (int ty n) w × (fits ty n ≡ true) in
+      if_found (P v) (encodes_as (int_layout D.target ty) h refl)
+        (elim v as (λ w. IfAny (P w) ((int_layout D.target ty).encode 0 w)) [
+          | int own n ↦
+              if_only (P (int own n)) (eqb_IntTy own ty && fits ty n)
+                (some
+                  (number_bytes D.target.endianness (width ty / 8) (to_bits ty n) no_provenance))
+                λ test.
+                  let (is_own, does_fit) = both_true D.target (eqb_IntTy own ty) (fits ty n) test in
+                  (n, ap (λ t. Value.int t n) (sym (eq_of_eqb_IntTy own ty is_own)), does_fit)
+          | _ ↦ tt
+        ])
+
+  abbrev IsPointer : (lowest : ℕ) → Value → Type 0
+  IsPointer lowest v =
+      (p : Pointer) × (ptr p ≡ v) × (lowest ≤ p.address) × (p.address < address_space D.target)
+
+  pointer_encodes : (lowest : ℕ) (v : Value)
+      → IfAny (λ _. IsPointer lowest v) ((pointer_layout D.target lowest).encode 0 v)
+  pointer_encodes lowest (ptr p) =
+      if_only (λ _. IsPointer lowest (ptr p))
+        (leb lowest p.address && ltb p.address (address_space D.target))
+        (some (number_bytes D.target.endianness (word_bytes D.target) p.address p.provenance))
+        λ test. (p, refl, grind_qf only test, grind_qf only test)
+  pointer_encodes _ _ = tt
+
+  pub is_raw_pointer : {v : Value}
+      → HasType raw_pointer_type v
+      → (p : Pointer) × (ptr p ≡ v) × (p.address < address_space D.target)
+  is_raw_pointer {v} h =
+      let it =
+        if_found (λ _. IsPointer 0 v) (encodes_as (pointer_layout D.target 0) h refl)
+          (pointer_encodes 0 v) in
+      (it.0, it.1, it.3)
+
+  pub is_non_null : {v : Value}
+      → HasType non_null_type v
+      → (p : Pointer) × (ptr p ≡ v) × (0 < p.address) × (p.address < address_space D.target)
+  is_non_null {v} h =
+      if_found (λ _. IsPointer 1 v) (encodes_as (pointer_layout D.target 1) h refl)
+        (pointer_encodes 1 v)
+
+  -- ---- Structs, enums and arrays
+
+  -- A type with a range of valid values isn't made of just any fields.
+  abbrev pub if_unrestricted : {A : Type 0} → Option (ℕ × ℕ) → Option A → Option A
+  if_unrestricted none o = o
+  if_unrestricted (some _) _ = none
+
+  was_unrestricted : {A : Type 0} {a : A} (valid : Option (ℕ × ℕ)) (o : Option A)
+      → if_unrestricted valid o ≡ some a
+      → (valid ≡ none) × (o ≡ some a)
+  was_unrestricted none _ e = (refl, e)
+  was_unrestricted {a} (some _) _ e = absurd (std.Option.none-ne-some a e)
+
+  abbrev pub defined_variants : TypeDefinition → GenericArgs → Option (List (List Concrete))
+  defined_variants definition arguments =
+      bind (instantiate D definition.generics (from_args arguments))
+        λ environment. traverse (traverse (concrete_type D.target environment)) definition.variants
+
+  pub defined_as : {id : ℕ} {definition : TypeDefinition}
+      → D.types id ≡ some definition
+      → (arguments : GenericArgs)
+      → (hides_niche (instance_of id arguments) ≡ definition.hides_niche)
+        × (valid_range (instance_of id arguments) ≡ definition.repr.valid)
+  unfolding hides_niche valid_range
+  defined_as defined _ =
+      (ap
+          (λ (o : Option TypeDefinition). elim o as (λ _. Bool) [
+            | some d ↦ d.hides_niche
+            | none ↦ false
+          ])
+          defined,
+        ap
+          (λ (o : Option TypeDefinition). elim o as (λ _. Option (ℕ × ℕ)) [
+            | some d ↦ d.repr.valid
+            | none ↦ none
+          ])
+          defined)
+
+  -- The last argument is `refl`.
+  pub declared_variants : {id : ℕ} {definition : TypeDefinition} {variants : List (List Concrete)}
+      → D.types id ≡ some definition
+      → (arguments : GenericArgs)
+      → if_unrestricted definition.repr.valid (defined_variants definition arguments)
+        ≡ some variants
+      → HasVariants (instance_of id arguments) definition.hides_niche variants
+  declared_variants {definition} defined arguments e =
+      let (unrestricted, found) =
+        was_unrestricted definition.repr.valid (defined_variants definition arguments) e in
+      record {
+        variants_are =
+            ap (λ o. bind o λ (d : TypeDefinition). defined_variants d arguments) defined ∙ found;
+        hides_is = (defined_as defined arguments).0;
+        unrestricted = (defined_as defined arguments).1 ∙ unrestricted;
+      }
+
+  pub array_variants :
+      (c : Concrete) (count : ℕ) → HasVariants (array_of c count) false [ repeat count c ]
+  unfolding hides_niche valid_range
+  array_variants c count = record { variants_are = refl; hides_is = refl; unrestricted = refl }
+
+  -- The last argument is `refl`.
+  pub the_variant :
+      {c : Concrete} {hides : Bool} {variants : List (List Concrete)} {types : List Concrete}
+      → HasVariants c hides variants
+      → (k : ℕ) → get_elem? variants k ≡ some types
+      → IsVariant c hides k types
+  the_variant {variants} h k e = record { variants = variants; has_variants = h; found = e }
+
+  abbrev pub either : Concrete → Shape → Bool → Layout
+  either c shape overlays =
+      cond overlays (overlaid_layout D.target c shape) (aggregate_layout D.target c shape)
+
+  composed_size :
+      (c : Concrete) (shape : Shape) (overlays : Bool) → (either c shape overlays).size ≡ shape.size
+  composed_size _ _ false = refl
+  composed_size _ _ true = refl
+
+  composed_align : (c : Concrete) (shape : Shape) (overlays : Bool)
+      → (either c shape overlays).align ≡ shape.align
+  composed_align _ _ false = refl
+  composed_align _ _ true = refl
+
+  -- A union's layout refuses an aggregate value, which only its fields' places make.
+  aggregate_encoded : (c : Concrete) (shape : Shape) (overlays : Bool) (nans k : ℕ) (vs : Values)
+      (bytes : Bytes)
+      → (either c shape overlays).encode nans (aggregate c k vs) ≡ some bytes
+      → (aggregate_layout D.target c shape).encode nans (aggregate c k vs) ≡ some bytes
+  aggregate_encoded _ _ false _ _ _ _ e = e
+  aggregate_encoded _ _ true _ _ _ bytes e = absurd (std.Option.none-ne-some bytes e)
+
+  -- A union's layout decodes its bytes, never an aggregate value.
+  pub aggregate_decoded : (c : Concrete) (shape : Shape) (overlays : Bool) (b : Bytes)
+      (own : Concrete) (k : ℕ) (vs : Values)
+      → (either c shape overlays).decode b ≡ some (aggregate own k vs)
+      → (aggregate_layout D.target c shape).decode b ≡ some (aggregate own k vs)
+  aggregate_decoded _ _ false _ _ _ _ e = e
+  aggregate_decoded _ _ true _ _ _ _ e = absurd (cc only e)
+
+  -- A type's layout is its shape's, or a `maybe_uninit` of that for a union. Its fields have their
+  -- types' layouts, but for any packing.
+  pub record Structure (c : Concrete) (hides : Bool) (variants : List (List Concrete))
+      (shape : Shape) : Type 0 where
+    pub has_shape : shape_of D c ≡ some shape
+    pub has : HasFields shape
+    pub shaped : WellShaped (has_overlaid_fields D c) shape
+    pub is : hiding hides (composed c shape) ≡ layout_for c
+    pub sized : shape.size ≡ type_size c
+    pub aligned : shape.align ≡ type_align c
+    pub tag_aligned : PacksSuit → NicheAligned (type_align c) shape.tag
+    pub matches : (k : ℕ)
+        → VariantMatches (layout_of D) (pack_of c) (get_elem? variants k)
+            (get_elem? shape.variants k)
+
+  -- What isn't a union has its shape's own layout.
+  pub flat_is : {c : Concrete} {hides : Bool} {variants : List (List Concrete)} {shape : Shape}
+      → Structure c hides variants shape
+      → has_overlaid_fields D c ≡ false
+      → hiding hides (aggregate_layout D.target c shape) ≡ layout_for c
+  flat_is {c} {hides} {shape = shape} structure flat =
+      ap (λ b. hiding hides (either c shape b)) (sym flat) ∙ structure.is
+
+  pub shape_is : (c : Concrete) (shape : Shape) → shape_of D c ≡ some shape → shape_for c ≡ shape
+  unfolding shape_for
+  shape_is c shape e = ap (or_else (record (array_shape unit_layout 0) { variants = [] })) e
+
+  still_matches : (depth : ℕ) (pack : Option ℕ) (types : List Concrete) (fields : List Field)
+      → Matches (layout_within D depth) pack types fields
+      → Matches (layout_within D (suc depth)) pack types fields
+  still_matches _ _ [] [] _ = tt
+  still_matches depth pack (c ∷ types) (field ∷ fields) m =
+      ((m.0.0, deeper depth c m.0.0 m.0.1, m.0.2), still_matches depth pack types fields m.1)
+  still_matches _ _ _ _ m = m
+
+  variant_still_matches : (depth : ℕ) (pack : Option ℕ) (types : Option (List Concrete))
+      (fields : Option (List Field))
+      → VariantMatches (layout_within D depth) pack types fields
+      → VariantMatches (layout_within D (suc depth)) pack types fields
+  variant_still_matches depth pack (some types) (some fields) m =
+      still_matches depth pack types fields m
+  variant_still_matches _ _ none none _ = tt
+  variant_still_matches _ _ _ _ m = m
+
+  abbrev IsPlain : (depth : ℕ) → Concrete → Layout → Type 0
+  IsPlain depth c layout =
+      (shape : Shape) × (shape_by D (layout_within D depth) c ≡ some shape)
+      × (shape.size ≤ size_limit)
+      × (hiding (hides_niche c) (composed c shape) ≡ layout)
+
+  is_plain : (depth : ℕ) (c : Concrete)
+      → is_some (variants_of D c) ≡ true
+      → valid_range c ≡ none
+      → IfAny (IsPlain depth c) (layout_within D (suc depth) c)
+  unfolding hides_niche
+  is_plain depth (array_of element count) _ _ =
+      if_composite _ (gives_within depth) (IsPlain depth (array_of element count))
+        (array_of element count) λ shape e small. (shape, e, small, refl)
+  is_plain depth (simd_of lane count) _ _ =
+      if_composite _ (gives_within depth) (IsPlain depth (simd_of lane count)) (simd_of lane count)
+        λ shape e small. (shape, e, small, refl)
+  is_plain depth (instance_of id arguments) _ unrestricted =
+      let c = instance_of id arguments in
+      if_instance (IsPlain depth c) depth (gives_within depth) id arguments
+        λ _ shape defined e small.
+          let (hides, valid) = defined_as defined arguments in
+          (shape, e, small,
+            λ j. hiding (hides j) (
+              restricted D.target ((sym unrestricted ∙ valid) j) (composed c shape)))
+  is_plain _ _ h _ = absurd cc
+
+  pub structure_of : {c : Concrete} {hides : Bool} {variants : List (List Concrete)}
+      → HasLayout c
+      → HasVariants c hides variants
+      → Structure c hides variants (shape_for c)
+  structure_of {c} {hides} {variants} h declared =
+      let f = layout_within D D.limits.max_type_depth in
+      let gives = gives_within D.limits.max_type_depth in
+      let (shape, has_shape, small, is) =
+        if_found (IsPlain D.limits.max_type_depth c) (layout_found h) (
+          is_plain D.limits.max_type_depth c (ap is_some declared.variants_are)
+            declared.unrestricted) in
+      let (shaped, matches) = well_shaped f gives c shape has_shape small in
+      let overlays = has_overlaid_fields D c in
+      let aligned : shape.align ≡ type_align c =
+        sym (composed_align c shape overlays) ∙ ap (λ (l : Layout). l.align) is in
+      subst (Structure c hides variants) (sym (shape_is c shape has_shape)) (record {
+        has_shape = has_shape;
+        has = has_fields f gives c shape has_shape;
+        shaped = shaped;
+        is = ap (λ b. hiding b (composed c shape)) (sym declared.hides_is) ∙ is;
+        sized = sym (composed_size c shape overlays) ∙ ap (λ (l : Layout). l.size) is;
+        aligned = aligned;
+        tag_aligned = λ packs.
+            subst (λ (n : ℕ). NicheAligned n shape.tag) aligned
+              (elim shaped.tag_is [
+                | inl same ↦ subst (NicheAligned shape.align) (sym same) (shaped.suitable.0 packs)
+                | inr empty ↦
+                    subst (NicheAligned shape.align) (sym empty.0) (no_niche_aligned shape.align)
+              ]);
+        matches = λ k.
+            variant_still_matches D.limits.max_type_depth (pack_of c) (get_elem? variants k)
+              (get_elem? shape.variants k)
+              (if_found
+                (λ types.
+                  (i : ℕ)
+                  → VariantMatches f (pack_of c) (get_elem? types i) (get_elem? shape.variants i))
+                declared.variants_are matches k);
+      })
+
+  -- A field's layout is its type's, but for the alignment that packing may lower.
+  pub record AsField (pack : Option ℕ) (T : Concrete) (layout : Layout) : Type 0 where
+    pub has_layout : HasLayout T
+    pub found : layout_of D T ≡ some (layout_for T)
+    pub capped : capped_layout pack (layout_for T) ≡ layout
+    pub sized : layout.size ≡ type_size T
+    pub encodes : layout.encode ≡ (layout_for T).encode
+    pub decodes : layout.decode ≡ (layout_for T).decode
+    pub niche : layout.niche ≡ (layout_for T).niche
+
+  pub as_field : {pack : Option ℕ} {T : Concrete} {layout : Layout}
+      → IsFieldOf (layout_of D) pack T layout
+      → AsField pack T layout
+  as_field {pack} {T} {layout} m =
+      let is = layout_is T m.0 m.1 in
+      let capped_own : capped_layout pack (layout_for T) ≡ layout =
+        ap (capped_layout pack) is ∙ m.2 in
+      record {
+        has_layout = has_layout_if T m.0 m.1;
+        found = m.1 ∙ ap some (sym is);
+        capped = capped_own;
+        sized =
+            ap (λ (l : Layout). l.size) (sym capped_own) ∙ capped_size pack (layout_for T);
+        encodes =
+            ap (λ (l : Layout). l.encode) (sym capped_own) ∙ capped_encode pack (layout_for T);
+        decodes =
+            ap (λ (l : Layout). l.decode) (sym capped_own) ∙ capped_decode pack (layout_for T);
+        niche = ap (λ (l : Layout). l.niche) (sym capped_own) ∙ capped_niche pack (layout_for T);
+      }
+
+  mod _ {c : Concrete} {hides : Bool} {k : ℕ} {types : List Concrete} (h : HasLayout c)
+      (variant : IsVariant c hides k types) where
+    pub variant_fields :
+        (get_elem? (shape_for c).variants k ≡ some (fields_for c k))
+        × Matches (layout_of D) (pack_of c) types (fields_for c k)
+    variant_fields = by_fields (get_elem? (shape_for c).variants k) (
+        subst
+          (λ o. VariantMatches (layout_of D) (pack_of c) o (get_elem? (shape_for c).variants k))
+          variant.found ((structure_of h variant.has_variants).matches k))
+      where
+        by_fields : (o : Option (List Field))
+            → VariantMatches (layout_of D) (pack_of c) (some types) o
+            → (o ≡ some (or_else [] o)) × Matches (layout_of D) (pack_of c) types (or_else [] o)
+        by_fields (some fields) m = (refl, m)
+        by_fields none m = absurd m
+
+    -- What the semantics finds when it names a field. A packed type's field keeps its type's
+    -- layout but for a lower alignment.
+    pub field_found : (index : ℕ) (T : Concrete)
+        → get_elem? types index ≡ some T
+        → (field : Field) × (get_elem? (fields_for c k) index ≡ some field)
+          × AsField (pack_of c) T field.layout
+          × (field.offset ≡ offset_in (fields_for c k) index)
+    field_found index T e =
+        let (field, is_field, laid_out, offset) =
+          matched_field (layout_of D) (pack_of c) types (fields_for c k) index T variant_fields.1
+            e in
+        (field, is_field, as_field laid_out, offset)
+
+    pub field_has_layout : {T : Concrete} (index : ℕ) → get_elem? types index ≡ some T → HasLayout T
+    field_has_layout {T} index e = (field_found index T e).2.has_layout
+
+    pub field_fits : (index : ℕ) (field : Field)
+        → get_elem? (fields_for c k) index ≡ some field
+        → Fits (type_size c) (type_align c) field
+    field_fits index field e =
+        let structure = structure_of h variant.has_variants in
+        subst (λ (size : ℕ). Fits size (type_align c) field) structure.sized
+          (subst (λ (align : ℕ). Fits (shape_for c).size align field) structure.aligned
+            (all_at (Fits (shape_for c).size (shape_for c).align) (fields_for c k) index field
+              (structure.shaped.fits k _ variant_fields.0) e))
+
+    pub field_inside : {T : Concrete} (index : ℕ)
+        → get_elem? types index ≡ some T
+        → offset_in (fields_for c k) index + type_size T ≤ type_size c
+    field_inside {T} index e =
+        let (field, is_field, laid_out, offset) = field_found index T e in
+        omega only ((field_fits index field is_field).0, offset, laid_out.sized)
+
+  -- A packed type's field may lie at any address, so its place is reached as an unaligned one.
+  pub field_place : {c T : Concrete} {hides : Bool} {k : ℕ} {types : List Concrete} {p : Pointer}
+      → IsPlace c p
+      → IsVariant c hides k types
+      → pack_of c ≡ none
+      → (index : ℕ) → get_elem? types index ≡ some T
+      → IsPlace T (field_pointer c k index p)
+  unfolding field_pointer
+  field_place {c} {T} {k} {p} place variant unpacked index e =
+      let h = place.has_layout in
+      let (field, is_field, laid_out, offset) = field_found h variant index T e in
+      let layout : layout_for T ≡ field.layout =
+        ap (λ (pack : Option ℕ). capped_layout pack (layout_for T)) (sym unpacked)
+        ∙ laid_out.capped in
+      let moved : (p.address + offset_in (fields_for c k) index) % type_align T
+          ≡ (p.address + field.offset) % field.layout.align =
+        λ j. (p.address + sym offset j) % (layout j).align in
+      record {
+        has_layout = field_has_layout h variant index e;
+        valid_target = place.valid_target;
+        aligned =
+            moved
+            ∙ (field_fits h variant index field is_field).1 place.valid_target p.address
+                place.aligned;
+        not_null = omega only place.not_null;
+        in_space = omega only (place.in_space, field_inside h variant index e);
+      }
+
+  -- A field's part of the NaNs' bits, when those are all 0.
+  no_bits : (field : Field) (v : Value)
+      → field.layout.encode (0 / 256 ^ field.offset) v ≡ field.layout.encode 0 v
+  no_bits field v =
+      ap (λ nans. field.layout.encode nans v) (native.Nat.zero-div (256 ^ field.offset))
+
+  -- A field's encoding is its type's.
+  field_encodes : (pack : Option ℕ) (c : Concrete) (field : Field) (v : Value)
+      → IsFieldOf (layout_of D) pack c field.layout
+      → field.layout.encode (0 / 256 ^ field.offset) v ≡ (layout_for c).encode 0 v
+  field_encodes pack c field v m =
+      no_bits field v ∙ ap (λ (encode : ℕ → Value → Option Bytes). encode 0 v) (as_field m).encodes
+
+  fields_encode : (pack : Option ℕ) (types : List Concrete) (fields : List Field)
+      (values : FieldValues types)
+      → Matches (layout_of D) pack types fields
+      → HaveTypes types values
+      → (b : Bytes) × (encode_fields 0 fields (field_values types values) ≡ some b)
+  fields_encode _ [] [] _ _ _ = (λ _. uninit, refl)
+  fields_encode pack (c ∷ types) (field ∷ fields) values m typed =
+      let (rest, e) = fields_encode pack types fields values.1 m.1 typed.1 in
+      let head = field_encodes pack c field values.0 m.0 ∙ typed.0.encodes in
+      (overwrite (field_range field) typed.0.bytes rest,
+        λ j. bind (head j) λ a. bind (e j) λ b. some (overwrite (field_range field) a b))
+  fields_encode _ _ _ _ m _ = absurd m
+
+  is_tagged : (c : Concrete) (shape : Shape) (k : ℕ) (plain : Bytes) (tag : Option ℕ)
+      → (is_some tag ≡ true) ⊎ (shape.untagged ≡ some k)
+      → (b : Bytes) × (with_tag D.target c shape k plain tag ≡ some b)
+  is_tagged _ _ _ _ (some _) _ = (_, refl)
+  is_tagged _ _ _ _ none (inl h) = absurd cc
+  is_tagged _ shape k plain none (inr e) =
+      let is_it : is_number k shape.untagged ≡ true = rw e grind_qf in
+      (plain, ap (λ b. only_if b plain) is_it)
+
+  -- A union is made by writing a field's place, not from a value of its variant.
+  pub aggregate_typed : {c : Concrete} {hides : Bool} {k : ℕ} {types : List Concrete}
+      → HasLayout c
+      → IsVariant c hides k types
+      → has_overlaid_fields D c ≡ false
+      → (values : FieldValues types) → HaveTypes types values
+      → HasType c (aggregate c k (field_values types values))
+  aggregate_typed {c} {k} {types} h variant flat values typed =
+      let shape = shape_for c in
+      let vs = field_values types values in
+      let (found, m) = variant_fields h variant in
+      let (b, e) = fields_encode (pack_of c) types (fields_for c k) values m typed in
+      let tagged = λ (plain : Bytes). with_tag D.target c shape k plain (tag_of_variant shape k) in
+      let structure = structure_of h variant.has_variants in
+      let inhabited =
+        if_found (λ _. HaveValues (fields_for c k)) e
+          (fields_have_values 0 (fields_for c k) vs
+            (all_at _ shape.variants k (fields_for c k) structure.has.layouts found)) in
+      let (bytes, has_tag) =
+        is_tagged c shape k b (tag_of_variant shape k)
+          ((structure.shaped.writes k (fields_for c k) found inhabited).1 flat) in
+      record {
+        has_layout = h;
+        bytes = bytes;
+        encodes =
+            ap (λ (l : Layout). l.encode 0 (aggregate c k vs)) (sym (flat_is structure flat))
+            ∙ ap (λ t. cond t (encode_variant D.target c shape 0 k vs) none) (same_type_itself c)
+            ∙ ap (λ o. bind o λ fields. bind (encode_fields 0 fields vs) tagged) found
+            ∙ ap (λ o. bind o tagged) e
+            ∙ has_tag;
+      }
+
+  abbrev AreFields : List Concrete → Values → Type 0
+  AreFields types vs =
+      (values : FieldValues types) × (field_values types values ≡ vs) × HaveTypes types values
+
+  -- A field's encoding gives a value of its type.
+  field_typed : (pack : Option ℕ) (c : Concrete) (field : Field) (v : Value) (bytes : Bytes)
+      → IsFieldOf (layout_of D) pack c field.layout
+      → field.layout.encode (0 / 256 ^ field.offset) v ≡ some bytes
+      → HasType c v
+  field_typed pack c field v bytes m e =
+      let it = as_field m in
+      record {
+        has_layout = it.has_layout;
+        bytes = bytes;
+        encodes = sym (field_encodes pack c field v m) ∙ e;
+      }
+
+  encoded_fields : (pack : Option ℕ) (types : List Concrete) (fields : List Field) (vs : Values)
+      → Matches (layout_of D) pack types fields
+      → IfAny (λ _. AreFields types vs) (encode_fields 0 fields vs)
+  encoded_fields _ [] [] no_values _ = (tt, refl, tt)
+  encoded_fields _ [] [] (next_value _ _) _ = tt
+  encoded_fields _ (_ ∷ _) (_ ∷ _) no_values _ = tt
+  encoded_fields pack (c ∷ types) (field ∷ fields) (next_value v vs) m =
+      let P = λ (_ : Bytes). AreFields (c ∷ types) (next_value v vs) in
+      if_bound P (field.layout.encode (0 / 256 ^ field.offset) v) _ λ head e.
+        if_bound P (encode_fields 0 fields vs) (λ b. some (overwrite (field_range field) head b))
+          λ tail f.
+            let rest =
+              if_found (λ _. AreFields types vs) f (encoded_fields pack types fields vs m.1) in
+            ((v, rest.0), ap (next_value v) rest.1, (field_typed pack c field v head m.0 e, rest.2))
+  encoded_fields _ _ _ _ m = absurd m
+
+  -- A value of a struct, an enum or an array, taken apart.
+  pub record IsAggregateValue (c : Concrete) (variants : List (List Concrete)) (v : Value)
+      : Type 0 where
+    pub variant : ℕ
+    pub types : List Concrete
+    pub found : get_elem? variants variant ≡ some types
+    pub values : FieldValues types
+    pub is : aggregate c variant (field_values types values) ≡ v
+    pub typed : HaveTypes types values
+
+  -- A union's value is its bytes, so only another type's value is an aggregate.
+  pub is_aggregate : {c : Concrete} {hides : Bool} {variants : List (List Concrete)} {v : Value}
+      → HasVariants c hides variants
+      → has_overlaid_fields D c ≡ false
+      → HasType c v
+      → IsAggregateValue c variants v
+  is_aggregate {c} {hides} {variants} {v} declared flat h =
+      if_found (λ _. IsAggregateValue c variants v)
+        (ap (λ (l : Layout). l.encode 0 v) (flat_is structure flat) ∙ h.encodes) (of_value v)
+    where
+      structure : Structure c hides variants (shape_for c)
+      structure = structure_of h.has_layout declared
+
+      of_types :
+          (k : ℕ) (vs : Values) (fields : List Field) (b : Bytes) (o : Option (List Concrete))
+          → get_elem? variants k ≡ o
+          → VariantMatches (layout_of D) (pack_of c) o (some fields)
+          → encode_fields 0 fields vs ≡ some b
+          → IsAggregateValue c variants (aggregate c k vs)
+      of_types k vs fields b (some types) found m e =
+          let it =
+            if_found (λ _. AreFields types vs) e (encoded_fields (pack_of c) types fields vs m) in
+          record {
+            variant = k;
+            types = types;
+            found = found;
+            values = it.0;
+            is = ap (aggregate c k) it.1;
+            typed = it.2;
+          }
+      of_types _ _ _ _ none _ m _ = absurd m
+
+      of_value : (w : Value)
+          → IfAny
+              (λ _. IsAggregateValue c variants w)
+              ((aggregate_layout D.target c (shape_for c)).encode 0 w)
+      of_value (aggregate own k vs) =
+          let P = λ (_ : Bytes). IsAggregateValue c variants (aggregate own k vs) in
+          if_only P (same_type own c) (encode_variant D.target c (shape_for c) 0 k vs) λ is_own.
+            if_bound P (get_elem? (shape_for c).variants k) _ λ fields found.
+              if_bound P (encode_fields 0 fields vs)
+                (λ b. with_tag D.target c (shape_for c) k b (tag_of_variant (shape_for c) k))
+                λ b e.
+                  if_some P (with_tag D.target c (shape_for c) k b (tag_of_variant (shape_for c) k))
+                    λ _ _.
+                      subst (λ t. IsAggregateValue c variants (aggregate t k vs))
+                        (sym (same_type_equal own c is_own))
+                        (of_types k vs fields b (get_elem? variants k) refl
+                          (subst (VariantMatches (layout_of D) (pack_of c) (get_elem? variants k))
+                            found (structure.matches k))
+                          e)
+      of_value _ = tt
+
+  typed_fields : (pack : Option ℕ) (types : List Concrete) (fields : List Field)
+      (values : FieldValues types)
+      → Matches (layout_of D) pack types fields
+      → IfAny (λ _. HaveTypes types values) (encode_fields 0 fields (field_values types values))
+  typed_fields _ [] [] _ _ = tt
+  typed_fields pack (c ∷ types) (field ∷ fields) values m =
+      let P = λ (_ : Bytes). HaveTypes (c ∷ types) values in
+      if_bound P (field.layout.encode (0 / 256 ^ field.offset) values.0) _ λ head e.
+        if_bound P (encode_fields 0 fields (field_values types values.1))
+          (λ b. some (overwrite (field_range field) head b))
+          λ tail f. (field_typed pack c field values.0 head m.0 e,
+            if_found (λ _. HaveTypes types values.1) f
+              (typed_fields pack types fields values.1 m.1))
+  typed_fields _ _ _ _ m = absurd m
+
+  pub fields_typed : {c : Concrete} {hides : Bool} {k : ℕ} {types : List Concrete}
+      → IsVariant c hides k types
+      → (values : FieldValues types) → HasType c (aggregate c k (field_values types values))
+      → HaveTypes types values
+  fields_typed {c} {k} {types} variant values h =
+      let P = λ (_ : Bytes). HaveTypes types values in
+      let vs = field_values types values in
+      let (found, m) = variant_fields h.has_layout variant in
+      let shape = shape_for c in
+      if_found P
+        (aggregate_encoded c shape (has_overlaid_fields D c) 0 k vs h.bytes
+          (ap (λ (l : Layout). l.encode 0 (aggregate c k vs))
+              (structure_of h.has_layout variant.has_variants).is
+            ∙ h.encodes))
+        (if_only P (same_type c c) (encode_variant D.target c shape 0 k vs) λ _.
+          if_bound P (get_elem? shape.variants k) _ λ fields are.
+            if_bound P (encode_fields 0 fields vs)
+              (λ b. with_tag D.target c shape k b (tag_of_variant shape k))
+              λ b e.
+                if_some P (with_tag D.target c shape k b (tag_of_variant shape k))
+                  λ _ _. if_found P e (
+                    typed_fields (pack_of c) types fields values (
+                      subst (Matches (layout_of D) (pack_of c) types)
+                        (some-injective _ fields (sym found ∙ are)) m)))

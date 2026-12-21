@@ -1,0 +1,362 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The alignment and bytes of the layouts that have no fields. `Aggregates.antt` has the others.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Bytes use Bytes, Range, digits, from_list, in_range, number_bytes, overwrite
+from RattleLanguage.Floats use float_size, is_pattern, some_nan
+from RattleLanguage.Layout use capped_layout, shape_by
+from RattleLanguage.Layout.Scalars use
+    Layout, bool_layout, is_byte, maybe_uninit_layout, no_niche, pattern_bytes, pointer_layout,
+    scalar_layout
+from RattleLanguage.Layout.Shapes use Field, Shape, encode_fields, field_niche, field_range
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Proofs.Layout use both_true
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use IntTy, Ty, TypeDefinition
+from RattleLanguage.Target use
+    Endianness, PointerSize, big_endian, bits32, bits64, int_align, little_endian, word_bytes
+from RattleLanguage.Types use Concrete, Declarations, GenericArgs, instance_of, same_type
+from RattleLanguage.Value use
+    Byte, Provenance, Value, Values, any_bytes, bits_type, bool, eqb_Format, eqb_IntTy, fits, int,
+    next_value, no_provenance, no_values, ptr, to_bits, unit, width
+from RattleOwnership.Place.Alignments use IsAlignment
+from RattleOwnership.Values use AreBytes, IsValidTarget
+from RattleSep.Places.Alignments use
+    align_4, align_8, aligned_field, alignment_bounds, as_alignment, capped, int_alignment,
+    less_aligned
+pub from RattleSep.Places.Plans use IfAny, either_way, if_bound, if_found, if_only
+from RattleSep.Typing use tag_align
+from RattleSpecs.Runtime {0} use NoPacking
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Regular layouts
+
+abbrev pub GivesBytes : Option Bytes → Type 0
+GivesBytes found = (b : Bytes) × (found ≡ some b) × AreBytes b
+
+-- A value that has the first encoding has the second, which differs only in its NaNs' bits.
+abbrev pub AlsoGives : (first second : Option Bytes) → Type 0
+AlsoGives first second = IfAny (λ _. GivesBytes second) first
+
+pub when_both : (test : Bool) (first second : Option Bytes)
+    → (test ≡ true → AlsoGives first second)
+    → AlsoGives (cond test first none) (cond test second none)
+when_both true _ _ h = h refl
+when_both false _ _ _ = tt
+
+given_that : (test : Bool) (b : Bytes)
+    → (test ≡ true → AreBytes b)
+    → AlsoGives (only_if test b) (only_if test b)
+given_that test b h = when_both test (some b) (some b) λ passed. (b, refl, h passed)
+
+pub nan_is_pattern :
+    (format : Format) (choice : ℕ) → is_pattern format (some_nan format choice) ≡ true
+nan_is_pattern binary32 choice =
+    either_way (λ bits. is_pattern binary32 bits ≡ true) (nan_bits binary32 (choice % 256 ^ 4))
+      (choice % 256 ^ 4) _ (λ _. grind_qf) λ _. refl
+nan_is_pattern binary64 choice =
+    either_way (λ bits. is_pattern binary64 bits ≡ true) (nan_bits binary64 (choice % 256 ^ 8))
+      (choice % 256 ^ 8) _ (λ _. grind_qf) λ _. refl
+
+digits_give_bytes : (i n : ℕ) (origin : Provenance) → is_byte (digits n origin i) ≡ true
+digits_give_bytes zero n origin = grind_qf
+digits_give_bytes (suc i) n origin = digits_give_bytes i (n / 256) origin
+
+pub number_gives_bytes : (order : Endianness) (size n : ℕ) (origin : Provenance)
+    → AreBytes (number_bytes order size n origin)
+number_gives_bytes little_endian _ n origin i = digits_give_bytes i n origin
+number_gives_bytes big_endian size n origin i = digits_give_bytes (size - 1 - i) n origin
+
+mod _ ⦃D : Declarations⦄ where
+  pub word_alignment : IsAlignment (word_bytes D.target)
+  word_alignment =
+      elim D.target.pointer_size
+        as (λ (size : PointerSize).
+          IsAlignment (word_bytes (record D.target { pointer_size = size }))) [
+            | bits32 ↦ align_4
+            | bits64 ↦ align_8
+          ]
+
+  pub pointer_alignment : IsValidTarget D.target → IsAlignment D.target.pointer_align
+  pointer_alignment valid = as_alignment valid.pointer_align
+
+  pub any_tag_alignment :
+      (size : ℕ) → IsValidTarget D.target → IsAlignment size → IsAlignment (tag_align size)
+  any_tag_alignment size valid aligned =
+      let it = capped (capped aligned valid.int_max_align) valid.pointer_align in
+      subst IsAlignment (omega only (alignment_bounds it).0) it
+
+  -- These bytes can be read as a tag, in a place with this alignment.
+  abbrev pub NicheAligned : (align : ℕ) → Range → Type 0
+  NicheAligned align gap =
+      IsValidTarget D.target → (a : ℕ) → a % align ≡ 0 → (a + gap.start) % tag_align gap.size ≡ 0
+
+  small_niche_aligned : (align : ℕ) (gap : Range) → gap.size ≤ 1 → NicheAligned align gap
+  small_niche_aligned align gap small _ a _ =
+      let one : 1 ≡ tag_align gap.size = omega only small in
+      subst (λ n. (a + gap.start) % n ≡ 0) one omega
+
+  pub no_niche_aligned : (align : ℕ) → NicheAligned align no_niche.bytes
+  no_niche_aligned align = small_niche_aligned align no_niche.bytes omega
+
+  -- The rules may leave a packed type's niche where no aligned read reaches it. Reading a tag in a
+  -- niche assumes that no declared packed type does so, nor has a valid range, which the front end
+  -- has to check.
+  pub record PacksSuit : Type 0 where
+    pub fields_aligned :
+        (f : Concrete → Option Layout) (id : ℕ) (arguments : GenericArgs)
+        (definition : TypeDefinition) (most : ℕ) (shape : Shape)
+        → D.types id ≡ some definition
+        → definition.repr.pack ≡ some most
+        → shape_by D f (instance_of id arguments) ≡ some shape
+        → (k : ℕ) (fields : List Field) → get_elem? shape.variants k ≡ some fields
+        → All (λ (field : Field). NicheAligned shape.align (field_niche field).bytes) fields
+    pub unrestricted : (id : ℕ) (definition : TypeDefinition) (most : ℕ)
+        → D.types id ≡ some definition
+        → definition.repr.pack ≡ some most
+        → definition.repr.valid ≡ none
+
+  pub packs_suit : NoPacking D → PacksSuit
+  packs_suit plain = record {
+    fields_aligned = λ _ id _ d most _ found packed _ _ _ _.
+      absurd (none-ne-some most (sym (plain id d found) ∙ packed));
+    unrestricted = λ id d most found packed.
+      absurd (none-ne-some most (sym (plain id d found) ∙ packed));
+  }
+
+  pub record Regular (layout : Layout) : Type 0 where
+    pub size_aligned : IsValidTarget D.target → layout.size % layout.align ≡ 0
+    pub niche_aligned : PacksSuit → NicheAligned layout.align layout.niche.bytes
+    pub gives_bytes :
+        (first nans : ℕ) (v : Value) → AlsoGives (layout.encode first v) (layout.encode nans v)
+
+  -- An address that is a multiple of a scalar's size suits it on every target.
+  pub int_aligned :
+      IsValidTarget D.target
+      → (ty : IntTy) (a : ℕ) → a % (width ty / 8) ≡ 0
+      → a % int_align D.target (width ty / 8) ≡ 0
+  int_aligned valid ty a =
+      less_aligned a (capped (int_alignment ty) valid.int_max_align) (int_alignment ty) omega
+
+  pub pointer_aligned :
+      IsValidTarget D.target
+      → (a : ℕ) → a % word_bytes D.target ≡ 0
+      → a % D.target.pointer_align ≡ 0
+  pointer_aligned valid a =
+      less_aligned a (pointer_alignment valid) word_alignment valid.pointers_fit
+
+  pointer_regular : (lowest : ℕ) → Regular (pointer_layout D.target lowest)
+  pointer_regular lowest = record {
+    size_aligned =
+        λ valid. pointer_aligned valid (word_bytes D.target) (alignment_bounds word_alignment).2;
+    niche_aligned = λ _ valid a h.
+        let own = any_tag_alignment (word_bytes D.target) valid word_alignment in
+        let aligned = pointer_alignment valid in
+        aligned_field a 0 aligned own (omega only (alignment_bounds aligned).0) h
+          (alignment_bounds own).1;
+    gives_bytes = λ _ _. elim [
+      | ptr p ↦
+          let size = word_bytes D.target in
+          given_that (leb lowest p.address && ltb p.address (256 ^ size))
+            (number_bytes D.target.endianness size p.address p.provenance)
+            λ _. number_gives_bytes D.target.endianness size p.address p.provenance
+      | _ ↦ tt
+    ];
+  }
+
+  pattern_gives : (format : Format) (bits : ℕ)
+      → AlsoGives (pattern_bytes D.target format bits) (pattern_bytes D.target format bits)
+  pattern_gives format bits =
+      given_that (is_pattern format bits)
+        (number_bytes D.target.endianness (float_size format) bits no_provenance)
+        λ _. number_gives_bytes D.target.endianness (float_size format) bits no_provenance
+
+  nan_gives : (format : Format) (first nans : ℕ)
+      → AlsoGives
+          (pattern_bytes D.target format (some_nan format first))
+          (pattern_bytes D.target format (some_nan format nans))
+  nan_gives format first nans =
+      let bytes = λ (choice : ℕ).
+        number_bytes D.target.endianness (float_size format) (some_nan format choice)
+          no_provenance in
+      if_only (λ _. GivesBytes (pattern_bytes D.target format (some_nan format nans)))
+        (is_pattern format (some_nan format first)) (some (bytes first))
+        λ _. (bytes nans, ap (λ test. only_if test (bytes nans)) (nan_is_pattern format nans),
+          number_gives_bytes D.target.endianness (float_size format) (some_nan format nans)
+            no_provenance)
+
+  float_sized : (format : Format)
+      → IsValidTarget D.target
+      → float_size format % int_align D.target (float_size format) ≡ 0
+  float_sized format valid =
+      int_aligned valid (bits_type format) (float_size format)
+        (alignment_bounds (int_alignment (bits_type format))).2
+
+  pub scalar_regular : (ty : Ty) → IfAny Regular (scalar_layout D.target ty)
+  scalar_regular Ty.unit = record {
+    size_aligned = λ _. refl;
+    niche_aligned = λ _. no_niche_aligned 1;
+    gives_bytes = λ _ _. elim [ unit ↦ (_, refl, λ _. refl) | _ ↦ tt ];
+  }
+  scalar_regular Ty.bool = record {
+    size_aligned = λ _. refl;
+    niche_aligned = λ _. small_niche_aligned 1 (bool_layout D.target).niche.bytes omega;
+    gives_bytes = λ _ _. elim [
+      | bool c ↦ (_, refl, number_gives_bytes D.target.endianness 1 (cond c 1 0) no_provenance)
+      | _ ↦ tt
+    ];
+  }
+  scalar_regular (Ty.int ty) = record {
+    size_aligned =
+        λ valid. int_aligned valid ty (width ty / 8) (alignment_bounds (int_alignment ty)).2;
+    niche_aligned = λ _. no_niche_aligned (int_align D.target (width ty / 8));
+    gives_bytes = λ _ _. elim [
+      | int own n ↦
+          given_that (eqb_IntTy own ty && fits ty n)
+            (number_bytes D.target.endianness (width ty / 8) (to_bits ty n) no_provenance)
+            λ _. number_gives_bytes D.target.endianness (width ty / 8) (to_bits ty n) no_provenance
+      | _ ↦ tt
+    ];
+  }
+  scalar_regular (Ty.float format) = record {
+    size_aligned = float_sized format;
+    niche_aligned = λ _. no_niche_aligned (int_align D.target (float_size format));
+    gives_bytes = λ _ _. elim [
+      | Value.float own bits ↦
+          let pattern_of = pattern_bytes D.target format bits in
+          when_both (eqb_Format own format) pattern_of pattern_of λ _. pattern_gives format bits
+      | _ ↦ tt
+    ];
+  }
+  scalar_regular (Ty.maybe_nan format) = record {
+    size_aligned = float_sized format;
+    niche_aligned = λ _. no_niche_aligned (int_align D.target (float_size format));
+    gives_bytes = λ first nans. elim [
+      | Value.maybe_nan own (some bits) ↦
+          let unless = λ (is_nan : Bool). cond is_nan none (pattern_bytes D.target format bits) in
+          when_both (eqb_Format own format) (unless (nan_bits format bits))
+            (unless (nan_bits format bits))
+            λ _. elim (nan_bits format bits) as (λ b. AlsoGives (unless b) (unless b)) [
+              | true ↦ tt
+              | false ↦ pattern_gives format bits
+            ]
+      | Value.maybe_nan own none ↦
+          when_both (eqb_Format own format) (pattern_bytes D.target format (some_nan format first))
+            (pattern_bytes D.target format (some_nan format nans)) λ _. nan_gives format first nans
+      | _ ↦ tt
+    ];
+  }
+  scalar_regular Ty.raw_pointer = pointer_regular 0
+  scalar_regular Ty.non_null = pointer_regular 1
+  scalar_regular _ = tt
+
+  list_gives_bytes : (list : List Byte) → all is_byte list ≡ true → AreBytes (from_list list)
+  list_gives_bytes [] h i = refl
+  list_gives_bytes (b ∷ rest) h zero = (both_true D.target (is_byte b) _ h).0
+  list_gives_bytes (b ∷ rest) h (suc i) =
+      list_gives_bytes rest (both_true D.target (is_byte b) _ h).1 i
+
+  pub maybe_uninit_regular :
+      (ty : Concrete) (inner : Layout) → Regular inner → Regular (maybe_uninit_layout ty inner)
+  maybe_uninit_regular ty inner regular = record {
+    size_aligned = regular.size_aligned;
+    niche_aligned = λ _. no_niche_aligned inner.align;
+    gives_bytes = λ _ _. elim [
+      | any_bytes own list ↦
+          let sized = eqb (length list) inner.size && all is_byte list in
+          when_both (same_type own ty) (only_if sized (from_list list))
+            (only_if sized (from_list list))
+            λ _.
+              given_that sized (from_list list)
+                λ h. list_gives_bytes list (both_true D.target (eqb (length list) inner.size) _ h).1
+      | _ ↦ tt
+    ];
+  }
+
+  pub overwritten_bytes :
+      (r : Range) (new old : Bytes) → AreBytes new → AreBytes old → AreBytes (overwrite r new old)
+  overwritten_bytes r new old p q i =
+      elim (in_range r i)
+        as (λ b. is_byte (elim b [ true ↦ new (i - r.start) | false ↦ old i ]) ≡ true) [
+          | true ↦ p (i - r.start)
+          | false ↦ q i
+        ]
+
+  -- A layout gives bytes for a value whatever its NaNs' bits, which its alignment doesn't change.
+  abbrev pub Gives : Layout → Type 0
+  Gives layout =
+      (first nans : ℕ) (v : Value) → AlsoGives (layout.encode first v) (layout.encode nans v)
+
+  pub fields_give_bytes : (first nans : ℕ) (fields : List Field) (values : Values)
+      → All (λ (field : Field). Gives field.layout) fields
+      → AlsoGives (encode_fields first fields values) (encode_fields nans fields values)
+  fields_give_bytes _ _ [] no_values _ = (_, refl, λ _. refl)
+  fields_give_bytes first nans (field ∷ fields) (next_value v values) suited =
+      let own = λ (all : ℕ). all / 256 ^ field.offset in
+      let joined = overwrite (field_range field) in
+      let P =
+        λ (_ : Bytes). GivesBytes (encode_fields nans (field ∷ fields) (next_value v values)) in
+      if_bound P (field.layout.encode (own first) v) _ λ old e.
+        if_bound P (encode_fields first fields values) (λ tail. some (joined old tail))
+          λ _ f.
+            let head =
+              if_found (λ _. GivesBytes (field.layout.encode (own nans) v)) e
+                (suited.0 (own first) (own nans) v) in
+            let tail =
+              if_found (λ _. GivesBytes (encode_fields nans fields values)) f
+                (fields_give_bytes first nans fields values suited.1) in
+            (joined head.0 tail.0, λ j. bind (head.1 j) λ a. bind (tail.1 j) λ b. some (joined a b),
+              overwritten_bytes (field_range field) head.0 tail.0 head.2 tail.2)
+  fields_give_bytes _ _ _ _ _ = tt
+
+-- A field has its type's layout, but for an alignment that packing may have capped.
+abbrev pub IsFieldOf : (Concrete → Option Layout) → Option ℕ → Concrete → Layout → Type 0
+IsFieldOf f pack c layout = (own : Layout) × (f c ≡ some own) × (capped_layout pack own ≡ layout)
+
+-- The fields have these types' layouts.
+abbrev pub Matches : (Concrete → Option Layout) → Option ℕ → List Concrete → List Field → Type 0
+Matches f _ [] [] = Unit {0}
+Matches f pack (c ∷ types) (field ∷ fields) =
+    IsFieldOf f pack c field.layout × Matches f pack types fields
+Matches _ _ _ _ = ⊥
+
+abbrev pub VariantMatches : (Concrete → Option Layout) → Option ℕ → Option (List Concrete)
+    → Option (List Field) → Type 0
+VariantMatches f pack (some types) (some fields) = Matches f pack types fields
+VariantMatches f _ none none = Unit {0}
+VariantMatches _ _ _ _ = ⊥
+
+-- Packing leaves a layout's size, bytes, values and niche.
+pub capped_size :
+    (pack : Option ℕ) (layout : Layout) → (capped_layout pack layout).size ≡ layout.size
+capped_size none _ = refl
+capped_size (some _) _ = refl
+
+pub capped_encode : (pack : Option ℕ) (layout : Layout)
+    → (capped_layout pack layout).encode ≡ layout.encode
+capped_encode none _ = refl
+capped_encode (some _) _ = refl
+
+pub capped_decode : (pack : Option ℕ) (layout : Layout)
+    → (capped_layout pack layout).decode ≡ layout.decode
+capped_decode none _ = refl
+capped_decode (some _) _ = refl
+
+pub capped_inhabited : (pack : Option ℕ) (layout : Layout)
+    → (capped_layout pack layout).inhabited ≡ layout.inhabited
+capped_inhabited none _ = refl
+capped_inhabited (some _) _ = refl
+
+pub capped_niche : (pack : Option ℕ) (layout : Layout)
+    → (capped_layout pack layout).niche ≡ layout.niche
+capped_niche none _ = refl
+capped_niche (some _) _ = refl

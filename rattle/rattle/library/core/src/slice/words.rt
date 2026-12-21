@@ -1,0 +1,225 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Searching for a byte, many bytes at a time. It is public for the libraries above, and `std::slice` leaves it out.
+//!
+//! A long run with no match is passed in blocks, each tested as one vector.
+//! A match is then placed within a word of eight bytes, by arithmetic that is adapted from the earlier Rattle's core.
+
+use super::read_array;
+use crate::hash::fold::read_u64;
+use crate::intrinsics::{
+    leading_zeros, simd_eq, simd_from_array, simd_splat, simd_to_bitmask, trailing_zeros,
+};
+use crate::simd::{LaneCount, Simd, SupportedLaneCount};
+
+const WORD: usize = 8;
+
+const BLOCK: usize = 32;
+
+/// How many bytes `match_bits` tests.
+pub(crate) const LANES: usize = 16;
+
+const ONES: u64 = 0x0101_0101_0101_0101;
+
+const LOW_BITS: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// The first place that has the byte.
+#[inline]
+pub fn find_byte(byte: u8, bytes: &[u8]) -> Option<usize>
+    ensures { specs.bytes.IsFirstPlace bytes.now byte 0 result }
+{
+    first_place(byte, bytes, 0)
+}
+
+/// The last place that has the byte.
+#[inline]
+pub fn rfind_byte(byte: u8, bytes: &[u8]) -> Option<usize>
+    ensures { specs.bytes.IsLastPlace bytes.now byte (length bytes.now) result }
+{
+    last_place(byte, bytes, bytes.len())
+}
+
+/// The first place from `start` on that has the byte.
+pub(crate) fn first_place(byte: u8, bytes: &[u8], start: usize) -> Option<usize>
+    requires { start ≤ length bytes.now }
+    ensures { specs.bytes.IsFirstPlace bytes.now byte start result }
+{
+    let len = bytes.len();
+    if len - start < WORD {
+        return first_place_by_one(byte, bytes, start);
+    }
+
+    // A match is often near.
+    let near = before_match(byte, bytes, start + WORD);
+    if near < WORD {
+        return Some(start + near);
+    }
+
+    let mut at = start + WORD;
+    if len - at >= BLOCK {
+        while len - at > BLOCK && !is_in_block(byte, bytes, at + BLOCK) {
+            at += BLOCK;
+        }
+        // The last block may overlap what was passed.
+        if len - at <= BLOCK && !is_in_block(byte, bytes, len) {
+            return None;
+        }
+    }
+    while len - at > WORD {
+        let before = before_match(byte, bytes, at + WORD);
+        if before < WORD {
+            return Some(at + before);
+        }
+        at += WORD;
+    }
+    let last = before_match(byte, bytes, len);
+    if last < WORD {
+        Some(len - WORD + last)
+    } else {
+        None
+    }
+}
+
+/// The last place before `end` that has the byte.
+pub(crate) fn last_place(byte: u8, bytes: &[u8], end: usize) -> Option<usize>
+    requires { end ≤ length bytes.now }
+    ensures { specs.bytes.IsLastPlace bytes.now byte end result }
+{
+    if end < WORD {
+        return last_place_by_one(byte, bytes, end);
+    }
+
+    let near = after_match(byte, bytes, end);
+    if near < WORD {
+        return Some(end - 1 - near);
+    }
+
+    let mut left = end - WORD;
+    if left >= BLOCK {
+        while left > BLOCK && !is_in_block(byte, bytes, left) {
+            left -= BLOCK;
+        }
+        if left <= BLOCK && !is_in_block(byte, bytes, BLOCK) {
+            return None;
+        }
+    }
+    while left > WORD {
+        let after = after_match(byte, bytes, left);
+        if after < WORD {
+            return Some(left - 1 - after);
+        }
+        left -= WORD;
+    }
+    let first = after_match(byte, bytes, WORD);
+    if first < WORD {
+        Some(WORD - 1 - first)
+    } else {
+        None
+    }
+}
+
+/// The `N` bytes before `end`.
+#[inline]
+pub(crate) fn read_lanes<const N: usize>(bytes: &[u8], end: usize) -> Simd<u8, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+    requires { (N ≤ end) × (end ≤ length bytes.now) }
+    ensures { (k : ℕ) → k < N → specs.hash.get_or result k 0 ≡ specs.hash.get_or bytes.now (end - N + k) 0 }
+{
+    simd_from_array(read_array(&bytes[end - N..end]))
+}
+
+/// A bit for each of the 16 bytes before `end`, which is set where they have the byte.
+#[inline]
+pub(crate) fn match_bits(byte: u8, bytes: &[u8], end: usize) -> u16
+    requires { (16 ≤ end) × (end ≤ length bytes.now) }
+    ensures { specs.bytes.MarksMatches bytes.now byte (end - 16) result }
+{
+    let matches: Simd<i8, LANES> = simd_eq(read_lanes(bytes, end), simd_splat(byte));
+    simd_to_bitmask(matches) as u16
+}
+
+/// The eight bytes before `end`, as the digits of a number.
+#[inline]
+pub(crate) fn read_word(bytes: &[u8], end: usize) -> u64
+    requires { (8 ≤ end) × (end ≤ length bytes.now) }
+    ensures { specs.bytes.IsWord bytes.now (end - 8) result }
+{
+    read_u64(bytes, end)
+}
+
+fn first_place_by_one(byte: u8, bytes: &[u8], start: usize) -> Option<usize>
+    requires { start ≤ length bytes.now }
+    ensures { specs.bytes.IsFirstPlace bytes.now byte start result }
+{
+    let len = bytes.len();
+    let mut at = start;
+    while at < len {
+        if bytes[at] == byte {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+fn last_place_by_one(byte: u8, bytes: &[u8], end: usize) -> Option<usize>
+    requires { end ≤ length bytes.now }
+    ensures { specs.bytes.IsLastPlace bytes.now byte end result }
+{
+    let mut left = end;
+    while left > 0 {
+        left -= 1;
+        if bytes[left] == byte {
+            return Some(left);
+        }
+    }
+    None
+}
+
+/// Whether the block before `end` may have the byte.
+#[inline]
+fn is_in_block(byte: u8, bytes: &[u8], end: usize) -> bool
+    requires { (32 ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ false → specs.bytes.Lacks bytes.now byte (end - 32) end }
+{
+    let matches: Simd<i8, BLOCK> = simd_eq(read_lanes(bytes, end), simd_splat(byte));
+    simd_to_bitmask(matches) != 0
+}
+
+/// How many of the eight bytes before `end` come before the first match, or all eight.
+#[inline]
+fn before_match(byte: u8, bytes: &[u8], end: usize) -> usize
+    requires { (8 ≤ end) × (end ≤ length bytes.now) }
+    ensures within { result ≤ 8 }
+    ensures before { specs.bytes.Lacks bytes.now byte (end - 8) (end - 8 + result) }
+    ensures found { result < 8 → specs.slice.HasAt bytes.now (end - 8 + result) byte }
+{
+    (trailing_zeros(match_flags(byte, bytes, end)) / 8) as usize
+}
+
+/// How many of them come after the last match, or all eight.
+#[inline]
+fn after_match(byte: u8, bytes: &[u8], end: usize) -> usize
+    requires { (8 ≤ end) × (end ≤ length bytes.now) }
+    ensures within { result ≤ 8 }
+    ensures after { specs.bytes.Lacks bytes.now byte (end - result) end }
+    ensures found { result < 8 → specs.slice.HasAt bytes.now (end - 1 - result) byte }
+{
+    (leading_zeros(match_flags(byte, bytes, end)) / 8) as usize
+}
+
+/// Each byte of the result is 0x80 where the word matches, and otherwise 0.
+#[inline]
+fn match_flags(byte: u8, bytes: &[u8], end: usize) -> u64
+    requires { (8 ≤ end) × (end ≤ length bytes.now) }
+    ensures { result ≡ specs.bytes.match_flags bytes.now byte (end - 8) }
+{
+    let differences = read_word(bytes, end) ^ byte as u64 * ONES;
+
+    // Adding 0x7f to a byte's low bits sets its high bit unless they are 0, and carries into no other byte.
+    !((differences & LOW_BITS) + LOW_BITS | differences) & HIGH_BITS
+}

@@ -1,0 +1,861 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `==`, `<` and the like, which are built in on scalars and call a trait on any other type.
+//!
+//! Both sides have one type, except that `==` and `!=` compare two forms of a list, text or a path by
+//! reference. No type is unsized, so for an operand such as `*slice` or `*text`, the trait gets a `&` to it.
+
+mod late;
+
+ghost { from Rattle.typeck.specs.Forms use Continues };
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Grows, HasAnyTy, HasCallee, HasExpr, HasKind, HasOperand, HasTy, HasTys, NamesTrait
+};
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::checker::Checker;
+use crate::checker::slices::{Operand, Unsized};
+use crate::checker::steps::{Rest, Step, done};
+use crate::{Arm, BinaryOp, Callee, Error, Expr, ExprKind, Origin, PatternKind, UnaryOp};
+use base::{ItemId, Span};
+use types::variants::{EQUAL, GREATER, LESS, SOME};
+use types::{Access, Head, ItemKind, LangItem, Scalar, Ty, UnknownKind};
+
+type Source<'src> = syntax::Expr<'src>;
+
+impl<'src> Checker<'src> {
+    pub(crate) fn compare(
+        &mut self,
+        span: Span,
+        op: BinaryOp,
+        left: Source<'src>,
+        right: Source<'src>,
+    ) -> Step
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        match self.leaf(left, None) {
+            Some(value) => self.compare_after_left(span, op, right, Operand::sized(value)),
+            None => self.maybe_unsized(
+                left,
+                None,
+                Unsized::Any,
+                Rest::ComparedLeft(span, op, right),
+            ),
+        }
+    }
+
+    pub(crate) fn compare_after_left(
+        &mut self,
+        span: Span,
+        op: BinaryOp,
+        right: Source<'src>,
+        first: Operand,
+    ) -> Step
+        requires { HasOperand self.old.cx first }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let left = self.compared(first);
+        let expected = match self.sole_comparand(left.expr) {
+            None if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) => self.sole_ordered(left),
+            found => found,
+        };
+        match self.leaf(right, expected) {
+            Some(value) => done(self.compare_after_right(span, op, left, Operand::sized(value))),
+            None => self.maybe_unsized(
+                right,
+                expected,
+                Unsized::Any,
+                Rest::ComparedRight(span, op, left),
+            ),
+        }
+    }
+
+    pub(crate) fn compare_after_right(
+        &mut self,
+        span: Span,
+        op: BinaryOp,
+        first: Operand,
+        second: Operand,
+    ) -> Expr
+        requires { HasOperand self.old.cx first × HasOperand self.old.cx second }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        // Only a scalar tells the other side's type.
+        let (left, right) = (self.cx.ty(first.expr), self.cx.ty(second.expr));
+        if !self.is_scalar(left) && !self.is_scalar(right) {
+            self.head(left);
+            self.head(right);
+        }
+        if self.comparison_has_to_wait(op, first, second) {
+            return self.compare_later(span, op, first.expr, second.expr);
+        }
+        self.compare_now(span, op, first, second)
+    }
+
+    fn compare_now(&mut self, span: Span, op: BinaryOp, first: Operand, second: Operand) -> Expr
+        requires { HasOperand self.old.cx first × HasOperand self.old.cx second }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let (mut left, mut right) = (first.expr, self.compared(second).expr);
+
+        if !first.is_unsized && !second.is_unsized {
+            let pointees = self.without_references(op, left, right);
+            left = pointees.0;
+            right = pointees.1;
+
+            // A trait that takes one type wouldn't check the right operand's.
+            if self.comparison(op).compares_two_types()
+                && self.are_comparable_references(op, left, right)
+            {
+                return self.compare_by_trait(span, op, left, right);
+            }
+        } else if first.is_unsized != second.is_unsized
+            && self.is_wide(left)
+            && self.is_wide(right)
+        {
+            return self.reject(span, Error::WrongOperand(self.cx.ty(right)));
+        }
+
+        let (left_ty, right_ty) = (self.cx.ty(left), self.cx.ty(right));
+
+        // Pointers are compared by a trait, but each is read in its turn, as a scalar is.
+        if left == first.expr && self.are_pointers(left_ty, right_ty) {
+            left = self
+                .cx
+                .add(ExprKind::Value(left), left_ty, self.cx.span(left));
+        }
+
+        if self.may_be_anything(right_ty) && self.may_guess_comparand() {
+            return self.compare_by_trait(span, op, left, right);
+        }
+
+        let is_built_in = if self.is_scalar(left_ty) {
+            self.is_scalar(right_ty) || self.may_be_anything(right_ty)
+        } else {
+            self.may_be_anything(left_ty) && self.is_scalar(right_ty)
+        };
+        if is_built_in {
+            let operand = self.coerce(right, left_ty);
+            return self.operator(ExprKind::Binary(op, left, operand), self.cx.boolean(), span);
+        }
+
+        if self.are_lists_of_two_types(op, left, right) {
+            return self.compare_lists(span, op, left, right);
+        }
+        if !self.are_compared_as_slices(op, left, right)
+            && self.may_be_two_types(left_ty, right_ty)
+        {
+            self.share_elements(left, right);
+            return self.compare_by_trait(span, op, left, right);
+        }
+
+        // Two forms have no order, so the right one is coerced, as in `bytes < b"m"`.
+        if !matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            && !first.is_unsized
+            && !second.is_unsized
+            && !self.are_pointers(left_ty, right_ty)
+            && !self.cx.may_unify(left_ty, right_ty)
+            && !self.may_have_mixed_order(self.cx.ty(first.expr))
+        {
+            left = first.expr;
+            right = self.coerce(second.expr, self.cx.ty(left));
+        }
+
+        let operands = self.at_one_type(op, first.expr, left, right);
+        self.expect(
+            self.cx.span(operands.1),
+            self.cx.ty(operands.1),
+            self.cx.ty(operands.0),
+        );
+        self.compare_by_trait(span, op, operands.0, operands.1)
+    }
+
+    /// Elements that could have one type get that, so `list == []` needs no annotation. But if both the
+    /// list and such elements have impls that compare across two types, the solver has to decide.
+    fn are_of_one_type(&self, list: Expr, first: Ty, second: Ty) -> bool
+        requires { HasExpr self.now.cx list × HasTy self.now.cx first × HasTy self.now.cx second }
+    {
+        if !self.cx.may_unify(first, second) {
+            return false;
+        }
+        let may_differ = (self.cx.has_unknown(first) || self.cx.has_unknown(second))
+            && !self.may_be_anything(second)
+            && (self.holds_own_mixed_impl(first) || self.holds_own_mixed_impl(second))
+            && self.compares_with_other_lists(list);
+        !may_differ
+    }
+
+    /// Whether the library's impls surely do. A boxed slice, for example, compares only with its own type.
+    fn compares_with_other_lists(&self, list: Expr) -> bool
+        requires { HasExpr self.now.cx list }
+    {
+        let Some(trait_id) = self.cx.lang(LangItem::LoosePartialEq) else {
+            return false;
+        };
+        let ty = self.cx.ty(list);
+        self.is_wide(list)
+            || self.cx.has_mixed_impl(trait_id, ty, true) && !self.has_own_mixed_impl(ty)
+    }
+
+    fn holds_own_mixed_impl(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.cx.any_part(
+            &[ty],
+            |part: Ty|
+                requires { HasTy self.now.cx part }
+            { matches!(self.cx.head(part), Head::Named(_)) && self.has_own_mixed_impl(part) },
+        )
+    }
+
+    /// For one of the library's collections and a list.
+    fn share_elements(&mut self, left: Expr, right: Expr)
+        requires { HasExpr self.old.cx left × HasExpr self.old.cx right }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (collection, list) = (self.cx.ty(left), self.cx.ty(right));
+        if !self.is_sequence(right) || !self.has_one_form(collection) {
+            return;
+        }
+        if let Some(&first) = self.cx.children(collection).first()
+            && let Some(&second) = self.cx.children(list).first()
+            && self.are_of_one_type(left, first, second)
+        {
+            self.cx.unify(first, second);
+        }
+    }
+
+    fn are_lists_of_two_types(&self, op: BinaryOp, left: Expr, right: Expr) -> bool
+        requires { HasExpr self.now.cx left × HasExpr self.now.cx right }
+    {
+        let (Some(&first), Some(&second)) = (
+            self.cx.children(self.cx.ty(left)).first(),
+            self.cx.children(self.cx.ty(right)).first(),
+        ) else {
+            return false;
+        };
+        self.cx.settings().loose_comparisons
+            && matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            && self.is_sequence(left)
+            && self.is_sequence(right)
+            && !self.are_of_one_type(left, first, second)
+    }
+
+    fn compare_lists(&mut self, span: Span, op: BinaryOp, left: Expr, right: Expr) -> Expr
+        requires { HasExpr self.old.cx left × HasExpr self.old.cx right }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if let Some((_, expected)) = self.cx.as_array(self.cx.ty(left))
+            && let Some((_, found)) = self.cx.as_array(self.cx.ty(right))
+        {
+            self.expect(self.cx.span(right), found, expected);
+        }
+        let (first, second) = (self.as_slice(left), self.as_slice(right));
+        self.compare_by_trait(span, op, first, second)
+    }
+
+    /// `first` is the left operand, with any references that it had.
+    fn at_one_type(&mut self, op: BinaryOp, first: Expr, left: Expr, right: Expr) -> (Expr, Expr)
+        requires {
+            HasExpr self.old.cx first × HasExpr self.old.cx left × HasExpr self.old.cx right
+        }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × HasExpr self.new.cx result.0
+            × HasExpr self.new.cx result.1
+        }
+    {
+        if self.are_compared_as_slices(op, left, right) {
+            return (self.as_slice(left), self.as_slice(right));
+        }
+        let (left_ty, right_ty) = (self.cx.ty(left), self.cx.ty(right));
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            && self.cx.head(left_ty) != self.cx.head(right_ty)
+            && let Some(lent) = self.as_paths(left, right)
+        {
+            return lent;
+        }
+
+        if self.sole_comparand(first).is_some() || self.cx.head(right_ty) == Head::Never {
+            return (left, self.coerce(right, left_ty));
+        }
+        (left, right)
+    }
+
+    fn comparison(&self, op: BinaryOp) -> LangItem
+        ensures { NamesTrait result }
+    {
+        if !self.cx.settings().loose_comparisons {
+            return trait_for(op);
+        }
+        match op {
+            BinaryOp::Eq | BinaryOp::Ne => LangItem::LoosePartialEq,
+            _ => LangItem::LoosePartialOrd,
+        }
+    }
+
+    /// Whether an impl or a bound may compare across two types, so that the solver has to pick the right one.
+    fn may_be_two_types(&mut self, left: Ty, right: Ty) -> bool
+        requires { HasTy self.old.cx left × HasTy self.old.cx right }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if !self.cx.settings().loose_comparisons || self.cx.head(right) == Head::Never {
+            return false;
+        }
+        match self.cx.head(left) {
+            Head::Parameter(_) | Head::Part(_) => {
+                self.is_scalar(right) || !self.may_be_anything(right)
+            }
+            Head::Unknown(_) => self.is_scalar(left),
+            // Only the library can compare two arrays.
+            head if head == self.cx.head(right) => head != Head::Array
+                && self.has_own_mixed_impl(left),
+            _ => self.has_mixed_impl(left),
+        }
+    }
+
+    /// The library's types of one kind compare at one type.
+    fn has_own_mixed_impl(&self, left: Ty) -> bool
+        requires { HasTy self.now.cx left }
+    {
+        match self.cx.lang(LangItem::LoosePartialEq) {
+            Some(trait_id) => self.cx.has_mixed_impl(trait_id, left, false),
+            None => false,
+        }
+    }
+
+    /// An order across two types needs an equality across them. The library's impls for references, lists, text
+    /// and paths don't count, since those have their own rules.
+    fn has_mixed_impl(&self, left: Ty) -> bool
+        requires { HasTy self.now.cx left }
+    {
+        self.cx.settings().loose_comparisons
+            && match self.cx.lang(LangItem::LoosePartialEq) {
+                Some(trait_id) => {
+                    self.cx.has_mixed_impl(trait_id, left, true)
+                        && (self.has_one_form(left)
+                            || self.cx.has_mixed_impl(trait_id, left, false))
+                }
+                None => false,
+            }
+    }
+
+    /// Whether a bound or the program's impl may order this type, or what it points to, against another.
+    /// Coercing the right operand to this type would pass over that order.
+    fn may_have_mixed_order(&self, left: Ty) -> bool
+        requires { HasTy self.now.cx left }
+    {
+        let Some(trait_id) = self.cx.lang(LangItem::LoosePartialOrd) else {
+            return false;
+        };
+        if !self.cx.settings().loose_comparisons {
+            return false;
+        }
+
+        let mut ty = left;
+        loop {
+            // An associated type has its trait's bounds too, and a pinned pointer has its target's orders.
+            if matches!(self.cx.head(ty), Head::Part(_))
+                || self.is_pinned_pointer(ty)
+                || self.cx.assumes_two_types_of(trait_id, ty)
+                || self.cx.has_mixed_impl(trait_id, ty, false)
+                || self.cx.has_own_unsized_impl(trait_id, ty)
+            {
+                return true;
+            }
+            let Some((_, target)) = self.cx.as_reference(ty) else {
+                return false;
+            };
+            ty = target;
+        }
+    }
+
+    fn has_one_form(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.is_library_type(ty)
+            && !matches!(
+                self.lang_of(ty),
+                Some(LangItem::RefSlice | LangItem::MutSlice | LangItem::RefStr)
+            )
+            && !self.has_contents(ty)
+            && !self.is_like_path(ty)
+    }
+
+    /// Whether a bound such as `u8: PartialEq<T>` may suggest the right operand's type.
+    #[inline]
+    fn may_guess_comparand(&self) -> bool {
+        self.cx.settings().loose_comparisons
+            && match self.cx.lang(LangItem::LoosePartialEq) {
+                Some(trait_id) => self.cx.assumes_two_types(trait_id),
+                None => false,
+            }
+    }
+
+    /// In `list.cmp(slice)` or `text.eq("a")`, the trait gets a `&` to the slice, as it does from an operator.
+    #[inline]
+    pub(crate) fn lend_comparand(&mut self, callee: Callee, value: Expr, wanted: Ty) -> Expr
+        requires {
+            HasCallee self.old.cx callee × HasExpr self.old.cx value × HasTy self.old.cx wanted
+        }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if !matches!(self.cx.head(wanted), Head::Reference(Access::Shared))
+            || !self.is_wide(value)
+            || !self.compares_a_sequence(callee)
+        {
+            return value;
+        }
+        let slice = self.as_slice(value);
+        self.borrow(Access::Shared, slice)
+    }
+
+    fn compares_a_sequence(&self, callee: Callee) -> bool
+        requires { HasCallee self.now.cx callee }
+    {
+        let Callee::Item(id, types) = callee else {
+            return false;
+        };
+        let Some(&ty) = self.cx.types(types).first() else {
+            return false;
+        };
+        self.is_comparing_method(id)
+            && (matches!(
+                self.lang_of(ty),
+                Some(LangItem::RefSlice | LangItem::RefStr)
+            ) || (self.is_library_type(ty) && self.has_contents(ty)))
+    }
+
+    fn is_comparing_method(&self, id: ItemId) -> bool {
+        let Some(item) = self.cx.items().find(id) else {
+            return false;
+        };
+        let ItemKind::Function(signature) = item.kind() else {
+            return false;
+        };
+        let Some(trait_id) = signature.owner().enclosing_trait() else {
+            return false;
+        };
+        let Some(owner) = self.cx.items().find(trait_id) else {
+            return false;
+        };
+        matches!(
+            owner.lang(),
+            Some(
+                LangItem::PartialEq
+                    | LangItem::PartialOrd
+                    | LangItem::Ord
+                    | LangItem::LoosePartialEq
+                    | LangItem::LoosePartialOrd
+                    | LangItem::LooseOrd
+            )
+        )
+    }
+
+    /// Lends an unsized place, such as `*slice`.
+    fn compared(&mut self, operand: Operand) -> Operand
+        requires { HasOperand self.old.cx operand }
+        ensures { Grows self.old.cx self.new.cx × HasOperand self.new.cx result }
+    {
+        if !operand.is_unsized {
+            return operand;
+        }
+        let place = operand.expr;
+        Operand::not_sized(
+            self.lend(self.cx.span(place), place, Access::Shared)
+                .unwrap_or(place),
+        )
+    }
+
+    /// An operand's type, unless the other may be another kind of reference, list or text.
+    fn sole_comparand(&mut self, operand: Expr) -> Option<Ty>
+        requires { HasExpr self.old.cx operand }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        if self.may_guess_comparand() {
+            return None;
+        }
+        let ty = self.cx.ty(operand);
+        if self.is_scalar(ty) && !self.has_mixed_impl(ty) {
+            return Some(ty);
+        }
+        let has_other_forms = self.may_be_anything(ty)
+            || matches!(self.cx.head(ty), Head::Reference(_))
+            || self.is_sequence(operand)
+            || self.is_like_path(ty)
+            || self.has_mixed_impl(ty);
+        if has_other_forms { None } else { Some(ty) }
+    }
+
+    /// The same for a scalar's order, whatever it may equal. Nothing is coerced to a scalar.
+    fn sole_ordered(&mut self, operand: Operand) -> Option<Ty>
+        requires { HasOperand self.old.cx operand }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        let ty = self.cx.ty(operand.expr);
+        let has_other_forms = !self.is_scalar(ty) || self.may_have_mixed_order(ty);
+        if has_other_forms { None } else { Some(ty) }
+    }
+
+    /// The impls for references compare what those point to. Doing so here saves a call and a table.
+    /// But a bound or an impl may compare two references whose targets can't be compared.
+    fn without_references(&mut self, op: BinaryOp, first: Expr, second: Expr) -> (Expr, Expr)
+        requires { HasExpr self.old.cx first × HasExpr self.old.cx second }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × HasExpr self.new.cx result.0
+            × HasExpr self.new.cx result.1
+        }
+    {
+        let (mut left, mut right) = (first, second);
+        loop {
+            if self.is_overridden(trait_for(op), self.cx.ty(left))
+                || self.is_overridden(self.comparison(op), self.cx.ty(left))
+            {
+                break;
+            }
+            // A `&mut` isn't ordered against a `&`.
+            if !matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                && self.cx.head(self.cx.ty(left)) == Head::Reference(Access::Unique)
+                && self.cx.head(self.cx.ty(right)) == Head::Reference(Access::Shared)
+            {
+                break;
+            }
+
+            match (self.behind_reference(left), self.behind_reference(right)) {
+                (Some(a), Some(b)) => {
+                    if self.can_compare(op, a, b) == Some(false)
+                        && self.are_comparable_references(op, left, right)
+                    {
+                        break;
+                    }
+                    left = a;
+                    right = b;
+                }
+                (Some(a), None) if self.is_wide(right) && self.owns_elements(a) => {
+                    return (a, right);
+                }
+                (None, Some(b)) if self.is_wide(left) && self.owns_elements(b) => return (left, b),
+                (None, Some(b))
+                    if self.cx.head(self.cx.ty(b)) == Head::Array
+                        && self.has_contents(self.cx.ty(left)) => {
+                    return (left, b);
+                }
+                _ => break,
+            }
+        }
+        (left, right)
+    }
+
+    fn are_comparable_references(&mut self, op: BinaryOp, left: Expr, right: Expr) -> bool
+        requires { HasExpr self.old.cx left × HasExpr self.old.cx right }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        self.cx.as_reference(self.cx.ty(left)).is_some()
+            && self.cx.as_reference(self.cx.ty(right)).is_some()
+            && self.can_compare(op, left, right) == Some(true)
+            && !self.assumes_other_comparand(op, left, right)
+    }
+
+    /// Whether a bound may compare the left operand with another type than the right's. It would come first.
+    fn assumes_other_comparand(&self, op: BinaryOp, left: Expr, right: Expr) -> bool
+        requires { HasExpr self.now.cx left × HasExpr self.now.cx right }
+    {
+        let lang = self.comparison(op);
+        let Some(trait_id) = self.cx.lang(lang) else {
+            return false;
+        };
+        lang.compares_two_types()
+            && self
+                .cx
+                .assumes_other_pair(trait_id, self.cx.ty(left), self.cx.ty(right))
+    }
+
+    /// Whether the operator's trait holds of the operands' types, if those are known.
+    fn can_compare(&mut self, op: BinaryOp, first: Expr, second: Expr) -> Option<bool>
+        requires { HasExpr self.old.cx first × HasExpr self.old.cx second }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (left, right) = (self.cx.ty(first), self.cx.ty(second));
+        if self.cx.has_unknown(left) || self.cx.has_unknown(right) {
+            return None;
+        }
+        let lang = self.comparison(op);
+        let trait_id = self.cx.lang(lang)?;
+        let bound = if lang.compares_two_types() {
+            self.cx.bound(trait_id, true, &[left, right])
+        } else {
+            self.cx.bound(trait_id, true, &[left])
+        };
+        Some(self.cx.may_hold(bound))
+    }
+
+    fn behind_reference(&mut self, operand: Expr) -> Option<Expr>
+        requires { HasExpr self.old.cx operand }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        self.head_so_far(self.cx.ty(operand));
+        match self.cx.as_reference(self.cx.ty(operand))? {
+            (Access::Shared | Access::Unique, ty) => Some(self.pointee(operand, ty)),
+            _ => None,
+        }
+    }
+
+    /// Whether it is a reference to a slice or to text.
+    pub(crate) fn is_wide(&self, operand: Expr) -> bool
+        requires { HasExpr self.now.cx operand }
+    {
+        matches!(
+            self.lang_of(self.cx.ty(operand)),
+            Some(LangItem::RefSlice | LangItem::MutSlice | LangItem::RefStr)
+        )
+    }
+
+    fn is_sequence(&self, operand: Expr) -> bool
+        requires { HasExpr self.now.cx operand }
+    {
+        self.is_wide(operand) || self.owns_elements(operand)
+    }
+
+    /// Whether it is an array, or a library type that dereferences to a slice or to text.
+    fn owns_elements(&self, operand: Expr) -> bool
+        requires { HasExpr self.now.cx operand }
+    {
+        let ty = self.cx.ty(operand);
+        self.cx.head(ty) == Head::Array || self.is_library_type(ty) && self.has_contents(ty)
+    }
+
+    /// Whether it is a library type that may dereference to something unsized, other than a `dyn`.
+    fn is_like_path(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.is_library_type(ty)
+            && self.candidate(LangItem::DerefUnsized, ty).is_some()
+            && self.dyn_argument(ty).is_none()
+    }
+
+    pub(crate) fn is_library_type(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        let Head::Named(id) = self.cx.head(ty) else {
+            return false;
+        };
+        matches!(self.cx.items().find(id), Some(item) if item.is_in_library())
+    }
+
+    fn is_scalar(&mut self, ty: Ty) -> bool
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if matches!(
+            self.cx.unknown_kind(ty),
+            Some(UnknownKind::Integer | UnknownKind::Float)
+        ) {
+            return true;
+        }
+        matches!(self.head_so_far(ty), Head::Scalar(scalar) if scalar != Scalar::Unit)
+    }
+
+    /// Whether both are raw or function pointers, if one that isn't known gets the other's type.
+    fn are_pointers(&self, left: Ty, right: Ty) -> bool
+        requires { HasTy self.now.cx left × HasTy self.now.cx right }
+    {
+        match (
+            is_pointer(self.cx.head(left)),
+            is_pointer(self.cx.head(right)),
+        ) {
+            (true, false) => self.may_be_anything(right),
+            (false, true) => self.may_be_anything(left),
+            (both, _) => both,
+        }
+    }
+
+    fn may_be_anything(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        matches!(
+            self.cx.head(ty),
+            Head::Unknown(_) | Head::Never | Head::Error
+        )
+    }
+
+    /// The traits' other methods are final, so this calls `eq` or `partial_cmp`, and tests the answer.
+    fn compare_by_trait(&mut self, span: Span, op: BinaryOp, first: Expr, second: Expr) -> Expr
+        requires { HasExpr self.old.cx first × HasExpr self.old.cx second }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let lang = self.comparison(op);
+        let (left, right) = (self.cx.ty(first), self.cx.ty(second));
+        let operands = [
+            self.borrow(Access::Shared, first),
+            self.borrow(Access::Shared, second),
+        ];
+        let answer = if lang.compares_two_types() {
+            self.call_trait(span, lang, &[left, right], &operands)
+        } else {
+            self.call_trait(span, lang, &[left], &operands)
+        };
+
+        let kind = match op {
+            BinaryOp::Ne => ExprKind::Unary(UnaryOp::Not, answer),
+            BinaryOp::Lt => self.is_any_of(answer, &[LESS]),
+            BinaryOp::Le => self.is_any_of(answer, &[LESS, EQUAL]),
+            BinaryOp::Gt => self.is_any_of(answer, &[GREATER]),
+            BinaryOp::Ge => self.is_any_of(answer, &[GREATER, EQUAL]),
+            _ => return answer,
+        };
+        self.cx.add(kind, self.cx.boolean(), span)
+    }
+
+    /// `match answer { Some(Less) => true, _ => false }`, with an arm for each of these orderings.
+    fn is_any_of(&mut self, answer: Expr, orderings: &[u32]) -> ExprKind
+        requires { HasExpr self.old.cx answer }
+        ensures { Grows self.old.cx self.new.cx × HasKind self.new.cx result }
+    {
+        let (ty, span, mut arms) = (self.cx.ty(answer), self.cx.span(answer), Vec::new());
+        let Some(&ordering_ty) = self.cx.children(ty).first() else {
+            self.expect_an_error();
+            return ExprKind::Unreachable;
+        };
+
+        for &ordering in orderings {
+            let variant = PatternKind::Construct(ordering, self.cx.add_subpatterns(&[]));
+            let payload = self.cx.add_pattern(variant, ordering_ty, span);
+            let some = PatternKind::Construct(SOME, self.cx.add_subpatterns(&[(0, payload)]));
+            let yes = self.cx.add(ExprKind::Constant(1), self.cx.boolean(), span);
+            arms.push(Arm::new(self.cx.add_pattern(some, ty, span), None, yes));
+        }
+
+        let no = self.cx.add(ExprKind::Constant(0), self.cx.boolean(), span);
+        arms.push(Arm::new(self.cx.add_pattern(PatternKind::Wild, ty, span), None, no));
+        ExprKind::Match(Origin::AsIs, answer, self.cx.add_arms(&arms))
+    }
+
+    /// Two forms of a sequence can only be tested for equality, and `&mut [T]` has no impls.
+    fn are_compared_as_slices(&self, op: BinaryOp, left: Expr, right: Expr) -> bool
+        requires left { HasExpr self.now.cx left }
+        requires right { HasExpr self.now.cx right }
+    {
+        let (left_ty, right_ty) = (self.cx.ty(left), self.cx.ty(right));
+        if self.cx.head(left_ty) == self.cx.head(right_ty) {
+            return self.lang_of(left_ty) == Some(LangItem::MutSlice);
+        }
+        matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            && self.is_sequence(left)
+            && self.is_sequence(right)
+    }
+
+    /// `&operand[..]`
+    fn as_slice(&mut self, operand: Expr) -> Expr
+        requires { HasExpr self.old.cx operand }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let (ty, span) = (self.cx.ty(operand), self.cx.span(operand));
+        if matches!(
+            self.lang_of(ty),
+            Some(LangItem::RefSlice | LangItem::RefStr)
+        ) {
+            return operand;
+        }
+
+        if let Some((element, length)) = self.cx.as_array(ty)
+            && let Some(slice) = self.wide_type(LangItem::RefSlice, element)
+        {
+            let array = self.borrow(Access::Shared, operand);
+            return self.cx.add(ExprKind::ToSlice(array, length), slice, span);
+        }
+
+        if let Some(contents) = self.contents(operand)
+            && let Some(lent) = self.lend(span, contents, Access::Shared)
+        {
+            return lent;
+        }
+        self.reject(span, Error::MissingLangItem)
+    }
+
+    /// References of one type, if a side is like a path. `From` converts one kind to another.
+    fn as_paths(&mut self, left: Expr, right: Expr) -> Option<(Expr, Expr)>
+        requires { HasExpr self.old.cx left × HasExpr self.old.cx right }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfSome result (λ it. HasExpr self.new.cx it.0 × HasExpr self.new.cx it.1)
+        }
+    {
+        let (first, second) = (self.less_reference(left), self.less_reference(right));
+        let (first_ty, second_ty) = (self.cx.ty(first), self.cx.ty(second));
+        if self.cx.head(first_ty) == self.cx.head(second_ty)
+            || !(self.is_like_path(first_ty) || self.is_like_path(second_ty))
+        {
+            return None;
+        }
+
+        let (a, b) = (self.lent_target(first)?, self.lent_target(second)?);
+        if self.cx.head(self.cx.ty(a)) == self.cx.head(self.cx.ty(b)) {
+            Some((a, b))
+        } else if let Some(converted) = self.by_from(b, self.cx.ty(a)) {
+            Some((a, converted))
+        } else {
+            Some((self.by_from(a, self.cx.ty(b))?, b))
+        }
+    }
+
+    fn less_reference(&mut self, operand: Expr) -> Expr
+        requires { HasExpr self.old.cx operand }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        match self.behind_reference(operand) {
+            Some(place) => place,
+            None => operand,
+        }
+    }
+
+    /// `&*owner`, for a library type.
+    fn lent_target(&mut self, owner: Expr) -> Option<Expr>
+        requires { HasExpr self.old.cx owner }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        if !self.is_library_type(self.cx.ty(owner)) {
+            return None;
+        }
+        let place = self.unsized_target(owner)?;
+        self.lend(self.cx.span(owner), place, Access::Shared)
+    }
+
+    fn by_from(&mut self, value: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx value × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let types = [to, self.cx.ty(value)];
+        if self.fitting_impls(LangItem::From, &types) == 0 {
+            return None;
+        }
+        Some(self.call_trait(self.cx.span(value), LangItem::From, &types, &[value]))
+    }
+
+    /// How many impls of a lang trait could fit these arguments.
+    pub(crate) fn fitting_impls(&mut self, lang: LangItem, arguments: &[Ty]) -> u32
+        requires { HasTys self.old.cx arguments.now × NamesTrait lang }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Some(trait_id) = self.cx.lang(lang) else {
+            return 0;
+        };
+        let bound = self.cx.bound(trait_id, true, arguments);
+        self.cx.fitting_impls(trait_id, bound)
+    }
+}
+
+fn is_pointer(head: Head) -> bool {
+    matches!(head, Head::Pointer { .. } | Head::Function { .. })
+}
+
+pub(crate) fn trait_for(op: BinaryOp) -> LangItem
+    ensures { NamesTrait result }
+{
+    match op {
+        BinaryOp::Eq | BinaryOp::Ne => LangItem::PartialEq,
+        _ => LangItem::PartialOrd,
+    }
+}

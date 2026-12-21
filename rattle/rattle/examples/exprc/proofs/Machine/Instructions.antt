@@ -1,0 +1,198 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the instructions on registers do.
+
+mod Words
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+use Rattle.exprc.specs.Assembler as x86
+from Rattle.exprc.specs.Assembler use AluOp, Cond, Gpr, Instr
+from Rattle.exprc.specs.Numbers use bits
+from RattleIntegers.Integer use ℤ
+from RattleX86Execution.Environment use Environment, IsPaging, Post, Wp, context_of
+from RattleX86Execution.Proofs.Addresses use Yields-checkTarget
+from RattleX86Execution.Proofs.User use IsUserState-in64BitMode
+from RattleX86Execution.Trees use tree_wp
+from RattleX86Thread.Instructions use Computes, Integers
+from RattleX86Thread.Setup use Setup
+from RattleX86Words.Proofs.Words use zext_self
+from Words use and_self, dividend, divisor, low_product, quotient, quotient_fits, remainder
+use X86.Arith.Scalar
+from X86.Arith.Scalar use AluOp-apply, Cond-holds
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Table use get, set
+from X86.Init use Bool, eqBits, false, refl, true, ~~~◌, ◌#◌, ◌==◌, ◌≡◌
+use X86.Insn.ExecUnit
+use X86.Insn.General.Arithmetic
+use X86.Insn.General.Branch
+use X86.Insn.General.FlagChange
+use X86.Insn.General.Move
+from X86.Insn.Instr use dispatch, exec
+use X86.Insn.ReadWrite
+use X86.Machine.Prog
+from X86.Proofs.Basics use by_cases
+use X86.Sem.Access
+use X86.Sem.Registers
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem
+use X86.Sem.Stack
+from X86.State.Control use Flags, Flags-set
+from X86.State.Regs use Regs, eqGpr
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_ofNat
+from X86User.Machine.Interface use U64
+
+-- Unfolding this runs an instruction on registers, up to the operations on words.
+unfoldable pub on_registers : Unit {0}
+unfolding dispatch exec ExecUnit.Instr-unit ExecUnit.enter Prog.bind Prog.request Sem.pure Sem.◌>>=◌
+    Sem.regs Sem.cpu Sem.startRegs Sem.modifyRegs Sem.lift Sem.when Sem.raiseIf Sem.void
+    Registers.gpr Registers.setGpr Registers.setFlags ReadWrite.readGpr ReadWrite.writeGpr
+    ReadWrite.readReg ReadWrite.writeReg ReadWrite.RegMem-read ReadWrite.RegImm-read
+    ReadWrite.RegMemImm-read ReadWrite.RegMem-write
+on_registers = tt
+
+arithmetic : Unit {0}
+unfolding on_registers Arithmetic.run ReadWrite.Ndd-readSource ReadWrite.Ndd-dest
+    ReadWrite.Ndd-flagsFirst ReadWrite.RmwDest-flagsFirst ReadWrite.Ndd-modify
+    ReadWrite.RmwDest-modify AluOp-apply Arithmetic.AluOp-flags FlagChange.FlagEffect-write
+    FlagChange.write Arithmetic.logicFlags Arithmetic.productFlags FlagChange.undefinedFlags
+    Scalar.addFlags Scalar.subFlags Scalar.resultFlags Registers.undefine Registers.setFlag
+    Flags-set Sem.forM Sem.anyBool Sem.shows Prog.shows Prog.anyBool Prog.anyUpTo
+arithmetic = tt
+
+by_running :
+    {env : Environment} {action : Sem (Unit {0})} {regs : Regs} {memory : Contents}
+    {Then : Post (Unit {0})}
+    → tree_wp env.space
+        (λ fault last. IsPaging env last fault)
+        (λ result. Then result.0 result.1)
+        (action (context_of env) regs)
+        memory
+    → Wp env action regs memory Then
+by_running runs = record { out = record { out = runs } }
+
+-- A processor may compute its undefined flags, or leave any values in them.
+either : (P : Bool → Type 0) → P false → P true → (answer : Bool) → P answer
+either _ computed _ false = computed
+either _ _ anything true = anything
+
+mod _ (setup : Setup) (before : Integers) (bytes : ℕ → ℕ) (Then : Integers → (ℕ → ℕ) → Type 0) where
+  abbrev pub Sets : Instr → Gpr → U64 → Type 1
+  Sets instruction register value =
+      ((flags : Flags)
+        → Then (record before { gpr = set before.gpr register value; flags = flags }) bytes)
+      → Computes setup instruction before bytes Then
+
+  mod _ where
+    unfolding on_registers Move.run ReadWrite.TwoOperands-left ReadWrite.TwoOperands-readRight
+
+    pub mov_sets : (dst src : Gpr) → Sets (x86.mov dst src) dst (get before.gpr src)
+    mov_sets _ _ next _ _ _ _ user same has _ =
+        by_running (simp zext_self (_, _, refl, user.copies_forward, has, (rw (← same) at next) _))
+
+    pub mov_imm_sets :
+        (dst : Gpr) (value : ℕ) → Sets (x86.mov_imm dst value) dst (Bits.ofNat 64 value)
+    mov_imm_sets _ _ next _ _ _ _ user same has _ =
+        by_running (simp zext_self (_, _, refl, user.copies_forward, has, (rw (← same) at next) _))
+
+  mod _ where
+    unfolding arithmetic
+
+    pub neg_sets : (r : Gpr) → Sets (x86.neg r) r (BitVec.neg (get before.gpr r))
+    unfolding Scalar.UnaryOp-apply Scalar.UnaryOp-flags
+    neg_sets _ next _ _ _ _ user same has _ =
+        by_running (simp zext_self (_, _, refl, user.copies_forward, has, (rw (← same) at next) _))
+
+    pub not_sets : (r : Gpr) → Sets (x86.not r) r (~~~ get before.gpr r)
+    not_sets _ next _ _ _ _ user same has _ =
+        by_running (simp zext_self (_, _, refl, user.copies_forward, has, (rw (← same) at next) _))
+
+    pub alu_sets : (op : AluOp) (dst src : Gpr)
+        → Sets (x86.alu op dst src) dst (AluOp-apply (get before.gpr dst) (get before.gpr src) op)
+    alu_sets AluOp.add _ _ next _ _ _ _ user same has _ =
+        by_running (simp zext_self (_, _, refl, user.copies_forward, has, (rw (← same) at next) _))
+    alu_sets AluOp.sub _ _ next _ _ _ _ user same has _ =
+        by_running (simp zext_self (_, _, refl, user.copies_forward, has, (rw (← same) at next) _))
+    alu_sets _ _ _ next _ _ _ _ user same has _ =
+        let done = rw (← same) at next in
+        by_running (tt,
+          either _ (λ _. simp zext_self (_, _, refl, user.copies_forward, has, done _))
+            λ _. (tt, λ _ _. simp zext_self (_, _, refl, user.copies_forward, has, done _)))
+
+    pub imul_sets : (dst src : Gpr)
+        → Sets (x86.imul dst src) dst (BitVec.mul (get before.gpr dst) (get before.gpr src))
+    unfolding Arithmetic.lowProduct ReadWrite.Ndd-left ReadWrite.Ndd-write
+    imul_sets _ _ next _ _ _ _ user same has _ =
+        let done = rw (← same) at next in
+        by_running (
+          simp (zext_self, low_product) (tt,
+              either _ (λ _. (_, _, refl, user.copies_forward, has, done _))
+                λ _. (tt,
+                  λ _ _. (tt,
+                    λ _ _.
+                      (tt, λ _ _. (tt, λ _ _. (_, _, refl, user.copies_forward, has, done _)))))))
+
+    pub div_ten : (n : ℕ)
+        → n < 2 ^ 64
+        → get before.gpr Gpr.rax ≡ Bits.ofNat 64 n
+        → get before.gpr Gpr.rdx ≡ 0 # 64
+        → get before.gpr Gpr.rcx ≡ 10 # 64
+        → ((flags : Flags)
+            → Then
+                (record before {
+                  gpr =
+                      set
+                        (set before.gpr Gpr.rax (Bits.ofNat 64 (n / 10)))
+                        Gpr.rdx
+                        (Bits.ofNat 64 (n % 10));
+                  flags = flags;
+                })
+                bytes)
+        → Computes setup (x86.div Gpr.rcx) before bytes Then
+    unfolding Arithmetic.upperHalf Scalar.Sign-magnitude Scalar.Sign-negative Scalar.negateIf
+        Scalar.Sign-extend
+    div_ten n small rax rdx rcx next _ _ _ _ user same has _ =
+        let done = rw (← same) at next in
+        by_running (
+          simp (zext_self, rw (← same) at rax, rw (← same) at rdx, rw (← same) at rcx,
+              dividend n small, divisor, quotient n small, remainder n small, quotient_fits n small,
+              toNat_ofNat 64 10)
+            (tt,
+              either _ (λ _. (_, _, refl, user.copies_forward, has, done _))
+                λ _. (tt,
+                  λ _ _. (tt,
+                    λ _ _. (tt,
+                      λ _ _. (tt,
+                        λ _ _. (tt,
+                          λ _ _. (tt, λ _ _. (_, _, refl, user.copies_forward, has, done _)))))))))
+
+    pub tests : (r : Gpr)
+        → ((flags : Flags)
+            → flags.zf ≡ (get before.gpr r == 0 # 64)
+            → flags.sf ≡ Bits.msb (get before.gpr r)
+            → Then (record before { flags = flags }) bytes)
+        → Computes setup (x86.test r) before bytes Then
+    unfolding Arithmetic.testPair
+    tests _ next _ _ _ _ user same has _ =
+        let done = rw (← same) at next in
+        by_running (
+          simp (zext_self, and_self) (tt,
+              either _ (λ _. (_, _, refl, user.copies_forward, has, done _ refl refl))
+                λ _. (tt, λ _ _. (_, _, refl, user.copies_forward, has, done _ refl refl))))
+
+  pub jumps_if : (cond : Cond) (offset : ℤ)
+      → let target = BitVec.add before.rip (bits offset) in
+        Bits.toNat target < 2 ^ 47
+        → (Cond-holds before.flags cond ≡ true → Then (record before { rip = target }) bytes)
+        → (Cond-holds before.flags cond ≡ false → Then before bytes)
+        → Computes setup (x86.jump_if cond offset) before bytes Then
+  unfolding on_registers Branch.run Branch.taken Branch.jumpIf Branch.jumpTo Branch.relativeTarget
+      Stack.jump Access.fence Sem.ask
+  jumps_if cond _ low taken skipped env regs _ _ user same has _ = by_running (
+      by_cases (Cond-holds regs.flags cond)
+        (λ holds.
+          simp (holds, IsUserState-in64BitMode user, zext_self,
+              (Yields-checkTarget {context = context_of env} user _ (rw (← same) at low)).out)
+            (tt, λ _ _. (_, _, refl, user.copies_forward, has, (rw (← same) at taken) holds)))
+        λ fails. rw fails (_, _, refl, user.copies_forward, has, (rw (← same) at skipped) fails))

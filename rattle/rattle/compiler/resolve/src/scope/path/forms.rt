@@ -1,0 +1,349 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which form of a type or a trait a path means. `resolver/forms.rt` says what a form is.
+
+ghost { from Rattle.resolve.specs.Scopes use IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Terms use Adds, HasTrait, IsOneOf };
+ghost { from Rattle.types.specs.Closure.Mentions use sort_of };
+ghost { from Rattle.types.specs.Ranges use HasAll, count };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from Rattle.types.types use closed-Sort as Sort, item-ItemKind as ItemKind };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::Error;
+use crate::error::{Outcome, at};
+use crate::names::{Namespace, Target};
+use crate::resolver::Shape;
+use crate::scope::path::{after_levels, last_segment, next_term, no_arguments};
+use crate::scope::{Scope, is_self};
+use crate::terms::Arguments;
+use base::ItemId;
+use syntax::{Bound, GenericArgument, List, Path, Segment, SegmentArguments, Type, TypeKind};
+use types::proved::Inference;
+use types::{Head, Item, ItemKind, Lifetime, Scalar, Sort, Ty};
+
+/// A written type that ends in a `dyn`, such as `Mutex<dyn Trait>`.
+#[derive(Clone, Copy)]
+pub(crate) struct Tailed<'a> {
+    pub(crate) id: ItemId,
+    pub(crate) segment: Segment<'a>,
+    pub(crate) bounds: List<'a, Bound<'a>>,
+    /// What a `&` to it means, unless it has further arguments.
+    pub(crate) reference: Option<ItemId>,
+}
+
+impl<'a> Scope<'a> {
+    /// The item that takes the segment's arguments. If that is a form, this also gives its shape.
+    #[inline]
+    pub(crate) fn in_form(
+        &mut self,
+        item: &'a Item,
+        segment: Segment<'a>,
+    ) -> Outcome<(&'a Item, Option<Shape>)>
+        requires { IsOneOf (items_of self.old) item.now }
+        ensures keeps { Stays self.old self.new }
+        ensures has { IfOk result (λ it. IsOneOf (items_of self.old) it.0.now) }
+    {
+        let forms = &self.definitions().forms;
+        if forms.is_origin(item.id())
+            && let Some(shape) = self.shape_of_arguments(item, segment)
+            && let Some(target) = forms.find(item.id(), shape)
+        {
+            return Ok((at(segment.name().span(), self.item(target))?, Some(shape)));
+        }
+        Ok((item, None))
+    }
+
+    pub(crate) fn shape_of_arguments(&mut self, item: &Item, segment: Segment<'a>) -> Option<Shape>
+        ensures { Stays self.old self.new }
+    {
+        let mut position = after_levels(item, segment, self.level_argument_count(item, segment));
+        let GenericArgument::Type(first) = next_term(item, segment, &mut position)? else {
+            return None;
+        };
+
+        let shape = self.shape_of(first);
+        if shape == Shape::Sized && next_term(item, segment, &mut position).is_some() {
+            return None;
+        }
+        Some(shape)
+    }
+
+    fn shape_of(&mut self, written: Type<'a>) -> Shape
+        ensures { Stays self.old self.new }
+    {
+        match written.kind() {
+            TypeKind::Slice(_) => return Shape::Slice,
+            TypeKind::Dyn(_) => return Shape::Dyn,
+            _ => {}
+        }
+        if self.has_dyn_self && is_self(written) {
+            return Shape::Dyn;
+        }
+        if self.is_str(written) {
+            return Shape::Str;
+        }
+        if self.tailed(written).is_some() {
+            return Shape::Tail;
+        }
+        if self.dyn_alias(written).is_some() {
+            return Shape::Dyn;
+        }
+        match self.unsized_name(written) {
+            Some(name) => Shape::Named(name),
+            None => Shape::Sized,
+        }
+    }
+
+    /// The item, if this is one of the library's names with no size.
+    pub(crate) fn unsized_name(&mut self, written: Type<'a>) -> Option<ItemId>
+        ensures { Stays self.old self.new }
+    {
+        let TypeKind::Path(path) = written.kind() else {
+            return None;
+        };
+        if no_arguments(last_segment(path)).is_err() {
+            return None;
+        }
+        match self.item_named(path) {
+            Some(id) if self.definitions().forms.is_unsized(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The alias and its type, if this names an alias of a `dyn`.
+    pub(crate) fn dyn_alias(&mut self, written: Type<'a>) -> Option<(&'a Item, Ty, Segment<'a>)>
+        ensures keeps { Stays self.old self.new }
+        ensures has {
+            IfSome result λ it.
+              IsOneOf (items_of self.old) it.0.now × (it.0.now.kind ≡ ItemKind.Alias it.1)
+        }
+    {
+        let TypeKind::Path(path) = written.kind() else {
+            return None;
+        };
+        let id = self.item_named(path)?;
+        let item = self.item(id).ok()?;
+        match item.kind() {
+            ItemKind::Alias(ty) if is_dyn(item, *ty) => Some((item, *ty, last_segment(path))),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tailed(&mut self, written: Type<'a>) -> Option<Tailed<'a>>
+        ensures { Stays self.old self.new }
+    {
+        let TypeKind::Path(path) = written.kind() else {
+            return None;
+        };
+        let segment = last_segment(path);
+        let SegmentArguments::Angle(arguments) = segment.arguments() else {
+            return None;
+        };
+        let GenericArgument::Type(first) = arguments.get(0)? else {
+            return None;
+        };
+        let TypeKind::Dyn(bounds) = first.kind() else {
+            return None;
+        };
+
+        let id = self.item_named(path)?;
+        let form = self.definitions().forms.find(id, Shape::TailReference)?;
+        let reference = if arguments.len() == 1 {
+            Some(form)
+        } else {
+            None
+        };
+        Some(Tailed {
+            id,
+            segment,
+            bounds,
+            reference,
+        })
+    }
+
+    fn item_named(&mut self, path: Path<'a>) -> Option<ItemId>
+        ensures { Stays self.old self.new }
+    {
+        let first = path.segments().element(0).name();
+        if self.parameter_named(first.as_str()).is_some() {
+            return None;
+        }
+        match self.whole_path(path, Namespace::Types) {
+            Ok(Target::Item(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The lifetime of a `dyn` that has none written, and isn't directly borrowed.
+    pub(crate) fn owned_dyn_lifetime(&self) -> Lifetime {
+        if self.is_body {
+            Lifetime::Inferred
+        } else {
+            Lifetime::Static
+        }
+    }
+
+    /// Whether the module names this trait, or the origin that it shares this member with.
+    #[inline]
+    pub(crate) fn is_named_here(&self, trait_id: ItemId, member: &str) -> bool {
+        let (definitions, module) = (self.definitions(), self.module());
+        definitions.is_trait_in_scope(module, trait_id)
+            || matches!(self.origin_with(trait_id, member), Some(origin) if definitions.is_trait_in_scope(module, origin))
+            || self.is_brought_from_around(trait_id, member)
+    }
+
+    /// An impl's trait is in scope in the items that are nested in its members.
+    fn is_brought_from_around(&self, trait_id: ItemId, member: &str) -> bool {
+        let Some(id) = self.outer_impl else {
+            return false;
+        };
+        matches!(self.trait_of_impl(id), Ok(own) if self.brings(own, trait_id, member))
+    }
+
+    /// Whether an impl of `own` brings this trait's member into scope.
+    #[inline]
+    pub(crate) fn brings(&self, own: ItemId, trait_id: ItemId, member: &str) -> bool {
+        own == trait_id
+            || matches!(self.origin_with(trait_id, member), Some(origin) if origin == self.definitions().forms.origin_of(own))
+    }
+
+    pub(crate) fn origin_with(&self, form: ItemId, member: &str) -> Option<ItemId> {
+        let origin = self.definitions().forms.origin_of(form);
+        if origin != form && self.definitions().member(origin, member).is_some() {
+            Some(origin)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the item assumes this trait or a form of it, of something that may be in the type.
+    pub(crate) fn assumes_within(&self, types: &Inference, origin: ItemId, ty: Ty) -> bool
+        requires ready { IsReady self.now types.now }
+        requires has { Has types.now.table ty }
+    {
+        for fact in self.facts() {
+            if !matches!(types.head(fact.witness), Head::Impl(_))
+                && types.contains(ty, types.head(types.child(fact.bound, 0)))
+                && self.implies_form(fact.trait_id, origin)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn implies_form(&self, trait_id: ItemId, origin: ItemId) -> bool
+        requires { HasTrait (items_of self.now) trait_id }
+    {
+        let definitions = self.definitions();
+        for &form in definitions.forms.all() {
+            if form.origin == origin && definitions.implies(trait_id, form.target) {
+                return true;
+            }
+        }
+        definitions.implies(trait_id, origin)
+    }
+
+    /// `&'lifetime Name`
+    pub(crate) fn reference_form(
+        &self,
+        types: &mut Inference,
+        name: ItemId,
+        lifetime: Lifetime,
+    ) -> Result<Ty, Error>
+        requires { IsReady self.now types.old }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let target = self.definitions().forms.find(name, Shape::Reference);
+        let item = self.item(target.ok_or(Error::Unsized)?)?;
+        if !takes(item, 1, 0) {
+            return Err(Error::WrongArguments);
+        }
+        Ok(types.make(Head::Named(item.id()), &[lifetime], &[]))
+    }
+
+    /// The struct for the outer fields of a type that ends in a `dyn`, or else `()`.
+    pub(crate) fn tail_outer(&self, types: &mut Inference, tailed: Ty) -> Result<Ty, Error>
+        requires ready { IsReady self.now types.old }
+        requires tailed { Has types.old.table tailed }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let Head::Named(id) = types.head(tailed) else {
+            return Err(Error::Unsized);
+        };
+        let Some(outer) = self.definitions().forms.find(id, Shape::TailOuter) else {
+            return Ok(types.leaf(Head::Scalar(Scalar::Unit)));
+        };
+
+        let item = self.item(outer)?;
+        if !takes(item, 0, 0) {
+            return Err(Error::WrongArguments);
+        }
+        Ok(types.make(Head::Named(item.id()), &[], &[]))
+    }
+
+    /// `Form<'lifetime, object>`
+    pub(crate) fn tail_reference(
+        &self,
+        types: &mut Inference,
+        form: ItemId,
+        lifetime: Lifetime,
+        object: Ty,
+    ) -> Result<Ty, Error>
+        requires ready { IsReady self.now types.old }
+        requires object { Has types.old.table object }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let item = self.item(form)?;
+        if !takes(item, 1, 1) {
+            return Err(Error::WrongArguments);
+        }
+        Ok(types.make(Head::Named(item.id()), &[lifetime], &[object]))
+    }
+}
+
+/// Pushes the `dyn` that a type ends in, and then that type.
+pub(crate) fn push_tail(types: &Inference, tailed: Ty, arguments: &mut Arguments)
+    requires tailed { Has types.now.table tailed }
+    requires arguments { HasAll types.now.table arguments.old.terms }
+    ensures { HasAll types.now.table arguments.new.terms }
+{
+    arguments.push(types.child(tailed, 0));
+    arguments.push(tailed);
+}
+
+/// Whether an alias's type is a `dyn`.
+pub(crate) fn is_dyn(alias: &Item, ty: Ty) -> bool
+    requires { alias.now.kind ≡ ItemKind.Alias ty }
+{
+    alias.own_table().head_at(ty) == Head::Dyn
+}
+
+fn takes(item: &Item, lifetimes: usize, count: usize) -> bool
+    ensures {
+        IsTrue result
+        → (sort_of item.now.kind ≡ Sort.Data) × (length item.now.generics.parameters ≡ count)
+    }
+{
+    matches!(item.kind(), ItemKind::Type(_))
+        && item.generics().parameters().len() == count
+        && item.generics().lifetimes().len() == lifetimes
+        && item.generics().level().is_none()
+}
+
+/// The `T` of the argument `[T]`.
+pub(crate) fn element_of(argument: Option<GenericArgument<'_>>) -> Option<GenericArgument<'_>> {
+    if let Some(GenericArgument::Type(written)) = argument
+        && let TypeKind::Slice(element) = written.kind()
+    {
+        return Some(GenericArgument::Type(element));
+    }
+    argument
+}

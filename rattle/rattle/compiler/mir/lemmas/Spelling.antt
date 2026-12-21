@@ -1,0 +1,353 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How writes compose into bytes that a shape accepts.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+use Rattle.mir.specs.Internal.Parser
+from Rattle.mir.specs.Internal.Parser use Bytes, Parser, Raw, Writes, empty_raw, parse, raw
+from Rattle.mir.specs.Internal.Shape use
+    Kind, Shape, accepts_all, accepts_each, after_each, bool, both, counted_bytes, end, has_bytes,
+    has_counted, has_raw, has_u32, i64, inner, leaf, list, one_of, single, u32, u64, variant
+from Rattle.mir.specs.Internal.Sound use
+    AcceptsAll, Spells, SpellsAll, accepts, element_of, is_sound
+from Rattle.mir.specs.Lemmas.Parsers use
+    Writes-raw, Writes-raw-empty, Writes-u32-long, Writes-u32-small
+from Rattle.mir.specs.Lemmas.Soundness use is_sound_unfolds
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Tests use IsTrue
+from RattleLemmas.Widths use w32
+from native.Bool use eqb, ltb
+from native.List use length, length-append
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌≡◌
+
+same_after : (old : Bytes) {a b : Bytes} → old ++ a ≡ old ++ b → a ≡ b
+same_after [] same = same
+same_after (_ ∷ old) same = same_after old cc
+
+pub Spells-end : {old new : Bytes} → old ≡ new → Spells (end true) old new
+unfolding end
+Spells-end unchanged = record {
+  written = [];
+  appends = rw (append-nil, unchanged);
+  accepted = λ _. refl;
+  ends = λ _. refl;
+}
+
+pub Spells-both : (first second : Shape) {old middle new : Bytes}
+    → Spells first old middle
+    → Spells second middle new
+    → Spells (both first second) old new
+unfolding both
+Spells-both _ _ {old} x y = record {
+  written = x.written ++ y.written;
+  appends = cc (x.appends, y.appends, append_assoc old x.written y.written);
+  accepted = λ rest.
+      rw (append_assoc, x.ends (y.written ++ rest), x.accepted (y.written ++ rest))
+        (y.accepted rest);
+  ends = λ rest. rw (append_assoc, x.ends (y.written ++ rest)) (y.ends rest);
+}
+
+pub Spells-elsewhere : {shape : Shape} {old new : Bytes} (other written : Bytes)
+    → Spells shape old new
+    → new ≡ old ++ written
+    → Spells shape other (other ++ written)
+Spells-elsewhere {old = old} _ written spells appends =
+    let same : written ≡ spells.written = same_after old (cc only (spells.appends, appends)) in
+    record {
+      written = written;
+      appends = refl;
+      accepted = rw same spells.accepted;
+      ends = rw same spells.ends;
+    }
+
+pub Spells-leaf :
+    {A : Type 0} (parser : Parser A) (fits : Bytes → Bool) {value : A} {old new : Bytes}
+    (writes : Writes parser value old new)
+    → ((rest : Bytes) → IsTrue (fits (writes.written ++ rest)))
+    → Spells (leaf parser fits) old new
+Spells-leaf _ _ writes fits = record {
+  written = writes.written;
+  appends = writes.appends;
+  accepted = fits;
+  ends = λ rest. rw (writes.reads_back rest);
+}
+
+takes_one : (written rest : Bytes)
+    → (Parser.byte.run (written ++ [ 0 ])).1 ≡ [ 0 ]
+    → IsTrue (has_bytes 1 (written ++ rest))
+unfolding Parser.byte
+takes_one [] _ never = absurd (omega only (ap length never))
+takes_one (_ ∷ _) _ _ = grind_qf
+
+-- A byte that reads back was written.
+has_byte : {value : ℕ} {old new : Bytes} (writes : Writes Parser.byte value old new) (rest : Bytes)
+    → IsTrue (has_bytes 1 (writes.written ++ rest))
+has_byte writes rest = takes_one writes.written rest (rw (writes.reads_back [ 0 ]))
+
+pub Spells-bool :
+    {value : ℕ} {old new : Bytes} → Writes Parser.byte value old new → Spells bool old new
+unfolding bool
+Spells-bool writes = Spells-leaf _ _ writes (has_byte writes)
+
+pub Spells-one_of : (variants : List (List Shape)) {tag : ℕ} {old middle new : Bytes}
+    → Writes Parser.byte tag old middle
+    → Spells (variant tag 0 variants) middle new
+    → Spells (one_of variants) old new
+unfolding one_of
+Spells-one_of _ {old = old} x y = record {
+  written = x.written ++ y.written;
+  appends = cc (x.appends, y.appends, append_assoc old x.written y.written);
+  accepted = λ rest.
+      rw (append_assoc, x.reads_back (y.written ++ rest), has_byte x (y.written ++ rest))
+        (y.accepted rest);
+  ends = λ rest. rw (append_assoc, x.reads_back (y.written ++ rest)) (y.ends rest);
+}
+
+pub ruleset spelling = (Spells-end, Spells-both, Spells-one_of, sym)
+
+-- Unfolding this lets what a shape accepts be computed.
+unfoldable pub shaping : Unit {0}
+unfolding end both one_of
+shaping = tt
+
+pub Spells-u32-small :
+    (n : ℕ) {old new : Bytes} → n < 255 → Writes Parser.byte n old new → Spells u32 old new
+unfolding u32 has_u32
+Spells-u32-small n {old} small writes = record {
+  written = writes.written;
+  appends = writes.appends;
+  accepted = λ rest. rw (writes.reads_back rest, has_byte writes rest) (grind_qf only small);
+  ends = λ rest.
+      let whole = Writes-u32-small n small writes in
+      let same : writes.written ≡ whole.written =
+        same_after old (cc only (writes.appends, whole.appends)) in
+      rw (same, whole.reads_back rest);
+}
+
+has_more :
+    (n : ℕ) (written rest : Bytes) → length written ≡ n → IsTrue (has_bytes n (written ++ rest))
+has_more _ written rest size = grind_qf only (size, length-append written rest)
+
+pub Spells-u32-long : (n : ℕ) {old middle new : Bytes}
+    → n < 2 ^ 32
+    → Writes Parser.byte 255 old middle
+    → new ≡ middle ++ to_le_bytes w32 n
+    → Spells u32 old new
+unfolding u32 has_u32
+Spells-u32-long n {old} fits marks appends =
+    let whole = Writes-u32-long n fits marks appends in
+    let bytes = to_le_bytes w32 n in
+    let is_written : whole.written ≡ marks.written ++ bytes =
+      same_after old
+        (cc only (whole.appends, marks.appends, appends, append_assoc old marks.written bytes)) in
+    Spells-leaf _ _ whole λ rest.
+      rw
+        (is_written, append_assoc, marks.reads_back (bytes ++ rest), has_byte marks (bytes ++ rest))
+        (has_more 4 bytes rest refl)
+
+pub Spells-u64 : {n : ℕ} {old new : Bytes} (bytes : Bytes)
+    → Writes Parser.u64 n old new
+    → new ≡ old ++ bytes
+    → length bytes ≡ 8
+    → Spells u64 old new
+unfolding u64
+Spells-u64 {old = old} bytes writes appends size =
+    let same : writes.written ≡ bytes = same_after old (cc only (writes.appends, appends)) in
+    Spells-leaf _ _ writes λ rest. has_more 8 writes.written rest (rw same size)
+
+pub Spells-i64 : {n : ℕ} {old middle new : Bytes}
+    → Spells bool old middle
+    → Writes Parser.u64 n middle new
+    → Spells u64 middle new
+    → n < 2 ^ 63
+    → Spells i64 old new
+unfolding i64 u64
+Spells-i64 {middle = middle} sign writes spells small =
+    let same : writes.written ≡ spells.written =
+      same_after middle (cc only (writes.appends, spells.appends)) in
+    Spells-both _ _ sign (
+      Spells-leaf _ _ writes λ rest.
+        let fits : IsTrue (has_bytes 8 (writes.written ++ rest)) = rw same (spells.accepted rest) in
+        rw (writes.reads_back rest, fits) (grind_qf only small))
+
+pub Spells-counted_bytes : (bytes : Bytes) {old new : Bytes}
+    → Writes Parser.counted_bytes bytes old new
+    → Writes Parser.four_bytes (length bytes) old (old ++ to_le_bytes w32 (length bytes))
+    → new ≡ (old ++ to_le_bytes w32 (length bytes)) ++ bytes
+    → Spells counted_bytes old new
+unfolding counted_bytes has_counted
+Spells-counted_bytes bytes {old} writes counts appends =
+    let count = to_le_bytes w32 (length bytes) in
+    let is_count : counts.written ≡ count = sym (same_after old counts.appends) in
+    let is_written : writes.written ≡ count ++ bytes =
+      same_after old (cc only (writes.appends, appends, append_assoc old count bytes)) in
+    Spells-leaf _ _ writes λ rest.
+      rw (is_written, append_assoc, rw is_count at (counts.reads_back (bytes ++ rest)),
+          has_more 4 count (bytes ++ rest) refl)
+        (has_more _ bytes rest refl)
+
+pub Spells-raw-empty :
+    {old new : Bytes} → Writes Parser.byte 0 old new → Spells (leaf raw has_raw) old new
+unfolding has_raw u32
+Spells-raw-empty {old} writes =
+    let whole = Writes-raw-empty writes in
+    let count = Writes-u32-small 0 omega writes in
+    let spells = Spells-u32-small 0 omega writes in
+    let is_count : whole.written ≡ count.written =
+      same_after old (cc only (whole.appends, count.appends)) in
+    let is_spelled : count.written ≡ spells.written =
+      same_after old (cc only (spells.appends, count.appends)) in
+    Spells-leaf _ _ whole λ rest.
+      let fits : IsTrue (has_u32 (count.written ++ rest)) = rw is_spelled (spells.accepted rest) in
+      rw (is_count, count.reads_back rest, fits)
+
+pub Spells-raw : (packed : Raw) {old middle new : Bytes}
+    → Writes Parser.u32 (suc packed.count) old middle
+    → Spells u32 old middle
+    → Writes Parser.counted_bytes packed.bytes middle new
+    → Spells counted_bytes middle new
+    → Spells (leaf raw has_raw) old new
+unfolding has_raw u32 counted_bytes
+Spells-raw packed {old} {middle} count spells bytes counted =
+    let whole = Writes-raw packed count bytes in
+    let is_written : whole.written ≡ count.written ++ counted.written = same_after old (
+      cc only (whole.appends, count.appends, counted.appends,
+        append_assoc old count.written counted.written)) in
+    let is_spelled : count.written ≡ spells.written =
+      same_after old (cc only (spells.appends, count.appends)) in
+    Spells-leaf _ _ whole λ rest.
+      let later = counted.written ++ rest in
+      let fits : IsTrue (has_u32 (count.written ++ later)) =
+        rw is_spelled (spells.accepted later) in
+      let has_rest : IsTrue (has_counted later) = counted.accepted rest in
+      rw (is_written, append_assoc, count.reads_back later, fits, has_rest) grind_qf
+
+Spells-raw_if : (shape : Shape) (test : Raw → Bool) {packed : Raw} {old new : Bytes}
+    → ((input : Bytes) → shape.rest input ≡ (raw.run input).1)
+    → ((input : Bytes) → accepts shape input ≡ (has_raw input && test (parse raw input)))
+    → Writes raw packed old new
+    → Spells (leaf raw has_raw) old new
+    → IsTrue (test packed)
+    → Spells shape old new
+Spells-raw_if _ _ {old = old} rest_is accepts_is writes spells passes =
+    let same : writes.written ≡ spells.written =
+      same_after old (cc only (writes.appends, spells.appends)) in
+    record {
+      written = writes.written;
+      appends = writes.appends;
+      accepted = λ rest.
+          let fits : IsTrue (has_raw (writes.written ++ rest)) = rw same (spells.accepted rest) in
+          rw (accepts_is, writes.reads_back rest, fits) passes;
+      ends = λ rest. rw (rest_is, writes.reads_back rest);
+    }
+
+pub Spells-list : (element : Shape) {packed : Raw} {old new : Bytes}
+    → Writes raw packed old new
+    → Spells (leaf raw has_raw) old new
+    → AcceptsAll element packed
+    → Spells (list element) old new
+unfolding list
+Spells-list element =
+    Spells-raw_if (list element) (accepts_all element is_sound) (λ _. refl) λ _. refl
+
+pub Spells-inner : (kind : Kind) {packed : Raw} {old new : Bytes}
+    → Writes raw packed old new
+    → Spells (leaf raw has_raw) old new
+    → AcceptsAll (element_of kind) packed
+    → Spells (inner kind) old new
+unfolding inner
+Spells-inner kind {packed} writes spells accepted =
+    Spells-raw_if (inner kind) (is_sound kind) (λ _. refl) (λ _. refl) writes spells
+      (rw (is_sound_unfolds kind packed) accepted)
+
+pub Spells-single : (kind : Kind) {packed : Raw} {old new : Bytes}
+    → Writes raw packed old new
+    → Spells (leaf raw has_raw) old new
+    → packed.count ≡ 1
+    → AcceptsAll (element_of kind) packed
+    → Spells (single kind) old new
+unfolding single
+Spells-single kind {packed} writes spells one accepted =
+    let is_one : eqb packed.count 1 ≡ true = grind_qf only one in
+    Spells-raw_if (single kind) (λ it. eqb it.count 1 && is_sound kind it) (λ _. refl) (λ _. refl)
+      writes spells (rw (is_one, is_sound_unfolds kind packed) accepted)
+
+mod _ (element : Shape) where
+  pub SpellsAll-empty : SpellsAll element empty_raw
+  SpellsAll-empty = record { accepted = λ _. refl; ends = λ _. refl }
+
+  after_last : (n : ℕ) (input : Bytes)
+      → after_each element (suc n) input ≡ element.rest (after_each element n input)
+  after_last zero _ = refl
+  after_last (suc n) input = after_last n (element.rest input)
+
+  accepts_last : (n : ℕ) (input : Bytes)
+      → IsTrue (accepts_each element is_sound n input)
+      → IsTrue (element.accepts is_sound (after_each element n input))
+      → IsTrue (accepts_each element is_sound (suc n) input)
+  accepts_last zero _ _ last = rw last
+  accepts_last (suc n) input earlier last =
+      let later = accepts_last n (element.rest input) (grind_qf only earlier) last in
+      grind_qf only (earlier, later)
+
+  pub SpellsAll-more : {old new : Raw}
+      → SpellsAll element old
+      → new.count ≡ old.count + 1
+      → Spells element old.bytes new.bytes
+      → SpellsAll element new
+  SpellsAll-more {old} {new} earlier counts last =
+      let next : new.count ≡ suc old.count = omega in
+      let input : (rest : Bytes) → new.bytes ++ rest ≡ old.bytes ++ (last.written ++ rest) =
+        λ rest. cc (last.appends, append_assoc old.bytes last.written rest) in
+      record {
+        accepted = λ rest.
+            rw (next, input rest)
+              (accepts_last old.count _ (earlier.accepted (last.written ++ rest))
+                (rw (earlier.ends (last.written ++ rest)) (last.accepted rest)));
+        ends = λ rest.
+            rw (next, input rest, after_last, earlier.ends (last.written ++ rest)) (last.ends rest);
+      }
+
+  after_more : (m n : ℕ) (input : Bytes)
+      → after_each element (m + n) input ≡ after_each element n (after_each element m input)
+  after_more zero n _ = let same : 0 + n ≡ n = omega in rw same
+  after_more (suc m) n input =
+      let next : suc m + n ≡ suc (m + n) = omega in rw next (after_more m n (element.rest input))
+
+  accepts_more : (m n : ℕ) (input : Bytes)
+      → IsTrue (accepts_each element is_sound m input)
+      → IsTrue (accepts_each element is_sound n (after_each element m input))
+      → IsTrue (accepts_each element is_sound (m + n) input)
+  accepts_more zero n _ _ later = let same : 0 + n ≡ n = omega in rw same later
+  accepts_more (suc m) n input earlier later =
+      let next : suc m + n ≡ suc (m + n) = omega in
+      let others = accepts_more m n (element.rest input) (grind_qf only earlier) later in
+      rw next (grind_qf only (earlier, others))
+
+  pub SpellsAll-joined : {old later new : Raw}
+      → SpellsAll element old
+      → SpellsAll element later
+      → new.count ≡ old.count + later.count
+      → new.bytes ≡ old.bytes ++ later.bytes
+      → SpellsAll element new
+  SpellsAll-joined {old} {later} first second counts appends = record {
+    accepted = λ rest.
+        rw (counts, appends, append_assoc old.bytes later.bytes rest)
+          (accepts_more old.count later.count _ (first.accepted (later.bytes ++ rest))
+            (rw (first.ends (later.bytes ++ rest)) (second.accepted rest)));
+    ends = λ rest.
+        rw (counts, appends, append_assoc old.bytes later.bytes rest, after_more,
+            first.ends (later.bytes ++ rest))
+          (second.ends rest);
+  }
+
+  pub none_are_accepted : (packed : Raw) → packed.count ≡ 0 → AcceptsAll element packed
+  unfolding accepts_all
+  none_are_accepted _ none = rw none
+
+  pub SpellsAll-accepted : {packed : Raw} → SpellsAll element packed → AcceptsAll element packed
+  unfolding accepts_all
+  SpellsAll-accepted {packed} spells = rw (append-nil packed.bytes) at (spells.accepted [])

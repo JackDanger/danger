@@ -1,0 +1,243 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Statics, descriptors, tables and thread locals.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌/◌, ◌^◌
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Expressions use declares_method, impl_of, method_of, scalar_value
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use is_overlaid, layout_of
+from RattleLanguage.Layout.Rules use Arrangement
+from RattleLanguage.Layout.Shapes use is_number
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    Constant, Constants, Impl, IntTy, Static, StaticId, Term, Ty, aggregate_constant,
+    function_constant, int, next_constant, no_constants, non_null, raw_pointer, repeat_constant,
+    scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, instance_of, instantiate, lookup, maybe_uninit_of, part_of,
+    same_type, scalar, simd_of, variants_of
+from RattleLanguage.Value use
+    Byte, Callee, Value, Values, aggregate, byte, eqb_IntTy, next_value, no_provenance, no_values,
+    uninit, width
+from RattleMini.Chunks use Chunk, Datum, Piece, lay, literal, pointer, repeated, sorted, zeros
+from RattleMini.Item use Item, Places, descriptor_item, function_item, static_item, table_item
+from RattleMini.Layouts use arrangement, extent
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub digits : (count n : ℕ) → List ℕ
+digits zero _ = []
+digits (suc count) n = (n % 256) ∷ digits count (n / 256)
+
+abbrev pub number_in : Byte → Option ℕ
+number_in uninit = some 0
+number_in (byte n no_provenance) = some n
+number_in _ = none
+
+abbrev pub spelled : (size : ℕ) → Bytes → Option (List ℕ)
+spelled zero _ = some []
+spelled (suc size) bytes =
+    bind (number_in (bytes 0))
+      λ first. bind (spelled size λ i. bytes (suc i)) λ rest. some (first ∷ rest)
+
+abbrev pub is_int : IntTy → Option Concrete → Bool
+is_int wanted (some (scalar (int own))) = eqb_IntTy own wanted
+is_int _ _ = false
+
+abbrev pub is_pointer : Concrete → Bool
+is_pointer (scalar raw_pointer) = true
+is_pointer (scalar non_null) = true
+is_pointer _ = false
+
+abbrev pub points : Places → Concrete → Item → (addend : ℕ) → Option (List Chunk)
+points places ty item addend =
+    only_if (is_some (places item) && (is_pointer ty && ltb addend (2 ^ 31)))
+      [ pointer item addend ]
+
+abbrev pub as_elements : Concrete → Option (Concrete × ℕ)
+as_elements (array_of element count) = some (element, count)
+as_elements (simd_of lane count) = some (lane, count)
+as_elements _ = none
+
+abbrev pub tag_pieces : Arrangement → (variant : ℕ) → Option (List Piece)
+tag_pieces shape variant = elim (bind (get_elem? shape.tags variant) λ tag. tag) [
+  | some n ↦ some [ (shape.tag.start, [ literal (digits shape.tag.size n) ]) ]
+  | none ↦ only_if (is_number variant shape.untagged) []
+]
+
+-- `is_listed` says which statics the program has.
+mod _ (is_listed : StaticId → Bool) (places : Places) (context : Context) where
+  -- The value of a constant that points to nothing.
+  abbrev mutual
+    pub closed : Constant → Option Value
+    closed (scalar_constant ty bits) = scalar_value context ty bits
+    closed (aggregate_constant ty variant fields) =
+        bind (concrete context ty)
+          λ own. bind (all_closed fields) λ values. some (aggregate own variant values)
+    closed _ = none
+
+    pub all_closed : Constants → Option Values
+    all_closed no_constants = some no_values
+    all_closed (next_constant first rest) =
+        bind (closed first) λ value. bind (all_closed rest) λ values. some (next_value value values)
+
+  -- For small types, the semantics is fast enough.
+  abbrev pub by_semantics : Concrete → Constant → Option (List Chunk)
+  by_semantics ty it = bind (layout_of context.declarations ty) λ layout.
+      bind (bind (closed it) (layout.encode 0))
+        λ bytes. bind (spelled layout.size bytes) λ numbers. some [ literal numbers ]
+
+  abbrev pub if_same : {A : Type 0} → Ty → Concrete → (Unit {0} → Option A) → Option A
+  if_same ty wanted next =
+      bind (concrete context ty)
+        λ own. elim (same_type own wanted) [ true ↦ next tt | false ↦ none ]
+
+  -- A packed type's fields and a union's bytes are left to the semantics too.
+  abbrev pub is_restricted : Concrete → Bool
+  is_restricted (instance_of id _) = elim (context.declarations.types id) [
+    | some definition ↦
+        is_some definition.repr.valid || is_some definition.repr.pack
+        || is_overlaid definition.repr
+    | none ↦ true
+  ]
+  is_restricted _ = false
+
+  abbrev pub scalar_chunks : Concrete → Ty → (bits : ℕ) → Option (List Chunk)
+  scalar_chunks (maybe_uninit_of inner) ty bits =
+      if_same ty (maybe_uninit_of inner)
+        λ _. bind (extent context.declarations inner) λ it. only_if (eqb bits 0) [ zeros it.size ]
+  scalar_chunks (scalar (int own)) ty bits = elim (is_int own (concrete context ty)) [
+    | true ↦ only_if (ltb bits (2 ^ width own)) [ literal (digits (width own / 8) bits) ]
+    | false ↦ none
+  ]
+  scalar_chunks (scalar own) ty bits = by_semantics (scalar own) (scalar_constant ty bits)
+  scalar_chunks _ _ _ = none
+
+  -- The type has a layout.
+  abbrev mutual
+    pub chunks_of : Concrete → Constant → Option (List Chunk)
+    chunks_of wanted (scalar_constant ty bits) = scalar_chunks wanted ty bits
+    chunks_of wanted (aggregate_constant ty variant fields) = if_same ty wanted λ _.
+        elim (as_elements wanted) [
+          | some (element, count) ↦ elim (eqb variant 0) [
+            | true ↦ elements_of element count fields
+            | false ↦ none
+          ]
+          | none ↦ elim (is_restricted wanted) [
+            | true ↦ by_semantics wanted (aggregate_constant ty variant fields)
+            | false ↦ bind (arrangement context.declarations wanted) λ shape.
+                bind (get_elem? shape.offsets variant) λ offsets.
+                  bind (bind (variants_of context.declarations wanted) λ all. get_elem? all variant)
+                    λ types. bind (fields_of offsets types fields) λ pieces.
+                      bind (tag_pieces shape variant)
+                        λ tag. lay 0 shape.extent.size (sorted (tag ++ pieces))
+          ]
+        ]
+    chunks_of wanted (repeat_constant ty count element) = if_same ty wanted λ _.
+        bind (as_elements wanted) λ (own, length). elim (eqb count length) [
+          | true ↦ bind (chunks_of own element) λ one. some (repeated count one)
+          | false ↦ none
+        ]
+    chunks_of wanted (function_constant id indices) =
+        bind (traverse (lookup context.environment) indices) λ arguments.
+          points places wanted (descriptor_item (record { id = id; generic_args = arguments })) 8
+    chunks_of wanted (table_constant index) =
+        bind (lookup context.environment index)
+          λ witness. points places wanted (table_item witness) 0
+    chunks_of wanted (static_constant id offset) = elim (is_listed id) [
+      | true ↦ points places wanted (static_item id) offset
+      | false ↦ none
+    ]
+
+    pub elements_of : Concrete → (count : ℕ) → Constants → Option (List Chunk)
+    elements_of _ count no_constants = only_if (eqb count 0) []
+    elements_of ty count (next_constant first rest) = elim count [
+      | zero ↦ none
+      | suc fewer ↦
+          bind (chunks_of ty first)
+            λ one. bind (elements_of ty fewer rest) λ more. some (one ++ more)
+    ]
+
+    pub fields_of : (offsets : List ℕ) → List Concrete → Constants → Option (List Piece)
+    fields_of offsets types no_constants =
+        only_if (eqb (length offsets) 0 && eqb (length types) 0) []
+    fields_of offsets types (next_constant first rest) = elim offsets [
+      | [] ↦ none
+      | offset ∷ later ↦ elim types [
+        | [] ↦ none
+        | ty ∷ others ↦
+            bind (chunks_of ty first)
+              λ one. bind (fields_of later others rest) λ more. some ((offset, one) ∷ more)
+      ]
+    ]
+
+abbrev pub word : ℕ → Chunk
+word n = literal (digits 8 n)
+
+mod _ (declarations : Declarations) where
+  abbrev pub closed_context : List Term → Option Context
+  closed_context terms =
+      bind (instantiate declarations (record { parameter_count = 0; terms = terms }) [])
+        λ environment. some (record { declarations = declarations; environment = environment })
+
+  unfoldable pub static_datum : (is_listed : StaticId → Bool) → Places → Static → Option Datum
+  static_datum is_listed places item = bind (closed_context item.terms) λ context.
+      bind (concrete context item.type) λ ty. bind (extent declarations ty) λ it.
+        bind (chunks_of is_listed places context ty item.initial)
+          λ chunks. some (record { chunks = chunks; align = it.align; is_writable = item.writable })
+
+  unfoldable pub local_contents : StaticId → Option Contents
+  local_contents id = bind (declarations.thread_locals id) λ item.
+      bind (closed_context item.terms) λ context.
+        bind (concrete context item.type)
+          λ ty. bind (extent declarations ty) λ it. some (Kinds.ThreadLocal it.size it.align)
+
+  mod _ (witness : Concrete) (impl : Impl) where
+    abbrev pub method_word : (index : ℕ) → Option Chunk
+    method_word index = elim (method_of declarations witness impl.trait index []) [
+      | some callee ↦ some (pointer (descriptor_item callee) 8)
+      | none ↦ only_if (not (declares_method witness impl.trait index impl)) (zeros 8)
+    ]
+
+    abbrev pub part_word : (index : ℕ) → Option Chunk
+    part_word index = elim (part_of declarations declarations.limits.max_type_depth witness index) [
+      | some part ↦ some (pointer (table_item part) 0)
+      | none ↦ only_if (not (ltb index (length impl.parts))) (zeros 8)
+    ]
+
+    abbrev pub rows : (count from : ℕ) → Option (List Chunk)
+    rows zero _ = some []
+    rows (suc count) from = bind (method_word from) λ method.
+        bind (part_word from)
+          λ part. bind (rows count (suc from)) λ rest. some (method ∷ part ∷ rest)
+
+  abbrev pub table_chunks : Concrete → Option (List Chunk)
+  table_chunks it = elim (impl_of declarations it) [
+    | some impl ↦ rows it impl (suc (max (length impl.methods) (length impl.parts))) 0
+    | none ↦ elim (extent declarations it) [
+      | some found ↦
+          only_if (ltb found.size (2 ^ 64) && ltb found.align (2 ^ 64))
+            [ word found.size, word found.align ]
+      | none ↦ some [ zeros 16 ]
+    ]
+  ]
+
+  unfoldable pub table_datum : Concrete → Option Datum
+  table_datum it =
+      bind (table_chunks it)
+        λ chunks. some (record { chunks = chunks; align = 8; is_writable = false })
+
+unfoldable pub descriptor_datum : Callee → Datum
+descriptor_datum callee = record {
+  chunks = [ pointer (function_item callee) 0 ];
+  align = 8;
+  is_writable = false;
+}

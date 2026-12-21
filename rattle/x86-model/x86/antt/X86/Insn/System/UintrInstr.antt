@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Masking, sending and returning from user interrupts. SDM 3A 9.6 to 9.8.
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size32Up}
+use X86.Base.Size.Size.{b64}
+use X86.Base.Table
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Init.{
+  Bool, Nat, [], addBits, addNat, eqBits, false, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌,
+  ◌&&◌, ◌+++◌, ◌+◌, ◌<<<◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Request.{Req}
+use X86.Msr.ApicMsr
+use X86.Msr.ApicMsr.{ApicMsr}
+use X86.Sem.Access.{implicitRmw, loadAs, locateLinear}
+use X86.Sem.ControlFlow.{addSsp, loadShadow}
+use X86.Sem.Fault.{gp, gpIf, udIf}
+use X86.Sem.Physical.{Atomicity}
+use X86.Sem.Registers.{setFlags, setGpr, setOnlyFlag, setSystemFlags, setUintr}
+use X86.Sem.Sem.{Sem, anyOf, ask, cpu, par, raise, regs, when, ◌>>=◌, ◌>>◌}
+use X86.Sem.Stack.{jump, stackWord}
+use X86.State.Control.{Flag, Flags-ofBits, SystemFlags-ofBits}
+use X86.State.Interrupt.{ControlFault, Exception}
+use X86.State.Mode.{Regs-inUserMode, Regs-shadowActive}
+use X86.State.Regs.{Gpr}
+use X86.State.Translation.{AccessKind, Privilege}
+use X86.State.Uintr
+use X86.Syntax.System.{UintrInstr}
+use X86.Syntax.System.UintrInstr.{clui, senduipi, stui, testui, uiret}
+
+-- A mismatch may be reported as a near return (Intel erratum SPR58).
+unfoldable pub popShadowReturn : (rip : Bits 64) → Sem Unit
+popShadowReturn rip = do
+  when ((← loadShadow 64 (← regs).ssp) != rip) do
+    raise (Exception.controlProtection (← anyOf ControlFault.farReturn [ ControlFault.nearReturn ]))
+  addSsp (8 # 64)
+
+-- The flags that belong to the kernel are kept. With `uiretUif`, user interrupts stay masked if
+-- bit 1 is clear.
+unfoldable pub loadUserFlags : (v : Bits 64) → Sem Unit
+loadUserFlags v = do
+  let g = SystemFlags-ofBits v
+  let enabled = Bits.bit v 1 || ! CpuModel-has (← cpu) Feature.uiretUif
+  setFlags λ _. Flags-ofBits v
+  setSystemFlags λ f. record f { tf = g.tf; nt = g.nt; rf = g.rf; ac = g.ac; id = g.id }
+  setUintr λ u. record u { uif = enabled }
+
+unfoldable pub execUiret : Sem Unit
+execUiret = do
+  (rip, (rflags, rsp)) ← par (stackWord b64 0) (par (stackWord b64 8) (stackWord b64 16))
+  jump rip
+  when (Regs-shadowActive (← regs)) (popShadowReturn rip)
+  loadUserFlags rflags
+  setGpr Gpr.rsp rsp
+
+-- A receiver's descriptor. Bit 0 says that a notification is on its way and bit 1 suppresses
+-- them. The upper half is the set of posted vectors. SDM 3A Table 9-1.
+abbrev pub Upid : Type 0
+Upid = Bits 128
+
+unfoldable pub Upid-valid : (d : Upid) → Bool
+Upid-valid d = Bits.slice d 2 14 == 0 # 14 && Bits.slice d 24 8 == 0 # 8
+
+unfoldable pub Upid-wantsNotification : (d : Upid) → Bool
+Upid-wantsNotification d = Bits.slice d 0 2 == 0 # 2
+
+unfoldable pub Upid-notificationVector : (d : Upid) → Bits 8
+Upid-notificationVector d = Bits.slice d 16 8
+
+-- An invalid descriptor is left as it is.
+unfoldable pub Upid-post : (d : Upid) (vector : Nat) → Upid
+Upid-post d vector =
+    if Upid-valid d
+    then d ||| Bits.ofFlags 128 [ (0, Upid-wantsNotification d), (64 + vector, true) ]
+    else d
+
+-- In xAPIC mode an ID has 8 bits, and FFH is a broadcast. SDM 2 SENDUIPI, 3A 13.6.2.1.
+unfoldable pub Upid-destination : (d : Upid) (x2Mode : Bool) → Bits 32
+Upid-destination d x2Mode =
+    if x2Mode then Bits.slice d 32 32
+    else if Bits.slice d 40 8 == 0xFF # 8 then Bits.allOnes 32
+    else Bits.zext 32 (Bits.slice d 40 8)
+
+-- The notification is a command to the interrupt controller.
+unfoldable pub Upid-notify : (d : Upid) → Sem Unit
+Upid-notify d = do
+  a ← ask Req.readApic
+  ApicMsr.write ApicMsr.icr
+      (Upid-destination d a.x2Mode +++ Bits.zext 32 (Upid-notificationVector d))
+
+-- Below level 3, the AC flag may let these accesses reach user pages. SDM 3A 4.2.
+unfoldable pub locateForSend : (la : Bits 64) (kind : AccessKind) → Sem Loc
+locateForSend la kind = do
+  r ← regs
+  let explicit =
+      if r.systemFlags.ac && ! Regs-inUserMode r then [ Privilege.supervisor true ] else []
+  locateLinear r la 16
+      (record {
+        kind = kind;
+        privilege = (← anyOf Privilege.implicit explicit);
+        width = Size32Up.b64;
+      })
+      gp
+
+-- An entry of the target table. SDM 3A 9.8.
+abbrev pub Uitte : Type 0
+Uitte = Bits 128
+
+-- The valid bit is set, reserved bits are clear and the descriptor is aligned.
+unfoldable pub Uitte-valid : (e : Uitte) → Bool
+Uitte-valid e = Bits.slice e 0 8 == 1 # 8 && Bits.slice e 14 56 == 0 # 56
+
+unfoldable pub Uitte-vector : (e : Uitte) → Nat
+Uitte-vector e = Bits.field e 8 6
+
+unfoldable pub Uitte-upidAddress : (e : Uitte) → Bits 64
+Uitte-upidAddress e = Bits.lane e 64 1
+
+unfoldable pub execSenduipi : (notify : Upid → Sem Unit) (index : Bits 64) → Sem Unit
+execSenduipi notify index = do
+  let u = (← regs).uintr
+  udIf (! Uintr.maySend u)
+  gpIf (Bits.ult (Bits.zext 64 u.uittSize) index)
+  loc ← locateForSend ((u.uittAddr &&& ~~~ 15 # 64) + (index <<< 4)) AccessKind.read
+  entry ← loadAs Atomicity.bytewise 128 loc
+  gpIf (! Uitte-valid entry)
+  receiver ← locateForSend (Uitte-upidAddress entry) AccessKind.write
+  old ← implicitRmw receiver λ x. Upid-post x (Uitte-vector entry)
+  gpIf (! Upid-valid old)
+  when (Upid-wantsNotification old) (notify old)
+
+unfoldable pub run : (i : UintrInstr) → Sem Unit
+run i = do
+  r ← regs
+  udIf (! r.cr4.uintr)
+  elim i [
+    | clui ↦ setUintr λ u. record u { uif = false }
+    | stui ↦ setUintr λ u. record u { uif = true }
+    | testui ↦ setOnlyFlag Flag.cf r.uintr.uif
+    | uiret ↦ execUiret
+    | senduipi index ↦ execSenduipi Upid-notify (Table.get r.gpr index)
+  ]

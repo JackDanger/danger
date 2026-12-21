@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the builder rewrites the rows of blocks and exits, and what it learns in an arm.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.specializer.specs.Internal.Tables use
+    HasFlags, flags_of, instruction_of, op_of, tables_of
+from Rattle.specializer.specs.Internal.Terms.Meaning use Graph
+from Rattle.specializer.specs.Internal.Terms.Shapes use HasVariants
+from Rattle.specializer.specs.Internal.Terms.Steps use Steps
+from Rattle.specializer.specs.Internal.Terms.Table use graph_of
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use code-Instruction as Instruction
+from Rattle.specializer_rules.specs.Building use AreLinked, is_target, no_index
+from Rattle.specializer_rules.specs.Moves use Retargets, holder_for, linked
+from Rattle.specializer_rules.specs.Open use row
+from Rattle.specializer_rules.specs.Scoping use is_moved
+from RattleLanguage.Types use Declarations
+from RattleLemmas.Options use IfSome
+from RattleSpecializer.Code use Listing, Op, Span, Store
+from RattleUsable.Conditions use Each
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as Maybe, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub WasBlock : (old : List Instruction) (position ty : ℕ) → Type 0
+WasBlock old position ty =
+    (was : Instruction) × (get_elem? old position ≡ some was)
+    × (op_of was.op ≡ Op.block)
+    × (was.ty ≡ ty)
+
+pub record IsMoved (old : List Instruction) (ended : Option ℕ) (count position : ℕ)
+    (it : Instruction) : Type 0 where
+  pub is_one : is_moved (op_of it.op) ≡ true
+  pub flags : it.flags ≡ flags_of (op_of it.op)
+  pub ends : op_of it.op ≡ Op.end_block → (ended ≡ some it.c) × (suc position ≡ count)
+  pub starts : op_of it.op ≡ Op.block → WasBlock old position it.ty
+
+-- Each row was there, or is of a block or an exit. Only `ended` may end, in the last row.
+abbrev pub OnlyMoves : (old new : List Instruction) (ended : Option ℕ) → Type 0
+OnlyMoves old new ended =
+    (position : ℕ) (it : Instruction)
+    → get_elem? new position ≡ some it
+    → (get_elem? old position ≡ some it) ⊎ IsMoved old ended (length new) position it
+
+abbrev pub CanHold : Listing → (holder : ℕ) → Type 0
+CanHold out holder = (is_target (row out holder).op ≡ true) ⊎ ((row out holder).op ≡ Op.exit)
+
+pub record CanLink (out : List Instruction) (position target : ℕ) : Type 0 where
+  pub has_exit : position < length out
+  pub has_target : target < length out
+  pub has_holder : holder_for (map instruction_of out) position target < length out
+
+pub record Links (old new : List Instruction) (position target : ℕ) : Type 0 where
+  pub is : map instruction_of new ≡ linked (map instruction_of old) position target
+  pub moves :
+      let out = map instruction_of old in
+      Each HasFlags old → CanHold out (holder_for out position target) → OnlyMoves old new none
+
+pub record CanRedirect (out : List Instruction) (gone target : ℕ) : Type 0 where
+  pub links : AreLinked (map instruction_of out)
+  pub is_block : (row (map instruction_of out) gone).op ≡ Op.block
+  pub is_one : is_target (row (map instruction_of out) target).op ≡ true
+  pub is_outside : target < gone
+  pub flagged : Each HasFlags out
+
+abbrev pub Redirects : (old new : List Instruction) (gone target : ℕ) → Type 0
+Redirects old new gone target =
+    Retargets (map instruction_of old) (map instruction_of new) gone target []
+    × OnlyMoves old new none
+
+abbrev pub FollowsNoEnd : List Instruction → (position : ℕ) → Type 0
+FollowsNoEnd out position =
+    (last : ℕ) → suc last ≡ position → ¬ ((row (map instruction_of out) last).op ≡ Op.end_block)
+
+abbrev pub NoBlockJustEnded : List Instruction → Type 0
+NoBlockJustEnded out = FollowsNoEnd out (length out)
+
+abbrev pub LastHasBlock : List Instruction → Type 0
+LastHasBlock out =
+    (last : Instruction)
+    → length out ≤ no_index
+    → get_elem? out (length out - 1) ≡ some last
+    → op_of last.op ≡ Op.end_block
+    → last.c < length out
+
+abbrev pub PopsEnd : (old new : List Instruction) (may_stay : Bool) → Maybe Instruction → Type 0
+PopsEnd old new _ (Some end) = (old ≡ new ++ [ end ]) × (op_of end.op ≡ Op.end_block)
+PopsEnd old new may_stay None = (new ≡ old) × (may_stay ≡ false → NoBlockJustEnded old)
+
+-- The last row was the first in the block's list of exits, and is gone.
+pub record TookBack (old new : Builder) (position : ℕ) : Type 0 where
+  pub front : List Instruction
+  pub last : Instruction
+  pub block : Instruction
+  pub was : old.out ≡ front ++ [ last ]
+  pub has_block : get_elem? front position ≡ some block
+  pub is_first : (block.b ≡ length front) × (length front < no_index)
+  pub is_plain : FollowsNoEnd old.out block.b
+  pub is :
+      new ≡ record old {
+        out = set front position (record block { b = last.b });
+        is_reachable = true;
+      }
+
+-- ## What an arm shows
+
+abbrev pub HasArm : Store → (arm : ℕ) → Type 0
+HasArm all arm =
+    (keys : Span) × (get_elem? all.arms arm ≡ some keys)
+    × (keys.len ≡ 1 → keys.start < length all.keys)
+
+abbrev pub IsOnlyKey : Store → (arm key : ℕ) → Type 0
+IsOnlyKey all arm key =
+    (keys : Span) × (get_elem? all.arms arm ≡ some keys)
+    × (keys.len ≡ 1)
+    × (get_elem? all.keys keys.start ≡ some key)
+
+abbrev pub HasStoredType : Builder → Type 0
+HasStoredType b =
+    (it : Instruction) × (get_elem? b.out b.stored.storage ≡ some it)
+    × (it.c < length b.terms.nodes)
+
+pub record CountsVariants (old new : Builder) (count arm : ℕ) (result : Bool) : Type 0 where
+  pub steps : Steps old.terms new.terms λ declarations.
+      result ≡ true
+      → (arm ≡ 1)
+        × (count ≡ 2)
+        × HasVariants declarations
+            (graph_of new.terms)
+            (row (map instruction_of old.out) old.stored.storage).c
+            2
+  pub own : new.terms.own ≡ old.terms.own
+
+abbrev pub IsShownBy : Declarations → Graph → Builder → (first count arm variant : ℕ) → Type 0
+IsShownBy declarations graph b first count arm variant =
+    IsOnlyKey (tables_of b.store) (first + arm) variant
+    ⊎ ((key : ℕ) × IsOnlyKey (tables_of b.store) (first + 0) key
+        × ((arm ≡ 1) × (count ≡ 2) × (key + variant ≡ 1))
+        × HasVariants declarations graph (row (map instruction_of b.out) b.stored.storage).c 2)
+
+pub record ShowsVariant (old new : Builder) (first count arm : ℕ) (result : Maybe ℕ) : Type 0 where
+  pub steps : Steps old.terms new.terms λ declarations.
+      IfSome result (IsShownBy declarations (graph_of new.terms) old first count arm)
+  pub own : new.terms.own ≡ old.terms.own
+
+abbrev pub narrowed_to : Builder → Terms → (variant : ℕ) → Builder
+narrowed_to old terms variant = record old {
+  terms = terms;
+  stored = record old.stored { variant = variant };
+}
+
+abbrev pub OnlyNarrows : (old new : Builder) → Type 0
+OnlyNarrows old new = new ≡ narrowed_to old new.terms new.stored.variant

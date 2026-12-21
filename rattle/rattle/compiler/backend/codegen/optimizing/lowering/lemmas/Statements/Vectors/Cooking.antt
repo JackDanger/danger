@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that computes lanes one after another.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, Cond, Operand as Word, Reg-Type as Reg
+from Rattle.o3_lanes.specs.Lemmas.Numbers use top_bits-add, top_bits-lt
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use same_number
+from Rattle.o3_tracking.specs.Operations use bytes_in, test, whole
+from Rattle.to_mid.specs.Internal.Existing use
+    end_of_part, greatest, needed_by_part, pieces_needed_by_part
+from Rattle.to_mid.specs.Internal.Gathering use IsSlice
+from Rattle.to_mid.specs.Internal.Moves use Joins, Part, Reads
+from Rattle.to_mid.specs.Internal.Temporaries use ComputesWhen, Gives, World, count
+from Rattle.to_mid.specs.Internal.Words.Cooking use HasPart, HasParts, MakesPart, MakesSome
+from Rattle.to_mid.specs.Internal.Words.Vectors use
+    AreParts, AreWords, Bits, HasLanes, IsPart, Yields, YieldsWord, chosen, top_bits
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use
+    always, computes_nothing, then_when, when_less
+from Rattle.to_mid.specs.Lemmas.Moving.Values use byte_of_slice, is_sliced, slice_is_readable
+from Rattle.to_mid.types use builder-Builder as Builder, value-Value as Value, vector-Lanes as Lanes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use later_is_higher
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Widths use of_bool
+from RattleLemmas.Words use sign_bit
+from native.Bits use two-pow-le-two-pow
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {It : Type 0} {Given : World → Regs → It → Type 0} where
+  pub nothing_yet : (builder : Builder) (Gives : World → Regs → It → Type 0)
+      → ((world : World) (regs : Regs) (it : It) → Given world regs it → Gives world regs it)
+      → Yields builder builder Given Gives
+  nothing_yet builder _ gives =
+      when_less _ _ (computes_nothing builder) (λ _ _ _. tt) λ world regs _. gives world regs
+
+  pub and_then :
+      {a b c : Builder} {First : World → Regs → It → Type 0} {Needs Then : World → Regs → Type 0}
+      (Gives : World → Regs → It → Type 0)
+      → Yields a b Given First
+      → ComputesWhen b c Needs Then
+      → ((world : World) (regs : Regs) (it : It)
+          → Given world regs it
+          → First world regs it
+          → Needs world regs × (Then world regs → Gives world regs it))
+      → Yields a c Given Gives
+  and_then _ first second next =
+      then_when _ _ first second
+        (λ world regs (it, given).
+          ((it, given), λ found. (next world regs it given (found it given)).0))
+        λ world regs found then it given. (next world regs it given (found it given)).1 then
+
+  -- The second step reads its own inputs from these.
+  pub and_yields :
+      {a b c : Builder} {First : World → Regs → It → Type 0} {Own : Type 0}
+      {Has Then : World → Regs → Own → Type 0} (Gives : World → Regs → It → Type 0)
+      → Yields a b Given First
+      → Yields b c Has Then
+      → ((world : World) (regs : Regs) (it : It)
+          → Given world regs it
+          → First world regs it
+          → (own : Own) × Has world regs own × (Then world regs own → Gives world regs it))
+      → Yields a c Given Gives
+  and_yields Gives first second next = and_then Gives first second λ world regs it given found.
+      let (own, has, gives) = next world regs it given found in
+      ((own, has), λ then. gives (then own has))
+
+  pub from_start :
+      {a b : Builder} {Own : Type 0} {Has Then : World → Regs → Own → Type 0}
+      (Gives : World → Regs → It → Type 0)
+      → Yields a b Has Then
+      → ((world : World) (regs : Regs) (it : It)
+          → Given world regs it
+          → (own : Own) × Has world regs own × (Then world regs own → Gives world regs it))
+      → Yields a b Given Gives
+  from_start {a} Gives step next =
+      and_yields Gives (nothing_yet a (λ _ _ _. Unit) λ _ _ _ _. tt) step
+        λ world regs it given _. next world regs it given
+
+pub reads_lane : {old new : Builder} (value slice : Value) (total size index : ℕ) (word : Word)
+    → IsSlice value (index * size) size slice
+    → value.start + index * size < 2 ^ 32
+    → (index < total) × (size ≤ 8)
+    → Reads old new slice word
+    → YieldsWord old new word
+        (λ world regs. HasLanes world regs value total size)
+        λ _ bits. bits index
+reads_lane value slice total size index _ is_slice small (inside, short) reads =
+    let readable =
+      λ (world : World) (regs : Regs) (bits : Bits)
+          (has : HasLanes world regs value total size bits).
+        slice_is_readable world regs value (index * size) size
+          (omega only (has.is_whole.1, later_is_higher index total size inside)) has.is_readable in
+    when_less _ _ (rw (is_sliced value _ size slice is_slice small) at reads)
+      (λ world regs (bits, has). readable world regs bits has)
+      λ world regs found bits has.
+        let is_word = found (readable world regs bits has) short in
+        same_number size _ _ is_word.is_clean (has.are_small index inside) λ i within.
+          is_word.matches.each i _ within
+            (byte_of_slice world regs value (index * size) size i ∙ has.bytes index i inside within)
+
+pub joins_part :
+    {old middle new : Builder} (offset size : ℕ) (bits : Word) (own : Reg) (value : Value)
+    → Gives old middle (Word.Reg own) (λ regs. operand regs bits)
+    → own.id ≡ count old
+    → count old ≤ count middle
+    → size ≤ 8
+    → value.size ≡ size
+    → Joins middle new [ Word.Reg own ] size value
+    → MakesPart old new offset size bits (offset, value)
+joins_part {old} _ size _ own value copies is_new grows short has_size (in_pieces, joins) =
+    then_when _ _ (always _ copies) joins (λ _ _ _. (tt, λ _. tt))
+      λ world regs same (made, from) fits. record {
+        is_at = (refl, has_size);
+        is_readable = made.is_readable (grind_qf only (same, fits));
+        in_registers = (in_pieces.run, in_pieces.is_run);
+        is_new = λ i it found. elim (from.each i it found).2 [
+          | inl is_own ↦ only_own i it.register is_own
+          | inr later ↦ omega only (later, grows)
+        ];
+        bytes = λ i inside.
+            let first : i / 8 ≡ 0 = omega only (inside, short) in
+            let place : i % 8 ≡ i = omega only (inside, short) in
+            rw (made.bytes i, first, place, same);
+      }
+  where
+    only_own : (i register : ℕ)
+        → get_elem? [ Word.Reg own ] i ≡ some (Word.Reg (record { id = register }))
+        → count old ≤ register
+    only_own zero _ found = grind_qf only (found, is_new)
+    only_own (suc _) _ never = absurd (cc only never)
+
+in_snoc : {A : Type 0} (front : List A) (last : A) (index : ℕ) (it : A)
+    → get_elem? (front ++ [ last ]) index ≡ some it
+    → (get_elem? front index ≡ some it) ⊎ ((index ≡ length front) × (it ≡ last))
+in_snoc [] _ zero _ found = inr (refl, cc only found)
+in_snoc [] _ (suc _) _ never = absurd (cc only never)
+in_snoc (_ ∷ _) _ zero _ found = inl found
+in_snoc (_ ∷ rest) last (suc index) it found = elim (in_snoc rest last index it found) [
+  | inl earlier ↦ inl earlier
+  | inr (at_end, same) ↦ inr (ap suc at_end, same)
+]
+
+earlier_part :
+    {world : World} {regs : Regs} {old later : Builder} {offset size word : ℕ} {part : Part}
+    → count old ≤ count later
+    → IsPart world regs later offset size word part
+    → IsPart world regs old offset size word part
+earlier_part grows it = record {
+  is_at = it.is_at;
+  is_readable = it.is_readable;
+  in_registers = it.in_registers;
+  is_new = λ i piece found. omega only (grows, it.is_new i piece found);
+  bytes = it.bytes;
+}
+
+mod _ {It : Type 0} (Given : World → Regs → It → Type 0) (bits : World → It → Bits)
+    (made : Lanes) where
+  pub one_more_part :
+      {old now middle new : Builder} (parts : List Part) (done : ℕ) (word : Word) (part : Part)
+      → MakesSome old now made parts done Given bits
+      → (done < made.count) × (count old ≤ count middle)
+      → YieldsWord now middle word Given (λ world it. bits world it done)
+      → MakesPart middle new (done * bytes_in made.width) (bytes_in made.width) word part
+      → MakesSome old new made (parts ++ [ part ]) (done + 1) Given bits
+  one_more_part {old} parts done word part (counted, so_far) (inside, grows) lane makes =
+      (omega only (counted, length-append parts [ part ]),
+        and_then _
+          (and_yields
+            (λ world regs it.
+              AreParts world regs old (bytes_in made.width) (bits world it) parts
+              × (operand regs word ≡ bits world it done))
+            so_far lane λ _ _ it given are_parts. (it, given.0, λ is. (are_parts, is)))
+          makes
+          λ _ _ _ given (are_parts, is). (tt,
+            λ is_part index other found. elim (in_snoc parts part index other found) [
+              | inl earlier ↦ are_parts index other earlier
+              | inr (last, same) ↦
+                  rw (last, counted, same, ← is)
+                    (earlier_part grows (is_part (rw is (given.1 done inside))))
+            ]))
+
+greatest-push : {A : Type 0} (size : A → ℕ) (items : List A) (item : A)
+    → greatest size (items ++ [ item ]) ≡ max (greatest size items) (size item)
+greatest-push _ [] _ = omega only
+greatest-push size (_ ∷ rest) item = omega only (greatest-push size rest item)
+
+pub has_more_parts : (old middle new : Builder) (parts : List Part) (part : Part)
+    → HasParts old middle parts
+    → HasPart middle new part
+    → HasParts old new (parts ++ [ part ])
+has_more_parts _ _ new parts part ((grew, opened, called), had)
+      (((grows, opens, calls), has), ends) =
+    let within =
+      λ (size : Part → ℕ) (bound : ℕ) (both : max (greatest size parts) (size part) ≤ bound).
+        subst (λ n. n ≤ bound) (sym (greatest-push size parts part)) both in
+    ((omega only (grew, grows), opens ∙ opened, calls ∙ called), (has.0,
+      within pieces_needed_by_part _ (omega only (had, grows, has)),
+      within needed_by_part _ (grind_qf only (had.2, grows.0, has.1, has.2)),
+      within end_of_part _ (omega only (had, has, ends))))
+
+-- ## Bits
+
+sign_is_top :
+    (w : Width) (n : ℕ) → n < 256 ^ bytes_in w → test Cond.Slt w n 0 ≡ sign_bit (width w) n
+unfolding compare
+sign_is_top Width.W8 n small = grind_qf only small
+sign_is_top Width.W16 n small = grind_qf only small
+sign_is_top Width.W32 n small = grind_qf only small
+sign_is_top Width.W64 n small = grind_qf only small
+
+pub one_more_top : (w : Width) (done : ℕ) (bits : Bits)
+    → done < 64
+    → bits done < 256 ^ bytes_in w
+    → whole BinOp.Add
+        (top_bits w done bits)
+        (whole BinOp.Shl (of_bool (test Cond.Slt w (bits done) 0)) done)
+      ≡ top_bits w (done + 1) bits
+unfolding bin
+one_more_top w done bits inside small =
+    let power : 2 ^ done ≤ 2 ^ 63 = two-pow-le-two-pow done 63 (omega only inside) in
+    let here : done + 0 ≡ done = omega only in
+    let amount : done % 2 ^ 64 % 64 ≡ done = omega only inside in
+    rw (sign_is_top w (bits done) small, top_bits-add w done 1 bits, here, amount)
+      (by_test (sign_bit (width w) (bits done))
+        (λ is. rw is (omega only (power, top_bits-lt w done bits)))
+        λ is. rw is (omega only (power, top_bits-lt w done bits)))
+
+pub is_place : (w : Width) (place lane new old : ℕ)
+    → place < 256 ^ bytes_in w
+    → lane < 2 ^ 64
+    → cond (test Cond.Eq Width.W64 place lane) new old ≡ cond (eqb lane place) new old
+unfolding compare
+is_place Width.W8 _ _ _ _ small short = grind_qf only (small, short)
+is_place _ _ _ _ _ small short = grind_qf only (small, short)
+
+pub one_more_choice : (bits : Bits) (first done index : ℕ)
+    → index < 2 ^ 64
+    → done < 2 ^ 64
+    → cond (test Cond.Eq Width.W64 index done) (bits (first + done)) (chosen bits first done index)
+      ≡ chosen bits first (done + 1) index
+unfolding compare
+one_more_choice bits first done index small short = grind_qf only (small, short)

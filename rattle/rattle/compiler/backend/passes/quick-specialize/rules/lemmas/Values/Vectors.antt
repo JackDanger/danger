@@ -1,0 +1,412 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A vector statement runs as its numbered form, whose destination has the first term's type.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Faults use none_after, none_when
+from Rattle.specializer_rules.specs.Lemmas.Values.Numbered use
+    item, mentioned, numbered_rvalue, reads_all_copies
+from RattleDenotation.Context use Action, Context, concrete, type_layout
+from RattleDenotation.Denotation use choose_nans, or_fault, run_actions
+from RattleDenotation.Expressions use Locals, evaluate, read, scalar_value
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleDenotation.Vectors use
+    Plan, as_vector, becomes_bytes, build, for_lanes, in_lane, is_active, just, lane_of, plan_for
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, is_some, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Intrinsic, Local, Mask, Operand, Rvalue, Ty, VectorOp, all_ones_if, binary, bit_cast, cast,
+    choose_bits, constant, copy, each_lane, first_lanes, fold, from_array, generic, get_lane,
+    intrinsic, lane_indices, masked_load, masked_store, mul_add, offset, operand, reinterpret,
+    rounding_cast, saturating_cast, scatter, set_bits, set_lane, sha256_rounds, sha256_schedule,
+    shuffle, shuffle_by, simd, swizzle, to_array, to_bitmask, to_bools, top_bits, true_lanes,
+    truncating_cast, unary, vector, works_on_lanes
+from RattleLanguage.Target use has_intrinsic
+from RattleLanguage.Types use Concrete, maybe_uninit_of, scalar, simd_of
+from RattleLanguage.Value use Value, Values, aggregate, any_bytes, from_values, uninit
+from RattleMirOptimizer.Proofs.PlainLanes use is_plain, plain_anywhere, written_is_plain
+from RattleMirOptimizer.Proofs.Promote.Leaves use value_of
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleSpecializer.Leaves use
+    Mention, Parts, inside, intrinsic_parts, lane_parts, mask_left, tested_by, vector_parts
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev numbered_lane : Rvalue → (count : ℕ) → Rvalue
+numbered_lane (unary op _ a) _ = unary op (generic 1) a
+numbered_lane (binary op _ _ _) _ = binary op (generic 1) (copy 0) (copy 1)
+numbered_lane (cast _ _ a) _ = cast (generic 1) (generic 2) a
+numbered_lane (truncating_cast _ _ a) _ = truncating_cast (generic 1) (generic 2) a
+numbered_lane it count = numbered_rvalue it count
+
+abbrev pub numbered_vector : (left : VectorOp) (count : ℕ) → VectorOp
+numbered_vector (each_lane e) count = each_lane (numbered_lane e count)
+numbered_vector (all_ones_if e) count = all_ones_if (numbered_lane e count)
+numbered_vector (VectorOp.select mask _ _) _ = VectorOp.select mask (copy 1) (copy 2)
+numbered_vector (fold op _ _) _ = fold op (copy 0) (copy 1)
+numbered_vector (get_lane _ _) _ = get_lane (copy 0) (copy 1)
+numbered_vector (set_lane _ _ _) _ = set_lane (copy 0) (copy 1) (copy 2)
+numbered_vector (shuffle _ _ indices) _ = shuffle (copy 0) (copy 1) indices
+numbered_vector (shuffle_by _ _ _) _ = shuffle_by (copy 0) (copy 1) (copy 2)
+numbered_vector (swizzle block _ _) _ = swizzle block (copy 0) (copy 1)
+numbered_vector (sha256_rounds _ _) _ = sha256_rounds (copy 0) (copy 1)
+numbered_vector it _ = it
+
+abbrev pub giving : Context → Ty → List Mention → Context
+giving context ty mentions = record context {
+  environment = concrete context ty ∷ map (mentioned context) mentions;
+}
+
+-- These check a lane against the destination's lane type.
+abbrev pub checks_lanes : VectorOp → Bool
+checks_lanes (VectorOp.select _ _ _) = true
+checks_lanes (set_lane _ _ _) = true
+checks_lanes _ = false
+
+abbrev pub HasPlainLanes : Context → Ty → Type 0
+HasPlainLanes context ty =
+    (lane : Ty) (count : ℕ)
+    → concrete context ty ≡ some (simd_of (scalar lane) count)
+    → is_plain lane ≡ true
+
+abbrev ChecksAsLeft : VectorOp → Option (Parts VectorOp) → Type 0
+ChecksAsLeft op (some it) = checks_lanes op ≡ checks_lanes it.left
+ChecksAsLeft _ none = Unit
+
+checks_as_left : (op : VectorOp) → ChecksAsLeft op (vector_parts op)
+checks_as_left (each_lane e) =
+    elim (lane_parts e) as (λ it. ChecksAsLeft (each_lane e) (inside each_lane it)) [
+      | some _ ↦ refl
+      | none ↦ tt
+    ]
+checks_as_left (all_ones_if e) =
+    elim (lane_parts e) as (λ it. ChecksAsLeft (all_ones_if e) (inside all_ones_if it)) [
+      | some _ ↦ refl
+      | none ↦ tt
+    ]
+checks_as_left (masked_load _ _ _) = tt
+checks_as_left (VectorOp.gather _ _ _) = tt
+checks_as_left (masked_store _ _ _) = tt
+checks_as_left (scatter _ _ _) = tt
+checks_as_left _ = refl
+
+pub checks_alike : (s t : VectorOp) (a b : Parts VectorOp)
+    → (vector_parts s ≡ some a) × (vector_parts t ≡ some b) × (a.left ≡ b.left)
+    → checks_lanes s ≡ checks_lanes t
+checks_alike s t _ _ (first, second, same) =
+    subst (ChecksAsLeft s) first (checks_as_left s)
+    ∙ ap checks_lanes same
+    ∙ sym (subst (ChecksAsLeft t) second (checks_as_left t))
+
+-- ## Lanes
+
+constant_is_whole : (context : Context) (ty : Ty) (bits count lane : ℕ)
+    → bind (scalar_value context ty bits) (lane_of count lane) ≡ scalar_value context ty bits
+constant_is_whole context ty bits count lane = by_value (scalar_value context ty bits) refl
+  where
+    is_no_aggregate : (found : Option Concrete) (own : Concrete) (variant : ℕ) (values : Values)
+        → bind {B = Value} found (elim [
+          | scalar known_type ↦ constant_value known_type bits
+          | maybe_uninit_of inner ↦
+              bind
+                (type_layout context ty)
+                λ layout. only_if (eqb bits 0) (any_bytes inner (repeat layout.size uninit))
+          | _ ↦ none
+        ])
+          ≡ some (aggregate own variant values)
+        → ⊥
+    is_no_aggregate (some (scalar known_type)) own variant values = by_scalar known_type
+      where
+        by_scalar : (it : Ty) → constant_value it bits ≡ some (aggregate own variant values) → ⊥
+        by_scalar Ty.unit p = grind_qf only p
+        by_scalar _ p = grind_qf only p
+    is_no_aggregate (some (maybe_uninit_of _)) _ _ _ = λ p. grind_qf only p
+    is_no_aggregate _ _ _ _ = λ p. cc only p
+
+    by_value : (found : Option Value)
+        → scalar_value context ty bits ≡ found
+        → bind found (lane_of count lane) ≡ found
+    by_value (some (aggregate own variant values)) is =
+        let (value, made, typed) = bind_found _ _ is in
+        let same = (only_if_found _ value typed).1 in
+        absurd (is_no_aggregate (concrete context ty) own variant values (made ∙ ap some same))
+    by_value _ _ = refl
+
+mod _ (context : Context) (m : Locals) (count lane : ℕ) where
+  abbrev cut : Locals → Locals
+  cut locals = λ local. bind (locals local) (lane_of count lane)
+
+  read_in_lane :
+      (a : Operand) → bind (read context m a) (lane_of count lane) ≡ read context (cut m) a
+  read_in_lane (copy _) = refl
+  read_in_lane (constant ty bits) = constant_is_whole context ty bits count lane
+
+  items_in_lane : (all : List Operand) (local : Local)
+      → cut (item (map (read context m) all)) local ≡ item (map (read context (cut m)) all) local
+  items_in_lane [] _ = refl
+  items_in_lane (first ∷ _) zero = read_in_lane first
+  items_in_lane (_ ∷ rest) (suc local) = items_in_lane rest local
+
+mod _ (context : Context) (m : Locals) (ty : Ty) where
+  abbrev ComputesNumbered : Rvalue → Option (Parts Rvalue) → Type 0
+  ComputesNumbered e (some it) =
+      let renamed = numbered_lane it.left (length it.operands) in
+      (works_on_lanes renamed ≡ works_on_lanes e)
+      × (evaluate (giving context ty it.mentions) (item (map (read context m) it.operands)) renamed
+          ≡ evaluate context m e)
+  ComputesNumbered _ none = Unit
+
+  intrinsic_computes : (name : Intrinsic) (sources : List Operand)
+      → ComputesNumbered (intrinsic name sources) (lane_parts (intrinsic name sources))
+  intrinsic_computes offset sources = (refl,
+      ap
+        (λ (found : Option (List Value)).
+          cond (has_intrinsic context.declarations.target offset)
+            (bind found (intrinsic_action context offset)) none)
+        (reads_all_copies context m (giving context ty []).environment sources))
+  intrinsic_computes name sources = (refl,
+      ap
+        (λ (found : Option (List Value)).
+          cond (has_intrinsic context.declarations.target name)
+            (bind found (intrinsic_action context name)) none)
+        (reads_all_copies context m (giving context ty (intrinsic_parts name).mentions).environment
+          sources))
+
+  lane_computes : (e : Rvalue) → ComputesNumbered e (lane_parts e)
+  lane_computes (intrinsic name sources) = intrinsic_computes name sources
+  lane_computes (operand _) = (refl, refl)
+  lane_computes (unary _ _ _) = (refl, refl)
+  lane_computes (binary _ _ _ _) = (refl, refl)
+  lane_computes (cast _ _ _) = (refl, refl)
+  lane_computes (truncating_cast _ _ _) = (refl, refl)
+  lane_computes (mul_add _ _ _ _ _) = (refl, refl)
+  lane_computes (saturating_cast _ _ _) = (refl, refl)
+  lane_computes (bit_cast _ _ _) = (refl, refl)
+  lane_computes (rounding_cast _ _ _ _) = (refl, refl)
+  lane_computes (choose_bits _ _) = (refl, refl)
+  lane_computes _ = tt
+
+-- ## Plans
+
+-- The layout that a value is written with, if it has lanes.
+abbrev written_with : Context → (nans : ℕ) → Option Layout → Option Value → Option Plan
+written_with context nans wanted found = bind (bind found as_vector) λ it.
+    bind (type_layout context (simd it.lane_type (length it.values))) λ old. bind wanted λ new.
+      bind (bind (bind found (old.encode nans)) new.decode)
+        λ value. cond (eqb old.size new.size && is_some (as_vector value)) (just value) none
+
+writes_nothing :
+    (context : Context) (nans : ℕ) (wanted : Option Layout) (lane : Ty) (count variant : ℕ)
+    (values : Values)
+    → is_plain lane ≡ false
+    → written_with context nans wanted
+        (some (aggregate (simd_of (scalar lane) count) variant values))
+      ≡ none
+writes_nothing context nans wanted lane count variant values odd =
+    none_when (type_layout context (simd lane (length (from_values values)))) _
+      λ old found. none_after wanted _ λ _. rw (unwritten old found (old.encode nans whole) refl)
+  where
+    whole : Value
+    whole = aggregate (simd_of (scalar lane) count) variant values
+
+    unwritten : (old : Layout)
+        → type_layout context (simd lane (length (from_values values))) ≡ some old
+        → (bytes : Option Bytes) → old.encode nans whole ≡ bytes
+        → old.encode nans whole ≡ none
+    unwritten _ _ none is = is
+    unwritten old found (some bytes) is =
+        let (own, _, laid_out) =
+          bind_found (concrete context (simd lane (length (from_values values))))
+            (layout_of context.declarations) found in
+        let plain = written_is_plain context.declarations own old nans whole bytes laid_out is in
+        absurd (false≢true (sym odd ∙ plain))
+
+writes_alike :
+    (context : Context) (terms : List (Option Concrete)) (nans : ℕ) (wanted : Option Layout)
+    (found : Option Value)
+    → written_with (record context { environment = terms }) nans wanted found
+      ≡ written_with context nans wanted found
+writes_alike context terms nans wanted
+      (some (aggregate (simd_of (scalar lane) count) variant values)) =
+    by_test (is_plain lane) refl
+  where
+    by_test : (test : Bool)
+        → is_plain lane ≡ test
+        → let found = some (aggregate (simd_of (scalar lane) count) variant values) in
+          written_with (record context { environment = terms }) nans wanted found
+          ≡ written_with context nans wanted found
+    by_test true plain =
+        rw (plain_anywhere context.declarations.target terms context.environment lane plain)
+    by_test false odd =
+        writes_nothing (record context { environment = terms }) nans wanted lane count variant
+          values odd
+        ∙ sym (writes_nothing context nans wanted lane count variant values odd)
+writes_alike _ _ _ _ _ = refl
+
+mod _ (context : Context) (m : Locals) (ty : Ty) (nans : ℕ) where
+  abbrev values_of : List Operand → Locals
+  values_of all = item (map (read context m) all)
+
+  builds_alike :
+      (mentions : List Mention) (values : Locals)
+      (f g : (lane_type : Ty) (count lane : ℕ) → Option Action)
+      → ((own : Ty) (count lane : ℕ)
+          → concrete context ty ≡ some (simd_of (scalar own) count)
+          → f own count lane ≡ g own count lane)
+      → build (giving context ty mentions) values (generic 0) nans f ≡ build context m ty nans g
+  builds_alike mentions values f g each = by_type (concrete context ty) refl
+    where
+      by_type : (found : Option Concrete)
+          → concrete context ty ≡ found
+          → build (giving context ty mentions) values (generic 0) nans f ≡ build context m ty nans g
+      by_type (some (simd_of (scalar own) count)) is =
+          let same : f own count ≡ g own count = fun_ext λ lane. each own count lane is in
+          rw (is, same)
+      by_type _ is = rw is
+
+  lane_alike : (e : Rvalue) (it : Parts Rvalue) (count lane : ℕ)
+      → lane_parts e ≡ some it
+      → in_lane
+          (giving context ty it.mentions)
+          (values_of it.operands)
+          (generic 0)
+          nans
+          (numbered_lane it.left (length it.operands))
+          count lane
+        ≡ in_lane context m ty nans e count lane
+  lane_alike e it count lane is =
+      let (works, computes) =
+        subst (ComputesNumbered context (cut context m count lane m) ty e) is
+          (lane_computes context (cut context m count lane m) ty e) in
+      let renamed = numbered_lane it.left (length it.operands) in
+      λ i.
+        cond (works i)
+          ((ap (λ locals. evaluate (giving context ty it.mentions) locals renamed)
+                (fun_ext (items_in_lane context m count lane it.operands))
+              ∙ computes)
+            i)
+          none
+
+  active_alike : (mask : Mask) (rest : List Operand) (count lane : ℕ)
+      → is_active
+          (giving context ty [])
+          (values_of (tested_by mask ∷ rest))
+          (generic 0)
+          nans
+          (mask_left mask)
+          count lane
+        ≡ is_active context m ty nans mask count lane
+  active_alike (true_lanes _) _ _ _ = refl
+  active_alike (top_bits _) _ _ _ = refl
+  active_alike (set_bits _) _ _ _ = refl
+  active_alike (first_lanes _) _ _ _ = refl
+
+  abbrev PlansNumbered : VectorOp → Option (Parts VectorOp) → Type 0
+  PlansNumbered op (some it) =
+      (checks_lanes op ≡ true → HasPlainLanes context ty)
+      → plan_for (giving context ty it.mentions) (values_of it.operands) (generic 0) nans
+          (numbered_vector it.left (length it.operands))
+        ≡ plan_for context m ty nans op
+  PlansNumbered _ none = Unit
+
+  plans : (op : VectorOp) → PlansNumbered op (vector_parts op)
+  plans (each_lane e) = by_parts (lane_parts e) refl
+    where
+      by_parts : (found : Option (Parts Rvalue))
+          → lane_parts e ≡ found
+          → PlansNumbered (each_lane e) (vector_parts (each_lane e))
+      by_parts none is = rw is tt
+      by_parts (some it) is = rw is λ _.
+          builds_alike it.mentions (values_of it.operands) _ _
+            λ _ count lane _. lane_alike e it count lane is
+  plans (all_ones_if e) = by_parts (lane_parts e) refl
+    where
+      by_parts : (found : Option (Parts Rvalue))
+          → lane_parts e ≡ found
+          → PlansNumbered (all_ones_if e) (vector_parts (all_ones_if e))
+      by_parts none is = rw is tt
+      by_parts (some it) is = rw is λ _.
+          builds_alike it.mentions (values_of it.operands) _ _
+            λ _ count lane _. rw (lane_alike e it count lane is)
+  plans (VectorOp.select mask a b) = λ plain.
+      builds_alike [] (values_of [ tested_by mask, a, b ]) _ _ λ own count lane is.
+        rw (active_alike mask [ a, b ] count lane,
+          plain_anywhere context.declarations.target (giving context ty []).environment
+            context.environment own (plain refl own count is))
+  plans (set_lane a b c) = λ plain. builds_alike [] (values_of [ a, b, c ]) _ _ λ own count lane is.
+      rw (
+        plain_anywhere context.declarations.target (giving context ty []).environment
+          context.environment own (plain refl own count is))
+  plans (to_bools mask) = λ _.
+      builds_alike [] (values_of [ tested_by mask ]) _ _
+        λ _ count lane _. rw (active_alike mask [] count lane)
+  plans (reinterpret a) = λ _.
+      writes_alike context (giving context ty []).environment nans (type_layout context ty)
+        (read context m a)
+  plans lane_indices = λ _. refl
+  plans (fold _ _ _) = λ _. refl
+  plans (get_lane _ _) = λ _. refl
+  plans (shuffle _ _ _) = λ _. refl
+  plans (shuffle_by _ _ _) = λ _. refl
+  plans (swizzle _ _ _) = λ _. refl
+  plans (to_bitmask _) = λ _. refl
+  plans (from_array _) = λ _. refl
+  plans (to_array _) = λ _. refl
+  plans (sha256_rounds _ _) = λ _. refl
+  plans (sha256_schedule _) = λ _. refl
+  plans _ = tt
+
+abbrev running : Option Value → (ℕ → Option Plan) → Code Value
+running bytes planned = do
+  nans ← choose_nans bytes
+  plan ← or_fault (planned nans)
+  lanes ← run_actions plan.lanes
+  pure (plan.result lanes)
+
+mod _ (context : Context) (m : Locals) (ty : Ty) where
+  abbrev WritesNumbered : VectorOp → Option (Parts VectorOp) → Type 0
+  WritesNumbered op (some it) =
+      bind (becomes_bytes (numbered_vector it.left (length it.operands)))
+        (read (giving context ty it.mentions) (item (map (read context m) it.operands)))
+      ≡ bind (becomes_bytes op) (read context m)
+  WritesNumbered _ none = Unit
+
+  same_bytes : (op : VectorOp) → WritesNumbered op (vector_parts op)
+  same_bytes (each_lane e) =
+      elim (lane_parts e) as (λ it. WritesNumbered (each_lane e) (inside each_lane it)) [
+        | some _ ↦ refl
+        | none ↦ tt
+      ]
+  same_bytes (all_ones_if e) =
+      elim (lane_parts e) as (λ it. WritesNumbered (all_ones_if e) (inside all_ones_if it)) [
+        | some _ ↦ refl
+        | none ↦ tt
+      ]
+  same_bytes (masked_load _ _ _) = tt
+  same_bytes (VectorOp.gather _ _ _) = tt
+  same_bytes (masked_store _ _ _) = tt
+  same_bytes (scatter _ _ _) = tt
+  same_bytes _ = refl
+
+  pub vector_runs_numbered : (x : Local) (op : VectorOp) (it : Parts VectorOp)
+      → vector_parts op ≡ some it
+      → (checks_lanes op ≡ true → HasPlainLanes context ty)
+      → value_of
+          (giving context ty it.mentions)
+          (some (generic 0))
+          (vector 0 (numbered_vector it.left (length it.operands)))
+          (item (map (read context m) it.operands))
+        ≡ value_of context (some ty) (vector x op) m
+  vector_runs_numbered _ op it is plain = λ i.
+      running (subst (WritesNumbered op) is (same_bytes op) i)
+        λ nans. subst (PlansNumbered context m ty nans op) is (plans context m ty nans op) plain i

@@ -1,0 +1,333 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Statements that have bodies.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.base_slices.specs.Lemmas.Items use found_at
+from Rattle.mir.specs.Bodies use Body, append, arms_with, body_of
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.types use rvalue-Operand as Operand, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Homes use IsRowAt
+use Rattle.specializer.specs.Internal.Nested.Opening
+from Rattle.specializer.specs.Internal.Nested.Opening use arms_before
+from Rattle.specializer.specs.Internal.Packing use
+    AreBefore, GivesLocal, Goes, IsInBody, IsLaid, IsOperandFor, Job, State, mark, packing_at, state
+from Rattle.specializer.specs.Internal.Tables use op_of, span_of
+from Rattle.specializer.specs.Internal.Terms.Steps use IsWrittenType, Writes, WritesAs
+from Rattle.specializer.specs.Internal.Terms.Table use graph_of
+from Rattle.specializer.specs.Lemmas.Packing.Acting use Adds
+from Rattle.specializer.specs.Lemmas.Packing.Bodies use IsBody, still_before
+from Rattle.specializer.specs.Lemmas.Packing.Going use given, passes, passes_to, so, stays, then
+from Rattle.specializer.specs.Lemmas.Packing.Typing use is_operand
+from Rattle.specializer.specs.Lemmas.Packing.Values use type_part
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, code-Instruction as Instruction, code-Op as Own-Op,
+    pack-homes-Usage as Usage, table-Span as Span
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+use Rattle.specializer_passes.specs.Packing as New
+from Rattle.specializer_passes.specs.Packing use IsRowBy, Packing
+from Rattle.specializer_rules.specs.Source use closes, opens
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use slice as slice_range
+from RattleLemmas.Options use MatchOption
+from RattleLists.Cases use same_found
+from RattleLists.Elements use mapped_at
+use RattleSpecializer.Code as Theory
+from RattleSpecializer.Code use Op, slice
+from RattleSpecializer.Meaning use Frame, at
+from native.Bool use ltb
+from native.List use
+    drop, drop-eq-get_or-cons as drop-cons, get_elem?, get_elem?-eq-get_or, get_or, length,
+    length-append, length-map, take
+from std.Bool use false, false≢true, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub is_block : (op : Own-Op)
+    → (opens (op_of op) ≡ true) × (closes (op_of op) ≡ false)
+    → ¬ (op ≡ Own-Op.Switch) × ¬ (op ≡ Own-Op.Storage) × ¬ (op ≡ Own-Op.Loop)
+    → op_of op ≡ Op.block
+is_block Own-Op.Block _ _ = refl
+is_block Own-Op.Switch _ never = absurd (never.0 refl)
+is_block Own-Op.Storage _ never = absurd (never.1 refl)
+is_block Own-Op.Loop _ never = absurd (never.2 refl)
+is_block Own-Op.Case never _ = absurd (true≢false never.1)
+is_block _ never _ = absurd (false≢true never.0)
+
+same_front : {A : Type 0} (xs ys : List A) (x y : A) → xs ++ [ x ] ≡ ys ++ [ y ] → xs ≡ ys
+same_front [] [] _ _ _ = refl
+same_front [] [ _ ] _ _ never = absurd (cc only never)
+same_front [] (_ ∷ _ ∷ _) _ _ never = absurd (cc only never)
+same_front [ _ ] [] _ _ never = absurd (cc only never)
+same_front (_ ∷ _ ∷ _) [] _ _ never = absurd (cc only never)
+same_front (a ∷ xs) (b ∷ ys) x y same =
+    let first : a ≡ b = cc only same in λ i. first i ∷ same_front xs ys x y (cc only same) i
+
+pub popped : (old pushed inner new : List ℕ) (own : ℕ) (found : Option ℕ)
+    → (pushed ≡ old ++ [ own ]) × (inner ≡ pushed)
+    → MatchOption found ((inner ≡ []) × (new ≡ [])) (λ last. inner ≡ new ++ [ last ])
+    → new ≡ old
+popped old _ _ new own (Some last) (pushes, same) pops =
+    same_front new old last own (sym pops ∙ same ∙ pushes)
+popped old _ _ _ own None (pushes, same) (empty, _) =
+    absurd (omega (ap length (sym empty ∙ same ∙ pushes), length-append old [ own ]))
+
+range_is_slice : (items : List ℕ) (count start : ℕ)
+    → start + count ≤ length items
+    → take count (drop start items) ≡ slice items start count
+range_is_slice _ zero _ _ = refl
+range_is_slice items (suc count) start inside = rw (drop-cons items start 0 (omega inside)) (
+    ap (λ rest. get_or items start 0 ∷ rest)
+      (range_is_slice items count (suc start) (omega inside)))
+
+with_last : (arms : List Arm) (last : Body)
+    → arms_with body_of arms last ≡ arms_before arms (Mir.otherwise (body_of last))
+with_last [] _ = refl
+with_last (arm ∷ more) last = ap (Mir.arm arm.keys (body_of arm.body)) (with_last more last)
+
+with_next : (arms : List Arm) (next : Arm) (rest : Mir.Arms)
+    → arms_before (arms ++ [ next ]) rest
+      ≡ arms_before arms (Mir.arm next.keys (body_of next.body) rest)
+with_next [] _ _ = refl
+with_next (arm ∷ more) next rest =
+    ap (Mir.arm arm.keys (body_of arm.body)) (with_next more next rest)
+
+mod _ (store : Store) (code : Code) (row : Instruction) (own : ℕ) (targets : List ℕ) where
+  abbrev pub AddsOne : (before after : Mir.Body) (next : ℕ) → Packing → Type 0
+  AddsOne before after next it =
+      (own < next)
+      × ((first : Mir.Body) × (after ≡ append before first)
+          × ((s : Mir.Statement) × (first ≡ Mir.seq s Mir.skip)
+              × New.WritesOne it targets own next s))
+
+  abbrev Switch : (from next : ℕ) (old new : State) (IsKind : Type 0) → (Packing → Type 0) → Type 1
+  Switch = Opening.Switch store code row own targets
+
+  pub row_by : (job : Job store code) (op : Op)
+      → IsRowAt job.frame own row
+      → job.frame.parameter_count ≤ own
+      → op_of row.op ≡ op
+      → IsRowBy job.frame own op
+  row_by job _ is inside kind =
+      subst (IsRowBy job.frame own) (ap (λ (i : Theory.Instruction). i.op) is.is ∙ kind)
+        (job.is_frame.rows.each own inside)
+
+  -- ## Arms
+
+  abbrev HasArms : (from here count : ℕ) (old new : State) → List Arm → Type 1
+  HasArms = Opening.HasArms store code row own targets
+
+  pub no_arms : (from : ℕ) (it : State) → HasArms from from 0 it it []
+  no_arms _ _ = stays λ _ _ _ _ _. (omega,
+      λ left _ _ rest.
+        let first : row.c + 0 ≡ row.c = omega in
+        let count : 0 + left ≡ left = omega in rw count (rw first at rest))
+
+  mod _ {old middle new : State} (from here next count : ℕ) (arms : List Arm)
+      (earlier : HasArms from here count old middle arms) (body : Body)
+      (inner : IsBody store code targets here next middle new (body_of body)) where
+    with_body : Switch from next old new (0 < row.c) λ it.
+        ((from ≤ here)
+          × ((left last : ℕ) (rest : Mir.Arms)
+              → New.WritesArms it targets (row.c + count) left here last rest
+              → New.WritesArms it targets row.c (count + left) from last (arms_before arms rest)))
+        × ((end : ℕ) × New.Writes it targets here end (body_of body)
+            × New.IsAfter it end next
+            × (here ≤ end)
+            × (end ≤ next))
+    with_body = then earlier inner λ _ _ ((_, early, _), _, around, starts) (order, _).
+        (omega (early, starts, order), still_before targets own here (omega (starts, order)) around)
+
+    pub adds_arm : (span : Span) (keys : List ℕ)
+        → count < row.b - 1
+        → span ≡ get_or store.arms (row.c + count) (record { start = 0; len = 0 })
+        → keys ≡ slice_range store.keys span.start (span.start + span.len)
+        → HasArms from next (count + 1) old new (arms ++ [ record { keys = keys; body = body } ])
+    adds_arm span keys inside found sliced =
+        so with_body (λ _ _ p. p)
+          λ job _ ((is, early, kind), listed, _, _) _ _ ((order, leads), (_, writes, ends, p, q)).
+            (omega (order, p, q),
+              λ left last rest later.
+                let fits =
+                  rw (is.is, job.is_frame.tables, length-map store.arms span_of) at
+                    ((row_by job Op.switch is early kind).1 (rw is.is listed)) in
+                let got : get_elem? store.arms (row.c + count) ≡ Some span = rw found (
+                  get_elem?-eq-get_or store.arms _ {n = row.c + count}
+                    (omega only (fits, inside))) in
+                let there =
+                  mapped_at span_of store.arms (row.c + count) (found_at store.arms _ got) in
+                let more : count + 1 + left ≡ count + suc left = omega in
+                let then_first : row.c + (count + 1) ≡ suc (row.c + count) = omega in
+                rw (more, with_next arms _ rest)
+                  (leads (suc left) last _ (
+                    New.next_arm
+                      (rw job.is_frame.tables λ other has within.
+                        let same = same_found has there in
+                        let bound = rw same at within in
+                        let len : span.start + span.len - span.start ≡ span.len = omega only in
+                        rw (same, sliced, len)
+                          (range_is_slice store.keys span.len span.start bound))
+                      writes ends (rw then_first at later))))
+
+    pub ends_arms : (before after : Mir.Body) (test : Operand)
+        → count ≡ row.b - 1
+        → IsOperandFor store old.values row.a test
+        → Adds before after (Mir.switch (operand_of test) (arms_with body_of arms body))
+        → Switch from next old new (0 < row.c) (AddsOne before after next)
+    ends_arms _ _ _ all read added =
+        so with_body (λ _ _ p. p)
+          λ job way ((is, _, kind), listed, _, starts) final lasts ((order, leads), last).
+            let (_, writes, ends, p, q) = last in
+            let counted : count + 0 ≡ row.b - 1 = omega all in
+            (omega (starts, order, p, q), (_, added, (_, refl,
+              New.switches (rw is.is (kind, listed))
+                (rw is.is (is_operand job way final lasts own (omega starts) read))
+                (rw (is.is, with_last arms body)
+                  (rw (counted, starts) at (leads 0 next _ (New.last_arm writes ends)))))))
+
+  mod _ (before after : Mir.Body) where
+    abbrev pub Compound : (from next : ℕ) (old new : State) (Is : Type 0) → Type 1
+    Compound from next old new Is =
+        Goes store code (mark own own) (mark next next) old new
+          (λ it. IsInBody it own row (λ _. Is) × AreBefore own targets × (from ≡ suc own))
+          (AddsOne before after next)
+
+    -- ## Storage, blocks and loops
+
+    pub storage_row :
+        {terms middle later : Terms} {graph : Graph} {values more : List Usage}
+        {locals all : List Ty} {new : State} {Is : Type 0} (from next pointer : ℕ) (ty : Ty)
+        (body : Mir.Body)
+        → op_of row.op ≡ Op.storage
+        → GivesLocal terms middle values more locals all own row.ty pointer
+        → WritesAs middle later row.c
+            (λ d. IsWrittenType d (graph_of later) later.output row.c (ty_of ty))
+        → Writes middle later
+        → IsBody store code targets from next (state later graph more all) new body
+        → Adds before after (Mir.with_storage pointer (ty_of ty) body)
+        → Compound from next (state terms graph values locals) new Is
+    storage_row {later = later} {graph} {more = more} {all = all} {Is = Is} from _ _ ty _ kind local
+          writes_as writes inner added =
+        let P = λ (it : Frame).
+          IsInBody it own row (λ _. Is) × AreBefore own targets × (from ≡ suc own) in
+        let it = state later graph more all in
+        let past : Goes store code (mark (suc own) own) (mark from from) it it P λ _. Unit =
+          record {
+            keeps =
+                (passes {store = store} {code = code} {it = it} (suc own) own {P = λ _. ⊥}
+                  λ _ never. absurd never).keeps;
+            at = λ job way p.
+                let step : Goes store code (mark (suc own) own) (mark (suc own) (suc own)) it it P
+                    λ _. Unit =
+                  passes (suc own) own
+                    λ _ q. (omega, λ calls. cc only (rw (q.0.0.is, kind) at calls)) in
+                rw p.2 (step.at job way p);
+          } in
+        so
+          (then
+            (then
+              (then
+                (given P (local store code graph own) λ job _ ((is, inside, _), _, _).
+                  let (_, _, (own_type, _, laid)) = row_by job Op.storage is inside kind in
+                  ((own_type, rw is.is at laid), rw (is.is, kind)))
+                (type_part store code row own {P = λ it. IsLaid it row.c} row.c ty writes_as writes
+                  λ _ laid. laid)
+                λ job _ ((is, inside, _), _, _) _.
+                  let (stored, laid, _) = row_by job Op.storage is inside kind in
+                  (stored, rw is.is at laid))
+              past λ _ _ p _. p)
+            inner
+            λ _ _ ((_, inside, _), around, starts) _.
+              (omega (inside, starts), still_before targets own from (omega starts) around))
+          (λ _ _ p. p)
+          λ _ _ ((is, _, _), _, starts) _ _ ((((home, housed), typed), _), (_, writes, ends, p, q)).
+            (omega (starts, p, q), (_, added, (_, refl,
+              rw home (
+                New.allocates (rw is.is kind) (rw is.is typed) (rw is.is housed)
+                  (rw starts at writes) ends))))
+
+    pub scope_row :
+        {old new : State} {Is : Type 0} (from next : ℕ) (inner : List ℕ) (body : Mir.Body)
+        (s : Mir.Statement)
+        → inner ≡ own ∷ targets
+        → (Is → ¬ (op_of row.op ≡ Op.call))
+        → IsBody store code inner from next old new body
+        → ((it : Packing) (end : ℕ)
+            → Is
+            → (at it.old own).op ≡ op_of row.op
+            → New.Writes it (own ∷ targets) (suc own) end body
+            → New.IsAfter it end next
+            → New.WritesOne it targets own next s)
+        → Adds before after s
+        → Compound from next old new Is
+    scope_row {old} {Is = Is} from _ _ _ _ pushed no_call inside one added =
+        let past : Goes store code (mark own own) (mark from from) old old
+            (λ it. IsInBody it own row (λ _. Is) × AreBefore own targets × (from ≡ suc own))
+            λ _. Unit =
+          passes_to own from λ _ ((is, _, kind), _, starts). (omega starts,
+            λ position p q calls.
+              let same : position ≡ own = omega (p, q, starts) in
+              no_call kind (rw (same, is.is) at calls)) in
+        so
+          (then past inside λ _ _ ((_, early, _), around, starts) _.
+            (omega (early, starts), rw pushed (omega starts, around)))
+          (λ _ _ p. p)
+          λ job _ ((is, _, kind), _, starts) final _ (_, (end, writes, ends, p, q)).
+            (omega (starts, p, q), (_, added, (_, refl,
+              one (packing_at job final) end kind (rw is.is) (rw (pushed, starts) at writes) ends)))
+
+    -- ## Switches
+
+    pub switch_row : {old new : State} {Is IsKind : Type 0} (from first next : ℕ)
+        → op_of row.op ≡ Op.switch
+        → first ≡ from + 1
+        → IsKind
+        → Switch first next old new IsKind (AddsOne before after next)
+        → Compound from next old new Is
+    switch_row {old} {Is = Is} from first _ kind follows is_kind switch =
+        let P = λ (it : Frame).
+          IsInBody it own row (λ _. Is) × AreBefore own targets × (from ≡ suc own) in
+        let has_case =
+          λ (job : Job store code) (p : P job.frame). (row_by job Op.switch p.0.0 p.0.1 kind).0 in
+        let is_first = λ (job : Job store code) (p : P job.frame).
+          let same : first ≡ suc (suc own) = omega (follows, p.2) in same in
+        let past : Goes store code (mark own own) (mark first first) old old P λ _. Unit =
+          passes_to own first λ job p. (omega (is_first job p),
+            λ position from_own to calls.
+              by_cases (ltb own position)
+                (λ q.
+                  let same : position ≡ suc own = grind_qf only (q, to, is_first job p) in
+                  cc only (sym (has_case job p) ∙ rw same at calls))
+                λ q.
+                  let same : position ≡ own = grind_qf only (q, from_own) in
+                  cc only (rw (same, p.0.0.is, kind) at calls)) in
+        so (then past switch λ job _ p _. ((p.0.0, p.0.1, kind), is_kind, p.1, is_first job p))
+          (λ _ _ p. p) λ _ _ _ _ _ r. r.1
+
+    pub cond_row :
+        {old middle new : State} (from second next : ℕ) (test : Operand)
+        (on_true on_false : Mir.Body)
+        → IsOperandFor store old.values row.a test
+        → IsBody store code targets from second old middle on_true
+        → IsBody store code targets second next middle new on_false
+        → Adds before after (Mir.Statement.cond (operand_of test) on_true on_false)
+        → Switch from next old new (row.c ≡ 0) (AddsOne before after next)
+    cond_row from second _ _ _ _ read first last added =
+        so
+          (then first last λ _ _ (early, around) (_, _, _, p, q).
+            (omega (early, p, q), still_before targets from second (omega (p, q)) around))
+          (λ _ _ ((_, early, _), _, around, starts).
+            (omega (early, starts), still_before targets own from (omega starts) around))
+          λ job way ((is, _, kind), is_cond, _, starts) final lasts (one, other).
+            let (_, writes_true, ends_true, p, q) = one in
+            let (_, writes_false, ends_false, r, s) = other in
+            (omega (starts, p, q, r, s), (_, added, (_, refl,
+              New.tests (rw is.is (kind, is_cond))
+                (rw is.is (is_operand job way final lasts own (omega starts) read))
+                (rw starts at writes_true) ends_true writes_false ends_false)))

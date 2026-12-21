@@ -1,0 +1,222 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Rearranging lanes. A block is 128 bits, or all of an MMX register. The mask limits the memory
+-- accessed only in blends, broadcasts, compress and expand. SDM 2A 2.8.
+use X86.Arith.Lanes.{blockBits, mapLanes, zipLanes}
+use X86.Arith.Shuffle.{
+  Direction-shift, ShuffleOp-apply, VpermOp-apply, alignRight, blendLanes, bytesAt, chooseBlocks,
+  compressLanes, expandLanes, laneSign, packBlock, pickInBlocks, replicate, shuffleBytes,
+  shuffleGroups, unpackBlock,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size32Up-bits, Size32Up-size, bits as Size-bits, eqSize}
+use X86.Base.Size.Size.{b32, b64, b8}
+use X86.Config.Choice.Choice.{compressStoresLanes, maskedMadeWhole, repeatedLoads, repeatedStores}
+use X86.Init.{
+  List, Nat, divNat, eqNat, id, modNat, mulNat, subNat, if◌then◌else◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌-◌,
+  ◌/◌, ◌==◌,
+}
+use X86.Insn.ReadWrite.{GprMem-read, readMem}
+use X86.Insn.Simd.MmxOperand.{OrMmx-run, loadForMmx, readMmx, writeMmx}
+use X86.Insn.Simd.VecMemory.{
+  activeLanes, checkMaskedAlignment, lanePieces, loadBroadcast, loadLanes, loadUnmasked, loadVec,
+  opmaskBase, storeChecked, storeLanes, storeVec, succeeds, touchEnds, touchMasked, touchUnder,
+}
+use X86.Insn.Simd.VecOperand.{
+  Operands-run, Shape-allLanesOf, Shape-faultSuppression, Shape-noFaultSuppression, inactiveLanes,
+  readPair, readSource, readVec, runAt, runOnLowHalf, writeBits, writeLanes, writeVec,
+}
+use X86.Machine.Memory.{StoreKind}
+use X86.Sem.Interleave.{Prog-interleaveAll}
+use X86.Sem.Physical.Atomicity.{bytewise, ordinary}
+use X86.Sem.Sem.{Sem, anyUpTo, detach, lift, pure, shows, when, whenShownIf, ◌>>=◌, ◌>>◌}
+use X86.State.Regs.{VReg}
+use X86.State.Translation.{AccessKind}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.Empty
+use X86.Std.List
+use X86.Syntax.LaneSize.{
+  Lane-bits, Lane-size, Lane32Up-size, PackSize-narrow, PackSize-wide, ShuffleOp-lane,
+}
+use X86.Syntax.Operand.{Address, Length, Masking, MmxMem, OrMmx, Packed, VecDest, VecMem, VecSource}
+use X86.Syntax.Operand.Encoding.{evex, vex}
+use X86.Syntax.Operand.Half.{low}
+use X86.Syntax.Operand.VecDest.{mem, reg}
+use X86.Syntax.Operand.VecMem.{mem, reg}
+use X86.Syntax.Operand.VecSource.{broadcast, mem, reg}
+use X86.Syntax.Simd.{SimdShuffle}
+use X86.Syntax.Simd.SimdShuffle.{
+  blend, blendv, pack, palignr, pshufb, shiftBytes, shuffle, shufp, unpck, valign, vblendm,
+  vbroadcast, vbroadcast32x2, vbroadcastBlock, vcompress, vexpand, vpbroadcastGpr, vperm, vperm2,
+  vpermil, vpmultishiftqb, vpshufbitqmb, vshuf,
+}
+use X86.Syntax.VecShape.{
+  Length-bits, MaskOperands-shape, Packed-operands, Shape, Shape-bits, Shifted-embed,
+  SignBlend-selector, SignBlend-sources, Unary-operands, Unmasked-operands, VecDest-shape,
+  VecDest-src, VecForm-shape, VecMem-source, VexLength-length,
+}
+
+unfoldable pub readBroadcast : (s : Shape) → VecSource → Sem (Bits (Shape-bits s))
+readBroadcast s (reg v) = do pure (replicate (Shape-bits s) (← readVec (Size-bits s.lane) v))
+readBroadcast s (mem a) = do loadBroadcast (Shape-bits s) s.lane a s.masking (← activeLanes s)
+readBroadcast s (broadcast a) = do loadBroadcast (Shape-bits s) s.lane a s.masking (← activeLanes s)
+
+-- `m` bits to be replicated. A lane is read if one of its copies is active.
+unfoldable pub loadGroup : (s : Shape) (m : Nat) (a : Address) → Sem (Bits m)
+loadGroup s m a = elim s.masking [
+  | Masking.none ↦ loadUnmasked ordinary m a
+  | _ ↦ do
+    let count = m / Size-bits s.lane
+    let used = List.map (◌% count) (← activeLanes s)
+    let lanes = List.filter (List.contains used) (List.range count)
+    touchEnds m a read
+    a ← opmaskBase a
+    checkMaskedAlignment m s.lane a read lanes
+    loadLanes m s.lane a lanes
+]
+
+unfoldable pub touchGroup : (m : Nat) (a : Address) → Masking → Sem Unit
+touchGroup m a Masking.none = pure tt
+touchGroup m a _ = touchMasked m a read
+
+unfoldable pub readCopies : (s : Shape) (m : Nat) → VecMem → Sem (Bits (Shape-bits s))
+readCopies s m (reg v) = do pure (replicate (Shape-bits s) (← readVec m v))
+readCopies s m (mem a) = do
+  touchGroup m a s.masking
+  if (← shows repeatedLoads)
+      then do
+        once ← detach (loadGroup s m a)
+        copies ← lift (Prog-interleaveAll (List.map (λ _. once) (List.range (Shape-bits s / m))))
+        pure (Bits.ofList (Shape-bits s) copies)
+      else do pure (replicate (Shape-bits s) (← loadGroup s m a))
+
+unfoldable pub broadcastGroup : (s : Shape) (m : Nat) (dst : VReg) (src : VecMem) → Sem Unit
+broadcastGroup s m dst src = do writeLanes s dst (← readCopies s m src)
+
+-- As many lanes from the start of memory as the mask has active lanes.
+unfoldable pub firstLanes : (s : Shape) (a : Address) (kind : AccessKind) → Sem (List Nat)
+firstLanes s a kind = do
+  let lanes = List.range (List.length (← activeLanes s))
+  checkMaskedAlignment (Shape-bits s) s.lane a kind lanes
+  pure lanes
+
+unfoldable pub readCompressed : (s : Shape) → VecMem → Masking → Sem (Bits (Shape-bits s))
+readCompressed s (reg v) _ = readVec (Shape-bits s) v
+readCompressed s (mem a) Masking.none = loadVec s ordinary (Shape-bits s) a
+readCompressed s (mem a) _ = do
+  touchMasked (Shape-bits s) a read
+  a ← opmaskBase a
+  loadLanes (Shape-bits s) s.lane a (← firstLanes s a read)
+
+unfoldable pub storeCompressed : {n : Nat} (s : Shape) (dst : Address) (x : Bits n) → Sem Unit
+storeCompressed {n} s dst x = do
+  touchUnder maskedMadeWhole (Shape-bits s) dst write
+  dst ← opmaskBase dst
+  storeLanes s.lane dst (← firstLanes s dst write)
+      (compressLanes (Size-bits s.lane) (← activeLanes s) (0 # n) x)
+
+-- A 512-bit compress of bytes may store up to 32 of its first bytes and then start over.
+unfoldable pub storeFirstHalf : {n : Nat} (s : Shape) (dst : Address) (x : Bits n) → Sem Unit
+storeFirstHalf {n} s dst x = do
+  whenShownIf repeatedStores (Shape-bits s == 512 && s.lane == b8) do
+    active ← activeLanes s
+    let lanes = List.range (List.length active)
+    when (← succeeds (lanePieces b8 dst write lanes)) do
+      let early = List.take (32 - (← anyUpTo 31)) lanes
+      storeChecked StoreKind.plain b8 dst (compressLanes 8 active (0 # n) x) early
+
+unfoldable pub writeCompressed : {n : Nat} (s : Shape) (x : Bits n) → VecDest → Masking → Sem Unit
+writeCompressed {n} s x (reg _ dst _) masking = do
+  rest ← inactiveLanes n dst masking
+  writeVec s.encoding dst (compressLanes (Size-bits s.lane) (← activeLanes s) rest x)
+writeCompressed s x (mem _ dst _) Masking.none = do
+  storeFirstHalf s dst x
+  if (← shows compressStoresLanes) then storeCompressed s dst x else storeVec s bytewise dst x
+writeCompressed s x (mem _ dst _) _ = do storeFirstHalf s dst x; storeCompressed s dst x
+
+unfoldable pub run : SimdShuffle → Sem Unit
+run (pack sign size v) =
+    OrMmx-run (Packed-operands id (PackSize-narrow size)) (Shape-allLanesOf (PackSize-wide size))
+      (λ n _. zipLanes (blockBits n) (packBlock sign size)) v
+run (unpck low lane (OrMmx.mmx dst (MmxMem.mem a))) = do
+  x ← loadForMmx (readMem b32 a)
+  writeMmx dst (unpackBlock low (Lane-bits lane) (← readMmx dst) (Bits.zext 64 x))
+run (unpck low lane (OrMmx.vec (Packed.legacy dst (mem a)))) =
+    runOnLowHalf dst a (unpackBlock low (Lane-bits lane))
+run (unpck half lane v) =
+    OrMmx-run (Packed-operands id (Lane-size lane)) Shape-noFaultSuppression
+      (λ n _. zipLanes (blockBits n) (unpackBlock half (Lane-bits lane))) v
+run (shuffle op v control) =
+    OrMmx-run (Unary-operands id (ShuffleOp-lane op)) Shape-noFaultSuppression
+      (λ _ _ _ x. ShuffleOp-apply control x op) v
+run (shufp lane v control) =
+    Operands-run (Packed-operands id (Size32Up-size lane) v) Shape-noFaultSuppression
+      λ _ _. shuffleGroups (Size32Up-bits lane) (128 / Size32Up-bits lane) control
+run (vshuf lane v control) =
+    Operands-run (Packed-operands id (Lane32Up-size lane) v) Shape-noFaultSuppression
+      λ n _. shuffleGroups 128 (n / 128) control
+run (vperm2 _ dst left right control) =
+    runAt vex Length.v256 dst left right λ _. chooseBlocks control
+run (pshufb v) =
+    OrMmx-run (Packed-operands VecMem-source b8) Shape-noFaultSuppression (λ _ _. shuffleBytes) v
+run (vpermil lane v) =
+    Operands-run (Packed-operands id (Size32Up-size lane) v) Shape-noFaultSuppression
+      λ _ _ a b. pickInBlocks a b lane
+run (vperm op lane v) =
+    Operands-run (Packed-operands id (Lane-size lane) v) Shape-noFaultSuppression
+      λ _ old a b. VpermOp-apply (Lane-bits lane) old a b op
+run (vpmultishiftqb v) =
+    Operands-run (Packed-operands id b8 v) (Shape-allLanesOf b64) λ _ _. zipLanes 64 bytesAt
+run (vpshufbitqmb v) = do
+  (a, b) ← readPair (MaskOperands-shape b8 v) v.left (VecMem-source v.right)
+  writeBits (MaskOperands-shape b8 v) v.dst
+      λ i. Bits.bit (Bits.lane a 64 (i / 8)) (Bits.field b (8 * i) 6)
+run (palignr v count) =
+    OrMmx-run (Packed-operands VecMem-source b8) Shape-noFaultSuppression
+      (λ n _. zipLanes (blockBits n) (alignRight (8 * Bits.toNat count))) v
+run (valign lane v count) =
+    Operands-run (Packed-operands id (Size32Up-size lane) v) Shape-noFaultSuppression
+      λ n _. alignRight (Size32Up-bits lane * Bits.toNat count % n)
+run (shiftBytes direction v count) =  -- PSLLDQ PSRLDQ
+    OrMmx-run (Unary-operands id b8) Shape-noFaultSuppression
+      (λ n _ _. mapLanes (blockBits n) λ x. Direction-shift x (8 * Bits.toNat count) direction)
+      (Shifted-embed v)
+run (blend lane v control) =
+    Operands-run (Packed-operands Empty.«elim» (Lane-size lane) v) Shape-faultSuppression
+      λ _ _. blendLanes (Lane-bits lane) λ i. Bits.bit control (i % 8)
+run (blendv lane v) = do
+  signs ← readVec 256 (SignBlend-selector v)
+  Operands-run (Unmasked-operands (SignBlend-sources v)) Shape-faultSuppression
+      λ _ _. blendLanes (Size-bits lane) (laneSign (Size-bits lane) signs)
+run (vblendm lane operands) = do
+  let v = Packed-operands id (Lane-size lane) operands
+  right ← readSource v.shape (Shape-bits v.shape) v.right
+  left ← inactiveLanes (Shape-bits v.shape) v.left v.shape.masking
+  active ← activeLanes v.shape
+  writeVec v.shape.encoding v.dst (blendLanes (Lane-bits lane) (List.contains active) left right)
+run (vbroadcast lane operands) = do
+  let v = Unary-operands VecMem-source (Lane-size lane) operands
+  writeLanes v.shape v.dst (← readBroadcast v.shape v.right)
+run (vpbroadcastGpr lane length masking dst src) = do
+  writeLanes (record { encoding = evex; length = length; lane = lane; masking = masking }) dst
+      (replicate (Length-bits length) (← GprMem-read lane src))
+run (vbroadcast32x2 _ length masking dst src) =
+    broadcastGroup (record { encoding = evex; length = length; lane = b32; masking = masking }) 64
+      dst src
+run (vbroadcastBlock lane block form dst src) =
+    broadcastGroup (VecForm-shape id (Lane32Up-size lane) form)
+      (Length-bits (VexLength-length block)) dst (mem src)
+run (vcompress lane v) = do
+  let s = VecDest-shape (Lane-size lane) v
+  writeCompressed s (← readVec (Shape-bits s) (VecDest-src v)) v s.masking
+run (vexpand lane length masking dst src) = do
+  let s : Shape = record {
+    encoding = evex;
+    length = length;
+    lane = Lane-size lane;
+    masking = masking;
+  }
+  x ← readCompressed s src masking
+  writeLanes s dst (expandLanes (Lane-bits lane) (← activeLanes s) x)

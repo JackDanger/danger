@@ -1,0 +1,272 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Sequences, blocks, loops and branches.
+
+from Prim.Native.Nat use ℕ
+from Rattle.specializer_rules.specs.Following use Follows, Side, run
+from Rattle.specializer_rules.specs.Lemmas.Steps use same_abort, source_goes_on, target_goes_on
+from RattleDenotation.Context use as_bits, as_bool
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, normally, or_fault, returning, run_arms
+from RattleDenotation.Expressions use Locals, read
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, Operand, Statement, abort, block, exit, label, loop, return, skip,
+    switch, unreachable, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Operands use arm_for
+from RattleMirOptimizer.Proofs.Hiding.Laws use
+    Either, hides_at, hides_bind, hides_fault, hides_iterate, hides_pure, hides_weaken
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, Relation, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use run_arms-arm_for, run_body-append, run_single
+from RattleMirOptimizer.Proofs.Promote.Accesses use source_gets
+from RattleMirOptimizer.Proofs.Refinement use aborting-bind
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev returns : Option Value → Code Flow
+returns found = or_fault (bind found λ value. some (returning value))
+
+run-cond : (side : Side) (holds : Bool) (on_true on_false : Body) (locals : Locals)
+    → cond holds (run side on_true locals) (run side on_false locals)
+      ≡ run side (cond holds on_true on_false) locals
+run-cond _ true _ _ _ = refl
+run-cond _ false _ _ _ = refl
+
+mod _ (setting : Setting) (new old : Side) (Before : Relation Locals Locals)
+    (After : Relation Flow Flow) where
+  abbrev Rule : (new_body old_body : Body) → Type 1
+  Rule new_body old_body = Follows setting new old Before new_body old_body After
+
+  pub by_weakening : {Fewer : Relation Locals Locals} {More : Relation Flow Flow} {a b : Body}
+      → ((now : Secrets) (l m : Locals) → Before now l m → Fewer now l m)
+      → ((now : Secrets) (x y : Flow) → More now x y → After now x y)
+      → Follows setting new old Fewer a b More
+      → Rule a b
+  by_weakening first last inner = record {
+    runs = λ now l m h. hides_weaken last (inner.runs now l m (first now l m h));
+  }
+
+  -- The proof may depend on the state.
+  pub by_state : {a b : Body}
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → (Start : Relation Locals Locals) × Start now l m
+            × Follows setting new old Start a b After)
+      → Rule a b
+  by_state each = record { runs = λ now l m h. (each now l m h).2.runs now l m (each now l m h).1 }
+
+  pub by_ending :
+      ((now : Secrets) (l m : Locals) → Before now l m → After now (normally l) (normally m))
+      → Rule skip skip
+  by_ending each = record { runs = λ now l m h. hides_pure _ _ (each now l m h) }
+
+  -- One side may be leaving where the other goes on, as after an inlined `return`.
+  pub by_append : {Middle : Relation Flow Flow} {a b : Body} (a' b' : Body)
+      → Follows setting new old Before a b Middle
+      → ((now : Secrets) (x y : Flow)
+          → Middle now x y
+          → Hides setting After now (and_then (run new a') x) (and_then (run old b') y))
+      → Rule (append a a') (append b b')
+  by_append {a} {b} a' b' first rest = record {
+    runs = λ now l m h.
+        hides_at (run_body-append new.context new.types a a' l)
+          (run_body-append old.context old.types b b' m) (hides_bind (first.runs now l m h) rest);
+  }
+
+  pub by_new_block : {a b : Body}
+      → Follows setting new old Before a b (λ now x y. After now (after_block x) y)
+      → Rule (block a ⨾ skip) b
+  by_new_block {a} inner = record {
+    runs = λ now l m h. hides_at (run_single new.context new.types (block a) l) refl (
+        target_goes_on (λ flow. pure (after_block flow)) (inner.runs now l m h)
+          λ _ x y ends. hides_pure (after_block x) y ends);
+  }
+
+  pub by_old_block : {a b : Body}
+      → Follows setting new old Before a b (λ now x y. After now x (after_block y))
+      → Rule a (block b ⨾ skip)
+  by_old_block {b} inner = record {
+    runs = λ now l m h. hides_at refl (run_single old.context old.types (block b) m) (
+        source_goes_on (λ flow. pure (after_block flow)) (inner.runs now l m h)
+          λ _ x y ends. hides_pure x (after_block y) ends);
+  }
+
+  pub by_loop : {a b : Body}
+      → Follows setting new old Before a b
+          (λ now x y. Either Before After now (after_iteration x) (after_iteration y))
+      → Rule (loop a ⨾ skip) (loop b ⨾ skip)
+  by_loop {a} {b} inner = record {
+    runs = λ now l m h.
+        hides_at (run_single new.context new.types (loop a) l)
+          (run_single old.context old.types (loop b) m)
+          (hides_iterate {Q = Before} (once new a) (once old b)
+            (λ it l' m' h'.
+              hides_bind (inner.runs it l' m' h')
+                λ _ x y ends. hides_pure (after_iteration x) (after_iteration y) ends)
+            l m h);
+  }
+    where
+      once : Side → Body → Locals → Code (Locals ⊎ Flow)
+      once side body locals = run side body locals >>= λ flow. pure (after_iteration flow)
+
+  pub by_new_exit : (depth : ℕ) {rest : Body}
+      → ((now : Secrets) (l m : Locals) → Before now l m → After now (exiting depth l) (normally m))
+      → Rule (exit depth ⨾ rest) skip
+  by_new_exit depth {rest} each = record {
+    runs = λ now l m h.
+        hides_at (pure-bind (exiting depth l) (and_then (run new rest))) refl
+          (hides_pure _ _ (each now l m h));
+  }
+
+  pub by_old_exit : (depth : ℕ) {a rest : Body}
+      → Follows setting new old Before a skip
+          (λ now x y. (m : Locals) → y ≡ normally m → After now x (exiting depth m))
+      → Rule a (exit depth ⨾ rest)
+  by_old_exit depth {rest} inner = record {
+    runs = λ now l m h.
+        hides_at refl
+          (pure-bind (exiting depth m) (and_then (run old rest))
+            ∙ sym (pure-bind (normally m) leave))
+          (source_goes_on leave (inner.runs now l m h) left);
+  }
+    where
+      leave : Flow → Code Flow
+      leave (normally m) = pure (exiting depth m)
+      leave _ = node fault
+
+      left : (now : Secrets) (x y : Flow)
+          → ((m : Locals) → y ≡ normally m → After now x (exiting depth m))
+          → Hides setting After now (pure x) (leave y)
+      left _ x (normally m) ends = hides_pure x _ (ends m refl)
+      left _ _ _ _ = hides_fault
+
+  pub by_new_return : (a : Operand) {rest : Body}
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → (value : Value) × (read new.context l a ≡ some value)
+            × After now (returning value) (normally m))
+      → Rule (return a ⨾ rest) skip
+  by_new_return a {rest} each = record {
+    runs = λ now l m h.
+        let (value, reads, ends) = each now l m h in
+        hides_at
+          (ap (λ found. returns found >>= and_then (run new rest)) reads
+            ∙ pure-bind (returning value) (and_then (run new rest)))
+          refl (hides_pure _ _ ends);
+  }
+
+  pub by_old_return : (b : Operand) {a rest : Body}
+      → ((value : Value)
+          → Follows setting new old
+              (λ now l m. Before now l m × (read old.context m b ≡ some value))
+              a skip
+              λ now x _. After now x (returning value))
+      → Rule a (return b ⨾ rest)
+  by_old_return b {a} {rest} each = record {
+    runs = λ now l m h. by_value now l m h (read old.context m b) refl;
+  }
+    where
+      by_value : (now : Secrets) (l m : Locals)
+          → Before now l m
+          → (found : Option Value) → read old.context m b ≡ found
+          → Hides setting After now (run new a l) (returns found >>= and_then (run old rest))
+      by_value _ _ _ _ none _ = hides_at refl (fault-bind _) hides_fault
+      by_value now l m h (some value) reads =
+          let leave : Flow → Code Flow = λ _. pure (returning value) in
+          hides_at refl
+            (pure-bind (returning value) (and_then (run old rest))
+              ∙ sym (pure-bind (normally m) leave))
+            (source_goes_on leave ((each value).runs now l m (h, reads))
+              λ _ x _ ends. hides_pure x _ ends)
+
+  pub by_old_cond : (test : Operand) {a on_true on_false : Body}
+      → ((holds : Bool)
+          → Follows setting new old
+              (λ now l m. Before now l m × (bind (read old.context m test) as_bool ≡ some holds))
+              a
+              (cond holds on_true on_false)
+              After)
+      → Rule a (Statement.cond test on_true on_false ⨾ skip)
+  by_old_cond test {on_true} {on_false} each = record {
+    runs = λ now l m h.
+        hides_at refl (run_single old.context old.types (Statement.cond test on_true on_false) m) (
+          source_gets (bind (read old.context m test) as_bool)
+            (λ holds. cond holds (run old on_true m) (run old on_false m))
+            λ holds reads.
+              hides_at refl (run-cond old holds on_true on_false m)
+                ((each holds).runs now l m (h, reads)));
+  }
+
+  pub by_new_cond : (test : Operand) (holds : Bool) {on_true on_false b : Body}
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → bind (read new.context l test) as_bool ≡ some holds)
+      → Rule (cond holds on_true on_false) b
+      → Rule (Statement.cond test on_true on_false ⨾ skip) b
+  by_new_cond test holds {on_true} {on_false} known inner = record {
+    runs = λ now l m h.
+        let branch = λ (it : Bool). cond it (run new on_true l) (run new on_false l) in
+        hides_at
+          (run_single new.context new.types (Statement.cond test on_true on_false) l
+            ∙ ap (λ found. or_fault found >>= branch) (known now l m h)
+            ∙ pure-bind holds branch
+            ∙ run-cond new holds on_true on_false l)
+          refl (inner.runs now l m h);
+  }
+
+  pub by_old_switch : (test : Operand) (arms : Arms) {a : Body}
+      → ((bits : ℕ)
+          → Follows setting new old
+              (λ now l m. Before now l m × (bind (read old.context m test) as_bits ≡ some bits))
+              a
+              (arm_for arms bits)
+              After)
+      → Rule a (switch test arms ⨾ skip)
+  by_old_switch test arms each = record {
+    runs = λ now l m h. hides_at refl (run_single old.context old.types (switch test arms) m) (
+        source_gets (bind (read old.context m test) as_bits)
+          (λ bits. run_arms old.context old.types arms bits m)
+          λ bits reads.
+            hides_at refl (run_arms-arm_for old.context old.types arms bits m)
+              ((each bits).runs now l m (h, reads)));
+  }
+
+  pub by_new_switch : (test : Operand) (arms : Arms) (bits : ℕ) {b : Body}
+      → ((now : Secrets) (l m : Locals)
+          → Before now l m
+          → bind (read new.context l test) as_bits ≡ some bits)
+      → Rule (arm_for arms bits) b
+      → Rule (switch test arms ⨾ skip) b
+  by_new_switch test arms bits known inner = record {
+    runs = λ now l m h.
+        let branch = λ (it : ℕ). run_arms new.context new.types arms it l in
+        hides_at
+          (run_single new.context new.types (switch test arms) l
+            ∙ ap (λ found. or_fault found >>= branch) (known now l m h)
+            ∙ pure-bind bits branch
+            ∙ run_arms-arm_for new.context new.types arms bits l)
+          refl (inner.runs now l m h);
+  }
+
+  pub by_abort : (kind : AbortKind) {a b : Body} → Rule (abort kind ⨾ a) (abort kind ⨾ b)
+  by_abort kind = record {
+    runs = λ _ _ _ _. hides_at (aborting-bind kind _) (aborting-bind kind _) (same_abort kind);
+  }
+
+  pub by_unreachable : {a b : Body} → Rule a (unreachable ⨾ b)
+  by_unreachable = record { runs = λ _ _ _ _. hides_at refl (fault-bind _) hides_fault }
+
+  pub by_label : (number : ℕ) {a b : Body} → Rule a b → Rule a (label number ⨾ b)
+  by_label _ {b} inner = record {
+    runs = λ now l m h.
+        hides_at refl (pure-bind (normally m) (and_then (run old b))) (inner.runs now l m h);
+  }

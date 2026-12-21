@@ -1,0 +1,771 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The invariant implies that no thread traps, or races with the kernel.
+--
+-- MIR could finish a pending system call at any time, and the thread would then hold its buffers.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use plain, remap_pages, wait
+from RattleDenotation.Platform use Event
+from RattleDenotation.Sha256 use next
+from RattleFunction.Agreement use is_own
+from RattleFunction.Operations use is_readable, is_writable
+from RattleFunction.Processor use Processor, Rights, atomic, plain, updates
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use is_some
+from RattleMachine.Proofs.Progress use by_option
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Holds, Log, lets_read, lets_write, locks, patched, replayed, seen_by, through
+from RattleThreads.Build use Region, pages_under, setting_of
+from RattleThreads.Kernel use
+    Service, Transfer, claims_stack, discards, kernel_reads, kernel_writes, remaps, transfers,
+    waits, whole_pages
+from RattleThreads.Machine use
+    Phase, Process, Task, abandoned, absent, answered, asking, asleep, copying, entered, executing,
+    in_kernel, is_new, withdrawn, working
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Lending use still_returns
+from RattleThreads.Proofs.Protocol use
+    MayTransfer, Sequel, Serves, Spare, for_abort, for_discard, for_end, for_release, for_remap,
+    for_transfer, for_unmap, for_unreserve, for_wait, same_sent, transfer_in
+from RattleThreads.Proofs.SharingLaws use HasGot, Local, NoOtherGot, PlainLaws, ReadsAlone
+from RattleThreads.Proofs.Steps.Accounts use region_of
+from RattleThreads.Proofs.Steps.Alone use own_rights, permits_writing, replays_last, runs_alone
+from RattleThreads.Proofs.Steps.Calling use could_get_reply, makes_request
+from RattleThreads.Proofs.Steps.Invariant use
+    Awaits, Behaves, Books, Core, Delay, Ghost, IsExecuting, IsIn, IsLeaving, IsLiving, IsSetUp,
+    Premises, Scene, Slice, advising, leaving, leaving_rights, living, local_of, mapping, scene_of,
+    sequel_of, slice_of, unborn, whole_of, with_bytes
+from RattleThreads.Proofs.Steps.Moves use Inside, IsAwake, defined_of, inside_of, plain_of, sync_of
+from RattleThreads.Proofs.Steps.Outcomes use
+    NoOtherReads, NoOtherWrites, is_also_readable, no_other_reads, or_left
+from RattleThreads.Proofs.Steps.Owing use owed_by
+from RattleThreads.Proofs.Steps.Serving use gives_no_pages, has_entered, is_living
+from RattleThreads.Proofs.Steps.Transfers use is_holding
+from RattleThreads.Proofs.Steps.User use bare_image, leaves_alone, may_be_alone, sees_image
+from RattleThreads.Runs use
+    IsDelivered, IsSound, MayRead, MayRemap, MayWrite, is_being_filled, is_leaving, is_pinned,
+    is_unmapping, is_update, is_waiting_on, service_of
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+update_reads : (rights : Rights) (address : ℕ)
+    → is_update rights ≡ true
+    → lets_write rights address ≡ true
+    → lets_read rights address ≡ true
+update_reads (atomic (updates _)) _ _ may = may
+update_reads _ _ never _ = absurd (false≢true never)
+
+mod _ {processor : Processor} (given : Premises processor) (scene : Scene) where
+  -- Another state of MIR for the same memory.
+  record Variant : Type 0 where
+    trace : List Event
+    ghost : Ghost processor
+    books : Books given scene.count trace scene.ledger ghost
+    shared : given.Shared (whole_of scene ghost)
+
+  record Holding (before : Variant) (id : ThreadId) (service : Service) : Type 0 where
+    variant : Variant
+    others : (other : ThreadId)
+        → ¬ (other ≡ id)
+        → slice_of variant.ghost other ≡ slice_of before.ghost other
+    own : Local processor
+    has_own : variant.ghost.locals id ≡ some own
+    may_read : (address : ℕ)
+        → kernel_reads service address ≡ true
+        → is_readable (setting_of given.build own.region) own.memory own.touched address ≡ true
+    may_fill : (address : ℕ)
+        → kernel_writes service address ≡ true
+        → is_writable (setting_of given.build own.region) own.memory own.touched address ≡ true
+
+  inside_variant :
+      (it : Variant) (id : ThreadId) {region : Region} {spare : Spare} {now : State processor}
+      → IsIn (slice_of it.ghost id) region spare now
+      → Inside given id (record scene { trace = it.trace }) it.ghost region spare now
+  inside_variant it _ is_in = record { books = it.books; shared = it.shared; is_in = is_in }
+
+  abbrev variant_of :
+      (id : ThreadId) {trace : List Event} {ghost : Ghost processor} {region : Region}
+      {spare : Spare} {now : State processor}
+      → Inside given id (record scene { trace = trace }) ghost region spare now
+      → Variant
+  variant_of _ {trace} {ghost} inside = record {
+    trace = trace;
+    ghost = ghost;
+    books = inside.books;
+    shared = inside.shared;
+  }
+
+  holds_while_waiting :
+      (before : Variant) (id : ThreadId) {region : Region} {spare : Spare} {now : State processor}
+      {registers : processor.Registers} {sent : List (List ℕ)} {service : Service}
+      → Awaits given id region spare registers now sent service
+      → IsIn (slice_of before.ghost id) region spare now
+      → IsAwake given id before.ghost
+      → Holding before id service
+  holds_while_waiting before id has_asked is_in awake =
+      let (_, _, got) = could_get_reply given id (inside_variant before id is_in) awake has_asked in
+      let it = got.is_copying in
+      record {
+        variant = variant_of id got.logged.is_inside;
+        others = got.logged.moves.others;
+        own = local_of it.region it.spare (with_bytes it.final it.bytes);
+        has_own = it.is_in.own;
+        may_read = it.may_read;
+        may_fill = it.may_fill;
+      }
+
+  mod _ (before : Variant) (id : ThreadId) where
+    holds_to_transfer :
+        {region : Region} {spare : Spare} {now : State processor} (code mir : given.protocol.Rank)
+        {transfer : Transfer}
+        → MayTransfer given.build id region (sequel_of given id region code mir) spare now transfer
+        → IsIn (slice_of before.ghost id) region spare now
+        → IsAwake given id before.ghost
+        → Holding before id (transfers transfer)
+    holds_to_transfer code mir may is_in awake =
+        let made =
+          makes_request given id (inside_variant before id is_in) awake {code = code} {mir = mir}
+            may in
+        let held =
+          holds_while_waiting (variant_of id made.logged.is_inside) id made.has_asked
+            made.logged.is_inside.is_in made.logged.is_awake in
+        record {
+          variant = held.variant;
+          others =
+              λ other differs. held.others other differs ∙ made.logged.moves.others other differs;
+          own = held.own;
+          has_own = held.has_own;
+          may_read = held.may_read;
+          may_fill = held.may_fill;
+        }
+
+    holds_for :
+        {region : Region} {spare : Spare} {now : State processor} (code mir : given.protocol.Rank)
+        {service : Service}
+        → Serves given.build id region (sequel_of given id region code mir) spare now service
+        → IsIn (slice_of before.ghost id) region spare now
+        → IsAwake given id before.ghost
+        → Holding before id service
+    holds_for code mir (for_transfer may _) is_in awake = holds_to_transfer code mir may is_in awake
+    holds_for {region} {spare} {now} _ _ (for_wait _ _ _ _ _ _ _ _ _ is_own _) is_in _ = record {
+      variant = before;
+      others = λ _ _. refl;
+      own = local_of region spare now;
+      has_own = is_in.own;
+      may_read = λ address pinned. grind_qf only (is_own address pinned);
+      may_fill = λ _ never. absurd (false≢true never);
+    }
+    holds_for {region} {spare} {now} _ _ _ is_in _ = record {
+      variant = before;
+      others = λ _ _. refl;
+      own = local_of region spare now;
+      has_own = is_in.own;
+      may_read = λ _ never. absurd (false≢true never);
+      may_fill = λ _ never. absurd (false≢true never);
+    }
+
+    mod _ (delay : Delay given.protocol.Rank) (stable : ℕ → Bool) (address : ℕ) where
+      living_holds : (task : Task processor)
+          → IsLiving given id delay (slice_of before.ghost id) stable task
+          → is_pinned task address ≡ true
+          → Holding before id (service_of task)
+      living_holds (in_kernel _ _ entered) it _ =
+          holds_for it.code it.mir it.serves it.is_in it.awake
+      living_holds (in_kernel _ _ (Phase.holding _)) (_, is_transfer, it, may, _) _ =
+          subst (Holding before id) (sym is_transfer)
+            (holds_to_transfer it.code it.mir may it.is_in it.awake)
+      living_holds (in_kernel _ _ withdrawn) (_, (_, is_transfer, it, may, _)) _ =
+          subst (Holding before id) (sym is_transfer)
+            (holds_to_transfer it.code it.mir may it.is_in it.awake)
+      living_holds (in_kernel _ _ (copying _ _)) it _ = record {
+        variant = before;
+        others = λ _ _. refl;
+        own = local_of it.region it.spare (with_bytes it.final it.bytes);
+        has_own = it.is_in.own;
+        may_read = it.may_read;
+        may_fill = it.may_fill;
+      }
+      living_holds (in_kernel _ service (asleep _)) (_, _, _, is_wait, _, _, (own, has_own, is_own))
+            _ =
+          record {
+            variant = before;
+            others = λ _ _. refl;
+            own = own;
+            has_own = has_own;
+            may_read = λ place pinned. grind_qf only (is_own place pinned);
+            may_fill = λ place filled.
+                absurd (false≢true (ap (λ it. kernel_writes it place) (sym is_wait) ∙ filled));
+          }
+      living_holds (in_kernel _ _ working) (inl (_, _, _, (mapping, _), _)) pinned =
+          absurd (false≢true pinned)
+      living_holds (in_kernel _ _ working) (inl (_, _, _, (advising, _), _)) pinned =
+          absurd (false≢true pinned)
+      living_holds (in_kernel _ _ working) (inr (_, is_it, _, _, _)) pinned = absurd (false≢true
+            (ap (λ it. kernel_reads it address || kernel_writes it address) (sym is_it) ∙ pinned))
+      living_holds (in_kernel _ _ (asking _)) it _ =
+          holds_while_waiting before id it.has_asked it.is_in it.awake
+      living_holds (in_kernel _ _ abandoned) (_, it) _ =
+          holds_while_waiting before id it.has_asked it.is_in it.awake
+      living_holds _ _ never = absurd (false≢true never)
+
+      leaving_is_unpinned :
+          (task : Task processor) → IsLeaving given task → ¬ (is_pinned task address ≡ true)
+      leaving_is_unpinned (in_kernel registers _ entered) is_end pinned = false≢true (
+          ap (λ it. is_pinned {processor = processor} (in_kernel registers it entered) address)
+            (sym is_end)
+          ∙ pinned)
+      leaving_is_unpinned (in_kernel _ _ (answered _)) _ never = false≢true never
+      leaving_is_unpinned (in_kernel _ _ _) never _ = never
+      leaving_is_unpinned _ _ never = false≢true never
+
+      holding : (task : Task processor)
+          → Behaves given id task delay stable (slice_of before.ghost id)
+          → is_pinned task address ≡ true
+          → Holding before id (service_of task)
+      holding task (living it) pinned = living_holds task it pinned
+      holding task (leaving _ _ _ _ it) pinned = absurd (leaving_is_unpinned task it pinned)
+      holding _ (unborn _ _ _ _ is_absent _) pinned =
+          absurd (false≢true (ap (λ it. is_pinned it address) (sym is_absent) ∙ pinned))
+
+mod _ {processor : Processor} (given : Premises processor) {now : Process processor} {tags : Tags}
+    {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) (id : ThreadId) where
+  abbrev the_scene : Scene
+  the_scene = scene_of now tags
+
+  abbrev actual : Variant given the_scene
+  actual = record { trace = now.trace; ghost = ghost; books = core.books; shared = core.shared }
+
+  -- Something holds in each variant that leaves this thread as it is.
+  abbrev Always : (Variant given the_scene → Type 0) → Type 0
+  Always Fact =
+      (variant : Variant given the_scene)
+      → slice_of variant.ghost id ≡ slice_of ghost id
+      → Fact variant
+
+  pinned_is_readable :
+      (task : Task processor) (address : ℕ) {before : Variant given the_scene} {holder : ThreadId}
+      (held : Holding given the_scene before holder (service_of task))
+      → is_pinned task address ≡ true
+      → is_readable
+          (setting_of given.build held.own.region)
+          held.own.memory held.own.touched address
+        ≡ true
+  pinned_is_readable task address {holder} held pinned =
+      by_test (kernel_reads (service_of task) address) (held.may_read address) λ not_read.
+        is_also_readable (setting_of given.build held.own.region) held.own.memory held.own.touched
+          address (or_left _ (held.may_fill address (grind_qf only (pinned, not_read))))
+
+  unfilled : (address : ℕ)
+      → Always (λ variant. NoOtherWrites given id variant.ghost address)
+      → (other : ThreadId) → is_being_filled (now.tasks other) address ≡ true
+      → other ≡ id
+  unfilled address alone other filled =
+      by_equality other id (λ same. same)
+        λ differs.
+          let held =
+            holding given the_scene actual other (delays other) (now.stable other) address
+              (now.tasks other) (core.behaves other) (grind_qf only filled) in
+          alone held.variant (held.others id λ same. differs (sym same)) other held.own held.has_own
+            (held.may_fill address (grind_qf only filled))
+
+  unpinned_or : (address : ℕ) (Else : Type 0)
+      → Always (λ variant. NoOtherReads given id variant.ghost address ⊎ Else)
+      → (other : ThreadId) → is_pinned (now.tasks other) address ≡ true
+      → (other ≡ id) ⊎ Else
+  unpinned_or address _ alone other pinned = by_equality other id inl λ differs.
+      let held =
+        holding given the_scene actual other (delays other) (now.stable other) address
+          (now.tasks other) (core.behaves other) pinned in
+      elim (alone held.variant (held.others id λ same. differs (sym same))) [
+        | inl unread ↦ inl (
+            unread other held.own held.has_own
+              (pinned_is_readable (now.tasks other) address held pinned))
+        | inr otherwise ↦ inr otherwise
+      ]
+
+  unpinned : (address : ℕ)
+      → Always (λ variant. NoOtherReads given id variant.ghost address)
+      → (other : ThreadId) → is_pinned (now.tasks other) address ≡ true
+      → other ≡ id
+  unpinned address alone other pinned =
+      elim (unpinned_or address ⊥ (λ variant same. inl (alone variant same)) other pinned) [
+        | inl same ↦ same
+        | inr never ↦ absurd never
+      ]
+
+  may_read_if : (address : ℕ)
+      → Always (λ variant. ReadsAlone given.build (whole_of the_scene variant.ghost) id address)
+      → MayRead given.build.host now id address
+  may_read_if address alone = record {
+    is_mapped = (alone actual refl).0;
+    no_race = unfilled address λ variant same. (alone variant same).1;
+  }
+
+  got_new : (other : ThreadId) (address : ℕ) (task : Task processor)
+      → Behaves given other task (delays other) (now.stable other) (slice_of ghost other)
+      → is_new task address ≡ true
+      → (theirs : Local processor) × (ghost.locals other ≡ some theirs) × HasGot theirs address
+  got_new _ address (in_kernel _ _ (answered _)) (living it) new =
+      (_, it.is_in.own, it.has_got address new)
+  got_new _ address (in_kernel _ service (answered result)) (leaving _ _ _ _ it) new =
+      absurd ((gives_no_pages service result it.0).0 address new)
+  got_new _ _ (in_kernel _ _ (answered _)) (unborn _ _ _ _ never _) _ = absurd (cc only never)
+  got_new _ _ _ _ never = absurd (false≢true never)
+
+  is_delivered_if : (address : ℕ)
+      → NoOtherGot given.build (whole_of the_scene ghost) id address
+      → IsDelivered given.build.host now id address
+  is_delivered_if address alone other new =
+      let (theirs, found, got) = got_new other address (now.tasks other) (core.behaves other) new in
+      alone other theirs found got
+
+  mod _ (address : ℕ) (pinned : is_pinned (now.tasks id) address ≡ true)
+      (variant : Variant given the_scene)
+      (same : slice_of variant.ghost id ≡ slice_of ghost id) where
+    own_hold : Holding given the_scene variant id (service_of (now.tasks id))
+    own_hold =
+        holding given the_scene variant id (delays id) (now.stable id) address (now.tasks id)
+          (subst (Behaves given id (now.tasks id) (delays id) (now.stable id)) (sym same)
+            (core.behaves id))
+          pinned
+
+    own_laws :
+        PlainLaws given.build given.Shared
+          (whole_of the_scene own_hold.variant.ghost)
+          id own_hold.own
+    own_laws =
+        given.laws.plain_laws (whole_of the_scene own_hold.variant.ghost) id own_hold.own
+          own_hold.variant.shared own_hold.has_own
+
+    for_others : (other : ThreadId) (theirs : Local processor)
+        → variant.ghost.locals other ≡ some theirs
+        → (own_hold.variant.ghost.locals other ≡ some theirs → other ≡ id)
+        → other ≡ id
+    for_others other _ found rest =
+        by_equality other id (λ is_me. is_me)
+          λ differs.
+            rest (ap (λ (it : Slice processor). it.own) (own_hold.others other differs) ∙ found)
+
+  pins_are_sound : (address : ℕ)
+      → is_pinned (now.tasks id) address ≡ true
+      → MayRead given.build.host now id address
+  pins_are_sound address pinned = may_read_if address λ variant same.
+      let alone = (own_laws address pinned variant same).has_rights.0 address (
+        or_left _ (
+          pinned_is_readable (now.tasks id) address (own_hold address pinned variant same)
+            pinned)) in
+      (alone.0,
+        λ other theirs found writable.
+          for_others address pinned variant same other theirs found
+            λ still. alone.1 other theirs still writable)
+
+  pins_are_delivered : (address : ℕ)
+      → is_pinned (now.tasks id) address ≡ true
+      → IsDelivered given.build.host now id address
+  pins_are_delivered address pinned = is_delivered_if address λ other theirs found got.
+      for_others address pinned actual refl other theirs found λ still.
+        (own_laws address pinned actual refl).rights_are_delivered address
+          (or_left _ (
+            pinned_is_readable (now.tasks id) address (own_hold address pinned actual refl) pinned))
+          other theirs still got
+
+  word_is_delivered :
+      {region : Region} {spare : Spare} {state : State processor} {sequel : Sequel given.build}
+      {start expected : ℕ} {timeout : Option Range} (address : ℕ)
+      → Serves given.build id region sequel spare state (waits start expected timeout)
+      → IsIn (slice_of ghost id) region spare state
+      → IsAwake given id ghost
+      → in_range (range start 4) address ≡ true
+      → IsDelivered given.build.host now id address
+  word_is_delivered address
+        (for_wait pointer expected timeout next callers is_at in_sync _ is_shared _ _) is_in awake
+        in_word =
+      let inside = inside_of given id core is_in in
+      is_delivered_if address (
+        (sync_of given id inside in_sync).wait_is_delivered pointer expected (is_some timeout)
+          is_shared
+          (defined_of given id inside awake (wait pointer expected (is_some timeout)) next callers
+            is_at)
+          address in_word)
+
+  waits_on_delivered : (task : Task processor) (address : ℕ)
+      → Behaves given id task (delays id) (now.stable id) (slice_of ghost id)
+      → is_waiting_on task address ≡ true
+      → IsDelivered given.build.host now id address
+  waits_on_delivered (in_kernel _ (waits _ _ _) entered) address (living it) in_word =
+      word_is_delivered address it.serves it.is_in it.awake in_word
+  waits_on_delivered (in_kernel _ (waits _ _ _) entered) _ (leaving _ _ _ _ never) _ =
+      absurd (cc only never)
+  waits_on_delivered (in_kernel _ (waits _ _ _) entered) _ (unborn _ _ _ _ never _) _ =
+      absurd (cc only never)
+  waits_on_delivered _ _ _ never = absurd (false≢true never)
+
+  living_never_claims : (registers : processor.Registers) (probe : ℕ) (phase : Phase)
+      → ¬ IsLiving given id
+          (delays id)
+          (slice_of ghost id)
+          (now.stable id)
+          (in_kernel registers (claims_stack probe) phase)
+  living_never_claims _ _ entered it = elim it.serves [ ]
+  living_never_claims _ _ working (inl it) = elim it.4 [ ]
+  living_never_claims _ _ working (inr it) = cc only it.1
+  living_never_claims _ _ (asleep _) it = cc only it.3
+  living_never_claims _ _ (Phase.holding _) it = cc only it.1
+  living_never_claims _ _ withdrawn it = cc only it.1.1
+  living_never_claims _ _ (copying _ _) it = cc only it.is_transfer.1
+  living_never_claims _ _ (asking _) it = elim it.has_asked [ ]
+  living_never_claims _ _ abandoned it = elim it.1.has_asked [ ]
+  living_never_claims _ probe (answered _) it = it.is_no_claim probe refl
+
+  not_in_claim : (registers : processor.Registers) (probe : ℕ) (phase : Phase)
+      → ¬ Behaves given id
+          (in_kernel registers (claims_stack probe) phase)
+          (delays id)
+          (now.stable id)
+          (slice_of ghost id)
+  not_in_claim registers probe phase (living it) = living_never_claims registers probe phase it
+  not_in_claim _ _ entered (leaving _ _ _ _ never) = cc only never
+  not_in_claim _ _ (answered _) (leaving _ _ _ _ never) = false≢true never.0
+  not_in_claim _ _ _ (leaving _ _ _ _ never) = never
+  not_in_claim _ _ _ (unborn _ _ _ _ never _) = cc only never
+
+  never_claims : (task : Task processor)
+      → Behaves given id task (delays id) (now.stable id) (slice_of ghost id)
+      → (probe : ℕ) → ¬ (service_of task ≡ claims_stack probe)
+  never_claims (in_kernel registers _ phase) it probe is_claim =
+      not_in_claim registers probe phase (rw is_claim at it)
+  never_claims _ _ _ never = cc only never
+
+  fills_are_sound : (address : ℕ)
+      → is_being_filled (now.tasks id) address ≡ true
+      → MayWrite given.build.host now id address
+  fills_are_sound address filled =
+      let pinned : is_pinned (now.tasks id) address ≡ true = grind_qf only filled in
+      let is_written : kernel_writes (service_of (now.tasks id)) address ≡ true =
+        grind_qf only filled in
+      let alone =
+        λ (variant : Variant given the_scene)
+            (same : slice_of variant.ghost id ≡ slice_of ghost id).
+          (own_laws address pinned variant same).has_rights.1 address
+            ((own_hold address pinned variant same).may_fill address is_written) in
+      record {
+        is_mapped = (alone actual refl).0;
+        no_race = unpinned address λ variant same other theirs found readable.
+            for_others address pinned variant same other theirs found
+              λ still. (alone variant same).1 other theirs still (or_left _ readable);
+      }
+
+  serves_soundly :
+      {region : Region} {spare : Spare} {state : State processor} {sequel : Sequel given.build}
+      {service : Service} (registers : processor.Registers) (address : ℕ)
+      → Serves given.build id region sequel spare state service
+      → IsIn (slice_of ghost id) region spare state
+      → IsAwake given id ghost
+      → (is_waiting_on {processor = processor} (in_kernel registers service entered) address ≡ true
+          → MayRead given.build.host now id address)
+        × (is_unmapping {processor = processor} (in_kernel registers service entered) address ≡ true
+            → now.mapped address || now.leaving address ≡ true)
+  serves_soundly {region} {spare} {state} _ address
+        (for_wait pointer expected timeout next callers is_at in_sync _ is_shared _ _) is_in awake =
+      (λ in_word. may_read_if address λ variant same.
+          let inside : Inside given id (record the_scene { trace = variant.trace }) variant.ghost
+              region spare state =
+            record {
+              books = variant.books;
+              shared = variant.shared;
+              is_in = subst (λ it. IsIn it region spare state) (sym same) is_in;
+            } in
+          ((sync_of given id inside in_sync).on_wait pointer expected (is_some timeout) is_shared (
+              defined_of given id inside (ap (λ (it : Slice processor). it.naps) same ∙ awake)
+                (wait pointer expected (is_some timeout)) next callers is_at)).2.0
+            address in_word,
+        λ never. absurd (false≢true never))
+  serves_soundly _ address (for_unmap pointer size next callers is_at in_sync _) is_in awake =
+      let inside = inside_of given id core is_in in
+      (λ never. absurd (false≢true never),
+        λ does. or_left _ (
+          ((sync_of given id inside in_sync).on_unmap pointer size (
+              defined_of given id inside awake (plain (MemoryOp.unmap_pages pointer size)) next
+                callers is_at)).0
+            address does))
+  serves_soundly _ address (for_release part _ _ is_spare _ _) is_in _ =
+      (λ never. absurd (false≢true never),
+        λ does.
+          let had = ap owed_by (is_in.has_spare ∙ ap some is_spare) in
+          grind_qf only (core.owes.away id address (part, had, does)).0)
+  serves_soundly _ address (for_unreserve part is_spare _) is_in _ =
+      (λ never. absurd (false≢true never),
+        λ does. or_left _ (
+          (plain_of given id (inside_of given id core is_in)).has_regions part.pages address
+            (inl (part, ap region_of is_spare, refl)) does))
+  serves_soundly {region} _ address (for_end _ is_child _ _ _ _ _) is_in _ =
+      (λ never. absurd (false≢true never),
+        λ does. or_left _ (
+          (plain_of given id (inside_of given id core is_in)).has_regions
+            (pages_under given.build region) address (inr (refl, is_child)) does))
+  serves_soundly _ _ _ _ _ =
+      (λ never. absurd (false≢true never), λ never. absurd (false≢true never))
+
+  mod _ {region : Region} {spare : Spare} {state : State processor} {sequel : Sequel given.build}
+      (is_in : IsIn (slice_of ghost id) region spare state) (awake : IsAwake given id ghost) where
+    may_remap : {part : Range} {size : ℕ}
+        → Serves given.build id region sequel spare state (remaps part size)
+        → IsSetUp now
+        → MayRemap given.build.host now part size
+    may_remap (for_remap pointer size new_size next callers is_at in_sync _ grows is_low _ _)
+          is_set_up =
+        let inside = inside_of given id core is_in in
+        let it = (sync_of given id inside in_sync).remaps_pages pointer size new_size grows.0 (
+          defined_of given id inside awake (remap_pages pointer size new_size) next callers
+            is_at) in
+        record {
+          is_mapped = λ address is_old. rw is_set_up.2 (grind_qf only (it.0 address is_old).0);
+          stays_low = elim is_low [ inl fits ↦ inl fits | inr below ↦ inr (it.1 below) ];
+        }
+
+    may_discard : {part : Range}
+        → Serves given.build id region sequel spare state (discards part)
+        → (address : ℕ) → in_range (whole_pages part) address ≡ true
+        → now.mapped address ≡ true
+    may_discard (for_discard pointer size next callers is_at in_sync _ _) =
+        let inside = inside_of given id core is_in in
+        ((sync_of given id inside in_sync).on_unmap pointer size (
+          defined_of given id inside awake (plain (MemoryOp.unmap_pages pointer size)) next callers
+            is_at)).0
+
+    pub remaps_alone : {part : Range} {size : ℕ}
+        → Serves given.build id region sequel spare state (remaps part size)
+        → (address : ℕ) → in_range (whole_pages part) address ≡ true
+        → MayWrite given.build.host now id address
+    remaps_alone (for_remap pointer size new_size next callers is_at in_sync _ grows _ _ _) address
+          is_old =
+        let alone =
+          λ (variant : Variant given the_scene)
+              (same : slice_of variant.ghost id ≡ slice_of ghost id).
+            let inside =
+              inside_variant given the_scene variant id
+                (subst (λ it. IsIn it region spare state) (sym same) is_in) in
+            (((sync_of given id inside in_sync).remaps_pages pointer size new_size grows.0 (
+                defined_of given id inside (ap (λ (it : Slice processor). it.naps) same ∙ awake)
+                  (remap_pages pointer size new_size) next callers is_at)).0
+              address is_old).1 in
+        record {
+          is_mapped = (alone actual refl).0;
+          no_race = unpinned address λ variant same.
+              no_other_reads given id the_scene variant.ghost address (alone variant same);
+        }
+
+  record TaskIsSound (task : Task processor) : Type 0 where
+    main_stays : id ≡ 0 → is_leaving task ≡ false
+    in_service : (address : ℕ)
+        → (is_waiting_on task address ≡ true → MayRead given.build.host now id address)
+          × (is_unmapping task address ≡ true → now.mapped address || now.leaving address ≡ true)
+
+  never_ends :
+      {region : Region} {spare : Spare} {state : State processor} {sequel : Sequel given.build}
+      {service : Service} (registers : processor.Registers)
+      → Serves given.build id region sequel spare state service
+      → is_leaving {processor = processor} (in_kernel registers service entered) ≡ false
+  never_ends _ (for_abort _) = refl
+  never_ends _ _ = refl
+
+  idle_service : (registers : processor.Registers) (service : Service) (phase : Phase)
+      → ¬ (phase ≡ entered)
+      → TaskIsSound (in_kernel registers service phase)
+  idle_service registers service phase is_past = record {
+    main_stays = λ _. grind_qf only is_past;
+    in_service = λ address. (λ never. absurd (grind_qf only (never, is_past)),
+        λ never. absurd (grind_qf only (never, is_past)));
+  }
+
+  task_is_sound : (task : Task processor)
+      → Behaves given id task (delays id) (now.stable id) (slice_of ghost id)
+      → TaskIsSound task
+  task_is_sound (in_kernel registers _ entered) (living it) = record {
+    main_stays = λ _. never_ends registers it.serves;
+    in_service = λ address. serves_soundly registers address it.serves it.is_in it.awake;
+  }
+  task_is_sound (in_kernel registers _ entered) (leaving _ is_child _ _ is_end) =
+      subst (λ it. TaskIsSound (in_kernel registers it entered)) (sym is_end)
+        (record {
+          main_stays = λ is_main. absurd (is_child is_main);
+          in_service =
+              λ _. (λ never. absurd (false≢true never), λ never. absurd (false≢true never));
+        })
+  task_is_sound (in_kernel _ _ entered) (unborn _ _ _ _ never _) = absurd (grind_qf only never)
+  task_is_sound (in_kernel registers service phase) _ =
+      idle_service registers service phase λ never. grind_qf only never
+  task_is_sound absent behaves = record {
+    main_stays = λ is_main. absurd (elim behaves [
+      | living never ↦ never
+      | leaving _ is_child _ _ _ ↦ is_child is_main
+      | unborn is_child _ _ _ _ _ ↦ is_child is_main
+    ]);
+    in_service = λ _. (λ never. absurd (false≢true never), λ never. absurd (false≢true never));
+  }
+  task_is_sound _ _ = record {
+    main_stays = λ _. refl;
+    in_service = λ _. (λ never. absurd (false≢true never), λ never. absurd (false≢true never));
+  }
+
+  mod _ (start : processor.Registers) (log : Log)
+      (is_task : now.tasks id ≡ executing start log) where
+    runs_or_leaves :
+        IsExecuting given id (delays id) (slice_of ghost id) (now.stable id) start log
+        ⊎ IsLeaving given (executing start log)
+    runs_or_leaves = elim (core.behaves id) [
+      | living it ↦
+          inl (subst (IsLiving given id (delays id) (slice_of ghost id) (now.stable id)) is_task it)
+      | leaving _ _ _ _ it ↦ inr (subst (IsLeaving given) is_task it)
+      | unborn _ _ _ _ is_absent _ ↦ absurd (grind_qf only (is_task, is_absent))
+    ]
+
+  pub core_is_sound : IsSetUp now → IsSound given.build.host now id
+  core_is_sound is_set_up = record {
+    is_set_up = λ _ _. is_set_up.0;
+    has_stack = λ _. is_set_up.1;
+    claims_once = λ _ _ is_task. elim ((has_entered given id core is_task tt).serves) [ ];
+    instruction = λ start log is_task. elim (runs_or_leaves start log is_task) [
+      | inl it ↦
+          let alone = runs_alone given id it the_scene ghost core.books core.shared refl in
+          let elsewhere = λ (variant : Variant given the_scene).
+            runs_alone given id it (record the_scene { trace = variant.trace }) variant.ghost
+              variant.books variant.shared in
+          (own_rights given id it, alone.bytes,
+            may_be_alone given id alone (now.stable id) it.is_stable,
+            λ address may. record {
+              is_mapped = alone.is_mapped.0 address may;
+              no_race =
+                  unfilled address λ variant same. (elsewhere variant same).reads_alone address may;
+            },
+            λ address may no_update. record {
+              is_mapped = alone.is_mapped.1 address may;
+              no_race = unpinned address λ variant same.
+                  elim (elsewhere variant same).writes_alone [
+                    | inl unread ↦ unread address may
+                    | inr unchanged ↦ absurd (false≢true (sym no_update ∙ unchanged.0))
+                  ];
+            },
+            λ address may. sym (alone.sees address may),
+            λ address may. is_delivered_if address (alone.is_delivered address may))
+      | inr it ↦ (leaving_rights given, bare_image given id,
+          (leaves_alone given id (whole_of the_scene ghost) core.shared (now.stable id) start log
+            it).0,
+          λ address may.
+            by_option (given.build.host.image.bytes address)
+              (λ is_none. absurd (false≢true (sym (ap is_some is_none) ∙ may)))
+              λ n found. may_read_if address λ variant _.
+                (given.laws.has_image (whole_of the_scene variant.ghost) id address n variant.shared
+                  found).3,
+          λ _ never. absurd (false≢true never),
+          λ address may.
+            ap (λ (bytes : ℕ → ℕ). bytes address) it.3
+            ∙ sees_image given id (whole_of the_scene ghost) core.shared address may,
+          λ address may. is_delivered_if address (
+            given.laws.outside_is_delivered (whole_of the_scene ghost) id address core.shared
+              (grind_qf only may)))
+    ];
+    update = λ start registers log old new is_task can_act may_retire other address hits.
+        elim (runs_or_leaves start log is_task) [
+          | inl it ↦
+              unpinned_or address (Holds now.memory.ram new)
+                (λ variant same.
+                  let rights = own_rights given id it in
+                  let alone =
+                    runs_alone given id it (record the_scene { trace = variant.trace })
+                      variant.ghost variant.books variant.shared same in
+                  let (permits, went) =
+                    may_retire rights alone.bytes
+                      (may_be_alone given id alone (now.stable id) it.is_stable) in
+                  let writes = permits_writing rights (locks old new) permits in
+                  elim alone.writes_alone [
+                    | inl unread ↦ inl (unread address (writes address (grind_qf only hits)))
+                    | inr unchanged ↦ inr λ place n found.
+                        let may = writes place (ap is_some found) in
+                        let is_new : patched new (replayed log alone.bytes) place ≡ n =
+                          grind_qf only found in
+                        ap (λ buffer. through buffer now.memory.ram place)
+                          (sym (can_act.is_drained tt))
+                        ∙ alone.sees place (update_reads rights place unchanged.0 may)
+                        ∙ sym (
+                            unchanged.1 _ place
+                              (went (replays_last given id alone (locks old new) permits can_act))
+                              may)
+                        ∙ is_new
+                  ])
+                other (grind_qf only hits)
+          | inr it ↦
+              let alone =
+                leaves_alone given id (whole_of the_scene ghost) core.shared (now.stable id) start
+                  log it in
+              absurd (false≢true (
+                (may_retire (leaving_rights given) (bare_image given id) alone.0).0.1 address
+                  (grind_qf only hits)))
+        ];
+    main_stays = (task_is_sound (now.tasks id) (core.behaves id)).main_stays;
+    buffer = λ address buffered. record {
+      is_mapped =
+          (given.laws.has_buffer (whole_of the_scene ghost) id address core.shared buffered).0;
+      no_race = unpinned address λ variant _.
+          no_other_reads given id the_scene variant.ghost address (
+            given.laws.has_buffer (whole_of the_scene variant.ghost) id address variant.shared
+              buffered);
+    };
+    pins = pins_are_sound;
+    fills = fills_are_sound;
+    is_found = λ _ _ find is_task found.
+        let it = has_entered given id core is_task tt in
+        let made =
+          makes_request given id (inside_of given id core it.is_in) it.awake {code = it.code}
+            {mir = it.mir} (transfer_in it.serves).0 in
+        made.is_found find (ap given.build.host.kernel.service_at it.has_registers ∙ found);
+    lends = λ _ transfer is_task.
+        let it = has_entered given id core is_task tt in
+        let (may, has_return) = transfer_in it.serves in
+        let made =
+          makes_request given id (inside_of given id core it.is_in) it.awake {code = it.code}
+            {mir = it.mir} may in
+        let (_, _, got) =
+          could_get_reply given id made.logged.is_inside made.logged.is_awake made.has_asked in
+        (still_returns transfer.lent it.now.cpu.bytes (seen_by now.memory id) made.sees_lent
+            has_return,
+          λ address is_lent. grind_qf only (is_lent, got.is_apart address));
+    gathered = λ _ transfer _ is_task.
+        let (it, may, is_sent) = is_holding given id core is_task in
+        let made =
+          makes_request given id (inside_of given id core it.is_in) it.awake {code = it.code}
+            {mir = it.mir} may in
+        same_sent (seen_by now.memory id) it.now.cpu.bytes transfer.sent made.was_seen
+        ∙ sym is_sent;
+    futex = λ address. ((task_is_sound (now.tasks id) (core.behaves id)).in_service address).0;
+    unmapping = λ address. ((task_is_sound (now.tasks id) (core.behaves id)).in_service address).1;
+    discarding = λ _ _ address is_task inside.
+        let it = has_entered given id core is_task tt in
+        rw is_set_up.2 (grind_qf only (may_discard it.is_in it.awake it.serves address inside));
+    still_leaving = λ _ part address is_task inside.
+        elim (is_living given id core is_task λ never. never) [
+          | inl (_, _, _, (way, _), _) ↦ elim way [ ]
+          | inr (owed, is_part, _, has_spare, _) ↦
+              let same : owed ≡ part = cc only is_part in
+              let had = ap owed_by has_spare ∙ ap some same in
+              (core.owes.away id address (part, had, inside)).0
+        ];
+    remapping = λ _ _ _ is_task.
+        let it = has_entered given id core is_task tt in
+        may_remap it.is_in it.awake it.serves is_set_up;
+    uses_delivered = λ address used.
+        by_test (is_pinned (now.tasks id) address) (pins_are_delivered address) λ unpinned.
+          waits_on_delivered (now.tasks id) address (core.behaves id) (rw unpinned at used);
+    claims_alone =
+        λ probe _ is_claim. absurd (never_claims (now.tasks id) (core.behaves id) probe is_claim);
+  }

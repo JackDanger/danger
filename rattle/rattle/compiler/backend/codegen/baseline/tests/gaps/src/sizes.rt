@@ -1,0 +1,153 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+use base::ItemId;
+use layout::{ItemMap, Layouts};
+use limits::CompilationConfig;
+use mir::{
+    ArmBuf, BodyBuf, Declaration, Entry, Form, Function, Generics, IntTy, List, Operand, Repr,
+    Rvalue, Statement, Term, TermBuf, Ty, TypeDefinition, VariantBuf,
+};
+use x64_backend::{Scratch, Signatures};
+
+fn no_generics<'a>() -> Generics<'a> {
+    Generics {
+        parameter_count: 0,
+        terms: List::empty(),
+    }
+}
+
+fn declare(id: ItemId, discriminants: &[i64]) -> ItemMap {
+    let mut variants = VariantBuf::new();
+    for _ in 0..discriminants.len() {
+        variants.push(&List::empty());
+    }
+
+    holding(id, variants.as_list(), List::new(discriminants))
+}
+
+fn holding<'a>(
+    id: ItemId,
+    variants: List<'a, List<'a, Ty>>,
+    discriminants: List<'a, i64>,
+) -> ItemMap {
+    let (generics, orders) = (no_generics(), List::empty());
+    let repr = Repr {
+        orders,
+        discriminants,
+        tag: None,
+        align: 1,
+        valid: None,
+        pack: None,
+        form: Form::Rust,
+    };
+    let definition = TypeDefinition {
+        generics,
+        variants,
+        repr,
+        hides_niche: false,
+    };
+
+    let mut items = ItemMap::new(CompilationConfig::default());
+    items.insert(id, &Declaration::Type(definition));
+    items
+}
+
+fn lay_out<'a>(generics: &Generics<'_>, mut items: &'a ItemMap) -> Option<Layouts<'a>> {
+    Layouts::new(generics, &mut items).ok()
+}
+
+fn size_of_code<'a>(
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+) -> Option<usize> {
+    let (id, mut scratch) = (ItemId::root("f"), Scratch::new());
+    let compiled = x64_backend::compile(
+        id,
+        function,
+        layouts,
+        signatures,
+        true,
+        &mut scratch,
+    ).ok()?;
+    Some(compiled.code.bytes().len())
+}
+
+fn size_with_items<'a>(
+    function: &'a Function<'a>,
+    items: &'a ItemMap,
+    signatures: &'a Signatures<'a>,
+) -> Option<usize> {
+    let layouts = lay_out(&function.generics, items)?;
+    size_of_code(function, &layouts, signatures)
+}
+
+fn returns_variant() -> BodyBuf {
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(1, Rvalue::VariantOf(Operand::Copy(0))));
+    body.push(&Statement::Return(Operand::Copy(1)));
+    body
+}
+
+fn tests_for_second_variant() -> BodyBuf {
+    let (mut arms, mut found) = (ArmBuf::new(), BodyBuf::new());
+    found.push(&Statement::Return(Operand::Constant(Ty::Int(IntTy::U32), 1)));
+    arms.push_arm(List::new(&[1]), &mut found);
+
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(1, Rvalue::VariantOf(Operand::Copy(0))));
+    body.push_switch(Operand::Copy(1), &mut arms, &mut BodyBuf::new());
+    body.push(&Statement::Return(Operand::Constant(Ty::Int(IntTy::U32), 0)));
+    body
+}
+
+/// The size of a function that takes the enum.
+fn reader_size(
+    body: &BodyBuf,
+    discriminants: &[i64],
+    signatures: &Signatures<'_>,
+) -> Option<usize> {
+    let id = ItemId::root("E");
+    let mut terms = TermBuf::new();
+    let parameters = [Ty::Term(terms.push(&Term::Named(id, List::empty())))];
+    let variables = [Ty::Int(IntTy::U32)];
+
+    let function = Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: terms.as_list(),
+        },
+        parameters: List::new(&parameters),
+        result: Ty::Int(IntTy::U32),
+        variables: List::new(&variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    };
+
+    let items = declare(id, discriminants);
+    size_with_items(&function, &items, signatures)
+}
+
+fn with_gaps(count: i64) -> Vec<i64> {
+    let mut numbers = Vec::new();
+    for step in 0..count {
+        numbers.push(step.wrapping_mul(step));
+    }
+    numbers
+}
+
+#[test]
+fn a_switch_goes_by_tags_with_gaps() {
+    let (none, body) = (Signatures::new(), tests_for_second_variant());
+    let few = reader_size(&body, &with_gaps(20), &none);
+    assert!(few.is_some());
+    assert!(reader_size(&body, &with_gaps(100), &none) == few);
+}
+
+#[test]
+fn a_variant_that_is_kept_is_still_found() {
+    let (none, body) = (Signatures::new(), returns_variant());
+    assert!(reader_size(&body, &with_gaps(20), &none).is_some());
+}

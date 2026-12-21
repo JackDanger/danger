@@ -1,0 +1,388 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the processor does at a stub, and on the way through one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Follows use HasCode
+from Rattle.assembler.specs.Lemmas.Appends use split_text
+from Rattle.assembler.specs.Lemmas.Symbols use lands, lands_far
+from Rattle.assembler.specs.Loaded use HasStub, HasText, Linked, displace, rotate_right
+from Rattle.assembler_theory.specs.Lemmas.Encodes use to_z-fits
+from Rattle.assembler_theory.specs.Lemmas.Words use displace-eq
+from Rattle.machine.types use Reg, Scale, Size
+from Rattle.o3_bytes.specs.Behaves use
+    Comes, From, IsShown, branching, calling, goes_on, has_come, jumping, under
+from Rattle.o3_bytes.specs.Lemmas.Ordinary use can_run, is_ordinary
+from Rattle.o3_bytes.specs.Lemmas.Single use runs_plainly
+from Rattle.o3_interface.specs.Compiled use IsVersion3
+from Rattle.object.specs.Code use field_value, little_endian
+from Rattle.object.specs.Lemmas.Relocate use field_value-lt
+from Rattle.object.specs.Stubs use far_load, rotation, suits_stub, way_back
+from Rattle.object.types use Address, FarHigh, FarLow, Near
+from Rattle.parts.specs.Lay use lay_disp, lay_head, lay_rm, lay_vex, little
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use Encodable, bytes_of
+from Rattle.parts.specs.Table use Fit
+from Rattle.x64.specs.Exec use exec, is_sync, meaning, rax
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.Needs use runs
+from Rattle.x64.specs.State use Core, State, rsp
+from Rattle.x64.types use Coding, Cond, Inst, Mem-Type as Mem, Op-Type as Op, Rel, Rm
+from Rattle.x64_theory.specs.Lemmas.Shifts use rorx_rol
+from Rattle.x86_processor.specs.Instruction use Host, Registers
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use allowed, can_write, store_bytes, update
+from RattleLemmas.Processor use IsWellFormed, at, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use store_bytes-lt, update_other, update_same
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use of_ℤ, to_ℤ, w32, w64
+from native.List use get_or, length
+from native.Nat use mul-one
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use fun_ext, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## The instructions
+
+abbrev register : ℕ → Reg
+register r = record { n = r }
+
+abbrev add_low : (r low : ℕ) → Inst
+add_low r low = Inst.LeaRip (register r) (to_ℤ w32 low)
+
+abbrev turn : (r count : ℕ) → Inst
+turn r count = Inst.Op Coding.Plain (Op.Rorx Size.S64 (register r) (Rm.Reg (register r)) count)
+
+abbrev add_high : (r high : ℕ) → Inst
+add_high r high =
+    Inst.Op Coding.Plain
+      (Op.Lea Size.S64 (register r) (Mem.Scaled (register r) Scale.X1 (to_ℤ w32 high)))
+
+abbrev jump_by : (distance : ℕ) → Inst
+jump_by distance = Inst.Jmp (Rel.Near (to_ℤ w32 distance))
+
+abbrev AreBytes : List ℕ → Type 0
+AreBytes [] = 0 < 256
+AreBytes (first ∷ rest) = (first < 256) × AreBytes rest
+
+each_is_byte : (bytes : List ℕ) → AreBytes bytes → (i : ℕ) → get_or bytes i 0 < 256
+each_is_byte [] small _ = small
+each_is_byte (_ ∷ _) small zero = small.0
+each_is_byte (_ ∷ rest) small (suc i) = each_is_byte rest small.1 i
+
+record Spells (bytes : List ℕ) (it : Inst) : Type 0 where
+  same : bytes_of it ≡ bytes
+  are_bytes : AreBytes bytes
+  fit : Fit it
+  real : Encodable it
+  is_usual : Passes (is_sync it || runs it) × ¬ (it ≡ Inst.Ud2)
+
+same_bits : (n : ℕ) → n < 2 ^ 32 → of_ℤ w32 (to_ℤ w32 n) ≡ n
+same_bits n small = grind_qf
+
+mod _ (r n : ℕ) (suits : suits_stub (Address r) ≡ true) where
+  unfolding lay_disp lay_head lay_rm lay_vex little little_endian
+
+  is_register : (r < 16) × ¬ (r ≡ 4)
+  is_register = grind_qf only suits
+
+  spells_add_low :
+      n < 2 ^ 32
+      → Spells ([ 0x48 + r / 8 * 4, 0x8D, r % 8 * 8 + 5 ] ++ little_endian 4 n) (add_low r n)
+  spells_add_low small = record {
+    same = rw (same_bits n small) (grind_qf only is_register);
+    are_bytes = omega only is_register;
+    fit = to_z-fits n small;
+    real = is_register.0;
+    is_usual = (tt, λ same. cc);
+  }
+
+  spells_turn : n < 256 → Spells (rotation r n) (turn r n)
+  spells_turn small = record {
+    same = grind_qf only is_register;
+    are_bytes = omega only (is_register, small);
+    fit = small;
+    real = grind_qf only (is_register, small);
+    is_usual = (tt, λ same. cc);
+  }
+
+  spells_add_high :
+      n < 2 ^ 32
+      → Spells
+          ([ 0x48 + r / 8 * 6, 0x8D, r % 8 * 8 + 4, r % 8 * 8 + 5 ] ++ little_endian 4 n)
+          (add_high r n)
+  spells_add_high small = record {
+    same = rw (same_bits n small) (grind_qf only is_register);
+    are_bytes = omega only is_register;
+    fit = tt;
+    real = grind (is_register, to_z-fits n small);
+    is_usual = (tt, λ same. cc);
+  }
+
+mod _ where
+  unfolding lay_head lay_rm little little_endian
+
+  spells_jump_by : (n : ℕ) → n < 2 ^ 32 → Spells (0xE9 ∷ little_endian 4 n) (jump_by n)
+  spells_jump_by n small = record {
+    same = rw (same_bits n small) refl;
+    are_bytes = omega only;
+    fit = to_z-fits n small;
+    real = grind_qf only;
+    is_usual = (tt, λ same. cc);
+  }
+
+  spells_jump_to : Spells [ 0xFF, 0xE0 ] (Inst.JmpTo (register rax))
+  spells_jump_to = record {
+    same = refl;
+    are_bytes = omega only;
+    fit = tt;
+    real = grind_qf only;
+    is_usual = (tt, λ same. cc);
+  }
+
+-- ## One after another
+
+mod _ (registers : ℕ → ℕ) (first second : ℕ) where
+  unfolding update
+
+  update_twice : (r : ℕ) → update (update registers r first) r second ≡ update registers r second
+  update_twice r = fun_ext λ other. grind_qf
+
+  update_apart :
+      update (update registers rsp first) rax second
+      ≡ update (update registers rax second) rsp first
+  update_apart = fun_ext λ other. grind_qf
+
+abbrev changing : (r next : ℕ) (change : ℕ → ℕ) → Core → Option State
+changing r next change core = some (at next (set_gpr core r (change (core.gpr r))))
+
+mod _ {host : Host} (image : Image) (linked : Linked) (version : IsVersion3 host)
+    (has_code : HasCode image linked) where
+  comes_later : {rights : Rights} {Middle Then : Cpu Registers → Type 0} {cpu : Cpu Registers}
+      → Comes host image rights Middle cpu
+      → ((later : Cpu Registers) → Middle later → Comes host image rights Then later)
+      → Comes host image rights Then cpu
+  comes_later (has_come done) rest = rest _ done
+  comes_later (goes_on may next) rest = goes_on may λ later step. comes_later (next later step) rest
+
+  abbrev Leads : Rights → (before after : State) → Type 0
+  Leads rights before after =
+      (cpu : Cpu Registers)
+      → IsShown host image before cpu
+      → Comes host image rights (IsShown host image after) cpu
+
+  leads_by :
+      {here : ℕ} {readable writable : ℕ → Bool} {after : State} (effect : Core → Option State)
+      (core : Core)
+      → From host image here effect
+      → IsWellFormed core
+      → effect (under host image (plain readable writable) core) ≡ some after
+      → Leads (plain readable writable) (at here core) after
+  leads_by _ core from fits ran cpu shown =
+      let (may, next) = from _ _ core cpu _ fits shown ran in goes_on may next
+
+  goes_further : {here : ℕ} (first whole : Core → Option State)
+      → From host image here first
+      → ((readable writable : ℕ → Bool) (core : Core) (after : State)
+          → let given = under host image (plain readable writable) core in
+            IsWellFormed core
+            → whole given ≡ some after
+            → (middle : State) × (first given ≡ some middle)
+              × Leads (plain readable writable) middle after)
+      → From host image here whole
+  goes_further _ _ from rest readable writable core cpu after fits shown ran =
+      let (middle, started, leads) = rest readable writable core after fits ran in
+      let (may, next) = from readable writable core cpu middle fits shown started in
+      (may, λ later step. comes_later (next later step) leads)
+
+  changes_twice : {here middle next : ℕ} (r : ℕ) (first second : ℕ → ℕ)
+      → ((word : ℕ) → first word < 2 ^ 64)
+      → From host image here (changing r middle first)
+      → From host image middle (changing r next second)
+      → From host image here (changing r next λ word. second (first word))
+  changes_twice {middle} {next} r first second small from onward =
+      goes_further (changing r middle first) (changing r next λ word. second (first word)) from
+        λ _ _ core _ fits ran.
+          let word = first (core.gpr r) in
+          (_, refl,
+            leads_by (changing r next second) _ onward
+              (IsWellFormed-set_gpr core r word fits (small _))
+              (rw (update_same core.gpr r word, update_twice core.gpr word (second word) r) ran))
+
+  -- ## Stubs
+
+  has_effect : {start : ℕ} {bytes : List ℕ} {it : Inst} (effect : Core → Option State)
+      → Spells bytes it
+      → HasText linked.text start bytes
+      → ((core : Core) → IsWellFormed core → exec it (start + length bytes) core ≡ effect core)
+      → From host image start effect
+  has_effect {bytes} {it} _ spells has_text same readable writable core cpu after fits shown ran =
+      runs_plainly host image _ _ it
+        (record {
+          bytes = bytes;
+          in_image = λ i inside.
+              let found = has_code _ _ (has_text.byte i inside) in
+              (found.0, found.1, each_is_byte bytes spells.are_bytes i);
+          ends = (refl, has_text.in_user_space);
+          encodes = (rw (← spells.same) (encodes it spells.fit spells.real).0,
+              record { fit = spells.fit; real = spells.real });
+          can_run = can_run host it version spells.is_usual.0;
+          is_simple = is_ordinary it spells.fit spells.real spells.is_usual.1;
+        })
+        readable writable core cpu after fits shown (same _ fits ∙ ran)
+
+  mod _ (r : ℕ) (suits : suits_stub (Address r) ≡ true) where
+    unfolding exec little_endian meaning perform
+
+    turns : (start count : ℕ)
+        → count < 256
+        → HasText linked.text start (rotation r count)
+        → From host image start (changing r (start + 6) λ word. rotate_right word count)
+    turns start count small has_text =
+        has_effect (changing r (start + 6) λ word. rotate_right word count)
+          (spells_turn r count suits small) has_text
+          λ core fits. rw (rorx_rol w64 (core.gpr r) (fits.0 r) count)
+
+    loads : (start target : ℕ) (rest : List ℕ)
+        → target < 2 ^ 47
+        → HasText linked.text start (
+            far_load r
+              (field_value FarLow (start + 3) target)
+              (field_value FarHigh (start + 17) target)
+            ++ rest)
+        → let end = start + 7 + 6 + 8 + 6 in
+          From host image start (changing r end λ _. target) × HasText linked.text end rest
+    loads start target rest is_low has_text =
+        let low = field_value FarLow (start + 3) target in
+        let high = field_value FarHigh (start + 17) target in
+        let low_fits = field_value-lt FarLow (start + 3) target in
+        let high_fits = field_value-lt FarHigh (start + 17) target in
+        let first =
+          split_text ([ 0x48 + r / 8 * 4, 0x8D, r % 8 * 8 + 5 ] ++ little_endian 4 low) _
+            has_text in
+        let second = split_text (rotation r 31) _ first.1 in
+        let third =
+          split_text
+            ([ 0x48 + r / 8 * 6, 0x8D, r % 8 * 8 + 4, r % 8 * 8 + 5 ] ++ little_endian 4 high) _
+            second.1 in
+        let fourth = split_text (rotation r 33) rest third.1 in
+        let sums : (start + 7 ≡ start + 3 + 4) × (start + 17 ≡ start + 3 + 14) = omega only in
+        let near = displace (start + 7) low in
+        let finish = λ (word : ℕ). rotate_right (displace word high) 33 in
+        let is_target : finish (rotate_right near 31) ≡ target =
+          rw (sums.0, sums.1)
+            (lands_far (start + 3) target (omega only first.0.in_user_space, is_low)) in
+        (subst (λ word. From host image start (changing r (start + 7 + 6 + 8 + 6) λ _. word))
+            is_target
+            (changes_twice r (λ _. near) (λ word. finish (rotate_right word 31)) (λ _. omega only)
+              (has_effect (changing r (start + 7) λ _. near) (spells_add_low r low suits low_fits)
+                first.0 λ _ _. rw (displace-eq (start + 7) low low_fits))
+              (changes_twice r (λ word. rotate_right word 31) finish (λ _. omega only)
+                (turns _ 31 (omega only) second.0)
+                (changes_twice r (λ word. displace word high) (λ word. rotate_right word 33)
+                  (λ _. omega only)
+                  (has_effect (changing r (start + 7 + 6 + 8) λ word. displace word high)
+                    (spells_add_high r high suits high_fits) third.0
+                    λ core _. rw (mul-one, displace-eq (core.gpr r) high high_fits))
+                  (turns _ 33 (omega only) fourth.0)))),
+          fourth.1)
+
+  mod _ {place gap target : ℕ} (is_low : target < 2 ^ 47) where
+    unfolding exec little_endian
+
+    stub_jumps :
+        HasStub linked.text Near place gap target
+        → From host image (place + 4 + gap) (jumping true target)
+    stub_jumps stub =
+        let start = place + 4 + gap in
+        let (load, last) = loads rax refl start target _ is_low stub.has_text in
+        let jump = exec (Inst.JmpTo (register rax)) 0 in
+        goes_further (changing rax (start + 7 + 6 + 8 + 6) λ _. target) (jumping true target) load
+          λ _ _ core _ fits ran. (_, refl,
+            leads_by jump _ (has_effect jump spells_jump_to last λ _ _. refl)
+              (IsWellFormed-set_gpr core rax target fits (omega only is_low))
+              (rw (update_same core.gpr rax target, ltb_of_lt target (2 ^ 47) is_low) ran))
+
+    stub_loads : (r : ℕ)
+        → HasStub linked.text (Address r) place gap target
+        → From host image (place + 5 + gap) (changing r (place + 7) λ _. target)
+    stub_loads r stub =
+        let start = place + 5 + gap in
+        let back = way_back start place in
+        let (load, last) = loads r stub.suits start target _ is_low stub.has_text in
+        let ends : start + 7 + 6 + 8 + 6 + 5 ≡ start + 32 = omega only in
+        let all_low : start + 32 < 2 ^ 47 = omega only last.in_user_space in
+        let jump = jumping false (place + 7) in
+        let returns = has_effect jump (spells_jump_by back (omega only)) last λ _ _. rw (ends,
+          displace-eq (start + 32) back (omega only),
+          lands (start + 32) (place + 7) (omega only (all_low, stub.is_short)),
+          ltb_of_lt (place + 7) (2 ^ 47) (omega only all_low)) in
+        goes_further (changing r (start + 7 + 6 + 8 + 6) λ _. target)
+          (changing r (place + 7) λ _. target) load
+          λ _ _ core _ fits ran. (_, refl,
+            leads_by jump _ returns (IsWellFormed-set_gpr core r target fits (omega only is_low))
+              ran)
+
+    -- ## The ways to them
+
+    pub loads_by_stub : {here : ℕ} (r : ℕ)
+        → HasStub linked.text (Address r) place gap target
+        → From host image here (jumping false (place + 5 + gap))
+        → From host image here λ core. some (at (place + 7) (set_gpr core r target))
+    loads_by_stub r stub from =
+        goes_further (jumping false (place + 5 + gap)) (changing r (place + 7) λ _. target) from
+          λ _ _ _ _ fits ran.
+            (_, refl, leads_by (changing r (place + 7) λ _. target) _ (stub_loads r stub) fits ran)
+
+    mod _ {here : ℕ} (stub : HasStub linked.text Near place gap target) where
+      pub jumps_by_stub :
+          From host image here (jumping false (place + 4 + gap))
+          → From host image here (jumping true target)
+      jumps_by_stub from =
+          goes_further (jumping false (place + 4 + gap)) (jumping true target) from
+            λ _ _ _ _ fits ran.
+              (_, refl, leads_by (jumping true target) _ (stub_jumps stub) fits ran)
+
+      pub calls_by_stub : (next : ℕ)
+          → From host image here (calling false (place + 4 + gap) next)
+          → From host image here (calling true target next)
+      calls_by_stub next from =
+          goes_further (calling false (place + 4 + gap) next) (calling true target next) from
+            λ readable writable core after fits ran.
+              let given = under host image (plain readable writable) core in
+              let top = (core.gpr rsp + (2 ^ 64 - 8)) % 2 ^ 64 in
+              let pushed = set_mem (set_gpr given rsp top) (store_bytes core.mem 8 top next) in
+              let pushes = rw (update_other core.gpr rax target rsp (omega only)) at ran in
+              let may : allowed can_write given.perm 8 top ≡ true = grind_qf only pushes in
+              (at (place + 4 + gap) pushed, rw may,
+                leads_by (jumping true target) pushed (stub_jumps stub)
+                  ((IsWellFormed-set_gpr core rsp top fits (omega only)).0, fits.1,
+                    store_bytes-lt core.mem 8 top next fits.2)
+                  (rw (update_apart core.gpr top target) (rw may at pushes)))
+
+      pub branches_by_stub : (condition : Cond) (next : ℕ)
+          → From host image here (branching false (place + 4 + gap) condition next)
+          → From host image here (branching true target condition next)
+      branches_by_stub condition next from =
+          goes_further (branching false (place + 4 + gap) condition next)
+            (branching true target condition next) from
+            λ readable writable core after fits ran.
+              let given = under host image (plain readable writable) core in
+              let by : (answer : Option Bool)
+                  → holds condition core.flags ≡ answer
+                  → (middle : State) × (branching false (place + 4 + gap) condition next given
+                      ≡ some middle)
+                    × Leads (plain readable writable) middle after =
+                elim [
+                  | none ↦ λ unknown. absurd (none-ne-some after (rw unknown at ran))
+                  | some true ↦ λ taken. (at (place + 4 + gap) given, rw taken,
+                      leads_by (jumping true target) given (stub_jumps stub) fits (rw taken at ran))
+                  | some false ↦
+                      λ passed. (after, rw passed (rw passed at ran), λ _ shown. has_come shown)
+                ] in
+              by _ refl

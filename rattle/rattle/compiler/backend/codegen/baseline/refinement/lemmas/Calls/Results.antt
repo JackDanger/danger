@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a caller does once its callee has returned.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Placement
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Lemmas.Running use
+    From, forget_step, from_state, take_step, the_processor, world_of
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, bytes_from, returning_by_size, type_size
+from Rattle.x64_refinement.specs.Instructions use Lea, Rsp
+from Rattle.x64_refinement.specs.Internal.Call use
+    FreeRoom, SuitsResult, TakeBySize, TakeResult, stack_room
+from Rattle.x64_refinement.specs.Internal.Frame use IsHoused, above, local_repr
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, HoldsIn, Shared, along, at_address, go, no_reserves, runner_of,
+    the_context, the_declarations, world_at
+from Rattle.x64_refinement.specs.Lemmas.Calls.Outgoing use frame_order
+from Rattle.x64_refinement.specs.Lemmas.Calls.Receiving use
+    HasReceived, IsResult, Receiving, destination_of, take_by_size, take_result, update-without
+from Rattle.x64_refinement.specs.Lemmas.Calls.Returning use result_in
+from Rattle.x64_refinement.specs.Lemmas.Calls.Types use TypeHasRepr
+from Rattle.x64_refinement.specs.Lemmas.Changes use with_value
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, Ready, Scope, destination, kept, lent_destination, own_destination, placed_is_unkept,
+    placed_is_unlent, without
+from Rattle.x64_refinement.specs.Lemmas.Operands use finishing
+from RattleDenotation.Denotation use Flow, finish_with, normally
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Frames use Frame
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use Reaches, State
+from RattleInstances.Thread use returns
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Syntax use Local, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation, at_node
+from RattleTrees.Node use ret
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use ltb
+from native.List use drop
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌≡◌
+
+-- The code that takes a result that comes back this way, from a direct call or through a descriptor.
+abbrev pub Takes : {linked : Linked} → Activation linked → Local → Passing → Fragment
+Takes this target passing at from to =
+    (SuitsResult passing (local_repr this.plan target)
+      × TakeResult this.plan target passing at from to)
+    ⊎ ((ty : Concrete) × TypeHasRepr this (local_repr this.plan target) ty
+        × (passing ≡ returning_by_size (type_size (the_declarations this) ty))
+        × TakeBySize this.plan target at from to)
+
+takes_housed :
+    (at : Placement) (this : Activation at.image) (target : Local) (from to : ℕ) (passing : Passing)
+    → Takes this target passing at from to
+    → IsHoused this.plan target
+takes_housed _ _ _ _ _ _ (inr (_, _, _, code)) has_none = rw has_none at code
+takes_housed _ _ _ _ _ by_address (inl (_, code)) has_none = rw has_none at code
+takes_housed _ _ _ _ _ _ (inl (suits, _)) has_none = grind_qf only (rw has_none at suits)
+
+-- Where a result that comes back by address goes. It may be set aside in a temporary.
+abbrev pub landing : {linked : Linked} {this : Activation linked}
+    → Scope this
+    → (aside : Option (Local × ℕ)) → Local
+    → (size : ℕ) → Range
+landing _ (some it) _ size = range it.1 size
+landing scope none target _ = destination scope target
+
+-- What is left of a call statement at its return address.
+pub record Ending (at : Placement) {this : Activation at.image} (scope : Scope this) (rsp : ℕ)
+    (aside : Option (Local × ℕ)) (target : Local) (passing : Passing) (back to : ℕ) : Type 0 where
+  pub count : ℕ
+  pub middle : ℕ
+  pub takes :
+      ((aside ≡ none) × Takes this target passing at back middle)
+      ⊎ ((aside ≡ none) × (scope.outcome ≡ some target) × (passing ≡ by_address) × (middle ≡ back))
+      ⊎ ((address : ℕ) × (aside ≡ some (target, address))
+          × (passing ≡ by_address)
+          × (middle ≡ back))
+  pub frees : FreeRoom count at middle to
+  pub has_room : rsp + stack_room count ≡ scope.bottom
+
+abbrev pub caller_of : {linked : Linked}
+    → Activation linked
+    → Locals
+    → Local
+    → (rest : Flow → Computation) → Value
+    → Computation
+caller_of this locals target rest value =
+    finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest
+
+abbrev pub shared_of : {linked : Linked} (this : Activation linked)
+    → State (the_processor (runner_of this.host))
+    → Shared
+shared_of _ now = record { memory = now.memory; tables = now.tables }
+
+-- The callee's code has returned, and its MIR is about to.
+pub record AfterCall (at : Placement) {this : Activation at.image} (scope : Scope this)
+    (aside : Option (Local × ℕ)) (frames : List Frame) (to : ℕ) (rest : Flow → Computation)
+    (now : State (the_processor (runner_of this.host))) : Type 0 where
+  pub rsp : ℕ
+  pub locals : Locals
+  pub target : Local
+  pub passing : Passing
+  pub result : Value
+  pub room : ℕ
+  pub ending :
+      Ending at scope rsp aside target passing (this.host.chip.program_counter now.cpu.registers) to
+  pub is_returning :
+      now.thread ≡ at_node (ret result) (caller_of this locals target rest ∷ this.site.callers)
+  pub has_frames : drop 1 now.frames ≡ frames
+  pub ready :
+      Ready scope rsp
+        (without locals target)
+        (shared_of this now)
+        (kept (core_of this.host.chip now.cpu))
+  pub has_result :
+      HoldsIn this
+        (shared_of this now)
+        result
+        (result_in passing (landing scope aside target room).start (core_of this.host.chip now.cpu))
+
+run_free_room :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) (s : Core) {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    → Ready scope rsp locals h.shared (kept s)
+    → (count : ℕ) → FreeRoom count at from to
+    → rsp + stack_room count ≡ scope.bottom
+    → ((t : Core)
+        → Ready scope scope.bottom locals h.shared (kept t)
+        → t.bytes ≡ s.bytes
+        → At aim tree h to t)
+    → At aim tree h from s
+run_free_room at {from = from} to s {scope = scope} ready count code has_room rest =
+    by_test (ltb 3 count)
+      (λ is_long.
+        let lifts : Is (Lea Rsp (above Rsp (stack_room count))) at from to = rw is_long at code in
+        go lifts tt tt refl (
+          rest _
+            (record {
+              frame = ready.frame;
+              has_rsp = omega only (frame_order ready, ready.has_rsp, has_room);
+              has_rbp = ready.has_rbp;
+              keeps_others = ready.keeps_others;
+            })
+            refl))
+      λ is_short. at_address (rw is_short at code) (
+        rest s
+          (record {
+            frame = ready.frame;
+            has_rsp = grind_qf only (ready.has_rsp, has_room, is_short);
+            has_rbp = ready.has_rbp;
+            keeps_others = ready.keeps_others;
+          })
+          refl)
+
+-- From the callee's exit, the code reaches the statement's end.
+pub after_call :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this) (to : ℕ)
+    (rest : Flow → Computation) (now : State (the_processor (runner_of this.host)))
+    → AfterCall at scope none aim.frames to rest now
+    → (aim.goal.steps ≤ now.steps) × (aim.goal.instructions ≤ now.instructions)
+    → ((changed : Locals) (after : Heap) (t : Core)
+        → Ready scope scope.bottom changed after.shared (kept t)
+        → At aim (rest (normally changed)) after to t)
+    → Reaches (the_processor (runner_of this.host)) this.host.setting aim.goal.Holds now
+after_call at {this} aim scope to rest now after counts continues =
+    let h : Heap = record {
+      shared = shared_of this now;
+      touched = now.touched;
+      reserves = no_reserves;
+    } in
+    let s = core_of this.host.chip now.cpu in
+    let pc = this.host.chip.program_counter now.cpu.registers in
+    let caller = caller_of this after.locals after.target rest in
+    let ending = after.ending in
+    let resumes : At aim (caller after.result) h pc s =
+      finishing after.locals after.target after.result rest λ can_hold.
+        let r : Receiving this = record {
+          scope = scope;
+          rsp = after.rsp;
+          locals = after.locals;
+          heap = h;
+          target = after.target;
+          value = after.result;
+          can_hold = can_hold;
+        } in
+        let frees : (t : Core)
+            → HasReceived r t
+            → At aim (rest (normally (update after.locals after.target after.result))) h
+                ending.middle t =
+          λ t received.
+            run_free_room at to t received ending.count ending.frees ending.has_room
+              λ u ready _. continues _ h u ready in
+        let is_scope = after.ready.frame.is_scope in
+        let in_local = λ (takes : Takes this after.target after.passing at pc ending.middle).
+          subst (λ (part : Range). IsResult r (result_in after.passing part.start s))
+            (own_destination scope after.target is_scope
+              (takes_housed at this after.target pc ending.middle after.passing takes))
+            after.has_result in
+        elim ending.takes [
+          | inl (_, inl (suits, code)) ↦
+              take_result at r ending.middle s after.ready frees after.passing suits code
+                (in_local (inl (suits, code)))
+          | inl (_, inr (ty, has_repr, is_passing, code)) ↦
+              take_by_size at r ending.middle s after.ready frees _ ty refl has_repr code (
+                subst (λ it. IsResult r (result_in it (destination_of r) s)) is_passing
+                  (in_local (inr (ty, has_repr, is_passing, code))))
+          | inr (inr (_, never, _, _)) ↦ absurd (cc only never)
+          | inr (inl (_, is_out, is_address, is_empty)) ↦
+              let is_unkept =
+                placed_is_unkept this.plan after.target
+                  (is_scope.has_outcome after.target is_out).0 in
+              at_address is_empty (
+                frees s (record {
+                  frame =
+                      with_value after.locals after.target after.result after.ready.frame (record {
+                        can_hold = can_hold;
+                        holds = λ is_there. absurd (cc only (is_unkept, is_there));
+                        is_extended = λ _ is_there. absurd (cc only (is_unkept, is_there));
+                        is_out = λ _.
+                            rw (is_address, lent_destination scope after.target is_out) at
+                              after.has_result;
+                        is_away =
+                            placed_is_unlent this.plan (is_scope.has_outcome after.target is_out).0;
+                      });
+                  has_rsp = after.ready.has_rsp;
+                  has_rbp = after.ready.has_rbp;
+                  keeps_others = after.ready.keeps_others;
+                }))
+        ] in
+    let w = world_of (runner_of this.host) now in
+    from_state aim.goal now counts (
+      subst⁻¹ (λ thread. From aim.goal (record w { thread = thread }) pc s) after.is_returning
+        (take_step _ (returns after.result caller this.site.callers) (
+          forget_step (
+            subst⁻¹ (λ frames. From aim.goal (world_at this frames (caller after.result) h) pc s)
+              after.has_frames resumes.from))))
+
+-- The same, if the result is in a temporary.
+pub after_call_aside :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (target : Local) (address to : ℕ) (rest : Flow → Computation)
+    (now : State (the_processor (runner_of this.host)))
+    → AfterCall at scope (some (target, address)) aim.frames to rest now
+    → (aim.goal.steps ≤ now.steps) × (aim.goal.instructions ≤ now.instructions)
+    → ((locals : Locals) (value : Value) (after : Heap) (t : Core)
+        → CanHold this target value
+        → Ready scope scope.bottom locals after.shared (kept t)
+        → HoldsIn this after.shared value (bytes_from address t.bytes)
+        → At aim (rest (normally (update locals target value))) after to t)
+    → Reaches (the_processor (runner_of this.host)) this.host.setting aim.goal.Holds now
+after_call_aside at {this} aim scope target address to rest now after counts continues =
+    let h : Heap = record {
+      shared = shared_of this now;
+      touched = now.touched;
+      reserves = no_reserves;
+    } in
+    let s = core_of this.host.chip now.cpu in
+    let pc = this.host.chip.program_counter now.cpu.registers in
+    let caller = caller_of this after.locals after.target rest in
+    let ending = after.ending in
+    let resumes : At aim (caller after.result) h pc s =
+      finishing after.locals after.target after.result rest λ can_hold. elim ending.takes [
+        | inl (never, _) ↦ absurd (cc only never)
+        | inr (inl (never, _, _, _)) ↦ absurd (cc only never)
+        | inr (inr (_, is_for, is_address, is_empty)) ↦
+            let same : target ≡ after.target = cc only is_for in
+            at_address is_empty (
+              run_free_room at to s after.ready ending.count ending.frees ending.has_room
+                λ t ready same_bytes.
+                  along
+                    (ap (λ it. rest (normally it))
+                      (rw same (sym (update-without after.locals after.target after.result))))
+                    (continues _ after.result h t (rw same can_hold) ready
+                      (rw same_bytes (rw is_address at after.has_result))))
+      ] in
+    let w = world_of (runner_of this.host) now in
+    from_state aim.goal now counts (
+      subst⁻¹ (λ thread. From aim.goal (record w { thread = thread }) pc s) after.is_returning
+        (take_step _ (returns after.result caller this.site.callers) (
+          forget_step (
+            subst⁻¹ (λ frames. From aim.goal (world_at this frames (caller after.result) h) pc s)
+              after.has_frames resumes.from))))

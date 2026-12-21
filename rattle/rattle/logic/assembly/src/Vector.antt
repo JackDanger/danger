@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on the vector registers. One that writes 128 or 256 bits clears those above them.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use RattleAssembly.Floats as F
+from RattleAssembly.Operands use
+    Address, Shift, Width, effective, invert, is_negative, low_part, shifted, sign_extended,
+    signed_less, size_of, wrap
+from RattleAssembly.State use
+    Register, Registers, Size, Step, bits, bytes, done, joined, lane, load, set_general, set_vector,
+    size16, size32, size64, size8, store
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+
+-- ## Operands
+
+pub data Length : Type 0 where
+  bits128 : Length
+  bits256 : Length
+  bits512 : Length
+
+abbrev pub byte_count : Length → ℕ
+byte_count bits128 = 16
+byte_count bits256 = 32
+byte_count bits512 = 64
+
+abbrev pub lane_count : Length → Size → ℕ
+lane_count length size = byte_count length / bytes size
+
+pub data Source : Type 0 where
+  vreg : (index : ℕ) → Source
+  vaddress : Address → Source
+
+-- Only the first `count` bytes matter.
+abbrev pub fetch : (count : ℕ) → Source → Registers → (ℕ → Step) → Step
+fetch _ (vreg index) s rest = rest (s.vector index)
+fetch count (vaddress a) s rest = load (effective a s) count rest
+
+-- ## Integer lanes
+
+pub data OnIntegers : Type 0 where
+  sum : OnIntegers
+  difference : OnIntegers
+  product : OnIntegers
+  product_of_halves : OnIntegers
+  clamped_sum : OnIntegers
+  clamped_difference : OnIntegers
+  least : (is_signed : Bool) → OnIntegers
+  greatest : (is_signed : Bool) → OnIntegers
+  are_equal : OnIntegers
+  is_greater : OnIntegers
+  both_bits : OnIntegers
+  only_second_bits : OnIntegers
+  any_bits : OnIntegers
+  differing_bits : OnIntegers
+  shifted_by : Shift → OnIntegers
+  high_product : OnIntegers
+  -- These add up the parts of a lane.
+  byte_distances : OnIntegers
+  signed_products : OnIntegers
+  -- The first's bytes are unsigned, the second's signed, and the sum is clamped.
+  byte_products : OnIntegers
+
+abbrev pub mask : Size → Bool → ℕ
+mask size holds = cond holds (2 ^ bits size - 1) 0
+
+abbrev pub precedes : (is_signed : Bool) → Size → ℕ → ℕ → Bool
+precedes true size = signed_less size
+precedes false _ = ltb
+
+abbrev pub twice : Size → Size
+twice size8 = size16
+twice size16 = size32
+twice _ = size64
+
+-- The nearest number of this size to a signed one of twice the size, once it wraps.
+abbrev pub nearest : (is_signed : Bool) → Size → ℕ → ℕ
+nearest true size n =
+    cond (is_negative (twice size) n) (max n (2 ^ bits (twice size) - 2 ^ (bits size - 1)))
+      (min n (2 ^ (bits size - 1) - 1))
+nearest false size n = cond (is_negative (twice size) n) 0 (min n (2 ^ bits size - 1))
+
+abbrev pub total : (count : ℕ) → (ℕ → ℕ) → ℕ
+total zero _ = 0
+total (suc count) terms = total count terms + terms count
+
+-- The result then wraps.
+abbrev pub on_integers : OnIntegers → Size → ℕ → ℕ → ℕ
+on_integers sum _ a b = a + b
+on_integers difference size a b = a + 2 ^ bits size - b
+on_integers product _ a b = a * b
+on_integers product_of_halves _ a b = wrap size32 a * wrap size32 b
+on_integers clamped_sum size a b = cond (ltb (a + b) (2 ^ bits size)) (a + b) (2 ^ bits size - 1)
+on_integers clamped_difference _ a b = a - b
+on_integers (least is_signed) size a b = cond (precedes is_signed size a b) a b
+on_integers (greatest is_signed) size a b = cond (precedes is_signed size b a) a b
+on_integers are_equal size a b = mask size (eqb a b)
+on_integers is_greater size a b = mask size (signed_less size b a)
+on_integers both_bits _ a b = bit_and a b
+on_integers only_second_bits size a b = bit_and (invert size a) b
+on_integers any_bits _ a b = bit_or a b
+on_integers differing_bits _ a b = bit_xor a b
+on_integers (shifted_by o) size a b = shifted o size a (min b (bits size))
+on_integers high_product size a b = a * b / 2 ^ bits size
+on_integers byte_distances _ a b =
+    total 8 λ k. (lane size8 k a - lane size8 k b) + (lane size8 k b - lane size8 k a)
+on_integers signed_products _ a b = total 2 λ k.
+    sign_extended size16 size32 (lane size16 k a) * sign_extended size16 size32 (lane size16 k b)
+on_integers byte_products _ a b =
+    nearest true size16
+      (wrap size32 (total 2 λ k. lane size8 k a * sign_extended size8 size32 (lane size8 k b)))
+
+-- ## Moving lanes within each 128 bits
+
+pub data InBlocks : Type 0 where
+  -- Each byte of the second names one of the first, or gives 0 if it is negative.
+  look_up : InBlocks
+  -- The bytes of the second and then the first, less so many.
+  align : (skip : ℕ) → InBlocks
+  -- The lanes of their low or high halves, in turn.
+  interleave : (is_high : Bool) → Size → InBlocks
+  -- The lanes of the first and then the second, which have twice the size.
+  pack : (is_signed : Bool) → Size → InBlocks
+
+abbrev pub size_given : InBlocks → Size
+size_given (interleave _ size) = size
+size_given (pack _ size) = size
+size_given _ = size8
+
+abbrev pub size_taken : InBlocks → Size
+size_taken (pack _ size) = twice size
+size_taken o = size_given o
+
+abbrev pub in_block : InBlocks → (a b : ℕ → ℕ) (index : ℕ) → ℕ
+in_block look_up a b k = cond (ltb (b k) 128) (a (b k % 16)) 0
+in_block (align skip) a b k =
+    cond (ltb (k + skip) 16) (b (k + skip)) (cond (ltb (k + skip) 32) (a (k + skip - 16)) 0)
+in_block (interleave is_high size) a b k =
+    let from = cond is_high (8 / bytes size) 0 + k / 2 in cond (eqb (k % 2) 0) (a from) (b from)
+in_block (pack is_signed size) a b k =
+    nearest is_signed size (cond (ltb k (8 / bytes size)) (a k) (b (k - 8 / bytes size)))
+
+abbrev pub in_blocks : InBlocks → (a b index : ℕ) → ℕ
+in_blocks o a b k =
+    let count = lane_count bits128 (size_given o) in
+    let first = k / count * lane_count bits128 (size_taken o) in
+    in_block o (λ i. lane (size_taken o) (first + i) a) (λ i. lane (size_taken o) (first + i) b)
+      (k % count)
+
+-- The number whose first `count` bits are these.
+unfoldable pub with_bits : (count : ℕ) → (ℕ → Bool) → ℕ
+with_bits zero _ = 0
+with_bits (suc count) is_set = with_bits count is_set + 2 ^ count * cond (is_set count) 1 0
+
+-- ## Float lanes
+
+abbrev pub float_lanes : F.OnFloats → Width → (old a b index : ℕ) → ℕ
+float_lanes o w old a b k = let at = lane (size_of w) k in F.on_floats o w (at old) (at a) (at b)
+
+abbrev pub kept : F.OnFloats → (to a : ℕ) → ℕ
+kept (F.fused _ _ _) to _ = to
+kept _ _ a = a
+
+-- The larger of its two sizes fills the length.
+abbrev pub count_of : F.OfFloat → Width → Length → ℕ
+count_of o w length =
+    min (lane_count length (F.size_taken o w)) (lane_count length (F.size_given o w))
+
+-- ## The operations
+
+pub data Vector : Type 0 where
+  copy : Length → (to : ℕ) → Source → Vector
+  put_all : Length → Address → (from : ℕ) → Vector
+  -- These two clear the other lanes.
+  get_first : Width → (to : ℕ) → Address → Vector
+  from_general : Width → (to : ℕ) → Register → Vector
+  put_first : Width → Address → (from : ℕ) → Vector
+  to_general : Width → Register → (from : ℕ) → Vector
+  integers : OnIntegers → Size → Length → (to a : ℕ) → Source → Vector
+  blocks : InBlocks → Length → (to a : ℕ) → Source → Vector
+  signs : Size → Length → Register → (from : ℕ) → Vector
+  shift_lanes : Shift → Size → Length → (to from count : ℕ) → Vector
+  floats : F.OnFloats → Width → Length → (to a : ℕ) → Source → Vector
+  of_floats : F.OfFloat → Width → Length → (to : ℕ) → Source → Vector
+  blend : Width → Length → (to if_clear : ℕ) (if_set : Source) (signs : ℕ) → Vector
+  -- The other lanes of its 128 bits are those of `a`, or for `fused` its own.
+  first_float : F.OnFloats → Width → (to a : ℕ) → Source → Vector
+  -- Each pair of `order`'s bits picks one of four lanes. They have 32 bits, within each 128.
+  shuffle : Length → (to from order : ℕ) → Vector
+  -- The rest are on 256 bits. This is the same with lanes of 64.
+  permute : (to from order : ℕ) → Vector
+  permute_by : (to indices : ℕ) → Source → Vector
+  broadcast : Size → (to : ℕ) → Source → Vector
+  widen : (is_signed : Bool) → Size → (to : ℕ) → Source → Vector
+  high_half : (to from : ℕ) → Vector
+  join_halves : (to low high : ℕ) → Vector
+
+abbrev pub give_lanes : (to : ℕ) → Registers → Size → (count : ℕ) → (ℕ → ℕ) → Step
+give_lanes to s size count lanes = done (set_vector to (joined size count lanes) s)
+
+abbrev pub cut : Length → ℕ → ℕ
+cut bits128 vector = vector % 2 ^ 128
+cut bits256 vector = vector % 2 ^ 256
+cut bits512 vector = vector
+
+abbrev pub picked : (order index : ℕ) → ℕ
+picked order k = k / 4 * 4 + order / 4 ^ (k % 4) % 4
+
+abbrev pub vector_step : Vector → Registers → Step
+vector_step (copy length to (vreg from)) s = done (set_vector to (cut length (s.vector from)) s)
+vector_step (copy length to (vaddress a)) s =
+    load (effective a s) (byte_count length) λ n. done (set_vector to n s)
+vector_step (put_all length a from) s =
+    store (effective a s) (byte_count length) (s.vector from) (done s)
+vector_step (get_first w to a) s =
+    load (effective a s) (bytes (size_of w)) λ n. done (set_vector to n s)
+vector_step (from_general w to r) s = done (set_vector to (low_part (size_of w) r s) s)
+vector_step (put_first w a from) s =
+    store (effective a s) (bytes (size_of w)) (lane (size_of w) 0 (s.vector from)) (done s)
+vector_step (to_general w r from) s = done (set_general r (lane (size_of w) 0 (s.vector from)) s)
+vector_step (integers o size length to a from) s = fetch (byte_count length) from s λ b.
+    give_lanes to s size (lane_count length size)
+      λ k. on_integers o size (lane size k (s.vector a)) (lane size k b)
+vector_step (blocks o length to a from) s = fetch (byte_count length) from s λ b.
+    give_lanes to s (size_given o) (lane_count length (size_given o)) (in_blocks o (s.vector a) b)
+vector_step (signs size length r from) s = done (
+    set_general r
+      (with_bits (lane_count length size) λ k. is_negative size (lane size k (s.vector from))) s)
+vector_step (shift_lanes o size length to from count) s =
+    give_lanes to s size (lane_count length size)
+      λ k. shifted o size (lane size k (s.vector from)) count
+vector_step (floats o w length to a from) s = fetch (byte_count length) from s λ b.
+    give_lanes to s (size_of w) (lane_count length (size_of w))
+      (float_lanes o w (s.vector to) (s.vector a) b)
+vector_step (of_floats o w length to from) s =
+    fetch (count_of o w length * bytes (F.size_taken o w)) from s λ a.
+      give_lanes to s (F.size_given o w) (count_of o w length)
+        λ k. F.of_float o w (lane (F.size_taken o w) k a)
+vector_step (blend w length to a from by) s = fetch (byte_count length) from s λ b.
+    give_lanes to s (size_of w) (lane_count length (size_of w)) λ k.
+      let at = lane (size_of w) k in
+      cond (is_negative (size_of w) (at (s.vector by))) (at b) (at (s.vector a))
+vector_step (first_float o w to a from) s = fetch (bytes (size_of w)) from s λ b.
+    give_lanes to s (size_of w) (lane_count bits128 (size_of w)) λ k.
+      cond (eqb k 0) (float_lanes o w (s.vector to) (s.vector a) b 0)
+        (lane (size_of w) k (s.vector (kept o to a)))
+vector_step (shuffle length to from order) s =
+    give_lanes to s size32 (lane_count length size32)
+      λ k. lane size32 (picked order k) (s.vector from)
+vector_step (permute to from order) s =
+    give_lanes to s size64 4 λ k. lane size64 (picked order k) (s.vector from)
+vector_step (permute_by to indices from) s =
+    fetch 32 from s λ table.
+      give_lanes to s size32 8 λ k. lane size32 (lane size32 k (s.vector indices) % 8) table
+vector_step (broadcast size to from) s =
+    fetch (bytes size) from s λ n. give_lanes to s size (lane_count bits256 size) λ _. lane size 0 n
+vector_step (widen is_signed size to from) s = fetch 16 from s λ n.
+    give_lanes to s (twice size) (lane_count bits128 size)
+      λ k. cond is_signed (sign_extended size (twice size) (lane size k n)) (lane size k n)
+vector_step (high_half to from) s = done (set_vector to (cut bits128 (s.vector from / 2 ^ 128)) s)
+vector_step (join_halves to low high) s =
+    done (set_vector to (cut bits128 (s.vector low) + 2 ^ 128 * cut bits128 (s.vector high)) s)

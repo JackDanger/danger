@@ -1,0 +1,591 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- From the proofs of functions to a proof for a whole thread, in which a call is just a step.
+--
+-- A callee with a measure has its proof put in place of the call. Any other is a jump.
+mod Thread {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use
+    Assertion, Resources, exists₁, seen, upd, ◌-∗◌, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use never, ◌or◌
+from RattleAssertions.Quantifiers use exists, for_any, given, truth
+from RattleAssertions.Views use no_accesses, ◌⊆◌
+from RattleDenotation.Operations use
+    Builtin, Invocation, Request, abort, on_memory, on_world, system_call
+from RattleDenotation.Platform use OpenCall
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Syntax use user_abort
+from RattleLanguage.Target use is_report
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Caller
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleSep.Adequate.Machine use
+    Root, Thread, after_request, at_node, awaiting, dozing, new_thread
+from RattleSep.Adequate.Plans {𝓁} use Game, IsGuarded, after_any, right_away, translated_soon
+from RattleSep.Derived {𝓁} use anything
+from RattleSep.Fold use Decreases
+from RattleSep.Measure use Finite, all_smaller, measure_finite
+from RattleSep.Milestones {𝓁} use free_mono
+from RattleSep.Proofs.Fold use falls_decreases, falls_or_jumps, total_callee, total_may_call
+from RattleSep.Proofs.Leads {𝓁} use leads_either
+from RattleSep.Proofs.Rule {𝓁} use allowed_mono, entered
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    along, applied, assuming, at_mono, choosing₁, comm, first, for_each₁, itself, mono, under, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use on_left, on_right
+from RattleSpecs.Proofs.SepFold use allowed_within, includes_trans
+from RattleSpecs.Proofs.SepLeads {𝓁} use
+    Matched, image, implies, leads_from, leads_to, shift_ghostly, translate
+from RattleSpecs.Proofs.SepQuantifiers use
+    choosing, for_all, for_each, for_each_beside, give, picking
+from RattleSpecs.Proofs.SepRule {𝓁} use acts_mono, shift_mono
+from RattleSpecs.Proofs.SepTriple {𝓁} use tree_rule_weaker
+from RattleSpecs.Proofs.SepWeaken {𝓁} use claims_as_much
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use choose, fault, op, pure, ret, root
+from RattleTriples.Fold use Allows, CanCall, Fold, Includes, IsTotal, counts_as
+from RattleTriples.Leading {𝓁} use Leads, System, by_cases, by_ghost, by_jumping, by_step, by_way_of
+from RattleTriples.Measure use Measure, ◌≺◌
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Outside use ExitsAs
+from RattleTriples.Rule {𝓁} use
+    Answer, CallStart, Claim, Cleanup, Code, IsDefinedCall, Logic, acts, afterwards, asks,
+    beforehand, calls, dozes, entering, everything, finishes, finishes_in, may_stop, meets_row,
+    once_allowed, performs, shift, stops_or_cleans, unless_spawn
+from RattleTriples.State {𝓁} use machine_state
+from RattleTriples.Triple {𝓁} use Triple, at_return, at_tree, tree_rule, tree_system
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub claim : ThreadId → Fold → Claim
+claim me fold = record { thread = me; fold = fold }
+
+-- The trees and stop condition for adequacy, without requiring ordinary triples on every callee.
+pub record Trees : Type 1 where
+  pub tree : Invocation → Code Value
+  pub Goal : ThreadId → Thread → Type 0
+
+-- Each function's tree meets each of its contracts, on any thread.
+pub record Bodies ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ : Type (𝓁 + 2) where
+  pub tree : Invocation → Code Value
+  pub meets : (me : ThreadId) (i : Invocation) (z : L.Ghost i)
+      → Triple (claim me (L.fold i z)) (L.pre me i z) (tree i) (L.post me i z)
+  -- Where adequacy stops following a thread.
+  pub Goal : ThreadId → Thread → Type 0
+
+instance abbrev pub trees_of : ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄
+    ⦃B : Bodies⦄ → Trees
+trees_of ⦃B⦄ = record { tree = B.tree; Goal = B.Goal }
+
+pub not_strict : (strict : Bool) (P : Type 0) → (strict ≡ true → P) → ¬ P → strict ≡ false
+not_strict true _ h never_so = absurd (never_so (h refl))
+not_strict false _ _ _ = refl
+
+-- How adequacy follows a thread.
+pub record Mode : Type 0 where
+  pub strict : Bool
+  -- It does nothing that this fold doesn't allow.
+  pub limit : Fold
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ (mode : Mode) where
+  -- A strict thread runs only total code. Only `main`'s may stay strict until it ends.
+  abbrev pub Allowed : Fold → Type 0
+  Allowed f = Includes M.fold f × (mode.strict ≡ true → IsTotal f) × Includes mode.limit f
+
+  -- A call that has just been entered.
+  pub record Entry : Type (𝓁 + 2) where
+    pub callee : Invocation
+    pub row : L.Ghost callee
+    pub allowed : Allowed (L.fold callee row)
+    pub next : Caller
+    pub callers : List Caller
+    pub after : Value → Assertion
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ (c : Claim) where
+  pub goes_ahead : (request : Request) (P : Assertion) → beforehand c request P ⊢ P
+  goes_ahead (Request.await_reply _) _ = picking _ none
+  goes_ahead _ _ = itself
+
+  beforehand_mono : (request : Request) (P Q : Assertion)
+      → P ⊢ Q
+      → beforehand c request P ⊢ beforehand c request Q
+  beforehand_mono (Request.await_reply _) _ _ e =
+      for_all (elim [ none ↦ picking _ none ⨾ e | some h ↦ picking _ (some h) ])
+  beforehand_mono _ _ _ e = e
+
+  abbrev pub unless_stopped : World → (stops : Bool) → Assertion → Assertion
+  unless_stopped w stops P = cond stops (truth (ExitsAs M.Final w.trace)) P
+
+  mod _ (name : String) (operands : List Value) where
+    abbrev pub request_goes : World → ℕ → (OpenCall → Assertion) → Assertion
+    request_goes w n Ψ = given (IsDefinedCall c.thread name operands w) (
+        for_any λ (r : CallStart c.thread name operands w). upd (
+          everything r.after n
+          ∗ unless_stopped r.after r.call.row.exits (Ψ r.call) at r.after.history.views c.thread))
+
+    -- The first of the two steps in `asks`.
+    abbrev pub requests : (OpenCall → Assertion) → Assertion
+    requests Ψ = exists λ V.
+        (for_any λ (s : (w : World) × ℕ × V ⊆ w.history.views c.thread).
+            everything s.0 s.1 -∗ upd (request_goes s.0 s.1 Ψ))
+          at no_accesses
+        ∗ seen V
+
+    requests_mono :
+        (Φ Ψ : OpenCall → Assertion) → ((it : OpenCall) → Φ it ⊢ Ψ it) → requests Φ ⊢ requests Ψ
+    requests_mono Φ Ψ e = for_each λ V. choosing _ V (
+        mono
+          (at_mono _ (
+            for_all λ s.
+              picking _ s
+              ⨾ assuming _ _ _ (
+                  applied _
+                  ⨾ under (
+                      for_each λ defined. choosing _ defined (
+                        for_all λ r.
+                          picking _ r
+                          ⨾ under (
+                              mono itself (
+                                at_mono _
+                                  (elim r.call.row.exits
+                                    as (λ b.
+                                      unless_stopped r.after b (Φ r.call)
+                                      ⊢ unless_stopped r.after b (Ψ r.call)) [
+                                        | true ↦ itself
+                                        | false ↦ e r.call
+                                      ]))))))))
+          itself)
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ ⦃T : Trees⦄ (me : ThreadId)
+    (mode : Mode) where
+  abbrev pub after_return :
+      Fold → (Thread → Assertion) → Value → (w : World) → ℕ → Option (Cleanup me w) → Assertion
+  after_return f O v w n none = machine_state w n ∗ may_stop (claim me f) v w
+  after_return f O v w n (some next) =
+      upd (machine_state w n ∗ O (at_node (op (inl (on_memory next.operation)) λ _. pure v) []))
+
+  abbrev pub builtin_rule :
+      Claim
+      → (Thread → Assertion)
+      → List Caller
+      → (o : Builtin) → (Answer (inl o) → Code Value)
+      → Assertion
+  builtin_rule c O callers (on_world request) next =
+      beforehand c request (acts c request λ a. O (after_request request (root (next a)) callers))
+  builtin_rule c O callers (system_call name operands) next =
+      requests c name operands λ it. O (awaiting it next callers)
+  builtin_rule c O callers o next = once_allowed c (inl o) λ a. O (at_node (root (next a)) callers)
+
+  abbrev pub dozing_to : (Thread → Assertion) → Thread → Assertion
+  dozing_to O (dozing it n callers) =
+      exists λ (z : (f : Fold) × Allowed mode f). dozes (claim me z.0) it (O (at_node n callers))
+  dozing_to O (at_node _ _) = never
+
+  -- A thread is one step short of O, in a state that its tree doesn't have: it dozes, or awaits a reply.
+  abbrev pub halfway_to : (Thread → Assertion) → Thread → Assertion
+  halfway_to O (dozing it n callers) = dozing_to O (dozing it n callers)
+  halfway_to O (at_node (op (inl (on_world (Request.await_reply it))) next) callers) =
+      exists λ (z : (f : Fold) × Allowed mode f × Unit {0}).
+        builtin_rule (claim me z.0) O callers (on_world (Request.await_reply it)) next
+  halfway_to _ _ = never
+
+  abbrev pub or_halfway : (Thread → Assertion) → Thread → Assertion
+  or_halfway O thread = O thread or halfway_to O thread
+
+  -- The row that the caller picked.
+  abbrev pub picked : Invocation → Assertion
+  picked i = exists₁ λ (z : L.Ghost i). given (Includes M.fold (L.fold i z)) (L.pre me i z)
+
+  abbrev pub thread_rule : (Thread → Assertion) → Thread → Assertion
+  thread_rule O (at_node (ret v) []) =
+      exists λ (z : (f : Fold) × Allowed mode f × (mode.strict ≡ true → me ≡ 0)).
+        for_any λ (s : (w : World) × ℕ × Option (Cleanup me w)).
+          machine_state s.0 s.1 -∗ after_return z.0 O v s.0 s.1 s.2
+  thread_rule O (at_node (ret v) (caller ∷ callers)) = O (at_node (root (caller v)) callers)
+  thread_rule O (at_node fault _) = never
+  thread_rule O (at_node (choose _ next) callers) = for_any λ x. O (at_node (root (next x)) callers)
+  thread_rule O (at_node (op (inl o) next) callers) =
+      exists λ (z : (f : Fold) × Allowed mode f × Allows f (counts_as o)).
+        builtin_rule (claim me z.0) O callers o next
+  thread_rule O (dozing it n callers) = dozing_to O (dozing it n callers)
+  thread_rule O (at_node (op (inr i) next) callers) =
+      for_any λ enters. cond enters (O (at_node (root (T.tree i)) (next ∷ callers))) (picked i)
+
+  abbrev pub at_root : Root → List Caller → Assertion → Thread → Assertion
+  at_root n callers P thread = given (at_node n callers ≡ thread) P
+
+  abbrev pub at_answer :
+      {A : Type 0} → (A → Code Value) → List Caller → (A → Assertion) → Thread → Assertion
+  at_answer next callers Φ thread = exists λ a. at_root (root (next a)) callers (Φ a) thread
+
+  abbrev pub at_start : Entry mode → Thread → Assertion
+  at_start j =
+      at_root (root (T.tree j.callee)) (j.next ∷ j.callers) (meets_row me j.callee j.row j.after)
+
+  abbrev pub at_end : Entry mode → Thread → Assertion
+  at_end j = at_answer j.next j.callers j.after
+
+  abbrev pub thread_system : System
+  thread_system = record {
+    State = Thread;
+    MayRepeat = mode.strict ≡ false;
+    rule = thread_rule;
+    Jump = Entry mode;
+    from = at_start;
+    to = at_end;
+  }
+
+  dozes_off : (f : Fold)
+      → Allowed mode f
+      → (O : Thread → Assertion) (n : Root) (callers : List Caller) (request : Request)
+      → afterwards (claim me f) request (O (at_node n callers))
+        ⊢ or_halfway O (after_request request n callers)
+  dozes_off f it O n callers (Request.wait _ _ _) = choosing _ (f, it) itself ⨾ on_right _
+  dozes_off f it O n callers _ = on_left _
+
+  pub as_builtin : (f : Fold)
+      → Allowed mode f
+      → (O : Thread → Assertion) (callers : List Caller) (o : Builtin)
+        ⦃may : Allows f (counts_as o)⦄ (next : Answer (inl o) → Code Value)
+      → once_allowed (claim me f) (inl o) (λ a. O (at_node (root (next a)) callers))
+        ⊢ builtin_rule (claim me f) (or_halfway O) callers o next
+  unfolding asks performs
+  as_builtin f it O callers (on_world request) next = beforehand_mono (claim me f) request _ _ (
+      acts_mono (claim me f) request
+        (λ a. afterwards (claim me f) request (O (at_node (root (next a)) callers)))
+        (λ a. or_halfway O (after_request request (root (next a)) callers))
+        λ a. dozes_off f it O (root (next a)) callers request)
+  as_builtin f it O callers (system_call name operands) ⦃may⦄ next =
+      picking _ (λ (e : is_report name ≡ true).
+        allowed_within M.fold f it.0 (abort user_abort)
+          (subst (λ b. Allows f (cond b (abort user_abort) (system_call name operands))) e may))
+      ⨾ requests_mono (claim me f) name operands
+          (λ call.
+            performs (claim me f) (Request.await_reply call)
+              λ a. O (at_node (root (next a)) callers))
+          (λ call. or_halfway O (awaiting call next callers))
+          λ _. choosing _ (f, it, tt) itself ⨾ on_right _
+  as_builtin f it O callers o next =
+      allowed_mono (claim me f) (inl o) (λ a. O (at_node (root (next a)) callers))
+        (λ a. or_halfway O (at_node (root (next a)) callers)) λ a. on_left _
+
+  second_half :
+      (O : Thread → Assertion) (thread : Thread) → halfway_to O thread ⊢ thread_rule O thread
+  second_half _ (dozing _ _ _) = itself
+  second_half _ (at_node (op (inl (on_world (Request.await_reply _))) _) _) = itself
+  second_half _ _ = anything
+
+  getting_up : (O : Thread → Assertion) → Leads me thread_system (or_halfway O) O
+  getting_up O =
+      leads_either (implies _ _ λ thread. itself) (by_step (halfway_to O) O (second_half O))
+
+  abbrev at_entry :
+      Fold → Invocation → Caller → List Caller → (Value → Assertion) → Thread → Assertion
+  at_entry f i next callers Φ = at_root (root (T.tree i)) (next ∷ callers) (calls f me i Φ)
+
+  pub allowed_callee : (f : Fold) → Allowed mode f → (g : Fold) → CanCall f g → Allowed mode g
+  allowed_callee f it g may = (includes_trans M.fold f g it.0 may.0,
+      λ e. total_callee f g (total_may_call f g (it.1 e) may).1 (it.1 e),
+      includes_trans mode.limit f g it.2 may.0)
+
+  node_step : (f : Fold)
+      → Allowed mode f
+      → (I : Code Value → Assertion) (O : Thread → Assertion) (callers : List Caller)
+      → ((t : Code Value) → I t ⊢ O (at_node (root t) callers))
+      → ((i : Invocation) (next : Caller)
+          → calls f me i (λ v. I (next v)) ⊢ O (at_node (root (T.tree i)) (next ∷ callers)))
+      → (n : Root) → tree_rule (claim me f) I n ⊢ thread_rule (or_halfway O) (at_node n callers)
+  node_step f it I O callers goes enters (choose _ next) =
+      for_all λ x. picking _ x ⨾ goes (next x) ⨾ on_left _
+  node_step f it I O callers goes enters (op (inl o) next) = for_each λ may.
+      choosing _ (f, it, may)
+        (allowed_mono (claim me f) (inl o) (λ a. I (next a))
+            (λ a. O (at_node (root (next a)) callers)) (λ a. goes (next a))
+          ⨾ as_builtin f it O callers o ⦃may = may⦄ next)
+  node_step f it I O callers goes enters (op (inr i) next) = for_each λ _. for_all (elim [
+    | true ↦ enters i next ⨾ on_left _
+    | false ↦ for_each₁ λ z. for_each λ may.
+        entered me (L.fold i z).measure
+        ⨾ first _
+        ⨾ choosing₁ _ z (give (includes_trans M.fold f (L.fold i z) it.0 may.0))
+  ])
+  node_step f it I O callers goes enters _ = anything
+
+  abbrev Returns : Fold → Type (𝓁 + 2)
+  Returns f =
+      (i : Invocation) (next : Caller) (callers : List Caller) (Φ : Value → Assertion)
+      → Leads me thread_system (at_entry f i next callers Φ) (at_answer next callers Φ)
+
+  abbrev pub entry : (f : Fold)
+      → Allowed mode f
+      → (i : Invocation) → Caller
+      → List Caller
+      → (Value → Assertion)
+      → ((z : L.Ghost i) × CanCall f (L.fold i z))
+      → Entry mode
+  entry f it i next callers Φ c = record {
+    callee = i;
+    row = c.0;
+    allowed = allowed_callee f it (L.fold i c.0) c.1;
+    next = next;
+    callers = callers;
+    after = Φ;
+  }
+
+  pub callee_measure : (m : Measure) (callee : Option Measure)
+      → Decreases (some m) callee
+      → (n : Measure) × (callee ≡ some n) × n ≺ m
+  callee_measure m none h = absurd h
+  callee_measure m (some n) h = (n, refl, h)
+
+  abbrev pub first_call :
+      (f : Fold) → Allowed mode f → (mode.strict ≡ true → me ≡ 0) → Invocation → Assertion
+  first_call f _ _ i = exists₁ λ (z : L.Ghost i).
+      given (Allowed mode (L.fold i z)) (meets_row me i z (finishes (claim me f)))
+
+  -- ---- One function's body, given proofs for the calls in it
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ ⦃B : Bodies⦄ (me : ThreadId)
+    (mode : Mode) where
+  mod _ (j : Entry mode) where
+    abbrev its_fold : Fold
+    its_fold = L.fold j.callee j.row
+
+    abbrev its_system : System
+    its_system = tree_system Value (claim me its_fold)
+
+    abbrev stack : List Caller
+    stack = j.next ∷ j.callers
+
+    abbrev back : Assertion
+    back = for_any λ v. L.post me j.callee j.row v -∗ j.after v
+
+    abbrev link : Code Value → Thread → Assertion
+    link t = at_root me mode (root t) stack back
+
+    repeats : ¬ (IsTotal its_fold) → mode.strict ≡ false
+    repeats = not_strict mode.strict _ j.allowed.1
+
+    matched :
+        Returns me mode its_fold → (I : Code Value → Assertion) → Matched me its_system (thread_system me mode) link I
+    matched callees I =
+        let Callee = λ (call : Invocation × Caller).
+          at_entry me mode its_fold call.0 call.1 stack λ v. I (call.1 v) ∗ back in
+        let Next = λ (thread : Thread). image link I thread or exists λ call. Callee call thread in
+        record {
+          Next = or_halfway me mode Next;
+          step = λ thread. for_each λ t.
+              comm _ _
+              ⨾ for_each_beside _ _ λ is.
+                comm _ _
+                ⨾ tree_rule_weaker me (claims_as_much its_fold) I (λ u. I u ∗ back) back
+                    (λ u. itself) (root t)
+                ⨾ node_step me mode its_fold j.allowed (λ u. I u ∗ back) Next stack
+                    (λ u. choosing _ u (mono itself (give refl)) ⨾ on_left _)
+                    (λ i k. choosing _ (i, k) (give refl) ⨾ on_right _) (root t)
+                ⨾ along (thread_rule me mode (or_halfway me mode Next)) is;
+          rest = by_way_of _ _ Next (getting_up me mode Next) (
+              leads_either (implies _ _ λ thread. itself) (
+                by_cases _ _ (Lift {0, 𝓁 + 1} (Invocation × Caller)) (λ call. Callee call.lower)
+                  (λ thread. for_each λ call. choosing₁ _ (record { lower = call }) itself)
+                  λ call.
+                    leads_to _
+                      (callees call.lower.0 call.lower.1 stack λ v. I (call.lower.1 v) ∗ back)
+                      λ thread.
+                        for_each
+                          λ v. for_each λ is. choosing _ (call.lower.1 v) (mono itself (give is))));
+        }
+
+    begins : (thread : Thread)
+        → at_start me mode j thread
+          ⊢ image link (at_tree (B.tree j.callee) (L.pre me j.callee j.row)) thread
+    begins thread = for_each λ is. choosing _ (B.tree j.callee) (mono (give refl) (give is))
+
+    ends : (thread : Thread)
+        → image link (at_return (L.post me j.callee j.row)) thread ⊢ thread_rule me mode (at_end me mode j) thread
+    ends thread = for_each λ t. for_each_beside _ _ λ v. for_each_beside _ _ λ returns.
+        comm _ _
+        ⨾ for_each_beside _ _ λ is.
+          mono (picking _ v) itself
+          ⨾ applied _
+          ⨾ choosing _ v (give refl)
+          ⨾ along (thread_rule me mode (at_end me mode j))
+              (ap (λ x. at_node x stack) (sym (root-node (ret v)) ∙ ap root returns) ∙ is)
+
+    abbrev in_body : Returns me mode its_fold → Leads me (thread_system me mode) (at_start me mode j) (at_end me mode j)
+    in_body callees = leads_from _ begins (
+        by_way_of _ _ _
+          (translate its_system (thread_system me mode) link repeats (λ it. it.lower) (matched callees) _ _
+            (B.meets me j.callee j.row).leads)
+          (by_step _ _ ends))
+
+  abbrev about_to_enter : Entry mode → Option Measure → Thread → Assertion
+  about_to_enter j o =
+      at_root me mode (root (B.tree j.callee)) (j.next ∷ j.callers)
+        (entering me o (meets_row me j.callee j.row j.after))
+
+  abbrev Enters : Entry mode → Type (𝓁 + 2)
+  Enters j = Leads me (thread_system me mode) (about_to_enter j (L.fold j.callee j.row).measure) (at_end me mode j)
+
+  by_each_row : (f : Fold) (it : Allowed mode f)
+      → ((i : Invocation) (next : Caller) (callers : List Caller) (Φ : Value → Assertion)
+            (c : (z : L.Ghost i) × CanCall f (L.fold i z))
+          → Enters (entry me mode f it i next callers Φ c))
+      → Returns me mode f
+  by_each_row f it each i next callers Φ =
+      by_cases _ _ ((z : L.Ghost i) × CanCall f (L.fold i z))
+        (λ c. about_to_enter (entry me mode f it i next callers Φ c) (L.fold i c.0).measure)
+        (λ thread. for_each λ is. for_each₁ λ z. for_each λ may. choosing₁ _ (z, may) (give is))
+        (each i next callers Φ)
+
+  inlining : (j : Entry mode) → Returns me mode (L.fold j.callee j.row) → Enters j
+  inlining j callees =
+      leads_from _ (λ thread. for_each λ is. entered me (L.fold j.callee j.row).measure ⨾ give is)
+        (in_body j callees)
+
+  jumping :
+      (j : Entry mode) → mode.strict ≡ false → (L.fold j.callee j.row).measure ≡ none → Enters j
+  jumping j lax e =
+      subst (λ o. Leads me (thread_system me mode) (about_to_enter j o) (at_end me mode j)) (sym e)
+        (by_jumping _ _ lax j (λ thread. for_each λ is. free_mono me (give is)) λ _. itself)
+
+  by_measure :
+      (m : Measure) → Finite m → (f : Fold) → f.measure ≡ some m → Allowed mode f → Returns me mode f
+  by_measure m (all_smaller smaller) f e it = by_each_row f it λ i next callers Φ c.
+      let g = L.fold i c.0 in
+      let j = entry me mode f it i next callers Φ c in
+      elim (falls_or_jumps f g c.1.1) [
+        | inl falls ↦
+            let n =
+              callee_measure me mode m g.measure
+                (subst (λ o. Decreases o g.measure) e (falls_decreases f g falls)) in
+            inlining j (by_measure n.0 (smaller n.0 n.2) g n.1 j.allowed)
+        | inr h ↦ jumping j (not_strict mode.strict _ it.1 h.0) h.1
+      ]
+
+  from_partial_code : (f : Fold) → ¬ (IsTotal f) → Allowed mode f → Returns me mode f
+  from_partial_code f partly it = by_each_row f it λ i next callers Φ c.
+      let g = L.fold i c.0 in
+      let j = entry me mode f it i next callers Φ c in
+      (elim g.measure as (λ o. g.measure ≡ o → Enters j) [
+        | some n ↦ λ e. inlining j (by_measure n (measure_finite n) g e j.allowed)
+        | none ↦ jumping j (not_strict mode.strict _ it.1 partly)
+      ])
+        refl
+
+  returns : (f : Fold) → Allowed mode f → Returns me mode f
+  returns f it =
+      (elim f.measure as (λ o. f.measure ≡ o → Returns me mode f) [
+        | some m ↦ λ e. by_measure m (measure_finite m) f e it
+        | none ↦ λ e. from_partial_code f (subst (λ o. IsTotal (record f { measure = o })) e) it
+      ])
+        refl
+
+  pub solution : (j : Entry mode) → Leads me (thread_system me mode) (at_start me mode j) (at_end me mode j)
+  solution j = in_body j (returns _ j.allowed)
+
+  abbrev pub thread_game : Game me
+  thread_game = record { system = thread_system me mode; solution = solution; Goal = B.Goal me }
+
+  pub is_guarded : IsGuarded me thread_game
+  unfolding solution
+  is_guarded j rest = after_any _ λ _. after_any _ λ _. after_any _ λ _.
+      translated_soon (its_system j) (link j) (repeats j) (λ it. it.lower)
+        (matched j (returns _ j.allowed)) _ _ (B.meets me j.callee j.row).leads _ (right_away _ tt)
+
+  -- The step into a call, by a given row.
+  pub steps_in : (j : Entry mode) (thread : Thread)
+      → at_root me mode (op (inr j.callee) j.next) j.callers (meets_row me j.callee j.row j.after) thread
+        ⊢ thread_rule me mode (at_start me mode j) thread
+  steps_in j thread = for_each λ is.
+      for_all (elim [ true ↦ give refl | false ↦ first _ ⨾ choosing₁ _ j.row (give j.allowed.0) ])
+      ⨾ along (thread_rule me mode (at_start me mode j)) is
+
+  -- ---- A whole thread
+
+  mod _ (f : Fold) (allowed : Allowed mode f) (may_end : mode.strict ≡ true → me ≡ 0) where
+    cleaning : (o : MemoryOp) (v : Value) (P : Assertion)
+        → Leads me (thread_system me mode)
+            (at_root me mode (op (inl (on_memory o)) λ _. pure v) [] (
+              given
+                (Allows f (on_memory o))
+                (unless_spawn (claim me f) (inl (on_memory o)) λ _. P)))
+            (at_root me mode (ret v) [] P)
+    cleaning o v P =
+        let Next = at_root me mode (root (pure v)) [] P in
+        by_way_of _ _ (or_halfway me mode Next)
+          (by_step _ _ λ thread. for_each λ is. for_each λ may.
+            choosing _ (f, allowed, may)
+              (allowed_mono (claim me f) (inl (on_memory o)) (λ _. P)
+                  (λ _. Next (at_node (root (pure v)) [])) (λ _. give refl)
+                ⨾ as_builtin me mode f allowed Next [] (on_memory o) ⦃may = may⦄ λ _. pure v)
+            ⨾ along (thread_rule me mode (or_halfway me mode Next)) is)
+          (leads_to _ (getting_up me mode Next)
+            λ thread. for_each λ is. give (ap (λ n. at_node n []) (sym (root-node (ret v))) ∙ is))
+
+    finishing : (cleanups : ℕ) (v : Value)
+        → Leads me (thread_system me mode)
+            (at_root me mode (ret v) [] (finishes_in cleanups (claim me f) v))
+            λ _. never
+    finishing zero v = implies _ _ λ thread. for_each λ _. itself
+    finishing (suc k) v =
+        let c = claim me f in
+        let rest = finishes_in k c v in
+        let Cleaning = λ (o : MemoryOp). at_root me mode (op (inl (on_memory o)) λ _. pure v) [] in
+        let rule = λ (o : MemoryOp).
+          given (Allows f (on_memory o)) (unless_spawn c (inl (on_memory o)) λ _. rest) in
+        let Next = λ (thread : Thread). exists λ o. Cleaning o (shift (rule o)) thread in
+        let answered : (w : World) (n : ℕ) (q : Option (Cleanup me w))
+            → stops_or_cleans c v rest w n q ⊢ after_return me mode f Next v w n q =
+          λ w n. elim [
+            | none ↦ itself
+            | some q ↦ under (mono itself (choosing _ q.operation (give refl)))
+          ] in
+        by_way_of _ _ (thread_rule me mode Next)
+          (by_ghost _ _ λ thread. for_each λ is.
+            shift_mono (
+              choosing _ (f, allowed, may_end)
+                (for_all λ s. picking _ s ⨾ assuming _ _ _ (applied _ ⨾ answered s.0 s.1 s.2))
+              ⨾ along (thread_rule me mode Next) is)
+            ⨾ shift_ghostly _)
+          (by_way_of _ _ Next (by_step _ Next λ thread. itself) (
+            by_cases _ _ (Lift {0, 𝓁 + 1} MemoryOp) (λ o. Cleaning o.lower (shift (rule o.lower)))
+              (λ thread. for_each λ o. choosing₁ _ (record { lower = o }) itself)
+              λ o.
+                by_way_of _ _ (Cleaning o.lower (rule o.lower))
+                  (by_ghost _ _ λ thread. for_each λ is. shift_mono (give is) ⨾ shift_ghostly _)
+                  (by_way_of _ _ _ (cleaning o.lower v rest) (finishing k v))))
+
+    pub thread_leads : (i : Invocation)
+        → Leads me (thread_system me mode) (λ thread. given (new_thread i ≡ thread) (first_call me mode f allowed may_end i)) λ _. never
+    unfolding finishes
+    thread_leads i =
+        let first_entry = λ (c : (z : L.Ghost i) × Allowed mode (L.fold i z)).
+          let j : Entry mode = record {
+            callee = i;
+            row = c.0;
+            allowed = c.1;
+            next = pure;
+            callers = [];
+            after = finishes (claim me f);
+          } in
+          j in
+        by_way_of _ _ (at_answer me mode pure [] (finishes (claim me f)))
+          (by_cases _ _ ((z : L.Ghost i) × Allowed mode (L.fold i z))
+            (λ c. at_root me mode (op (inr i) pure) [] (meets_row me i c.0 (finishes (claim me f))))
+            (λ thread. for_each λ is. for_each₁ λ z. for_each λ it. choosing₁ _ (z, it) (give is))
+            λ c.
+              by_way_of _ _ _ (by_step _ _ (steps_in (first_entry c))) (solution (first_entry c)))
+          (by_cases _ _ (Lift {0, 𝓁 + 1} (ℕ × Value))
+            (λ s. at_root me mode (ret s.lower.1) [] (finishes_in s.lower.0 (claim me f) s.lower.1))
+            (λ thread. for_each λ v. for_each λ is. for_each λ k.
+              choosing₁ _ (record { lower = (k, v) })
+                (give (ap (λ n. at_node n []) (sym (root-node (ret v))) ∙ is)))
+            λ s. finishing s.lower.0 s.lower.1)

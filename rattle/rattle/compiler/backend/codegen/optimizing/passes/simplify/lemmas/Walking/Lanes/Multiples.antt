@@ -1,0 +1,233 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A mask of low bits reads a sum as it reads the side that has those bits, as in `(16 * g + j) %
+-- 16`: the rule of walk/arith.rt, without_multiple.
+from Prim.Native.Nat use bit_and, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Size
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use BinOp, Func, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Reading use
+    Known-Tells, Resolved-tells, def_Live, def_Shown, is_Makes
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling.Composing use
+    Gets-none, Valued-by, Valued-read
+from Rattle.simplify.specs.Lemmas.Walking.Words.Arming use small_word
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Told use
+    Has, Holding, Knows, Live, Readable, Valued, WalkOk, looked, out_of, values_of, word_of
+from Rattle.simplify.specs.Walk.Told.Blends use MaskedAlike
+from Rattle.simplify.specs.Walk.Values use DefIs, KnownIs, Resolved
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-state-Dest as Dest, walk-state-Walk as Walk,
+    walk-tables-values-Values as Values
+from Rattle.walk_rules.specs.Lemmas.Arith use P, add_is
+from Rattle.walk_rules.specs.Lemmas.Arms.Kit use On
+from Rattle.walk_rules.specs.Lemmas.Bits use and_assoc, and_is, bits', low-mod
+from Rattle.walk_rules.specs.Lemmas.Gives use Makes-Bin
+from Rattle.walk_rules.specs.Words use at, low
+from Rattle.walk_theory.specs.Facts use Fact, Meets, Names, current
+from Rattle.walk_theory.specs.Leaves use Under
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Tests use Passes
+from native.Bits use
+    bin_ind, bit_and-le_right, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and_self,
+    bit_and_step, two-pow-le-two-pow, two-pow-le-two-pow as pow_mono, two-pow-pos, zero-bit_and
+from native.Decide use dec_lt, ℕ_discrete as dec_eq
+from native.Nat use add-mul-mod_self_right, div-add-mod', mod-eq_of_lt, pow-suc
+from std.Bool use Bool
+from std.List use List, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- a word with no bit above the mask's
+and_low_bits : (b x n : ℕ) → n < 2 ^ b → bit_and (x % 2 ^ b) n ≡ bit_and x n
+and_low_bits b x n l =
+    let small : n % 2 ^ b ≡ n = mod-eq_of_lt l in
+    let below : bit_and x n < 2 ^ b = omega (bit_and-le_right x n) in
+    rw small at (sym (bit_and-mod-two-pow b x n)) ∙ mod-eq_of_lt below
+
+-- a mask of the word cuts nothing more
+at_mask : (s : Size) (x n : ℕ) → n < P s → at s BinOp.And x n ≡ bit_and x n
+at_mask Size.S32 x n l =
+    let e : low Size.S32 n ≡ n = mod-eq_of_lt l in
+    and_is Size.S32 x n ∙ rw e (and_low_bits 32 x n l)
+at_mask Size.S64 x n l =
+    let e : low Size.S64 n ≡ n = mod-eq_of_lt l in
+    and_is Size.S64 x n ∙ rw e (and_low_bits 64 x n l)
+
+-- a number that has no bit in common with the next is a run of low ones
+ones_of : (m : ℕ) → bit_and m (m + 1) ≡ 0 → (k : ℕ) × (m ≡ 2 ^ k - 1)
+ones_of m =
+    bin_ind (λ (n : ℕ). bit_and n (n + 1) ≡ 0 → (k : ℕ) × (n ≡ 2 ^ k - 1)) (λ h. (0, refl))
+      (λ n ih h.
+        let step = bit_and_step n (n + 1) in
+        elim (dec_eq (n % 2) 0) [
+          | yes even ↦
+              let half : (n + 1) / 2 ≡ n / 2 = omega even in
+              let self : bit_and (n / 2) ((n + 1) / 2) ≡ n / 2 = rw half (bit_and_self (n / 2)) in
+              (0, omega (even, step, h, self))
+          | no odd ↦
+              let half : (n + 1) / 2 ≡ n / 2 + 1 = omega odd in
+              let shifted : bit_and (n / 2) ((n + 1) / 2) ≡ 0 = omega (step, h) in
+              let none : bit_and (n / 2) (n / 2 + 1) ≡ 0 = rw half at shifted in
+              let rest = ih none in
+              (suc rest.0, omega (odd, rest.1, pow-suc 2 rest.0, two-pow-pos rest.0))
+        ])
+      m
+
+exponent_32 : (k : ℕ) → 2 ^ k - 1 ≤ 4294967295 → k ≤ 32
+exponent_32 k l = elim (dec_lt k 33) [
+  | yes low ↦ omega
+  | no high ↦ let more : 2 ^ 33 ≤ 2 ^ k = two-pow-le-two-pow 33 k omega in absurd omega
+]
+
+within_32 : (s : Size) (k : ℕ) → k ≤ 32 → k ≤ bits' s
+within_32 Size.S32 k l = l
+within_32 Size.S64 k l = omega
+
+sum_side : (s : Size) (x y k : ℕ)
+    → k ≤ 32
+    → bit_and x (2 ^ k - 1) ≡ 0
+    → bit_and (at s BinOp.Add x y) (2 ^ k - 1) ≡ bit_and y (2 ^ k - 1)
+sum_side s x y k small none =
+    let D = 2 ^ k in
+    let fits : k ≤ bits' s = within_32 s k small in
+    let even : x % D ≡ 0 = sym (bit_and-two-pow-sub-one k x) ∙ none in
+    let e = x / D in
+    let whole : e * D + 0 ≡ x = rw even at (div-add-mod' x D) in
+    let sum : x + y ≡ y + e * D = omega in
+    bit_and-two-pow-sub-one k (at s BinOp.Add x y)
+    ∙ ap (λ (n : ℕ). n % D) (add_is s x y)
+    ∙ low-mod s (x + y) k fits
+    ∙ ap (λ (n : ℕ). n % D) sum
+    ∙ add-mul-mod_self_right y e D
+    ∙ sym (bit_and-two-pow-sub-one k y)
+
+sum_swapped : (s : Size) (x y : ℕ) → at s BinOp.Add y x ≡ at s BinOp.Add x y
+sum_swapped s x y =
+    let swapped : y + x ≡ x + y = omega in
+    add_is s y x ∙ ap (λ (n : ℕ). n % P s) swapped ∙ sym (add_is s x y)
+
+-- the mask has no bit that the known zeros leave
+pub none_masked : (x z mask : ℕ) → bit_and x z ≡ 0 → bit_and z mask ≡ mask → bit_and x mask ≡ 0
+none_masked x z mask none inside =
+    rw inside at (sym (and_assoc x z mask)) ∙ rw none (zero-bit_and mask)
+
+pub sides_Shown :
+    (fs : List Fact) (sc : ℕ → Bool) (out : Func) (v : Values) (o : Operand) (op : BinOp) (s : Size)
+    (d : Reg) (a b : Operand)
+    → Knows fs sc out v
+    → Has sc o
+    → DefIs (Inst.Bin op s d a b) out v o
+    → Has sc a
+      × Has sc b
+      × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+          → Under fs area ρ ρ' ε m
+          → operand ρ' o ≡ at s op (operand ρ' a) (operand ρ' b))
+sides_Shown fs sc out v (Operand.Imm n) op s d a b k has e =
+    absurd (subst (λ (j : Inst). Passes (looked j)) e tt)
+sides_Shown fs sc out v (Operand.Reg r) op s d a b k has e =
+    let shown = def_Shown fs sc out v r (Inst.Bin op s d a b) k has e tt in
+    (shown.1.0, shown.1.1.0,
+      λ area ρ ρ' ε m under.
+        is_Makes area ρ ρ' ε m r.id d.id (Inst.Bin op s d a b) _ (Makes-Bin op s d a b)
+          (shown.0 area ρ ρ' ε m under))
+
+abbrev LowMask : ℕ → Type 0
+LowMask mask = (mask ≤ 4294967295) × (bit_and mask (mask + 1) ≡ 0)
+
+mask_reads : (s : Size) (x y mask z : ℕ)
+    → LowMask mask
+    → bit_and x z ≡ 0
+    → bit_and z mask ≡ mask
+    → bit_and (at s BinOp.Add x y) mask ≡ bit_and y mask
+mask_reads s x y mask z low none inside =
+    let ones = ones_of mask low.1 in
+    let e = ones.1 in
+    let small : ones.0 ≤ 32 = exponent_32 ones.0 (rw e at low.0) in
+    rw e (sum_side s x y ones.0 small (rw e at (none_masked x z mask none inside)))
+
+pub Alike-rhs :
+    (out : Func) (v : Values) (mask : ℕ) (a l r : Operand) (s : Size) (d : Reg) (k : Known)
+    → Readable out v
+    → Live out a
+    → DefIs (Inst.Bin BinOp.Add s d l r) out v a
+    → KnownIs k v l
+    → bit_and k.zeros mask ≡ mask
+    → LowMask mask
+    → MaskedAlike out v mask a r
+Alike-rhs out v mask a l r s d k ok live e known inside low = ((def_Live out v _ a ok live e).1.0,
+    λ fs sc told has.
+      let shown = sides_Shown fs sc out v a BinOp.Add s d l r told has e in
+      (shown.1,
+        λ area ρ ρ' ε m under.
+          let meets : Meets (k_of k) (operand ρ' l) =
+            Known-Tells fs sc out v l k told shown.0 known area ρ ρ' ε m under in
+          rw (shown.2 area ρ ρ' ε m under)
+            (mask_reads s (operand ρ' l) (operand ρ' r) mask k.zeros low meets.2 inside)))
+
+pub Alike-lhs :
+    (out : Func) (v : Values) (mask : ℕ) (a l r : Operand) (s : Size) (d : Reg) (k : Known)
+    → Readable out v
+    → Live out a
+    → DefIs (Inst.Bin BinOp.Add s d l r) out v a
+    → KnownIs k v r
+    → bit_and k.zeros mask ≡ mask
+    → LowMask mask
+    → MaskedAlike out v mask a l
+Alike-lhs out v mask a l r s d k ok live e known inside low = ((def_Live out v _ a ok live e).0,
+    λ fs sc told has.
+      let shown = sides_Shown fs sc out v a BinOp.Add s d l r told has e in
+      (shown.0,
+        λ area ρ ρ' ε m under.
+          let meets : Meets (k_of k) (operand ρ' r) =
+            Known-Tells fs sc out v r k told shown.1 known area ρ ρ' ε m under in
+          rw (shown.2 area ρ ρ' ε m under, sum_swapped s (operand ρ' r) (operand ρ' l))
+            (mask_reads s (operand ρ' r) (operand ρ' l) mask k.zeros low meets.2 inside)))
+
+-- the And of a word with the mask, from the same And of a word that the mask reads alike
+pub Valued-alike :
+    (w w' : Walk) (dest : Dest) (s : Size) (a rest : Operand) (mask : ℕ) (r : Operand)
+    → mask < P s
+    → MaskedAlike (out_of w) (values_of w) mask a rest
+    → Valued w w' dest (Holding rest) (word_of (On s BinOp.And rest (Operand.Imm mask))) r
+    → Valued w w' dest (Holding a) (word_of (On s BinOp.And a (Operand.Imm mask))) r
+Valued-alike w w' dest s a rest mask r small alike h =
+    Valued-by w w' dest (Holding rest) (Holding a)
+      (word_of (On s BinOp.And rest (Operand.Imm mask)))
+      (word_of (On s BinOp.And a (Operand.Imm mask))) r h
+      λ fs sc told pre.
+        let q = alike.1 fs sc told.knows pre in
+        (q.0,
+          λ area ρ ρ' ε m under v e.
+            let same = q.1 area ρ ρ' ε m (under.0, under.1.1) in
+            ap some (
+              at_mask s (operand ρ' rest) mask small
+              ∙ sym same
+              ∙ sym (at_mask s (operand ρ' a) mask small))
+            ∙ e)
+
+pub Valued-alike_number : (w : Walk) (dest : Dest) (s : Size) (a rest : Operand) (mask n : ℕ)
+    → WalkOk w
+    → mask < P s
+    → MaskedAlike (out_of w) (values_of w) mask a rest
+    → Resolved (Operand.Imm n) (values_of w) rest
+    → Valued w w dest
+        (Holding a)
+        (word_of (On s BinOp.And a (Operand.Imm mask)))
+        (Operand.Imm (bit_and n mask))
+Valued-alike_number w dest s a rest mask n ok small alike found =
+    Valued-read w dest (Holding a) (word_of (On s BinOp.And a (Operand.Imm mask)))
+      (Operand.Imm (bit_and n mask)) ok tt
+      λ fs sc told pre.
+        let q = alike.1 fs sc told.knows pre in
+        let number =
+          Resolved-tells fs sc (out_of w) (values_of w) rest (Operand.Imm n) told.knows q.0 found in
+        (omega (bit_and-le_right n mask, small_word s mask small),
+          Gets-none (current w.version.nth ∷ fs) (word_of (On s BinOp.And a (Operand.Imm mask)))
+            (Operand.Imm (bit_and n mask))
+            λ area ρ ρ' ε m under v e.
+              let rests : operand ρ' rest ≡ n = number.1 area ρ ρ' ε m (under.0, under.1.1) in
+              let same : bit_and (operand ρ' a) mask ≡ bit_and n mask =
+                rw rests at (q.1 area ρ ρ' ε m (under.0, under.1.1)) in
+              some-injective _ _ (ap some (sym (at_mask s (operand ρ' a) mask small ∙ same)) ∙ e))

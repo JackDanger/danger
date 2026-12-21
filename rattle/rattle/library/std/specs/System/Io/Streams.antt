@@ -1,0 +1,244 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `Read`, `Write` and `BufRead` do over several calls, in terms of an impl's members for one.
+
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use MutValue, RefValue
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- An error is Linux's number for it, or else its kind's (`Errors`). An interruption's is 4.
+abbrev pub Answer : Type 0 → Type 0
+Answer A = Result A ℕ
+
+abbrev pub Done : Type 0
+Done = Answer (Unit {0})
+
+abbrev pub count_in : Answer ℕ → ℕ
+count_in (Ok count) = count
+count_in (Err _) = 0
+
+abbrev pub without_value : {A : Type 0} → Answer A → Done
+without_value (Ok _) = Ok tt
+without_value (Err error) = Err error
+
+-- A loop goes on after a call that moved bytes, or was interrupted.
+abbrev pub GoesOn : Answer ℕ → Type 0
+GoesOn (Ok count) = 0 < count
+GoesOn (Err error) = error ≡ 4
+
+abbrev pub IsFailure : (error : ℕ) → Type 0
+IsFailure error = ¬ (error ≡ 4)
+
+-- ---- The types of the members
+
+abbrev pub Reading : (S A : Type 0) → Type 1
+Reading S A = (before : S) (old new : List ℕ) → Answer A → (after : S) → Type 0
+
+abbrev pub Writing : (S A : Type 0) → Type 1
+Writing S A = (before : S) (bytes : List ℕ) → Answer A → (after : S) → Type 0
+
+abbrev pub Giving : (S A : Type 0) → Type 1
+Giving S A = (before : S) → Answer A → (after : S) → Type 0
+
+abbrev pub Consuming : (S : Type 0) → Type 1
+Consuming S = (before : S) (count : ℕ) (after : S) → Type 0
+
+-- A call moves the stream that the reference points to.
+abbrev pub Behind : {S : Type 0} → (S → S → Type 0) → (before after : MutValue S) → Type 0
+Behind moves before after = moves before.old after.old × (after.new ≡ before.new)
+
+abbrev pub ReadsBehind : {S A : Type 0} → Reading S A → Reading (MutValue S) A
+ReadsBehind reads before old new result = Behind (λ it. reads it old new result) before
+
+abbrev pub GivesBehind : {S A : Type 0} → Giving S A → Giving (MutValue S) A
+GivesBehind gives before result = Behind (λ it. gives it result) before
+
+-- The same, for a method that takes an argument.
+abbrev pub TakesBehind : {S X A : Type 0}
+    → (S → X → Answer A → S → Type 0)
+    → (before : MutValue S) → X
+    → Answer A
+    → (after : MutValue S) → Type 0
+TakesBehind gives before argument result = Behind (λ it. gives it argument result) before
+
+-- All that can be said of a descriptor.
+abbrev pub AtMost : (bytes : List ℕ) → Answer ℕ → Type 0
+AtMost bytes result = count_in result ≤ length bytes
+
+-- For callers. It follows from the next.
+abbrev pub AtMostAdded : (old new : List ℕ) → Answer ℕ → Type 0
+AtMostAdded old new result = count_in result ≤ length new - length old
+
+-- It keeps the bytes that were there, and counts those that it adds.
+abbrev pub Appends : (old new : List ℕ) → Answer ℕ → Type 0
+Appends old new result =
+    (new ≡ old ++ drop (length old) new)
+    × ((count : ℕ) → result ≡ Ok count → length new ≡ length old + count)
+
+abbrev pub AppendsRest : {S : Type 0} → Reading S ℕ
+AppendsRest _ old new result _ = Appends old new result × ¬ (result ≡ Err 4)
+
+-- ---- Several calls
+
+abbrev pub Moving : (S : Type 0) → Type 1
+Moving S = (before : S) (bytes : List ℕ) (after : S) → Type 0
+
+-- Calls led from one state to another, and moved these bytes in all.
+pub data Steps {S : Type 0} (step : Moving S) (before : S) : List ℕ → S → Type 0 where
+  no_step : Steps step before [] before
+  one_more : {bytes : List ℕ} {after : S} (so_far more : List ℕ) (middle : S)
+      → Steps step before so_far middle
+      → step middle more after
+      → bytes ≡ so_far ++ more
+      → Steps step before bytes after
+
+-- The last call failed, or it moved nothing and so the caller gave up.
+abbrev pub Stops : (Answer ℕ → Type 0) → (error : ℕ) → Type 0
+Stops Gave error = (Gave (Err error) × IsFailure error) ⊎ (Gave (Ok 0) × (error ≡ 0))
+
+-- ---- Writing
+
+mod _ {S : Type 0} (writes : Writing S ℕ) where
+  abbrev pub Accepts : Moving S
+  Accepts before taken after =
+      (offered : List ℕ) × (result : Answer ℕ) × writes before offered result after
+      × GoesOn result
+      × (taken ≡ take (count_in result) offered)
+
+  abbrev pub Sent : Moving S
+  Sent = Steps Accepts
+
+  -- It wrote until nothing was left, or until a write stopped it.
+  abbrev pub WritesUpTo : (left : List ℕ) → Writing S (Unit {0})
+  WritesUpTo left before bytes (Ok _) after = Sent before bytes after × (left ≡ [])
+  WritesUpTo left before bytes (Err error) after =
+      (sent : List ℕ) × (middle : S) × Sent before sent middle
+      × (bytes ≡ sent ++ left)
+      × 0 < length left
+      × Stops (λ answer. writes middle left answer after) error
+
+  abbrev pub WritesAll : Writing S (Unit {0})
+  WritesAll before bytes result after = (left : List ℕ) × WritesUpTo left before bytes result after
+
+-- ---- Reading
+
+mod _ {S : Type 0} (reads : Reading S ℕ) where
+  abbrev pub Delivers : Moving S
+  Delivers before got after =
+      (old : List ℕ) × (new : List ℕ) × (result : Answer ℕ) × reads before old new result after
+      × GoesOn result
+      × (got ≡ take (count_in result) new)
+
+  abbrev pub Received : Moving S
+  Received = Steps Delivers
+
+  -- A read that had room gave this. So `Ok 0` is the end.
+  abbrev pub Tries : Giving S ℕ
+  Tries before result after =
+      (old : List ℕ) × (new : List ℕ) × 0 < length old × reads before old new result after
+
+  abbrev pub ReadsExact : Reading S (Unit {0})
+  ReadsExact before old new (Ok _) after = Received before new after × (length new ≡ length old)
+  ReadsExact before old _ (Err error) after =
+      (got : List ℕ) × (middle : S) × Received before got middle
+      × length got < length old
+      × Stops (λ answer. Tries middle answer after) error
+
+  abbrev pub ReadsToEnd : Reading S ℕ
+  ReadsToEnd before old new result after =
+      (got : List ℕ) × (middle : S) × Received before got middle
+      × (new ≡ old ++ got)
+      × elim result as (λ _. Type 0) [
+        | Ok count ↦ (count ≡ length got) × Tries middle (Ok 0) after
+        | Err error ↦ Tries middle (Err error) after × IsFailure error
+      ]
+
+-- The reader's own error comes before that of the encoding.
+abbrev pub AppendsText : (old new bytes : List ℕ) (answer result : Answer ℕ) → Type 0
+AppendsText old new bytes answer result =
+    (IsUtf8 bytes × (new ≡ old ++ bytes) × (result ≡ answer))
+    ⊎ (¬ (IsUtf8 bytes)
+        × (new ≡ old)
+        × (result ≡ elim answer as (λ _. Answer ℕ) [ Ok _ ↦ Err 0 | Err error ↦ Err error ]))
+
+-- It reads the bytes as `appends` does, and keeps them if they are text.
+abbrev pub AsText : {S : Type 0} (appends : Reading S ℕ) → Reading S ℕ
+AsText appends before old new result after =
+    (bytes : List ℕ) × (answer : Answer ℕ) × appends before [] bytes answer after
+    × AppendsText old new bytes answer result
+
+-- ---- Reading up to a delimiter
+
+abbrev pub lacks : (delimiter : ℕ) → List ℕ → Bool
+lacks _ [] = true
+lacks delimiter (byte ∷ rest) = not (eqb byte delimiter) && lacks delimiter rest
+
+-- The bytes up to and including the first delimiter, or all of them.
+abbrev pub through : (delimiter : ℕ) → List ℕ → List ℕ
+through _ [] = []
+through delimiter (byte ∷ rest) = byte ∷ cond (eqb byte delimiter) [] (through delimiter rest)
+
+mod _ {S : Type 0} (fills : Giving S (RefValue (List ℕ))) (consumes : Consuming S)
+    (delimiter : ℕ) where
+  -- It used up a buffer that has no delimiter, or was interrupted.
+  abbrev pub PassesOver : Moving S
+  PassesOver before got after =
+      ((middle : S) × fills before (Ok (record { now = got })) middle
+        × 0 < length got
+        × (lacks delimiter got ≡ true)
+        × consumes middle (length got) after)
+      ⊎ (fills before (Err 4) after × (got ≡ []))
+
+  abbrev pub GoesThrough : (before : S) (got : List ℕ) → Done → (after : S) → Type 0
+  GoesThrough before got (Err error) after =
+      (middle : S) × Steps PassesOver before got middle
+      × fills middle (Err error) after
+      × IsFailure error
+  GoesThrough before got (Ok _) after =
+      (front : List ℕ) × (buffered : List ℕ) × (middle : S) × (filled : S) × Steps PassesOver before
+        front middle
+      × fills middle (Ok (record { now = buffered })) filled
+      × ((buffered ≡ []) ⊎ (lacks delimiter buffered ≡ false))
+      × consumes filled (length (through delimiter buffered)) after
+      × (got ≡ front ++ through delimiter buffered)
+
+  abbrev pub ReadsUntil : Reading S ℕ
+  ReadsUntil before old new result after =
+      (got : List ℕ) × GoesThrough before got (without_value result) after
+      × (new ≡ old ++ got)
+      × ((count : ℕ) → result ≡ Ok count → count ≡ length got)
+
+  abbrev pub SkipsUntil : Giving S ℕ
+  SkipsUntil before result after =
+      (got : List ℕ) × GoesThrough before got (without_value result) after
+      × ((count : ℕ) → result ≡ Ok count → count ≡ length got)
+
+-- ---- Copying
+
+mod _ {R W : Type 0} (reads : Reading R ℕ) (writes_all : Writing W (Unit {0})) where
+  abbrev pub Relays : Moving (R × W)
+  Relays before bytes after =
+      Delivers reads before.0 bytes after.0
+      × (writes_all before.1 bytes (Ok tt) after.1 ⊎ ((bytes ≡ []) × (after.1 ≡ before.1)))
+
+  abbrev pub CopiesAll : Giving (R × W) ℕ
+  CopiesAll before result after =
+      (copied : List ℕ) × (middle : R × W) × Steps Relays before copied middle
+      × elim result as (λ _. Type 0) [
+        | Ok count ↦
+            (count ≡ min (length copied) (2 ^ 64 - 1))
+            × Tries reads middle.0 (Ok 0) after.0
+            × (after.1 ≡ middle.1)
+        | Err error ↦
+            (Tries reads middle.0 (Err error) after.0 × IsFailure error × (after.1 ≡ middle.1))
+            ⊎ ((bytes : List ℕ) × Delivers reads middle.0 bytes after.0
+                × writes_all middle.1 bytes (Err error) after.1)
+      ]

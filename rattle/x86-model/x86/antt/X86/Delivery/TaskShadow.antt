@@ -1,0 +1,76 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Each task has a shadow stack that starts at a token. A call leaves its frame there, and IRET
+-- takes it back. SDM 3A 10.3, APM 2 12.3.2.
+use X86.Base.Bits
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Delivery.TaskState.{TaskField, Tss-afterFields, Tss-slotOf}
+use X86.Delivery.Tss
+use X86.Init.{
+  Bool, Option, addBits, addNat, eqBits, eqNat, false, modNat, none, some, true, !◌, if◌then◌else◌,
+  ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌+◌, ◌==◌, ◌||◌,
+}
+use X86.Sem.ControlFlow.{mayNarrow, setSsp, setTracker}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, commit, maybe, par, pure, raiseIf, regs, when, ◌>>=◌, ◌>>◌}
+use X86.Sem.ShadowFrame
+use X86.Sem.ShadowFrame.{
+  ShadowFrame, claimShadow, freeToken, hadShadow, leavesUser, pushShadowFrame,
+}
+use X86.State.Cet.{Tracker}
+use X86.State.Control.{SystemFlags-ofBits}
+use X86.State.Interrupt.{ControlFault, Exception}
+use X86.State.Mode.{Regs-inUserMode, Regs-shadowActive, Regs-sspTooHigh}
+use X86.State.Regs.{Regs, Seg}
+use X86.State.Segment.{Tss, ring3}
+use X86.Std.List
+use X86.Std.Option
+
+unfoldable pub Tss-resumesInUserMode : (t : Tss) → Sem Bool
+Tss-resumesInUserMode t = do
+  (rflags, cs) ←
+      par (Tss.read t (Tss-slotOf t TaskField.flags))
+        (Tss.readSelector t (Tss-slotOf t (TaskField.selector Seg.cs)))
+  pure ((SystemFlags-ofBits rflags).vm || cs.rpl == ring3)
+
+-- IRET frees the stack while the old address space is loaded. A return from the kernel to user
+-- code finds no frame.
+unfoldable pub Tss-unwindShadow : (new : Tss) → Sem (Option ShadowFrame)
+Tss-unwindShadow new = do
+  r ← regs
+  if ! Regs-inUserMode r && (← Tss-resumesInUserMode new)
+      then do freeToken r r.ssp; pure none
+      else do
+        frame ← ShadowFrame.read
+        freeToken r (← mayNarrow (r.ssp + 24 # 64))
+        pure (some frame)
+
+-- A call from user code to the kernel leaves no frame.
+unfoldable pub Tss-leavesFrame : Option Regs → Sem Bool
+Tss-leavesFrame none = pure false
+Tss-leavesFrame (some old) = do pure ((← hadShadow old) && ! (← leavesUser old))
+
+-- The address of the token follows the slot with the trap bit.
+unfoldable pub Tss-claimShadowStack : (new : Tss) (caller : Option Regs) → Sem Unit
+Tss-claimShadowStack new caller = do
+  when (Regs-shadowActive (← regs)) do
+    framed ← Tss-leavesFrame caller
+    claimShadow (← Tss.read new (Tss-afterFields new + 1)) framed Choice.taskTokenBlockChecked
+        (Tss.invalidTss new)
+    maybe commit
+    when framed (Sem.forM (λ x. pushShadowFrame x (0 # 48) true) (List.ofOption caller))
+  setTracker Tracker.waiting
+
+unfoldable pub Tss-restoreShadow : (frame : Option ShadowFrame) → Sem Unit
+Tss-restoreShadow frame = do
+  r ← regs
+  raiseIf (! Option.all (λ x. ShadowFrame.returnsTo x r (0 # 48)) frame)
+      (Exception.controlProtection ControlFault.farReturn)
+  when (Regs-shadowActive r) do
+    let ssp =
+        Option.getD (Option.map (λ x. x.ssp) frame) (← mayNarrow (Table.get r.cet.plSsp ring3))
+    setSsp ssp
+    raiseIf (Bits.toNat ssp % 4 != 0 || Regs-sspTooHigh (← regs))
+        (Exception.controlProtection ControlFault.farReturn)

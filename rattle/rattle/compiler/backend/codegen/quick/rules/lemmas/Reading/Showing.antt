@@ -1,0 +1,430 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is known lasts while the code writes elsewhere.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State, word
+from Rattle.flat_ir.specs.Program use op_at
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_ir.types use Kind
+from Rattle.flat_rules.specs.Lemmas.Reading.Keeping use
+    AreUntouched, IsLike, Stays, found_again, held_again, word_stays
+from Rattle.flat_rules.specs.Lemmas.Reading.Lasting use
+    IsLentFrom, aside_is_own, has_if_spared, in_block, in_caller, in_room, in_shadow, in_temporary,
+    lasting_is_own, lent_from, room_has
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use IsReady
+from Rattle.flat_rules.specs.Lemmas.Reading.Objects use
+    Has, clear_is_own, has_byte_of, is_named, kept_is_aside, kept_later, new_is_apart, new_is_clear,
+    reached_has, real_is_shown, room_address, share_nothing, shown_is_low
+from Rattle.flat_rules.specs.Lemmas.Shadow use hidden_is_high
+pub from Rattle.flat_rules.specs.Reading.Avoiding use Avoids, IsSpared, IsUnhidden
+from Rattle.flat_rules.specs.Reading.Data use
+    Datum, Holds, IsEarlier, IsUnder, MayGet, Points, Regs, blank, memory, scalar, vector, words
+from Rattle.flat_rules.specs.Reading.Known use
+    HasLocals, IsKept, IsLasting, IsNoLater, Run, reader_of, size_of, start_of, stored, this, uses
+from Rattle.flat_rules.specs.Reading.Moving use
+    Allowed, Changes, IsNew, Made, behind, mark_at, nothing
+from Rattle.o3_interface.specs.Frame use is_spill
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Runtime.Routines use taken_is_shown
+from Rattle.o3_tracking.specs.Activation use Activation, Agrees, IsLaidOut, IsOwn, Stands, setting
+from Rattle.o3_tracking.specs.Known use Known, without
+from Rattle.o3_tracking.specs.Reading.Reader use Shows
+from Rattle.o3_tracking.specs.Shared.Loans use Loan
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_outside_mir
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use Slots, grows_reflexive
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use Block
+from RattleTables.Proofs.View use same_view
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Only bytes that MIR and the callers don't see have changed.
+agrees_beside :
+    (call : Activation) {slots : Slots} {now : MirState} {any_bytes : Bytes} (bytes new : Bytes)
+    → IsWellFormed (setting call) now.memory any_bytes
+    → IsLaidOut call slots now
+    → Agrees call now bytes
+    → AreBytes new
+    → ((address : ℕ)
+        → (address < 2 ^ 47) × (is_spill call.frame address ≡ false)
+        → (new address ≡ bytes address) ⊎ IsOwn call now address)
+    → Agrees call now new
+agrees_beside call {now} bytes new valid laid_out agrees are_bytes changes =
+    let same : (address : ℕ)
+        → (address < 2 ^ 47) × (is_spill call.frame address ≡ false)
+        → ¬ (IsOwn call now address)
+        → new address ≡ bytes address =
+      λ address seen differs. elim (changes address seen) [
+        | inl kept ↦ kept
+        | inr own ↦ absurd (differs own)
+      ] in
+    let outside = λ (address : ℕ) (is_out : is_outside_mir (setting call) address ≡ true).
+      let apart = valid.image_is_apart address is_out in
+      same address
+        (omega only (valid.is_mapped address (grind_qf only is_out)).1, grind_qf only apart)
+        λ own. grind_qf only (apart, own.is_hidden) in
+    record {
+      agree = λ id block address found has.
+          let taken = any_at (has_byte address) now.memory id block found has in
+          subst⁻¹ (Stands call now (block.contents address))
+            (same address (omega only (valid.is_mapped address (grind_qf only taken)).1,
+                taken_is_shown call laid_out address taken)
+              λ own. grind_qf only (own.is_hidden, taken))
+            (agrees.agree id block address found has);
+      keeps_callers = λ address above is_callers.
+          same address (omega only (valid.is_mapped address (grind_qf only is_callers)).1,
+              grind_qf only (above, call.is_below))
+            (λ own. elim own.is_ours [
+              | inl below ↦ omega only (below, above)
+              | inr lent ↦ grind_qf only (lent, is_callers)
+            ])
+          ∙ agrees.keeps_callers address above is_callers;
+      are_bytes = are_bytes;
+      has_image = λ address n found.
+          outside address (grind_qf only found) ∙ agrees.has_image address n found;
+      has_tables = λ address inside fixed.
+          outside address (grind_qf only inside) ∙ agrees.has_tables address inside fixed;
+    }
+
+mod _ (it : Run) where
+  -- ## One value
+
+  pub spared_by_behind : (mark : Option ℕ) (start size address : ℕ)
+      → (address < start) ⊎ (start + size ≤ address)
+      → IsSpared it (behind it mark start size) address
+  spared_by_behind _ _ _ _ outside = (λ _ inside. grind_qf only (outside, inside),
+      λ _ _ (_, inside) _ same. grind_qf only (outside, inside, same))
+
+  -- No new object is here.
+  abbrev pub IsOld : Made → (bound address : ℕ) → Type 0
+  IsOld made bound address = (object : ℕ) → IsNew it made bound object → ¬ (Has it object address)
+
+  pub none_is_new : (made : Made) (address : ℕ) → IsOld made 0 address
+  none_is_new _ _ _ new _ = omega only new.0
+
+  pub is_early : (place : Datum) (size at bound : ℕ)
+      → uses it (stored place) size at ⊎ (place ≡ memory at)
+      → IsEarlier place size bound
+      → at < bound
+  is_early (scalar _ _) _ _ _ (inl same) early = rw same early
+  is_early (vector _) _ _ _ (inl same) early = rw same early
+  is_early (words _) _ _ _ (inl (index, inside, same)) early = rw same (early index inside)
+  is_early (memory _) _ _ _ (inl never) _ = absurd never
+  is_early blank _ _ _ (inl never) _ = absurd never
+  is_early _ _ _ _ (inr same) early = rw same at early
+
+  pub frame_stays : (old new : State) (pointer : ℕ) (own : Word)
+      → (op_at it.program pointer).kind ≡ Kind.Frame
+      → new.base ≡ old.base
+      → word it.program it.placement old pointer ≡ some own
+      → word it.program it.placement new pointer ≡ some own
+  frame_stays _ _ _ _ kind bases found = rw (kind, bases) (rw kind at found)
+
+  mod _ {made : Made} {allowed : Allowed} {old new : Regs} {bytes after : Bytes}
+      (changes : Changes it made allowed old bytes new after) (now : MirState) where
+    pub alike : IsLike it now now old new
+    alike = record {
+      memory = grows_reflexive;
+      tables = same_view now.tables.view;
+      hiding = λ _ _ hides. rw changes.same.1 hides;
+      bases = (changes.has_base, changes.same.0 ∙ changes.has_base);
+    }
+
+    pub early_stays : (index : ℕ) → index < made.position → Stays it old.state new.state index
+    early_stays index early _ found = changes.values index early ∙ found
+
+    pub points_again : (pointer : ℕ) (mark : Option ℕ) (address : ℕ)
+        → pointer < made.position
+        → Points
+            (this it)
+            it.program it.placement now old bytes
+            (word it.program it.placement old.state pointer)
+            mark address
+        → Points
+            (this it)
+            it.program it.placement now new after
+            (word it.program it.placement new.state pointer)
+            mark address
+    points_again pointer _ _ early (own, found, reads, marks) = (own,
+        word_stays it old.state new.state pointer changes.same.0 (early_stays pointer early) own
+          found,
+        reads, marks)
+
+    abbrev pub AreSafe : (address size : ℕ) → Type 0
+    AreSafe address size =
+        (i : ℕ)
+        → i < size
+        → IsSpared it allowed (address + i) × IsOld made allowed.objects (address + i)
+
+    untouched : (address size : ℕ) (mark : Option ℕ)
+        → AreSafe address size
+        → (address + size < 2 ^ 47
+            → (i : ℕ) → i < size
+            → is_spill it.call.frame (address + i) ≡ false)
+        → AreUntouched it alike bytes after address size mark
+    untouched address size _ safe seen = record {
+      shared = λ is_low i inside. elim (changes.memory (address + i) (seen is_low i inside)) [
+        | inl same ↦ same
+        | inr (inl may) ↦ absurd ((safe i inside).0.0 (omega only (is_low, inside)) may)
+        | inr (inr (object, is_new, has)) ↦ absurd ((safe i inside).1 object is_new has)
+      ];
+      hidden = λ object _ reached i inside.
+          elim (changes.hidden object (address - start_of it object + i)) [
+            | inl same ↦ same
+            | inr (inl may) ↦
+                absurd (
+                  (safe i inside).0.1 object _ may reached.is_hidden (omega only reached.is_inside))
+            | inr (inr is_new) ↦ absurd (
+                (safe i inside).1 object is_new
+                  (reached_has it object address size i reached inside))
+          ];
+    }
+
+    pub under_again : (mark : Option ℕ) (address size : ℕ) (image : Mir.Bytes)
+        → AreSafe address size
+        → IsUnder (this it) it.program it.placement now old bytes mark address size image
+        → IsUnder (this it) it.program it.placement now new after mark address size image
+    under_again mark address size image safe under =
+        let May = MayGet (this it) it.program it.placement now old bytes in
+        found_again it alike bytes after address size May May image mark (λ may _. may)
+          (elim under [
+            | inl (may, _) ↦
+                untouched address size mark safe λ _ i inside. grind_qf only (may i inside).0
+            | inr (object, _, hidden) ↦ untouched address size mark safe λ is_low _ _. absurd (
+                omega only (is_low, hidden.reaches.is_inside,
+                  hidden_is_high it.placement old.state.base object hidden.reaches.is_hidden))
+          ])
+          under
+
+    pub holds_again : (place : Datum) (address size : ℕ) (image : Mir.Bytes)
+        → IsEarlier place size made.position
+        → ((pointer : ℕ) → place ≡ memory pointer → AreSafe address size)
+        → Holds (this it) it.program it.placement now old bytes place address size image
+        → Holds (this it) it.program it.placement now new after place address size image
+    holds_again (memory pointer) address size image early safe (mark, points, under) = (mark,
+        points_again pointer mark address early points,
+        under_again mark address size image (safe pointer refl) under)
+    holds_again (scalar form at) address size image early _ holds =
+        let May = MayGet (this it) it.program it.placement now old bytes in
+        held_again it alike bytes after address size May May image (scalar form at)
+          (λ _ same. rw same (early_stays at early)) (λ _ never. absurd (cc only never)) holds
+    holds_again (vector at) address size image early _ holds =
+        let May = MayGet (this it) it.program it.placement now old bytes in
+        held_again it alike bytes after address size May May image (vector at)
+          (λ _ same. rw same (early_stays at early)) (λ _ never. absurd (cc only never)) holds
+    holds_again (words at) address size image early _ holds =
+        let May = MayGet (this it) it.program it.placement now old bytes in
+        held_again it alike bytes after address size May May image (words at)
+          (λ _ (index, inside, same). rw same (early_stays (at index) (early index inside)))
+          (λ _ never. absurd (cc only never)) holds
+    holds_again blank _ _ _ _ _ holds = holds
+
+  -- ## All that is known
+
+  pub avoids_all : (known : Known) (allowed : Allowed)
+      → ((variable : ℕ) → ¬ (allowed.Variable variable))
+        × ((address : ℕ) → IsSpared it allowed address)
+      → Avoids it known allowed known.locals
+  avoids_all _ _ (variables, spared) = record {
+    are_known = λ _ _ found. found;
+    variables = λ _ _ at _ _. variables at;
+    rooms = λ _ _ _ address _ _. spared address;
+    lent = λ _ _ _ _ _. spared _;
+    slots = λ _ _ address _ _. (spared address).1;
+  }
+
+  pub avoids_none :
+      (known : Known) (lost : Local) → Avoids it known nothing (without known lost).locals
+  avoids_none _ lost = record {
+    are_known = λ local _ found.
+        by_test (eqb local lost) (λ same. absurd (cc only (rw same at found)))
+          λ other. rw other at found;
+    variables = λ _ _ _ _ _ never. never;
+    rooms = λ _ _ _ _ _ _. (λ _ never. never, λ _ _ never. absurd never);
+    lent = λ _ _ _ _ _. (λ _ never. never, λ _ _ never. absurd never);
+    slots = λ _ _ _ _ _ _ _ never. absurd never;
+  }
+
+  mod _ {made : Made} {known : Known} {now : MirState} (ready : IsReady it made known now) where
+    pub kept_is_old : (bound object address : ℕ)
+        → IsKept it (mark_at made) object
+        → Has it object address
+        → IsOld made bound address
+    kept_is_old bound object address kept has other is_new also =
+        elim (new_is_apart it bound object other ready.is_within kept is_new) [
+          | inl apart ↦ share_nothing it ready.well_formed object other address apart has also
+          | inr apart ↦ share_nothing it ready.well_formed other object address apart also has
+        ]
+
+    pub lasting_is_old : (bound object address : ℕ)
+        → IsLasting it object × (object < made.objects)
+        → Has it object address
+        → IsOld made bound address
+    lasting_is_old bound object address (lasts, early) =
+        kept_is_old bound object address (record { is_early = early; how = inl lasts })
+
+    pub new_is_own : (bound object address : ℕ)
+        → IsNew it made bound object
+        → Has it object address
+        → address < 2 ^ 63
+        → IsOwn (this it) now address
+    new_is_own bound object address is_new has is_low =
+        clear_is_own it ready.well_formed ready.is_settled object address
+          (new_is_clear it ready.well_formed ready.is_settled bound object ready.is_within is_new)
+          has (real_is_shown it object address has is_low)
+
+    pub lent_is_old : (loan : Loan) (bound address : ℕ)
+        → IsNoLater it (it.made_before loan.local) (mark_at made)
+        → IsLentFrom it known now loan address
+        → (address < 2 ^ 47 → is_spill it.call.frame address ≡ false) × IsOld made bound address
+    lent_is_old _ bound address _ (in_block _ (taken, _)) =
+        (λ _. taken_is_shown (this it) ready.is_settled.steady.is_laid_out address taken,
+          λ object is_new has.
+            let low = (ready.well_formed.is_mapped address (grind_qf only taken)).1 in
+            grind_qf only
+              (taken, (new_is_own bound object address is_new has (omega only low)).is_hidden))
+    lent_is_old _ bound address _ (in_shadow id part (_, is_slot) (high, inside)) =
+        (λ low. absurd (omega only (low, high)),
+          λ object is_new.
+            new_is_clear it ready.well_formed ready.is_settled bound object ready.is_within is_new
+              id part address is_slot inside)
+    lent_is_old _ _ address _ (in_caller above (hidden, _)) =
+        (λ _. grind_qf only (above, it.call.is_below),
+          λ object _ has.
+            let low = (ready.well_formed.is_mapped address (grind_qf only hidden)).1 in
+            omega only (above, it.call.is_below, it.call.is_placed.is_inside,
+              shown_is_low it ready.well_formed object address has
+                (real_is_shown it object address has (omega only low))))
+    lent_is_old _ bound address before (in_temporary object (kept, _) has) =
+        (λ low.
+            (aside_is_own it ready.well_formed ready.is_settled object address
+              (kept_is_aside it object kept) has (omega only low)).is_seen,
+          kept_is_old bound object address (kept_later it object before kept) has)
+    lent_is_old _ bound address _ (in_room object lender (_, owned, lasts) has) =
+        (λ low.
+            (lasting_is_own it ready.well_formed ready.is_settled object address lasts has
+              (omega only low)).is_seen,
+          lasting_is_old bound object address (lasts, ready.is_within.rooms object lender owned)
+            has)
+
+    mod _ {allowed : Allowed} {old new : Regs} {bytes after : Bytes}
+        (changes : Changes it made allowed old bytes new after) where
+      pub agrees_after_moves :
+          ((address : ℕ) → address < 2 ^ 47 → allowed.Address address → IsOwn (this it) now address)
+          → Agrees (this it) now bytes
+          → Agrees (this it) now after
+      agrees_after_moves own agrees =
+          agrees_beside (this it) bytes after ready.well_formed ready.is_settled.steady.is_laid_out
+            agrees (changes.are_bytes agrees.are_bytes)
+            λ address (low, seen). elim (changes.memory address seen) [
+              | inl same ↦ inl same
+              | inr (inl may) ↦ inr (own address low may)
+              | inr (inr (object, is_new, has)) ↦
+                  inr (new_is_own _ object address is_new has (omega only low))
+            ]
+
+      -- The code may have written to slots that aren't among these.
+      pub has_with_slots : (locals : Locals) (slots : Slots)
+          → ((id : BlockId) (part : Block) → slots id ≡ some part → known.slots id ≡ some part)
+          → Avoids it (record known { slots = slots }) allowed locals
+          → HasLocals it (record known { slots = slots }) now old bytes
+          → HasLocals it (record known { locals = locals; slots = slots }) now new after
+      has_with_slots locals slots among avoids has =
+          let valid = ready.well_formed in
+          let settled = ready.is_settled in
+          let listed =
+            λ (loan : Loan) (is_in : IsIn loan known.loans). rw settled.steady.has_loans at is_in in
+          has_if_spared it (record known { slots = slots }) (alike changes now) bytes after locals
+            (record {
+              are_known = avoids.are_known;
+              variables = λ local value _ at (found, is_home) used.
+                  let is_used : uses it (it.home local) (size_of it local) at = rw is_home used in
+                  elim (changes.variables at (ready.is_within.variables local at is_used)) [
+                    | inl same ↦ same
+                    | inr may ↦ absurd (avoids.variables local value at found is_used may)
+                  ];
+              rooms = λ local value pointer is_room.
+                  let room = settled.rest.is_placed.rooms local pointer is_room.1 in
+                  let object = (op_at it.program pointer).c in
+                  (λ own.
+                      frame_stays old.state new.state pointer own room.is_frame.0 changes.same.0,
+                    λ mark address points.
+                      let same =
+                        room_address it valid local pointer now old bytes mark address room
+                          has.has_base points in
+                      let inside : (i : ℕ) → i < size_of it local → Has it object (address + i) =
+                        λ i early.
+                          rw same (room_has it valid settled local pointer i is_room.1 early) in
+                      untouched changes now address _ mark
+                        (λ i early. (avoids.rooms local value pointer _ is_room (inside i early),
+                          lasting_is_old _ object _
+                            (room.lasts, ready.is_within.rooms object local room.is_owned)
+                            (inside i early)))
+                        λ low i early.
+                          (lasting_is_own it valid settled object _ room.lasts (inside i early)
+                            (omega only (low, early))).is_seen);
+              values = λ loan place at (is_in, is_home) used. early_stays changes now at (
+                  is_early place _ at _ used
+                    (ready.is_within.loans loan place (listed loan is_in) is_home).0);
+              lent = λ loan pointer mark is_lent.
+                  let old_place = λ (i : ℕ) (early : i < size_of it loan.local).
+                    lent_is_old loan allowed.objects _
+                      (ready.is_within.loans loan _ (listed loan is_lent.0) is_lent.1).1
+                      (lent_from it known now loan pointer i settled is_lent early) in
+                  untouched changes now _ _ mark
+                    (λ i early. (avoids.lent loan pointer i is_lent early, (old_place i early).1))
+                    λ low i early. (old_place i early).0 (omega only (low, early));
+              pins =
+                  λ value is_pin. early_stays changes now value (ready.is_within.pins value is_pin);
+              hiding = changes.same.1;
+              hidden = λ id object i part (is_slot, hides) early.
+                  let (is_hidden, starts, _) = has.hidden id part object is_slot hides in
+                  let address = part.addresses.start + i in
+                  let inside : in_range part.addresses address ≡ true = grind_qf only early in
+                  elim (changes.hidden object i) [
+                    | inl same ↦ same
+                    | inr (inl may) ↦ absurd (
+                        avoids.slots id part address is_slot inside object i may is_hidden
+                          (rw (starts, has.has_base)))
+                    | inr (inr is_new) ↦
+                        absurd
+                          let was_slot = among id part is_slot in
+                            let same =
+                              is_named it _ object (sym (has.hidden_fit id part is_slot) ∙ hides) in
+                            new_is_clear it valid settled _ object ready.is_within is_new id part
+                              address was_slot inside
+                              (has_byte_of it part.addresses object address
+                                (rw (← same.0) (settled.rest.slots_are_open id part was_slot).2)
+                                inside)
+                  ];
+            })
+            has
+
+      pub has_after_moves : (locals : Locals)
+          → Avoids it known allowed locals
+          → HasLocals it known now old bytes
+          → HasLocals it (record known { locals = locals }) now new after
+      has_after_moves locals = has_with_slots locals known.slots λ _ _ found. found
+
+      pub shows_after_moves :
+          Avoids it known allowed known.locals
+          → ((address : ℕ)
+              → address < 2 ^ 47
+              → allowed.Address address
+              → IsOwn (this it) now address)
+          → Shows (reader_of it) known now old bytes
+          → Shows (reader_of it) known now new after
+      shows_after_moves avoids own (agrees, has) =
+          (agrees_after_moves own agrees, has_after_moves known.locals avoids has)

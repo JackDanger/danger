@@ -1,0 +1,133 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pieces that a text and a buffer's entries stand for.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.base.specs.Text use Text
+from Rattle.core.specs.Text.Char use is_ascii_digit
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
+from Rattle.syntax.specs.Input use Input, drop_bytes, from_source, prepend, spelling, take_bytes
+from Rattle.syntax.specs.Internal.Roles use is_literal, is_literal_text, is_word_text
+from Rattle.syntax.specs.Lookahead use same_kind
+from Rattle.syntax.specs.Positions use starts_char
+from Rattle.syntax.types use
+    CloseFragment, End, Number, OpenBlockLike, OpenExpression, OpenPath, OpenPattern, OpenType,
+    SlashStar, Unknown, input-Entry as Entry, token-TokenKind as TokenKind,
+    tokens-Bracket as Bracket, tokens-Facts as Facts, tokens-Kind as Kind
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLemmas.Lists use get_or_zero
+from RattleLemmas.Tests use if◌then◌else◌, ◌==◌
+from native.Bool use leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- A token's kind in the grammar. A bracket that it doesn't see is a space in the source.
+unfoldable pub seen_as : Kind → Bracket → Option TokenKind
+seen_as (Kind.Plain kind) _ = Some kind
+seen_as _ Bracket.Unseen = None
+seen_as Kind.Close _ = Some CloseFragment
+seen_as (Kind.Open _) Bracket.BlockLike = Some OpenBlockLike
+seen_as (Kind.Open _) Bracket.Expression = Some OpenExpression
+seen_as (Kind.Open _) Bracket.Path = Some OpenPath
+seen_as (Kind.Open _) Bracket.Pattern = Some OpenPattern
+seen_as (Kind.Open _) Bracket.«Type» = Some OpenType
+
+abbrev pub seen : Option Facts → Option TokenKind
+seen None = None
+seen (Some facts) = seen_as facts.kind facts.bracket
+
+-- A macro can take this token, which starts with this byte.
+abbrev pub is_taken : TokenKind → (first : ℕ) → Bool
+is_taken kind first =
+    not (same_kind kind End || same_kind kind Unknown || same_kind kind SlashStar)
+    || first == b'$'
+    || first == b'~'
+
+-- What the views need of a token's text.
+unfoldable pub is_spelling : Option TokenKind → Text → Bool
+is_spelling None text = true
+is_spelling (Some kind) text =
+    is_word_text text
+    && (not (is_literal kind) || is_literal_text text)
+    && (not (same_kind kind Number) || is_ascii_digit (get_or_zero text 0))
+    && not (same_kind kind End)
+
+unfoldable pub is_spelled : Input → Bool
+is_spelled [] = true
+is_spelled (piece ∷ later) = is_spelling piece.kind (spelling piece) && is_spelled later
+
+-- In the buffer, the first entry starts at `start`, and the text at `position`.
+unfoldable pub lay : (start : ℕ) → List Entry → (position : ℕ) → Text → Input
+lay start [] position text = from_source text
+lay start (entry ∷ later) position text =
+    let len = entry.end - position in
+    if leb entry.end position then lay entry.end later position text
+    else if ltb (length text) len then from_source text
+    else prepend (if start == position then seen entry.token else None) (take len text)
+        (lay entry.end later entry.end (drop len text))
+
+unfoldable pub are_sorted : (start : ℕ) → List Entry → Bool
+are_sorted start [] = true
+are_sorted start (entry ∷ later) = leb start entry.end && are_sorted entry.end later
+
+-- No entry ends inside a character of the text.
+unfoldable pub are_cut : List Entry → (offset : ℕ) → Text → Bool
+are_cut [] offset text = true
+are_cut (entry ∷ later) offset text =
+    (leb entry.end offset || starts_char (get_or_zero text (entry.end - offset)))
+    && are_cut later offset text
+
+-- The invariant of an `Input`.
+unfoldable pub is_laid : List Entry → (offset : ℕ) → Text → Bool
+is_laid entries offset text =
+    are_sorted 0 entries
+    && are_cut entries offset text
+    && is_spelled (lay 0 entries offset text)
+    && leb (offset + length text) 0xffff_ffff_ffff_ffff
+
+abbrev pub no_entry : Entry
+no_entry = record { token = None; end = 0 }
+
+unfoldable pub entry_at : List Entry → ℕ → Entry
+entry_at entries index = get_or entries index no_entry
+
+abbrev pub start_at : (start : ℕ) → List Entry → (index : ℕ) → ℕ
+start_at start entries index = if index == 0 then start else (entry_at entries (index - 1)).end
+
+-- This entry has the position, or else none has.
+abbrev pub IsIndexOf : List Entry → (position index : ℕ) → Type 0
+IsIndexOf entries position index =
+    (index ≤ length entries)
+    × (start_at 0 entries index ≤ position)
+    × (index < length entries → position < (entry_at entries index).end)
+
+unfoldable pub end_of : (start : ℕ) → List Entry → ℕ
+end_of start [] = start
+end_of start (entry ∷ later) = end_of entry.end later
+
+abbrev pub IsBuffer : List Entry → Text → Type 0
+IsBuffer entries text = (is_laid entries 0 text ≡ true) × (end_of 0 entries ≡ length text)
+
+abbrev pub part_of : Input → (start len : ℕ) → Input
+part_of input start len = take_bytes len (drop_bytes start input)
+
+abbrev pub text_between : Text → (start end : ℕ) → Text
+text_between text start end = take (end - start) (drop start text)
+
+-- What follows `start` in the whole is a piece of this kind, and then what follows `end`.
+abbrev pub IsPieceAt : (whole : Input) → Text → Option TokenKind → (start end : ℕ) → Type 0
+IsPieceAt whole text kind start end =
+    (start < end)
+    × (end ≤ length text)
+    × (drop_bytes start whole ≡ prepend kind (text_between text start end) (drop_bytes end whole))
+
+-- Counting brackets through a text can't overflow.
+abbrev pub CanClose : (depth : ℕ) → Text → Type 0
+CanClose depth text = (0 < depth) × (depth + length text ≤ MAX_FILE_BYTES)
+
+abbrev pub IsClosing : (depth : ℕ) → Text → Result ℕ ℕ → Type 0
+IsClosing depth text (Ok len) = len ≤ length text
+IsClosing depth text (Err left) = (0 < left) × (left ≤ depth + length text)

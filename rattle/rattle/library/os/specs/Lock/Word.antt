@@ -1,0 +1,260 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a lock's word means, and its functions' rows.
+--
+-- Each holder promises a wake-up on a futex of its own, paid for by a credit that it draws itself. Only
+-- the claimer sleeps, and only on the holder that it saw. Once it demands the word, that holder is its last.
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from Rattle.os.specs.Lock.Promising use fdue, fowes, fpromised, fwhen, level_or_zero, owing
+from Rattle.os.specs.Lock.Statuses use
+    Carried, Status, Writes, demanded, fstatuses, handed, is_mark, is_open, status_number,
+    status_value
+from RattleAssertions.Shares use half, whole
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleMachine.History use View
+from RattleOwnership.Atom use has_credit, has_heard, is_never_woken
+from RattleOwnership.Formula use
+    Formula, Row, falive, fatom, fatomic, feither, fincluded, ftrue, fvariable, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms use ffalse
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, nil, number, pair
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use
+    a_usize, bool_of, bool_type, int_type, raw_pointer_type, unit_type, usize_type
+from RattleOwnership.Word use fseen
+from RattleTriples.Fold use Fold
+from RattleTriples.Obligations use Futex, News, Obligation, Tells, is_kept
+from RattleTriples.State.Book use obligation
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none
+from std.Path use ◌≡◌
+
+pub record Word : Type 0 where
+  pub pointer : Pointer
+  pub level : Option ℕ
+  pub lifetime : Lifetime
+  pub start : View
+  -- Ghost names.
+  pub holder : ℕ
+  pub claimer : ℕ
+
+-- One thread's turn with the word.
+pub record Turn : Type 0 where
+  pub promised : ℕ
+  pub credit : ℕ
+  pub place : ℕ
+  -- This says what it has pledged.
+  pub ticket : ℕ
+
+pub data Holder : Type 0 where
+  nobody : Holder
+  live : Turn → Holder
+  -- A guard was leaked before this sharing began.
+  leaked : (credits : ℕ) → Holder
+
+-- What the claimer last wrote, and who had the word then. No holder's place is above the bound.
+pub record Claimer : Type 0 where
+  pub bound : ℕ
+  pub mark : Status
+  pub watched : Holder
+
+abbrev pub futex_of : Word → (credits place : ℕ) → Futex
+futex_of w credits place = record {
+  address = w.pointer.address;
+  level = level_or_zero w.level;
+  credits = credits;
+  place = place;
+  sole = none;
+}
+
+abbrev pub turn_debt : Word → Turn → Obligation
+turn_debt w d = obligation d.promised (futex_of w (suc d.credit) d.place)
+
+abbrev pub holder_futex : Word → Holder → Futex
+holder_futex w (live d) = (turn_debt w d).futex
+holder_futex w (leaked credits) = futex_of w credits 0
+holder_futex w nobody = futex_of w 0 0
+
+abbrev pub holder_model : Holder → Model
+holder_model nobody = pair (number 0) nil
+holder_model (live d) =
+    pair (number 1)
+      (pair (pair (number d.promised) (number d.credit)) (pair (number d.place) (number d.ticket)))
+holder_model (leaked credits) = pair (number 2) (number credits)
+
+abbrev pub claimer_model : Claimer → Model
+claimer_model c =
+    pair (pair (number c.bound) (number (status_number c.mark))) (holder_model c.watched)
+
+-- No mark has been written from that access on.
+abbrev pub UnmarkedSince : (access : ℕ) → Writes → Type 0
+UnmarkedSince _ [] = ⊥
+UnmarkedSince access (write ∷ older) =
+    (false ≡ is_mark write.0) × ((write.1 ≡ access) ⊎ UnmarkedSince access older)
+
+-- What a word guards, and what its holder leaves with it.
+pub record Terms {𝓁} : Type (𝓁 + 1) where
+  pub guarded : Formula {𝓁}
+  pub pledge : (place ticket : ℕ) → Formula {𝓁}
+
+mod _ {𝓁} ⦃D : Declarations⦄ (w : Word) (T : Terms {𝓁}) where
+  abbrev pub fholder : Holder → Formula {𝓁}
+  fholder h = fvariable w.holder (half whole) (holder_model h)
+
+  abbrev pub fclaimer : Claimer → Formula {𝓁}
+  fclaimer c = fvariable w.claimer (half whole) (claimer_model c)
+
+  abbrev pub fstanding : Turn → (is_awaited : Bool) → Formula {𝓁}
+  fstanding d is_awaited =
+      fpromised w.level (turn_debt w d) is_awaited
+      ⋆ cond is_awaited ftrue (fatom (has_credit d.credit))
+
+  -- A holder's promise is awaited exactly while a waiting claimer's mark is there.
+  abbrev pub fleft_by : Holder → Claimer → Status → Formula {𝓁}
+  fleft_by nobody _ t = fgiven (true ≡ is_open t) (fholder nobody ⋆ T.guarded)
+  fleft_by (live d) c t =
+      fsome
+        ((is_awaited : Bool) × (false ≡ is_open t)
+          × d.place ≤ c.bound
+          × (true ≡ is_awaited → (true ≡ is_mark t) × (true ≡ is_mark c.mark))
+          × (true ≡ is_mark t → true ≡ is_mark c.mark → true ≡ is_awaited))
+        λ z. fstanding d z.0 ⋆ T.pledge d.place d.ticket
+  fleft_by (leaked credits) _ t =
+      fgiven (false ≡ is_open t)
+        (fwhen w.level (fatom (is_never_woken (level_or_zero w.level) credits)))
+
+  -- The claimer's mark is still there, or the holder that it saw is bound to wake it.
+  abbrev pub fwatching : Holder → Claimer → Status → (access : ℕ) → Writes → Formula {𝓁}
+  fwatching h c t access older =
+      feither (ftruth (true ≡ is_mark c.mark → (h ≡ c.watched) × (t ≡ c.mark))) (
+        fsome
+          ((d : Turn) × (since : ℕ) × (live d ≡ c.watched)
+            × UnmarkedSince since ((t, access) ∷ older)
+            × (demanded ≡ c.mark → handed ≡ t))
+          λ z. fdue w.level (turn_debt w z.0) (eqb z.1))
+
+  abbrev pub fprotocol : Carried {𝓁}
+  fprotocol t access older =
+      fsome (Holder × Claimer)
+        λ (h, c). fholder h ⋆ fclaimer c ⋆ fleft_by h c t ⋆ fwatching h c t access older
+
+  abbrev pub fexact_word : Formula {𝓁}
+  fexact_word = fseen w.start ⋆ fatomic w.lifetime (fstatuses w.pointer w.start fprotocol)
+
+  -- The word is shared for κ or longer. This can be copied.
+  abbrev pub fshared_word : Lifetime → Formula {𝓁}
+  fshared_word κ = fincluded κ w.lifetime ⋆ fexact_word
+
+  -- The right to claim the word.
+  abbrev pub fmay_claim : (bound : ℕ) → Formula {𝓁}
+  fmay_claim bound =
+      fsome (Status × Holder) λ z. fclaimer (record { bound = bound; mark = z.0; watched = z.1 })
+
+  -- Why a claimer that lost to this holder may go round again.
+  abbrev pub fstill_held : News → Holder → Formula {𝓁}
+  fstill_held news (live d) = fwhen w.level (ftruth (¬ (Tells news (is_kept (turn_debt w d)))))
+  fstill_held _ (leaked credits) =
+      fwhen w.level (fatom (is_never_woken (level_or_zero w.level) credits))
+  fstill_held _ nobody = ffalse
+
+  mod _ (me : ℕ) (O : List Obligation) (place ticket : ℕ) where
+    abbrev pub turn_at : (promised credit : ℕ) → Turn
+    turn_at promised credit = record {
+      promised = promised;
+      credit = credit;
+      place = place;
+      ticket = ticket;
+    }
+
+    abbrev pub fready : Formula {𝓁}
+    fready = fowes me O ⋆ T.pledge place ticket
+
+    abbrev pub fwon : Formula {𝓁}
+    fwon = fsome (ℕ × ℕ) λ z.
+        let d = turn_at z.0 z.1 in
+        fowes me (owing w.level (turn_debt w d) O) ⋆ fholder (live d) ⋆ T.guarded
+
+    abbrev pub flost : News → Claimer → (mark : Status) → Formula {𝓁}
+    flost news c mark =
+        fsome
+          ((h : Holder) × (holder_futex w h).place ≤ c.bound × (demanded ≡ c.mark → h ≡ c.watched))
+          λ z.
+            fclaimer (record { bound = c.bound; mark = mark; watched = z.0 })
+            ⋆ fstill_held news z.0
+            ⋆ fready
+
+  -- ---- The rows. Each is for a token τ that κ outlives.
+
+  mod _ (fold : Fold) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token) where
+    abbrev pub word_row :
+        List Concrete → List Value → (result : Concrete) → Formula {𝓁} → (Value → Formula {𝓁}) → Row {𝓁}
+    word_row parameters values result pre post = record {
+      Ghost = Unit {𝓁};
+      claim = λ _. record { thread = me; fold = fold };
+      parameters = raw_pointer_type ∷ parameters;
+      result = result;
+      pre = λ _ arguments.
+          fgiven (ptr w.pointer ∷ values ≡ arguments) (fshared_word κ ⋆ falive τ ⋆ pre);
+      post = λ _ v. fshared_word κ ⋆ falive τ ⋆ post v;
+    }
+
+    -- A thread that barges has the first place. These four never wait, so any fold will do.
+    abbrev pub fbarged : (ticket : ℕ) → Bool → Formula {𝓁}
+    fbarged ticket has_won = cond has_won (fwon me O 0 ticket) (fready me O 0 ticket)
+
+    abbrev pub try_lock_row : (ticket : ℕ) → Row {𝓁}
+    try_lock_row ticket =
+        word_row [] [] bool_type (fready me O 0 ticket) λ v. fbarged ticket (bool_of v)
+
+    abbrev pub barge_row : (tries ticket : ℕ) → Row {𝓁}
+    barge_row tries ticket =
+        word_row [ usize_type ] [ a_usize tries ] bool_type (fready me O 0 ticket)
+          λ v. fbarged ticket (bool_of v)
+
+    abbrev pub stand_by_row : (seat : Pointer) (Seat : Formula {𝓁}) (tries ticket : ℕ) → Row {𝓁}
+    stand_by_row seat Seat tries ticket =
+        word_row [ raw_pointer_type, usize_type ] [ ptr seat, a_usize tries ] bool_type
+          (Seat ⋆ fready me O 0 ticket)
+          λ v. fbarged ticket (bool_of v)
+
+    abbrev pub giving_row : Turn → (P Q : Formula {𝓁}) → Row {𝓁}
+    giving_row d P Q =
+        word_row [] [] unit_type (P ⋆ fholder (live d) ⋆ T.guarded)
+          λ _. Q ⋆ T.pledge d.place d.ticket
+
+    abbrev pub give_row : Turn → Row {𝓁}
+    give_row d = giving_row d (fowes me (owing w.level (turn_debt w d) O)) (fowes me O)
+
+    -- For a guard that is dropped. Its thread goes on owing any promise.
+    abbrev pub abandon_row : Turn → Row {𝓁}
+    abandon_row d = giving_row d ftrue ftrue
+
+    -- The rest need `MayBlock w.level fold` and `InOrder w.level bound O`.
+    abbrev pub fattempted : News → Claimer → (mark : Status) (place ticket : ℕ) → Bool → Formula {𝓁}
+    fattempted news c mark place ticket has_won =
+        cond has_won (fwon me O place ticket ⋆ fmay_claim place)
+          (flost me O place ticket news c mark)
+
+    abbrev pub attempt_row : News → Claimer → (mark : Status) (place ticket : ℕ) → Row {𝓁}
+    attempt_row news c mark place ticket =
+        word_row [ int_type u32 ] [ status_value mark ] bool_type
+          (fatom (has_heard news) ⋆ fclaimer c ⋆ fready me O place ticket)
+          λ v. fattempted news c mark place ticket (bool_of v)
+
+    abbrev pub demand_row : (bound place ticket : ℕ) → Row {𝓁}
+    demand_row bound place ticket =
+        word_row [] [] unit_type (fmay_claim bound ⋆ fready me O place ticket)
+          λ _. fwon me O place ticket ⋆ fmay_claim place
+
+    abbrev pub claim_row : (patience bound place ticket : ℕ) → Row {𝓁}
+    claim_row patience bound place ticket =
+        word_row [ usize_type ] [ a_usize patience ] unit_type
+          (fmay_claim bound ⋆ fready me O place ticket)
+          λ _. fwon me O place ticket ⋆ fmay_claim place

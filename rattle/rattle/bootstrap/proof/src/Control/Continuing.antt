@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each continuation's code follows its tree.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.assembler.specs.Lemmas.Running use run_jump, same_address, take_step
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Running use Goal, the_processor
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, normally, or_fault, returning
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State, arrives
+from RattleInstances.Thread use chooses
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use Body, Ty, loop
+from RattleLanguage.Value use BlockId
+from RattleMachine.Thread use Computation
+from RattleMini.Code use jump_back, jump_size, size_of
+from RattleMini.Commands use jump_over
+from RattleMini.Control use run_statement
+from RattleMiniProof.Activation.Trees use along, at_fault, at_root
+from RattleMiniProof.Control.Claims use IsAt, statement_tree
+from RattleMiniProof.Control.Inside use Inside, ending
+from RattleMiniProof.Control.Position use
+    Continuation, Continues, Leaves, Position, Spans, after_body, at_loop, body_code, goal_from,
+    statement_code, turn_of, with_exit
+from RattleMiniProof.Control.Returning use return_runs
+from RattleMiniProof.Control.Running use jump_over_runs
+from RattleMiniProof.Control.Storage use storage_is_freed
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, At, Heap, Ready
+from RattleMiniProof.Machine.Placed use
+    ends_low, first_of, jumps_back, past, rest_of, size_of-join, unlabeled
+from RattleTrees.Node use choose, fin, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, pure-bind, step-bind
+from RattleTrees.Tree use Tree, pure, ◌>>=◌
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, refl, subst⁻¹, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) where
+  pub function_ending :
+      (origin : State (the_processor (runner_of this.host))) (here : Position this) (position : ℕ)
+      → ((id : BlockId) → here.scope.blocks id ≡ none)
+      → here.scope.frames ≡ this.start.frames
+      → Continues this (goal_from this origin) here position (after_body this)
+  function_ending origin here _ has_none same (returning value) h pc s leaves =
+      by_test (has_type this.context value this.f.result)
+        (λ typed. along (ap (λ b. or_fault (only_if b value)) typed) (
+          subst⁻¹ (λ frames. At this (goal_from this origin) frames (pure value) h pc s) same
+            (return_runs this (goal_from this origin) here.scope value h pc s has_none leaves typed
+              λ _ is_exit. inl is_exit)))
+        λ untyped. along (ap (λ b. or_fault (only_if b value)) untyped) at_fault
+  function_ending _ _ _ _ _ _ _ _ _ _ = at_fault
+
+  -- A loop is its body, and then a jump back.
+  pub record IsLoop (here : Position this) (body : Body) (from position : ℕ) : Type 0 where
+    pub inner :
+        Spans this
+          (with_exit this (position + jump_size) here)
+          (body_code this (with_exit this (position + jump_size) here) body (position + jump_size))
+          from
+          (position + jump_size)
+    pub distance : ℕ
+    pub back : ℕ
+    pub jumps : IsAt this (jump_back distance) back
+    pub lands : from + distance ≡ back + jump_size
+    pub is_last : back + (position + jump_size) ≡ here.end
+
+  pub is_loop : (here : Position this) (body : Body) (from position : ℕ)
+      → Spans this here (statement_code this here (loop body) position) from position
+      → IsLoop here body from position
+  unfolding run_statement
+  is_loop here body from position code =
+      let inner =
+        body_code this (with_exit this (position + jump_size) here) body (position + jump_size) in
+      let distance = size_of inner + jump_size in
+      let sized =
+        (jumps_back {at = unlabeled linked} distance (rest_of code.is_at) (omega only)).0 in
+      let ends : from + size_of inner + (position + jump_size) ≡ here.end =
+        omega only (sized, code.ends, size_of-join inner (jump_back distance)) in
+      record {
+        inner = record { is_at = first_of code.is_at; ends = ends };
+        distance = distance;
+        back = past inner from;
+        jumps = rest_of code.is_at;
+        lands = omega only;
+        is_last = ends;
+      }
+
+mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.host))
+    (here : Position this) (position : ℕ) (rest : Flow → Computation)
+    (continues : Continues this goal here position rest) where
+  pub leave : (flow : Flow) (h : Heap) (pc : ℕ) (s : Core)
+      → Leaves this here position flow h.memory pc s
+      → At this goal here.scope.frames (pure flow >>= rest) h pc s
+  leave flow h pc s leaves = along (pure-bind flow rest) (continues flow h pc s leaves)
+
+  pub continues_past : (distance from : ℕ)
+      → Spans this here (jump_over distance) from (position + distance)
+      → Continues this goal here (position + distance + size_of (jump_over distance)) rest
+  continues_past distance from code (normally locals) h pc s (is_end, ready) =
+      let to = past (jump_over distance) from + distance in
+      record {
+        from = same_address (omega only (is_end, code.ends)) (
+            jump_over_runs distance from to code.is_at refl (omega only (here.is_low, code.ends))
+              (continues (normally locals) h to s (omega only code.ends, ready)).from);
+      }
+  continues_past _ _ _ flow h pc s leaves = continues flow h pc s leaves
+
+  pub continues_before : (earlier : ℕ) (second : Locals → Tree (Op ⊕ Call) Flow)
+      → ((locals : Locals) (h : Heap) (pc : ℕ) (s : Core)
+          → pc + earlier ≡ here.end
+          → Ready this here.scope locals h.memory s
+          → At this goal here.scope.frames (second locals >>= rest) h pc s)
+      → Continues this goal here earlier λ flow. and_then second flow >>= rest
+  continues_before _ _ runs (normally locals) h pc s (is_end, ready) =
+      runs locals h pc s is_end ready
+  continues_before _ _ _ flow h pc s leaves = leave flow h pc s leaves
+
+  pub continues_in_block :
+      Continues this goal
+        (with_exit this position here)
+        position
+        λ flow. pure (after_block flow) >>= rest
+  continues_in_block (normally locals) h pc s leaves = leave (normally locals) h pc s leaves
+  continues_in_block (exiting zero locals) h pc s (target, is_exit, is_end, ready) =
+      let same : position ≡ target = cc only is_exit in
+      leave (normally locals) h pc s (omega only (same, is_end), ready)
+  continues_in_block (exiting (suc count) locals) h pc s leaves =
+      leave (exiting count locals) h pc s leaves
+  continues_in_block (returning value) h pc s leaves = leave (returning value) h pc s leaves
+
+  pub continues_in_storage : (ty : Ty) (it : Inside this here.scope ty)
+      → Continues this goal (record here { scope = it.inner }) position (ending this it rest)
+  continues_in_storage ty it (normally locals) h pc s (is_end, ready) =
+      storage_is_freed this goal here.scope rest locals h pc s ty it (normally locals) ready
+        λ later outside. continues (normally locals) later pc s (is_end, outside)
+  continues_in_storage ty it (exiting count locals) h pc s (target, is_exit, is_end, ready) =
+      storage_is_freed this goal here.scope rest locals h pc s ty it (exiting count locals) ready
+        λ later outside.
+          continues (exiting count locals) later pc s (target, is_exit, is_end, outside)
+  continues_in_storage ty it (returning value) h pc s leaves =
+      storage_is_freed this goal here.scope rest leaves.locals h pc s ty it (returning value)
+        leaves.ready
+        λ later outside. continues (returning value) later pc s (record {
+          source = leaves.source;
+          locals = leaves.locals;
+          code = leaves.code;
+          is_code = leaves.is_code;
+          is_at = leaves.is_at;
+          reads = leaves.reads;
+          ready = outside;
+        })
+
+mod _ {linked : Linked} (this : Activation linked)
+    (origin : State (the_processor (runner_of this.host))) (here : Position this) (position : ℕ)
+    (rest : Flow → Computation)
+    (continues : Continues this (goal_from this origin) here position rest) (body : Body) (from : ℕ)
+    (code : Spans this here (statement_code this here (loop body) position) from position)
+    (after : Continuation this here position rest) where
+  -- MIR takes its silent step, and the code jumps back.
+  goes_round : (locals : Locals) (h : Heap) (pc : ℕ) (s : Core)
+      → pc + (position + jump_size) ≡ here.end
+      → Ready this here.scope locals h.memory s
+      → At this
+          (goal_from this origin)
+          here.scope.frames
+          (again (turn_of this body) (inl locals) >>= rest)
+          h pc s
+  goes_round locals h pc s is_end ready =
+      let tree = statement_tree this (loop body) locals >>= rest in
+      let it = is_loop this here body from position code in
+      let (_, refers) =
+        jumps_back {at = unlabeled linked} it.distance it.jumps (omega only it.lands) in
+      along (step-bind _ rest) (
+        at_root (choose (fin 0) λ _. tree) (
+          take_step _ (chooses (fin 0) (λ _. tree) this.site.callers (0, omega only)) (
+            same_address (omega only (is_end, it.is_last)) (
+              run_jump refers (omega only (it.lands, ends_low code.is_at)) (
+                same_address {other = from} (omega only it.lands) (record {
+                  reaches = λ registers steps instructions shows counts. arrives (
+                      inr (counts,
+                        inl (
+                          at_loop here body from position rest code after locals h s registers steps
+                            instructions shows ready)));
+                }))))))
+
+  pub continues_in_loop :
+      Continues this
+        (goal_from this origin)
+        (with_exit this (position + jump_size) here)
+        (position + jump_size)
+        λ flow. again (turn_of this body) (after_iteration flow) >>= rest
+  continues_in_loop (normally locals) h pc s (is_end, ready) = goes_round locals h pc s is_end ready
+  continues_in_loop (exiting zero locals) h pc s (target, is_exit, is_end, ready) =
+      let same : position + jump_size ≡ target = cc only is_exit in
+      goes_round locals h pc s (omega only (same, is_end)) ready
+  continues_in_loop (exiting (suc count) locals) h pc s leaves =
+      leave this (goal_from this origin) here position rest continues (exiting count locals) h pc s
+        leaves
+  continues_in_loop (returning value) h pc s leaves =
+      leave this (goal_from this origin) here position rest continues (returning value) h pc s
+        leaves

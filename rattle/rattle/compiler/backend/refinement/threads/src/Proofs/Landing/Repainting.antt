@@ -1,0 +1,304 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a thread holds a write, or there is no block, memory and the buffers may change freely, so
+-- long as only that thread has stores there.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleLanguage.Value use BlockId
+from RattleMachine.History use Access, Location, Message
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Store, seen_by
+from RattleThreads.Proofs.Foresight use Tag, Tags
+from RattleThreads.Proofs.Landing.Facts use
+    Has, IsAmong, IsSorted, covers_parts, is_false, plain_write_conflicts, share_a_byte,
+    true_or_false
+from RattleThreads.Proofs.Landing.Ghost use Lands, scene_of
+from RattleThreads.Proofs.Landing.Invariant use
+    AnyPuts, Bars, Final, HasWritten, IsCoherent, IsListed, IsSettled, Release, Scene, UnlistedPuts,
+    final_of_equal, final_of_same, written_is_unsettled
+from RattleThreads.Proofs.Landing.Ledger use HoldsWrite, IsCalm, Ledger
+from RattleThreads.Proofs.Landing.Queue use
+    Entry, IsQueue, LandsBefore, ListPuts, Queue, QueueFirm, QueuePuts, puts_is_buffered,
+    seen_is_final, store_of, tag_of
+from RattleThreads.Proofs.Landing.Views use write_is_alone
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (scene : Scene) (id : ThreadId) (area : ℕ → Bool) (ram flat : ℕ → ℕ)
+    (Puts : ThreadId → (due address value : ℕ) → Type 0)
+    (Firm : ThreadId → (due stamp : ℕ) → Type 0) where
+  record Repaints : Type 0 where
+    same_bytes : (address : ℕ)
+        → area address ≡ false
+        → (ram address ≡ scene.ram address) × (flat address ≡ scene.flat address)
+    from_puts : {other : ThreadId} {due address n : ℕ}
+        → area address ≡ false
+        → Puts other due address n
+        → scene.Puts other due address n
+    to_puts : {other : ThreadId} {due address n : ℕ}
+        → area address ≡ false
+        → scene.Puts other due address n
+        → Puts other due address n
+    to_firm : {other : ThreadId} {due stamp : ℕ} → scene.Firm other due stamp → Firm other due stamp
+    is_own : {other : ThreadId} {due address n : ℕ}
+        → area address ≡ true
+        → Puts other due address n
+        → other ≡ id
+    is_final : (address : ℕ)
+        → area address ≡ true
+        → Final (AnyPuts Puts address) (ram address) (flat address)
+    is_written : (address : ℕ) (block : BlockId)
+        → area address ≡ true
+        → scene.Place address block
+        → HasWritten scene id block address
+
+  mod _ (holds : IsCoherent scene) (it : Repaints) where
+    abbrev repainted : Scene
+    repainted = record scene { ram = ram; flat = flat; Puts = Puts; Firm = Firm }
+
+    settled_is_outside : {location : Location} {message : Message}
+        → IsSettled scene location message
+        → (address : ℕ) → Has location address
+        → area address ≡ false
+    settled_is_outside {location} settled address has = is_false (area address) λ inside.
+        written_is_unsettled settled id address has
+          (it.is_written address location.block inside (settled.placed address has))
+
+    still_settled : {location : Location} {message : Message}
+        → IsSettled scene location message
+        → IsSettled repainted location message
+    still_settled {location} old = record {
+      placed = old.placed;
+      value = λ address has.
+          let outside = settled_is_outside old address has in
+          let found = old.value address has in
+          (found.0,
+            final_of_equal (it.same_bytes address outside).0 refl (
+              final_of_same (UnlistedPuts Puts (scene.Listed location) address) found.1
+                (λ _ _ puts. ((puts.0.0, it.to_puts outside puts.0.1), puts.1))
+                λ _ _ puts. ((puts.0.0, it.from_puts outside puts.0.1), puts.1)),
+            found.2);
+      view = old.view;
+      trimmed = old.trimmed;
+      not_held = old.not_held;
+    }
+
+    still_listed : {location : Location} {entry : Release}
+        → IsListed scene location entry
+        → IsListed repainted location entry
+    still_listed {location} old =
+        let outside = settled_is_outside (holds.settled location old.settled.0 old.settled.1) in
+        record {
+          settled = old.settled;
+          has_bytes = old.has_bytes;
+          value = λ address has.
+              let found = old.value address has in
+              (found.0, it.to_puts (outside address has) found.1, found.2);
+          is_late = λ other due address n has puts.
+              old.is_late other due address n has (it.from_puts (outside address has) puts);
+          access = old.access;
+          unseen = old.unseen;
+          view = old.view;
+          firm = (old.firm.0, it.to_firm old.firm.1, old.firm.2);
+          shape = old.shape;
+        }
+
+    write_bars : (due address : ℕ) (new : Access)
+        → Has new.location address
+        → HasWritten scene id new.location.block address
+        → Bars scene.known id due new
+    write_bars due address new has (write, held, is_write, covering) =
+        let parts = covers_parts write.location new.location.block address covering in
+        let kept = holds.held id write held in
+        (kept.1.0, write, kept.1.1,
+          plain_write_conflicts write new is_write kept.0
+            (share_a_byte write.location new.location address parts.0 parts.1 has),
+          kept.1.2 due)
+
+    coherent_repainted : IsCoherent repainted
+    coherent_repainted = record {
+      bounded = holds.bounded;
+      one_place = holds.one_place;
+      flat = λ address. elim (true_or_false (area address)) [
+        | inl inside ↦ it.is_final address inside
+        | inr outside ↦
+            final_of_equal (it.same_bytes address outside).0 (it.same_bytes address outside).1 (
+              final_of_same (AnyPuts Puts address) (holds.flat address)
+                (λ _ _ puts. (puts.0, it.to_puts outside puts.1))
+                λ _ _ puts. (puts.0, it.from_puts outside puts.1))
+      ];
+      guarded = λ other due address n new puts placed has. elim (true_or_false (area address)) [
+        | inl inside ↦ inl (
+            subst⁻¹ (λ owner. Bars scene.known owner due new) (it.is_own inside puts)
+              (write_bars due address new has
+                (it.is_written address new.location.block inside placed)))
+        | inr outside ↦ holds.guarded other due address n new (it.from_puts outside puts) placed has
+      ];
+      loose_alone = λ one other due theirs address a b first second.
+          elim (true_or_false (area address)) [
+            | inl inside ↦ inl (it.is_own inside second ∙ sym (it.is_own inside first))
+            | inr outside ↦
+                elim (holds.loose_alone one other due theirs address a b
+                  (it.from_puts outside first) (it.from_puts outside second)) [
+                    | inl same ↦ inl same
+                    | inr firm ↦ inr (firm.0, it.to_firm firm.1)
+                  ]
+          ];
+      held = holds.held;
+      held_apart = holds.held_apart;
+      held_calm = λ holder other theirs due address n held placed has puts.
+          elim (true_or_false (area address)) [
+            | inl inside ↦
+                it.is_own inside puts
+                ∙ write_is_alone scene holds id holder address theirs
+                    (it.is_written address theirs.location.block inside placed) held has
+            | inr outside ↦
+                holds.held_calm holder other theirs due address n held placed has
+                  (it.from_puts outside puts)
+          ];
+      settled = λ location message found. still_settled (holds.settled location message found);
+      listed = λ location entry found. still_listed (holds.listed location entry found);
+    }
+
+mod _ (area : ℕ → Bool) where
+  abbrev pub SameStoreOutside : (old new : Store) → Type 0
+  SameStoreOutside old new =
+      (new.is_unordered ≡ old.is_unordered)
+      × ((address : ℕ) → area address ≡ false → new.patch address ≡ old.patch address)
+
+  abbrev pub SameOutside : (old new : List Store) → Type 0
+  SameOutside [] [] = Unit
+  SameOutside (old ∷ older) (new ∷ newer) = SameStoreOutside old new × SameOutside older newer
+  SameOutside _ _ = ⊥
+
+  abbrev HasTwins : (old new : List Entry) → Type 0
+  HasTwins old new =
+      (it : Entry)
+      → IsAmong it old
+      → (twin : Entry) × IsAmong twin new
+        × (twin.tag ≡ it.tag)
+        × SameStoreOutside it.store twin.store
+
+  -- The new stores, with the old ones' tags.
+  record Retagged (old : List Entry) (new : List Store) : Type 0 where
+    entries : List Entry
+    has_stores : new ≡ map store_of entries
+    has_tags : map tag_of old ≡ map tag_of entries
+    sorted : IsSorted LandsBefore entries
+    forward : HasTwins old entries
+    backward : HasTwins entries old
+
+  retagged : (old : List Entry) (new : List Store)
+      → IsSorted LandsBefore old
+      → SameOutside (map store_of old) new
+      → Retagged old new
+  retagged [] [] _ _ = record {
+    entries = [];
+    has_stores = refl;
+    has_tags = refl;
+    sorted = tt;
+    forward = λ _ never. absurd never;
+    backward = λ _ never. absurd never;
+  }
+  retagged [] (_ ∷ _) _ never = absurd never
+  retagged (_ ∷ _) [] _ never = absurd never
+  retagged (old ∷ older) (new ∷ newer) sorted same =
+      let rest = retagged older newer sorted.1 same.1 in
+      let first : Entry = record { store = new; tag = old.tag } in
+      record {
+        entries = first ∷ rest.entries;
+        has_stores = λ i. new ∷ rest.has_stores i;
+        has_tags = λ i. old.tag ∷ rest.has_tags i;
+        sorted =
+            (λ it found.
+                let twin = rest.backward it found in
+                subst (λ (tag : Tag). old.tag.due < tag.due) twin.2 (sorted.0 twin.0 twin.1),
+              rest.sorted);
+        forward = λ it. elim [
+          | inl here ↦ (first, inl refl, ap tag_of (sym here),
+              subst⁻¹ (λ (entry : Entry). SameStoreOutside entry.store new) here same.0)
+          | inr later ↦ let twin = rest.forward it later in (twin.0, inr twin.1, twin.2, twin.3)
+        ];
+        backward = λ it. elim [
+          | inl here ↦ (old, inl refl, ap tag_of (sym here),
+              subst⁻¹ (λ (entry : Entry). SameStoreOutside entry.store old.store) here
+                (sym same.0.0, λ address outside. sym (same.0.1 address outside)))
+          | inr later ↦ let twin = rest.backward it later in (twin.0, inr twin.1, twin.2, twin.3)
+        ];
+      }
+
+  twin_puts : (old new : List Entry) {due address n : ℕ}
+      → HasTwins old new
+      → area address ≡ false
+      → ListPuts old due address n
+      → ListPuts new due address n
+  twin_puts _ _ {address} twins outside puts =
+      let twin = twins puts.0 puts.1 in
+      (twin.0, twin.1, (λ i. (twin.2 i).due) ∙ puts.2, twin.3.1 address outside ∙ puts.3)
+
+  pub lands_repainted :
+      (real new : Buffered) (tags : Tags) (ledger : Ledger) (id : ThreadId) (flat : ℕ → ℕ)
+      → Lands real tags ledger
+      → ((other : ThreadId) → SameOutside (real.buffers other) (new.buffers other))
+      → ((address : ℕ)
+          → area address ≡ false
+          → (new.ram address ≡ real.ram address) × (flat address ≡ ledger.flat address))
+      → ((address : ℕ)
+          → area address ≡ true
+          → IsCalm new id address
+            × (flat address ≡ seen_by new id address)
+            × ((block : BlockId) → ledger.Place address block → HoldsWrite ledger id block address))
+      → Lands new tags (record ledger { flat = flat })
+  lands_repainted real new tags ledger id flat holds same if_outside if_inside =
+      let old = holds.ghost.queue in
+      let each = λ (other : ThreadId).
+        retagged (old other) (new.buffers other) (holds.queue.sorted other) (
+          subst (λ list. SameOutside list (new.buffers other)) (holds.queue.has_stores other)
+            (same other)) in
+      let queue : Queue = λ other. (each other).entries in
+      let is_queue : IsQueue new.buffers tags queue = record {
+        has_stores = λ other. (each other).has_stores;
+        has_tags = λ other. holds.queue.has_tags other ∙ (each other).has_tags;
+        sorted = λ other. (each other).sorted;
+        apart = λ one two a b first second due.
+            let x = (each one).backward a first in
+            let y = (each two).backward b second in
+            holds.queue.apart one two x.0 y.0 x.1 y.1
+              ((λ i. (x.2 i).due) ∙ due ∙ sym λ i. (y.2 i).due);
+      } in
+      let is_own : (other : ThreadId) (due address n : ℕ)
+          → area address ≡ true
+          → QueuePuts queue other due address n
+          → other ≡ id =
+        λ other due address n inside puts.
+          (if_inside address inside).0 other (puts_is_buffered is_queue other due address n puts) in
+      record {
+        ghost = record holds.ghost { queue = queue };
+        queue = is_queue;
+        mail = holds.mail;
+        fenced = holds.fenced;
+        woken = holds.woken;
+        coherent =
+            coherent_repainted (scene_of real.ram holds.ghost ledger) id area new.ram flat
+              (QueuePuts queue) (QueueFirm queue) holds.coherent
+              (record {
+                same_bytes = if_outside;
+                from_puts = λ {other}. twin_puts (queue other) (old other) (each other).backward;
+                to_puts = λ {other}. twin_puts (old other) (queue other) (each other).forward;
+                to_firm = λ {other} firm.
+                    let twin = (each other).forward firm.0 firm.1 in
+                    (twin.0, twin.1, (λ i. (twin.2 i).due) ∙ firm.2,
+                      (λ i. (twin.2 i).stamp) ∙ firm.3, twin.3.0 ∙ firm.4);
+                is_own = λ {other} {due} {address} {n}. is_own other due address n;
+                is_final = λ address inside. final_of_equal refl (if_inside address inside).1 (
+                    final_of_same (AnyPuts (QueuePuts queue) address)
+                      (seen_is_final is_queue id new.ram address) (λ _ _ puts. (id, puts))
+                      λ due n puts.
+                        subst (λ owner. QueuePuts queue owner due address n)
+                          (is_own puts.0 due address n inside puts.1) puts.1);
+                is_written = λ address block inside. (if_inside address inside).2 block;
+              });
+      }

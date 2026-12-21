@@ -1,0 +1,84 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Takes one lowered function from Mid to relocatable x86-64 code.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.o3_graph.specs.Halves use Optimizes };
+ghost { from Rattle.o3_pipeline.specs.Ready use Ready as Ready_ };
+ghost { from RattleLemmas.Results use IfOk };
+
+use o3_graph::Graph;
+use o3_passes::counts::{Trained, of_allocated};
+pub use o3_passes::{Options, Pass};
+use object::Code;
+
+#[derive(Drop)]
+pub struct Tables {
+    pub passes: o3_passes::Tables,
+    pub emitter: &'static mut o3_emit::Tables,
+    /// Lowering refused the plan for the latest function's large locals.
+    pub refused_plan: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Declined {
+    /// A pass ran out of room, or its checker rejected what its search found.
+    Pass(Pass),
+    Emit(o3_emit::Declined),
+}
+
+/// How often the blocks of the next function ran in training, when it had this shape and these marks.
+pub fn take_counts(tables: &mut Tables, shape: u32, counts: &[u8], marks: &[u16])
+    requires { Ready_ tables.old }
+    ensures { Ready_ tables.new }
+{
+    tables.passes.back.trained = Trained::marked(shape, counts, marks);
+}
+
+/// Whether lowering refused the plan for the next function's large locals.
+pub fn note_plan(tables: &mut Tables, was_refused: bool)
+    requires { Ready_ tables.old }
+    ensures { Ready_ tables.new }
+{
+    tables.refused_plan = was_refused;
+}
+
+pub fn optimize<level l>(
+    graph: &Graph,
+    options: Options,
+    tables: &mut Tables,
+) -> Result<Code, Declined>
+where
+    l >= 1,
+    logic l
+    requires { Ready_ tables.old }
+    ensures ready { Ready_ tables.new }
+    ensures has_bytes { IfOk result λ it. 0 < length it.bytes }
+    ensures optimizes { IfOk result λ it. Optimizes graph.now it }
+{
+    tables.passes.back.trained.meet(graph);
+    let outcome = o3_passes::run(graph, options, &mut tables.passes);
+    let counts = of_allocated(&tables.passes.back);
+    tables.passes.back.trained = Trained::none();
+    let pool = match outcome {
+        Ok(pool) => pool,
+        Err(pass) => return Err(Declined::Pass(pass)),
+    };
+    tables.emitter.layout.take_counts(&counts);
+    let emitted = o3_emit::emit(
+        graph,
+        tables.passes.back.allocated,
+        tables.passes.signatures,
+        &pool,
+        tables.emitter,
+    );
+
+    match emitted {
+        Ok(emitted) => Ok(emitted),
+        Err(reason) => Err(Declined::Emit(reason)),
+    }
+}

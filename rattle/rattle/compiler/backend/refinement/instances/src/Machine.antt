@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `RattleMachine.Machine` says of a program, word for word, but of one with instances.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    Invocation, Request, RequestAnswer, await_reply, on_memory, on_world, spawn, system_call
+from RattleDenotation.Platform use Event, OpenCall, spawn_refused
+from RattleInstances.Program use Program, initial_memory
+from RattleInstances.Thread use ThreadStep
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.History use learn
+from RattleMachine.Machine use
+    Deadlocked, Outcome, State, aborted, awaken, ending, faulted, halted, is_asleep, running,
+    runs_out, start, stopped, trace_of
+from RattleMachine.Statics use Placement
+from RattleMachine.Thread use Caller, Computation, Thread, at_node, new_thread
+from RattleMachine.World use RequestChoice, World, perform, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Node use op, ret
+from RattleTrees.Tree use pure, root
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub data StepBy (program : Program) (threads : List Thread) (world : World) (me : ThreadId)
+    : Thread → State → Type 0 where
+  moves : {before after : Thread}
+      → ThreadStep program before after
+      → StepBy program threads world me before (running (set threads me after) world)
+  halts : (thread : Thread) (outcome : Outcome)
+      → ending me thread ≡ some outcome
+      → StepBy program threads world me thread (halted outcome world.trace)
+  performs :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request) (answer : RequestAnswer request) (after : World)
+      → perform program.declarations.target me request choice world ≡ done (answer, after)
+      → StepBy program threads world me
+          (at_node (op (inl (on_world request)) next) callers)
+          (running (set threads me (at_node (root (next answer)) callers)) after)
+  violates :
+      (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+      (choice : RequestChoice request)
+      → perform program.declarations.target me request choice world ≡ undefined
+      → StepBy program threads world me
+          (at_node (op (inl (on_world request)) next) callers)
+          (halted faulted world.trace)
+  calls_platform :
+      (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+      (junk : ℕ → ℕ) (it : OpenCall) (after : World)
+      → start_call program.declarations.target me
+          (program.system_calls name)
+          name operands junk world
+        ≡ done (it, after)
+      → StepBy program threads world me
+          (at_node (op (inl (system_call name operands)) next) callers)
+          (cond it.row.exits (halted stopped after.trace) (
+            running
+              (set threads me (at_node (op (inl (on_world (await_reply it))) next) callers))
+              after))
+  misuses_platform :
+      (name : String) (operands : List Value) (next : ℤ → Computation) (callers : List Caller)
+      (junk : ℕ → ℕ)
+      → start_call program.declarations.target me
+          (program.system_calls name)
+          name operands junk world
+        ≡ undefined
+      → StepBy program threads world me
+          (at_node (op (inl (system_call name operands)) next) callers)
+          (halted faulted world.trace)
+  exhausts : {kind : AbortKind} (thread : Thread)
+      → runs_out thread ≡ some kind
+      → StepBy program threads world me thread (halted (aborted kind) world.trace)
+  cleans_up : (value : Value) (id : BlockId) (o : MemoryOp)
+      → bind (get_elem? world.memory id) (cleanup me id) ≡ some o
+      → StepBy program threads world me
+          (at_node (ret value) [])
+          (running (set threads me (at_node (op (inl (on_memory o)) λ _. pure value) [])) world)
+  spawns :
+      {stack_size : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      → StepBy program threads world me
+          (at_node (op (inl (spawn invocation stack_size)) next) callers)
+          (running
+            (set threads me (at_node (root (next true)) callers) ++ [ new_thread invocation ])
+            (record world {
+              history = learn (length threads) (world.history.views me) world.history;
+            }))
+  spawn_fails :
+      {stack_size : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      → StepBy program threads world me
+          (at_node (op (inl (spawn invocation stack_size)) next) callers)
+          (running
+            (set threads me (at_node (root (next false)) callers))
+            (record world { trace = world.trace ++ [ spawn_refused stack_size ] }))
+
+pub data Step (program : Program) : State → State → Type 0 where
+  schedules :
+      (threads : List Thread) (world : World) (me : ThreadId) (thread : Thread) {after : State}
+      → get_elem? threads me ≡ some thread
+      → is_asleep world me ≡ false
+      → StepBy program threads world me thread after
+      → Step program (running threads world) after
+  wakes_up : (threads : List Thread) (world : World) (id : ThreadId)
+      → is_asleep world id ≡ true
+      → Step program (running threads world) (running threads (awaken id world))
+  pauses : (state : State) → Step program state state
+
+pub data Steps (program : Program) : State → State → Type 0 where
+  no_steps : (a : State) → Steps program a a
+  first_step : {a b c : State} → Step program a b → Steps program b c → Steps program a c
+
+abbrev pub Starts : Program → Invocation → State → Type 0
+Starts program invocation state =
+    (placement : Placement program.declarations.target) × (start invocation
+        (initial_memory program placement)
+      ≡ some state)
+
+abbrev pub MayEnd : Program → Invocation → Outcome → List Event → Type 0
+MayEnd program invocation outcome trace =
+    (first : State) × Starts program invocation first × Steps program first (halted outcome trace)
+
+abbrev pub MayHaveTrace : Program → Invocation → List Event → Type 0
+MayHaveTrace program invocation trace =
+    (first last : State) × Starts program invocation first
+    × Steps program first last
+    × (trace_of last ≡ trace)
+
+abbrev pub MayDeadlock : Program → Invocation → Type 0
+MayDeadlock program invocation =
+    (first last : State) × Starts program invocation first
+    × Steps program first last
+    × Deadlocked last

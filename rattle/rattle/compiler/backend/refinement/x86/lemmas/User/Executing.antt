@@ -1,0 +1,319 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A task's instruction, for any rights and bytes with which it could be running alone.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.x86_processor.specs.Instruction use
+    Host, IsOrdinary, IsSafe, MayResume, MayRun, Registers, Retries, Step, after_fault, at_first,
+    grants_read, grants_write, is_access, left_by, registers_of, registers_with
+from Rattle.x86_processor.specs.Lemmas.User.Alone use
+    Effect, HasRights, action_is_granted, atomic_is_permitted, attempt_continues, fenced,
+    granted_is_readable, has_code_byte, loaded, new_attempt, nothing, stored, updated
+from Rattle.x86_processor.specs.Lemmas.User.Matches use AreValid, Pages
+from Rattle.x86_processor.specs.Lemmas.User.Thread use
+    InAttempt, IsExecuting, IsTame, code_only, pages_of
+from Rattle.x86_processor.specs.Processor use Abi, x86
+from RattleFunction.Processor use Access, Cpu, Image, Processor, Rights, atomic, plain
+from RattleLanguage.Options use is_some
+from RattleLemmas.Proofs.Tests use cond_of_false, cond_of_true
+from RattleLists.Cases use by_test
+from RattleThreads.Buffers use
+    Action, Holds, IsPlain, IsWithin, Log, Permits, lets_read, lets_write, patched, read_by,
+    replayed, written_by
+from RattleThreads.Machine use Host as Executable, MayBeAlone, code_bytes
+from X86.Base.Bits use toNat
+use X86.Base.Table
+from X86.Cycle use instructionCycle
+from X86.Encode.Form use writing
+from X86.Init use Fin
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+use X86.Sem.Sem
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use AccessKind
+from X86User.Machine.Entry use NothingPending
+from X86User.Machine.UserConfig use UserMode
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.List use ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub same_write_rights :
+    (rights : Rights) (address : ℕ) → grants_write rights address ≡ lets_write rights address
+same_write_rights (plain _ _) _ = refl
+same_write_rights (atomic (Access.reads _)) _ = refl
+same_write_rights (atomic _) _ = refl
+
+pub granted_lets_read : (rights : Rights) (address : ℕ)
+    → grants_read rights address ≡ true
+    → lets_read rights address ≡ true
+granted_lets_read (plain _ _) _ may = may
+granted_lets_read (atomic (Access.reads _)) _ may = may
+granted_lets_read (atomic _) _ never = absurd (false≢true never)
+
+pub permitted_reads : (rights : Rights) (action : Action)
+    → Permits rights action
+    → IsWithin (read_by action) (lets_read rights)
+permitted_reads (plain _ _) _ permitted = permitted.0
+permitted_reads (atomic (Access.reads _)) (Action.loads _) covered =
+    λ address read. sym (covered address) ∙ read
+permitted_reads (atomic (Access.writes _)) (Action.stores _) _ = λ _ never. never
+permitted_reads (atomic (Access.updates _)) (Action.locks _ _) covered =
+    λ address read. sym (covered.0 address) ∙ read
+permitted_reads _ _ never = absurd never
+
+pub silent_does_nothing :
+    {machine : Host} {pages : Pages} {may_page : Bool} {saved new_saved : Regs} {request : Req}
+    {answer : Req-Ans request} {action : Action}
+    → Effect machine pages may_page saved request answer new_saved action
+    → is_access request ≡ false
+    → action ≡ nothing
+silent_does_nothing (loaded _) never = absurd (false≢true (sym never))
+silent_does_nothing (stored _) never = absurd (false≢true (sym never))
+silent_does_nothing (updated _ _) never = absurd (false≢true (sym never))
+silent_does_nothing fenced never = absurd (false≢true (sym never))
+silent_does_nothing _ _ = refl
+
+retries_keep_bytes : {machine : Host} {image : Image} {rights : Rights} {cpu last : Cpu Registers}
+    → Retries machine image rights cpu last
+    → (address : ℕ) → grants_write rights address ≡ false
+    → last.bytes address ≡ cpu.bytes address
+retries_keep_bytes at_first _ _ = refl
+retries_keep_bytes (after_fault _ _ earlier _ _) address may_not =
+    cond_of_false _ _ _ may_not ∙ retries_keep_bytes earlier address may_not
+
+abbrev pub WritesBytes : Action → Type 0
+WritesBytes action = (address n : ℕ) → written_by action address ≡ some n → n < 256
+
+stays_tame : (rights : Rights) (log : Log) (bytes : ℕ → ℕ) (action : Action)
+    → IsTame rights log bytes
+    → WritesBytes action
+    → IsWithin (written_by action) (grants_write rights)
+    → IsTame rights (action ∷ log) bytes
+stays_tame rights log bytes action tame small within address =
+    (elim (written_by action address)
+        as (λ it.
+          written_by action address ≡ it
+          → patched (λ _. it) (replayed log bytes) address < 256
+            × (grants_write rights address ≡ false
+                → patched (λ _. it) (replayed log bytes) address ≡ bytes address)) [
+                  | some n ↦ λ found. (small address n found,
+                      λ may_not.
+                        absurd (false≢true (sym may_not ∙ within address (ap is_some found))))
+                  | none ↦ λ _. tame address
+                ])
+      refl
+
+plain_or_atomic :
+    (rights : Rights) → IsPlain rights ⊎ ((access : Access) × (rights ≡ atomic access))
+plain_or_atomic (plain _ _) = inl tt
+plain_or_atomic (atomic access) = inr (access, refl)
+
+plain_permits : (rights : Rights) (action : Action)
+    → IsPlain rights
+    → IsWithin (read_by action) (lets_read rights)
+    → IsWithin (written_by action) (grants_write rights)
+    → Permits rights action
+plain_permits (plain _ _) _ _ reading writing = (reading, writing)
+plain_permits (atomic _) _ never _ _ = absurd never
+
+pub record HasStablePages (machine : Host) (abi : Abi) (host : Executable (x86 machine abi))
+    (frame_of : ℕ → ℕ) (is_spare mapped stable : ℕ → Bool) : Type 0 where
+  pub are_valid : AreValid (pages_of machine abi host frame_of is_spare mapped)
+  pub are_mapped : (address : ℕ) → stable address ≡ true → mapped address ≡ true
+
+mod _ {machine : Host} {abi : Abi} {host : Executable (x86 machine abi)} {frame_of : ℕ → ℕ}
+    {is_spare mapped stable : ℕ → Bool}
+    (held : HasStablePages machine abi host frame_of is_spare mapped stable) where
+  valid : AreValid (pages_of machine abi host frame_of is_spare mapped)
+  valid = held.are_valid
+
+  abbrev own_pages : Pages
+  own_pages = pages_of machine abi host frame_of is_spare mapped
+
+  mod _ {start : Registers} {log : Log} {rights : Rights} {bytes : ℕ → ℕ}
+      (alone : MayBeAlone host stable start log rights bytes) where
+    pub alone_has_rights : HasRights (pages_of machine abi host frame_of is_spare mapped) rights
+    alone_has_rights =
+        let writable : (address : ℕ)
+            → grants_write rights address ≡ true
+            → own_pages.is_writable address ≡ true =
+          λ address may.
+            grind_qf only (alone.can_write address (sym (same_write_rights rights address) ∙ may),
+              held.are_mapped address) in
+        record {
+          to_write = writable;
+          to_read = λ address may. grind_qf only (may, writable address,
+              valid.writable_is_present address, valid.image_is_constant address,
+              has_code_byte host.image address, granted_lets_read rights address,
+              alone.can_read address, held.are_mapped address);
+        }
+
+    pub tame_has_image :
+        IsTame rights log bytes → Holds (replayed log bytes) (code_bytes host.image)
+    tame_has_image tame address n found =
+        (tame address).1 (
+          grind_qf only (alone_has_rights.to_write address,
+            (valid.image_is_constant address (ap is_some found)).1))
+        ∙ alone.has_image address n found
+
+    pub starts_executing : (core : Fin (suc machine.config.lastCore)) (r : Regs) {resumes : Bool}
+        → IsOrdinary r.user × UserMode machine.config r.system × NothingPending r.hidden
+        → MayResume resumes r.user
+        → Retries machine host.image rights
+            (record { registers = start; bytes = bytes })
+            (record { registers = registers_with resumes r.user; bytes = replayed log bytes })
+        → IsTame rights log bytes
+        → (may_page : Bool)
+        → IsExecuting machine host.image frame_of rights start bytes log r may_page
+            (Sem.run instructionCycle (machine.config.cfg.cpu core) r)
+    starts_executing core r ordinary may retries tame may_page = record {
+      last = _;
+      retries = retries;
+      has_accessed = false;
+      inside =
+          new_attempt valid alone_has_rights machine core r ordinary may (replayed log bytes)
+            (λ address. (tame address).0) (tame_has_image tame) may_page;
+      tame = tame;
+      is_plain = λ never. absurd (false≢true never);
+    }
+
+    mod _ {last : Cpu Registers} {current : ℕ → ℕ} {saved : Regs} {may_page has_accessed : Bool}
+        {rest : Prog Regs}
+        (retries : Retries machine host.image rights
+          (record { registers = start; bytes = bytes })
+          last)
+        (inside : InAttempt machine host.image frame_of rights last current saved may_page rest
+          has_accessed) where
+      pub attempt_is_safe : IsSafe inside.attempt (record {
+        rest = rest;
+        saved = saved;
+        contents = inside.contents;
+        has_accessed = has_accessed;
+      })
+      unfolding MayRun
+      attempt_is_safe = alone.may_run.1 last inside.attempt _ retries inside.gets
+
+      pub leaves_current :
+          ((address : ℕ) → grants_write rights address ≡ false → current address ≡ bytes address)
+          → (r : Regs)
+          → left_by inside.attempt r inside.contents
+            ≡ record { registers = registers_of r.user; bytes = current }
+      leaves_current unwritten r =
+          ap (λ it. record (left_by inside.attempt r inside.contents) { bytes = it })
+            (fun_ext λ address.
+              by_test (grants_write rights address)
+                (λ may.
+                  let readable =
+                    granted_is_readable host.image rights AccessKind.write address may in
+                  cond_of_true _ _ (last.bytes address) may
+                  ∙ ap (λ it. toNat (Table.get inside.contents it))
+                      (inside.same_frames address readable)
+                  ∙ inside.holds address readable)
+                λ may_not.
+                  cond_of_false _ _ _ may_not
+                  ∙ retries_keep_bytes retries address may_not
+                  ∙ sym (unwritten address may_not))
+
+    pub has_stepped :
+        {last : Cpu Registers} {current : ℕ → ℕ} {saved r : Regs} {may_page has_accessed : Bool}
+        → Retries machine host.image rights (record { registers = start; bytes = bytes }) last
+        → InAttempt machine host.image frame_of rights last current saved may_page
+            (Prog.ret r)
+            has_accessed
+        → ((address : ℕ) → grants_write rights address ≡ false → current address ≡ bytes address)
+        → Step machine host.image rights
+            (record { registers = start; bytes = bytes })
+            (record { registers = registers_of r.user; bytes = current })
+    has_stepped {r} retries inside unwritten =
+        subst (Step machine host.image rights _) (leaves_current retries inside unwritten r)
+          (Step.retires inside.attempt _ r retries inside.gets refl)
+
+    pub will_retry : {saved : Regs} {may_page : Bool} {fault : Exception}
+        → IsExecuting machine host.image frame_of rights start bytes log saved may_page
+            (Prog.exit (Exit.raise fault))
+        → Retries machine host.image rights
+            (record { registers = start; bytes = bytes })
+            (record { registers = registers_of saved.user; bytes = replayed log bytes })
+    will_retry {saved} under_way =
+        subst (Retries machine host.image rights _)
+          (leaves_current under_way.retries under_way.inside (λ address. (under_way.tame address).1)
+            saved)
+          (after_fault under_way.inside.attempt _ under_way.retries under_way.inside.gets refl)
+
+    -- An instruction that retires some time after its last access isn't atomic.
+    pub may_retire : {saved r : Regs} {may_page : Bool}
+        → IsExecuting machine host.image frame_of rights start bytes log saved may_page (Prog.ret r)
+        → Permits rights nothing
+    may_retire under_way =
+        let is_plain : IsPlain rights = elim (plain_or_atomic rights) [
+          | inl it ↦ it
+          | inr (access, same) ↦
+              under_way.is_plain
+                ((attempt_is_safe under_way.retries under_way.inside).2 access same)
+        ] in
+        plain_permits rights nothing is_plain (λ _ never. absurd (false≢true never))
+          λ _ never. absurd (false≢true never)
+
+    mod _ {saved new_saved : Regs} {may_page : Bool} {request : Req}
+        {next : Req-Ans request → Prog Regs} {answer : Req-Ans request} {action : Action}
+        (under_way : IsExecuting machine host.image frame_of rights start bytes log saved may_page
+          (Prog.ask request next))
+        (effect : Effect machine
+          (pages_of machine abi host frame_of is_spare mapped)
+          may_page saved request answer new_saved action) where
+      pub goes_on :
+          Holds (replayed log bytes) (read_by action)
+          → InAttempt machine host.image frame_of rights under_way.last
+              (replayed (action ∷ log) bytes)
+              new_saved may_page
+              (next answer)
+              (is_access request || under_way.has_accessed)
+      goes_on =
+          attempt_continues valid alone_has_rights under_way.inside effect
+            (attempt_is_safe under_way.retries under_way.inside).1 (tame_has_image under_way.tame)
+
+      pub is_tame_after : WritesBytes action → IsTame rights (action ∷ log) bytes
+      is_tame_after small =
+          stays_tame rights log bytes action under_way.tame small
+            (action_is_granted valid alone_has_rights under_way.inside _ next _ _ _ effect
+              (attempt_is_safe under_way.retries under_way.inside).1).1
+
+      pub access_is_permitted :
+          is_access request ≡ true
+          → Permits rights action × (IsPlain rights ⊎ ((r : Regs) × (next answer ≡ Prog.ret r)))
+      access_is_permitted accesses =
+          let safe = attempt_is_safe under_way.retries under_way.inside in
+          let within =
+            action_is_granted valid alone_has_rights under_way.inside _ next _ _ _ effect safe.1 in
+          elim (plain_or_atomic rights) [
+            | inl is_plain ↦
+                (plain_permits rights action is_plain
+                    (λ address read. grind_qf only (within.0 address read,
+                      alone.reads_enough address is_plain, has_code_byte host.image address,
+                      same_write_rights rights address, granted_lets_read rights address))
+                    within.1,
+                  inl is_plain)
+            | inr (access, same) ↦
+                let exact = (safe.2 access same).1 accesses in
+                (subst⁻¹ (λ it. Permits it action) same
+                    (atomic_is_permitted valid alone_has_rights under_way.inside access _ _ _ _
+                      effect same exact.0),
+                  inr (exact.1 answer))
+          ]
+
+pub code_has_rights : {pages : Pages} → AreValid pages → HasRights pages code_only
+code_has_rights valid = record {
+  to_read = λ address may. (valid.image_is_constant address (grind_qf only may)).0;
+  to_write = λ _ never. absurd (false≢true never);
+}
+
+pub was_alone :
+    {processor : Processor} {host : Executable processor} {stable : ℕ → Bool}
+    {start : processor.Registers} {action : Action} {log : Log} {rights : Rights} {bytes : ℕ → ℕ}
+    → MayBeAlone host stable start (action ∷ log) rights bytes
+    → MayBeAlone host stable start log rights bytes
+was_alone alone = assumption (alone, alone.replays.1)

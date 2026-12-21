@@ -1,0 +1,380 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Lowers constants, strings and discriminants.
+//!
+//! A use of a constant is either its bits or a call. If a table holds the constant, or a loop or a call
+//! made it, its value is in a read-only static, and its function only reads that.
+
+ghost { from Rattle.lower.specs.Constants use IsClosedForm, reader };
+ghost { from Rattle.lower.specs.Declared use a_static };
+ghost { use Rattle.lower.specs.Foreign as foreign };
+ghost { from Rattle.lower.specs.Internal.Providing use Adds };
+ghost { from Rattle.lower.specs.Internal.Words use IsWord };
+ghost { from Rattle.lower.specs.Items use AreDiscriminants, LacksDiscriminants, as_word, tag_of };
+ghost { from Rattle.lower.specs.Known use find_item };
+ghost { from Rattle.lower.specs.Lowers use OnlyGrows };
+ghost { from Rattle.lower.specs.OfImpls use slot_in_trait, value_id };
+ghost { from Rattle.mir.specs.Constants use constant_of };
+ghost { from Rattle.mir.specs.Items use written_function_of };
+ghost { from Rattle.mir.specs.Meaning use int_ty_of, term_of, ty_of };
+ghost { from Rattle.std_lemmas.specs.Comparisons use bytes_eq };
+ghost { from Rattle.types.specs.Items use find, name_of };
+ghost { from Rattle.types.specs.Ranges use HasIndexed };
+ghost { from RattleLanguage.Syntax use type_term, unit };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use MatchResult };
+ghost { from native.List use replicate };
+ghost { from std.List use map };
+
+use crate::checked::to_u32;
+use crate::erasure::Erasure;
+use crate::{Context, Error, Lowered, Scratch};
+use base::ItemId;
+use mir::{
+    BodyBuf, Constant, Constants, Declaration, GenericArg, Generics, ImplConstant, IntTy, List,
+    Operand, PackedFunction, Place, Rvalue, Statement, Static, Term, TermBuf,
+};
+use std::collections::HashSet;
+use types::{Definition, Initializer, Item, Owner, Table, Ty};
+
+/// The name, inside a constant, of the static that holds its value.
+pub const VALUE: &str = "constant-value";
+
+pub fn value_id(constant: ItemId) -> ItemId
+    ensures { result ≡ value_id constant }
+{
+    constant.child(VALUE)
+}
+
+impl<'a> Context<'a> {
+    ghost { from Rattle.lower.specs.Constants use DeclaresScalar, DefinesReader };
+    ghost { from Rattle.lower.specs.Internal.Constants use CanKeep };
+    ghost { from Rattle.lower.specs.Internal.Declaring use CanDeclare };
+    ghost { from Rattle.lower.specs.Internal.Erasures.Erasable use IsStarted, StaysOn };
+    ghost { from Rattle.lower.specs.OfImpls use keep, keeping, read_by };
+    ghost { from Rattle.lower.specs.Internal.Erasures.Erasing use known_by };
+    ghost { from Rattle.lower.specs.Internal.Ready use world_by };
+    ghost { from Rattle.lower.specs.Internal.Running use Fails, Runs };
+    ghost { from Rattle.mir.specs.Meaning use impl_constant_of };
+    ghost { from RattleLemmas.Options use IsSomeAnd };
+    ghost { from RattleLemmas.Results use OnOk };
+    ghost { from RattleLemmas.Lists use filter_map };
+
+    /// The static that a table finds a scalar constant in.
+    pub(crate) fn scalar_constant_in(
+        &self,
+        item: &Item,
+        bits: u128,
+        scratch: &mut Scratch,
+        out: &mut Lowered,
+    ) -> Result<(), Error>
+        requires { CanDeclare self.now item.now }
+        ensures { OnOk result (DeclaresScalar (known_by self.now) item.now bits out.old out.new) }
+    {
+        let header = self.header_in(item, scratch)?.ok_or(Error::NotConstant)?;
+        let ty = header.get().result;
+        read_only(
+            value_id(item.id()),
+            List::empty(),
+            ty,
+            Constant::Scalar(ty, bits),
+            out,
+        );
+        Ok(())
+    }
+
+    /// A trait's constant reads its witness, which is its last parameter. Any other reads its static.
+    pub(crate) fn constant_reader_in(
+        &self,
+        item: &Item,
+        scratch: &mut Scratch,
+        out: &mut Lowered,
+    ) -> Result<(), Error>
+        requires { CanDeclare self.now item.now }
+        ensures { OnOk result (DefinesReader (known_by self.now) item.now out.old out.new) }
+    {
+        let packed = self.header_in(item, scratch)?.ok_or(Error::NotConstant)?;
+        define_reader(item, &packed.get(), out);
+        Ok(())
+    }
+
+    /// Where an impl keeps one of its trait's constants.
+    pub(crate) fn impl_constant(
+        &self,
+        item: &Item,
+        declared: ItemId,
+        erasure: &mut Erasure,
+    ) -> Result<ImplConstant, Error>
+        requires declares { CanDeclare self.now item.now }
+        requires started { IsStarted self.now item.now.table item.now.generics erasure.old }
+        requires keeps { CanKeep self.now item.now declared }
+        ensures ready { OnOk result (StaysOn self.now item.now.table erasure.old erasure.new) }
+        ensures keeps {
+            let known = known_by self.now in
+            IsSomeAnd (world_by self.now declared) λ its.
+              let how = keeping (world_by self.now) item.now its in
+              let uses = filter_map read_by [ how ] in
+              MatchResult result
+                (λ it.
+                  Runs known item.now
+                    (keep known item.now how)
+                    uses erasure.old erasure.new
+                    (impl_constant_of it))
+                (Fails known item.now uses erasure.old)
+        }
+    {
+        let own = item.id().child(self.find(declared).unwrap().name());
+        let Some(member) = self.find(own) else {
+            return Ok(ImplConstant::InStatic(value_id(declared)));
+        };
+        // If the impl keeps the default, another item may have that id.
+        if !has_name_of(self, member, declared) {
+            return Ok(ImplConstant::InStatic(value_id(declared)));
+        }
+
+        Ok(match member.constant() {
+            Some((_, Initializer::Parameter(index))) => ImplConstant::ConstParameter(
+                erasure.add_term(self, item.table(), Ty::from_index(index))?,
+            ),
+            Some((_, Initializer::Forwarded(other, parameter))) => {
+                let Some((trait_id, index)) = slot_in_trait(self, other) else {
+                    return Ok(ImplConstant::InStatic(value_id(own)));
+                };
+                let witness = erasure.add_term(self, item.table(), Ty::from_index(parameter))?;
+                ImplConstant::Forwarded(witness, trait_id, index)
+            }
+            _ => ImplConstant::InStatic(value_id(own)),
+        })
+    }
+}
+
+fn slot_in_trait(cx: &Context<'_>, constant: ItemId) -> Option<(ItemId, u32)>
+    ensures { result ≡ slot_in_trait (find_item (find cx.now.items.now) cx.now.local.now constant) }
+{
+    match cx.find(constant)?.constant() {
+        Some((Owner::Trait(trait_id, index), _)) => Some((trait_id, index)),
+        _ => None,
+    }
+}
+
+fn has_name_of(cx: &Context<'_>, member: &Item, declared: ItemId) -> bool
+    ensures {
+        IfSome
+          (find_item (find cx.now.items.now) cx.now.local.now declared)
+          λ its. result ≡ bytes_eq (name_of its) (name_of member.now)
+    }
+{
+    matches!(cx.find(declared), Some(it) if it.name() == member.name())
+}
+
+fn define_reader(item: &Item, header: &mir::Function<'_>, out: &mut Lowered)
+    ensures {
+        Adds out.old out.new
+          [ (item.now.path.id, reader item.now (written_function_of header.now)) ]
+          []
+    }
+{
+    let mut body = BodyBuf::new();
+    if let Some((Owner::Trait(trait_id, index), _)) = item.constant() {
+        let witness = GenericArg::Known(header.generics.parameter_count.saturating_sub(1));
+        body.push(&Statement::ReadConstant(0, witness, trait_id, index));
+    } else {
+        body.push(&Statement::Assign(1, Rvalue::StaticPointer(value_id(item.id()))));
+        let place = Place {
+            pointer: Operand::Copy(1),
+            ty: header.result,
+            projections: List::empty(),
+        };
+        body.push(&Statement::Assign(0, Rvalue::Load(place)));
+    }
+    body.push(&Statement::Return(Operand::Copy(0)));
+
+    let variables = [header.result, mir::Ty::RawPointer];
+    out.define(
+        item.id(),
+        &mir::Function {
+            generics: Generics {
+                parameter_count: header.generics.parameter_count,
+                terms: header.generics.terms.clone(),
+            },
+            parameters: List::empty(),
+            result: header.result,
+            variables: List::new(&variables),
+            entry: mir::Entry::Start,
+            body: body.as_body(),
+        },
+    );
+}
+
+pub(crate) fn string(id: ItemId, bytes: &[u8], out: &mut Lowered)
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds { Adds out.old out.new [] [ foreign.string id bytes.now ] }
+    ensures bytes { All (λ byte. byte < 256) bytes.now }
+{
+    let (byte, mut terms) = (mir::Ty::Int(IntTy::U8), TermBuf::new());
+    let ty = mir::Ty::Term(terms.push(&Term::FixedArray(byte, bytes.len() as u64)));
+    read_only(
+        id,
+        terms.as_list(),
+        ty,
+        Constant::Aggregate(ty, 0, Constants::from_bytes(bytes)),
+        out,
+    );
+}
+
+fn read_only<'t>(
+    id: ItemId,
+    terms: List<'t, Term<'t>>,
+    ty: mir::Ty,
+    initial: Constant<'t>,
+    out: &mut Lowered,
+)
+    ensures grows { OnlyGrows out.old out.new }
+    ensures adds {
+        Adds out.old out.new [] [
+          (id,
+              a_static (record {
+                id = id;
+                terms = map term_of terms;
+                type = ty_of ty;
+                initial = constant_of initial;
+                writable = false;
+              })),
+        ]
+    }
+{
+    out.declare(
+        id,
+        &Declaration::Static(Static {
+            id,
+            terms,
+            ty,
+            initial,
+            writable: false,
+        }),
+    );
+}
+
+/// A constant has its impl's parameters, but doesn't depend on them. So each can become `()`.
+pub(crate) fn without_parameters(generics: &Generics<'_>) -> TermBuf
+    ensures {
+        map term_of result
+        ≡ replicate generics.now.parameter_count (type_term unit) ++ map term_of generics.now.terms
+    }
+{
+    let mut terms = TermBuf::new();
+    for _ in 0..generics.parameter_count {
+        terms.push(&Term::Type(mir::Ty::Unit));
+    }
+    for term in generics.terms.clone() {
+        terms.push(&term);
+    }
+    terms
+}
+
+/// A constant's function, in a form that an interpreter can start at.
+pub fn closed(function: &mir::Function<'_>) -> PackedFunction
+    ensures { IsClosedForm function.now result }
+{
+    let terms = without_parameters(&function.generics);
+    PackedFunction::new(&mir::Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: terms.as_list(),
+        },
+        parameters: List::empty(),
+        result: function.result,
+        variables: function.variables.clone(),
+        entry: copy_of(&function.entry),
+        body: function.body.clone(),
+    })
+}
+
+fn copy_of<'e>(entry: &mir::Entry<'e>) -> mir::Entry<'e>
+    ensures { result ≡ entry.now }
+{
+    match entry {
+        mir::Entry::Start => mir::Entry::Start,
+        mir::Entry::Resume(tag, local, labels) => {
+            let place = Place {
+                pointer: tag.pointer,
+                ty: tag.ty,
+                projections: tag.projections.clone(),
+            };
+            mir::Entry::Resume(place, *local, *labels)
+        }
+    }
+}
+
+/// There are none if the enum writes none and has no `repr`.
+pub(crate) fn discriminants_of(table: &Table, definition: &Definition) -> Result<Vec<i64>, Error>
+    requires { HasIndexed table.now definition.now.discriminants }
+    ensures {
+        MatchResult result
+          (λ all. AreDiscriminants table.now definition.now all)
+          (LacksDiscriminants table.now definition.now)
+    }
+{
+    let (mut all, mut seen) = (Vec::new(), HashSet::new());
+    if definition.discriminants().is_empty() && definition.tag().is_none() {
+        return Ok(Vec::new());
+    }
+
+    for variant in 0..to_u32(definition.variants().len()) {
+        let value = definition
+            .discriminant_at(table, variant)
+            .ok_or(Error::Uncomputed)?;
+        if definition
+            .tag()
+            .unwrap_or(types::IntTy::Isize)
+            .bits_of(value)
+            .is_none()
+            || !seen.insert(value)
+        {
+            return Err(Error::InvalidDiscriminant);
+        }
+        all.push(value);
+    }
+    Ok(as_words(&all))
+}
+
+fn as_words(values: &[i128]) -> Vec<i64>
+    requires { All IsWord values.now }
+    ensures { result ≡ map as_word values.now }
+{
+    let mut words = Vec::new();
+    for &value in values {
+        words.push(as_word(value));
+    }
+    words
+}
+
+fn as_word(value: i128) -> i64
+    requires { IsWord value }
+    ensures { result ≡ as_word value }
+{
+    if value < 1 << 63 {
+        value as i64
+    } else {
+        (value - (1 << 64)) as i64
+    }
+}
+
+pub(crate) fn tag_for(int: types::IntTy) -> IntTy
+    ensures { int_ty_of result ≡ tag_of int }
+{
+    match int {
+        types::IntTy::U8 => IntTy::U8,
+        types::IntTy::U16 => IntTy::U16,
+        types::IntTy::U32 => IntTy::U32,
+        types::IntTy::U64 | types::IntTy::Usize => IntTy::U64,
+        types::IntTy::U128 => IntTy::U128,
+        types::IntTy::I8 => IntTy::I8,
+        types::IntTy::I16 => IntTy::I16,
+        types::IntTy::I32 => IntTy::I32,
+        types::IntTy::I64 | types::IntTy::Isize => IntTy::I64,
+        types::IntTy::I128 => IntTy::I128,
+    }
+}

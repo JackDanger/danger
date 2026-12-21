@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The jump on an enum's variant, or on its tag.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.assembler.specs.Assembler use Label, Placement, label_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Instructions use Rax
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, ShapeId, fixed_repr, is_fixed, is_placed, local_ty
+from Rattle.x64_refinement.specs.Internal.Statement.Cases use Case, target_of, with_key
+from Rattle.x64_refinement.specs.Internal.Statement.Keys use
+    JumpOnVariant, by_tag, cases_for, tag_for_key
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, along, at_address, past_reserves, the_context
+from Rattle.x64_refinement.specs.Lemmas.Changes use IsInside
+from Rattle.x64_refinement.specs.Lemmas.Control.Cases use run_jump_to_case
+from Rattle.x64_refinement.specs.Lemmas.Control.Correct use waiting_for
+from Rattle.x64_refinement.specs.Lemmas.Invariant use CanHold, Ready, Scope, kept, placed_facts
+from Rattle.x64_refinement.specs.Lemmas.Places.Variants use
+    FindsKey, IsKeyFor, IsTagOf, finds_key_at, finds_key_of, variant_fits
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr, repr_of_type
+from RattleDenotation.Context use Context, as_bits, has_type
+from RattleDenotation.Denotation use Flow, finish_with, reserving, run_action, run_statement
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, evaluate, update
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Rvalue, Ty, local_types, u32
+from RattleLanguage.Value use Value, int
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (plan : Plan) (shape : ShapeId) (word variant : ℕ) (it : IsTagOf plan shape word variant)
+    (default : Label) where
+  -- A key has the word as its tag just when it is the variant.
+  one_case : (key : ℕ) (label : Label) (rest : List Case) (tag : Option ℕ)
+      → tag_for_key plan shape key ≡ tag
+      → target_of (with_key tag label rest) default word
+        ≡ cond (eqb variant key) label (target_of rest default word)
+  one_case key _ _ none has_none =
+      let differs : eqb variant key ≡ false =
+        by_test (eqb variant key)
+          (λ same.
+            let is_it : key ≡ variant = grind_qf only same in
+            absurd (grind_qf only (rw is_it at has_none, it.is_counted, it.is_own)))
+          λ other. other in
+      rw differs
+  one_case key _ _ (some own) has_tag =
+      let (is_counted, is_own) : (key < plan.shapes.variant_count shape)
+          × (plan.shapes.tag_of_variant shape key ≡ some own) =
+        grind_qf only has_tag in
+      let same : eqb word own ≡ eqb variant key =
+        by_test (eqb word own)
+          (λ hits.
+            let is_word : own ≡ word = grind_qf only hits in
+            grind_qf only (hits, it.is_alone key is_counted (is_own ∙ ap some is_word)))
+          λ misses.
+            by_test (eqb variant key)
+              (λ is_key.
+                let is_it : key ≡ variant = grind_qf only is_key in
+                absurd (grind_qf only (misses, rw is_it at is_own, it.is_own)))
+              λ other. misses ∙ sym other in
+      rw same
+
+  target_by_tag : (cases : List Case)
+      → target_of (by_tag plan shape cases) default word ≡ target_of cases default variant
+  target_by_tag [] = refl
+  target_by_tag (first ∷ rest) =
+      one_case first.0 first.1 (by_tag plan shape rest) _ refl
+      ∙ ap (cond (eqb variant first.0) first.1) (target_by_tag rest)
+
+target_for :
+    (plan : Plan) (tags : Option ShapeId) (word variant : ℕ) (cases : List Case) (default : Label)
+    → IsKeyFor plan tags word variant
+    → target_of (cases_for plan tags cases) default word ≡ target_of cases default variant
+target_for plan (some shape) word variant cases default it =
+    target_by_tag plan shape word variant it default cases
+target_for _ none _ _ cases default same = ap (target_of cases default) same
+
+pub key_bits : (context : Context) (locals : Locals) (local : Local) (variant bits : ℕ) (ty : Ty)
+    → has_type context (int u32 (pos variant)) ty ≡ true
+    → bind
+        (Expressions.read context (update locals local (int u32 (pos variant))) (Mir.copy local))
+        as_bits
+      ≡ some bits
+    → variant ≡ bits
+key_bits context _ local variant _ ty is_typed gives =
+    let same : eqb local local ≡ true = grind_qf only in
+    grind_qf only (variant_fits context variant ty is_typed, rw same at gives)
+
+pub word_is_unplaced : {linked : Linked} (this : Activation linked) (local : Local) (variant : ℕ)
+    → CanHold this local (int u32 (pos variant))
+    → ¬ (is_placed this.plan local ≡ true)
+word_is_unplaced this local variant can_hold is_so =
+    let value = int u32 (pos variant) in
+    let by_repr : (repr : Repr) → is_fixed repr ≡ true → ¬ (HasRepr this repr value) = elim [
+      | fixed_repr _ _ ↦ λ _ fixed. cc only fixed.3
+      | _ ↦ λ never _. cc only never
+    ] in
+    by_repr _ (placed_facts this.plan local is_so).1
+      (repr_of_type this (local_ty this.plan local) value can_hold.is_typed)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (local : Local) where
+  abbrev Jumps : Rvalue → List Case → (default : Label) → Type 0
+  Jumps rvalue cases default =
+      (locals : Locals) (h : Heap) (s : Core) (rest : Flow → Computation)
+      → IsInside this aim.frames
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → ((variant : ℕ) (after : Heap) (t : Core)
+          → Ready scope scope.bottom locals after.shared (kept t)
+          → At aim
+              (finish_with (the_context this) (local_types this.plan.f) locals local
+                  (int u32 (pos variant))
+                >>= rest)
+              after (label_address at (target_of cases default variant)) t)
+      → At aim
+          (reserving (is_some (late_method (Mir.assign local rvalue))) for_tables (
+              run_statement (the_context this) (local_types this.plan.f) (Mir.assign local rvalue)
+                locals)
+            >>= rest)
+          h from s
+
+  jumps_after :
+      (rvalue : Rvalue) (cases : List Case) (default : Label)
+      (code : JumpOnVariant this.plan rvalue cases default at from to)
+      → FindsKey aim scope from code.code.middle rvalue code.tags
+      → (locals : Locals) (h : Heap) (s : Core) (next : Value → Computation)
+      → IsInside this aim.frames
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → ((variant : ℕ) (after : Heap) (t : Core)
+          → Ready scope scope.bottom locals after.shared (kept t)
+          → At aim
+              (next (int u32 (pos variant)))
+              after
+              (label_address at (target_of cases default variant))
+              t)
+      → At aim
+          (run_action (evaluate (the_context this) locals rvalue) >>= next)
+          (waiting_for none h)
+          from s
+  jumps_after _ cases default code finds locals h s next is_running ready rest =
+      finds locals (waiting_for none h) s next
+        (is_running, record { may_build = λ is_late. is_late }) ready
+        λ variant after t now is_key.
+          run_jump_to_case at false (cases_for this.plan code.tags cases) default _ to
+            (t.register Rax) t code.code.rest refl
+            λ u still.
+              at_address
+                (ap (label_address at)
+                  (sym (target_for this.plan code.tags _ variant cases default is_key)))
+                (rest variant after u
+                  (subst⁻¹ (Ready scope scope.bottom locals after.shared) still now))
+
+  pub run_jump_on_variant : (rvalue : Rvalue) (cases : List Case) (default : Label)
+      → JumpOnVariant this.plan rvalue cases default at from to
+      → Jumps rvalue cases default
+  run_jump_on_variant (Mir.variant_of source) cases default code locals h s rest inside ready next =
+      past_reserves (
+        along (bind_assoc _ _ rest) (
+          jumps_after _ cases default code
+            (finds_key_of at aim scope from _ source code.tags code.code.first) locals h s _ inside
+            ready next))
+  run_jump_on_variant (Mir.variant_at place) cases default code locals h s rest inside ready next =
+      past_reserves (
+        along (bind_assoc _ _ rest) (
+          jumps_after _ cases default code
+            (finds_key_at at aim scope from _ place code.tags code.code.first) locals h s _ inside
+            ready next))
+  run_jump_on_variant _ _ _ code _ _ _ _ _ _ _ = absurd code.code.first

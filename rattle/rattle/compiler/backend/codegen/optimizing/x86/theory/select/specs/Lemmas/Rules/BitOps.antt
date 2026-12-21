@@ -1,0 +1,383 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The forms of POPCNT, LZCNT, BMI1 and BMI2: one instruction that writes d's own register from a
+-- place and, for some, a general register.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.ids.types use Class
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Reg as XReg, Size
+from Rattle.mid.specs.Graph use Graph as MidGraph, Line
+from Rattle.mid.specs.Meaning use Regs as Words, operand
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, Inst as MidInst, Operand, Reg-Type as Reg
+from Rattle.selected.specs.Lemmas.Kit use
+    Keeps, Keeps-then, Runs-Fit, Runs-append, Runs-map, StaysGeneral, Tidy, runs-op
+from Rattle.selected.specs.Lemmas.Lines use Gives, Value
+from Rattle.selected.specs.Lemmas.Registers use Runs-none
+from Rattle.selected.specs.Lemmas.Values use bin_of
+from Rattle.selected.specs.Selected use Becomes, Live, Moment, Runs
+from Rattle.wide_low.specs.Meaning use core, from_core
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst, Regs
+from Rattle.x64.specs.Bitwise use bits_flags, bits_val, rorx_val, three_flags, three_val
+from Rattle.x64.specs.Flags use Flags
+from Rattle.x64.specs.Meaning use exec_op, meaning as row
+from Rattle.x64.specs.Places use rdx, rm
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use BitsOp, Op-Type as Op, Rm, ThreeOp
+from Rattle.x64_select_theory.specs.At use Choice, Past
+from Rattle.x64_select_theory.specs.Chip use chip
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg
+from Rattle.x64_select_theory.specs.Lemmas.Operands use lands_here
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Alu use cut-lt, is_cut-lt, low-cut
+from Rattle.x64_select_theory.specs.Lemmas.Sources use Supplies
+from Rattle.x64_theory.specs.Lemmas.Product use high_half_eq, low_half_eq
+from Rattle.x64_theory.specs.Lemmas.Shifts use rorx_rol
+from RattleLemmas.Bits use count_low_ones, count_ones
+from RattleLemmas.Instructions use perform, read
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Bits.Counting use count_ones_step
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width, bits, w64
+from RattleLemmas.Words use low_part, rotate_left_within, truncate
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt, mod-mod
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the words
+abbrev pub bits_of : BitsOp → Size → Operand → Value
+bits_of o s x = λ area ρ m. bits_val o (size s) (truncate (size s) (operand ρ x))
+
+abbrev pub three_of : ThreeOp → Size → Operand → Operand → Value
+three_of o s x y = λ area ρ m.
+    three_val o (size s) (truncate (size s) (operand ρ x)) (truncate (size s) (operand ρ y))
+
+abbrev pub rot_of : Size → Operand → ℕ → Value
+rot_of s x n = λ area ρ m.
+    rotate_left_within (size s) (truncate (size s) (operand ρ x))
+      ((bits (size s) - n % bits (size s)) % bits (size s))
+
+-- a count over enough digits is the count of the number
+pub ones_in_lem : (d n : ℕ) → n < 2 ^ d → count_low_ones d n ≡ count_ones n
+unfolding count_low_ones count_ones
+ones_in_lem zero n h = let e : n ≡ 0 = omega in rw e
+ones_in_lem (suc d) n h =
+    ap (λ (x : ℕ). n % 2 + x) (ones_in_lem d (n / 2) omega) ∙ sym (count_ones_step n)
+
+-- ---- what the instructions do
+pub exec_Bits : (o : BitsOp) (s : Size) (g : XReg) (p : Rm) (c : Core) (n : ℕ)
+    → read c (rm (size s) p) ≡ some n
+    → exec_op (Op.Bits o s g p) c
+      ≡ some (
+          set_gpr
+            (set_flags c (bits_flags o (size s) (low_part (size s) n)))
+            g.n
+            (bits_val o (size s) (low_part (size s) n)))
+unfolding perform row
+exec_Bits o s g p c n e = rw e
+
+pub exec_rorx : (s : Size) (g : XReg) (p : Rm) (k : ℕ) (c : Core) (n : ℕ)
+    → read c (rm (size s) p) ≡ some n
+    → exec_op (Op.Rorx s g p k) c
+      ≡ some (set_gpr (set_flags c c.flags) g.n (rorx_val (size s) (low_part (size s) n) k))
+unfolding perform row
+exec_rorx s g p k c n e = rw e
+
+pub exec_Three : (o : ThreeOp) (s : Size) (g : XReg) (p : Rm) (b : XReg) (c : Core) (n : ℕ)
+    → read c (rm (size s) p) ≡ some n
+    → exec_op (Op.Three o s g p b) c
+      ≡ some (
+          set_gpr
+            (set_flags c (
+              three_flags o (size s) (low_part (size s) n) (low_part (size s) (c.gpr b.n)) c.flags))
+            g.n
+            (three_val o (size s) (low_part (size s) n) (low_part (size s) (c.gpr b.n))))
+unfolding perform row
+exec_Three o s g p b c n e = rw e
+
+-- a second write of a register is the only one that shows
+Cond-over : (t : Bool) (a b x : ℕ) → cond t b (cond t a x) ≡ cond t b x
+Cond-over true a b x = refl
+Cond-over false a b x = refl
+
+set_over : (c : Core) (r a b : ℕ) → set_gpr (set_gpr c r a) r b ≡ set_gpr c r b
+unfolding update
+set_over c r a b =
+    ap
+      (λ (g : ℕ → ℕ). record {
+        gpr = g;
+        vec = c.vec;
+        high = c.high;
+        mask = c.mask;
+        flags = c.flags;
+        mem = c.mem;
+        perm = c.perm;
+      })
+      (fun_ext λ q. Cond-over (eqb q r) a b (c.gpr q))
+
+pub exec_mulx : (s : Size) (g : XReg) (p : Rm) (c : Core) (n : ℕ)
+    → read c (rm (size s) p) ≡ some n
+    → exec_op (Op.Mulx s g g p) c
+      ≡ some (
+          set_gpr (set_flags c c.flags) g.n (
+            truncate (size s) (low_part (size s) (c.gpr rdx))
+            * truncate (size s) (low_part (size s) n)
+            / 2 ^ bits (size s)))
+unfolding perform row
+exec_mulx s g p c n e = rw (e, set_over (set_flags c c.flags) g.n _ _, high_half_eq)
+
+-- both halves of a product, each to a register of its own
+pub exec_mulx_both : (h l : XReg) (p : Rm) (c : Core) (n : ℕ)
+    → read c (rm w64 p) ≡ some n
+    → c.gpr rdx < 2 ^ 64
+    → n < 2 ^ 64
+    → exec_op (Op.Mulx Size.S64 h l p) c
+      ≡ some (
+          set_gpr
+            (set_gpr (set_flags c c.flags) l.n (c.gpr rdx * n % 2 ^ 64))
+            h.n
+            (c.gpr rdx * n / 2 ^ 64))
+unfolding perform row
+exec_mulx_both h l p c n e f g = rw (e, low_half_eq, high_half_eq, mod-eq_of_lt f, mod-eq_of_lt g)
+
+-- what two written registers leave is what must stay, where neither need stay
+both_Keeps : (κ : Choice) (after : Live) (d : ℕ) (t : Regs) (c : Core) (a b u v : ℕ)
+    → c.gpr ≡ t.gpr
+    → c.vec ≡ t.vec
+    → ¬ (StaysGeneral κ after d a)
+    → ¬ (StaysGeneral κ after d b)
+    → Keeps κ after d t (from_core t (set_gpr (set_gpr (set_flags c c.flags) a u) b v))
+both_Keeps κ after d t c a b u v e k free-a free-b = record {
+  general = λ g s.
+      update_other _ b v g (λ x. free-b (subst (StaysGeneral κ after d) x s))
+      ∙ update_other _ a u g (λ x. free-a (subst (StaysGeneral κ after d) x s))
+      ∙ ap (λ (h : ℕ → ℕ). h g) e;
+  vector = λ x s. ap (λ (h : ℕ → ℕ). h x) k;
+}
+
+mod _ (π : ℕ → Places) (G : MidGraph) (L : Graph) (κ : Choice) where
+  -- as from-place, where the word may rest on what the lines before it did
+  pub from_one :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (w : Width) (d : Reg)
+      (y : Operand) (f : Value) (p : Rm) (pre : List LowInst) (op : Op) (F : Core → ℕ → Flags)
+      (A : ℕ → ℕ)
+      → ((c : Core) (n : ℕ)
+          → read c (rm w p) ≡ some n
+          → exec_op op c ≡ some (set_gpr (set_flags c (F c n)) (32 + d.id) (A n)))
+      → ((area : ℕ) (ρ : Words) (m : Mem)
+          → Past area past ρ m
+          → (n : ℕ) → low_part w n ≡ truncate w (operand ρ y)
+          → A n ≡ f area ρ m)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Gives i d.id f
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first.
+        Runs pre t m λ t₁ m₁. (m₁ ≡ m) × Keeps κ after d.id t t₁ × Supplies t₁ m₁ w p (operand ρ y))
+      → Becomes π G L κ past live i (pre ++ [ Inst.Op op ]) after
+  from_one past live after tidy i w d y f p pre op F A exec answer l c gives more prepared =
+      lands_here π G L κ past live after tidy i f d pre op l c gives more
+        λ area ρ m t first past' st q.
+          Runs-map pre t m _ _
+            (λ t₁ m₁ u.
+              let sup = u.2 in
+              let fl = F (core t₁ m₁) sup.word in
+              (u.0, (u.1, fl,
+                exec (core t₁ m₁) sup.word sup.reads
+                  ∙ ap (λ (n : ℕ). some (set_gpr (set_flags (core t₁ m₁) fl) (32 + d.id) n))
+                      (answer area ρ m past' sup.word sup.same))))
+            (prepared area ρ m t first past' st)
+
+  pub Bits-Line :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (o : BitsOp) (s : Size)
+      (d : Reg) (x : Operand) (f : Value) (p : Rm) (pre : List LowInst)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Gives i d.id f
+      → ((area : ℕ) (ρ : Words) (m : Mem)
+          → Past area past ρ m
+          → bits_of o s x area ρ m ≡ f area ρ m)
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first.
+        Runs pre t m
+          λ t₁ m₁. (m₁ ≡ m) × Keeps κ after d.id t t₁ × Supplies t₁ m₁ (size s) p (operand ρ x))
+      → Becomes π G L κ past live i (pre ++ [ Inst.Op (Op.Bits o s (vreg d) p) ]) after
+  Bits-Line past live after tidy i o s d x f p pre l c gives same more prepared =
+      from_one past live after tidy i (size s) d x f p pre (Op.Bits o s (vreg d) p)
+        (λ h n. bits_flags o (size s) (low_part (size s) n))
+        (λ n. bits_val o (size s) (low_part (size s) n)) (λ h n e. exec_Bits o s (vreg d) p h n e)
+        (λ area ρ m q n e. rw e (same area ρ m q)) l c gives more prepared
+
+  pub rorx_Line :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (s : Size) (d : Reg)
+      (x : Operand) (k : ℕ) (f : Value) (p : Rm) (pre : List LowInst)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Gives i d.id f
+      → ((area : ℕ) (ρ : Words) (m : Mem) → Past area past ρ m → rot_of s x k area ρ m ≡ f area ρ m)
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first.
+        Runs pre t m
+          λ t₁ m₁. (m₁ ≡ m) × Keeps κ after d.id t t₁ × Supplies t₁ m₁ (size s) p (operand ρ x))
+      → Becomes π G L κ past live i (pre ++ [ Inst.Op (Op.Rorx s (vreg d) p k) ]) after
+  rorx_Line past live after tidy i s d x k f p pre l c gives same more prepared =
+      from_one past live after tidy i (size s) d x f p pre (Op.Rorx s (vreg d) p k) (λ h n. h.flags)
+        (λ n. rorx_val (size s) (low_part (size s) n) k) (λ h n e. exec_rorx s (vreg d) p k h n e)
+        (λ area ρ m q n e.
+          rw (e, rorx_rol (size s) _ (cut-lt (size s) (operand ρ x)) k) (same area ρ m q))
+        l c gives more prepared
+
+  -- an operation that puts in d's register a function of a place and of a general register
+  pub from_two :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (w : Width) (d : Reg)
+      (y z : Operand) (f : Value) (p : Rm) (b : XReg) (pre : List LowInst) (op : Op)
+      (F : Core → ℕ → Flags) (A : ℕ → ℕ → ℕ)
+      → ((c : Core) (n : ℕ)
+          → read c (rm w p) ≡ some n
+          → exec_op op c ≡ some (set_gpr (set_flags c (F c n)) (32 + d.id) (A n (c.gpr b.n))))
+      → ((area : ℕ) (ρ : Words) (m : Mem)
+          → Past area past ρ m
+          → (n u : ℕ) → low_part w n ≡ truncate w (operand ρ y)
+          → u < 2 ^ 64
+          → u ≡ operand ρ z
+          → A n u ≡ f area ρ m)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Gives i d.id f
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first. Runs pre t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps κ after d.id t t₁
+        × (t₁.gpr b.n ≡ operand ρ z)
+        × Supplies t₁ m₁ w p (operand ρ y))
+      → Becomes π G L κ past live i (pre ++ [ Inst.Op op ]) after
+  from_two past live after tidy i w d y z f p b pre op F A exec answer l c gives more prepared =
+      lands_here π G L κ past live after tidy i f d pre op l c gives more
+        λ area ρ m t first past' st q.
+          Runs-map pre t m _ _
+            (λ t₁ m₁ h.
+              let u = h.0 in
+              let sup = u.3 in
+              let fl = F (core t₁ m₁) sup.word in
+              (u.0, (u.1, fl,
+                exec (core t₁ m₁) sup.word sup.reads
+                  ∙ ap (λ (n : ℕ). some (set_gpr (set_flags (core t₁ m₁) fl) (32 + d.id) n))
+                      (answer area ρ m past' sup.word (t₁.gpr b.n) sup.same (h.1.general b.n)
+                        u.2))))
+            (Runs-Fit chip pre t m _ st.fit st.bytes (prepared area ρ m t first past' st))
+
+  pub Three-Line :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (o : ThreeOp) (s : Size)
+      (d : Reg) (y z : Operand) (f : Value) (p : Rm) (b : XReg) (pre : List LowInst)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Gives i d.id f
+      → ((area : ℕ) (ρ : Words) (m : Mem)
+          → Past area past ρ m
+          → three_of o s y z area ρ m ≡ f area ρ m)
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first. Runs pre t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps κ after d.id t t₁
+        × (t₁.gpr b.n ≡ operand ρ z)
+        × Supplies t₁ m₁ (size s) p (operand ρ y))
+      → Becomes π G L κ past live i (pre ++ [ Inst.Op (Op.Three o s (vreg d) p b) ]) after
+  Three-Line past live after tidy i o s d y z f p b pre l c gives same more prepared =
+      from_two past live after tidy i (size s) d y z f p b pre (Op.Three o s (vreg d) p b)
+        (λ h n.
+          three_flags o (size s) (low_part (size s) n) (low_part (size s) (h.gpr b.n)) h.flags)
+        (λ n u. three_val o (size s) (low_part (size s) n) (low_part (size s) u))
+        (λ h n e. exec_Three o s (vreg d) p b h n e)
+        (λ area ρ m q n u e fit is. rw (e, low-cut s u fit, is) (same area ρ m q)) l c gives more
+        prepared
+
+  -- the high half of a product, with rdx the first operand
+  pub mulx_Line :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (s : Size) (d : Reg)
+      (x y : Operand) (f : Value) (p : Rm) (pre : List LowInst)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Gives i d.id f
+      → ((area : ℕ) (ρ : Words) (m : Mem)
+          → Past area past ρ m
+          → truncate (size s) (operand ρ x) * truncate (size s) (operand ρ y) / 2 ^ bits (size s)
+            ≡ f area ρ m)
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first. Runs pre t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps κ after d.id t t₁
+        × (t₁.gpr rdx ≡ operand ρ x)
+        × Supplies t₁ m₁ (size s) p (operand ρ y))
+      → Becomes π G L κ past live i (pre ++ [ Inst.Op (Op.Mulx s (vreg d) (vreg d) p) ]) after
+  mulx_Line past live after tidy i s d x y f p pre l c gives same more prepared =
+      from_two past live after tidy i (size s) d y x f p (record { n = rdx }) pre
+        (Op.Mulx s (vreg d) (vreg d) p) (λ h n. h.flags)
+        (λ n u.
+          truncate (size s) (low_part (size s) u)
+          * truncate (size s) (low_part (size s) n)
+          / 2 ^ bits (size s))
+        (λ h n e. exec_mulx s (vreg d) p h n e)
+        (λ area ρ m q n u e fit is.
+          rw (e, low-cut s u fit, is, mod-mod (operand ρ x), mod-mod (operand ρ y))
+            (same area ρ m q))
+        l c gives more prepared
+
+  -- one multiplication with rdx the first operand, whose halves go to two registers
+  pub product_by_mulx :
+      (past : List Line) (live after : Live) (d : ℕ) (lo hi : Reg) (x y : Operand) (p : Rm)
+      (pre : List LowInst)
+      → lo.id ≢ hi.id
+      → ¬ (StaysGeneral κ after d (32 + lo.id))
+      → ¬ (StaysGeneral κ after d (32 + hi.id))
+      → Moment π G L κ past live (λ area ρ m t first. Runs pre t m λ t₁ m₁.
+        (m₁ ≡ m)
+        × Keeps κ after d t t₁
+        × (t₁.gpr rdx ≡ operand ρ x)
+        × Supplies t₁ m₁ w64 p (operand ρ y))
+      → Moment π G L κ past live λ area ρ m t first.
+        Runs (pre ++ [ Inst.Op (Op.Mulx Size.S64 (vreg hi) (vreg lo) p) ]) t m λ t' m'.
+          (m' ≡ m)
+          × Keeps κ after d t t'
+          × (t'.gpr (32 + lo.id) ≡ bin_of BinOp.Mul Size.S64 x y area ρ m)
+          × (t'.gpr (32 + hi.id) ≡ bin_of BinOp.MulHigh Size.S64 x y area ρ m)
+  unfolding bin
+  product_by_mulx past live after d lo hi x y p pre ne free-lo free-hi prepared area ρ m t first
+        past' st =
+      let goal : Regs → Mem → Type 0 = λ t' m'.
+        (m' ≡ m)
+        × Keeps κ after d t t'
+        × (t'.gpr (32 + lo.id) ≡ bin_of BinOp.Mul Size.S64 x y area ρ m)
+        × (t'.gpr (32 + hi.id) ≡ bin_of BinOp.MulHigh Size.S64 x y area ρ m) in
+      Runs-append pre [ Inst.Op (Op.Mulx Size.S64 (vreg hi) (vreg lo) p) ] t m goal (
+        Runs-map pre t m _ _
+          (λ t₁ m₁ h.
+            let u = h.0 in
+            let sup = u.3 in
+            let a = t₁.gpr rdx in
+            let l = a * sup.word % 2 ^ 64 in
+            let k = a * sup.word / 2 ^ 64 in
+            let first-is : a ≡ truncate w64 (operand ρ x) =
+              low-cut Size.S64 a (h.1.general rdx) ∙ ap (truncate w64) u.2 in
+            let both : a * sup.word ≡ truncate w64 (operand ρ x) * truncate w64 (operand ρ y) =
+              ap₂ ◌*◌ first-is sup.same in
+            runs-op (Op.Mulx Size.S64 (vreg hi) (vreg lo) p) [] t₁ m₁ goal _
+              (exec_mulx_both (vreg hi) (vreg lo) p (core t₁ m₁) sup.word sup.reads
+                (h.1.general rdx) (is_cut-lt w64 _ sup.same))
+              (Runs-none _ m₁ goal (u.0,
+                Keeps-then κ after d u.1 (
+                  both_Keeps κ after d t₁ (core t₁ m₁) (32 + lo.id) (32 + hi.id) l k refl refl
+                    free-lo free-hi),
+                update_other _ (32 + hi.id) k (32 + lo.id) (λ e. ne omega)
+                  ∙ update_same _ (32 + lo.id) l
+                  ∙ ap (λ (n : ℕ). n % 2 ^ 64) both,
+                update_same _ (32 + hi.id) k ∙ ap (λ (n : ℕ). n / 2 ^ 64) both)))
+          (Runs-Fit chip pre t m _ st.fit st.bytes (prepared area ρ m t first past' st)))

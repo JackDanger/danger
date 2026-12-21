@@ -1,0 +1,228 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Prices a function, for O3's inlining.
+
+use crate::walk::holds_bodies;
+use mir::{BinaryOp, Body, BodyList, IntTy, Intrinsic, Operand, Rvalue, Statement, Ty};
+
+/// What a call costs, besides one for each argument.
+const CALL: u32 = 5;
+
+/// What choosing an arm that has keys costs.
+pub const TEST: u32 = 1;
+
+/// What O3 declines costs more than any fuel, so that it doesn't spread to a caller.
+const DECLINED: u32 = 1 << 24;
+
+/// Which part of a statement a walk goes on with.
+#[derive(Clone, Copy)]
+pub enum Part {
+    /// The body of a function, a block, a loop or a storage, or what follows a storage.
+    Plain,
+    Arm,
+    AfterTarget,
+    /// With the state of the branch around this one.
+    AfterBranch(Arms),
+}
+
+/// The branch whose arms are being added up.
+#[derive(Clone, Copy)]
+pub struct Arms {
+    /// The cost of all that came before the arm at hand.
+    before: u32,
+    /// How many arms with keys come after it.
+    keyed: usize,
+    is_first: bool,
+}
+
+/// Adds up about how many instructions a body takes. It is shown the statements in written order.
+#[derive(Clone, Copy)]
+pub struct Cost {
+    pub total: u32,
+    has_stopped: bool,
+    /// The cost up to the last statement that jumps, and whether there is one.
+    jumped: u32,
+    has_jumps: bool,
+    arms: Arms,
+}
+
+impl Cost {
+    pub const NOTHING: Cost = Cost {
+        total: 0,
+        has_stopped: false,
+        jumped: 0,
+        has_jumps: false,
+        arms: Arms {
+            before: 0,
+            keyed: 0,
+            is_first: false,
+        },
+    };
+
+    #[inline]
+    pub fn add(&mut self, statement: &Statement<'_>) {
+        self.total = self.total.saturating_add(own_cost(statement));
+        self.has_stopped = is_stop(statement);
+        if self.has_stopped && self.has_jumps {
+            let since = self.total.saturating_sub(self.jumped);
+            self.total = self.jumped.saturating_add(aborting(since));
+        }
+    }
+
+    /// For a statement that holds bodies, once it is added. Gives the parts inside it and after it.
+    #[inline]
+    pub fn enter(&mut self, statement: &Statement<'_>) -> (Part, Part) {
+        let outer = self.arms;
+        match statement {
+            Statement::Cond(..) => {
+                self.open_branch(1);
+                self.jumped = 0;
+                (Part::Arm, Part::AfterBranch(outer))
+            }
+            Statement::Switch(_, arms, _) => {
+                self.open_branch(arms.len());
+                (Part::Arm, Part::AfterBranch(outer))
+            }
+            Statement::WithStorage(..) => (Part::Plain, Part::Plain),
+            _ => (Part::Plain, Part::AfterTarget),
+        }
+    }
+
+    /// Before the statements of each part, also if it has none.
+    #[inline]
+    pub fn go_on(&mut self, part: Part) {
+        match part {
+            Part::Plain => {}
+            Part::Arm if self.arms.is_first => self.arms.is_first = false,
+            Part::Arm => {
+                self.arms.before = self.with_arm();
+                self.open_arm();
+            }
+            Part::AfterTarget => (self.has_stopped, self.jumped) = (false, self.total),
+            Part::AfterBranch(outer) => {
+                self.total = self.with_arm();
+                (self.has_stopped, self.jumped, self.arms) = (false, self.total, outer);
+            }
+        }
+    }
+
+    fn open_branch(&mut self, keyed: usize) {
+        self.has_jumps = true;
+        self.arms = Arms {
+            before: self.total,
+            keyed,
+            is_first: true,
+        };
+        self.open_arm();
+    }
+
+    fn open_arm(&mut self) {
+        self.total = if self.arms.keyed > 0 { TEST } else { 0 };
+        self.arms.keyed = self.arms.keyed.saturating_sub(1);
+        (self.has_stopped, self.jumped) = (false, self.total);
+    }
+
+    /// The cost up to the end of the arm at hand.
+    fn with_arm(&self) -> u32 {
+        let early = if self.has_stopped {
+            aborting(self.jumped)
+        } else {
+            self.jumped
+        };
+        let own = early.saturating_add(self.total.saturating_sub(self.jumped));
+        self.arms.before.saturating_add(own)
+    }
+}
+
+pub fn cost_of(body: Body<'_>) -> u32 {
+    let (mut cost, mut later) = (Cost::NOTHING, BodyList::new());
+    later.push(body, Part::Plain);
+    while let Some((next, part)) = later.pop() {
+        cost.go_on(part);
+        add_body(next, &mut cost, &mut later);
+    }
+    cost.total
+}
+
+/// Stops after a statement that holds bodies, and leaves those and the rest for later.
+fn add_body<'b>(mut body: Body<'b>, cost: &mut Cost, later: &mut BodyList<'b, Part>) {
+    while let Some(statement) = &body.next() {
+        cost.add(statement);
+        if holds_bodies(statement) {
+            let (inside, after) = cost.enter(statement);
+            later.push(body, after);
+            return later.enter(statement, inside);
+        }
+    }
+}
+
+/// What counts of code that ends by aborting, which is out of the way.
+pub fn aborting(cost: u32) -> u32 {
+    if cost >= DECLINED {
+        cost
+    } else {
+        cost.div_ceil(16)
+    }
+}
+
+pub fn own_cost(statement: &Statement<'_>) -> u32 {
+    match statement {
+        Statement::Assign(_, rvalue) => computing(rvalue),
+        Statement::Store(..) | Statement::Vector(..) | Statement::Loop(_) => 1,
+        Statement::Call(_, _, operands) | Statement::Bulk(_, _, operands) => {
+            call_cost(operands.len())
+        }
+        _ => 0,
+    }
+}
+
+pub fn call_cost(arguments: usize) -> u32 {
+    CALL.saturating_add(u32::try_from(arguments).unwrap_or(u32::MAX))
+}
+
+/// Moves between locals, casts, and the arithmetic that an address folds are taken to be free.
+fn computing(rvalue: &Rvalue<'_>) -> u32 {
+    match rvalue {
+        Rvalue::Operand(_)
+        | Rvalue::Cast(..)
+        | Rvalue::TruncatingCast(..)
+        | Rvalue::ChooseBits(..)
+        | Rvalue::Extract(..)
+        | Rvalue::VariantOf(_)
+        | Rvalue::AddressOf(_)
+        | Rvalue::SizeOf(_)
+        | Rvalue::AlignOf(_)
+        | Rvalue::Binary(BinaryOp::Mul(_), _, _, Operand::Constant(_, 1 | 2 | 4 | 8))
+        | Rvalue::Intrinsic(Intrinsic::Addr | Intrinsic::WithAddr | Intrinsic::Transmute(..), _) =>
+            { 0 }
+        // Each operation on floats comes between two of these and a choice of bits.
+        Rvalue::RoundingCast(_, Ty::Float(from), Ty::MaybeNan(to), _) if from == to => 0,
+        Rvalue::Binary(BinaryOp::Rem(_), Ty::Float(_) | Ty::MaybeNan(_), _, _) => call_cost(2),
+        Rvalue::Binary(BinaryOp::CarrylessMul, Ty::Int(IntTy::U128 | IntTy::I128), ..) => DECLINED,
+        // Most fields stay in the registers that they were computed in.
+        Rvalue::Construct(_, _, fields) => call_cost(fields.len()).saturating_sub(CALL) / 4,
+        Rvalue::Intrinsic(
+            Intrinsic::Repeat(_)
+            | Intrinsic::SystemCall(_)
+            | Intrinsic::MapPages
+            | Intrinsic::UnmapPages
+            | Intrinsic::RemapPages
+            | Intrinsic::MapFile
+            | Intrinsic::AdviseFile
+            | Intrinsic::Wait
+            | Intrinsic::Wake
+            | Intrinsic::Spawn
+            | Intrinsic::Swap(..)
+            | Intrinsic::CompareExchange(..)
+            | Intrinsic::Fetch(..),
+            operands,
+        ) => call_cost(operands.len()),
+        _ => 1,
+    }
+}
+
+pub fn is_stop(statement: &Statement<'_>) -> bool {
+    matches!(statement, Statement::Abort(_) | Statement::Unreachable)
+}

@@ -1,0 +1,233 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A row does the same under wider permissions, and changes only the registers that it names.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌^◌
+from Rattle.x64_layout_theory.specs.Laid use Each
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use
+    Destination, MicroOp, Source, address_of, counted, gpr, literal, mask, mem, perform, read,
+    read_all, spread, to_counted, to_gpr, to_mask, to_mem, to_spread, to_vec, to_whole, vec, whole,
+    write, write_all, write_back
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write
+from RattleLemmas.Options use IfSome, Simulated
+from RattleLemmas.Processor use Architecture, Core, load, load_lanes, set_flags, store, store_lanes
+from RattleLemmas.Proofs.Memory use update_other
+from RattleLemmas.Proofs.Options use
+    IfSome-bind, IfSome-only_if, IfSome_found, Simulated-bind, Simulated-bind_same,
+    Simulated-only_if, Simulated_found
+from RattleLemmas.Tests use Passes
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌, ◌≡◌ as Same
+
+abbrev pub Allows : (can : Permission → Bool) (narrow wide : ℕ → Permission) → Type 0
+Allows can narrow wide = (address : ℕ) → Passes (can (narrow address)) → Passes (can (wide address))
+
+pub record IsWider (narrow wide : ℕ → Permission) : Type 0 where
+  pub reads : Allows can_read narrow wide
+  pub writes : Allows can_write narrow wide
+
+both : (a b c d : Bool)
+    → (Passes a → Passes c)
+    → (Passes b → Passes d)
+    → Passes (a && b)
+    → Passes (c && d)
+both true true true true _ _ _ = tt
+both true true true false _ second _ = second tt
+both true true false _ first _ _ = first tt
+both true false _ _ _ _ never = absurd never
+both false _ _ _ _ _ never = absurd never
+
+allowed_more : (can : Permission → Bool) (narrow wide : ℕ → Permission)
+    → Allows can narrow wide
+    → (size address : ℕ) → Passes (allowed can narrow size address)
+    → Passes (allowed can wide size address)
+unfolding allowed
+allowed_more _ _ _ _ zero _ = λ _. tt
+allowed_more can narrow wide allows (suc size) address =
+    both _ _ _ _ (allows address) (allowed_more can narrow wide allows size (suc address))
+
+mod _ {I : Architecture} (wide : ℕ → Permission) where
+  abbrev pub widened : Core I → Core I
+  widened core = record core { perm = wide }
+
+  abbrev Follows : Core I → Core I → Type 0
+  Follows after other = IsWider after.perm wide × (other ≡ widened after)
+
+  mod _ (core : Core I) (wider : IsWider core.perm wide) where
+    loads : (size address : ℕ)
+        → Simulated Same (load core size address) (load (widened core) size address)
+    loads size address =
+        Simulated-only_if Same _ _ _ _
+          λ may. (allowed_more can_read core.perm wide wider.reads size address may, refl)
+
+    stores : (size address value : ℕ)
+        → Simulated Follows
+            (store core size address value)
+            (store (widened core) size address value)
+    stores size address value =
+        Simulated-only_if Follows _ _ _ _ λ may.
+          (allowed_more can_write core.perm wide wider.writes size address may, (wider, refl))
+
+    loads_each : (size : ℕ) (places : List (Option ℕ))
+        → Simulated Same (load_lanes core size places) (load_lanes (widened core) size places)
+    unfolding load_lanes
+    loads_each _ [] = refl
+    loads_each size (none ∷ rest) =
+        let above = λ (high : ℕ). some (256 ^ size * high) in
+        Simulated-bind Same Same _ _ above above (loads_each size rest) λ _ _ same. rw same refl
+    loads_each size (some address ∷ rest) =
+        let joined = λ (lane high : ℕ). some (lane + 256 ^ size * high) in
+        Simulated-bind Same Same _ _ (λ lane. load_lanes core size rest >>= joined lane)
+          (λ lane. load_lanes (widened core) size rest >>= joined lane) (loads size address)
+          λ a b first.
+            Simulated-bind Same Same _ _ (joined a) (joined b) (loads_each size rest)
+              λ _ _ same. rw (first, same) refl
+
+    reads : (source : Source I) → Simulated Same (read core source) (read (widened core) source)
+    reads (gpr _) = refl
+    reads (vec _) = refl
+    reads (mask _) = refl
+    reads (literal _) = refl
+    reads (whole _ _) = refl
+    reads (mem _ size) = loads size _
+    reads (counted _ _) = loads _ _
+    reads (spread it) = loads_each it.size _
+    reads (address_of _) = refl
+
+    reads_all : (sources : List (Source I))
+        → Simulated Same (read_all core sources) (read_all (widened core) sources)
+    reads_all [] = refl
+    reads_all (first ∷ rest) =
+        let joined = λ (value : ℕ) (others : List ℕ). some (value ∷ others) in
+        Simulated-bind Same Same _ _ (λ value. read_all core rest >>= joined value)
+          (λ value. read_all (widened core) rest >>= joined value) (reads first)
+          λ a b one.
+            Simulated-bind Same Same _ _ (joined a) (joined b) (reads_all rest)
+              λ _ _ same. rw (one, same) refl
+
+  stores_each : (size : ℕ) (places : List (Option ℕ)) (value : ℕ) (core : Core I)
+      → IsWider core.perm wide
+      → Simulated Follows
+          (store_lanes core size places value)
+          (store_lanes (widened core) size places value)
+  unfolding store_lanes
+  stores_each _ [] _ _ wider = (wider, refl)
+  stores_each size (none ∷ rest) _ core wider = stores_each size rest _ core wider
+  stores_each size (some address ∷ rest) value core wider =
+      Simulated-bind Follows Follows _ _ _ _ (stores core wider size address value)
+        λ after _ (still, same). rw same (stores_each size rest _ after still)
+
+  writes : (registers : ℕ → ℕ) (core : Core I) (to : Destination I) (value : ℕ)
+      → IsWider core.perm wide
+      → Simulated Follows (write registers core to value) (write registers (widened core) to value)
+  writes _ _ (to_gpr _) _ wider = (wider, refl)
+  writes _ _ (to_vec _) _ wider = (wider, refl)
+  writes _ _ (to_whole _) _ wider = (wider, refl)
+  writes _ _ (to_mask _) _ wider = (wider, refl)
+  writes _ core (to_mem _ size) value wider = stores core wider size _ value
+  writes _ core (to_counted _ _) value wider = stores core wider _ _ value
+  writes _ core (to_spread it) value wider = stores_each it.size _ value core wider
+
+  writes_all : (registers : ℕ → ℕ) (places : List (Destination I)) (values : List ℕ) (core : Core I)
+      → IsWider core.perm wide
+      → Simulated Follows
+          (write_all registers places values core)
+          (write_all registers places values (widened core))
+  writes_all _ [] _ _ wider = (wider, refl)
+  writes_all _ (_ ∷ _) [] _ _ = tt
+  writes_all registers (to ∷ rest) (value ∷ values) core wider =
+      Simulated-bind Follows Follows _ _ _ _ (writes registers core to value wider)
+        λ after _ (still, same). rw same (writes_all registers rest values after still)
+
+  performs : (row : MicroOp I) (core : Core I)
+      → IsWider core.perm wide
+      → Simulated Follows (perform row core) (perform row (widened core))
+  unfolding perform
+  performs row core wider =
+      let rest =
+        λ (it : Core I) (values : List ℕ). write_back it row.writes (row.run values it.flags) in
+      Simulated-bind Same Follows _ _ (rest core) (rest (widened core))
+        (reads_all core wider row.reads)
+        λ values _ same. rw (← same) (
+          Simulated-bind_same Follows (row.run values core.flags) _ _
+            λ result. writes_all core.gpr row.writes result.0 (set_flags core result.1) wider)
+
+  pub performs_wider : (row : MicroOp I) (core after : Core I)
+      → IsWider core.perm wide
+      → perform row core ≡ some after
+      → perform row (widened core) ≡ some (widened after)
+  performs_wider row core after wider ran =
+      let (_, found, follows) = Simulated_found Follows _ _ after (performs row core wider) ran in
+      found ∙ ap some follows.1
+
+abbrev pub Misses : {I : Architecture} (number : ℕ) → Destination I → Type 0
+Misses number (to_gpr other) = ¬ (other ≡ number)
+Misses _ _ = Unit
+
+any_result : {A : Type 0} (result : Option A) → IfSome result λ _. Unit {0}
+any_result none = tt
+any_result (some _) = tt
+
+mod _ {I : Architecture} (number word : ℕ) where
+  abbrev Has : Core I → Type 0
+  Has core = core.gpr number ≡ word
+
+  store_spares : (core : Core I) (size address value : ℕ)
+      → Has core
+      → IfSome (store core size address value) Has
+  store_spares core size address _ has =
+      IfSome-only_if Has (allowed can_write core.perm size address) _ λ _. has
+
+  stores_spare : (size : ℕ) (places : List (Option ℕ)) (value : ℕ) (core : Core I)
+      → Has core
+      → IfSome (store_lanes core size places value) Has
+  unfolding store_lanes
+  stores_spare _ [] _ _ has = has
+  stores_spare size (none ∷ rest) _ core has = stores_spare size rest _ core has
+  stores_spare size (some address ∷ rest) value core has =
+      IfSome-bind Has Has _ _ (store_spares core size address value has) (stores_spare size rest _)
+
+  write_spares : (registers : ℕ → ℕ) (core : Core I) (to : Destination I) (value : ℕ)
+      → Misses number to
+      → Has core
+      → IfSome (write registers core to value) Has
+  write_spares _ core (to_gpr other) value misses has =
+      update_other core.gpr other value number (λ same. misses (sym same)) ∙ has
+  write_spares _ core (to_mem _ size) value _ has = store_spares core size _ value has
+  write_spares _ core (to_counted _ _) value _ has = store_spares core _ _ value has
+  write_spares _ core (to_spread it) value _ has = stores_spare it.size _ value core has
+  write_spares _ _ _ _ _ has = has
+
+  writes_spare :
+      (registers : ℕ → ℕ) (places : List (Destination I)) (values : List ℕ) (core : Core I)
+      → Each (Misses number) places
+      → Has core
+      → IfSome (write_all registers places values core) Has
+  writes_spare _ [] _ _ _ has = has
+  writes_spare _ (_ ∷ _) [] _ _ _ = tt
+  writes_spare registers (to ∷ rest) (value ∷ values) core (misses, more) has =
+      IfSome-bind Has Has _ _ (write_spares registers core to value misses has)
+        λ after. writes_spare registers rest values after more
+
+  performs_with : (row : MicroOp I) (core : Core I)
+      → Each (Misses number) row.writes
+      → Has core
+      → IfSome (perform row core) Has
+  unfolding perform
+  performs_with row core misses has =
+      IfSome-bind (λ _. Unit) Has _ _ (any_result (read_all core row.reads))
+        λ values _.
+          IfSome-bind (λ _. Unit) Has _ _ (any_result (row.run values core.flags))
+            λ result _.
+              writes_spare core.gpr row.writes result.0 (set_flags core result.1) misses has
+
+pub performs_sparing : {I : Architecture} (number : ℕ) (row : MicroOp I) (core after : Core I)
+    → Each (Misses number) row.writes
+    → perform row core ≡ some after
+    → after.gpr number ≡ core.gpr number
+performs_sparing number row core after misses =
+    IfSome_found _ _ after (performs_with number (core.gpr number) row core misses refl)

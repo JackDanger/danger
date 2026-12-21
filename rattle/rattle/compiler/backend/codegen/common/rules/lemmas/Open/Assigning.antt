@@ -1,0 +1,412 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Assignments that read or write an open local.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.types use Addr
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Shapes.Variants use can_build
+from Rattle.o3_rules.specs.Lemmas.Images.Assembling use byte_of_field, byte_of_tag
+from Rattle.o3_rules.specs.Lemmas.Images.Building use image_of_fields, in_field, in_tag, is_padding
+from Rattle.o3_rules.specs.Lemmas.Images.Parts use field_image
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use below_itself, image_has_bytes
+from Rattle.o3_rules.specs.Lemmas.Open.Building use
+    Draft, building_less, builds_part, ends_building, starts_building
+from Rattle.o3_rules.specs.Lemmas.Open.Delivering use Delivers
+from Rattle.o3_rules.specs.Lemmas.Open.Lending.Borrowing use forgets_buffer
+from Rattle.o3_rules.specs.Lemmas.Open.Offers use
+    Assigns, Takes, giving_rule, offers_less, offers_part, offers_source, settles_assuming,
+    settles_given
+from Rattle.o3_rules.specs.Lemmas.Open.Updating use settles_after_finding, settles_after_updating
+from Rattle.o3_rules.specs.Lemmas.Values.Aggregates use
+    IsBuilt, IsField, constructs, extracts, is_local, operand_size, read_at
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use found_or, is_read, typed_size
+from Rattle.o3_rules.specs.Lemmas.Writing use in_range_of
+pub from Rattle.o3_tracking.specs.Assigning use CopiesFrom, IsAssembly, IsInField, IsPart, passed_to
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, size_in, size_of, types
+from Rattle.o3_tracking.specs.Numbers use CanGive
+from Rattle.o3_tracking.specs.Operands use image_of, operand_type
+from Rattle.o3_tracking.specs.Shared.Borrowing use Forgets
+from Rattle.o3_tracking.specs.Shared.Loans use Loan, Loans, buffer
+from Rattle.o3_tracking.specs.Shared.Open use
+    Defines, FindsBuffer, FindsSource, HasSource, IsAddress, its_buffer, own_loan
+from Rattle.o3_tracking.specs.Statements use Facts, Passes, leaving, run_reserved
+from Rattle.o3_tracking.specs.Within use IsMore, Taken
+from Rattle.x64_refinement.specs.Convention use type_size
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrangement use field_has_layout, tag_is_inside
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use from_values-to_values
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use field_fits, has_variant
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use is_well_typed
+from Rattle.x64_refinement.specs.Lemmas.Places.Wholes use aggregate_type, has_same_type
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Action, concrete, gives, has_type
+from RattleDenotation.Expressions use evaluate, read
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use Local, Operand, Ty, assign, construct, copy, extract, operand
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, aggregate, to_values
+from RattleMachine.Thread use Computation
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.Bool use false, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub can_give : (Good : Value → Type 0) (action : Option Action)
+    → (action ≡ none) ⊎ ((value : Value) × (action ≡ gives value) × Good value)
+    → CanGive Good action
+can_give _ _ (inl faults) = rw faults tt
+can_give _ _ (inr (_, same, good)) = rw same good
+
+pub size_of_typed : (it : Run) (local : Local) (ty : Ty) (value : Value)
+    → get_elem? (types it) local ≡ some ty
+    → has_type it.context value ty ≡ true
+    → value_size it.context.declarations value ≡ size_of it local
+size_of_typed it _ ty value exists is_typed =
+    typed_size it.context ty value is_typed ∙ ap (size_in it.context) (sym exists)
+
+pub size_of_operand :
+    {it : Run} {scope : Scope} {known : Known} {now : MirState} (local : Local) (value : Value)
+    → IsSettled it scope known now
+    → known.locals local ≡ some value
+    → operand_size it (copy local) ≡ size_of it local
+size_of_operand {it} local value settled found =
+    let has = settled.values local value found in
+    rw (found_or (types it) local has.ty has.exists, has.exists) refl
+
+-- ## Copies
+
+mod _ {it : Run} {scope : Scope} {taken more : Taken} {from middle to : Code} {after : Loans}
+    (target : Local) (grows : IsMore it taken more) where
+  pub copies_open : {place : Addr} (loan : Loan)
+      → FindsSource it taken from middle scope.loans loan place
+      → Takes it scope more middle to (passed_to loan target loan.is_whole) place after
+      → CopiesFrom it scope taken from to target (copy loan.local) after
+  copies_open loan finds takes known now tree value result ty image settled is_value exists is_typed
+        is_image sizes below =
+      let (source, found) =
+        finds.finds known now tree (rw settled.has_loans λ listed. listed) (rw is_value refl) in
+      let size = size_of_operand loan.local value settled is_value in
+      settles_after_finding more middle (λ _ _ _. Unit) grows (λ _ _ _ _ _ _ _ _. tt) found
+        (λ _. refl)
+        λ _ later _ still _. settles_assuming λ _ valid.
+          settles_given _ (λ _ _ _ both. both.1)
+            (takes known later tree result ty image (finds.start known) still exists is_typed
+              is_image
+              (rw (← sizes) (
+                offers_less image below
+                  (rw size (offers_source valid still loan _ value is_value source)))))
+
+  -- A closed operand, or a constant, is written to the target's buffer.
+  pub copies_to_buffer :
+      {most : Taken} {last : Code} {place : Addr} (source : Operand) (static : Loans)
+      → scope.owned target ≡ none
+      → IsMore it more most
+      → ¬ (source ≡ copy target)
+      → FindsBuffer it taken from middle target place
+      → Forgets scope.loans static (buffer target)
+      → Delivers it more middle last place (buffer target) source static
+      → Defines it most last to (own_loan target) place static after
+      → CopiesFrom it scope taken from to target source after
+  copies_to_buffer {most} {last} {place} source static is_free writing other finds forgets delivers
+        defines known now tree value result ty image settled is_value exists is_typed is_image sizes
+        below =
+      let draft : Draft = record {
+        origin = known;
+        target = target;
+        start = finds.start;
+        within = buffer target;
+        whole = image_of it.context known source;
+      } in
+      let Placed : MirState → Facts = λ _. IsAddress it place finds.start in
+      let start : finds.start + 0 ≡ finds.start = omega in
+      settles_after_finding more middle (λ _ _ _. Unit) grows (λ _ _ _ _ _ _ _ _. tt)
+        (finds.finds known now tree) (λ _. refl)
+        λ _ later _ still _.
+          settles_given (Placed later) (λ _ _ _ both. both.1)
+            (starts_building draft static is_free finds.is_open (its_buffer finds.is_buffer)
+              (λ loan listed. (rw settled.has_loans (forgets.are_among loan listed),
+                (forgets_buffer forgets loan listed).0))
+              (λ drafted building _.
+                settles_after_updating most last Placed writing (delivers.place_lasts _ finds.start)
+                  (λ _ _ _ placed. rw start placed)
+                  (builds_part building static
+                    (record { are_among = λ _ listed. listed; outlast = forgets.outlast }) is_free
+                    source value 0 delivers other is_value (omega only sizes)
+                    λ i _. inr (ap draft.whole (omega only)))
+                  λ _ _ _ final built.
+                    ends_building draft static is_free result ty image
+                      (building_less static _ (λ _ listed. listed)
+                        (λ at inside.
+                          inr (inr (in_range_of 0 _ at omega (omega only (inside, sizes)))))
+                        built)
+                      final exists is_typed is_image (rw (← sizes) below) defines)
+              still)
+
+pub copy_rule :
+    {it : Run} {scope : Scope} {taken : Taken} {from to : Code} {after : Loans} (target : Local)
+    (source : Operand)
+    → (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area)
+    → CopiesFrom it scope taken from to target source after
+    → Passes it scope []
+        (leaving after [])
+        (run_reserved it (assign target (operand source)))
+        from to
+copy_rule {it} {taken = taken} {after = after} target source fits copies =
+    giving_rule taken target after (λ locals. evaluate it.context locals (operand source))
+      (λ known value. read it.context known.locals source ≡ some value) fits
+      (λ known _ _. by_value known (read it.context known.locals source) refl)
+      λ known value now tree ty settled is_value exists is_typed.
+        let own = is_read {it = it} source value (is_for_x86 it) settled is_value in
+        copies known now tree value value ty _ settled is_value exists is_typed own.is_image
+          (sym (typed_size it.context (operand_type (types it) source) value own.is_typed)
+            ∙ size_of_typed it target ty value exists is_typed)
+          λ i _. below_itself _ (image_has_bytes it.context.declarations own.is_image i)
+  where
+    by_value : (known : Known) (found : Option Value)
+        → read it.context known.locals source ≡ found
+        → CanGive
+            (λ value. read it.context known.locals source ≡ some value)
+            (evaluate it.context known.locals (operand source))
+    by_value _ none missing = rw missing tt
+    by_value _ (some _) found = rw found refl
+
+-- ## Fields
+
+pub takes_part :
+    {it : Run} {scope : Scope} {taken : Taken} {from to : Code} {after : Loans} {known : Known}
+    {now : MirState} {tree : Computation} {variant index target start : ℕ} (place : Addr)
+    (loan : Loan) (value : Value) (ty : Ty) (image : Mir.Bytes)
+    → IsSettled it scope known now
+    → get_elem? (types it) target ≡ some ty
+    → has_type it.context value ty ≡ true
+    → IsImage it.context.declarations value image
+    → HasSource it known loan start
+    → Takes it scope taken from to (passed_to loan target false) place after
+    → (part : IsPart it known (copy loan.local) variant index target image)
+    → Assigns it scope taken from to known now tree
+        (IsAddress it place (start + part.offset))
+        target value after
+takes_part {known = known} {now} {tree} {start = start} _ loan value ty image settled exists
+      is_typed is_image source takes part =
+    settles_assuming λ _ valid.
+      takes known now tree value ty image _ settled exists is_typed is_image (
+        offers_part valid settled image part.offset _
+          (rw (← size_of_operand loan.local part.whole settled part.is_read) part.is_inside)
+          part.is_part (offers_source valid settled loan start part.whole part.is_read source))
+
+pub extract_rule :
+    {it : Run} {scope : Scope} {from to : Code} (taken : Taken) (target : Local) (source : Operand)
+    (variant index : ℕ) (after : Loans)
+    → (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area)
+    → ((known : Known) (now : MirState) (tree : Computation) (value : Value) (ty : Ty)
+          (image : Mir.Bytes)
+        → IsSettled it scope known now
+        → get_elem? (types it) target ≡ some ty
+        → has_type it.context value ty ≡ true
+        → IsImage it.context.declarations value image
+        → IsPart it known source variant index target image
+        → Assigns it scope taken from to known now tree (λ _ _. Unit) target value after)
+    → Passes it scope []
+        (leaving after [])
+        (run_reserved it (assign target (extract source variant index)))
+        from to
+extract_rule {it} taken target source variant index after fits assigns =
+    giving_rule taken target after
+      (λ locals. evaluate it.context locals (extract source variant index))
+      (λ known. IsField it.context known.locals source variant index) fits
+      (λ known _ _. can_give _ _ (extracts it.context known.locals source variant index))
+      λ known value now tree ty settled (own, fields, is_whole, is_field) exists is_typed.
+        let declarations = it.context.declarations in
+        let whole = aggregate own variant (to_values fields) in
+        let stated = operand_type (types it) source in
+        let found = is_read source whole (is_for_x86 it) settled is_whole in
+        let part =
+          field_image declarations (is_for_x86 it) own variant _ _ found.is_image index value
+            (rw (from_values-to_values fields) is_field) in
+        let (_, _, is_at, has_size, differs) =
+          field_fits declarations (is_for_x86 it) own variant fields
+            (is_well_typed it.context whole stated found.is_typed) index value is_field in
+        let size = size_of_typed it target ty value exists is_typed in
+        let (local, is_copy) =
+          is_local it.context known.locals source own variant fields (is_for_x86 it) is_whole in
+        assigns known now tree value ty part.image settled exists is_typed part.is_image (record {
+          whole = whole;
+          ty = own;
+          field = part.type;
+          offset = part.offset;
+          is_read = is_whole;
+          is_local = (local, is_copy,
+              λ same. differs (
+                has_same_type it.context ty own variant (to_values fields)
+                  (rw (is_copy, same, found_or (types it) target ty exists) at found.is_typed) value
+                  is_typed));
+          has_type = aggregate_type it.context stated own variant _ found.is_typed;
+          is_at = part.is_at;
+          has_size = cc only (is_at, part.is_at, has_size, size);
+          is_inside =
+              omega only (size, part.is_inside, typed_size it.context stated whole found.is_typed);
+          is_part = λ i inside. part.is_part i (omega only (inside, size));
+        })
+
+-- ## Building from fields
+
+pub chosen_by :
+    {it : Run} {origin : Known} {target : Local} {whole : Mir.Bytes} {ty : Concrete}
+    {variant at : ℕ} {sources : List Operand} {Chosen : ℕ → Type 0} (Other : ℕ → Type 0)
+    (part : IsInField it origin target whole ty variant sources Chosen at)
+    → Other part.index
+    → IsInField it origin target whole ty variant sources Other at
+chosen_by _ part other = record {
+  index = part.index;
+  source = part.source;
+  offset = part.offset;
+  field = part.field;
+  is_chosen = other;
+  is_source = part.is_source;
+  is_at = part.is_at;
+  is_inside = part.is_inside;
+}
+
+pub record IsConstructed (it : Run) (known : Known) (target : Local) (ty : Ty) (variant : ℕ)
+    (sources : List Operand) (value : Value) : Type 0 where
+  pub own : Concrete
+  pub whole : Mir.Bytes
+  pub is_type : concrete it.context ty ≡ some own
+  pub is_image : IsImage it.context.declarations value whole
+  pub is_assembly : IsAssembly it known target whole own variant sources
+
+pub constructed :
+    {it : Run} {scope : Scope} {known : Known} {now : MirState} (target : Local) (ty : Ty)
+    (variant : ℕ) (sources : List Operand) (built : Value)
+    → IsSettled it scope known now
+    → IsBuilt it.context known.locals variant sources built
+    → get_elem? (types it) target ≡ some ty
+    → has_type it.context built ty ≡ true
+    → IsConstructed it known target ty variant sources built
+constructed {it} {known = known} target ty variant sources _ settled
+      (own, fields, are_read, is_value) exists has_type =
+    let declarations = it.context.declarations in
+    let for_x86 = is_for_x86 it in
+    let value = aggregate own variant (to_values fields) in
+    let is_typed = rw (← is_value) at has_type in
+    let well_typed = is_well_typed it.context value ty is_typed in
+    let size : type_size declarations own ≡ size_of it target =
+      size_of_typed it target ty value exists is_typed in
+    let (count, each) = read_at it.context known.locals sources fields are_read in
+    let images = λ (index : ℕ). image_of it.context known (get_or sources index (copy 0)) in
+    let (whole, is_image, parts) =
+      image_of_fields declarations own variant fields images for_x86 well_typed λ index field found.
+        let listed : index < length sources =
+          omega only (count, index_in_bounds fields index field found) in
+        let (other, is_other, is_source) =
+          each index _ (get_elem?-eq-get_or sources (copy 0) listed) in
+        rw (← some-injective other field (sym is_other ∙ found))
+          (is_read (get_or sources index (copy 0)) other for_x86 settled is_source).is_image in
+    let has_layout = ap is_some is_image.has_layout in
+    let source_size : (index offset : ℕ) (source : Operand) (field : Concrete)
+        → get_elem? sources index ≡ some source
+        → field_at declarations own variant index ≡ some (offset, field)
+        → operand_size it source ≡ type_size declarations field =
+      λ index _ source _ listed is_at.
+        let (part, is_field, is_source) = each index source listed in
+        let (_, _, is_there, has_size, _) =
+          field_fits declarations for_x86 own variant fields well_typed index part is_field in
+        cc only (is_at, is_there, has_size,
+          typed_size it.context (operand_type (types it) source) part
+            (is_read source part for_x86 settled is_source).is_typed) in
+    record {
+      own = own;
+      whole = whole;
+      is_type = aggregate_type it.context ty own variant _ is_typed;
+      is_image = rw (← is_value) is_image;
+      is_assembly = record {
+        is_variant = has_variant declarations for_x86 own variant fields well_typed;
+        unless_tagged =
+            (can_build declarations own variant fields for_x86 well_typed).unless_tagged;
+        each = λ index source listed.
+            let (part, is_field, is_source) = each index source listed in
+            let (offset, field, is_at, _, differs) =
+              field_fits declarations for_x86 own variant fields well_typed index part is_field in
+            let sized = source_size index offset source field listed is_at in
+            let same : get_or sources index (copy 0) ≡ source = some-injective _ _ (
+              sym (get_elem?-eq-get_or sources (copy 0) (index_in_bounds sources index _ listed))
+              ∙ listed) in
+            record {
+              value = part;
+              offset = offset;
+              field = field;
+              is_read = is_source;
+              is_other = λ is_target. differs (
+                  has_same_type it.context ty own variant (to_values fields) is_typed part (
+                    rw (is_target, found_or (types it) target ty exists) at
+                      (is_read source part for_x86 settled is_source).is_typed));
+              is_at = is_at;
+              is_inside = omega only (sized, size,
+                  (field_has_layout declarations for_x86 own field variant index offset has_layout
+                    is_at).1);
+              fits = λ i inside. rw same at (
+                  byte_of_field declarations for_x86 own variant (length fields) images index offset
+                    i field (whole (offset + i)) is_at (omega only (inside, sized))
+                    (parts (offset + i)));
+            };
+        tag_is_inside = rw (← size) (tag_is_inside declarations for_x86 own has_layout);
+        tag_fits = λ number i has_tag inside.
+            byte_of_tag declarations for_x86 own variant _ images number i _ has_tag inside
+              (parts _);
+        is_covered = λ at. elim (parts at) [
+          | is_padding unset ↦ inl unset
+          | in_field index offset _ field early is_at place _ ↦
+              let listed =
+                get_elem?-eq-get_or sources (copy 0) {n = index} (omega only (early, count)) in
+              inr (inl (record {
+                index = index;
+                source = get_or sources index (copy 0);
+                offset = offset;
+                field = field;
+                is_chosen = tt;
+                is_source = listed;
+                is_at = is_at;
+                is_inside =
+                    in_range_of offset _ at (omega only place.1)
+                      (omega only (place, source_size index offset _ field listed is_at));
+              }))
+          | in_tag _ _ has_tag place _ ↦ inr (inr (rw has_tag refl, grind_qf only place))
+        ];
+      };
+    }
+
+pub construct_rule :
+    {it : Run} {scope : Scope} {from to : Code} (taken : Taken) (target : Local) (stated : Ty)
+    (variant : ℕ) (sources : List Operand) (after : Loans)
+    → (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area)
+    → ((known : Known) (now : MirState) (tree : Computation) (value : Value) (ty : Ty)
+          (own : Concrete) (whole : Mir.Bytes)
+        → IsSettled it scope known now
+        → get_elem? (types it) target ≡ some ty
+        → has_type it.context value ty ≡ true
+        → concrete it.context ty ≡ some own
+        → IsImage it.context.declarations value whole
+        → IsAssembly it known target whole own variant sources
+        → Assigns it scope taken from to known now tree (λ _ _. Unit) target value after)
+    → Passes it scope []
+        (leaving after [])
+        (run_reserved it (assign target (construct stated variant sources)))
+        from to
+construct_rule {it} taken target stated variant sources after fits assigns =
+    giving_rule taken target after
+      (λ locals. evaluate it.context locals (construct stated variant sources))
+      (λ known. IsBuilt it.context known.locals variant sources) fits
+      (λ known _ _. can_give _ _ (constructs it.context known.locals stated variant sources))
+      λ known value now tree ty settled built exists is_typed.
+        let made = constructed target ty variant sources value settled built exists is_typed in
+        assigns known now tree value ty made.own made.whole settled exists is_typed made.is_type
+          made.is_image made.is_assembly

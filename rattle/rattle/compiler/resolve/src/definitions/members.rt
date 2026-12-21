@@ -1,0 +1,772 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finding a type's methods and constants by name.
+
+mod found;
+mod likely;
+
+ghost { from Rattle.resolve.specs.Bodies use AreMethods, IsMethod };
+ghost { from Rattle.resolve.specs.Scopes use IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Terms use HasImpl, HasMember, HasTrait };
+ghost { from Rattle.types.specs.Closure.Closed use IsClosed, Knows, KnowsHead };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::definitions::index::{ANY_TYPE, UNSIZED};
+use crate::definitions::is_filed_at;
+use crate::definitions::supertraits::Supertraits;
+use crate::names::is_loose_item;
+use crate::scope::Scope;
+use crate::terms::{are_same, trait_of};
+use crate::{Error, Feature};
+use base::{ItemId, SmallVec};
+use found::Found;
+use traits::may_match;
+use types::proved::Inference;
+use types::{Head, Item, ItemKind, LangItem, Part, Receiver, Signature, Ty};
+
+/// A function that has a receiver.
+#[derive(Clone, Copy)]
+pub struct Method<'a> {
+    pub item: &'a Item,
+    pub signature: &'a Signature,
+}
+
+impl<'a> Scope<'a> {
+    /// Looks among the type's own members, then in the traits that bound it, and then in the traits
+    /// that are in scope.
+    pub(crate) fn find_member(
+        &mut self,
+        types: &Inference,
+        ty: Ty,
+        name: &str,
+    ) -> Result<Option<(ItemId, ItemId)>, Error>
+        requires ready { IsReady self.old types.now }
+        requires closed { IsClosed (items_of self.old) × Knows (items_of self.old) types.now.table }
+        requires has { Has types.now.table ty }
+        ensures keeps { Stays self.old self.new }
+        ensures found { IfOk result (λ it. IfSome it (HasMember (items_of self.old))) }
+    {
+        let definitions = self.definitions();
+        let mut found = Found::new(name);
+
+        let head = types.head(ty);
+        self.note_members(head, name);
+        let impls = definitions.impls_with(head, name);
+        for &id in impls.as_slice() {
+            if self.has_member(id, name)
+                && !self.is_ruled_out(id)
+                && self.impl_may_apply(types, id, ty)
+                && self.is_in_use(head, self.items().present(id), name, impls.as_slice())
+            {
+                self.consider(id, &mut found)?;
+            }
+        }
+
+        if found.member.is_some() {
+            return Ok(found.member);
+        }
+
+        self.note_read(ItemId::root(name));
+        let traits = definitions.index().traits_with(ItemId::root(name));
+        if !traits.is_empty() {
+            let bounds = self.lending_bounds(types, ty);
+            for &bounding in bounds.as_slice() {
+                for &id in traits {
+                    if definitions.implies(bounding, id) {
+                        self.consider(id, &mut found)?;
+                    }
+                }
+            }
+        }
+
+        if found.member.is_none() {
+            if definitions.is_any_contested(self.module(), traits) {
+                return Err(Error::AmbiguousName);
+            }
+            for &id in traits {
+                if !self.has_in_scope(types, id, name) {
+                    continue;
+                }
+                self.note_read(id);
+                if let Some(item) = self.items().find(id)
+                    && self.may_implement(types, ty, self.deciding_trait(item))
+                {
+                    self.consider(id, &mut found)?;
+                }
+            }
+        }
+
+        if found.member.is_none() && found.is_private {
+            Err(Error::Private)
+        } else {
+            Ok(found.member)
+        }
+    }
+
+    /// The library's own members of `str` or `[T]`, which take this reference to it by value.
+    pub(crate) fn find_by_reference(
+        &mut self,
+        types: &Inference,
+        reference: Ty,
+        name: &str,
+    ) -> Result<Option<(ItemId, ItemId)>, Error>
+        requires ready { IsReady self.old types.now }
+        requires closed { IsClosed (items_of self.old) × Knows (items_of self.old) types.now.table }
+        requires has { Has types.now.table reference }
+        ensures keeps { Stays self.old self.new }
+        ensures found { IfOk result (λ it. IfSome it (HasMember (items_of self.old))) }
+    {
+        let definitions = self.definitions();
+        let mut found = Found::new(name);
+        let head = types.head(reference);
+        let rivals = definitions.candidates_with(head, name);
+        for &id in definitions.impls(None, head).as_slice() {
+            if self.impl_may_apply(types, id, reference)
+                && self.is_in_use(head, self.items().present(id), name, rivals)
+            {
+                self.consider(id, &mut found)?;
+            }
+        }
+        if found.member.is_some() {
+            return Ok(found.member);
+        }
+
+        // A `dyn`'s own trait may have the method.
+        let is_to_dyn = matches!(head, Head::Named(id)
+            if Some(id) == self.items().lang(LangItem::RefDyn) || Some(id) == self.items().lang(LangItem::MutDyn));
+        self.note_read(ItemId::root(name));
+        for &id in definitions.index().traits_with(ItemId::root(name)) {
+            self.note_read(id);
+            if let Some(item) = self.items().find(id)
+                && item.is_in_library()
+                && takes_self_by_value(definitions.member(id, name))
+                && self.has_in_scope(types, id, name)
+                && self.may_implement(
+                    types,
+                    reference,
+                    if is_to_dyn {
+                        item
+                    } else {
+                        self.deciding_trait(item)
+                    },
+                )
+            {
+                self.consider(id, &mut found)?;
+            }
+        }
+        Ok(found.member)
+    }
+
+    /// The member of a trait's impl for what `shared` refers to, which is `str` or `[T]`.
+    pub(crate) fn find_unsized_member(
+        &mut self,
+        types: &Inference,
+        trait_id: ItemId,
+        shared: Ty,
+        name: &str,
+    ) -> Result<Option<(ItemId, ItemId)>, Error>
+        requires ready { IsReady self.old types.now }
+        requires has { Has types.now.table shared }
+        ensures keeps { Stays self.old self.new }
+        ensures found { IfOk result (λ it. IfSome it (HasMember (items_of self.old))) }
+    {
+        let mut found = Found::new(name);
+        let definitions = self.definitions();
+        for &id in definitions.impls(Some(trait_id), UNSIZED).as_slice() {
+            if self.impl_may_apply(types, id, shared) {
+                // A default is generic code, whose `Self` has to be a type.
+                if definitions.member(id, name).is_none() {
+                    self.note_name(id, name);
+                    return Err(Error::Unsupported(Feature::UnsizedDefault));
+                }
+                self.consider(id, &mut found)?;
+            }
+        }
+        Ok(found.member)
+    }
+
+    /// The same, among the traits that are in scope.
+    pub(crate) fn find_unsized_in_scope(
+        &mut self,
+        types: &Inference,
+        own_trait: Option<ItemId>,
+        shared: Ty,
+        name: &str,
+    ) -> Result<Option<(ItemId, ItemId)>, Error>
+        requires ready { IsReady self.old types.now }
+        requires has { Has types.now.table shared }
+        ensures keeps { Stays self.old self.new }
+        ensures found { IfOk result (λ it. IfSome it (HasMember (items_of self.old))) }
+    {
+        let (definitions, mut found) = (self.definitions(), None);
+        self.note_read(ItemId::root(name));
+        for &id in definitions.index().traits_with(ItemId::root(name)) {
+            if (own_trait == Some(id) || definitions.is_trait_in_scope(self.module(), id))
+                && definitions.member(id, name).is_some()
+                && let Some(member) = self.find_unsized_member(types, id, shared, name)?
+            {
+                if found.is_some() {
+                    return Err(Error::AmbiguousName);
+                }
+                found = Some(member);
+            }
+        }
+        Ok(found)
+    }
+
+    /// [`Self::find_unsized_member`], for a method.
+    pub(crate) fn unsized_method(
+        &mut self,
+        types: &Inference,
+        trait_id: ItemId,
+        shared: Ty,
+        name: &str,
+    ) -> Result<Option<Method<'a>>, Error>
+        requires ready { IsReady self.old types.now }
+        requires closed { IsClosed (items_of self.old) }
+        requires has { Has types.now.table shared }
+        ensures keeps { Stays self.old self.new }
+        ensures has { IfOk result (λ it. IfSome it (IsMethod (items_of self.old))) }
+    {
+        match self.find_unsized_member(types, trait_id, shared, name)? {
+            Some((owner, _)) => Ok(self.method_of(owner, name)),
+            None => Ok(None),
+        }
+    }
+
+    /// The visible methods of the type's own impls, and then those of the traits that bound it.
+    pub(crate) fn add_inherent_methods(
+        &mut self,
+        types: &Inference,
+        ty: Ty,
+        name: &str,
+        methods: &mut SmallVec<Method<'a>>,
+    )
+        requires ready { IsReady self.old types.now }
+        requires closed { IsClosed (items_of self.old) × Knows (items_of self.old) types.now.table }
+        requires methods { AreMethods (items_of self.old) methods.old }
+        requires has { Has types.now.table ty }
+        ensures keeps { Stays self.old self.new }
+        ensures methods { AreMethods (items_of self.old) methods.new }
+    {
+        let (definitions, head) = (self.definitions(), types.head(ty));
+        self.note_members(head, name);
+        let candidates = definitions.candidates_with(head, name);
+        for &id in candidates {
+            self.add_method_of_impl(types, ty, id, name, candidates, methods);
+        }
+
+        // An associated type's bounds lend no methods without an import.
+        if !matches!(head, Head::Parameter(_) | Head::Dyn) {
+            return;
+        }
+        let bounds = self.traits_bounding(types, ty);
+        for &bounding in bounds.as_slice() {
+            self.add_lent_methods(bounding, name, methods);
+        }
+    }
+
+    #[inline]
+    fn add_method_of_impl(
+        &mut self,
+        types: &Inference,
+        ty: Ty,
+        id: ItemId,
+        name: &str,
+        rivals: &[ItemId],
+        methods: &mut SmallVec<Method<'a>>,
+    )
+        requires ready { IsReady self.old types.now }
+        requires closed { IsClosed (items_of self.old) × Knows (items_of self.old) types.now.table }
+        requires methods { AreMethods (items_of self.old) methods.old }
+        requires has { Has types.now.table ty }
+        ensures keeps { Stays self.old self.new }
+        ensures methods { AreMethods (items_of self.old) methods.new }
+    {
+        let Some((method, owner)) = self.method_and_owner(id, name) else {
+            return;
+        };
+
+        let head = types.head(ty);
+        if let ItemKind::Impl(it) = owner.kind()
+            && is_filed_at(owner, None, head)
+            && may_match(owner.own_table(), it.self_ty(), types, ty)
+            && self.is_in_use(head, owner, name, rivals)
+        {
+            self.push_method(method, methods);
+        }
+    }
+
+    /// Those of a trait and of its supertraits.
+    fn add_lent_methods(&mut self, trait_id: ItemId, name: &str, methods: &mut SmallVec<Method<'a>>)
+        requires closed { IsClosed (items_of self.old) }
+        requires is_trait { HasTrait (items_of self.old) trait_id }
+        requires methods { AreMethods (items_of self.old) methods.old }
+        ensures keeps { Stays self.old self.new }
+        ensures methods { AreMethods (items_of self.old) methods.new }
+    {
+        let mut walk = Supertraits::new(self.definitions(), trait_id);
+        while let Some(lender) = walk.next() {
+            if let Some(method) = self.method_of(lender, name)
+                && !has_method(methods.as_slice(), method.item.id())
+            {
+                self.push_method(method, methods);
+            }
+        }
+    }
+
+    pub(crate) fn add_trait_methods(
+        &mut self,
+        own_trait: Option<ItemId>,
+        name: &str,
+        methods: &mut SmallVec<Method<'a>>,
+    )
+        requires closed { IsClosed (items_of self.old) }
+        requires methods { AreMethods (items_of self.old) methods.old }
+        ensures keeps { Stays self.old self.new }
+        ensures methods { AreMethods (items_of self.old) methods.new }
+    {
+        let (definitions, key) = (self.definitions(), ItemId::root(name));
+        self.note_read(key);
+        for &id in definitions.index().traits_with(key) {
+            self.add_method_of_trait(own_trait, id, name, methods);
+        }
+    }
+
+    #[inline]
+    fn add_method_of_trait(
+        &mut self,
+        own_trait: Option<ItemId>,
+        id: ItemId,
+        name: &str,
+        methods: &mut SmallVec<Method<'a>>,
+    )
+        requires closed { IsClosed (items_of self.old) }
+        requires methods { AreMethods (items_of self.old) methods.old }
+        ensures keeps { Stays self.old self.new }
+        ensures methods { AreMethods (items_of self.old) methods.new }
+    {
+        let is_in_scope = matches!(own_trait, Some(own) if self.brings(own, id, name))
+            || self.is_named_here(id, name);
+        let is_contested = !is_in_scope
+            && self
+                .definitions()
+                .is_trait_contested(self.module(), self.origin_with(id, name).unwrap_or(id));
+        if !is_in_scope && !is_contested {
+            return;
+        }
+
+        self.note_read(id);
+        let Some(method) = self.method_of(id, name) else {
+            return;
+        };
+        self.push_method(method, methods);
+
+        // As two candidates, it is ambiguous wherever it would apply.
+        if is_contested {
+            self.push_method(method, methods);
+        }
+    }
+
+    /// The library has a second version of some members, which panics or gives a NaN where the first
+    /// has a precondition. A module sees one of them, by whether its operations are checked. `rivals`
+    /// has each impl for the head that may have the name.
+    fn is_in_use(&mut self, head: Head, owner: &Item, name: &str, rivals: &[ItemId]) -> bool
+        requires { IsClosed (items_of self.old) }
+        ensures { Stays self.old self.new }
+    {
+        let (definitions, is_checked) = (self.definitions(), self.settings().checked_operations);
+        if definitions.is_checked_version(owner) {
+            return is_checked;
+        }
+        if !is_checked || (definitions.is_local(owner.id()) && !definitions.is_core()) {
+            return true;
+        }
+
+        for &other in rivals {
+            if other != owner.id()
+                && definitions.is_impl_for(other, None, head)
+                && definitions.has_checked_versions(other)
+                && self.has_member(other, name)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A search by name doesn't read the impls that lack it.
+    #[inline]
+    fn note_members(&mut self, head: Head, name: &str)
+        ensures { Stays self.old self.new }
+    {
+        if self.records_reads() && self.definitions().by_name(head, name).is_some() {
+            self.note_read(crate::definitions::crowded::members_key(name));
+        }
+    }
+
+    fn has_member(&mut self, owner: ItemId, name: &str) -> bool
+        ensures { Stays self.old self.new }
+    {
+        self.note_name(owner, name);
+        self.definitions().member(owner, name).is_some()
+    }
+
+    /// If it has a receiver, and is visible.
+    fn method_of(&mut self, owner: ItemId, name: &str) -> Option<Method<'a>>
+        requires { IsClosed (items_of self.old) }
+        ensures keeps { Stays self.old self.new }
+        ensures has { IfSome result (IsMethod (items_of self.old)) }
+    {
+        Some(self.method_and_owner(owner, name)?.0)
+    }
+
+    fn method_and_owner(&mut self, owner: ItemId, name: &str) -> Option<(Method<'a>, &'a Item)>
+        requires { IsClosed (items_of self.old) }
+        ensures keeps { Stays self.old self.new }
+        ensures has { IfSome result (λ it. IsMethod (items_of self.old) it.0) }
+    {
+        self.note_name(owner, name);
+        let (item, outer) = self.definitions().member_and_owner(owner, name)?;
+        if let ItemKind::Function(signature) = item.kind()
+            && signature.receiver().is_some()
+            && self.can_see_member(outer, item)
+            && !self.has_loose_twin(item)
+        {
+            Some((Method { item, signature }, outer))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the impl gives a loose trait to each type with the lawful one, and no type with this head has that.
+    fn lacks_laws(&self, impl_id: ItemId, declared: &Item, head: Head) -> bool {
+        if let Some(lang) = declared.lang()
+            && lang.lawful() != lang
+            && matches!(head, Head::Named(_))
+            && matches!(self.items().find(impl_id), Some(it) if it.lang().is_some())
+            && let Some(lawful) = self.items().lang(lang.lawful())
+        {
+            return self.definitions().impls(Some(lawful), head).is_empty();
+        }
+        false
+    }
+
+    /// A trait of loose twins is for whatever has its supertrait, so that says which types may have it.
+    fn deciding_trait(&self, declared: &'a Item) -> &'a Item {
+        if is_loose_item(declared)
+            && declared.lang().is_none()
+            && self.items().has(declared.id(), types::Sort::Trait)
+        {
+            let mut walk = Supertraits::new(self.definitions(), declared.id());
+            while let Some(id) = walk.next() {
+                if let Some(above) = self.items().find(id)
+                    && !is_loose_item(above)
+                {
+                    return above;
+                }
+            }
+        }
+        declared
+    }
+
+    /// Whether a method of one of the library's traits needs a lawful comparison, and `lang::rust` has a trait
+    /// with a method that takes its place here.
+    fn has_loose_twin(&self, member: &Item) -> bool {
+        let (items, path) = (self.items(), member.path());
+        let ItemKind::Function(signature) = member.kind() else {
+            return false;
+        };
+        if signature.owner().enclosing_trait().is_none()
+            || !member.is_in_library()
+            || !self.settings().loose_comparisons
+            || !needs_laws(items, member)
+        {
+            return false;
+        }
+
+        let name = ItemId::root(member.name());
+        for &id in self.definitions().index().traits_with(name) {
+            if matches!(items.find(id), Some(it) if is_loose_item(it) && it.lang().is_none()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A trait's method is as visible as the trait, which a bound may reach as a supertrait.
+    fn can_see_member(&self, owner: &Item, member: &Item) -> bool {
+        let names = self.definitions().names();
+        names.can_see(self.module(), member.visibility())
+            && names.can_see(self.module(), owner.visibility())
+    }
+
+    /// The bounds whose methods need no import. An associated type's do.
+    fn lending_bounds(&self, types: &Inference, ty: Ty) -> SmallVec<ItemId>
+        requires ready { IsReady self.now types.now }
+        requires closed { IsClosed (items_of self.now) × Knows (items_of self.now) types.now.table }
+        requires has { Has types.now.table ty }
+        ensures { All (HasTrait (items_of self.now)) result }
+    {
+        match types.head(ty) {
+            Head::Part(_) => SmallVec::new(),
+            _ => self.traits_bounding(types, ty),
+        }
+    }
+
+    /// The traits that a `dyn`, a parameter or an associated type is declared with.
+    fn traits_bounding(&self, types: &Inference, ty: Ty) -> SmallVec<ItemId>
+        requires ready { IsReady self.now types.now }
+        requires closed { IsClosed (items_of self.now) × Knows (items_of self.now) types.now.table }
+        requires has { Has types.now.table ty }
+        ensures { All (HasTrait (items_of self.now)) result }
+    {
+        let mut traits = SmallVec::new();
+        let head = types.head(ty);
+        if head == Head::Dyn {
+            for &bound in types.children(ty) {
+                self.push_trait(types.head(bound), &mut traits);
+            }
+        }
+
+        if matches!(head, Head::Parameter(_) | Head::Part(_)) {
+            for fact in self.facts() {
+                if are_same(types, types.child(fact.bound, 0), ty) {
+                    traits.push(fact.trait_id);
+                }
+            }
+        }
+
+        self.push_all_declared(types, ty, &mut traits);
+        traits
+    }
+
+    /// An associated type may be bounded by the trait of each witness that it is taken from.
+    fn push_all_declared(&self, types: &Inference, ty: Ty, traits: &mut SmallVec<ItemId>)
+        requires ready { IsReady self.now types.now }
+        requires closed { IsClosed (items_of self.now) × Knows (items_of self.now) types.now.table }
+        requires has { Has types.now.table ty }
+        requires traits { All (HasTrait (items_of self.now)) traits.old }
+        ensures { All (HasTrait (items_of self.now)) traits.new }
+    {
+        let (part, mut whole) = (types.head(ty), ty);
+        while let Head::Part(_) = types.head(whole) {
+            whole = types.child(whole, 0);
+            if let Some(owner) = self.trait_shown_by(types, whole) {
+                self.push_declared(self.items().trait_with_bounds(owner), part, traits);
+            }
+        }
+    }
+
+    /// Adds the traits that bound one of a trait's associated types.
+    fn push_declared(&self, trait_id: ItemId, part: Head, traits: &mut SmallVec<ItemId>)
+        requires closed { IsClosed (items_of self.now) }
+        requires is_trait { HasTrait (items_of self.now) trait_id }
+        requires traits { All (HasTrait (items_of self.now)) traits.old }
+        ensures { All (HasTrait (items_of self.now)) traits.new }
+    {
+        let table = self.items().known(trait_id).own_table();
+        for declared in self.items().known_trait(trait_id).parts() {
+            if let &Part::Witness(bound) = declared
+                && let Some(&subject) = table.children_at(bound).first()
+                && table.head_at(subject) == part
+            {
+                self.push_trait(table.head_at(bound), traits);
+            }
+        }
+    }
+
+    #[inline]
+    fn push_method(&self, method: Method<'a>, methods: &mut SmallVec<Method<'a>>)
+        requires method { IsMethod (items_of self.now) method }
+        requires methods { AreMethods (items_of self.now) methods.old }
+        ensures { AreMethods (items_of self.now) methods.new }
+    {
+        methods.push(method);
+    }
+
+    fn push_trait(&self, bound: Head, traits: &mut SmallVec<ItemId>)
+        requires traits { All (HasTrait (items_of self.now)) traits.old }
+        requires known { KnowsHead (items_of self.now) bound }
+        ensures { All (HasTrait (items_of self.now)) traits.new }
+    {
+        if let Some(id) = trait_of(bound) {
+            traits.push(id);
+        }
+    }
+
+    fn trait_shown_by(&self, types: &Inference, witness: Ty) -> Option<ItemId>
+        requires ready { IsReady self.now types.now }
+        requires closed { IsClosed (items_of self.now) × Knows (items_of self.now) types.now.table }
+        requires has { Has types.now.table witness }
+        ensures { IfSome result (HasTrait (items_of self.now)) }
+    {
+        let (mut whole, mut path) = (witness, SmallVec::new());
+        while let Head::Part(index) | Head::Apply(index) = types.head(whole) {
+            path.push(index);
+            whole = types.child(whole, 0);
+        }
+
+        let mut shown = self.trait_assumed_by(types, whole)?;
+        for &index in path.as_slice().iter().rev() {
+            shown = self.trait_of_part(types, shown, index)?;
+        }
+        Some(shown)
+    }
+
+    fn trait_assumed_by(&self, types: &Inference, witness: Ty) -> Option<ItemId>
+        requires ready { IsReady self.now types.now }
+        requires has { Has types.now.table witness }
+        ensures { IfSome result (HasTrait (items_of self.now)) }
+    {
+        for fact in self.facts() {
+            if are_same(types, fact.witness, witness) {
+                return Some(fact.trait_id);
+            }
+        }
+        None
+    }
+
+    fn trait_of_part(&self, types: &Inference, whole: ItemId, index: u32) -> Option<ItemId>
+        requires { IsClosed (items_of self.now) × HasTrait (items_of self.now) whole }
+        ensures { IfSome result (HasTrait (items_of self.now)) }
+    {
+        let Some(part) = self.items().known_trait(whole).parts().get(index as usize) else {
+            types.note_flaw();
+            return None;
+        };
+        match *part {
+            Part::Witness(bound) => trait_of(self.items().known(whole).own_table().head_at(bound)),
+            Part::Family(id) => Some(id),
+            Part::Type(_) => None,
+        }
+    }
+
+    /// An impl's own trait is in scope inside it.
+    fn has_in_scope(&self, types: &Inference, trait_id: ItemId, name: &str) -> bool
+        requires { IsReady self.now types.now }
+    {
+        for fact in self.facts() {
+            if matches!(types.head(fact.witness), Head::Impl(_))
+                && self.brings(fact.trait_id, trait_id, name)
+            {
+                return true;
+            }
+        }
+        self.is_named_here(trait_id, name)
+    }
+
+    /// This ignores an impl's bounds, unless the caller has ruled the trait out.
+    fn may_implement(&self, types: &Inference, ty: Ty, declared: &Item) -> bool
+        requires ready { IsReady self.now types.now }
+        requires closed { IsClosed (items_of self.now) × Knows (items_of self.now) types.now.table }
+        requires has { Has types.now.table ty }
+    {
+        let (head, trait_id) = (types.head(ty), declared.id());
+        if self.is_ruled_out(trait_id) {
+            return false;
+        }
+
+        let bounds = self.traits_bounding(types, ty);
+        for &bounding in bounds.as_slice() {
+            if self.definitions().implies(bounding, trait_id) {
+                return true;
+            }
+        }
+
+        for &id in self.definitions().imported_impls(self.module()) {
+            if let Ok(implemented) = self.trait_of_impl(id)
+                && implemented == trait_id
+                && self.impl_may_apply(types, id, ty)
+            {
+                return true;
+            }
+        }
+
+        for key in [head, ANY_TYPE] {
+            for &id in self.definitions().impls(Some(trait_id), key).as_slice() {
+                if self.impl_may_apply(types, id, ty) && !self.lacks_laws(id, declared, head) {
+                    return true;
+                }
+            }
+        }
+
+        for fact in self.facts() {
+            if are_same(types, types.child(fact.bound, 0), ty)
+                && self.definitions().implies(fact.trait_id, trait_id)
+            {
+                return true;
+            }
+        }
+        matches!(head, Head::Unknown(_)) || may_be_built_in(head, declared.lang())
+    }
+
+    fn is_ruled_out(&self, trait_id: ItemId) -> bool {
+        self.ruled_out.contains(&trait_id)
+    }
+
+    fn impl_may_apply(&self, types: &Inference, id: ItemId, ty: Ty) -> bool
+        requires ready { IsReady self.now types.now }
+        requires has { Has types.now.table ty }
+        requires is_impl { HasImpl (items_of self.now) id }
+    {
+        let item = self.items().present(id);
+        let ItemKind::Impl(it) = item.kind() else {
+            unreachable!()
+        };
+        may_match(item.own_table(), it.self_ty(), types, ty)
+    }
+}
+
+/// Whether one of the method's own bounds is a lawful comparison or `Hash`.
+fn needs_laws(items: &types::Items, method: &Item) -> bool {
+    let generics = method.generics();
+    for parameter in generics
+        .parameters()
+        .iter()
+        .skip(generics.inherited() as usize)
+    {
+        if let types::Parameter::Witness(bound) = parameter
+            && let Head::Bound { trait_id, .. } = method.own_table().head_at(*bound)
+            && let Some(lang) = items.find(trait_id).and_then(|it| it.lang())
+            && lang.loose() != lang
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn may_be_built_in(head: Head, lang: Option<LangItem>) -> bool {
+    match lang {
+        Some(LangItem::Fn | LangItem::FnMut | LangItem::FnOnce) =>
+            matches!(head, Head::Closure(_) | Head::Function { .. }),
+        Some(LangItem::Future) => matches!(head, Head::AsyncBlock(_)),
+        Some(LangItem::Clone | LangItem::Drop | LangItem::PartialEq) => !matches!(
+            head,
+            Head::Named(_) | Head::Parameter(_) | Head::Part(_) | Head::Dyn
+        ),
+        _ => false,
+    }
+}
+
+fn takes_self_by_value(member: Option<&Item>) -> bool {
+    match member {
+        Some(item) =>
+            matches!(item.kind(), ItemKind::Function(it) if it.receiver() == Some(Receiver::Value)),
+        None => false,
+    }
+}
+
+fn has_method(methods: &[Method], id: ItemId) -> bool {
+    for method in methods {
+        if method.item.id() == id {
+            return true;
+        }
+    }
+    false
+}

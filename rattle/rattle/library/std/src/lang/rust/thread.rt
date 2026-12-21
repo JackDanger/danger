@@ -1,0 +1,443 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Threads as the dialect has them. They have names, and no levels or contracts.
+//!
+//! A thread and its handle share the result, and whichever ends last drops it.
+
+use core::convert::Infallible;
+use core::marker::{PhantomData, Unconditional};
+use crate::fmt::{self, Debug, Formatter};
+use crate::string::String;
+use crate::sync::{Arc, Mutex};
+use crate::thread::Ending;
+use crate::{intrinsics, io, thread};
+
+pub use crate::thread::*;
+
+#[cfg(panic = "unwind")]
+use core::any::Any;
+#[cfg(panic = "unwind")]
+use core::sync::atomic::AtomicBool;
+#[cfg(panic = "unwind")]
+use core::sync::atomic::Ordering::Relaxed;
+#[cfg(panic = "unwind")]
+use crate::boxed::Box;
+
+const LEAST_STACK_BYTES: usize = 65536;
+
+/// It is always `Ok`, since a panic aborts.
+#[cfg(panic = "abort")]
+pub type Result<T> = core::result::Result<T, Infallible>;
+
+/// `Err` holds the payload of a panic that unwound out of the thread's closure.
+#[cfg(panic = "unwind")]
+pub type Result<T> = core::result::Result<T, Box<dyn Any + Drop + Send>>;
+
+#[partial]
+pub fn spawn<F, T>(work: F) -> JoinHandle<T>
+where
+    F: FnOnce() -> T + Unconditional + Send + 'static,
+    T: Send + Drop + 'static,
+{
+    let (shared, copy) = Shared::pair(None);
+    JoinHandle { shared, ending: Ending::of(thread::spawn(move || copy.run(work))) }
+}
+
+#[cfg(panic = "abort")]
+#[derive(Drop)]
+struct Shared<T> {
+    thread: Thread,
+    result: Arc<Mutex<Option<T>>>,
+}
+
+#[cfg(panic = "abort")]
+impl<T: Drop> Shared<T> {
+    /// The handle's copy, and the thread's.
+    fn pair(name: Option<String>) -> (Shared<T>, Shared<T>) {
+        // A parent is numbered before its child.
+        thread::current();
+        let (thread, result) = (Thread::new(name), Arc::new(Mutex::new(None)));
+        (Shared { thread: thread.clone(), result: result.clone() }, Shared { thread, result })
+    }
+
+    /// All that the new thread does.
+    #[partial]
+    fn run<F: FnOnce() -> T + Unconditional>(self, work: F) {
+        let Shared { thread, result } = self;
+        thread.enter();
+        result.exchange(Some(work()));
+    }
+}
+
+#[cfg(panic = "unwind")]
+#[derive(Drop)]
+struct Shared<T> {
+    thread: Thread,
+    result: Arc<Packet<T>>,
+}
+
+/// What a thread leaves its handle. The last of the two to drop it tells a scope about a panic
+/// that nobody joined.
+#[cfg(panic = "unwind")]
+struct Packet<T> {
+    result: Mutex<Option<Result<T>>>,
+    scope: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(panic = "unwind")]
+impl<T: Drop> Drop for Packet<T> {
+    fn drop(&mut self) {
+        if let Some(Err(_)) = self.result.get_mut()
+            && let Some(panicked) = &self.scope
+        {
+            panicked.store(true, Relaxed);
+        }
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<T: Drop> Shared<T> {
+    /// The handle's copy, and the thread's.
+    fn pair(name: Option<String>) -> (Shared<T>, Shared<T>) {
+        Shared::pair_in(name, None)
+    }
+
+    fn pair_in(name: Option<String>, scope: Option<Arc<AtomicBool>>) -> (Shared<T>, Shared<T>) {
+        thread::current();
+        let thread = Thread::new(name);
+        let result = Arc::new(Packet { result: Mutex::new(None), scope });
+        (Shared { thread: thread.clone(), result: result.clone() }, Shared { thread, result })
+    }
+
+    /// All that the new thread does. A panic in `work` stops here, and the handle gets its payload.
+    #[partial]
+    fn run<F: FnOnce() -> T + Unconditional>(self, work: F) {
+        let Shared { thread, result } = self;
+        thread.enter();
+        let mut value = None;
+        let outcome: Result<T> = if core::panicking::unwind::attempt(Filling { work, result: &mut value }) {
+            Err(crate::object::unproved::payloads::from_parts(core::panicking::unwind::caught()))
+        } else {
+            match value {
+                Some(value) => Ok(value),
+                None => Err(Box::new(())),
+            }
+        };
+        result.result.exchange(Some(outcome));
+    }
+}
+
+/// Calls `work`, and keeps what it returns. Its frame holds nothing once `work` is called.
+#[cfg(panic = "unwind")]
+struct Filling<'a, F, T: Drop> {
+    work: F,
+    result: &'a mut Option<T>,
+}
+
+#[cfg(panic = "unwind")]
+impl<'a, F: FnOnce() -> T, T: Drop> FnOnce<()> for Filling<'a, F, T> {
+    type Output = ();
+
+    fn call_once(self, _: ()) {
+        let Filling { work, result } = self;
+        *result = Some(work());
+    }
+}
+
+pub struct JoinHandle<T> {
+    shared: Shared<T>,
+    ending: Ending,
+}
+
+#[cfg(panic = "abort")]
+impl<T: Drop> JoinHandle<T> {
+    pub fn thread(&self) -> &Thread {
+        &self.shared.thread
+    }
+
+    /// Whether its closure has returned.
+    pub fn is_finished(&self) -> bool {
+        Arc::strong_count(&self.shared.result) == 1
+    }
+
+    /// It also waits for the thread's thread locals to be dropped.
+    #[partial]
+    pub fn join(mut self) -> Result<T> {
+        self.ending.wait();
+        Ok(self.shared.result.exchange(None).unwrap())
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<T: Drop> JoinHandle<T> {
+    pub fn thread(&self) -> &Thread {
+        &self.shared.thread
+    }
+
+    /// Whether its closure has returned or unwound.
+    pub fn is_finished(&self) -> bool {
+        Arc::strong_count(&self.shared.result) == 1
+    }
+
+    /// It also waits for the thread's thread locals to be dropped. `Err` holds the payload of a
+    /// panic that unwound out of the closure.
+    #[partial]
+    pub fn join(mut self) -> Result<T> {
+        self.ending.wait();
+        self.shared.result.result.exchange(None).unwrap()
+    }
+}
+
+/// This detaches the thread, and doesn't wait for it.
+impl<T: Drop> Drop for JoinHandle<T> {
+    fn drop(&mut self);
+}
+
+impl<T> Debug for JoinHandle<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("JoinHandle { .. }")
+    }
+}
+
+// ---- Options
+
+/// If Linux refuses the thread, the closure is dropped and the result is `Err`.
+#[derive(Drop)]
+pub struct Builder {
+    name: Option<String>,
+    stack_size: usize,
+}
+
+#[cfg(panic = "abort")]
+impl Builder {
+    pub fn new() -> Builder {
+        Builder { name: None, stack_size: 0 }
+    }
+
+    pub fn name(self, name: String) -> Builder {
+        Builder { name: Some(name), stack_size: self.stack_size }
+    }
+
+    /// A size that is too small for any work is raised. 0 means the default.
+    pub fn stack_size(self, size: usize) -> Builder {
+        let stack_size = if size == 0 { 0 } else { size.max(LEAST_STACK_BYTES) };
+        Builder { name: self.name, stack_size }
+    }
+
+    #[partial]
+    pub fn spawn<F, T>(self, work: F) -> io::Result<JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Unconditional + Send + Drop + 'static,
+        T: Send + Drop + 'static,
+    {
+        let (shared, copy) = Shared::pair(self.name);
+        let options = thread::Builder::new().stack_size(self.stack_size);
+        let started = options.spawn(move || copy.run(work))?;
+        Ok(JoinHandle { shared, ending: Ending::of(started) })
+    }
+
+    #[partial]
+    pub fn spawn_scoped<'scope, 'env, F, T>(
+        self,
+        scope: &Scope<'scope, 'env>,
+        work: F,
+    ) -> io::Result<ScopedJoinHandle<'scope, T>>
+    where
+        F: FnOnce() -> T + Unconditional + Send + Drop + 'scope,
+        T: Send + Drop + 'scope,
+    {
+        let (shared, copy) = Shared::pair(self.name);
+        let ending = scope.threads.try_spawn_to_end(self.stack_size, move || copy.run(work))?;
+        Ok(ScopedJoinHandle { handle: JoinHandle { shared, ending }, scope: PhantomData })
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl Builder {
+    pub fn new() -> Builder {
+        Builder { name: None, stack_size: 0 }
+    }
+
+    pub fn name(self, name: String) -> Builder {
+        Builder { name: Some(name), stack_size: self.stack_size }
+    }
+
+    /// A size that is too small for any work is raised. 0 means the default.
+    pub fn stack_size(self, size: usize) -> Builder {
+        let stack_size = if size == 0 { 0 } else { size.max(LEAST_STACK_BYTES) };
+        Builder { name: self.name, stack_size }
+    }
+
+    #[partial]
+    pub fn spawn<F, T>(self, work: F) -> io::Result<JoinHandle<T>>
+    where
+        F: FnOnce() -> T + Unconditional + Send + Drop + 'static,
+        T: Send + Drop + 'static,
+    {
+        let (shared, copy) = Shared::pair(self.name);
+        let options = thread::Builder::new().stack_size(self.stack_size);
+        let started = options.spawn(move || copy.run(work))?;
+        Ok(JoinHandle { shared, ending: Ending::of(started) })
+    }
+
+    #[partial]
+    pub fn spawn_scoped<'scope, 'env, F, T>(
+        self,
+        scope: &Scope<'scope, 'env>,
+        work: F,
+    ) -> io::Result<ScopedJoinHandle<'scope, T>>
+    where
+        F: FnOnce() -> T + Unconditional + Send + Drop + 'scope,
+        T: Send + Drop + 'scope,
+    {
+        let (shared, copy) = Shared::pair_in(self.name, Some(scope.panicked.clone()));
+        let ending = scope.threads.try_spawn_to_end(self.stack_size, move || copy.run(work))?;
+        Ok(ScopedJoinHandle { handle: JoinHandle { shared, ending }, scope: PhantomData })
+    }
+}
+
+// ---- Threads that borrow
+
+/// Calls `work`, and then waits for every thread that was started in its scope.
+#[cfg(panic = "abort")]
+#[partial]
+pub fn scope<'env, F, T>(work: F) -> T
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T + Unconditional,
+{
+    let mut count: u32 = 0;
+    let running = &raw mut count;
+    let threads = thread::Scope {
+        running,
+        env: PhantomData,
+    };
+
+    // Each is lent for `'scope`, which the wait ends. The borrow checker would make that last until their last use.
+    let scope = Scope::of(unsafe { &*&raw const threads });
+    let result = work(unsafe { &*&raw const scope });
+
+    unsafe { thread::wait_for_all(running) };
+    intrinsics::forget(scope);
+    intrinsics::forget(threads);
+    result
+}
+
+/// Calls `work`, and then waits for every thread that was started in its scope. It panics if a
+/// thread panicked and nobody joined it. Its own frame has no `unsafe`, so that a panic may leave it.
+#[cfg(panic = "unwind")]
+#[partial]
+#[track_caller]
+pub fn scope<'env, F, T>(work: F) -> T
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T + Unconditional,
+{
+    let mut count: u32 = 0;
+    let running = &raw mut count;
+    let threads = thread::Scope {
+        running,
+        env: PhantomData,
+    };
+    let scope = Scope::of(lent(&threads));
+    let result = work(lent(&scope));
+    wait_for_all(running);
+    let Scope { threads: _, env: _, panicked } = scope;
+    intrinsics::forget(threads);
+    if panicked.load(Relaxed) {
+        crate::panic!("a scoped thread panicked");
+    }
+    result
+}
+
+/// Each is lent for `'scope`, which the wait ends. The borrow checker would make that last until
+/// their last use.
+#[cfg(panic = "unwind")]
+fn lent<'a, X>(value: &X) -> &'a X {
+    unsafe { &*(value as *const X) }
+}
+
+#[cfg(panic = "unwind")]
+#[partial]
+fn wait_for_all(running: *mut u32) {
+    unsafe { thread::wait_for_all(running) };
+}
+
+/// Its threads may borrow for `'scope`, as they may the scope itself. `'env` outlives that, and stands for it outside.
+#[cfg(panic = "abort")]
+#[derive(Drop)]
+pub struct Scope<'scope, 'env: 'scope> {
+    threads: &'scope thread::Scope<'scope>,
+    env: PhantomData<&'env mut &'env ()>,
+}
+
+/// `panicked` is set when a thread that panicked is dropped unjoined.
+#[cfg(panic = "unwind")]
+#[derive(Drop)]
+pub struct Scope<'scope, 'env: 'scope> {
+    threads: &'scope thread::Scope<'scope>,
+    env: PhantomData<&'env mut &'env ()>,
+    panicked: Arc<AtomicBool>,
+}
+
+#[cfg(panic = "unwind")]
+impl<'scope, 'env> Scope<'scope, 'env> {
+    fn of(threads: &'scope thread::Scope<'scope>) -> Self {
+        Scope { threads, env: PhantomData, panicked: Arc::new(AtomicBool::new(false)) }
+    }
+
+    #[partial]
+    pub fn spawn<F, T>(&self, work: F) -> ScopedJoinHandle<'scope, T>
+    where
+        F: FnOnce() -> T + Unconditional + Send + 'scope,
+        T: Send + Drop + 'scope,
+    {
+        let (shared, copy) = Shared::pair_in(None, Some(self.panicked.clone()));
+        let ending = self.threads.spawn_to_end(move || copy.run(work));
+        ScopedJoinHandle { handle: JoinHandle { shared, ending }, scope: PhantomData }
+    }
+}
+
+#[cfg(panic = "abort")]
+impl<'scope, 'env> Scope<'scope, 'env> {
+    fn of(threads: &'scope thread::Scope<'scope>) -> Self {
+        Scope { threads, env: PhantomData }
+    }
+
+    #[partial]
+    pub fn spawn<F, T>(&self, work: F) -> ScopedJoinHandle<'scope, T>
+    where
+        F: FnOnce() -> T + Unconditional + Send + 'scope,
+        T: Send + Drop + 'scope,
+    {
+        let (shared, copy) = Shared::pair(None);
+        let ending = self.threads.spawn_to_end(move || copy.run(work));
+        ScopedJoinHandle { handle: JoinHandle { shared, ending }, scope: PhantomData }
+    }
+}
+
+pub struct ScopedJoinHandle<'scope, T> {
+    handle: JoinHandle<T>,
+    scope: PhantomData<&'scope ()>,
+}
+
+impl<T: Drop> Drop for ScopedJoinHandle<'_, T> {
+    fn drop(&mut self);
+}
+
+impl<T: Drop> ScopedJoinHandle<'_, T> {
+    pub fn thread(&self) -> &Thread {
+        self.handle.thread()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    #[partial]
+    pub fn join(self) -> Result<T> {
+        let ScopedJoinHandle { handle, scope: _ } = self;
+        handle.join()
+    }
+}

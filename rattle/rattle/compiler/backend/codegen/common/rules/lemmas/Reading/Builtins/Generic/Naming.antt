@@ -1,0 +1,187 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What MIR does with the name of a method.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Lemmas.Running use already
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Arguments use
+    IsFoundOrStops, declared, is_declared
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Serving use Allows, Stops
+from Rattle.o3_tracking.specs.Known use Known
+pub from Rattle.o3_tracking.specs.Reading.Builtins.Tables use AsksForCallee
+from Rattle.o3_tracking.specs.Reading.Reader use Reader
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use
+    Locals, callee_too_deep, declares_method, holds_of, method_of, part_too_deep, read_callee,
+    read_generic, read_known
+from RattleDenotation.Operations use for_tables, reserve
+from RattleFunction.Operations use resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use GenericArg, TraitId, method
+from RattleLanguage.Types use Concrete, Declarations, from_args, instantiate, lookup, witness_of
+from RattleLanguage.Value use Callee
+from RattleMachine.Thread use Computation, at_node
+use RattleTables.Proofs.Lists as TableLists
+from RattleTables.Requests use has_method
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub allows_late : (it : Reader) (next : Unit {0} → Computation)
+    → Allows it (node (op (inl (reserve for_tables)) next)) true
+allows_late it next =
+    let top = op (inl (reserve for_tables)) next in
+    let same : resumed (node top) it.call.site.callers ≡ at_node top it.call.site.callers =
+      ap (λ n. at_node n it.call.site.callers) (root-node top) in
+    rw same (record { may_run_out = λ _. already (inr refl); may_abort = λ stops. stops })
+
+has_found_method :
+    (declarations : Declarations) (witness : Concrete) (trait : TraitId) (index : ℕ)
+    (more : List Concrete) {callee : Callee}
+    → method_of declarations witness trait index more ≡ some callee
+    → has_method declarations witness trait index ≡ true
+has_found_method declarations (witness_of id arguments) trait index _ is_found =
+    let (impl, has_impl, in_impl) = bind_found (declarations.impls id) _ is_found in
+    let (environment, has_environment, in_environment) =
+      bind_found (instantiate declarations impl.generics (from_args arguments)) _ in_impl in
+    let (entry, has_entry, in_entry) = bind_found (get_elem? impl.methods index) _ in_environment in
+    let (_, _, is_callee) = bind_found (traverse (lookup environment) entry.1) _ in_entry in
+    let declares : declares_method (witness_of id arguments) trait index impl ≡ true =
+      grind_qf only
+        ((only_if_found (eqb (length (from_args arguments)) impl.generics.parameter_count) _
+            has_environment).0,
+          (only_if_found (eqb impl.trait trait) _ is_callee).0,
+          TableLists.is_inside impl.methods index has_entry) in
+    ap (λ found. holds_of found (declares_method (witness_of id arguments) trait index)) has_impl
+    ∙ declares
+has_found_method _ _ _ _ _ is_found = absurd (cc only is_found)
+
+-- Whether a method is found doesn't depend on the arguments that a call adds.
+method_exists :
+    (declarations : Declarations) (witness : Concrete) (trait : TraitId) (index : ℕ)
+    (more others : List Concrete) (callee : Callee)
+    → method_of declarations witness trait index more ≡ some callee
+    → is_some (method_of declarations witness trait index others) ≡ true
+method_exists declarations (witness_of id arguments) trait index _ _ _ is_found =
+    let (impl, has_impl, in_impl) = bind_found (declarations.impls id) _ is_found in
+    let (environment, has_environment, in_environment) =
+      bind_found (instantiate declarations impl.generics (from_args arguments)) _ in_impl in
+    let (entry, has_entry, in_entry) = bind_found (get_elem? impl.methods index) _ in_environment in
+    let (own, has_own, is_callee) = bind_found (traverse (lookup environment) entry.1) _ in_entry in
+    TableLists.bind_is_some _ _ impl has_impl (
+      TableLists.bind_is_some _ _ environment has_environment (
+        TableLists.bind_is_some _ _ entry has_entry (
+          TableLists.bind_is_some _ _ own has_own
+            (rw (only_if_found (eqb impl.trait trait) _ is_callee).0))))
+method_exists _ _ _ _ _ _ _ is_found = absurd (cc only is_found)
+
+mod _ (context : Context) (locals : Locals) (source : GenericArg) (trait : TraitId) (index : ℕ)
+    (arguments : List GenericArg) where
+  abbrev deep_given : Bool → Option Concrete → Bool
+  deep_given part found =
+      part
+      || holds_of found λ witness.
+        not (is_some (method_of context.declarations witness trait index []))
+        && has_method context.declarations witness trait index
+
+  abbrev callee_given : Option Concrete → Option (List Concrete) → Option Callee
+  callee_given found values =
+      bind found
+        λ witness. bind values λ more. method_of context.declarations witness trait index more
+
+  method_given_witness : (witness : Concrete) (values : List Concrete)
+      → part_too_deep context locals source ≡ false
+      → read_generic context locals source ≡ some witness
+      → traverse (read_known context locals) arguments ≡ some values
+      → (callee_too_deep context locals (method source trait index arguments)
+          ≡ deep_given false (some witness))
+        × (read_callee context locals (method source trait index arguments)
+            ≡ method_of context.declarations witness trait index values)
+  method_given_witness witness _ is_shallow has_witness have_values =
+      (ap (λ part. deep_given part (read_generic context locals source)) is_shallow
+          ∙ ap (deep_given false) has_witness,
+        ap (λ found. callee_given found (traverse (read_known context locals) arguments))
+            has_witness
+          ∙ ap (callee_given (some witness)) have_values)
+
+mod _ {it : Reader} {tree : Computation} {locals : Known} {source : GenericArg} {trait : TraitId}
+    {index : ℕ} {arguments : List GenericArg}
+    (asks : AsksForCallee it tree locals (method source trait index arguments)) where
+  pub witness_is_found : IsFoundOrStops it tree locals source
+  witness_is_found =
+      let deep = deep_given it.context locals.locals source trait index arguments in
+      let witness = read_generic it.context locals.locals source in
+      record {
+        if_too_deep = λ holds. asks.if_too_deep (ap (λ part. deep part witness) holds);
+        is_found = λ is_shallow. elim (TableLists.inspect witness) [
+          | inl missing ↦
+              ap is_some missing
+              ∙ ap
+                  (λ found. is_some (
+                    callee_given it.context locals.locals source trait index arguments found
+                      (traverse (read_known it.context locals.locals) arguments)))
+                  (sym missing)
+              ∙ asks.is_found (ap (λ part. deep part witness) is_shallow ∙ ap (deep false) missing)
+          | inr (_, has_witness) ↦ ap is_some has_witness
+        ];
+      }
+
+  -- Once the witness is found.
+  pub record AsksForMethod (witness : Concrete) (values : List Concrete) : Type 0 where
+    pub has_it : has_method (declared it) witness trait index ≡ true
+    pub if_missing : method_of (declared it) witness trait index values ≡ none → Stops it tree
+    pub is_callee :
+        read_callee it.context locals.locals (method source trait index arguments)
+        ≡ method_of (declared it) witness trait index values
+    pub if_found : (callee : Callee)
+        → method_of (declared it) witness trait index values ≡ some callee
+        → (callee_too_deep it.context locals.locals (method source trait index arguments) ≡ false)
+          × (read_callee it.context locals.locals (method source trait index arguments)
+              ≡ some callee)
+
+  pub asks_for_method : (witness : Concrete) (values : List Concrete)
+      → part_too_deep it.context locals.locals source ≡ false
+      → read_generic it.context locals.locals source ≡ some witness
+      → traverse (read_known it.context locals.locals) arguments ≡ some values
+      → AsksForMethod witness values
+  asks_for_method witness values is_shallow has_witness have_values =
+      let (is_deep, is_callee) =
+        method_given_witness it.context locals.locals source trait index arguments witness values
+          is_shallow has_witness have_values in
+      let declarations = it.context.declarations in
+      let declares = has_method declarations witness trait index in
+      let has_it : declares ≡ true =
+        by_test (callee_too_deep it.context locals.locals (method source trait index arguments))
+          (λ holds. grind_qf only (sym is_deep ∙ holds))
+          λ fails.
+            has_found_method declarations witness trait index values
+              (TableLists.value_in _ (ap is_some (sym is_callee) ∙ asks.is_found fails)).1 in
+      record {
+        has_it = rw (is_declared it) has_it;
+        if_missing = λ missing.
+            by_test (callee_too_deep it.context locals.locals (method source trait index arguments))
+              asks.if_too_deep
+              λ fails.
+                let wrong : false ≡ true =
+                  sym (ap is_some (is_callee ∙ rw (is_declared it) at missing))
+                  ∙ asks.is_found fails in
+                absurd (cc only wrong);
+        is_callee = rw (is_declared it) is_callee;
+        if_found = λ callee found.
+            let has_callee : method_of declarations witness trait index values ≡ some callee =
+              rw (is_declared it) at found in
+            (is_deep
+                ∙ ap (λ b. not b && declares)
+                    (method_exists declarations witness trait index values [] callee has_callee),
+              is_callee ∙ has_callee);
+      }

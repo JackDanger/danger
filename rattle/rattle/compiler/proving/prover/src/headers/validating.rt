@@ -1,0 +1,328 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Checks each statement against its item's description, so that `compiler/proving/statements` isn't trusted.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+use crate::contracts::kinds::OwnKinds;
+use crate::headers::accounting::Claimed;
+use crate::theorem::assembly::Assembly;
+use crate::theorem::foreign;
+use crate::{Contracts, Error};
+use antt::{Location, Module, Term};
+use base::{ItemId, Name, Span};
+use descriptions::{Described, Kind, Written};
+use pool::Pool;
+use statements::{Located, Marks, Summaries, logic};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{Implementation, ItemRef, KindRef, OpaqueRef};
+
+#[derive(Drop)]
+pub struct Validation {
+    /// Of its traits and impls, which the crates above it cite.
+    pub descriptions: Module,
+    pub checks: Module,
+    /// The item that each of those is about.
+    pub checked: Vec<ItemId>,
+    /// The functions whose calls a back end may compute as steps inside one block.
+    pub steps: Vec<ItemId>,
+    /// A crate has no theorem while any item has no description.
+    pub errors: Vec<Error>,
+    pub kinds: OwnKinds,
+    pub claimed: Claimed,
+    pub assembly: Assembly,
+    pub foreign: foreign::Declarations,
+}
+
+pub fn validate<'a>(
+    krate: &str,
+    located: &'a [Located<'a>],
+    marks: Marks,
+    specified: &'a BTreeSet<Name>,
+    summaries: &'a Summaries,
+    below: &[Contracts],
+    specs: &[antt::File],
+    imports: &[antt::Import],
+    pool: &Pool,
+) -> Validation
+    panics_only_if { AnttMayPanic }
+{
+    let (mut ids, mut items) = (Vec::new(), Vec::new());
+    for it in located {
+        ids.push(it.item.id());
+        items.push(it.item);
+    }
+    let (choices, faults) = validation::choices_for(&items, summaries);
+
+    let (mut all, debugs) = (BTreeMap::new(), statements::derived_debug_methods(located));
+    for it in located {
+        let (closed, id) = (it.item.items().get(), it.item.id());
+        let mut marks = marks.of(it, &debugs);
+
+        // The source says nothing of an inherited method, so a mark on one only asks more of it.
+        if closed.inherited_default(id).is_some()
+            && let Some(summary) = summaries.find(id)
+        {
+            marks.is_total = summary.is_marked_total;
+            marks.never_panics = summary.never_panics;
+        }
+
+        // Likewise for a derived method, on top of its crate's marks.
+        if let KindRef::Function(function) = &it.item.kind()
+            && (matches!(function.get().implementation(), Implementation::Derived)
+                || debugs.contains_key(&id))
+            && let Some(summary) = summaries.find(id)
+        {
+            marks.is_total = marks.is_total || summary.is_marked_total;
+            marks.never_panics = marks.never_panics || summary.never_panics;
+        }
+
+        all.insert(
+            it.item.id(),
+            Written {
+                item: it.item,
+                syntax: it.syntax,
+                file: it.file,
+                crate_is_total: marks.is_total,
+                crate_never_panics: marks.never_panics,
+                crate_is_unconfined: marks.is_unconfined,
+                specified,
+                choices: &choices,
+                imports,
+            },
+        );
+    }
+
+    let mut plain_traits = BTreeSet::new();
+    for contracts in below.iter().filter(|it| it.krate() != krate) {
+        contracts.kinds().add_plain_traits(&mut plain_traits);
+    }
+
+    let of_specs = crate::contracts::owed::functions_of_specs(krate, specs, below);
+    let Described {
+        mut definitions,
+        claims,
+        picks,
+        closures,
+        skipped,
+    } = descriptions::describe_crate(&all, &mut plain_traits, of_specs, imports, pool);
+
+    let mut errors: Vec<Error> = skipped
+        .into_iter()
+        .map(|(_, location, why)| match why {
+            descriptions::Error::MisplacedBinder => Error::Statement(
+                location,
+                statements::Error::MisplacedBinder,
+            ),
+            descriptions::Error::MisplacedField => Error::Statement(
+                location,
+                statements::Error::MisplacedField,
+            ),
+            descriptions::Error::MisplacedFieldOf(ty, index) => misplaced_field(
+                location,
+                all.get(&ty),
+                index,
+            ),
+            descriptions::Error::PrivateFieldFirst => Error::Statement(
+                location,
+                statements::Error::PrivateFieldFirst,
+            ),
+            descriptions::Error::LastValueTooEarly => Error::Statement(
+                location,
+                statements::Error::LastValueTooEarly,
+            ),
+            descriptions::Error::MoreThanTriple => Error::Statement(
+                location,
+                statements::Error::MoreThanTriple,
+            ),
+            descriptions::Error::SingleTuple => Error::Statement(
+                location,
+                statements::Error::SingleTuple,
+            ),
+            descriptions::Error::Reached(limit) => Error::Statement(
+                location,
+                statements::Error::Reached(limit),
+            ),
+            descriptions::Error::SignedParameter => Error::Statement(
+                location,
+                statements::Error::SignedParameter,
+            ),
+            descriptions::Error::Namesakes => Error::Statement(
+                location,
+                statements::Error::Namesakes,
+            ),
+            descriptions::Error::FamilyMembersInDyn => Error::Statement(
+                location,
+                statements::Error::Unsupported(statements::Feature::FamilyMembersInDyn),
+            ),
+            _ => Error::Undescribed(location),
+        })
+        .collect();
+    for it in located {
+        for (_, fault) in faults.iter().filter(|(id, _)| *id == it.item.id()) {
+            let start = Span::new(it.syntax.span().start(), 0);
+            errors.push(Error::Statement(Location::new(it.file, start), *fault));
+        }
+    }
+    for claim in &claims {
+        match has_goal(summaries, claim.item, claim.kind) {
+            Ok(true) => {}
+            Ok(false) => errors.push(Error::NoGoal(claim.location)),
+            Err(error) => errors.push(Error::Statement(claim.location, error)),
+        }
+    }
+
+    let claimed = Claimed::new(&claims, below);
+    let assembly = Assembly::state(krate, &all, summaries, &mut errors);
+
+    // antt refuses a part that gets no body.
+    for descriptions::Pick {
+        opaque,
+        parts,
+        is_shown,
+    } in picks {
+        let mut first = None;
+        let mut bodies = validation::pick(opaque, is_shown, summaries)
+            .unwrap_or(Vec::new())
+            .into_iter();
+        for mut part in parts {
+            if let Some((_, body)) = bodies.next() {
+                part.body = with_future(krate, &first, body);
+            }
+            if is_shown && first.is_none() {
+                first = Some(part.name.clone());
+            }
+            definitions.push(part);
+        }
+    }
+
+    for (it, mut members) in closures {
+        if let Ok(body) = validation::members_of(it, summaries) {
+            members.body = body;
+        }
+        definitions.push(members);
+    }
+
+    // antt refuses a claim that has no proof.
+    let proofs = pool.map(
+        &claims,
+        |claim|
+            panics_only_if { ⊥ }
+        { validation::prove(claim.item, claim.kind, summaries).unwrap_or(logic("no_ghosts")) },
+    );
+    let checked = claims.iter().map(|it| it.item.id()).collect();
+    let steps = claims
+        .iter()
+        .filter(|it| matches!(it.kind, Kind::Step))
+        .map(|it| it.item.id())
+        .collect();
+    let proved = claims.into_iter().zip(proofs).collect();
+    Validation {
+        descriptions: descriptions::module_of_definitions(krate, definitions),
+        checks: descriptions::module_of_claims(krate, proved),
+        checked,
+        steps,
+        errors,
+        claimed,
+        assembly,
+        foreign: foreign::find_declarations(&all),
+        kinds: OwnKinds::new(
+            &BTreeSet::from_iter(ids.iter().copied()),
+            &choices,
+            &plain_traits,
+        ),
+    }
+}
+
+/// Leaves only the checks of these items.
+#[never_panics]
+pub fn keep_checks_of(
+    items: &BTreeSet<ItemId>,
+    checked: &[ItemId],
+    checks: &mut Module,
+    pool: &Pool,
+) {
+    let mut others = Vec::new();
+    for (check, item) in checks.take_definitions().into_iter().zip(checked) {
+        if items.contains(item) {
+            checks.add(check);
+        } else {
+            others.push(check);
+        }
+    }
+    parallel::drop_all(pool, others);
+}
+
+#[never_panics]
+fn with_future(krate: &str, definition: &Option<String>, body: Term) -> Term {
+    let Some(name) = definition else {
+        return body;
+    };
+    let future = Term::global(&descriptions::library(krate), name);
+    Term::let_in("the-future", future, body)
+}
+
+/// Whether the crate's theorem proves the statement that a claim is about.
+#[never_panics]
+fn has_goal(
+    summaries: &Summaries,
+    item: ItemRef<'_>,
+    kind: Kind<'_>,
+) -> Result<bool, statements::Error> {
+    let id = item.id();
+    Ok(match &kind {
+        Kind::Contract => summaries.required(id)?.is_plain,
+        Kind::Main => summaries.required(id)?.is_plain || summaries.required(id)?.has_io,
+        Kind::Spec => (summaries.required(id)?.is_plain || summaries.required(id)?.is_locking)
+            && summaries.conjuncts(id).is_some(),
+        Kind::Rows => summaries.required(id)?.has_rows,
+        Kind::Io => summaries.required(id)?.has_io,
+        Kind::Async(opaque) => summaries.required(id)?.is_plain
+            && future_has_goals(summaries, *opaque)?,
+        Kind::Ownership(_) => true,
+        Kind::Step => summaries.required(id)?.is_plain,
+    })
+}
+
+#[never_panics]
+fn future_has_goals(
+    summaries: &Summaries,
+    opaque: OpaqueRef<'_>,
+) -> Result<bool, statements::Error> {
+    for it in opaque.impls() {
+        for method in it.implementation.get().members() {
+            if !summaries.required(*method)?.is_plain {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Shows how a clause has to write that variant of the type.
+#[never_panics]
+fn misplaced_field(location: Location, ty: Option<&Written<'_>>, index: usize) -> Error {
+    if let Some(ty) = ty
+        && let KindRef::Type(it) = ty.item.kind()
+        && let Some(variant) = it.get().variants().get(index)
+    {
+        let name = if it.get().is_enum() {
+            variant.name()
+        } else {
+            "make"
+        };
+        let (mut spelled, mut last) = (String::from(name), String::new());
+        for field in descriptions::fields_as_written(variant) {
+            spelled.push_str(&format!(" {field}"));
+            last = field;
+        }
+
+        let text = format!(
+            "a clause, and the terms of any import around it, must list named fields in order, as in `{spelled}`, each by its own name or `_`\nto pass another term, first bind it to the field's name, as in `let {last} = .. in`; write a name that antt reserves as `«open»`\na function of the specs that is named like a variant has to be imported, be declared in `specs/Lib.antt`, or be in a module that this file names by `pub use .. as`"
+        );
+        return Error::NoRule(location, text);
+    }
+    Error::Undescribed(location)
+}

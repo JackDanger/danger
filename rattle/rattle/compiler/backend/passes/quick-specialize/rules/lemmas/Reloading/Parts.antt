@@ -1,0 +1,378 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A remembered value's variant and fields are remembered too.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.specializer_rules.specs.Remembering use Remembers
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals, offset_by, with_field
+from RattleLanguage.Bytes use Bytes, from_offset
+from RattleLanguage.Layout use if_small, is_vector, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, decode_aggregate, decode_fields, elements, read_variant,
+    variant_of_tag
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Bytes use same_number
+from RattleLanguage.Proofs.EveryLayout use Decoded, decoded
+from RattleLanguage.Proofs.Layout use GoodShape, shape_is_good
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, simd_of, variants_of
+from RattleLanguage.Value use
+    Byte, Pointer, Value, Values, aggregate, from_values, next_value, no_values
+from RattleMirOptimizer.Promote.Parts use variant_count
+from RattleMirOptimizer.Proofs.Copying.Pure use deeper
+from RattleMirOptimizer.Proofs.Hiding.Known use value_within
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Carries, IsWithin, Known, KnowsValue, KnowsValues, Recalls, Stored, read_private
+from RattleMirOptimizer.Proofs.Locals.Operands use Next
+from RattleMirOptimizer.Proofs.Promote.Accesses use read_agrees
+from RattleMirOptimizer.Proofs.Promote.Fields use covered_at, shifted
+from RattleMirOptimizer.Proofs.Promote.Layouts use
+    LaysOut, Pairwise, keeps_layouts, next_pair, no_pairs, opened
+from RattleMirOptimizer.Proofs.Renaming use kept_found
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub remembers_later :
+    {declarations : Declarations} {known : Known} {pointer : Pointer} {ty : Concrete}
+    {value : Value} (more : Known)
+    → IsWithin known more × Carries known.stored more
+    → Remembers declarations known pointer ty value
+    → Remembers declarations more pointer ty value
+remembers_later {known = known} {value = value} more (within, carries) it = record {
+  layout = it.layout;
+  has_layout = it.has_layout;
+  contents = it.contents;
+  are_bytes = it.are_bytes;
+  recalls = elim it.recalls [
+    | inl empty ↦ inl empty
+    | inr (stored, is, same, inside, found) ↦ inr (stored, carries stored is, same, inside, found)
+  ];
+  holds = it.holds;
+  knows = value_within known more within value it.knows;
+}
+
+field_is_known : (known : Known) (values : Values) (index : ℕ) (field : Value)
+    → get_elem? (from_values values) index ≡ some field
+    → KnowsValues known values
+    → KnowsValue known field
+field_is_known _ no_values _ field never _ = absurd (none-ne-some field never)
+field_is_known known (next_value first _) zero field found (knows, _) =
+    subst (KnowsValue known) (some-injective first field found) knows
+field_is_known known (next_value _ rest) (suc index) field found (_, knows) =
+    field_is_known known rest index field found knows
+
+-- ## Types with fields
+
+abbrev pub has_fields : Concrete → Bool
+has_fields (instance_of _ _) = true
+has_fields (array_of _ _) = true
+has_fields (simd_of _ _) = true
+has_fields _ = false
+
+pub pair_of : {A B : Type 0} {R : A → B → Type 0} {left : List A} {right : List B}
+    → Pairwise R left right
+    → (index : ℕ) (b : B) → get_elem? right index ≡ some b
+    → (a : A) × (get_elem? left index ≡ some a) × R a b
+pair_of no_pairs _ b never = absurd (none-ne-some b never)
+pair_of {R} (next_pair {a} {b = own} first _) zero b found =
+    (a, refl, subst (R a) (some-injective own b found) first)
+pair_of (next_pair _ rest) (suc index) b found = pair_of rest index b found
+
+field_decoded : (fields : List Field) (bytes : Bytes) (values : Values) (index : ℕ) (field : Field)
+    → decode_fields fields bytes ≡ some values
+    → get_elem? fields index ≡ some field
+    → (value : Value) × (get_elem? (from_values values) index ≡ some value)
+      × (field.layout.decode (from_offset field.offset bytes) ≡ some value)
+field_decoded [] _ _ _ field _ never = absurd (none-ne-some field never)
+field_decoded (first ∷ rest) bytes values zero field found is =
+    let (value, has_value, more) =
+      bind_found (first.layout.decode (from_offset first.offset bytes)) _ found in
+    let (others, _, same) = bind_found (decode_fields rest bytes) _ more in
+    (value,
+      ap (λ it. get_elem? (from_values it) 0)
+        (sym (some-injective (next_value value others) values same)),
+      ap (λ (it : Field). it.layout.decode (from_offset it.offset bytes))
+          (sym (some-injective first field is))
+        ∙ has_value)
+field_decoded (first ∷ rest) bytes values (suc index) field found is =
+    let (value, _, more) =
+      bind_found (first.layout.decode (from_offset first.offset bytes)) _ found in
+    let (others, has_others, same) = bind_found (decode_fields rest bytes) _ more in
+    let (own, has_own, decodes) = field_decoded rest bytes others index field has_others is in
+    (own,
+      ap (λ it. get_elem? (from_values it) (suc index))
+          (sym (some-injective (next_value value others) values same))
+        ∙ has_own,
+      decodes)
+
+mod _ (declarations : Declarations) where
+  pub record Shaped (ty : Concrete) (layout : Layout) : Type 0 where
+    pub shape : Shape
+    pub types : List (List Concrete)
+    pub has_shape : shape_of declarations ty ≡ some shape
+    pub has_types : variants_of declarations ty ≡ some types
+    pub fields : Pairwise (Pairwise (LaysOut declarations)) types shape.variants
+    pub size : layout.size ≡ shape.size
+    pub decodes : (bytes : Bytes) (value : Value)
+        → layout.decode bytes ≡ some value
+        → decode_aggregate declarations.target ty shape bytes ≡ some value
+
+  elements_laid_out : (element : Concrete) (layout : Layout) (start count : ℕ)
+      → layout_of declarations element ≡ some layout
+      → Pairwise (LaysOut declarations) (repeat count element) (elements layout start count)
+  elements_laid_out _ _ _ zero _ = no_pairs
+  elements_laid_out element layout start (suc count) found =
+      next_pair found (elements_laid_out element layout (start + layout.size) count found)
+
+  -- An array or a vector.
+  of_elements : (ty element : Concrete) (count : ℕ) (layout inner : Layout) (shape : Shape)
+      → bind
+          (bind (shape_of declarations ty) (if_small declarations))
+          (λ it. some (aggregate_layout declarations.target ty it))
+        ≡ some layout
+      → shape_of declarations ty ≡ some shape
+      → variants_of declarations ty ≡ some [ repeat count element ]
+      → layout_within declarations declarations.limits.max_type_depth element ≡ some inner
+      → shape.variants ≡ [ elements inner 0 count ]
+      → Shaped ty layout
+  of_elements ty element count layout inner shape found has_shape has_types laid variants =
+      let whole = λ (it : Shape). aggregate_layout declarations.target ty it in
+      let (small, is_small, is_layout) =
+        bind_found (bind (shape_of declarations ty) (if_small declarations)) _ found in
+      let same : shape ≡ small =
+        (only_if_found _ shape
+          (ap (λ it. bind it (if_small declarations)) (sym has_shape) ∙ is_small)).1 in
+      subst (Shaped ty) (ap whole same ∙ some-injective (whole small) layout is_layout) (record {
+        shape = shape;
+        types = [ repeat count element ];
+        has_shape = has_shape;
+        has_types = has_types;
+        fields =
+            subst (Pairwise (Pairwise (LaysOut declarations)) [ repeat count element ])
+              (sym variants)
+              (next_pair
+                (elements_laid_out element inner 0 count (
+                  kept_found (deeper declarations declarations.limits.max_type_depth element) laid))
+                no_pairs);
+        size = refl;
+        decodes = λ _ _ it. it;
+      })
+
+  -- A packed struct's fields and a union's value are not those of its fields' types.
+  pub shaped : (ty : Concrete) (layout : Layout)
+      → has_fields ty ≡ true
+      → keeps_layouts declarations ty ≡ true
+      → layout_of declarations ty ≡ some layout
+      → Shaped ty layout
+  shaped (instance_of id arguments) layout _ keeps found =
+      let it = opened declarations id arguments layout keeps found in
+      record {
+        shape = it.shape;
+        types = it.types;
+        has_shape = it.has_shape;
+        has_types = it.has_types;
+        fields = it.fields;
+        size = it.size;
+        decodes = it.decodes;
+      }
+  shaped (array_of element count) layout _ _ found =
+      let ty = array_of element count in
+      let (_, is_small, _) =
+        bind_found (bind (shape_of declarations ty) (if_small declarations)) _ found in
+      let (shape, has_shape, _) = bind_found (shape_of declarations ty) _ is_small in
+      let (inner, laid, is_shape) =
+        bind_found (layout_within declarations declarations.limits.max_type_depth element) _
+          has_shape in
+      of_elements ty element count layout inner shape found has_shape refl laid
+        (ap (λ (it : Shape). it.variants) (sym (some-injective _ shape is_shape)))
+  shaped (simd_of lane count) layout _ _ found =
+      let ty = simd_of lane count in
+      let within = layout_within declarations declarations.limits.max_type_depth in
+      let (_, is_small, _) =
+        bind_found (bind (shape_of declarations ty) (if_small declarations)) _ found in
+      let (shape, has_shape, _) = bind_found (shape_of declarations ty) _ is_small in
+      let (inner, tested, is_shape) =
+        bind_found (bind (only_if (is_vector lane count) lane) within) _ has_shape in
+      let (own, passes, laid) = bind_found (only_if (is_vector lane count) lane) within tested in
+      of_elements ty lane count layout inner shape found has_shape refl
+        (ap within (only_if_found (is_vector lane count) lane passes).1 ∙ laid)
+        (ap (λ (it : Shape). it.variants) (sym (some-injective _ shape is_shape)))
+  shaped _ _ never _ _ = absurd (false≢true never)
+
+  is_good : {ty : Concrete} {layout : Layout} (it : Shaped ty layout)
+      → GoodShape declarations.target it.shape
+  is_good {ty} it =
+      (shape_is_good (λ _. Unit) declarations
+        (layout_within declarations declarations.limits.max_type_depth) (λ _ _ _. tt)
+        (λ _ _ _. tt) (is_proper_within declarations declarations.limits.max_type_depth) ty it.shape
+        it.has_shape).0
+
+pub has_no_shape : (declarations : Declarations) (ty : Concrete)
+    → has_fields ty ≡ false
+    → shape_of declarations ty ≡ none
+has_no_shape _ (instance_of _ _) never = absurd (false≢true (sym never))
+has_no_shape _ (array_of _ _) never = absurd (false≢true (sym never))
+has_no_shape _ (simd_of _ _) never = absurd (false≢true (sym never))
+has_no_shape _ _ _ = refl
+
+recalls_part :
+    (stored : Option Stored) (pointer : Pointer) (size offset part : ℕ) (contents : ℕ → Byte)
+    → (part ≡ 0) ⊎ (offset + part ≤ size)
+    → Recalls stored pointer size contents
+    → Recalls stored (offset_by pointer offset) part contents
+recalls_part _ _ _ _ _ _ (inl empty) _ = inl empty
+recalls_part _ _ _ _ _ _ (inr inside) (inl empty) = inl (omega only (inside, empty))
+recalls_part _ _ _ _ _ _ (inr inside) (inr (it, is, same, within, found)) =
+    inr (it, is, same, grind_qf only (inside, within), found)
+
+-- Naming the field faults, or finds a place whose value is remembered.
+abbrev pub HasField :
+    Context
+    → Locals
+    → Declarations
+    → Known
+    → Pointer
+    → Concrete
+    → (variant index : ℕ) → Values
+    → Type 0
+HasField context locals declarations known pointer ty variant index values =
+    ((next : Next) → with_field context locals variant index next pointer ty ≡ none)
+    ⊎ ((inner : Pointer) × (own : Concrete) × (field : Value) × ((next : Next)
+          → with_field context locals variant index next pointer ty ≡ next inner own)
+        × (get_elem? (from_values values) index ≡ some field)
+        × Remembers declarations known inner own field)
+
+abbrev pub variant_in : Value → ℕ
+variant_in (aggregate _ variant _) = variant
+variant_in _ = 0
+
+abbrev values_in : Value → Values
+values_in (aggregate _ _ values) = values
+values_in _ = no_values
+
+mod _ {declarations : Declarations} {known : Known} {pointer : Pointer} {ty : Concrete}
+    {value : Value} (it : Remembers declarations known pointer ty value)
+    (composite : has_fields ty ≡ true) (keeps : keeps_layouts declarations ty ≡ true) where
+  abbrev own : Shaped declarations ty it.layout
+  own = shaped declarations ty it.layout composite keeps it.has_layout
+
+  abbrev bytes : Bytes
+  bytes = from_offset pointer.address it.contents
+
+  parts : Decoded declarations.target ty own.shape bytes value
+  parts = decoded declarations.target ty own.shape bytes value (
+      own.decodes bytes value (
+        ap (λ found. bind found λ (layout : Layout). layout.decode bytes) (sym it.has_layout)
+        ∙ it.holds))
+
+  pub remembered_aggregate :
+      (variant : ℕ) × (values : Values) × (aggregate ty variant values ≡ value)
+      × (variant < variant_count declarations ty)
+  remembered_aggregate =
+      let (types, found, _) = pair_of own.fields parts.variant parts.fields parts.has_fields in
+      (parts.variant, parts.values, parts.is_value,
+        rw own.has_types (index_in_bounds own.types parts.variant types found))
+
+  -- Its tag's bytes are recalled, and name its variant.
+  pub remembered_tag :
+      (shape : Shape) × (shape_of declarations ty ≡ some shape)
+      × Recalls known.stored (offset_by pointer shape.tag.start) shape.tag.size it.contents
+      × (read_variant shape declarations.target
+            (read_private it.contents (pointer.address + shape.tag.start) shape.tag.size)
+          ≡ some (variant_in value))
+  remembered_tag =
+      let tag = own.shape.tag in
+      let address = pointer.address + tag.start in
+      (own.shape, own.has_shape,
+        recalls_part known.stored pointer it.layout.size tag.start tag.size it.contents
+          (inr (omega only ((is_good declarations own).tag_inside, own.size))) it.recalls,
+        ap (λ n. bind n (variant_of_tag own.shape))
+            (same_number declarations.target.endianness tag.size
+                (read_private it.contents address tag.size) (from_offset tag.start bytes)
+                (λ i small. read_agrees it.contents address tag.size i small ∙ λ j.
+                  sym (shifted pointer.address tag.start it.contents) j i)
+              ∙ parts.has_tag)
+          ∙ parts.has_variant
+          ∙ ap (λ found. some (variant_in found)) parts.is_value)
+
+  field_is_inside : (index : ℕ) (field : Field)
+      → get_elem? parts.fields index ≡ some field
+      → (field.layout.size ≡ 0) ⊎ (field.offset + field.layout.size ≤ it.layout.size)
+  field_is_inside index field found = by_size field.layout.size refl
+    where
+      by_size : (size : ℕ)
+          → field.layout.size ≡ size
+          → (field.layout.size ≡ 0) ⊎ (field.offset + field.layout.size ≤ it.layout.size)
+      by_size zero empty = inl empty
+      by_size (suc last) is =
+          let good =
+            (is_good declarations own).variant parts.variant parts.fields parts.has_fields in
+          let inside = good.inside (field.offset + last) (
+            covered_at declarations.target parts.fields index (field.offset + last) field found
+              (grind_qf only is)) in
+          inr (omega only (inside, is, own.size))
+
+  mod _ (context : Context) (same : context.declarations ≡ declarations) (locals : Locals)
+      (index : ℕ) where
+    abbrev Found : (variant : ℕ) → Values → Type 0
+    Found variant = HasField context locals declarations known pointer ty variant index
+
+    decoded_field : (found : Option Field)
+        → get_elem? parts.fields index ≡ found
+        → Found parts.variant parts.values
+    decoded_field none missing =
+        inl λ _. simp (same, it.has_layout, own.has_shape, parts.has_fields, missing)
+    decoded_field (some field) found =
+        let (types, has_types, pairs) =
+          pair_of own.fields parts.variant parts.fields parts.has_fields in
+        let (inner, has_inner, laid) = pair_of pairs index field found in
+        let (held, has_held, decodes) =
+          field_decoded parts.fields bytes parts.values index field parts.has_values found in
+        inr (offset_by pointer field.offset, inner, held,
+          λ _. simp (same, it.has_layout, own.has_shape, parts.has_fields, found, own.has_types,
+            has_types, has_inner),
+          has_held,
+          record {
+            layout = field.layout;
+            has_layout = laid;
+            contents = it.contents;
+            are_bytes = it.are_bytes;
+            recalls =
+                recalls_part known.stored pointer it.layout.size field.offset field.layout.size
+                  it.contents (field_is_inside index field found) it.recalls;
+            holds = rw laid (
+                ap field.layout.decode (sym (shifted pointer.address field.offset it.contents))
+                ∙ decodes);
+            knows =
+                field_is_known known parts.values index held has_held
+                  (subst (KnowsValue known) (sym parts.is_value) it.knows);
+          })
+
+    found_field : Found (variant_in value) (values_in value)
+    found_field =
+        subst (λ whole. Found (variant_in whole) (values_in whole)) parts.is_value
+          (decoded_field _ refl)
+
+pub remembered_field :
+    {known : Known} {pointer : Pointer} {ty whole : Concrete} {variant : ℕ} {values : Values}
+    (context : Context) (locals : Locals) (index : ℕ)
+    → keeps_layouts context.declarations ty ≡ true
+    → Remembers context.declarations known pointer ty (aggregate whole variant values)
+    → HasField context locals context.declarations known pointer ty variant index values
+remembered_field {known} {pointer} {ty} {variant} {values} context locals index keeps it =
+    by_kind _ refl
+  where
+    by_kind : (test : Bool)
+        → has_fields ty ≡ test
+        → HasField context locals context.declarations known pointer ty variant index values
+    by_kind true composite = found_field it composite keeps context refl locals index
+    by_kind false plain = inl λ _. simp (it.has_layout, has_no_shape context.declarations ty plain)

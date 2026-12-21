@@ -1,0 +1,350 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Readers for ModRM, registers, addresses and immediates, on which the decoder would get stuck.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌/◌
+from RattleX86Decoding.Encoded use Encoded, IsReadable, NamesOperand, suits
+from RattleX86Decoding.Fields use
+    IsEncodedBy, Operand, has_modrm, in_memory, in_register, integer_parser
+from RattleX86Decoding.Heads use address_size
+from RattleX86Decoding.Proofs.Decoding use decoder_monad
+from RattleX86Decoding.Proofs.Readers use
+    filter-unused_fields, less, read_bind, read_field, read_pure, using
+from RattleX86Decoding.Readers use
+    FieldReader, Progress, Reader, Reads, RegisterReader, Stage, at_address, at_end, at_immediate,
+    at_modrm, state_at
+from RattleX86Words.Proofs.Words use zext_self
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, ofNat, zext
+from X86.Base.Size use Size, Size16Up, bits as Size-bits
+use X86.Decode.DecodeM
+from X86.Decode.DecodeM use DecodeM, DecodeState, PrefixField, eqPrefixField, pure, ◌>>=◌
+use X86.Decode.Field
+from X86.Decode.Line use When, When-holds
+from X86.Decode.Parser use Parser
+from X86.Init use
+    Bool, List, [], eqBool, eqNat, false, refl, some, true, ◌!=◌, ◌&&◌, ◌==◌, ◌||◌, ◌≡◌
+from X86.Proofs.Encode.Feed use Parser-feed, Parser-feed_bind, field_eq
+from X86.State.Regs use Gpr-ofNumber, Seg
+from X86.Syntax.Operand use AddrOrigin, Address, GprMem, Reg
+from native.Bool use leb, ltb
+from std.Path use subst, ◌∙◌
+
+-- Follows a field by an action that reads nothing more, and says more simply what that gives.
+unfoldable pub refined :
+    {A B : Type 0} {first : DecodeM A} (field : FieldReader first) (next : A → DecodeM B)
+    (applies : Encoded → Bool) (value : Encoded → B)
+    → ((it : Encoded) (before : Progress)
+        → IsReadable it
+        → field.can_read it before ≡ true
+        → applies it ≡ true
+        → let state = state_at it (field.advance it before) in
+          next (field.value it) state ≡ Parser.ret (value it, state))
+    → FieldReader (◌>>=◌ first next)
+unfolding decoder_monad
+refined field _ applies value gives = record {
+  can_read = λ it before. field.can_read it before && applies it;
+  value = value;
+  advance = field.advance;
+  reads = λ it before valid can_read. simp (Parser-feed_bind, field.reads it before valid grind_qf,
+      gives it before valid grind_qf grind_qf);
+}
+
+abbrev pub always : Encoded → Bool
+always _ = true
+
+-- ## ModRM
+
+abbrev pub past_modrm : Stage → Operand → Stage
+past_modrm at_modrm (in_memory _ _) = at_address
+past_modrm at_modrm _ = at_immediate
+past_modrm stage _ = stage
+
+modrm_field : FieldReader DecodeM.modrm
+unfolding decoder_monad
+modrm_field = record {
+  can_read = λ it _. has_modrm it.fields.operand;
+  value = λ it. it.fields.modrm;
+  advance = λ it before. record before { stage = past_modrm before.stage it.fields.operand };
+  reads = λ _ _ valid can_read. grind_qf only (can_read, valid.operand);
+}
+
+pub read_modrm : Reader DecodeM.modrm
+read_modrm = read_field modrm_field
+
+abbrev pub is_in_register : Operand → Bool
+is_in_register (in_register _) = true
+is_in_register _ = false
+
+unfoldable pub mode_field : FieldReader DecodeM.isRegister
+unfolding refined modrm_field
+mode_field =
+    refined modrm_field _ always (λ it. is_in_register it.fields.operand)
+      λ _ _ valid can_read _. grind_qf only (can_read, valid.operand)
+
+pub read_mode : Reader DecodeM.isRegister
+read_mode = read_field mode_field
+
+pub read_digit_test : (digit : ℕ) → Reader (When-holds (When.digit digit))
+unfolding modrm_field When-holds
+read_digit_test digit = read_field (
+    refined modrm_field _ always (λ it. it.fields.reg % 8 == digit)
+      λ _ _ valid can_read _. rw (valid.reg can_read).0)
+
+-- Some lines want a certain ModRM byte. This can only rule them out, by their digit.
+pub read_modrm_test : (wanted : ℕ) → Reader (When-holds (When.modrm wanted))
+unfolding modrm_field When-holds
+read_modrm_test wanted = read_field (
+    refined modrm_field _ (λ it. it.fields.reg % 8 != wanted / 8 % 8) (λ _. false)
+      λ it _ valid can_read differs.
+        grind_qf only (differs, (valid.reg can_read).0, field_eq it.fields.modrm 3 3))
+
+-- ## Register numbers
+
+unfoldable pub reg_number : RegisterReader Field.regNumber
+unfolding refined modrm_field Field.regNumber
+reg_number = record {
+  number =
+      refined modrm_field _ always (λ it. it.fields.reg)
+        λ _ _ valid can_read _. rw (valid.reg can_read).1;
+  limit = λ it. it.reg_limit;
+  is_low = λ it. it.fields.is_reg_low;
+  is_register = λ _ _ valid can_read. (valid.reg grind_qf).2;
+}
+
+abbrev pub number_of : Operand → ℕ
+number_of (in_register number) = number
+number_of _ = 0
+
+-- The operand is a register whose number is below `limit`.
+abbrev pub is_register_below : (limit : ℕ) → Encoded → Bool
+is_register_below limit it = is_in_register it.fields.operand && leb it.operand_limit limit
+
+pub rm_number : RegisterReader Field.rmNumber
+unfolding mode_field Field.rmNumber
+rm_number = record {
+  number =
+      refined modrm_field _ (is_register_below 16) (λ it. number_of it.fields.operand)
+        λ _ _ valid _ is_register. grind_qf only (is_register, valid.operand);
+  limit = λ it. it.operand_limit;
+  is_low = λ it. it.fields.is_operand_low;
+  is_register = λ _ _ valid can_read. grind_qf only (can_read, valid.operand);
+}
+
+pub checked_rm_number : RegisterReader (Field.registerOnly Field.rmNumber)
+unfolding rm_number Field.registerOnly
+checked_rm_number = record {
+  number =
+      refined mode_field _ (is_register_below 16) rm_number.number.value
+        λ _ _ valid _ is_register. grind_qf only (is_register, valid.operand);
+  limit = rm_number.limit;
+  is_low = rm_number.is_low;
+  is_register = λ it before valid can_read. rm_number.is_register it before valid grind_qf;
+}
+
+pub vvvv_number : RegisterReader Field.vvvvNumber
+unfolding decoder_monad Field.vvvvNumber Field.reachable
+vvvv_number = record {
+  number = record {
+    can_read = λ _ _. true;
+    value = λ it. it.vvvv;
+    advance = λ _ before. using PrefixField.v4 (using PrefixField.vvvv before);
+    reads = λ _ before valid _. rw (filter-unused_fields PrefixField.vvvv before.unused,
+        filter-unused_fields PrefixField.v4 (less PrefixField.vvvv before.unused), valid.vvvv.0);
+  };
+  limit = λ it. it.vvvv_limit;
+  is_low = λ _. false;
+  is_register = λ _ _ valid _. grind_qf only valid.vvvv.1;
+}
+
+-- The opcode is never a variable, so this can test it.
+pub opcode_number : RegisterReader Field.opcodeNumber
+unfolding decoder_monad Field.opcodeNumber
+opcode_number =
+    let number = λ (it : Encoded). Bits.field it.fields.head.opcode 0 3 + it.fields.head.b in
+    record {
+      number = record {
+        can_read = λ it _. ltb (number it) 16;
+        value = number;
+        advance = λ _ progress. progress;
+        reads = λ _ _ _ _. refl;
+      };
+      limit = λ _. 16;
+      is_low = λ it. it.fields.head.rex || ltb (number it) 4;
+      is_register = λ _ _ _ can_read. grind_qf only can_read;
+    }
+
+-- ## Registers
+
+mod _ (action : DecodeM ℕ) (register : RegisterReader action) where
+  pub read_number : Reader action
+  read_number = read_field register.number
+
+  gpr_field : FieldReader (Field.gpr action)
+  unfolding decoder_monad Field.gpr
+  gpr_field =
+      refined register.number _ (λ it. leb (register.limit it) 16)
+        (λ it. Gpr-ofNumber (register.number.value it))
+        λ it before valid can_read is_few.
+          grind_qf only (is_few, (register.is_register it before valid can_read).0)
+
+  pub read_gpr : Reader (Field.gpr action)
+  read_gpr = read_field gpr_field
+
+  pub read_sized_register : (size : Size) → Reader (Field.register size action)
+  unfolding decoder_monad Field.register
+  read_sized_register Size.b8 = read_field (
+      refined register.number _ register.is_low
+        (λ it. Reg.low (Gpr-ofNumber (register.number.value it)))
+        λ it before valid can_read is_low.
+          grind_qf only ((register.is_register it before valid can_read).1 is_low))
+  read_sized_register _ = read_bind _ (λ gpr. pure (Reg.low gpr)) read_gpr λ _. read_pure _
+
+pub read_gpr_beside_vector : Reader Field.vectorGpr
+unfolding refined gpr_field checked_rm_number Field.vectorGpr
+read_gpr_beside_vector =
+    let gpr = gpr_field _ checked_rm_number in
+    read_field (
+      refined gpr _ always (λ it. GprMem.reg (gpr.value it))
+        λ _ _ valid can_read _. grind_qf only (can_read, valid.operand))
+
+pub read_vector_reg : Reader Field.vecReg
+unfolding reg_number Field.vec Field.vecReg
+read_vector_reg =
+    let number =
+      refined reg_number.number _ (λ it. leb it.reg_limit 32) reg_number.number.value
+        λ it before valid can_read is_few.
+          grind_qf only
+            (is_few, valid.head.no_apx.0, (reg_number.is_register it before valid can_read).0) in
+    read_bind _ (λ n. pure (ofNat 5 n)) (read_field number) λ _. read_pure _
+
+pub read_vector_rm : Reader Field.vecRm
+unfolding checked_rm_number Field.registerOnly Field.vec Field.vecRm
+read_vector_rm =
+    let number =
+      refined mode_field _ mode_field.value rm_number.number.value
+        λ _ _ valid _ is_register. grind_qf only (is_register, valid.operand) in
+    read_bind _ (λ n. pure (ofNat 5 n)) (read_field number) λ _. read_pure _
+
+-- ## Addresses
+
+abbrev is_before_address : Stage → Operand → Bool
+is_before_address at_modrm (in_memory _ _) = true
+is_before_address at_address (in_memory _ _) = true
+is_before_address _ _ = false
+
+abbrev address_in : Operand → Address
+address_in (in_memory _ address) = address
+address_in _ = record {
+  seg = Seg.ds;
+  origin = AddrOrigin.rip;
+  disp = ofNat 64 0;
+  addressSize = Size16Up.b64;
+}
+
+pub gets_past_address : (it : Encoded) (before : Progress)
+    → NamesOperand it it.fields.operand
+    → suits it before.tuple ≡ true
+    → is_before_address before.stage it.fields.operand ≡ true
+    → Reads it DecodeM.mem before
+        (address_in it.fields.operand)
+        (record before { stage = at_immediate })
+unfolding decoder_monad DecodeM.mem DecodeM.modrmAddress
+gets_past_address it before = by_cases it.fields.operand before.stage
+  where
+    by_cases : (operand : Operand) (stage : Stage)
+        → NamesOperand it operand
+        → suits it before.tuple ≡ true
+        → is_before_address stage operand ≡ true
+        → Reads
+            (record it { fields.operand = operand })
+            DecodeM.mem
+            (record before { stage = stage })
+            (address_in operand)
+            (record before { stage = at_immediate })
+    by_cases (in_memory _ _) at_modrm (_, has_address) is_suited _ =
+        has_address _ _ is_suited ∙ rw (filter-unused_fields PrefixField.x4 before.unused)
+    by_cases (in_memory _ _) at_address (_, has_address) is_suited _ =
+        has_address _ _ is_suited ∙ rw (filter-unused_fields PrefixField.x4 before.unused)
+    by_cases _ _ _ _ is_before = absurd (grind_qf only is_before)
+
+pub read_address : Reader DecodeM.mem
+read_address = read_field (record {
+  can_read = λ it before. suits it before.tuple && is_before_address before.stage it.fields.operand;
+  value = λ it. address_in it.fields.operand;
+  advance = λ _ before. record before { stage = at_immediate };
+  reads = λ it before valid can_read.
+      gets_past_address it before valid.operand (grind_qf only can_read) (grind_qf only can_read);
+})
+
+pub read_address_size : Reader DecodeM.addressSize
+unfolding decoder_monad DecodeM.addressSize
+read_address_size = read_field (record {
+  can_read = λ _ _. true;
+  value = λ it. address_size it.fields.head;
+  advance = λ _ progress. progress;
+  reads = λ _ _ _ _. grind_qf only tt;
+})
+
+-- ## Immediates
+
+abbrev is_at_immediate : Stage → Bool
+is_at_immediate at_immediate = true
+is_at_immediate _ = false
+
+mod _ (is_signed : Bool) (encoded_bits operand_bits : ℕ) where
+  -- Any action will do that parses the integer and cuts it to size.
+  read_immediate : (action : DecodeM (Bits operand_bits))
+      → ((state : DecodeState) (bytes : List Byte) (word : Bits 64)
+          → Parser-feed (integer_parser is_signed encoded_bits) bytes ≡ some (word, [])
+          → Parser-feed (action state) bytes ≡ some ((zext operand_bits word, state), []))
+      → Reader action
+  read_immediate _ cuts = read_field (record {
+    can_read = λ it before.
+        let own = it.fields.immediate in
+        is_at_immediate before.stage
+        && own.is_signed == is_signed
+        && own.encoded_bits == encoded_bits
+        && own.operand_bits == operand_bits;
+    value = λ it. ofNat operand_bits it.fields.immediate.value;
+    advance = λ _ before. record before { stage = at_end };
+    reads = λ it before valid can_read.
+        let wanted = record it.fields.immediate {
+          is_signed = is_signed;
+          encoded_bits = encoded_bits;
+          operand_bits = operand_bits;
+        } in
+        let is_wanted : it.fields.immediate ≡ wanted = grind_qf only can_read in
+        let is_next : before.stage ≡ at_immediate = grind_qf only can_read in
+        let (word, parses, has_value) =
+          subst (λ own. IsEncodedBy own it.fields.immediate_bytes) is_wanted valid.immediate in
+        rw (is_next, ← has_value) (cuts _ _ word parses);
+  })
+
+mod _ where
+  unfolding decoder_monad Field.imm Field.signedFor Field.signedImm8 Field.unsigned
+
+  pub read_unsigned : (bits : ℕ) → Reader (Field.unsigned bits)
+  read_unsigned bits =
+      read_immediate false bits bits _ λ _ _ _ parses. simp (Parser-feed_bind, parses)
+
+  pub read_signed : (size : Size) → Reader (Field.imm size)
+  read_signed size =
+      read_immediate true (min (Size-bits size) 32) _ _
+        λ _ _ _ parses. simp (Parser-feed_bind, parses)
+
+  pub read_signed_byte : (size : Size) → Reader (Field.signedImm8 size)
+  read_signed_byte _ = read_immediate true 8 _ _ λ _ _ _ parses. simp (Parser-feed_bind, parses)
+
+  pub read_distance : (size : Size) → Reader (Field.signedFor size)
+  read_distance size =
+      read_immediate true (min (Size-bits size) 32) 64 _
+        λ _ _ _ parses. simp (Parser-feed_bind, parses, zext_self)
+
+-- With this unfolded, these readers run.
+unfoldable pub operand_readers : Unit {0}
+unfolding read_modrm read_mode read_digit_test read_modrm_test vvvv_number opcode_number read_number
+    read_gpr read_sized_register read_gpr_beside_vector read_vector_reg read_vector_rm read_address
+    read_address_size read_immediate read_unsigned read_signed read_signed_byte read_distance
+operand_readers = tt

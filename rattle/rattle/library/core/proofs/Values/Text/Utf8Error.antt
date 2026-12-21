@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where bytes stop being UTF-8.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Utf8 use
+    HasBytes, first_out, spelled_in, spelled_out, utf8_after, utf8_append, utf8_encode, utf8_ended
+from Rattle.core.specs.Text.Str use highest_after, lowest_after
+from Rattle.core.specs.Text.Utf8Error use BeginsCharacter, IsErrorLen, IsFirstWrong, IsLongestValid
+from Rattle.core.specs.Text.Utf8 use
+    AreScalars, HasNo, IsFirst, IsUtf8, Spells, byte_at, encode, encode_all
+from native.Bool use eqb, ltb
+from native.List use
+    drop, drop_left, length, lengths, take, take-add, take-append-drop, take-take, take_left,
+    take_of_length-le
+from std.Bool use cond
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The valid part
+
+without_front : (characters back : List ℕ)
+    → AreScalars characters
+    → IsUtf8 (encode_all characters ++ back)
+    → IsUtf8 back
+without_front [] _ _ whole = whole
+without_front (c ∷ rest) back h whole =
+    without_front rest back h.1 (
+      utf8_after c (encode_all rest ++ back) (h.0, append_assoc (encode c) (encode_all rest) back) whole)
+
+pub after_valid : (bytes : List ℕ) (len : ℕ)
+    → IsUtf8 (take len bytes)
+    → IsUtf8 (drop len bytes) ↔ IsUtf8 bytes
+after_valid bytes len valid =
+    let parts : bytes ≡ encode_all valid.0 ++ drop len bytes = cc only (take-append-drop len bytes, valid.2) in
+    (λ rest. subst IsUtf8 (take-append-drop len bytes) (utf8_append valid rest),
+      λ whole. without_front valid.0 (drop len bytes) valid.1 (subst IsUtf8 parts whole))
+
+first_of : (text after : List ℕ)
+    → IsUtf8 text
+    → 0 < length text
+    → (c : ℕ) × (rest : List ℕ) × IsFirst (text ++ after) c rest
+first_of _ _ ([], _, is) some_byte = absurd (grind only (ap length is, some_byte))
+first_of _ after (c ∷ later, h, is) _ = (c, encode_all later ++ after,
+    (h.0, ap (λ bytes. bytes ++ after) is ∙ append_assoc (encode c) (encode_all later) after))
+
+pub longest : (bytes : List ℕ) (len : ℕ)
+    → len ≤ length bytes
+    → IsUtf8 (take len bytes)
+    → HasNo IsFirst (drop len bytes)
+    → IsLongestValid bytes len
+longest bytes len fits valid ended = (fits, valid,
+    λ longer above inside whole.
+      let rest = drop len bytes in
+      let more = take (longer - len) rest in
+      let is_sum : longer ≡ len + (longer - len) = omega only above in
+      let parts : take longer bytes ≡ encode_all valid.0 ++ more =
+        cc only (is_sum, take-add len (longer - len) bytes, valid.2) in
+      let first =
+        first_of more (drop (longer - len) rest)
+          (without_front valid.0 more valid.1 (subst IsUtf8 parts whole))
+          (grind only (lengths, above, inside)) in
+      ended first.0 first.1 (first.2.0, sym (take-append-drop (longer - len) rest) ∙ first.2.1))
+
+pub one_longer : (bytes : List ℕ) (len c : ℕ) (rest : List ℕ)
+    → IsUtf8 (take len bytes)
+    → IsFirst (drop len bytes) c rest
+    → IsUtf8 (take (len + length (encode c)) bytes)
+one_longer bytes len c rest valid first =
+    let parts : take len bytes ++ encode c ≡ take (len + length (encode c)) bytes =
+      cc only (take-add len (length (encode c)) bytes, first.1, take_left (encode c) rest) in
+    subst IsUtf8 parts (utf8_append valid (utf8_encode c first.0))
+
+-- ---- The start of a character
+
+begins_out : (bytes : List ℕ) (it : BeginsCharacter bytes)
+    → let whole = bytes ++ it.1 in
+      HasBytes it.0 (byte_at whole 0) (byte_at whole 1) (byte_at whole 2) (byte_at whole 3)
+begins_out bytes it =
+    spelled_out (first_out it.0 [] (it.2, sym it.3 ∙ sym (append-nil (encode it.0))))
+
+begins_in : (len : ℕ) {a b d e c : ℕ}
+    → Spells a b d e c
+    → len ≤ length (encode c)
+    → BeginsCharacter (take len [ a, b, d, e ])
+begins_in len {a} {b} {d} {e} {c} it fits =
+    let start : take len (encode c) ≡ take len [ a, b, d, e ] =
+      ap (take len) (sym it.1)
+      ∙ take-take len (length (encode c)) [ a, b, d, e ]
+      ∙ ap (λ n. take n [ a, b, d, e ]) (grind only fits) in
+    (c, drop len (encode c), it.0,
+      sym (take-append-drop len (encode c)) ∙ ap (λ front. front ++ drop len (encode c)) start)
+
+shorter : (front back : List ℕ) → BeginsCharacter (front ++ back) → BeginsCharacter front
+shorter front back it = (it.0, back ++ it.1, it.2, it.3 ∙ append_assoc front back it.1)
+
+three_bytes : (a b d e : ℕ)
+    → 0xe0 ≤ a × a < 0xf0 × lowest_after a ≤ b × b ≤ highest_after a × 0x80 ≤ d × d ≤ 0xbf
+    → (len : ℕ) → len ≤ 3
+    → BeginsCharacter (take len [ a, b, d, e ])
+three_bytes a b d e h len short =
+    let c = (a - 0xe0) * 0x1000 + (b - 0x80) * 0x40 + (d - 0x80) in
+    begins_in len {c = c} (spelled_in (grind only h) (grind only h)) (grind only (h, short))
+
+four_bytes : (a b d e : ℕ)
+    → 0xf0 ≤ a × a ≤ 0xf4 × lowest_after a ≤ b × b ≤ highest_after a × 0x80 ≤ d × d ≤ 0xbf × 0x80 ≤ e × e ≤ 0xbf
+    → (len : ℕ) → len ≤ 4
+    → BeginsCharacter (take len [ a, b, d, e ])
+four_bytes a b d e h len short =
+    let c = (a - 0xf0) * 0x4_0000 + (b - 0x80) * 0x1000 + (d - 0x80) * 0x40 + (e - 0x80) in
+    begins_in len {c = c} (spelled_in (grind only h) (grind only h)) (grind only (h, short))
+
+pub wrong_second : (a b d e : ℕ)
+    → 0xc2 ≤ a × a ≤ 0xf4
+    → b < lowest_after a ⊎ highest_after a < b
+    → IsFirstWrong [ a, b, d, e ] 1
+wrong_second a b _ _ lead bad =
+    let widths : a < 0xe0 ⊎ (0xe0 ≤ a × a < 0xf0) ⊎ 0xf0 ≤ a = omega in
+    let begins : BeginsCharacter [ a ] = elim widths [
+      | inl w ↦
+          begins_in 1 {a = a} {b = 0x80} {d = 0} {e = 0} {c = (a - 0xc0) * 0x40}
+            (spelled_in (grind only (lead, w)) (grind only (lead, w))) (grind only (lead, w))
+      | inr (inl w) ↦ three_bytes a (lowest_after a) 0x80 0 (grind only w) 1 omega
+      | inr (inr w) ↦ four_bytes a (lowest_after a) 0x80 0x80 (grind only (lead, w)) 1 omega
+    ] in
+    (omega, begins, λ _ it. let has = begins_out [ a, b ] it in grind only (has, it.2, lead, bad))
+
+pub wrong_third : (a b d e : ℕ)
+    → 0xe0 ≤ a × a ≤ 0xf4 × lowest_after a ≤ b × b ≤ highest_after a
+    → d < 0x80 ⊎ 0xbf < d
+    → IsFirstWrong [ a, b, d, e ] 2
+wrong_third a b d _ start bad =
+    let widths : a < 0xf0 ⊎ 0xf0 ≤ a = omega in
+    let begins : BeginsCharacter [ a, b ] = elim widths [
+      | inl w ↦ three_bytes a b 0x80 0 (grind only (start, w)) 2 omega
+      | inr w ↦ four_bytes a b 0x80 0x80 (grind only (start, w)) 2 omega
+    ] in
+    (omega, begins, λ _ it. let has = begins_out [ a, b, d ] it in omega only (has, start.0, bad))
+
+pub wrong_fourth : (a b d e : ℕ)
+    → 0xf0 ≤ a × a ≤ 0xf4 × lowest_after a ≤ b × b ≤ highest_after a × 0x80 ≤ d × d ≤ 0xbf
+    → e < 0x80 ⊎ 0xbf < e
+    → IsFirstWrong [ a, b, d, e ] 3
+wrong_fourth a b d e start bad = (omega, four_bytes a b d 0x80 (grind only start) 3 omega,
+    λ _ it. let has = begins_out [ a, b, d, e ] it in omega only (has, start.0, bad))
+
+-- ---- Past the end the decoder reads a byte that is in no character
+
+no_filler : (a b d : ℕ)
+    → ¬ (BeginsCharacter [ 0xff ])
+      × ¬ (BeginsCharacter [ a, 0xff ])
+      × ¬ (BeginsCharacter [ a, b, 0xff ])
+no_filler a b d = (
+    λ it. let has = begins_out [ 0xff ] it in omega only (has, it.2),
+    λ it. grind only (it.2, it.3),
+    λ it. grind only (it.2, it.3))
+
+pub unpadded : (bytes : List ℕ) (wrong : ℕ)
+    → wrong < 4
+    → IsFirstWrong [ byte_at bytes 0, byte_at bytes 1, byte_at bytes 2, byte_at bytes 3 ] wrong
+    → IsFirstWrong bytes wrong
+unpadded [] zero _ it = (omega, it.1, λ h. absurd (omega only h))
+unpadded [] (suc n) _ it = absurd ((no_filler 0 0 0).0 (shorter [ 0xff ] _ it.1))
+unpadded (_ ∷ _) zero _ it = (omega, it.1, λ _. it.2 omega)
+unpadded [ _ ] (suc zero) _ it = (omega, it.1, λ h. absurd (omega only h))
+unpadded [ a ] (suc (suc n)) _ it = absurd ((no_filler a 0 0).1 (shorter [ a, 0xff ] _ it.1))
+unpadded (_ ∷ _ ∷ rest) (suc zero) _ it = (grind, it.1, λ _. it.2 omega)
+unpadded [ _, _ ] (suc (suc zero)) _ it = (omega, it.1, λ h. absurd (omega only h))
+unpadded [ a, b ] (suc (suc (suc n))) _ it =
+    absurd ((no_filler a b 0).2 (shorter [ a, b, 0xff ] _ it.1))
+unpadded (_ ∷ _ ∷ _ ∷ rest) (suc (suc zero)) _ it = (grind, it.1, λ _. it.2 omega)
+unpadded [ _, _, _ ] (suc (suc (suc zero))) _ it = (omega, it.1, λ h. absurd (omega only h))
+unpadded (_ ∷ _ ∷ _ ∷ _ ∷ rest) (suc (suc (suc zero))) _ it = (grind, it.1, λ _. it.2 omega)
+unpadded (_ ∷ _ ∷ _ ∷ _) (suc (suc (suc (suc n)))) h _ = absurd (omega only h)
+
+abbrev pub len_of : (wrong len : ℕ) → Option ℕ
+len_of wrong len = cond (eqb wrong 0) (some 1) (cond (ltb wrong len) (some wrong) none)
+
+pub error_len : (rest : List ℕ) (wrong : ℕ)
+    → 0 < length rest
+    → IsFirstWrong rest wrong
+    → IsErrorLen rest (len_of wrong (length rest))
+error_len rest zero some_byte it = (omega, omega only some_byte, inl refl,
+    λ two. it.2 some_byte (shorter (take 1 rest) _ (subst BeginsCharacter (take-add 1 1 rest) two)))
+error_len rest (suc n) _ it =
+    let ways : suc n < length rest ⊎ length rest ≤ suc n = omega in
+    elim ways [
+      | inl inside ↦
+          let is : some (suc n) ≡ len_of (suc n) (length rest) = grind only inside in
+          subst (IsErrorLen rest) is (omega, it.0, inr it.1, it.2 inside)
+      | inr ended ↦
+          let is : none ≡ len_of (suc n) (length rest) = grind only ended in
+          subst (IsErrorLen rest) is (subst BeginsCharacter (take_of_length-le rest ended) it.1)
+    ]

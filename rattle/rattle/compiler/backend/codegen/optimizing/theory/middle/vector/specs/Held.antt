@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A loop whose cells stay in registers. A cell is some bytes at one address in all of the loop's
+-- turns. The target's turn reads and writes them in a register, loads them before its first turn
+-- and stores them after its last.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Line, plain
+from Rattle.mid.specs.Meaning use Regs, address, test
+from Rattle.mid.types use Addr, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Uses use All, OfReg, inputs, of_test, output
+from Rattle.vector_theory.specs.Stepping use From
+from Rattle.vector_theory.specs.Turns use
+    Files, Located, Loop, Orderly, Row, Unwritten, Upto, carries, gives, inst_of, loads, skips,
+    stores
+from Rattle.walk_theory.specs.Walked use Wordy
+from Rattle.wide_run.specs.Processor use Within
+from Rattle.wide_run.specs.Run use AreBytes, Mem
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from RattleLemmas.Words use truncate
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- the cells, by number: where each lies, its width, its register, the address that finds it, and
+-- whether the loop writes it
+pub record Cells : Type 0 where
+  pub len : ℕ
+  pub at : ℕ → ℕ
+  pub w : ℕ → Width
+  pub reg : ℕ → Reg
+  pub addr : ℕ → Addr
+  pub stored : ℕ → Bool
+
+abbrev pub size_of : Cells → ℕ → ℕ
+size_of c k = bytes (width (c.w k))
+
+-- the bytes from a and those from b are others
+abbrev pub Clear : ℕ → ℕ → ℕ → ℕ → Type 0
+Clear a n b o = (z : ℕ) → Within a n z → Within b o z → ⊥
+
+-- the lines before the loop load the first n cells, and those after it store them
+abbrev pub loads_of : Cells → ℕ → List Line
+loads_of c zero = []
+loads_of c (suc n) = loads_of c n ++ [ plain (Inst.Load (c.w n) (c.reg n) (c.addr n)) ]
+
+abbrev pub store_of : Cells → ℕ → List Line
+store_of c k =
+    cond (c.stored k) [ plain (Inst.Store (c.w k) (c.addr k) (Operand.Reg (c.reg k))) ] []
+
+abbrev pub stores_of : Cells → ℕ → List Line
+stores_of c zero = []
+stores_of c (suc n) = stores_of c n ++ store_of c n
+
+-- what the row u stores from r fits the width, whenever the rows before it have run
+abbrev pub Fits : Loop → ℕ → Reg → Width → Type 0
+Fits l u r w = (w ≡ Width.W64) ⊎ From l u λ area F j. F (suc j) r.id < 256 ^ bytes (width w)
+
+mod _ (c : Cells) (place : ℕ → ℕ → ℕ) (N : ℕ) (l : Loop) where
+  -- in each of the first N turns the row u touches just the cell k
+  abbrev pub OnCell : ℕ → ℕ → Width → Type 0
+  OnCell u k w = (k < c.len) × (c.w k ≡ w) × ((j : ℕ) → j < N → place u j ≡ c.at k)
+
+  -- in none of the first N turns does the row touch a cell that the loop writes
+  abbrev pub SparesStored : ℕ → Width → Type 0
+  SparesStored u w =
+      (j k : ℕ)
+      → j < N
+      → k < c.len
+      → c.stored k ≡ true
+      → Clear (place u j) (bytes (width w)) (c.at k) (size_of c k)
+
+  -- or any cell
+  abbrev pub SparesAll : ℕ → Width → Type 0
+  SparesAll u w =
+      (j k : ℕ) → j < N → k < c.len → Clear (place u j) (bytes (width w)) (c.at k) (size_of c k)
+
+  -- the line gives the cell's register the word that the row u stores, cut to its width
+  abbrev pub Put : ℕ → ℕ → Width → Operand → Inst → Type 0
+  Put u k w (Operand.Imm n) y = y ≡ Inst.Move (c.reg k) (Operand.Imm (truncate (width w) n))
+  Put u k w (Operand.Reg r) y =
+      (y ≡ Inst.Zext w (c.reg k) r) ⊎ ((y ≡ Inst.Move (c.reg k) (Operand.Reg r)) × Fits l u r w)
+
+  -- the target's line for the row u: the row itself, or where the row reads or writes a cell the
+  -- same thing in its register
+  abbrev pub Twin : ℕ → Row → Inst → Type 0
+  Twin u skips y = y ≡ Inst.Nop
+  Twin u (gives d i) y = y ≡ i
+  Twin u (carries d p) y = y ≡ Inst.Move d (Operand.Reg p)
+  Twin u (loads w d a) y =
+      ((y ≡ Inst.Load w d a) × SparesStored u w)
+      ⊎ ((k : ℕ) × OnCell u k w × (y ≡ Inst.Move d (Operand.Reg (c.reg k))))
+  Twin u (stores w a v) y =
+      ((y ≡ Inst.Store w a v) × SparesAll u w)
+      ⊎ ((k : ℕ) × OnCell u k w × (c.stored k ≡ true) × Put u k w v y)
+
+  abbrev pub Twins : ℕ → List Row → List Inst → Type 0
+  Twins u [] [] = Unit {0}
+  Twins u [] (y ∷ ys) = ⊥
+  Twins u (x ∷ xs) [] = ⊥
+  Twins u (x ∷ xs) (y ∷ ys) = Twin u x y × Twins (u + 1) xs ys
+
+-- the register holds what the loop found there, or a row before the row u writes it
+abbrev pub FedBy : (ℕ → Bool) → Loop → ℕ → ℕ → Type 0
+FedBy old l u r =
+    Passes (old r)
+    ⊎ ((v : ℕ) × (y : Row) × (v < u)
+        × (get_elem? l.rows v ≡ some y)
+        × (output (inst_of y) ≡ some r))
+
+-- What the target's loop rests on, of a run of N turns from ρ₀, the target having ρ₁ before the
+-- lines that load the cells. The registers below base are the source's.
+pub record Holding (old : ℕ → Bool) (l : Loop) (c : Cells) (place : ℕ → ℕ → ℕ) (N area base : ℕ)
+    (ρ₀ ρ₁ : Regs) (body : List Inst) : Type 0 where
+  pub orderly : Orderly [] l.rows
+  pub wordy : All (λ x. Wordy (plain (inst_of x))) l.rows
+  pub twins : Twins c place N l 0 l.rows body
+  pub loaded : (k : ℕ)
+      → k < c.len
+      → ((u : ℕ) × (d : Reg) × (a : Addr) × (get_elem? l.rows u ≡ some (loads (c.w k) d a))
+          × (place u 0 ≡ c.at k))
+        ⊎ (c.stored k ≡ true)
+  pub written : (k : ℕ)
+      → k < c.len
+      → c.stored k ≡ true
+      → (u : ℕ) × (a : Addr) × (v : Operand) × (get_elem? l.rows u ≡ some (stores (c.w k) a v))
+        × (place u 0 ≡ c.at k)
+  pub parted : (i k : ℕ)
+      → i < c.len
+      → k < c.len
+      → i ≢ k
+      → ((c.reg i).id ≢ (c.reg k).id)
+        × (c.stored i ≡ true → Clear (c.at i) (size_of c i) (c.at k) (size_of c k))
+  pub fresh : (k : ℕ) → k < c.len → base ≤ (c.reg k).id
+  pub under :
+      (u r : ℕ) (x : Row) → get_elem? l.rows u ≡ some x → output (inst_of x) ≡ some r → r < base
+  pub olds : (r : ℕ) → Passes (old r) → r < base
+  pub fed : (u : ℕ) (x : Row)
+      → get_elem? l.rows u ≡ some x
+      → All (OfReg (FedBy old l u)) (inputs (inst_of x))
+  pub asked : All (OfReg (FedBy old l (length l.rows))) (of_test l.again [])
+  pub finds : (k : ℕ)
+      → k < c.len
+      → (ρ : Regs) → ((r : ℕ) → r < base → Unwritten l.rows r → ρ r ≡ ρ₁ r)
+      → address area ρ (c.addr k) ≡ c.at k
+  pub some_turn : 0 < N
+  pub located : (m : Mem) → AreBytes m.at → Located l area m N ρ₀ place λ u. ⊥
+  pub counted : (m : Mem) (F : Files) (j : ℕ)
+      → AreBytes m.at
+      → F 0 ≡ ρ₀
+      → j < N
+      → Upto l area m F (suc j) 0
+      → test (F (suc j)) l.again ≡ not (eqb (suc j) N)

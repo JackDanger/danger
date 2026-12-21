@@ -1,0 +1,114 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value that a closed constant stands for is what the loader makes of it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from Rattle.lower.specs.Internal.Statics.Folds use AreClosed, IsClosed
+from Rattle.lower.specs.Lemmas.Folding.States use AllStand, Stage, Stands
+from Rattle.lower.specs.Lemmas.Folding.Terms use Alike, same_concrete, same_lookup, same_lookups
+from Rattle.lower.specs.Statics use all_unplaced, unplaced
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use pointer_to
+from RattleLanguage.Options use repeat
+from RattleLanguage.Syntax use
+    Constant, Constants, aggregate_constant, function_constant, next_constant, no_constants,
+    repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Types use Concrete, Environment
+from RattleLanguage.Value use
+    Callee, Value, Values, aggregate, next_value, no_values, to_function, to_table, to_values
+from RattleMachine.Statics use value_of_constant, values_of_constants
+from native.Bool use eqb
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+same_number : (n : ℕ) → eqb n n ≡ true
+same_number _ = grind_qf
+
+any_function : (callee : Callee) (a b : ℕ)
+    → unplaced (pointer_to (λ origin. to_function origin callee) a)
+      ≡ unplaced (pointer_to (λ origin. to_function origin callee) b)
+any_function _ a b = rw (same_number (a + 1), same_number (b + 1))
+
+any_table : (witness : Concrete) (a b : ℕ)
+    → unplaced (pointer_to (λ origin. to_table origin witness) a)
+      ≡ unplaced (pointer_to (λ origin. to_table origin witness) b)
+any_table _ a b = rw (same_number (a + 1), same_number (b + 1))
+
+all_alike : (count : ℕ) (a b : Value)
+    → unplaced a ≡ unplaced b
+    → all_unplaced (to_values (repeat count a)) ≡ all_unplaced (to_values (repeat count b))
+all_alike zero _ _ _ = refl
+all_alike (suc count) a b same = ap₂ next_value same (all_alike count a b same)
+
+mod _ (s : Stage) (inside count : ℕ) (closed : Environment)
+    (alike : Alike count s.environment closed) where
+  abbrev pub there : Context
+  there = record { declarations = s.program.declarations; environment = closed }
+
+  abbrev pub Loads : Constant → Value → Type 0
+  Loads it value =
+      (loaded : Value) × (value_of_constant s.program s.placement inside there it ≡ some loaded)
+      × (unplaced loaded ≡ unplaced value)
+
+  abbrev LoadAll : Constants → List Value → Type 0
+  LoadAll constants values =
+      (loaded : Values) × (values_of_constants s.program s.placement inside there constants
+        ≡ some loaded)
+      × (all_unplaced loaded ≡ all_unplaced (to_values values))
+
+  neither : (values : List Value) → AllStand s no_constants values → LoadAll no_constants values
+  neither [] _ = (no_values, refl, refl)
+  neither (_ ∷ _) never = absurd never
+
+  both : (first : Constant) (rest : Constants)
+      → ((value : Value) → Stands s first value → Loads first value)
+      → ((values : List Value) → AllStand s rest values → LoadAll rest values)
+      → (values : List Value) → AllStand s (next_constant first rest) values
+      → LoadAll (next_constant first rest) values
+  both _ _ _ _ [] never = absurd never
+  both _ _ head tail (value ∷ values) stand =
+      let (loaded, is, same) = head value stand.0 in
+      let (others, are, same_others) = tail values stand.1 in
+      (next_value loaded others, rw (is, are) refl, ap₂ next_value same same_others)
+
+  mutual
+    pub is_loaded :
+        (it : Constant) (value : Value) → IsClosed count it → Stands s it value → Loads it value
+    is_loaded (scalar_constant ty _) value past stands =
+        (value, rw (← same_concrete alike s.program.declarations.target ty past) stands, refl)
+    is_loaded (aggregate_constant ty variant constants) _ past stands =
+        let (own, fields, has_type, stand, is) = stands in
+        let (loaded, are, same) = are_loaded constants fields past.1 stand in
+        let same_type = same_concrete alike s.program.declarations.target ty past.0 in
+        (aggregate own variant loaded, rw (← same_type, has_type, are) refl,
+          ap (aggregate own variant) same ∙ ap unplaced is)
+    is_loaded (repeat_constant ty times element) _ past (own, each, has_type, stands, is) =
+        let (loaded, is_element, same) = is_loaded element each past.1 stands in
+        let same_type = same_concrete alike s.program.declarations.target ty past.0 in
+        (aggregate own 0 (to_values (repeat times loaded)),
+          rw (← same_type, has_type, is_element) refl,
+          ap (aggregate own 0) (all_alike times loaded each same) ∙ ap unplaced is)
+    is_loaded (function_constant id indices) _ past (arguments, choice, found, is) =
+        let callee : Callee = record { id = id; generic_args = arguments } in
+        let placed = (s.placement.of_function inside callee).0 in
+        (pointer_to (λ origin. to_function origin callee) placed,
+          rw (← same_lookups alike indices past, found) refl,
+          any_function callee placed choice ∙ ap unplaced is)
+    is_loaded (table_constant index) _ past (witness, choice, found, is) =
+        let placed = (s.placement.of_table inside witness).0 in
+        (pointer_to (λ origin. to_table origin witness) placed,
+          rw (← same_lookup alike index past, found) refl,
+          any_table witness placed choice ∙ ap unplaced is)
+    is_loaded (static_constant _ _) value _ (_, found, is) = (value, rw found (ap some is), refl)
+
+    are_loaded : (constants : Constants) (values : List Value)
+        → AreClosed count constants
+        → AllStand s constants values
+        → LoadAll constants values
+    are_loaded no_constants values _ stand = neither values stand
+    are_loaded (next_constant first rest) values past stand =
+        both first rest (λ value. is_loaded first value past.0)
+          (λ others. are_loaded rest others past.1) values stand

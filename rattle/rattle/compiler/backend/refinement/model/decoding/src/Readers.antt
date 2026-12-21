@@ -1,0 +1,133 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A reader simulates a part of the decoder. It works on an instruction's fields where the decoder
+-- works on bytes, and comes with a proof that the two agree.
+
+from Prim.Native.Nat use ℕ
+from RattleX86Decoding.Addresses use decoder_state
+from RattleX86Decoding.Encoded use Encoded, IsBelow, IsReadable
+from RattleX86Decoding.Fields use Operand, after_opcode, in_memory, no_modrm
+from X86.Base.Bits use Byte
+from X86.Decode.DecodeM use DecodeM, DecodeState, ModrmAddress, PrefixField, TupleType
+from X86.Init use
+    Bool, List, Option, [], false, none, some, true, if◌then◌else◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from X86.Proofs.Encode.Feed use Parser-feed
+
+-- ## Outcomes
+
+pub data Outcome (A : Type 0) : Type 0 where
+  -- The simulation gave up, which says nothing of the decoder.
+  unknown : Outcome A
+  done : A → Outcome A
+  -- It depends on the processor.
+  either : Outcome A → Outcome A → Outcome A
+
+mod _ {A : Type 0} where
+  abbrev pub and_then : {B : Type 0} → Outcome A → (A → Outcome B) → Outcome B
+  and_then unknown _ = unknown
+  and_then (done a) next = next a
+  and_then (either left right) next = either (and_then left next) (and_then right next)
+
+  abbrev pub provided : Bool → (Unit {0} → Outcome A) → Outcome A
+  provided true outcome = outcome tt
+  provided false _ = unknown
+
+  -- Some branch is right, or has given up.
+  abbrev pub Includes : Outcome A → (IsRight : A → Type 0) → Type 0
+  Includes unknown _ = Unit
+  Includes (done a) IsRight = IsRight a
+  Includes (either left right) IsRight = Includes left IsRight ⊎ Includes right IsRight
+
+  -- `outcome ≡ everywhere a outcome` says that every branch gives `a`, in a form that `refl`
+  -- proves.
+  abbrev pub everywhere : A → Outcome A → Outcome A
+  everywhere a (either left right) = either (everywhere a left) (everywhere a right)
+  everywhere a _ = done a
+
+-- ## How far the decoder has got
+
+-- A stage is skipped if the instruction has no ModRM or no address.
+pub data Stage : Type 0 where
+  at_modrm at_address at_immediate at_end : Stage
+
+-- The decoder rejects a part of a prefix that is set, if nothing has used it.
+pub record Unused : Type 0 where
+  pub lock : Bool
+  pub vvvv : Bool
+  pub v4 : Bool
+  pub aaa : Bool
+  pub z : Bool
+
+pub record Progress : Type 0 where
+  pub stage : Stage
+  pub tuple : TupleType
+  pub unused : Unused
+
+unfoldable pub unused_fields : Unused → List PrefixField
+unused_fields unused =
+    (if unused.lock then [ PrefixField.lock ] else [])
+    ++ (if unused.vvvv then [ PrefixField.vvvv ] else [])
+    ++ (if unused.v4 then [ PrefixField.v4 ] else [])
+    ++ (if unused.aaa then [ PrefixField.aaa ] else [])
+    ++ (if unused.z then [ PrefixField.z ] else [])
+
+mod _ (it : Encoded) where
+  abbrev pub modrm_at : Stage → Operand → Option Byte
+  modrm_at at_modrm _ = none
+  modrm_at _ no_modrm = none
+  modrm_at _ _ = some it.fields.modrm
+
+  abbrev pub bytes_at : Stage → List Byte
+  bytes_at at_modrm = after_opcode it.fields
+  bytes_at at_address = it.fields.after_modrm
+  bytes_at at_immediate = it.fields.immediate_bytes
+  bytes_at at_end = []
+
+abbrev pub address_at : Stage → Operand → Option ModrmAddress
+address_at at_immediate (in_memory parts _) = some parts
+address_at at_end (in_memory parts _) = some parts
+address_at _ _ = none
+
+abbrev pub state_at : Encoded → Progress → DecodeState
+state_at it progress =
+    let state =
+      decoder_state it.fields.cpu it.fields.has_apx it.fields.head
+        (modrm_at it progress.stage it.fields.operand) (address_at progress.stage it.fields.operand)
+        (unused_fields progress.unused) in
+    record state { tuple = progress.tuple }
+
+-- The decoder's action gives this value, and gets from `before` to `after`.
+abbrev pub Reads :
+    {A : Type 0} → Encoded → DecodeM A → (before : Progress) → A → (after : Progress) → Type 0
+Reads it action before value after =
+    Parser-feed (action (state_at it before)) (bytes_at it before.stage)
+    ≡ some ((value, state_at it after), bytes_at it after.stage)
+
+-- ## Readers
+
+pub record Reader {A : Type 0} (action : DecodeM A) : Type 0 where
+  pub run : Encoded → Progress → Outcome (A × Progress)
+  pub is_sound : (it : Encoded) (before : Progress)
+      → IsReadable it
+      → Includes (run it before) λ result. Reads it action before result.0 result.1
+
+-- A reader of one field, which has only one outcome.
+pub record FieldReader {A : Type 0} (action : DecodeM A) : Type 0 where
+  pub can_read : Encoded → Progress → Bool
+  pub value : Encoded → A
+  pub advance : Encoded → Progress → Progress
+  pub reads : (it : Encoded) (before : Progress)
+      → IsReadable it
+      → can_read it before ≡ true
+      → Reads it action before (value it) (advance it before)
+
+-- A reader of a field that numbers a register.
+pub record RegisterReader (action : DecodeM ℕ) : Type 0 where
+  pub number : FieldReader action
+  pub limit : Encoded → ℕ
+  pub is_low : Encoded → Bool
+  pub is_register : (it : Encoded) (before : Progress)
+      → IsReadable it
+      → number.can_read it before ≡ true
+      → IsBelow it.fields.head (number.value it) (limit it) (is_low it)

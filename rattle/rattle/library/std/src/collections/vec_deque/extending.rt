@@ -1,0 +1,127 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Adding many elements at the back.
+
+use super::VecDeque;
+use super::capacity::make_room;
+use super::ring::{self, position};
+use crate::slot::Slot;
+use core::slot::{copy_from, fill};
+
+impl<T> VecDeque<T> {
+    #[inline]
+    #[partial]
+    #[never_panics]
+    pub(super) fn push_all<I: Iterator<Item = T> + Drop>(&mut self, mut items: I)
+        ensures {
+            (added : List T) × specs.iter.Drains I-Iterator.next_gives items added × (self.new ≡ self.old ++ added)
+        }
+    {
+        self.reserve(items.size_hint().0);
+        while self.push_some(&mut items) {}
+    }
+
+    /// Fills the free slots that follow the last element without wrapping, or grows by one if none are free.
+    /// It says whether there may be more.
+    #[inline]
+    #[partial]
+    #[never_panics]
+    fn push_some<I: Iterator<Item = T>>(&mut self, items: &mut I) -> bool
+        ensures {
+            (added : List T)
+            × (self.new ≡ self.old ++ added)
+            × (result ≡ true → specs.iter.Yields I-Iterator.next_gives items.old added items.new)
+            × (result ≡ false → specs.iter.Drains I-Iterator.next_gives items.old added)
+        }
+    {
+        let (capacity, len) = (self.slots.capacity(), self.len);
+        if len == capacity {
+            let Some(item) = items.next() else {
+                return false
+            };
+            self.push_back(item);
+            return true;
+        }
+        let end = position(capacity, self.head, len);
+        let room = ring::least(capacity - len, capacity - end);
+        let count = pour(ring::part(self.slots.as_mut_slice(), end, room), items);
+        self.len = len + count;
+        count == room
+    }
+
+    /// Adds clones until they would wrap, and returns how many.
+    #[inline]
+    pub(super) fn push_clones(&mut self, most: usize, value: &T) -> usize
+    where
+        T: Clone,
+        requires { 0 < most }
+        ensures count { 0 < result × result ≤ most }
+        ensures adds {
+            specs.clone.Appends (specs.clone.or_itself T-Clone.is_clone) self.old
+              (specs.vec.replicate result value.now) self.new
+        }
+    {
+        make_room(&mut self.slots, &mut self.head, self.len, most);
+        let capacity = self.slots.capacity();
+        let end = position(capacity, self.head, self.len);
+        let count = ring::least(most, capacity - end);
+        fill(ring::part(self.slots.as_mut_slice(), end, count), value);
+        self.len += count;
+        count
+    }
+
+    /// Copies in at most two pieces.
+    pub(crate) fn extend_from_copies(&mut self, items: &[T])
+    where
+        T: Copy,
+        ensures { self.new ≡ self.old ++ items.now }
+    {
+        let count = items.len();
+        make_room(&mut self.slots, &mut self.head, self.len, count);
+        let capacity = self.slots.capacity();
+        let end = position(capacity, self.head, self.len);
+        let (ahead, wrapped) = items.split_at(ring::least(count, capacity - end));
+        copy_to(self.slots.as_mut_slice(), end, ahead);
+        copy_to(self.slots.as_mut_slice(), 0, wrapped);
+        self.len += count;
+    }
+}
+
+/// Fills slots from the start, and returns how many. The loop never grows the queue, so it can be vectorized.
+#[inline]
+#[partial]
+#[never_panics]
+fn pour<T, I: Iterator<Item = T>>(slots: &mut [Slot<T>], items: &mut I) -> usize
+    ensures {
+        (added : List T)
+        × (length added ≡ result)
+        × result ≤ length slots.old
+        × (take result slots.new ≡ specs.slot.filled added)
+        × (result ≡ length slots.old → specs.iter.Yields I-Iterator.next_gives items.old added items.new)
+        × (result < length slots.old → specs.iter.Drains I-Iterator.next_gives items.old added)
+    }
+{
+    let (mut index, end) = (0, slots.len());
+    while index != end {
+        let Some(item) = items.next() else { break };
+        slots[index].put(item);
+        index += 1;
+    }
+    index
+}
+
+#[inline]
+fn copy_to<T: Copy>(slots: &mut [Slot<T>], start: usize, items: &[T])
+    requires { start + length items.now ≤ length slots.old }
+    ensures gains { specs.slot.Gains (specs.slot.filled items.now) slots.new 0 start (length items.now) }
+    ensures keeps {
+        (at : ℕ) → specs.slot.IsOutside at start (length items.now)
+        → specs.slot.get_elem? slots.new at ≡ specs.slot.get_elem? slots.old at
+    }
+{
+    let count = items.len();
+    if count != 0 {
+        copy_from(ring::part(slots, start, count), items);
+    }
+}

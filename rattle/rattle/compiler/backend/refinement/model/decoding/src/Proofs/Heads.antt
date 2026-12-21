@@ -1,0 +1,105 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the decoder reads an opcode, and a REX or VEX prefix.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleLemmas.Widths use of_bool
+from RattleX86Decoding.Heads use byte, head_of_vex, is_short_opcode, parse_head
+from RattleX86Decoding.Proofs.Decoding use byte_fields
+from RattleX86Words.Proofs.Numbers use of_bool-le-one
+from RattleX86Words.Proofs.Words use eq-ofNat
+from X86.Base.Bits use Byte, ofNat, slice, zext
+from X86.Config.Config use CpuModel
+use X86.Decode.Head
+from X86.Decode.Head use Head, empty, inverted
+use X86.Decode.Parser
+from X86.Init use Bool, List, Option, eqNat, false, some, true, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.State.Mode use is64Bit
+
+-- With this unfolded, the parser of heads runs.
+unfoldable pub head_parser : Unit {0}
+unfolding byte_fields Parser-feed Parser.bind Parser.byte Parser.require is64Bit
+    Head.Dialect-is64Bit empty Head.parse Head.withPrefix Head.withRex Head.opcodeFrom Head.escape
+    Head.vexOrEvex Head.vector Head.vectorMaps Head.vex2 Head.vex3 Head.withPayload
+head_parser = tt
+
+mod _ (cpu : CpuModel) (has_apx : Bool) where
+  abbrev parse : (limit : ℕ) → Head → List Byte → Option (Head × List Byte)
+  parse = parse_head cpu has_apx
+
+  mod _ (limit : ℕ) (head : Head) (rest : List Byte) where
+    unfolding head_parser
+
+    pub parse_short_opcode : (opcode : ℕ)
+        → opcode < 256
+        → is_short_opcode opcode ≡ true
+        → parse (suc limit) head (byte opcode ∷ rest)
+          ≡ some (record head { opcode = byte opcode }, rest)
+    parse_short_opcode _ is_byte is_short = grind_qf
+
+    pub parse_escaped_opcode : (opcode : ℕ)
+        → opcode < 256
+        → (opcode == 0x38 || opcode == 0x3A) ≡ false
+        → parse (suc limit) head (byte 0x0F ∷ byte opcode ∷ rest)
+          ≡ some (record head { map = 1; opcode = byte opcode }, rest)
+    parse_escaped_opcode _ is_byte is_no_escape = grind_qf
+
+    pub parse_rex : (w r x b : Bool)
+        → let bits = of_bool w * 8 + (of_bool r * 4 + of_bool x * 2 + of_bool b) in
+          let extended = record head {
+            rex = true;
+            w = w;
+            r = of_bool r * 8;
+            x = of_bool x * 8;
+            b = of_bool b * 8;
+          } in
+          parse (suc limit) head (byte (0x40 + bits) ∷ rest) ≡ parse limit extended rest
+    parse_rex _ _ _ _ = grind_qf
+
+  -- Both forms of VEX end in such a byte.
+  vex_payload : (top vvvv l pp : ℕ)
+      → top < 2
+      → vvvv < 16
+      → l < 2
+      → pp < 4
+      → let payload = byte (top * 128 + (15 - vvvv) * 8 + l * 4 + pp) in
+        (inverted payload 3 4 ≡ vvvv)
+        × (zext 2 (slice payload 2 1) ≡ ofNat 2 l)
+        × (slice payload 0 2 ≡ ofNat 2 pp)
+  unfolding byte_fields
+  vex_payload _ _ l pp top_fits vvvv_fits l_fits pp_fits =
+      (omega, eq-ofNat _ l omega, eq-ofNat _ pp omega)
+
+  mod _ (limit : ℕ) (opcode : Byte) (rest : List Byte) where
+    unfolding head_parser
+
+    pub parse_short_vex : (r vvvv l pp : ℕ)
+        → r < 2
+        → vvvv < 16
+        → l < 2
+        → pp < 4
+        → let payload = (1 - r) * 128 + (15 - vvvv) * 8 + l * 4 + pp in
+          parse (suc limit) empty (byte 0xC5 ∷ byte payload ∷ opcode ∷ rest)
+          ≡ some (head_of_vex 1 false (r * 8) 0 0 vvvv pp l opcode, rest)
+    parse_short_vex r vvvv l pp r_fits vvvv_fits l_fits pp_fits =
+        grind_qf (vex_payload (1 - r) vvvv l pp omega vvvv_fits l_fits pp_fits)
+
+    pub parse_long_vex : (r x b map : ℕ) (w : Bool) (vvvv l pp : ℕ)
+        → r < 2
+        → x < 2
+        → b < 2
+        → 1 ≤ map
+        → map < 4
+        → vvvv < 16
+        → l < 2
+        → pp < 4
+        → let extensions = (7 - (r * 4 + x * 2 + b)) * 32 + map in
+          let payload = of_bool w * 128 + (15 - vvvv) * 8 + l * 4 + pp in
+          parse (suc limit) empty (byte 0xC4 ∷ byte extensions ∷ byte payload ∷ opcode ∷ rest)
+          ≡ some (head_of_vex map w (r * 8) (x * 8) (b * 8) vvvv pp l opcode, rest)
+    parse_long_vex _ _ _ _ w vvvv l pp r_fits x_fits b_fits has_map map_fits vvvv_fits l_fits
+          pp_fits =
+        grind_qf
+          (vex_payload (of_bool w) vvvv l pp (omega (of_bool-le-one w)) vvvv_fits l_fits pp_fits)

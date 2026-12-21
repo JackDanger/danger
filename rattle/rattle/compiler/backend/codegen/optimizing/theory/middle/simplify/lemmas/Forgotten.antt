@@ -1,0 +1,419 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A write whose bytes are dead drops out. The two memories differ only in bytes that are dead.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, State, address, apply, assign, effect, finish, meaning, nothing, operand, state,
+    step, write
+from Rattle.mid.types use Addr, Inst, Operand
+from Rattle.simplify_theory.specs.Blocks use mem_after, next, regs_after
+from Rattle.simplify_theory.specs.Forgotten use
+    Dead, Empty, Ends, Forgotten, Holds, In, Less, Misses, Step, Steps, Unread, Writes, copies,
+    done, loads, more, no_copy, no_store, quiet, stores, whole
+from Rattle.simplify_theory.specs.Lemmas.Blocks use Goes-to
+from Rattle.simplify_theory.specs.Lemmas.Dropped use
+    IsNear-first, Near, Near-less, Near-load, Near-same, Near-store, keep_Load, load_view
+from Rattle.simplify_theory.specs.Lemmas.Fused use
+    Quiet-effect, Quiet-keeps, apply_go, apply_no_call, apply_no_ret, apply_some, finish-ret,
+    finish_go, finish_no_call, goto_no_ret, store-effect, store_view
+from Rattle.wide_run.specs.Calls use Calls
+from Rattle.wide_run.specs.Lemmas.Acts use acts_differ, call_same
+from Rattle.wide_run.specs.Lemmas.Lagging use
+    Goal, Lags, Lags-refines, Phase, Replies, calls, moves as goes, no_pauses, returns
+from Rattle.wide_run.specs.Run use
+    AreBytes, AreWords, Around, Bytes, Junk, Mem, call as calling, go, load, refill, ret, store, ◌⊑◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Proofs.Tests use le_of_Passes-leb, lt_of_Passes-ltb
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- the addresses of the set's bytes
+abbrev Placed : ℕ → Dead → ℕ → Type 0
+Placed area D q = (p : ℕ) × (D p ≡ true) × (q ≡ area + p)
+
+mod _ (area : ℕ) (ρ : Regs) (low : area < 2 ^ 63) where
+  fewer : (D E : Dead) (m n : Mem) → Less D E → Near (Placed area D) m n → Near (Placed area E) m n
+  fewer D E m n less =
+      Near-less (Placed area D) (Placed area E) m n λ q (p, dead, is). (p, less p dead, is)
+
+  alike : (D : Dead) (m n : Mem) → Empty D → Near (Placed area D) m n → m ≡ n
+  alike D m n none_dead = Near-same (Placed area D) m n λ q (p, dead, is). none_dead p dead
+
+  itself : (D : Dead) (m : Mem) → Near (Placed area D) m m
+  itself D m = (refl, refl, λ q. inl refl)
+
+  missed : (a : Addr) (k : ℕ) (D : Dead)
+      → Misses a k D
+      → (i : ℕ) → i < k
+      → ¬ Placed area D (address area ρ a + i)
+  missed a k D (start, at, out) i l (p, dead, is) =
+      let here = at area ρ low in out p dead (omega, omega)
+
+  beside : (d a : Addr) (k : ℕ) (D : Dead)
+      → Holds d k D
+      → (address area ρ d + k ≤ address area ρ a) ⊎ (address area ρ a + k ≤ address area ρ d)
+      → (i : ℕ) → i < k
+      → ¬ Placed area D (address area ρ a + i)
+  beside d a k D (start, at, inside) apart i l (p, dead, is) =
+      let here = at area ρ low in
+      let (from, to) = inside p dead in elim apart [ inl h ↦ absurd omega | inr h ↦ absurd omega ]
+
+  written : (a : Addr) (k : ℕ) (D E : Dead)
+      → Writes a k D E
+      → (q : ℕ) → Placed area D q
+      → ((address area ρ a ≤ q) × (q < address area ρ a + k)) ⊎ Placed area E q
+  written a k D E (inl less) q (p, dead, is) = inr (p, less p dead, is)
+  written a k D E (inr (start, at, each)) q (p, dead, is) =
+      let here = at area ρ low in
+      elim (each p dead) [ inl (from, to) ↦ inl (omega, omega) | inr on ↦ inr (p, on, is) ]
+
+  -- the target's memory stays, and the source's changes only where E holds
+  unwritten : (a : Addr) (k x : ℕ) (D E : Dead) (m m₁ n : Mem)
+      → Unread a k D E
+      → Near (Placed area D) m n
+      → store m k (address area ρ a) x ≡ some m₁
+      → Near (Placed area E) m₁ n
+  unwritten a k x D E m m₁ n (less, start, at, each) near stored =
+      let here = at area ρ low in
+      let first =
+        IsNear-first (Placed area E) m m₁ (address area ρ a) k x
+          (λ q from to. (q - area, each (q - area) (omega, omega), omega)) stored in
+      let later = fewer D E m n less near in
+      (first.0 ∙ later.0, first.1 ∙ later.1,
+        λ q. elim (first.2 q) [
+          | inl same ↦ elim (later.2 q) [ inl also ↦ inl (same ∙ also) | inr dead ↦ inr dead ]
+          | inr dead ↦ inr dead
+        ])
+
+-- ---- a copy, taken apart
+abbrev may_copy : ℕ → Regs → Addr → Addr → ℕ → Bool → Bool
+may_copy area ρ d a n apart =
+    ltb (address area ρ a + n) (2 ^ 64)
+    && ltb (address area ρ d + n) (2 ^ 64)
+    && (not apart
+        || leb (address area ρ d + n) (address area ρ a)
+        || leb (address area ρ a + n) (address area ρ d))
+
+either_way : (s t u v : Bool) → (s && t && (not true || u || v)) ≡ true → Passes u ⊎ Passes v
+either_way true true true v e = inl tt
+either_way true true false true e = inr tt
+either_way true true false false e = absurd (grind_qf only e)
+either_way true false u v e = absurd (grind_qf only e)
+either_way false t u v e = absurd (grind_qf only e)
+
+abbrev Seen : ℕ → Regs → Mem → Addr → Addr → ℕ → Bool → Effect → Type 0
+Seen area ρ m d a n apart ef =
+    (v : ℕ) × (m₁ : Mem) × (ef ≡ write m₁)
+    × (may_copy area ρ d a n apart ≡ true)
+    × (load m n (address area ρ a) ≡ some v)
+    × (store m n (address area ρ d) v ≡ some m₁)
+
+copy_view : (area : ℕ) (ρ : Regs) (m : Mem) (d a : Addr) (n : ℕ) (apart : Bool) (ef : Effect)
+    → effect area ρ m (Inst.Copy d a n apart) ≡ some ef
+    → Seen area ρ m d a n apart ef
+unfolding effect
+copy_view area ρ m d a n apart ef p = by (may_copy area ρ d a n apart) refl
+  where
+    stored : (v : ℕ) (o : Option Mem)
+        → may_copy area ρ d a n apart ≡ true
+        → load m n (address area ρ a) ≡ some v
+        → store m n (address area ρ d) v ≡ o
+        → (o >>= λ m'. some (write m')) ≡ some ef
+        → Seen area ρ m d a n apart ef
+    stored v none may got q r = absurd (none-ne-some ef r)
+    stored v (some m₁) may got q r = (v, m₁, sym (some-injective _ ef r), may, got, q)
+
+    loaded : (o : Option ℕ)
+        → may_copy area ρ d a n apart ≡ true
+        → load m n (address area ρ a) ≡ o
+        → (o >>= λ v. store m n (address area ρ d) v >>= λ m'. some (write m')) ≡ some ef
+        → Seen area ρ m d a n apart ef
+    loaded none may q r = absurd (none-ne-some ef r)
+    loaded (some v) may q r = stored v (store m n (address area ρ d) v) may q refl r
+
+    by : (t : Bool) → may_copy area ρ d a n apart ≡ t → Seen area ρ m d a n apart ef
+    by false is = absurd (none-ne-some ef (rw is at p))
+    by true is = loaded (load m n (address area ρ a)) is refl (rw is at p)
+
+copy-effect : (area : ℕ) (ρ : Regs) (m m₁ : Mem) (d a : Addr) (n v : ℕ) (apart : Bool)
+    → may_copy area ρ d a n apart ≡ true
+    → load m n (address area ρ a) ≡ some v
+    → store m n (address area ρ d) v ≡ some m₁
+    → effect area ρ m (Inst.Copy d a n apart) ≡ some (write m₁)
+unfolding effect
+copy-effect area ρ m m₁ d a n v apart may got stored = rw (may, got, stored)
+
+nop-effect : (area : ℕ) (ρ : Regs) (m : Mem) → effect area ρ m Inst.Nop ≡ some nothing
+unfolding effect
+nop-effect area ρ m = refl
+
+-- ---- one line that is no call
+abbrev Follows : ℕ → Regs → Mem → Mem → Dead → Effect → Line → Type 0
+Follows area ρ m n E ef y =
+    (j : Inst) × (ef' : Effect) × (y ≡ plain j)
+    × (effect area ρ n j ≡ some ef')
+    × ((z : ℕ) → regs_after ρ z ef' ≡ regs_after ρ z ef)
+    × Near (Placed area E) (mem_after m ef) (mem_after n ef')
+
+follows : (area : ℕ) (ρ : Regs) (m n : Mem) (D E : Dead) (ef : Effect)
+    → area < 2 ^ 63
+    → Near (Placed area D) m n
+    → {x y : Line} → Step D E x y
+    → (i : Inst) → x ≡ plain i
+    → effect area ρ m i ≡ some ef
+    → Follows area ρ m n E ef y
+follows area ρ m n D E ef low near (whole x none_dead) i is p =
+    let same = alike area ρ low D m n none_dead near in
+    (i, ef, is, rw (← same) p, λ z. refl, rw (← same) (itself area ρ low E (mem_after m ef)))
+follows area ρ m n D E ef low near (quiet j calm less) i is p =
+    let same : j ≡ i = cc in
+    let p' : effect area ρ m j ≡ some ef = rw same p in
+    (j, ef, refl, sym (Quiet-effect area ρ m n j calm near.0) ∙ p', λ z. refl,
+      rw (Quiet-keeps area ρ m j ef m calm p', Quiet-keeps area ρ m j ef n calm p')
+        (fewer area ρ low D E m n less near))
+follows area ρ m n D E ef low near (loads w d a misses less) i is p =
+    let same : Inst.Load w d a ≡ i = cc in
+    let p' : effect area ρ m (Inst.Load w d a) ≡ some ef = rw same p in
+    let (_, on) = load_view area ρ m w d a ef p' in
+    (Inst.Load w d a, ef, refl,
+      on n (
+        Near-load _ m n (bytes (width w)) (address area ρ a) near
+          (missed area ρ low a (bytes (width w)) D misses)),
+      λ z. refl,
+      keep_Load area ρ m n (Placed area E) w d a ef p' (fewer area ρ low D E m n less near))
+follows area ρ m n D E ef low near (stores w a v writes) i is p =
+    let same : Inst.Store w a v ≡ i = cc in
+    let (m₁, ef_is, fits, stored) = store_view area ρ m w a v ef (rw same p) in
+    let (n₁, stored', near') =
+      Near-store _ (Placed area E) m m₁ n (bytes (width w)) (address area ρ a) (operand ρ v)
+        (written area ρ low a (bytes (width w)) D E writes) near stored in
+    (Inst.Store w a v, write n₁, refl, store-effect area ρ n w a v n₁ fits stored',
+      λ z. ap (regs_after ρ z) (sym ef_is), rw ef_is near')
+follows area ρ m n D E ef low near (copies d a k apart reads writes) i is p =
+    let same : Inst.Copy d a k apart ≡ i = cc in
+    let (v, m₁, ef_is, may, got, stored) = copy_view area ρ m d a k apart ef (rw same p) in
+    let out : (j : ℕ) → j < k → ¬ Placed area D (address area ρ a + j) = elim reads [
+      | inl misses ↦ missed area ρ low a k D misses
+      | inr (is_apart, holds) ↦
+          let to = address area ρ d in
+          let from = address area ρ a in
+          let sides =
+            either_way (ltb (from + k) (2 ^ 64)) (ltb (to + k) (2 ^ 64)) (leb (to + k) from)
+              (leb (from + k) to) (rw is_apart at may) in
+          beside area ρ low d a k D holds (elim sides [
+            | inl h ↦ inl (le_of_Passes-leb _ _ h)
+            | inr h ↦ inr (le_of_Passes-leb _ _ h)
+          ])
+    ] in
+    let got' = sym (Near-load _ m n k (address area ρ a) near out) ∙ got in
+    let (n₁, stored', near') =
+      Near-store _ (Placed area E) m m₁ n k (address area ρ d) v (written area ρ low d k D E writes)
+        near stored in
+    (Inst.Copy d a k apart, write n₁, refl, copy-effect area ρ n n₁ d a k v apart may got' stored',
+      λ z. ap (regs_after ρ z) (sym ef_is), rw ef_is near')
+follows area ρ m n D E ef low near (no_store w a v unread) i is p =
+    let same : Inst.Store w a v ≡ i = cc in
+    let (m₁, ef_is, _, stored) = store_view area ρ m w a v ef (rw same p) in
+    (Inst.Nop, nothing, refl, nop-effect area ρ n, λ z. ap (regs_after ρ z) (sym ef_is),
+      rw ef_is
+        (unwritten area ρ low a (bytes (width w)) (operand ρ v) D E m m₁ n unread near stored))
+follows area ρ m n D E ef low near (no_copy d a k apart unread) i is p =
+    let same : Inst.Copy d a k apart ≡ i = cc in
+    let (v, m₁, ef_is, _, _, stored) = copy_view area ρ m d a k apart ef (rw same p) in
+    (Inst.Nop, nothing, refl, nop-effect area ρ n, λ z. ap (regs_after ρ z) (sym ef_is),
+      rw ef_is (unwritten area ρ low d k v D E m m₁ n unread near stored))
+
+abbrev IsCall : Line → Type 0
+IsCall (call g args results) = Unit {0}
+IsCall (plain i) = ⊥
+
+-- before a call nothing is dead
+at_call : {D E : Dead} {x y : Line} → Step D E x y → IsCall x → Empty D × (y ≡ x)
+at_call (whole x none_dead) _ = (none_dead, refl)
+at_call (quiet j calm less) never = absurd never
+at_call (loads w d a misses less) never = absurd never
+at_call (stores w a v writes) never = absurd never
+at_call (copies d a k apart reads writes) never = absurd never
+at_call (no_store w a v unread) never = absurd never
+at_call (no_copy d a k apart unread) never = absurd never
+
+is_return : (G : Graph) (e : End) (ρ : Regs) (area : ℕ) (m : Mem) (rs : List ℕ)
+    → finish G e ρ area m ≡ ret rs
+    → (vs : List Operand) × (e ≡ return vs)
+unfolding finish
+is_return G (jump l) ρ area m rs h = absurd (goto_no_ret G ρ area m (some l) rs h)
+is_return G (branch t a b) ρ area m rs h =
+    absurd (goto_no_ret G ρ area m (next (branch t a b) ρ) rs h)
+is_return G (switch r cases o) ρ area m rs h =
+    absurd (goto_no_ret G ρ area m (next (switch r cases o) ρ) rs h)
+is_return G (return vs) ρ area m rs h = (vs, refl)
+is_return G stuck ρ area m rs h = absurd (acts_differ h tt)
+
+-- ---- the run
+mod _ (G G' : Graph) (H : Forgotten G G') where
+  pub record Related (s : State) (m : Mem) (t : State) (n : Mem) : Type 0 where
+    pub here : Dead
+    pub last : Dead
+    pub lines : List Line
+    pub steps : Steps here s.lines lines last
+    pub ends : Ends H.entry last s.end
+    pub target : t ≡ state (lines, s.end) s.regs s.area
+    pub low : s.area < 2 ^ 63
+    pub near : Near (Placed s.area here) m n
+
+  mod _ (X : Calls) (Q : Goal State) where
+    abbrev Target : State → Mem → Type 0
+    Target = Replies X (meaning G') Q (Phase.before false)
+
+    abbrev Onward : (Junk → State) → Mem → Type 0
+    Onward k m' =
+        (z : Junk) (t' : State) (n' : Mem)
+        → Related (k z) m' t' n'
+        → Replies X (meaning G') Q (Phase.before true) t' n'
+
+    mod _ (e : End) (ρ : Regs) (area : ℕ) (m n : Mem) (low : area < 2 ^ 63) where
+      on_go : {D F : Dead} {xs ys : List Line}
+          → Steps D xs ys F
+          → Ends H.entry F e
+          → Near (Placed area D) m n
+          → (k : Junk → State) (m' : Mem) → step G xs e ρ area m ≡ go k m'
+          → Onward k m'
+          → Target (state (ys, e) ρ area) n
+      unfolding step
+      on_go (done {D}) ends near k m' act on =
+          let (l, c, p, q, same_m, ks) = finish_go G e ρ area m k m' act in
+          let (c', q', (F, steps, ends', same_end)) = H.blocks l c q in
+          goes (λ z. state c' ρ area) n (Goes-to G' ρ area n e l c' p q')
+            λ z. on z (state c' ρ area) n (
+              rw (ks z, same_m)
+                (record {
+                  here = H.entry l;
+                  last = F;
+                  lines = c'.0;
+                  steps = steps;
+                  ends = ends';
+                  target = ap (λ (e' : End). state (c'.0, e') ρ area) same_end;
+                  low = low;
+                  near = fewer area ρ low D (H.entry l) m n (ends.1 ρ l p) near;
+                }))
+      on_go (more {D} {E} {F} {x = plain i} {xs} {ys} first rest) ends near k m' act on =
+          let (ef, is, same_m, ks) = apply_go (xs, e) ρ area m (effect area ρ m i) k m' act in
+          let (j, ef', is_j, does, regs, near') =
+            follows area ρ m n D E ef low near first i refl is in
+          let moved : step G' (plain j ∷ ys) e ρ area n
+              ≡ go (λ z. state (ys, e) (regs_after ρ (z 0) ef') area) (mem_after n ef') =
+            ap (apply (ys, e) ρ area n) does ∙ apply_some (ys, e) ρ area n ef' in
+          rw is_j (
+            goes (λ z. state (ys, e) (regs_after ρ (z 0) ef') area) (mem_after n ef') moved
+              λ z. on z _ (mem_after n ef') (
+                rw (ks z, same_m)
+                  (record {
+                    here = E;
+                    last = F;
+                    lines = ys;
+                    steps = rest;
+                    ends = ends;
+                    target = ap (λ (r : Regs). state (ys, e) r area) (regs (z 0));
+                    low = low;
+                    near = near';
+                  })))
+      on_go (more {x = call g args results} first rest) ends near k m' act on =
+          absurd (acts_differ act tt)
+
+      on_call : {D F : Dead} {xs ys : List Line}
+          → Steps D xs ys F
+          → Ends H.entry F e
+          → Near (Placed area D) m n
+          → (g : ℕ) (ws : List ℕ) (k : List ℕ → Junk → State)
+          → step G xs e ρ area m ≡ calling g ws k
+          → (need : X.Need g ws m)
+          → ((rs : List ℕ) (at : Bytes) (w : Around) (z : Junk) (t' : State) (n' : Mem)
+              → AreWords rs
+              → AreBytes at
+              → X.Gives g ws m need rs at w
+              → Related (k rs z) (refill m at w) t' n'
+              → Replies X (meaning G') Q (Phase.answered rs at w) t' n')
+          → Target (state (ys, e) ρ area) n
+      unfolding step
+      on_call done ends near g ws k act need next = absurd (finish_no_call G e ρ area m g ws k act)
+      on_call (more {x = plain i} {xs} first rest) ends near g ws k act need next =
+          absurd (apply_no_call (xs, e) ρ area m (effect area ρ m i) g ws k act)
+      on_call (more {D} {E} {F} {x = call g₀ args rs₀} {xs} {ys} first rest) ends near g ws k act
+            need next =
+          let (none_dead, is_y) = at_call first tt in
+          let same₀ = call_same act in
+          let is_g : g₀ ≡ g = same₀.0 in
+          let is_ws : map (operand ρ) args ≡ ws = same₀.1 in
+          let is_k : (λ (r : List ℕ) (z : Junk). state (xs, e) (assign ρ rs₀ r) area) ≡ k =
+            same₀.2 in
+          let k' : List ℕ → Junk → State = λ r z. state (ys, e) (assign ρ rs₀ r) area in
+          rw (is_y, ← alike area ρ low D m n none_dead near)
+            (calls g ws k' (ap₂ (λ (h : ℕ) (v : List ℕ). calling h v k') is_g is_ws) need
+              λ r at w z words are_bytes gives. next r at w z _ _ words are_bytes gives (
+                subst (λ (s : State). Related s (refill m at w) (k' r z) (refill m at w))
+                  (ap (λ f. f r z) is_k)
+                  (record {
+                    here = E;
+                    last = F;
+                    lines = ys;
+                    steps = rest;
+                    ends = ends;
+                    target = refl;
+                    low = low;
+                    near = itself area ρ low E (refill m at w);
+                  })))
+
+      on_ret : {D F : Dead} {xs ys : List Line}
+          → Steps D xs ys F
+          → Ends H.entry F e
+          → Near (Placed area D) m n
+          → (rs : List ℕ) → step G xs e ρ area m ≡ ret rs
+          → Q.Returned rs m
+          → Target (state (ys, e) ρ area) n
+      unfolding step
+      on_ret (done {D}) ends near rs act q =
+          let (vs, is) = is_return G e ρ area m rs act in
+          rw (← alike area ρ low D m n (ends.0 vs is) near)
+            (returns rs (finish-ret G G' e ρ area m rs act) q)
+      on_ret (more {x = plain i} {xs} first rest) ends near rs act q =
+          absurd (apply_no_ret (xs, e) ρ area m (effect area ρ m i) rs act)
+      on_ret (more {x = call g args results} first rest) ends near rs act q =
+          absurd (acts_differ act tt)
+
+    lags : Lags (meaning G) (meaning G') (no_pauses _) Related X Q
+    lags = record {
+      on_go = λ s m m' t n k r e on _.
+          rw r.target (on_go s.end s.regs s.area m n r.low r.steps r.ends r.near k m' e on);
+      on_call = λ s m t n g ws k r e need next.
+          rw r.target
+            (on_call s.end s.regs s.area m n r.low r.steps r.ends r.near g ws k e need next);
+      on_ret = λ s m t n rs r e q.
+          rw r.target (on_ret s.end s.regs s.area m n r.low r.steps r.ends r.near rs e q);
+    }
+
+  pub forgotten_refines : meaning G ⊑ meaning G'
+  forgotten_refines =
+      Lags-refines (meaning G) (meaning G') (no_pauses _) Related H.area lags
+        λ base ws m at z' words fresh. (z',
+          record {
+            here = λ _. false;
+            last = λ _. false;
+            lines = [];
+            steps = done;
+            ends = (λ vs is p never. absurd (grind_qf only never),
+                λ ρ l is p never. absurd (grind_qf only never));
+            target =
+                ap (λ ps. state ([], jump 0) (assign (λ q. z' q % 2 ^ 64) ps ws) base) H.params;
+            low = omega fresh.below;
+            near = (refl, refl, λ q. inl refl);
+          })

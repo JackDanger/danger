@@ -1,0 +1,796 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The walk over a body. Each submodule has one family of forms.
+
+mod annotations;
+mod calls;
+mod closures;
+mod coercions;
+mod constants;
+mod control;
+mod derefs;
+mod destructuring;
+mod finish;
+mod forms;
+mod goals;
+mod iteration;
+mod literals;
+mod methods;
+mod operators;
+mod patterns;
+mod pins;
+mod sizes;
+mod slices;
+mod steps;
+mod structs;
+
+ghost {
+  from Rattle.typeck.specs.Closed use
+    Agree, CanSolve, CanWord, HasErrors, IsFinished, TreeIsClosed, ids_of
+};
+ghost { from Rattle.typeck.specs.Forms use Continues };
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Grows, HasAnyTy, HasExpr, HasImpl, HasTy, HasTys, HasValue, HasVariable, Makes
+};
+ghost { from Rattle.types.specs.Ranges use count };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::context::{Context, Scratch};
+use crate::deep_names::{DeepNames, SHALLOW};
+use crate::sleepers::Sleepers;
+use crate::tried::Tried;
+use crate::{Closure, Computing, Error, Expr, ExprKind, Feature, Promoting, Variable};
+use base::{Diagnostics, ItemId, Span};
+use calls::Site;
+use constants::Purpose;
+pub(crate) use patterns::Waiting as WaitingPattern;
+use resolve::{BodyScope, Value};
+use slices::Unsized;
+pub(crate) use steps::Waiting;
+use steps::{Next, Part, Rest, Step, done};
+use syntax::Input;
+use traits::{Implements, Solver};
+use types::{Head, Inference, Scalar, Ty};
+
+/// Refills the scratch's tree, and returns the function as a closure in it. The tree's spans index
+/// `text`, which `function` was parsed from.
+///
+/// A tree with errors may be ill typed, and must not be elaborated.
+pub fn check<'src>(
+    scope: BodyScope<'src>,
+    solver: &'src Solver<'src>,
+    inference: &mut Inference,
+    scratch: &mut Scratch,
+    text: Input<'src>,
+    function: syntax::Function<'src>,
+    body: syntax::Block<'src>,
+) -> (Closure, Diagnostics<Error>)
+    requires { Agree scope solver.now.inner inference.old.inner }
+    ensures errors { CanWord scope.items scope.item inference.new.inner result.1 }
+    ensures solver { CanSolve scope.items solver.now.inner inference.new.inner }
+    ensures tree { IsFinished scope.items inference.new.inner scratch.new.tree result.0 }
+{
+    let cx = Context::new(scope, solver, inference, scratch);
+    let mut checker = Checker::new(cx, text, Part::Block(body));
+
+    let checked = checker.function(function, body);
+    (
+        checked,
+        checker.end(Purpose::Function, checked.body(), inference, scratch),
+    )
+}
+
+/// The same for the value of a constant or a static, as a function of no parameters.
+pub fn check_value<'src>(
+    mut scope: BodyScope<'src>,
+    solver: &'src Solver<'src>,
+    inference: &mut Inference,
+    scratch: &mut Scratch,
+    text: Input<'src>,
+    value: syntax::Expr<'src>,
+) -> (Closure, Diagnostics<Error>)
+    requires { Agree scope solver.now.inner inference.old.inner }
+    ensures errors { CanWord scope.items scope.item inference.new.inner result.1 }
+    ensures solver { CanSolve scope.items solver.now.inner inference.new.inner }
+    ensures tree { IsFinished scope.items inference.new.inner scratch.new.tree result.0 }
+{
+    scope.start_value(value);
+    let cx = Context::new(scope, solver, inference, scratch);
+    let is_generic_method = {
+        let item = cx.item(cx.own_id());
+        matches!(item.kind(), types::ItemKind::Function(_))
+            && !item.generics().parameters().is_empty()
+    };
+    let mut checker = Checker::new(cx, text, Part::Expr(value));
+
+    let checked = checker.initializer(value);
+    (
+        checked,
+        checker.end(
+            if is_generic_method {
+                Purpose::Function
+            } else {
+                Purpose::Value
+            },
+            checked.body(),
+            inference,
+            scratch,
+        ),
+    )
+}
+
+/// The same for a const argument or a discriminant, parsed as a body that starts at `offset`. It
+/// becomes the tree's last promoted value.
+pub fn check_number<'src>(
+    scope: BodyScope<'src>,
+    solver: &'src Solver<'src>,
+    inference: &mut Inference,
+    scratch: &mut Scratch,
+    text: Input<'src>,
+    offset: u32,
+    body: syntax::Block<'src>,
+    ty: Scalar,
+) -> (Closure, Diagnostics<Error>)
+    requires { Agree scope solver.now.inner inference.old.inner }
+    ensures errors { CanWord scope.items scope.item inference.new.inner result.1 }
+    ensures solver { CanSolve scope.items solver.now.inner inference.new.inner }
+    ensures tree { IsFinished scope.items inference.new.inner scratch.new.tree result.0 }
+{
+    let cx = Context::new(scope, solver, inference, scratch);
+    let mut checker = Checker::new(cx, text, Part::Block(body));
+
+    let checked = checker.number(offset, body, ty);
+    (
+        checked,
+        checker.end(Purpose::Number, checked.body(), inference, scratch),
+    )
+}
+
+#[derive(Drop)]
+struct Checker<'src> {
+    cx: Context<'src>,
+    text: Input<'src>,
+
+    // Where the walk is.
+    /// What `Step::Check` stands for.
+    next: Next<'src>,
+    offset: u32,
+    /// The variables whose name an item of an inner block has taken.
+    hidden: Vec<Variable>,
+    deep_names: DeepNames,
+    /// The nodes of the operators that have had to wait for an operand's type.
+    undecided: Vec<u32>,
+    /// The nodes of the casts that wait for their types.
+    late_casts: Vec<u32>,
+    /// Likewise, for comparisons.
+    late_comparisons: Vec<u32>,
+    /// One for each of `undecided`.
+    stuck_operators: Sleepers,
+    /// One for each of the first pending goals, which stay in that list when they are done.
+    stuck_goals: Sleepers,
+    tried: Tried,
+    is_finishing: bool,
+    /// Whether solving seemed never to end, after which no impl decides a type.
+    has_given_up: bool,
+    /// How many places are held for closures that are checked late.
+    unfilled: usize,
+    is_unsafe: bool,
+    /// The reads of a union's fields outside `unsafe`. Those that turn out to be written or `&raw` are
+    /// taken out, and the rest are reported when the body is done.
+    union_fields_outside_unsafe: Vec<Expr>,
+    /// Whether the path being checked is the operand of a `&raw`, which may name a `static mut`
+    /// outside `unsafe`, as in Rust.
+    is_raw_operand: bool,
+    has_long_array: bool,
+    is_constant: bool,
+    is_unreachable: bool,
+    /// Why the method lookup that is under way can't be trusted.
+    lookup_doubt: Option<Feature>,
+    /// The head that the call's context expects of that method's result.
+    lookup_result: Option<Head>,
+    /// Whether the method that it finds is called.
+    lookup_calls: bool,
+
+    /// Each function's name that got its own type: a value of that, and the name as a pointer.
+    named_functions: Vec<(Expr, Expr)>,
+    /// The values of such types that pointers have replaced, and so are no part of the body.
+    replaced_names: Vec<Expr>,
+    /// Whether any closure depends on a generic parameter, once that has been asked.
+    has_generic_closure: Option<bool>,
+    /// Whether some `let` so far has no value.
+    has_bare_let: bool,
+    /// The pointers that `through_closure` and `without_location` made.
+    long_names: Vec<Expr>,
+}
+
+impl<'src> Checker<'src> {
+    #[inline(always)]
+    fn new(cx: Context<'src>, text: Input<'src>, body: Part<'src>) -> Self
+        ensures { result.cx ≡ cx }
+    {
+        Checker {
+            cx,
+            text,
+            next: Next::new(body),
+            offset: 0,
+            hidden: Vec::new(),
+            deep_names: DeepNames::new(),
+            undecided: Vec::new(),
+            late_casts: Vec::new(),
+            late_comparisons: Vec::new(),
+            stuck_operators: Sleepers::new(),
+            stuck_goals: Sleepers::new(),
+            tried: Tried::new(),
+            is_finishing: false,
+            has_given_up: false,
+            unfilled: 0,
+            is_unsafe: false,
+            union_fields_outside_unsafe: Vec::new(),
+            is_raw_operand: false,
+            has_long_array: false,
+            is_constant: false,
+            is_unreachable: false,
+            lookup_doubt: None,
+            lookup_result: None,
+            lookup_calls: false,
+            named_functions: Vec::new(),
+            replaced_names: Vec::new(),
+            has_generic_closure: None,
+            has_bare_let: false,
+            long_names: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn end(
+        mut self,
+        purpose: Purpose,
+        value: Expr,
+        inference: &mut Inference,
+        scratch: &mut Scratch,
+    ) -> Diagnostics<Error>
+        requires { HasExpr self.cx value }
+        ensures {
+            HasErrors self.cx.items inference.new.inner result
+            × Grows self.cx
+                (ids_of self.cx.items (count inference.new.inner.table) scratch.new.tree)
+            × TreeIsClosed self.cx.items (count inference.new.inner.table) scratch.new.tree
+            × (self.cx.terms ≤ count inference.new.inner.table)
+        }
+    {
+        self.check_last(scratch.promoting(), purpose, value);
+
+        let Checker { cx, .. } = self;
+        cx.end(inference, scratch)
+    }
+
+    #[inline]
+    fn check_last(&mut self, promoting: &Promoting, purpose: Purpose, value: Expr)
+        requires { HasExpr self.old.cx value }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let in_constant = Promoting::everywhere(Computing::Names);
+        self.finish(if purpose == Purpose::Function {
+            promoting
+        } else {
+            &in_constant
+        });
+        if !self.cx.has_reported() && self.cx.limit_reached().is_none() {
+            self.check_purpose(purpose, value);
+            if self.has_long_array && purpose == Purpose::Function {
+                self.promote_long_arrays();
+            }
+        }
+        self.report_noted(self.cx.span(value));
+    }
+
+    fn report_noted(&mut self, span: Span)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        // An earlier error can make a search endless, so the search depth is named only if there is none.
+        if let Some(limit) = self.cx.limit_reached()
+            && (limit != limits::Limit::SearchDepth || !self.cx.has_reported())
+        {
+            self.report(span, Error::Reached(limit));
+        }
+        if self.unfilled != 0 {
+            self.expect_an_error();
+        }
+        if self.cx.take_flaw() {
+            self.report(span, Error::Internal);
+        }
+    }
+
+    /// Starts on an expression.
+    fn form(&mut self, source: syntax::Expr<'src>, expected: Option<Ty>) -> Step
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        use syntax::ExprKind as Source;
+
+        let span = self.at(source.span());
+        let finished = match source.kind() {
+            Source::Literal(token) => self.literal(span, token, false, expected),
+            Source::Path(path) => self.expected_path(span, path, expected),
+
+            Source::Deref(pointer) => {
+                return self.expr(pointer, None, Rest::Pointer(span, Unsized::None));
+            }
+            Source::Index { operand, index } => {
+                return self.index(span, Unsized::None, operand, index);
+            }
+            Source::Field { operand, name } => match self.leaf(operand, None) {
+                Some(base) => self.field(span, name, base),
+                None => return self.expr(operand, None, Rest::FieldBase(span, name)),
+            },
+            Source::Borrow { access, place } => {
+                return self.written_borrow(span, access, place, expected);
+            }
+            Source::RawBorrow { is_mutable, place } => {
+                self.is_raw_operand = matches!(place.kind(), Source::Path(_));
+                return self.expr(place, None, Rest::RawBorrowed { span, is_mutable });
+            }
+
+            Source::Unary { op, operand } => return self.unary(span, op, operand, expected),
+            Source::Binary { op, left, right } => return self.binary(span, op, left, right),
+            Source::Assign { op, place, value } => return self.assign(span, op, place, value),
+            Source::Cast { operand, ty } => return self.cast(span, operand, ty, expected),
+
+            Source::Call { callee, arguments } => {
+                return self.call(callee, Site::new(span, arguments, expected));
+            }
+            Source::MethodCall {
+                receiver,
+                method,
+                arguments,
+            } => return self.receiver(Site::new(span, arguments, expected), receiver, method),
+            Source::Closure(closure) => return self.closure(span, closure, expected),
+            Source::AsyncClosure(closure) => return self.async_closure(span, closure, expected),
+            Source::Async { is_move, block, .. } => return self.async_block(span, is_move, block),
+            Source::Await(future) => return self.expr(future, None, Rest::Awaited(span)),
+
+            Source::Struct { path, fields, base } => {
+                return self.struct_literal(span, path, fields, base, expected);
+            }
+            Source::Range {
+                start,
+                end,
+                is_inclusive,
+            } => return self.range(span, start, end, is_inclusive, expected),
+            Source::Tuple(fields) => return self.tuple(span, fields, expected),
+            Source::Array(elements) => return self.array(span, elements, expected),
+            Source::Repeat { value, count } => return self.repeat(span, value, count, expected),
+
+            Source::Block { label: None, block } => return self.start_block(block, expected),
+            Source::Block { label, block } => {
+                return self.labeled_block(span, label, block, expected);
+            }
+            Source::Unsafe(block) => return self.unsafe_block(block, expected),
+            Source::DoFinally { body, cleanup } => {
+                return self.block(body, expected, Rest::FinallyBody(span, cleanup));
+            }
+            Source::If {
+                condition,
+                body,
+                otherwise,
+            } => {
+                let rest = Rest::IfCondition {
+                    span,
+                    body,
+                    otherwise,
+                    expected,
+                    outer_names: self.cx.names().len(),
+                };
+                return self.condition(condition, rest);
+            }
+            Source::Match { scrutinee, arms } => {
+                return self.scrutinee(scrutinee, Rest::Scrutinee(span, arms, expected));
+            }
+            Source::Loop { label, body } => return self.plain_loop(span, label, body, expected),
+            Source::While {
+                label,
+                condition,
+                body,
+            } => return self.while_loop(span, label, condition, body),
+            Source::For {
+                label,
+                pattern,
+                iterator,
+                body,
+            } => return self.expr(iterator, None, Rest::ForItems(span, label, pattern, body)),
+            Source::Try(operand) => return self.expr(operand, None, Rest::Tried(span)),
+            Source::Break { label, value } => return self.break_to(span, label, value),
+            Source::Continue(label) => self.continue_to(span, label),
+            Source::Return(value) => return self.return_value(span, value),
+
+            Source::GhostMacro { path, text } if is_named(path, "prove") => self.cx.add(
+                ExprKind::Prove(self.at(text.span())),
+                self.cx.unit(),
+                span,
+            ),
+
+            Source::Const(block) => return self.const_block(span, block, expected),
+            Source::Let { .. } => self.reject(span, Error::MisplacedLet),
+            Source::Load { .. }
+            | Source::Update { .. }
+            | Source::Cas { .. }
+            | Source::Fence(_) => self.reject(span, Error::Unsupported(Feature::Atomic)),
+            Source::Send { .. }
+            | Source::Goto(_)
+            | Source::Label(_)
+            | Source::Start { .. }
+            | Source::AuxLet { .. }
+            | Source::Lock { .. }
+            | Source::Choose { .. }
+            | Source::AuxBlock(_)
+            | Source::Receive { .. }
+            | Source::Quantifier { .. } => self.reject(span, Error::Unsupported(Feature::Step)),
+            Source::Macro { .. } | Source::GhostMacro { .. } => self.reject(
+                span,
+                Error::Unsupported(Feature::Macro),
+            ),
+        };
+        done(finished)
+    }
+
+    /// A span of the syntax tree that is being walked, as a span of the function's text.
+    #[inline]
+    fn at(&self, span: Span) -> Span {
+        let Some(start) = span.start().checked_add(self.offset) else {
+            self.cx.note_flaw();
+            return span;
+        };
+        Span::new(start, span.len())
+    }
+
+    fn text_of(&self, span: Span) -> &'src [u8] {
+        let start = span.start() as usize;
+        let Some(text) = self
+            .text
+            .as_str()
+            .as_bytes()
+            .get(start..start + span.len() as usize)
+        else {
+            self.cx.note_flaw();
+            return &[];
+        };
+        text
+    }
+
+    #[inline]
+    fn spells(&self, span: Span, name: syntax::Ident<'src>) -> bool {
+        self.text_of(span) == name.as_str().as_bytes()
+            && (self.have_same_origin(span, self.at(name.span()))
+                || self.is_captured(span, self.at(name.span())))
+    }
+
+    /// A name that a macro wrote differs from its caller's by its mark.
+    #[inline]
+    fn have_same_origin(&self, first: Span, second: Span) -> bool {
+        self.text.origin_at(first.start()) == self.text.origin_at(second.start())
+    }
+
+    /// Whether a macro in this body wrote `used`, and sees `declared` from where it is defined.
+    fn is_captured(&self, declared: Span, used: Span) -> bool {
+        let syntax::Origin::Local {
+            outer,
+            defined_at,
+            ..
+        } = self.text.origin_at(used.start())
+        else {
+            return false;
+        };
+        declared.start() < defined_at && self.text.origin_at(declared.start()).mark() == outer
+    }
+
+    fn captured_variable(&self, name: Span) -> Option<Variable>
+        ensures { IfSome result (HasVariable self.now.cx) }
+    {
+        if !matches!(
+            self.text.origin_at(name.start()),
+            syntax::Origin::Local { .. }
+        ) {
+            return None;
+        }
+
+        let names = self.cx.names();
+        for index in (0..names.len()).rev() {
+            let variable = names[index];
+            let declared = self.cx.declaration(variable).name();
+            if self.text_of(declared) == self.text_of(name) && self.is_captured(declared, name) {
+                return Some(variable);
+            }
+        }
+        None
+    }
+
+    fn find_variable(&self, path: syntax::Path<'src>) -> Option<Variable>
+        ensures { IfSome result (HasVariable self.now.cx) }
+    {
+        let name = self.at(path.as_ident()?.span());
+        let variable = match self.name_from(name, 0) {
+            Some(own) => own,
+            None => self.captured_variable(name)?,
+        };
+        if self.hidden.contains(&variable) {
+            None
+        } else {
+            Some(variable)
+        }
+    }
+
+    /// The innermost variable of this name, among those in scope from this position on.
+    fn name_from(&self, name: Span, start: usize) -> Option<Variable>
+        ensures { IfSome result (HasVariable self.now.cx) }
+    {
+        let text = self.text_of(name);
+        let names = self.cx.names();
+        if names.len() > SHALLOW
+            && let Some(deep) = self.deep_name_from(name, start)
+        {
+            return Some(deep);
+        }
+        for index in (start..names.len().min(SHALLOW)).rev() {
+            let variable = names[index];
+            if self.has_name(variable, name, text) {
+                return Some(variable);
+            }
+        }
+        None
+    }
+
+    fn deep_name_from(&self, name: Span, start: usize) -> Option<Variable>
+        ensures { IfSome result (HasVariable self.now.cx) }
+    {
+        let text = self.text_of(name);
+        let mut index = self.deep_names.last(text)?;
+        while index >= start {
+            if let Some(&variable) = self.cx.names().get(index)
+                && self.has_name(variable, name, text)
+            {
+                return Some(variable);
+            }
+            index = self.deep_names.before(index)?;
+        }
+        None
+    }
+
+    #[inline]
+    fn has_name(&self, variable: Variable, name: Span, text: &[u8]) -> bool
+        requires { HasVariable self.now.cx variable }
+    {
+        let declared = self.cx.declaration(variable).name();
+        declared.len() == name.len()
+            && self.text_of(declared) == text
+            && self.have_same_origin(declared, name)
+    }
+
+    /// Brings a variable into scope.
+    #[inline]
+    fn keep_name(&mut self, variable: Variable)
+        requires { HasVariable self.old.cx variable }
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        let position = self.cx.names().len();
+        if position >= SHALLOW {
+            let text = self.text_of(self.cx.declaration(variable).name());
+            self.deep_names.set(position, text);
+        }
+        self.cx.keep_name(variable);
+    }
+
+    fn resolve_type(&mut self, written: syntax::Type<'src>) -> Ty
+        ensures { Makes self.old.cx self.new.cx result }
+    {
+        match self.cx.resolve_type(written) {
+            Ok(ty) => {
+                let span = self.at(written.span());
+                self.solve_written(span);
+                self.require_well_formed(span, ty);
+                ty
+            }
+            Err((span, error)) => {
+                self.cx.drop_new_goals();
+                self.report(self.at(span), Error::Unresolved(error));
+                self.error_type()
+            }
+        }
+    }
+
+    fn resolve_const_argument(&mut self, written: syntax::GenericArgument<'src>, ty: Scalar) -> Ty
+        ensures { Makes self.old.cx self.new.cx result }
+    {
+        match self.cx.resolve_const_argument(written, ty) {
+            Ok(number) => number,
+            Err((span, error)) => {
+                self.report(self.at(span), Error::Unresolved(error));
+                self.error_type()
+            }
+        }
+    }
+
+    /// Reports why, if the path names nothing.
+    fn resolve_value(&mut self, path: syntax::Path<'src>) -> Option<Value>
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasValue self.new.cx) }
+    {
+        self.resolve_path(path, false, None)
+    }
+
+    /// Which member a name means depends on the type before it, so an associated type is solved first.
+    fn find_path(
+        &mut self,
+        path: syntax::Path<'src>,
+        has_braces: bool,
+        form: Option<ItemId>,
+    ) -> Result<Value, (Span, resolve::Error)>
+        ensures { Grows self.old.cx self.new.cx × IfOk result (HasValue self.new.cx) }
+    {
+        let found = match form {
+            Some(id) => self.cx.resolve_in_form(path, id),
+            None if has_braces => self.cx.resolve_braced(path),
+            None => self.cx.resolve_value(path),
+        };
+        let has_rivals = (path.qualifier().is_some() || path.segments().len() > 1)
+            && (is_ambiguous(&found) || (form.is_none() && self.doubtful_impl(&found).is_some()));
+        if !has_rivals && !matches!(&found, Err((_, resolve::Error::UnsolvedOwner))) {
+            return found;
+        }
+
+        self.cx.drop_new_goals();
+        let owner = match self.cx.resolve_owner(path) {
+            Ok(ty) => ty,
+            Err(error) => return if has_rivals { found } else { Err(error) },
+        };
+        self.solve_written(self.at(path.span()));
+        self.member_of(path, owner)
+    }
+
+    /// If several traits have the member, the solver says which of them the type can't implement.
+    fn member_of(
+        &mut self,
+        path: syntax::Path<'src>,
+        owner: Ty,
+    ) -> Result<Value, (Span, resolve::Error)>
+        requires { HasTy self.old.cx owner }
+        ensures { Grows self.old.cx self.new.cx × IfOk result (HasValue self.new.cx) }
+    {
+        let first = self.cx.resolve_member(path, owner);
+        if is_ambiguous(&first) {
+            return self.member_without(path, owner, None);
+        }
+        let Some(id) = self.doubtful_impl(&first) else {
+            return first;
+        };
+        if !self.cx.fails_impl(id, owner) {
+            return first;
+        }
+
+        self.cx.drop_new_goals();
+        let other = self.member_without(path, owner, Some(id));
+        if other.is_ok() {
+            return other;
+        }
+        // The impl's bound gets the error.
+        self.cx.drop_new_goals();
+        self.cx.resolve_member(path, owner)
+    }
+
+    /// The impl of an inherent member that would give way to a trait's if its bounds failed. As with
+    /// methods, the library's never do.
+    fn doubtful_impl(&self, found: &Result<Value, (Span, resolve::Error)>) -> Option<ItemId>
+        requires { IfOk found.now (HasValue self.now.cx) }
+        ensures { IfSome result (HasImpl self.now.cx) }
+    {
+        let Ok(Value::Item(member, arguments)) = found else {
+            return None;
+        };
+        if arguments.is_empty() {
+            return None;
+        }
+        let item = self.cx.item(*member);
+        let id = resolve::impl_around(item)?;
+        if item.is_in_library()
+            || !self.has_known(arguments.as_slice())
+            || self.cx.traits_with(item.name()).is_empty()
+            || !self.cx.is_impl(id)
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn has_known(&self, types: &[Ty]) -> bool
+        requires { HasTys self.now.cx types.now }
+    {
+        for &ty in types {
+            if !matches!(self.cx.head(ty), Head::Unknown(_)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn member_without(
+        &mut self,
+        path: syntax::Path<'src>,
+        owner: Ty,
+        failed_impl: Option<ItemId>,
+    ) -> Result<Value, (Span, resolve::Error)>
+        requires { HasTy self.old.cx owner }
+        ensures { Grows self.old.cx self.new.cx × IfOk result (HasValue self.new.cx) }
+    {
+        let mut unmet = self.traits_not_of(owner, last_name(path));
+        unmet.extend(failed_impl);
+        self.cx.rule_out(unmet);
+        let second = self.cx.resolve_member(path, owner);
+        self.cx.rule_out(Vec::new());
+        second
+    }
+
+    fn traits_not_of(&mut self, ty: Ty, member: &str) -> Vec<ItemId>
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (traits, mut unmet) = (self.cx.traits_with(member), Vec::new());
+        for &id in traits.as_slice() {
+            if self.cx.is_trait(id) && self.cx.probe(id, ty) == Implements::No {
+                unmet.push(id);
+            }
+        }
+        unmet
+    }
+
+    fn resolve_path(
+        &mut self,
+        path: syntax::Path<'src>,
+        has_braces: bool,
+        form: Option<ItemId>,
+    ) -> Option<Value>
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasValue self.new.cx) }
+    {
+        match self.find_path(path, has_braces, form) {
+            Ok(value) => {
+                let span = self.at(path.span());
+                self.solve_written(span);
+                match &value {
+                    Value::Constructor(ty, _) => self.require_well_formed(span, *ty),
+                    Value::ConstParameter(_) => {}
+                    Value::Item(_, arguments) => {
+                        for &argument in arguments.as_slice() {
+                            self.require_well_formed(span, argument);
+                        }
+                    }
+                }
+                Some(value)
+            }
+            Err((span, error)) => {
+                self.cx.drop_new_goals();
+                self.report(self.at(span), Error::Unresolved(error));
+                None
+            }
+        }
+    }
+}
+
+fn is_ambiguous(found: &Result<Value, (Span, resolve::Error)>) -> bool {
+    matches!(found, Err((_, resolve::Error::AmbiguousName)))
+}
+
+fn last_name<'src>(path: syntax::Path<'src>) -> &'src str {
+    let segments = path.segments();
+    match segments.get(segments.len().saturating_sub(1)) {
+        Some(last) => last.name().as_str(),
+        None => "",
+    }
+}
+
+fn is_named(path: syntax::Path, name: &str) -> bool {
+    match path.as_ident() {
+        Some(ident) => ident.as_str() == name,
+        None => false,
+    }
+}

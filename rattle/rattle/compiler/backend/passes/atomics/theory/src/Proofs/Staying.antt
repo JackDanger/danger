@@ -1,0 +1,566 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- With more locals set, an expression does what it did, unless that was to fault.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Bulk use Transfer, bulk_transfer, finally, loading, transfer_of
+from RattleDenotation.Context use
+    Action, Context, as_number, as_pointer, as_usize, concrete, gives, performs, type_layout,
+    usize_value, with_layout
+from RattleDenotation.Expressions use
+    Locals, as_witness, callee_too_deep, cast_by, evaluate, gives_in, holds_of, impl_of, offset_by,
+    part_too_deep, read, read_any, read_as, read_callee, read_generic, read_pointee, store_action,
+    unless_too_deep, with_field, with_place
+from RattleDenotation.Intrinsics use
+    as_struct, as_word, atomic_layout, fetched, intrinsic_action, moved_by, updating
+from RattleDenotation.Operations use abort, find_thread_local, on_world
+from RattleIntegers.Integer use pos, ◌*ℤ◌
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout, shape_of
+from RattleLanguage.Operators use binary_mode, binary_value, mul_add_value, unary_mode, unary_value
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Proofs.Copying use stores_bytes
+from RattleLanguage.Proofs.Information use AreBytes, StoresBytes
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    BinaryOp, BulkOp, FunctionRef, GenericArg, IntTy, Intrinsic, Mode, Operand, Ordering, Place,
+    Rvalue, Ty, can_fetch, type_overflow
+from RattleLanguage.Target use big_endian
+from RattleLanguage.Types use Concrete, array_of, instantiate, part_of, scalar, simd_of, variants_of
+from RattleLanguage.Value use
+    Pointer, Value, aggregate, bool, byte, eqb_IntTy, fits, int, maybe_nan, no_provenance, ptr,
+    uninit
+from RattleOneThread.Proofs.Following use WritesBytes, is_shared
+from RattleTrees.Node use op
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌≡◌
+
+pub data Stays {A : Type 0} (P : A → Type 0) : (old new : Option A) → Type 0 where
+  was_none : {new : Option A} → Stays P none new
+  is_still : (a : A) → P a → Stays P (some a) (some a)
+
+abbrev pub Any : {A : Type 0} → A → Type 0
+Any _ = Unit
+
+abbrev pub IfFound : {A : Type 0} → (A → Type 0) → Option A → Type 0
+IfFound P (some a) = P a
+IfFound _ none = Unit
+
+pub held : {A : Type 0} {P : A → Type 0} {old new : Option A} → Stays P old new → IfFound P old
+held was_none = tt
+held (is_still _ holds) = holds
+
+pub itself : {A : Type 0} (it : Option A) → Stays Any it it
+itself (some a) = is_still a tt
+itself none = was_none
+
+pub stays_bind :
+    {A B : Type 0} {P : A → Type 0} {Q : B → Type 0} (old new : Option A) (f g : A → Option B)
+    → Stays P old new
+    → ((a : A) → P a → Stays Q (f a) (g a))
+    → Stays Q (bind old f) (bind new g)
+stays_bind _ _ _ _ was_none _ = was_none
+stays_bind _ _ _ _ (is_still a holds) next = next a holds
+
+pub after : {A B : Type 0} {Q : B → Type 0} (first : Option A) (f g : A → Option B)
+    → ((a : A) → Stays Q (f a) (g a))
+    → Stays Q (bind first f) (bind first g)
+after (some a) _ _ next = next a
+after none _ _ _ = was_none
+
+pub stays_cond : {A : Type 0} {P : A → Type 0} (test : Bool) (a a' b b' : Option A)
+    → Stays P a a'
+    → Stays P b b'
+    → Stays P (cond test a b) (cond test a' b')
+stays_cond true _ _ _ _ first _ = first
+stays_cond false _ _ _ _ _ second = second
+
+pub then_same : {A B : Type 0} {P : A → Type 0} (old new : Option A) (f : A → Option B)
+    → Stays P old new
+    → Stays Any (bind old f) (bind new f)
+then_same _ _ f it = stays_bind _ _ f f it λ a _. itself (f a)
+
+abbrev pub Shared : Action → Type 0
+Shared (op o _) = (is_shared o ≡ true) × WritesBytes o
+Shared _ = Unit
+
+abbrev pub Does : Option Action → Type 0
+Does it = Stays Shared it it
+
+pub gives_in_is_shared : (mode : Mode) (value : Value) → Does (gives_in mode value)
+gives_in_is_shared Mir.any_nan (maybe_nan _ (some _)) = is_still _ tt
+gives_in_is_shared Mir.any_nan (maybe_nan _ none) = is_still _ tt
+gives_in_is_shared Mir.any_nan _ = was_none
+gives_in_is_shared _ _ = is_still _ tt
+
+giving :
+    (old new : Option Value) → Stays Any old new → Stays Shared (bind old gives) (bind new gives)
+giving _ _ it = stays_bind _ _ _ _ it λ _ _. is_still _ tt
+
+abbrev pub is_spawn : Intrinsic → Bool
+is_spawn Mir.spawn = true
+is_spawn _ = false
+
+abbrev pub spawns : Rvalue → Bool
+spawns (Mir.intrinsic name _) = is_spawn name
+spawns _ = false
+
+abbrev pub SharedTransfer : Transfer → Type 0
+SharedTransfer (loading _ _ next) = (bytes : Bytes) → AreBytes bytes → SharedTransfer (next bytes)
+SharedTransfer (finally action) = Does action
+
+abbrev pub Fits : Value → Type 0
+Fits (int ty n) = fits ty n ≡ true
+Fits _ = Unit
+
+pub encoded : (layout : Layout) (nans : ℕ) (value : Value)
+    → StoresBytes layout
+    → Stays AreBytes (layout.encode nans value) (layout.encode nans value)
+encoded layout nans value stores = by_result _ refl
+  where
+    by_result : (it : Option Bytes) → layout.encode nans value ≡ it → Stays AreBytes it it
+    by_result (some bytes) found = is_still bytes (stores nans value bytes found)
+    by_result none _ = was_none
+
+mod _ (context : Context) where
+  laid_out : (ty : Concrete) → let it = layout_of context.declarations ty in Stays StoresBytes it it
+  laid_out ty = by_result _ refl
+    where
+      by_result :
+          (it : Option Layout) → layout_of context.declarations ty ≡ it → Stays StoresBytes it it
+      by_result (some layout) found =
+          is_still layout (stores_bytes context.declarations ty layout found)
+      by_result none _ = was_none
+
+  pub type_laid_out :
+      (ty : Ty) → Stays StoresBytes (type_layout context ty) (type_layout context ty)
+  type_laid_out ty = after (concrete context ty) _ _ laid_out
+
+  small : (ty : Ty)
+      → let it =
+          bind (scalar_layout context.declarations.target ty) λ layout.
+            only_if (leb layout.size context.declarations.target.max_atomic_size) layout in
+        Stays StoresBytes it it
+  small ty =
+      stays_bind _ _ _ _ (laid_out (scalar ty))
+        λ layout it. stays_cond _ _ _ _ _ (is_still layout it) was_none
+
+  atomic_laid_out :
+      (ty : Ty) → Stays StoresBytes (atomic_layout context ty) (atomic_layout context ty)
+  atomic_laid_out ty = after (concrete context ty) _ _ (elim [
+    | scalar Ty.unit ↦ was_none
+    | scalar (Ty.float _) ↦ was_none
+    | scalar (Ty.maybe_nan _) ↦ was_none
+    | scalar known ↦ small known
+    | _ ↦ was_none
+  ])
+
+  pub with_layout_stays : (ty : Concrete) (f g : Layout → Option Action)
+      → ((layout : Layout) → StoresBytes layout → Stays Shared (f layout) (g layout))
+      → Stays Shared (with_layout context ty f) (with_layout context ty g)
+  with_layout_stays ty f g next = by_layout (layout_of context.declarations ty) (held (laid_out ty))
+    where
+      by_layout : (found : Option Layout)
+          → IfFound StoresBytes found
+          → Stays Shared
+              (elim found [ some it ↦ f it | none ↦ performs (abort type_overflow) absurd ])
+              (elim found [ some it ↦ g it | none ↦ performs (abort type_overflow) absurd ])
+      by_layout (some it) stores = next it stores
+      by_layout none _ = is_still _ (refl, tt)
+
+  updates : (operator : BinaryOp) (order : Ordering) (ty : Ty) (pointer : Pointer) (value : Value)
+      → Does (updating context operator order ty pointer value)
+  updates operator _ ty _ value = stays_bind _ _ _ _ (atomic_laid_out ty) λ layout stores.
+      let change = λ (bytes : Bytes).
+        bind (bind (layout.decode bytes) λ found. fetched context operator found value)
+          (layout.encode 0) in
+      after (cond (can_fetch operator) (change λ _. byte 0 no_provenance) none) _ _ λ _.
+        is_still _ (refl,
+          λ bytes. or_uninit (change bytes) (
+            held (
+              after (bind (layout.decode bytes) λ found. fetched context operator found value) _ _
+                λ result. encoded layout 0 result stores)))
+    where
+      or_uninit : (found : Option Bytes)
+          → IfFound AreBytes found
+          → AreBytes (elim found [ some new ↦ new | none ↦ λ _. uninit ])
+      or_uninit (some _) valid = valid
+      or_uninit none _ = λ _. refl
+
+  intrinsic_is_shared : (name : Intrinsic) (operands : List Value)
+      → is_spawn name ≡ false
+      → Does (intrinsic_action context name operands)
+  intrinsic_is_shared (Mir.wide _ pair) _ _ =
+      after (bind (concrete context pair) (as_struct context)) _ _
+        λ _. after _ _ _ λ _. is_still _ tt
+  intrinsic_is_shared Mir.funnel_shl _ _ = after _ _ _ λ _. is_still _ tt
+  intrinsic_is_shared Mir.funnel_shr _ _ = after _ _ _ λ _. is_still _ tt
+  intrinsic_is_shared (Intrinsic.select _) [ bool _, _, _ ] _ =
+      stays_cond _ _ _ _ _ (is_still _ tt) was_none
+  intrinsic_is_shared (Intrinsic.repeat ty) [ _ ] _ = after (concrete context ty) _ _ (elim [
+    | array_of element _ ↦
+        after (layout_of context.declarations element) _ _ λ _. after _ _ _ λ _. is_still _ tt
+    | _ ↦ was_none
+  ])
+  intrinsic_is_shared (Mir.transmute from to) [ _ ] _ = after (type_layout context from) _ _ λ _.
+      after (type_layout context to) _ _
+        λ _. stays_cond _ _ _ _ _ (is_still _ tt) (after _ _ _ λ _. is_still _ tt)
+  intrinsic_is_shared (Mir.black_box _) [ _ ] _ = stays_cond _ _ _ _ _ (is_still _ tt) was_none
+  intrinsic_is_shared Mir.prefetch [ ptr _ ] _ = is_still _ tt
+  intrinsic_is_shared Mir.spin_loop [] _ = is_still _ tt
+  intrinsic_is_shared Mir.offset [ ptr _, int _ _ ] _ =
+      stays_cond _ _ _ _ _ (is_still _ tt) was_none
+  intrinsic_is_shared Mir.distance [ ptr _, ptr _ ] _ =
+      stays_cond _ _ _ _ _ (is_still _ tt) was_none
+  intrinsic_is_shared Mir.addr [ ptr _ ] _ = is_still _ tt
+  intrinsic_is_shared Mir.with_addr [ ptr _, _ ] _ = after _ _ _ λ _. is_still _ tt
+  intrinsic_is_shared Mir.expose_provenance [ ptr _ ] _ = is_still _ (refl, tt)
+  intrinsic_is_shared Mir.with_exposed_provenance [ _ ] _ = after _ _ _ λ _. is_still _ (refl, tt)
+  intrinsic_is_shared Mir.map_pages [ _ ] _ = after _ _ _ λ _. is_still _ (refl, tt)
+  intrinsic_is_shared Mir.unmap_pages [ ptr _, _ ] _ = after _ _ _ λ _. is_still _ (refl, tt)
+  intrinsic_is_shared Mir.remap_pages [ ptr _, old, _ ] _ =
+      after (as_usize context old) _ _ λ _. after _ _ _ λ _. is_still _ (refl, tt)
+  intrinsic_is_shared (Mir.atomic_load _ _) [ ptr _ ] _ = after _ _ _ λ _. is_still _ (refl, tt)
+  intrinsic_is_shared (Mir.atomic_store _ ty) [ ptr _, value ] _ =
+      stays_bind _ _ _ _ (atomic_laid_out ty) λ layout stores.
+        stays_bind _ _ _ _ (encoded layout 0 value stores) λ _ valid. is_still _ (refl, valid)
+  intrinsic_is_shared (Mir.swap _ ty) [ ptr _, value ] _ =
+      stays_bind _ _ _ _ (atomic_laid_out ty) λ layout stores.
+        stays_bind _ _ _ _ (encoded layout 0 value stores) λ _ valid. is_still _ (refl, valid)
+  intrinsic_is_shared (Mir.compare_exchange _ ty) [ ptr _, expected, value ] _ =
+      stays_bind _ _ _ _ (atomic_laid_out ty) λ layout stores.
+        after
+          (bind (layout.encode 0 expected)
+            (read_number context.declarations.target.endianness layout.size))
+          _ _
+          λ _.
+            stays_bind _ _ _ _ (encoded layout 0 value stores) λ _ valid. is_still _ (refl, valid)
+  intrinsic_is_shared (Mir.fetch operator order ty) [ ptr pointer, value ] _ =
+      updates operator order ty pointer value
+  intrinsic_is_shared Mir.fence [] _ = is_still _ (refl, tt)
+  intrinsic_is_shared Mir.spawn _ never = absurd (false≢true (sym never))
+  intrinsic_is_shared Mir.wait [ ptr _, _ ] _ = after _ _ _ λ _. is_still _ (refl, tt)
+  intrinsic_is_shared Mir.wait [ ptr _, _, time ] _ =
+      after (as_number Mir.u64 time) _ _ λ _. after _ _ _ λ _. is_still _ (refl, tt)
+  intrinsic_is_shared Mir.wake [ ptr _ ] _ = is_still _ (refl, tt)
+  intrinsic_is_shared Mir.wake [ ptr _, _ ] _ = after _ _ _ λ _. is_still _ (refl, tt)
+  intrinsic_is_shared (Mir.system_call _) _ _ = is_still _ (refl, tt)
+  intrinsic_is_shared _ _ _ = was_none
+
+  a_byte : (own : IntTy) (n : ℕ)
+      → fits own (pos n) ≡ true
+      → let it = only_if (eqb_IntTy own Mir.u8) n in Stays (λ m. ltb m 256 ≡ true) it it
+  a_byte own n fitting = by_test _ refl
+    where
+      by_test : (test : Bool)
+          → eqb_IntTy own Mir.u8 ≡ test
+          → Stays (λ m. ltb m 256 ≡ true) (only_if test n) (only_if test n)
+      by_test false _ = was_none
+      by_test true same =
+          let below =
+            subst (λ it. fits it (pos n) ≡ true) (eq_of_eqb_IntTy own Mir.u8 same) fitting in
+          is_still n (grind_qf only below)
+
+  transfer_is_shared : (operation : BulkOp) (to : Pointer) (value : Value) (size : ℕ)
+      → Fits value
+      → let it = transfer_of operation to value size in Stays SharedTransfer it it
+  transfer_is_shared Mir.copy_bytes _ (ptr _) _ _ = is_still _ λ _ valid. is_still _ (refl, valid)
+  transfer_is_shared Mir.copy_nonoverlapping _ (ptr _) _ _ =
+      stays_cond _ _ _ _ _ (is_still _ λ _ valid. is_still _ (refl, valid)) was_none
+  transfer_is_shared Mir.fill_bytes _ (int own (pos n)) _ fitting =
+      stays_bind _ _ _ _ (a_byte own n fitting)
+        λ _ below. is_still _ (is_still _ (refl, λ _. below))
+  transfer_is_shared Mir.compare_bytes _ (ptr _) size _ =
+      is_still _
+        λ a _ _ _. after (read_number big_endian size a) _ _ λ _. after _ _ _ λ _. is_still _ tt
+  transfer_is_shared _ _ _ _ _ = was_none
+
+  abbrev pub SecondFits : List Value → Type 0
+  SecondFits (_ ∷ second ∷ _) = Fits second
+  SecondFits _ = Unit
+
+  pub bulk_is_shared : (operation : BulkOp) (operands : List Value)
+      → SecondFits operands
+      → let it = bulk_transfer context operation operands in Stays SharedTransfer it it
+  bulk_is_shared operation [ ptr first, other, size ] fitting =
+      after (as_usize context size) _ _ λ n. transfer_is_shared operation first other n fitting
+  bulk_is_shared _ _ _ = was_none
+
+  mod _ (old new : Locals) (more : (local : ℕ) → Stays Any (old local) (new local)) where
+    pub reads : (source : Operand) → Stays Any (read context old source) (read context new source)
+    reads (Mir.copy local) = more local
+    reads (Mir.constant _ _) = itself _
+
+    pub all_reads : (sources : List Operand)
+        → Stays Any (traverse (read context old) sources) (traverse (read context new) sources)
+    all_reads [] = itself _
+    all_reads (first ∷ rest) =
+        let later = all_reads rest in stays_bind _ _ _ _ (reads first) λ _ _. then_same _ _ _ later
+
+    typed_reads : (ty : Ty) (source : Operand)
+        → Stays Any (read_as context old ty source) (read_as context new ty source)
+    typed_reads _ source = then_same _ _ _ (reads source)
+
+    pub witnesses : (source : Operand)
+        → Stays Any
+            (bind (read context old source) as_witness)
+            (bind (read context new source) as_witness)
+    witnesses source = then_same _ _ _ (reads source)
+
+    pub generics : (source : GenericArg)
+        → Stays Any (read_generic context old source) (read_generic context new source)
+    generics (Mir.known _) = itself _
+    generics (Mir.from_table source) = witnesses source
+    generics (Mir.table_part source _) = then_same _ _ _ (witnesses source)
+
+    pub callees : (name : FunctionRef)
+        → Stays Any (read_callee context old name) (read_callee context new name)
+    callees (Mir.function _ _) = itself _
+    callees (Mir.method source _ _ _) = then_same _ _ _ (generics source)
+    callees (Mir.indirect source) = then_same _ _ _ (reads source)
+    callees (Mir.indirect_c source) = then_same _ _ _ (reads source)
+
+    pointees : (name : FunctionRef)
+        → Stays Any (read_pointee context old name) (read_pointee context new name)
+    pointees (Mir.indirect_c _) = was_none
+    pointees name = callees name
+
+    -- Either both tests agree, or the old one fails and what it guards faults.
+    abbrev pub Guards : {A : Type 0} (was is : Bool) → Option A → Type 0
+    Guards was is guarded = (was ≡ is) ⊎ ((was ≡ false) × (guarded ≡ none))
+
+    part_guards : (index : ℕ) (a b : Option Concrete)
+        → Stays Any a b
+        → let part = λ (it : Option Concrete). bind it λ witness.
+          part_of context.declarations context.declarations.limits.max_type_depth witness index in
+          let test = λ (it : Option Concrete).
+            not (is_some (part it))
+            && holds_of
+                (bind it (impl_of context.declarations))
+                λ impl. ltb index (length impl.parts) in
+          Guards (test a) (test b) (part a)
+    part_guards _ _ _ was_none = inr (refl, refl)
+    part_guards _ _ _ (is_still _ _) = inl refl
+
+    pub part_deep : (source : GenericArg)
+        → Guards
+            (part_too_deep context old source)
+            (part_too_deep context new source)
+            (read_generic context old source)
+    part_deep (Mir.table_part source index) = part_guards index _ _ (witnesses source)
+    part_deep _ = inl refl
+
+    method_guards :
+        (test : Concrete → Bool) (was is : Bool) (a b : Option Concrete) {A : Type 0}
+        (rest : Concrete → Option A)
+        → Stays Any a b
+        → Guards was is a
+        → Guards (was || holds_of a test) (is || holds_of b test) (bind a rest)
+    method_guards test _ _ _ _ _ (is_still a _) (inl same) = inl (ap (λ it. it || test a) same)
+    method_guards _ _ _ _ _ _ (is_still a _) (inr it) = absurd (none-ne-some a (sym it.1))
+    method_guards _ true _ _ _ _ was_none (inl same) = inl (grind_qf only same)
+    method_guards _ true _ _ _ _ was_none (inr it) = absurd (false≢true (sym it.0))
+    method_guards _ false _ _ _ _ was_none _ = inr (refl, refl)
+
+    pub callee_deep : (name : FunctionRef)
+        → Guards
+            (callee_too_deep context old name)
+            (callee_too_deep context new name)
+            (read_callee context old name)
+    callee_deep (Mir.method source _ _ _) =
+        method_guards _ _ _ _ _ _ (generics source) (part_deep source)
+    callee_deep _ = inl refl
+
+    unless_deep :
+        {A : Type 0} (was is : Bool) (guarded : Option A) (f : A → Option Action)
+        (new_action : Option Action)
+        → Guards was is guarded
+        → Stays Shared (bind guarded f) new_action
+        → Stays Shared (unless_too_deep was (bind guarded f)) (unless_too_deep is new_action)
+    unless_deep was _ guarded f action (inl same) it =
+        subst
+          (λ test.
+            Stays Shared (unless_too_deep was (bind guarded f)) (unless_too_deep test action))
+          same (stays_cond was _ _ _ _ (is_still _ (refl, tt)) it)
+    unless_deep _ is _ f action (inr (fails, faults)) _ =
+        coe 1 0
+          (i.
+            Stays Shared (unless_too_deep (fails i) (bind (faults i) f))
+              (unless_too_deep is action))
+          was_none
+
+    abbrev GoOn : (f g : Pointer → Concrete → Option Action) → Type 0
+    GoOn f g = (pointer : Pointer) (ty : Concrete) → Stays Shared (f pointer ty) (g pointer ty)
+
+    fields : (variant index : ℕ) (f g : Pointer → Concrete → Option Action)
+        → GoOn f g
+        → GoOn (with_field context old variant index f) (with_field context new variant index g)
+    fields variant index _ _ next pointer ty = with_layout_stays ty _ _ λ _ _.
+        after (shape_of context.declarations ty) _ _ λ shape.
+          after (bind (get_elem? shape.variants variant) λ own. get_elem? own index) _ _ λ field.
+            after (variants_of context.declarations ty) _ _ λ variants.
+              after (bind (get_elem? variants variant) λ types. get_elem? types index) _ _
+                (next (offset_by pointer field.offset))
+
+    places : (place : Place) (f g : Pointer → Concrete → Option Action)
+        → GoOn f g
+        → Stays Shared (with_place context old place f) (with_place context new place g)
+    places (Mir.deref source ty) _ _ next =
+        stays_bind _ _ _ _ (then_same _ _ as_pointer (reads source))
+          λ pointer _. after (concrete context ty) _ _ (next pointer)
+    places (Mir.field_of place variant index) f g next =
+        places place _ _ (fields variant index f g next)
+    places (Mir.further place source) _ _ next =
+        stays_bind _ _ _ _ (then_same _ _ (as_word context) (reads source)) λ count _.
+          places place _ _ λ pointer ty.
+            with_layout_stays ty _ _
+              λ layout _. next (moved_by context pointer (count *ℤ pos layout.size)) ty
+    places (Mir.unaligned place) f g next = places place f g next
+    places (Mir.element_of place source) f g next =
+        stays_bind _ _ _ _ (then_same _ _ (as_usize context) (reads source)) λ index _.
+          places place _ _ λ pointer. elim [
+            | array_of element count ↦ fields 0 index f g next pointer (array_of element count)
+            | simd_of lane count ↦ fields 0 index f g next pointer (simd_of lane count)
+            | _ ↦ was_none
+          ]
+
+    pub stores : (place : Place) (source : Operand) (nans : ℕ)
+        → Stays Shared
+            (store_action context old place source nans)
+            (store_action context new place source nans)
+    stores place source nans = places place _ _ λ _ ty. with_layout_stays ty _ _ λ layout it.
+        stays_bind _ _ _ _
+          (stays_bind _ _ _ _ (reads source) λ value _. encoded layout nans value it)
+          λ _ valid. is_still _ (refl, valid)
+
+    casts : (convert : Ty → Value → Option Value) (from to : Ty) (source : Operand)
+        → Stays Any
+            (cast_by context old convert from to source)
+            (cast_by context new convert from to source)
+    casts _ from _ source = then_same _ _ _ (typed_reads from source)
+
+    any_witnesses : (source : GenericArg)
+        → Stays Any (read_any context old source) (read_any context new source)
+    any_witnesses source = then_same _ _ _ (generics source)
+
+    further : {A B : Type 0} (was is : Bool) (guarded : Option A) (f : A → Option B)
+        → Guards was is guarded
+        → Guards was is (bind guarded f)
+    further _ _ _ _ (inl same) = inl same
+    further _ _ _ f (inr (fails, faults)) = inr (fails, ap (λ it. bind it f) faults)
+
+    sized : (source : GenericArg) (number : Layout → ℕ)
+        → Stays Shared
+            (unless_too_deep (part_too_deep context old source) (
+              bind
+                (bind (read_generic context old source) (layout_of context.declarations))
+                λ layout. gives (usize_value context (number layout))))
+            (unless_too_deep (part_too_deep context new source) (
+              bind
+                (bind (read_generic context new source) (layout_of context.declarations))
+                λ layout. gives (usize_value context (number layout))))
+    sized source _ =
+        unless_deep _ _ (bind (read_generic context old source) (layout_of context.declarations)) _
+          _ (further _ _ _ _ (part_deep source))
+          (stays_bind _ _ _ _ (then_same _ _ (layout_of context.declarations) (generics source))
+            λ _ _. is_still _ tt)
+
+    compared : (left right : GenericArg)
+        → Stays Shared
+            (evaluate context old (Mir.is_same left right))
+            (evaluate context new (Mir.is_same left right))
+    compared left right =
+        unless_deep _ _ (read_any context old left) _ _ (further _ _ _ _ (part_deep left)) (
+          stays_bind _ _ _ _ (any_witnesses left) λ _ _.
+            unless_deep _ _ (read_any context old right) _ _ (further _ _ _ _ (part_deep right))
+              (stays_bind _ _ _ _ (any_witnesses right) λ _ _. is_still _ tt))
+
+    pointee_deep : (name : FunctionRef)
+        → Guards
+            (callee_too_deep context old name)
+            (callee_too_deep context new name)
+            (read_pointee context old name)
+    pointee_deep (Mir.indirect_c _) = inl refl
+    pointee_deep name = callee_deep name
+
+    pub rvalues : (rvalue : Rvalue)
+        → spawns rvalue ≡ false
+        → Stays Shared (evaluate context old rvalue) (evaluate context new rvalue)
+    rvalues (Mir.operand source) _ = giving _ _ (reads source)
+    rvalues (Mir.unary operator ty source) _ =
+        stays_bind _ _ _ _ (then_same _ _ (unary_value operator) (typed_reads ty source))
+          λ value _. gives_in_is_shared (unary_mode operator) value
+    rvalues (Mir.binary operator ty left right) _ = stays_bind _ _ _ _ (typed_reads ty left) λ a _.
+        stays_bind _ _ _ _ (reads right)
+          λ b _. after (binary_value operator a b) _ _ (gives_in_is_shared (binary_mode operator))
+    rvalues (Mir.mul_add mode ty left right addend) _ =
+        stays_bind _ _ _ _ (typed_reads ty left) λ a _. stays_bind _ _ _ _ (reads right) λ b _.
+          stays_bind _ _ _ _ (reads addend)
+            λ c _. after (mul_add_value mode a b c) _ _ (gives_in_is_shared mode)
+    rvalues (Mir.cast from to source) _ = giving _ _ (casts _ from to source)
+    rvalues (Mir.truncating_cast from to source) _ = giving _ _ (casts _ from to source)
+    rvalues (Mir.saturating_cast from to source) _ = giving _ _ (casts _ from to source)
+    rvalues (Mir.bit_cast from to source) _ = giving _ _ (casts _ from to source)
+    rvalues (Mir.rounding_cast mode from to source) _ =
+        stays_bind _ _ _ _ (casts _ from to source) λ value _. gives_in_is_shared mode value
+    rvalues (Mir.choose_bits format source) _ =
+        stays_bind _ _ _ _ (typed_reads (Ty.maybe_nan format) source)
+          λ value _. gives_in_is_shared Mir.any_nan value
+    rvalues (Mir.construct ty _ sources) _ =
+        after (concrete context ty) _ _
+          λ _. stays_bind _ _ _ _ (all_reads sources) λ _ _. is_still _ tt
+    rvalues (Mir.extract source _ _) _ = stays_bind _ _ _ _ (reads source) (elim [
+      | aggregate _ _ _ ↦ λ _. stays_cond _ _ _ _ _ (after _ _ _ λ _. is_still _ tt) was_none
+      | _ ↦ λ _. was_none
+    ])
+    rvalues (Mir.variant_of source) _ =
+        stays_bind _ _ _ _ (reads source)
+          (elim [ aggregate _ _ _ ↦ λ _. is_still _ tt | _ ↦ λ _. was_none ])
+    rvalues (Mir.load place) _ =
+        places place _ _ λ _ ty. with_layout_stays ty _ _ λ _ _. is_still _ (refl, tt)
+    rvalues (Mir.address_of place) _ = places place _ _ λ _ _. is_still _ tt
+    rvalues (Mir.variant_at place) _ =
+        places place _ _
+          λ _ ty. with_layout_stays ty _ _ λ _ _. after _ _ _ λ _. is_still _ (refl, tt)
+    rvalues (Mir.size_of ty) _ =
+        after (concrete context ty) _ _ λ own. with_layout_stays own _ _ λ _ _. is_still _ tt
+    rvalues (Mir.align_of ty) _ =
+        after (concrete context ty) _ _ λ own. with_layout_stays own _ _ λ _ _. is_still _ tt
+    rvalues (Mir.size_from source) _ = sized source λ layout. layout.size
+    rvalues (Mir.align_from source) _ = sized source λ layout. layout.align
+    rvalues (Mir.const_value _) _ = after _ _ _ λ _. is_still _ tt
+    rvalues (Mir.is_same left right) _ = compared left right
+    rvalues (Mir.function_pointer name) _ =
+        unless_deep _ _ (read_pointee context old name) _ _ (pointee_deep name)
+          (stays_bind _ _ _ _ (pointees name) λ _ _. is_still _ tt)
+    rvalues (Mir.c_function_pointer _) _ = is_still _ tt
+    rvalues (Mir.table_pointer _) _ = after _ _ _ λ _. is_still _ tt
+    rvalues (Mir.static_pointer _) _ = is_still _ (refl, tt)
+    rvalues (Mir.thread_local_pointer id) _ =
+        after
+          (cond context.declarations.target.has_thread_locals
+            (context.declarations.thread_locals id) none)
+          _ _
+          λ item.
+            after
+              (instantiate context.declarations (record { parameter_count = 0; terms = item.terms })
+                [])
+              _ _
+              λ terms.
+                after (type_layout (record context { environment = terms }) item.type) _ _ λ layout.
+                  is_still
+                    (op (inl (on_world (find_thread_local id layout.size layout.align)))
+                      λ pointer. some (ptr pointer))
+                    (refl, tt)
+    rvalues (Mir.intrinsic name sources) alone =
+        stays_cond _ _ _ _ _
+          (stays_bind _ _ _ _ (all_reads sources)
+            λ operands _. intrinsic_is_shared name operands alone)
+          was_none

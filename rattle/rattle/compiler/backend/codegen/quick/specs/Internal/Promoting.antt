@@ -1,0 +1,442 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions of `promote.rt` find and build.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.flat.specs.Adding use Finds, Has, reached
+from Rattle.flat.specs.Cells use AreFloats, IsFew, Peeks, cells_of, layout_of
+from Rattle.flat.specs.Open use AreValues, Follows, IsEnd, IsOpen, KeepsHeader, count
+from Rattle.flat.specs.View use IsCounted, IsNumbered, number_of, program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, cells-Cells as Table, fold-Address as Address,
+    promote-Accesses as Accesses, promote-Promoter as Promoter
+from Rattle.flat_ir.specs.Program use
+    IsShaped, Program, SameHeader, is_jump_to, is_loop, is_valid, kind_at, mentions, nothing, op_at,
+    third
+from Rattle.flat_ir.types use Kind, Op, Room
+from Rattle.flat_rules.specs.Cells use Cells
+from Rattle.flat_rules.specs.Knowing use AreAvailable, IsAvailable, is_set_of
+from Rattle.flat_rules.specs.Rebuilt use
+    AreCells, Choice, HasWord, IsInCells, IsRebuilding, IsRebuilt, Matters, Plan, Resolves,
+    address_in, if_so, keeps_index, keeps_second, may_be_dropped, missing
+from Rattle.flat_stages.specs.Building use Begins, result_of, the_value_as
+from RattleLanguage.Options use only_if, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## What is chosen
+
+abbrev pub keeps_whole : Accesses → Bool
+keeps_whole it = not it.by_parts && (not it.is_peeked || it.is_loaded)
+
+abbrev pub table_of : List Accesses → List Room → (object : ℕ) → Option Table
+table_of accesses objects object = get_elem? accesses object >>= λ (it : Accesses).
+    get_elem? objects object >>= λ (room : Room). only_if (not (eqb it.first missing)) (record {
+      first = it.first;
+      size = room.size;
+      halved = it.halved;
+      are_vectors = keeps_whole it;
+    })
+
+-- `marks` are the values before the rebuild, and `b` is the builder then.
+abbrev pub choice_of : (marks : List ℕ) → List Accesses → Builder → Choice
+choice_of marks accesses b = record {
+  is_used = λ position. not (eqb (get_or marks position 0) 0);
+  is_read = λ variable. not (eqb (number_of b variable) missing);
+  cells = λ object. table_of accesses b.objects object >>= λ it. some (layout_of it);
+}
+
+-- A variable that has a vector is accessed whole.
+abbrev pub Matches : Cells → (offset : ℕ) → Op → Type 0
+Matches cells offset op =
+    eqb (cells.width offset) 16 ≡ true → (op.width ≡ 16) × (offset % 16 ≡ 0) ⊎ Peeks op offset
+
+mod _ (old : Program) (choice : Choice) where
+  abbrev pub IsBuilt : (position : ℕ) → Type 0
+  IsBuilt position = (choice.is_used position ≡ true) × (0 < position)
+
+  pub record IsChoice (accesses : List Accesses) (last_sets : List ℕ) : Type 0 where
+    pub are_cells : AreCells old choice
+    pub all_objects : length accesses ≡ length old.objects
+    pub are_few :
+        (object : ℕ) (it : Table) → table_of accesses old.objects object ≡ some it → IsFew it
+    pub dropped : (position : ℕ)
+        → (0 < position) × (position < length old.ops)
+        → choice.is_used position ≡ false
+        → (may_be_dropped (kind_at old position) ≡ true)
+          ⊎ ((kind_at old position ≡ Kind.Set) × (choice.is_read (op_at old position).c ≡ false))
+          ⊎ (kind_at old position ≡ Kind.Frame)
+    pub operands : (position : ℕ)
+        → IsBuilt position
+        → let op = op_at old position in
+          (Matters old choice op.a
+            ⊎ (((op.kind ≡ Kind.Load) ⊎ (op.kind ≡ Kind.Store))
+                × (cells : Cells) × (offset : ℕ) × IsInCells old choice op cells offset
+                × Matches cells offset op))
+          × Matters old choice op.b
+          × Matters old choice (third op)
+    pub variables : (position : ℕ)
+        → IsBuilt position
+        → (kind_at old position ≡ Kind.Get) ⊎ (kind_at old position ≡ Kind.Set)
+        → choice.is_read (op_at old position).c ≡ true
+    pub frames : (position : ℕ) (it : Accesses)
+        → IsBuilt position × (kind_at old position ≡ Kind.Frame)
+        → get_elem? accesses (op_at old position).c ≡ some it
+        → it.is_used ≡ true
+    pub last : (position : ℕ)
+        → IsBuilt position × (kind_at old position ≡ Kind.Set)
+        → position ≤ get_or last_sets (op_at old position).c 0
+
+-- The labels that the program names, and the variables of its promoted objects.
+pub record HasNames (old : Program) (accesses : List Accesses) (b : Builder) : Type 0 where
+  pub labels : (position label : ℕ)
+      → (is_loop label (op_at old position) ≡ true) ⊎ (is_jump_to label (op_at old position) ≡ true)
+      → label < length b.targets
+  pub cells : (object : ℕ) (it : Table)
+      → table_of accesses old.objects object ≡ some it
+      → (cells_of it).end ≤ length b.variables
+  pub vectors : (object : ℕ) (it : Table)
+      → table_of accesses old.objects object ≡ some it
+      → it.are_vectors ≡ true
+      → AreFloats b it
+
+-- After `mark` and `choose`. The builder has only gained variables.
+pub record IsChosen (p : Promoter) (old new : Builder) : Type 0 where
+  pub keeps : new ≡ record old { variables = new.variables }
+  pub floats : (variable : ℕ)
+      → variable < length old.variables
+      → (program_of new).is_float variable ≡ (program_of old).is_float variable
+  pub same_numbers : (variable : ℕ) → number_of new variable ≡ number_of old variable
+  pub any : get_elem? p.values 0 ≡ some 0
+  pub names : HasNames (program_of old) p.accesses new
+  pub is_choice :
+      IsChoice (program_of old) (choice_of p.values p.accesses old) p.accesses p.last_sets
+
+abbrev pub Chooses : Promoter → (old new : Builder) (promotes : Bool) → Type 0
+Chooses p old new promotes =
+    (new ≡ record old { variables = new.variables })
+    × (promotes ≡ false → new ≡ old)
+    × (IsShaped (program_of old) × IsCounted old → IsChosen p old new × IsNumbered new)
+
+abbrev pub IsTable : Promoter → Builder → (object : ℕ) → Table → Type 0
+IsTable p b object it =
+    table_of p.accesses b.objects object ≡ only_if (not (eqb it.first missing)) it
+
+-- ## Parts of an operation
+
+abbrev pub AreThere : (values : List ℕ) → Op → Type 0
+AreThere values op =
+    ¬ (get_or values op.a 0 ≡ missing)
+    × ¬ (get_or values op.b 0 ≡ missing)
+    × ¬ (get_or values (third op) 0 ≡ missing)
+
+-- What is made on every way to the position has been built.
+abbrev pub AreBuilt : Program → (values : List ℕ) (position : ℕ) → Type 0
+AreBuilt old values position =
+    (index : ℕ)
+    → IsAvailable old index position
+    → (index < position) × (HasWord old index → ¬ (get_or values index 0 ≡ missing))
+
+abbrev pub ChangesOnly : (old new : List ℕ) (position : ℕ) → Type 0
+ChangesOnly old new position =
+    (index : ℕ) → ¬ (index ≡ position) → get_or new index 0 ≡ get_or old index 0
+
+abbrev pub IsAccess : Op → Type 0
+IsAccess op = (op.kind ≡ Kind.Load) ⊎ (op.kind ≡ Kind.Store)
+
+abbrev pub IsStatic : Op → Type 0
+IsStatic op = (op.kind ≡ Kind.Constant) ⊎ (op.kind ≡ Kind.Frame)
+
+abbrev pub IsPromotedFrame : Promoter → Op → Type 0
+IsPromotedFrame p frame =
+    (frame.kind ≡ Kind.Frame)
+    × (it : Accesses) × (get_elem? p.accesses frame.c ≡ some it)
+    × ¬ (it.first ≡ missing)
+
+abbrev pub IsLoose : Promoter → Op → Type 0
+IsLoose p frame =
+    frame.kind ≡ Kind.Frame
+    → (it : Accesses) → get_elem? p.accesses frame.c ≡ some it
+    → it.first ≡ missing
+
+abbrev pub IsFramed : Promoter → (op frame : Op) → Type 0
+IsFramed p op frame = (frame ≡ get_or p.source op.a nothing) × IsPromotedFrame p frame
+
+abbrev pub is_folded : Kind → Bool
+is_folded Kind.Alu = true
+is_folded Kind.Multiply = true
+is_folded Kind.Shift = true
+is_folded Kind.Divide = true
+is_folded Kind.Extend = true
+is_folded Kind.Insert = true
+is_folded Kind.Compare = true
+is_folded Kind.ToFloat = true
+is_folded Kind.FromFloat = true
+is_folded _ = false
+
+mod _ (old new : Builder) (op : Op) (x y : ℕ) where
+  abbrev pub Locates : Address → Type 0
+  Locates result =
+      Has old x × Has old y
+      → (op.x ≤ 3) × (op.b ≡ 0 → y ≡ 0)
+      → Finds old new (reached result)
+          (if_so (keeps_index op y) (result_of (address_in (record op { a = x; b = y }))))
+        × Has new result.base
+        × Has new result.index
+
+  abbrev pub Recomputes : (result : ℕ) → Type 0
+  Recomputes result =
+      Has old x × Has old y
+      → (is_folded op.kind ≡ true) × (is_valid op ≡ true) × (op.b ≡ 0 → y ≡ 0)
+      → Finds old new (the_value_as (elim op.kind [ Kind.ToFloat ↦ true | _ ↦ false ]) result)
+          (if_so (keeps_second op y) (result_of (record op { a = x; b = y })))
+        × Has new result
+
+  abbrev pub Narrows : (result : ℕ) → Type 0
+  Narrows result =
+      Has old x × Has old y
+      → Finds old new (result_of (record op { kind = Kind.Compare; a = result; b = y }))
+          (result_of (record op { kind = Kind.Compare; a = x; b = y }))
+        × Has new result
+
+-- ## One operation
+
+abbrev pub is_binder : Op → Bool
+is_binder op = elim op.kind [ Kind.Label ↦ true | Kind.Loop ↦ true | _ ↦ false ]
+
+pub record Job : Type 0 where
+  pub old : Program
+  pub choice : Choice
+  pub accesses : List Accesses
+  pub last_sets : List ℕ
+  pub is_shaped : IsShaped old
+  pub are_available : AreAvailable old
+  pub is_choice : IsChoice old choice accesses last_sets
+  pub cells : (object : ℕ)
+      → choice.cells object ≡ (table_of accesses old.objects object >>= λ it. some (layout_of it))
+
+mod _ (job : Job) where
+  pub record IsDoing (p : Promoter) (b : Builder) : Type 0 where
+    pub source : p.source ≡ job.old.ops
+    pub accesses : p.accesses ≡ job.accesses
+    pub last_sets : p.last_sets ≡ job.last_sets
+    pub objects : b.objects ≡ job.old.objects
+    pub symbols : b.symbols ≡ job.old.symbols
+    pub parameters : b.stack_parameters ≡ job.old.stack_parameters
+    pub names : HasNames job.old job.accesses b
+    pub floats : (variable : ℕ)
+        → job.choice.is_read variable ≡ true
+        → (variable < length b.variables)
+          × ((program_of b).is_float variable ≡ job.old.is_float variable)
+
+  -- The builder goes on to finish this program from this position of the old one.
+  pub record IsEnding (b : Builder) (position : ℕ) (whole : Program) : Type 0 where
+    pub is_end : IsEnd b whole
+    pub is_longer : count b ≤ length whole.ops
+    pub sets_come_later : (at variable : ℕ)
+        → count b ≤ at
+        → is_set_of variable (op_at whole at) ≡ true
+        → job.choice.is_read variable ≡ true
+        → position ≤ get_or job.last_sets variable 0
+
+  abbrev pub IsStandIn : Builder → (index value : ℕ) → Type 0
+  IsStandIn b index value = (get_elem? b.ops value ≡ some (op_at job.old index)) × (0 < value)
+
+  abbrev pub IsLeftOut : (object : ℕ) → Type 0
+  IsLeftOut object = (mentions job.old object ≡ false) ⊎ ¬ (job.choice.cells object ≡ none)
+
+  abbrev pub MentionsLess : Builder → Type 0
+  MentionsLess b = (object : ℕ) → IsLeftOut object → mentions (program_of b) object ≡ false
+
+  mod _ (values : List ℕ) (old new : Builder) (position result : ℕ) where
+    abbrev op : Op
+    op = op_at job.old position
+
+    -- The plan has what this step saw and did.
+    pub record IsSeen (plan : Plan) : Type 0 where
+      pub earlier : (index : ℕ) → index < position → plan.value index ≡ get_or values index 0
+      pub value : plan.value position ≡ result
+      pub from : plan.place position ≡ count old
+      pub to : plan.place (suc position) ≡ count new
+      pub goes_on : plan.is_reached (suc position) ≡ new.is_reached
+
+    abbrev pub HasJumped : Type 0
+    HasJumped =
+        (count old < count new) × (is_jump_to op.c (op_at (program_of new) (count new - 1)) ≡ true)
+
+    pub record IsAgain : Type 0 where
+      pub header : KeepsHeader old new
+      pub follows : Follows old new
+      pub are_values : AreValues old → AreValues new
+      pub more : List Op
+      pub pushes : new.ops ≡ old.ops ++ more
+      pub mentions_less : MentionsLess old → MentionsLess new
+      -- Only a loop starts a loop.
+      pub lands : (at : ℕ)
+          → count old ≤ at
+          → is_binder (op_at (program_of new) at) ≡ true
+          → (at ≡ count old)
+            × (count new ≡ suc at)
+            × (new.is_reached ≡ true)
+            × (kind_at (program_of new) at ≡ op.kind)
+            × ((op_at (program_of new) at).c ≡ op.c)
+      -- Only a jump adds a jump.
+      pub leaps : (at label : ℕ)
+          → count old ≤ at
+          → is_jump_to label (op_at (program_of new) at) ≡ true
+          → is_jump_to label op ≡ true
+      pub has : Matters job.old job.choice position → HasWord job.old position → Has new result
+      pub is_same :
+          Matters job.old job.choice position
+          → (op.kind ≡ Kind.Constant) ⊎ (op.kind ≡ Kind.Frame)
+          → (result ≡ count old) × (get_elem? new.ops result ≡ some op)
+      pub back : (whole : Program) → IsEnding new (suc position) whole → IsEnding old position whole
+      pub on : (whole : Program)
+          → IsEnding new (suc position) whole
+          → IsOpen old whole
+          → IsOpen new whole
+            × ((plan : Plan)
+                → IsSeen plan
+                → (HasJumped → Resolves job.old job.choice whole plan op.c (count new - 1))
+                → IsRebuilt job.old job.choice whole plan position)
+
+  -- Its operands have been built.
+  pub record IsDue (values : List ℕ) (b : Builder) (position : ℕ) : Type 0 where
+    pub is_inside : (0 < position) × (position < length job.old.ops)
+    pub is_built : (job.choice.is_used position ≡ true) ⊎ (kind_at job.old position ≡ Kind.Frame)
+    pub is_reached : b.is_reached ≡ true
+    pub are_values : AreValues b
+    pub any : get_elem? values 0 ≡ some 0
+    pub have : (index : ℕ)
+        → index < position
+        → Matters job.old job.choice index × HasWord job.old index
+        → ¬ (get_or values index 0 ≡ missing)
+        → Has b (get_or values index 0)
+    pub are_there : AreThere values (op_at job.old position)
+
+abbrev pub Again : Promoter → (old new : Builder) → Op → (position result : ℕ) → Type 0
+Again p old new op position result =
+    (job : Job)
+    → IsDoing job p old × (op ≡ op_at job.old position)
+    → IsDue job p.values old position
+    → ¬ (op.kind ≡ Kind.Label) × ¬ (op.kind ≡ Kind.EndLoop)
+    → IsAgain job p.values old new position result
+
+-- ## The rebuild
+
+mod _ (job : Job) (values marks : List ℕ) (b : Builder) (position : ℕ) where
+  pub record Trail : Type 0 where
+    pub place : ℕ → ℕ
+    pub is_reached : ℕ → Bool
+    pub has_jumped : ℕ → Bool
+
+  mod _ (trail : Trail) where
+    pub record Continues (plan : Plan) : Type 0 where
+      pub value : (index : ℕ) → index < position → plan.value index ≡ get_or values index 0
+      pub place : (index : ℕ) → index ≤ position → plan.place index ≡ trail.place index
+      pub is_reached :
+          (index : ℕ) → index ≤ position → plan.is_reached index ≡ trail.is_reached index
+
+    abbrev pub jump_of : (index : ℕ) → ℕ
+    jump_of index = trail.place (suc index) - 1
+
+    -- The jump was left out where its label was bound.
+    abbrev pub WasDropped : (index : ℕ) → Program → Type 0
+    WasDropped index whole =
+        (binder : ℕ) × (binder < position)
+        × (kind_at job.old binder ≡ Kind.Label)
+        × ((op_at job.old binder).c ≡ (op_at job.old index).c)
+        × (trail.is_reached (suc binder) ≡ true)
+        × (kind_at whole (jump_of index) ≡ Kind.Nothing)
+        × ((trail.place (suc binder) ≡ suc (jump_of index))
+            ⊎ ((trail.place (suc binder) ≡ suc (suc (jump_of index)))
+                × (kind_at whole (suc (jump_of index)) ≡ Kind.Label)))
+
+    pub record IsUnderWay : Type 0 where
+      pub starts : (trail.place 0 ≡ 0) × (trail.is_reached 0 ≡ true) × (get_elem? values 0 ≡ some 0)
+      pub is_here : (trail.place position ≡ count b) × (trail.is_reached position ≡ b.is_reached)
+      pub in_order : (index later : ℕ)
+          → index ≤ later
+          → later ≤ position
+          → trail.place index ≤ trail.place later
+      pub unseen : (index : ℕ) → position ≤ index → get_or values index 0 ≡ get_or marks index 0
+      pub are_values : AreValues b
+      pub mentions_less : MentionsLess job b
+      pub have : (index : ℕ)
+          → index < position
+          → Matters job.old job.choice index × HasWord job.old index
+          → ¬ (get_or values index 0 ≡ missing)
+          → Has b (get_or values index 0)
+            × ((whole : Program)
+                → IsShaped whole × Begins (program_of b) whole
+                → get_or values index 0 < trail.place (suc index))
+      pub statics : (index : ℕ)
+          → (0 < index) × (index < position)
+          → Matters job.old job.choice index × ¬ (get_or values index 0 ≡ missing)
+          → (kind_at job.old index ≡ Kind.Constant) ⊎ (kind_at job.old index ≡ Kind.Frame)
+          → IsStandIn job b index (get_or values index 0)
+      pub landings : (at : ℕ)
+          → is_binder (op_at (program_of b) at) ≡ true
+          → (index : ℕ) × (index < position)
+            × (trail.place index ≡ at)
+            × (trail.place (suc index) ≡ suc at)
+            × (trail.is_reached (suc index) ≡ true)
+            × (kind_at job.old index ≡ kind_at (program_of b) at)
+            × ((op_at job.old index).c ≡ (op_at (program_of b) at).c)
+      pub jumps : (index : ℕ)
+          → index < position
+          → trail.has_jumped index ≡ true
+          → (is_jump_to (op_at job.old index).c (op_at (program_of b) (jump_of index)) ≡ true)
+            ⊎ ((whole : Program) → IsEnding job b position whole → WasDropped index whole)
+      pub built : (whole : Program)
+          → IsEnding job b position whole
+          → IsOpen b whole
+            × ((plan : Plan)
+                → Continues plan
+                → (index : ℕ) → index < position
+                → trail.is_reached index ≡ true
+                → (trail.has_jumped index ≡ true
+                    → Resolves job.old job.choice whole plan
+                        (op_at job.old index).c
+                        (jump_of index))
+                → IsRebuilt job.old job.choice whole plan index)
+
+abbrev pub IsRebuiltBelow : Job → (marks : List ℕ) → Promoter → Builder → (position : ℕ) → Type 0
+IsRebuiltBelow job marks p b position =
+    IsDoing job p b
+    × (trail : Trail job p.values marks b position) × IsUnderWay job p.values marks b position trail
+
+abbrev pub Steps : (p q : Promoter) (old new : Builder) (position : ℕ) → Type 0
+Steps p q old new position =
+    (q.source ≡ p.source)
+    × ((job : Job) (marks : List ℕ)
+        → ((index : ℕ) → job.choice.is_used index ≡ not (eqb (get_or marks index 0) 0))
+        → (0 < position) × (position < length job.old.ops)
+        → (old.is_reached ≡ true → AreBuilt job.old p.values position)
+        → IsRebuiltBelow job marks p old position
+        → IsRebuiltBelow job marks q new (position + 1))
+
+pub record IsRound (old new : Program) : Type 0 where
+  pub choice : Choice
+  pub plan : Plan
+  pub is_rebuilding : IsRebuilding old choice new plan
+  pub header : SameHeader old new
+  pub is_shaped : IsShaped new
+  pub mentions_less : (object : ℕ) → mentions old object ≡ false → mentions new object ≡ false
+
+pub data AreRounds (first : Program) : Program → Type 0 where
+  no_round : IsShaped first → AreRounds first first
+  one_round_more :
+      {middle last : Program} → AreRounds first middle → IsRound middle last → AreRounds first last
+
+abbrev pub Rebuilds : Promoter → (old new : Builder) → Type 0
+Rebuilds p old new =
+    (before : Builder)
+    → IsShaped (program_of before) × AreAvailable (program_of before) × IsChosen p before old
+    → IsRound (program_of before) (program_of new) × IsCounted new × AreAvailable (program_of new)

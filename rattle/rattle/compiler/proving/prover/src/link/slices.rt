@@ -1,0 +1,355 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Links only as much of a large library as a program's other crates reach, from any of their items.
+//!
+//! A *sliced* crate's theorem file has its items one by one. The verdict takes those that the other
+//! crates need, which are its *slice*, and links and type checks them as if they were the whole crate. So
+//! its work grows with the slice. An item that is wrongly left out fails those checks.
+
+ghost { from Rattle.antt.specs.Project use libraries_of };
+ghost { from Rattle.prover.specs.Internal.Quoted use StaysDirect };
+
+use super::items::{COMMON_USES, Needs, code_name, of_logic, proof_name};
+use super::{
+    EXPORTS_OF_A_FUNCTION, SHARED_CHECKS, check_shared, code_module, has_ids, ids_in,
+    last_part_of_uses, table,
+};
+use crate::Theorem;
+use crate::instances::Added;
+use crate::layers::imports_of;
+use crate::layouts::typing::{header_lists, with_keys};
+use crate::select::among;
+use crate::verdict::staged::{by_refl, check_in_parts, list_type, with_parts_of};
+use antt::{Module, Project, Term};
+use base::{IdVec, ItemId};
+use codegen::Unit;
+use goals::{Library, linking};
+use quote::{cite, quote_id};
+use statements::{Named, apply_all, list};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Cuts each sliced crate down to what the other crates need.
+#[never_panics]
+pub fn cut_to_slices(theorems: &mut Vec<Theorem>) {
+    let reached = reached_in(theorems.as_slice());
+    for theorem in theorems.iter_mut() {
+        if theorem.is_sliced {
+            cut(theorem, &reached);
+        }
+    }
+}
+
+#[never_panics]
+fn reached_in(theorems: &[Theorem]) -> BTreeSet<ItemId> {
+    let (mut pending, mut edges) = (Vec::new(), BTreeMap::new());
+    for theorem in theorems {
+        if theorem.is_sliced {
+            add_edges(theorem.items.as_slice(), &mut edges);
+            add_edges(theorem.headers.as_slice(), &mut edges);
+        } else {
+            pending.extend_from_slice(theorem.named.as_slice());
+            pending.extend(theorem.used.as_slice().iter().map(|it| it.0));
+        }
+    }
+
+    let mut reached = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if reached.insert(id)
+            && let Some(next) = edges.get(&id)
+        {
+            pending.extend_from_slice(next.as_slice());
+        }
+    }
+    reached
+}
+
+#[never_panics]
+fn add_edges(items: &[Needs], edges: &mut BTreeMap<ItemId, Vec<ItemId>>) {
+    for it in items {
+        let mut next = edges.remove(&it.id()).unwrap_or(Vec::new());
+        next.extend_from_slice(it.item().as_slice());
+        edges.insert(it.id(), next);
+    }
+}
+
+#[never_panics]
+fn cut(theorem: &mut Theorem, reached: &BTreeSet<ItemId>) {
+    let mir = Unit::new(
+        among(theorem.mir.functions(), reached),
+        among(theorem.mir.declarations(), reached),
+    );
+    let headers = among(theorem.headers.as_slice(), reached);
+    let (_, named) = header_lists(theorem.krate.as_str(), &mir, &headers);
+
+    theorem.items = IdVec::from_vec(among(theorem.items.as_slice(), reached));
+    let mut edges = BTreeMap::new();
+    add_edges(theorem.items.as_slice(), &mut edges);
+    let own = BTreeSet::from_iter(edges.keys().copied());
+    theorem.used = IdVec::from_vec(imports_of(&edges, &own));
+    theorem.leveled.ask_only_for(reached);
+    let mut steps = Vec::new();
+    for id in theorem.steps.as_slice() {
+        if reached.contains(id) {
+            steps.push(*id);
+        }
+    }
+    theorem.mir = mir;
+    theorem.headers = IdVec::from_vec(headers);
+    theorem.named = IdVec::from_vec(named);
+    theorem.steps = IdVec::from_vec(steps);
+}
+
+/// Adds the libraries that a whole crate's theorem step would have exported.
+#[never_panics]
+pub fn add_slices<level l>(
+    project: &mut Project,
+    theorems: &[Theorem],
+    added: &[Added],
+    stacked: &[(usize, &Theorem)],
+)
+    logic l
+    ensures { (StaysDirect {l}) (libraries_of project.old) (libraries_of project.new) }
+{
+    let mut so_far = Vec::new();
+    for (position, (theorem, more)) in theorems.iter().zip(added).enumerate() {
+        if theorem.is_sliced {
+            so_far.push((theorem, more));
+            add_code(project, theorem);
+            let below = slices_below(position, stacked);
+            let linked = slice_theorem(theorem, &below, &so_far);
+            project.add_module(Library::Link.path(theorem.krate.as_str()), linked);
+        }
+    }
+}
+
+/// Those that come earlier in both orders.
+#[never_panics]
+fn slices_below<'a>(position: usize, stacked: &[(usize, &'a Theorem)]) -> Vec<&'a Theorem> {
+    let mut below = Vec::new();
+    for (other, theorem) in stacked.iter().take_while(|it| it.0 != position) {
+        if theorem.is_sliced && *other < position {
+            below.push(*theorem);
+        }
+    }
+    below
+}
+
+/// The program's theorem is about this `code`, so it lists exactly the slice's MIR.
+#[never_panics]
+pub fn add_code<level l>(project: &mut Project, slice: &Theorem)
+    logic l
+    ensures { (StaysDirect {l}) (libraries_of project.old) (libraries_of project.new) }
+{
+    let krate = slice.krate.as_str();
+    let (mut items, mut code, mut by_id) = (Vec::new(), Vec::new(), Vec::new());
+    for it in slice.items.as_slice() {
+        let item = || Library::Items.cite(krate, &code_name(it));
+        items.push(item());
+        code.push(Term::project(item(), "code"));
+        by_id.push((it.id(), item()));
+    }
+
+    let generated = code_module(
+        cite("RattleGuarantees", "Crates", "all_code").apply(list(code)),
+        of_logic("headers_of").apply(list(items)),
+        with_keys(
+            table_of(by_id, "defined_by"),
+            &slice.mir,
+            slice.headers.as_slice(),
+        ),
+    );
+    project.add_module(Library::Slice.path(krate), generated);
+}
+
+/// A table whose list for each id is `function` of the items with that id.
+#[never_panics]
+fn table_of(items: Vec<(ItemId, Term)>, function: &str) -> Term {
+    let mut by_id = BTreeMap::new();
+    for (id, item) in items {
+        let others = by_id.remove(&id).unwrap_or(quote::nil());
+        by_id.insert(id, quote::cons(item, others));
+    }
+
+    let mut lists = Vec::new();
+    for (id, all) in by_id {
+        lists.push((id, of_logic(function).apply(all)));
+    }
+    table(lists)
+}
+
+#[never_panics]
+fn proofs_in(slice: &Theorem) -> Vec<(ItemId, Term)> {
+    let mut proofs = Vec::new();
+    for it in slice.items.as_slice() {
+        if let Some(name) = proof_name(it) {
+            proofs.push((it.id(), Library::Items.cite(slice.krate.as_str(), &name)));
+        }
+    }
+    proofs
+}
+
+#[never_panics]
+fn list_proofs(slices: &[&Theorem]) -> Term {
+    let mut items = Vec::new();
+    for slice in slices {
+        for (_, item) in proofs_in(*slice) {
+            items.push(item);
+        }
+    }
+    list(items)
+}
+
+#[never_panics]
+fn with_parts(all: &[(&Theorem, &Added)], mut body: Term) -> Term {
+    for (theorem, added) in all.iter().rev() {
+        body = with_parts_of(*theorem, *added, body);
+    }
+    body
+}
+
+/// It imports all that the slices below it export, so it can't depend on a crate that isn't sliced. `all`
+/// has those slices and this one.
+#[never_panics]
+fn slice_theorem(slice: &Theorem, below: &[&Theorem], all: &[(&Theorem, &Added)]) -> Module {
+    let (krate, mut generated) = (slice.krate.as_str(), statements::module_for_any_target());
+    let own = |name: &str| Library::Link.cite(krate, name);
+    let of_items = |function: &str| of_logic(function).apply(own("items"));
+
+    let ty = || list_type(of_logic("ItemProof"));
+    generated.define("items", ty(), with_parts(all, list_proofs(&[slice])), None);
+    generated.define("below", ty(), with_parts(all, list_proofs(below)), None);
+
+    let imports = linking("joined").apply(list(vec![
+        Library::Items.cite(krate, COMMON_USES),
+        of_items("asked_by"),
+        of_logic("exported_by").apply(own("below")),
+    ]));
+    generated.define("imports", linking("Uses"), imports, None);
+
+    let exports = with_parts(all, table_of(proofs_in(slice), "exported_by"));
+    let of_uses = quote::cite("RattleGenerated", "Tables", "Table").apply(linking("Use"));
+    generated.define("export_table", of_uses, exports, None);
+
+    let contents = linking("contents_of")
+        .apply(Library::Slice.cite(krate, "code"))
+        .apply(of_items("statics_of"))
+        .apply(of_items("type_rules_of"))
+        .apply(of_items("provided_by"));
+    generated.define("contents", linking("Contents"), contents, None);
+
+    let sorted = list(
+        ids_in(&slice.mir)
+            .into_iter()
+            .map(|id| quote_id(id))
+            .collect(),
+    );
+    let ids = goals::instances("ids_with")
+        .apply(of_items("meanings_of"))
+        .apply(sorted);
+    generated.define("ids", list_type(linking("ℕ")), ids, None);
+    by_refl(
+        &mut generated,
+        "has_ids",
+        has_ids(&Library::Link.path(krate)),
+    );
+
+    let statement = |head: &str| {
+        apply_all(
+            linking(head),
+            vec![
+                own("contents"),
+                own("imports"),
+                quote::cite("RattleGenerated", "Tables", "entries").apply(own("export_table")),
+            ],
+        )
+    };
+    let last = last_part_of_uses(count_uses(slice));
+    let in_parts = |head: &str| {
+        statement(head)
+            .apply(of_items("proofs_of"))
+            .apply(Library::Items.cite(krate, COMMON_USES))
+    };
+    check_shared(&mut generated, in_parts("SharedChecks"));
+
+    let mut parts = Vec::new();
+    for index in 0..=last {
+        let part = in_parts("PartChecks").apply(Term::Number(last));
+        parts.push(part.apply(Term::Number(index)));
+    }
+    let parts = check_in_parts(&mut generated, &Library::Link.path(krate), parts, None);
+
+    let mut declared = BTreeSet::new();
+    for it in slice.items.as_slice() {
+        let sort = it.name().as_str();
+        if sort == "function" {
+            declared.insert(it.id());
+        } else if let Some(hex) = sort.strip_prefix("default-")
+            && let Some(bits) = parse_hex_u64(hex)
+        {
+            declared.insert(ItemId::from_bits(bits));
+        }
+    }
+    let step_ids: Vec<Term> = slice
+        .steps
+        .as_slice()
+        .iter()
+        .map(|id| quote_id(*id))
+        .collect();
+    let declared_ids: Vec<Term> = declared.into_iter().map(|id| quote_id(id)).collect();
+    let summary = Named::new()
+        .with("steps", list(step_ids))
+        .with("declared", list(declared_ids))
+        .into_record();
+    generated.define("step_summary", linking("StepSummary"), summary, None);
+    by_refl(
+        &mut generated,
+        "has_steps",
+        linking("HasStepSummary")
+            .apply(of_items("proofs_of"))
+            .apply(own("step_summary")),
+    );
+
+    let checks = in_parts("checks_in_parts")
+        .apply(Term::Number(last))
+        .apply(own(SHARED_CHECKS))
+        .apply(parts);
+    let proof = statement("crate_with_steps")
+        .apply(of_items("proofs_of"))
+        .apply(own("step_summary"))
+        .apply(checks)
+        .apply(own("has_steps"));
+    generated.define_opaque(
+        "theorem",
+        statement("CrateWithSteps").apply(own("step_summary")),
+        proof,
+        None,
+    );
+    generated
+}
+
+#[never_panics]
+fn count_uses(slice: &Theorem) -> usize {
+    let mut count: usize = 0;
+    for it in slice.items.as_slice() {
+        let needed = it.item().as_slice().len();
+        count = count.saturating_add(needed.saturating_add(EXPORTS_OF_A_FUNCTION));
+    }
+    count
+}
+
+#[never_panics]
+fn parse_hex_u64(hex: &str) -> Option<u64> {
+    let mut value: u64 = 0;
+    for b in hex.as_bytes() {
+        let digit = match *b {
+            b'0'..=b'9' => (*b - b'0') as u64,
+            b'a'..=b'f' => (*b - b'a' + 10) as u64,
+            b'A'..=b'F' => (*b - b'A' + 10) as u64,
+            _ => return None,
+        };
+        value = value.wrapping_mul(16).wrapping_add(digit);
+    }
+    Some(value)
+}

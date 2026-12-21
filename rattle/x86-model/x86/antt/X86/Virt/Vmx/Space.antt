@@ -1,0 +1,148 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The address space that a VMCS describes, and what an exit reports of it.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Vmx.{Vmcs, VmcsFields}
+use X86.Init.{
+  Bool, Option, [], divNat, eqNat, false, none, some, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌,
+  ◌&&&◌, ◌&&◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Guest.GuestWalk.{Paging-holdsPdptes}
+use X86.Machine.Guest.NestedEntry.{GuestAccessKind-isTable}
+use X86.Machine.PageEntry
+use X86.Machine.Walk.{writeBackType}
+use X86.Msr.Masks.{disturb, everyBit}
+use X86.Msr.VmxSupport.{
+  EptCapability-advancedReports, EptCapability-executeOnly, EptCapability-pages1g,
+  EptCapability-pages2m,
+}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, anyBits, anyBool, anyOf, pure, regs, shows, usually, ◌>>=◌}
+use X86.State.GuestSpace.{ApicPage, EptControls, GuestSpace, NestedPaging}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{
+  Access-isFetch, Access-isShadow, Access-stores, GuestAccessKind, NestedFault, NestedFaultCause,
+  eqGuestAccessKind, eqNestedFaultCause,
+}
+use X86.State.Vmcs
+use X86.State.Vmcs.{
+  EptPointer, EptPointer-checksShadowStacks, EptPointer-levels, EptPointer-memoryType,
+  EptPointer-setsFlags,
+}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.Std.List
+use X86.Virt.Space.{Regs-hostPaging, logRoom}
+
+-- `supported` is IA32_VMX_EPT_VPID_CAP. SDM 3C 27.6.11, 3D A.10.
+unfoldable pub Vmcs-space : (v : Vmcs) (host : Regs) (supported : Bits 64) → GuestSpace
+Vmcs-space v host supported =
+    let pointer : EptPointer = Vmcs.get v Vmcs.eptPointer in
+    let controls : EptControls = record {
+      fiveLevels = EptPointer-levels pointer == 5;
+      accessedDirty = EptPointer-setsFlags pointer;
+      shadowStacks = EptPointer-checksShadowStacks pointer;
+      writeBack = EptPointer-memoryType pointer == Bits.toNat writeBackType;
+      modeBased = Vmcs-has v VmxControl.modeBasedExecute;
+      pagingWrite = Vmcs-has v VmxControl.pagingWrite;
+      executeOnly = Bits.bit supported EptCapability-executeOnly;
+      pages2m = Bits.bit supported EptCapability-pages2m;
+      pages1g = Bits.bit supported EptCapability-pages1g;
+    } in
+    record {
+      asid =
+          if Vmcs-has v VmxControl.enableVpid then Bits.zext 32 (Vmcs.get v Vmcs.vpid) else 0 # 32;
+      nested =
+          if Vmcs-has v VmxControl.ept
+          then some (NestedPaging.ept (PageEntry.frame pointer 12) controls)
+          else none;
+      host = Regs-hostPaging host;
+      pdptes = List.map (Vmcs.get v) Vmcs.guestPdptes;
+      refused = none;
+      sharesMisses = false;
+      logRoom =
+          if Vmcs-has v VmxControl.pml then some (logRoom (Vmcs.get v Vmcs.pmlIndex)) else none;
+      apicPage =
+          if Vmcs-has v VmxControl.apicAccesses
+          then some (ApicPage.host (Bits.toNat (Vmcs.get v Vmcs.apicAccess) / pageBytes))
+          else none;
+    }
+
+-- A bit that a VMX exit leaves undefined, with its usual value.
+unfoldable pub Virt-usualBit : (b : Bool) → Sem Bool
+Virt-usualBit b = usually Choice.vmxReportsFree b
+
+-- What an exit saves. SDM 3C 30.3.4.
+unfoldable pub Virt-savedPdptes : Sem VmcsFields
+Virt-savedPdptes = do
+  let r = Regs-paging (← regs)
+  let loose = if (← shows Choice.vmxReportsFree) then everyBit else 0 # 64
+  let blur : Bits 64 → Sem (Bits 64) =
+      λ e. disturb (loose &&& (if Bits.bit e 0 then 0xE00 # 64 else ~~~ 1 # 64)) e
+  top ←
+      if Paging-holdsPdptes r
+      then Sem.mapM blur r.guest.pdptes
+      else Sem.mapM (λ _. anyBits 64) Vmcs.guestPdptes
+  pure (List.zip Vmcs.guestPdptes top)
+
+-- The linear address is reported unless there is none.
+unfoldable pub NestedFault-linear : (f : NestedFault) (address : Bits 64) → Option (Bits 64)
+NestedFault-linear f address =
+    if f.target.purpose == GuestAccessKind.direct || f.cause == NestedFaultCause.misconfigured
+    then none
+    else some address
+
+unfoldable pub NestedFault-pageBits : (advanced : Bool) → GuestAccessKind → Sem (Bits 3)
+NestedFault-pageBits advanced (GuestAccessKind.page user writable executable) =
+    if advanced
+    then pure (Bits.ofFlags 3 [ (0, user), (1, writable), (2, ! executable) ])
+    else anyBits 3
+NestedFault-pageBits advanced GuestAccessKind.largePage = anyBits 3
+NestedFault-pageBits advanced GuestAccessKind.table = anyBits 3
+NestedFault-pageBits advanced GuestAccessKind.direct = anyBits 3
+
+-- A write that reads its place first may also count as a read. SDM 3C 30.2.1.
+unfoldable pub NestedFault-alsoRead : (readsFirst : Option Bool) → Sem Bool
+NestedFault-alsoRead (some true) = Virt-usualBit true
+NestedFault-alsoRead (some false) = pure false
+NestedFault-alsoRead none = anyBool
+
+-- All but the bits that depend on the instruction. SDM 3C Table 30-7, Intel erratum EMR96.
+unfoldable pub NestedFault-qualification :
+    (f : NestedFault) (pointer : EptPointer) (supported : Bits 64) (modeBased : Bool)
+    (readsFirst : Option Bool)
+    → Sem (Bits 64)
+NestedFault-qualification f pointer supported modeBased readsFirst = do
+  let acc = f.target.access
+  let table = GuestAccessKind-isTable f.target.purpose
+  read ←
+      if ! Access-stores acc || (table && EptPointer-setsFlags pointer)
+      then pure (! Access-isFetch acc)
+      else NestedFault-alsoRead (if table then some true else readsFirst)
+  user ← if modeBased then pure f.user else Virt-usualBit f.user
+  let checked = EptPointer-checksShadowStacks pointer && f.cause == NestedFaultCause.permissions
+  shadow ← if checked then pure f.shadow else Virt-usualBit false
+  writable ← if Access-isFetch acc && f.shadow then anyOf true [ f.writable ] else pure f.writable
+  page ← NestedFault-pageBits (Bits.bit supported EptCapability-advancedReports) f.target.purpose
+  let known = f.target.purpose != GuestAccessKind.direct
+  pure (
+      Bits.splice
+        (Bits.ofFlags 64 [
+          (0, read),
+          (1, Access-stores acc),
+          (2, Access-isFetch acc),
+          (3, f.readable),
+          (4, writable),
+          (5, f.executable),
+          (6, user),
+          (7, known),
+          (8, known && ! table),
+          (13, Access-isShadow acc),
+          (14, shadow),
+        ])
+        9 page)

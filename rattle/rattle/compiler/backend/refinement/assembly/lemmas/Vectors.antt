@@ -1,0 +1,468 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each operation on vectors does on the backend's machine what it does on ours.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembler_theory.specs.Lemmas.Executes use is_below
+from Rattle.assembly_theory.specs.Lemmas.Blocks use low_block, signs-eq, two_blocks
+from Rattle.assembly_theory.specs.Lemmas.Floats use merge-eq, on_bits, on_bits-eq
+from Rattle.assembly_theory.specs.Lemmas.Lanes use
+    IsLanewise, four_both, four_low, integers-eq, joined-wraps, lane-long, lane-low, mapped-eq,
+    on_both_halves, on_low_half, per_half, permute-eq
+from Rattle.assembly_theory.specs.Lemmas.Numbers use
+    Fits, bits-eq, bytes-eq, extend-eq, is_less, shift-eq, to_w
+from Rattle.assembly_theory.specs.Lemmas.Scalars use sets
+from Rattle.assembly_theory.specs.Lemmas.States use
+    Ends, IsSound, Matches, address-eq, load_le-lt, seen, store_le-mod, stores
+use Rattle.assembly_theory.specs.Names as X
+from Rattle.assembly_theory.specs.Translation use
+    is_translated, on_whole, to_float_op, to_inst, to_lane, to_shift, to_whole, to_width, to_xm,
+    vector_op
+from Rattle.x64.specs.Bitwise use shift_val
+from Rattle.x64.specs.Exec use exec
+use Rattle.x64.specs.Floats
+from Rattle.x64.specs.Floats use arith
+from Rattle.x64.specs.Meaning use meaning
+from Rattle.x64.specs.Packed use grown, whole_val
+use Rattle.x64.specs.Places
+use Rattle.x64.specs.State as Backend
+from Rattle.x64.specs.Vectors use lane_of, longer
+from Rattle.x64_theory.specs.Lemmas.Floats use float_lane-lt, float_lane_is, fused-lt, fused_is
+from Rattle.x64_theory.specs.Lemmas.Packed use grown_law
+from Rattle.x64_theory.specs.Lemmas.Shuffles use
+    broadcast_law, extract_long_law, insert_long_law, lane_all, signs_law, vpermq_law
+use RattleAssembly.Floats as F
+from RattleAssembly.Forms use has_first_form, is_short, is_source, is_vector
+from RattleAssembly.Operands use
+    Address, Shift, Width, effective, shifted, sign_extended, size_of, width32, width64
+from RattleAssembly.Operations use clear_high_halves, step_of, vector
+from RattleAssembly.Proofs.Bits use with_bits-cong
+from RattleAssembly.Proofs.Lanes use joined-cong, joined-lt, lane-first, lane-lt
+from RattleAssembly.State use
+    Flags, Registers, Size, Step, bits, bytes, joined, lane, set_vector, size32, size64, size8
+use RattleAssembly.Vector as V
+from RattleIeee.Float use Format, binary32
+from RattleLemmas.Instructions use perform, read
+from RattleLemmas.Lanes use map_lanes
+from RattleLemmas.Memory use load_bytes, update
+from RattleLemmas.Processor use at as Core-at, get_whole, set_vec, set_whole
+from RattleLemmas.Widths use Width as Widths-Width, w128, w32, w64
+from RattleLemmas.Words use replace_low, sign_extend, truncate
+from native.Bool use eqb, ltb
+from native.Nat use mod-mod
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+cut_first : (size : Size) (a : ℕ) → truncate (to_w size) a ≡ lane size 0 a
+cut_first size a = rw (bits-eq size) (sym (lane-first size 0 a omega))
+
+cut_low : (size : Size) (a : ℕ) → truncate (to_w size) (a % 2 ^ 128) ≡ lane size 0 a
+cut_low size8 a = cut_first size8 _ ∙ lane-low size8 0 a omega
+cut_low size a = cut_first size _ ∙ lane-low size 0 a omega
+
+pub fills-lt : (size : Size) (length : V.Length) (f : ℕ → ℕ)
+    → joined size (V.lane_count length size) f < 2 ^ 512
+fills-lt size8 V.bits128 f = omega (joined-lt size8 16 f)
+fills-lt size V.bits128 f = omega (joined-lt size (per_half size) f)
+fills-lt size8 V.bits256 f = omega (joined-lt size8 32 f)
+fills-lt size V.bits256 f = omega (joined-lt size (32 / bytes size) f)
+fills-lt size8 V.bits512 f = joined-lt size8 64 f
+fills-lt size V.bits512 f = joined-lt size (64 / bytes size) f
+
+shifts-eq : (o : Shift) (size : Size) (n count a : ℕ)
+    → map_lanes n (to_w size) (λ it. shift_val (to_shift o) (to_w size) it count) a
+      ≡ joined size (n / bytes size) λ k. shifted o size (lane size k a) count
+shifts-eq o size n count a =
+    mapped-eq size size n _ a
+    ∙ joined-cong size _ _ _ λ k _. shift-eq o size _ count (lane-lt size k a)
+
+broadcast-eq : (size : Size) (raw n : ℕ)
+    → truncate (to_w size) raw ≡ lane size 0 n
+    → lane_all 32 (to_w size) raw ≡ joined size (32 / bytes size) λ _. lane size 0 n
+broadcast-eq size raw n same =
+    mapped-eq size size 32 (λ _. raw) 0
+    ∙ joined-wraps size _ _ _ λ _ _. rw (← same, bits-eq size, mod-mod)
+
+widen-eq : (is_signed : Bool) (from to : Size) (n : ℕ)
+    → bits from ≤ bits to
+    → grown 16 is_signed (to_w from) (to_w to) (n % 2 ^ 128)
+      ≡ joined to
+          (per_half from)
+          λ k. cond is_signed (sign_extended from to (lane from k n)) (lane from k n)
+widen-eq is_signed from to n grows =
+    grown_law 16 is_signed _ _ _ (rw (bits-eq from, bits-eq to) grows)
+    ∙ mapped-eq from to 16 _ _
+    ∙ joined-cong to _ _ _ λ k is_in. rw (lane-low from k n is_in) (one is_signed k)
+  where
+    one : (it : Bool) (k : ℕ)
+        → cond it (sign_extend (to_w from) (to_w to)) (λ x. x) (lane from k n)
+          ≡ cond it (sign_extended from to (lane from k n)) (lane from k n)
+    one true k = extend-eq from to _ grows (lane-lt from k n)
+    one false _ = refl
+
+mod _ (c : Backend.Core) (v : ℕ → ℕ) (f : Flags) (next : ℕ) (ok : IsSound c v f) where
+  abbrev s : Registers
+  s = seen c v f
+
+  abbrev Does : Option Backend.State → Step → Type 0
+  Does result step = Matches c.perm next result step c.mem
+
+  abbrev run : X.Op → Option Backend.State
+  run op = exec (X.Inst.Op X.Coding.Vex op) next c
+
+  abbrev Right : V.Vector → Type 0
+  Right it = Does (run (vector_op it)) (V.vector_step it s)
+
+  whole-eq : (n : ℕ) → is_vector n ≡ true → get_whole c n 32 ≡ v n % 2 ^ 256
+  whole-eq n is_valid = omega (ok.has_vectors n (omega (is_less is_valid)))
+
+  half-eq : (n : ℕ) → is_vector n ≡ true → c.vec n ≡ v n % 2 ^ 128
+  half-eq n is_valid = omega (whole-eq n is_valid, ok.halves n (omega (is_less is_valid)))
+
+  sets_both : (to lower upper b : ℕ)
+      → (lower + 2 ^ 128 * upper) % 2 ^ 512 ≡ b
+      → Ends next
+          (Core-at next (record c { vec = update c.vec to lower; high = update c.high to upper }))
+          (set_vector to b s)
+          c.mem
+  unfolding update
+  sets_both to _ _ _ same = record {
+    is_next = refl;
+    has_general = λ _. refl;
+    has_vectors = λ n is_valid.
+        by_cases (eqb n to) (λ is_it. rw is_it same)
+          λ is_other. rw is_other (ok.has_vectors n is_valid);
+    has_masks = ok.has_masks;
+    agrees = ok.agrees;
+    has_memory = refl;
+  }
+
+  sets_half : (to : ℕ) {a b : ℕ}
+      → a ≡ b
+      → b < 2 ^ 512
+      → Ends next (Core-at next (set_vec c to a)) (set_vector to b s) c.mem
+  sets_half to {a} {b} _first _second = sets_both to a 0 b omega
+
+  pub sets_whole : (to : ℕ) {a b : ℕ}
+      → a ≡ b
+      → b < 2 ^ 512
+      → Ends next (Core-at next (set_whole c to a)) (set_vector to b s) c.mem
+  sets_whole to {a} {b} _first _second = sets_both to (a % 2 ^ 128) (a / 2 ^ 128) b omega
+
+  fills_half : (to : ℕ) (size : Size) {a : ℕ} {lanes : ℕ → ℕ}
+      → a ≡ joined size (per_half size) lanes
+      → Ends next
+          (Core-at next (set_vec c to a))
+          (set_vector to (joined size (per_half size) lanes) s)
+          c.mem
+  fills_half to size {lanes} same = sets_half to same (fills-lt size V.bits128 lanes)
+
+  fills_whole : (to : ℕ) (size : Size) {a : ℕ} {lanes : ℕ → ℕ}
+      → a ≡ joined size (32 / bytes size) lanes
+      → Ends next
+          (Core-at next (set_whole c to a))
+          (set_vector to (joined size (32 / bytes size) lanes) s)
+          c.mem
+  fills_whole to size {lanes} same = sets_whole to same (fills-lt size V.bits256 lanes)
+
+  loaded-lt : (count : ℕ) (a : Address) → load_bytes c.mem count (effective a s) < 256 ^ count
+  loaded-lt count a = load_le-lt c.mem ok.are_bytes count (effective a s)
+
+  -- ## Operands
+
+  mod _ (result : Option Backend.State) (rest : ℕ → Step) where
+    fetching_half : (from : V.Source)
+        → is_source from ≡ true
+        → ((b : ℕ)
+            → read c (Places.xm_of w128 (to_xm from)) ≡ some (b % 2 ^ 128)
+            → Does result (rest b))
+        → Does result (V.fetch 16 from s rest)
+    fetching_half (V.vreg n) is_valid goes_on = goes_on _ (ap some (half-eq n is_valid))
+    fetching_half (V.vaddress a) is_valid goes_on = λ may.
+        goes_on _ (rw (address-eq c v f a is_valid, may.0) (ap some (omega (loaded-lt 16 a))))
+
+    fetching_whole : (from : V.Source)
+        → is_source from ≡ true
+        → ((b : ℕ) → read c (Places.ym (to_xm from)) ≡ some (b % 2 ^ 256) → Does result (rest b))
+        → Does result (V.fetch 32 from s rest)
+    fetching_whole (V.vreg n) is_valid goes_on = goes_on _ (ap some (whole-eq n is_valid))
+    fetching_whole (V.vaddress a) is_valid goes_on = λ may.
+        goes_on _ (rw (address-eq c v f a is_valid, may.0) (ap some (omega (loaded-lt 32 a))))
+
+    fetching_first : (size : Size) (from : V.Source)
+        → is_source from ≡ true
+        → ((raw b : ℕ)
+            → read c (Places.xm_of (to_w size) (to_xm from)) ≡ some raw
+            → truncate (to_w size) raw ≡ lane size 0 b
+            → Does result (rest b))
+        → Does result (V.fetch (bytes size) from s rest)
+    fetching_first size (V.vreg n) is_valid goes_on =
+        goes_on _ _ (ap some (half-eq n is_valid)) (cut_low size _)
+    fetching_first size (V.vaddress a) is_valid goes_on = λ may.
+        let n = load_bytes c.mem (bytes size) (effective a s) in
+        goes_on n n (rw (address-eq c v f a is_valid, bytes-eq size, may.0)) (cut_first size n)
+
+  lane_of-eq :
+      (w : Widths-Width) (from : V.Source) → lane_of w (to_lane from) ≡ Places.xm_of w (to_xm from)
+  lane_of-eq _ (V.vreg _) = refl
+  lane_of-eq _ (V.vaddress _) = refl
+
+  on_lanes :
+      (length : V.Length) (size : Size) (by : X.Whole) (one : ℕ → ℕ → ℕ) (to a : ℕ)
+      (from : V.Source) (rest : ℕ → Step)
+      → IsLanewise size (whole_val by) one
+      → is_short length && is_vector a && is_source from ≡ true
+      → ((b : ℕ) (result : Option Backend.State)
+          → Does result (
+              V.give_lanes to s size
+                (V.lane_count length size)
+                λ k. one (lane size k (v a)) (lane size k b))
+          → Does result (rest b))
+      → Does (run (on_whole length by to a from)) (V.fetch (V.byte_count length) from s rest)
+  unfolding exec meaning perform longer
+  on_lanes V.bits128 size by one to a from rest is_lanewise is_valid goes_on =
+      let result = run (on_whole V.bits128 by to a from) in
+      fetching_half result rest from (grind_qf only is_valid) λ b reads. goes_on b result (
+        rw (reads, half-eq a (grind_qf only is_valid))
+          (fills_half to size (on_low_half size (whole_val by) one is_lanewise (v a) b)))
+  on_lanes V.bits256 size by one to a from rest is_lanewise is_valid goes_on =
+      let result = run (on_whole V.bits256 by to a from) in
+      fetching_whole result rest from (grind_qf only is_valid) λ b reads. goes_on b result (
+        rw (reads, whole-eq a (grind_qf only is_valid))
+          (fills_whole to size (
+            on_both_halves size (whole_val by) one is_lanewise _ _
+            ∙ joined-cong size _ _ _
+                λ k is_in. rw (lane-long size k (v a) is_in, lane-long size k b is_in))))
+  on_lanes V.bits512 _ _ _ _ _ _ _ _ never _ = absurd (cc only never)
+
+  -- ## Floats
+
+  -- The first lane, as the backend computes it.
+  abbrev first_bits : F.OnFloats → Format → (old a b : ℕ) → ℕ
+  first_bits (F.fused _ _ _) format old a b = Floats.fused format a b old
+  first_bits o format _ a b = arith (to_float_op o) format a b
+
+  first_bits-eq : (w : Width) (o : F.OnFloats) (old a b : ℕ)
+      → Fits (size_of w) old
+      → Fits (size_of w) a
+      → Fits (size_of w) b
+      → (first_bits o (F.format_of w) old a b ≡ on_bits o (F.format_of w) old a b)
+        × Fits (size_of w) (first_bits o (F.format_of w) old a b)
+  first_bits-eq width32 (F.fused _ _ _) old a b x y z =
+      (fused_is binary32 a b old y z x, fused-lt binary32 a b old)
+  first_bits-eq w (F.fused _ _ _) old a b x y z =
+      (fused_is (F.format_of w) a b old y z x, fused-lt (F.format_of w) a b old)
+  first_bits-eq w _ _ a b _ y z =
+      (float_lane_is _ (F.format_of w) a b y z, float_lane-lt _ (F.format_of w) a b)
+
+  merges : (o : F.OnFloats) (w : Width) (to a b : ℕ)
+      → let at = lane (size_of w) 0 in
+        has_first_form o ≡ true
+        → replace_low
+            (to_w (size_of w))
+            (v (V.kept o to a) % 2 ^ 128)
+            (first_bits o (F.format_of w) (at (v to)) (at (v a)) (at b))
+          ≡ joined (size_of w) (per_half (size_of w)) λ k.
+            cond
+              (eqb k 0)
+              (V.float_lanes o w (v to) (v a) b 0)
+              (lane (size_of w) k (v (V.kept o to a)))
+  merges o w to a b has_form =
+      let small = lane-lt (size_of w) 0 in
+      let first = first_bits-eq w o _ _ _ (small (v to)) (small (v a)) (small b) in
+      merge-eq w _ _ first.1
+      ∙ rw (first.0, on_bits-eq o has_form w _ _ _ (small (v to)) (small (v a)) (small b))
+
+  on_first : (w : Width) (o : F.OnFloats) (to a : ℕ) (from : V.Source)
+      → has_first_form o ≡ true
+      → is_vector to ≡ true
+      → is_vector a && is_source from ≡ true
+      → Right (V.first_float o w to a from)
+  unfolding exec meaning perform
+  on_first width32 (F.fused p t roles) to a from has_form has_to is_valid =
+      fetching_first _ _ size32 from (grind_qf only is_valid) λ _ b reads first.
+        rw (reads, first, half-eq a (grind_qf only is_valid), half-eq to has_to,
+            cut_low size32 (v a))
+          (fills_half to size32 (
+            ap
+              (λ it.
+                replace_low (to_w size32) (v to % 2 ^ 128)
+                  (Floats.fused (F.format_of width32) (lane size32 0 (v a)) (lane size32 0 b) it))
+              (cut_low size32 (v to))
+            ∙ merges (F.fused p t roles) width32 to a b has_form))
+  on_first width64 (F.fused p t roles) to a from has_form has_to is_valid =
+      fetching_first _ _ size64 from (grind_qf only is_valid) λ _ b reads first.
+        rw (reads, first, half-eq a (grind_qf only is_valid), half-eq to has_to,
+            cut_low size64 (v a))
+          (fills_half to size64 (
+            ap
+              (λ it.
+                replace_low (to_w size64) (v to % 2 ^ 128)
+                  (Floats.fused (F.format_of width64) (lane size64 0 (v a)) (lane size64 0 b) it))
+              (cut_low size64 (v to))
+            ∙ merges (F.fused p t roles) width64 to a b has_form))
+  on_first width32 o to a from has_form _ is_valid =
+      fetching_first _ _ size32 from (grind_qf only is_valid) λ _ b reads first.
+        rw (reads, first, half-eq a (grind_qf only is_valid))
+          (fills_half to size32 (
+            ap
+              (λ it.
+                replace_low w32 (v a % 2 ^ 128)
+                  (first_bits o (F.format_of width32) 0 it (lane size32 0 b)))
+              (cut_low size32 (v a))
+            ∙ merges o width32 to a b has_form))
+  on_first width64 o to a from has_form _ is_valid =
+      fetching_first _ _ size64 from (grind_qf only is_valid) λ _ b reads first.
+        rw (reads, first, half-eq a (grind_qf only is_valid))
+          (fills_half to size64 (
+            ap
+              (λ it.
+                replace_low w64 (v a % 2 ^ 128)
+                  (first_bits o (F.format_of width64) 0 it (lane size64 0 b)))
+              (cut_low size64 (v a))
+            ∙ merges o width64 to a b has_form))
+
+  -- ## Each operation
+
+  pub vector_matches : (it : V.Vector)
+      → is_translated (vector it) ≡ true
+      → Matches c.perm next
+          (exec (to_inst (vector it)) next c)
+          (V.vector_step it (seen c v f))
+          c.mem
+  unfolding exec meaning perform longer
+  vector_matches (V.copy V.bits128 to (V.vreg from)) is_valid =
+      sets_half to (half-eq from (grind_qf only is_valid)) omega
+  vector_matches (V.copy V.bits256 to (V.vreg from)) is_valid =
+      sets_whole to (whole-eq from (grind_qf only is_valid)) omega
+  vector_matches (V.copy V.bits128 to (V.vaddress a)) is_valid = λ may.
+      rw (address-eq c v f a (grind_qf only is_valid), may.0, is_below (may.1 omega))
+        (sets_half to refl (omega (loaded-lt 16 a)))
+  vector_matches (V.copy V.bits256 to (V.vaddress a)) is_valid = λ may.
+      rw (address-eq c v f a (grind_qf only is_valid), may.0, is_below (may.1 omega))
+        (sets_whole to refl (omega (loaded-lt 32 a)))
+  vector_matches (V.copy V.bits512 _ _) never = absurd (cc only never)
+  vector_matches (V.put_all V.bits128 a from) is_valid = λ may.
+      rw (address-eq c v f a (grind_qf only is_valid), is_below (may.1 omega),
+          address-eq c v f a (grind_qf only is_valid), may.0, half-eq from (grind_qf only is_valid),
+          store_le-mod c.mem 16 _ (v from))
+        (stores ok)
+  vector_matches (V.put_all V.bits256 a from) is_valid = λ may.
+      rw (address-eq c v f a (grind_qf only is_valid), is_below (may.1 omega),
+          address-eq c v f a (grind_qf only is_valid), may.0,
+          whole-eq from (grind_qf only is_valid), store_le-mod c.mem 32 _ (v from))
+        (stores ok)
+  vector_matches (V.put_all V.bits512 _ _) never = absurd (cc only never)
+  vector_matches (V.get_first width32 to a) is_valid = λ may.
+      rw (address-eq c v f a (grind_qf only is_valid), may.0)
+        (sets_half to refl (omega (loaded-lt (bytes size32) a)))
+  vector_matches (V.get_first width64 to a) is_valid = λ may.
+      rw (address-eq c v f a (grind_qf only is_valid), may.0)
+        (sets_half to refl (omega (loaded-lt (bytes size64) a)))
+  vector_matches (V.from_general width32 to r) _given = sets_half to refl (omega (ok.words r))
+  vector_matches (V.from_general width64 to r) _given = sets_half to refl (omega (ok.words r))
+  vector_matches (V.put_first width32 a from) is_valid = λ may.
+      rw (address-eq c v f a (grind_qf only is_valid), may.0, half-eq from (grind_qf only is_valid),
+          cut_low size32 (v from))
+        (stores ok)
+  vector_matches (V.put_first width64 a from) is_valid = λ may.
+      rw (address-eq c v f a (grind_qf only is_valid), may.0, half-eq from (grind_qf only is_valid),
+          cut_low size64 (v from))
+        (stores ok)
+  vector_matches (V.to_general width32 r from) is_valid =
+      sets c v f next ok r f (rw (half-eq from is_valid) (cut_low size32 (v from))) ok.agrees
+  vector_matches (V.to_general width64 r from) is_valid =
+      sets c v f next ok r f (rw (half-eq from is_valid) (cut_low size64 (v from))) ok.agrees
+  vector_matches (V.integers o size length to a from) is_valid =
+      on_lanes length size (to_whole o (to_width size)) (V.on_integers o size) to a from _
+        (integers-eq o size (grind_qf only is_valid)) (grind_qf only is_valid) λ _ _ gives. gives
+  vector_matches (V.shift_lanes o size V.bits128 to from count) is_valid =
+      rw (half-eq from (grind_qf only is_valid)) (
+        fills_half to size (
+          shifts-eq o size 16 count _
+          ∙ joined-cong size _ _ _ λ k is_in. rw (lane-low size k (v from) is_in)))
+  vector_matches (V.shift_lanes o size V.bits256 to from count) is_valid =
+      rw (whole-eq from (grind_qf only is_valid)) (
+        fills_whole to size (
+          shifts-eq o size 32 count _
+          ∙ joined-cong size _ _ _ λ k is_in. rw (lane-long size k (v from) is_in)))
+  vector_matches (V.shift_lanes _ _ V.bits512 _ _ _) never = absurd (cc only never)
+  vector_matches (V.floats _ _ _ _ _ _) never = absurd (cc only never)
+  vector_matches (V.of_floats _ _ _ _ _) never = absurd (cc only never)
+  vector_matches (V.blend _ _ _ _ _ _) never = absurd (cc only never)
+  vector_matches (V.permute_by _ _ _) never = absurd (cc only never)
+  vector_matches (V.first_float o w to a from) is_valid =
+      on_first w o to a from (grind_qf only is_valid) (grind_qf only is_valid)
+        (grind_qf only is_valid)
+  vector_matches (V.shuffle V.bits128 to from order) is_valid =
+      rw (half-eq from (grind_qf only is_valid)) (fills_half to size32 (four_low order (v from)))
+  vector_matches (V.shuffle V.bits256 to from order) is_valid =
+      rw (whole-eq from (grind_qf only is_valid)) (
+        fills_whole to size32 (
+          four_both order _
+          ∙ joined-cong size32 8 _ _ λ k _is_in. lane-long size32 (V.picked order k) _ omega))
+  vector_matches (V.shuffle V.bits512 _ _ _) never = absurd (cc only never)
+  vector_matches (V.permute to from order) is_valid = rw (whole-eq from (grind_qf only is_valid)) (
+      fills_whole to size64 (
+        vpermq_law order _
+        ∙ permute-eq order _
+        ∙ joined-cong size64 4 _ _ λ k _is_in. lane-long size64 (V.picked order k) _ omega))
+  vector_matches (V.broadcast size to from) is_valid =
+      fetching_first _ _ size from (grind_qf only is_valid) λ raw n reads first.
+        rw (lane_of-eq (to_w size) from, reads)
+          (fills_whole to size (broadcast_law _ (to_w size) raw ∙ broadcast-eq size raw n first))
+  vector_matches (V.widen _ size64 _ _) is_valid = absurd (cc only is_valid)
+  vector_matches (V.widen is_signed size to from) is_valid =
+      fetching_half _ _ from (grind_qf only is_valid) λ n reads.
+        rw reads (fills_whole to (V.twice size) (widen-eq is_signed size (V.twice size) n omega))
+  vector_matches (V.high_half to from) is_valid =
+      rw (whole-eq from (grind_qf only is_valid))
+        (sets_half to (extract_long_law _ omega ∙ omega) omega)
+  vector_matches (V.join_halves to lower upper) is_valid =
+      let has_lower : is_vector lower ≡ true = grind_qf only is_valid in
+      rw (whole-eq lower has_lower, half-eq upper (grind_qf only is_valid))
+        (sets_whole to (insert_long_law true _ _ omega omega ∙ omega) omega)
+  vector_matches (V.blocks o V.bits128 to a from) is_valid =
+      fetching_half _ _ from (grind_qf only is_valid) λ b reads.
+        rw (reads, half-eq a (grind_qf only is_valid))
+          (fills_half to (V.size_given o) (low_block o (grind_qf only is_valid) (v a) b))
+  vector_matches (V.blocks o V.bits256 to a from) is_valid =
+      fetching_whole _ _ from (grind_qf only is_valid) λ b reads.
+        rw (reads, whole-eq a (grind_qf only is_valid))
+          (fills_whole to (V.size_given o) (two_blocks o (grind_qf only is_valid) (v a) b))
+  vector_matches (V.blocks _ V.bits512 _ _ _) never = absurd (cc only never)
+  vector_matches (V.signs size V.bits128 r from) is_valid =
+      sets c v f next ok r f
+        (rw (half-eq from (grind_qf only is_valid)) (
+          signs_law _ (to_w size) _
+          ∙ signs-eq size 16 _
+          ∙ with_bits-cong _ _ _ λ k is_in. rw (lane-low size k (v from) is_in)))
+        ok.agrees
+  vector_matches (V.signs size V.bits256 r from) is_valid =
+      sets c v f next ok r f
+        (rw (whole-eq from (grind_qf only is_valid)) (
+          signs_law _ (to_w size) _
+          ∙ signs-eq size 32 _
+          ∙ with_bits-cong _ _ _ λ k is_in. rw (lane-long size k (v from) is_in)))
+        ok.agrees
+  vector_matches (V.signs _ V.bits512 _ _) never = absurd (cc only never)
+
+  pub clears :
+      Matches c.perm next
+        (exec (to_inst clear_high_halves) next c)
+        (step_of clear_high_halves (seen c v f))
+        c.mem
+  unfolding exec
+  clears = record {
+    is_next = refl;
+    has_general = λ _. refl;
+    has_vectors = λ n is_valid.
+        by_cases (ltb n 16) (λ is_low. rw is_low (omega (half-eq n is_low)))
+          λ is_high. rw is_high (ok.has_vectors n is_valid);
+    has_masks = ok.has_masks;
+    agrees = ok.agrees;
+    has_memory = refl;
+  }

@@ -1,0 +1,771 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that builds a struct, enum or array in a local, a field at a time.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Machine use
+    Core, byte_count, effective, immediate_word, is_known, set_bytes, set_flags, set_register,
+    stored, wrap
+from Rattle.x64_refinement.specs.Convention use bytes_from, type_size, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Address, Rax, Rbp, Rdi, Register, Rsi, Store
+from Rattle.x64_refinement.specs.Internal.Codegen use LoadWord, Write, WriteAny, local_address
+from Rattle.x64_refinement.specs.Internal.Frame use IsHoused, ShapeId, local_repr, local_ty
+from Rattle.x64_refinement.specs.Internal.Generic use with_tag
+from Rattle.x64_refinement.specs.Internal.Place use
+    AtTag, Construct, InField, Known, WriteAnyTag, WriteFields, WriteTag, WriteVariant, advanced,
+    described, known_nothing, known_path, known_shape, tag_size, tag_width
+from Rattle.x64_refinement.specs.Internal.Shapes use count_variants, field_at, tag_bytes, tag_for
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanWrite, DescribedIn, Heap, HoldsIn, along, assuming, at_address,
+    at_fault, frame_base, go, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    Performs, frame_order, is_unreachable, own_is_not_scratch, with_local_written, with_locals,
+    with_value
+from Rattle.x64_refinement.specs.Lemmas.Copies use OnlyWrites
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, Kept, Ready, Scope, bounds, housed_is_unlent, kept, local_place, stays_in, without
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_write_private, finishing, found_is_housed, place_has_room, place_is_own, places_are_apart,
+    run_load_word, written_is_housed
+from Rattle.x64_refinement.specs.Lemmas.Places.Buffers use run_find_local
+from Rattle.x64_refinement.specs.Lemmas.Places.Checks use tagged
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use
+    HasLayout, IsWellTyped, can_be_tagged, field_avoids_tag, field_fits, field_has_layout,
+    fields_are_apart, has_variant, holds_of_fields, size_is_small, tag_fits, tag_is_inside
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use bind_cases, by_option, gives-bind
+from Rattle.x64_refinement.specs.Lemmas.Places.Moving use run_write_any_at, run_write_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Projections use
+    CanAdvance, IsKnownAs, PointsAt, base_of, run_advance
+from Rattle.x64_refinement.specs.Lemmas.Places.Sources use written_source
+from Rattle.x64_refinement.specs.Lemmas.Places.Variants use fits_width
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use is_well_typed
+from Rattle.x64_refinement.specs.Lemmas.Places.Wholes use
+    IsUsable, aggregate_has_layout, has_same_type, local_is_known, local_is_usable, part_is_private,
+    ranges_apart, run_in_field, whole_is_inside
+from Rattle.x64_refinement.specs.Lemmas.Tables.Fields use run_write_open_tag
+pub from Rattle.x64_refinement.specs.Lemmas.Tables.Fields use stored_or_same
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use IsRunning
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, value_size, word_bytes-stored
+from RattleDenotation.Context use Action, concrete
+from RattleDenotation.Denotation use finish_with, run_action
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, read, update
+from RattleFunction.Agreement use IsWellFormed, is_own
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleFunction.Simulation use is_kept
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
+from RattleLanguage.Options use is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Usable.Checks use are_apart
+from RattleLanguage.Syntax use Local, Operand, Ty, assign, constant, construct, copy, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, aggregate, to_values
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use cond, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+overlap-nothing : (part : Range) → overlap part (range 0 0) ≡ false
+overlap-nothing _ = grind_qf
+
+pub still_points : {r : Register} {address : Address} {target : ℕ} {s : Core}
+    → PointsAt r address target s
+    → (t : Core) → t.register r ≡ s.register r
+    → t.register Rbp ≡ s.register Rbp
+    → PointsAt r address target t
+still_points {address} {s} points t has_base has_rbp =
+    let same : t.register address.base ≡ s.register address.base = elim points.has_base [
+      | inl is_own ↦ ap t.register is_own ∙ has_base ∙ ap s.register (sym is_own)
+      | inr is_rbp ↦ ap t.register is_rbp ∙ has_rbp ∙ ap s.register (sym is_rbp)
+    ] in
+    record {
+      has_base = points.has_base;
+      is_near = points.is_near;
+      is_at = ap (λ n. wrap (n + immediate_word address.offset)) same ∙ points.is_at;
+    }
+
+-- The operands are the fields from `index` on.
+abbrev pub AreFields :
+    (read : Operand → Option Value) (field : ℕ → Option Value) → List Operand → (index : ℕ) → Type 0
+AreFields _ field [] index = (more : ℕ) → field (index + more) ≡ none
+AreFields read field (source ∷ rest) index =
+    (value : Value) × (read source ≡ some value)
+    × (field index ≡ some value)
+    × AreFields read field rest (suc index)
+
+pub are_fields :
+    (read : Operand → Option Value) (field : ℕ → Option Value) (sources : List Operand)
+    (values : List Value) (index : ℕ)
+    → traverse read sources ≡ some values
+    → ((more : ℕ) → field (index + more) ≡ get_elem? values more)
+    → AreFields read field sources index
+are_fields _ _ [] values _ has_values agree = λ more.
+    let is_empty : values ≡ [] = cc only has_values in
+    agree more ∙ ap (λ (it : List Value). get_elem? it more) is_empty
+are_fields read field (source ∷ rest) values index has_values agree =
+    let (value, has_value, after_first) = bind_found (read source) _ has_values in
+    let (others, has_others, is_all) = bind_found (traverse read rest) _ after_first in
+    let same : values ≡ value ∷ others = cc only is_all in
+    (value, has_value,
+      ap field (omega only) ∙ agree 0 ∙ ap (λ (it : List Value). get_elem? it 0) same,
+      are_fields read field rest others (suc index) has_others λ more.
+        let is_next : suc index + more ≡ index + suc more = omega only in
+        ap field is_next
+        ∙ agree (suc more)
+        ∙ ap (λ (it : List Value). get_elem? it (suc more)) same)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (scope : Scope this) (locals : Locals) (is_running : IsRunning this aim.frames) (target : Local)
+    (ty : Concrete) (variant : ℕ) (values : List Value)
+    (can_hold : CanHold this target (aggregate ty variant (to_values values))) where
+  abbrev start : ℕ
+  start = (local_place scope target).start
+
+  abbrev pub IsBuilding : Core → Type 0
+  IsBuilding s = Ready scope scope.bottom (without locals target) h.shared (kept s)
+
+  pub is_typed : IsWellTyped (the_declarations this) (aggregate ty variant (to_values values))
+  is_typed = is_well_typed (the_context this) _ (local_ty this.plan target) can_hold.is_typed
+
+  has_layout : HasLayout (the_declarations this) ty
+  has_layout =
+      aggregate_has_layout (the_context this) (local_ty this.plan target) ty variant
+        (to_values values) can_hold.is_typed
+
+  pub record HasFields (count : ℕ) (bytes : ℕ → ℕ) : Type 0 where
+    pub each : (index : ℕ) (value : Value) (a : ℕ × Concrete)
+        → index < count
+        → get_elem? values index ≡ some value
+        → field_at (the_declarations this) ty variant index ≡ some a
+        → HoldsIn this h.shared value λ i. bytes (start + (a.0 + i))
+
+  -- Only this part of the value differs, and the stack below `rsp`.
+  abbrev Changes : (part : Range) (old new : ℕ → ℕ) → Type 0
+  Changes part old new =
+      (a : ℕ)
+      → (new a ≡ old a)
+        ⊎ ((start + part.start ≤ a) × (a < start + part.start + part.size))
+        ⊎ (((scope.bottom ≤ a + 8) ⊎ (this.host.setting.stack.start ≤ a)) × (a < scope.bottom))
+
+  still_building : (s t : Core) (part : Range)
+      → IsHoused this.plan target
+      → IsBuilding s
+      → IsWellFormed this.host.setting h.shared.memory s.bytes
+      → kept t ≡ record (kept s) { bytes = t.bytes }
+      → Changes part s.bytes t.bytes
+      → end_of part ≤ type_size (the_declarations this) ty
+      → IsBuilding t
+  still_building s t part is_housed ready well_formed is_kept changes is_inside =
+      let has_room =
+        (whole_is_inside scope target ty variant (to_values values) can_hold ready.frame
+          is_housed).0 in
+      let written = with_local_written ready.frame well_formed target t.bytes λ a.
+        elim (changes a) [
+          | inl same ↦ inl same
+          | inr (inl inside) ↦
+              let is_own : (start ≤ a) × (a < end_of (local_place scope target)) =
+                omega only (inside, is_inside, has_room) in
+              inr (inr (grind_qf only is_own))
+          | inr (inr is_below) ↦
+              inr (inl (inl (omega only (is_below, ready.has_rsp, (bounds this).0))))
+        ] in
+      subst⁻¹ (Ready scope scope.bottom (without locals target) h.shared) is_kept (record {
+        frame =
+            with_locals written (without locals target)
+              λ local value has_value. written.has_values local value (grind_qf only has_value);
+        has_rsp = ready.has_rsp;
+        has_rbp = ready.has_rbp;
+        keeps_others = ready.keeps_others;
+      })
+
+  fields_stay : (count : ℕ) (old new : ℕ → ℕ)
+      → HasFields count old
+      → ((index : ℕ) (a : ℕ × Concrete) (i : ℕ)
+          → index < count
+          → field_at (the_declarations this) ty variant index ≡ some a
+          → i < type_size (the_declarations this) a.1
+          → new (start + (a.0 + i)) ≡ old (start + (a.0 + i)))
+      → HasFields count new
+  fields_stay _ _ new so_far unchanged = record {
+    each = λ index value a is_earlier has_value is_field.
+        let (_, own, is_found, has_size, _) =
+          field_fits (the_declarations this) this.host.is_linked.is_for_x86 ty variant values
+            is_typed index value has_value in
+        let same : own ≡ a.1 =
+          ap
+            (λ (found : Option (ℕ × Concrete)). elim found as (λ _. Concrete) [
+              | some it ↦ it.1
+              | none ↦ own
+            ])
+            (sym is_found ∙ is_field) in
+        holds_moves (λ i. new (start + (a.0 + i)))
+          (so_far.each index value a is_earlier has_value is_field)
+          λ i inside.
+            unchanged index a i is_earlier is_field
+              (omega only (inside, has_size, ap (type_size (the_declarations this)) same));
+  }
+
+  still_has_fields : (count : ℕ) (old new : ℕ → ℕ) (part : Range)
+      → HasFields count old
+      → Changes part old new
+      → scope.bottom ≤ start
+      → ((index : ℕ) (a : ℕ × Concrete)
+          → index < count
+          → field_at (the_declarations this) ty variant index ≡ some a
+          → overlap (range a.0 (type_size (the_declarations this) a.1)) part ≡ false)
+      → HasFields count new
+  still_has_fields count old new part so_far changes is_above are_apart =
+      fields_stay count old new so_far λ index a i is_earlier is_field inside.
+        omega only (changes (start + (a.0 + i)), is_above, inside,
+          ranges_apart (range a.0 (type_size (the_declarations this) a.1)) part
+            (are_apart index a is_earlier is_field))
+
+  abbrev pub IsTemporary : (address : ℕ) → Type 0
+  IsTemporary address =
+      (frame_base this ≤ address + this.plan.greatest_depth)
+      × (address + scope.depth < frame_base this)
+
+  pub temporary_is_outside : (s : Core)
+      → IsBuilding s
+      → (a : ℕ) → IsTemporary a
+      → (a < start) ⊎ (start + (local_place scope target).size ≤ a)
+  temporary_is_outside _ ready a is_temporary =
+      by_test (in_range (local_place scope target) a)
+        (λ inside. absurd (
+          own_is_not_scratch ready.frame a (place_is_own ready.frame target a inside)
+            (inr is_temporary)))
+        λ outside. grind_qf only outside
+
+  pub fields_past_temporaries : (count : ℕ) (s : Core) (new : ℕ → ℕ)
+      → IsHoused this.plan target
+      → IsBuilding s
+      → HasFields count s.bytes
+      → ((a : ℕ) → (new a ≡ s.bytes a) ⊎ IsTemporary a)
+      → HasFields count new
+  fields_past_temporaries count s new is_housed ready so_far changes =
+      fields_stay count s.bytes new so_far λ index a i _ is_field inside.
+        let does_fit =
+          (field_has_layout (the_declarations this) this.host.is_linked.is_for_x86 ty a.1 variant
+            index a.0 has_layout is_field).1 in
+        elim (changes (start + (a.0 + i))) [
+          | inl unchanged ↦ unchanged
+          | inr is_temporary ↦ omega only (temporary_is_outside s ready _ is_temporary, inside,
+              does_fit,
+              (whole_is_inside scope target ty variant (to_values values) can_hold ready.frame
+                is_housed).0)
+        ]
+
+  abbrev pub KeepsTemporaries : (old new : ℕ → ℕ) → Type 0
+  KeepsTemporaries old new = (a : ℕ) → IsTemporary a → new a ≡ old a
+
+  -- The code that ends at `to` writes this value, once it has the address of a part of the local.
+  abbrev pub Fills : (Address → Fragment) → (to : ℕ) (before : ℕ → ℕ) → Value → Type 0
+  Fills Then to before value =
+      (address : Address) (middle offset size : ℕ) (t : Core)
+      → Then address at middle to
+      → IsBuilding t
+      → KeepsTemporaries before t.bytes
+      → PointsAt Rdi address (start + offset) t
+      → (value_size (the_declarations this) value ≡ size)
+        × (offset + size ≤ type_size (the_declarations this) ty)
+      → ((u : Core)
+          → OnlyWrites (start + offset) size t u
+          → HoldsIn this h.shared value (bytes_from (start + offset) u.bytes)
+          → At aim tree h to u)
+      → At aim tree h middle t
+
+  pub part_is_writable : (s : Core) (offset size : ℕ)
+      → IsHoused this.plan target
+      → IsBuilding s
+      → IsWellFormed this.host.setting h.shared.memory s.bytes
+      → offset + size ≤ type_size (the_declarations this) ty
+      → CanWrite this h (start + offset) size
+        × (start + offset + size < 2 ^ 47)
+        × (offset + size ≤ (local_place scope target).size)
+  part_is_writable _ offset size is_housed ready well_formed does_fit =
+      let is_inside =
+        whole_is_inside scope target ty variant (to_values values) can_hold ready.frame is_housed in
+      (can_write_private this h (start + offset) size (
+          part_is_private ready.frame well_formed target offset size
+            (omega only (is_inside.0, does_fit))),
+        omega only (is_inside, does_fit), omega only (is_inside, does_fit))
+
+  pub run_fill_field :
+      (from to : ℕ) (s : Core) (Then : Address → Fragment) (index : ℕ) (value : Value)
+      → InField this.plan Rdi target variant index Then at from to
+      → get_elem? values index ≡ some value
+      → IsBuilding s
+      → HasFields index s.bytes
+      → Fills Then to s.bytes value
+      → ((t : Core)
+          → IsBuilding t
+          → HasFields (suc index) t.bytes
+          → KeepsTemporaries s.bytes t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_fill_field from to s Then index value code is_value ready so_far fills rest =
+      let (offset, own, is_field, has_size, _) =
+        field_fits (the_declarations this) this.host.is_linked.is_for_x86 ty variant values is_typed
+          index value is_value in
+      let size = type_size (the_declarations this) own in
+      let part = range offset size in
+      let does_fit =
+        (field_has_layout (the_declarations this) this.host.is_linked.is_for_x86 ty own variant
+          index offset has_layout is_field).1 in
+      let is_inside =
+        whole_is_inside scope target ty variant (to_values values) can_hold ready.frame
+          (found_is_housed code.first) in
+      run_in_field at s ready target ty variant (to_values values) can_hold Rdi (inr refl) to
+        variant index offset own Then code is_field
+        λ address middle t writing now only_calls points. assuming λ well_formed _.
+          let keeps : KeepsTemporaries s.bytes t.bytes =
+            λ a is_temporary. omega only (only_calls a, is_temporary, frame_order ready.frame) in
+          fills address middle offset size t writing now keeps points (has_size, does_fit)
+            λ u (is_kept, elsewhere) holds.
+              let earlier =
+                still_has_fields index s.bytes u.bytes part so_far
+                  (λ a. omega only (elsewhere a, only_calls a, now.has_rsp.0)) is_inside.1
+                  λ other a is_earlier is_at.
+                    fields_are_apart (the_declarations this) this.host.is_linked.is_for_x86 ty
+                      variant values is_typed other index a (offset, own) is_earlier is_at
+                      is_field in
+              rest u
+                (still_building t u part (found_is_housed code.first) now well_formed is_kept
+                  (λ a. omega only (elsewhere a, now.has_rsp.0)) does_fit)
+                (record {
+                  each = λ other found a is_within is_found is_at.
+                      by_equality other index
+                        (λ same.
+                          let is_this : value ≡ found =
+                            cc only (sym is_value ∙ ap (get_elem? values) (sym same) ∙ is_found) in
+                          let is_here : offset ≡ a.0 =
+                            ap
+                              (λ (pair : Option (ℕ × Concrete)). elim pair as (λ _. ℕ) [
+                                | some it ↦ it.0
+                                | none ↦ 0
+                              ])
+                              (sym is_field
+                                ∙ subst
+                                    (λ n. field_at (the_declarations this) ty variant n ≡ some a)
+                                    same is_at) in
+                          subst (λ it. HoldsIn this h.shared it λ i. u.bytes (start + (a.0 + i)))
+                            is_this
+                            (holds_moves (λ i. u.bytes (start + (a.0 + i))) holds
+                              λ _ _. ap u.bytes (omega only is_here)))
+                        λ differ.
+                          earlier.each other found a (omega only (is_within, differ)) is_found
+                            is_at;
+                })
+                λ a is_temporary. omega only (elsewhere a, keeps a is_temporary, is_temporary,
+                  temporary_is_outside s ready a is_temporary, does_fit, is_inside.0, now.has_rsp.0,
+                  frame_order ready.frame)
+
+  -- No field is the local itself.
+  reads_without : (source : Operand) (index : ℕ) (value : Value)
+      → ((own : Value) → locals target ≡ some own → CanHold this target own)
+      → Expressions.read (the_context this) locals source ≡ some value
+      → get_elem? values index ≡ some value
+      → (Expressions.read (the_context this) (without locals target) source ≡ some value)
+        × ((local : Local) → source ≡ copy local → ¬ (local ≡ target))
+  reads_without (constant _ _) _ _ _ has_value _ = (has_value, λ _ same. absurd (cc only same))
+  reads_without (copy local) index value is_held has_value is_field =
+      let (_, _, _, _, is_other) =
+        field_fits (the_declarations this) this.host.is_linked.is_for_x86 ty variant values is_typed
+          index value is_field in
+      let differs : ¬ (local ≡ target) = λ same. is_other (
+        has_same_type (the_context this) (local_ty this.plan target) ty variant (to_values values)
+          can_hold.is_typed value (is_held value (sym (ap locals same) ∙ has_value)).is_typed) in
+      (grind_qf only (differs, has_value), λ _ is_local same. differs (cc only (is_local, same)))
+
+  run_write_field : (from to : ℕ) (s : Core) (source : Operand) (index : ℕ) (value : Value)
+      → InField this.plan Rdi target variant index
+          (λ address. WriteAny this.plan address source)
+          at from to
+      → (Expressions.read (the_context this) (without locals target) source ≡ some value)
+        × ((local : Local) → source ≡ copy local → ¬ (local ≡ target))
+      → get_elem? values index ≡ some value
+      → IsBuilding s
+      → HasFields index s.bytes
+      → ((t : Core) → IsBuilding t → HasFields (suc index) t.bytes → At aim tree h to t)
+      → At aim tree h from s
+  run_write_field from to s source index value code (has_value, is_other) is_value ready so_far
+        rest =
+      let is_inside =
+        whole_is_inside scope target ty variant (to_values values) can_hold ready.frame
+          (found_is_housed code.first) in
+      run_fill_field from to s (λ address. WriteAny this.plan address source) index value code
+        is_value ready so_far
+        (λ address _ offset size t writing now _ points (has_size, does_fit) written.
+          assuming λ well_formed _.
+            run_write_any_at at h to t h.shared.memory now address source value (start + offset)
+              size writing has_value (is_unreachable now.frame well_formed) (base_of points)
+              (points.is_at ∙ omega only (is_inside, does_fit), has_size)
+              (part_is_writable t offset size (found_is_housed code.first) now well_formed
+                does_fit).0
+              (omega only is_inside.1)
+              (λ local is_local.
+                let it =
+                  written_source now.frame local value
+                    (sym (ap (Expressions.read (the_context this) (without locals target)) is_local)
+                      ∙ has_value)
+                    (rw is_local at writing) in
+                omega only (it.is_apart target λ same. is_other local is_local (sym same), has_size,
+                  is_inside.0, does_fit))
+              λ u only_writes holds _. written u only_writes holds)
+        λ t now fields _. rest t now fields
+
+  run_write_fields : (from to : ℕ) (s : Core) (sources : List Operand) (index : ℕ)
+      → WriteFields this.plan target variant sources index at from to
+      → ((own : Value) → locals target ≡ some own → CanHold this target own)
+      → AreFields (Expressions.read (the_context this) locals) (get_elem? values) sources index
+      → IsBuilding s
+      → HasFields index s.bytes
+      → ((t : Core) (count : ℕ)
+          → IsBuilding t
+          → HasFields count t.bytes
+          → ((more : ℕ) → get_elem? values (count + more) ≡ none)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_write_fields _ _ s [] index code _ no_more ready so_far rest =
+      at_address code (rest s index ready so_far no_more)
+  run_write_fields from to s (source ∷ others) index code is_held
+        (value, has_value, is_value, later) ready so_far rest =
+      run_write_field from code.middle s source index value code.first
+        (reads_without source index value is_held has_value is_value) is_value ready so_far
+        λ t now written.
+          run_write_fields code.middle to t others (suc index) code.rest is_held later now written
+            rest
+
+  -- The tag's bytes are this number, if there is one, and the fields are as they were.
+  record HasWrittenTag (number : Option ℕ) (old new : ℕ → ℕ) : Type 0 where
+    pub changes :
+        Changes (cond (is_some number) (tag_bytes (the_declarations this) ty) (range 0 0)) old new
+    pub bytes : (n i : ℕ)
+        → number ≡ some n
+        → i < (tag_bytes (the_declarations this) ty).size
+        → new (start + ((tag_bytes (the_declarations this) ty).start + i)) ≡ word_bytes n i
+
+  wrote_tag : (number : Option ℕ) (old between : ℕ → ℕ)
+      → ((a : ℕ) → (between a ≡ old a) ⊎ ((this.host.setting.stack.start ≤ a) × (a < scope.bottom)))
+      → HasWrittenTag number old (
+          with_tag
+            (range
+              (start + (tag_bytes (the_declarations this) ty).start)
+              (tag_bytes (the_declarations this) ty).size)
+            number between)
+  wrote_tag none _ _ only_calls = record {
+    changes = λ a. omega only (only_calls a);
+    bytes = λ _ _ same _. absurd (cc only same);
+  }
+  wrote_tag (some number) _ between only_calls =
+      let part = tag_bytes (the_declarations this) ty in
+      record {
+        changes = λ a. elim (stored_or_same part.size (start + part.start) number between a) [
+          | inl same ↦ elim (only_calls a) [
+            | inl unchanged ↦ inl (same ∙ unchanged)
+            | inr is_below ↦ inr (inr (inr is_below.0, is_below.1))
+          ]
+          | inr inside ↦ inr (inl inside)
+        ];
+        bytes = λ n i same inside.
+            let is_at : start + (part.start + i) ≡ start + part.start + i = omega only in
+            ap (stored part.size (start + part.start) number between) is_at
+            ∙ word_bytes-stored part.size (start + part.start) number i between inside
+            ∙ ap (λ it. word_bytes it i) (cc only same);
+      }
+
+  run_write_tag : (from to : ℕ) (s : Core) (address : Address) (whole : Known)
+      → WriteAnyTag this.plan address whole variant at from to
+      → IsHoused this.plan target
+      → IsBuilding s
+      → IsWellFormed this.host.setting h.shared.memory s.bytes
+      → PointsAt Rsi address start s
+      → IsKnownAs this whole ty
+      → IsUsable Rsi address whole (type_size (the_declarations this) ty)
+      → ((t : Core) (new : ℕ → ℕ)
+          → kept t ≡ record (kept s) { bytes = new }
+          → HasWrittenTag (tag_for (the_declarations this) ty variant) s.bytes new
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_write_tag from to s address whole code is_housed ready well_formed points is_known usable
+        rest =
+      by_known whole code is_known usable
+    where
+      is_inside :
+          (end_of (tag_bytes (the_declarations this) ty) ≤ type_size (the_declarations this) ty)
+          × (type_size (the_declarations this) ty ≤ (local_place scope target).size)
+          × (scope.bottom ≤ start)
+          × (end_of (local_place scope target) < 2 ^ 47)
+      is_inside =
+          omega only
+            (tag_is_inside (the_declarations this) this.host.is_linked.is_for_x86 ty has_layout,
+              whole_is_inside scope target ty variant (to_values values) can_hold ready.frame
+                is_housed)
+
+      can_write :
+          CanWrite this h
+            (start + (tag_bytes (the_declarations this) ty).start)
+            (tag_bytes (the_declarations this) ty).size
+      can_write = can_write_private this h _ _ (
+          part_is_private ready.frame well_formed target
+            (tag_bytes (the_declarations this) ty).start (tag_bytes (the_declarations this) ty).size
+            (omega only is_inside))
+
+      is_variant : variant < count_variants (the_declarations this) ty
+      is_variant =
+          has_variant (the_declarations this) this.host.is_linked.is_for_x86 ty variant values
+            is_typed
+
+      by_number : (shape : ShapeId) (number : Option ℕ)
+          → WriteTag this.plan address shape number at from to
+          → tag_for (the_declarations this) ty variant ≡ number
+          → this.plan.shapes.tag shape ≡ tag_bytes (the_declarations this) ty
+          → CanAdvance Rsi address (type_size (the_declarations this) ty)
+          → At aim tree h from s
+      by_number _ none is_empty has_tag _ _ = at_address is_empty (
+          rest s s.bytes refl (
+            subst⁻¹ (λ it. HasWrittenTag it s.bytes s.bytes) has_tag
+              (wrote_tag none s.bytes s.bytes λ _. inl refl)))
+      by_number shape (some number) writing has_tag is_tag can_advance =
+          let has_size = ap (λ (it : Range). it.size) is_tag in
+          let has_start = ap (λ (it : Range). it.start) is_tag in
+          by_test (eqb (tag_size this.plan shape) 0)
+            (λ is_empty. at_address (rw is_empty at writing) (
+              rest s s.bytes refl (record {
+                changes = λ _. inl refl;
+                bytes = λ _ _ _ inside. absurd (grind_qf only (is_empty, has_size, inside));
+              })))
+            λ has_bytes.
+              let parts : AtTag this.plan address shape
+                  (λ w place. LoadWord Rax number ▹ Is (Store w place Rax)) at from to =
+                rw has_bytes at writing in
+              let offset = (this.plan.shapes.tag shape).start in
+              let w = tag_width (tag_size this.plan shape) in
+              let has_width : byte_count w ≡ (tag_bytes (the_declarations this) ty).size =
+                parts.fact ∙ has_size in
+              run_advance at parts.code.middle Rsi address start
+                (type_size (the_declarations this) ty) offset parts.code.first (inl refl) points
+                can_advance (omega only (is_inside, has_start),
+                  size_is_small (the_declarations this) this.host.is_linked.is_for_x86 ty)
+                λ t is_kept at_tag.
+                  let u = set_register Rax number t in
+                  let place = effective (advanced address offset) u in
+                  let is_at : place ≡ start + (tag_bytes (the_declarations this) ty).start =
+                    (still_points at_tag u refl refl).is_at ∙ omega only (is_inside, has_start) in
+                  run_load_word at parts.code.rest.middle Rax number parts.code.rest.first
+                    (fits_width w _ number has_width
+                      (tag_fits (the_declarations this) this.host.is_linked.is_for_x86 ty variant
+                        number has_tag).0)
+                    (go {s = u} parts.code.rest.rest tt
+                      (λ a low high.
+                        can_write a (omega only (low, is_at)) (omega only (high, is_at, has_width)))
+                      refl
+                      (rest (set_bytes (byte_count w) place number u)
+                        (stored (tag_bytes (the_declarations this) ty).size
+                          (start + (tag_bytes (the_declarations this) ty).start) number s.bytes)
+                        (ap
+                            (λ (k : Kept). record k {
+                              bytes = stored (byte_count w) place number k.bytes;
+                            })
+                            is_kept
+                          ∙ ap (λ n. record (kept s) { bytes = stored n place number s.bytes })
+                              has_width
+                          ∙ ap
+                              (λ n. record (kept s) {
+                                bytes =
+                                    stored (tag_bytes (the_declarations this) ty).size n number
+                                      s.bytes;
+                              })
+                              is_at)
+                        (rw has_tag (wrote_tag (some number) s.bytes s.bytes λ _. inl refl))))
+
+      by_known : (it : Known)
+          → WriteAnyTag this.plan address it variant at from to
+          → IsKnownAs this it ty
+          → IsUsable Rsi address it (type_size (the_declarations this) ty)
+          → At aim tree h from s
+      by_known known_nothing never _ _ = absurd never
+      by_known (known_shape shape) writing describes is_usable =
+          let tags = this.has_shapes.tags shape ty describes (omega only is_variant) in
+          by_number shape _ writing
+            (sym (tags.number variant (omega only (is_variant, tags.count)))) tags.bytes
+            is_usable.can_advance
+      by_known (known_path _ (_ ∷ _)) never _ _ = absurd never
+      by_known (known_path term []) writing has_path is_usable = assuming λ _ words.
+          let part = tag_bytes (the_declarations this) ty in
+          let is_at : s.register Rsi ≡ start =
+            omega only
+              (subst (λ it. effective it s ≡ wrap start) (is_usable.if_open term refl) points.is_at,
+                words.register Rsi, is_inside) in
+          run_write_open_tag at to {s = s} ready is_running ty term [] has_path variant writing.code
+            (can_be_tagged (the_declarations this) this.host.is_linked.is_for_x86 ty variant values
+              is_typed)
+            (is_variant, writing.fact)
+            (subst⁻¹ (λ n. CanWrite this h (n + part.start) part.size) is_at can_write)
+            (omega only (is_at, is_inside))
+            λ t between spills is_kept.
+              rest t _
+                (is_kept
+                  ∙ ap
+                      (λ n. record (kept s) {
+                        bytes =
+                            with_tag (range (n + part.start) part.size)
+                              (tag_for (the_declarations this) ty variant) between;
+                      })
+                      is_at)
+                (wrote_tag (tag_for (the_declarations this) ty variant) s.bytes between spills)
+
+  is_built : (count : ℕ) (old new : ℕ → ℕ)
+      → HasFields count old
+      → ((more : ℕ) → get_elem? values (count + more) ≡ none)
+      → HasWrittenTag (tag_for (the_declarations this) ty variant) old new
+      → scope.bottom ≤ start
+      → ((a : ℕ) → new a < 256)
+      → HoldsIn this h.shared (aggregate ty variant (to_values values)) (bytes_from start new)
+  is_built count old new so_far no_more tagged is_above are_bytes =
+      let fields =
+        still_has_fields count old new _ so_far tagged.changes is_above λ index a _ is_field.
+          by_option (tag_for (the_declarations this) ty variant)
+            (λ has_none. rw has_none (overlap-nothing _))
+            λ number has_tag. rw has_tag (
+              field_avoids_tag (the_declarations this) this.host.is_linked.is_for_x86 ty variant
+                values is_typed index number a has_tag is_field) in
+      holds_of_fields (the_declarations this) this.host.is_linked.is_for_x86 ty variant values
+        is_typed (DescribedIn this h.shared.tables) h.shared.memory (bytes_from start new)
+        (λ _. are_bytes _)
+        (λ index value a has_value.
+          fields.each index value a
+            (by_test (ltb index count) (λ is_less. grind_qf only is_less)
+              λ is_not.
+                let same : index ≡ count + (index - count) = grind_qf only is_not in
+                absurd
+                  (cc only (sym has_value ∙ ap (get_elem? values) same ∙ no_more (index - count))))
+            has_value)
+        tagged.bytes
+
+  pub run_write_variant : (from to count : ℕ) (t : Core)
+      → WriteVariant this.plan target variant at from to
+      → IsBuilding t
+      → HasFields count t.bytes
+      → ((more : ℕ) → get_elem? values (count + more) ≡ none)
+      → ((last : Core)
+          → Ready scope scope.bottom
+              (update locals target (aggregate ty variant (to_values values)))
+              h.shared
+              (kept last)
+          → At aim tree h to last)
+      → At aim tree h from t
+  run_write_variant _ to count t code now fields no_more rest =
+      let address = local_address this.plan Rsi target in
+      let whole = described (local_repr this.plan target) in
+      let is_described : ¬ (whole ≡ known_nothing) = λ same.
+        subst (λ it. WriteAnyTag this.plan address it variant at code.middle to) same code.rest in
+      let usable =
+        local_is_usable scope target ty variant (to_values values) can_hold Rsi is_described in
+      let is_inside =
+        whole_is_inside scope target ty variant (to_values values) can_hold now.frame
+          (found_is_housed code.first) in
+      run_find_local at code.middle {s = t} now Rsi target code.first (λ same. cc only same)
+        λ junk flags is_at.
+          let is_known = local_is_known scope target ty variant (to_values values) can_hold in
+          let u = set_register Rsi junk (set_flags flags t) in
+          let points : PointsAt Rsi address start u = record {
+            has_base = usable.has_base;
+            is_near = usable.is_near;
+            is_at = is_at ∙ omega only is_inside.2;
+          } in
+          assuming {s = u} λ before _.
+            run_write_tag code.middle to u address whole code.rest (found_is_housed code.first) now
+              before points is_known usable
+              λ last new is_kept wrote. assuming {s = last} λ after _.
+                let has_bytes : last.bytes ≡ new = ap (λ (k : Kept). k.bytes) is_kept in
+                let tagged =
+                  subst⁻¹ (HasWrittenTag (tag_for (the_declarations this) ty variant) t.bytes)
+                    has_bytes wrote in
+                let built =
+                  still_building u last _ (found_is_housed code.first) now before
+                    (is_kept ∙ ap (λ bytes. record (kept u) { bytes = bytes }) (sym has_bytes))
+                    tagged.changes
+                    (by_test (is_some (tag_for (the_declarations this) ty variant))
+                      (λ has_tag. rw has_tag (
+                        tag_is_inside (the_declarations this) this.host.is_linked.is_for_x86 ty
+                          has_layout))
+                      λ has_none. rw has_none (omega only)) in
+                rest last (record {
+                  frame = with_value locals target _ built.frame (record {
+                    can_hold = can_hold;
+                    holds = λ _.
+                        is_built count t.bytes last.bytes fields no_more tagged is_inside.1
+                          after.has_bytes;
+                    is_extended = λ is_scalar _. absurd (is_described (ap described is_scalar));
+                    is_out = stays_in scope built.frame.is_scope (found_is_housed code.first);
+                    is_away = housed_is_unlent this.plan (found_is_housed code.first);
+                  });
+                  has_rsp = built.has_rsp;
+                  has_rbp = built.has_rbp;
+                  keeps_others = built.keeps_others;
+                })
+
+  pub starts_building : (s : Core)
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → IsWellFormed this.host.setting h.shared.memory s.bytes
+      → IsBuilding s × HasFields 0 s.bytes
+  starts_building s ready well_formed =
+      (record {
+        frame = with_local_written ready.frame well_formed target s.bytes λ _. inl refl;
+        has_rsp = ready.has_rsp;
+        has_rbp = ready.has_rbp;
+        keeps_others = ready.keeps_others;
+      },
+        record { each = λ _ _ _ is_less _ _. absurd (omega only is_less) })
+
+  run_construct : (from to : ℕ) (s : Core) (sources : List Operand)
+      → Construct this.plan target variant sources at from to
+      → traverse (Expressions.read (the_context this) locals) sources ≡ some values
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → ((t : Core)
+          → Ready scope scope.bottom
+              (update locals target (aggregate ty variant (to_values values)))
+              h.shared
+              (kept t)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_construct from to s sources code has_values ready rest = assuming λ well_formed _.
+      let (building, no_fields) = starts_building s ready well_formed in
+      run_write_fields from code.middle s sources 0 code.first
+        (λ own has_own. (ready.frame.has_values target own has_own).can_hold)
+        (are_fields _ (get_elem? values) sources values 0 has_values
+          λ more. ap (get_elem? values) (omega only))
+        building no_fields
+        λ t count now fields no_more.
+          run_write_variant code.middle to count t code.rest now fields no_more rest
+
+pub construct_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (ty : Ty) (variant : ℕ) (sources : List Operand)
+    → Construct this.plan target variant sources at from to
+    → Performs aim scope from to (assign target (construct ty variant sources))
+construct_performs at {this} aim scope from to target ty variant sources code locals h s rest budget
+      ready continues =
+    let next : Value → Computation = λ value.
+      finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest in
+    let Goes : Option Action → Type 0 = λ action. At aim (run_action action >>= next) h from s in
+    let if_fault : Goes none = along (fault-bind next) at_fault in
+    along (bind_assoc _ _ rest) (
+      bind_cases Goes if_fault (concrete (the_context this) ty) _ λ own _.
+        bind_cases Goes if_fault (traverse (Expressions.read (the_context this) locals) sources) _
+          λ values has_values.
+            let value = aggregate own variant (to_values values) in
+            along (gives-bind value next) (
+              finishing locals target value rest λ can_hold.
+                run_construct at aim _ h scope locals budget.0 target own variant values can_hold
+                  from to s sources code has_values ready
+                  (continues (update locals target value) h)))

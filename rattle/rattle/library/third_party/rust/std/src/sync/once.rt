@@ -1,0 +1,153 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+use core::marker::Unconditional;
+use core::sync::atomic::AtomicU32;
+use core::sync::atomic::Ordering::{AcqRel, Acquire};
+use crate::fmt::{self, Debug, Formatter};
+use super::futex;
+
+const NEW: u32 = 0;
+const RUNNING: u32 = 1;
+
+/// It is running, and a thread may be asleep until it ends.
+const AWAITED: u32 = 2;
+
+const COMPLETED: u32 = 3;
+
+/// Runs one closure, however many threads ask. It has no level, so only partial code can wait for it.
+#[derive(Drop)]
+pub struct Once {
+    state: AtomicU32,
+}
+
+#[cfg(panic = "abort")]
+impl Once {
+    #[inline]
+    pub const fn new() -> Once {
+        Once { state: futex::zero() }
+    }
+
+    #[inline]
+    pub fn is_completed(&self) -> bool {
+        self.state.load(Acquire) == COMPLETED
+    }
+
+    /// The first call runs `work`, and any other waits for that one to end.
+    #[partial]
+    #[inline]
+    pub fn call_once<F: FnOnce() + Unconditional + Drop>(&self, work: F)
+        panics_only_if {
+            F-FnOnce.call_once-allows this-call work tt panic ⊎ F-Drop.drop-allows this-call work panic
+        }
+    {
+        if !self.is_completed() && self.begin() {
+            work();
+            self.complete();
+        }
+    }
+
+    /// The first caller gets `true`. Any other gets `false`, once that one has called `complete`.
+    #[partial]
+    fn begin(&self) -> bool
+        panics_only_if { ⊥ }
+    {
+        loop {
+            let seen = self.state.load(Acquire);
+            if seen == COMPLETED {
+                return false;
+            }
+
+            let next = if seen == NEW { RUNNING } else { AWAITED };
+            if self.state.compare_exchange(seen, next, AcqRel, Acquire).is_ok() {
+                if seen == NEW {
+                    return true;
+                }
+                futex::wait(&self.state, AWAITED);
+            }
+        }
+    }
+
+    fn complete(&self) {
+        if self.state.swap(COMPLETED, AcqRel) == AWAITED {
+            futex::wake_all(&self.state);
+        }
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl Once {
+    #[inline]
+    pub const fn new() -> Once {
+        Once { state: futex::zero() }
+    }
+
+    #[inline]
+    pub fn is_completed(&self) -> bool {
+        self.state.load(Acquire) == COMPLETED
+    }
+
+    /// The first call runs `work`, and any other waits for that one to end.
+    #[partial]
+    #[inline]
+    pub fn call_once<F: FnOnce() + Unconditional + Drop>(&self, work: F)
+        panics_only_if {
+            F-FnOnce.call_once-allows this-call work tt panic ⊎ F-Drop.drop-allows this-call work panic
+        }
+    {
+        if !self.is_completed() && self.begin() {
+            let mut finishing = Finishing { once: self, state: POISONED };
+            work();
+            finishing.state = COMPLETED;
+        }
+    }
+
+    /// The first caller gets `true`. Any other gets `false` once that one's work has returned, and
+    /// panics if it unwound.
+    #[partial]
+    fn begin(&self) -> bool {
+        loop {
+            let seen = self.state.load(Acquire);
+            if seen == COMPLETED {
+                return false;
+            }
+            if seen == POISONED {
+                panic!("Once instance has previously been poisoned");
+            }
+
+            let next = if seen == NEW { RUNNING } else { AWAITED };
+            if self.state.compare_exchange(seen, next, AcqRel, Acquire).is_ok() {
+                if seen == NEW {
+                    return true;
+                }
+                futex::wait(&self.state, AWAITED);
+            }
+        }
+    }
+}
+
+/// A closure that unwound leaves it poisoned, as Rust's does, so that no waiter sleeps forever.
+#[cfg(panic = "unwind")]
+const POISONED: u32 = 4;
+
+#[cfg(panic = "unwind")]
+struct Finishing<'a> {
+    once: &'a Once,
+    state: u32,
+}
+
+#[cfg(panic = "unwind")]
+impl Drop for Finishing<'_> {
+    fn drop(&mut self) {
+        if self.once.state.swap(self.state, AcqRel) == AWAITED {
+            futex::wake_all(&self.once.state);
+        }
+    }
+}
+
+impl Debug for Once {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("Once { .. }")
+    }
+}

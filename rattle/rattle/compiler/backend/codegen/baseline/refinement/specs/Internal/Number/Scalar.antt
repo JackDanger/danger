@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/number/scalar.rt` emits, and the arms of `src/statement/assign.rt` that
+-- use it.
+
+from Rattle.assembler.specs.Assembler use Fragment, Given, Is, Nothing, When, ◌▹◌
+from Rattle.x64_refinement.specs.Instructions use
+    Above, AboveOrEqual, Adc, Add, Alu, And, Below, BelowOrEqual, Cmov, Cmp, Condition, Cqo, Div,
+    Equal, Greater, GreaterOrEqual, Idiv, Imul, Less, LessOrEqual, Mov, NotEqual, Or, Rax, Rcx, Rdi,
+    Rdx, Reg, Rsi, Sar, Sbb, Shift, ShiftOp, Shl, Shr, Source, Sub, Xor
+from Rattle.x64_refinement.specs.Internal.Call use WordOf
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    Extend, IsScalar, LoadScalar, Never, PrepareSource, as_scalar, has_sign, is_scalar,
+    operand_repr, operand_source, small
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Scalar, a_bool, a_float, an_int, is_long, repr_of
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    ChangeFormat, ConvertToFloat, ConvertToInt, FloatBinary, FloatUnary, FusedMulAdd, SetBit
+from Rattle.x64_refinement.specs.Internal.Number.Integer use
+    AddExactly, ExactProduct, IntegerUnary, MoveBits, Narrow, Ordering, SignOf, all_ones, less
+from RattleLanguage.Syntax use
+    BinaryOp, Operand, Ty, UnaryOp, add, bit_and, bit_deposit, bit_extract, bit_or, bit_xor,
+    carryless_mul, div, eq, ge, gt, le, lt, mul, ne, neg, rem, rotate_left, rotate_right,
+    saturating, shl, shr, strict, sub, three_way, wrapping
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+
+abbrev pub Unary : UnaryOp → Scalar → Fragment
+Unary operator (a_float format) = FloatUnary format operator
+Unary neg (an_int _) = Is (Imul Rax all_ones)
+Unary UnaryOp.not a_bool = Is (Alu Xor Rax (small 1))
+Unary UnaryOp.not (an_int ty) = Is (Alu Xor Rax all_ones) ▹ Extend (an_int ty)
+Unary operator kind = IntegerUnary operator kind
+
+abbrev pub Divide : (signed : Bool) (right : Source) → Fragment
+Divide true right = Is (Mov Rcx right) ▹ Is Cqo ▹ Is (Idiv Rcx)
+Divide false right = Is (Mov Rcx right) ▹ Is (Mov Rdx (small 0)) ▹ Is (Div Rcx)
+
+abbrev pub ShiftBy : ShiftOp → (right : Source) → Fragment
+ShiftBy operator right = Is (Mov Rcx right) ▹ Is (Shift operator Rax)
+
+abbrev pub CompareWith : Condition → (right : Source) → Fragment
+CompareWith condition right = Is (Alu Cmp Rax right) ▹ SetBit condition
+
+-- The operators that `word_binary` compiles.
+abbrev pub IsCompiled : BinaryOp → Type 0
+IsCompiled (add saturating) = ⊥
+IsCompiled (sub saturating) = ⊥
+IsCompiled (mul saturating) = ⊥
+IsCompiled (div wrapping) = ⊥
+IsCompiled (div saturating) = ⊥
+IsCompiled (rem wrapping) = ⊥
+IsCompiled (rem saturating) = ⊥
+IsCompiled (shl wrapping) = ⊥
+IsCompiled (shr wrapping) = ⊥
+IsCompiled (BinaryOp.min _) = ⊥
+IsCompiled (BinaryOp.max _) = ⊥
+IsCompiled (BinaryOp.minimum _) = ⊥
+IsCompiled (BinaryOp.maximum _) = ⊥
+IsCompiled BinaryOp.bit_nand = ⊥
+IsCompiled rotate_left = ⊥
+IsCompiled rotate_right = ⊥
+IsCompiled bit_deposit = ⊥
+IsCompiled bit_extract = ⊥
+IsCompiled carryless_mul = ⊥
+IsCompiled three_way = ⊥
+IsCompiled _ = Unit
+
+abbrev pub is_common : BinaryOp → Bool
+is_common (add saturating) = false
+is_common (sub saturating) = false
+is_common (mul saturating) = false
+is_common (add _) = true
+is_common (sub _) = true
+is_common (mul _) = true
+is_common (div strict) = true
+is_common (rem strict) = true
+is_common (shl strict) = true
+is_common (shr strict) = true
+is_common bit_and = true
+is_common bit_or = true
+is_common bit_xor = true
+is_common eq = true
+is_common ne = true
+is_common lt = true
+is_common le = true
+is_common gt = true
+is_common ge = true
+is_common _ = false
+
+abbrev pub ReplaceMinusOne : Fragment
+ReplaceMinusOne =
+    Is (Mov Rdi (Reg Rcx))
+    ▹ Is (Alu Cmp Rcx all_ones)
+    ▹ Is (Cmov Equal Rcx Rsi)
+    ▹ Is (Cmov Equal Rsi Rdi)
+
+abbrev pub DivideWithoutOverflow : (signed : Bool) → Fragment
+DivideWithoutOverflow signed =
+    Is (Mov Rsi (small 1))
+    ▹ When signed ReplaceMinusOne
+    ▹ Divide signed (Reg Rcx)
+    ▹ Is (Mov Rcx (Reg Rsi))
+
+-- The `match` in `integer_binary`, with the right operand in `rcx`.
+abbrev pub IntegerOperator : BinaryOp → Scalar → Fragment
+IntegerOperator (add mode) kind =
+    SignOf Rdx Rax (has_sign kind) ▹ AddExactly Add Adc (has_sign kind) ▹ Narrow mode kind true
+IntegerOperator (sub mode) kind =
+    SignOf Rdx Rax (has_sign kind) ▹ AddExactly Sub Sbb (has_sign kind) ▹ Narrow mode kind true
+IntegerOperator (mul mode) kind = ExactProduct (has_sign kind) ▹ Narrow mode kind (has_sign kind)
+IntegerOperator (div mode) kind =
+    DivideWithoutOverflow (has_sign kind)
+    ▹ ExactProduct (has_sign kind)
+    ▹ Narrow mode kind (has_sign kind)
+IntegerOperator (rem _) kind = DivideWithoutOverflow (has_sign kind) ▹ Is (Mov Rax (Reg Rdx))
+IntegerOperator (BinaryOp.min _) kind =
+    Is (Alu Cmp Rcx (Reg Rax)) ▹ Is (Cmov (less (has_sign kind)) Rax Rcx)
+IntegerOperator (BinaryOp.max _) kind =
+    Is (Alu Cmp Rax (Reg Rcx)) ▹ Is (Cmov (less (has_sign kind)) Rax Rcx)
+IntegerOperator three_way kind = Is (Alu Cmp Rax (Reg Rcx)) ▹ Ordering (has_sign kind)
+IntegerOperator BinaryOp.bit_nand kind = Is (Alu And Rax (Reg Rcx)) ▹ Unary UnaryOp.not kind
+IntegerOperator operator kind = MoveBits operator kind ▹ Extend kind
+
+-- The `match` in `binary`.
+abbrev pub WordOperator : (signed : Bool) (right : Source) → BinaryOp → Fragment
+WordOperator _ right (add _) = Is (Alu Add Rax right)
+WordOperator _ right (sub _) = Is (Alu Sub Rax right)
+WordOperator _ right (mul _) = Is (Imul Rax right)
+WordOperator signed right (div _) = Divide signed right
+WordOperator signed right (rem _) = Divide signed right ▹ Is (Mov Rax (Reg Rdx))
+WordOperator _ right bit_and = Is (Alu And Rax right)
+WordOperator _ right bit_or = Is (Alu Or Rax right)
+WordOperator _ right bit_xor = Is (Alu Xor Rax right)
+WordOperator _ right (shl _) = ShiftBy Shl right
+WordOperator signed right (shr _) = ShiftBy (cond signed Sar Shr) right
+WordOperator _ right eq = CompareWith Equal right
+WordOperator _ right ne = CompareWith NotEqual right
+WordOperator signed right lt = CompareWith (cond signed Less Below) right
+WordOperator signed right le = CompareWith (cond signed LessOrEqual BelowOrEqual) right
+WordOperator signed right gt = CompareWith (cond signed Greater Above) right
+WordOperator signed right ge = CompareWith (cond signed GreaterOrEqual AboveOrEqual) right
+WordOperator _ _ _ = Never
+
+abbrev pub may_wrap : BinaryOp → Bool
+may_wrap (add wrapping) = true
+may_wrap (sub wrapping) = true
+may_wrap (mul wrapping) = true
+may_wrap (shl _) = true
+may_wrap _ = false
+
+abbrev pub ConvertScalar : (from to : Scalar) → Fragment
+ConvertScalar (a_float from) (a_float to) = ChangeFormat from to
+ConvertScalar (a_float from) (an_int to) = ConvertToInt from to
+ConvertScalar (an_int from) (a_float to) = ConvertToFloat from to
+ConvertScalar _ _ = Nothing
+
+mod _ (plan : Plan) where
+  abbrev pub WordBinary : BinaryOp → Scalar → (right : Operand) → Fragment
+  WordBinary operator kind right = Given (IsCompiled operator) (
+      PrepareSource plan right Rcx
+      ▹ WordOperator (has_sign kind) (operand_source plan right Rcx) operator
+      ▹ When (may_wrap operator) (Extend kind))
+
+  abbrev pub AnyWordBinary : BinaryOp → Scalar → (right : Operand) → Fragment
+  AnyWordBinary operator kind right =
+      let repr = operand_repr plan right in
+      cond (is_common operator && is_scalar repr) (WordBinary operator kind right) (
+        Given (is_scalar repr || is_long plan.shapes repr ≡ true)
+          (WordOf plan Rcx right 0 ▹ IntegerOperator operator kind))
+
+  abbrev pub Binary : BinaryOp → Scalar → (right : Operand) → Fragment
+  Binary operator (a_float format) right = FloatBinary plan operator format right
+  Binary operator kind right = AnyWordBinary operator kind right
+
+  -- `self.scalar(ty)`, which refuses any other type.
+  abbrev pub WithScalar : Ty → (Scalar → Fragment) → Fragment
+  WithScalar ty fragment =
+      Given (IsScalar (repr_of plan.shapes ty)) (fragment (as_scalar (repr_of plan.shapes ty)))
+
+  abbrev pub UnaryValue : UnaryOp → Ty → Operand → Fragment
+  UnaryValue operator ty source =
+      WithScalar ty λ kind. LoadScalar plan Rax source ▹ Unary operator kind
+
+  abbrev pub BinaryValue : BinaryOp → Ty → (left right : Operand) → Fragment
+  BinaryValue operator ty left right =
+      WithScalar ty λ kind. LoadScalar plan Rax left ▹ Binary operator kind right
+
+  abbrev pub MulAddValue : Ty → (a b c : Operand) → Fragment
+  MulAddValue ty a b c = WithScalar ty λ kind. FusedMulAdd plan kind a b c
+
+  -- For both `cast` and `rounding_cast`.
+  abbrev pub CastValue : (from to : Ty) → Operand → Fragment
+  CastValue from to source =
+      WithScalar from λ old. WithScalar to λ new. LoadScalar plan Rax source ▹ ConvertScalar old new
+
+  abbrev pub TruncatedValue : (from to : Ty) → Operand → Fragment
+  TruncatedValue from to source =
+      WithScalar from
+        λ old. WithScalar to λ new. LoadScalar plan Rax source ▹ ConvertScalar old new ▹ Extend new

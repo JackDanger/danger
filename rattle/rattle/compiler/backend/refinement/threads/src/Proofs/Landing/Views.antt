@@ -1,0 +1,462 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Events that change what is known or held, and no store.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleFunction.Processor use Encoding
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Value use BlockId, Byte
+from RattleMachine.History use Access, Location, View, collide, conflict, same_location
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Proofs.Landing.Facts use
+    Has, conflict_commutes, covers_parts, found_after, found_in_longer, never_both,
+    plain_write_conflicts, share_a_byte, true_or_false
+from RattleThreads.Proofs.Landing.Invariant use
+    Bars, HasWritten, IsCoherent, IsListed, IsSecret, Knowledge, Release, Scene, UnlistedPuts,
+    Unseen, final_of_equal, final_of_same, written_is_unsettled
+from RattleThreads.Proofs.Landing.Ledger use atomic_at
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- More is known, but nothing that had to stay unseen.
+pub record Hides (old new : Knowledge) (Matters : ThreadId → (due : ℕ) → Type 0) : Type 0 where
+  pub accesses : (number : ℕ) (it : Access)
+      → get_elem? old.accesses number ≡ some it
+      → get_elem? new.accesses number ≡ some it
+  pub unseen : (id : ThreadId) (number due : ℕ)
+      → number < length old.accesses
+      → Matters id due
+      → Unseen old id number due
+      → Unseen new id number due
+
+mod _ {old new : Knowledge} {Matters : ThreadId → ℕ → Type 0} (hides : Hides old new Matters) where
+  pub still_bars : (id : ThreadId) (due : ℕ) (it : Access)
+      → Matters id due
+      → Bars old id due it
+      → Bars new id due it
+  still_bars id due _ matters (number, earlier, found, clash, unseen) = (number, earlier,
+      hides.accesses _ _ found, clash,
+      hides.unseen id number due (index_in_bounds _ number _ found) matters unseen)
+
+  pub still_secret : (id : ThreadId) (it : Access)
+      → ((due : ℕ) → Matters id due)
+      → IsSecret old id it
+      → IsSecret new id it
+  still_secret id _ matters (number, found, unseen) = (number, hides.accesses _ _ found,
+      λ due.
+        hides.unseen id number due (index_in_bounds _ number _ found) (matters due) (unseen due))
+
+-- The thread has a buffered store, or holds an access.
+abbrev pub IsBusy : Scene → ThreadId → Type 0
+IsBusy scene id =
+    ((due address n : ℕ) × scene.Puts id due address n) ⊎ ((it : Access) × scene.Held id it)
+
+pub has_start :
+    (location : Location) → 0 < location.addresses.size → Has location location.addresses.start
+has_start location has_bytes = grind_qf
+
+pub listed_puts : {scene : Scene} {location : Location} {it : Release}
+    → IsListed scene location it
+    → (n : ℕ) × scene.Puts it.thread it.due location.addresses.start n
+listed_puts {location} listed =
+    let found = listed.value _ (has_start location listed.has_bytes) in (found.0, found.1)
+
+mod _ (scene : Scene) (holds : IsCoherent scene) where
+  -- Threads learn of what has landed, and so does all that an idle thread knows.
+  pub coherent_learned : (views : ThreadId → View) (landed : View)
+      → ((id : ThreadId) (number : ℕ)
+          → views id number ≡ true
+          → (scene.known.views id number ≡ true) ⊎ (landed number ≡ true))
+      → ((id : ThreadId) (number : ℕ) → scene.known.views id number ≡ true → views id number ≡ true)
+      → ((number : ℕ)
+          → landed number ≡ true
+          → (scene.known.landed number ≡ true)
+            ⊎ ((id : ThreadId) × (scene.known.views id number ≡ true) × ¬ (IsBusy scene id)))
+      → ((number : ℕ) → scene.known.landed number ≡ true → landed number ≡ true)
+      → IsCoherent (record scene { known.views = views; known.landed = landed })
+  coherent_learned views landed from_views to_views from_landed to_landed =
+      let new : Knowledge = record scene.known { views = views; landed = landed } in
+      let below : (number : ℕ) → landed number ≡ true → number < length scene.known.accesses =
+        λ number it. elim (from_landed number it) [
+          | inl old ↦ holds.bounded.landed _ old
+          | inr idle ↦ holds.bounded.views _ _ idle.1
+        ] in
+      let hides : Hides scene.known new (λ id _. IsBusy scene id) = record {
+        accesses = λ _ _ found. found;
+        unseen = λ id number due _ busy unseen.
+            let not_landed : ¬ (landed number ≡ true) = λ it. elim (from_landed number it) [
+              | inl old ↦ unseen.not_landed old
+              | inr idle ↦ idle.2 (subst⁻¹ (IsBusy scene) (unseen.by_others idle.0 idle.1) busy)
+            ] in
+            record {
+              not_landed = not_landed;
+              by_others = λ other it. elim (from_views other number it) [
+                | inl old ↦ unseen.by_others other old
+                | inr now ↦ absurd (not_landed now)
+              ];
+              till_due = unseen.till_due;
+            };
+      } in
+      record {
+        bounded = record {
+          views = λ id number it. elim (from_views id number it) [
+            | inl old ↦ holds.bounded.views _ _ old
+            | inr now ↦ below _ now
+          ];
+          landed = below;
+          released = holds.bounded.released;
+        };
+        one_place = holds.one_place;
+        flat = holds.flat;
+        guarded = λ id due address n it puts placed has.
+            elim (holds.guarded id due address n it puts placed has) [
+              | inl bars ↦ inl (still_bars hides id due it (inl (due, address, n, puts)) bars)
+              | inr listed ↦ inr listed
+            ];
+        loose_alone = holds.loose_alone;
+        held = λ id it held. ((holds.held id it held).0,
+            still_secret hides id it (λ _. inr (it, held)) (holds.held id it held).1);
+        held_apart = holds.held_apart;
+        held_calm = holds.held_calm;
+        settled = λ location message it.
+            let old = holds.settled location message it in
+            record {
+              placed = old.placed;
+              value = old.value;
+              view = λ number seen. to_landed number (old.view number seen);
+              trimmed = old.trimmed;
+              not_held = old.not_held;
+            };
+        listed = λ location it listed.
+            let old = holds.listed location it listed in
+            record {
+              settled = old.settled;
+              has_bytes = old.has_bytes;
+              value = old.value;
+              is_late = old.is_late;
+              access = old.access;
+              unseen =
+                  hides.unseen _ _ _ (index_in_bounds _ it.message.access _ old.access)
+                    (inl
+                      (it.due, location.addresses.start, (listed_puts old).0, (listed_puts old).1))
+                    old.unseen;
+              view =
+                  λ number seen. (to_views _ _ (old.view number seen).0, (old.view number seen).1);
+              firm = old.firm;
+              shape = old.shape;
+            };
+      }
+
+  -- A held write bars every other access to its bytes.
+  pub write_bars : (id : ThreadId) (due address : ℕ) (new : Access)
+      → HasWritten scene id new.location.block address
+      → Has new.location address
+      → Bars scene.known id due new
+  write_bars id due address new (it, held, is_write, covering) has =
+      let parts = covers_parts it.location new.location.block address covering in
+      let secret = (holds.held id it held).1 in
+      (secret.0, it, secret.1,
+        plain_write_conflicts it new is_write (holds.held id it held).0
+          (share_a_byte it.location new.location address parts.0 parts.1 has),
+        secret.2 due)
+
+  pub write_is_alone : (id other : ThreadId) (address : ℕ) (theirs : Access)
+      → HasWritten scene id theirs.location.block address
+      → scene.Held other theirs
+      → Has theirs.location address
+      → id ≡ other
+  write_is_alone id other address theirs (it, held, is_write, covering) also has =
+      let parts = covers_parts it.location theirs.location.block address covering in
+      holds.held_apart id other it theirs held also (
+        plain_write_conflicts it theirs is_write (holds.held id it held).0
+          (share_a_byte it.location theirs.location address parts.0 parts.1 has))
+
+  pub coherent_reshaped :
+      (flat : ℕ → ℕ) (Place : ℕ → BlockId → Type 0) (Held : ThreadId → Access → Type 0)
+      (Means : Encoding)
+      → ((address : ℕ) → flat address ≡ scene.flat address)
+      → ((id : ThreadId) (it : Access) → Held id it → scene.Held id it)
+      → ((it : Byte) (actual : ℕ) → scene.Means it actual → Means it actual)
+      → ((address : ℕ) (a b : BlockId) → Place address a → Place address b → a ≡ b)
+      → ((address : ℕ) (block : BlockId)
+          → Place address block
+          → scene.Place address block
+            ⊎ ((id : ThreadId) (due n : ℕ)
+                → scene.Puts id due address n
+                → HasWritten scene id block address))
+      → ((address : ℕ) (block : BlockId)
+          → scene.Place address block
+          → Place address block ⊎ ((id : ThreadId) × HasWritten scene id block address))
+      → IsCoherent (record scene { flat = flat; Place = Place; Held = Held; Means = Means })
+  coherent_reshaped flat Place Held Means same_flat fewer weaker one_place gained lost = record {
+    bounded = holds.bounded;
+    one_place = one_place;
+    flat = λ address. final_of_equal refl (same_flat address) (holds.flat address);
+    guarded = λ id due address n it puts placed has. elim (gained address _ placed) [
+      | inl old ↦ holds.guarded id due address n it puts old has
+      | inr wrote ↦ inl (write_bars id due address it (wrote id due n puts) has)
+    ];
+    loose_alone = holds.loose_alone;
+    held = λ id it held. holds.held id it (fewer _ _ held);
+    held_apart =
+        λ id other a b one two. holds.held_apart id other a b (fewer _ _ one) (fewer _ _ two);
+    held_calm = λ id other it due address n held placed has puts. elim (gained address _ placed) [
+      | inl old ↦ holds.held_calm id other it due address n (fewer _ _ held) old has puts
+      | inr wrote ↦ write_is_alone other id address it (wrote other due n puts) (fewer _ _ held) has
+    ];
+    settled = λ location message it.
+        let old = holds.settled location message it in
+        record {
+          placed = λ address has. elim (lost address _ (old.placed address has)) [
+            | inl still ↦ still
+            | inr wrote ↦ absurd (written_is_unsettled old wrote.0 address has wrote.1)
+          ];
+          value = λ address has.
+              let found = old.value address has in (found.0, found.1, weaker _ _ found.2);
+          view = old.view;
+          trimmed = old.trimmed;
+          not_held = λ id mine held. old.not_held id mine (fewer _ _ held);
+        };
+    listed = λ location it listed.
+        let old = holds.listed location it listed in
+        record {
+          settled = old.settled;
+          has_bytes = old.has_bytes;
+          value = λ address has.
+              let found = old.value address has in (found.0, found.1, weaker _ _ found.2);
+          is_late = old.is_late;
+          access = old.access;
+          unseen = old.unseen;
+          view = old.view;
+          firm = old.firm;
+          shape = old.shape;
+        };
+  }
+
+-- ## Recording an access
+
+-- The access doesn't race, even if its thread has first learned all that has landed.
+abbrev pub SeesConflicts : Knowledge → ThreadId → Access → Type 0
+SeesConflicts known id new =
+    (number : ℕ) (old : Access)
+    → get_elem? known.accesses number ≡ some old
+    → conflict old new ≡ true
+    → (known.views id number ≡ true) ⊎ (known.landed number ≡ true)
+
+pub only_own_bars : {known : Knowledge} (id other : ThreadId) (due : ℕ) (new : Access)
+    → SeesConflicts known id new
+    → Bars known other due new
+    → id ≡ other
+only_own_bars id _ _ _ sees (number, old, found, clash, unseen) =
+    elim (sees number old found clash) [
+      | inl own ↦ unseen.by_others id own
+      | inr landed ↦ absurd (unseen.not_landed landed)
+    ]
+
+pub only_own_held : {scene : Scene}
+    → IsCoherent scene
+    → (id other : ThreadId) (new it : Access) → SeesConflicts scene.known id new
+    → scene.Held other it
+    → conflict it new ≡ true
+    → id ≡ other
+only_own_held holds id other new it sees held clash =
+    let secret = (holds.held other it held).1 in
+    only_own_bars id other 0 new sees (secret.0, it, secret.1, clash, secret.2 0)
+
+-- The access leaves this location's messages.
+abbrev pub Spares : Access → Location → Type 0
+Spares new location = conflict new (atomic_at location false) ≡ false
+
+abbrev pub with_access : Scene → ThreadId → Access → (views : ThreadId → View) → Scene
+with_access scene id new views = record scene {
+  known.accesses = scene.known.accesses ++ [ new ];
+  known.views = views;
+  Listed = λ location it. scene.Listed location it × Spares new location;
+  Settled = λ location it. scene.Settled location it × Spares new location;
+  Held = λ other it. scene.Held other it ⊎ ((other ≡ id) × (it ≡ new) × (new.is_atomic ≡ false));
+}
+
+clash_with_release : (new : Access) (location : Location)
+    → conflict new (atomic_at location false) ≡ true
+    → conflict (atomic_at location true) new ≡ true
+clash_with_release new location clash =
+    conflict_commutes (atomic_at location true) new
+    ∙ weaker (collide new.location location) new.writes
+        (new.is_atomic && true && same_location new.location location) clash
+  where
+    weaker : (a b c : Bool) → a && (b || false) && not c ≡ true → a && (b || true) && not c ≡ true
+    weaker a b c it = grind_qf
+
+clash_with_atomic : (new it : Access)
+    → it.is_atomic ≡ true
+    → conflict new (atomic_at it.location false) ≡ true
+    → conflict new it ≡ true
+clash_with_atomic new it is_atomic clash = rw is_atomic (
+    weaker (collide new.location it.location) new.writes
+      (new.is_atomic && true && same_location new.location it.location) it.writes clash)
+  where
+    weaker : (a b c d : Bool) → a && (b || false) && not c ≡ true → a && (b || d) && not c ≡ true
+    weaker a b c d given = grind_qf only given
+
+mod _ (scene : Scene) (holds : IsCoherent scene) (id : ThreadId) (new : Access)
+    (views : ThreadId → View)
+    (from_views : (other : ThreadId) (number : ℕ)
+      → views other number ≡ true
+      → (scene.known.views other number ≡ true)
+        ⊎ (scene.known.landed number ≡ true)
+        ⊎ ((other ≡ id) × (number ≡ length scene.known.accesses))) where
+  pub new_is_unseen :
+      (due : ℕ) → Unseen (with_access scene id new views).known id (length scene.known.accesses) due
+  new_is_unseen _ = record {
+    not_landed = λ it. omega (holds.bounded.landed _ it);
+    by_others = λ other it. elim (from_views other _ it) [
+      | inl old ↦ absurd (omega (holds.bounded.views _ _ old))
+      | inr (inl old) ↦ absurd (omega (holds.bounded.landed _ old))
+      | inr (inr own) ↦ own.0
+    ];
+    till_due = λ other it. absurd (omega (holds.bounded.released _ _ it));
+  }
+
+  access_hides : Hides scene.known (with_access scene id new views).known λ _ _. Unit {0}
+  access_hides = record {
+    accesses = λ number _ found. found_in_longer _ _ number found;
+    unseen = λ owner number due below _ unseen. record {
+      not_landed = unseen.not_landed;
+      by_others = λ other it. elim (from_views other number it) [
+        | inl old ↦ unseen.by_others other old
+        | inr (inl old) ↦ absurd (unseen.not_landed old)
+        | inr (inr own) ↦ absurd (omega own.1)
+      ];
+      till_due = unseen.till_due;
+    };
+  }
+
+  pub coherent_recorded :
+      ((other : ThreadId) (number : ℕ)
+        → scene.known.views other number ≡ true
+        → views other number ≡ true)
+      → SeesConflicts scene.known id new
+      → IsCoherent (with_access scene id new views)
+  coherent_recorded to_views sees =
+      let longer = length-append scene.known.accesses [ new ] in
+      record {
+        bounded = record {
+          views = λ other number it. elim (from_views other number it) [
+            | inl old ↦ omega (holds.bounded.views _ _ old, longer)
+            | inr (inl old) ↦ omega (holds.bounded.landed _ old, longer)
+            | inr (inr own) ↦ omega (own.1, longer)
+          ];
+          landed = λ number it. omega (holds.bounded.landed _ it, longer);
+          released = λ due number it. omega (holds.bounded.released _ _ it, longer);
+        };
+        one_place = holds.one_place;
+        flat = holds.flat;
+        guarded = λ other due address n it puts placed has.
+            elim (holds.guarded other due address n it puts placed has) [
+              | inl bars ↦ inl (still_bars access_hides other due it tt bars)
+              | inr (is_atomic, (release, listed, by, when)) ↦
+                  elim (true_or_false (conflict new (atomic_at it.location false))) [
+                    | inr spares ↦ inr (is_atomic, (release, (listed, spares), by, when))
+                    | inl clash ↦
+                        let old = holds.listed _ release listed in
+                        let own : id ≡ other =
+                          only_own_bars id release.thread release.due new sees
+                            (release.message.access, atomic_at it.location true, old.access,
+                              clash_with_release new it.location clash, old.unseen)
+                          ∙ by in
+                        inl (length scene.known.accesses, new,
+                          found_after scene.known.accesses new [],
+                          clash_with_atomic new it is_atomic clash,
+                          subst
+                            (λ owner.
+                              Unseen (with_access scene id new views).known owner
+                                (length scene.known.accesses) due)
+                            own (new_is_unseen due))
+                  ]
+            ];
+        loose_alone = holds.loose_alone;
+        held = λ other it. elim [
+          | inl held ↦ ((holds.held other it held).0,
+              still_secret access_hides other it (λ _. tt) (holds.held other it held).1)
+          | inr (own, same, is_plain) ↦ (ap (λ (a : Access). a.is_atomic) same ∙ is_plain,
+              subst⁻¹ (λ owner. IsSecret (with_access scene id new views).known owner it) own
+                (length scene.known.accesses,
+                  found_after scene.known.accesses new [] ∙ ap some (sym same), new_is_unseen))
+        ];
+        held_apart = λ one two a b. elim [
+          | inl first ↦ elim [
+            | inl second ↦ holds.held_apart one two a b first second
+            | inr (own, same, _) ↦ λ clash. sym (
+                own
+                ∙ only_own_held holds id one new a sees first (ap (conflict a) (sym same) ∙ clash))
+          ]
+          | inr (own, same, _) ↦ elim [
+            | inl second ↦ λ clash.
+                own
+                ∙ only_own_held holds id two new b sees second
+                    (ap (conflict b) (sym same) ∙ conflict_commutes b a ∙ clash)
+            | inr (also, _, _) ↦ λ _. own ∙ sym also
+          ]
+        ];
+        held_calm = λ one other it due address n. elim [
+          | inl held ↦ holds.held_calm one other it due address n held
+          | inr (own, same, is_plain) ↦ λ placed has puts.
+              elim (holds.guarded other due address n it puts placed has) [
+                | inl bars ↦ sym (
+                    own
+                    ∙ only_own_bars id other due new sees
+                        (subst (Bars scene.known other due) same bars))
+                | inr listed ↦
+                    absurd (never_both listed.0 (ap (λ (a : Access). a.is_atomic) same ∙ is_plain))
+              ]
+        ];
+        settled = λ location message it.
+            let old = holds.settled location message it.0 in
+            record {
+              placed = old.placed;
+              value = λ address has.
+                  let found = old.value address has in
+                  (found.0,
+                    final_of_same
+                      (UnlistedPuts scene.Puts
+                        (λ release. scene.Listed location release × Spares new location) address)
+                      found.1 (λ _ _ puts. (puts.0, λ release listed. puts.1 release listed.0))
+                      λ _ _ puts. (puts.0, λ release listed. puts.1 release (listed, it.1)),
+                    found.2);
+              view = old.view;
+              trimmed = old.trimmed;
+              not_held = λ other mine. elim [
+                | inl held ↦ old.not_held other mine held
+                | inr (_, same, is_plain) ↦ λ is_write collides.
+                    never_both
+                      (plain_write_conflicts mine (atomic_at location false) is_write
+                        (ap (λ (a : Access). a.is_atomic) same ∙ is_plain) collides)
+                      (ap (λ a. conflict a (atomic_at location false)) same ∙ it.1)
+              ];
+            };
+        listed = λ location it listed.
+            let old = holds.listed location it listed.0 in
+            record {
+              settled = (old.settled.0, (old.settled.1, listed.1));
+              has_bytes = old.has_bytes;
+              value = old.value;
+              is_late = λ other due address n has puts.
+                  elim (old.is_late other due address n has puts) [
+                    | inl early ↦ inl early
+                    | inr (release, also, by, when) ↦ inr (release, (also, listed.1), by, when)
+                  ];
+              access = found_in_longer _ _ it.message.access old.access;
+              unseen =
+                  access_hides.unseen _ _ _ (index_in_bounds _ it.message.access _ old.access) tt
+                    old.unseen;
+              view =
+                  λ number seen. (to_views _ _ (old.view number seen).0, (old.view number seen).1);
+              firm = old.firm;
+              shape = old.shape;
+            };
+      }

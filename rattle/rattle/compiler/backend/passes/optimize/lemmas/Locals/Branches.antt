@@ -1,0 +1,397 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Propagation through a `Cond` or a `Switch`, one arm at a time.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.mir.specs.Bodies use Body as Packed, arms_with, body_of
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Facts use
+    forget_all-joined, forgets_alike, forgets_some, implies_by, implies_itself, implies_twice
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Operands use
+    each_with_last, new_cond_lem, new_switch_lem
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Propagation use
+    assigned_since, covers_itself, covers_less, expects_first, expects_less, expects_second,
+    follows_instead, follows_settled, follows_twice, follows_with, settled, stands_among, steps_by,
+    suited, suits_anyway
+from Rattle.mir_optimizer.specs.Propagating.Facts use facts_of, forget_all
+from Rattle.mir_optimizer.specs.Propagating.Knowledge use IsAmong, Knowledge, NamesOwn, types_of
+from Rattle.mir_optimizer.specs.Propagating.Propagation use
+    AddsArm, ArmsDone, Assumes, Follows, Forgets, IsArm, Recalls, Selects, State, Steps, Suits,
+    arms_left, at_join, facts_at, is_cond, taken_by, taken_from, with_events, with_value
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    IsBranchOf, cond_branch, first_arm, other_arms, switch_branch
+from Rattle.mir_optimizer.specs.Traversal.Writing use
+    arm_bodies, keyed_bodies, new_branch, optional, with_bodies
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsEvent use Event
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateJoin use Join
+from Rattle.mir_optimizer.types use walk-Branch as Branch
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use goes_on
+from RattleLanguage.Options use find, is_some, only_if
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Body, Local, Statement, Ty, constant, copy, skip, ◌⨾◌
+from RattleMirOptimizer.Operands use EachBy, arm_for, both_empty, both_next
+from RattleMirOptimizer.Proofs.Locals.Numbers use is_some-only_if
+from RattleMirOptimizer.Propagate use
+    Covers, Ending, Facts, Implies, InArm, IsOrFaults, Propagated, Replaced, forgetting,
+    of_common_arm, of_cond, of_known_cond, of_known_switch, of_switch
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use Option as Maybe, none as None, some, some as Some
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+abbrev pub with_arm : (is_reached : Bool) → Join → Maybe Operand → List Local → Join
+with_arm is_reached join value more =
+    cond is_reached
+      (record {
+        is_reached = true;
+        assigned = join.assigned ++ more;
+        only = cond join.is_reached None value;
+      })
+      join
+
+without_value :
+    (x : Local) (value : Maybe Operand) (facts : Facts) → Implies (with_value x value facts) facts
+without_value _ (Some _) _ = implies_by _ _ λ _ h. inr h
+without_value _ None _ = implies_itself
+
+mod _ (x : Local) (value : Maybe Operand) (more : List Local) (facts : Facts) (after : Ending) where
+  abbrev Reaches : Join → Type 0
+  Reaches it = Covers (only_if it.is_reached (at_join x it facts)) after
+
+  both_reach : (join : Join) (goes_on : Bool)
+      → Reaches (with_arm goes_on join value more)
+      → Reaches join × Covers (only_if goes_on (forget_all more (with_value x value facts))) after
+  both_reach _ false h = (h, tt)
+  both_reach record { is_reached = false; assigned = before; only = _ } true h =
+      let own = with_value x value facts in
+      (tt,
+        covers_less true after (forgets_alike more (forgets_some before own))
+          (subst (λ it. Covers (some it) after) (forget_all-joined before more own) h))
+  both_reach record { is_reached = true; assigned = before; only = only } true h =
+      let it = subst (λ own. Covers (some own) after) (forget_all-joined before more facts) h in
+      (covers_less true after
+          (implies_twice (forgets_alike before (without_value x only facts))
+            (forgets_some more (forget_all before facts)))
+          it,
+        covers_less true after
+          (forgets_alike more
+            (implies_twice (without_value x value facts) (forgets_some before facts)))
+          it)
+
+mod _ (join : Join) (value : Maybe Operand) (more : List Local) (facts : Facts) where
+  still_joined : (before : List Local)
+      → Implies (forget_all join.assigned facts) (forget_all before facts)
+      → (goes_on : Bool)
+      → Implies
+          (forget_all (with_arm goes_on join value more).assigned facts)
+          (forget_all (before ++ more) facts)
+  still_joined before h true =
+      subst₂ Implies (sym (forget_all-joined join.assigned more facts))
+        (sym (forget_all-joined before more facts)) (forgets_alike more h)
+  still_joined before h false =
+      subst (Implies (forget_all join.assigned facts)) (sym (forget_all-joined before more facts))
+        (implies_twice h (forgets_some more (forget_all before facts)))
+
+pub adds_arm :
+    (s t : State) (assumed : Knowledge) (test : Local × Bool) (join : Join) (old : Arm) (new : Body)
+    (goes_on : Bool) (events : List Event) (value : Maybe Operand)
+    → Assumes s.knowledge assumed test old.keys value
+    → Steps (record s { knowledge = assumed }) t goes_on (body_of old.body) new
+    → ((later : List Event)
+        → t.knowledge.facts ≡ later ++ s.knowledge.facts
+        → events ≡ s.knowledge.facts)
+    → AddsArm s
+        (with_events t events)
+        test join
+        (with_arm goes_on join value (drop (length s.assigned) t.assigned))
+        old new
+adds_arm s t _ test join old new goes_on events value assumes steps restores start olds news done =
+    let inner =
+      (subst
+        (λ (k : Knowledge). Steps (record s { knowledge = k }) t goes_on (body_of old.body) new)
+        assumes.same steps).by in
+    let it = inner.follows in
+    let same : events ≡ s.knowledge.facts =
+      restores (it.later ++ assumes.later)
+        (it.events ∙ sym (append_assoc it.later assumes.later s.knowledge.facts)) in
+    let same_facts : facts_at s ≡ facts_at start = ap facts_of done.same_events in
+    let second : Follows s (with_events t events) inner.more = record {
+      fits = it.fits;
+      types = it.types;
+      later = [];
+      events = same;
+      assigned = it.assigned;
+      survive =
+          subst (λ own. Implies (facts_of own) (forget_all inner.more (facts_at s))) (sym same)
+            (forgets_some inner.more (facts_at s));
+      depth = it.depth;
+      exited = it.exited;
+      kept = it.kept;
+    } in
+    let first = done.by.follows in
+    subst
+      (λ more.
+        ArmsDone start (with_events t events) test (with_arm goes_on join value more)
+          (olds ++ [ old ]) (news ++ [ new ]))
+      (sym (assigned_since second))
+      (record {
+        by = record {
+          more = done.by.more ++ inner.more;
+          follows = follows_twice first second;
+          holds = λ c types exits suits expects after reaches.
+              let earlier = suited second suits in
+              let (others, own) =
+                both_reach test.0 value inner.more (facts_at start) after join goes_on reaches in
+              let keeps = forgets_alike inner.more (
+                subst (λ it. Implies it (facts_at s)) (sym assumes.holds)
+                  (without_value test.0 value (facts_at s))) in
+              let last : IsArm c types exits (facts_at s) test after old new =
+                (facts_of (assumes.later ++ s.knowledge.facts),
+                  forgetting implies_itself
+                    (inner.holds c types exits (suits_anyway t events suits)
+                      (expects_less keeps (expects_second first second expects)))
+                    (covers_less goes_on after it.survive (
+                      subst (λ facts. Covers (only_if goes_on (forget_all inner.more facts)) after)
+                        (ap (with_value test.0 value) (sym same_facts) ∙ sym assumes.holds) own)),
+                  λ bits selects.
+                    subst
+                      (λ list.
+                        InArm list bits (facts_at s) (copy test.0)
+                          (facts_of (assumes.later ++ s.knowledge.facts)))
+                      earlier.locals (assumes.in_arm bits selects)) in
+              each_with_last {R = IsArm c types exits (facts_at start) test after} old new
+                (subst (λ facts. IsArm c types exits facts test after old new) same_facts last)
+                (done.by.holds c types exits earlier (expects_first first second expects) after
+                  others);
+        };
+        same_events = same ∙ done.same_events;
+        joined =
+            still_joined join value inner.more (facts_at start) done.by.more done.joined goes_on;
+      })
+
+pub no_arms : (s : State) (test : Local × Bool)
+    → ArmsDone s s test (record { is_reached = false; assigned = []; only = None }) [] []
+no_arms s _ = record {
+  by = record {
+    more = [];
+    follows = follows_with s s.terms λ _ h. h;
+    holds = λ _ _ _ _ _ _ _. both_empty;
+  };
+  same_events = refl;
+  joined = implies_itself;
+}
+
+abbrev pub with_first : Maybe Arm → Branch → List Arm
+with_first (Some first) rest = first ∷ arms_left rest
+with_first None _ = []
+
+pub next_arm_lem : (it rest : Branch) (first : Maybe Arm)
+    → first ≡ first_arm it
+    → rest ≡ other_arms it
+    → arms_left it ≡ with_first first rest
+next_arm_lem it _ _ is_first is_rest = by_cases it ∙ sym (ap₂ with_first is_first is_rest)
+  where
+    by_cases : (own : Branch) → arms_left own ≡ with_first (first_arm own) (other_arms own)
+    by_cases record { on_true = Some _; .. } = refl
+    by_cases record { keyed = _ ∷ _; .. } = refl
+    by_cases record { otherwise = Some _; .. } = refl
+    by_cases _ = refl
+
+abbrev with_default : List Arm → Packed → List Arm
+with_default keyed last = keyed ++ [ record { keys = []; body = last } ]
+
+taken_by_lem : (last : Packed) (bits : ℕ) (keyed : List Arm)
+    → taken_by (with_default keyed last) bits ≡ arm_for (arms_with body_of keyed last) bits
+taken_by_lem _ _ [] = refl
+taken_by_lem last bits (first ∷ rest) =
+    by_cases rest
+    ∙ ap (cond (is_some (find (eqb bits) first.keys)) (body_of first.body))
+        (taken_by_lem last bits rest)
+  where
+    by_cases : (others : List Arm)
+        → taken_from first (with_default others last) bits
+          ≡ cond
+              (is_some (find (eqb bits) first.keys))
+              (body_of first.body)
+              (taken_by (with_default others last) bits)
+    by_cases [] = refl
+    by_cases (_ ∷ _) = refl
+
+pub known_branch :
+    {s t : State} {goes_on : Bool} {new : Body} (ty : Ty) (bits : ℕ) {statement : Statement}
+    {branch : Branch}
+    → IsBranchOf statement branch
+    → Replaced (types_of s.knowledge) (facts_at s) (operand_of branch.test) (constant ty bits)
+    → Steps s t goes_on (taken_by (arms_left branch) bits) new
+    → Steps s t goes_on (statement ⨾ skip) new
+known_branch {s} {t} {goes_on} {new} ty bits (cond_branch it on_true on_false) r steps =
+    steps_by _ _ steps λ c types exits suits inner. of_known_cond ty bits (stands_among suits r) (
+      subst
+        (λ test.
+          Propagated c types types exits (facts_at s)
+            (cond test (body_of on_true) (body_of on_false)) new (only_if goes_on (facts_at t)))
+        (is_some-only_if {A = ℕ} (eqb bits 1) 1) inner)
+known_branch {s} {t} {goes_on} {new} ty bits (switch_branch it last) r steps =
+    steps_by _ _ steps λ c types exits suits inner.
+      of_known_switch _ ty bits (stands_among suits r) (
+        subst
+          (λ body.
+            Propagated c types types exits (facts_at s) body new (only_if goes_on (facts_at t)))
+          (taken_by_lem last bits it.keyed) inner)
+
+pub common_branch :
+    {s t : State} {goes_on : Bool} {common new : Body} {statement : Statement} {branch : Branch}
+    → IsBranchOf statement branch
+    → is_cond branch ≡ false
+    → All (IsOrFaults common) (arm_bodies branch)
+    → Steps s t goes_on common new
+    → Steps s t goes_on (statement ⨾ skip) new
+common_branch (cond_branch _ _ _) never _ _ = absurd (std.Bool.true≢false never)
+common_branch {common} (switch_branch it last) _ each steps =
+    steps_by _ _ steps λ c types exits suits inner. of_common_arm (of_arm it.keyed each) inner
+  where
+    of_either : (test : Bool) (a b : Body)
+        → IsOrFaults common a
+        → IsOrFaults common b
+        → IsOrFaults common (cond test a b)
+    of_either true _ _ first _ = first
+    of_either false _ _ _ second = second
+
+    of_arm : (keyed : List Arm)
+        → All (IsOrFaults common) (keyed_bodies keyed [ body_of last ])
+        → (bits : ℕ) → IsOrFaults common (arm_for (arms_with body_of keyed last) bits)
+    of_arm [] all _ = all.0
+    of_arm (first ∷ rest) all bits =
+        of_either (is_some (find (eqb bits) first.keys)) _ _ all.0 (of_arm rest all.1 bits)
+
+has_selected :
+    (bits : ℕ) (keys : List ℕ) → is_some (find (eqb bits) keys) ≡ true → Selects false keys bits
+has_selected _ [] h = absurd (std.Bool.false≢true h)
+has_selected bits [ key ] h =
+    sym ((eqb-eq-true_iff bits key).0 (sym (is_some-only_if (eqb bits key) key) ∙ h))
+has_selected _ _ _ = tt
+
+mod _ (c : Context) (types : List Ty) (exits : List Ending) (facts : Facts) (tested : Local)
+    (after : Ending) where
+  abbrev IsTaken : (bits : ℕ) (old new : Body) → Type 0
+  IsTaken bits old new =
+      (inside : Facts) × Propagated c types types exits inside old new after
+      × InArm types bits facts (copy tested) inside
+
+  arm_taken : (last : Packed) (bits : ℕ) (keyed : List Arm) (news : List Body)
+      → EachBy (IsArm c types exits facts (tested, false) after) (with_default keyed last) news
+      → IsTaken bits
+          (arm_for (arms_with body_of keyed last) bits)
+          (arm_for (with_bodies keyed news) bits)
+  arm_taken _ bits [] _ (both_next it _) =
+      (it.0, it.1, it.2 bits λ h. absurd (std.Bool.false≢true h))
+  arm_taken last bits (first ∷ rest) _ (both_next {b = new} {new = news} it others) =
+      by_cases (arm_taken last bits rest news others) _ refl
+    where
+      by_cases :
+          IsTaken bits
+            (arm_for (arms_with body_of rest last) bits)
+            (arm_for (with_bodies rest news) bits)
+          → (test : Bool) → is_some (find (eqb bits) first.keys) ≡ test
+          → IsTaken bits
+              (cond test (body_of first.body) (arm_for (arms_with body_of rest last) bits))
+              (cond test new (arm_for (with_bodies rest news) bits))
+      by_cases _ true h = (it.0, it.1, it.2 bits (has_selected bits first.keys h))
+      by_cases later false _ = later
+
+  all_arms : {statement : Statement} {branch : Branch}
+      → IsBranchOf statement branch
+      → Replaced types facts (operand_of branch.test) (copy tested)
+      → (news : List Body)
+      → EachBy (IsArm c types exits facts (tested, is_cond branch) after) (arms_left branch) news
+      → Propagated c types types exits facts
+          (statement ⨾ skip)
+          (new_branch (copy tested) branch news)
+          after
+  all_arms (cond_branch _ _ _) r _
+        (both_next {b = first} on_true (both_next {b = second} on_false _)) =
+      of_cond r (on_true.2 1 refl) (on_false.2 0 λ _. refl) on_true.1 on_false.1
+        (new_cond_lem (copy tested) first second)
+  all_arms (switch_branch it last) r news each =
+      let own = λ (bits : ℕ). arm_taken last bits it.keyed news each in
+      of_switch (λ bits. (own bits).0) r (λ bits. (own bits).2) (λ bits. (own bits).1)
+        (new_switch_lem (copy tested) (with_bodies it.keyed news))
+
+pub open_branch :
+    {s t : State} {statement : Statement} {branch : Branch} {join : Join} {news : List Body}
+    (tested : Local) (recalled events : List Event)
+    → IsBranchOf statement branch
+    → Replaced (types_of s.knowledge) (facts_at s) (operand_of branch.test) (copy tested)
+    → ArmsDone s t (tested, is_cond branch) join (arms_left branch) news
+    → Recalls t.knowledge.facts recalled tested join.only
+    → Forgets recalled events join.assigned
+    → Steps s
+        (settled (with_events t events))
+        join.is_reached
+        (statement ⨾ skip)
+        (new_branch (copy tested) branch news)
+open_branch {s} {t} {join} {news} tested _ events is_branch r done recalls forgets =
+    let same : facts_of events ≡ at_join tested join (facts_at s) =
+      forgets.facts
+      ∙ ap (forget_all join.assigned) recalls.facts
+      ∙ ap (λ it. at_join tested join (facts_of it)) done.same_events in
+    record {
+      by = record {
+        more = done.by.more;
+        follows = follows_settled (
+            follows_instead done.by.follows events (forgets.later ++ recalls.later)
+              (forgets.events
+                ∙ ap (λ it. forgets.later ++ it)
+                    (recalls.events ∙ ap (λ it. recalls.later ++ it) done.same_events)
+                ∙ sym (append_assoc forgets.later recalls.later s.knowledge.facts))
+              (subst (λ it. Implies it (forget_all done.by.more (facts_at s))) (sym same)
+                (implies_twice
+                  (forgets_alike join.assigned (without_value tested join.only (facts_at s)))
+                  done.joined)));
+        holds = λ c types exits h expects.
+            let suits : Suits c types t = record {
+              terms = h.terms;
+              word = h.word;
+              locals = h.locals;
+            } in
+            let after = only_if join.is_reached (facts_of events) in
+            all_arms c types exits (facts_at s) tested after is_branch
+              (stands_among (suited done.by.follows suits) r) news
+              (done.by.holds c types exits suits expects after (
+                subst (λ it. Covers (only_if join.is_reached it) after) same
+                  (covers_itself after)));
+      };
+      at_exit = λ _ _ is. absurd (cc only is);
+    }
+
+pub own_test : (types : List Ty) {statement : Statement} {branch : Branch}
+    → IsBranchOf statement branch
+    → NamesOwn types statement
+    → IsAmong types (operand_of branch.test)
+own_test _ (cond_branch _ _ _) own = own.0.0
+own_test _ (switch_branch _ _) own = own.0.0
+
+pub arm_count : (it : Branch) → length (arms_left it) ≡ length (arm_bodies it)
+arm_count it =
+    elim it.on_true
+      as (λ first.
+        length (arms_left (record it { on_true = first }))
+        ≡ length (arm_bodies (record it { on_true = first }))) [
+          | Some _ ↦ ap suc (of_rest it.keyed it.otherwise)
+          | None ↦ of_rest it.keyed it.otherwise
+        ]
+  where
+    of_rest : (keyed : List Arm) (last : Maybe Packed)
+        → length (arms_left
+            (record { test = it.test; on_true = None; keyed = keyed; otherwise = last }))
+          ≡ length (keyed_bodies keyed (optional last []))
+    of_rest [] None = refl
+    of_rest [] (Some _) = refl
+    of_rest (_ ∷ rest) last = ap suc (of_rest rest last)

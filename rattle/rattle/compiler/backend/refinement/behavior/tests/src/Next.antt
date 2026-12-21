@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What has to hold after each step that a thread can take.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use
+    Builtin, Call, Op, RequestAnswer, await_reply, on_world, reserve, spawn, system_call
+from RattleDenotation.Platform use OpenCall, spawn_refused
+from RattleDenotation.Program use Program, enter
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.History use learn
+from RattleMachine.Machine use
+    Outcome, State, StepBy, aborted, calls_platform, cleans_up, ending, exhausts, halted, halts,
+    misuses_platform, moves, performs, returned, running, spawn_fails, spawns, stopped, violates
+from RattleMachine.Thread use
+    Caller, Computation, Thread, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use RequestChoice, World, perform, start_call
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, assume, done, impossible, undefined, ◌>>=◌
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, root
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some
+from std.Path use refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- The operation isn't undefined, and this holds if it is possible.
+pub data Holds {A : Type 0} (P : A → Type 0) : Result A → Type 0 where
+  is_done : {a : A} → P a → Holds P (done a)
+  is_impossible : Holds P impossible
+
+pub holds_then :
+    {A B : Type 0} {First : A → Type 0} {Second : B → Type 0} {first : Result A}
+    (rest : A → Result B)
+    → Holds First first
+    → ((a : A) → First a → Holds Second (rest a))
+    → Holds Second (first >>= rest)
+holds_then _ (is_done {a} holds) then = then a holds
+holds_then _ is_impossible _ = is_impossible
+
+pub given : {A B : Type 0} {Second : B → Type 0} {first : Result A} {a : A} (rest : A → Result B)
+    → first ≡ done a
+    → Holds Second (rest a)
+    → Holds Second (first >>= rest)
+given {Second} rest = subst⁻¹ λ first. Holds Second (first >>= rest)
+
+pub holds_more : {A : Type 0} {First Second : A → Type 0} {result : Result A}
+    → Holds First result
+    → ((a : A) → First a → Second a)
+    → Holds Second result
+holds_more (is_done {a} holds) then = is_done (then a holds)
+holds_more is_impossible _ = is_impossible
+
+pub at_root :
+    (P : Thread → Type 0) (top : Node (Op ⊕ Call) Value Computation) (callers : List Caller)
+    → P (at_node top callers)
+    → P (at_node (root (node top)) callers)
+at_root P top callers = subst⁻¹ (λ own. P (at_node own callers)) (root-node top)
+
+pub if_possible : (condition : Bool) → Holds (λ _. condition ≡ true) (assume condition)
+if_possible true = is_done refl
+if_possible false = is_impossible
+
+abbrev pub awaiting : OpenCall → (next : ℤ → Computation) → List Caller → Thread
+awaiting it next callers = at_node (op (inl (on_world (await_reply it))) next) callers
+
+mod _ (program : Program) (Then : State → Type 0) (threads : List Thread) (world : World)
+    (me : ThreadId) where
+  abbrev pub Resumes : Computation → List Caller → World → Type 0
+  Resumes rest callers after = Then (running (set threads me (at_node (root rest) callers)) after)
+
+  abbrev pub AfterStep : Thread → Type 0
+  AfterStep (at_node (op (inr invocation) next) callers) =
+      Resumes (enter program invocation) (next ∷ callers) world
+  AfterStep (at_node (ret value) (caller ∷ callers)) = Resumes (caller value) callers world
+  AfterStep (at_node (ret value) []) =
+      (eqb me 0 ≡ true → Then (halted (returned value) world.trace))
+      × ((id : BlockId) → none ≡ bind (get_elem? world.memory id) (cleanup me id))
+  AfterStep (at_node (op (inl (on_world request)) next) callers) =
+      (choice : RequestChoice request)
+      → Holds (λ (result : RequestAnswer request × World). Resumes (next result.0) callers result.1)
+          (perform program.declarations.target me request choice world)
+  AfterStep (at_node (op (inl (system_call name operands)) next) callers) =
+      (junk : ℕ → ℕ)
+      → Holds
+          (λ (result : OpenCall × World).
+            (result.0.row.exits ≡ false)
+            × Then (running (set threads me (awaiting result.0 next callers)) result.1))
+          (start_call program.declarations.target me (program.system_calls name) name operands junk
+            world)
+  AfterStep (at_node (op (inl (spawn invocation asked)) next) callers) =
+      Then (
+        running (set threads me (at_node (root (next true)) callers) ++ [ new_thread invocation ])
+          (record world {
+            history = learn (length threads) (world.history.views me) world.history;
+          }))
+      × Resumes (next false) callers
+          (record world { trace = world.trace ++ [ spawn_refused asked ] })
+  AfterStep (at_node (op (inl (reserve _)) next) callers) = Resumes (next tt) callers world
+  AfterStep _ = ⊥
+
+abbrev pub Says : {A : Type 0} → (A → Type 0) → Result A → Type 0
+Says P (done a) = P a
+Says _ undefined = ⊥
+Says _ impossible = Unit
+
+pub it_says : {A : Type 0} {P : A → Type 0} {result : Result A} (actual : Result A)
+    → Holds P result
+    → result ≡ actual
+    → Says P actual
+it_says {P} _ (is_done holds) same = subst (Says P) same holds
+it_says {P} _ is_impossible same = subst (Says P) same tt
+
+mod _ (program : Program) (Then : State → Type 0) (threads : List Thread) (world : World)
+    (me : ThreadId) where
+  after_ending : (thread : Thread) (outcome : Outcome)
+      → AfterStep program Then threads world me thread
+      → ending me thread ≡ some outcome
+      → Then (halted outcome world.trace)
+  after_ending (at_node (ret value) []) _ holds ends =
+      let (is_main, same) = only_if_found (eqb me 0) (returned value) ends in
+      subst (λ it. Then (halted it world.trace)) same (holds.0 is_main)
+  after_ending (at_node fault _) _ never _ = absurd never
+  after_ending (at_node (op (inl (Builtin.abort _)) _) _) _ never _ = absurd never
+  after_ending _ outcome _ never = absurd (none-ne-some outcome never)
+
+  pub after_step : {thread : Thread} {after : State}
+      → StepBy program threads world me thread after
+      → AfterStep program Then threads world me thread
+      → ((kind : AbortKind) → Then (halted (aborted kind) world.trace))
+      → Then after
+  after_step (moves (chooses _ _ _ _)) never _ = absurd never
+  after_step (moves (reserves _ _ _)) holds _ = holds
+  after_step (moves (calls _ _ _)) holds _ = holds
+  after_step (moves (returns _ _ _)) holds _ = holds
+  after_step (halts thread outcome ends) holds _ = after_ending thread outcome holds ends
+  after_step (performs _ _ _ choice _ _ went) holds _ = it_says _ (holds choice) went
+  after_step (violates _ _ _ choice went) holds _ = absurd (it_says _ (holds choice) went)
+  after_step (calls_platform _ _ next callers junk it after went) holds _ =
+      let (goes_on, waits) = it_says (done (it, after)) (holds junk) went in
+      subst⁻¹
+        (λ stops. Then (
+          cond stops (halted stopped after.trace)
+            (running (set threads me (awaiting it next callers)) after)))
+        goes_on waits
+  after_step (misuses_platform _ _ _ _ junk went) holds _ = absurd (it_says _ (holds junk) went)
+  after_step (exhausts {kind} _ _) _ may_abort = may_abort kind
+  after_step (cleans_up _ id o found) holds _ = absurd (none-ne-some o (holds.1 id ∙ found))
+  after_step (spawns _ _ _) holds _ = holds.0
+  after_step (spawn_fails _ _ _) holds _ = holds.1

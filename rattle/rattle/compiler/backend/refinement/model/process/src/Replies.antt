@@ -1,0 +1,98 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The kernel asks the world for the result of a system call, and admits only some replies. A
+-- process is within the model only if there is one to admit. These definitions say that there is
+-- one in each loose state. "Loose" is the model's word, from `Launch-loose`.
+
+from Prim.Native.Nat use ℕ
+from X86.Base.Prelude use compareNat
+from X86.Init use
+    Bool, List, Option, addNat, eqBits, eqList, eqNat, eqOption, false, none, some, true, ◌≡◌
+from X86.Machine.Memory use eqAgent
+from X86.State.Regs use UserRegs
+use X86.Std.List
+from X86User.Abi.Errno use EPERM, Errno
+from X86User.Abi.Flags use isTaskId
+from X86User.Abi.Sysno use eqSysno
+from X86User.Linux.Interface use Request, Request-Reply, SyscallReply, eqArg, interface
+from X86User.Linux.Monad use M
+from X86User.Linux.State use State, switchTo
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use request
+from X86User.Machine.KernelProg use KernelExit, KernelProg, KernelReq, KernelReq-Ans
+from X86User.Machine.UserMachine use Pins, Thread, Threads-get, UserMachine
+
+-- ## Loose states
+
+pub record AreLoose (lowest_fds keeps_ids : Bool) (fd_limit parent : Option ℕ)
+    (refusals : List Errno) (pid : U64) : Type 0 where
+  pub gives_any_fd : lowest_fds ≡ false
+  pub forgets_ids : keeps_ids ≡ false
+  pub has_no_fd_limit : fd_limit ≡ none
+  pub has_no_parent : parent ≡ none
+  pub may_refuse : List.contains refusals EPERM ≡ true
+  pub has_valid_pid : isTaskId pid ≡ true
+
+-- The model's optional rules are off, and `EPERM` may refuse a call. This names only the fields
+-- that it needs, so it survives a change to any other with no proof.
+abbrev pub IsLoose : State → Type 0
+IsLoose state =
+    AreLoose state.lowestFds state.keepsIds state.fdLimit state.parent state.refusals state.pid
+
+-- ## One request
+
+-- A reply to a system call is `Good`, brings no signal, and leaves a loose state.
+abbrev pub IsQuiet :
+    (Good : SyscallReply → Type 0) (request : Request) → Request-Reply request → State → Type 0
+IsQuiet Good (Request.syscall _ _ _) reply after =
+    (reply.signal ≡ none) × Good reply × IsLoose after
+IsQuiet _ _ _ _ = Unit
+
+-- If only a reply can end the wait, then a quiet one is admitted.
+abbrev pub HasReply : (Good : SyscallReply → Type 0) → KernelReq interface State → Type 0
+HasReply Good (KernelReq.receive request admit is_ready) =
+    (before : State)
+    → IsLoose before
+    → is_ready before ≡ false
+    → (reply : Request-Reply request) × (after : State) × (admit reply before ≡ some after)
+      × IsQuiet Good request reply after
+HasReply _ _ = Unit
+
+-- What the kernel may assume of an answer.
+abbrev pub IsExpected : (request : KernelReq interface State) → KernelReq-Ans request → Type 0
+IsExpected (KernelReq.getModify _) state = IsLoose state
+IsExpected _ _ = Unit
+
+-- ## Kernel code
+
+-- Each wait has a reply, and each result meets `Then`, as long as the state stays loose.
+pub data Proceeds (Good : SyscallReply → Type 0) {A : Type 0} (Then : A → Type 0)
+    : M A → Type 0 where
+  returns : {result : A} → Then result → Proceeds Good Then (KernelProg.ret result)
+  exits : {how : KernelExit interface State} → Proceeds Good Then (KernelProg.exit how)
+  asks : {request : KernelReq interface State} {rest : KernelReq-Ans request → M A}
+      → HasReply Good request
+      → ((answer : KernelReq-Ans request)
+          → IsExpected request answer
+          → Proceeds Good Then (rest answer))
+      → Proceeds Good Then (KernelProg.ask request rest)
+
+abbrev pub Anything : {A : Type 0} → A → Type 0
+Anything _ = Unit
+
+abbrev pub IsAnswerable : {A : Type 0} → M A → Type 0
+IsAnswerable code = Proceeds Anything Anything code
+
+abbrev pub AllAnswerable : UserMachine interface State → Type 0
+AllAnswerable machine =
+    (thread : ℕ) (pins : Pins) (rest : M UserRegs)
+    → Threads-get machine.threads thread ≡ Thread.inKernel pins rest
+    → IsAnswerable rest
+
+-- Each thread that is in the kernel sees a loose state.
+abbrev pub IsLooseInside : UserMachine interface State → Type 0
+IsLooseInside machine =
+    (thread : ℕ) (pins : Pins) (rest : M UserRegs)
+    → Threads-get machine.threads thread ≡ Thread.inKernel pins rest
+    → IsLoose (switchTo thread machine.kernel)

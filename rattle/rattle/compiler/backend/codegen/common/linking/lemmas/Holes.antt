@@ -1,0 +1,451 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The holes that the link finds are the statics' own tables.
+
+from Prim use grind_qf, rw
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ◌▹◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use load, stored
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    contents-Contents as Kinds, contents-Pointer as Pointer, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+from Rattle.runtime.specs.Routines use Hole
+from Rattle.runtime_theory.specs.Lemmas.Memory.Holes use HoleFits, entry_for
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, address_of, cache_range, has_item, items, linked_of, place_of, same_or_apart
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each
+from Rattle.runtime_theory.specs.Lemmas.Runs use later, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Start use Space, filled_in
+from Rattle.table_linking.specs.Loaded use executable_of
+from Rattle.x64_linking.specs.Fills use HoldsFills, hole_for, holes_among, holes_at, holes_of
+from Rattle.x64_linking.specs.Lemmas.Loads use as_indexed, is_item
+from Rattle.x64_linking.specs.Lemmas.Locals use is_only
+from Rattle.x64_linking.specs.Lemmas.Tables use loaded_for
+from Rattle.x64_linking.specs.Objects use Choices, HoldsCode
+from Rattle.x64_linking.specs.Statics use HoldsStatic, HoldsStatics
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Internal.StaticDefinitions use IsVariable, with_pointers
+from Rattle.x64_refinement.specs.Internal.Statics use
+    CompiledStatic, Reference, is_table, tables_among, tables_in, with_words
+from Rattle.x64_refinement.specs.Lemmas.Statics.Theorem use slot_is_inside
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-stored
+use RattleBehavior.Behavior
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Value use fits
+from RattleMemory.Result use ◌>>=◌
+from RattleTables.Executable use Executable
+from RattleTables.Recipe use IsRecipeOf, Recipe, for_code
+from RattleTables.Requests use Needs
+from RattleTables.Table use IsIn, startup_item
+from native.Decide use dec_le, dec_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub by_place : {Goal : Type 0} (start i : ℕ)
+    → ((k : ℕ) → k < 8 → i ≡ start + k → Goal)
+    → ((i < start) ⊎ (start + 8 ≤ i) → Goal)
+    → Goal
+by_place start i inside outside = elim (dec_le start i) [
+  | no before ↦ outside (inl (omega only before))
+  | yes after ↦ elim (dec_lt i (start + 8)) [
+    | yes within ↦ inside (i - start) (omega only (after, within)) (omega only after)
+    | no beyond ↦ outside (inr (omega only beyond))
+  ]
+]
+
+pub stores_alike : (place offset word address i : ℕ) (old new : ℕ → ℕ)
+    → address + offset ≡ place + i
+    → old address ≡ new i
+    → stored 8 place word old address ≡ stored 8 offset word new i
+stores_alike place offset word address i old new shifted same =
+    by_place offset i
+      (λ k within is_at.
+        let here : address ≡ place + k = omega only (shifted, is_at) in
+        ap (stored 8 place word old) here
+        ∙ word_bytes-stored 8 place word k old within
+        ∙ sym (ap (stored 8 offset word new) is_at ∙ word_bytes-stored 8 offset word k new within))
+      λ outside.
+        (stored_writes 8 place word old).keeps address (omega only (shifted, outside))
+        ∙ same
+        ∙ sym ((stored_writes 8 offset word new).keeps i outside)
+
+-- ## One static's holes
+
+abbrev as_hole : (id : ℕ) → ℕ × ℕ → Hole
+as_hole id it = record { id = id; offset = it.0; slot = it.1 }
+
+abbrev pairs_in : List Pointer → List (ℕ × ℕ)
+pairs_in [] = []
+pairs_in (it ∷ rest) =
+    cond (is_table it.target) ((it.offset, it.addend) ∷ pairs_in rest) (pairs_in rest)
+
+same_pairs : (pointers : List Pointer) (earlier : List Reference)
+    → tables_among (with_pointers pointers earlier) [] ≡ tables_among earlier (pairs_in pointers)
+same_pairs [] _ = refl
+same_pairs (it ∷ rest) earlier =
+    same_pairs rest
+      (record { offset = it.offset; target = it.target; addend = it.addend } ∷ earlier)
+
+one_more : (id offset addend : ℕ) (later : List (ℕ × ℕ)) (symbol : Symbol)
+    → hole_for id offset addend symbol ++ map (as_hole id) later
+      ≡ map (as_hole id) (cond (is_table symbol) ((offset, addend) ∷ later) later)
+one_more _ _ _ _ (Symbols.Shortcut _) = refl
+one_more _ _ _ _ _ = refl
+
+same_holes : (id : ℕ) (pointers : List Pointer)
+    → holes_among id pointers ≡ map (as_hole id) (pairs_in pointers)
+same_holes _ [] = refl
+same_holes id (it ∷ rest) =
+    ap (λ later. hole_for id it.offset it.addend it.target ++ later) (same_holes id rest)
+    ∙ one_more id it.offset it.addend (pairs_in rest) it.target
+
+from_pair : (id : ℕ) (hole : Hole) (pairs : List (ℕ × ℕ))
+    → IsIn hole (map (as_hole id) pairs)
+    → (hole.id ≡ id) × IsIn {A = ℕ × ℕ} (hole.offset, hole.slot) pairs
+from_pair _ _ [] never = absurd never
+from_pair _ _ (_ ∷ _) (inl same) = (λ i. (same i).id, inl λ i. ((same i).offset, (same i).slot))
+from_pair id hole (_ ∷ rest) (inr later) = let it = from_pair id hole rest later in (it.0, inr it.1)
+
+from_pointer : (pair : ℕ × ℕ) (pointers : List Pointer)
+    → IsIn pair (pairs_in pointers)
+    → (it : Pointer) × IsIn it pointers × (pair.0 ≡ it.offset)
+from_pointer _ [] never = absurd never
+from_pointer pair (first ∷ rest) listed =
+    by_kind (from_pointer pair rest) (is_table first.target) listed
+  where
+    by_kind :
+        (IsIn pair (pairs_in rest) → (it : Pointer) × IsIn it rest × (pair.0 ≡ it.offset))
+        → (is_one : Bool)
+        → IsIn pair (cond is_one ((first.offset, first.addend) ∷ pairs_in rest) (pairs_in rest))
+        → (it : Pointer) × IsIn it (first ∷ rest) × (pair.0 ≡ it.offset)
+    by_kind _ true (inl same) = (first, inl refl, λ i. (same i).0)
+    by_kind in_rest true (inr later) = let it = in_rest later in (it.0, inr it.1, it.2)
+    by_kind in_rest false later = let it = in_rest later in (it.0, inr it.1, it.2)
+
+from_static : (hole : Hole) (pointers : List Pointer) (symbol : Symbol)
+    → IsIn hole (holes_at symbol pointers)
+    → (symbol ≡ Symbols.Static hole.id)
+      × IsIn {A = ℕ × ℕ} (hole.offset, hole.slot) (pairs_in pointers)
+from_static hole pointers (Symbols.Static id) listed =
+    let it = from_pair id hole _ (subst (IsIn hole) (same_holes id pointers) listed) in
+    (ap (λ own. Symbols.Static own) (sym it.0), it.1)
+from_static _ _ _ never = absurd never
+
+-- ## All the holes
+
+in_which : (hole : Hole) (first second : List Hole)
+    → IsIn hole (first ++ second)
+    → IsIn hole first ⊎ IsIn hole second
+in_which _ [] _ listed = inr listed
+in_which _ (_ ∷ _) _ (inl same) = inl (inl same)
+in_which hole (_ ∷ rest) second (inr later) = elim (in_which hole rest second later) [
+  | inl it ↦ inl (inr it)
+  | inr it ↦ inr it
+]
+
+abbrev holes_in : Definition → List Hole
+holes_in it = holes_at (symbol_of it) (pointers_of it.contents)
+
+from_definition : (hole : Hole) (all : List Definition)
+    → IsIn hole (holes_of all)
+    → (it : Definition) × IsIn it all × IsIn hole (holes_in it)
+from_definition _ [] never = absurd never
+from_definition hole (first ∷ rest) listed =
+    elim (in_which hole (holes_in first) (holes_of rest) listed) [
+      | inl here ↦ (first, inl refl, here)
+      | inr later ↦ let it = from_definition hole rest later in (it.0, inr it.1, it.2)
+    ]
+
+as_holes : (id : ℕ) (pair : ℕ × ℕ) (pairs : List (ℕ × ℕ))
+    → IsIn pair pairs
+    → IsIn (as_hole id pair) (map (as_hole id) pairs)
+as_holes _ _ [] never = absurd never
+as_holes id _ (_ ∷ _) (inl same) = inl (ap (as_hole id) same)
+as_holes id pair (_ ∷ rest) (inr later) = inr (as_holes id pair rest later)
+
+in_either : (hole : Hole) (first second : List Hole)
+    → IsIn hole first ⊎ IsIn hole second
+    → IsIn hole (first ++ second)
+in_either _ [] _ (inl never) = absurd never
+in_either _ [] _ (inr listed) = listed
+in_either _ (_ ∷ _) _ (inl (inl same)) = inl same
+in_either hole (_ ∷ rest) second (inl (inr later)) = inr (in_either hole rest second (inl later))
+in_either hole (_ ∷ rest) second (inr listed) = inr (in_either hole rest second (inr listed))
+
+in_all : (hole : Hole) (own : Definition)
+    → IsIn hole (holes_in own)
+    → (all : List Definition) → IsIn own all
+    → IsIn hole (holes_of all)
+in_all _ _ _ [] never = absurd never
+in_all hole _ has (first ∷ rest) (inl same) =
+    in_either hole (holes_in first) (holes_of rest)
+      (inl (subst (λ it. IsIn hole (holes_in it)) same has))
+in_all hole own has (first ∷ rest) (inr later) =
+    in_either hole (holes_in first) (holes_of rest) (inr (in_all hole own has rest later))
+
+as_variable :
+    (contents : Contents) → IsVariable contents → (it : _) × (contents ≡ Kinds.Variable it)
+as_variable (Kinds.Variable it) _ = (it, refl)
+as_variable _ never = absurd never
+
+each_hole : (P : Hole → Type 0) (holes : List Hole)
+    → ((hole : Hole) → IsIn hole holes → P hole)
+    → Each P holes
+each_hole _ [] _ = tt
+each_hole P (first ∷ rest) holds =
+    (holds first (inl refl), each_hole P rest λ hole later. holds hole (inr later))
+
+has_room : {executable : Executable} {id : ℕ} {recipe : Recipe} (needs : Needs)
+    → IsRecipeOf executable (startup_item id) recipe
+    → executable.needs (startup_item id) ≡ some needs
+    → needs.slot_count < recipe.word_count
+has_room needs (for_code own has_own _ it) has_needs = omega only (it.has_room,
+    ap (λ (one : Needs). one.slot_count) (some-injective own needs (sym has_own ∙ has_needs)))
+
+abbrev over : Option ℕ → (old : ℕ) → ℕ
+over (some new) _ = new
+over none old = old
+
+over-twice : (byte : Option ℕ) (old : ℕ) → over byte (over byte old) ≡ over byte old
+over-twice (some _) _ = refl
+over-twice none _ = refl
+
+mod _ (mapped : Mapped) where
+  is_inside : (hole : Hole) (it : Definition)
+      → IsIn it (items mapped)
+      → IsIn hole (holes_in it)
+      → (address_of mapped (Symbols.Static hole.id) ≡ (place_of mapped it).start)
+        × (hole.offset + 8 ≤ (place_of mapped it).size)
+  is_inside hole it listed has =
+      let (is_static, is_pair) = from_static hole (pointers_of it.contents) (symbol_of it) has in
+      let (pointer, is_pointer, same) =
+        from_pointer (hole.offset, hole.slot) (pointers_of it.contents) is_pair in
+      let own = as_indexed it _ listed in
+      let at = as_indexed pointer _ is_pointer in
+      let fit = rw (own.is_at it) at (mapped.pointers_fit own.index it own.is_index) in
+      (ap (address_of mapped) (sym is_static),
+        omega only (same, rw (at.is_at pointer) at (fit at.index pointer at.is_index)))
+
+  mod _ (cache : ℕ → ℕ) (address : ℕ) where
+    abbrev filled : List Hole → (bytes : ℕ → ℕ) → ℕ → ℕ
+    filled holes = filled_in 0 (map (entry_for mapped cache) holes)
+
+    filled-append : (first second : List Hole) (bytes : ℕ → ℕ)
+        → filled (first ++ second) bytes address ≡ filled second (filled first bytes) address
+    filled-append [] _ _ = refl
+    filled-append (hole ∷ rest) second bytes = filled-append rest second (filled [ hole ] bytes)
+
+    abbrev Gives : List Hole → Option ℕ → Type 0
+    Gives holes byte = (bytes : ℕ → ℕ) → filled holes bytes address ≡ over byte (bytes address)
+
+    has_effect : (holes : List Hole) → (byte : Option ℕ) × Gives holes byte
+    has_effect [] = (none, λ _. refl)
+    has_effect (hole ∷ rest) = by_rest (has_effect rest).0 (has_effect rest).1
+      where
+        by_rest : (byte : Option ℕ) → Gives rest byte → (own : Option ℕ) × Gives (hole ∷ rest) own
+        by_rest (some byte) gives = (some byte, λ bytes. gives (filled [ hole ] bytes))
+        by_rest none gives =
+            let place = 0 + (entry_for mapped cache hole).place in
+            let word = 0 + (entry_for mapped cache hole).target in
+            by_place place address
+              (λ k within is_at. (some (word_bytes word k),
+                λ bytes.
+                  gives _
+                  ∙ ap (stored 8 place word bytes) is_at
+                  ∙ word_bytes-stored 8 place word k bytes within))
+              λ outside.
+                (none, λ bytes. gives _ ∙ (stored_writes 8 place word bytes).keeps address outside)
+
+    misses : (holes : List Hole)
+        → ((hole : Hole)
+            → IsIn hole holes
+            → (address < (entry_for mapped cache hole).place)
+              ⊎ ((entry_for mapped cache hole).place + 8 ≤ address))
+        → Gives holes none
+    misses [] _ _ = refl
+    misses (hole ∷ rest) apart bytes =
+        let it = entry_for mapped cache hole in
+        misses rest (λ other later. apart other (inr later)) _
+        ∙ (stored_writes 8 (0 + it.place) (0 + it.target) bytes).keeps address
+            (omega only (apart hole (inl refl)))
+
+    only_one : (own : Definition) (byte : Option ℕ)
+        → Gives (holes_in own) byte
+        → (all : List Definition)
+        → ((it : Definition) → IsIn it all → (it ≡ own) ⊎ Gives (holes_in it) none)
+        → (bytes : ℕ → ℕ) → IsIn own all ⊎ (bytes address ≡ over byte (bytes address))
+        → filled (holes_of all) bytes address ≡ over byte (bytes address)
+    only_one _ _ _ [] _ _ (inl never) = absurd never
+    only_one _ _ _ [] _ _ (inr same) = same
+    only_one own byte gives (first ∷ rest) each bytes left =
+        let next = filled (holes_in first) bytes in
+        let later = only_one own byte gives rest (λ it listed. each it (inr listed)) next in
+        let if_own : first ≡ own → filled (holes_of rest) next address ≡ over byte (bytes address) =
+          λ same.
+            let is_set = ap (λ it. filled (holes_in it) bytes address) same ∙ gives bytes in
+            let stays = ap (over byte) is_set ∙ over-twice byte (bytes address) in
+            later (inr (is_set ∙ sym stays)) ∙ stays in
+        filled-append (holes_in first) (holes_of rest) bytes ∙ elim (each first (inl refl)) [
+          | inl same ↦ if_own same
+          | inr skips ↦ elim left [
+            | inl (inl same) ↦ if_own (sym same)
+            | inl (inr listed) ↦ later (inl listed) ∙ ap (over byte) (skips bytes)
+            | inr is_set ↦
+                later (inr (skips bytes ∙ is_set ∙ ap (over byte) (sym (skips bytes))))
+                ∙ ap (over byte) (skips bytes)
+          ]
+        ]
+
+    fills_words : (id i : ℕ) (word : ℕ → ℕ)
+        → address ≡ address_of mapped (Symbols.Static id) + i
+        → (pairs : List (ℕ × ℕ))
+        → ((it : ℕ × ℕ)
+            → IsIn it pairs
+            → load 8 (address_of mapped (Symbols.Shortcut id) + it.1) cache ≡ word it.1)
+        → (old new : ℕ → ℕ) → old address ≡ new i
+        → filled (map (as_hole id) pairs) old address ≡ with_words word pairs new i
+    fills_words _ _ _ _ [] _ _ _ same = same
+    fills_words id i word is_at (first ∷ rest) each old new same =
+        let it = entry_for mapped cache (as_hole id first) in
+        let is_word : 0 + it.target ≡ word first.1 = omega only (each first (inl refl)) in
+        fills_words id i word is_at rest (λ other later. each other (inr later)) _ _
+          (ap (λ n. stored 8 (0 + it.place) n old address) is_word
+            ∙ stores_alike (0 + it.place) first.0 _ address i old new (omega only is_at) same)
+
+  mod _ {program : Program} {item : Static} {it : CompiledStatic}
+      (holds : HoldsStatic program (items mapped) item it) where
+    has_pairs : pairs_in (pointers_of holds.is_defined.it.contents) ≡ tables_in it.written
+    has_pairs =
+        ap (λ contents. pairs_in (pointers_of contents)) holds.is_defined.has_contents
+        ∙ sym (same_pairs (pointers_of holds.contents) [])
+        ∙ ap (λ all. tables_among all []) holds.has_pointers
+
+    own_holes : holes_in holds.is_defined.it ≡ map (as_hole item.id) (tables_in it.written)
+    own_holes =
+        let own = holds.is_defined.it in
+        ap (λ symbol. holes_at symbol (pointers_of own.contents)) holds.is_defined.has_symbol
+        ∙ same_holes item.id (pointers_of own.contents)
+        ∙ ap (map (as_hole item.id)) has_pairs
+
+    -- Only a static's own holes touch it.
+    pub fills_static : (cache word old new : ℕ → ℕ) (address i : ℕ)
+        → (address ≡ address_of mapped (Symbols.Static item.id) + i) × i < size_of holds.contents
+        → ((pair : ℕ × ℕ)
+            → IsIn pair (tables_in it.written)
+            → load 8 (address_of mapped (Symbols.Shortcut item.id) + pair.1) cache ≡ word pair.1)
+        → old address ≡ new i
+        → filled_in 0 (map (entry_for mapped cache) (holes_of (items mapped))) old address
+          ≡ with_words word (tables_in it.written) new i
+    fills_static cache word old new address i is_at has_words same =
+        let own = holds.is_defined.it in
+        let (byte, gives) = has_effect cache address (holes_in own) in
+        let are_own = own_holes in
+        only_one cache address own byte gives (items mapped)
+          (λ other listed.
+            elim (same_or_apart mapped (as_indexed other _ listed)
+              (is_item mapped holds.is_defined)) [
+                | inl is_own ↦ inl is_own
+                | inr apart ↦ inr (
+                    misses cache address (holes_in other) λ hole has. omega only (apart, is_at,
+                      is_inside hole other listed has,
+                      ap (address_of mapped) holds.is_defined.has_symbol,
+                      ap size_of holds.is_defined.has_contents))
+              ])
+          old (inl holds.is_defined.is_listed)
+        ∙ sym (gives old)
+        ∙ ap (λ holes. filled cache address holes old address) are_own
+        ∙ fills_words cache address item.id i word is_at.0 _ has_words old new same
+
+mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) (space : Space)
+    (code : HoldsCode source.program choices (items mapped))
+    (statics : HoldsStatics source.program (items mapped)) {ids : List ℕ}
+    (fills : HoldsFills source.program choices.tables.needs choices.tables.has_globals
+      statics.compiled ids
+      (holes_of (items mapped))) where
+  mod _ (item : Static) (is_listed : IsIn item source.program.statics) (pair : ℕ × ℕ)
+      (has_table : IsIn pair (tables_in (statics.compiled item.id).written)) where
+    pub has_own_needs :
+        choices.tables.needs (startup_item item.id) ≡ some (statics.compiled item.id).needs
+    has_own_needs = elim (fills.has_needs item is_listed) [
+      | inl found ↦ found
+      | inr none_at_all ↦ absurd (subst (IsIn pair) none_at_all has_table)
+    ]
+
+    pub is_started : IsIn item.id ids
+    is_started =
+        let holds = statics.each item is_listed in
+        let own = holds.is_defined.it in
+        let are_own : holes_in own
+            ≡ map (as_hole item.id) (tables_in (statics.compiled item.id).written) =
+          own_holes mapped holds in
+        (fills.has_holders (as_hole item.id pair) (
+          in_all _ own
+            (subst⁻¹ (IsIn (as_hole item.id pair)) are_own (as_holes item.id pair _ has_table)) _
+            holds.is_defined.is_listed)).0
+
+    pub slot_is_in_cache :
+        let slot = address_of mapped (Symbols.Shortcut item.id) in
+        (slot % 8 ≡ 0)
+        × ((cache_range mapped).start ≤ slot)
+        × (slot + pair.1 + 8 ≤ end_of (cache_range mapped))
+    slot_is_in_cache =
+        let is_global = (fills.can_start item.id is_started).is_global in
+        let recipe = code.tables.recipe _ (code.tables.globals _ is_global) in
+        let defined = (recipe.has_globals is_global).is_defined in
+        let own = as_indexed defined.it _ defined.is_listed in
+        let executable =
+          executable_of (loaded_for source choices mapped space) choices.tables (items mapped) in
+        let fits = has_room _ (recipe.is_right executable refl refl refl) has_own_needs in
+        let is_early =
+          slot_is_inside (linked_of mapped) source.program statics.compiled
+            (record { word = λ _. none; table_at = λ _. none }) item
+            (statics.each item is_listed).is_compiled pair has_table in
+        let lies =
+          rw (own.is_at defined.it, defined.has_contents, defined.has_symbol) at
+            (mapped.program.has_cache.separates own.index defined.it own.is_index) in
+        let is_aligned =
+          rw (defined.has_contents, defined.has_symbol) at (has_item mapped own).is_aligned in
+        grind_qf only (fits, is_early, lies, is_aligned, mapped.program.has_bounds.is_aligned)
+
+  pub holes_fit : Each (HoleFits mapped) (holes_of (items mapped))
+  holes_fit = each_hole _ _ λ hole listed.
+      let (it, is_defined, has) = from_definition hole _ listed in
+      let (is_static, is_pair) = from_static hole (pointers_of it.contents) (symbol_of it) has in
+      let (_, item, is_listed, same_id) = fills.has_holders hole listed in
+      let holds = statics.each item is_listed in
+      let same =
+        is_only it holds.is_defined.it _ mapped.can_link.can_lay_out.are_distinct is_defined
+          holds.is_defined.is_listed
+          (is_static
+            ∙ ap (λ id. Symbols.Static id) (sym same_id)
+            ∙ sym holds.is_defined.has_symbol) in
+      let pair : ℕ × ℕ = (hole.offset, hole.slot) in
+      let has_table =
+        subst (IsIn pair)
+          (ap (λ (own : Definition). pairs_in (pointers_of own.contents)) same
+            ∙ has_pairs mapped holds)
+          is_pair in
+      let (contents, is_variable) = as_variable _ (holds.is_variable pair has_table) in
+      record {
+        place = λ _. record {
+          it = it;
+          is_item = as_indexed it _ is_defined;
+          is_variable = (contents,
+              ap (λ (own : Definition). own.contents) same
+                ∙ holds.is_defined.has_contents
+                ∙ is_variable);
+          is_inside = omega only (is_inside mapped hole it is_defined has);
+        };
+        slot = λ _ below. grind_qf only (below, slot_is_in_cache item is_listed pair has_table,
+            ap (λ id. address_of mapped (Symbols.Shortcut id)) same_id);
+      }

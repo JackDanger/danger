@@ -1,0 +1,105 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the linker and its start code have to ensure of memory.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleFunction.Agreement use Agree, has_byte, is_outside_mir, is_real
+from RattleFunction.Processor use Processor, in_cache
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use BlockId
+from RattleMemory.Memory use Block, Memory, holds_static
+from RattleThreads.Buffers use Holds
+from RattleThreads.Build use Build, IsRegion, Region, in_region, in_slots, locals_in, setting_of
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+mod _ {processor : Processor} (build : Build processor) where
+  -- Where a thread local lies, counted from its thread's first one.
+  abbrev pub local_place : (offset size : ℕ) → Range
+  local_place offset size = range ((build.thread_pointer_offset + offset) % 2 ^ 64) size
+
+  -- This doesn't depend on what memory holds.
+  pub record IsLaidOut : Type 0 where
+    pub has_locals :
+        0 < build.locals_size
+        × (build.locals_size % 4096 ≡ 0)
+        × build.locals_size ≤ build.least_region_size
+    pub has_align : 0 < build.locals_align × (build.locals_align % 4096 ≡ 0)
+    pub locals_fit : (item : StaticId) (size align offset : ℕ)
+        → build.host.image.thread_local_offset item size align ≡ some offset
+        → build.locals_align - 4096 + end_of (local_place offset size) ≤ build.locals_size
+          × ((local_place offset size).start % align ≡ 0)
+          × (build.locals_align % align ≡ 0)
+    pub locals_are_apart :
+        (item other : StaticId) (size align offset other_size other_align other_offset : ℕ)
+        → build.host.image.thread_local_offset item size align ≡ some offset
+        → build.host.image.thread_local_offset other other_size other_align ≡ some other_offset
+        → cond
+            (eqb item other)
+            (eqb offset other_offset)
+            (not (overlap (local_place offset size) (local_place other_offset other_size)))
+          ≡ true
+    pub is_in_user_space : (address : ℕ)
+        → build.host.is_loaded address ≡ true
+        → 4096 ≤ address × address + 4096 < 2 ^ 47
+    pub writable_is_loaded : (address : ℕ)
+        → build.host.is_loaded_writable address ≡ true
+        → build.host.is_loaded address ≡ true
+    pub image_is_loaded : (address : ℕ)
+        → is_some (build.host.image.bytes address) ≡ true
+        → build.host.is_loaded address ≡ true
+    pub cache_is_loaded : (address : ℕ)
+        → in_cache build.host.image address ≡ true
+        → (build.host.is_loaded_writable address ≡ true) × (build.host.image.bytes address ≡ none)
+    pub slots_are_loaded : (address : ℕ)
+        → in_slots build address ≡ true
+        → (build.host.is_loaded_writable address ≡ true)
+          × (build.host.image.bytes address ≡ none)
+          × (in_cache build.host.image address ≡ false)
+
+  -- Memory once the start code has filled in the pointers. `statics` is MIR's first memory, and
+  -- `tables` has those that it points to.
+  pub record IsLoaded (main_region : Region) (statics : Memory) (tables : processor.Tables)
+      (ram : ℕ → ℕ) : Type 0 where
+    pub has_bytes : (address : ℕ) → ram address < 256
+    pub has_image : Holds ram build.host.image.bytes
+    pub has_cache :
+        let cache = processor.cache build.source.program build.host.image in
+        (address : ℕ)
+        → in_cache build.host.image address ≡ true
+        → ram address ≡ cache.bytes tables address
+    pub has_statics : (id : BlockId) (block : Block) (item : StaticId)
+        → get_elem? statics id ≡ some block
+        → holds_static item block ≡ true
+        → (is_real block ≡ true) × (block.addresses.start ≡ build.host.image.static_address item)
+    pub statics_agree :
+        let cache = processor.cache build.source.program build.host.image in
+        Agree (cache.Describes tables) statics ram
+    -- Only a read-only static may be part of the image.
+    pub statics_are_loaded : (id : BlockId) (block : Block) (address : ℕ)
+        → get_elem? statics id ≡ some block
+        → has_byte address block ≡ true
+        → (in_cache build.host.image address ≡ false)
+          × (cond block.writable
+                (build.host.is_loaded_writable address
+                  && not (is_some (build.host.image.bytes address)))
+                (build.host.is_loaded address)
+              ≡ true)
+    pub is_region : IsRegion build main_region
+    pub main_has_region : (address : ℕ)
+        → in_region build main_region address ≡ true
+        → (build.host.is_loaded_writable address ≡ true)
+          × (is_outside_mir (setting_of build main_region) address || any (has_byte address) statics
+              ≡ false)
+    pub slots_are_empty : (address : ℕ)
+        → in_slots build address ≡ true
+        → (ram address ≡ 0)
+          × (in_region build main_region address || any (has_byte address) statics ≡ false)
+    pub main_locals_are_zero :
+        (address : ℕ) → in_range (locals_in build main_region) address ≡ true → ram address ≡ 0

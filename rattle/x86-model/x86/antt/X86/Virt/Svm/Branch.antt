@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The four branch records, which are followed in guests and in the kernels of their hosts.
+-- Task switches and events other than #DB make them unknown. APM 2 13.1.6 and 15.23.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel-linearBits, CpuModel-reports}
+use X86.Config.Feature
+use X86.Init.{
+  Bool, Nat, Option, [], addNat, eqBits, eqBool, eqNat, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌&&◌, ◌++◌,
+  ◌+◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.General.Branch
+use X86.Insn.StepTrap.{ControlKind, Instr-control, Instr-switchedTask}
+use X86.Insn.StepTrap.ControlKind.{
+  cfcmov, farTransfer, int, int1, interruptible, mwait, near, retried, syscall, sysenter, uiret,
+  xbegin,
+}
+use X86.Machine.Accept.{Accepted}
+use X86.Machine.Processor.{EntryPoint}
+use X86.Machine.Processor.EntryPoint.{accepted, exception, instruction}
+use X86.Msr.Masks.{bitsBelow, disturb}
+use X86.Msr.PlatformMsr
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, cpu, modifyRegs, persist, pure, regs, showsIf, startRegs, when, ◌>>=◌, ◌>>◌}
+use X86.State.Debug.{DebugCtl-toBits}
+use X86.State.Interrupt.{Exception}
+use X86.State.Mode.{Regs-runsPlainly}
+use X86.State.Regs.{Regs}
+use X86.Std.List
+use X86.Syntax.Instr.{Instr}
+use X86.Virt.Common.{Virt-orAny, Virt-setVirt}
+
+unfoldable pub Regs-forgetBranches : (r : Regs) → Regs
+Regs-forgetBranches r = record r { virt.branches = [] }
+
+abbrev pub Regs-followsBranches : (r : Regs) → Bool
+Regs-followsBranches r = r.efer.svme && r.debug.debugCtl.lbr
+
+unfoldable pub Regs-beforeEvent : (r : Regs) → Regs
+Regs-beforeEvent r = if Regs-followsBranches r then Regs-forgetBranches r else r
+
+-- The registers from which the work at an entry point starts.
+unfoldable pub Regs-before : (r : Regs) → EntryPoint → Regs
+Regs-before r instruction = r
+Regs-before r (exception (Exception.debug _)) = r
+Regs-before r (accepted (Accepted.diverted _) _) = r
+Regs-before r _ = Regs-beforeEvent r
+
+-- The bits above an address may hold flags.
+unfoldable pub Virt-branchRecord : (x : Bits 64) → Sem (Bits 64)
+Virt-branchRecord x = do disturb (~~~ bitsBelow (CpuModel-linearBits (← cpu))) x
+
+unfoldable pub Virt-readBranch : (k : Nat) → Sem (Bits 64)
+Virt-readBranch k = do Virt-orAny (List.head? (List.drop k (← regs).virt.branches))
+
+unfoldable pub Virt-branchNumber : (index : Bits 32) → Option Nat
+Virt-branchNumber index =
+    List.find? (λ x. PlatformMsr.lastBranchAndInt.first + x == Bits.toNat index) (List.range 4)
+
+-- Recording exists, and no counter's interrupt can stop it.
+unfoldable pub Virt-recordsSurely : Sem Bool
+Virt-recordsSurely = do
+  pure (
+      CpuModel-reports (← cpu) Feature.lbrVirt
+      && ! Bits.bit (DebugCtl-toBits (← regs).debug.debugCtl) 11)
+
+unfoldable pub Virt-recordBranch : Sem Unit
+Virt-recordBranch = do
+  pair ← Sem.mapM Virt-branchRecord [ (← startRegs).rip, (← regs).rip ]
+  sure ← Virt-recordsSurely
+  Virt-setVirt λ v. record v { branches = if sure then pair ++ List.drop 2 v.branches else [] }
+
+-- A far transfer drops the records first.
+unfoldable pub Virt-recordingFar : (i : Instr) (m : Sem Unit) → Sem Unit
+Virt-recordingFar i m = do
+  let next = (← regs).rip
+  persist Regs-forgetBranches
+  m
+  r ← regs
+  let plain = r.rip != next && ! Instr-switchedTask (← startRegs) r i
+  when (r.debug.debugCtl.lbr && ! Regs-runsPlainly r && plain) Virt-recordBranch
+
+unfoldable pub Virt-recording : (i : Instr) (m : Sem Unit) → Sem Unit
+Virt-recording i m = elim (Instr-control i) [
+  | near f ↦ do
+    m
+    when ((← Branch.taken f) || (← showsIf Choice.untakenBranchTraps (Branch.conditional f)))
+        Virt-recordBranch
+  | farTransfer ↦ Virt-recordingFar i m
+  | int ↦ Virt-recordingFar i m
+  | syscall ↦ Virt-recordingFar i m
+  | sysenter ↦ Virt-recordingFar i m
+  | int1 ↦ Virt-recordingFar i m
+  | uiret ↦ Virt-recordingFar i m
+  | xbegin ↦ m
+  | mwait ↦ m
+  | interruptible ↦ m
+  | retried ↦ m
+  | cfcmov _ ↦ m
+  | ControlKind.plain ↦ m
+]
+
+unfoldable pub Virt-followingBranches : (i : Instr) (m : Sem Unit) → Sem Unit
+Virt-followingBranches i m = do
+  r ← regs
+  if Regs-followsBranches r then Virt-recording i m else m
+  when (r.efer.svme != (← regs).efer.svme) (modifyRegs Regs-forgetBranches)

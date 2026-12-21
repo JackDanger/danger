@@ -1,0 +1,317 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a call goes: to a symbol, through a descriptor, or to a C pointer's address.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Lemmas.Running use IsValidWorld, World, symbol_is_low
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use load
+from Rattle.o3_interface.specs.Boundary use IsReadyFor, destination
+from Rattle.o3_interface.specs.Frame use HasNoSpill
+from Rattle.o3_interface.specs.Lowered use MirState, may_read
+use Rattle.o3_interface.specs.Names
+from Rattle.o3_interface.specs.Names use
+    Action, is_jump, to_descriptor, to_pointer, to_symbol, word_for
+from Rattle.o3_tracking.specs.Activation use Activation, Agrees, Public, Sees, setting
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use HasDescriptor, direct_signature, word_bytes
+from Rattle.x64_refinement.specs.Instructions use R10
+from Rattle.x64_refinement.specs.Lemmas.Activation use runner_of
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from Rattle.x64_refinement.specs.Linking use Linking, signature_in, symbol_of
+from RattleDenotation.Intrinsics use as_c_callee, as_callee
+from RattleFunction.Agreement use has_byte
+from RattleFunction.Processor use Routine, Setting, function, in_cache
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any, bind
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value, ptr, to_c_function, to_function
+from RattleMemory.Memory use Block, Memory
+from RattleTables.Executable use code_for
+from RattleTables.Format use code_slot
+from RattleTables.Table use Table, descriptor, slot_at, uncallable
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What MIR calls through
+
+pub callee_pointer : (value : Value) (callee : Callee)
+    → as_callee value ≡ some callee
+    → (origin : ℕ) × (value ≡ ptr
+          (record { address = origin; provenance = to_function origin callee }))
+callee_pointer (ptr record { address = address; provenance = to_function origin own }) _ finds =
+    let (is_origin, same) = only_if_found (eqb address origin) own finds in
+    let is_at : address ≡ origin = grind_qf only is_origin in (origin, rw (is_at, same))
+callee_pointer _ _ never = absurd (cc only never)
+
+pub c_callee_pointer : (value : Value) (callee : Callee)
+    → as_c_callee value ≡ some callee
+    → (origin : ℕ) × (id : FunctionId) × (value ≡ ptr
+          (record { address = origin; provenance = to_c_function origin id }))
+      × (callee ≡ record { id = id; generic_args = [] })
+c_callee_pointer (ptr record { address = address; provenance = to_c_function origin id }) _ finds =
+    let (is_origin, same) = only_if_found (eqb address origin) _ finds in
+    let is_at : address ≡ origin = grind_qf only is_origin in (origin, id, rw is_at, sym same)
+c_callee_pointer _ _ never = absurd (cc only never)
+
+-- ## The signature of a direct call
+
+mod _ (linking : Linking) (it : Setting) (callee : Callee) (result : Concrete)
+    (arguments : List Value) where
+  pub plain_signature :
+      length callee.generic_args ≡ 0
+      → signature_in linking it (function callee result 0) arguments
+        ≡ direct_signature it.program.declarations arguments result
+  plain_signature is_plain = rw is_plain
+
+  pub generic_signature :
+      0 < length callee.generic_args
+      → signature_in linking it (function callee result 0) arguments ≡ linking.declared callee.id
+  generic_signature is_generic =
+      let differs : eqb (length callee.generic_args) 0 ≡ false = grind_qf only is_generic in
+      rw differs
+
+-- ## The word below a descriptor
+
+constant_is_in_block : (memory : Memory) (address : ℕ)
+    → any (λ (block : Block). has_byte address block && not block.writable) memory ≡ true
+    → any (has_byte address) memory ≡ true
+constant_is_in_block [] _ never = never
+constant_is_in_block (block ∷ rest) address found =
+    grind_qf only (found, constant_is_in_block rest address)
+
+mod _ (this : Activation) (now : MirState) (bytes : Bytes) where
+  record LeadsTo (origin code : ℕ) : Type 0 where
+    has_no_spill : HasNoSpill this.frame (origin - 8) 8
+    is_low : 8 ≤ origin × IsUserAddress origin
+    is_readable : (address : ℕ)
+        → origin - 8 ≤ address
+        → address < origin
+        → may_read this.scene now address ≡ true
+    has_code : load 8 (origin - 8) bytes ≡ code
+
+  mod _ (sees : Sees this now) (agrees : Agrees this now bytes) (origin : ℕ) where
+    -- The runtime's promises are of every valid state. In this one the stack has any bytes.
+    abbrev world : World (runner_of this.scene.host)
+    world = record {
+      thread = now.thread;
+      memory = now.memory;
+      frames = now.frames;
+      touched = now.touched;
+      tables = now.tables;
+    }
+
+    abbrev with_stack : (on_stack : Bytes) → Bytes
+    with_stack on_stack address =
+        cond (in_range (setting this).stack address) (on_stack address % 256)
+          (cond (in_cache (setting this).image address) (sees.bytes address) (bytes address))
+
+    is_valid : (on_stack : Bytes) → IsValidWorld world (with_stack on_stack)
+    is_valid on_stack =
+        let valid = sees.well_formed in
+        record {
+          well_formed = record {
+            has_bytes =
+                λ address. grind_qf only (agrees.are_bytes address, valid.has_bytes address);
+            has_image = λ address n found.
+                let is_off_stack : in_range (setting this).stack address ≡ false =
+                  grind_qf only (valid.image_is_apart address (grind_qf only found)) in
+                let is_off_cache : in_cache (setting this).image address ≡ false =
+                  by_test (in_cache (setting this).image address)
+                    (λ inside. grind_qf only (found, valid.cache_is_apart address inside))
+                    λ outside. outside in
+                rw (is_off_stack, is_off_cache) (agrees.has_image address n found);
+            is_mapped = valid.is_mapped;
+            image_is_apart = valid.image_is_apart;
+            cache_is_apart = valid.cache_is_apart;
+            has_statics = valid.has_statics;
+            are_disjoint = valid.are_disjoint;
+            owns_stack = valid.owns_stack;
+          };
+          is_reachable = sees.is_reachable;
+          holds_tables = λ address inside.
+              let is_off_stack : in_range (setting this).stack address ≡ false =
+                grind_qf only (valid.image_is_apart address (grind_qf only inside)) in
+              rw (is_off_stack, inside) (sees.holds_tables address inside);
+        }
+
+    -- A word that is the same whatever is on the stack isn't there.
+    leads_to : (code : ℕ)
+        → 8 ≤ origin × IsUserAddress origin
+        → ((on_stack : Bytes) → load 8 (origin - 8) (with_stack on_stack) ≡ code)
+        → ((address : ℕ)
+            → origin - 8 ≤ address
+            → address < origin - 8 + 8
+            → may_read this.scene now address ≡ true)
+        → LeadsTo origin code
+    leads_to code is_low has_code readable =
+        let at = origin - 8 in
+        let is_off_stack : (i : ℕ) → i < 8 → in_range (setting this).stack (at + i) ≡ false =
+          λ i small.
+            let same =
+              sym (word_bytes-load 8 at i (with_stack λ _. 0) small)
+              ∙ ap (λ word. word_bytes word i) (has_code (λ _. 0) ∙ sym (has_code λ _. 1))
+              ∙ word_bytes-load 8 at i (with_stack λ _. 1) small in
+            by_test (in_range (setting this).stack (at + i))
+              (λ inside. absurd (omega only (rw inside at same))) λ outside. outside in
+        record {
+          has_no_spill = λ address low high.
+              let same : at + (address - at) ≡ address = omega only low in
+              grind_qf only (
+                subst (λ it. in_range (setting this).stack it ≡ false) same
+                  (is_off_stack (address - at) (omega only (low, high))));
+          is_low = is_low;
+          is_readable = λ address low high. readable address low (omega only (high, is_low.0));
+          has_code =
+              load_cong 8 at at (with_stack λ _. 0) bytes (λ i small.
+                by_test (in_cache (setting this).image (at + i))
+                  (λ inside.
+                    let is_fixed : this.scene.host.linking.growth.is_fixed now.tables (at + i)
+                        ≡ true =
+                      grind_qf only (readable (at + i) (omega only) (omega only small), inside,
+                        is_off_stack i small, sees.well_formed.cache_is_apart (at + i) inside,
+                        constant_is_in_block now.memory (at + i)) in
+                    rw (is_off_stack i small, inside)
+                      (ap (λ byte. byte % 256)
+                        (agrees.has_tables (at + i) inside is_fixed
+                          ∙ sym (sees.holds_tables (at + i) inside))))
+                  λ outside. rw (is_off_stack i small, outside))
+              ∙ has_code λ _. 0;
+        }
+
+    code_of_table : (table : Table) (code : ℕ)
+        → now.tables.view.table_at origin ≡ some table
+        → now.tables.view.word (slot_at origin code_slot) ≡ some code
+        → LeadsTo origin code
+    code_of_table table code is_table is_filled =
+        let (is_high, is_low, _) = sees.are_tables.tables origin table is_table in
+        let promised = λ (on_stack : Bytes).
+          this.scene.host.has_table_runtime.has_word world (with_stack on_stack) (origin - 8) code
+            (is_valid on_stack) is_filled in
+        leads_to code (omega only is_high, is_low) (λ on_stack. (promised on_stack).2)
+          (promised λ _. 0).1
+
+    code_of_constant : (callee : Callee)
+        → this.scene.host.linking.IsConstant (to_function origin callee)
+        → LeadsTo origin (this.scene.linked.address (Symbol.Thunk callee.id))
+          × (callee.generic_args ≡ [])
+    code_of_constant callee is_constant =
+        let promised = λ (on_stack : Bytes).
+          this.scene.host.has_table_runtime.has_constant world (with_stack on_stack) origin callee
+            (is_valid on_stack) is_constant in
+        let (is_plain, is_low, _, readable) = promised λ _. 0 in
+        (leads_to _ (omega only is_low, is_low.1) (λ on_stack. (promised on_stack).2) readable,
+          is_plain)
+
+-- ## The premises of `by_calling`
+
+mod _ (this : Activation) (now : MirState) (bytes : Bytes) (row : Names.Callee)
+    (words : List ℕ) where
+  abbrev pub EntersBy : Action → Routine → Type 0
+  EntersBy action routine =
+      (is_jump action ≡ true)
+      × IsReadyFor this.frame row words action (may_read this.scene now) bytes
+      × ((setting this).image.entry routine ≡ some (destination this.frame row words action bytes))
+
+  -- A call by this row of the graph's callees gets to the routine's code.
+  abbrev pub Enters : Routine → Type 0
+  Enters = EntersBy row.action
+
+  pub enters_symbol : (routine : Routine) (symbol : Symbol)
+      → symbol_of this.scene.host.linking routine ≡ some symbol
+      → row.action ≡ to_symbol symbol
+      → Enters routine
+  enters_symbol routine _ has_symbol is_action =
+      subst⁻¹ (λ action. EntersBy action routine) is_action (refl, tt,
+          this.scene.host.is_linked.entry routine
+            ∙ ap (λ found. bind found λ it. some (this.scene.linked.address it)) has_symbol)
+
+  pub enters_function : (callee : Callee) (result : Concrete)
+      → row.action ≡ to_symbol (Symbol.Function callee.id)
+      → Enters (function callee result 0)
+  enters_function callee result = enters_symbol (function callee result 0) _ refl
+
+  pub enters_pointer : (origin : ℕ) (id : FunctionId) (result : Concrete)
+      → row.action ≡ to_pointer
+      → word_for R10 row.parameters words ≡ some origin
+      → Public this now (to_c_function origin id)
+      → Enters (function (record { id = id; generic_args = [] }) result 0)
+  enters_pointer origin id result is_action has_word is_public =
+      let routine = function (record { id = id; generic_args = [] }) result 0 in
+      let is_code = (this.scene.host.is_linked.c_pointers origin id).0 is_public in
+      subst⁻¹ (λ action. EntersBy action routine) is_action (refl,
+          rw (has_word, is_code) (refl, symbol_is_low this.scene.linked (Symbol.Function id)),
+          rw (has_word, is_code) (this.scene.host.is_linked.entry routine))
+
+  -- The code that it gets to reports an overflow.
+  abbrev pub Overflows : Type 0
+  Overflows =
+      IsReadyFor this.frame row words row.action (may_read this.scene now) bytes
+      × (destination this.frame row words row.action bytes
+          ≡ this.scene.linked.address (Symbol.Runtime Runtime.Overflow))
+
+  pub enters_descriptor : (origin : ℕ) (callee : Callee) (result : Concrete)
+      → Sees this now
+      → Agrees this now bytes
+      → row.action ≡ to_descriptor
+      → word_for R10 row.parameters words ≡ some origin
+      → Public this now (to_function origin callee)
+      → ((choice : ℕ) × Enters (function callee result (suc choice))
+          × HasDescriptor now.tables.view callee origin)
+        ⊎ Overflows
+  enters_descriptor origin callee result sees agrees is_action has_word is_public =
+      let known = this.scene.host.has_table_runtime.data_agree in
+      let goes_to : (symbol : Symbol)
+          → LeadsTo this now bytes origin (this.scene.linked.address symbol)
+          → IsReadyFor this.frame row words to_descriptor (may_read this.scene now) bytes
+            × (destination this.frame row words to_descriptor bytes
+                ≡ this.scene.linked.address symbol) =
+        λ symbol leads. rw has_word ((refl, leads.has_no_spill, leads.is_low, leads.is_readable,
+            rw leads.has_code (symbol_is_low this.scene.linked symbol)),
+          leads.has_code) in
+      let enters : (choice : ℕ) (id : FunctionId)
+          → code_for this.scene.host.linking.executable callee choice ≡ some id
+          → this.scene.host.linking.has_thunk id ≡ true
+          → LeadsTo this now bytes origin (this.scene.linked.address (Symbol.Thunk id))
+          → Enters (function callee result (suc choice)) =
+        λ choice id is_chosen exists leads.
+          let routine = function callee result (suc choice) in
+          let (is_ready, gets_there) = goes_to (Symbol.Thunk id) leads in
+          subst⁻¹ (λ action. EntersBy action routine) is_action (refl, is_ready,
+              this.scene.host.is_linked.entry routine
+                ∙ rw (is_chosen, exists) refl
+                ∙ ap some (sym gets_there)) in
+      elim is_public [
+        | inl (inl cached) ↦
+            let (code, it, is_filled) =
+              (sees.are_tables.tables origin (descriptor callee) cached).2.code in
+            inl (it.choice,
+              enters it.choice it.id it.is_chosen (known.listed_have_thunks it.id code it.is_at) (
+                code_of_table this now bytes sees agrees origin _ _ cached
+                  (is_filled ∙ ap some (known.only_thunks it.id code it.is_at))),
+              λ _. cached)
+        | inl (inr it) ↦
+            let is_filled = (sees.are_tables.tables origin uncallable it.0).2.1 in
+            inr (
+              rw is_action (
+                goes_to (Symbol.Runtime Runtime.Overflow) (
+                  code_of_table this now bytes sees agrees origin _ _ it.0
+                    (is_filled ∙ ap some known.has_overflow))))
+        | inr is_constant ↦
+            let (leads, is_plain) =
+              code_of_constant this now bytes sees agrees origin callee is_constant in
+            inl (0,
+              enters 0 callee.id refl (known.constants_have_thunks origin callee is_constant) leads,
+              λ never. absurd (omega only (never, ap length is_plain)))
+      ]

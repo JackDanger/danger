@@ -1,0 +1,283 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Once its pointers and tables are filled in, each static holds MIR's initial value.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ◌▹◌
+from Rattle.assembler.specs.Lemmas.Running use symbol_is_low
+from Rattle.assembler.specs.Machine use load
+from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.object.types use symbol-Symbol as Symbols
+from Rattle.runtime_theory.specs.Lemmas.Memory.Holes use entry_for
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, address_of, final_bytes, items, linked_of, place_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use AreDistinct, Each, IsEmitted, MayHold
+from Rattle.runtime_theory.specs.Lemmas.Runs use later, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry as Filling, Space, filled_in
+from Rattle.runtime_theory.specs.Lemmas.Startup use AreStarted
+from Rattle.runtime_theory.specs.Lemmas.Theorem.Compiled use HasStatics
+from Rattle.x64_linking.specs.Fills use HoldsFills, holes_of
+from Rattle.x64_linking.specs.Lemmas.Functions use ServesTables
+from Rattle.x64_linking.specs.Lemmas.Holes use
+    fills_static, has_own_needs, is_started, slot_is_in_cache
+from Rattle.x64_linking.specs.Lemmas.Loads use is_item
+from Rattle.x64_linking.specs.Lemmas.Statics use first_bytes, has_descriptor, is_written
+from Rattle.x64_linking.specs.Lemmas.Tables use image_in, linking_for
+from Rattle.x64_linking.specs.Objects use Choices, FitsBackend, HoldsCode
+from Rattle.x64_linking.specs.Statics use HoldsStatics
+from Rattle.x64_refinement.specs.Internal.Statics use tables_in
+from Rattle.x64_refinement.specs.Internal.Thunk use is_named
+from Rattle.x64_refinement.specs.Lemmas.Activation use Host
+from Rattle.x64_refinement.specs.Lemmas.Statics.Tables use has_table
+from Rattle.x64_refinement.specs.Lemmas.Statics.Theorem use
+    IsServed, placement_for, slot_is_filled, slot_word, static_is_encoded, table_is_asked
+from Rattle.x64_refinement.specs.Lemmas.Statics.Writing use loaded_byte
+from Rattle.x64_refinement.specs.Linking use Growth, Linking, cache_of
+use Rattle.x86_processor.specs.Instruction as Processor
+use RattleBehavior.Behavior
+from RattleDenotation.Context use Context, has_type, type_layout
+from RattleFunction.Agreement use Encodes, block_is, is_real as is_real_block
+from RattleFunction.Cache use Updates
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLanguage.Types use instantiate
+from RattleLanguage.Value use BlockId, Provenance, fits
+from RattleMachine.Statics use Placement, value_of_constant
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use ◌>>=◌
+from RattleTables.Prepared use Describes
+from RattleTables.Proofs.Lists use value_in
+from RattleTables.Requests use Needs
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn, descriptor
+from RattleTables.View use View
+from native.List use get_elem?, length
+from std.Bool use true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+each_listed : (P : Static → Type 0) (statics : List Static)
+    → ((item : Static) → IsIn item statics → P item)
+    → Each P statics
+each_listed _ [] _ = tt
+each_listed P (first ∷ rest) holds =
+    (holds first (inl refl), each_listed P rest λ item later. holds item (inr later))
+
+each_indexed : (P : Static → Type 0) (statics : List Static)
+    → ((index : ℕ) (item : Static) → get_elem? statics index ≡ some item → P item)
+    → Each P statics
+each_indexed _ [] _ = tt
+each_indexed P (first ∷ rest) holds =
+    (holds 0 first refl, each_indexed P rest λ index. holds (suc index))
+
+pub all_distinct : (statics : List Static)
+    → ((i j : ℕ) (a b : Static)
+        → get_elem? statics i ≡ some a
+        → get_elem? statics j ≡ some b
+        → a.id ≡ b.id
+        → i ≡ j)
+    → AreDistinct statics
+all_distinct [] _ = tt
+all_distinct (first ∷ rest) differ =
+    (each_indexed _ rest
+        λ index other found same. omega only (differ 0 (suc index) first other refl found same),
+      all_distinct rest
+        λ i j a b is_a is_b same. omega only (differ (suc i) (suc j) a b is_a is_b same))
+
+mod _ (source : Behavior.Source) (choices : Choices) (mapped : Mapped) where
+  mod _ (code : HoldsCode source.program choices (items mapped)) (fits : FitsBackend source) where
+    mod _ (statics : HoldsStatics source.program (items mapped)) where
+      abbrev placed : View → Placement source.program.declarations.target
+      placed = placement_for (linked_of mapped) source.program statics.compiled
+
+      are_placed : (id : StaticId)
+          → (0 < address_of mapped (Symbols.Static id))
+            × (address_of mapped (Symbols.Static id) < 2 ^ 47)
+      are_placed id =
+          (omega only (mapped.program.has_bounds.first, mapped.program.has_bounds.is_above_null),
+            symbol_is_low (linked_of mapped) (Symbols.Static id))
+
+      abbrev context_for : Static → Context
+      context_for item = record {
+        declarations = source.program.declarations;
+        environment = (statics.compiled item.id).environment;
+      }
+
+      is_emitted :
+          (placement : Placement source.program.declarations.target)
+          {Described : Provenance → Type 0} {late : List Filling} {HasTables : Type 0}
+          (item : Static) (is_listed : IsIn item source.program.statics) (layout : Layout)
+          (bytes : Bytes)
+          → let own = (statics.each item is_listed).is_defined.it in
+            type_layout (context_for item) item.type ≡ some layout
+            → bind
+                (value_of_constant source.program placement item.id (context_for item) item.initial)
+                (layout.encode (placement.of_nans item.id))
+              ≡ some bytes
+            → (HasTables
+                → (memory : Memory) (i : ℕ)
+                → ((id : BlockId)
+                    → id < length source.program.statics
+                    → block_is is_real_block memory id ≡ true)
+                → i < layout.size × i < size_of (statics.each item is_listed).contents
+                → Encodes Described memory
+                    (bytes i)
+                    (filled_in 0 late (final_bytes mapped own) ((place_of mapped own).start + i)))
+            → IsEmitted mapped source.program placement Described late HasTables item
+      is_emitted _ item is_listed layout bytes has_layout has_bytes encodes =
+          let it = statics.compiled item.id in
+          let holds = statics.each item is_listed in
+          let has_contents = holds.is_defined.has_contents in
+          let (ty, is_type, describes) =
+            holds.is_compiled.has_shapes.shape item.type it.shape holds.is_compiled.has_shape in
+          let (own, has_own, has_size, has_align) =
+            holds.is_compiled.has_shapes.layout it.shape ty describes in
+          let same = some-injective own layout (
+            sym (ap (λ found. bind found (layout_of source.program.declarations)) is_type ∙ has_own)
+            ∙ has_layout) in
+          let is_size : size_of holds.contents ≡ layout.size =
+            omega only (holds.has_shape.0, has_size, ap (λ (one : Layout). one.size) same) in
+          record {
+            context = context_for item;
+            layout = layout;
+            bytes = bytes;
+            has_context = (refl, holds.is_compiled.has_environment);
+            has_layout = has_layout;
+            has_bytes = has_bytes;
+            it = holds.is_defined.it;
+            is_item = is_item mapped holds.is_defined;
+            has_symbol = holds.is_defined.has_symbol;
+            has_shape = (ap size_of has_contents ∙ is_size,
+                ap align_of has_contents
+                  ∙ omega only
+                      (holds.has_shape.1, has_align, ap (λ (one : Layout). one.align) same),
+                subst⁻¹ (MayHold item.writable) has_contents
+                  (first_bytes 0 mapped.program.offset 0 item.writable it.written.bytes
+                    holds.contents holds.has_bytes).0);
+            encodes = λ has_tables memory i are_real inside.
+                encodes has_tables memory i are_real (inside, omega only (inside, is_size));
+          }
+
+      pub statics_are_typed : (host : Processor.Host) → HasStatics source host mapped (λ _. ⊥) [] ⊥
+      statics_are_typed _ =
+          let placement = record (placed (record { word = λ _. none; table_at = λ _. none })) {
+            of_nans = λ _. 0;
+          } in
+          record {
+            placement = placement;
+            is_placed = λ _. refl;
+            each = each_listed _ source.program.statics λ item is_listed.
+                let (value, has_value, has_type) =
+                  (statics.each item is_listed).is_typed placement are_placed in
+                let encode = λ (layout : Layout). layout.encode 0 value in
+                let (bytes, has_bytes) =
+                  value_in (bind (type_layout (context_for item) item.type) encode) has_type in
+                let (layout, has_layout, encodes) =
+                  bind_found (type_layout (context_for item) item.type) encode has_bytes in
+                is_emitted placement item is_listed layout bytes has_layout
+                  (ap (λ found. bind found (layout.encode 0)) has_value ∙ encodes)
+                  λ never. absurd never;
+          }
+
+      mod _ {ids : List ℕ}
+          (fills : HoldsFills source.program choices.tables.needs choices.tables.has_globals
+            statics.compiled ids
+            (holes_of (items mapped)))
+          (space : Space) (growth : Growth)
+          (serves : ServesTables source choices mapped space growth) (tables : Tables)
+          (is_reachable : Updates
+            (cache_of (linking_for source choices mapped space growth))
+            (λ _. true)
+            growth.first tables)
+          (started : AreStarted
+            (linking_for source choices mapped space growth).executable
+            (linked_of mapped)
+            tables.view ids) where
+        abbrev linking : Linking
+        linking = linking_for source choices mapped space growth
+
+        mod _ (item : Static) (is_listed : IsIn item source.program.statics) (pair : ℕ × ℕ)
+            (has_table : IsIn pair (tables_in (statics.compiled item.id).written)) where
+          is_served :
+              IsServed
+                (linked_of mapped)
+                source.program statics.compiled tables.view linking.executable item
+          is_served =
+              let it = (statics.each item is_listed).is_compiled in
+              let has_needs =
+                has_own_needs source choices mapped space code statics fills item is_listed pair
+                  has_table in
+              started item.id
+                (is_started source choices mapped space code statics fills item is_listed pair
+                  has_table)
+                _ _ has_needs
+                (ap
+                    (λ found.
+                      bind found λ (needs : Needs).
+                        instantiate source.program.declarations needs.generics [])
+                    has_needs
+                  ∙ ap (λ generics. instantiate source.program.declarations generics [])
+                      (statics.each item is_listed).has_generics
+                  ∙ it.has_environment)
+
+          has_word :
+              load 8 (address_of mapped (Symbols.Shortcut item.id) + pair.1) (growth.bytes tables)
+              ≡ slot_word
+                  (linked_of mapped)
+                  source.program statics.compiled tables.view item.id pair.1
+          has_word =
+              let it = (statics.each item is_listed).is_compiled in
+              let lies =
+                slot_is_in_cache source choices mapped space code statics fills item is_listed pair
+                  has_table in
+              let asked =
+                table_is_asked (linked_of mapped) source.program statics.compiled tables.view item
+                  it pair has_table in
+              (serves.has_words tables (growth.bytes tables) _ _
+                (serves.are_tables tables is_reachable) (λ _ _. refl)
+                (omega only (lies.0, asked.1.is_offset), inr (omega only lies))
+                (slot_is_filled (linked_of mapped) source.program statics.compiled tables.view item
+                  it pair has_table linking.executable is_served)).1
+
+        pub loads_statics : (host : Processor.Host)
+            → HasStatics source host mapped
+                ((cache_of linking).Describes tables)
+                (map (entry_for mapped (growth.bytes tables)) (holes_of (items mapped)))
+                Unit
+        loads_statics _ = record {
+          placement = placed tables.view;
+          is_placed = λ _. refl;
+          each = each_listed _ source.program.statics λ item is_listed.
+              let it = statics.compiled item.id in
+              let holds = statics.each item is_listed in
+              let (value, has_value, has_type) = holds.is_typed (placed tables.view) are_placed in
+              let (layout, bytes, has_layout, _, has_bytes, encodes) =
+                static_is_encoded (linked_of mapped) source.program statics.compiled tables.view
+                  linking (image_in choices mapped space) fits.is_for_x86 item holds.is_compiled
+                  (λ pair has_table. (serves.are_tables tables is_reachable,
+                    serves.are_unique tables is_reachable, is_served item is_listed pair has_table))
+                  (λ id is_named.
+                    let exists = code.statics_name item id is_listed is_named in
+                    (has_descriptor source choices mapped space id (code.descriptor id exists),
+                      (refl, refl, exists)))
+                  value has_value has_type in
+              is_emitted (placed tables.view) item is_listed layout bytes has_layout has_bytes
+                λ _ memory i are_real inside.
+                  subst⁻¹ (Encodes ((cache_of linking).Describes tables) memory (bytes i))
+                    (fills_static mapped holds (growth.bytes tables)
+                      (slot_word (linked_of mapped) source.program statics.compiled tables.view
+                        item.id)
+                      (final_bytes mapped holds.is_defined.it)
+                      (loaded_byte (address_of mapped) it.written)
+                      ((place_of mapped holds.is_defined.it).start + i) i
+                      (omega only (ap (address_of mapped) holds.is_defined.has_symbol), inside.1)
+                      (has_word item is_listed)
+                      (is_written source choices mapped item it holds i inside.1))
+                    (encodes memory i are_real inside.0);
+        }

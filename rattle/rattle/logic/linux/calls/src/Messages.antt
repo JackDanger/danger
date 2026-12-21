@@ -1,0 +1,93 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `sendmsg` and `recvmsg` mean for MIR. Their operands are a descriptor, a pointer to a header,
+-- and flags. The header has a list of buffers and maybe an address, but no control data.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleDenotation.Platform use Buffer, Footprint, SystemCall
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, from_offset, read_digits
+from RattleLanguage.Options use all, only_if, ◌>>=◌
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleLinux.Translation use no_load
+from RattleLinux.Vectored use at_cursor, list_at, list_footprint, may_list, pointer_in, vectored
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub record Header : Type 0 where
+  pub address : Option Buffer
+  pub list : Pointer
+  pub count : ℕ
+
+-- Linux ignores the other bytes, so they needn't be initialized.
+abbrev pub header_in : Bytes → Option Header
+header_in bytes = do
+  start ← pointer_in bytes
+  size ← read_digits 4 (from_offset 8 bytes)
+  list ← pointer_in (from_offset 16 bytes)
+  count ← read_digits 8 (from_offset 24 bytes)
+  control ← read_digits 8 (from_offset 32 bytes)
+  control_size ← read_digits 8 (from_offset 40 bytes)
+  only_if (eqb (control + control_size) 0 && (eqb start.address 0 || ltb 0 size)) (record {
+    address = cond (eqb start.address 0) none (some (record { start = start; size = size }));
+    list = list;
+    count = count;
+  })
+
+mod _ (header : Pointer) where
+  abbrev pub field_at : (offset size : ℕ) → Buffer
+  field_at offset size = record {
+    start = record header { address = header.address + offset };
+    size = size;
+  }
+
+  -- What a call has besides its list. Its options are its flags, its address, that one's size, its
+  -- control data and that one's size, with 1 for a pointer. `recvmsg` writes back the address's size,
+  -- and has two more pointers: to the control data's size and to the message's flags.
+  abbrev pub besides_list : (fills : Bool) (flags : ℕ) (address : Option Buffer) → Footprint
+  besides_list false flags none = record {
+    arguments = [ flags, 0, 0, 0, 0 ];
+    sent = [];
+    filled = [];
+  }
+  besides_list false flags (some it) = record {
+    arguments = [ flags, 1, it.size, 0, 0 ];
+    sent = [ it ];
+    filled = [];
+  }
+  besides_list true flags none = record {
+    arguments = [ flags, 0, 0, 0, 0, 1, 1 ];
+    sent = [];
+    filled = [ field_at 40 8, field_at 48 4 ];
+  }
+  besides_list true flags (some it) = record {
+    arguments = [ flags, 1, 1, 0, 0, 1, 1 ];
+    sent = [ field_at 8 4 ];
+    filled = [ it, field_at 8 4, field_at 40 8, field_at 48 4 ];
+  }
+
+abbrev pub header_at : Pointer → Buffer
+header_at start = record { start = start; size = 56 }
+
+mod _ (fills : Bool) (may_pass : (flags : ℕ) → Bool) where
+  -- No listed buffer may fill the header either.
+  abbrev pub message_footprint : (header list : Bytes) → List Value → Option Footprint
+  message_footprint header list [ int u32 (pos descriptor), ptr start, int u32 (pos flags) ] = do
+    it ← header_in header
+    let more = besides_list start fills flags it.address
+    own ← list_footprint fills descriptor it.list it.count more.arguments list
+    only_if (may_pass flags && all (may_list true (header_at start)) own.filled)
+        (record own { sent = own.sent ++ more.sent; filled = own.filled ++ more.filled })
+  message_footprint _ _ _ = none
+
+  abbrev pub message : SystemCall
+  message = record (vectored fills at_cursor) {
+    header = elim [ _ ∷ ptr start ∷ _ ↦ header_at start | _ ↦ no_load ];
+    list =
+        λ header _. elim (header_in header) [ some it ↦ list_at it.list it.count | none ↦ no_load ];
+    footprint = message_footprint;
+  }

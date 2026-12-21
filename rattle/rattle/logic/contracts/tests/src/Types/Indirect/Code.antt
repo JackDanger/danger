@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR of a library, and of a later crate that gives it code to call.
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Queue.Mir.Ids use
+    box_new_id, box_type, drop_for_dyn_box_id, drop_trait, dyn_box_call_id, dyn_box_new_id,
+    dyn_box_type, fn_once_trait, no_drop_id
+from RattleLanguage.Syntax use
+    Function, Impl, Ty, call, constant, construct, copy, extract, from_table, function,
+    function_pointer, generic, impl_term, indirect, int, known, load, method, named, named_term,
+    non_null, return, skip, store, table_pointer, type_term, u8, unit, with_storage, ◌⨾◌
+from RattleMachineTests.Build use at, fn, generic_fn, over, ◌≔◌
+from std.List use [], ◌∷◌
+
+-- trait Value { fn value(&self) -> u8 }, and its `&dyn`
+abbrev pub value_trait : ℕ
+value_trait = 320
+
+abbrev pub value_object : ℕ
+value_object = 320
+
+abbrev job : Ty
+job = named dyn_box_type
+
+abbrev byte : Ty
+byte = int u8
+
+-- ---- The library
+
+-- fn by_pointer(f: fn(&u8) -> u8, x: &u8) -> u8 { f(x);  f(x) }
+abbrev pub by_pointer_code : Function
+by_pointer_code = fn [ non_null, non_null ] byte [ byte ] λ f x result.
+    call result (indirect (copy f)) [ copy x ]
+    ⨾ call result (indirect (copy f)) [ copy x ]
+    ⨾ return (copy result)
+    ⨾ skip
+
+-- fn by_object(d: &dyn Value) -> u8 { d.value() }
+abbrev pub by_object_code : Function
+by_object_code = fn [ named value_object ] byte [ non_null, non_null, byte ] λ d self table result.
+    self ≔ extract (copy d) 0 0
+    ⨾ table ≔ extract (copy d) 0 1
+    ⨾ call result (method (from_table (copy table)) value_trait 0 []) [ copy self ]
+    ⨾ return (copy result)
+    ⨾ skip
+
+-- fn run(f: Box<dyn FnOnce(&u8) + '_>, n: &u8) { f(n) }
+abbrev pub run_code : Function
+run_code = fn [ job, non_null ] unit [ unit ] λ f n nothing.
+    call nothing (function dyn_box_call_id []) [ copy f, copy n ] ⨾ return (constant unit 0) ⨾ skip
+
+-- fn discard(f: Box<dyn FnOnce(&u8) + '_>) {}
+abbrev pub discard_code : Function
+discard_code =
+    generic_fn (over 0 [ impl_term drop_for_dyn_box_id [] ]) [ job ] unit [ non_null, unit ]
+      λ f place nothing.
+        with_storage place job (
+          store (at place job) (copy f)
+          ⨾ call nothing (method (known 0) drop_trait 0 []) [ copy place ]
+          ⨾ skip)
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- ---- The later crate
+
+-- fn read(x: &u8) -> u8 { *x }, which is also u8's `value`
+abbrev pub read_code : Function
+read_code =
+    fn [ non_null ] byte [ byte ]
+      λ x result. result ≔ load (at x byte) ⨾ return (copy result) ⨾ skip
+
+abbrev pub value_for_byte : Impl
+value_for_byte = record {
+  trait = value_trait;
+  generics = over 0 [ type_term byte ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (330, []) ];
+}
+
+-- move |n| *a = *n, which is represented by the reference that it captures
+abbrev pub assign_code : Function
+assign_code = fn [ non_null, non_null ] unit [ non_null, byte ] λ closure n a x.
+    a ≔ load (at closure non_null)
+    ⨾ x ≔ load (at n byte)
+    ⨾ store (at a byte) (copy x)
+    ⨾ return (constant unit 0)
+    ⨾ skip
+
+abbrev pub closure_drop : Impl
+closure_drop = record {
+  trait = drop_trait;
+  generics = over 0 [ type_term non_null ];
+  parts = [ 0 ];
+  constants = [];
+  methods = [ (no_drop_id, []) ];
+}
+
+abbrev pub closure_call : Impl
+closure_call = record {
+  trait = fn_once_trait;
+  generics = over 0 [ type_term non_null, impl_term 331 [] ];
+  parts = [ 0, 1 ];
+  constants = [];
+  methods = [ (331, []) ];
+}
+
+-- fn assigning(a: &mut u8) -> Box<dyn FnOnce(&u8) + '_> { Box::new(move |n| *a = *n) }
+abbrev pub assigning_code : Function
+assigning_code =
+    generic_fn
+      (over 0 [ type_term non_null, impl_term 331 [], impl_term 332 [], named_term box_type [ 0 ] ])
+      [ non_null ] job [ generic 3, job ]
+      λ a boxed result.
+        call boxed (function box_new_id [ known 0, known 1 ]) [ copy a ]
+        ⨾ call result (function dyn_box_new_id [ known 0, known 1, known 2 ]) [ copy boxed ]
+        ⨾ return (copy result)
+        ⨾ skip
+
+-- fn as_value(x: &u8) -> &dyn Value { x }
+abbrev pub as_value_code : Function
+as_value_code =
+    generic_fn (over 0 [ impl_term 330 [] ]) [ non_null ] (named value_object)
+      [ non_null, named value_object ]
+      λ x table d.
+        table ≔ table_pointer 0
+        ⨾ d ≔ construct (named value_object) 0 [ copy x, copy table ]
+        ⨾ return (copy d)
+        ⨾ skip
+
+-- let (x, f) = (7, read);  by_pointer(f, &x);  by_pointer(f, &x)
+abbrev pub pointer_main : Function
+pointer_main = fn [] byte [ non_null, non_null, byte ] λ x f result.
+    with_storage x byte (
+      store (at x byte) (constant byte 7)
+      ⨾ f ≔ function_pointer (function 330 [])
+      ⨾ call result (function 320 []) [ copy f, copy x ]
+      ⨾ call result (function 320 []) [ copy f, copy x ]
+      ⨾ skip)
+    ⨾ return (copy result)
+    ⨾ skip
+
+-- let x = 7;  let d = as_value(&x);  by_object(d);  by_object(d)
+abbrev pub object_main : Function
+object_main = fn [] byte [ non_null, named value_object, byte ] λ x d result.
+    with_storage x byte (
+      store (at x byte) (constant byte 7)
+      ⨾ call d (function 336 []) [ copy x ]
+      ⨾ call result (function 321 []) [ copy d ]
+      ⨾ call result (function 321 []) [ copy d ]
+      ⨾ skip)
+    ⨾ return (copy result)
+    ⨾ skip
+
+-- let (mut a, n) = (0, 7);  run(assigning(&mut a), &n);  discard(assigning(&mut a));  a
+abbrev pub box_main : Function
+box_main = fn [] byte [ non_null, non_null, job, unit, byte ] λ a n f nothing result.
+    with_storage a byte (
+      with_storage n byte (
+        store (at a byte) (constant byte 0)
+        ⨾ store (at n byte) (constant byte 7)
+        ⨾ call f (function 332 []) [ copy a ]
+        ⨾ call nothing (function 322 []) [ copy f, copy n ]
+        ⨾ call f (function 332 []) [ copy a ]
+        ⨾ call nothing (function 323 []) [ copy f ]
+        ⨾ result ≔ load (at a byte)
+        ⨾ skip)
+      ⨾ skip)
+    ⨾ return (copy result)
+    ⨾ skip

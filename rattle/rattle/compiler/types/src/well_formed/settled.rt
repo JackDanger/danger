@@ -1,0 +1,509 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests that MIR's terms can be made from a table.
+
+ghost { from Rattle.limits.specs.TheConstants use TUPLE_WIDTH };
+ghost { from Rattle.types.specs.Closure.Closed use HasFields };
+ghost {
+  from Rattle.types.specs.Checks.Declarable use
+    HasTermsInside, IsSettledItem, NamesItsBounds, inherited_by
+};
+ghost {
+  from Rattle.types.specs.Internal.Settling use
+    AllHaveTermsInside, HasSignature, IsPlainIfFamily, IsSettledAt, NamesItsBound
+};
+ghost { from Rattle.types.specs.Internal.Viewing use seen };
+ghost { from Rattle.types.specs.Checks.Kinds use IsScope };
+ghost { from Rattle.types.specs.Closure.Mentions use bound_of, type_of, variants_of };
+ghost {
+  from Rattle.types.specs.Checks.Settled use
+    HasForm, HasTerm, IsNoFamily, IsSettled, is_function, is_marker, is_marker_trait, may_be_rest
+};
+ghost { from Rattle.types.specs.Table use Has, HasAny, node_at };
+ghost { from RattleLanguage.Options use all as list_all };
+ghost { from RattleLemmas.Options use IfSome, IsSomeAnd };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as slice_get };
+
+use super::constants::reads_constants;
+use super::layouts::{fits_families, is_family};
+use super::naming::finds_its_members;
+use super::scopes::In;
+use super::view::{View, asked_at, parameter_count};
+use crate::{Field, Head, Item, ItemKind, Parameter, Sort, Ty, Variant};
+use base::ItemId;
+use limits::{MAX_BUILT_IN_PARTS, TUPLE_WIDTH};
+
+/// `drop` is the trait of that name, if there is one.
+pub fn is_settled_item(view: View<'_>, drop: Option<ItemId>, item: &Item) -> bool
+    requires { IsScope (seen view) item.now.table item.now.generics }
+    ensures { IsTrue result ↔ IsSettledItem (seen view) drop item.now }
+{
+    let at = In::new(view, item.own_table(), item.generics());
+    at.is_settled(drop)
+        & at.all_have_terms_inside()
+        & at.has_term_if_any(type_of(item))
+        & at.variants_have_terms(variants_of(item))
+        & is_plain_if_family(view, item)
+        & reads_constants(view, item)
+        & has_signature(item)
+        & fits_families(at, is_family(view, item))
+        & finds_its_members(view, item)
+}
+
+pub fn names_its_bounds(view: View<'_>, item: &Item) -> bool
+    ensures { IsTrue result ↔ NamesItsBounds (seen view) item.now }
+{
+    let at = In::new(view, item.own_table(), item.generics());
+    at.name_their_bounds(item.generics().parameters())
+}
+
+fn has_signature(item: &Item) -> bool
+    ensures { IsTrue result ↔ HasSignature item.now }
+{
+    let table = item.own_table();
+    match item.kind() {
+        ItemKind::Function(it) => matches!(table.head_at(it.ty()), Head::Function { .. }),
+        _ => true,
+    }
+}
+
+fn variants_of(item: &Item) -> &[Variant]
+    ensures { result.now ≡ variants_of item.now.kind }
+{
+    match item.kind() {
+        ItemKind::Type(it) => it.variants(),
+        _ => &[],
+    }
+}
+
+fn is_plain_if_family(view: View<'_>, item: &Item) -> bool
+    ensures { IsTrue result ↔ IsPlainIfFamily (seen view) item.now }
+{
+    let (inherited, count) = (
+        item.generics().inherited() as usize,
+        parameter_count(item) as usize,
+    );
+    Sort::of(item) != Sort::Trait
+        || inherited == 0
+        || !view.is_marker_trait(asked_at(item, inherited - 1))
+            && !view.is_marker_trait(asked_at(item, count.saturating_sub(1)))
+}
+
+pub(super) fn type_of(item: &Item) -> Option<Ty>
+    ensures { result ≡ type_of item.now.kind }
+{
+    match item.kind() {
+        ItemKind::Impl(it) => Some(it.self_ty()),
+        ItemKind::Function(it) => Some(it.ty()),
+        ItemKind::Alias(ty)
+        | ItemKind::Const(ty)
+        | ItemKind::Static(ty)
+        | ItemKind::ThreadLocal(ty) => Some(*ty),
+        _ => None,
+    }
+}
+
+impl<'a> In<'a> {
+    /// `drop` is the trait of that name, if there is one.
+    pub fn is_settled(self, drop: Option<ItemId>) -> bool
+        ensures {
+            IsTrue result
+            ↔ IsSettled (seen self.view) self.table.now self.generics.now drop
+        }
+    {
+        for index in 0..self.table().len() {
+            if !self.is_settled_at(drop, Ty::from_index(index)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn is_settled_at(self, drop: Option<ItemId>, ty: Ty) -> bool
+        requires { Has self.table.now ty }
+        ensures {
+            IsTrue result
+            ↔ IsSettledAt
+                (seen self.view)
+                self.table.now self.generics.now drop ty
+        }
+    {
+        let (head, children) = (self.table().head_at(ty), self.table().children_at(ty));
+        if matches!(head, Head::Apply(_)) {
+            return self.has_term(ty) && self.has_form(drop, head, children);
+        }
+        self.has_form(drop, head, children) || self.is_marker(ty)
+    }
+
+    /// Whether it is no marker's witness.
+    #[inline]
+    pub fn has_term(self, ty: Ty) -> bool
+        requires { Has self.table.now ty }
+        ensures {
+            IsTrue result
+            ↔ HasTerm (seen self.view) self.table.now self.generics.now ty
+        }
+    {
+        !self.is_marker(ty)
+    }
+
+    #[inline]
+    fn is_marker(self, ty: Ty) -> bool
+        requires { Has self.table.now ty }
+        ensures {
+            result ≡ is_marker
+              (seen self.view)
+              self.table.now self.generics.now ty
+        }
+    {
+        match self.table().head_at(ty) {
+            Head::Parameter(_)
+            | Head::Impl(_)
+            | Head::BuiltIn(_)
+            | Head::Part(_)
+            | Head::Apply(_) => self.shows_marker(ty),
+            _ => false,
+        }
+    }
+
+    fn shows_marker(self, ty: Ty) -> bool
+        requires { Has self.table.now ty }
+        ensures {
+            result ≡ is_marker
+              (seen self.view)
+              self.table.now self.generics.now ty
+        }
+    {
+        self.view().is_marker_trait(self.shows(ty))
+    }
+
+    #[inline(always)]
+    fn has_form(self, drop: Option<ItemId>, head: Head, children: &[Ty]) -> bool
+        requires { All (Has self.table.now) children.now }
+        ensures {
+            IsTrue result
+            ↔ HasForm
+                (seen self.view)
+                self.table.now self.generics.now drop head children.now
+        }
+    {
+        match head {
+            Head::Number(_) => children.len() == 0,
+            Head::MaybeUninit => children.len() == 1 && self.have_terms(children),
+            Head::Part(index) => children.len() == 1 && self.have_plain_parts(index, children),
+            Head::Array => children.len() == 2 && self.have_terms(children),
+            Head::Tuple => {
+                children.len() <= MAX_BUILT_IN_PARTS as usize && self.has_fit_rest(children)
+            }
+            Head::Apply(_) => self.first_has_term(children),
+            Head::DynTable => !self.are_markers(children),
+            Head::BuiltIn(id) => self.is_built_in_term(drop, id, children),
+            Head::Closure(_)
+            | Head::AsyncBlock(_)
+            | Head::Unknown(_)
+            | Head::ImplName(_)
+            | Head::Error => false,
+            _ => true,
+        }
+    }
+
+    fn has_fit_rest(self, fields: &[Ty]) -> bool
+        requires { All (Has self.table.now) fields.now }
+        ensures {
+            IsTrue result
+            ↔ IfSome
+                (slice_get fields.now TUPLE_WIDTH)
+                λ rest. IsTrue (may_be_rest (node_at self.table.now rest).head)
+        }
+    {
+        match fields.get(TUPLE_WIDTH) {
+            Some(rest) => matches!(
+                self.table().head_at(*rest),
+                Head::Tuple | Head::Parameter(_)
+            ),
+            None => true,
+        }
+    }
+
+    fn have_terms(self, terms: &[Ty]) -> bool
+        requires { All (Has self.table.now) terms.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (HasTerm (seen self.view) self.table.now self.generics.now)
+                terms.now
+        }
+    {
+        for it in terms {
+            if !self.has_term(*it) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn are_markers(self, terms: &[Ty]) -> bool
+        requires { All (Has self.table.now) terms.now }
+        ensures {
+            result ≡ list_all
+              (is_marker (seen self.view) self.table.now self.generics.now)
+              terms.now
+        }
+    {
+        for it in terms {
+            if !self.is_marker(*it) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn have_plain_parts(self, index: u32, wholes: &[Ty]) -> bool
+        requires { All (Has self.table.now) wholes.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (λ whole.
+                  HasTerm (seen self.view) self.table.now self.generics.now whole
+                  × IsNoFamily
+                      (seen self.view)
+                      self.table.now self.generics.now index whole)
+                wholes.now
+        }
+    {
+        for it in wholes {
+            if !(self.has_term(*it) && self.is_no_family(index, *it)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_no_family(self, index: u32, whole: Ty) -> bool
+        requires { Has self.table.now whole }
+        ensures {
+            IsTrue result
+            ↔ IsNoFamily
+                (seen self.view)
+                self.table.now self.generics.now index whole
+        }
+    {
+        match self.shows(whole) {
+            Some(id) => self.view().family_at(id, index).is_none(),
+            None => true,
+        }
+    }
+
+    fn first_has_term(self, terms: &[Ty]) -> bool
+        requires { All (Has self.table.now) terms.now }
+        ensures {
+            IsTrue result
+            ↔ IsSomeAnd
+                (slice_get terms.now 0)
+                (HasTerm (seen self.view) self.table.now self.generics.now)
+        }
+    {
+        match terms.get(0) {
+            Some(first) => self.has_term(*first),
+            None => false,
+        }
+    }
+
+    fn is_built_in_term(self, drop: Option<ItemId>, trait_id: ItemId, terms: &[Ty]) -> bool
+        requires { All (Has self.table.now) terms.now }
+        ensures {
+            IsTrue result
+            ↔ IfSome drop λ id.
+              eqb id trait_id ≡ false
+              → IsSomeAnd
+                  (slice_get terms.now 0)
+                  λ first. IsTrue (is_function (node_at self.table.now first).head)
+        }
+    {
+        match drop {
+            None => true,
+            Some(id) => id == trait_id || self.starts_with_function(terms),
+        }
+    }
+
+    fn starts_with_function(self, terms: &[Ty]) -> bool
+        requires { All (Has self.table.now) terms.now }
+        ensures {
+            IsTrue result
+            ↔ IsSomeAnd
+                (slice_get terms.now 0)
+                λ first. IsTrue (is_function (node_at self.table.now first).head)
+        }
+    {
+        match terms.get(0) {
+            Some(first) => matches!(self.table().head_at(*first), Head::Function { .. }),
+            None => false,
+        }
+    }
+
+    // Items
+
+    fn all_have_terms_inside(self) -> bool
+        ensures {
+            IsTrue result
+            ↔ AllHaveTermsInside (seen self.view) self.table.now self.generics.now
+        }
+    {
+        let table = self.table();
+        for index in 0..table.len() {
+            let ty = Ty::from_index(index);
+            if !self.has_terms_inside(table.head_at(ty), table.children_at(ty)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn has_terms_inside(self, head: Head, children: &[Ty]) -> bool
+        requires { All (Has self.table.now) children.now }
+        ensures {
+            IsTrue result
+            ↔ HasTermsInside
+                (seen self.view)
+                self.table.now self.generics.now head children.now
+        }
+    {
+        match head {
+            Head::Function { .. } | Head::Binding(_) => self.have_terms(children),
+            Head::Bound { trait_id, .. } => self.have_terms(inherited_among(
+                children,
+                self.view().inherited_by(trait_id),
+            )),
+            _ => true,
+        }
+    }
+
+    fn name_their_bounds(self, parameters: &[Parameter]) -> bool
+        requires { All (λ it. HasAny self.table.now (bound_of it)) parameters.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (NamesItsBound (seen self.view) self.table.now self.generics.now)
+                parameters.now
+        }
+    {
+        for it in parameters {
+            if !self.names_its_bound(it) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn names_its_bound(self, parameter: &Parameter) -> bool
+        requires { HasAny self.table.now (bound_of parameter.now) }
+        ensures {
+            IsTrue result
+            ↔ NamesItsBound
+                (seen self.view)
+                self.table.now self.generics.now parameter.now
+        }
+    {
+        match *parameter {
+            Parameter::Witness(bound) => self.have_terms(self.table().children_at(bound)),
+            _ => true,
+        }
+    }
+
+    fn has_term_if_any(self, ty: Option<Ty>) -> bool
+        requires { HasAny self.table.now ty }
+        ensures {
+            IsTrue result
+            ↔ IfSome ty
+                (HasTerm (seen self.view) self.table.now self.generics.now)
+        }
+    {
+        match ty {
+            Some(ty) => self.has_term(ty),
+            None => true,
+        }
+    }
+
+    fn variants_have_terms(self, variants: &[Variant]) -> bool
+        requires { All (λ it. HasFields self.table.now it.fields) variants.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (λ it.
+                  All
+                    (λ field.
+                      HasTerm
+                        (seen self.view)
+                        self.table.now self.generics.now field.ty)
+                    it.fields)
+                variants.now
+        }
+    {
+        for it in variants {
+            if !self.fields_have_terms(it.fields()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn fields_have_terms(self, fields: &[Field]) -> bool
+        requires { HasFields self.table.now fields.now }
+        ensures {
+            IsTrue result
+            ↔ All
+                (λ field.
+                  HasTerm
+                    (seen self.view)
+                    self.table.now self.generics.now field.ty)
+                fields.now
+        }
+    {
+        for it in fields {
+            if !self.has_term(it.ty()) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl<'a> View<'a> {
+    #[inline]
+    pub fn is_marker_trait(self, shown: Option<ItemId>) -> bool
+        ensures { result ≡ is_marker_trait (seen self) shown }
+    {
+        if let Some(id) = shown
+            && let Some(item) = self.find(id)
+            && let ItemKind::Trait(it) = item.kind()
+        {
+            return it.is_marker();
+        }
+        false
+    }
+
+    fn inherited_by(self, trait_id: ItemId) -> u32
+        ensures { result ≡ inherited_by (seen self) trait_id }
+    {
+        match self.find(trait_id) {
+            Some(item) => item.generics().inherited(),
+            None => 0,
+        }
+    }
+}
+
+/// All of them, unless the trait is a family.
+fn inherited_among(arguments: &[Ty], inherited: u32) -> &[Ty]
+    ensures { result.now ≡ cond (eqb inherited 0) arguments.now (take inherited arguments.now) }
+{
+    if inherited == 0 || arguments.len() <= inherited as usize {
+        arguments
+    } else {
+        &arguments[..inherited as usize]
+    }
+}

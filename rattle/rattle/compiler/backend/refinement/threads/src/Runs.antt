@@ -1,0 +1,255 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the theorem says of a process: each of its states is sound, and MIR allows each fair run.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌^◌, ◌≤◌
+from RattleBehavior.Behavior use Behavior, HangingCalls, Snapshot, Status, deadlocked, running
+from RattleBehavior.Budget use Resource
+from RattleFunction.Processor use Processor, Rights, updates
+from RattleInstances.Behavior use Allows, Explains, Source, StartsIn
+from RattleInstances.Fairness use Run
+from RattleLanguage.Bytes use Range, end_of, in_range, is_inside, range
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Buffered, CanAct, Holds, Log, Patch, Store, lets_read, lets_write, locks, replayed, seen_by
+from RattleThreads.Kernel use
+    IsFound, Service, Transfer, changes_pages, claims_stack, discards, ends_thread, finds_transfer,
+    in_lent, in_ranges, kernel_reads, kernel_writes, remaps, sent_from, transfers, unmaps, waits,
+    whole_pages
+from RattleThreads.Machine use
+    HasReturn, Host, Label, MayBeAlone, MayRetire, Process, ProcessStep, Task, absent, advancing,
+    answered, asking, asleep, entered, executing, holding, in_kernel, is_new, landing, working
+from RattleThreads.Needs use IsNeeded
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ {processor : Processor} where
+  -- Outside the kernel it is a service that touches no memory.
+  abbrev pub service_of : Task processor → Service
+  service_of (in_kernel _ service _) = service
+  service_of _ = ends_thread
+
+  -- Its next step may unmap this byte.
+  abbrev pub is_unmapping : Task processor → (address : ℕ) → Bool
+  is_unmapping (in_kernel _ (unmaps part) entered) = in_range (whole_pages part)
+  is_unmapping _ = λ _. false
+
+  abbrev pub is_answered : Task processor → Bool
+  is_answered (in_kernel _ _ (answered _)) = true
+  is_answered _ = false
+
+  -- The bytes that the kernel is reading or writing for a task.
+  abbrev pub is_pinned : Task processor → (address : ℕ) → Bool
+  is_pinned task address =
+      not (is_answered task)
+      && (kernel_reads (service_of task) address || kernel_writes (service_of task) address)
+
+  abbrev pub is_being_filled : Task processor → (address : ℕ) → Bool
+  is_being_filled task address = not (is_answered task) && kernel_writes (service_of task) address
+
+  abbrev pub is_waiting_on : Task processor → (address : ℕ) → Bool
+  is_waiting_on (in_kernel _ (waits start _ _) entered) = in_range (range start 4)
+  is_waiting_on _ = λ _. false
+
+  abbrev pub is_leaving : Task processor → Bool
+  is_leaving absent = true
+  is_leaving (in_kernel _ ends_thread entered) = true
+  is_leaving _ = false
+
+  abbrev pub is_stuck : Task processor → Bool
+  is_stuck absent = true
+  is_stuck (in_kernel _ (waits _ _ none) (asleep false)) = true
+  is_stuck _ = false
+
+  abbrev pub may_stay : HangingCalls → Task processor → Bool
+  may_stay may_hang (in_kernel _ (transfers it) (asking _)) = may_hang it.name it.arguments
+  may_stay _ task = is_stuck task
+
+  -- This holds of the service that the task has just asked for, if any.
+  abbrev pub AsksOnly : (Service → Type 0) → Task processor → Type 0
+  AsksOnly Holds (in_kernel _ service entered) = Holds service
+  AsksOnly _ _ = Unit
+
+  abbrev pub HasStatus : Process processor → Status → Type 0
+  HasStatus now running = now.ended ≡ none
+  HasStatus now deadlocked = (now.ended ≡ none) × ((id : ThreadId) → is_stuck (now.tasks id) ≡ true)
+  HasStatus now status = now.ended ≡ some status
+
+  pub record LooksLike (now : Process processor) (seen : Snapshot) : Type 0 where
+    pub status : HasStatus now seen.status
+    pub trace : now.trace ≡ seen.trace
+    pub asked : (resource : Resource) → seen.ledger.asked resource ≤ now.ledger.asked resource
+    pub refused_maps :
+        (has_size : ℕ → Bool) → now.ledger.refused_maps has_size ≤ seen.ledger.refused_maps has_size
+    pub refused_threads : now.ledger.refused_threads ≤ seen.ledger.refused_threads
+
+abbrev pub is_buffered : Buffered → ThreadId → (address : ℕ) → Bool
+is_buffered memory id address = any (λ (it : Store). is_some (it.patch address)) (memory.buffers id)
+
+abbrev pub is_update : Rights → Bool
+is_update (Rights.atomic (updates _)) = true
+is_update _ = false
+
+abbrev pub is_advance_of : ThreadId → Label → Bool
+is_advance_of id (advancing own) = eqb own id
+is_advance_of _ _ = false
+
+abbrev pub is_landing_of : ThreadId → Label → Bool
+is_landing_of id (landing own) = eqb own id
+is_landing_of _ _ = false
+
+abbrev pub IsShown : Source → Snapshot → Type 0
+IsShown source seen =
+    (run : Run source.program) × (time : ℕ) × StartsIn source (run.state 0)
+    × Explains source run time seen
+
+mod _ {processor : Processor} (host : Host processor) where
+  mod _ (now : Process processor) (id : ThreadId) (address : ℕ) where
+    pub record MayRead : Type 0 where
+      pub is_mapped : host.is_loaded address || now.mapped address ≡ true
+      pub no_race :
+          (other : ThreadId) → is_being_filled (now.tasks other) address ≡ true → other ≡ id
+
+    pub record MayWrite : Type 0 where
+      pub is_mapped : host.is_loaded_writable address || now.mapped address ≡ true
+      pub no_race : (other : ThreadId) → is_pinned (now.tasks other) address ≡ true → other ≡ id
+
+    -- No other thread's call has got this byte without having returned.
+    abbrev pub IsDelivered : Type 0
+    IsDelivered = (other : ThreadId) → is_new (now.tasks other) address ≡ true → other ≡ id
+
+  pub record MayRemap (now : Process processor) (part : Range) (size : ℕ) : Type 0 where
+    pub is_mapped : (address : ℕ)
+        → in_range (whole_pages part) address ≡ true
+        → now.mapped address && not (in_range now.main_stack address) ≡ true
+    -- With five levels of paging, Linux could otherwise grow it in place past 2^47.
+    pub stays_low :
+        (part.start + size + 8192 ≤ 2 ^ 47)
+        ⊎ ((above : ℕ) × end_of (whole_pages part) ≤ above
+            × (host.is_loaded above || now.mapped above ≡ true))
+
+  -- The thread won't trap or race with the kernel, and no other changes what its instruction
+  -- reads. The main thread never ends by itself.
+  pub record IsSound (now : Process processor) (id : ThreadId) : Type 0 where
+    pub instruction : (start : processor.Registers) (log : Log)
+        → now.tasks id ≡ executing start log
+        → (rights : Rights) × (bytes : ℕ → ℕ) × MayBeAlone host
+            (now.stable id)
+            start log rights bytes
+          × ((address : ℕ) → lets_read rights address ≡ true → MayRead now id address)
+          × ((address : ℕ)
+              → lets_write rights address ≡ true
+              → is_update rights ≡ false
+              → MayWrite now id address)
+          × ((address : ℕ)
+              → lets_read rights address ≡ true
+              → replayed log bytes address ≡ seen_by now.memory id address)
+          × ((address : ℕ)
+              → lets_read rights address || lets_write rights address ≡ true
+              → IsDelivered now id address)
+    -- A compare-exchange that fails doesn't disturb the kernel's reads.
+    pub update : (start registers : processor.Registers) (log : Log) (old new : Patch)
+        → now.tasks id ≡ executing start log
+        → CanAct now.memory id (locks old new)
+        → MayRetire host (now.stable id) start log (locks old new) registers
+        → (other : ThreadId) (address : ℕ)
+        → is_some (new address) && is_pinned (now.tasks other) address ≡ true
+        → (other ≡ id) ⊎ Holds now.memory.ram new
+    pub is_set_up :
+        (it : Transfer) → service_of (now.tasks id) ≡ transfers it → now.is_set_up ≡ true
+    pub has_stack : changes_pages (service_of (now.tasks id)) ≡ true → now.has_stack ≡ true
+    pub claims_once : (registers : processor.Registers) (probe : ℕ)
+        → now.tasks id ≡ in_kernel registers (claims_stack probe) entered
+        → (now.has_stack ≡ false) × (is_inside (range probe 8) host.stack_room ≡ true)
+    pub main_stays : id ≡ 0 → is_leaving (now.tasks id) ≡ false
+    pub buffer : (address : ℕ) → is_buffered now.memory id address ≡ true → MayWrite now id address
+    pub pins : (address : ℕ) → is_pinned (now.tasks id) address ≡ true → MayRead now id address
+    pub fills :
+        (address : ℕ) → is_being_filled (now.tasks id) address ≡ true → MayWrite now id address
+    pub is_found :
+        (registers : processor.Registers) (it : Transfer) (find : (ℕ → ℕ) → Option Transfer)
+        → now.tasks id ≡ in_kernel registers (transfers it) entered
+        → host.kernel.service_at registers ≡ some (finds_transfer find)
+        → IsFound find (seen_by now.memory id) it
+    pub lends : (registers : processor.Registers) (it : Transfer)
+        → now.tasks id ≡ in_kernel registers (transfers it) entered
+        → HasReturn it.lent (seen_by now.memory id)
+          × ((address : ℕ) → in_lent it.lent address ≡ true → in_ranges it.filled address ≡ false)
+    -- So the kernel may read a buffer in pieces.
+    pub gathered : (registers : processor.Registers) (it : Transfer) (sent : List (List ℕ))
+        → now.tasks id ≡ in_kernel registers (transfers it) (holding sent)
+        → sent_from (seen_by now.memory id) it ≡ sent
+    pub futex : (address : ℕ) → is_waiting_on (now.tasks id) address ≡ true → MayRead now id address
+    pub unmapping : (address : ℕ)
+        → is_unmapping (now.tasks id) address ≡ true
+        → now.mapped address || now.leaving address ≡ true
+    pub discarding : (registers : processor.Registers) (part : Range) (address : ℕ)
+        → now.tasks id ≡ in_kernel registers (discards part) entered
+        → in_range (whole_pages part) address ≡ true
+        → now.mapped address && not (in_range now.main_stack address) ≡ true
+    -- No other thread unmaps them meanwhile.
+    pub still_leaving : (registers : processor.Registers) (part : Range) (address : ℕ)
+        → now.tasks id ≡ in_kernel registers (discards part) working
+        → in_range (whole_pages part) address ≡ true
+        → now.leaving address ≡ true
+    pub remapping : (registers : processor.Registers) (part : Range) (size : ℕ)
+        → now.tasks id ≡ in_kernel registers (remaps part size) entered
+        → MayRemap now part size
+    pub uses_delivered : (address : ℕ)
+        → is_pinned (now.tasks id) address || is_waiting_on (now.tasks id) address ≡ true
+        → IsDelivered now id address
+    pub claims_alone : (probe : ℕ) (other : ThreadId)
+        → service_of (now.tasks id) ≡ claims_stack probe
+        → (other ≡ id) ⊎ (now.tasks other ≡ absent)
+
+  pub data ProcessSteps : Process processor → List Label → Process processor → Type 0 where
+    stays : {now : Process processor} → ProcessSteps now [] now
+    then_steps :
+        {now next last : Process processor} {label : Label} {labels : List Label} (id : ThreadId)
+        → now.ended ≡ none
+        → ProcessStep host now id label next
+        → ProcessSteps next labels last
+        → ProcessSteps now (label ∷ labels) last
+
+  -- It takes any number of steps at each time. Nothing more is asked of it once it has ended.
+  pub record FairRun (may_hang : HangingCalls) : Type 0 where
+    pub state : (time : ℕ) → Process processor
+    pub labels : (time : ℕ) → List Label
+    pub steps : (time : ℕ) → ProcessSteps (state time) (labels time) (state (suc time))
+    pub to_threads : (id : ThreadId) (now : ℕ)
+        → (later : ℕ) × now ≤ later
+          × (is_some (state later).ended
+                || any (is_advance_of id) (labels later)
+                || may_stay may_hang ((state later).tasks id)
+              ≡ true)
+    pub to_stores : (id : ThreadId) (now : ℕ)
+        → (later : ℕ) × now ≤ later
+          × (is_some (state later).ended
+                || any (is_landing_of id) (labels later)
+                || eqb (length ((state later).memory.buffers id)) 0
+              ≡ true)
+
+  pub record FollowsSource (source : Source) (first : Process processor) : Type 0 where
+    pub is_sound : (labels : List Label) (now : Process processor)
+        → ProcessSteps first labels now
+        → now.ended ≡ none
+        → (id : ThreadId) → IsSound now id
+    pub is_needed : (labels : List Label) (now : Process processor)
+        → ProcessSteps first labels now
+        → now.ended ≡ none
+        → (id : ThreadId) → AsksOnly (IsNeeded source) (now.tasks id)
+    pub is_explained : (labels : List Label) (now : Process processor)
+        → ProcessSteps first labels now
+        → (seen : Snapshot) → LooksLike now seen
+        → IsShown source seen
+    pub is_allowed : (may_hang : HangingCalls) (run : FairRun may_hang) (behavior : Behavior)
+        → run.state 0 ≡ first
+        → ((time : ℕ) → LooksLike (run.state time) (behavior time))
+        → Allows source may_hang behavior

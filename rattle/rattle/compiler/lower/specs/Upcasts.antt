@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The function of an upcast. Its result has the same address, and a table that is made of parts of
+-- the old one.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.limits.specs.TheConstants use MAX_BUILT_IN_PARTS
+from Rattle.lower.specs.BuiltIn use bundle_id
+from Rattle.lower.specs.Known use Known, bind, trait_in
+from Rattle.lower.specs.Terms use children, head
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.types use head-Head as Head, lang-LangItem as LangItem, table-Ty as Ty
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Options use IsSomeAnd
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], foldl, map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, get_or, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- What a `dyn` has at run time, as in `body/specs/Layouts`.
+pub record Layout : Type 0 where
+  pub bounds : List Ty  -- a bundle has `Self`, and then a table for each
+  pub lone : Option ℕ  -- the trait whose table it has in place of a bundle
+
+mod _ (known : Known) (table : Table) where
+  abbrev pub is_drop : (trait : ℕ) → Bool
+  is_drop trait = elim (known.lang LangItem.Drop) [ Some id ↦ eqb id trait | None ↦ false ]
+
+  abbrev pub table_trait : (bound : Ty) → Option ℕ
+  table_trait bound =
+      bind (trait_in table bound) λ trait. cond (known.is_marker trait) None (Some trait)
+
+  abbrev pub place : List Ty → (bound : Ty) → List Ty
+  place done bound = elim (table_trait bound) [
+    | Some trait ↦ cond (is_drop trait) (bound ∷ done) (done ++ [ bound ])
+    | None ↦ done
+  ]
+
+  abbrev pub table_bounds : (bounds : List Ty) → List Ty
+  table_bounds = foldl place []
+
+  abbrev pub lone_in : (bounds : List Ty) → Option ℕ
+  lone_in [ bound ] = bind (trait_in table bound) λ trait. cond (is_drop trait) None (Some trait)
+  lone_in _ = None
+
+  -- Of the `dyn` that it points to.
+  abbrev pub layout_of : (pointer : Ty) → Option Layout
+  layout_of pointer = elim (children table pointer) [
+    | object ∷ _ ↦ elim (head table object) [
+      | Head.Dyn ↦
+          let bounds = table_bounds (children table object) in
+          Some (record { bounds = bounds; lone = lone_in bounds })
+      | _ ↦ None
+    ]
+    | [] ↦ None
+  ]
+
+  -- The old one, and the new one.
+  abbrev pub layouts_of : (signature : Ty) → Option (Layout × Layout)
+  layouts_of signature = elim (children table signature) [
+    | [ to, from ] ↦ bind (layout_of from) λ old. bind (layout_of to) λ new. Some (old, new)
+    | _ ↦ None
+  ]
+
+abbrev pub are_same : List Ty → List Ty → Bool
+are_same [] [] = true
+are_same (one ∷ these) (other ∷ those) = eqb one.index other.index && are_same these those
+are_same _ _ = false
+
+-- The first of the bounds is part `first`.
+abbrev pub part_from : (first : ℕ) (bounds : List Ty) (wanted : Ty) → Option ℕ
+part_from _ [] _ = None
+part_from first (bound ∷ rest) wanted =
+    cond (eqb bound.index wanted.index) (Some first) (part_from (first + 1) rest wanted)
+
+abbrev pub parts_for : (old new : List Ty) → Option (List ℕ)
+parts_for _ [] = Some []
+parts_for old (bound ∷ rest) =
+    bind (part_from 1 old bound) λ part. bind (parts_for old rest) λ parts. Some (part ∷ parts)
+
+abbrev pub numbers_from : (first count : ℕ) → List ℕ
+numbers_from _ zero = []
+numbers_from first (suc count) = numbers_from first count ++ [ first + count ]
+
+-- The terms after the old witness, which is term `whole`, and which of them is the new witness.
+abbrev pub terms_with : (whole : ℕ) (lone : Option ℕ) (parts : List ℕ) → List Mir.Term × ℕ
+terms_with whole (Some _) parts = (map (Mir.part_term whole) parts, whole + 1)
+terms_with whole None parts =
+    let count = length parts + 1 in
+    (map (Mir.part_term whole) (0 ∷ parts)
+        ++ [ Mir.impl_term (bundle_id count) (numbers_from (whole + 1) count) ],
+      whole + 1 + count)
+
+-- Part 0 of any witness is `Self`, but only a bundle has tables to choose from.
+abbrev pub offered_by : Layout → List Ty
+offered_by it = elim it.lone [ Some _ ↦ [] | None ↦ it.bounds ]
+
+abbrev pub new_terms : (whole : ℕ) (old new : Layout) → Option (List Mir.Term × ℕ)
+new_terms whole old new =
+    bind (parts_for (offered_by old) new.bounds) λ parts. Some (terms_with whole new.lone parts)
+
+abbrev pub trait_of : Layout → ℕ
+trait_of it = get_or it.lone (bundle_id (length it.bounds + 1))
+
+-- Local 0 is the parameter, 1 its address, 2 the table and 3 the result.
+abbrev pub body_with : (result : Mir.Ty) (choose : Mir.Body → Mir.Body) → Mir.Body
+body_with result choose = Mir.seq (Mir.assign 1 (Mir.extract (Mir.copy 0) 0 0)) (
+    Mir.seq (Mir.assign 2 (Mir.extract (Mir.copy 0) 0 1)) (
+      choose (
+        Mir.seq (Mir.assign 3 (Mir.construct result 0 [ Mir.copy 1, Mir.copy 2 ]))
+          (Mir.seq (Mir.return (Mir.copy 3)) Mir.skip))))
+
+abbrev pub choosing : (old : Layout) → List Mir.Term × ℕ → Mir.Body → Mir.Body
+choosing old (terms, new) = Mir.seq (
+    Mir.with_witness (Mir.copy 2) (trait_of old) terms []
+      (Mir.seq (Mir.assign 2 (Mir.table_pointer new)) Mir.skip))
+
+abbrev pub body_for : (header : Mir.Function) (old new : Layout) → Option Mir.Body
+body_for header old new =
+    cond (are_same old.bounds new.bounds) (Some (body_with header.result λ rest. rest)) (
+      bind (new_terms (header.generics.parameter_count + length header.generics.terms) old new)
+        λ made. Some (body_with header.result (choosing old made)))
+
+abbrev pub IsLargeBundle : Layout → Type 0
+IsLargeBundle it = (it.lone ≡ None) × (MAX_BUILT_IN_PARTS < length it.bounds + 1)
+
+-- A bundle that it names has no id.
+abbrev pub HasManyParts : (old new : Layout) → Type 0
+HasManyParts old new =
+    (are_same old.bounds new.bounds ≡ false) × (IsLargeBundle old ⊎ IsLargeBundle new)
+
+mod _ (known : Known) (table : Table) (signature : Ty) where
+  abbrev pub upcast : (header : Mir.Function) → Option Mir.Function
+  upcast header = bind (layouts_of known table signature) λ both.
+      bind (body_for header both.0 both.1) λ body.
+        Some
+          (record header { variables = [ Mir.non_null, Mir.non_null, header.result ]; body = body })
+
+  abbrev pub LacksBundle : Type 0
+  LacksBundle = IsSomeAnd (layouts_of known table signature) λ both. HasManyParts both.0 both.1

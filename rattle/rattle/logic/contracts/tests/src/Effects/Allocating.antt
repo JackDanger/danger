@@ -1,0 +1,386 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One function with two triples. A caller that may not map pages picks the second, whose
+-- precondition makes that branch dead.
+--
+--     pub fn try_allocate(left: *mut usize, spare: *mut u8, n: usize) -> *mut u8
+--         spec { λ run. (∀ N. partial (λ _. ⊤) (free N) run …)
+--                     × (∀ N. partial (λ _. ⊥) (free N ∗ n ≤ N) run …) } {
+--         if n > *left { mmap(n) } else { *left = 0; spare }
+--     }
+--     fn small(left, spare) -> *mut u8 requires { free 8 } only { ⊥ } { try_allocate(…, 8) }
+--     fn main() -> u8 { let spare = mmap(8); let left = 8; small(…); try_allocate(…, 8); 7 }
+mod Allocating {𝓁} where
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleAssertions.Shares use whole
+from RattleContracts.Ambient {𝓁} use only_statics
+from RattleContracts.Crate {𝓁} use Crate, Implements, Sees, crate, declares, no_exports
+from RattleContracts.Forms.Header {0, 𝓁} use a_triple_that_only, confined, signature_of
+from RattleContracts.Limits {𝓁} use IsLimitedCall, StaysWithin, SuitsLimit, only_suits, stays_within
+from RattleContracts.Main {𝓁} use
+    Executable, InExecutable, IsAdequate, Verified, main_call, program_for, runtime,
+    verified_correct
+from RattleContracts.Program {𝓁} use AnyDeclares, with_foreign
+from RattleContracts.Proofs.Spec {0, 𝓁} use EachMeetsItsSpec, by_conjuncts, by_specs, with_specs
+from RattleContracts.Spec {𝓁} use limited_to
+from RattleContracts.Steps {0, 𝓁} use implementing, invoking, leaving
+from RattleContracts.Theorem {𝓁} use FromExports, apart, no_more, ◌&◌
+from RattleContractsTests.Effects.Quiet {𝓁} use nothing
+from RattleContractsTests.Effects.Straying use
+    after, at_call_of, at_operation, at_return, awake_at, call_at, moves_on, strays_inside
+from RattleContractsTests.Memory.Heap.FreeList {𝓁} use cut_block
+from RattleContractsTests.Memory.Heap.Pages {𝓁} use
+    mmap_declared, pages_crate, pages_exports, pages_proved
+from RattleContractsTests.Queue.Mir.Ids use mmap_id
+from RattleContractsTests.Specs.Library {𝓁} use by_id, quietly_to_byte, seven
+from RattleContractsTests.Specs.LibraryProof {𝓁} use result_in, result_out
+from RattleContractsTests.Support.Harness {𝓁} use
+    HasARun, executable, is_verified, may_call_below, plain_main, plain_proof
+from RattleContractsTests.Support.Hosted {𝓁} use hosted, is_hosted
+from RattleContractsTests.Support.Targets use Chip, little64
+from RattleDenotation.Operations use Builtin, Invocation, on_world, plain
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Syntax use
+    Function, Rvalue, Statement, Ty, binary, call, constant, copy, deref, function, gt, raw_pointer,
+    return, skip, store, u8, usize, with_storage, ◌⨾◌ as ◌⨟◌
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Callee, Pointer, Value, ptr
+from RattleMachineTests.Build use fn, word, ◌≔◌
+from RattleMachineTests.Run use by_cases
+from RattleOwnership.Atom {𝓁} use has_raw_bytes
+from RattleOwnership.Formula {𝓁} use Formula, Row, fatom, fpoints, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Proofs.Lifetime use ⊑_static
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use a_usize, int_type, raw_pointer_type
+from RattleSep.Places.Laws {𝓁} use no_raw_bytes, points_room
+from RattleSep.Places.Typing use raw_pointer_typed
+from RattleSep.Statements.Accesses {𝓁} use loading, releasing, reserving, storing
+from RattleSep.Statements.Known use nothing_known
+from RattleSep.Statements.Scalars use usize_type
+from RattleSep.Statements.Steps {𝓁} use assigning, branching, returning, rewriting
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Forms.Header {0, 𝓁} use
+    Header, Signature, a_triple, contract_at, header, read_change, read_off, requires_ensures
+from RattleSpecs.Forms.Picking {0, 𝓁} use row_of
+from RattleSpecs.Proofs.SepAssertion {𝓁} use add_emp, first, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, give
+from RattleSpecs.Proofs.SepScript {𝓁} use have, ◌>>=◌, ◌>>◌
+from RattleSpecs.Spec {𝓁} use partially
+from RattleTriples.Fold use Fold, allowing, partial_fold
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, ◌≡◌
+
+-- ---- Specs
+
+pub record Pool : Type 0 where
+  pub left : Pointer
+  pub spare : Pointer
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub ffree : Pool → ℕ → Formula
+  ffree pool count =
+      fpoints usize_type whole pool.left (a_usize count) ⋆ fatom (has_raw_bytes pool.spare count)
+
+  abbrev pub try_header : Header
+  try_header =
+      header
+        (confined (
+          signature_of [ raw_pointer_type, raw_pointer_type, usize_type ] raw_pointer_type
+            (Pool × ℕ) Pointer (λ a. [ ptr a.0.left, ptr a.0.spare, a_usize a.1 ]) (λ _. ftrue)
+            λ _ v p. ftruth (v ≡ ptr p)))
+        [ a_triple ℕ (λ _ _. partially) (λ a N. ffree a.0 N)
+            λ a _ p. fatom (has_raw_bytes p a.1) ⋆ fsome ℕ (ffree a.0),
+          a_triple_that_only ℕ (λ _ _. partially) (λ _ _ _. ⊥)
+            (λ a N. fgiven (a.1 ≤ N) (ffree a.0 N))
+            λ a _ p. fatom (has_raw_bytes p a.1) ⋆ ffree a.0 0 ]
+
+  abbrev small_signature : Signature
+  small_signature = confined (
+      signature_of [ raw_pointer_type, raw_pointer_type ] raw_pointer_type Pool Pointer
+        (λ pool. [ ptr pool.left, ptr pool.spare ]) (λ _. ftrue) λ _ v p. ftruth (v ≡ ptr p))
+
+  abbrev small_header : Header
+  small_header =
+      header small_signature
+        [ a_triple_that_only (Unit {0}) (λ _ _. partially) (λ _ _ _. ⊥) (λ pool _. ffree pool 8)
+            λ pool _ p. fatom (has_raw_bytes p 8) ⋆ ffree pool 0 ]
+
+  abbrev main_header : Header
+  main_header =
+      header (quietly_to_byte [] (Unit {0}) (λ _. []) λ _. ftrue)
+        [ requires_ensures (λ _. ftrue) λ _ result. ftruth (result ≡ seven) ]
+
+  pub data AppSpecs : Callee → Header → Type (𝓁 + 1) where
+    main_spec : AppSpecs (by_id 0) main_header
+    try_spec : AppSpecs (by_id 921) try_header
+    small_spec : AppSpecs (by_id 922) small_header
+
+-- ---- Code and proofs
+
+abbrev try_allocate : Function
+try_allocate =
+    fn [ raw_pointer, raw_pointer, usize ] raw_pointer [ usize, Ty.bool, raw_pointer ]
+      λ left spare n count is_short pages.
+        count ≔ Rvalue.load (deref (copy left) usize)
+        ⨟ is_short ≔ binary gt usize (copy n) (copy count)
+        ⨟ Statement.cond (copy is_short)
+            (call pages (function mmap_id []) [ copy n ] ⨟ return (copy pages) ⨟ skip)
+            (store (deref (copy left) usize) (word 0) ⨟ return (copy spare) ⨟ skip)
+        ⨟ skip
+
+abbrev small : Function
+small = fn [ raw_pointer, raw_pointer ] raw_pointer [ raw_pointer ] λ left spare got.
+    call got (function 921 []) [ copy left, copy spare, word 8 ] ⨟ return (copy got) ⨟ skip
+
+abbrev main : Function
+main = fn [] (Ty.int u8) [ raw_pointer, raw_pointer, raw_pointer ] λ left spare got.
+    call spare (function mmap_id []) [ word 8 ]
+    ⨟ with_storage left usize (
+        store (deref (copy left) usize) (word 8)
+        ⨟ call got (function 922 []) [ copy left, copy spare ]
+        ⨟ call got (function 921 []) [ copy left, copy spare, word 8 ]
+        ⨟ skip)
+    ⨟ return (constant (Ty.int u8) 7)
+    ⨟ skip
+
+abbrev app : Crate
+app =
+    crate (with_specs no_exports λ D. AppSpecs ⦃D = D⦄)
+      [ (0, main), (921, try_allocate), (922, small) ]
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (pages : Sees pages_exports) (self : Sees app.exports) where
+  may_map : Implements try_allocate [] (row_of (contract_at try_header 0))
+  may_map =
+      implementing try_allocate [] (contract_at try_header 0) nothing_known refl refl
+        λ g τ t _ suits. do
+          let pool = g.0.0
+          let n = g.0.1
+          let N = g.1
+          have [ "pre" ] [ "left", "spare" ] (second _)
+          loading _ _ "left" refl itself
+          assigning refl
+          fits ← branching refl λ _. do
+            v ←
+                invoking _ _ (declares pages (mmap_declared partially)) n ⦃calm = suits.0⦄ []
+                  "pages" refl ⊑_static suits (tt, tt) itself
+            z ← obtain "pages" itself
+            returning refl
+            leaving [ "pages", "left", "spare" ] refl
+                (choosing _ z.0 (add_emp ⨾ mono (give z.1) (mono (first _) (choosing _ N itself))))
+          storing "left" refl (points_room _ _ _)
+          have [ "spare" ] [ "got" ] (cut_block pool.spare n N (grind only fits) ⨾ first _)
+          have [] [ "spare" ] (no_raw_bytes pool.spare)
+          returning refl
+          leaving [ "got", "left", "spare" ] refl (
+              choosing _ pool.spare
+                (add_emp ⨾ mono (give refl) (mono itself (choosing _ 0 itself))))
+
+  need_not_map : Implements try_allocate [] (row_of (contract_at try_header 1))
+  need_not_map =
+      implementing try_allocate [] (contract_at try_header 1) nothing_known refl refl λ g τ t _ _.
+        do
+          let pool = g.0.0
+          let n = g.0.1
+          let N = g.1.0
+          _ ← obtain "pre" (second _)
+          enough ← obtain "pre" itself
+          have [ "pre" ] [ "left", "spare" ] itself
+          loading _ _ "left" refl itself
+          assigning refl
+          _ ← branching refl λ is_short. absurd (grind only (is_short, enough))
+          storing "left" refl (points_room _ _ _)
+          have [ "spare" ] [ "got" ] (cut_block pool.spare n N enough ⨾ first _)
+          have [] [ "spare" ] (no_raw_bytes pool.spare)
+          returning refl
+          leaving [ "got", "left", "spare" ] refl
+              (choosing _ pool.spare (add_emp ⨾ mono (give refl) itself))
+
+  small_meets : Implements small [] (row_of (contract_at small_header 0))
+  small_meets =
+      implementing small [] (contract_at small_header 0) nothing_known refl refl λ g τ t _ suits. do
+        let may = g.1.1
+        covered ← obtain "pre" (second _)
+        _ ←
+            invoking {c = contract_at try_header 1} _ _ (declares self (read_off try_spec 1 refl))
+              ((g.0, 8), (8, may)) ⦃calm = suits.0⦄ [ "pre" ] "got" refl ⊑_static suits
+              (may_call_below (limited_to may partially).fold)
+              (give {fact = 8 ≤ 8} omega ⨾ give covered ⨾ add_emp)
+        returning refl
+        leaving [ "got" ] refl itself
+
+  main_meets : Implements main [] (row_of (contract_at main_header 0))
+  main_meets =
+      implementing main [] (contract_at main_header 0) nothing_known refl refl λ _ τ t _ suits. do
+        v ←
+            invoking _ _ (declares pages (mmap_declared partially)) 8 ⦃calm = suits.0⦄ [] "spare"
+              refl ⊑_static suits (tt, tt) itself
+        z ← obtain "spare" itself
+        rewriting 1 refl z.1
+        have [ "spare" ] [ "spare" ] (first _)
+        p ← reserving "left" "block" refl
+        storing "left" refl itself
+        let pool : Pool = record { left = p; spare = z.0 }
+        _ ←
+            invoking {c = contract_at small_header 0} _ _
+              (declares self (read_off small_spec 0 refl)) (pool, (tt, nothing)) ⦃calm = suits.0⦄
+              [ "left", "spare" ] "pool" refl ⊑_static suits (tt, tt)
+              (give (λ _ never. absurd never) ⨾ add_emp)
+        _ ← obtain "pool" itself
+        have [ "pool" ] [ "pool" ] (second _ ⨾ second _)
+        _ ←
+            invoking {c = contract_at try_header 0} _ _ (declares self (read_off try_spec 0 refl))
+              ((pool, 8), 0) ⦃calm = suits.0⦄ [ "pool" ] "pool" refl ⊑_static suits (tt, tt) add_emp
+        _ ← obtain "pool" itself
+        _ ← obtain "pool" (second _ ⨾ second _)
+        releasing "pool" "block" refl (mono (first _ ⨾ points_room _ _ _) itself)
+        returning refl
+        leaving [] refl (result_in (λ result. result ≡ seven) seven refl)
+
+  app_meets : EachMeetsItsSpec AppSpecs app.functions
+  app_meets _ _ main_spec = by_conjuncts main [] main_header (λ _. main_meets, tt)
+  app_meets _ _ try_spec =
+      by_conjuncts try_allocate [] try_header (λ _. may_map, (λ _. need_not_map, tt))
+  app_meets _ _ small_spec = by_conjuncts small [] small_header (λ _. small_meets, tt)
+
+app_proved : FromExports [ pages_exports, app.exports ] app
+app_proved R S _ pages self =
+    by_specs ⦃R = R⦄ ⦃S = S⦄ no_exports (λ D. AppSpecs ⦃D = D⦄) app.functions
+      λ _. app_meets ⦃R = R⦄ ⦃S = S⦄ pages self
+
+-- ---- Linked
+
+abbrev pub allocates : Chip → Executable
+allocates chip =
+    executable chip [ pages_crate, app ] 0 (int_type u8) partial_fold λ result. result ≡ seven
+
+verified : (chip : Chip) → Verified (allocates chip)
+verified chip = is_verified (allocates chip) (record {
+  checks = refl;
+  proof = λ ⦃R⦄ ⦃S⦄ inside.
+      plain_proof inside refl
+        (hosted (is_hosted inside refl) no_more
+            λ R S os _. pages_proved ⦃R = R⦄ ⦃S = S⦄ ⦃has_mapping = os.mapping⦄,
+          (apart (inside.sees.0 & inside.sees.1.0 & no_more) app_proved, tt))
+        (plain_main {c = contract_at main_header 0}
+          (declares inside.sees.1.0 (read_off main_spec 0 refl)) (λ _. (tt, tt)) (λ _. refl)
+          (λ _. ((refl, tt), add_emp)) λ _. result_out λ result. result ≡ seven);
+})
+
+pub is_correct : (chip : Chip) → IsAdequate (allocates chip)
+is_correct chip = verified_correct (allocates chip) (verified chip)
+
+it_runs : HasARun allocates
+it_runs = refl
+
+-- ---- The theorem is read off the caller
+
+abbrev pub no_effects : Fold
+no_effects = allowing nothing partial_fold
+
+abbrev pub IsAddressed : Declarations → Pool → Type 0
+IsAddressed D pool =
+    pool.left.address < address_space D.target × pool.spare.address < address_space D.target
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (chip : Chip) (inside : InExecutable (allocates chip))
+    (pool : Pool) (addressed : IsAddressed S.declarations pool) where
+  small_suits : (f : Callee) (s : Row)
+      → AnyDeclares S.declarations
+          (with_foreign
+            (allocates chip).platform
+            (runtime (only_statics []) ∷ (allocates chip).crates))
+          f s
+      → f.id ≡ 922
+      → SuitsLimit no_effects f [ ptr pool.left, ptr pool.spare ] raw_pointer_type s
+  small_suits _ _ (inl h) _ = absurd h.lower
+  small_suits _ _ (inr (inl h)) _ = absurd h.lower
+  small_suits _ _ (inr (inr (inl (mmap_declared _)))) clash = absurd omega
+  small_suits _ _ (inr (inr (inr (inl (read_off {c = c} small_spec index found))))) _ =
+      only_suits nothing partial_fold (by_id 922) _ raw_pointer_type small_signature (Unit {0})
+        (λ _ _. partially) (λ _ _ _. ⊥) (λ it _. ffree it 8)
+        (λ it _ p. fatom (has_raw_bytes p 8) ⋆ ffree it 0) c index found
+        (declares inside.sees.1.0 (read_off small_spec index found)) refl
+        (raw_pointer_typed pool.left addressed.0, (raw_pointer_typed pool.spare addressed.1, tt))
+        λ _ _ _ _ never. absurd never
+  small_suits _ _ (inr (inr (inr (inl (read_off _ _ _))))) clash = absurd omega
+  small_suits _ _ (inr (inr (inr (inl (read_change {c = c} small_spec _ found))))) _ =
+      absurd (none-ne-some c found)
+  small_suits _ _ (inr (inr (inr (inl (read_change _ _ _))))) clash = absurd omega
+  small_suits _ _ (inr (inr (inr (inr h)))) _ = absurd h.lower
+
+pub small_does_nothing : (chip : Chip) (pool : Pool)
+    → IsAddressed (program_for (allocates chip)).declarations pool
+    → StaysWithin
+        (allocates chip)
+        no_effects
+        (by_id 922)
+        [ ptr pool.left, ptr pool.spare ]
+        raw_pointer_type
+small_does_nothing chip pool addressed =
+    stays_within (allocates chip) no_effects (by_id 922) _ raw_pointer_type (verified chip)
+      (record {
+        each_spec = λ inside s it.
+            small_suits chip inside pool
+              (subst (λ D. IsAddressed D pool) inside.declarations addressed) (by_id 922) s it refl;
+      })
+
+-- `try_allocate` has no such theorem. Both of its calls have the same arguments, and the machine
+-- doesn't see which triple a caller picked.
+
+abbrev until_second_call : List (ℕ × (RattleMachine.Thread.Thread → Bool))
+until_second_call = [ (0, at_call_of 921), (0, at_return), (0, at_call_of 921) ]
+
+abbrev arguments_of : Option Invocation → List Value
+arguments_of (some (Invocation.call _ arguments _)) = arguments
+arguments_of none = []
+
+abbrev arguments_after : List (ℕ × (RattleMachine.Thread.Thread → Bool)) → List Value
+arguments_after stops =
+    let program = program_for (allocates little64) in
+    arguments_of
+      (call_at program (awake_at program (after program (main_call (allocates little64)) stops) 0))
+
+abbrev pub both_calls : List Value
+both_calls = arguments_after until_second_call
+
+same_arguments : arguments_after [ (0, at_call_of 921) ] ≡ both_calls
+same_arguments = refl
+
+abbrev is_mapping : Builtin → Bool
+is_mapping (on_world (plain (map_pages _))) = true
+is_mapping _ = false
+
+pub second_call_maps :
+    ¬ (StaysWithin (allocates little64) no_effects (by_id 921) both_calls raw_pointer_type)
+second_call_maps =
+    let e = allocates little64 in
+    strays_inside (program_for e) no_effects
+      (Invocation.call (by_id 921) both_calls raw_pointer_type) 0 0 (main_call e) until_second_call
+      [ (0, at_operation is_mapping) ] refl
+      (record { calls = refl; once = moves; inside = refl; heir = refl; banned = false≢true })
+  where
+    moves : (v : Value)
+        → let program = program_for (allocates little64) in
+          moves_on program
+            (awake_at program (after program (main_call (allocates little64)) until_second_call) 0)
+            v
+          ≡ true
+    moves (ptr p) =
+        by_cases (leb 0 p.address && ltb p.address (256 ^ 8)) (λ fits. rw (fits tt) refl)
+          λ too_high. rw (too_high tt) refl
+    moves _ = refl
+
+pub is_not_limited :
+    ¬ (IsLimitedCall (allocates little64) no_effects (by_id 921) both_calls raw_pointer_type)
+is_not_limited limited = second_call_maps (
+    stays_within (allocates little64) no_effects (by_id 921) both_calls raw_pointer_type
+      (verified little64) limited)

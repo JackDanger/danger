@@ -1,0 +1,258 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the segments on each stack have. Nothing rests on these: a mark may be lost or stale.
+
+use crate::size::{FULL, MAX_PAGES, SEGMENT_SHIFT};
+use core::sync::atomic::Ordering::Relaxed;
+use core::sync::atomic::{AtomicU32, AtomicUsize};
+
+pub const SLOTS: usize = 4096;
+
+/// Segments that are `SLOTS` apart have stacks that are this far apart.
+const STRIDE: usize = 1021;
+
+const PER_WORD: usize = 32;
+const WORDS: usize = SLOTS / PER_WORD;
+
+/// Below these, a kind of mark is a bin in which a page has room.
+const FREE_SMALL: usize = FULL;
+const FREE_MEDIUM: usize = FULL + 1;
+
+/// A page may have become empty.
+pub const FREED: usize = FULL + 2;
+
+/// A thread wanted the stack during a visit.
+pub const AWAY: usize = FULL + 3;
+
+/// From here on, a kind is a bin of larger blocks, in which a page that is a whole segment has room.
+const WHOLE: usize = FULL + 4;
+const LARGER: usize = 20;
+const FIRST_LARGER: usize = FULL - LARGER;
+
+/// The same again, for larger blocks' pages that were full when a heap gave them up: only frees made the room.
+const DRAINED: usize = WHOLE + LARGER;
+const WHOLE_DRAINED: usize = DRAINED + LARGER;
+const KINDS: usize = WHOLE_DRAINED + LARGER;
+
+/// No mark has this kind.
+pub const NOTHING: usize = 192;
+
+/// How often a change of a mark is tried, while other threads change its neighbors.
+const TRIES: usize = 4;
+
+const NO_MARKS: AtomicU32 = AtomicU32::new(0);
+
+static MARKS: [AtomicU32; KINDS * WORDS] = [NO_MARKS; KINDS * WORDS];
+
+const UNMARKED: AtomicUsize = AtomicUsize::new(0);
+
+/// For each kind, 0 if a search has found no mark since the last was set.
+static IS_MARKED: [AtomicUsize; KINDS] = [UNMARKED; KINDS];
+
+static TURN: AtomicUsize = AtomicUsize::new(0);
+static START: AtomicUsize = AtomicUsize::new(0);
+static FILLED: AtomicUsize = AtomicUsize::new(0);
+
+/// The stack for the segment at this address.
+pub fn home(address: usize) -> usize
+    ensures { result < 4096 }
+{
+    let number = address >> SEGMENT_SHIFT;
+    (number % SLOTS + number / SLOTS % SLOTS * STRIDE) % SLOTS
+}
+
+pub fn room_in(bin: usize, is_whole: bool, was_full: bool) -> usize
+    requires { bin < 97 }
+    ensures { result < specs.slots.kinds }
+{
+    if bin < FIRST_LARGER {
+        return bin;
+    }
+    let larger = bin - FIRST_LARGER;
+    match (is_whole, was_full) {
+        (false, false) => bin,
+        (true, false) => WHOLE + larger,
+        (false, true) => DRAINED + larger,
+        (true, true) => WHOLE_DRAINED + larger,
+    }
+}
+
+/// Whether a page with this mark serves a search for that kind. A free doesn't know if its page was full.
+pub fn serves(mark: usize, kind: usize) -> bool {
+    if kind >= WHOLE_DRAINED {
+        mark == kind || mark == WHOLE + (kind - WHOLE_DRAINED)
+    } else if kind >= DRAINED {
+        mark == kind || mark == FIRST_LARGER + (kind - DRAINED)
+    } else {
+        mark == kind
+    }
+}
+
+pub fn free_in(page_count: usize) -> usize
+    ensures { result < specs.slots.kinds }
+{
+    if page_count == MAX_PAGES {
+        FREE_SMALL
+    } else {
+        FREE_MEDIUM
+    }
+}
+
+/// Whether over a sixteenth of a page's blocks are free.
+pub fn is_worth_marking(out: usize, reserved: usize) -> bool {
+    out < reserved - reserved / 16
+}
+
+/// If not, no stack has to be read.
+#[inline]
+pub fn is_any_filled() -> bool {
+    FILLED.load(Relaxed) != 0
+}
+
+pub fn count_filled(is_more: bool) {
+    FILLED.fetch_add(if is_more { 1 } else { !0 }, Relaxed);
+}
+
+pub fn mark(kind: usize, at: usize, is_set: bool)
+    requires { (kind < specs.slots.kinds) × (at < 4096) }
+{
+    let (word, bit) = (
+        &MARKS[kind * WORDS + at / PER_WORD],
+        1u32 << (at % PER_WORD),
+    );
+    let mut seen = word.load(Relaxed);
+    let mut tries = TRIES;
+    while (seen & bit != 0) != is_set {
+        if tries == 0 {
+            // A stale mark costs a visit, and a lost one hides room.
+            if is_set {
+                word.store(!0, Relaxed);
+            }
+            break;
+        }
+        match word.compare_exchange(seen, seen ^ bit, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(found) => seen = found,
+        }
+        tries -= 1;
+    }
+    if is_set && IS_MARKED[kind].load(Relaxed) == 0 {
+        IS_MARKED[kind].store(1, Relaxed);
+    }
+}
+
+fn is_marked(kind: usize, at: usize) -> bool
+    requires { (kind < specs.slots.kinds) × (at < 4096) }
+{
+    MARKS[kind * WORDS + at / PER_WORD].load(Relaxed) >> (at % PER_WORD) & 1 == 1
+}
+
+/// A stack with this mark, or `SLOTS`. It clears the mark.
+pub fn marked(kind: usize, start: usize) -> usize
+    requires { kind < specs.slots.kinds }
+    ensures { result ≤ 4096 }
+{
+    if IS_MARKED[kind].load(Relaxed) == 0 {
+        return SLOTS;
+    }
+    let at = scan(kind, start % WORDS);
+    if at != SLOTS {
+        return at;
+    }
+
+    // A mark that is set from now on sets this again. One may have come before.
+    IS_MARKED[kind].store(0, Relaxed);
+    let at = scan(kind, start % WORDS);
+    if at != SLOTS {
+        IS_MARKED[kind].store(1, Relaxed);
+    }
+    at
+}
+
+fn scan(kind: usize, start: usize) -> usize
+    requires { (kind < specs.slots.kinds) × (start < 128) }
+    ensures { result ≤ 4096 }
+{
+    for step in 0..WORDS {
+        let index = (start + step) % WORDS;
+        let seen = MARKS[kind * WORDS + index].load(Relaxed);
+        if seen != 0 {
+            let at = index * PER_WORD + seen.trailing_zeros() as usize;
+            mark(kind, at, false);
+            return at;
+        }
+    }
+    SLOTS
+}
+
+/// At the start of a visit: whether the stack's marks may be out of date.
+pub fn clear_notes(at: usize) -> bool
+    requires { at < 4096 }
+{
+    let is_stale = is_marked(FREED, at) | is_marked(AWAY, at);
+    if is_stale {
+        mark(FREED, at, false);
+        mark(AWAY, at, false);
+    }
+    is_stale
+}
+
+/// At the end of a visit. The next one looks again if a thread was turned away, or if a mark was wrong.
+pub fn note_visit(at: usize, was_misled: bool)
+    requires { at < 4096 }
+{
+    let was_wanted = is_marked(AWAY, at);
+    if was_wanted {
+        mark(AWAY, at, false);
+    }
+    if was_wanted | was_misled {
+        mark(FREED, at, true);
+    }
+}
+
+/// The stack whose turn it is.
+pub fn turn() -> usize
+    ensures { result < 4096 }
+{
+    TURN.load(Relaxed) % SLOTS
+}
+
+pub fn set_turn(at: usize) {
+    TURN.store(at, Relaxed);
+}
+
+/// Where a search starts, which moves.
+pub fn next_start() -> usize {
+    START.fetch_add(1, Relaxed)
+}
+
+/// The start of a search that comes to this stack last.
+pub fn start_after(at: usize) -> usize {
+    at / PER_WORD + 1
+}
+
+/// A set of kinds takes six words. This adds one, if it belongs in this word.
+pub fn with_kind(kinds: usize, word: usize, kind: usize) -> usize {
+    if kind / PER_WORD == word {
+        kinds | 1 << (kind % PER_WORD)
+    } else {
+        kinds
+    }
+}
+
+pub fn mark_all(kinds: usize, word: usize, at: usize)
+    requires { (word < 6) × (at < 4096) }
+{
+    let mut left = kinds;
+    for _ in 0..PER_WORD {
+        if left == 0 {
+            break;
+        }
+        let kind = word * PER_WORD + left.trailing_zeros() as usize;
+        if kind < KINDS {
+            mark(kind, at, true);
+        }
+        left &= left - 1;
+    }
+}

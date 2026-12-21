@@ -1,0 +1,116 @@
+-- Copyright 2018 The Go Authors. All rights reserved.
+-- Use of this source code is governed by a BSD-style
+-- license that can be found in the LICENSE file.
+--
+-- This file is a part of Julia. Except for the rem_pio2_kernel, and
+-- cody_waite_* methods (see below) license is MIT: https://julialang.org/license
+--
+-- rem_pio2_kernel and cody_waite_* methods are heavily based on FDLIBM code:
+-- __ieee754_rem_pio2, that is made available under the following licence:
+--
+-- Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+--
+-- Developed at SunPro, a Sun Microsystems, Inc. business.
+-- Permission to use, copy, modify, and distribute this
+-- software is freely granted, provided that this notice
+-- is preserved.
+--
+-- ===-- Trig range reduction and evaluation using integer-only --*- C++ -*-===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- What `quarter_turns.rt` computes, operation by operation.
+use Prim.Native.Nat as Nat
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌^◌
+use Rattle.core.specs.Numbers.Elementary.Models.Double as D
+from Rattle.core.specs.Numbers.Elementary.Models.Double use Double
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use lit, mul_add, neg, to_bits, ◌*◌, ◌+◌, ◌-◌
+from RattleIeee.Compare use le
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64, canonicalize
+from RattleIntegers.Integer use difference, floor_div, pos, ℤ
+from native.Bool use ltb
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub two_over_pi : List ℕ
+two_over_pi = [ 0x0000000000000000, 0xa2f9836e4e441529, 0xfc2757d1f534ddc0, 0xdb6295993c439041,
+    0xfe5163abdebbc561, 0xb7246e3a424dd2e0, 0x06492eea09d1921c, 0xfe1deb1cb129a73e,
+    0xe88235f52ebb4484, 0xe99c7026b45f7e41, 0x3991d639835339f4, 0x9c845f8bbdf9283b,
+    0x1ff897ffde05980f, 0xef2f118b5a0a6d1f, 0x6d367ecf27cb09b7, 0x4f463f669e5fea2d,
+    0x7527bac7ebe5f17b, 0x3d0739f78a5292ea, 0x6bfb5fb11f8d5d08, 0x56033046fc7b6bab,
+    0xf0cfbc209af4361d ]
+
+abbrev pub at_or : {A : Type 0} → List A → ℕ → A → A
+at_or [] _ otherwise = otherwise
+at_or (first ∷ _) zero _ = first
+at_or (_ ∷ rest) (suc index) otherwise = at_or rest index otherwise
+
+abbrev pub quarter_turn : Double
+quarter_turn = (lit 0x3ff921fb54442d18, lit 0x3c91a62633145c07)
+
+unfoldable pub word : ℕ → ℕ
+word index = at_or two_over_pi index 0
+
+-- for a position below 2 ^ 32
+unfoldable pub digits : ℕ → ℕ
+digits position =
+    let index = Nat.◌/◌ position 64 in
+    let offset = Nat.◌%◌ position 64 in
+    bit_or (Nat.◌%◌ (Nat.◌*◌ (word index) (2 ^ offset)) (2 ^ 64))
+      (Nat.◌/◌ (Nat.◌/◌ (word (suc index)) 2) (2 ^ Nat.◌-◌ 63 offset))
+
+abbrev pub wrapped : ℕ → ℕ
+wrapped n = Nat.◌%◌ n (2 ^ 128)
+
+-- 128 bits in two's complement
+abbrev pub signed : ℕ → ℤ
+signed n = cond (ltb n (2 ^ 127)) (pos n) (difference n (2 ^ 128))
+
+abbrev pub low_part : ℕ → Float
+low_part n = of_int binary64 (pos (Nat.◌%◌ n (2 ^ 42)))
+
+-- 42 digits from this one up
+abbrev pub part : (fraction place : ℕ) → Float
+part fraction place = low_part (Nat.◌/◌ fraction (2 ^ place))
+
+-- the angle in quarter turns, modulo 4, with 126 digits after its point
+unfoldable pub turns_of : ℕ → ℕ
+turns_of bits =
+    let significand = bit_or (bit_and bits 0xfffffffffffff) 0x10000000000000 in
+    let start = Nat.◌-◌ (Nat.◌/◌ bits (2 ^ 52)) 1013 in
+    let by = λ (offset : ℕ). wrapped (Nat.◌*◌ significand (digits (Nat.◌+◌ start offset))) in
+    let middle = wrapped (Nat.◌+◌ (by 64) (Nat.◌/◌ (by 128) (2 ^ 64))) in
+    wrapped (Nat.◌+◌ (wrapped (Nat.◌*◌ (by 0) (2 ^ 64))) middle)
+
+-- for the bits of a number of at least 2 ^ -10
+unfoldable pub reduce_large : ℕ → ℕ × Double
+reduce_large bits =
+    let turns = turns_of bits in
+    let nearest = Nat.◌/◌ (wrapped (Nat.◌+◌ turns (2 ^ 125))) (2 ^ 126) in
+    let fraction = wrapped (Nat.◌*◌ turns 4) in
+    let first = of_int binary64 (floor_div (signed fraction) (2 ^ 86)) * (lit 0x3d50000000000000) in
+    let second = part fraction 44 * (lit 0x3ab0000000000000) in
+    let third = part fraction 2 * (lit 0x3810000000000000) in
+    let upper = D.fast_sum first second in
+    (nearest, D.mul (D.sum upper.0 (upper.1 + third)) quarter_turn)
+
+unfoldable pub reduce_small : Float → ℕ × Double
+reduce_small angle =
+    let shifted = angle * (lit 0x3fe45f306dc9c883) + (lit 0x4338000000000000) in
+    let turns = shifted - (lit 0x4338000000000000) in
+    let first = mul_add turns (neg quarter_turn.0) angle in
+    let second = D.product turns (neg quarter_turn.1) in
+    let upper = D.fast_sum first second.0 in
+    (Nat.◌%◌ (to_bits shifted) 4, (upper.0,
+      upper.1 + (second.1 + turns * (lit 0x391f1976b7ed8fbc))))
+
+unfoldable pub reduce : Float → ℕ × Double
+reduce angle =
+    cond (le (lit 0x41cdcd6500000000) angle && le angle (lit 0x7fefffffffffffff))
+      (reduce_large (to_bits angle)) (reduce_small (canonicalize angle))

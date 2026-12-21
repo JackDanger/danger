@@ -1,0 +1,792 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Drops the groups that can't be written, and those that don't pay.
+
+ghost { from Rattle.mid_func.specs.Filled use Room as Room_ };
+ghost { from Rattle.simplify.specs.Kept use Good };
+
+use crate::analyses::Analyses;
+use crate::branches::spans::moves_briefly;
+use crate::sink::merged::facts::{LANES, lanes_of};
+use crate::sink::merged::search::around;
+use crate::sink::merged::shapes::{Parts, Shape, is_one, number_of};
+use crate::sink::merged::shares::{gives_small, is_past, raised};
+use crate::sink::merged::{
+    GROUPS, NONE, Tables, dst_of, end_of, is_loop, line, list_end, list_reads, list_writes,
+};
+use ids::{Label, Run};
+use machine::{Float, Width};
+use mid::{Addr, BLOCKS, Func, Inst, LaneOp, LaneSet, Operand, REGS, Reg, Term, VectorOp};
+use mid_func::lanes;
+use mid_func::operand::{reg, same};
+use mid_func::regs::{Regs, writes_memory};
+use support::word;
+
+const LEAST_GAIN: i64 = 24;
+
+/// The same for groups with no line in a loop.
+const LEAST_GAIN_ONCE: i64 = 6;
+
+/// What it costs to take a number out of its word, and to make a word of two.
+const TAKES: i64 = 3;
+
+const GATHERS: i64 = 7;
+
+/// How many lines of a turn run at a time.
+const AT_ONCE: u32 = 4;
+
+/// A shorter chain outside a loop runs beside the lines around it.
+const LONG: u16 = 48;
+
+const RANKS: usize = 64;
+
+const ROUNDS: u32 = 8;
+
+/// Whether the block has moves alone, and may go on to `b`.
+fn hands_to(f: &Func, from: Label, b: usize) -> bool {
+    let term = f.blocks[from.id as usize % BLOCKS].term;
+    let leads = match term {
+        Term::Jump { to } => to.id as usize == b,
+        Term::Branch { yes, no, .. } => yes.id as usize == b || no.id as usize == b,
+        _ => false,
+    };
+    leads && moves_briefly(f, from)
+}
+
+/// The block of moves alone through which `b` comes round to itself.
+fn way_round(f: &Func, b: usize) -> Option<Label> {
+    let term = f.blocks[b % BLOCKS].term;
+    let (one, other) = match term {
+        Term::Jump { to } => (to, to),
+        Term::Branch { yes, no, .. } => (yes, no),
+        _ => return None,
+    };
+    if hands_to(f, one, b) {
+        return Some(one);
+    }
+    hands_to(f, other, b).then_some(other)
+}
+
+fn weight(depth: u8) -> i64 {
+    match depth {
+        0 => 1,
+        1 => 8,
+        2 => 64,
+        _ => 512,
+    }
+}
+
+impl Tables {
+    pub fn root(&self, g: u16) -> u16 {
+        let mut at = g;
+        for _step in 0..GROUPS {
+            let above = self.groups[at as usize % GROUPS].parent;
+            if above == at {
+                return at;
+            }
+            at = above;
+        }
+        at
+    }
+
+    fn join(&mut self, g: u16, a: Operand) {
+        let other = self.group_of(a);
+        if other == NONE {
+            return;
+        }
+        let (x, y) = (self.root(g), self.root(other));
+        if x != y {
+            self.groups[x as usize % GROUPS].parent = y;
+            self.add_gain(y, self.groups[x as usize % GROUPS].gain);
+            self.groups[y as usize % GROUPS].is_in_loop |= self.groups[x as usize
+                % GROUPS].is_in_loop;
+        }
+    }
+
+    /// The group can't be written as things stand.
+    pub fn bar(&mut self, g: u16) {
+        self.groups[g as usize % GROUPS].is_barred = true;
+    }
+
+    fn add_gain(&mut self, g: u16, gain: i64) {
+        let root = self.root(g) as usize % GROUPS;
+        self.groups[root].gain = self.groups[root].gain.saturating_add(gain);
+    }
+
+    pub fn drop_one(&mut self, g: u16) {
+        let group = self.groups[g as usize % GROUPS];
+        for k in 0..lanes_of(group.w) {
+            self.group[group.members[k % LANES].id as usize % REGS] = NONE;
+        }
+        self.groups[g as usize % GROUPS].is_dropped = true;
+        self.dropped = true;
+    }
+
+    /// The rows from the group's first line in the block in hand to its last.
+    pub fn span(&self, g: u16) -> Option<Run> {
+        let group = self.groups[g as usize % GROUPS];
+        let (mut first, mut last) = (u32::MAX, 0);
+        for k in 0..group.len() {
+            let row = self.here(group.members[k % LANES]);
+            if row == u32::MAX {
+                return None;
+            }
+            first = first.min(row);
+            last = last.max(row);
+        }
+        Some(Run {
+            first,
+            len: last.saturating_sub(first),
+        })
+    }
+
+    pub fn is_small(&self, a: Operand, w: Width) -> bool {
+        match a {
+            Operand::Imm { bits } => bits <= word::mask(w),
+            Operand::Reg { .. } => {
+                let g = self.group_of(a);
+                let group = self.groups[g as usize % GROUPS];
+                g != NONE && group.exact && word::bits(group.w) <= word::bits(w)
+            }
+        }
+    }
+
+    fn stays_small(&self, inst: Inst, w: Width) -> bool {
+        match inst {
+            Inst::Move { src, .. } => self.is_small(src, w),
+            Inst::Select { yes, no, .. } => self.is_small(yes, w) && self.is_small(no, w),
+            _ => gives_small(inst, w),
+        }
+    }
+
+    /// Whether the register's word is made no sooner than that of the group with this span.
+    fn ends_after(&self, r: Reg, span: Run) -> bool {
+        let g = self.group_of(reg(r));
+        if g == NONE {
+            return false;
+        }
+        match self.span(g) {
+            Some(own) => end_of(own) >= end_of(span),
+            None => false,
+        }
+    }
+
+    /// Whether a register that the row reads is written again in the span, or its word after it.
+    fn come_late(&self, list: &Regs, row: u32, span: Run) -> bool
+        requires { Room_ list.now }
+    {
+        for k in 0..list.len {
+            let r = list.regs[k];
+            let at = self.written_at(r);
+            if at >= row && at <= end_of(span) {
+                return true;
+            }
+            if at < row && self.here(r) == at && self.ends_after(r, span) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn drop_listed(&mut self, list: &Regs)
+        requires { Room_ list.now }
+    {
+        for k in 0..list.len {
+            let g = self.group_of(reg(list.regs[k]));
+            if g != NONE {
+                self.drop_group(g);
+            }
+        }
+    }
+
+    /// Whether a line in the span ends what the group's lines say.
+    fn is_disturbed(&self, f: &Func, g: u16, span: Run, list: &mut Regs) -> bool
+        requires { Good f.now × Room_ list.old }
+        ensures { Room_ list.new }
+    {
+        let mut needs_memory = false;
+        for row in span.first..end_of(span).saturating_add(1) {
+            let inst = line(f, row);
+            if needs_memory && writes_memory(&inst) {
+                return true;
+            }
+            let is_own = matches!(dst_of(&inst), Some(dst) if self.group_of(reg(dst)) == g);
+            needs_memory |= is_own && matches!(inst, Inst::Load { .. });
+            if is_own {
+                list_reads(f, row, list);
+                if self.come_late(list, row, span) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn validate(&mut self, f: &Func, set: &LaneSet, insts: Run, list: &mut Regs)
+        requires { Good f.now × Room_ list.old }
+        ensures { Room_ list.new }
+    {
+        for row in insts.first..end_of(insts) {
+            let inst = line(f, row);
+            let Some(dst) = dst_of(&inst) else {
+                list_writes(f, row, list);
+                self.drop_listed(list);
+                continue;
+            };
+            let g = self.group_of(reg(dst));
+            if g == NONE {
+                continue;
+            }
+            let w = self.groups[g as usize % GROUPS].w;
+            let is_other = matches!(self.shape(f, set, g), Some(Shape::Other));
+            // A word that is made of two registers knows of them only what their lines give.
+            let is_small = if is_other {
+                gives_small(inst, w)
+            } else {
+                self.stays_small(inst, w)
+            };
+            if !is_small && self.groups[g as usize % GROUPS].exact {
+                self.groups[g as usize % GROUPS].exact = false;
+                self.dropped = true;
+            }
+            let Some(span) = self.span(g) else {
+                self.drop_group(g);
+                continue;
+            };
+            if row == span.first
+                && ((is_other && w != Width::W32) || self.is_disturbed(f, g, span, list))
+            {
+                self.drop_group(g);
+            }
+        }
+    }
+
+    fn cost_of(&mut self, g: u16, parts: &Parts) -> i64 {
+        let w = self.groups[g as usize % GROUPS].w;
+        for k in 0..lanes_of(w) {
+            self.join(g, parts[k % LANES]);
+        }
+        if w == Width::W64 {
+            return self.cost_in_row(g, parts[0]);
+        }
+        if self.group_with(parts, w) != NONE || number_of(parts, w).is_some() {
+            return 0;
+        }
+        if w != Width::W32 {
+            if !is_one(parts, w) || self.group_of(parts[0]) != NONE {
+                self.bar(g);
+            }
+            return 1;
+        }
+        let in_words = self.is_in_word(parts[0]) && self.is_in_word(parts[1]);
+        if same(parts[0], parts[1]) && self.is_from_outside(parts[0]) {
+            0
+        } else if in_words || same(parts[0], parts[1]) {
+            2
+        } else {
+            if !self.gathers {
+                self.bar(g);
+            }
+            GATHERS
+        }
+    }
+
+    /// Whether another block writes it. What spreads it can then leave a loop.
+    pub fn is_from_outside(&self, a: Operand) -> bool {
+        matches!(a, Operand::Reg { reg } if self.here(reg) == u32::MAX)
+    }
+
+    pub fn is_in_word(&self, a: Operand) -> bool {
+        let g = self.group_of(a);
+        g != NONE && self.groups[g as usize % GROUPS].w == Width::W32
+    }
+
+    /// What it costs that a line which stays reads these.
+    fn take_all(&mut self, list: &Regs, row: u32, weight: i64, is_store: bool)
+        requires { Room_ list.now }
+    {
+        for k in 0..list.len {
+            let g = self.group_of(reg(list.regs[k]));
+            if g == NONE || (!is_store && self.is_kept(reg(list.regs[k]))) {
+                continue;
+            }
+            let is_whole = self.groups[g as usize % GROUPS].exact || is_store;
+            if self.is_early(g, row) || !is_whole {
+                self.bar(g);
+            }
+            let gain = if is_store {
+                weight
+            } else {
+                0i64.saturating_sub(TAKES.saturating_mul(weight))
+            };
+            self.add_gain(g, gain);
+        }
+    }
+
+    fn is_early(&self, g: u16, row: u32) -> bool {
+        if self.groups[g as usize % GROUPS].w == Width::W64 {
+            return self.parts_row(g, row);
+        }
+        match self.span(g) {
+            Some(span) => span.first < row && row <= end_of(span),
+            None => false,
+        }
+    }
+
+    fn weigh_join(&mut self, low: Operand, high: Operand, row: u32, weight: i64) {
+        let (g, other) = (self.group_of(low), self.group_of(high));
+        self.join(g, high);
+        let is_word = g == other && self.lane_at(low) == 0 && self.lane_at(high) == 1;
+        if self.is_early(g, row) {
+            self.bar(g);
+        }
+        if self.is_early(other, row) {
+            self.bar(other);
+        }
+        let gain = if is_word {
+            weight.saturating_mul(4)
+        } else {
+            weight.saturating_mul(2)
+        };
+        self.add_gain(g, gain);
+    }
+
+    /// The group whose word the line puts together, which the next walk takes for it.
+    fn picked_whole(&self, inst: Inst, row: u32) -> Option<u16> {
+        let Inst::Lanes {
+            op: LaneOp::Pick { low: 0, high: 2 },
+            w: Width::W32,
+            lhs,
+            rhs,
+            ..
+        } = inst
+        else {
+            return None;
+        };
+        let mut parts = [lhs; LANES];
+        parts[1] = rhs;
+        let g = self.group_with(&parts, Width::W32);
+        (g != NONE && !self.is_early(g, row)).then_some(g)
+    }
+
+    /// The group of the number that the line spreads over a word, which it can take from there.
+    fn spread_from(&self, inst: Inst, row: u32) -> Option<u16> {
+        let Inst::Lanes {
+            op: LaneOp::Pick { low: 0, high: 0 },
+            w: Width::W32,
+            lhs,
+            ..
+        } = inst
+        else {
+            return None;
+        };
+        let g = self.group_of(lhs);
+        (self.is_in_word(lhs) && !self.is_early(g, row)).then_some(g)
+    }
+
+    /// The member that a line on floats reads second, of which it takes the low lane alone.
+    fn read_second(&self, f: &Func, set: &LaneSet, inst: Inst, row: u32) -> Option<Operand> {
+        let Inst::FloatBin {
+            f: Float::F32,
+            lhs,
+            rhs,
+            ..
+        } = inst
+        else {
+            return None;
+        };
+        let g = self.group_of(reg(rhs));
+        let stays = self.group_of(reg(lhs)) == NONE && !self.is_covered(f, set, inst);
+        (g != NONE && stays && !self.is_early(g, row)).then_some(reg(rhs))
+    }
+
+    fn gain_of(&mut self, set: &LaneSet, g: u16, shape: Shape, pairs: bool) -> i64 {
+        let w = self.groups[g as usize % GROUPS].w;
+        let lines = (lanes_of(w) * if pairs { 2 } else { 1 }) as i64;
+        let mut saved = lines.saturating_sub(1);
+        if w == Width::W64 {
+            let first = self.groups[self.row_of(g) as usize % GROUPS].members[0];
+            self.join(g, reg(first));
+            saved = self.saved_in_row(g);
+        }
+        match shape {
+            Shape::Both { a, b, .. } => {
+                let left = saved.saturating_sub(self.cost_of(g, &a));
+                left.saturating_sub(self.cost_of(g, &b))
+            }
+            Shape::Count { op, a, .. } => {
+                let is_parted = matches!(op, VectorOp::Rol)
+                    && !lanes::has(set, LaneOp::Vector { op }, w);
+                let left = saved.saturating_sub(self.cost_of(g, &a));
+                left.saturating_sub(if is_parted { 2 } else { 0 })
+            }
+            Shape::Move { a } => 0i64.saturating_sub(self.cost_of(g, &a)),
+            Shape::Load { .. } if w == Width::W64 => 0,
+            Shape::Load { .. } | Shape::Halves { .. } => saved.saturating_sub(1),
+            Shape::Other => -GATHERS,
+        }
+    }
+
+    /// The halves that the line joins, where both lie in words.
+    pub fn joins(&self, f: &Func, inst: Inst) -> Option<(Operand, Operand)> {
+        let (low, high) = self.halves_of(f, inst)?;
+        let dst = dst_of(&inst)?;
+        let is_whole = self.is_in_word(low) && self.is_small(low, Width::W32);
+        if is_whole && self.is_in_word(high) && self.group_of(reg(dst)) == NONE {
+            Some((low, high))
+        } else {
+            None
+        }
+    }
+
+    fn is_raised(&self, f: &Func, dst: Reg) -> bool {
+        if self.uses[dst.id as usize % REGS] == 0 {
+            return false;
+        }
+        let row = self.user[dst.id as usize % REGS];
+        if row < self.rows.first || row - self.rows.first >= self.rows.len {
+            return false;
+        }
+        let user = line(f, row);
+        match self.joins(f, user) {
+            Some((low, _)) => !same(low, reg(dst)),
+            None => false,
+        }
+    }
+
+    /// Whether the word's line does the work of the line, which may then go.
+    pub fn is_covered(&self, f: &Func, set: &LaneSet, inst: Inst) -> bool {
+        let Some(dst) = dst_of(&inst) else {
+            return false;
+        };
+        if raised(inst).is_some() && self.is_raised(f, dst) {
+            return true;
+        }
+        let g = self.group_of(reg(dst));
+        g != NONE
+            && matches!(
+                self.shape(f, set, g),
+                Some(Shape::Both { .. } | Shape::Count { .. } | Shape::Move { .. })
+            )
+    }
+
+    /// The lanes of the word that stores write: all of them, and those that take the same lane of a
+    /// word, which become one store with their neighbors.
+    fn stored_into(&self, f: &Func, near: Run, word: Addr) -> (u32, u32) {
+        let (mut all, mut in_place) = (0u32, 0u32);
+        for row in near.first..end_of(near) {
+            let inst = line(f, row);
+            if let Inst::Store { w, addr, src } = inst {
+                let past = addr.disp.wrapping_sub(word.disp).cast_unsigned() as u64;
+                if past < 8 && is_past(word, addr, past) {
+                    let lane = (self.lane_at(src) % LANES) as u64;
+                    let fits = self.stores_part(inst) && lane * word::bytes(w) as u64 == past;
+                    all = all.saturating_add(1);
+                    in_place = in_place.saturating_add((fits || w == Width::W64) as u32);
+                }
+            }
+        }
+        (all, in_place)
+    }
+
+    /// Whether a narrow store that stays writes into the word, for which its load would wait.
+    fn waits_for_store(&self, f: &Func, near: Run, word: Addr) -> bool {
+        let (all, in_place) = self.stored_into(f, near, word);
+        in_place < all
+    }
+
+    /// How far down a chain from the last turn's words the deepest of the parts lies: in lanes, and
+    /// one by one. 0 is for parts that hang on no such word.
+    fn depth_of(&self, parts: &Parts, w: Width) -> (u16, u16) {
+        let (mut deep, mut flat) = (0, 0);
+        for k in 0..lanes_of(w) {
+            let g = self.group_of(parts[k % LANES]);
+            if g != NONE {
+                deep = deep.max(self.groups[g as usize % GROUPS].deep);
+                flat = flat.max(self.groups[g as usize % GROUPS].flat);
+            }
+        }
+        if deep > 0 && self.group_with(parts, w) == NONE {
+            deep = deep.saturating_add(1);
+        }
+        (deep, flat)
+    }
+
+    fn is_carried(&self, a: Operand) -> bool {
+        matches!(a, Operand::Reg { reg } if self.writers[reg.id as usize % REGS] > 1)
+    }
+
+    /// Notes the group's depth, and returns that of what it hands to the next turn. Where `starts`,
+    /// a chain may begin and end at it.
+    fn deepen(&mut self, set: &LaneSet, g: u16, shape: Shape, starts: bool) -> (u16, u16) {
+        let group = self.groups[g as usize % GROUPS];
+        // A line on lanes may take two cycles, which narrow lanes make up for.
+        let slow = if group.w == Width::W64 { 2 } else { 1 };
+        let (from, steps) = match shape {
+            Shape::Both { a, b, .. } => {
+                let (x, y) = (self.depth_of(&a, group.w), self.depth_of(&b, group.w));
+                ((x.0.max(y.0), x.1.max(y.1)), (slow, 1))
+            }
+            Shape::Count { op, a, .. } => {
+                let is_whole = lanes::has(set, LaneOp::Vector { op }, group.w);
+                (
+                    self.depth_of(&a, group.w),
+                    (if is_whole { slow } else { 2 }, 1),
+                )
+            }
+            Shape::Move { a } if self.is_carried(reg(group.members[0])) => {
+                return self.depth_of(&a, group.w);
+            }
+            Shape::Move { a } if self.is_carried(a[0]) => ((1, 1), (0, 0)),
+            Shape::Move { a } => (self.depth_of(&a, group.w), (0, 0)),
+            _ => ((0, 0), (0, 0)),
+        };
+        let from = if starts {
+            (from.0.max(1), from.1.max(1))
+        } else {
+            from
+        };
+        if from.0 > 0 {
+            self.groups[g as usize % GROUPS].deep = from.0.saturating_add(steps.0);
+            self.groups[g as usize % GROUPS].flat = from.1.saturating_add(steps.1);
+        }
+        if starts { from } else { (0, 0) }
+    }
+
+    /// Chains start at what the block reads from the last turn.
+    fn start_chains(&mut self, f: &Func, b: Label) {
+        let insts = f.blocks[b.id as usize % BLOCKS].insts;
+        for row in insts.first..end_of(insts) {
+            if let Inst::Move { dst, src } = line(f, row)
+                && self.is_carried(src)
+                && self.group_of(reg(dst)) != NONE
+            {
+                let g = self.group_of(reg(dst)) as usize % GROUPS;
+                (self.groups[g].deep, self.groups[g].flat) = (1, 1);
+            }
+        }
+    }
+
+    /// A turn, or a long block, waits for its longest chain, and lines one by one run several at a
+    /// time.
+    /// With `hands`, another block hands the numbers on, so each chain counts.
+    fn bar_long_chains(&mut self, f: &Func, set: &LaneSet, repeats: bool, hands: bool) {
+        let insts = self.rows;
+        let (mut deep, mut flat, mut lines) = (0u16, 0u16, 0u32);
+        for row in insts.first..end_of(insts) {
+            let inst = line(f, row);
+            lines = lines.saturating_add(!matches!(inst, Inst::Move { .. } | Inst::Nop) as u32);
+            if let Some(dst) = dst_of(&inst)
+                && self.lane_at(reg(dst)) == 0
+                && self.group_of(reg(dst)) != NONE
+                && let Some(shape) = self.shape(f, set, self.group_of(reg(dst)))
+            {
+                let starts = match shape {
+                    Shape::Load { addr } if repeats => self.stored_into(f, insts, addr).0 > 0,
+                    _ => !repeats,
+                };
+                let handed = self.deepen(set, self.group_of(reg(dst)), shape, starts);
+                (deep, flat) = (deep.max(handed.0), flat.max(handed.1));
+                if hands {
+                    let group = self.groups[self.group_of(reg(dst)) as usize % GROUPS];
+                    (deep, flat) = (deep.max(group.deep), flat.max(group.flat));
+                }
+            }
+            if let Inst::Store { src, .. } = inst
+                && self.stores_part(inst)
+            {
+                let group = self.groups[self.group_of(src) as usize % GROUPS];
+                (deep, flat) = (deep.max(group.deep), flat.max(group.flat));
+            }
+        }
+        if (!repeats && deep < LONG) || deep as u32 <= (flat as u32).max(lines / AT_ONCE) {
+            return;
+        }
+        for row in insts.first..end_of(insts) {
+            if let Some(dst) = dst_of(&line(f, row))
+                && self.group_of(reg(dst)) != NONE
+            {
+                let g = self.group_of(reg(dst));
+                if self.groups[g as usize % GROUPS].deep > 0 || self.is_carried(reg(dst)) {
+                    self.bar(g);
+                }
+            }
+        }
+    }
+
+    fn rank_of(&self, parts: &Parts) -> u32 {
+        let g = self.group_of(parts[0]);
+        if g == NONE {
+            0
+        } else {
+            self.groups[g as usize % GROUPS].rank
+        }
+    }
+
+    /// Whether most words of these rows have a mate: one for the other half of a register, which is
+    /// as many lines from the block's start.
+    fn come_in_pairs(&mut self, f: &Func, set: &LaneSet, insts: Run) -> bool {
+        let mut halves = [[0u32; 2]; RANKS];
+        for row in insts.first..end_of(insts) {
+            if let Some(dst) = dst_of(&line(f, row))
+                && self.lane_at(reg(dst)) == 0
+                && self.group_of(reg(dst)) != NONE
+                && let Some(shape) = self.shape(f, set, self.group_of(reg(dst)))
+            {
+                let g = self.group_of(reg(dst)) as usize % GROUPS;
+                let rank = match shape {
+                    Shape::Both { a, b, .. } => self.rank_of(&a).max(self.rank_of(&b)),
+                    Shape::Count { a, .. } => self.rank_of(&a),
+                    _ => 0,
+                };
+                self.groups[g].rank = rank.saturating_add(1);
+                let (at, half) = (rank as usize % RANKS, (self.groups[g].place & 1) as usize);
+                halves[at][half] = halves[at][half].saturating_add(1);
+            }
+        }
+        let (mut mated, mut alone) = (0u32, 0u32);
+        for both in halves {
+            mated = mated.saturating_add(both[0].min(both[1]));
+            alone = alone.saturating_add(both[0].abs_diff(both[1]));
+        }
+        alone / 2 <= mated
+    }
+
+    fn weigh(&mut self, f: &Func, set: &LaneSet, b: usize, weight: i64, list: &mut Regs)
+        requires { Good f.now × (b < f.now.nblocks) × Room_ list.old }
+        ensures { Room_ list.new }
+    {
+        let insts = f.blocks[b].insts;
+        let pairs = self.come_in_pairs(f, set, insts);
+        for row in insts.first..end_of(insts) {
+            let inst = line(f, row);
+            if let Some((low, high)) = self.joins(f, inst) {
+                self.weigh_join(low, high, row, weight);
+            } else if let Some(g) = self.picked_whole(inst, row) {
+                self.add_gain(g, LEAST_GAIN);
+            } else if let Some(g) = self.spread_from(inst, row) {
+                self.add_gain(g, LEAST_GAIN / 2);
+            } else if let Some(part) = self.read_second(f, set, inst, row) {
+                let cost = if self.lane_at(part) == 0 { 0 } else { weight };
+                self.add_gain(self.group_of(part), 0i64.saturating_sub(cost));
+            } else if !self.is_covered(f, set, inst) {
+                list_reads(f, row, list);
+                let is_store = self.stores_part(inst);
+                self.take_all(list, row, weight, is_store);
+            }
+            if let Some(dst) = dst_of(&inst)
+                && self.group_of(reg(dst)) != NONE
+                && self.lane_at(reg(dst)) == 0
+                && let Some(shape) = self.shape(f, set, self.group_of(reg(dst)))
+            {
+                let g = self.group_of(reg(dst));
+                if let Shape::Load { addr } = shape
+                    && (self.waits_for_store(f, around(insts, row), addr)
+                        || self.waits_in_row(f, g, row, addr))
+                {
+                    self.bar(g);
+                }
+                let gain = self.gain_of(set, g, shape, pairs);
+                self.add_gain(g, gain.saturating_mul(weight));
+                self.groups[self.root(g) as usize % GROUPS].is_in_loop |= weight > 1;
+            }
+        }
+        list_end(f, b, list);
+        self.take_all(list, u32::MAX, weight, false);
+    }
+
+    /// Whether the line stores a member at its own width.
+    pub fn stores_part(&self, inst: Inst) -> bool {
+        match inst {
+            Inst::Store { w, src, .. } => {
+                let g = self.group_of(src);
+                g != NONE && self.groups[g as usize % GROUPS].w == w
+            }
+            _ => false,
+        }
+    }
+
+    fn drop_barred(&mut self) -> bool {
+        let mut any = false;
+        for g in 0..self.ngroups {
+            let group = self.groups[g % GROUPS];
+            if group.is_barred && !group.is_dropped {
+                self.drop_group((g % GROUPS) as u16);
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn drop_costly(&mut self, f: &Func, a: &Analyses, set: &LaneSet, list: &mut Regs)
+        requires { Good f.now × Room_ list.old }
+        ensures { Room_ list.new }
+    {
+        for g in 0..self.ngroups {
+            self.groups[g % GROUPS].parent = (g % GROUPS) as u16;
+            self.groups[g % GROUPS].gain = 0;
+            self.groups[g % GROUPS].is_in_loop = false;
+            self.groups[g % GROUPS].deep = 0;
+            self.groups[g % GROUPS].flat = 0;
+        }
+        self.keep_lone(f, a, set, list);
+        for b in 0..f.nblocks {
+            self.enter(f, f.blocks[b].insts);
+            self.weigh(f, set, b, weight(a.loops.depth[b]), list);
+            let round = way_round(f, b);
+            if let Some(by) = round {
+                self.start_chains(f, by);
+            }
+            let hands = round.is_some();
+            self.bar_long_chains(f, set, hands || is_loop(f, b), hands);
+        }
+        if self.drop_barred() {
+            return;
+        }
+        for g in 0..self.ngroups {
+            let root = self.groups[self.root((g % GROUPS) as u16) as usize % GROUPS];
+            let least = if root.is_in_loop {
+                LEAST_GAIN
+            } else {
+                LEAST_GAIN_ONCE
+            };
+            if !self.groups[g % GROUPS].is_dropped && root.gain < least {
+                self.drop_group((g % GROUPS) as u16);
+            }
+        }
+    }
+
+    /// Returns whether some groups are left.
+    pub fn settle(&mut self, f: &Func, a: &Analyses, set: &LaneSet) -> bool
+        requires { Good f.now }
+    {
+        let mut list = Regs::new();
+        for _round in 0..ROUNDS {
+            self.dropped = false;
+            for b in 0..f.nblocks {
+                self.enter(f, f.blocks[b].insts);
+                self.validate(f, set, f.blocks[b].insts, &mut list);
+            }
+            if self.dropped {
+                continue;
+            }
+            self.drop_costly(f, a, set, &mut list);
+            if !self.dropped {
+                return self.any_left();
+            }
+            if !self.any_left() {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn any_left(&self) -> bool {
+        let mut any = false;
+        for g in 0..self.ngroups {
+            any |= !self.groups[g % GROUPS].is_dropped;
+        }
+        any
+    }
+}

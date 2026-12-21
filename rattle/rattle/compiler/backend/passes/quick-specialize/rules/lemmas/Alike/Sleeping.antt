@@ -1,0 +1,333 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A body sleeps or asks only where a leaf of its listing does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.specializer_rules.specs.Finished use KeepsTo
+from RattleDenotation.Operations use call
+from RattleDenotation.Tables use if_late
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionRef, Intrinsic, Local, Rvalue, Statement, skip, ◌⨾◌
+from RattleLemmas.Proofs.Tests use and_of_both
+from RattleLists.Cases use both_true
+from RattleMirOptimizer.Sleeping use
+    arms_keep_to, body_keeps_to, intrinsic_keeps_to, rvalue_keeps_to, vector_keeps_to
+from RattleSpecializer.Code use Instruction, Listing, Op, blank, is_address
+from RattleSpecializer.Leaves use
+    Parts, callee_parts, inside, intrinsic_parts, lane_parts, leaf_parts, vector_parts
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use
+    Acts, Computes, Frame, Ready, Says, Spells, SpellsArms, Target, aborts, acts, allocates,
+    an_instance, at, calls, computes, copies, encloses, ends, exits, faults, goes_on, last_arm,
+    leaves, local_of, next_arm, repeats, returns, sets, skips, steps, stores, switches, tests,
+    the_function, to_element, to_field, to_further
+from RattleTables.Table use IsIn
+from native.List use get_or
+from std.Bool use Bool, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub row_is_listed : (listing : Listing) (position : ℕ)
+    → ¬ ((get_or listing position blank).op ≡ Op.nothing)
+    → IsIn (get_or listing position blank) listing
+row_is_listed [] _ never = absurd (never refl)
+row_is_listed (_ ∷ _) zero _ = inl refl
+row_is_listed (_ ∷ rest) (suc position) is = inr (row_is_listed rest position is)
+
+mod _ (may : Bool) where
+  abbrev Keeps : Statement → Type 0
+  Keeps s = body_keeps_to may (s ⨾ skip) ≡ true
+
+  intrinsic_form : (name : Intrinsic)
+      → intrinsic_keeps_to may name ≡ intrinsic_keeps_to may (intrinsic_parts name).left
+  intrinsic_form (Syntax.wide _ _) = refl
+  intrinsic_form _ = refl
+
+  callee_form :
+      (name : FunctionRef) → is_some (if_late name) ≡ is_some (if_late (callee_parts name).left)
+  callee_form (Syntax.method (Syntax.known _) _ _ _) = refl
+  callee_form (Syntax.method _ _ _ (_ ∷ _)) = refl
+  callee_form _ = refl
+
+  abbrev KeepsAsLeft : {A : Type 0} → (A → Bool) → A → Option (Parts A) → Type 0
+  KeepsAsLeft keeps whole (some it) = keeps whole ≡ keeps it.left
+  KeepsAsLeft _ _ none = Unit
+
+  lane_form : (e : Rvalue) → KeepsAsLeft (rvalue_keeps_to may) e (lane_parts e)
+  lane_form (Syntax.intrinsic name _) = intrinsic_form name
+  lane_form (Syntax.operand _) = refl
+  lane_form (Syntax.unary _ _ _) = refl
+  lane_form (Syntax.binary _ _ _ _) = refl
+  lane_form (Syntax.cast _ _ _) = refl
+  lane_form (Syntax.truncating_cast _ _ _) = refl
+  lane_form (Syntax.mul_add _ _ _ _ _) = refl
+  lane_form (Syntax.saturating_cast _ _ _) = refl
+  lane_form (Syntax.bit_cast _ _ _) = refl
+  lane_form (Syntax.rounding_cast _ _ _ _) = refl
+  lane_form (Syntax.choose_bits _ _) = refl
+  lane_form _ = tt
+
+  keeps_inside :
+      {A B : Type 0} (inner : A → Bool) (outer : B → Bool) (make : A → B) (a : A)
+      (found : Option (Parts A))
+      → ((x : A) → outer (make x) ≡ inner x)
+      → KeepsAsLeft inner a found
+      → KeepsAsLeft outer (make a) (inside make found)
+  keeps_inside _ _ _ _ none _ _ = tt
+  keeps_inside _ _ _ a (some it) same keeps = same a ∙ keeps ∙ sym (same it.left)
+
+  vector_form : (op : Syntax.VectorOp) → KeepsAsLeft (vector_keeps_to may) op (vector_parts op)
+  vector_form (Syntax.each_lane e) =
+      keeps_inside (rvalue_keeps_to may) (vector_keeps_to may) Syntax.each_lane e (lane_parts e)
+        (λ _. refl) (lane_form e)
+  vector_form (Syntax.all_ones_if e) =
+      keeps_inside (rvalue_keeps_to may) (vector_keeps_to may) Syntax.all_ones_if e (lane_parts e)
+        (λ _. refl) (lane_form e)
+  vector_form (Syntax.masked_load _ _ _) = tt
+  vector_form (Syntax.VectorOp.gather _ _ _) = tt
+  vector_form (Syntax.masked_store _ _ _) = tt
+  vector_form (Syntax.scatter _ _ _) = tt
+  vector_form _ = refl
+
+  pub keeps_as_vector : (x : Local) (op : Syntax.VectorOp) (it : Parts Statement)
+      → leaf_parts (Syntax.vector x op) ≡ some it
+      → body_keeps_to may (Syntax.vector x op ⨾ skip) ≡ body_keeps_to may (it.left ⨾ skip)
+  keeps_as_vector x op it = by_parts (vector_parts op) (vector_form op)
+    where
+      by_parts : (found : Option (Parts Syntax.VectorOp))
+          → KeepsAsLeft (vector_keeps_to may) op found
+          → inside (Syntax.vector 0) found ≡ some it
+          → body_keeps_to may (Syntax.vector x op ⨾ skip) ≡ body_keeps_to may (it.left ⨾ skip)
+      by_parts none _ never = absurd (none-ne-some it never)
+      by_parts (some _) keeps is = rw (← some-injective _ it is) λ i. keeps i && true
+
+  by_form : (s : Statement) (it : Parts Statement)
+      → leaf_parts s ≡ some it
+      → body_keeps_to may (s ⨾ skip) ≡ body_keeps_to may (it.left ⨾ skip)
+  by_form (Syntax.assign _ (Syntax.intrinsic name _)) it is =
+      rw (← some-injective _ it is) λ i. intrinsic_form name i && true
+  by_form (Syntax.assign _ (Syntax.function_pointer name)) it is =
+      rw (← some-injective _ it is) λ i. not (callee_form name i && may) && true
+  by_form (Syntax.call _ name _) it is =
+      rw (← some-injective _ it is) λ i. not (callee_form name i && may) && true
+  by_form (Syntax.vector x op) it is = keeps_as_vector x op it is
+  by_form (Syntax.bulk _ _ _) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.mul_add _ _ _ _ _)) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.saturating_cast _ _ _)) it is =
+      rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.bit_cast _ _ _)) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.rounding_cast _ _ _ _)) it is =
+      rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.choose_bits _ _)) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.size_from _)) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.align_from _)) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.is_same _ _)) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.c_function_pointer _)) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.table_pointer _)) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.static_pointer _)) it is = rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.thread_local_pointer _)) it is =
+      rw (← some-injective _ it is) refl
+  by_form (Syntax.assign _ (Syntax.load (Syntax.unaligned (Syntax.deref _ _)))) it is =
+      rw (← some-injective _ it is) refl
+  by_form _ it never = absurd (none-ne-some it never)
+
+  mod _ (it : Frame)
+      (quiet : (row : Instruction) → IsIn row it.listing → KeepsTo it.store may row) where
+    just_as :
+        (x : Local) {e f : Rvalue} → e ≡ f → Keeps (Syntax.assign x f) → Keeps (Syntax.assign x e)
+    just_as x same = subst (λ e. Keeps (Syntax.assign x e)) (sym same)
+
+    computed : (x : Local) (row : Instruction) (op : Op) (e : Rvalue)
+        → Computes it row op e
+        → Keeps (Syntax.assign x e)
+    computed x _ Op.literal _ (_, _, _, _, _, _, is) = just_as x is refl
+    computed x _ Op.size_of _ (_, _, is) = just_as x is refl
+    computed x _ Op.align_of _ (_, _, is) = just_as x is refl
+    computed x _ Op.const_value _ (_, _, is) = just_as x is refl
+    computed x _ Op.get _ (_, is) = just_as x is refl
+    computed x _ (Op.unary _) _ (_, _, _, _, is) = just_as x is refl
+    computed x _ (Op.binary _) _ (_, _, (_, _, _, _, is)) = just_as x is refl
+    computed x _ Op.cast _ (_, _, (_, _, _, _, is)) = just_as x is refl
+    computed x _ Op.truncating_cast _ (_, _, (_, _, _, _, is)) = just_as x is refl
+    computed x _ Op.addr _ (_, _, is) = just_as x is refl
+    computed x _ Op.with_addr _ (_, _, (_, _, is)) = just_as x is refl
+    computed x _ Op.construct _ (_, _, _, _, is) = just_as x is refl
+    computed x _ Op.extract _ (_, _, is) = just_as x is refl
+    computed x _ Op.variant_of _ (_, _, is) = just_as x is refl
+    computed x _ Op.load _ (_, _, is) = just_as x is refl
+    computed x _ Op.variant_at _ (_, _, is) = just_as x is refl
+    computed _ _ _ _ never = absurd never
+
+    act_keeps : {here : ℕ} {s : Statement} → Acts it here s → Keeps s
+    act_keeps {here} (computes {e} found _) = computed (local_of it here) (at it here) _ e found
+    act_keeps (calls _ (an_instance _ _ _ _) _ _) = refl
+    act_keeps (calls _ (the_function _ _ _ _ _) _ _) = refl
+    act_keeps {here} {s} (copies is copy _) =
+        by_form s copy.new_parts copy.are_parts.1
+        ∙ ap (λ left. body_keeps_to may (left ⨾ skip)) copy.same_form
+        ∙ sym (by_form copy.source.statement copy.old_parts copy.are_parts.0)
+        ∙ quiet (at it here) (row_is_listed it.listing here λ never. cc only (is, never))
+            copy.source is copy.is_listed
+    act_keeps _ = refl
+
+    mutual
+      pub body_keeps : {around : List Target} {before after : Ready} {from to : ℕ} {body : Body}
+          → Spells it around before from to body after
+          → body_keeps_to may body ≡ true
+      body_keeps (ends _) = refl
+      body_keeps (skips _ _ _ rest) = body_keeps rest
+      body_keeps (goes_on _ _ first rest) =
+          let (early, own) = both_true _ _ (statement_keeps first) in
+          and_of_both _ _ early (and_of_both _ _ (both_true _ _ own).0 (body_keeps rest))
+
+      statement_keeps :
+          {around : List Target} {before after : Ready} {here next : ℕ} {s : Statement}
+          → Says it around before here next s after
+          → Keeps s
+      statement_keeps (acts act) = act_keeps act
+      statement_keeps (leaves (exits _ _ _)) = refl
+      statement_keeps (leaves (returns _ _)) = refl
+      statement_keeps (leaves (aborts _)) = refl
+      statement_keeps (leaves (faults _)) = refl
+      statement_keeps (allocates _ _ _ body _) = and_of_both _ true (body_keeps body) refl
+      statement_keeps (encloses _ body _) = and_of_both _ true (body_keeps body) refl
+      statement_keeps (repeats _ _ body _) = and_of_both _ true (body_keeps body) refl
+      statement_keeps (tests _ _ _ a b _) =
+          and_of_both _ true (and_of_both _ _ (body_keeps a) (body_keeps b)) refl
+      statement_keeps (switches _ _ arms) = and_of_both _ true (arms_keep arms) refl
+
+      arms_keep :
+          {around : List Target} {before after : Ready} {start first count here end : ℕ}
+          {arms : Arms}
+          → SpellsArms it start around before first count here end arms after
+          → arms_keep_to may arms ≡ true
+      arms_keep (last_arm _ _ body _) = body_keeps body
+      arms_keep (next_arm _ _ body rest) = and_of_both _ _ (body_keeps body) (arms_keep rest)
+
+  regrouped : (a b c : Bool) → a && (b && c) ≡ true → (a && (b && true) ≡ true) × (c ≡ true)
+  regrouped _ _ _ all = grind_qf only all
+
+  in_parts : (first : Statement) (rest : Body)
+      → body_keeps_to may (first ⨾ rest) ≡ true
+      → Keeps first × (body_keeps_to may rest ≡ true)
+  in_parts _ _ all = regrouped _ _ _ all
+
+  -- The other way: each leaf of a body that keeps to it does so too.
+  mod _ (it : Frame) where
+    abbrev Quiet : (position : ℕ) → Type 0
+    Quiet position = KeepsTo it.store may (at it position)
+
+    not_a_leaf :
+        (position : ℕ) (op : Op) → (at it position).op ≡ op → ¬ (op ≡ Op.other) → Quiet position
+    not_a_leaf _ _ is differs _ other _ = absurd (differs (sym is ∙ other))
+
+    no_value : (e : Rvalue) (row : Instruction) (op : Op) → Computes it row op e → ¬ (op ≡ Op.other)
+    no_value e row _ found is = subst (λ op. Computes it row op e) is found
+
+    act_is_quiet : {here : ℕ} {s : Statement} → Acts it here s → Keeps s → Quiet here
+    act_is_quiet {here} (computes {e} found _) _ =
+        not_a_leaf here _ refl (no_value e (at it here) _ found)
+    act_is_quiet {here} (steps (to_field is _) _ _) _ = not_a_leaf here _ is λ never. cc only never
+    act_is_quiet {here} (steps (to_element is _ _) _ _) _ =
+        not_a_leaf here _ is λ never. cc only never
+    act_is_quiet {here} (steps (to_further is _ _) _ _) _ =
+        not_a_leaf here _ is λ never. cc only never
+    act_is_quiet {here} (sets is _ _) _ = not_a_leaf here _ is λ never. cc only never
+    act_is_quiet {here} (stores is _ _) _ = not_a_leaf here _ is λ never. cc only never
+    act_is_quiet {here} (calls is _ _ _) _ = not_a_leaf here _ is λ never. cc only never
+    act_is_quiet {s = s} (copies _ copy _) keeps = λ leaf _ found.
+        rw (some-injective leaf copy.source (sym found ∙ copy.is_listed)) (
+          by_form copy.source.statement copy.old_parts copy.are_parts.0
+          ∙ ap (λ left. body_keeps_to may (left ⨾ skip)) (sym copy.same_form)
+          ∙ sym (by_form s copy.new_parts copy.are_parts.1)
+          ∙ keeps)
+
+    abbrev AreQuiet : (from to : ℕ) → Type 0
+    AreQuiet from to = (position : ℕ) → from ≤ position → position < to → Quiet position
+
+    just : (here : ℕ) → Quiet here → AreQuiet here (suc here)
+    just here quiet position late early =
+        subst Quiet (let same : here ≡ position = omega only (late, early) in same) quiet
+
+    joined :
+        {from to : ℕ} (middle : ℕ) → AreQuiet from middle → AreQuiet middle to → AreQuiet from to
+    joined middle first second position late early =
+        let which : (position < middle) ⊎ (middle ≤ position) = omega only in
+        elim which [ inl p ↦ first position late p | inr p ↦ second position p early ]
+
+    marks :
+        (here : ℕ) (op : Op) → (at it here).op ≡ op → ¬ (op ≡ Op.other) → AreQuiet here (suc here)
+    marks here op is differs = just here (not_a_leaf here op is differs)
+
+    alone : (test : Bool) → test && true ≡ true → test ≡ true
+    alone test and_of_both = (both_true test true and_of_both).0
+
+    mutual
+      pub rows_keep : {around : List Target} {before after : Ready} {from to : ℕ} {body : Body}
+          → Spells it around before from to body after
+          → body_keeps_to may body ≡ true
+          → AreQuiet from to
+      rows_keep (ends _) _ = λ _ late early. absurd (omega only (late, early))
+      rows_keep {from = from} (skips (inl idle) _ _ rest) keeps =
+          joined (suc from) (marks from _ idle λ never. cc only never) (rows_keep rest keeps)
+      rows_keep {from = from} (skips (inr (address, _)) _ _ rest) keeps =
+          joined (suc from)
+            (marks from _ refl λ never. false≢true (sym (ap is_address never) ∙ address))
+            (rows_keep rest keeps)
+      rows_keep (goes_on {next = next} {first = s} {rest = later} _ _ first rest) keeps =
+          let (own, others) = in_parts s later keeps in
+          joined next (statement_rows first own) (rows_keep rest others)
+
+      statement_rows : {around : List Target} {before after : Ready} {here next : ℕ} {s : Statement}
+          → Says it around before here next s after
+          → Keeps s
+          → AreQuiet here next
+      statement_rows {here = here} (acts act) keeps = just here (act_is_quiet act keeps)
+      statement_rows {here = here} (leaves (exits is _ _)) _ =
+          marks here _ is λ never. cc only never
+      statement_rows {here = here} (leaves (returns is _)) _ =
+          marks here _ is λ never. cc only never
+      statement_rows {here = here} (leaves (aborts is)) _ = marks here _ is λ never. cc only never
+      statement_rows {here = here} (leaves (faults is)) _ = marks here _ is λ never. cc only never
+      statement_rows {here = here} (allocates {end = end} is _ _ body closes) keeps =
+          joined (suc here) (marks here _ is λ never. cc only never) (
+            joined end (rows_keep body (alone _ keeps))
+              (marks end _ closes.0 λ never. cc only never))
+      statement_rows {here = here} (encloses {end = end} is body closes) keeps =
+          joined (suc here) (marks here _ is λ never. cc only never) (
+            joined end (rows_keep body (alone _ keeps))
+              (marks end _ closes.0 λ never. cc only never))
+      statement_rows {here = here} (repeats {end = end} is _ body closes) keeps =
+          joined (suc here) (marks here _ is λ never. cc only never) (
+            joined end (rows_keep body (alone _ keeps))
+              (marks end _ closes.0 λ never. cc only never))
+      statement_rows {here = here} (tests {middle = middle} {end = end} is _ cases a b closes)
+            keeps =
+          let (first, second) = both_true _ _ (alone _ keeps) in
+          joined (suc here) (marks here _ is.0 λ never. cc only never) (
+            joined (suc (suc here)) (marks (suc here) _ cases.0.0 λ never. cc only never) (
+              joined middle (rows_keep a first) (
+                joined (suc middle) (marks middle _ cases.1.0 λ never. cc only never)
+                  (joined end (rows_keep b second) (marks end _ closes.0 λ never. cc only never)))))
+      statement_rows {here = here} (switches is _ arms) keeps =
+          joined (suc here) (marks here _ is.0 λ never. cc only never)
+            (arms_rows arms (alone _ keeps))
+
+      arms_rows :
+          {around : List Target} {before after : Ready} {start first count here end : ℕ}
+          {arms : Arms}
+          → SpellsArms it start around before first count here end arms after
+          → arms_keep_to may arms ≡ true
+          → AreQuiet here (suc end)
+      arms_rows {here = here} {end = end} (last_arm opens _ body closes) keeps =
+          joined (suc here) (marks here _ opens.0 λ never. cc only never)
+            (joined end (rows_keep body keeps) (marks end _ closes.0 λ never. cc only never))
+      arms_rows {here = here} (next_arm {next = next} opens _ body rest) keeps =
+          let (first, others) = both_true _ _ keeps in
+          joined (suc here) (marks here _ opens.0 λ never. cc only never)
+            (joined next (rows_keep body first) (arms_rows rest others))

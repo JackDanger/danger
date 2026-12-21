@@ -1,0 +1,237 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each node of a graph comes to, for one table.
+
+from Prim.Native.Nat use ℕ
+from Rattle.recipes.specs.Graphs use Call
+from Rattle.recipes.specs.Lemmas.Lists use as_many_pairs, each_pair, last_pair, second_at
+from Rattle.recipes.specs.Loops use Pairs, no_pairs, one_more
+from Rattle.recipes.specs.Plans use IsNeeded, as_input, as_root
+from Rattle.recipes.types use
+    data-Operand as Operand, graph-Operation as Operation, graph-Value as Value
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use FunctionId, Ty
+from RattleLanguage.Types use
+    Concrete, Declarations, a_const, apply_witness, array_of, as_const, instance_of,
+    maybe_uninit_of, part_of, scalar, simd_of, to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleLists.Cases use is_there, not_none, same_found
+from RattleLists.Elements use at_end, at_front, is_below
+from RattleLists.Tests use among
+from RattleTables.Requests use FieldPath
+from RattleTables.Steps use
+    Action, Found, Progress, Source, a_constant, a_dyn, a_field, a_method, a_plain_type, a_scalar,
+    a_table, a_value, an_offset, applying, applying_with_code, applying_witness, arguments_of,
+    finding_field, finding_offset, found_at, from_argument, from_register, from_slot, making_array,
+    making_const, making_maybe_uninit, making_simd, making_vtable, no_progress, taking_argument,
+    taking_constant, taking_method, taking_part, value_at
+from RattleTables.Table use IsIn, Table, descriptor, function_item, impl_item, type_item
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub source_of : Operand → Source
+source_of (Operand.Argument index) = from_argument index
+source_of (Operand.Slot index) = from_slot index
+source_of (Operand.Register index) = from_register index
+source_of (Operand.Scalar index) = a_scalar index
+source_of (Operand.Plain id) = a_plain_type id
+
+abbrev pub action_of : Operation → Source → List Source → FieldPath → Action
+action_of (Operation.Named id) _ inputs _ = applying (type_item id) inputs
+action_of (Operation.Impl id) _ inputs _ = applying (impl_item id) inputs
+action_of (Operation.Function id) _ inputs _ = applying (function_item id) inputs
+action_of (Operation.WithCode id copy) _ inputs _ = applying_with_code id copy inputs
+action_of Operation.MoreArguments subject inputs _ = applying_witness subject inputs
+action_of Operation.Array subject inputs _ = making_array subject (get_or inputs 0 (a_scalar 0))
+action_of Operation.Simd subject inputs _ = making_simd subject (get_or inputs 0 (a_scalar 0))
+action_of Operation.MaybeUninit subject _ _ = making_maybe_uninit subject
+action_of (Operation.Const n) _ _ _ = making_const n
+action_of (Operation.Part index) subject _ _ = taking_part subject index
+action_of (Operation.ArgumentOf index) subject _ _ = taking_argument subject index
+action_of (Operation.Constant index) subject _ _ = taking_constant subject index
+action_of (Operation.Method index) subject inputs _ = taking_method subject index inputs
+action_of Operation.Vtable subject _ _ = making_vtable subject
+action_of Operation.Offset subject _ path = finding_offset subject path
+action_of Operation.Field subject _ path = finding_field subject path
+
+abbrev pub makes_term : Operation → Bool
+makes_term (Operation.Named _) = true
+makes_term (Operation.Impl _) = true
+makes_term Operation.MoreArguments = true
+makes_term Operation.Array = true
+makes_term Operation.Simd = true
+makes_term Operation.MaybeUninit = true
+makes_term (Operation.Const _) = true
+makes_term (Operation.Part _) = true
+makes_term _ = false
+
+abbrev pub AreTerms : List Call → Type 0
+AreTerms nodes = all (λ (it : Call). makes_term it.operation) nodes ≡ true
+
+abbrev pub lifted : Option Concrete → Option Found
+lifted it = bind it λ value. some (a_value value)
+
+pub record World : Type 0 where
+  pub declarations : Declarations
+  pub depth : ℕ
+  pub owner : Table
+  pub copies : Callee → List FunctionId
+
+abbrev pub Results : Type 0
+Results = List (Option Found)
+
+mod _ (world : World) where
+  abbrev pub found_in : Progress → Source → Option Found
+  found_in = found_at world.declarations world.depth world.owner
+
+  abbrev pub value_in : Progress → Source → Option Concrete
+  value_in = value_at world.declarations world.depth world.owner
+
+  abbrev pub computed : Operation → Concrete → List Concrete → FieldPath → Option Found
+  computed (Operation.Named id) _ values _ = some (a_value (instance_of id (to_args values)))
+  computed (Operation.Impl id) _ values _ = some (a_value (witness_of id (to_args values)))
+  computed (Operation.Function id) _ values _ =
+      some (a_table (descriptor (record { id = id; generic_args = values })))
+  computed (Operation.WithCode id _) _ values _ =
+      some (a_table (descriptor (record { id = id; generic_args = values })))
+  computed Operation.MoreArguments subject values _ = lifted (apply_witness values subject)
+  computed Operation.Array subject values _ =
+      bind (as_const (get_or values 0 (scalar Ty.unit))) λ n. some (a_value (array_of subject n))
+  computed Operation.Simd subject values _ =
+      bind (as_const (get_or values 0 (scalar Ty.unit))) λ n. some (a_value (simd_of subject n))
+  computed Operation.MaybeUninit subject _ _ = some (a_value (maybe_uninit_of subject))
+  computed (Operation.Const n) _ _ _ = some (a_value (a_const n))
+  computed (Operation.Part index) subject _ _ =
+      lifted (part_of world.declarations world.depth subject index)
+  computed (Operation.ArgumentOf _) _ _ _ = none
+  computed (Operation.Constant index) subject _ _ = some (a_constant subject index)
+  computed (Operation.Method index) subject values _ = some (a_method subject index values)
+  computed Operation.Vtable subject _ _ = some (a_dyn subject)
+  computed Operation.Offset subject _ path = some (an_offset subject path)
+  computed Operation.Field subject _ path = some (a_field subject path)
+
+  abbrev pub IsAllowed : Operation → List Concrete → Type 0
+  IsAllowed (Operation.ArgumentOf _) _ = ⊥
+  IsAllowed (Operation.WithCode id copy) values =
+      IsIn copy (world.copies (record { id = id; generic_args = values }))
+  IsAllowed _ _ = Unit
+
+  abbrev pub IsGiven : Source → Option Found → Type 0
+  IsGiven source result = (found_in no_progress source ≡ result) × (is_some result ≡ true)
+
+  pub data Gives (results : Results) : Value → Option Found → Type 0 where
+    is_argument : {index : ℕ} {result : Option Found}
+        → IsGiven (from_argument index) result
+        → Gives results (Value.Argument index) result
+    is_scalar_table : {index : ℕ} {result : Option Found}
+        → IsGiven (a_scalar index) result
+        → Gives results (Value.Scalar index) result
+    is_plain_table : {id : ℕ} {result : Option Found}
+        → IsGiven (a_plain_type id) result
+        → Gives results (Value.Plain id) result
+    is_node : {index : ℕ} {result : Option Found}
+        → get_elem? results index ≡ some result
+        → Gives results (Value.Node index) result
+
+  abbrev pub GiveValues : Results → List Value → List Concrete → Type 0
+  GiveValues results = Pairs λ it value. Gives results it (some (a_value value))
+
+  pub data IsResult (results : Results) (call : Call) : Option Found → Type 0 where
+    lacks_input : (it : Value)
+        → IsIn it (call.subject ∷ call.inputs)
+        → Gives results it none
+        → IsResult results call none
+    computes : (subject : Concrete) (values : List Concrete)
+        → Gives results call.subject (some (a_value subject))
+        → GiveValues results call.inputs values
+        → IsAllowed call.operation values
+        → IsResult results call (computed call.operation subject values call.path)
+    takes_argument : (table it : Table) (index : ℕ)
+        → (call.operation ≡ Operation.ArgumentOf index) × (call.inputs ≡ [])
+        → Gives results call.subject (some (a_table table))
+        → get_elem? (arguments_of table) index ≡ some it
+        → IsResult results call (some (a_table it))
+
+  abbrev pub AreResults : List Call → Results → Type 0
+  AreResults nodes results = Pairs (IsResult results) nodes results
+
+  pub gives_only : {results : Results} {one two : Option Found} (it : Value)
+      → Gives results it one
+      → Gives results it two
+      → one ≡ two
+  gives_only _ (is_argument first) (is_argument second) = sym first.0 ∙ second.0
+  gives_only _ (is_scalar_table first) (is_scalar_table second) = sym first.0 ∙ second.0
+  gives_only _ (is_plain_table first) (is_plain_table second) = sym first.0 ∙ second.0
+  gives_only _ (is_node first) (is_node second) = same_found first second
+
+  abbrev pub Keeps : (old new : Results) → Type 0
+  Keeps old new = (it : Value) (result : Option Found) → Gives old it result → Gives new it result
+
+  pub keeps_all : (results more : Results) → Keeps results (results ++ more)
+  keeps_all _ _ _ _ (is_argument before) = is_argument before
+  keeps_all _ _ _ _ (is_scalar_table before) = is_scalar_table before
+  keeps_all _ _ _ _ (is_plain_table before) = is_plain_table before
+  keeps_all results more _ _ (is_node {index} before) =
+      is_node (at_front results more index (is_below results index before) ∙ before)
+
+  still_result : {old new : Results} {call : Call} {result : Option Found}
+      → Keeps old new
+      → IsResult old call result
+      → IsResult new call result
+  still_result keeps (lacks_input it among lacks) = lacks_input it among (keeps _ _ lacks)
+  still_result keeps (computes subject values one two allowed) =
+      computes subject values (keeps _ _ one) (each_pair (λ it _ before. keeps it _ before) two)
+        allowed
+  still_result keeps (takes_argument table it index same gives found) =
+      takes_argument table it index same (keeps _ _ gives) found
+
+  pub one_more_result :
+      {nodes : List Call} {results : Results} {call : Call} {result : Option Found}
+      → AreResults nodes results
+      → IsResult results call result
+      → AreResults (nodes ++ [ call ]) (results ++ [ result ])
+        × Gives (results ++ [ result ]) (Value.Node (length nodes)) result
+  one_more_result {nodes} {results} {call} {result} before last =
+      (each_pair (λ _ _ it. still_result (keeps_all results [ result ]) it) (last_pair before last),
+        is_node (
+          ap (get_elem? (results ++ [ result ])) (sym (as_many_pairs before))
+          ∙ at_end results result))
+
+  -- A node that a root needs fails only if a root does.
+  pub root_fails : {nodes : List Call} {results : Results} {roots : List Value} {it : Value}
+      → AreResults nodes results
+      → IsNeeded nodes roots it
+      → Gives results it none
+      → (root : Value) × IsIn root roots × Gives results root none
+  root_fails {it = it} _ (as_root among) lacks = (it, among, lacks)
+  root_fails {results = results} {it = it} solved (as_input index call needed found among) lacks =
+      let (result, is_there, is_result) = second_at solved index found in
+      root_fails solved needed (is_node (is_there ∙ ap some (fails is_result)))
+    where
+      not_among : {inputs : List Value} {values : List Concrete}
+          → GiveValues results inputs values
+          → ¬ IsIn it inputs
+      not_among no_pairs wrong = wrong
+      not_among (one_more {a = own} first _) (inl same) =
+          not_none (gives_only own (subst (λ (v : Value). Gives results v none) same lacks) first)
+      not_among (one_more _ rest) (inr later) = not_among rest later
+
+      not_subject :
+          {found : Found} → Gives results call.subject (some found) → ¬ (it ≡ call.subject)
+      not_subject gives same =
+          not_none
+            (gives_only call.subject (subst (λ (v : Value). Gives results v none) same lacks) gives)
+
+      fails : {result : Option Found} → IsResult results call result → result ≡ none
+      fails (lacks_input _ _ _) = refl
+      fails (computes _ _ one two _) =
+          absurd (elim among [ inl same ↦ not_subject one same | inr later ↦ not_among two later ])
+      fails (takes_argument _ _ _ same one _) = absurd (elim among [
+        | inl here ↦ not_subject one here
+        | inr later ↦ subst (IsIn it) same.1 later
+      ])

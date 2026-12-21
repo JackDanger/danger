@@ -1,0 +1,254 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A plain access enters the history, and its thread holds it.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Coroutine use inside
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Target use x86_64
+from RattleMachine.History use Access, History, record_access, sees_conflicts
+from RattleMachine.World use World, perform_plain, plain_access, refusals
+from RattleMemory.Memory use Memory, MemoryChoice, ThreadId, perform_memory
+from RattleMemory.Result use Result, done, impossible, require, undefined, ◌>>=◌
+from RattleThreads.Buffers use assigned
+from RattleThreads.Build use Build, Region
+from RattleThreads.Proofs.Landing.Laws use lands_recorded, lands_reshaped, record_keeps_missed
+from RattleThreads.Proofs.Landing.Ledger use covers
+from RattleThreads.Proofs.Sharing.Blocks use block_at
+from RattleThreads.Proofs.Sharing.Effect use others_stay
+from RattleThreads.Proofs.Sharing.Invariant use Core, Global, Others, ledger_of, writes_to
+from RattleThreads.Proofs.Sharing.Space use both_true
+from RattleThreads.Proofs.Sharing.Sync use
+    assigned_cases, assigned_elsewhere, assigned_here, quiet_effect
+from RattleThreads.Proofs.SharingLaws use Local
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub done_injective : {A : Type 0} {a b : A} → ◌≡◌ {A = Result A} (done a) (done b) → a ≡ b
+done_injective {A} {a} same =
+    ap (λ (it : Result A). elim it as (λ _. A) [ done value ↦ value | _ ↦ a ]) same
+
+pub either_true : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either_true true _ _ = inl refl
+either_true false _ second = inr second
+
+pub or_first : (a b : Bool) → a ≡ true → a || b ≡ true
+or_first _ b first = ap (λ it. it || b) first
+
+pub or_second : (a b : Bool) → b ≡ true → a || b ≡ true
+or_second true _ _ = refl
+or_second false _ second = second
+
+-- What a memory operation does to the history.
+abbrev pub Notes : ThreadId → Option Access → (before after : History) → Type 0
+Notes id (some new) before after = record_access id new before ≡ done after
+Notes _ none before after = after ≡ before
+
+abbrev pub note_access : ThreadId → Option Access → History → Result History
+note_access id found history = elim found as (λ _. Result History) [
+  | some new ↦ record_access id new history
+  | none ↦ done history
+]
+
+noted_or_undefined : (id : ThreadId) (found : Option Access) (before : History)
+    → ((after : History) × Notes id found before after × (note_access id found before ≡ done after))
+      ⊎ (note_access id found before ≡ undefined)
+noted_or_undefined _ none before = inl (before, refl, refl)
+noted_or_undefined id (some new) before =
+    by_races (sees_conflicts (before.views id) new 0 before.accesses) _
+  where
+    by_races : (test : Bool) (changed : History)
+        → let result : Result History = require test >>= λ _. done changed in
+          ((after : History) × (result ≡ done after) × (result ≡ done after)) ⊎ (result ≡ undefined)
+    by_races true changed = inl (changed, refl, refl)
+    by_races false _ = inr refl
+
+-- A plain operation that is defined and possible, taken apart.
+pub record PlainOutcome (id : ThreadId) (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+    : Type 0 where
+  pub answer : MemoryAnswer o
+  pub memory : Memory
+  pub history : History
+  pub on_memory : perform_memory x86_64 o choice world.memory ≡ done (answer, memory)
+  pub on_history : Notes id (plain_access o answer) world.history history
+  pub is_done :
+      perform_plain x86_64 id o choice world
+      ≡ done (answer,
+          record world {
+            memory = memory;
+            history = history;
+            trace = refusals o answer world.trace;
+          })
+
+mod _ (id : ThreadId) (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+    (defined : ¬ (perform_plain x86_64 id o choice world ≡ undefined)) where
+  abbrev finishing : MemoryAnswer o × Memory → History → Result (MemoryAnswer o × World)
+  finishing result history = done (result.0,
+      record world {
+        memory = result.1;
+        history = history;
+        trace = refusals o result.0 world.trace;
+      })
+
+  abbrev noting : MemoryAnswer o × Memory → Result (MemoryAnswer o × World)
+  noting result = note_access id (plain_access o result.0) world.history >>= finishing result
+
+  pub memory_is_defined : ¬ (perform_memory x86_64 o choice world.memory ≡ undefined)
+  memory_is_defined never = defined (ap (λ it. it >>= noting) never)
+
+  -- For one who knows what it does to memory.
+  pub plain_is_noted : (answer : MemoryAnswer o) (memory : Memory)
+      → perform_memory x86_64 o choice world.memory ≡ done (answer, memory)
+      → (history : History) × Notes id (plain_access o answer) world.history history
+        × (perform_plain x86_64 id o choice world
+            ≡ done (answer,
+                record world {
+                  memory = memory;
+                  history = history;
+                  trace = refusals o answer world.trace;
+                }))
+  plain_is_noted answer memory went =
+      elim (noted_or_undefined id (plain_access o answer) world.history) [
+        | inl (history, notes, noted) ↦ (history, notes,
+            ap (λ it. it >>= noting) went ∙ ap (λ it. it >>= finishing (answer, memory)) noted)
+        | inr races ↦ absurd (defined
+              (ap (λ it. it >>= noting) went ∙ ap (λ it. it >>= finishing (answer, memory)) races))
+      ]
+
+  pub plain_outcome :
+      ¬ (perform_memory x86_64 o choice world.memory ≡ impossible) → PlainOutcome id o choice world
+  plain_outcome possible = by_result _ refl
+    where
+      by_result : (result : Result (MemoryAnswer o × Memory))
+          → perform_memory x86_64 o choice world.memory ≡ result
+          → PlainOutcome id o choice world
+      by_result undefined never = absurd (memory_is_defined never)
+      by_result impossible never = absurd (possible never)
+      by_result (done (answer, memory)) went =
+          let noted = plain_is_noted answer memory went in
+          record {
+            answer = answer;
+            memory = memory;
+            history = noted.0;
+            on_memory = went;
+            on_history = noted.1;
+            is_done = noted.2;
+          }
+
+mod _ {processor : Processor} (build : Build processor) where
+  abbrev pub recorded : Global processor → ThreadId → Access → History → Global processor
+  recorded g id new history = record g {
+    history = history;
+    held = assigned g.held id (new ∷ g.held id);
+  }
+
+  mod _ (g : Global processor) (id : ThreadId) (new : Access) (history : History) where
+    pub recorded_writes : (address : ℕ)
+        → new.writes ≡ true
+        → in_range new.location.addresses address ≡ true
+        → writes_to ((recorded g id new history).held id) new.location.block address ≡ true
+    recorded_writes address is_write inside =
+        let same : eqb new.location.block new.location.block ≡ true = grind_qf only tt in
+        ap (λ list. writes_to list new.location.block address)
+          (assigned_here g.held id (new ∷ g.held id))
+        ∙ ap (λ test. test || writes_to (g.held id) new.location.block address)
+            (ap₂ ◌&&◌ is_write (ap₂ ◌&&◌ same inside))
+
+    mod _ (region : Region) (core : Core build g) (has_region : g.chart.regions id ≡ some region)
+        (went : record_access id new g.history ≡ done history) where
+      pub others_recorded : (locals : ThreadId → Option (Local processor))
+          → Others build g locals id
+          → Others build (recorded g id new history) locals id
+      others_recorded locals =
+          others_stay build core.space
+            (quiet_effect build g (recorded g id new history) id region has_region
+              (assigned_elsewhere g.held id (new ∷ g.held id))
+              λ other block address _.
+                record_keeps_missed id other new g.history history block address went)
+            locals
+
+      mod _ (is_plain : new.is_atomic ≡ false)
+          (may_write : (address : ℕ)
+            → new.writes ≡ true
+            → in_range new.location.addresses address ≡ true
+            → (block_at g.memory new.location.block).writable ≡ true) where
+        pub core_recorded : Core build (recorded g id new history)
+        core_recorded = record {
+          space = core.space;
+          landing =
+              lands_reshaped g.real g.tags _
+                (lands_recorded g.real g.tags (ledger_of build g) core.landing id new history went
+                  is_plain)
+                (ledger_of build (recorded g id new history))
+                (record {
+                  history = refl;
+                  flat = λ _. refl;
+                  held = λ other it found. elim (assigned_cases g.held id (new ∷ g.held id) other) [
+                    | inl (same, longer) ↦
+                        by_index other it same found.0
+                          (sym (ap (λ list. get_elem? list found.0) longer) ∙ found.1)
+                    | inr (_, same) ↦
+                        inl (found.0, sym (ap (λ list. get_elem? list found.0) same) ∙ found.1)
+                  ];
+                  means = λ _ _ it. it;
+                  one_place = λ address a b. core.space.disjoint a b address;
+                  gained = λ _ _ has. inl has;
+                  lost = λ _ _ has. inl has;
+                });
+          encodes = λ block address has. elim (core.encodes block address has) [
+            | inr encodes ↦ inr encodes
+            | inl (other, wrote) ↦ inl (other,
+                elim (assigned_cases g.held id (new ∷ g.held id) other) [
+                  | inl (same, longer) ↦
+                      ap (λ list. writes_to list block address) longer
+                      ∙ or_second (new.writes && covers new.location block address) _
+                          (sym (ap (λ it. writes_to (g.held it) block address) same) ∙ wrote)
+                  | inr (_, same) ↦ ap (λ list. writes_to list block address) same ∙ wrote
+                ])
+          ];
+          has_bytes = core.has_bytes;
+          has_image = core.has_image;
+          has_cache = core.has_cache;
+          aside = core.aside;
+          buffered = core.buffered;
+          real_bytes = core.real_bytes;
+          held_writable = λ other block address wrote.
+              elim (assigned_cases g.held id (new ∷ g.held id) other) [
+                | inl (_, longer) ↦
+                    elim (either_true (new.writes && covers new.location block address) _
+                      (sym (ap (λ list. writes_to list block address) longer) ∙ wrote)) [
+                        | inl is_new ↦
+                            let parts = both_true new.writes _ is_new in
+                            let place =
+                              both_true (eqb new.location.block block)
+                                (in_range new.location.addresses address) parts.1 in
+                            let same : block ≡ new.location.block = grind_qf only place.0 in
+                            (λ i. (block_at g.memory (same i)).writable)
+                            ∙ may_write address parts.0 place.1
+                        | inr is_old ↦ core.held_writable id block address is_old
+                      ]
+                | inr (_, same) ↦
+                    core.held_writable other block address
+                      (sym (ap (λ list. writes_to list block address) same) ∙ wrote)
+              ];
+          unborn = λ other late.
+              assigned_elsewhere g.held id (new ∷ g.held id) other
+                (λ same. omega (same, late, (core.space.regions.has_region id region has_region).1))
+              ∙ core.unborn other late;
+        }
+          where
+            by_index : (other : ThreadId) (it : Access)
+                → other ≡ id
+                → (index : ℕ) → get_elem? (new ∷ g.held id) index ≡ some it
+                → (ledger_of build g).Held other it ⊎ ((other ≡ id) × (it ≡ new))
+            by_index _ it same zero found = inr (same, sym (some-injective new it found))
+            by_index _ _ same (suc index) found =
+                inl (index, ap (λ owner. get_elem? (g.held owner) index) same ∙ found)

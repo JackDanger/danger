@@ -1,0 +1,351 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The registers of the interrupt controller. SDM 3A 13.12.1, APM 2 16.11.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{
+  apicCornersFree, apicErrorsFree, apicWriteKeepsBuffer, tprReadPassesCr8,
+}
+use X86.Config.Config.{CpuModel, CpuModel-apicId, CpuModel-has, CpuModel-physBits}
+use X86.Config.Feature
+use X86.Config.Quirk.{CpuModel-hasQuirk}
+use X86.Config.Quirk.Quirk.{amdApic}
+use X86.Init.{
+  Bool, List, Option, [], addBits, addNat, eqBits, eqBool, false, none, some, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌+++◌, ◌+◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.ApicRules.{Apic-admitTimer, Apic-note}
+use X86.Machine.Memory.{Fence}
+use X86.Machine.Request.{PlatformReq, Req-Ans}
+use X86.Machine.Request.Req.{readApic}
+use X86.Msr.Icr
+use X86.Msr.Icr.{Shorthand, eqShorthand}
+use X86.Msr.Lvt
+use X86.Msr.Lvt.{basicBits, modeBits, pinBits, setCountdown}
+use X86.Msr.Masks.{anyWithin, bitsAt, bitsBelow, everyBit, high32}
+use X86.Msr.MsrSpec.{MsrSpec}
+use X86.Sem.Access.{fence, orderLoads, serialize}
+use X86.Sem.Fault.{gp, gpIf, mayGpIf, stuckUnless}
+use X86.Sem.Registers.{setTpr, writeApic, writeEoi}
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, anyBoolIf, anyOf, ask, askPlatform, cpu, maybe, pure, quirk, regs, shows,
+  showsBare, showsIf, unlessShown, when, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Apic.{
+  Apic, Countdown, Destination-includes, LvtSource, VectorSet-highest, legalVector, logicalId,
+  priorityClass,
+}
+use X86.State.Apic.ApicError.{notAccepted, receivedIllegal}
+use X86.State.Apic.Countdown.{counting, deadline}
+use X86.State.Apic.LvtSource.{cmci, counters, error, extended, lint0, lint1, thermal}
+use X86.Std.List
+use X86.Std.Option
+
+-- The higher of the task priority and the class in service. SDM 3A 13.8.3.1, APM 2 16.6.4.
+unfoldable pub processorPriority : (task : Bits 8) (busy : Bits 4) → Bits 8
+processorPriority task busy = if Bits.ult (priorityClass task) busy then busy +++ 0 # 4 else task
+
+pub data ApicMsr : Type 0 where
+  base id version tpr ppr eoi ldr svr : ApicMsr
+  esr : ApicMsr
+  -- One 32-bit word of a set of vectors.
+  isr : (word : Bits 3) → ApicMsr
+  tmr : (word : Bits 3) → ApicMsr
+  irr : (word : Bits 3) → ApicMsr
+  icr selfIpi : ApicMsr
+  lvt : (s : LvtSource) → ApicMsr
+  lvtTimer initialCount currentCount divConf tscDeadline : ApicMsr
+
+unfoldable pub ofIndex : (index : Bits 32) → Option ApicMsr
+ofIndex index =
+    let word = Bits.slice index 0 3 in
+    let blocks : List (Bits 32 × ApicMsr) = [
+      (0x810 # 32, isr word),
+      (0x818 # 32, tmr word),
+      (0x820 # 32, irr word),
+      (0x850 # 32, lvt (extended word)),
+    ] in
+    let single : List (Bits 32 × ApicMsr) = [
+      (0x1B # 32, base),
+      (0x6E0 # 32, tscDeadline),
+      (0x802 # 32, id),
+      (0x803 # 32, version),
+      (0x808 # 32, tpr),
+      (0x80A # 32, ppr),
+      (0x80B # 32, eoi),
+      (0x80D # 32, ldr),
+      (0x80F # 32, svr),
+      (0x828 # 32, esr),
+      (0x82F # 32, lvt cmci),
+      (0x830 # 32, icr),
+      (0x832 # 32, lvtTimer),
+      (0x833 # 32, lvt thermal),
+      (0x834 # 32, lvt counters),
+      (0x835 # 32, lvt lint0),
+      (0x836 # 32, lvt lint1),
+      (0x837 # 32, lvt error),
+      (0x838 # 32, initialCount),
+      (0x839 # 32, currentCount),
+      (0x83E # 32, divConf),
+      (0x83F # 32, selfIpi),
+    ] in
+    Option.or (List.lookup (index &&& ~~~ 7 # 32) blocks) (List.lookup index single)
+
+-- The numbers from 800H to 8FFH.
+unfoldable pub inRange : (index : Bits 32) → Bool
+inRange index = index >>> 8 == 8 # 32
+
+-- Numbers in range, except AMD's 809H and 840H to 84FH. APM 2 16.11.1 lists those, apart from 843H
+-- to 847H. Named registers are found by `ofIndex` first.
+unfoldable pub reserved : (c : CpuModel) (index : Bits 32) → Bool
+reserved c index =
+    inRange index
+    && ! (CpuModel-hasQuirk c amdApic && (index == 0x809 # 32 || index >>> 4 == 0x84 # 32))
+
+unfoldable pub implemented : (c : CpuModel) → ApicMsr → Bool
+implemented c tscDeadline = CpuModel-has c Feature.tscDeadline
+implemented c (lvt cmci) = ! CpuModel-hasQuirk c amdApic && ! c.lacksMsr (0x82F # 32)
+implemented c (lvt (extended n)) =
+    CpuModel-hasQuirk c amdApic && ! c.lacksMsr (0x850 # 32 + Bits.zext 32 n)
+implemented c _ = true
+
+-- A constant that the platform holds; otherwise any value.
+unfoldable pub readVersion : Sem (Bits 64)
+readVersion = do
+  elim (← askPlatform (PlatformReq.readMsr (0x803 # 32))) [
+    | some v ↦ pure v
+    | none ↦ anyWithin (bitsBelow 32)
+  ]
+
+-- The usual address. Bit 11 says that the controller is on.
+unfoldable pub baseBits : (bootstrap x2Mode : Bool) → Bits 64
+baseBits bootstrap x2Mode =
+    0xFEE00000 # 64 ||| Bits.ofFlags 64 [ (8, bootstrap), (10, x2Mode), (11, true) ]
+
+-- Vector, modes and status (0 to 12), level and trigger, shorthand, and destination.
+unfoldable pub icrBits : Bits 64
+icrBits = bitsBelow 13 ||| bitsAt [ 14, 15, 18, 19 ] ||| high32
+
+unfoldable pub svrBits : (a : Apic) → Bits 64
+svrBits a =
+    Bits.zext 64 a.spuriousVector
+    ||| Bits.ofFlags 64 [ (8, a.enabled), (9, a.focusOff), (12, a.suppressEoiBroadcast) ]
+
+-- TPR may read as anything after MOV to CR8, whose old value and arrival are untracked.
+unfoldable pub readTpr : (a : Apic) → Sem (Bits 8)
+readTpr a = do
+  if (← showsIf tprReadPassesCr8 a.priorityMoved)
+      then anyBits 8
+      else do pure ((← regs).cr8 +++ a.subPriority)
+
+-- If the task priority's class equals the class in service, the low half is usually zero
+-- (SDM 3A 13.8.3.1, against APM 2 16.6.4).
+unfoldable pub readPpr : (a : Apic) → Sem (Bits 64)
+readPpr a = do
+  seen ← readTpr a
+  let task = priorityClass seen
+  let top = priorityClass (Option.getD (VectorSet-highest a.isr) (0 # 8))
+  kept ← if task == top then showsBare apicCornersFree else pure true
+  let low = if kept then Bits.slice seen 0 4 else 0 # 4
+  pure (Bits.zext 64 (processorPriority (task +++ low) top))
+
+-- On AMD later loads stay behind the read, except perhaps under a hypervisor.
+unfoldable pub read : (reg : ApicMsr) → Sem (Bits 64)
+read reg = do
+  a ← ask readApic
+  virtual ← anyBoolIf (CpuModel-has (← cpu) Feature.hypervisor)
+  when ((← quirk amdApic) && ! virtual) orderLoads
+  match a reg a.timer.countdown
+  where
+    match : (a : Req-Ans readApic) → ApicMsr → Countdown → Sem (Bits 64)
+    match a base _ = pure (baseBits a.bsp a.x2Mode)
+    match a id _ = do pure (Bits.zext 64 (CpuModel-apicId (← cpu)))
+    match a version _ = readVersion
+    match a tpr _ = do pure (Bits.zext 64 (← readTpr a))
+    match a ppr _ = readPpr a
+    match a ldr _ = do pure (Bits.zext 64 (logicalId (CpuModel-apicId (← cpu))))
+    match a svr _ = pure (svrBits a)
+    match a esr _ = pure (Bits.zext 64 a.esr)
+    match a (isr word) _ = pure (Bits.zext 64 (Bits.lane a.isr 32 (Bits.toNat word)))
+    match a (tmr word) _ = pure (Bits.zext 64 (Bits.lane a.tmr 32 (Bits.toNat word)))
+    match a (irr word) _ = pure (Bits.zext 64 (Bits.lane a.irr 32 (Bits.toNat word)))
+    match a icr _ = anyWithin icrBits
+    match a (lvt s) _ = Lvt.read a s
+    match a lvtTimer (counting periodic _ _) = pure (Lvt.timerBits a periodic false)
+    match a lvtTimer (deadline _) = pure (Lvt.timerBits a false true)
+    match a initialCount countdown = Lvt.readInitial countdown
+    match a currentCount (counting periodic initial now) = Lvt.readCount periodic initial now
+    match a tscDeadline (deadline due) = pure (if due == 0 # 64 then due else due + a.timerEarly)
+    match a currentCount _ = pure (0 # 64)
+    match a tscDeadline _ = pure (0 # 64)
+    match a divConf _ = pure (Bits.zext 64 a.divider)
+    match a eoi _ = gp
+    match a selfIpi _ = gp
+
+-- The bits a write may set, or `none` if the register is read-only.
+unfoldable pub writable : (c : CpuModel) (reg : ApicMsr) → Option (Bits 64)
+writable c reg =
+    let amd : Bits 64 → Bits 64 = λ bits. if CpuModel-hasQuirk c amdApic then bits else 0 # 64 in
+    elim reg [
+      | base ↦
+          let unused =
+            bitsBelow 8 ||| Bits.ofFlags 64 [ (9, true), (10, ! CpuModel-has c Feature.x2apic) ] in
+          some ((bitsBelow (CpuModel-physBits c) ||| amd (bitsBelow 52)) &&& ~~~ unused)
+      | eoi ↦ some (0 # 64)
+      | esr ↦ some (0 # 64)
+      | tpr ↦ some (bitsBelow 8)
+      | selfIpi ↦ some (bitsBelow 8)
+      | svr ↦ some (bitsBelow 10 ||| bitsAt [ 12 ])
+      | icr ↦ some icrBits
+      | lvt lint0 ↦ some (basicBits ||| modeBits ||| pinBits)
+      | lvt lint1 ↦ some (basicBits ||| modeBits ||| pinBits)
+      | lvt error ↦ some (basicBits ||| amd modeBits)
+      | lvt _ ↦ some (basicBits ||| modeBits)
+      | lvtTimer ↦ some (
+          basicBits
+          ||| amd modeBits
+          ||| Bits.ofFlags 64 [ (17, true), (18, CpuModel-has c Feature.tscDeadline) ])
+      | initialCount ↦ some (bitsBelow 32)
+      | divConf ↦ some (bitsAt [ 0, 1, 3 ])
+      | tscDeadline ↦ some everyBit
+      | _ ↦ none
+    ]
+
+-- Bits that the processor's manual reserves in one place, or only for some models.
+unfoldable pub doubtful : (c : CpuModel) → ApicMsr → Bits 64
+doubtful c svr = Bits.ofFlags 64 [ (9, ! CpuModel-hasQuirk c amdApic) ]
+doubtful c icr = bitsAt [ 12 ]
+doubtful c (lvt lint0) = Bits.ofFlags 64 [ (13, CpuModel-hasQuirk c amdApic) ]
+doubtful c (lvt lint1) = Bits.ofFlags 64 [ (13, CpuModel-hasQuirk c amdApic) ]
+doubtful c _ = 0 # 64
+
+-- A doubtful bit faults, is kept or is dropped.
+unfoldable pub keptOf : (v bits : Bits 64) → Sem (Bits 64)
+keptOf v bits = if v &&& bits == 0 # 64 then pure v else do maybe gp; anyOf v [ v &&& ~~~ bits ]
+
+-- x2APIC mode is left only by turning the controller off. That, and moving it, are not
+-- modelled. AMD calls BSP read-only. SDM 3A 13.4.4 and 13.12.5, APM 2 16.9.
+unfoldable pub writeBase : (a : Apic) (v : Bits 64) → Sem Unit
+writeBase a v = do
+  let bsp = Bits.bit v 8
+  let extd = Bits.bit v 10
+  let en = Bits.bit v 11
+  gpIf (if en then a.x2Mode && ! extd else extd)
+  stuckUnless (v == baseBits bsp extd)
+  mayGpIf (bsp != a.bsp)
+  bootstrap ← anyOf bsp (if (← quirk amdApic) then [ a.bsp ] else [])
+  writeApic λ b. record b { bsp = bootstrap; x2Mode = extd }
+
+unfoldable pub softwareEnabled : (v : Bits 64) → Bool
+softwareEnabled v = Bits.bit v 8
+
+unfoldable pub suppressesEoi : (v : Bits 64) → Bool
+suppressesEoi v = Bits.bit v 12
+
+-- Disabling masks the timer and every source.
+unfoldable pub setSvr : (v : Bits 64) (a : Apic) → Apic
+setSvr v a =
+    let enabled = softwareEnabled v in
+    record a {
+      enabled = enabled;
+      spuriousVector = Bits.slice v 0 8;
+      focusOff = Bits.bit v 9;
+      suppressEoiBroadcast = suppressesEoi v;
+      timer.masked = a.timer.masked || ! enabled;
+      timerPending = if enabled then a.timerPending else none;
+      lvt = Table.ofFn λ s. Lvt.maskIf (! enabled) (Table.get a.lvt s);
+    }
+
+-- Disabling completes a timer interrupt on its way (SDM 3A 13.4.7.2), which AMD may drop.
+-- Bit 24 of the version offers EOI-broadcast suppression; without it AMD may drop the request.
+unfoldable pub writeSvr : (v : Bits 64) → Sem Unit
+writeSvr v = do
+  amd ← quirk amdApic
+  refused ←
+      if suppressesEoi v
+      then do pure (! Bits.bit (← readVersion) 24)
+      else pure false
+  if amd then mayGpIf refused else gpIf refused
+  let kept = if refused then Bits.setBit v 12 false else v
+  completes ← if amd then anyBool else pure true
+  writeApic λ a. setSvr kept (if completes && ! softwareEnabled v then Apic-admitTimer a else a)
+
+-- An illegal vector may have come from the timer, or for a disabled controller.
+unfoldable pub missedIllegal : (a : Apic) → Bool
+missedIllegal a = ! a.enabled || (! a.timer.masked && ! legalVector a.timer.vector)
+
+-- Record it before a write that may mask the timer or enable the controller.
+unfoldable pub noteMissed : (a : Apic) → Sem Unit
+noteMissed a = when (missedIllegal a) (maybe (Icr.report receivedIllegal))
+
+-- A write shows the new errors. Some may be untracked: AMD's refused messages and bad addresses,
+-- and missed illegal vectors. SDM 3A 13.5.3, APM 2 16.4.6.
+unfoldable pub writeEsr : (a : Apic) → Sem Unit
+writeEsr a = do
+  free ← shows apicErrorsFree
+  untracked ← anyWithin (Bits.ofFlags 64 [ (2, free), (3, free), (6, missedIllegal a), (7, free) ])
+  writeApic λ b. record b { esr = b.newErrors ||| Bits.slice untracked 0 8; newErrors = 0 # 8 }
+
+-- On AMD an untracked error may follow and use up the error interrupt, which counts as a
+-- device's. APM 2 16.4.6.
+unfoldable pub expectErrors : Sem Unit
+expectErrors = do
+  when ((← quirk amdApic) && missedIllegal (← ask readApic))
+      (maybe (writeApic λ x. Apic-note x receivedIllegal))
+  whenShown apicErrorsFree (writeApic λ x. Apic-note x notAccepted)
+
+-- A message that the sender does not take itself may be reported as not accepted.
+unfoldable pub writeIcr : (a : Apic) (v : Bits 64) → Sem Unit
+writeIcr a v = do
+  let own = CpuModel-apicId (← cpu)
+  let taken =
+      Icr.shorthand v == Shorthand.self
+      || (a.enabled && Destination-includes own (Icr.destination own v))
+  Icr.send v
+  whenShownIf apicErrorsFree (! taken) (Icr.report notAccepted)
+
+unfoldable pub assign : (a : Apic) (v : Bits 64) → ApicMsr → Sem Unit
+assign a v base = writeBase a v
+assign a v tpr = setTpr (Bits.slice v 0 8)
+assign a v eoi = writeEoi
+assign a v svr = do noteMissed a; writeSvr v; expectErrors
+assign a v esr = do writeEsr a; expectErrors
+assign a v icr = writeIcr a v
+assign a v selfIpi = Icr.sendToSelf (Bits.slice v 0 8)
+assign a v (lvt s) = Lvt.write v s
+assign a v lvtTimer = do noteMissed a; Lvt.writeTimer v; expectErrors
+assign a v initialCount = setCountdown (Lvt.startCount (Bits.zext 32 v))
+assign a v tscDeadline = Lvt.writeDeadline v
+assign a v divConf = Lvt.writeDivider (Bits.slice v 0 4)
+assign a v _ = pure tt
+
+unfoldable pub write : (reg : ApicMsr) (v : Bits 64) → Sem Unit
+write reg v = do
+  c ← cpu
+  a ← ask readApic
+  gpIf (! Option.any (Bits.subsetOf v) (writable c reg))
+  when (v &&& doubtful c reg != 0 # 64 && CpuModel-hasQuirk c amdApic)
+      do gpIf (! (← showsBare apicCornersFree))
+  kept ← keptOf v (doubtful c reg)
+  unlessShown apicWriteKeepsBuffer (fence Fence.drain)
+  assign a kept reg
+
+unfoldable pub needsX2Mode : ApicMsr → Bool
+needsX2Mode base = false
+needsX2Mode tscDeadline = false
+needsX2Mode _ = true
+
+unfoldable pub afterWrite : ApicMsr → Sem Unit
+afterWrite base = serialize
+afterWrite _ = pure tt
+
+unfoldable pub spec : (reg : ApicMsr) → MsrSpec
+spec reg = record {
+  implemented = λ x. implemented x reg;
+  read = λ _. read reg;
+  write = write reg;
+  needsX2Mode = needsX2Mode reg;
+  afterWrite = afterWrite reg;
+}

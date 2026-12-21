@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which bytes a value can initialize: those of its tag and of its fields.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use encoded_as_image
+from Rattle.o3_tracking.specs.Homes use Piece
+from Rattle.o3_tracking.specs.Operands use Covers, is_covered
+from Rattle.o3_tracking.specs.Padding use IsHeld
+from Rattle.x64_refinement.specs.Convention use type_size
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at, tag_bytes, tag_for
+from Rattle.x64_refinement.specs.Lemmas.Places.Choosing use leaf_or_shape
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use composite_of_aggregate
+from Rattle.x64_refinement.specs.Lemmas.Places.Leaves use from_some
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use size_of_layout, the_value, with_number
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, Range, in_range, overwrite
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Layout.Shapes use Field, Shape, encode_fields, field_range
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Value, Values, aggregate, next_value, no_values, uninit
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Where a byte of some fields comes from.
+record InField (fields : List Field) (bytes : Bytes) (i : ℕ) : Type 0 where
+  index : ℕ
+  field : Field
+  nans : ℕ
+  value : Value
+  own : Bytes
+  is_field : get_elem? fields index ≡ some field
+  is_inside : in_range (field_range field) i ≡ true
+  encodes : field.layout.encode nans value ≡ some own
+  is_own : bytes i ≡ own (i - field.offset)
+
+byte_of_fields : (nans : ℕ) (fields : List Field) (values : Values) (bytes : Bytes) (i : ℕ)
+    → encode_fields nans fields values ≡ some bytes
+    → (bytes i ≡ uninit) ⊎ InField fields bytes i
+byte_of_fields _ [] no_values _ i encodes =
+    inl (from_some (λ (it : Bytes). it i ≡ uninit) encodes refl)
+byte_of_fields _ [] (next_value _ _) _ _ never = absurd (cc only never)
+byte_of_fields _ (_ ∷ _) no_values _ _ never = absurd (cc only never)
+byte_of_fields nans (field ∷ fields) (next_value value values) bytes i encodes =
+    let (first, is_first, more) =
+      bind_found (field.layout.encode (nans / 256 ^ field.offset) value) _ encodes in
+    let (rest, is_rest, gives) = bind_found (encode_fields nans fields values) _ more in
+    let same : bytes i ≡ overwrite (field_range field) first rest i =
+      from_some (λ (it : Bytes). it i ≡ overwrite (field_range field) first rest i) gives refl in
+    by_test (in_range (field_range field) i)
+      (λ inside. inr (record {
+        index = 0;
+        field = field;
+        nans = nans / 256 ^ field.offset;
+        value = value;
+        own = first;
+        is_field = refl;
+        is_inside = inside;
+        encodes = is_first;
+        is_own = same ∙ rw inside refl;
+      }))
+      λ outside.
+        let is_later : bytes i ≡ rest i = same ∙ rw outside refl in
+        elim (byte_of_fields nans fields values rest i is_rest) [
+          | inl padding ↦ inl (is_later ∙ padding)
+          | inr it ↦ inr (record {
+            index = suc it.index;
+            field = it.field;
+            nans = it.nans;
+            value = it.value;
+            own = it.own;
+            is_field = it.is_field;
+            is_inside = it.is_inside;
+            encodes = it.encodes;
+            is_own = is_later ∙ it.is_own;
+          })
+        ]
+
+outside_tag : (tag : Range) (bytes : Bytes) (number : Option ℕ) (i : ℕ)
+    → in_range tag i ≡ false
+    → with_number tag bytes number i ≡ bytes i
+outside_tag _ _ none _ _ = refl
+outside_tag _ _ (some _) _ outside = rw outside refl
+
+mod _ (declarations : Declarations) (covered : ℕ → Bool) where
+  pub held_whole : (ty : Concrete) (offset : ℕ)
+      → ((i : ℕ) → i < type_size declarations ty → covered (offset + i) ≡ true)
+      → IsHeld declarations covered ty offset
+  held_whole ty _ each layout _ _ _ i has_layout _ inside missing = absurd (
+      grind_qf only
+        (missing, each i (omega only (inside, size_of_layout declarations ty layout has_layout))))
+
+  mod _ (is_for_x86 : declarations.target ≡ x86_64) (ty : Concrete) (offset : ℕ) (shape : Shape)
+      (has_shape : shape_of declarations ty ≡ some shape) where
+    is_aggregate : (layout : Layout) (nans : ℕ) (value : Value) (image : Bytes)
+        → layout_of declarations ty ≡ some layout
+        → layout.encode nans value ≡ some image
+        → (own : Concrete) × (variant : ℕ) × (values : Values) × (value ≡ aggregate own variant
+              values)
+    is_aggregate _ _ (aggregate own variant values) _ _ _ = (own, variant, values, refl)
+    is_aggregate layout nans value _ has_layout encodes =
+        elim (leaf_or_shape declarations is_for_x86 declarations.limits.max_type_depth ty layout
+          has_layout) [
+            | inl (_, _, _, shapeless) ↦ absurd (cc only (sym shapeless ∙ has_shape))
+            | inr it ↦ absurd (cc only (sym (it.encode nans value) ∙ encodes))
+          ]
+
+    pub held_by_parts :
+        ((i : ℕ) → in_range (tag_bytes declarations ty) i ≡ true → covered (offset + i) ≡ true)
+        → ((variant index start : ℕ) (own : Concrete)
+            → field_at declarations ty variant index ≡ some (start, own)
+            → IsHeld declarations covered own (offset + start))
+        → IsHeld declarations covered ty offset
+    held_by_parts tag fields layout nans value image i has_layout encodes _ missing =
+        let (own, variant, values, is_value) =
+          is_aggregate layout nans value image has_layout encodes in
+        let (parts, untagged, encodes_all) =
+          (composite_of_aggregate declarations is_for_x86 ty layout nans own variant values image
+              has_layout (ap (layout.encode nans) (sym is_value) ∙ encodes)).encoded
+            nans value image encodes in
+        let outside : in_range (tag_bytes declarations ty) i ≡ false =
+          by_test (in_range (tag_bytes declarations ty) i)
+            (λ inside. absurd (grind_qf only (missing, tag i inside))) λ it. it in
+        let same : image i ≡ untagged i =
+          from_some (λ (it : Bytes). it i ≡ untagged i)
+            (sym (parts.encodes nans untagged encodes_all) ∙ encodes)
+            (outside_tag (tag_bytes declarations ty) untagged
+              (tag_for declarations ty parts.variant) i outside) in
+        elim (byte_of_fields nans parts.fields parts.values untagged i encodes_all) [
+          | inl padding ↦ same ∙ padding
+          | inr it ↦
+              let (type, is_at, has_own) = parts.has_field it.index it.field it.is_field in
+              let place : offset + i ≡ offset + it.field.offset + (i - it.field.offset) =
+                grind_qf only it.is_inside in
+              same
+              ∙ it.is_own
+              ∙ fields parts.variant it.index it.field.offset type is_at it.field.layout it.nans
+                  it.value it.own (i - it.field.offset) has_own it.encodes
+                  (grind_qf only it.is_inside) (subst (λ n. covered n ≡ false) place missing)
+        ]
+
+pub held_by_more :
+    (declarations : Declarations) (covered more : ℕ → Bool) (ty : Concrete) (offset : ℕ)
+    → ((i : ℕ) → covered i ≡ true → more i ≡ true)
+    → IsHeld declarations covered ty offset
+    → IsHeld declarations more ty offset
+held_by_more _ covered _ _ offset grows held layout nans value image i has_layout encodes inside
+      missing =
+    held layout nans value image i has_layout encodes inside (
+      by_test (covered (offset + i)) (λ is_in. absurd (grind_qf only (missing, grows _ is_in)))
+        λ it. it)
+
+pub covers_when_held : (context : Context) (ty : Ty) (own : Concrete) (pieces : List Piece)
+    → concrete context ty ≡ some own
+    → IsHeld context.declarations (is_covered pieces) own 0
+    → Covers context ty pieces (type_size context.declarations own)
+covers_when_held context ty own pieces is_own held value image i is_typed it inside missing =
+    let (_, encoded) =
+      the_value (bind (type_layout context ty) λ layout. layout.encode 0 value) is_typed in
+    let (layout, has_layout, encodes) = bind_found (type_layout context ty) _ encoded in
+    let is_laid_out : layout_of context.declarations own ≡ some layout =
+      sym (ap (λ found. bind found (layout_of context.declarations)) is_own) ∙ has_layout in
+    let place : i ≡ 0 + i = omega only in
+    held layout it.nans value image i is_laid_out
+      (encoded_as_image context.declarations own layout is_laid_out value 0 image it
+        (ap is_some encodes)).0
+      (omega only (inside, size_of_layout context.declarations own layout is_laid_out))
+      (subst (λ n. is_covered pieces n ≡ false) place missing)

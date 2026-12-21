@@ -1,0 +1,487 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Edits after which a session once differed from a clean build.
+
+use driver::{Session, Tests};
+use engine::Mode;
+use files::Memory;
+use limits::{CompilationConfig, EffortConfig};
+use pool::Pool;
+
+const ROOT: &str = "src/lib.rt";
+
+const INNER: &str = "src/inner.rt";
+
+#[derive(Drop)]
+struct Editor {
+    session: Session,
+    files: Memory,
+}
+
+impl Editor {
+    fn new() -> Self {
+        Editor {
+            session: open(Mode::Incremental),
+            files: Memory::new(),
+        }
+    }
+
+    fn save(&mut self, path: &str, text: &str) {
+        self.files.insert(path, text.as_bytes().to_vec());
+    }
+
+    fn rename(&mut self, from: &str, to: &str, text: &str) {
+        self.files.remove(from);
+        self.save(to, text);
+    }
+
+    /// Also checks that the session gives a clean build's MIR or errors.
+    fn compiles(&mut self) -> bool {
+        let clean = build(&mut open(Mode::OneShot), &self.files);
+        assert_eq!(build(&mut self.session, &self.files), clean);
+        clean.is_ok()
+    }
+}
+
+/// With this name, the crate can declare an intrinsic.
+fn open(mode: Mode) -> Session {
+    Session::new(
+        mode,
+        "std",
+        CompilationConfig::default(),
+        EffortConfig::default(),
+        Vec::new(),
+        &[],
+    )
+}
+
+pub(crate) fn build(session: &mut Session, files: &Memory) -> Result<Vec<u8>, String> {
+    let pool = Pool::new(1);
+    if let Err(error) = session.load(files, ROOT, &pool) {
+        return Err(format!("{error:?}"));
+    }
+    let batches = session
+        .check(&pool)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    // The two modes end their batches in different places.
+    let (mut bytes, mut declarations) = (Vec::new(), Vec::new());
+    for batch in batches {
+        for function in batch.functions() {
+            bytes.append(&mut encoding::to_bytes(function));
+        }
+        for declaration in batch.declarations() {
+            declarations.append(&mut encoding::to_bytes(declaration));
+        }
+    }
+    bytes.append(&mut declarations);
+    Ok(bytes)
+}
+
+#[test]
+fn a_failed_load_does_not_bring_back_a_module() {
+    let (mut editor, alone) = (Editor::new(), "fn f() {} fn g() { f() }");
+    editor.save(ROOT, "mod inner;");
+    editor.save(INNER, "pub fn f() {}");
+    assert!(editor.compiles());
+
+    editor.save(ROOT, alone);
+    assert!(editor.compiles());
+
+    editor.save(INNER, "pub fn f(x: u8) {}");
+    editor.save(ROOT, "mod inner; mod missing;");
+    assert!(!editor.compiles());
+
+    editor.save(ROOT, alone);
+    assert!(editor.compiles());
+}
+
+#[test]
+fn a_pattern_changes_when_an_imported_function_becomes_a_constant() {
+    let mut editor = Editor::new();
+    editor.save(
+        ROOT,
+        "mod inner; use inner::k; fn f(x: u8) -> u8 { match x { k => 1, _ => 2 } }",
+    );
+    editor.save(INNER, "pub fn k() {}");
+    assert!(editor.compiles());
+
+    editor.save(INNER, "pub const k: u8 = 3;");
+    assert!(editor.compiles());
+}
+
+#[test]
+fn a_computed_constant_follows_what_it_runs() {
+    let mut editor = Editor::new();
+    editor.save(ROOT, "mod inner; pub const PAIR: [u8; 2] = inner::pair();");
+    for (first, second) in [(1, 2), (3, 2), (3, 4)] {
+        let pair = format!("pub const fn pair() -> [u8; 2] {{ [{first}, second()] }}");
+        editor.save(
+            INNER,
+            &format!("{pair} const fn second() -> u8 {{ {second} }}"),
+        );
+        assert!(editor.compiles());
+    }
+}
+
+#[test]
+fn a_borrow_error_moves_with_its_function() {
+    let (mut editor, function) = (Editor::new(), "fn f() -> u8 { let x = 1; x = 2; x }");
+    editor.save(ROOT, function);
+    assert!(!editor.compiles());
+
+    editor.save(ROOT, &format!("// A comment.\n{function}"));
+    assert!(!editor.compiles());
+}
+
+#[test]
+fn a_glob_in_a_body_comes_to_hide_a_parameter() {
+    let mut editor = Editor::new();
+    editor.save(ROOT, "mod inner; fn f(k: u8) -> u8 { use inner::*; k }");
+    editor.save(INNER, "");
+    assert!(editor.compiles());
+
+    editor.save(INNER, "pub fn k() {}");
+    assert!(!editor.compiles());
+}
+
+#[test]
+fn a_function_moves_past_a_macro_that_hides_another() {
+    let (first, second) = (
+        "macro_rules! m { () => { 1u8 } }",
+        "macro_rules! m { () => { true } }",
+    );
+    let (mut editor, function) = (Editor::new(), "fn f() -> u8 { m!() }");
+    editor.save(ROOT, &format!("{first} {function} {second}"));
+    assert!(editor.compiles());
+
+    // This puts it beyond where the second one was.
+    editor.save(
+        ROOT,
+        &format!("{first} {} {function} {second}", " ".repeat(100)),
+    );
+    assert!(editor.compiles());
+    editor.save(ROOT, &format!("{first} {second} {function}"));
+    assert!(!editor.compiles());
+}
+
+#[test]
+fn a_stage_changes_with_one_that_it_uses() {
+    let mut editor = Editor::new();
+    let intrinsic = "#[intrinsic = \"stage\"] fn stage(local: *const u8) -> u64;";
+    let local = "mod inner; #[thread_local(uses(inner::B))] static C: u8 = 0;";
+    let function = "fn f() -> u64 { unsafe { stage(&raw const C) } }";
+    editor.save(ROOT, &format!("{intrinsic} {local} {function}"));
+
+    let (a, b) = ("static A: u8 = 0;", "pub static B: u8 = 0;");
+    for (used, has_no_cycle) in [("", true), ("A", true), ("crate::C", false)] {
+        let text = format!("#[thread_local] {a} #[thread_local(uses({used}))] {b}");
+        editor.save(INNER, &text);
+        assert_eq!(editor.compiles(), has_no_cycle);
+    }
+
+    let locals = "#[thread_local] static A: u8 = 0; #[thread_local(uses(A))] static D: u8 = 0;";
+    for (used, has_no_cycle) in [("A", true), ("D", true), ("crate::C", false)] {
+        let text = format!("{locals} #[uses({used})] pub struct Key; pub const B: Key = Key;");
+        editor.save(INNER, &text);
+        assert_eq!(editor.compiles(), has_no_cycle);
+    }
+}
+
+#[test]
+fn a_static_becomes_writable_with_a_type_inside_it() {
+    let mut editor = Editor::new();
+    let outer = "pub enum Outer { Empty, Full(inner::Inner) }";
+    editor.save(
+        ROOT,
+        &format!("mod inner; {outer} pub static S: Outer = Outer::Empty;"),
+    );
+
+    for field in ["u8", "*mut u8", "u8"] {
+        editor.save(INNER, &format!("pub struct Inner(pub {field});"));
+        assert!(editor.compiles());
+    }
+}
+
+/// With no `core`, a sum compiles only where it isn't checked.
+const SUM: &str = "pub fn next(a: u8) -> u8 { a + 1 }";
+
+#[test]
+fn renaming_a_file_changes_its_dialect() {
+    let mut editor = Editor::new();
+    editor.save(ROOT, "mod inner;");
+    editor.save(INNER, SUM);
+    assert!(editor.compiles());
+
+    editor.rename(INNER, "src/inner.rs", SUM);
+    assert!(!editor.compiles());
+
+    editor.rename("src/inner.rs", INNER, SUM);
+    assert!(editor.compiles());
+
+    editor.save("src/inner.rs", "");
+    assert!(!editor.compiles());
+}
+
+#[test]
+fn a_renamed_file_is_checked_for_contracts() {
+    let (mut editor, text) = (Editor::new(), "#[total] pub fn f() {}");
+    editor.save(ROOT, "mod inner;");
+    editor.save("src/inner.rs", text);
+    assert!(!editor.compiles());
+
+    editor.rename("src/inner.rs", INNER, text);
+    assert!(editor.compiles());
+
+    editor.rename(INNER, "src/inner.rs", text);
+    assert!(!editor.compiles());
+}
+
+#[test]
+fn an_rt_file_inherits_no_dialect_through_an_rs_one() {
+    let (mut editor, middle) = (Editor::new(), "mod inline { mod leaf; }");
+    editor.save(ROOT, "#![dialect(Rust)] mod inner;");
+    editor.save(INNER, middle);
+    editor.save("src/inner/inline/leaf.rt", SUM);
+    assert!(!editor.compiles());
+
+    editor.rename(INNER, "src/inner.rs", middle);
+    assert!(editor.compiles());
+
+    editor.save(
+        "src/inner/inline/leaf.rt",
+        &format!("#![dialect(Rust)] {SUM}"),
+    );
+    assert!(!editor.compiles());
+}
+
+#[test]
+fn a_file_can_not_take_the_id_of_an_expansion() {
+    let mut editor = Editor::new();
+    editor.save(ROOT, "mod z3v3hkf8jAVGSi;");
+    editor.save("src/z3v3hkf8jAVGSi.rt", "");
+    assert!(editor.compiles());
+
+    editor.save(ROOT, "mod z3v3hkf8jAVGSi; fn f() { fn g() {} }");
+    assert!(!editor.compiles());
+}
+
+#[test]
+fn a_file_can_not_take_the_id_of_an_empty_expansion() {
+    let root = "macro_rules! nothing { () => {}; } nothing!(); pub mod znFaajdqEfbbebiBqoibxojsA;";
+    let mut files = Memory::new();
+    files.insert(ROOT, root.as_bytes().to_vec());
+    files.insert("src/znFaajdqEfbbebiBqoibxojsA.rt", Vec::new());
+
+    let (limits, search) = (CompilationConfig::default(), EffortConfig::default());
+    let mut session = Session::new(Mode::OneShot, "app", limits, search, Vec::new(), &[]);
+    let outcome = build(&mut session, &files);
+    assert!(matches!(&outcome, Err(errors) if errors.contains("IdCollision")));
+}
+
+#[test]
+fn a_static_can_not_take_the_id_of_a_crossing() {
+    let (mut editor, import) = (Editor::new(), r#"unsafe extern "C" { fn import(); }"#);
+    editor.save(ROOT, import);
+    assert!(editor.compiles());
+
+    editor.save(ROOT, &format!("{import} static zwnfDchUYL8Gn: u8 = 0;"));
+    assert!(!editor.compiles());
+}
+
+fn codegen_interface_of(text: &str, checks_bodies: bool) -> Vec<u8> {
+    let (pool, mut files) = (Pool::new(1), Memory::new());
+    files.insert(ROOT, text.as_bytes().to_vec());
+
+    let (limits, effort) = (CompilationConfig::default(), EffortConfig::default());
+    let mut session = Session::new(Mode::OneShot, "lib", limits, effort, Vec::new(), &[]);
+    assert!(session.load(&files, ROOT, &pool).is_ok());
+    if checks_bodies {
+        assert!(session.check(&pool).is_ok());
+    }
+    let unit = session.codegen_interface(&pool).expect("it compiles");
+    encoding::to_bytes(&*unit)
+}
+
+#[test]
+fn checked_bodies_leave_the_codegen_interface_as_it_is() {
+    let text = "pub struct A(pub u8); pub fn f(_a: &A, _b: &(u8, u16)) {}
+        fn g() {} pub const G: fn() = g;";
+    assert!(codegen_interface_of(text, true) == codegen_interface_of(text, false));
+}
+
+/// Each dependency has a private function of the given name in its codegen interface.
+fn with_private_functions(dependencies: &[(&str, &str)]) -> Session {
+    let (pool, mut interfaces, mut units) = (Pool::new(1), Vec::new(), Vec::new());
+    let (limits, effort) = (CompilationConfig::default(), EffortConfig::default());
+    for &(krate, name) in dependencies {
+        let mut session = Session::new(Mode::OneShot, krate, limits, effort, Vec::new(), &[]);
+        let text = format!("const fn {name}() {{}} pub const fn f() {{ {name}() }}");
+        assert!(accepts(&mut session, &text));
+        interfaces.push(session.interface(&pool).expect("it compiles"));
+        units.push(session.codegen_interface(&pool).expect("it compiles"));
+    }
+    Session::new(Mode::Incremental, "std", limits, effort, interfaces, &units)
+}
+
+fn accepts(session: &mut Session, text: &str) -> bool {
+    let mut files = Memory::new();
+    files.insert(ROOT, text.as_bytes().to_vec());
+    build(session, &files).is_ok()
+}
+
+#[test]
+fn a_private_function_of_a_dependency_keeps_its_id() {
+    let mut session = with_private_functions(&[("lib", "private"), ("other", "private")]);
+    assert!(accepts(&mut session, "fn f() {}"));
+    assert!(!accepts(&mut session, "fn z1iu0S1k55Vj8a() {}"));
+
+    let mut session = with_private_functions(&[("lib", "private"), ("other", "z2jswm5nMBM1Bk")]);
+    assert!(!accepts(&mut session, ""));
+}
+
+#[test]
+fn a_type_that_holds_itself_through_an_impl_becomes_send() {
+    let mut editor = Editor::new();
+    editor.save(
+        ROOT,
+        "pub mod inner; #[lang = \"send\"] pub unsafe trait Send {}
+         pub trait Has { type Out; } pub struct Holds<H: Has>(H::Out);
+         pub struct Source; impl Has for Source { type Out = &'static mut Outer; }
+         pub struct Outer(inner::Inner);
+         fn needs<T: Send>() {} fn user() { needs::<inner::Inner>() }",
+    );
+    for (field, is_send) in [("*const u8", false), ("u8", true), ("*const u8", false)] {
+        editor.save(
+            INNER,
+            &format!("pub struct Inner(crate::Holds<crate::Source>, {field});"),
+        );
+        assert_eq!(editor.compiles(), is_send);
+    }
+}
+
+#[test]
+fn a_body_decides_whether_its_result_is_send() {
+    let (mut editor, pool) = (Editor::new(), Pool::new(1));
+    let declared =
+        "pub mod inner; #[lang = \"send\"] pub unsafe trait Send {} pub trait Any {} impl<T> Any for T {}";
+    let user =
+        "fn needs<T: Send>(x: T) -> T { x } fn user(x: *const u8) -> impl Any { needs(inner::make(x)) }";
+    let mut interfaces = Vec::new();
+    for (result, is_send) in [("1u8", true), ("x", false), ("2u8", true)] {
+        editor.save(
+            INNER,
+            &format!("pub fn make(x: *const u8) -> impl crate::Any {{ {result} }}"),
+        );
+        editor.save(ROOT, &format!("{declared} {user}"));
+        assert_eq!(editor.compiles(), is_send);
+        interfaces.push(
+            editor
+                .session
+                .interface(&pool)
+                .ok()
+                .expect("the headers have no error"),
+        );
+    }
+    assert!(matches!(interfaces.as_slice(), [a, b, c] if !a.is_same(b) && a.is_same(c)));
+}
+
+#[test]
+fn a_caller_follows_the_real_type_of_what_it_calls() {
+    let mut editor = Editor::new();
+    let declared = "pub mod inner; pub trait Any {} impl<T> Any for T {}";
+    let users = "fn outer() -> impl Any { inner::make() } fn user() -> impl Any { outer() }";
+    editor.save(ROOT, &format!("{declared} {users}"));
+
+    let bodies = [
+        ("1u8", true),
+        ("Own(2)", true),
+        ("missing", false),
+        ("true", true),
+        ("crate::outer()", false),
+        ("1u8", true),
+    ];
+    for (body, compiles) in bodies {
+        let make = format!("pub fn make() -> impl crate::Any {{ {body} }}");
+        editor.save(INNER, &format!("struct Own(u16); {make}"));
+        assert_eq!(editor.compiles(), compiles);
+    }
+}
+
+#[test]
+fn a_caller_follows_the_real_type_of_an_impls_method() {
+    let mut editor = Editor::new();
+    let declared =
+        "pub mod inner; pub trait Any {} impl<T> Any for T {} pub trait Make { fn make(self) -> impl Any; }";
+    let users = "fn of<T: Make>(it: T) -> impl Any { it.make() } fn user() -> impl Any { of(1u8) }";
+    editor.save(ROOT, &format!("{declared} {users}"));
+
+    for body in ["self", "true"] {
+        let make = format!("fn make(self) -> impl crate::Any {{ {body} }}");
+        editor.save(INNER, &format!("impl crate::Make for u8 {{ {make} }}"));
+        assert!(editor.compiles());
+    }
+}
+
+#[test]
+fn a_length_follows_the_real_type_of_a_const_fn() {
+    let mut editor = Editor::new();
+    let declared =
+        "pub mod inner; pub trait Wide { const WIDTH: usize; } impl Wide for u8 { const WIDTH: usize = 1; } impl Wide for u16 { const WIDTH: usize = 2; }";
+    let users =
+        "const fn width<T: Wide>(_: fn() -> T) -> usize { T::WIDTH } pub struct Room([u8; width(inner::make)]);";
+    editor.save(ROOT, &format!("{declared} {users}"));
+
+    for (body, compiles) in [
+        ("1u8", true),
+        ("1u16", true),
+        ("true", false),
+        ("2u8", true),
+    ] {
+        let make = format!("pub const fn make() -> impl crate::Wide {{ {body} }}");
+        editor.save(INNER, &make);
+        assert_eq!(editor.compiles(), compiles);
+    }
+}
+
+#[test]
+fn a_test_comes_and_goes_with_its_second_name() {
+    let (limits, effort, pool) = (
+        CompilationConfig::default(),
+        EffortConfig::default(),
+        Pool::new(1),
+    );
+    let open = |mode| Session::with_tests(
+        Tests::Kept,
+        mode,
+        "std",
+        limits,
+        effort,
+        Vec::new(),
+        &[],
+    );
+    let mut session = open(Mode::Incremental);
+    let (test, plain) = ("#[test] fn t() {}", "fn t() {}");
+    for (root, inner) in [
+        ("", ""),
+        (test, ""),
+        ("", ""),
+        ("", test),
+        ("", plain),
+        ("", test),
+        ("struct S;", test),
+        (plain, test),
+        (test, test),
+        (test, "struct S;"),
+        ("", ""),
+    ] {
+        let (mut files, mut clean) = (Memory::new(), open(Mode::OneShot));
+        files.insert(ROOT, format!("mod inner; {root}").into_bytes());
+        files.insert(INNER, inner.as_bytes().to_vec());
+        assert_eq!(build(&mut session, &files), build(&mut clean, &files));
+
+        let interface = session.interface(&pool).expect("it compiles");
+        assert!(interface.is_same(&clean.interface(&pool).expect("it compiles")));
+    }
+}

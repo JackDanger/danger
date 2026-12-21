@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Showing that a call doesn't return, by a finite run after which nobody has to move.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleContractsTests.Support.Stalling use next_call
+from RattleContractsTests.Support.Turns use
+    Continuing, RunsOn, at_top, beginning, begins_there, both_true, is_done, is_fair_and_quiet,
+    is_stuck, one_earlier, stays_stuck, step_before
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleMachine.Fairness use mover
+from RattleMachine.Machine use
+    Starts, State, Step, Steps, first_step, halted, is_asleep, no_steps, pauses, running, schedules
+from RattleMachine.Proofs.Fairness use as_run
+from RattleMachine.Thread use Caller, Thread, at_node
+from RattleMachine.World use World
+from RattleMachineTests.Deadlock use Point, Turns, at_script, state_at
+from RattleMachineTests.Run use
+    ScriptThread, advance, by_cases, first_memory, live, thread_of, thread_present
+from RattleMachineTests.Script use no_scripts
+from RattleMemory.Memory use ThreadId
+from RattleSep.Conclusion use CallReturns, may_hang, thread_in
+from RattleTrees.Tree use op
+from RattleTriples.Outside use Outside
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub depth_of : Option Thread → ℕ
+depth_of (some (at_node _ callers)) = length callers
+depth_of none = 0
+
+mod _ (program : Program) (outside : Outside) (caller : ThreadId) where
+  abbrev pub is_below : (depth : ℕ) → State → Bool
+  is_below depth state = ltb depth (depth_of (thread_in state caller))
+
+  abbrev pub StaysBelow : (depth : ℕ) → State → Type 0
+  StaysBelow depth state =
+      (it : RunsOn program outside state) × ((k : ℕ)
+        → is_below depth ((as_run it.run).state k) ≡ true)
+
+  abbrev pub Checked : (depth : ℕ) → Point program → Type 0
+  Checked depth point = (ok : Bool) × (ok ≡ true → StaysBelow depth (state_at program point))
+
+  mod _ (depth : ℕ) where
+    pub at_rest : (point : Point program)
+        → (is_below depth (state_at program point) && is_stuck program outside point) ≡ true
+        → StaysBelow depth (state_at program point)
+    at_rest point ok =
+        let (below, stuck) =
+          both_true (is_below depth (state_at program point)) (is_stuck program outside point) ok in
+        let it = stays_stuck program outside point stuck in
+        (it.0, λ k. ap (is_below depth) (it.1 k) ∙ below)
+
+    pub below_before : (threads : List Thread) (w : World) (after : State)
+        → Step program (running threads w) after
+        → is_below depth (running threads w) ≡ true
+        → StaysBelow depth after
+        → StaysBelow depth (running threads w)
+    below_before threads w after step below it =
+        (one_earlier program outside threads w after step it.0,
+          elim [ zero ↦ below | suc k ↦ it.1 k ])
+
+    -- The thread runs until it sleeps or may hang.
+    abbrev pub until_at_rest :
+        (me fuel : ℕ) (afterwards : (point : Point program) → Checked depth point)
+        (point : Point program)
+        → Checked depth point
+    until_at_rest me (suc fuel) afterwards (live threads w) =
+        let here = λ (_ : Unit {0}). afterwards (live threads w) in
+        let by_thread : (found : Option ScriptThread)
+            → get_elem? threads me ≡ found
+            → Checked depth (live threads w) =
+          elim [
+            | none ↦ λ _. here tt
+            | some it ↦ λ present.
+                by_cases (is_asleep w me) (λ _. here tt)
+                  λ awake.
+                    by_cases (may_hang outside (at_script it)) (λ _. here tt)
+                      λ _. elim (advance program (no_scripts program) threads w me 0 it.0 it.1) [
+                        | some (next, proof) ↦
+                            let below = is_below depth (state_at program (live threads w)) in
+                            let rest = until_at_rest me fuel afterwards next in
+                            (below && rest.0,
+                              λ ok.
+                                let parts = both_true below rest.0 ok in
+                                below_before _ w _
+                                  (schedules _ w me (thread_of it)
+                                    (thread_present threads me it present) (awake tt) (proof tt))
+                                  parts.0 (rest.1 parts.1))
+                        | none ↦ here tt
+                      ]
+          ] in
+        by_thread (get_elem? threads me) refl
+    until_at_rest _ _ afterwards point = afterwards point
+
+    abbrev pub all_at_rest : Turns → (point : Point program) → Checked depth point
+    all_at_rest [] point =
+        (is_below depth (state_at program point) && is_stuck program outside point, at_rest point)
+    all_at_rest (turn ∷ rest) point = until_at_rest turn.0 turn.1 (all_at_rest rest) point
+
+  pub record Unreturned (i : Invocation) (state : State) : Type 0 where
+    pub it : RunsOn program outside state
+    pub since : ℕ
+    pub next : Caller
+    pub callers : List Caller
+    pub called : mover (it.run.step since) ≡ some (caller, at_node (op (inr i) next) callers)
+    pub stays : (k : ℕ) → since < k → is_below (length callers) ((as_run it.run).state k) ≡ true
+
+  pub calling :
+      (i : Invocation) (threads : List Thread) (w : World) (thread : Thread) (after : State)
+      (step : Step program (running threads w) after)
+      → mover step ≡ some (caller, thread)
+      → next_call thread ≡ some i
+      → StaysBelow (depth_of (some thread)) after
+      → Unreturned i (running threads w)
+  calling i threads w (at_node (op (inr j) next) callers) _ step moved is below =
+      let first =
+        subst
+          (λ state.
+            (it : Step program (running threads w) state) × (mover it
+              ≡ some (caller, at_node (op (inr i) next) callers)))
+          below.0.starts (step,
+            moved ∙ λ k.
+              some (caller, at_node (op (inr (some-injective j i is k)) next) callers)) in
+      record {
+        it = step_before program outside threads w below.0 first.0;
+        since = 0;
+        next = next;
+        callers = callers;
+        called = first.1;
+        stays = elim [ zero ↦ λ late. absurd omega | suc k ↦ λ _. below.1 k ];
+      }
+  calling i _ _ _ _ _ _ is _ = absurd (none-ne-some i is)
+
+  -- The call that `caller` makes next, if these turns leave everyone at rest with it unreturned.
+  abbrev pub stuck_call :
+      Turns
+      → (point : Point program)
+      → (found : Option Invocation) × ((i : Invocation)
+          → found ≡ some i
+          → Unreturned i (state_at program point))
+  stuck_call turns (live threads w) =
+      let Result =
+        (found : Option Invocation) × ((i : Invocation)
+          → found ≡ some i
+          → Unreturned i (state_at program (live threads w))) in
+      let nothing : Result = (none, λ i never. absurd (none-ne-some i never)) in
+      let by_thread : (found : Option ScriptThread) → get_elem? threads caller ≡ found → Result =
+        elim [
+          | none ↦ λ _. nothing
+          | some it ↦ λ present.
+              by_cases (is_asleep w caller) (λ _. nothing)
+                λ awake. elim (advance program (no_scripts program) threads w caller 0 it.0 it.1) [
+                  | some (next, proof) ↦
+                      let rest = all_at_rest (depth_of (some (thread_of it))) turns next in
+                      by_cases rest.0
+                        (λ ok. (next_call (at_script it),
+                          λ i is.
+                            calling i _ w (thread_of it) _
+                              (schedules _ w caller (thread_of it)
+                                (thread_present threads caller it present) (awake tt) (proof tt))
+                              refl (ap next_call (sym (at_top it)) ∙ is) (rest.1 (ok tt))))
+                        λ _. nothing
+                  | none ↦ nothing
+                ]
+        ] in
+      by_thread (get_elem? threads caller) refl
+  stuck_call _ _ = (none, λ i never. absurd (none-ne-some i never))
+
+  mod _ (i : Invocation) where
+    still_unreturned : {a b : State} → Steps program a b → Unreturned i b → Unreturned i a
+    still_unreturned (no_steps _) it = it
+    still_unreturned (first_step {a = halted _ _} (pauses _) rest) it = still_unreturned rest it
+    still_unreturned (first_step {a = running threads w} step rest) it =
+        let later = still_unreturned rest it in
+        record {
+          it = one_earlier program outside threads w _ step later.it;
+          since = suc later.since;
+          next = later.next;
+          callers = later.callers;
+          called = later.called;
+          stays = elim [ zero ↦ λ late. absurd omega | suc k ↦ λ late. later.stays k omega ];
+        }
+
+    refutes : {state : State} → Unreturned i state → ¬ (CallReturns program outside i state)
+    refutes u returns =
+        returns (is_fair_and_quiet program outside u.it) caller u.since u.next u.callers u.called
+          λ k v late back.
+            let below =
+              sym (ap (λ found. ltb (length u.callers) (depth_of found)) back) ∙ u.stays k late in
+            grind only below
+
+  mod _ (main : Invocation) (before : Continuing program) (after : Turns) where
+    abbrev pub finds_stuck_call : Option Invocation
+    finds_stuck_call =
+        cond (is_done (first_memory program (no_scripts program)))
+          (stuck_call after (before (beginning program main)).0).0 none
+
+    pub stays_inside : (i : Invocation)
+        → finds_stuck_call ≡ some i
+        → ¬ (
+            (initial : State) → Starts program main initial → CallReturns program outside i initial)
+    stays_inside i found returns =
+        let later = before (beginning program main) in
+        let it = stuck_call after later.0 in
+        by_cases (is_done (first_memory program (no_scripts program)))
+          (λ loads.
+            refutes i
+              (still_unreturned i (later.1 tt)
+                (it.1 i (ap (λ b. cond b it.0 none) (sym (loads tt)) ∙ found)))
+              (returns _ (begins_there program main (loads tt))))
+          λ fails. none-ne-some i (ap (λ b. cond b it.0 none) (sym (fails tt)) ∙ found)

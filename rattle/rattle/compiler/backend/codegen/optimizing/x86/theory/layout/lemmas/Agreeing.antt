@@ -1,0 +1,290 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What keeps the processor in agreement with Low's registers.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wide_low.specs.Meaning use above, get, holds_bits, put, put_both, receive, receive_all
+from Rattle.wide_low.types use Loc
+from Rattle.wide_run.specs.Places use Where, gpr, stack, vec
+from Rattle.wide_run.specs.Processor use sp
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use Regs
+from Rattle.x64.specs.State use Core
+from Rattle.x64_layout_theory.specs.Agrees use Agrees, Apart, Continues, Layout, upper
+from Rattle.x64_layout_theory.specs.Laid use Each, Travels
+from RattleLemmas.Memory use load_bytes, update
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLemmas.Proofs.Tests use eq_of_Passes-eqb, le_of_Passes-not-ltb, lt_of_Passes-ltb
+from native.Bits use two-pow-pos
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub below_or : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+below_or a b = by (ltb a b) refl
+  where
+    by : (t : Bool) → ltb a b ≡ t → (a < b) ⊎ (b ≤ a)
+    by true e = inl (lt_of_Passes-ltb a b (rw e tt))
+    by false e = inr (le_of_Passes-not-ltb a b (rw e tt))
+
+pub keep_update : (f : ℕ → ℕ) (r v q : ℕ) → (q ≡ r → v ≡ f q) → update f r v q ≡ f q
+unfolding update
+keep_update f r v q h = by (eqb q r) refl
+  where
+    by : (t : Bool) → eqb q r ≡ t → cond t v (f q) ≡ f q
+    by true e = h (eq_of_Passes-eqb q r (rw e tt))
+    by false e = refl
+
+-- ---- the size of a vector cell
+pub span_big : {F : Layout} → Apart F → 16 ≤ F.span
+span_big a = elim a.span [ inl e ↦ omega | inr e ↦ omega ]
+
+-- the kth cell ends where the next begins, and the last within all of them
+pub cell_ends : {F : Layout} → Apart F → (k j : ℕ) → k < j → F.span * k + F.span ≤ F.span * j
+cell_ends a k j h = elim a.span [ inl e ↦ rw e omega | inr e ↦ rw e omega ]
+
+pub update_uppers : (F : Layout) (f f' : ℕ → ℕ) (r v v' q : ℕ)
+    → upper F v ≡ upper F v'
+    → upper F (f q) ≡ upper F (f' q)
+    → upper F (update f r v q) ≡ upper F (update f' r v' q)
+unfolding update
+update_uppers F f f' r v v' q e d = by (eqb q r)
+  where
+    by : (t : Bool) → upper F (cond t v (f q)) ≡ upper F (cond t v' (f' q))
+    by true = e
+    by false = d
+
+-- ρ' says what ρ says of every place of the frame
+pub record Like (F : Layout) (ρ ρ' : Regs) : Type 0 where
+  pub gprs : (r : ℕ) → r < 32 + F.ncells → ρ'.gpr r ≡ ρ.gpr r
+  pub xmms : (x : ℕ) → x < 32 + F.nvectors → ρ'.vec x ≡ ρ.vec x
+  pub highs : (x : ℕ) → x < 32 + F.nvectors → upper F (ρ'.high x) ≡ upper F (ρ.high x)
+  pub flags : ρ'.flags ≡ ρ.flags
+  pub masks : ρ'.mask ≡ ρ.mask
+  pub ins : (k : ℕ) → k < F.incoming → ρ'.ins k ≡ ρ.ins k
+  pub outs : (k : ℕ) → k < F.outgoing → ρ'.outs k ≡ ρ.outs k
+
+mod _ {F : Layout} {ρ : Regs} {m : Mem} {c : Core} (a : Agrees F ρ m c) where
+  pub Agrees-Like : {ρ' : Regs} → Like F ρ ρ' → Agrees F ρ' m c
+  Agrees-Like l = record {
+    fits = a.fits;
+    gprs = λ r h. a.gprs r h ∙ sym (l.gprs r omega);
+    xmms = λ x h. a.xmms x h ∙ sym (l.xmms x omega);
+    highs = λ x h. a.highs x h ∙ sym (l.highs x omega);
+    flags = a.flags ∙ sym l.flags;
+    masks = a.masks ∙ sym l.masks;
+    cells = λ k h. l.gprs (32 + k) omega ∙ a.cells k h;
+    vectors = λ k h. l.xmms (32 + k) omega ∙ a.vectors k h;
+    uppers = λ k h. l.highs (32 + k) omega ∙ a.uppers k h;
+    ins = λ k h. l.ins k h ∙ a.ins k h;
+    outs = λ k h. l.outs k h ∙ a.outs k h;
+    usable = a.usable;
+    held = a.held;
+    rom = a.rom;
+    frame = a.frame;
+    hidden = a.hidden;
+    high = a.high;
+  }
+
+  pub gpr-lt : (r : ℕ) → r < 32 + F.ncells → ρ.gpr r < 2 ^ 64
+  gpr-lt r h = elim (below_or r 32) [
+    | inl l ↦ rw (← a.gprs r l) (a.fits.0 r)
+    | inr l ↦
+        let back : 32 + (r - 32) ≡ r = omega in
+        rw (← back, a.cells (r - 32) omega) (load_bytes-lt c.mem a.fits.2 8 _)
+  ]
+
+  pub xmm_lt : (x : ℕ) → x < 32 + F.nvectors → ρ.vec x < 2 ^ 128
+  xmm_lt x h = elim (below_or x 32) [
+    | inl l ↦ rw (← a.xmms x l) (a.fits.1 x)
+    | inr l ↦
+        let back : 32 + (x - 32) ≡ x = omega in
+        rw (← back, a.vectors (x - 32) omega) (load_bytes-lt c.mem a.fits.2 16 _)
+  ]
+
+  -- the numbers that a place may take and stay in agreement
+  pub havoced : (d : Loc) → (v u : ℕ) × (v < 2 ^ holds_bits d) × Like F ρ (put_both ρ d v u)
+  havoced (Loc.Gpr r) = (ρ.gpr r.n % 2 ^ 64, 0, omega,
+      record {
+        gprs = λ q h. keep_update ρ.gpr r.n _ q λ e. rw (← e) (mod-eq_of_lt (gpr-lt q h));
+        xmms = λ x h. refl;
+        highs = λ x h. refl;
+        flags = refl;
+        masks = refl;
+        ins = λ k h. refl;
+        outs = λ k h. refl;
+      })
+  havoced (Loc.Xmm x) = (ρ.vec x.n % 2 ^ 128, ρ.high x.n, mod-lt _ (two-pow-pos 128),
+      record {
+        gprs = λ q h. refl;
+        xmms = λ q h. keep_update ρ.vec x.n _ q λ e. rw (← e) (mod-eq_of_lt (xmm_lt q h));
+        highs = λ q h. ap (upper F) (keep_update ρ.high x.n _ q λ e. ap ρ.high (sym e));
+        flags = refl;
+        masks = refl;
+        ins = λ k h. refl;
+        outs = λ k h. refl;
+      })
+  havoced (Loc.In n) = (ρ.ins n % 2 ^ 64, 0, omega,
+      record {
+        gprs = λ q h. refl;
+        xmms = λ q h. refl;
+        highs = λ x h. refl;
+        flags = refl;
+        masks = refl;
+        ins = λ k h.
+            keep_update ρ.ins n _ k
+              λ e. rw (← e, a.ins k h) (mod-eq_of_lt (load_bytes-lt c.mem a.fits.2 8 _));
+        outs = λ k h. refl;
+      })
+  havoced (Loc.Out n) = (ρ.outs n % 2 ^ 64, 0, omega,
+      record {
+        gprs = λ q h. refl;
+        xmms = λ q h. refl;
+        highs = λ x h. refl;
+        flags = refl;
+        masks = refl;
+        ins = λ k h. refl;
+        outs = λ k h.
+            keep_update ρ.outs n _ k
+              λ e. rw (← e, a.outs k h) (mod-eq_of_lt (load_bytes-lt c.mem a.fits.2 8 _));
+      })
+
+pub continues_like : {F : Layout} {ρ ρ' : Regs} {m : Mem} {c c' : Core}
+    → Continues F ρ m c c'
+    → Like F ρ ρ'
+    → Continues F ρ' m c c'
+continues_like n l = record {
+  agrees = Agrees-Like n.agrees l;
+  rsp = n.rsp;
+  outside = n.outside;
+  back = n.back;
+}
+
+-- where a vector cell is 16 bytes, the frame says nothing of the bits above a vector register's 128
+pub any_above : (F : Layout) (ρ : Regs) (d : Loc) (v u : ℕ)
+    → F.span ≡ 16
+    → Like F (put ρ d v) (put_both ρ d v u)
+any_above F ρ (Loc.Gpr r) v u six = record {
+  gprs = λ q h. refl;
+  xmms = λ q h. refl;
+  highs = λ q h. refl;
+  flags = refl;
+  masks = refl;
+  ins = λ k h. refl;
+  outs = λ k h. refl;
+}
+any_above F ρ (Loc.Xmm x) v u six = record {
+  gprs = λ q h. refl;
+  xmms = λ q h. refl;
+  highs = λ q h. rw six omega;
+  flags = refl;
+  masks = refl;
+  ins = λ k h. refl;
+  outs = λ k h. refl;
+}
+any_above F ρ (Loc.In n) v u six = record {
+  gprs = λ q h. refl;
+  xmms = λ q h. refl;
+  highs = λ q h. refl;
+  flags = refl;
+  masks = refl;
+  ins = λ k h. refl;
+  outs = λ k h. refl;
+}
+any_above F ρ (Loc.Out n) v u six = record {
+  gprs = λ q h. refl;
+  xmms = λ q h. refl;
+  highs = λ q h. refl;
+  flags = refl;
+  masks = refl;
+  ins = λ k h. refl;
+  outs = λ k h. refl;
+}
+
+-- a place takes what it holds
+pub put_self : (F : Layout) (ρ : Regs) (d : Loc) → Like F ρ (put_both ρ d (get ρ d) (above ρ d))
+put_self F ρ (Loc.Gpr r) = record {
+  gprs = λ q h. keep_update ρ.gpr r.n _ q λ e. ap ρ.gpr (sym e);
+  xmms = λ x h. refl;
+  highs = λ x h. refl;
+  flags = refl;
+  masks = refl;
+  ins = λ k h. refl;
+  outs = λ k h. refl;
+}
+put_self F ρ (Loc.Xmm x) = record {
+  gprs = λ q h. refl;
+  xmms = λ q h. keep_update ρ.vec x.n _ q λ e. ap ρ.vec (sym e);
+  highs = λ q h. ap (upper F) (keep_update ρ.high x.n _ q λ e. ap ρ.high (sym e));
+  flags = refl;
+  masks = refl;
+  ins = λ k h. refl;
+  outs = λ k h. refl;
+}
+put_self F ρ (Loc.In n) = record {
+  gprs = λ q h. refl;
+  xmms = λ q h. refl;
+  highs = λ x h. refl;
+  flags = refl;
+  masks = refl;
+  ins = λ k h. keep_update ρ.ins n _ k λ e. ap ρ.ins (sym e);
+  outs = λ k h. refl;
+}
+put_self F ρ (Loc.Out n) = record {
+  gprs = λ q h. refl;
+  xmms = λ q h. refl;
+  highs = λ x h. refl;
+  flags = refl;
+  masks = refl;
+  ins = λ k h. refl;
+  outs = λ k h. keep_update ρ.outs n _ k λ e. ap ρ.outs (sym e);
+}
+
+-- ---- words that arrive where the processor has them
+-- the word at a place, as the function that receives it has it
+abbrev pub word_of : Layout → Core → Where → ℕ
+word_of F c (gpr r) = c.gpr r
+word_of F c (vec x) = c.vec x % 2 ^ 64
+word_of F c (stack k) = load_bytes c.mem 8 (sp c + F.top + 8 + 8 * k)
+
+received : {F : Layout} {ρ : Regs} {m : Mem} {c : Core} (p : Where)
+    → Agrees F ρ m c
+    → Travels F.incoming p
+    → Like F ρ (receive ρ p (word_of F c p))
+received {F} {ρ} {m} {c} (gpr r) a t = record {
+  gprs = λ q h. keep_update ρ.gpr r _ q λ e. rw e (a.gprs r t.0);
+  xmms = λ x h. refl;
+  highs = λ x h. refl;
+  flags = refl;
+  masks = refl;
+  ins = λ k h. refl;
+  outs = λ k h. refl;
+}
+received {F} {ρ} {m} {c} (vec x) a t = record {
+  gprs = λ q h. refl;
+  xmms = λ q h. keep_update ρ.vec x _ q λ e. rw (e, ← a.xmms x t) omega;
+  highs = λ q h. ap (upper F) (keep_update ρ.high x _ q λ e. ap ρ.high (sym e));
+  flags = refl;
+  masks = refl;
+  ins = λ k h. refl;
+  outs = λ k h. refl;
+}
+received {F} {ρ} {m} {c} (stack n) a t = record {
+  gprs = λ q h. refl;
+  xmms = λ q h. refl;
+  highs = λ x h. refl;
+  flags = refl;
+  masks = refl;
+  ins = λ k h. keep_update ρ.ins n _ k λ e. rw e (sym (a.ins n t));
+  outs = λ k h. refl;
+}
+
+pub receive_all_lem : {F : Layout} {m : Mem} {c : Core} (ps : List Where) (ρ : Regs)
+    → Agrees F ρ m c
+    → Each (Travels F.incoming) ps
+    → Agrees F (receive_all ρ ps (map (word_of F c) ps)) m c
+receive_all_lem [] ρ a t = a
+receive_all_lem (p ∷ ps) ρ a t = receive_all_lem ps _ (Agrees-Like a (received p a t.0)) t.1

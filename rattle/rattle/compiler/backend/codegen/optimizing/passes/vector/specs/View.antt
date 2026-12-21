@@ -1,0 +1,247 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A block that is a loop, as the rows of the theory.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use graph
+from Rattle.mid.specs.Grown use Sized, block_row
+from Rattle.mid.specs.Meaning use Regs, operand, test
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.specs.Shape use Shaped
+from Rattle.mid.types use
+    BinOp, Cond, Func, Inst, LaneOp, Operand, Reg-Type as Reg, Term, Test-Type as Test
+from Rattle.simplify_theory.specs.Uses use All, OfReg, inputs, of_test, output
+from Rattle.vector.types use turn-Turn as Turn
+from Rattle.vector_theory.specs.Stepping use From
+from Rattle.vector_theory.specs.Turns use
+    Loop, Orderly, Row, Unwritten, carries, gives, inst_of, loads, skips, stores, turn
+from RattleLemmas.Widths use Width as W
+from native.Bool use eqb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub is_w32 : Width → Bool
+is_w32 Width.W8 = false
+is_w32 Width.W16 = false
+is_w32 Width.W32 = true
+is_w32 Width.W64 = false
+
+abbrev pub each_taken : BinOp → Width → Bool
+each_taken BinOp.Add w = false
+each_taken BinOp.Sub w = false
+each_taken BinOp.Mul w = false
+each_taken BinOp.MulHigh w = false
+each_taken BinOp.And w = is_w32 w
+each_taken BinOp.Or w = false
+each_taken BinOp.Xor w = is_w32 w
+each_taken BinOp.Shl w = false
+each_taken BinOp.Shr w = false
+each_taken BinOp.Sar w = false
+each_taken BinOp.Rol w = false
+each_taken BinOp.Deposit w = false
+each_taken BinOp.Extract w = false
+each_taken BinOp.MulHighSigned w = false
+each_taken BinOp.ClmulLow w = false
+each_taken BinOp.ClmulHigh w = false
+
+-- what takes_line says
+abbrev pub line_taken : LaneOp → Width → Bool
+line_taken (LaneOp.Each o) w = each_taken o w
+line_taken (LaneOp.Test c) w = false
+line_taken (LaneOp.Float o) w = is_w32 w
+line_taken (LaneOp.FloatTest c) w = false
+line_taken (LaneOp.Vector o) w = false
+line_taken (LaneOp.Pick low high) w = false
+line_taken (LaneOp.ShiftAnd left n) w = false
+line_taken (LaneOp.Choose c) w = false
+line_taken (LaneOp.Lookup high) w = false
+line_taken (LaneOp.Slide n) w = false
+line_taken (LaneOp.FloatChoose g) w = false
+line_taken (LaneOp.Lowest o) w = false
+
+-- what written says
+abbrev pub written_by : Inst → Option Reg
+written_by (Inst.Move d a) = Option.some d
+written_by (Inst.Bin op s d a b) = Option.some d
+written_by (Inst.Div op s d a b) = Option.some d
+written_by (Inst.Un op s d a) = Option.some d
+written_by (Inst.Zext w d a) = Option.some d
+written_by (Inst.Sext w s d a) = Option.some d
+written_by (Inst.AssumeFits w d a) = Option.some d
+written_by (Inst.AssumeIs d a w) = Option.some d
+written_by (Inst.Set t d) = Option.some d
+written_by (Inst.Select t d a b) = Option.some d
+written_by (Inst.Lea d a) = Option.some d
+written_by (Inst.Load w d a) = Option.some d
+written_by (Inst.FloatBin op f d a b) = Option.some d
+written_by (Inst.FloatNeg f d a) = Option.some d
+written_by (Inst.IntToFloat f s d a) = Option.some d
+written_by Inst.Nop = Option.none
+written_by (Inst.Store w a v) = Option.none
+written_by (Inst.Copy d a n apart) = Option.none
+written_by (Inst.Bulk d a n most) = Option.none
+written_by (Inst.Lanes op w d a b) = Option.some d
+written_by (Inst.Address d w) = Option.some d
+written_by (Inst.FloatToInt f s d a) = Option.some d
+written_by (Inst.Three f d a s c₃) = Option.some d
+written_by (Inst.Block f hi d a s c₃) = Option.some d
+written_by (Inst.FloatToFloat f d a) = Option.some d
+written_by (Inst.Call g args results) = Option.none
+written_by (Inst.Havoc d) = Option.none
+
+abbrev pub sets : Option Reg → ℕ → Bool
+sets Option.none r = false
+sets (Option.some d) r = eqb d.id r
+
+-- The row that an instruction is, where later says which registers the rows after it write. An
+-- instruction that no turn has is skipped.
+abbrev pub as_row : (ℕ → Bool) → Inst → Row
+as_row later Inst.Nop = skips
+as_row later (Inst.Move d (Operand.Reg p)) =
+    cond (later p.id) (carries d p) (gives d (Inst.Move d (Operand.Reg p)))
+as_row later (Inst.Move d (Operand.Imm n)) = gives d (Inst.Move d (Operand.Imm n))
+as_row later (Inst.Load w d a) = loads w d a
+as_row later (Inst.Store w a v) = stores w a v
+as_row later (Inst.Bin op s d a b) = gives d (Inst.Bin op s d a b)
+as_row later (Inst.Div op s d a b) = gives d (Inst.Div op s d a b)
+as_row later (Inst.Un op s d a) = gives d (Inst.Un op s d a)
+as_row later (Inst.Zext w d a) = gives d (Inst.Zext w d a)
+as_row later (Inst.Sext w s d a) = gives d (Inst.Sext w s d a)
+as_row later (Inst.AssumeFits w d a) = gives d (Inst.AssumeFits w d a)
+as_row later (Inst.AssumeIs d a w) = gives d (Inst.AssumeIs d a w)
+as_row later (Inst.Set t d) = gives d (Inst.Set t d)
+as_row later (Inst.Select t d a b) = gives d (Inst.Select t d a b)
+as_row later (Inst.Lea d a) = gives d (Inst.Lea d a)
+as_row later (Inst.FloatBin op f d a b) = gives d (Inst.FloatBin op f d a b)
+as_row later (Inst.FloatNeg f d a) = gives d (Inst.FloatNeg f d a)
+as_row later (Inst.IntToFloat f s d a) = gives d (Inst.IntToFloat f s d a)
+as_row later (Inst.Copy d a n apart) = skips
+as_row later (Inst.Bulk d a n most) = skips
+as_row later (Inst.Lanes op w d a b) = gives d (Inst.Lanes op w d a b)
+as_row later (Inst.Address d w) = gives d (Inst.Address d w)
+as_row later (Inst.FloatToInt f s d a) = gives d (Inst.FloatToInt f s d a)
+as_row later (Inst.Three f d a s c₃) = gives d (Inst.Three f d a s c₃)
+as_row later (Inst.Block f hi d a s c₃) = gives d (Inst.Block f hi d a s c₃)
+as_row later (Inst.FloatToFloat f d a) = gives d (Inst.FloatToFloat f d a)
+as_row later (Inst.Call g args results) = skips
+as_row later (Inst.Havoc d) = skips
+
+abbrev pub carried_of : Row → Option Reg
+carried_of skips = Option.none
+carried_of (gives d i) = Option.none
+carried_of (carries d p) = Option.some p
+carried_of (loads w d a) = Option.none
+carried_of (stores w a v) = Option.none
+
+-- g i up to g (i + n - 1)
+abbrev pub list_from : (ℕ → Row) → ℕ → ℕ → List Row
+list_from g i zero = []
+list_from g i (suc n) = g i ∷ list_from g (suc i) n
+
+abbrev pub any_from : (ℕ → Bool) → ℕ → ℕ → Bool
+any_from p i zero = false
+any_from p i (suc n) = p i || any_from p (suc i) n
+
+abbrev pub test_of : Term → Test
+test_of (Term.Branch t a b) = t
+test_of (Term.Jump l) = Test.Int Cond.Ne Width.W64 (Operand.Imm 0) (Operand.Imm 0)
+test_of (Term.Switch r cases o) = Test.Int Cond.Ne Width.W64 (Operand.Imm 0) (Operand.Imm 0)
+test_of (Term.Return vs) = Test.Int Cond.Ne Width.W64 (Operand.Imm 0) (Operand.Imm 0)
+test_of Term.Stuck = Test.Int Cond.Ne Width.W64 (Operand.Imm 0) (Operand.Imm 0)
+
+-- what swapped says
+abbrev pub Turned : Cond → Cond → Type 0
+Turned c c' = (w : W) (a b : ℕ) → compare c' w a b ≡ compare c w b a
+
+mod _ (f : Func) (t : Turn) where
+  abbrev pub len_of : ℕ
+  len_of = t.insts.len
+
+  abbrev pub row_at : ℕ → Inst
+  row_at i = get_or f.insts (t.insts.first + i) Inst.Nop
+
+  -- the row writes the register
+  abbrev pub writes_at : ℕ → ℕ → Bool
+  writes_at r i = sets (written_by (row_at i)) r
+
+  -- a row after the i-th writes the register
+  abbrev pub writes_after : ℕ → ℕ → Bool
+  writes_after i r = any_from (writes_at r) (suc i) (len_of - suc i)
+
+  abbrev pub row_of : ℕ → Row
+  row_of i = as_row (writes_after i) (row_at i)
+
+  abbrev pub rows_of : List Row
+  rows_of = list_from row_of 0 len_of
+
+  abbrev pub loop_of : Loop
+  loop_of = record {
+    head = t.head.id;
+    exit = t.exit.id;
+    rows = rows_of;
+    again = test_of (block_row f t.head.id).term;
+  }
+
+  -- the rows of the turn lie in the table
+  abbrev pub InTable : Type 0
+  InTable = Sized f × (t.insts.first + len_of ≤ f.ninsts) × (len_of ≤ 512)
+
+  -- no row from the one given on writes r
+  abbrev pub Free : ℕ → ℕ → Type 0
+  Free from r = (v : ℕ) → from ≤ v → v < len_of → writes_at r v ≡ false
+
+  abbrev pub WriterFrom : Reg → ℕ → Option ℕ → Type 0
+  WriterFrom r from Option.none = Free from r.id
+  WriterFrom r from (Option.some u) = (from ≤ u) × (u < len_of) × (writes_at r.id u ≡ true)
+
+  abbrev pub Writer : Reg → Option ℕ → Type 0
+  Writer r Option.none = Unwritten rows_of r.id
+  Writer r (Option.some u) =
+      (u < len_of)
+      × (written_by (row_at u) ≡ Option.some r)
+      × (output (inst_of (row_of u)) ≡ some r.id)
+
+  -- at the end of each turn the two operands hold the same
+  abbrev pub Alike : Operand → Operand → Type 0
+  Alike a b = From loop_of len_of λ area F j. operand (F (suc j)) a ≡ operand (F (suc j)) b
+
+  -- the row is one that a turn has, and no later row writes what it writes
+  abbrev pub Alone : ℕ → Option Reg → Type 0
+  Alone v Option.none = inst_of (row_of v) ≡ row_at v
+  Alone v (Option.some d) = Free (suc v) d.id
+
+  -- it takes a register from the turn before, or what it reads is written before it
+  abbrev pub Feeds : ℕ → Option Reg → Type 0
+  Feeds v Option.none = All (OfReg (Free v)) (inputs (row_at v))
+  Feeds v (Option.some p) = Unit {0}
+
+  abbrev pub InPlace : ℕ → Type 0
+  InPlace v = Alone v (written_by (row_at v)) × Feeds v (carried_of (row_of v))
+
+  -- what find says of a turn
+  pub record Found : Type 0 where
+    pub table : InTable
+    pub shaped : Shaped f
+    pub head : t.head.id < f.nblocks
+    pub exit : t.exit.id < f.nblocks
+    pub leaves : t.exit.id ≢ t.head.id
+    pub insts : t.insts ≡ (block_row f t.head.id).insts
+    pub places : (v : ℕ) → v < len_of → InPlace v
+    pub here : get_elem? (graph f).blocks t.head.id ≡ some (turn loop_of)
+    pub orderly : Orderly [] rows_of
+    pub again :
+        (ρ : Regs) → test ρ loop_of.again ≡ test ρ (Test.Int t.cond t.w (Operand.Reg t.count) t.end)
+    pub asks :
+        (of_test loop_of.again [] ≡ Operand.Reg t.count ∷ t.end ∷ [])
+        ⊎ (of_test loop_of.again [] ≡ t.end ∷ Operand.Reg t.count ∷ [])
+
+abbrev pub Finds : Func → Label → Option Turn → Type 0
+Finds f head Option.none = Unit {0}
+Finds f head (Option.some t) = (t.head ≡ head) × Found f t

@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the steps of a sort do. No method of a slice names these.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice use HasAt, Swaps
+from Rattle.core.specs.Sequences.Sort use IsAmong
+from Rattle.core.specs.Traits.Calls use Reaches
+from Rattle.core.specs.Traits.Cmp use IsAtMost, IsTotalOrder, Less, Ordering
+from Rattle.core.specs.Unsafe.Slot use IsOutside, contents, filled
+from RattleOwnership.References use MutValue, RefValue
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, false, true
+pub from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub IsEnough : (len spare : ℕ) → Type 0
+IsEnough len spare = 20 < len → len / 2 ≤ spare
+
+mod _ {A : Type 0} where
+  -- ---- Comparing
+
+  -- Every answer agrees with this, so what holds for it holds whatever a comparison does.
+  abbrev pub always_less : A → A → Ordering
+  always_less _ _ = Less
+
+  abbrev pub Answers : (cmp : A → A → Ordering) (x y : A) (is_less : Bool) → Type 0
+  Answers cmp x y true = cmp x y ≡ Less
+  Answers cmp x y false = IsAtMost cmp y x
+
+  abbrev pub Follows {𝓁} : (GoesBy : (A → A → Ordering) → Type 𝓁) → (A → A → Ordering) → Type 𝓁
+  Follows GoesBy cmp = (IsTotalOrder cmp × GoesBy cmp) ⊎ ((x y : A) → cmp x y ≡ Less)
+
+  -- `P` holds for any order that the comparison followed, and it still follows that order.
+  abbrev pub Since {𝓁} :
+      {O : Type 0} (goes_by : O → (A → A → Ordering) → Type 𝓁) (before now : O)
+      (P : (A → A → Ordering) → Type 0)
+      → Type 𝓁
+  Since goes_by before now P =
+      (cmp : A → A → Ordering) → Follows (goes_by before) cmp → Follows (goes_by now) cmp × P cmp
+
+  abbrev pub Under {𝓁} :
+      {O : Type 0} (goes_by : O → (A → A → Ordering) → Type 𝓁) (order : MutValue O)
+      (P : (A → A → Ordering) → Type 0)
+      → Type 𝓁
+  Under goes_by order P = Since goes_by order.old order.new P
+
+  -- ---- Lists
+
+  abbrev pub Each : (A → Type 0) → List A → Type 0
+  Each _ [] = Unit {0}
+  Each P (x ∷ rest) = P x × Each P rest
+
+  abbrev pub beside : Option (RefValue A) → List A → List A
+  beside none list = list
+  beside (some first) list = first.now ∷ list
+
+  abbrev pub EachPair : (A → A → Type 0) → List A → Type 0
+  EachPair _ [] = Unit {0}
+  EachPair R (x ∷ rest) = Each (R x) rest × EachPair R rest
+
+  abbrev pub Rises : (cmp : A → A → Ordering) → List A → Type 0
+  Rises cmp list = EachPair (IsAtMost cmp) list
+
+  -- An item passes only greater ones, so this is stable. By `always_less`, it is any permutation.
+  pub data Reorders (cmp : A → A → Ordering) : List A → List A → Type 0 where
+    stays : (list : List A) → Reorders cmp list list
+    behind : (x : A) (old new : List A) → Reorders cmp old new → Reorders cmp (x ∷ old) (x ∷ new)
+    passes : (x y : A) (rest : List A) → cmp y x ≡ Less → Reorders cmp (x ∷ y ∷ rest) (y ∷ x ∷ rest)
+    in_turn : (a b c : List A) → Reorders cmp a b → Reorders cmp b c → Reorders cmp a c
+
+  abbrev pub Arranges : (moves cmp : A → A → Ordering) (old new : List A) → Type 0
+  Arranges moves cmp old new = Reorders moves old new × Rises cmp new
+
+  abbrev pub IsFilled : List (Option A) → Type 0
+  IsFilled slots = slots ≡ filled (contents slots)
+
+  abbrev pub ChangesOnly : (old new : List A) (start count : ℕ) → Type 0
+  ChangesOnly old new start count =
+      (i : ℕ) → IsOutside i start count → get_elem? new i ≡ get_elem? old i
+
+  -- ---- The steps
+
+  abbrev pub SwapsValues : (old new : List (Option A)) (one other : ℕ) → Type 0
+  SwapsValues old new = Swaps (record { old = contents old; new = contents new })
+
+  abbrev pub Inserts : (old new : List A) (cmp : A → A → Ordering) → Type 0
+  Inserts old new cmp = Rises cmp (take (length old - 1) old) → Arranges cmp cmp old new
+
+  abbrev pub Merges : (old new : List A) (middle : ℕ) (cmp : A → A → Ordering) → Type 0
+  Merges old new middle cmp =
+      Rises cmp (take middle old) × Rises cmp (drop middle old) → Arranges cmp cmp old new
+
+  pub record IsCutAt (cmp : A → A → Ordering) (list : List A) (middle : ℕ) : Type 0 where
+    pub front : List A
+    pub pivot : A
+    pub back : List A
+    pub is_list : list ≡ front ++ pivot ∷ back
+    pub is_middle : length front ≡ middle
+    pub lesser : Each (λ x. IsAtMost cmp x pivot) front
+    pub greater : Each (IsAtMost cmp pivot) back
+
+  abbrev pub Partitions : (moves cmp : A → A → Ordering) (old new : List A) (middle : ℕ) → Type 0
+  Partitions moves cmp old new middle = Reorders moves old new × IsCutAt cmp new middle
+
+  -- Of the first `index` items, the first `lesser` may go before the pivot, and the others after it.
+  abbrev pub IsSplitting :
+      (old list : List A) (pivot : A) (lesser index : ℕ) (cmp : A → A → Ordering) → Type 0
+  IsSplitting old list pivot lesser index cmp =
+      Reorders always_less old list
+      × ((i : ℕ) (x : A) → HasAt list i x → i < lesser → IsAtMost cmp x pivot)
+      × ((i : ℕ) (x : A) → HasAt list i x → lesser ≤ i → i < index → IsAtMost cmp pivot x)
+
+  abbrev pub IsHeapFrom : (cmp : A → A → Ordering) → List A → (start : ℕ) → Type 0
+  IsHeapFrom cmp list start =
+      (child : ℕ) (x y : A)
+      → 0 < child
+      → start ≤ (child - 1) / 2
+      → HasAt list child x
+      → HasAt list ((child - 1) / 2) y
+      → IsAtMost cmp x y
+
+  abbrev pub IsGreaterChild : List (Option A) → (left child : ℕ) (cmp : A → A → Ordering) → Type 0
+  IsGreaterChild slots left child cmp =
+      (other : ℕ) (x y : A)
+      → left ≤ other × other ≤ left + 1
+      → HasAt slots other (some x)
+      → HasAt slots child (some y)
+      → IsAtMost cmp x y
+
+  abbrev pub Sifts : (old new : List A) (place : ℕ) (cmp : A → A → Ordering) → Type 0
+  Sifts old new place cmp =
+      Reorders always_less old new × (IsHeapFrom cmp old (place + 1) → IsHeapFrom cmp new place)
+
+-- ---- What a comparison can be asked about
+
+abbrev pub IsWithin : {A : Type 0} → Option (List A) → A → Type 0
+IsWithin none _ = Unit {0}
+IsWithin (some all) x = IsAmong all x
+
+-- While it is ready, it can be asked about any two of these items, or about any at all.
+pub record Serving {𝓁} (O A : Type 0) : Type (𝓁 + 1) where
+  pub is_ready : O → Type 𝓁
+  pub items : O → Option (List A)
+
+mod _ {𝓁} {O A : Type 0} where
+  abbrev pub any_items : Serving {𝓁} O A
+  any_items = record { is_ready = λ _. Unit {𝓁}; items = λ _. none }
+
+  mod _ (serving : Serving {𝓁} O A) where
+    abbrev pub Serves : O → List A → Type 𝓁
+    Serves order list = serving.is_ready order × Each (IsWithin (serving.items order)) list
+
+    abbrev pub ServesFrom : O → List (Option A) → (start : ℕ) → Type 𝓁
+    ServesFrom order slots start =
+        serving.is_ready order
+        × ((i : ℕ) (x : A) → start ≤ i → HasAt slots i (some x) → IsWithin (serving.items order) x)
+
+    abbrev pub ServesAny : O → Type 𝓁
+    ServesAny order = serving.is_ready order × (serving.items order ≡ none)
+
+    abbrev pub StaysSince : (before now : O) → Type 𝓁
+    StaysSince before now = serving.is_ready now × (serving.items now ≡ serving.items before)
+
+    abbrev pub Stays : MutValue O → Type 𝓁
+    Stays order = StaysSince order.old order.new
+
+mod _ {𝓁} {F A R : Type 0} where
+  abbrev pub TakesEach :
+      (pre : F → RefValue A → Type 𝓁) (post : F → RefValue A → R → F → Type 𝓁) → F → List A → Type 𝓁
+  TakesEach pre post closure list =
+      (state : F) (x : A)
+      → Reaches post closure state
+      → IsAmong list x
+      → pre state (record { now = x })
+
+  abbrev pub TakesPairs :
+      (pre : F → RefValue A × RefValue A → Type 𝓁)
+      (post : F → RefValue A × RefValue A → R → F → Type 𝓁)
+      → F
+      → List A
+      → Type 𝓁
+  TakesPairs pre post closure list =
+      (state : F) (x y : A)
+      → Reaches post closure state
+      → IsAmong list x
+      → IsAmong list y
+      → pre state (record { now = x }, record { now = y })

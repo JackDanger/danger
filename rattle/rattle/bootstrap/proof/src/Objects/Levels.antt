@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Laying a type out at the least depth that suffices gives what a greater depth does.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from RattleLanguage.Layout use is_vector
+from RattleLanguage.Layout.Rules use Arrangement, Extent
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, instance_of, maybe_uninit_of, simd_of, variants_of
+from RattleMini.Layouts use
+    arrange, arrange_by, arrangement, extent, extent_by, level, unless_known, usual
+from RattleMiniProof.Objects.Settled use is_settled
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+mod Levels (declarations : Declarations) where
+
+unfoldable pub extent_within : (depth : ℕ) → Concrete → Option Extent
+extent_within zero _ = none
+extent_within (suc depth) ty =
+    extent_by declarations (λ it. extent_within depth it)
+      (arrange_by declarations λ it. extent_within depth it) ty
+
+abbrev pub arrangement_within : (depth : ℕ) → Concrete → Option Arrangement
+arrangement_within depth = arrange_by declarations λ it. extent_within depth it
+
+abbrev Grows : {A B : Type 0} (f g : A → Option B) → Type 0
+Grows {A} {B} f g = (a : A) (b : B) → f a ≡ some b → g a ≡ some b
+
+bind_grows : {A B : Type 0} (x y : Option A) (next : A → Option B) (b : B)
+    → ((a : A) → x ≡ some a → y ≡ some a)
+    → bind x next ≡ some b
+    → bind y next ≡ some b
+bind_grows x _ next _ grows found =
+    let (a, is_a, rest) = bind_found x next found in ap (λ it. bind it next) (grows a is_a) ∙ rest
+
+then_grows : {A B : Type 0} (x : Option A) (f g : A → Option B) (b : B)
+    → ((a : A) → f a ≡ some b → g a ≡ some b)
+    → bind x f ≡ some b
+    → bind x g ≡ some b
+then_grows (some a) _ _ _ grows = grows a
+then_grows none _ _ _ _ = λ found. found
+
+traverse_grows : {A B : Type 0} (f g : A → Option B) → Grows f g → Grows (traverse f) (traverse g)
+traverse_grows _ _ _ [] _ found = found
+traverse_grows {B} f g grows (first ∷ rest) all found =
+    bind_grows (f first) (g first) _ all (grows first) (
+      then_grows (f first) _ _ all
+        (λ b.
+          bind_grows (traverse f rest) (traverse g rest) (λ (others : List B). some (b ∷ others))
+            all (traverse_grows f g grows rest))
+        found)
+
+arrange_grows : (f g : Concrete → Option Extent)
+    → Grows f g
+    → Grows (arrange_by declarations f) (arrange_by declarations g)
+arrange_grows f g grows (instance_of id arguments) it =
+    then_grows (declarations.types id) _ _ it λ definition.
+      then_grows (variants_of declarations (instance_of id arguments)) _ _ it λ types.
+        bind_grows _ _ (arrange declarations definition.repr types) it
+          (traverse_grows (traverse f) (traverse g) (traverse_grows f g grows) types)
+arrange_grows _ _ _ _ _ = λ found. found
+
+extent_grows : (f g : Concrete → Option Extent) (a b : Concrete → Option Arrangement)
+    → Grows f g
+    → Grows a b
+    → Grows (extent_by declarations f a) (extent_by declarations g b)
+extent_grows f g _ _ grows _ (maybe_uninit_of ty) it = bind_grows (f ty) (g ty) _ it (grows ty)
+extent_grows f g _ _ grows _ (array_of ty _) it = bind_grows (f ty) (g ty) _ it (grows ty)
+extent_grows f g _ _ grows _ (simd_of lane count) it =
+    let checked = only_if (is_vector lane count) lane in
+    bind_grows (bind checked f) (bind checked g) _ it
+      λ inner. then_grows checked f g inner λ ty. grows ty inner
+extent_grows _ _ a b _ grows (instance_of id arguments) it =
+    then_grows (declarations.types id) _ _ it λ _. bind_grows _ _ _ it λ restricted.
+      bind_grows _ _ _ restricted λ plain.
+        bind_grows (a (instance_of id arguments)) (b (instance_of id arguments)) _ plain
+          (grows (instance_of id arguments))
+extent_grows _ _ _ _ _ _ _ _ = λ found. found
+
+one_deeper : (depth : ℕ) → Grows (extent_within depth) (extent_within (suc depth))
+unfolding extent_within
+one_deeper zero = λ _ _ never. absurd (cc only never)
+one_deeper (suc depth) =
+    extent_grows _ _ _ _ (one_deeper depth) (arrange_grows _ _ (one_deeper depth))
+
+deeper : (more depth : ℕ) → Grows (extent_within depth) (extent_within (more + depth))
+deeper zero depth ty it found =
+    let same : depth ≡ 0 + depth = omega in subst (λ n. extent_within n ty ≡ some it) same found
+deeper (suc more) depth ty it found =
+    let same : suc (more + depth) ≡ suc more + depth = omega in
+    subst (λ n. extent_within n ty ≡ some it) same
+      (one_deeper (more + depth) ty it (deeper more depth ty it found))
+
+from_usual : (depth : ℕ) → Grows (extent_within (usual declarations depth)) (extent_within depth)
+from_usual depth ty it found =
+    let same : depth - usual declarations depth + usual declarations depth ≡ depth = omega in
+    subst (λ n. extent_within n ty ≡ some it) same
+      (deeper (depth - usual declarations depth) (usual declarations depth) ty it found)
+
+is_further : {A : Type 0} (known further : Concrete → Option A)
+    → Grows known further
+    → unless_known declarations known further ≡ further
+is_further {A} known further grows = fun_ext λ ty. by_found ty (known ty) refl
+  where
+    by_found : (ty : Concrete) (found : Option A)
+        → known ty ≡ found
+        → (elim found as (λ _. Option A) [ some it ↦ some it | none ↦ further ty ]) ≡ further ty
+    by_found ty (some it) is_it = sym (grows ty it is_it)
+    by_found _ none _ = refl
+
+is_level : (depth : ℕ)
+    → ((level declarations depth).extent ≡ extent_within depth)
+      × ((level declarations depth).arrangement ≡ arrangement_within depth)
+unfolding level extent_within
+is_level zero = (refl, refl)
+is_level (suc depth) =
+    let (extents, arrangements) = is_level depth in
+    let next : (level declarations (suc depth)).extent ≡ extent_within (suc depth) =
+      (λ i.
+        unless_known declarations (extents i) (extent_by declarations (extents i) (arrangements i)))
+      ∙ is_further _ _ (one_deeper depth) in
+    let unsettled = fun_ext (is_settled (level declarations (suc depth)).extent) ∙ next in
+    (next,
+      (λ i. unless_known declarations (arrangements i) (arrange_by declarations (unsettled i)))
+        ∙ is_further _ _ (arrange_grows _ _ (one_deeper depth)))
+
+pub extent_is : (ty : Concrete)
+    → extent declarations ty ≡ extent_within (suc declarations.limits.max_type_depth) ty
+unfolding extent
+extent_is ty =
+    let depth = suc declarations.limits.max_type_depth in
+    is_settled _ ty
+    ∙ (λ i.
+        unless_known declarations ((is_level (usual declarations depth)).0 i) ((is_level depth).0 i)
+          ty)
+    ∙ λ i. is_further _ _ (from_usual depth) i ty
+
+pub arrangement_is_within : (ty : Concrete)
+    → arrangement declarations ty ≡ arrangement_within declarations.limits.max_type_depth ty
+unfolding arrangement
+arrangement_is_within ty =
+    let depth = declarations.limits.max_type_depth in
+    is_settled _ ty
+    ∙ (λ i.
+        unless_known declarations ((is_level (usual declarations depth)).1 i) ((is_level depth).1 i)
+          ty)
+    ∙ λ i. is_further _ _ (arrange_grows _ _ (from_usual depth)) i ty

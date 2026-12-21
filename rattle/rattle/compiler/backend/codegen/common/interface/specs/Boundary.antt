@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The processor's state where a function of Mid starts, calls and returns. Lowering and the back
+-- end meet here.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, load, wrap
+from Rattle.o3_interface.specs.Frame use
+    CpuOf, Frame, HasNoSpill, IsPlaced, KeepsSpills, Scene, Shows, core, top
+from Rattle.o3_interface.specs.Names use
+    Action, Atomic, Callee, access_of, answer, atomic, barrier, gives_up, is_trap, may_overflow,
+    stack_words, thread_offset, to_descriptor, to_pointer, to_symbol, word_at, word_for, written
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Bytes
+from Rattle.x64_refinement.specs.Convention use callee_saved, reserved_stack
+from Rattle.x64_refinement.specs.Instructions use R10, R14, R15, Rsp
+use RattleFunction.Processor
+from RattleFunction.Processor use Setting
+from RattleLanguage.Bytes use end_of, in_range
+from RattleLemmas.Memory use load_bytes, store_bytes
+from native.Bool use ltb
+from native.List use get_or
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub return_address : Core → ℕ
+return_address it = load 8 (it.register Rsp) it.bytes
+
+-- The part of the convention's `IsStart` that is the same for every callee.
+pub record IsCalled (setting : Setting) (it : Core) : Type 0 where
+  pub can_return : IsUserAddress (return_address it)
+  pub is_aligned : it.register Rsp % 16 ≡ 8
+  pub has_thread_pointer : it.register R14 ≡ wrap setting.thread_pointer
+  pub has_limit : it.register R15 ≡ setting.stack.start + reserved_stack setting.program
+  pub is_above_limit : it.register R15 ≤ it.register Rsp + 8
+
+mod _ (scene : Scene) where
+  abbrev pub pc : CpuOf scene → ℕ
+  pc cpu = scene.host.chip.program_counter cpu.registers
+
+  pub record IsBack (before after : CpuOf scene) : Type 0 where
+    pub is_at : pc after ≡ return_address (core scene before)
+    pub has_popped : (core scene after).register Rsp ≡ (core scene before).register Rsp + 8
+    pub keeps_registers :
+        map (core scene after).register callee_saved ≡ map (core scene before).register callee_saved
+
+mod _ {scene : Scene} (frame : Frame scene) where
+  -- ## Starting
+
+  pub record IsAtEntry : Type 0 where
+    pub is_at : pc scene frame.start ≡ scene.entry
+    pub is_called : IsCalled scene.host.setting (core scene frame.start)
+    pub is_on_stack : top frame ≤ end_of scene.host.setting.stack
+
+  abbrev pub entry_words : List ℕ
+  entry_words = map (word_at (core scene frame.start)) scene.names.parameters
+
+  -- The code found too little stack.
+  pub record Overflows (cpu : CpuOf scene) : Type 0 where
+    pub is_at : pc scene cpu ≡ scene.linked.address (Symbol.Runtime Runtime.Overflow)
+
+  -- The prologue made the frame. The area holds any bytes.
+  pub record HasOpened (cpu : CpuOf scene) : Type 0 where
+    pub is_placed : IsPlaced frame
+    pub keeps_bytes : (address : ℕ)
+        → in_range scene.host.setting.stack address && ltb address (top frame) ≡ false
+        → cpu.bytes address ≡ frame.start.bytes address
+
+  -- ## Calling
+
+  abbrev pub or_zero : Option ℕ → ℕ
+  or_zero (some n) = n
+  or_zero none = 0
+
+  mod _ (callee : Callee) (words : List ℕ) where
+    abbrev pub pointer : ℕ
+    pointer = or_zero (word_for R10 callee.parameters words)
+
+    abbrev pub destination : Action → Bytes → ℕ
+    destination (to_symbol symbol) _ = scene.linked.address symbol
+    destination to_descriptor bytes = load 8 (pointer - 8) bytes
+    destination _ _ = pointer
+
+    -- What lowering shows before the code for a call runs.
+    abbrev pub IsReadyFor : Action → (readable : ℕ → Bool) → Bytes → Type 0
+    IsReadyFor to_descriptor readable bytes =
+        (word_for R10 callee.parameters words ≡ some pointer)
+        × HasNoSpill frame (pointer - 8) 8
+        × (8 ≤ pointer × IsUserAddress pointer)
+        × ((address : ℕ) → pointer - 8 ≤ address → address < pointer → readable address ≡ true)
+        × IsUserAddress (load 8 (pointer - 8) bytes)
+    IsReadyFor to_pointer _ _ =
+        (word_for R10 callee.parameters words ≡ some pointer) × IsUserAddress pointer
+    IsReadyFor _ _ _ = Unit
+
+    abbrev pub callee_top : CpuOf scene → ℕ
+    callee_top cpu = (core scene cpu).register Rsp + 8 + 8 * stack_words callee.parameters
+
+    -- At the callee's first instruction, by a call or a tail call.
+    pub record HasJumped (bytes : Bytes) (cpu : CpuOf scene) : Type 0 where
+      pub is_at : pc scene cpu ≡ destination callee.action bytes
+      pub is_called : IsCalled scene.host.setting (core scene cpu)
+      pub has_words : map (word_at (core scene cpu)) callee.parameters ≡ words
+      pub is_below :
+          (callee_top cpu ≤ top frame)
+          × (0 < scene.area → gives_up callee ≡ false → callee_top cpu ≤ frame.base)
+
+    abbrev pub with_bytes : CpuOf scene → Bytes → CpuOf scene
+    with_bytes cpu bytes = record cpu { bytes = bytes }
+
+    pub record CanAccess (size : ℕ) : Type 0 where
+      pub is_aligned : get_or words 0 0 % size ≡ 0
+      pub has_no_spill : HasNoSpill frame (get_or words 0 0) size
+      pub is_low : IsUserAddress (get_or words 0 0 + size)
+
+    -- The next instruction makes the access, whatever other threads have written.
+    abbrev pub IsAtAtomic : Atomic → (size : ℕ) → CpuOf scene → Type 0
+    IsAtAtomic operation size cpu =
+        let rights = Processor.atomic (access_of size words operation) in
+        let address = get_or words 0 0 in
+        (seen : Bytes)
+        → KeepsSpills frame 0 cpu.bytes seen
+        → AreBytes seen
+        → CanAccess size
+        → scene.host.chip.MayRun scene.host.setting.image rights (with_bytes cpu seen)
+          × ((after : CpuOf scene)
+              → scene.host.chip.Step scene.host.setting.image rights (with_bytes cpu seen) after
+              → (it : ℕ)
+              → after.bytes it
+                ≡ store_bytes seen size address
+                    (written size words operation (load_bytes seen size address)) it)
+
+    abbrev pub IsAt : Action → Bytes → CpuOf scene → Type 0
+    IsAt (atomic operation size) _ cpu = IsAtAtomic operation size cpu
+    IsAt thread_offset _ _ = Unit
+    IsAt barrier _ _ = Unit
+    IsAt _ bytes cpu = HasJumped bytes cpu
+
+    -- What the back end shows once the code for a call has run up to the boundary.
+    abbrev pub AtCall : Bytes → CpuOf scene → Type 0
+    AtCall bytes cpu = Shows frame bytes cpu × IsAt callee.action bytes cpu
+
+    -- Or the process ends here, for want of stack for the callee or since that is all it does.
+    pub record HasStopped (bytes : Bytes) (cpu : CpuOf scene) : Type 0 where
+      pub are_words : AreWords words
+      pub is_at :
+          ((may_overflow callee.action ≡ true) × Overflows cpu)
+          ⊎ ((is_trap callee.action ≡ true) × (pc scene cpu ≡ destination callee.action bytes))
+
+    mod _ (before : CpuOf scene) (results : List ℕ) (after : CpuOf scene) where
+      pub record HasReturned : Type 0 where
+        pub is_back : IsBack scene before after
+        pub has_results : map (word_at (core scene after)) callee.results ≡ results
+        pub keeps_frame : KeepsSpills frame (callee_top before) before.bytes after.bytes
+
+      pub record HasAccessed (operation : Atomic) (size : ℕ) : Type 0 where
+        pub can_access : CanAccess size
+        pub seen : Bytes
+        pub are_bytes : AreBytes seen
+        pub stepped : CpuOf scene
+        pub kept_before : KeepsSpills frame 0 before.bytes seen
+        pub step :
+            scene.host.chip.Step scene.host.setting.image
+              (Processor.atomic (access_of size words operation))
+              (with_bytes before seen)
+              stepped
+        pub has_results : results ≡ answer words operation (load_bytes seen size (get_or words 0 0))
+        pub same_registers : after.registers ≡ stepped.registers
+        pub kept_after : KeepsSpills frame 0 stepped.bytes after.bytes
+
+      pub record HasWaited (given : List ℕ) : Type 0 where
+        pub has_results : results ≡ given
+        pub same_registers : after.registers ≡ before.registers
+        pub keeps_frame : KeepsSpills frame 0 before.bytes after.bytes
+
+      abbrev pub IsAfter : Action → Type 0
+      IsAfter (atomic operation size) = HasAccessed operation size
+      IsAfter thread_offset = HasWaited [ wrap scene.host.setting.thread_pointer ]
+      IsAfter barrier = HasWaited []
+      IsAfter _ = HasReturned
+
+      -- What lowering shows on the far side. Mid's bytes are then the processor's.
+      abbrev pub AfterCall : Type 0
+      AfterCall = IsAfter callee.action
+
+  -- ## Returning
+
+  pub record AtReturn (words : List ℕ) (bytes : Bytes) (cpu : CpuOf scene) : Type 0 where
+    pub shows : Shows frame bytes cpu
+    pub is_back : IsBack scene frame.start cpu
+    pub has_results : map (word_at (core scene cpu)) scene.names.results ≡ words

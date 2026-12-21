@@ -1,0 +1,519 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each of the model's operations on its table of descriptors does for one number.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Table use
+    AreBacked, IsBacked, Jobs, closers_in, closers_of, has_mark, how_many, is_closing, is_live,
+    is_replacing, job_of, jobs_in, marks_in, own_in, reuses_in, weigh, work_of
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Reuses use
+    closers_left, filter_weighs, is_its_length, is_spared, mentions, never_mentioned, others_in,
+    own_closes, settles, with_more, with_reuse, without
+from RattleLanguage.Options use any
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌, ◌≤ᵇ◌
+use X86.Base.Table
+from X86.Init use eqNat, max, ◌!=◌, ◌==◌
+from X86.Proofs.Basics use by_cases, by_option
+use X86.Std.List
+use X86.Std.Option
+from X86User.Linux.Descriptors use
+    FdCall-closes, FdCall-excuse, FdCall-installsEarly, FdCall-lost, FdState-unless, FdTable-begin,
+    FdTable-call, FdTable-changeAll, FdTable-close, FdTable-closers, FdTable-doubt, FdTable-finish,
+    FdTable-forget, FdTable-give, FdTable-giveAll, FdTable-install, FdTable-mayBeClosed,
+    FdTable-overtake, FdTable-replace, FdTable-touch, FdWork-fillsAny, FdWork-firstSeen,
+    FdWork-mayInstall, passesOver
+from X86User.Linux.State use FdCall, FdState, FdTable, FdWork, eqFdState
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ## Changes to the calls under way
+
+abbrev core_of : FdCall → ℕ × FdWork × Table.Table ℕ ℕ
+core_of it = (it.thread, it.work, it.overtaken)
+
+abbrev Resembles : (old new : FdCall) → Type 0
+Resembles old new = core_of new ≡ core_of old
+
+pub record AreAlike (old new : List FdCall) : Type 0 where
+  pub same_jobs : jobs_in new ≡ jobs_in old
+  pub same_marks :
+      (slot number depth : ℕ) → marks_in new slot number depth ≡ marks_in old slot number depth
+
+also_alike : {first own : FdCall} {old new : List FdCall}
+    → Resembles first own
+    → AreAlike old new
+    → AreAlike (first ∷ old) (own ∷ new)
+also_alike same rest = record {
+  same_jobs = λ i. ((same i).0, (same i).1) ∷ rest.same_jobs i;
+  same_marks = λ slot number depth i.
+      (same i).0 == slot && has_mark (same i).1 (Table.get (same i).2 number) depth
+      || rest.same_marks slot number depth i;
+}
+
+keeps_jobs : (f : FdCall → FdCall)
+    → ((it : FdCall) → job_of (f it) ≡ job_of it)
+    → (calls : List FdCall) → jobs_in (List.map f calls) ≡ jobs_in calls
+keeps_jobs _ _ [] = refl
+keeps_jobs f each (first ∷ rest) = λ i. each first i ∷ keeps_jobs f each rest i
+
+are_alike : (f : FdCall → FdCall)
+    → ((it : FdCall) → Resembles it (f it))
+    → (calls : List FdCall) → AreAlike calls (List.map f calls)
+are_alike _ _ [] = record { same_jobs = refl; same_marks = λ _ _ _. refl }
+are_alike f each (first ∷ rest) = also_alike (each first) (are_alike f each rest)
+
+doubts : (table : FdTable) (other it : FdCall) → Resembles it (FdTable-doubt table other it)
+unfolding FdTable-doubt
+doubts _ record { work = FdWork.closes _ _; .. } record { work = FdWork.copies; .. } = refl
+doubts _ other record { work = FdWork.copies; .. } =
+    by_cases (FdCall-installsEarly other) (λ it. rw it) λ it. rw it
+doubts _ _ _ = refl
+
+may_install : (state : FdState) (work : FdWork)
+    → FdWork-mayInstall state work ≡ (is_replacing work || not (state == FdState.live))
+unfolding FdWork-mayInstall
+may_install _ FdWork.returns = refl
+may_install _ _ = refl
+
+fills_any : (work : FdWork) → FdWork-fillsAny work ≡ not (is_replacing work)
+unfolding FdWork-fillsAny
+fills_any FdWork.returns = refl
+fills_any _ = refl
+
+pub jobs_if_overtaken : (first count : ℕ) (gone : ℕ → Bool) (old : FdTable)
+    → jobs_in (FdTable-overtake first count gone old).calls ≡ jobs_in old.calls
+unfolding FdTable-overtake
+jobs_if_overtaken _ _ _ old =
+    keeps_jobs _ (λ call. by_cases (FdCall-installsEarly call) (λ it. rw it) λ it. rw it) old.calls
+
+abbrev pub excused : (own times : ℕ) → FdTable → FdTable
+excused own times old = record old { calls = List.map (FdCall-excuse own times) old.calls }
+
+abbrev is_excused : (own times : ℕ) → FdCall → Bool
+is_excused own times it = FdWork-fillsAny it.work && times ≤ᵇ Table.get it.overtaken own
+
+jobs_if_excused :
+    (own times : ℕ) (old : FdTable) → jobs_in (excused own times old).calls ≡ jobs_in old.calls
+unfolding FdCall-excuse
+jobs_if_excused own times old =
+    keeps_jobs _ (λ call. by_cases (is_excused own times call) (λ it. rw it) λ it. rw it) old.calls
+
+mod _ (slot number depth : ℕ) where
+  new_marks : (f : FdCall → FdCall) (earlier : ℕ) (is_gone : Bool) (test : FdWork → Bool)
+      → ((it : FdCall)
+          → marks_in [ f it ] slot number depth ≡ true
+          → marks_in [ it ] slot number earlier || is_gone && (it.thread == slot && test it.work)
+            ≡ true)
+      → (calls : List FdCall) → marks_in (List.map f calls) slot number depth ≡ true
+      → marks_in calls slot number earlier || is_gone && any test (own_in slot (jobs_in calls))
+        ≡ true
+  new_marks _ _ _ _ _ [] never = absurd (false≢true never)
+  new_marks f earlier is_gone test each (first ∷ rest) marked =
+      let later = new_marks f earlier is_gone test each rest in
+      by_cases (first.thread == slot) (λ it. rw it (grind_qf only (it, marked, later, each first)))
+        λ it. rw it (grind_qf only (it, marked, later, each first))
+
+  mod _ (first count : ℕ) (gone : ℕ → Bool) (old : FdTable) where
+    unfolding FdTable-overtake Table.get Table.cover
+
+    pub overtakes :
+        marks_in (FdTable-overtake first count gone old).calls slot number depth ≡ true
+        → marks_in old.calls slot number depth
+            || ((is_closing number (FdWork.closes first count) && gone number)
+                && (eqb depth 0 || not (is_live number old)))
+              && any (λ work. is_replacing work || not (eqb depth 0)) (work_of slot old)
+          ≡ true
+    overtakes =
+        new_marks _ depth
+          ((is_closing number (FdWork.closes first count) && gone number)
+            && (eqb depth 0 || not (is_live number old)))
+          (λ work. is_replacing work || not (eqb depth 0))
+          (λ call.
+            by_cases (FdCall-installsEarly call)
+              (λ early.
+                rw early (grind_qf only (may_install (Table.get old.slots number) call.work)))
+              λ late. rw late (grind_qf only tt))
+          old.calls
+
+    pub overtakes_once : (earlier : ℕ)
+        → 0 < earlier × (depth ≡ suc earlier)
+        → marks_in (FdTable-overtake first count gone old).calls slot number depth ≡ true
+        → marks_in old.calls slot number earlier || false ≡ true
+    overtakes_once earlier is_next =
+        new_marks _ earlier false (λ _. false)
+          (λ call.
+            by_cases (FdCall-installsEarly call) (λ early. rw early (grind_qf only is_next))
+              λ late. rw late (grind_qf only is_next))
+          old.calls
+
+  pub excuses : (own times earlier : ℕ) (old : FdTable)
+      → eqb earlier depth
+          || (eqb own number && 0 <ᵇ times) && (times ≤ᵇ depth && eqb earlier (suc depth))
+        ≡ true
+      → marks_in (excused own times old).calls slot number depth ≡ true
+      → marks_in old.calls slot number earlier || false ≡ true
+  unfolding FdCall-excuse Table.get Table.set
+  excuses own times earlier old is_near =
+      new_marks (FdCall-excuse own times) earlier false (λ _. false)
+        (λ call.
+          by_cases (is_excused own times call) (λ it. rw it (grind_qf only is_near))
+            λ it. rw it (grind_qf only (it, is_near, fills_any call.work)))
+        old.calls
+
+  pub marks_left : (test : FdCall → Bool) (calls : List FdCall)
+      → marks_in calls slot number depth ≡ false
+      → marks_in (List.filter test calls) slot number depth ≡ false
+  marks_left _ [] _ = refl
+  marks_left test (first ∷ rest) never =
+      let later = marks_left test rest in
+      by_cases (test first) (λ it. rw it (grind_qf only (never, later)))
+        λ it. rw it (grind_qf only (never, later))
+
+  pub has_no_marks : (calls : List FdCall)
+      → own_in slot (jobs_in calls) ≡ []
+      → marks_in calls slot number depth ≡ false
+  has_no_marks [] _ = refl
+  has_no_marks (first ∷ rest) never =
+      by_cases (first.thread == slot) (λ it. let wrong = rw it at never in absurd (cc only wrong))
+        λ it. rw it (has_no_marks rest (rw it at never))
+
+mod _ (slot : ℕ) where
+  finishing : (calls : List FdCall)
+      → jobs_in (List.filter (λ (it : FdCall). it.thread != slot) calls)
+        ≡ others_in slot (jobs_in calls)
+  finishing [] = refl
+  finishing (first ∷ rest) =
+      by_cases (first.thread == slot) (λ it. rw it (finishing rest))
+        λ it. rw it (ap (λ (later : Jobs). (first.thread, first.work) ∷ later) (finishing rest))
+
+  pub jobs_left : (old new : FdTable)
+      → jobs_in new.calls ≡ jobs_in old.calls
+      → jobs_in (FdTable-finish slot new).calls ≡ others_in slot (jobs_in old.calls)
+  unfolding FdTable-finish
+  jobs_left _ new same = finishing new.calls ∙ ap (others_in slot) same
+
+  abbrev pub IsFirst : List FdCall → Option FdCall → Type 0
+  IsFirst calls none = own_in slot (jobs_in calls) ≡ []
+  IsFirst calls (some it) =
+      ((number depth : ℕ)
+        → has_mark it.work (Table.get it.overtaken number) depth ≡ true
+        → marks_in calls slot number depth ≡ true)
+      × (rest : List FdWork) × (own_in slot (jobs_in calls) ≡ it.work ∷ rest)
+
+  finds_first :
+      (calls : List FdCall) → IsFirst calls (List.find? (λ (it : FdCall). it.thread == slot) calls)
+  finds_first [] = refl
+  finds_first (first ∷ rest) =
+      by_cases (first.thread == slot)
+        (λ own. rw own (λ _ _. grind_qf only own, own_in slot (jobs_in rest), rw own))
+        λ other. rw other (passes _ (rw other) (finds_first rest))
+    where
+      passes : (found : Option FdCall)
+          → own_in slot (jobs_in (first ∷ rest)) ≡ own_in slot (jobs_in rest)
+          → IsFirst rest found
+          → IsFirst (first ∷ rest) found
+      passes none same it = same ∙ it
+      passes (some _) same it =
+          (λ number depth. grind_qf only (it.0 number depth), it.1, same ∙ it.2)
+
+  pub own_call : (table : FdTable) {found : Option FdCall}
+      → FdTable-call slot table ≡ found
+      → IsFirst table.calls found
+  unfolding FdTable-call
+  own_call table same = subst (IsFirst table.calls) same (finds_first table.calls)
+
+  pub begins : (work : FdWork) (holds : ℕ) (old : FdTable)
+      → (jobs_in (FdTable-begin slot work holds old).calls ≡ (slot, work) ∷ jobs_in old.calls)
+        × ((thread number depth : ℕ)
+            → marks_in (FdTable-begin slot work holds old).calls thread number depth
+              ≡ marks_in old.calls thread number depth)
+  unfolding FdTable-begin Table.get Table.const
+  begins work holds old =
+      let new : FdCall = record {
+        thread = slot;
+        work = work;
+        holds = holds;
+        othersHeld = 0;
+        seen = FdWork-firstSeen old.slots work;
+        overtaken = Table.const 0;
+      } in
+      let doubt = FdTable-doubt (record old { calls = new ∷ old.calls }) in
+      let first = List.foldr doubt new old.calls in
+      let is_new = in_doubt (record old { calls = new ∷ old.calls }) new old.calls in
+      let rest = are_alike (doubt new) (doubts _ new) old.calls in
+      let held = List.sum (List.map (λ (it : FdCall). it.holds) (new ∷ old.calls)) in
+      let last =
+        are_alike (λ it. record it { othersHeld = max it.othersHeld (held - it.holds) }) (λ _. refl)
+          (first ∷ List.map (doubt new) old.calls) in
+      let all = also_alike {first = new} {own = first} is_new rest in
+      (last.same_jobs ∙ all.same_jobs,
+        λ thread number depth.
+          last.same_marks thread number depth
+          ∙ all.same_marks thread number depth
+          ∙ grind_qf only tt)
+    where
+      in_doubt : (table : FdTable) (it : FdCall) (others : List FdCall)
+          → Resembles it (List.foldr (FdTable-doubt table) it others)
+      in_doubt _ _ [] = refl
+      in_doubt table it (other ∷ others) = doubts table other _ ∙ in_doubt table it others
+
+-- ## Changes that only add to what is live
+
+stays_live : (it : FdState) → FdState-unless it FdState.free == FdState.live ≡ it == FdState.live
+unfolding FdState-unless
+stays_live FdState.live = refl
+stays_live _ = refl
+
+pub record Gains (added : ℕ → Bool) (old new : FdTable) : Type 0 where
+  pub alike : AreAlike old.calls new.calls
+  pub same_reuses : new.reused ≡ old.reused
+  pub live : (number : ℕ) → is_live number new ≡ (added number || is_live number old)
+
+mod _ (old : FdTable) where
+  unfolding FdTable-touch FdTable-install FdTable-forget FdTable-changeAll Table.get Table.set
+      Table.map
+
+  pub when_touched : (own : ℕ) → Gains (λ _. false) old (FdTable-touch own old)
+  when_touched own = record {
+    alike = are_alike _ (λ _. refl) old.calls;
+    same_reuses = refl;
+    live = λ number.
+        by_cases (number == own)
+          (λ it.
+            let same : own ≡ number = grind_qf only it in
+            rw it (stays_live (Table.get old.slots own) ∙ ap (λ n. is_live n old) same))
+          λ it. rw it;
+  }
+
+  pub when_installed : (own : ℕ) → Gains (λ number. number == own) old (FdTable-install own old)
+  when_installed own = record {
+    alike = (when_touched own).alike;
+    same_reuses = refl;
+    live = λ number. by_cases (number == own) (λ it. rw it) λ it. rw it;
+  }
+
+  pub when_forgotten : Gains (λ _. false) old (FdTable-forget old)
+  when_forgotten = record {
+    alike = are_alike _ (λ _. refl) old.calls;
+    same_reuses = refl;
+    live = λ number. stays_live (Table.get old.slots number);
+  }
+
+-- ## Giving one number
+
+pub same_closers :
+    (number : ℕ) (table : FdTable) → FdTable-closers table number ≡ closers_of number table
+unfolding FdTable-closers
+same_closers number table = among table.calls
+  where
+    same_test : (it : FdCall) → FdCall-closes it number ≡ is_closing number it.work
+    same_test record { work = FdWork.closes _ _; .. } = unfold FdCall-closes in refl
+    same_test _ = unfold FdCall-closes in refl
+
+    among : (calls : List FdCall)
+        → List.map (λ (it : FdCall). it.thread) (List.filter (λ it. FdCall-closes it number) calls)
+          ≡ closers_in number (jobs_in calls)
+    among [] = refl
+    among (first ∷ rest) =
+        by_cases (is_closing number first.work)
+          (λ it. rw (same_test first ∙ it, it) (ap (first.thread ∷◌) (among rest)))
+          λ it. rw (same_test first ∙ it, it) (among rest)
+
+pub data Gave (slot own : ℕ) (old : FdTable) : FdTable → Type 0 where
+  if_overtaken : (times : ℕ)
+      → 0 < times
+        × ((k : ℕ)
+            → k < times
+            → marks_in old.calls slot own 0 || marks_in old.calls slot own (suc k) ≡ true)
+      → Gave slot own old (FdTable-touch own (excused own times old))
+  if_unused : is_live own old ≡ false → Gave slot own old (FdTable-install own old)
+  if_closing :
+      is_live own old ≡ true
+      → FdTable-mayBeClosed old own ≡ true
+      → Gave slot own old (record (FdTable-touch own old) {
+        reused = old.reused ++ [ (own, FdTable-closers old own) ];
+      })
+
+data IsGiven (slot own : ℕ) (old : FdTable) : Option FdTable → Type 0 where
+  is_barred : IsGiven slot own old none
+  is_given : {new : FdTable} → Gave slot own old new → IsGiven slot own old (some new)
+
+was_given : {slot own : ℕ} {old new : FdTable} {found : Option FdTable}
+    → IsGiven slot own old found
+    → found ≡ some new
+    → Gave slot own old new
+was_given {new} is_barred never = absurd (none-ne-some new never)
+was_given {slot} {own} {old} {new} (is_given it) same =
+    subst (Gave slot own old) (some-injective _ new same) it
+
+pub how_it_gave : (slot lowest own : ℕ) (old new : FdTable)
+    → FdTable-give slot lowest own old ≡ some new
+    → Gave slot own old new
+unfolding FdTable-give FdCall-lost
+how_it_gave slot lowest own old _ = was_given {found = FdTable-give slot lowest own old} (
+    by_option (FdTable-call slot old) (λ missing. rw missing is_barred)
+      λ call found. rw found (
+        by_cases (not (passesOver call.seen call.othersHeld lowest (own - lowest)))
+          (λ it. rw it is_barred)
+          λ is_lowest. rw is_lowest (
+            by_cases (Table.get call.overtaken own != 0)
+              (λ it.
+                let marks = (own_call slot old found).0 own in
+                rw it (
+                  is_given (
+                    if_overtaken (Table.get call.overtaken own)
+                      (grind_qf only it, λ k. grind_qf only (marks 0, marks (suc k))))))
+              λ is_own. rw is_own (
+                by_cases (is_live own old)
+                  (λ is_open. rw is_open (
+                    by_cases (FdTable-mayBeClosed old own)
+                      (λ it. rw it (is_given (if_closing is_open it))) λ it. rw it is_barred))
+                  λ it. rw it (is_given (if_unused it))))))
+
+pub gave_jobs : {slot own : ℕ} {old new : FdTable}
+    → Gave slot own old new
+    → jobs_in new.calls ≡ jobs_in old.calls
+gave_jobs {own} {old} (if_overtaken times _) =
+    (when_touched (excused own times old) own).alike.same_jobs ∙ jobs_if_excused own times old
+gave_jobs {own} {old} (if_unused _) = (when_installed old own).alike.same_jobs
+gave_jobs {own} {old} _ = (when_touched old own).alike.same_jobs
+
+pub after_giving : (slot lowest : ℕ) (shown : List ℕ) (old new : FdTable)
+    → FdTable-giveAll slot lowest shown old ≡ some new
+    → jobs_in new.calls ≡ others_in slot (jobs_in old.calls)
+unfolding FdTable-giveAll
+after_giving slot _ [] old new same = rw (← some-injective _ new same) (jobs_left slot old old refl)
+after_giving slot lowest (own ∷ rest) old new same =
+    by_option (FdTable-give slot lowest own old)
+      (λ barred. absurd (none-ne-some new (rw barred at same)))
+      λ middle first.
+        after_giving slot lowest rest middle new (rw first at same)
+        ∙ ap (others_in slot) (gave_jobs (how_it_gave slot lowest own old middle first))
+
+-- ## The calls that are left
+
+mod _ (slot : ℕ) (old : FdTable) where
+  pub jobs_if_replaced : (own : ℕ)
+      → (jobs_in (FdTable-replace slot own old).calls ≡ jobs_in old.calls)
+        × ((FdTable-replace slot own old).reused ≡ old.reused)
+  unfolding FdTable-replace
+  jobs_if_replaced own =
+      by_cases (Option.any (λ it. FdCall-lost it own) (FdTable-call slot old))
+        (λ it. rw it ((when_touched old own).alike.same_jobs, (when_touched old own).same_reuses))
+        λ it.
+          let gains = when_installed (FdTable-overtake own 1 (λ _. true) old) own in
+          rw it (gains.alike.same_jobs ∙ jobs_if_overtaken own 1 (λ _. true) old,
+            unfold FdTable-overtake in gains.same_reuses)
+
+  pub jobs_if_closed : (first count : ℕ) (done : Bool) (call : FdCall)
+      → jobs_in (FdTable-close slot first count done old call).calls ≡ jobs_in old.calls
+  unfolding FdTable-close
+  jobs_if_closed first count _ _ =
+      jobs_if_overtaken first count (λ it. not (is_spared slot it old.reused)) old
+
+  pub has_no_call : FdTable-call slot old ≡ none → work_of slot old ≡ []
+  has_no_call = own_call slot old
+
+  pub has_a_call : (call : FdCall) → FdTable-call slot old ≡ some call → work_of slot old ≢ []
+  has_a_call _ found never = let wrong = sym never ∙ (own_call slot old found).2 in cc only wrong
+
+-- ## Reuses stay backed
+
+mod _ (slot : ℕ) (old : FdTable) (backed : IsBacked old) where
+  pub still_backed : (new : FdTable)
+      → jobs_in new.calls ≡ jobs_in old.calls
+      → new.reused ≡ old.reused
+      → IsBacked new
+  still_backed _ jobs reuses number =
+      transport (λ i. AreBacked number (closers_in number (sym jobs i)) (sym reuses i) 0)
+        (backed number)
+
+  pub finishes :
+      ((number : ℕ) → weigh (is_closing number) (work_of slot old) ≡ 0)
+      → IsBacked (FdTable-finish slot old)
+  unfolding FdTable-finish
+  finishes never number =
+      subst (λ it. AreBacked number it old.reused 0)
+        (sym (
+          ap (closers_in number) (jobs_left slot old old refl)
+          ∙ closers_left slot number (jobs_in old.calls)
+          ∙ never_mentioned slot (closers_of number old)
+              (own_closes slot number (jobs_in old.calls) ∙ never number)))
+        (backed number)
+
+  gives_one : {own : ℕ} {new : FdTable} → Gave slot own old new → IsBacked new
+  gives_one {own} {new} (if_overtaken times marked) =
+      still_backed new (gave_jobs {slot = slot} (if_overtaken times marked))
+        (when_touched (excused own times old) own).same_reuses
+  gives_one {own} {new} (if_unused _) =
+      let it = when_installed old own in still_backed new it.alike.same_jobs it.same_reuses
+  gives_one {own} (if_closing _ may) = λ number.
+      let closers = ap (closers_in number) (when_touched old own).alike.same_jobs in
+      let has_room : own == number ≡ true
+          → (FdTable-closers old own ≡ closers_of number old)
+            × reuses_in number old.reused < how_many (closers_of number old) =
+        λ it.
+          let same : own ≡ number = grind_qf only it in
+          let fewer : List.length (List.filter (λ (r : ℕ × List ℕ). r.0 == number) old.reused)
+                <ᵇ List.length (FdTable-closers old number)
+              ≡ true =
+            unfold FdTable-mayBeClosed in ap (FdTable-mayBeClosed old) (sym same) ∙ may in
+          (ap (FdTable-closers old) same ∙ same_closers number old,
+            grind_qf only (fewer, filter_weighs (λ (r : ℕ × List ℕ). r.0 == number) old.reused,
+              ap (λ (all : List ℕ). List.length all) (same_closers number old)
+                ∙ is_its_length (closers_of number old))) in
+      subst (λ it. AreBacked number it (old.reused ++ [ (own, FdTable-closers old own) ]) 0)
+        (sym closers)
+        (with_reuse number (closers_of number old) (own, FdTable-closers old own) old.reused 0
+          (λ it. rw (has_room it).0 (omega only (has_room it).1, λ _. omega)) (backed number)).0
+
+  pub starts_it : (work : FdWork) (holds : ℕ) → IsBacked (FdTable-begin slot work holds old)
+  starts_it work holds number =
+      let new = FdTable-begin slot work holds old in
+      let reuses : old.reused ≡ new.reused = unfold FdTable-begin in refl in
+      let grows : (test : ℕ → Bool)
+          → weigh test (closers_of number old) ≤ weigh test (closers_of number new) =
+        λ test.
+          rw (begins slot work holds old).0
+            (by_cases (is_closing number work) (λ it. rw it omega) λ it. rw it omega) in
+      subst (λ it. AreBacked number (closers_of number new) it 0) reuses
+        (with_more number (closers_of number old) (closers_of number new) grows old.reused 0
+          (backed number))
+
+  pub closes_it : (first count : ℕ) (done : Bool) (call : FdCall)
+      → work_of slot old ≡ [ FdWork.closes first count ]
+      → IsBacked (FdTable-finish slot (FdTable-close slot first count done old call))
+  unfolding FdTable-finish FdTable-close
+  closes_it first count done call is_own number =
+      let closed = FdTable-close slot first count done old call in
+      let new = FdTable-finish slot closed in
+      let left : closers_of number new ≡ without slot (closers_of number old) =
+        ap (closers_in number)
+          (jobs_left slot old closed (jobs_if_closed slot old first count done call))
+        ∙ closers_left slot number (jobs_in old.calls) in
+      let its_own =
+        own_closes slot number (jobs_in old.calls) ∙ ap (weigh (is_closing number)) is_own in
+      let once : mentions slot (closers_of number old) ≤ 1 = grind_qf only its_own in
+      subst (λ it. AreBacked number it new.reused 0) (sym left)
+        (settles slot number (closers_of number old) once old.reused [] 0 0 refl (backed number)).0
+
+pub gives_all : (slot lowest : ℕ) (shown : List ℕ) (old new : FdTable)
+    → IsBacked old
+    → ((number : ℕ) → weigh (is_closing number) (work_of slot old) ≡ 0)
+    → FdTable-giveAll slot lowest shown old ≡ some new
+    → IsBacked new
+unfolding FdTable-giveAll
+gives_all slot _ [] old new backed never same =
+    subst IsBacked (some-injective _ new same) (finishes slot old backed never)
+gives_all slot lowest (own ∷ rest) old new backed never same =
+    by_option (FdTable-give slot lowest own old)
+      (λ barred. absurd (none-ne-some new (rw barred at same)))
+      λ middle found.
+        let how = how_it_gave slot lowest own old middle found in
+        gives_all slot lowest rest middle new (gives_one slot old backed how)
+          (rw (gave_jobs how) never) (rw found at same)

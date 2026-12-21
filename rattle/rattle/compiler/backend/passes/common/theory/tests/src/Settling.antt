@@ -1,0 +1,233 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program with one thread is safe if, whatever the machine chooses, it returns a byte or spins.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBehavior.Behavior use Allows, IsSafe, Shows, Status
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use Call, Op, abort, on_world, plain, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program, enter
+from RattleGuarantees.Guarantee use main_call
+from RattleIntegers.Integer use pos
+from RattleLanguage.MemoryOp use MemoryAnswer
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use AbortKind, u8
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use Run
+from RattleMachine.Machine use
+    Outcome, Starts, State, Step, StepBy, Steps, aborted, cleans_up, exhausts, first_step, halted,
+    halts, is_asleep, moves, pauses, performs, returned, running, schedules, violates, wakes_up
+from RattleMachine.Thread use Thread, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use World, perform_plain
+from RattleMachineTests.Run use ScriptCaller, at_root, callers_of, thread_of
+from RattleMachineTests.Script use ForeignScripts, Script, op_script, ret_script, scripted_enter
+from RattleMemory.Memory use MemoryChoice
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattleMirOptimizer.Proofs.Programs.Theorem use source_of
+from RattleMirOptimizerTests.Returning use nothing_hangs, showing, untouched
+from RattleTrees.Node use choose, fault, fin, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure, root
+from native.List use get_elem?
+from std.Bool use false≢true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use none, none-ne-some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub byte : ℕ → Value
+byte code = Value.int u8 (pos code)
+
+abbrev pub IsSeven : ℕ → Type 0
+IsSeven code = code ≡ 7
+
+abbrev pub IfDone : {A : Type 0} → (A → Type 0) → Result A → Type 0
+IfDone P (done a) = P a
+IfDone _ undefined = ⊥
+IfDone _ impossible = Unit
+
+abbrev pub HasNoThreadLocals : World → Type 0
+HasNoThreadLocals world = (id : ℕ) → bind (get_elem? world.memory id) (cleanup 0 id) ≡ none
+
+mod _ (program : Program) (Codes : ℕ → Type 0) where
+  abbrev pub IsResult : Value → Type 0
+  IsResult value = (code : ℕ) × (byte code ≡ value) × Codes code
+
+  -- Within this many steps it returns one of the codes, or starts to spin.
+  abbrev pub Settles : (steps : ℕ) → Thread → World → Type 0
+  Settles (suc n) (at_node (op (inr invocation) next) callers) world =
+      Settles n (at_node (root (enter program invocation)) (next ∷ callers)) world
+  Settles (suc n) (at_node (op (inl (reserve _)) next) callers) world =
+      Settles n (at_node (root (next tt)) callers) world
+  Settles (suc n) (at_node (op (inl (on_world (plain o))) next) callers) world =
+      (choice : MemoryChoice o)
+      → IfDone
+          (λ (it : MemoryAnswer o × World).
+            (it.1.sleepers ≡ []) × Settles n (at_node (root (next it.0)) callers) it.1)
+          (perform_plain program.declarations.target 0 o choice world)
+  Settles (suc n) (at_node (ret value) (caller ∷ callers)) world =
+      Settles n (at_node (root (caller value)) callers) world
+  Settles (suc _) (at_node (ret value) []) world = IsResult value × HasNoThreadLocals world
+  Settles (suc _) (at_node (choose (fin n) next) _) _ =
+      (choice : RattleTrees.Node.Choice (fin n)) → root (next choice) ≡ choose (fin n) next
+  Settles _ _ _ = ⊥
+
+  abbrev Invariant : State → Type 0
+  Invariant (running [ thread ] world) =
+      (world.sleepers ≡ []) × (steps : ℕ) × Settles steps thread world
+  Invariant (running _ _) = ⊥
+  Invariant (halted outcome _) =
+      ((value : Value) × (returned value ≡ outcome) × IsResult value)
+      ⊎ ((kind : AbortKind) × (aborted kind ≡ outcome))
+
+  after_own : (n : ℕ) (alone : Thread) {thread : Thread} {after : State} (world : World)
+      → StepBy program [ alone ] world 0 thread after
+      → world.sleepers ≡ []
+      → Settles (suc n) thread world
+      → Invariant after
+  after_own n _ _ (moves (calls _ _ _)) awake it = (awake, n, it)
+  after_own n _ _ (moves (reserves _ _ _)) awake it = (awake, n, it)
+  after_own n _ _ (moves (returns _ _ _)) awake it = (awake, n, it)
+  after_own n _ world (moves (chooses (fin _) _ callers choice)) awake it =
+      (awake, suc n, subst (λ m. Settles (suc n) (at_node m callers) world) (sym (it choice)) it)
+  after_own n _ _ (performs (plain o) next callers choice answer after p) _ it =
+      let later =
+        subst
+          (IfDone λ (result : MemoryAnswer o × World).
+            (result.1.sleepers ≡ []) × Settles n (at_node (root (next result.0)) callers) result.1)
+          p (it choice) in
+      (later.0, n, later.1)
+  after_own n _ _ (violates (plain o) next callers choice p) _ it = absurd (
+      subst
+        (IfDone λ (result : MemoryAnswer o × World).
+          (result.1.sleepers ≡ []) × Settles n (at_node (root (next result.0)) callers) result.1)
+        p (it choice))
+  after_own _ _ _ (halts (at_node (ret value) []) outcome ends) _ it =
+      inl (value, some-injective (returned value) outcome ends, it.0)
+  after_own _ _ _ (halts (at_node (op (inl (abort _)) _) _) _ _) _ never = absurd never
+  after_own _ _ _ (halts (at_node fault _) _ _) _ never = absurd never
+  after_own _ _ _ (halts _ outcome never) _ _ = absurd (none-ne-some outcome never)
+  after_own _ _ _ (exhausts {kind} _ _) _ _ = inr (kind, refl)
+  after_own _ _ _ (cleans_up _ id o p) _ it = absurd (none-ne-some o (sym (it.1 id) ∙ p))
+  after_own _ _ _ _ _ never = absurd never
+
+  after_step : {a b : State} → Step program a b → Invariant a → Invariant b
+  after_step (schedules [ alone ] world zero thread found _ step) (awake, suc n, it) =
+      after_own n alone world step awake
+        (subst (λ t. Settles (suc n) t world) (some-injective alone thread found) it)
+  after_step (schedules [ _ ] _ zero _ _ _ _) (_, zero, never) = absurd never
+  after_step (schedules [ _ ] _ (suc _) thread never _ _) _ = absurd (none-ne-some thread never)
+  after_step (wakes_up [ _ ] world id asleep) it =
+      absurd (false≢true ((λ i. is_asleep (record world { sleepers = sym it.0 i }) id) ∙ asleep))
+  after_step (pauses _) it = it
+  after_step _ never = absurd never
+
+  after_steps : {a b : State} → Steps program a b → Invariant a → Invariant b
+  after_steps (Steps.no_steps _) it = it
+  after_steps (first_step step more) it = after_steps more (after_step step it)
+
+  mod _ (config : RuntimeConfig)
+      (no_statics : (state : State)
+        → Starts program (main_call 0) state
+        → running [ new_thread (main_call 0) ] untouched ≡ state)
+      (steps : ℕ) (settles : Settles steps (new_thread (main_call 0)) untouched) where
+    at_first : (state : State) → Starts program (main_call 0) state → Invariant state
+    at_first state starts = subst Invariant (no_statics state starts) (refl, steps, settles)
+
+    pub settled_is_safe : IsSafe (source_of program (main_call 0) (record config { inputs = none }))
+    settled_is_safe outcome trace (a, starts, taken) =
+        let Shown = λ (it : Outcome).
+          (status : Status) × (shown : List Event) × Shows (halted it trace) status shown in
+        ∣ elim (after_steps taken (at_first a starts)) [
+          | inl (_, p, (code, q, _)) ↦
+              subst Shown (ap returned q ∙ p) (Status.exited code, _, Shows.has_returned)
+          | inr (_, p) ↦ subst Shown p (_, _, Shows.has_aborted)
+        ] ∣₁
+
+    at_any_time : (run : Run program)
+        → Starts program (main_call 0) (run.state 0)
+        → (time : ℕ) → Invariant (run.state time)
+    at_any_time run starts zero = at_first (run.state 0) starts
+    at_any_time run starts (suc time) = after_step (run.step time) (at_any_time run starts time)
+
+    pub exits_no_other_way : (code : ℕ)
+        → ¬ (Codes code)
+        → ¬ (
+            Allows
+              (source_of program (main_call 0) (record config { inputs = none }))
+              nothing_hangs
+              (showing (Status.exited code)))
+    exits_no_other_way code is_other allowed =
+        ∥∥₁_elim allowed ⊥_prop
+          λ why. refuted (why.explains 0).0 refl (at_any_time why.run why.starts (why.clock 0))
+      where
+        refuted : {state : State} {status : Status} {shown : List Event}
+            → Shows state status shown
+            → status ≡ Status.exited code
+            → Invariant state
+            → ⊥
+        refuted Shows.has_returned p (inl (_, q, (own, r, holds))) =
+            let same : own ≡ code = grind_qf only (p, q, r) in is_other (subst Codes same holds)
+        refuted Shows.has_returned _ (inr (_, never)) = grind_qf only never
+        refuted (Shows.has_exited _ _ _ _) _ (inl (_, never, _)) = grind_qf only never
+        refuted (Shows.has_exited _ _ _ _) _ (inr (_, never)) = grind_qf only never
+        refuted _ never _ = grind_qf only never
+
+  mod _ (foreign : ForeignScripts program) where
+    -- The same for a script, which computes where a tree doesn't.
+    abbrev pub ScriptSettles : (steps : ℕ) → Script Value → List ScriptCaller → World → Type 0
+    ScriptSettles (suc n) (op_script (inr invocation) next) callers world =
+        ScriptSettles n (scripted_enter program foreign invocation).script (next ∷ callers) world
+    ScriptSettles (suc n) (op_script (inl (reserve _)) next) callers world =
+        ScriptSettles n (next tt) callers world
+    ScriptSettles (suc n) (op_script (inl (on_world (plain o))) next) callers world =
+        (choice : MemoryChoice o)
+        → IfDone
+            (λ (it : MemoryAnswer o × World).
+              (it.1.sleepers ≡ []) × ScriptSettles n (next it.0) callers it.1)
+            (perform_plain program.declarations.target 0 o choice world)
+    ScriptSettles (suc n) (ret_script value) (caller ∷ callers) world =
+        ScriptSettles n (caller value) callers world
+    ScriptSettles (suc _) (ret_script value) [] world = IsResult value × HasNoThreadLocals world
+    ScriptSettles _ _ _ _ = ⊥
+
+    when_done : {A : Type 0} {P Q : A → Type 0}
+        → ((a : A) → P a → Q a)
+        → (result : Result A) → IfDone P result
+        → IfDone Q result
+    when_done each (done a) it = each a it
+    when_done _ undefined never = never
+    when_done _ impossible _ = tt
+
+    by_script : (steps : ℕ) (script : Script Value) (callers : List ScriptCaller) (world : World)
+        → ScriptSettles steps script callers world
+        → Settles steps (thread_of (script, callers)) world
+    by_script (suc n) (op_script (inr invocation) next) callers world p =
+        let it = scripted_enter program foreign invocation in
+        at_root (λ t. Settles (suc n) t world) _ _
+          (subst (λ tree. Settles n (at_node (root tree) (callers_of (next ∷ callers))) world)
+            (it.denotes tt) (by_script n it.script (next ∷ callers) world p))
+    by_script (suc n) (op_script (inl (reserve _)) next) callers world p =
+        at_root (λ t. Settles (suc n) t world) _ _ (by_script n (next tt) callers world p)
+    by_script (suc n) (op_script (inl (on_world (plain o))) next) callers world p =
+        at_root (λ t. Settles (suc n) t world) _ _
+          λ choice.
+            when_done
+              (λ (it : MemoryAnswer o × World) q. (q.0, by_script n (next it.0) callers it.1 q.1))
+              (perform_plain program.declarations.target 0 o choice world) (p choice)
+    by_script (suc n) (ret_script value) (caller ∷ callers) world p =
+        at_root (λ t. Settles (suc n) t world) _ _ (by_script n (caller value) callers world p)
+    by_script (suc n) (ret_script value) [] world p = at_root (λ t. Settles (suc n) t world) _ _ p
+    by_script _ _ _ _ never = absurd never
+
+    pub settles_by_script : (steps : ℕ)
+        → ScriptSettles steps (op_script (inr (main_call 0)) ret_script) [] untouched
+        → Settles steps (new_thread (main_call 0)) untouched
+    settles_by_script steps it =
+        subst (λ n. Settles steps (at_node n []) untouched)
+          (root-node {E = Op ⊕ Call} (op (inr (main_call 0)) pure))
+          (by_script steps (op_script (inr (main_call 0)) ret_script) [] untouched it)

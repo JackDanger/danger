@@ -1,0 +1,286 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For a pass that answers each step of the source with some steps of the target, whose memory may
+-- lag behind. The target may stand still only at steps that the source can't take forever.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.wide_run.specs.Calls use Calls, EachLeavesRom
+from Rattle.wide_run.specs.Lemmas.Trailing use
+    Opens, Trails, Trails-refines, both_call, both_return, opens_later, opens_now, source_arrives,
+    source_halts, source_steps, target_steps
+from Rattle.wide_run.specs.Run use
+    Act, AreBytes, AreWords, Around, Bytes, Fresh, Fun, Junk, LeavesRom, Mem, Refinement, call, go,
+    grant, refill, ret, stuck, ◌⊑◌
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Phase : Type 0 where
+  before : (may_stop : Bool) → Phase
+  answered : List ℕ → Bytes → Around → Phase
+
+pub record Goal (S : Type 0) : Type 1 where
+  pub Arrived : Phase → S → Mem → Type 0
+  pub Returned : List ℕ → Mem → Type 0
+
+-- The target's answer to one step. It has the rules of `Run`, and stops where the two are related
+-- again.
+pub data Replies (X : Calls) (f : Fun) (Q : Goal f.S) : Phase → f.S → Mem → Type 0 where
+  arrives : {phase : Phase} {s : f.S} {m : Mem} → Q.Arrived phase s m → Replies X f Q phase s m
+  goes : {phase : Phase} {s : f.S} {m : Mem} (k : Junk → f.S) (m' : Mem)
+      → f.act s m ≡ go k m'
+      → ((z : Junk) → Replies X f Q phase (k z) m')
+      → Replies X f Q phase s m
+  moves : {may_stop : Bool} {s : f.S} {m : Mem} (k : Junk → f.S) (m' : Mem)
+      → f.act s m ≡ go k m'
+      → ((z : Junk) → Replies X f Q (before true) (k z) m')
+      → Replies X f Q (before may_stop) s m
+  calls : {may_stop : Bool} {s : f.S} {m : Mem} (g : ℕ) (ws : List ℕ) (k : List ℕ → Junk → f.S)
+      → f.act s m ≡ call g ws k
+      → (need : X.Need g ws m)
+      → ((rs : List ℕ) (at : Bytes) (w : Around) (z : Junk)
+          → AreWords rs
+          → AreBytes at
+          → X.Gives g ws m need rs at w
+          → Replies X f Q (answered rs at w) (k rs z) (refill m at w))
+      → Replies X f Q (before may_stop) s m
+  returns : {may_stop : Bool} {s : f.S} {m : Mem} (rs : List ℕ)
+      → f.act s m ≡ ret rs
+      → Q.Returned rs m
+      → Replies X f Q (before may_stop) s m
+
+pub record MayPause (at_line may_stop : Bool) : Type 0 where
+  pub allows : at_line ≡ true → may_stop ≡ true
+
+pub only_at_lines : {at_line : Bool} → MayPause at_line at_line
+only_at_lines = record { allows = λ it. it }
+
+pub stands_still :
+    {X : Calls} {f : Fun} {Q : Goal f.S} {may_stop : Bool} {s : f.S} {m : Mem}
+    ⦃may : MayPause true may_stop⦄
+    → Replies X f Q (before true) s m
+    → Replies X f Q (before may_stop) s m
+stands_still {X} {f} {Q} {s} {m} ⦃may⦄ =
+    subst (λ it. Replies X f Q (before it) s m) (sym (may.allows refl))
+
+abbrev pub has_lines : {Line : Type 0} → List Line → Bool
+has_lines [] = false
+has_lines (_ ∷ _) = true
+
+-- The steps of the source at which the target may stand still.
+pub record Pauses (f : Fun) : Type 0 where
+  pub may_pause : f.S → Bool
+  pub measure : f.S → ℕ
+  pub falls : (s : f.S) (m m' : Mem) (k : Junk → f.S) (z : Junk)
+      → may_pause s ≡ true
+      → f.act s m ≡ go k m'
+      → measure (k z) < measure s
+
+abbrev pub no_pauses : (f : Fun) → Pauses f
+no_pauses _ = record {
+  may_pause = λ _. false;
+  measure = λ _. 0;
+  falls = λ _ _ _ _ _ never _. absurd (false≢true never);
+}
+
+-- The source goes on alone, with some junk, until P holds or it is stuck.
+pub data Soon (f : Fun) (P : f.S → Mem → Type 0) : f.S → Mem → Type 0 where
+  soon_here : {s : f.S} {m : Mem} → P s m → Soon f P s m
+  soon_stuck : {s : f.S} {m : Mem} → f.act s m ≡ stuck → Soon f P s m
+  soon_after : {s : f.S} {m : Mem} (k : Junk → f.S) (m' : Mem)
+      → f.act s m ≡ go k m'
+      → (z : Junk) → Soon f P (k z) m'
+      → Soon f P s m
+
+mod _ (f f' : Fun) (pauses : Pauses f) (R : f.S → Mem → f'.S → Mem → Type 0) where
+  -- With a step or more, the target comes to where it is related to the source at s.
+  abbrev pub CatchesUp : Calls → Goal f'.S → (t : f'.S) (n : Mem) (s : f.S) (m : Mem) → Type 0
+  CatchesUp X Q t n s m =
+      ((t' : f'.S) (n' : Mem) → R s m t' n' → Replies X f' Q (before true) t' n')
+      → Replies X f' Q (before false) t n
+
+  pub record Lags (X : Calls) (Q : Goal f'.S) : Type 0 where
+    -- The second way on is for a source that runs ahead alone.
+    pub on_go : (s : f.S) (m m' : Mem) (t : f'.S) (n : Mem) (k : Junk → f.S)
+        → R s m t n
+        → f.act s m ≡ go k m'
+        → ((z : Junk) (t' : f'.S) (n' : Mem)
+            → R (k z) m' t' n'
+            → Replies X f' Q (before true) t' n')
+        → (pauses.may_pause s ≡ false
+            → (z : Junk) (t' : f'.S) (n' : Mem) → Soon f (CatchesUp X Q t' n') (k z) m'
+            → Replies X f' Q (before false) t' n')
+        → Replies X f' Q (before (pauses.may_pause s)) t n
+    pub on_call :
+        (s : f.S) (m : Mem) (t : f'.S) (n : Mem) (g : ℕ) (ws : List ℕ) (k : List ℕ → Junk → f.S)
+        → R s m t n
+        → f.act s m ≡ call g ws k
+        → (need : X.Need g ws m)
+        → ((rs : List ℕ) (at : Bytes) (w : Around) (z : Junk) (t' : f'.S) (n' : Mem)
+            → AreWords rs
+            → AreBytes at
+            → X.Gives g ws m need rs at w
+            → R (k rs z) (refill m at w) t' n'
+            → Replies X f' Q (answered rs at w) t' n')
+        → Replies X f' Q (before (pauses.may_pause s)) t n
+    pub on_ret : (s : f.S) (m : Mem) (t : f'.S) (n : Mem) (rs : List ℕ)
+        → R s m t n
+        → f.act s m ≡ ret rs
+        → Q.Returned rs m
+        → Replies X f' Q (before (pauses.may_pause s)) t n
+
+  abbrev Trailing : Bool → f.S → Mem → f'.S → Mem → Type 0
+  Trailing = Trails f f' R
+
+  mod _ (s : f.S) (m : Mem) where
+    -- The target may call only as the source does here.
+    abbrev source_calls : (k : List ℕ → Junk → f.S) → Calls
+    source_calls k = record {
+      Need = λ g ws n. (m ≡ n) × (f.act s m ≡ call g ws k);
+      Gives = λ _ _ n _ _ at _. LeavesRom n at;
+    }
+
+    abbrev MayStop : (moved : Bool) → Type 0
+    MayStop moved = (moved ≡ true) ⊎ (pauses.may_pause s ≡ true)
+
+    abbrev source_goal : (k : List ℕ → Junk → f.S) → Goal f'.S
+    source_goal k = record {
+      Arrived = elim [
+        | before true ↦ λ t n. (moved : Bool) → MayStop moved → Trailing moved s m t n
+        | before false ↦ λ t n. (moved : Bool) → Trailing moved s m t n
+        | answered rs at w ↦ Opens f f' R (k rs) (refill m at w)
+      ];
+      Returned = λ rs n. (m ≡ n) × (f.act s m ≡ ret rs);
+    }
+
+    mod _ (k : List ℕ → Junk → f.S) where
+      abbrev Meant : Phase → f'.S → Mem → Type 0
+      Meant (before may_stop) t n =
+          (moved : Bool) → (may_stop ≡ true → MayStop moved) → Trailing moved s m t n
+      Meant (answered rs at w) t n = Opens f f' R (k rs) (refill m at w) t n
+
+      meant : {phase : Phase} {t : f'.S} {n : Mem}
+          → Replies (source_calls k) f' (source_goal k) phase t n
+          → Meant phase t n
+      meant (arrives {phase = before true} trails) = λ moved may_stop. trails moved (may_stop refl)
+      meant (arrives {phase = before false} trails) = λ moved _. trails moved
+      meant (arrives {phase = answered _ _ _} opens) = opens
+      meant (goes {phase = before _} k' n' e rest) =
+          λ _ _. target_steps k' n' e λ z. meant (rest z) true λ _. inl refl
+      meant (goes {phase = answered _ _ _} k' n' e rest) = opens_later k' n' e λ z. meant (rest z)
+      meant (moves k' n' e rest) =
+          λ _ _. target_steps k' n' e λ z. meant (rest z) true λ _. inl refl
+      meant {t} {n} (calls g ws k' e need rest) = λ moved _.
+          subst (λ it. Trailing moved s it t n) (sym need.0)
+            (both_call g ws k k' (subst (λ it. f.act s it ≡ call g ws k) need.0 need.1) e
+              λ rs at w z words bytes given.
+                subst (λ it. Opens f f' R (k rs) (refill it at w) (k' rs z) (refill n at w)) need.0
+                  (meant (rest rs at w z words bytes given)))
+      meant {t} {n} (returns rs e same) = λ moved _.
+          subst (λ it. Trailing moved s it t n) (sym same.0)
+            (both_return rs (subst (λ it. f.act s it ≡ ret rs) same.0 same.1) e)
+
+      runs_ahead : {t : f'.S} {n later : Mem} {ahead : f.S}
+          → pauses.may_pause s ≡ false
+          → Soon f (CatchesUp (source_calls k) (source_goal k) t n) ahead later
+          → ((moved : Bool) (t' : f'.S) (n' : Mem)
+              → Trailing moved ahead later t' n'
+              → Trailing moved s m t' n')
+          → ((t' : f'.S) (n' : Mem) → R ahead later t' n' → Trailing true s m t' n')
+          → Replies (source_calls k) f' (source_goal k) (before false) t n
+      runs_ahead no_pause (soon_here catches_up) _ arrive = catches_up λ t' n' related. arrives λ _.
+          elim [
+            | inl has_moved ↦
+                subst (λ it. Trailing it s m t' n') (sym has_moved) (arrive t' n' related)
+            | inr never ↦ absurd (false≢true (sym no_pause ∙ never))
+          ]
+      runs_ahead _ (soon_stuck e) back _ = arrives λ moved. back moved _ _ (source_halts e)
+      runs_ahead no_pause (soon_after next m' e z rest) back _ =
+          runs_ahead no_pause rest (λ moved t' n' h. back moved t' n' (source_steps next m' e z h))
+            λ t' n' related. back true t' n' (source_arrives next m' e z related)
+
+  mod _ (lags : (X : Calls) → EachLeavesRom X → (Q : Goal f'.S) → Lags X Q) where
+    answers : (s : f.S) (m : Mem) (t : f'.S) (n : Mem)
+        → R s m t n
+        → ((s' : f.S) (m' : Mem) (t' : f'.S) (n' : Mem)
+            → pauses.measure s' < pauses.measure s
+            → R s' m' t' n'
+            → (moved : Bool) → Trailing moved s' m' t' n')
+        → (moved : Bool) (action : Act f.S) → f.act s m ≡ action
+        → Trailing moved s m t n
+    answers _ _ _ _ _ _ _ stuck e = source_halts e
+    answers s m t n r sooner moved (go k m') e =
+        let no_call = λ (_ : List ℕ) (_ : Junk). s in
+        let it =
+          lags (source_calls s m no_call) (λ _ _ _ _ _ _ _ given. given)
+            (source_goal s m no_call) in
+        meant s m no_call
+          (it.on_go s m m' t n k r e
+            (λ z t' n' related. arrives λ has_moved. elim [
+              | inl same ↦
+                  subst (λ b. Trailing b s m t' n') (sym same) (source_arrives k m' e z related)
+              | inr pause ↦
+                  source_steps k m' e z
+                    (sooner _ _ _ _ (pauses.falls s m m' k z pause e) related has_moved)
+            ])
+            λ no_pause z _ _ soon.
+              runs_ahead s m no_call no_pause soon (λ _ _ _. source_steps k m' e z)
+                λ _ _. source_arrives k m' e z)
+          moved λ pause. inr pause
+    answers s m t n r _ moved (call g ws k) e =
+        let it = lags (source_calls s m k) (λ _ _ _ _ _ _ _ given. given) (source_goal s m k) in
+        meant s m k
+          (it.on_call s m t n g ws k r e (refl, e)
+            λ _ _ _ z _ _ _ _ _ related. arrives (opens_now z related))
+          moved λ pause. inr pause
+    answers s m t n r _ moved (ret rs) e =
+        let no_call = λ (_ : List ℕ) (_ : Junk). s in
+        let it =
+          lags (source_calls s m no_call) (λ _ _ _ _ _ _ _ given. given)
+            (source_goal s m no_call) in
+        meant s m no_call (it.on_ret s m t n rs r e (refl, e)) moved λ pause. inr pause
+
+    trails : (bound : ℕ) (s : f.S) (m : Mem) (t : f'.S) (n : Mem)
+        → pauses.measure s < bound
+        → R s m t n
+        → (moved : Bool) → Trailing moved s m t n
+    trails zero _ _ _ _ never _ _ = absurd (omega never)
+    trails (suc bound) s m t n below r moved =
+        answers s m t n r (λ s' m' t' n' less. trails bound s' m' t' n' (omega (below, less))) moved
+          _ refl
+
+    pub Lags-refines-given : (Given : Mem → Type 0)
+        → f'.area ≡ f.area
+        → ((base : ℕ) (ws : List ℕ) (m : Mem) (at : Bytes) (z' : Junk)
+            → Given m
+            → AreWords ws
+            → Fresh m base f.area at
+            → (z : Junk) × R
+                (f.enter base ws z)
+                (grant m base f.area at)
+                (f'.enter base ws z')
+                (grant m base f.area at))
+        → Refinement Given f f'
+    Lags-refines-given Given area start =
+        Trails-refines f f' R (λ s m t n r. trails (suc (pauses.measure s)) s m t n omega r false)
+          Given area
+          λ base ws m at z' given words fresh.
+            let first = start base ws m at z' given words fresh in opens_now first.0 first.1
+
+  pub Lags-refines :
+      f'.area ≡ f.area
+      → ((X : Calls) (Q : Goal f'.S) → Lags X Q)
+      → ((base : ℕ) (ws : List ℕ) (m : Mem) (at : Bytes) (z' : Junk)
+          → AreWords ws
+          → Fresh m base f.area at
+          → (z : Junk) × R
+              (f.enter base ws z)
+              (grant m base f.area at)
+              (f'.enter base ws z')
+              (grant m base f.area at))
+      → f ⊑ f'
+  unfolding ◌⊑◌
+  Lags-refines area lags start =
+      Lags-refines-given (λ X _. lags X) (λ _. Unit {0}) area
+        λ base ws m at z' _ words fresh. start base ws m at z' words fresh

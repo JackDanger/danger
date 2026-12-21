@@ -1,0 +1,388 @@
+// Modified by Anthropic, 2026-12-14
+
+//! It takes the same steps as the lawful heap, so equal elements come out in the same order.
+
+use crate::alloc::AllocError;
+use crate::collections::binary_heap::sifting::{is_cheaper_to_rebuild, lower_root, raise, sink};
+use crate::collections::binary_heap::{self as lawful, Drain, IntoIter, Iter, push_each};
+use crate::fmt::{self, Debug, Formatter};
+use crate::guard::{Finish, Guard};
+use crate::vec::{self, Vec};
+use ::alloc::retained;
+use core::cmp::Ordering;
+use core::lang::rust::{LooseOrd, LoosePartialOrd};
+use core::mem;
+use core::ops::{Deref, DerefMut};
+use core::slice::sort::Order;
+
+#[derive(Clone, Drop)]
+#[keyed_by(LooseOrd)]
+pub struct BinaryHeap<T>(Vec<T>);
+
+impl<T> BinaryHeap<T> {
+    pub const fn new() -> Self
+        ensures { length result.field-0 ≡ 0 }
+    {
+        BinaryHeap(Vec::new())
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self
+        ensures { length result.field-0 ≡ 0 }
+    {
+        BinaryHeap(Vec::with_capacity(capacity))
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.field-0 }
+    {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now.field-0) 0 }
+    {
+        self.0.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        self.0.reserve(additional);
+    }
+
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.0.reserve_exact(additional);
+    }
+
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocError> {
+        self.0.try_reserve(additional)
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
+    }
+
+    pub fn peek(&self) -> Option<&T> {
+        self.as_slice().first()
+    }
+
+    pub fn iter(&self) -> Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    pub fn drain(&mut self) -> Drain<'_, T> {
+        let empty = Vec::with_capacity(self.0.capacity());
+        Drain::new(mem::replace(&mut self.0, empty))
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        let BinaryHeap(elements) = self;
+        elements
+    }
+}
+
+impl<T: Drop> BinaryHeap<T> {
+    #[partial]
+    #[never_panics]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl<T: LooseOrd> BinaryHeap<T> {
+    #[partial]
+    #[never_panics]
+    pub fn push(&mut self, value: T) {
+        let place = self.0.len();
+        self.0.push(value);
+        raise(self.0.as_mut_slice(), place, &mut ByAtMost);
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn pop(&mut self) -> Option<T> {
+        let last = self.0.pop()?;
+        if self.0.is_empty() {
+            return Some(last);
+        }
+
+        let elements = self.0.as_mut_slice();
+        let greatest = mem::replace(&mut elements[0], last);
+        let place = lower_root(elements, &mut ByAtMost);
+        raise(elements, place, &mut ByAtMost);
+        Some(greatest)
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn peek_mut(&mut self) -> Option<PeekMut<'_, T>> {
+        if self.0.is_empty() {
+            return None;
+        }
+        Some(PeekMut(Guard::new(Peeked {
+            heap: self,
+            is_touched: false,
+        })))
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn append(&mut self, other: &mut Self) {
+        if self.len() < other.len() {
+            mem::swap(self, other);
+        }
+        let start = self.0.len();
+        self.0.append(&mut other.0);
+        self.mend_from(start);
+    }
+
+    /// It puts the elements from `start` on in their places.
+    #[partial]
+    #[never_panics]
+    fn mend_from(&mut self, start: usize)
+        requires { start ≤ length self.old.field-0 }
+    {
+        let elements = self.0.as_mut_slice();
+        let len = elements.len();
+        if is_cheaper_to_rebuild(start, len) {
+            return make_heap(elements);
+        }
+        for place in start..len {
+            raise(elements, place, &mut ByAtMost);
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn into_sorted_vec(self) -> Vec<T> {
+        let mut elements = self.into_vec();
+        let mut unsorted = elements.as_mut_slice();
+        while unsorted.len() > 1 {
+            let last = unsorted.len() - 1;
+            unsorted.swap(0, last);
+            unsorted = unsorted.split_at_mut(last).0;
+            sink(unsorted, 0, &mut ByAtMost);
+        }
+        elements
+    }
+}
+
+impl<T: LooseOrd + Drop> BinaryHeap<T> {
+    #[partial]
+    #[never_panics]
+    pub fn retain<F: FnMut(&T) -> bool + Unconditional + Drop>(&mut self, keep: F) {
+        let (kept, stayed) = retained(mem::take(&mut self.0), keep);
+        self.0 = kept;
+        self.mend_from(stayed);
+    }
+}
+
+pub struct PeekMut<'a, T>(Guard<Peeked<'a, T>>);
+
+#[derive(Drop)]
+struct Peeked<'a, T> {
+    heap: &'a mut BinaryHeap<T>,
+
+    /// Whether the first element may have changed.
+    is_touched: bool,
+
+    ghost has_first: { 0 < length heap.old.field-0 },
+}
+
+impl<'a, T: LooseOrd> PeekMut<'a, T> {
+    #[partial]
+    #[never_panics]
+    pub fn pop(this: PeekMut<'a, T>) -> T {
+        let PeekMut(guard) = this;
+        let Peeked {
+            heap,
+            is_touched: _,
+        } = guard.into_inner();
+        let greatest = heap.0.swap_remove(0);
+        sink(heap.0.as_mut_slice(), 0, &mut ByAtMost);
+        greatest
+    }
+}
+
+impl<T: LooseOrd + Drop> Drop for PeekMut<'_, T> {
+    #[partial]
+    #[never_panics]
+    fn drop(&mut self);
+}
+
+impl<T: LooseOrd> Finish for Peeked<'_, T> {
+    #[inline]
+    #[partial]
+    #[never_panics]
+    fn finish(self) {
+        let Peeked { heap, is_touched } = self;
+        if is_touched {
+            sink(heap.0.as_mut_slice(), 0, &mut ByAtMost);
+        }
+    }
+}
+
+impl<T> Deref for PeekMut<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0.heap.0[0]
+    }
+}
+
+impl<T> DerefMut for PeekMut<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.is_touched = true;
+        &mut self.0.heap.0[0]
+    }
+}
+
+impl<T> BinaryHeap<T> {
+    pub fn from_native(lawful: lawful::BinaryHeap<T>) -> Self
+    where
+        T: Ord,
+    {
+        BinaryHeap(lawful.into_vec())
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn into_native(self) -> lawful::BinaryHeap<T>
+    where
+        T: Ord,
+    {
+        lawful::BinaryHeap::<T>::from(self.into_vec())
+    }
+}
+
+impl<T: LooseOrd> From<Vec<T>> for BinaryHeap<T> {
+    #[partial]
+    #[never_panics]
+    fn from(mut elements: Vec<T>) -> Self {
+        make_heap(elements.as_mut_slice());
+        BinaryHeap(elements)
+    }
+}
+
+#[partial]
+#[never_panics]
+fn make_heap<T: LooseOrd>(elements: &mut [T]) {
+    let mut place = elements.len() / 2;
+    while place > 0 {
+        place -= 1;
+        sink(elements, place, &mut ByAtMost);
+    }
+}
+
+impl<T: LooseOrd + Drop, const N: usize> From<[T; N]> for BinaryHeap<T> {
+    #[partial]
+    #[never_panics]
+    fn from(elements: [T; N]) -> Self {
+        Self::from(vec::from_array(elements))
+    }
+}
+
+impl<T> From<BinaryHeap<T>> for Vec<T> {
+    fn from(heap: BinaryHeap<T>) -> Vec<T> {
+        heap.into_vec()
+    }
+}
+
+impl<T> Default for BinaryHeap<T> {
+    ghost is_default = { λ it. length it.field-0 ≡ 0 };
+
+    fn default() -> Self {
+        BinaryHeap::new()
+    }
+}
+
+impl<T: Debug> Debug for BinaryHeap<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T: LooseOrd + Drop> Extend<T> for BinaryHeap<T> {
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        let start = self.0.len();
+        push_each(&mut self.0, items.into_iter());
+        self.mend_from(start);
+    }
+}
+
+impl<'a, T: LooseOrd + Copy + 'a> Extend<&'a T> for BinaryHeap<T> {
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = &'a T> + Drop,
+        I::IntoIter: Drop,
+    {
+        self.extend(items.into_iter().copied());
+    }
+}
+
+impl<T: LooseOrd> FromIterator<T> for BinaryHeap<T> {
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> Self
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut elements: Vec<T> = Vec::new();
+        elements.extend(items);
+        Self::from(elements)
+    }
+}
+
+impl<T> IntoIterator for BinaryHeap<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    fn into_iter(self) -> IntoIter<T> {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a BinaryHeap<T> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}
+
+/// It asks only `<=`, so an element counts as less than one that it can't be compared with.
+#[derive(Drop)]
+struct ByAtMost;
+
+impl<level l, T: LooseOrd> Order<l, T> for ByAtMost {
+    ghost goes_by = { λ _ _. Lift {0, l} ⊥ };
+
+    #[inline]
+    fn is_less(&mut self, left: &T, right: &T) -> bool {
+        let ordering = if T::le(right, left) {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+        ordering.is_lt()
+    }
+}

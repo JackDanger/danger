@@ -1,0 +1,692 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each operation's form, if the processor has one.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from RattleAssembly.Bytes use
+    Form, Place, Prefix, bit, direct, evex, exactly, fits, indirect, legacy, load_constant,
+    low_bytes, no_prefix, prefix_66, prefix_f2, prefix_f3, rex_bytes, vex
+use RattleAssembly.Floats as F
+from RattleAssembly.Operands use
+    Address, Operand, Shift, Width, imm, left, mem, reg, right, right_signed, size_of, width32,
+    width64, wrap
+from RattleAssembly.Operations use Operation, clear_high_halves, scalar, vector, wide
+use RattleAssembly.Scalar as S
+from RattleAssembly.State use Register, Size, bits, bytes, number, size16, size32, size64, size8
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from RattleIeee.Arithmetic use ties_away, ties_even, toward_negative, toward_positive, toward_zero
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ## Operands
+
+abbrev pub is_wide : Width → Bool
+is_wide width32 = false
+is_wide width64 = true
+
+abbrev pub is_long : V.Length → Bool
+is_long V.bits128 = false
+is_long _ = true
+
+abbrev pub is_short : V.Length → Bool
+is_short V.bits512 = false
+is_short _ = true
+
+abbrev pub place_of : Operand → Place
+place_of (reg r) = direct (number r)
+place_of (mem a) = indirect a
+place_of (imm _) = direct 0
+
+abbrev pub source_place : V.Source → Place
+source_place (V.vreg index) = direct index
+source_place (V.vaddress a) = indirect a
+
+abbrev pub is_index : Option (Register × Size) → Bool
+is_index (some index) = not (eqb (number index.0) 4)
+is_index none = true
+
+abbrev pub is_address : Address → Bool
+is_address a = is_index a.index && ltb a.offset (2 ^ 64) && fits 32 64 a.offset
+
+abbrev pub is_place : Operand → Bool
+is_place (reg _) = true
+is_place (mem a) = is_address a
+is_place (imm _) = false
+
+abbrev pub is_vector : ℕ → Bool
+is_vector index = ltb index 16
+
+abbrev pub is_source : V.Source → Bool
+is_source (V.vreg index) = is_vector index
+is_source (V.vaddress a) = is_address a
+
+-- ## General registers
+
+abbrev pub condition_code : S.Condition → ℕ
+condition_code S.below = 2
+condition_code S.above_or_equal = 3
+condition_code S.equal = 4
+condition_code S.not_equal = 5
+condition_code S.below_or_equal = 6
+condition_code S.above = 7
+condition_code S.negative = 8
+condition_code S.not_negative = 9
+condition_code S.less = 12
+condition_code S.greater_or_equal = 13
+condition_code S.less_or_equal = 14
+condition_code S.greater = 15
+
+abbrev pub binary_code : S.Binary → ℕ
+binary_code S.plus = 0
+binary_code S.or_bits = 1
+binary_code S.plus_carry = 2
+binary_code S.minus_carry = 3
+binary_code S.and_bits = 4
+binary_code S.minus = 5
+binary_code S.xor_bits = 6
+binary_code S.compare = 7
+
+abbrev pub shift_code : Shift → ℕ
+shift_code left = 4
+shift_code right = 5
+shift_code right_signed = 7
+
+abbrev pub shift_prefix : Shift → Prefix
+shift_prefix left = prefix_66
+shift_prefix right = prefix_f2
+shift_prefix right_signed = prefix_f3
+
+abbrev pub count_opcode : S.Count → ℕ
+count_opcode S.of_ones = 0x0fb8
+count_opcode S.of_leading_zeros = 0x0fbd
+count_opcode S.of_trailing_zeros = 0x0fbc
+
+abbrev pub plain : Width → (opcode register : ℕ) → Place → (constant : List ℕ) → Form
+plain w = legacy no_prefix false (is_wide w)
+
+abbrev pub is_late_byte : Place → Bool
+is_late_byte (direct r) = leb 4 r
+is_late_byte (indirect _) = false
+
+abbrev pub on_byte : Width → (opcode register : ℕ) → Place → Form
+on_byte w opcode r place = legacy no_prefix (is_late_byte place) (is_wide w) opcode r place []
+
+abbrev pub constant_form : (register n : ℕ) → Form
+constant_form r n = cond (ltb n (2 ^ 32)) (load_constant false r (low_bytes 4 n)) (
+    cond (fits 32 64 n) (plain width64 0xc7 0 (direct r) (low_bytes 4 n))
+      (load_constant true r (low_bytes 8 n)))
+
+abbrev pub move_form : Size → (register : ℕ) → Place → Form
+move_form size8 r place = on_byte width32 0x0fb6 r place
+move_form size16 r place = plain width32 0x0fb7 r place []
+move_form size32 r place = plain width32 0x8b r place []
+move_form size64 r place = plain width64 0x8b r place []
+
+abbrev pub signed_form : Size → (register : ℕ) → Place → Form
+signed_form size8 r place = on_byte width64 0x0fbe r place
+signed_form size16 r place = plain width64 0x0fbf r place []
+signed_form size32 r place = plain width64 0x63 r place []
+signed_form size64 r place = move_form size64 r place
+
+-- The opcode is that for bytes, and the next one serves the other sizes.
+abbrev pub at_size :
+    Size → (needs_rex : Bool) (opcode register : ℕ) → Place → (constant : List ℕ) → Form
+at_size size8 needs_rex opcode = legacy no_prefix needs_rex false opcode
+at_size size16 _ opcode = legacy prefix_66 false false (opcode + 1)
+at_size size32 _ opcode = plain width32 (opcode + 1)
+at_size size64 _ opcode = plain width64 (opcode + 1)
+
+abbrev pub with_register : Size → (opcode register : ℕ) → Place → Form
+with_register size opcode r place = at_size size (leb 4 r || is_late_byte place) opcode r place []
+
+abbrev pub with_whole_constant : Size → (opcode code : ℕ) → Place → (n : ℕ) → Form
+with_whole_constant size opcode code place n =
+    at_size size (is_late_byte place) opcode code place (low_bytes (min 4 (bytes size)) n)
+
+abbrev pub update_form : Size → (code : ℕ) → Place → Operand → Form
+update_form size code place (reg r) = with_register size (8 * code) (number r) place
+update_form size8 code place (imm n) = with_whole_constant size8 0x80 code place (wrap size8 n)
+update_form size code place (imm n) =
+    cond (fits 8 (bits size) (wrap size n))
+      (at_size size false 0x82 code place (low_bytes 1 (wrap size n)))
+      (with_whole_constant size 0x80 code place (wrap size n))
+update_form _ _ _ (mem _) = exactly []
+
+abbrev pub pick_form : S.Pick → (is_wide : Bool) (to from : ℕ) → Place → (constant : List ℕ) → Form
+pick_form S.and_not w = vex no_prefix false w 0x2f2
+pick_form S.extract w = vex prefix_f3 false w 0x2f5
+pick_form S.deposit w = vex prefix_f2 false w 0x2f5
+
+abbrev pub is_constant : Size → ℕ → Bool
+is_constant size64 n = fits 32 64 (wrap size64 n)
+is_constant _ _ = true
+
+abbrev pub updates : S.Binary → Size → Operand → Bool
+updates S.plus_carry _ _ = false
+updates S.minus_carry _ _ = false
+updates _ _ (reg _) = true
+updates _ _ (mem _) = false
+updates _ size (imm n) = is_constant size n
+
+abbrev pub with_constant : Width → (code : ℕ) → Place → (n : ℕ) → Form
+with_constant w code place n =
+    cond (fits 8 (bits (size_of w)) n) (plain w 0x83 code place (low_bytes 1 n))
+      (plain w 0x81 code place (low_bytes 4 n))
+
+abbrev pub unary_form : S.Unary → Width → Place → Form
+unary_form S.increment w place = plain w 0xff 0 place []
+unary_form S.decrement w place = plain w 0xff 1 place []
+unary_form S.complement w place = plain w 0xf7 2 place []
+unary_form S.negate w place = plain w 0xf7 3 place []
+
+abbrev pub scalar_form : S.Scalar → Form
+scalar_form (S.move size to (imm n)) = constant_form (number to) (wrap size n)
+scalar_form (S.move size to from) = move_form size (number to) (place_of from)
+scalar_form (S.move_signed size to from) = signed_form size (number to) (place_of from)
+scalar_form (S.move_if c w to from) =
+    plain w (0x0f40 + condition_code c) (number to) (place_of from) []
+scalar_form (S.move_address to a) = plain width64 0x8d (number to) (indirect a) []
+scalar_form (S.put size a from) = with_register size 0x88 (number from) (indirect a)
+scalar_form (S.set_if c r) = on_byte width32 (0x0f90 + condition_code c) 0 (direct (number r))
+scalar_form (S.binary o w to (imm n)) =
+    with_constant w (binary_code o) (direct (number to)) (wrap (size_of w) n)
+scalar_form (S.binary o w to from) = plain w (8 * binary_code o + 3) (number to) (place_of from) []
+scalar_form (S.test_bits w a b) = plain w 0x85 (number b) (direct (number a)) []
+scalar_form (S.unary o w r) = unary_form o w (direct (number r))
+scalar_form (S.multiply w to from) = plain w 0x0faf (number to) (place_of from) []
+scalar_form (S.multiply_rax from) = plain width64 0xf7 4 (place_of from) []
+scalar_form (S.multiply_rdx high low from) =
+    vex prefix_f2 false true 0x2f6 (number high) (number low) (place_of from) []
+scalar_form (S.shift o w r count) = plain w 0xc1 (shift_code o) (direct (number r)) [ count ]
+scalar_form (S.shift_by o w to from count) =
+    vex (shift_prefix o) false (is_wide w) 0x2f7 (number to) (number count) (place_of from) []
+scalar_form (S.rotate_right w to from count) =
+    vex prefix_f2 false (is_wide w) 0x3f0 (number to) 0 (place_of from) [ count ]
+scalar_form (S.keep_low_bits w to from count) =
+    vex no_prefix false (is_wide w) 0x2f5 (number to) (number count) (place_of from) []
+scalar_form (S.count_bits o w to from) =
+    legacy prefix_f3 false (is_wide w) (count_opcode o) (number to) (place_of from) []
+scalar_form (S.pick_bits o w to from mask) =
+    pick_form o (is_wide w) (number to) (number from) (place_of mask) []
+scalar_form (S.lowest_one keeps_it w to from) =
+    vex no_prefix false (is_wide w) 0x2f3 (cond keeps_it 3 1) (number to) (place_of from) []
+scalar_form (S.test_bit sets_it w r index) =
+    plain w (cond sets_it 0x0fab 0x0fa3) (number index) (direct (number r)) []
+scalar_form (S.reverse_bytes w r) =
+    exactly (rex_bytes false (bit (is_wide w) * 8 + number r / 8) ++ [ 0x0f, 0xc8 + number r % 8 ])
+scalar_form (S.compare_part size r from) = with_register size 0x3a (number r) (place_of from)
+scalar_form (S.test_constant size from n) =
+    with_whole_constant size 0xf6 0 (place_of from) (wrap size n)
+scalar_form (S.multiply_constant w to from n) =
+    let it = wrap (size_of w) n in
+    cond (fits 8 (bits (size_of w)) it) (plain w 0x6b (number to) (place_of from) (low_bytes 1 it))
+      (plain w 0x69 (number to) (place_of from) (low_bytes 4 it))
+scalar_form (S.put_constant size a n) = with_whole_constant size 0xc6 0 (indirect a) (wrap size n)
+scalar_form (S.update o size a from) = update_form size (binary_code o) (indirect a) from
+scalar_form (S.prefetch a) = plain width32 0x0f18 1 (indirect a) []
+
+abbrev pub scalar_exists : S.Scalar → Bool
+scalar_exists (S.move _ _ (imm _)) = true
+scalar_exists (S.move _ _ from) = is_place from
+scalar_exists (S.move_signed _ _ from) = is_place from
+scalar_exists (S.move_if _ _ _ from) = is_place from
+scalar_exists (S.move_address _ a) = is_address a
+scalar_exists (S.put _ a _) = is_address a
+scalar_exists (S.set_if _ _) = true
+scalar_exists (S.binary _ w _ (imm n)) = fits 32 (bits (size_of w)) (wrap (size_of w) n)
+scalar_exists (S.binary _ _ _ from) = is_place from
+scalar_exists (S.test_bits _ _ _) = true
+scalar_exists (S.unary _ _ _) = true
+scalar_exists (S.multiply _ _ from) = is_place from
+scalar_exists (S.multiply_rax from) = is_place from
+scalar_exists (S.multiply_rdx _ _ from) = is_place from
+scalar_exists (S.shift _ _ _ count) = ltb count 256
+scalar_exists (S.shift_by _ _ _ from _) = is_place from
+scalar_exists (S.rotate_right _ _ from count) = is_place from && ltb count 256
+scalar_exists (S.keep_low_bits _ _ from _) = is_place from
+scalar_exists (S.count_bits _ _ _ from) = is_place from
+scalar_exists (S.pick_bits _ _ _ _ mask) = is_place mask
+scalar_exists (S.lowest_one _ _ _ from) = is_place from
+scalar_exists (S.test_bit _ _ _ _) = true
+scalar_exists (S.reverse_bytes _ _) = true
+scalar_exists (S.compare_part _ _ from) = is_place from
+scalar_exists (S.test_constant size from n) = is_place from && is_constant size n
+scalar_exists (S.multiply_constant w _ from n) = is_place from && is_constant (size_of w) n
+scalar_exists (S.put_constant size a n) = is_address a && is_constant size n
+scalar_exists (S.update o size a from) = is_address a && updates o size from
+scalar_exists (S.prefetch a) = is_address a
+
+-- ## Vectors
+
+abbrev pub by_size : Size → ℕ → ℕ → ℕ → ℕ → ℕ
+by_size size8 it _ _ _ = it
+by_size size16 _ it _ _ = it
+by_size size32 _ _ it _ = it
+by_size size64 _ _ _ it = it
+
+-- It is 0 if there is none.
+abbrev pub integer_opcode : V.OnIntegers → Size → ℕ
+integer_opcode V.sum size = by_size size 0x1fc 0x1fd 0x1fe 0x1d4
+integer_opcode V.difference size = by_size size 0x1f8 0x1f9 0x1fa 0x1fb
+integer_opcode V.product size = by_size size 0 0x1d5 0x240 0
+integer_opcode V.product_of_halves size = by_size size 0 0 0 0x1f4
+integer_opcode V.clamped_sum size = by_size size 0x1dc 0x1dd 0 0
+integer_opcode V.clamped_difference size = by_size size 0x1d8 0x1d9 0 0
+integer_opcode (V.least false) size = by_size size 0x1da 0x23a 0x23b 0
+integer_opcode (V.least true) size = by_size size 0x238 0x1ea 0x239 0
+integer_opcode (V.greatest false) size = by_size size 0x1de 0x23e 0x23f 0
+integer_opcode (V.greatest true) size = by_size size 0x23c 0x1ee 0x23d 0
+integer_opcode V.are_equal size = by_size size 0x174 0x175 0x176 0x229
+integer_opcode V.is_greater size = by_size size 0x164 0x165 0x166 0x237
+integer_opcode V.both_bits _ = 0x154
+integer_opcode V.only_second_bits _ = 0x155
+integer_opcode V.any_bits _ = 0x156
+integer_opcode V.differing_bits _ = 0x157
+integer_opcode (V.shifted_by left) size = by_size size 0 0 0x247 0x247
+integer_opcode (V.shifted_by right) size = by_size size 0 0 0x245 0x245
+integer_opcode (V.shifted_by right_signed) size = by_size size 0 0 0x246 0
+integer_opcode V.high_product size = by_size size 0 0x1e4 0 0
+integer_opcode V.byte_distances size = by_size size 0 0 0 0x1f6
+integer_opcode V.signed_products size = by_size size 0 0 0x1f5 0
+integer_opcode V.byte_products size = by_size size 0 0x204 0 0
+
+abbrev pub has_wide_lanes : V.OnIntegers → Size → Bool
+has_wide_lanes (V.shifted_by _) size64 = true
+has_wide_lanes _ _ = false
+
+abbrev pub block_opcode : V.InBlocks → ℕ
+block_opcode V.look_up = 0x200
+block_opcode (V.align _) = 0x30f
+block_opcode (V.interleave false size) = by_size size 0x160 0x161 0x162 0x16c
+block_opcode (V.interleave true size) = by_size size 0x168 0x169 0x16a 0x16d
+block_opcode (V.pack false size) = by_size size 0x167 0x22b 0 0
+block_opcode (V.pack true size) = by_size size 0x163 0x16b 0 0
+
+abbrev pub block_constant : V.InBlocks → List ℕ
+block_constant (V.align skip) = [ skip ]
+block_constant _ = []
+
+abbrev pub moves_blocks : V.InBlocks → Bool
+moves_blocks (V.align skip) = ltb skip 256
+moves_blocks o = ltb 0 (block_opcode o)
+
+abbrev pub signs_prefix : Size → Prefix
+signs_prefix size32 = no_prefix
+signs_prefix _ = prefix_66
+
+abbrev pub integer_prefix : V.OnIntegers → Prefix
+integer_prefix V.both_bits = no_prefix
+integer_prefix V.only_second_bits = no_prefix
+integer_prefix V.any_bits = no_prefix
+integer_prefix V.differing_bits = no_prefix
+integer_prefix _ = prefix_66
+
+abbrev pub lane_shift_code : Shift → ℕ
+lane_shift_code left = 6
+lane_shift_code right = 2
+lane_shift_code right_signed = 4
+
+abbrev pub shifts_lanes : Shift → Size → Bool
+shifts_lanes _ size8 = false
+shifts_lanes right_signed size64 = false
+shifts_lanes _ _ = true
+
+abbrev pub packed_prefix : Width → Prefix
+packed_prefix width32 = no_prefix
+packed_prefix width64 = prefix_66
+
+abbrev pub first_prefix : Width → Prefix
+first_prefix width32 = prefix_f3
+first_prefix width64 = prefix_f2
+
+abbrev pub float_opcode : F.OnFloats → ℕ
+float_opcode F.sum = 0x158
+float_opcode F.product = 0x159
+float_opcode F.difference = 0x15c
+float_opcode F.least = 0x15d
+float_opcode F.quotient = 0x15e
+float_opcode F.greatest = 0x15f
+float_opcode (F.test _) = 0x1c2
+float_opcode (F.fused p t roles) =
+    (elim roles [ F.roles132 ↦ 0x298 | F.roles213 ↦ 0x2a8 | F.roles231 ↦ 0x2b8 ])
+    + bit p * 4
+    + bit t * 2
+
+abbrev pub float_constant : F.OnFloats → List ℕ
+float_constant (F.test F.equal) = [ 0 ]
+float_constant (F.test F.less) = [ 1 ]
+float_constant (F.test F.at_most) = [ 2 ]
+float_constant (F.test F.not_equal) = [ 4 ]
+float_constant (F.test F.not_less) = [ 5 ]
+float_constant (F.test F.not_at_most) = [ 6 ]
+float_constant _ = []
+
+abbrev pub is_fused : F.OnFloats → Bool
+is_fused (F.fused _ _ _) = true
+is_fused _ = false
+
+abbrev pub float_prefix : F.OnFloats → Prefix → Prefix
+float_prefix o usual = cond (is_fused o) prefix_66 usual
+
+abbrev pub has_first_form : F.OnFloats → Bool
+has_first_form F.least = false
+has_first_form F.greatest = false
+has_first_form (F.test _) = false
+has_first_form (F.fused false false F.roles231) = true
+has_first_form o = not (is_fused o)
+
+abbrev pub unary_opcode : F.OfFloat → Width → Prefix × ℕ
+unary_opcode F.root w = (packed_prefix w, 0x151)
+unary_opcode F.from_integer width32 = (no_prefix, 0x15b)
+unary_opcode F.from_integer width64 = (prefix_f3, 0x1e6)
+unary_opcode F.to_integer width32 = (prefix_f3, 0x15b)
+unary_opcode F.to_integer width64 = (prefix_66, 0x1e6)
+unary_opcode F.to_other_width w = (packed_prefix w, 0x15a)
+unary_opcode (F.whole _) w = (prefix_66, 0x308 + bit (is_wide w))
+
+abbrev pub unary_constant : F.OfFloat → List ℕ
+unary_constant (F.whole ties_even) = [ 8 ]
+unary_constant (F.whole toward_negative) = [ 9 ]
+unary_constant (F.whole toward_positive) = [ 10 ]
+unary_constant (F.whole toward_zero) = [ 11 ]
+unary_constant _ = []
+
+abbrev pub has_unary_form : F.OfFloat → Bool
+has_unary_form (F.whole ties_away) = false
+has_unary_form _ = true
+
+abbrev pub vector_form : V.Vector → Form
+vector_form (V.copy length to (V.vreg from)) =
+    vex no_prefix (is_long length) false 0x128 to 0 (direct from) []
+vector_form (V.copy length to (V.vaddress a)) =
+    vex no_prefix (is_long length) false 0x110 to 0 (indirect a) []
+vector_form (V.put_all length a from) =
+    vex no_prefix (is_long length) false 0x111 from 0 (indirect a) []
+vector_form (V.get_first w to a) = vex (first_prefix w) false false 0x110 to 0 (indirect a) []
+vector_form (V.from_general w to r) =
+    vex prefix_66 false (is_wide w) 0x16e to 0 (direct (number r)) []
+vector_form (V.put_first w a from) = vex (first_prefix w) false false 0x111 from 0 (indirect a) []
+vector_form (V.to_general w r from) =
+    vex prefix_66 false (is_wide w) 0x17e from 0 (direct (number r)) []
+vector_form (V.integers o size length to a b) =
+    vex (integer_prefix o) (is_long length) (has_wide_lanes o size) (integer_opcode o size) to a
+      (source_place b) []
+vector_form (V.blocks o length to a b) =
+    vex prefix_66 (is_long length) false (block_opcode o) to a (source_place b) (block_constant o)
+vector_form (V.signs size length r from) =
+    vex (signs_prefix size) (is_long length) false (by_size size 0x1d7 0 0x150 0x150) (number r) 0
+      (direct from) []
+vector_form (V.shift_lanes o size length to from count) =
+    vex prefix_66 (is_long length) false (by_size size 0 0x171 0x172 0x173) (lane_shift_code o) to
+      (direct from) [ count ]
+vector_form (V.floats o w length to a b) =
+    vex (float_prefix o (packed_prefix w)) (is_long length) (is_fused o && is_wide w)
+      (float_opcode o) to a (source_place b) (float_constant o)
+vector_form (V.of_floats o w length to from) =
+    vex (unary_opcode o w).0 (is_long length) false (unary_opcode o w).1 to 0 (source_place from)
+      (unary_constant o)
+vector_form (V.blend w length to a b by) =
+    vex prefix_66 (is_long length) false (0x34a + bit (is_wide w)) to a (source_place b) [ by * 16 ]
+vector_form (V.first_float o w to a b) =
+    vex (float_prefix o (first_prefix w)) false (is_fused o && is_wide w)
+      (float_opcode o + bit (is_fused o)) to a (source_place b) []
+vector_form (V.shuffle length to from order) =
+    vex prefix_66 (is_long length) false 0x170 to 0 (direct from) [ order ]
+vector_form (V.permute to from order) = vex prefix_66 true true 0x300 to 0 (direct from) [ order ]
+vector_form (V.permute_by to a b) = vex prefix_66 true false 0x236 to a (source_place b) []
+vector_form (V.broadcast size to from) =
+    vex prefix_66 true false (by_size size 0x278 0x279 0x258 0x259) to 0 (source_place from) []
+vector_form (V.widen is_signed size to from) =
+    vex prefix_66 true false (cond is_signed 0x220 0x230 + by_size size 0 3 5 0) to 0
+      (source_place from) []
+vector_form (V.high_half to from) = vex prefix_66 true false 0x339 from 0 (direct to) [ 1 ]
+vector_form (V.join_halves to low high) = vex prefix_66 true false 0x338 to low (direct high) [ 1 ]
+
+abbrev pub vector_exists : V.Vector → Bool
+vector_exists (V.copy length to from) = is_short length && is_vector to && is_source from
+vector_exists (V.put_all length a from) = is_short length && is_vector from && is_address a
+vector_exists (V.get_first _ to a) = is_vector to && is_address a
+vector_exists (V.from_general _ to _) = is_vector to
+vector_exists (V.put_first _ a from) = is_vector from && is_address a
+vector_exists (V.to_general _ _ from) = is_vector from
+vector_exists (V.integers o size length to a b) =
+    is_short length && ltb 0 (integer_opcode o size) && is_vector to && is_vector a && is_source b
+vector_exists (V.shift_lanes o size length to from count) =
+    is_short length
+    && shifts_lanes o size
+    && is_vector to
+    && is_vector from
+    && ltb count (bits size)
+vector_exists (V.floats _ _ length to a b) =
+    is_short length && is_vector to && is_vector a && is_source b
+vector_exists (V.of_floats o _ length to from) =
+    is_short length && has_unary_form o && is_vector to && is_source from
+vector_exists (V.blend _ length to a b by) =
+    is_short length && is_vector to && is_vector a && is_source b && is_vector by
+vector_exists (V.blocks o length to a b) =
+    is_short length && moves_blocks o && is_vector to && is_vector a && is_source b
+vector_exists (V.signs size length _ from) =
+    is_short length && not (eqb (bits size) 16) && is_vector from
+vector_exists (V.first_float o _ to a b) =
+    has_first_form o && is_vector to && is_vector a && is_source b
+vector_exists (V.shuffle length to from order) =
+    is_short length && is_vector to && is_vector from && ltb order 256
+vector_exists (V.permute to from order) = is_vector to && is_vector from && ltb order 256
+vector_exists (V.permute_by to a b) = is_vector to && is_vector a && is_source b
+vector_exists (V.broadcast _ to from) = is_vector to && is_source from
+vector_exists (V.widen _ size to from) = ltb (bits size) 64 && is_vector to && is_source from
+vector_exists (V.high_half to from) = is_vector to && is_vector from
+vector_exists (V.join_halves to low high) = is_vector to && is_vector low && is_vector high
+
+-- ## AVX-512
+
+abbrev pub is_far : ℕ → Bool
+is_far index = ltb index 32
+
+abbrev pub is_far_source : V.Source → Bool
+is_far_source (V.vreg index) = is_far index
+is_far_source (V.vaddress a) = is_address a
+
+abbrev pub is_mask : ℕ → Bool
+is_mask index = ltb index 8
+
+abbrev pub is_64 : Size → Bool
+is_64 size = eqb (bits size) 64
+
+-- Of two sizes that share an opcode.
+abbrev pub is_larger : Size → Bool
+is_larger size = eqb (bits size) 16 || is_64 size
+
+-- One opcode is for 8 and 16 bits, and the other for 32 and 64.
+abbrev pub paired : Prefix → Size → (small large to a mask : ℕ) → Place → List ℕ → Form
+paired prefix size small large = evex prefix (is_larger size) (by_size size small small large large)
+
+abbrev pub wide_opcode : V.OnIntegers → Size → ℕ
+wide_opcode V.are_equal _ = 0
+wide_opcode V.is_greater _ = 0
+wide_opcode V.product size64 = 0x240
+wide_opcode (V.least is_signed) size64 = integer_opcode (V.least is_signed) size32
+wide_opcode (V.greatest is_signed) size64 = integer_opcode (V.greatest is_signed) size32
+wide_opcode (V.shifted_by right_signed) size64 = 0x246
+wide_opcode o size = integer_opcode o size
+
+abbrev pub names_64 : V.OnIntegers → Size → Bool
+names_64 V.both_bits _ = false
+names_64 V.only_second_bits _ = false
+names_64 V.any_bits _ = false
+names_64 V.differing_bits _ = false
+names_64 V.byte_distances _ = false
+names_64 _ size = is_64 size
+
+abbrev pub wide_shift_opcode : Shift → Size → ℕ
+wide_shift_opcode right_signed size = by_size size 0 0x171 0x172 0x172
+wide_shift_opcode _ size = by_size size 0 0x171 0x172 0x173
+
+abbrev pub wide_count_opcode : S.Count → ℕ
+wide_count_opcode S.of_ones = 0x255
+wide_count_opcode S.of_leading_zeros = 0x244
+wide_count_opcode S.of_trailing_zeros = 0
+
+abbrev pub mask_shift_opcode : Shift → ℕ
+mask_shift_opcode left = 0x333
+mask_shift_opcode right = 0x331
+mask_shift_opcode right_signed = 0
+
+abbrev pub order_code : W.Order → ℕ
+order_code W.same = 0
+order_code W.before = 1
+order_code W.not_after = 2
+order_code W.different = 4
+order_code W.not_before = 5
+order_code W.after = 6
+
+abbrev pub mask_opcode : V.OnIntegers → ℕ
+mask_opcode V.both_bits = 0x141
+mask_opcode V.only_second_bits = 0x142
+mask_opcode V.any_bits = 0x145
+mask_opcode V.differing_bits = 0x147
+mask_opcode _ = 0
+
+-- Here a test gives a mask.
+abbrev pub is_test : F.OnFloats → Bool
+is_test (F.test _) = true
+is_test _ = false
+
+abbrev pub wide_floats : F.OnFloats → Width → (to a : ℕ) → V.Source → Form
+wide_floats o w to a b =
+    evex (float_prefix o (packed_prefix w)) (is_wide w) (float_opcode o) to a 0 (source_place b)
+      (float_constant o)
+
+abbrev pub wide_form : W.Wide → Form
+wide_form (W.copy to (V.vreg from)) = evex no_prefix false 0x128 to 0 0 (direct from) []
+wide_form (W.copy to (V.vaddress a)) = evex no_prefix false 0x110 to 0 0 (indirect a) []
+wide_form (W.put_all a from) = evex no_prefix false 0x111 from 0 0 (indirect a) []
+wide_form (W.integers o size to a b) =
+    evex (integer_prefix o) (names_64 o size) (wide_opcode o size) to a 0 (source_place b) []
+wide_form (W.blocks o to a b) =
+    evex prefix_66 (is_64 (V.size_given o)) (block_opcode o) to a 0 (source_place b)
+      (block_constant o)
+wide_form (W.shift_lanes o size to from count) =
+    evex prefix_66 (is_64 size) (wide_shift_opcode o size) (lane_shift_code o) to 0 (direct from)
+      [ count ]
+wide_form (W.floats o w to a b) = wide_floats o w to a b
+wide_form (W.of_floats o w to from) =
+    evex (unary_opcode o w).0 (is_64 (F.size_taken o w)) (unary_opcode o w).1 to 0 0
+      (source_place from) (unary_constant o)
+wide_form (W.shuffle to from order) = evex prefix_66 false 0x170 to 0 0 (direct from) [ order ]
+wide_form (W.add_byte_products to a b) = evex prefix_66 false 0x250 to a 0 (source_place b) []
+wide_form (W.ternary w to a b table) =
+    evex prefix_66 (is_wide w) 0x325 to a 0 (source_place b) [ table ]
+wide_form (W.slide w to high low count) =
+    evex prefix_66 (is_wide w) 0x303 to high 0 (source_place low) [ count ]
+wide_form (W.pick_blocks to a b order) = evex prefix_66 true 0x343 to a 0 (source_place b) [ order ]
+wide_form (W.look_up size to indices table) =
+    paired prefix_66 size 0x28d 0x236 to indices 0 (source_place table) []
+wide_form (W.look_up_in_two size to indices high) =
+    paired prefix_66 size 0x27d 0x27e to indices 0 (source_place high) []
+wide_form (W.look_up_in_place size to low high) =
+    paired prefix_66 size 0x275 0x276 to low 0 (source_place high) []
+wide_form (W.count_bits o w to from) =
+    evex prefix_66 (is_wide w) (wide_count_opcode o) to 0 0 (source_place from) []
+wide_form (W.broadcast size to from) =
+    evex prefix_66 (is_64 size) (by_size size 0x278 0x279 0x258 0x259) to 0 0 (source_place from) []
+wide_form (W.broadcast_general size to r) =
+    evex prefix_66 (is_64 size) (by_size size 0x27a 0x27b 0x27c 0x27c) to 0 0 (direct (number r)) []
+wide_form (W.broadcast_block to a) = evex prefix_66 false 0x25a to 0 0 (indirect a) []
+wide_form (W.widen is_signed size to from) =
+    evex prefix_66 false (cond is_signed 0x220 0x230 + by_size size 0 3 5 0) to 0 0
+      (source_place from) []
+wide_form (W.shorten size to from) =
+    evex prefix_f3 false (0x230 + by_size size 0 3 5 0) from 0 0 (direct to) []
+wide_form (W.half to from is_high) =
+    evex prefix_66 true 0x33b from 0 0 (direct to) [ cond is_high 1 0 ]
+wide_form (W.join_halves to low high) = evex prefix_66 true 0x33a to low 0 (direct high) [ 1 ]
+wide_form (W.block to from index) = evex prefix_66 false 0x339 from 0 0 (direct to) [ index ]
+wide_form (W.insert_block to a from index) =
+    evex prefix_66 false 0x338 to a 0 (source_place from) [ index ]
+wide_form (W.compare o is_signed size mask a b) =
+    paired prefix_66 size (cond is_signed 0x33f 0x33e) (cond is_signed 0x31f 0x31e) mask a 0
+      (source_place b) [ order_code o ]
+wide_form (W.compare_floats t w mask a b) = wide_floats (F.test t) w mask a b
+wide_form (W.overlap size mask a b) = paired prefix_66 size 0x226 0x227 mask a 0 (source_place b) []
+wide_form (W.signs size mask from) = paired prefix_f3 size 0x229 0x239 mask 0 0 (direct from) []
+wide_form (W.spread size to mask) = paired prefix_f3 size 0x228 0x238 to 0 0 (direct mask) []
+wide_form (W.blend size to mask if_clear if_set) =
+    paired prefix_66 size 0x266 0x264 to if_clear mask (direct if_set) []
+wide_form (W.compress size to mask from) =
+    paired prefix_66 size 0x263 0x28b from 0 (8 + mask) (direct to) []
+wide_form (W.to_mask mask r) = vex prefix_f2 false true 0x192 mask 0 (direct (number r)) []
+wide_form (W.from_mask r mask) = vex prefix_f2 false true 0x193 (number r) 0 (direct mask) []
+wide_form (W.on_masks o to a b) = vex no_prefix true true (mask_opcode o) to a (direct b) []
+wide_form (W.shift_mask o to from count) =
+    vex prefix_66 false true (mask_shift_opcode o) to 0 (direct from) [ count ]
+wide_form (W.test_masks a b) = vex no_prefix false true 0x198 a 0 (direct b) []
+
+abbrev pub are_far : (to a : ℕ) → V.Source → Bool
+are_far to a b = is_far to && is_far a && is_far_source b
+
+abbrev pub wide_exists : W.Wide → Bool
+wide_exists (W.copy to from) = is_far to && is_far_source from
+wide_exists (W.put_all a from) = is_far from && is_address a
+wide_exists (W.integers o size to a b) = ltb 0 (wide_opcode o size) && are_far to a b
+wide_exists (W.blocks o to a b) = moves_blocks o && are_far to a b
+wide_exists (W.shift_lanes _ size to from count) =
+    ltb 8 (bits size) && is_far to && is_far from && ltb count (bits size)
+wide_exists (W.floats o _ to a b) = not (is_test o) && are_far to a b
+wide_exists (W.of_floats o _ to from) = has_unary_form o && is_far to && is_far_source from
+wide_exists (W.shuffle to from order) = is_far to && is_far from && ltb order 256
+wide_exists (W.add_byte_products to a b) = are_far to a b
+wide_exists (W.ternary _ to a b table) = are_far to a b && ltb table 256
+wide_exists (W.slide w to high low count) =
+    are_far to high low && ltb count (64 / bytes (size_of w))
+wide_exists (W.pick_blocks to a b order) = are_far to a b && ltb order 256
+wide_exists (W.look_up _ to indices table) = are_far to indices table
+wide_exists (W.look_up_in_two _ to indices high) = are_far to indices high
+wide_exists (W.look_up_in_place _ to low high) = are_far to low high
+wide_exists (W.count_bits o _ to from) =
+    ltb 0 (wide_count_opcode o) && is_far to && is_far_source from
+wide_exists (W.broadcast _ to from) = is_far to && is_far_source from
+wide_exists (W.broadcast_general _ to _) = is_far to
+wide_exists (W.broadcast_block to a) = is_far to && is_address a
+wide_exists (W.widen _ size to from) = ltb (bits size) 64 && is_far to && is_far_source from
+wide_exists (W.shorten size to from) = ltb (bits size) 64 && is_far to && is_far from
+wide_exists (W.half to from _) = is_far to && is_far from
+wide_exists (W.join_halves to low high) = is_far to && is_far low && is_far high
+wide_exists (W.block to from index) = is_far to && is_far from && ltb index 4
+wide_exists (W.insert_block to a from index) = are_far to a from && ltb index 4
+wide_exists (W.compare _ _ _ mask a b) = is_mask mask && is_far a && is_far_source b
+wide_exists (W.compare_floats _ _ mask a b) = is_mask mask && is_far a && is_far_source b
+wide_exists (W.overlap _ mask a b) = is_mask mask && is_far a && is_far_source b
+wide_exists (W.signs _ mask from) = is_mask mask && is_far from
+wide_exists (W.spread _ to mask) = is_far to && is_mask mask
+wide_exists (W.blend _ to mask if_clear if_set) =
+    is_far to && ltb 0 mask && is_mask mask && is_far if_clear && is_far if_set
+wide_exists (W.compress _ to mask from) = is_far to && ltb 0 mask && is_mask mask && is_far from
+wide_exists (W.shift_mask o to from count) =
+    ltb 0 (mask_shift_opcode o) && is_mask to && is_mask from && ltb count 64
+wide_exists (W.test_masks a b) = is_mask a && is_mask b
+wide_exists (W.to_mask mask _) = is_mask mask
+wide_exists (W.from_mask _ mask) = is_mask mask
+wide_exists (W.on_masks o to a b) = ltb 0 (mask_opcode o) && is_mask to && is_mask a && is_mask b
+
+-- ## All operations
+
+abbrev pub exists : Operation → Bool
+exists (scalar it) = scalar_exists it
+exists (vector it) = vector_exists it
+exists (wide it) = wide_exists it
+exists clear_high_halves = true
+
+abbrev pub needs_avx512 : Operation → Bool
+needs_avx512 (wide _) = true
+needs_avx512 _ = false
+
+abbrev pub form_of : Operation → Form
+form_of (scalar it) = scalar_form it
+form_of (vector it) = vector_form it
+form_of (wide it) = wide_form it
+form_of clear_high_halves = exactly [ 0xc5, 0xf8, 0x77 ]

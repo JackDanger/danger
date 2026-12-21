@@ -1,0 +1,94 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- An interpreter for classic BPF. A program reads words of its input by offset (`word`), jumps only
+-- forwards and returns a word. There is no result where the model leaves the outcome out, as on a
+-- division by zero or a word that is not known.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, divNat, eqBits, eqNat, mulBits, mulNat, none, some, subBits,
+  subNat, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌>>>◌, ◌^^^◌,
+  ◌|||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Bpf.{
+  BPF_ABS, BPF_ADD, BPF_ALU, BPF_AND, BPF_DIV, BPF_IMM, BPF_JA, BPF_JEQ, BPF_JGE, BPF_JGT, BPF_JMP,
+  BPF_JSET, BPF_LD, BPF_LDX, BPF_LEN, BPF_LSH, BPF_MEM, BPF_MUL, BPF_NEG, BPF_OR, BPF_RET, BPF_RSH,
+  BPF_ST, BPF_STX, BPF_SUB, BPF_TXA, BPF_XOR,
+}
+use X86User.Machine.Interface.{U64}
+
+-- An accumulator `a` and a second register `x`.
+pub record BpfRegs : Type 0 where
+  pub a : Bits 32
+  pub x : Bits 32
+  -- The words stored so far, newest first.
+  pub scratch : List (Bits 32 × Bits 32)
+  -- The instructions to jump over.
+  pub skip : Nat
+
+-- A word of the input, a stored word, the constant, or the length of the input of a filter.
+unfoldable pub bpfLoad :
+    (word : Nat → Option (Bits 32)) (r : BpfRegs) (mode : Nat) (k : Bits 32) → Option (Bits 32)
+bpfLoad word r mode k =
+    if mode == BPF_ABS then word (Bits.toNat k)
+    else if mode == BPF_MEM then List.lookup k r.scratch
+    else List.lookup mode [ (BPF_IMM, k), (BPF_LEN, 64 # 32) ]
+
+-- Arithmetic on the accumulator, with operand `v`.
+unfoldable pub bpfChanges : (v : Bits 32) → List (Nat × (Bits 32 → Bits 32))
+bpfChanges v = [
+  (BPF_ADD, λ x. x + v),
+  (BPF_SUB, λ x. x - v),
+  (BPF_MUL, λ x. x * v),
+  (BPF_DIV, λ a. Bits.ofNat 32 (Bits.toNat a / Bits.toNat v)),
+  (BPF_OR, λ x. x ||| v),
+  (BPF_AND, λ x. x &&& v),
+  (BPF_LSH, λ x. x <<< Bits.field v 0 5),
+  (BPF_RSH, λ x. x >>> Bits.field v 0 5),
+  (BPF_NEG, λ x. 0 # 32 - x),
+  (BPF_XOR, λ x. x ^^^ v),
+]
+
+-- Conditions of jumps, which compare the accumulator with `v`.
+unfoldable pub bpfTests : (v : Bits 32) → List (Nat × (Bits 32 → Bool))
+bpfTests v = [
+  (BPF_JEQ, λ x. x == v),
+  (BPF_JGT, Bits.ult v),
+  (BPF_JGE, Bits.ule v),
+  (BPF_JSET, λ x. x &&& v != 0 # 32),
+]
+
+-- From its low bits up, an instruction has a class, a source of the operand, an operation, two jump
+-- lengths and a constant.
+unfoldable pub bpfStep : (word : Nat → Option (Bits 32)) (r : BpfRegs) (w : U64) → Option BpfRegs
+bpfStep word r w =
+    let kind = Bits.field w 0 3 in
+    let op = 16 * Bits.field w 4 4 in
+    let k = Bits.slice w 32 32 in
+    let v = if Bits.bit w 3 then r.x else k in
+    if r.skip != 0 then some (record r { skip = r.skip - 1 })
+    else if kind == BPF_LD then Option.map (λ a. record r { a = a }) (bpfLoad word r op k)
+    else if kind == BPF_LDX then Option.map (λ x. record r { x = x }) (bpfLoad word r op k)
+    else if kind == BPF_ST then some (record r { scratch = (k, r.a) ∷ r.scratch })
+    else if kind == BPF_STX then some (record r { scratch = (k, r.x) ∷ r.scratch })
+    else if kind == BPF_ALU
+    then (if op == BPF_DIV && v == 0 # 32
+        then none
+        else Option.map (λ f. record r { a = f r.a }) (List.lookup op (bpfChanges v)))
+    else if kind == BPF_JMP
+    then (if op == BPF_JA
+        then some (record r { skip = Bits.toNat k })
+        else Option.map (λ f. record r { skip = Bits.field w (if f r.a then 16 else 24) 8 })
+            (List.lookup op (bpfTests v)))
+    else if op == BPF_TXA then some (record r { a = r.x })
+    else some (record r { x = r.a })
+
+unfoldable pub runBpf :
+    (word : Nat → Option (Bits 32)) (r : BpfRegs) (program : List U64) → Option (Bits 32)
+runBpf word r [] = none
+runBpf word r (w ∷ rest) =
+    if r.skip == 0 && Bits.field w 0 3 == BPF_RET
+    then some (if Bits.bit w 4 then r.a else Bits.slice w 32 32)
+    else Option.bind (bpfStep word r w) λ s. runBpf word s rest

@@ -1,0 +1,239 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The hints, and how to look things up in them.
+--
+-- Each section lists its items in a tree. From left to right, both their hashes and their offsets rise.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Rattle.link.types use
+    Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals, section-Section as Section
+from Rattle.object.specs.Symbol use key_of
+from Rattle.object.types use
+    FirstLocal, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart, PointersEnd, PointersStart,
+    symbol-Marker as Marker, symbol-Symbol as Symbol
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use Ty, bool, float, int, maybe_nan, non_null, raw_pointer
+from RattleLanguage.Types use
+    Concrete, GenericArgs, a_const, array_of, compare_numbers, instance_of, maybe_uninit_of,
+    next_arg, no_args, scalar, simd_of, witness_of
+from RattleLanguage.Value use bits_type, is_signed, width
+from RattleMini.Item use
+    Item, Places, descriptor_item, function_item, local_item, routine_item, static_item, table_item
+from RattleMini.Symbols use symbol_at
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- Hashes
+
+-- Ids are made of bit fields, so the prime is far from a power of two.
+abbrev pub mix : (so_far next : ℕ) → ℕ
+mix so_far next = (so_far * 0x1e37_79b9_7f4a_7c15 + next + 1) % (10 ^ 18 + 3)
+
+abbrev pub scalar_number : Ty → ℕ
+scalar_number (int ty) = width ty + cond (is_signed ty) 1 0
+scalar_number (float format) = width (bits_type format) + 2
+scalar_number (maybe_nan format) = width (bits_type format) + 3
+scalar_number bool = 1
+scalar_number raw_pointer = 2
+scalar_number non_null = 3
+scalar_number _ = 0
+
+abbrev mutual
+  pub mix_type : Concrete → ℕ → ℕ
+  mix_type (scalar ty) so_far = mix so_far (8 * scalar_number ty)
+  mix_type (array_of element count) so_far = mix_type element (mix so_far (8 * count + 1))
+  mix_type (simd_of lane count) so_far = mix_type lane (mix so_far (8 * count + 2))
+  mix_type (maybe_uninit_of inner) so_far = mix_type inner (mix so_far 3)
+  mix_type (a_const n) so_far = mix (mix so_far (8 * (n / 2 ^ 32) + 4)) (n % 2 ^ 32)
+  mix_type (instance_of id arguments) so_far = mix_arguments arguments (mix so_far (8 * id + 5))
+  mix_type (witness_of id arguments) so_far = mix_arguments arguments (mix so_far (8 * id + 6))
+
+  pub mix_arguments : GenericArgs → ℕ → ℕ
+  mix_arguments no_args so_far = mix so_far 7
+  mix_arguments (next_arg first rest) so_far = mix_arguments rest (mix_type first so_far)
+
+abbrev pub mix_types : List Concrete → ℕ → ℕ
+mix_types [] so_far = so_far
+mix_types (first ∷ rest) so_far = mix_types rest (mix_type first so_far)
+
+-- The runtime's items come first, so that few batches have to compute it.
+unfoldable pub hash : Item → ℕ
+hash (function_item callee) = mix_types callee.generic_args (mix 1 callee.id)
+hash (descriptor_item callee) = mix_types callee.generic_args (mix 2 callee.id)
+hash (table_item of) = mix_type of 3
+hash (static_item id) = cond (eqb id 2001) 1 (mix 4 id)
+hash (local_item id) = mix 5 id
+hash (routine_item routine) = key_of (Symbol.Runtime routine) % 2 ^ 32 * 2
+
+unfoldable pub compare_items : Discrete Item
+compare_items = hlevel compare_numbers
+
+unfoldable pub compare_symbols : Discrete Symbol
+compare_symbols = hlevel compare_numbers
+
+unfoldable pub same_item : Item → Item → Bool
+same_item a b = elim (compare_items a b) [ yes _ ↦ true | no _ ↦ false ]
+
+unfoldable pub same_symbol : Symbol → Symbol → Bool
+same_symbol a b = elim (compare_symbols a b) [ yes _ ↦ true | no _ ↦ false ]
+
+-- ---- Hints
+
+pub record Entry : Type 0 where
+  pub item : Item
+  pub offset : ℕ
+
+pub data Entries : Type 0 where
+  no_entries : Entries
+  entry : (left : Entries) (key : ℕ) → Entry → (right : Entries) → Entries
+
+-- What one process lays out, from `start` to `end`.
+pub record Batch : Type 0 where
+  pub start : ℕ
+  pub end : ℕ
+  pub pointers : ℕ  -- the bytes that it adds to the list of pointers
+  pub entries : Unit {0} → Entries  -- few pieces look at all batches
+
+pub data Batches : Type 0 where
+  batch : Batch → Batches
+  -- The first hash and the first offset on the right.
+  split : (left : Batches) (key offset : ℕ) (right : Batches) → Batches
+
+pub record Sizes : Type 0 where
+  pub pointers : ℕ
+  pub rodata : ℕ
+  pub text : ℕ
+  pub variables : ℕ
+  pub bss : ℕ
+  pub locals : ℕ
+
+pub record Hints : Type 0 where
+  pub sizes : Sizes
+  pub rodata : Batches
+  pub text : Batches
+  pub variables : Batches
+  pub bss : Batches
+  pub locals : Batches
+
+abbrev pub entries_before : Entries → List Entry → List Entry
+entries_before no_entries rest = rest
+entries_before (entry left _ it right) rest = entries_before left (it ∷ entries_before right rest)
+
+abbrev pub entries_of : Batch → List Entry
+entries_of it = entries_before (it.entries tt) []
+
+abbrev pub batches_before : Batches → List Batch → List Batch
+batches_before (batch it) rest = it ∷ rest
+batches_before (split left _ _ right) rest = batches_before left (batches_before right rest)
+
+-- `by` picks the hash or the offset.
+mod _ (by : (key offset : ℕ) → ℕ) (wanted : ℕ) where
+  abbrev pub search_entries : Entries → Option Entry
+  search_entries no_entries = none
+  search_entries (entry left key it right) =
+      let here = by key it.offset in
+      elim (ltb wanted here) [
+        | true ↦ search_entries left
+        | false ↦ elim (eqb wanted here) [ true ↦ some it | false ↦ search_entries right ]
+      ]
+
+  abbrev pub search : Batches → Option Entry
+  search (batch it) = search_entries (it.entries tt)
+  search (split left key offset right) = elim (ltb wanted (by key offset)) [
+    | true ↦ search left
+    | false ↦ search right
+  ]
+
+  abbrev pub search_all : List Batches → Option Entry
+  search_all [] = none
+  search_all (first ∷ rest) = elim (search first) [ some it ↦ some it | none ↦ search_all rest ]
+
+-- ---- Addresses
+
+abbrev pub in_pages : (size : ℕ) → ℕ
+in_pages size = (size / 4096 + 1) * 4096
+
+-- No section of tables has anything in it, but it takes a page.
+abbrev pub start_of : Sizes → Section → ℕ
+start_of sizes section =
+    let rodata = 4096 + in_pages sizes.pointers in
+    let text = rodata + in_pages sizes.rodata in
+    let variables = text + in_pages sizes.text in
+    let bss = variables + in_pages sizes.variables in
+    let tables = bss + in_pages sizes.bss in
+    elim section [
+      | Pointers ↦ 4096
+      | Rodata ↦ rodata
+      | Text ↦ text
+      | Data ↦ variables
+      | Bss ↦ bss
+      | Tables ↦ tables
+      | ThreadLocals ↦ tables + in_pages 0
+    ]
+
+abbrev pub end_of_image : Sizes → ℕ
+end_of_image sizes = start_of sizes ThreadLocals + in_pages sizes.locals
+
+abbrev pub marker_offset : Sizes → Marker → ℕ
+marker_offset _ LoadAddress = 0
+marker_offset _ PointersStart = 4096
+marker_offset sizes PointersEnd = 4096 + sizes.pointers
+marker_offset sizes LocalsStart = start_of sizes ThreadLocals
+marker_offset sizes FirstLocal = start_of sizes ThreadLocals
+marker_offset sizes LocalsEnd = end_of_image sizes
+marker_offset _ LocalsAlign = 4096
+
+mod _ (hints : Hints) where
+  abbrev pub sections_for : Item → List Batches
+  sections_for (function_item _) = [ hints.text ]
+  sections_for (local_item _) = [ hints.locals ]
+  sections_for (routine_item _) = [ hints.text, hints.bss ]
+  sections_for _ = [ hints.variables, hints.rodata, hints.bss ]
+
+  unfoldable pub look_up : Item → Option Entry
+  look_up item =
+      bind (search_all (λ key _. key) (hash item) (sections_for item))
+        λ it. only_if (same_item it.item item) it
+
+  unfoldable pub places : Places
+  places item = bind (look_up item) λ it. some it.offset
+
+  abbrev pub place_or_zero : Item → ℕ
+  place_or_zero item = elim (places item) [ some offset ↦ offset | none ↦ 0 ]
+
+  abbrev pub claimed_offset : Symbol → ℕ
+  claimed_offset (Symbol.Function offset) = offset
+  claimed_offset (Symbol.Descriptors offset) = offset
+  claimed_offset (Symbol.Recipe offset) = offset
+  claimed_offset (Symbol.Static id) = place_or_zero (static_item id)
+  claimed_offset (Symbol.ThreadLocal id) = place_or_zero (local_item id)
+  claimed_offset (Symbol.Runtime routine) = place_or_zero (routine_item routine)
+  claimed_offset (Symbol.Marker it) = marker_offset hints.sizes it
+  claimed_offset _ = 0
+
+  unfoldable pub offset_of : Symbol → ℕ
+  offset_of symbol = min (claimed_offset symbol) (end_of_image hints.sizes)
+
+  abbrev pub entry_for : Symbol → Option Entry
+  entry_for (Symbol.Function offset) = search_all (λ _ it. it) offset [ hints.text ]
+  entry_for (Symbol.Descriptors offset) =
+      search_all (λ _ it. it) offset [ hints.variables, hints.rodata ]
+  entry_for (Symbol.Recipe offset) =
+      search_all (λ _ it. it) offset [ hints.variables, hints.rodata ]
+  entry_for (Symbol.Static id) = look_up (static_item id)
+  entry_for (Symbol.ThreadLocal id) = look_up (local_item id)
+  entry_for (Symbol.Runtime routine) = look_up (routine_item routine)
+  entry_for _ = none
+
+  unfoldable pub is_listed : Symbol → Bool
+  is_listed symbol = elim (entry_for symbol) [
+    | some it ↦ same_symbol (symbol_at it.item it.offset) symbol
+    | none ↦ false
+  ]
+
+  abbrev pub is_defined : Symbol → Bool
+  is_defined (Symbol.Marker _) = true
+  is_defined symbol = is_listed symbol

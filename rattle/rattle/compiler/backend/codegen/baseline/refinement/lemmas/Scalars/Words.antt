@@ -1,0 +1,177 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for an integer or Boolean operator computes its result.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from Rattle.assembler.specs.Assembler use Placement, When, ◌▹◌
+from Rattle.assembler.specs.Machine use
+    Core, bit, compared, is_known, set_flags, source_access, source_word, test, test_words
+from Rattle.x64_refinement.specs.Instructions use
+    Above, AboveOrEqual, Below, BelowOrEqual, Condition, Equal, Greater, GreaterOrEqual, Less,
+    LessOrEqual, NotEqual, Rax, Rdx, Sar, Shr, Source
+from Rattle.x64_refinement.specs.Internal.Codegen use Extend, has_sign
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar, a_bool, a_float, an_int
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use
+    CompareWith, Divide, IsCompiled, ShiftBy, Unary, WordOperator, may_wrap
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayAccess, PublicIn, at_address, go
+from Rattle.x64_refinement.specs.Lemmas.Invariant use kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_extend
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use is_compiled
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use
+    CanDivide, quotient, remainder, shift_right
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use
+    Agrees, CanApply, IsWordKind, IsWordUnary, OperatorAgrees, binary_agrees, binary_word,
+    extend_when, operator_word, unary_agrees, unary_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use
+    WithValue, WithWord, as_word, run_set_bit
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, scalar_of
+from RattleLanguage.Operators use binary_value, unary_value
+from RattleLanguage.Syntax use BinaryOp, UnaryOp, div, eq, ge, gt, le, lt, ne, neg, rem, shl, shr
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from std.Bool use Bool, cond, false, true
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub test-compared : (c : Condition) (a b : ℕ) → test c (compared a b) ≡ test_words c a b
+test-compared Below _ _ = refl
+test-compared _ _ _ = refl
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  run_unary_word : (kind : Scalar) (operator : UnaryOp)
+      → Unary operator kind at from to
+      → IsWordKind kind × IsWordUnary operator
+      → WithWord aim tree h to s (unary_word operator kind (s.register Rax))
+      → At aim tree h from s
+  run_unary_word (a_float _) _ _ is_word _ = absurd is_word.0
+  run_unary_word (an_int _) neg code _ rest = go code tt tt refl (rest _ refl refl)
+  run_unary_word a_bool UnaryOp.not code _ rest = go code tt tt refl (rest _ refl refl)
+  run_unary_word (an_int ty) UnaryOp.not code _ rest =
+      go code.first tt tt refl (run_extend at to (an_int ty) code.rest (rest _ refl refl))
+  run_unary_word a_bool neg code _ _ = absurd code
+  run_unary_word _ _ _ is_word _ = absurd is_word.1
+
+  run_extend_when : (extends : Bool) (kind : Scalar)
+      → When extends (Extend kind) at from to
+      → WithWord aim tree h to s (extend_when extends kind (s.register Rax))
+      → At aim tree h from s
+  run_extend_when true kind code rest = run_extend at to kind code (rest _ refl refl)
+  run_extend_when false _ code rest = at_address code (rest s refl refl)
+
+  mod _ (right : Source) (can_read : MayAccess this h (source_access right s)) where
+    run_divide : (signed : Bool)
+        → Divide signed right at from to
+        → CanDivide signed (s.register Rax) (source_word right s)
+        → ((t : Core)
+            → kept t ≡ kept s
+            → t.register Rax ≡ quotient signed (s.register Rax) (source_word right s)
+            → t.register Rdx ≡ remainder signed (s.register Rax) (source_word right s)
+            → At aim tree h to t)
+        → At aim tree h from s
+    run_divide true code (not_zero, no_overflow) rest = go code.first tt can_read refl (
+        go code.rest.first tt tt refl
+          (go code.rest.rest (refl, not_zero, no_overflow refl) tt refl (rest _ refl refl refl)))
+    run_divide false code (not_zero, _) rest = go code.first tt can_read refl (
+        go code.rest.first tt tt refl (
+          go code.rest.rest (omega only not_zero) tt refl (
+            rest _ refl (ap (λ n. n / source_word right s) (omega only))
+              (ap (λ n. n % source_word right s) (omega only)))))
+
+    run_shift_right : (signed : Bool)
+        → ShiftBy (cond signed Sar Shr) right at from to
+        → WithWord aim tree h to s (shift_right signed (s.register Rax) (source_word right s % 64))
+        → At aim tree h from s
+    run_shift_right true code rest =
+        go code.first tt can_read refl (go code.rest tt tt refl (rest _ refl refl))
+    run_shift_right false code rest =
+        go code.first tt can_read refl (go code.rest tt tt refl (rest _ refl refl))
+
+    run_compare : (c : Condition)
+        → CompareWith c right at from to
+        → is_known c (compared (s.register Rax) (source_word right s)) ≡ true
+        → WithWord aim tree h to s (bit (test_words c (s.register Rax) (source_word right s)))
+        → At aim tree h from s
+    run_compare c code known rest = go code.first tt can_read refl (
+        run_set_bit {s = set_flags (compared (s.register Rax) (source_word right s)) s} code.rest
+          known
+          λ t keeps has_word.
+            rest t keeps
+              (has_word ∙ ap bit (test-compared c (s.register Rax) (source_word right s))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (right : Source)
+    (can_read : MayAccess this h (source_access right s)) where
+  run_operator : (operator : BinaryOp) (signed : Bool)
+      → WordOperator signed right operator at from to
+      → CanApply signed (s.register Rax) (source_word right s) operator
+      → WithWord aim tree h to s
+          (operator_word signed (s.register Rax) (source_word right s) operator)
+      → At aim tree h from s
+  run_operator (div _) signed code can_apply rest =
+      run_divide at to right can_read signed code can_apply
+        λ t keeps divides _. rest t keeps divides
+  run_operator (rem _) signed code can_apply rest =
+      run_divide at _ right can_read signed code.first can_apply
+        λ t keeps _ remains. go code.rest tt tt refl (rest _ keeps remains)
+  run_operator (shl _) _ code _ rest =
+      go code.first tt can_read refl (go code.rest tt tt refl (rest _ refl refl))
+  run_operator (shr _) signed code _ rest = run_shift_right at to right can_read signed code rest
+  run_operator eq _ code _ rest = run_compare at to right can_read Equal code refl rest
+  run_operator ne _ code _ rest = run_compare at to right can_read NotEqual code refl rest
+  run_operator lt true code _ rest = run_compare at to right can_read Less code refl rest
+  run_operator lt false code _ rest = run_compare at to right can_read Below code refl rest
+  run_operator le true code _ rest = run_compare at to right can_read LessOrEqual code refl rest
+  run_operator le false code _ rest = run_compare at to right can_read BelowOrEqual code refl rest
+  run_operator gt true code _ rest = run_compare at to right can_read Greater code refl rest
+  run_operator gt false code _ rest = run_compare at to right can_read Above code refl rest
+  run_operator ge true code _ rest = run_compare at to right can_read GreaterOrEqual code refl rest
+  run_operator ge false code _ rest = run_compare at to right can_read AboveOrEqual code refl rest
+  run_operator (BinaryOp.add _) _ code _ rest = go code tt can_read refl (rest _ refl refl)
+  run_operator (BinaryOp.sub _) _ code _ rest = go code tt can_read refl (rest _ refl refl)
+  run_operator (BinaryOp.mul _) _ code _ rest = go code tt can_read refl (rest _ refl refl)
+  run_operator BinaryOp.bit_and _ code _ rest = go code tt can_read refl (rest _ refl refl)
+  run_operator BinaryOp.bit_or _ code _ rest = go code tt can_read refl (rest _ refl refl)
+  run_operator BinaryOp.bit_xor _ code _ rest = go code tt can_read refl (rest _ refl refl)
+  run_operator _ _ code _ _ = absurd code
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (a result : Value)
+    (is_a : Represents (PublicIn this h.shared) (s.register Rax) a) (kind : Scalar)
+    (is_kind : scalar_of a ≡ some kind) (is_word : IsWordKind kind) where
+  pub run_word_unary : (operator : UnaryOp)
+      → IsWordUnary operator
+      → Unary operator kind at from to
+      → unary_value operator a ≡ some result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_word_unary operator is_common code applies rest =
+      let word = unary_word operator kind (s.register Rax) in
+      let agrees =
+        subst (Agrees (PublicIn this h.shared) Unit word) applies (
+          unary_agrees (PublicIn this h.shared) a operator kind _ is_common is_kind is_word is_a) in
+      run_unary_word at to kind operator code (is_word, is_common)
+        (as_word s word result agrees.1 rest)
+
+  pub run_word_binary : (operator : BinaryOp) (right : Source) (b : Value)
+      → IsCompiled operator
+      → (WordOperator (has_sign kind) right operator ▹ When (may_wrap operator) (Extend kind)) at
+          from to
+      → MayAccess this h (source_access right s)
+      → Represents (PublicIn this h.shared) (source_word right s) b
+      → binary_value operator a b ≡ some result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_word_binary operator right b is_compiled code can_read is_b applies rest =
+      let x = s.register Rax in
+      let y = source_word right s in
+      let agrees = subst (OperatorAgrees (PublicIn this h.shared) kind x y operator) applies (
+        binary_agrees (PublicIn this h.shared) a b operator kind x y is_compiled is_kind is_word
+          is_a is_b) in
+      run_operator at _ right can_read operator (has_sign kind) code.first agrees.0
+        λ t keeps has_word.
+          run_extend_when at to (may_wrap operator) kind code.rest λ u still_keeps is_extended.
+            as_word s (binary_word kind x y operator) result agrees.1 rest u (still_keeps ∙ keeps)
+              (is_extended ∙ ap (extend_when (may_wrap operator) kind) has_word)

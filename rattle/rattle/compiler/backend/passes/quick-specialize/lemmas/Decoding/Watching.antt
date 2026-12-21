@@ -1,0 +1,551 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The watch over late reads.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.specializer.specs.Internal.Decoding use IsSafe, marked
+from Rattle.specializer.specs.Internal.Nested.Sure use
+    Fits, IsBelow, IsInside, IsSound, Keeps, Lands, Meets, Sets, Undoes, exempt, held, is_flagged,
+    sure_at
+from Rattle.specializer.specs.Internal.Nested.Watching use
+    HasCome, HasLeft, IsAlive, IsAwaited, IsKept, IsOpened, IsReady, ReadsLate, Walks, Watches,
+    WatchesBody, WatchesIn, everything
+from Rattle.specializer.specs.Internal.Terms.Steps use IsBefore
+from Rattle.specializer.specs.Lemmas.Decoding.Sure use
+    back_at, below_itself, below_then, held_more, keeps_itself, keeps_then, met, noted, same_sure,
+    still_fits, still_sure
+from Rattle.specializer.specs.Lemmas.Lists use each_pushed, each_set
+from Rattle.specializer.specs.Lemmas.Prefixes use before_both, is_itself, is_longer
+from Rattle.specializer.specs.Lemmas.Terms.Lists use before_same
+from Rattle.specializer.specs.Types.DecodeAssignedWatch use Watch
+from Rattle.specializer.types use
+    decode-assigned-Awaited as Awaited, decode-assigned-sure-Join as Join
+from Rattle.specializer_rules.specs.Decoding use
+    Assigned, Assigns, AssignsIn, AssignsInArms, after_leaf, is_assigned, is_late, is_nested,
+    operands_in, then, via_block, via_exit, via_last, via_leaf, via_loop, via_next
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Assigned use
+    leaf_keeps, only_watched, sure_in_body, with_more, within
+from RattleLanguage.Options use all
+use RattleLanguage.Syntax as Mir
+from RattleLists.Cases use below_or_beyond, either_true
+from RattleLists.Elements use at_end, at_front, at_set, is_below
+from RattleLists.Ends use same_ends
+from RattleLists.Members use in_at, in_front, last_is_in
+from RattleLists.Tests use among, is_among
+from RattleSpecializer.Meaning use AreAmong, Each
+from RattleSpecializer.Proofs.Pairs use
+    each_at, each_itself, each_last, each_long, each_next, partner_in
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length, length-reverse, length-set, set, take
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List, [], reverse, reverse-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Finding : Type 1
+Finding = (around : List Assigned) (before after : Assigned) → Type 0
+
+pub from_the_end : {A : Type 0} (all : List A) (depth : ℕ) {it : A}
+    → depth < length all
+    → get_elem? all (length all - depth - 1) ≡ some it ↔ get_elem? (reverse all) depth ≡ some it
+from_the_end [] _ never = absurd (omega only never)
+from_the_end (first ∷ rest) depth inside =
+    rw (reverse-append [ first ] rest) (elim (below_or_beyond depth (length rest)) [
+      | inl earlier ↦
+          let same : length (first ∷ rest) - depth - 1 ≡ suc (length rest - depth - 1) =
+            omega only earlier in
+          rw (same, at_front (reverse rest) [ first ] depth (rw (length-reverse rest) earlier))
+            (from_the_end rest depth earlier)
+      | inr last ↦
+          let same : length (first ∷ rest) - depth - 1 ≡ 0 = omega only (last, inside) in
+          let is : depth ≡ length (reverse rest) = omega only (last, inside, length-reverse rest) in
+          rw (same, is, at_end (reverse rest) first) (λ p. p, λ p. p)
+    ])
+
+-- ## Targets
+
+all_below_then : (a b c : List Join) → Each IsBelow a b → Each IsBelow b c → Each IsBelow a c
+all_below_then [] [] [] _ _ = tt
+all_below_then (_ ∷ a) (_ ∷ b) (_ ∷ c) (p, more) (q, most) =
+    (below_then p q, all_below_then a b c more most)
+all_below_then [] (_ ∷ _) _ never _ = absurd never
+all_below_then (_ ∷ _) [] _ never _ = absurd never
+all_below_then _ _ _ _ never = absurd never
+
+below_set : (all : List Join) (index : ℕ) (old new : Join)
+    → get_elem? all index ≡ some old
+    → IsBelow new old
+    → Each IsBelow (set all index new) all
+below_set [] _ old _ never _ = absurd (none-ne-some old never)
+below_set (first ∷ rest) zero old new found below =
+    (subst (IsBelow new) (sym (some-injective first old found)) below,
+      each_itself IsBelow below_itself rest)
+below_set (first ∷ rest) (suc index) old new found below =
+    (below_itself first, below_set rest index old new found below)
+
+kept_before : (a b : Assigned) (promised : List Assigned) (new old : List Join)
+    → AreAmong a b
+    → Each IsBelow new old
+    → Each (IsKept a) promised new
+    → Each (IsKept b) promised old
+kept_before _ _ [] [] [] _ _ _ = tt
+kept_before a b (_ ∷ promised) (_ ∷ new) (_ ∷ old) among (below, more) (kept, most) =
+    (λ x p. elim (kept x p) [ inl was ↦ inl (among x was) | inr it ↦ inr (below.common x it) ],
+      kept_before a b promised new old among more most)
+kept_before _ _ _ [] (_ ∷ _) _ never _ = absurd never
+kept_before _ _ _ (_ ∷ _) [] _ never _ = absurd never
+kept_before _ _ _ _ _ _ _ never = absurd never
+
+pub has_last : (found other : List Join) (last : Join)
+    → Each IsBelow found (other ++ [ last ])
+    → ¬ (found ≡ [])
+has_last _ [] _ below empty = rw empty at below
+has_last _ (_ ∷ _) _ below empty = rw empty at below
+
+-- The targets that were open at `first` started no later.
+ready_again : (first now next : Watch)
+    → IsReady first × IsReady now
+    → Each IsBelow next.targets first.targets
+    → ((join : Join) → IsIn join next.targets → IsIn join now.targets)
+    → Keeps now.sure next.sure
+    → IsBefore first.sure.trail next.sure.trail
+    → IsReady next
+ready_again first _ next (was_ready, ready) fewer stays keeps trail = (keeps.inside ready.0,
+    λ join listed.
+      let (own, there, below) = partner_in IsBelow next.targets first.targets join fewer listed in
+      (omega only (below.start, (was_ready.1 own there).0, is_longer trail),
+        rw keeps.count (ready.1 join (stays join listed)).1))
+
+-- ## Steps
+
+pub watches_then : {first middle last : Watch} {P Q : Finding} (R : Finding)
+    → Watches first middle P
+    → Watches middle last Q
+    → ((base : Assigned) (around : List Assigned)
+        → P around (sure_at base first.sure) (sure_at base middle.sure)
+        → Q around (sure_at base middle.sure) (sure_at base last.sure)
+        → R around (sure_at base first.sure) (sure_at base last.sure))
+    → Watches first last R
+watches_then {last = last} _ one two gives = record {
+  was_ready = one.was_ready;
+  ready = two.ready;
+  is_safe = λ p. one.is_safe (two.is_safe p);
+  keeps = keeps_then one.keeps two.keeps;
+  trail = before_both one.trail two.trail;
+  fewer = all_below_then _ _ _ two.fewer one.fewer;
+  finds = λ base sound promised kept safe.
+      gives base _
+        (one.finds base sound promised (kept_before _ _ promised _ _ (λ _ p. p) two.fewer kept)
+          (two.is_safe safe))
+        (two.finds base (one.keeps.sound base sound) promised
+          (kept_before _ _ promised _ _ (held_more base one.trail)
+            (each_itself IsBelow below_itself last.targets) kept)
+          safe);
+}
+
+-- The targets stay, and the trail may go back as far as it was at `first`.
+pub moves_on : {first now next : Watch} {P : Finding} (Q : Finding)
+    → Watches first now P
+    → (next.targets ≡ now.targets) × (next.is_safe ≡ true → now.is_safe ≡ true)
+    → Keeps now.sure next.sure
+    → IsBefore first.sure.trail next.sure.trail
+    → ((base : Assigned) (around : List Assigned)
+        → IsSound base now.sure
+        → next.is_safe ≡ true
+        → P around (sure_at base first.sure) (sure_at base now.sure)
+        → Q around (sure_at base first.sure) (sure_at base next.sure))
+    → Watches first next Q
+moves_on {first} {now} {next} _ it (targets, safe) keeps trail gives =
+    let fewer : Each IsBelow next.targets first.targets = rw targets it.fewer in
+    record {
+      was_ready = it.was_ready;
+      ready =
+          ready_again first now next (it.was_ready, it.ready) fewer
+            (λ join. subst (IsIn join) targets) keeps trail;
+      is_safe = λ p. it.is_safe (safe p);
+      keeps = keeps_then it.keeps keeps;
+      trail = trail;
+      fewer = fewer;
+      finds = λ base sound promised kept is_safe.
+          gives base _ (it.keeps.sound base sound) is_safe
+            (it.finds base sound promised (rw targets at kept) (safe is_safe));
+    }
+
+pub finds_too : {old new : Watch} {P Q : Finding}
+    → Watches old new P
+    → ((around : List Assigned) (before after : Assigned)
+        → P around before after
+        → Q around before after)
+    → Watches old new Q
+finds_too {new = new} it gives =
+    moves_on _ it (refl, λ p. p) (keeps_itself new.sure) it.trail λ _ around _ _. gives around _ _
+
+pub stays : (w : Watch) (P : Finding)
+    → IsReady w
+    → ((base : Assigned) (around : List Assigned)
+        → P around (sure_at base w.sure) (sure_at base w.sure))
+    → Watches w w P
+stays w _ ready holds = record {
+  was_ready = ready;
+  ready = ready;
+  is_safe = λ p. p;
+  keeps = keeps_itself w.sure;
+  trail = is_itself w.sure.trail;
+  fewer = each_itself IsBelow below_itself w.targets;
+  finds = λ base _ _ _ _. holds base _;
+}
+
+pub stays_dead :
+    (w : Watch) (body : Mir.Body) → IsReady w → w.sure.is_dead ≡ true → WatchesBody w w body
+stays_dead w body ready is = stays w _ ready λ base around.
+    with_more
+      (sure_in_body everything body around (sure_at base w.sure) (λ _ _ _ _ _. refl)
+        λ _ _. rw is refl)
+      λ _ _. refl
+
+-- No way goes on from here.
+pub stops : (old new : Watch) (P : Finding)
+    → IsReady old
+    → new ≡ record old { sure = record old.sure { is_dead = true } }
+    → ((around : List Assigned) (before after : Assigned) → P around before after)
+    → Watches old new P
+stops old _ _ ready is holds = rw is (
+    moves_on _ (stays old (λ _ _ _. Unit) ready λ _ _. tt) (refl, λ p. p)
+      (record { count = refl; inside = λ p. p; sound = λ _ p. p }) (is_itself old.sure.trail)
+      λ _ around _ _ _. holds around _ _)
+
+mod _ {old middle new : Watch} (body : Mir.Body) where
+  pub comes_past : (s : Mir.Statement) (rest : Mir.Body)
+      → HasCome old body middle (Mir.◌⨾◌ s rest)
+      → WatchesIn middle new s
+      → HasCome old body new rest
+  comes_past _ _ so_far watched =
+      watches_then _ so_far watched λ _ _ earlier first after rest. earlier after (then first rest)
+
+  pub comes_to_end : (rest : Mir.Body)
+      → HasCome old body middle rest
+      → WatchesBody middle new rest
+      → WatchesBody old new body
+  comes_to_end _ so_far watched = watches_then _ so_far watched λ _ _ earlier rest. earlier _ rest
+
+-- ## Assignments and late reads
+
+abbrev pub Adds : (locals : List ℕ) → Finding
+Adds locals _ before after = (x : ℕ) → after x ≡ true → (before x ≡ true) ⊎ IsIn x locals
+
+pub watched_sets : (old new : Watch) (locals : List ℕ)
+    → IsReady old × IsAlive old
+    → (new.targets ≡ old.targets) × (new.is_safe ≡ old.is_safe)
+    → Sets old.sure new.sure locals
+    → Watches old new (Adds locals)
+watched_sets old new locals (ready, alive) (targets, safe) sets =
+    moves_on _ (stays old (λ _ _ _. Unit) ready λ _ _. tt) (rw targets refl, λ p. sym safe ∙ p)
+      sets.keeps sets.trail
+      λ base _ _ _ _ x p.
+        let now : held base new.sure.trail x ≡ true = grind_qf only (p, alive, sets.is_dead) in
+        elim (either_true (base x) _ now) [
+          | inl from_start ↦ inl (grind_qf only from_start)
+          | inr listed ↦ elim (sets.only x (among x new.sure.trail listed)) [
+            | inl was ↦ inl (grind_qf only (is_among x old.sure.trail was))
+            | inr added ↦ inr added
+          ]
+        ]
+
+all_have : (a b : Assigned) (operands : List Mir.Operand)
+    → AreAmong a b
+    → all (is_assigned a) operands ≡ true
+    → all (is_assigned λ x. not true || b x) operands ≡ true
+all_have _ _ [] _ _ = refl
+all_have a b (Mir.copy x ∷ rest) among p = grind_qf only (p, among x, all_have a b rest among)
+all_have a b (_ ∷ rest) among p = all_have a b rest among p
+
+pub watched_leaf : (old middle new : Watch) (s : Mir.Statement) (locals : List ℕ)
+    → IsReady old × IsAlive old
+    → ReadsLate old middle s
+    → (new.targets ≡ middle.targets) × (new.is_safe ≡ middle.is_safe)
+    → Sets middle.sure new.sure locals
+    → ((sure : Assigned) (x : ℕ) → IsIn x locals → after_leaf s sure x ≡ true)
+    → Watches old new
+        λ around before after. is_nested s ≡ false → AssignsIn everything around before s after
+watched_leaf old middle new s locals (ready, alive) late same sets writes =
+    let read =
+      moves_on {next = middle}
+        (λ _ before after.
+          (after ≡ before)
+          × (is_late s ≡ true → all (is_assigned λ x. not true || before x) (operands_in s) ≡ true))
+        (stays old (λ _ _ _. Unit) ready λ _ _. tt) (rw late.targets refl, late.is_safe)
+        (noted late.notes) (before_same late.notes.trail)
+        λ base _ sound safe _.
+          (same_sure base middle.sure old.sure late.notes.trail late.notes.is_dead,
+            λ is.
+              all_have (is_flagged old.sure.marks) (sure_at base old.sure) (operands_in s)
+                (λ x p. grind_qf only (sound x p)) (late.reads safe is)) in
+    watches_then _ read
+      (watched_sets middle new locals (read.ready, late.notes.is_dead ∙ alive) same sets)
+      λ base _ (is, safe) adds plain. via_leaf plain (grind_qf only safe) λ x p. elim (adds x p) [
+        | inl was ↦ leaf_keeps everything s _ x (sym (λ i. is i x) ∙ was)
+        | inr added ↦ writes _ x added
+      ]
+
+-- ## Arms
+
+mod _ (old : Watch) (s : Mir.Statement) (middle last : Watch) (join : Join) (body : Mir.Body)
+    (watched : WatchesBody middle last body) where
+  past_body : (arms : Mir.Arms) (Rest : Finding)
+      → ((around : List Assigned) (before after : Assigned)
+          → Assigns everything around before body after
+          → Rest around before after
+          → AssignsInArms everything around before arms after)
+      → HasLeft old s middle join arms
+      → Watches old last λ around before now. (after : Assigned)
+          → IsKept before after join
+          → AreAmong after now
+          → Rest around before after
+          → AssignsIn everything around before s after
+  past_body _ _ gives left =
+      watches_then _ left.watched watched λ base around earlier arm after kept fewer rest.
+        let same =
+          same_sure base middle.sure old.sure left.trail (left.alive ∙ sym left.was_alive) in
+        earlier after kept (
+          gives _ _ _
+            (with_more
+              (subst (λ it. Assigns everything around it body (sure_at base last.sure)) same arm)
+              fewer)
+            rest)
+
+  pub fits_past : (arms : Mir.Arms) → HasLeft old s middle join arms → Fits last.sure join
+  fits_past _ left = still_fits join watched.keeps watched.trail left.fits
+
+  pub past_arm : (next : Watch) (after_arm : Join) (keys : List ℕ) (rest : Mir.Arms)
+      → HasLeft old s middle join (Mir.arm keys body rest)
+      → Meets last.sure join after_arm
+      → (next.targets ≡ last.targets) × (next.is_safe ≡ last.is_safe)
+      → Undoes last.sure next.sure after_arm.start
+      → HasLeft old s next after_arm rest
+  past_arm next after_arm _ rest left meets (targets, safe) undoes =
+      let so_far =
+        past_body _ (λ around before after. AssignsInArms everything around before rest after)
+          (λ _ _ _. via_next) left in
+      let start = meets.below.start ∙ left.start in
+      let trail = undoes.trail ∙ back_at after_arm.start so_far.trail start in
+      record {
+        trail = trail;
+        was_alive = left.was_alive;
+        alive = undoes.is_dead;
+        start = start;
+        fits = (rw (trail, start) (omega only), rw undoes.keeps.count meets.inside);
+        watched =
+            moves_on _ so_far (rw targets refl, λ p. sym safe ∙ p) undoes.keeps (before_same trail)
+              λ base _ sound _ earlier after kept.
+                earlier after
+                  (λ x p. elim (kept x p) [
+                    | inl was ↦ inl was
+                    | inr it ↦ inr (meets.below.common x it)
+                  ])
+                  λ x p. elim (kept x p) [
+                    | inl was ↦ still_sure base old.sure last.sure left.was_alive so_far.trail x was
+                    | inr it ↦ met base meets sound x it
+                  ];
+      }
+
+  pub past_last_arm : (final : Watch)
+      → HasLeft old s middle join (Mir.otherwise body)
+      → (final.targets ≡ last.targets) × (final.is_safe ≡ last.is_safe)
+      → Lands last.sure join final.sure
+      → WatchesIn old final s
+  past_last_arm final left (targets, safe) lands =
+      let so_far = past_body _ (λ _ _ _. Unit) (λ _ _ _ arm _. via_last arm) left in
+      let back = back_at join.start so_far.trail left.start in
+      moves_on _ so_far (rw targets refl, λ p. sym safe ∙ p) lands.keeps (rw back at lands.trail)
+        λ base _ sound _ earlier.
+          let found = rw back at (lands.found base sound) in
+          earlier _
+            (λ x p. elim (found x p) [ inl was ↦ inl (grind_qf only was) | inr (it, _) ↦ inr it ])
+            (λ x p. elim (found x p) [
+              | inl was ↦ grind_qf only (held_more base so_far.trail x was)
+              | inr (_, is) ↦ is
+            ])
+            tt
+
+pub opens_arms : (w : Watch) (s : Mir.Statement) (join : Join) (arms : Mir.Arms)
+    → IsReady w × IsAlive w
+    → (join.start ≡ length w.sure.trail) × (join.is_reached ≡ false) × (join.common ≡ [])
+    → ((around : List Assigned) (before after : Assigned)
+        → AssignsInArms everything around before arms after
+        → AssignsIn everything around before s after)
+    → HasLeft w s w join arms
+opens_arms w _ _ _ (ready, alive) (start, _, empty) gives = record {
+  trail = refl;
+  was_alive = alive;
+  alive = alive;
+  start = start;
+  fits = (omega only start, λ x listed. absurd (subst (IsIn x) empty listed));
+  watched = stays w _ ready λ _ around after _. gives around _ after;
+}
+
+-- ## Blocks and loops
+
+opened_ready : (old now : Watch) (is_reached : Bool) → IsOpened old now is_reached → IsReady now
+opened_ready old _ _ it =
+    rw (it.sure, it.targets) (it.ready.0,
+        each_pushed (Fits old.sure) old.targets it.ready.1 it.join
+          (omega only it.start, λ x listed. absurd (subst (IsIn x) it.empty listed)))
+
+pub ready_inside :
+    (old : Watch) (s : Mir.Statement) (now : Watch) (inner : Mir.Body) (awaited : Awaited)
+    → IsAwaited old s now inner awaited
+    → IsReady now
+ready_inside _ _ _ _ Awaited.Storage it = it.0
+ready_inside old _ now _ Awaited.Block it = opened_ready old now false it.1
+ready_inside old _ now _ Awaited.Loop it = opened_ready old now true it.1
+ready_inside _ _ _ _ (Awaited.Arm _) it = it.1.watched.ready
+ready_inside _ _ _ _ (Awaited.LastArm _) it = it.watched.ready
+
+pub fits_landed : (w : Watch) (rest : List Join) (landed : Join)
+    → IsReady w
+    → w.targets ≡ rest ++ [ landed ]
+    → IsInside w.sure × Fits w.sure landed
+fits_landed _ rest landed ready is = (ready.0, ready.1 landed (rw is (last_is_in rest landed)))
+
+mod _ (old inside last final : Watch) (body : Mir.Body) (is_reached : Bool) (landed : Join)
+    (inner : WatchesBody inside last body) (opens : IsOpened old inside is_reached)
+    (closes : (last.targets ≡ final.targets ++ [ landed ]) × (final.is_safe ≡ last.is_safe)) where
+  closed :
+      Each IsBelow final.targets old.targets × (take landed.start last.sure.trail ≡ old.sure.trail)
+  closed =
+      let (front, own, is, early, late) =
+        each_last IsBelow final.targets landed _ (rw (closes.0, opens.targets) at inner.fewer) in
+      let (same_front, same_last) = same_ends old.targets front opens.join own is in
+      (rw same_front early,
+        back_at landed.start (rw opens.sure at inner.trail)
+          (late.start ∙ rw (← same_last) opens.start))
+
+  around_body : (P : Finding)
+      → Keeps last.sure final.sure
+      → IsBefore old.sure.trail final.sure.trail
+      → ((base : Assigned) (around : List Assigned)
+          → IsSound base last.sure
+          → ((promise : Assigned)
+              → IsKept (held base old.sure.trail) promise landed
+              → Assigns everything
+                  (promise ∷ around)
+                  (sure_at base old.sure)
+                  body
+                  (sure_at base last.sure))
+          → P around (sure_at base old.sure) (sure_at base final.sure))
+      → Watches old final P
+  around_body _ keeps trail gives =
+      let same = opens.sure in
+      let ready = opens.ready in
+      let so_far : Keeps old.sure last.sure = rw same at inner.keeps in
+      record {
+        was_ready = ready;
+        ready =
+            ready_again old last final (ready, inner.ready) closed.0
+              (λ join listed. rw closes.0 (in_front _ [ landed ] join listed)) keeps trail;
+        is_safe = λ p. sym opens.is_safe ∙ inner.is_safe (sym closes.1 ∙ p);
+        keeps = keeps_then so_far keeps;
+        trail = trail;
+        fewer = closed.0;
+        finds = λ base sound promised kept is_safe.
+            gives base _ (so_far.sound base sound) λ promise own.
+              rw (reverse-append promised [ promise ], same) at
+                (inner.finds base (rw same sound) (promised ++ [ promise ])
+                  (rw (closes.0, same)
+                    (each_next (IsKept (held base old.sure.trail)) promised final.targets kept own))
+                  (sym closes.1 ∙ is_safe));
+      }
+
+  pub watched_block : Lands last.sure landed final.sure → WatchesIn old final (Mir.block body)
+  watched_block lands =
+      let so_far : IsBefore old.sure.trail last.sure.trail = rw opens.sure at inner.trail in
+      around_body _ lands.keeps (rw closed.1 at lands.trail) λ base _ sound inner_at.
+        let found = rw closed.1 at (lands.found base sound) in
+        via_block (
+          with_more
+            (inner_at _ λ x p. elim (found x p) [ inl was ↦ inl was | inr (it, _) ↦ inr it ])
+            λ x p. elim (found x p) [
+              | inl was ↦ grind_qf only (held_more base so_far x was)
+              | inr (_, is) ↦ is
+            ])
+
+  pub watched_loop :
+      final.sure ≡ record last.sure { is_dead = true } → WatchesIn old final (Mir.loop body)
+  watched_loop is =
+      let so_far : IsBefore old.sure.trail last.sure.trail = rw opens.sure at inner.trail in
+      let alive = opens.alive in
+      around_body _ (rw is (record { count = refl; inside = λ p. p; sound = λ _ p. p }))
+        (rw is so_far)
+        λ base _ _ inner_at.
+          via_loop
+            (with_more (inner_at (sure_at base old.sure) λ _ p. inl (grind_qf only (p, alive)))
+              (still_sure base old.sure last.sure alive so_far))
+            λ _ p. p
+
+-- ## Exits
+
+abbrev pub Reaches : (old new : List Join) (depth : ℕ) → (Join → Join → Type 0) → Type 0
+Reaches old new depth Meets =
+    ((new ≡ old) × (length old ≤ depth))
+    ⊎ ((depth < length old)
+        × (own : Join) × (after : Join) × (get_elem? old (length old - depth - 1) ≡ some own)
+        × Meets own after
+        × (new ≡ set old (length old - depth - 1) after))
+
+pub watched_exit : (old new : Watch) (depth : ℕ)
+    → IsReady old × IsAlive old
+    → (new.sure ≡ record old.sure { is_dead = true }) × (new.is_safe ≡ old.is_safe)
+    → Reaches old.targets new.targets depth (Meets old.sure)
+    → WatchesIn old new (Mir.exit depth)
+watched_exit old new depth (ready, alive) (is, safe) how =
+    let targets = old.targets in
+    record {
+      was_ready = ready;
+      ready = rw is (ready.0,
+          elim how [
+            | inl (same, _) ↦ rw same ready.1
+            | inr (_, own, after, found, meets, same) ↦ rw same (
+                each_set (Fits old.sure) targets ready.1 _ after
+                  (rw meets.below.start (ready.1 own (in_at targets _ found)).0, meets.inside))
+          ]);
+      is_safe = λ p. sym safe ∙ p;
+      keeps = rw is (record { count = refl; inside = λ p. p; sound = λ _ p. p });
+      trail = rw is (is_itself old.sure.trail);
+      fewer = elim how [
+        | inl (same, _) ↦ rw same (each_itself IsBelow below_itself targets)
+        | inr (_, own, after, found, meets, same) ↦
+            rw same (below_set targets _ own after found meets.below)
+      ];
+      finds = λ base sound promised kept _.
+          via_exit {around = reverse promised} {before = sure_at base old.sure} λ there has x p.
+            let size = each_long (IsKept (held base old.sure.trail)) promised new.targets kept in
+            elim how [
+              | inl (same, beyond) ↦ absurd (
+                  omega only (beyond, is_below (reverse promised) depth has,
+                    length-reverse promised, rw same at size))
+              | inr (inside, _, after, _, meets, same) ↦
+                  let long : length promised ≡ length targets =
+                    rw same at size ∙ length-set targets _ after in
+                  let index = length targets - depth - 1 in
+                  elim (each_at (IsKept (held base old.sure.trail)) promised
+                    (set targets index after) index (rw same at kept)
+                    (rw long at ((from_the_end promised depth (omega only (inside, long))).1 has))
+                    (at_set targets index after (omega only inside)) x p) [
+                      | inl was ↦ grind_qf only was
+                      | inr it ↦ met base meets sound x it
+                    ]
+            ];
+    }
+
+-- ## The whole body
+
+pub safe_by_walk : {is_watched : List Bool} {count : ℕ} {old new : Watch} {body : Mir.Body}
+    → Walks old new body true
+    → IsSound (exempt is_watched count) old.sure
+    → IsSafe is_watched count body
+safe_by_walk {is_watched} {count} walks sound =
+    let (_, after, among, assigns) = walks.finds (exempt is_watched count) sound refl in
+    (marked is_watched, within (marked is_watched) after, λ _ p. p,
+      only_watched (marked is_watched) _ assigns λ x. grind_qf only (among x))

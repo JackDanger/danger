@@ -1,0 +1,270 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A tag of 0 stands for some variant, however the variants are laid out.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleIntegers.Integer use modulo, pos
+from RattleLanguage.Bytes use Bytes, read_digits, read_number
+from RattleLanguage.Layout use Layout, extent_of, shape_from
+from RattleLanguage.Layout.Rules use
+    Case, Extent, Plan, Slot, arrangement_of, at_offsets, best_plan, case_of, cases_from,
+    has_no_values, last_best, place_fields, place_in_order, present, round_up, tag_size,
+    takes_no_room, with_no_tag, with_tag_in_front, with_tag_in_niche
+from RattleLanguage.Layout.Shapes use Field, Shape, index_of_tag, is_number, variant_of_tag
+from RattleLanguage.Options use all, bind, only_if, pair_up
+from RattleLanguage.Syntax use Repr
+from RattleLanguage.Target use Endianness, Target, big_endian, little_endian
+from RattleLanguage.Value use byte, no_provenance, width
+from native.Bool use leb, ltb
+from native.List use get_elem?, get_or, length
+from native.Nat use zero-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub zeros : Bytes
+zeros _ = byte 0 no_provenance
+
+zero_digits : (size : ℕ) → read_digits size zeros ≡ some 0
+zero_digits zero = refl
+zero_digits (suc size) = λ i. bind (zero_digits size i) λ high. some (0 + 256 * high)
+
+pub reads_zero : (order : Endianness) (size : ℕ) → read_number order size zeros ≡ some 0
+reads_zero little_endian = zero_digits
+reads_zero big_endian = zero_digits
+
+-- ---- Options
+
+abbrev pub IfSome {κ} : {A : Type 0} → (A → Type κ) → Option A → Type κ
+IfSome P (some a) = P a
+IfSome _ none = Unit {κ}
+
+pub after {ℓ κ} :
+    {A B : Type 0} (P : A → Type ℓ) (Q : B → Type κ) (first : Option A) {next : A → Option B}
+    → IfSome P first
+    → ((a : A) → P a → IfSome Q (next a))
+    → IfSome Q (bind first next)
+after _ _ none _ _ = tt
+after _ _ (some a) it rest = rest a it
+
+pub if_kept {κ} : {A : Type 0} (P : A → Type κ) (b : Bool) {a : A} → P a → IfSome P (only_if b a)
+if_kept _ true it = it
+if_kept _ false _ = tt
+
+pub either {ℓ κ} : {A : Type ℓ} (P : A → Type κ) (b : Bool) {x y : A} → P x → P y → P (cond b x y)
+either _ true it _ = it
+either _ false _ it = it
+
+-- ---- The variant
+
+abbrev pub IsBelow : (count : ℕ) → Option ℕ → Type 0
+IsBelow count (some k) = k < count
+IsBelow _ none = ⊥
+
+found_or_else : (tags : List (Option ℕ)) (first count : ℕ) (otherwise : Option ℕ)
+    → first + length tags ≡ count
+    → IsBelow count otherwise
+    → IsBelow count (index_of_tag 0 first tags otherwise)
+found_or_else [] _ _ _ _ it = it
+found_or_else (tag ∷ rest) first count otherwise e it =
+    let e' : first + suc (length rest) ≡ count = e in
+    let here : first < count = omega only e' in
+    either (IsBelow count) (is_number 0 tag) {x = some first} here
+      (found_or_else rest (first + 1) count otherwise (omega only e') it)
+
+same_length : {A B : Type 0} (f : A → B) (all : List A) → length (map f all) ≡ length all
+same_length _ [] = refl
+same_length f (_ ∷ rest) = ap suc (same_length f rest)
+
+abbrev Each : (Case → Type 0) → List Case → Type 0
+Each _ [] = Unit
+Each P (first ∷ rest) = P first × Each P rest
+
+best_is_one : (P : Case → Type 0) (score : Case → ℕ) (cases : List Case)
+    → Each P cases
+    → IfSome P (last_best score cases)
+best_is_one _ _ [] _ = tt
+best_is_one P score (first ∷ rest) each =
+    elim (last_best score rest)
+        as (λ o.
+          IfSome P o
+          → IfSome P (elim o as (λ _. Option Case) [
+            | some later ↦ some (cond (ltb (score later) (score first)) first later)
+            | none ↦ some first
+          ])) [
+            | some later ↦ either P (ltb (score later) (score first)) each.0
+            | none ↦ λ _. each.0
+          ]
+      (best_is_one P score rest each.1)
+
+are_numbered : (repr : Repr) (first count : ℕ) (all : List (List Extent))
+    → first + length (cases_from repr first all) ≡ count
+    → Each (λ case. case.index < count) (cases_from repr first all)
+are_numbered _ _ _ [] _ = tt
+are_numbered repr first count (_ ∷ rest) e =
+    let e' : first + suc (length (cases_from repr (first + 1) rest)) ≡ count = e in
+    let here : first < count = omega only e' in
+    (here, are_numbered repr (first + 1) count rest (omega only e'))
+
+abbrev ReadsZero : List Case → Plan → Type 0
+ReadsZero cases plan =
+    IsBelow (length cases) (index_of_tag 0 0 (map plan.tag_of cases) plan.untagged)
+
+by_untagged :
+    (cases : List Case) (plan : Plan) → IsBelow (length cases) plan.untagged → ReadsZero cases plan
+by_untagged cases plan =
+    found_or_else (map plan.tag_of cases) 0 (length cases) plan.untagged
+      (omega only (same_length plan.tag_of cases))
+
+mod _ (target : Target) (first : Case) (rest : List Case) (has_values : has_no_values first ≡ false)
+    (is_zero : first.discriminant ≡ pos 0)
+    (numbered : Each (λ case. case.index < length (first ∷ rest)) (first ∷ rest)) where
+  in_front : (size : ℕ) → ReadsZero (first ∷ rest) (with_tag_in_front target (first ∷ rest) size)
+  in_front size =
+      let plan = with_tag_in_front target (first ∷ rest) size in
+      let is_tag : plan.tag_of first ≡ some 0 =
+        (λ i. only_if (not (has_values i)) (modulo (is_zero i) (256 ^ size)))
+        ∙ ap some {x = 0 % 256 ^ size} {y = 0} (zero-mod (256 ^ size)) in
+      let is_first : 0 < suc (length rest) = omega in
+      subst
+        (λ tag. IsBelow (suc (length rest)) (index_of_tag 0 0 (tag ∷ map plan.tag_of rest) none))
+        (sym is_tag) is_first
+
+  with_none : ReadsZero (first ∷ rest) (with_no_tag target (first ∷ rest))
+  with_none =
+      let is_first : (with_no_tag target (first ∷ rest)).untagged ≡ some first.index = λ i.
+        bind
+          (get_elem?
+            (cond (has_values i && all takes_no_room first.extents) (present rest)
+              (first ∷ present rest))
+            0)
+          λ (case : Case). some case.index in
+      by_untagged (first ∷ rest) (with_no_tag target (first ∷ rest))
+        (subst (IsBelow (length (first ∷ rest))) (sym is_first) numbered.0)
+
+  by_host : {fits : Case → Bool} {plan : Case → Plan} (whole : Option Plan)
+      → bind
+          (last_best (λ (case : Case). case.size) (first ∷ rest))
+          (λ host. only_if (fits host) (plan host))
+        ≡ whole
+      → ((host : Case) → (plan host).untagged ≡ some host.index)
+      → IfSome (ReadsZero (first ∷ rest)) whole
+  by_host {fits} {plan} _ e is_host =
+      let cases = first ∷ rest in
+      let IsCase = λ (case : Case). case.index < length cases in
+      let size = λ (case : Case). case.size in
+      subst (IfSome (ReadsZero cases)) e (
+        after IsCase (ReadsZero cases) (last_best size cases)
+          {next = λ host. only_if (fits host) (plan host)} (best_is_one IsCase size cases numbered)
+          λ host it. if_kept (ReadsZero cases) (fits host) {a = plan host} (
+            by_untagged cases (plan host) (subst (IsBelow (length cases)) (sym (is_host host)) it)))
+
+  in_niche : IfSome (ReadsZero (first ∷ rest)) (with_tag_in_niche target (first ∷ rest))
+  in_niche = by_host (with_tag_in_niche target (first ∷ rest)) refl λ _. refl
+
+  in_best : ReadsZero (first ∷ rest) (best_plan target (first ∷ rest))
+  in_best =
+      let cases = first ∷ rest in
+      let plain = with_tag_in_front target cases (tag_size target cases) in
+      let or_plain : (is_better : Plan → Bool) (other : Option Plan)
+          → IfSome (ReadsZero cases) other
+          → ReadsZero cases (elim other as (λ _. Plan) [
+            | some it ↦ cond (is_better it) it plain
+            | none ↦ plain
+          ]) =
+        λ is_better. elim [
+          | some it ↦ λ reads. either (ReadsZero cases) (is_better it) reads (in_front _)
+          | none ↦ λ _. in_front _
+        ] in
+      either (ReadsZero cases) (leb (length (present cases)) 1) with_none
+        (or_plain _ (with_tag_in_niche target cases) in_niche)
+
+abbrev pub shape_for : Target → Repr → List (List Layout) → Shape
+shape_for target repr variants =
+    shape_from (arrangement_of target repr (map (map extent_of) variants)) variants
+
+mod _ (target : Target) (repr : Repr) (first : List Layout) (rest : List (List Layout))
+    (has_values : has_no_values (case_of repr 0 (map extent_of first)) ≡ false) where
+  pub is_inhabited : (shape_for target repr (first ∷ rest)).inhabited ≡ true
+  is_inhabited =
+      λ i. not (has_values i && all has_no_values (cases_from repr 1 (map (map extent_of) rest)))
+
+  pub zero_is_a_variant :
+      get_or repr.discriminants 0 (pos 0) ≡ pos 0
+      → IsBelow
+          (length (cases_from repr 0 (map (map extent_of) (first ∷ rest))))
+          (variant_of_tag (shape_for target repr (first ∷ rest)) 0)
+  zero_is_a_variant is_zero =
+      let all = map (map extent_of) (first ∷ rest) in
+      let cases = cases_from repr 0 all in
+      let one = case_of repr 0 (map extent_of first) in
+      let others = cases_from repr 1 (map (map extent_of) rest) in
+      let numbered = are_numbered repr 0 (length cases) all omega in
+      elim repr.tag
+        as (λ tag. ReadsZero cases (elim tag as (λ _. Plan) [
+          | some ty ↦ with_tag_in_front target cases (width ty / 8)
+          | none ↦ best_plan target cases
+        ])) [
+          | some ty ↦ in_front target one others has_values is_zero numbered (width ty / 8)
+          | none ↦ in_best target one others has_values is_zero numbered
+        ]
+
+-- ---- The fields
+
+abbrev pub layouts_of : List Field → List Layout
+layouts_of = map λ (field : Field). field.layout
+
+abbrev placed : List Slot → List Layout → List Field
+placed slots =
+    pair_up {C = Field} (λ offset layout. record { offset = offset; layout = layout })
+      (map (λ (slot : Slot). slot.offset) slots)
+
+kept_in_turn : (all : List Layout) (start : ℕ)
+    → layouts_of (placed (place_fields start (map extent_of all)) all) ≡ all
+kept_in_turn [] _ = refl
+kept_in_turn (first ∷ rest) start =
+    ap (λ others. first ∷ others) (kept_in_turn rest (round_up start first.align + first.size))
+
+kept_at_offsets : (offset : ℕ → ℕ) (all : List Layout)
+    → layouts_of (placed (at_offsets offset (map extent_of all)) all) ≡ all
+kept_at_offsets _ [] = refl
+kept_at_offsets offset (first ∷ rest) =
+    ap (λ others. first ∷ others) (kept_at_offsets (λ number. offset (suc number)) rest)
+
+kept_in_order : (order : List ℕ) (start : ℕ) (all : List Layout)
+    → layouts_of (placed (place_in_order order start (map extent_of all)) all) ≡ all
+kept_in_order [] start all = kept_in_turn all start
+kept_in_order (_ ∷ _) _ all = kept_at_offsets _ all
+
+each_is_kept : (repr : Repr) (start : Case → ℕ) (index : ℕ) (variants : List (List Layout))
+    → map layouts_of (
+        pair_up
+          (pair_up {C = Field} λ offset layout. record { offset = offset; layout = layout })
+          (map
+            (λ (case : Case).
+              map
+                (λ (slot : Slot). slot.offset)
+                (place_in_order case.order (start case) case.extents))
+            (cases_from repr index (map (map extent_of) variants)))
+          variants)
+      ≡ variants
+each_is_kept _ _ _ [] = refl
+each_is_kept repr start index (first ∷ rest) = λ i.
+    let case = case_of repr index (map extent_of first) in
+    kept_in_order case.order (start case) first i ∷ each_is_kept repr start (index + 1) rest i
+
+pub has_its_fields : (target : Target) (repr : Repr) (variants : List (List Layout))
+    → map layouts_of (shape_for target repr variants).variants ≡ variants
+has_its_fields target repr variants =
+    let cases = cases_from repr 0 (map (map extent_of) variants) in
+    let plan : Plan = elim repr.tag [
+      | some ty ↦ with_tag_in_front target cases (width ty / 8)
+      | none ↦ best_plan target cases
+    ] in
+    each_is_kept repr plan.start 0 variants
+
+pub case_count : (repr : Repr) (index : ℕ) (variants : List (List Layout))
+    → length (cases_from repr index (map (map extent_of) variants)) ≡ length variants
+case_count _ _ [] = refl
+case_count repr index (_ ∷ rest) = ap suc (case_count repr (index + 1) rest)

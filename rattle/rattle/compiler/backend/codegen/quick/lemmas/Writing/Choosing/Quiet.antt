@@ -1,0 +1,390 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations that need no code, or only a test.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Writing.Effects use Compares, Spares, Symbols, scratch
+from Rattle.flat.specs.Internal.Writing.Emitting use CatchesUp, IsPlaceOf, holding
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Advancing use shows_next, without_factors
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Narrowing use unknown_is_narrow
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Operands use has_operand
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Values use home_is_apart
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use register_fits
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_emission.specs.Lemmas.Moves use operand_is_unmarked
+from Rattle.flat_emission.specs.Lemmas.Onward use acts_alone, forgets_incoming
+from Rattle.flat_emission.specs.Lemmas.Seeing use home_is_kept
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    branch_step, constant_step, end_loop_step, expose_step, frame_step, move_is_step, nothing_step,
+    set_step
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, changed, forbidden, goes, is_as, jumping, next, only, onward, perform, step, test,
+    value, word
+from Rattle.flat_ir.specs.Program use is_silent, op_at
+from Rattle.flat_ir.specs.Words use Word, is_marked, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Selected use Does, Settles, Tests, is_straight, run
+from Rattle.flat_machine.specs.Internal.Shows use
+    IsAtHome, Keeps, Place as Where, Setup, Shows, Spells, Waiting, settled, word_in
+from Rattle.flat_machine.specs.Lines use Line, plain
+from Rattle.flat_machine.specs.Live use defines, goes_on, value as a_value, variable
+from Rattle.wide_run.specs.Run use Junk, Mem, go
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Inst
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use all, only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub runs_none : (place : Symbols) (core : Core) → run place [] core ≡ some core
+unfolding run
+runs_none _ _ = refl
+
+runs_pause : (place : Symbols) (core : Core) → run place [ plain Inst.Pause ] core ≡ some core
+unfolding run exec
+runs_pause _ _ = refl
+
+find_move : (register : ℕ) (moves : List (ℕ × Where))
+    → ((from : Where) × IsIn (register, from) moves)
+      ⊎ ((from : Where) → ¬ IsIn (register, from) moves)
+find_move _ [] = inr λ _ never. never
+find_move register (first ∷ rest) =
+    by_test (eqb register first.0)
+      (λ is. let same : register ≡ first.0 = grind_qf only is in inl (first.1, inl (rw same refl)))
+      λ other. elim (find_move register rest) [
+        | inl (from, found) ↦ inl (from, inr found)
+        | inr missing ↦ inr λ from. elim [
+          | inl same ↦
+              let key = ap (λ (move : ℕ × Where). move.0) same in grind_qf only (key, other)
+          | inr found ↦ missing from found
+        ]
+      ]
+
+mod _ (it : Setup) where
+  pub keeps_all : (core : Core) (memory : Mem) → Keeps it core core memory memory
+  keeps_all _ _ = record {
+    rights = refl;
+    registers = λ _ _. refl;
+    bytes = λ _. inl (refl, inl refl);
+  }
+
+  abbrev pub AreWords : Waiting → Type 0
+  AreWords waiting =
+      (core : Core) (register : ℕ) (from : Where)
+      → IsWellFormed core
+      → IsIn (register, from) waiting.arrivals
+      → word_in core from < 256 ^ 8
+
+  pub blank_is_at_home : (waiting : Waiting) (core : Core) (index : ℕ)
+      → AreWords waiting
+      → IsWellFormed core
+      → IsAtHome it waiting core (variable index) unknown
+  blank_is_at_home waiting core _ are_words fits =
+      let spells : (actual : ℕ) → Spells actual unknown =
+        λ _. (refl, λ _ _ _ never. absurd (cc only never)) in
+      record {
+        in_its_slot = λ _ _. (spells _, load_bytes-lt core.mem fits.2 8 _);
+        in_its_register = λ register _. elim (find_move register waiting.arrivals) [
+          | inl (from, found) ↦
+              inl (from, found, (spells _, are_words core register from fits found))
+          | inr missing ↦ inr (missing, inl (spells _, register_fits core register fits))
+        ];
+        above = λ _. inl unknown_is_narrow;
+        in_its_source = λ _ _ _. (spells _, load_bytes-lt core.mem fits.2 8 _);
+      }
+
+  mod _ {waiting : Waiting} {core : Core} {now : State} (shows : Shows it waiting core now)
+      (are_words : AreWords waiting) where
+    abbrev Forgets : (later : State) → Type 0
+    Forgets later =
+        (later.incoming ≡ now.incoming) ⊎ (later.incoming ≡ λ _. none) × (waiting.arrivals ≡ [])
+
+    -- The step gives nothing, but may forget a variable or the words that came in.
+    shows_still : (later : State)
+        → let op = op_at it.program now.position in
+          (goes_on op ≡ true) × ¬ (op.kind ≡ Kind.Loop)
+          → (later.position ≡ suc now.position) × (later.gives_up ≡ false)
+          → (later.base ≡ now.base) × (later.thread_pointer ≡ now.thread_pointer)
+          → (later.values ≡ now.values) × (later.outgoing ≡ now.outgoing)
+          → Forgets later
+          → ((index : ℕ) → defines it.program now.position (a_value index) ≡ false)
+          → ((index : ℕ)
+              → cond
+                  (defines it.program now.position (variable index))
+                  unknown
+                  (now.variables index)
+                ≡ later.variables index)
+          → Shows it waiting core later
+    shows_still later falls (moved, going) frame (values, outgoing) incoming no_value variables =
+        shows_next it shows (record {
+          falls = falls;
+          position = moved;
+          fits = shows.fits;
+          does_not_give_up = going;
+          frame = frame;
+          reserved = (refl, refl);
+          values = λ index. inl (ap (λ all_values. all_values index) values);
+          variables = λ index.
+              by_test (defines it.program now.position (variable index)) inr
+                λ other. inl (sym (rw other at (variables index)));
+          kept = λ _ _ _ home. home;
+          unset = λ index. blank_is_at_home waiting core index are_words shows.fits;
+          defined = elim [
+            | a_value index ↦ λ _ defined _ _. absurd (cc only (defined, no_value index))
+            | variable index ↦ λ wanted defined _ found.
+                let blank = (rw defined at (variables index)) ∙ some-injective _ wanted found in
+                subst (IsAtHome it waiting core (variable index)) blank
+                  (blank_is_at_home waiting core index are_words shows.fits)
+          ];
+          incoming = λ key n found.
+              let had : now.incoming key ≡ some n = elim incoming [
+                | inl same ↦ rw same at found
+                | inr (gone, _) ↦ absurd (cc only (rw gone at found))
+              ] in
+              (had, shows.has_incoming key n had);
+          arrivals = elim incoming [
+            | inl same ↦ rw same shows.has_arrivals
+            | inr (_, none_wait) ↦ λ _ _ never. absurd (rw none_wait at never)
+          ];
+          has_slots = rw outgoing shows.has_slots;
+          outgoing = rw outgoing shows.has_outgoing;
+          product = rw (values, frame.0) shows.has_product;
+        })
+
+    -- The step of an operation with no code.
+    abbrev IsQuiet : Move → Type 0
+    IsQuiet (goes then) = (junk : Junk) × Shows it waiting core (then junk)
+    IsQuiet _ = ⊥
+
+    abbrev op : Op
+    op = op_at it.program now.position
+
+    moves_on : (later : State)
+        → (op.kind ≡ Kind.Nothing)
+          ⊎ (op.kind ≡ Kind.Constant)
+          ⊎ (op.kind ≡ Kind.Frame)
+          ⊎ (op.kind ≡ Kind.EndLoop)
+          ⊎ (op.kind ≡ Kind.Expose)
+        → later ≡ record now {
+          position = suc now.position;
+          gives_up = false;
+          hidden = later.hidden;
+          incoming = later.incoming;
+        }
+        → Forgets later
+        → Shows it waiting core later
+    moves_on later kind same incoming =
+        shows_still later (grind_qf only kind)
+          (ap (λ (state : State). state.position) same, ap (λ (state : State). state.gives_up) same)
+          (ap (λ (state : State). state.base) same,
+            ap (λ (state : State). state.thread_pointer) same)
+          (ap (λ (state : State). state.values) same, ap (λ (state : State). state.outgoing) same)
+          incoming (λ _. grind_qf only kind)
+          λ index.
+            let other : defines it.program now.position (variable index) ≡ false =
+              grind_qf only kind in
+            rw other (sym (ap (λ (state : State). state.variables index) same))
+
+    is_quiet : (symbol : ℕ → ℕ) (own : Move)
+        → (is_silent op ≡ true) ⊎ (op.kind ≡ Kind.EndLoop) ⊎ (op.kind ≡ Kind.Expose)
+        → (is_silent op ≡ false → waiting.arrivals ≡ [])
+        → step it.program it.placement now symbol op ≡ some own
+        → IsQuiet own
+    is_quiet symbol own which none_wait found = by_kind op.kind refl
+      where
+        just : (move : Move)
+            → step it.program it.placement now symbol op ≡ some move
+            → IsQuiet move
+            → IsQuiet own
+        just move steps = subst IsQuiet (some-injective move own (sym steps ∙ found))
+
+        by_kind : (kind : Kind) → op.kind ≡ kind → IsQuiet own
+        by_kind Kind.Nothing kind =
+            just _ (nothing_step it.program it.placement now symbol op kind)
+              (λ _. 0, moves_on _ (inl kind) (rw (← shows.goes_on) refl) (inl refl))
+        by_kind Kind.Constant kind =
+            just _ (constant_step it.program it.placement now symbol op kind)
+              (λ _. 0, moves_on _ (inr (inl kind)) (rw (← shows.goes_on) refl) (inl refl))
+        by_kind Kind.Frame kind =
+            let steps = frame_step it.program it.placement now symbol op kind in
+            let frame = inr (inr (inl kind)) in
+            by_test (eqb op.x 0)
+              (λ stays.
+                just _ (rw stays at steps)
+                  (λ _. 0, moves_on _ frame (rw (← shows.goes_on) refl) (inl refl)))
+              λ starts.
+                just _ (rw starts at steps)
+                  (λ _. 0, moves_on _ frame (rw (← shows.goes_on) refl) (inl refl))
+        by_kind Kind.EndLoop kind =
+            just _ (end_loop_step it.program it.placement now symbol op kind) (λ _. 0,
+              moves_on _ (inr (inr (inr (inl kind)))) (rw (← shows.goes_on) refl)
+                (inr (refl, none_wait (rw kind refl))))
+        by_kind Kind.Expose kind =
+            let steps = expose_step it.program it.placement now symbol op kind in
+            let rest = λ (pointer : Word). some (
+              cond (is_marked 8 pointer) (forbidden it.program it.placement now) (
+                goes λ junk. record (onward it.program it.placement now) {
+                  gives_up = eqb (junk 0) 1;
+                })) in
+            let (pointer, is_word, result) =
+              bind_found (word it.program it.placement now op.a) rest (sym steps ∙ found) in
+            let (_, _, is_value) =
+              bind_found (only_if (is_as it.program it.placement false op.a) tt)
+                (λ _. value it.program it.placement now op.a) is_word in
+            let unmarked = operand_is_unmarked it shows op.a pointer (inl refl) is_value in
+            subst IsQuiet (some-injective _ own (rw unmarked at result)) (λ _. 0,
+              moves_on _ (inr (inr (inr (inr kind)))) refl (inr (refl, none_wait (rw kind refl))))
+        by_kind Kind.Set kind =
+            let is_any : op.a ≡ 0 = grind_qf only (which, kind) in
+            let later = record (next it.program it.placement now) {
+              variables = changed now.variables op.c unknown;
+            } in
+            let steps : step it.program it.placement now symbol op
+                ≡ some (only it.program it.placement now later) =
+              set_step it.program it.placement now symbol op kind ∙ rw is_any refl in
+            just (only it.program it.placement now later) steps (λ _. 0,
+              shows_still later (grind_qf only kind) (refl, shows.goes_on) (refl, refl) (refl, refl)
+                (inl refl) (λ _. rw kind refl) λ index. rw kind grind_qf)
+        by_kind _ kind = absurd (grind_qf only (which, kind))
+
+  pub does_nothing : (position : ℕ) (waiting : Waiting)
+      → let op = op_at it.program position in
+        AreWords waiting
+        → (is_silent op ≡ true) ⊎ (op.kind ≡ Kind.EndLoop) ⊎ (op.kind ≡ Kind.Expose)
+        → (is_silent op ≡ false → waiting.arrivals ≡ [])
+        → Does it position false waiting [] waiting
+  does_nothing position waiting are_words which none_wait = record {
+    are_straight = refl;
+    runs = λ place now memory core (is_here, _) shows _ (_, _, moves). (core, runs_none place core,
+        λ then later same.
+          let symbol = memory.space.symbol in
+          elim (move_is_step it.program it.placement now symbol shows.goes_on) [
+            | inl stops ↦ absurd (cc only (ap (λ own. perform own memory) stops, moves))
+            | inr (found, _) ↦
+                by_move core now memory then later shows _ same (
+                  is_quiet shows are_words symbol _ (rw is_here which) (rw is_here none_wait) found)
+          ]);
+  }
+    where
+      by_move :
+          (core : Core) (now : State) (memory : Mem) (then : Junk → State) (later : Mem)
+          (shows : Shows it waiting core now) (own : Move)
+          → perform own memory ≡ go then later
+          → IsQuiet shows are_words own
+          → (junk : Junk) × Shows it waiting core (then junk) × Keeps it core core memory later
+      by_move core _ memory then later _ (goes own) same (junk, shows) =
+          let nexts : own ≡ then = cc only same in
+          let memories : memory ≡ later = cc only same in
+          (junk, rw (← nexts) shows, rw (← memories) (keeps_all core memory))
+      by_move _ _ _ _ _ _ _ _ never = absurd never
+
+  pub settles_nothing : (position : ℕ) → Settles it position false settled []
+  settles_nothing _ = record {
+    are_straight = refl;
+    runs = λ place _ memory core _ shows _ _.
+        (core, runs_none place core, (forgets_incoming it shows, keeps_all core memory));
+  }
+
+  pub drops_product : (position left right : ℕ) → CatchesUp it position (holding left right) []
+  drops_product _ left right = record {
+    are_straight = refl;
+    runs = λ place _ memory core _ shows _ _. (core, runs_none place core,
+        (forgets_incoming it (without_factors it left right shows), keeps_all core memory));
+  }
+
+  pub settles_by_pausing : (position : ℕ) → Settles it position false settled [ plain Inst.Pause ]
+  settles_by_pausing _ = record {
+    are_straight = refl;
+    runs = λ place _ memory core _ shows _ _.
+        (core, runs_pause place core, (forgets_incoming it shows, keeps_all core memory));
+  }
+
+  mod _ {core new : Core} (spares : Spares scratch core new) where
+    stays : (register : ℕ)
+        → (register < 16) × ¬ IsIn register scratch
+        → new.gpr register ≡ core.gpr register
+    stays register other =
+        let same = spares.0.registers register (omega only other) other.1 in
+        grind_qf only (same, other)
+
+    pub keeps_spared : (memory : Mem) → Keeps it core new memory memory
+    keeps_spared _ = record {
+      rights = spares.0.rights;
+      registers = λ register which. stays register (grind_qf only which);
+      bytes = λ address. inl (refl, inl (ap (λ bytes. bytes address) spares.1));
+    }
+
+    pub shows_spared : {now : State}
+        → Shows it settled core now
+        → now.outgoing ≡ []
+        → Shows it settled new (record now { incoming = λ _. none })
+    shows_spared {now} shows quiet =
+        let same_rsp = stays 4 grind_qf in
+        record {
+          fits = spares.0.fits;
+          goes_on = shows.goes_on;
+          has_base = rw same_rsp shows.has_base;
+          has_thread_pointer = stays 14 grind_qf ∙ shows.has_thread_pointer;
+          are_later = shows.are_later;
+          are_unset = shows.are_unset;
+          are_at_home = λ item wanted live found.
+              home_is_kept it core new same_rsp item wanted (now.position, rw live refl) refl
+                (λ address _ _. ap (λ bytes. bytes address) spares.1)
+                (λ register is_home.
+                  let apart = home_is_apart it item register (now.position, rw live refl) is_home in
+                  inl (spares.0.registers register apart.0 apart.1,
+                    λ high. spares.0.vectors register high apart.1))
+                (shows.are_at_home item wanted live found);
+          are_values = shows.are_values;
+          has_keys = inl λ _ _ never. absurd (cc only never);
+          has_slots = shows.has_slots;
+          has_incoming = λ _ _ never. absurd (cc only never);
+          has_arrivals = λ _ _ never. absurd never;
+          has_outgoing = λ _. rw quiet (inl refl);
+          has_product = λ _ _ _ _ never. absurd (cc only never);
+        }
+
+  pub tests : (position : ℕ) (first second : Place) (lines : List Line)
+      → let op = op_at it.program position in
+        (0 < position) × (op.kind ≡ Kind.Branch)
+        → IsPlaceOf it op.a first × IsPlaceOf it op.b second
+        → all is_straight lines ≡ true
+        → Compares it.program op first second lines
+        → Tests it position false settled lines op
+  tests position first second _ (inside, kind) (has_first, has_second) straight compares = record {
+    are_straight = straight;
+    runs = λ place now memory core (is_here, _) shows sees (_, _, moves).
+        let op = op_at it.program position in
+        let here : op_at it.program now.position ≡ op = rw is_here refl in
+        let steps = branch_step it.program it.placement now memory.space.symbol op kind in
+        elim (acts_alone it.program it.placement now memory _ shows.goes_on (rw (here, kind) refl)
+          (rw here steps)) [
+            | inl stops ↦ absurd (cc only (stops, moves))
+            | inr done ↦
+                let (answer, found, _) =
+                  bind_found (test it.program it.placement now op)
+                    (λ (holds : Bool). cond holds (jumping it.program it.placement now op.c) (
+                      some (only it.program it.placement now (onward it.program it.placement now))))
+                    done.is_found in
+                let ran =
+                  compares answer it.placement now place core sees.symbols_are_low shows.fits
+                    (has_operand it sees shows (refl, refl) op.a (rw is_here (inside, inl refl))
+                        first has_first,
+                      has_operand it sees shows (refl, refl) op.b
+                        (rw is_here (inside, inr (inl refl))) second has_second,
+                      found) in
+                (ran.new, ran.ran, (ran.holds.1 ∙ sym found,
+                  shows_spared ran.holds.0 shows done.sends_nothing,
+                  keeps_spared ran.holds.0 memory))
+          ];
+  }

@@ -1,0 +1,560 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The quick forms of instructions have the spec's bytes.
+
+from Prim use grind_qf, omega
+from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Encoding use
+    alu_code, alu_opcode, based, byte_rex, condition_code, constant, direct, encode, head,
+    immediate, indirect, lea_wide, lea_wide_opcode, load, low_bits, memory, modrm, number,
+    opcode_bytes, relative_opcode, rex_prefix, sized, zero_extension
+from Rattle.assembler.specs.Instructions use
+    Add, Address, Alu, AluOp, Below, Bits16, Bits32, Bits64, Bits8, Condition, Imm, Instruction,
+    Jump, JumpIf, Lea, LeaWide, Load, Mem, Mov, MovAbs, Rax, Rbp, Reg, Register, Relative, Set,
+    Store, ZeroExtend
+from Rattle.assembler.specs.Lemmas.Bytes use low_bytes-suc
+from Rattle.object.specs.Code use little_endian
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from RattleMini.Code use
+    Code, Lead, alu_lead, as_base, as_byte_field, as_field, at_base, by_spec, bytes_in, displaced,
+    emit, ending, failure, fits, given, if_below, if_both, in_memory, in_register, invalid, is_i32,
+    lead, number_in, of_size, piece, quickly, with_immediate
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from native.Nat use pow-succ'
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub first_byte : (count low high : ℕ)
+    → low < 256
+    → little_endian (suc count) (low + 256 * high) ≡ low ∷ little_endian count high
+unfolding little_endian
+first_byte count low high small =
+    let a : (low + 256 * high) % 256 ≡ low = omega only small in
+    let b : (low + 256 * high) / 256 ≡ high = omega only small in rw (a, b)
+
+pub two_parts : (size more low high : ℕ)
+    → little_endian (size + more) (low % 256 ^ size + 256 ^ size * high)
+      ≡ little_endian size low ++ little_endian more high
+unfolding little_endian
+two_parts zero more low high =
+    let same : low % 256 ^ 0 + 256 ^ 0 * high ≡ high = omega in
+    let count : 0 + more ≡ more = omega in rw (same, count)
+two_parts (suc size) more low high =
+    let rest = low / 256 % 256 ^ size + 256 ^ size * high in
+    let same : low % 256 ^ suc size + 256 ^ suc size * high ≡ low % 256 + 256 * rest =
+      omega only (low_bytes-suc size low, ap (λ n. n * high) (pow-succ' 256 size)) in
+    let count : suc size + more ≡ suc (size + more) = omega in
+    rw (same, count)
+      (first_byte (size + more) (low % 256) rest omega
+        ∙ ap (λ it. (low % 256) ∷ it) (two_parts size more (low / 256) high))
+
+pub no_bytes : (n : ℕ) → little_endian 0 n ≡ []
+unfolding little_endian
+no_bytes _ = refl
+
+-- It is invalid, or the instruction's bytes.
+pub record Spells (i : Instruction) (size n : ℕ) : Type 0 where
+  pub is_in_range : fits i ≡ true
+  pub has_bytes : little_endian size n ≡ encode i
+
+abbrev pub Encodes : Instruction → Code → Type 0
+Encodes i (of_size size (bytes_in n)) = Spells i size n
+Encodes _ (of_size _ failure) = Unit
+Encodes _ _ = ⊥
+
+spells_list : (bytes : List ℕ)
+    → all (λ byte. ltb byte 256) bytes ≡ true
+    → little_endian (length bytes) (number_in bytes) ≡ bytes
+spells_list [] _ = no_bytes 0
+spells_list (first ∷ rest) small =
+    first_byte (length rest) first (number_in rest) (grind_qf only small)
+    ∙ ap (λ it. first ∷ it) (spells_list rest (grind_qf only small))
+
+spec_encodes : (i : Instruction) → Encodes i (by_spec i)
+unfolding by_spec given
+spec_encodes i = by_test (fits i && all (λ byte. ltb byte 256) (encode i)) refl
+  where
+    by_test : (test : Bool)
+        → fits i && all (λ byte. ltb byte 256) (encode i) ≡ test
+        → Encodes i (given test (piece (length (encode i)) (number_in (encode i))))
+    by_test true passes = record {
+      is_in_range = grind_qf only passes;
+      has_bytes = spells_list (encode i) (grind_qf only passes);
+    }
+    by_test false _ = tt
+
+below_encodes : (i : Instruction) (n limit : ℕ) (code : Unit {0} → Code)
+    → (n < limit → Encodes i (code tt))
+    → Encodes i (if_below n limit code i)
+unfolding if_below
+below_encodes i n limit code then = by_order (compare n limit) refl
+  where
+    by_order : (order : Ordering)
+        → compare n limit ≡ order
+        → Encodes i (elim order as (λ _. Code) [ Ordering.lt ↦ code tt | _ ↦ by_spec i ])
+    by_order Ordering.lt is = then (grind_qf only is)
+    by_order _ _ = spec_encodes i
+
+tests_as : (n limit : ℕ) (test : Bool)
+    → (n < limit → test ≡ true)
+    → (limit ≤ n → test ≡ false)
+    → test ≡ elim (compare n limit) as (λ _. Bool) [ Ordering.lt ↦ true | _ ↦ false ]
+tests_as n limit test below other = by_order (compare n limit) refl
+  where
+    by_order : (order : Ordering)
+        → compare n limit ≡ order
+        → test ≡ elim order as (λ _. Bool) [ Ordering.lt ↦ true | _ ↦ false ]
+    by_order Ordering.lt is = below (grind_qf only is)
+    by_order _ is = other (grind_qf only is)
+
+-- ## Registers
+
+base_is : (r : Register) → as_base r < 64 → (as_base r ≡ number r) × number r < 8 × ¬ (number r ≡ 4)
+base_is Rax = λ low. omega only low
+base_is _ = λ low. omega only low
+
+field_is : (r : Register) → as_field r < 64 → (as_field r ≡ 8 * number r) × number r < 8
+field_is Rax = λ low. omega only low
+field_is _ = λ low. omega only low
+
+byte_field_is :
+    (r : Register) → as_byte_field r < 64 → (as_byte_field r ≡ 8 * number r) × number r < 4
+byte_field_is Rax = λ low. omega only low
+byte_field_is _ = λ low. omega only low
+
+both_low : (r : Register) → number r < 8 → as_field r < 64
+both_low Rax = λ low. omega only low
+both_low _ = λ low. omega only low
+
+no_byte_prefix : (r : Register) → number r < 4 → byte_rex r ≡ 0
+no_byte_prefix r small = grind_qf only small
+
+-- ## Leads
+
+abbrev IsLead : Lead → List ℕ → Type 0
+IsLead it front =
+    (more n : ℕ)
+    → little_endian (it.size + more) (it.number + it.unit * n) ≡ front ++ little_endian more n
+
+leads : (size n : ℕ) → n % 256 ^ size ≡ n → IsLead (lead size n) (little_endian size n)
+leads size n small more high =
+    ap (λ low. little_endian (size + more) (low + 256 ^ size * high)) (sym small)
+    ∙ two_parts size more n high
+
+one_byte : (n : ℕ) → n < 256 → little_endian 1 n ≡ [ n ]
+unfolding little_endian
+one_byte n small = let same : n % 256 ≡ n = omega only small in rw same
+
+plain_head :
+    (rex opcode reg rm : ℕ) → reg < 8 → rm < 8 → head rex opcode reg rm ≡ head rex opcode 0 0
+unfolding head
+plain_head rex opcode reg rm a b =
+    let same : reg / 8 * 4 + rm / 8 ≡ 0 / 8 * 4 + 0 / 8 = omega only (a, b) in rw same
+
+mod _ (reg base : ℕ) (small : reg < 8 × base < 8) (not_rsp : ¬ (base ≡ 4)) where
+  based_is : (mode : ℕ) → based mode reg base ≡ [ 8 * reg + base + 64 * mode ]
+  unfolding based
+  based_is mode =
+      let test : eqb (base % 8) 4 ≡ false = grind_qf only (small, not_rsp) in
+      let same : modrm mode reg base ≡ 8 * reg + base + 64 * mode = omega only small in
+      rw (test, same)
+
+  short_memory : (offset : ℕ)
+      → eqb offset 0 && not (eqb (base % 8) 5) ≡ false
+      → ltb offset 128 || leb (2 ^ 32 - 128) offset ≡ true
+      → memory reg base offset ≡ little_endian 2 (8 * reg + base + 64 + 256 * (offset % 256))
+  unfolding memory
+  short_memory offset first second =
+      rw (first, second, based_is 1)
+        (sym (
+          first_byte 1 (8 * reg + base + 64) (offset % 256) (omega only small)
+          ∙ ap (λ it. (8 * reg + base + 64) ∷ it) (one_byte (offset % 256) omega)))
+
+  long_memory : (offset : ℕ)
+      → eqb offset 0 && not (eqb (base % 8) 5) ≡ false
+      → ltb offset 128 || leb (2 ^ 32 - 128) offset ≡ false
+      → memory reg base offset ≡ little_endian 5 (8 * reg + base + 128 + 256 * offset)
+  unfolding memory
+  long_memory offset first second =
+      rw (first, second, based_is 2)
+        (sym (first_byte 4 (8 * reg + base + 128) offset (omega only small)))
+
+  bare_memory : ¬ (base ≡ 5) → memory reg base 0 ≡ little_endian 1 (8 * reg + base)
+  unfolding memory
+  bare_memory not_rbp =
+      let test : eqb 0 0 && not (eqb (base % 8) 5) ≡ true = grind_qf only (small, not_rbp) in
+      let same : 8 * reg + base + 64 * 0 ≡ 8 * reg + base = omega in
+      rw (test, based_is 0, same) (sym (one_byte (8 * reg + base) (omega only small)))
+
+-- ## Forms
+
+mod _ (i : Instruction) (it : Lead) (front : List ℕ) (is_lead : IsLead it front) where
+  ends_with : (size n : ℕ)
+      → fits i ≡ true
+      → encode i ≡ front ++ little_endian size n
+      → Encodes i (ending it size n)
+  ends_with size n in_range same = record {
+    is_in_range = in_range;
+    has_bytes = is_lead size n ∙ sym same;
+  }
+
+  mod _ (reg base : ℕ) (small : reg < 8 × base < 8) (not_rsp : ¬ (base ≡ 4)) where
+    displaced_encodes : (order : Ordering) (offset : ℕ)
+        → fits i ≡ true
+        → 0 < offset
+        → encode i ≡ front ++ memory reg base offset
+        → (ltb offset 128 || leb (2 ^ 32 - 128) offset
+            ≡ elim order as (λ _. Bool) [ Ordering.lt ↦ true | _ ↦ false ])
+        → Encodes i (displaced it (8 * reg + base) order offset)
+    unfolding displaced
+    displaced_encodes Ordering.lt offset in_range some_offset same test = ends_with 2 _ in_range (
+        same
+        ∙ ap (front ++◌)
+            (short_memory reg base small not_rsp offset (grind_qf only some_offset) test))
+    displaced_encodes _ offset in_range some_offset same test = ends_with 5 _ in_range (
+        same
+        ∙ ap (front ++◌)
+            (long_memory reg base small not_rsp offset (grind_qf only some_offset) test))
+
+  base_encodes : (reg : ℕ) (base : Register)
+      → reg < 8 × number base < 8
+      → ¬ (number base ≡ 4)
+      → fits i ≡ true
+      → encode i ≡ front ++ memory reg (number base) 0
+      → Encodes i (at_base it (8 * reg + number base) base)
+  unfolding at_base
+  base_encodes reg Rbp = λ small not_rsp in_range same.
+      let value : 8 * reg + 5 + 64 + 256 * (0 % 256) ≡ 8 * reg + 5 + 64 = omega in
+      ends_with 2 _ in_range (
+        same
+        ∙ ap (front ++◌)
+            (short_memory reg 5 small not_rsp 0 refl refl ∙ ap (little_endian 2) value))
+  base_encodes reg base = λ small not_rsp in_range same.
+      ends_with 1 _ in_range
+        (same ∙ ap (front ++◌) (bare_memory reg (number base) small not_rsp (omega only)))
+
+  abbrev offset_code : (fields : ℕ) → Register → ℤ → Code
+  offset_code fields base offset = elim offset [
+    | negsuc n ↦ elim (compare n 0x8000_0000) [
+      | Ordering.lt ↦ displaced it fields (compare n 128) (0xFFFF_FFFF - n)
+      | _ ↦ invalid
+    ]
+    | pos zero ↦ at_base it fields base
+    | pos (suc n) ↦ elim (compare n 0x7FFF_FFFF) [
+      | Ordering.lt ↦ displaced it fields (compare n 127) (suc n)
+      | _ ↦ invalid
+    ]
+  ]
+
+  unless_large : (n limit : ℕ) (code : Code)
+      → (n < limit → Encodes i code)
+      → Encodes i (elim (compare n limit) as (λ _. Code) [ Ordering.lt ↦ code | _ ↦ invalid ])
+  unless_large n limit code then = by_order (compare n limit) refl
+    where
+      by_order : (order : Ordering)
+          → compare n limit ≡ order
+          → Encodes i (elim order as (λ _. Code) [ Ordering.lt ↦ code | _ ↦ invalid ])
+      by_order Ordering.lt is = then (grind_qf only is)
+      by_order _ _ = tt
+
+  offset_encodes : (reg : ℕ) (base : Register) (offset : ℤ)
+      → reg < 8 × number base < 8
+      → ¬ (number base ≡ 4)
+      → fits i ≡ is_i32 offset
+      → encode i ≡ front ++ memory reg (number base) (low_bits offset)
+      → Encodes i (offset_code (8 * reg + number base) base offset)
+  offset_encodes reg base (negsuc n) small not_rsp in_range same =
+      unless_large n 0x8000_0000 _ λ near.
+        let bits : low_bits (negsuc n) ≡ 0xFFFF_FFFF - n = omega in
+        displaced_encodes reg (number base) small not_rsp (compare n 128) (0xFFFF_FFFF - n)
+          (in_range ∙ grind_qf only near) (omega only near) (rw bits at same)
+          (tests_as n 128 _ (λ is. grind_qf only (is, near)) λ is. grind_qf only (is, near))
+  offset_encodes reg base (pos zero) small not_rsp in_range same =
+      base_encodes reg base small not_rsp in_range same
+  offset_encodes reg base (pos (suc n)) small not_rsp in_range same =
+      unless_large n 0x7FFF_FFFF _ λ near.
+        displaced_encodes reg (number base) small not_rsp (compare n 127) (suc n)
+          (in_range ∙ grind_qf only near) omega same
+          (tests_as n 127 _ (λ is. grind_qf only (is, near)) λ is. grind_qf only (is, near))
+
+  memory_encodes : (field reg : ℕ) (a : Address)
+      → fits i ≡ is_i32 a.offset
+      → (field < 64 → (field ≡ 8 * reg) × reg < 8)
+      → (reg < 8
+          → number a.base < 8
+          → field < 64
+          → encode i ≡ front ++ memory reg (number a.base) (low_bits a.offset))
+      → Encodes i (in_memory it field a i)
+  unfolding in_memory
+  memory_encodes field reg a in_range is_field same =
+      by_order (compare (field + as_base a.base) 64) refl
+    where
+      by_order : (order : Ordering)
+          → compare (field + as_base a.base) 64 ≡ order
+          → Encodes i (elim order as (λ _. Code) [
+            | Ordering.lt ↦ offset_code (field + as_base a.base) a.base a.offset
+            | _ ↦ by_spec i
+          ])
+      by_order Ordering.lt is =
+          let low : field + as_base a.base < 64 = grind_qf only is in
+          let own = is_field (omega only low) in
+          let base = base_is a.base (omega only low) in
+          let fields : field + as_base a.base ≡ 8 * reg + number a.base = omega only (own, base) in
+          rw fields (
+            offset_encodes reg a.base a.offset (own.1, base.1) base.2 in_range
+              (same own.1 base.1 (omega only low)))
+      by_order _ _ = spec_encodes i
+
+  register_encodes : (field reg : ℕ) (r : Register)
+      → fits i ≡ true
+      → (field < 64 → (field ≡ 8 * reg) × reg < 8)
+      → (reg < 8 → number r < 8 → field < 64 → encode i ≡ front ++ [ modrm 3 reg (number r) ])
+      → Encodes i (in_register it field r i)
+  unfolding in_register
+  register_encodes field reg r in_range is_field same =
+      below_encodes i (field + as_base r) 64 _ λ low.
+        let own = is_field (omega only low) in
+        let base = base_is r (omega only low) in
+        let value : modrm 3 reg (number r) ≡ field + as_base r + 192 = omega only (own, base) in
+        ends_with 1 _ in_range (
+          same own.1 base.1 (omega only low)
+          ∙ ap (front ++◌)
+              (ap (λ n. [ n ]) value ∙ sym (one_byte (field + as_base r + 192) (omega only low))))
+
+plain_memory : (i : Instruction) (size n rex opcode : ℕ) (r : Register) (a : Address)
+    → n % 256 ^ size ≡ n
+    → head rex opcode 0 0 ≡ little_endian size n
+    → fits i ≡ is_i32 a.offset
+    → encode i ≡ indirect rex opcode (number r) a
+    → Encodes i (in_memory (lead size n) (as_field r) a i)
+unfolding indirect
+plain_memory i size n rex opcode r a small front in_range same =
+    memory_encodes i (lead size n) (little_endian size n) (leads size n small) (as_field r)
+      (number r) a in_range (field_is r)
+      λ first second _.
+        same
+        ∙ ap (◌++ memory (number r) (number a.base) (low_bits a.offset))
+            (plain_head rex opcode (number r) (number a.base) first second ∙ front)
+
+plain_register : (i : Instruction) (size n rex opcode : ℕ) (r other : Register)
+    → n % 256 ^ size ≡ n
+    → head rex opcode 0 0 ≡ little_endian size n
+    → fits i ≡ true
+    → encode i ≡ direct rex opcode (number r) (number other)
+    → Encodes i (in_register (lead size n) (as_field r) other i)
+unfolding direct
+plain_register i size n rex opcode r other small front in_range same =
+    register_encodes i (lead size n) (little_endian size n) (leads size n small) (as_field r)
+      (number r) other in_range (field_is r)
+      λ first second _.
+        same
+        ∙ ap (◌++ [ modrm 3 (number r) (number other) ])
+            (plain_head rex opcode (number r) (number other) first second ∙ front)
+
+both_encode : (i : Instruction) (r : Register) (n limit : ℕ) (code : Unit {0} → Code)
+    → ((as_base r ≡ number r) × number r < 8 × ¬ (number r ≡ 4) → n < limit → Encodes i (code tt))
+    → Encodes i (if_both (as_base r) n limit code i)
+both_encode i r n limit code then =
+    below_encodes i (as_base r) 8 _
+      λ low. below_encodes i n limit code (then (base_is r (omega only low)))
+
+-- Some bytes, and then a number.
+after_bytes : (front : List ℕ) (more n whole : ℕ)
+    → all (λ byte. ltb byte 256) front ≡ true
+    → whole ≡ number_in front + 256 ^ length front * n
+    → little_endian (length front + more) whole ≡ front ++ little_endian more n
+after_bytes [] more n whole _ same =
+    let count : 0 + more ≡ more = omega in
+    let value : whole ≡ n = omega only same in rw (count, value)
+after_bytes (first ∷ rest) more n whole small same =
+    let later = number_in rest + 256 ^ length rest * n in
+    let count : suc (length rest) + more ≡ suc (length rest + more) = omega in
+    let value : whole ≡ first + 256 * later =
+      omega only (same, ap (λ it. it * n) (pow-succ' 256 (length rest))) in
+    rw (count, value)
+      (first_byte (length rest + more) first later (grind_qf only small)
+        ∙ ap (λ it. first ∷ it) (after_bytes rest more n later (grind_qf only small) refl))
+
+condition_is_small : (c : Condition) → condition_code c < 16
+condition_is_small Below = omega
+condition_is_small _ = omega
+
+alu_is_small : (op : AluOp) → alu_code op < 8
+alu_is_small Add = omega
+alu_is_small _ = omega
+
+immediate_encodes : (op : AluOp) (r : Register) (n : ℕ)
+    → (as_base r ≡ number r) × number r < 8 × ¬ (number r ≡ 4)
+    → n < 0x8000_0000
+    → Encodes (Alu op r (Imm (pos n))) (with_immediate (8 * alu_code op + as_base r) n)
+unfolding with_immediate encode immediate direct head rex_prefix opcode_bytes
+immediate_encodes op r n low near = by_order (compare n 128) refl
+  where
+    last : ℕ
+    last = modrm 3 (alu_code op) (number r)
+
+    high : alu_code op / 8 * 4 + number r / 8 ≡ 0
+    high = omega only (low, alu_is_small op)
+
+    by_order : (order : Ordering)
+        → compare n 128 ≡ order
+        → Encodes (Alu op r (Imm (pos n))) (elim order as (λ _. Code) [
+          | Ordering.lt ↦ piece 4 (0xC08348 + 0x10000 * (8 * alu_code op + as_base r + 256 * n))
+          | _ ↦ piece 7 (0xC08148 + 0x10000 * (8 * alu_code op + as_base r + 256 * n))
+        ])
+    by_order Ordering.lt is =
+        let test : ltb n 128 || leb (2 ^ 32 - 128) n ≡ true = grind_qf only is in
+        let byte : n % 256 ≡ n = grind_qf only is in
+        record {
+          is_in_range = grind_qf only near;
+          has_bytes =
+              after_bytes [ 0x48, 0x83, last ] 1 n _ (grind_qf only (low, alu_is_small op))
+                (omega only (low, alu_is_small op))
+              ∙ rw (test, high, byte, one_byte n (grind_qf only is));
+        }
+    by_order _ is =
+        let test : ltb n 128 || leb (2 ^ 32 - 128) n ≡ false = grind_qf only (is, near) in
+        record {
+          is_in_range = grind_qf only near;
+          has_bytes =
+              after_bytes [ 0x48, 0x81, last ] 4 n _ (grind_qf only (low, alu_is_small op))
+                (omega only (low, alu_is_small op))
+              ∙ rw (test, high);
+        }
+
+constant_encodes : (r : Register) (n : ℕ)
+    → (as_base r ≡ number r) × number r < 8 × ¬ (number r ≡ 4)
+    → n < 0x1_0000_0000
+    → Spells (MovAbs r n) 5 (0xB8 + as_base r + 256 * n)
+unfolding encode constant head rex_prefix opcode_bytes
+constant_encodes r n low near =
+    let test : leb n 0xFFFFFFFF ≡ true = grind_qf only near in
+    let high : 0 / 8 * 4 + number r / 8 ≡ 0 = omega only low in
+    let opcode : 0xB8 + number r % 8 ≡ 0xB8 + as_base r = omega only low in
+    let is_short : ltb 255 (0xB8 + as_base r) ≡ false = grind_qf only low in
+    let byte : (0xB8 + as_base r) % 256 ≡ 0xB8 + as_base r = omega only low in
+    record {
+      is_in_range = grind_qf only near;
+      has_bytes =
+          first_byte 4 (0xB8 + as_base r) n (omega only low)
+          ∙ rw (test, high, opcode, is_short, byte);
+    }
+
+wide_encodes : (r : Register) (n : ℕ)
+    → (as_base r ≡ number r) × number r < 8 × ¬ (number r ≡ 4)
+    → n < 0x1_0000_0000
+    → Spells (LeaWide r n) 8 (0x05048D48 + 0x01010000 * as_field r + 0x1_0000_0000 * n)
+unfolding encode lea_wide
+wide_encodes r n low near =
+    let test : eqb (number r) 4 ≡ false = grind_qf only low in
+    let field = field_is r (both_low r low.1) in
+    record {
+      is_in_range = grind_qf only near;
+      has_bytes =
+          after_bytes (lea_wide_opcode r) 4 n _ (grind_qf only low) (omega only (low, field))
+          ∙ rw test;
+    }
+
+branch_encodes : (c : Condition) (n : ℕ)
+    → n < 0x1_0000_0000
+    → Spells (Relative (JumpIf c) n) 6 (0x800F + 256 * (condition_code c + 256 * n))
+unfolding encode relative_opcode head rex_prefix opcode_bytes
+branch_encodes c n near =
+    let small = condition_is_small c in
+    let is_long : ltb 255 (0x0F80 + condition_code c) ≡ true = grind_qf in
+    let byte : (0x0F80 + condition_code c) % 256 ≡ 0x80 + condition_code c = omega only small in
+    record {
+      is_in_range = grind_qf only near;
+      has_bytes =
+          after_bytes [ 0x0F, 0x80 + condition_code c ] 4 n _ (grind_qf only small) omega
+          ∙ rw (is_long, byte);
+    }
+
+set_encodes : (c : Condition) (r : Register)
+    → as_base r < 4
+    → Spells (Set c r) 3 (0xC0900F + 256 * condition_code c + 0x10000 * as_base r)
+unfolding encode direct head rex_prefix opcode_bytes
+set_encodes c r low =
+    let small = condition_is_small c in
+    let base = base_is r (omega only low) in
+    let is_long : ltb 255 (0x0F90 + condition_code c) ≡ true = grind_qf in
+    let byte : (0x0F90 + condition_code c) % 256 ≡ 0x90 + condition_code c = omega only small in
+    let high : 0 / 8 * 4 + number r / 8 ≡ 0 = omega only base in
+    record {
+      is_in_range = refl;
+      has_bytes =
+          after_bytes [ 0x0F, 0x90 + condition_code c, modrm 3 0 (number r) ] 0 0 _
+            (grind_qf only (small, base)) (omega only base)
+          ∙ rw (no_byte_prefix r (omega only (low, base)), is_long, byte, high, no_bytes 0);
+    }
+
+alu_memory : (op : AluOp) (r : Register) (a : Address)
+    → Encodes (Alu op r (Mem a)) (in_memory (alu_lead op) (as_field r) a (Alu op r (Mem a)))
+unfolding encode head rex_prefix opcode_bytes little_endian
+alu_memory Add =
+    λ r a. plain_memory _ 2 (alu_lead Add).number 0x48 (alu_opcode Add) r a refl refl refl refl
+alu_memory op =
+    λ r a. plain_memory _ 2 (alu_lead op).number 0x48 (alu_opcode op) r a refl refl refl refl
+
+alu_register : (op : AluOp) (r other : Register)
+    → Encodes
+        (Alu op r (Reg other))
+        (in_register (alu_lead op) (as_field r) other (Alu op r (Reg other)))
+unfolding encode head rex_prefix opcode_bytes little_endian
+alu_register Add = λ r other.
+    plain_register _ 2 (alu_lead Add).number 0x48 (alu_opcode Add) r other refl refl refl refl
+alu_register op = λ r other.
+    plain_register _ 2 (alu_lead op).number 0x48 (alu_opcode op) r other refl refl refl refl
+
+quick_encodes : (i : Instruction) → Encodes i (quickly i i)
+unfolding quickly encode load sized zero_extension head rex_prefix opcode_bytes relative_opcode
+    little_endian indirect direct
+quick_encodes (Load r Bits64 a) = plain_memory _ 2 0x8B48 0x48 0x8B r a refl refl refl refl
+quick_encodes (Load r Bits32 a) = plain_memory _ 1 0x8B 0 0x8B r a refl refl refl refl
+quick_encodes (Load r Bits16 a) = plain_memory _ 2 0xB70F 0 0x0FB7 r a refl refl refl refl
+quick_encodes (Load r Bits8 a) = plain_memory _ 2 0xB60F 0 0x0FB6 r a refl refl refl refl
+quick_encodes (Store Bits64 a r) = plain_memory _ 2 0x8948 0x48 0x89 r a refl refl refl refl
+quick_encodes (Store Bits32 a r) = plain_memory _ 1 0x89 0 0x89 r a refl refl refl refl
+quick_encodes (Store Bits16 a r) =
+    memory_encodes _ (lead 2 0x8966) (little_endian 2 0x8966) (leads 2 0x8966 refl) (as_field r)
+      (number r) a refl (field_is r)
+      λ first second _.
+        ap (λ it. 0x66 ∷ (it ++ memory (number r) (number a.base) (low_bits a.offset)))
+          (plain_head 0 0x89 (number r) (number a.base) first second)
+quick_encodes (Store Bits8 a r) =
+    memory_encodes _ (lead 1 0x88) (little_endian 1 0x88) (leads 1 0x88 refl) (as_byte_field r)
+      (number r) a refl (λ low. omega only (byte_field_is r low))
+      λ first second low.
+        ap (λ rex. indirect rex 0x88 (number r) a) (no_byte_prefix r (byte_field_is r low).1)
+        ∙ ap (◌++ memory (number r) (number a.base) (low_bits a.offset))
+            (plain_head 0 0x88 (number r) (number a.base) first second)
+quick_encodes (Lea r a) = plain_memory _ 2 0x8D48 0x48 0x8D r a refl refl refl refl
+quick_encodes (Mov r (Mem a)) = plain_memory _ 2 0x8B48 0x48 0x8B r a refl refl refl refl
+quick_encodes (Mov r (Reg other)) = plain_register _ 2 0x8B48 0x48 0x8B r other refl refl refl refl
+quick_encodes (Alu op r (Mem a)) = alu_memory op r a
+quick_encodes (Alu op r (Reg other)) = alu_register op r other
+quick_encodes (Alu op r (Imm (pos n))) = both_encode _ r n _ _ (immediate_encodes op r n)
+quick_encodes (MovAbs r n) = both_encode _ r n _ _ (constant_encodes r n)
+quick_encodes (LeaWide r n) = both_encode _ r n _ _ (wide_encodes r n)
+quick_encodes (Relative Jump n) =
+    below_encodes _ n _ _
+      λ near. record { is_in_range = grind_qf only near; has_bytes = first_byte 4 0xE9 n omega }
+quick_encodes (Relative (JumpIf c) n) = below_encodes _ n _ _ (branch_encodes c n)
+quick_encodes (Set c r) = below_encodes _ (as_base r) 4 _ (set_encodes c r)
+quick_encodes (ZeroExtend r Bits8) =
+    register_encodes _ (lead 2 0xB60F) (little_endian 2 0xB60F) (leads 2 0xB60F refl)
+      (as_byte_field r) (number r) r refl (λ low. omega only (byte_field_is r low))
+      λ first second low.
+        ap (λ rex. direct rex 0x0FB6 (number r) (number r))
+          (no_byte_prefix r (byte_field_is r low).1)
+        ∙ ap (◌++ [ modrm 3 (number r) (number r) ])
+            (plain_head 0 0x0FB6 (number r) (number r) first second)
+quick_encodes i = spec_encodes i
+
+pub emit_encodes : (i : Instruction) → Encodes i (emit i)
+unfolding emit
+emit_encodes = quick_encodes

@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading back a number or a pointer that was written.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Bytes use
+    Bytes, Range, byte_number, byte_provenance, digits, in_order, in_range, number_bytes, overwrite,
+    read_digits, read_number, read_provenance, same_provenance
+from RattleLanguage.Options use bind
+from RattleLanguage.Target use Endianness, big_endian, little_endian
+from RattleLanguage.Types use Concrete, compare_concrete, from_args, same_type, to_args, witness_of
+from RattleLanguage.Value use
+    Callee, Provenance, no_provenance, same_callee, to_block, to_c_function, to_function, to_table
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Agree : (size : ℕ) → Bytes → Bytes → Type 0
+Agree size a b = (i : ℕ) → i < size → a i ≡ b i
+
+mod _ (r : Range) (new old : Bytes) where
+  pub overwrite_inside : (i : ℕ) → i < r.size → overwrite r new old (r.start + i) ≡ new i
+  overwrite_inside i inside =
+      let is_in : in_range r (r.start + i) ≡ true = grind_qf in rw is_in (ap new omega)
+
+  pub overwrite_outside : (i : ℕ) → in_range r i ≡ false → overwrite r new old i ≡ old i
+  overwrite_outside i outside = rw outside
+
+read_written_digits : (size n : ℕ) (provenance : Provenance) (bytes : Bytes)
+    → n < 256 ^ size
+    → Agree size bytes (digits n provenance)
+    → read_digits size bytes ≡ some n
+read_written_digits zero n _ _ small _ = ap {B = Option ℕ} some omega
+read_written_digits (suc size) n provenance bytes small agree =
+    let high =
+      read_written_digits size (n / 256) provenance (λ i. bytes (suc i))
+        (omega (native.Nat.pow-suc 256 size)) λ i below. agree (suc i) omega in
+    rw (agree 0 omega, high) (ap {B = Option ℕ} some omega)
+
+same_digits : (size : ℕ) (a b : Bytes) → Agree size a b → read_digits size a ≡ read_digits size b
+same_digits zero _ _ _ = refl
+same_digits (suc size) a b agree = λ j. bind (byte_number (agree 0 omega j)) λ low.
+    bind (same_digits size (λ i. a (suc i)) (λ i. b (suc i)) (λ i below. agree (suc i) omega) j)
+      λ high. some (low + 256 * high)
+
+pub same_number : (order : Endianness) (size : ℕ) (a b : Bytes)
+    → Agree size a b
+    → read_number order size a ≡ read_number order size b
+same_number little_endian size a b agree = same_digits size a b agree
+same_number big_endian size a b agree =
+    same_digits size (in_order big_endian size a) (in_order big_endian size b)
+      λ i below. agree (size - 1 - i) omega
+
+pub read_written_number :
+    (order : Endianness) (size n : ℕ) (provenance : Provenance) (bytes : Bytes)
+    → n < 256 ^ size
+    → Agree size bytes (number_bytes order size n provenance)
+    → read_number order size bytes ≡ some n
+read_written_number little_endian size n provenance bytes small agree =
+    read_written_digits size n provenance bytes small agree
+read_written_number big_endian size n provenance bytes small agree =
+    read_written_digits size n provenance (in_order big_endian size bytes) small λ i below.
+      let twice : size - 1 - (size - 1 - i) ≡ i = omega in
+      agree (size - 1 - i) omega ∙ ap (digits n provenance) twice
+
+provenance_of_each_byte :
+    (i n : ℕ) (provenance : Provenance) → byte_provenance (digits n provenance i) ≡ provenance
+provenance_of_each_byte zero _ _ = refl
+provenance_of_each_byte (suc i) n provenance = provenance_of_each_byte i (n / 256) provenance
+
+in_either_order : (order : Endianness) (size i n : ℕ) (provenance : Provenance)
+    → byte_provenance (number_bytes order size n provenance i) ≡ provenance
+in_either_order little_endian _ i = provenance_of_each_byte i
+in_either_order big_endian size i = provenance_of_each_byte (size - 1 - i)
+
+pub same_type_iff :
+    (a b : Concrete) → (same_type a b ≡ true → a ≡ b) × (a ≡ b → same_type a b ≡ true)
+same_type_iff a b =
+    elim (compare_concrete a b)
+      as (λ decision.
+        let test : Bool = elim decision [ yes _ ↦ true | no _ ↦ false ] in
+        (test ≡ true → a ≡ b) × (a ≡ b → test ≡ true)) [
+          | yes same ↦ (λ _. same, λ _. refl)
+          | no differ ↦ (λ never. absurd (false≢true never), λ same. absurd (differ same))
+        ]
+
+abbrev as_witness : Callee → Concrete
+as_witness f = witness_of f.id (to_args f.generic_args)
+
+abbrev as_callee : Concrete → Callee
+as_callee (witness_of id arguments) = record { id = id; generic_args = from_args arguments }
+as_callee _ = record { id = 0; generic_args = [] }
+
+from_args-to_args : (list : List Concrete) → from_args (to_args list) ≡ list
+from_args-to_args [] = refl
+from_args-to_args (first ∷ rest) = λ i. first ∷ from_args-to_args rest i
+
+callee_found : (f g : Callee) → same_callee f g ≡ true → f ≡ g
+callee_found f g same =
+    sym (back f) ∙ ap as_callee ((same_type_iff (as_witness f) (as_witness g)).0 same) ∙ back g
+  where
+    back : (it : Callee) → as_callee (as_witness it) ≡ it
+    back it = λ i. record { id = it.id; generic_args = from_args-to_args it.generic_args i }
+
+pub same_provenance_refl : (provenance : Provenance) → same_provenance provenance provenance ≡ true
+same_provenance_refl no_provenance = refl
+same_provenance_refl (to_function a f) = λ i.
+    (native.Bool.eqb-eq-true_iff a a).1 refl i
+    && (same_type_iff (as_witness f) (as_witness f)).1 refl i
+same_provenance_refl (to_table _ witness) = grind_qf only ((same_type_iff witness witness).1 refl)
+same_provenance_refl _ = grind_qf
+
+pub provenance_found : (p q : Provenance) → same_provenance p q ≡ true → p ≡ q
+provenance_found no_provenance no_provenance _ = refl
+provenance_found (to_block a) (to_block b) same =
+    let id : a ≡ b = grind_qf only same in λ i. to_block (id i)
+provenance_found (to_function a f) (to_function b g) same =
+    let origin : a ≡ b = grind_qf only same in
+    let callee = callee_found f g (
+      ap (λ test. test && same_callee f g) (sym ((native.Bool.eqb-eq-true_iff a b).1 origin))
+      ∙ same) in
+    λ i. to_function (origin i) (callee i)
+provenance_found (to_table a v) (to_table b w) same =
+    let origin : a ≡ b = grind_qf only same in
+    let witness = (same_type_iff v w).0 (grind_qf only same) in λ i. to_table (origin i) (witness i)
+provenance_found (to_c_function a f) (to_c_function b g) same =
+    let origin : a ≡ b = grind_qf only same in
+    let id : f ≡ g = grind_qf only same in λ i. to_c_function (origin i) (id i)
+provenance_found _ _ never = absurd (false≢true never)
+
+pub read_written_provenance :
+    (order : Endianness) (size n : ℕ) (provenance : Provenance) (bytes : Bytes)
+    → 0 < size
+    → Agree size bytes (number_bytes order size n provenance)
+    → read_provenance size bytes ≡ provenance
+read_written_provenance order size n provenance bytes not_empty agree =
+    let all_same =
+      native.Bool.all_below_of_forall size
+        (λ i. same_provenance (byte_provenance (bytes i)) (byte_provenance (bytes 0)))
+        λ i below.
+          ap₂ same_provenance (each i below) (each 0 not_empty) ∙ same_provenance_refl provenance in
+    ap (λ b. cond b (byte_provenance (bytes 0)) no_provenance) all_same ∙ each 0 not_empty
+  where
+    each : (i : ℕ) → i < size → byte_provenance (bytes i) ≡ provenance
+    each i below = ap byte_provenance (agree i below) ∙ in_either_order order size i n provenance

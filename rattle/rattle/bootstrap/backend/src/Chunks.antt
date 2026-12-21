@@ -1,0 +1,112 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Data, as a list of chunks.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.object.specs.Data use Data
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds, contents-Pointer as Pointer
+from RattleLanguage.Options use all, bind, only_if, repeat
+from RattleMini.Item use Item, Places
+from RattleMini.Symbols use symbol_for
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Chunk : Type 0 where
+  literal : List ℕ → Chunk
+  zeros : (size : ℕ) → Chunk
+  pointer : Item → (addend : ℕ) → Chunk
+
+abbrev pub size_of : Chunk → ℕ
+size_of (literal bytes) = length bytes
+size_of (zeros size) = size
+size_of (pointer _ _) = 8
+
+abbrev pub total : List Chunk → ℕ
+total [] = 0
+total (first ∷ rest) = size_of first + total rest
+
+abbrev pub is_zero : Chunk → Bool
+is_zero (literal bytes) = all (eqb 0) bytes
+is_zero (zeros _) = true
+is_zero (pointer _ _) = false
+
+abbrev pub copies : (count : ℕ) → List Chunk → List Chunk
+copies zero _ = []
+copies (suc count) chunks = chunks ++ copies count chunks
+
+abbrev pub repeated : (count : ℕ) → List Chunk → List Chunk
+repeated count chunks = elim (all is_zero chunks) [
+  | true ↦ [ zeros (count * total chunks) ]
+  | false ↦ copies count chunks
+]
+
+-- ---- Pieces, each at its offset
+
+abbrev pub Piece : Type 0
+Piece = ℕ × List Chunk
+
+abbrev pub insert : Piece → List Piece → List Piece
+insert it [] = [ it ]
+insert it (first ∷ rest) = elim (leb it.0 first.0) [
+  | true ↦ it ∷ first ∷ rest
+  | false ↦ first ∷ insert it rest
+]
+
+abbrev pub sorted : List Piece → List Piece
+sorted [] = []
+sorted (first ∷ rest) = elim (eqb (total first.1) 0) [
+  | true ↦ sorted rest
+  | false ↦ insert first (sorted rest)
+]
+
+-- Fills the gaps with zeros. It fails if the pieces overlap or don't fit.
+abbrev pub lay : (from end : ℕ) → List Piece → Option (List Chunk)
+lay from end [] = only_if (leb from end) [ zeros (end - from) ]
+lay from end (first ∷ rest) = elim (leb from first.0) [
+  | true ↦
+      bind (lay (first.0 + total first.1) end rest)
+        λ later. some (zeros (first.0 - from) ∷ (first.1 ++ later))
+  | false ↦ none
+]
+
+-- ---- What the linker takes
+
+pub record Datum : Type 0 where
+  pub chunks : List Chunk
+  pub align : ℕ
+  pub is_writable : Bool
+
+abbrev pub needs_in : List Chunk → List Item
+needs_in [] = []
+needs_in (pointer item _ ∷ rest) = item ∷ needs_in rest
+needs_in (_ ∷ rest) = needs_in rest
+
+abbrev pub bytes_in : List Chunk → List ℕ
+bytes_in [] = []
+bytes_in (literal bytes ∷ rest) = bytes ++ bytes_in rest
+bytes_in (other ∷ rest) = repeat (size_of other) 0 ++ bytes_in rest
+
+abbrev pub pointers_in : Places → (offset : ℕ) → List Chunk → Option (List Pointer)
+pointers_in _ _ [] = some []
+pointers_in places offset (pointer item addend ∷ rest) = bind (symbol_for places item) λ symbol.
+    bind (pointers_in places (offset + 8) rest)
+      λ later. some (record { offset = offset; target = symbol; addend = addend } ∷ later)
+pointers_in places offset (other ∷ rest) = pointers_in places (offset + size_of other) rest
+
+abbrev pub kind_for : (is_writable : Bool) → Data → Contents
+kind_for true = Kinds.Variable
+kind_for false = Kinds.Constant
+
+-- Code may read any constant, so only what is writable goes among the zeros.
+unfoldable pub contents_of : Places → Datum → Option Contents
+contents_of places it = elim (all is_zero it.chunks && it.is_writable) [
+  | true ↦ some (Kinds.Zeroed (total it.chunks) it.align)
+  | false ↦ bind (pointers_in places 0 it.chunks) λ pointers. some (
+      kind_for it.is_writable
+        (record { bytes = bytes_in it.chunks; pointers = pointers; align = it.align }))
+]

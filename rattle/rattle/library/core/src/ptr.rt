@@ -1,0 +1,217 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Raw pointers. A pointer owns nothing, so each contract says which memory it takes and gives back.
+
+mod accesses;
+mod addresses;
+mod bytes;
+mod casts;
+mod functions;
+mod non_null;
+mod references;
+mod unaligned;
+mod volatile;
+
+pub use accesses::replace;
+pub use addresses::{dangling, dangling_mut, without_provenance, without_provenance_mut};
+pub use casts::from_mut;
+pub use casts::from_ref;
+pub use functions::{FnPtr, fn_addr, fn_addr_eq};
+pub(crate) use casts::moved_to;
+pub use bytes::{swap_nonoverlapping, write_bytes};
+pub use unaligned::{read_unaligned, swap, write_unaligned};
+pub use volatile::{read_volatile, write_volatile};
+pub use crate::{address_of as addr_of, address_of_mut as addr_of_mut};
+
+use crate::hash::{Hash, Hasher};
+use crate::intrinsics;
+
+#[inline]
+pub const fn null<T>() -> *const T
+    ensures { result.address ≡ 0 }
+{
+    0 as *const T
+}
+
+#[inline]
+pub const fn null_mut<T>() -> *mut T
+    ensures { result.address ≡ 0 }
+{
+    0 as *mut T
+}
+
+/// Whether the two have one address.
+#[inline]
+pub fn eq<T>(one: *const T, other: *const T) -> bool
+    ensures { result ≡ true ↔ (one.address ≡ other.address) }
+{
+    one.addr() == other.addr()
+}
+
+/// The same, for pointers to two types.
+#[inline]
+pub fn addr_eq<T, U>(one: *const T, other: *const U) -> bool
+    ensures { result ≡ true ↔ (one.address ≡ other.address) }
+{
+    one.addr() == other.addr()
+}
+
+/// Hashes the address.
+#[inline]
+pub fn hash<T, H: Hasher>(pointer: *const T, state: &mut H) {
+    Hash::hash(&pointer, state);
+}
+
+impl<T> *const T {
+    #[inline]
+    pub fn addr(self) -> usize
+        ensures { result ≡ self.address }
+    {
+        intrinsics::addr(self)
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *const U
+        ensures { result ≡ self }
+    {
+        self as *const U
+    }
+}
+
+impl<T> *mut T {
+    #[inline]
+    pub fn addr(self) -> usize
+        ensures { result ≡ self.address }
+    {
+        intrinsics::addr(self)
+    }
+
+    #[inline]
+    pub fn is_null(self) -> bool
+        ensures { result ≡ true ↔ self.address ≡ 0 }
+    {
+        intrinsics::addr(self) == 0
+    }
+
+    #[inline]
+    pub const fn cast<U>(self) -> *mut U
+        ensures { result ≡ self }
+    {
+        self as *mut U
+    }
+
+    #[inline]
+    pub const unsafe fn add(self, count: usize) -> *mut T
+        requires* { specs.fact (specs.IsAddressable (specs.element T-name self count)) }
+        ensures* { specs.fact (result ≡ specs.element T-name self count) }
+    {
+        intrinsics::with_addr(self, intrinsics::addr(self) + count * intrinsics::size_of::<T>())
+    }
+}
+
+/// Moves a value out of memory.
+#[inline]
+pub const unsafe fn read<T>(source: *const T) -> T
+    ghost model: { specs.Model }
+    requires* { specs.value_at T-name source model }
+    ensures* { specs.fact (result-model ≡ model) }
+    ensures* { specs.room_at T-name source }
+{
+    unsafe { intrinsics::load(source) }
+}
+
+/// Moves a value into memory, without dropping what was there.
+#[inline]
+pub const unsafe fn write<T>(target: *mut T, value: T)
+    requires* { specs.room_at T-name target }
+    ensures* { specs.value_at T-name target value-model }
+{
+    unsafe { intrinsics::store(target, value) }
+}
+
+/// Moves `count` values.
+#[inline]
+pub unsafe fn copy_nonoverlapping<T>(source: *const T, target: *mut T, count: usize)
+    ghost models: { List specs.Model }
+    requires { length models ≡ count }
+    requires* { specs.values_at T-name source models }
+    requires* { specs.rooms_at T-name target count }
+    ensures* { specs.rooms_at T-name source count }
+    ensures* { specs.values_at T-name target models }
+    spec { λ run. limited_to (λ _ _ _ _. no_effects) this-clauses run }
+{
+    unsafe { intrinsics::copy_nonoverlapping(target, source, count * intrinsics::size_of::<T>()) }
+}
+
+/// The pointer `index` elements on from `start`, which may be one past the places it borrows.
+/// A back end may assume the step stays inside one allocation.
+#[lang = "with_addr_inbounds"]
+#[inline]
+pub const unsafe fn with_addr_inbounds<#[may_dangle] T>(start: *const T, address: usize) -> *const T
+    ghost models: { List specs.Model }
+    ghost index: { ℕ }
+    requires* { specs.fact (index ≤ length models) }
+    requires* { specs.fact (address ≡ (specs.element T-name start index).address) }
+    requires* { specs.fact (specs.IsSize (index * specs.size_of T-name)) }
+    requires* { specs.values_at T-name start models }
+    ensures* { specs.values_at T-name start models }
+    ensures* { specs.fact (result ≡ specs.element T-name start index) }
+{
+    intrinsics::with_addr(start, address)
+}
+
+/// Moves `count` values to places that may overlap theirs. Any places between the two have to be empty.
+pub unsafe fn copy<T>(source: *const T, target: *mut T, count: usize)
+    ghost models: { List specs.Model }
+    ghost shift: { specs.Shift }
+    requires { length models ≡ count }
+    requires* { specs.fact (source ≡ specs.element T-name shift.start shift.from.before) }
+    requires* { specs.fact (target ≡ specs.element T-name shift.start shift.to.before) }
+    requires* { specs.values_among T-name shift.start shift.from models }
+    ensures* { specs.values_among T-name shift.start shift.to models }
+{
+    unsafe { intrinsics::copy_bytes(target, source, count * intrinsics::size_of::<T>()) }
+}
+
+/// `value` is what a clause sees of the model, given the last value of each `&mut`.
+#[inline]
+pub unsafe fn drop_in_place<T: Drop>(target: *mut T)
+    ghost model: { specs.Model }
+    ghost value: { specs.Ends → T }
+    requires* { specs.value_at T-name target model }
+    requires* { specs.fact (value ≡ λ ends. T-decode ends model) }
+    ensures* { specs.room_at T-name target }
+    ensures { T-Drop.dropped (value this-call.ends) }
+    total_if { T-Drop.drop-total_if this-call (value this-call.ends) }
+    panics_only_if { T-Drop.drop-allows this-call (value this-call.ends) panic }
+{
+    unsafe { intrinsics::drop_in_place(target) }
+}
+
+/// A raw pointer that isn't null, so an `Option` of one takes no more space. It is covariant in `T`.
+#[lang = "non_null"]
+pub struct NonNull<T>;
+
+impl<T> Copy for NonNull<T> {}
+impl<T> !Send for NonNull<T> {}
+impl<T> !Sync for NonNull<T> {}
+
+impl<T> NonNull<T> {
+    #[inline]
+    pub const unsafe fn new_unchecked(pointer: *mut T) -> NonNull<T>
+        requires { 0 < pointer.address }
+        ensures* { specs.fact (result ≡ pointer) }
+    {
+        unsafe { intrinsics::retype(pointer) }
+    }
+
+    #[inline]
+    pub const fn as_ptr(self) -> *mut T
+        ensures* { specs.fact (result ≡ self) }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        unsafe { intrinsics::retype(self) }
+    }
+}

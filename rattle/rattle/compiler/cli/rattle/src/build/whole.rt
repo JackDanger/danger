@@ -1,0 +1,75 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Builds an executable from all its crates' MIR, as a verdict does, but with no proofs.
+
+use crate::{config, proved};
+use backend::Program;
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::{disk, messages, steps};
+use codegen::{Named, Unit};
+use mir_library::Bodies;
+use pool::Pool;
+
+const FOR_FOREIGN_CODE: &str =
+    "note: to call foreign code, link what `object -O3 --whole-program` writes";
+
+#[never_panics]
+#[unconfined]
+pub fn write_executable(
+    arguments: &Arguments<'_>,
+    bodies: &[Bodies],
+    pool: &Pool,
+) -> Result<(), String> {
+    let (mut crates, mut foreign) = (Vec::new(), Vec::new());
+    for it in bodies {
+        crates.push(unit_of(it)?);
+        foreign.append(&mut it.foreign().to_vec());
+    }
+    for unit in &crates {
+        crate::foreign::check_ids(unit, &foreign)?;
+    }
+    steps::check_ids(&crates, arguments.crate_name)?;
+
+    let main = ItemId::root(arguments.crate_name).child("main");
+    let program = Program {
+        crates: &crates,
+        hints: bodies,
+        assembly: &[],
+        main,
+        limits: arguments.limits,
+        runtime: arguments.runtime(),
+    };
+    let message = match proved::build(arguments, program, config::of(arguments), pool) {
+        Ok(built) => return disk::write_executable(arguments.output, &built.bytes),
+        Err(message) => message,
+    };
+
+    // The link knows such a function only by its id.
+    if let Some(name) = Bodies::undefined(bodies, main) {
+        return Err(format!("error: {}", messages::undefined(name.as_str())));
+    }
+    if foreign.is_empty() {
+        return Err(message);
+    }
+    Err(format!("{message}\n{FOR_FOREIGN_CODE}"))
+}
+
+#[never_panics]
+fn unit_of(bodies: &Bodies) -> Result<Unit, String> {
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    'functions: for it in bodies.functions() {
+        let Some(source) = &it.source else {
+            return Err(format!(
+                "error: no input has the body of `{}`",
+                it.name.as_str()
+            ));
+        };
+        functions.push(Named::new(it.id, it.name.clone(), source.function.clone()));
+    }
+    'declarations: for it in bodies.declarations() {
+        declarations.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
+    }
+    Ok(Unit::new(functions, declarations))
+}

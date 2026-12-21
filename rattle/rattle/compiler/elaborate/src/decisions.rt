@@ -1,0 +1,555 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Choosing among patterns by nested switches, which look at each place once.
+//!
+//! Then no case is left that only the earlier tests rule out, so a proof has none to refute.
+
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost {
+  from Rattle.elaborate.specs.Internal.Deciding use
+    Grows, HasCases, HasDecision, HasLeaf, HasNode, PlanSizes, all_exprs, all_patterns,
+    decision_leaves, decision_nodes, decision_patterns, leaf_exprs, leaf_patterns, row_exprs,
+    row_patterns, test_patterns
+};
+ghost { from Rattle.elaborate.types use decisions-Decision as Decision };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from native.List use length as vec_len };
+
+use crate::walk::guards::Choice;
+use crate::walk::slice_patterns::Offset;
+use std::marker::Model;
+use typeck::{Arm, Pattern};
+
+/// A step toward what a test looks at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hop {
+    Deref,
+    /// Or the element of an array that has this number.
+    Field { variant: u32, index: u32 },
+    Element(Offset),
+    /// From a slice to whether it has at least this many elements.
+    AtLeast(u64),
+}
+
+/// Each hop comes with its pattern, which has its type.
+pub(crate) type Route = Vec<(Hop, Pattern)>;
+
+/// What a tested place can hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Values {
+    Bool,
+    Variants(usize),
+    Integers,
+}
+
+/// A row matches only if a place has this key.
+#[derive(Clone, Drop)]
+pub(crate) struct Test {
+    /// To that place, from the one that is being matched.
+    pub(crate) path: Route,
+    pub(crate) values: Values,
+    pub(crate) key: u64,
+}
+
+/// Where a row leads.
+#[derive(Clone, Copy)]
+pub(crate) enum Outcome {
+    Arm(Arm),
+    /// These two are for a pattern that is tried on its own.
+    Match(Pattern),
+    Mismatch,
+}
+
+/// A pattern, with one alternative of each `|`.
+#[derive(Clone, Drop)]
+pub(crate) struct Row {
+    /// A variant comes before its fields, and a length before the elements.
+    pub(crate) tests: Vec<Test>,
+    pub(crate) leaf: Leaf,
+}
+
+/// What is left of a row once its tests have passed.
+#[derive(Clone, Drop)]
+pub(crate) struct Leaf {
+    pub(crate) outcome: Outcome,
+    pub(crate) chosen: Choice,
+    /// The parts that no switch decides, such as a range or a string.
+    pub(crate) others: Vec<(Pattern, Route)>,
+}
+
+impl Leaf {
+    pub fn has_guard(&self) -> bool {
+        matches!(self.outcome, Outcome::Arm(arm) if arm.guard().is_some())
+    }
+}
+
+/// A decision of a plan.
+#[derive(Clone, Copy)]
+pub(crate) struct Node(usize);
+
+/// The cases of a switch, which are consecutive nodes.
+#[derive(Clone, Copy)]
+pub(crate) struct Cases {
+    next: usize,
+    end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LeafId(usize);
+
+#[derive(Drop)]
+pub(crate) enum Decision {
+    /// If it is true, and if it is false.
+    Branch(Route, Node, Node),
+    Switch(Route, Cases),
+    /// A row whose guard or other parts may fail. Then the next decision runs.
+    Try(LeafId, Node),
+    Take(LeafId),
+    /// The rows that were tried cover this case between them.
+    Impossible,
+}
+
+#[derive(Drop)]
+struct Entry {
+    /// Of the case that leads here. A case with no key is for any other.
+    key: Option<u64>,
+    decision: Decision,
+}
+
+#[derive(Drop)]
+pub(crate) struct Plan {
+    root: Node,
+    entries: Vec<Entry>,
+    leaves: Vec<Leaf>,
+    has_try: bool,
+    has_mismatch: bool,
+    /// The pattern of the arm that each `Try` and `Take` leads to.
+    reached: Vec<Pattern>,
+    ghost invariant: {
+        (root.field-0 < vec_len entries)
+          × (bound entries (λ x. decision_nodes x.decision) ≤ vec_len entries)
+          × (bound entries (λ x. decision_leaves x.decision) ≤ vec_len leaves)
+    },
+}
+
+impl Model for Plan {
+    ghost Value = { PlanSizes };
+
+    ghost Plan = {
+        λ root entries leaves has_try has_mismatch reached. record {
+          nodes = vec_len entries;
+          leaves = vec_len leaves;
+          patterns =
+              max
+                (bound entries λ x. decision_patterns x.decision)
+                (bound leaves leaf_patterns);
+          exprs = bound leaves leaf_exprs;
+        }
+    };
+}
+
+impl Plan {
+    pub(crate) fn root(&self) -> Node
+        ensures { HasNode self.now result }
+    {
+        self.root
+    }
+
+    pub(crate) fn decision(&self, node: Node) -> &Decision
+        requires { HasNode self.now node }
+        ensures {
+            HasDecision self.now result.now × (decision_patterns result.now ≤ self.now.patterns)
+        }
+    {
+        &self.entries[node.0].decision
+    }
+
+    /// Its key, where it leads, and the cases after it.
+    pub(crate) fn first_case(&self, cases: Cases) -> Option<(Option<u64>, Node, Cases)>
+        requires { HasCases self.now cases }
+        ensures { IfSome result (λ it. HasNode self.now it.1 × HasCases self.now it.2) }
+    {
+        if cases.next >= cases.end {
+            return None;
+        }
+        let rest = Cases {
+            next: cases.next + 1,
+            end: cases.end,
+        };
+        Some((self.entries[cases.next].key, Node(cases.next), rest))
+    }
+
+    pub(crate) fn leaf(&self, leaf: LeafId) -> &Leaf
+        requires { HasLeaf self.now leaf }
+        ensures {
+            (leaf_patterns result.now ≤ self.now.patterns)
+            × (leaf_exprs result.now ≤ self.now.exprs)
+        }
+    {
+        &self.leaves[leaf.0]
+    }
+
+    pub(crate) fn has_try(&self) -> bool {
+        self.has_try
+    }
+
+    pub(crate) fn has_mismatch(&self) -> bool {
+        self.has_mismatch
+    }
+
+    pub(crate) fn measures_slice(&self) -> bool {
+        for entry in &self.entries {
+            if let Decision::Branch(path, ..) = &entry.decision
+                && matches!(path.last(), Some((Hop::AtLeast(_), _)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether some row has a test that no switch makes.
+    pub(crate) fn has_comparison(&self) -> bool {
+        self.leaves.iter().any(|it| !it.others.is_empty())
+    }
+
+    /// How many decisions lead to an arm.
+    pub(crate) fn ways_to(&self, arm: Arm) -> usize {
+        let pattern = arm.pattern();
+        self.reached.iter().filter(|it| **it == pattern).count()
+    }
+
+    pub(crate) fn chooses_all(&self, arms: &[Arm]) -> bool {
+        arms.iter().all(|arm| self.ways_to(*arm) > 0)
+    }
+
+    fn new() -> Self
+        ensures { (result.patterns ≡ 0) × (result.exprs ≡ 0) }
+    {
+        Plan {
+            root: Node(0),
+            entries: vec![undecided(None)],
+            leaves: Vec::new(),
+            has_try: false,
+            has_mismatch: false,
+            reached: Vec::new(),
+        }
+    }
+
+    fn node_count(&self) -> usize
+        ensures { result ≡ self.now.nodes }
+    {
+        self.entries.len()
+    }
+
+    fn add_node(&mut self, key: Option<u64>) -> Node
+        ensures grows { Grows self.old self.new }
+        ensures has { HasNode self.new result }
+        ensures patterns { self.new.patterns ≤ self.old.patterns }
+        ensures exprs { self.new.exprs ≡ self.old.exprs }
+    {
+        let node = Node(self.entries.len());
+        self.entries.push(undecided(key));
+        node
+    }
+
+    fn add_leaf(&mut self, leaf: &Leaf) -> LeafId
+        ensures grows { Grows self.old self.new }
+        ensures has { HasLeaf self.new result }
+        ensures patterns { self.new.patterns ≤ max self.old.patterns (leaf_patterns leaf.now) }
+        ensures exprs { self.new.exprs ≤ max self.old.exprs (leaf_exprs leaf.now) }
+    {
+        match leaf.outcome {
+            Outcome::Arm(arm) => self.reached.push(arm.pattern()),
+            Outcome::Mismatch => self.has_mismatch = true,
+            Outcome::Match(_) => {}
+        }
+        let id = LeafId(self.leaves.len());
+        self.leaves.push(leaf.clone());
+        id
+    }
+
+    fn set(&mut self, node: Node, decision: Decision)
+        requires { HasNode self.old node × HasDecision self.old decision }
+        ensures same { (self.new.nodes ≡ self.old.nodes) × (self.new.leaves ≡ self.old.leaves) }
+        ensures patterns { self.new.patterns ≤ max self.old.patterns (decision_patterns decision) }
+        ensures exprs { self.new.exprs ≡ self.old.exprs }
+    {
+        self.has_try = self.has_try || matches!(decision, Decision::Try(..));
+        self.entries[node.0].decision = decision;
+    }
+}
+
+fn undecided(key: Option<u64>) -> Entry
+    ensures { result.decision ≡ Decision.Impossible }
+{
+    Entry {
+        key,
+        decision: Decision::Impossible,
+    }
+}
+
+/// A decision about a place, with the cases that are still to be planned.
+#[derive(Drop)]
+struct Look<'r> {
+    test: &'r Test,
+    /// Of the case that is being planned.
+    key: Option<u64>,
+    /// Those that may still match.
+    rows: Vec<&'r Row>,
+    cases: Cases,
+    /// The key whose rows the case with no key uses, if no row matches other keys.
+    other_key: Option<u64>,
+}
+
+#[derive(Drop)]
+struct Planner<'r> {
+    plan: Plan,
+    /// The decisions that lead to the current one.
+    open: Vec<Look<'r>>,
+    steps_left: usize,
+    ghost fits: { bound «open» (λ it. it.cases.end) ≤ plan.nodes },
+}
+
+/// The rows have to match every value. It gives up if the plan is too large.
+pub(crate) fn decide(rows: &[Row]) -> Option<Plan>
+    ensures {
+        IfSome result (λ it.
+          (it.patterns ≤ bound rows.now row_patterns) × (it.exprs ≤ bound rows.now row_exprs))
+    }
+{
+    if rows.len() >= limits::MAX_DECISIONS {
+        return None;
+    }
+    let mut all = Vec::new();
+    for index in 0..rows.len() {
+        all.push(&rows[index]);
+    }
+
+    let mut planner = Planner {
+        plan: Plan::new(),
+        open: Vec::new(),
+        steps_left: limits::MAX_DECISIONS,
+    };
+    planner.choose(planner.plan.root(), &all);
+    while planner.steps_left > 0 {
+        let Some(look) = planner.open.pop() else {
+            return Some(planner.plan);
+        };
+        planner.next_case(look);
+    }
+    None
+}
+
+impl<'r> Planner<'r> {
+    /// Among the rows that may still match.
+    fn choose(&mut self, first: Node, rows: &[&'r Row])
+        requires { HasNode self.old.plan first }
+        ensures patterns {
+            all_patterns self.new.plan self.new.«open»
+            ≤ max
+                (all_patterns self.old.plan self.old.«open»)
+                (bound rows.now λ it. row_patterns it.now)
+        }
+        ensures exprs {
+            all_exprs self.new.plan self.new.«open»
+            ≤ max
+                (all_exprs self.old.plan self.old.«open»)
+                (bound rows.now λ it. row_exprs it.now)
+        }
+    {
+        let mut node = first;
+        for position in 0..rows.len() {
+            let row = rows[position];
+            if !self.take_step() {
+                return;
+            }
+            if let Some(test) = self.next_test(row) {
+                return self.look_at(node, &rows[position..], test);
+            }
+
+            let leaf = self.plan.add_leaf(&row.leaf);
+            if !row.leaf.has_guard() && (row.leaf.others.is_empty() || position + 1 == rows.len()) {
+                return self.plan.set(node, Decision::Take(leaf));
+            }
+            let next = self.plan.add_node(None);
+            self.plan.set(node, Decision::Try(leaf, next));
+            node = next;
+        }
+        self.take_step();
+        self.plan.set(node, Decision::Impossible);
+    }
+
+    fn look_at(&mut self, node: Node, rows: &[&'r Row], test: &'r Test)
+        requires { HasNode self.old.plan node }
+        ensures patterns {
+            all_patterns self.new.plan self.new.«open»
+            ≤ max
+                (all_patterns self.old.plan self.old.«open»)
+                (max (bound rows.now λ it. row_patterns it.now) (test_patterns test.now))
+        }
+        ensures exprs {
+            all_exprs self.new.plan self.new.«open»
+            ≤ max
+                (all_exprs self.old.plan self.old.«open»)
+                (bound rows.now λ it. row_exprs it.now)
+        }
+    {
+        let (next, path) = (self.plan.node_count(), test.path.clone());
+        let mut other_key = None;
+        if test.values == Values::Bool {
+            let (on_true, on_false) = (self.plan.add_node(Some(1)), self.plan.add_node(Some(0)));
+            self.plan
+                .set(node, Decision::Branch(path, on_true, on_false));
+        } else {
+            other_key = self.add_cases(rows, test);
+            let end = self.plan.node_count();
+            self.plan
+                .set(node, Decision::Switch(path, Cases { next, end }));
+        }
+        self.open.push(Look {
+            test,
+            key: None,
+            rows: rows.to_vec(),
+            cases: Cases {
+                next,
+                end: self.plan.node_count(),
+            },
+            other_key,
+        });
+    }
+
+    /// Of a switch. It gives the `other_key`.
+    fn add_cases(&mut self, rows: &[&Row], test: &Test) -> Option<u64>
+        ensures grows { Grows self.old.plan self.new.plan }
+        ensures patterns {
+            all_patterns self.new.plan self.new.«open»
+            ≤ all_patterns self.old.plan self.old.«open»
+        }
+        ensures exprs {
+            all_exprs self.new.plan self.new.«open»
+            ≤ all_exprs self.old.plan self.old.«open»
+        }
+    {
+        let (mut keys, mut has_wildcard) = (Vec::new(), false);
+        for &row in rows {
+            match row.key_of(test) {
+                Some(key) if !keys.contains(&key) => keys.push(key),
+                Some(_) => {}
+                None => has_wildcard = true,
+            }
+        }
+
+        self.take_step();
+        for &key in &keys {
+            self.plan.add_node(Some(key));
+        }
+        if test.values != Values::Variants(keys.len()) {
+            self.plan.add_node(None);
+        }
+        if test.values == Values::Integers && !has_wildcard {
+            // No other number gets here, so any case will do.
+            Some(test.key)
+        } else {
+            None
+        }
+    }
+
+    /// The decision stays open while it has a case left.
+    fn next_case(&mut self, mut look: Look<'r>)
+        requires { HasCases self.old.plan look.cases }
+        ensures patterns {
+            all_patterns self.new.plan self.new.«open»
+            ≤ max
+                (all_patterns self.old.plan self.old.«open»)
+                (bound look.rows λ it. row_patterns it.now)
+        }
+        ensures exprs {
+            all_exprs self.new.plan self.new.«open»
+            ≤ max
+                (all_exprs self.old.plan self.old.«open»)
+                (bound look.rows λ it. row_exprs it.now)
+        }
+    {
+        let Some((case, node, rest)) = self.plan.first_case(look.cases) else {
+            return;
+        };
+        // With no key, the place has one that no row asks for.
+        look.key = case.or(look.other_key);
+        let mut remaining = Vec::new();
+        for index in 0..look.rows.len() {
+            let row = look.rows[index];
+            if row.allows(look.test, look.key) {
+                remaining.push(row);
+            }
+        }
+
+        look.cases = rest;
+        self.open.push(look);
+        self.take_step();
+        self.choose(node, &remaining);
+    }
+
+    /// Says whether any are left.
+    fn take_step(&mut self) -> bool
+        ensures { (self.new.plan ≡ self.old.plan) × (self.new.«open» ≡ self.old.«open») }
+    {
+        self.steps_left = self.steps_left.saturating_sub(1);
+        self.steps_left > 0
+    }
+
+    fn next_test(&self, row: &'r Row) -> Option<&'r Test>
+        ensures { IfSome result (λ it. test_patterns it.now ≤ row_patterns row.now) }
+    {
+        for index in 0..row.tests.len() {
+            let test = &row.tests[index];
+            if !self.open.iter().any(|it| it.test.settles(it.key, test)) {
+                return Some(test);
+            }
+        }
+        None
+    }
+}
+
+impl Test {
+    /// Whether finding this key here means that the other test would find it too.
+    fn settles(&self, key: Option<u64>, other: &Test) -> bool {
+        if self.path.len() != other.path.len() {
+            return false;
+        }
+        for index in 0..self.path.len() {
+            let follows = match (self.path[index].0, other.path[index].0) {
+                (Hop::AtLeast(known), Hop::AtLeast(asked)) if key == Some(1) => asked <= known,
+                (Hop::AtLeast(known), Hop::AtLeast(asked)) => asked >= known,
+                (own, theirs) => own == theirs,
+            };
+            if !follows {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Row {
+    /// The key that it wants where a switch looks.
+    fn key_of(&self, switch: &Test) -> Option<u64> {
+        for test in &self.tests {
+            if switch.settles(None, test) {
+                return Some(test.key);
+            }
+        }
+        None
+    }
+
+    /// Whether it may still match, once a test has found this key.
+    fn allows(&self, done: &Test, key: Option<u64>) -> bool {
+        for test in &self.tests {
+            if key != Some(test.key) && done.settles(key, test) {
+                return false;
+            }
+        }
+        true
+    }
+}

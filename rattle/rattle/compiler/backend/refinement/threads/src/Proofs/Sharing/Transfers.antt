@@ -1,0 +1,658 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A system call's buffers are plain loads and stores by the calling thread.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
+from RattleDenotation.Platform use Buffer
+from RattleFunction.Agreement use Encodes, has_byte, is_own, is_private, is_real, is_visible
+from RattleFunction.Operations use IsShared, MayFollow, perform_local, touched_after
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_test, load_is_possible, store_is_possible
+from RattleLanguage.Bytes use Bytes, Range, from_list, in_range, overwrite, range
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, store
+from RattleLanguage.Options use all, any, bind
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Byte, Pointer, byte, uninit
+from RattleMachine.History use Access
+from RattleMachine.World use
+    World, access_at, fill_buffers, perform_plain, plain_access, send_buffers
+from RattleMemory.Memory use
+    Block, Memory, MemoryChoice, ThreadId, block_id, load_bytes, perform_memory, store_bytes
+from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌
+from RattleThreads.Buffers use assigned
+from RattleThreads.Build use Build, setting_of
+from RattleThreads.Kernel use bytes_in, filled_with, fits_buffers, in_ranges
+from RattleThreads.Proofs.Protocol use AreShared, ranges_of
+from RattleThreads.Proofs.Sharing.Births use replaced_each
+from RattleThreads.Proofs.Sharing.Blocks use
+    Replaces, SameShape, agree_at, agree_each, becomes_each, block_at, block_is_at, encodes_grows,
+    own_view, real_at, same_own_view, shape_has, some_has, which_has
+from RattleThreads.Proofs.Sharing.Buffers use
+    after_store, are_bytes, as_bytes, byte_at, byte_listed, bytes_length, fills_first, first_fits,
+    keeps_outside, load_answer, load_cases, load_of_nothing, merged, not_done, once_loaded,
+    one_filled, overwritten, sends_actual, sent_as, store_answer, store_of_nothing, store_sets
+from RattleThreads.Proofs.Sharing.Invariant use Shared, shared_with
+from RattleThreads.Proofs.Sharing.Lookup use Spans, spans_has
+from RattleThreads.Proofs.Sharing.Pictured use
+    accessed_range, overwrites, pictured_once, plain_at, reaches
+from RattleThreads.Proofs.Sharing.Recorded use
+    Notes, done_injective, either_true, or_first, or_second, plain_outcome
+from RattleThreads.Proofs.Sharing.Rewrites use
+    LocalOutcome, on_load, on_store, seen_is_current, spans_in_picture
+from RattleThreads.Proofs.Sharing.Space use both_true
+from RattleThreads.Proofs.Sharing.Sync use assigned_elsewhere, assigned_here
+from RattleThreads.Proofs.SharingLaws use
+    Agrees, HoldsBuffers, LoadsAs, Local, Whole, cache_of, with_local
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (build : Build processor) (whole : Whole processor) (id : ThreadId)
+    (own : Local processor) where
+  abbrev Means : Byte → ℕ → Type 0
+  Means = Encodes ((cache_of build).Describes own.tables) own.memory
+
+  -- The picture has the blocks that it began with, and would agree with these bytes.
+  record Refilled (memory : Memory) (wanted : ℕ → ℕ) : Type 0 where
+    shape : (block : BlockId) → SameShape (block_at own.memory block) (block_at memory block)
+    view : (block : BlockId)
+        → own_view (setting_of build own.region) (block_at memory block)
+          ≡ own_view (setting_of build own.region) (block_at own.memory block)
+    means : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at memory block) ≡ true
+        → Means ((block_at memory block).contents address) (wanted address)
+    elsewhere : (address : ℕ)
+        → ¬ (any (has_byte address) own.memory ≡ true)
+        → wanted address ≡ own.bytes address
+
+  record Partway : Type 0 where
+    world : World
+    memory : Memory
+    touched : List Access
+    shared : Shared build (
+        with_local build
+          (record whole { world = world })
+          id
+          (record own { memory = memory; touched = touched }))
+    sleepers : world.sleepers ≡ whole.world.sleepers
+
+  abbrev IsRead : List Access → (address : ℕ) → Type 0
+  IsRead touched address =
+      (any (has_byte address) own.memory ≡ true) × (reaches touched address ≡ true)
+
+  abbrev IsWritten : List Access → (address : ℕ) → Type 0
+  IsWritten touched address =
+      (any (has_byte address) own.memory ≡ true) × (overwrites touched address ≡ true)
+
+  abbrev Extends : (touched more : List Access) → Type 0
+  Extends touched more = (test : Access → Bool) → any test touched ≡ true → any test more ≡ true
+
+  extends_by :
+      (made : Option Access) (touched : List Access) → Extends touched (touched_after made touched)
+  extends_by none _ _ passes = passes
+  extends_by (some new) touched test passes = or_second (test new) (any test touched) passes
+
+  mod _ (now : Partway) (wanted : ℕ → ℕ) (refilled : Refilled now.memory wanted) where
+    goes_on : (o : MemoryOp) (choice : MemoryChoice o)
+        → ¬ (perform_memory x86_64 o choice now.world.memory ≡ impossible)
+        → let mine = record own { memory = now.memory; touched = now.touched } in
+          LocalOutcome build
+            (with_local build (record whole { world = now.world }) id mine)
+            id mine o choice
+          → (skipped : ℕ) × (answer : MemoryAnswer o) × (next : Partway) × (perform_plain x86_64 id
+                o choice now.world
+              ≡ done (answer, next.world))
+            × (perform_local now.memory o choice skipped ≡ done (answer, next.memory))
+            × (next.touched ≡ touched_after (plain_access o answer) now.touched)
+    goes_on o choice possible (skipped, answer, world, memory, really, in_picture, shared) =
+        let same = keeps_outside id o choice now.world world answer possible really in
+        let touched = touched_after (plain_access o answer) now.touched in
+        let before =
+          assigned whole.locals id
+            (some (record own { memory = now.memory; touched = now.touched })) in
+        let mine : Local processor = record own { memory = memory; touched = touched } in
+        (skipped, answer,
+          record {
+            world = world;
+            memory = memory;
+            touched = touched;
+            shared =
+                shared_with build (record whole { world = world }) shared.ghost id mine shared.core
+                  (λ other theirs differs found. shared.present other theirs (
+                    assigned_elsewhere before id (some mine) other differs
+                    ∙ assigned_elsewhere whole.locals id _ other differs
+                    ∙ found))
+                  (shared.present id mine (assigned_here before id (some mine)));
+            sleepers = same.1 ∙ now.sleepers;
+          },
+          really, in_picture, refl)
+
+    mod _ (pointer : Pointer) (size : ℕ) (is_shared : IsShared own.memory pointer) where
+      is_real_now : (block : BlockId)
+          → block_id pointer ≡ some block
+          → is_real (block_at now.memory block) ≡ true
+      is_real_now block has_block =
+          (λ i.
+            is_real (record (block_at now.memory block) {
+              addresses = (refilled.shape block).addresses i;
+            }))
+          ∙ sym (real_at own.memory block)
+          ∙ is_shared block has_block
+
+      may_follow : MayFollow (setting_of build own.region) now.memory pointer
+      may_follow block has_block =
+          block_is_at (is_visible (setting_of build own.region)) now.memory block refl
+          ∙ or_first _ _ (is_real_now block has_block)
+
+      mod _ (block : BlockId) (has_block : block_id pointer ≡ some block)
+          (spans : Spans now.memory pointer size block) (address : ℕ)
+          (is_in : in_range (range pointer.address size) address ≡ true) where
+        spanned : has_byte address (block_at now.memory block) ≡ true
+        spanned =
+            ap₂ ◌&&◌ (is_real_now block has_block)
+              (spans_has now.memory pointer size block spans address is_in)
+
+        was_spanned : any (has_byte address) own.memory ≡ true
+        was_spanned =
+            some_has own.memory block address
+              (sym (shape_has (refilled.shape block) address) ∙ spanned)
+
+      is_not_empty :
+          (address : ℕ) → in_range (range pointer.address size) address ≡ true → eqb size 0 ≡ false
+      is_not_empty _ is_in = grind_qf only is_in
+
+      newly_touched : (is_write : Bool) (block : BlockId)
+          → block_id pointer ≡ some block
+          → (test : Access → Bool)
+          → test (plain_at block (range pointer.address size) is_write) ≡ true
+          → any test (touched_after (access_at pointer size is_write false) now.touched) ≡ true
+      newly_touched is_write _ has_block test passes =
+          (λ i. any test (
+            touched_after
+              (bind (has_block i)
+                λ block. some (plain_at block (range pointer.address size) is_write))
+              now.touched))
+          ∙ or_first _ (any test now.touched) passes
+
+      one_load :
+          ¬ (perform_plain x86_64 id (load pointer size 1) tt now.world ≡ undefined)
+          → (loaded : Bytes) × (next : Partway) × (perform_plain x86_64 id
+                (load pointer size 1)
+                tt now.world
+              ≡ done (loaded, next.world))
+            × Refilled next.memory wanted
+            × Extends now.touched next.touched
+            × ((index address : ℕ)
+                → index < size
+                → address ≡ pointer.address + index
+                → IsRead next.touched address × Means (loaded index) (wanted address))
+            × (load_bytes now.memory pointer size 1 ≡ done loaded)
+            × (now.memory ≡ next.memory)
+      one_load defined =
+          let step =
+            goes_on (load pointer size 1) tt (load_is_possible now.world.memory pointer size 1) (
+              on_load build _ id _ now.shared (assigned_here whole.locals id _) pointer size
+                may_follow 1 defined) in
+          let went =
+            load_answer (load_bytes now.memory pointer size 1) now.memory step.2.memory step.1
+              step.4 in
+          (step.1, step.2, step.3, subst (λ it. Refilled it wanted) went.1 refilled,
+            subst (Extends now.touched) (sym step.5)
+              (extends_by (access_at pointer size false false) now.touched),
+            λ index address less place.
+              let is_in : in_range (range pointer.address size) address ≡ true =
+                grind_qf only (less, place) in
+              elim (load_cases now.memory pointer size (is_not_empty address is_in)) [
+                | inr (never, _) ↦ absurd (not_done never went.0)
+                | inl (block, has_block, spans, is_loaded) ↦
+                    ((was_spanned block has_block spans address is_in,
+                        ap (λ it. reaches it address) step.5
+                          ∙ newly_touched false block has_block
+                              (λ it. in_range it.location.addresses address) is_in),
+                      subst (λ it. Means it (wanted address))
+                        (sym (
+                            byte_at now.memory block (range pointer.address size) index address less
+                              place)
+                          ∙ λ i. done_injective (sym is_loaded ∙ went.0) i index)
+                        (refilled.means block address
+                          (spanned block has_block spans address is_in)))
+              ],
+            went.0, went.1)
+
+      -- A store that doesn't race finds the bytes that the picture has.
+      store_finds : (new old : Bytes)
+          → ¬ (perform_plain x86_64 id (store pointer size 1 new) tt now.world ≡ undefined)
+          → load_bytes now.world.memory pointer size 1 ≡ done old
+          → (address : ℕ) → in_range (range pointer.address size) address ≡ true
+          → Means (old (address - pointer.address)) (wanted address)
+      store_finds new old defined went address is_in =
+          elim (load_cases now.world.memory pointer size (is_not_empty address is_in)) [
+            | inr (never, _) ↦ absurd (not_done never went)
+            | inl (block, has_block, spans, is_loaded) ↦
+                let part = range pointer.address size in
+                let mine : Local processor = record own {
+                  memory = now.memory;
+                  touched = now.touched;
+                } in
+                let is_mine = assigned_here whole.locals id (some mine) in
+                let visible =
+                  or_first _ (is_own (setting_of build own.region) (block_at now.memory block))
+                    (is_real_now block has_block) in
+                let outcome =
+                  plain_outcome id (store pointer size 1 new) tt now.world defined
+                    (store_is_possible now.world.memory pointer size 1 new) in
+                let accessed =
+                  accessed_range id block part true now.world.history outcome.history now.touched (
+                    subst
+                      (λ it.
+                        Notes id (bind it λ one. some (plain_at one part true)) now.world.history
+                          outcome.history)
+                      has_block outcome.on_history) in
+                let has =
+                  spanned block has_block
+                    (spans_in_picture build _ id mine now.shared is_mine block visible pointer size
+                      spans)
+                    address is_in in
+                let current =
+                  seen_is_current build _ id mine now.shared is_mine block visible address
+                    (spans_has now.world.memory pointer size block spans address is_in) has
+                    (accessed.has_seen address is_in) in
+                subst (λ it. Means it (wanted address))
+                  (current.1.0
+                    ∙ sym (
+                        byte_at now.world.memory block part (address - pointer.address) address
+                          (grind_qf only is_in) (grind_qf only is_in))
+                    ∙ λ i. done_injective (sym is_loaded ∙ went) i (address - pointer.address))
+                  (refilled.means block address has)
+          ]
+
+      mod _ (new : Bytes) (after : ℕ → ℕ)
+          (inside : (address : ℕ)
+            → in_range (range pointer.address size) address ≡ true
+            → Means (new (address - pointer.address)) (after address))
+          (outside : (address : ℕ)
+            → in_range (range pointer.address size) address ≡ false
+            → after address ≡ wanted address) where
+        refilled_again : (block : BlockId) (memory : Memory)
+            → block_id pointer ≡ some block
+            → Spans now.memory pointer size block
+            → Replaces now.memory block
+                (overwritten now.memory pointer size new (block_at now.memory block))
+                memory
+            → Refilled memory after
+        refilled_again block _ has_block spans replaces =
+            let setting = setting_of build own.region in
+            let old = refilled.shape block in
+            record {
+              shape =
+                  replaced_each replaces (λ other. SameShape (block_at own.memory other))
+                    (record {
+                      kind = old.kind;
+                      addresses = old.addresses;
+                      live = old.live;
+                      writable = old.writable;
+                      holes = old.holes;
+                    })
+                    λ other _. refilled.shape other;
+              view =
+                  replaced_each replaces
+                    (λ other it. own_view setting it ≡ own_view setting (block_at own.memory other))
+                    (same_own_view setting (block_at now.memory block)
+                        (overwritten now.memory pointer size new (block_at now.memory block))
+                        (record {
+                          kind = refl;
+                          addresses = refl;
+                          live = refl;
+                          writable = refl;
+                          holes = refl;
+                        })
+                        (λ _ hidden. absurd (false≢true (sym hidden ∙ is_real_now block has_block)))
+                      ∙ refilled.view block)
+                    λ other _. refilled.view other;
+              means =
+                  replaced_each replaces
+                    (λ _ (it : Block).
+                      (address : ℕ)
+                      → has_byte address it ≡ true
+                      → Means (it.contents address) (after address))
+                    (λ address has.
+                      by_test (in_range (range pointer.address size) address)
+                        (λ is_in. rw is_in (inside address is_in))
+                        λ is_out. rw is_out (
+                          subst (Means ((block_at now.memory block).contents address))
+                            (sym (outside address is_out)) (refilled.means block address has)))
+                    λ other differs address has.
+                      by_test (in_range (range pointer.address size) address)
+                        (λ is_in. absurd (differs (
+                            pictured_once
+                              (now.shared.present id _
+                                (assigned_here whole.locals id _)).well_formed
+                              other block address has
+                              (spanned block has_block spans address is_in))))
+                        λ is_out.
+                          subst (Means ((block_at now.memory other).contents address))
+                            (sym (outside address is_out)) (refilled.means other address has);
+              elsewhere = λ address unused.
+                  by_test (in_range (range pointer.address size) address)
+                    (λ is_in. absurd (unused (was_spanned block has_block spans address is_in)))
+                    λ is_out. outside address is_out ∙ refilled.elsewhere address unused;
+            }
+
+        one_store :
+            ¬ (perform_plain x86_64 id (store pointer size 1 new) tt now.world ≡ undefined)
+            → (next : Partway) × (perform_plain x86_64 id (store pointer size 1 new) tt now.world
+                ≡ done (tt, next.world))
+              × Extends now.touched next.touched
+              × (Refilled next.memory after
+                  × ((address : ℕ)
+                      → in_range (range pointer.address size) address ≡ true
+                      → IsWritten next.touched address))
+        one_store defined =
+            let step =
+              goes_on (store pointer size 1 new) tt
+                (store_is_possible now.world.memory pointer size 1 new)
+                (on_store build _ id _ now.shared (assigned_here whole.locals id _) pointer size
+                  may_follow 1 new defined) in
+            let went =
+              store_answer (store_bytes now.memory pointer size 1 new) step.2.memory step.4 in
+            (step.2, step.3,
+              subst (Extends now.touched) (sym step.5)
+                (extends_by (access_at pointer size true false) now.touched),
+              by_test (eqb size 0)
+                (λ is_empty.
+                  let same_memory =
+                    done_injective
+                      (sym (store_of_nothing now.memory pointer size new is_empty) ∙ went) in
+                  let same_bytes : (address : ℕ) → wanted address ≡ after address =
+                    λ address. sym (outside address (grind_qf only is_empty)) in
+                  (transport (λ i. Refilled (same_memory i) λ address. same_bytes address i)
+                      refilled,
+                    λ address is_in.
+                      absurd (false≢true (sym (is_not_empty address is_in) ∙ is_empty))))
+                λ not_empty. elim (load_cases now.memory pointer size not_empty) [
+                  | inr (_, never) ↦ absurd (not_done (never new) went)
+                  | inl (block, has_block, spans, _) ↦
+                      (refilled_again block step.2.memory has_block spans (
+                          store_sets now.memory pointer size new block _ not_empty has_block spans
+                            went),
+                        λ address is_in. (was_spanned block has_block spans address is_in,
+                          ap (λ it. overwrites it address) step.5
+                            ∙ newly_touched true block has_block
+                                (λ it. it.writes && in_range it.location.addresses address) is_in))
+                ])
+
+  sends_all : (buffers : List Buffer) (now : Partway)
+      → Refilled now.memory own.bytes
+      → AreShared own.memory buffers
+      → ¬ (send_buffers x86_64 id own.bytes buffers now.world ≡ undefined)
+      → (last : Partway) × (send_buffers x86_64 id own.bytes buffers now.world
+          ≡ done
+              (map (λ (part : Range). bytes_in own.bytes part.start part.size) (ranges_of buffers),
+                last.world))
+        × Refilled last.memory own.bytes
+        × Extends now.touched last.touched
+        × ((address : ℕ)
+            → in_ranges (ranges_of buffers) address ≡ true
+            → IsRead last.touched address)
+  sends_all [] now refilled _ _ =
+      (now, refl, refilled, λ _ passes. passes, λ _ never. absurd (false≢true never))
+  sends_all (buffer ∷ rest) now refilled are_shared defined =
+      let first =
+        one_load now own.bytes refilled buffer.start buffer.size are_shared.0
+          λ never. defined (rw never) in
+      let small =
+        (now.shared.present id _ (assigned_here whole.locals id _)).well_formed.has_bytes in
+      let numbers =
+        sends_actual buffer.size buffer.start.address first.0
+          (λ index. own.bytes (buffer.start.address + index)) own.bytes
+          λ index address less place.
+            sym (ap (λ it. sent_as (first.0 index) (own.bytes it)) place)
+            ∙ is_sent_as (first.0 index) (own.bytes address) (first.5 index address less place).1
+                (small address) in
+      let others =
+        sends_all rest first.1 first.3 are_shared.1 λ never. defined (rw (first.2, never)) in
+      (others.0, rw (first.2, others.1, numbers), others.2,
+        λ test passes. others.3 test (first.4 test passes),
+        λ address is_sent.
+          elim (either_true (in_range (range buffer.start.address buffer.size) address) _ is_sent) [
+            | inl is_in ↦
+                let it =
+                  (first.5 (address - buffer.start.address) address (grind_qf only is_in)
+                    (grind_qf only is_in)).0 in
+                (it.0, others.3 (λ one. in_range one.location.addresses address) it.1)
+            | inr later ↦ others.4 address later
+          ])
+    where
+      is_sent_as :
+          (it : Byte) (actual : ℕ) → Means it actual → actual < 256 → sent_as it actual ≡ actual
+      is_sent_as uninit _ _ small = omega small
+      is_sent_as (byte _ _) _ means _ = sym means.0
+
+  fills_all : (buffers : List Buffer) (received : List (List ℕ)) (now : Partway) (wanted : ℕ → ℕ)
+      → Refilled now.memory wanted
+      → AreShared own.memory buffers
+      → fits_buffers (ranges_of buffers) received ≡ true
+      → ¬ (fill_buffers x86_64 id buffers received now.world ≡ undefined)
+      → (last : Partway) × (fill_buffers x86_64 id buffers received now.world ≡ done last.world)
+        × Refilled last.memory (filled_with (ranges_of buffers) received wanted)
+        × Extends now.touched last.touched
+        × ((address : ℕ)
+            → in_ranges (ranges_of buffers) address ≡ true
+            → IsWritten last.touched address)
+  fills_all [] [] now _ refilled _ _ _ =
+      (now, refl, refilled, λ _ passes. passes, λ _ never. absurd (false≢true never))
+  fills_all [] (_ ∷ _) _ _ _ _ never _ = absurd (false≢true never)
+  fills_all (buffer ∷ rest) received now wanted refilled are_shared all_fit defined =
+      let part = range buffer.start.address buffer.size in
+      let numbers = get_or received 0 [] in
+      let each_fits = first_fits part (ranges_of rest) received all_fit in
+      let allowed : leb (length (as_bytes numbers)) buffer.size && all is_byte (as_bytes numbers)
+          ≡ true =
+        (λ i. leb (bytes_length numbers i) buffer.size && are_bytes numbers i) ∙ each_fits.0 in
+      let is_short = (both_true (leb (length numbers) buffer.size) _ each_fits.0).0 in
+      let found : (old : Bytes) × (load_bytes now.world.memory buffer.start buffer.size 1
+            ≡ done old) =
+        by_test (eqb buffer.size 0)
+          (λ is_empty. (_, load_of_nothing now.world.memory buffer.start buffer.size is_empty))
+          λ not_empty. elim (load_cases now.world.memory buffer.start buffer.size not_empty) [
+            | inl (_, _, _, is_loaded) ↦ (_, is_loaded)
+            | inr (never, _) ↦
+                absurd (defined (once_loaded id received now.world buffer rest allowed _ never))
+          ] in
+      let new = merged id received now.world buffer rest found.0 in
+      let once_stored : (stored : Result (Unit {0} × World))
+          → perform_plain x86_64 id (store buffer.start buffer.size 1 new) tt now.world ≡ stored
+          → fill_buffers x86_64 id (buffer ∷ rest) received now.world
+            ≡ (stored >>= after_store id received now.world buffer rest) =
+        λ _ went. once_loaded id received now.world buffer rest allowed _ found.1 ∙ λ i.
+        went i >>= after_store id received now.world buffer rest in
+      let can_store : ¬ (
+          perform_plain x86_64 id (store buffer.start buffer.size 1 new) tt now.world ≡ undefined) =
+        λ never. defined (once_stored _ never) in
+      let first =
+        one_store now wanted refilled buffer.start buffer.size are_shared.0 new
+          (one_filled part numbers wanted)
+          (λ address is_in. merges part numbers found.0 address is_in (
+            store_finds now wanted refilled buffer.start buffer.size are_shared.0 new found.0
+              can_store found.1 address is_in))
+          (λ address is_out.
+            let beyond : in_range (range part.start (length numbers)) address ≡ false =
+              grind_qf only (is_out, is_short) in
+            rw beyond)
+          can_store in
+      let others =
+        fills_all rest (drop 1 received) first.0 _ first.3.0 are_shared.1 each_fits.1
+          λ never. defined (once_stored _ first.1 ∙ never) in
+      (others.0, once_stored _ first.1 ∙ others.1,
+        subst (Refilled others.0.memory) (fills_first part (ranges_of rest) received wanted)
+          others.2,
+        λ test passes. others.3 test (first.2 test passes),
+        λ address is_filled. elim (either_true (in_range part address) _ is_filled) [
+          | inl is_in ↦
+              let it = first.3.1 address is_in in
+              (it.0, others.3 (λ one. one.writes && in_range one.location.addresses address) it.1)
+          | inr later ↦ others.4 address later
+        ])
+    where
+      merges : (part : Range) (numbers : List ℕ) (old : Bytes) (address : ℕ)
+          → in_range part address ≡ true
+          → Means (old (address - part.start)) (wanted address)
+          → Means
+              (overwrite
+                (range 0 (length (as_bytes numbers)))
+                (from_list (as_bytes numbers))
+                old
+                (address - part.start))
+              (one_filled part numbers wanted address)
+      merges part numbers old address is_in before =
+          let index = address - part.start in
+          let Goal : Bool → Bool → Type 0 = λ is_new is_received.
+            Means
+              (elim is_new as (λ _. Byte) [
+                | true ↦ from_list (as_bytes numbers) (index - 0)
+                | false ↦ old index
+              ])
+              (cond is_received (get_or numbers index 0) (wanted address)) in
+          let same : in_range (range part.start (length numbers)) address
+              ≡ in_range (range 0 (length (as_bytes numbers))) index =
+            grind_qf only (is_in, bytes_length numbers) in
+          subst (λ it. Goal it (in_range (range part.start (length numbers)) address)) same
+            (by_test (in_range (range part.start (length numbers)) address)
+              (λ is_received.
+                let no_offset : index - 0 ≡ index = omega in
+                subst (λ it. Goal it it) (sym is_received)
+                  (subst (λ it. Means it (get_or numbers index 0))
+                    (sym (
+                      ap (from_list (as_bytes numbers)) no_offset
+                      ∙ byte_listed numbers index (grind_qf only is_received)))
+                    (refl, tt)))
+              λ is_old. subst (λ it. Goal it it) (sym is_old) before)
+
+  holds_buffers : (last : Partway) (sent filled : List Range) (wanted : ℕ → ℕ)
+      → Refilled last.memory wanted
+      → Extends own.touched last.touched
+      → ((address : ℕ) → in_ranges sent address ≡ true → IsRead last.touched address)
+      → ((address : ℕ) → in_ranges filled address ≡ true → IsWritten last.touched address)
+      → HoldsBuffers build (Shared build) whole id own last.world sent filled wanted
+  holds_buffers last _ _ wanted refilled extends was_read was_written =
+      let setting = setting_of build own.region in
+      let Describes = (cache_of build).Describes own.tables in
+      let still_has : (address : ℕ)
+          → any (has_byte address) own.memory ≡ true
+          → any (has_byte address) last.memory ≡ true =
+        λ address has.
+          let found = which_has own.memory address has in
+          some_has last.memory found.0 address
+            (shape_has (refilled.shape found.0) address ∙ found.1) in
+      let still_real : (block : BlockId)
+          → is_real (block_at last.memory block) ≡ is_real (block_at own.memory block) =
+        λ block i.
+          is_real (record (block_at own.memory block) {
+            addresses = (refilled.shape block).addresses i;
+          }) in
+      record {
+        memory = last.memory;
+        touched = last.touched;
+        same_sleepers = last.sleepers;
+        shared = last.shared;
+        has_touched = λ address. elim [
+          | inl is_sent ↦
+              (still_has address (was_read address is_sent).0, (was_read address is_sent).1)
+          | inr had ↦ (still_has address had.0,
+              extends (λ one. in_range one.location.addresses address) had.1)
+        ];
+        may_fill = λ address is_filled.
+            let it = was_written address is_filled in
+            or_second (is_private setting last.memory address) _
+              (ap₂ ◌&&◌ (still_has address it.0) it.1);
+        has_filled = λ address is_filled. still_has address (was_written address is_filled).0;
+        still_shared = λ _ was block has_block.
+            real_at last.memory block
+            ∙ still_real block
+            ∙ sym (real_at own.memory block)
+            ∙ was block has_block;
+        agree = agree_each Describes last.memory wanted λ block address has.
+            encodes_grows {Old = Describes} {New = Describes} own.memory last.memory (λ _ it. it)
+              (λ other real. still_real other ∙ real) _ _ (refilled.means block address has);
+        may_become =
+            becomes_each setting
+              (λ block _. ((refilled.shape block).kind, (refilled.shape block).addresses))
+              refilled.view
+              λ address private. refilled.elsewhere address λ has.
+                false≢true
+                  (sym (ap not has) ∙ (both_true (in_range setting.stack address) _ private).1);
+      }
+
+  mod _ (shared : Shared build whole) (is_own_local : whole.locals id ≡ some own)
+      (agrees : Agrees build own) where
+    abbrev at_first : Partway
+    at_first = record {
+      world = whole.world;
+      memory = own.memory;
+      touched = own.touched;
+      shared =
+          shared_with build whole shared.ghost id own shared.core
+            (λ other theirs _. shared.present other theirs) (shared.present id own is_own_local);
+      sleepers = refl;
+    }
+
+    not_refilled : Refilled own.memory own.bytes
+    not_refilled = record {
+      shape =
+          λ _. record { kind = refl; addresses = refl; live = refl; writable = refl; holes = refl };
+      view = λ _. refl;
+      means = agree_at ((cache_of build).Describes own.tables) own.memory own.bytes agrees;
+      elsewhere = λ _ _. refl;
+    }
+
+    pub on_list : (header : Buffer)
+        → LoadsAs id own.memory whole.world header
+            λ middle. (list : Buffer) → LoadsAs id own.memory middle list λ _. Unit {0}
+    on_list header is_shared defined =
+        let it =
+          one_load at_first own.bytes not_refilled header.start header.size is_shared defined in
+        (it.0, it.1.world, it.2, it.6,
+          λ list also_shared also_defined.
+            let next = one_load it.1 own.bytes it.3 list.start list.size also_shared also_defined in
+            (next.0, next.1.world, next.2,
+              ap (λ memory. load_bytes memory list.start list.size 1) it.7 ∙ next.6, tt))
+
+    pub on_send : (buffers : List Buffer)
+        → AreShared own.memory buffers
+        → ¬ (send_buffers x86_64 id own.bytes buffers whole.world ≡ undefined)
+        → (world : World) × (send_buffers x86_64 id own.bytes buffers whole.world
+            ≡ done
+                (map
+                    (λ (part : Range). bytes_in own.bytes part.start part.size)
+                    (ranges_of buffers),
+                  world))
+          × HoldsBuffers build (Shared build) whole id own world (ranges_of buffers) [] own.bytes
+    on_send buffers are_shared defined =
+        let (last, went, refilled, extends, was_read) =
+          sends_all buffers at_first not_refilled are_shared defined in
+        (last.world, went,
+          holds_buffers last (ranges_of buffers) [] own.bytes refilled extends was_read
+            λ _ never. absurd (false≢true never))
+
+    pub on_fill : (buffers : List Buffer) (received : List (List ℕ))
+        → AreShared own.memory buffers
+        → fits_buffers (ranges_of buffers) received ≡ true
+        → ¬ (fill_buffers x86_64 id buffers received whole.world ≡ undefined)
+        → (world : World) × (fill_buffers x86_64 id buffers received whole.world ≡ done world)
+          × HoldsBuffers build
+              (Shared build)
+              whole id own world []
+              (ranges_of buffers)
+              (filled_with (ranges_of buffers) received own.bytes)
+    on_fill buffers received are_shared all_fit defined =
+        let (last, went, refilled, extends, was_written) =
+          fills_all buffers received at_first own.bytes not_refilled are_shared all_fit defined in
+        (last.world, went,
+          holds_buffers last [] (ranges_of buffers) _ refilled extends
+            (λ _ never. absurd (false≢true never)) was_written)

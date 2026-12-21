@@ -1,0 +1,248 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Putting fields together in memory.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.flat.specs.Adding use Finds, known_value, reached
+from Rattle.flat.specs.Internal.Aggregates use AreInOrder, AreThere, Fields, IsElsewhere
+from Rattle.flat.specs.Internal.Data use
+    Goes, Holds, IsAddress, IsFree, IsUnder, IsWord, KeepsLists, Leads, NoVariable, Runs, made_of
+from Rattle.flat.specs.Internal.Fine use AreFine
+from Rattle.flat.specs.Lemmas.Fine.Adding use refines_itself
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Folding use folds_address, folds_advance
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Going use
+    Avoids, Lasts, all_three_last, behind_avoids, covers_part, each_lasts, free_lasts, goes_keeping,
+    goes_less, goes_next, holds_lasts, is_further, nothing_avoids, under_lasts
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Keeping use still_held
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Loading use Advances
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Memory use agrees, put_fits, put_part, under_parts
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Running use
+    runs_listing, runs_nowhere, runs_on, same_lists
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Storing use StoresAll
+from Rattle.flat.specs.Open use count
+from Rattle.flat.types use
+    builder-Builder as Builder, data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer,
+    fold-Address as Address
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use
+    covers_itself, covers_nothing, moves_nothing, moves_when_ready, no_further
+from Rattle.flat_rules.specs.Reading.Data use Regs
+from Rattle.flat_rules.specs.Reading.Known use Run
+from Rattle.flat_rules.specs.Reading.Moving use Allowed, Facts, Made, behind, nothing
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.wide_run.specs.Run as Machine
+from RattleLanguage.Bytes use Bytes, from_offset
+from RattleLanguage.Value use uninit
+from RattleLists.Cases use by_test, same_some
+from RattleLists.Elements use is_below
+from RattleLists.Members use at_in, in_at
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- The bytes to put together, where the fields are, and where they go.
+pub record Job (fields : Fields) (size : ℕ) : Type 0 where
+  pub image : Bytes
+  pub source : (offset : ℕ) → ℕ
+  pub mark : Option ℕ
+  pub target : ℕ
+  pub in_order : AreInOrder fields
+  pub rest : (i : ℕ)
+      → i < size
+      → (image i ≡ uninit)
+        ⊎ ((field : ℕ × Datum) × IsIn field fields
+            × (field.0 ≤ i)
+            × (i < field.0 + field.1.ty.size))
+  pub are_clear : (field : ℕ × Datum)
+      → IsIn field fields
+      → (source field.0 ≡ target + field.0) ⊎ IsElsewhere field.1 (source field.0) target size
+
+mod _ (old : Lowerer) (size at : ℕ) where
+  abbrev pub IsField : (index : ℕ) → ℕ × Datum → Type 0
+  IsField index field = get_elem? old.fields index ≡ some field
+
+  -- The fields from one index on are still to be read, and those below another are in place.
+  abbrev pub IsMidway : (it : Run) → MirState → Job old.fields size → (from to : ℕ) → Facts
+  IsMidway it now job from to regs bytes =
+      IsFree it now at job.mark job.target size regs bytes
+      × ((index : ℕ) (field : ℕ × Datum)
+          → IsField index field × (from ≤ index)
+          → Holds it now old field.1 (job.source field.0) (from_offset field.0 job.image) regs
+              bytes)
+      × ((index : ℕ) (field : ℕ × Datum)
+          → IsField index field × (index < to)
+          → IsUnder it now job.mark (job.target + field.0) field.1.ty.size
+              (from_offset field.0 job.image) regs bytes)
+
+  pub record Stacks (new : Lowerer) (done : ℕ) : Type 1 where
+    pub lists : KeepsLists old new
+    pub objects : new.b.objects ≡ old.b.objects
+    pub runs : Runs old new NoVariable λ it known now. (job : Job old.fields size)
+        → Goes old new it known now
+            (behind it job.mark job.target size)
+            (IsMidway it now job 0 0)
+            (IsMidway it now job done done)
+
+  pub stacks_none : Stacks old 0
+  stacks_none = record {
+    lists = same_lists old old.b old.words;
+    objects = refl;
+    runs = runs_nowhere old λ it _ _ _ _. moves_nothing it λ _ _ _ (_, needed). needed;
+  }
+
+  pub stacks_flagged : {new : Lowerer} {done : ℕ} (flag : Bool)
+      → Stacks new done
+      → Stacks (record new { is_supported = flag }) done
+  stacks_flagged _ stacks = record {
+    lists = record {
+      fields = stacks.lists.fields;
+      arguments = stacks.lists.arguments;
+      outgoing = stacks.lists.outgoing;
+    };
+    objects = stacks.objects;
+    runs = runs_listing _ refl (stacks.runs.writes.extends.words, omega only) stacks.runs;
+  }
+
+  pub all_are_under :
+      (it : Run) (now : MirState) (job : Job old.fields size) (regs : Regs) (bytes : Machine.Bytes)
+      → IsMidway it now job (length old.fields) (length old.fields) regs bytes
+      → IsUnder it now job.mark job.target size job.image regs bytes
+  all_are_under it now job regs bytes ((_, may), _, placed) =
+      under_parts it now regs bytes job.mark job.mark job.target size job.image
+        (agrees it now regs bytes job.mark) may
+        λ i inside. elim (job.rest i inside) [
+          | inl unset ↦ inl unset
+          | inr (field, member, above, below) ↦
+              let (index, found) = at_in old.fields member in
+              inr (field.0, field.1.ty.size, (above, below),
+                placed index field (found, is_below old.fields index found))
+        ]
+
+  mod _ (there : AreThere old) (side : IsWord old at) where
+    midway_lasts :
+        (it : Run) (now : MirState) (job : Job old.fields size) (from to : ℕ) (made : Made)
+        (allowed : Allowed)
+        → count old.b ≤ made.position
+        → ((index : ℕ) (field : ℕ × Datum)
+            → IsField index field × (from ≤ index)
+            → field.1.ty.form ≡ Form.Memory
+            → Avoids it made allowed (job.source field.0) field.1.ty.size)
+        → ((index : ℕ) (field : ℕ × Datum)
+            → IsField index field × (index < to)
+            → Avoids it made allowed (job.target + field.0) field.1.ty.size)
+        → Lasts it made allowed (IsMidway it now job from to)
+    midway_lasts it now job from to _ _ early later earlier =
+        all_three_last it
+          (free_lasts it now at job.mark job.target size (omega only (side.is_there.0, early)))
+          (each_lasts it ℕ _ λ index. each_lasts it (ℕ × Datum) _ λ field.
+            each_lasts it (IsField index field × (from ≤ index)) _ λ which.
+              holds_lasts it now old field.1 _ _
+                ((there field (in_at old.fields index which.0)).0, early) (later index field which))
+          (each_lasts it ℕ _ λ index. each_lasts it (ℕ × Datum) _ λ field.
+            each_lasts it (IsField index field × (index < to)) _
+              λ which. under_lasts it now job.mark _ _ _ (earlier index field which))
+
+    pub stacks_more :
+        {l : Lowerer} (b : Builder) (new : Lowerer) (done offset : ℕ) (field : Datum)
+        (start to : Address)
+        → Stacks l done
+        → IsField done (offset, field) × (offset + field.ty.size ≤ size) × (0 < size)
+        → Finds l.b l.b (reached start) (known_value at) × AreFine l.b × IsAddress l start
+        → Advances l.b b start to offset
+        → let middle = record l { b = b } in
+          KeepsLists middle new × (new.b.objects ≡ b.objects) × StoresAll middle to field new
+          → Stacks new (done + 1)
+    stacks_more {l} b new done offset field start to stacks (found, inside, has_bytes)
+          (aims, fine, place) advances (lists, objects, stores) =
+        let middle = record l { b = b } in
+        let member = in_at old.fields done found in
+        let quiet = λ (it : Run) (now : MirState) (job : Job old.fields size).
+          midway_lasts it now job done done (made_of l) nothing stacks.runs.writes.extends.ops
+            (λ _ _ _ _. nothing_avoids it _ _) λ _ _ _. nothing_avoids it _ _ in
+        let aimed : Runs old middle NoVariable (λ it known now.
+          (job : Job old.fields size)
+          → Goes old middle it known now (behind it job.mark job.target size)
+              (IsMidway it now job 0 0)
+              λ regs bytes.
+                Leads it now to job.mark (job.target + offset) regs bytes
+                × IsMidway it now job done done regs bytes) =
+          runs_on stacks.runs
+            (runs_on {MaySet = NoVariable}
+              {Both = λ it known now.
+                (job : Job old.fields size)
+                → Goes l middle it known now nothing (IsMidway it now job done done) λ regs bytes.
+                  Leads it now to job.mark (job.target + offset) regs bytes
+                  × IsMidway it now job done done regs bytes}
+              (folds_address l l.b at start aims (refines_itself l.b fine, place))
+              (folds_advance l b start to offset advances.0 (advances.1, advances.2))
+              λ it _ now _ early late job. moves_when_ready it λ ready.
+                goes_next it (made_of l) (no_further it _)
+                  (covers_itself it _ _, covers_itself it _ _)
+                  (goes_less it (covers_itself it _ _) (λ _ _ _ midway. (midway.0.0, midway))
+                    (goes_keeping it (quiet it now job) (early (job.mark, job.target)))
+                    λ regs bytes has_base (leads, midway). ((leads,
+                        omega only (inside,
+                          put_fits it ready regs bytes has_base job.mark job.target size has_bytes
+                            midway.0.1)),
+                      midway))
+                  (goes_keeping it (quiet it now job) (late (job.mark, job.target))))
+            λ it _ _ _ early late job.
+              goes_next it (made_of l) (is_further it stacks.runs.writes.extends)
+                (covers_itself it _ _, covers_nothing it _ _) (early job) (late job) in
+        let was = aimed.writes.extends in
+        record {
+          lists = record {
+            fields = lists.fields ∙ stacks.lists.fields;
+            arguments = lists.arguments ∙ stacks.lists.arguments;
+            outgoing = lists.outgoing ∙ stacks.lists.outgoing;
+          };
+          objects = objects ∙ rw advances.0.0 stacks.objects;
+          runs = runs_on aimed stores λ it _ now _ early late job.
+              let here = job.target + offset in
+              let width = field.ty.size in
+              let others =
+                midway_lasts it now job (done + 1) done (made_of middle)
+                  (behind it job.mark here width) was.ops
+                  (λ index other (is_other, later) in_memory.
+                    behind_avoids it job.mark here width _ _
+                      (elim (job.are_clear other (in_at old.fields index is_other)) [
+                        | inl same ↦ inr (
+                            omega only (same,
+                              job.in_order.ascend done index _ other (omega only later) found
+                                is_other))
+                        | inr apart ↦ omega only (apart in_memory, inside)
+                      ]))
+                  λ index other (is_other, earlier). behind_avoids it job.mark here width _ _ (
+                    inl (
+                      omega only
+                        (job.in_order.ascend index done other _ earlier is_other found))) in
+              goes_next it (made_of middle) (is_further it was) (covers_itself it _ _,
+                  covers_part it (made_of old) job.mark job.target size offset width inside)
+                (early job)
+                (goes_less it (covers_itself it _ _)
+                  (λ regs bytes _ (leads, (free, held, placed)). ((leads,
+                      put_part it now regs bytes job.mark job.target size offset width inside
+                        free.1,
+                      still_held was it now field _ _ regs bytes (there _ member).0
+                        (held done (offset, field) (found, omega only))),
+                    (free,
+                    λ index other (is_other, later). held index other (is_other, omega only later),
+                    placed)))
+                  (goes_keeping it others (
+                    late job.mark here (job.source offset) (from_offset offset job.image)
+                      λ in_memory. elim (job.are_clear (offset, field) member) [
+                        | inl same ↦ inl (same, refl)
+                        | inr apart ↦ inr (omega only (apart in_memory, inside))
+                      ]))
+                  λ _ _ _ (under, (free, held, placed)). (free, held,
+                    λ index other (is_other, early).
+                      by_test (eqb index done)
+                        (λ is_it.
+                          let same : index ≡ done = grind_qf only is_it in
+                          rw (← same_some (sym found ∙ rw same at is_other)) under)
+                        λ differs. placed index other (is_other, grind_qf only (early, differs))));
+        }

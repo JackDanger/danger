@@ -1,0 +1,736 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A crate's functions, each with its uses and its rank.
+
+mod host;
+mod inherited;
+mod levels;
+mod offers;
+mod opaque;
+mod private_types;
+mod ranking;
+mod unseen;
+
+use crate::markers::{self, Markers};
+use crate::pointer_methods::{self, PointerMethod};
+use crate::{
+    Asked, Callee, Group, Groups, Library, Offer, Reach, Use, Uses, Values, at_levels, linking,
+    mentions, models, recursive_types, shared, system_calls,
+};
+use antt::Term;
+use base::{ItemId, Name};
+use host::{OfTheHost, asked_of_the_host};
+pub use levels::local_key;
+use mir::{Declaration, PackedDeclaration, PackedFunction, ThreadLocal, TypeDefinition};
+pub use opaque::{Opaque, push_if_new};
+use statements::{Summaries, Summarized, Summary};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{ClosedItems, ImplRef, Item, ItemRef, Items, KindRef, Level, Table};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Type,
+    Impl,
+    Static,
+    ThreadLocal,
+}
+
+/// A MIR declaration of this crate or of one below it.
+#[derive(Clone, Drop)]
+pub struct Declared {
+    id: ItemId,
+    krate: Name,
+    library: Library,
+    name: String,
+}
+
+#[derive(Drop)]
+struct Entry {
+    declared: Declared,
+    kind: Kind,
+    /// What a proof that uses it needs too.
+    mentions: Vec<ItemId>,
+    /// For each field of a type, whether it is a number or a reference.
+    is_scalar: Vec<bool>,
+    /// For each of its variants.
+    field_counts: Vec<usize>,
+}
+
+impl Declared {
+    pub fn new(id: ItemId, krate: &str, library: Library, name: String) -> Self {
+        Declared {
+            id,
+            krate: Name::new(krate),
+            library,
+            name,
+        }
+    }
+
+    pub fn id(&self) -> ItemId {
+        self.id
+    }
+
+    pub fn krate(&self) -> &str {
+        self.krate.as_str()
+    }
+
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn mir(&self) -> Term {
+        self.library.cite(self.krate.as_str(), &self.name)
+    }
+}
+
+/// A static that nothing writes.
+#[derive(Drop)]
+pub struct ReadOnly {
+    declared: Declared,
+    mir: PackedDeclaration,
+}
+
+impl ReadOnly {
+    pub fn declared(&self) -> &Declared {
+        &self.declared
+    }
+
+    pub fn mir(&self) -> &PackedDeclaration {
+        &self.mir
+    }
+}
+
+/// One of the crate's own functions, before its uses are known.
+#[derive(Drop)]
+struct Added {
+    id: ItemId,
+    name: String,
+    mentions: Vec<ItemId>,
+    idle_impls: Vec<ItemId>,
+    /// The impls of which it needs only the table, and not what that names.
+    tables: Vec<ItemId>,
+    with_levels: Vec<Asked>,
+    of_the_host: OfTheHost,
+}
+
+/// What decides how a function reaches the ones that it calls.
+#[derive(Clone, Copy)]
+struct Caller {
+    reach: Reach,
+    has_lock: bool,
+    /// One function of its cycle, if it is recursive.
+    cycle: Option<ItemId>,
+    /// The key of the inherited methods that rest on it, and that it reaches in turn.
+    below_inherited: Option<ItemId>,
+}
+
+/// One of the crate's own functions.
+#[derive(Clone, Drop)]
+pub struct Planned {
+    id: ItemId,
+    krate: Name,
+    name: String,
+    is_second: bool,
+    /// The items that its uses come from.
+    reached: Vec<ItemId>,
+    /// The levels of those that have further levels.
+    asked: Vec<Asked>,
+    /// Its MIR names these too, but its proof needs none of them.
+    idle_impls: Vec<ItemId>,
+    caller: Caller,
+    uses: Vec<Use>,
+    /// Those among its uses, in their order.
+    thread_locals: Vec<Declared>,
+    rank: u32,
+    of_the_host: OfTheHost,
+}
+
+impl Planned {
+    pub fn id(&self) -> ItemId {
+        self.id
+    }
+
+    pub fn thread_locals(&self) -> &[Declared] {
+        &self.thread_locals
+    }
+
+    /// Like `mem-replace`.
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub fn goal_name(&self, offer: Offer) -> String {
+        format!("{}{}", self.name, offer.suffix())
+    }
+
+    /// A function with both a plain contract and one about IO has a proof for each. This is the function
+    /// as the second sees it, which names all that it defines after `NAME-io`.
+    pub fn for_second_proof(&self) -> Planned {
+        let mut second = self.clone();
+        second.name = self.goal_name(Offer::Io);
+        second.is_second = true;
+        second
+    }
+
+    pub fn is_second(&self) -> bool {
+        self.is_second
+    }
+
+    /// The definition `NAME-part`, or just `NAME`.
+    pub fn cite(&self, library: Library, part: &str) -> Term {
+        if part.is_empty() {
+            library.cite(self.krate.as_str(), &self.name)
+        } else {
+            library.cite(self.krate.as_str(), &format!("{}-{part}", self.name))
+        }
+    }
+
+    /// Its `Size` if it is recursive, as the logic's `Option`.
+    pub fn size(&self, offer: Offer) -> Term {
+        self.size_at(offer, &[])
+    }
+
+    fn size_at(&self, offer: Offer, levels: &[Level]) -> Term {
+        if self.is_recursive() {
+            let name = format!("{}-size", self.goal_name(offer));
+            quote::some(at_levels(Library::Goals.cite(self.krate.as_str(), &name), levels))
+        } else {
+            quote::none()
+        }
+    }
+
+    /// In the order that its goals list them, before its groups.
+    pub fn uses(&self) -> &[Use] {
+        self.uses.as_slice()
+    }
+
+    /// Its goals number those of one callee in this order.
+    pub fn asked(&self) -> &[Asked] {
+        self.asked.as_slice()
+    }
+
+    /// It is above the rank of each function of its crate that it reaches by `Reach::Lower`.
+    pub fn rank(&self) -> u32 {
+        self.rank
+    }
+
+    /// Whether its code needs pointers of 64 bits, so that its uses say so.
+    pub fn has_wide_pointers(&self) -> bool {
+        self.of_the_host.has_wide_word
+    }
+
+    /// Whether it is in a cycle of calls that claim to end, and so needs a size.
+    pub fn is_recursive(&self) -> bool {
+        self.caller.cycle.is_some()
+    }
+}
+
+#[derive(Drop)]
+pub struct Plan<'a> {
+    krate: &'a str,
+    /// The least `max_type_depth` of the programs that the theorem is about.
+    type_depth: u32,
+    items: &'a Items,
+    /// The same items.
+    closed: ClosedItems<'a>,
+    summaries: &'a Summaries,
+    summarized: Summarized<'a>,
+    /// The items of any crate that have no statement, and so can't be used.
+    unstated: &'a BTreeSet<ItemId>,
+    declared: BTreeMap<ItemId, Entry>,
+    /// The statics that no author describes, which nothing may write.
+    read_only: BTreeMap<ItemId, ReadOnly>,
+    /// Just their MIR.
+    values: BTreeMap<ItemId, PackedDeclaration>,
+    /// Those of them that hold a negative `isize`.
+    with_negative_words: BTreeSet<ItemId>,
+    /// The statics that no author describes, and that hold a cell. They aren't read-only.
+    with_cells: BTreeMap<ItemId, PackedDeclaration>,
+    /// Other crates' statics that hold a cell. See `lent.rt`.
+    pub lent: BTreeSet<ItemId>,
+    /// The types in the codegen interfaces, if the step has those.
+    layouts: BTreeMap<ItemId, PackedDeclaration>,
+    /// The constants and statics that have a `NAME-value`.
+    pub valued: BTreeSet<ItemId>,
+    /// The statics whose value is its type's first variant. A constant that each use builds has one here too.
+    pub first_variants: BTreeSet<ItemId>,
+    /// The statics that its traits' and impls' constants lead to, which any crate's impl may name.
+    pub in_tables: BTreeSet<ItemId>,
+    too_large: BTreeSet<ItemId>,
+    /// The private constants that are stated as functions.
+    pub private_constants: BTreeSet<ItemId>,
+    /// Whether the crate depends on `library/access`.
+    pub has_access: bool,
+    /// Whether it lists its targets. If so, every function assumes that pointers have 64 bits.
+    pub knows_word_size: bool,
+    /// What `Invariants.antt` declares.
+    pub in_invariants: BTreeSet<String>,
+    /// The constants and first values that each crate's `specs/` names, as children of its root.
+    pub in_specs: BTreeSet<ItemId>,
+    /// Its `ThreadLocal`s that its author doesn't describe.
+    default_items: BTreeSet<ItemId>,
+    /// See `linked.rt`.
+    pub(crate) definitions: BTreeMap<ItemId, ItemId>,
+    added: Vec<Added>,
+    functions: BTreeMap<ItemId, Planned>,
+    own_opaque: BTreeMap<ItemId, opaque::OwnOpaque>,
+    markers: BTreeMap<ItemId, Markers<'a>>,
+    fields_with_levels: BTreeMap<ItemId, Vec<Asked>>,
+    modeled: BTreeSet<ItemId>,
+    with_facts: BTreeSet<ItemId>,
+    pointer_methods: BTreeMap<ItemId, PointerMethod>,
+    /// The constants that are proved to be in a table's static, by that static.
+    pub held: BTreeMap<ItemId, types::ItemRef<'a>>,
+    recursive_types: BTreeSet<ItemId>,
+    /// Each method that calls a total default, with a key for the cycle that it would be in.
+    inherited: BTreeMap<ItemId, ItemId>,
+    /// Every declaration of a system call.
+    system_calls: Vec<&'a Item>,
+}
+
+impl<'a> Plan<'a> {
+    /// Add every declaration and function, and then call [`Self::finish`]. The error is an item that lacks
+    /// its summary.
+    pub fn new(
+        krate: &'a str,
+        type_depth: u32,
+        closed: ClosedItems<'a>,
+        summaries: &'a Summaries,
+        unstated: &'a BTreeSet<ItemId>,
+    ) -> Result<Self, &'a Item> {
+        let items = closed.get();
+        Ok(Plan {
+            krate,
+            type_depth,
+            items,
+            closed,
+            summaries,
+            summarized: Summarized::new(closed, summaries, unstated)?,
+            unstated,
+            declared: BTreeMap::new(),
+            read_only: BTreeMap::new(),
+            values: BTreeMap::new(),
+            with_negative_words: BTreeSet::new(),
+            with_cells: BTreeMap::new(),
+            lent: BTreeSet::new(),
+            layouts: BTreeMap::new(),
+            valued: BTreeSet::new(),
+            first_variants: BTreeSet::new(),
+            in_tables: BTreeSet::new(),
+            too_large: BTreeSet::new(),
+            private_constants: BTreeSet::new(),
+            has_access: false,
+            knows_word_size: false,
+            in_invariants: BTreeSet::new(),
+            in_specs: BTreeSet::new(),
+            default_items: BTreeSet::new(),
+            definitions: crate::linked::find_all(items),
+            added: Vec::new(),
+            functions: BTreeMap::new(),
+            own_opaque: BTreeMap::new(),
+            markers: markers::find_all(closed, krate),
+            fields_with_levels: levels::find_fields_with_levels(closed),
+            modeled: models::find_all(closed),
+            with_facts: crate::facts::find_all(closed, summaries),
+            pointer_methods: pointer_methods::find_all(closed),
+            held: BTreeMap::new(),
+            recursive_types: recursive_types::find_all(closed, summaries),
+            inherited: BTreeMap::new(),
+            system_calls: system_calls::find_declarations(items),
+        })
+    }
+
+    #[total]
+    pub(crate) fn type_depth(&self) -> u32 {
+        self.type_depth
+    }
+
+    /// How far a proof follows fields that the compiler can't see. A type that is nested more deeply has
+    /// no layout.
+    pub fn unseen_nesting(&self) -> u64 {
+        self.type_depth.max(self.items.limits().search_depth()) as u64 + 1
+    }
+
+    pub fn add_declaration(&mut self, declared: Declared, mir: &PackedDeclaration) {
+        let (id, mut found) = (declared.id, Vec::new());
+        let kind = match mir.get() {
+            Declaration::Type(TypeDefinition { generics, .. }) => {
+                // Only the MIR says which layouts are behind private fields.
+                if self.items.find(id).is_none() || self.hidden_copy(id).is_some() {
+                    mentions::in_generics(generics, &mut found);
+                }
+                Kind::Type
+            }
+            Declaration::ThreadLocal(ThreadLocal { terms, .. }) => {
+                // Whoever names it shows that its type owns all zeros.
+                if let Some(item) = self.closed.find(id)
+                    && let KindRef::ThreadLocal(ty) = item.kind()
+                {
+                    mentions::held_in(ty, &mut found);
+                }
+                mentions::in_terms(terms, &mut found);
+                Kind::ThreadLocal
+            }
+            Declaration::Static(declaration) => {
+                mentions::in_static(declaration, &mut found);
+                Kind::Static
+            }
+            Declaration::Impl(implementation) => {
+                shared::cited_by_impl(self.items, id, implementation, &mut found);
+                Kind::Impl
+            }
+        };
+        self.declared.insert(
+            id,
+            Entry {
+                declared,
+                kind,
+                mentions: found,
+                is_scalar: unseen::scalar_fields(mir),
+                field_counts: private_types::field_counts(mir),
+            },
+        );
+    }
+
+    /// Call it before `add_declaration`, and skip that if the static is too large. One that holds a cell
+    /// is shared as its type instead, and another crate has only its law, if any.
+    pub fn make_read_only(&mut self, declared: Declared, mir: &PackedDeclaration) {
+        let (id, is_own) = (declared.id, declared.krate.as_str() == self.krate);
+        let Declaration::Static(
+            mir::Static {
+                initial,
+                writable,
+                ..
+            },
+        ) = mir.get()
+        else {
+            return;
+        };
+        if mentions::has_negative_word(&initial) {
+            self.with_negative_words.insert(id);
+        }
+        if mentions::is_too_long(initial) {
+            self.too_large.insert(id);
+        } else if is_own && (self.holds_a_cell(id, mir) || self.needs_a_law(id, mir)) {
+            self.with_cells.insert(id, mir.clone());
+        } else if crate::can_be_lent(self.items, id, mir) {
+            self.lent.insert(id);
+        } else if is_own || !writable || !crate::cells::has_a_cell(self.items, mir) {
+            self.values.insert(id, mir.clone());
+            let mir = mir.clone();
+            self.read_only.insert(id, ReadOnly { declared, mir });
+        }
+    }
+
+    pub fn has_negative_word(&self, id: ItemId) -> bool {
+        self.reached_from(vec![id])
+            .iter()
+            .any(|it| self.with_negative_words.contains(it))
+    }
+
+    /// The logic's `Holding` for any declarations, if this static is proved to have one.
+    pub fn holding(&self, id: ItemId) -> Option<Term> {
+        statements::cite_held(self.summaries, *self.held.get(&id)?)
+    }
+
+    /// Whether this function reads a trait's constant from a table.
+    pub fn is_table_reader(&self, id: ItemId) -> bool {
+        matches!(self.closed.find(id), Some(it) if it.as_trait_constant().is_some())
+    }
+
+    /// It does nothing unless this is a `ThreadLocal`, and the crate has `access`.
+    pub fn give_default_item(&mut self, id: ItemId) {
+        if self.has_access && self.held_locally(id).is_some() {
+            self.default_items.insert(id);
+        }
+    }
+
+    pub fn has_default_item(&self, id: ItemId) -> bool {
+        self.default_items.contains(&id)
+    }
+
+    pub fn has_cells(&self, id: ItemId) -> bool {
+        self.with_cells.contains_key(&id)
+    }
+
+    /// The MIR of a static that has cells.
+    pub fn mir_with_cells(&self, id: ItemId) -> Option<&PackedDeclaration> {
+        self.with_cells.get(&id)
+    }
+
+    pub fn is_too_large(&self, id: ItemId) -> bool {
+        self.too_large.contains(&id)
+    }
+
+    pub fn read_only(&self, id: ItemId) -> Option<&ReadOnly> {
+        self.read_only.get(&id)
+    }
+
+    /// Of the read-only statics.
+    pub fn values(&self) -> Values<'_> {
+        Values {
+            items: self.closed,
+            summaries: self.summaries,
+            unstated: self.unstated,
+            statics: &self.values,
+        }
+    }
+
+    /// `body` has the types of its typed body, if it has one. `with_levels` has each function that it
+    /// names, and each impl that it uses as a witness, if that has further levels.
+    pub fn add_function(
+        &mut self,
+        id: ItemId,
+        name: &str,
+        mir: Option<&PackedFunction>,
+        body: Option<&Table>,
+        with_levels: Vec<Asked>,
+    ) {
+        let mut found = Vec::new();
+        if let Some(item) = self.items.find(id) {
+            mentions::in_table(item.table(), &mut found);
+        }
+        let (mut idle_impls, mut tables) = (Vec::new(), Vec::new());
+        if let Some(mir) = mir {
+            idle_impls = mentions::split_idle_impls(self.items, mir.get(), &mut found);
+            tables = shared::add_shared_calls(self.items, mir.get(), &mut found);
+        } else {
+            shared::in_shared_method(self.items, id, &mut found);
+        }
+        if let Some(table) = body {
+            mentions::in_table(table, &mut found);
+            if self.opaque_id_of(id).is_some() {
+                mentions::tuples_in(table, &mut found);
+                mentions::given_by_impls(self.items, table, &mut found);
+            } else {
+                mentions::tuples_under_markers(self.items, table, &mut found);
+            }
+            mentions::marked_by_impls(self.closed, table, &mut found);
+        }
+        if self.definitions.contains_key(&id) {
+            for ty in self.summaries.used_by(id) {
+                if !self.items.find(ty.id()).is_some_and(|it| it.is_linked()) {
+                    continue;
+                }
+                found.push(ty.id());
+                if let Some(alias) = self.items.find(self.written_as(ty.id())) {
+                    mentions::in_table(alias.table(), &mut found);
+                }
+            }
+        }
+
+        let of_the_host = match mir {
+            Some(mir) => asked_of_the_host(mir, &found),
+            None => OfTheHost::default(),
+        };
+        self.added.push(Added {
+            id,
+            name: String::from(name),
+            mentions: found,
+            idle_impls,
+            tables,
+            with_levels,
+            of_the_host,
+        });
+    }
+
+    pub fn krate(&self) -> &'a str {
+        self.krate
+    }
+
+    pub fn items(&self) -> &'a Items {
+        self.items
+    }
+
+    pub fn closed(&self) -> ClosedItems<'a> {
+        self.closed
+    }
+
+    /// The levels that the definitions about an item take.
+    pub fn signature_of(&self, id: ItemId) -> antt::Signature {
+        match self.closed.find(id) {
+            Some(item) => statements::signature_of(item),
+            None => antt::Signature::plain(),
+        }
+    }
+
+    /// It is `None` unless the item is a function or a trait, and has a statement.
+    pub fn summary(&self, id: ItemId) -> Option<&'a Summary> {
+        self.summarized.find(id)
+    }
+
+    pub fn summaries(&self) -> &'a Summaries {
+        self.summaries
+    }
+
+    pub fn functions(&self) -> &BTreeMap<ItemId, Planned> {
+        &self.functions
+    }
+
+    pub fn has_function(&self, id: ItemId) -> bool {
+        self.functions.contains_key(&id)
+    }
+
+    /// It is `None` unless the crate's MIR has the function, or an impl there inherits it.
+    pub fn function(&self, id: ItemId) -> Option<&Planned> {
+        self.functions.get(&id)
+    }
+
+    /// It is `None` unless the item is a function that has a statement.
+    pub fn callee(&self, id: ItemId) -> Option<Callee<'a>> {
+        let (function, summary) = self.summarized.function(id)?;
+        Some(Callee { function, summary })
+    }
+
+    pub fn pointer_method(&self, id: ItemId) -> Option<PointerMethod> {
+        self.pointer_methods.get(&id).copied()
+    }
+
+    /// A foreign function isn't, so the crate's theorem takes its contract as a hypothesis. A linked item
+    /// belongs to the crate that defines it. Without `core`, a tuple is no crate's.
+    pub fn is_own(&self, id: ItemId) -> bool {
+        match (self.declared.get(&id), self.items.find(id)) {
+            (_, Some(item)) if item.is_linked() => self.definitions.contains_key(&id),
+            (Some(entry), _) => entry.declared.krate.as_str() == self.krate,
+            (None, Some(item)) => item.krate() == self.krate && !item.is_foreign_function(),
+            (None, None) => self.has_function(id),
+        }
+    }
+
+    pub fn releases_a_lock(&self, uses: &[Use]) -> bool {
+        uses.iter().any(|it| self.is_a_release(it.id()))
+    }
+
+    /// Whether it takes a lock, and reaches a `drop` or a triple that may release one.
+    pub fn drops_a_guard(&self, uses: &[Use]) -> bool {
+        let ids: Vec<ItemId> = uses.iter().map(|it| it.id()).collect();
+        self.takes_and_drops(&ids)
+    }
+
+    fn takes_and_drops(&self, ids: &[ItemId]) -> bool {
+        let (mut takes, mut drops) = (false, false);
+        for id in ids {
+            if let Some(callee) = self.callee(*id) {
+                let summary = callee.summary;
+                takes = takes || summary.acquires;
+                drops = drops || summary.is_releasing_drop() || summary.binds_account();
+            }
+        }
+        takes && drops
+    }
+
+    fn is_a_release(&self, id: ItemId) -> bool {
+        matches!(self.callee(id), Some(callee) if callee.releases_a_lock())
+    }
+
+    /// What goes with these uses.
+    pub fn groups(&self, uses: &[(Use, Term)]) -> Groups {
+        let mut groups = vec![(Group::Linked, linking("linked_uses"))];
+        for (it, _) in uses {
+            if let Use::Ownership(id) = *it {
+                self.add_markers(id, &mut groups);
+            }
+        }
+        for (it, _) in uses {
+            if let Use::Ownership(id) = *it {
+                self.add_rule(id, 0, &[], &mut groups);
+            }
+        }
+        groups
+    }
+
+    fn add_markers(&self, ty: ItemId, groups: &mut Groups) {
+        if let Some(uses) = self.built_in_markers(ty, &[]) {
+            groups.push((Group::Marker(ty, 0), uses));
+        }
+        if let Some(markers) = self.markers.get(&ty) {
+            markers.add_groups(0, &[], groups);
+        }
+    }
+
+    /// Whether this crate knows nothing of what the type owns, as when another hides its fields.
+    pub fn is_unstated(&self, id: ItemId) -> bool {
+        self.unstated.contains(&id)
+    }
+
+    /// Whether the type has an impl of `Model`.
+    pub fn has_model(&self, id: ItemId) -> bool {
+        self.modeled.contains(&id)
+    }
+
+    /// Whether the type's impl of `Owns` or `Model` states `facts`.
+    pub fn has_facts(&self, id: ItemId) -> bool {
+        self.with_facts.contains(&id)
+    }
+
+    /// This includes recurring through other types.
+    pub fn is_recursive_type(&self, id: ItemId) -> bool {
+        self.recursive_types.contains(&id)
+    }
+
+    pub fn is_own_group(&self, group: Group) -> bool {
+        group.item().is_some_and(|id| self.is_own(id))
+    }
+
+    /// What the proof that a static can start may use.
+    pub fn static_uses(&self, id: ItemId) -> Uses {
+        if self.held.contains_key(&id) {
+            return self.uses_beside(Use::Constant(id));
+        }
+        let mut uses = self.uses_beside(Use::Static(id));
+        if self.has_cells(id) {
+            self.add_unseen_layouts(id, &mut uses);
+        }
+        uses
+    }
+
+    /// What the proof that a type is `Copy` may use, besides what that type owns.
+    pub fn law_uses(&self, ty: ItemId) -> Uses {
+        self.uses_beside(Use::Ownership(ty))
+    }
+
+    fn uses_beside(&self, own: Use) -> Uses {
+        let mut uses = Vec::new();
+        for id in self.reached_from(vec![own.id()]) {
+            uses.append(&mut self.for_a_proof(id, self.uses_of(id, Reach::Partial)));
+        }
+        uses.retain(|it| it.0 != own);
+        uses
+    }
+
+    pub fn is_declared(&self, id: ItemId) -> bool {
+        self.declared.contains_key(&id)
+    }
+
+    /// It is `None` unless some crate's MIR has the declaration.
+    pub fn declared(&self, id: ItemId) -> Option<&Declared> {
+        Some(&self.declared.get(&id)?.declared)
+    }
+
+    /// A type's impls of `Copy`.
+    pub fn markers_of(&self, id: ItemId) -> &[ItemRef<'a>] {
+        match self.markers.get(&id) {
+            Some(markers) => markers.items.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// The `Copy` impl of another crate's type with private fields.
+    pub fn hidden_copy(&self, id: ItemId) -> Option<ImplRef<'a>> {
+        self.markers.get(&id)?.hidden_copy
+    }
+
+    pub(crate) fn stated(&self, id: ItemId) -> Option<ItemRef<'a>> {
+        if self.unstated.contains(&id) {
+            None
+        } else {
+            self.closed.find(id)
+        }
+    }
+
+    /// What has to be linked with a function, besides its uses.
+    pub fn linked_beside(&self, function: &Planned) -> Vec<ItemId> {
+        self.reached_from(function.idle_impls.clone())
+    }
+}

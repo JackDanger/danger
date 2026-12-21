@@ -1,0 +1,337 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A fair schedule that repeats inside one call, which doesn't return.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleContractsTests.Support.Endless use
+    IsOrdinary, Moment, Outside, Suspended, Task, active, all_take_turns, callers_of, endless,
+    first_contents, first_moment, goes_on, like, loaded, map-get, moment_after, only_sleepers,
+    refill, stage, stage_at, tails_of, taken, thread_of, threads_of, tick, ticks, unstarted
+from RattleContractsTests.Support.Endless.Control use
+    Activation, IfSome, IsRoot, binding, next_is_root, node_at, tree_at
+from RattleContractsTests.Support.Endless.Moments use in_a_write
+from RattleContractsTests.Support.Endless.Word use Holds, memory_with, word_in
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Call, Invocation, Op
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use Run, mover
+from RattleMachine.History use empty_history
+from RattleMachine.Machine use has_ended, is_asleep, is_blocked
+from RattleMachine.Proofs.Fairness use as_run
+from RattleMachine.Thread use Thread, at_node
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done
+from RattleSep.Proofs.Adequacy {0} use first_state
+from RattleSep.Conclusion use CallReturns, StaysInside, may_hang
+from RattleTrees.Tree use Node, op, ◌⊕◌
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev depth_of : Thread → ℕ
+depth_of (at_node _ callers) = length callers
+
+abbrev pub task_depth : Option Task → ℕ
+task_depth (some (active _ callers)) = suc (length callers)
+task_depth (some (in_a_write _ _ callers)) = suc (length callers)
+task_depth _ = 0
+
+as_many_callers : (callers : List Suspended) → length (callers_of callers) ≡ suc (length callers)
+as_many_callers [] = refl
+as_many_callers (_ ∷ rest) = let others = as_many_callers rest in grind only others
+
+as_deep : (found : Option Task) (thread : Thread)
+    → bind found (λ t. some (thread_of t)) ≡ some thread
+    → depth_of thread ≡ task_depth found
+as_deep none _ e = absurd cc
+as_deep (some (unstarted _)) _ e = ap depth_of (sym (some-injective _ _ e))
+as_deep (some (active _ callers)) _ e =
+    ap depth_of (sym (some-injective _ _ e)) ∙ as_many_callers callers
+as_deep (some (in_a_write _ _ callers)) _ e =
+    ap depth_of (sym (some-injective _ _ e)) ∙ as_many_callers callers
+
+abbrev pub Calling : Type 0
+Calling = Invocation × Suspended × List Suspended
+
+abbrev pub call_in : List Suspended → Node (Op ⊕ Call) Value Activation → Option Calling
+call_in callers (op (inr i) next) = some (i, next, callers)
+call_in _ _ = none
+
+abbrev pub next_call : Task → Option Calling
+next_call (active a callers) = bind (node_at a) (call_in callers)
+next_call _ = none
+
+abbrev calling : Calling → Thread
+calling c = at_node (op (inr c.0) λ v. tree_at (c.1 v)) (callers_of c.2)
+
+is_calling : (task : Task) → IfSome (λ c. thread_of task ≡ calling c) (next_call task)
+is_calling (unstarted _) = tt
+is_calling (in_a_write _ _ _) = tt
+is_calling (active a callers) =
+    binding (λ c. thread_of (active a callers) ≡ calling c) (node_at a) (call_in callers)
+      λ n found. at_call n (
+        subst (IfSome (IsRoot (tree_at a))) found
+          (next_is_root a.context a.function 100 a.script a.frames))
+  where
+    at_call : (n : Node (Op ⊕ Call) Value Activation)
+        → IsRoot (tree_at a) n
+        → IfSome (λ c. thread_of (active a callers) ≡ calling c) (call_in callers n)
+    at_call (op (inr i) next) is = ap (λ r. at_node r (callers_of callers)) (sym is)
+    at_call _ _ = tt
+
+can_go_on : (asleep blocked over : Bool)
+    → asleep ≡ false
+    → over ≡ false
+    → not (cond asleep blocked over) ≡ true
+can_go_on _ _ _ awake busy = grind_qf only (awake, busy)
+
+mod _ (program : Program) (main : Invocation) (count : ℕ) (caller : ThreadId) (i : Invocation)
+    (depth : ℕ) (before after : List ThreadId) (starter : ThreadId) (others : List ThreadId) where
+  abbrev pub lead_in : List ThreadId
+  lead_in = before ++ caller ∷ after
+
+  abbrev pub top : Moment
+  top = moment_after program count lead_in (first_moment program main)
+
+  abbrev pub at_the_call : Moment
+  at_the_call = moment_after program count before (first_moment program main)
+
+  abbrev pub next_tails : (ThreadId → Locals) → ThreadId → Locals
+  next_tails tails = tails_of (moment_after program count (starter ∷ others) (like top tails))
+
+  abbrev pub is_deep : Moment → Bool
+  is_deep now = ltb (suc depth) (task_depth (get_elem? now.tasks caller))
+
+  abbrev pub stays_deep : List ThreadId → Moment → Bool
+  stays_deep [] _ = true
+  stays_deep (me ∷ rest) now = elim (tick program count me now) [
+    | some later ↦ is_deep later && stays_deep rest later
+    | none ↦ false
+  ]
+
+  abbrev pub what_it_calls : Option Calling → Option (Invocation × ℕ)
+  what_it_calls found = bind found λ c. some (c.0, length c.2)
+
+  -- After `before` the thread `caller` makes the call i, under `depth` other calls. Every equation
+  -- is `refl`.
+  pub record Stuck : Type 0 where
+    pub loads : loaded program ≡ done (memory_with (first_contents program))
+    pub reaches : ticks program count before (first_moment program main) ≡ some at_the_call
+    pub calls :
+        what_it_calls (bind (get_elem? at_the_call.tasks caller) next_call) ≡ some (i, depth)
+    pub awake : at_the_call.sleepers ≡ []
+    pub arrives :
+        ticks program count lead_in (first_moment program main) ≡ some (like top (tails_of top))
+    pub repeats : (tails : ThreadId → Locals)
+        → ticks program count (starter ∷ others) (like top tails)
+          ≡ some (like top (next_tails tails))
+    pub enters : stays_deep (caller ∷ after) at_the_call ≡ true
+    pub stays : (tails : ThreadId → Locals) → stays_deep (starter ∷ others) (like top tails) ≡ true
+    pub is_fair : all_take_turns (starter ∷ others) count ≡ true
+
+  mod _ (it : Stuck) (outside : Outside) (ordinary : IsOrdinary program outside) where
+    abbrev holds : Holds (word_in (first_contents program)) []
+    holds = record {
+      contents = first_contents program;
+      history = empty_history;
+      latest = record {
+        access = 0;
+        bytes = word_in (first_contents program);
+        view = λ _. false;
+        is_update = false;
+      };
+      older = [];
+      trace = [];
+      harmless = λ _ _ _. refl;
+      messages = refl;
+      bytes = refl;
+    }
+
+    abbrev Position : Type 0
+    Position =
+        RattleContractsTests.Support.Endless.Stage program outside ordinary count (like top)
+          next_tails starter others it.repeats
+
+    abbrev first : Position
+    first =
+        stage_at program outside ordinary count (like top) next_tails starter others it.repeats
+          lead_in (first_moment program main) holds (tails_of top) it.arrives
+
+    abbrev position : (time : ℕ) → Position
+    position =
+        stage program outside ordinary count (like top) next_tails starter others it.repeats first
+
+    abbrev run : Run program
+    run = as_run (
+        endless program outside ordinary count (like top) next_tails starter others it.repeats
+          first)
+
+    abbrev schedule_at : ℕ → List ThreadId
+    schedule_at k = (position k).me ∷ (position k).rest
+
+    abbrev refilled : List ThreadId → List ThreadId
+    refilled rest =
+        let next =
+          refill program outside ordinary count (like top) next_tails starter others it.repeats
+            rest in
+        next.0 ∷ next.1
+
+    ticked :
+        (k : ℕ) → tick program count (position k).me (position k).now ≡ some (position (suc k)).now
+    ticked k =
+        (taken program outside ordinary count (like top) next_tails starter others it.repeats
+          (position k)).3
+
+    not_refilled :
+        (early : List ThreadId) → refilled (early ++ caller ∷ after) ≡ early ++ caller ∷ after
+    not_refilled [] = refl
+    not_refilled (_ ∷ _) = refl
+
+    abbrev tail_of : List ThreadId → List ThreadId
+    tail_of [] = []
+    tail_of (_ ∷ rest) = rest
+
+    abbrev head_of : List ThreadId → ThreadId
+    head_of [] = 0
+    head_of (me ∷ _) = me
+
+    gets_there : (early : List ThreadId) (k : ℕ)
+        → schedule_at k ≡ early ++ caller ∷ after
+        → (j : ℕ) × (schedule_at j ≡ caller ∷ after)
+          × (ticks program count early (position k).now ≡ some (position j).now)
+    gets_there [] k e = (k, e, refl)
+    gets_there (me ∷ early) k e =
+        let (j, left, went) =
+          gets_there early (suc k) (ap refilled (ap tail_of e) ∙ not_refilled early) in
+        (j, left,
+          ap (λ found. bind found (ticks program count early))
+              (ap (λ t. tick program count t (position k).now) (sym (ap head_of e)) ∙ ticked k)
+            ∙ went)
+
+    abbrev Deep : ℕ → Type 0
+    Deep k = stays_deep (schedule_at k) (position k).now ≡ true
+
+    still_deep : (rest : List ThreadId) (now : Moment) (goal : ThreadId → Locals)
+        → ticks program count rest now ≡ some (like top goal)
+        → stays_deep rest now ≡ true
+        → stays_deep (refilled rest) now ≡ true
+    still_deep [] now goal e _ =
+        subst (λ it. stays_deep (starter ∷ others) it ≡ true) (sym (some-injective _ _ e))
+          (it.stays goal)
+    still_deep (_ ∷ _) _ _ _ h = h
+
+    both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+    both true true _ = (refl, refl)
+    both true false h = absurd cc
+    both false _ h = absurd cc
+
+    deeper : (k : ℕ) → Deep k → (is_deep (position (suc k)).now ≡ true) × Deep (suc k)
+    deeper k h =
+        let later = (position (suc k)).now in
+        let parts = both (is_deep later) (stays_deep (position k).rest later) (
+          ap
+            (λ (found : Option Moment). elim found as (λ _. Bool) [
+              | some m ↦ is_deep m && stays_deep (position k).rest m
+              | none ↦ false
+            ])
+            (sym (ticked k))
+          ∙ h) in
+        (parts.0,
+          still_deep (position k).rest later (position k).goal
+            (taken program outside ordinary count (like top) next_tails starter others it.repeats
+              (position k)).1
+            parts.1)
+
+    deep_from : (since : ℕ) → Deep since → (k : ℕ) → since ≤ k → Deep k
+    deep_from since h zero early = subst Deep {x = since} {y = 0} omega h
+    deep_from since h (suc k) early = elim (native.Decide.ℕ_discrete since (suc k)) [
+      | yes e ↦ subst Deep e h
+      | no differ ↦ (deeper k (deep_from since h k omega)).1
+    ]
+
+    the_call : (found : Option Task) (c : Option Calling)
+        → bind found next_call ≡ c
+        → what_it_calls c ≡ some (i, depth)
+        → (next : Suspended) × (callers : List Suspended) × (length callers ≡ depth)
+          × (bind found (λ t. some (thread_of t)) ≡ some (calling (i, next, callers)))
+    the_call _ none _ e = absurd cc
+    the_call none (some _) e _ = absurd cc
+    the_call (some task) (some c) e is =
+        let parts = some-injective _ _ is in
+        (c.1, c.2, λ k. (parts k).1,
+          ap some (subst (IfSome λ x. thread_of task ≡ calling x) e (is_calling task)) ∙ λ k.
+            some (calling ((parts k).0, c.1, c.2)))
+
+    pub never_returns :
+        ¬ (CallReturns program outside i (first_state main (memory_with (first_contents program))))
+    never_returns returns =
+        let (since, left, went) = gets_there before 0 (not_refilled before) in
+        let now = (position since).now in
+        let here : at_the_call ≡ now = some-injective _ _ (sym it.reaches ∙ went) in
+        let is_caller : (position since).me ≡ caller = ap head_of left in
+        let step =
+          taken program outside ordinary count (like top) next_tails starter others it.repeats
+            (position since) in
+        let facts = step.2.3 (position since).holds in
+        let thread = step.2.1 in
+        let w = only_sleepers now.sleepers in
+        let me = (position since).me in
+        let awake : is_asleep w me ≡ false =
+          ap (λ sleepers. is_asleep (only_sleepers sleepers) me)
+            (ap (λ (m : Moment). m.sleepers) (sym here) ∙ it.awake) in
+        let (next, callers, deep, found) = the_call (get_elem? now.tasks caller) _ refl (
+          ap (λ (m : Moment). what_it_calls (bind (get_elem? m.tasks caller) next_call)) (sym here)
+          ∙ it.calls) in
+        let is_thread : thread ≡ calling (i, next, callers) = some-injective _ _ (
+          sym step.2.2
+          ∙ ap (get_elem? (threads_of now)) is_caller
+          ∙ map-get now.tasks caller
+          ∙ found) in
+        let entered : Deep since =
+          ap (λ schedule. stays_deep schedule now) left
+          ∙ ap (stays_deep (caller ∷ after)) (sym here)
+          ∙ it.enters in
+        let fair =
+          goes_on program outside ordinary count (like top) next_tails starter others it.repeats
+            first it.is_fair in
+        let below = callers_of callers in
+        let back = λ (v : Value). tree_at (next v) in
+        subst
+          (λ (r : Run program).
+            (mover (r.step since) ≡ some (caller, at_node (op (inr i) back) below)
+              → ¬ (StaysInside r caller since back below))
+            → ⊥)
+          fair.1
+          (λ h.
+            h
+              (facts.2 (
+                  can_go_on (is_asleep w me) (is_blocked w me)
+                    (may_hang outside thread || has_ended me thread) awake (facts.5 awake))
+                ∙ λ k. some (is_caller k, is_thread k))
+              λ k v late found.
+                too_shallow since entered callers deep k late _
+                  (sym (map-get (position k).now.tasks caller) ∙ found) refl)
+          (returns fair.0 caller since back below)
+      where
+        too_shallow : (since : ℕ)
+            → Deep since
+            → (callers : List Suspended) → length callers ≡ depth
+            → (k : ℕ) → since < k
+            → (thread : Thread)
+            → bind (get_elem? (position k).now.tasks caller) (λ t. some (thread_of t)) ≡ some thread
+            → ¬ (depth_of thread ≡ length (callers_of callers))
+        too_shallow since entered callers deep zero late _ _ _ = omega
+        too_shallow since entered callers deep (suc k) late thread found shallow =
+            let is = (deeper k (deep_from since entered k omega)).0 in
+            let a = as_deep _ thread found in
+            let b = as_many_callers callers in
+            let less : suc depth < task_depth (get_elem? (position (suc k)).now.tasks caller) =
+              grind only is in
+            omega

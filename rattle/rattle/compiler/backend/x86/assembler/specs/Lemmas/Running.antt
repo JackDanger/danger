@@ -1,0 +1,472 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Running code under `Reaches`, an instruction at a time.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Is, JumpsFar, Label, LoadsFar, Placement, RefersTo, RefersToAddress, from_far, from_near,
+    label_address
+from Rattle.assembler.specs.Follows use AllPass, Allows, core_of
+from Rattle.assembler.specs.Instructions use
+    Call, Condition, Instruction, Jump, JumpIf, LoadAddress, R10, R11, R12, R13, R14, R15, R8, R9,
+    Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, RelativeOp, Rsi, Rsp, Xmm
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked, displace, rotate_right
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, Flags, MayGive, access_of, destination, execute, is_known, push,
+    register_number, set_register, test
+pub from Rattle.assembler.specs.Running use
+    Abi, AfterReserves, AreWords, From, Goal, IsValidWorld, Runner, World, already, may_read,
+    past_choice, past_frame, past_table, processor_of, rights_of, state_of, the_processor
+from Rattle.object.types use symbol-Symbol as Symbol
+from RattleDenotation.Operations use Builtin, for_frame, for_tables, on_memory
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use
+    HasFaulted, IsLocal, IsOverflowing, IsPanicking, at_builtin, is_writable, perform_local,
+    resumed, touched_after
+from RattleFunction.Processor use overflow, panic, program_in
+from RattleFunction.Simulation use
+    Reaches, State, aborts, assumes, by_instruction, by_memory, by_step, faults, panics
+from RattleInstances.Thread use ThreadStep, chooses, reserves
+from RattleLanguage.Bytes use range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use AbortKind, stack_overflow, table_overflow, user_abort
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Result use done, impossible
+from RattleTrees.Node use ω
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {runner : Runner linked} where
+  abbrev pub after_an_instruction : Goal runner → Goal runner
+  after_an_instruction goal = record goal { instructions = suc goal.instructions }
+
+  abbrev pub after_a_step : Goal runner → Goal runner
+  after_a_step goal = record goal { steps = suc goal.steps }
+
+  -- The world after MIR's next step.
+  abbrev pub moved : World runner → Thread → Memory → World runner
+  moved w thread memory = record w {
+    thread = thread;
+    memory = memory;
+    frames = frames_after w.thread w.frames;
+  }
+
+abbrev pub world_of :
+    {linked : Linked} (runner : Runner linked) → State (the_processor runner) → World runner
+world_of _ now = record {
+  thread = now.thread;
+  memory = now.memory;
+  frames = now.frames;
+  touched = now.touched;
+  tables = now.tables;
+}
+
+mod _ {linked : Linked} {runner : Runner linked} where
+  pub from_state : (goal : Goal runner) (now : State (the_processor runner))
+      → (goal.steps ≤ now.steps) × (goal.instructions ≤ now.instructions)
+      → From goal
+          (world_of runner now)
+          (runner.chip.program_counter now.cpu.registers)
+          (core_of runner.chip now.cpu)
+      → Reaches (the_processor runner) runner.setting goal.Holds now
+  from_state goal now counts rest =
+      rest.reaches now.cpu.registers now.steps now.instructions
+        (record {
+          is_at = refl;
+          register = refl;
+          xmm = refl;
+          wide = refl;
+          flags = runner.follows.has_unknown_flags _;
+        })
+        counts
+
+mod _ {linked : Linked} {runner : Runner linked} {goal : Goal runner} {w : World runner} {pc : ℕ}
+    {s : Core} where
+  pub forget_instruction : From goal w pc s → From (after_an_instruction goal) w pc s
+  forget_instruction rest = record {
+    reaches = λ registers steps count shows counts.
+        rest.reaches registers steps count shows (omega only counts);
+  }
+
+  pub forget_step : From goal w pc s → From (after_a_step goal) w pc s
+  forget_step rest = record {
+    reaches = λ registers steps count shows counts.
+        rest.reaches registers steps count shows (omega only counts);
+  }
+
+  pub assume_valid : (IsValidWorld w s.bytes → From goal w pc s) → From goal w pc s
+  assume_valid rest = record {
+    reaches = λ registers steps count shows counts. assumes λ valid.
+        (rest (record {
+          well_formed = valid.0;
+          is_reachable = valid.1;
+          holds_tables = valid.2;
+        })).reaches
+          registers steps count shows counts;
+  }
+
+  pub assume_words : (AreWords s → From goal w pc s) → From goal w pc s
+  assume_words rest = record {
+    reaches = λ registers steps count shows counts.
+        (rest (record {
+          register = λ r.
+              subst (λ (all : Register → ℕ). all r < 2 ^ 64) shows.register
+                (runner.follows.are_words registers r);
+          xmm = λ x.
+              subst (λ (all : Xmm → ℕ). all x < 2 ^ 64) shows.xmm
+                (runner.follows.are_halves registers x);
+        })).reaches
+          registers steps count shows counts;
+  }
+
+  pub same_address : {other : ℕ} → other ≡ pc → From goal w other s → From goal w pc s
+  same_address same rest = subst (λ address. From goal w address s) same rest
+
+  pub same_core : {t : Core} → t ≡ s → From goal w pc t → From goal w pc s
+  same_core same rest = subst (From goal w pc) same rest
+
+  pub forget_flags : From goal w pc (record s { flags = Flags.unknown_flags }) → From goal w pc s
+  forget_flags rest = record {
+    reaches = λ registers steps count shows. rest.reaches registers steps count (record {
+      is_at = shows.is_at;
+      register = shows.register;
+      xmm = shows.xmm;
+      wide = shows.wide;
+      flags = runner.follows.has_unknown_flags registers;
+    });
+  }
+
+  -- ## MIR's moves
+
+  pub has_faulted : HasFaulted w.thread → From goal w pc s
+  has_faulted it = record { reaches = λ _ _ _ _ _. faults it }
+
+  pub has_aborted :
+      runner.setting.image.entry overflow ≡ some pc
+      → IsOverflowing w.thread
+        ⊎ (runs_out w.thread ≡ some stack_overflow)
+        ⊎ (runs_out w.thread ≡ some table_overflow)
+      → From goal w pc s
+  has_aborted is_at reason = record {
+    reaches = λ _ _ _ shows _. aborts (is_at ∙ ap some (sym shows.is_at)) reason;
+  }
+
+  pub has_trapped : (kind : AbortKind) {next : ⊥ → Computation} {callers : List Caller}
+      → w.thread ≡ at_builtin (Builtin.abort kind) next callers
+      → runner.setting.image.entry (elim kind [ user_abort ↦ panic | _ ↦ overflow ]) ≡ some pc
+      → From goal w pc s
+  has_trapped user_abort is_there is_at = record {
+    reaches = λ _ _ _ shows _.
+        panics (is_at ∙ ap some (sym shows.is_at)) (subst⁻¹ IsPanicking is_there tt);
+  }
+  has_trapped _ is_there is_at = has_aborted is_at (inl (subst⁻¹ IsOverflowing is_there tt))
+
+  pub take_step : (thread : Thread)
+      → ThreadStep (program_in runner.setting) w.thread thread
+      → From (after_a_step goal) (moved w thread w.memory) pc s
+      → From goal w pc s
+  take_step thread moves rest = record {
+    reaches = λ registers steps count shows counts.
+        by_step moves (rest.reaches registers (suc steps) count shows (omega only counts));
+  }
+
+  pub use_memory : (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller)
+      → w.thread ≡ at_builtin (on_memory o) next callers
+      → (choice : MemoryChoice o) → IsLocal runner.setting w.memory o choice
+      → ((skipped : ℕ) → ¬ (perform_local w.memory o choice skipped ≡ impossible))
+      → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
+          → perform_local w.memory o choice skipped ≡ done (answer, memory)
+          → From goal
+              (record (moved w (resumed (next answer) callers) memory) {
+                touched = touched_after (plain_access o answer) w.touched;
+              })
+              pc s)
+      → From goal w pc s
+  use_memory o next callers is_at choice is_local is_possible rest = record {
+    reaches = λ registers steps count shows counts.
+        by_memory is_at choice is_local is_possible λ skipped answer memory gives.
+          (rest skipped answer memory gives).reaches registers (suc steps) count shows
+            (omega only counts);
+  }
+
+mod _ {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) (pc : ℕ)
+    (s : Core) (Holds : Thread → Type 0)
+    (rest : (thread : Thread) → Holds thread → From goal (record w { thread = thread }) pc s) where
+  pub pass_reserves :
+      {thread : Thread} → AfterReserves Holds thread → From goal (record w { thread = thread }) pc s
+  pass_reserves {thread} (already holds) = rest thread holds
+  pass_reserves (past_frame next callers later) =
+      take_step _ (reserves for_frame next callers) (forget_step (pass_reserves later))
+  pass_reserves (past_table next callers later) =
+      take_step _ (reserves for_tables next callers) (forget_step (pass_reserves later))
+  pass_reserves (past_choice next callers later) =
+      take_step _ (chooses ω next callers 0) (forget_step (pass_reserves later))
+
+-- ## Instructions
+
+mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : World runner}
+    {from to : ℕ} {s : Core} where
+  pub run_counted : {i : Instruction}
+      → Is i at from to
+      → CanExecute i to s
+      → Allows (rights_of w) (access_of i s)
+      → ((result : ℕ)
+          → MayGive i s result
+          → From (after_an_instruction goal) w (destination i to s) (execute i to result s))
+      → From goal w from s
+  run_counted {i} code can_execute is_allowed rest = record {
+    reaches = λ registers steps count shows counts. assumes λ valid.
+        let (may_run, goes) =
+          runner.follows.executes runner.setting.image at (rights_of w) i from to registers s
+            runner.has_code code shows valid.0.has_bytes
+            (λ address n found.
+              subst (λ it. it < 256) (valid.0.has_image address n found)
+                (valid.0.has_bytes address))
+            can_execute is_allowed tt in
+        by_instruction may_run λ cpu went.
+          let (result, may_give, now_shows, has_bytes) = goes cpu went in
+          subst⁻¹
+            (λ bytes.
+              Reaches (the_processor runner) runner.setting goal.Holds
+                (state_of w cpu.registers bytes steps (suc count)))
+            has_bytes
+            ((rest result may_give).reaches cpu.registers steps (suc count) now_shows
+              (omega only counts));
+  }
+
+  pub run_any : {i : Instruction}
+      → Is i at from to
+      → CanExecute i to s
+      → Allows (rights_of w) (access_of i s)
+      → ((result : ℕ)
+          → MayGive i s result
+          → From goal w (destination i to s) (execute i to result s))
+      → From goal w from s
+  run_any code can_execute is_allowed rest =
+      run_counted code can_execute is_allowed
+        λ result may_give. forget_instruction (rest result may_give)
+
+  -- For an instruction that has only one result. The equation holds by `refl`.
+  pub run : {i : Instruction}
+      → Is i at from to
+      → CanExecute i to s
+      → Allows (rights_of w) (access_of i s)
+      → ◌≡◌ {A = ℕ → Core} (λ result. execute i to result s) (λ _. execute i to 0 s)
+      → From goal w (destination i to s) (execute i to 0 s)
+      → From goal w from s
+  run {i} code can_execute is_allowed is_fixed rest =
+      run_any code can_execute is_allowed λ result _.
+        subst⁻¹ (λ (f : ℕ → Core). From goal w (destination i to s) (f result)) is_fixed rest
+
+  pub run_jump : {target : ℕ}
+      → RefersTo Jump target at from to
+      → IsUserAddress target
+      → From (after_an_instruction goal) w target s
+      → From goal w from s
+  run_jump (offset, code, lands) is_low rest =
+      run_counted code (subst⁻¹ IsUserAddress lands is_low) tt λ _ _. same_address (sym lands) rest
+
+  pub run_branch : {c : Condition} {target : ℕ}
+      → RefersTo (JumpIf c) target at from to
+      → IsUserAddress target
+      → is_known c s.flags ≡ true
+      → (test c s.flags ≡ true → From goal w target s)
+      → (test c s.flags ≡ false → From goal w to s)
+      → From goal w from s
+  run_branch {c} {target} (offset, code, lands) is_low known taken not_taken =
+      run code (subst⁻¹ IsUserAddress lands is_low, known) tt refl
+        ((elim (test c s.flags)
+            as (λ b. test c s.flags ≡ b → From goal w (cond b (displace to offset) to) s) [
+              | true ↦ λ holds. same_address (sym lands) (taken holds)
+              | false ↦ not_taken
+            ])
+          refl)
+
+pub label_is_low : (at : Placement) (label : Label) → IsUserAddress (label_address at label)
+label_is_low at label = omega only (at.has_label label, at.image.in_user_space)
+
+pub symbol_is_low : (linked : Linked) (symbol : Symbol) → IsUserAddress (linked.address symbol)
+symbol_is_low linked symbol = omega only (linked.has_symbol symbol, linked.in_user_space)
+
+pub end_is_low :
+    {i : Instruction} {at : Placement} {from to : ℕ} → Is i at from to → IsUserAddress to
+end_is_low code = subst⁻¹ IsUserAddress code.ends code.has_text.in_user_space
+
+-- ## Registers
+
+abbrev numbered : ℕ → Register
+numbered n =
+    get_or [ Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15 ] n Rax
+
+round_trip : (r : Register) → numbered (register_number r) ≡ r
+round_trip Rax = refl
+round_trip _ = refl
+
+pub register_number-injective :
+    (a b : Register) → eqb (register_number a) (register_number b) ≡ true → a ≡ b
+register_number-injective a b same =
+    sym (round_trip a) ∙ ap numbered (grind_qf only same) ∙ round_trip b
+
+pub set_register-same :
+    (r : Register) (word : ℕ) (s : Core) → (set_register r word s).register r ≡ word
+set_register-same r word s = grind_qf
+
+pub set_register-twice :
+    (r : Register) (a b : ℕ) (s : Core) → set_register r b (set_register r a s) ≡ set_register r b s
+set_register-twice r a b s = ap (λ all. record s { register = all }) (fun_ext λ other. grind_qf)
+
+pub set_register-own : (r : Register) (s : Core) → set_register r (s.register r) s ≡ s
+set_register-own r s =
+    ap (λ all. record s { register = all })
+      (fun_ext λ other.
+        (elim (eqb (register_number other) (register_number r))
+            as (λ b.
+              eqb (register_number other) (register_number r) ≡ b
+              → cond b (s.register r) (s.register other) ≡ s.register other) [
+                | true ↦ λ same. ap s.register (sym (register_number-injective other r same))
+                | false ↦ λ _. refl
+              ])
+          refl)
+
+-- ## Symbols
+
+abbrev pub update_register : Register → (ℕ → ℕ) → Core → Core
+update_register r f s = set_register r (f (s.register r)) s
+
+update_after_set : (r : Register) (f : ℕ → ℕ) (word : ℕ) (s : Core)
+    → update_register r f (set_register r word s) ≡ set_register r (f word) s
+update_after_set r f word s =
+    ap (λ it. set_register r (f it) (set_register r word s)) (set_register-same r word s)
+    ∙ set_register-twice r word (f word) s
+
+-- What the four instructions do together.
+pub loads_target :
+    {r : Register} {target : ℕ} {at : Placement} {from to : ℕ} (far : LoadsFar r target at from to)
+    (s : Core)
+    → set_register r target s
+      ≡ update_register r
+          (λ it. rotate_right it 33)
+          (update_register r
+            (λ it. displace it far.high)
+            (update_register r
+              (λ it. rotate_right it 31)
+              (set_register r (displace far.code.middle far.low) s)))
+loads_target {r} far s =
+    let turn = λ (it : ℕ). rotate_right it 31 in
+    let add = λ (it : ℕ). displace it far.high in
+    let turn_back = λ (it : ℕ). rotate_right it 33 in
+    let nearby = displace far.code.middle far.low in
+    sym (
+      ap (λ t. update_register r turn_back (update_register r add t))
+        (update_after_set r turn nearby s)
+      ∙ ap (update_register r turn_back) (update_after_set r add (turn nearby) s)
+      ∙ update_after_set r turn_back (add (turn nearby)) s
+      ∙ ap (λ word. set_register r word s) far.lands)
+
+pub ends_low : (op : RelativeOp) {target : ℕ} {at : Placement} {from to : ℕ}
+    → RefersToAddress op target at from to
+    → IsUserAddress to
+ends_low _ (from_near near) = end_is_low near.1
+ends_low (LoadAddress _) (from_far far) = far.is_low
+ends_low _ (from_far far) = end_is_low far.leaves.1
+
+pub starts_low : {r : Register} {target : ℕ} {at : Placement} {from to : ℕ}
+    → LoadsFar r target at from to
+    → IsUserAddress from
+starts_low far = omega only far.code.first.has_text.in_user_space
+
+pub pushes_first : (back word : ℕ) (s : Core)
+    → push back (set_register Rax word s) ≡ set_register Rax word (push back s)
+pushes_first back word s =
+    ap (λ all. record (push back s) { register = all }) (fun_ext λ other. grind_qf)
+
+pub call_ends_low : {target : ℕ} {at : Placement} {from to : ℕ}
+    → RefersToAddress Call target at from to
+    → IsUserAddress to
+call_ends_low = ends_low Call
+
+mod _ {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : World runner}
+    {target : ℕ} where
+  run_load_far : {r : Register} {from to : ℕ} {s : Core}
+      → LoadsFar r target at from to
+      → From goal w to (set_register r target s)
+      → From goal w from s
+  run_load_far {s} far rest = run far.code.first tt tt refl (
+      run far.code.rest.first tt tt refl (
+        run far.code.rest.rest.first tt tt refl
+          (run far.code.rest.rest.rest tt tt refl (same_core (loads_target far s) rest))))
+
+  run_jump_far : {from to : ℕ} {s : Core}
+      → JumpsFar target at from to
+      → IsUserAddress target
+      → From (after_an_instruction goal) w target (set_register Rax target s)
+      → From goal w from s
+  run_jump_far far is_low rest = run_load_far far.first (run_counted far.rest is_low tt λ _ _. rest)
+
+  mod _ {from to : ℕ} {s : Core} where
+    pub run_load_address : {r : Register}
+        → RefersToAddress (LoadAddress r) target at from to
+        → From goal w to (set_register r target s)
+        → From goal w from s
+    run_load_address {r} (from_near (offset, code, lands)) rest =
+        run code tt tt refl (subst⁻¹ (λ word. From goal w to (set_register r word s)) lands rest)
+    run_load_address (from_far far) rest =
+        let load = far.comes_back.first in
+        run_jump far.leaves (starts_low load) (
+          forget_instruction
+            (run_load_far load (run_jump far.comes_back.rest far.is_low (forget_instruction rest))))
+
+    pub run_jump_out :
+        RefersToAddress Jump target at from to
+        → IsUserAddress target
+        → ((junk : ℕ) → From (after_an_instruction goal) w target (set_register Rax junk s))
+        → From goal w from s
+    run_jump_out (from_near near) is_low rest =
+        run_jump near is_low (same_core (set_register-own Rax s) (rest _))
+    run_jump_out (from_far far) is_low rest =
+        run_jump far.leaves (starts_low far.goes_on.first)
+          (forget_instruction (run_jump_far far.goes_on is_low (rest target)))
+
+    pub run_branch_out : {c : Condition}
+        → RefersToAddress (JumpIf c) target at from to
+        → IsUserAddress target
+        → is_known c s.flags ≡ true
+        → (test c s.flags ≡ true → (junk : ℕ) → From goal w target (set_register Rax junk s))
+        → (test c s.flags ≡ false → From goal w to s)
+        → From goal w from s
+    run_branch_out (from_near near) is_low known taken not_taken =
+        run_branch near is_low known (λ holds. same_core (set_register-own Rax s) (taken holds _))
+          not_taken
+    run_branch_out (from_far far) is_low known taken not_taken =
+        run_branch far.leaves (starts_low far.goes_on.first) known
+          (λ holds. run_jump_far far.goes_on is_low (forget_instruction (taken holds target)))
+          not_taken
+
+    pub run_call :
+        RefersToAddress Call target at from to
+        → IsUserAddress target
+        → 8 ≤ s.register Rsp
+        → AllPass (is_writable runner.setting w.memory w.touched) (range (s.register Rsp - 8) 8)
+        → ((junk : ℕ)
+            → From (after_an_instruction goal) w target (push to (set_register Rax junk s)))
+        → From goal w from s
+    run_call (from_near (offset, code, lands)) is_low has_room is_allowed rest =
+        run_counted code (subst⁻¹ IsUserAddress lands is_low, has_room) is_allowed
+          λ _ _.
+            same_address (sym lands) (same_core (ap (push to) (set_register-own Rax s)) (rest _))
+    run_call (from_far far) is_low has_room is_allowed rest =
+        let (_, code, lands) = far.leaves in
+        run_counted code (subst⁻¹ IsUserAddress lands (starts_low far.goes_on.first), has_room)
+          is_allowed
+          λ _ _. same_address (sym lands) (
+            forget_instruction (
+              run_jump_far far.goes_on is_low (same_core (pushes_first to target s) (rest target))))

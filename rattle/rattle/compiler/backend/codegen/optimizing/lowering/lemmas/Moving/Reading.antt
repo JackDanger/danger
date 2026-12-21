@@ -1,0 +1,360 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps by which a word is gathered from pieces, memory or parts.
+
+from Prim.Native.Nat use bit_or, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Run
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Addr, BinOp, Operand as Word
+from Rattle.o3_rules.specs.Lemmas.Values.Bytes use
+    byte_beyond, byte_of_load, byte_of_low, byte_of_two, bytes_grow, fits_word
+from Rattle.o3_tracking.specs.Homes use Piece, piece_byte
+from Rattle.to_mid.specs.Internal.Gathering use
+    AreSeparate, HasBytes, IsGathered, of_pieces, shifted_by, so_far
+from Rattle.to_mid.specs.Internal.Moves use AreOrdered, CanRead, IsLongOf, IsWordOf, Part, piece_of
+from Rattle.to_mid.specs.Internal.Temporaries use World, address_at, can_load
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Lemmas.Moving.Bytes use is_joined, shifts_left, shifts_right
+from Rattle.to_mid.specs.Lemmas.Moving.Values use
+    all_pieces, byte_of_more, byte_of_slice, covers, none_yet, or_else, sliced
+from Rattle.to_mid.types use value-Piece as Row, value-Source as Source, value-Value as Value
+from Rattle.wide_run.specs.Run use AreBytes, Bytes, perm_of
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use word_bytes-shift
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLemmas.Memory use can_read, load_bytes
+from RattleLemmas.Proofs.Memory use allowed_of_each, load_bytes-lt
+from native.Bool use ltb
+from native.List use get_elem?, take
+from native.Nat use div-le_self, div-lt_iff_lt-mul, mod-eq_of_lt, mod-lt, pow-add
+from std.Bool use false, true
+from std.List use List, map
+from std.Logic use inl
+from std.Option use Option, Option as prelude-Option, none, some, some as Some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Shifts by whole bytes
+
+power_is_positive : (count : ℕ) → 0 < 256 ^ count
+power_is_positive count = omega only (bytes_grow 0 count omega)
+
+pub shifted_right : (word count : ℕ)
+    → word < 2 ^ 64
+    → count < 8
+    → shifted_by BinOp.Shr word count ≡ word / 256 ^ count
+shifted_right _ zero _ _ = omega
+shifted_right word (suc count) fits small = grind_qf only (shifts_right word (suc count) fits small)
+
+pub shifted_left : (word count offset : ℕ)
+    → word < 256 ^ count
+    → 0 < count
+    → offset + count ≤ 8
+    → shifted_by BinOp.Shl word offset ≡ word * 256 ^ offset
+shifted_left _ _ zero _ _ _ = omega
+shifted_left word count (suc offset) fits some_bytes inside =
+    grind_qf only (shifts_left word count (suc offset) fits inside omega)
+
+pub shift_fits : (word count : ℕ) → word < 2 ^ 64 → word / 256 ^ count < 2 ^ 64
+shift_fits word count fits = omega only (fits, div-le_self word (256 ^ count))
+
+pub rest_is_low : (word skipped count : ℕ)
+    → word < 256 ^ (skipped + count)
+    → word / 256 ^ skipped ≡ word / 256 ^ skipped % 256 ^ count
+rest_is_low word skipped count fits = sym (mod-eq_of_lt (
+      (div-lt_iff_lt-mul (power_is_positive skipped)).1
+        (omega only (fits, pow-add 256 skipped count))))
+
+pub truncates : (width : Width) (word : ℕ)
+    → word < 2 ^ 64
+    → Words.truncate width word ≡ word % 256 ^ Words.bytes_in width
+truncates Width.W8 word fits = omega
+truncates _ word fits = omega
+
+pub has_width : (width : Width) → 0 < Words.bytes_in width
+has_width Width.W8 = omega
+has_width _ = omega
+
+pub part_fits : (word count : ℕ) → word % 256 ^ count < 256 ^ count
+part_fits word count = mod-lt word (power_is_positive count)
+
+part_byte : (word skipped count i : ℕ)
+    → i < count
+    → word_bytes (word / 256 ^ skipped % 256 ^ count) i ≡ word_bytes word (skipped + i)
+part_byte word skipped count i inside =
+    byte_of_low count _ i inside ∙ word_bytes-shift word skipped i
+
+-- ## Constants
+
+pub bits_read : (world : World) (regs : Regs) (bits start size : ℕ)
+    → IsWordOf world regs
+        (record { source = Source.Bits bits; start = start; size = size })
+        (bits / 256 ^ start % 256 ^ size)
+bits_read _ _ bits start size = record {
+  is_clean = part_fits _ size;
+  matches = record {
+    each = λ i n inside found. part_byte bits start size i inside ∙ some-injective _ n found;
+  };
+}
+
+pub bits_beyond : (world : World) (regs : Regs) (bits start size : ℕ)
+    → bits < 2 ^ 64
+    → 8 ≤ start
+    → IsWordOf world regs (record { source = Source.Bits bits; start = start; size = size }) 0
+bits_beyond _ _ bits start size small beyond = record {
+  is_clean = power_is_positive size;
+  matches = record {
+    each = λ i n _ found.
+        byte_beyond 0 0 i omega omega
+        ∙ sym (byte_beyond 8 bits (start + i) small omega)
+        ∙ some-injective _ n found;
+  };
+}
+
+-- ## Pieces
+
+or_nothing : (it : Option ℕ) → or_else it none ≡ it
+or_nothing (some _) = refl
+or_nothing none = refl
+
+abbrev pub byte_so_far : List Piece → Regs → (start done i : ℕ) → ℕ
+byte_so_far pieces regs start done i =
+    Words.or_zero (piece_byte (take done pieces) regs (start + i))
+
+pub no_bytes_yet : (size : ℕ) → HasBytes size (λ _. 0) 0
+no_bytes_yet size = record {
+  is_clean = power_is_positive size;
+  each = λ i _. byte_beyond 0 0 i omega omega;
+}
+
+mod _ (pieces : List Piece) (regs : Regs) (start size done : ℕ) (next : Piece)
+    (found : get_elem? pieces done ≡ some next) (first shared : ℕ)
+    (overlap : (first ≡ max start next.offset)
+      × (shared ≡ min (start + size) (next.offset + next.size) - first)) where
+  uncovered : (i : ℕ)
+      → covers next (start + i) ≡ false
+      → byte_so_far pieces regs start (suc done) i ≡ byte_so_far pieces regs start done i
+  uncovered i outside =
+      ap Words.or_zero (byte_of_more pieces done next regs (start + i) found)
+      ∙ rw outside (ap Words.or_zero (or_nothing (piece_byte (take done pieces) regs (start + i))))
+
+  pub skips_piece : (word : ℕ)
+      → shared ≡ 0
+      → HasBytes size (byte_so_far pieces regs start done) word
+      → HasBytes size (byte_so_far pieces regs start (suc done)) word
+  skips_piece _ empty has = record {
+    is_clean = has.is_clean;
+    each =
+        λ i inside. has.each i inside ∙ sym (uncovered i (grind_qf only (overlap, empty, inside)));
+  }
+
+  pub adds_piece : (word : ℕ)
+      → 0 < shared
+      → AreOrdered pieces
+      → HasBytes size (byte_so_far pieces regs start done) word
+      → HasBytes size (byte_so_far pieces regs start (suc done)) (
+          bit_or word (
+            regs next.register
+            / 256 ^ (first - next.offset)
+            % 256 ^ shared
+            * 256 ^ (first - start)))
+  adds_piece word overlaps ordered has =
+      let skipped = first - next.offset in
+      let offset = first - start in
+      let joined =
+        is_joined size offset shared word _ has.is_clean
+          (part_fits (regs next.register / 256 ^ skipped) shared)
+          (omega only (overlap, overlaps)) in
+      record {
+        is_clean = joined.is_clean;
+        each = λ i inside.
+            by_test (covers next (start + i))
+              (λ covered.
+                let within = i - offset in
+                let here : offset + within ≡ i = grind_qf only (overlap, covered) in
+                let missing =
+                  none_yet pieces done next regs (start + i) ordered found
+                    (grind_qf only covered) in
+                let was_zero : word_bytes word i ≡ 0 = has.each i inside ∙ rw missing refl in
+                let there : skipped + within ≡ start + i - next.offset =
+                  grind_qf only (overlap, covered) in
+                rw here at (joined.adds within (rw here was_zero))
+                ∙ part_byte _ skipped shared within (grind_qf only (overlap, covered, inside))
+                ∙ ap (word_bytes (regs next.register)) there
+                ∙ sym (
+                    ap Words.or_zero (byte_of_more pieces done next regs (start + i) found)
+                    ∙ rw (missing, covered) refl))
+              λ outside.
+                joined.keeps i (grind_qf only (overlap, overlaps, outside, inside))
+                ∙ has.each i inside
+                ∙ sym (uncovered i outside);
+      }
+
+pub pieces_read : (world : World) (regs : Regs) (run : Run) (start size word : ℕ)
+    → HasBytes size (byte_so_far (map piece_of (rows world.pieces run)) regs start run.len) word
+    → IsWordOf world regs (of_pieces run start size) word
+pieces_read world _ run _ _ _ has = record {
+  is_clean = has.is_clean;
+  matches = record {
+    each = λ i n inside found. has.each i inside ∙ rw (all_pieces world.pieces run, found) refl;
+  };
+}
+
+-- ## Memory
+
+pub may_load : (world : World) (regs : Regs) (start size : ℕ)
+    → CanRead world start size
+    → can_load world regs size start ≡ true
+may_load world _ start size readable =
+    let may =
+      allowed_of_each can_read (perm_of world.memory) size start
+        λ k inside. rw (readable.1 k inside) tt in
+    grind_qf only (readable.0, may)
+
+pub loaded : (bytes : Bytes) (start size : ℕ)
+    → AreBytes bytes
+    → HasBytes size (λ i. bytes (start + i)) (load_bytes bytes size start)
+loaded bytes start size are_bytes = record {
+  is_clean = load_bytes-lt bytes are_bytes size start;
+  each = λ i inside. byte_of_load size start i bytes are_bytes inside;
+}
+
+pub adds_load : (bytes : Bytes) (start done count word : ℕ)
+    → AreBytes bytes
+    → HasBytes done (λ i. bytes (start + i)) word
+    → HasBytes
+        (done + count)
+        (λ i. bytes (start + i))
+        (bit_or word (load_bytes bytes count (start + done) * 256 ^ done))
+adds_load bytes start done count word are_bytes has =
+    let added = loaded bytes (start + done) count are_bytes in
+    let joined =
+      is_joined (done + count) done count word _
+        (omega only (has.is_clean, bytes_grow done (done + count) omega)) added.is_clean omega in
+    record {
+      is_clean = joined.is_clean;
+      each = λ i inside.
+          by_test (ltb i done)
+            (λ earlier.
+              joined.keeps i (inl (grind_qf only earlier)) ∙ has.each i (grind_qf only earlier))
+            λ later.
+              let within = i - done in
+              let here : done + within ≡ i = grind_qf only later in
+              rw here at (joined.adds within (byte_beyond done word _ has.is_clean omega))
+              ∙ added.each within (omega only (here, inside))
+              ∙ ap bytes (omega only here);
+    }
+
+pub memory_read : (world : World) (regs : Regs) (from : Addr) (start size word : ℕ)
+    → HasBytes size (λ i. world.memory.at (address_at world regs from + start + i)) word
+    → IsWordOf world regs (record { source = Source.Memory from; start = start; size = size }) word
+memory_read _ _ _ _ _ _ has = record {
+  is_clean = has.is_clean;
+  matches = record { each = λ i n inside found. has.each i inside ∙ some-injective _ n found };
+}
+
+-- ## Two words
+
+pub long_read : (world : World) (regs : Regs) (value : Value) (low high : ℕ)
+    → value.size ≤ 16
+    → IsWordOf world regs (sliced value 0 (min value.size 8)) low
+    → IsWordOf world regs (sliced value 8 (value.size - 8)) high
+    → IsLongOf world regs value low high
+long_read world regs value low high small first second =
+    let low_fits = fits_word (min value.size 8) low omega first.is_clean in
+    record {
+      are_words = (low_fits, fits_word (value.size - 8) high omega second.is_clean);
+      is_clean =
+          by_test (ltb value.size 8)
+            (λ short.
+              let none_above : value.size - 8 ≡ 0 = grind_qf only short in
+              let all_below : min value.size 8 ≡ value.size = grind_qf only short in
+              omega only (rw none_above at second.is_clean, rw all_below at first.is_clean))
+            λ long.
+              let whole : 8 + (value.size - 8) ≡ value.size = grind_qf only long in
+              omega only (low_fits, second.is_clean, rw whole at (pow-add 256 8 (value.size - 8)));
+      matches = record {
+        each = λ i n inside found.
+            by_test (ltb i 8)
+              (λ is_low.
+                let same : 0 + i ≡ i = omega in
+                (byte_of_two low high i low_fits).0 (grind_qf only is_low)
+                ∙ first.matches.each i n (grind_qf only (is_low, inside))
+                    (byte_of_slice world regs value 0 (min value.size 8) i ∙ rw same found))
+              λ is_high.
+                let same : 8 + (i - 8) ≡ i = grind_qf only is_high in
+                rw same at (byte_of_two low high (i - 8) low_fits).1
+                ∙ second.matches.each (i - 8) n (omega only (same, inside))
+                    (byte_of_slice world regs value 8 (value.size - 8) (i - 8) ∙ rw same found);
+      };
+    }
+
+-- ## Parts
+
+mod _ (world : World) (regs : Regs) (own : Row) (parts : List Part) where
+  mod _ (done : ℕ) (next : Part) (found : get_elem? parts done ≡ some next) (first shared : ℕ)
+      (overlap : (first ≡ max own.offset next.0)
+        × (shared ≡ min (own.offset + own.size) (next.0 + next.1.size) - first))
+      (joined : prelude-Option Word) (gathered : IsGathered world regs own parts done joined) where
+    is_next : (k : ℕ) (part : Part)
+        → ltb k done ≡ false
+        → k < suc done
+        → get_elem? parts k ≡ some part
+        → part ≡ next
+    is_next k part later inside is_part =
+        let same : k ≡ done = grind_qf only (later, inside) in
+        some-injective part next (sym is_part ∙ rw same found)
+
+    pub skips_part : shared ≡ 0 → IsGathered world regs own parts (suc done) joined
+    skips_part empty = record {
+      is_clean = gathered.is_clean;
+      is_empty = λ i outside. gathered.is_empty i λ k part earlier. outside k part omega;
+      each = λ k part at i n inside is_part here.
+          by_test (ltb k done)
+            (λ earlier. gathered.each k part at i n (grind_qf only earlier) is_part here)
+            λ later.
+              absurd
+                (omega only (overlap, empty, rw (is_next k part later inside is_part) at here));
+    }
+
+    pub adds_part : (added : ℕ) (result : Word)
+        → 0 < shared
+        → AreSeparate world regs parts
+        → IsWordOf world regs (sliced next.1 (first - next.0) shared) added
+        → operand regs result ≡ bit_or (so_far regs joined) (added * 256 ^ (first - own.offset))
+        → IsGathered world regs own parts (suc done) (Some result)
+    adds_part added result overlaps separate is_read is_result =
+        let offset = first - own.offset in
+        let both =
+          is_joined own.size offset shared (so_far regs joined) added gathered.is_clean
+            is_read.is_clean (omega only (overlap, overlaps)) in
+        record {
+          is_clean = rw is_result both.is_clean;
+          is_empty = λ i outside. rw is_result (
+              both.keeps i (grind_qf only (overlap, overlaps, outside done next omega found))
+              ∙ gathered.is_empty i λ k part earlier. outside k part omega);
+          each = λ k part at i n inside is_part here. (λ never. cc only never,
+              by_test (ltb k done)
+                (λ earlier is_byte.
+                  let before : k < done = grind_qf only earlier in
+                  let apart = separate k done part next is_part found before in
+                  rw is_result (
+                    both.keeps i (grind_qf only (overlap, overlaps, apart, here))
+                    ∙ (gathered.each k part at i n before is_part here).1 is_byte))
+                λ later is_byte.
+                  let same = is_next k part later inside is_part in
+                  let there = rw same at here in
+                  let within = i - offset in
+                  let at_i : offset + within ≡ i = omega only (overlap, there) in
+                  let at_part : first - next.0 + within ≡ at = omega only (overlap, there) in
+                  let was_zero : word_bytes (so_far regs joined) i ≡ 0 =
+                    gathered.is_empty i λ j other earlier is_other.
+                      grind_qf only (separate j done other next is_other found earlier, there) in
+                  rw is_result (
+                    rw at_i at (both.adds within (rw at_i was_zero))
+                    ∙ is_read.matches.each within n (omega only (overlap, there)) (
+                        byte_of_slice world regs next.1 (first - next.0) shared within
+                        ∙ rw at_part (rw same at is_byte))));
+        }

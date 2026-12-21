@@ -1,0 +1,256 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What O3 ensures of one function, and what each half of it ensures.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Assembler use HasFragment
+from Rattle.assembler.specs.Follows use Follows
+from Rattle.assembler.specs.Loaded use IsLoaded, Linked
+from Rattle.assembler.specs.Running use the_processor
+from Rattle.assembler_theory.specs.Chip use x86_chip
+from Rattle.layout.specs.Layouts use IsFor
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mir.specs.Items use function_of, generics_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as Source-Function
+from Rattle.o3_interface.specs.Boundary use IsAtEntry
+from Rattle.o3_interface.specs.Emitted use Emitted
+from Rattle.o3_interface.specs.Frame use
+    CpuOf, Frame, IsPlaced, IsSane, Scene, caller_space, frame_at
+from Rattle.o3_interface.specs.Held use Held, IsMonotone, memory_of
+from Rattle.o3_interface.specs.Lowered use Lowered
+from Rattle.o3_interface.specs.Names use Names
+from Rattle.object.specs.Code use Code
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.recipes.specs.Slots use is_plain, needs_for
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.wide_run.specs.Run use Bytes, Floats, Fun, Mem, Refinement
+from Rattle.x64_backend.specs.Inputs use AreFrom, signature_for
+from Rattle.x64_backend.specs.SystemCalls use system_call_id
+from Rattle.x64_backend.types use signature-Signatures as Signatures
+from Rattle.x64_refinement.specs.Convention use Signature
+from Rattle.x64_refinement.specs.Host use EndsCall, HasOwnSymbols, Host, StartsCall, runner_of
+from Rattle.x64_refinement.specs.Internal.Frame use Plan
+from Rattle.x64_refinement.specs.Internal.Generic use SuitsNeeds
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from Rattle.x64_refinement.specs.Internal.Memory.Routines use
+    CompareRoutine, CopyRoutine, FillRoutine, RemainderRoutine
+from Rattle.x64_refinement.specs.Internal.TableRuntime use HasTableRuntime
+from Rattle.x64_refinement.specs.Linking use IsLinked, Linking
+use Rattle.x86_processor.specs.Instruction as Processor
+from RattleFunction.Function use CallSite, Simulation
+from RattleFunction.Processor use Setting
+from RattleFunction.Simulation use State
+from RattleLanguage.Syntax use Function, FunctionId
+pub from RattleTables.Requests use Needs
+from RattleTables.Table use function_item
+from package.X86.Config.Feature use
+    avx, avx2, bmi1, bmi2, fma, lzcnt, pclmulqdq, popcnt, sse3, sse41, sse42, ssse3
+from package.X86.Init use [], ◌∷◌
+from X86User.Machine.UserConfig use Supports
+from native.Bool use eqb
+from native.List use length
+from std.Bool use false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The processor
+
+pub record IsVersion3 (machine : Processor.Host) : Type 0 where
+  pub has_features :
+      Supports machine.config
+        [ sse3, ssse3, sse41, sse42, popcnt, lzcnt, bmi1, bmi2, avx, avx2, fma, pclmulqdq ]
+  pub enables_avx :
+      machine.config.osxsave && machine.config.xcr0.sse && machine.config.xcr0.avx ≡ true
+
+-- A `Host` whose chip is x86-64-v3.
+pub record X86 (linked : Linked) : Type 1 where
+  pub machine : Processor.Host
+  pub is_version_3 : IsVersion3 machine
+  pub follows : Follows (x86_chip machine)
+  pub linking : Linking
+  pub setting : Setting
+  pub is_linked : IsLinked linking linked setting
+  pub has_copy_routine :
+      HasFragment linked (linked.address (Symbol.Runtime Runtime.Copy)) CopyRoutine
+  pub has_fill_routine :
+      HasFragment linked (linked.address (Symbol.Runtime Runtime.Fill)) FillRoutine
+  pub has_compare_routine :
+      HasFragment linked (linked.address (Symbol.Runtime Runtime.Compare)) CompareRoutine
+  pub has_remainder_routine :
+      HasFragment linked (linked.address (Symbol.Runtime Runtime.Remainder)) RemainderRoutine
+  pub has_table_runtime :
+      HasTableRuntime linked (x86_chip machine) follows linking setting is_linked.has_code
+
+abbrev pub host_of : {linked : Linked} → X86 linked → Host linked
+host_of it = record {
+  chip = x86_chip it.machine;
+  follows = it.follows;
+  linking = it.linking;
+  setting = it.setting;
+  is_linked = it.is_linked;
+  has_copy_routine = it.has_copy_routine;
+  has_fill_routine = it.has_fill_routine;
+  has_compare_routine = it.has_compare_routine;
+  has_remainder_routine = it.has_remainder_routine;
+  has_table_runtime = it.has_table_runtime;
+}
+
+-- ## The theorem
+
+-- What the compiler was given.
+pub record Input : Type 0 where
+  pub id : FunctionId
+  pub function : Source-Function
+  pub layouts : Layouts
+  pub known : FunctionId → Option Signature  -- of the generic functions that it may call
+
+-- The function as the one-pass backend's statements see it.
+abbrev pub plan_of : Input → Needs → Plan
+plan_of input needs = record {
+  f = function_of input.function;
+  coroutine = none;
+  spare = [];
+  is_elided = λ _. false;
+  shapes = shapes_of input.layouts;
+  signatures = input.known;
+  system_call_id = system_call_id;
+  room = 0;
+  greatest_depth = 0;
+  instantiates = true;
+  needs = needs;
+  is_plain = eqb (function_of input.function).generics.parameter_count 0;
+  nest = record { item = function_item input.id; scopes = λ _. none };
+}
+
+mod _ {linked : Linked} (host : Host linked) (input : Input) where
+  -- The executable is of the program that the input came from.
+  pub record IsLinkedFor (needs : Needs) : Type 1 where
+    pub has_function : host.setting.program.functions input.id ≡ some (function_of input.function)
+    pub has_layouts :
+        IsFor input.layouts host.setting.program.declarations (function_of input.function).generics
+    pub is_declared :
+        0 < (function_of input.function).generics.parameter_count
+        → host.linking.declared input.id
+          ≡ signature_for
+              (shapes_of input.layouts)
+              (function_of input.function).parameters
+              (function_of input.function).result
+    pub has_signatures : (other : FunctionId) (signature : Signature)
+        → input.known other ≡ some signature
+        → host.linking.declared other ≡ signature
+    pub has_system_calls : host.linking.system_call_id ≡ system_call_id
+    pub has_needs : host.linking.executable.needs (function_item input.id) ≡ some needs
+    pub has_symbols : HasOwnSymbols host input.id (function_of input.function)
+
+mod _ {linked : Linked} (host : Host linked) (id : FunctionId) (f : Function) where
+  abbrev pub EachDirectCall :
+      (Holds : CallSite → State (the_processor (runner_of host)) → Type 1) → Type 1
+  EachDirectCall Holds =
+      (site : CallSite) (start : State (the_processor (runner_of host)))
+      → site.callee.id ≡ id
+      → site.way ≡ 0
+      → StartsCall host site start
+      → Holds site start
+
+  -- `Implements` for the direct way in, in the form that the function's thunk needs.
+  abbrev pub RunsDirectly : Type 1
+  RunsDirectly = EachDirectCall λ site start.
+      Simulation (the_processor (runner_of host)) host.setting start (EndsCall host f site start)
+
+abbrev pub IsRight : Input → Needs → Code → Type 1
+IsRight input needs code =
+    (linked : Linked) (x86 : X86 linked)
+    → IsLinkedFor (host_of x86) input needs
+    → IsLoaded linked (linked.address (Symbol.Function input.id)) code
+    → RunsDirectly (host_of x86) input.id (function_of input.function)
+
+pub record IsCompiledFrom (input : Input) (code : Code) (needs : Needs) : Type 1 where
+  pub suits : SuitsNeeds (plan_of input needs)
+  pub has_bytes : 0 < length code.bytes
+  pub is_right : IsRight input needs code
+
+abbrev pub IsCompiledFor :
+    FunctionId → Source-Function → Layouts → Signatures → Code → Needs → Type 1
+IsCompiledFor id function layouts signatures code needs =
+    (known : FunctionId → Option Signature)
+    → AreFrom known signatures
+    → IsCompiledFrom (record { id = id; function = function; layouts = layouts; known = known })
+        code needs
+
+-- The slots count up if the function isn't generic, and down if it is.
+abbrev pub HasOrder : Source-Function → Slots → Type 0
+HasOrder function slots = is_plain slots ≡ eqb function.generics.parameter_count 0
+
+-- What `compile` ensures when it doesn't decline.
+pub record IsCompiled (id : FunctionId) (function : Source-Function) (layouts : Layouts)
+    (signatures : Signatures) (code : Code) (slots : Slots) : Type 1 where
+  pub has_order : HasOrder function slots
+  pub for_needs :
+      IsCompiledFor id function layouts signatures code
+        (needs_for (generics_of function.generics) slots)
+
+-- ## The halves
+
+abbrev pub scene_of :
+    {linked : Linked} → Host linked → Names → Floats → (entry constants : ℕ) → Fun → Scene
+scene_of {linked} host names floats entry constants f = record {
+  linked = linked;
+  host = host;
+  names = names;
+  floats = floats;
+  entry = entry;
+  constants = constants;
+  area = f.area;
+}
+
+mod _ (names : Names) (floats : Floats) where
+  -- The code for `f` follows the wrapper, which is empty unless the function is generic.
+  abbrev pub IsLowered : Input → Needs → (wrapper : Code) (f : Fun) → Type 1
+  IsLowered input needs wrapper f =
+      (linked : Linked) (host : Host linked) (constants : ℕ)
+      → let address = linked.address (Symbol.Function input.id) in
+        IsLinkedFor host input needs
+        → IsLoaded linked address wrapper
+        → EachDirectCall host input.id (function_of input.function) λ site start.
+          Lowered (scene_of host names floats (address + length wrapper.bytes) constants f) f start
+            (EndsCall host (function_of input.function) site start)
+
+  mod _ (constants : (entry : ℕ) → ℕ) (f : Fun) (code : Code) where
+    abbrev pub WhereverLoaded : (Holds : Scene → Type 1) → Type 1
+    WhereverLoaded Holds =
+        (linked : Linked) (x86 : X86 linked) (entry : ℕ)
+        → IsLoaded linked entry code
+        → Holds (scene_of (host_of x86) names floats entry (constants entry) f)
+
+    abbrev pub IsEmitted : Type 1
+    IsEmitted =
+        WhereverLoaded
+          λ scene. (start : CpuOf scene) → (base : ℕ) × Emitted (frame_at scene start base) f
+
+    -- What the passes assume of memory holds once the code is loaded.
+    pub record Provides (Given : Mem → Type 0) (scene : Scene) : Type 1 where
+      pub given : (frame : Frame scene) (held : Held) (bytes : Bytes)
+          → IsAtEntry frame
+          → IsPlaced frame
+          → IsSane scene.host.setting bytes
+          → Given (memory_of (caller_space frame) held bytes)
+
+    abbrev pub IsProvided : (Given : Mem → Type 0) → Type 1
+    IsProvided Given = WhereverLoaded (Provides Given)
+
+  pub record IsOptimized (f : Fun) (code : Code) : Type 1 where
+    pub last : Fun
+    pub Given : Mem → Type 0
+    pub constants : (entry : ℕ) → ℕ
+    pub refines : Refinement Given f last
+    pub is_monotone : IsMonotone last
+    pub is_provided : IsProvided constants last code Given
+    pub is_emitted : IsEmitted constants last code
+
+abbrev pub IsJoinOf : (first second whole : Code) → Type 0
+IsJoinOf first second whole =
+    (linked : Linked) (address : ℕ)
+    → IsLoaded linked address whole
+    → IsLoaded linked address first × IsLoaded linked (address + length first.bytes) second

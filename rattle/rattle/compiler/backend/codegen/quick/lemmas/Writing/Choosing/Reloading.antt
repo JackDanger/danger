@@ -1,0 +1,437 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- After a call, or at the start: the words that came in get home, and registers are loaded again.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    CanRead, CanReadWhole, IsMoved, MakesAll, Reaches, Runs, Spares, Symbols, place_of, word_at
+from Rattle.flat.specs.Internal.Writing.Emitting use AreArrivals, CatchesUp, placed, start_of
+from Rattle.flat.specs.Internal.Writing.Moving use Moves, targets
+use Rattle.flat.specs.Internal.Writing.Vectors
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Advancing use IsOwn
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Arriving use
+    arrival_occurs, arrives, arriving, may_read_incoming
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Delivering use xmm_word
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Departing use is_placed
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Leaving use was_placed
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Operands use may_read_slot
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Values use home_is_apart
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    gpr_kept, reaches_less, reaches_now, reaches_then, word_register
+from Rattle.flat.specs.Lemmas.Writing.Lines.Shuffling use has_move
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Meaning use State
+from Rattle.flat_ir.specs.Program use op_at
+from Rattle.flat_ir.specs.Words use Word
+from Rattle.flat_machine.specs.Allocated use IsJustAfter, Occurs
+from Rattle.flat_machine.specs.Internal.Selected use is_straight
+from Rattle.flat_machine.specs.Internal.Shows use
+    IsAbove, IsAtHome, IsDue, Keeps, Place as Where, Sees, Setup, Shows, in_slot, incoming_place,
+    register_word, settled, word_in
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.flat_machine.specs.Live use Item, is_float, returns_here
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.x64.specs.State use Core
+from Rattle.x64_layout_theory.specs.Lemmas.Reading use load_low
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use all
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Processor use IsWellFormed
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Setup) where
+  home_is_ours : (item : Item) (register : ℕ)
+      → Occurs it.program it.homes item
+      → it.homes.register (it.homes.life item) ≡ some register
+      → (register < 30) × IsOwn it register
+  home_is_ours item register occurs found =
+      let allowed = it.is_allocated.are_homes.registers item register occurs found in
+      grind_qf only allowed
+
+  mod _ (call : ℕ) where
+    abbrev pub IsReload : (life : ℕ) → Type 0
+    IsReload life = ¬ (call ≡ 0xffffffff) × (it.homes.is_reloaded call life ≡ true)
+
+    pub reload_is_ours : (life register : ℕ)
+        → IsReload life
+        → it.homes.register life ≡ some register
+        → (register < 30) × IsOwn it register
+    reload_is_ours life register (_, is_reloaded) found =
+        let (_, _, _, item, occurs, same) =
+          it.is_allocated.are_homes.reloads_have_slots call life is_reloaded in
+        home_is_ours item register occurs (rw same found)
+
+    -- A float's register is loaded from all of its slot.
+    abbrev HasSlot : (register offset : ℕ) (old new : Core) → Type 0
+    HasSlot register offset old new =
+        (register_word new register ≡ word_in old (in_slot offset))
+        × (16 ≤ register → new.vec (register - 16) ≡ load_bytes old.mem 16 (old.gpr 4 + offset))
+
+    record HasLoaded (register : ℕ) (old new : Core) : Type 0 where
+      life : ℕ
+      offset : ℕ
+      is_reload : IsReload life
+      has_home : (it.homes.register life ≡ some register) × (it.homes.source life ≡ some offset)
+      has_word : HasSlot register offset old new
+
+    pub record Reloaded (IsDone : (life : ℕ) → Type 0) (old new : Core) : Type 0 where
+      fits : IsWellFormed new
+      rights : new.perm ≡ old.perm
+      bytes : new.mem ≡ old.mem
+      each : (register : ℕ)
+          → register < 32
+          → HasLoaded register old new
+            ⊎ ((register_word new register ≡ register_word old register)
+                × (16 ≤ register → new.vec (register - 16) ≡ old.vec (register - 16)))
+              × ((life : ℕ)
+                  → IsDone life
+                  → IsReload life
+                  → ¬ (it.homes.register life ≡ some register))
+
+    abbrev CanReload : Core → Type 0
+    CanReload core =
+        (life offset : ℕ)
+        → it.homes.source life ≡ some offset
+        → CanRead core (Place.Slot offset)
+          × ((register : ℕ)
+              → IsReload life × (16 ≤ register)
+              → it.homes.register life ≡ some register
+              → CanReadWhole core (Place.Slot offset))
+
+    abbrev pub Reloads : (IsDone : (life : ℕ) → Type 0) → List Line → Type 0
+    Reloads IsDone = Runs (λ _. CanReload) λ _. Reloaded IsDone
+
+    pub reloads_nothing :
+        (IsDone : ℕ → Type 0) → ((life : ℕ) → IsDone life → ¬ IsReload life) → Reloads IsDone []
+    reloads_nothing _ ended _ _ _ fits _ = reaches_now (record {
+      fits = fits;
+      rights = refl;
+      bytes = refl;
+      each = λ _ _. inr ((refl, λ _. refl), λ life done reload _. ended life done reload);
+    })
+
+    pub reloads_less : (Was IsDone : ℕ → Type 0) (lines : List Line)
+        → ((life : ℕ) → IsDone life → IsReload life → Was life)
+        → Reloads Was lines
+        → Reloads IsDone lines
+    reloads_less _ _ _ among reloads place core low fits can =
+        reaches_less (reloads place core low fits can) λ _ so_far. record {
+          fits = so_far.fits;
+          rights = so_far.rights;
+          bytes = so_far.bytes;
+          each = λ register small. elim (so_far.each register small) [
+            | inl loaded ↦ inl loaded
+            | inr (same, others) ↦
+                inr (same, λ life done reload. others life (among life done reload) reload)
+          ];
+        }
+
+    is_unchanged : {IsDone : ℕ → Type 0} {old new : Core} (register : ℕ)
+        → Reloaded IsDone old new
+        → (register < 16) × ¬ IsOwn it register
+        → new.gpr register ≡ old.gpr register
+    is_unchanged {old} {new} register so_far (small, other) =
+        elim (so_far.each register (omega only small)) [
+          | inl loaded ↦
+              absurd (other (reload_is_ours _ register loaded.is_reload loaded.has_home.0).1)
+          | inr (same, _) ↦
+              sym (word_register new register small) ∙ same.0 ∙ word_register old register small
+        ]
+
+    loads_slot : (place : Symbols) (core : Core) (register offset : ℕ) (lines : List Line)
+        → ((symbol : Symbol) → place symbol < 2 ^ 47) × IsWellFormed core
+        → CanRead core (Place.Slot offset) × (16 ≤ register → CanReadWhole core (Place.Slot offset))
+        → Vectors.Reloads register offset lines
+        → Reaches place lines core
+            λ new. Spares [ register ] core new × HasSlot register offset core new
+    loads_slot place core _ _ _ (low, fits) (can, _) (inl (small, fetches)) =
+        reaches_less (fetches place core low fits can)
+          λ _ (spares, has). (spares, (has tt, λ high. absurd (omega only (small, high))))
+    loads_slot place core register _ _ (low, fits) (_, can) (inr (is_xmm, fetches)) =
+        reaches_less (fetches place core low fits (can is_xmm.0)) λ new (spares, has). (spares,
+          (xmm_word new register is_xmm.0
+            ∙ ap (λ whole. whole % 2 ^ 64) (has tt)
+            ∙ sym (load_low core.mem fits.2 8 16 _ (omega only)),
+          λ _. has tt))
+
+    pub reloads_one :
+        (Was IsDone : ℕ → Type 0) (life register offset : ℕ) (first second : List Line)
+        → IsReload life
+        → (it.homes.register life ≡ some register) × (it.homes.source life ≡ some offset)
+        → ((other : ℕ) → IsDone other → Was other ⊎ (other ≡ life))
+        → Reloads Was first
+        → Vectors.Reloads register offset second
+        → Reloads IsDone (first ++ second)
+    reloads_one _ _ life register offset _ second reload home among reloads fetches place core low
+          fits can =
+        reaches_then (reloads place core low fits can) λ middle so_far.
+          let same_rsp = is_unchanged 4 so_far (omega only, λ own. own.0 refl) in
+          let (may, may_whole) = can life offset home.1 in
+          reaches_less
+            (loads_slot place middle register offset second (low, so_far.fits)
+              (rw (so_far.rights, same_rsp) may,
+                λ high. rw (so_far.rights, same_rsp) (may_whole register (reload, high) home.0))
+              fetches)
+            λ new (spares, has). record {
+              fits = spares.0.fits;
+              rights = spares.0.rights ∙ so_far.rights;
+              bytes = spares.1 ∙ so_far.bytes;
+              each = λ other small.
+                  by_test (eqb other register)
+                    (λ is_it.
+                      let same : other ≡ register = grind_qf only is_it in
+                      rw same (
+                        inl (record {
+                          life = life;
+                          offset = offset;
+                          is_reload = reload;
+                          has_home = home;
+                          has_word = rw (so_far.bytes, same_rsp) at has;
+                        })))
+                    λ differs.
+                      let kept = spares.0.registers other small (grind_qf only differs) in
+                      let whole = λ (high : 16 ≤ other).
+                        spares.0.vectors other (high, small) (grind_qf only differs) in
+                      elim (so_far.each other small) [
+                        | inl loaded ↦ inl (record {
+                          life = loaded.life;
+                          offset = loaded.offset;
+                          is_reload = loaded.is_reload;
+                          has_home = loaded.has_home;
+                          has_word = (kept ∙ loaded.has_word.0,
+                              λ high. whole high ∙ loaded.has_word.1 high);
+                        })
+                        | inr (same, others) ↦ inr ((kept ∙ same.0,
+                              λ high. whole high ∙ same.1 high),
+                            λ last done again found. elim (among last done) [
+                              | inl earlier ↦ others last earlier again found
+                              | inr is_it ↦ grind_qf only (rw is_it at found, home.0, differs)
+                            ])
+                      ];
+            }
+
+    mod _ (position : ℕ) (moves : Moves)
+        (just_after : IsJustAfter it.program it.homes (start_of it call) position)
+        (is_call : (call ≡ 0xffffffff) ⊎ (returns_here (op_at it.program call) ≡ true))
+        (are_due : AreArrivals it (start_of it call) position moves) where
+      target_is_ours : (register : ℕ) → IsIn register (31 ∷ targets moves) → IsOwn it register
+      target_is_ours _ (inl last) = grind_qf only last
+      target_is_ours register (inr found) =
+          let (from, move) = has_move register moves found in
+          let does = arrives it position moves are_due register from move in
+          (home_is_ours _ register (arrival_occurs it does) does.has_home).1
+
+      is_moved :
+          (to key : ℕ) (from : Place) → place_of from ≡ incoming_place it key → IsMoved to from
+      is_moved _ _ (Place.Constant _) never = absurd (grind_qf only never)
+      is_moved _ _ (Place.Frame _) never = absurd (grind_qf only never)
+      is_moved _ _ _ _ = tt
+
+      mod _ {core middle new : Core} {now : State} (is_here : now.position ≡ position)
+          (shows : Shows it (arriving it call moves) core now)
+          (spares : Spares (31 ∷ targets moves) core middle)
+          (made : (to : ℕ) (from : Place)
+            → IsIn (to, from) moves
+            → IsMoved to from
+            → register_word middle to ≡ word_at core from)
+          (reloaded : Reloaded (λ _. Unit) middle new) where
+        stays : (register : ℕ)
+            → (register < 16) × ¬ IsOwn it register
+            → new.gpr register ≡ core.gpr register
+        stays register other =
+            is_unchanged register reloaded other
+            ∙ gpr_kept spares.0 register other.0 λ is_in. other.1 (target_is_ours register is_in)
+
+        same_rsp : new.gpr 4 ≡ core.gpr 4
+        same_rsp = stays 4 (omega only, λ own. own.0 refl)
+
+        slot_is_kept : (offset : ℕ) → word_in new (in_slot offset) ≡ word_in core (in_slot offset)
+        slot_is_kept _ = rw (same_rsp, reloaded.bytes, spares.1) refl
+
+        middle_rsp : middle.gpr 4 ≡ core.gpr 4
+        middle_rsp = gpr_kept spares.0 4 (omega only) λ is_in. (target_is_ours 4 is_in).0 refl
+
+        mod _ (item : Item) (live : it.homes.is_live position item ≡ true) (register : ℕ)
+            (found : it.homes.register (it.homes.life item) ≡ some register) where
+          is_its_source : (loaded : HasLoaded register middle new)
+              → (it.homes.source (it.homes.life item) ≡ some loaded.offset)
+                × IsDue it (arriving it call moves) core (it.homes.life item)
+          is_its_source loaded =
+              let (is_out, is_reloaded) = loaded.is_reload in
+              let start : start_of it call ≡ call = grind_qf only is_out in
+              elim (it.is_allocated.are_homes.reloads_spare call loaded.life position item
+                (grind_qf only (is_call, is_out)) is_reloaded (rw start at just_after) live) [
+                  | inl other ↦ absurd (other.1 register loaded.has_home.0 found)
+                  | inr (same, _) ↦
+                      rw same (loaded.has_home.1, (call, grind_qf only is_out, is_reloaded))
+                ]
+
+          is_no_target :
+              ((from : Where) → ¬ IsIn (register, from) (placed it moves))
+              → ¬ IsIn register (31 ∷ targets moves)
+          is_no_target _ (inl last) =
+              grind_qf only (last, home_is_apart it item register (position, rw live refl) found)
+          is_no_target alone (inr is_target) =
+              let (own, move) = has_move register moves is_target in
+              alone _ (is_placed it register own moves move)
+
+          is_not_due :
+              ((life : ℕ) → Unit {0} → IsReload life → ¬ (it.homes.register life ≡ some register))
+              → ¬ IsDue it (arriving it call moves) core (it.homes.life item)
+          is_not_due others (due, is_due, is_reloaded) =
+              let facts : ¬ (call ≡ 0xffffffff) × (due ≡ call) = grind_qf only is_due in
+              others _ tt (facts.0, rw facts.1 at is_reloaded) found
+
+        gets_above : (item : Item) (word : Word)
+            → it.homes.is_live position item ≡ true
+            → is_float it.program item ≡ true
+            → IsAbove it (arriving it call moves) core item word
+            → IsAbove it settled new item word
+        gets_above item _ live float home = record {
+          in_its_slot = λ offset found.
+              rw (same_rsp, reloaded.bytes, spares.1) (home.in_its_slot offset found);
+          in_its_register = λ register found.
+              let suits =
+                rw float at
+                  (it.is_allocated.are_homes.registers item register (position, rw live refl)
+                    found).0 in
+              let high : (16 ≤ register) × (register < 32) = grind_qf only suits in
+              (λ _ never. never,
+                inl (elim (reloaded.each register high.1) [
+                  | inl loaded ↦
+                      let source = (is_its_source item live register found loaded).0 in
+                      let (slot, _) =
+                        it.is_allocated.are_homes.wide_sources item loaded.offset
+                          (position, rw live refl) float source in
+                      rw (loaded.has_word.1 high.0, spares.1, middle_rsp)
+                        (home.in_its_slot loaded.offset slot)
+                  | inr (same, others) ↦
+                      let (alone, there) = home.in_its_register register found in
+                      let kept =
+                        spares.0.vectors register high
+                          (is_no_target item live register found alone) in
+                      elim there [
+                        | inl spells ↦ rw (same.1 high.0, kept) spells
+                        | inr due ↦ absurd (is_not_due item live register found others due)
+                      ]
+                ]));
+        }
+
+        gets_home : (item : Item) (word : Word)
+            → it.homes.is_live position item ≡ true
+            → IsAtHome it (arriving it call moves) core item word
+            → IsAtHome it settled new item word
+        gets_home item word live home = record {
+          in_its_slot = λ offset found. rw (slot_is_kept offset) (home.in_its_slot offset found);
+          in_its_register = λ register found.
+              let apart = home_is_apart it item register (position, rw live refl) found in
+              inr (λ _ never. never,
+                inl (elim (reloaded.each register apart.0) [
+                  | inl loaded ↦
+                      let (source, due) = is_its_source item live register found loaded in
+                      rw (loaded.has_word.0, spares.1, middle_rsp)
+                        (home.in_its_source loaded.offset source due)
+                  | inr (same, others) ↦ rw same.0 (elim (home.in_its_register register found) [
+                    | inl (source, waits, fills) ↦
+                        let (own, move, is_own) = was_placed it register source moves waits in
+                        let does = arrives it position moves are_due register own move in
+                        rw (made register own move (is_moved register _ own does.has_place.0))
+                          (rw is_own at fills)
+                    | inr (alone, inl fills) ↦
+                        let kept =
+                          spares.0.registers register apart.0
+                            (is_no_target item live register found alone) in
+                        rw kept fills
+                    | inr (_, inr due) ↦ absurd (is_not_due item live register found others due)
+                  ])
+                ]));
+          above = λ float. elim (home.above float) [
+            | inl narrow ↦ inl narrow
+            | inr wide ↦ inr (gets_above item word live float wide)
+          ];
+          in_its_source = λ _ _ (_, never, _). absurd (cc only never);
+        }
+
+        has_caught_up : (memory : Mem)
+            → Shows it settled new (record now { incoming = λ _. none })
+              × Keeps it core new memory memory
+        has_caught_up _ =
+            (record {
+              fits = reloaded.fits;
+              goes_on = shows.goes_on;
+              has_base = rw same_rsp shows.has_base;
+              has_thread_pointer =
+                  stays 14 (omega only, λ own. own.1 refl) ∙ shows.has_thread_pointer;
+              are_later = shows.are_later;
+              are_unset = shows.are_unset;
+              are_at_home = λ item word live found.
+                  gets_home item word (rw (← is_here) live)
+                    (shows.are_at_home item word live found);
+              are_values = shows.are_values;
+              has_keys = inl λ _ _ never. absurd (cc only never);
+              has_slots = shows.has_slots;
+              has_incoming = λ _ _ never. absurd (cc only never);
+              has_arrivals = λ _ _ never. absurd never;
+              has_outgoing = λ key. elim (shows.has_outgoing key) [
+                | inl blank ↦ inl blank
+                | inr (inl (_, (_, never, _))) ↦ absurd never
+                | inr (inr (high, spells)) ↦ inr (inr (high, rw (slot_is_kept _) spells))
+              ];
+              has_product = λ _ _ _ _ never. absurd (cc only never);
+            },
+              record {
+                rights = reloaded.rights ∙ spares.0.rights;
+                registers = λ register which. stays register (grind_qf only which);
+                bytes = λ address.
+                    let same = reloaded.bytes ∙ spares.1 in
+                    inl (refl, inl (ap (λ (bytes : ℕ → ℕ). bytes address) same));
+              })
+
+      can_reload : {place : Symbols} {core middle : Core} {memory : Mem}
+          → Sees it place core memory
+          → Spares (31 ∷ targets moves) core middle
+          → CanReload middle
+      can_reload sees spares life offset found =
+          let homes = it.is_allocated.are_homes in
+          let same_rsp =
+            gpr_kept spares.0 4 (omega only) λ is_in. (target_is_ours 4 is_in).0 refl in
+          rw (spares.0.rights, same_rsp)
+            (may_read_slot it sees offset (homes.sources life offset found).1,
+              λ register (reload, high) held.
+                let (_, _, _, item, occurs, same) = homes.reloads_have_slots call life reload.1 in
+                let suits = (homes.registers item register occurs (rw same held)).0 in
+                let float : is_float it.program item ≡ true =
+                  by_test (is_float it.program item) (λ is. is)
+                    λ other. absurd (grind_qf only (rw other at suits, high)) in
+                let (slot, _) = homes.wide_sources item offset occurs float (rw same found) in
+                may_read_slot it sees offset (homes.wide_slots item offset occurs float slot).0)
+
+      pub catches_up : (first second : List Line)
+          → all is_straight (first ++ second) ≡ true
+          → MakesAll moves first
+          → Reloads (λ _. Unit) second
+          → CatchesUp it position (arriving it call moves) (first ++ second)
+      catches_up _ _ straight makes reloads = record {
+        are_straight = straight;
+        runs = λ place now memory core (is_here, _) shows sees _.
+            let readable = λ (to : ℕ) (from : Place) (move : IsIn (to, from) moves).
+              let (key, n, came, is_key) =
+                shows.has_arrivals to _ (is_placed it to from moves move) in
+              may_read_incoming it shows from key n sees came is_key in
+            let ran =
+              reaches_then (makes place core sees.symbols_are_low shows.fits readable)
+                λ middle (spares, made).
+                  reaches_less
+                    (reloads place middle sees.symbols_are_low spares.0.fits
+                      (can_reload sees spares))
+                    λ _ reloaded. has_caught_up is_here shows spares made reloaded memory in
+            (ran.new, ran.ran, ran.holds);
+      }

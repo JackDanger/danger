@@ -1,0 +1,629 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The flat backend's language: operations on words.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.flat_ir.specs.Operators use is_width, width_of, words_test };
+ghost { from Rattle.flat_ir.specs.Program use has_lanes, has_third, lane_widths };
+ghost { from RattleLanguage.Bits use bit_at as is_set };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleLemmas.Widths use Width, w32, w64, w8 };
+ghost { from RattleLemmas.Words use sign_extend as extend };
+ghost { from std.Option use some };
+
+/// The position of the operation that gives it. A value never changes.
+pub type Value = u32;
+
+/// It holds a value from a `Set` to a `Get`.
+pub type Variable = u32;
+
+pub type Label = u32;
+
+/// Some bytes of the frame.
+pub type Object = u32;
+
+/// Any word will do for this value. It also stands for a missing operand.
+pub const ANY: Value = 0;
+
+pub const NONE: u32 = u32::MAX;
+
+/// The `class` of a value that is kept in an `xmm` register.
+pub const FLOAT: u8 = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Nothing,
+    /// Its halves are `c` and `d`.
+    Constant,
+    /// The address `d` bytes into object `c`. `x` is set where its scope starts.
+    Frame,
+
+    /// The address of symbol `c`, plus the thread's pointer if `x` is set.
+    Symbol,
+    /// What register `x` holds as the function starts, or as a call returns. See `ON_STACK`.
+    Incoming,
+    Get,
+    /// `a + (b << x) + d`.
+    Address,
+    /// `x` is x86's number for the operator.
+    Alu,
+    Multiply,
+    Shift,
+    /// The high word of the product, which is signed if `x` is `SIGNED`.
+    MultiplyHigh,
+    /// `x` has `SIGNED` and `REMAINDER`.
+    Divide,
+    /// From `width` bytes, and `x` says whether it is signed.
+    Extend,
+    /// `a`, with `width` bytes of `b` at byte `x`. If `d` is set, the bytes above don't matter.
+    Insert,
+    /// `x` is the condition. It compares floats if its operands are.
+    Compare,
+    /// `x` is the opcode.
+    FloatBinary,
+    /// `x` is the opcode, or how to round to a whole number: `TO_EVEN`, `DOWN`, `UP` or `TO_ZERO`.
+    FloatUnary,
+    ToFloat,
+    FromFloat,
+    IntToFloat,
+    FloatToInt,
+    /// `x` is the last byte of x86's opcode: `ONES`, `TRAILING_ZEROS`, `LEADING_ZEROS` or `SWAP_BYTES`.
+    Count,
+    /// To the left, by `d` bits.
+    Rotate,
+    /// On two vectors, with lanes of `width` bytes. `x` says which, as `LANE_ADD` does.
+    Lanes,
+    /// On one vector, by the constant `d`. `x` is a shift of each lane, or `SHUFFLE`.
+    LanesBy,
+    /// The low `width` bytes of a word, in each lane.
+    Broadcast,
+    /// The top bit of each lane. Unless `x` is zero, the low sixteen bits are then flipped.
+    Signs,
+    /// Lane `x` of a vector, which has `width` bytes.
+    GetLane,
+    /// The vector `a`, with the low bytes of `b` as that lane. See also `WOVEN`.
+    SetLane,
+    /// From an address as in `Address`. `c` says whether it is signed.
+    Load,
+    /// The word `a` if a test holds, and otherwise `b`. With an `x` of zero, the test is that the low
+    /// byte of `c` isn't zero. Otherwise `x` is a condition, and 16 times what it compares.
+    Select,
+    /// `a * b + c`, rounded once. Unless `x` is zero, it is in each lane of three vectors.
+    FloatMulAdd,
+    /// The number whose words are `c` and `a`, over `b`, which is above `c`.
+    DivideLong,
+    /// The word `a`, and one more if `b` is below `c`.
+    Carry,
+
+    /// Of the value `c`. This and the rest can't be dropped for having no use.
+    Store,
+    /// At `a`, with `b` and `c`. `x` says which.
+    Atomic,
+    /// `d` bytes from `b` to `a`. That is at least 16.
+    Copy,
+    /// The program may have let others know the pointer `a`. It has no code.
+    Expose,
+    /// The thread may synchronize here. It has no code, unless `c` is `PAUSES`.
+    Barrier,
+    /// Variable `c`.
+    Set,
+    /// For the `Call` or `Return` that follows, as in `Incoming`.
+    Outgoing,
+    /// Of symbol `c`, unless `x` says otherwise.
+    Call,
+    Return,
+    Unreachable,
+
+    // These have a label in `c`.
+    Label,
+    Loop,
+    EndLoop,
+    Jump,
+    /// It tests as `Compare` does. `d` may hint at a table, as `STARTS_TABLE` does.
+    Branch,
+}
+
+#[derive(Clone, Copy)]
+pub struct Op {
+    pub kind: Kind,
+    pub width: u8,
+    pub x: u8,
+    /// `FLOAT`, or how many low bytes of the result may be other than zero.
+    pub class: u8,
+    pub a: Value,
+    pub b: Value,
+    pub c: u32,
+    pub d: u32,
+}
+
+/// What a position past the end has.
+pub const NOTHING: Op = Op {
+    kind: Kind::Nothing,
+    width: 8,
+    x: 0,
+    class: 8,
+    a: ANY,
+    b: ANY,
+    c: 0,
+    d: 0,
+};
+
+/// The scope of an object that no other may overlap.
+pub const LASTING: Object = NONE - 1;
+
+/// The scope of the objects that overlap only each other.
+pub const SHARED: Object = NONE - 2;
+
+#[derive(Clone, Copy)]
+pub struct Room {
+    pub size: u32,
+    pub align: u32,
+    /// The object in whose scope this one lies.
+    pub outer: Object,
+}
+
+#[inline(always)]
+pub fn op(kind: Kind, width: u8, x: u8, class: u8, a: Value, b: Value) -> Op
+    ensures {
+        result ≡ record {
+          kind = kind;
+          width = width;
+          x = x;
+          class = class;
+          a = a;
+          b = b;
+          c = 0;
+          d = 0;
+        }
+    }
+{
+    Op {
+        kind,
+        width,
+        x,
+        class,
+        a,
+        b,
+        c: 0,
+        d: 0,
+    }
+}
+
+#[inline(always)]
+pub fn marker(kind: Kind, c: u32, d: u32) -> Op
+    ensures {
+        result ≡ record { kind = kind; width = 8; x = 0; class = 8; a = 0; b = 0; c = c; d = d }
+    }
+{
+    Op {
+        kind,
+        width: 8,
+        x: 0,
+        class: 8,
+        a: ANY,
+        b: ANY,
+        c,
+        d,
+    }
+}
+
+/// The first of some tests against keys that count up.
+pub const STARTS_TABLE: u32 = 1;
+
+/// One of the others.
+pub const IN_TABLE: u32 = 2;
+
+// These are numbered as x86 numbers them.
+pub const ADD: u8 = 0;
+
+pub const OR: u8 = 1;
+
+pub const AND: u8 = 4;
+
+pub const SUB: u8 = 5;
+
+pub const XOR: u8 = 6;
+
+pub const CMP: u8 = 7;
+
+pub const SHL: u8 = 4;
+
+pub const SHR: u8 = 5;
+
+pub const SAR: u8 = 7;
+
+/// Of the signed difference.
+pub const OVERFLOW: u8 = 0;
+
+pub const BELOW: u8 = 2;
+
+pub const ABOVE_OR_EQUAL: u8 = 3;
+
+pub const EQUAL: u8 = 4;
+
+pub const NOT_EQUAL: u8 = 5;
+
+pub const BELOW_OR_EQUAL: u8 = 6;
+
+pub const ABOVE: u8 = 7;
+
+pub const PARITY: u8 = 10;
+
+pub const NO_PARITY: u8 = 11;
+
+pub const LESS: u8 = 12;
+
+pub const GREATER_OR_EQUAL: u8 = 13;
+
+pub const LESS_OR_EQUAL: u8 = 14;
+
+pub const GREATER: u8 = 15;
+
+/// What a `Select` compares: `c` with the signed number `d`, or two of its operands.
+pub const C_WITH_D: u8 = 1;
+
+pub const B_WITH_C: u8 = 2;
+
+pub const C_WITH_B: u8 = 3;
+
+pub const A_WITH_C: u8 = 4;
+
+pub const C_WITH_A: u8 = 5;
+
+pub const RAX: u8 = 0;
+
+pub const RCX: u8 = 1;
+
+pub const RDX: u8 = 2;
+
+pub const RSP: u8 = 4;
+
+pub const RSI: u8 = 6;
+
+pub const RDI: u8 = 7;
+
+pub const R10: u8 = 10;
+
+pub const R11: u8 = 11;
+
+pub const XMM0: u8 = 16;
+
+pub const XMM14: u8 = 30;
+
+pub const XMM15: u8 = 31;
+
+/// In place of a register, it means stack slot `d`.
+pub const ON_STACK: u8 = 32;
+
+pub const SIGNED: u8 = 1;
+
+pub const REMAINDER: u8 = 2;
+
+pub const ONES: u8 = 0xB8;
+
+pub const TRAILING_ZEROS: u8 = 0xBC;
+
+pub const LEADING_ZEROS: u8 = 0xBD;
+
+pub const SWAP_BYTES: u8 = 0xC8;
+
+pub const TO_EVEN: u8 = 8;
+
+pub const DOWN: u8 = 9;
+
+pub const UP: u8 = 10;
+
+pub const TO_ZERO: u8 = 11;
+
+/// A `SetLane` of this width takes its bytes from two vectors or words.
+pub const WOVEN: u8 = 16;
+
+/// Lanes of `d` bytes from the low halves of both, in turns.
+pub const WEAVE_LOW: u8 = 0;
+
+pub const WEAVE_HIGH: u8 = 1;
+
+/// Lanes of four bytes of the first, as `SHUFFLE` takes them.
+pub const WEAVE_FOURS: u8 = 2;
+
+/// Added to the form.
+pub const FIRST_IS_WORD: u8 = 4;
+
+pub const SECOND_IS_WORD: u8 = 8;
+
+pub const LANE_ADD: u8 = 0;
+
+pub const LANE_SUB: u8 = 1;
+
+pub const LANE_MULTIPLY: u8 = 2;
+
+pub const LANE_EQUAL: u8 = 3;
+
+pub const LANE_GREATER: u8 = 4;
+
+pub const LANE_MIN_SIGNED: u8 = 5;
+
+pub const LANE_MAX_SIGNED: u8 = 6;
+
+pub const LANE_MIN: u8 = 7;
+
+pub const LANE_MAX: u8 = 8;
+
+pub const LANE_ADD_CLAMPED: u8 = 9;
+
+pub const LANE_SUB_CLAMPED: u8 = 10;
+
+pub const LANE_ADD_CLAMPED_SIGNED: u8 = 11;
+
+pub const LANE_SUB_CLAMPED_SIGNED: u8 = 12;
+
+pub const LANE_AND: u8 = 13;
+/// Of the first operand's complement.
+pub const LANE_AND_NOT: u8 = 14;
+
+pub const LANE_OR: u8 = 15;
+
+pub const LANE_XOR: u8 = 16;
+/// The bytes of the first operand that the second picks.
+pub const LANE_PICK: u8 = 17;
+
+pub const LANE_UNPACK_LOW: u8 = 18;
+
+pub const LANE_UNPACK_HIGH: u8 = 19;
+
+pub const LANE_MAGNITUDE: u8 = 20;
+
+pub const LANE_EXTEND: u8 = 21;
+
+pub const LANE_PACK_WORDS_SIGNED: u8 = 22;
+
+pub const LANE_PACK_DOUBLES_SIGNED: u8 = 23;
+
+pub const LANE_PACK_WORDS: u8 = 24;
+
+pub const LANE_PACK_DOUBLES: u8 = 25;
+
+pub const LANE_MULTIPLY_LONG: u8 = 26;
+
+pub const LANE_MULTIPLY_LONG_SIGNED: u8 = 27;
+
+pub const LANE_MULTIPLY_HIGH: u8 = 28;
+
+pub const LANE_MULTIPLY_HIGH_SIGNED: u8 = 29;
+
+pub const LANE_DISTANCES: u8 = 30;
+
+pub const LANE_ALL_LEFT: u8 = 31;
+
+pub const LANE_ALL_RIGHT: u8 = 32;
+
+pub const LANE_ALL_RIGHT_SIGNED: u8 = 33;
+
+pub const LANE_EACH_LEFT: u8 = 34;
+
+pub const LANE_EACH_RIGHT: u8 = 35;
+
+pub const LANE_EACH_RIGHT_SIGNED: u8 = 36;
+
+pub const LANE_FLOAT_ADD: u8 = 37;
+
+pub const LANE_FLOAT_SUB: u8 = 38;
+
+pub const LANE_FLOAT_MULTIPLY: u8 = 39;
+
+pub const LANE_FLOAT_DIVIDE: u8 = 40;
+
+pub const LANE_FLOAT_MIN: u8 = 41;
+
+pub const LANE_FLOAT_MAX: u8 = 42;
+
+pub const LANE_FLOAT_EQUAL: u8 = 43;
+
+pub const LANE_FLOAT_LESS: u8 = 44;
+
+pub const LANE_FLOAT_LESS_OR_EQUAL: u8 = 45;
+
+pub const LANE_FLOAT_NOT_EQUAL: u8 = 46;
+
+pub const LANE_FLOAT_ROOT: u8 = 47;
+
+pub const LANE_INTS_TO_SINGLES: u8 = 48;
+
+pub const LANE_SINGLES_TO_INTS: u8 = 49;
+
+pub const LANE_SINGLES_TO_DOUBLES: u8 = 50;
+
+pub const LANE_DOUBLES_TO_SINGLES: u8 = 51;
+
+pub const LANE_INTS_TO_DOUBLES: u8 = 52;
+
+pub const LANE_DOUBLES_TO_INTS: u8 = 53;
+
+pub const LANE_SPREAD: u8 = 54;
+
+pub const LANE_FLOAT_TO_ZERO: u8 = 55;
+
+pub const LANE_FLOAT_DOWN: u8 = 56;
+
+pub const LANE_FLOAT_UP: u8 = 57;
+/// Plus the number of bytes to skip, which is less than 32.
+pub const LANE_ALIGN: u8 = 64;
+
+const LAST_ALIGN: u8 = 95;
+
+/// Each two bits of the constant pick four bytes.
+pub const SHUFFLE: u8 = 0;
+
+/// The size of a vector, which has the class `FLOAT`.
+pub const VECTOR_BYTES: u8 = 16;
+
+/// A call of the address in `r10`.
+pub const BY_POINTER: u8 = 1;
+/// A call through the descriptor in `r10`.
+pub const BY_DESCRIPTOR: u8 = 2;
+/// A jump to a routine that never returns.
+pub const FOR_GOOD: u8 = 3;
+
+/// A barrier that tells the processor that the thread is spinning.
+pub const PAUSES: u32 = 1;
+
+pub const ATOMIC_LOAD: u8 = 0;
+
+pub const ATOMIC_STORE: u8 = 1;
+
+pub const SWAP: u8 = 2;
+
+pub const FETCH_ADD: u8 = 3;
+
+pub const COMPARE_SWAP: u8 = 4;
+
+#[inline(always)]
+pub fn low(word: u64) -> u32
+    ensures { result ≡ word % 2 ^ 32 }
+{
+    (word % 0x1_0000_0000) as u32
+}
+
+#[inline(always)]
+pub fn byte(number: u32) -> u8
+    ensures { result ≡ number % 256 }
+{
+    (number % 256) as u8
+}
+
+/// A set with one member.
+#[inline(always)]
+pub fn bit(index: u32) -> u32
+    ensures { result ≡ 2 ^ (index % 32) }
+{
+    1 << (index % 32)
+}
+
+#[inline(always)]
+pub fn has(set: u32, index: u32) -> bool
+    ensures { result ≡ is_set set (index % 32) }
+{
+    set & bit(index) != 0
+}
+
+#[inline(always)]
+pub fn shifted_up(word: u64, count: u8) -> u64
+    ensures { result ≡ word * 2 ^ (count % 64) % 2 ^ 64 }
+{
+    word << (count % 64)
+}
+
+#[inline(always)]
+pub fn shifted_down(word: u64, count: u8) -> u64
+    ensures { result ≡ word / 2 ^ (count % 64) }
+{
+    word >> (count % 64)
+}
+
+#[inline(always)]
+pub fn mask(width: u8) -> u64
+    ensures { result ≡ 256 ^ min width 8 - 1 }
+{
+    if width >= 8 {
+        u64::MAX
+    } else {
+        (1 << (width * 8)) - 1
+    }
+}
+
+#[inline(always)]
+pub fn extended(word: u64, width: u8, is_signed: bool) -> u64
+    ensures unsigned { is_signed ≡ false → result ≡ word % 256 ^ min width 8 }
+    ensures low_bytes { result % 256 ^ min width 8 ≡ word % 256 ^ min width 8 }
+    ensures signed {
+        IsTrue is_signed
+        → IsTrue (is_width width)
+        → result ≡ extend (width_of width) w64 (word % 256 ^ width)
+    }
+{
+    let part = word & mask(width);
+    if is_signed && part > mask(width) / 2 {
+        part | !mask(width)
+    } else {
+        part
+    }
+}
+
+/// Whether a word is a signed number of this many bits.
+#[inline(always)]
+pub fn fits(word: u64, bits: u8) -> bool
+    ensures range {
+        0 < bits
+        → bits < 64
+        → (IsTrue result ↔ ((word < 2 ^ (bits - 1)) ⊎ (2 ^ 64 ≤ word + 2 ^ (bits - 1))))
+    }
+    ensures in_8 { bits ≡ 8 → IsTrue result → extend w8 w64 (word % 2 ^ 8) ≡ word }
+    ensures in_32 { bits ≡ 32 → IsTrue result → extend w32 w64 (word % 2 ^ 32) ≡ word }
+{
+    word.wrapping_add(shifted_up(1, bits) / 2) < shifted_up(1, bits)
+}
+
+/// The condition for the same test with its operands swapped.
+pub fn mirrored(condition: u8) -> u8
+    ensures swaps {
+        1 < condition
+        → (width : Width) (left right : ℕ)
+        → words_test result width right left ≡ words_test condition width left right
+    }
+    ensures small { condition < 16 → result < 16 }
+{
+    match condition {
+        BELOW | ABOVE | ABOVE_OR_EQUAL | BELOW_OR_EQUAL => 9 - condition,
+        LESS | GREATER | GREATER_OR_EQUAL | LESS_OR_EQUAL => 27 - condition,
+        _ => condition,
+    }
+}
+
+pub fn holds(condition: u8, left: u64, right: u64) -> bool
+    ensures {
+        1 < condition → (it : Bool) → words_test condition w64 left right ≡ some it → result ≡ it
+    }
+{
+    let sign = if condition >= LESS { 1u64 << 63 } else { 0 };
+    let (left, right) = (left.wrapping_add(sign), right.wrapping_add(sign));
+    let plain = match condition & 14 {
+        BELOW | LESS => left < right,
+        EQUAL => left == right,
+        _ => left <= right,
+    };
+    plain != (condition & 1 == 1)
+}
+
+/// Whether `c` is a value.
+#[inline(always)]
+pub fn has_third(kind: Kind) -> bool
+    ensures { result ≡ has_third kind }
+{
+    (Kind::Select as u8) <= (kind as u8) && (kind as u8) <= (Kind::Atomic as u8)
+}
+
+fn lane_widths(code: u8) -> u8
+    ensures { result ≡ lane_widths code }
+{
+    match code {
+        LANE_MULTIPLY | LANE_ALL_RIGHT_SIGNED => 6,
+        LANE_MIN_SIGNED..=LANE_MAX | LANE_MAGNITUDE..=LANE_EXTEND => 7,
+        LANE_ADD_CLAMPED..=LANE_SUB_CLAMPED_SIGNED => 3,
+        LANE_ALL_LEFT..=LANE_ALL_RIGHT => 14,
+        LANE_EACH_LEFT..=LANE_EACH_RIGHT | LANE_FLOAT_ADD..=LANE_FLOAT_ROOT => 12,
+        LANE_FLOAT_TO_ZERO..=LANE_FLOAT_UP => 12,
+        LANE_EACH_RIGHT_SIGNED => 4,
+        0..=LANE_SPREAD | LANE_ALIGN..=LAST_ALIGN => 15,
+        _ => 0,
+    }
+}
+
+/// Whether the processor has the operation.
+pub fn has_lanes(code: u8, width: u8) -> bool
+    ensures { result ≡ has_lanes code width }
+{
+    matches!(width, 1 | 2 | 4 | 8) && lane_widths(code) / width % 2 == 1
+}

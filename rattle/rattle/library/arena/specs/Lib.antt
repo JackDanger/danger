@@ -1,0 +1,203 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an arena owns.
+mod specs {𝓁} where
+pub mod Falling
+pub mod Given
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌
+from Rattle.arena.specs.Falling {𝓁} use falling_word
+pub use Rattle.arena.specs.Given {𝓁} as given
+use Rattle.arena.types {𝓁} as types
+from Rattle.core.specs.Unsafe.Allocator.Receipt use Heap, any_ledger, may_free
+from Rattle.core.specs.Unsafe.Allocator.Trait use heap_from, life_of
+from Rattle.core.specs.Unsafe.Memory use bytes_at
+from Rattle.core.specs.Unsafe.Span use IsSpan
+use Rattle.core.types {𝓁} as core_types
+from RattleAssertions.Shares use whole
+from RattleDescriptions.Derived {𝓁} use arguments_of
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Pointer, Value, aggregate, no_values, ptr, to_values
+from RattleOwnership.Atom {𝓁} use is_atom_alive
+from RattleOwnership.Builtin {𝓁} use Ref, Scalar, freadable
+from RattleOwnership.Formula {𝓁} use
+    Definition, Formula, fatom, fborrow, fincluded, finvariant, flender, fown, fparked, fpoints,
+    fshared, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Formula.Forms {𝓁} use ffalse
+from RattleOwnership.Lifetime use Lifetime, meet
+from RattleOwnership.Model use Model
+from RattleOwnership.Name {𝓁} use Name, concrete_of, item
+from RattleOwnership.Tokens use entire
+from RattleOwnership.Values use
+    IsPlace, a_usize, field_pointer, first_value, other_values, pointer_of, raw_pointer_type,
+    values_in
+from RattleOwnership.Word {𝓁} use Cargo
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+-- An arena asks nothing more of a block.
+abbrev pub Nothing : Name
+Nothing = Name.nothing
+
+abbrev pub Cell : Concrete
+Cell = concrete_of (core_types.cell-UnsafeCell-name (Scalar Ty.raw_pointer))
+
+abbrev pub Bump : Name
+Bump = types.Bump-name
+
+abbrev pub CursorType : Concrete
+CursorType = concrete_of (types.Cursor-name)
+
+abbrev pub Ledger : Name
+Ledger = types.Ledger-name
+
+abbrev pub Phantom : Concrete
+Phantom = concrete_of (core_types.marker-PhantomData-name Ledger)
+
+-- It is shared at the arena's start, where no `Ledger` lies.
+abbrev pub SharedLedger : Name
+SharedLedger = item (scalar Ty.unit) types.Ledger-head.id (arguments_of Ledger)
+
+-- Its model is its heap. Only `lent` is used.
+abbrev pub ledger_definition : Definition
+ledger_definition = record {
+  owned = λ _ _. ffalse;
+  lent = λ _ m _. finvariant (any_ledger (heap_from m).id);
+  pinned = none;
+}
+
+abbrev pub cursor_value : (start : Pointer) (top : Value) → Value
+cursor_value start top = aggregate CursorType 0 (
+    to_values [ ptr start, aggregate Cell 0 (to_values [ top ]),
+      aggregate Phantom 0 no_values ])
+
+pub record Fields : Type 0 where
+  pub start : Pointer
+  pub size : ℕ
+  pub top : Value
+  pub parent : Value
+
+abbrev pub arena_value : ⦃D : Declarations⦄ (Self : Concrete) → Fields → Value
+arena_value Self it =
+    aggregate Self 0 (to_values [ cursor_value it.start it.top, a_usize it.size, it.parent ])
+
+abbrev pub LocalBump : Name
+LocalBump = types.local-Bump-name
+
+abbrev pub LocalCursorType : Concrete
+LocalCursorType = concrete_of (types.local-Cursor-name [])
+
+abbrev pub Free : Lifetime → Name
+Free = types.local-Free-name
+
+abbrev pub FreeCell : Lifetime → Name
+FreeCell life = core_types.cell-plain_cell-Cell-name (Free life)
+
+abbrev pub FreeCellType : Concrete
+FreeCellType = concrete_of (FreeCell [])
+
+abbrev pub local_cursor_value : (start : Pointer) (free : Value) → Value
+local_cursor_value start free = aggregate LocalCursorType 0 (
+    to_values [ ptr start, free, aggregate Phantom 0 no_values ])
+
+abbrev pub local_arena_value :
+    ⦃D : Declarations⦄ (Self : Concrete) (free : Value) → Fields → Value
+local_arena_value Self free it =
+    aggregate Self 0 (to_values [ local_cursor_value it.start free, a_usize it.size, it.parent ])
+
+-- A borrow of P for `outer`, which is back once the atom has ended.
+unfoldable pub back_after : (atom : ℕ) (outer : Lifetime) (P : Formula) → Formula
+back_after atom outer P = fsome (Lifetime × ℕ) λ (β, age).
+    let α = atom ∷ meet outer β in fincluded outer β ⋆ fparked age α β P (flender (suc age) α P)
+
+mod _ ⦃D : Declarations⦄ where
+  -- Whoever moves `top` down gets the bytes below it.
+  abbrev pub unused : Heap → (start : Pointer) → Cargo
+  unused h start = record {
+    passed = λ top. fborrow h.life (bytes_at start ((pointer_of top).address - start.address));
+    kept = λ _. ftrue;
+  }
+
+  -- Its model is its heap. It is never owned apart from an arena.
+  abbrev pub bump_definition : Definition
+  bump_definition = record {
+    owned = λ _ _. ffalse;
+    lent = λ κ m l.
+        fsome ((start : Pointer) × IsPlace CursorType l × 0 < start.address) λ (start, _, _).
+          fshared SharedLedger [] m start
+          ⋆ fincluded κ (heap_from m).life
+          ⋆ freadable raw_pointer_type κ (field_pointer CursorType 0 0 l) (ptr start)
+          ⋆ falling_word κ (field_pointer CursorType 0 1 l) (unused (heap_from m) start);
+    pinned = none;
+  }
+
+  -- Its model is its heap, whose life is an atom that it owns, within the life of its parent's heap.
+  -- A reset ends the atom and starts another.
+  abbrev pub arena_owned :
+      (value_of : Fields → Value) (heap : Model → Model) (Extra P : Name) → Model → Value → Formula
+  arena_owned value_of heap Extra P m v =
+      fsome
+        ((it : Fields) × (atom : ℕ) × (parent : Model) × (value_of it ≡ v)
+          × (atom ∷ (heap_from (heap parent)).life ≡ (heap_from m).life)
+          × IsSpan it.start it.size 1)
+        λ (it, atom, parent, _, _, _).
+          let outer = heap_from (heap parent) in
+          fatom (is_atom_alive atom entire)
+          ⋆ (unused (heap_from m) it.start).passed it.top
+          ⋆ fshared SharedLedger [] m it.start
+          ⋆ fown P parent it.parent
+          ⋆ fincluded (life_of P) outer.life
+          ⋆ back_after atom outer.life (bytes_at it.start it.size)
+          ⋆ may_free Extra outer it.start it.size 1
+
+  abbrev pub arena_definition :
+      (Self : Concrete) (heap : Model → Model) (Extra P : Name) → Definition
+  arena_definition Self heap Extra P = record {
+    owned = arena_owned (arena_value Self) heap Extra P;
+    lent = λ κ m l.
+        fgiven (IsPlace Self l) (fshared Bump (meet κ (life_of P)) m (field_pointer Self 0 0 l));
+    pinned = none;
+  }
+
+  -- ---- The arena for one thread
+
+  abbrev pub free_bytes : Lifetime → (start top : Pointer) → Formula
+  free_bytes life start top =
+      fgiven (0 < start.address) (fborrow life (bytes_at start (top.address - start.address)))
+
+  abbrev pub free_definition : Lifetime → Definition
+  free_definition life = record {
+    owned = λ _ v.
+        free_bytes life (pointer_of (first_value (values_in v)))
+          (pointer_of (first_value (other_values (values_in v))));
+    lent = λ _ _ _. ftrue;
+    pinned = none;
+  }
+
+  abbrev pub local_bump_definition : Definition
+  local_bump_definition = record {
+    owned = λ _ _. ffalse;
+    lent = λ κ m l.
+        fsome (Pointer × Model × IsPlace LocalCursorType l) λ (start, x, _).
+          fshared SharedLedger [] m start
+          ⋆ fincluded κ (heap_from m).life
+          ⋆ fshared (FreeCell (heap_from m).life) κ x (field_pointer LocalCursorType 0 1 l);
+    pinned = none;
+  }
+
+  -- The cell has the unused bytes, so nothing reads the `top` of these `Fields`.
+  abbrev pub local_arena_definition :
+      (Self : Concrete) (heap : Model → Model) (Extra P : Name) → Definition
+  local_arena_definition Self heap Extra P = record {
+    owned = λ m v.
+        fsome (Value × Model) λ (free, x).
+          fown (FreeCell (heap_from m).life) x free
+          ⋆ arena_owned (local_arena_value Self free) heap Extra P m v;
+    lent = λ κ m l.
+        fgiven (IsPlace Self l)
+          (fshared LocalBump (meet κ (life_of P)) m (field_pointer Self 0 0 l));
+    pinned = none;
+  }

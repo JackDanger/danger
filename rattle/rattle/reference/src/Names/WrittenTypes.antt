@@ -1,0 +1,344 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The types and bounds that syntax stands for. Aliases, defaults and `Self` are expanded.
+-- `inner` reads a type that is one level deeper.
+
+from Rattle.body.specs.Types use Access
+from Rattle.syntax.specs.Ast use Ast, Sort, name_path, to_many
+from Rattle.syntax.specs.Literals use Value, literal_value
+from Rattle.syntax.types use token-TokenKind as TokenKind
+from RattleReference.Names.Arguments use
+    applied_type, expand, holes, is_generic, literal_length, parameter_named
+from RattleReference.Names.Bindings use is_named, primitive_types, same_namespace, the_one
+from RattleReference.Names.Dialect use can_drop, left_open
+from RattleReference.Names.Items use
+    Generic, Item, Items, Namespace, Resolution, as_marked, attribute, is_lang, is_trait, item,
+    lang, maybe_named, no_item, own_arguments, to_item, to_type, to_variant, types, values
+from RattleReference.Names.Outlines use
+    Path, Segment, access_of, bare_segment, from_here, from_trait, from_type, is_just, lone,
+    no_arguments, or_unit, path_of, terms_for, terms_of, traits_of, traits_on, unqualified
+from RattleReference.Names.Queries use member, trait_of
+from RattleReference.Prelude use
+    Bool, List, Option, Result, String, Text, [], attempt, distinct, expect, false, filter, find,
+    invalid, is_empty, is_some, last_or, length, list_of, map, no_fuel, none, not, pure, require,
+    same_text, skip, some, sort_by_key, spells, suc, take, text, true, try_filter, try_flat_map,
+    try_map, undecided, unwrap_or, when, without_last, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌-◌, ◌/◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌∷◌, ◌≤◌
+from RattleReference.Types use
+    Bound, Ty, array_ty, equation, fuel, function_ty, head, implements, leaf, never, node, of_dyn,
+    of_hidden, of_hole, of_named, of_number, of_projection, of_trait, parts, pointer_ty,
+    reference_ty, same, shape, substitute, tuple_of, usize
+mod WrittenTypes (items : Items) (inner : (here : Item) → Ast Sort.type → Result Ty) where
+from RattleReference.Names.Scopes items use item_of, module_of, resolve_path, trait_named
+
+-- A constant of a module, or of a type's own impl.
+abbrev constant_named : (here : Item) → Ast Sort.path → Result Item
+constant_named here (Ast.plain_path written) = do
+  let path = unqualified (Ast.plain_path written)
+  let type = Ast.named_type (Ast.plain_path (to_many (without_last (list_of written))))
+  let of_type : Result Item = do
+    τ ← inner here type
+    let name = (last_or (bare_segment []) path).name
+    the_one
+        (← try_filter (maybe_named items name) λ it. elim (item items it.parent).syntax [
+          | Ast.impl_item _ _ Ast.none self _ _ _ ↦ do
+            pure (same_text name it.name && same τ (← inner (item items it.parent) self))
+          | _ ↦ pure false
+        ])
+  elim (← attempt (resolve_path here values path)) [
+    | some found ↦ if is_empty found.rest then pure (item_of found.binding) else of_type
+    | none ↦ of_type
+  ]
+constant_named _ _ = undecided "a length is computed"
+
+abbrev as_parameter : (here : Item) → Ast Sort.path → Option Ty
+as_parameter here path = elim (lone path) [
+  | some name ↦ parameter_named here values name
+  | none ↦ none
+]
+
+-- Types are ignored, so nothing may go below 0, and no cast or shift may lose bits.
+abbrev computed : (fuel : ℕ) (here : Item) → Ast Sort.expr → Result ℕ
+computed zero _ _ = no_fuel
+computed (suc fuel) here e = elim e [
+  | Ast.literal token ↦ elim (literal_value token) [
+    | some (Value.integer n _) ↦ pure n
+    | _ ↦ undecided "a length is computed"
+  ]
+  | Ast.named path ↦ do
+    when (is_some (as_parameter here path)) (undecided "a length is computed")
+    it ← constant_named here path
+    elim it.syntax [
+      | Ast.const_item _ _ (Ast.some value) ↦ computed fuel it value
+      | _ ↦ invalid "not a constant"
+    ]
+  | Ast.block (Ast.cons (Ast.evaluate only false) Ast.nil) ↦ computed fuel here only
+  | Ast.cast value type ↦ do
+    when (not (same (← inner here type) usize)) (undecided "a length is computed")
+    computed fuel here value
+  | Ast.binary left operator right ↦ do
+    a ← computed fuel here left
+    b ← computed fuel here right
+    elim operator [
+      | TokenKind.Plus ↦ pure (a + b)
+      | TokenKind.Star ↦ pure (a * b)
+      | TokenKind.Slash ↦ pure (a / b)
+      | TokenKind.Minus ↦ if b ≤ a then pure (a - b) else undecided "a length is computed"
+      | TokenKind.Shl ↦ if a == 1 then pure (2 ^ b) else undecided "a length is computed"
+      | _ ↦ undecided "a length is computed"
+    ]
+  | _ ↦ undecided "a length is computed"
+]
+
+abbrev computed_length : (here : Item) → Ast Sort.expr → Result Ty
+computed_length here e = do pure (leaf (of_number (← computed fuel here e)))
+
+abbrev length_named : (here : Item) → Ast Sort.path → Result Ty
+length_named here path = do
+  constant ← constant_named here path
+  elim constant.syntax [
+    | Ast.const_item _ type (Ast.some value) ↦ do
+      require (same (← inner constant type) usize) "not a usize"
+      computed_length constant value
+    | _ ↦ invalid "not a constant"
+  ]
+
+abbrev length_in_path : (here : Item) → Ast Sort.path → Result Ty
+length_in_path here path = elim (as_parameter here path) [
+  | some parameter ↦ pure parameter
+  | none ↦ length_named here path
+]
+
+abbrev pub length_in : (here : Item) → Ast Sort.expr → Result Ty
+length_in here (Ast.named path) = length_in_path here path
+length_in _ (Ast.literal token) = literal_length (Ast.literal token)
+length_in here (Ast.block (Ast.cons (Ast.evaluate (Ast.named path) false) Ast.nil)) =
+    length_in_path here path
+length_in here other = computed_length here other
+
+abbrev pub argument_in : (here : Item) (is_const : Bool) → Ast Sort.argument → Result Ty
+argument_in here false (Ast.type_argument type) = inner here type
+argument_in here true (Ast.type_argument (Ast.named_type path)) = length_in here (Ast.named path)
+argument_in _ true (Ast.type_argument Ast.inferred_type) = pure (leaf of_hole)
+argument_in here true (Ast.const_argument value) = length_in here value
+argument_in _ true (Ast.literal_argument token) = literal_length (Ast.literal token)
+argument_in _ _ _ = invalid "a generic argument is of the wrong kind"
+
+-- An item's arguments, after the `known` ones. An expression may leave all of them to inference.
+abbrev pub arguments_for :
+    (infers : Bool) (here target : Item) (known : List Ty) → Segment → Result (List Ty)
+arguments_for infers here target known segment =
+    let needed = skip (length known) target.generics.parameters in
+    let terms = terms_for here target needed segment in
+    if not (is_empty segment.equations) then invalid "only a bound gives associated types"
+    else if infers && is_empty terms then pure (known ++ map (λ _. leaf of_hole) needed)
+    else fill needed terms known
+  where
+    fill : List Generic → List (Ast Sort.argument) → List Ty → Result (List Ty)
+    fill [] given earlier = require (is_empty given) "too many generic arguments" >> pure earlier
+    fill (next ∷ rest) given earlier = do
+      τ ← elim given [
+        | first ∷ _ ↦ argument_in here next.is_const first
+        | [] ↦ do
+          let so_far = record target {
+            generics.parameters = take (length earlier) target.generics.parameters;
+          }
+          expand 0 earlier (← inner so_far (← expect "too few generic arguments" next.default))
+      ]
+      fill rest (skip 1 given) (earlier ++ [ τ ])
+
+abbrev trait_arguments : (here : Item) (self : Ty) (trait : Item) → Segment → Result (List Ty)
+trait_arguments here self trait segment =
+    arguments_for false here trait [ self ] (record segment { equations = [] })
+
+-- The associated types that an item's bounds give to a type parameter or `Self`. A bound's
+-- arguments are read only if it gives one, so `T: From<T::Item> + Iterator` isn't circular.
+abbrev from_bounds :
+    (types_of : Item → Result (List Ty)) (subject : Text) (here : Item) → Result (List Ty)
+from_bounds types_of subject here = do
+  try_flat_map (← traits_on subject here.syntax) λ path. do
+    (trait, segment) ← trait_named here path
+    try_map (← types_of trait) λ projection. do
+      self ← inner here (Ast.named_type (name_path subject))
+      pure (substitute (← trait_arguments here self trait segment) projection)
+
+mod _ (wanted : Text → Bool) where
+  abbrev declared_by : (trait : Item) → List Ty
+  declared_by trait =
+      map (λ it. shape (of_projection (item_of it).id) (own_arguments trait))
+        (filter (λ it. same_namespace it.namespace types && wanted it.name) trait.bindings)
+
+  -- Those of a trait and its supertraits, in terms of its parameters.
+  abbrev associated_types : (fuel : ℕ) (trait : Item) → Result (List Ty)
+  associated_types zero _ = no_fuel
+  associated_types (suc fuel) trait = do
+    inherited ← from_bounds (λ it. associated_types fuel it) (text "Self") trait
+    pure (distinct same (declared_by trait ++ inherited))
+
+-- `T::Name` or `Self::Name`, by the bounds of an item and its parent.
+abbrev associated_type : (here : Item) (subject name : Text) → Result Ty
+associated_type here subject name = do
+  let types_of = associated_types (same_text name) fuel
+  candidates ← try_flat_map [ item items here.parent, here ] λ scope.
+      if is_trait scope && spells "Self" subject
+      then types_of scope
+      else from_bounds types_of subject scope
+  the_one (distinct same candidates)
+
+abbrev pub bounds_in : (here : Item) (self : Ty) → Ast Sort.path → Result (List Bound)
+bounds_in here self path = do
+  (trait, segment) ← trait_named here path
+  arguments ← trait_arguments here self trait segment
+  equations ← try_map segment.equations λ (name, type). do
+    projection ← the_one (← associated_types (same_text name) fuel trait)
+    pure (equation (← expand 0 arguments projection) (← inner here type))
+  pure (implements trait.id arguments ∷ equations)
+
+abbrev pub projections_of : Bound → Result (List Ty)
+projections_of bound = elim (head bound) [
+  | of_trait id ↦ do
+    projections ← associated_types (λ _. true) fuel (item items id)
+    pure (map (substitute (parts bound)) projections)
+  | _ ↦ pure []
+]
+
+-- A caller can't pass a value of unknown size, so a `dyn` lists core's shim in place of `FnOnce`.
+abbrev with_shim : Bound → Bound
+with_shim bound =
+    let shim = lang items "dyn_fn_once" in
+    let output = (unwrap_or (member items shim (text "Output")) no_item).id in
+    if not (is_lang "fn_once" (trait_of items bound)) then bound else elim bound [
+      | equation projection τ ↦ equation (shape (of_projection output) (parts projection)) τ
+      | other ↦ implements shim (parts other)
+    ]
+
+-- The order of its bounds doesn't matter, and they have to give every associated type.
+abbrev dyn_in : (here : Item) → Ast (Sort.many Sort.bound) → Result Ty
+dyn_in here listed = do
+  stated ← try_flat_map (← traits_of listed) (bounds_in here (leaf of_hidden))
+  when (not (is_empty (← left_open projections_of stated)))
+      (undecided "a dyn leaves out an associated type")
+  let bounds = if here.is_rust then can_drop items (leaf of_hidden) ∷ stated else stated
+  pure (shape of_dyn (sort_by_key item_number (distinct same (map with_shim bounds))))
+  where
+    item_number : Bound → List ℕ
+    item_number (node (of_trait id) _) = [ id ]
+    item_number (equation (node (of_projection id) _) _) = [ id ]
+    item_number _ = []
+
+abbrev pub type_found : (infers : Bool) (here : Item) → Resolution → Segment → Result Ty
+type_found infers here (to_item id) segment =
+    let target = item items id in
+    let arguments = arguments_for infers here target [] segment in
+    elim (dyn_form (attribute target "dyn_form") (terms_of here segment)) [
+      | some (form, bounds) ↦ do
+        found ← resolve_path target types [ bare_segment form ]
+        pure (shape (of_named (item_of found.binding).id) [ (← dyn_in here bounds) ])
+      | none ↦ elim target.syntax [
+        | Ast.type_alias _ _ _ _ (Ast.some type) _ ↦ do
+          given ← arguments
+          expand (holes given) given (← inner target type)
+        | Ast.struct_item _ _ _ _ ↦ arguments >>= applied_type target
+        | Ast.enum_item _ _ _ _ ↦ arguments >>= applied_type target
+        | Ast.module_item name _ ↦ do  -- as in `core::char`, which doesn't hide `char`
+          pure (← expect "not a type" (find (λ it. spells it.0 name) primitive_types)).1
+        | _ ↦ if target.is_extern then arguments >>= applied_type target else invalid "not a type"
+      ]
+    ]
+  where
+    dyn_form : Option Text → List (Ast Sort.argument) → Option (Text × Ast (Sort.many Sort.bound))
+    dyn_form (some form) [ Ast.type_argument (Ast.dyn_type bounds) ] = some (form, bounds)
+    dyn_form _ _ = none
+type_found _ _ (to_type τ) segment = no_arguments segment >> pure τ
+type_found _ _ (to_variant _ _) _ = invalid "not a type"
+
+abbrev self_type : (here : Item) → Result Ty
+self_type here = do
+  let owner = if here.parent == (module_of here).id then here else item items here.parent
+  elim owner.syntax [
+    | Ast.impl_item _ _ _ type _ _ _ ↦ do pure (as_marked owner (← inner owner type))
+    | Ast.struct_item _ _ _ _ ↦ pure (shape (of_named owner.id) (own_arguments owner))
+    | Ast.enum_item _ _ _ _ ↦ pure (shape (of_named owner.id) (own_arguments owner))
+    | _ ↦ invalid "there is no Self here"
+  ]
+
+-- A member that the trait itself declares, and the trait's arguments.
+abbrev pub trait_member : (infers : Bool) (here : Item) (self : Ty) (trait : Item × Segment)
+    → Namespace
+    → Text
+    → Result (Item × List Ty)
+trait_member infers here self (trait, segment) namespace name = do
+  member ← the_one (filter (is_named namespace name) trait.bindings)
+  pure (item_of member, (← arguments_for infers here trait [ self ] segment))
+
+abbrev from_generic : (here : Item) (name : Text) → List Segment → Result Ty
+from_generic here name [] = elim (parameter_named here types name) [
+  | some τ ↦ pure τ
+  | none ↦ self_type here
+]
+from_generic here name [ member ] = do no_arguments member; associated_type here name member.name
+from_generic _ _ _ = invalid "an associated type needs its trait"
+
+abbrev pub type_named : (infers : Bool) (here : Item) → Path → Result Ty
+type_named infers here (from_here, first ∷ rest) =
+    if is_generic here types first.name
+    then no_arguments first >> from_generic here first.name rest
+    else do
+      found ← resolve_path here types (first ∷ rest)
+      require (is_empty found.rest) "not a type"
+      type_found infers here found.binding.target found.segment
+type_named _ here (from_type type, []) = inner here type
+type_named _ here (from_type (Ast.named_type path), rest) = do
+  name ← expect "an associated type needs its trait" (lone path)
+  from_generic here name rest
+type_named _ here (from_trait type trait, [ member ]) = do
+  no_arguments member
+  (alias, arguments) ←
+      trait_member false here (← inner here type) (← trait_named here trait) types member.name
+  pure (shape (of_projection alias.id) arguments)
+type_named _ _ _ = invalid "an associated type needs its trait"
+
+abbrev pin_ref : (reference : Ty) → Ty
+pin_ref τ = shape (of_named (lang items "pin_ref")) [ τ ]
+
+abbrev reference_to : (here : Item) → Access → Ast Sort.type → Result Ty
+reference_to here access = elim [
+  | Ast.slice_type element ↦ inner here element >>= wide "ref_slice" "mut_slice"
+  | Ast.dyn_type bounds ↦ dyn_in here bounds >>= wide "ref_dyn" "mut_dyn"
+  | Ast.named_type path ↦
+      if is_just (text "str") path
+      then pure (leaf (of_named (lang items "ref_str")))
+      else do pure (reference_ty access (← inner here (Ast.named_type path)))
+  | target ↦ do pure (reference_ty access (← inner here target))
+]
+  where
+    wide : (if_shared if_unique : String) → Ty → Result Ty
+    wide if_shared if_unique τ = elim access [
+      | Access.shared ↦ pure (shape (of_named (lang items if_shared)) [ τ ])
+      | Access.unique ↦ pure (shape (of_named (lang items if_unique)) [ τ ])
+      | _ ↦
+          if spells "mut_dyn" (text if_unique)
+          then pure (shape (of_named (lang items "pin_dyn")) [ τ ])
+          else pure (pin_ref (shape (of_named (lang items if_unique)) [ τ ]))
+    ]
+
+abbrev pub read_type : (here : Item) → Ast Sort.type → Result Ty
+read_type here = elim [
+  | Ast.named_type path ↦ type_named false here (path_of path)
+  | Ast.never_type ↦ pure never
+  | Ast.inferred_type ↦ pure (leaf of_hole)
+  | Ast.reference_type _ record { is_pinned = true; is_mutable = false } target ↦ do
+    pure (pin_ref (← reference_to here Access.shared target))
+  | Ast.reference_type _ access target ↦ do reference_to here (← access_of access) target
+  | Ast.pointer_type is_mutable target ↦ do pure (pointer_ty is_mutable (← inner here target))
+  | Ast.array_type element count ↦ do
+    pure (array_ty (← inner here element) (← argument_in here true count))
+  | Ast.tuple_type fields ↦ do pure (tuple_of (← try_map (list_of fields) (inner here)))
+  | Ast.fn_type _ _ (some _) _ _ _ ↦ undecided "an extern function"
+  | Ast.fn_type _ is_unsafe _ _ inputs output ↦ do
+    parameters ← inner here (Ast.tuple_type inputs)
+    pure (function_ty is_unsafe parameters (← inner here (or_unit output)))
+  | Ast.impl_type _ ↦ undecided "an `impl Trait`"
+  | _ ↦ invalid "a slice or a dyn needs a pointer"
+]

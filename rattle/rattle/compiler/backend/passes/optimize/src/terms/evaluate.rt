@@ -1,0 +1,779 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Evaluates an item's terms, and finds the function that a call reaches.
+
+ghost { from Rattle.mir.specs.Items use generics_of, impl_of };
+ghost { from Rattle.mir.specs.Meaning use function_ref_of, generic_arg_of, term_of, ty_of };
+ghost {
+  from Rattle.mir_library.specs.Ordered use
+    AreBefore, AreInOrder, HasTermsInOrder, IsImplInOrder, NamesBefore, TypeNamesBefore
+};
+ghost { from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use ArgumentIn, CalleeIn };
+ghost {
+  from Rattle.mir_optimizer.specs.Steps.Finding use
+    HasFound, IsFinding, LeadsTo, Stops, StopsInOrder, fact_of, finding
+};
+ghost {
+  from Rattle.mir_optimizer.specs.Terms use
+    AreBelow, AreFoundBelow, Finds, FindsEach, FindsTerms, HasArguments, HasTerms, IsHead,
+    IsInstance, IsTrueIn, KeepsItems, Knows, Learns, Means, StandsFor, StaysAccepting, count_of,
+    made, parts_within, value_of, with_terms
+};
+ghost { from Rattle.mir_optimizer.types use terms-fact-Fact as Fact, terms-node-Head as Head };
+ghost { from Rattle.stack.specs.Machine use lifted };
+ghost { from Rattle.stack.specs.Pieces use Ends, in_pieces };
+ghost { from RattleDenotation.Context use Context };
+ghost { from RattleDenotation.Expressions use method_of, read_known };
+ghost { from RattleLanguage.Options use all, bind, is_some, only_if as only_if_, traverse };
+ghost { from RattleLanguage.Proofs.Options use All };
+ghost { use RattleLanguage.Syntax };
+ghost { use RattleLanguage.Types };
+ghost { from RattleLanguage.Types use Concrete };
+ghost { from RattleLanguage.Value use Callee };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsFalse };
+ghost { from RattleMirOptimizer.Renaming use known_callee };
+ghost { from native.List use get_elem? as slice_get };
+ghost { from std.List use List as Items, map };
+ghost { from std.Option use none, some };
+
+use super::fact::Fact;
+use super::{Environment, Head, Instance, TermId, Terms, mix};
+use crate::table::{Table, at, nth, try_u32};
+use base::{ItemId, SmallVec};
+use mir::{Declaration, FunctionRef, GenericArg, Generics, Impl, List, Term, TermIndex, Ty};
+use stack::{Machine, Step, run};
+
+/// In a type or an impl, a term with no value is harmless until it is used.
+pub type Values = Table<Option<TermId>>;
+
+/// One of a witness's parts.
+#[derive(Clone, Copy)]
+pub struct Part {
+    witness: TermId,
+    index: u32,
+    depth: u32,
+}
+
+impl Part {
+    fn key(self) -> u64 {
+        mix(
+            mix(self.witness as u64, self.index as u64),
+            self.depth as u64,
+        )
+    }
+}
+
+/// A part being looked up in an impl, whose terms are partly evaluated.
+#[derive(Drop)]
+pub struct Finding<'a> {
+    wanted: Part,
+    position: TermIndex,
+    values: Values,
+    left: List<'a, Term<'a>>,
+}
+
+type Next<'a> = Step<Part, Finding<'a>, Option<TermId>>;
+
+impl<'a> Machine<Part> for Terms<'a> {
+    type Frame = Finding<'a>;
+
+    type Value = Option<TermId>;
+
+    ghost contract = { lifted (in_pieces finding) };
+
+    #[inline(always)]
+    fn start(&mut self, wanted: Part) -> Next<'a> {
+        if let Some(found) = recall_part(
+            self,
+            wanted.key(),
+            wanted.witness,
+            wanted.index,
+            wanted.depth,
+        ) {
+            return Step::Done(found);
+        }
+        match look_for(self, wanted) {
+            Some(it) => find_rest(self, it),
+            None => Step::Done(remember_part(self, wanted, None)),
+        }
+    }
+
+    #[inline(always)]
+    fn resume(&mut self, mut it: Finding<'a>, part: Option<TermId>) -> Next<'a> {
+        it.values.push(part);
+        find_rest(self, it)
+    }
+}
+
+impl<'a> Terms<'a> {
+    /// A function that isn't generic, as an instance.
+    pub fn function(&mut self, id: ItemId) -> TermId
+        ensures learns {
+            Learns self.old self.new
+              λ c. IsInstance c result (record { id = id; generic_args = [] })
+        }
+        ensures items { KeepsItems self.old self.new }
+        ensures accepting { StaysAccepting self.old self.new }
+        ensures has { result < count_of self.new }
+    {
+        self.leaf(Head::Applied(id))
+    }
+
+    pub fn has_arguments(&self, instance: TermId) -> bool
+        requires { instance < count_of self.now }
+        ensures {
+            Knows self.now λ c. (callee : Callee)
+              → IsInstance c instance callee
+              → IsFalse result
+              → callee.generic_args ≡ []
+        }
+    {
+        self.node(instance).arguments.as_slice().len() > 0
+    }
+
+    /// Evaluates all of a function's terms, or gives `None` if one has no value.
+    pub fn instantiate(&mut self, generics: &Generics<'_>, instance: TermId) -> Option<Environment>
+        requires instance { instance < count_of self.old }
+        requires in_order { HasTermsInOrder generics.now }
+        ensures learns {
+            Learns self.old self.new λ c. (callee : Callee)
+              → IsInstance c instance callee
+              → IfSome result (HasTerms c (generics_of generics.now) callee.generic_args)
+        }
+        ensures items { KeepsItems self.old self.new }
+        ensures accepting { StaysAccepting self.old self.new }
+        ensures has { IfSome result (AreBelow (count_of self.new)) }
+        ensures count {
+            IfSome result λ it. length it ≡ generics.now.parameter_count + length generics.now.terms
+        }
+    {
+        let (_, arguments) = self.unpack(instance);
+        let depth = self.max_type_depth();
+        let values = self.values(generics, &arguments, depth)?;
+        all_of(self, &values)
+    }
+
+    /// The instance that a call reaches, unless that depends on a pointer or a table.
+    pub fn callee(&mut self, name: &FunctionRef<'_>, environment: &Environment) -> Option<Instance>
+        requires closed { AreBelow (count_of self.old) environment.now }
+        requires typed { CalleeIn (length environment.now) (function_ref_of name.now) }
+        ensures learns {
+            Learns self.old self.new λ c. IfSome result λ it.
+              (callee : Callee) × (known_callee
+                  (with_terms c environment.now)
+                  (function_ref_of name.now)
+                ≡ some callee)
+              × StandsFor c it callee
+        }
+        ensures items { KeepsItems self.old self.new }
+        ensures accepting { StaysAccepting self.old self.new }
+        ensures has { IfSome result λ it. it.term < count_of self.new }
+    {
+        match name {
+            FunctionRef::Function(id, more) => with_more(
+                self,
+                *id,
+                SmallVec::new(),
+                more.clone(),
+                environment,
+            ),
+            FunctionRef::Method(witness, trait_id, index, more) => {
+                let witness = known(*witness, environment)?;
+                let (id, first) = self.method(witness, *trait_id, *index)?;
+                with_more(self, id, first, more.clone(), environment)
+            }
+            _ => None,
+        }
+    }
+
+    /// A method's function, and its first generic arguments.
+    pub(super) fn method(
+        &mut self,
+        witness: TermId,
+        trait_id: ItemId,
+        index: u32,
+    ) -> Option<(ItemId, SmallVec<TermId>)>
+        requires { witness < count_of self.old }
+        ensures learns {
+            Learns self.old self.new λ c. IfSome result λ it. (more : Items Concrete)
+              → bind (value_of c witness) (λ own. method_of c.declarations own trait_id index more)
+                ≡ bind
+                    (traverse (value_of c) it.1)
+                    λ first. some (record { id = it.0; generic_args = first ++ more })
+        }
+        ensures items { KeepsItems self.old self.new }
+        ensures accepting { StaysAccepting self.old self.new }
+        ensures has { IfSome result λ it. AreBelow (count_of self.new) it.1 }
+    {
+        let (head, arguments) = self.unpack(witness);
+        let found = self.implementation(head)?;
+        if found.trait_id.to_bits() != trait_id.to_bits() {
+            return None;
+        }
+
+        let depth = self.max_type_depth();
+        let values = self.values(&found.generics, &arguments, depth)?;
+        let method = nth(found.methods.clone(), index)?;
+        let first = each_value(method.arguments.clone(), &values)?;
+        Some((method.function, first))
+    }
+
+    /// `depth` is how long a chain of parts may lie behind a term.
+    pub(super) fn values(
+        &mut self,
+        generics: &Generics<'_>,
+        arguments: &SmallVec<TermId>,
+        depth: u32,
+    ) -> Option<Values>
+        requires arguments { AreBelow (count_of self.old) arguments.now }
+        requires in_order { HasTermsInOrder generics.now }
+        ensures learns {
+            Learns self.old self.new λ c. (own : Items Concrete)
+              → traverse (value_of c) arguments.now ≡ some own
+              → IfSome result (FindsTerms c depth (generics_of generics.now) own)
+        }
+        ensures items { KeepsItems self.old self.new }
+        ensures accepting { StaysAccepting self.old self.new }
+        ensures has { IfSome result (AreFoundBelow (count_of self.new)) }
+        ensures count {
+            IfSome result λ it. length it ≡ generics.now.parameter_count + length generics.now.terms
+        }
+    {
+        if arguments.len() != generics.parameter_count as usize {
+            return None;
+        }
+
+        let (mut terms, mut values) = (generics.terms.clone(), as_values(arguments.as_slice()));
+        while let Some((witness, index)) = add_values(self, &mut terms, &mut values) {
+            let part = self.part(witness, index, depth);
+            values.push(part);
+        }
+        Some(values)
+    }
+
+    /// Gives `None` for a `Term::Part`. `add_values` stops at one whose witness has a value.
+    fn evaluate(&mut self, term: Term<'_>, values: &Values) -> Option<TermId>
+        requires values { AreFoundBelow (count_of self.old) values.now }
+        requires in_order { NamesBefore (length values.now) term }
+        ensures learns {
+            (depth : ℕ)
+            → Learns self.old self.new λ c. (earlier : Types.Environment)
+                → FindsEach c values.now earlier
+                → Finds c result (
+                    Types.concrete_term c.declarations.target
+                      (parts_within c depth)
+                      earlier
+                      (term_of term))
+        }
+        ensures items { KeepsItems self.old self.new }
+        ensures accepting { StaysAccepting self.old self.new }
+        ensures has { IfSome result λ term. term < count_of self.new }
+    {
+        match term {
+            Term::Type(ty) => self.type_value(ty, values),
+            Term::MaybeUninit(inner) => around(self, Head::MaybeUninit, inner, values),
+            Term::FixedArray(element, length) => around(self, Head::Array(length), element, values),
+            Term::FixedSimd(lane, count) => around(self, Head::Simd(count), lane, values),
+            Term::Array(element, length) => {
+                let number = number(self, length, values)?;
+                around(self, Head::Array(number), Ty::Term(element), values)
+            }
+            Term::Simd(lane, count) => {
+                let lanes = lane_count(self, count, values)?;
+                around(self, Head::Simd(lanes), Ty::Term(lane), values)
+            }
+            Term::Const(number) => Some(constant(self, number)),
+            Term::Named(id, indices) => applied(
+                self,
+                Head::Named(id),
+                SmallVec::new(),
+                indices,
+                values,
+            ),
+            Term::Impl(id, indices) => applied(
+                self,
+                Head::Applied(id),
+                SmallVec::new(),
+                indices,
+                values,
+            ),
+            Term::Apply(witness, indices) => apply(self, witness, indices, values),
+            Term::Part(..) => None,
+        }
+    }
+
+    pub(super) fn part(&mut self, witness: TermId, index: u32, depth: u32) -> Option<TermId>
+        requires { witness < count_of self.old }
+        ensures learns {
+            Learns self.old self.new λ c. IsTrueIn c (Fact.Part witness index depth result)
+        }
+        ensures items { KeepsItems self.old self.new }
+        ensures accepting { StaysAccepting self.old self.new }
+        ensures has { IfSome result λ term. term < count_of self.new }
+    {
+        let wanted = Part {
+            witness,
+            index,
+            depth,
+        };
+        run(self, wanted)
+    }
+
+    pub(super) fn implementation(&self, head: Head) -> Option<Impl<'a>>
+        ensures declared {
+            Knows self.now λ c. IfSome result λ it.
+              (id : ℕ) × (head ≡ Head.Applied id) × (c.declarations.impls id ≡ some (impl_of it))
+        }
+        ensures in_order { IfSome result IsImplInOrder }
+    {
+        let Head::Applied(id) = head else {
+            return None;
+        };
+        let declared = self.declaration(id)?;
+        match declared {
+            Declaration::Impl(found) => Some(found),
+            _ => None,
+        }
+    }
+
+    pub(super) fn type_value(&mut self, ty: Ty, values: &Values) -> Option<TermId>
+        requires values { AreFoundBelow (count_of self.old) values.now }
+        requires in_order { TypeNamesBefore (length values.now) ty }
+        ensures learns {
+            Learns self.old self.new λ c. (earlier : Types.Environment)
+              → FindsEach c values.now earlier
+              → Finds c result (Types.concrete_type c.declarations.target earlier (ty_of ty))
+        }
+        ensures items { KeepsItems self.old self.new }
+        ensures accepting { StaysAccepting self.old self.new }
+        ensures has { IfSome result λ term. term < count_of self.new }
+    {
+        match ty {
+            Ty::Term(index) => value(index, values),
+            _ => Some(self.leaf(Head::Scalar(ty))),
+        }
+    }
+
+    pub(super) fn leaf(&mut self, head: Head) -> TermId
+        requires head { IsHead head }
+        requires count { HasArguments head 0 }
+        ensures learns { Learns self.old self.new λ c. value_of c result ≡ made c head [] }
+        ensures items { KeepsItems self.old self.new }
+        ensures accepting { StaysAccepting self.old self.new }
+        ensures has { result < count_of self.new }
+    {
+        self.intern(head, &[])
+    }
+}
+
+/// Stops at a part whose witness has a value, and gives that value and the part's index. The part's
+/// value has to be pushed next.
+fn add_values<'b>(
+    table: &mut Terms<'_>,
+    terms: &mut List<'b, Term<'b>>,
+    values: &mut Values,
+) -> Option<(TermId, u32)>
+    requires values { AreFoundBelow (count_of table.old) values.old }
+    requires in_order { AreInOrder (length values.old) terms.old }
+    ensures learns {
+        Learns table.old table.new λ c. (depth : ℕ) (all : Types.Environment)
+          → LeadsTo c depth values.old terms.old all
+          → Stops c depth values.new terms.new all result
+    }
+    ensures items { KeepsItems table.old table.new }
+    ensures accepting { StaysAccepting table.old table.new }
+    ensures has { AreFoundBelow (count_of table.new) values.new }
+    ensures witness { IfSome result λ it. it.0 < count_of table.new }
+    ensures count {
+        StopsInOrder (length values.old + length terms.old) values.new terms.new result
+    }
+{
+    while let Some(term) = terms.next() {
+        if let Some(part) = as_part(&term, values) {
+            return Some(part);
+        }
+        let value = table.evaluate(term, values);
+        values.push(value);
+    }
+    None
+}
+
+fn look_for<'a>(table: &Terms<'a>, wanted: Part) -> Option<Finding<'a>>
+    requires { wanted.witness < count_of table.now }
+    ensures { IfSome result λ it. (it.wanted ≡ wanted) × IsFinding table.now it }
+{
+    if wanted.depth == 0 {
+        return None;
+    }
+
+    let (head, arguments) = table.unpack(wanted.witness);
+    let found = table.implementation(head)?;
+    let position = nth(found.parts.clone(), wanted.index)?;
+    if arguments.len() != found.generics.parameter_count as usize {
+        return None;
+    }
+    Some(Finding {
+        wanted,
+        position,
+        values: as_values(arguments.as_slice()),
+        left: found.generics.terms.clone(),
+    })
+}
+
+#[inline(always)]
+fn find_rest<'a>(table: &mut Terms<'a>, mut it: Finding<'a>) -> Next<'a>
+    requires { IsFinding table.old it }
+    ensures { Ends finding (HasFound table.old it.wanted) table.new result }
+{
+    let Some((witness, index)) = add_values(table, &mut it.left, &mut it.values) else {
+        let part = value(it.position, &it.values);
+        return Step::Done(remember_part(table, it.wanted, part));
+    };
+    let inner = Part {
+        witness,
+        index,
+        depth: it.wanted.depth - 1,
+    };
+    Step::Call(inner, it)
+}
+
+fn remember_part(table: &mut Terms<'_>, wanted: Part, part: Option<TermId>) -> Option<TermId>
+    requires has { IfSome part λ term. term < count_of table.old }
+    requires holds { Knows table.old λ c. IsTrueIn c (fact_of wanted part) }
+    ensures { HasFound table.old wanted table.new result }
+{
+    let fact = Fact::Part(wanted.witness, wanted.index, wanted.depth, part);
+    table.remember(wanted.key(), fact);
+    part
+}
+
+fn with_more(
+    table: &mut Terms<'_>,
+    id: ItemId,
+    first: SmallVec<TermId>,
+    more: List<'_, GenericArg>,
+    environment: &Environment,
+) -> Option<Instance>
+    requires first { AreBelow (count_of table.old) first }
+    requires environment { AreBelow (count_of table.old) environment.now }
+    requires more { All (ArgumentIn (length environment.now)) (map generic_arg_of more) }
+    ensures learns {
+        Learns table.old table.new λ c. IfSome result λ it.
+          (later : Items ℕ) × (traverse
+              (read_known (with_terms c environment.now) λ _. none)
+              (map generic_arg_of more)
+            ≡ traverse (value_of c) later)
+          × Means c it.term (Head.Applied id) (first ++ later)
+          × (id ≡ it.function)
+    }
+    ensures items { KeepsItems table.old table.new }
+    ensures accepting { StaysAccepting table.old table.new }
+    ensures has { IfSome result λ it. it.term < count_of table.new }
+{
+    let later = each_known(more, environment)?;
+    Some(Instance {
+        function: id,
+        term: joined(table, Head::Applied(id), first, &later),
+    })
+}
+
+/// The witness and the index, if it is a part of a witness that has a value.
+#[inline]
+fn as_part(term: &Term<'_>, values: &Values) -> Option<(TermId, u32)>
+    requires { NamesBefore (length values.now) term.now }
+    ensures finds {
+        IfSome result λ it. (c : Context) (depth : ℕ) (earlier : Types.Environment)
+          → FindsEach c values.now earlier
+          → Types.concrete_term c.declarations.target
+              (parts_within c depth)
+              earlier
+              (term_of term.now)
+            ≡ bind (value_of c it.0) λ witness. parts_within c depth witness it.1
+    }
+    ensures has { (limit : ℕ) → AreFoundBelow limit values.now → IfSome result λ it. it.0 < limit }
+{
+    let Term::Part(witness, index) = term else {
+        return None;
+    };
+    let found = value(*witness, values)?;
+    Some((found, *index))
+}
+
+fn recall_part(
+    table: &Terms<'_>,
+    key: u64,
+    witness: TermId,
+    index: u32,
+    depth: u32,
+) -> Option<Option<TermId>>
+    ensures has { IfSome result λ part. IfSome part λ term. term < count_of table.now }
+    ensures holds {
+        Knows table.now λ c. IfSome result λ part. IsTrueIn c (Fact.Part witness index depth part)
+    }
+{
+    let fact = table.recall(key)?;
+    let Fact::Part(a, b, d, part) = fact else {
+        return None;
+    };
+    if (a == witness) & (b == index) & (d == depth) {
+        Some(part)
+    } else {
+        None
+    }
+}
+
+/// A term whose one argument is a type.
+fn around(table: &mut Terms<'_>, head: Head, ty: Ty, values: &Values) -> Option<TermId>
+    requires head { IsHead head }
+    requires count { HasArguments head 1 }
+    requires values { AreFoundBelow (count_of table.old) values.now }
+    requires in_order { TypeNamesBefore (length values.now) ty }
+    ensures learns {
+        Learns table.old table.new λ c. (earlier : Types.Environment)
+          → FindsEach c values.now earlier
+          → Finds c result (
+              bind
+                (Types.concrete_type c.declarations.target earlier (ty_of ty))
+                λ it. made c head [ it ])
+    }
+    ensures items { KeepsItems table.old table.new }
+    ensures accepting { StaysAccepting table.old table.new }
+    ensures has { IfSome result λ term. term < count_of table.new }
+{
+    let inner = table.type_value(ty, values)?;
+    Some(table.intern(head, &[inner]))
+}
+
+fn number(table: &Terms<'_>, index: TermIndex, values: &Values) -> Option<u64>
+    requires values { AreFoundBelow (count_of table.now) values.now }
+    requires index { index < length values.now }
+    ensures {
+        Knows table.now λ c. (earlier : Types.Environment)
+          → FindsEach c values.now earlier
+          → IfSome result λ n. Types.lookup earlier index ≡ some (Types.a_const n)
+    }
+{
+    let term = value(index, values)?;
+    let head = table.head(term);
+    match head {
+        Head::Const(number) => Some(number),
+        _ => None,
+    }
+}
+
+/// `None` also if a vector of MIR can't have that many lanes.
+fn lane_count(table: &Terms<'_>, index: TermIndex, values: &Values) -> Option<u32>
+    requires values { AreFoundBelow (count_of table.now) values.now }
+    requires index { index < length values.now }
+    ensures {
+        Knows table.now λ c. (earlier : Types.Environment)
+          → FindsEach c values.now earlier
+          → IfSome result λ n. Types.lookup earlier index ≡ some (Types.a_const n)
+    }
+{
+    let count = number(table, index, values)?;
+    try_u32(count as usize)
+}
+
+fn constant(table: &mut Terms<'_>, number: u64) -> TermId
+    ensures learns {
+        Learns table.old table.new λ c.
+          only_if_ (Types.fits_usize c.declarations.target number) (Types.a_const number)
+          ≡ value_of c result
+    }
+    ensures items { KeepsItems table.old table.new }
+    ensures accepting { StaysAccepting table.old table.new }
+    ensures has { result < count_of table.new }
+{
+    table.leaf(Head::Const(number))
+}
+
+fn apply(
+    table: &mut Terms<'_>,
+    index: TermIndex,
+    indices: List<'_, TermIndex>,
+    values: &Values,
+) -> Option<TermId>
+    requires values { AreFoundBelow (count_of table.old) values.now }
+    requires index { index < length values.now }
+    requires indices { AreBefore (length values.now) indices }
+    ensures learns {
+        Learns table.old table.new λ c. (earlier : Types.Environment)
+          → FindsEach c values.now earlier
+          → Finds c result (
+              bind
+                (traverse (Types.lookup earlier) indices)
+                λ more. bind (Types.lookup earlier index) (Types.apply_witness more))
+    }
+    ensures items { KeepsItems table.old table.new }
+    ensures accepting { StaysAccepting table.old table.new }
+    ensures has { IfSome result λ term. term < count_of table.new }
+{
+    let witness = value(index, values)?;
+    let (head, first) = table.unpack(witness);
+    match head {
+        Head::Applied(id) => applied(table, Head::Applied(id), first, indices, values),
+        _ => None,
+    }
+}
+
+/// A term with the `first` arguments, and then the values at these indices.
+fn applied(
+    table: &mut Terms<'_>,
+    head: Head,
+    first: SmallVec<TermId>,
+    indices: List<'_, TermIndex>,
+    values: &Values,
+) -> Option<TermId>
+    requires head { IsHead head }
+    requires count { (count : ℕ) → HasArguments head count }
+    requires first { AreBelow (count_of table.old) first }
+    requires values { AreFoundBelow (count_of table.old) values.now }
+    requires indices { AreBefore (length values.now) indices }
+    ensures learns {
+        Learns table.old table.new λ c. (earlier : Types.Environment)
+          → FindsEach c values.now earlier
+          → (own : Items Concrete) → traverse (value_of c) first ≡ some own
+          → Finds c result (
+              bind
+                (traverse (Types.lookup earlier) indices)
+                λ more. made c head (own ++ more))
+    }
+    ensures items { KeepsItems table.old table.new }
+    ensures accepting { StaysAccepting table.old table.new }
+    ensures has { IfSome result λ term. term < count_of table.new }
+{
+    let later = each_value(indices, values)?;
+    Some(joined(table, head, first, &later))
+}
+
+fn joined(
+    table: &mut Terms<'_>,
+    head: Head,
+    first: SmallVec<TermId>,
+    later: &SmallVec<TermId>,
+) -> TermId
+    requires head { IsHead head }
+    requires count { (count : ℕ) → HasArguments head count }
+    requires first { AreBelow (count_of table.old) first }
+    requires later { AreBelow (count_of table.old) later.now }
+    ensures learns { Learns table.old table.new λ c. Means c result head (first ++ later.now) }
+    ensures items { KeepsItems table.old table.new }
+    ensures accepting { StaysAccepting table.old table.new }
+    ensures has { result < count_of table.new }
+{
+    let mut all = first;
+    all.extend_from_slice(later.as_slice());
+    table.intern(head, all.as_slice())
+}
+
+pub(super) fn all_of(table: &Terms<'_>, values: &Values) -> Option<Environment>
+    requires { AreFoundBelow (count_of table.now) values.now }
+    ensures has { IfSome result (AreBelow (count_of table.now)) }
+    ensures count { IfSome result λ terms. length terms ≡ length values.now }
+    ensures values {
+        Knows table.now λ c.
+          IfSome result
+            λ terms. (values.now ≡ map Some terms) × (all is_some (map (value_of c) terms) ≡ true)
+    }
+{
+    let mut terms = Table::new();
+    for index in 0..values.len() {
+        let term = values.item(index)?;
+        terms.push(term);
+    }
+    Some(terms)
+}
+
+pub(super) fn first_of(terms: &SmallVec<TermId>) -> TermId
+    requires { 0 < length terms.now }
+    ensures finds { slice_get terms.now 0 ≡ Some result }
+    ensures has { (limit : ℕ) → AreBelow limit terms.now → result < limit }
+{
+    *at(terms.as_slice(), 0)
+}
+
+fn as_values(terms: &[TermId]) -> Values
+    ensures finds { result ≡ map Some terms.now }
+    ensures has { (limit : ℕ) → AreBelow limit terms.now → AreFoundBelow limit result }
+{
+    let mut values = Table::with_room(16);
+    for term in terms {
+        values.push(Some(*term));
+    }
+    values
+}
+
+fn value(index: TermIndex, values: &Values) -> Option<TermId>
+    requires { index < length values.now }
+    ensures finds {
+        (c : Context) (earlier : Types.Environment)
+        → FindsEach c values.now earlier
+        → Finds c result (Types.lookup earlier index)
+    }
+    ensures has {
+        (limit : ℕ) → AreFoundBelow limit values.now → IfSome result λ term. term < limit
+    }
+{
+    values.item(index)
+}
+
+fn each_value(mut indices: List<'_, TermIndex>, values: &Values) -> Option<SmallVec<TermId>>
+    requires { AreBefore (length values.now) indices }
+    ensures finds {
+        (c : Context) (earlier : Types.Environment)
+        → FindsEach c values.now earlier
+        → IfSome result
+            λ terms. traverse (Types.lookup earlier) indices ≡ traverse (value_of c) terms
+    }
+    ensures has { (limit : ℕ) → AreFoundBelow limit values.now → IfSome result (AreBelow limit) }
+{
+    let mut terms = SmallVec::new();
+    while let Some(index) = indices.next() {
+        let term = value(index, values)?;
+        terms.push(term);
+    }
+    Some(terms)
+}
+
+fn known(argument: GenericArg, environment: &Environment) -> Option<TermId>
+    requires { ArgumentIn (length environment.now) (generic_arg_of argument) }
+    ensures finds {
+        IfSome result λ term.
+          (index : ℕ) × (generic_arg_of argument ≡ Syntax.known index)
+          × (slice_get environment.now index ≡ Some term)
+    }
+    ensures has {
+        (limit : ℕ) → AreBelow limit environment.now → IfSome result λ term. term < limit
+    }
+{
+    match argument {
+        GenericArg::Known(index) => Some(environment.item(index)),
+        _ => None,
+    }
+}
+
+pub(super) fn each_known(
+    mut arguments: List<'_, GenericArg>,
+    environment: &Environment,
+) -> Option<SmallVec<TermId>>
+    requires { All (ArgumentIn (length environment.now)) (map generic_arg_of arguments) }
+    ensures finds {
+        (c : Context)
+        → IfSome result λ terms.
+          traverse
+            (read_known (with_terms c environment.now) λ _. none)
+            (map generic_arg_of arguments)
+          ≡ traverse (value_of c) terms
+    }
+    ensures has { (limit : ℕ) → AreBelow limit environment.now → IfSome result (AreBelow limit) }
+{
+    let mut terms = SmallVec::new();
+    while let Some(argument) = arguments.next() {
+        let term = known(argument, environment)?;
+        terms.push(term);
+    }
+    Some(terms)
+}

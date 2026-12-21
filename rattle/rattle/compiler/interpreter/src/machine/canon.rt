@@ -1,0 +1,801 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! A hash of a machine's state that two runs reaching the same state agree on, though their
+//! addresses, block ids, access counts and type handles differ. `docs/explorer.md` in Danger's
+//! repository states what it assumes.
+//!
+//! A block is known by its name (`Block::name`), which a static or a thread's copy of one gets from
+//! what it is and any other block from the lowest free slot of the thread that made it. A pointer
+//! hashes as its block's name and its offset, so a block hashes alone, and memory hashes as the sum
+//! of its blocks' hashes, each kept from one state to the next while its block is unwritten.
+//!
+//! Views and accesses are compared only by whether a view holds an access. So a thread's accesses
+//! that the history holds are hashed by their run: the accesses that no view's count for the
+//! thread falls between. A view's count is hashed as how many of the thread's runs it holds.
+
+use crate::denotation::frame::{Frame, ScopeKind};
+use crate::language::bytes::{Byte, Range};
+use crate::language::value::{BlockId, Pointer, Provenance, Symbol, Value};
+use crate::machine::lazy_statics::FIRST_STATIC;
+use crate::machine::memory::{Block, BlockKind, CHUNK, Part};
+use crate::machine::view::{AccessId, ThreadId, View};
+use crate::machine::world::World;
+use crate::types::Types;
+use base::ItemId;
+use layout::Concrete;
+use mir::Entry;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+
+const MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[total]
+fn mix(hash: u64, word: u64) -> u64 {
+    let mixed = (hash ^ word).wrapping_mul(MULTIPLIER);
+    mixed ^ (mixed >> 29)
+}
+
+#[total]
+fn finish(hash: u64) -> u64 {
+    let mut mixed = hash ^ (hash >> 33);
+    mixed = mixed.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    mixed ^= mixed >> 33;
+    mixed = mixed.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    mixed ^ (mixed >> 33)
+}
+
+/// What hashing a block gives before its pointers into other blocks are named: a hash of the rest,
+/// and each such pointer's block and offset, in order. A pointer is named afresh each time, as the
+/// block it points to may have been freed, and its slot taken by another.
+#[derive(Drop)]
+#[partial]
+struct Digest {
+    plain: u64,
+    /// Each pointer's block and address, or `STRAY` for a byte of one that isn't whole.
+    pointers: Vec<(BlockId, u64)>,
+}
+
+const STRAY: u64 = u64::MAX;
+
+/// The digests of blocks and of their chunks of bytes that the hash has walked, by allocation. A
+/// write copies a shared block or chunk, so one that is still the same allocation still holds the
+/// same. Each digest is kept with a weak pointer, which keeps the allocation's address from being
+/// reused but not its contents alive.
+#[derive(Default, Drop)]
+#[partial]
+pub(crate) struct Digests {
+    by_block: HashMap<usize, (Weak<Block>, Digest)>,
+    by_chunk: HashMap<usize, (Weak<Vec<Byte>>, Digest)>,
+    /// The sum of a part of memory's block hashes, for a part whose pointers all go to statics,
+    /// which never move or end, so its sum holds while the part is the same allocation.
+    by_part: HashMap<usize, (Weak<Part>, u64)>,
+    by_type: HashMap<Concrete, u64>,
+}
+
+impl Digests {
+    pub(crate) fn forget_types(&mut self) {
+        self.by_type.clear();
+    }
+}
+
+const MOST_DIGESTS: usize = 1 << 17;
+
+#[derive(Drop)]
+#[partial]
+pub(crate) struct Canon<'t, 'a> {
+    types: &'t Types<'a>,
+    world: &'t World,
+    digests: &'t mut Digests,
+    hash: u64,
+    runs: Vec<Vec<u64>>,
+}
+
+impl<'t, 'a> Canon<'t, 'a> {
+    pub(crate) fn new(types: &'t Types<'a>, world: &'t World, digests: &'t mut Digests, views: &[&View]) -> Self {
+        if digests.by_block.len() > MOST_DIGESTS {
+            digests.by_block.clear();
+        }
+        if digests.by_type.len() > MOST_DIGESTS {
+            digests.by_type.clear();
+        }
+        if digests.by_part.len() > MOST_DIGESTS {
+            digests.by_part.clear();
+        }
+        if digests.by_chunk.len() > MOST_DIGESTS {
+            digests.by_chunk.clear();
+        }
+        let mut canon = Canon {
+            types,
+            world,
+            digests,
+            hash: 0x6a09_e667_f3bc_c908,
+            runs: Vec::new(),
+        };
+        canon.collect_runs(views);
+        canon
+    }
+
+    pub(crate) fn word(&mut self, word: u64) {
+        self.hash = mix(self.hash, word);
+    }
+
+    fn collect_runs(&mut self, views: &[&View]) {
+        let world = self.world;
+        if world.history.lines.is_empty() {
+            return;
+        }
+        let mut held: Vec<Vec<u64>> = Vec::new();
+        let mut cuts: Vec<Vec<u64>> = Vec::new();
+        for part in world.history.lines.parts() {
+            for line in part.values() {
+                for (id, _) in line.accesses.iter() {
+                    note(&mut held, id.thread, id.count);
+                }
+                for atomic in line.atomics.iter() {
+                    for message in atomic.messages.iter() {
+                        note(&mut held, message.access.thread, message.access.count);
+                        note_view(&mut cuts, &message.view);
+                    }
+                }
+            }
+        }
+        for view in views {
+            note_view(&mut cuts, view);
+        }
+        note_view(&mut cuts, &world.history.fenced);
+        for view in world.history.woken.values() {
+            note_view(&mut cuts, view);
+        }
+        for (thread, counts) in held.iter_mut().enumerate() {
+            counts.sort_unstable();
+            counts.dedup();
+            let bounds = match cuts.get_mut(thread) {
+                Some(found) => {
+                    found.sort_unstable();
+                    found.dedup();
+                    found.as_slice()
+                }
+                None => &[],
+            };
+            self.runs.push(runs_of(counts, bounds));
+        }
+    }
+
+    fn run(&self, thread: ThreadId, count: u64) -> u64 {
+        if count == 0 {
+            return 0;
+        }
+        match self.runs.get(thread) {
+            Some(ends) => ends.partition_point(|end| *end < count) as u64 + 1,
+            None => 1,
+        }
+    }
+
+    fn runs_held(&self, thread: ThreadId, count: u64) -> u64 {
+        match self.runs.get(thread) {
+            Some(ends) => ends.partition_point(|end| *end <= count) as u64,
+            None => 0,
+        }
+    }
+
+    fn access(&mut self, access: AccessId) {
+        let run = self.run(access.thread, access.count);
+        self.word(access.thread as u64);
+        self.word(run);
+    }
+
+    pub(crate) fn view(&mut self, view: &View) {
+        let mut len = view.counts.len().min(self.runs.len());
+        while len > 0 {
+            let count = view.counts.get(len - 1).copied().unwrap_or(0);
+            if self.runs_held(len - 1, count) != 0 {
+                break;
+            }
+            len -= 1;
+        }
+        self.word(len as u64);
+        for thread in 0..len {
+            let count = view.counts.get(thread).copied().unwrap_or(0);
+            self.word(self.runs_held(thread, count));
+        }
+    }
+
+    fn into_block(&self, block: BlockId, address: u64) -> u64 {
+        into_block_info(self.world, block, address).0
+    }
+
+    pub(crate) fn pointer(&mut self, pointer: Pointer) {
+        match pointer.provenance {
+            Provenance::None => {
+                self.word(1);
+                self.word(pointer.address);
+            }
+            Provenance::Block(block) => {
+                let word = self.into_block(block, pointer.address);
+                self.word(word);
+            }
+            Provenance::Symbol(_) => {
+                let symbol = self.symbol(pointer);
+                self.word(3);
+                self.word(symbol);
+            }
+        }
+    }
+
+    fn symbol(&mut self, pointer: Pointer) -> u64 {
+        let types = self.types;
+        match types.symbol_of(pointer) {
+            Some(Symbol::Function(callee)) => {
+                let mut hash = mix(1, callee.id.to_bits());
+                for argument in callee.generic_args.iter() {
+                    hash = mix(hash, self.type_hash(*argument));
+                }
+                hash
+            }
+            Some(Symbol::CFunction(id)) => mix(2, id.to_bits()),
+            Some(Symbol::Table(witness)) => mix(3, self.type_hash(*witness)),
+            None => mix(4, pointer.address),
+        }
+    }
+
+    /// A handle means something only to the table that made it, so a type hashes as its structure.
+    pub(crate) fn type_hash(&mut self, ty: Concrete) -> u64 {
+        if let Some(hash) = self.digests.by_type.get(&ty) {
+            return *hash;
+        }
+        let types = self.types;
+        let hash = match types.view(ty) {
+            layout::View::Scalar(scalar) => {
+                base::hash_with(1, format!("{scalar:?}").as_bytes())
+            }
+            layout::View::Array(element, length) => mix(mix(2, self.type_hash(element)), length),
+            layout::View::Simd(lane, count) => mix(mix(3, self.type_hash(lane)), count),
+            layout::View::MaybeUninit(inner) => mix(4, self.type_hash(inner)),
+            layout::View::Const(value) => mix(5, value),
+            layout::View::Instance(id) => self.instance_hash(6, id, ty),
+            layout::View::Witness(id) => self.instance_hash(7, id, ty),
+        };
+        self.digests.by_type.insert(ty, hash);
+        hash
+    }
+
+    fn instance_hash(&mut self, kind: u64, id: ItemId, ty: Concrete) -> u64 {
+        let types = self.types;
+        let mut hash = mix(kind, id.to_bits());
+        for argument in types.arguments_of(ty) {
+            hash = mix(hash, self.type_hash(argument));
+        }
+        hash
+    }
+
+    pub(crate) fn value(&mut self, whole: &Value) {
+        match whole {
+            Value::Unit => self.word(11),
+            Value::Bool(holds) => self.word(if *holds { 13 } else { 12 }),
+            Value::Int(..) => {
+                let bits = whole.bits().unwrap_or(0);
+                self.word(14);
+                self.word(bits as u64);
+                self.word((bits >> 64) as u64);
+            }
+            Value::Float(float) => {
+                self.word(15);
+                self.word(float.bits().unwrap_or(u64::MAX));
+            }
+            Value::Pointer(pointer) => self.pointer(*pointer),
+            Value::AnyBytes(ty, bytes) => {
+                let hash = self.type_hash(*ty);
+                self.word(16);
+                self.word(hash);
+                self.bytes(bytes, Byte::Uninit);
+            }
+            Value::Aggregate(ty, variant, fields, repeats, _) if fields.is_empty() => {
+                let hash = self.type_hash(*ty);
+                self.word(17);
+                self.word(hash);
+                self.word(*variant as u64);
+                self.word(*repeats);
+                self.word(0);
+            }
+            Value::Aggregate(..) => self.aggregate(whole),
+        }
+    }
+
+    #[inline(never)]
+    fn aggregate(&mut self, whole: &Value) {
+        let mut pending = vec![whole];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Unit => self.word(11),
+                Value::Bool(holds) => self.word(if *holds { 13 } else { 12 }),
+                Value::Int(..) => {
+                    let bits = value.bits().unwrap_or(0);
+                    self.word(14);
+                    self.word(bits as u64);
+                    self.word((bits >> 64) as u64);
+                }
+                Value::Float(float) => {
+                    self.word(15);
+                    self.word(float.bits().unwrap_or(u64::MAX));
+                }
+                Value::Pointer(pointer) => self.pointer(*pointer),
+                Value::AnyBytes(ty, bytes) => {
+                    let hash = self.type_hash(*ty);
+                    self.word(16);
+                    self.word(hash);
+                    self.bytes(bytes, Byte::Uninit);
+                }
+                Value::Aggregate(ty, variant, fields, repeats, _) => {
+                    let hash = self.type_hash(*ty);
+                    self.word(17);
+                    self.word(hash);
+                    self.word(*variant as u64);
+                    self.word(*repeats);
+                    self.word(fields.len() as u64);
+                    for field in fields.iter().rev() {
+                        pending.push(field);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bytes after the last that differs from `initial` count as `initial`. A pointer's eight bytes
+    /// hash as the pointer.
+    fn bytes(&mut self, bytes: &[Byte], initial: Byte) {
+        let mut length = bytes.len();
+        while length > 0 && bytes.get(length - 1) == Some(&initial) {
+            length -= 1;
+        }
+        self.word(length as u64);
+        let mut at = 0;
+        while at < length {
+            let Some(byte) = bytes.get(at) else {
+                break;
+            };
+            match *byte {
+                Byte::Uninit => {
+                    self.word(0x100);
+                    at += 1;
+                }
+                Byte::Init(number, Provenance::None) => {
+                    self.word(number as u64);
+                    at += 1;
+                }
+                Byte::Init(number, provenance) => match whole_pointer(bytes, at, provenance) {
+                    Some(address) => {
+                        self.pointer(Pointer {
+                            address,
+                            provenance,
+                        });
+                        at += 8;
+                    }
+                    None => {
+                        self.word(0x200 | number as u64);
+                        match provenance {
+                            Provenance::Block(target) => {
+                                let word = self.into_block(target, STRAY);
+                                self.word(word);
+                            }
+                            _ => self.word(0x302),
+                        }
+                        at += 1;
+                    }
+                },
+            }
+        }
+    }
+
+    pub(crate) fn frame(&mut self, frame: &Frame<'_>) {
+        self.word(match frame.entry {
+            Entry::Start => 21,
+            _ => 22,
+        });
+        let result = self.type_hash(frame.result);
+        self.word(result);
+        self.word(frame.destination as u64);
+        self.word(frame.landed as u64);
+        self.environment(&frame.context.environment);
+        self.word(frame.scopes.len() as u64);
+        for scope in frame.scopes.iter() {
+            match &scope.kind {
+                ScopeKind::Plain => self.word(31),
+                ScopeKind::Block => self.word(32),
+                ScopeKind::Loop => self.word(33),
+                ScopeKind::Storage(pointer, size) => {
+                    self.word(34);
+                    self.pointer(*pointer);
+                    self.word(*size);
+                }
+                ScopeKind::Witness(outer) => {
+                    self.word(35);
+                    self.word(outer.local_count as u64);
+                    self.environment(&outer.environment);
+                }
+                ScopeKind::Tail => self.word(36),
+            }
+            self.word(scope.rest.address() as u64);
+        }
+        self.word(frame.context.locals.len() as u64);
+        for variable in frame.context.locals.iter() {
+            match &variable.value {
+                Some(value) => self.value(value),
+                None => self.word(40),
+            }
+        }
+    }
+
+    fn environment(&mut self, environment: &layout::Environment) {
+        let count = environment.len();
+        self.word(count as u64);
+        for index in 0..count {
+            match environment.lookup(index) {
+                Ok(term) => {
+                    let hash = self.type_hash(term);
+                    self.word(hash);
+                }
+                Err(_) => self.word(41),
+            }
+        }
+    }
+
+    /// Where an address is: in a block, by its number and offset, or just the number.
+    fn address(&mut self, address: u64) {
+        let world = self.world;
+        let range = Range {
+            start: address,
+            size: 1,
+        };
+        match world.memory.overlapping(range) {
+            Some(block) => self.pointer(Pointer::into_block(block, address)),
+            None => self.pointer(Pointer::without_provenance(address)),
+        }
+    }
+
+    /// Hashes the futexes that threads wait on, and then memory and its history. Statics and thread
+    /// locals need no hash of their own: which there are follows from which blocks have their names.
+    pub(crate) fn finish(mut self, thread_count: usize) -> u64 {
+        let world = self.world;
+        self.word(world.history.has_spawned as u64);
+
+        for thread in 0..thread_count {
+            self.word(0x500);
+            for sleeper in world.sleepers.iter() {
+                if sleeper.thread == thread {
+                    match sleeper.futex {
+                        Some(address) => self.address(address),
+                        None => self.word(0x501),
+                    }
+                    self.word(sleeper.deadline.is_some() as u64);
+                }
+            }
+        }
+
+        self.memory();
+        self.history();
+        finish(self.hash)
+    }
+
+    fn memory(&mut self) {
+        let world = self.world;
+        let mut sum = 0u64;
+        for part in world.memory.blocks.parts() {
+            let part_key = Arc::as_ptr(part).addr();
+            if let Some((_, part_sum)) = self.digests.by_part.get(&part_key) {
+                sum = sum.wrapping_add(*part_sum);
+                continue;
+            }
+            let mut part_sum = 0u64;
+            let mut is_lasting = true;
+            for found in part.values() {
+                let key = Arc::as_ptr(found).addr();
+                if let Some((_, digest)) = self.digests.by_block.get(&key) {
+                    let mut hash = digest.plain;
+                    for (block, address) in digest.pointers.iter() {
+                        let (word, is_static) = into_block_info(world, *block, *address);
+                        is_lasting &= is_static;
+                        hash = mix(hash, word);
+                    }
+                    part_sum = part_sum.wrapping_add(finish(hash));
+                    continue;
+                }
+                let digest = self.digest(found);
+                let mut hash = digest.plain;
+                for (block, address) in digest.pointers.iter() {
+                    let (word, is_static) = into_block_info(world, *block, *address);
+                    is_lasting &= is_static;
+                    hash = mix(hash, word);
+                }
+                self.digests.by_block.insert(key, (Arc::downgrade(found), digest));
+                part_sum = part_sum.wrapping_add(finish(hash));
+            }
+            if is_lasting {
+                self.digests.by_part.insert(part_key, (Arc::downgrade(part), part_sum));
+            }
+            sum = sum.wrapping_add(part_sum);
+        }
+        self.word(world.memory.blocks.len() as u64);
+        self.word(sum);
+    }
+
+    /// A block's hash but for its pointers into blocks. It takes bytes after the last that differs
+    /// from the initial one as that, and hashes each whole chunk before them by its cached digest.
+    fn digest(&mut self, block: &Block) -> Digest {
+        let initial = block.initial_byte();
+        let mut plain = mix(mix(0x700, block.name), kind_code(block.kind));
+        plain = mix(plain, block.addresses.size);
+        plain = mix(plain, block.is_exposed as u64 | (block.is_writable as u64) << 1);
+        plain = mix(plain, block.holes.len() as u64);
+        for hole in block.holes.iter() {
+            plain = mix(plain, hole.start.wrapping_sub(block.addresses.start));
+            plain = mix(plain, hole.size);
+        }
+        let written = &block.written;
+        let mut length = written.len();
+        while length > 0 && written.get(length - 1) == Some(initial) {
+            length -= 1;
+        }
+        plain = mix(plain, length as u64);
+        let mut pointers = Vec::new();
+        for (index, chunk) in written.chunks.iter().enumerate() {
+            let start = index * CHUNK;
+            if start >= length {
+                break;
+            }
+            let part_plain = if start + chunk.len() <= length {
+                self.chunk_digest(chunk, &mut pointers)
+            } else {
+                let part = self.bytes_digest(chunk.get(..length - start).unwrap_or(&[]));
+                pointers.extend(part.pointers.iter().copied());
+                part.plain
+            };
+            plain = mix(plain, part_plain);
+        }
+        Digest { plain, pointers }
+    }
+
+    fn chunk_digest(&mut self, chunk: &Arc<Vec<Byte>>, pointers: &mut Vec<(BlockId, u64)>) -> u64 {
+        let key = Arc::as_ptr(chunk).addr();
+        if let Some((_, digest)) = self.digests.by_chunk.get(&key) {
+            pointers.extend(digest.pointers.iter().copied());
+            return digest.plain;
+        }
+        let digest = self.bytes_digest(chunk);
+        let plain = digest.plain;
+        pointers.extend(digest.pointers.iter().copied());
+        self.digests.by_chunk.insert(key, (Arc::downgrade(chunk), digest));
+        plain
+    }
+
+    /// A pointer's eight bytes hash as the pointer, and a byte of one that isn't whole hashes with
+    /// its block.
+    fn bytes_digest(&mut self, bytes: &[Byte]) -> Digest {
+        let mut plain = mix(0x800, bytes.len() as u64);
+        let mut pointers = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let Some(byte) = bytes.get(at) else {
+                break;
+            };
+            match *byte {
+                Byte::Uninit => {
+                    plain = mix(plain, 0x100);
+                    at += 1;
+                }
+                Byte::Init(number, Provenance::None) => {
+                    plain = mix(plain, number as u64);
+                    at += 1;
+                }
+                Byte::Init(number, provenance) => match whole_pointer(bytes, at, provenance) {
+                    Some(address) => {
+                        match provenance {
+                            Provenance::Block(target) => {
+                                plain = mix(plain, 0x300);
+                                pointers.push((target, address));
+                            }
+                            _ => {
+                                let symbol = self.symbol(Pointer {
+                                    address,
+                                    provenance,
+                                });
+                                plain = mix(mix(plain, 0x301), symbol);
+                            }
+                        }
+                        at += 8;
+                    }
+                    None => {
+                        plain = mix(plain, 0x200 | number as u64);
+                        match provenance {
+                            Provenance::Block(target) => pointers.push((target, STRAY)),
+                            _ => plain = mix(plain, 0x302),
+                        }
+                        at += 1;
+                    }
+                },
+            }
+        }
+        Digest { plain, pointers }
+    }
+
+    fn history(&mut self) {
+        let world = self.world;
+        if world.history.lines.is_empty() {
+            self.word(0);
+            self.word(0);
+        } else {
+            let mut accesses: Vec<[u64; 6]> = Vec::new();
+            let mut atomics: Vec<(u64, u64, u64, usize)> = Vec::new();
+            let mut found_atomics = Vec::new();
+            for part in world.history.lines.parts() {
+                for ((block, _), line) in part.iter() {
+                    let Some(found) = world.memory.find(*block) else {
+                        continue;
+                    };
+                    let number = found.name;
+                    let start = found.addresses.start;
+                    for (id, access) in line.accesses.iter() {
+                        accesses.push([
+                            number,
+                            access.location.addresses.start.wrapping_sub(start),
+                            access.location.addresses.size,
+                            access.writes as u64 | (access.is_atomic as u64) << 1,
+                            id.thread as u64,
+                            self.run(id.thread, id.count),
+                        ]);
+                    }
+                    for atomic in line.atomics.iter() {
+                        atomics.push((
+                            number,
+                            atomic.addresses.start.wrapping_sub(start),
+                            atomic.addresses.size,
+                            found_atomics.len(),
+                        ));
+                        found_atomics.push(atomic);
+                    }
+                }
+            }
+            accesses.sort_unstable();
+            accesses.dedup();
+            self.word(accesses.len() as u64);
+            for access in accesses {
+                for word in access {
+                    self.word(word);
+                }
+            }
+
+            atomics.sort_unstable();
+            self.word(atomics.len() as u64);
+            for (number, offset, size, index) in atomics {
+                self.word(number);
+                self.word(offset);
+                self.word(size);
+                let Some(atomic) = found_atomics.get(index) else {
+                    continue;
+                };
+                self.word(atomic.messages.len() as u64);
+                for message in atomic.messages.iter() {
+                    self.access(message.access);
+                    self.bytes(&message.bytes, Byte::Uninit);
+                    self.view(&message.view);
+                    self.word(message.is_update as u64);
+                }
+            }
+        }
+
+        self.view(&world.history.fenced);
+        if world.history.woken.is_empty() {
+            self.word(0);
+        } else {
+            let mut keyed = Vec::with_capacity(world.history.woken.len());
+            for (address, view) in world.history.woken.iter() {
+                let before = self.hash;
+                self.hash = 0;
+                self.address(*address);
+                self.view(view);
+                keyed.push(self.hash);
+                self.hash = before;
+            }
+            keyed.sort_unstable();
+            self.word(keyed.len() as u64);
+            for key in keyed {
+                self.word(key);
+            }
+        }
+    }
+}
+
+/// A pointer into a block, by the block's name and the offset, and whether the target is a static.
+/// One into a freed block is known by the live block its address now falls in, if any, so a
+/// comparison that a CAS makes between it and a live pointer comes out the same in every state with
+/// this hash. One that falls in no live block is only dangling: under a script its address depends
+/// on how many blocks the run placed before it, so hashing the address would tell apart one state
+/// reached by two paths, and a loop that leaves a dangling reference would never repeat a state.
+fn into_block_info(world: &World, block: BlockId, address: u64) -> (u64, bool) {
+    if address == STRAY {
+        return match world.memory.find(block) {
+            Some(found) => (mix(6, found.name), block >= FIRST_STATIC || found.kind == BlockKind::Static),
+            None => (0x7dead, block >= FIRST_STATIC),
+        };
+    }
+    if let Some(found) = world.memory.find(block) {
+        let offset = address.wrapping_sub(found.addresses.start);
+        let is_static = block >= FIRST_STATIC || found.kind == BlockKind::Static;
+        return (mix(mix(2, found.name), offset), is_static);
+    }
+    let byte = Range {
+        start: address,
+        size: 1,
+    };
+    let word = match world.memory.overlapping(byte).and_then(|live| world.memory.find(live)) {
+        Some(live) => mix(mix(4, live.name), address.wrapping_sub(live.addresses.start)),
+        None => 5,
+    };
+    (word, block >= FIRST_STATIC)
+}
+
+fn note(counts: &mut Vec<Vec<u64>>, thread: ThreadId, count: u64) {
+    if count == 0 {
+        return;
+    }
+    while counts.len() <= thread {
+        counts.push(Vec::new());
+    }
+    if let Some(found) = counts.get_mut(thread) {
+        found.push(count);
+    }
+}
+
+fn note_view(cuts: &mut Vec<Vec<u64>>, view: &View) {
+    for (thread, count) in view.counts.iter().enumerate() {
+        while cuts.len() <= thread {
+            cuts.push(Vec::new());
+        }
+        if let Some(found) = cuts.get_mut(thread) {
+            found.push(*count);
+        }
+    }
+}
+
+fn runs_of(held: &[u64], cuts: &[u64]) -> Vec<u64> {
+    let mut ends: Vec<u64> = Vec::new();
+    let mut next_cut = 0;
+    let mut is_open = false;
+    for count in held {
+        while cuts.get(next_cut).is_some_and(|cut| cut < count) {
+            is_open = false;
+            next_cut += 1;
+        }
+        if is_open && let Some(end) = ends.last_mut() {
+            *end = *count;
+        } else {
+            ends.push(*count);
+            is_open = true;
+        }
+    }
+    ends
+}
+
+#[total]
+fn kind_code(kind: BlockKind) -> u64 {
+    match kind {
+        BlockKind::Stack => 1,
+        BlockKind::Pages => 2,
+        BlockKind::Static => 3,
+        BlockKind::ThreadLocal => 4,
+    }
+}
+
+/// The address that eight bytes from `at` hold, if each has this provenance.
+fn whole_pointer(bytes: &[Byte], at: usize, provenance: Provenance) -> Option<u64> {
+    let mut address = 0u64;
+    for index in 0..8 {
+        match bytes.get(at + index)? {
+            Byte::Init(number, own) if *own == provenance => {
+                address |= (*number as u64) << (8 * index);
+            }
+            _ => return None,
+        }
+    }
+    Some(address)
+}

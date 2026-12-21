@@ -1,0 +1,448 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on bits are the same at every width, and what lowering builds from them.
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use lane, per, result, units
+from Rattle.lanes_theory.specs.Lemmas.Each use lane-Each, lane-shl, lane-shr, lane_test
+from Rattle.lanes_theory.specs.Lemmas.Words use
+    bits_inside, lane-cut, lane-lt, lane_field, lane_splat, lanes_decide
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Lanes use on_lanes
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, Cond, LaneOp, VectorOp
+from Rattle.wide_run.specs.Run use Floats
+from RattleIntegers.Integer use negsuc, pos
+from RattleLemmas.Lanes use ones_if
+from RattleLemmas.Proofs.Bits.Masks use bit_and-lt-two-pow, bit_and_field, bit_xor_parts
+from RattleLemmas.Proofs.Numbers use
+    div-two-pow-div, div-two-pow-lt, mod-two-pow-add, two-pow-sub-one-lt
+from RattleLemmas.Proofs.Tests use
+    Passes-eqb_self, Passes-leb, Passes-ltb, Passes-not-leb, Passes-not-ltb, eq_of_Passes-eqb
+from RattleLemmas.Proofs.Widths use to_ℤ-negsuc, to_ℤ-pos, two-pow-bits
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width as W, bits, sign_place, to_ℤ, w16, w64
+from RattleLemmas.Words use shift_left, shift_right, sign_bit, truncate
+from native.Bits use
+    bit_and-div-two-pow, bit_and-le_left, bit_and-le_right, bit_and-mod-two-pow,
+    bit_and-two-pow-sub-one, bit_and_comm, bit_or-div-two-pow, bit_or-lt-two-pow,
+    bit_or-mod-two-pow, bit_or-zero, bit_xor-add-bit_and, bit_xor-div-two-pow, bit_xor-lt-two-pow,
+    bit_xor-mod-two-pow, bit_xor-zero, bit_xor_comm, bit_xor_self, mul-two-pow-bit_xor, two-pow-pos,
+    two-pow-pos as pow_pos, zero-bit_and, zero-bit_or
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt, ℕ_discrete as dec_eq
+from native.Nat use
+    add-zero, div-one, mod-eq_of_lt, mod-lt, mod-mod, mul-div_cancel, mul-mod_left, zero-div,
+    zero-mod
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub is_true : (b : Bool) → Passes b → b ≡ true
+is_true true t = refl
+is_true false t = absurd t
+
+pub is_false : (b : Bool) → Passes (not b) → b ≡ false
+is_false true t = absurd t
+is_false false t = refl
+
+-- two tests that hold together
+pub tests_agree : (a b c d : ℕ) → (a < b → c < d) → (c < d → a < b) → ltb a b ≡ ltb c d
+tests_agree a b c d there back = elim (dec_lt a b) [
+  | yes l ↦
+      is_true (ltb a b) (Passes-ltb a b l) ∙ sym (is_true (ltb c d) (Passes-ltb c d (there l)))
+  | no f ↦
+      let not_there : ¬ (c < d) = λ l. f (back l) in
+      is_false (ltb a b) (Passes-not-ltb a b omega)
+      ∙ sym (is_false (ltb c d) (Passes-not-ltb c d omega))
+]
+
+pub lane_and : (w : Width) (a b i : ℕ) → lane w (bit_and a b) i ≡ bit_and (lane w a i) (lane w b i)
+lane_and w a b i =
+    let k = i * bits (width w) in
+    rw (lane_field w (bit_and a b) i, lane_field w a i, lane_field w b i, bit_and-div-two-pow k a b,
+      bit_and-mod-two-pow (bits (width w)) (a / 2 ^ k) (b / 2 ^ k))
+
+pub lane_or : (w : Width) (a b i : ℕ) → lane w (bit_or a b) i ≡ bit_or (lane w a i) (lane w b i)
+lane_or w a b i =
+    let k = i * bits (width w) in
+    rw (lane_field w (bit_or a b) i, lane_field w a i, lane_field w b i, bit_or-div-two-pow k a b,
+      bit_or-mod-two-pow (bits (width w)) (a / 2 ^ k) (b / 2 ^ k))
+
+pub lane_xor : (w : Width) (a b i : ℕ) → lane w (bit_xor a b) i ≡ bit_xor (lane w a i) (lane w b i)
+lane_xor w a b i =
+    let k = i * bits (width w) in
+    rw (lane_field w (bit_xor a b) i, lane_field w a i, lane_field w b i, bit_xor-div-two-pow k a b,
+      bit_xor-mod-two-pow (bits (width w)) (a / 2 ^ k) (b / 2 ^ k))
+
+-- an operation on bits, lane by lane, is that operation on the word
+Each-bits : (φ : Floats) (op : BinOp) (w : Width) (a b : ℕ) (f : ℕ → ℕ → ℕ)
+    → ((x y i : ℕ) → lane w (f x y) i ≡ f (lane w x i) (lane w y i))
+    → ((k x y : ℕ) → x < 2 ^ k → y < 2 ^ k → f x y < 2 ^ k)
+    → ((x y : ℕ) → bin op (width w) x y ≡ f x y)
+    → result φ (LaneOp.Each op) w a b ≡ f (truncate w64 a) (truncate w64 b)
+Each-bits φ op w a b f at small same =
+    let x = truncate w64 a in
+    let y = truncate w64 b in
+    let word : (c : ℕ) → truncate w64 c < 2 ^ 64 = λ c. mod-lt c omega in
+    lanes_decide w (result φ (LaneOp.Each op) w a b) (f x y) (word _)
+      (small 64 x y (word a) (word b))
+      λ i h.
+        lane-Each φ op w a b i h
+        ∙ ap (truncate (width w)) (same (lane w a i) (lane w b i))
+        ∙ mod-eq_of_lt
+            (small (bits (width w)) (lane w a i) (lane w b i) (lane-lt w a i) (lane-lt w b i))
+        ∙ sym (at x y i ∙ ap₂ f (lane-cut w a i h) (lane-cut w b i h))
+
+pub Each-and : (φ : Floats) (w : Width) (a b : ℕ)
+    → result φ (LaneOp.Each BinOp.And) w a b ≡ bit_and (truncate w64 a) (truncate w64 b)
+unfolding bin
+Each-and φ w a b = Each-bits φ BinOp.And w a b bit_and (lane_and w) bit_and-lt-two-pow λ x y. refl
+
+pub Each-or : (φ : Floats) (w : Width) (a b : ℕ)
+    → result φ (LaneOp.Each BinOp.Or) w a b ≡ bit_or (truncate w64 a) (truncate w64 b)
+unfolding bin
+Each-or φ w a b = Each-bits φ BinOp.Or w a b bit_or (lane_or w) bit_or-lt-two-pow λ x y. refl
+
+pub Each-xor : (φ : Floats) (w : Width) (a b : ℕ)
+    → result φ (LaneOp.Each BinOp.Xor) w a b ≡ bit_xor (truncate w64 a) (truncate w64 b)
+unfolding bin
+Each-xor φ w a b = Each-bits φ BinOp.Xor w a b bit_xor (lane_xor w) bit_xor-lt-two-pow λ x y. refl
+
+-- no bit differs only where the numbers are equal
+xor_none : (x y : ℕ) → bit_xor x y ≡ 0 → x ≡ y
+xor_none x y e =
+    let sum = bit_xor-add-bit_and x y in
+    let left = bit_and-le_left x y in let right = bit_and-le_right x y in omega
+
+eqb_apart : (b : Bool) → (Passes b → ⊥) → b ≡ false
+eqb_apart true f = absurd (f tt)
+eqb_apart false f = refl
+
+xor_eqb : (x y : ℕ) → eqb (bit_xor x y) 0 ≡ eqb x y
+xor_eqb x y = elim (dec_eq x y) [
+  | yes e ↦
+      rw (e, bit_xor_self y) (is_true _ (Passes-eqb_self 0) ∙ sym (is_true _ (Passes-eqb_self y)))
+  | no f ↦
+      eqb_apart _ (λ t. f (xor_none x y (eq_of_Passes-eqb _ _ t)))
+      ∙ sym (eqb_apart _ λ t. f (eq_of_Passes-eqb _ _ t))
+]
+
+-- a test for equal lanes reads the bits in which they differ as well as it reads them
+pub equal_by_xor : (φ : Floats) (w u : Width) (a b : ℕ)
+    → result φ (LaneOp.Test Cond.Eq) w (result φ (LaneOp.Each BinOp.Xor) u a b) 0
+      ≡ result φ (LaneOp.Test Cond.Eq) w a b
+unfolding compare
+equal_by_xor φ w u a b = lanes_decide w _ _ (mod-lt _ omega) (mod-lt _ omega) λ i h.
+    let x = lane w a i in
+    let y = lane w b i in
+    let differ : lane w (result φ (LaneOp.Each BinOp.Xor) u a b) i ≡ bit_xor x y =
+      ap (λ (n : ℕ). lane w n i) (Each-xor φ u a b)
+      ∙ lane_xor w (truncate w64 a) (truncate w64 b) i
+      ∙ ap₂ bit_xor (lane-cut w a i h) (lane-cut w b i h) in
+    let none : lane w 0 i ≡ 0 =
+      rw (lane_field w 0 i, zero-div (2 ^ (i * bits (width w))), zero-mod (2 ^ bits (width w))) in
+    lane_test φ Cond.Eq w _ 0 i h
+    ∙ rw (differ, none) (ap (ones_if (width w)) (xor_eqb x y))
+    ∙ sym (lane_test φ Cond.Eq w a b i h)
+
+-- a mask that keeps the low half of a word leaves that half
+pub low_under_mask : (φ : Floats) (u : Width) (x m : ℕ)
+    → bit_and m (2 ^ 32 - 1) ≡ 2 ^ 32 - 1
+    → lane Width.W32 (result φ (LaneOp.Each BinOp.And) u x m) 0 ≡ lane Width.W32 x 0
+unfolding lane
+low_under_mask φ u x m kept =
+    let h : 0 < per Width.W32 = omega in
+    let l = lane Width.W32 x 0 in
+    let ones : lane Width.W32 m 0 ≡ 2 ^ 32 - 1 = omega (bit_and-two-pow-sub-one 32 m) in
+    ap (λ (n : ℕ). lane Width.W32 n 0) (Each-and φ u x m)
+    ∙ lane_and Width.W32 (truncate w64 x) (truncate w64 m) 0
+    ∙ ap₂ bit_and (lane-cut Width.W32 x 0 h) (lane-cut Width.W32 m 0 h ∙ ones)
+    ∙ bit_and-two-pow-sub-one 32 l
+    ∙ mod-eq_of_lt (lane-lt Width.W32 x 0)
+
+-- a mask that keeps the high half of a word leaves that half
+pub high_under_mask : (φ : Floats) (u : Width) (x m : ℕ)
+    → m / 2 ^ 32 ≡ 2 ^ 32 - 1
+    → lane Width.W32 (result φ (LaneOp.Each BinOp.And) u x m) 1 ≡ lane Width.W32 x 1
+unfolding lane
+high_under_mask φ u x m kept =
+    let h : 1 < per Width.W32 = omega in
+    let l = lane Width.W32 x 1 in
+    let ones : lane Width.W32 m 1 ≡ 2 ^ 32 - 1 = omega kept in
+    ap (λ (n : ℕ). lane Width.W32 n 1) (Each-and φ u x m)
+    ∙ lane_and Width.W32 (truncate w64 x) (truncate w64 m) 1
+    ∙ ap₂ bit_and (lane-cut Width.W32 x 1 h) (lane-cut Width.W32 m 1 h ∙ ones)
+    ∙ bit_and-two-pow-sub-one 32 l
+    ∙ mod-eq_of_lt (lane-lt Width.W32 x 1)
+
+pub not_is_xor : (k x : ℕ) → x < 2 ^ k → 2 ^ k - 1 - x ≡ bit_xor x (2 ^ k - 1)
+not_is_xor k x h =
+    let both = bit_xor-add-bit_and x (2 ^ k - 1) in
+    let low : bit_and x (2 ^ k - 1) ≡ x = bit_and-two-pow-sub-one k x ∙ mod-eq_of_lt h in
+    omega (both, low)
+
+word_ones :
+    (w : Width) → truncate w64 (truncate (width w) (2 ^ bits (width w) - 1) * units w) ≡ 2 ^ 64 - 1
+word_ones Width.W8 = refl
+word_ones Width.W16 = refl
+word_ones Width.W32 = refl
+word_ones Width.W64 = refl
+
+pub lane_ones : (w : Width) (i : ℕ) → i < per w → lane w (2 ^ 64 - 1) i ≡ 2 ^ bits (width w) - 1
+lane_ones w i h =
+    ap (λ (n : ℕ). lane w n i) (sym (word_ones w))
+    ∙ lane_splat w (2 ^ bits (width w) - 1) i h
+    ∙ mod-eq_of_lt (two-pow-sub-one-lt (bits (width w)))
+
+lane_not : (w : Width) (a i : ℕ)
+    → a < 2 ^ 64
+    → i < per w
+    → lane w (2 ^ 64 - 1 - a) i ≡ 2 ^ bits (width w) - 1 - lane w a i
+lane_not w a i small h =
+    ap (λ (n : ℕ). lane w n i) (not_is_xor 64 a small)
+    ∙ lane_xor w a (2 ^ 64 - 1) i
+    ∙ ap (bit_xor (lane w a i)) (lane_ones w i h)
+    ∙ sym (not_is_xor (bits (width w)) (lane w a i) (lane-lt w a i))
+
+pub lane_and_not : (φ : Floats) (w u : Width) (a b i : ℕ)
+    → i < per w
+    → lane w (result φ (LaneOp.Vector VectorOp.AndNot) u a b) i
+      ≡ bit_and (2 ^ bits (width w) - 1 - lane w a i) (lane w b i)
+unfolding on_lanes
+lane_and_not φ w u a b i h =
+    let x = truncate w64 a in
+    let y = truncate w64 b in
+    lane-cut w (bit_and (2 ^ 64 - 1 - x) y) i h
+    ∙ lane_and w (2 ^ 64 - 1 - x) y i
+    ∙ ap₂ bit_and
+        (lane_not w x i (mod-lt a omega) h
+          ∙ ap (λ (l : ℕ). 2 ^ bits (width w) - 1 - l) (lane-cut w a i h))
+        (lane-cut w b i h)
+
+-- a mask of all ones or 0 picks one of two lanes
+pub blend : (w : W) (t : Bool) (x y : ℕ)
+    → x < 2 ^ bits w
+    → y < 2 ^ bits w
+    → bit_or (bit_and (ones_if w t) x) (bit_and (2 ^ bits w - 1 - ones_if w t) y) ≡ cond t x y
+blend w true x y small small' =
+    let none : 2 ^ bits w - 1 - (2 ^ bits w - 1) ≡ 0 = omega in
+    let keep : bit_and (2 ^ bits w - 1) x ≡ x =
+      bit_and_comm (2 ^ bits w - 1) x ∙ bit_and-two-pow-sub-one (bits w) x ∙ mod-eq_of_lt small in
+    ap₂ bit_or keep (ap (λ (m : ℕ). bit_and m y) none ∙ zero-bit_and y) ∙ bit_or-zero x
+blend w false x y small small' =
+    let whole : 2 ^ bits w - 1 - 0 ≡ 2 ^ bits w - 1 = omega in
+    let keep : bit_and (2 ^ bits w - 1) y ≡ y =
+      bit_and_comm (2 ^ bits w - 1) y ∙ bit_and-two-pow-sub-one (bits w) y ∙ mod-eq_of_lt small' in
+    ap₂ bit_or (zero-bit_and x) (ap (λ (m : ℕ). bit_and m y) whole ∙ keep) ∙ zero-bit_or y
+
+-- the signed reading of a word with its top bit set
+pub signed_top :
+    (w : W) (x : ℕ) → 2 ^ sign_place w ≤ x → x < 2 ^ bits w → to_ℤ w x ≡ negsuc (2 ^ bits w - suc x)
+signed_top w x l u =
+    let double = two-pow-bits w in
+    let below : x ≡ 2 ^ bits w - suc (2 ^ bits w - suc x) = omega in
+    ap (to_ℤ w) below ∙ to_ℤ-negsuc w (2 ^ bits w - suc x) omega
+
+-- the top bit flipped, where it is clear and where it is set
+pub flip_low : (h x : ℕ) → x < 2 ^ h → bit_xor x (2 ^ h) ≡ x + 2 ^ h
+flip_low h x l =
+    let once : 1 * 2 ^ h ≡ 2 ^ h = omega in
+    let flipped : bit_xor (2 ^ h) x ≡ 2 ^ h + x = rw once at (mul-two-pow-bit_xor h 1 x l) in
+    bit_xor_comm x (2 ^ h) ∙ flipped ∙ omega
+
+pub flip_high : (h x : ℕ) → 2 ^ h ≤ x → x < 2 ^ h * 2 → bit_xor x (2 ^ h) ≡ x - 2 ^ h
+flip_high h x l u =
+    let r = x - 2 ^ h in
+    let whole : 1 * 2 ^ h + r ≡ x = omega in
+    let top : 1 * 2 ^ h + 0 ≡ 2 ^ h = omega in
+    let block = bit_xor_parts h 1 1 r 0 omega (pow_pos h) in
+    rw (whole, top, bit_xor_self 1, bit_xor-zero r) at block ∙ omega
+
+-- the two readings of a flipped word
+signed_low : (w : W) (x : ℕ)
+    → x < 2 ^ sign_place w
+    → to_ℤ w (bit_xor x (2 ^ sign_place w)) ≡ negsuc (2 ^ sign_place w - suc x)
+signed_low w x l =
+    let double = two-pow-bits w in
+    let above : x + 2 ^ sign_place w ≡ 2 ^ bits w - suc (2 ^ sign_place w - suc x) = omega in
+    ap (to_ℤ w) (flip_low (sign_place w) x l ∙ above)
+    ∙ to_ℤ-negsuc w (2 ^ sign_place w - suc x) omega
+
+signed_high : (w : W) (x : ℕ)
+    → 2 ^ sign_place w ≤ x
+    → x < 2 ^ bits w
+    → to_ℤ w (bit_xor x (2 ^ sign_place w)) ≡ pos (x - 2 ^ sign_place w)
+signed_high w x l u =
+    let double = two-pow-bits w in
+    ap (to_ℤ w) (flip_high (sign_place w) x l omega) ∙ to_ℤ-pos w (x - 2 ^ sign_place w) omega
+
+-- an unsigned comparison, from a signed one
+pub biased : (w : Width) (x y : ℕ)
+    → x < 2 ^ bits (width w)
+    → y < 2 ^ bits (width w)
+    → compare Cond.Sgt
+        (width w)
+        (bit_xor x (2 ^ sign_place (width w)))
+        (bit_xor y (2 ^ sign_place (width w)))
+      ≡ compare Cond.Ugt (width w) x y
+unfolding compare
+biased w x y small small' =
+    let v = width w in
+    let H = 2 ^ sign_place v in
+    elim (dec_lt x H) [
+      | yes lx ↦ elim (dec_lt y H) [
+        | yes ly ↦
+            rw (signed_low v x lx, signed_low v y ly)
+              (tests_agree (H - suc x) (H - suc y) y x (λ l. omega) λ l. omega)
+        | no ny ↦
+            rw (signed_low v x lx, signed_high v y omega small')
+              (sym (is_false (ltb y x) (Passes-not-ltb y x omega)))
+      ]
+      | no nx ↦ elim (dec_lt y H) [
+        | yes ly ↦
+            rw (signed_high v x omega small, signed_low v y ly)
+              (sym (is_true (ltb y x) (Passes-ltb y x omega)))
+        | no ny ↦
+            rw (signed_high v x omega small, signed_high v y omega small')
+              (tests_agree (y - H) (x - H) y x (λ l. omega) λ l. omega)
+      ]
+    ]
+
+pub negative : (w : Width) (x : ℕ)
+    → x < 2 ^ bits (width w)
+    → compare Cond.Sgt (width w) 0 x ≡ sign_bit (width w) x
+unfolding compare
+negative w x small =
+    let v = width w in
+    let H = 2 ^ sign_place v in
+    let double = two-pow-bits v in
+    let zero_is : to_ℤ v 0 ≡ pos 0 = to_ℤ-pos v 0 (pow_pos (sign_place v)) in
+    elim (dec_lt x H) [
+      | yes l ↦
+          rw (to_ℤ-pos v x l, zero_is)
+            (is_false (ltb x 0) (Passes-not-ltb x 0 omega)
+              ∙ sym (is_false (leb H x) (Passes-not-leb H x l)))
+      | no f ↦
+          rw (signed_top v x omega small, zero_is) (sym (is_true (leb H x) (Passes-leb H x omega)))
+    ]
+
+-- part of a lane is part of the word
+part : (w : Width) (a i k m : ℕ)
+    → k + m ≤ bits (width w)
+    → lane w a i / 2 ^ k % 2 ^ m ≡ a / 2 ^ (i * bits (width w) + k) % 2 ^ m
+part w a i k m h =
+    ap (λ (n : ℕ). n / 2 ^ k % 2 ^ m) (lane_field w a i)
+    ∙ bits_inside (a / 2 ^ (i * bits (width w))) (bits (width w)) k m h
+    ∙ ap (λ (n : ℕ). n % 2 ^ m) (div-two-pow-div a (i * bits (width w)) k)
+
+-- the masks of a shift by fewer than eight bits
+masks : (c : ℕ)
+    → c < 8
+    → (255 / 2 ^ c ≡ 2 ^ (8 - c) - 1) × (255 * 2 ^ c % 256 ≡ 2 ^ (8 - c + c) - 2 ^ c)
+masks zero h = (refl, refl)
+masks (suc zero) h = (refl, refl)
+masks (suc (suc zero)) h = (refl, refl)
+masks (suc (suc (suc zero))) h = (refl, refl)
+masks (suc (suc (suc (suc zero)))) h = (refl, refl)
+masks (suc (suc (suc (suc (suc zero))))) h = (refl, refl)
+masks (suc (suc (suc (suc (suc (suc zero)))))) h = (refl, refl)
+masks (suc (suc (suc (suc (suc (suc (suc zero))))))) h = (refl, refl)
+masks (suc (suc (suc (suc (suc (suc (suc (suc c)))))))) h = absurd omega
+
+-- a shift of bytes, from a shift of pairs of them and a mask
+pub byte_Shr : (φ : Floats) (a c i : ℕ)
+    → c < 8
+    → i < 8
+    → bit_and (lane Width.W8 (result φ (LaneOp.Vector VectorOp.Shr) Width.W16 a c) i) (255 / 2 ^ c)
+      ≡ lane Width.W8 a i / 2 ^ c
+byte_Shr φ a c i few h =
+    let j = i / 2 in
+    let e = 8 * (i % 2) in
+    let m = 8 - c in
+    let r = result φ (LaneOp.Vector VectorOp.Shr) Width.W16 a c in
+    let v = lane Width.W16 a j in
+    let x = lane Width.W8 r i in
+    let y = lane Width.W8 a i in
+    let count : truncate w64 c ≡ c = omega in
+    let wide : lane Width.W16 r j ≡ v / 2 ^ c % 2 ^ 16 =
+      lane-shr φ Width.W16 a c j omega ∙ ap (λ (n : ℕ). truncate w16 (shift_right w16 v n)) count in
+    let masked : bit_and x (255 / 2 ^ c) ≡ x % 2 ^ m =
+      rw (masks c few).0 (bit_and-two-pow-sub-one m x) in
+    let byte : x % 2 ^ m ≡ r / 2 ^ (i * 8) % 2 ^ m =
+      rw (div-one x, add-zero (i * 8)) at (part Width.W8 r i 0 m omega) in
+    let pair : lane Width.W16 r j / 2 ^ e % 2 ^ m ≡ r / 2 ^ (j * 16 + e) % 2 ^ m =
+      part Width.W16 r j e m omega in
+    let shifted : v / 2 ^ c % 2 ^ 16 / 2 ^ e % 2 ^ m ≡ v / 2 ^ c / 2 ^ e % 2 ^ m =
+      bits_inside (v / 2 ^ c) 16 e m omega in
+    let source : v / 2 ^ (c + e) % 2 ^ m ≡ a / 2 ^ (j * 16 + (c + e)) % 2 ^ m =
+      part Width.W16 a j (c + e) m omega in
+    let target : y / 2 ^ c % 2 ^ m ≡ a / 2 ^ (i * 8 + c) % 2 ^ m = part Width.W8 a i c m omega in
+    let whole : m + c ≡ 8 = omega in
+    let fits : y / 2 ^ c < 2 ^ m = div-two-pow-lt m c (rw whole (lane-lt Width.W8 a i)) in
+    let even : i * 8 ≡ j * 16 + e = omega in
+    let odd : j * 16 + (c + e) ≡ i * 8 + c = omega in
+    masked
+    ∙ byte
+    ∙ ap (λ (k : ℕ). r / 2 ^ k % 2 ^ m) even
+    ∙ sym pair
+    ∙ ap (λ (n : ℕ). n / 2 ^ e % 2 ^ m) wide
+    ∙ shifted
+    ∙ ap (λ (n : ℕ). n % 2 ^ m) (div-two-pow-div v c e)
+    ∙ source
+    ∙ ap (λ (k : ℕ). a / 2 ^ k % 2 ^ m) odd
+    ∙ sym target
+    ∙ mod-eq_of_lt fits
+
+pub byte_shl : (φ : Floats) (a c i : ℕ)
+    → c < 8
+    → i < 8
+    → bit_and
+        (lane Width.W8 (result φ (LaneOp.Vector VectorOp.Shl) Width.W16 a c) i)
+        (255 * 2 ^ c % 256)
+      ≡ lane Width.W8 a i * 2 ^ c % 256
+byte_shl φ a c i few h =
+    let j = i / 2 in
+    let e = 8 * (i % 2) in
+    let m = 8 - c in
+    let r = result φ (LaneOp.Vector VectorOp.Shl) Width.W16 a c in
+    let v = lane Width.W16 a j in
+    let x = lane Width.W8 r i in
+    let y = lane Width.W8 a i in
+    let count : truncate w64 c ≡ c = omega in
+    let wide : lane Width.W16 r j ≡ v * 2 ^ c % 2 ^ 16 =
+      lane-shl φ Width.W16 a c j omega
+      ∙ ap (λ (n : ℕ). truncate w16 (shift_left w16 v n)) count
+      ∙ mod-mod (v * 2 ^ c) (2 ^ 16) in
+    let masked : bit_and x (255 * 2 ^ c % 256) ≡ x / 2 ^ c % 2 ^ m * 2 ^ c =
+      rw (masks c few).1 (bit_and_field x m c) in
+    let byte : x / 2 ^ c % 2 ^ m ≡ r / 2 ^ (i * 8 + c) % 2 ^ m = part Width.W8 r i c m omega in
+    let pair : lane Width.W16 r j / 2 ^ (c + e) % 2 ^ m ≡ r / 2 ^ (j * 16 + (c + e)) % 2 ^ m =
+      part Width.W16 r j (c + e) m omega in
+    let shifted : v * 2 ^ c % 2 ^ 16 / 2 ^ (c + e) % 2 ^ m ≡ v * 2 ^ c / 2 ^ (c + e) % 2 ^ m =
+      bits_inside (v * 2 ^ c) 16 (c + e) m omega in
+    let back : v * 2 ^ c / 2 ^ (c + e) ≡ v / 2 ^ e =
+      sym (div-two-pow-div (v * 2 ^ c) c e)
+      ∙ ap (λ (n : ℕ). n / 2 ^ e) (mul-div_cancel v (two-pow-pos c)) in
+    let source : v / 2 ^ e % 2 ^ m ≡ a / 2 ^ (j * 16 + e) % 2 ^ m = part Width.W16 a j e m omega in
+    let target : y % 2 ^ m ≡ a / 2 ^ (i * 8) % 2 ^ m =
+      rw (div-one y, add-zero (i * 8)) at (part Width.W8 a i 0 m omega) in
+    let whole : m + c ≡ 8 = omega in
+    let split : y * 2 ^ c % 256 ≡ y * 2 ^ c / 2 ^ c % 2 ^ m * 2 ^ c + y * 2 ^ c % 2 ^ c =
+      rw whole at (mod-two-pow-add (y * 2 ^ c) m c) in
+    let top : y * 2 ^ c % 256 ≡ y % 2 ^ m * 2 ^ c =
+      split ∙ rw (mul-div_cancel y (two-pow-pos c), mul-mod_left y (2 ^ c)) omega in
+    let even : j * 16 + e ≡ i * 8 = omega in
+    let odd : i * 8 + c ≡ j * 16 + (c + e) = omega in
+    let same : x / 2 ^ c % 2 ^ m ≡ y % 2 ^ m =
+      byte
+      ∙ ap (λ (k : ℕ). r / 2 ^ k % 2 ^ m) odd
+      ∙ sym pair
+      ∙ ap (λ (n : ℕ). n / 2 ^ (c + e) % 2 ^ m) wide
+      ∙ shifted
+      ∙ ap (λ (n : ℕ). n % 2 ^ m) back
+      ∙ source
+      ∙ ap (λ (k : ℕ). a / 2 ^ k % 2 ^ m) even
+      ∙ sym target in
+    masked ∙ ap (λ (n : ℕ). n * 2 ^ c) same ∙ sym top

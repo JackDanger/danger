@@ -1,0 +1,304 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- An opcode map is a list of lines. A line names opcodes as the manuals write them (`0x0F38F9`),
+-- the conditions that select it, and how to read the instruction. The first line that fits is used.
+-- Comments give the mnemonics; PADDB also stands for VPADDB.
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel-avx10Version, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Feature.{
+  Feature, apxNciNddNf, avx, avx10, avx2, avx512bw, avx512f, avx512fp16, avx512vl, mmxExt, sse2,
+  sse41, ssse3,
+}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{DecodeM, TupleType, TupleType-unscaled, pure, ◌>>=◌, ◌>>◌}
+use X86.Decode.DecodeM.TupleType.{bytes, full, fullMem}
+use X86.Decode.Head
+use X86.Decode.Head.{Dialect-apx, MandatoryPrefix, eqMandatoryPrefix, regOf}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, [], eqNat, ofDiscrete, true, !◌, ◌!=◌, ◌&&◌, ◌++◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86.Std.Nat
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Operand.{Encoding, Length, Length-code, Rep, eqRep}
+use X86.Syntax.Operand.Length.{v128, v256, v512}
+
+pub data WBit : Type 0 where
+  wig w0 w1 : WBit
+  -- W is ignored outside 64-bit mode.
+  size32 size64 : WBit
+
+instance abbrev pub eqWBit : DecidableEq WBit
+eqWBit = ofDiscrete hlevel
+
+pub data When : Type 0 where
+  mandatory : (p : MandatoryPrefix) → When
+  -- Neither F2 nor F3.
+  noRep : When
+  w : (bit : WBit) → When
+  rexB locked rex2 noRex2 apx : When
+  -- The `reg` field extends the opcode.
+  digit : (n : Nat) → When
+  -- The whole ModRM byte extends the opcode.
+  modrm : (byte : Nat) → When
+  register memory : When
+  only64 not64 : When
+  lengthIn : (lengths : List Length) → When
+  has : (f : Feature) → When
+  -- The feature is needed for vectors shorter than 512 bits.
+  hasUnless512 : (f : Feature) → When
+  avx10v2 : When
+  -- The part of AVX10.2 that also has a feature of its own.
+  avx10Aux : When
+  amd intel : When
+
+instance abbrev pub eqWhen : DecidableEq When
+eqWhen = ofDiscrete (hlevel Nat.discreteNat)
+
+unfoldable pub WBit-holds : WBit → DecodeM Bool
+WBit-holds wig = pure true
+WBit-holds w0 = do pure (! (← DecodeM.head).w)
+WBit-holds w1 = do pure (← DecodeM.head).w
+WBit-holds size32 = do pure (! (← DecodeM.operand64))
+WBit-holds size64 = DecodeM.operand64
+
+unfoldable pub When-holds : When → DecodeM Bool
+When-holds (mandatory p) = do pure (Head.mandatory (← DecodeM.head) == p)
+When-holds noRep = do pure ((← DecodeM.head).rep == Rep.none)
+When-holds (w bit) = WBit-holds bit
+When-holds rexB = do pure ((← DecodeM.head).b != 0)
+When-holds locked = do pure (← DecodeM.head).lock
+When-holds rex2 = do pure (← DecodeM.head).rex2
+When-holds noRex2 = do pure (! (← DecodeM.head).rex2)
+When-holds apx = do pure (Dialect-apx (← DecodeM.dialect))
+When-holds (digit n) = do pure (regOf (← DecodeM.modrm) == n)
+When-holds (modrm byte) = do pure (Bits.toNat (← DecodeM.modrm) == byte)
+When-holds register = DecodeM.isRegister
+When-holds memory = do pure (! (← DecodeM.isRegister))
+When-holds only64 = DecodeM.in64BitMode
+When-holds not64 = do pure (! (← DecodeM.in64BitMode))
+When-holds (lengthIn lengths) = do
+  pure (List.contains (List.map Length-code lengths) (← DecodeM.lengthCode))
+When-holds (has f) = DecodeM.has f
+When-holds (hasUnless512 f) = do pure ((← DecodeM.lengthCode) == 2 || (← DecodeM.has f))
+When-holds avx10v2 = do pure (2 ≤ᵇ CpuModel-avx10Version (← DecodeM.dialect).cpu)
+When-holds avx10Aux = do
+  let cpu = (← DecodeM.dialect).cpu
+  pure (
+      2 ≤ᵇ CpuModel-avx10Version cpu
+      || (CpuModel-has cpu avx10 && CpuModel-has cpu Feature.avx10Aux))
+When-holds amd = DecodeM.amd
+When-holds intel = do pure (! (← DecodeM.amd))
+
+-- One encoding of a line.
+pub record Variant : Type 0 where
+  pub encoding : Encoding
+  pub conditions : List When
+  pub tuple : TupleType
+
+-- The `count` opcodes from `first`, their encodings and how their operands are read.
+pub record Line : Type 0 where
+  pub first : Nat
+  pub count : Nat
+  pub variants : List Variant
+  pub read : DecodeM Instr
+
+unfoldable pub given : (conditions : List When) (l : Line) → Line
+given conditions l = record l {
+  variants =
+      List.map (λ (v : Variant). record v { conditions = conditions ++ v.conditions }) l.variants;
+}
+
+-- A line that only some processors accept, or that the manuals leave open.
+unfoldable pub lenient : (d : Choice) (l : Line) → Line
+lenient d l = record l {
+  read = do
+    DecodeM.mayReject d
+    l.read;
+}
+
+-- A line that processors accept, though a manual reserves it.
+unfoldable pub reserved : (d : Choice) (l : Line) → Line
+reserved d l = record l {
+  read = do
+    DecodeM.reservedIf d true
+    l.read;
+}
+
+-- ## Legacy opcodes
+
+unfoldable pub ops : (first count : Nat) (conditions : List When) (read : DecodeM Instr) → Line
+ops first count conditions read = record {
+  first = first;
+  count = count;
+  variants = [
+    record { encoding = Encoding.legacy; conditions = conditions; tuple = TupleType-unscaled },
+  ];
+  read = read;
+}
+
+unfoldable pub op : (code : Nat) → List When → DecodeM Instr → Line
+op code = ops code 1
+
+-- Legacy instructions in EVEX map 4. APX 3.1.5.
+unfoldable pub map4 : (first count : Nat) (conditions : List When) (read : DecodeM Instr) → Line
+map4 first count conditions read = record {
+  first = first;
+  count = count;
+  variants = [
+    record {
+      encoding = Encoding.evex;
+      conditions = lengthIn [ v128 ] ∷ conditions;
+      tuple = TupleType-unscaled;
+    },
+  ];
+  read = read;
+}
+
+-- The form in map 4 of a one-byte or 0F opcode. It takes no F2 or F3.
+unfoldable pub promoted : (first count : Nat) (conditions : List When) → DecodeM Instr → Line
+promoted first count conditions = map4 first count (noRep ∷ has apxNciNddNf ∷ conditions)
+
+-- Vector opcodes: one line for every encoding.
+
+abbrev pub Encodings : Type 0
+Encodings = MandatoryPrefix → List Variant
+
+unfoldable pub vectors :
+    (p : MandatoryPrefix) (first count : Nat) (encodings : List Encodings) (read : DecodeM Instr)
+    → Line
+vectors p first count encodings read = record {
+  first = first;
+  count = count;
+  variants = List.flatMap (λ e. e p) encodings;
+  read = read;
+}
+
+unfoldable pub vector : (p : MandatoryPrefix) (code : Nat) → List Encodings → DecodeM Instr → Line
+vector p code = vectors p code 1
+
+unfoldable pub variant :
+    (e : Encoding) (lengths : List Length) (needs : List Feature) (bit : WBit) (t : TupleType)
+    → Encodings
+variant e lengths needs bit t = λ p. [
+  record {
+    encoding = e;
+    conditions = [ mandatory p, w bit, lengthIn lengths ] ++ List.map has needs;
+    tuple = t;
+  },
+]
+
+unfoldable pub sse : (needs : List Feature) → Encodings
+sse needs = variant Encoding.legacy [ v128 ] needs wig TupleType-unscaled
+
+-- The MMX form has no prefix, whatever the line says.
+unfoldable pub mmx : (needs : List Feature) → Encodings
+mmx needs = λ _. sse needs MandatoryPrefix.np
+
+-- The MMX forms that came with SSE need it or AMD's extensions to MMX. APM 5 PAVGB.
+unfoldable pub mmxOfSse : Encodings
+mmxOfSse = λ p. mmx [ Feature.sse ] p ++ mmx [ mmxExt ] p
+
+unfoldable pub vex128 : (needs : List Feature) (bit : WBit) → Encodings
+vex128 needs bit = variant Encoding.vex [ v128 ] needs bit TupleType-unscaled
+
+unfoldable pub vex256 : (needs : List Feature) (bit : WBit) → Encodings
+vex256 needs bit = variant Encoding.vex [ v256 ] needs bit TupleType-unscaled
+
+unfoldable pub vex : (needs : List Feature) (bit : WBit) → Encodings
+vex needs bit = variant Encoding.vex [ v128, v256 ] needs bit TupleType-unscaled
+
+-- AVX at 128 bits, AVX2 at 256.
+unfoldable pub vexInt : (bit : WBit) → Encodings
+vexInt bit = λ p. vex128 [ avx ] bit p ++ vex256 [ avx2 ] bit p
+
+unfoldable pub needing : (c : When) (e : Encodings) → Encodings
+needing c e = λ p. List.map (λ (v : Variant). record v { conditions = v.conditions ++ [ c ] }) (e p)
+
+-- A VEX instruction that APX also encodes with EVEX.
+unfoldable pub vexOrApx : (needs : List Feature) (bit : WBit) → Encodings
+vexOrApx needs bit = λ p.
+    vex128 needs bit p
+    ++ needing apx (variant Encoding.evex [ v128 ] needs bit TupleType-unscaled) p
+
+-- Needs AVX-512F as well.
+unfoldable pub evexAt :
+    (lengths : List Length) (needs : List Feature) → WBit → TupleType → Encodings
+evexAt lengths needs = variant Encoding.evex lengths (avx512f ∷ needs)
+
+unfoldable pub evex128 : List Feature → WBit → TupleType → Encodings
+evex128 = evexAt [ v128 ]
+
+unfoldable pub evex512 : List Feature → WBit → TupleType → Encodings
+evex512 = evexAt [ v512 ]
+
+unfoldable pub evexScalar : List Feature → WBit → TupleType → Encodings
+evexScalar = evexAt [ v128, v256, v512 ]
+
+unfoldable pub withVl : Encodings → Encodings
+withVl = needing (hasUnless512 avx512vl)
+
+unfoldable pub evexWhen : (c : When) (bit : WBit) (t : TupleType) → Encodings
+evexWhen c bit t = needing c (variant Encoding.evex [ v128, v256, v512 ] [] bit t)
+
+unfoldable pub evex : (needs : List Feature) (bit : WBit) (t : TupleType) → Encodings
+evex needs bit t = withVl (evexAt [ v128, v256, v512 ] needs bit t)
+
+unfoldable pub evex256Up : (needs : List Feature) (bit : WBit) (t : TupleType) → Encodings
+evex256Up needs bit t = withVl (evexAt [ v256, v512 ] needs bit t)
+
+-- Common encodings. A number at the end of an EVEX name is the width of a lane.
+
+unfoldable pub vexAvx : Encodings
+vexAvx = vex [ avx ] wig
+
+unfoldable pub vexAvx128 : Encodings
+vexAvx128 = vex128 [ avx ] wig
+
+unfoldable pub evexBw : Encodings
+evexBw = evex [ avx512bw ] wig fullMem
+
+unfoldable pub evex16 : Encodings
+evex16 = evex [ avx512fp16 ] w0 (full 2)
+
+unfoldable pub evex32 : Encodings
+evex32 = evex [] w0 (full 4)
+
+unfoldable pub evex64 : Encodings
+evex64 = evex [] w1 (full 8)
+
+unfoldable pub evexScalar16 : Encodings
+evexScalar16 = evexScalar [ avx512fp16 ] w0 (bytes 2)
+
+unfoldable pub evexScalar32 : Encodings
+evexScalar32 = evexScalar [] w0 (bytes 4)
+
+unfoldable pub evexScalar64 : Encodings
+evexScalar64 = evexScalar [] w1 (bytes 8)
+
+-- A BF16 instruction of AVX10.2. It has no embedded rounding.
+unfoldable pub bfloat16Op : (p : MandatoryPrefix) (code : Nat) (read : DecodeM Instr) → Line
+bfloat16Op p code read =
+    vector p code [ evexWhen avx10v2 w0 (full 2) ]
+      do DecodeM.require (! (← DecodeM.hasEmbeddedRounding)); read
+
+-- The older encodings of an integer instruction, by the extension that introduced it.
+
+unfoldable pub sinceMmx : Encodings
+sinceMmx = λ p. mmx [ Feature.mmx ] p ++ sse [ sse2 ] p ++ vexInt wig p
+
+unfoldable pub sinceSse1 : Encodings
+sinceSse1 = λ p. mmxOfSse p ++ sse [ sse2 ] p ++ vexInt wig p
+
+unfoldable pub sinceSse2 : Encodings
+sinceSse2 = λ p. mmx [ Feature.mmx, sse2 ] p ++ sse [ sse2 ] p ++ vexInt wig p
+
+unfoldable pub sinceSsse3 : Encodings
+sinceSsse3 = λ p. mmx [ Feature.mmx, ssse3 ] p ++ sse [ ssse3 ] p ++ vexInt wig p
+
+unfoldable pub sinceSse41 : Encodings
+sinceSse41 = λ p. sse [ sse41 ] p ++ vexInt wig p

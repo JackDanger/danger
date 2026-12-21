@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AVX-512's operations. They work on 512 bits, with any of 32 vectors and 8 masks.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+use RattleAssembly.Floats as F
+from RattleAssembly.Operands use
+    Address, Shift, Width, effective, invert, is_negative, low_part, shifted, sign_extended, size_of
+from RattleAssembly.Scalar use Count, counted
+from RattleAssembly.State use
+    Register, Registers, Size, Step, bits, bytes, done, lane, load, set_flags, set_general,
+    set_mask, set_vector, size32, size64, size8, unknown_flags
+use RattleAssembly.Vector as V
+from RattleAssembly.Vector use
+    Source, bits128, bits256, bits512, cut, fetch, give_lanes, lane_count, twice
+unfoldable pub from RattleAssembly.Vector use with_bits
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, not
+from std.Option use some
+
+-- ## Lanes
+
+abbrev pub has_bit : (n index : ℕ) → Bool
+has_bit n index = eqb (n / 2 ^ index % 2) 1
+
+-- Four products, of an unsigned byte of `a` and a signed one of `b`.
+abbrev pub byte_products : (a b : ℕ) → ℕ
+byte_products a b =
+    let product = λ (k : ℕ). lane size8 k a * sign_extended size8 size32 (lane size8 k b) in
+    product 0 + product 1 + product 2 + product 3
+
+-- The bits where those of `a`, `b` and `c` spell `row`, with `a` highest.
+abbrev pub spelling : Size → (row a b c : ℕ) → ℕ
+spelling size row a b c =
+    let like = λ (place n : ℕ). cond (has_bit row place) n (invert size n) in
+    bit_and (like 2 a) (bit_and (like 1 b) (like 0 c))
+
+-- The bits that spell one of the first `rows` rows that are set in `table`.
+abbrev pub by_table : Size → (table rows a b c : ℕ) → ℕ
+by_table _ _ zero _ _ _ = 0
+by_table size table (suc row) a b c =
+    let earlier = by_table size table row a b c in
+    cond (has_bit table row) (bit_or earlier (spelling size row a b c)) earlier
+
+-- A lane of `low` and then `high`.
+abbrev pub lane_of_two : Size → (index low high : ℕ) → ℕ
+lane_of_two size index low high =
+    let count = lane_count bits512 size in
+    cond (ltb index count) (lane size index low) (lane size (index - count) high)
+
+-- Of `count` lanes from `first` on, those whose bits are set, side by side.
+unfoldable pub selected : Size → (count first mask vector : ℕ) → ℕ
+selected _ zero _ _ _ = 0
+selected size (suc count) first mask vector =
+    let rest = selected size count (suc first) mask vector in
+    cond (has_bit mask first) (lane size first vector + 2 ^ bits size * rest) rest
+
+pub data Order : Type 0 where
+  same different before not_after not_before after : Order
+
+abbrev pub is_in_order : Order → (is_signed : Bool) → Size → ℕ → ℕ → Bool
+is_in_order same _ _ a b = eqb a b
+is_in_order different _ _ a b = not (eqb a b)
+is_in_order before is_signed size a b = V.precedes is_signed size a b
+is_in_order not_after is_signed size a b = not (V.precedes is_signed size b a)
+is_in_order not_before is_signed size a b = not (V.precedes is_signed size a b)
+is_in_order after is_signed size a b = V.precedes is_signed size b a
+
+-- ## The operations
+
+pub data Wide : Type 0 where
+  -- These are `Vector`'s.
+  copy : (to : ℕ) → Source → Wide
+  put_all : Address → (from : ℕ) → Wide
+  integers : V.OnIntegers → Size → (to a : ℕ) → Source → Wide
+  blocks : V.InBlocks → (to a : ℕ) → Source → Wide
+  shift_lanes : Shift → Size → (to from count : ℕ) → Wide
+  floats : F.OnFloats → Width → (to a : ℕ) → Source → Wide
+  of_floats : F.OfFloat → Width → (to : ℕ) → Source → Wide
+  shuffle : (to from order : ℕ) → Wide
+  -- It adds to the destination's lanes of 32 bits.
+  add_byte_products : (to a : ℕ) → Source → Wide
+  ternary : Width → (to a : ℕ) → Source → (table : ℕ) → Wide
+  -- The lanes from `count` on, of the source and then `high`.
+  slide : Width → (to high : ℕ) → Source → (count : ℕ) → Wide
+  -- Each pair of `order`'s bits picks 128 bits, twice of `a` and then twice of the source.
+  pick_blocks : (to a : ℕ) → Source → (order : ℕ) → Wide
+  look_up : Size → (to indices : ℕ) → Source → Wide
+  -- The table is the destination and then the source.
+  look_up_in_two : Size → (to indices : ℕ) → Source → Wide
+  -- The destination holds the indices.
+  look_up_in_place : Size → (to low : ℕ) → Source → Wide
+  count_bits : Count → Width → (to : ℕ) → Source → Wide
+  broadcast : Size → (to : ℕ) → Source → Wide
+  broadcast_general : Size → (to : ℕ) → Register → Wide
+  broadcast_block : (to : ℕ) → Address → Wide
+  widen : (is_signed : Bool) → Size → (to : ℕ) → Source → Wide
+  -- The low half of each lane, which has twice this size.
+  shorten : Size → (to from : ℕ) → Wide
+  half : (to from : ℕ) (is_high : Bool) → Wide
+  join_halves : (to low high : ℕ) → Wide
+  -- A block is 128 bits.
+  block : (to from index : ℕ) → Wide
+  insert_block : (to a : ℕ) → Source → (index : ℕ) → Wide
+  -- A mask has a bit for each lane.
+  compare : Order → (is_signed : Bool) → Size → (mask a : ℕ) → Source → Wide
+  compare_floats : F.Test → Width → (mask a : ℕ) → Source → Wide
+  overlap : Size → (mask a : ℕ) → Source → Wide
+  signs : Size → (mask from : ℕ) → Wide
+  spread : Size → (to mask : ℕ) → Wide
+  blend : Size → (to mask if_clear if_set : ℕ) → Wide
+  compress : Size → (to mask from : ℕ) → Wide
+  to_mask : (mask : ℕ) → Register → Wide
+  from_mask : Register → (mask : ℕ) → Wide
+  on_masks : V.OnIntegers → (to a b : ℕ) → Wide
+  shift_mask : Shift → (to from count : ℕ) → Wide
+  test_masks : (a b : ℕ) → Wide
+
+abbrev pub fill : (to : ℕ) → Registers → Size → (ℕ → ℕ) → Step
+fill to s size = give_lanes to s size (lane_count bits512 size)
+
+abbrev pub wide_step : Wide → Registers → Step
+wide_step (copy to from) s = V.vector_step (V.copy bits512 to from) s
+wide_step (put_all a from) s = V.vector_step (V.put_all bits512 a from) s
+wide_step (integers o size to a from) s = V.vector_step (V.integers o size bits512 to a from) s
+wide_step (blocks o to a from) s = V.vector_step (V.blocks o bits512 to a from) s
+wide_step (shift_lanes o size to from count) s =
+    V.vector_step (V.shift_lanes o size bits512 to from count) s
+wide_step (floats o w to a from) s = V.vector_step (V.floats o w bits512 to a from) s
+wide_step (of_floats o w to from) s = V.vector_step (V.of_floats o w bits512 to from) s
+wide_step (shuffle to from order) s = V.vector_step (V.shuffle bits512 to from order) s
+wide_step (add_byte_products to a from) s = fetch 64 from s λ b.
+    fill to s size32 λ k.
+      lane size32 k (s.vector to) + byte_products (lane size32 k (s.vector a)) (lane size32 k b)
+wide_step (ternary w to a from table) s = fetch 64 from s λ b.
+    let at = lane (size_of w) in
+    fill to s (size_of w)
+      λ k. by_table (size_of w) table 8 (at k (s.vector to)) (at k (s.vector a)) (at k b)
+wide_step (slide w to high from count) s =
+    fetch 64 from s
+      λ low. fill to s (size_of w) λ k. lane_of_two (size_of w) (count + k) low (s.vector high)
+wide_step (pick_blocks to a from order) s = fetch 64 from s λ b.
+    fill to s size64
+      λ k. lane size64 (V.picked order (k / 2) * 2 + k % 2) (cond (ltb k 4) (s.vector a) b)
+wide_step (look_up size to indices from) s = fetch 64 from s λ table.
+    fill to s size λ k. lane size (lane size k (s.vector indices) % lane_count bits512 size) table
+wide_step (look_up_in_two size to indices from) s = fetch 64 from s λ high. fill to s size λ k.
+    lane_of_two size (lane size k (s.vector indices) % (2 * lane_count bits512 size)) (s.vector to)
+      high
+wide_step (look_up_in_place size to low from) s = fetch 64 from s λ high. fill to s size λ k.
+    lane_of_two size (lane size k (s.vector to) % (2 * lane_count bits512 size)) (s.vector low) high
+wide_step (count_bits o w to from) s =
+    fetch 64 from s
+      λ n. fill to s (size_of w) λ k. counted o (bits (size_of w)) (lane (size_of w) k n)
+wide_step (broadcast size to from) s =
+    fetch (bytes size) from s λ n. fill to s size λ _. lane size 0 n
+wide_step (broadcast_general size to r) s = fill to s size λ _. low_part size r s
+wide_step (broadcast_block to a) s =
+    load (effective a s) 16 λ n. fill to s size64 λ k. lane size64 (k % 2) n
+wide_step (widen is_signed size to from) s = fetch 32 from s λ n.
+    fill to s (twice size)
+      λ k. cond is_signed (sign_extended size (twice size) (lane size k n)) (lane size k n)
+wide_step (shorten size to from) s =
+    give_lanes to s size (lane_count bits256 size) λ k. lane (twice size) k (s.vector from)
+wide_step (half to from is_high) s =
+    done (set_vector to (cut bits256 (s.vector from / cond is_high (2 ^ 256) 1)) s)
+wide_step (join_halves to low high) s =
+    done (set_vector to (cut bits256 (s.vector low) + 2 ^ 256 * cut bits256 (s.vector high)) s)
+wide_step (block to from index) s =
+    done (set_vector to (cut bits128 (s.vector from / 2 ^ (128 * index))) s)
+wide_step (insert_block to a from index) s = fetch 16 from s λ n.
+    fill to s size64
+      λ k. cond (eqb (k / 2) index) (lane size64 (k % 2) n) (lane size64 k (s.vector a))
+wide_step (compare o is_signed size mask a from) s = fetch 64 from s λ b. done (
+    set_mask mask
+      (with_bits (lane_count bits512 size)
+        λ k. is_in_order o is_signed size (lane size k (s.vector a)) (lane size k b))
+      s)
+wide_step (compare_floats t w mask a from) s = fetch 64 from s λ b.
+    let at = λ (k n : ℕ). F.value w (lane (size_of w) k n) in
+    done (
+      set_mask mask
+        (with_bits (lane_count bits512 (size_of w)) λ k. F.passes t (at k (s.vector a)) (at k b)) s)
+wide_step (overlap size mask a from) s = fetch 64 from s λ b. done (
+    set_mask mask
+      (with_bits (lane_count bits512 size)
+        λ k. not (eqb (bit_and (lane size k (s.vector a)) (lane size k b)) 0))
+      s)
+wide_step (signs size mask from) s = done (
+    set_mask mask
+      (with_bits (lane_count bits512 size) λ k. is_negative size (lane size k (s.vector from))) s)
+wide_step (spread size to mask) s = fill to s size λ k. V.mask size (has_bit (s.mask mask) k)
+wide_step (blend size to mask if_clear if_set) s = fill to s size λ k.
+    cond (has_bit (s.mask mask) k) (lane size k (s.vector if_set)) (lane size k (s.vector if_clear))
+wide_step (compress size to mask from) s =
+    done (set_vector to (selected size (lane_count bits512 size) 0 (s.mask mask) (s.vector from)) s)
+wide_step (to_mask mask r) s = done (set_mask mask (s.general r) s)
+wide_step (from_mask r mask) s = done (set_general r (s.mask mask) s)
+wide_step (on_masks o to a b) s =
+    done (set_mask to (V.on_integers o size64 (s.mask a) (s.mask b)) s)
+wide_step (shift_mask o to from count) s =
+    done (set_mask to (shifted o size64 (s.mask from) count) s)
+wide_step (test_masks a b) s =
+    let any = bit_or (s.mask a) (s.mask b) in
+    done (
+      set_flags
+        (record unknown_flags { carry = some (eqb any (2 ^ 64 - 1)); zero = some (eqb any 0) }) s)

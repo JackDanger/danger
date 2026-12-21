@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Sizes and offsets. These repeat the outer part of the semantics' `layout_of`, which lists every
+-- element of an array.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌
+from RattleLanguage.Layout use extent_of, has_overlaid_fields, is_supported, is_vector, shape_from
+from RattleLanguage.Layout.Rules use Arrangement, Extent, arrangement_of
+from RattleLanguage.Layout.Scalars use Layout, no_niche, restricted, scalar_layout
+from RattleLanguage.Layout.Shapes use tags_differ
+from RattleLanguage.Options use bind, only_if, traverse, ◌>>=◌
+from RattleLanguage.Syntax use Repr
+from RattleLanguage.Target use max_type_size
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, instance_of, maybe_uninit_of, scalar, simd_of, variants_of
+from RattleMini.Settled use settled
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Option use Option, none, some
+mod Layouts (declarations : Declarations) where
+
+abbrev pub arrange : Repr → List (List Concrete) → List (List Extent) → Option Arrangement
+arrange repr types extents =
+    let it = arrangement_of declarations.target repr extents in
+    only_if (tags_differ it.tags && is_supported declarations.target repr types (shape_from it []))
+      it
+
+abbrev pub arrange_by : (field_extent : Concrete → Option Extent) → Concrete → Option Arrangement
+arrange_by field_extent (instance_of id arguments) = do
+  definition ← declarations.types id
+  types ← variants_of declarations (instance_of id arguments)
+  bind (traverse (traverse field_extent) types) (arrange definition.repr types)
+arrange_by _ _ = none
+
+abbrev pub if_small : Extent → Option Extent
+if_small it = only_if (leb it.size (max_type_size declarations.target)) it
+
+abbrev pub repeated : (count : ℕ) → Extent → Extent
+repeated count it = record {
+  size = count * it.size;
+  align = it.align;
+  inhabited = eqb count 0 || it.inhabited;
+  niche = elim count [ zero ↦ no_niche | suc _ ↦ it.niche ];
+}
+
+abbrev pub restrict : (valid : Option (ℕ × ℕ)) → Extent → Extent
+restrict valid it =
+    let layout : Layout = record {
+      size = it.size;
+      align = it.align;
+      inhabited = it.inhabited;
+      niche = it.niche;
+      encode = λ _ _. none;
+      decode = λ _. none;
+    } in
+    extent_of (restricted declarations.target valid layout)
+
+-- A union's value is its bytes, as a `maybe_uninit`'s is: any of them is one.
+abbrev pub covered : (overlays : Bool) → Extent → Extent
+covered overlays it = cond overlays (record it { inhabited = true; niche = no_niche }) it
+
+-- One more level of nesting, from what is known of the parts.
+abbrev pub extent_by : (inner : Concrete → Option Extent) (arranged : Concrete → Option Arrangement)
+    → Concrete
+    → Option Extent
+extent_by _ _ (scalar ty) = bind (scalar_layout declarations.target ty) λ it. some (extent_of it)
+extent_by inner _ (maybe_uninit_of ty) =
+    bind (inner ty) λ it. some (record it { inhabited = true; niche = no_niche })
+extent_by inner _ (array_of ty count) = bind (inner ty) λ it. if_small (repeated count it)
+extent_by inner _ (simd_of lane count) =
+    bind (bind (only_if (is_vector lane count) lane) inner)
+      λ it. if_small (record (repeated count it) { align = count * it.size })
+extent_by _ arranged (instance_of id arguments) = do
+  definition ← declarations.types id
+  it ←
+      bind
+          (bind (arranged (instance_of id arguments)) λ found.
+            if_small (covered (has_overlaid_fields declarations (instance_of id arguments))
+              found.extent))
+        λ plain. some (restrict definition.repr.valid plain)
+  some (record it { niche = cond definition.hides_niche no_niche it.niche })
+extent_by _ _ _ = none
+
+-- A type is laid out at the least depth that suffices, so that all its uses share the work.
+pub record Level : Type 0 where
+  pub extent : Concrete → Option Extent
+  pub arrangement : Concrete → Option Arrangement
+
+abbrev pub unless_known : {A : Type 0} (known further : Concrete → Option A) → Concrete → Option A
+unless_known known further ty = elim (known ty) [ some it ↦ some it | none ↦ further ty ]
+
+unfoldable pub level : (depth : ℕ) → Level
+level zero = record { extent = λ _. none; arrangement = arrange_by λ _. none }
+level (suc depth) =
+    let below = level depth in
+    let extent = unless_known below.extent (extent_by below.extent below.arrangement) in
+    record {
+      extent = extent;
+      arrangement = unless_known below.arrangement (arrange_by (settled extent));
+    }
+
+-- Few types are deeper than this.
+abbrev pub usual : (depth : ℕ) → ℕ
+usual = min 12
+
+abbrev pub extents : Concrete → Option Extent
+extents =
+    let depth = suc declarations.limits.max_type_depth in
+    unless_known (level (usual depth)).extent (level depth).extent
+
+abbrev pub arrangements : Concrete → Option Arrangement
+arrangements =
+    let depth = declarations.limits.max_type_depth in
+    unless_known (level (usual depth)).arrangement (level depth).arrangement
+
+unfoldable pub extent : Concrete → Option Extent
+extent = settled extents
+
+-- Of a struct or an enum.
+unfoldable pub arrangement : Concrete → Option Arrangement
+arrangement = settled arrangements
+
+abbrev pub at : {A : Type 0} → List (List A) → (variant index : ℕ) → Option A
+at variants variant index = bind (get_elem? variants variant) λ fields. get_elem? fields index
+
+abbrev pub nth_element : Concrete → (count variant index : ℕ) → Option (ℕ × Concrete)
+nth_element ty count variant index =
+    bind (extent ty) λ it. only_if (eqb variant 0 && ltb index count) (index * it.size, ty)
+
+-- A field's offset and type.
+unfoldable pub find_field : Concrete → (variant index : ℕ) → Option (ℕ × Concrete)
+find_field (array_of ty count) variant index = nth_element ty count variant index
+find_field (simd_of ty count) variant index = nth_element ty count variant index
+find_field ty variant index = do
+  shape ← arrangement ty
+  offset ← at shape.offsets variant index
+  types ← settled (variants_of declarations) ty
+  own ← at types variant index
+  some (offset, own)

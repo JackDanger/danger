@@ -1,0 +1,56 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Moves to and from MMX registers.
+use X86.Arith.Lanes.{laneAt, setLaneAt}
+use X86.Arith.Packed.{signBits}
+use X86.Base.Bits
+use X86.Base.Size.{Size, Size32Up-bits, Size32Up-size}
+use X86.Config.Choice.{Choice}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{eqBits, ◌!=◌, ◌#◌, ◌&&◌}
+use X86.Insn.ReadWrite.{GprMem-read, GprMem-write, writeGprZx}
+use X86.Insn.Simd.MaskedMove.{streamSelectedBytes}
+use X86.Insn.Simd.MmxOperand.{enterMmx, loadForMmx, readMmx, resetTop, writeMmx}
+use X86.Insn.Simd.SimdMove.{streamTo}
+use X86.Insn.Simd.VecOperand.{readVec, writeVec}
+use X86.Sem.Registers.{setGpr}
+use X86.Sem.Sem.{Sem, persist, pure, quirk, startRegs, unlessShown, when, ◌>>=◌, ◌>>◌}
+use X86.Syntax.Operand.{Encoding, GprMem}
+use X86.Syntax.Simd.{MmxMove}
+use X86.Syntax.Simd.MmxMove.{
+  maskmovq, movFromInt, movToInt, movdq2q, movntq, movq, movq2dq, pextrw, pinsrw, pmovmskb,
+}
+
+unfoldable pub resetTopFirst : Sem Unit
+resetTopFirst = do
+  when ((← quirk Quirk.mmxStoreResetsTopFirst) && (← startRegs).x87.status.top != 0 # 3)
+      (unlessShown Choice.mmxFaultKeepsTop (persist resetTop))
+
+-- Changes to x87 state that outlast a fault of the store.
+unfoldable pub beforeStore : MmxMove → Sem Unit
+beforeStore (movToInt _ (GprMem.mem _) _) = resetTopFirst
+beforeStore (movntq _ _) = resetTopFirst
+beforeStore (maskmovq _ _ _ _) = unlessShown Choice.maskmovqFaultKeepsX87 (persist enterMmx)
+beforeStore _ = pure tt
+
+unfoldable pub run : (instr : MmxMove) → Sem Unit
+run instr = do
+  beforeStore instr
+  elim instr [
+    | movFromInt size dst src ↦ do  -- MOVD MOVQ
+      writeMmx dst (Bits.zext 64 (← loadForMmx (GprMem-read (Size32Up-size size) src)))
+    | movToInt size dst src ↦ do  -- MOVD MOVQ
+      GprMem-write (Size32Up-size size) dst (Bits.zext (Size32Up-bits size) (← readMmx src))
+    | movq dst src ↦ do writeMmx dst (← readMmx src)
+    | movq2dq dst src ↦ do writeVec Encoding.legacy dst (Bits.zext 128 (← readMmx src))
+    | movdq2q dst src ↦ do writeMmx dst (← readVec 64 src)
+    | movntq dst src ↦ do streamTo dst (← readMmx src)
+    | pinsrw dst src index ↦ do
+      writeMmx dst
+          (setLaneAt (Bits.toNat index) (← readMmx dst) (← loadForMmx (GprMem-read Size.b16 src)))
+    | pextrw dst src index ↦ do writeGprZx dst (laneAt 16 (Bits.toNat index) (← readMmx src))
+    | pmovmskb dst src ↦ do setGpr dst (signBits 8 (← readMmx src))
+    | maskmovq seg addressSize src mask ↦ do
+      streamSelectedBytes seg addressSize (← readMmx src) (← readMmx mask)
+  ]

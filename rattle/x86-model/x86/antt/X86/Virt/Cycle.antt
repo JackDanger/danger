@@ -1,0 +1,87 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The instruction cycle of guests and their hosts, and what a guest does at each entry point.
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Cycle.{Instr-runWithTrapsAs, InstrSet, cycleWith}
+use X86.Delivery.Delivery
+use X86.Init.{Option, [], eqBits, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌∷◌}
+use X86.Insn.Instr
+use X86.Insn.StepTrap.{Instr-switchedTask}
+use X86.Machine.Accept.{Accepted}
+use X86.Machine.Processor.{EntryPoint}
+use X86.Machine.Processor.EntryPoint.{accepted, exception, instruction}
+use X86.Machine.Prog.{Exit, Prog}
+use X86.Sem.Breakpoint.{setDue}
+use X86.Sem.ControlFlow.{checkEndbranch}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, cpu, lift, maybe, modifyRegs, persist, regs, run, startRegs, when, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Debug.{Dr7-ofBits, PendingBreakpoint}
+use X86.State.Mode.{Regs-mutesBreakpoints}
+use X86.State.Regs.{Regs}
+use X86.State.Regs.Seg.{ds, es, fs, gs}
+use X86.State.Virt
+use X86.Syntax.Instr.{Instr}
+use X86.Virt.Supervise.{
+  Virt-arrive, Virt-boundary, Virt-byGuest, Virt-delivering, Virt-started, Virt-supervised,
+}
+use X86.Virt.Svm.Branch.{Virt-followingBranches}
+use X86.Virt.Svm.GuestInsn.{SvmGuest-run, Virt-onSvmHost}
+use X86.Virt.Svm.Insn.{SvmOp-exec}
+use X86.Virt.Svm.Swap.{Vmcb-afterReturn}
+use X86.Virt.Vmx.GuestInsn.{VmxGuest-run}
+use X86.Virt.Vmx.Insn.{VmxOp-exec}
+use X86.Virt.Vmx.Root.{VmxRoot-dispatch}
+
+-- While GIF is clear, no breakpoint is enabled until the instruction starts to run. Under a
+-- hypervisor the flag may be a virtual one, which does not do that.
+unfoldable pub Virt-muteBreakpoints : Sem Unit
+Virt-muteBreakpoints = do
+  let mute : Sem Unit = do
+    persist (setDue PendingBreakpoint.no)
+    modifyRegs λ r. record r { debug.dr7 = Dr7-ofBits (0 # 64) }
+  when (Regs-mutesBreakpoints (← regs))
+      do if CpuModel-has (← cpu) Feature.hypervisor then maybe mute else mute
+
+unfoldable pub Virt-onHost : (i : Instr) → Sem Unit
+Virt-onHost i = elim i as (λ _. Sem Unit) [
+  | Instr.vmx op ↦ VmxOp-exec op
+  | Instr.svm op ↦ SvmOp-exec op
+  | _ ↦ do if Virt.isBare (← regs).virt then Virt-onSvmHost i else VmxRoot-dispatch i
+]
+
+-- The meaning of an instruction where the processor does not run plainly.
+unfoldable pub Virt-run : (i : Instr) → Sem Unit
+Virt-run i = do
+  start ← startRegs
+  when (Regs-mutesBreakpoints start) (modifyRegs λ r. record r { debug = start.debug })
+  when (! Instr.isBranchTarget (← regs) i) checkEndbranch
+  Virt-followingBranches i
+      (Virt-byGuest (λ x. VmxGuest-run x i) (λ x. SvmGuest-run x i) (Virt-onHost i))
+  when (start.efer.svme && start.cpl != (← regs).cpl && ! Instr-switchedTask start (← regs) i)
+      (Sem.forM Vmcb-afterReturn [ es, ds, fs, gs ])
+
+-- A cycle that fetches again leaves no trace.
+unfoldable pub Virt-runFetched : (start : Regs) → Option Instr → Sem Unit
+Virt-runFetched start none = lift (Prog.exit Exit.resume)
+Virt-runFetched start (some i) = Instr-runWithTrapsAs start i (Virt-run i)
+
+unfoldable pub Virt-cycleWithin : (subset : InstrSet) → Sem Unit
+Virt-cycleWithin subset = do Virt-muteBreakpoints; cycleWith Virt-runFetched subset
+
+-- Run `m` with the current registers as its initial ones.
+unfoldable pub Virt-afresh : (m : Sem Unit) → Sem Unit
+Virt-afresh m = do result ← lift (Sem.run m (← cpu) (← regs)); modifyRegs λ _. result
+
+-- A guest does what `run` says, under supervision. A diverted event goes to `arrive` instead.
+unfoldable pub Virt-asGuest : (run : EntryPoint → Sem Unit) → EntryPoint → Sem Unit
+Virt-asGuest run instruction =
+    Virt-started none (Virt-boundary none (Virt-afresh (run instruction)))
+Virt-asGuest run (exception e) = Virt-supervised none (Virt-delivering (run (exception e)))
+Virt-asGuest run (accepted (Accepted.diverted x) stopped) =
+    Virt-started stopped do Delivery.afterHiddenExit; Virt-arrive stopped x
+Virt-asGuest run (accepted e stopped) =
+    Virt-started stopped (Virt-delivering (run (accepted e stopped)))

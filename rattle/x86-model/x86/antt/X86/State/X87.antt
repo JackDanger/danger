@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The x87 unit: eight 80-bit registers used as a stack. MMX uses their low 64 bits. SDM 1 8.1 and
+-- 9.2, APM 1 6.2.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Init.{
+  Bool, List, [], addBits, eqBits, false, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌,
+  ◌+◌, ◌==◌, ◌∷◌,
+}
+use X86.State.Mxcsr.{
+  FloatException, FloatExceptions, FloatExceptions-ofBits, FloatExceptions-toBits, RoundMode,
+  RoundMode-ofBits, RoundMode-toBits,
+}
+use X86.Std.List
+
+pub record X87Control : Type 0 where
+  pub masked : FloatExceptions
+  -- Selects the significand width that results are rounded to.
+  pub precision : Bits 2
+  pub mode : RoundMode
+  -- Stored, with no effect.
+  pub infinity : Bool
+
+pub record X87Status : Type 0 where
+  pub raised : FloatExceptions
+  pub stackFault : Bool
+  pub c0 : Bool
+  pub c1 : Bool
+  pub c2 : Bool
+  pub c3 : Bool
+  -- The register at the top of the stack.
+  pub top : Bits 3
+
+pub record X87 : Type 0 where
+  -- By physical number, not stack position.
+  pub reg : Table (Bits 3) (Bits 80)
+  pub inUse : Table (Bits 3) Bool
+  pub control : X87Control
+  pub status : X87Status
+  pub lastOpcode : Bits 11
+  pub lastIp : Bits 64
+  pub lastData : Bits 64
+  pub lastCs : Bits 16
+  pub lastDs : Bits 16
+
+unfoldable pub X87Control-toBits : (c : X87Control) → Bits 16
+X87Control-toBits c =
+    let switches = Bits.ofFlags 16 [ (6, true), (12, c.infinity) ] in
+    Bits.splice
+      (Bits.splice (Bits.splice switches 0 (FloatExceptions-toBits c.masked)) 8 c.precision) 10
+      (RoundMode-toBits c.mode)
+
+unfoldable pub X87Control-ofBits : (x : Bits 16) → X87Control
+X87Control-ofBits x = record {
+  masked = FloatExceptions-ofBits (Bits.slice x 0 6);
+  precision = Bits.slice x 8 2;
+  mode = RoundMode-ofBits (Bits.slice x 10 2);
+  infinity = Bits.bit x 12;
+}
+
+unfoldable pub X87Status-ofBits : (x : Bits 16) → X87Status
+X87Status-ofBits x = record {
+  raised = FloatExceptions-ofBits (Bits.slice x 0 6);
+  stackFault = Bits.bit x 6;
+  c0 = Bits.bit x 8;
+  c1 = Bits.bit x 9;
+  c2 = Bits.bit x 10;
+  c3 = Bits.bit x 14;
+  top = Bits.slice x 11 3;
+}
+
+-- An unmasked exception waits to be reported.
+unfoldable pub pending : (f : X87) → Bool
+pending f =
+    FloatExceptions-toBits f.status.raised &&& ~~~ FloatExceptions-toBits f.control.masked != 0 # 6
+
+unfoldable pub statusWord : (f : X87) → Bits 16
+statusWord f =
+    let s = f.status in
+    let switches = Bits.ofFlags 16 [
+      (6, s.stackFault),
+      (7, pending f),
+      (8, s.c0),
+      (9, s.c1),
+      (10, s.c2),
+      (14, s.c3),
+      (15, pending f),
+    ] in
+    Bits.splice (Bits.splice switches 0 (FloatExceptions-toBits s.raised)) 11 s.top
+
+-- A position on the stack, counted from the top.
+pub record StackPos : Type 0 where
+  pub depth : Bits 3
+
+unfoldable pub st0 : StackPos
+st0 = record { depth = 0 # 3 }
+
+unfoldable pub st1 : StackPos
+st1 = record { depth = 1 # 3 }
+
+unfoldable pub st7 : StackPos
+st7 = record { depth = 7 # 3 }
+
+unfoldable pub physical : (f : X87) (i : StackPos) → Bits 3
+physical f i = f.status.top + i.depth
+
+-- One bit per register, set if it is in use.
+unfoldable pub shortTags : (f : X87) → Bits 8
+shortTags f = Bits.ofLanes 8 1 λ r. Bits.ofBool 1 (Table.get f.inUse (Bits.ofNat 3 r))
+
+unfoldable pub withShortTags : (f : X87) (x : Bits 8) → X87
+withShortTags f x = record f { inUse = Table.ofFn λ r. Bits.bit x (Bits.toNat r) }
+
+-- 0 for a normal number, 1 for zero, 2 for any other contents, 3 if empty. SDM 1 8.1.7.
+unfoldable pub tag : (f : X87) (r : Bits 3) → Bits 2
+tag f r =
+    let x = Table.get f.reg r in
+    let exponent = Bits.slice x 64 15 in
+    if ! Table.get f.inUse r then 3 # 2
+    else if Bits.slice x 0 79 == 0 # 79 then 1 # 2
+    else if Bits.bit x 63 && exponent != 0 # 15 && exponent != Bits.allOnes 15 then 0 # 2
+    else 2 # 2
+
+unfoldable pub tagWord : (f : X87) → Bits 16
+tagWord f = Bits.ofLanes 16 2 λ r. tag f (Bits.ofNat 3 r)
+
+unfoldable pub withTagWord : (f : X87) (x : Bits 16) → X87
+withTagWord f x = record f { inUse = Table.ofFn λ r. Bits.lane x 2 (Bits.toNat r) != 3 # 2 }
+
+unfoldable pub initial : X87
+initial = record {
+  reg = Table.const (0 # 80);
+  inUse = Table.const false;
+  control = X87Control-ofBits (0x37F # 16);
+  status = X87Status-ofBits (0 # 16);
+  lastOpcode = 0 # 11;
+  lastIp = 0 # 64;
+  lastData = 0 # 64;
+  lastCs = 0 # 16;
+  lastDs = 0 # 16;
+}
+
+unfoldable pub holds : (f : X87) (i : StackPos) → Bool
+holds f i = Table.get f.inUse (physical f i)
+
+unfoldable pub st : (f : X87) (i : StackPos) → Bits 80
+st f i = Table.get f.reg (physical f i)
+
+-- One of these exceptions is raised and unmasked.
+unfoldable pub stopped : (f : X87) (stops : List FloatException) → Bool
+stopped f stops = List.any stops λ e. Table.get f.status.raised e && ! Table.get f.control.masked e
+
+-- Keep the old control word if an exception is pending.
+unfoldable pub keepingControl : (f old : X87) → X87
+keepingControl f old = if pending f then record f { control = old.control } else f

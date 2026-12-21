@@ -1,0 +1,785 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The middle machine follows every step of the model.
+
+from Prim.Native.Nat use ℕ
+from Rattle.linux.specs.Executable use
+    MayGrant, MayReply, Process, Subscription, hear, may_act, outside, snapshot, was_killed
+from Rattle.linux.specs.Lemmas.Follows.Buffers use IsExpected, is_uncontested
+from Rattle.linux.specs.Lemmas.Follows.Doomed use IsDoomed
+from Rattle.linux.specs.Lemmas.Follows.Frame use
+    Continues, HasEnded, by_number, real_of, sees_itself, steps_append, with_event
+from Rattle.linux.specs.Lemmas.Follows.Group use may_spawn
+from Rattle.linux.specs.Lemmas.Follows.KernelSteps use kernel_step_keeps
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Keeping use OpensFor
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use InWindow
+from Rattle.linux.specs.Lemmas.Follows.Modeled use
+    none_contests, tied_is_loose, tied_is_modeled, tied_looks_like
+from Rattle.linux.specs.Lemmas.Follows.Relation use
+    IsThread, IsUser, RealThread, StaysSound, Tied, scene_has_pages
+from Rattle.linux.specs.Lemmas.Follows.Rules use assigned_other, assigned_own
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsScene, Scene, Setup, host_of, linux_of, one_seat, pages_in, processor_of
+from Rattle.linux.specs.Lemmas.Follows.Signals.Acts use act_keeps, hears_first
+from Rattle.linux.specs.Lemmas.Follows.Signals.Arrival use
+    contests_nothing, lands_nothing, races_with_none, writes_nothing
+from Rattle.linux.specs.Lemmas.Follows.Signals.Subscribed use heard, heard_after
+from Rattle.linux.specs.Lemmas.Follows.Space use frame_for
+from Rattle.linux.specs.Lemmas.Follows.UserSteps use
+    AllFollow, landing_keeps, memory_step_keeps, user_step_keeps
+from Rattle.linux.specs.NewMemory use IsInKernel
+use Rattle.linux.specs.Observe as Real
+from Rattle.linux.specs.Observe use LinuxEvent, add_event, observe, status_of
+from Rattle.x86_processor.specs.Lemmas.ModelFacts use NoneShorter
+from Rattle.x86_processor.specs.Lemmas.User.Changes use forget_matches, prefetch_matches
+from Rattle.x86_processor.specs.Lemmas.User.Kernel use kernel_step_lengthens, user_step_lengthens
+from Rattle.x86_processor.specs.Lemmas.User.Landing use all_are_ordered, lander_is_seated, was_empty
+from Rattle.x86_processor.specs.Lemmas.User.Matches use AreValid, MemoryMatches
+from RattleBehavior.Behavior use HangingCalls, Status
+from RattleBehavior.Budget use mapped_bytes, new_threads, unmappings
+from RattleLanguage.Options use any, is_some
+from RattleLinuxDescriptors.Table use IsRunFrom
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+use RattleThreads.Machine as Middle
+from RattleThreads.Runs use HasStatus, LooksLike, ProcessSteps, is_advance_of, is_landing_of, stays
+from RattleX86Process.Replies use AllAnswerable, IsLoose
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use eqNat
+from X86.Isa use x86Isa
+from X86.Machine.Fair use Memory-ordered
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, Memory
+from X86.Proofs.Basics use beq_false_of_ne, by_cases, by_option, get_set_other
+from X86.State.Regs use UserRegs
+from X86.State.Translation use AccessKind
+use X86.Std.List
+from X86User.Abi.Signal use SIGILL, SIGTRAP
+from X86User.Linux.Interface use ExitStatus, Notice, Request, interface
+from X86User.Linux.Monad use M
+from X86User.Linux.State use State, switchTo
+use X86User.Machine.Closed
+from X86User.Machine.Closed use Closed
+use X86User.Machine.Interface
+from X86User.Machine.Interface use OrError
+from X86User.Machine.Kernel use Kernel
+from X86User.Machine.Modelled use Closed-Modelled, Thread-Modelled
+from X86User.Machine.Pins use
+    Thread-pinned, UserMachine-contests, UserMachine-disturbed, UserMachine-racesWith
+from X86User.Machine.Step use Activity, KernelStep, Step, StepLabel, UserStep
+from X86User.Machine.UserConfig use UserConfig
+from X86User.Machine.UserMachine use
+    Pins, Thread, Threads-get, Threads-set, UserMachine, seenBy, setThread
+use X86User.Machine.World
+from X86User.Proofs.Lent use UserMachine-undisturbed
+from X86User.Proofs.Threads use Threads-get_nil
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, true≢false, ◌||◌
+from std.List use List, [], foldl
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+abbrev pub RealMachine : Type 0
+RealMachine = UserMachine interface State
+
+abbrev pub closed : Setup → RealMachine → List LinuxEvent → Process
+closed setup real events = record {
+  machine = real;
+  world = heard setup.subscription events;
+  trace = events;
+}
+
+pub data Stage (setup : Setup) (real : RealMachine) (events : List LinuxEvent) : Type 0 where
+  live : (now : Scene setup) (retired : ℕ → Bool)
+      → real ≡ real_of real.threads real.mem now
+      → events ≡ now.events
+      → Tied real.threads real.mem now retired
+      → StaysSound now
+      → now.world ≡ heard setup.subscription events
+      → Stage setup real events
+  over : (process : Middle.Process (processor_of setup))
+      → HasEnded setup (heard setup.subscription events) real events process
+      → Stage setup real events
+
+pub stage_follows_table : {setup : Setup} {real : RealMachine} {events : List LinuxEvent}
+    → Stage setup real events
+    → IsRunFrom setup.inherited (foldl add_event [] events)
+stage_follows_table {setup} (live _ _ _ same tied _ _) =
+    subst (IsRunFrom setup.inherited) (tied.scene.trace ∙ ap (foldl add_event []) (sym same))
+      tied.table.is_run
+stage_follows_table {setup} (over _ ended) =
+    subst (IsRunFrom setup.inherited) ended.trace ended.table
+
+-- All of a stage that fairness needs.
+pub record Summary (setup : Setup) : Type 0 where
+  pub process : Middle.Process (processor_of setup)
+  pub seats : ℕ → Option ThreadId
+  pub retired : ℕ → Bool
+  pub is_ending : Bool
+
+mod _ {setup : Setup} where
+  abbrev pub of_scene : Scene setup → (ℕ → Bool) → Summary setup
+  of_scene now retired = record {
+    process = now.process;
+    seats = now.seats;
+    retired = retired;
+    is_ending = is_some now.kernel.groupExit;
+  }
+
+  abbrev pub of_ending : Middle.Process (processor_of setup) → Summary setup
+  of_ending process = record {
+    process = process;
+    seats = λ _. none;
+    retired = λ _. false;
+    is_ending = true;
+  }
+
+  abbrev pub summary_of :
+      {real : RealMachine} {events : List LinuxEvent} → Stage setup real events → Summary setup
+  summary_of (live now retired _ _ _ _ _) = of_scene now retired
+  summary_of (over process _) = of_ending process
+
+  abbrev pub Drains : (before after : Memory ℕ) → Summary setup → List Middle.Label → Type 0
+  Drains before after old labels =
+      (slot : ℕ) (id : ThreadId)
+      → old.seats slot ≡ some id
+      → Memory-ordered after (Agent.processor slot)
+        ≡ List.drop 1 (Memory-ordered before (Agent.processor slot))
+      → (any (is_landing_of id) labels ≡ true) ⊎ (old.process.memory.buffers id ≡ [])
+
+  pub record Link (old : Summary setup) (activity : Activity) (labels : List Middle.Label)
+      (new : Summary setup) : Type 0 where
+    pub steps : ProcessSteps (host_of setup) old.process labels new.process
+    pub keeps_ending :
+        old.is_ending ≡ true
+        → (new.is_ending ≡ true) × ((slot : ℕ) → old.seats slot ≡ none → new.seats slot ≡ none)
+    pub keeps_seats : (slot other : ℕ) (id : ThreadId)
+        → old.seats slot ≡ some id
+        → new.seats other ≡ some id
+        → other ≡ slot
+    pub on_retiring : (slot : ℕ) (id : ThreadId)
+        → old.seats slot ≡ some id
+        → old.retired slot ≡ false
+        → (any (is_advance_of id) labels ≡ true) ⊎ (new.retired slot ≡ false)
+    pub on_commit : (slot : ℕ) (id : ThreadId)
+        → old.seats slot ≡ some id
+        → activity ≡ Activity.commit slot
+        → (new.retired slot ≡ false) × (old.retired slot || any (is_advance_of id) labels ≡ true)
+
+  abbrev pub Shows : Summary setup → (slot page : ℕ) → Type 0
+  Shows it = InWindow setup.loading it.seats it.process.tasks
+
+  pub record Windows (old : Summary setup) (before : State) (activity : Activity)
+      (after : RealMachine) (new : Summary setup) : Type 0 where
+    pub opens : (slot : ℕ) (kind : AccessKind) (page frame : ℕ)
+        → activity ≡ Activity.progress slot
+        → IsInKernel (Threads-get after.threads slot)
+        → frame_for kind (Table.get after.kernel.pages page) ≡ some frame
+        → (frame_for kind (Table.get before.pages page) ≡ some frame) ⊎ Shows new slot page
+    pub keeps : (slot page : ℕ)
+        → Shows old slot page
+        → IsInKernel (Threads-get after.threads slot)
+        → Shows new slot page
+
+  abbrev pub Next :
+      Summary setup → (before : RealMachine) → Activity → RealMachine → List LinuxEvent → Type 0
+  Next old before activity after events =
+      (labels : List Middle.Label) × (stage : Stage setup after events) × Link old activity labels
+        (summary_of stage)
+      × Windows old before.kernel activity after (summary_of stage)
+      × ((summary_of stage).is_ending ≡ false → Drains before.mem after.mem old labels)
+
+  no_windows :
+      {old new : Summary setup} {before : State} {activity : Activity} (after : RealMachine)
+      → after.threads ≡ []
+      → Windows old before activity after new
+  no_windows after gone =
+      let never : (slot : ℕ) → ¬ IsInKernel (Threads-get after.threads slot) =
+        λ slot inside. rw (gone, Threads-get_nil slot) at inside in
+      record {
+        opens = λ slot _ _ _ _ inside. absurd (never slot inside);
+        keeps = λ slot _ _ inside. absurd (never slot inside);
+      }
+
+-- ## Facts about the model alone
+
+abbrev pub committer : Activity → Option ℕ
+committer (Activity.commit slot) = some slot
+committer _ = none
+
+mod _ {config : UserConfig} {linux : Kernel interface State} {real : UserMachine interface State}
+    {slot : ℕ} where
+  pub commits_itself :
+      {old new : Thread interface State} {label : StepLabel interface} {after : Memory ℕ}
+      → UserStep x86Isa config linux real slot old label new after
+      → (other : ℕ) → committer label.0 ≡ some other
+      → slot ≡ other
+  commits_itself (UserStep.commit _) other = some-injective slot other
+  commits_itself (UserStep.syscall _) other = some-injective slot other
+  commits_itself UserStep.fault other = some-injective slot other
+  commits_itself _ other = λ never. absurd (none-ne-some other never)
+
+abbrev IsAllowedEvent : Subscription → Option LinuxEvent → Type 0
+IsAllowedEvent it (some (Interface.Event.act action)) = may_act it (some action) ≡ true
+IsAllowedEvent it (some (Interface.reply _ asked found)) =
+    MayReply asked found × MayGrant it asked found
+IsAllowedEvent _ _ = Unit
+
+abbrev pub is_absent : RealThread → Bool
+is_absent Thread.absent = true
+is_absent _ = false
+
+abbrev pub signaled : Activity → Option ℕ
+signaled (Activity.signal slot) = some slot
+signaled _ = none
+
+mod _ {config : UserConfig} {linux : Kernel interface State} {real : UserMachine interface State}
+    {slot : ℕ} where
+  pub not_doomed : {old new : RealThread} {label : StepLabel interface} {after : Memory ℕ}
+      → UserStep x86Isa config linux real slot old label new after
+      → ¬ (IsDoomed old)
+  not_doomed (UserStep.commit _) never = never
+  not_doomed _ never = never
+
+  as_user :
+      {setup : Setup} {now : Scene setup} {old new : RealThread} {label : StepLabel interface}
+      {after : Memory ℕ}
+      → IsScene now
+      → (has_retired : Bool) → UserStep x86Isa config linux real slot old label new after
+      → IsThread now slot old has_retired
+      → IsUser now slot old has_retired
+  as_user _ _ (UserStep.commit _) it = it
+  as_user _ _ _ it = it
+
+other_buffer_stays : {profile : Profile} {before after : Memory ℕ} (slot other : ℕ)
+    → other ≢ slot
+    → Memory.Internal profile before (Agent.processor slot) after
+    → Table.get after.buffer (Agent.processor other)
+      ≡ Table.get before.buffer (Agent.processor other)
+unfolding Memory.setBuffer Memory.land Memory.noteWrites Memory.setPrefetched Table.set
+    Memory.overwrite
+other_buffer_stays {before} slot other differ step =
+    let apart =
+      beq_false_of_ne ⦃eq = Memory.eqAgent⦄ (Agent.processor other) (Agent.processor slot) λ same.
+        differ (
+          ap
+            (λ (it : Agent ℕ). elim it as (λ _. ℕ) [
+              | Agent.processor place ↦ place
+              | Agent.device _ ↦ 0
+            ])
+            same) in
+    elim step
+      as (λ after _.
+        Table.get after.buffer (Agent.processor other)
+        ≡ Table.get before.buffer (Agent.processor other)) [
+          | Memory.Internal.propagate _ _ _ _ _ ↦
+              get_set_other ⦃eq = Memory.eqAgent⦄ before.buffer (Agent.processor slot)
+                (Agent.processor other) _ apart
+          | Memory.Internal.repeatStore _ _ _ _ _ _ _ ↦ refl
+        ]
+
+mod _ {setup : Setup} (code : AllFollow setup) {threads : List RealThread} {memory : Memory ℕ}
+    {now : Scene setup} {retired : ℕ → Bool} (tied : Tied threads memory now retired)
+    (safe : StaysSound now) where
+  abbrev valid : AreValid (pages_in now)
+  valid = (scene_has_pages tied.scene).are_valid
+
+  mod _ {labels : List Middle.Label} {new : ℕ → Bool} {after : RealMachine}
+      {events : List LinuxEvent} (goes : Continues now labels new after events) where
+    abbrev stage_after : now.world ≡ heard setup.subscription events → Stage setup after events
+    stage_after has_heard =
+        live goes.later new goes.is_real goes.has_events goes.tied
+          (λ _ last steps. safe _ last (steps_append goes.steps steps))
+          (goes.same_world ∙ has_heard)
+
+    same_seat : (slot other : ℕ) (id : ThreadId)
+        → now.seats slot ≡ some id
+        → goes.later.seats other ≡ some id
+        → other ≡ slot
+    same_seat slot other id seated found = elim (goes.keeps_seats other id found) [
+      | inl before ↦ one_seat tied.scene.seating other slot id before seated
+      | inr fresh ↦ absurd (omega (fresh, tied.scene.seating.in_bounds slot id seated))
+    ]
+
+    loses_head : (slot : ℕ) (id : ThreadId)
+        → now.seats slot ≡ some id
+        → Memory-ordered after.mem (Agent.processor slot)
+          ≡ List.drop 1 (Memory-ordered memory (Agent.processor slot))
+        → Table.get after.mem.buffer (Agent.processor slot)
+          ≡ List.drop 1 (Table.get memory.buffer (Agent.processor slot))
+    loses_head slot id seated lost =
+        let ordered : Memory-ordered after.mem (Agent.processor slot)
+            ≡ Table.get after.mem.buffer (Agent.processor slot) =
+          by_option (goes.later.seats slot)
+            (λ free. unfold Memory-ordered in rw (goes.tied.matches.free_slots slot free))
+            λ who found.
+              all_are_ordered (scene_has_pages goes.tied.scene).are_valid goes.tied.matches slot who
+                found in
+        sym ordered ∙ lost ∙ ap (List.drop 1) (all_are_ordered valid tied.matches slot id seated)
+
+    never_drains :
+        NoneShorter memory after.mem → Drains memory after.mem (of_scene now retired) labels
+    never_drains longer slot id seated lost = inr (
+        was_empty valid tied.matches slot id seated _ (longer (Agent.processor slot))
+          (loses_head slot id seated lost))
+
+  abbrev Leads : Activity → RealMachine → List LinuxEvent → Type 0
+  Leads activity after events =
+      now.world ≡ heard setup.subscription events
+      → Next (of_scene now retired) (real_of threads memory now) activity after events
+
+  is_expected : (event : Option LinuxEvent)
+      → IsAllowedEvent (heard setup.subscription now.events) event
+      → now.world ≡ heard setup.subscription (with_event now.events event)
+      → IsExpected now event
+  is_expected (some (Interface.notice slot (Notice.sigprocmask how set))) _ has_heard =
+      let same =
+        has_heard
+        ∙ heard_after setup.subscription now.events
+            (Interface.notice slot (Notice.sigprocmask how set)) in
+      by_cases (heard setup.subscription now.events).has_threads
+        (λ on. inl ((λ i. (same i).has_blocked_late) ∙ simp on))
+        λ off. inr (tied.subscribed.covers.1 off)
+  is_expected (some (Interface.reply slot Request.threadId (OrError.ok number))) allowed has_heard =
+      let same =
+        has_heard
+        ∙ heard_after setup.subscription now.events
+            (Interface.reply slot Request.threadId (OrError.ok number)) in
+      ap may_spawn same ∙ ap not allowed.1
+  is_expected (some (Interface.reply _ _ _)) allowed _ = allowed.0
+  is_expected _ _ _ = tt
+
+  quietly :
+      (activity : Activity) {labels : List Middle.Label} {after : RealMachine}
+      {events : List LinuxEvent}
+      → committer activity ≡ none
+      → (goes : Continues now labels retired after events)
+      → ((slot : ℕ)
+          → activity ≡ Activity.progress slot
+          → IsInKernel (Threads-get after.threads slot)
+          → OpensFor slot now goes.later)
+      → Drains memory after.mem (of_scene now retired) labels
+      → Leads activity after events
+  quietly _ {labels} no_commit goes opens drains has_heard = (labels, stage_after goes has_heard,
+      record {
+        steps = goes.steps;
+        keeps_ending = goes.keeps_ending;
+        keeps_seats = same_seat goes;
+        on_retiring = λ _ _ _. inr;
+        on_commit = λ slot _ _ same. absurd (none-ne-some slot (sym no_commit ∙ ap committer same));
+      },
+      record {
+        opens = λ slot kind page frame same inside found.
+            opens slot same inside kind page frame
+              (sym (λ i. frame_for kind (Table.get (goes.is_real i).kernel.pages page)) ∙ found);
+        keeps = goes.keeps_windows;
+      },
+      λ _. drains)
+
+  idly : (after : Memory ℕ)
+      → after.buffer ≡ memory.buffer
+      → MemoryMatches (pages_in now) now.seats after now.process.memory
+      → Leads Activity.background (real_of threads after now) now.events
+  idly after same matches =
+      let goes = memory_step_keeps tied safe after matches in
+      quietly Activity.background refl goes (λ _ never. absurd (cc never))
+        (never_drains goes λ agent. rw same omega)
+
+  by_user_step : (slot : ℕ) {old new : RealThread} {label : StepLabel interface} {after : Memory ℕ}
+      → Threads-get threads slot ≡ old
+      → UserStep x86Isa setup.chip.config
+          (linux_of setup)
+          (real_of threads memory now)
+          slot old label new after
+      → Leads label.0
+          (real_of (Threads-set threads slot new) after now)
+          (with_event now.events label.1)
+  by_user_step slot {new} {label} {after} is_here step =
+      let (id, task, knows, mode) =
+        as_user tied.scene (retired slot) step
+          (subst (λ it. IsThread now slot it (retired slot)) is_here (tied.each slot)) in
+      let (silent, result) = user_step_keeps tied safe slot id task knows code step mode in
+      let (labels, has_retired, goes, retiring, committing) = result in
+      subst
+        (λ event.
+          Leads label.0 (real_of (Threads-set threads slot new) after now)
+            (with_event now.events event))
+        (sym silent)
+        λ has_heard. (labels, stage_after goes has_heard,
+          record {
+            steps = goes.steps;
+            keeps_ending = goes.keeps_ending;
+            keeps_seats = same_seat goes;
+            on_retiring = λ place who seated before.
+                by_number place slot
+                  (λ same.
+                    by_cases has_retired
+                      (λ on. inl (
+                        ap (λ it. any (is_advance_of it) labels)
+                          (some-injective who id (sym seated ∙ ap now.seats same ∙ knows.seat))
+                        ∙ retiring on))
+                      λ off. inr (
+                        ap (assigned retired slot has_retired) same
+                        ∙ assigned_own retired slot has_retired
+                        ∙ off))
+                  λ differ. inr (assigned_other retired slot place has_retired differ ∙ before);
+            on_commit = λ place who seated commits.
+                let same = commits_itself step place (ap committer commits) in
+                let is_slot = sym same in
+                let is_own =
+                  some-injective who id (sym seated ∙ ap now.seats is_slot ∙ knows.seat) in
+                let facts = committing (commits ∙ ap Activity.commit (sym same)) in
+                (ap (assigned retired slot has_retired) is_slot
+                    ∙ assigned_own retired slot has_retired
+                    ∙ facts.0,
+                  ap (λ it. retired it || any (is_advance_of who) labels) is_slot
+                    ∙ ap (λ it. retired slot || any (is_advance_of it) labels) is_own
+                    ∙ facts.1);
+          },
+          record { opens = λ _ _ _ _ _ _ found. inl found; keeps = goes.keeps_windows },
+          λ _. never_drains goes (user_step_lengthens step))
+
+  by_kernel_step :
+      (slot : ℕ) {pins : Pins} {rest : M UserRegs} {event : Option LinuxEvent} {after : RealMachine}
+      → Threads-get threads slot ≡ Thread.inKernel pins rest
+      → KernelStep setup.chip.config
+          (linux_of setup)
+          (real_of threads memory now)
+          slot pins rest event after
+      → IsAllowedEvent (heard setup.subscription now.events) event
+      → Leads (Activity.progress slot) after (with_event now.events event)
+  by_kernel_step slot {event} {after} is_here step quiet has_heard =
+      let (unretired, inside) =
+        subst (λ it. IsThread now slot it (retired slot)) is_here (tied.each slot) in
+      let (labels, result) =
+        kernel_step_keeps tied safe slot unretired (code slot) step is_here
+          (is_expected event quiet has_heard) inside in
+      elim result [
+        | inl (goes, opens) ↦
+            quietly (Activity.progress slot) refl goes
+              (λ place same.
+                subst (λ it. IsInKernel (Threads-get after.threads it) → OpensFor it now goes.later)
+                  (cc same) opens)
+              (never_drains goes (kernel_step_lengthens step)) has_heard
+        | inr (last, steps, ended) ↦ (labels,
+            over last (
+              subst (λ world. HasEnded setup world after (with_event now.events event) last)
+                has_heard ended),
+            record {
+              steps = steps;
+              keeps_ending = λ _. (refl, λ _ _. refl);
+              keeps_seats = λ _ _ id _ never. absurd (none-ne-some id never);
+              on_retiring = λ _ _ _ _. inr refl;
+              on_commit = λ place _ _ same. absurd (none-ne-some place (ap committer same));
+            },
+            no_windows after ended.no_threads, λ never. absurd (true≢false never))
+      ]
+
+  by_landing : {agent : Agent ℕ} {after : Memory ℕ}
+      → Memory.Internal setup.chip.config.cfg.profile memory agent after
+      → Leads Activity.background (real_of threads after now) now.events
+  by_landing {after} given =
+      let (slot, id, is_slot, seated) = lander_is_seated valid tied.matches given in
+      let step =
+        subst (λ it. Memory.Internal setup.chip.config.cfg.profile memory it after) is_slot given in
+      let (labels, goes, lands) = landing_keeps tied safe slot id seated step in
+      quietly Activity.background refl goes (λ _ never. absurd (cc never))
+        λ other who found lost.
+          let head = loses_head goes other who found lost in
+          by_number other slot
+            (λ same. inl (
+              ap (λ it. any (is_landing_of it) labels)
+                (some-injective who id (sym found ∙ ap now.seats same ∙ seated))
+              ∙ lands (
+                  subst
+                    (λ it.
+                      Table.get after.buffer (Agent.processor it)
+                      ≡ List.drop 1 (Table.get memory.buffer (Agent.processor it)))
+                    same head)))
+            λ differ. inr (
+              was_empty valid tied.matches other who found
+                (Table.get after.buffer (Agent.processor other))
+                (rw (other_buffer_stays slot other differ step) omega) head)
+
+  live_step : {label : StepLabel interface} {after : RealMachine}
+      → Step x86Isa setup.chip.config (linux_of setup) (real_of threads memory now) label after
+      → IsAllowedEvent (heard setup.subscription now.events) label.1
+      → Leads label.0 after (with_event now.events label.1)
+  unfolding setThread Memory.setPrefetched Memory.addPrefetched
+  live_step {label} (Step.user {i} {old} {new} {m} is_here step) _ = by_user_step i is_here (
+      subst (λ it. UserStep x86Isa setup.chip.config (linux_of setup) it i old label new m)
+        (sees_itself threads memory tied.scene i) step)
+  live_step {after} (Step.kernel {i} {pins} {rest} {e} is_here step _) allowed =
+      by_kernel_step i is_here
+        (subst (λ it. KernelStep setup.chip.config (linux_of setup) it i pins rest e after)
+          (sees_itself threads memory tied.scene i) step)
+        allowed
+  live_step (Step.act {a} {x} next _ _ hit) allowed = λ has_heard.
+      let goes = act_keeps tied safe a x allowed has_heard next in
+      rw ((writes_nothing (heard setup.subscription now.events) a now.kernel allowed).0,
+          contests_nothing hit threads, lands_nothing memory)
+        (quietly Activity.background refl goes (λ _ never. absurd (cc never))
+          (never_drains goes λ _. omega) has_heard)
+  live_step (Step.contest {i} {j} a differ race) _ =
+      absurd (false≢true (sym (none_contests tied safe i j differ a) ∙ race))
+  live_step (Step.reread {q} i _ disturbed) _ =
+      let real = real_of threads memory now in
+      absurd (
+        none-ne-some q (
+          sym (
+            UserMachine-undisturbed real i
+              (is_uncontested now i (Threads-get threads i) (retired i) (tied.each i)))
+          ∙ disturbed))
+  live_step (Step.memory step) _ = by_landing step
+  live_step (Step.prefetch i _ {a} _ _) _ =
+      idly (Memory.addPrefetched memory (Agent.processor i) a) refl
+        (prefetch_matches valid tied.matches (Agent.processor i) a)
+  live_step (Step.forget i) _ =
+      idly (Memory.setPrefetched memory (Agent.processor i) []) refl
+        (forget_matches valid tied.matches (Agent.processor i))
+  live_step Step.stutter _ = idly memory refl tied.matches
+
+mod _ {setup : Setup} {real : RealMachine} {events : List LinuxEvent}
+    {process : Middle.Process (processor_of setup)}
+    (ended : HasEnded setup (heard setup.subscription events) real events process) where
+  pub is_gone : (slot : ℕ) → Threads-get real.threads slot ≡ Thread.absent
+  is_gone slot = ap (λ it. Threads-get it slot) ended.no_threads ∙ Threads-get_nil slot
+
+  stays_over : (after : Memory ℕ)
+      → Next
+          (of_ending {setup = setup} process)
+          real Activity.background
+          (record real { mem = after })
+          events
+  stays_over after = ([],
+      over process (record {
+        status = ended.status;
+        has_status = ended.has_status;
+        no_threads = ended.no_threads;
+        ended = ended.ended;
+        ordinary = ended.ordinary;
+        trace = ended.trace;
+        ledger = ended.ledger;
+        table = ended.table;
+      }),
+      record {
+        steps = stays;
+        keeps_ending = λ _. (refl, λ _ _. refl);
+        keeps_seats = λ _ _ id never. absurd (none-ne-some id never);
+        on_retiring = λ _ _ _. inr;
+        on_commit = λ _ id never. absurd (none-ne-some id never);
+      },
+      no_windows (record real { mem = after }) ended.no_threads, λ never. absurd (true≢false never))
+
+  over_step : {label : StepLabel interface} {after : RealMachine}
+      → Step x86Isa setup.chip.config (linux_of setup) real label after
+      → IsAllowedEvent (heard setup.subscription events) label.1
+      → Next (of_ending {setup = setup} process) real label.0 after (with_event events label.1)
+  over_step (Step.user {i} is_here step) _ =
+      absurd (not_doomed step (subst IsDoomed (sym (is_gone i) ∙ is_here) tt))
+  over_step (Step.kernel {i} is_here _ _) _ =
+      absurd (true≢false (ap is_absent (sym (is_gone i) ∙ is_here)))
+  over_step (Step.act _ running _ _) _ =
+      absurd (none-ne-some ended.status (sym running ∙ ended.has_status))
+  over_step (Step.contest {i} {j} a _ race) _ =
+      let quiet : List.any (Thread-pinned (Threads-get real.threads i))
+            (UserMachine-contests (linux_of setup) real j a)
+          ≡ false =
+        unfold Thread-pinned in rw (is_gone i) in
+      absurd (false≢true (sym quiet ∙ race))
+  over_step (Step.reread {q} i _ disturbed) _ =
+      let quiet : UserMachine-disturbed real i ≡ none =
+        unfold UserMachine-disturbed in rw (is_gone i) in
+      absurd (none-ne-some q (sym quiet ∙ disturbed))
+  over_step (Step.memory _) _ = stays_over _
+  over_step (Step.prefetch _ _ _ _) _ = stays_over _
+  over_step (Step.forget _) _ = stays_over _
+  over_step Step.stutter _ = stays_over real.mem
+
+  ended_is_modeled : (may_hang : HangingCalls) (world : Subscription)
+      → Closed-Modelled
+          (linux_of setup)
+          (outside may_hang)
+          (record { machine = real; world = world; trace = events })
+  unfolding Thread-pinned
+  ended_is_modeled _ world = record {
+    machine = record {
+      threads = λ slot.
+          subst (Thread-Modelled (linux_of setup) (seenBy (linux_of setup) real slot).kernel slot)
+            (sym (is_gone slot)) tt;
+      raceFree = λ slot other junk _.
+          ap
+            (λ (it : RealThread).
+              List.any (Thread-pinned it) (UserMachine-racesWith (linux_of setup) real other junk))
+            (is_gone slot);
+    };
+    worldRaceFree = λ _ _ action _ moves _. races_with_none world action _ _ moves.0;
+    defined = λ _ action _ _ moves. (writes_nothing world action real.kernel moves.0).1;
+    describes = λ _ _ _ _ _ _ _. refl;
+    describesChange = λ _ _ _ _. refl;
+    promises = record {
+      replies = λ slot _ _ _ _ _ is_here.
+          absurd (true≢false (ap is_absent (sym (is_gone slot) ∙ is_here)));
+      samples =
+          λ slot _ _ _ _ is_here. absurd (true≢false (ap is_absent (sym (is_gone slot) ∙ is_here)));
+      acts = λ _ _ never. absurd (false≢true never);
+    };
+  }
+
+  has_final_status : (status : ExitStatus) (all_stuck : Bool)
+      → process.ended ≡ some (status_of (some status) false)
+      → HasStatus process (status_of (some status) all_stuck)
+  has_final_status (ExitStatus.killed number) _ = by_signal (eqb number SIGILL) (eqb number SIGTRAP)
+    where
+      by_signal : (is_panic is_overflow : Bool)
+          → let status =
+              cond is_panic Status.panicked (cond is_overflow Status.overflowed Status.crashed) in
+            process.ended ≡ some status → HasStatus process status
+      by_signal true _ it = it
+      by_signal false true it = it
+      by_signal false false it = it
+  has_final_status _ _ = λ it. it
+
+  killed_or_not : (is_killed : Bool)
+      → process.ended ≡ cond is_killed none (some (status_of (some ended.status) false))
+      → HasStatus process (
+          cond is_killed Status.running
+            (status_of real.status (List.all real.threads (Real.is_stuck real.kernel))))
+  killed_or_not true goes_on = goes_on
+  killed_or_not false has_ended =
+      rw ended.has_status (
+        has_final_status ended.status (List.all real.threads (Real.is_stuck real.kernel)) has_ended)
+
+  ended_looks_like : LooksLike process (snapshot (closed setup real events))
+  ended_looks_like = record {
+    status =
+        rw (ended.ordinary, ended.ledger.are_plain)
+          (killed_or_not (was_killed (closed setup real events)) ended.ended);
+    trace = ended.trace;
+    asked = elim [
+      | mapped_bytes ↦ ended.ledger.bytes
+      | unmappings ↦ ended.ledger.unmaps
+      | new_threads ↦ ended.ledger.threads
+    ];
+    refused_maps = ended.ledger.refused_maps;
+    refused_threads = ended.ledger.refused_threads;
+  }
+
+world_allows :
+    (may_hang : HangingCalls) {label : Option ℕ × Option LinuxEvent} {before after : Subscription}
+    → World.Step (outside may_hang) before label after
+    → IsAllowedEvent before label.1
+world_allows _ (World.Step.reply quiet) = (quiet.0, quiet.2)
+world_allows _ (World.Step.act moves) = moves.0
+world_allows _ _ = tt
+
+world_hears :
+    {first : Subscription} (may_hang : HangingCalls) {label : Option ℕ × Option LinuxEvent}
+    {after : Subscription} (events : List LinuxEvent)
+    → World.Step (outside may_hang) (heard first events) label after
+    → after ≡ heard first (with_event events label.1)
+world_hears {first} _ events World.Step.request = sym (heard_after first events _)
+world_hears {first} _ events World.Step.notice = sym (heard_after first events _)
+world_hears {first} _ events (World.Step.reply it) = it.1 ∙ sym (heard_after first events _)
+world_hears {first} _ events (World.Step.sample it) = it ∙ sym (heard_after first events _)
+world_hears {first} _ events (World.Step.act it) = it.1 ∙ sym (heard_after first events _)
+world_hears _ _ (World.Step.internal it) = it.1
+
+abbrev pub HasHeard : (first : Subscription) → Process → Type 0
+HasHeard first now = now.world ≡ heard first now.trace
+
+pub still_has_heard :
+    (first : Subscription) {config : UserConfig} {linux : Kernel interface State}
+    (may_hang : HangingCalls) {before after : Process} {label : Closed.Label}
+    → HasHeard first before
+    → Closed.Step x86Isa config linux (outside may_hang) before label after
+    → HasHeard first after
+still_has_heard first _ same (Closed.Step.ofMachine _) = same
+still_has_heard first may_hang {before} same (Closed.Step.ofWorld _ outer) =
+    world_hears {first = first} may_hang before.trace (rw same at outer)
+still_has_heard first may_hang {before} same (Closed.Step.sync _ outer) =
+    world_hears {first = first} may_hang before.trace (rw same at outer)
+
+mod _ {setup : Setup} where
+  hears_of :
+      {threads : List RealThread} {memory : Memory ℕ} {now : Scene setup} {retired : ℕ → Bool}
+      → Tied threads memory now retired
+      → StaysSound now
+      → (event : Option LinuxEvent) → now.world ≡ heard setup.subscription now.events
+      → (world : Subscription) × Tied threads memory (record now { world = world }) retired
+        × (world ≡ heard setup.subscription (with_event now.events event))
+  hears_of {now} tied _ none same = (now.world, tied, same)
+  hears_of {now} tied safe (some event) same = (hear now.world event, hears_first tied safe event,
+      ap (λ it. hear it event) same ∙ sym (heard_after setup.subscription now.events event))
+
+  machine_step :
+      AllFollow setup
+      → {real after : RealMachine} {events : List LinuxEvent} {label : StepLabel interface}
+        (stage : Stage setup real events)
+      → Step x86Isa setup.chip.config (linux_of setup) real label after
+      → IsAllowedEvent (heard setup.subscription events) label.1
+      → Next (summary_of stage) real label.0 after (with_event events label.1)
+  machine_step code {real} {after} {label} (live now retired is_real has_events tied safe has_heard)
+        step allowed =
+      let first =
+        hears_of tied safe label.1 (has_heard ∙ ap (heard setup.subscription) has_events) in
+      transport
+        (λ i.
+          Next (of_scene now retired) (sym is_real i) label.0 after
+            (with_event (sym has_events i) label.1))
+        (live_step code first.1 safe
+          (subst (λ it. Step x86Isa setup.chip.config (linux_of setup) it label after) is_real step)
+          (subst (λ it. IsAllowedEvent (heard setup.subscription it) label.1) has_events allowed)
+          first.2)
+  machine_step _ (over _ ended) step allowed = over_step ended step allowed
+
+  pub next_stage :
+      AllFollow setup
+      → (may_hang : HangingCalls) {before after : Process} {label : Closed.Label}
+        (stage : Stage setup before.machine before.trace)
+      → HasHeard setup.subscription before
+      → Closed.Step x86Isa setup.chip.config (linux_of setup) (outside may_hang) before label after
+      → Next (summary_of stage) before.machine label.activity after.machine after.trace
+  next_stage code _ stage _ (Closed.Step.ofMachine step) = machine_step code stage step tt
+  next_stage code _ stage _ (Closed.Step.ofWorld _ _) = machine_step code stage Step.stutter tt
+  next_stage code may_hang stage same (Closed.Step.sync step outer) =
+      machine_step code stage step (world_allows may_hang (rw same at outer))
+
+  mod _ {real : RealMachine} {events : List LinuxEvent} where
+    pub stage_is_modeled : (may_hang : HangingCalls) (world : Subscription)
+        → Stage setup real events
+        → AllAnswerable real
+        → Closed-Modelled
+            (linux_of setup)
+            (outside may_hang)
+            (record { machine = real; world = world; trace = events })
+    stage_is_modeled may_hang world (live _ _ is_real _ tied safe _) answerable =
+        subst
+          (λ (it : RealMachine).
+            Closed-Modelled (linux_of setup) (outside may_hang)
+              (record { machine = it; world = world; trace = events }))
+          (sym is_real) (tied_is_modeled tied safe may_hang world events answerable)
+    stage_is_modeled may_hang world (over _ ended) _ = ended_is_modeled ended may_hang world
+
+    pub stage_is_loose :
+        Stage setup real events
+        → (slot : ℕ) (pins : Pins) (rest : M UserRegs)
+        → Threads-get real.threads slot ≡ Thread.inKernel pins rest
+        → IsLoose (switchTo slot real.kernel)
+    stage_is_loose (live _ _ is_real _ tied safe _) slot _ _ _ =
+        subst (λ (it : RealMachine). IsLoose (switchTo slot it.kernel)) (sym is_real)
+          (tied_is_loose tied safe slot)
+    stage_is_loose (over _ ended) _ _ _ inside =
+        absurd (cc only (rw (ended.no_threads, Threads-get_nil) at inside))
+
+    pub stage_looks_like : (stage : Stage setup real events)
+        → LooksLike (summary_of stage).process (snapshot (closed setup real events))
+    stage_looks_like (live now _ is_real has_events tied safe _) =
+        let same : snapshot (closed setup real events)
+            ≡ observe false (real_of real.threads real.mem now) now.events =
+          λ i. snapshot (closed setup (is_real i) (has_events i)) in
+        subst (LooksLike now.process) (sym same) (tied_looks_like tied safe)
+    stage_looks_like (over _ ended) = ended_looks_like ended

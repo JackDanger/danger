@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- MSRs and the time-stamp counter in a guest. SDM 3C 27.6.9, 28.1.3 and 28.3, APX 6.49 and
+-- 6.69.
+use X86.Arith.Crypto.Words.{selectBits}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size}
+use X86.Config.Choice.{Choice}
+use X86.Config.Vmx.{VmcsFields}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqNat, eqOption, false, mulBits, none, some,
+  true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.System.SystemInstr.{requireUserWritable, userMsr}
+use X86.Msr.ApicMsr
+use X86.Msr.IntelMsr
+use X86.Msr.Masks.{anyWithin, bitsBelow, high32}
+use X86.Msr.Msr
+use X86.Msr.TscMsr
+use X86.Msr.TscMsr.{TscMsr}
+use X86.Sem.Fault.{gpIf, stuckUnless}
+use X86.Sem.Registers.{gpr, setGpr}
+use X86.Sem.Sem.{Sem, anyOf, pure, regs, shows, showsIf, when, ◌>>=◌, ◌>>◌}
+use X86.State.Regs.{Gpr}
+use X86.State.Virt.{VirtMode}
+use X86.State.Vmcs
+use X86.State.Vmcs.{
+  instructionLength, msrBitmaps, msrData, specCtrlMask, specCtrlShadow, tscMultiplier, tscOffset,
+}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.State.VmxExit
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{RegImm}
+use X86.Virt.ControlMemory.{Virt-checkLeases, Virt-loadPhysical, Virt-mapBit, Virt-storePhysical}
+use X86.Virt.Intercept.{Virt-msrPlace}
+use X86.Virt.VirtualApic.{eoi, icrLow, ofMsr, ppr, selfIpi, tpr}
+use X86.Virt.Vmx.Apic.{
+  VmxGuest-owing, VmxGuest-sendToOther, VmxGuest-virtualizeEoi, VmxGuest-virtualizeSelfIpi,
+  VmxGuest-virtualizeTpr,
+}
+use X86.Virt.Vmx.ControlReg.{VmxGuest-updateApic}
+use X86.Virt.Vmx.Exit.{VmxGuest-apic, VmxGuest-delivers}
+use X86.Virt.Vmx.Report.{
+  ExitReport, ExitReport-adding, ExitReport-value, InfoField-reg1, OperandInfo-register,
+  VmxGuest-exitWith, VmxGuest-setField,
+}
+use X86.Virt.Vmx.Swap.{Vmcs-shadowsMsr, checkTracing}
+use X86.Virt.Vmx.Timer.{VmxGuest-keepingTimer}
+
+unfoldable pub VmxGuest-tsc : (g : VmxGuest) (host : Bits 64) → Bits 64
+VmxGuest-tsc g host =
+    let scaled =
+      Bits.slice (Bits.zext 128 host * Bits.zext 128 (Vmcs.get g.vmcs tscMultiplier)) 48 64 in
+    if ! Vmcs-has g.vmcs VmxControl.tscOffsetting
+    then host
+    else (if Vmcs-has g.vmcs VmxControl.tscScaling then scaled else host)
+      + Vmcs.get g.vmcs tscOffset
+
+unfoldable pub VmxGuest-tscMsr : (g : VmxGuest) → Sem (Bits 64)
+VmxGuest-tscMsr g = do
+  tsc ← TscMsr.read TscMsr.tsc
+  if (← showsIf Choice.tscMsrUnscaled
+        (Vmcs-has g.vmcs VmxControl.rdtscExiting && Vmcs-has g.vmcs VmxControl.tscOffsetting))
+      then anyOf tsc [ tsc + Vmcs.get g.vmcs tscOffset ]
+      else pure (VmxGuest-tsc g tsc)
+
+-- The register of the virtual APIC behind an MSR. SDM 3C 32.5.
+unfoldable pub VmxGuest-apicOffset : (g : VmxGuest) (index : Bits 32) → Option Nat
+VmxGuest-apicOffset g index =
+    if Vmcs-has g.vmcs VmxControl.x2apicMode && ApicMsr.inRange index
+    then some (ofMsr index)
+    else none
+
+-- The bits that a write may set, and its effect.
+unfoldable pub VmxGuest-apicWrites :
+    (g : VmxGuest) (v : Bits 64) → List (Nat × (Bits 64 × Sem VmxGuest))
+VmxGuest-apicWrites g v =
+    let toSelf =
+      if Bits.field v 4 4 == 0
+      then pure (VmxGuest-owing g VmxExit.apicWrite selfIpi)
+      else VmxGuest-virtualizeSelfIpi g (Bits.slice v 0 8) in
+    let toOther = VmxGuest-sendToOther g false (Bits.slice v 0 32) (Bits.field v 32 32) in
+    (tpr, (0xFF # 64, VmxGuest-virtualizeTpr g))
+      ∷ (if VmxGuest-delivers g
+          then [ (eoi, (0 # 64, VmxGuest-virtualizeEoi g)), (selfIpi, (0xFF # 64, toSelf)) ]
+          else [])
+    ++ (if Vmcs-has g.vmcs VmxControl.ipiVirtualization
+        then [ (icrLow, (ApicMsr.icrBits, toOther)) ]
+        else [])
+
+unfoldable pub VmxGuest-readOwnMsr : (g : VmxGuest) (index : Bits 32) → Sem (Bits 64)
+VmxGuest-readOwnMsr g index =
+    if index == TscMsr.index TscMsr.tsc then VmxGuest-tscMsr g
+    else if Vmcs-shadowsMsr g.vmcs index then pure (Vmcs.get g.vmcs specCtrlShadow)
+    else Msr.read (Msr.ofIndex index)
+
+-- Under interrupt delivery, a read of the virtual PPR gives `priority`, usually without the four
+-- bytes above it.
+unfoldable pub VmxGuest-readMsr : (g : VmxGuest) (index : Bits 32) → Sem (Bits 64)
+VmxGuest-readMsr g index =
+    elim (Option.filter (λ x. x == tpr || Vmcs-has g.vmcs VmxControl.apicRegisters)
+      (VmxGuest-apicOffset g index)) [
+        | some offset ↦ do
+          Virt-checkLeases
+          x ← Virt-loadPhysical 64 (VmxGuest-apic g + offset)
+          let level = Bits.zext 64 g.priority
+          if offset != ppr || ! VmxGuest-delivers g then pure x else do
+            pure (if (← shows Choice.virtualPprInPage) then x &&& high32 ||| level else level)
+        | none ↦ VmxGuest-readOwnMsr g index
+      ]
+
+unfoldable pub VmxGuest-writeOwnMsr : (g : VmxGuest) (index : Bits 32) (v : Bits 64) → Sem Unit
+VmxGuest-writeOwnMsr g index v = do
+  let msr = Msr.ofIndex index
+  checkTracing index
+  if Vmcs-shadowsMsr g.vmcs index
+      then do
+        Msr.write msr (selectBits (Vmcs.get g.vmcs specCtrlMask) (← Msr.read msr) v)
+        VmxGuest-setField g specCtrlShadow v
+      else when (Bits.toNat index != IntelMsr.biosUpdateTrigger)
+          (VmxGuest-keepingTimer (Msr.write msr v))
+
+unfoldable pub VmxGuest-writeMsr : (g : VmxGuest) (index : Bits 32) (v : Bits 64) → Sem Unit
+VmxGuest-writeMsr g index v =
+    elim (List.find? (λ x. some x.0 == VmxGuest-apicOffset g index) (VmxGuest-apicWrites g v)) [
+      | some x ↦ do
+        gpIf (! Bits.subsetOf v x.1.0)
+        VmxGuest-updateApic g do Virt-storePhysical (VmxGuest-apic g + x.0) v; x.1.1
+      | none ↦ VmxGuest-writeOwnMsr g index v
+    ]
+
+-- The bits for reads come first, then those for writes.
+unfoldable pub VmxGuest-msrExits : (g : VmxGuest) (first : Nat) (index : Bits 32) → Sem Bool
+VmxGuest-msrExits g first index =
+    elim (Option.filter (λ _. Vmcs-has g.vmcs VmxControl.useMsrBitmaps)
+      (Virt-msrPlace [ 0, 0xC0000000 ] index)) [
+        | some k ↦ Virt-mapBit (Vmcs.get g.vmcs msrBitmaps) (first + k)
+        | none ↦ pure true
+      ]
+
+unfoldable pub VmxGuest-readOrExit :
+    (g : VmxGuest) (code : Nat) (x : ExitReport) (index : Bits 32) → Sem (Bits 64)
+VmxGuest-readOrExit g code x index = do
+  if (← VmxGuest-msrExits g 0 index) then VmxGuest-exitWith code x else VmxGuest-readMsr g index
+
+unfoldable pub VmxGuest-exitOnWrite :
+    (g : VmxGuest) (code : Nat) (x : ExitReport) (index : Bits 32) → Sem Unit
+VmxGuest-exitOnWrite g code x index = do
+  when (← VmxGuest-msrExits g 0x4000 index) (VmxGuest-exitWith code x)
+
+unfoldable pub VmxGuest-writeOrExit :
+    (g : VmxGuest) (code : Nat) (x : ExitReport) (index : Bits 32) (v : Bits 64) → Sem Unit
+VmxGuest-writeOrExit g code x index v = do
+  VmxGuest-exitOnWrite g code x index
+  VmxGuest-writeMsr g index v
+
+unfoldable pub VmxGuest-namedMsr : (index : Bits 32) («data» : Gpr) → ExitReport
+VmxGuest-namedMsr index «data» =
+    ExitReport-adding (ExitReport-value (Bits.zext 64 index))
+      (OperandInfo-register InfoField-reg1 «data»)
+
+-- The length of these instructions is not promised.
+unfoldable pub VmxGuest-listReport : (index : Bits 32) (details : VmcsFields) → Sem ExitReport
+VmxGuest-listReport index details = do
+  pure (record {
+    qualification = Bits.zext 64 index;
+    linear = none;
+    info = [];
+    details = (instructionLength, (← anyWithin (bitsBelow 32))) ∷ details;
+  })
+
+unfoldable pub VmxGuest-readListed : (g : VmxGuest) (index : Bits 32) → Sem (Bits 64)
+VmxGuest-readListed g index = do
+  VmxGuest-readOrExit g VmxExit.rdmsrlist (← VmxGuest-listReport index []) index
+
+-- The guest as the earlier items of an MSR list left it.
+unfoldable pub VmxGuest-latest : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-latest g = do elim (← regs).virt.mode [ VirtMode.vmxGuest x ↦ pure x | _ ↦ pure g ]
+
+-- A write to the virtual APIC that exits afterwards is not modelled.
+unfoldable pub VmxGuest-writeListed : (g : VmxGuest) (index : Bits 32) (v : Bits 64) → Sem Unit
+VmxGuest-writeListed g index v = do
+  VmxGuest-exitOnWrite g VmxExit.wrmsrlist (← VmxGuest-listReport index [ (msrData, v) ]) index
+  VmxGuest-writeMsr (← VmxGuest-latest g) index v
+  stuckUnless (Option.isNone (← VmxGuest-latest g).trapExit)
+
+unfoldable pub VmxGuest-requireBitmaps : (g : VmxGuest) (code : Nat) → Sem Unit
+VmxGuest-requireBitmaps g code =
+    when (! Vmcs-has g.vmcs VmxControl.useMsrBitmaps)
+      do VmxGuest-exitWith code (← VmxGuest-listReport (0 # 32) [])
+
+unfoldable pub VmxGuest-readUserMsr :
+    (g : VmxGuest) (dst : Gpr) (operand : RegImm Size.b64) → Sem Unit
+VmxGuest-readUserMsr g dst operand = do
+  index ← userMsr operand false
+  setGpr dst (← VmxGuest-readOrExit g VmxExit.urdmsr (VmxGuest-namedMsr index dst) index)
+
+unfoldable pub VmxGuest-writeUserMsr :
+    (g : VmxGuest) (operand : RegImm Size.b64) (src : Gpr) → Sem Unit
+VmxGuest-writeUserMsr g operand src = do
+  index ← userMsr operand true
+  VmxGuest-exitOnWrite g VmxExit.uwrmsr (VmxGuest-namedMsr index src) index
+  requireUserWritable index
+  VmxGuest-writeMsr g index (← gpr src)

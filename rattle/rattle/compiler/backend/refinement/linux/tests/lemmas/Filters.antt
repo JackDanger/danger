@@ -1,0 +1,351 @@
+-- A program that only writes is covered under a filter that passes little else, and a file that
+-- makes another call is killed there.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.linux.specs.Executable use
+    IsCallFor, IsHost, IsStart, NeedsCall, is_usual_use, low_halves, name_in, name_or_report,
+    snapshot
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use of_member
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, elf_with, host_exists, in_world, later, launch, little_endian, plain_host, proceed
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use WhenLoaded, when_loaded
+from RattleBehavior.Behavior use IsSafe, Source, Status, crashed, exited
+from RattleBehaviorTests.Hello use hello, one_write, reaches_its_write
+from RattleBehaviorTests.OneCall use IsItsOperation, never_hangs, one_call_is_safe, reaches_no_other
+use RattleCallTable.Abi.Sysno as Listed
+from RattleDenotation.Operations use
+    Builtin, await_reply, on_world, plain, remap_pages, reserve, spawn, system_call, wait, wake
+from RattleLanguage.MemoryOp use MemoryOp, map_pages, unmap_pages
+from RattleLanguage.Options use all, any, bind, find, is_some
+from RattleLanguage.Value use Pointer
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use
+    Entry, allowed, has_command, has_no_address, has_report_form, lacks_address, same_name
+from X86.Base.Bits use ofNat, toNat
+from X86User.Abi.Elf use File
+from X86User.Abi.Sysno use Sysno, decode, number, numbers
+from X86User.Exec.Load use load
+from X86User.Linux.Execve.Loaded use Launch
+from X86User.Linux.External.Marshal use argNat
+from X86User.Linux.Host use boot
+from X86User.Linux.State use SeccompAction
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Load use load_loaded
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Names and needs
+
+no_number_is_shared : (call : Sysno) → decode (number call) ≡ some call
+unfolding x86_user-specs-Proofs-Unfold-all
+no_number_is_shared Sysno.read = refl
+no_number_is_shared _ = refl
+
+abbrev is_among : (numbers : List ℕ) → Sysno → Bool
+is_among numbers call = any (eqb (number call)) numbers
+
+abbrev number_of : Entry → ℕ
+number_of it = Listed.number it.1
+
+abbrev every_call : List ℕ
+every_call = [ 9, 11, 13, 14, 24, 25, 28, 56, 60, 97, 99, 202 ] ++ map number_of allowed
+
+has_a_number : (n : ℕ) (fits : Entry → Bool) (entries : List Entry)
+    → is_some
+        (bind (find (λ (it : Entry). eqb (number_of it) n && fits it) entries) λ it. some it.0)
+      ≡ true
+    → any (eqb n) (map number_of entries) ≡ true
+has_a_number _ _ [] never = never
+has_a_number n fits (_ ∷ rest) found = grind_qf only (found, has_a_number n fits rest)
+
+in_the_rest :
+    (test : ℕ → Bool) (front rest : List ℕ) → any test rest ≡ true → any test (front ++ rest) ≡ true
+in_the_rest _ [] _ holds = holds
+in_the_rest test (_ ∷ front) rest holds = grind_qf only (in_the_rest test front rest holds)
+
+abbrev suits : (n : ℕ) (args : List U64) → Entry → Bool
+suits n args it =
+    (not (has_no_address it) || lacks_address n (map toNat args))
+    && has_command it (low_halves args)
+
+report_or_listed : (n : ℕ) (args : List U64) {name : String}
+    → name_or_report n args ≡ some name
+    → ((n ≡ 328) × (some "report" ≡ some name)) ⊎ (name_in n args ≡ some name)
+unfolding number numbers
+report_or_listed n args {name} =
+    either (eqb n 328) (has_report_form (map (argNat args) [ 0, 2, 3, 4, 5 ])) (name_in n args) refl
+  where
+    either : (is_its has_words : Bool) (listed : Option String)
+        → eqb n 328 ≡ is_its
+        → cond (is_its && has_words) (some "report") listed ≡ some name
+        → ((n ≡ 328) × (some "report" ≡ some name)) ⊎ (listed ≡ some name)
+    either true true _ same named = inl (grind_qf only same, named)
+    either _ _ _ _ named = inr named
+
+takes_one_of_them : (operation : Builtin) (call : Sysno) (args : List U64)
+    → IsCallFor operation call args
+    → is_among every_call call ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+takes_one_of_them (on_world (plain (map_pages _))) _ _ (inl same) = ap (is_among every_call) same
+takes_one_of_them (on_world (plain (map_pages _))) _ _ (inr advises) =
+    ap (is_among every_call) advises.0
+takes_one_of_them (on_world (plain (unmap_pages _ _))) _ _ (inl same) =
+    ap (is_among every_call) same
+takes_one_of_them (on_world (plain (unmap_pages _ _))) _ _ (inr discards) =
+    ap (is_among every_call) discards.0
+takes_one_of_them (on_world (remap_pages _ _ _)) _ _ same = ap (is_among every_call) same
+takes_one_of_them (on_world (wait _ _ false)) _ _ same = ap (is_among every_call) same
+takes_one_of_them (on_world (wait _ _ true)) _ _ member =
+    of_member (is_among every_call) _ member refl
+takes_one_of_them (on_world (wake _ _)) _ _ same = ap (is_among every_call) same
+takes_one_of_them (spawn _ _) _ _ member = of_member (is_among every_call) _ member refl
+takes_one_of_them (system_call _ _) call args named =
+    elim (report_or_listed (number call) args named.0) [
+      | inl (is_its, _) ↦ ap (λ it. any (eqb it) every_call) is_its
+      | inr is_listed ↦
+          in_the_rest (eqb (number call)) [ 9, 11, 13, 14, 24, 25, 28, 56, 60, 97, 99, 202 ]
+            (map number_of allowed)
+            (has_a_number (number call) (suits (number call) args) allowed (ap is_some is_listed))
+    ]
+takes_one_of_them _ _ _ never = absurd never
+
+no_program_needs_more : (source : Source) (call : Sysno) (args : List U64)
+    → NeedsCall source call args
+    → is_among every_call call ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+no_program_needs_more _ _ _ (inl (inl member)) = of_member (is_among every_call) _ member refl
+no_program_needs_more _ _ _ (inl (inr probes)) = ap (is_among every_call) probes.0
+no_program_needs_more _ call args (inr (operation, _, is_for)) =
+    takes_one_of_them operation call args is_for
+
+-- write, rt_sigaction, rt_sigprocmask, getrlimit, sysinfo, restart_syscall and exit_group.
+abbrev seven_calls : List ℕ
+seven_calls = [ 1, 13, 14, 97, 99, 219, 231 ]
+
+abbrev names_write : Option String → Bool
+names_write (some name) = same_name "write" name
+names_write none = false
+
+only_one_writes : (n : ℕ) (fits : Entry → Bool) (entries : List Entry)
+    → all (λ (it : Entry). not (same_name "write" it.0) || eqb (number_of it) 1) entries ≡ true
+    → names_write
+        (bind (find (λ (it : Entry). eqb (number_of it) n && fits it) entries) λ it. some it.0)
+      ≡ true
+    → n ≡ 1
+only_one_writes _ _ [] _ never = cc only never
+only_one_writes n fits (_ ∷ rest) each found =
+    grind_qf only (each, found, only_one_writes n fits rest)
+
+if_write :
+    (n : ℕ) (args : List U64) → name_in n args ≡ some "write" → any (eqb n) seven_calls ≡ true
+unfolding call_table
+if_write n args named =
+    ap (λ it. any (eqb it) seven_calls)
+      (only_one_writes n (suits n args) allowed refl (ap names_write named))
+
+hello_needs_no_more :
+    (call : Sysno) (args : List U64) → NeedsCall hello call args → is_among seven_calls call ≡ true
+unfolding x86_user-specs-Proofs-Unfold-all
+hello_needs_no_more _ _ (inl (inl member)) = of_member (is_among seven_calls) _ member refl
+hello_needs_no_more _ _ (inl (inr probes)) = ap (is_among seven_calls) probes.0
+hello_needs_no_more call args (inr (operation, reached, is_for)) =
+    for_its operation (reaches_no_other one_write operation reached) is_for
+  where
+    for_its : (it : Builtin)
+        → IsItsOperation one_write it
+        → IsCallFor it call args
+        → is_among seven_calls call ≡ true
+    for_its (system_call _ _) is_write named =
+        elim (report_or_listed (number call) args (named.0 ∙ ap some (sym is_write))) [
+          | inl (_, never) ↦ absurd (false≢true (ap names_write never))
+          | inr is_listed ↦ if_write (number call) args is_listed
+        ]
+    for_its (reserve _) _ never = absurd never
+    for_its (on_world (await_reply _)) _ never = absurd never
+    for_its _ never _ = absurd never
+
+-- So a filter may refuse any change of its mask.
+hello_only_probes :
+    (args : List U64) → NeedsCall hello Sysno.rt_sigprocmask args → argNat args 0 ≡ 3
+unfolding number numbers call_table
+hello_only_probes _ (inl (inl member)) =
+    cc only (of_member (λ call. not (eqb (number call) 14)) _ member refl)
+hello_only_probes _ (inl (inr probes)) = probes.1
+hello_only_probes args (inr (operation, reached, is_for)) =
+    absurd (omega only (for_its operation (reaches_no_other one_write operation reached) is_for))
+  where
+    for_its : (it : Builtin)
+        → IsItsOperation one_write it
+        → IsCallFor it Sysno.rt_sigprocmask args
+        → number Sysno.rt_sigprocmask ≡ 1
+    for_its (system_call _ _) is_write named =
+        only_one_writes 14 (suits 14 args) allowed refl
+          (ap names_write (named.0 ∙ ap some (sym is_write)))
+    for_its (reserve _) _ never = absurd never
+    for_its (on_world (await_reply _)) _ never = absurd never
+    for_its _ never _ = absurd never
+
+abbrev advice : (kind : ℕ) → List U64
+advice kind = [ ofNat 64 4096, ofNat 64 4096, ofNat 64 kind ]
+
+-- Each advice belongs to one operation.
+advice_has_its_operation : (pointer : Pointer) (size : ℕ)
+    → let Needs = λ (it : MemoryOp) (kind : ℕ).
+        IsCallFor (on_world (plain it)) Sysno.madvise (advice kind) in
+      Needs (unmap_pages pointer size) 4
+      × ¬ (Needs (unmap_pages pointer size) 14)
+      × ¬ (Needs (map_pages size) 4)
+      × (is_usual_use Sysno.madvise (advice 16) ≡ false)
+unfolding x86_user-specs-Proofs-Unfold-all
+advice_has_its_operation _ _ = (inr (refl, refl),
+    elim [ inl never ↦ cc only never | inr never ↦ omega only never.1 ],
+    elim [ inl never ↦ cc only never | inr never ↦ cc only never.1 ], refl)
+
+abbrev NeedsOperation : (how : ℕ) → Type 0
+NeedsOperation how =
+    IsCallFor (system_call "rt_sigprocmask_block" []) Sysno.rt_sigprocmask [ ofNat 64 how ]
+
+-- A program that blocks signals needs neither SIG_UNBLOCK nor SIG_SETMASK.
+needs_only_to_block : NeedsOperation 0 × ¬ (NeedsOperation 1) × ¬ (NeedsOperation 2)
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+needs_only_to_block = ((refl, refl), λ needed. none-ne-some "rt_sigprocmask_block" needed.0,
+    λ needed. none-ne-some "rt_sigprocmask_block" needed.0)
+
+-- ## A strict filter
+
+-- Any other call, such as `clone`, `mmap` or `futex`, kills the process.
+abbrev passing : (numbers : List ℕ) → Launch
+passing numbers = record launch {
+  seccomp = λ n _. cond (any (eqb n) numbers) none (some SeccompAction.killProcess);
+}
+
+strict_host_exists : IsHost hello plain_host (passing seven_calls)
+unfolding x86_user-specs-Proofs-Unfold-all
+strict_host_exists =
+    let lax = host_exists {source = hello} refl in
+    record {
+      evidence = lax.evidence;
+      is_modeled = lax.is_modeled;
+      has_features = lax.has_features;
+      enables_avx = refl;
+      has_avx512 = lax.has_avx512;
+      lets_sigpipe_in = refl;
+      is_loose = refl;
+      is_unfiltered = λ call args needed _.
+          ap (λ passes. cond passes none (some SeccompAction.killProcess))
+            (hello_needs_no_more call args needed);
+      lists_clock = lax.lists_clock;
+    }
+
+write_must_pass : ¬ (IsHost hello plain_host (passing [ 13, 14, 97, 99, 219, 231 ]))
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+write_must_pass it = none-ne-some SeccompAction.killProcess (
+    sym (
+      it.is_unfiltered Sysno.write []
+        (inr (system_call "write" [], reaches_its_write, (refl, refl))) refl))
+
+-- ## Two files
+
+-- rt_sigaction(SIGPIPE, SIG_IGN); write(1, 0x400000, 1); this code; exit_group(1)
+abbrev writes_then : (code : List ℕ) → File
+writes_then code = elf_with (
+    [ 0xeb, 32 ]
+    ++ little_endian 32 1
+    ++ [ 0xb8, 13, 0, 0, 0, 0xbf, 13, 0, 0, 0, 0xbe, 0x7a, 0, 0x40, 0, 0x41, 0xba, 8, 0, 0, 0, 0x0f,
+        0x05 ]
+    ++ [ 0xb8, 1, 0, 0, 0, 0xbf, 1, 0, 0, 0, 0xbe, 0, 0, 0x40, 0, 0xb2, 1, 0x0f, 0x05 ]
+    ++ code
+    ++ [ 0xb8, 231, 0, 0, 0, 0x0f, 0x05 ])
+
+abbrev only_writes : File
+only_writes = writes_then []
+
+-- futex(1, FUTEX_WAKE_PRIVATE, 1), which only a filter can see.
+abbrev also_wakes : File
+also_wakes = writes_then [ 0xb8, 202, 0, 0, 0, 0xbe, 129, 0, 0, 0, 0x0f, 0x05 ]
+
+abbrev loaded_by : Launch → File → Option Machine
+loaded_by how file =
+    load (boot plain_host) file how (record { random = ofNat 128 0; pid = ofNat 64 2 })
+
+abbrev EndsAs : Status → Machine → Type 0
+EndsAs status first = (snapshot (later (in_world first) 520)).status ≡ status
+
+writing_survives : WhenLoaded (loaded_by (passing seven_calls) only_writes) (EndsAs (exited 1))
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+writing_survives = refl
+
+waking_is_unseen : WhenLoaded (loaded_by launch also_wakes) (EndsAs (exited 1))
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+waking_is_unseen = refl
+
+waking_is_killed : WhenLoaded (loaded_by (passing seven_calls) also_wakes) (EndsAs crashed)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+waking_is_killed = refl
+
+-- ioctl(-1, TIOCSTI), which Linux fails with no request.
+abbrev also_types : File
+also_types =
+    writes_then
+      [ 0xb8, 16, 0, 0, 0, 0xbf, 0xff, 0xff, 0xff, 0xff, 0xbe, 0x12, 0x54, 0, 0, 0x0f, 0x05 ]
+
+-- It passes no `ioctl` but TCGETS, and compares the whole register.
+abbrev one_command : Launch
+one_command = record launch {
+  seccomp = λ n args.
+      cond (not (eqb n 16) || eqb (get_or (map toNat args) 1 0) 0x5401) none
+        (some SeccompAction.killProcess);
+}
+
+typing_is_unseen : WhenLoaded (loaded_by launch also_types) (EndsAs (exited 255))
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+typing_is_unseen = refl
+
+typing_is_killed : WhenLoaded (loaded_by one_command also_types) (EndsAs crashed)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+typing_is_killed = refl
+
+abbrev NeedsCommand : (command : ℕ) → Type 0
+NeedsCommand command =
+    IsCallFor (system_call "ioctl_tcgets" []) Sysno.ioctl [ ofNat 64 0, ofNat 64 command ]
+
+-- So the theorem holds under that filter.
+needs_only_its_command : NeedsCommand 0x5401 × ¬ (NeedsCommand 0x5412)
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+needs_only_its_command = ((refl, refl), λ needed. none-ne-some "ioctl_tcgets" needed.0)
+
+needs_no_other_word : (descriptor command : U64) (rest : List U64)
+    → IsCallFor (system_call "ioctl_tcgets" []) Sysno.ioctl (descriptor ∷ command ∷ rest)
+    → toNat command ≡ 0x5401
+unfolding number numbers call_table
+needs_no_other_word _ _ _ needed =
+    let is_it : Option String → Bool = elim [ some it ↦ same_name "ioctl_tcgets" it | _ ↦ false ] in
+    grind_qf only (ap is_it needed.0, needed.1)
+
+starts : (file : File) (first : Machine)
+    → loaded_by (passing seven_calls) file ≡ some first
+    → IsStart plain_host never_hangs file (passing seven_calls) (in_world first)
+starts file first found = record {
+  machine = load_loaded (boot plain_host) file (passing seven_calls) _ first found;
+  world = refl;
+  trace = refl;
+}
+
+premises_can_be_met :
+    IsSafe hello
+    × IsHost hello plain_host (passing seven_calls)
+    × (first : Machine) × IsStart plain_host never_hangs only_writes
+        (passing seven_calls)
+        (in_world first)
+premises_can_be_met =
+    let (first, found, _) =
+      when_loaded (loaded_by (passing seven_calls) only_writes) (EndsAs (exited 1))
+        writing_survives in
+    (one_call_is_safe one_write, strict_host_exists, first, starts only_writes first found)

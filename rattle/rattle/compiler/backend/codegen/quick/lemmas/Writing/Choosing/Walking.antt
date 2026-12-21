@@ -1,0 +1,576 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loop over positions.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use Writes, place_of
+from Rattle.flat.specs.Internal.Writing.Emitting use
+    AreArrivals, AreDue, CatchesUp, CaughtUp, Chose, Did, HaveEnded, IsFirstMark, IsGiven, IsNext,
+    IsReady, IsSized, SameTables, Tabled, Turned, holding, none_came, none_goes, one_came, setup_of,
+    since, start_of, waiting_of, walking
+from Rattle.flat.specs.Internal.Writing.Heads use Marked, Turns
+from Rattle.flat.specs.Lemmas.Writing.Choosing.CatchingUp use chosen_after
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Quiet use
+    AreWords, does_nothing, drops_product, settles_nothing
+from Rattle.flat.specs.Lemmas.Writing.Choosing.Viewing use
+    added_extends, bind_extends, extends_then, none_depart, still_due, still_given,
+    straight_binds_none
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use adds_nothing, register_fits
+from Rattle.flat.specs.Types.EmitEmitter use Emitter
+use Rattle.flat.specs.Written
+from Rattle.flat.specs.Written use is_used
+from Rattle.flat.types use emit-Place as Place, emit-Walk as Walk
+from Rattle.flat_ir.specs.Lemmas.Positions use is_inside
+from Rattle.flat_ir.specs.Program use Binds, is_silent, key_of, op_at
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use is_incoming
+from Rattle.flat_machine.specs.Internal.Selected use IsMarked, labels_below, simply, to_bind
+use Rattle.flat_machine.specs.Internal.Shows as Shown
+from Rattle.flat_machine.specs.Internal.Shows use Setup, settled, word_in
+from Rattle.flat_machine.specs.Lines use here
+from Rattle.flat_machine.specs.Live use goes_on, returns_here
+from Rattle.x64.specs.State use Core
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-lt
+from RattleLists.Cases use by_test
+from RattleLists.Members use in_back, in_front_or_last, in_mapped, in_parts
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub is_caught_up : (op : Op) (call left : ℕ)
+    → left ≡ cond (is_incoming op) call 0
+    → (op.kind ≡ Kind.Incoming → ¬ (call ≡ 0))
+    → (left ≡ 0) × ¬ (op.kind ≡ Kind.Incoming) ⊎ ¬ (left ≡ 0) × (op.kind ≡ Kind.Incoming)
+is_caught_up op _ _ left in_time =
+    by_test (is_incoming op)
+      (λ is.
+        let kind : op.kind ≡ Kind.Incoming = grind_qf only is in
+        inr (rw (left, is) (in_time kind), kind))
+      λ other. inl (rw (left, other) refl, grind_qf only other)
+
+mod _ (it : Setup) (position : ℕ) where
+  abbrev op : Op
+  op = op_at it.program position
+
+  -- ## Catching up
+
+  mod _ {e : Emitter} {call : ℕ} (due : AreDue it call position e.moves.old)
+      (ended : HaveEnded e (since it call position)) where
+    pub stays_behind : CaughtUp e e it position call call
+    stays_behind = record {
+      lines = [];
+      adds = adds_nothing e.out.old;
+      are_straight = refl;
+      chosen = λ chosen. chosen;
+      are_due = due;
+      have_ended = ended;
+      is_idle = λ _. (refl, refl);
+    }
+
+    pub comes_back : (new : Emitter)
+        → ¬ (call ≡ 0)
+        → (is_silent op ≡ false) × ¬ (op.kind ≡ Kind.Incoming)
+        → Writes e.out.old new.out.old (CatchesUp it position (waiting_of it call e.moves.old))
+          × (new.moves.old ≡ [])
+          × HaveEnded new (start_of it call)
+        → CaughtUp e new it position call 0
+    comes_back _ is_out (loud, other) (writes, none_left, have_ended) = record {
+      lines = writes.lines;
+      adds = writes.adds;
+      are_straight = writes.are_straight;
+      chosen = λ chosen.
+          chosen_after it position _ writes.lines writes.does loud other (rw none_left at chosen);
+      are_due = rw none_left (inl (refl, none_goes));
+      have_ended = λ life listed.
+          let earlier : start_of it call < position = elim due [
+            | inl (is_home, _) ↦ absurd (is_out is_home)
+            | inr (_, just_after, _, _) ↦ just_after.0
+          ] in
+          omega only (have_ended life listed, earlier);
+      is_idle = λ is_home. absurd (is_out is_home);
+    }
+
+  -- ## A turn
+
+  arrive_as_words : (call until : ℕ) (moves : List (ℕ × Place))
+      → AreArrivals it call until moves
+      → (core : Core) (to : ℕ) (from : Place) → IsWellFormed core
+      → IsIn (to, from) moves
+      → word_in core (place_of from) < 256 ^ 8
+  arrive_as_words _ _ _ none_came _ _ _ _ never = absurd never
+  arrive_as_words call _ _
+        (one_came {index = index} {moves = moves} own place rest _ _ (is_place, _)) core to from
+        fits found =
+      elim (in_front_or_last moves _ (to, from) found) [
+        | inl earlier ↦ arrive_as_words call index moves rest core to from fits earlier
+        | inr same ↦
+            let key = key_of (op_at it.program index) in
+            let is_from = ap (λ (move : ℕ × Place). place_of move.1) same ∙ is_place in
+            rw is_from (
+              by_test (ltb key 32) (λ low. rw low (register_fits core key fits))
+                λ high. rw high (load_bytes-lt core.mem fits.2 8 _))
+      ]
+
+  are_words : (call : ℕ) (moves : List (ℕ × Place))
+      → AreDue it call position moves
+      → AreWords it (waiting_of it call moves)
+  are_words _ _ (inl (is_home, _)) = rw is_home λ _ _ _ _ never. absurd never
+  are_words call moves (inr (is_out, _, _, arrivals)) =
+      let test : eqb call 0 ≡ false = grind_qf only is_out in
+      rw test λ core register from fits found.
+        let (move, listed, same) = in_mapped _ moves (register, from) found in
+        rw (ap (λ (own : ℕ × Shown.Place). own.1) same)
+          (arrive_as_words _ position moves arrivals core move.0 move.1 fits listed)
+
+  abbrev pub TurnsTo : (old new : Emitter) (before after : Walk) → Type 1
+  TurnsTo old new before after =
+      Turned it position old new before after × IsReady it (suc position) new after
+
+  pub passes_silent : (e : Emitter) (walk : Walk)
+      → 0 < position
+      → is_silent op ≡ true
+      → IsReady it position e walk
+      → TurnsTo e e walk walk
+  passes_silent e walk inside silent ready =
+      (record {
+        lines = [];
+        extends = added_extends (adds_nothing e.out.old);
+        binds_own = λ _ never. absurd never;
+        marks = λ _ marked. absurd (cc only (rw marked.0.0 at silent));
+        binds = λ _ bound. absurd (grind_qf only (bound, silent));
+        falls = λ reached _ _. reached;
+        is_chosen = λ _. simply (grind_qf only silent) (
+            does_nothing it position _ (are_words walk.call _ ready.are_due) (inl silent)
+              λ never. absurd (cc only (never, silent)));
+        uses = λ _ _ is. absurd (grind_qf only (is, silent));
+      },
+        record {
+          are_due = still_due it position walk.call _ silent ready.are_due;
+          have_ended =
+              λ life listed. let ended = ready.have_ended life listed in grind_qf only ended;
+          is_fresh = λ from (earlier, between) kind.
+              let before : from < position = grind_qf only (earlier, kind, silent, inside) in
+              ready.is_fresh from (before, λ at above below. between at above (omega only below))
+                kind;
+          is_idle = ready.is_idle;
+          holds_alone = ready.holds_alone;
+        })
+
+  pub arrives_in_time : (e : Emitter) (walk : Walk)
+      → IsReady it position e walk
+      → walk.is_reached ≡ true
+      → op.kind ≡ Kind.Incoming
+      → ¬ (walk.call ≡ 0)
+  arrives_in_time _ _ ready reached kind =
+      let (from, earlier, between, start) = it.is_shaped.words_come_first position kind in
+      ready.is_fresh from (earlier, between) start reached
+
+  abbrev pub UsesRax : Type 0
+  UsesRax = IsIn op.kind [ Kind.Multiply, Kind.MultiplyHigh, Kind.Load, Kind.Store, Kind.Address ]
+
+  abbrev plain : Walk → Walk
+  plain walk = walking walk.is_reached walk.call
+
+  drops_factors : (old new : Emitter) (walk after : Walk)
+      → is_silent op ≡ false
+      → IsReady it position old walk
+      → TurnsTo old new (plain walk) after
+      → TurnsTo old new walk after
+  drops_factors old _ walk _ loud ready (turned, still) =
+      (record {
+        lines = turned.lines;
+        extends = turned.extends;
+        binds_own = turned.binds_own;
+        marks = turned.marks;
+        binds = turned.binds;
+        falls = turned.falls;
+        is_chosen = λ reached.
+            by_test (eqb walk.left 0) (λ is_none. rw is_none (turned.is_chosen reached))
+              λ is_some.
+                let (is_home, none_wait, _) = ready.holds_alone (grind_qf only is_some) in
+                rw (is_home, none_wait)
+                  (chosen_after it position (holding walk.left walk.right) []
+                    (drops_product it position walk.left walk.right) loud
+                    (λ kind. arrives_in_time old walk ready reached kind is_home)
+                    (rw (is_home, none_wait) at (turned.is_chosen reached)));
+        uses = turned.uses;
+      },
+        still)
+
+  pub passes_low_half : (old new : Emitter) (walk : Walk) (first second : ℕ)
+      → (0 < position) × UsesRax × ¬ (walk.left ≡ 0)
+      → IsReady it position old walk
+      → (SameTables old new × (new.oldest ≡ old.oldest)) × (new.moves.old ≡ old.moves.old)
+      → Chose it position
+          (holding walk.left walk.right)
+          old.out.old new.out.old
+          (holding first second)
+      → TurnsTo old new walk (record (walking true 0) { left = first; right = second })
+  passes_low_half old _ walk _ _ (inside, kind, is_set) ready ((same, oldest), moves) chose =
+      let (is_home, none_wait, _) = ready.holds_alone is_set in
+      (record {
+        lines = chose.lines;
+        extends = chose.extends;
+        binds_own = λ label found. absurd (chose.binds_none label found);
+        marks = λ _ marked. absurd (grind_qf only (marked.0.0, kind));
+        binds = λ _ bound. absurd (grind_qf only (bound, kind));
+        falls = λ _ _ _. refl;
+        is_chosen = λ _. rw (is_home, moves, none_wait) chose.is_chosen;
+        uses = λ label _ is _. chose.uses label is;
+      },
+        record {
+          are_due = rw (moves, none_wait) (inl (refl, none_goes));
+          have_ended = λ life listed.
+              let ended = ready.have_ended life (rw (oldest, same.tables.2) at listed) in
+              rw (same.tables.0, same.tables.1) (grind_qf only (ended, is_home));
+          is_fresh = λ from (earlier, between) which _.
+              let blocked = between position in
+              absurd (grind_qf only (earlier, blocked, which, kind, inside));
+          is_idle = λ never. absurd (cc only never);
+          holds_alone = λ _. (refl, moves ∙ none_wait, refl);
+        })
+
+  mod _ (old middle : Emitter) (walk : Walk) (left : ℕ) (inside : 0 < position)
+      (loud : is_silent op ≡ false) (ready : IsReady it position old walk)
+      (caught : CaughtUp old middle it position walk.call left) where
+    drops : (new : Emitter) (after : Walk)
+        → TurnsTo old new (plain walk) after
+        → TurnsTo old new walk after
+    drops new after = drops_factors old new walk after loud ready
+
+    none_first : (label : ℕ) → ¬ IsIn (here label) caught.lines
+    none_first = straight_binds_none caught.lines caught.are_straight
+
+    pub passes_label : (new : Emitter) (is_reached : Bool)
+        → (op.kind ≡ Kind.Label) ⊎ (op.kind ≡ Kind.Loop)
+        → left ≡ 0
+        → SameTables middle new × (new.oldest ≡ middle.oldest) × (new.moves.old ≡ middle.moves.old)
+        → Written.Binds middle.out.old new.out.old op.c
+        → ((walk.is_reached ≡ true) ⊎ (op.kind ≡ Kind.Loop) ⊎ (is_used middle.out.old op.c ≡ true)
+            → is_reached ≡ true)
+        → TurnsTo old new walk (walking is_reached left)
+    passes_label new is_reached kind is_home (same, oldest, moves) bound reaches =
+        let none_left : middle.moves.old ≡ [] = elim caught.are_due [
+          | inl (_, departures) ↦ none_depart it position _ departures loud (grind_qf only kind)
+          | inr (is_out, _, _, _) ↦ absurd (is_out is_home)
+        ] in
+        let is_own : (label : ℕ) → Binds it.program position label → label ≡ op.c =
+          λ label binds. grind_qf only (binds, kind) in
+        drops new _
+          (record {
+            lines = caught.lines ++ [ here op.c ];
+            extends = extends_then (added_extends caught.adds) (bind_extends bound) none_first;
+            binds_own = λ label found. elim (in_front_or_last caught.lines _ _ found) [
+              | inl early ↦ absurd (none_first label early)
+              | inr last ↦
+                  let is : label ≡ op.c = cc only last in
+                  (inl (grind_qf only (is, kind)),
+                    λ short. rw is (bound.uses (rw bound.bytes at short)))
+            ];
+            marks = λ _ marked. absurd (grind_qf only (marked.0.0, kind));
+            binds = λ label binds.
+                let is = is_own label binds in
+                (rw is (caught.lines, refl, tt),
+                  λ short. rw is (bound.uses (rw bound.bytes at short)),
+                  rw (is_home, moves, none_left) refl,
+                  elim [
+                    | inl loop ↦ reaches (inr (inl (grind_qf only (loop, kind))))
+                    | inr used ↦ reaches (inr (inr (rw (caught.adds.labels, ← is) used)))
+                  ]);
+            falls = λ reached _ _. reaches (inl reached);
+            is_chosen = λ _. caught.chosen (
+                rw (is_home, moves, none_left)
+                  (to_bind kind ([], refl, settles_nothing it position)));
+            uses = λ _ _ is. absurd (grind_qf only (is, kind));
+          },
+            record {
+              are_due = rw (is_home, moves, none_left) (inl (refl, none_goes));
+              have_ended = λ life listed.
+                  let ended = caught.have_ended life (rw (oldest, same.tables.2) at listed) in
+                  rw (same.tables.0, same.tables.1) (grind_qf only (ended, is_home));
+              is_fresh = λ from (earlier, between) which _.
+                  let blocked = between position in
+                  absurd (grind_qf only (earlier, blocked, which, kind, loud, inside));
+              is_idle = λ _. (is_home, moves ∙ none_left);
+              holds_alone = λ never. absurd (never refl);
+            })
+
+    pub passes_unreached :
+        walk.is_reached ≡ false
+        → (walk.call ≡ 0 → left ≡ 0)
+        → ¬ ((op.kind ≡ Kind.Label) ⊎ (op.kind ≡ Kind.Loop))
+        → TurnsTo old middle walk (walking false walk.call)
+    passes_unreached unreached stays other =
+        let (is_home, none_wait) = ready.is_idle unreached in
+        let (moves, out) = caught.is_idle is_home in
+        drops middle _
+          (record {
+            lines = [];
+            extends = rw out (added_extends (adds_nothing old.out.old));
+            binds_own = λ _ never. absurd never;
+            marks = λ never. absurd (cc only (never, unreached));
+            binds = λ _ bound. absurd (grind_qf only (bound, other));
+            falls = λ never _. absurd (cc only (never, unreached));
+            is_chosen = λ never. absurd (cc only (never, unreached));
+            uses = λ _ never _. absurd (cc only (never, unreached));
+          },
+            record {
+              are_due = rw (is_home, moves, none_wait) (inl (refl, none_goes));
+              have_ended = λ life listed.
+                  let ended = caught.have_ended life listed in
+                  grind_qf only (ended, is_home, stays is_home);
+              is_fresh = λ _ _ _ never. absurd (cc only never);
+              is_idle = λ _. (is_home, moves ∙ none_wait);
+              holds_alone = λ never. absurd (never refl);
+            })
+
+    pub passes_operation : (new : Emitter) (is_reached : Bool) (next : ℕ)
+        → ¬ ((op.kind ≡ Kind.Label) ⊎ (op.kind ≡ Kind.Loop))
+        → ¬ IsMarked it position
+        → (left ≡ 0) × ¬ (op.kind ≡ Kind.Incoming) ⊎ ¬ (left ≡ 0) × (op.kind ≡ Kind.Incoming)
+        → SameTables middle new × (new.oldest ≡ middle.oldest)
+        → (next ≡ cond (returns_here op) position left)
+          × ((goes_on op ≡ true) ⊎ (op.kind ≡ Kind.Unreachable) ↔ (is_reached ≡ true))
+        → Did middle new it position left
+        → TurnsTo old new walk (walking is_reached next)
+    passes_operation new _ _ other unmarked arrives (same, oldest) (call, reaches) did =
+        drops new _
+          (record {
+            lines = caught.lines ++ did.chose.lines;
+            extends = extends_then (added_extends caught.adds) did.chose.extends none_first;
+            binds_own = λ label found.
+                absurd (elim (in_parts caught.lines did.chose.lines _ found) [
+                  | inl early ↦ none_first label early
+                  | inr late ↦ did.chose.binds_none label late
+                ]);
+            marks = λ _ marked. absurd (unmarked marked);
+            binds = λ _ bound. absurd (grind_qf only (bound, other));
+            falls = λ _ goes _. reaches.0 (inl goes);
+            is_chosen = λ _. caught.chosen (rw call did.chose.is_chosen);
+            uses = λ label _ is _. did.chose.uses label is;
+          },
+            record {
+              are_due = rw call did.are_due;
+              have_ended = λ life listed.
+                  let ended = caught.have_ended life (rw (oldest, same.tables.2) at listed) in
+                  let own = is_inside it.program position (grind_qf only loud) in
+                  let few = it.is_shaped.is_small.0 in
+                  let earlier : since it left position ≤ position = elim caught.are_due [
+                    | inl (is_home, _) ↦ grind_qf only is_home
+                    | inr (is_out, just_after, _, _) ↦
+                        let below = just_after.0 in grind_qf only (is_out, below)
+                  ] in
+                  rw (same.tables.0, same.tables.1)
+                    (grind_qf only (ended, call, earlier, own, few, inside));
+              is_fresh = λ from (earlier, between) which reached.
+                  let blocked = between position in
+                  let goes = reaches.1 reached in
+                  grind_qf only (earlier, blocked, which, goes, call, arrives, loud, inside);
+              is_idle = λ unreached.
+                  let stops : (goes_on op ≡ false) × ¬ (op.kind ≡ Kind.Unreachable) =
+                    grind_qf only (reaches.0, unreached) in
+                  (grind_qf only (stops, call, arrives), did.leaves_none stops.0 stops.1);
+              holds_alone = λ never. absurd (never refl);
+            })
+
+    pub passes_high_half : (new : Emitter) (first second : ℕ)
+        → UsesRax × (left ≡ 0)
+        → (SameTables middle new × (new.oldest ≡ middle.oldest))
+          × (new.moves.old ≡ middle.moves.old)
+        → Chose it position settled middle.out.old new.out.old (holding first second)
+        → TurnsTo old new walk (record (walking true 0) { left = first; right = second })
+    passes_high_half new _ _ (kind, is_home) ((same, oldest), moves) chose =
+        let none_left : middle.moves.old ≡ [] = elim caught.are_due [
+          | inl (_, departures) ↦ none_depart it position _ departures loud (grind_qf only kind)
+          | inr (is_out, _, _, _) ↦ absurd (is_out is_home)
+        ] in
+        drops new _
+          (record {
+            lines = caught.lines ++ chose.lines;
+            extends = extends_then (added_extends caught.adds) chose.extends none_first;
+            binds_own = λ label found. absurd (elim (in_parts caught.lines chose.lines _ found) [
+              | inl early ↦ none_first label early
+              | inr late ↦ chose.binds_none label late
+            ]);
+            marks = λ _ marked. absurd (grind_qf only (marked.0.0, kind));
+            binds = λ _ bound. absurd (grind_qf only (bound, kind));
+            falls = λ _ _ _. refl;
+            is_chosen = λ _. caught.chosen (rw (is_home, moves, none_left) chose.is_chosen);
+            uses = λ label _ is _. chose.uses label is;
+          },
+            record {
+              are_due = rw (moves, none_left) (inl (refl, none_goes));
+              have_ended = λ life listed.
+                  let ended = caught.have_ended life (rw (oldest, same.tables.2) at listed) in
+                  rw (same.tables.0, same.tables.1) (grind_qf only (ended, is_home));
+              is_fresh = λ from (earlier, between) which _.
+                  let blocked = between position in
+                  absurd (grind_qf only (earlier, blocked, which, kind, inside));
+              is_idle = λ never. absurd (cc only never);
+              holds_alone = λ _. (refl, moves ∙ none_left, refl);
+            })
+
+    pub passes_table : (new : Emitter)
+        → (op.kind ≡ Kind.Branch) × (left ≡ 0) × (op.d ≡ 1)
+        → SameTables middle new × (new.oldest ≡ middle.oldest) × (new.moves.old ≡ middle.moves.old)
+        → Tabled it position middle.out.old new.out.old
+        → TurnsTo old new walk (walking false left)
+    passes_table new (kind, is_home, hint) (same, oldest, moves) tabled =
+        let none_left : middle.moves.old ≡ [] = elim caught.are_due [
+          | inl (_, departures) ↦ none_depart it position _ departures loud (grind_qf only kind)
+          | inr (is_out, _, _, _) ↦ absurd (is_out is_home)
+        ] in
+        let entered = in_back caught.lines tabled.lines _ tabled.has_entry in
+        let extends = extends_then (added_extends caught.adds) tabled.extends none_first in
+        drops new _
+          (record {
+            lines = caught.lines ++ tabled.lines;
+            extends = extends;
+            binds_own = λ label found. absurd (elim (in_parts caught.lines tabled.lines _ found) [
+              | inl early ↦ none_first label early
+              | inr late ↦ tabled.binds_none label late
+            ]);
+            marks = λ _ marked. absurd (omega only (marked.0.1, hint));
+            binds = λ _ bound. absurd (grind_qf only (bound, kind));
+            falls = λ _ _ other. absurd (other (kind, op.c, entered));
+            is_chosen = λ _. caught.chosen (rw (is_home, moves, none_left) tabled.is_chosen);
+            uses = λ label _ is short.
+                let own : label ≡ op.c = grind_qf only (rw kind at is) in
+                rw own (extends.entered op.c short entered);
+          },
+            record {
+              are_due = rw (is_home, moves, none_left) (inl (refl, none_goes));
+              have_ended = λ life listed.
+                  let ended = caught.have_ended life (rw (oldest, same.tables.2) at listed) in
+                  rw (same.tables.0, same.tables.1) (grind_qf only (ended, is_home));
+              is_fresh = λ _ _ _ never. absurd (cc only never);
+              is_idle = λ _. (is_home, moves ∙ none_left);
+              holds_alone = λ never. absurd (never refl);
+            })
+
+    pub none_wait :
+        left ≡ 0 → (op.kind ≡ Kind.Branch) ⊎ (op.kind ≡ Kind.Jump) → middle.moves.old ≡ []
+    none_wait is_home kind = elim caught.are_due [
+      | inl (_, departures) ↦ none_depart it position _ departures loud (grind_qf only kind)
+      | inr (is_out, _, _, _) ↦ absurd (is_out is_home)
+    ]
+
+    still_ready : (new : Emitter) (is_reached : Bool)
+        → ((op.kind ≡ Kind.Branch) ⊎ (op.kind ≡ Kind.Jump)) × (left ≡ 0)
+        → (SameTables middle new × (new.oldest ≡ middle.oldest)) × (new.moves.old ≡ [])
+        → IsReady it (suc position) new (walking is_reached 0)
+    still_ready _ _ (kind, is_home) ((same, oldest), moves) = record {
+      are_due = rw moves (inl (refl, none_goes));
+      have_ended = λ life listed.
+          let ended = caught.have_ended life (rw (oldest, same.tables.2) at listed) in
+          rw (same.tables.0, same.tables.1) (grind_qf only (ended, is_home));
+      is_fresh = λ from (earlier, between) which _.
+          let blocked = between position in
+          absurd (grind_qf only (earlier, blocked, which, kind, inside));
+      is_idle = λ _. (refl, moves);
+      holds_alone = λ never. absurd (never refl);
+    }
+
+    pub passes_mark : (new : Emitter)
+        → (op.kind ≡ Kind.Branch) × (left ≡ 0)
+        → (SameTables middle new × (new.oldest ≡ middle.oldest))
+          × (new.moves.old ≡ middle.moves.old)
+        → Marked it position middle.out.old new.out.old
+        → TurnsTo old new walk (walking true 0)
+    passes_mark new (kind, is_home) (same, moves) marked =
+        let none_left = none_wait is_home (inl kind) in
+        let (front, ends, _) = marked.ends in
+        drops new _
+          (record {
+            lines = caught.lines ++ marked.lines;
+            extends = extends_then (added_extends caught.adds) marked.extends none_first;
+            binds_own = λ label found. elim (in_parts caught.lines marked.lines _ found) [
+              | inl early ↦ absurd (none_first label early)
+              | inr late ↦
+                  let is = marked.binds_one label late in
+                  (inr is, λ short. rw is (marked.uses short).1)
+            ];
+            marks = λ _ _. ((caught.lines ++ front,
+                  rw ends (sym (append_assoc caught.lines front _)), tt),
+                refl, rw (moves, none_left) refl);
+            binds = λ _ bound. absurd (grind_qf only (bound, kind));
+            falls = λ _ _ _. refl;
+            is_chosen = λ _. caught.chosen (rw (is_home, moves, none_left) marked.is_chosen);
+            uses = λ label _ is short.
+                let own : label ≡ op.c = grind_qf only (rw kind at is) in
+                rw own (marked.uses short).0;
+          },
+            still_ready new true (inl kind, is_home) (same, moves ∙ none_left))
+
+    pub passes_turn : (new : Emitter)
+        → (op.kind ≡ Kind.Jump) × (left ≡ 0)
+        → (SameTables middle new × (new.oldest ≡ middle.oldest)) × (new.moves.old ≡ [])
+        → Turns it position middle.out.old new.out.old
+        → TurnsTo old new walk (walking false 0)
+    passes_turn new (kind, is_home) (same, moves) turns =
+        let none_left = none_wait is_home (inr kind) in
+        drops new _
+          (record {
+            lines = caught.lines ++ turns.lines;
+            extends = extends_then (added_extends caught.adds) turns.extends none_first;
+            binds_own = λ label found. absurd (elim (in_parts caught.lines turns.lines _ found) [
+              | inl early ↦ none_first label early
+              | inr late ↦ turns.binds_none label late
+            ]);
+            marks = λ _ marked. absurd (grind_qf only (marked.0.0, kind));
+            binds = λ _ bound. absurd (grind_qf only (bound, kind));
+            falls = λ _ goes _. absurd (cc only (rw kind at goes));
+            is_chosen = λ _. caught.chosen (rw (is_home, moves, none_left) turns.is_chosen);
+            uses = λ label _ is short.
+                let own : label ≡ op.c = grind_qf only (rw kind at is) in
+                rw own (turns.extends.still_used op.c short turns.is_bound);
+          },
+            still_ready new false (inr kind, is_home) (same, moves))
+
+pub still_sized : {old new : Emitter} → SameTables old new → IsSized old → IsSized new
+still_sized same sized = record {
+  count = rw (same.sizes.0, same.tables.0) sized.count;
+  size = rw (same.sizes.1, same.tables.2) sized.size;
+  checks_late = rw (same.sizes.1, same.tables.0, same.tables.2) sized.checks_late;
+}
+
+pub still_first : (old new : Emitter) {first : ℕ}
+    → (new.b.now ≡ old.b.now) × (new.s.now ≡ old.s.now) × (new.a.now ≡ old.a.now)
+    → IsFirstMark old first
+    → IsFirstMark new first
+still_first _ _ {first} (b, s, a) marks given =
+    let (was, same) = still_given (sym b, sym s, sym a) given in
+    subst
+      (λ (own : Setup).
+        (own.layout.may_turn ≡ true) × (first ≡ labels_below own (length own.program.ops))
+        ⊎ (own.layout.may_turn ≡ false) × (0xffffffff ≤ first))
+      same (marks was)
+
+pub next_after : (old middle : Emitter) (given : IsGiven old) (position left : ℕ) (op : Op)
+    → let it = setup_of given in
+      SameTables old middle × IsSized old
+      → (0 < position) × (get_elem? old.b.now.ops position ≡ some op)
+      → is_silent (op_at it.program position) ≡ false
+      → AreDue it left position middle.moves.old × HaveEnded middle (since it left position)
+      → (left ≡ 0) × ¬ (op.kind ≡ Kind.Incoming) ⊎ ¬ (left ≡ 0) × (op.kind ≡ Kind.Incoming)
+      → (again : IsGiven middle) × (setup_of again ≡ it) × IsNext middle again position op left
+next_after _ middle given position left _ (same, sized) (inside, found) loud (due, ended) arrives =
+    let (again, is_again) = still_given same.tables given in
+    (again, is_again,
+      record {
+        is_sized = still_sized same sized;
+        is_at = (inside, rw same.tables.0 found);
+        has_code =
+            subst (λ (own : Setup). is_silent (op_at own.program position) ≡ false) (sym is_again)
+              loud;
+        are_due = subst (λ own. AreDue own left position middle.moves.old) (sym is_again) due;
+        have_ended = ended;
+        has_caught_up = arrives;
+      })

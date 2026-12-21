@@ -1,0 +1,164 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rows of `semaphore/count.rt`. Each is for a token τ that κ outlives.
+mod Rows {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Threads.AtomicWord use a_u32
+from Rattle.core.specs.Unsafe.Allocating {𝓁} use MayAllocate
+from Rattle.os.specs.Lock.Promising use InOrder, MayBlock, fowes, owing
+from Rattle.os.specs.Lock.Whole use Hold
+from Rattle.os.specs.Lock.WordAtRest use fkey, share_at
+from Rattle.os.specs.Locking {𝓁} use tries
+from Rattle.os.specs.Semaphore.Count {𝓁} use
+    Count, Entry, fdemander, fentered, fshared_count, hold_debt, the_mark
+from RattleDescriptions.Calls use Asked
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Value, ptr
+from RattleOwnership.Formula {𝓁} use Formula, Row, falive, ftrue, fwand, ◌⋆◌
+from RattleOwnership.Formula.Binders use fall, fgiven, fsome
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use
+    a_usize, bool_of, bool_type, int_type, raw_pointer_type, unit_type, usize_type
+from RattleTriples.Fold use Fold
+from RattleTriples.Milestones {𝓁} use free
+from RattleTriples.Obligations use Obligation
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A weight is `suc extra`, and joins a total of at most `most`.
+pub record Load : Type 0 where
+  pub extra : ℕ
+  pub most : ℕ
+  pub is_small : most + suc extra < the_mark
+  -- The total that it waits for, once it has slept.
+  pub enough : ℕ
+  pub is_enough : enough ≤ most
+
+abbrev pub MayStopAt : (level : Option ℕ) (total : ℕ) → Type 0
+MayStopAt level total = (total ≡ 0) ⊎ (level ≡ none)
+
+-- How to get Q by entering.
+abbrev pub fto_enter : (Kept : ℕ → Formula) → Load → (Q : Formula) → Formula
+fto_enter Kept k Q = fall ((n : ℕ) × n ≤ k.most) λ z. fwand (Kept z.0) (Kept (z.0 + suc k.extra) ⋆ Q)
+
+abbrev pub fto_leave : (Kept : ℕ → Formula) (extra : ℕ) → Formula
+fto_leave Kept extra =
+    fall ((n : ℕ) × n + suc extra < the_mark) λ z. fwand (Kept (z.0 + suc extra)) (Kept z.0)
+
+-- How to get Q by going from the weight `suc extra` to `suc less`.
+abbrev pub fto_lighten : (Kept : ℕ → Formula) (extra less : ℕ) (Q : Formula) → Formula
+fto_lighten Kept extra less Q =
+    fall ((n : ℕ) × n + suc extra < the_mark)
+      λ z. fwand (Kept (z.0 + suc extra)) (Kept (z.0 + suc less) ⋆ Q)
+
+abbrev pub Lightens : (extra less negated : ℕ) → Type 0
+Lightens extra less negated = less < extra × (negated + extra ≡ 4294967296 + less)
+
+mod _ ⦃D : Declarations⦄ (w : Count) (Kept : ℕ → Formula) (fold : Fold) (me : ℕ)
+    (O : List Obligation) (κ : Lifetime) (τ : Token) where
+  abbrev pub count_row :
+      List Concrete → List Value → (result : Concrete) → Formula → (Value → Formula) → Row
+  count_row parameters values result pre post = record {
+    Ghost = Unit {𝓁};
+    claim = λ _. record { thread = me; fold = fold };
+    parameters = raw_pointer_type ∷ parameters;
+    result = result;
+    pre = λ _ arguments.
+        fgiven (ptr w.word.pointer ∷ values ≡ arguments) (fshared_count w Kept κ ⋆ falive τ ⋆ pre);
+    post = λ _ v. fshared_count w Kept κ ⋆ falive τ ⋆ post v;
+  }
+
+  abbrev pub finside : Load → (Q : Formula) → Formula
+  finside k Q =
+      fsome Hold λ h. fowes me (owing w.word.level (hold_debt w h) O) ⋆ fentered w (h, k.extra) ⋆ Q
+
+  abbrev pub fbarged_in : Load → (Q : Formula) (has_won : Bool) → Formula
+  fbarged_in k Q has_won = cond has_won (finside k Q) (fowes me O ⋆ fto_enter Kept k Q)
+
+  abbrev pub barging_row : Load → (Q : Formula) (tries : ℕ) → Row
+  barging_row k Q tries =
+      count_row [ int_type u32, int_type u32, usize_type ]
+        [ a_u32 (suc k.extra), a_u32 k.most, a_usize tries ] bool_type (fbarged_in k Q false)
+        λ v. fbarged_in k Q (bool_of v)
+
+  abbrev pub demanding_row : Load → (Q : Formula) (ticket : ℕ) → Row
+  demanding_row k Q ticket =
+      let lent = fdemander w none ⋆ fkey w.key (share_at ticket) in
+      count_row [ int_type u32, int_type u32, int_type u32 ]
+        [ a_u32 (suc k.extra), a_u32 k.most, a_u32 k.enough ] unit_type
+        (fowes me O ⋆ fto_enter Kept k Q ⋆ lent) λ _. finside k Q ⋆ lent
+
+  abbrev pub fwaiting : (ticket count : ℕ) → Option Hold → Formula
+  fwaiting ticket count watched =
+      fdemander w (some (record { is_waiting = true; ticket = ticket; count = count; watched = watched }))
+
+  abbrev pub draining_row : (enough ticket count : ℕ) → Option Hold → Row
+  draining_row enough ticket count watched =
+      count_row [ int_type u32 ] [ a_u32 (the_mark + enough) ] unit_type
+        (fowes me O ⋆ fwaiting ticket count watched)
+        λ _.
+          fowes me O ⋆ fsome ((left : ℕ) × Option Hold × left ≤ enough) λ z. fwaiting ticket z.0 z.1
+
+  abbrev pub lightening_row : Entry → (less negated : ℕ) (Q : Formula) → Row
+  lightening_row e less negated Q =
+      count_row [ int_type u32 ] [ a_u32 negated ] unit_type
+        (fentered w e ⋆ fto_lighten Kept e.1 less Q) λ _. fentered w (e.0, less) ⋆ Q
+
+  abbrev pub leaving_row : Entry → (negated : ℕ) (P Q : Formula) → Row
+  leaving_row e negated P Q =
+      count_row [ int_type u32 ] [ a_u32 negated ] unit_type (P ⋆ fentered w e ⋆ fto_leave Kept e.1)
+        λ _. Q
+
+mod _ ⦃D : Declarations⦄ (asked : Asked) where
+  pub data Barges : Row → Type (𝓁 + 1) where
+    to_barge_in :
+        (w : Count) (Kept : ℕ → Formula) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (k : Load) (Q : Formula) (tries : ℕ)
+        → Barges (barging_row w Kept asked.needs.fold me O κ τ k Q tries)
+
+  pub data Demands : Row → Type (𝓁 + 1) where
+    to_demand_entry : ⦃free : MayAllocate asked.wanted.may⦄
+        (w : Count) (Kept : ℕ → Formula) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → MayBlock w.word.level asked.needs.fold
+        → InOrder w.word.level 0 O
+        → (k : Load) (Q : Formula) (ticket : ℕ) → MayStopAt w.word.level k.enough
+        → Demands (demanding_row w Kept asked.needs.fold me O κ τ k Q ticket)
+
+  pub data Drains : Row → Type (𝓁 + 1) where
+    to_drain : ⦃free : MayAllocate asked.wanted.may⦄
+        (w : Count) (Kept : ℕ → Formula) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → MayBlock w.word.level asked.needs.fold
+        → InOrder w.word.level 0 O
+        → (enough ticket count : ℕ) (watched : Option Hold)
+        → Drains (draining_row w Kept asked.needs.fold me O κ τ enough ticket count watched)
+
+  pub data Leaves : Row → Type (𝓁 + 1) where
+    to_leave : ⦃free : MayAllocate asked.wanted.may⦄
+        (w : Count) (Kept : ℕ → Formula) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (e : Entry) (negated : ℕ) → negated + suc e.1 ≡ 4294967296
+        → Leaves (
+            leaving_row w Kept asked.needs.fold me O κ τ e negated
+              (fowes me (owing w.word.level (hold_debt w e.0) O)) (fowes me O))
+    -- The thread goes on owing any promise.
+    to_leave_owing : ⦃free : MayAllocate asked.wanted.may⦄
+        (w : Count) (Kept : ℕ → Formula) (me : ℕ) (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (e : Entry) (negated : ℕ) → negated + suc e.1 ≡ 4294967296
+        → Leaves (leaving_row w Kept asked.needs.fold me [] κ τ e negated ftrue ftrue)
+    -- The holder stays, with its promise.
+    to_leave_in_part :
+        ⦃free : MayAllocate asked.wanted.may⦄ (w : Count) (Kept : ℕ → Formula) (me : ℕ)
+        (κ : Lifetime) (τ : Token)
+        → τ.lifetime ⊑ κ
+        → (e : Entry) (less negated : ℕ) (Q : Formula) → Lightens e.1 less negated
+        → Leaves (lightening_row w Kept asked.needs.fold me [] κ τ e less negated Q)

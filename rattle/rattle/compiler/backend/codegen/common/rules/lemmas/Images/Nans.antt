@@ -1,0 +1,134 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value's NaNs take their bits from the bytes of `nans` that lie within the value.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrangement use field_has_layout, leaf_or_composite
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use HasDigits, same_digits, word_bytes-shift
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use values_in
+from Rattle.x64_refinement.specs.Lemmas.Places.Leaves use IsLeaf, maybe_nan_leaf
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use
+    Keeps, Parts, bind_keeps, keeps_itself, size_of_layout
+from RattleIeee.Bits use nan_bits, to_bits
+from RattleIeee.Float use canonical_nan
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use maybe_nan_layout, pattern_bytes
+from RattleLanguage.Layout.Shapes use Field, encode_fields
+from RattleLanguage.Options use is_some
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Value, Values, aggregate, eqb_Format, maybe_nan, next_value, no_values
+from native.List use get_elem?
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+leaf_reads_low : (layout : Layout) (nans others : ℕ) (value : Value)
+    → IsLeaf layout
+    → HasDigits layout.size nans (word_bytes others)
+    → layout.encode nans value ≡ layout.encode others value
+leaf_reads_low _ nans others value (maybe_nan_leaf format) same = by_value value
+  where
+    by_value : (it : Value)
+        → (maybe_nan_layout x86_64 format).encode nans it
+          ≡ (maybe_nan_layout x86_64 format).encode others it
+    by_value (maybe_nan own none) =
+        ap
+          (λ bits.
+            cond (eqb_Format own format)
+              (pattern_bytes x86_64 format
+                (cond (nan_bits format bits) bits (to_bits format canonical_nan)))
+              none)
+          (same_digits _ nans others same)
+    by_value _ = refl
+leaf_reads_low _ _ _ _ _ _ = refl
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) where
+  -- Each field has the layout of some type, and ends by `size`.
+  abbrev pub AreLaidOut : (size : ℕ) → List Field → Type 0
+  AreLaidOut size fields =
+      (index : ℕ) (field : Field)
+      → get_elem? fields index ≡ some field
+      → (own : Concrete) × (layout_of declarations own ≡ some field.layout)
+        × (field.offset + field.layout.size ≤ size)
+
+  pub parts_are_laid_out :
+      {ty : Concrete} {layout : Layout} {value : Value} (parts : Parts declarations ty layout value)
+      → layout_of declarations ty ≡ some layout
+      → AreLaidOut layout.size parts.fields
+  parts_are_laid_out {ty} {layout} parts has_layout index field has_field =
+      let (own, is_at, has_own) = parts.has_field index field has_field in
+      (own, has_own,
+        omega only
+          ((field_has_layout declarations is_for_x86 ty own parts.variant index field.offset
+              (ap is_some has_layout) is_at).1,
+            size_of_layout declarations own field.layout has_own,
+            size_of_layout declarations ty layout has_layout))
+
+  by_parts : (value : Value) (ty : Concrete) (layout : Layout) (nans others : ℕ)
+      → layout_of declarations ty ≡ some layout
+      → HasDigits layout.size nans (word_bytes others)
+      → ((fields : List Field)
+          → AreLaidOut layout.size fields
+          → Keeps
+              (encode_fields nans fields (values_in value))
+              (encode_fields others fields (values_in value)))
+      → Keeps (layout.encode nans value) (layout.encode others value)
+  by_parts value ty layout nans others has_layout same inner = record {
+    keeps = λ bytes encodes. elim (leaf_or_composite declarations is_for_x86 ty layout has_layout) [
+      | inl leaf ↦ sym (leaf_reads_low layout nans others value leaf same) ∙ encodes
+      | inr it ↦
+          let (parts, untagged, encodes_all) = it.encoded nans value bytes encodes in
+          let kept =
+            subst⁻¹
+              (λ own.
+                Keeps (encode_fields nans parts.fields (values_in own))
+                  (encode_fields others parts.fields (values_in own)))
+              parts.is_value (inner parts.fields (parts_are_laid_out parts has_layout)) in
+          parts.encodes others untagged (kept.keeps untagged encodes_all)
+          ∙ sym (parts.encodes nans untagged encodes_all)
+          ∙ encodes
+    ];
+  }
+
+  no_values_keep : (nans others : ℕ) (fields : List Field)
+      → Keeps (encode_fields nans fields no_values) (encode_fields others fields no_values)
+  no_values_keep _ _ [] = keeps_itself
+  no_values_keep _ _ (_ ∷ _) = keeps_itself
+
+  mutual
+    pub reads_low : (value : Value) (ty : Concrete) (layout : Layout) (nans others : ℕ)
+        → layout_of declarations ty ≡ some layout
+        → HasDigits layout.size nans (word_bytes others)
+        → Keeps (layout.encode nans value) (layout.encode others value)
+    reads_low (aggregate own variant values) ty layout nans others has_layout same =
+        by_parts (aggregate own variant values) ty layout nans others has_layout same
+          (fields_read_low values layout.size nans others same)
+    reads_low value ty layout nans others has_layout same =
+        by_parts value ty layout nans others has_layout same
+          λ fields _. no_values_keep nans others fields
+
+    fields_read_low : (values : Values) (size nans others : ℕ)
+        → HasDigits size nans (word_bytes others)
+        → (fields : List Field) → AreLaidOut size fields
+        → Keeps (encode_fields nans fields values) (encode_fields others fields values)
+    fields_read_low no_values _ nans others _ fields _ = no_values_keep nans others fields
+    fields_read_low (next_value _ _) _ _ _ _ [] _ = keeps_itself
+    fields_read_low (next_value value values) size nans others same (field ∷ fields) are_laid_out =
+        let (own, has_own, ends) = are_laid_out 0 field refl in
+        bind_keeps _ _
+          (reads_low value own field.layout (nans / 256 ^ field.offset)
+            (others / 256 ^ field.offset) has_own
+            λ i is_early.
+              word_bytes-shift nans field.offset i
+              ∙ same (field.offset + i) (omega only (is_early, ends))
+              ∙ sym (word_bytes-shift others field.offset i))
+          λ _.
+            bind_keeps _ _
+              (fields_read_low values size nans others same fields
+                λ index. are_laid_out (suc index))
+              λ _. keeps_itself

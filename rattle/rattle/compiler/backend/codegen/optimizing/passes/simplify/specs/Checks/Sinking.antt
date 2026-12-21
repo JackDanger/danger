@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the plan of lines that move down says, and what each part of its check finds. A register is
+-- stale where the line that its number names writes it, and that number's bit is set.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.bits_theory.specs.Sets use member
+from Rattle.check_reshape.specs.Paths use code_at, line_at, lines
+from Rattle.mid.specs.Edges use edge_at, edge_count
+from Rattle.mid.specs.Graph use Line, call, end_of, line_of, plain
+from Rattle.mid.specs.Grown use block_row
+from Rattle.mid.specs.Shape use line_writes
+from Rattle.mid.specs.TheConstants use INSTS, REGS
+from Rattle.mid.types use Func, Inst, Reg-Type as Reg
+from Rattle.mid_func.specs.Filled use Room, ids_of
+from Rattle.mid_func.types use regs-Regs as Regs
+from Rattle.simplify.types use sink-Plan as Plan, sink-check-Here as Here, sink-check-Lists as Lists
+from Rattle.simplify_theory.specs.Fused use Quiet
+from Rattle.simplify_theory.specs.Sunk use Among, Fresh, Passes, Sinks, Spares, Stale, SunkCode
+from Rattle.simplify_theory.specs.Uses use All, OfReg, end_inputs, inputs, line_inputs, output
+from RattleLemmas.Tests use Passes as T
+from native.Bool use eqb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as Maybe, none, some
+from std.Path use ◌≡◌
+
+abbrev pub PlanFit : Plan → Type 0
+PlanFit p = p.len ≤ 128
+
+-- The first `n` entries of a list of rows lie below `top`.
+abbrev pub RowsBelow : List ℕ → ℕ → ℕ → Type 0
+RowsBelow rows n top = (i : ℕ) → i < n → get_or rows i 0 < top
+
+abbrev pub ListsFit : Lists → Type 0
+ListsFit l = Room l.read × Room l.written
+
+-- each register of the list has a row in the tables
+abbrev pub AreRegisters : Regs → Type 0
+AreRegisters l = Room l × ((j : ℕ) → j < l.len → (get_or l.regs j (record { id = 0 })).id < REGS)
+
+abbrev pub number : Plan → ℕ → ℕ
+number p r = get_or p.numbers r 0
+
+abbrev pub row_of : Plan → ℕ → ℕ
+row_of p k = get_or p.rows k 0 % INSTS
+
+abbrev pub inst_at : Func → Plan → ℕ → Inst
+inst_at f p k = get_or f.insts (row_of p k) Inst.Nop
+
+abbrev pub NumberIs : Plan → ℕ → Maybe ℕ → Type 0
+NumberIs p r Maybe.none = ¬ (number p r < p.len)
+NumberIs p r (Maybe.some k) = (k ≡ number p r) × (k < p.len)
+
+abbrev pub Numbered : Maybe ℕ → Type 0
+Numbered Maybe.none = Unit {0}
+Numbered (Maybe.some k) = k < 128
+
+abbrev pub WrittenNumber : Plan → Inst → Maybe ℕ → Type 0
+WrittenNumber p i Maybe.none = Unit {0}
+WrittenNumber p i (Maybe.some k) = (d : ℕ) × (output i ≡ some d) × (k ≡ number p d) × (k < p.len)
+
+abbrev pub out_is : Option ℕ → ℕ → Bool
+out_is none r = false
+out_is (some d) r = eqb d r
+
+abbrev pub stale_of : Func → Plan → List ℕ → Stale
+stale_of f p s r =
+    ltb (number p r) p.len && member s (number p r) && out_is (output (inst_at f p (number p r))) r
+
+-- the lines of the members of the set below n
+abbrev pub listed : Func → Plan → List ℕ → ℕ → List Inst
+listed f p s zero = []
+listed f p s (suc n) = cond (member s n) (inst_at f p n ∷ listed f p s n) (listed f p s n)
+
+abbrev pub stale_at : Func → Plan → ℕ → Stale
+stale_at f p b = stale_of f p (get_or p.stale b [])
+
+abbrev pub owed_at : Func → Plan → ℕ → List Inst
+owed_at f p b = listed f p (get_or p.owed b []) p.len
+
+-- j is owed after the line too, wherever it is listed
+abbrev pub Lasts : Line → Inst → Type 0
+Lasts (plain i) j =
+    ((d : ℕ) → output i ≡ some d → Spares j d)
+    × ((Quiet (plain j) ⊎ Passes j i) ⊎ (i ≡ Inst.Nop) ⊎ ((d : ℕ) × (output i ≡ some d)))
+Lasts (call g args results) j = All (Spares j) results × Quiet (plain j)
+
+abbrev pub WrittenBy : Func → Inst → Lists → Type 0
+WrittenBy f i l = ids_of l.written ≡ line_writes (line_of f i)
+
+abbrev pub FreshIn : Func → Plan → List ℕ → Inst → Type 0
+FreshIn f p s i = Fresh (stale_of f p s) (line_inputs (line_of f i))
+
+abbrev pub Leavable : Func → Inst → Type 0
+Leavable f i =
+    ((r : Reg) → ¬ (i ≡ Inst.Havoc r))
+    × ((d : ℕ) → output i ≡ some d → All (OfReg λ s. ¬ (s ≡ d)) (inputs i))
+
+-- what is owed after the line, of what was owed before it
+pub record Passed (f : Func) (p : Plan) (x : Line) (h h' : Here) : Type 0 where
+  pub stale : h'.stale ≡ h.stale
+  pub kept : (y : ℕ) → member h'.owed y ≡ true → member h.owed y ≡ true
+  pub lasts : (k : ℕ) → k < p.len → member h'.owed k ≡ true → Lasts x (inst_at f p k)
+
+pub record Paid (f g : Func) (p : Plan) (y : ℕ) (h h' : Here) : Type 0 where
+  pub k : ℕ
+  pub less : k < p.len
+  pub owed : member h.owed k ≡ true
+  pub line : line_at g y ≡ plain (inst_at f p k)
+  pub fresh : Fresh (stale_of f p h.stale) (inputs (inst_at f p k))
+  pub same : h'.owed ≡ h.owed
+  pub freed : (r : ℕ)
+      → stale_of f p h'.stale r ≡ false
+      → (stale_of f p h.stale r ≡ false) ⊎ (output (inst_at f p k) ≡ some r)
+
+pub record Left (f : Func) (p : Plan) (x : ℕ) (h h' : Here) : Type 0 where
+  pub k : ℕ
+  pub d : ℕ
+  pub less : k < p.len
+  pub number_is : k ≡ number p d
+  pub line : line_at f x ≡ plain (inst_at f p k)
+  pub out : output (inst_at f p k) ≡ some d
+  pub once : Leavable f (inst_at f p k)
+  pub after : Here
+  pub passed : Passed f p (line_at f x) h after
+  pub owed : (y : ℕ) → member h'.owed y ≡ (eqb y k || member after.owed y)
+  pub stale : (y : ℕ) → member h'.stale y ≡ (eqb y k || member h.stale y)
+
+pub record Stayed (f g : Func) (p : Plan) (x y : ℕ) (h h' : Here) : Type 0 where
+  pub line : line_at g y ≡ line_at f x
+  pub fresh : Fresh (stale_of f p h.stale) (line_inputs (line_at f x))
+  pub passed : Passed f p (line_at f x) h h'
+
+pub record HandsOn (f : Func) (p : Plan) (b : ℕ) (h : Here) : Type 0 where
+  pub fresh : Fresh (stale_of f p h.stale) (end_inputs (end_of f (block_row f b).term))
+  pub stale : (k : ℕ)
+      → k < edge_count (block_row f b).term
+      → (y : ℕ) → T (member h.stale y)
+      → T (member (get_or p.stale (edge_at f (block_row f b).term k) []) y)
+  pub owed : (k : ℕ)
+      → k < edge_count (block_row f b).term
+      → (y : ℕ) → T (member (get_or p.owed (edge_at f (block_row f b).term k) []) y)
+      → T (member h.owed y)
+
+-- each member below the plan's length is among these lines
+abbrev pub Covers : Func → Plan → List ℕ → List Inst → Type 0
+Covers f p s O = (k : ℕ) → k < p.len → member s k ≡ true → Among (inst_at f p k) O
+
+-- a way from the point to the block's end would be a way from its start
+abbrev pub Walked :
+    Func
+    → Func
+    → Plan
+    → Stale
+    → List Inst
+    → List Line
+    → List Line
+    → List ℕ
+    → List Inst
+    → ℕ
+    → ℕ
+    → ℕ
+    → ℕ
+    → Type 0
+Walked f g p S O xs ys s O' x e y e' =
+    (T : Stale) (P : List Inst)
+    → Sinks T P (stale_of f p s) O' (lines f x e) (lines g y e')
+    → Sinks T P S O xs ys
+
+abbrev pub WalkedIn : Func → Func → Plan → ℕ → List ℕ → List Inst → ℕ → ℕ → ℕ → ℕ → Type 0
+WalkedIn f g p b s O x e y e' =
+    Walked f g p (stale_at f p b) (owed_at f p b) (code_at f b).0 (code_at g b).0 s O x e y e'
+
+abbrev pub SunkAt : Func → Func → Plan → ℕ → Type 0
+SunkAt f g p b = SunkCode (stale_at f p) (owed_at f p) b (code_at f b) (code_at g b)

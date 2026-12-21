@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The contract allows just one pair of arrays, and the code leaves those.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kernel.specs.Steps use
+    Crowd, LANES, WORDS, Words, advanced, crowd, grid, plane, tables, words
+from Rattle.routine.specs.Call use Call, HasFloats, Lays
+from Rattle.routine.specs.Code use body
+from Rattle.routine.specs.Shape use IsCrowd, IsGrid, IsRow, advances
+from Rattle.routine.specs.Turns use computes
+from RattleAssembly.Body use
+    AreValid, Argument, Implements, IsValid, Kind, array, by_value, float32, number_at, shared,
+    shared_slice, unique, unsigned
+from RattleAssembly.State use Size, bits, size32, size64, size8
+from RattleIeee.Float use Float, canonical_nan, canonicalize, nan
+from native.Bits use two-pow-pos
+from native.List use ext_get_or, get_or, get_or-eq_default, length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+in_or_out : (i n : ℕ) → (i < n) ⊎ (n ≤ i)
+in_or_out _ _ = omega
+
+-- ---- From a function to a list
+
+mod _ {A : Type 0} where
+  listed : ℕ → (ℕ → A) → List A
+  listed zero _ = []
+  listed (suc n) f = f 0 ∷ listed n λ i. f (suc i)
+
+  length-listed : (n : ℕ) (f : ℕ → A) → length (listed n f) ≡ n
+  unfolding listed
+  length-listed zero _ = refl
+  length-listed (suc n) f = omega (length-listed n λ i. f (suc i))
+
+  listed-at :
+      (n : ℕ) (f : ℕ → A) (missing : A) (i : ℕ) → i < n → get_or (listed n f) i missing ≡ f i
+  unfolding listed
+  listed-at zero _ _ _ _never = absurd omega
+  listed-at (suc _) _ _ zero _ = refl
+  listed-at (suc n) f missing (suc i) _inside = listed-at n (λ k. f (suc k)) missing i omega
+
+-- ---- Arrays of words
+
+is_row : (size : Size) (width : ℕ) (list : List ℕ)
+    → IsValid (array (unsigned size) width) list
+    → IsRow width (2 ^ bits size) (words list)
+is_row size width list valid =
+    let ends =
+      λ (i : ℕ) (late : width ≤ i). get_or-eq_default list 0 {n = i} (omega only (valid.0, late)) in
+    record {
+      small = λ i. elim (in_or_out i width) [
+        | inl h ↦ valid.1 i h
+        | inr h ↦ rw (ends i h) (two-pow-pos (bits size))
+      ];
+      ends = ends;
+    }
+
+mod _ (size : Size) (rows width : ℕ) where
+  abbrev pub table : Kind
+  table = array (array (unsigned size) width) rows
+
+  is_grid :
+      (lists : List (List ℕ)) → IsValid table lists → IsGrid rows width (2 ^ bits size) (grid lists)
+  is_grid lists valid =
+      let ends = λ (n : ℕ) (late : rows ≤ n).
+        get_or-eq_default lists [] {n = n} (omega only (valid.0, late)) in
+      record {
+        row = λ n. elim (in_or_out n rows) [
+          | inl h ↦ is_row size width (get_or lists n []) (valid.1 n h)
+          | inr h ↦
+              rw (ends n h) record { small = λ _. two-pow-pos (bits size); ends = λ _ _. refl }
+        ];
+        ends = λ n _ late. rw (ends n late);
+      }
+
+  as_lists : {all : ℕ → Words}
+      → IsGrid rows width (2 ^ bits size) all
+      → (lists : List (List ℕ)) × IsValid table lists × (grid lists ≡ all)
+  as_lists {all} h =
+      let row = λ (n : ℕ). listed width (all n) in
+      let valid : IsValid table (listed rows row) = (length-listed rows row,
+        λ n inside. rw (listed-at rows row [] n inside) (length-listed width (all n),
+          λ i few. rw (listed-at width (all n) 0 i few) ((h.row n).small i))) in
+      let own = is_grid (listed rows row) valid in
+      let same : (n i : ℕ) → grid (listed rows row) n i ≡ all n i = λ n i. elim (in_or_out n rows) [
+        | inr late ↦ own.ends n i late ∙ sym (h.ends n i late)
+        | inl inside ↦ elim (in_or_out i width) [
+          | inr late ↦ (own.row n).ends i late ∙ sym ((h.row n).ends i late)
+          | inl few ↦ rw (listed-at rows row [] n inside) (listed-at width (all n) 0 i few)
+        ]
+      ] in
+      (listed rows row, valid, λ j n i. same n i j)
+
+  only_lists : (one other : List (List ℕ))
+      → IsValid table one
+      → IsValid table other
+      → grid one ≡ grid other
+      → one ≡ other
+  only_lists one other h k same = ext_get_or [] one other (h.0 ∙ sym k.0) λ n early.
+      let inside : n < rows = omega only (h.0, early) in
+      ext_get_or 0 _ _ ((h.1 n inside).0 ∙ sym (k.1 n inside).0) λ i _ j. same j n i
+
+  lays : (lists : List (List ℕ)) {all : ℕ → Words}
+      → grid lists ≡ all
+      → IsGrid rows width (2 ^ bits size) all
+      → ((n i : ℕ) → i < width → ((width * n + i) / width ≡ n) × ((width * n + i) % width ≡ i))
+      → Lays rows width (2 ^ bits size) (number_at table lists) all
+  lays _ same h splits = record {
+    at = λ n i inside.
+        let place = splits n i inside.1 in (λ j. same j (place.0 j) (place.1 j), (h.row n).small i);
+  }
+
+-- ---- Arrays of floats
+
+abbrev pub floats : (rows : ℕ) → Kind
+floats = array (array float32 LANES)
+
+twice : (x : Float) → canonicalize x ≡ canonicalize (canonicalize x)
+twice (nan _ _ _) = refl
+twice _ = refl
+
+in_lane : (list : List Float) (k : ℕ)
+    → canonicalize (get_or list k canonical_nan) ≡ canonicalize (plane list k)
+unfolding plane
+in_lane list k = twice (get_or list k canonical_nan)
+
+has_floats : (rows : ℕ) (all : List (List (List Float)))
+    → IsValid (array (floats rows) (length all)) all
+    → ((n row k : ℕ)
+        → row < rows × k < LANES
+        → let i = LANES * rows * n + LANES * row + k in
+          (i / (rows * LANES) ≡ n)
+          × (i % (rows * LANES) / LANES ≡ row)
+          × (i % (rows * LANES) % LANES ≡ k))
+    → HasFloats rows (number_at (array (floats rows) (length all)) all) all
+has_floats _ all valid splits = record {
+  at = λ n row k inside.
+      let it = ((valid.1 n inside.0).1 row inside.1).1 k inside.2 in
+      let place = splits n row k (inside.1, inside.2) in
+      rw (place.0, place.1, place.2)
+        (it.0, ap canonicalize it.1 ∙ in_lane (get_or (get_or all n []) row []) k);
+}
+
+-- ---- The call
+
+mod _ (order : List ℕ) (turns : ℕ) (walkers queues : List (List ℕ))
+    (boxes : List (List (List Float))) (links : List (List ℕ)) (balls : List (List (List Float)))
+    (enough : ℕ) where
+  abbrev pub arguments : List Argument
+  arguments = [ shared (array (unsigned size8) 512) order, by_value (unsigned size64) turns,
+      unique (table size32 256 WORDS) walkers, unique (table size8 8 256) queues,
+      shared_slice (floats 6) boxes, shared_slice (array (unsigned size64) LANES) links,
+      shared_slice (floats 4) balls, by_value (unsigned size64) enough ]
+
+  abbrev pub answer : Crowd
+  answer = advanced (tables boxes links balls) enough (words order) (crowd walkers queues) turns
+
+  abbrev call : (new_walkers new_queues : List (List ℕ)) → Call
+  call new_walkers new_queues = record {
+    tables = tables boxes links balls;
+    order = words order;
+    turns = turns;
+    enough = enough;
+    start = crowd walkers queues;
+    walkers = (number_at (table size32 256 WORDS) walkers,
+        number_at (table size32 256 WORDS) new_walkers);
+    queues = (number_at (table size8 8 256) queues, number_at (table size8 8 256) new_queues);
+    boxes = number_at (array (floats 6) (length boxes)) boxes;
+    balls = number_at (array (floats 4) (length balls)) balls;
+  }
+
+  pub implements :
+      AreValid arguments
+      → turns ≤ 256 × (length links ≡ length boxes)
+      → Implements body arguments none λ _ left. crowd left.0 left.1.0 ≡ answer
+  implements valid sizes =
+      let slices = valid.1.1.1.1 in
+      let old : IsCrowd (crowd walkers queues) =
+        (is_grid size32 256 WORDS walkers valid.1.1.0, is_grid size8 8 256 queues valid.1.1.1.0) in
+      let new =
+        advances (tables boxes links balls) enough (crowd walkers queues)
+          (is_row size8 512 order valid.0) old turns in
+      let w = as_lists size32 256 WORDS new.0 in
+      let q = as_lists size8 8 256 new.1 in
+      record {
+        result = tt;
+        left = (w.0, (q.0, tt));
+        is_valid = (tt, (w.1, (q.1, tt)));
+        is_allowed = λ j. record { walkers = w.2 j; queues = q.2 j };
+        is_only = λ _ other fit same.
+            let first =
+              only_lists size32 256 WORDS other.0 w.0 fit.1.0 w.1
+                (ap (λ (it : Crowd). it.walkers) same ∙ sym w.2) in
+            let second =
+              only_lists size8 8 256 other.1.0 q.0 fit.1.1.0 q.1
+                (ap (λ (it : Crowd). it.queues) same ∙ sym q.2) in
+            (refl, λ j. (first j, (second j, tt)));
+        computes = computes (call w.0 q.0) record {
+          sizes = sizes;
+          order = valid.0.1;
+          walkers = (lays size32 256 WORDS walkers refl old.0 omega,
+              lays size32 256 WORDS w.0 w.2 new.0 omega);
+          queues = (lays size8 8 256 queues refl old.1 omega, lays size8 8 256 q.0 q.2 new.1 omega);
+          boxes = has_floats 6 boxes slices.0 omega;
+          balls = has_floats 4 balls slices.1.1.0 omega;
+        };
+      }

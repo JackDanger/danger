@@ -1,0 +1,475 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Leaves out what no proof uses, which is known once the walk has ended.
+//!
+//! A cut keeps only the ties that a later proof cites, so until then each record of ties is a hole. A record
+//! that the author doesn't see keeps only such entries and parts, and if it has none its cut has `Trivial`.
+
+use crate::builder::Builder;
+use crate::certificate::known::Entry;
+use crate::terms::expr::{Binder, Braces, Expr, Exprs, Field, Hole, Node};
+use base::{ItemId, ItemIndex};
+
+/// A cut's ties, or the proofs of them on one way there.
+#[derive(Drop)]
+struct Listed<'a> {
+    cut: usize,
+    braces: Braces,
+    hole: Hole,
+    each: Vec<Expr<'a>>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Ties<'a> {
+    /// Whether nothing is left out, so that terms keep their numbers.
+    pub(crate) keeps_all: bool,
+    /// How each cut's lemma cites its ties.
+    cited: Vec<Vec<Expr<'a>>>,
+    listed: Vec<Listed<'a>>,
+    records: Vec<IfUsed<'a>>,
+    /// The parts whose witnesses mean the same in every lemma and cut.
+    lasting: ItemIndex,
+}
+
+/// A record's type or value, and what is written if the record is of no use.
+#[derive(Clone, Copy)]
+struct IfUsed<'a> {
+    record: u32,
+    hole: Hole,
+    used: Expr<'a>,
+    unused: Expr<'a>,
+}
+
+fn key_of(term: Expr<'_>) -> ItemId {
+    ItemId::from_bits(term.number() as u64)
+}
+
+/// No term has the same.
+fn key_of_binder(binder: Binder<'_>) -> ItemId {
+    ItemId::from_bits(1 << 32 | binder.number as u64)
+}
+
+impl<'a> Ties<'a> {
+    pub(crate) fn new() -> Self {
+        Ties {
+            keeps_all: true,
+            cited: Vec::new(),
+            listed: Vec::new(),
+            records: Vec::new(),
+            lasting: ItemIndex::new(),
+        }
+    }
+
+    pub(crate) fn cut_count(&self) -> usize {
+        self.cited.len()
+    }
+
+    /// Each of `ties` pairs its citation with its claim, as `carry` does. Gives the record of the claims.
+    pub(crate) fn add_cut(&mut self, x: &'a Exprs, ties: &[Expr<'a>]) -> Expr<'a> {
+        let (mut cited, mut claims) = (Vec::new(), Vec::new());
+        for it in ties {
+            if let Node::Pair(citation, claim) = x.node(*it) {
+                cited.push(citation);
+                claims.push(claim);
+            }
+        }
+        let cut = self.cited.len();
+        self.cited.push(cited);
+        self.list(x, cut, Braces::Product, claims)
+    }
+
+    pub(crate) fn add_arrival(
+        &mut self,
+        x: &'a Exprs,
+        cut: usize,
+        proofs: Vec<Expr<'a>>,
+    ) -> Expr<'a> {
+        self.list(x, cut, Braces::Value, proofs)
+    }
+
+    pub(crate) fn add_record(
+        &mut self,
+        x: &'a Exprs,
+        record: u32,
+        used: Expr<'a>,
+        unused: Expr<'a>,
+    ) -> Expr<'a> {
+        let hole = x.hole();
+        self.records.push(IfUsed {
+            record,
+            hole,
+            used,
+            unused,
+        });
+        x.at(hole)
+    }
+
+    fn list(&mut self, x: &'a Exprs, cut: usize, braces: Braces, each: Vec<Expr<'a>>) -> Expr<'a> {
+        let hole = x.hole();
+        self.listed.push(Listed {
+            cut,
+            braces,
+            hole,
+            each,
+        });
+        x.at(hole)
+    }
+
+    fn cited_in(&self, cut: usize) -> &[Expr<'a>] {
+        match self.cited.get(cut) {
+            Some(all) => all.as_slice(),
+            None => &[],
+        }
+    }
+
+    fn fill_holes(&self, x: &'a Exprs, search: &Search<'a>) {
+        for it in &self.listed {
+            let cited = self.cited_in(it.cut);
+            let mut fields = Vec::new();
+            for (citation, part) in cited.iter().zip(it.each.iter()) {
+                if search.is_used(key_of(*citation))
+                    && let Node::Project(_, name) = x.node(*citation)
+                {
+                    fields.push((x.common(name.as_str()), *part));
+                }
+            }
+            x.fill(it.hole, x.record(it.braces, &fields));
+        }
+        for it in &self.records {
+            let name = search.records.get(it.record as usize);
+            let is_used = name.is_none_or(|it| search.is_used(key_of_binder(*it)));
+            x.fill(it.hole, if is_used { it.used } else { it.unused });
+        }
+    }
+
+    /// The position of each among those of `listed` and then of `records`.
+    fn holes(&self, x: &'a Exprs) -> ItemIndex {
+        let mut all = ItemIndex::new();
+        let listed = self.listed.iter().map(|it| it.hole);
+        let records = self.records.iter().map(|it| it.hole);
+        for (position, hole) in listed.chain(records).enumerate() {
+            all.insert(key_of(x.at(hole)), position);
+        }
+        all
+    }
+
+    fn wait_at(&self, hole: usize, first_new: u32, search: &mut Search<'a>) {
+        if let Some(it) = self.listed.get(hole) {
+            let first_new = match it.braces {
+                Braces::Product => IN_A_CUT,
+                _ => first_new,
+            };
+            for (citation, part) in self.cited_in(it.cut).iter().zip(it.each.iter()) {
+                search.write_with(key_of(*citation), (*part, first_new));
+            }
+        } else if let Some(it) = self.records.get(hole.saturating_sub(self.listed.len()))
+            && let Some(name) = search.records.get(it.record as usize).copied()
+        {
+            search.write_with(key_of_binder(name), (it.used, first_new));
+        }
+    }
+}
+
+/// A term, with the number of the first entry that is new where it is written.
+type Placed<'a> = (Expr<'a>, u32);
+
+/// No entry is new there.
+const OUTSIDE_LEMMAS: u32 = u32::MAX;
+
+/// The same, among a cut's ties.
+const IN_A_CUT: u32 = u32::MAX - 1;
+
+/// A tie, an entry, a part of one, a record or a helper, which is written only if it is used.
+#[derive(Drop)]
+struct Optional<'a> {
+    is_used: bool,
+    /// What is written if it is.
+    terms: Vec<Placed<'a>>,
+    /// What is then used too.
+    others: Vec<ItemId>,
+}
+
+#[derive(Drop)]
+struct Search<'a> {
+    pending: Vec<Placed<'a>>,
+    positions: ItemIndex,
+    optional: Vec<Optional<'a>>,
+    /// What stands for each record, by its number.
+    records: Vec<Binder<'a>>,
+}
+
+impl<'a> Search<'a> {
+    fn add(&mut self, key: ItemId) {
+        self.positions.insert(key, self.optional.len());
+        self.optional.push(Optional {
+            is_used: false,
+            terms: Vec::new(),
+            others: Vec::new(),
+        });
+    }
+
+    fn find(&mut self, key: ItemId) -> Option<&mut Optional<'a>> {
+        let position = self.positions.get(key)?;
+        self.optional.get_mut(position)
+    }
+
+    fn is_used(&self, key: ItemId) -> bool {
+        let found = self.positions.get(key);
+        found
+            .and_then(|it| self.optional.get(it))
+            .is_none_or(|it| it.is_used)
+    }
+
+    fn link(&mut self, key: ItemId, other: ItemId) {
+        if let Some(it) = self.find(key) {
+            it.others.push(other);
+        }
+    }
+
+    fn write_with(&mut self, key: ItemId, term: Placed<'a>) {
+        match self.find(key) {
+            Some(it) if !it.is_used => it.terms.push(term),
+            _ => self.pending.push(term),
+        }
+    }
+
+    fn note_use(&mut self, key: ItemId) {
+        let mut used = vec![key];
+        while let Some(next) = used.pop() {
+            if let Some(it) = self.find(next)
+                && !it.is_used
+            {
+                it.is_used = true;
+                used.append(&mut it.others);
+                let mut terms = std::mem::take(&mut it.terms);
+                self.pending.append(&mut terms);
+            }
+        }
+    }
+}
+
+/// The definitions of a proof, each as its type and body.
+#[derive(Drop)]
+pub(crate) struct Definitions<'a> {
+    /// What the author may look into.
+    pub(crate) shown: Vec<Expr<'a>>,
+    pub(crate) unread: Vec<Expr<'a>>,
+    /// Those that serve only what cites them, each after its name.
+    pub(crate) helpers: Vec<[Expr<'a>; 3]>,
+}
+
+impl<'a> Builder<'a> {
+    /// Gives whether each helper is cited.
+    pub(crate) fn leave_out_unused(&self, written: Definitions<'a>) -> Vec<bool> {
+        let Definitions {
+            shown,
+            unread,
+            helpers,
+        } = written;
+        let (x, mut search) = (self.exprs, self.new_search(&helpers));
+        for term in shown.iter().chain(unread.iter()) {
+            search.pending.push((*term, OUTSIDE_LEMMAS));
+        }
+        self.use_all_in(shown, &helpers, &mut search);
+
+        let (holes, mut seen) = (self.ties.holes(x), ItemIndex::new());
+        while let Some((next, first_new)) = search.pending.pop() {
+            let key = ItemId::from_bits((first_new as u64) << 32 | next.number() as u64);
+            if seen.get(key).is_none() {
+                seen.insert(key, 0);
+                search.note_use(key_of(next));
+                match holes.get(key_of(next)) {
+                    Some(hole) => self.ties.wait_at(hole, first_new, &mut search),
+                    None => self.look_into(next, first_new, &mut search),
+                }
+            }
+        }
+
+        self.ties.fill_holes(x, &search);
+        for entry in self.asked.parts.entries() {
+            let parts = self.asked.parts.of(*entry).iter().map(|it| it.binder);
+            for binder in parts.chain([entry.binder]) {
+                if !search.is_used(key_of_binder(binder)) {
+                    x.leave_out(binder);
+                }
+            }
+        }
+        for name in &search.records {
+            if !search.is_used(key_of_binder(*name)) {
+                x.leave_out(*name);
+            }
+        }
+        let mut are_cited = Vec::new();
+        for [global, _, _] in &helpers {
+            are_cited.push(search.is_used(key_of(*global)));
+        }
+        are_cited
+    }
+
+    fn new_search(&self, helpers: &[[Expr<'a>; 3]]) -> Search<'a> {
+        let mut search = Search {
+            pending: Vec::new(),
+            positions: ItemIndex::new(),
+            optional: Vec::new(),
+            records: Vec::new(),
+        };
+        for citation in self.ties.cited.iter().flatten() {
+            search.add(key_of(*citation));
+        }
+        for [global, ty, body] in helpers {
+            search.add(key_of(*global));
+            search.write_with(key_of(*global), (*ty, OUTSIDE_LEMMAS));
+            search.write_with(key_of(*global), (*body, OUTSIDE_LEMMAS));
+        }
+        for entry in self.asked.parts.entries() {
+            search.add(key_of_binder(entry.binder));
+            for part in self.asked.parts.of(*entry) {
+                search.add(key_of_binder(part.binder));
+            }
+        }
+
+        // A record that opens a used one has to hold it.
+        for record in &self.asked.records {
+            let name = record.name().unwrap_or_else(|| self.exprs.fresh("record"));
+            let own = key_of_binder(name);
+            search.add(own);
+            search.records.push(name);
+            if search.find(key_of(record.ty)).is_none() {
+                search.add(key_of(record.ty));
+            }
+            search.link(key_of(record.ty), own);
+            for entry in record.own_entries() {
+                search.link(key_of_binder(entry.binder), own);
+            }
+            if let Some(earlier) = record.name_of_earlier() {
+                search.link(key_of_binder(earlier), own);
+            }
+        }
+        search
+    }
+
+    /// The author sees all of these, and of the helpers that they cite.
+    fn use_all_in(
+        &self,
+        mut pending: Vec<Expr<'a>>,
+        helpers: &[[Expr<'a>; 3]],
+        search: &mut Search<'a>,
+    ) {
+        let (x, mut seen, mut positions) = (self.exprs, ItemIndex::new(), ItemIndex::new());
+        for (position, [global, _, _]) in helpers.iter().enumerate() {
+            positions.insert(key_of(*global), position);
+        }
+        while let Some(next) = pending.pop() {
+            if seen.get(key_of(next)).is_some() {
+                continue;
+            }
+            seen.insert(key_of(next), 0);
+            if let Some([_, ty, body]) = positions.get(key_of(next)).and_then(|it| helpers.get(it))
+            {
+                pending.extend([*ty, *body]);
+            }
+            let node = x.node(next);
+            match node {
+                Node::Hole(hole) => pending.extend(x.content(hole)),
+                Node::Known(entry, _) => self.note_known(entry, None, search),
+                Node::Record(_, Some(field)) => search.note_use(key_of_binder(field.binder)),
+                _ => {}
+            }
+            let (first, last) = node.parts();
+            pending.extend(first);
+            pending.extend(last);
+        }
+    }
+
+    fn look_into(&self, term: Expr<'a>, first_new: u32, search: &mut Search<'a>) {
+        let x = self.exprs;
+        match x.node(term) {
+            Node::Hole(hole) => search
+                .pending
+                .extend(x.content(hole).map(|it| (it, first_new))),
+            Node::LemmaProof(first, proof) => search.pending.push((proof, first)),
+            Node::Bound(binder) => search.note_use(key_of_binder(binder)),
+            Node::Known(entry, part)
+                if entry.number >= first_new
+                    || first_new != OUTSIDE_LEMMAS && self.is_lasting(entry, part) => self.note_new(
+                entry, part, first_new, search,
+            ),
+            Node::Known(entry, part) => self.note_known(entry, part, search),
+            Node::Record(_, Some(field)) => {
+                search.pending.push((field.rest, first_new));
+                self.look_at_field(field, first_new, search);
+            }
+            node => {
+                let (first, last) = node.parts();
+                search.pending.extend(first.map(|it| (it, first_new)));
+                search.pending.extend(last.map(|it| (it, first_new)));
+            }
+        }
+    }
+
+    /// A value of an entry has the parts that are used. One that has no name is used with its entry.
+    fn look_at_field(&self, field: Field<'a>, first_new: u32, search: &mut Search<'a>) {
+        if let Node::Known(entry, None) = self.exprs.node(field.value)
+            && entry.binder == field.binder
+            && self.has_named_parts(entry)
+        {
+            for part in self.asked.parts.of(entry) {
+                if entry.number >= first_new {
+                    search.write_with(key_of_binder(part.binder), (part.witness, first_new));
+                }
+            }
+        } else {
+            search.write_with(key_of_binder(field.binder), (field.value, first_new));
+        }
+    }
+
+    /// Of the entry's newest part.
+    pub(crate) fn note_lasting(&mut self, entry: Entry<'a>) {
+        if let Some(part) = self.asked.parts.of(entry).last() {
+            self.ties.lasting.insert(key_of_binder(part.binder), 0);
+        }
+    }
+
+    fn is_lasting(&self, entry: Entry<'a>, wanted: Option<Binder<'a>>) -> bool {
+        let only = match self.asked.parts.of(entry) {
+            [only] if only.binder.name.as_str().is_empty() => Some(only.binder),
+            _ => None,
+        };
+        wanted
+            .or(only)
+            .is_some_and(|it| self.ties.lasting.get(key_of_binder(it)).is_some())
+    }
+
+    fn has_named_parts(&self, entry: Entry<'a>) -> bool {
+        let parts = self.asked.parts.of(entry);
+        parts.iter().all(|it| !it.binder.name.as_str().is_empty())
+    }
+
+    /// Its witness is written in its place, so no record has to have it.
+    fn note_new(
+        &self,
+        entry: Entry<'a>,
+        wanted: Option<Binder<'a>>,
+        first_new: u32,
+        search: &mut Search<'a>,
+    ) {
+        if wanted.is_none() && self.has_named_parts(entry) {
+            self.note_known(entry, None, search);
+        }
+        for part in self.asked.parts.of(entry) {
+            if wanted.is_none_or(|it| it == part.binder) {
+                search.pending.push((part.witness, first_new));
+            }
+        }
+    }
+
+    fn note_known(&self, entry: Entry<'a>, wanted: Option<Binder<'a>>, search: &mut Search<'a>) {
+        search.note_use(key_of_binder(entry.binder));
+        for part in self.asked.parts.of(entry) {
+            if wanted.is_none_or(|it| it == part.binder) {
+                search.note_use(key_of_binder(part.binder));
+            }
+        }
+    }
+}

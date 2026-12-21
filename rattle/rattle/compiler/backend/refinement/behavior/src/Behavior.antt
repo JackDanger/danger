@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What can be seen of a running program from outside, and what MIR allows to be seen.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Budget use Resource, RuntimeConfig, Usage, asks, bytes_for, thread_size, usage
+from RattleDenotation.Operations use Builtin, Invocation
+from RattleDenotation.Platform use
+    Event, SystemRequest, calls_in, map_refused, requested, spawn_refused
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use AbortKind, Static, u8, user_abort
+from RattleLanguage.Value use int
+from RattleLinuxInputs.Inputs use Inputs, input_statics
+from RattleMachine.Fairness use IsFair, Run, in_calls
+from RattleMachine.Machine use
+    Deadlocked, Outcome, Starts, State, Steps, aborted, halted, is_asleep, returned, running,
+    stopped, trace_of
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleTrees.Node use op
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Status : Type 0 where
+  running deadlocked panicked : Status
+  overflowed : Status  -- out of stack, memory, threads or room for tables, or a type is too large
+  exited : (code : ℕ) → Status
+  crashed : Status  -- which MIR never allows
+  signalled : (signal : ℕ) → Status
+
+-- What has been asked of the operating system, and how often it has refused.
+pub record Ledger : Type 0 where
+  pub asked : Usage
+  pub refused_maps : (has_size : ℕ → Bool) → ℕ
+  pub refused_threads : ℕ
+
+pub record Snapshot : Type 0 where
+  pub status : Status
+  pub trace : List Event  -- the requests and replies of its system calls
+  pub ledger : Ledger
+
+abbrev pub Behavior : Type 0
+Behavior = (time : ℕ) → Snapshot
+
+abbrev pub refusals_in : (has_size counts_spawn : ℕ → Bool) → List Event → ℕ
+refusals_in _ _ [] = 0
+refusals_in has_size counts_spawn (first ∷ rest) =
+    refusals_in has_size counts_spawn rest + elim first [
+      | map_refused size ↦ cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0
+      | spawn_refused asked ↦ cond (counts_spawn asked) 1 0
+      | _ ↦ 0
+    ]
+
+abbrev pub at_most : (most size : ℕ) → Bool
+at_most most size = leb size most
+
+-- Which refused spawns need a reason. One that is too large to ask Linux for, with its overhead,
+-- needs none.
+abbrev pub takes_at_most : RuntimeConfig → (most asked : ℕ) → Bool
+takes_at_most config most asked =
+    ltb 0 (bytes_for (asked + config.thread_overhead)) && at_most most (thread_size config asked)
+
+-- The executable may be partway through the next step of each thread that is awake.
+abbrev pub all_asks : RuntimeConfig → (sleeps : ThreadId → Bool) → List Thread → Resource → ℕ
+all_asks _ _ [] _ = 0
+all_asks config sleeps (first ∷ rest) resource =
+    cond (sleeps 0) 0 (asks config first resource)
+    + all_asks config (λ id. sleeps (suc id)) rest resource
+
+abbrev pub MayAsk : RuntimeConfig → State → (earlier asked : Usage) → Type 0
+MayAsk config (running threads world) earlier asked =
+    (resource : Resource)
+    → asked resource ≤ earlier resource + all_asks config (is_asleep world) threads resource
+MayAsk _ (halted _ _) _ _ = Unit
+
+abbrev pub status_for : AbortKind → Status
+status_for user_abort = panicked
+status_for _ = overflowed
+
+pub data Shows : State → Status → (trace : List Event) → Type 0 where
+  is_running : {threads : List Thread} {world : World}
+      → Shows (running threads world) running (calls_in world.trace)
+  is_deadlocked :
+      {state : State} → Deadlocked state → Shows state deadlocked (calls_in (trace_of state))
+  has_aborted : {kind : AbortKind} {trace : List Event}
+      → Shows (halted (aborted kind) trace) (status_for kind) (calls_in trace)
+  has_returned : {code : ℕ} {trace : List Event}
+      → Shows (halted (returned (int u8 (pos code))) trace) (exited code) (calls_in trace)
+  has_exited : {code : ℕ} (trace : List Event) (id : ThreadId) (last : SystemRequest)
+      → last.arguments ≡ [ code ]
+      → last.name ≡ "exit_group"
+      → Shows
+          (halted stopped (trace ++ [ requested id last ]))
+          (exited (code % 256))
+          (calls_in trace)
+  has_signalled : {signal : ℕ} (trace : List Event) (id : ThreadId) (last : SystemRequest)
+      → last.arguments ≡ [ signal ]
+      → last.name ≡ "end_by_signal"
+      → Shows
+          (halted stopped (trace ++ [ requested id last ]))
+          (signalled signal)
+          (calls_in trace)
+  outlives_signal : {signal : ℕ} (trace : List Event) (id : ThreadId) (last : SystemRequest)
+      → last.arguments ≡ [ signal ]
+      → last.name ≡ "end_by_signal"
+      → Shows
+          (halted stopped (trace ++ [ requested id last ]))
+          (exited ((128 + signal) % 256))
+          (calls_in trace)
+
+abbrev pub next_operation : Thread → Option Builtin
+next_operation (at_node (op (inl operation) _) _) = some operation
+next_operation _ = none
+
+-- Which system calls need never return. The theorems hold for every such choice.
+abbrev pub HangingCalls : Type 0
+HangingCalls = (name : String) (arguments : List ℕ) → Bool
+
+-- All that the compiler is given.
+pub record Source : Type 0 where
+  pub program : Program
+  pub main : Invocation
+  pub config : RuntimeConfig
+
+-- A launched program also has its inputs' statics.
+abbrev pub all_statics : Option Inputs → (own : List Static) → List Static
+all_statics (some inputs) own = own ++ input_statics inputs
+all_statics none own = own
+
+abbrev pub as_loaded : RuntimeConfig → Program → Program
+as_loaded config program = record program { statics = all_statics config.inputs program.statics }
+
+mod _ (source : Source) where
+  abbrev pub StartsIn : State → Type 0
+  StartsIn = Starts (as_loaded source.config source.program) source.main
+
+  abbrev pub Explains : Run source.program → (time : ℕ) → Snapshot → Type 0
+  Explains run time seen =
+      Shows (run.state time) seen.status seen.trace
+      × MayAsk source.config (run.state time) (usage source.config run time) seen.ledger.asked
+      -- For each map that MIR was refused, the executable was refused one of the same size.
+      × ((has_size : ℕ → Bool)
+          → refusals_in has_size (λ _. false) (trace_of (run.state time))
+            ≤ seen.ledger.refused_maps has_size)
+      -- For each spawn, it was refused a thread, or a further map no larger than the spawn may take.
+      × ((most : ℕ)
+          → refusals_in (at_most most) (takes_at_most source.config most)
+              (trace_of (run.state time))
+            ≤ seen.ledger.refused_maps (at_most most) + seen.ledger.refused_threads)
+
+  -- A fair run of MIR that looks the same. It may go faster or slower, but it can't stand still.
+  pub record Explanation (may_hang : HangingCalls) (behavior : Behavior) : Type 0 where
+    pub run : Run source.program
+    pub starts : StartsIn (run.state 0)
+    pub is_fair : IsFair (in_calls may_hang) run
+    pub clock : (time : ℕ) → ℕ
+    pub never_goes_back : (time : ℕ) → clock time ≤ clock (suc time)
+    pub never_stops : (target : ℕ) → (time : ℕ) × target ≤ clock time
+    pub explains : (time : ℕ) → Explains run (clock time) (behavior time)
+
+  abbrev pub Allows : HangingCalls → Behavior → Type 0
+  Allows may_hang behavior = ∥ Explanation may_hang behavior ∥₁
+
+  -- On some run, some thread gets to this operation.
+  pub record MayReach (operation : Builtin) : Type 0 where
+    pub first : State
+    pub starts : StartsIn first
+    pub threads : List Thread
+    pub world : World
+    pub steps : Steps source.program first (running threads world)
+    pub id : ThreadId
+    pub is_next : bind (get_elem? threads id) next_operation ≡ some operation
+
+  -- No run faults, or ends with something that isn't an exit code.
+  abbrev pub IsSafe : Type 0
+  IsSafe =
+      (outcome : Outcome) (trace : List Event)
+      → ((first : State) × StartsIn first × Steps source.program first (halted outcome trace))
+      → ∥ ((status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown) ∥₁

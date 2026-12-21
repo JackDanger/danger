@@ -1,0 +1,227 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A call through an `extern "C" fn` becomes a call of a foreign function of its own, which takes the
+//! pointer first. So it is checked and lowered as an import is.
+//!
+//! An upcast becomes a call of a function of its own too. Lowering writes that from its signature.
+
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, HasTy };
+
+use crate::Error;
+use crate::closures::shapes::{numbered, unbound};
+use crate::context::Context;
+use crate::writer::Writer;
+use base::checked::to_u32;
+use base::{ItemId, Span};
+use types::{
+    FullName, Head, Implementation, Inline, Item, ItemKind, Owner, Signature, Ty, Visibility,
+};
+use walk::Preorder;
+
+/// The function for one call.
+#[derive(Clone, Copy)]
+pub(crate) struct PointedCall {
+    span: Span,
+    shape: Ty,
+    lifetime_count: usize,
+    is_upcast: bool,
+}
+
+/// Gives the function and its number of lifetimes. It has its caller's generics, and then a lifetime
+/// for each one in the pointer's type.
+pub(crate) fn declare(
+    cx: &mut Context<'_>,
+    span: Span,
+    ty: Ty,
+    calls: &mut Vec<PointedCall>,
+) -> (ItemId, usize)
+    requires known { HasTy cx.old.types ty }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let (pointer, mut end) = shape_of(cx, span, ty);
+    let shape = function_shape(cx, pointer, &mut end);
+    add_call(cx, span, shape, end, false, calls)
+}
+
+/// The same for an upcast between two pointers. It has a lifetime for each one in the first.
+pub(crate) fn declare_upcast(
+    cx: &mut Context<'_>,
+    span: Span,
+    from: Ty,
+    to: Ty,
+    calls: &mut Vec<PointedCall>,
+) -> (ItemId, usize)
+    requires known { HasTy cx.old.types from × HasTy cx.old.types to }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let (pointer, end) = shape_of(cx, span, from);
+    let wanted = shape_of(cx, span, to).0;
+    let Some(shape) = upcast_shape(&mut cx.memory.writer, pointer, wanted) else {
+        cx.wrong_shape();
+        return add_call(cx, span, pointer, end, true, calls);
+    };
+    add_call(cx, span, shape, end, true, calls)
+}
+
+/// With the number of lifetimes, which includes the caller's.
+fn shape_of(cx: &mut Context<'_>, span: Span, ty: Ty) -> (Ty, u32)
+    requires known { HasTy cx.old.types ty }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    cx.memory.writer.need_shapes();
+    let inherited = cx.header().generics().lifetime_count();
+    let interrupted = cx.memory.writer.number_from(inherited);
+    let pointer = cx.ask(numbered(span, ty)).written();
+    (pointer, cx.memory.writer.number_from(interrupted))
+}
+
+fn add_call(
+    cx: &Context<'_>,
+    span: Span,
+    shape: Ty,
+    end: u32,
+    is_upcast: bool,
+    calls: &mut Vec<PointedCall>,
+) -> (ItemId, usize) {
+    let (id, lifetime_count) = (path(cx, calls.len()).id(), end as usize);
+    calls.push(PointedCall {
+        span,
+        shape,
+        lifetime_count,
+        is_upcast,
+    });
+    (id, lifetime_count)
+}
+
+/// The lifetimes that the pointer's signature binds become parameters, from `end` on.
+fn function_shape(cx: &mut Context<'_>, pointer: Ty, end: &mut u32) -> Ty
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let outer = cx.memory.writer.shape_root(pointer);
+    let Some(&signature) = outer.parts.as_slice().first() else {
+        cx.wrong_shape();
+        return pointer;
+    };
+
+    let (first, mut parts) = (*end, Vec::new());
+    for &part in cx.memory.writer.shape_root(signature).parts.as_slice() {
+        parts.push(unbound(cx, part, first, end));
+        // The result comes before the parameters.
+        if parts.len() == 1 {
+            parts.push(pointer);
+        }
+    }
+
+    let head = Head::Function {
+        binds: 0,
+        is_unsafe: false,
+    };
+    cx.memory.writer.make_shape(head, &[], &parts)
+}
+
+/// The result has the parameter's lifetimes, and those of its bounds that `wanted` has.
+fn upcast_shape(writer: &mut Writer, pointer: Ty, wanted: Ty) -> Option<Ty> {
+    let outer = writer.shape_root(pointer);
+    let object = writer.shape_root(*outer.parts.as_slice().first()?);
+    let target = writer.shape_root(wanted);
+    let other = writer.shape_root(*target.parts.as_slice().first()?);
+
+    let mut kept = Vec::new();
+    for &bound in other.parts.as_slice() {
+        kept.push(find_alike(writer, object.parts.as_slice(), bound)?);
+    }
+    let narrowed = writer.make_shape(Head::Dyn, object.lifetimes.as_slice(), &kept);
+    let result = writer.make_shape(outer.head, outer.lifetimes.as_slice(), &[narrowed]);
+
+    let head = Head::Function {
+        binds: 0,
+        is_unsafe: false,
+    };
+    Some(writer.make_shape(head, &[], &[result, pointer]))
+}
+
+/// Like type checking, it compares only the bound's own `for<..>`. The borrow checker compares those inside.
+fn find_alike(writer: &mut Writer, shapes: &[Ty], wanted: Ty) -> Option<Ty> {
+    let head = writer.shape_root(wanted).head;
+    for &shape in shapes {
+        if writer.shape_root(shape).head == head && are_alike(writer, shape, wanted) {
+            return Some(shape);
+        }
+    }
+    None
+}
+
+/// Whether two shapes differ only in their lifetimes.
+fn are_alike(writer: &mut Writer, first: Ty, second: Ty) -> bool {
+    let mut walk = Preorder::new((first, second));
+    while let Some((a, b)) = walk.next() {
+        let (left, right) = (writer.shape_root(a), writer.shape_root(b));
+        if left.head.without_binder() != right.head.without_binder()
+            || left.parts.len() != right.parts.len()
+        {
+            return false;
+        }
+        walk.enter_pairs(left.parts.as_slice(), right.parts.as_slice());
+    }
+    true
+}
+
+/// The caller's generic parameters, which are the first entries of each of its tables.
+pub(crate) fn arguments(caller: &Item) -> Vec<Ty> {
+    let mut entries = Vec::new();
+    for index in 0..caller.generics().parameters().len() {
+        entries.push(Ty::from_index(to_u32(index)));
+    }
+    entries
+}
+
+pub(crate) fn add_items(cx: &mut Context<'_>, calls: &[PointedCall], items: &mut Vec<Item>)
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    for index in 0..calls.len() {
+        let Some(item) = item_of(cx, index, calls[index]) else {
+            return cx.wrong_shape();
+        };
+        if !calls[index].is_upcast && foreign::check(cx.types.items(), &item).is_err() {
+            cx.report(calls[index].span, Error::CannotCross);
+        }
+        items.push(item);
+    }
+}
+
+fn item_of(cx: &mut Context<'_>, index: usize, call: PointedCall) -> Option<Item>
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let (parent, own_path) = (cx.header(), path(cx, index));
+    let writer = &mut cx.memory.writer;
+    writer.start(parent.generics().parameters().len());
+    let (generics, implementation) = if call.is_upcast {
+        let generics = writer.generics_of_upcast(parent, call.lifetime_count);
+        (generics, Implementation::Upcast)
+    } else {
+        let generics = writer.generics(parent, call.lifetime_count, Vec::new());
+        (generics, Implementation::Pointed)
+    };
+    let signature = Signature::new(
+        Owner::Module,
+        None,
+        writer.copy_shape(call.shape),
+        implementation,
+        false,
+        Inline::Unmarked,
+    );
+    let table = writer.finish();
+    Item::try_new(
+        own_path,
+        Visibility::Within(cx.item),
+        None,
+        table,
+        generics,
+        ItemKind::Function(signature),
+    )
+}
+
+fn path(cx: &Context<'_>, index: usize) -> FullName {
+    cx.header().path().child(&format!("call-{index}"))
+}

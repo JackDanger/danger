@@ -1,0 +1,204 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function of Mid does. A register holds a word. An instruction that touches no memory has
+-- one value, or none where it is stuck.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.machine.specs.Sizes use factor, format, size, width
+from Rattle.mid.specs.Blocks use block, half_word, spelled
+from Rattle.mid.specs.Floats use arith, three, to_int
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Lanes use on_lanes
+from Rattle.mid.specs.Ops use bin, compare, compare_floats, div, un
+from Rattle.mid.types use
+    Addr, Base, Both, Index, Inst, Lengths, Operand, Reg-Type as Reg, Test-Type as Test, ThreeOp,
+    Work
+from Rattle.wide_run.specs.Run use
+    Act, Fun, Mem, call as calling, go, load, ret, store, stuck as halt
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Floats use convert, from_int, negated, other_format
+from RattleLemmas.Memory use update
+from RattleLemmas.Widths use bits, bytes, of_bool, w64, width_of
+from RattleLemmas.Words use displace, sign_extend, truncate
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Regs : Type 0
+Regs = ℕ → ℕ
+
+abbrev pub operand : Regs → Operand → ℕ
+operand ρ (Operand.Reg r) = ρ r.id
+operand ρ (Operand.Imm n) = n
+
+abbrev pub test : Regs → Test → Bool
+test ρ (Test.Int c w a b) =
+    compare c (width w) (truncate (width w) (operand ρ a)) (truncate (width w) (operand ρ b))
+test ρ (Test.Float c f a b) =
+    compare_floats c (format f) (truncate (width_of (format f)) (ρ a.id))
+      (truncate (width_of (format f)) (ρ b.id))
+
+abbrev pub lies_in : Lengths → ℕ → Bool
+lies_in k n = leb k.least n && leb n k.most
+
+-- whether the work may copy n bytes from a to d
+abbrev pub suits : Work → ℕ → ℕ → ℕ → Bool
+suits Work.Move a d n = ltb (a + n) (2 ^ 64)
+suits Work.Up a d n = ltb (a + n) (2 ^ 64) && (leb d a || leb (a + n) d)
+suits Work.Down a d n = ltb (a + n) (2 ^ 64) && (leb a d || leb (d + n) a)
+
+-- what one instruction comes to
+pub data Effect : Type 0 where
+  nothing : Effect
+  set : ℕ → ℕ → Effect  -- the register gets the word
+  havoc : ℕ → Effect
+  write : Mem → Effect
+
+-- area is where the function's area starts
+mod _ (area : ℕ) (ρ : Regs) where
+  abbrev pub base_of : Base → ℕ
+  base_of (Base.Reg r) = ρ r.id
+  base_of Base.Area = area
+
+  abbrev pub index_of : Index → ℕ
+  index_of Index.None = 0
+  index_of (Index.Scaled r k) = ρ r.id * factor k
+
+  unfoldable pub address : Addr → ℕ
+  address a = displace (base_of a.base + index_of a.index) a.disp
+
+  abbrev pub to : Reg → ℕ → Option Effect
+  to d v = some (set d.id v)
+
+  abbrev pub pair : Both → ℕ
+  pair x = spelled (ρ x.low.id) (ρ x.high.id)
+
+  unfoldable pub effect : Mem → Inst → Option Effect
+  effect m Inst.Nop = some nothing
+  effect m (Inst.Move d a) = to d (operand ρ a)
+  effect m (Inst.Bin op s d a b) =
+      to d (bin op (size s) (truncate (size s) (operand ρ a)) (truncate (size s) (operand ρ b)))
+  effect m (Inst.Div op s d a b) =
+      div op (size s) (truncate (size s) (operand ρ a)) (truncate (size s) (operand ρ b)) >>= to d
+  effect m (Inst.Un op s d a) = to d (un op (size s) (truncate (size s) (ρ a.id)))
+  effect m (Inst.Zext w d a) = to d (truncate (width w) (ρ a.id))
+  effect m (Inst.Sext w s d a) =
+      only_if (leb (bits (width w)) (bits (size s))) (
+        set d.id (truncate (size s) (sign_extend (width w) (size s) (truncate (width w) (ρ a.id)))))
+  effect m (Inst.AssumeFits w d a) = only_if (ltb (ρ a.id) (2 ^ bits (width w))) (set d.id (ρ a.id))
+  effect m (Inst.AssumeIs d a w) = only_if (eqb (ρ a.id) w) (set d.id (ρ a.id))
+  effect m (Inst.Set t d) = to d (of_bool (test ρ t))
+  effect m (Inst.Select t d a b) = to d (cond (test ρ t) (operand ρ a) (operand ρ b))
+  effect m (Inst.Lea d a) = to d (address a)
+  effect m (Inst.Load w d a) =
+      only_if (ltb (address a + bytes (width w)) (2 ^ 64)) (address a) >>= λ p.
+      load m (bytes (width w)) p >>= to d
+  effect m (Inst.Store w a v) =
+      only_if (ltb (address a + bytes (width w)) (2 ^ 64)) (address a) >>= λ p.
+      store m (bytes (width w)) p (operand ρ v) >>= λ m'. some (write m')
+  effect m (Inst.Copy d a n apart) =
+      only_if
+        (ltb (address a + n) (2 ^ 64)
+          && ltb (address d + n) (2 ^ 64)
+          && (not apart || leb (address d + n) (address a) || leb (address a + n) (address d)))
+        n
+      >>= λ _. load m n (address a) >>= λ v. store m n (address d) v >>= λ m'. some (write m')
+  effect m (Inst.Bulk d a x within) =
+      only_if
+        (lies_in within (ρ x.id)
+          && suits within.work (ρ a.id) (ρ d.id) (ρ x.id)
+          && ltb (ρ d.id + ρ x.id) (2 ^ 64))
+        (ρ x.id)
+      >>= λ _.
+          load m (ρ x.id) (ρ a.id) >>= λ v. store m (ρ x.id) (ρ d.id) v >>= λ m'. some (write m')
+  effect m (Inst.FloatBin op f d a b) = only_if (ltb (ρ a.id) (2 ^ bits (width_of (format f)))) (
+      set d.id
+        (arith m.space.floats op (format f) (ρ a.id) (truncate (width_of (format f)) (ρ b.id))))
+  effect m (Inst.Lanes op w d a b) = to d (
+      truncate w64 (
+        on_lanes m.space.floats op (width w) (truncate w64 (operand ρ a))
+          (truncate w64 (operand ρ b))))
+  effect m (Inst.Address d at) = to d (m.space.symbol at % 2 ^ 64)
+  effect m (Inst.FloatNeg f d a) =
+      only_if (ltb (ρ a.id) (2 ^ bits (width_of (format f))))
+        (set d.id (negated (format f) (ρ a.id)))
+  effect m (Inst.IntToFloat f s d a) =
+      to d (from_int (format f) (size s) (truncate (size s) (ρ a.id)))
+  effect m (Inst.FloatToInt f s d a) =
+      to d (to_int m.space.floats (format f) (size s) (truncate (width_of (format f)) (ρ a.id)))
+  effect m (Inst.FloatToFloat f d a) =
+      to d (convert (format f) (truncate (width_of (other_format (format f))) (ρ a.id)))
+  effect m (Inst.Three (ThreeOp.Fma f) d a b c) =
+      only_if (ltb (ρ c.id) (2 ^ bits (width_of (format f))))
+        (set d.id (three m.space.floats (ThreeOp.Fma f) (ρ a.id) (ρ b.id) (ρ c.id)))
+  effect m (Inst.Three (ThreeOp.Sum less) d a b c) =
+      to d (truncate w64 (three m.space.floats (ThreeOp.Sum less) (ρ a.id) (ρ b.id) (ρ c.id)))
+  effect m (Inst.Three (ThreeOp.Carry less) d a b c) =
+      to d (truncate w64 (three m.space.floats (ThreeOp.Carry less) (ρ a.id) (ρ b.id) (ρ c.id)))
+  effect m (Inst.Three (ThreeOp.Divide rest) d a b c) =
+      only_if (ltb (truncate w64 (ρ a.id)) (truncate w64 (ρ c.id))) (
+        set d.id
+          (truncate w64 (three m.space.floats (ThreeOp.Divide rest) (ρ a.id) (ρ b.id) (ρ c.id))))
+  effect m (Inst.Block op hi d a b c) =
+      to d (half_word hi (block m.space.floats op (pair a) (pair b) (pair c)))
+  effect m (Inst.Call g args results) = none
+  effect m (Inst.Havoc d) = some (havoc d.id)
+
+-- the registers rs get the words ws in turn, and 0 where the words run out
+abbrev pub assign : Regs → List ℕ → List ℕ → Regs
+assign ρ [] ws = ρ
+assign ρ (r ∷ rs) [] = assign (update ρ r 0) rs []
+assign ρ (r ∷ rs) (w ∷ ws) = assign (update ρ r w) rs ws
+
+abbrev pub target : List (ℕ × ℕ) → Option ℕ → ℕ → Option ℕ
+target [] o x = o
+target (c ∷ cs) o x = cond (eqb c.0 x) (some c.1) (target cs o x)
+
+-- what is left of a block, the registers, and the start of the area
+pub record State : Type 0 where
+  pub lines : List Line
+  pub end : End
+  pub regs : Regs
+  pub area : ℕ
+
+abbrev pub state : Code → Regs → ℕ → State
+state c ρ area = record { lines = c.0; end = c.1; regs = ρ; area = area }
+
+abbrev pub apply : Code → Regs → ℕ → Mem → Option Effect → Act State
+apply c ρ area m none = halt
+apply c ρ area m (some nothing) = go (λ z. state c ρ area) m
+apply c ρ area m (some (set d v)) = go (λ z. state c (update ρ d v) area) m
+apply c ρ area m (some (havoc d)) = go (λ z. state c (update ρ d (z 0 % 2 ^ 64)) area) m
+apply c ρ area m (some (write m')) = go (λ z. state c ρ area) m'
+
+mod _ (G : Graph) where
+  abbrev pub goto : Regs → ℕ → Mem → Option ℕ → Act State
+  goto ρ area m l = elim (l >>= get_elem? G.blocks) [
+    | none ↦ halt
+    | some c ↦ go (λ z. state c ρ area) m
+  ]
+
+  unfoldable pub finish : End → Regs → ℕ → Mem → Act State
+  finish (jump l) ρ area m = goto ρ area m (some l)
+  finish (branch t a b) ρ area m = goto ρ area m (some (cond (test ρ t) a b))
+  finish (switch r cases o) ρ area m = goto ρ area m (target cases o (ρ r % 2 ^ 64))
+  finish (return values) ρ area m = ret (map (operand ρ) values)
+  finish stuck ρ area m = halt
+
+  unfoldable pub step : List Line → End → Regs → ℕ → Mem → Act State
+  step [] e ρ area m = finish e ρ area m
+  step (plain i ∷ ls) e ρ area m = apply (ls, e) ρ area m (effect area ρ m i)
+  step (call g args results ∷ ls) e ρ area m =
+      calling g (map (operand ρ) args) λ ws z. state (ls, e) (assign ρ results ws) area
+
+  -- The call starts with a jump to block 0. Each register but the parameters holds any word.
+  abbrev pub meaning : Fun
+  meaning = record {
+    S = State;
+    act = λ s m. step s.lines s.end s.regs s.area m;
+    area = G.area;
+    enter = λ base ws z. state ([], jump 0) (assign (λ r. z r % 2 ^ 64) G.params ws) base;
+  }

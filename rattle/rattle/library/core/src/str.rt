@@ -1,0 +1,191 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Text. A contract sees a reference to the list of its bytes. They are always UTF-8, which `as_bytes` ensures.
+
+mod chars;
+mod edges;
+mod encodings;
+mod ends;
+mod index;
+mod last_byte;
+mod lines;
+pub(crate) mod parse;
+mod parse_bool;
+pub(crate) mod parse_float;
+mod parts;
+pub mod pattern;
+pub mod print_float;
+mod scanning;
+mod search;
+mod split;
+mod traits;
+mod utf8;
+mod whitespace;
+
+pub use chars::{Bytes, CharIndices, Chars};
+pub use encodings::{EncodeUtf16, EscapeDebug, EscapeDefault, EscapeUnicode, Escapes, Utf8Chunk, Utf8Chunks};
+pub use parse::FromStr;
+pub use parse_bool::ParseBoolError;
+pub use parts::reverse::{RMatchIndices, RMatches, RSplitTerminator};
+pub use parts::{
+    MatchIndices, RSplit, RSplitN, SplitAsciiWhitespace, SplitInclusive, SplitN, SplitTerminator,
+};
+pub use split::{Lines, Matches, Split, SplitWhitespace};
+pub use utf8::{Utf8Error, decode as first_char, from_utf8};
+
+use crate::marker::Model;
+
+/// `&'a str`
+#[lang = "ref_str"]
+#[derive(Clone, Copy)]
+pub struct RefStr<'a> {
+    bytes: &'a [u8],
+    /// The compiler knows this field by its name, and proves it of a literal.
+    ghost is_utf8: { specs.str.is_utf8 bytes.now ≡ true },
+}
+
+impl<'a> Model for RefStr<'a> {
+    ghost Value = { specs.RefValue (List ℕ) };
+    ghost RefStr = { λ bytes. bytes };
+    ghost facts = { λ text. 2 * length text.now < specs.str.address_space target };
+}
+
+#[inline]
+pub const unsafe fn from_utf8_unchecked(bytes: &[u8]) -> &str
+    requires { specs.utf8.IsUtf8 bytes.now }
+    ensures { result.now ≡ bytes.now }
+{
+    RefStr { bytes }
+}
+
+impl<'a> RefStr<'a> {
+    pub fn from_utf8(bytes: &'a [u8]) -> Result<&'a str, Utf8Error>
+        ensures checks {
+            elim result [
+              | Ok text ↦ specs.utf8.IsUtf8 bytes.now × (text.now ≡ bytes.now)
+              | Err _ ↦ ¬ (specs.utf8.IsUtf8 bytes.now)
+            ]
+        }
+        ensures locates {
+            elim result [
+              | Ok _ ↦ ⊤
+              | Err error ↦ specs.utf8_error.IsError bytes.now error.valid_up_to error.error_len
+            ]
+        }
+    {
+        from_utf8(bytes)
+    }
+
+    #[inline]
+    pub const unsafe fn from_utf8_unchecked(bytes: &'a [u8]) -> &'a str
+        requires { specs.utf8.IsUtf8 bytes.now }
+        ensures { result.now ≡ bytes.now }
+    {
+        unsafe { from_utf8_unchecked(bytes) }
+    }
+
+    #[inline]
+    pub const fn len(self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.bytes.len()
+    }
+
+    /// `Ord` is for `&str`, and so takes a `&&str`. This takes a `&str`.
+    #[inline]
+    pub fn cmp(self, other: &str) -> crate::cmp::Ordering
+        ensures { result ≡ specs.cmp.text_cmp self.now other.now }
+    {
+        crate::slice::comparing::order(self.bytes, other.bytes)
+    }
+
+    #[inline]
+    pub fn eq_ignore_ascii_case(self, other: &str) -> bool
+        ensures { result ≡ true ↔ specs.str.SameButCase self.now other.now }
+    {
+        self.bytes.eq_ignore_ascii_case(other.bytes)
+    }
+
+    #[inline]
+    pub fn is_ascii(self) -> bool
+        ensures { result ≡ true ↔ specs.str.IsAscii self.now }
+    {
+        self.bytes.is_ascii()
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.bytes.len() == 0
+    }
+
+    #[inline]
+    pub const fn as_bytes(self) -> &'a [u8]
+        ensures same { result.now ≡ self.now }
+        ensures is_utf8 { specs.utf8.IsUtf8 self.now }
+    {
+        self.bytes
+    }
+
+    #[inline]
+    pub const fn is_char_boundary(self, position: usize) -> bool
+        ensures { result ≡ true ↔ specs.str.IsBoundary self.now position }
+        ensures is_utf8 { specs.str.is_utf8 self.now ≡ true }
+    {
+        let bytes = self.bytes;
+        if position >= bytes.len() {
+            return position == bytes.len();
+        }
+        !utf8::is_continuation(bytes[position])
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn split_at(self, middle: usize) -> (&'a str, &'a str)
+        ensures fits { specs.str.IsBoundary self.now middle }
+        ensures front { result.0.now ≡ take middle self.now }
+        ensures rest { result.1.now ≡ drop middle self.now }
+        panics_only_if { ¬ (specs.str.IsBoundary self.now middle) }
+    {
+        if self.is_char_boundary(middle) { self.cut_at(middle) } else { crate::panicking::abort("the index isn't on a char boundary") }
+    }
+
+    #[inline]
+    fn cut_at(self, middle: usize) -> (&'a str, &'a str)
+        requires { specs.str.IsBoundary self.now middle }
+        ensures front { result.0.now ≡ take middle self.now }
+        ensures rest { result.1.now ≡ drop middle self.now }
+    {
+        let (front, rest) = self.bytes.split_at(middle);
+        (RefStr { bytes: front }, RefStr { bytes: rest })
+    }
+
+    /// Splits at the end instead, if `middle` isn't a boundary.
+    #[inline]
+    pub(crate) fn cut(self, middle: usize) -> (&'a str, &'a str)
+        ensures is_utf8 { specs.str.is_utf8 self.now ≡ true }
+        ensures cuts {
+            specs.str.IsBoundary self.now middle
+              → (result.0.now ≡ take middle self.now) × (result.1.now ≡ drop middle self.now)
+        }
+    {
+        let position = if self.is_char_boundary(middle) { middle } else { self.bytes.len() };
+        let (front, rest) = self.bytes.split_at(position);
+        (RefStr { bytes: front }, RefStr { bytes: rest })
+    }
+
+    /// The same, with `len` bytes in the second part.
+    #[inline]
+    fn cut_back(self, len: usize) -> (&'a str, &'a str)
+        ensures {
+            let middle = length self.now - len in
+            specs.str.IsBoundary self.now middle
+              → (result.0.now ≡ take middle self.now) × (result.1.now ≡ drop middle self.now)
+        }
+    {
+        let whole = self.len();
+        self.cut(if len < whole { whole - len } else { 0 })
+    }
+}

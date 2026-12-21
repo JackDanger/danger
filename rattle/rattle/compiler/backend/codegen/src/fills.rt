@@ -1,0 +1,368 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds the tables that the start code has to make. A static's word for one points to its slot.
+
+ghost { from Rattle.codegen.specs.Internal.Fills use AreHolders, HasAdded, StartsHolders };
+ghost { from Rattle.link.specs.Link use definitions_of };
+ghost { from Rattle.object.specs.Contents use pointers_of };
+ghost { from Rattle.object.specs.Object use symbol_of };
+ghost { from Rattle.runtime.specs.Routines use AreFew };
+ghost { from Rattle.x64_linking.specs.Fills use hole_for, holes_among, holes_at, holes_of };
+ghost { from RattleLemmas.Lists use flat_map };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleTables.Table use IsIn };
+
+use crate::{BuildError, Refusal};
+use base::{ItemId, Name};
+use object::{Batch, Declaration, Definition, Object, Pointer, Symbol};
+use pool::Pool;
+use runtime::{Fills, Hole};
+use std::collections::HashSet;
+
+/// Also gives the statics that hold a table. Copies start before those, since a descriptor keeps the
+/// code that it was made with.
+#[never_panics]
+pub(crate) fn of_statics(
+    objects: &[Object],
+    copies: Vec<ItemId>,
+) -> Result<(Fills, Vec<ItemId>), BuildError>
+    ensures holes { IfOk result λ it. it.0.holes ≡ holes_of (definitions_of objects.now) }
+    ensures holders { IfOk result λ it. AreHolders it.0.holes it.1 }
+    ensures starts { IfOk result λ it. StartsHolders copies it.1 it.0.ids }
+{
+    let holes = in_objects(objects)?;
+    let holders = holders_of(holes.as_slice());
+    let ids = after_copies(copies, holders.as_slice());
+
+    let imports = imports_for(ids.as_slice(), objects);
+    Ok((
+        Fills {
+            ids,
+            holes,
+            imports,
+        },
+        holders,
+    ))
+}
+
+/// With no verdict, a copy is marked by a static that points to its recipe.
+#[never_panics]
+pub(crate) fn unproved(objects: &[Object]) -> Result<Fills, BuildError>
+    ensures { IfOk result λ it. AreFew it.ids it.holes }
+{
+    let holes = in_objects(objects)?;
+    let mut ids = marked_copies(objects);
+    ids.append(&mut holders_of(holes.as_slice()));
+
+    let imports = imports_for(ids.as_slice(), objects);
+    let fills = Fills {
+        ids,
+        holes,
+        imports,
+    };
+    check_short(&fills)?;
+    Ok(fills)
+}
+
+#[never_panics]
+pub(crate) fn check_short(fills: &Fills) -> Result<(), BuildError>
+    ensures { OnOk result (AreFew fills.now.ids fills.now.holes) }
+{
+    if !fills.is_short() {
+        return Err(BuildError::refused(&Name::new("_start"), Refusal::LargeCode));
+    }
+    Ok(())
+}
+
+/// For objects whose statics nothing would fill.
+#[never_panics]
+pub(crate) fn check_none(objects: &[Object]) -> Result<(), BuildError>
+    ensures { OnOk result (holes_of (definitions_of objects.now) ≡ []) }
+{
+    let holes = in_objects(objects)?;
+    if holes.len() != 0 {
+        return Err(BuildError::TableInStatic(first_holder(holes.as_slice(), objects)));
+    }
+    Ok(())
+}
+
+#[never_panics]
+pub(crate) fn has_none(id: ItemId, name: &Name, pointers: &[Pointer]) -> bool
+    ensures { IsTrue result → holes_among id pointers.now ≡ [] }
+{
+    let mut holes = Vec::new();
+    match add_pointers(id, name, pointers, &mut holes) {
+        Ok(()) => holes.len() == 0,
+        Err(_) => false,
+    }
+}
+
+#[never_panics]
+fn first_holder(holes: &[Hole], objects: &[Object]) -> Name {
+    match imports_for(&holders_of(holes), objects).first() {
+        Some(it) => it.name().clone(),
+        None => Name::new("_start"),
+    }
+}
+
+#[never_panics]
+fn in_objects(objects: &[Object]) -> Result<Vec<Hole>, BuildError>
+    ensures { IfOk result λ it. it ≡ holes_of (definitions_of objects.now) }
+{
+    let mut out = Vec::new();
+    add_objects(objects, &mut out)?;
+    Ok(out)
+}
+
+#[never_panics]
+fn add_objects(all: &[Object], out: &mut Vec<Hole>) -> Result<(), BuildError>
+    ensures { OnOk result (out.new ≡ out.old ++ holes_of (definitions_of all.now)) }
+{
+    for it in all {
+        add_object(it, out)?;
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn add_object(it: &Object, out: &mut Vec<Hole>) -> Result<(), BuildError>
+    ensures { OnOk result (out.new ≡ out.old ++ holes_of it.now.definitions) }
+{
+    add_batches(it.batches(), out)?;
+    Ok(())
+}
+
+#[never_panics]
+fn add_batches(all: &[Batch], out: &mut Vec<Hole>) -> Result<(), BuildError>
+    ensures {
+        OnOk result (out.new ≡ out.old ++ holes_of (flat_map (λ batch. batch) all.now))
+    }
+{
+    for it in all {
+        add_batch(it, out)?;
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn add_batch(it: &Batch, out: &mut Vec<Hole>) -> Result<(), BuildError>
+    ensures { OnOk result (out.new ≡ out.old ++ holes_of it.now) }
+{
+    add_definitions(it.definitions(), out)?;
+    Ok(())
+}
+
+#[never_panics]
+fn add_definitions(all: &[Definition], out: &mut Vec<Hole>) -> Result<(), BuildError>
+    ensures { OnOk result (out.new ≡ out.old ++ holes_of all.now) }
+{
+    for it in all {
+        add_definition(it, out)?;
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn add_definition(it: &Definition, out: &mut Vec<Hole>) -> Result<(), BuildError>
+    ensures {
+        OnOk result (
+          out.new ≡ out.old
+            ++ holes_at (symbol_of it.now) (pointers_of it.now.contents))
+    }
+{
+    if let Symbol::Static(id) = it.symbol() {
+        add_pointers(id, it.declaration().name(), it.contents().pointers(), out)?;
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn add_pointers(
+    id: ItemId,
+    name: &Name,
+    all: &[Pointer],
+    out: &mut Vec<Hole>,
+) -> Result<(), BuildError>
+    ensures { OnOk result (out.new ≡ out.old ++ holes_among id all.now) }
+{
+    for it in all {
+        add_pointer(id, name, it, out)?;
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn add_pointer(id: ItemId, name: &Name, it: &Pointer, out: &mut Vec<Hole>) -> Result<(), BuildError>
+    ensures {
+        OnOk result
+          (out.new ≡ out.old ++ hole_for id it.now.offset it.now.addend it.now.target)
+    }
+{
+    if let Symbol::Shortcut(_) = it.target() {
+        let Some(hole) = Hole::new(id, it.offset(), it.addend()) else {
+            return Err(BuildError::refused(name, Refusal::LargeStatic));
+        };
+        out.push(hole);
+    }
+    Ok(())
+}
+
+/// A static's holes are next to each other, so it is listed once.
+#[never_panics]
+fn holders_of(holes: &[Hole]) -> Vec<ItemId>
+    ensures { AreHolders holes.now result }
+{
+    let mut ids = Vec::new();
+    for hole in holes {
+        add_unless_last(hole.id(), &mut ids);
+    }
+    ids
+}
+
+#[never_panics]
+fn add_unless_last(id: ItemId, ids: &mut Vec<ItemId>)
+    ensures { HasAdded id ids.old ids.new }
+{
+    if is_last(id, ids.as_slice()) {
+        return;
+    }
+    ids.push(id);
+}
+
+#[never_panics]
+fn is_last(id: ItemId, ids: &[ItemId]) -> bool
+    ensures { IsTrue result → IsIn id ids.now }
+{
+    if ids.len() == 0 {
+        return false;
+    }
+    let position = ids.len() - 1;
+    if ids[position].to_bits() != id.to_bits() {
+        return false;
+    }
+    true
+}
+
+#[never_panics]
+fn after_copies(mut copies: Vec<ItemId>, holders: &[ItemId]) -> Vec<ItemId>
+    ensures { StartsHolders copies holders.now result }
+{
+    if holders.len() == 0 {
+        return Vec::new();
+    }
+    add_ids(holders, &mut copies);
+    copies
+}
+
+#[never_panics]
+fn add_ids(all: &[ItemId], out: &mut Vec<ItemId>)
+    ensures { out.new ≡ out.old ++ all.now }
+{
+    for it in all {
+        out.push(*it);
+    }
+}
+
+/// The batches in which [`unproved`] may find something. An item's definitions share a batch. If
+/// they didn't, the runtime would lack an import, and the link would fail.
+#[never_panics]
+pub(crate) fn holders(objects: &[Object], pool: &Pool) -> Object {
+    let mut batches = Vec::new();
+    for mut found in pool.map(objects, |object| holders_in(object)) {
+        batches.append(&mut found);
+    }
+    Object::from_batches(batches, Vec::new())
+}
+
+#[never_panics]
+pub(crate) fn holders_in(object: &Object) -> Vec<Batch> {
+    let mut found = Vec::new();
+    for batch in object.batches() {
+        if may_be_in(batch) {
+            found.push(batch.clone());
+        }
+    }
+    found
+}
+
+/// If not, [`unproved`] finds nothing in it.
+#[never_panics]
+pub(crate) fn may_be_in(batch: &Batch) -> bool {
+    for it in batch.definitions() {
+        if let Symbol::Static(id) = it.symbol()
+            && (is_marker(it, id) || points_to_slots(it))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[never_panics]
+fn points_to_slots(it: &Definition) -> bool {
+    for pointer in it.contents().pointers() {
+        if let Symbol::Shortcut(_) = pointer.target() {
+            return true;
+        }
+    }
+    false
+}
+
+#[never_panics]
+fn marked_copies(objects: &[Object]) -> Vec<ItemId> {
+    let mut ids = Vec::new();
+    'objects: for object in objects {
+        'batches: for batch in object.batches() {
+            'definitions: for it in batch.definitions() {
+                if let Symbol::Static(id) = it.symbol()
+                    && is_marker(it, id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+#[never_panics]
+fn is_marker(it: &Definition, id: ItemId) -> bool {
+    match it.contents().pointers().first() {
+        Some(pointer) => pointer.target() == Symbol::Recipe(id),
+        None => false,
+    }
+}
+
+#[never_panics]
+fn imports_for(ids: &[ItemId], objects: &[Object]) -> Vec<Declaration> {
+    let (mut wanted, mut imports) = (HashSet::new(), Vec::new());
+    if ids.is_empty() {
+        return imports;
+    }
+    'ids: for id in ids {
+        wanted.insert(id.to_bits());
+    }
+
+    'objects: for object in objects {
+        'batches: for batch in object.batches() {
+            'definitions: for it in batch.definitions() {
+                if is_wanted(it.symbol(), &wanted) {
+                    imports.push(it.declaration().clone());
+                }
+            }
+        }
+    }
+    imports
+}
+
+#[never_panics]
+fn is_wanted(symbol: Symbol, wanted: &HashSet<u64>) -> bool {
+    match symbol {
+        Symbol::Static(id) | Symbol::Recipe(id) | Symbol::Shortcut(id) => {
+            wanted.contains(&id.to_bits())
+        }
+        _ => false,
+    }
+}

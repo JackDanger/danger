@@ -1,0 +1,237 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The back end's instructions run under `Reaches`, with the rights that MIR has so far.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.o3_interface.specs.Boundary use HasOpened, IsAtEntry, entry_words
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.o3_interface.specs.Frame use
+    AreMapped, AvoidsSpills, CpuOf, Frame, GrantsFrame, GrantsSpills, IsSane, IsWithin, Scene,
+    Shows, caller_space, core, is_spill, processor_of, space, top
+from Rattle.o3_interface.specs.Held use Held, memory_of, rank, ◌≼◌
+from Rattle.o3_interface.specs.Lowered use
+    MirState, Soon, SpillsArePrivate, beside, held_at, may_read
+from Rattle.o3_interface.specs.Names use Place, in_register, in_xmm, on_stack, word_at
+from Rattle.wide_run.specs.Run use AreWords, Bytes, Fresh, LeavesRom
+from Rattle.x64_refinement.specs.Instructions use Rsp
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_private
+from RattleFunction.Operations use is_writable
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleFunction.Simulation use Reaches, State
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any, is_some
+from RattleLemmas.Memory use Permission, can_read, can_write, readable, unmapped, writable
+from RattleLemmas.Tests use Passes
+use RattleMachine.History
+from RattleMemory.Memory use Block, Memory
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Validity
+
+pub is_sane : {setting : Setting} {memory : Memory} {bytes : Bytes}
+    → IsWellFormed setting memory bytes
+    → IsSane setting bytes
+is_sane it = record {
+  has_bytes = it.has_bytes;
+  has_image = it.has_image;
+  image_is_apart = λ address found.
+      let apart = it.image_is_apart address (grind_qf only found) in
+      (grind_qf only apart, omega only (it.is_mapped address (grind_qf only found)).1);
+  stack_is_mapped = λ address inside. it.is_mapped address (grind_qf only inside);
+}
+
+holds_true : (b : Bool) → Passes b → b ≡ true
+holds_true true _ = refl
+holds_true false never = absurd never
+
+same_as_image : (found : Option ℕ) (old new : ℕ)
+    → is_some found ≡ true
+    → ((n : ℕ) → found ≡ some n → old ≡ n)
+    → ((n : ℕ) → found ≡ some n → new ≡ n)
+    → new ≡ old
+same_as_image none _ _ never _ _ = absurd (false≢true never)
+same_as_image (some n) _ _ _ first second = second n refl ∙ sym (first n refl)
+
+pub leaves_rom :
+    {scene : Scene} (frame : Frame scene) (held : Held) (bytes new : Bytes) (cpu : CpuOf scene)
+    → Shows frame bytes cpu
+    → IsSane scene.host.setting cpu.bytes
+    → IsSane scene.host.setting new
+    → LeavesRom (memory_of (space frame) held bytes) new
+leaves_rom {scene} frame _ bytes new cpu shows before after address is_rom =
+    let found = holds_true _ is_rom in
+    let apart = (before.image_is_apart address found).0 in
+    same_as_image (scene.host.setting.image.bytes address) (cpu.bytes address) (new address) found
+      (before.has_image address) (after.has_image address)
+    ∙ shows address (grind_qf only apart)
+
+-- ## Rights
+
+written_is_touched : (touched : List History.Access) (address : ℕ)
+    → any (λ (it : History.Access). it.writes && in_range it.location.addresses address) touched
+      ≡ true
+    → any (λ (it : History.Access). in_range it.location.addresses address) touched ≡ true
+written_is_touched [] _ never = never
+written_is_touched (first ∷ rest) address found =
+    by_test (in_range first.location.addresses address) (λ here. grind_qf only here)
+      λ not_here.
+        let later = written_is_touched rest address (grind_qf only (found, not_here)) in
+        grind_qf only later
+
+permission_is_granted : (is_ok is_rom is_out may_write may_read : Bool)
+    → (is_rom ≡ true → may_read ≡ true)
+    → (may_write ≡ true → may_read ≡ true)
+    → let held = cond is_out unmapped (cond may_write writable (cond may_read readable unmapped)) in
+      let permission = cond is_ok (cond is_rom readable held) unmapped in
+      (can_read permission ≡ true → may_read ≡ true)
+      × (can_write permission ≡ true → may_write ≡ true)
+permission_is_granted false _ _ _ _ _ _ =
+    (λ never. absurd (false≢true never), λ never. absurd (false≢true never))
+permission_is_granted true true _ _ _ rom _ = (λ _. rom refl, λ never. absurd (false≢true never))
+permission_is_granted true false true _ _ _ _ =
+    (λ never. absurd (false≢true never), λ never. absurd (false≢true never))
+permission_is_granted true false false true _ _ written = (λ _. written refl, λ _. refl)
+permission_is_granted true false false false true _ _ = (λ _. refl, λ never. never)
+permission_is_granted true false false false false _ _ = (λ never. never, λ never. never)
+
+mod _ {scene : Scene} (frame : Frame scene) (now : MirState) where
+  abbrev pub may_write : (address : ℕ) → Bool
+  may_write = is_writable scene.host.setting now.memory now.touched
+
+  writable_is_readable :
+      (address : ℕ) → may_write address ≡ true → may_read scene now address ≡ true
+  writable_is_readable address can =
+      by_test (is_private scene.host.setting now.memory address) (λ own. grind_qf only own)
+        λ shared.
+          let touched = written_is_touched now.touched address (grind_qf only (can, shared)) in
+          grind_qf only (can, shared, touched)
+
+  pub is_within : IsWithin frame (held_at frame now) (may_read scene now) may_write
+  is_within address =
+      permission_is_granted _ _ _ _ _ (λ found. grind_qf only found) (writable_is_readable address)
+
+  pub avoids_spills : AvoidsSpills frame (held_at frame now)
+  avoids_spills address spill = rw spill refl
+
+  pub is_bounded : (address : ℕ) → 2 ^ 64 ≤ address → held_at frame now address ≡ unmapped
+  is_bounded address high =
+      let is_out : is_spill frame address || leb (2 ^ 64) address ≡ true = grind_qf only high in
+      rw is_out refl
+
+  private_is_granted : (address : ℕ)
+      → is_private scene.host.setting now.memory address ≡ true
+      → may_read scene now address && may_write address ≡ true
+  private_is_granted address own = grind_qf only own
+
+  pub grants_spills :
+      SpillsArePrivate frame now.memory → GrantsSpills frame (may_read scene now) may_write
+  grants_spills own address spill = private_is_granted address (own address spill)
+
+  abbrev pub FrameIsFree : Type 0
+  FrameIsFree =
+      (address : ℕ)
+      → in_range scene.host.setting.stack address && ltb address (top frame) ≡ true
+      → is_private scene.host.setting now.memory address ≡ true
+
+  pub grants_frame : FrameIsFree → GrantsFrame frame (may_read scene now) may_write
+  grants_frame own address inside = private_is_granted address (own address inside)
+
+  pub free_spills : FrameIsFree → SpillsArePrivate frame now.memory
+  free_spills own address spill = own address (grind_qf only spill)
+
+  pub are_mapped : {bytes : Bytes}
+      → IsWellFormed scene.host.setting now.memory bytes
+      → AreMapped (may_read scene now) may_write
+  are_mapped it address granted =
+      let is_fixed = λ (block : Block). has_byte address block && not block.writable in
+      by_test (any is_fixed now.memory)
+        (λ found.
+          let (id, block, is_at, has) = any_found is_fixed now.memory found in
+          let has_it = any_at (has_byte address) now.memory id block is_at (grind_qf only has) in
+          it.is_mapped address (grind_qf only has_it))
+        λ none_fixed. it.is_mapped address (grind_qf only (granted, none_fixed))
+
+  -- ## Instructions
+
+  mod _ {Then : ℕ → CpuOf scene → Type 0} {Goal : State (processor_of scene) → Type 0} (first : ℕ)
+      (rest : (made : ℕ) (later : CpuOf scene) (count : ℕ)
+        → count ≡ first + made
+        → Then made later
+        → Soon scene Goal (beside scene now later count)) where
+    runs_from : {made : ℕ} {cpu : CpuOf scene}
+        → Runs scene (may_read scene now) may_write Then made cpu
+        → (count : ℕ) → count ≡ first + made
+        → Soon scene Goal (beside scene now cpu count)
+    runs_from {made} {cpu} (Runs.arrives then) count same = rest made cpu count same then
+    runs_from (Runs.assumes next) count same =
+        Reaches.assumes λ valid. runs_from (next (is_sane valid.0) (are_mapped valid.0)) count same
+    runs_from (Runs.executes may_run next) count same =
+        Reaches.by_instruction may_run
+          λ later step. runs_from (next later step) (suc count) (omega only same)
+
+    pub runs_reach : {cpu : CpuOf scene}
+        → Runs scene (may_read scene now) may_write Then 0 cpu
+        → Soon scene Goal (beside scene now cpu first)
+    runs_reach runs = runs_from runs first (omega only)
+
+-- ## The entry
+
+at_least_writable : (permission : Permission) → 2 ≤ rank permission → permission ≡ writable
+at_least_writable writable _ = refl
+at_least_writable _ never = absurd (omega never)
+
+mod _ {scene : Scene} (frame : Frame scene) where
+  word_is_small : (cpu : CpuOf scene) (place : Place) → word_at (core scene cpu) place < 2 ^ 64
+  word_is_small cpu (in_register r) = scene.host.follows.are_words cpu.registers r
+  word_is_small cpu (in_xmm x) = scene.host.follows.are_halves cpu.registers x
+  word_is_small cpu (on_stack index) =
+      omega only (load-lt 8 ((core scene cpu).register Rsp + 8 + 8 * index) cpu.bytes)
+
+  pub words_are_small :
+      (cpu : CpuOf scene) (places : List Place) → AreWords (map (word_at (core scene cpu)) places)
+  words_are_small _ [] _ = omega
+  words_are_small cpu (place ∷ _) zero = word_is_small cpu place
+  words_are_small cpu (_ ∷ rest) (suc i) =
+      let later = words_are_small cpu rest i in grind_qf only later
+
+  pub entry_are_words : AreWords (entry_words frame)
+  entry_are_words = words_are_small frame.start scene.names.parameters
+
+  pub area_is_fresh : (now : MirState) (cpu : CpuOf scene) (more : Held)
+      → IsAtEntry frame
+      → HasOpened frame cpu
+      → FrameIsFree frame now
+      → IsSane scene.host.setting cpu.bytes
+      → held_at frame now ≼ more
+      → Fresh (memory_of (caller_space frame) more cpu.bytes) frame.base scene.area cpu.bytes
+  area_is_fresh now cpu more at_entry opened is_free sane grows =
+      let inside = opened.is_placed.is_inside in
+      let on_stack = at_entry.is_on_stack in
+      let first = sane.stack_is_mapped frame.base (grind_qf only (inside, on_stack)) in
+      let last =
+        sane.stack_is_mapped (frame.base + scene.area) (grind_qf only (inside, on_stack)) in
+      record {
+        aligned = opened.is_placed.is_aligned;
+        above = omega only first;
+        below = omega only last;
+        free = λ address in_area. let found = holds_true _ in_area in grind_qf only found;
+        apart = λ _ _ _. refl;
+        mine = λ address in_area.
+            let found = holds_true _ in_area in
+            let own = is_free address (grind_qf only (found, inside, on_stack)) in
+            let is_in : is_spill frame address || leb (2 ^ 64) address ≡ false =
+              grind_qf only (found, last) in
+            let can : may_write frame now address ≡ true = grind_qf only own in
+            let is_held : held_at frame now address ≡ writable = rw (is_in, can) refl in
+            at_least_writable (more address)
+              (subst (λ it. rank it ≤ rank (more address)) is_held (grows address));
+        same = λ _ _. refl;
+        bytes = sane.has_bytes;
+      }

@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Integers in pairs of registers, and what the code for an operator may change.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Placement
+from Rattle.assembler.specs.Lemmas.Running use set_register-same, set_register-twice
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, register_number, set_flags, set_register, signed_shr, unknown_flags
+from Rattle.x64_refinement.specs.Instructions use
+    R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rdx, Register, Rsp
+from Rattle.x64_refinement.specs.Internal.Number.Integer use SignOf
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, Shared, assuming, at_core, frame_base, go, the_context
+from Rattle.x64_refinement.specs.Lemmas.Changes use with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use fill, long, word
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use IntTy, Operand, i128, u128
+from RattleLanguage.Value use Provenance, Value, fits, int
+from RattleMachine.Thread use Computation
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub by_choice : {Claim : Type 0} (b : Bool) (first second : Fragment) (at : Placement) (from to : ℕ)
+    → cond b first second at from to
+    → (b ≡ true → first at from to → Claim)
+    → (b ≡ false → second at from to → Claim)
+    → Claim
+by_choice true _ _ _ _ _ code if_first _ = if_first refl code
+by_choice false _ _ _ _ _ code _ if_second = if_second refl code
+
+abbrev pub is_among : Register → List Register → Bool
+is_among _ [] = false
+is_among r (first ∷ rest) = eqb (register_number r) (register_number first) || is_among r rest
+
+-- No function keeps anything here between statements.
+abbrev pub IsSpare : Register → Type 0
+IsSpare r = is_among r [ Rsp, Rbp, Rbx, R12, R13, R14, R15 ] ≡ false
+
+pub keeps_spare :
+    (r : Register) → IsSpare r → (n : ℕ) (s : Core) → kept (set_register r n s) ≡ kept s
+keeps_spare Rsp is_spare _ _ = absurd (cc only is_spare)
+keeps_spare Rbp is_spare _ _ = absurd (cc only is_spare)
+keeps_spare Rbx is_spare _ _ = absurd (cc only is_spare)
+keeps_spare R12 is_spare _ _ = absurd (cc only is_spare)
+keeps_spare R13 is_spare _ _ = absurd (cc only is_spare)
+keeps_spare R14 is_spare _ _ = absurd (cc only is_spare)
+keeps_spare R15 is_spare _ _ = absurd (cc only is_spare)
+keeps_spare _ _ _ _ = refl
+
+-- Of the registers only these differ, and memory is the same.
+pub record Changes (written : List Register) (s t : Core) : Type 0 where
+  pub keeps : kept t ≡ kept s
+  pub others : (r : Register) → is_among r written ≡ false → t.register r ≡ s.register r
+
+-- The same, but the frame's temporaries below `depth` may differ too.
+pub record Spills {linked : Linked} (this : Activation linked) (depth : ℕ) (written : List Register)
+    (s t : Core) : Type 0 where
+  pub keeps : kept t ≡ record (kept s) { bytes = t.bytes }
+  pub others : (r : Register) → is_among r written ≡ false → t.register r ≡ s.register r
+  pub bytes : (a : ℕ)
+      → (t.bytes a ≡ s.bytes a)
+        ⊎ ((frame_base this ≤ a + this.plan.greatest_depth) × (a + depth < frame_base this))
+
+pub still_ready :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {depth : ℕ} {written : List Register} {s t : Core}
+    → IsWellFormed this.host.setting shared.memory s.bytes
+    → scope.depth ≤ depth
+    → Spills this depth written s t
+    → Ready scope scope.bottom locals shared (kept s)
+    → Ready scope scope.bottom locals shared (kept t)
+still_ready {scope} {locals} {shared} {t} well_formed is_deep spills ready =
+    subst⁻¹ (Ready scope scope.bottom locals shared) spills.keeps (record {
+      frame = with_scratch ready.frame well_formed t.bytes λ a. elim (spills.bytes a) [
+        | inl same ↦ inl same
+        | inr inside ↦ inr (inr (omega only (inside, is_deep)))
+      ];
+      has_rsp = ready.has_rsp;
+      has_rbp = ready.has_rbp;
+      keeps_others = ready.keeps_others;
+    })
+
+abbrev pub HasWords : (low high : ℕ) → ℤ → Type 0
+HasWords low high n = (low ≡ word n 0) × (high ≡ word n 1)
+
+-- A 128-bit integer takes both words, and any other scalar the first.
+abbrev pub InPair : (Public : Provenance → Type 0) (low high : ℕ) → Value → Type 0
+InPair _ low high (int u128 n) = (fits u128 n ≡ true) × HasWords low high n
+InPair _ low high (int i128 n) = (fits i128 n ≡ true) × HasWords low high n
+InPair Public low _ value = Represents Public low value
+
+-- A shift's amount may have 128 bits.
+abbrev pub IsLowWord : (Public : Provenance → Type 0) (low : ℕ) → Value → Type 0
+IsLowWord _ low (int ty n) = (fits ty n ≡ true) × (low ≡ word n 0)
+IsLowWord Public low value = Represents Public low value
+
+pub long_in_pair : (Public : Provenance → Type 0) (low high : ℕ) (signed : Bool) (n : ℤ)
+    → fits (long signed) n ≡ true
+    → HasWords low high n
+    → InPair Public low high (int (long signed) n)
+long_in_pair _ _ _ true _ does_fit has_words = (does_fit, has_words)
+long_in_pair _ _ _ false _ does_fit has_words = (does_fit, has_words)
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) (locals : Locals)
+    (h : Heap) where
+  -- The goal is reached from any core that has this value in `rdx:rax`.
+  abbrev pub WithPair : Aim this → Computation → (to : ℕ) → Value → Type 0
+  WithPair aim tree to value =
+      (t : Core)
+      → Ready scope scope.bottom locals h.shared (kept t)
+      → InPair (PublicIn this h.shared) (t.register Rax) (t.register Rdx) value
+      → At aim tree h to t
+
+  -- The first operand is in `rdx:rax`.
+  pub record HasOperand (s : Core) (signed : Bool) (source : Operand) (a : ℤ) : Type 0 where
+    pub ready : Ready scope scope.bottom locals h.shared (kept s)
+    pub is_read : Expressions.read (the_context this) locals source ≡ some (int (long signed) a)
+    pub does_fit : fits (long signed) a ≡ true
+    pub has_words : HasWords (s.register Rax) (s.register Rdx) a
+
+  -- The second is in `r9:r8`.
+  pub record HasOperands (s : Core) (signed : Bool) (left right : Operand) (a : ℤ) (other : IntTy)
+      (b : ℤ) : Type 0 where
+    pub first : HasOperand s signed left a
+    pub is_read : Expressions.read (the_context this) locals right ≡ some (int other b)
+    pub does_fit : fits other b ≡ true
+    pub has_words : HasWords (s.register R8) (s.register R9) b
+
+sign_word : (n : ℕ) → n < 18446744073709551616 → signed_shr n 63 ≡ fill true n
+unfolding signed_shr
+sign_word n is_word = grind_qf only is_word
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  pub run_sign_of : (target source : Register) (signed : Bool)
+      → SignOf target source signed at from to
+      → ((flags : Flags)
+          → At aim tree h to
+              (set_flags flags (set_register target (fill signed (s.register source)) s)))
+      → At aim tree h from s
+  run_sign_of _ _ false code rest = go code tt tt refl (rest s.flags)
+  run_sign_of target source true code rest = assuming λ _ words.
+      let sign = signed_shr (s.register source) 63 in
+      go code.first tt tt refl (
+        go code.rest tt tt refl (
+          at_core
+            (ap (set_flags unknown_flags) (
+              ap (λ n. set_register target n s) (sym (sign_word _ (words.register source)))
+              ∙ sym (set_register-twice target (s.register source) sign s)
+              ∙ ap
+                  (λ n.
+                    set_register target (signed_shr n 63)
+                      (set_register target (s.register source) s))
+                  (sym (set_register-same target (s.register source) s))))
+            (rest unknown_flags)))

@@ -1,0 +1,380 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the slots that the pass asks for to the fragments that read them.
+
+from Prim use omega, rw
+from Prim.Native.Char use code
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Appends, Draft, Fragment, Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Appends use given, weaken
+from Rattle.assembler.types use instruction-Address as Address, instruction-Register as Register
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mir.specs.Items use function_of, generics_of, written_function_of
+from Rattle.mir.specs.Meaning use generic_arg_of, ty_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.types use ty-Ty as Written-Ty
+from Rattle.recipes.specs.Slots use
+    Asks, AsksWith, Grows, as_known, asked, counts_up, is_function, is_plain, needs_for, offset_of,
+    required, slot_count
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.x64_backend.specs.Emits use Agrees, Emits, EmitsUsing, HasRoom, ReadsSlot
+from Rattle.x64_backend.specs.Frames.Tables use
+    Each, HasSlots, IsInScope, IsListed, IsLocalType, IsRequired, IsRequiredIfOpen, Joins,
+    LoadMethod, StartUnlessReady, StartsAs, Suit, has_generic, is_generic
+from Rattle.x64_backend.specs.Labels use Holds
+from Rattle.x64_backend.specs.Lemmas.Frames use enter_keeps_header
+from Rattle.x64_backend.specs.Lemmas.Inner use starts
+from Rattle.x64_backend.specs.Thunks use HoldsTerm, typed
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_backend.types use scopes-table-ScopeTables as ScopeTables
+from Rattle.x64_refinement.specs.Instructions use Mem, Mov, R10, Rax, Reg
+from Rattle.x64_refinement.specs.Internal.Codegen use InSlot, LoadSlot, home_in
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, above, below, tables_home
+from Rattle.x64_refinement.specs.Internal.Generic use
+    LoadSite, NameOwnTable, StartWith, SuitsNeeds, is_flat, term_count
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from RattleIntegers.Integer use ℤ
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use generic, known, local_types
+from RattleLists.Cases use either_true
+from RattleTables.Requests use
+    Home, Request, callee_request, in_argument, in_slot, method_request, term_request
+from RattleTables.Table use IsIn, function_item
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use cond, false, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Steps
+
+mod _ {old new : Codegen} where
+  pub emits_as : {Strong Weak : Plan → Fragment}
+      → Emits old new Strong
+      → ((plan : Plan)
+          → Agrees plan old
+          → HasRoom plan old
+          → (at : Placement) (from to : ℕ) → Strong plan at from to
+          → Weak plan at from to)
+      → Emits old new Weak
+  emits_as step implies = (step.0,
+      λ plan agrees. ((step.1 plan agrees).0,
+        λ has_room.
+          let (had_room, code) = (step.1 plan agrees).1 has_room in
+          (had_room, weaken code (implies plan agrees had_room))))
+
+pub uses_as : (old new : Codegen) {Strong Weak : Plan → Fragment}
+    → EmitsUsing old new Strong
+    → ((plan : Plan) (at : Placement) (from to : ℕ) → Strong plan at from to → Weak plan at from to)
+    → EmitsUsing old new Weak
+uses_as _ _ step implies = (step.0,
+    λ plan agrees. ((step.1 plan agrees).0,
+      λ has_room.
+        let (had_room, code) = (step.1 plan agrees).1 has_room in
+        (had_room, weaken code (implies plan))))
+
+-- ## Slots
+
+pub own_slots : (plan : Plan) (id : ℕ) (all : Slots) {own : Slots} {scoped : ScopeTables}
+    → Joins own scoped all
+    → plan.nest.item ≡ function_item id
+    → (plan.needs ≡ needs_for plan.f.generics all) × (plan.is_plain ≡ is_plain all)
+    → (is_plain all ≡ true → plan.f.generics.parameter_count ≡ 0)
+    → Each (IsListed plan.nest.scopes id) all.scopes
+    → HasSlots plan id own scoped
+own_slots plan id all {own} joins is_item (has_needs, has_order) if_plain are_listed =
+    let same_order : is_plain all ≡ is_plain own = ap counts_up joins.same in
+    record {
+      has_asked = rw (has_needs, joins.same) λ _ is_in. is_in;
+      has_required = rw (has_needs, joins.same);
+      has_order = has_order ∙ same_order;
+      has_item = rw joins.is_whole is_item;
+      if_scope = λ is_scope.
+          let never : true ≡ false = ap is_function (sym joins.is_whole) ∙ is_scope in
+          absurd (cc only never);
+      if_plain = λ holds. (has_order ∙ same_order ∙ holds, if_plain (same_order ∙ holds),
+          λ i. (has_needs i).generics);
+      has_scopes = joins.lists plan.nest.scopes id are_listed;
+    }
+
+had_slots : {plan : Plan} {id : ℕ} {old new : Slots} {scoped : ScopeTables}
+    → Grows old new × (required new ≡ required old)
+    → HasSlots plan id new scoped
+    → HasSlots plan id old scoped
+had_slots {old = old} {new = new} (grows, same_terms) later =
+    let same_order : is_plain new ≡ is_plain old = rw (grows.same.0, grows.same.3) in
+    record {
+      has_asked = λ it is_in. later.has_asked it (grows.asked it is_in);
+      has_required = sym same_terms ∙ later.has_required;
+      has_order = later.has_order ∙ same_order;
+      has_item = rw (← grows.same.0) later.has_item;
+      if_scope = rw (← grows.same.0, ← grows.same.1, ← grows.same.2) later.if_scope;
+      if_plain = λ holds. later.if_plain (same_order ∙ holds);
+      has_scopes = later.has_scopes;
+    }
+
+is_home : (plan : Plan) (base : Register) (place : Home)
+    → home_in plan base place ≡ record { base = base; offset = offset_of plan.is_plain place }
+is_home _ _ (in_argument _) = refl
+is_home plan base (in_slot index) =
+    let is_next : 16 + 8 * index ≡ suc (15 + 8 * index) = omega only in
+    elim plan.is_plain
+      as (λ up.
+        cond up (above base (8 * index)) (below base (16 + 8 * index))
+        ≡ record { base = base; offset = offset_of up (in_slot index) }) [
+          | true ↦ refl
+          | false ↦ ap (below base) is_next
+        ]
+
+is_asked_at : (plan : Plan) (slots : Slots) (base : Register) (request : Request) (offset : ℤ)
+    → plan.is_plain ≡ is_plain slots
+    → (it : Asks slots request offset)
+    → home_in plan base it.0 ≡ record { base = base; offset = offset }
+is_asked_at plan _ base _ _ has_order it =
+    is_home plan base it.0
+    ∙ ap {B = Address} (λ offset. record { base = base; offset = offset })
+        (ap (λ up. offset_of up it.0) has_order ∙ sym it.2)
+
+mod _ (old new : Codegen) {slots : Slots}
+    (grows : Grows old.table.slots slots × (required slots ≡ required old.table.slots))
+    (base : Register) where
+  pub in_slot_of : (request : Request) (offset : ℤ) (Then : Address → Fragment)
+      → Asks slots request offset
+      → ReadsSlot (record old { table.slots = slots }) new base offset Then
+      → Emits old new λ plan. InSlot plan base request Then
+  in_slot_of request offset Then asks (same, code, settles) =
+      subst⁻¹ (λ last. Emits old last λ plan. InSlot plan base request Then) same ((settles, refl),
+          λ plan _. (refl,
+            λ has_room. ((has_room.0,
+                record {
+                  is_kept = λ _. has_room.1.is_kept refl;
+                  slots = had_slots grows has_room.1.slots;
+                }),
+              weaken code λ at from to it. record {
+                word = asks.0;
+                is_asked = has_room.1.slots.has_asked _ asks.1;
+                has_table = has_room.1.is_kept refl;
+                code =
+                    subst⁻¹ (λ word. (Is (Mov base (Mem tables_home)) ▹ Then word) at from to)
+                      (is_asked_at plan slots base request offset has_room.1.slots.has_order asks)
+                      it;
+              })))
+
+  abbrev pub Loads : (offset : ℤ) → Type 0
+  Loads offset =
+      ReadsSlot (record old { table.slots = slots }) new base offset
+        λ word. Is (Mov base (Mem word))
+
+  pub loads_slot : (request : Request) (offset : ℤ)
+      → Asks slots request offset
+      → Loads offset
+      → Emits old new λ plan. LoadSlot plan base request
+  loads_slot request offset = in_slot_of request offset λ word. Is (Mov base (Mem word))
+
+are_known : (terms : List ℕ) → map generic_arg_of (as_known terms) ≡ map known terms
+are_known [] = refl
+are_known (term ∷ rest) = ap (λ later. known term ∷ later) (are_known rest)
+
+are_in_scope : (plan : Plan) (terms : List ℕ)
+    → Each (IsInScope plan) (map known terms)
+    → (it : ℕ) → IsIn it terms
+    → it < term_count plan
+are_in_scope _ [] _ _ never = absurd never
+are_in_scope _ (_ ∷ _) each _ (inl same) = omega only (same, each.0)
+are_in_scope plan (_ ∷ rest) each it (inr is_in) = are_in_scope plan rest each.1 it is_in
+
+mod _ (old new : Codegen) {slots : Slots}
+    (grows : Grows old.table.slots slots × (required slots ≡ required old.table.slots))
+    (arguments : _) (offset : ℤ) where
+  pub loads_site : (to : Register) (id : ℕ)
+      → AsksWith slots arguments (callee_request id) offset
+      → Loads old new grows to offset
+      → Emits old new λ plan. LoadSite plan to id (map generic_arg_of arguments)
+  loads_site to id (terms, same, asks) loads =
+      emits_as {old = old} {new = new}
+        (loads_slot old new grows to (callee_request id terms) offset asks loads)
+        λ _ _ _ _ _ _ code. record {
+          terms = terms;
+          are_known = ap (map generic_arg_of) same ∙ are_known terms;
+          code = code;
+        }
+
+  pub loads_method : (witness index : ℕ)
+      → ((plan : Plan) → Agrees plan old → Each (IsInScope plan) (map generic_arg_of arguments))
+      → AsksWith slots arguments (method_request witness index) offset
+      → Loads old new grows Rax offset
+      → Emits old new λ plan. LoadMethod plan witness index (map generic_arg_of arguments)
+  loads_method witness index each (terms, same, asks) loads =
+      let is_list = ap (map generic_arg_of) same ∙ are_known terms in
+      emits_as {old = old} {new = new}
+        (loads_slot old new grows Rax (method_request witness index terms) offset asks loads)
+        λ plan agrees _ _ _ _ code. record {
+          terms = terms;
+          are_known = is_list;
+          code = record {
+            fact =
+                are_in_scope plan terms (subst (Each (IsInScope plan)) is_list (each plan agrees));
+            code = code;
+          };
+        }
+
+-- ## Starting
+
+pub names_descriptor :
+    (plan : Plan) (count id : ℕ) → count ≢ 0 → NameOwnTable plan count id ≡ NameOwnTable plan 1 id
+names_descriptor _ zero _ has_some = absurd (has_some refl)
+names_descriptor _ (suc _) _ _ = refl
+
+mod _ (plan : Plan) (slots : Slots) (id : ℕ) {old new : Draft} (starts : StartsAs plan slots) where
+  pub starts_with :
+      ltb 0 (slot_count slots) ≡ true
+      → Appends old new (
+          NameOwnTable plan plan.f.generics.parameter_count id
+          ▹ StartUnlessReady
+              (record { base = Rax; offset = offset_of (is_plain slots) (in_slot 0) })
+              id)
+      → Appends old new (StartWith plan plan.needs.slot_count id)
+  starts_with has_steps code =
+      let is_some : plan.needs.slot_count ≡ suc (plan.needs.slot_count - 1) =
+        grind_qf only (starts.2 ∙ has_steps) in
+      subst⁻¹ (λ count. Appends old new (StartWith plan count id)) is_some
+        (subst⁻¹
+          (λ ready.
+            Appends old new
+              (NameOwnTable plan plan.f.generics.parameter_count id ▹ StartUnlessReady ready id))
+          (is_home plan Rax (in_slot 0)
+            ∙ ap {B = Address} (λ up. record { base = Rax; offset = offset_of up (in_slot 0) })
+                starts.1)
+          code)
+
+  pub starts_none :
+      ltb 0 (slot_count slots) ≡ false
+      → 0 < plan.f.generics.parameter_count
+      → Appends old new (Is (Mov Rax (Reg R10)))
+      → Appends old new (StartWith plan plan.needs.slot_count id)
+  starts_none no_steps has_parameters code =
+      let is_zero : plan.needs.slot_count ≡ 0 = grind_qf only (starts.2 ∙ no_steps) in
+      subst⁻¹ (λ count. Appends old new (StartWith plan count id)) is_zero
+        (given has_parameters code)
+
+mod _ (function : Function) (slots : Slots) (term : ℕ) where
+  pub finds_argument :
+      term < function.generics.parameter_count
+      → HoldsTerm function slots term (above Rax (24 + 8 * term))
+  finds_argument is_parameter = record {
+    finds = λ _ _ _ _ _ code. record {
+      word = in_argument term;
+      is_argument = λ _. refl;
+      is_asked = λ is_not. absurd (omega only (is_parameter, is_not));
+      code = code;
+    };
+  }
+
+  pub finds_asked : (offset : ℤ)
+      → function.generics.parameter_count ≤ term
+      → Asks slots (term_request term) offset
+      → HoldsTerm function slots term (record { base = Rax; offset = offset })
+  finds_asked offset is_not asks = record {
+    finds = λ plan starts at from to code. record {
+      word = asks.0;
+      is_argument = λ is_parameter. absurd (omega only (is_parameter, is_not));
+      is_asked = λ _. starts.0 _ asks.1;
+      code =
+          subst⁻¹ (λ word. Is (Mov Rax (Mem word)) at from to)
+            (is_asked_at (typed plan function) slots Rax (term_request term) offset starts.1 asks)
+            code;
+    };
+  }
+
+-- ## What a function needs
+
+each_in : {A : Type 0} (Holds : A → Type 0) (list : List A) (a : A)
+    → Each Holds list
+    → IsIn a list
+    → Holds a
+each_in _ [] _ _ never = absurd never
+each_in Holds (_ ∷ _) _ each (inl same) = subst⁻¹ Holds same each.0
+each_in Holds (_ ∷ rest) a each (inr is_in) = each_in Holds rest a each.1 is_in
+
+pub each_of_both : {A : Type 0} (Holds : A → Type 0) (front back : List A)
+    → Each Holds front
+    → Each Holds back
+    → Each Holds (front ++ back)
+each_of_both _ [] _ _ later = later
+each_of_both Holds (_ ∷ rest) back each later = (each.0, each_of_both Holds rest back each.1 later)
+
+is_flat-ty_of : (ty : Written-Ty) → is_flat (ty_of ty) ≡ true
+is_flat-ty_of (Written-Ty.Term _) = refl
+is_flat-ty_of _ = refl
+
+are_flat : (types : List Written-Ty) → Each (λ ty. is_flat ty ≡ true) (map ty_of types)
+are_flat [] = tt
+are_flat (ty ∷ rest) = (is_flat-ty_of ty, are_flat rest)
+
+has_generic-append : (term : ℕ) (front back : List Mir.Ty)
+    → has_generic term (front ++ back) ≡ has_generic term front || has_generic term back
+has_generic-append _ [] _ = refl
+has_generic-append term (_ ∷ rest) back = grind_qf only (has_generic-append term rest back)
+
+is_that_term : (term : ℕ) (ty : Mir.Ty) → is_generic term ty ≡ true → generic term ≡ ty
+is_that_term _ (generic _) holds = ap generic (grind_qf only holds)
+is_that_term _ _ never = absurd (cc only never)
+
+is_listed :
+    (term : ℕ) (types : List Mir.Ty) → has_generic term types ≡ true → IsIn (generic term) types
+is_listed _ [] never = absurd (cc only never)
+is_listed term (ty ∷ rest) holds =
+    elim (either_true (is_generic term ty) (has_generic term rest) holds) [
+      | inl is_first ↦ inl (is_that_term term ty is_first)
+      | inr is_later ↦ inr (is_listed term rest is_later)
+    ]
+
+pub suits_needs : (plan : Plan) (function : Function) (layouts : Layouts) (slots : Slots)
+    → Suit function layouts slots
+    → plan.f ≡ function_of function
+    → plan.shapes ≡ shapes_of layouts
+    → plan.needs ≡ needs_for (generics_of function.generics) slots
+    → plan.is_plain ≡ is_plain slots
+    → SuitsNeeds plan
+suits_needs plan function layouts slots
+      (has_order, has_values, returned, parameters, variables, only_locals) is_function is_shaped
+      has_needs is_ordered =
+    let written = written_function_of function in
+    let is_written = is_function ∙ enter_keeps_header function.entry written in
+    let locals = local_types written in
+    let count = function.generics.parameter_count in
+    subst⁻¹ SuitsNeeds
+      (λ i. record plan {
+        f = is_written i;
+        shapes = is_shaped i;
+        needs = has_needs i;
+        is_plain = is_ordered i;
+      })
+      (record {
+        is_plain = has_order;
+        same_generics = refl;
+        checks_terms =
+            (elim (eqb count 0)
+                as (λ it.
+                  eqb count 0 ≡ it
+                  → (cond it (length written.generics.terms) 0 ≤ count)
+                    ⊎ ((shapes_of layouts).terms_have_values ≡ true)) [
+                      | true ↦ λ is_zero. inr (has_values (grind_qf only is_zero))
+                      | false ↦ λ _. inl (omega only)
+                    ])
+              refl;
+        requires_open = λ ty _ is_in is_open. subst (IsRequired slots) is_open (
+            each_in (IsRequiredIfOpen (shapes_of layouts) slots) (written.result ∷ locals) ty
+              (returned, each_of_both _ written.parameters written.variables parameters variables)
+              is_in);
+        are_flat = λ ty.
+            each_in (λ it. is_flat it ≡ true) (written.result ∷ locals) ty
+              (is_flat-ty_of function.result,
+                each_of_both _ written.parameters written.variables (are_flat function.parameters)
+                  (are_flat function.variables));
+        only_locals = λ term is_in. is_listed term (written.result ∷ locals) (
+            grind_qf only (each_in (IsLocalType function) (required slots) term only_locals is_in,
+              has_generic-append term written.parameters written.variables));
+      })

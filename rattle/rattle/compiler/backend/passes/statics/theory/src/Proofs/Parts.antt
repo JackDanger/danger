@@ -1,0 +1,400 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A place that leads into a static finds the part of its first value that the constant names.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from RattleDenotation.Context use Action, Context, as_pointer, concrete
+from RattleDenotation.Expressions use Locals, offset_by, read, scalar_value, with_field, with_place
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, from_offset
+from RattleLanguage.Layout use Layout, if_small, is_vector, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, decode_aggregate, decode_fields, read_variant
+from RattleLanguage.Options use bind, only_if, repeat, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Constant, Constants, Local, Operand, Place, StaticId, Ty, field_of, next_constant, no_constants
+from RattleLanguage.Types use Concrete, Declarations, array_of, instance_of, simd_of, variants_of
+from RattleLanguage.Value use
+    Pointer, Value, Values, aggregate, from_values, next_value, ptr, to_values
+from RattleMachine.Statics use Placement, value_of_constant, values_of_constants
+from RattleMirOptimizer.Constants use is_plain
+from RattleMirOptimizer.Proofs.Promote.Layouts use
+    LaysOut, Pairwise, elements_laid, keeps_layouts, layout_is_local, layout_of_part, next_pair,
+    no_pairs, opened, opened_array
+from RattleStaticReads.Folded use
+    AreScalars, Reaches, all_of_it, constant_at, its_element, its_field, next_scalar, no_scalar
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+paired : {A B : Type 0} {R : A → B → Type 0} {left : List A} {right : List B}
+    → Pairwise R left right
+    → (i : ℕ) (a : A) (b : B) → get_elem? left i ≡ some a
+    → get_elem? right i ≡ some b
+    → R a b
+paired no_pairs _ a _ never _ = absurd (none-ne-some a never)
+paired {R} (next_pair {a = x} {b = y} first _) zero a b p q =
+    subst (R a) (some-injective y b q) (subst (λ it. R it y) (some-injective x a p) first)
+paired (next_pair _ rest) (suc i) a b p q = paired rest i a b p q
+
+first_decoded : (first : Field) (rest : List Field) (bytes : Bytes) (values : Values)
+    → decode_fields (first ∷ rest) bytes ≡ some values
+    → (value : Value) × (others : Values) × (first.layout.decode (from_offset first.offset bytes)
+        ≡ some value)
+      × (decode_fields rest bytes ≡ some others)
+      × (next_value value others ≡ values)
+first_decoded first rest bytes values found =
+    let (value, one, more) =
+      bind_found (first.layout.decode (from_offset first.offset bytes))
+        (λ value. bind (decode_fields rest bytes) λ others. some (next_value value others)) found in
+    let (others, later, is) =
+      bind_found (decode_fields rest bytes) (λ others. some (next_value value others)) more in
+    (value, others, one, later, some-injective _ values is)
+
+decoded_at : (fields : List Field) (bytes : Bytes) (values : Values) (i : ℕ) (field : Field)
+    → decode_fields fields bytes ≡ some values
+    → get_elem? fields i ≡ some field
+    → field.layout.decode (from_offset field.offset bytes) ≡ get_elem? (from_values values) i
+decoded_at [] _ _ _ field _ never = absurd (none-ne-some field never)
+decoded_at (first ∷ rest) bytes values zero field found at =
+    let (value, others, one, _, is) = first_decoded first rest bytes values found in
+    rw (← is, ← some-injective first field at) one
+decoded_at (first ∷ rest) bytes values (suc i) field found at =
+    let (value, others, _, later, is) = first_decoded first rest bytes values found in
+    rw (← is) (decoded_at rest bytes others i field later at)
+
+repeated : (value : Value) (count i : ℕ)
+    → i < count
+    → get_elem? (from_values (to_values (repeat count value))) i ≡ some value
+repeated _ zero _ never = absurd omega
+repeated _ (suc _) zero _ = refl
+repeated value (suc count) (suc i) below = repeated value count i omega
+
+mod _ (declarations : Declarations) where
+  -- A type that has fields, as far as decoding goes.
+  pub record Fielded (ty : Concrete) (layout : Layout) (shape : Shape) : Type 0 where
+    pub types : List (List Concrete)
+    pub has_types : variants_of declarations ty ≡ some types
+    pub fields : Pairwise (Pairwise (LaysOut declarations)) types shape.variants
+    pub decodes : (bytes : Bytes) (value : Value)
+        → layout.decode bytes ≡ some value
+        → decode_aggregate declarations.target ty shape bytes ≡ some value
+
+  pub fielded : (ty : Concrete) (layout : Layout) (shape : Shape)
+      → keeps_layouts declarations ty ≡ true
+      → layout_of declarations ty ≡ some layout
+      → shape_of declarations ty ≡ some shape
+      → Fielded ty layout shape
+  fielded (instance_of id arguments) layout shape keeps laid shaped =
+      let it = opened declarations id arguments layout keeps laid in
+      subst (Fielded (instance_of id arguments) layout)
+        (some-injective it.shape shape (sym it.has_shape ∙ shaped))
+        (record {
+          types = it.types;
+          has_types = it.has_types;
+          fields = it.fields;
+          decodes = it.decodes;
+        })
+  fielded (array_of element count) layout shape _ laid shaped =
+      let it = opened_array declarations element count layout laid in
+      subst (Fielded (array_of element count) layout)
+        (some-injective it.shape shape (sym it.has_shape ∙ shaped))
+        (record {
+          types = it.types;
+          has_types = it.has_types;
+          fields = it.fields;
+          decodes = it.decodes;
+        })
+  fielded (simd_of lane count) layout shape _ laid shaped =
+      let ty : Concrete = simd_of lane count in
+      let within = layout_within declarations declarations.limits.max_type_depth in
+      let (small, a, is_plain) =
+        bind_found (bind (shape_of declarations ty) (if_small declarations))
+          (λ it. some (aggregate_layout declarations.target ty it)) laid in
+      let (own, has_shape, is_small) =
+        bind_found (shape_of declarations ty) (if_small declarations) a in
+      let same : shape ≡ small =
+        some-injective shape own (sym shaped ∙ has_shape) ∙ (only_if_found _ own is_small).1 in
+      let (inner, has_inner, is_shape) =
+        bind_found (bind (only_if (is_vector lane count) lane) within)
+          (λ (it : Layout). some (record (array_shape it count) { align = count * it.size }))
+          shaped in
+      let (found, is_lane, lane_laid) =
+        bind_found (only_if (is_vector lane count) lane) within has_inner in
+      let laid_lane : layout_of declarations lane ≡ some inner =
+        layout_of_part declarations lane inner (rw (only_if_found _ lane is_lane).1 lane_laid) in
+      record {
+        types = [ repeat count lane ];
+        has_types = refl;
+        fields =
+            rw (← some-injective _ shape is_shape)
+              (next_pair (elements_laid declarations lane inner 0 count laid_lane) no_pairs);
+        decodes =
+            λ bytes value decoded. rw same (rw (← some-injective _ layout is_plain) at decoded);
+      }
+  fielded _ _ shape _ _ never = absurd (none-ne-some shape never)
+
+mod _ (program : Program) (placement : Placement program.declarations.target) (inside : StaticId)
+    (own : Context) where
+  first_valued : (first : Constant) (rest : Constants) (values : Values)
+      → values_of_constants program placement inside own (next_constant first rest) ≡ some values
+      → (value : Value) × (others : Values) × (value_of_constant program placement inside own first
+          ≡ some value)
+        × (values_of_constants program placement inside own rest ≡ some others)
+        × (next_value value others ≡ values)
+  first_valued first rest values found =
+      let (value, one, more) =
+        bind_found (value_of_constant program placement inside own first)
+          (λ value.
+            bind (values_of_constants program placement inside own rest)
+              λ others. some (next_value value others))
+          found in
+      let (others, later, is) =
+        bind_found (values_of_constants program placement inside own rest)
+          (λ others. some (next_value value others)) more in
+      (value, others, one, later, some-injective _ values is)
+
+  valued_at : (constants : Constants) (values : Values) (i : ℕ) (part : Constant)
+      → values_of_constants program placement inside own constants ≡ some values
+      → constant_at constants i ≡ some part
+      → (it : Value) × (get_elem? (from_values values) i ≡ some it)
+        × (value_of_constant program placement inside own part ≡ some it)
+  valued_at no_constants _ _ part _ never = absurd (none-ne-some part never)
+  valued_at (next_constant first rest) values zero part found at =
+      let (value, others, one, _, is) = first_valued first rest values found in
+      rw (← is) (value, refl, rw (← some-injective first part at) one)
+  valued_at (next_constant first rest) values (suc i) part found at =
+      let (value, others, _, later, is) = first_valued first rest values found in
+      rw (← is) (valued_at rest others i part later at)
+
+summed : (a b c : ℕ) → a + b + c ≡ a + (b + c)
+summed _ _ _ = omega
+
+same_aggregate : {a b : Concrete} {m n : ℕ} {xs ys : Values}
+    → aggregate a m xs ≡ aggregate b n ys
+    → (m ≡ n) × (xs ≡ ys)
+same_aggregate p = (cc only p, cc only p)
+
+-- The variant that the bytes tell, and its fields.
+pub told_by :
+    (declarations : Declarations) (ty own : Concrete) (shape : Shape) (bytes : Bytes) (variant : ℕ)
+    (values : Values)
+    → decode_aggregate declarations.target ty shape bytes ≡ some (aggregate own variant values)
+    → (read_variant shape declarations.target (from_offset shape.tag.start bytes) ≡ some variant)
+      × ((fields : List Field)
+          → get_elem? shape.variants variant ≡ some fields
+          → decode_fields fields bytes ≡ some values)
+told_by declarations ty own shape bytes variant _ decoded =
+    let (read, reads, rest) =
+      bind_found (read_variant shape declarations.target (from_offset shape.tag.start bytes))
+        (λ it.
+          bind (get_elem? shape.variants it)
+            λ fields. bind (decode_fields fields bytes) λ found. some (aggregate ty it found))
+        decoded in
+    let (fields, has_fields, more) =
+      bind_found (get_elem? shape.variants read)
+        (λ fields. bind (decode_fields fields bytes) λ found. some (aggregate ty read found))
+        rest in
+    let (found, decodes, is) =
+      bind_found (decode_fields fields bytes) (λ found. some (aggregate ty read found)) more in
+    let (same, alike) = same_aggregate (some-injective _ _ is) in
+    (reads ∙ ap some same,
+      λ others has_others.
+        rw (← some-injective fields others (sym has_fields ∙ rw same has_others))
+          (decodes ∙ ap some alike))
+
+mod _ (context : Context) (l : Locals) (x : Local) (ty : Ty) (whole : Constant) (own : Context)
+    (base : Pointer) (root : Concrete) (all : Layout) (points : l x ≡ some (ptr base))
+    (typed : concrete context ty ≡ some root)
+    (laid : layout_of context.declarations root ≡ some all) where
+  abbrev Next : Type 0
+  Next = Pointer → Concrete → Option Action
+
+  -- The bytes of the whole value hold the part's value from `offset` on.
+  abbrev pub Keeps : Constant → Layout → ℕ → Type 0
+  Keeps part layout offset =
+      (program : Program) (placement : Placement program.declarations.target) (inside : StaticId)
+      (value : Value) (bytes : Bytes)
+      → value_of_constant program placement inside own whole ≡ some value
+      → all.decode bytes ≡ some value
+      → (it : Value) × (value_of_constant program placement inside own part ≡ some it)
+        × (layout.decode (from_offset offset bytes) ≡ some it)
+
+  pub record Found (place : Place) (part : Constant) : Type 0 where
+    pub pointer : Pointer
+    pub type : Concrete
+    pub layout : Layout
+    pub offset : ℕ
+    pub runs : (next : Next) → with_place context l place next ≡ next pointer type
+    pub has_layout : layout_of context.declarations type ≡ some layout
+    pub same_block : pointer.provenance ≡ base.provenance
+    pub address : pointer.address ≡ base.address + offset
+    pub keeps : Keeps part layout offset
+
+  abbrev pub Faults : Place → Type 0
+  Faults place = (next : Next) → with_place context l place next ≡ none
+
+  -- What the aggregate's value has at this index.
+  abbrev Has : Constant → ℕ → ℕ → Constant → Type 0
+  Has outer variant index part =
+      (program : Program) (placement : Placement program.declarations.target) (inside : StaticId)
+      (value : Value)
+      → value_of_constant program placement inside own outer ≡ some value
+      → (made : Concrete) × (values : Values) × (value ≡ aggregate made variant values)
+        × (it : Value) × (get_elem? (from_values values) index ≡ some it)
+        × (value_of_constant program placement inside own part ≡ some it)
+
+  one_step : {place : Place} {outer : Constant} (variant index : ℕ) (part : Constant)
+      → Found place outer
+      → Has outer variant index part
+      → Found (field_of place variant index) part ⊎ Faults (field_of place variant index)
+  one_step {place} variant index part it has = by_shape (shape_of context.declarations it.type) refl
+    where
+      opens : (next : Next)
+          → with_place context l (field_of place variant index) next
+            ≡ with_field context l variant index next it.pointer it.type
+      opens next = it.runs (with_field context l variant index next)
+
+      by_type : (shape : Shape) (fields : List Field) (field : Field)
+          → shape_of context.declarations it.type ≡ some shape
+          → get_elem? shape.variants variant ≡ some fields
+          → get_elem? fields index ≡ some field
+          → (form : Fielded context.declarations it.type it.layout shape) (found : Option Concrete)
+          → bind (get_elem? form.types variant) (λ types. get_elem? types index) ≡ found
+          → Found (field_of place variant index) part ⊎ Faults (field_of place variant index)
+      by_type _ _ _ shaped has_fields has_field form none p =
+          inr λ next.
+            opens next ∙ rw (it.has_layout, shaped, has_fields, has_field, form.has_types, p)
+      by_type shape fields field shaped has_fields has_field form (some type) p =
+          let (types, has_types, has_type) =
+            bind_found (get_elem? form.types variant) (λ types. get_elem? types index) p in
+          let lays =
+            paired (paired form.fields variant types fields has_types has_fields) index type field
+              has_type has_field in
+          inl (record {
+            pointer = offset_by it.pointer field.offset;
+            type = type;
+            layout = field.layout;
+            offset = it.offset + field.offset;
+            runs = λ next.
+                opens next ∙ rw (it.has_layout, shaped, has_fields, has_field, form.has_types, p);
+            has_layout = lays;
+            same_block = it.same_block;
+            address = omega only it.address;
+            keeps = λ program placement inside value bytes valued decoded.
+                let (outer, is_outer, decodes) =
+                  it.keeps program placement inside value bytes valued decoded in
+                let (made, values, is, inner, at, is_inner) =
+                  has program placement inside outer is_outer in
+                let from = from_offset it.offset bytes in
+                let told =
+                  told_by context.declarations it.type made shape from variant values
+                    (form.decodes from outer decodes ∙ ap some is) in
+                (inner, is_inner,
+                  (layout_is_local context.declarations type field.layout lays).same _
+                      (from_offset field.offset from)
+                      (λ i _. ap bytes (summed it.offset field.offset i))
+                    ∙ decoded_at fields from values index field (told.1 fields has_fields) has_field
+                    ∙ at);
+          })
+
+      by_field : (shape : Shape) (fields : List Field)
+          → shape_of context.declarations it.type ≡ some shape
+          → get_elem? shape.variants variant ≡ some fields
+          → (found : Option Field) → get_elem? fields index ≡ found
+          → Found (field_of place variant index) part ⊎ Faults (field_of place variant index)
+      by_field _ _ shaped has_fields none p =
+          inr λ next. opens next ∙ rw (it.has_layout, shaped, has_fields, p)
+      by_field shape fields shaped has_fields (some field) p =
+          by_type shape fields field shaped has_fields p
+            (fielded context.declarations it.type it.layout shape ?read_keeps_layouts it.has_layout
+              shaped)
+            _ refl
+
+      by_fields : (shape : Shape)
+          → shape_of context.declarations it.type ≡ some shape
+          → (found : Option (List Field)) → get_elem? shape.variants variant ≡ found
+          → Found (field_of place variant index) part ⊎ Faults (field_of place variant index)
+      by_fields _ shaped none p = inr λ next. opens next ∙ rw (it.has_layout, shaped, p)
+      by_fields shape shaped (some fields) p = by_field shape fields shaped p _ refl
+
+      by_shape : (found : Option Shape)
+          → shape_of context.declarations it.type ≡ found
+          → Found (field_of place variant index) part ⊎ Faults (field_of place variant index)
+      by_shape none p = inr λ next. opens next ∙ rw (it.has_layout, p)
+      by_shape (some shape) p = by_fields shape p _ refl
+
+  pub found : {place : Place} {part : Constant}
+      → Reaches x ty whole place part
+      → Found place part ⊎ Faults place
+  found all_of_it = inl (record {
+    pointer = base;
+    type = root;
+    layout = all;
+    offset = 0;
+    runs = λ next i. bind (bind (points i) as_pointer) λ at. bind (typed i) (next at);
+    has_layout = laid;
+    same_block = refl;
+    address = omega;
+    keeps = λ _ _ _ value bytes valued decoded. (value, valued,
+        (layout_is_local context.declarations root all laid).same _ bytes
+            (λ i _. let here : 0 + i ≡ i = omega in ap bytes here)
+          ∙ decoded);
+  })
+  found (its_field {own = made} {variant} {index} {fields} {part} outer at) = elim (found outer) [
+    | inr faults ↦ inr λ next. faults (with_field context l variant index next)
+    | inl it ↦ one_step variant index part it λ program placement inside value valued.
+        let (type, _, more) =
+          bind_found (concrete own made)
+            (λ type.
+              bind (values_of_constants program placement inside own fields)
+                λ values. some (aggregate type variant values))
+            valued in
+        let (values, has_values, is) =
+          bind_found (values_of_constants program placement inside own fields)
+            (λ values. some (aggregate type variant values)) more in
+        let (inner, here, is_inner) =
+          valued_at program placement inside own fields values index part has_values at in
+        (type, values, sym (some-injective _ value is), inner, here, is_inner)
+  ]
+  found (its_element {own = made} {count} {index} {part} outer below) = elim (found outer) [
+    | inr faults ↦ inr λ next. faults (with_field context l 0 index next)
+    | inl it ↦ one_step 0 index part it λ program placement inside value valued.
+        let (type, _, more) =
+          bind_found (concrete own made)
+            (λ type.
+              bind (value_of_constant program placement inside own part)
+                λ one. some (aggregate type 0 (to_values (repeat count one))))
+            valued in
+        let (one, is_one, is) =
+          bind_found (value_of_constant program placement inside own part)
+            (λ one. some (aggregate type 0 (to_values (repeat count one)))) more in
+        (type, to_values (repeat count one), sym (some-injective _ value is), one,
+          repeated one count index below, is_one)
+  ]
+
+pub scalar_values :
+    {fields : Constants} {sources : List Operand} (here there : Context) (l : Locals)
+    (program : Program) (placement : Placement program.declarations.target) (inside : StaticId)
+    (all : Values)
+    → ((ty : Ty)
+        → is_plain ty ≡ true
+        → (bits : ℕ) → scalar_value there ty bits ≡ scalar_value here ty bits)
+    → AreScalars fields sources
+    → values_of_constants program placement inside there fields ≡ some all
+    → (each : List Value) × (traverse (read here l) sources ≡ some each) × (to_values each ≡ all)
+scalar_values _ _ _ _ _ _ _ _ no_scalar valued = ([], refl, some-injective _ _ valued)
+scalar_values here there l program placement inside _ alike (next_scalar ty bits plain rest)
+      valued =
+    let (first, is_first, more) = bind_found (scalar_value there ty bits) _ valued in
+    let (others, are_others, joined) = bind_found _ _ more in
+    let (each, are_read, same) =
+      scalar_values here there l program placement inside others alike rest are_others in
+    let is_read : scalar_value here ty bits ≡ some first = sym (alike ty plain bits) ∙ is_first in
+    (first ∷ each, rw (is_read, are_read), ap (next_value first) same ∙ some-injective _ _ joined)

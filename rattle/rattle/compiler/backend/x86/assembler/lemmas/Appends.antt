@@ -1,0 +1,575 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each of the assembler's operations appends, and how appends combine.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Appends, Binds, Draft, ForEach, Fragment, Given, HasLabels, Is, IsPlaced, IsValid, Label, Meets,
+    Nothing, Placement, RefersToLabel, RefersToSymbol, WithLabel, empty, from_far, from_near,
+    label_offset, offset_or_zero, ◌▹◌
+from Rattle.assembler.specs.Encoding use InRange, encode, relative_opcode
+from Rattle.assembler.specs.Instructions use Instruction, Jump, Relative, RelativeOp
+from Rattle.assembler.specs.Lemmas.Detours use arrive_apart, inside_routed
+from Rattle.assembler.specs.Loaded use
+    Arrives, Detours, HasText, Text, displace, routed, sign_extend
+from Rattle.object.specs.Code use AreInside, distance, little_endian, relocate
+from Rattle.object.specs.Lemmas.Relocate use
+    inside_larger, inside_with, length-little_endian, length-relocate, relocate-append,
+    relocate-placeholder
+from Rattle.object.types use Near, relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Tests use if◌then◌else◌
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, length-append, set
+from native.Nat use add-zero, add_assoc, suc-add, zero-add
+from native.Numerals use add-one
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌↔◌, ◌⊎◌
+from std.Option use Option, none, none as None, some, some as Some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+infixr 20 ◌▸◌
+pub ◌▸◌ : {a b c : Draft} {First Rest : Fragment}
+    → Appends a b First
+    → Appends b c Rest
+    → Appends a c (First ▹ Rest)
+first ▸ rest = record {
+  keeps = λ at placed. first.keeps at (rest.keeps at placed);
+  adds = λ at placed. record {
+    middle = _;
+    first = first.adds at (rest.keeps at placed);
+    rest = rest.adds at placed;
+  };
+}
+
+pub appends_nothing : {draft : Draft} → Appends draft draft Nothing
+appends_nothing = record { keeps = λ at placed. placed; adds = λ at placed. refl }
+
+pub weaken : {old new : Draft} {Strong Weak : Fragment}
+    → Appends old new Strong
+    → ((at : Placement) (from to : ℕ) → Strong at from to → Weak at from to)
+    → Appends old new Weak
+weaken appends implies = record {
+  keeps = appends.keeps;
+  adds = λ at placed. implies at _ _ (appends.adds at placed);
+}
+
+pub given : {old new : Draft} {Fact : Type 0} {fragment : Fragment}
+    → Fact
+    → Appends old new fragment
+    → Appends old new (Given Fact fragment)
+given fact appends = weaken appends λ _ _ _ code. record { fact = fact; code = code }
+
+-- Making a label emits nothing.
+pub with_label : {a b c : Draft} (fragment : Label → Fragment) (label : Label)
+    → Appends a b Nothing
+    → Appends b c (fragment label)
+    → Appends a c (WithLabel fragment)
+with_label fragment label made appends = weaken (made ▸ appends) λ at from to code. record {
+  label = label;
+  code = subst (λ start. fragment label at start to) code.first code.rest;
+}
+
+pub ruleset appending = (◌▸◌, appends_nothing, given)
+
+pub next_turn : {a b c : Draft} (i : ℕ) (fragment : ℕ → Fragment)
+    → Appends a b (ForEach i fragment)
+    → Appends b c (fragment i)
+    → Appends a c (ForEach (i + 1) fragment)
+next_turn i fragment so_far next = rw add-one (so_far ▸ next)
+
+-- ## Text
+
+pub get_or-front : (xs ys : List ℕ) (i : ℕ) → i < length xs → get_or (xs ++ ys) i 0 ≡ get_or xs i 0
+get_or-front [] ys i is_index = absurd omega
+get_or-front (x ∷ xs) ys zero is_index = refl
+get_or-front (x ∷ xs) ys (suc i) is_index = get_or-front xs ys i omega
+
+pub get_or-back : (xs ys : List ℕ) (i : ℕ) → get_or (xs ++ ys) (length xs + i) 0 ≡ get_or ys i 0
+get_or-back [] ys i = ap (λ n. get_or ys n 0) (zero-add i)
+get_or-back (x ∷ xs) ys i =
+    ap (λ n. get_or (x ∷ xs ++ ys) n 0) (suc-add (length xs) i) ∙ get_or-back xs ys i
+
+pub split_text : {p : Text} {address : ℕ} (xs ys : List ℕ)
+    → HasText p address (xs ++ ys)
+    → HasText p address xs × HasText p (address + length xs) ys
+split_text {p} {address} xs ys text =
+    let size = length-append xs ys in
+    (record {
+      in_user_space = omega text.in_user_space;
+      byte = λ i is_index. text.byte i omega ∙ ap some (get_or-front xs ys i is_index);
+    },
+      record {
+        in_user_space = omega text.in_user_space;
+        byte = λ i is_index.
+            ap p (add_assoc address (length xs) i)
+            ∙ text.byte (length xs + i) omega
+            ∙ ap some (get_or-back xs ys i);
+      })
+
+abbrev pub resolved : Placement → Draft → List ℕ
+resolved at draft = relocate at.offset 0 draft.jumps draft.code.bytes
+
+abbrev pub link : Placement → Detours → List (Relocation Symbol) → List ℕ → List ℕ
+link at detours relocations =
+    relocate at.image.address at.base (map (routed detours at.base) relocations)
+
+abbrev pub text : Placement → Detours → Draft → List ℕ
+text at detours draft = link at detours draft.code.relocations (resolved at draft)
+
+mod _ (at : Placement) {draft : Draft} (valid : IsValid draft) where
+  pub length-resolved : length (resolved at draft) ≡ length draft.code.bytes
+  length-resolved = length-relocate at.offset 0 draft.jumps draft.code.bytes valid.jumps
+
+  pub inside_resolved : (detours : Detours)
+      → AreInside (map (routed detours at.base) draft.code.relocations) (length (resolved at draft))
+  inside_resolved detours =
+      inside_routed detours at.base draft.code.relocations _
+        (subst⁻¹ (AreInside draft.code.relocations) length-resolved valid.relocations)
+
+  pub length-text : (detours : Detours) → length (text at detours draft) ≡ length draft.code.bytes
+  length-text detours =
+      length-relocate at.image.address at.base (map (routed detours at.base) draft.code.relocations)
+        _ (inside_resolved detours)
+      ∙ length-resolved
+
+  pub text-append : (detours : Detours) (more : List ℕ)
+      → link at detours draft.code.relocations (resolved at draft ++ more)
+        ≡ text at detours draft ++ more
+  text-append detours more =
+      relocate-append at.image.address at.base (map (routed detours at.base) draft.code.relocations)
+        _ more (inside_resolved detours)
+
+  pub resolved-append : (more : List ℕ)
+      → relocate at.offset 0 draft.jumps (draft.code.bytes ++ more) ≡ resolved at draft ++ more
+  resolved-append more = relocate-append at.offset 0 draft.jumps draft.code.bytes more valid.jumps
+
+-- A draft that is too long has no placement, so it appends anything.
+pub too_long : {old new : Draft} {fragment : Fragment}
+    → 2 ^ 31 ≤ length new.code.bytes
+    → Appends old new fragment
+too_long is_long = record {
+  keeps = λ at placed. absurd (omega only (is_long, placed.is_short));
+  adds = λ at placed. absurd (omega only (is_long, placed.is_short));
+}
+
+-- Text that is added, with its relocations.
+pub record HasAdded (added : List (Relocation Symbol)) (more : Placement → Detours → List ℕ)
+    (at : Placement) (from to : ℕ) : Type 0 where
+  pub detours : Detours
+  pub has_text : HasText at.image.text from (more at detours)
+  pub ends : to ≡ from + length (more at detours)
+  pub is_inside : (at.image.start ≤ from) × (to ≤ at.image.end)
+  pub reaches : All (Arrives at.image detours at.base) added
+
+pub grows :
+    {old new : Draft} (added : List (Relocation Symbol)) (more : Placement → Detours → List ℕ)
+    → IsValid old
+    → IsValid new
+    → new.labels ≡ old.labels
+    → new.code.relocations ≡ old.code.relocations ++ added
+    → ((at : Placement) (detours : Detours)
+        → text at detours new ≡ text at detours old ++ more at detours)
+    → Appends old new (HasAdded added more)
+grows {old} {new} added more old_valid new_valid same_labels adds has_grown = record {
+  keeps = λ at placed.
+      let loaded = placed.is_loaded in
+      record {
+        is_loaded = record {
+          detours = loaded.detours;
+          is_inside = omega only (loaded.is_inside, size at loaded.detours,
+              length-resolved at old_valid, length-resolved at new_valid);
+          has_text = (parts at placed).0;
+          reaches = (arrivals at placed).0;
+        };
+        labels_agree =
+            λ label offset is_bound. placed.labels_agree label offset (rw same_labels is_bound);
+        is_short = omega only (placed.is_short, size at loaded.detours);
+      };
+  adds = λ at placed.
+      let loaded = placed.is_loaded in
+      record {
+        detours = loaded.detours;
+        has_text = rw (length-text at old_valid loaded.detours) at (parts at placed).1;
+        ends = omega only (size at loaded.detours);
+        is_inside = omega only (loaded.is_inside, length-resolved at new_valid);
+        reaches = (arrivals at placed).1;
+      };
+}
+  where
+    parts : (at : Placement) (placed : IsPlaced at new)
+        → let detours = placed.is_loaded.detours in
+          HasText at.image.text at.base (text at detours old)
+          × HasText at.image.text (at.base + length (text at detours old)) (more at detours)
+    parts at placed = split_text (text at placed.is_loaded.detours old) _ (
+        subst (HasText at.image.text at.base) (has_grown at placed.is_loaded.detours)
+          placed.is_loaded.has_text)
+
+    arrivals : (at : Placement) (placed : IsPlaced at new)
+        → let Does = Arrives at.image placed.is_loaded.detours at.base in
+          All Does old.code.relocations × All Does added
+    arrivals at placed =
+        arrive_apart placed.is_loaded.detours at.base at.image old.code.relocations added (
+          subst (All (Arrives at.image placed.is_loaded.detours at.base)) adds
+            placed.is_loaded.reaches)
+
+    size : (at : Placement) (detours : Detours)
+        → length new.code.bytes ≡ length old.code.bytes + length (more at detours)
+    size at detours = omega only (ap length (has_grown at detours),
+        length-append (text at detours old) (more at detours), length-text at old_valid detours,
+        length-text at new_valid detours)
+
+-- ## Instructions
+
+abbrev pub with_bytes : Draft → List ℕ → Draft
+with_bytes draft more = record draft { code.bytes = draft.code.bytes ++ more }
+
+pub valid_with_bytes :
+    {draft : Draft} (more : List ℕ) → IsValid draft → IsValid (with_bytes draft more)
+valid_with_bytes {draft} more valid =
+    let size = length-append draft.code.bytes more in
+    record {
+      relocations =
+          inside_larger draft.code.relocations _ (length (draft.code.bytes ++ more))
+            valid.relocations (omega only size);
+      jumps =
+          inside_larger draft.jumps _ (length (draft.code.bytes ++ more)) valid.jumps
+            (omega only size);
+      labels = λ label offset is_bound. omega only (size, valid.labels label offset is_bound);
+    }
+
+text-with_bytes : (at : Placement) (detours : Detours) {draft : Draft} (more : List ℕ)
+    → IsValid draft
+    → text at detours (with_bytes draft more) ≡ text at detours draft ++ more
+text-with_bytes at detours {draft} more valid =
+    ap (link at detours draft.code.relocations) (resolved-append at valid more)
+    ∙ text-append at valid detours more
+
+pub appends_instruction : {draft : Draft} (i : Instruction)
+    → InRange i
+    → IsValid draft
+    → Appends draft (with_bytes draft (encode i)) (Is i)
+appends_instruction i in_range valid =
+    weaken
+      (grows [] (λ _ _. encode i) valid (valid_with_bytes (encode i) valid) refl
+        (sym (append-nil _)) λ at detours. text-with_bytes at detours (encode i) valid)
+      λ _ _ _ code. record { has_text = code.has_text; ends = code.ends; in_range = in_range }
+
+abbrev nowhere : Placement
+nowhere = record {
+  image = record {
+    text = λ _. none;
+    address = λ _. 0;
+    start = 0;
+    end = 0;
+    has_symbol = λ _. omega;
+    in_user_space = omega;
+  };
+  base = 0;
+  offset = λ _. 0;
+  has_label = λ _. omega;
+}
+
+-- An empty draft could be placed in an empty image, which has no room for the instruction.
+has_some_bytes : {old new : Draft} {last : Fragment}
+    → Appends old new last
+    → IsValid new
+    → ((at : Placement) (from to : ℕ) → last at from to → from < to)
+    → 0 < length new.code.bytes
+has_some_bytes {old} {new} appends valid takes_room =
+    let resolved_size = length-resolved nowhere valid in
+    let size = length-text nowhere valid λ _. none in
+    let placed : length new.code.bytes ≤ 0 → IsPlaced nowhere new = λ is_empty. record {
+      is_loaded = record {
+        detours = λ _. none;
+        is_inside = omega only (is_empty, resolved_size);
+        has_text = record {
+          in_user_space = omega only (is_empty, size);
+          byte = λ _ is_index. absurd (omega only (is_empty, size, is_index));
+        };
+        reaches = λ _ _ _ _ before_end. omega only before_end;
+      };
+      labels_agree =
+          λ label offset is_bound. omega only (is_empty, valid.labels label offset is_bound);
+      is_short = omega only is_empty;
+    } in
+    let ends : length new.code.bytes ≤ 0 → 0 + length old.code.bytes < 0 + length new.code.bytes =
+      λ is_empty. takes_room nowhere _ _ (appends.adds nowhere (placed is_empty)) in
+    grind only ends
+
+pub has_bytes : {old new : Draft} (last : Instruction)
+    → Appends old new (Is last)
+    → IsValid new
+    → 0 < length (encode last)
+    → 0 < length new.code.bytes
+has_bytes last appends valid takes_room =
+    has_some_bytes appends valid λ _ _ _ code. omega only (code.ends, takes_room)
+
+-- ## References
+
+pub displace-distance : (base from to : ℕ)
+    → (base + from < 2 ^ 47) × (from < to + 2 ^ 31) × (to < from + 2 ^ 31)
+    → displace (base + from) (distance from to) ≡ base + to
+unfolding sign_extend
+displace-distance base from to are_near = grind_qf
+
+pub encode-Relative :
+    (op : RelativeOp) (n : ℕ) → relative_opcode op ++ little_endian 4 n ≡ encode (Relative op n)
+unfolding encode
+encode-Relative op n = refl
+
+pub has_jump : {old new : Draft} {symbol : Symbol}
+    → Appends old new (RefersToSymbol Jump symbol)
+    → IsValid new
+    → 0 < length new.code.bytes
+has_jump appends valid =
+    let takes_room : (n : ℕ) → 0 < length (encode (Relative Jump n)) = λ n.
+      rw (← encode-Relative Jump n) (
+        omega only
+          (length-append (relative_opcode Jump) (little_endian 4 n), length-little_endian 4 n)) in
+    has_some_bytes appends valid λ _ _ _. elim [
+      | from_near (n, line, _) ↦ omega only (line.ends, takes_room n)
+      | from_far far ↦ omega only (far.leaves.1.ends, takes_room far.leaves.0)
+    ]
+
+mod _ (draft : Draft) (opcode : List ℕ) where
+  abbrev pub with_opcode : Draft
+  with_opcode = with_bytes draft opcode
+
+  abbrev pub with_placeholder : Draft
+  with_placeholder = with_bytes with_opcode (little_endian 4 0)
+
+  abbrev pub jump_to : Label → Relocation Label
+  jump_to label = record { offset = length with_opcode.code.bytes; field = Near; target = label }
+
+  abbrev pub with_jump : Label → Draft
+  with_jump label = record with_placeholder { jumps = draft.jumps ++ [ jump_to label ] }
+
+  pub length-with_placeholder :
+      length with_placeholder.code.bytes ≡ length with_opcode.code.bytes + 4
+  length-with_placeholder =
+      omega (length-append with_opcode.code.bytes (little_endian 4 0), length-little_endian 4 0)
+
+mod _ {draft : Draft} (opcode : List ℕ) (valid : IsValid draft) where
+  valid_with_opcode : IsValid (with_opcode draft opcode)
+  valid_with_opcode = valid_with_bytes _ valid
+
+  pub valid_with_jump : (label : Label) → IsValid (with_jump draft opcode label)
+  valid_with_jump label =
+      let longer = valid_with_bytes (little_endian 4 0) valid_with_opcode in
+      record {
+        relocations = longer.relocations;
+        jumps =
+            inside_with draft.jumps (jump_to draft opcode label) _ longer.jumps
+              (omega only (length-with_placeholder draft opcode));
+        labels = longer.labels;
+      }
+
+pub appends_jump : {draft : Draft} (op : RelativeOp)
+    → IsValid draft
+    → (label : Label) → length (with_opcode draft (relative_opcode op)).code.bytes + 4 < 2 ^ 31
+    → Appends draft (with_jump draft (relative_opcode op) label) (RefersToLabel op label)
+appends_jump {draft} op valid label is_near =
+    let opcode = relative_opcode op in
+    let longer = valid_with_opcode opcode valid in
+    let offset = length (with_opcode draft opcode).code.bytes in
+    let gap = λ (at : Placement). distance (0 + offset + 4) (at.offset label) in
+    let grown =
+      grows [] (λ at _. encode (Relative op (gap at))) valid (valid_with_jump opcode valid label)
+        refl (sym (append-nil _))
+        λ at detours.
+          ap (link at detours draft.code.relocations) (
+            relocate-placeholder at.offset 0 draft.jumps offset label
+              (with_opcode draft opcode).code.bytes longer.jumps refl)
+          ∙ text-append at longer detours (little_endian 4 (gap at))
+          ∙ ap (◌++ little_endian 4 (gap at)) (text-with_bytes at detours opcode valid)
+          ∙ append_assoc (text at detours draft) _ _
+          ∙ ap (text at detours draft ++◌) (encode-Relative op (gap at)) in
+    record {
+      keeps = grown.keeps;
+      adds = λ at placed.
+          let code = grown.adds at placed in
+          let size = length-with_placeholder draft opcode in
+          let ends : at.base + length (with_placeholder draft opcode).code.bytes
+              ≡ at.base + (0 + offset + 4) =
+            omega only size in
+          (gap at, record { has_text = code.has_text; ends = code.ends; in_range = omega only },
+            ap (λ a. displace a (gap at)) ends
+              ∙ displace-distance at.base (0 + offset + 4) (at.offset label) (
+                  omega only
+                    (size, code.is_inside, is_near, at.has_label label, at.image.in_user_space)));
+    }
+
+-- ## Labels
+
+mod _ {A : Type 0} where
+  bound-push : (labels : List (Option A)) (label : Label) (a : A)
+      → (get_elem? (labels ++ [ None ]) label ≡ Some (Some a))
+        ↔ (get_elem? labels label ≡ Some (Some a))
+  bound-push [] zero a = (λ is_bound. cc, λ is_bound. cc)
+  bound-push [] (suc label) a = (λ is_bound. is_bound, λ is_bound. is_bound)
+  bound-push (x ∷ labels) zero a = (λ is_bound. is_bound, λ is_bound. is_bound)
+  bound-push (x ∷ labels) (suc label) a = bound-push labels label a
+
+  pub slice_get-set : (xs : List A) (i j : ℕ) (old new : A)
+      → get_elem? xs i ≡ Some old
+      → get_elem? (set xs i new) j ≡ (if eqb j i then Some new else get_elem? xs j)
+  slice_get-set [] i j old new is_index = cc
+  slice_get-set (x ∷ xs) zero zero old new is_index = refl
+  slice_get-set (x ∷ xs) zero (suc j) old new is_index = grind_qf
+  slice_get-set (x ∷ xs) (suc i) zero old new is_index = grind_qf
+  slice_get-set (x ∷ xs) (suc i) (suc j) old new is_index =
+      grind_qf (slice_get-set xs i j old new is_index)
+
+  slice_get-last : (xs : List A) (a : A) → get_elem? (xs ++ [ a ]) (length xs) ≡ Some a
+  slice_get-last [] a = refl
+  slice_get-last (x ∷ xs) a = slice_get-last xs a
+
+  set-last : (xs : List A) (old new : A) → xs ++ [ new ] ≡ set (xs ++ [ old ]) (length xs) new
+  set-last [] old new = refl
+  set-last (x ∷ xs) old new = ap (x ∷◌) (set-last xs old new)
+
+mod _ {draft : Draft} (valid : IsValid draft) where
+  pub valid_with_label : IsValid (record draft { labels = draft.labels ++ [ None ] })
+  valid_with_label = record {
+    relocations = valid.relocations;
+    jumps = valid.jumps;
+    labels = λ label offset is_bound.
+        valid.labels label offset ((bound-push draft.labels label offset).0 is_bound);
+  }
+
+  pub appends_label : Appends draft (record draft { labels = draft.labels ++ [ None ] }) Nothing
+  appends_label = record {
+    keeps = λ at placed. record {
+      is_loaded = placed.is_loaded;
+      labels_agree = λ label offset is_bound.
+          placed.labels_agree label offset ((bound-push draft.labels label offset).1 is_bound);
+      is_short = placed.is_short;
+    };
+    adds = λ at placed. refl;
+  }
+
+abbrev pub bound_at : Draft → Label → (offset : ℕ) → Draft
+bound_at draft label offset = record draft { labels = set draft.labels label (Some offset) }
+
+abbrev pub with_binding : Draft → Label → Draft
+with_binding draft label = bound_at draft label (length draft.code.bytes)
+
+mod _ {draft : Draft} (valid : IsValid draft) (label : Label)
+    (is_unbound : get_elem? draft.labels label ≡ Some None) where
+  lookup : (other : Label)
+      → get_elem? (with_binding draft label).labels other ≡ (
+          if eqb other label
+          then Some (Some (length draft.code.bytes))
+          else get_elem? draft.labels other)
+  lookup other = slice_get-set draft.labels label other None _ is_unbound
+
+  pub valid_bound_at : (here : ℕ)
+      → (here ≤ length draft.code.bytes) × (here < 2 ^ 31)
+      → IsValid (bound_at draft label here)
+  valid_bound_at here is_inside = record {
+    relocations = valid.relocations;
+    jumps = valid.jumps;
+    labels = λ other offset is_bound.
+        grind_qf only (slice_get-set draft.labels label other None (Some here) is_unbound,
+          valid.labels other offset, is_bound, is_inside);
+  }
+
+  pub appends_binding : Appends draft (with_binding draft label) (Binds label)
+  appends_binding = record {
+    keeps = λ at placed. record {
+      is_loaded = placed.is_loaded;
+      labels_agree = λ other offset is_bound.
+          placed.labels_agree other offset (grind_qf only (lookup other, is_bound, is_unbound));
+      is_short = placed.is_short;
+    };
+    adds = λ at placed. (refl,
+        ap (at.base +◌)
+          (placed.labels_agree label (length draft.code.bytes) (grind_qf only (lookup label))));
+  }
+
+  -- Past 31 bits the offset isn't exact, and there is no placement.
+  pub appends_nearest : (here : ℕ)
+      → (length draft.code.bytes < 2 ^ 31 → here ≡ length draft.code.bytes)
+      → Appends draft (bound_at draft label here) (Binds label)
+  appends_nearest here is_exact =
+      let size : (length draft.code.bytes < 2 ^ 31) ⊎ (2 ^ 31 ≤ length draft.code.bytes) = omega in
+      elim size [ inl fits ↦ rw (is_exact fits) appends_binding | inr is_long ↦ too_long is_long ]
+
+abbrev pub with_label_at : Draft → (offset : ℕ) → Draft
+with_label_at draft offset = record draft { labels = draft.labels ++ [ Some offset ] }
+
+pub made_and_bound : (draft : Draft) (offset : ℕ)
+    → draft.labels ++ [ Some offset ]
+      ≡ set (draft.labels ++ [ None ]) (length draft.labels) (Some offset)
+made_and_bound draft offset = set-last draft.labels None (Some offset)
+
+mod _ {draft : Draft} (valid : IsValid draft) (here : ℕ) where
+  pub valid_with_label_at :
+      (here ≤ length draft.code.bytes) × (here < 2 ^ 31) → IsValid (with_label_at draft here)
+  valid_with_label_at is_inside =
+      subst⁻¹ (λ labels. IsValid (record draft { labels = labels })) (made_and_bound draft here)
+        (valid_bound_at (valid_with_label valid) _ (slice_get-last draft.labels None) here
+          is_inside)
+
+  pub appends_label_at :
+      (length draft.code.bytes < 2 ^ 31 → here ≡ length draft.code.bytes)
+      → Appends draft (with_label_at draft here) (Binds (length draft.labels))
+  appends_label_at is_exact =
+      subst⁻¹
+        (λ labels. Appends draft (record draft { labels = labels }) (Binds (length draft.labels)))
+        (made_and_bound draft here)
+        (weaken
+          (appends_label valid
+            ▸ appends_nearest (valid_with_label valid) _ (slice_get-last draft.labels None) here
+                is_exact)
+          λ at _ to code.
+            subst (λ start. Binds (length draft.labels) at start to) code.first code.rest)
+
+-- ## Finishing
+
+pub finished_meets : {draft : Draft} (fragment : Fragment)
+    → IsValid draft
+    → length draft.code.bytes < 2 ^ 31
+    → Appends empty draft fragment
+    → Meets
+        (record draft.code {
+          bytes = relocate (label_offset draft.labels) 0 draft.jumps draft.code.bytes;
+        })
+        fragment
+finished_meets {draft} fragment valid is_short appends image base loaded =
+    let offset = label_offset draft.labels in
+    let size = length-relocate offset 0 draft.jumps draft.code.bytes valid.jumps in
+    let has_label : HasLabels image base offset = λ label.
+      omega only
+        (size, loaded.is_inside, is_inside (get_elem? draft.labels label) (valid.labels label)) in
+    let at : Placement = record {
+      image = image;
+      base = base;
+      offset = offset;
+      has_label = has_label;
+    } in
+    let placed : IsPlaced at draft = record {
+      is_loaded = loaded;
+      labels_agree = λ label _ is_bound. ap offset_or_zero is_bound;
+      is_short = is_short;
+    } in
+    record {
+      offset = offset;
+      has_label = has_label;
+      to = base + length draft.code.bytes;
+      meets =
+          subst (λ from. fragment at from (base + length draft.code.bytes)) (add-zero base)
+            (appends.adds at placed);
+    }
+  where
+    is_inside : (entry : Option (Option ℕ))
+        → ((offset : ℕ)
+            → entry ≡ Some (Some offset)
+            → (offset ≤ length draft.code.bytes) × (offset < 2 ^ 31))
+        → (offset_or_zero entry ≤ length draft.code.bytes) × (offset_or_zero entry < 2 ^ 31)
+    is_inside (Some (Some offset)) if_bound = if_bound offset refl
+    is_inside _ if_bound = omega
+
+-- ## Lists that the code generator walks

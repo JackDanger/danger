@@ -1,0 +1,309 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Machine code, as a tree of pieces. Each node has its size, which `is_valid` checks.
+
+from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Encoding use alu_code, condition_code, encode
+from Rattle.assembler.specs.Instructions use
+    Adc, Add, Address, Alu, AluOp, And, Bits16, Bits32, Bits64, Bits8, Cmp, Condition, EqualWide,
+    Imm, Imul, Instruction, Jump, JumpIf, Lea, LeaWide, Load, LoadWide, Locked, Mem, Mov, MovAbs,
+    Or, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Reg, Register, Relative, Rorx, Rsi, Rsp, Sbb, Set, ShiftImm,
+    Source, Store, StoreWide, Sub, Xor, ZeroExtend
+from Rattle.object.specs.Code use little_endian
+from RattleIntegers.Integer use negative, negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from RattleMini.Item use Item
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌++◌ as append, ◌∷◌
+
+mutual
+  pub data Code : Type 0 where
+    of_size : (size : ℕ) → Parts → Code
+
+  pub data Parts : Type 0 where
+    bytes_in : ℕ → Parts  -- the number's low bytes, lowest first
+    both : (first second : Code) → Parts
+    need : Item → Parts  -- no bytes, but the executable needs this item
+    failure : Parts
+
+abbrev pub piece : (size number : ℕ) → Code
+piece size n = of_size size (bytes_in n)
+
+abbrev pub mention : Item → Code
+mention item = of_size 0 (need item)
+
+-- What can't be compiled.
+abbrev pub invalid : Code
+invalid = of_size 0 failure
+
+abbrev pub size_of : Code → ℕ
+size_of (of_size size _) = size
+
+unfoldable pub is_valid : Code → Bool
+is_valid (of_size _ (bytes_in _)) = true
+is_valid (of_size size (both first second)) = elim (eqb size (size_of first + size_of second)) [
+  | true ↦ elim (is_valid first) [ true ↦ is_valid second | false ↦ false ]
+  | false ↦ false
+]
+is_valid (of_size size (need _)) = eqb size 0
+is_valid (of_size _ failure) = false
+
+unfoldable pub bytes_before : Code → (rest : List ℕ) → List ℕ
+bytes_before (of_size size (bytes_in n)) rest = append (little_endian size n) rest
+bytes_before (of_size _ (both first second)) rest = bytes_before first (bytes_before second rest)
+bytes_before _ rest = rest
+
+abbrev pub bytes_of : Code → List ℕ
+bytes_of code = bytes_before code []
+
+unfoldable pub mentions_before : Code → (rest : List Item) → List Item
+mentions_before (of_size _ (both first second)) rest =
+    mentions_before first (mentions_before second rest)
+mentions_before (of_size _ (need item)) rest = item ∷ rest
+mentions_before _ rest = rest
+
+abbrev pub merged : (size low high : ℕ) → ℕ
+merged size low high = let unit = 256 ^ size in low % unit + unit * high
+
+-- A piece takes in the code before it, until it is this long.
+abbrev pub longest_piece : ℕ
+longest_piece = 200
+
+-- `whole` is `first` and then `rest`.
+unfoldable pub ahead_of : (size n : ℕ) (first rest whole : Code) → Parts
+ahead_of size n (of_size more (bytes_in high)) rest whole = elim (compare more longest_piece) [
+  | Ordering.lt ↦ both (piece (size + more) (merged size n high)) rest
+  | _ ↦ both (piece size n) whole
+]
+ahead_of size n _ _ whole = both (piece size n) whole
+
+unfoldable pub before : (size n : ℕ) → Code → Parts
+before size n (of_size more (bytes_in high)) = elim (compare more longest_piece) [
+  | Ordering.lt ↦ bytes_in (merged size n high)
+  | _ ↦ both (piece size n) (piece more high)
+]
+before size n (of_size total (both first rest)) =
+    ahead_of size n first rest (of_size total (both first rest))
+before size n other = both (piece size n) other
+
+unfoldable pub parts_of : Code → Code → Parts
+parts_of (of_size size (bytes_in n)) b = before size n b
+parts_of a b = both a b
+
+infixr 65 ◌++◌
+unfoldable pub ◌++◌ : Code → Code → Code
+a ++ b = of_size (size_of a + size_of b) (parts_of a b)
+
+unfoldable pub nothing : Code
+nothing = piece 0 0
+
+abbrev pub concat : List Code → Code
+concat [] = nothing
+concat (first ∷ rest) = first ++ concat rest
+
+unfoldable pub given : Bool → Code → Code
+given true code = code
+given false _ = invalid
+
+-- ---- Instructions
+
+abbrev pub is_i32 : ℤ → Bool
+is_i32 (pos n) = ltb n (2 ^ 31)
+is_i32 (negsuc n) = ltb n (2 ^ 31)
+
+abbrev pub source_fits : Source → Bool
+source_fits (Reg _) = true
+source_fits (Mem address) = is_i32 address.offset
+source_fits (Imm n) = is_i32 n
+
+-- Decides the assembler's `InRange`.
+abbrev pub fits : Instruction → Bool
+fits (Mov _ from) = source_fits from
+fits (MovAbs _ n) = ltb n (2 ^ 64)
+fits (Lea _ address) = is_i32 address.offset
+fits (LeaWide _ n) = ltb n (2 ^ 32)
+fits (Load _ _ address) = is_i32 address.offset
+fits (Store _ address _) = is_i32 address.offset
+fits (Alu _ _ from) = source_fits from
+fits (Imul _ from) = source_fits from
+fits (ShiftImm _ _ count) = ltb count 256
+fits (Rorx _ count) = ltb count 256
+fits (Locked _ _ address _) = is_i32 address.offset
+fits (LoadWide address) = is_i32 address.offset
+fits (StoreWide address) = is_i32 address.offset
+fits (EqualWide address) = is_i32 address.offset
+fits (Relative _ distance) = ltb distance (2 ^ 32)
+fits _ = true
+
+abbrev pub number_in : List ℕ → ℕ
+number_in [] = 0
+number_in (first ∷ rest) = first + 256 * number_in rest
+
+unfoldable pub by_spec : Instruction → Code
+by_spec instruction =
+    let bytes = encode instruction in
+    given (fits instruction && all (λ byte. ltb byte 256) bytes)
+      (piece (length bytes) (number_in bytes))
+
+-- ---- The common forms, which the spec is slow to compute. They use only the first eight registers.
+
+abbrev pub as_base : Register → ℕ
+as_base Rax = 0
+as_base Rcx = 1
+as_base Rdx = 2
+as_base Rbx = 3
+as_base Rbp = 5
+as_base Rsi = 6
+as_base Rdi = 7
+as_base _ = 64
+
+abbrev pub as_field : Register → ℕ
+as_field Rax = 0
+as_field Rcx = 8
+as_field Rdx = 16
+as_field Rbx = 24
+as_field Rsp = 32
+as_field Rbp = 40
+as_field Rsi = 48
+as_field Rdi = 56
+as_field _ = 64
+
+-- A byte of these needs no prefix.
+abbrev pub as_byte_field : Register → ℕ
+as_byte_field Rax = 0
+as_byte_field Rcx = 8
+as_byte_field Rdx = 16
+as_byte_field Rbx = 24
+as_byte_field _ = 64
+
+-- The bytes before an instruction's ModRM byte.
+pub record Lead : Type 0 where
+  pub size : ℕ
+  pub number : ℕ
+  pub unit : ℕ
+
+abbrev pub lead : (size n : ℕ) → Lead
+lead size n = record { size = size; number = n; unit = 256 ^ size }
+
+abbrev pub ending : Lead → (size n : ℕ) → Code
+ending it size n = piece (it.size + size) (it.number + it.unit * n)
+
+unfoldable pub displaced : Lead → (fields : ℕ) (is_short : Ordering) (offset : ℕ) → Code
+displaced it fields Ordering.lt offset = ending it 2 (fields + 64 + 256 * (offset % 256))
+displaced it fields _ offset = ending it 5 (fields + 128 + 256 * offset)
+
+unfoldable pub at_base : Lead → (fields : ℕ) → Register → Code
+at_base it fields Rbp = ending it 2 (fields + 64)
+at_base it fields _ = ending it 1 fields
+
+unfoldable pub if_below : (n limit : ℕ) (code : Unit {0} → Code) → Instruction → Code
+if_below n limit code instruction = elim (compare n limit) [
+  | Ordering.lt ↦ code tt
+  | _ ↦ by_spec instruction
+]
+
+abbrev pub if_both : (register n limit : ℕ) (code : Unit {0} → Code) → Instruction → Code
+if_both register n limit code instruction =
+    if_below register 8 (λ _. if_below n limit code instruction) instruction
+
+unfoldable pub in_memory : Lead → (field : ℕ) → Address → Instruction → Code
+in_memory it field address instruction =
+    let fields = field + as_base address.base in
+    elim (compare fields 64) [
+      | Ordering.lt ↦ elim address.offset [
+        | negsuc n ↦ elim (compare n 0x8000_0000) [
+          | Ordering.lt ↦ displaced it fields (compare n 128) (0xFFFF_FFFF - n)
+          | _ ↦ invalid
+        ]
+        | pos zero ↦ at_base it fields address.base
+        | pos (suc n) ↦ elim (compare n 0x7FFF_FFFF) [
+          | Ordering.lt ↦ displaced it fields (compare n 127) (suc n)
+          | _ ↦ invalid
+        ]
+      ]
+      | _ ↦ by_spec instruction
+    ]
+
+unfoldable pub in_register : Lead → (field : ℕ) → Register → Instruction → Code
+in_register it field r =
+    let fields = field + as_base r in if_below fields 64 λ _. ending it 1 (fields + 192)
+
+abbrev pub alu_lead : AluOp → Lead
+alu_lead Add = lead 2 0x0348
+alu_lead Or = lead 2 0x0B48
+alu_lead Adc = lead 2 0x1348
+alu_lead Sbb = lead 2 0x1B48
+alu_lead And = lead 2 0x2348
+alu_lead Sub = lead 2 0x2B48
+alu_lead Xor = lead 2 0x3348
+alu_lead Cmp = lead 2 0x3B48
+
+unfoldable pub with_immediate : (fields n : ℕ) → Code
+with_immediate fields n = elim (compare n 128) [
+  | Ordering.lt ↦ piece 4 (0xC08348 + 0x10000 * (fields + 256 * n))
+  | _ ↦ piece 7 (0xC08148 + 0x10000 * (fields + 256 * n))
+]
+
+-- The last argument is the same instruction again.
+unfoldable pub quickly : Instruction → Instruction → Code
+quickly (Load r Bits64 a) = in_memory (lead 2 0x8B48) (as_field r) a
+quickly (Load r Bits32 a) = in_memory (lead 1 0x8B) (as_field r) a
+quickly (Load r Bits16 a) = in_memory (lead 2 0xB70F) (as_field r) a
+quickly (Load r Bits8 a) = in_memory (lead 2 0xB60F) (as_field r) a
+quickly (Store Bits64 a r) = in_memory (lead 2 0x8948) (as_field r) a
+quickly (Store Bits32 a r) = in_memory (lead 1 0x89) (as_field r) a
+quickly (Store Bits16 a r) = in_memory (lead 2 0x8966) (as_field r) a
+quickly (Store Bits8 a r) = in_memory (lead 1 0x88) (as_byte_field r) a
+quickly (Lea r a) = in_memory (lead 2 0x8D48) (as_field r) a
+quickly (Mov r (Mem a)) = in_memory (lead 2 0x8B48) (as_field r) a
+quickly (Mov r (Reg other)) = in_register (lead 2 0x8B48) (as_field r) other
+quickly (Alu op r (Mem a)) = in_memory (alu_lead op) (as_field r) a
+quickly (Alu op r (Reg other)) = in_register (alu_lead op) (as_field r) other
+quickly (Alu op r (Imm (pos n))) =
+    if_both (as_base r) n 0x8000_0000 λ _. with_immediate (8 * alu_code op + as_base r) n
+quickly (MovAbs r n) = if_both (as_base r) n 0x1_0000_0000 λ _. piece 5 (0xB8 + as_base r + 256 * n)
+quickly (LeaWide r n) =
+    if_both (as_base r) n 0x1_0000_0000
+      λ _. piece 8 (0x05048D48 + 0x01010000 * as_field r + 0x1_0000_0000 * n)
+quickly (Relative Jump n) = if_below n 0x1_0000_0000 λ _. piece 5 (0xE9 + 256 * n)
+quickly (Relative (JumpIf c) n) =
+    if_below n 0x1_0000_0000 λ _. piece 6 (0x800F + 256 * (condition_code c + 256 * n))
+quickly (Set c r) =
+    if_below (as_base r) 4 λ _. piece 3 (0xC0900F + 256 * condition_code c + 0x10000 * as_base r)
+quickly (ZeroExtend r Bits8) = in_register (lead 2 0xB60F) (as_byte_field r) r
+quickly _ = by_spec
+
+unfoldable pub emit : Instruction → Code
+emit instruction = quickly instruction instruction
+
+abbrev pub assemble : List Instruction → Code
+assemble [] = nothing
+assemble (first ∷ rest) = emit first ++ assemble rest
+
+abbrev pub above : Register → (offset : ℕ) → Address
+above base offset = record { base = base; offset = pos offset }
+
+abbrev pub below : Register → (offset : ℕ) → Address
+below base offset = record { base = base; offset = negative offset }
+
+-- ---- Jumps, which count from their own end
+
+unfoldable pub jump : (distance : ℕ) → Code
+jump distance = given (ltb distance (2 ^ 31)) (emit (Relative Jump distance))
+
+unfoldable pub jump_if : Condition → (distance : ℕ) → Code
+jump_if condition distance =
+    given (ltb distance (2 ^ 31)) (emit (Relative (JumpIf condition) distance))
+
+unfoldable pub jump_back : (distance : ℕ) → Code
+jump_back distance =
+    given (ltb 0 distance && ltb distance (2 ^ 31)) (emit (Relative Jump (2 ^ 32 - distance)))
+
+abbrev pub jump_size : ℕ
+jump_size = 5
+
+abbrev pub jump_if_size : ℕ
+jump_if_size = 6

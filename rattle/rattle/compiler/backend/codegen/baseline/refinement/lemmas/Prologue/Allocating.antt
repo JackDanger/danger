@@ -1,0 +1,82 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Taking stack for a value of an open local's type.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use
+    Core, effective, load, mask_with, negate, set_flags, set_register, subtract_with, wrap
+from Rattle.x64_refinement.specs.Convention use type_size
+from Rattle.x64_refinement.specs.Instructions use R15, Rax, Rcx, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use size_in
+from Rattle.x64_refinement.specs.Internal.Frame use below, local_repr, open_repr
+from Rattle.x64_refinement.specs.Internal.Prologue use Allocate
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayStop, go, stack_limit, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Control.Alignment use layout_is_bounded, masks
+from Rattle.x64_refinement.specs.Lemmas.Invariant use kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_lower_stack
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Sizes use buffer_room, size_of_buffer
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    HasOwnTable, reading_layout, run_own_local_table
+from RattleLanguage.Syntax use Local, TermIndex
+from RattleMachine.Thread use Computation
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- Taking off the size and one more, and then rounding down, takes off the buffer's room.
+lowers : (rsp size : ℕ)
+    → (rsp % 16 ≡ 0) × (rsp < 2 ^ 47) × (size < 2 ^ 63)
+    → wrap (wrap (rsp + 2 ^ 64 - 1) + negate (size + 0)) / 16 * 16
+      ≡ wrap (rsp + 2 ^ 64 - (size + 16) / 16 * 16)
+lowers _ _ limits = omega only limits
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  pub run_allocate : (local : Local) (term : TermIndex)
+      → Allocate this.plan term at from to
+      → HasOwnTable this h s
+      → local_repr this.plan local ≡ open_repr term
+      → (s.register Rsp % 16 ≡ 0) × (s.register Rsp < 2 ^ 47) × (s.register R15 ≡ stack_limit this)
+      → MayStop aim tree h
+      → ((rsp : ℕ) (t : Core)
+          → (rsp + buffer_room this local ≡ s.register Rsp) × (stack_limit this ≤ rsp)
+          → kept t ≡ record (kept s) { rsp = rsp }
+          → t.register Rsi ≡ s.register Rsi
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_allocate local term code own is limits may_stop rest =
+      let steps = code.rest in
+      run_own_local_table at code.middle own Rcx term local code.first is
+        λ ty table found is_laid_out.
+          let with_table = set_register Rcx table s in
+          reading_layout {this = this} {s = with_table} Rcx ty is_laid_out λ shown.
+            let size = load 8 (effective (size_in Rcx) with_table) s.bytes in
+            let has_size : type_size (the_declarations this) ty ≡ shown.layout.size =
+              rw shown.has_layout in
+            let sizes =
+              has_size
+              & shown.size.has_word
+              & size_of_buffer this local term ty is found
+              & (layout_is_bounded (the_declarations this) ty shown.layout
+                  this.host.is_linked.is_for_x86 shown.has_layout).0 in
+            let start = effective (below Rsp 1) with_table in
+            let is_start : start ≡ wrap (s.register Rsp + 2 ^ 64 - 1) = omega only limits in
+            let lowered = subtract_with Rax size 0 (set_register Rax start with_table) in
+            let rsp = bit_and (lowered.register Rax) (2 ^ 64 - 16) in
+            let aligned = mask_with Rax (2 ^ 64 - 16) lowered in
+            let is_rsp : rsp ≡ wrap (s.register Rsp + 2 ^ 64 - buffer_room this local) =
+              masks (lowered.register Rax) 4 (omega only) omega
+              ∙ ap (λ n. wrap (n + negate (size + 0)) / 16 * 16) is_start
+              ∙ lowers (s.register Rsp) size (omega only (limits, sizes))
+              ∙ ap wrap (omega only (limits, sizes)) in
+            go steps.first tt tt refl (
+              go steps.rest.first tt shown.size.can_read refl (
+                go steps.rest.rest.first tt tt refl (
+                  run_lower_stack at to {s = aligned} Rax (s.register Rsp) (buffer_room this local)
+                    steps.rest.rest.rest (limits.2, limits.1, omega only sizes, is_rsp)
+                    (λ _. may_stop)
+                    λ flags has_room.
+                      rest rsp (set_register Rsp rsp (set_flags flags aligned))
+                        (omega only (is_rsp, has_room, limits)) refl refl)))

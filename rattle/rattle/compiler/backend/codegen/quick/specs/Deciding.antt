@@ -1,0 +1,234 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `decide.rt` reads and notes.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Existing use HasNamed, IsIndexed
+from Rattle.flat.specs.Passes.Replacing use Agree, IsAccepted, IsPlace, Reads, Replaces
+from Rattle.flat.specs.Passes.Tracing use Finishes, Text, cells_of, held, is_floats
+from Rattle.flat.specs.View use IsCounted, program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, improve-decide-orders-Cell as Cell,
+    improve-decide-orders-End as End, improve-decide-orders-Order as Order,
+    improve-decide-orders-Pair as Pair, improve-decide-plan-Planner as Planner,
+    improve-decide-trace-Span as Span, improve-decide-uses-Uses as Uses
+from Rattle.flat_ir.specs.Program use IsShaped, Program, is_jump_to, nothing, op_at
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_stages.specs.Stages use Improves
+from native.Bool use leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ## Spans
+
+abbrev pub text_in : Builder → List Op → (offset start len : ℕ) → Pair → Text
+text_in b ops offset start len pair = record {
+  op = λ position.
+      cond (ltb position start) (op_at (program_of b) position)
+        (get_or ops (offset + (position - start)) nothing);
+  is_float = (program_of b).is_float;
+  start = start;
+  len = len;
+  pair = pair;
+}
+
+abbrev pub text_of : Span → Text
+text_of it = text_in it.b.now it.ops.now it.offset it.start it.len it.pair
+
+abbrev pub Fits : Span → Type 0
+Fits it =
+    (0 < it.start)
+    × (it.start + it.len ≤ length it.b.now.ops)
+    × (it.offset + it.len ≤ length it.ops.now)
+    × (length it.b.now.ops < 2 ^ 31)
+    × (it.offset < 2 ^ 31)
+
+abbrev pub NamesEarlier : Span → (position : ℕ) → Type 0
+NamesEarlier it position =
+    let op = (text_of it).op position in
+    (op.a ≤ position - 1)
+    × (op.b ≤ position - 1)
+    × ((op.kind ≡ Kind.Get) ⊎ (op.kind ≡ Kind.Set) → op.c < length it.b.now.variables)
+
+pub record CanRun (it : Span) : Type 0 where
+  pub fits : Fits it
+  pub pair : (it.pair.left < it.start) × (it.pair.right < it.start)
+  pub names : (position : ℕ) → position < it.start + it.len → NamesEarlier it position
+
+-- The run has come as far as it has cells, and has an operation left.
+abbrev pub IsUnderway : Span → List Cell → Type 0
+IsUnderway it cells = CanRun it × (length cells < it.len)
+
+abbrev pub EndsAs : Span → Order → List Cell → End → Type 0
+EndsAs it _ _ (End.Stops index) = index < it.len
+EndsAs it order cells end = Finishes (text_of it) order (cells_of cells) end
+
+-- The builder's own operations.
+abbrev pub IsOwn : Span → Type 0
+IsOwn it = (it.ops.now ≡ it.b.now.ops) × (it.offset ≡ it.start) × IsIndexed it.b.now
+
+abbrev pub IsBeside : (old new : Span) → Type 0
+IsBeside old new =
+    (new.b.now ≡ old.b.now) × (new.start ≡ old.start) × (new.len ≡ old.len) × (new.pair ≡ old.pair)
+
+-- ## Uses
+
+abbrev pub HasTables : Uses → Builder → Type 0
+HasTables uses b =
+    (length uses.last_reads ≡ length b.ops)
+    × (length uses.first_gets ≡ length b.variables)
+    × (length uses.last_gets ≡ length b.variables)
+    × (length uses.first_jumps ≡ length b.targets)
+
+pub record HasNoted (uses : Uses) (op : Op) (position : ℕ) : Type 0 where
+  pub reads : (index : ℕ) → 0 < index → Reads op index → position ≤ get_or uses.last_reads index 0
+  pub gets :
+      op.kind ≡ Kind.Get
+      → (get_or uses.first_gets op.c 0 ≤ position) × (position ≤ get_or uses.last_gets op.c 0)
+  pub jumps : (label : ℕ) → is_jump_to label op ≡ true → get_or uses.first_jumps label 0 ≤ position
+
+abbrev pub IsRaised : (old new : List ℕ) → Type 0
+IsRaised old new =
+    (length new ≡ length old) × ((index : ℕ) → get_or old index 0 ≤ get_or new index 0)
+
+abbrev pub IsLowered : (old new : List ℕ) → Type 0
+IsLowered old new =
+    (length new ≡ length old) × ((index : ℕ) → get_or new index 0 ≤ get_or old index 0)
+
+pub record Widens (old new : Uses) : Type 0 where
+  pub last_reads : IsRaised old.last_reads new.last_reads
+  pub first_gets : IsLowered old.first_gets new.first_gets
+  pub last_gets : IsRaised old.last_gets new.last_gets
+  pub first_jumps : IsLowered old.first_jumps new.first_jumps
+
+abbrev pub CoversBelow : Uses → Builder → (bound : ℕ) → Type 0
+CoversBelow uses b bound =
+    HasTables uses b
+    × ((position : ℕ) → position < bound → HasNoted uses (op_at (program_of b) position) position)
+
+abbrev pub Covers : Uses → Builder → Type 0
+Covers uses b = CoversBelow uses b (length b.ops)
+
+abbrev pub is_read_from : Uses → (end index : ℕ) → Bool
+is_read_from uses end index = leb end (get_or uses.last_reads index 0)
+
+abbrev pub is_read_outside : Uses → (start end variable : ℕ) → Bool
+is_read_outside uses start end variable =
+    ltb (get_or uses.first_gets variable 0) start || leb end (get_or uses.last_gets variable 0)
+
+-- ## The check
+
+abbrev pub IsUnaimed : Uses → (start : ℕ) → Op → Type 0
+IsUnaimed uses start op = op.kind ≡ Kind.Label → start ≤ get_or uses.first_jumps op.c 0
+
+mod _ (old new : Span) (uses : Uses) where
+  abbrev pub is_read : ℕ → Bool
+  is_read = is_read_from uses (old.start + old.len)
+
+  abbrev pub is_kept : ℕ → Bool
+  is_kept = is_read_outside uses old.start (old.start + old.len)
+
+  abbrev pub CanCheck : Type 0
+  CanCheck = Fits old × Fits new × IsOwn old × IsBeside old new × HasTables uses old.b.now
+
+  pub record IsChecked (position : ℕ) : Type 0 where
+    pub is_place : IsPlace (text_of old) (text_of new) is_read is_kept position
+    pub is_unaimed : IsUnaimed uses old.start ((text_of old).op position)
+    pub sets_existing :
+        ((text_of new).op position).kind ≡ Kind.Set
+        → ((text_of new).op position).c < length old.b.now.variables
+
+  abbrev pub AreChecked : (bound : ℕ) → Type 0
+  AreChecked bound =
+      (position : ℕ) → (old.start ≤ position) × (position < bound) → IsChecked position
+
+  abbrev pub AgreeOn : Order → Type 0
+  AgreeOn = Agree (text_of old) (text_of new) is_read is_kept
+
+  abbrev pub AlwaysAgree : Type 0
+  AlwaysAgree =
+      (order : Order)
+      → ¬ (order ≡ Order.Unordered) ⊎ (is_floats old.pair.family ≡ true)
+      → AgreeOn order
+
+  abbrev pub Accepts : Type 0
+  Accepts =
+      IsAccepted (text_of old) (text_of new) is_read is_kept × AreChecked (old.start + old.len)
+
+  mod _ (cells new_cells : List Cell) where
+    abbrev pub HoldSame : Op → Type 0
+    HoldSame op =
+        op.kind ≡ Kind.Set
+        → is_kept op.c ≡ true
+        → held (text_of old) (cells_of cells) op.c ≡ held (text_of new) (cells_of new_cells) op.c
+
+    pub record LeaveSame (index : ℕ) : Type 0 where
+      pub value :
+          is_read (old.start + index) ≡ true
+          → ¬ (((text_of old).op (old.start + index)).kind ≡ Kind.Constant)
+          → (bits : ℕ) × (cells_of cells index ≡ Cell.Word bits)
+            × (cells_of new_cells index ≡ Cell.Word bits)
+      pub set_before : HoldSame ((text_of old).op (old.start + index))
+      pub set_now : HoldSame ((text_of new).op (old.start + index))
+
+pub record MayReplace (b : Builder) (fresh : List Op) (start : ℕ) (uses : Uses) : Type 0 where
+  pub old : Span
+  pub new : Span
+  pub are_of : (old.b.now ≡ b) × (new.ops.now ≡ fresh) × (new.offset ≡ 0)
+  pub place : (old.start ≡ start) × (old.len ≡ length fresh) × (0 < old.len)
+  pub can_check : CanCheck old new uses
+  pub accepts : Accepts old new uses
+
+-- ## The search
+
+abbrev pub CanPlan : Span → Uses → Type 0
+CanPlan it uses = CanRun it × IsOwn it × HasTables uses it.b.now
+
+abbrev pub CanWrite : Span → Uses → Planner → Type 0
+CanWrite it uses planner = CanPlan it uses × (length planner.fresh ≡ it.len)
+
+abbrev pub StillWrites : (old new : Planner) → Type 0
+StillWrites old new = (length new.fresh ≡ length old.fresh) × (new.results ≡ old.results)
+
+abbrev pub IsPlanned : Builder → List Op → (start : ℕ) → Type 0
+IsPlanned b fresh start = (0 < length fresh) × (start + length fresh ≤ length b.ops)
+
+-- ## The pass
+
+abbrev pub IsReady : Builder → Type 0
+IsReady b = IsShaped (program_of b) × IsCounted b × IsIndexed b × (b.links ≡ [])
+
+abbrev pub Betters : (old new : Builder) → Type 1
+Betters old new =
+    Improves (program_of old) (program_of new) × IsCounted new × IsIndexed new × (new.links ≡ [])
+
+pub data AreReplaced (first : Program) : Program → Type 0 where
+  unchanged : AreReplaced first first
+  replaced : {middle last : Program}
+      → AreReplaced first middle
+      → Replaces middle last
+      → AreReplaced first last
+
+abbrev pub Advances : (old new : Builder) → Type 0
+Advances old new = AreReplaced (program_of old) (program_of new) × IsReady new
+
+-- The first `count` new operations are in their places.
+pub record HasPut (old new : Builder) (fresh : List Op) (start count : ℕ) : Type 0 where
+  pub rest : new ≡ record old { ops = new.ops }
+  pub size : length new.ops ≡ length old.ops
+  pub ops : (position : ℕ)
+      → op_at (program_of new) position
+        ≡ cond
+            (leb start position && ltb position (start + count))
+            (get_or fresh (position - start) nothing)
+            (op_at (program_of old) position)
+
+abbrev pub MayPut : Builder → List Op → (start : ℕ) → Type 0
+MayPut b fresh start =
+    (start + length fresh ≤ length b.ops)
+    × (length b.ops < 2 ^ 31)
+    × ((index : ℕ) → index < length fresh → HasNamed b (get_or fresh index nothing))

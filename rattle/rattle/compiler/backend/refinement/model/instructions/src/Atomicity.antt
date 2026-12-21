@@ -1,0 +1,69 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An instruction is atomic if, apart from fetching and translating, it makes just one request.
+
+from Prim.Native.Nat use ℕ, ◌%◌
+from RattleX86Execution.Environment use Environment, Permits, context_of
+from RattleX86Execution.Trees use Space
+from RattleX86Execution.User use IsFlat, IsUserState
+from RattleX86Instructions.Operands use offset_of
+from X86.Base.Address use Contents
+from X86.Base.Bits use toNat
+from X86.Base.Size use Size, bytes
+use X86.Base.Table
+from X86.Init use Bool, false, some, true, ◌≡◌
+from X86.Insn.Instr use exec
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Regs use Regs
+from X86.State.Translation use AccessKind, Translation
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Address
+from std.List use map
+
+-- That request meets `IsAccess`, and may get any answer, since other threads share the word. After
+-- it the tree returns at once, so a fault never repeats it. `Then` is told whether it was made.
+abbrev pub at_most_once : {A : Type 0}
+    → Space
+    → (IsAccess : Req → Type 0) → Contents
+    → (Then : A → Bool → Type 0) → Prog A
+    → (has_asked : Bool) → Type 0
+at_most_once _ _ _ Then (Prog.ret result) has_asked = Then result has_asked
+at_most_once _ _ _ _ (Prog.exit (Exit.raise _)) has_asked = has_asked ≡ false
+at_most_once _ _ _ _ (Prog.exit _) _ = ⊥
+at_most_once space IsAccess memory Then (Prog.ask (Req.fetch places) next) has_asked =
+    (has_asked ≡ false)
+    × at_most_once space IsAccess memory Then (next (some (map (Table.get memory) places))) false
+at_most_once space IsAccess memory Then (Prog.ask (Req.translate address access) next) has_asked =
+    (has_asked ≡ false)
+    × ((found : Translation)
+        → space.Translates address access found
+        → at_most_once space IsAccess memory Then (next found) false)
+at_most_once space IsAccess memory Then (Prog.ask request next) has_asked =
+    (has_asked ≡ false)
+    × IsAccess request
+    × ((answer : Req-Ans request) → at_most_once space IsAccess memory Then (next answer) true)
+
+-- The same from the start of a tree.
+pub record AtMostOnce {A : Type 0} (env : Environment) (IsAccess : Req → Type 0) (memory : Contents)
+    (tree : Prog A) (Then : A → Bool → Type 0) : Type 0 where
+  pub out : at_most_once env.space IsAccess memory Then tree false
+
+-- The instruction makes such a request exactly when `asks`, and doesn't turn on single steps.
+abbrev pub OnlyAsks :
+    Environment → (IsAccess : Req → Type 0) (asks : Bool) → Contents → Instr → Regs → Type 1
+OnlyAsks env IsAccess asks memory instruction regs =
+    (Then : Unit → Regs → Bool → Type 0)
+    → ((after : Regs) → after.systemFlags.tf ≡ false → Then tt after asks)
+    → AtMostOnce env IsAccess memory (exec instruction (context_of env) regs)
+        λ result. Then result.0 result.1
+
+-- The operand is the aligned word at `first`, which the program may access in this way.
+pub record IsAlignedWord (env : Environment) (regs : Regs) (address : Address) (kind : AccessKind)
+    (first : ℕ) (size : Size) : Type 0 where
+  pub is_user : IsUserState regs
+  pub is_flat : IsFlat address.seg
+  pub is_at : toNat (offset_of address regs) ≡ first
+  pub is_aligned : first % bytes size ≡ 0
+  pub permitted : Permits env kind first (bytes size)

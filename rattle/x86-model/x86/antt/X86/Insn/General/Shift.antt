@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Shifts and rotates.
+use X86.Arith.Scalar.{
+  Direction-lastOut, Direction-pick, Direction-rotateWithCarry, Direction-shiftIn, PlainShift-op,
+  ShiftOp-apply, ShiftOp-carry, countBits, resultFlags,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size, Size16Up-bits, Size16Up-size, Size32Up-size, bits as Size-bits}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.ChipResult.ChipResult.{
+  longShld, longShrd, rcl, rcr, rol, rolImm, ror, rorImm, sar, shl, shld, shr, shrd,
+}
+use X86.Config.Choice.{Choice}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, Nat, [], addNat, eqBool, eqNat, false, true, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌++◌, ◌==◌, ◌∷◌,
+}
+use X86.Insn.General.FlagChange
+use X86.Insn.General.FlagChange.{FlagChange, FlagEffect-write, undefinedFlags}
+use X86.Insn.General.FlagChange.FlagChange.{exact, leaving}
+use X86.Insn.ReadWrite.{
+  Ndd-flagsFirst, Ndd-modify, Ndd-unlocked, RegMem-read, ShiftCount-read, modifyMem, readGpr,
+  readMem, writeGpr,
+}
+use X86.Sem.Registers.{gpr}
+use X86.Sem.Sem.{Sem, pure, quirk, regs, shows, showsIf, undefinedResult, when, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Flag, Flags}
+use X86.Syntax.General.{Direction, FlagEffect, Shift, ShiftOp}
+use X86.Syntax.General.Shift.{carryRotate, doubleShift, rorx, shift, shiftx}
+use X86.Syntax.General.ShiftOp.{rol, ror, sar, shl, shr}
+use X86.Syntax.Operand.{Lock, Ndd, RegMem, ShiftCount}
+use X86.Syntax.Operand.Ndd.{inPlace, into}
+use X86.Syntax.Operand.RegMem.{mem, reg}
+use X86.Syntax.Operand.ShiftCount.{cl, imm}
+
+-- CF and OF after a shift or rotate of `a` to `x` by a count other than zero.
+unfoldable pub movedFlags : {n : Nat} (a x : Bits n) (carry : Bool) (f : Flags) → Flags
+movedFlags a x carry f = record f { cf = carry; of = Bits.msb a != Bits.msb x }
+
+unfoldable pub rotateFlags :
+    {n : Nat} (u : ChipResult) (a x : Bits n) (k : Nat) (carry : Bool) → FlagChange
+rotateFlags {n} u a x k carry =
+    if k == 1
+    then exact (movedFlags a x carry)
+    else leaving (movedFlags a x carry) [ Flag.of ] u [ a, x, Bits.ofNat n k ]
+
+-- AF is undefined, and so are CF and OF if said so. OF is defined for a count of one.
+unfoldable pub shiftFlags :
+    {n : Nat} (u : ChipResult) (a x : Bits n) (k : Nat) (carry freeCarry freeOverflow : Bool)
+    → FlagChange
+shiftFlags {n} u a x k carry freeCarry freeOverflow =
+    let cf = if freeCarry then [ Flag.cf ] else [] in
+    let of = if freeOverflow && k != 1 then [ Flag.of ] else [] in
+    leaving (λ f. resultFlags x (movedFlags a x carry f)) (Flag.af ∷ cf ++ of) u
+      [ a, x, Bits.ofNat n k ]
+
+-- Whether the processor leaves one more flag undefined: CF after a long shift, OF after SAR.
+unfoldable pub ShiftOp-loose : (n k : Nat) → ShiftOp → Sem Bool
+ShiftOp-loose n k rol = pure false
+ShiftOp-loose n k ror = pure false
+ShiftOp-loose n k shl = do pure (n ≤ᵇ k && (← quirk Quirk.longShiftFreesCarry))
+ShiftOp-loose n k shr = do pure (n ≤ᵇ k && (← quirk Quirk.longShiftFreesCarry))
+ShiftOp-loose n k sar = shows Choice.sarFreesOverflow
+
+-- A `direct` shift is of a register by a constant.
+module _ {n : Nat} (a x : Bits n) (k : Nat) (carry direct loose : Bool) where
+  unfoldable pub ShiftOp-flags : ShiftOp → FlagChange
+  ShiftOp-flags rol = rotateFlags (if direct then rolImm else rol) a x k carry
+  ShiftOp-flags ror = rotateFlags (if direct then rorImm else ror) a x k carry
+  ShiftOp-flags shl = shiftFlags shl a x k carry loose true
+  ShiftOp-flags shr = shiftFlags shr a x k carry loose true
+  ShiftOp-flags sar = shiftFlags sar a x k carry false loose
+
+unfoldable pub ShiftCount-masked : (count : ShiftCount) (size : Size) → Sem Nat
+ShiftCount-masked count size = do pure (Bits.field (← ShiftCount-read count) 0 (countBits size))
+
+unfoldable pub ShiftCount-isDirect :
+    {size : Size} → ShiftCount → Ndd (RegMem size) (RegMem size) → Bool
+ShiftCount-isDirect (imm _) (inPlace (reg _)) = true
+ShiftCount-isDirect (imm _) (into _ (reg _)) = true
+ShiftCount-isDirect _ _ = false
+
+unfoldable pub ShiftCount-isConstant : ShiftCount → Bool
+ShiftCount-isConstant (imm _) = true
+ShiftCount-isConstant cl = false
+
+-- Apply `f`, a shift by `k`, and return the old value.
+unfoldable pub shiftBy : {size : Size} (k : Nat) (f : Bits (Size-bits size) → Bits (Size-bits size))
+    → Ndd (RegMem size) (RegMem size)
+    → Sem (Bits (Size-bits size))
+shiftBy {size} k f (inPlace (mem a)) = do
+  skips ← showsIf Choice.shiftByZeroSkipsStore (k == 0)
+  if skips then readMem size a else modifyMem Lock.unlocked a f
+shiftBy k f dst = Ndd-modify (Ndd-unlocked dst) f
+
+-- Apply `f`, a shift by `k`, and set the flags from the old and new values.
+unfoldable pub shiftWithFlags :
+    {size : Size} (count : ShiftCount) (k : Nat) (f : Bits (Size-bits size) → Bits (Size-bits size))
+    (dst : Ndd (RegMem size) (RegMem size)) (flags : (old new : Bits (Size-bits size)) → Sem Unit)
+    → Sem Unit
+shiftWithFlags count k f dst flags = do
+  when (k != 0 && ShiftCount-isConstant count)
+      (Ndd-flagsFirst (λ a. flags a (f a)) (Ndd-unlocked dst))
+  a ← shiftBy k f dst
+  when (k != 0) (flags a (f a))
+
+-- Leave the result and the flags undefined.
+unfoldable pub shiftTooFar :
+    {size : Size} (effect : FlagEffect) (direction : Direction) (fill : Bits (Size-bits size))
+    (count : ShiftCount) (k : Nat) (dst : Ndd (RegMem size) (RegMem size))
+    → Sem Unit
+shiftTooFar {size} effect direction fill count k dst = do
+  f ← undefinedResult (Direction-pick longShld longShrd direction) (Size-bits size)
+  shiftWithFlags count k (λ a. f [ Bits.toNat a, Bits.toNat fill, k ]) dst
+      λ a _.
+        FlagEffect-write
+          (undefinedFlags (Direction-pick shld shrd direction)
+            [ a, fill, Bits.ofNat (Size-bits size) k ])
+          effect
+
+unfoldable pub run : Shift → Sem Unit
+run (shift op size dst count effect) = do
+  k ← ShiftCount-masked count size
+  shiftWithFlags count k (λ a. ShiftOp-apply a k op) dst
+      λ a x. do
+        FlagEffect-write
+            (ShiftOp-flags a x k (ShiftOp-carry a x k op) (ShiftCount-isDirect count dst)
+              (← ShiftOp-loose (Size-bits size) k op) op)
+            effect
+run (doubleShift direction size dst fill count effect) = do  -- SHLD SHRD
+  k ← ShiftCount-masked count (Size16Up-size size)
+  b ← readGpr (Size16Up-size size) fill
+  if Size16Up-bits size <ᵇ k
+      then shiftTooFar effect direction b count k dst
+      else shiftWithFlags count k (λ a. Direction-shiftIn a b k direction) dst
+          λ a x.
+            FlagEffect-write
+              (shiftFlags (Direction-pick shld shrd direction) a x k
+                (Direction-lastOut a k direction) false true)
+              effect
+run (carryRotate direction size dst count) = do  -- RCL RCR
+  k ← ShiftCount-masked count size
+  let carry = (← regs).flags.cf
+  a ←
+      shiftBy k (λ a. Bits.zext (Size-bits size) (Direction-rotateWithCarry carry a k direction))
+        dst
+  let x = Direction-rotateWithCarry carry a k direction
+  when (k != 0) (
+      FlagChange.write (
+        rotateFlags (Direction-pick rcl rcr direction) a (Bits.zext (Size-bits size) x) k
+          (Bits.msb x)))
+run (shiftx plain size dst src count) = do  -- SHLX SHRX SARX
+  let k = Bits.field (← gpr count) 0 (countBits (Size32Up-size size))
+  writeGpr (Size32Up-size size) dst (ShiftOp-apply (← RegMem-read src) k (PlainShift-op plain))
+run (rorx size dst src count) = do
+  writeGpr (Size32Up-size size) dst (ShiftOp-apply (← RegMem-read src) (Bits.toNat count) ror)

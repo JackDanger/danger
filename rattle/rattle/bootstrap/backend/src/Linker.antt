@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The file, in pieces that separate processes compute. Hints say where everything goes. They aren't
+-- trusted: a wrong one only makes some piece `none`.
+--
+-- A piece is a list of 64-bit words, each with its first byte lowest. The file is all of them in order.
+
+pub mod Directory
+pub mod Header
+pub mod Slots
+pub mod Quick
+from Prim.Native.Nat use max, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals, section-Section as Section
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use Start, symbol-Symbol as Symbol
+from RattleLanguage.Options use all, any, bind, is_some, only_if
+from RattleMini.Code use Code
+from RattleMini.Item use Item, routine_item
+from RattleMini.Linker.Directory use
+    Batch, Hints, batches_before, entries_of, in_pages, offset_of, places, same_symbol, start_of
+from RattleMini.Linker.Header use header_page
+from RattleMini.Linker.Quick use lay_code
+from RattleMini.Linker.Slots use is_from_runtime, item_named, lay, pointer_list
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, replicate
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Job : Type 0 where
+  header : Job
+  pointers : Batch → Job
+  items : Section → Batch → Job
+  padding : (size : ℕ) → Job  -- after a section of this size
+
+-- The batches follow each other, from `start` to `end`.
+abbrev pub are_adjacent : (start end : ℕ) → List Batch → Bool
+are_adjacent start end [] = eqb start end
+are_adjacent start end (first ∷ rest) = eqb first.start start && are_adjacent first.end end rest
+
+abbrev pub pointer_bytes : List Batch → ℕ
+pointer_bytes [] = 0
+pointer_bytes (first ∷ rest) = first.pointers + pointer_bytes rest
+
+abbrev pub are_distinct : List Definition → Bool
+are_distinct [] = true
+are_distinct (first ∷ rest) =
+    not (any (λ it. same_symbol (symbol_of it) (symbol_of first)) rest) && are_distinct rest
+
+unfoldable pub pack : (bytes : List ℕ) → Option (List ℕ)
+pack [] = some []
+pack (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest) =
+    elim (ltb (max (max (max a b) (max c d)) (max (max e f) (max g h))) 256) [
+      | true ↦ bind (pack rest) λ later. some (
+          (((((((h * 256 + g) * 256 + f) * 256 + e) * 256 + d) * 256 + c) * 256 + b) * 256 + a)
+          ∷ later)
+      | false ↦ none
+    ]
+pack _ = none
+
+mod _ (hints : Hints) where
+  abbrev pub batches_in : Section → List Batch
+  batches_in Rodata = batches_before hints.rodata []
+  batches_in Text = batches_before hints.text []
+  batches_in Data = batches_before hints.variables []
+  batches_in Bss = batches_before hints.bss []
+  batches_in ThreadLocals = batches_before hints.locals []
+  batches_in _ = []
+
+  abbrev pub jobs_in : Section → List Job
+  jobs_in section = map (items section) (batches_in section)
+
+  unfoldable pub jobs : List Job
+  jobs =
+      header
+      ∷ (map pointers (batches_in Data)
+          ++ padding hints.sizes.pointers
+            ∷ (jobs_in Rodata
+                ++ padding hints.sizes.rodata
+                  ∷ (jobs_in Text
+                      ++ padding hints.sizes.text
+                        ∷ (jobs_in Data
+                            ++ padding hints.sizes.variables
+                              ∷ (jobs_in Bss ++ jobs_in ThreadLocals)))))
+
+  abbrev pub is_filled : Section → (size : ℕ) → Bool
+  is_filled section size =
+      let start = start_of hints.sizes section in
+      are_adjacent start (start + size) (batches_in section)
+
+  abbrev pub is_placed : Definition → Bool
+  is_placed it = elim (item_named (symbol_of it)) [
+    | some item ↦ is_from_runtime item && is_some (places hints item)
+    | none ↦ false
+  ]
+
+  -- All that no single batch can check.
+  unfoldable pub is_whole : (runtime : List Definition) → Bool
+  is_whole runtime =
+      is_filled Rodata hints.sizes.rodata
+      && (is_filled Text hints.sizes.text
+          && (is_filled Data hints.sizes.variables
+              && (is_filled Bss hints.sizes.bss
+                  && (is_filled ThreadLocals hints.sizes.locals
+                      && (eqb (pointer_bytes (batches_in Data)) hints.sizes.pointers
+                          && (ltb
+                                (start_of hints.sizes ThreadLocals
+                                  + in_pages hints.sizes.locals
+                                  + 8 * 4096)
+                                (2 ^ 31)
+                              && (is_some (places hints (routine_item Start))
+                                  && (are_distinct runtime && all is_placed runtime))))))))
+
+  -- Only some pieces need the runtime, so it waits to be computed.
+  mod _ (runtime : Unit {0} → List Definition)
+      (define : Item → (offset : ℕ) → Option Contents) where
+    unfoldable pub bytes_for : Job → Option (List ℕ)
+    bytes_for header =
+        only_if (is_whole (runtime tt))
+          (header_page hints.sizes (offset_of hints (Symbol.Runtime Start)))
+    bytes_for (pointers batch) =
+        bind (pointer_list hints runtime define (entries_of batch))
+          λ bytes. only_if (eqb (length bytes) batch.pointers) bytes
+    bytes_for (items section batch) =
+        lay hints runtime define section batch.end batch.start (entries_of batch)
+    bytes_for (padding size) = some (replicate (in_pages size - size) 0)
+
+    unfoldable pub piece_for : Job → Option (List ℕ)
+    piece_for job = bind (bytes_for job) pack
+
+    -- `code_for` gives the code that `define` has the bytes of.
+    mod _ (code_for : Item → (offset : ℕ) → Option Code) where
+      unfoldable pub quick_piece_for : Job → Option (List ℕ)
+      quick_piece_for (items Text batch) =
+          elim (lay_code hints code_for batch.end batch.start (entries_of batch)) [
+            | some words ↦ some words
+            | none ↦ piece_for (items Text batch)
+          ]
+      quick_piece_for job = piece_for job
+
+      unfoldable pub piece : (index : ℕ) → Option (List ℕ)
+      piece index = bind (get_elem? jobs index) quick_piece_for
+
+  unfoldable pub piece_count : ℕ
+  piece_count = length jobs

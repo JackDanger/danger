@@ -1,0 +1,496 @@
+-- ===-- Range reduction for double precision sin/cos/tan -*- C++ --------*-===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- One lane of each function in `faithful/`.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+use Rattle.core.specs.Numbers.Elementary.Models.Exp as Exp
+use Rattle.core.specs.Numbers.Elementary.Models.Log as Log
+use Rattle.core.specs.Numbers.Elementary.Models.Power as Power
+use Rattle.core.specs.Numbers.Elementary.Models.Trig as Trig
+from Rattle.core.specs.Numbers.F64 use narrowed
+from RattleFloats.Ieee use
+    Float, Format, add, binary32, binary64, canonical_nan, canonicalize, div, hid, le, lt, mul,
+    mul_add, of_bits, ones, sub, to_bits, top, with_sign
+from RattleFloats.Support.Numbers use leb, ltb
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub Constant : Type 0
+Constant = Float × Float
+
+abbrev pub constant : Format → Constant → Float
+constant binary32 it = canonicalize it.0
+constant binary64 it = canonicalize it.1
+
+abbrev pub both : (narrow wide : ℕ) → Constant
+both narrow wide = (of_bits binary32 narrow, of_bits binary64 wide)
+
+abbrev pub lit : Format → (narrow wide : ℕ) → Float
+lit f narrow wide = constant f (both narrow wide)
+
+abbrev pub shift : Format → Float
+shift f = lit f 0x4b400000 0x4338000000000000
+
+abbrev pub one : Format → Float
+one f = lit f 0x3f800000 0x3ff0000000000000
+
+abbrev pub half : Format → Float
+half f = lit f 0x3f000000 0x3fe0000000000000
+
+unfoldable pub if_below : (x y first second : Float) → Float
+if_below x y first second = cond (lt x y) first second
+
+-- A result, and whether its argument was in range.
+abbrev pub Attempt : Type 0
+Attempt = Float × Bool
+
+-- ---- Bits
+
+abbrev pub plus_low_bits : Format → (weight : ℕ) (x shifted : Float) → Float
+plus_low_bits f weight x shifted =
+    canonicalize
+      (of_bits f ((to_bits f x + to_bits f shifted * weight % (2 * top f)) % (2 * top f)))
+
+unfoldable pub scaled : Format → (x shifted : Float) → Float
+scaled f = plus_low_bits f (hid f)
+
+unfoldable pub flipped : Format → (x shifted : Float) → Float
+flipped f = plus_low_bits f (top f)
+
+-- The bits of the last float below the root of 1 / 2, and those of the shift.
+abbrev pub root_bits : Format → ℕ
+root_bits binary32 = 0x3f3504f3
+root_bits binary64 = 0x3fe6a09e667f3bcc
+
+abbrev pub shift_bits : Format → ℕ
+shift_bits binary32 = 0x4b400000
+shift_bits binary64 = 0x4338000000000000
+
+unfoldable pub doublings : Format → Float → Float
+doublings f x =
+    let biased = (top f + root_bits f + 2 * top f - to_bits f x) % (2 * top f) / hid f in
+    canonicalize (of_bits f ((biased + (shift_bits f - top f / hid f)) % (2 * top f)))
+
+unfoldable pub is_within : Format → (limit : Constant) → Float → Bool
+is_within f limit x = le (with_sign false x) (constant f limit)
+
+unfoldable pub is_normal : Format → Float → Bool
+is_normal f x = leb (hid f) (to_bits f x) && ltb (to_bits f x) (ones f * hid f)
+
+-- ---- Polynomials, whose coefficients are given as bits
+
+abbrev pub horner : Format → List ℕ → Float → Float
+horner f [] _ = canonical_nan
+horner f [ last ] _ = canonicalize (of_bits f last)
+horner f (first ∷ later) x = mul_add f x (horner f later x) (canonicalize (of_bits f first))
+
+abbrev pub by_pairs : Format → List ℕ → Float → Float
+by_pairs f (even ∷ odd ∷ next ∷ later) x =
+    mul_add f (mul f x x) (by_pairs f (next ∷ later) x) (horner f [ even, odd ] x)
+by_pairs f last x = horner f last x
+
+abbrev pub exp_terms : Format → List ℕ
+exp_terms binary32 = [ 0x3f000000, 0x3e2aaa47, 0x3d2aaa6d, 0x3c091def, 0x3ab6ae78 ]
+exp_terms binary64 = [ 0x3fe000000000000c, 0x3fc555555555555c, 0x3fa555555554fe1b,
+    0x3f8111111110e8dc, 0x3f56c16c18601cf1, 0x3f2a01a01b4f1dda, 0x3efa01995c8fcf1e,
+    0x3ec71ddec6f8a0e9, 0x3e928b0e99f1218c, 0x3e5af724a8d97066 ]
+
+abbrev pub exp2_terms : Format → List ℕ
+exp2_terms binary32 = [ 0x3e75fdf2, 0x3d6357b9, 0x3c1d93b2, 0x3aaf86e6, 0x39230af1 ]
+exp2_terms binary64 = [ 0x3fcebfbdff82c5a5, 0x3fac6b08d704a18a, 0x3f83b2ab6fb9ff5c,
+    0x3f55d87fe78870f3, 0x3f24309130f2dec3, 0x3eeffcbfce4359df, 0x3eb62bfc6d0a2bca,
+    0x3e7b5241023f6c78, 0x3e3e61ca1af39a08, 0x3dfeb1a0645db886 ]
+
+abbrev pub atanh_terms : Format → List ℕ
+atanh_terms binary32 = [ 0x3eaaaabd, 0x3e4caf6b, 0x3e18f044 ]
+atanh_terms binary64 = [ 0x3fd5555555555592, 0x3fc999999997ff32, 0x3fc24924941dfb39,
+    0x3fbc71c52158c1fe, 0x3fb74663cb7ba395, 0x3fb39a1ecddfcd85, 0x3fb2f039f3045e9a ]
+
+abbrev pub tail_terms : Format → List ℕ
+tail_terms binary32 = [ 0x3f1999c0, 0x3edb3de0, 0x3eb3dc65 ]
+tail_terms binary64 = [ 0x3fe3333333333464, 0x3fdb6db6db683c26, 0x3fd555555a20b5c2,
+    0x3fd1745af6afd833, 0x3fcd8ae61eb42dff, 0x3fc973fe10721f29, 0x3fc9563f1ab693cd ]
+
+abbrev pub sine_terms : Format → List ℕ
+sine_terms binary32 = [ 0xbd2aaa90, 0x3c088723, 0xb94fac0b, 0x362e4153 ]
+sine_terms binary64 = [ 0xbfa5555555555553, 0x3f811111111110a2, 0xbf2a01a01a012e06,
+    0x3ec71de3a51d8d88, 0xbe5ae64547eb1af5, 0x3de6123b8ae95d88, 0xbd6ae3e7e0b107f9,
+    0x3ce87b18e6f044cd ]
+
+abbrev pub tanh_terms : Format → List ℕ
+tanh_terms binary32 = [ 0xbeaaaaa7, 0x3e0882d2, 0xbd57f166 ]
+tanh_terms binary64 = [ 0xbfd55555555554bd, 0x3fc11111110e0d32, 0xbfaba1ba1174aafb,
+    0x3f9664eca1b3e827, 0xbf8223c83a5e8a87, 0x3f6c3868829ed98b ]
+
+abbrev pub curve : Format → List ℕ → Float → Float
+curve binary32 = horner binary32
+curve binary64 = by_pairs binary64
+
+abbrev pub exp_curve : Format → Float → Float
+exp_curve f = curve f (exp_terms f)
+
+abbrev pub exp2_curve : Format → Float → Float
+exp2_curve f = curve f (exp2_terms f)
+
+abbrev pub atanh_curve : Format → Float → Float
+atanh_curve f = horner f (atanh_terms f)
+
+abbrev pub atanh_tail : Format → Float → Float
+atanh_tail f = horner f (tail_terms f)
+
+abbrev pub sine_curve : Format → Float → Float
+sine_curve f = horner f (sine_terms f)
+
+abbrev pub tanh_curve : Format → Float → Float
+tanh_curve f = horner f (tanh_terms f)
+
+-- ---- Exponentials
+
+abbrev pub ln_2_high : Constant
+ln_2_high = both 0x3f317218 0x3fe62e42fefa39ef
+
+abbrev pub power : Format → (slope curve r : Float) → Float
+power f slope curve r = mul_add f r (mul_add f r curve slope) (one f)
+
+abbrev pub exp_limit : Constant
+exp_limit = both 0x42ad0000 0x4086180000000000
+
+abbrev pub per_two : Format → Float
+per_two f = lit f 0x3fb8aa3b 0x3ff71547652b82fe
+
+abbrev pub back_high : Format → Float
+back_high f = lit f 0xbf317218 0xbfe62e42fefa39ef
+
+abbrev pub back_low : Format → Float
+back_low f = lit f 0x3102e308 0xbc7abc9e3b39803f
+
+abbrev pub exp_parts : Format → Float → Float × Float
+exp_parts f x =
+    let shifted = mul_add f x (per_two f) (shift f) in
+    let twos = sub f shifted (shift f) in
+    let r = mul_add f twos (back_low f) (mul_add f twos (back_high f) x) in
+    (power f (one f) (exp_curve f r) r, shifted)
+
+abbrev pub exp_attempt : Format → Float → Attempt
+exp_attempt f x = (scaled f (exp_parts f x).0 (exp_parts f x).1, is_within f exp_limit x)
+
+abbrev pub exp2_limit : Constant
+exp2_limit = both 0x42fa0000 0x408fe80000000000
+
+abbrev pub exp2_parts : Format → Float → Float × Float
+exp2_parts f x =
+    let shifted = add f x (shift f) in
+    let r = sub f x (sub f shifted (shift f)) in
+    (power f (constant f ln_2_high) (exp2_curve f r) r, shifted)
+
+abbrev pub exp2_attempt : Format → Float → Attempt
+exp2_attempt f x = (scaled f (exp2_parts f x).0 (exp2_parts f x).1, is_within f exp2_limit x)
+
+-- ---- Logarithms
+
+abbrev pub Pair : Type 0
+Pair = Constant × Constant
+
+abbrev pub below_shift : Format → Float
+below_shift f = lit f 0x4b3fffff 0x4337ffffffffffff
+
+abbrev pub ratio : Format → (m : Float) → Float
+ratio f m = div f (sub f (half f) m) (add f (half f) m)
+
+-- The logarithm but for its twos' high part.
+abbrev pub log_rest : Format → (of_two factor : Pair) (twos m : Float) → Float
+log_rest f of_two factor twos m =
+    let gap = sub f (half f) m in
+    let s = ratio f m in
+    let square = mul f s s in
+    let low = mul_add f (mul f s square) (atanh_curve f square) (mul_add f s gap (sub f gap s)) in
+    let lows = mul_add f s (constant f factor.1) (mul f twos (constant f of_two.1)) in
+    mul_add f s (constant f factor.0) (mul_add f low (constant f factor.0) lows)
+
+abbrev pub logarithm : Format → (of_two factor : Pair) → Float → Attempt
+logarithm f of_two factor x =
+    let shifted = doublings f x in
+    let twos = sub f (below_shift f) shifted in
+    (mul_add f twos (constant f of_two.0) (log_rest f of_two factor twos (scaled f x shifted)),
+      is_normal f x)
+
+abbrev pub ln_of_two : Pair
+ln_of_two = (ln_2_high, both 0xb102e308 0x3c7abc9e3b39803f)
+
+abbrev pub ln_factor : Pair
+ln_factor = (both 0xc0000000 0xc000000000000000, both 0 0)
+
+abbrev pub ln_attempt : Format → Float → Attempt
+ln_attempt f = logarithm f ln_of_two ln_factor
+
+abbrev pub log2_of_two : Pair
+log2_of_two = (both 0x3f800000 0x3ff0000000000000, both 0 0)
+
+abbrev pub log2_factor : Pair
+log2_factor = (both 0xc038aa3b 0xc0071547652b82fe, both 0xb3257060 0xbc8777d0ffda0d24)
+
+abbrev pub log2_attempt : Format → Float → Attempt
+log2_attempt f = logarithm f log2_of_two log2_factor
+
+abbrev pub log10_of_two : Pair
+log10_of_two = (both 0x3e9a209b 0x3fd34413509f79ff, both 0xb2760860 0xbc49dc1da994fd21)
+
+abbrev pub log10_factor : Pair
+log10_factor = (both 0xbf5e5bd9 0xbfebcb7b1526e50e, both 0x32ad91af 0xbc795355baaafad3)
+
+abbrev pub log10_attempt : Format → Float → Attempt
+log10_attempt f = logarithm f log10_of_two log10_factor
+
+-- ---- Powers
+
+abbrev pub two_high : Format → Float
+two_high f = lit f 0xbf851580 0xbff0a2b000000000
+
+abbrev pub two_low : Format → Float
+two_low f = lit f 0xb60fceeb 0xbec1f9dd5b9b40d7
+
+abbrev pub minus_two_low : Format → Float
+minus_two_low f = lit f 0x360fceeb 0x3ec1f9dd5b9b40d7
+
+abbrev pub twos_per_product : Format → Float
+twos_per_product f = lit f 0x3f76384f 0x3feec709dc3a03fd
+
+abbrev pub three : Format → Float
+three f = lit f 0x40400000 0x4008000000000000
+
+abbrev pub two_thirds : Format → Float
+two_thirds f = lit f 0x3f2aaaab 0x3fe5555555555555
+
+abbrev pub minus_three_halves : Format → Float
+minus_three_halves f = lit f 0xbfc00000 0xbff8000000000000
+
+abbrev pub ln_high : Format → (twos m : Float) → Float
+ln_high f twos m =
+    let s = ratio f m in mul_add f s (mul_add f s s (three f)) (mul f twos (two_high f))
+
+abbrev pub ln_low : Format → (twos m : Float) → Float
+ln_low f twos m =
+    let gap = sub f (half f) m in
+    let s = ratio f m in
+    let inner = mul_add f s s (three f) in
+    let lost = div f (mul_add f s gap (sub f gap s)) (sub f (one f) s) in
+    let left = mul_add f s inner (sub f (mul f twos (two_high f)) (ln_high f twos m)) in
+    let square = mul f s s in
+    let later =
+      mul_add f (mul f square square) (atanh_tail f square)
+        (mul_add f s s (sub f (three f) inner)) in
+    mul_add f s later (mul_add f lost (three f) (mul_add f twos (two_low f) left))
+
+abbrev pub long_exp : Format → (rough excess : Float) → Float
+long_exp f rough excess =
+    let high = mul_add f (sub f rough excess) (two_thirds f) (one f) in
+    let r = sub f high (one f) in
+    let lost = mul f (sub f (mul_add f r (minus_three_halves f) rough) excess) (two_thirds f) in
+    let bend = mul f (mul f r r) (exp_curve f r) in
+    add f high (mul_add f lost (add f high bend) bend)
+
+abbrev pub negated_product : Format → (y high : Float) → Float
+negated_product f y high = mul f (sub f (lit f 0 0) y) high
+
+abbrev pub raised : Format → (y high low : Float) → Float × Float
+raised f y high low =
+    let product = negated_product f y high in
+    let excess = mul_add f y low (mul_add f y high product) in
+    let shifted = mul_add f (sub f product excess) (twos_per_product f) (shift f) in
+    let twos = sub f shifted (shift f) in
+    (long_exp f (mul_add f twos (two_high f) product) (mul_add f twos (minus_two_low f) excess),
+      shifted)
+
+abbrev pub long_ln : Format → Float → Float × Float
+long_ln f x =
+    let twos = sub f (below_shift f) (doublings f x) in
+    let m = scaled f x (doublings f x) in (ln_high f twos m, ln_low f twos m)
+
+abbrev pub powf_parts : Format → (x y : Float) → Float × Float
+powf_parts f x y = raised f y (long_ln f x).0 (long_ln f x).1
+
+abbrev pub exponent_limit : Constant
+exponent_limit = both 0x60ad78ec 0x4415af1d78b58c40
+
+abbrev pub product_limit : Constant
+product_limit = both 0x43010000 0x4060200000000000
+
+abbrev pub powf_attempt : Format → (x y : Float) → Attempt
+powf_attempt f x y = (scaled f (powf_parts f x y).0 (powf_parts f x y).1,
+    is_normal f x
+      && (is_within f exponent_limit y
+          && is_within f product_limit (negated_product f y (long_ln f x).0)))
+
+-- ---- Angles
+
+abbrev pub angle_limit : Constant
+angle_limit = both 0x47000000 0x41cdcd6500000000
+
+abbrev pub per_half_turn : Format → Float
+per_half_turn f = lit f 0x3ea2f983 0x3fd45f306dc9c883
+
+abbrev pub quarter_turn : Format → Float
+quarter_turn f = lit f 0x3fc90fdb 0x3ff921fb54442d18
+
+abbrev pub pi_high : Format → Float
+pi_high f = lit f 0x40490fda 0x400921fb54442d18
+
+abbrev pub minus_pi_high : Format → Float
+minus_pi_high f = lit f 0xc0490fda 0xc00921fb54442d18
+
+abbrev pub pi_middle : Format → Float
+pi_middle f = lit f 0x34222169 0x3ca1a62633145c07
+
+abbrev pub pi_low : Format → Float
+pi_low f = lit f 0xa7772ced 0xb92f1976b7ed8fbc
+
+abbrev pub rest : Format → (count rough : Float) → Float
+rest f count rough = sub f rough (mul f count (pi_middle f))
+
+abbrev pub excess : Format → (count rough : Float) → Float
+excess f count rough =
+    mul_add f count (pi_low f) (mul_add f count (pi_middle f) (sub f (rest f count rough) rough))
+
+abbrev pub minus_eighth : Format → Float
+minus_eighth f = lit f 0xbe000000 0xbfc0000000000000
+
+abbrev pub minus_one : Format → Float
+minus_one f = lit f 0xbf800000 0xbff0000000000000
+
+abbrev pub cosine_slope : Format → Float
+cosine_slope f = lit f 0x3ed1eb85 0x3fda3d70a3d70a3d
+
+abbrev pub small_sin : Format → (r excess : Float) → Float
+small_sin f r excess =
+    let eighth = mul f r (minus_eighth f) in
+    let high = mul_add f eighth r (one f) in
+    let square = mul f r r in
+    let low = mul_add f square (sine_curve f square) (mul_add f eighth r (sub f (one f) high)) in
+    let minus_cosine = mul_add f square (cosine_slope f) (minus_one f) in
+    mul_add f r high (mul_add f r low (mul f excess minus_cosine))
+
+abbrev pub sin_parts : Format → Float → Float × Float
+sin_parts f x =
+    let shifted = mul_add f x (per_half_turn f) (shift f) in
+    let count = sub f shifted (shift f) in
+    let rough = mul_add f count (minus_pi_high f) x in
+    (small_sin f (rest f count rough) (excess f count rough), shifted)
+
+abbrev pub sin_attempt : Format → Float → Attempt
+sin_attempt f x = (flipped f (sin_parts f x).0 (sin_parts f x).1, is_within f angle_limit x)
+
+abbrev pub cos_parts : Format → Float → Float × Float
+cos_parts f x =
+    let shifted = mul_add f (add f x (quarter_turn f)) (per_half_turn f) (shift f) in
+    let count = sub f (sub f shifted (shift f)) (half f) in
+    let rough = mul_add f count (minus_pi_high f) x in
+    let gained = sub f (mul_add f count (pi_high f) rough) x in
+    (small_sin f (rest f count rough) (add f (excess f count rough) gained), shifted)
+
+abbrev pub cos_attempt : Format → Float → Attempt
+cos_attempt f x = (flipped f (cos_parts f x).0 (cos_parts f x).1, is_within f angle_limit x)
+
+-- ---- The hyperbolic tangent
+
+abbrev pub least_size : Format → Float
+least_size f = lit f 0x3089705f 0x3e112e0be826d695
+
+abbrev pub saturation : Format → Float
+saturation f = lit f 0x41a00000 0x4034000000000000
+
+abbrev pub twos_per_size : Format → Float
+twos_per_size f = lit f 0xc038aa3b 0xc0071547652b82fe
+
+abbrev pub step_high : Format → Float
+step_high f = lit f 0x3eb17218 0x3fd62e42fefa39ef
+
+abbrev pub step_low : Format → Float
+step_low f = lit f 0xb082e308 0x3c6abc9e3b39803f
+
+abbrev pub coarse : Format → Float
+coarse f = lit f 0x46400000 0x4298000000000000
+
+abbrev pub tanh_bend : Format → (r : Float) → Float
+tanh_bend f r = mul f (mul f r r) (tanh_curve f (mul f r r))
+
+abbrev pub inverse : Format → (power t : Float) → Float
+inverse f power t = div f (one f) (mul_add f (sub f (one f) power) t (add f (one f) power))
+
+abbrev pub guess : Format → (power t : Float) → Float
+guess f power t =
+    sub f
+      (mul_add f (mul_add f (add f (one f) power) t (sub f (one f) power)) (inverse f power t)
+        (coarse f))
+      (coarse f)
+
+abbrev pub corrected : Format → (power r low t : Float) → Float
+corrected f power r low t =
+    let q = guess f power t in
+    let below = sub f (one f) q in
+    let above = mul_add f q power power in
+    let slope = add f below above in
+    mul_add f (mul_add f low slope (mul_add f r slope (sub f below above))) (inverse f power t) q
+
+abbrev pub tanh_of_size : Format → (size twos power : Float) → Float
+tanh_of_size f size twos power =
+    let r = mul_add f twos (step_high f) size in
+    let t = mul_add f r (tanh_bend f r) r in
+    let low = mul_add f r (tanh_bend f r) (mul f twos (step_low f)) in
+    if_below twos (lit f 0 0) (corrected f power r low t) t
+
+abbrev pub tanh_parts : Format → Float → Float × Float
+tanh_parts f x =
+    let size = if_below (saturation f) x (saturation f) x in
+    let shifted = mul_add f size (twos_per_size f) (shift f) in
+    (tanh_of_size f size (sub f shifted (shift f)) (scaled f (one f) shifted), shifted)
+
+abbrev pub not_tiny : Format → (size : Float) → Float
+not_tiny f size = if_below (least_size f) size size (least_size f)
+
+abbrev pub at_least : (low y : Float) → Float
+at_least low y = if_below y low low y
+
+abbrev pub clamped : Format → (high x : Float) → Float
+clamped f high x = at_least (sub f (lit f 0 0) high) (if_below high x high x)
+
+abbrev pub tanh : Format → Float → Float
+tanh f x = clamped f (tanh_parts f (not_tiny f (with_sign false x))).0 x
+
+-- ---- The methods
+
+abbrev pub scalar : Format → (wide : Float) → Float
+scalar binary32 wide = narrowed wide
+scalar binary64 wide = wide
+
+abbrev pub settled : (Format → Float → Attempt) → (wide : Float → Float) → Format → Float → Float
+settled attempt wide f x = cond (attempt f x).1 (attempt f x).0 (scalar f (wide x))
+
+abbrev pub exp : Format → Float → Float
+exp = settled exp_attempt Exp.exp64
+
+abbrev pub exp2 : Format → Float → Float
+exp2 = settled exp2_attempt Exp.exp2
+
+abbrev pub ln : Format → Float → Float
+ln = settled ln_attempt Log.ln64
+
+abbrev pub log2 : Format → Float → Float
+log2 = settled log2_attempt Log.log2
+
+abbrev pub log10 : Format → Float → Float
+log10 = settled log10_attempt Log.log10
+
+abbrev pub sin : Format → Float → Float
+sin = settled sin_attempt Trig.sin
+
+abbrev pub cos : Format → Float → Float
+cos = settled cos_attempt Trig.cos
+
+abbrev pub powf : Format → (x y : Float) → Float
+powf f x = settled (λ f. powf_attempt f x) (Power.powf x) f

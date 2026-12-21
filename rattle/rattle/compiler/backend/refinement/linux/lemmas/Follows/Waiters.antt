@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The middle machine's trace shows which threads wait for a reply.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Observe use waits_after
+from RattleDenotation.Platform use Event
+from RattleFunction.Processor use Processor
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Service, waits
+from RattleThreads.Machine use
+    Host, KernelStep, Label, Phase, Process, ProcessStep, Task, UserStep, abandoned, absent, asking,
+    asleep, begins, by_kernel, by_user, grants_thread, in_kernel, ready, replies, sends, sleeps_at,
+    wakes_some, with_task, woken_up
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], foldl, foldl-append, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_waiting : ThreadId → List Event → Bool
+is_waiting id = foldl (waits_after id) false
+
+mod _ {processor : Processor} where
+  abbrev pub awaits_reply : Task processor → Bool
+  awaits_reply (in_kernel _ _ (asking _)) = true
+  awaits_reply (in_kernel _ _ abandoned) = true
+  awaits_reply _ = false
+
+  abbrev pub is_present : Task processor → Bool
+  is_present absent = false
+  is_present _ = true
+
+  pub record AreWaiters (trace : List Event) (tasks : ThreadId → Task processor) (count : ℕ)
+      : Type 0 where
+    pub each : (id : ThreadId) → is_waiting id trace ≡ awaits_reply (tasks id)
+    pub are_born : (id : ThreadId) → is_present (tasks id) ≡ true → id < count
+
+  abbrev pub ShowsWaiters : Process processor → Type 0
+  ShowsWaiters now = AreWaiters now.trace now.tasks now.task_count
+
+  mod _ {trace : List Event} {tasks : ThreadId → Task processor} {count : ℕ}
+      (it : AreWaiters trace tasks count) where
+    with_new_task : (id : ThreadId) (new : Task processor) (later : List Event) (new_count : ℕ)
+        → id < new_count
+        → count ≤ new_count
+        → ((other : ThreadId)
+            → is_waiting other later
+              ≡ cond (eqb other id) (awaits_reply new) (is_waiting other trace))
+        → AreWaiters later (assigned tasks id new) new_count
+    with_new_task id new _ _ is_born grows changes = record {
+      each = λ other.
+          changes other
+          ∙ elim (eqb other id)
+              as (λ is_own.
+                cond is_own (awaits_reply new) (is_waiting other trace)
+                ≡ awaits_reply (cond is_own new (tasks other))) [
+                  | true ↦ refl
+                  | false ↦ it.each other
+                ];
+      are_born = λ other present. grind_qf only (present, is_born, grows, it.are_born other);
+    }
+
+    quietly : (id : ThreadId) (new : Task processor)
+        → is_present (tasks id) ≡ true
+        → awaits_reply (tasks id) ≡ awaits_reply new
+        → AreWaiters trace (assigned tasks id new) count
+    quietly id new present same =
+        let before = it.each id ∙ same in
+        with_new_task id new trace count (it.are_born id present) omega
+          λ other. grind_qf only before
+
+    after_event : (id : ThreadId) (new : Task processor) (event : Event)
+        → is_present (tasks id) ≡ true
+        → ((other : ThreadId) (was_waiting : Bool)
+            → waits_after other was_waiting event
+              ≡ cond (eqb other id) (awaits_reply new) was_waiting)
+        → AreWaiters (trace ++ [ event ]) (assigned tasks id new) count
+    after_event id new event present changes =
+        with_new_task id new (trace ++ [ event ]) count (it.are_born id present) omega λ other.
+          foldl-append (waits_after other) false trace [ event ]
+          ∙ changes other (is_waiting other trace)
+
+    with_child : (child : processor.Registers)
+        → AreWaiters trace (assigned tasks count (ready child)) (suc count)
+    with_child child =
+        let is_idle : is_waiting count trace ≡ false =
+          it.each count ∙ idle_unless (tasks count) λ present. omega (it.are_born count present) in
+        with_new_task count (ready child) trace (suc count) omega omega
+          λ other. grind_qf only is_idle
+      where
+        idle_unless :
+            (task : Task processor) → ¬ (is_present task ≡ true) → awaits_reply task ≡ false
+        idle_unless absent _ = refl
+        idle_unless _ never = absurd (never refl)
+
+  waking_keeps : (address : ℕ) (is_woken : Bool) (task : Task processor)
+      → (is_woken ≡ true → sleeps_at address task ≡ true)
+      → (awaits_reply (cond is_woken (woken_up task) task) ≡ awaits_reply task)
+        × (is_present (cond is_woken (woken_up task) task) ≡ is_present task)
+  waking_keeps _ false _ _ = (refl, refl)
+  waking_keeps _ true (in_kernel _ (waits _ _ _) (asleep _)) _ = (refl, refl)
+  waking_keeps _ true _ never = absurd (false≢true (never refl))
+
+mod _ {processor : Processor} {host : Host processor} where
+  mod _ {now : Process processor} {id : ThreadId} (it : ShowsWaiters now) where
+    after_user_step : {task : Task processor} {label : Label} {after : Process processor}
+        → UserStep host now id task label after
+        → now.tasks id ≡ task
+        → ShowsWaiters after
+    after_user_step (begins _) is_task =
+        quietly it id _ (ap (is_present {processor = processor}) is_task)
+          (ap (awaits_reply {processor = processor}) is_task)
+    after_user_step _ is_task =
+        quietly it id _ (ap (is_present {processor = processor}) is_task)
+          (ap (awaits_reply {processor = processor}) is_task)
+
+    after_kernel_step :
+        {registers : processor.Registers} {service : Service} {phase next : Phase}
+        {after : Process processor}
+        → KernelStep host now id registers service phase next after
+        → now.tasks id ≡ in_kernel registers service phase
+        → ShowsWaiters (with_task after id (in_kernel registers service next))
+    after_kernel_step sends is_task =
+        after_event it id _ _ (ap (is_present {processor = processor}) is_task)
+          λ other was_waiting. grind_qf only tt
+    after_kernel_step (replies _ _ _ _ _ _ _ _ _) is_task =
+        after_event it id _ _ (ap (is_present {processor = processor}) is_task)
+          λ other was_waiting. grind_qf only tt
+    after_kernel_step (grants_thread child _ _ _) is_task =
+        let is_born = it.are_born id (ap (is_present {processor = processor}) is_task) in
+        let stays_as : assigned now.tasks now.task_count (ready child) id ≡ now.tasks id =
+          grind_qf only is_born in
+        quietly (with_child it child) id _
+          (ap (is_present {processor = processor}) (stays_as ∙ is_task))
+          (ap (awaits_reply {processor = processor}) (stays_as ∙ is_task))
+    after_kernel_step (wakes_some {address} is_woken _ _ were_asleep _) is_task =
+        let kept = λ (other : ThreadId).
+          waking_keeps address (is_woken other) (now.tasks other) (were_asleep other) in
+        let woken : AreWaiters now.trace
+            (λ other. cond (is_woken other) (woken_up (now.tasks other)) (now.tasks other))
+            now.task_count =
+          record {
+            each = λ other. it.each other ∙ sym (kept other).0;
+            are_born = λ other present. it.are_born other (sym (kept other).1 ∙ present);
+          } in
+        quietly woken id _ ((kept id).1 ∙ ap (is_present {processor = processor}) is_task)
+          ((kept id).0 ∙ ap (awaits_reply {processor = processor}) is_task)
+    after_kernel_step _ is_task =
+        quietly it id _ (ap (is_present {processor = processor}) is_task)
+          (ap (awaits_reply {processor = processor}) is_task)
+
+    after_step : {label : Label} {after : Process processor}
+        → ProcessStep host now id label after
+        → ShowsWaiters after
+    after_step (by_user is_task step) = after_user_step step is_task
+    after_step (by_kernel is_task step) = after_kernel_step step is_task
+    after_step _ = it
+
+  pub still_shows_waiters : {now later : Process processor} {labels : List Label}
+      → ProcessSteps host now labels later
+      → ShowsWaiters now
+      → ShowsWaiters later
+  still_shows_waiters stays it = it
+  still_shows_waiters (then_steps _ _ step rest) it = still_shows_waiters rest (after_step it step)

@@ -1,0 +1,287 @@
+-- Modified by Jack Danger for Danger, 2026
+-- A program that writes four bytes from memory. It allows no other bytes, even in a write that
+-- never returns, and no second write.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌
+from RattleBehavior.Behavior use
+    Allows, Behavior, HangingCalls, IsSafe, Shows, Source, Status, exited, has_aborted, has_exited,
+    has_returned, is_deadlocked, is_running
+from RattleBehavior.Proofs.Behavior use keeps_safety
+from RattleBehaviorTests.Cells use
+    Places, all_holding, first_cell, first_world, four_bytes, holds_at_first, id_of, loads_cell,
+    no_thread_locals, pointer_of, starts_with_cells, with_cells
+from RattleBehaviorTests.Next use
+    AfterStep, Holds, after_step, at_root, awaiting, given, holds_then, if_possible, is_done
+from RattleBehaviorTests.OneCall use main, success
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use Call, Op, for_frame, on_memory, reserve, system_call
+from RattleDenotation.Platform use
+    Event, Exchange, SystemCall, SystemRequest, calls_in, replied, requested
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, number_bytes
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Syntax use i64, u64
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use Pointer, Value, fits, int, no_provenance, ptr
+from RattleMachine.History use History
+from RattleMachine.Machine use
+    Outcome, Starts, State, Step, Steps, aborted, first_step, halted, is_asleep, no_steps, pauses,
+    returned, running, schedules, trace_of, wakes_up
+from RattleMachine.Thread use Computation, Thread, at_node, new_thread
+from RattleMachine.World use World, send_buffers, sent_numbers
+from RattleMemory.Memory use Memory, ThreadId
+from RattleMemory.Result use Result, done, ◌>>=◌
+from RattleTrees.Node use Node, op, ret, ◌⊕◌
+from RattleTrees.Tree use node, pure, root
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use false, false≢true, true, ◌&&◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, ∥∥₁_elim
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev write : SystemCall
+write = record {
+  header = λ _. record { start = null; size = 0 };
+  list = λ _ _. record { start = null; size = 0 };
+  footprint = λ _ _. elim [
+    | [ ptr buffer, int _ (pos size) ] ↦ some (record {
+      arguments = [ size ];
+      sent = [ record { start = buffer; size = size } ];
+      filled = [];
+    })
+    | _ ↦ none
+  ];
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ _. true;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev writes_from : Pointer → Computation
+writes_from buffer =
+    node (op (inl (system_call "write" [ ptr buffer, int u64 (pos 4) ])) λ _. pure success)
+
+abbrev greets : Computation
+greets = node (op (inl (on_memory (find_static 0))) writes_from)
+
+abbrev reserving_frame : Node (Op ⊕ Call) Value Computation
+reserving_frame = op (inl (reserve for_frame)) λ _. greets
+
+abbrev greeting : Source
+greeting = with_cells 0x0a216968 (λ _. some write) λ _. greets
+
+abbrev text : Bytes
+text = number_bytes little_endian 4 0x0a216968 no_provenance
+
+abbrev SaysHi : SystemRequest → Type 0
+SaysHi it = it.sent ≡ [ [ b'h', b'i', b'!', 10 ] ]
+
+abbrev AtMostHi : List Event → Type 0
+AtMostHi [] = Unit
+AtMostHi [ requested _ it ] = SaysHi it
+AtMostHi [ requested _ it, replied _ whole ] = SaysHi it × (whole.request ≡ it)
+AtMostHi _ = ⊥
+
+abbrev logged : Exchange → List Event
+logged it = [ requested 0 it.request, replied 0 it ]
+
+abbrev in_write : SystemRequest → Thread
+in_write it =
+    awaiting (record { row = write; request = it; filled = [] }) (λ _. pure success) [ pure ]
+
+mod _ (places : Places) where
+  abbrev at_first : World
+  at_first = first_world places text
+
+  data Stage : Thread → World → Type 0 where
+    calling : Stage (new_thread main) at_first
+    entering : Stage (at_node (root (node reserving_frame)) [ pure ]) at_first
+    finding : Stage (at_node (root greets) [ pure ]) at_first
+    writing : Stage (at_node (root (writes_from (pointer_of places first_cell))) [ pure ]) at_first
+    waiting : (history : History) (it : SystemRequest)
+        → SaysHi it
+        → Stage (in_write it) (record at_first { history = history; trace = [ requested 0 it ] })
+    leaving : (history : History) (it : Exchange)
+        → SaysHi it.request
+        → Stage
+            (at_node (root (pure success)) [ pure ])
+            (record at_first { history = history; trace = logged it })
+    finishing : (history : History) (it : Exchange)
+        → SaysHi it.request
+        → Stage
+            (at_node (root (pure success)) [])
+            (record at_first { history = history; trace = logged it })
+
+  abbrev Invariant : State → Type 0
+  Invariant (running threads world) =
+      (thread : Thread) × ([ thread ] ≡ threads) × Stage thread world
+  Invariant (halted (returned value) trace) = (success ≡ value) × AtMostHi (calls_in trace)
+  Invariant (halted (aborted _) trace) = AtMostHi (calls_in trace)
+  Invariant _ = ⊥
+
+  at_every_stage : {thread : Thread} {world : World}
+      → Stage thread world
+      → AtMostHi (calls_in world.trace) × ((id : ThreadId) → false ≡ is_asleep world id)
+  at_every_stage (waiting _ _ says_hi) = (says_hi, λ _. refl)
+  at_every_stage (leaving _ _ says_hi) = ((says_hi, refl), λ _. refl)
+  at_every_stage (finishing _ _ says_hi) = ((says_hi, refl), λ _. refl)
+  at_every_stage _ = (tt, λ _. refl)
+
+  sends_text : (junk : ℕ → ℕ)
+      → Holds
+          (λ (result : List (List ℕ) × World).
+            (history : History) × (result ≡ ([ [ b'h', b'i', b'!', 10 ] ],
+                record at_first { history = history })))
+          (send_buffers x86_64 0 junk
+            [ record { start = pointer_of places first_cell; size = 4 } ]
+            at_first)
+  sends_text junk =
+      let is_aligned : eqb (places.address first_cell % 1) 0 ≡ true = grind_qf in
+      holds_then
+        {First = λ (loaded : Bytes × World).
+          (history : History) × (loaded ≡ (four_bytes text, record at_first { history = history }))}
+        _
+        (given {a = (four_bytes text, at_first.memory)} _
+          (ap {B = Result (Bytes × Memory)}
+            (λ (loaded : Result Bytes). loaded >>= λ bytes. done (bytes, at_first.memory))
+            (loads_cell places (all_holding places text) first_cell 1 is_aligned
+              ∙ ap done (holds_at_first places text first_cell)))
+          (is_done (_, refl)))
+        λ _ facts. is_done (facts.0,
+          λ i. ([ sent_numbers 4 (facts.1 i).0
+                λ offset. junk (places.address first_cell + offset) ],
+            (facts.1 i).1))
+
+  advances : {thread : Thread} {world : World}
+      → Stage thread world
+      → AfterStep greeting.program Invariant [ thread ] world 0 thread
+  advances calling = (_, refl, entering)
+  advances entering =
+      at_root
+        (AfterStep greeting.program Invariant [ at_node (root (node reserving_frame)) [ pure ] ]
+          at_first 0)
+        reserving_frame [ pure ] (_, refl, finding)
+  advances finding =
+      at_root (AfterStep greeting.program Invariant [ at_node (root greets) [ pure ] ] at_first 0) _
+        [ pure ] λ _. is_done (_, refl, writing)
+  advances writing =
+      at_root
+        (AfterStep greeting.program Invariant
+          [ at_node (root (writes_from (pointer_of places first_cell))) [ pure ] ] at_first 0)
+        _ [ pure ]
+        λ junk. holds_then _ (sends_text junk) λ sent facts.
+          let it : SystemRequest = record { name = "write"; arguments = [ 4 ]; sent = sent.0 } in
+          is_done (refl, (in_write it, refl,
+            subst⁻¹
+              (λ (world : World). Stage (in_write it) (record world { trace = [ requested 0 it ] }))
+              (λ i. (facts.1 i).1) (waiting facts.0 it λ i. (facts.1 i).0)))
+  advances (waiting history request says_hi) = λ choice.
+      let it : Exchange = record { request = request; received = choice.0; result = choice.1 } in
+      holds_then
+        {First = λ (filled : World).
+          filled ≡ record at_first { history = history; trace = [ requested 0 request ] }}
+        _ (holds_then _ (if_possible (eqb (length it.received) 0)) λ _ _. is_done refl)
+        λ _ unchanged. holds_then _ (if_possible (fits i64 it.result && true)) λ _ _. is_done (_,
+          refl,
+          subst⁻¹
+            (λ (world : World).
+              Stage (at_node (root (pure success)) [ pure ]) (record world { trace = logged it }))
+            unchanged (leaving history it says_hi))
+  advances (leaving history it says_hi) =
+      at_root
+        (AfterStep greeting.program Invariant [ at_node (root (pure success)) [ pure ] ]
+          (record at_first { history = history; trace = logged it }) 0)
+        (ret success) [ pure ] (_, refl, finishing history it says_hi)
+  advances (finishing history it says_hi) =
+      at_root
+        (AfterStep greeting.program Invariant [ at_node (root (pure success)) [] ]
+          (record at_first { history = history; trace = logged it }) 0)
+        (ret success) []
+        (λ _. (refl, (says_hi, refl)), no_thread_locals places (all_holding places text) 0)
+
+  is_kept : {now after : State} → Step greeting.program now after → Invariant now → Invariant after
+  is_kept (pauses _) holds = holds
+  is_kept (wakes_up _ _ id asleep) holds =
+      absurd (false≢true ((at_every_stage holds.2).1 id ∙ asleep))
+  is_kept (schedules _ _ (suc other) thread found _ _) holds =
+      absurd (none-ne-some thread (ap (λ list. get_elem? list (suc other)) holds.1 ∙ found))
+  is_kept (schedules threads world zero thread found _ step) (own, same_threads, stage) =
+      let same = some-injective own thread (ap (λ list. get_elem? list 0) same_threads ∙ found) in
+      after_step greeting.program Invariant threads world 0 step
+        (subst
+          (λ (pair : List Thread × Thread).
+            AfterStep greeting.program Invariant pair.0 world 0 pair.1)
+          (λ i. (same_threads i, same i)) (advances stage))
+        λ _. (at_every_stage stage).0
+
+  is_always_kept :
+      {now after : State} → Steps greeting.program now after → Invariant now → Invariant after
+  is_always_kept (no_steps _) holds = holds
+  is_always_kept (first_step step rest) holds = is_always_kept rest (is_kept step holds)
+
+  only_greets : (state : State) → Invariant state → AtMostHi (calls_in (trace_of state))
+  only_greets (running _ _) holds = (at_every_stage holds.2).0
+  only_greets (halted (returned _) _) holds = holds.1
+  only_greets (halted (aborted _) _) holds = holds
+  only_greets _ never = absurd never
+
+  shows_greeting : {state : State} {status : Status} {trace : List Event}
+      → Shows state status trace
+      → Invariant state
+      → AtMostHi trace
+  shows_greeting (has_exited _ _ _ _ _) never = absurd never
+  shows_greeting {state} (is_deadlocked _) holds = only_greets state holds
+  shows_greeting is_running holds = (at_every_stage holds.2).0
+  shows_greeting has_returned holds = holds.1
+  shows_greeting has_aborted holds = holds
+
+  is_shown : (outcome : Outcome) (trace : List Event)
+      → Invariant (halted outcome trace)
+      → (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+  is_shown (returned _) trace holds = (exited 0, calls_in trace,
+      subst (λ value. Shows (halted (returned value) trace) (exited 0) (calls_in trace)) holds.0
+        has_returned)
+  is_shown (aborted _) _ _ = (_, _, has_aborted)
+  is_shown _ _ never = absurd never
+
+always : {first last : State}
+    → Starts greeting.program main first
+    → Steps greeting.program first last
+    → (places : Places) × Invariant places last
+always {first} starts steps =
+    let (places, same) =
+      starts_with_cells (λ cell. starts.0.of_static (id_of cell)) text first starts.1 in
+    (places, is_always_kept places steps (subst (Invariant places) same (_, refl, calling)))
+
+abbrev IsNoOtherWrite : Option Event → Type 0
+IsNoOtherWrite (some (requested _ it)) = SaysHi it
+IsNoOtherWrite _ = Unit
+
+each_says_hi : (trace : List Event) (i : ℕ) → AtMostHi trace → IsNoOtherWrite (get_elem? trace i)
+each_says_hi [] _ _ = tt
+each_says_hi [ requested _ _ ] zero holds = holds
+each_says_hi [ requested _ _ ] (suc _) _ = tt
+each_says_hi [ requested _ _, replied _ _ ] zero holds = holds.0
+each_says_hi [ requested _ _, replied _ _ ] (suc zero) _ = tt
+each_says_hi [ requested _ _, replied _ _ ] (suc (suc _)) _ = tt
+each_says_hi _ _ never = absurd never
+
+greeting_is_safe : IsSafe greeting
+greeting_is_safe outcome trace (_, starts, steps) =
+    let (places, holds) = always starts steps in ∣ is_shown places outcome trace holds ∣₁
+
+mod _ (hangs : HangingCalls) (behavior : Behavior) (time : ℕ) where
+  other_writes_are_wrong : ¬ (AtMostHi (behavior time).trace) → ¬ (Allows greeting hangs behavior)
+  other_writes_are_wrong is_wrong allowed = ∥∥₁_elim allowed ⊥_prop λ it.
+      let (_, _, starts, steps, shows) = keeps_safety it time in
+      let (places, holds) = always starts steps in is_wrong (shows_greeting places shows holds)
+
+  even_unfinished_ones : (i : ℕ) (id : ThreadId) (request : SystemRequest)
+      → get_elem? (behavior time).trace i ≡ some (requested id request)
+      → ¬ (SaysHi request)
+      → ¬ (Allows greeting hangs behavior)
+  even_unfinished_ones i _ _ is_requested is_wrong = other_writes_are_wrong λ holds.
+      is_wrong (subst IsNoOtherWrite is_requested (each_says_hi (behavior time).trace i holds))

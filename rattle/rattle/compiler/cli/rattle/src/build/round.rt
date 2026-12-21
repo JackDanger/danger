@@ -1,0 +1,419 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Brings every crate of an incremental build up to date: interfaces in waves, and then all the objects at once.
+
+use super::crates::{Crate, Interfaces};
+use super::fresh;
+use super::jobs::{self, Below};
+use super::kept::{Kept, Step, Turn};
+use super::sources::Finding;
+use super::specialized::{Export, Specialized};
+use base::ItemId;
+use cli::arguments::{Arguments, has_name};
+use cli::{disk, steps};
+use driver::Loaded;
+use limits::FILES_PER_LOOK;
+use object::Object;
+use pool::Pool;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+#[derive(Drop)]
+struct Round<'a> {
+    /// Their interfaces haven't had a turn.
+    waiting: Vec<&'a Crate<'a>>,
+    /// Their interfaces are up to date.
+    finished: Vec<&'a Crate<'a>>,
+    /// By the crates' positions.
+    published: Vec<Option<Interfaces>>,
+    /// The earliest crate that has failed so far: its position, and its error.
+    error: Option<(usize, String)>,
+}
+
+/// The built crates that some crate's dependencies start with, which are loaded once.
+#[derive(Drop)]
+pub struct Bases {
+    all: Vec<(Vec<Interfaces>, Option<Loaded>)>,
+}
+
+impl Bases {
+    #[never_panics]
+    pub fn new() -> Self {
+        Bases { all: Vec::new() }
+    }
+
+    #[never_panics]
+    fn of(&mut self, below: &[Interfaces]) -> Option<Loaded> {
+        let count = below
+            .iter()
+            .take_while(|it| it.types.is_from_file())
+            .count();
+        let built = below.split_at(count.min(below.len())).0;
+        if let Some(base) = self.all.iter().find(|it| are_shared(&it.0, built)) {
+            return base.1.clone();
+        }
+        let loaded = jobs::load_built(built);
+        self.all.push((built.to_vec(), loaded.clone()));
+        loaded
+    }
+
+    /// Forgets each that has a crate whose files have been read again.
+    #[never_panics]
+    fn keep_current(&mut self, published: &[Option<Interfaces>]) {
+        self.all
+            .retain(|base| base.0.iter().all(|it| is_published(it, published)));
+    }
+}
+
+#[never_panics]
+fn is_published(interfaces: &Interfaces, published: &[Option<Interfaces>]) -> bool {
+    let mut all = published.iter().flatten();
+    all.any(|it| it.types.is_shared_with(&interfaces.types))
+}
+
+#[never_panics]
+fn are_shared(these: &[Interfaces], those: &[Interfaces]) -> bool {
+    these.len() == those.len()
+        && these
+            .iter()
+            .zip(those.iter())
+            .all(|(a, b)| a.types.is_shared_with(&b.types))
+}
+
+/// Gives every crate's object, in order. An error is that of the first crate that has any.
+#[never_panics]
+#[unconfined]
+pub fn run(
+    listed: &[Crate<'_>],
+    crates: &mut Vec<Option<Kept>>,
+    bases: &mut Bases,
+    offered: &mut Vec<Export>,
+    arguments: &Arguments<'_>,
+    pool: &Pool,
+) -> Result<Vec<Arc<Object>>, String> {
+    look(listed, crates, pool);
+    if update(&*listed, crates, bases, offered, pool)? {
+        objects_of(crates)
+    } else {
+        fresh::objects(listed, crates, arguments, pool)
+    }
+}
+
+/// Finds the files that have changed, in every crate at once.
+#[never_panics]
+#[unconfined]
+pub fn look(listed: &[Crate<'_>], crates: &mut Vec<Option<Kept>>, pool: &Pool) {
+    let mut tasks = Vec::new();
+    for (position, kept) in crates.iter().enumerate() {
+        let count = kept.as_ref().map_or(0, |it| it.watched());
+        let mut start = 0;
+        while start < count {
+            tasks.push((position, start));
+            start = start.saturating_add(FILES_PER_LOOK);
+        }
+    }
+
+    let shared = crates.as_slice();
+    let found = pool.map(&tasks, |&(position, start)| {
+        findings(listed, shared, position, start)
+    });
+    for (task, moved) in tasks.iter().zip(found) {
+        if let Some(Some(kept)) = crates.get_mut(task.0) {
+            for (file, finding) in moved {
+                kept.note(file, finding);
+            }
+        }
+    }
+}
+
+#[never_panics]
+#[unconfined]
+fn findings(
+    listed: &[Crate<'_>],
+    crates: &[Option<Kept>],
+    position: usize,
+    start: usize,
+) -> Vec<(usize, Finding)> {
+    match (listed.get(position), crates.get(position)) {
+        (Some(it), Some(Some(kept))) => kept.look_at_files(
+            start..start.saturating_add(FILES_PER_LOOK),
+            it.path,
+        ),
+        _ => Vec::new(),
+    }
+}
+
+/// Says whether each crate could be specialized by itself.
+#[never_panics]
+#[unconfined]
+fn update<'a>(
+    listed: &'a [Crate<'a>],
+    crates: &mut Vec<Option<Kept>>,
+    bases: &mut Bases,
+    offered: &mut Vec<Export>,
+    pool: &Pool,
+) -> Result<bool, String> {
+    let mut round = Round {
+        waiting: listed.iter().collect(),
+        finished: Vec::new(),
+        published: vec![None; listed.len()],
+        error: None,
+    };
+
+    loop {
+        let wave = round.next_wave(crates, bases);
+        if wave.is_empty() {
+            break;
+        }
+        round.take(wave, crates, pool);
+    }
+
+    bases.keep_current(&round.published);
+
+    let turns = round.stale_objects(crates);
+    round.take(turns, crates, pool);
+    round.note_damage(listed);
+
+    if let Some((_, report)) = round.error.take() {
+        return Err(report);
+    }
+
+    let turns = to_specialize(listed, crates, offered);
+    round.take(turns, crates, pool);
+    Ok(round.error.is_none())
+}
+
+impl<'a> Round<'a> {
+    /// A crate never gets a turn if a dependency's interface has an error, and needs none if it is up to
+    /// date. Its dependents come later in the list, so they don't wait for it.
+    #[never_panics]
+    #[unconfined]
+    fn next_wave(&mut self, crates: &mut Vec<Option<Kept>>, bases: &mut Bases) -> Vec<Turn<'a>> {
+        let mut turns = Vec::new();
+        for listed in std::mem::replace(&mut self.waiting, Vec::new()) {
+            let all = published_at(&listed.below, &self.published);
+
+            if listed.built().is_none() && all.len() < listed.below.len() {
+                self.waiting.push(listed);
+            } else if let Some(Some(kept)) = crates.get_mut(listed.position)
+                && kept.is_current(&all)
+            {
+                drop(all);
+                self.finish(listed, kept);
+            } else {
+                let below = below(listed, &all, bases);
+                add_turn(listed, Step::Interfaces(below), crates, &mut turns);
+            }
+        }
+        turns
+    }
+
+    #[never_panics]
+    fn stale_objects(&mut self, crates: &mut Vec<Option<Kept>>) -> Vec<Turn<'a>> {
+        let mut turns = Vec::new();
+        for listed in std::mem::replace(&mut self.finished, Vec::new()) {
+            if object_at(listed.position, crates).is_none() {
+                add_turn(listed, Step::Object, crates, &mut turns);
+            }
+        }
+        turns
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn take(&mut self, turns: Vec<Turn<'a>>, crates: &mut Vec<Option<Kept>>, pool: &Pool) {
+        for (listed, kept, outcome) in jobs::run_all(turns, pool) {
+            match outcome {
+                Ok(()) => self.finish(listed, &kept),
+                Err(report) => self.fail(listed.position, report),
+            }
+            put_back(kept, listed.position, crates);
+        }
+    }
+
+    #[never_panics]
+    fn finish(&mut self, listed: &'a Crate<'a>, kept: &Kept) {
+        if let Some(slot) = self.published.get_mut(listed.position) {
+            *slot = kept.interfaces.clone();
+        }
+        self.finished.push(listed);
+    }
+
+    /// It shows only when an item is first used.
+    #[never_panics]
+    fn note_damage(&mut self, listed: &[Crate<'_>]) {
+        for it in listed {
+            if let Some(stem) = it.built()
+                && matches!(self.published.get(it.position), Some(Some(own)) if own.layouts.is_damaged())
+            {
+                self.fail(it.position, disk::damaged(&format!("{stem}.rtc")));
+            }
+        }
+    }
+
+    #[never_panics]
+    fn fail(&mut self, position: usize, report: String) {
+        if !matches!(&self.error, Some(earlier) if earlier.0 < position) {
+            self.error = Some((position, report));
+        }
+    }
+}
+
+/// It skips a crate that has published none.
+#[never_panics]
+fn published_at<'p>(
+    positions: &[usize],
+    published: &'p [Option<Interfaces>],
+) -> Vec<&'p Interfaces> {
+    let mut found = Vec::with_capacity(positions.len());
+    for &position in positions {
+        if let Some(Some(it)) = published.get(position) {
+            found.push(it);
+        }
+    }
+    found
+}
+
+#[never_panics]
+fn below(listed: &Crate<'_>, published: &[&Interfaces], bases: &mut Bases) -> Below {
+    let (mut all, mut given) = (Vec::new(), Vec::new());
+    for (&it, name) in published.iter().zip(listed.dependencies.iter()) {
+        all.push(it.clone());
+        if has_name(&listed.given, name) {
+            given.push(it.clone());
+        }
+    }
+    let loaded = listed.built().is_none().then(|| bases.of(&all)).flatten();
+    Below { all, given, loaded }
+}
+
+/// `offered` has the exports at the last call.
+#[never_panics]
+fn to_specialize<'a>(
+    listed: &'a [Crate<'a>],
+    crates: &mut Vec<Option<Kept>>,
+    offered: &mut Vec<Export>,
+) -> Vec<Turn<'a>> {
+    let (exports, mut turns) = (exports_of(crates), Vec::new());
+    let are_new = !are_all_shared(offered, &exports);
+    for it in listed {
+        if (are_new || !has_code(it.position, crates))
+            && let Some(below) = below_if_stale(it.position, listed, &exports, crates)
+        {
+            add_turn(it, Step::Specialize(below), crates, &mut turns);
+        }
+    }
+    *offered = exports;
+    turns
+}
+
+#[never_panics]
+fn are_all_shared(old: &[Export], new: &[Export]) -> bool {
+    old.len() == new.len() && old.iter().zip(new.iter()).all(|(a, b)| Arc::ptr_eq(a, b))
+}
+
+#[never_panics]
+fn has_code(position: usize, crates: &[Option<Kept>]) -> bool {
+    matches!(specialized_at(position, crates), Some(it) if it.is_specialized())
+}
+
+#[never_panics]
+fn specialized_at(position: usize, crates: &[Option<Kept>]) -> Option<&Specialized> {
+    crates.get(position)?.as_ref()?.specialized.as_ref()
+}
+
+/// One for each crate, or none with the baseline generator alone.
+#[never_panics]
+fn exports_of(crates: &[Option<Kept>]) -> Vec<Export> {
+    let mut exports = Vec::new();
+    for position in 0..crates.len() {
+        if let Some(specialized) = specialized_at(position, crates) {
+            exports.push(Arc::clone(&specialized.export));
+        }
+    }
+    exports
+}
+
+#[never_panics]
+fn below_if_stale(
+    position: usize,
+    listed: &[Crate<'_>],
+    exports: &[Export],
+    crates: &[Option<Kept>],
+) -> Option<Vec<Export>> {
+    let specialized = specialized_at(position, crates)?;
+    let below = exports_below(position, listed, exports)?;
+    if specialized.may_be_stale(&below) {
+        Some(below)
+    } else {
+        None
+    }
+}
+
+/// A crate is listed after its dependencies, so one pass backward finds them all. A built crate may be
+/// listed without its own, so all of those count, as in a fresh build.
+#[never_panics]
+fn exports_below(position: usize, listed: &[Crate<'_>], exports: &[Export]) -> Option<Vec<Export>> {
+    let (mut wanted, mut below) = (HashSet::new(), Vec::new());
+    add_dependencies(listed.get(position)?, &mut wanted);
+
+    for it in listed.iter().rev() {
+        if it.built().is_some() || wanted.contains(&ItemId::root(it.name)) {
+            add_dependencies(it, &mut wanted);
+            below.push(Arc::clone(exports.get(it.position)?));
+        }
+    }
+
+    below.reverse();
+    Some(below)
+}
+
+#[never_panics]
+fn add_dependencies(listed: &Crate<'_>, out: &mut HashSet<ItemId>) {
+    for name in &listed.dependencies {
+        out.insert(ItemId::root(name));
+    }
+}
+
+#[never_panics]
+fn add_turn<'a>(
+    listed: &'a Crate<'a>,
+    step: Step,
+    crates: &mut Vec<Option<Kept>>,
+    out: &mut Vec<Turn<'a>>,
+) {
+    if let Some(slot) = crates.get_mut(listed.position) {
+        if let Some(kept) = slot.take() {
+            out.push(Turn { listed, kept, step });
+        }
+    }
+}
+
+#[never_panics]
+fn put_back(kept: Kept, position: usize, crates: &mut Vec<Option<Kept>>) {
+    if let Some(slot) = crates.get_mut(position) {
+        *slot = Some(kept);
+    }
+}
+
+#[never_panics]
+fn object_at(position: usize, crates: &[Option<Kept>]) -> Option<Arc<Object>> {
+    crates.get(position)?.as_ref()?.object.clone()
+}
+
+#[never_panics]
+fn objects_of(crates: &[Option<Kept>]) -> Result<Vec<Arc<Object>>, String> {
+    let (mut versions, mut objects) = (Vec::new(), Vec::new());
+    for it in crates {
+        if let Some(kept) = it
+            && let Some(object) = &kept.object
+        {
+            versions.push(kept.versions.copy());
+            objects.push(Arc::clone(object));
+        }
+    }
+
+    steps::check_versions(&versions)?;
+    Ok(objects)
+}

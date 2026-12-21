@@ -1,0 +1,285 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::bytes::{has_loop, is_in_loop, only_pause};
+use base::{ItemId, Name};
+use layout::{ItemMap, Layouts};
+use limits::CompilationConfig;
+use mir::Operand::{Constant, Copy};
+use mir::{
+    BinaryOp, BodyBuf, Entry, Function, Generics, IntTy, Intrinsic, List, Mode, PackedFunction,
+    Place, Rvalue, Statement, Ty,
+};
+use mir_library::{Bodies, Source};
+use mir_optimizer::Budget;
+use o3::Options;
+use o3_worker::{Worker, zeroed};
+use object::Code;
+use pool::Pool;
+use rewritten::optimize;
+use specializer::{DEFAULT_FUEL, Policy, Session, Shelf};
+use x64_backend::Signatures;
+
+const WORD: Ty = Ty::Int(IntTy::U64);
+
+fn spin(body: &mut BodyBuf) {
+    let hint = Rvalue::Intrinsic(Intrinsic::SpinLoop, List::empty());
+    body.push(&Statement::Assign(3, hint));
+}
+
+/// It takes a count, and has a word, a test, a unit and a pointer.
+fn function(body: &mut BodyBuf) -> PackedFunction {
+    body.push(&Statement::Return(Constant(Ty::Unit, 0)));
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: List::empty(),
+        },
+        parameters: List::new(&[WORD]),
+        result: Ty::Unit,
+        variables: List::new(&[WORD, Ty::Bool, Ty::Unit, Ty::NonNull]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+fn once() -> PackedFunction {
+    let mut body = BodyBuf::new();
+    spin(&mut body);
+    function(&mut body)
+}
+
+/// It spins between a store and a load of storage that can move into a register.
+fn beside_storage() -> PackedFunction {
+    let place = || Place {
+        pointer: Copy(4),
+        ty: WORD,
+        projections: List::empty(),
+    };
+    let (mut inner, mut body) = (BodyBuf::new(), BodyBuf::new());
+    inner.push(&Statement::Store(place(), Copy(0)));
+    spin(&mut inner);
+    inner.push(&Statement::Assign(1, Rvalue::Load(place())));
+    body.push_storage(4, WORD, &mut inner);
+    function(&mut body)
+}
+
+/// `for _ in 0..count { spin_loop() }`, or the same with an empty body.
+fn counted(spins: bool) -> PackedFunction {
+    let (mut turn, mut leave) = (BodyBuf::new(), BodyBuf::new());
+    let is_done = Rvalue::Binary(BinaryOp::Ge, WORD, Copy(1), Copy(0));
+    turn.push(&Statement::Assign(2, is_done));
+    leave.push(&Statement::Exit(1));
+    turn.push_cond(Copy(2), &mut leave, &mut BodyBuf::new());
+    if spins {
+        spin(&mut turn);
+    }
+    let next = Rvalue::Binary(
+        BinaryOp::Add(Mode::Wrapping),
+        WORD,
+        Copy(1),
+        Constant(WORD, 1),
+    );
+    turn.push(&Statement::Assign(1, next));
+
+    let (mut block, mut body) = (BodyBuf::new(), BodyBuf::new());
+    block.push_loop(&mut turn);
+    body.push(&Statement::Assign(1, Rvalue::Operand(Constant(WORD, 0))));
+    body.push_block(&mut block);
+    function(&mut body)
+}
+
+fn id() -> ItemId {
+    ItemId::root("f")
+}
+
+fn layouts_of<'a>(generics: &Generics<'_>, mut items: &'a ItemMap) -> Layouts<'a> {
+    Layouts::new(generics, &mut items).expect("it names no item")
+}
+
+fn flat_from_mir(packed: &PackedFunction) -> Vec<u8> {
+    let (function, items) = (packed.get(), ItemMap::new(CompilationConfig::default()));
+    let layouts = layouts_of(&function.generics, &items);
+    let compiled = flat::Backend::new().compile(id(), &function, &layouts, &Signatures::new());
+    compiled.expect("it is compiled").code.bytes().to_vec()
+}
+
+fn shelf_with<'a>(name: &'a Name, packed: &'a PackedFunction) -> Shelf<'a> {
+    let mut shelf = Shelf::new();
+    let defined = specializer::Defined {
+        name,
+        header: None,
+        body: Some(packed),
+        hint: specializer::Hint::Unmarked,
+        is_generic: false,
+    };
+    shelf.define(id(), defined);
+    shelf
+}
+
+fn flat_from_code(packed: &PackedFunction) -> Vec<u8> {
+    let name = Name::new("f");
+    let shelf = shelf_with(&name, packed);
+    specialized_from(&shelf)
+}
+
+fn specialized_from<'s, 'a>(shelf: &'s Shelf<'a>) -> Vec<u8> {
+    let library = specializer::Library::new(shelf, Vec::new(), CompilationConfig::default());
+    specialized_in(&library)
+}
+
+fn specialized_in<'a>(library: &'a specializer::Library<'a, 'a>) -> Vec<u8> {
+    let mut session = Session::new(id(), library, Policy::new(DEFAULT_FUEL));
+    specialized(&mut session)
+        .expect("it is compiled")
+        .bytes()
+        .to_vec()
+}
+
+fn specialized(session: &mut Session<'_>) -> Option<Code> {
+    match session.function(id()) {
+        Ok(mut written) => flat::Backend::new().compile_code(&mut written),
+        Err(_idle) => None,
+    }
+}
+
+fn after_mir_passes(packed: PackedFunction) -> PackedFunction {
+    let defined = mir_library::Defined {
+        id: id(),
+        name: Name::new("f"),
+        header: None,
+        source: Some(Source::new(packed, mir_library::Hint::INLINE)),
+    };
+    let crates = vec![Bodies::new(vec![defined], Vec::new(), Vec::new())];
+    let optimized = optimized(&crates);
+    let first = optimized.functions().first().expect("it is kept");
+    first
+        .source
+        .as_ref()
+        .expect("it has a body")
+        .function
+        .clone()
+}
+
+fn optimized(crates: &Vec<Bodies>) -> Bodies {
+    let own = crates.first().expect("there is one");
+    let library = mir_library::Library::new(crates, CompilationConfig::default());
+    optimize(id(), own, &library, Budget::large(), &Pool::new(1))
+}
+
+fn worker(options: Options) -> Worker {
+    Worker::new(zeroed::tables().expect("there is room"), options)
+}
+
+fn o3(worker: &mut Worker, packed: &PackedFunction) -> Vec<u8> {
+    let (function, items) = (packed.get(), ItemMap::new(CompilationConfig::default()));
+    let layouts = layouts_of(&function.generics, &items);
+    o3_with(worker, &function, &layouts, &Signatures::new())
+}
+
+fn o3_with(
+    worker: &mut Worker,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    signatures: &Signatures<'_>,
+) -> Vec<u8> {
+    let compiled = worker.compile(id(), function, layouts, signatures);
+    compiled.ok().expect("it is compiled").code.bytes().to_vec()
+}
+
+/// The usual passes, then without each in turn, and with none.
+fn level(number: u32) -> Options {
+    Options {
+        simplifies: number != 1 && number != 7,
+        unrolls: number != 2 && number != 7,
+        vectorizes: number != 3 && number != 7,
+        doubles: number != 4 && number != 7,
+        splits_live_ranges: number != 5 && number != 7,
+        shares_tails: number != 6 && number != 7,
+    }
+}
+
+fn pauses_in_loop(code: &[u8]) -> bool {
+    match only_pause(code) {
+        Some(position) => is_in_loop(code, position),
+        None => false,
+    }
+}
+
+#[test]
+fn flat_pauses() {
+    assert!(only_pause(&flat_from_mir(&once())).is_some());
+    assert!(only_pause(&flat_from_code(&once())).is_some());
+    assert!(only_pause(&flat_from_mir(&beside_storage())).is_some());
+    assert!(only_pause(&flat_from_code(&beside_storage())).is_some());
+    assert!(pauses_in_loop(&flat_from_mir(&counted(true))));
+    assert!(pauses_in_loop(&flat_from_code(&counted(true))));
+    assert!(only_pause(&flat_from_mir(&counted(false))).is_none());
+}
+
+/// Each level has a test of its own, since a worker's tables are never given back.
+fn o3_pauses_at(number: u32) {
+    let mut worker = worker(level(number));
+    assert!(only_pause(&o3(&mut worker, &once())).is_some());
+    assert!(only_pause(&o3(&mut worker, &beside_storage())).is_some());
+    assert!(pauses_in_loop(&o3(&mut worker, &counted(true))));
+}
+
+#[test]
+fn o3_pauses_with_the_usual_passes() {
+    o3_pauses_at(0);
+}
+
+#[test]
+fn o3_pauses_unsimplified() {
+    o3_pauses_at(1);
+}
+
+#[test]
+fn o3_pauses_without_unrolling() {
+    o3_pauses_at(2);
+}
+
+#[test]
+fn o3_pauses_without_vectors() {
+    o3_pauses_at(3);
+}
+
+#[test]
+fn o3_pauses_without_doubling() {
+    o3_pauses_at(4);
+}
+
+#[test]
+fn o3_pauses_without_split_ranges() {
+    o3_pauses_at(5);
+}
+
+#[test]
+fn o3_pauses_without_shared_tails() {
+    o3_pauses_at(6);
+}
+
+#[test]
+fn o3_pauses_with_no_passes() {
+    o3_pauses_at(7);
+}
+
+#[test]
+fn o3_pauses_after_the_passes_over_mir() {
+    let mut worker = worker(Options::usual());
+    assert!(only_pause(&o3(&mut worker, &after_mir_passes(once()))).is_some());
+    assert!(only_pause(&o3(&mut worker, &after_mir_passes(beside_storage()))).is_some());
+    assert!(pauses_in_loop(&o3(
+        &mut worker,
+        &after_mir_passes(counted(true))
+    )));
+}
+
+#[test]
+fn o3_drops_the_loop_if_it_is_empty() {
+    assert!(!has_loop(&o3(
+        &mut worker(Options::usual()),
+        &counted(false)
+    )));
+}

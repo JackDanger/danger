@@ -1,0 +1,252 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A signature with the conjuncts that are read off its spec. What a caller picks is of any level κ up
+-- to the logic's.
+
+mod Header {κ (𝓁 ≥ κ)} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, given₁
+from RattleAssertions.Quantifiers use given
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleOwnership.Formula {𝓁} use Bound, Formula, Row, ftrue, permitted, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Needs use Needs
+from RattleOwnership.Setting {𝓁} use Setting, the_base, the_declarations
+from RattleOwnership.Stored.Setting {𝓁} use the_program
+from RattleOwnership.Tokens use Token
+from RattleOwnership.Values use HasType
+from RattleSpecs.Accounts use Account, Thread, account_of, with_account
+from RattleSpecs.Bounds {𝓁} use AllSatisfied, provided
+from RattleSpecs.Contract {𝓁} use Typed, frunning
+from RattleSpecs.Forms.Needs use Offers
+from RattleSpecs.Forms.Picking {κ, 𝓁} use Contract, contract, row_of
+from RattleSpecs.Owing {κ, 𝓁} use Changing, changing_spec
+from RattleSpecs.Spec {𝓁} use
+    AreGranted, Export, Run, Spec, Trees, changes, of_thread, partially, triple
+from RattleTriples.Permissions use Permissions
+from RattleTriples.Rule {𝓁} use Code
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What a function's types give.
+pub record Signature : Type (𝓁 + 1) where
+  pub bounds : List Bound
+  -- Whether it may exit, and which system calls it may make, beyond what its spec describes.
+  pub permissions : Option Permissions
+  pub parameters : List Concrete
+  pub result : Concrete
+  -- The arguments, with their lifetimes and the models that clauses name.
+  pub In : Type κ
+  -- The models of the result and of each `x.new`.
+  pub Out : Type 0
+  pub arguments : In → List Value
+  pub during : In → Lifetime
+  pub entry : In → Formula
+  pub exit : In → Value → Out → Formula
+
+-- ---- The conjuncts that the driver recognizes in a spec, which may have others too. These can't
+-- mention the table that they make.
+
+pub data Conjunct (In : Type κ) (Out : Type 0) : Type (𝓁 + 1) where
+  a_triple :
+      (Ghost : Type κ) (needs : In → Ghost → Needs) (pre : In → Ghost → Formula)
+      (post : In → Ghost → Out → Formula)
+      → Conjunct In Out
+  -- A triple that reads its thread's account, and may change it.
+  a_change :
+      (Ghost : Type κ) (needs : In → Ghost → Needs) (pre : In → Ghost → Account → Formula)
+      (post : In → Ghost → (before : Account) → Out → (after : Account) → Formula)
+      → Conjunct In Out
+  a_predicate : (In → Program → Code Value → Type 0) → Conjunct In Out
+
+abbrev pub requires_ensures :
+    {In : Type κ} {Out : Type 0} → (In → Formula) → (In → Out → Formula) → Conjunct In Out
+requires_ensures pre post = a_triple (Unit {κ}) (λ _ _. partially) (λ a _. pre a) λ a _. post a
+
+pub record Header : Type (𝓁 + 1) where
+  pub signature : Signature
+  pub conjuncts : List (Conjunct signature.In signature.Out)
+
+abbrev pub header : (s : Signature) → List (Conjunct s.In s.Out) → Header
+header s conjuncts = record { signature = s; conjuncts = conjuncts }
+
+abbrev pub has_a_triple : {In : Type κ} {Out : Type 0} → List (Conjunct In Out) → Bool
+has_a_triple [] = false
+has_a_triple (a_triple _ _ _ _ ∷ _) = true
+has_a_triple (a_change _ _ _ _ ∷ _) = true
+has_a_triple (a_predicate _ ∷ rest) = has_a_triple rest
+
+-- A spec with no triple gets `partial ⊤ run ⊤`.
+abbrev pub all_conjuncts : (h : Header) → List (Conjunct h.signature.In h.signature.Out)
+all_conjuncts h =
+    cond (has_a_triple h.conjuncts) h.conjuncts
+      (requires_ensures (λ _. ftrue) (λ _ _. ftrue) ∷ h.conjuncts)
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  abbrev pub says : {In : Type κ} {Out : Type 0} → List (Conjunct In Out) → In → Spec Out
+  says [] a run = Unit {𝓁 + 2}
+  says (a_triple Ghost needs pre post ∷ rest) a run =
+      ((x : Ghost)
+        → triple (needs a x).fold (of_thread (needs a x) run.thread (mean (pre a x))) run
+            λ o. mean (post a x o))
+      × says rest a run
+  says (a_change Ghost needs pre post ∷ rest) a run =
+      ((x : Ghost)
+        → let before = account_of run.thread in
+          changes (needs a x).fold (of_thread (needs a x) run.thread (mean (pre a x before))) run
+            λ o after. mean (post a x before o after))
+      × says rest a run
+  says (a_predicate holds ∷ rest) a run = holds a the_program run.tree × says rest a run
+
+  -- The caller also passes a token for its own lifetime and all that its thread has.
+  abbrev pub entry_of : (s : Signature) → s.In → Token → Thread → Assertion
+  entry_of s a τ t =
+      given₁
+        (AllSatisfied s.bounds
+          × Typed s.parameters (s.arguments a)
+          × τ.lifetime ⊑ s.during a
+          × AreGranted s.permissions)
+        (mean (frunning τ t (s.entry a)))
+
+  abbrev pub exit_of : (s : Signature) → s.In → Token → Thread → Account → Value → s.Out → Assertion
+  exit_of s a τ t after v o =
+      given (HasType s.result v) (mean (frunning τ (with_account t after) (s.exit a v o)))
+
+abbrev pub SpecFor : Signature → Type (𝓁 + 3)
+SpecFor s = (R : Resources) (S : Setting ⦃R = R⦄) → s.In → Spec ⦃R = R⦄ ⦃S = S⦄ s.Out
+
+abbrev pub specified : (s : Signature) → SpecFor s → Export
+specified s spec = record {
+  In = Lift {κ, 𝓁} (s.In × Token × Thread);
+  Out = s.Out;
+  arguments = λ z. s.arguments z.lower.0;
+  result = s.result;
+  thread = λ z. z.lower.2;
+  entry = λ ⦃R⦄ ⦃S⦄ z. entry_of s z.lower.0 z.lower.1 z.lower.2;
+  exit = λ ⦃R⦄ ⦃S⦄ z. exit_of s z.lower.0 z.lower.1 z.lower.2;
+  spec = λ ⦃R⦄ ⦃S⦄ z. spec R S z.lower.0;
+}
+
+-- ---- What is read off a spec
+
+abbrev pub contract_of :
+    (s : Signature) (Ghost : Type κ) (needs : s.In → Ghost → Needs) (pre : s.In → Ghost → Formula)
+    (post : s.In → Ghost → s.Out → Formula)
+    → Contract
+contract_of s Ghost needs pre post =
+    contract s.parameters s.result (s.In × Ghost) (λ g. s.arguments g.0) (λ g. needs g.0 g.1)
+      (λ g. s.during g.0) (λ g. s.entry g.0 ⋆ pre g.0 g.1)
+      λ g v. fsome s.Out λ o. s.exit g.0 v o ⋆ post g.0 g.1 o
+
+abbrev pub triples_in : (s : Signature) → List (Conjunct s.In s.Out) → List Contract
+triples_in s [] = []
+triples_in s (a_triple Ghost needs pre post ∷ rest) =
+    contract_of s Ghost needs pre post ∷ triples_in s rest
+triples_in s (_ ∷ rest) = triples_in s rest
+
+-- The caller also names its account, and the callee picks the next.
+abbrev pub change_of :
+    (s : Signature) (Ghost : Type κ) (needs : s.In → Ghost → Needs)
+    (pre : s.In → Ghost → Account → Formula)
+    (post : s.In → Ghost → (before : Account) → s.Out → (after : Account) → Formula)
+    → Changing
+change_of s Ghost needs pre post = record {
+  contract = record {
+    parameters = s.parameters;
+    result = s.result;
+    Ghost = s.In × Ghost × Account;
+    arguments = λ g. s.arguments g.0;
+    fold = λ g. (needs g.0 g.1).fold;
+    during = λ g. s.during g.0;
+    Suits = λ g t. Offers (needs g.0 g.1) t × (account_of t ≡ g.2);
+    pre = λ g. s.entry g.0 ⋆ pre g.0 g.1 g.2;
+    post = λ _ _. ftrue;
+  };
+  Outcome = Account;
+  after = λ _ new _. new;
+  post = λ g new v. fsome s.Out λ o. s.exit g.0 v o ⋆ post g.0 g.1 g.2 o new;
+}
+
+abbrev pub changes_in : (s : Signature) → List (Conjunct s.In s.Out) → List Changing
+changes_in s [] = []
+changes_in s (a_change Ghost needs pre post ∷ rest) =
+    change_of s Ghost needs pre post ∷ changes_in s rest
+changes_in s (_ ∷ rest) = changes_in s rest
+
+abbrev pub nth : {A : Type (𝓁 + 1)} → List A → ℕ → Option A
+nth [] _ = none
+nth (c ∷ _) zero = some c
+nth (_ ∷ rest) (suc k) = nth rest k
+
+-- The caller picks one.
+abbrev pub triple_at : Header → (index : ℕ) → Option Contract
+triple_at h = nth (triples_in h.signature (all_conjuncts h))
+
+abbrev pub change_at : Header → (index : ℕ) → Option Changing
+change_at h = nth (changes_in h.signature (all_conjuncts h))
+
+-- The same for a proof to name. Past the last triple it is one that nobody can call by.
+abbrev pub contract_at : Header → (index : ℕ) → Contract
+contract_at h index = elim (triple_at h index) [
+  | some c ↦ c
+  | none ↦ contract_of h.signature (Lift {0, κ} ⊥) (λ _ _. partially) (λ _ _. ftrue) λ _ _ _. ftrue
+]
+
+abbrev pub PredicatesIn :
+    {In : Type κ} {Out : Type 0} → List (Conjunct In Out) → In → Program → Code Value → Type 0
+PredicatesIn [] a program tree = Unit {0}
+PredicatesIn (a_predicate holds ∷ rest) a program tree =
+    holds a program tree × PredicatesIn rest a program tree
+PredicatesIn (_ ∷ rest) a program tree = PredicatesIn rest a program tree
+
+-- The headers of a crate's functions, at each choice of their generic arguments.
+abbrev pub Headers : Type (𝓁 + 2)
+Headers = Callee → Header → Type (𝓁 + 1)
+
+abbrev pub allowed : Option Permissions → Row → Row
+allowed (some p) row = permitted p row
+allowed none row = row
+
+abbrev pub signed : Signature → Row → Row
+signed s row = allowed s.permissions (provided s.bounds row)
+
+abbrev pub row_for : Signature → Contract → Row
+row_for s c = signed s (row_of c)
+
+pub data RowsOf (Has : Headers) : Callee → Row → Type (𝓁 + 1) where
+  read_off : {f : Callee} {h : Header} {c : Contract}
+      → Has f h
+      → (index : ℕ) → triple_at h index ≡ some c
+      → RowsOf Has f (row_for h.signature c)
+  read_change : {f : Callee} {h : Header} {c : Changing}
+      → Has f h
+      → (index : ℕ) → change_at h index ≡ some c
+      → RowsOf Has f (signed h.signature (changing_spec c))
+
+-- These mention none of the logic.
+abbrev pub PredicatesHold : Callee → Header → Program → Type κ
+PredicatesHold f h program =
+    (a : h.signature.In)
+    → PredicatesIn (all_conjuncts h) a program
+        (enter program (call f (h.signature.arguments a) h.signature.result))
+
+abbrev pub PredicatesOf : Headers → Program → Type (𝓁 + 1)
+PredicatesOf Has program = (f : Callee) (h : Header) → Has f h → PredicatesHold f h program
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  abbrev pub run_of : (s : Signature) → Trees → s.In → Token → Thread → Run s.Out
+  run_of s tree a τ t = record {
+    tree = tree (s.arguments a) s.result;
+    entry = entry_of s a τ t;
+    exit = exit_of s a τ t;
+    thread = t;
+  }

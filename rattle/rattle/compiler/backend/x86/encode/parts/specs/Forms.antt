@@ -1,0 +1,247 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The forms that the table makes parts of, and the opcodes of families of operations.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.machine.types use Float, FloatUn, Reg, Size, Vreg, Width
+from Rattle.parts.specs.Lanes use missing, rounding, whole
+from Rattle.parts.specs.Lay use fits8
+from Rattle.parts.types use Operands, Parts, Prefix, Trailer
+from Rattle.x64.specs.Operand use reg
+from Rattle.x64.types use
+    AluOp, BitOp, BitsOp, Cond, FloatOp, Imm, Narrow, Rm, ShiftOp, ThreeOp, UnaryOp, WideOp, Xm,
+    vector-Mix as Mix, vector-Whole as Whole
+from Rattle.x64_support.specs.Vectors use changes_size
+from RattleLemmas.Widths use of_ℤ, w32, w8
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+
+abbrev pub parts : Prefix → Bool → Bool → ℕ → Operands → Trailer → Parts
+parts p b w o ops t = record {
+  prefix = p;
+  force_rex = b;
+  rex_w = w;
+  opcode = o;
+  operands = ops;
+  tail = t;
+}
+
+abbrev pub is_wide : Size → Bool
+is_wide Size.S32 = false
+is_wide Size.S64 = true
+
+abbrev pub vector : Xm → Rm
+vector (Xm.Xmm x) = Rm.Reg (reg x.n)
+vector (Xm.Mem m) = Rm.Mem m
+
+abbrev pub is_memory : Xm → Bool
+is_memory (Xm.Xmm x) = false
+is_memory (Xm.Mem m) = true
+
+-- An operation for which changes_size holds has no form on memory.
+abbrev pub vector_parts : Whole → Vreg → Xm → Parts
+vector_parts by d p = cond (changes_size by && is_memory p) missing (whole by d (vector p))
+
+abbrev pub alone : ℕ → Trailer → Parts
+alone o t = parts Prefix.Bare false false o Operands.None t
+
+abbrev pub in_opcode : ℕ → Bool → Reg → Trailer → Parts
+in_opcode o w r t = parts Prefix.Bare false w o (Operands.InOpcode r.n) t
+
+abbrev pub prefixed : Prefix → ℕ → Bool → ℕ → Rm → Parts
+prefixed p o w r q = parts p false w o (Operands.ModRm r q) Trailer.None
+
+abbrev pub sized : ℕ → Size → ℕ → Rm → Trailer → Parts
+sized o s r q t = parts Prefix.Bare false (is_wide s) o (Operands.ModRm r q) t
+
+abbrev pub needs_rex : Rm → Bool
+needs_rex (Rm.Reg r) = leb 4 r.n
+needs_rex (Rm.Mem m) = false
+
+abbrev pub from_byte : ℕ → Bool → ℕ → Rm → Parts
+from_byte o w r q = parts Prefix.Bare (needs_rex q) w o (Operands.ModRm r q) Trailer.None
+
+abbrev pub at_width : ℕ → Width → Bool → ℕ → Rm → Trailer → Parts
+at_width o Width.W8 h r q t = parts Prefix.Bare h false o (Operands.ModRm r q) t
+at_width o Width.W16 h r q t = parts Prefix.P66 false false (o + 1) (Operands.ModRm r q) t
+at_width o Width.W32 h r q t = parts Prefix.Bare false false (o + 1) (Operands.ModRm r q) t
+at_width o Width.W64 h r q t = parts Prefix.Bare false true (o + 1) (Operands.ModRm r q) t
+
+abbrev pub any_width : ℕ → Width → ℕ → Rm → Trailer → Parts
+any_width o w r q t = at_width o w (leb 4 r || needs_rex q) r q t
+
+abbrev pub any_digit : ℕ → Width → ℕ → Rm → Trailer → Parts
+any_digit o w d q t = at_width o w (needs_rex q) d q t
+
+abbrev pub lock_prefix : Width → Prefix
+lock_prefix Width.W8 = Prefix.Lock
+lock_prefix Width.W16 = Prefix.ShortLock
+lock_prefix Width.W32 = Prefix.Lock
+lock_prefix Width.W64 = Prefix.Lock
+
+-- `any_width` under F0, which stands before the 66 of 16 bits
+abbrev pub locked : ℕ → Width → ℕ → Rm → Parts
+locked o w r q =
+    let p = any_width o w r q Trailer.None in
+    parts (lock_prefix w) p.force_rex p.rex_w p.opcode p.operands p.tail
+
+abbrev pub with_imm : ℕ → ℕ → Rm → Imm → Parts
+with_imm o d q (Imm.I8 n) = any_digit o Width.W8 d q (Trailer.One n)
+with_imm o d q (Imm.I16 n) = any_digit o Width.W16 d q (Trailer.Two n)
+with_imm o d q (Imm.I32 n) = any_digit o Width.W32 d q (Trailer.Four n)
+with_imm o d q (Imm.I64 z) = any_digit o Width.W64 d q (Trailer.Four (of_ℤ w32 z))
+
+abbrev pub scalar : ℕ → Float → Bool → ℕ → Rm → Parts
+scalar o Float.F32 w r q = prefixed Prefix.PF3 o w r q
+scalar o Float.F64 w r q = prefixed Prefix.PF2 o w r q
+
+abbrev pub alu_digit : AluOp → ℕ
+alu_digit AluOp.Add = 0
+alu_digit AluOp.Or = 1
+alu_digit AluOp.And = 4
+alu_digit AluOp.Sub = 5
+alu_digit AluOp.Xor = 6
+alu_digit AluOp.Cmp = 7
+alu_digit AluOp.Adc = 2
+alu_digit AluOp.Sbb = 3
+
+-- `bswap` names its register in the opcode
+abbrev pub swap : Width → Rm → Parts
+swap w (Rm.Mem m) = missing
+swap Width.W8 (Rm.Reg r) = missing
+swap Width.W16 (Rm.Reg r) = missing
+swap Width.W32 (Rm.Reg r) = in_opcode 0x0fc8 false r Trailer.None
+swap Width.W64 (Rm.Reg r) = in_opcode 0x0fc8 true r Trailer.None
+
+abbrev pub unary : UnaryOp → Width → Rm → Parts
+unary UnaryOp.Not w p = any_digit 0xf6 w 2 p Trailer.None
+unary UnaryOp.Neg w p = any_digit 0xf6 w 3 p Trailer.None
+unary UnaryOp.Swap w p = swap w p
+unary UnaryOp.Inc w p = any_digit 0xfe w 0 p Trailer.None
+unary UnaryOp.Dec w p = any_digit 0xfe w 1 p Trailer.None
+
+abbrev pub shift_digit : ShiftOp → ℕ
+shift_digit ShiftOp.Rol = 0
+shift_digit ShiftOp.Shl = 4
+shift_digit ShiftOp.Shr = 5
+shift_digit ShiftOp.Sar = 7
+
+abbrev pub bit_opcode : BitOp → ℕ
+bit_opcode BitOp.Test = 0x0fa3
+bit_opcode BitOp.Set = 0x0fab
+bit_opcode BitOp.Flip = 0x0fbb
+
+abbrev pub wide_digit : WideOp → ℕ
+wide_digit WideOp.Mul = 4
+wide_digit WideOp.Imul = 5
+wide_digit WideOp.Div = 6
+wide_digit WideOp.Idiv = 7
+
+-- a form under VEX
+abbrev pub vex : Prefix → ℕ → Size → ℕ → ℕ → Rm → Parts
+vex p o s r second q = parts p false (is_wide s) o (Operands.Vex r second false q) Trailer.None
+
+abbrev pub bits : BitsOp → Size → Reg → Rm → Parts
+bits BitsOp.Popcnt s d q = prefixed Prefix.PF3 0x0fb8 (is_wide s) d.n q
+bits BitsOp.Lzcnt s d q = prefixed Prefix.PF3 0x0fbd (is_wide s) d.n q
+bits BitsOp.Tzcnt s d q = prefixed Prefix.PF3 0x0fbc (is_wide s) d.n q
+bits BitsOp.Blsi s d q = vex Prefix.Bare 0xc2f3 s 3 d.n q
+bits BitsOp.Blsr s d q = vex Prefix.Bare 0xc2f3 s 1 d.n q
+
+abbrev pub three : ThreeOp → Size → Reg → Rm → Reg → Parts
+three ThreeOp.Andn s d q b = vex Prefix.Bare 0xc2f2 s d.n b.n q
+three ThreeOp.Pdep s d q b = vex Prefix.PF2 0xc2f5 s d.n b.n q
+three ThreeOp.Pext s d q b = vex Prefix.PF3 0xc2f5 s d.n b.n q
+three ThreeOp.Shlx s d q b = vex Prefix.P66 0xc2f7 s d.n b.n q
+three ThreeOp.Shrx s d q b = vex Prefix.PF2 0xc2f7 s d.n b.n q
+three ThreeOp.Sarx s d q b = vex Prefix.PF3 0xc2f7 s d.n b.n q
+
+abbrev pub rorx : Size → Reg → Rm → ℕ → Parts
+rorx s d q n =
+    parts Prefix.PF2 false (is_wide s) 0xc3f0 (Operands.Vex d.n 0 false q) (Trailer.One n)
+
+abbrev pub float_opcode : FloatOp → ℕ
+float_opcode FloatOp.Add = 0x0f58
+float_opcode FloatOp.Mul = 0x0f59
+float_opcode FloatOp.Sub = 0x0f5c
+float_opcode FloatOp.Div = 0x0f5e
+float_opcode (FloatOp.Of u) = 0x0f51
+
+abbrev pub by_opcode : FloatOp → Float → ℕ → Rm → Parts
+by_opcode o f d q = scalar (float_opcode o) f false d q
+
+abbrev pub float_arith : FloatOp → Float → Vreg → Rm → Parts
+float_arith FloatOp.Add f d q = by_opcode FloatOp.Add f d.n q
+float_arith FloatOp.Mul f d q = by_opcode FloatOp.Mul f d.n q
+float_arith FloatOp.Sub f d q = by_opcode FloatOp.Sub f d.n q
+float_arith FloatOp.Div f d q = by_opcode FloatOp.Div f d.n q
+float_arith (FloatOp.Of FloatUn.Sqrt) f d q = by_opcode (FloatOp.Of FloatUn.Sqrt) f d.n q
+float_arith (FloatOp.Of FloatUn.Trunc) f d q = rounding 0x3a0a FloatUn.Trunc f d q
+float_arith (FloatOp.Of FloatUn.Floor) f d q = rounding 0x3a0a FloatUn.Floor f d q
+float_arith (FloatOp.Of FloatUn.Ceil) f d q = rounding 0x3a0a FloatUn.Ceil f d q
+float_arith (FloatOp.Of FloatUn.Round) f d q = rounding 0x3a0a FloatUn.Round f d q
+float_arith (FloatOp.Of FloatUn.RoundEven) f d q = rounding 0x3a0a FloatUn.RoundEven f d q
+
+abbrev pub cond_code : Cond → ℕ
+cond_code Cond.O = 0
+cond_code Cond.No = 1
+cond_code Cond.B = 2
+cond_code Cond.Ae = 3
+cond_code Cond.E = 4
+cond_code Cond.Ne = 5
+cond_code Cond.Be = 6
+cond_code Cond.A = 7
+cond_code Cond.S = 8
+cond_code Cond.Ns = 9
+cond_code Cond.P = 10
+cond_code Cond.Np = 11
+cond_code Cond.L = 12
+cond_code Cond.Ge = 13
+cond_code Cond.Le = 14
+cond_code Cond.G = 15
+
+abbrev pub constant_by : Bool → Bool → Reg → ℕ → Parts
+constant_by true high d v = in_opcode 0xb8 false d (Trailer.Four v)
+constant_by false true d v = sized 0xc7 Size.S64 0 (Rm.Reg d) (Trailer.Four (v % 2 ^ 32))
+constant_by false false d v = in_opcode 0xb8 true d (Trailer.Eight v)
+
+abbrev pub alu_imm : ℕ → Rm → Imm → Parts
+alu_imm d q (Imm.I8 n) = with_imm 0x80 d q (Imm.I8 n)
+alu_imm d q (Imm.I16 n) =
+    cond (ltb n 0x80 || leb 0xff80 n) (any_digit 0x82 Width.W16 d q (Trailer.One (n % 256)))
+      (with_imm 0x80 d q (Imm.I16 n))
+alu_imm d q (Imm.I32 n) =
+    cond (ltb n 0x80 || leb 0xffff_ff80 n) (sized 0x83 Size.S32 d q (Trailer.One (n % 256)))
+      (with_imm 0x80 d q (Imm.I32 n))
+alu_imm d q (Imm.I64 z) =
+    cond (fits8 z) (sized 0x83 Size.S64 d q (Trailer.One (of_ℤ w8 z)))
+      (with_imm 0x80 d q (Imm.I64 z))
+
+abbrev pub extend : ℕ → Narrow → Bool → Reg → Rm → Parts
+extend o Narrow.N8 w d q = from_byte o w d.n q
+extend o Narrow.N16 w d q = prefixed Prefix.Bare (o + 1) w d.n q
+
+abbrev pub ucomis : Float → ℕ → Rm → Parts
+ucomis Float.F32 = prefixed Prefix.Bare 0x0f2e false
+ucomis Float.F64 = prefixed Prefix.P66 0x0f2e false
+
+abbrev pub mix_opcode : Mix → ℕ
+mix_opcode Mix.Tops = 0x3a4c
+mix_opcode _ = 0x38b8
+
+abbrev pub mix_wide : Mix → Bool
+mix_wide Mix.Doubles = true
+mix_wide _ = false
+
+-- the last byte names the register of the mask
+abbrev pub mix_tail : Mix → Vreg → Trailer
+mix_tail Mix.Tops d = Trailer.One (d.n % 16 * 16)
+mix_tail _ d = Trailer.None
+
+abbrev pub mix_parts : Mix → Vreg → Rm → Parts
+mix_parts m d q =
+    parts Prefix.P66 false (mix_wide m) (mix_opcode m) (Operands.ModRm d.n q) (mix_tail m d)
+
+abbrev pub convert : Float → ℕ → Rm → Parts
+convert Float.F32 = scalar 0x0f5a Float.F64 false
+convert Float.F64 = scalar 0x0f5a Float.F32 false

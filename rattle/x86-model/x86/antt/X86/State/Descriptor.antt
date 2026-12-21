@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The fields of an 8-byte descriptor. SDM 3A 3.4.5, APM 2 4.7 and 4.8.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16To32, Size16To32-size, bits as Size-bits}
+use X86.Init.{
+  Bool, [], addNat, eqBits, false, true, !◌, if◌then◌else◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌+++◌, ◌==◌, ◌|||◌,
+  ◌||◌, ◌∷◌,
+}
+use X86.State.Regs.{Regs}
+use X86.State.Segment
+use X86.State.Segment.{
+  CodeSize, Segment, SegmentKind, Selector, Selector-ofBits, SystemSegment, SystemTable,
+  TableRegister-table,
+}
+use X86.State.Segment.CodeSize.{code16, code32, code64, reserved}
+use X86.State.Segment.SegmentKind.{codeSegment, dataSegment}
+use X86.Std.List
+
+pub record Descriptor : Type 0 where
+  pub bits : Bits 64
+
+unfoldable pub accessed : (d : Descriptor) → Bool
+accessed d = Bits.bit d.bits 40
+
+unfoldable pub setAccessed : (d : Descriptor) → Descriptor
+setAccessed d = record { bits = Bits.setBit d.bits 40 true }
+
+unfoldable pub isSystem : (d : Descriptor) → Bool
+isSystem d = ! Bits.bit d.bits 44
+
+unfoldable pub present : (d : Descriptor) → Bool
+present d = Bits.bit d.bits 47
+
+unfoldable pub dpl : (d : Descriptor) → Bits 2
+dpl d = Bits.slice d.bits 45 2
+
+-- The type field with the bit above it, so tables and gates are below 16.
+unfoldable pub type : (d : Descriptor) → Bits 5
+type d = Bits.slice d.bits 40 5
+
+unfoldable pub localTable : Bits 5
+localTable = 2 # 5
+
+unfoldable pub taskGate : Bits 5
+taskGate = 5 # 5
+
+unfoldable pub availableTask : Bits 5
+availableTask = 9 # 5
+
+unfoldable pub busyTask : Bits 5
+busyTask = 11 # 5
+
+unfoldable pub callGate : Bits 5
+callGate = 12 # 5
+
+unfoldable pub interruptGate : Bits 5
+interruptGate = 14 # 5
+
+unfoldable pub trapGate : Bits 5
+trapGate = 15 # 5
+
+-- `wanted` is a 32-bit type. Outside long mode its 16-bit form, which is 8 lower, also matches.
+unfoldable pub hasType : (d : Descriptor) (r : Regs) (wanted : Bits 5) → Bool
+hasType d r wanted = type d == wanted || (! r.efer.lma && type d ||| 8 # 5 == wanted)
+
+unfoldable pub systemSize : (d : Descriptor) → Size16To32
+systemSize d = if Bits.bit d.bits 43 then Size16To32.b32 else Size16To32.b16
+
+unfoldable pub isTable : (d : Descriptor) (r : Regs) → Bool
+isTable d r = List.any [ localTable, availableTask, busyTask ] (hasType d r)
+
+unfoldable pub isTaskGate : (d : Descriptor) (r : Regs) → Bool
+isTaskGate d r = ! r.efer.lma && type d == taskGate
+
+-- The segment a gate leads to.
+unfoldable pub gateSelector : (d : Descriptor) → Selector
+gateSelector d = Selector-ofBits (Bits.slice d.bits 16 16)
+
+unfoldable pub gateSize : (d : Descriptor) (r : Regs) → Size
+gateSize d r = if r.efer.lma then Size.b64 else Size16To32-size (systemSize d)
+
+-- The offset a gate leads to. A gate has an `upper` 8 bytes only in long mode.
+unfoldable pub gateTarget : (d : Descriptor) (r : Regs) (upper : Descriptor) → Bits 64
+gateTarget d r upper =
+    let offset =
+      Bits.slice upper.bits 0 32 +++ Bits.slice d.bits 48 16 +++ Bits.slice d.bits 0 16 in
+    Bits.zext 64 (Bits.zext (Size-bits (gateSize d r)) offset)
+
+unfoldable pub codeSize : (d : Descriptor) → CodeSize
+codeSize d = match (Bits.bit d.bits 53) (Bits.bit d.bits 54)
+  where
+    match : Bool → Bool → CodeSize
+    match false false = code16
+    match false true = code32
+    match true false = code64
+    match true true = reserved
+
+unfoldable pub kind : (d : Descriptor) → SegmentKind
+kind d =
+    if Bits.bit d.bits 43
+    then codeSegment (codeSize d) (Bits.bit d.bits 41) (Bits.bit d.bits 42)
+    else dataSegment (Bits.bit d.bits 54) (Bits.bit d.bits 41) (Bits.bit d.bits 42)
+
+unfoldable pub limit : (d : Descriptor) → Bits 32
+limit d =
+    let units = Bits.slice d.bits 48 4 +++ Bits.slice d.bits 0 16 in
+    if Bits.bit d.bits 55 then units +++ Bits.allOnes 12 else Bits.zext 32 units
+
+-- A, AVL and G, and L for data. For code, L is part of `kind`.
+unfoldable pub spareBits : (d : Descriptor) → Bits 16
+spareBits d =
+    let always = Segment.accessedBit ||| Segment.availableBit ||| Segment.granularBit in
+    Bits.slice d.bits 40 16 &&& (if Bits.bit d.bits 43 then always else always ||| Segment.longBit)
+
+unfoldable pub segment : (d : Descriptor) (s : Selector) → Segment
+segment d s = record {
+  selector = s;
+  base = Bits.zext 64 (Bits.slice d.bits 56 8 +++ Bits.slice d.bits 16 24);
+  limit = limit d;
+  kind = kind d;
+  dpl = dpl d;
+  spareBits = spareBits d ||| Segment.accessedBit;
+}
+
+unfoldable pub systemSegment : (d : Descriptor) (s : Selector) → SystemSegment
+systemSegment d s = record {
+  selector = s;
+  table = record { base = (segment d s).base; limit = limit d };
+  accessRights = Bits.slice d.bits 40 16;
+}
+
+unfoldable pub Selector-table : (s : Selector) (r : Regs) → SystemTable
+Selector-table s r = if s.isLocal then r.ldtr.table else TableRegister-table r.gdtr

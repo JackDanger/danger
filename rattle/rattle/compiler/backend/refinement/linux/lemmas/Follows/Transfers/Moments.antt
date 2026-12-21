@@ -1,0 +1,385 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each of the model's operations on its table, as steps of ours, from the last back to the first.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Atomic.Continues use
+    Continues, Marks, before_dequeuing, before_overtaking, before_queuing, before_reusing,
+    before_step, continues_anyway
+from Rattle.linux.specs.Lemmas.Atomic.Due use
+    Callers, Due, closes, closing_removes, removes, request_by, steps_of
+from Rattle.linux.specs.Lemmas.Atomic.Picks use Reuses
+from Rattle.linux.specs.Lemmas.Follows.Table use
+    Agrees, ContinuesAt, IsAtWork, IsBacked, IsOwn, Jobs, closers_in, closers_of, is_closing,
+    is_live, is_replacing, jobs_in, live_in, marks_in, own_in, weigh, work_of
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Picking use as_mentions, unsettles
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Reuses use
+    is_spared, mentions, only_if_closing, own_closes
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Slots use
+    Gains, Gave, excused, excuses, gave_jobs, has_no_marks, how_it_gave, if_closing, if_overtaken,
+    if_unused, jobs_if_overtaken, marks_left, overtakes, overtakes_once, own_call, same_closers,
+    when_installed, when_touched
+from RattleDenotation.Platform use Event, SystemRequest
+from RattleLanguage.Options use any
+from RattleLinuxDescriptors.Proofs.Steps use bit, times_in
+from RattleLinuxDescriptors.Table use Descriptors
+use X86.Base.Table
+from X86.Init use eqNat, ◌==◌
+from X86.Proofs.Basics use by_cases, by_option
+use X86.Std.Option
+from X86User.Linux.Descriptors use
+    FdCall-lost, FdTable-call, FdTable-close, FdTable-closers, FdTable-finish, FdTable-give,
+    FdTable-giveAll, FdTable-overtake, FdTable-replace, FdTable-settle
+from X86User.Linux.State use FdCall, FdTable, FdWork, eqFdState
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Calls under way
+
+abbrev pub AreAtWork : Callers → Jobs → Type 0
+AreAtWork callers jobs =
+    (slot : ℕ) → IsAtWork (callers.waits slot) (request_by callers slot) (own_in slot jobs)
+
+mod _ (waits : Bool) (request : SystemRequest) where
+  its_work : (test : FdWork → Bool) (own : List FdWork)
+      → IsAtWork waits request own
+      → any test own ≡ true
+      → (work : FdWork) × (test work ≡ true) × (waits ≡ true) × Agrees request work
+  its_work _ [] _ never = absurd (false≢true never)
+  its_work test (work ∷ _) (is_only, does_wait, agrees) passes =
+      (work, grind_qf only (passes, ap (any test) is_only), does_wait, agrees)
+
+  if_busy : (own : List FdWork) → IsAtWork waits request own → (own ≡ [] → ⊥) → waits ≡ true
+  if_busy [] _ never = absurd (never refl)
+  if_busy (_ ∷ _) works _ = works.1
+
+  pub closes_once : (slot number : ℕ) (jobs : Jobs)
+      → IsAtWork waits request (own_in slot jobs)
+      → mentions slot (closers_in number jobs) ≤ bit (waits && closes request number)
+  closes_once slot number jobs works =
+      omega only (own_closes slot number jobs, among (own_in slot jobs) works)
+    where
+      among : (own : List FdWork)
+          → IsAtWork waits request own
+          → weigh (is_closing number) own ≤ bit (waits && closes request number)
+      among [] _ = omega
+      among (_ ∷ _) (is_only, does_wait, agrees) =
+          grind_qf only
+            (ap (weigh (is_closing number)) is_only, does_wait, agrees.if_closing number)
+
+abbrev bound_of : Jobs → ℕ
+bound_of [] = 0
+bound_of (first ∷ rest) = first.0 + 1 + bound_of rest
+
+is_below : (slot : ℕ) (test : FdWork → Bool) (jobs : Jobs)
+    → any test (own_in slot jobs) ≡ true
+    → slot < bound_of jobs
+is_below _ _ [] never = absurd (false≢true never)
+is_below slot test (first ∷ rest) passes =
+    by_cases (first.0 == slot) (λ it. grind_qf only it)
+      λ it. omega only (is_below slot test rest (rw it at passes))
+
+when_closed : (slot first count : ℕ) (done : Bool) (old : FdTable) (call : FdCall) (number : ℕ)
+    → is_closing number (FdWork.closes first count) && not (is_spared slot number old.reused)
+      ≡ false
+    → is_live number (FdTable-close slot first count done old call) ≡ is_live number old
+unfolding FdTable-close Table.get Table.cover
+when_closed slot first count _ old _ number stays =
+    by_cases (is_closing number (FdWork.closes first count))
+      (λ inside.
+        let spared : is_spared slot number old.reused ≡ true = grind_qf only (inside, stays) in
+        rw (inside, spared))
+      λ outside. rw outside
+
+-- ## One reply
+
+mod _ (callers : Callers) (slot : ℕ) (rest : List Event) where
+  abbrev pub owed_with : (own : ℕ → ℕ) → Due
+  owed_with own thread n = cond (eqb slot thread) (own n) (steps_of (callers.call thread) n)
+
+  -- The model has taken all of this slot's steps but `own`.
+  abbrev pub Partway : FdTable → (own : ℕ → ℕ) → Type 0
+  Partway table own = ContinuesAt callers table (owed_with own) rest
+
+  pub owing_the_same :
+      {live : Descriptors} {marks : Marks} {reuses : Reuses} {owed : Due} (own : ℕ → ℕ)
+      → Continues callers live marks reuses owed rest
+      → ((thread n : ℕ) → owed_with own thread n ≡ owed thread n)
+      → Continues callers live marks reuses (owed_with own) rest
+  owing_the_same _ it same =
+      continues_anyway it (λ _ is. is) (λ thread n. omega only (same thread n)) (λ _ _ _ is. is)
+        λ thread n _. same thread n
+
+  pub before_gaining : {added : ℕ → Bool} {old new : FdTable} (own : ℕ → ℕ)
+      → Gains added old new
+      → Partway new own
+      → Partway old own
+  before_gaining {new} own gains it =
+      continues_anyway
+        (subst
+          (λ reuses.
+            Continues callers (live_in new) (marks_in new.calls) reuses (owed_with own) rest)
+          gains.same_reuses it)
+        (λ n. grind_qf only (gains.live n)) (λ _ _. omega)
+        (λ thread n depth is. gains.alike.same_marks thread n depth ∙ is) λ _ _ _. refl
+
+  pub before_finishing :
+      (old : FdTable) → Partway (FdTable-finish slot old) (λ _. 0) → Partway old λ _. 0
+  unfolding FdTable-finish
+  before_finishing old it =
+      continues_anyway it (λ _ is. is) (λ _ _. omega)
+        (λ thread n depth. marks_left thread n depth _ old.calls) λ _ _ _. refl
+
+  mod _ (waits : callers.waits slot ≡ true) where
+    -- The model may see a number that our table doesn't, and then there is no step.
+    before_taking :
+        {later : Descriptors} {marks : Marks} {reuses : Reuses} (live : Descriptors) (number : ℕ)
+        (own : ℕ → ℕ)
+        → Continues callers later marks reuses (owed_with λ n. own n - bit (eqb number n)) rest
+        → live number ≡ false
+        → ((n : ℕ) → later n ≡ (eqb number n || live n))
+        → Continues callers live marks reuses (owed_with own) rest
+    before_taking live number own it unused gains =
+        by_cases (eqb (own number) 0)
+          (λ unseen.
+            continues_anyway it (λ n. grind_qf only (gains n)) (λ _ _. grind_qf only tt)
+              (λ _ _ _ is. is) λ _ _ _. grind_qf only unseen)
+          λ seen.
+            owing_the_same own
+              (before_step it slot number live waits (λ n. grind_qf only (gains n)) λ _. unused)
+              λ _ _. grind_qf only seen
+
+    before_giving_one : {number : ℕ} {old new : FdTable} (own : ℕ → ℕ)
+        → AreAtWork callers (jobs_in old.calls)
+        → Gave slot number old new
+        → Partway new (λ n. own n - bit (eqb number n))
+        → Partway old own
+    before_giving_one {number} {old} own _ (if_overtaken times marked) it =
+        let later =
+          before_gaining (λ n. own n - bit (eqb number n))
+            (when_touched (excused number times old) number) it in
+        let unmarked : (thread n depth : ℕ)
+            → marks_in old.calls thread n depth ≡ false
+            → marks_in (excused number times old).calls thread n depth ≡ false =
+          λ thread n depth. grind_qf only (excuses thread n depth number times depth old) in
+        by_cases (eqb (own number) 0 || marks_in old.calls slot number 0)
+          (λ is_free.
+            continues_anyway later (λ _ is. is) (λ _ _. grind_qf only tt) unmarked
+              λ _ _ is. grind_qf only (is, is_free))
+          λ is_pipe.
+            owing_the_same own
+              (before_queuing later (marks_in old.calls) slot number times marked.0 unmarked
+                (λ k. grind_qf only (is_pipe, marked.1 k))
+                λ thread k.
+                  grind_qf only
+                    (marked.0, excuses thread number (suc k) number times (suc (suc k)) old))
+              λ _ _. grind_qf only is_pipe
+    before_giving_one {number} {old} {new} own _ (if_unused unused) it =
+        let gains = when_installed old number in
+        continues_anyway
+          (subst
+            (λ reuses.
+              Continues callers (live_in old) (marks_in new.calls) reuses (owed_with own) rest)
+            gains.same_reuses
+            (before_taking (live_in old) number own it unused λ n. grind_qf only (gains.live n)))
+          (λ _ is. is) (λ _ _. omega)
+          (λ thread n depth is. gains.alike.same_marks thread n depth ∙ is) λ _ _ _. refl
+    before_giving_one {number} {old} own work (if_closing is_open _) it =
+        let gains = when_touched old number in
+        continues_anyway
+          (before_reusing {live = live_in old} old.reused number (FdTable-closers old number)
+            (λ thread.
+              grind_qf only
+                (ap (times_in thread) (same_closers number old)
+                    ∙ as_mentions thread (closers_of number old),
+                  closes_once _ _ thread number (jobs_in old.calls) (work thread),
+                  closing_removes (request_by callers thread) number))
+            (before_taking (λ n. not (eqb number n) && is_live n old) number own it
+              (grind_qf only tt) λ n. grind_qf only (gains.live n, is_open)))
+          (λ _ is. is) (λ _ _. omega)
+          (λ thread n depth is. gains.alike.same_marks thread n depth ∙ is) λ _ _ _. refl
+
+    pub before_giving : (lowest : ℕ) (shown : List ℕ) (old new : FdTable) (own : ℕ → ℕ)
+        → ((n : ℕ) → own n ≤ times_in n shown)
+        → AreAtWork callers (jobs_in old.calls)
+        → FdTable-giveAll slot lowest shown old ≡ some new
+        → Partway new (λ _. 0)
+        → Partway old own
+    unfolding FdTable-giveAll
+    before_giving _ [] old new own fewer _ same it =
+        owing_the_same own
+          (before_finishing old
+            (subst (λ table. Partway table λ _. 0) (sym (some-injective _ new same)) it))
+          λ _ n. grind_qf only (fewer n)
+    before_giving lowest (number ∷ shown) old new own fewer work same it =
+        by_option (FdTable-give slot lowest number old)
+          (λ barred. absurd (none-ne-some new (rw barred at same)))
+          λ middle found.
+            let how = how_it_gave slot lowest number old middle found in
+            before_giving_one own work how (
+              before_giving lowest shown middle new (λ n. own n - bit (eqb number n))
+                (λ n. omega only (fewer n)) (subst (AreAtWork callers) (sym (gave_jobs how)) work)
+                (rw found at same) it)
+
+    -- Our table may be smaller than the model's.
+    pub before_closing_unseen : (old : FdTable) (number : ℕ)
+        → closes (request_by callers slot) number ≡ true
+        → Partway old (λ _. 0)
+        → Partway old λ n. bit (eqb number n)
+    before_closing_unseen old number does it =
+        owing_the_same (λ n. bit (eqb number n))
+          (before_step it slot number (live_in old) waits (λ _. grind_qf only does)
+            (grind_qf only (closing_removes _ number does)))
+          λ _ _. grind_qf only tt
+
+    mod _ (old : FdTable) (work : AreAtWork callers (jobs_in old.calls)) (number : ℕ) where
+      before_removing : {later : Descriptors} {reuses : Reuses} (count : ℕ) (gone : ℕ → Bool)
+          → Continues callers later
+              (marks_in (FdTable-overtake number count gone old).calls)
+              reuses
+              (owed_with λ _. 0)
+              rest
+          → count ≡ 1
+          → removes (request_by callers slot) number ≡ true
+          → ((n : ℕ)
+              → later n ≡ false
+              → cond (eqb number n) (not (closes (request_by callers slot) number)) (is_live n old)
+                ≡ false)
+          → Continues callers
+              (live_in old)
+              (marks_in old.calls)
+              reuses
+              (owed_with λ n. bit (eqb number n))
+              rest
+      before_removing count gone it is_one does fewer =
+          let passed = (FdTable-overtake number count gone old).calls in
+          let between : Marks = λ thread n depth.
+            cond (eqb depth 0) (marks_in old.calls thread n depth)
+              (marks_in passed thread n depth) in
+          let how = λ (thread n depth : ℕ). overtakes thread n depth number count gone old in
+          let middle =
+            owing_the_same (λ n. bit (eqb number n))
+              (before_overtaking it slot number (live_in old) waits fewer between
+                (bound_of (jobs_in old.calls)) does (λ _. grind_qf only tt)
+                (λ _ _ _. grind_qf only tt)
+                λ thread n was is is_owed.
+                  let test = λ (own : FdWork). is_replacing own || false in
+                  let passes : any test (work_of thread old) ≡ true =
+                    grind_qf only (how thread n 0 is, was) in
+                  let (own, is_early, does_wait, agrees) =
+                    its_work _ _ test (work_of thread old) (work thread) passes in
+                  (grind_qf only (how thread n 0 is, was, is_one),
+                    is_below thread test (jobs_in old.calls) passes, does_wait,
+                    agrees.if_replacing (callers.call thread) n refl (grind_qf only is_early)
+                      (grind_qf only is_owed)))
+              λ _ _. grind_qf only tt in
+          by_cases (is_live number old)
+            (λ is_open.
+              continues_anyway middle (λ _. grind_qf only tt) (λ _ _. omega)
+                (λ thread n depth. grind_qf only (how thread n depth, is_one, is_open))
+                λ _ _ _. refl)
+            λ unused.
+              before_dequeuing middle (marks_in old.calls) number (live_in old) unused (λ _ is. is)
+                (λ thread n depth. grind_qf only (how thread n depth, is_one))
+                (λ thread k.
+                  grind_qf only
+                    (overtakes_once thread number (suc (suc k)) number count gone old (suc k)))
+                λ thread is. if_busy _ _ (work_of thread old) (work thread) λ is_idle. false≢true (
+                  sym (
+                    has_no_marks thread number 1 passed
+                      (ap (own_in thread) (jobs_if_overtaken number count gone old) ∙ is_idle))
+                  ∙ is)
+
+      pub before_replacing :
+          removes (request_by callers slot) number ≡ true
+          → IsOwn [ FdWork.replaces number ] (work_of slot old)
+          → Partway (FdTable-replace slot number old) (λ _. 0)
+          → Partway old λ n. bit (eqb number n)
+      unfolding FdTable-replace FdCall-lost
+      before_replacing does is_own =
+          by_cases (Option.any (λ it. FdCall-lost it number) (FdTable-call slot old))
+            (λ is_late. rw is_late λ it.
+              let marked : marks_in old.calls slot number 0 ≡ true =
+                by_option (FdTable-call slot old)
+                  (λ missing. absurd (false≢true (rw missing at is_late)))
+                  λ call found.
+                    let (marks, _, works) = own_call slot old found in
+                    let replaces : is_replacing call.work ≡ true = elim is_own [
+                      | inl is_idle ↦ let wrong = sym is_idle ∙ works in absurd (cc only wrong)
+                      | inr same ↦
+                          ap (λ own. is_replacing (get_or own 0 FdWork.returns)) (sym works ∙ same)
+                    ] in
+                    marks number 0 (grind_qf only (replaces, rw found at is_late)) in
+              continues_anyway (before_gaining (λ _. 0) (when_touched old number) it) (λ _ is. is)
+                (λ _ _. grind_qf only tt) (λ _ _ _ is. is) λ _ _ is. grind_qf only (is, marked))
+            λ is_first. rw is_first λ it.
+              let passed = FdTable-overtake number 1 (λ _. true) old in
+              let gains = when_installed passed number in
+              let reuses : passed.reused ≡ old.reused = unfold FdTable-overtake in refl in
+              let same : (n : ℕ) → is_live n passed ≡ is_live n old =
+                λ _. unfold FdTable-overtake in refl in
+              let taken = λ (n : ℕ). eqb number n || is_live n old in
+              before_removing 1 (λ _. true)
+                (subst
+                  (λ all.
+                    Continues callers taken (marks_in passed.calls) all (owed_with λ _. 0) rest)
+                  (gains.same_reuses ∙ reuses)
+                  (continues_anyway it (λ n. grind_qf only (gains.live n, same n)) (λ _ _. omega)
+                    (λ thread n depth is. gains.alike.same_marks thread n depth ∙ is)
+                    λ _ _ _. refl))
+                refl does λ _. grind_qf only tt
+
+      pub before_closing : (count : ℕ) (done : Bool) (call : FdCall)
+          → count ≡ 1
+          → closes (request_by callers slot) number ≡ true
+          → work_of slot old ≡ [ FdWork.closes number count ]
+          → IsBacked old
+          → Partway (FdTable-close slot number count done old call) (λ _. 0)
+          → Partway old λ n. bit (eqb number n)
+      before_closing count done call is_one does is_own backed closed =
+          let later = live_in (FdTable-close slot number count done old call) in
+          let spared = λ (n : ℕ). is_spared slot n old.reused in
+          let gone = λ (n : ℕ). not (spared n) in
+          let marked = marks_in (FdTable-overtake number count gone old).calls in
+          let it : Continues callers later marked (FdTable-settle slot [] old.reused)
+              (owed_with λ _. 0) rest =
+            unfold FdTable-close in closed in
+          let only_own : (n : ℕ) → spared n ≡ eqb number n && spared number = λ n.
+            let its_own =
+              own_closes slot n (jobs_in old.calls) ∙ ap (weigh (is_closing n)) is_own in
+            let same : number ≡ n → spared number ≡ spared n = ap spared in
+            grind_qf only (its_own, is_one, same,
+              only_if_closing slot n (closers_of n old) (grind_qf only its_own) old.reused 0
+                (backed n)) in
+          let earlier = λ (n : ℕ). unsettles slot n old.reused [] (it.picks n) in
+          let unsettled : Continues callers later marked old.reused (owed_with λ n. bit (spared n))
+              rest =
+            record {
+              due = it.due;
+              picks = λ n. (earlier n).0;
+              queue = it.queue;
+              fits = it.fits;
+              at_most = λ thread n. grind_qf only (it.at_most thread n, (earlier n).1 thread);
+              unless_marked =
+                  λ thread n is. grind_qf only (it.unless_marked thread n is, (earlier n).1 thread);
+              goes = it.goes;
+            } in
+          let stays = when_closed slot number count done old call in
+          by_cases (spared number)
+            (λ has_acted.
+              continues_anyway unsettled
+                (λ n. grind_qf only (stays n, only_own n, has_acted, is_one))
+                (λ _ n. grind_qf only (only_own n))
+                (λ thread n depth is. grind_qf only (is, only_own n, has_acted, is_one,
+                  overtakes thread n depth number count gone old))
+                λ _ n _. grind_qf only (only_own n, has_acted))
+            λ is_due.
+              before_removing count gone
+                (owing_the_same (λ _. 0) unsettled λ _ n. grind_qf only (only_own n, is_due)) is_one
+                (closing_removes _ number does) λ n. grind_qf only (stays n, does, is_one)

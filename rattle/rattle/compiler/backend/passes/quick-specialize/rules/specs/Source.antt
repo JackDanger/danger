@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a walk reads off the code that it copies.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionRef, Operand, Place, Rvalue, Statement, Ty, arm, otherwise, ◌⨾◌
+from RattleSpecializer.Code use Instruction, Op, is_address
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use
+    Acts, AreAmong, AreOperands, CanRun, Closes, Computes, Copies, Frame, HasType, IsOperand,
+    IsType, Names, PointsTo, Reaches, Ready, Spells, SpellsArms, Steps, Target, also, at, local_of,
+    stored_to, variable
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub opens : Op → Bool
+opens Op.storage = true
+opens Op.block = true
+opens Op.loop = true
+opens Op.switch = true
+opens Op.case = true
+opens _ = false
+
+abbrev pub closes : Op → Bool
+closes Op.end_storage = true
+closes Op.end_block = true
+closes Op.end_loop = true
+closes Op.case = true
+closes Op.end_switch = true
+closes _ = false
+
+abbrev pub depth_after : Op → (depth : ℕ) → ℕ
+depth_after op depth = cond (closes op) (depth - 1) depth + cond (opens op) 1 0
+
+-- Counting from `depth` at `position`, the count first runs out at `end`.
+pub data Skips (it : Frame) (end : ℕ) : (depth position : ℕ) → Type 0 where
+  arrives : Skips it end 0 end
+  passes : {depth position : ℕ}
+      → position < end
+      → (closes (at it position).op ≡ true → 0 < depth)
+      → Skips it end (depth_after (at it position).op depth) (suc position)
+      → Skips it end depth position
+
+abbrev pub nth_arm : Arms → (index : ℕ) → Body
+nth_arm (arm _ body _) zero = body
+nth_arm (arm _ _ rest) (suc index) = nth_arm rest index
+nth_arm (otherwise body) _ = body
+
+mod _ (it : Frame) (around : List Target) (before : Ready) (here next : ℕ) (s : Statement)
+    (after : Ready) where
+  abbrev pub Single : Type 0 → Type 0
+  Single P = (next ≡ suc here) × P
+
+  abbrev pub UpTo : Op → (end : ℕ) → Type 0
+  UpTo op end = (next ≡ suc end) × Closes it op here end
+
+  abbrev pub IsCond : Type 0
+  IsCond =
+      ((at it here).c ≡ 0)
+      × ((at it here).b ≡ 2)
+      × (middle : ℕ) × (end : ℕ) × (a : Operand) × (on_true : Body) × (on_false : Body) × (s
+          ≡ Statement.cond a on_true on_false)
+      × IsOperand it (at it here).a a
+      × (Closes it Op.case here (suc here) × Closes it Op.case here middle)
+      × Spells it around before (suc (suc here)) middle on_true after
+      × Spells it around before (suc middle) end on_false after
+      × UpTo Op.end_switch end
+
+  abbrev pub IsSwitch : Type 0
+  IsSwitch =
+      (0 < (at it here).c)
+      × (end : ℕ) × (a : Operand) × (arms : Arms) × (s ≡ Syntax.switch a arms)
+      × IsOperand it (at it here).a a
+      × SpellsArms it here around before (at it here).c (at it here).b (suc here) end arms after
+      × (next ≡ suc end)
+
+  -- The statement that starts with this operation.
+  abbrev pub StartsWith : Op → Type 0
+  StartsWith Op.storage =
+      (end : ℕ) × (ty : Ty) × (body : Body) × (s ≡ Syntax.with_storage (local_of it here) ty body)
+      × (IsType it (at it here).c ty × HasType it (local_of it here) (at it here).ty)
+      × Spells it around (also here before) (suc here) end body after
+      × UpTo Op.end_storage end
+  StartsWith Op.block =
+      (end : ℕ) × (body : Body) × (s ≡ Syntax.block body)
+      × Spells it ((here, after) ∷ around) before (suc here) end body after
+      × UpTo Op.end_block end
+  StartsWith Op.loop =
+      (end : ℕ) × (body : Body) × (head : Ready) × (s ≡ Syntax.loop body)
+      × (AreAmong head before × ((value : ℕ) → head value ≡ true → value < here))
+      × Spells it ((here, head) ∷ around) head (suc here) end body head
+      × UpTo Op.end_loop end
+  StartsWith Op.switch = IsCond ⊎ IsSwitch
+  StartsWith Op.exit = Single (
+      (depth : ℕ) × (there : Ready) × (s ≡ Syntax.exit depth)
+      × (get_elem? around depth ≡ some ((at it here).c, there))
+      × AreAmong there before)
+  StartsWith Op.return =
+      Single ((a : Operand) × (s ≡ Syntax.return a) × IsOperand it (at it here).a a)
+  StartsWith (Op.abort kind) = Single (s ≡ Syntax.abort kind)
+  StartsWith Op.unreachable = Single (s ≡ Syntax.unreachable)
+  StartsWith _ = Single (Acts it here s × (after ≡ also here before))
+
+mod _ (it : Frame) (here : ℕ) (s : Statement) where
+  abbrev row : Instruction
+  row = at it here
+
+  abbrev pub IsStep : Type 0
+  IsStep =
+      (place : Place) × (s ≡ Syntax.assign (local_of it here) (Syntax.address_of place))
+      × Steps it row place
+      × Reaches it place row.ty
+      × (get_elem? it.types (local_of it here) ≡ some Ty.raw_pointer)
+
+  -- The statement of one row with this operation.
+  abbrev pub ActsBy : Op → Type 0
+  ActsBy Op.field = IsStep
+  ActsBy Op.element = IsStep
+  ActsBy Op.further = IsStep
+  ActsBy Op.set =
+      (a : Operand) × (s ≡ Syntax.assign (variable it row.c) (Syntax.operand a))
+      × (row.c < it.variable_count)
+      × IsOperand it row.a a
+  ActsBy Op.store =
+      (place : Place) × (b : Operand) × (s ≡ Syntax.store (stored_to row place) b)
+      × PointsTo it row.a row.c place
+      × IsOperand it row.b b
+  ActsBy Op.call =
+      (name : FunctionRef) × (arguments : List Operand) × (s ≡ Syntax.call (local_of it here) name
+          arguments)
+      × Names it row.c name
+      × AreOperands it row.a row.b arguments
+      × HasType it (local_of it here) row.ty
+  ActsBy Op.other = Copies it here s × HasType it (local_of it here) row.ty
+  ActsBy op =
+      (e : Rvalue) × (s ≡ Syntax.assign (local_of it here) e)
+      × Computes it row op e
+      × HasType it (local_of it here) row.ty
+
+-- The first row of a body that isn't over.
+pub data GoesFrom (it : Frame) (around : List Target) (before : Ready) (from to : ℕ) (body : Body)
+    (after : Ready) : Type 0 where
+  an_idle_row :
+      ((at it from).op ≡ Op.nothing)
+        ⊎ ((is_address (at it from).op ≡ true) × ((at it from).folds ≡ true))
+      → CanRun it before from
+      → Spells it around (also from before) (suc from) to body after
+      → GoesFrom it around before from to body after
+  a_statement : (first : Statement) (rest : Body) (next : ℕ) (middle : Ready)
+      → body ≡ (first ⨾ rest)
+      → ((at it from).folds ≡ false) × CanRun it before from
+      → StartsWith it around before from next first middle (at it from).op
+      → Spells it around middle next to rest after
+      → GoesFrom it around before from to body after

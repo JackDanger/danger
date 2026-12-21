@@ -1,0 +1,794 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The end of the prologue, which allocates the buffers and copies in what came by address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, When, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, load_cong
+from Rattle.assembler.specs.Lemmas.Running use Goal
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, set_bytes, set_register, wrap
+from Rattle.x64_refinement.specs.Convention use
+    Passing, arguments_end, by_address, bytes_from, next_slot, next_word, padded, type_size
+from Rattle.x64_refinement.specs.Instructions use Mem, Mov, R11, Rbp, Rdi, Rdx, Register, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use IsScalar, Read, ReadAs, scalar_width, size_in
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, a_float, above, below, depth_after, fixed_repr, home, home_size, is_lent, is_pooled,
+    local_repr, no_repr, open_repr, own_signature, passing_of, scalar_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Instance use IsInstance
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use has_lane_spare
+from Rattle.x64_refinement.specs.Internal.Prologue use
+    AllocateIfOpen, PlaceLocal, ReserveRoom, SetUpAlone, fixed_size, is_by_address, is_copied,
+    is_open, local_passing, taken_by
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, At, DescribedIn, Heap, HoldsIn, PublicIn, assuming, at_address, at_core, entry_core,
+    frame_base, frame_overflows, go, runner_of, stack_limit, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Copies use
+    CanCallCopy, HasBase, by_when, run_call_copy, run_copy_fixed
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    Kept, arguments_top, bounds, buffer_size, depth_after-suc, home_address, homes_are_apart, kept,
+    loan_at, room_size, the_start
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-below
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Allocating use run_allocate
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use
+    FitsStack, IsReceived, extend_if_scalar, first_heap, first_word, frame_after_writes,
+    home_bounds, homes_in_order, is_free, passed_word, read_private, still_received, stored_or_same,
+    write_private
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use parameter_exists, word_count, ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Pools use is_alone
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Received use
+    CameAs, HasStarted, IsStoredAt, at_most_a_word, is_argument, passed_is_word, types_at,
+    unwrapped, words_are_stored
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Sizes use
+    IsWordFor, buffer_at, buffer_room, lanes_room, no_buffer, room_cases, size_of_buffer,
+    stack_after, stack_grows, stack_is_aligned, taken, taken_alone, word_alone
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatUnits use limits
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    HasOwnTable, reading_layout, run_own_local_table
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use seeing
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, holds_moves, scalar_size, value_size
+from RattleFunction.Agreement use is_private
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Proofs.Frame use InFrame, no_slots
+from RattleFunction.Simulation use is_kept
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Proofs.Layout use both_true
+from RattleLanguage.Syntax use Local, TermIndex, local_types
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleLists.Elements use at_below
+from RattleMachine.Thread use Computation
+from RattleTables.Stored use Tables
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub value_at : Repr → Local → ℕ
+  value_at repr local = cond (is_open repr) (buffer_at this local) (home_address this local)
+
+  pub record IsInPlace (bytes : ℕ → ℕ) (local : Local) (repr : Repr) : Type 0 where
+    pub has_buffer :
+        is_open repr ≡ true → IsWordFor this local (load 8 (home_address this local) bytes)
+    pub has_value : (value : Value)
+        → get_elem? this.site.arguments local ≡ some value
+        → IsStoredAt this repr (value_at repr local) bytes value
+          × (value_size (the_declarations this) value
+              ≤ cond (is_open repr) (buffer_size this local) (home_size repr))
+
+  -- What holds of the frame above its locals.
+  pub record HasHeader (tables : Tables) (bytes : ℕ → ℕ) : Type 0 where
+    pub in_frame :
+        InFrame (the_start this) (DescribedIn this tables) no_slots this.start.memory bytes
+    pub keeps_above : (a : ℕ)
+        → (frame_base this + 8 ≤ a) × (a < end_of this.host.setting.stack)
+        → bytes a ≡ this.start.cpu.bytes a
+    pub saves_rbp : load 8 (frame_base this) bytes ≡ (entry_core this).register Rbp
+    pub has_result :
+        (own_signature this.plan).result ≡ by_address
+        → load 8 (frame_base this - 16) bytes ≡ (entry_core this).register R11
+    pub is_instance :
+        this.plan.instantiates ≡ true
+        → IsInstance this.host.linking.executable tables.view
+            (load 8 (frame_base this - 8) bytes)
+            this.plan
+            (the_context this)
+
+  -- The first `count` locals are set up.
+  pub record AreSetUp (tables : Tables) (count : ℕ) (k : Kept) : Type 0 where
+    pub fits_stack : FitsStack this this.plan
+    pub has_registers :
+        (k.rsp + stack_after this count ≡ frame_base this)
+        × (stack_limit this ≤ k.rsp)
+        × (k.rbp ≡ frame_base this)
+    pub keeps_others : k.others ≡ (kept (entry_core this)).others
+    pub header : HasHeader tables k.bytes
+    pub waiting : (local : Local)
+        → ((count ≤ local) ⊎ (is_lent this.plan local ≡ true))
+          × (local < length this.plan.f.parameters)
+        → IsReceived this this.plan k.bytes local
+    pub placed : (local : Local)
+        → (local < count) × (is_lent this.plan local ≡ false)
+        → IsInPlace k.bytes local (local_repr this.plan local)
+
+  -- Setting up a local changes only its home and the stack below.
+  pub record SetsUp (local : Local) (taken : ℕ) (before after : Kept) : Type 0 where
+    pub has_registers :
+        (after.rsp + taken ≡ before.rsp) × (stack_limit this ≤ after.rsp) × (after.rbp ≡ before.rbp)
+    pub keeps_others : after.others ≡ before.others
+    pub writes : (a : ℕ)
+        → (after.bytes a ≡ before.bytes a)
+          ⊎ ((home_address this local ≤ a)
+              × (a < home_address this local + home_size (local_repr this.plan local)))
+          ⊎ ((after.rsp ≤ a + 8) × (a < before.rsp))
+
+  pub same_word_at : (address : ℕ) (old new : ℕ → ℕ)
+      → ((a : ℕ) → (address ≤ a) × (a < address + 8) → new a ≡ old a)
+      → load 8 address new ≡ load 8 address old
+  same_word_at address old new same =
+      load_cong 8 address address old new
+        λ i is_below. ap (λ n. n % 256) (same (address + i) (omega only is_below))
+
+  stays_in_place :
+      HasStarted this
+      → {old : ℕ → ℕ} (local : Local) (repr : Repr) → IsInPlace old local repr
+      → (new : ℕ → ℕ)
+      → ((a : ℕ)
+          → ((home_address this local ≤ a) × (a < home_address this local + home_size repr))
+            ⊎ ((is_pooled this.plan local ≡ false)
+                × (buffer_at this local ≤ a)
+                × (a < buffer_at this local + buffer_size this local))
+          → new a ≡ old a)
+      → IsInPlace new local repr
+  stays_in_place started {old} local repr in_place new same = record {
+    has_buffer = λ has.
+        subst⁻¹ (IsWordFor this local)
+          (same_word_at _ old new
+            λ a inside. same a (inl (omega only (inside, open_home repr has))))
+          (in_place.has_buffer has);
+    has_value = λ value found.
+        let (is_stored, has_room) = in_place.has_value value found in
+        let alone =
+          is_alone this.plan local
+            (inr (inl (is_argument this started local value found).is_parameter)) in
+        (record {
+          holds =
+              holds_moves _ is_stored.holds
+                λ i is_below. same _ (grind_qf only (is_below, has_room, alone));
+          is_extended = λ is_scalar.
+              subst⁻¹ (λ n. Represents (PublicIn this (first_heap this).shared) n value)
+                (same_word_at (value_at repr local) old new λ a inside.
+                  same a
+                    (inl (grind_qf only (inside, ap is_open is_scalar, ap home_size is_scalar))))
+                (is_stored.is_extended is_scalar);
+        },
+          has_room);
+  }
+    where
+      open_home : (own : Repr) → is_open own ≡ true → home_size own ≡ 8
+      open_home (open_repr _) _ = refl
+      open_home _ is = absurd (cc only is)
+
+  -- Where a local's home is, among the parts of a frame that is being set up.
+  pub home_limits : {tables : Tables} {local : Local} {k : Kept}
+      → AreSetUp tables local k
+      → local < length (local_types this.plan.f)
+      → (this.host.setting.stack.start + 8 ≤ stack_limit this)
+        × (stack_limit this ≤ k.rsp)
+        × (k.rsp % 16 ≡ 0)
+        × (k.rsp + stack_after this local ≡ frame_base this)
+        × (k.rsp + fixed_size this.plan ≤ frame_base this)
+        × (frame_base this ≤ home_address this local + fixed_size this.plan)
+        × (fixed_size this.plan ≤ 2 ^ 31)
+        × (home_address this local + depth_after this.plan (suc local) ≡ frame_base this)
+        × (home_address this local + home_size (local_repr this.plan local) + 16 ≤ frame_base this)
+        × (k.rbp ≡ frame_base this)
+        × (frame_base this + 16 ≤ arguments_top this)
+        × (arguments_top this < 2 ^ 47)
+  home_limits {local} set_up exists = omega only (bounds this, set_up.has_registers,
+      set_up.fits_stack, home_bounds this this.plan set_up.fits_stack local exists,
+      depth_after-suc this.plan local, stack_grows this 0 local omega, stack_is_aligned this local)
+
+  pub one_more :
+      HasStarted this
+      → {tables : Tables} {local : Local} {before after : Kept} → AreSetUp tables local before
+      → (local < length (local_types this.plan.f)) × (is_lent this.plan local ≡ false)
+      → SetsUp local (taken this local) before after
+      → IsInPlace after.bytes local (local_repr this.plan local)
+      → AreSetUp tables (suc local) after
+  one_more started {tables} {local} {before} {after} set_up (exists, unlent) changes in_place =
+      let limits = home_limits set_up exists in
+      let header = set_up.header in
+      let keeps : (address : ℕ)
+          → frame_base this ≤ address + 16
+          → load 8 address after.bytes ≡ load 8 address before.bytes =
+        λ address is_above.
+          same_word_at address _ _
+            λ a inside. omega only (changes.writes a, inside, is_above, limits) in
+      record {
+        fits_stack = set_up.fits_stack;
+        has_registers = omega only (set_up.has_registers, changes.has_registers);
+        keeps_others = changes.keeps_others ∙ set_up.keeps_others;
+        header = record {
+          in_frame = frame_after_writes header.in_frame after.bytes λ a. elim (changes.writes a) [
+            | inl same ↦ inl same
+            | inr inside ↦ inr (is_free this a (omega only (inside, limits, changes.has_registers)),
+                inl (omega only (inside, limits)))
+          ];
+          keeps_above = λ a is_above.
+              omega only (header.keeps_above a is_above, changes.writes a, is_above, limits);
+          saves_rbp = keeps (frame_base this) (omega only) ∙ header.saves_rbp;
+          has_result = λ is. keeps (frame_base this - 16) (omega only) ∙ header.has_result is;
+          is_instance = λ is.
+              subst⁻¹
+                (λ n.
+                  IsInstance this.host.linking.executable tables.view n this.plan
+                    (the_context this))
+                (keeps (frame_base this - 8) (omega only)) (header.is_instance is);
+        };
+        waiting = λ other (is_left, is_parameter).
+            let differs : ¬ (other ≡ local) = λ same. grind_qf only (is_left, same, unlent) in
+            still_received this this.plan
+              (set_up.waiting other (grind_qf only is_left, is_parameter)) after.bytes
+              λ a inside.
+                let is_local = parameter_exists this.plan other is_parameter in
+                omega only (changes.writes a, inside, limits, set_up.fits_stack,
+                  home_bounds this this.plan set_up.fits_stack other is_local,
+                  depth_after-suc this.plan other, depth_after-suc this.plan local,
+                  home_bounds this this.plan set_up.fits_stack local exists,
+                  homes_are_apart this.plan other local differs);
+        placed = λ other (is_below, is_home).
+            by_equality other local
+              (λ same.
+                subst⁻¹ (λ it. IsInPlace after.bytes it (local_repr this.plan it)) same in_place)
+              λ differs.
+                let is_before : other < local = omega only (is_below, differs) in
+                let apart =
+                  limits
+                  & homes_in_order this this.plan set_up.fits_stack other local is_before exists
+                  & stack_grows this 0 other omega
+                  & stack_grows this (suc other) local is_before in
+                stays_in_place started other _ (set_up.placed other (is_before, is_home))
+                  after.bytes
+                  λ a inside. elim inside [
+                    | inl in_home ↦ omega only (changes.writes a, in_home, apart)
+                    | inr (alone, low, high) ↦
+                        omega only
+                          (changes.writes a, low, high, apart, taken_alone this other alone)
+                  ];
+      }
+
+  -- An argument that came by address is still there, in a caller's frame.
+  pub record IsLent (address : ℕ) (value : Value) (bytes : ℕ → ℕ) : Type 0 where
+    pub is_above :
+        (arguments_top this ≤ address)
+        × (address + padded (value_size (the_declarations this) value)
+            ≤ end_of this.host.setting.stack)
+        × (address < 2 ^ 47)
+    pub is_hidden : (a : ℕ)
+        → (address ≤ a) × (a < address + padded (value_size (the_declarations this) value))
+        → is_private this.host.setting this.start.memory a ≡ true
+    pub holds : HoldsIn this (first_heap this).shared value (bytes_from address bytes)
+
+  pub lent_argument :
+      HasStarted this
+      → {tables : Tables} {count : ℕ} {k : Kept} → AreSetUp tables count k
+      → (local : Local) → (count ≤ local) ⊎ (is_lent this.plan local ≡ true)
+      → is_copied this.plan local ≡ true
+      → (value : Value) × (get_elem? this.site.arguments local ≡ some value)
+        × IsLent (load 8 (home_address this local) k.bytes) value k.bytes
+        × (load 8 (home_address this local) k.bytes ≡ loan_at this local)
+  unfolding loan_at
+  lent_argument started {k} set_up local is_left copied =
+      let (is_listed, is_address) =
+        both_true x86_64 (ltb local (length this.plan.f.parameters))
+          (is_by_address (local_passing this.plan local)) copied in
+      let is_parameter : local < length this.plan.f.parameters = grind_qf only is_listed in
+      let (value, found) = at_below this.site.arguments local (
+        omega only (is_parameter,
+          (types_at (the_context this) this.site.arguments this.plan.f.parameters
+            started.are_typed).0)) in
+      let passes = only_address (local_passing this.plan local) is_address in
+      let slot = next_word (taken_by this.plan local) in
+      let address = passed_word this this.plan slot in
+      let (in_caller, holds) =
+        subst (λ it. CameAs this it local value) passes
+          (is_argument this started local value found).came in
+      let loads : load 8 (home_address this local) k.bytes ≡ address =
+        (set_up.waiting local (is_left, is_parameter)).first (omega only (ap word_count passes))
+        ∙ ap wrap
+            (not_extended (local_repr this.plan local) is_address (first_word this this.plan local))
+        ∙ ap (λ it. wrap (passed_word this this.plan (next_slot it (taken_by this.plan local))))
+            passes
+        ∙ unwrapped _ (passed_is_word this slot) in
+      let limits =
+        in_caller.is_above
+        & bounds this
+        & ap (λ it. arguments_end this.host.setting it (entry_core this)) started.has_signature in
+      (value, found,
+        subst⁻¹ (λ a. IsLent a value k.bytes) loads
+          (record {
+            is_above = omega only limits;
+            is_hidden = λ a inside. in_caller.each a (grind_qf only inside);
+            holds =
+                holds_moves _ holds
+                  λ i is_below. set_up.header.keeps_above _ (omega only (limits, is_below));
+          }),
+        loads)
+    where
+      only_address : (passing : Passing) → is_by_address passing ≡ true → passing ≡ by_address
+      only_address by_address _ = refl
+      only_address _ is = absurd (cc only is)
+
+      not_extended : (repr : Repr)
+          → is_by_address (passing_of repr) ≡ true
+          → (word : ℕ) → extend_if_scalar repr word ≡ word
+      not_extended (scalar_repr (a_float _)) is _ = absurd (cc only is)
+      not_extended (scalar_repr _) is _ = absurd (cc only is)
+      not_extended _ _ _ = refl
+
+  can_copy_in : {source : ℕ} {value : Value} {bytes : ℕ → ℕ}
+      → IsLent source value bytes
+      → (tables : Tables) (target origin size rsp : ℕ)
+      → (origin ≡ source)
+        × (size ≡ value_size (the_declarations this) value)
+        × (stack_limit this ≤ rsp)
+        × (rsp ≤ target)
+        × (target + size ≤ frame_base this)
+      → CanCallCopy this (seeing tables (first_heap this)) target origin size rsp
+  can_copy_in lent tables target origin size rsp inside =
+      let limits = inside & lent.is_above & bounds this in
+      record {
+        can_call = record {
+          can_push = record {
+            has_room = omega only limits;
+            is_hidden = λ a low high. is_free this a (omega only (low, high, limits));
+          };
+          can_write =
+              write_private this (seeing tables (first_heap this)) target size
+                λ a is_in. is_free this a (omega only (is_in, limits));
+          is_clear = omega only limits;
+        };
+        can_read =
+            read_private this (seeing tables (first_heap this)) origin size
+              λ a is_in. lent.is_hidden a (omega only (is_in, inside));
+        is_clear = omega only limits;
+      }
+
+pub in_frame_base : (r : Register) (depth : ℕ) → depth ≤ 2 ^ 31 → HasBase r (below Rbp depth)
+in_frame_base _ zero _ = (inr refl, omega)
+in_frame_base _ (suc _) is_small = (inr refl, omega only is_small)
+
+mod _ {linked : Linked} (this : Activation linked) where
+  not_a_scalar : (repr : Repr) (address : ℕ) (bytes : ℕ → ℕ) (value : Value)
+      → ¬ IsScalar repr
+      → HoldsIn this (first_heap this).shared value (bytes_from address bytes)
+      → IsStoredAt this repr address bytes value
+  not_a_scalar _ _ _ _ is_not holds = record {
+    holds = holds;
+    is_extended = λ is_scalar. absurd (is_not is_scalar);
+  }
+
+  fits_home : (repr : Repr) (value : Value)
+      → HasRepr this repr value
+      → is_by_address (passing_of repr) ≡ false
+      → value_size (the_declarations this) value ≤ home_size repr
+  fits_home unit_repr _ is_unit _ = omega only (ap (value_size (the_declarations this)) is_unit)
+  fits_home (scalar_repr kind) value has_kind _ =
+      omega only
+        (scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+            (DescribedIn this this.start.tables) this.start.memory value kind has_kind,
+          at_most_a_word (scalar_width kind))
+  fits_home (fixed_repr _ _) _ has_repr _ = omega only has_repr.1
+  fits_home _ _ _ in_words = absurd (cc only in_words)
+
+mod _ (at : Placement) {this : Activation at.image} (goal : Goal (runner_of this.host))
+    (tree : Computation) (started : HasStarted this) (tables : Tables) where
+  abbrev pub GoesOn : (pc : ℕ) → Core → Type 0
+  GoesOn =
+      At {this = this} (record { goal = goal; frames = this.start.frames }) tree
+        (seeing tables (first_heap this))
+
+  abbrev pub heap : Heap
+  heap = seeing tables (first_heap this)
+
+  mod _ (local : Local) (exists : local < length (local_types this.plan.f)) (k : Kept)
+      (set_up : AreSetUp this tables local k) where
+    pub own_table : (s : Core)
+        → s.register Rbp ≡ frame_base this
+        → load 8 (frame_base this - 8) s.bytes ≡ load 8 (frame_base this - 8) k.bytes
+        → HasOwnTable this heap s
+    own_table s has_rbp same =
+        let limits = home_limits this set_up exists in
+        record {
+          has_rbp = (has_rbp, omega only limits);
+          can_read =
+              read_private this heap _ 8 λ a inside. is_free this a (omega only (limits, inside));
+          has_started = started.can_start;
+          spares_are_closed = started.spares_are_closed;
+          is_instance = λ is.
+              subst⁻¹
+                (λ n.
+                  IsInstance this.host.linking.executable tables.view n this.plan
+                    (the_context this))
+                same (set_up.header.is_instance is);
+        }
+
+    pub at_home : (s : Core)
+        → s.register Rbp ≡ frame_base this
+        → effective (home this.plan local) s ≡ home_address this local
+    at_home s has_rbp =
+        effective-below Rbp _ s (omega only (has_rbp, home_limits this set_up exists))
+        ∙ omega only has_rbp
+
+    run_buffer : (term : TermIndex) (from to : ℕ) (s : Core)
+        → kept s ≡ k
+        → local_repr this.plan local ≡ open_repr term
+        → AllocateIfOpen this.plan (open_repr term) local at from to
+        → ((t : Core)
+            → SetsUp this local (buffer_room this local) k (kept t)
+            → t.register Rsi ≡ s.register Rsi
+            → load 8 (home_address this local) t.bytes ≡ buffer_at this local
+            → GoesOn to t)
+        → GoesOn from s
+    run_buffer term from to s is_kept is code rest =
+        let limits =
+          home_limits this set_up exists
+          & ap (λ (it : Kept). it.rsp) is_kept
+          & ap (λ (it : Kept). it.rbp) is_kept
+          & ap home_size is in
+        run_allocate at code.middle local term code.first
+          (own_table s (omega only limits)
+            (ap (λ (it : Kept). load 8 (frame_base this - 8) it.bytes) is_kept))
+          is (omega only limits, omega only limits,
+            cc only (ap (λ (it : Kept). it.others) is_kept ∙ set_up.keeps_others))
+          (frame_overflows refl)
+          λ rsp t has_room same same_source.
+            let facts =
+              limits
+              & has_room
+              & ap (λ (it : Kept). it.rsp) same
+              & ap (λ (it : Kept). it.rbp) same in
+            let is_home = at_home t (omega only facts) in
+            let word = t.register Rsp in
+            go code.rest tt
+              (write_private this heap _ 8
+                λ a inside. is_free this a (omega only (limits, is_home, inside)))
+              refl
+              (at_core (ap (λ a. set_bytes 8 a word t) (sym is_home)) (
+                rest (set_bytes 8 (home_address this local) word t)
+                  (record {
+                    has_registers = omega only facts;
+                    keeps_others =
+                        ap (λ (it : Kept). it.others) same ∙ ap (λ (it : Kept). it.others) is_kept;
+                    writes = λ a.
+                        omega only (stored_or_same 8 (home_address this local) word t.bytes a,
+                          ap (λ (it : Kept). it.bytes a) same,
+                          ap (λ (it : Kept). it.bytes a) is_kept, ap home_size is);
+                  })
+                  same_source
+                  (omega only (load-stored 8 (home_address this local) word t.bytes, facts))))
+
+    run_reserve : (repr : Repr) (from to : ℕ) (s : Core)
+        → local_repr this.plan local ≡ repr
+        → ReserveRoom this.plan repr local at from to
+        → SetsUp this local (buffer_room this local) k (kept s)
+        → ((t : Core)
+            → SetsUp this local (buffer_room this local + lanes_room this local) k (kept t)
+            → t.bytes ≡ s.bytes
+            → GoesOn to t)
+        → GoesOn from s
+    run_reserve repr from to s is_repr whole placed rest = by_repr repr is_repr whole
+      where
+        stays : room_size this local ≡ 0 → GoesOn to s
+        stays is_empty =
+            rest s
+              (record {
+                has_registers = omega only (placed.has_registers, is_empty);
+                keeps_others = placed.keeps_others;
+                writes = placed.writes;
+              })
+              refl
+
+        by_repr : (own : Repr)
+            → local_repr this.plan local ≡ own
+            → ReserveRoom this.plan own local at from to
+            → GoesOn from s
+        by_repr (open_repr term) is code =
+            let limits = home_limits this set_up exists & placed.has_registers in
+            by_when (has_lane_spare this.plan local) _ at from to code
+              (λ lacks is_empty.
+                at_address is_empty (stays (grind_qf only (room_cases this local, lacks))))
+              λ has allocates.
+                let has_size : room_size this local ≡ buffer_size this local =
+                  grind_qf only (room_cases this local, has) in
+                run_allocate at to local term allocates
+                  (own_table s (omega only limits) (
+                    same_word_at this _ _ _
+                      λ a inside. omega only (placed.writes a, inside, limits)))
+                  is (omega only limits, omega only limits,
+                    cc only (placed.keeps_others ∙ set_up.keeps_others))
+                  (frame_overflows refl)
+                  λ rsp t has_room same _.
+                    let facts =
+                      has_room
+                      & has_size
+                      & placed.has_registers
+                      & ap (λ (it : Kept). it.rsp) same
+                      & ap (λ (it : Kept). it.rbp) same in
+                    rest t
+                      (record {
+                        has_registers = omega only facts;
+                        keeps_others = ap (λ (it : Kept). it.others) same ∙ placed.keeps_others;
+                        writes = λ a.
+                            omega only
+                              (placed.writes a, ap (λ (it : Kept). it.bytes a) same, facts);
+                      })
+                      (ap (λ (it : Kept). it.bytes) same)
+        by_repr _ is code =
+            at_address code
+              (stays (omega only (room_cases this local, no_buffer this local _ is refl)))
+
+    abbrev Continues : (to : ℕ) → Type 0
+    Continues to =
+        (t : Core)
+        → SetsUp this local (buffer_room this local) k (kept t)
+        → IsInPlace this t.bytes local (local_repr this.plan local)
+        → GoesOn to t
+
+    run_uncopied : (repr : Repr) (from to : ℕ) (s : Core)
+        → kept s ≡ k
+        → local_repr this.plan local ≡ repr
+        → (is_copied this.plan local ≡ false) × (is_pooled this.plan local ≡ false)
+        → AllocateIfOpen this.plan repr local at from to
+        → Continues to
+        → GoesOn from s
+    run_uncopied repr from to s is_kept is_repr (not_copied, alone) whole rest =
+        by_repr repr is_repr whole
+      where
+        in_words : (value : Value)
+            → get_elem? this.site.arguments local ≡ some value
+            → is_by_address (local_passing this.plan local) ≡ false
+        in_words value found =
+            grind_qf only (not_copied, (is_argument this started local value found).is_parameter)
+
+        stays : is_open (local_repr this.plan local) ≡ false → GoesOn to s
+        stays is_closed = assuming λ well_formed _.
+            let same_bytes = ap (λ (it : Kept). it.bytes) is_kept in
+            rest s
+              (subst⁻¹ (SetsUp this local (buffer_room this local) k) is_kept (record {
+                has_registers =
+                    omega only (no_buffer this local _ refl is_closed, set_up.has_registers);
+                keeps_others = refl;
+                writes = λ _. inl refl;
+              }))
+              (record {
+                has_buffer = λ is. absurd (cc only (is, is_closed));
+                has_value = λ value found.
+                    let argument = is_argument this started local value found in
+                    let received =
+                      subst⁻¹ (λ bytes. IsReceived this this.plan bytes local) same_bytes
+                        (set_up.waiting local (inl omega, argument.is_parameter)) in
+                    rw is_closed (
+                      (words_are_stored this local value argument s.bytes well_formed.has_bytes
+                        received _ refl (in_words value found))
+                      & (fits_home this (local_repr this.plan local) value argument.has_repr
+                          (in_words value found)));
+              })
+
+        by_repr : (own : Repr)
+            → local_repr this.plan local ≡ own
+            → AllocateIfOpen this.plan own local at from to
+            → GoesOn from s
+        by_repr (open_repr term) is code =
+            run_buffer term from to s is_kept is code λ t changes _ has_buffer.
+              rest t changes (record {
+                has_buffer = λ _. word_alone this alone has_buffer;
+                has_value = λ value found.
+                    absurd
+                      (cc only (in_words value found, ap (λ it. is_by_address (passing_of it)) is));
+              })
+        by_repr _ is code = at_address code (stays (ap is_open is))
+
+    run_copied : (value : Value) (repr : Repr) (from to : ℕ) (s : Core)
+        → kept s ≡ k
+        → local_repr this.plan local ≡ repr
+        → get_elem? this.site.arguments local ≡ some value
+        → HasRepr this repr value
+        → is_by_address (passing_of repr) ≡ true
+        → IsLent this (s.register Rsi) value k.bytes
+        → (AllocateIfOpen this.plan repr local ▹ ReadAs this.plan repr local (above Rsi 0)) at from
+            to
+        → Continues to
+        → GoesOn from s
+    run_copied value (fixed_repr size shape) from to s is_kept is found has_repr _ lent code rest =
+        let limits =
+          home_limits this set_up exists
+          & ap (λ (it : Kept). it.rsp) is_kept
+          & ap (λ (it : Kept). it.rbp) is_kept
+          & ap home_size is
+          & has_repr.1
+          & lent.is_above in
+        let is_home = at_home s (omega only limits) in
+        let is_source : effective (above Rsi 0) s ≡ s.register Rsi = omega only limits in
+        at_address code.first (
+          run_copy_fixed at to (home this.plan local) (above Rsi 0) size code.rest
+            (in_frame_base Rdi (depth_after this.plan (suc local)) (omega only limits))
+            (inl refl, omega) (inl (omega only (limits, is_home, is_source)))
+            (can_copy_in this lent tables _ _ size _ (omega only (limits, is_home, is_source)))
+            λ t copied.
+              let same = copied.0.0 in
+              rest t
+                (record {
+                  has_registers = omega only (no_buffer this local _ is refl, limits,
+                      ap (λ (it : Kept). it.rsp) same, ap (λ (it : Kept). it.rbp) same);
+                  keeps_others =
+                      ap (λ (it : Kept). it.others) same ∙ ap (λ (it : Kept). it.others) is_kept;
+                  writes = λ a. omega only (copied.0.1 a, ap (λ (it : Kept). it.bytes a) is_kept,
+                      limits, is_home, ap (λ (it : Kept). it.rsp) same);
+                })
+                (subst⁻¹ (IsInPlace this t.bytes local) is (record {
+                  has_buffer = λ has. absurd (cc only has);
+                  has_value = λ other also_found.
+                      let is_value : other ≡ value = cc only (found, also_found) in
+                      rw is_value (
+                        (not_a_scalar this (fixed_repr size shape) (home_address this local) t.bytes
+                          value (λ is_scalar. cc only is_scalar)
+                          (holds_moves _ lent.holds λ i is_below.
+                            sym (ap (λ a. t.bytes (a + i)) is_home)
+                            ∙ copied.1 i (omega only (is_below, limits))
+                            ∙ ap (λ a. s.bytes (a + i)) is_source
+                            ∙ ap (λ (it : Kept). it.bytes (s.register Rsi + i)) is_kept))
+                        & let has_room : value_size (the_declarations this) value ≤ padded size =
+                            omega only has_repr.1 in
+                          has_room);
+                })))
+    run_copied value (open_repr term) from to s is_kept is found has_repr _ lent code rest =
+        run_buffer term from code.middle s is_kept is code.first
+          λ t allocated same_source has_buffer.
+            let limits =
+              home_limits this set_up exists
+              & ap home_size is
+              & lent.is_above
+              & allocated.has_registers
+              & same_source
+              & has_repr.2
+              & size_of_buffer this local term has_repr.0 is has_repr.1 in
+            let is_home = at_home t (omega only limits) in
+            let aimed = set_register Rdi (buffer_at this local) t in
+            let copying = code.rest.rest in
+            let alone =
+              is_alone this.plan local
+                (inr (inl (is_argument this started local value found).is_parameter)) in
+            let loads : Is (Mov Rdi (Mem (home this.plan local))) at code.middle code.rest.middle =
+              rw alone at code.rest.first in
+            go loads tt
+              (read_private this heap _ 8
+                λ a inside. is_free this a (omega only (limits, is_home, inside)))
+              refl
+              (at_core
+                (ap (λ n. set_register Rdi n t)
+                  (sym (ap (λ a. load 8 a t.bytes) is_home ∙ has_buffer)))
+                (run_own_local_table at copying.middle
+                  (own_table aimed (omega only limits) (
+                    same_word_at this _ _ _
+                      λ a inside. omega only (allocated.writes a, inside, limits)))
+                  Rdx term local copying.first is
+                  λ ty table has_ty is_laid_out.
+                    let with_table = set_register Rdx table aimed in
+                    reading_layout {s = with_table} Rdx ty is_laid_out λ shown.
+                      let size = load 8 (effective (size_in Rdx) with_table) t.bytes in
+                      let sized = set_register Rdx size with_table in
+                      let same_type : has_repr.0 ≡ ty = cc only (has_repr.1, has_ty) in
+                      let has_size : type_size (the_declarations this) has_repr.0 ≡ size =
+                        rw (same_type, shown.has_layout) (sym shown.size.has_word) in
+                      let is_target : effective (above Rdi 0) sized ≡ buffer_at this local =
+                        omega only limits in
+                      let is_source : effective (above Rsi 0) sized ≡ t.register Rsi =
+                        omega only limits in
+                      go copying.rest.first tt shown.size.can_read refl (
+                        run_call_copy at to {s = sized} (above Rdi 0) (above Rsi 0) size
+                          copying.rest.rest (inl refl, omega) (inl refl, omega) refl
+                          (can_copy_in this lent tables _ _ size _
+                            (omega only (limits, has_size, is_target, is_source)))
+                          λ u copied.
+                            let same = copied.0.0 in
+                            let facts =
+                              limits
+                              & has_size
+                              & is_target
+                              & ap (λ (it : Kept). it.rsp) same
+                              & ap (λ (it : Kept). it.rbp) same in
+                            rest u
+                              (record {
+                                has_registers = omega only facts;
+                                keeps_others =
+                                    ap (λ (it : Kept). it.others) same ∙ allocated.keeps_others;
+                                writes = λ a. omega only (copied.0.1 a, allocated.writes a, facts);
+                              })
+                              (subst⁻¹ (IsInPlace this u.bytes local) is (record {
+                                has_buffer = λ _. word_alone this alone (
+                                    same_word_at this _ t.bytes u.bytes
+                                      (λ a inside. omega only (copied.0.1 a, inside, facts))
+                                    ∙ has_buffer);
+                                has_value = λ other also_found.
+                                    let is_value : other ≡ value = cc only (found, also_found) in
+                                    rw is_value (
+                                      (not_a_scalar this (open_repr term) (buffer_at this local)
+                                        u.bytes value (λ is_scalar. cc only is_scalar)
+                                        (holds_moves _ lent.holds λ i is_below.
+                                          let a = s.register Rsi + i in
+                                          let is_kept_byte : t.bytes a ≡ k.bytes a =
+                                            omega only (allocated.writes a, limits) in
+                                          ap (λ n. u.bytes (n + i)) (sym is_target)
+                                          ∙ copied.1 i (omega only (is_below, facts))
+                                          ∙ ap (λ n. t.bytes (n + i)) (is_source ∙ same_source)
+                                          ∙ is_kept_byte))
+                                      & let has_room : value_size (the_declarations this) value
+                                            ≤ buffer_size this local =
+                                          omega only limits in
+                                        has_room);
+                              })))))
+    run_copied _ no_repr _ _ _ _ _ _ _ _ _ code _ = absurd code.rest
+    run_copied _ (scalar_repr (a_float _)) _ _ _ _ _ _ _ is_address _ _ _ =
+        absurd (cc only is_address)
+    run_copied _ _ _ _ _ _ _ _ _ is_address _ _ _ = absurd (cc only is_address)
+
+  run_place :
+      (local : Local) (from to : ℕ) (s : Core) (exists : local < length (local_types this.plan.f))
+      (set_up : AreSetUp this tables local (kept s))
+      → is_pooled this.plan local ≡ false
+      → PlaceLocal this.plan local at from to
+      → Continues local exists (kept s) set_up to
+      → GoesOn from s
+  run_place local from to s exists set_up alone whole continues =
+      by_copying (is_copied this.plan local) refl whole
+    where
+      by_copying : (b : Bool)
+          → is_copied this.plan local ≡ b
+          → (When b (Is (Mov Rsi (Mem (home this.plan local))))
+                ▹ AllocateIfOpen this.plan (local_repr this.plan local) local
+                ▹ When b (Read this.plan local (above Rsi 0)))
+              at from to
+          → GoesOn from s
+      by_copying false is code = at_address code.first (
+          run_uncopied local exists _ set_up _ _ _ s refl refl (is, alone) code.rest.first
+            λ t changes in_place. at_address code.rest.rest (continues t changes in_place))
+      by_copying true is code =
+          let (value, found, lent, _) = lent_argument this started set_up local (inl omega) is in
+          let limits = home_limits this set_up exists in
+          let is_address =
+            (both_true x86_64 (ltb local (length this.plan.f.parameters))
+              (is_by_address (local_passing this.plan local)) is).1 in
+          let is_home = at_home local exists _ set_up s (omega only limits) in
+          go code.first tt
+            (read_private this heap _ 8
+              λ a inside. is_free this a (omega only (limits, is_home, inside)))
+            refl
+            (at_core (ap (λ a. set_register Rsi (load 8 a s.bytes) s) (sym is_home)) (
+              run_copied local exists _ set_up value _ _ to
+                (set_register Rsi (load 8 (home_address this local) s.bytes) s) refl refl found
+                (is_argument this started local value found).has_repr is_address lent code.rest
+                continues))
+
+  pub run_set_up_alone : (local : Local) (from to : ℕ) (s : Core)
+      → local < length (local_types this.plan.f)
+      → AreSetUp this tables local (kept s)
+      → (is_pooled this.plan local ≡ false) × (is_lent this.plan local ≡ false)
+      → SetUpAlone this.plan local at from to
+      → ((t : Core) → AreSetUp this tables (suc local) (kept t) → GoesOn to t)
+      → GoesOn from s
+  run_set_up_alone local from to s exists set_up (alone, unlent) code rest =
+      run_place local from code.middle s exists set_up alone code.first λ t placed in_place.
+        run_reserve local exists _ set_up _ _ to t refl code.rest placed λ u changes same. rest u (
+          one_more this started set_up (exists, unlent)
+            (subst⁻¹ (λ n. SetsUp this local n (kept s) (kept u)) (taken_alone this local alone)
+              changes)
+            (subst⁻¹ (λ bytes. IsInPlace this bytes local (local_repr this.plan local)) same
+              in_place))

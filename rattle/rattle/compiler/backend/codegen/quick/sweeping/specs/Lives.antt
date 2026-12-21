@@ -1,0 +1,205 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the tables say of lives, once the positions from `done` on are swept.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Program use IsLoop, Program, gives_value, is_silent, op_at, third
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use is_incoming, is_outgoing, overwrites_rdx
+from Rattle.flat_machine.specs.Live use jumps, returns_here
+from Rattle.flat_sweeping.specs.Course use Ops, Trace, left
+from Rattle.flat_sweeping.specs.Steps use Extent, Fixed, View, absent, is_set
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub is_solid : Op → Bool
+is_solid op = not (is_silent op || is_incoming op)
+
+abbrev pub is_firm : Op → Bool
+is_firm op = elim op.kind [ Kind.Jump ↦ false | Kind.Loop ↦ false | _ ↦ is_solid op ]
+
+abbrev pub is_barrier : Op → Bool
+is_barrier op = elim op.kind [ Kind.Loop ↦ true | Kind.Unreachable ↦ true | _ ↦ jumps op ]
+
+abbrev pub sets : (number : ℕ) → Op → Bool
+sets number op = is_set op.kind && eqb op.c number
+
+abbrev pub gets : (number : ℕ) → Op → Bool
+gets number op = elim op.kind [ Kind.Get ↦ eqb op.c number | _ ↦ false ]
+
+abbrev pub Reads : Op → (value : ℕ) → Type 0
+Reads op value = ¬ (value ≡ 0) × ((op.a ≡ value) ⊎ (op.b ≡ value) ⊎ (third op ≡ value))
+
+-- Nothing is read, written or jumped to between these positions.
+abbrev pub AreQuiet : Ops → (from to : ℕ) → Type 0
+AreQuiet new from to =
+    (position : ℕ)
+    → (from ≤ position) × (position < to)
+    → let op = new position in
+      (jumps op || is_set op.kind || gives_value op.kind ≡ false) × ((value : ℕ) → ¬ Reads op value)
+
+-- `Turns` promises that the next operation to sweep is a branch that is kept.
+-- No life ends among the words that come in, or at what is skipped just after them.
+pub data IsEnd (new : Ops) (Turns : Type 0) (done life end : ℕ) : Type 0 where
+  at_firm : done ≤ end → is_firm (new end) ≡ true → IsEnd new Turns done life end
+  at_itself :
+      (done ≤ end) × (life ≡ end) → is_solid (new end) ≡ true → IsEnd new Turns done life end
+  past_barrier : (barrier : ℕ)
+      → (done ≤ suc barrier) × (barrier < end)
+      → (done ≤ barrier) × (is_barrier (new barrier) ≡ true) ⊎ (suc barrier ≡ done) × Turns
+      → ((between : ℕ) → (barrier < between) × (between < end) → ¬ ((new between).kind ≡ Kind.Call))
+      → IsEnd new Turns done life end
+
+abbrev pub Descend : List ℕ → Type 0
+Descend (first ∷ second ∷ rest) = (second < first) × Descend (second ∷ rest)
+Descend _ = Unit
+
+abbrev pub Ascend : List Extent → Type 0
+Ascend [] = Unit
+Ascend (first ∷ rest) =
+    ((later : Extent) → IsIn later rest → first.start < later.start) × Ascend rest
+
+mod _ (old : Program) (fixed : Fixed) (done : ℕ) (v : View) (it : Trace) where
+  abbrev pub new : Ops
+  new = left fixed v
+
+  abbrev pub lasts : (number : ℕ) → ℕ
+  lasts number = v.end (fixed.count + number)
+
+  abbrev pub IsTyped : (number : ℕ) → Type 0
+  IsTyped number =
+      (variable : ℕ) × (fixed.number variable ≡ number)
+      × ¬ (number ≡ absent)
+      × (v.is_float number ≡ fixed.is_float variable)
+
+  -- The value is computed in the place of the variable that it is put in.
+  abbrev pub IsPlaced : (number value : ℕ) → Type 0
+  IsPlaced number value =
+      (v.shared value ≡ fixed.count + number) × (gets number (new value) ≡ false)
+
+  pub record Shares (value number : ℕ) : Type 0 where
+    pub is_done : (done ≤ value) × (value < fixed.count)
+    pub is_value : (gives_value (new value).kind ≡ true) × (is_incoming (new value) ≡ false)
+    pub is_typed : IsTyped number × (eqb (new value).class 16 ≡ v.is_float number)
+    pub is_inside : (v.start number ≤ value) × (value < v.end value) × (v.end value ≤ lasts number)
+    pub until_set : (position : ℕ)
+        → value < position
+        → sets number (new position) ≡ true
+        → (v.end value ≤ position) ⊎ ((new position).a ≡ value)
+    pub until_placed :
+        (position : ℕ) → value < position → IsPlaced number position → v.end value ≤ position
+    pub how : (gets number (new value) ≡ true) ⊎ (it.needs (suc value) number ≡ false)
+
+  -- What a `Set` that has been swept says.
+  pub record IsUser (user number : ℕ) : Type 0 where
+    pub is_user : ((v.ops user).c ≡ fixed.count + number) × (sets number (new user) ≡ true)
+    pub same_operand : ((new user).a ≡ (v.ops user).a) × ((op_at old user).a ≡ (v.ops user).a)
+    pub is_typed : IsTyped number
+    pub until_set : (position : ℕ)
+        → user < position
+        → sets number (new position) ≡ true
+        → (v.ops user).d ≤ position
+    pub until_placed :
+        (position : ℕ) → user < position → IsPlaced number position → (v.ops user).d ≤ position
+
+  pub record AreVariables : Type 0 where
+    pub live_lasts : (number : ℕ)
+        → v.live number ≡ true
+        → (done < lasts number) ⊎ ((done ≡ lasts number) × (is_firm (new done) ≡ true))
+    pub rows_last : (label position number : ℕ)
+        → done ≤ position
+        → ((op_at old position).kind ≡ Kind.Label) × ((op_at old position).c ≡ label)
+        → v.rows label number ≡ true
+        → position ≤ lasts number
+    pub needs_last : (position number : ℕ)
+        → done ≤ position
+        → it.needs position number ≡ true
+        → position ≤ lasts number
+    pub loops_start : (position number : ℕ)
+        → done ≤ position
+        → (op_at old position).kind ≡ Kind.Loop
+        → it.needs position number ≡ true
+        → v.start number ≤ position
+    pub starts : (number : ℕ) → done ≤ v.start number
+    pub have_started : (position number : ℕ)
+        → done ≤ position
+        → sets number (new position) || gets number (new position) ≡ true
+        → v.start number ≤ position
+    pub sets_last : (position number : ℕ)
+        → done ≤ position
+        → sets number (new position) ≡ true
+        → (position < lasts number) × (v.next_set number ≤ position)
+    pub placed_late : (position number : ℕ)
+        → done ≤ position
+        → IsPlaced number position
+        → v.next_set number ≤ position
+    pub has_user : (user : ℕ)
+        → done ≤ user
+        → is_set (v.ops user).kind ≡ true
+        → (number : ℕ) × IsUser user number
+
+  pub record AreValues (Turns : Type 0) : Type 0 where
+    pub reads_last :
+        (position value : ℕ) → done ≤ position → Reads (new position) value → position ≤ v.end value
+    pub span_loops : (value label start end : ℕ)
+        → IsLoop old label start end
+        → (value < start) × (start ≤ v.end value)
+        → end ≤ v.end value
+    pub are_ahead : (value : ℕ)
+        → value < done
+        → (v.shared value ≡ 0)
+          × ((v.end value ≡ 0) × ((value ≡ 0) ⊎ (v.register value ≡ 255)) ⊎ (done ≤ v.end value))
+    pub are_read : (value : ℕ)
+        → (value < fixed.count) × (value < v.end value)
+        → let kind = (op_at old value).kind in
+          (gives_value kind ≡ true) ⊎ (kind ≡ Kind.Constant) ⊎ (kind ≡ Kind.Frame)
+    pub outlast : (value : ℕ)
+        → done ≤ value
+        → gives_value (new value).kind ≡ true
+        → (value < v.end value) ⊎ ((v.end value ≤ value) × (v.register value ≡ 255))
+    pub share : (value : ℕ)
+        → (v.shared value ≡ 0)
+          ⊎ ((number : ℕ) × (v.shared value ≡ fixed.count + number) × Shares value number)
+    pub end : (life : ℕ) → (v.end life ≡ 0) ⊎ IsEnd new Turns done life (v.end life)
+
+  pub record AreLists : Type 0 where
+    pub sets_have_lives : (position : ℕ)
+        → done ≤ position
+        → (v.ops position).kind ≡ Kind.Set
+        → (fixed.count ≤ (v.ops position).c) × (v.end position ≡ 0 → (v.ops position).a ≡ 0)
+    pub no_slots : (life : ℕ) → v.slot life ≡ absent
+    pub calls :
+        Descend v.calls.0
+        × ((position : ℕ)
+            → IsIn position v.calls.0 ↔ ((done ≤ position) × (returns_here (new position) ≡ true)))
+    pub crossed : (position number : ℕ)
+        → (done ≤ position) × (returns_here (new position) ≡ true)
+        → it.needs (suc position) number ≡ true
+        → v.calls.1 number ≡ true
+    pub divisions :
+        Descend v.divisions
+        × ((position : ℕ) → IsIn position v.divisions → done ≤ position)
+        × ((position : ℕ)
+            → done ≤ position
+            → overwrites_rdx (new position) ≡ true
+            → IsIn position v.divisions)
+    pub stack_slots : (position : ℕ)
+        → done ≤ position
+        → is_outgoing (new position) && eqb (new position).x 32 ≡ true
+        → (new position).d < v.stack_slots
+    pub few_slots : v.stack_slots ≤ 2 ^ 28
+    pub ascend : Ascend v.loops
+    pub are_open : (loop : Extent)
+        → IsIn loop v.loops
+        → (label : ℕ) × IsLoop old label loop.start loop.end
+          × (loop.start < done)
+          × (done ≤ loop.end)
+    pub has_open : (label start end : ℕ)
+        → IsLoop old label start end
+        → (start < done) × (done ≤ end)
+        → IsIn (record { start = start; end = end }) v.loops

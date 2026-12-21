@@ -1,0 +1,590 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- What this processor's rules say of operands, addresses and flags.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Float, Reg as XReg, Scale, Size, Vreg, Width
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Meaning use Regs as MidRegs, operand, test
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.specs.Shape use addr_regs, line_reads, line_writes, operand_regs, test_regs
+from Rattle.mid.types use
+    Addr, BinOp, Cond as MidCond, FloatOp, Inst as MidInst, LaneOp, Operand, Reg-Type as MidReg,
+    Test-Type as Test, UnOp, VectorOp
+from Rattle.select_base.specs.Views use
+    AddrStood, Emitted, Fine, ListAt, NoneWrites, OperandOk, OperandStood, Point, RowsKeepMemory,
+    SameFrame, Stood, block_of, graph_of, lines_between, noted_of, out, past_of, row_of, source
+from Rattle.select_base.types use joints-Sides as Sides
+from Rattle.selected.specs.Built use Finally
+from Rattle.selected.specs.Lemmas.Lines use Gives, Value
+from Rattle.selected.specs.Lemmas.Registers use Lone, mov_x
+from Rattle.selected.specs.Lemmas.Values use Wider, bin_of
+from Rattle.selected.specs.Selected use Live
+from Rattle.selected.specs.Steps use Above, word_of
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Mem as RunMem
+from Rattle.wide_x64_low.specs.Low use LowInst
+from Rattle.x64.specs.Places use imm_val, imm_width
+from Rattle.x64.specs.Values use alu_val
+from Rattle.x64.types use
+    AluOp, Cond as XCond, FloatOp as SseOp, Imm, Mem-Type as Mem, Op-Type as Op, Rm, ShiftOp, Xm
+from Rattle.x64_select.specs.At use Cx, Did, LineSelected, Ready, choice_now, frame_of
+from Rattle.x64_select.specs.Words use result_of
+from Rattle.x64_select.types use
+    compare-Holds as Holds, ints-bits-Made as Folded, ints-carry-Below as Below,
+    ints-carry-Borrow as Borrow, ints-carry-Carried as Carried, ints-keys-Keys as Keys,
+    ints-lea-Addend as SumTerm, made-Flag as Flag, made-Made as Made', made-Picked as Picked,
+    vectors-signs-Four as Four, vectors-signs-Tops as Tops
+from Rattle.x64_select_theory.specs.At use Past
+from Rattle.x64_select_theory.specs.Lemmas.Addresses use move_on, spell
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg, vxmm
+from Rattle.x64_select_theory.specs.Lemmas.Operands use set_code
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Alu use Pairs
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Carry use CarryOp, pick
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Carry.Keys use keyed, order_of
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Choose use
+    Compared, ComparedAs, Ran, Says, apart, same, when
+from Rattle.x64_select_theory.specs.Lemmas.Rules.FloatKit use xorps
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Floats use float_at
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Sums use Scaled
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from RattleLanguage.Bits use bit_at
+from RattleLemmas.Lanes use Halves, sign_mask
+from RattleLemmas.Tests use Passes, is_one_of
+from RattleLemmas.Widths use FitsSigned, bits, bytes, of_bool, of_ℤ, to_ℤ, w32, w64
+from RattleLemmas.Words use low_part, truncate
+from native.Bool use eqb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- the line at a row reads the operand's registers
+abbrev pub RowReads : Cx → ℕ → Operand → Type 0
+RowReads c at a =
+    (r : ℕ)
+    → Passes (is_one_of (operand_regs a) r)
+    → Passes
+        (is_one_of (line_reads (Mid.line_of (source c) (get_or (source c).insts at MidInst.Nop))) r)
+
+-- an operand's constant is a word: its type says so, and a matched arm shows it. A register
+-- holds its word alone.
+abbrev pub IsWord : Cx → Operand → Type 0
+IsWord c (Operand.Imm n) = n < 2 ^ 64
+IsWord c (Operand.Reg r) = Lone ((frame_of c).class r.id)
+
+-- each of these registers has been noted
+abbrev pub Noted : Cx → List ℕ → Type 0
+Noted c rs = (r : ℕ) → Passes (is_one_of rs r) → Passes (is_one_of (noted_of c) r)
+
+-- g holds the operand after code: its own register, or a new one that code fills
+abbrev pub Held : Cx → Cx → List LowInst → XReg → Operand → Type 0
+Held c c' code g a =
+    Noted c' (operand_regs a)
+    × IsWord c a
+    × (((r : MidReg) × (a ≡ Operand.Reg r)
+          × ((frame_of c).class r.id ≡ Class.Int)
+          × (g ≡ vreg r)
+          × (code ≡ []))
+        ⊎ (((out c).nregs ≤ g.n)
+            × (g.n < (out c').nregs)
+            × (code ≡ set_code (choice_now c) g a)
+            × ((r : MidReg) → a ≡ Operand.Reg r → (frame_of c).class r.id ≡ Class.Float)))
+
+-- x holds the operand in its low half after code
+abbrev pub HeldX : Cx → Cx → List LowInst → Vreg → Operand → Type 0
+HeldX c c' code x a =
+    Noted c' (operand_regs a)
+    × IsWord c a
+    × (((a ≡ Operand.Imm 0) × (code ≡ Inst.Havoc (Loc.Xmm x) ∷ Inst.Op (xorps x x) ∷ []))
+        ⊎ (((r : MidReg) × (a ≡ Operand.Reg r)
+              × ((frame_of c).class r.id ≡ Class.Float)
+              × (code ≡ mov_x x (vxmm r)))
+            ⊎ ((a ≢ Operand.Imm 0)
+                × ((r : MidReg) → a ≡ Operand.Reg r → (frame_of c).class r.id ≡ Class.Int)
+                × (pre : List LowInst) × (g : XReg) × Held c c' pre g a
+                × (code ≡ pre ++ [ Inst.Op (Op.ToXmm Size.S64 x g) ]))))
+
+-- the code stands for any line with one result that gives this word: the same line with its
+-- operands swapped, or a subtraction as an addition
+abbrev pub ForLines : Cx → Cx → MidReg → Value → Type 0
+ForLines c c' d f =
+    (i : MidInst) (f' : Value)
+    → Gives i d.id f'
+    → ((area : ℕ) (ρ : MidRegs) (m : RunMem) → f area ρ m ≡ f' area ρ m)
+    → line_writes (Mid.plain i) ≡ d.id ∷ []
+    → LineSelected c c' i
+
+-- as ForLines, where the word may rest on what the lines before it did
+abbrev pub ForPast : Cx → Cx → MidReg → Value → Type 0
+ForPast c c' d f =
+    (i : MidInst) (f' : Value)
+    → Gives i d.id f'
+    → ((area : ℕ) (ρ : MidRegs) (m : RunMem) → Past area (past_of c) ρ m → f area ρ m ≡ f' area ρ m)
+    → line_writes (Mid.plain i) ≡ d.id ∷ []
+    → LineSelected c c' i
+
+-- what bits::made_by reads in the line that wrote an operand of an and
+abbrev pub LessOneBy : Size → BinOp → Operand → Type 0
+LessOneBy s o y =
+    ((o ≡ BinOp.Add)
+      × (k : ℕ) × (y ≡ Operand.Imm k)
+      × (k % 2 ^ bits (size s) ≡ 2 ^ bits (size s) - 1))
+    ⊎ ((o ≡ BinOp.Sub) × (y ≡ Operand.Imm 1))
+
+abbrev pub MadeIs : Size → MidInst → Folded → Type 0
+MadeIs s i (Folded.Inverted r) = (d : MidReg) × (i ≡ MidInst.Un UnOp.Not s d r)
+MadeIs s i (Folded.LessOne r) =
+    (d : MidReg) × (o : BinOp) × (y : Operand) × (i ≡ MidInst.Bin o s d (Operand.Reg r) y)
+    × LessOneBy s o y
+MadeIs s i (Folded.Negated r) =
+    (d : MidReg) × (i ≡ MidInst.Bin BinOp.Sub s d (Operand.Imm 0) (Operand.Reg r))
+MadeIs s i Folded.Other = Unit {0}
+
+abbrev pub MemoryStood : Cx → ℕ → Type 0
+MemoryStood c from = RowsKeepMemory (source c) from c.at
+
+-- what operand::from_memory answers: the instruction at point read the low w bits in memory at the
+-- address, which stands
+abbrev pub InMemory : Cx → Width → Operand → ℕ → Option Addr → Type 0
+InMemory c w a point Option.none = Unit {0}
+InMemory c w a point (Option.some addr) =
+    (r : ℕ) × (got : Width) × (at : ℕ) × (a ≡ Operand.Reg record { id = r })
+    × (c.first ≤ at)
+    × (at < point)
+    × (get_elem? (source c).insts at ≡ some (MidInst.Load got record { id = r } addr))
+    × NoneWrites r (lines_between c (at + 1) point)
+    × AddrStood c addr at
+    × MemoryStood c at
+    × (bytes (width w) ≤ bytes (width got))
+
+abbrev pub says_of : Holds → Says
+says_of (Holds.When c) = when c
+says_of Holds.OrderedEq = same
+says_of Holds.UnorderedOrNe = apart
+
+abbrev pub IsEquality : MidCond → Type 0
+IsEquality c = (c ≡ MidCond.Eq) ⊎ (c ≡ MidCond.Ne)
+
+-- a test that answers as `t` does on all registers, and may be read wherever `t` may
+abbrev pub SameTest : Test → Test → Type 0
+SameTest t t' =
+    ((ρ : MidRegs) → test ρ t' ≡ test ρ t)
+    × ((p : Point) → ListAt p (test_regs t) → ListAt p (test_regs t'))
+
+-- code after which the flags say the test
+abbrev pub Flagged : Cx → Cx → List LowInst → Test → Holds → Type 0
+Flagged c c' code t h =
+    (π : ℕ → Places) (live after : Live) (d : ℕ)
+    → ((r : ℕ) → Passes (is_one_of (noted_of c') r) → Passes (live r))
+    → ((r : ℕ) → Passes (live r) → r < (source c).nregs)
+    → ((r : ℕ) → Passes (after r) → r < (source c).nregs)
+    → Finally π (graph_of c) (frame_of c) (block_of c) (row_of c) (out c')
+        λ L κ f. Compared π (graph_of c) L κ (past_of c) live after d code (says_of h) t
+
+-- an address spelled: the lines that read it keep to what was noted
+abbrev pub AddrInts : Cx → Addr → Type 0
+AddrInts c a = (r : ℕ) → Passes (is_one_of (addr_regs a) r) → (frame_of c).class r ≡ Class.Int
+
+abbrev pub Spelled : Cx → Cx → Addr → ℕ → Mem → Type 0
+Spelled c c' a by m =
+    (m ≡ move_on (spell (out c).outgoing a) by)
+    × Noted c' (addr_regs a)
+    × AddrInts c a
+    × FitsSigned w64 (a.disp +ℤ pos by)
+    × FitsSigned w64 (a.disp +ℤ pos (by + 8 * (out c).outgoing))
+
+-- ---- small pieces of the pass, as the theory has them
+abbrev pub same_reg : Operand → MidReg → Bool
+same_reg (Operand.Reg a) r = eqb a.id r.id
+same_reg (Operand.Imm n) r = false
+
+abbrev pub bin_of_alu : AluOp → BinOp
+bin_of_alu AluOp.Add = BinOp.Add
+bin_of_alu AluOp.Or = BinOp.Or
+bin_of_alu AluOp.And = BinOp.And
+bin_of_alu AluOp.Sub = BinOp.Sub
+bin_of_alu AluOp.Xor = BinOp.Xor
+bin_of_alu AluOp.Cmp = BinOp.Sub
+-- no line of Mid is one of these two, and Writing refuses them
+bin_of_alu AluOp.Adc = BinOp.Sub
+bin_of_alu AluOp.Sbb = BinOp.Sub
+
+abbrev pub bin_of_shift : ShiftOp → BinOp
+bin_of_shift ShiftOp.Shl = BinOp.Shl
+bin_of_shift ShiftOp.Shr = BinOp.Shr
+bin_of_shift ShiftOp.Sar = BinOp.Sar
+bin_of_shift ShiftOp.Rol = BinOp.Rol
+
+abbrev pub sse_op : FloatOp → SseOp
+sse_op FloatOp.Add = SseOp.Add
+sse_op FloatOp.Sub = SseOp.Sub
+sse_op FloatOp.Mul = SseOp.Mul
+sse_op FloatOp.Div = SseOp.Div
+sse_op (FloatOp.Of u) = SseOp.Of u
+
+abbrev pub IsReg : Operand → Type 0
+IsReg (Operand.Reg r) = Unit {0}
+IsReg (Operand.Imm n) = ⊥
+
+-- 32 bits with their sign give the number at this size
+abbrev pub Short : Size → ℕ → Type 0
+Short s n = of_ℤ (size s) (to_ℤ w32 (n % 2 ^ 32)) ≡ n % 2 ^ bits (size s)
+
+-- the constant of an instruction for the low bits of n
+abbrev pub immediate_of : Width → ℕ → Imm
+immediate_of Width.W8 n = Imm.I8 (n % 256)
+immediate_of Width.W16 n = Imm.I16 (n % 65536)
+immediate_of Width.W32 n = Imm.I32 (n % 2 ^ 32)
+immediate_of Width.W64 n = Imm.I64 (to_ℤ w32 (n % 2 ^ 32))
+
+-- the operand's low w bits as a constant of that width
+abbrev pub ImmediateOf : Width → Operand → Option Imm → Type 0
+ImmediateOf w a Option.none = IsReg a ⊎ (w ≡ Width.W64)
+ImmediateOf w a (Option.some i) =
+    (n : ℕ) × (a ≡ Operand.Imm n) × (i ≡ immediate_of w n) × (w ≡ Width.W64 → Short Size.S64 n)
+
+-- the place where the line reads the low w bits of the operand: a register, or memory where the
+-- load that made it stands
+abbrev pub Placed : Cx → Cx → List LowInst → Width → Rm → Operand → Type 0
+Placed c c' code w p a =
+    ((g : XReg) × (p ≡ Rm.Reg g) × Held c c' code g a)
+    ⊎ ((addr : Addr) × (m : Mem) × (p ≡ Rm.Mem m)
+        × (code ≡ [])
+        × InMemory c w a c.at (Option.some addr)
+        × Spelled c c' addr 0 m)
+
+-- the same for a float
+abbrev pub PlacedX : Cx → Cx → Float → Xm → MidReg → Type 0
+PlacedX c c' f p r =
+    ((p ≡ Xm.Xmm (vxmm r))
+      × Passes (is_one_of (noted_of c') r.id)
+      × ((frame_of c).class r.id ≡ Class.Float))
+    ⊎ ((addr : Addr) × (m : Mem) × (p ≡ Xm.Mem m)
+        × InMemory c (float_at f) (Operand.Reg r) c.at (Option.some addr)
+        × Spelled c c' addr 0 m)
+
+-- what made::by_bin finds: the operand holds the operation of two others, which may be read here
+abbrev pub MadeBy : Cx → Operand → Option Made' → Type 0
+MadeBy c x Option.none = Unit {0}
+MadeBy c x (Option.some d) =
+    OperandOk c d.lhs
+    × OperandOk c d.rhs
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → operand ρ x ≡ bin_of d.op d.s d.lhs d.rhs area ρ m)
+
+-- what signs::tops_of finds: the operand holds the top bits of two others, which may be read here
+abbrev pub sides_of : Tops → Sides
+sides_of t = record { lhs = t.low; rhs = t.high }
+
+abbrev pub TopsBy : Cx → Operand → Option Tops → Type 0
+TopsBy c x Option.none = Unit {0}
+TopsBy c x (Option.some t) =
+    OperandOk c t.low
+    × OperandOk c t.high
+    × ((u : Above)
+        → Past u.area (past_of c) u.regs u.memory
+        → word_of u x ≡ result_of (LaneOp.Vector VectorOp.Tops) t.w (sides_of t) u)
+
+-- what signs::shifted finds
+abbrev pub ShiftBy : Option Made' → Type 0
+ShiftBy Option.none = Unit {0}
+ShiftBy (Option.some d) = d.op ≡ BinOp.Shl
+
+abbrev pub FourOk : Cx → Four → Type 0
+FourOk c f =
+    OperandOk c f.below.low
+    × OperandOk c f.below.high
+    × OperandOk c f.above.low
+    × OperandOk c f.above.high
+
+-- X holds two words of the four and Y the other two
+abbrev pub FourHeld : Four → Above → ℕ → ℕ → Type 0
+FourHeld f u X Y =
+    Halves X (word_of u f.below.low) (word_of u f.below.high)
+    × Halves Y (word_of u f.above.low) (word_of u f.above.high)
+    × (X < 2 ^ 128)
+    × (Y < 2 ^ 128)
+
+-- v is the top bits of the four words, wherever they are held
+abbrev pub Appended : Four → Above → ℕ → Type 0
+Appended f u v = (X Y : ℕ) → FourHeld f u X Y → sign_mask 32 (width f.below.w) (X + 2 ^ 128 * Y) ≡ v
+
+-- what signs::four_of finds: at any size, the `Or` of the two operands is the four's top bits
+abbrev pub FourBy : Cx → Operand → Operand → Option Four → Type 0
+FourBy c x y Option.none = Unit {0}
+FourBy c x y (Option.some f) =
+    FourOk c f
+    × ((u : Above)
+        → Past u.area (past_of c) u.regs u.memory
+        → (s : Size) → Appended f u (bin_of BinOp.Or s x y u.area u.regs u.memory))
+
+-- what made::by_set finds: the operand holds the outcome of a test of two others, which may be read
+-- here
+abbrev pub FlagBy : Cx → Operand → Option Flag → Type 0
+FlagBy c x Option.none = Unit {0}
+FlagBy c x (Option.some g) =
+    OperandOk c g.lhs
+    × OperandOk c g.rhs
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → operand ρ x ≡ of_bool (test ρ (Test.Int g.cond g.w g.lhs g.rhs)))
+
+-- what made::by_select finds: the operand holds what a select of two others gives
+abbrev pub PickedBy : Cx → Operand → Option Picked → Type 0
+PickedBy c x Option.none = Unit {0}
+PickedBy c x (Option.some p) =
+    OperandOk c p.yes
+    × OperandOk c p.no
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → operand ρ x ≡ cond (test ρ p.test) (operand ρ p.yes) (operand ρ p.no))
+
+-- the test of a flag
+abbrev pub flag_test : Flag → Test
+flag_test g = Test.Int g.cond g.w g.lhs g.rhs
+
+-- a side of the flag's test, or a word
+abbrev pub SideOf : Flag → Operand → Type 0
+SideOf g x = (x ≡ g.lhs) ⊎ ((x ≡ g.rhs) ⊎ ((n : ℕ) × (x ≡ Operand.Imm n) × (n < 2 ^ 64)))
+
+-- the test that X reads is that the one side is below the other, or the opposite
+abbrev pub BorrowFor : Flag → (MidRegs → Bool) → Bool → Option Borrow → Type 0
+BorrowFor g X below Option.none = Unit {0}
+BorrowFor g X below (Option.some b) =
+    SideOf g b.a
+    × SideOf g b.b
+    × ((ρ : MidRegs) → pick below (X ρ) ≡ pick b.below (test ρ (Test.Int MidCond.Ult g.w b.a b.b)))
+
+-- what the keys say: the one is below the other, and where they are equal the tie's flag
+abbrev pub keys_hold : Keys → MidRegs → Bool
+keys_hold k ρ =
+    keyed k.signed (size k.s) (truncate (size k.s) (operand ρ k.low))
+      (truncate (size k.s) (operand ρ k.high))
+      (pick k.tie.below (test ρ (Test.Int MidCond.Ult k.tie_w k.tie.a k.tie.b)))
+
+-- the same of two operands: the one is below the other, and where they are equal the borrow is set
+abbrev pub keys_sub : Keys → Operand → Operand → MidRegs → Bool
+keys_sub k a b ρ =
+    keyed k.signed (size k.s) (truncate (size k.s) (operand ρ a))
+      (truncate (size k.s) (operand ρ b)) (test ρ (Test.Int MidCond.Ult k.tie_w k.tie.a k.tie.b))
+
+abbrev pub KeysOk : Cx → Keys → Type 0
+KeysOk c k = OperandOk c k.low × OperandOk c k.high × OperandOk c k.tie.a × OperandOk c k.tie.b
+
+-- keys::ordered: the flag's operands in order, and what the flag says where they differ
+abbrev pub KeysOf : Size → Flag → Flag → Borrow → Option Keys → Type 0
+KeysOf s first second tie Option.none = Unit {0}
+KeysOf s first second tie (Option.some k) =
+    (k.s ≡ s)
+    × (k.tie ≡ tie)
+    × (k.tie_w ≡ second.w)
+    × (((k.low ≡ first.lhs) × (k.high ≡ first.rhs)) ⊎ ((k.low ≡ first.rhs) × (k.high ≡ first.lhs)))
+    × ((ρ : MidRegs)
+        → size s ≡ width first.w
+        → eqb (truncate (size s) (operand ρ k.low)) (truncate (size s) (operand ρ k.high)) ≡ false
+        → test ρ (flag_test first)
+          ≡ order_of k.signed (size s) (truncate (size s) (operand ρ k.low))
+              (truncate (size s) (operand ρ k.high)))
+
+-- what keys::of_flags finds: a apart, t where the two words are equal
+abbrev pub KeysApart : Cx → Operand → Operand → Width → Operand → Operand → Option Keys → Type 0
+KeysApart c a t w l r Option.none = Unit {0}
+KeysApart c a t w l r (Option.some k) =
+    KeysOk c k
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → cond (eqb (truncate (width w) (operand ρ l)) (truncate (width w) (operand ρ r)))
+            (operand ρ t) (operand ρ a)
+          ≡ of_bool (keys_hold k ρ))
+
+-- what keys::of_select finds: the select gives what the keys say
+abbrev pub KeysBy : Cx → Test → Operand → Operand → Option Keys → Type 0
+KeysBy c t y n Option.none = Unit {0}
+KeysBy c t y n (Option.some k) =
+    KeysOk c k
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → cond (test ρ t) (operand ρ y) (operand ρ n) ≡ of_bool (keys_hold k ρ))
+
+-- what keys::of_operand finds: the operand is 0 or 1, as the keys say
+abbrev pub KeysAt : Cx → Operand → Option Keys → Type 0
+KeysAt c x Option.none = Unit {0}
+KeysAt c x (Option.some k) =
+    KeysOk c k
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → operand ρ x ≡ of_bool (keys_hold k ρ))
+
+-- code after which the flags say X by one condition
+abbrev pub FlaggedAs : Cx → Cx → List LowInst → (MidRegs → Bool) → XCond → Type 0
+FlaggedAs c c' code X r =
+    (π : ℕ → Places) (live after : Live) (d : ℕ)
+    → ((x : ℕ) → Passes (is_one_of (noted_of c') x) → Passes (live x))
+    → ((x : ℕ) → Passes (live x) → x < (source c).nregs)
+    → ((x : ℕ) → Passes (after x) → x < (source c).nregs)
+    → Finally π (graph_of c) (frame_of c) (block_of c) (row_of c) (out c')
+        λ L κ f. ComparedAs π (graph_of c) L κ (past_of c) live after d code (when r) X
+
+abbrev pub AsFlagged : Cx → Cx → (MidRegs → Bool) → XCond → Type 0
+AsFlagged c c' X r =
+    Ready c'
+    × SameFrame c c'
+    × (Fine c' → Fine c × (code : List LowInst) × Emitted c c' code × FlaggedAs c c' code X r)
+
+-- code after which a register holds a word and the flags an answer
+abbrev pub Ends :
+    Cx → Cx → List LowInst → XReg → (ℕ → MidRegs → RunMem → ℕ) → (MidRegs → Bool) → Type 0
+Ends c c' code acc V Y =
+    (π : ℕ → Places) (live after : Live) (d : ℕ)
+    → ((x : ℕ) → Passes (is_one_of (noted_of c') x) → Passes (live x))
+    → ((x : ℕ) → Passes (live x) → x < (source c).nregs)
+    → ((x : ℕ) → Passes (after x) → x < (source c).nregs)
+    → Finally π (graph_of c) (frame_of c) (block_of c) (row_of c) (out c')
+        λ L κ f. Ran π (graph_of c) L κ (past_of c) live after d code acc V Y
+
+-- what a step of a carry chain leaves in a new register and in CF
+abbrev pub Stepped : Cx → Cx → XReg → (ℕ → MidRegs → RunMem → ℕ) → (MidRegs → Bool) → Type 0
+Stepped c c' acc V Y =
+    Ready c'
+    × SameFrame c c'
+    × (Fine c'
+        → Fine c
+          × ((out c).nregs ≤ acc.n)
+          × (acc.n < (out c').nregs)
+          × (code : List LowInst) × Emitted c c' code
+          × Ends c c' code acc V Y)
+
+-- the low bit of a word, as bt reads it
+abbrev pub low_bit : Operand → MidRegs → Bool
+low_bit x ρ = bit_at (truncate (size Size.S32) (operand ρ x)) 0
+
+-- the word is 0 or 1, which CF can hold
+abbrev pub OneBit : Cx → Operand → Type 0
+OneBit c x =
+    (area : ℕ) (ρ : MidRegs) (m : RunMem)
+    → Past area (past_of c) ρ m
+    → of_bool (low_bit x ρ) ≡ operand ρ x
+
+-- the sum is below the one term just where it is below the other
+abbrev pub SameCarry : Cx → Width → Operand → Operand → Operand → Type 0
+SameCarry c w sum term other =
+    OperandOk c other
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → test ρ (Test.Int MidCond.Ult w sum term) ≡ test ρ (Test.Int MidCond.Ult w sum other))
+
+-- what carry::below_of finds: a comparison that agrees with the low bit of x
+abbrev pub BelowFor : Cx → Operand → Option Below → Type 0
+BelowFor c x Option.none = Unit {0}
+BelowFor c x (Option.some b) =
+    OperandOk c b.a
+    × OperandOk c b.b
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → low_bit x ρ ≡ test ρ (Test.Int MidCond.Ult b.w b.a b.b))
+
+-- the operation gives x with a flag, by the carry as CF holds it
+abbrev pub Takes : Cx → BinOp → Size → Operand → Bool → Carried → Type 0
+Takes c kind s x below r =
+    OperandOk c r.lhs
+    × OperandOk c r.rhs
+    × CarryOp r.op
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → (v : Bool)
+        → alu_val r.op (of_bool v) (size s) (truncate (size s) (operand ρ r.lhs))
+            (truncate (size s) (operand ρ r.rhs))
+          ≡ bin kind (size s) (truncate (size s) (operand ρ x)) (of_bool (pick below v)))
+
+-- n is the place of the one bit that the operand sets
+abbrev pub PlaceOf : Cx → Size → Operand → Option Operand → Type 0
+PlaceOf c s x Option.none = Unit {0}
+PlaceOf c s x (Option.some n) =
+    OperandOk c n
+    × ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → operand ρ x ≡ 2 ^ (operand ρ n % bits (size s)))
+
+-- code after which CF says any test that agrees with one bit of x
+abbrev pub BitOf : Cx → Cx → List LowInst → Size → Operand → Operand → Type 0
+BitOf c c' code s x n =
+    (X : MidRegs → Bool)
+    → ((area : ℕ) (ρ : MidRegs) (m : RunMem)
+        → Past area (past_of c) ρ m
+        → X ρ ≡ bit_at (truncate (size s) (operand ρ x)) (operand ρ n % bits (size s)))
+    → FlaggedAs c c' code X XCond.B
+
+-- what one_bit::test answers: it wrote nothing, or the flags say that some of the low bits of what
+-- the And made are set
+abbrev pub TestsBits : Cx → Cx → Width → Made' → Option XCond → Type 0
+TestsBits c c' w d Option.none = Did c c' []
+TestsBits c c' w d (Option.some k) =
+    Ready c'
+    × SameFrame c c'
+    × (Fine c'
+        → Fine c
+          × (code : List LowInst) × Emitted c c' code
+          × ((x : Operand)
+              → MadeBy c x (Option.some d)
+              → Flagged c c' code (Test.Int MidCond.Ne w x (Operand.Imm 0)) (Holds.When k)))
+
+abbrev pub ShortMask : ℕ → Option Imm → Type 0
+ShortMask m Option.none = Unit {0}
+ShortMask m (Option.some i) =
+    (low_part (imm_width i) (imm_val i) ≡ m) × (m < 2 ^ bits (imm_width i))
+
+abbrev pub InPlaceOf : BinOp → Option AluOp → Type 0
+InPlaceOf b Option.none = Unit {0}
+InPlaceOf b (Option.some o) = Pairs b o
+
+abbrev pub PieceOf : ℕ → ℕ → Type 0
+PieceOf len piece =
+    ((piece ≡ 1) ⊎ ((piece ≡ 2) ⊎ ((piece ≡ 4) ⊎ ((piece ≡ 8) ⊎ (piece ≡ 16)))))
+    × (1 ≤ len → piece ≤ len)
+    × ((piece ≡ 16) ⊎ (len < 2 * piece))
+
+abbrev pub FactorOf : Operand → Option Scale → Type 0
+FactorOf a Option.none = Unit {0}
+FactorOf a (Option.some k) = (c : ℕ) × (a ≡ Operand.Imm c) × Scaled c k
+
+abbrev pub scaled_mem : XReg → Scale → ℤ → Mem
+scaled_mem i Scale.X1 d = Mem.Base i d
+scaled_mem i Scale.X2 d = Mem.Indexed i i Scale.X1 d
+scaled_mem i Scale.X4 d = Mem.Scaled i Scale.X4 d
+scaled_mem i Scale.X8 d = Mem.Scaled i Scale.X8 d
+
+-- what lea::addend_of reads in a line that made a word
+abbrev pub TermIs : Size → BinOp → MidReg → Operand → SumTerm → Type 0
+TermIs s o a y SumTerm.Plain = Unit {0}
+TermIs s o a y (SumTerm.Scaled i k) = (i ≡ a) × (o ≡ BinOp.Shl) × FactorOf y (Option.some k)
+TermIs s o a y (SumTerm.Pair b i) = (b ≡ a) × (o ≡ BinOp.Add) × (y ≡ Operand.Reg i)
+TermIs s o a y (SumTerm.Offset b d) =
+    (b ≡ a)
+    × (o ≡ BinOp.Add)
+    × (n : ℕ) × (y ≡ Operand.Imm n)
+    × Short s n
+    × (of_ℤ (size s) d ≡ n % 2 ^ bits (size s))
+
+-- what lea::made_of finds: the line that made r, and that what it read stands
+abbrev Made : Cx → Size → MidReg → SumTerm → Type 0
+Made c s r t =
+    (at : ℕ) × (o : BinOp) × (inner : Size) × (a : MidReg) × (y : Operand) × (c.first ≤ at)
+    × (at < c.at)
+    × (get_elem? (source c).insts at ≡ some (MidInst.Bin o inner r (Operand.Reg a) y))
+    × NoneWrites r.id (lines_between c (at + 1) c.at)
+    × Stood c a.id at
+    × OperandStood c y at
+    × TermIs s o a y t
+    × Wider s inner
+
+abbrev pub TermOf : Cx → Size → MidReg → SumTerm → Type 0
+TermOf c s r SumTerm.Plain = Unit {0}
+TermOf c s r (SumTerm.Scaled i k) = Made c s r (SumTerm.Scaled i k)
+TermOf c s r (SumTerm.Pair b i) = Made c s r (SumTerm.Pair b i)
+TermOf c s r (SumTerm.Offset b d) = Made c s r (SumTerm.Offset b d)

@@ -1,0 +1,130 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What keeps the points and the output in scope.
+
+from Prim.Native.Nat use ℕ
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir_optimizer.specs.Control.Arms use written_branch
+from Rattle.mir_optimizer.specs.Control.Progress use State
+from Rattle.mir_optimizer.specs.Control.Scoped use
+    AreScoped, BodyBelow, Count, IsInScope, StatementBelow, WholeBelow, code_at, of_locals, of_terms
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use everywhere_append, holds_of_branch
+from Rattle.mir_optimizer.specs.Lemmas.Control.Branches use holds_if_emptied, holds_of_any
+from Rattle.mir_optimizer.specs.Lemmas.Control.Points use found_or_last
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsBranchOf, cond_branch, switch_branch
+from Rattle.mir_optimizer.specs.Traversal.Writing use after_writing, new_branch
+from Rattle.mir_optimizer.types use
+    passes-control-arms-Open as Open, passes-control-points-Node as Node,
+    passes-control-points-Points as Points, walk-Branch as Branch
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Statement, Ty, block, exit, loop, skip, switch, with_storage, ◌⨾◌
+from native.List use get_or, set
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use subst, ◌≡◌
+
+-- A statement's own names don't depend on the bodies in it.
+pub exit_below : (count : Count) (depth : ℕ) → WholeBelow count (exit depth)
+exit_below (of_locals _) _ = ((tt, tt), tt)
+exit_below (of_terms _) _ = (tt, tt)
+
+pub block_below :
+    (count : Count) (body : Body) → BodyBelow count body → WholeBelow count (block body)
+block_below (of_locals _) _ h = ((tt, tt), h)
+block_below (of_terms _) _ h = (tt, h)
+
+pub loop_below : (count : Count) (body : Body) → BodyBelow count body → WholeBelow count (loop body)
+loop_below (of_locals _) _ h = ((tt, tt), h)
+loop_below (of_terms _) _ h = (tt, h)
+
+pub storage_below : (count : Count) (pointer : Local) (ty : Ty) (old new : Body)
+    → StatementBelow count (with_storage pointer ty old)
+    → BodyBelow count new
+    → WholeBelow count (with_storage pointer ty new)
+storage_below (of_locals _) _ _ _ _ own h = (own, h)
+storage_below (of_terms _) _ _ _ _ own h = (own, h)
+
+cond_below : (count : Count) {statement : Statement} {it : Branch}
+    → IsBranchOf statement it
+    → StatementBelow count statement
+    → (on_true on_false : Body)
+    → StatementBelow count (Statement.cond (operand_of it.test) on_true on_false)
+cond_below (of_locals _) (cond_branch _ _ _) h _ _ = h
+cond_below (of_locals _) (switch_branch _ _) h _ _ = h
+cond_below (of_terms _) (cond_branch _ _ _) h _ _ = h
+cond_below (of_terms _) (switch_branch _ _) h _ _ = h
+
+switch_below : (count : Count) {statement : Statement} {it : Branch}
+    → IsBranchOf statement it
+    → StatementBelow count statement
+    → (cases : Arms) → StatementBelow count (switch (operand_of it.test) cases)
+switch_below (of_locals _) (cond_branch _ _ _) h _ = h
+switch_below (of_locals _) (switch_branch _ _) h _ = h
+switch_below (of_terms _) (cond_branch _ _ _) h _ = h
+switch_below (of_terms _) (switch_branch _ _) h _ = h
+
+mod _ (count : Count) where
+  pub after_written : (written old : Body) {new : Body}
+      → new ≡ after_writing written old
+      → BodyBelow count written
+      → BodyBelow count old
+      → BodyBelow count new
+  after_written written old same added before =
+      rw same (everywhere_append (StatementBelow count) old written before added)
+
+  pub after_statement : (it : Statement) (old : Body) {new : Body}
+      → new ≡ after_writing (it ⨾ skip) old
+      → WholeBelow count it
+      → BodyBelow count old
+      → BodyBelow count new
+  after_statement it old same h = after_written (it ⨾ skip) old same (h.0, h.1, tt)
+
+  pub with_node : (old new : Points) (node : Node)
+      → new.nodes ≡ old.nodes ++ [ node ]
+      → AreScoped count old
+      → BodyBelow count (code_at node)
+      → AreScoped count new
+  with_node old new node longer before added = record {
+    each = λ id found_node found.
+        elim (found_or_last old.nodes node id found_node (rw longer at found)) [
+          | inl earlier ↦ before.each id found_node earlier
+          | inr (_, is) ↦ subst (λ it. BodyBelow count (code_at it)) is added
+        ];
+  }
+
+  pub same_nodes :
+      {old new : Points} → new.nodes ≡ old.nodes → AreScoped count old → AreScoped count new
+  same_nodes same before = record { each = λ id node found. before.each id node (rw same at found) }
+
+  branch_is_scoped : {statement : Statement} {it : Branch} (arms : List Body)
+      → IsBranchOf statement it
+      → StatementBelow count statement
+      → All (BodyBelow count) arms
+      → BodyBelow count (new_branch (operand_of it.test) it arms)
+  branch_is_scoped {it} arms is_of names =
+      holds_of_branch (StatementBelow count) (operand_of it.test) it arms
+        (cond_below count is_of names) (switch_below count is_of names)
+
+  pub written_is_scoped : {statement : Statement} {it : Branch} (arms : List Body) (which : Open)
+      → IsBranchOf statement it
+      → StatementBelow count statement
+      → All (BodyBelow count) arms
+      → BodyBelow count (written_branch it arms which)
+  written_is_scoped arms (Open.Only index) is_of names h =
+      everywhere_append (StatementBelow count) _ (get_or arms index skip)
+        (branch_is_scoped (set arms index skip) is_of names
+          (holds_if_emptied (BodyBelow count) tt arms index h))
+        (holds_of_any (BodyBelow count) tt arms index h)
+  written_is_scoped arms _ is_of names h = branch_is_scoped arms is_of names h
+
+  pub with_statement : {old : State} (it : Statement) {out : Body}
+      → out ≡ after_writing (it ⨾ skip) old.out
+      → WholeBelow count it
+      → IsInScope count old
+      → IsInScope count (record old { out = out })
+  with_statement {old} it same names before = record {
+    points = before.points;
+    out = after_statement it old.out same names before.out;
+  }

@@ -1,0 +1,394 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Adding and removing elements.
+
+use super::{Header, Vec};
+use super::gap::{first_values, replace_with};
+use super::buffer::{least_capacity, make_room};
+use core::alloc::{AllocError, Allocator};
+use core::marker::Unconditional;
+use core::ops::DerefSliceMut;
+use core::slot::{Slot, clone_in_bulk, clones_in_bulk, fill_in_bulk};
+
+impl<T, A: Allocator> Vec<T, A> {
+    /// Gives the value back when `try_reserve(1)` fails.
+    pub fn try_push(&mut self, value: T) -> Result<(), T>
+        ensures {
+            ((result ≡ Ok tt) × (self.new ≡ self.old ++ [ value ]))
+            ⊎ ((result ≡ Err value) × (self.new ≡ self.old))
+        }
+        spec {
+            λ run. limited_to
+                (λ this-call _ _.
+                    specs.vec.allocating (A-Allocator.allocate-allows this-call) (A-Allocator.deallocate-allows this-call)
+                        (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call))
+                this-clauses run
+        }
+    {
+        if let Err(_) = self.try_reserve(1) {
+            return Err(value);
+        }
+        self.push_within_capacity(value)
+    }
+
+    pub fn push_mut<'a>(&'a mut self, value: T) -> &'a mut T
+    where
+        A: 'a,
+        ensures value { result.old ≡ value }
+        ensures writes_back { self.new ≡ self.old ++ [ result.new ] }
+    {
+        self.push(value);
+        self.as_mut_slice().last_mut().unwrap()
+    }
+
+    /// Makes room for at least `additional` more elements.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize)
+        ensures keeps { self.new ≡ self.old }
+        ensures fits { 2 * (length self.old + additional) < 2 ^ usize_bits }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        unsafe { make_room(header, &raw mut self.alloc, additional) }
+    }
+
+    /// Fails if the new capacity is too large for any block, or if the allocator refuses.
+    #[inline]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocError>
+        ensures keeps { self.new ≡ self.old }
+        ensures fits { result ≡ Ok tt → 2 * (length self.old + additional) < 2 ^ usize_bits }
+        spec {
+            λ run. limited_to
+                (λ this-call _ _.
+                    specs.vec.allocating (A-Allocator.allocate-allows this-call) (A-Allocator.deallocate-allows this-call)
+                        (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call))
+                this-clauses run
+        }
+    {
+        let (len, capacity) = (self.len(), self.capacity());
+        if additional <= capacity - len {
+            return Ok(());
+        }
+        let Some(needed) = len.checked_add(additional) else {
+            return Err(AllocError)
+        };
+        let doubled = capacity.saturating_add(capacity);
+        self.set_capacity(needed.max(doubled).max(least_capacity(size_of::<T>())))
+    }
+
+    /// Keeps its capacity if the allocator refuses a smaller buffer.
+    pub fn shrink_to_fit(&mut self)
+        ensures { self.new ≡ self.old }
+    {
+        let len = self.len();
+        if len < self.capacity() {
+            let _ = self.set_capacity(len);
+        }
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<T>
+        ensures last { result ≡ specs.vec.get_elem? self.old (length self.old - 1) }
+        ensures rest { self.new ≡ take (length self.old - 1) self.old }
+        ensures some { result ≡ None → length self.old ≡ 0 }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        if self.len() == 0 {
+            return None;
+        }
+        Some(unsafe { Vec::remove_last(self) })
+    }
+
+    #[track_caller]
+    pub fn insert(&mut self, index: usize, value: T)
+        ensures { self.new ≡ take index self.old ++ value ∷ drop index self.old }
+        panics_only_if {
+            length self.old < index
+            ⊎ specs.vec.InSomeCall A-Allocator.allocate-allows A-Allocator.deallocate-allows
+                A-Allocator.allocate_zeroed-allows A-Allocator.reallocate-allows
+        }
+    {
+        if self.len() < index {
+            core::panicking::abort("index out of bounds");
+        }
+        self.insert_at(index, value);
+    }
+
+    #[track_caller]
+    pub fn remove(&mut self, index: usize) -> T
+        ensures value { specs.vec.HasAt self.old index result }
+        ensures rest { self.new ≡ take index self.old ++ drop (index + 1) self.old }
+        ensures len { length self.old ≡ length self.new + 1 }
+        total_if { ⊤ }
+        panics_only_if { length self.old ≤ index }
+    {
+        if self.len() <= index {
+            core::panicking::abort("index out of bounds");
+        }
+        self.remove_at(index)
+    }
+
+    /// Removes an element, and puts the last one in its place.
+    #[track_caller]
+    pub fn swap_remove(&mut self, index: usize) -> T
+        ensures value { specs.vec.HasAt self.old index result }
+        ensures rest { self.new ≡ specs.vec.swap_remove self.old index result }
+        ensures len { length self.old ≡ length self.new + 1 }
+        total_if { ⊤ }
+        panics_only_if { length self.old ≤ index }
+    {
+        let len = self.len();
+        if len <= index {
+            core::panicking::abort("index out of bounds");
+        }
+
+        let last = unsafe { Vec::remove_last(self) };
+        if index == len - 1 {
+            return last;
+        }
+        self.replace(index, last)
+    }
+
+    /// Removes and returns the elements from `start` on.
+    #[track_caller]
+    pub fn split_off(&mut self, start: usize) -> Vec<T, A>
+    where
+        A: Copy,
+        ensures front { self.new ≡ take start self.old }
+        ensures rest { result ≡ drop start self.old }
+        ensures keeps { length self.new ≡ start }
+        ensures takes { length self.old ≡ start + length result }
+        panics_only_if {
+            length self.old < start
+            ⊎ specs.vec.InSomeCall A-Allocator.allocate-allows A-Allocator.deallocate-allows
+                A-Allocator.allocate_zeroed-allows A-Allocator.reallocate-allows
+        }
+    {
+        let len = self.len();
+        if len < start {
+            core::panicking::abort("index out of bounds");
+        }
+
+        let mut rest = Vec::with_capacity_in(len - start, *self.allocator());
+        unsafe { Vec::move_tail(self, start, &mut rest) };
+        rest
+    }
+
+    /// Moves all of `other`'s elements to the end.
+    pub fn append(&mut self, other: &mut Vec<T, A>)
+        ensures elements { self.new ≡ self.old ++ other.old }
+        ensures empties { other.new ≡ [] }
+    {
+        unsafe { Vec::move_tail(other, 0, self) };
+    }
+
+    /// Moves the elements from `start` on to the end of `target`.
+    pub unsafe fn move_tail(&mut self, start: usize, target: &mut Vec<T, A>)
+        requires { start ≤ length self.old }
+        ensures keeps { self.new ≡ take start self.old }
+        ensures gives { target.new ≡ target.old ++ drop start self.old }
+    {
+        self.move_tail_to(start, target);
+    }
+
+    #[inline]
+    pub fn clear(&mut self)
+    where
+        T: Drop,
+        ensures empties { self.new ≡ [] }
+        ensures drops { specs.vec.All self.old T-Drop.dropped }
+    {
+        self.truncate(0);
+    }
+
+    pub fn resize_with<F: FnMut() -> T + Unconditional + Drop>(&mut self, len: usize, mut make: F)
+    where
+        T: Drop,
+        ensures elements {
+            (made : List T) × specs.vec.Makes F-FnMut.post make made × (self.new ≡ take len self.old ++ made)
+        }
+        ensures len { length self.new ≡ len }
+    {
+        self.truncate(len);
+
+        let mut missing = len - self.len();
+        self.reserve(missing);
+        while missing > 0 {
+            self.push(make());
+            missing -= 1;
+        }
+    }
+
+    pub fn extend_from_slice(&mut self, other: &[T])
+    where
+        T: Clone,
+        ensures { specs.clone.Appends T-Clone.is_clone self.old other.now self.new }
+        total_if {
+            (specs.vec.All other.now λ x. T-Clone.clone-total_if this-call (record { now = x }))
+            × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+        }
+        panics_only_if {
+            (specs.vec.Any other.now λ x. T-Clone.clone-allows this-call (record { now = x }) panic)
+            ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                (A-Allocator.deallocate-allows this-call)
+                (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+        }
+        spec defaults {
+            record {
+                ends = λ bounds. (λ _ x _. (bounds.1.0).0 (record { now = x }), bounds.0);
+                panics = λ cause. elim cause [
+                    | inl it ↦ inr (inl (inl (record { now = it.1 }, it.3)))
+                    | inr it ↦ inl it
+                ];
+            }
+        }
+    {
+        if clones_in_bulk::<T>() {
+            replace_with(
+                self,
+                |elements: Vec<T, A>| -> Vec<T, A>
+                    ensures { specs.clone.Appends T-Clone.is_clone elements other.now result }
+                    total_if {
+                        (specs.vec.All other.now λ x. T-Clone.clone-total_if this-call (record { now = x }))
+                        × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                            (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+                    }
+                    panics_only_if {
+                        (specs.vec.Any other.now λ x. T-Clone.clone-allows this-call (record { now = x }) panic)
+                        ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                            (A-Allocator.deallocate-allows this-call)
+                            (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+                    }
+                { with_clones(elements, other) },
+            );
+        } else {
+            self.append_clones(other)
+        }
+    }
+
+    #[inline]
+    fn append_clones(&mut self, other: &[T])
+    where
+        T: Clone,
+        ensures { specs.clone.Appends T-Clone.is_clone self.old other.now self.new }
+        total_if {
+            (specs.vec.All other.now λ x. T-Clone.clone-total_if this-call (record { now = x }))
+            × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+        }
+        panics_only_if {
+            (specs.vec.Any other.now λ x. T-Clone.clone-allows this-call (record { now = x }) panic)
+            ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                (A-Allocator.deallocate-allows this-call)
+                (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+        }
+    {
+        let len = other.len();
+        self.clone_into_spare(other, len);
+    }
+
+    pub fn resize(&mut self, len: usize, value: T)
+    where
+        T: Clone + Drop,
+        ensures {
+            specs.clone.Appends (specs.clone.or_itself T-Clone.is_clone) (take len self.old)
+              (specs.vec.replicate (len - length self.old) value) self.new
+        }
+    {
+        let old_len = self.len();
+        if len <= old_len {
+            self.truncate(len);
+            return;
+        }
+
+        // The closure only borrows the value, since each call that takes it copies what it holds.
+        let (count, original) = (len - old_len - 1, &value);
+        replace_with(
+            self,
+            move |elements: Vec<T, A>| -> Vec<T, A>
+                requires { count + 1 < 2 ^ usize_bits }
+                ensures { specs.runs.Fills T-Clone.is_clone elements count original.now result }
+            { with_clones_of(elements, count, original) },
+        );
+        self.push(value);
+    }
+}
+
+#[inline]
+fn with_clones<T: Clone, A: Allocator>(elements: Vec<T, A>, other: &[T]) -> Vec<T, A>
+    ensures { specs.clone.Appends T-Clone.is_clone elements other.now result }
+    total_if {
+        (specs.vec.All other.now λ x. T-Clone.clone-total_if this-call (record { now = x }))
+        × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+            (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+    }
+    panics_only_if {
+        (specs.vec.Any other.now λ x. T-Clone.clone-allows this-call (record { now = x }) panic)
+        ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+            (A-Allocator.deallocate-allows this-call)
+            (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+    }
+{
+    let len = elements.len();
+    let mut slots = elements.into_slots();
+    slots.add_slots(other.len());
+    if clone_in_bulk(slots.deref_mut().split_at_mut(len).1, other) {
+        return slots.into_values();
+    }
+
+    let mut elements = first_values(slots, len);
+    elements.append_clones(other);
+    elements
+}
+
+#[inline]
+pub(super) fn filled<T: Clone + Drop, A: Allocator>(elements: Vec<T, A>, count: usize, value: T) -> Vec<T, A>
+    ensures { specs.runs.Fills T-Clone.is_clone elements count value result }
+{
+    let len = elements.len();
+    let mut slots = elements.into_slots();
+    slots.add_slots(count);
+    fill(slots.deref_mut().split_at_mut(len).1, value);
+    slots.into_values()
+}
+
+/// It leaves room for one more element.
+#[inline]
+fn with_clones_of<T: Clone, A: Allocator>(elements: Vec<T, A>, count: usize, value: &T) -> Vec<T, A>
+    requires { count + 1 < 2 ^ usize_bits }
+    ensures { specs.runs.Fills T-Clone.is_clone elements count value.now result }
+{
+    let len = elements.len();
+    let mut slots = elements.into_slots();
+    slots.add_slots(count + 1);
+    core::slot::fill(
+        slots.deref_mut().split_at_mut(len).1.split_at_mut(count).0,
+        value,
+    );
+    first_values(slots, len + count)
+}
+
+#[inline]
+pub(super) fn fill<T: Clone + Drop>(slots: &mut [Slot<T>], value: T)
+    ensures {
+        (made : List T) × (slots.new ≡ specs.slot.filled made)
+        × specs.clone.AreClones (specs.clone.or_itself T-Clone.is_clone)
+            (specs.vec.replicate (length slots.old) value) made
+    }
+{
+    if fill_in_bulk(slots, &value) {
+        return;
+    }
+
+    // The loop is here, since each call that takes the value copies it.
+    if slots.len() == 0 {
+        return;
+    }
+    let last = slots.len() - 1;
+    let mut index = 0;
+    while index != last {
+        slots[index].put(T::clone(&value));
+        index += 1;
+    }
+    slots[last].put(value);
+}

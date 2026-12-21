@@ -1,0 +1,359 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/thunks.rt` emits.
+--
+-- Below the saved `rbp` come the descriptor, the result's address, the arguments' words, the
+-- function's table and six more words. A small result of an open type goes in those last seven. The
+-- direct call's arguments are at the bottom. A short thunk keeps nothing there, or has no frame.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, ForEach, Fragment, Given, Is, Nothing, Placement, RefersToLabel, RefersToSymbol, When,
+    WithLabel, ◌▹◌
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Slot, Taken, after_argument, float_register, float_slot, in_two_words, in_word,
+    next_slot, next_word, none_taken, not_passed, result_register, stack_slot, take_next,
+    word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use
+    Above, Address, Alu, Call, Cmp, Double, FromXmm, Imm, Jump, JumpIf, Lea, Mem, Mov, NotEqual,
+    R10, R11, Rax, Rbp, Reg, Ret, Rsp, ToXmm, Xmm0
+from Rattle.x64_refinement.specs.Internal.Codegen use Either, StoreWord, home_in, size_in
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, a_float, above, below, fixed_repr, no_repr, open_repr, passing_of, repr_of,
+    scalar_repr
+from Rattle.x64_refinement.specs.Internal.Generic use
+    Instantiate, SkipUnlessFlagged, head_in, term_count
+from Rattle.x64_refinement.specs.Internal.Prologue use OpenFrame
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId, Term, TermIndex, Ty, named_term
+from RattleTables.Requests use Home, in_argument, term_request
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- How a word of the direct call is made from the one that the thunk got.
+pub data Conversion : Type 0 where
+  unconverted : Conversion
+  from_address : (offset : ℕ) → Conversion
+  -- It goes by address even if this term turns out to be a scalar.
+  spilled_if_scalar : TermIndex → Conversion
+
+-- How the direct call's result becomes the thunk's.
+pub data Returning : Type 0 where
+  as_it_is from_float : Returning
+  -- It comes by address even if this term turns out to fit seven words.
+  spilled_if_small : TermIndex → Returning
+
+abbrev pub NeedsNoTable : Returning → Type 0
+NeedsNoTable (spilled_if_small _) = ⊥
+NeedsNoTable _ = Unit
+
+abbrev pub words_taken : (count : ℕ) → Taken
+words_taken zero = none_taken
+words_taken (suc count) = take_next in_word (words_taken count)
+
+abbrev pub frame_word : (index : ℕ) → Address
+frame_word index = below Rbp (8 * index)
+
+-- A word that came on the stack stays there.
+abbrev pub argument_home : (index : ℕ) → Address
+argument_home index = cond (ltb index 6) (frame_word (3 + index)) (above Rbp (16 + 8 * (index - 6)))
+
+abbrev pub DeliverR11 : Slot → Fragment
+DeliverR11 (word_slot register) = Is (Mov (word_register register) (Reg R11))
+DeliverR11 (float_slot register) = Is (ToXmm (float_register register) R11)
+DeliverR11 (stack_slot place) = StoreWord (above Rsp (8 * place)) R11
+
+abbrev pub is_named_term : Option Term → Bool
+is_named_term (some (named_term _ _)) = true
+is_named_term _ = false
+
+-- ## Moves between registers
+
+-- One word of the direct call, made from the word that came in register `source`.
+pub record Move : Type 0 where
+  pub source : ℕ
+  pub conversion : Conversion
+  pub slot : Slot
+
+abbrev pub move : ℕ → Conversion → Slot → Move
+move source conversion slot = record { source = source; conversion = conversion; slot = slot }
+
+abbrev pub Way : Type 0
+Way = Conversion × Passing
+
+abbrev pub moves_for : Conversion → Passing → (index : ℕ) → Taken → List Move
+moves_for _ not_passed _ _ = []
+moves_for _ in_two_words index taken = [ move index (from_address 0) (next_word taken),
+    move index (from_address 8) (next_word (take_next in_word taken)) ]
+moves_for conversion passing index taken = [ move index conversion (next_slot passing taken) ]
+
+-- The words that `ForwardAll` makes.
+abbrev pub all_moves : List Way → (index : ℕ) → Taken → List Move
+all_moves [] _ _ = []
+all_moves (way ∷ rest) index taken =
+    moves_for way.0 way.1 index taken ++ all_moves rest (suc index) (after_argument way.1 taken)
+
+abbrev pub Every : {A : Type 0} → (A → Type 0) → List A → Type 0
+Every _ [] = Unit
+Every Holds (first ∷ rest) = Holds first × Every Holds rest
+
+abbrev pub MakeWord : (source : ℕ) → Conversion → Slot → Fragment
+MakeWord source unconverted (word_slot target) =
+    When (not (eqb source target)) (Is (Mov (word_register target) (Reg (word_register source))))
+MakeWord source (from_address offset) (word_slot target) =
+    Is (Mov (word_register target) (Mem (above (word_register source) offset)))
+MakeWord source unconverted (float_slot target) =
+    Is (ToXmm (float_register target) (word_register source))
+MakeWord _ _ _ = Given ⊥ Nothing
+
+abbrev pub MakeWords : List Move → Fragment
+MakeWords [] = Nothing
+MakeWords (first ∷ rest) = MakeWord first.source first.conversion first.slot ▹ MakeWords rest
+
+abbrev pub IsRegister : Slot → Type 0
+IsRegister (word_slot index) = index < 6
+IsRegister (float_slot index) = index < 8
+IsRegister (stack_slot _) = ⊥
+
+-- The later move writes elsewhere, and still finds its word.
+abbrev pub Spares : (first later : Move) → Type 0
+Spares first later = ¬ (first.slot ≡ later.slot) × ¬ (first.slot ≡ word_slot later.source)
+
+abbrev pub IsSafe : List Move → Type 0
+IsSafe [] = Unit
+IsSafe (first ∷ rest) =
+    (first.source < 6 × IsRegister first.slot) × Every (Spares first) rest × IsSafe rest
+
+abbrev pub goes_down : (source : ℕ) → Slot → Bool
+goes_down source (word_slot target) = ltb target source
+goes_down _ _ = true
+
+abbrev pub first_moves : List Move → List Move
+first_moves [] = []
+first_moves (it ∷ rest) = cond (goes_down it.source it.slot) [ it ] [] ++ first_moves rest
+
+abbrev pub last_moves : List Move → List Move
+last_moves [] = []
+last_moves (it ∷ rest) = last_moves rest ++ cond (goes_down it.source it.slot) [] [ it ]
+
+-- The moves to an earlier register go first, and then the others, backwards.
+abbrev pub in_order : List Move → List Move
+in_order moves = first_moves moves ++ last_moves moves
+
+abbrev pub MoveAll : List Move → Fragment
+MoveAll moves = Given (IsSafe (in_order moves)) (MakeWords (in_order moves))
+
+abbrev pub IsFixed : Conversion → Type 0
+IsFixed (spilled_if_scalar _) = ⊥
+IsFixed _ = Unit
+
+mod _ (plan : Plan) where
+  abbrev pub parameter_total : ℕ
+  parameter_total = length plan.f.parameters
+
+  abbrev pub is_named : TermIndex → Bool
+  is_named term =
+      leb plan.f.generics.parameter_count term
+      && is_named_term (get_elem? plan.f.generics.terms (term - plan.f.generics.parameter_count))
+
+  abbrev pub conversion_of : Repr → Conversion
+  conversion_of (fixed_repr size _) = cond (leb size 16) (from_address 0) unconverted
+  conversion_of (open_repr term) = cond (is_named term) unconverted (spilled_if_scalar term)
+  conversion_of _ = unconverted
+
+  -- An open type that has a shape is large.
+  abbrev pub returning_of : Repr → Returning
+  returning_of (scalar_repr (a_float _)) = from_float
+  returning_of (open_repr term) =
+      cond (is_some (plan.shapes.shape (Ty.generic term))) as_it_is (spilled_if_small term)
+  returning_of _ = as_it_is
+
+  abbrev pub returning : Returning
+  returning = returning_of (repr_of plan.shapes plan.f.result)
+
+  -- Both ways pass an argument alike.
+  abbrev pub is_alike : Repr → Bool
+  is_alike (scalar_repr (a_float _)) = false
+  is_alike (scalar_repr _) = true
+  is_alike (fixed_repr size _) = not (leb size 16)
+  is_alike (open_repr term) = is_named term
+  is_alike _ = false
+
+  abbrev pub AreAlike : List Ty → Type 0
+  AreAlike [] = Unit
+  AreAlike (ty ∷ rest) = (is_alike (repr_of plan.shapes ty) ≡ true) × AreAlike rest
+
+  -- The function's table is in `rax`. A descriptor has its arguments before it is started.
+  pub record FindTerm (term : TermIndex) (at : Placement) (from to : ℕ) : Type 0 where
+    pub word : Home
+    pub is_argument : term < plan.f.generics.parameter_count → word ≡ in_argument term
+    pub is_asked :
+        plan.f.generics.parameter_count ≤ term → IsIn (word, term_request term) plan.needs.asked
+    pub code : Is (Mov Rax (Mem (home_in plan Rax word))) at from to
+
+  -- `r11` has the word that the thunk got, which is kept at `place` if it has to be.
+  abbrev pub Convert : (place : Address) → Conversion → Fragment
+  Convert _ unconverted = Nothing
+  Convert _ (from_address offset) = Is (Mov R11 (Mem (above R11 offset)))
+  Convert place (spilled_if_scalar term) = WithLabel λ done.
+      Is (Mov Rax (Mem (frame_word (parameter_total + 3))))
+      ▹ FindTerm term
+      ▹ Is (Mov R10 (Mem (head_in Rax)))
+      ▹ Is (Alu Cmp R10 (Imm (pos 0)))
+      ▹ RefersToLabel (JumpIf NotEqual) done
+      ▹ SkipUnlessFlagged Rax R10 done
+      ▹ Is (Mov R10 (Mem (size_in Rax)))
+      ▹ Is (Alu Cmp R10 (Imm (pos 8)))
+      ▹ RefersToLabel (JumpIf Above) done
+      ▹ Is (Lea R11 place)
+      ▹ Binds done
+
+  abbrev pub ForwardWord : (index : ℕ) → Conversion → Slot → Fragment
+  ForwardWord index conversion slot =
+      Is (Mov R11 (Mem (argument_home index)))
+      ▹ Convert (argument_home index) conversion
+      ▹ DeliverR11 slot
+
+  abbrev pub Forward : (index : ℕ) → Conversion → Passing → Taken → Fragment
+  Forward _ _ not_passed _ = Nothing
+  Forward index _ in_two_words taken =
+      ForwardWord index (from_address 0) (next_word taken)
+      ▹ ForwardWord index (from_address 8) (next_word (take_next in_word taken))
+  Forward index conversion passing taken = ForwardWord index conversion (next_slot passing taken)
+
+  abbrev pub ForwardAll : List Ty → (index : ℕ) → Taken → Fragment
+  ForwardAll [] _ _ = Nothing
+  ForwardAll (ty ∷ rest) index taken =
+      Forward index (conversion_of (repr_of plan.shapes ty)) (passing_of (repr_of plan.shapes ty))
+        taken
+      ▹ ForwardAll rest (suc index) (after_argument (passing_of (repr_of plan.shapes ty)) taken)
+
+  -- `r11` has the caller's place for the result. Starting the function has laid out the term.
+  abbrev pub PlaceResult : Returning → Fragment
+  PlaceResult (spilled_if_small term) = WithLabel λ done.
+      Is (Mov Rax (Mem (frame_word (parameter_total + 3))))
+      ▹ FindTerm term
+      ▹ Is (Mov R10 (Mem (size_in Rax)))
+      ▹ Is (Alu Cmp R10 (Imm (pos 56)))
+      ▹ RefersToLabel (JumpIf Above) done
+      ▹ Is (Lea R11 (frame_word (parameter_total + 9)))
+      ▹ Binds done
+  PlaceResult _ = Nothing
+
+  abbrev pub GiveResult : Returning → Fragment
+  GiveResult as_it_is = Nothing
+  GiveResult from_float = Is (FromXmm Double Rax Xmm0)
+  GiveResult (spilled_if_small _) =
+      ForEach 7
+        λ index. Is (Mov (result_register index) (Mem (frame_word (parameter_total + 9 - index))))
+
+  -- A frame with no locals.
+  abbrev pub thunk_plan : Plan
+  thunk_plan = record plan {
+    f.parameters = [];
+    f.variables = [];
+    spare = [];
+    greatest_depth = 80 + 32 * parameter_total;
+  }
+
+  -- The descriptor has the generic arguments' tables where the function's table does.
+  abbrev pub NeedsOnlyArguments : Conversion → Type 0
+  NeedsOnlyArguments (spilled_if_scalar term) = term < plan.f.generics.parameter_count
+  NeedsOnlyArguments _ = Unit
+
+  abbrev pub DescriptorServes : List Ty → Type 0
+  DescriptorServes [] = Unit
+  DescriptorServes (ty ∷ rest) =
+      NeedsOnlyArguments (conversion_of (repr_of plan.shapes ty)) × DescriptorServes rest
+
+  abbrev pub FindOwnTable : FunctionId → (instantiates : Bool) → Fragment
+  FindOwnTable id true = Given (0 < term_count plan) (Instantiate plan id)
+  FindOwnTable _ false =
+      Given
+        ((plan.shapes.terms_have_values ≡ true)
+          × NeedsNoTable returning
+          × DescriptorServes plan.f.parameters)
+        (Is (Mov Rax (Reg R10)))
+
+  abbrev pub SaveWords : Fragment
+  SaveWords =
+      StoreWord (frame_word 1) R10
+      ▹ StoreWord (frame_word 2) R11
+      ▹ ForEach (min parameter_total 6)
+          λ index. StoreWord (frame_word (3 + index)) (word_register index)
+
+  abbrev pub LeaveThunk : Fragment
+  LeaveThunk =
+      GiveResult returning ▹ Is (Lea Rsp (above Rbp 8)) ▹ Is (Mov Rbp (Mem (above Rbp 0))) ▹ Is Ret
+
+  abbrev pub CallDirectly : FunctionId → Fragment
+  CallDirectly id =
+      ForwardAll plan.f.parameters 0 none_taken
+      ▹ Is (Mov R11 (Mem (frame_word 2)))
+      ▹ PlaceResult returning
+      ▹ Is (Mov R10 (Mem (frame_word 1)))
+      ▹ RefersToSymbol Call (Symbol.Function id)
+      ▹ LeaveThunk
+
+  abbrev pub HaveReprs : List Ty → Type 0
+  HaveReprs [] = Unit
+  HaveReprs (ty ∷ rest) = (¬ (repr_of plan.shapes ty ≡ no_repr)) × HaveReprs rest
+
+  abbrev pub FullThunk : FunctionId → (instantiates : Bool) → Fragment
+  FullThunk id instantiates =
+      OpenFrame thunk_plan
+      ▹ SaveWords
+      ▹ FindOwnTable id instantiates
+      ▹ StoreWord (frame_word (parameter_total + 3)) Rax
+      ▹ CallDirectly id
+
+  abbrev pub way_of : Ty → Way
+  way_of ty = (conversion_of (repr_of plan.shapes ty), passing_of (repr_of plan.shapes ty))
+
+  abbrev pub MoveArguments : Fragment
+  MoveArguments = MoveAll (all_moves (map way_of plan.f.parameters) 0 none_taken)
+
+  -- It uses no stack, and the function returns to the thunk's caller.
+  abbrev pub JumpingThunk : FunctionId → Fragment
+  JumpingThunk id =
+      Given (returning ≡ as_it_is) (MoveArguments ▹ RefersToSymbol Jump (Symbol.Function id))
+
+  abbrev pub CallingThunk : FunctionId → Fragment
+  CallingThunk id =
+      OpenFrame thunk_plan ▹ MoveArguments ▹ RefersToSymbol Call (Symbol.Function id) ▹ LeaveThunk
+
+  -- The words go from register to register, and no table is read.
+  abbrev pub ShortThunk : FunctionId → Fragment
+  ShortThunk id =
+      Given
+        ((plan.shapes.terms_have_values ≡ true)
+          × NeedsNoTable returning
+          × Every (λ (way : Way). IsFixed way.0) (map way_of plan.f.parameters))
+        (Either (JumpingThunk id) (CallingThunk id))
+
+  abbrev pub WrittenThunk : FunctionId → (instantiates : Bool) → Fragment
+  WrittenThunk id instantiates = Either (FullThunk id instantiates) (ShortThunk id)
+
+  abbrev pub WaysAgree : Type 0
+  WaysAgree =
+      AreAlike plan.f.parameters
+      × ((returning ≡ as_it_is) × ¬ (repr_of plan.shapes plan.f.result ≡ no_repr))
+      × (plan.shapes.terms_have_values ≡ true)
+
+  -- Where the two ways agree there is no code, and the linker gives the thunk the function's address.
+  abbrev pub EmptyThunk : FunctionId → Fragment
+  EmptyThunk id = Given WaysAgree λ at from _. at.image.address (Symbol.Function id) ≡ from
+
+  abbrev pub ThunkCode : FunctionId → (instantiates : Bool) → Fragment
+  ThunkCode id instantiates at from to =
+      EmptyThunk id at from to
+      ⊎ (HaveReprs (plan.f.result ∷ plan.f.parameters) × WrittenThunk id instantiates at from to)

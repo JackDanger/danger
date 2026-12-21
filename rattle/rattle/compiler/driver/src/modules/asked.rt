@@ -1,0 +1,88 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The files that only an expansion names.
+
+use super::{Asked, LoadError};
+use crate::error::Error;
+use crate::{Diagnostic, Session, scope};
+use base::ItemId;
+use files::Files;
+use pool::Pool;
+use resolve::{Extension, Unread};
+use std::collections::HashSet;
+
+impl Session {
+    /// Reads them, if there are any. Call this after [`Self::load`], once the dependencies are set. It
+    /// resolves the crate, and leaves any other error to the next step.
+    pub fn load_asked<F: Files + Send + Sync>(
+        &mut self,
+        files: &F,
+        root: &str,
+        pool: &Pool,
+    ) -> Result<(), (String, LoadError)>
+        requires never_panics { (call : _) (it : _) (path : _) → F-Files.read-allows call it path panic → ⊥ }
+    {
+        let mut met = HashSet::new();
+        for _ in 0..self.passes.effort.max_macro_depth {
+            if !self.may_ask() || !self.note_asked(&mut met, pool) {
+                break;
+            }
+            self.load(files, root, pool)?;
+        }
+        Ok(())
+    }
+
+    fn may_ask(&self) -> bool {
+        self.modules.iter().any(|it| it.extension() == Extension::Rs
+            && it.file().file().has_calls())
+    }
+
+    /// Says whether other files are asked for.
+    fn note_asked(&mut self, met: &mut HashSet<ItemId>, pool: &Pool) -> bool {
+        match self.resolve(pool) {
+            Err(errors) if errors.iter().any(|it| lacks_file(it)) => {
+                let (unread, declared) = scope::unread(self, pool);
+                let has_forgotten = forget_unused(&mut self.asked_modules, met, &declared);
+                note_all(&mut self.asked_modules, met, unread) || has_forgotten
+            }
+            _ => false,
+        }
+    }
+}
+
+fn lacks_file(error: &Diagnostic) -> bool {
+    matches!(error.error(), Error::Resolve(resolve::Error::MissingModuleFile))
+}
+
+/// What an earlier version of the crate asked for could hide the file that its text now leads to.
+fn forget_unused(asked: &mut Asked, met: &HashSet<ItemId>, declared: &HashSet<ItemId>) -> bool {
+    let mut has_forgotten = false;
+    for siblings in asked.values_mut() {
+        let count = siblings.len();
+        siblings.retain(|it| {
+            let id = it.parent.child(it.name.as_str());
+            met.contains(&id) || declared.contains(&id)
+        });
+        has_forgotten |= siblings.len() != count;
+    }
+    has_forgotten
+}
+
+/// A module that is declared twice keeps its first file, or the two would take turns.
+fn note_all(asked: &mut Asked, met: &mut HashSet<ItemId>, unread: Vec<Unread>) -> bool {
+    let mut is_new = false;
+    for it in unread {
+        if !met.insert(it.parent.child(it.name.as_str())) {
+            continue;
+        }
+        let mut siblings = asked.remove(&it.parent).unwrap_or_default();
+        if !siblings.contains(&it) {
+            siblings.retain(|other| other.name != it.name);
+            is_new = true;
+            siblings.push(it.clone());
+        }
+        asked.insert(it.parent, siblings);
+    }
+    is_new
+}

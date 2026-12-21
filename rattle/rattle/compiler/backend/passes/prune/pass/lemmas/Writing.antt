@@ -1,0 +1,308 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Writing and measuring the statics, a few at a time.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Lemmas.Closed.Lookups use selected-append
+from Rattle.codegen.specs.Program use
+    as_impl, as_static, as_thread_local, as_type, code_of, selected, without_id
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Internal.Memos use FixedItems, Includes
+from Rattle.layout.specs.Layouts use IsFor
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mir.specs.Items use static_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.types use item-Declaration as Kinds, ty-Ty as Ty
+from Rattle.pruned.specs.Vacated use whole
+from Rattle.pruning.specs.Shown use
+    HasRoom, Measures, Writes, WritesAll, declarations_in, hidden_in, holed, statics_of, vacated
+from RattleGuarantees.Crates use CrateCode
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Types use Declarations
+from RattleMirOptimizer.Proofs.Lists use in_either
+from RattlePruning.Vacated use
+    CanAlign, Vacates, empties, is_hidden, keeps, none_left, opens, room_for, static_layout, zeros
+from RattleTables.Table use IsIn
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+statics_of-append : (front back : List (Named Declaration))
+    → statics_of (front ++ back) ≡ statics_of front ++ statics_of back
+statics_of-append front back =
+    ap (map without_id) (selected-append as_static front back) ∙ map-append without_id _ _
+
+pub all_statics :
+    (crates : List Crate) → statics_of (declarations_in crates) ≡ (whole crates).statics
+all_statics [] = refl
+all_statics (first ∷ rest) =
+    statics_of-append first.declarations (declarations_in rest)
+    ∙ ap (statics_of first.declarations ++◌) (all_statics rest)
+
+abbrev and_crate : CrateCode → Crate → CrateCode
+and_crate code it = record {
+  types = code.types ++ (code_of it).types;
+  impls = code.impls ++ (code_of it).impls;
+  functions = code.functions ++ (code_of it).functions;
+  statics = code.statics ++ (code_of it).statics;
+  thread_locals = code.thread_locals ++ (code_of it).thread_locals;
+}
+
+whole-snoc : (crates : List Crate) (last : Crate)
+    → whole (crates ++ [ last ]) ≡ and_crate (whole crates) last
+whole-snoc [] last = λ i. record {
+  types = append-nil (code_of last).types i;
+  impls = append-nil (code_of last).impls i;
+  functions = append-nil (code_of last).functions i;
+  statics = append-nil (code_of last).statics i;
+  thread_locals = append-nil (code_of last).thread_locals i;
+}
+whole-snoc (_ ∷ rest) last =
+    rw (whole-snoc rest last, append_assoc, append_assoc, append_assoc, append_assoc, append_assoc)
+
+mod _ {used : ℕ → Bool} where
+  vacated-append : (room : ℕ) (has_hole : Bool) (front back : List Static)
+      → vacated used room has_hole (front ++ back)
+        ≡ vacated used room has_hole front ++ vacated used room (holed used has_hole front) back
+  vacated-append _ _ [] _ = refl
+  vacated-append room has_hole (it ∷ rest) back =
+      rw (vacated-append room (not (used it.id) || has_hole) rest back)
+
+  holed-append : (has_hole : Bool) (front back : List Static)
+      → holed used has_hole (front ++ back) ≡ holed used (holed used has_hole front) back
+  holed-append _ [] _ = refl
+  holed-append has_hole (it ∷ rest) back = holed-append (not (used it.id) || has_hole) rest back
+
+  hidden_in-append : (front back : List Static)
+      → hidden_in used (front ++ back) ≡ hidden_in used front + hidden_in used back
+  hidden_in-append [] _ = omega
+  hidden_in-append (_ ∷ rest) back = omega only (hidden_in-append rest back)
+
+  room_for-append : (program : Declarations) (front back : List Static)
+      → room_for program used (front ++ back)
+        ≡ room_for program used front + room_for program used back
+  room_for-append _ [] _ = omega
+  room_for-append program (_ ∷ rest) back = omega only (room_for-append program rest back)
+
+  mod _ {room : ℕ} where
+    pub writes_none : {has_hole : Bool} → Writes used room has_hole [] [] has_hole
+    writes_none = record {
+      types = refl;
+      impls = refl;
+      thread_locals = refl;
+      statics = refl;
+      has_hole = refl;
+    }
+
+    pub writes_both : {before middle after : Bool} {a b c d : List (Named Declaration)}
+        → Writes used room before a b middle
+        → Writes used room middle c d after
+        → Writes used room before (a ++ c) (b ++ d) after
+    writes_both {before} {a} {b} {c} {d} first second = record {
+      types =
+          rw (selected-append as_type a c, selected-append as_type b d, first.types, second.types);
+      impls =
+          rw (selected-append as_impl a c, selected-append as_impl b d, first.impls, second.impls);
+      thread_locals = rw (selected-append as_thread_local a c, selected-append as_thread_local b d,
+          first.thread_locals, second.thread_locals);
+      statics =
+          statics_of-append b d
+          ∙ (λ i. first.statics i ++ second.statics i)
+          ∙ ap
+              (λ it. vacated used room before (statics_of a) ++ vacated used room it (statics_of c))
+              first.has_hole
+          ∙ sym (vacated-append room before (statics_of a) (statics_of c))
+          ∙ ap (vacated used room before) (sym (statics_of-append a c));
+      has_hole =
+          second.has_hole
+          ∙ ap (λ it. holed used it (statics_of c)) first.has_hole
+          ∙ sym (holed-append before (statics_of a) (statics_of c))
+          ∙ ap (holed used before) (sym (statics_of-append a c));
+    }
+
+    pub writes_no_crate : {has_hole : Bool} → WritesAll used room has_hole [] [] has_hole
+    writes_no_crate = record { rest = refl; statics = refl; has_hole = refl }
+
+    pub writes_last : {before middle after : Bool} {olds news : List Crate} (old new : Crate)
+        → WritesAll used room before olds news middle
+        → new.functions ≡ old.functions
+        → Writes used room middle old.declarations new.declarations after
+        → WritesAll used room before (olds ++ [ old ]) (news ++ [ new ]) after
+    writes_last {before} {olds} {news} old new earlier functions last =
+        let statics : (whole news).statics ++ statics_of new.declarations
+            ≡ vacated used room before ((whole olds).statics ++ statics_of old.declarations) =
+          (λ i. earlier.statics i ++ last.statics i)
+          ∙ ap
+              (λ it.
+                vacated used room before (whole olds).statics
+                ++ vacated used room it (statics_of old.declarations))
+              earlier.has_hole
+          ∙ sym (vacated-append room before _ _) in
+        record {
+          rest =
+              whole-snoc news new
+              ∙ (λ i. record {
+                types = (earlier.rest i).types ++ last.types i;
+                impls = (earlier.rest i).impls ++ last.impls i;
+                functions =
+                    (earlier.rest i).functions
+                    ++ (code_of (record new { functions = functions i })).functions;
+                statics = (sym (whole-snoc news new) i).statics;
+                thread_locals = (earlier.rest i).thread_locals ++ last.thread_locals i;
+              })
+              ∙ λ i. record (sym (whole-snoc olds old) i) {
+                statics = (whole (news ++ [ new ])).statics;
+              };
+          statics = rw (whole-snoc news new, whole-snoc olds old) statics;
+          has_hole = rw (whole-snoc olds old) (
+              last.has_hole
+              ∙ ap (λ it. holed used it (statics_of old.declarations)) earlier.has_hole
+              ∙ sym (holed-append before (whole olds).statics (statics_of old.declarations)));
+        }
+
+  mod _ {items : FixedItems} where
+    pub measures_none : {count room : ℕ} → Measures items used count room [] count room
+    measures_none = record { counts = omega; each = λ _ _ _. (omega, λ _ never _. absurd never) }
+
+    pub measures_both : {a b c d e f : ℕ} {front back : List (Named Declaration)}
+        → Measures items used a b front c d
+        → Measures items used c d back e f
+        → Measures items used a b (front ++ back) e f
+    measures_both {front = front} {back} first second = record {
+      counts = rw (statics_of-append front back) (
+          omega only
+            (first.counts, second.counts, hidden_in-append (statics_of front) (statics_of back)));
+      each = λ program target has.
+          let (x, early) = first.each program target has in
+          let (y, late) = second.each program target has in
+          rw (statics_of-append front back)
+            (omega only (x, y, room_for-append program (statics_of front) (statics_of back)),
+              λ it listed. elim (in_either it _ _ listed) [
+                | inl p ↦ early it p
+                | inr p ↦ late it p
+              ]);
+    }
+
+    pub measures_hidden :
+        {count room new_count new_room : ℕ} (it : Named Declaration) (own : _) (more : ℕ)
+        → it.item ≡ Kinds.Static own
+        → used own.id ≡ false
+        → HasRoom items (static_of own) more
+        → new_count ≡ count + 1
+        → new_room ≡ room + more
+        → Measures items used count room [ it ] new_count new_room
+    measures_hidden _ _ _ is unused has counted added = record {
+      counts = rw (is, unused) (omega only counted);
+      each = λ program target includes.
+          let (same, can) = has.each program target includes in
+          rw is (rw unused (omega only (added, same)),
+            λ _ listed _. elim listed [ inl p ↦ rw p can | inr never ↦ absurd never ]);
+    }
+
+  mod _ (program : Declarations) (room : ℕ) (deep : 0 < program.limits.max_type_depth)
+      (small : room ≤ max_type_size program.target) where
+    pub vacates : (has_hole : Bool) (statics : List Static)
+        → room_for program used statics ≤ room
+        → ((it : Static)
+            → IsIn it statics
+            → used it.id ≡ false
+            → CanAlign (static_layout program it))
+        → Vacates program used has_hole statics (vacated used room has_hole statics)
+    vacates _ [] _ _ = none_left
+    vacates has_hole (it ∷ rest) enough can =
+        by_tests (used it.id) has_hole refl
+          λ later. vacates later rest (omega only enough) λ other p. can other (inr p)
+      where
+        by_tests : (is hole : Bool)
+            → used it.id ≡ is
+            → ((later : Bool) → Vacates program used later rest (vacated used room later rest))
+            → Vacates program used hole (it ∷ rest) (
+                cond is it (zeros it.id (cond hole 0 room))
+                ∷ vacated used room (not is || hole) rest)
+        by_tests true true is later = keeps it is (later true)
+        by_tests true false is later = keeps it is (later false)
+        by_tests false true is later =
+            empties it
+              (record { is_hidden = is; can_align = can it (inl refl) is; has_arrays = deep })
+              (later true)
+        by_tests false false is later =
+            opens it room
+              (record { is_hidden = is; can_align = can it (inl refl) is; has_arrays = deep })
+              enough small (later true)
+
+  one_hidden : (statics : List Static)
+      → 1 ≤ hidden_in used statics
+      → (position : ℕ) × (is_hidden statics used position ≡ true)
+  one_hidden [] never = absurd (omega only never)
+  one_hidden (it ∷ rest) any = by_test (used it.id) refl any (one_hidden rest)
+    where
+      by_test : (is : Bool)
+          → used it.id ≡ is
+          → 1 ≤ cond is 0 1 + hidden_in used rest
+          → (1 ≤ hidden_in used rest → (position : ℕ) × (is_hidden rest used position ≡ true))
+          → (position : ℕ) × (is_hidden (it ∷ rest) used position ≡ true)
+      by_test false is _ _ = (0, ap not is)
+      by_test true _ more later = let (at, is) = later (omega only more) in (suc at, is)
+
+  abbrev pub TwoHidden : List Static → Type 0
+  TwoHidden statics =
+      (first second : ℕ) × ¬ (first ≡ second)
+      × (is_hidden statics used first ≡ true)
+      × (is_hidden statics used second ≡ true)
+
+  pub two_hidden : (statics : List Static) → 2 ≤ hidden_in used statics → TwoHidden statics
+  two_hidden [] never = absurd (omega only never)
+  two_hidden (it ∷ rest) two = by_test (used it.id) refl two (two_hidden rest)
+    where
+      by_test : (is : Bool)
+          → used it.id ≡ is
+          → 2 ≤ cond is 0 1 + hidden_in used rest
+          → (2 ≤ hidden_in used rest → TwoHidden rest)
+          → TwoHidden (it ∷ rest)
+      by_test false is more _ =
+          let (at, also) = one_hidden rest (omega only more) in
+          (0, suc at, λ never. omega only never, ap not is, also)
+      by_test true _ more later =
+          let (a, b, differ, x, y) = later (omega only more) in
+          (suc a, suc b, λ same. differ (omega only same), x, y)
+
+pub declarations_in-snoc : (crates : List Crate) (last : Crate)
+    → declarations_in (crates ++ [ last ]) ≡ declarations_in crates ++ last.declarations
+declarations_in-snoc [] last = append-nil last.declarations
+declarations_in-snoc (_ ∷ rest) last = rw (declarations_in-snoc rest last, append_assoc)
+
+pub has_room :
+    (items : FixedItems) (it : Static) (layouts : Layouts) (ty : Ty) (id : ShapeId) (room : ℕ)
+    → ((program : Declarations)
+        → program.target ≡ x86_64
+        → Includes program items
+        → IsFor layouts program (record { parameter_count = 0; terms = it.terms }))
+    → (answers_of layouts).terms_have_values ≡ true
+    → it.type ≡ ty_of ty
+    → (answers_of layouts).shape ty ≡ some id
+    → ¬ (((answers_of layouts).layout id).align ≡ 0)
+    → room ≡ ((answers_of layouts).layout id).size + ((answers_of layouts).layout id).align
+    → HasRoom items it room
+has_room _ it layouts ty id _ sound values typed shaped aligned sum = record {
+  each = λ program target includes.
+      let is_for = sound program target includes in
+      let answers = is_for.sound [] _ refl (is_for.has_values [] _ refl values) in
+      let (own, concrete, describes) = answers.shape ty id shaped in
+      let (layout, laid, extent) = answers.layout id own describes in
+      let found : static_layout program it ≡ some layout =
+        ap (λ type. bind type (layout_of program)) (rw (← typed, ← target) at concrete) ∙ laid in
+      let size = ap (λ (e : Extent). e.size) extent in
+      let align = ap (λ (e : Extent). e.align) extent in
+      rw found (omega only (sum, size, align), omega only (aligned, align));
+}

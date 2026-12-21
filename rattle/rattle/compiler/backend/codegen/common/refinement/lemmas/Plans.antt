@@ -1,0 +1,232 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Reaches`, but it may go through calls of functions.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, on_memory
+from RattleFunction.Agreement use IsPublic
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use CallSite, CallsThen, IsEntry, IsExit
+from RattleFunction.Operations use
+    Finds, HasFaulted, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsRoutine, at_builtin,
+    perform_atomic, perform_local, resumed, routine_result, touched_after
+from RattleFunction.Processor use
+    Access, Cpu, Processor, Routine, Setting, atomic, overflow, panic, program_in
+from RattleFunction.Simulation use
+    Executes, HoldsTables, InSync, IsAt, IsCall, IsReturn, IsValid, Reaches, State, Synchronizes,
+    TablesGrow, after_instruction, after_step, is_cache_word, plain_rights, the_cache, with_tables
+from RattleInstances.Thread use ThreadStep
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use stack_overflow, table_overflow
+from RattleLanguage.Value use Callee, Pointer, Provenance, Value
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Result use done, impossible
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+mod _ (processor : Processor) (setting : Setting) (Rest : State processor → Type 0) where
+  -- Both sides have passed these counts by the first call.
+  pub data Plan : (steps instructions : ℕ) → State processor → Type 0 where
+    by_call : {steps instructions : ℕ} {now : State processor} (site : CallSite)
+        → steps < now.steps × instructions < now.instructions
+        → IsEntry processor setting site now
+        → ((after : State processor)
+            → IsExit processor setting site now after
+            → Plan after.steps after.instructions after)
+        → Plan steps instructions now
+    arrives :
+        {steps instructions : ℕ} {now : State processor} → Rest now → Plan steps instructions now
+    faults : {steps instructions : ℕ} {now : State processor}
+        → HasFaulted now.thread
+        → Plan steps instructions now
+    panics : {steps instructions : ℕ} {now : State processor}
+        → IsAt processor setting panic now
+        → IsPanicking now.thread
+        → Plan steps instructions now
+    aborts : {steps instructions : ℕ} {now : State processor}
+        → IsAt processor setting overflow now
+        → IsOverflowing now.thread
+          ⊎ (runs_out now.thread ≡ some stack_overflow)
+          ⊎ (runs_out now.thread ≡ some table_overflow)
+        → Plan steps instructions now
+    assumes : {steps instructions : ℕ} {now : State processor}
+        → (IsValid processor setting now → Plan steps instructions now)
+        → Plan steps instructions now
+    by_instruction : {steps instructions : ℕ} {now : State processor}
+        → processor.MayRun setting.image (plain_rights processor setting now) now.cpu
+        → ((cpu : Cpu processor.Registers)
+            → processor.Step setting.image (plain_rights processor setting now) now.cpu cpu
+            → Plan steps instructions (after_instruction processor setting now cpu))
+        → Plan steps instructions now
+    by_cache :
+        {steps instructions : ℕ} {now : State processor} {access : Access} {callee : Callee}
+        (depth : ℕ)
+        → is_cache_word setting.image access ≡ true
+        → get_elem? now.frames depth ≡ some call_frame
+        → (next : (tables : processor.Tables)
+            → TablesGrow processor setting now.tables tables
+            → processor.Tables)
+        → ((tables : processor.Tables) (grown : TablesGrow processor setting now.tables tables)
+            → ((next tables grown ≡ tables)
+                ⊎ (the_cache processor setting).Update
+                    (record { callee = callee })
+                    tables
+                    (next tables grown))
+              × Executes processor setting
+                  (atomic access)
+                  (with_tables processor setting now tables)
+                  λ cpu. HoldsTables processor setting (next tables grown) cpu.bytes)
+        → ((tables : processor.Tables) (cpu : Cpu processor.Registers)
+              (grown : TablesGrow processor setting now.tables tables)
+            → processor.Step setting.image
+                (atomic access)
+                (with_tables processor setting now tables).cpu
+                cpu
+            → Plan steps instructions (record (after_instruction processor setting now cpu) {
+              tables = next tables grown;
+            }))
+        → Plan steps instructions now
+    by_step : {steps instructions : ℕ} {now : State processor} {thread : Thread}
+        → ThreadStep (program_in setting) now.thread thread
+        → Plan steps instructions (after_step processor setting now thread now.memory)
+        → Plan steps instructions now
+    by_memory :
+        {steps instructions : ℕ} {now : State processor} {o : MemoryOp}
+        {next : MemoryAnswer o → Computation} {callers : List Caller}
+        → now.thread ≡ at_builtin (on_memory o) next callers
+        → (choice : MemoryChoice o) → IsLocal setting now.memory o choice
+        → ((skipped : ℕ) → ¬ (perform_local now.memory o choice skipped ≡ impossible))
+        → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
+            → perform_local now.memory o choice skipped ≡ done (answer, memory)
+            → Plan steps instructions
+                (record (after_step processor setting now (resumed (next answer) callers) memory) {
+                  touched = touched_after (plain_access o answer) now.touched;
+                }))
+        → Plan steps instructions now
+    by_finding :
+        {steps instructions : ℕ} {now : State processor} {address : ℕ} {next : Pointer → Thread}
+        → Finds setting now.thread address next
+        → InSync processor setting now
+        → ((later : State processor) (provenance : Provenance)
+            → Synchronizes processor setting now later
+            → IsPublic
+                ((the_cache processor setting).Describes later.tables)
+                later.memory provenance
+            → Plan steps instructions (
+                after_step processor setting later
+                  (next (record { address = address; provenance = provenance }))
+                  later.memory))
+        → Plan steps instructions now
+    by_atomic : {steps instructions : ℕ} {now : State processor} {access : Access}
+        → IsAtomic setting now.memory now.thread access
+        → InSync processor setting now
+        → ((before : State processor) (thread : Thread) (memory : Memory)
+            → Synchronizes processor setting now before
+            → perform_atomic before.thread before.memory ≡ done (thread, memory)
+            → Executes processor setting
+                (atomic access)
+                before
+                λ cpu. InSync processor setting (record before { memory = memory; cpu = cpu }))
+        → ((before after : State processor) (thread : Thread) (memory : Memory)
+              (cpu : Cpu processor.Registers)
+            → Synchronizes processor setting now before
+            → perform_atomic before.thread before.memory ≡ done (thread, memory)
+            → processor.Step setting.image (atomic access) before.cpu cpu
+            → Synchronizes processor setting
+                (after_instruction processor setting
+                  (after_step processor setting before thread memory)
+                  cpu)
+                after
+            → Plan steps instructions after)
+        → Plan steps instructions now
+    by_routine :
+        {steps instructions : ℕ} {now : State processor} {o : Builtin}
+        {next : BuiltinAnswer o → Computation} {callers : List Caller} {routine : Routine}
+        {arguments : List Value}
+        → now.thread ≡ at_builtin o next callers
+        → IsRoutine o routine arguments
+        → IsCall processor setting routine arguments now
+        → ((answer : BuiltinAnswer o) (later : State processor)
+            → IsReturn processor setting routine arguments now (routine_result o answer) later
+            → Plan steps instructions
+                (record (after_step processor setting now
+                  (resumed (next answer) callers)
+                  later.memory) { cpu = later.cpu; tables = later.tables; touched = [] }))
+        → Plan steps instructions now
+
+  abbrev pub IsPlanned : State processor → Type 0
+  IsPlanned now = Plan now.steps now.instructions now
+
+  abbrev pub RestsOrCalls : (steps instructions : ℕ) → State processor → Type 0
+  RestsOrCalls steps instructions now =
+      Rest now
+      ⊎ ((steps < now.steps × instructions < now.instructions)
+          × CallsThen processor setting IsPlanned now)
+
+  mod _ {steps instructions : ℕ} where
+    pub as_plan : {now : State processor}
+        → Reaches processor setting (RestsOrCalls steps instructions) now
+        → Plan steps instructions now
+    as_plan (Reaches.arrives (inl rest)) = Plan.arrives rest
+    as_plan (Reaches.arrives (inr (moved, (site, enters, next)))) = by_call site moved enters next
+    as_plan (Reaches.faults has_faulted) = Plan.faults has_faulted
+    as_plan (Reaches.panics is_at why) = Plan.panics is_at why
+    as_plan (Reaches.aborts is_at why) = Plan.aborts is_at why
+    as_plan (Reaches.assumes next) = Plan.assumes λ holds. as_plan (next holds)
+    as_plan (Reaches.by_instruction safe next) =
+        Plan.by_instruction safe λ cpu went. as_plan (next cpu went)
+    as_plan (Reaches.by_cache depth is_word has_frame chosen safe next) =
+        Plan.by_cache depth is_word has_frame chosen safe
+          λ tables cpu others went. as_plan (next tables cpu others went)
+    as_plan (Reaches.by_step move next) = Plan.by_step move (as_plan next)
+    as_plan (Reaches.by_memory is_at choice is_local possible next) =
+        Plan.by_memory is_at choice is_local possible
+          λ skipped answer memory went. as_plan (next skipped answer memory went)
+    as_plan (Reaches.by_finding finds in_sync next) =
+        Plan.by_finding finds in_sync
+          λ later provenance synced is_public. as_plan (next later provenance synced is_public)
+    as_plan (Reaches.by_atomic is_at in_sync safe next) =
+        Plan.by_atomic is_at in_sync safe
+          λ before after thread memory cpu first performed went second.
+            as_plan (next before after thread memory cpu first performed went second)
+    as_plan (Reaches.by_routine is_at routine is_call next) =
+        Plan.by_routine is_at routine is_call
+          λ answer later is_return. as_plan (next answer later is_return)
+
+    pub as_reaches : {now : State processor}
+        → Plan steps instructions now
+        → Reaches processor setting (RestsOrCalls steps instructions) now
+    as_reaches (Plan.arrives rest) = Reaches.arrives (inl rest)
+    as_reaches (by_call site moved enters next) =
+        Reaches.arrives (inr (moved, (site, enters, next)))
+    as_reaches (Plan.faults has_faulted) = Reaches.faults has_faulted
+    as_reaches (Plan.panics is_at why) = Reaches.panics is_at why
+    as_reaches (Plan.aborts is_at why) = Reaches.aborts is_at why
+    as_reaches (Plan.assumes next) = Reaches.assumes λ holds. as_reaches (next holds)
+    as_reaches (Plan.by_instruction safe next) =
+        Reaches.by_instruction safe λ cpu went. as_reaches (next cpu went)
+    as_reaches (Plan.by_cache depth is_word has_frame chosen safe next) =
+        Reaches.by_cache depth is_word has_frame chosen safe
+          λ tables cpu others went. as_reaches (next tables cpu others went)
+    as_reaches (Plan.by_step move next) = Reaches.by_step move (as_reaches next)
+    as_reaches (Plan.by_memory is_at choice is_local possible next) =
+        Reaches.by_memory is_at choice is_local possible
+          λ skipped answer memory went. as_reaches (next skipped answer memory went)
+    as_reaches (Plan.by_finding finds in_sync next) =
+        Reaches.by_finding finds in_sync
+          λ later provenance synced is_public. as_reaches (next later provenance synced is_public)
+    as_reaches (Plan.by_atomic is_at in_sync safe next) =
+        Reaches.by_atomic is_at in_sync safe
+          λ before after thread memory cpu first performed went second.
+            as_reaches (next before after thread memory cpu first performed went second)
+    as_reaches (Plan.by_routine is_at routine is_call next) =
+        Reaches.by_routine is_at routine is_call
+          λ answer later is_return. as_reaches (next answer later is_return)

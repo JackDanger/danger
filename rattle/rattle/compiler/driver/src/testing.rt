@@ -1,0 +1,152 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A crate's tests.
+//!
+//! An ordinary build reads the crate with its tests erased, so they can't change what it ships. With them
+//! it is a second library, which is compiled and proved like any other, and `bazel/harness` has the
+//! programs that call them.
+//!
+//! Each of its other items must keep the same MIR there, so tests run the code that ships. A test's item
+//! can still change what has no MIR, such as a type alias, or anything in a crate whose root is a `.rs` file.
+
+use crate::error::{Diagnostic, Error, Failure};
+use crate::outputs::{fail_on, report};
+use crate::session::Session;
+use base::{ItemId, Name, Span};
+use codegen::Unit;
+pub use expansion::Tests;
+use pool::Pool;
+use resolve::{Expectation, Extension};
+use std::collections::HashMap;
+use std::sync::Arc;
+use types::Items;
+
+#[derive(Drop)]
+pub struct Test {
+    pub id: ItemId,
+    pub name: Name,
+    pub expected: Expectation,
+}
+
+impl Session {
+    /// Lets the harness's macro list its dependencies' tests. Call this before the first [`Self::load`].
+    pub fn find_tests_below(&mut self) {
+        for interface in &self.dependencies {
+            interface.add_tests(&mut self.configuration.tests_below);
+        }
+    }
+
+    /// Whether its other items must keep their MIR.
+    pub fn tests_what_ships(&self) -> bool {
+        !matches!(self.modules().first(), Some(root) if root.extension() == Extension::Rs)
+    }
+
+    /// Refuses each item whose MIR isn't as it is without the tests.
+    pub fn check_unchanged(
+        &mut self,
+        shipped: &[Arc<Unit>],
+        pool: &Pool,
+    ) -> Result<(), Vec<Diagnostic>> {
+        let (mir, mut errors) = (self.check(pool)?, Vec::new());
+        report(self, &changed_items(shipped, &mir), &mut errors);
+        fail_on(errors)
+    }
+
+    /// Whether it has anything that the same crate lacks without its tests.
+    pub fn has_test_code(
+        &mut self,
+        shipped: &[Arc<Unit>],
+        shipped_items: &Items,
+        pool: &Pool,
+    ) -> Result<bool, Vec<Diagnostic>> {
+        let mir = self.check(pool)?;
+        Ok(has_other_item(self.items(), shipped_items) || !changed_items(&mir, shipped).is_empty())
+    }
+
+    /// In source order, with those that macros write last.
+    pub fn tests(&mut self, pool: &Pool) -> Result<Vec<Test>, Vec<Diagnostic>> {
+        self.resolve(pool)?;
+        match find_tests(self) {
+            Some(tests) => Ok(tests),
+            None => {
+                let root = ItemId::root(self.name.as_str());
+                Err(vec![Diagnostic::new(
+                    root,
+                    Span::new(0, 0),
+                    Error::LostTest
+                )])
+            }
+        }
+    }
+}
+
+fn has_other_item(items: &Items, known: &Items) -> bool {
+    for item in items.added() {
+        if !matches!(known.find(item.id()), Some(other) if other.is_same(item)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Those of `first` that `second` lacks or changes. A test's item can capture a name that the library uses,
+/// as an inherent method does a trait's.
+fn changed_items(first: &[Arc<Unit>], second: &[Arc<Unit>]) -> Vec<Failure> {
+    let (mut functions, mut declarations) = (HashMap::new(), HashMap::new());
+    for batch in second {
+        for function in batch.functions() {
+            functions.insert(function.id(), function.item());
+        }
+        for declaration in batch.declarations() {
+            declarations.insert(declaration.id(), declaration.item());
+        }
+    }
+
+    let mut changed = Vec::new();
+    for batch in first {
+        for old in batch.functions() {
+            if !functions
+                .get(&old.id())
+                .is_some_and(|new| new.is_same(old.item()))
+            {
+                changed.push(Failure::at_item(old.id(), Error::ChangedByTests(old.name().clone())));
+            }
+        }
+        for old in batch.declarations() {
+            if !declarations
+                .get(&old.id())
+                .is_some_and(|new| new.is_same(old.item()))
+            {
+                changed.push(Failure::at_item(old.id(), Error::ChangedByTests(old.name().clone())));
+            }
+        }
+    }
+    changed
+}
+
+/// It gives `None` if an item can't be read, so that no test is skipped in silence.
+fn find_tests(session: &Session) -> Option<Vec<Test>> {
+    let mut tests = Vec::new();
+    for module in session.modules() {
+        add_tests(session, module.id(), &mut tests)?;
+    }
+    for expansion in session.expansions() {
+        add_tests(session, expansion.id, &mut tests)?;
+    }
+    Some(tests)
+}
+
+fn add_tests(session: &Session, file: ItemId, tests: &mut Vec<Test>) -> Option<()> {
+    for &(id, _) in &session.items_in(file) {
+        if let Some(expected) = resolve::test_expectation(session.written(id)?.1).ok()? {
+            let item = session.items().find(id)?;
+            tests.push(Test {
+                id,
+                name: Name::new(item.path().as_str()),
+                expected,
+            });
+        }
+    }
+    Some(())
+}

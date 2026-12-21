@@ -1,0 +1,295 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Actions on what lies aside: the slots, and a spare region.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Processor use Processor, atomic, updates
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, CanAct, IsLocked, Permits, after_action, assigned, locks, patched, seen_by, written_by
+from RattleThreads.Build use Build, Region, kept_at, slot_at, slot_value
+from RattleThreads.Proofs.Foresight use Retags, Tags, keeps_tags
+from RattleThreads.Proofs.Landing.Laws use calm_sees_flat, lands_acted
+from RattleThreads.Proofs.Landing.Ledger use IsCalm
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Actions use action_keeps_bytes, buffered_after, patched_cases
+from RattleThreads.Proofs.Sharing.Aside use Aside, IsKept, same_value
+from RattleThreads.Proofs.Sharing.Blocks use block_at
+from RattleThreads.Proofs.Sharing.Invariant use Core, Global, ledger_of
+from RattleThreads.Proofs.Sharing.Space use
+    byte_is_not_aside, is_aside, is_unseen, slots, spare_of, stack_owner
+from RattleThreads.Proofs.Sharing.Sync use assigned_cases, assigned_elsewhere, assigned_here
+from RattleThreads.Proofs.SharingLaws use cache_of
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (build : Build processor) where
+  abbrev pub MayPut : Global processor → ThreadId → Action → (address : ℕ) → Type 0
+  MayPut g id action address =
+      ((g.chart.owner address ≡ slots) × IsLocked action)
+      ⊎ ((g.chart.owner address ≡ spare_of id)
+          × (region : Region) × (g.chart.regions id ≡ some region))
+
+  abbrev pub put :
+      Global processor
+      → ThreadId
+      → Action
+      → Tags
+      → (spares : ThreadId → Option Reserve) (givers : ℕ → Option ThreadId) (kept : ℕ → Bool)
+      → Global processor
+  put g id action tags spares givers kept = record g {
+    real = after_action g.real id action;
+    tags = tags;
+    flat = patched (written_by action) g.flat;
+    chart.spares = spares;
+    chart.kept = givers;
+    kept = kept;
+  }
+
+  mod _ (g : Global processor) (core : Core build g) (id : ThreadId) where
+    aside_is_calm : (address : ℕ)
+        → (g.chart.owner address ≡ slots) ⊎ (g.chart.owner address ≡ spare_of id)
+        → IsCalm g.real id address
+    aside_is_calm address owned other waiting = elim (core.buffered other address waiting) [
+      | inl (block, has, _) ↦
+          absurd (byte_is_not_aside core.space block address has (grind_qf only owned))
+      | inr (region, has_region, inl on_stack) ↦
+          grind_qf only (owned, stack_owner core.space other region address has_region on_stack)
+      | inr (_, _, inr theirs) ↦ grind_qf only (owned, theirs)
+    ]
+
+    pub in_slot : (index address : ℕ)
+        → index < 2
+        → in_range (slot_at build index) address ≡ true
+        → g.chart.owner address ≡ slots
+    in_slot _ address below inside =
+        core.space.regions.has_slots address (grind_qf only (below, inside))
+
+    pub sees_value : (index : ℕ)
+        → index < 2
+        → (action : Action)
+        → (slot_value build index (seen_by g.real id) ≡ slot_value build index g.flat)
+          × (slot_value build index (patched (written_by action) (seen_by g.real id))
+              ≡ slot_value build index (patched (written_by action) g.flat))
+    sees_value index below action =
+        let same : (address : ℕ)
+            → in_range (slot_at build index) address ≡ true
+            → seen_by g.real id address ≡ g.flat address =
+          λ address inside.
+            calm_sees_flat g.real g.tags (ledger_of build g) core.landing id address
+              (aside_is_calm address (inl (in_slot index address below inside))) in
+        (same_value build index _ _ same,
+          same_value build index _ _ λ address inside.
+            ap (λ n. patched (written_by action) (λ _. n) address) (same address inside))
+
+    mod _ (action : Action)
+        (allowed : (address : ℕ)
+          → is_some (written_by action address) ≡ true
+          → MayPut g id action address) where
+      pub puts_aside : (address : ℕ)
+          → ¬ (is_aside (g.chart.owner address) ≡ true)
+          → patched (written_by action) g.flat address ≡ g.flat address
+      puts_aside address seen = elim (patched_cases (written_by action) address) [
+        | inr (_, same) ↦ same g.flat
+        | inl (_, found, _) ↦ absurd (seen (elim (allowed address (ap is_some found)) [
+          | inl (owned, _) ↦ ap is_aside owned
+          | inr (owned, _, _) ↦ ap is_aside owned
+        ]))
+      ]
+
+      pub puts_unseen : (address : ℕ)
+          → is_unseen (g.chart.owner address) ≡ false
+          → patched (written_by action) g.flat address ≡ g.flat address
+      puts_unseen address seen = puts_aside address λ aside. grind_qf only (seen, aside)
+
+      pub core_put :
+          (tags : Tags) (spares : ThreadId → Option Reserve) (givers : ℕ → Option ThreadId)
+          (kept : ℕ → Bool) (stamp : ℕ)
+          → CanAct g.real id action
+          → Retags g.tags id stamp
+              (length (g.real.buffers id))
+              (length ((after_action g.real id action).buffers id))
+              tags
+          → ((other : ThreadId) (spare : Reserve)
+              → spares other ≡ some spare
+              → (old : Reserve) × (g.chart.spares other ≡ some old) × (old.pages ≡ spare.pages))
+          → let after = put g id action tags spares givers kept in
+            Aside build after.chart after.count after.kept after.flat → Core build after
+      core_put tags spares givers kept stamp can retags same_pages aside = record {
+        space = record {
+          laid_out = core.space.laid_out;
+          regions = record {
+            has_region = core.space.regions.has_region;
+            has_spare = λ other spare found.
+                let (old, had, same) = same_pages other spare found in
+                rw (sym same) (core.space.regions.has_spare other old had);
+            backed = core.space.regions.backed;
+            in_user_space = core.space.regions.in_user_space;
+            has_image = core.space.regions.has_image;
+            has_slots = core.space.regions.has_slots;
+          };
+          sane = core.space.sane;
+          lies = core.space.lies;
+          keeps_page = core.space.keeps_page;
+          disjoint = core.space.disjoint;
+        };
+        landing =
+            lands_acted g.real g.tags (ledger_of build g) core.landing id action stamp tags can
+              retags
+              λ address is_written.
+                let owned : (g.chart.owner address ≡ slots)
+                    ⊎ (g.chart.owner address ≡ spare_of id) =
+                  elim (allowed address is_written) [ inl it ↦ inl it.0 | inr it ↦ inr it.0 ] in
+                (aside_is_calm address owned,
+                  λ block has.
+                    absurd (byte_is_not_aside core.space block address has (grind_qf only owned)));
+        encodes = λ block address has. elim (core.encodes block address has) [
+          | inl dirty ↦ inl dirty
+          | inr clean ↦ inr (
+              subst
+                (Encodes ((cache_of build).Describes g.tables) g.memory
+                  ((block_at g.memory block).contents address))
+                (sym (puts_aside address (byte_is_not_aside core.space block address has))) clean)
+        ];
+        has_bytes = λ address. elim (patched_cases (written_by action) address) [
+          | inl (n, found, is_n) ↦ omega (is_n g.flat, can.writes_bytes address n found)
+          | inr (_, same) ↦ omega (same g.flat, core.has_bytes address)
+        ];
+        has_image = λ address n found.
+            puts_aside address
+              (λ aside. grind_qf only (aside, core.space.regions.has_image address (rw found)))
+            ∙ core.has_image address n found;
+        has_cache = λ address cached.
+            puts_aside address (λ aside.
+              grind_qf only (aside, core.space.regions.has_image address (grind_qf only cached)))
+            ∙ core.has_cache address cached;
+        aside = aside;
+        buffered = λ other address waiting.
+            elim (buffered_after g.real id action other address waiting) [
+              | inl old ↦ core.buffered other address old
+              | inr (same, is_written, unlocked) ↦ elim (allowed address is_written) [
+                | inl (_, locked) ↦ absurd (unlocked locked)
+                | inr (owned, region, has_region) ↦ inr (region,
+                    ap g.chart.regions same ∙ has_region, inr (owned ∙ ap spare_of (sym same)))
+              ]
+            ];
+        real_bytes = action_keeps_bytes g.real id action can core.real_bytes;
+        held_writable = core.held_writable;
+        unborn = core.unborn;
+      }
+
+    -- ## A locked action on a slot
+
+    mod _ (index : ℕ) (below : index < 2) (action : Action)
+        (permits : Permits (atomic (updates (slot_at build index))) action)
+        (can : CanAct g.real id action) where
+      locks_slot : (it : Action)
+          → Permits (atomic (updates (slot_at build index))) it
+          → IsLocked it
+            × ((after_action g.real id it).buffers ≡ g.real.buffers)
+            × ((address : ℕ)
+                → is_some (written_by it address) ≡ true
+                → in_range (slot_at build index) address ≡ true)
+      locks_slot (locks _ _) covers = (tt, refl, λ address found. sym (covers.1 address) ∙ found)
+      locks_slot _ never = absurd never
+
+      pub is_drained : g.real.buffers id ≡ []
+      is_drained = can.is_drained (locks_slot action permits).0
+
+      pub may_lock :
+          (address : ℕ) → is_some (written_by action address) ≡ true → MayPut g id action address
+      may_lock address is_written =
+          let it = locks_slot action permits in
+          inl (in_slot index address below (it.2 address is_written), it.0)
+
+      -- The slot now names this thread's region, or none.
+      pub core_locked : (giver : Option ThreadId) (is_full : Bool)
+          → let after =
+              put g id action g.tags g.chart.spares
+                (assigned g.chart.kept index giver)
+                (assigned g.kept index is_full) in
+            (giver ≡ none → (slot_value build index after.flat ≡ 0) × (is_full ≡ false))
+            → ((it : ThreadId)
+                → giver ≡ some it
+                → IsKept build after.chart after.count after.kept after.flat index it
+                  × ((other : ℕ) → g.chart.kept other ≡ some it → other ≡ index))
+            → Core build after
+      core_locked giver is_full if_empty if_full =
+          let flat = patched (written_by action) g.flat in
+          let givers = assigned g.chart.kept index giver in
+          let kept = assigned g.kept index is_full in
+          let elsewhere : (other : ℕ)
+              → ¬ (other ≡ index)
+              → slot_value build other flat ≡ slot_value build other g.flat =
+            λ other differs. same_value build other flat g.flat λ address inside.
+              elim (patched_cases (written_by action) address) [
+                | inr (_, same) ↦ same g.flat
+                | inl (_, found, _) ↦ absurd (differs (
+                      grind_qf only
+                        (inside, (locks_slot action permits).2 address (ap is_some found))))
+              ] in
+          core_put action may_lock g.tags g.chart.spares givers kept 0 can
+            (keeps_tags (ap (λ (it : ThreadId → _). length (it id)) (locks_slot action permits).1))
+            (λ _ spare found. (spare, found, refl))
+            (record {
+              zeros = λ other spare address found inside clean.
+                  elim (patched_cases (written_by action) address) [
+                    | inr (_, same) ↦
+                        same g.flat ∙ core.aside.zeros other spare address found inside clean
+                    | inl (_, wrote, _) ↦ absurd (
+                        grind_qf only
+                          ((core.space.regions.has_spare other spare found).1 address inside,
+                            in_slot index address below
+                              ((locks_slot action permits).2 address (ap is_some wrote))))
+                  ];
+              empty = λ other small is_empty. elim (assigned_cases g.chart.kept index giver other) [
+                | inl (same, is_new) ↦
+                    let it = if_empty (sym is_new ∙ is_empty) in
+                    (ap (λ at. slot_value build at flat) same ∙ it.0,
+                      ap kept same ∙ assigned_here g.kept index is_full ∙ it.1)
+                | inr (differs, same) ↦
+                    let old = core.aside.empty other small (sym same ∙ is_empty) in
+                    (elsewhere other differs ∙ old.0,
+                      assigned_elsewhere g.kept index is_full other differs ∙ old.1)
+              ];
+              full = λ other it found. elim (assigned_cases g.chart.kept index giver other) [
+                | inl (same, is_new) ↦
+                    subst
+                      (λ at.
+                        IsKept build (record g.chart { kept = givers }) g.count kept flat at it)
+                      (sym same) (if_full it (sym is_new ∙ found)).0
+                | inr (differs, same) ↦
+                    let old = core.aside.full other it (sym same ∙ found) in
+                    record {
+                      is_slot = old.is_slot;
+                      spare = old.spare;
+                      has_ended = old.has_ended;
+                      had_started = old.had_started;
+                      has_spare = old.has_spare;
+                      is_named = old.is_named ∙ ap (kept_at build) (sym (elsewhere other differs));
+                      is_full = assigned_elsewhere g.kept index is_full other differs ∙ old.is_full;
+                    }
+              ];
+              once = λ one other it first second.
+                  elim (assigned_cases g.chart.kept index giver one) [
+                    | inl (same, is_new) ↦ elim (assigned_cases g.chart.kept index giver other) [
+                      | inl (also, _) ↦ same ∙ sym also
+                      | inr (_, old) ↦
+                          same ∙ sym ((if_full it (sym is_new ∙ first)).1 other (sym old ∙ second))
+                    ]
+                    | inr (_, old) ↦ elim (assigned_cases g.chart.kept index giver other) [
+                      | inl (also, is_new) ↦
+                          (if_full it (sym is_new ∙ second)).1 one (sym old ∙ first) ∙ sym also
+                      | inr (_, also) ↦
+                          core.aside.once one other it (sym old ∙ first) (sym also ∙ second)
+                    ]
+                  ];
+            })

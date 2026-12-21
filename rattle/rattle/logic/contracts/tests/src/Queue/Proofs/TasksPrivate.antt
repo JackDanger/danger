@@ -1,0 +1,247 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The private part of the crate `tasks`: its helpers, its other types, and what a queue owns.
+mod TasksPrivate {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from RattleContracts.Crate {𝓁} use Exports, no_exports
+from RattleContracts.Opaque {𝓁} use with_private
+from RattleContracts.Proofs.Spec {0, 𝓁} use with_specs
+from RattleContracts.Witness {𝓁} use drop_contract, drops, plainly
+from RattleContractsTests.Memory.Heap.Interface {𝓁} use Box
+from RattleContractsTests.Queue.CoreInterface {𝓁} use absent, function_at, maybe_of, present
+from RattleContractsTests.Queue.Mir.Ids use
+    drop_for_node_id, drop_for_queue_id, drop_for_work_id, fn_for_work_id, node_drop_id, node_type,
+    queue_drop_id, queue_pop_id, queue_type, work_call_id, work_type
+from RattleContractsTests.Queue.Mir.Tasks use
+    drop_for_node, drop_for_queue, drop_for_work, fn_for_work, node_definition, queue_definition,
+    work_definition
+from RattleContractsTests.Queue.Schedule {𝓁} use Plan, fschedule, shift_of, spare
+from RattleContractsTests.Queue.TasksInterface {𝓁} use queue_concrete, runs, tasks_exports
+from RattleContractsTests.Threads.Sync.JoinInterface {𝓁} use Side, side_contract
+from RattleContractsTests.Threads.Sync.LockInterface {𝓁} use Mutex
+from RattleContractsTests.Types.Objects.DynBoxInterface {𝓁} use
+    SendBox, dyn_box, fopen_box, hidden_model, hidden_type, hidden_witness
+from RattleContractsTests.Types.Objects.GlueInterface {𝓁} use Optional
+from RattleLanguage.Types use Concrete, Declarations, instance_of, next_arg, no_args, witness_of
+from RattleLanguage.Value use Callee, Pointer, Value, ptr, unit
+from RattleOwnership.Atom {𝓁} use is_atom_alive
+from RattleOwnership.Builtin {𝓁} use datum_model, freadable
+from RattleOwnership.Formula {𝓁} use
+    Definition, Formula, Row, falive, fas_free, fatom, feither, fincluded, fowed, fown, fshared,
+    fsome_name, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms {𝓁} use fbound
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Marking {𝓁} use sendable
+from RattleOwnership.Model use Model, left_of, nil, number, number_of, pair, right_of
+from RattleOwnership.Name {𝓁} use
+    Name, a_model, a_token, arg_0, arg_1, args, concrete_of, datum, datum_of, fixed, item, region,
+    region_of, unmarked
+from RattleOwnership.References use reference
+from RattleOwnership.Setting {𝓁} use the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Meaning {𝓁} use no_type
+from RattleOwnership.Tokens use Token, entire
+from RattleOwnership.Values use IsPlace, field_pointer, unit_type
+from RattleSpecs.Bounds {𝓁} use provided
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Exports.OneTriple {𝓁} use one_triple_each
+from RattleSpecs.Forms.Header {0, 𝓁} use Header, a_triple, header
+from RattleSpecs.Forms.Picking {0, 𝓁} use row_of
+from RattleSpecs.Spec {𝓁} use partially
+from RattleSpecs.Witness {𝓁} use HasPart
+from RattleTriples.Fold use partial_fold
+from RattleTypes.Builtin {𝓁} use Data, alias_of
+from std.Bool use Bool
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use ◌≡◌
+
+abbrev pub node_of : Concrete → Concrete
+node_of c = instance_of node_type (next_arg c no_args)
+
+abbrev pub work_concrete : Concrete
+work_concrete = instance_of work_type no_args
+
+abbrev pub ListNode : Name → Name
+ListNode T = item (node_of (concrete_of T)) 714 T
+
+abbrev pub ListOf : Name → Name
+ListOf T = Optional (Box (ListNode T))
+
+abbrev pub node_fields : Name → Name
+node_fields T = Data (node_of (concrete_of T)) [ [ T, ListOf T ] ]
+
+-- What the queue knows of a boxed task.
+abbrev pub Debtor : Lifetime → Token → Name
+Debtor κ σ = item unit_type 702 (fixed (args (region κ) (datum (a_token σ))))
+
+abbrev pub Queued : Lifetime → Plan → Name
+Queued κ plan = SendBox (Debtor κ plan.token) κ plainly
+
+abbrev pub OnSchedule : Plan → Name
+OnSchedule plan = item unit_type 703 (
+    fixed (
+      args (datum (a_token plan.token))
+        (datum (a_model (pair (number plan.shifts.0) (number plan.shifts.1))))))
+
+abbrev pub QueueLock : Lifetime → Plan → Name
+QueueLock κ plan = Mutex (OnSchedule plan) (ListOf (Queued κ plan))
+
+-- A queue as `run` owns it.
+abbrev pub QueueFields : Lifetime → Plan → Name
+QueueFields κ plan = Data queue_concrete [ [ QueueLock κ plan ] ]
+
+abbrev pub token_named : Name → Token
+token_named a = elim (datum_of a) [
+  | a_token σ ↦ σ
+  | _ ↦ record { lifetime = []; portions = λ _. entire }
+]
+
+abbrev pub schedule_meaning : Name → Definition
+schedule_meaning a =
+    let shifts = datum_model (arg_1 (unmarked a)) in
+    let plan : Plan = record {
+      token = token_named (arg_0 (unmarked a));
+      shifts = (number_of (left_of shifts), number_of (right_of shifts));
+    } in
+    record no_type { owned = λ list _. fschedule plan list }
+
+abbrev pub fon_shift : Plan → Bool → Formula
+fon_shift plan worker = fatom (is_atom_alive (shift_of plan worker) entire)
+
+-- One run of a queue, which is shared for ν.
+pub record Session (κ : Lifetime) : Type 0 where
+  pub plan : Plan
+  pub shared_for : Lifetime
+  pub queue : Pointer
+  pub plan_lasts : plan.token.lifetime ⊑ κ
+  pub lasts : shared_for ⊑ κ
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub fdebtor :
+      Lifetime → Token → (witness : Concrete) → Name → Model → (position : ℕ) → Formula
+  fdebtor κ σ w F x n =
+      fsome_name (λ _. ℕ)
+        λ z.
+          fbound (runs κ w F x z.0)
+          ⋆ fas_free sendable z.0 (fowed z.1 κ (fown z.0 nil unit) (spare σ (suc n)))
+
+  abbrev pub debtor_meaning : Name → Definition
+  debtor_meaning a =
+      let own_args = unmarked (arg_0 a) in
+      record no_type {
+        owned = λ m _.
+            fdebtor (region_of (arg_0 own_args)) (token_named (arg_1 own_args)) (hidden_witness a)
+              (hidden_type a) (hidden_model a) (number_of m);
+      }
+
+  abbrev pub fqueue_lock : (κ : Lifetime) → Plan → (β : Lifetime) → Pointer → Formula
+  fqueue_lock κ plan β p =
+      fgiven (IsPlace queue_concrete p)
+        (fshared (QueueLock κ plan) β nil (field_pointer queue_concrete 0 0 p))
+
+  abbrev pub fopen_queue : (κ β : Lifetime) → Pointer → Formula
+  fopen_queue κ β p =
+      fsome ((plan : Plan) × Bool × plan.token.lifetime ⊑ κ)
+        λ z. fincluded β [ shift_of z.0 z.1 ] ⋆ fqueue_lock κ z.0 β p
+
+  -- No other crate owns a queue, and a `&` to one lasts no longer than some worker's shift.
+  abbrev pub queue_meaning : Name → Definition
+  queue_meaning a = record no_type { lent = λ β _. fopen_queue (region_of (unmarked a)) β }
+
+  -- The name is of the task's type and its promise.
+  pub record Popped (v : Value) (names : Name) : Type 0 where
+    pub task : Value
+    pub witness : Concrete
+    pub model : Model
+    pub age : ℕ
+    pub is_some : present dyn_box task ≡ v
+    pub has_type : HasPart witness 0 (concrete_of (arg_0 names))
+
+  -- The worker offers a token to pledge. It either retires, or gets a task and its debt. The queue and
+  -- the task are both unpacked, so the clauses own them and the signature doesn't.
+  abbrev pub pop_header : Lifetime → Header
+  pop_header κ =
+      header
+        (record {
+          bounds = [];
+          permissions = none;
+          parameters = [ reference ];
+          result = maybe_of dyn_box;
+          In = Session κ;
+          Out = Value;
+          arguments = λ s. [ ptr s.queue ];
+          during = λ s. s.shared_for;
+          entry = λ _. ftrue;
+          exit = λ _ v result. ftruth (v ≡ result);
+        })
+        [ a_triple (Bool × (σ : Token) × σ.lifetime ⊑ κ) (λ _ _. partially)
+            (λ s g. fqueue_lock κ s.plan s.shared_for s.queue ⋆ fon_shift s.plan g.0 ⋆ falive g.1)
+            λ s g v. feither (fgiven (absent dyn_box ≡ v) (falive s.plan.token ⋆ falive g.1)) (
+              fsome_name (Popped v) λ z.
+                fbound (runs κ z.1.witness (arg_0 z.0) z.1.model (arg_1 z.0))
+                ⋆ fopen_box (arg_0 z.0) z.1.witness z.1.model z.1.task
+                ⋆ fowed z.1.age κ (fown (arg_1 z.0) nil unit) g.1
+                ⋆ fon_shift s.plan g.0) ]
+
+  abbrev pub worker_side : (κ : Lifetime) → Session κ → (work : Pointer) → Bool → Side
+  worker_side κ s work worker = record {
+    closure = work_concrete;
+    glue = witness_of drop_for_work_id no_args;
+    witness = witness_of fn_for_work_id no_args;
+    callee = function_at work_call_id [];
+    pointer = work;
+    Suits = λ _. Unit {0};
+    pre =
+        freadable reference s.shared_for (field_pointer work_concrete 0 0 work) (ptr s.queue)
+        ⋆ fqueue_lock κ s.plan s.shared_for s.queue
+        ⋆ fon_shift s.plan worker;
+    post = falive s.plan.token;
+  }
+
+  pub data HelperSpecs : Callee → Header → Type (𝓁 + 1) where
+    pop_spec : (κ : Lifetime) → HelperSpecs (function_at queue_pop_id []) (pop_header κ)
+
+  pub data TasksMethods : Callee → Row → Type (𝓁 + 1) where
+    work_declared : (κ : Lifetime) (s : Session κ) (work : Pointer) (worker : Bool)
+        → TasksMethods
+            (function_at work_call_id [])
+            (row_of (side_contract s.shared_for partial_fold (worker_side κ s work worker)))
+    node_drop_declared : (T : Name) (glue : Concrete) (β : Lifetime)
+        → TasksMethods
+            (function_at node_drop_id [ concrete_of T, glue ])
+            (provided [ drops glue T β plainly ] (row_of (drop_contract (ListNode T) β plainly)))
+    queue_drop_declared : (κ : Lifetime) (plan : Plan)
+        → TasksMethods
+            (function_at queue_drop_id [])
+            (row_of (drop_contract (QueueFields κ plan) κ plainly))
+
+abbrev pub private_items : Exports
+private_items = record no_exports {
+  types = [
+    (node_type, node_definition),
+    (queue_type, queue_definition),
+    (work_type, work_definition),
+  ];
+  impls = [
+    (drop_for_node_id, drop_for_node),
+    (drop_for_queue_id, drop_for_queue),
+    (drop_for_work_id, drop_for_work),
+    (fn_for_work_id, fn_for_work),
+  ];
+  definitions = [
+    (713, queue_meaning),
+    (714, λ T. alias_of (node_fields T)),
+    (702, debtor_meaning),
+    (703, schedule_meaning),
+  ];
+}
+
+abbrev pub tasks_private : Exports
+tasks_private =
+    with_private (with_specs private_items λ D. HelperSpecs ⦃D = D⦄)
+      (record no_exports { specs = one_triple_each TasksMethods })
+
+abbrev pub own_tasks : Exports
+own_tasks = with_private tasks_exports tasks_private

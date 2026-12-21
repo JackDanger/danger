@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What pool::write builds, row by row: what a table adds to another, and how the lines added stand
+-- to the source's.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.check_reshape.specs.Paths use block_at, code_at, lines
+from Rattle.ids.types use Class, Run
+from Rattle.mid.specs.Edges use edge_at, edge_count
+from Rattle.mid.specs.Graph use Line, line_of
+from Rattle.mid.specs.Grown use Sized, block_row, fresh_row, push_row
+from Rattle.mid.specs.Shape use InstRuns, TermRuns, Within
+from Rattle.mid.specs.TheConstants use INSTS
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Pooled use Pools, Serves, load_of
+from native.List use get_elem?, get_or, take
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as Opt, none, some
+from std.Path use ◌≡◌
+
+-- each row's lists are rows of the table
+abbrev pub RowsRun : Func → Type 0
+RowsRun o = (i : ℕ) → i < o.ninsts → InstRuns o (get_or o.insts i Inst.Nop)
+
+-- what a table that is being built holds, if it has had room
+abbrev pub Open : Func → Func → Type 0
+Open f o = o.full ≡ false → (f.nregs ≤ o.nregs) × RowsRun o
+
+-- the tables of o start those of o', and each row of o' runs if each of o does
+pub record Grows (o o' : Func) : Type 0 where
+  pub full : o.full ≡ false
+  pub ninsts : o.ninsts ≤ o'.ninsts
+  pub insts : take o.ninsts o'.insts ≡ take o.ninsts o.insts
+  pub noperands : o.noperands ≤ o'.noperands
+  pub operands : take o.noperands o'.operands ≡ take o.noperands o.operands
+  pub nresults : o.nresults ≤ o'.nresults
+  pub results : take o.nresults o'.results ≡ take o.nresults o.results
+  pub ncases : o.ncases ≤ o'.ncases
+  pub cases : take o.ncases o'.cases ≡ take o.ncases o.cases
+  pub nregs : o.nregs ≤ o'.nregs
+  pub nblocks : o'.nblocks ≡ o.nblocks
+  pub area : o'.area ≡ o.area
+  pub params : o'.params ≡ o.params
+  pub runs : RowsRun o → RowsRun o'
+
+-- o' is o with these lines after its rows, and the same blocks
+pub record Adds (o o' : Func) (ys : List Line) : Type 0 where
+  pub grows : Grows o o'
+  pub blocks : o'.blocks ≡ o.blocks
+  pub lines : lines o' o.ninsts o'.ninsts ≡ ys
+
+-- lines of the source and of the target, which Pools takes up again where they end
+abbrev pub Leads : List ℕ → ℕ → Option Reg → Option Reg → List Line → List Line → Type 0
+Leads ns n a b xs ys =
+    (last : Option Reg) (xs₂ ys₂ : List Line)
+    → Pools ns n last b xs₂ ys₂
+    → Pools ns n last a (xs ++ xs₂) (ys ++ ys₂)
+
+-- the register, if there is one, is none of the source's
+abbrev pub High : Func → Opt Reg → Type 0
+High f Opt.none = Unit {0}
+High f (Opt.some r) = f.nregs ≤ r.id
+
+abbrev pub named : List (Opt Reg) → ℕ → Opt Reg
+named registers b = get_or registers b none
+
+-- the block ends with a new register, which those after it start with if they start with any
+abbrev pub HandsOn : Func → (enters leaves : List (Opt Reg)) → ℕ → Type 0
+HandsOn f enters leaves b =
+    High f (named leaves b)
+    × ((k : ℕ)
+        → k < edge_count (block_row f b).term
+        → Serves (named leaves b) (named enters (edge_at f (block_row f b).term k)))
+
+abbrev pub Agrees : Func → (enters leaves : List (Opt Reg)) → Type 0
+Agrees f enters leaves =
+    Serves none (named enters 0) × ((b : ℕ) → b < f.nblocks → HandsOn f enters leaves b)
+
+-- the row gives this register the number in row k
+abbrev pub Takes : List ℕ → Inst → ℕ → Opt Reg → Type 0
+Takes ns i k Opt.none = Unit {0}
+Takes ns i k (Opt.some d) =
+    (v : ℕ) × (i ≡ Inst.Move d (Operand.Imm v)) × (k < 8192) × (get_elem? ns k ≡ some v)
+
+-- the register that the lines added leave holding the image's start
+abbrev pub Imaged : (held last : Opt Reg) → Func → Func → Reg → Type 0
+Imaged Opt.none Opt.none o o' r =
+    (o.nregs ≤ r.id)
+    × (o' ≡ push_row (fresh_row o Class.Int) (Inst.Address r 0))
+    × (o.ninsts < INSTS)
+Imaged Opt.none (Opt.some l) o o' r =
+    (r ≡ l) × (o' ≡ push_row o (Inst.Address r 0)) × (o.ninsts < INSTS)
+Imaged (Opt.some i) last o o' r = (r ≡ i) × (o' ≡ o)
+
+-- the register that has to hold it at the end does, or a line is added that sets it
+abbrev pub Handed : (held last : Opt Reg) → Func → Func → Type 0
+Handed held last o o' =
+    (Serves held last × (o' ≡ o))
+    ⊎ ((r : Reg) × (last ≡ some r) × (o' ≡ push_row o (Inst.Address r 0)) × (o.ninsts < INSTS))
+
+abbrev pub Loaded : (held last : Opt Reg) → Reg → ℕ → Func → Func → Reg → Type 0
+Loaded held last d k o o' r =
+    (o₁ : Func) × Sized o₁
+    × Imaged held last o o₁ r
+    × (o' ≡ push_row o₁ (load_of r d k))
+    × (o₁.ninsts < INSTS)
+
+-- a row of the source as lines of the target
+pub record Wrote (ns : List ℕ) (f o o' : Func) (x : Inst) (held held' : Opt Reg) : Type 0 where
+  pub ys : List Line
+  pub adds : Adds o o' ys
+  pub leads : Leads ns f.nregs held held' [ line_of f x ] ys
+
+-- a block of the table, whose lines Pools relates to the source's and whose end is the source's
+pub record Done (ns : List ℕ) (f : Func) (first last : Opt Reg) (o : Func) (b : ℕ) : Type 0 where
+  pub ys : List Line
+  pub pools : Pools ns f.nregs last first (code_at f b).0 ys
+  pub code : code_at o b ≡ (ys, (code_at f b).1)
+  pub within : Within (block_at o b).insts o.ninsts
+  pub term : TermRuns o (block_at o b).term
+
+-- a block written
+pub record Closed (ns : List ℕ) (f : Func) (first last : Opt Reg) (o o' : Func) (b : ℕ)
+    : Type 0 where
+  pub grows : Grows o o'
+  pub done : Done ns f first last o' b
+  pub others : (x : ℕ) → ¬ (x ≡ b) → block_at o' x ≡ block_at o x
+
+-- the rows of a block up to nth are written
+abbrev pub Partly : List ℕ → Func → Func → Func → Run → ℕ → (first held : Opt Reg) → Type 0
+Partly ns f o₁ o run nth first held =
+    (ys : List Line) × Adds o₁ o ys
+    × Leads ns f.nregs first held (lines f run.first (run.first + nth)) ys
+
+-- all of them are, and `last` holds the image's start if it has to
+abbrev pub Whole : List ℕ → Func → Func → Func → Run → (first last : Opt Reg) → Type 0
+Whole ns f o₁ o run first last =
+    (ys : List Line) × Adds o₁ o ys
+    × Pools ns f.nregs last first (lines f run.first (run.first + run.len)) ys
+
+-- the blocks below k are written
+abbrev pub Filled : List ℕ → Func → (enters leaves : List (Opt Reg)) → Func → Func → ℕ → Type 0
+Filled ns f enters leaves o₀ o k =
+    Grows o₀ o × ((x : ℕ) → x < k → Done ns f (named enters x) (named leaves x) o x)

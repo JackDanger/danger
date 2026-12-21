@@ -1,0 +1,381 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Computing addresses again keeps what a function does.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code, End, Graph, Line, call, jump, plain, return
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, address, assign, effect, havoc, meaning, nothing, operand, set, write
+from Rattle.mid.types use Addr, Inst, Operand
+from Rattle.o3_passes.specs.Internal.Addresses use
+    IsUnplanned, IsUnread, OfParts, Passes, Plan, Recomputed, Recomputes, Respects, SetsPlanned,
+    all_set, as_it_is, calls, computed, computing, ends, first_set, no_more, sets, skips, stays
+from Rattle.simplify_theory.specs.Blocks use Assert, From, Leaves, next, regs_after
+from Rattle.simplify_theory.specs.Carried use Low, Reads
+from Rattle.simplify_theory.specs.Joined use Agree
+from Rattle.simplify_theory.specs.Lemmas.Blocks use
+    Simulates-refines, end_returns, go_both, source_does, source_goes, step_both, step_call,
+    step_right
+from Rattle.simplify_theory.specs.Lemmas.Joined use Agree-after, Agree-assign, same_Reads
+from Rattle.simplify_theory.specs.Lemmas.Uses use
+    changed, effect_writes, same_address, same_effect, same_next, same_operand, same_words
+from Rattle.simplify_theory.specs.Match use now
+from Rattle.simplify_theory.specs.Uses use All, OfReg, end_inputs, inputs
+from Rattle.wide_run.specs.Run use Junk, Mem, ◌⊑◌
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from native.Decide use ℕ_discrete as dec_eq
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Addresses
+
+computes : (area : ℕ) (registers : Regs) (m : Mem) (register : ℕ) (at : Addr)
+    → effect area registers m (computing register at)
+      ≡ some (set register (address area registers at))
+unfolding effect
+computes _ _ _ _ _ = refl
+
+address_is_word : (area : ℕ) (registers : Regs) (at : Addr)
+    → address area registers at % 2 ^ 64 ≡ address area registers at
+unfolding address
+address_is_word _ _ _ = omega
+
+of_fewer : {P Q : ℕ → Type 0} (it : Operand) → ((r : ℕ) → P r → Q r) → OfReg P it → OfReg Q it
+of_fewer (Operand.Reg r) weaker holds = weaker r.id holds
+of_fewer (Operand.Imm _) _ _ = tt
+
+-- An address is the same where the registers that it reads are.
+same_at : (area : ℕ) (one other : Regs) (at : Addr) {P : ℕ → Type 0}
+    → OfParts P at
+    → ((r : ℕ) → P r → one r ≡ other r)
+    → address area one at ≡ address area other at
+same_at area one other at parts same =
+    same_address area one other at (same_operand area one other _ (of_fewer _ same parts.0))
+      (same_operand area one other _ (of_fewer _ same parts.1.0))
+
+-- ## Registers
+
+assign_at : (one other : Regs) (registers words : List ℕ) (r : ℕ)
+    → one r ≡ other r
+    → assign one registers words r ≡ assign other registers words r
+unfolding update
+assign_at _ _ [] _ _ same = same
+assign_at one other (first ∷ rest) [] r same =
+    assign_at (update one first 0) (update other first 0) rest [] r (rw same)
+assign_at one other (first ∷ rest) (word ∷ words) r same =
+    assign_at (update one first word) (update other first word) rest words r (rw same)
+
+mod _ (plan : Plan) (area : ℕ) where
+  -- Each planned register of the source holds its address.
+  abbrev HasAddresses : Regs → Type 0
+  HasAddresses registers =
+      (r : ℕ) (at : Addr) → plan r ≡ some at → registers r ≡ address area registers at
+
+  still_at : (registers : Regs) (to word : ℕ)
+      → IsUnread plan to
+      → (r : ℕ) (at : Addr) → plan r ≡ some at
+      → address area registers at ≡ address area (update registers to word) at
+  still_at registers to word unread r at planned =
+      same_at area _ _ at (unread r at planned)
+        λ read differs. sym (update_other registers to word read differs)
+
+  after_update : (registers : Regs) (to word : ℕ)
+      → IsUnplanned plan to × IsUnread plan to
+      → HasAddresses registers
+      → HasAddresses (update registers to word)
+  after_update registers to word (unplanned, unread) has r at planned =
+      update_other registers to word r (λ same. cc only (unplanned, rw same at planned))
+      ∙ has r at planned
+      ∙ still_at registers to word unread r at planned
+
+  after_assign : (registers : Regs) (results words : List ℕ)
+      → All (λ r. IsUnplanned plan r × IsUnread plan r) results
+      → HasAddresses registers
+      → HasAddresses (assign registers results words)
+  after_assign _ [] _ _ has = has
+  after_assign registers (first ∷ rest) [] apart has =
+      after_assign (update registers first 0) rest [] apart.1
+        (after_update registers first 0 apart.0 has)
+  after_assign registers (first ∷ rest) (word ∷ words) apart has =
+      after_assign (update registers first word) rest words apart.1
+        (after_update registers first word apart.0 has)
+
+  -- A planned register is none of those that are assigned.
+  assign_past : (registers : Regs) (results words : List ℕ) (r : ℕ) (at : Addr)
+      → All (IsUnplanned plan) results
+      → plan r ≡ some at
+      → assign registers results words r ≡ registers r
+  assign_past _ [] _ _ _ _ _ = refl
+  assign_past registers (first ∷ rest) [] r at unplanned planned =
+      assign_past (update registers first 0) rest [] r at unplanned.1 planned
+      ∙ update_other registers first 0 r λ same. cc only (unplanned.0, rw same at planned)
+  assign_past registers (first ∷ rest) (word ∷ words) r at unplanned planned =
+      assign_past (update registers first word) rest words r at unplanned.1 planned
+      ∙ update_other registers first word r λ same. cc only (unplanned.0, rw same at planned)
+
+  after_computing : (registers : Regs) (to : ℕ) (at : Addr)
+      → plan to ≡ some at
+      → IsUnread plan to
+      → HasAddresses registers
+      → HasAddresses (update registers to (address area registers at))
+  after_computing registers to at own unread has r other planned =
+      let word = address area registers at in
+      let now_holds : update registers to word r ≡ address area registers other =
+        elim (dec_eq r to) [
+          | yes same ↦
+              let alike : at ≡ other = some-injective _ _ (sym own ∙ rw same at planned) in
+              rw (same, ← alike) (update_same registers to word)
+          | no differs ↦ update_other registers to word r differs ∙ has r other planned
+        ] in
+      now_holds ∙ still_at registers to word unread r other planned
+
+  after_writing : (registers : Regs) (m : Mem) (it : Inst) (to word : ℕ) (done : Effect)
+      → Respects plan (plain it)
+      → effect area registers m it ≡ some done
+      → changed done ≡ some to
+      → ((other : ℕ) → done ≡ set to other → word ≡ other)
+      → HasAddresses registers
+      → HasAddresses (update registers to word)
+  after_writing registers m it to word done respects did writes is_set has = by_plan _ refl
+    where
+      own : IsUnread plan to × ((at : Addr) → plan to ≡ some at → it ≡ computing to at)
+      own = respects to (sym (effect_writes area registers m it done did) ∙ writes)
+
+      by_plan : (found : Option Addr) → plan to ≡ found → HasAddresses (update registers to word)
+      by_plan none unplanned = after_update registers to word (unplanned, own.0) has
+      by_plan (some at) planned =
+          let same =
+            sym did
+            ∙ ap (effect area registers m) (own.1 at planned)
+            ∙ computes area registers m to at in
+          rw (is_set _ (some-injective _ _ same))
+            (after_computing registers to at planned own.0 has)
+
+  after_line : (registers : Regs) (m : Mem) (it : Inst) (junk : ℕ) (done : Effect)
+      → Respects plan (plain it)
+      → effect area registers m it ≡ some done
+      → HasAddresses registers
+      → HasAddresses (regs_after registers junk done)
+  after_line _ _ _ _ nothing _ _ has = has
+  after_line _ _ _ _ (write _) _ _ has = has
+  after_line registers m it _ (set to word) respects did has =
+      after_writing registers m it to word _ respects did refl (λ _ same. cc only same) has
+  after_line registers m it _ (havoc to) respects did has =
+      after_writing registers m it to _ _ respects did refl (λ _ never. absurd (cc only never)) has
+
+-- ## The simulation
+
+mod _ (old new : Graph) (given : Recomputed old new) where
+  abbrev plan : Plan
+  plan = given.plan
+
+  abbrev count : ℕ
+  count = given.count
+
+  -- The target hasn't yet set the planned registers from `first` on.
+  abbrev AgreeBefore : (first : ℕ) → Regs → Regs → Type 0
+  AgreeBefore first source target =
+      (r : ℕ) → r < count → IsUnplanned plan r ⊎ (r < first) → source r ≡ target r
+
+  abbrev At : ℕ → ℕ → Assert
+  At block other area source target _ =
+      (other ≡ block)
+      × HasAddresses plan area source
+      × AgreeBefore (first_set plan count block) source target
+
+  mod _ (area : ℕ) where
+    mod _ (source target : Regs) (m : Mem) (has : HasAddresses plan area source) where
+      jumps : (end : End)
+          → Leaves end
+          → next end source ≡ next end target
+          → ((block : ℕ)
+              → next end source ≡ some block
+              → AgreeBefore (first_set plan count block) source target)
+          → From old new At ([], end) ([], end) area source target m
+      jumps end leaves same agree =
+          source_goes old new At area source target m end _ leaves λ block code goes found.
+            let (_, changed_code, also_found, _) = given.blocks block code found in
+            go_both old new At area source target m end end block block code changed_code goes found
+              (sym same ∙ goes) also_found (refl, has, agree block goes)
+
+      finishes : (end : End)
+          → Reads count (end_inputs end)
+          → Agree count source target
+          → From old new At ([], end) ([], end) area source target m
+      finishes (return values) low agree =
+          end_returns old new At area source target m values values (
+            sym (
+              same_words area source target values
+                (same_Reads count area source target values agree low)))
+      finishes end low agree =
+          jumps end tt
+            (same_next area source target end
+              (same_Reads count area source target (end_inputs end) agree low))
+            λ _ _ r is_low _. agree r is_low
+
+    -- The target fills the new registers, and then has the same words to pass.
+    passes : (source : Regs) (m : Mem) (waiting rest : Code)
+        → HasAddresses plan area source
+        → {fresh : ℕ} {arguments passed : List Operand} {before : List Line}
+        → Passes plan fresh arguments before passed
+        → count ≤ fresh
+        → Reads count arguments
+        → (target : Regs) → Agree count source target
+        → ((later : Regs)
+            → Agree fresh target later
+            → map (operand later) passed ≡ map (operand source) arguments
+            → From old new At waiting rest area source later m)
+        → From old new At waiting (before ++ rest.0, rest.1) area source target m
+    passes _ _ _ _ _ no_more _ _ target _ then = then target (λ _ _. refl) refl
+    passes source m waiting rest has (as_it_is it more) is_new low target agree then =
+        passes source m waiting rest has more is_new low.1 target agree λ later kept same.
+          then later kept (
+            ap₂ ◌∷◌
+              (sym (
+                same_operand area source later it (
+                  elim it
+                      as (λ own. OfReg (λ r. r < count) own → OfReg (λ r. source r ≡ later r) own) [
+                        | Operand.Reg r ↦ λ is_low. agree r.id is_low ∙ kept r.id omega
+                        | Operand.Imm _ ↦ λ _. tt
+                      ]
+                    low.0)))
+              same)
+    passes source m waiting rest has (computed {lines} from to at planned is_fresh more) is_new low
+          target agree then =
+        let word = address area target at in
+        let holds : source from.id ≡ word =
+          has from.id at planned
+          ∙ same_at area source target at (given.read_are_unplanned from.id at planned)
+              λ r read. agree r read.0 in
+        let kept = λ (r : ℕ) (below : r < to.id).
+          sym (update_other target to.id word r (omega only below)) in
+        step_right old new At area source target m (computing to.id at) waiting
+          (lines ++ rest.0, rest.1) (set to.id word) (computes area target m to.id at) refl
+          λ _.
+            passes source m waiting rest has more omega low.1 (update target to.id word)
+              (λ r is_low. agree r is_low ∙ kept r omega)
+              λ later still same.
+                then later (λ r below. kept r omega ∙ still r omega)
+                  (ap₂ ◌∷◌ (sym (still to.id omega) ∙ update_same target to.id word ∙ sym holds)
+                    same)
+
+    runs : (end : End)
+        → Reads count (end_inputs end)
+        → {lines changed_lines : List Line} → Recomputes plan count lines changed_lines
+        → All (Low count) lines
+        → All (Respects plan) lines
+        → (source target : Regs) (m : Mem) → HasAddresses plan area source
+        → Agree count source target
+        → From old new At (lines, end) (changed_lines, end) area source target m
+    runs end low ends _ _ source target m has agree = finishes source target m has end low agree
+    runs end low (stays {old = xs} {new = ys} it more) are_low respect source target m has agree =
+        source_does old new At area source target m it (xs, end) _
+          λ done did.
+            step_both old new At area source target m it it (xs, end) (ys, end) done done did
+              (sym (
+                  same_effect area source target m it
+                    (same_Reads count area source target (inputs it) agree are_low.0.0))
+                ∙ did)
+              refl
+              λ junk. (junk,
+                runs end low more are_low.1 respect.1 _ _ _
+                  (after_line plan area source m it junk done respect.0 did has)
+                  (Agree-after count source target junk done agree))
+    runs end low (calls {old = xs} {new = ys} {passed} callee arguments results passing more)
+          are_low respect source target m has agree =
+        passes source m (call callee arguments results ∷ xs, end)
+          (call callee passed results ∷ ys, end) has passing omega are_low.0 target agree
+          λ later kept same.
+            step_call old new At area source later m callee arguments passed results results
+              (xs, end) (ys, end) same
+              λ words _ _ _ _.
+                runs end low more are_low.1 respect.1 _ _ _
+                  (after_assign plan area source results words respect.0 has)
+                  (Agree-assign count source later results words
+                    λ r is_low. agree r is_low ∙ kept r is_low)
+
+    opens : (source : Regs) (m : Mem) (waiting rest : Code)
+        → HasAddresses plan area source
+        → {first : ℕ} {opening : List Line} → SetsPlanned plan count first opening
+        → (target : Regs) → AgreeBefore first source target
+        → ((later : Regs)
+            → Agree count source later
+            → From old new At waiting rest area source later m)
+        → From old new At waiting (opening ++ rest.0, rest.1) area source target m
+    opens _ _ _ _ _ (all_set is_past) target agree then =
+        then target λ r is_low. agree r is_low (inr omega)
+    opens source m waiting rest has (skips unplanned more) target agree then =
+        opens source m waiting rest has more target
+          (λ r is_low may. agree r is_low (grind_qf only (may, unplanned))) then
+    opens source m waiting rest has (sets {first} {lines} at planned more) target agree then =
+        let word = address area target at in
+        let holds : source first ≡ word =
+          has first at planned
+          ∙ same_at area source target at (given.read_are_unplanned first at planned)
+              λ r read. agree r read.0 (inl read.1) in
+        step_right old new At area source target m (computing first at) waiting
+          (lines ++ rest.0, rest.1) (set first word) (computes area target m first at) refl
+          λ _.
+            opens source m waiting rest has more (update target first word)
+              (λ r is_low may. elim (dec_eq r first) [
+                | yes same ↦ rw same (holds ∙ sym (update_same target first word))
+                | no differs ↦
+                    agree r is_low (grind_qf only (may, differs))
+                    ∙ sym (update_other target first word r differs)
+              ])
+              then
+
+  -- The source's planned registers start with their addresses.
+  abbrev starting : (area : ℕ) → Regs → Option Addr → (otherwise : ℕ) → ℕ
+  starting area registers (some at) _ = address area registers at
+  starting _ _ none otherwise = otherwise
+
+  mod _ (base : ℕ) (words : List ℕ) (junk : Junk) where
+    abbrev passed : Junk → Regs
+    passed from = assign (λ r. from r % 2 ^ 64) old.params words
+
+    abbrev chosen : Junk
+    chosen r = starting base (passed junk) (plan r) (junk r)
+
+    chooses_no_other : (r : ℕ) → IsUnplanned plan r → passed chosen r ≡ passed junk r
+    chooses_no_other r unplanned =
+        assign_at _ (λ q. junk q % 2 ^ 64) old.params words r (rw unplanned)
+
+    starts_with_addresses : HasAddresses plan base (passed chosen)
+    starts_with_addresses r at planned =
+        let first : chosen r % 2 ^ 64 ≡ address base (passed junk) at =
+          rw planned (address_is_word base (passed junk) at) in
+        assign_past plan base _ old.params words r at given.parameters_are_unplanned planned
+        ∙ first
+        ∙ same_at base _ _ at (given.read_are_unplanned r at planned)
+            λ read holds. sym (chooses_no_other read holds.1)
+
+  pub recomputed_refines : meaning old ⊑ meaning new
+  recomputed_refines = Simulates-refines old new At record {
+    area = given.area;
+    entry = λ base words m junk _ _. now (chosen base words junk) (
+        jumps base _ _ m (starts_with_addresses base words junk) (jump 0) tt refl
+          λ block goes r _ may.
+            let is_entry : 0 ≡ block = cc only goes in
+            elim (rw (← is_entry) at may) [
+              | inl unplanned ↦
+                  chooses_no_other base words junk r unplanned
+                  ∙ ap (λ ps. assign (λ q. junk q % 2 ^ 64) ps words r) (sym given.parameters)
+              | inr never ↦ absurd (omega only never)
+            ]);
+    blocks = λ block other code changed_code found also_found. record {
+      run = λ area source target m (same, has, agree).
+          let (planned, own, own_found, it) = given.blocks block code found in
+          let is : changed_code ≡ (it.opening ++ it.lines, code.1) =
+            some-injective _ _ (sym also_found ∙ rw same own_found) ∙ it.is in
+          rw is (
+            opens area source m code (it.lines, code.1) has it.opens target agree
+              λ later agrees.
+                runs area code.1 planned.end_is_low it.recomputes planned.lines_are_low
+                  planned.respects source later m has agrees);
+    };
+  }

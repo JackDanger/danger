@@ -1,0 +1,381 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the locals that a body may name carry over to its parts, and to a wider scope.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body as Packed, arms_with, body_of
+from Rattle.mir.specs.Meaning use generic_arg_of, operand_of, place_of, project, ty_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place as Written
+from Rattle.mir.types use rvalue-GenericArg as Argument, rvalue-Projection as Projection
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Naming use all_parts
+from Rattle.mir_optimizer.specs.Promote.Reading use AddsReads, passed_by, read_by, reads, tables_in
+from Rattle.mir_optimizer.specs.Propagating.Facts use Every
+from Rattle.mir_optimizer.specs.Traversal.Scoping use
+    IsAllowed, IsScoped, Lists, NamesOnly, Needs, PlaceNames, RvalueNames, StepsName, StillMeets,
+    WholeNames, below
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    Everywhere, InEachArm, IsBranchOf, IsLeaf, Within, cond_branch, switch_branch
+from Rattle.mir_optimizer.specs.Traversal.Writing use
+    after_writing, arm_bodies, first_body, keyed_bodies, new_branch, numbered_arms, other_bodies,
+    with_bodies
+from Rattle.mir_optimizer.types use walk-Branch as Branch
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Arms, Body, GenericArg, Local, Operand, Place, Rvalue, Statement, arm, assign, block, constant,
+    copy, deref, element_of, field_of, further, loop, otherwise, skip, switch, unaligned,
+    with_storage, with_witness, ◌⨾◌
+from RattleLists.Cases use by_test
+from RattleLists.Tests use any-append
+from RattleMirOptimizer.Promote.Reads use table_operands
+from RattlePlans.Checks use mentioned
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none as None, some as Some
+from std.Path use refl, subst, ◌≡◌
+
+mod _ {P Q : Statement → Type 0} (more : (it : Statement) → P it → Q it) where
+  mutual
+    pub everywhere_more : (body : Body) → Everywhere P body → Everywhere Q body
+    everywhere_more skip _ = tt
+    everywhere_more (first ⨾ rest) h =
+        (more first h.0, within_more first h.1, everywhere_more rest h.2)
+
+    pub within_more : (it : Statement) → Within P it → Within Q it
+    within_more (block body) h = everywhere_more body h
+    within_more (loop body) h = everywhere_more body h
+    within_more (with_storage _ _ body) h = everywhere_more body h
+    within_more (with_witness _ _ _ _ body) h = everywhere_more body h
+    within_more (Statement.cond _ on_true on_false) h =
+        (everywhere_more on_true h.0, everywhere_more on_false h.1)
+    within_more (switch _ arms) h = arms_more arms h
+    within_more _ _ = tt
+
+    arms_more : (arms : Arms) → InEachArm P arms → InEachArm Q arms
+    arms_more (arm _ body rest) h = (everywhere_more body h.0, arms_more rest h.1)
+    arms_more (otherwise body) h = everywhere_more body h
+
+mod _ {P Q R : Statement → Type 0} (both : (it : Statement) → P it → Q it → R it) where
+  mutual
+    pub everywhere_both : (body : Body) → Everywhere P body → Everywhere Q body → Everywhere R body
+    everywhere_both skip _ _ = tt
+    everywhere_both (first ⨾ rest) p q =
+        (both first p.0 q.0, within_both first p.1 q.1, everywhere_both rest p.2 q.2)
+
+    within_both : (it : Statement) → Within P it → Within Q it → Within R it
+    within_both (block body) p q = everywhere_both body p q
+    within_both (loop body) p q = everywhere_both body p q
+    within_both (with_storage _ _ body) p q = everywhere_both body p q
+    within_both (with_witness _ _ _ _ body) p q = everywhere_both body p q
+    within_both (Statement.cond _ on_true on_false) p q =
+        (everywhere_both on_true p.0 q.0, everywhere_both on_false p.1 q.1)
+    within_both (switch _ arms) p q = arms_both arms p q
+    within_both _ _ _ = tt
+
+    arms_both : (arms : Arms) → InEachArm P arms → InEachArm Q arms → InEachArm R arms
+    arms_both (arm _ body rest) p q = (everywhere_both body p.0 q.0, arms_both rest p.1 q.1)
+    arms_both (otherwise body) p q = everywhere_both body p q
+
+mod _ {P : Statement → Type 0} (always : (it : Statement) → P it) where
+  mutual
+    pub holds_everywhere : (body : Body) → Everywhere P body
+    holds_everywhere skip = tt
+    holds_everywhere (first ⨾ rest) = (always first, holds_within first, holds_everywhere rest)
+
+    holds_within : (it : Statement) → Within P it
+    holds_within (block body) = holds_everywhere body
+    holds_within (loop body) = holds_everywhere body
+    holds_within (with_storage _ _ body) = holds_everywhere body
+    holds_within (with_witness _ _ _ _ body) = holds_everywhere body
+    holds_within (Statement.cond _ on_true on_false) =
+        (holds_everywhere on_true, holds_everywhere on_false)
+    holds_within (switch _ arms) = holds_in_arms arms
+    holds_within _ = tt
+
+    holds_in_arms : (arms : Arms) → InEachArm P arms
+    holds_in_arms (arm _ body rest) = (holds_everywhere body, holds_in_arms rest)
+    holds_in_arms (otherwise body) = holds_everywhere body
+
+mod _ (P : Statement → Type 0) where
+  of_each_arm : (arms : List Arm) (last : Packed)
+      → InEachArm P (arms_with body_of arms last)
+      → All (Everywhere P) (keyed_bodies arms [ body_of last ])
+  of_each_arm [] _ h = (h, tt)
+  of_each_arm (_ ∷ arms) last h = (h.0, of_each_arm arms last h.1)
+
+  pub in_arms : {s : Statement} {it : Branch}
+      → IsBranchOf s it
+      → Within P s
+      → All (Everywhere P) (arm_bodies it)
+  in_arms (cond_branch _ _ _) h = (h.0, (h.1, tt))
+  in_arms (switch_branch it last) h = of_each_arm it.keyed last h
+
+mod _ {P Q : Local → Type 0} (more : (x : Local) → P x → Q x) where
+  pub allowed_more : (it : Operand) → IsAllowed P it → IsAllowed Q it
+  allowed_more (copy x) h = more x h
+  allowed_more (constant _ _) _ = tt
+
+  pub all_allowed_more : (all : List Operand) → All (IsAllowed P) all → All (IsAllowed Q) all
+  all_allowed_more [] _ = tt
+  all_allowed_more (first ∷ rest) h = (allowed_more first h.0, all_allowed_more rest h.1)
+
+  pub names_more : (it : Statement) → NamesOnly P it → NamesOnly Q it
+  names_more it h = (all_allowed_more (mentioned it) h.0, all_allowed_more (passed_by it) h.1)
+
+  pub scoped_more : (body : Body) → Everywhere (NamesOnly P) body → Everywhere (NamesOnly Q) body
+  scoped_more = everywhere_more names_more
+
+mod _ (P : Local → Type 0) where
+  -- The operands and a list of the locals that they read.
+  pub allowed_if_read :
+      (all : List Operand) → ((x : Local) → any (reads x) all ≡ true → P x) → All (IsAllowed P) all
+  allowed_if_read [] _ = tt
+  allowed_if_read (constant _ _ ∷ rest) each = (tt, allowed_if_read rest each)
+  allowed_if_read (copy x ∷ rest) each = (each x (grind_qf only (refl {a = x})),
+      allowed_if_read rest λ y found. each y (grind_qf only found))
+
+  pub read_is_allowed :
+      (all : List Operand) (x : Local) → All (IsAllowed P) all → any (reads x) all ≡ true → P x
+  read_is_allowed [] _ _ never = absurd (cc only never)
+  read_is_allowed (constant _ _ ∷ rest) x h found = read_is_allowed rest x h.1 found
+  read_is_allowed (copy y ∷ rest) x h found =
+      by_test (eqb x y) (λ same. let back : y ≡ x = grind_qf only same in subst P back h.0)
+        λ other. read_is_allowed rest x h.1 (grind_qf only (found, other))
+
+  pub listed_holds : (locals : List Local) → Every P locals → Lists P locals
+  listed_holds [] _ _ never = absurd (cc only never)
+  listed_holds (first ∷ rest) each x found =
+      by_test (eqb x first)
+        (λ same. let back : first ≡ x = grind_qf only same in subst P back (each 0 first refl))
+        λ other. listed_holds rest (λ index. each (suc index)) x (grind_qf only (found, other))
+
+  pub reads_allowed :
+      (it : Statement) → All (IsAllowed P) (mentioned it) → All (IsAllowed P) (read_by it)
+  reads_allowed (Statement.assign _ _) h = h.1
+  reads_allowed (Statement.vector _ _) h = h.1
+  reads_allowed (Statement.bulk _ _ _) h = h.1
+  reads_allowed (Statement.call _ _ _) h = h.1
+  reads_allowed (with_storage _ _ _) _ = tt
+  reads_allowed _ h = h
+
+  pub lists_reads : (old new : List Local) (all : List Operand)
+      → Lists P old
+      → All (IsAllowed P) all
+      → AddsReads old new all
+      → Lists P new
+  lists_reads old _ all before allowed adds x found =
+      by_test (any (eqb x) old) (before x)
+        λ other. read_is_allowed all x allowed (grind_qf only (found, other, adds x))
+
+  pub lists_more :
+      (old : List Local) (last : Local) → Lists P old → P last → Lists P (old ++ [ last ])
+  lists_more old last before holds x found = by_test (any (eqb x) old) (before x) λ other.
+      let same : last ≡ x = grind_qf only (found, other, any-append (eqb x) old [ last ]) in
+      subst P same holds
+
+  pub lists_parts : (front : List Local) (last : Local) {all : List Local}
+      → all ≡ front ++ [ last ]
+      → Lists P all
+      → Lists P front × P last
+  lists_parts front last same each =
+      (λ x found. each x (grind_qf only (same, found, any-append (eqb x) front [ last ])),
+        each last (grind_qf only (same, any-append (eqb last) front [ last ])))
+
+  pub names_anything : ((x : Local) → P x) → (body : Body) → Everywhere (NamesOnly P) body
+  names_anything always = holds_everywhere λ it. (allowed_if_read (mentioned it) λ x _. always x,
+      allowed_if_read (passed_by it) λ x _. always x)
+
+pub meets_later : {State : Type 0} (needs : Needs State) {a b c : State}
+    → StillMeets needs a b
+    → StillMeets needs b c
+    → StillMeets needs a c
+meets_later _ first second = (second.0, λ x it. second.1 x (first.1 x it))
+
+-- ## What is written
+
+mod _ {A : Type 0} (P : A → Type 0) where
+  pub all_joined : (front back : List A) → All P front → All P back → All P (front ++ back)
+  all_joined [] _ _ later = later
+  all_joined (_ ∷ rest) back h later = (h.0, all_joined rest back h.1 later)
+
+  pub all_then : (front : List A) (last : A) {all : List A}
+      → all ≡ front ++ [ last ]
+      → All P front
+      → P last
+      → All P all
+  all_then front last same h holds = rw same (all_joined front [ last ] h (holds, tt))
+
+mod _ (P : Local → Type 0) where
+  pub place_parts : (place : Place) (steps : List Projection)
+      → PlaceNames P (project place steps)
+      → PlaceNames P place × StepsName P steps
+  place_parts _ [] h = (h, tt)
+  place_parts place (Projection.Further count ∷ rest) h =
+      let it = place_parts (further place (operand_of count)) rest h in
+      (it.0.1, ((it.0.0, tt), it.1))
+  place_parts place (Projection.Element index ∷ rest) h =
+      let it = place_parts (element_of place (operand_of index)) rest h in
+      (it.0.1, ((it.0.0, tt), it.1))
+  place_parts place (Projection.Field variant index ∷ rest) h =
+      let it = place_parts (field_of place variant index) rest h in (it.0, (tt, it.1))
+  place_parts place (Projection.Unaligned ∷ rest) h =
+      let it = place_parts (unaligned place) rest h in (it.0, (tt, it.1))
+
+  pub place_whole : (place : Place) (steps : List Projection)
+      → PlaceNames P place
+      → StepsName P steps
+      → PlaceNames P (project place steps)
+  place_whole _ [] h _ = h
+  place_whole place (Projection.Further count ∷ rest) h later =
+      place_whole (further place (operand_of count)) rest (later.0.0, h) later.1
+  place_whole place (Projection.Element index ∷ rest) h later =
+      place_whole (element_of place (operand_of index)) rest (later.0.0, h) later.1
+  place_whole place (Projection.Field variant index ∷ rest) h later =
+      place_whole (field_of place variant index) rest h later.1
+  place_whole place (Projection.Unaligned ∷ rest) h later =
+      place_whole (unaligned place) rest h later.1
+
+  pub written_parts : (it : Written)
+      → PlaceNames P (place_of it)
+      → IsAllowed P (operand_of it.pointer) × StepsName P it.projections
+  written_parts it h =
+      let parts = place_parts (deref (operand_of it.pointer) (ty_of it.ty)) it.projections h in
+      (parts.0.0, parts.1)
+
+  pub written_whole : (it : Written)
+      → IsAllowed P (operand_of it.pointer)
+      → StepsName P it.projections
+      → PlaceNames P (place_of it)
+  written_whole it pointer =
+      place_whole (deref (operand_of it.pointer) (ty_of it.ty)) it.projections (pointer, tt)
+
+  pub tables_then : (front : List GenericArg) (last : GenericArg)
+      → All (IsAllowed P) (tables_in front)
+      → All (IsAllowed P) (table_operands last)
+      → All (IsAllowed P) (tables_in (front ++ [ last ]))
+  tables_then [] last _ holds = all_joined (IsAllowed P) (table_operands last) [] holds tt
+  tables_then (first ∷ rest) last h holds =
+      let (here, later) = all_parts (IsAllowed P) (table_operands first) (tables_in rest) h in
+      all_joined (IsAllowed P) (table_operands first) _ here (tables_then rest last later holds)
+
+pub next_tables : (P : Local → Type 0) {all rest : List Argument} {first : Argument}
+    → all ≡ first ∷ rest
+    → All (IsAllowed P) (tables_in (map generic_arg_of all))
+    → All (IsAllowed P) (table_operands (generic_arg_of first))
+      × All (IsAllowed P) (tables_in (map generic_arg_of rest))
+next_tables P {first} same h =
+    all_parts (IsAllowed P) (table_operands (generic_arg_of first)) _ (rw same at h)
+
+pub nothing_within :
+    (P : Statement → Type 0) (depth : ℕ) (it : Statement) → IsLeaf depth it → Within P it
+nothing_within _ _ (block _) never = absurd never
+nothing_within _ _ (loop _) never = absurd never
+nothing_within _ _ (with_storage _ _ _) never = absurd never
+nothing_within _ _ (with_witness _ _ _ _ _) never = absurd never
+nothing_within _ _ (Statement.cond _ _ _) never = absurd never
+nothing_within _ _ (switch _ _) never = absurd never
+nothing_within _ _ _ _ = tt
+
+pub everywhere_append : (P : Statement → Type 0) (first second : Body)
+    → Everywhere P first
+    → Everywhere P second
+    → Everywhere P (append first second)
+everywhere_append _ skip _ _ later = later
+everywhere_append P (_ ⨾ rest) second h later =
+    (h.0, h.1, everywhere_append P rest second h.2 later)
+
+mod _ (P : Statement → Type 0) where
+  of_first : (arms : List Body) → All (Everywhere P) arms → Everywhere P (first_body arms)
+  of_first [] _ = tt
+  of_first (_ ∷ _) h = h.0
+
+  of_others : (arms : List Body) → All (Everywhere P) arms → All (Everywhere P) (other_bodies arms)
+  of_others [] _ = tt
+  of_others (_ ∷ _) h = h.1
+
+  of_keyed : (keyed : List Arm) (arms : List Body)
+      → All (Everywhere P) arms
+      → InEachArm P (with_bodies keyed arms)
+  of_keyed [] arms h = of_first arms h
+  of_keyed (_ ∷ rest) arms h =
+      (of_first arms h, of_keyed rest (other_bodies arms) (of_others arms h))
+
+  unless_dropped :
+      (is_dropped : Bool) (it : Body) → Everywhere P it → Everywhere P (cond is_dropped skip it)
+  unless_dropped true _ _ = tt
+  unless_dropped false _ h = h
+
+  pub holds_of_branch : (test : Operand) (original : Branch) (arms : List Body)
+      → ((on_true on_false : Body) → P (Statement.cond test on_true on_false))
+      → ((cases : Arms) → P (switch test cases))
+      → All (Everywhere P) arms
+      → Everywhere P (new_branch test original arms)
+  holds_of_branch test record { on_true = Some _; .. } arms of_cond _ h =
+      unless_dropped _
+        (Statement.cond test (first_body arms) (first_body (other_bodies arms)) ⨾ skip)
+        (of_cond _ _, (of_first arms h, of_first _ (of_others arms h)), tt)
+  holds_of_branch test record { on_true = None; keyed = keyed; .. } arms _ of_switch h =
+      unless_dropped _ (switch test (with_bodies keyed arms) ⨾ skip)
+        (of_switch _, of_keyed keyed arms h, tt)
+
+  pub holds_of_numbered : (key : ℕ) (arms : List Body) (last : Body)
+      → All (Everywhere P) arms
+      → Everywhere P last
+      → InEachArm P (numbered_arms key arms last)
+  holds_of_numbered _ [] _ _ holds = holds
+  holds_of_numbered key (_ ∷ rest) last h holds =
+      (h.0, holds_of_numbered (suc key) rest last h.1 holds)
+
+mod _ (count : ℕ) where
+  pub after_written : (written old : Body) {new : Body}
+      → new ≡ after_writing written old
+      → IsScoped count written
+      → IsScoped count old
+      → IsScoped count new
+  after_written written old same added before =
+      rw same (everywhere_append (NamesOnly (below count)) old written before added)
+
+  pub after_statement : (it : Statement) (old : Body) {new : Body}
+      → new ≡ after_writing (it ⨾ skip) old
+      → WholeNames (below count) it
+      → IsScoped count old
+      → IsScoped count new
+  after_statement it old same h = after_written (it ⨾ skip) old same (h.0, h.1, tt)
+
+  pub after_assignment : (target : Local) (value : Rvalue) (old : Body) {new : Body}
+      → new ≡ after_writing (assign target value ⨾ skip) old
+      → RvalueNames (below count) value
+      → target < count
+      → IsScoped count old
+      → IsScoped count new
+  after_assignment target value old same h own =
+      after_statement (assign target value) old same (((own, h.0), passed_alike value h.1), tt)
+    where
+      passed_alike : (it : Rvalue)
+          → All (IsAllowed (below count)) (passed_by (assign 0 it))
+          → All (IsAllowed (below count)) (passed_by (assign target it))
+      passed_alike (Rvalue.function_pointer _) passed = passed
+      passed_alike _ _ = tt
+
+  pub branch_is_scoped : (test : Operand) (original : Branch) (arms : List Body)
+      → IsAllowed (below count) test
+      → All (IsScoped count) arms
+      → IsScoped count (new_branch test original arms)
+  branch_is_scoped test original arms allowed =
+      holds_of_branch (NamesOnly (below count)) test original arms (λ _ _. ((allowed, tt), tt))
+        λ _. ((allowed, tt), tt)
+
+  pub numbered_are_scoped : (key : ℕ) (arms : List Body) (last : Body)
+      → All (IsScoped count) arms
+      → IsScoped count last
+      → InEachArm (NamesOnly (below count)) (numbered_arms key arms last)
+  numbered_are_scoped = holds_of_numbered (NamesOnly (below count))
+
+-- A traversal that keeps room for each local keeps room for them all.
+pub room_for_all : (count size : ℕ) → ((x : Local) → x < count → x < size) → count ≤ size
+room_for_all zero _ _ = omega
+room_for_all (suc count) _ each = omega only (each count omega)

@@ -1,0 +1,445 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps by which the registers of a home get the bytes of its parts.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.ids.types use Run
+from Rattle.mid.specs.Meaning use Regs, effect, operand
+from Rattle.mid.types use Addr, Inst, Operand as Word
+use Rattle.o3_tracking.specs.Homes
+from Rattle.to_mid.specs.Internal.Code use Instructions, Writes
+from Rattle.to_mid.specs.Internal.Gathering use
+    AreChecked, Fills, FillsPieces, Gathers, IsChecked, IsSmall, WritesParts, of_pieces, so_far
+from Rattle.to_mid.specs.Internal.Moves use
+    Assigns, AssignsApart, AssignsWhen, CanAssign, IsKnown, IsReadable, Moves, Nowhere, Part,
+    SparesPiece, StoresApart, byte_of, mentions, piece_of, pieces_from
+from Rattle.to_mid.specs.Internal.Temporaries use IsStart, World, address_at, count
+from Rattle.to_mid.specs.Lemmas.Building.Lists use found_in_take
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use computes_nothing
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    SparesIn, advances_then, computes_then, computing_advances, moves_by_computing, moves_less,
+    moves_once, moves_then
+from Rattle.to_mid.specs.Lemmas.Moving.Storing use starts_earlier
+from Rattle.to_mid.specs.Lemmas.Moving.Values use
+    EachPiece, IsSame, all_clean, all_pieces, byte_of_piece, each_clean, kept_address, kept_value,
+    mentions_earlier, piece_in_run, pieces_are_earlier, same_address, same_byte, still_known
+from Rattle.to_mid.types use
+    builder-Builder as Builder, value-Piece as Piece, value-Source as Source, value-Value as Value
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from native.Bool use eqb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, ◌⊎◌
+from std.Option use
+    Option as prelude-Option, none as None, none-ne-some, some, some as Some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## One piece
+
+mod _ (own : Piece) where
+  -- The register gets the gathered word, or any clean one if nothing was gathered.
+  abbrev Sets : (old new : Builder) → prelude-Option Word → Type 0
+  Sets old new joined =
+      Moves old new (λ _ register. eqb own.reg.id register) Nowhere
+        (λ _ regs. so_far regs joined < 256 ^ own.size)
+        λ world regs new_regs new_bytes.
+          (new_bytes ≡ world.memory.at)
+          × (new_regs own.reg.id < 256 ^ own.size)
+          × (¬ (joined ≡ None) → new_regs own.reg.id ≡ so_far regs joined)
+
+  spares_others : (old new : Builder) (world : World) (regs : Regs) (word : ℕ)
+      → AreBytes world.memory.at
+      → SparesIn old new
+          (λ _ register. eqb own.reg.id register)
+          Nowhere world regs
+          (update regs own.reg.id word)
+          world.memory.at
+  spares_others _ _ _ regs word are_bytes = record {
+    registers =
+        λ register _ other. update_other regs own.reg.id word register (grind_qf only other);
+    memory = λ _. inl refl;
+    are_bytes = are_bytes;
+  }
+
+  sets_word : {old new : Builder} (word : Word) (joined : prelude-Option Word)
+      → ((regs : Regs) → operand regs word ≡ so_far regs joined)
+      → Writes old new (Instructions [ Inst.Move own.reg word ])
+      → Sets old new joined
+  unfolding effect
+  sets_word {old} {new} word _ same written =
+      moves_once (Inst.Move own.reg word) _ _ _ _ written (λ _. refl)
+        λ world regs are_bytes clean.
+          let has = update_same regs own.reg.id (operand regs word) ∙ same regs in
+          (spares_others old new world regs _ are_bytes, (refl, rw has clean, λ _. has))
+
+  sets_junk : {old new : Builder}
+      → own.size ≡ 8
+      → Writes old new (Instructions [ Inst.Havoc own.reg ])
+      → Sets old new None
+  unfolding effect
+  sets_junk {old} {new} whole written =
+      moves_once (Inst.Havoc own.reg) _ _ _ _ written (λ _. refl)
+        λ world regs are_bytes _ word small. (spares_others old new world regs word are_bytes,
+          (refl, rw (update_same regs own.reg.id word, whole) small, λ some. absurd (some refl)))
+
+  mod _ (parts : List Part) {old found new : Builder} where
+    fills : (joined : prelude-Option Word)
+        → Gathers old found own parts (length parts) joined
+        → new.depth ≡ found.depth
+        → Sets found new joined
+        → Fills old new own parts
+    fills joined gathers depth sets small checked =
+        let computes =
+          gathers small λ k part listed. ((checked k part listed).0.1, (checked k part listed).1) in
+        let advances = computing_advances computes in
+        (depth ∙ advances.1,
+          computes_then _ _ _ computes sets
+            (λ world regs last whole needs kept k part listed.
+              (same world regs last (starts_earlier advances.0 whole)
+                  (λ r below. kept r (inl below)) k part listed).readable
+                (needs.0 k part listed))
+            λ world regs last whole (readable, separate) kept gathered.
+              let unchanged =
+                same world regs last (starts_earlier (advances_then advances.0 sets.advances) whole)
+                  λ r below. kept r (inl below) in
+              let it =
+                gathered
+                  (λ k part listed. (unchanged k part listed).readable (readable k part listed))
+                  separate in
+              record {
+                needs = it.is_clean;
+                may = λ _ never. never;
+                gives = λ _ _ _ (bytes, clean, has). (bytes, clean,
+                    λ k part at i n listed places byte.
+                      let (is_some, is_byte) =
+                        it.each k part at i n (index_in_bounds parts k part listed) listed places in
+                      rw (has is_some)
+                        (is_byte ((unchanged k part listed).bytes at places.0 ∙ byte)));
+              })
+      where
+        same : (world : World) (regs last : Regs)
+            → IsStart old.pieces world.pieces
+            → ((register : ℕ) → register < count old → last register ≡ regs register)
+            → (k : ℕ) (part : Part) → get_elem? parts k ≡ some part
+            → IsSame part.1 world regs world last
+        same world regs last whole keeps k part listed =
+            kept_value old part.1 world regs last world.memory.at (checked k part listed).0.0 whole
+              keeps (λ it. it) λ _ _ _ _. refl
+
+    pub fills_with : (word : Word)
+        → Gathers old found own parts (length parts) (Some word)
+        → Writes found new (Instructions [ Inst.Move own.reg word ])
+        → Fills old new own parts
+    fills_with word gathers written =
+        fills _ gathers written.keeps.1 (sets_word word (Some word) (λ _. refl) written)
+
+    pub fills_with_zero :
+        Gathers old found own parts (length parts) None
+        → Writes found new (Instructions [ Inst.Move own.reg (Word.Imm 0) ])
+        → Fills old new own parts
+    fills_with_zero gathers written =
+        fills _ gathers written.keeps.1 (sets_word (Word.Imm 0) None (λ _. refl) written)
+
+    pub fills_with_junk :
+        own.size ≡ 8
+        → Gathers old found own parts (length parts) None
+        → Writes found new (Instructions [ Inst.Havoc own.reg ])
+        → Fills old new own parts
+    fills_with_junk whole gathers written =
+        fills _ gathers written.keeps.1 (sets_junk whole written)
+
+-- ## The first pieces of a home
+
+abbrev has_register : List Homes.Piece → (register : ℕ) → Bool
+has_register pieces register = any (λ (it : Homes.Piece). eqb it.register register) pieces
+
+first_with : (pieces : List Homes.Piece) (done register : ℕ)
+    → has_register (take done pieces) register ≡ true
+    → (index : ℕ) × (it : Homes.Piece) × (index < done)
+      × (get_elem? pieces index ≡ some it)
+      × (it.register ≡ register)
+first_with _ zero _ never = absurd (cc only never)
+first_with [] (suc _) _ never = absurd (cc only never)
+first_with (first ∷ rest) (suc done) register has =
+    by_cases (eqb first.register register) (λ here. (0, first, omega, refl, grind_qf only here))
+      λ other.
+        let (index, it, below, listed, same) =
+          first_with rest done register (grind_qf only (has, other)) in
+        (suc index, it, omega, listed, same)
+
+none_with : (pieces : List Homes.Piece) (done register index : ℕ) (it : Homes.Piece)
+    → has_register (take done pieces) register ≡ false
+    → index < done
+    → get_elem? pieces index ≡ some it
+    → eqb it.register register ≡ false
+none_with _ zero _ _ _ _ never _ = absurd omega
+none_with [] (suc _) _ _ it _ _ never = absurd (none-ne-some it never)
+none_with (first ∷ _) (suc _) _ zero it has _ listed =
+    rw (← some-injective first it listed) (grind_qf only has)
+none_with (_ ∷ rest) (suc done) register (suc index) it has below listed =
+    none_with rest done register index it (grind_qf only has) omega listed
+
+none_sooner : (pieces : List Homes.Piece) (done register : ℕ)
+    → has_register (take (suc done) pieces) register ≡ false
+    → has_register (take done pieces) register ≡ false
+none_sooner pieces done register has =
+    by_cases (has_register (take done pieces) register)
+      (λ sooner.
+        let (index, it, below, listed, same) = first_with pieces done register sooner in
+        absurd
+          (grind_qf only (none_with pieces (suc done) register index it has omega listed, same)))
+      λ it. it
+
+-- A part reads as it did, after some of the home's registers have been set.
+mod _ (builder : Builder) (world : World) (regs later : Regs) (pieces : List Homes.Piece) (done : ℕ)
+    (whole : IsStart builder.pieces world.pieces)
+    (kept : (register : ℕ)
+      → register < count builder
+      → has_register (take done pieces) register ≡ false
+      → later register ≡ regs register)
+    (clean : (index : ℕ) (own : Homes.Piece)
+      → index < done
+      → get_elem? pieces index ≡ some own
+      → later own.register < 256 ^ own.size)
+    (apart : Homes.AreApart pieces) (next : Homes.Piece)
+    (listed : get_elem? pieces done ≡ some next) where
+  still_reads : (home : Value) (offset : ℕ) (value : Value)
+      → IsKnown builder value
+      → EachPiece pieces (λ own. SparesPiece world regs home own (offset, value))
+      → (IsReadable world regs value → IsReadable world later value)
+        × ((at : ℕ)
+            → next.offset ≤ offset + at
+            → byte_of world later value at ≡ byte_of world regs value at)
+  still_reads _ _ record { source = Source.Bits _; .. } _ _ = (λ readable. readable, λ _ _. refl)
+  still_reads _ _ record { source = Source.Memory from; .. } known spared =
+      let place = same_address world.area regs later from λ register uses.
+        kept register (mentions_earlier _ from register known uses) (
+          by_cases (has_register (take done pieces) register)
+            (λ has.
+              let (index, own, _, found, same) = first_with pieces done register has in
+              absurd (grind_qf only (spared index own found, uses, ap (mentions from) same)))
+            λ it. it) in
+      (λ readable. rw place readable, λ _ _. rw place refl)
+  still_reads _ offset record { source = Source.Pieces run; start = start; size = size } known
+        spared =
+      let value = of_pieces run start size in
+      let sources = pieces_from world.pieces value in
+      let earlier = pieces_are_earlier builder world.pieces value known whole in
+      (λ readable.
+          (all_clean sources later λ i it found.
+              by_cases (has_register (take done pieces) it.register)
+                (λ has.
+                  let (index, own, below, is_own, same) = first_with pieces done _ has in
+                  rw (← same, (spared index own is_own i it found (sym same)).0)
+                    (clean index own below is_own))
+                λ has_not.
+                  rw (kept _ (earlier i it found) has_not)
+                    (each_clean sources regs readable.0 i it found),
+            readable.1),
+        λ at beyond. same_byte sources regs later (start + at) λ i it found covered.
+          by_cases (has_register (take done pieces) it.register)
+            (λ has.
+              let (index, own, below, is_own, same) = first_with pieces done _ has in
+              absurd (
+                grind_qf only (spared index own is_own i it found (sym same), covered, beyond,
+                  (apart index done own next is_own listed below).1)))
+            (kept _ (earlier i it found)))
+
+-- What the code gives, with the registers that it leaves alone.
+abbrev keeping :
+    {old new : Builder} {writes : List Piece → ℕ → Bool} {May : World → Regs → ℕ → Type 0}
+    {Needs : World → Regs → Type 0} {Gives : World → Regs → Regs → Bytes → Type 0}
+    → Moves old new writes May Needs Gives
+    → World
+    → Regs
+    → Regs
+    → Bytes
+    → Type 0
+keeping {old} {new} {writes} {Gives = Gives} _ world regs last bytes =
+    ((register : ℕ)
+      → (register < count old) ⊎ (count new ≤ register)
+      → writes world.pieces register ≡ false
+      → last register ≡ regs register)
+    × Gives world regs last bytes
+
+mod _ (run : Run) (parts : List Part) where
+  pub fills_none : (builder : Builder) → FillsPieces builder builder run parts 0
+  fills_none builder size _ _ = (refl,
+      moves_less _ _ _ _ (moves_by_computing (computes_nothing builder) (λ _ _. false) Nowhere)
+        λ _ _ _ _. (λ _ _ _. tt, λ _ _. refl, λ _ never. never,
+          λ _ _ _ given. (given.0, λ _ _ never. absurd omega)))
+
+  -- One turn of `fill_pieces`.
+  pub fills_next : {old middle new : Builder} (done : ℕ) (own : Piece)
+      → done < run.len
+      → get_elem? middle.pieces (run.first + done) ≡ some own
+      → IsSmall own
+      → FillsPieces old middle run parts done
+      → Fills middle new own parts
+      → FillsPieces old new run parts (suc done)
+  fills_next {old} {middle} done own within found small before turn size known checked =
+      let home = of_pieces run 0 size in
+      let (depth, first) = before size known checked in
+      let (again, second) = turn small λ k part listed.
+        let it = checked k part listed in
+        ((still_known part.1 first.advances it.0.0, it.0.1), it.1) in
+      let is_next : (world : World)
+          → IsStart middle.pieces world.pieces
+          → get_elem? (pieces_from world.pieces home) done ≡ some (piece_of own) =
+        λ world whole. piece_in_run middle.pieces world.pieces run done own whole within found in
+      (again ∙ depth,
+        moves_then _
+          (moves_less _ Nowhere (λ world regs. CanAssign world regs home parts) (keeping first)
+            first
+            λ world _ _ can. (can, none_sooner (pieces_from world.pieces home) done, λ _ may. may,
+              λ _ _ spares given. (spares.registers, given)))
+          (moves_less _ Nowhere _ (keeping second) second λ world _ whole needs. (needs,
+            λ register other.
+              none_with _ (suc done) register done _ other omega
+                (is_next world (starts_earlier second.advances whole)),
+            λ _ may. may, λ _ _ spares given. (spares.registers, given)))
+          λ world regs later _ whole can _ (kept, (bytes, filled)).
+            let pieces = pieces_from world.pieces home in
+            let listed = starts_earlier (advances_then first.advances second.advances) whole in
+            let next = is_next world (starts_earlier second.advances whole) in
+            let reads : (k : ℕ) (part : Part)
+                → get_elem? parts k ≡ some part
+                → (IsReadable world regs part.1 → IsReadable world later part.1)
+                  × ((at : ℕ)
+                      → own.offset ≤ part.0 + at
+                      → byte_of world later part.1 at ≡ byte_of world regs part.1 at) =
+              λ k part is_part.
+                still_reads old world regs later pieces done listed
+                  (λ register below. kept register (inl below))
+                  (λ index it below is_own. (filled index it below is_own).0) can.are_apart _ next
+                  home part.0 part.1 (checked k part is_part).0.0 (can.each k part is_part).2 in
+            rw bytes (record {
+              needs = (λ k part is_part. (reads k part is_part).0 (can.each k part is_part).0,
+                  can.are_disjoint);
+              may = λ _ never. never;
+              gives = λ final _ _ (others, (same, clean, has)). (same,
+                  λ index it below is_own.
+                    by_cases (eqb index done)
+                      (λ is_last.
+                        let here : index ≡ done = grind_qf only is_last in
+                        rw (some-injective _ _ (sym (rw here at is_own) ∙ next)) (clean,
+                          λ k part at i n is_part places byte.
+                            has k part at i n is_part places
+                              ((reads k part is_part).1 at (omega only places.2) ∙ byte)))
+                      λ is_earlier.
+                        let earlier : index < done = grind_qf only (is_earlier, below) in
+                        let exists =
+                          pieces_are_earlier old world.pieces home known listed index it is_own in
+                        let differs = (can.are_apart index done it _ is_own next earlier).0 in
+                        rw
+                          (others it.register (inl (omega only (exists, first.advances.registers)))
+                            (grind_qf only differs))
+                          (filled index it earlier is_own));
+            }))
+
+-- ## A whole home
+
+mod _ {old new : Builder} (size start : ℕ) (parts : List Part) where
+  pub assigns_pieces : (run : Run)
+      → IsKnown old (of_pieces run start size)
+      → AreChecked old parts
+      → FillsPieces old new run parts run.len
+      → Assigns old new (of_pieces run start size) parts
+  assigns_pieces run known checked fills =
+      let (depth, moves) = fills size known checked in
+      (depth,
+        moves_less _ _ _ _ moves λ world regs _ can.
+          let pieces = pieces_from world.pieces (of_pieces run start size) in
+          let all = all_pieces world.pieces run in
+          let below : (index : ℕ) (it : Homes.Piece)
+              → get_elem? pieces index ≡ some it
+              → index < run.len =
+            λ index it found. (found_in_take pieces run.len index it (rw all found)).0 in
+          (rw can.is_whole at can, λ _ other. rw all other, λ _ never. absurd never,
+            λ last _ _ (_, filled). record {
+              are_clean =
+                  all_clean pieces last
+                    λ index it found. (filled index it (below index it found) found).0;
+              same_start = refl;
+              each = λ k part i n found is_part inside byte has.
+                  let (index, it, is_own, covered, same) = byte_of_piece pieces last _ found has in
+                  let at : start + (part.0 + i) - it.offset < it.size = grind_qf only covered in
+                  sym same
+                  ∙ (filled index it (below index it is_own) is_own).1 k part i _ n is_part
+                      (inside, at, grind_qf only (covered, can.is_whole)) byte;
+            }))
+
+  pub assigns_memory : (at : Addr)
+      → let home : Value = record { source = Source.Memory at; start = start; size = size } in
+        IsChecked old home
+        → AreChecked old parts
+        → WritesParts old new at parts (length parts)
+        → Assigns old new home parts
+  assigns_memory at home_checked checked writes =
+      let (depth, moves) = writes size (home_checked.0, omega only home_checked.1) checked in
+      (depth,
+        moves_less _ _ _ _ moves λ world regs _ can. (rw can.is_whole at can, λ _ _. refl,
+          λ _ may. (_, refl, grind_qf only (may, can.is_whole)),
+          λ last _ spares (written, _). record {
+            are_clean = tt;
+            same_start =
+                ap (λ first. some (first + start))
+                  (kept_address (count old) world.area regs last at home_checked.0
+                    λ register below. spares.registers register (inl below) refl);
+            each = λ k part i n found is_part inside byte has.
+                let place =
+                  kept_address (count old) world.area regs last at home_checked.0
+                    λ register below. spares.registers register (inl below) refl in
+                let address : address_at world last at + start + (part.0 + i)
+                    ≡ address_at world regs at + part.0 + i =
+                  omega only (place, can.is_whole) in
+                sym (some-injective _ found (rw address at has))
+                ∙ written k part i n (index_in_bounds parts k part is_part) is_part inside byte;
+          }))
+
+pub assigns_anyway :
+    {old new : Builder} {home : Value} {parts : List Part} (Also : World → Regs → Type 0)
+    → Assigns old new home parts
+    → AssignsWhen Also old new home parts
+assigns_anyway _ (depth, moves) = (depth,
+    moves_less _ _ _ _ moves
+      λ _ _ _ (can, _). (can, λ _ same. same, λ _ may. may, λ _ _ _ assigned. assigned))
+
+pub assigns_apart : {old new : Builder} (at : Addr) (start size : ℕ) (value : Value)
+    → let home : Value = record { source = Source.Memory at; start = start; size = size } in
+      IsChecked old home → StoresApart old new at value → AssignsApart old new home value
+assigns_apart {old} at start size value home_checked (depth, moves) = (depth,
+    moves_less _ _ _ _ moves λ world regs _ (can, outside).
+      let (readable, within, _, _) = can.each 0 _ refl in
+      let begins : address_at world regs at + start ≡ address_at world regs at =
+        omega only can.is_whole in
+      let may_write = rw begins at (can.can_write _ refl) in
+      ((readable,
+          (omega only (may_write.0, within), λ i early. may_write.1 i (omega only (early, within))),
+          rw begins at (outside _ refl)),
+        λ _ _. refl, λ _ may. (_, refl, grind_qf only (may, begins, within)),
+        λ last _ spares matches.
+          let place =
+            kept_address (count old) world.area regs last at home_checked.0
+              λ register below. spares.registers register (inl below) refl in
+          record {
+            are_clean = tt;
+            same_start = ap (λ first. some (first + start)) place;
+            each = elim [
+              | zero ↦ λ part i n found is_part inside byte has.
+                  let own = some-injective (0, value) part is_part in
+                  let address : address_at world last at + start + (part.0 + i)
+                      ≡ address_at world regs at + i =
+                    rw (← own) (omega only (place, can.is_whole)) in
+                  sym (some-injective _ found (rw address at has))
+                  ∙ matches.each i n (rw (← own) at inside) (rw (← own) at byte)
+              | suc _ ↦ λ _ _ _ _ never. absurd (cc only never)
+            ];
+          }))

@@ -1,0 +1,479 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a place of Low takes, and what the processor writes at the place that stands for it.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.wide_low.specs.Meaning use core, from_core
+from Rattle.wide_run.specs.Lemmas.Lending use perm_writes, writes_ok
+from Rattle.wide_run.specs.Processor use sp
+from Rattle.wide_run.specs.Run use Mem as Memory, ok, perm_of, refill
+from Rattle.wide_x64_low.specs.Low use Regs
+from Rattle.x64.specs.Exec use Dst, Micro
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use Flags
+from Rattle.x64.types use Mem-Type as Mem
+from Rattle.x64_layout_theory.specs.Agrees use
+    Agrees, Apart, Area, Body, Continues, Layout, Stores, rom_by, spare, upper
+from Rattle.x64_layout_theory.specs.Laid use rsp_reg
+from Rattle.x64_layout_theory.specs.Lemmas.Agreeing use below_or, cell_ends, span_big, update_uppers
+from Rattle.x64_layout_theory.specs.Lemmas.Calling use store_apart
+from Rattle.x64_layout_theory.specs.Lemmas.Reading use
+    ReadsAs, RealMem, cuts, reads_as, same_address
+from Rattle.x64_theory.specs.Lemmas.Keeps use perform-Kept
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use
+    DestinationsFit, FitsDestination, KeepsRanges, SourcesFit, perform, read_all, to_gpr, to_mem,
+    to_vec, to_whole, write, write_all
+from RattleLemmas.Memory use allowed, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Processor use
+    IsWellFormed, Kept, set_flags, set_gpr, set_mem, set_vec, set_whole, store
+from RattleLemmas.Proofs.Memory use
+    allowed_at, allowed_of_each, load_bytes-store_bytes, load_bytes-store_bytes_apart,
+    load_bytes_alike, update_other, update_same
+from RattleLemmas.Proofs.Options use IfSome_found
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use of_ℤ, w64
+from RattleLemmas.Words use displace
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data WriteAs (F : Layout) : Dst → Dst → Type 0 where
+  reg : {r : ℕ} → r < 32 → ¬ (r ≡ 4) → WriteAs F (to_gpr r) (to_gpr r)
+  vec : {x : ℕ} → x < 32 → WriteAs F (to_vec x) (to_vec x)
+  bytes : {a : Mem} {n : ℕ} → RealMem a → WriteAs F (to_mem a n) (to_mem a n)
+  cell : {k : ℕ} {z : ℤ}
+      → k < F.ncells
+      → of_ℤ w64 z ≡ F.cells + 8 * k
+      → WriteAs F (to_gpr (32 + k)) (to_mem (Mem.Base rsp_reg z) 8)
+  wreg : {x : ℕ} → x < 32 → WriteAs F (to_whole x) (to_whole x)
+
+pub data WritesAs (F : Layout) : List Dst → List Dst → Type 0 where
+  none_left : WritesAs F [] []
+  one_more : {d d' : Dst} {ds ds' : List Dst}
+      → WriteAs F d d'
+      → WritesAs F ds ds'
+      → WritesAs F (d ∷ ds) (d' ∷ ds')
+
+-- the numbers that the processor writes are those that Low writes, as far as Low writes
+abbrev pub Prefix : List Dst → List ℕ → List ℕ → Type 0
+Prefix [] vs vs' = Unit {0}
+Prefix (d ∷ ds) [] vs' = Unit {0}
+Prefix (d ∷ ds) (v ∷ vs) [] = ⊥
+Prefix (d ∷ ds) (v ∷ vs) (v' ∷ vs') = (v' ≡ v) × Prefix ds vs vs'
+
+abbrev pub Answer : Type 0
+Answer = Option (List ℕ × Flags)
+
+-- where Low has an answer the processor has that answer
+abbrev pub Alike : List Dst → Answer → Answer → Type 0
+Alike ds none r' = Unit {0}
+Alike ds (some x) none = ⊥
+Alike ds (some x) (some y) = (y.1 ≡ x.1) × Prefix ds x.0 y.0
+
+abbrev pub RunsAs : Micro → Micro → Type 0
+RunsAs μ μ' =
+    (vs : List ℕ)
+    → length vs ≡ length μ.reads
+    → SourcesFit μ.reads vs
+    → (f : Flags) → Alike μ.writes (μ.run vs f) (μ'.run (cuts 0 μ'.reads vs) f)
+
+pub update_same_at : (f f' : ℕ → ℕ) (r v q : ℕ) → f q ≡ f' q → update f r v q ≡ update f' r v q
+unfolding update
+update_same_at f f' r v q e = rw e
+
+-- where a vector cell is 16 bytes, it has nothing above them
+pub no_uppers :
+    (F : Layout) → F.span ≡ 16 → (v : ℕ) (m : ℕ → ℕ) (a : ℕ) → upper F v ≡ load_bytes m (spare F) a
+unfolding load_bytes
+no_uppers F e v m a = rw e omega
+
+store_same_at :
+    (m m' : ℕ → ℕ) (n a v x : ℕ) → m x ≡ m' x → store_bytes m n a v x ≡ store_bytes m' n a v x
+unfolding store_bytes
+store_same_at m m' n a v x e = rw e
+
+-- among the cells of the frame
+abbrev pub InCells : Layout → ℕ → ℕ → Type 0
+InCells F s x = (s + F.vectors ≤ x) × (x < s + F.cells + 8 * F.ncells)
+
+mod _ {F : Layout} {ρ : Regs} {m : Memory} {c : Core} (apart : Apart F) (g : Agrees F ρ m c) where
+  -- a is Low's state so far and b the processor's
+  pub record Writing (a b : Core) : Type 0 where
+    pub gprs : (r : ℕ) → r < 32 → b.gpr r ≡ a.gpr r
+    pub xmms : (x : ℕ) → x < 32 → b.vec x ≡ a.vec x
+    pub highs : (x : ℕ) → x < 32 → upper F (b.high x) ≡ upper F (a.high x)
+    pub flags : b.flags ≡ a.flags
+    pub masks : b.mask ≡ a.mask
+    pub rsp : sp b ≡ sp c
+    pub cells :
+        (k : ℕ) → k < F.ncells → a.gpr (32 + k) ≡ load_bytes b.mem 8 (sp c + F.cells + 8 * k)
+    pub vectors : (k : ℕ)
+        → k < F.nvectors
+        → a.vec (32 + k) ≡ load_bytes b.mem 16 (sp c + F.vectors + F.span * k)
+    pub uppers : (k : ℕ)
+        → k < F.nvectors
+        → upper F (a.high (32 + k))
+          ≡ load_bytes b.mem (spare F) (sp c + F.vectors + F.span * k + 16)
+    pub low_perm : a.perm ≡ perm_of m
+    pub perm : b.perm ≡ c.perm
+    pub usable : (x : ℕ) → Passes (ok m x) → b.mem x ≡ a.mem x
+    pub rest : (x : ℕ) → ¬ Stores m x → ¬ (InCells F (sp c) x) → b.mem x ≡ c.mem x
+
+  -- past the area the frame is not in m
+  hidden_above : (x : ℕ)
+      → sp c + 8 * F.outgoing + F.area ≤ x
+      → x < sp c + F.top + 8 + 8 * F.incoming
+      → ¬ Passes (ok m x)
+  hidden_above x l h u = subst Passes (g.hidden x (omega, omega) λ a. omega) u
+
+  cell_hidden : (x : ℕ) → InCells F (sp c) x → ¬ Passes (ok m x)
+  cell_hidden x h = hidden_above x (omega apart) (omega apart)
+
+  pub start_Writing : (f : Flags) → Writing (set_flags (core ρ m) f) (set_flags c f)
+  start_Writing f = record {
+    gprs = g.gprs;
+    xmms = g.xmms;
+    highs = g.highs;
+    flags = refl;
+    masks = g.masks;
+    rsp = refl;
+    cells = g.cells;
+    vectors = g.vectors;
+    uppers = g.uppers;
+    low_perm = refl;
+    perm = refl;
+    usable = g.usable;
+    rest = λ x u i. refl;
+  }
+
+  -- ---- one write
+  store_as : (n A v : ℕ) {a b a' : Core}
+      → Writing a b
+      → store a n A v ≡ some a'
+      → (b' : Core) × (store b n A v ≡ some b') × Writing a' b'
+  store_as n A v {a} {b} {a'} w e = by (allowed can_write a.perm n A) refl
+    where
+      by : (t : Bool)
+          → allowed can_write a.perm n A ≡ t
+          → (b' : Core) × (store b n A v ≡ some b') × Writing a' b'
+      by false u = absurd (none-ne-some a' (rw u at e))
+      by true u =
+          let each : (k : ℕ) → k < n → Passes (can_write (perm_of m (A + k))) =
+            λ k l. rw w.low_perm at (allowed_at can_write a.perm n A (rw u tt) k l) in
+          let stored : (x : ℕ) → (A ≤ x) × (x < A + n) → Stores m x = λ x r.
+            let back : A + (x - A) ≡ x = omega in
+            let can = writes_ok m x (rw back at (each (x - A) omega)) in (can.0, can.1) in
+          let in_m : (x : ℕ) → (A ≤ x) × (x < A + n) → Passes (ok m x) = λ x r. (stored x r).0 in
+          let allow : (x : ℕ) → b.perm x ≡ c.perm x = λ x. ap (λ f. f x) w.perm in
+          let can = true_of_Passes (allowed can_write b.perm n A) (
+            allowed_of_each can_write b.perm n A
+              λ k l. rw (allow (A + k), perm_writes m c g.held (A + k) (each k l)) tt) in
+          let made : set_mem a (store_bytes a.mem n A v) ≡ a' = some-injective _ a' (rw u at e) in
+          (set_mem b (store_bytes b.mem n A v), rw can refl,
+            rw (← made) record {
+              gprs = w.gprs;
+              xmms = w.xmms;
+              highs = w.highs;
+              flags = w.flags;
+              masks = w.masks;
+              rsp = w.rsp;
+              cells = λ k l.
+                  w.cells k l
+                  ∙ load_bytes_alike b.mem (store_bytes b.mem n A v) 8 _ _ λ j r. sym (
+                      store_apart b.mem n A v _
+                        λ i. cell_hidden _ (omega apart, omega apart) (in_m _ i));
+              vectors = λ k l.
+                  let ends = cell_ends apart k F.nvectors l in
+                  let big = span_big apart in
+                  w.vectors k l
+                  ∙ load_bytes_alike b.mem (store_bytes b.mem n A v) 16 _ _ λ j r. sym (
+                      store_apart b.mem n A v _
+                        λ i. cell_hidden _ (omega apart, omega apart) (in_m _ i));
+              uppers = λ k l.
+                  let ends = cell_ends apart k F.nvectors l in
+                  let big = span_big apart in
+                  w.uppers k l
+                  ∙ load_bytes_alike b.mem (store_bytes b.mem n A v) (spare F) _ _ λ j r. sym (
+                      store_apart b.mem n A v _
+                        λ i. cell_hidden _ (omega apart, omega apart) (in_m _ i));
+              low_perm = w.low_perm;
+              perm = w.perm;
+              usable = λ x t. store_same_at b.mem a.mem n A v x (w.usable x t);
+              rest = λ x t i. store_apart b.mem n A v x (λ r. t (stored x r)) ∙ w.rest x t i;
+            })
+
+  write_bytes : {a b a' : Core} (v : ℕ) (q : Mem) (n : ℕ)
+      → RealMem q
+      → Writing a b
+      → write ρ.gpr a (to_mem q n) v ≡ some a'
+      → (b' : Core) × (write c.gpr b (to_mem q n) v ≡ some b') × Writing a' b'
+  write_bytes {b = b} v q n h w e =
+      let (b', stored, done) = store_as n (address ρ.gpr q) v w e in
+      (b', ap (λ (A : ℕ). store b n A v) (same_address c.gpr ρ.gpr q h g.gprs) ∙ stored, done)
+
+  write_cell : {a b a' : Core} (v : ℕ) (z : ℤ) (k : ℕ)
+      → k < F.ncells
+      → of_ℤ w64 z ≡ F.cells + 8 * k
+      → v < 2 ^ 64
+      → Writing a b
+      → write ρ.gpr a (to_gpr (32 + k)) v ≡ some a'
+      → (b' : Core) × (write c.gpr b (to_mem (Mem.Base rsp_reg z) 8) v ≡ some b') × Writing a' b'
+  write_cell {a} {b} {a'} v z k l o small w e =
+      let A : ℕ = sp c + F.cells + 8 * k in
+      let here : displace (sp c) z ≡ A = rw o (omega (g.high, apart.cells)) in
+      let allow : (x : ℕ) → b.perm x ≡ c.perm x = λ x. ap (λ f. f x) w.perm in
+      let can = true_of_Passes (allowed can_write b.perm 8 A) (
+        allowed_of_each can_write b.perm 8 A λ j h.
+          rw (allow (A + j), g.frame (A + j) (omega, omega apart.cells) λ b. omega (apart, b.1))
+            tt) in
+      let b' : Core = set_mem b (store_bytes b.mem 8 A v) in
+      let made : set_gpr a (32 + k) v ≡ a' = some-injective _ a' e in
+      let at_cell : (k' : ℕ)
+          → k' < F.ncells
+          → update a.gpr (32 + k) v (32 + k') ≡ load_bytes b'.mem 8 (sp c + F.cells + 8 * k') =
+        λ k' l'.
+          let apart_from : ((sp c + F.cells + 8 * k' + 8 ≤ A) ⊎ (A + 8 ≤ sp c + F.cells + 8 * k'))
+              → update a.gpr (32 + k) v (32 + k') ≡ load_bytes b'.mem 8 (sp c + F.cells + 8 * k') =
+            λ s.
+              update_other a.gpr (32 + k) v (32 + k')
+                (λ h. elim s [ inl u ↦ omega | inr u ↦ omega ])
+              ∙ w.cells k' l'
+              ∙ sym (load_bytes-store_bytes_apart b.mem 8 A v 8 _ s) in
+          elim (below_or k' k) [
+            | inl u ↦ apart_from (inl omega)
+            | inr u ↦ elim (below_or k k') [
+              | inl u' ↦ apart_from (inr omega)
+              | inr u' ↦
+                  let same : k' ≡ k = omega in
+                  rw same
+                    (update_same a.gpr (32 + k) v ∙ sym (load_bytes-store_bytes b.mem 8 A v small))
+            ]
+          ] in
+      (b', rw (here, can) refl,
+        rw (← made) record {
+          gprs = λ r h. w.gprs r h ∙ sym (update_other a.gpr (32 + k) v r λ u. omega);
+          xmms = w.xmms;
+          highs = w.highs;
+          flags = w.flags;
+          masks = w.masks;
+          rsp = w.rsp;
+          cells = at_cell;
+          vectors = λ k' l'.
+              let ends = cell_ends apart k' F.nvectors l' in
+              let big = span_big apart in
+              w.vectors k' l'
+              ∙ sym (load_bytes-store_bytes_apart b.mem 8 A v 16 _ (inl (omega apart)));
+          uppers = λ k' l'.
+              let ends = cell_ends apart k' F.nvectors l' in
+              let big = span_big apart in
+              w.uppers k' l'
+              ∙ sym (load_bytes-store_bytes_apart b.mem 8 A v (spare F) _ (inl (omega apart)));
+          low_perm = w.low_perm;
+          perm = w.perm;
+          usable = λ x t.
+              store_apart b.mem 8 A v x (λ r. cell_hidden x (omega apart, omega) t) ∙ w.usable x t;
+          rest = λ x t i. store_apart b.mem 8 A v x (λ r. i (omega apart, omega)) ∙ w.rest x t i;
+        })
+
+  write_as : {d d' : Dst} {a b a' : Core} (v : ℕ)
+      → WriteAs F d d'
+      → FitsDestination d v
+      → Writing a b
+      → write ρ.gpr a d v ≡ some a'
+      → (b' : Core) × (write c.gpr b d' v ≡ some b') × Writing a' b'
+  write_as {a = a} {b = b} {a' = a'} v (reg {r} h o) room w e = (set_gpr b r v, refl,
+      rw (← some-injective _ a' e) record {
+        gprs = λ q l. update_same_at b.gpr a.gpr r v q (w.gprs q l);
+        xmms = w.xmms;
+        highs = w.highs;
+        flags = w.flags;
+        masks = w.masks;
+        rsp = update_other b.gpr r v 4 (λ u. o (sym u)) ∙ w.rsp;
+        cells = λ k l. update_other a.gpr r v (32 + k) (λ u. omega) ∙ w.cells k l;
+        vectors = w.vectors;
+        uppers = w.uppers;
+        low_perm = w.low_perm;
+        perm = w.perm;
+        usable = w.usable;
+        rest = w.rest;
+      })
+  write_as {a = a} {b = b} {a' = a'} v (vec {x} h) room w e = (set_vec b x v, refl,
+      rw (← some-injective _ a' e) record {
+        gprs = w.gprs;
+        xmms = λ q l. update_same_at b.vec a.vec x v q (w.xmms q l);
+        highs = λ q l. update_uppers F b.high a.high x 0 0 q refl (w.highs q l);
+        flags = w.flags;
+        masks = w.masks;
+        rsp = w.rsp;
+        cells = w.cells;
+        vectors = λ k l. update_other a.vec x v (32 + k) (λ u. omega) ∙ w.vectors k l;
+        uppers = λ k l. ap (upper F) (update_other a.high x 0 (32 + k) λ u. omega) ∙ w.uppers k l;
+        low_perm = w.low_perm;
+        perm = w.perm;
+        usable = w.usable;
+        rest = w.rest;
+      })
+  write_as {a = a} {b = b} {a' = a'} v (wreg {x} h) room w e = (set_whole b x v, refl,
+      rw (← some-injective _ a' e) record {
+        gprs = w.gprs;
+        xmms = λ q l. update_same_at b.vec a.vec x (v % 2 ^ 128) q (w.xmms q l);
+        highs =
+            λ q l. update_uppers F b.high a.high x (v / 2 ^ 128) (v / 2 ^ 128) q refl (w.highs q l);
+        flags = w.flags;
+        masks = w.masks;
+        rsp = w.rsp;
+        cells = w.cells;
+        vectors = λ k l. update_other a.vec x (v % 2 ^ 128) (32 + k) (λ u. omega) ∙ w.vectors k l;
+        uppers = λ k l.
+            ap (upper F) (update_other a.high x (v / 2 ^ 128) (32 + k) λ u. omega) ∙ w.uppers k l;
+        low_perm = w.low_perm;
+        perm = w.perm;
+        usable = w.usable;
+        rest = w.rest;
+      })
+  write_as v (bytes {a = q} {n} h) room w e = write_bytes v q n h w e
+  write_as v (cell {k} {z} l o) room w e = write_cell v z k l o room w e
+
+  pub writes_as : {ds ds' : List Dst} (vs vs' : List ℕ) {a b a' : Core}
+      → WritesAs F ds ds'
+      → DestinationsFit ds vs
+      → Prefix ds vs vs'
+      → Writing a b
+      → write_all ρ.gpr ds vs a ≡ some a'
+      → (b' : Core) × (write_all c.gpr ds' vs' b ≡ some b') × Writing a' b'
+  writes_as {ds' = []} vs vs' {a} {b} {a'} none_left rooms same w e =
+      (b, refl, rw (← some-injective _ a' e) w)
+  writes_as [] vs' {a' = a'} (one_more h t) rooms same w e = absurd (none-ne-some a' e)
+  writes_as (v ∷ vs) [] (one_more h t) rooms same w e = absurd same
+  writes_as {ds = d ∷ ds} (v ∷ vs) (v' ∷ vs') {a} {b} {a'} (one_more {d' = d'} {ds' = ds'} h t)
+        rooms same w e =
+      by (write ρ.gpr a d v) refl λ x y. writes_as vs vs' t rooms.1 same.1
+    where
+      by : (o : Option Core)
+          → write ρ.gpr a d v ≡ o
+          → ((x y : Core)
+              → Writing x y
+              → write_all ρ.gpr ds vs x ≡ some a'
+              → (b' : Core) × (write_all c.gpr ds' vs' y ≡ some b') × Writing a' b')
+          → (b' : Core) × (write_all c.gpr (d' ∷ ds') (v' ∷ vs') b ≡ some b') × Writing a' b'
+      by none u ih = absurd (none-ne-some a' (rw u at e))
+      by (some x) u ih =
+          let (y, written, next) = write_as v h rooms.0 w u in
+          let (b', more, done) = ih x y next (rw u at e) in (b', rw (same.0, written) more, done)
+
+  -- ---- the end of an instruction
+  finished : {d c' : Core}
+      → Writing d c'
+      → IsWellFormed c'
+      → Continues F (from_core ρ d) (refill m d.mem m.world) c c'
+  finished {d} {c'} w fits =
+      let same : sp c' ≡ sp c = w.rsp in
+      let byte : (x : ℕ)
+          → Body F (sp c) x
+          → ¬ (Area F (sp c) x)
+          → ¬ (InCells F (sp c) x)
+          → c.mem x ≡ c'.mem x =
+        λ x b a i. sym (w.rest x (λ t. subst Passes (g.hidden x b a) t.0) i) in
+      record {
+        agrees = record {
+          fits = fits;
+          gprs = w.gprs;
+          xmms = w.xmms;
+          highs = w.highs;
+          flags = w.flags;
+          masks = w.masks;
+          cells = λ k l. rw same (w.cells k l);
+          vectors = λ k l. rw same (w.vectors k l);
+          uppers = λ k l. rw same (w.uppers k l);
+          ins = λ k l.
+              g.ins k l
+              ∙ rw same (
+                  load_bytes_alike c.mem c'.mem 8 _ _
+                    λ j r. byte _ (omega, omega) (λ a. omega apart) λ i. omega apart);
+          outs = λ k l.
+              g.outs k l
+              ∙ rw same (
+                  load_bytes_alike c.mem c'.mem 8 _ _
+                    λ j r. byte _ (omega, omega apart) (λ a. omega) λ i. omega apart);
+          usable = w.usable;
+          held = g.held ∙ sym w.perm;
+          rom = g.rom ∙ sym (rom_by c' c w.perm);
+          frame = λ x b a. ap (λ f. f x) w.perm ∙ g.frame x (rw same at b) (rw same at a);
+          hidden = λ x b a. g.hidden x (rw same at b) (rw same at a);
+          high = rw same g.high;
+        };
+        rsp = same;
+        outside = λ x t b. w.rest x t λ i. b (omega, omega apart);
+        back = λ k l. w.rest _ (λ u. hidden_above _ (omega apart) omega u.0) λ i. omega apart;
+      }
+
+pub Micro-same : (F : Layout) (apart : Apart F) (μ μ' : Micro)
+    → ReadsAs F μ.reads μ'.reads
+    → WritesAs F μ.writes μ'.writes
+    → KeepsRanges μ
+    → KeepsRanges μ'
+    → RunsAs μ μ'
+    → (ρ : Regs) (m : Memory) (c d : Core) → Agrees F ρ m c
+    → perform μ (core ρ m) ≡ some d
+    → (c' : Core) × (perform μ' c ≡ some c')
+      × Continues F (from_core ρ d) (refill m d.mem m.world) c c'
+unfolding perform
+Micro-same F apart μ μ' reads writes sound sound' runs ρ m c d g e =
+    read_first (read_all (core ρ m) μ.reads) refl
+  where
+    written : (vs : List ℕ)
+        → read_all c μ'.reads ≡ some (cuts 0 μ'.reads vs)
+        → (r : List ℕ × Flags) → write_all ρ.gpr μ.writes r.0 (set_flags (core ρ m) r.1) ≡ some d
+        → Alike μ.writes (some r) (μ'.run (cuts 0 μ'.reads vs) ρ.flags)
+        → DestinationsFit μ.writes r.0
+        → (o : Answer) → μ'.run (cuts 0 μ'.reads vs) ρ.flags ≡ o
+        → (c' : Core) × ((read_all c μ'.reads >>= λ vs'.
+              μ'.run vs' c.flags >>= λ r. write_all c.gpr μ'.writes r.0 (set_flags c r.1))
+            ≡ some c')
+          × Continues F (from_core ρ d) (refill m d.mem m.world) c c'
+    written vs seen r step alike rooms none u = absurd (rw u at alike)
+    written vs seen r step alike rooms (some y) u =
+        let same = rw u at alike in
+        let (c', done, w) =
+          writes_as apart g r.0 y.0 writes rooms same.1 (start_Writing apart g r.1) step in
+        let run' : μ'.run (cuts 0 μ'.reads vs) c.flags ≡ some y =
+          ap (μ'.run (cuts 0 μ'.reads vs)) g.flags ∙ u in
+        let full : perform μ' c ≡ some c' = rw (seen, run', same.0) done in
+        (c', full,
+          finished apart g w
+            (IfSome_found (Kept c) (perform μ' c) c' (perform-Kept μ' c sound' g.fits) full).1)
+
+    ran : (vs : List ℕ)
+        → read_all c μ'.reads ≡ some (cuts 0 μ'.reads vs)
+        → (μ.run vs ρ.flags >>= λ r. write_all ρ.gpr μ.writes r.0 (set_flags (core ρ m) r.1))
+          ≡ some d
+        → Alike μ.writes (μ.run vs ρ.flags) (μ'.run (cuts 0 μ'.reads vs) ρ.flags)
+        → IfSome (μ.run vs ρ.flags) (λ x. DestinationsFit μ.writes x.0)
+        → (o : Answer) → μ.run vs ρ.flags ≡ o
+        → (c' : Core) × ((read_all c μ'.reads >>= λ vs'.
+              μ'.run vs' c.flags >>= λ r. write_all c.gpr μ'.writes r.0 (set_flags c r.1))
+            ≡ some c')
+          × Continues F (from_core ρ d) (refill m d.mem m.world) c c'
+    ran vs seen step alike rooms none u = absurd (none-ne-some d (rw u at step))
+    ran vs seen step alike rooms (some r) u =
+        written vs seen r (rw u at step) (rw u at alike) (rw u at rooms)
+          (μ'.run (cuts 0 μ'.reads vs) ρ.flags) refl
+
+    read_first : (o : Option (List ℕ))
+        → read_all (core ρ m) μ.reads ≡ o
+        → (c' : Core) × ((read_all c μ'.reads >>= λ vs.
+              μ'.run vs c.flags >>= λ r. write_all c.gpr μ'.writes r.0 (set_flags c r.1))
+            ≡ some c')
+          × Continues F (from_core ρ d) (refill m d.mem m.world) c c'
+    read_first none u = absurd (none-ne-some d (rw u at e))
+    read_first (some vs) u =
+        let all = reads_as apart g reads u in
+        ran vs all.seen (rw u at e) (runs vs all.count all.fits ρ.flags) (sound vs all.fits ρ.flags)
+          (μ.run vs ρ.flags) refl

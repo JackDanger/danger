@@ -1,0 +1,685 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks that an executable was compiled from the MIR that was proved. It compiles nothing.
+//!
+//! The executable may hold more code than that MIR. A verified program calls only its own functions.
+
+ghost {
+  from Rattle.codegen.specs.Internal.Index use Every, ReturnsStatus, declarations_of, signature_in
+};
+ghost { from Rattle.codegen.specs.Internal.Maps use EntriesMeet, ValuesMeet };
+ghost { from Rattle.codegen.specs.Internal.Pieces use IsLinked };
+ghost { from Rattle.codegen.specs.Internal.Pointed use pointed_in };
+ghost {
+  from Rattle.codegen.specs.Internal.Sides use
+    IsArranged, AreIn, AreKept, Covers, CoversCrate, CoversDeclaration, CoversFunction, Fits,
+    FitsAt, HasAllCode, HasMore, HasSame, IsAgreed, IsAt, IsDeclaredIn, IsNotedIn, IsPlaced,
+    SuitsItsId, UsedOnesFit, has_tables, heads_in, known_in, led_to_by
+};
+ghost { from Rattle.codegen.specs.Program use IsBuiltFrom, code_of };
+ghost { from Rattle.mir.specs.Bodies use body_of };
+ghost { from RattleBehavior.Budget use RuntimeConfig };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleTables.Table use IsIn };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+pub(crate) mod at_once;
+
+use crate::code::uncompiled::check_has_code;
+use crate::convention::Convention;
+use crate::files::Origin;
+use crate::index::{Index, returns_status};
+use crate::locals::check_locals;
+use crate::unit::find;
+use crate::{BuildError, Linked, Named, Unit, pointed, unneeded};
+use base::ItemId;
+use limits::CompilationConfig;
+use link::Rope;
+use mir::{Body, Declaration, Generics, PackedDeclaration, PackedFunction};
+use std::collections::{HashMap, HashSet};
+
+/// Gives the linked bytes, if they have the code of each of the crates' items, and the crates meet that
+/// code's assumptions. Those are recorded by piece, so they include what its other items assume.
+#[never_panics]
+pub fn executable_for<'a, level l>(
+    crates: &[Unit],
+    main: ItemId,
+    limits: CompilationConfig,
+    linked: &'a Linked,
+) -> Result<&'a Rope, BuildError>
+where
+    l >= 1,
+    logic l
+    ensures {
+        IfOk result (λ bytes. (config : RuntimeConfig)
+          → IsLinked config linked.now
+          → IsBuiltFrom limits config (map code_of crates.now) main bytes.now)
+    }
+{
+    check_linked(crates, main, limits, linked)?;
+    check_locals(crates, linked)?;
+    Ok(linked.bytes())
+}
+
+/// The same check, for a build that has a theorem of its own. Nothing may point to
+/// the functions in `thunkless`, and those in `whole` have their thunks or recipes.
+#[never_panics]
+pub fn check_origins(
+    crates: &[Unit],
+    main: ItemId,
+    linked: &Linked,
+    thunkless: &[ItemId],
+    whole: &[ItemId],
+) -> Result<(), BuildError>
+    ensures {
+        IfOk result λ _.
+          (it : Covers linked.now.origins crates.now main) × AreIn it.sides.omitted thunkless.now
+          × AreKept it.sides whole.now
+    }
+{
+    let sides = covered(crates, main, linked.origins(), thunkless, whole, false)?;
+    sides.check_kept(whole)?;
+    Ok(())
+}
+
+#[never_panics]
+fn check_linked(
+    crates: &[Unit],
+    main: ItemId,
+    limits: CompilationConfig,
+    linked: &Linked,
+) -> Result<(), BuildError>
+    ensures has_main { IfOk result (λ _. linked.now.main ≡ main) }
+    ensures has_limits { IfOk result (λ _. linked.now.limits ≡ limits) }
+    ensures covers {
+        IfOk result λ _. (it : Covers linked.now.origins crates.now main) × HasAllCode it.sides
+    }
+{
+    if linked.main().to_bits() != main.to_bits() {
+        return Err(BuildError::NoMain);
+    }
+    if !linked.limits().is_same(limits) {
+        return Err(BuildError::OtherLimits);
+    }
+    check_main_exists(crates, main)?;
+    covered(crates, main, linked.origins(), &[], &[], true)?;
+    Ok(())
+}
+
+#[never_panics]
+fn check_main_exists(crates: &[Unit], main: ItemId) -> Result<(), BuildError> {
+    for unit in crates {
+        if find(unit.functions(), main).is_some() {
+            return Ok(());
+        }
+    }
+    Err(BuildError::NoMain)
+}
+
+#[never_panics]
+pub(crate) fn covered<'a>(
+    crates: &'a [Unit],
+    main: ItemId,
+    origins: &'a [Origin],
+    thunkless: &[ItemId],
+    roots: &[ItemId],
+    has_all_code: bool,
+) -> Result<Sides<'a>, BuildError>
+    ensures placed { IfOk result IsPlaced }
+    ensures covers {
+        IfOk result λ sides.
+          (it : Covers origins.now crates.now main) × AreIn it.sides.omitted thunkless.now
+          × (it.sides ≡ sides)
+    }
+    ensures code { IfOk result λ sides. sides.has_all_code ≡ has_all_code }
+{
+    let mut needed = roots.to_vec();
+    'crates: for unit in crates {
+        'functions: for named in unit.functions() {
+            crate::scopes::add_ids(&named.item().get(), &mut needed);
+        }
+    }
+    let sides = arranged(crates, main, origins, thunkless, needed, has_all_code)?;
+    sides.check_crates(crates)?;
+    Ok(sides)
+}
+
+/// All but the check of each item.
+#[never_panics]
+fn arranged<'a>(
+    crates: &'a [Unit],
+    main: ItemId,
+    origins: &'a [Origin],
+    thunkless: &[ItemId],
+    needed: Vec<ItemId>,
+    has_all_code: bool,
+) -> Result<Sides<'a>, BuildError>
+    ensures { IfOk result (IsArranged origins.now crates.now main thunkless.now has_all_code) }
+{
+    let index = Index::new(crates)?;
+    let (places, used) = Places::new(crates, origins);
+    let (mut omitted, with_tables) = parts_of(origins);
+    add_ids(
+        &unneeded::recipes(crates, &with_tables, needed),
+        &mut omitted,
+    );
+    add_ids(thunkless, &mut omitted);
+    let sides = Sides {
+        crates,
+        main,
+        index,
+        functions: crate::copies::present::function_ids(crates),
+        origins,
+        used,
+        conventions: conventions_of(origins),
+        omitted,
+        with_tables,
+        places,
+        has_all_code,
+    };
+
+    sides.check_used()?;
+    Ok(sides)
+}
+
+/// The proved program, and the origins of the executable's code.
+#[derive(Drop)]
+pub(crate) struct Sides<'a> {
+    pub(crate) crates: &'a [Unit],
+    pub(crate) main: ItemId,
+    pub(crate) index: Index,
+    /// The ids of the crates' functions.
+    pub(crate) functions: HashSet<u64>,
+    /// If not, the caller's own theorem has the code of some more functions.
+    pub(crate) has_all_code: bool,
+
+    pub(crate) origins: &'a [Origin],
+    /// The positions of the origins that have some of the program's items.
+    used: Vec<usize>,
+    /// The convention of each generic function, from the piece that defines it.
+    conventions: HashMap<u64, &'a Convention>,
+    /// As in all the origins.
+    pub(crate) omitted: HashSet<u64>,
+    with_tables: HashSet<u64>,
+    places: Places<'a>,
+}
+
+impl<'a> Sides<'a> {
+    #[never_panics]
+    fn check_crates(&self, all: &[Unit]) -> Result<(), BuildError>
+        requires placed { IsPlaced self.now }
+        requires fit { UsedOnesFit self.now }
+        ensures { IfOk result (λ _. Every (CoversCrate self.now) all.now) }
+    {
+        for it in all {
+            self.check_crate(it)?;
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_crate(&self, unit: &Unit) -> Result<(), BuildError>
+        requires placed { IsPlaced self.now }
+        requires fit { UsedOnesFit self.now }
+        ensures { IfOk result (λ _. CoversCrate self.now unit.now) }
+    {
+        self.check_functions(unit.functions())?;
+        self.check_declarations(unit.declarations())?;
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_functions(&self, all: &[Named<PackedFunction>]) -> Result<(), BuildError>
+        requires placed { IsPlaced self.now }
+        requires fit { UsedOnesFit self.now }
+        ensures { IfOk result (λ _. Every (CoversFunction self.now) all.now) }
+    {
+        for it in all {
+            self.check_function(it)?;
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_function(&self, named: &Named<PackedFunction>) -> Result<(), BuildError>
+        requires placed { IsPlaced self.now }
+        requires fit { UsedOnesFit self.now }
+        ensures { IfOk result (λ _. CoversFunction self.now named.now) }
+    {
+        let origin = self.fitting_origin(named)?;
+        check_same_function(origin.unit().functions(), named)?;
+        self.check_id(named)?;
+
+        let id = named.id();
+        check_has_code(id, origin.uncompiled())?;
+
+        let function = named.item().get();
+        crate::scopes::check(self, id, &function)?;
+        self.check_pointed(function.body)?;
+        self.check_listed(id, function.generics)?;
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_pointed(&self, body: Body<'_>) -> Result<(), BuildError>
+        ensures { IfOk result (λ _. AreKept self.now (pointed_in (body_of body))) }
+    {
+        let mut ids = Vec::new();
+        pointed::add_body(body, &mut ids);
+        self.check_kept(ids.as_slice())
+    }
+
+    #[never_panics]
+    fn check_listed(&self, id: ItemId, generics: Generics<'_>) -> Result<(), BuildError>
+        ensures {
+            IfOk result
+              λ _. has_tables self.now id ≡ true → AreKept self.now (heads_in generics)
+        }
+    {
+        if !self.with_tables.contains(&id.to_bits()) {
+            return Ok(());
+        }
+        let mut ids = Vec::new();
+        pointed::add_heads(generics.terms, &mut ids);
+        self.check_kept(ids.as_slice())
+    }
+
+    #[never_panics]
+    fn check_kept(&self, all: &[ItemId]) -> Result<(), BuildError>
+        ensures { IfOk result (λ _. AreKept self.now all.now) }
+    {
+        for it in all {
+            if self.omitted.contains(&it.to_bits()) {
+                return Err(left_out(self.crates, *it));
+            }
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_declarations(&self, all: &[Named<PackedDeclaration>]) -> Result<(), BuildError>
+        requires placed { IsPlaced self.now }
+        requires fit { UsedOnesFit self.now }
+        ensures { IfOk result (λ _. Every (CoversDeclaration self.now) all.now) }
+    {
+        for it in all {
+            self.check_declaration(it)?;
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_declaration(&self, named: &Named<PackedDeclaration>) -> Result<(), BuildError>
+        requires placed { IsPlaced self.now }
+        requires fit { UsedOnesFit self.now }
+        ensures { IfOk result (λ _. CoversDeclaration self.now named.now) }
+    {
+        let origin = self.fitting_origin(named)?;
+        check_same_declaration(origin.unit().declarations(), named)?;
+
+        let id = named.id();
+        let is_kept = !self.omitted.contains(&id.to_bits());
+        let ids = led_to_by(id, is_kept, named.item().get());
+        self.check_kept(ids.as_slice())?;
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_assumptions(&self, all: &[Named<PackedDeclaration>]) -> Result<(), BuildError>
+        requires { IsPlaced self.now }
+        ensures { IfOk result (λ _. Every (IsDeclaredIn self.now) all.now) }
+    {
+        for it in all {
+            self.check_assumption(it)?;
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_assumption(&self, named: &Named<PackedDeclaration>) -> Result<(), BuildError>
+        requires { IsPlaced self.now }
+        ensures { IfOk result (λ _. IsDeclaredIn self.now named.now) }
+    {
+        let Some(own) = self.declaration(named.id()) else {
+            return Err(BuildError::StaleDeclaration(named.name().clone()));
+        };
+        if !is_same_declaration(own, named) {
+            return Err(BuildError::StaleDeclaration(named.name().clone()));
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    pub(crate) fn declaration(&self, id: ItemId) -> Option<&'a Named<PackedDeclaration>>
+        requires { IsPlaced self.now }
+        ensures { IfSome result (λ it. IsIn it.now (declarations_of self.now.crates.now)) }
+    {
+        let own = self.places.declarations.get(&id.to_bits())?;
+        Some(*own)
+    }
+
+    #[never_panics]
+    fn check_conventions(&self, all: &[Named<Convention>]) -> Result<(), BuildError>
+        ensures { IfOk result (λ _. Every (IsAgreed self.now) all.now) }
+    {
+        for it in all {
+            self.check_convention(it)?;
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_convention(&self, named: &Named<Convention>) -> Result<(), BuildError>
+        ensures { IfOk result (λ _. IsAgreed self.now named.now) }
+    {
+        let Some(own) = self.convention(named.id()) else {
+            return Err(BuildError::NotCompiled(named.name().clone()));
+        };
+        if !own.is_same(named.item()) {
+            return Err(BuildError::StaleConvention(named.name().clone()));
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_used(&self) -> Result<(), BuildError>
+        requires { IsPlaced self.now }
+        ensures { IfOk result (λ _. UsedOnesFit self.now) }
+    {
+        self.check_origins(self.used.as_slice())?;
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_origins(&self, all: &[usize]) -> Result<(), BuildError>
+        requires placed { IsPlaced self.now }
+        requires inside { Every (◌< length self.now.origins.now) all.now }
+        ensures { IfOk result (λ _. Every (FitsAt self.now) all.now) }
+    {
+        for it in all {
+            self.check_origin(it)?;
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn check_origin(&self, position: &usize) -> Result<(), BuildError>
+        requires placed { IsPlaced self.now }
+        requires inside { position.now < length self.now.origins.now }
+        ensures { IfOk result (λ _. FitsAt self.now position.now) }
+    {
+        let origin = origin_at(self.origins, *position);
+        self.check_assumptions(origin.declarations())?;
+        self.check_conventions(origin.conventions())?;
+        Ok(())
+    }
+
+    #[never_panics]
+    fn fitting_origin<T>(&self, named: &Named<T>) -> Result<&'a Origin, BuildError>
+        requires placed { IsPlaced self.now }
+        requires fit { UsedOnesFit self.now }
+        ensures { IfOk result (λ it. Fits self.now it.now) }
+    {
+        match self.origin(named.id()) {
+            Some(origin) => Ok(origin),
+            None => Err(BuildError::NotCompiled(named.name().clone())),
+        }
+    }
+
+    #[never_panics]
+    fn origin(&self, id: ItemId) -> Option<&'a Origin>
+        requires placed { IsPlaced self.now }
+        requires fit { UsedOnesFit self.now }
+        ensures { IfSome result (λ it. Fits self.now it.now) }
+    {
+        let place = self.places.origins.get(&id.to_bits())?;
+        let position = self.used[*place];
+        Some(origin_at(self.origins, position))
+    }
+
+    #[never_panics]
+    fn check_id(&self, named: &Named<PackedFunction>) -> Result<(), BuildError>
+        ensures { IfOk result (λ _. SuitsItsId self.now named.now) }
+    {
+        let id = named.id();
+        if self.index.declares(id) {
+            return Err(BuildError::SameId(id));
+        }
+        if !is_fit_if_main(self.main, named) {
+            return Err(BuildError::NoMain);
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn convention(&self, id: ItemId) -> Option<&&'a Convention>
+        ensures { IfSome result (λ it. known_in self.now id ≡ some (signature_in it.now.now)) }
+    {
+        self.conventions.get(&id.to_bits())
+    }
+}
+
+#[never_panics]
+fn left_out(crates: &[Unit], id: ItemId) -> BuildError {
+    for unit in crates {
+        if let Some(function) = find(unit.functions(), id) {
+            return BuildError::LeftOut(function.name().clone());
+        }
+        if let Some(declaration) = find(unit.declarations(), id) {
+            return BuildError::LeftOut(declaration.name().clone());
+        }
+    }
+    BuildError::Missing(id)
+}
+
+#[never_panics]
+fn led_to_by(id: ItemId, is_kept: bool, declaration: Declaration<'_>) -> Vec<ItemId>
+    ensures { result ≡ led_to_by id is_kept declaration }
+{
+    let mut ids = Vec::new();
+    match declaration {
+        Declaration::Type(it) if is_kept => pointed::add_heads(it.generics.terms, &mut ids),
+        Declaration::Impl(it) if is_kept => {
+            pointed::add_heads(it.generics.terms, &mut ids);
+            pointed::add_methods(it.methods, &mut ids);
+        }
+        Declaration::Static(it) => {
+            ids.push(id);
+            pointed::add_constant(&it.initial, &mut ids);
+            pointed::add_static_heads(&it, &mut ids);
+        }
+        Declaration::ThreadLocal(_) => ids.push(id),
+        _ => {}
+    }
+    ids
+}
+
+#[never_panics]
+fn parts_of(origins: &[Origin]) -> (HashSet<u64>, HashSet<u64>)
+    ensures { Every (IsNotedIn result.0 result.1) origins.now }
+{
+    let (mut omitted, mut with_tables) = (HashSet::new(), HashSet::new());
+    for origin in origins {
+        add_ids(origin.omitted(), &mut omitted);
+        add_ids(origin.with_tables(), &mut with_tables);
+    }
+    (omitted, with_tables)
+}
+
+#[never_panics]
+fn add_ids(ids: &[ItemId], out: &mut HashSet<u64>)
+    ensures { HasMore out.old ids.now out.new }
+{
+    for id in ids {
+        out.insert(id.to_bits());
+    }
+}
+
+#[never_panics]
+fn origin_at(origins: &[Origin], position: usize) -> &Origin
+    requires { position < length origins.now }
+    ensures { IsAt origins.now position result.now }
+{
+    &origins[position]
+}
+
+#[never_panics]
+fn is_fit_if_main(main: ItemId, named: &Named<PackedFunction>) -> bool
+    ensures { result ≡ true → named.now.id ≡ main → ReturnsStatus named.now.item }
+{
+    if named.id().to_bits() != main.to_bits() {
+        return true;
+    }
+    returns_status(&named.item().get())
+}
+
+#[never_panics]
+fn check_same_function(
+    compiled: &[Named<PackedFunction>],
+    named: &Named<PackedFunction>,
+) -> Result<(), BuildError>
+    ensures { IfOk result (λ _. HasSame compiled.now named.now) }
+{
+    let Some(own) = find(compiled, named.id()) else {
+        return Err(BuildError::NotCompiled(named.name().clone()));
+    };
+    if !is_same_function(own, named) {
+        return Err(BuildError::OtherMir(named.name().clone()));
+    }
+    Ok(())
+}
+
+#[never_panics]
+pub(crate) fn is_same_function(a: &Named<PackedFunction>, b: &Named<PackedFunction>) -> bool
+    ensures { result ≡ true → (a.now.id ≡ b.now.id) × (a.now.item ≡ b.now.item) }
+{
+    a.id().to_bits() == b.id().to_bits() && a.item().is_same(b.item())
+}
+
+#[never_panics]
+fn check_same_declaration(
+    compiled: &[Named<PackedDeclaration>],
+    named: &Named<PackedDeclaration>,
+) -> Result<(), BuildError>
+    ensures { IfOk result (λ _. HasSame compiled.now named.now) }
+{
+    let Some(own) = find(compiled, named.id()) else {
+        return Err(BuildError::NotCompiled(named.name().clone()));
+    };
+    if !is_same_declaration(own, named) {
+        return Err(BuildError::OtherMir(named.name().clone()));
+    }
+    Ok(())
+}
+
+#[never_panics]
+fn is_same_declaration(a: &Named<PackedDeclaration>, b: &Named<PackedDeclaration>) -> bool
+    ensures { result ≡ true → (a.now.id ≡ b.now.id) × (a.now.item ≡ b.now.item) }
+{
+    a.id().to_bits() == b.id().to_bits() && a.item().is_same(b.item())
+}
+
+#[never_panics]
+fn conventions_of(origins: &[Origin]) -> HashMap<u64, &Convention> {
+    let mut conventions = HashMap::new();
+    for origin in origins {
+        for named in origin.conventions() {
+            if find(origin.unit().functions(), named.id()).is_some() {
+                conventions.insert(named.id().to_bits(), named.item());
+            }
+        }
+    }
+    conventions
+}
+
+/// Where to look for each item.
+#[derive(Drop)]
+struct Places<'a> {
+    declarations: HashMap<u64, &'a Named<PackedDeclaration>>,
+    /// A position in `used`.
+    origins: HashMap<u64, usize>,
+}
+
+impl<'a> Places<'a> {
+    #[never_panics]
+    fn new(crates: &'a [Unit], origins: &[Origin]) -> (Self, Vec<usize>)
+        ensures used { Every (◌< length origins.now) result.1 }
+        ensures origins { ValuesMeet (◌< length result.1) result.0.origins }
+        ensures declarations {
+            ValuesMeet (λ it. IsIn it.now (declarations_of crates.now)) result.0.declarations
+        }
+    {
+        let (mut declarations, mut proved) = (HashMap::new(), HashMap::new());
+        'crates: for position in 0..crates.len() {
+            add_declarations(crates, position, &mut declarations);
+            add_items(&crates[position], position, &mut proved);
+        }
+
+        let (mut places, mut used) = (HashMap::new(), Vec::new());
+        'origins: for position in 0..origins.len() {
+            let unit = origins[position].unit();
+            if has_any(unit, &proved) {
+                add_items(unit, used.len(), &mut places);
+                used.push(position);
+            }
+        }
+        let places = Places {
+            declarations,
+            origins: places,
+        };
+        (places, used)
+    }
+}
+
+#[never_panics]
+pub(crate) fn add_declarations<'a>(
+    crates: &'a [Unit],
+    position: usize,
+    out: &mut HashMap<u64, &'a Named<PackedDeclaration>>,
+)
+    requires inside { position < length crates.now }
+    requires listed { ValuesMeet (λ it. IsIn it.now (declarations_of crates.now)) out.old }
+    ensures listed { ValuesMeet (λ it. IsIn it.now (declarations_of crates.now)) out.new }
+    ensures by_id {
+        EntriesMeet (λ id it. it.now.id ≡ id) out.old → EntriesMeet (λ id it. it.now.id ≡ id) out.new
+    }
+{
+    for declaration in crates[position].declarations() {
+        out.insert(declaration.id().to_bits(), declaration);
+    }
+}
+
+#[never_panics]
+fn add_items(unit: &Unit, position: usize, out: &mut HashMap<u64, usize>)
+    ensures {
+        (count : ℕ)
+        → position < count
+        → ValuesMeet (◌< count) out.old
+        → ValuesMeet (◌< count) out.new
+    }
+{
+    for function in unit.functions() {
+        out.insert(function.id().to_bits(), position);
+    }
+    for declaration in unit.declarations() {
+        out.insert(declaration.id().to_bits(), position);
+    }
+}
+
+#[never_panics]
+fn has_any(unit: &Unit, ids: &HashMap<u64, usize>) -> bool {
+    has_one_of(unit.functions(), ids) || has_one_of(unit.declarations(), ids)
+}
+
+#[never_panics]
+fn has_one_of<T>(items: &[Named<T>], ids: &HashMap<u64, usize>) -> bool {
+    for item in items {
+        if ids.contains_key(&item.id().to_bits()) {
+            return true;
+        }
+    }
+    false
+}

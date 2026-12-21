@@ -1,0 +1,234 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the logic needs to say of MIR's types and values, without owning anything.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Expressions use impl_of, offset_by
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use pos, positive_part, ℤ
+from RattleLanguage.Bytes use Bytes, from_offset
+from RattleLanguage.Floats use FloatTy
+from RattleLanguage.Layout use Layout, has_overlaid_fields, layout_of, shape_of
+from RattleLanguage.Layout.Scalars use is_byte, unit_layout
+from RattleLanguage.Layout.Shapes use Field, Shape, array_shape, read_variant
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use IntTy, Ty
+from RattleLanguage.Target use Target, address_space, unsigned_word, word_bytes
+from RattleLanguage.Types use Concrete, Declarations, instance_of, scalar, variants_of
+from RattleLanguage.Value use
+    Pointer, Value, Values, aggregate, bool, int, next_value, no_provenance, no_values, ptr, unit
+from RattleMachine.Machine use start
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub IsPowerOfTwo : ℕ → Type 0
+IsPowerOfTwo n = (exponent : ℕ) × (2 ^ exponent ≡ n)
+
+-- What `Target` says of its numbers. The logic is proved for every such target.
+pub record IsValidTarget (target : Target) : Type 0 where
+  pub pointer_align : IsPowerOfTwo target.pointer_align
+  pub int_max_align : IsPowerOfTwo target.int_max_align
+  pub max_atomic_size : IsPowerOfTwo target.max_atomic_size
+  pub page_size : IsPowerOfTwo target.page_size
+  pub pointers_fit : target.pointer_align ≤ word_bytes target
+  pub has_futexes : 4 ≤ target.max_atomic_size
+
+abbrev pub or_else : {A : Type 0} → A → Option A → A
+or_else _ (some a) = a
+or_else default none = default
+
+abbrev pub offset_in : List Field → (index : ℕ) → ℕ
+offset_in [] _ = 0
+offset_in (field ∷ _) zero = field.offset
+offset_in (_ ∷ fields) (suc index) = offset_in fields index
+
+-- One value for each type. Unlike `Values`, antt can infer it a field at a time.
+abbrev pub FieldValues : List Concrete → Type 0
+FieldValues [] = Unit {0}
+FieldValues (_ ∷ types) = Value × FieldValues types
+
+mod _ ⦃D : Declarations⦄ where
+  unfoldable pub layout_if_any : Concrete → Option Layout
+  layout_if_any c = layout_of D c
+
+  -- These mean something only for a type that has a layout.
+  unfoldable pub layout_for : Concrete → Layout
+  layout_for c = or_else unit_layout (layout_if_any c)
+
+  unfoldable pub shape_for : Concrete → Shape
+  shape_for c = or_else (record (array_shape unit_layout 0) { variants = [] }) (shape_of D c)
+
+  abbrev pub fields_for : Concrete → (variant : ℕ) → List Field
+  fields_for c k = or_else [] (get_elem? (shape_for c).variants k)
+
+  abbrev pub type_size : Concrete → ℕ
+  type_size c = (layout_for c).size
+
+  abbrev pub type_align : Concrete → ℕ
+  type_align c = (layout_for c).align
+
+  unfoldable pub field_pointer : Concrete → (variant index : ℕ) → Pointer → Pointer
+  field_pointer c k index p = offset_by p (offset_in (fields_for c k) index)
+
+  pub record HasLayout (c : Concrete) : Type 0 where
+    pub found : layout_if_any c ≡ some (layout_for c)
+
+  pub record HasType (c : Concrete) (v : Value) : Type 0 where
+    pub has_layout : HasLayout c
+    pub bytes : Bytes
+    pub encodes : (layout_for c).encode 0 v ≡ some bytes
+
+  -- A value of the type could lie at this address.
+  pub record IsPlace (c : Concrete) (p : Pointer) : Type 0 where
+    pub has_layout : HasLayout c
+    -- So its fields are aligned too.
+    pub valid_target : IsValidTarget D.target
+    pub aligned : p.address % type_align c ≡ 0
+    pub not_null : 0 < p.address
+    pub in_space : p.address + type_size c < address_space D.target
+
+  -- The packing that a type asks of its fields' alignments.
+  abbrev pub pack_of : Concrete → Option ℕ
+  pack_of (instance_of id _) =
+      elim (D.types id) [ some definition ↦ definition.repr.pack | none ↦ none ]
+  pack_of _ = none
+
+  -- A type whose fields have their own places, and whose value is built from its fields' values.
+  abbrev pub Splits : Concrete → Type 0
+  Splits c = (pack_of c ≡ none) × (has_overlaid_fields D c ≡ false)
+
+  unfoldable pub hides_niche : Concrete → Bool
+  hides_niche (instance_of id _) = elim (D.types id) [
+    | some definition ↦ definition.hides_niche
+    | none ↦ false
+  ]
+  hides_niche _ = false
+
+  -- The range that a `repr` restricts the type to, as for `char`.
+  unfoldable pub valid_range : Concrete → Option (ℕ × ℕ)
+  valid_range (instance_of id _) = elim (D.types id) [
+    | some definition ↦ definition.repr.valid
+    | none ↦ none
+  ]
+  valid_range _ = none
+
+  -- A struct, an enum or an array, with the field types of each variant. Any fields make a value.
+  pub record HasVariants (c : Concrete) (hides : Bool) (variants : List (List Concrete))
+      : Type 0 where
+    pub variants_are : variants_of D c ≡ some variants
+    pub hides_is : hides_niche c ≡ hides
+    pub unrestricted : valid_range c ≡ none
+
+  pub record IsVariant (c : Concrete) (hides : Bool) (k : ℕ) (types : List Concrete) : Type 0 where
+    pub variants : List (List Concrete)
+    pub has_variants : HasVariants c hides variants
+    pub found : get_elem? variants k ≡ some types
+
+abbrev pub unit_type : Concrete
+unit_type = scalar Ty.unit
+
+abbrev pub bool_type : Concrete
+bool_type = scalar Ty.bool
+
+abbrev pub int_type : IntTy → Concrete
+int_type ty = scalar (Ty.int ty)
+
+abbrev pub raw_pointer_type : Concrete
+raw_pointer_type = scalar Ty.raw_pointer
+
+abbrev pub non_null_type : Concrete
+non_null_type = scalar Ty.non_null
+
+abbrev pub AreBytes : Bytes → Type 0
+AreBytes b = (i : ℕ) → is_byte (b i) ≡ true
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub variant_in : Shape → Bytes → Option ℕ
+  variant_in shape bytes = read_variant shape D.target (from_offset shape.tag.start bytes)
+
+abbrev pub integer_of : Value → ℤ
+integer_of (int _ n) = n
+integer_of _ = pos 0
+
+abbrev pub number_of : Value → ℕ
+number_of v = positive_part (integer_of v)
+
+abbrev pub pointer_of : Value → Pointer
+pointer_of (ptr p) = p
+pointer_of _ = record { address = 0; provenance = no_provenance }
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub a_usize : ℕ → Value
+  a_usize n = int (unsigned_word D.target) (pos n)
+
+mod _ ⦃D : Declarations⦄ where
+  pub record HasThreadLocals : Type 0 where
+    pub it : D.target.has_thread_locals ≡ true
+
+abbrev pub plain : Format → FloatTy
+plain format = record { format = format; is_maybe_nan = false }
+
+abbrev pub or_nan : Format → FloatTy
+or_nan format = record { format = format; is_maybe_nan = true }
+
+abbrev pub float_ty : FloatTy → Ty
+float_ty ty = cond ty.is_maybe_nan (Ty.maybe_nan ty.format) (Ty.float ty.format)
+
+-- Each of these is for a value that is known to have the type.
+abbrev pub bool_of : Value → Bool
+bool_of (bool b) = b
+bool_of _ = false
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub usize_type : Concrete
+  usize_type = int_type (unsigned_word D.target)
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub as_any : Concrete → Option Concrete
+  as_any witness = bind (impl_of D witness) λ impl. only_if (eqb impl.trait D.any_trait) witness
+
+  -- `is_same` compares only these.
+  abbrev pub IsAnyWitness : Concrete → Type 0
+  IsAnyWitness witness = as_any witness ≡ some witness
+
+abbrev pub DanglesFor : ⦃D : Declarations⦄ → Concrete → (address : ℕ) → Type 0
+DanglesFor ⦃D⦄ c address =
+    (address % type_align c ≡ 0) × 0 < address × address < address_space D.target
+
+abbrev pub first_value : Values → Value
+first_value (next_value v _) = v
+first_value no_values = unit
+
+abbrev pub other_values : Values → Values
+other_values (next_value _ rest) = rest
+other_values no_values = no_values
+
+abbrev pub values_in : Value → Values
+values_in (aggregate _ _ values) = values
+values_in _ = no_values
+
+abbrev pub slice_value : Concrete → (start count : Value) → Value
+slice_value c start count = aggregate c 0 (next_value start (next_value count no_values))
+
+abbrev pub slice_start : Value → Value
+slice_start v = first_value (values_in v)
+
+abbrev pub slice_length : Value → ℕ
+slice_length v = number_of (first_value (other_values (values_in v)))
+
+mod _ ⦃D : Declarations⦄ where
+  -- These bytes, at p, are the value v.
+  pub record Represents (c : Concrete) (p : Pointer) (v : Value) (b : Bytes) : Type 0 where
+    pub place : IsPlace c p
+    pub typed : HasType c v
+    pub decodes : (layout_for c).decode b ≡ some v
+    pub are_bytes : AreBytes b
+
+abbrev pub argument : List Value → ℕ → Value
+argument values i = or_else Value.unit (get_elem? values i)

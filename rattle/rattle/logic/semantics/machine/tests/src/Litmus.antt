@@ -1,0 +1,201 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every outcome of a few atomic accesses to three bytes, over all schedules and ages.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, atomic, atomic_load, atomic_store, compare_exchange, fence, swap, wait,
+    wake
+from RattleLanguage.Bytes use Bytes, number_bytes, read_number
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use Pointer, no_provenance
+from RattleMachine.History use empty_history
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use ThreadId, load_bytes, perform_memory
+from RattleMemory.Result use Result, assume, done, impossible, undefined, ◌>>=◌, ◌>>◌
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+pub data Line : Type 0 where
+  weak strong : AtomicOp → (byte : ℕ) → Line
+  a_fence : Line
+
+abbrev pub gather : {A B : Type 0} → List A → (A → List B) → List B
+gather [] _ = []
+gather (first ∷ rest) f = f first ++ gather rest f
+
+abbrev pub below : ℕ → List ℕ
+below zero = []
+below (suc n) = below n ++ [ n ]
+
+abbrev pub number_in : Bytes → List ℕ
+number_in bytes = elim (read_number little_endian 1 bytes) [ some n ↦ [ n ] | none ↦ [] ]
+
+abbrev pub answered : (o : AtomicOp) → AtomicAnswer o → List ℕ
+answered (atomic_store _) _ = []
+answered _ old = number_in old
+
+mod _ (page : Pointer) where
+  abbrev pub byte_at : ℕ → Pointer
+  byte_at offset = record page { address = page.address + offset }
+
+  abbrev pub run_line : ThreadId → Line → (age : ℕ) → World → Result (List ℕ × World)
+  run_line me (weak o byte) age world =
+      perform x86_64 me (atomic acquire_release o (byte_at byte) 1) age world >>= λ it.
+      done (answered o it.0, it.1)
+  run_line me (strong o byte) age world =
+      perform x86_64 me (atomic seq_cst o (byte_at byte) 1) age world >>= λ it.
+      done (answered o it.0, it.1)
+  run_line me a_fence age world =
+      assume (eqb age 0) >> (perform x86_64 me fence tt world >>= λ it. done ([], it.1))
+
+  -- An outcome is what each thread read, and then the three bytes. That of a fault is empty.
+  abbrev pub explore : (left taken : ℕ) → List (List Line × List ℕ) → World → List (List ℕ)
+  explore zero _ threads world =
+      [ gather threads (λ it. it.1)
+          ++ gather (below 3) λ byte. elim (load_bytes world.memory (byte_at byte) 1 1) [
+            | done bytes ↦ number_in bytes
+            | _ ↦ []
+          ] ]
+  explore (suc left) taken threads world = gather (below (length threads)) λ me.
+      elim (get_elem? threads me) [
+        | some (line ∷ rest, read) ↦ gather (below (taken + 1)) λ age.
+            elim (run_line me line age world) [
+              | done it ↦ explore left (taken + 1) (set threads me (rest, read ++ it.0)) it.1
+              | impossible ↦ []
+              | undefined ↦ [ [] ]
+            ]
+        | _ ↦ []
+      ]
+
+abbrev pub outcomes : List (List Line) → List (List ℕ)
+outcomes threads = elim (perform_memory x86_64 (map_pages 4096) (some 4096) []) [
+  | done (some page, memory) ↦
+      explore page (length (gather threads λ lines. lines)) 0
+        (map {B = List Line × List ℕ} (λ lines. (lines, [])) threads)
+        (record { memory = memory; history = empty_history; sleepers = []; trace = [] })
+  | _ ↦ []
+]
+
+abbrev same_numbers : List ℕ → List ℕ → Bool
+same_numbers [] [] = true
+same_numbers (a ∷ rest) (b ∷ others) = eqb a b && same_numbers rest others
+same_numbers _ _ = false
+
+abbrev Ordering : Type 0
+Ordering = AtomicOp → (byte : ℕ) → Line
+
+-- Acquire and release allow the outcome, and `SeqCst` doesn't.
+abbrev OnlyIfWeak : (Ordering → List (List Line)) → (outcome : List ℕ) → Type 0
+OnlyIfWeak test outcome =
+    (any (same_numbers outcome) (outcomes (test weak)) ≡ true)
+    × (any (same_numbers outcome) (outcomes (test strong)) ≡ false)
+
+abbrev pub a_byte : ℕ → Bytes
+a_byte n = number_bytes little_endian 1 n no_provenance
+
+abbrev put : ℕ → AtomicOp
+put n = atomic_store (a_byte n)
+
+store_buffering :
+    OnlyIfWeak
+      (λ at. [ [ at (put 1) 0, at atomic_load 1 ], [ at (put 1) 1, at atomic_load 0 ] ])
+      [ 0, 0, 1, 1, 0 ]
+store_buffering = (refl, refl)
+
+-- The same, by a swap and a compare-exchange that fails.
+buffering_by_updates :
+    let side = λ (at : Ordering) (mine theirs : ℕ).
+      at (swap (a_byte 1)) mine ∷ at (compare_exchange 9 (a_byte 9)) theirs ∷ [] in
+    OnlyIfWeak (λ at. [ side at 0 1, side at 1 0 ]) [ 0, 0, 0, 0, 1, 1, 0 ]
+buffering_by_updates = (refl, refl)
+
+both_first_writes_win :
+    OnlyIfWeak
+      (λ at. [ [ at (put 1) 0, at (put 2) 1 ], [ at (put 1) 1, at (put 2) 0 ] ])
+      [ 1, 1, 0 ]
+both_first_writes_win = (refl, refl)
+
+readers_disagree :
+    OnlyIfWeak
+      (λ at. [
+        [ at (put 1) 0 ],
+        [ at (put 1) 1 ],
+        [ at atomic_load 0, at atomic_load 1 ],
+        [ at atomic_load 1, at atomic_load 0 ],
+      ])
+      [ 1, 0, 1, 0, 1, 1, 0 ]
+readers_disagree = (refl, refl)
+
+-- With one release store among `SeqCst` accesses, the machine allows this and C++20 doesn't.
+mixing_is_weaker :
+    any (same_numbers [ 1, 0, 0, 1, 1, 0 ]) (
+      outcomes [
+        [ weak (put 1) 0 ],
+        [ strong atomic_load 0, strong atomic_load 1 ],
+        [ strong (put 1) 1, strong atomic_load 0 ],
+      ])
+    ≡ true
+mixing_is_weaker = refl
+
+-- ---- A handshake on a futex
+--
+--     asleep.store(1); wait(word, 0)  ||  word.store(1); if asleep.load() == 1 { wake(word, 1) }
+
+abbrev Move : Type 0
+Move = ThreadId → (last_read age : ℕ) → World → Result (ℕ × World)
+
+abbrev on_word : (is_seq_cst : Bool) → AtomicOp → Pointer → Move
+on_word is_seq_cst o p me _ age world =
+    cond is_seq_cst (perform x86_64 me (atomic seq_cst o p 4) age world)
+      (perform x86_64 me (atomic acquire_release o p 4) age world)
+    >>= λ it. done (cond (any (eqb 1) (answered o it.0)) 1 0, it.1)
+
+abbrev handshake : (is_seq_cst : Bool) (word asleep : Pointer) → List (List Move × ℕ)
+handshake is_seq_cst word asleep =
+    let waits : Move =
+      λ me _ age world. perform x86_64 me (wait word 0 false) age world >>= λ it. done (0, it.1) in
+    let wakes : Move = λ me last_read _ world.
+      perform x86_64 me (wake word.address none) (λ _. 0) world >>= λ it.
+      done (0, cond (eqb last_read 1) it.1 world) in
+    [
+      ([ on_word is_seq_cst (put 1) asleep, waits ], 0),
+      ([ on_word is_seq_cst (put 1) word, on_word is_seq_cst atomic_load asleep, wakes ], 0),
+    ]
+
+-- Whether some run faults, or leaves a thread asleep.
+abbrev goes_wrong : (left taken : ℕ) → List (List Move × ℕ) → World → Bool
+goes_wrong zero _ _ world = any (λ _. true) world.sleepers
+goes_wrong (suc left) taken threads world =
+    any
+      (λ me. elim (get_elem? threads me) [
+        | some (move ∷ rest, last_read) ↦
+            any
+              (λ age. elim (move me last_read age world) [
+                | done it ↦ goes_wrong left (taken + 1) (set threads me (rest, it.0)) it.1
+                | impossible ↦ false
+                | undefined ↦ true
+              ])
+              (below (taken + 1))
+        | _ ↦ false
+      ])
+      (below (length threads))
+
+abbrev loses_a_wake : (is_seq_cst : Bool) → Bool
+loses_a_wake is_seq_cst = elim (perform_memory x86_64 (map_pages 4096) (some 4096) []) [
+  | done (some page, memory) ↦
+      goes_wrong 5 0 (handshake is_seq_cst page (byte_at page 4))
+        (record { memory = memory; history = empty_history; sleepers = []; trace = [] })
+  | _ ↦ true
+]
+
+only_seq_cst_always_wakes : (loses_a_wake true ≡ false) × (loses_a_wake false ≡ true)
+only_seq_cst_always_wakes = (refl, refl)

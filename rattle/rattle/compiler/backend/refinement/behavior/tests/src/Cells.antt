@@ -1,0 +1,255 @@
+-- Programs whose memory is three static `u32`s, wherever the machine puts them.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌-◌, ◌<◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Source
+from RattleBehaviorTests.Next use Holds, holds_then, if_possible, is_done, is_impossible
+from RattleBehaviorTests.OneCall use main, roomy
+from RattleDenotation.Platform use SystemCall
+from RattleLanguage.Bytes use Bytes, end_of, from_offset, in_range, is_inside, overwrite, range
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Proofs.Bytes use overwrite_inside
+from RattleLanguage.Syntax use FunctionId, Static, Ty, scalar_constant, u32
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.History use empty_history
+use RattleMachine.Machine
+from RattleMachine.Machine use State, running
+from RattleMachine.Thread use Computation, new_thread
+from RattleMachine.World use World, perform_plain
+from RattleMemory.Memory use
+    Block, Memory, ThreadId, access, allocate, holds_static, is_clear_of, load_bytes, new_block,
+    pointer_into, static, store_bytes, write_block
+from RattleMemory.Result use Result, done, require, ◌>>=◌
+from RattleMemory.ThreadLocals use cleanup
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub data Cell : Type 0 where
+  first_cell second_cell third_cell : Cell
+
+abbrev pub id_of : Cell → ℕ
+id_of first_cell = 0
+id_of second_cell = 1
+id_of third_cell = 2
+
+abbrev pub each_cell : {A : Type 0} → (Cell → A) → List A
+each_cell f = [ f first_cell, f second_cell, f third_cell ]
+
+abbrev pub with_cell : {A : Type 0} → (Cell → A) → Cell → A → Cell → A
+with_cell old cell new other = cond (eqb (id_of other) (id_of cell)) new (old other)
+
+abbrev pub with_cells :
+    (initial : ℕ) → (String → Option SystemCall) → (FunctionId → Computation) → Source
+with_cells initial platform trees = record {
+  program = record {
+    declarations = record {
+      target = x86_64;
+      limits = record { max_type_depth = 0 };
+      types = λ _. none;
+      impls = λ _. none;
+      thread_locals = λ _. none;
+      any_trait = 0;
+    };
+    functions = λ _. none;
+    statics = each_cell {A = Static} λ cell. record {
+      id = id_of cell;
+      terms = [];
+      type = Ty.int u32;
+      initial = scalar_constant (Ty.int u32) initial;
+      writable = true;
+    };
+    system_calls = platform;
+    foreign = λ id _ _. trees id;
+  };
+  main = main;
+  config = roomy;
+}
+
+abbrev pub four_bytes : Bytes → Bytes
+four_bytes bytes = overwrite (range 0 4) bytes λ _. uninit
+
+pub record Places : Type 0 where
+  pub address : Cell → ℕ
+  pub is_aligned : (cell : Cell) → eqb (address cell % 4) 0 ≡ true
+
+mod _ (places : Places) where
+  abbrev pub pointer_of : Cell → Pointer
+  pointer_of cell = pointer_into (id_of cell) (places.address cell)
+
+  abbrev pub memory_of : (contents : Cell → Bytes) → Memory
+  memory_of contents =
+      each_cell
+        λ cell. new_block (static (id_of cell)) (range (places.address cell) 4) (contents cell)
+
+  abbrev pub held_in : (contents : Cell → Bytes) → Cell → Bytes
+  held_in contents cell = four_bytes (from_offset (places.address cell) (contents cell))
+
+  abbrev pub all_holding : Bytes → Cell → Bytes
+  all_holding bytes cell = overwrite (range (places.address cell) 4) bytes λ _. uninit
+
+  abbrev pub first_world : Bytes → World
+  first_world bytes = record {
+    memory = memory_of (all_holding bytes);
+    history = empty_history;
+    sleepers = [];
+    trace = [];
+  }
+
+  is_whole : (cell : Cell)
+      → is_inside (range (places.address cell) 4) (range (places.address cell) 4) ≡ true
+  is_whole cell = grind_qf
+
+  finds_block : (contents : Cell → Bytes) (cell : Cell)
+      → access (memory_of contents) (pointer_of cell) 4
+        ≡ done (id_of cell,
+            new_block (static (id_of cell)) (range (places.address cell) 4) (contents cell))
+  finds_block _ first_cell = rw (is_whole first_cell)
+  finds_block _ second_cell = rw (is_whole second_cell)
+  finds_block _ third_cell = rw (is_whole third_cell)
+
+  pub loads_cell : (contents : Cell → Bytes) (cell : Cell) (align : ℕ)
+      → eqb (places.address cell % align) 0 ≡ true
+      → load_bytes (memory_of contents) (pointer_of cell) 4 align ≡ done (held_in contents cell)
+  loads_cell contents cell _ aligned = λ i. require (aligned i) >>= λ _.
+      finds_block contents cell i >>= λ found.
+      done (four_bytes (from_offset (places.address cell) found.1.contents))
+
+  pub stores_cell : (contents : Cell → Bytes) (cell : Cell) (new : Bytes)
+      → store_bytes (memory_of contents) (pointer_of cell) 4 4 new
+        ≡ done (memory_of (
+            with_cell contents cell
+              (overwrite (range (places.address cell) 4) new (contents cell))))
+  stores_cell contents cell new =
+      let writing = λ (own : Cell). write_block (memory_of contents) (pointer_of own) 4 new in
+      let checked : store_bytes (memory_of contents) (pointer_of cell) 4 4 new
+          ≡ writing cell (id_of cell,
+              new_block (static (id_of cell)) (range (places.address cell) 4) (contents cell)) =
+        λ i. require (places.is_aligned cell i) >>= λ _.
+        finds_block contents cell i >>= writing cell in
+      checked
+      ∙ elim cell
+          as (λ own.
+            writing own (id_of own,
+              new_block (static (id_of own)) (range (places.address own) 4) (contents own))
+            ≡ done (memory_of (
+                with_cell contents own
+                  (overwrite (range (places.address own) 4) new (contents own))))) [
+                    | first_cell ↦ refl
+                    | _ ↦ refl
+                  ]
+
+  pub finds_cell :
+      {Then : Pointer × World → Type 0} (world : World) (contents : Cell → Bytes) (me : ThreadId)
+      (cell : Cell)
+      → Then (pointer_of cell, record world { memory = memory_of contents })
+      → Holds Then (
+          perform_plain x86_64 me
+            (find_static (id_of cell))
+            tt
+            (record world { memory = memory_of contents }))
+  finds_cell _ _ _ first_cell holds = is_done holds
+  finds_cell _ _ _ _ holds = is_done holds
+
+  pub no_thread_locals : (contents : Cell → Bytes) (me : ThreadId) (id : BlockId)
+      → none ≡ bind (get_elem? (memory_of contents) id) (cleanup me id)
+  no_thread_locals _ _ (suc (suc (suc _))) = refl
+  no_thread_locals _ _ _ = refl
+
+  pub holds_at_first :
+      (bytes : Bytes) (cell : Cell) → held_in (all_holding bytes) cell ≡ four_bytes bytes
+  holds_at_first bytes cell = λ i index. at_index index (in_range (range 0 4) index) refl i
+    where
+      at_index : (index : ℕ) (is_in : Bool)
+          → in_range (range 0 4) index ≡ is_in
+          → held_in (all_holding bytes) cell index ≡ four_bytes bytes index
+      at_index _ false outside = rw outside
+      at_index index true inside =
+          let less : index - 0 < 4 = grind_qf only inside in
+          rw inside
+            (overwrite_inside (range (places.address cell) 4) bytes (λ _. uninit) (index - 0) less)
+
+allocates : (new : Block) (memory : Memory)
+    → Holds
+        (λ (result : Pointer × Memory).
+          (memory ++ [ new ] ≡ result.1) × (eqb (new.addresses.start % 4) 0 ≡ true))
+        (allocate x86_64 new 4 memory)
+allocates new memory =
+    holds_then _ (if_possible (ltb 0 new.addresses.start && eqb (new.addresses.start % 4) 0))
+      λ _ aligned.
+        holds_then _ (if_possible (ltb (end_of new.addresses) (address_space x86_64))) λ _ _.
+          holds_then _ (if_possible (all (is_clear_of new.addresses) memory))
+            λ _ _. is_done (refl, grind_qf only aligned)
+
+mod _ (address : Cell → ℕ) (bytes : Bytes) where
+  abbrev block_for : Cell → Block
+  block_for cell =
+      new_block (static (id_of cell)) (range (address cell) 4)
+        (overwrite (range (address cell) 4) bytes λ _. uninit)
+
+  abbrev place_new : Cell → Memory → Result Memory
+  place_new cell memory = allocate x86_64 (block_for cell) 4 memory >>= λ result. done result.1
+
+  abbrev place : Cell → Memory → Result Memory
+  place cell memory = require (all (λ old. not (holds_static (id_of cell) old)) memory) >>= λ _.
+      place_new cell memory
+
+  abbrev pub place_all : Result Memory
+  place_all =
+      place first_cell [] >>= λ a. place second_cell a >>= λ b. place third_cell b >>= λ c. done c
+
+  after_placing :
+      {Then : Memory → Type 0} (cell : Cell) (memory : Memory) (rest : Memory → Result Memory)
+      → (eqb (address cell % 4) 0 ≡ true → Holds Then (rest (memory ++ [ block_for cell ])))
+      → Holds Then (place_new cell memory >>= rest)
+  after_placing {Then} cell memory rest then =
+      holds_then {First = λ after. Holds Then (rest after)} rest
+        (holds_then (λ result. done result.1) (allocates (block_for cell) memory)
+          λ _ facts. is_done (subst (λ after. Holds Then (rest after)) facts.0 (then facts.1)))
+        λ _ holds. holds
+
+  all_are_placed :
+      Holds
+        (λ memory. (places : Places) × (memory_of places (all_holding places bytes) ≡ memory))
+        place_all
+  all_are_placed =
+      after_placing first_cell []
+        (λ one. place second_cell one >>= λ two. place third_cell two >>= done)
+        λ a.
+          after_placing second_cell [ block_for first_cell ] (λ two. place third_cell two >>= done)
+            λ b. after_placing third_cell [ block_for first_cell, block_for second_cell ] done λ c.
+              is_done
+                (record {
+                  address = address;
+                  is_aligned = elim [ first_cell ↦ a | second_cell ↦ b | third_cell ↦ c ];
+                },
+                  refl)
+
+-- `initial_memory` computes to the middle term.
+pub starts_with_cells : (address : Cell → ℕ) (bytes : Bytes) (state : State)
+    → Machine.start main (place_all address (λ _. uninit) >>= λ _. place_all address bytes)
+      ≡ some state
+    → (places : Places) × (running [ new_thread main ] (first_world places bytes) ≡ state)
+starts_with_cells address bytes state = from_memory (
+    holds_then (λ _. place_all address bytes) (all_are_placed address λ _. uninit)
+      λ _ _. all_are_placed address bytes)
+  where
+    from_memory : {result : Result Memory}
+        → Holds
+            (λ memory. (places : Places) × (memory_of places (all_holding places bytes) ≡ memory))
+            result
+        → Machine.start main result ≡ some state
+        → (places : Places) × (running [ new_thread main ] (first_world places bytes) ≡ state)
+    from_memory (is_done (places, same)) starts = (places,
+        ap
+            (λ memory.
+              State.running [ new_thread main ]
+                (record (first_world places bytes) { memory = memory }))
+            same
+          ∙ some-injective _ state starts)
+    from_memory is_impossible never = absurd (none-ne-some state never)

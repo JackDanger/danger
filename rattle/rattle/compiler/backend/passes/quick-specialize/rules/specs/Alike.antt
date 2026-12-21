@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A row of one listing stands for a row of another, whose values and terms have other numbers.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_rules.specs.Building use has_list
+from RattleDenotation.Context use Action
+from RattleDenotation.Expressions use Locals, read, with_place
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Operand, Place, Ty
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost
+from RattleMirOptimizer.Propagate use type_of_place
+from RattleSpecializer.Code use
+    Constant, Instruction, Op, Other, constant_at, is_address, reads_a, reads_b, slice
+from RattleSpecializer.Leaves use Mention, of_term, of_type
+from RattleSpecializer.Meaning use Each, Frame, IsOperand, IsTerm, IsType, Reaches, Steps, at
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- Its `c` is a term that it needs the value of.
+abbrev pub reads_term : Op → Bool
+reads_term Op.size_of = true
+reads_term Op.align_of = true
+reads_term Op.const_value = true
+reads_term (Op.unary _) = true
+reads_term (Op.binary _) = true
+reads_term Op.cast = true
+reads_term Op.truncating_cast = true
+reads_term _ = false
+
+abbrev pub reads_type : Op → Bool
+reads_type Op.literal = true
+reads_type Op.cast = true
+reads_type Op.truncating_cast = true
+reads_type Op.construct = true
+reads_type _ = false
+
+abbrev pub has_place : Op → Bool
+has_place Op.load = true
+has_place Op.variant_at = true
+has_place Op.store = true
+has_place op = is_address op
+
+abbrev pub IsFolded : Frame → (value : ℕ) → Type 0
+IsFolded it value = (value < 2 ^ 31) × ((at it value).folds ≡ true)
+
+mod _ (it : Frame) where
+  abbrev pub CanName : (term : ℕ) → Type 0
+  CanName term =
+      (own : Concrete)
+      → it.reading.value term ≡ some own
+      → is_some (layout_of it.context.declarations own) ≡ true
+      → (ty : Ty) × IsType it term ty
+
+  abbrev pub HasIndex : (term : ℕ) → Type 0
+  HasIndex term =
+      (own : Concrete) → it.reading.value term ≡ some own → (index : ℕ) × IsTerm it term index
+
+  abbrev pub CanMention : (term : ℕ) → Mention → Type 0
+  CanMention term (of_type _) = CanName term
+  CanMention term (of_term _) = HasIndex term
+
+  -- The frame has the terms that the row needs.
+  pub record IsWritable (row : Instruction) : Type 0 where
+    pub ty : reads_type row.op ≡ true → CanName row.ty
+    pub term : (reads_term row.op ≡ true) ⊎ (has_place row.op ≡ true) → CanName row.c
+    pub number : row.op ≡ Op.const_value → HasIndex row.c
+
+-- In each relation the new side comes first.
+mod _ (new old : Frame) where
+  abbrev pub SameTerm : (term own : ℕ) → Type 0
+  SameTerm term own =
+      (it : Concrete) → old.reading.value own ≡ some it → new.reading.value term ≡ some it
+
+  abbrev pub SameBits : (value own : ℕ) → Type 0
+  SameBits value own =
+      (it : Constant)
+      → constant_at old.store own ≡ some it
+      → (other : Constant) × (constant_at new.store value ≡ some other) × (other.bits ≡ it.bits)
+
+  -- All but the operands, a variable's number and a callee.
+  pub record IsLikeRow (row own : Instruction) : Type 0 where
+    pub op : row.op ≡ own.op
+    pub ty : reads_type own.op ≡ true → SameTerm row.ty own.ty
+    pub term : reads_term own.op ≡ true → SameTerm row.c own.c
+    pub key : (own.op ≡ Op.extract) ⊎ (own.op ≡ Op.field) → row.b ≡ own.b
+    pub variant : own.op ≡ Op.construct → row.c ≡ own.c
+    pub alignment : own.op ≡ Op.store → row.ty ≡ own.ty
+    pub bits : own.op ≡ Op.literal → SameBits row.a own.a × SameBits row.b own.b
+    pub base :
+        has_place own.op ≡ true
+        → (IsFolded old own.a → own.c ≡ (at old own.a).ty → row.c ≡ (at new row.a).ty)
+          × (¬ (IsFolded old own.a) → SameTerm row.c own.c)
+
+  pub record AreBound (Binds : (value own : ℕ) → Type 0) (row own : Instruction) : Type 0 where
+    pub first : reads_a own.op ≡ true → Binds row.a own.a
+    pub second : reads_b own.op ≡ true → Binds row.b own.b
+    pub list :
+        has_list own.op ≡ true
+        → (row.a + row.b ≤ length new.store.lists)
+          × Each Binds (slice new.store.lists row.a row.b) (slice old.store.lists own.a own.b)
+
+  -- The new value may be written wherever the old one is.
+  pub record Stands (value own : ℕ) : Type 0 where
+    pub operand : (b : Operand) → IsOperand old own b → (a : Operand) × IsOperand new value a
+    pub folded :
+        IsFolded old own
+        → IsFolded new value
+          × ((q : Place)
+              → Steps old (at old own) q × Reaches old q (at old own).ty
+              → (place : Place) × Steps new (at new value) place
+                × Reaches new place (at new value).ty)
+    pub same_type : (p q : Place)
+        → IsFolded old own
+        → Steps new (at new value) p
+        → Steps old (at old own) q
+        → type_of_place new.context p ≡ type_of_place old.context q
+
+  mod _ (l m : Locals) where
+    pub record Arrives (p q : Place) : Type 0 where
+      pub leads : (next : Pointer → Concrete → Option Action)
+          → AtMost (with_place old.context m q next) (with_place new.context l p next)
+
+    pub record Agrees (value own : ℕ) : Type 0 where
+      pub reads : (a b : Operand)
+          → IsOperand new value a
+          → IsOperand old own b
+          → AtMost (read old.context m b) (read new.context l a)
+      pub arrives : (p q : Place)
+          → IsFolded old own
+          → Steps new (at new value) p
+          → Steps old (at old own) q
+          → Arrives p q
+
+  -- An `Other` row copies the same statement, with terms of the same values.
+  pub record IsLikeCopy (row own : Instruction) (source : Other) : Type 0 where
+    pub is_listed : get_elem? new.store.others row.c ≡ some source
+    pub is_inside : row.a + row.b + source.term_count ≤ length new.store.lists
+    pub mentions :
+        Each SameTerm
+          (slice new.store.lists (row.a + row.b) source.term_count)
+          (slice old.store.lists (own.a + own.b) source.term_count)

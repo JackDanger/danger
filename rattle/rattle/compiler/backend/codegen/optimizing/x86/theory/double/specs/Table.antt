@@ -1,0 +1,227 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The table of what a walk has made, and what it says: names for words, terms for numbers, and the
+-- rules by which it grows.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.machine.types use Reg, Vreg, Width
+from Rattle.x64.types use
+    Mem-Type as Mem, Op-Type as Op, Xm, vector-Lane as Lane, vector-LaneOp as LaneOp,
+    vector-PackedOp as PackedOp, vector-Whole as Whole
+from Rattle.x64_halves.types use Halves, Name, Term, Value
+from Rattle.x64_support.specs.Vectors use is_unary
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub unknown : Value
+unknown = record { low = Name.Unknown; high = Name.Unknown }
+
+abbrev pub nothing : Halves
+nothing = record { low = unknown; high = unknown }
+
+abbrev pub zero : Value
+zero = record { low = Name.Zero; high = Name.Zero }
+
+-- the bits in the low word, with 0 above them
+abbrev pub once : ℕ → Value
+once b = record { low = Name.Repeat b; high = Name.Zero }
+
+-- the bits in both words
+abbrev pub twice : ℕ → Value
+twice b = record { low = Name.Repeat b; high = Name.Repeat b }
+
+abbrev pub entry : ℕ → Value
+entry x = record { low = Name.Entry x false; high = Name.Entry x true }
+
+abbrev pub made : ℕ → Value
+made k = record { low = Name.Made k false; high = Name.Made k true }
+
+-- a name that says which word it is
+abbrev pub Known : Name → Type 0
+Known Name.Unknown = ⊥
+Known Name.Zero = Unit {0}
+Known (Name.Repeat b) = Unit {0}
+Known (Name.Entry x h) = Unit {0}
+Known (Name.Made k h) = Unit {0}
+
+abbrev pub KnownValue : Value → Type 0
+KnownValue v = Known v.low × Known v.high
+
+-- both values are known and are the same
+abbrev pub Same : Value → Value → Type 0
+Same a b = (a ≡ b) × KnownValue a
+
+-- a term that gives one number, whichever row it stands in
+abbrev pub KnownTerm : Term → Type 0
+KnownTerm Term.Given = ⊥
+KnownTerm (Term.Whole by a b) = KnownValue a × KnownValue b
+KnownTerm (Term.Zip w a b) = Known a × Known b
+KnownTerm (Term.Fused f a b c) = KnownValue a × KnownValue b × KnownValue c
+KnownTerm (Term.Extend by a) = Known a
+KnownTerm (Term.Pack op a) = KnownValue a
+KnownTerm (Term.Shift op w count a) = KnownValue a
+KnownTerm (Term.Shuffle order a) = KnownValue a
+KnownTerm (Term.Loaded at) = ⊥
+KnownTerm (Term.Broadcast w p) = ⊥
+KnownTerm (Term.Held d b) = ⊥
+
+-- `fresh`: the loads and the registers held from this row on saw the memory and the general
+-- registers as they are
+pub record Table : Type 0 where
+  pub rows : List Term
+  pub fresh : ℕ
+
+abbrev pub row_at : Table → ℕ → Term
+row_at t k = get_or t.rows k Term.Given
+
+abbrev pub grown : Table → Term → Table
+grown t x = record { rows = t.rows ++ x ∷ []; fresh = t.fresh }
+
+abbrev pub forgot : Table → Table
+forgot t = record { rows = t.rows; fresh = length t.rows }
+
+-- a new row for the term, or no name where the table has no room
+pub data Adds (t : Table) (x : Term) : Value → Table → Type 0 where
+  added : Adds t x (made (length t.rows)) (grown t x)
+  lost : Adds t x unknown t
+
+-- a row for the term, old or new
+pub data Gets (t : Table) (x : Term) : Value → Table → Type 0 where
+  found : (k : ℕ) → k < length t.rows → row_at t k ≡ x → KnownTerm x → Gets t x (made k) t
+  anew : {v : Value} {t' : Table} → Adds t x v t' → Gets t x v t'
+
+-- the row of a load that is still good
+pub record Loaded (t : Table) (at : Mem) (v : Value) : Type 0 where
+  pub row : ℕ
+  pub from : t.fresh ≤ row
+  pub within : row < length t.rows
+  pub is : row_at t row ≡ Term.Loaded at
+  pub named : v ≡ made row
+
+-- the row that says what a general register holds, which is still good
+pub record HeldRow (t : Table) (d : Reg) (b k : ℕ) : Type 0 where
+  pub from : t.fresh ≤ k
+  pub within : k < length t.rows
+  pub is : row_at t k ≡ Term.Held d b
+
+-- the row of what `vpbroadcast` read from memory, which is still good
+pub record SpreadRow (t : Table) (w : Width) (p : Mem) (v : Value) : Type 0 where
+  pub row : ℕ
+  pub from : t.fresh ≤ row
+  pub within : row < length t.rows
+  pub is : row_at t row ≡ Term.Broadcast w p
+  pub named : v ≡ made row
+
+-- the name of a load: a new row, or that of a load of this address that is still good
+pub data Notes (t : Table) (at : Mem) : Value → Table → Type 0 where
+  anew : {v : Value} {t' : Table} → Adds t (Term.Loaded at) v t' → Notes t at v t'
+  again : {v : Value} → Loaded t at v → Notes t at v t
+
+pub data Zips (t : Table) (w : Width) (a b : Name) : Value → Table → Type 0 where
+  words : w ≡ Width.W64 → Zips t w a b (record { low = a; high = b }) t
+  lanes : {v : Value} {t' : Table} → Gets t (Term.Zip w a b) v t' → Zips t w a b v t'
+
+abbrev pub is_pack : PackedOp → Bool
+is_pack PackedOp.Andps = false
+is_pack PackedOp.Andnps = false
+is_pack PackedOp.Orps = false
+is_pack PackedOp.Xorps = false
+is_pack PackedOp.Packsswb = true
+is_pack PackedOp.Packssdw = true
+is_pack PackedOp.Packuswb = true
+is_pack PackedOp.Packusdw = true
+is_pack PackedOp.Pshufb = false
+is_pack PackedOp.Pmulhuw = false
+is_pack PackedOp.Pmuludq = false
+is_pack PackedOp.Pmuldq = false
+is_pack PackedOp.Pmaddwd = false
+is_pack PackedOp.Psadbw = false
+is_pack PackedOp.Cvtdq2ps = false
+is_pack PackedOp.Pmulhw = false
+is_pack PackedOp.Cvttps2dq = false
+is_pack PackedOp.Cvtps2pd = false
+is_pack PackedOp.Cvtpd2ps = false
+is_pack PackedOp.Cvtdq2pd = false
+is_pack PackedOp.Cvttpd2dq = false
+is_pack PackedOp.Pmaddubsw = false
+
+-- an operation on whole registers that makes 128 bits of 64
+pub data Widens : Whole → Type 0 where
+  lanes : (w : Width) → Widens (Whole.Lanes LaneOp.Extend w)
+  singles : Widens (Whole.Packed PackedOp.Cvtps2pd)
+  ints : Widens (Whole.Packed PackedOp.Cvtdq2pd)
+
+-- what an operation on whole registers makes of two values
+pub data Makes (t : Table) : Whole → Value → Value → Value → Table → Type 0 where
+  low_words : {a b v : Value} {t' : Table} (w : Width)
+      → Zips t w a.low b.low v t'
+      → Makes t (Whole.Lanes LaneOp.UnpackLow w) a b v t'
+  high_words : {a b v : Value} {t' : Table} (w : Width)
+      → Zips t w a.high b.high v t'
+      → Makes t (Whole.Lanes LaneOp.UnpackHigh w) a b v t'
+  packed : {a b u v : Value} {t₁ t₂ : Table} (op : PackedOp)
+      → is_pack op ≡ true
+      → Gets t (Term.Pack op a) u t₁
+      → Gets t₁ (Term.Pack op b) v t₂
+      → Makes t (Whole.Packed op) a b (record { low = u.low; high = v.low }) t₂
+  extended : {a b v : Value} {by : Whole} {t' : Table}
+      → Widens by
+      → Gets t (Term.Extend by b.low) v t'
+      → Makes t by a b v t'
+  alone : {a b v : Value} {t' : Table} (by : Whole)
+      → is_unary by ≡ true
+      → Makes t by b b v t'
+      → Makes t by a b v t'
+  other : {a b v : Value} {t' : Table} (by : Whole)
+      → Gets t (Term.Whole by a b) v t'
+      → Makes t by a b v t'
+
+-- `pshufd` of a value: the order 0x44 takes the low word twice, and 0xee the high word
+pub data Shuffles (t : Table) (order : ℕ) (a : Value) : Value → Table → Type 0 where
+  of_zero : Same a zero → Shuffles t order a zero t
+  low_twice : order ≡ 68 → Shuffles t order a (record { low = a.low; high = a.low }) t
+  high_twice : order ≡ 238 → Shuffles t order a (record { low = a.high; high = a.high }) t
+  rows : {v : Value} {t' : Table} → Gets t (Term.Shuffle order a) v t' → Shuffles t order a v t'
+
+-- the low lane of w, in each lane of a half, where a names what a vector register holds
+pub data FromLane (t : Table) (a : Value) : Width → Value → Table → Type 0 where
+  dwords : {v : Value} {t' : Table} → Shuffles t 0 a v t' → FromLane t a Width.W32 v t'
+  words : {v : Value} {t' : Table} → Shuffles t 68 a v t' → FromLane t a Width.W64 v t'
+  spread :
+      {w : Width} {v : Value} {t' : Table} → Makes t (Whole.Spread w) a a v t' → FromLane t a w v t'
+  repeat : (b : ℕ) → a.low ≡ Name.Repeat b → FromLane t a Width.W64 (twice b) t
+
+-- the lane is in memory. With `first`, a row may be new: the function before reads the lane.
+pub data SpreadFrom (t : Table) (first : Bool) (w : Width) (p : Mem) : Value → Table → Type 0 where
+  row : {v : Value} → SpreadRow t w p v → SpreadFrom t first w p v t
+  noted : {v : Value} {t' : Table}
+      → first ≡ true
+      → Adds t (Term.Broadcast w p) v t'
+      → SpreadFrom t first w p v t'
+
+-- what `vpbroadcast` makes, where a names what each vector register holds
+pub data Broadcasts (t : Table) (first : Bool) (a : ℕ → Value)
+    : Width → Lane → Value → Table → Type 0 where
+  lane : {w : Width} {v : Value} {t' : Table} (x : Vreg)
+      → FromLane t (a x.n) w v t'
+      → Broadcasts t first a w (Lane.Xmm x) v t'
+  spread : {w : Width} {p : Mem} {v : Value} {t' : Table}
+      → SpreadFrom t first w p v t'
+      → Broadcasts t first a w (Lane.Mem p) v t'
+
+-- what an operation on registers alone makes of its sources
+pub data Pure (t : Table) : Op → Value → Value → Value → Table → Type 0 where
+  lost : {o : Op} {a b : Value} → Pure t o a b unknown t
+  cleared : {a b : Value} (d x : _)
+      → Pure t (Op.Vector (Whole.Packed PackedOp.Xorps) d x (Xm.Xmm x)) a b zero t
+  whole : {a b v : Value} {t' : Table} (by : Whole) (d x y : _)
+      → Makes t by a b v t'
+      → Pure t (Op.Vector by d x (Xm.Xmm y)) a b v t'
+  shifted : {a b v : Value} {t' : Table} (op : _) (w : Width) (d x : _) (c : ℕ)
+      → Gets t (Term.Shift op w c a) v t'
+      → Pure t (Op.ShiftLanes op w d x c) a b v t'
+  shuffled : {a b v : Value} {t' : Table} (d x : _) (c : ℕ)
+      → Shuffles t c a v t'
+      → Pure t (Op.Pshufd d x c) a b v t'

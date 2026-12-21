@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/prologue.rt` emits.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    ForEach, Fragment, Given, Is, Nothing, Placement, RefersToSymbol, When, ◌▹◌
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Slot, Taken, after_argument, by_address, float_register, float_slot, in_two_words,
+    in_word, next_slot, next_word, none_taken, not_passed, stack_slot, take_next, word_register,
+    word_slot
+from Rattle.x64_refinement.specs.Instructions use
+    Above, Add, Alu, And, Cmp, Double, FromXmm, Imm, Imul, JumpIf, Lea, Mem, Mov, R11, Rax, Rbp,
+    Rcx, Rdx, Reg, Rsi, Rsp, Sub
+from Rattle.x64_refinement.specs.Internal.Call use IsClosed
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CheckStack, Extend, LoadTable, LoadWord, LowerStack, Read, StoreWord, size_in, small
+from Rattle.x64_refinement.specs.Internal.Frame use
+    IsMate, Plan, Repr, SparesAreClosed, above, below, deeper, home, is_lent, is_pooled, local_repr,
+    locals_depth, minus, no_repr, open_repr, own_signature, passing_of, plus, pool_of, pool_size,
+    rank, repr_of, result_home, scalar_repr, tables_home, type_repr
+from Rattle.x64_refinement.specs.Internal.Generic use Instantiate, term_count
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use has_lane_spare
+from RattleLanguage.Syntax use FunctionId, Local, TermIndex, local_types
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub Fetch : Slot → Fragment
+Fetch (word_slot index) = Is (Mov Rax (Reg (word_register index)))
+Fetch (float_slot index) = Is (FromXmm Double Rax (float_register index))
+Fetch (stack_slot index) = Is (Mov Rax (Mem (above Rbp (16 + 8 * index))))
+
+abbrev pub ExtendIfScalar : Repr → Fragment
+ExtendIfScalar (scalar_repr kind) = Extend kind
+ExtendIfScalar _ = Nothing
+
+abbrev pub is_by_address : Passing → Bool
+is_by_address by_address = true
+is_by_address _ = false
+
+abbrev pub is_open : Repr → Bool
+is_open (open_repr _) = true
+is_open _ = false
+
+mod _ (plan : Plan) where
+  abbrev pub local_passing : Local → Passing
+  local_passing local = passing_of (local_repr plan local)
+
+  -- The slots that the first `count` parameters take.
+  abbrev pub taken_by : (count : ℕ) → Taken
+  taken_by zero = none_taken
+  taken_by (suc local) = after_argument (local_passing local) (taken_by local)
+
+  abbrev pub ReceiveFirst : Slot → Local → Fragment
+  ReceiveFirst slot local =
+      Fetch slot ▹ ExtendIfScalar (local_repr plan local) ▹ StoreWord (home plan local) Rax
+
+  abbrev pub ReceiveAs : Passing → Taken → Local → Fragment
+  ReceiveAs not_passed _ _ = Nothing
+  ReceiveAs in_two_words taken local =
+      ReceiveFirst (next_word taken) local
+      ▹ Fetch (next_word (take_next in_word taken))
+      ▹ StoreWord (plus (home plan local) 8) Rax
+  ReceiveAs passing taken local = ReceiveFirst (next_slot passing taken) local
+
+  abbrev pub Receive : Local → Fragment
+  Receive local = ReceiveAs (local_passing local) (taken_by local) local
+
+  abbrev pub Allocate : TermIndex → Fragment
+  Allocate term =
+      LoadTable plan Rcx term
+      ▹ Is (Lea Rax (below Rsp 1))
+      ▹ Is (Alu Sub Rax (Mem (size_in Rcx)))
+      ▹ Is (Alu And Rax (Imm (minus 16)))
+      ▹ LowerStack Rax
+
+  abbrev pub AllocateIfOpen : Repr → Local → Fragment
+  AllocateIfOpen (open_repr term) local = Allocate term ▹ StoreWord (home plan local) Rsp
+  AllocateIfOpen _ _ = Nothing
+
+  abbrev pub is_copied : Local → Bool
+  is_copied local = ltb local (length plan.f.parameters) && is_by_address (local_passing local)
+
+  abbrev pub PlaceLocal : Local → Fragment
+  PlaceLocal local =
+      When (is_copied local) (Is (Mov Rsi (Mem (home plan local))))
+      ▹ AllocateIfOpen (local_repr plan local) local
+      ▹ When (is_copied local) (Read plan local (above Rsi 0))
+
+  -- An open vector has as much room again below its buffer, where statements gather its lanes.
+  abbrev pub ReserveRoom : Repr → Local → Fragment
+  ReserveRoom (open_repr term) local = When (has_lane_spare plan local) (Allocate term)
+  ReserveRoom _ _ = Nothing
+
+  abbrev pub MeasurePool : TermIndex → Local → Fragment
+  MeasurePool term local =
+      LoadTable plan Rax term
+      ▹ Is (Mov Rax (Mem (size_in Rax)))
+      ▹ Is (Alu Add Rax (small 16))
+      ▹ Is (Alu And Rax (Imm (minus 16)))
+      ▹ StoreWord (home plan local) Rax
+
+  abbrev pub AllocatePool : (first : Local) (size : ℕ) → Local → Fragment
+  AllocatePool first size local =
+      Is (Mov Rax (Mem (home plan first)))
+      ▹ LoadWord Rdx (2 ^ 62 / size)
+      ▹ Is (Alu Cmp Rax (Reg Rdx))
+      ▹ RefersToSymbol (JumpIf Above) (Symbol.Runtime Runtime.Overflow)
+      ▹ Is (Imul Rax (small size))
+      ▹ Is (Mov Rdx (Reg Rsp))
+      ▹ Is (Alu Sub Rdx (Reg Rax))
+      ▹ LowerStack Rdx
+      ▹ StoreWord (home plan local) Rsp
+
+  pub record SetUpFirst (local : Local) (at : Placement) (from to : ℕ) : Type 0 where
+    pub term : TermIndex
+    pub is_term : pool_of plan local ≡ some term
+    pub code : MeasurePool term local at from to
+
+  pub record SetUpSecond (local : Local) (at : Placement) (from to : ℕ) : Type 0 where
+    pub first : Local
+    pub is_first : IsMate plan local first 0
+    pub code : AllocatePool first (pool_size plan local) local at from to
+
+  abbrev pub SetUpByRank : (rank : ℕ) → Local → Fragment
+  SetUpByRank zero local = SetUpFirst local
+  SetUpByRank (suc zero) local = SetUpSecond local
+  SetUpByRank _ _ = Nothing
+
+  abbrev pub SetUpMember : Local → Fragment
+  SetUpMember local = SetUpByRank (rank plan local) local
+
+  abbrev pub SetUpAlone : Local → Fragment
+  SetUpAlone local = PlaceLocal local ▹ ReserveRoom (local_repr plan local) local
+
+  abbrev pub SetUp : Local → Fragment
+  SetUp local =
+      cond (is_pooled plan local) (SetUpMember local)
+        (cond (is_lent plan local) Nothing (SetUpAlone local))
+
+  abbrev pub fixed_size : ℕ
+  fixed_size = deeper plan.greatest_depth 0 16
+
+  -- A thunk's frame is small, so it may test afterwards.
+  abbrev pub OpenFrame : Fragment
+  OpenFrame = Given ((locals_depth plan ≤ plan.greatest_depth) × (fixed_size ≤ 2 ^ 31)) (
+      StoreWord (below Rsp 8) Rbp
+      ▹ Is (Lea Rbp (below Rsp 8))
+      ▹ Is (Lea Rsp (below Rbp fixed_size))
+      ▹ CheckStack)
+
+  abbrev pub OpenAnyFrame : Fragment
+  OpenAnyFrame = Given ((locals_depth plan ≤ plan.greatest_depth) × (fixed_size ≤ 2 ^ 31)) (
+      StoreWord (below Rsp 8) Rbp
+      ▹ Is (Lea Rbp (below Rsp 8))
+      ▹ Is (Lea Rax (below Rbp fixed_size))
+      ▹ LowerStack Rax)
+
+  abbrev pub SaveRegisters : Fragment
+  SaveRegisters =
+      When (is_by_address (own_signature plan).result) (StoreWord result_home R11)
+      ▹ ForEach (length plan.f.parameters) Receive
+
+  abbrev pub IsAlwaysLaidOut : Repr → Type 0
+  IsAlwaysLaidOut repr = IsClosed plan repr × ¬ (repr ≡ no_repr)
+
+  -- MIR's `can_start` holds, whatever the generic arguments are.
+  pub record AlwaysStarts : Type 0 where
+    pub has_values : plan.shapes.terms_have_values ≡ true
+    pub result : IsAlwaysLaidOut (repr_of plan.shapes plan.f.result)
+    pub locals : (local : Local) → IsAlwaysLaidOut (type_repr plan local)
+
+  abbrev pub FindTables : FunctionId → Fragment
+  FindTables id = Given (0 < term_count plan) (Instantiate plan id ▹ StoreWord tables_home Rax)
+
+  -- A caller passes a non-generic function's arguments by its own types, so it mustn't abort before
+  -- MIR has compared those with the function's.
+  pub record MayStart : Type 0 where
+    pub unless_instantiated : plan.instantiates ≡ false → AlwaysStarts
+    pub unless_generic : plan.f.generics.parameter_count ≡ 0 → AlwaysStarts
+    pub has_reprs : (local : Local) → ¬ (type_repr plan local ≡ no_repr)
+    pub has_room : plan.room ≤ plan.greatest_depth
+    pub spares_are_closed : SparesAreClosed plan
+
+  abbrev pub PrologueCode : FunctionId → Fragment
+  PrologueCode id = Given MayStart (
+      OpenAnyFrame
+      ▹ SaveRegisters
+      ▹ When plan.instantiates (FindTables id)
+      ▹ ForEach (length (local_types plan.f)) SetUp)

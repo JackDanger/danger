@@ -1,0 +1,332 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Rust's `Command`. Building one is proved. Starting it is in `unproved`, since the logic's model of Linux is of
+//! one process that runs one program, and has no `fork`, `execve` or `wait4`.
+
+mod unproved;
+
+use crate::ffi::{AsOsStr, OsString, RefOsStr};
+use crate::fmt::{self, Debug, Display, Formatter};
+use crate::fs::File;
+use crate::io::{PipeReader, PipeWriter};
+use crate::os::fd::{FromRawFd, OwnedFd, RawFd};
+use crate::slice;
+use crate::vec::Vec;
+pub use unproved::{Child, ChildStderr, ChildStdin, ChildStdout};
+
+pub struct Command {
+    program: OsString,
+    args: Vec<OsString>,
+    vars: Vec<(OsString, Option<OsString>)>,
+    clears: bool,
+    dir: Option<OsString>,
+    stdin: Option<Stdio>,
+    stdout: Option<Stdio>,
+    stderr: Option<Stdio>,
+}
+
+/// Dropping a `Stdio` closes its descriptor, so a derived drop can't do IO in this crate.
+impl Drop for Command {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self);
+}
+
+impl Command {
+    pub fn new<S: AsOsStr + Drop>(program: S) -> Command {
+        Command {
+            program: program.as_ref().to_os_string(),
+            args: Vec::new(),
+            vars: Vec::new(),
+            clears: false,
+            dir: None,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    pub fn arg<S: AsOsStr + Drop>(&mut self, arg: S) -> &mut Command {
+        self.args.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    /// It ends if the iterator does.
+    #[partial]
+    pub fn args<I, S>(&mut self, args: I) -> &mut Command
+    where
+        I: IntoIterator<Item = S>,
+        I::IntoIter: Drop,
+        S: AsOsStr + Drop,
+    {
+        for arg in args {
+            self.args.push(arg.as_ref().to_os_string());
+        }
+        self
+    }
+
+    pub fn env<K: AsOsStr + Drop, V: AsOsStr + Drop>(&mut self, key: K, value: V) -> &mut Command {
+        self.vars.push((key.as_ref().to_os_string(), Some(value.as_ref().to_os_string())));
+        self
+    }
+
+    /// It ends if the iterator does.
+    #[partial]
+    pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Command
+    where
+        I: IntoIterator<Item = (K, V)>,
+        I::IntoIter: Drop,
+        K: AsOsStr + Drop,
+        V: AsOsStr + Drop,
+    {
+        for (key, value) in vars {
+            self.vars.push((key.as_ref().to_os_string(), Some(value.as_ref().to_os_string())));
+        }
+        self
+    }
+
+    pub fn env_remove<K: AsOsStr + Drop>(&mut self, key: K) -> &mut Command {
+        self.vars.push((key.as_ref().to_os_string(), None));
+        self
+    }
+
+    pub fn env_clear(&mut self) -> &mut Command {
+        self.clears = true;
+        self.vars.clear();
+        self
+    }
+
+    pub fn current_dir<P: AsOsStr + Drop>(&mut self, dir: P) -> &mut Command {
+        self.dir = Some(dir.as_ref().to_os_string());
+        self
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stdin<T: Into<Stdio>>(&mut self, stdin: T) -> &mut Command {
+        self.stdin = Some(stdin.into());
+        self
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stdout<T: Into<Stdio>>(&mut self, stdout: T) -> &mut Command {
+        self.stdout = Some(stdout.into());
+        self
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stderr<T: Into<Stdio>>(&mut self, stderr: T) -> &mut Command {
+        self.stderr = Some(stderr.into());
+        self
+    }
+
+    pub fn get_program(&self) -> RefOsStr<'_> {
+        self.program.as_os_str()
+    }
+
+    pub fn get_args(&self) -> CommandArgs<'_> {
+        CommandArgs { args: self.args.iter() }
+    }
+
+    pub fn get_current_dir(&self) -> Option<RefOsStr<'_>> {
+        match &self.dir {
+            Some(dir) => Some(dir.as_os_str()),
+            None => None,
+        }
+    }
+}
+
+/// As in Rust, the program and its arguments, each quoted.
+impl Debug for Command {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.program, f)?;
+        for arg in self.args.iter() {
+            f.write_str(" ")?;
+            Debug::fmt(arg, f)?;
+        }
+        Ok(())
+    }
+}
+
+pub struct CommandArgs<'a> {
+    args: slice::Iter<'a, OsString>,
+}
+
+impl<'a> Iterator for CommandArgs<'a> {
+    type Item = RefOsStr<'a>;
+
+    fn next(&mut self) -> Option<RefOsStr<'a>> {
+        match self.args.next() {
+            Some(arg) => Some(arg.as_os_str()),
+            None => None,
+        }
+    }
+}
+
+enum Plumbing {
+    Inherit,
+    Piped,
+    Null,
+    Owned(OwnedFd),
+}
+
+impl Drop for Plumbing {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self);
+}
+
+/// Where a child's standard stream goes.
+pub struct Stdio(Plumbing);
+
+impl Drop for Stdio {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self);
+}
+
+impl Stdio {
+    pub fn piped() -> Stdio {
+        Stdio(Plumbing::Piped)
+    }
+
+    pub fn inherit() -> Stdio {
+        Stdio(Plumbing::Inherit)
+    }
+
+    pub fn null() -> Stdio {
+        Stdio(Plumbing::Null)
+    }
+
+    pub fn makes_pipe(&self) -> bool {
+        match &self.0 {
+            Plumbing::Piped => true,
+            _ => false,
+        }
+    }
+}
+
+impl From<OwnedFd> for Stdio {
+    fn from(descriptor: OwnedFd) -> Stdio {
+        Stdio(Plumbing::Owned(descriptor))
+    }
+}
+
+impl From<File> for Stdio {
+    fn from(file: File) -> Stdio {
+        Stdio(Plumbing::Owned(OwnedFd::from(file)))
+    }
+}
+
+impl From<PipeReader> for Stdio {
+    fn from(pipe: PipeReader) -> Stdio {
+        Stdio(Plumbing::Owned(OwnedFd::from(pipe)))
+    }
+}
+
+impl From<PipeWriter> for Stdio {
+    fn from(pipe: PipeWriter) -> Stdio {
+        Stdio(Plumbing::Owned(OwnedFd::from(pipe)))
+    }
+}
+
+impl FromRawFd for Stdio {
+    #[partial]
+    unsafe fn from_raw_fd(descriptor: RawFd) -> Stdio {
+        Stdio::from(unsafe { OwnedFd::from_raw_fd(descriptor) })
+    }
+}
+
+impl Debug for Stdio {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stdio").finish_non_exhaustive()
+    }
+}
+
+/// How a process ended, as `wait4` gives it: the code in the second byte, or the signal in the low 7 bits.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExitStatus(i32);
+
+impl ExitStatus {
+    pub fn success(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn code(&self) -> Option<i32> {
+        if self.0 & 0x7f == 0 { Some((self.0 >> 8) & 0xff) } else { None }
+    }
+
+    pub fn exit_ok(&self) -> Result<(), ExitStatusError> {
+        if self.success() { Ok(()) } else { Err(ExitStatusError(*self)) }
+    }
+
+    /// Rust's `ExitStatusExt::from_raw`.
+    pub fn from_raw(status: i32) -> ExitStatus {
+        ExitStatus(status)
+    }
+
+    /// Rust's `ExitStatusExt::into_raw`.
+    pub fn into_raw(self) -> i32 {
+        self.0
+    }
+
+    /// Rust's `ExitStatusExt::signal`.
+    pub fn signal(&self) -> Option<i32> {
+        let signal = self.0 & 0x7f;
+        if signal != 0 && signal != 0x7f { Some(signal) } else { None }
+    }
+}
+
+impl Display for ExitStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.code() {
+            Some(code) => crate::write!(f, "exit status: {code}"),
+            None => crate::write!(f, "signal: {}", self.0 & 0x7f),
+        }
+    }
+}
+
+impl Debug for ExitStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ExitStatus").field(&self.0).finish()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ExitStatusError(ExitStatus);
+
+impl ExitStatusError {
+    pub fn code(&self) -> Option<i32> {
+        self.0.code()
+    }
+
+    pub fn into_status(&self) -> ExitStatus {
+        self.0
+    }
+}
+
+impl Display for ExitStatusError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        crate::write!(f, "process exited unsuccessfully: {}", self.0)
+    }
+}
+
+impl Debug for ExitStatusError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ExitStatusError").field(&self.0).finish()
+    }
+}
+
+/// What `output` gives: how the process ended, and all that it wrote.
+#[derive(Clone, PartialEq, Eq, Debug, Drop)]
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}

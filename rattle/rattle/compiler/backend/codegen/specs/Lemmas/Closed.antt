@@ -1,0 +1,208 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that passes MIR's type checker, and starts without a fault, has all that the backend needs.
+
+pub mod Lookups
+pub mod Moving
+pub mod Statics
+pub mod Crates
+pub mod Lists
+pub mod Checker
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.codegen.specs.Closed use HasHeadOf, IsClosed, body_names, generics_of
+from Rattle.codegen.specs.Lemmas.Closed.Checker use
+    IsDeclared, function_names, impl_names, is_known, static_names, type_names
+from Rattle.codegen.specs.Lemmas.Closed.Crates use
+    HasItem, IsChecked, Sees, crates_are_checked, headers_seen, is_listed, sees_function, sees_impl,
+    sees_type
+from Rattle.codegen.specs.Lemmas.Closed.Lists use both, in_either, passes
+from Rattle.codegen.specs.Lemmas.Closed.Statics use is_done, statics_are_typed
+from RattleDenotation.Platform use SystemCall
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, all_code, link, with_id
+from RattleGuarantees.Index use Index
+from RattleGuarantees.Typed use ItemHeader, ProgramIsTyped, declarations_seen
+from RattleGuarantees.Verified use LoadsAlone
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Function, FunctionId, FunctionRef, Generics, Impl, Static, Term, ThreadLocal, TypeDefinition,
+    impl_term, named_term
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations
+from RattleMachine.Statics use Placement, initial_memory
+from RattleTables.Table use IsIn, Item, function_item, impl_item, type_item
+from RattleTypeCheck.Headers use Headers, Trait
+from RattleTypeCheck.Items use function_ok, impl_ok, static_ok, thread_local_ok, trait_ok, type_ok
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, ◌≡◌
+
+mod _ (limits : CompilationConfig) (calls : String → Option SystemCall) (crates : List CrateCode)
+    {exports : List ℕ} (typed : ProgramIsTyped x86_64 limits exports crates) where
+  abbrev whole : CrateCode
+  whole = all_code crates
+
+  abbrev program : Program
+  program = link x86_64 limits calls crates
+
+  -- An item passed its check, in whichever crate has it.
+  abbrev Passed : (check : Declarations → Headers → Bool) → Type 0
+  Passed check =
+      (seen : Index ItemHeader) × Sees (HasItem whole) seen
+      × (check (declarations_seen x86_64 limits seen) (headers_seen seen) ≡ true)
+
+  record AllPassed (code : CrateCode) : Type 0 where
+    types : (it : ℕ × TypeDefinition) → IsIn it code.types → Passed λ D H. type_ok D H it.0 it.1
+    impls : (it : ℕ × Impl) → IsIn it code.impls → Passed λ D H. impl_ok D H it.0 it.1
+    statics : (it : Static) → IsIn it code.statics → Passed λ D H. static_ok D H it
+    functions :
+        (it : ℕ × Function) → IsIn it code.functions → Passed λ D H. function_ok D H it.0 it.1
+
+  crate_passed : (code : CrateCode) → IsChecked x86_64 limits whole code → AllPassed code
+  crate_passed code checked =
+      let D = declarations_seen x86_64 limits checked.seen in
+      let H = headers_seen checked.seen in
+      let good_types = λ (it : ℕ × TypeDefinition). type_ok D H it.0 it.1 in
+      let good_impls = λ (it : ℕ × Impl). impl_ok D H it.0 it.1 in
+      let good_functions = λ (it : ℕ × Function). function_ok D H it.0 it.1 in
+      let two = all good_types code.types && all good_impls code.impls in
+      let three = two && all (λ (it : ℕ × Trait). trait_ok D H it.0 it.1) checked.traits in
+      let four = three && all (static_ok D H) code.statics in
+      let locals = all (λ (it : ℕ × ThreadLocal). thread_local_ok D H it.1) code.thread_locals in
+      let (declarations, functions) = both (four && locals) _ checked.passes in
+      let (headers, statics) = both three _ (both four _ declarations).0 in
+      let (types, impls) = both (all good_types code.types) _ (both two _ headers).0 in
+      record {
+        types =
+            λ it is_in. (checked.seen, checked.sees, passes it good_types code.types types is_in);
+        impls =
+            λ it is_in. (checked.seen, checked.sees, passes it good_impls code.impls impls is_in);
+        statics = λ it is_in.
+            (checked.seen, checked.sees, passes it (static_ok D H) code.statics statics is_in);
+        functions = λ it is_in.
+            (checked.seen, checked.sees, passes it good_functions code.functions functions is_in);
+      }
+
+  all_passed : (some_crates : List CrateCode)
+      → All (IsChecked x86_64 limits whole) some_crates
+      → AllPassed (all_code some_crates)
+  all_passed [] _ = record {
+    types = λ _ never. absurd never;
+    impls = λ _ never. absurd never;
+    statics = λ _ never. absurd never;
+    functions = λ _ never. absurd never;
+  }
+  all_passed (code ∷ rest) checked =
+      let own = crate_passed code checked.0 in
+      let others = all_passed rest checked.1 in
+      record {
+        types = λ it is_in. elim (in_either it code.types _ is_in) [
+          | inl here ↦ own.types it here
+          | inr later ↦ others.types it later
+        ];
+        impls = λ it is_in. elim (in_either it code.impls _ is_in) [
+          | inl here ↦ own.impls it here
+          | inr later ↦ others.impls it later
+        ];
+        statics = λ it is_in. elim (in_either it code.statics _ is_in) [
+          | inl here ↦ own.statics it here
+          | inr later ↦ others.statics it later
+        ];
+        functions = λ it is_in. elim (in_either it code.functions _ is_in) [
+          | inl here ↦ own.functions it here
+          | inr later ↦ others.functions it later
+        ];
+      }
+
+  passed : AllPassed whole
+  passed = all_passed crates (crates_are_checked x86_64 limits crates typed)
+
+  has_head : (seen : Index ItemHeader)
+      → Sees (HasItem whole) seen
+      → (term : Term) → IsDeclared (declarations_seen x86_64 limits seen) term
+      → HasHeadOf program term
+  has_head seen sees (named_term id _) = sees_type whole seen sees id x86_64 limits
+  has_head seen sees (impl_term id _) = sees_impl whole seen sees id x86_64 limits
+  has_head _ _ _ = λ _. tt
+
+  abbrev HasHeads : Generics → Type 0
+  HasHeads generics = (term : Term) → IsIn term generics.terms → HasHeadOf program term
+
+  of_each : {X : Type 0} (found : Option X) (own : X → Generics) (generics : Generics)
+      → ((it : X) → found ≡ some it → HasHeads (own it))
+      → bind found (λ it. some (own it)) ≡ some generics
+      → HasHeads generics
+  of_each (some it) own generics each same =
+      subst HasHeads (some-injective (own it) generics same) (each it refl)
+  of_each none _ generics _ never = absurd (none-ne-some generics never)
+
+  has_heads : (item : Item) (generics : Generics)
+      → generics_of program item ≡ some generics
+      → HasHeads generics
+  has_heads (type_item id) generics =
+      of_each (with_id whole.types id) (λ it. it.generics) generics
+        λ it found term is_in.
+          let (seen, sees, ok) = passed.types (id, it) (is_listed id it whole.types found) in
+          has_head seen sees term (
+            type_names (declarations_seen x86_64 limits seen) (headers_seen seen) id it ok term
+              is_in)
+  has_heads (impl_item id) generics =
+      of_each (with_id whole.impls id) (λ it. it.generics) generics
+        λ it found term is_in.
+          let (seen, sees, ok) = passed.impls (id, it) (is_listed id it whole.impls found) in
+          has_head seen sees term (
+            (impl_names (declarations_seen x86_64 limits seen) (headers_seen seen) id it ok).0 term
+              is_in)
+  has_heads (function_item id) generics =
+      of_each (with_id whole.functions id) (λ it. it.generics) generics
+        λ it found term is_in.
+          let (seen, sees, ok) =
+            passed.functions (id, it) (is_listed id it whole.functions found) in
+          has_head seen sees term (
+            (function_names (declarations_seen x86_64 limits seen) (headers_seen seen) id it ok).0
+              term is_in)
+  has_heads _ _ = λ never. absurd (cc only never)
+
+  pub typed_is_closed : (placement : Placement x86_64)
+      → is_done (initial_memory program placement) ≡ true
+      → IsClosed program
+  typed_is_closed placement starts = record {
+    terms = λ item generics term found. has_heads item generics found term;
+    methods = λ id it method found is_in.
+        let (seen, sees, ok) = passed.impls (id, it) (is_listed id it whole.impls found) in
+        sees_function whole seen sees method.0 (
+          (impl_names (declarations_seen x86_64 limits seen) (headers_seen seen) id it ok).1 method
+            is_in);
+    bodies = λ caller id f arguments found is_in.
+        let (seen, sees, ok) =
+          passed.functions (caller, f) (is_listed caller f whole.functions found) in
+        sees_function whole seen sees id (
+          passes (FunctionRef.function id arguments) (is_known (headers_seen seen))
+            (body_names f.body)
+            (function_names (declarations_seen x86_64 limits seen) (headers_seen seen) caller f
+              ok).1
+            is_in);
+    static_terms = λ item term has_item is_in.
+        let (seen, sees, ok) = passed.statics item has_item in
+        has_head seen sees term (
+          (static_names (declarations_seen x86_64 limits seen) (headers_seen seen) item ok).0 term
+            is_in);
+    static_functions = λ item it has_item is_in.
+        let (seen, sees, ok) = passed.statics item has_item in
+        sees_function whole seen sees it.0 (
+          (static_names (declarations_seen x86_64 limits seen) (headers_seen seen) item ok).1 it
+            is_in);
+    static_values = λ item environment has_item.
+        let (seen, _, ok) = passed.statics item has_item in
+        statics_are_typed program placement refl starts item environment has_item
+          (static_names (declarations_seen x86_64 limits seen) (headers_seen seen) item ok).2;
+  }
+
+  pub correct_is_closed : LoadsAlone program → IsClosed program
+  correct_is_closed (placement, _, loads) = typed_is_closed placement (ap is_done loads)

@@ -1,0 +1,197 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Reads the statements that are copied as they are.
+
+ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
+ghost { from Rattle.mir.specs.Meaning use function_ref_of, operand_of, rvalue_of };
+ghost {
+  from Rattle.specializer.specs.Internal.Decoding use
+    CanCopy, CanExtend, CopiesFirst, Extended, GivesList, HasMarks, HasStatement, IsFairValue,
+    IsListRead, KeepsTo, ListsMentioned, ReadsMentioned, SameCounts, Step
+};
+ghost { use Rattle.specializer_passes.specs.Compacts };
+ghost { from RattleDenotation.Tables use if_late };
+ghost { use RattleLanguage.Syntax };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.List use map };
+ghost { from std.Option use none };
+
+use super::values::read_operand;
+use super::{Decoder, assigned, named_term, type_term};
+use crate::builder::Builder;
+use crate::code::{CONSTANT, Op, Other, PURE, UNIT_VALUE, Value, instruction};
+use crate::mapping::{list_leaf, mentions_terms};
+use crate::terms::TermId;
+use mir::{Body, FunctionRef, GenericArg, Intrinsic, Operand, Rvalue, Statement, VectorOp};
+
+#[never_panics]
+pub(super) fn read_other<'a, level l>(
+    b: &mut Builder<'a>,
+    d: &mut Decoder,
+    statement: Body<'a>,
+    ty: TermId,
+    is_pure: bool,
+) -> Value
+where
+    l >= 1,
+    logic l
+    requires can { CanExtend b.old × HasStatement (body_of statement) }
+    requires marks { HasMarks b.old d.old }
+    ensures whole { Extended [] b.old b.new [ result ] }
+    ensures targets { d.new.targets ≡ d.old.targets }
+    ensures counts { SameCounts b.old b.new d.old d.new }
+    ensures step {
+        Step
+          (CanCopy b.old (body_of statement) ty is_pure)
+          (IsFairValue b.new d.new result)
+          b.old b.new d.old d.new
+          (CopiesFirst (body_of statement) ty result)
+    }
+    ensures is_reachable { b.new.is_reachable ≡ b.old.is_reachable }
+{
+    let Some(leaf) = statement.clone().next() else {
+        unreachable!();
+    };
+    d.mentions.operands.clear();
+    d.mentions.types.clear();
+    d.sleeps |= sleeps(&leaf);
+    d.asks |= asks(&leaf);
+    let (is_late, has_terms) = (assigned::is_late(&leaf), mentions_terms(&leaf));
+    list_leaf(leaf, &mut d.mentions);
+
+    let start = b.store.lists.len();
+    read_mentioned(b, d, is_late);
+    list_mentioned(b, d, has_terms);
+
+    // The limit is `limits::MAX_IDS`.
+    let Ok(number) = u32::try_from(b.store.others.len()) else {
+        d.is_supported = false;
+        return UNIT_VALUE;
+    };
+    let mut new = instruction(Op::Other, ty, start, d.mentions.operands.len(), number);
+    new.flags |= if is_pure { PURE } else { 0 };
+    b.store.others.push(Other {
+        statement,
+        term_count: d.mentions.types.len(),
+    });
+    b.perform(new)
+}
+
+#[never_panics]
+fn read_mentioned<level l>(b: &mut Builder<'_>, d: &mut Decoder, is_late: bool)
+where
+    l >= 1,
+    logic l
+    requires can { CanExtend b.old }
+    requires marks { HasMarks b.old d.old }
+    ensures whole { GivesList b.old b.new }
+    ensures targets { d.new.targets ≡ d.old.targets }
+    ensures counts { SameCounts b.old b.new d.old d.new }
+    ensures step {
+        Step Unit
+          (IsListRead b.old b.new d.new (length b.old.store.lists) (length d.old.mentions.operands))
+          b.old b.new d.old d.new
+          (ReadsMentioned
+            (map operand_of d.old.mentions.operands)
+            is_late
+            (length b.old.store.lists))
+    }
+    ensures is_reachable { b.new.is_reachable ≡ b.old.is_reachable }
+    ensures lists {
+        length b.new.store.lists ≡ length b.old.store.lists + length d.old.mentions.operands
+    }
+    ensures mentions { d.new.mentions ≡ d.old.mentions }
+{
+    for index in 0..d.mentions.operands.len() {
+        let operand = d.mentions.operands.item(index);
+        let value = read_operand(b, d, operand);
+        if is_late {
+            match operand {
+                Operand::Copy(local) if d.is_supported => d.is_read_late.put(local, true),
+                _ => d.is_supported &= value >= CONSTANT,
+            }
+        }
+        b.store.lists.push(value);
+    }
+}
+
+#[never_panics]
+fn list_mentioned(b: &mut Builder<'_>, d: &mut Decoder, has_terms: bool)
+    ensures lists { ListsMentioned b.old b.new d.old d.new has_terms d.old.mentions.types }
+    ensures is_reachable { b.new.is_reachable ≡ b.old.is_reachable }
+    ensures mentions { d.new.mentions ≡ d.old.mentions }
+{
+    for index in 0..d.mentions.types.len() {
+        let ty = d.mentions.types.item(index);
+        let term = if has_terms {
+            named_term(&b.terms, d, ty)
+        } else {
+            type_term(&b.terms, d, ty)
+        };
+        b.store.lists.push(term);
+    }
+}
+
+#[never_panics]
+pub(super) fn is_removable(rvalue: &Rvalue<'_>) -> bool
+    ensures {
+        IsTrue result → Compacts.is_removable (Syntax.assign 0 (rvalue_of rvalue.now)) ≡ true
+    }
+{
+    match rvalue {
+        Rvalue::Intrinsic(intrinsic, _) =>
+            matches!(intrinsic, Intrinsic::Repeat(_) | Intrinsic::Transmute(..)),
+        Rvalue::BitCast(..) | Rvalue::TablePointer(_) | Rvalue::StaticPointer(_) => true,
+        _ => false,
+    }
+}
+
+#[never_panics]
+fn sleeps(leaf: &Statement<'_>) -> bool
+    ensures { result ≡ false → KeepsTo false (statement_of leaf.now) }
+{
+    matches!(
+        leaf,
+        Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Wait, _))
+            | Statement::Vector(_, VectorOp::EachLane(Rvalue::Intrinsic(Intrinsic::Wait, _)))
+            | Statement::Vector(
+                _,
+                VectorOp::AllOnesIf(Rvalue::Intrinsic(Intrinsic::Wait, _))
+            )
+    )
+}
+
+#[never_panics]
+fn asks(leaf: &Statement<'_>) -> bool
+    ensures { result ≡ false → KeepsTo true (statement_of leaf.now) }
+{
+    match leaf {
+        Statement::Assign(_, Rvalue::Intrinsic(intrinsic, _))
+        | Statement::Vector(_, VectorOp::EachLane(Rvalue::Intrinsic(intrinsic, _)))
+        | Statement::Vector(_, VectorOp::AllOnesIf(Rvalue::Intrinsic(intrinsic, _))) => matches!(
+            intrinsic,
+            Intrinsic::MapPages
+                | Intrinsic::UnmapPages
+                | Intrinsic::RemapPages
+                | Intrinsic::MapFile
+                | Intrinsic::Spawn
+        ),
+        Statement::Call(_, name, _) | Statement::Assign(_, Rvalue::FunctionPointer(name)) => {
+            is_late(name)
+        }
+        _ => false,
+    }
+}
+
+#[never_panics]
+fn is_late(name: &FunctionRef<'_>) -> bool
+    ensures { result ≡ false → if_late (function_ref_of name.now) ≡ none }
+{
+    match name {
+        FunctionRef::Method(GenericArg::Known(_), ..) => false,
+        FunctionRef::Method(_, _, _, arguments) => arguments.len() > 0,
+        _ => false,
+    }
+}

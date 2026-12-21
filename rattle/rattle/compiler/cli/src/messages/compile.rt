@@ -1,0 +1,453 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The wording of the errors in a crate's source.
+
+use super::refused;
+use base::Name;
+use driver::{Error, Stop};
+use limits::Limit;
+use syntax::{Feature, TokenKind};
+
+/// `name` is the one that the error points at, if any.
+pub fn error_about(error: &Error, name: Option<&str>) -> String {
+    match error {
+        Error::Resolve(inner)
+            if !matches!(inner, resolve::Error::Syntax(_)) && inner.macro_syntax().is_none() =>
+        {
+            inner.message_about(name)
+        }
+        _ => compile_error(error),
+    }
+}
+
+pub fn compile_error(error: &Error) -> String {
+    match error {
+        Error::Syntax(error) | Error::Resolve(resolve::Error::Syntax(error)) => syntax_error(
+            *error,
+        ),
+        Error::Resolve(error) if let Some(inner) = error.macro_syntax() => format!(
+            "this macro's arguments or its expansion have a syntax error: {}",
+            syntax_error(inner),
+        ),
+        Error::Resolve(error) => error.message(),
+        Error::Traits(error, about) => with_name(trait_error(*error), about),
+        Error::Types(message) => message.clone(),
+        Error::Elaborate(error, about) => with_name(elaborate_error(*error), about),
+        Error::MissingVariants {
+            names,
+            is_nested: false,
+        } => format!("this `match` doesn't cover {names}"),
+        Error::MissingVariants {
+            names,
+            is_nested: true,
+        } => format!("this `match` doesn't cover {names} in one part of its value"),
+        Error::Unimplemented {
+            reason,
+            captured: None,
+        } => reason.clone(),
+        Error::Unimplemented {
+            reason,
+            captured: Some(variable),
+        } => format!(
+            "this closure captures `{}`, but {reason}",
+            variable.as_str()
+        ),
+        Error::Holds { function, reason } => format!(
+            "this holds a value from `{}`, but {reason}",
+            function.as_str()
+        ),
+        Error::HoldsAtSomeLifetimes {
+            function,
+            ty,
+            marker,
+        } => format!(
+            "this holds a value from `{}`, but `{ty}` may not implement `{}` at every lifetime",
+            function.as_str(),
+            marker.as_str()
+        ),
+        Error::UndecidedMarker => String::from(
+            "what this holds is too large or too deep to tell whether it is `Send` or `Sync`",
+        ),
+        Error::FieldLacksTrait(field) if field.in_union && field.trait_name.as_str() == "Drop" => {
+            String::from(
+                "field must implement `Copy` or be wrapped in `ManuallyDrop<...>` to be used in a union",
+            )
+        }
+        Error::FieldLacksTrait(field) if field.trait_name.as_str() == "Drop" => format!(
+            "the field `{}` of `{}` doesn't implement `Drop`; give its type that by a derive or a bound, even if it derives `Copy`",
+            field.name.as_str(),
+            field.owner.as_str()
+        ),
+        Error::FieldLacksTrait(field) => format!(
+            "the field `{}` of `{}` doesn't implement `{}`",
+            field.name.as_str(),
+            field.owner.as_str(),
+            field.trait_name.as_str()
+        ),
+        Error::Borrows(error) => String::from(error.message()),
+        Error::Lower(error) => lower_error(*error),
+        Error::LostTest => String::from(
+            "a test's function wasn't compiled, which is a bug in the compiler",
+        ),
+        Error::ContractInRsFile => String::from(
+            "a `.rs` file can't have a contract or ghost code; rename it to `.rt` and add `#![dialect(Rust)]`",
+        ),
+        Error::DialectInRsFile => String::from("a `.rs` file's name already picks its dialect"),
+        Error::Reached(limit) => String::from(limit.message()),
+        Error::ConstantTooDeep => String::from(
+            "computing this needs a type that is too large, or nests more deeply than `--max-type-depth` allows; in Bazel, raise `--//bazel:max_type_depth`, or for a proof the crate's `needs_type_depth`",
+        ),
+        Error::Computing(stop, calls) => computing_error(stop, calls),
+
+        Error::Unexpanded => String::from("a macro can't be called here yet"),
+        Error::RealTypeUnknown => String::from(
+            "this number is needed too early to use a function of this crate that returns `impl Trait`",
+        ),
+        Error::RealTypeNotAny => String::from(
+            "this uses an `impl Trait` as `Any`, which its real type doesn't implement",
+        ),
+        Error::InfiniteType => String::from(
+            "this type contains itself, or this `async fn` awaits itself",
+        ),
+        Error::Undeclared(name) => format!(
+            "the codegen interfaces don't describe `{}`, so one is out of date, or a constant needs it and the crate's rule lacks `const_eval = True`",
+            name.as_str()
+        ),
+        Error::LangItem(it) => format!(
+            "this lang item has to be declared as `{}`, and not as `{}`",
+            it.expected, it.found
+        ),
+        Error::FamilyInLangItem => String::from("a lang item can't have a generic associated type"),
+        Error::Refused(refusal) => format!("this can't be compiled: {}", refused(*refusal)),
+        Error::UnsupportedTarget(target) =>
+            format!("this crate doesn't support `{}`", target.name()),
+        Error::TypeTooLarge => String::from(
+            "this uses a type that is too large, nests too deeply or holds too many others",
+        ),
+        Error::ChangedByTests(name) => format!(
+            "an item that is only for tests changes `{}`, by taking a name that it uses or by coming before it",
+            name.as_str()
+        ),
+        Error::Internal(rule) =>
+            format!("this couldn't be checked, which is a bug in the compiler: it broke its rule `{rule:?}`"),
+    }
+}
+
+fn computing_error(stop: &Stop, calls: &[String]) -> String {
+    let mut message = format!("computing this constant {}", stop_reason(stop));
+    let mut link = "in";
+    for name in calls {
+        message.push_str(&format!(", {link} `{name}`"));
+        link = "called from";
+    }
+    message
+}
+
+fn stop_reason(stop: &Stop) -> String {
+    match stop {
+        Stop::Ended(outcome) => format!("{outcome}"),
+        Stop::Aborts => String::from("aborts, as an overflow or a bad index does"),
+        Stop::NotComputable => String::from("panics or allocates"),
+        Stop::RunsDestructor(name) => format!("runs the destructor `{}`", name.as_str()),
+        Stop::Unrepeatable => String::from(
+            "makes a NaN, whose bits could differ at each use; make the NaN in a constant of its own",
+        ),
+    }
+}
+
+fn with_name(message: &str, about: &Option<Name>) -> String {
+    match about {
+        Some(name) => format!("{message} `{}`", name.as_str()),
+        None => String::from(message),
+    }
+}
+
+fn syntax_error(error: syntax::Error) -> String {
+    use syntax::Error;
+
+    String::from(match error {
+        Error::Expected(kind) => return format!("expected {}", token_name(kind)),
+        Error::ExpectedExpression => "expected an expression",
+        Error::ExpectedFinally => "expected `finally`",
+        Error::ExpectedGroup => "expected a pair of brackets",
+        Error::ExpectedItem => "expected an item",
+        Error::ExpectedLineBreak => "antt text of several lines must start below its `{`",
+        Error::ExpectedPattern => "expected a pattern",
+        Error::ExpectedType => "expected a type",
+        Error::ContractWord(kind) => {
+            return format!(
+                "{} is a keyword in a `.rt` file, so it can't be a name",
+                token_name(kind)
+            );
+        }
+        Error::ChainedComparison => "comparisons can't be chained",
+        Error::AnttInMacro => "a macro can't write a contract here",
+        Error::UnclosedBrace => "this brace is never closed",
+        Error::UnendedItem => "this item has no `;` or braces at its end",
+        Error::UnknownCharacter => "no token starts with this character",
+        Error::ForbiddenCharacter => "a source file can't hold this character",
+
+        Error::TooLong => "this is too long once its macros are expanded",
+
+        Error::UnclosedComment => "this comment is never closed",
+        Error::Unsupported(Feature::Ellipsis) =>
+            "`...` isn't supported, in a variadic function or in a range",
+        Error::Unsupported(Feature::Keyword) => "this keyword isn't supported yet",
+        Error::Unsupported(Feature::RawName) =>
+            "`r#` can't come before this word; it is for keywords such as `type`",
+        Error::Unsupported(Feature::Union) => "unions aren't supported yet",
+    })
+}
+
+fn token_name(kind: TokenKind) -> &'static str {
+    match kind {
+        TokenKind::Identifier => "a name",
+        TokenKind::Quoted => "a string",
+        TokenKind::End => "the end of the body",
+        TokenKind::Const => "`const`",
+        TokenKind::Ensures => "`ensures`",
+        TokenKind::Fn => "`fn`",
+        TokenKind::Ghost => "`ghost`",
+        TokenKind::In => "`in`",
+        TokenKind::Requires => "`requires`",
+        TokenKind::OpenParen => "`(`",
+        TokenKind::CloseParen => "`)`",
+        TokenKind::OpenBracket => "`[`",
+        TokenKind::CloseBracket => "`]`",
+        TokenKind::OpenBrace => "`{`",
+        TokenKind::CloseBrace => "`}`",
+        TokenKind::Lt => "`<`",
+        TokenKind::Gt => "`>`",
+        TokenKind::Or => "`|`",
+        TokenKind::Eq => "`=`",
+        TokenKind::FatArrow => "`=>`",
+        TokenKind::Comma => "`,`",
+        TokenKind::Colon => "`:`",
+        TokenKind::Semicolon => "`;`",
+        _ => "another token",
+    }
+}
+
+/// A message about another item ends where that item's name goes.
+fn trait_error(error: traits::Error) -> &'static str {
+    use traits::Error;
+
+    match error {
+        Error::CyclicSupertraits => "this trait is its own supertrait",
+        Error::EndlessType =>
+            "this needs an impl whose associated type is endless, or too large for `--search-depth`",
+        Error::Reached(limit) => limit.message(),
+        Error::CyclicBound => "an associated type in these bounds is defined by itself",
+        Error::UnconstrainedParameter(_) =>
+            "neither the trait nor the type decides one of this impl's parameters",
+        Error::HigherRankedProjection =>
+            "not supported yet: an associated type of a `for<..>` bound in this part of a header",
+        Error::HigherRankedFamily =>
+            "not supported yet: a `for<..>` bound that leads to a generic associated type",
+        Error::Mixed(_) => "this mixes a named impl with another",
+        Error::RestsOnName =>
+            "an imported impl can meet a named impl's supertrait, but no other bound of a trait",
+        Error::ShadowedImpl =>
+            "not supported yet: a bound or its supertrait is about concrete types, and an impl also meets it",
+        Error::UnmetTypeBound(..) => "this doesn't meet the bounds of",
+        Error::AddsAVector =>
+            "only core's own types have this trait, so neither a new type nor an `impl Trait` can",
+        Error::UnmetTraitBound => "a bound here names a trait without meeting that trait's bounds",
+        Error::UnmetBinding => "a type here needs an associated type to be something that it isn't",
+        Error::Internal => "the trait solver met a malformed item, which is a bug in the compiler",
+        Error::UnconstrainedLifetime =>
+            "an associated type has a lifetime that neither the trait nor the type decides",
+        Error::UndecidedLifetime =>
+            "an associated type here has a lifetime that this header doesn't decide; write the type out",
+        Error::Orphan => "neither the trait nor the type is from this crate",
+        Error::Overlap(_) => "this impl applies to some of the same types as",
+        Error::BuiltInImpl => "the language decides whether this type implements this trait",
+
+        Error::MissingType(_) =>
+            "this impl has no value, or a circular one, for its associated type",
+        Error::UnmetBound(_) =>
+            "a supertrait, or the bound of an associated type, needs an impl of",
+        Error::UnmetClause =>
+            "an associated type here has an argument that lacks one of its bounds",
+        Error::MissingMethod(_) => "this impl lacks",
+        Error::IdCollision => "two paths have the same hash",
+        Error::NotInTrait => "the trait has no such member",
+        Error::UnheldContracts =>
+            "not supported yet: an impl for `str` or a slice, of a trait with a clause or a ghost member; write it for `&str` or the slice's reference",
+        Error::SignatureMismatch(_) => "this member's type isn't that of",
+        Error::SkippedSupertrait(_) => "to reach its other impls, this name also has to implement",
+        Error::OverridesFinal =>
+            "delete this override: the trait's method is `final`, as is any provided one that is `async` or returns `impl Trait`. If another method of the impl calls it, as a `clone` may call `clone_from`, move its body into a function of its own",
+        Error::FieldLacksTrait { .. } => "one of the type's fields doesn't implement this trait",
+        Error::UnpinAtSomeLifetimes => "a `pin` field may be `Unpin` at only some lifetimes",
+        Error::CircularWitness =>
+            "this impl may get a supertrait from itself, by way of one of its bounds",
+        Error::CopyWithoutClone => "a `Copy` type has to implement `Clone`",
+        Error::CloneOfReference => "a reference can't have an impl of `Clone`",
+        Error::CopyWithDrop => "a type with a written `Drop` can't be `Copy`",
+        Error::ThreadLocalNotPlain =>
+            "unless it is a `ThreadLocal`, a thread local may hold only numbers, `bool`s and raw pointers, with no `drop` that has a body",
+        Error::LinearThreadLocal =>
+            "a thread local is never consumed, so its type has to implement `Drop`",
+    }
+}
+
+fn elaborate_flaw(flaw: elaborate::Flaw) -> &'static str {
+    use elaborate::Flaw;
+
+    match flaw {
+        Flaw::UnbalancedDraft => "a bug in the compiler: this body's statements don't nest",
+        Flaw::UndeclaredVariable => "a bug in the compiler: a variable is used outside its scope",
+        Flaw::MissingTarget => "a bug in the compiler: a jump has no target",
+        Flaw::UndraftedClosure => "a bug in the compiler: a closure has no body",
+        Flaw::ForeignNode => "a bug in the compiler: an expression or a pattern is missing",
+        Flaw::MissingItem => "a bug in the compiler: an item that this needs is missing",
+        Flaw::WrongShape => "a bug in the compiler: a type here lacks one of its parts",
+    }
+}
+
+fn elaborate_error(error: elaborate::Error) -> &'static str {
+    use elaborate::Error;
+
+    match error {
+        Error::NotExhaustive | Error::MissingVariants { .. } =>
+            "this `match` has no arm for some values",
+        Error::AddressOfTemporary => "`&raw` needs a place, and this is a temporary",
+        Error::UnmatchableConstant =>
+            "a constant in a pattern needs a type that derives `PartialEq`",
+        Error::PointerWithCaptures =>
+            "only a closure that captures nothing can be a function pointer",
+        Error::EmptiesAddressedBox =>
+            "can't move a field out of a box that a raw pointer may point into",
+        Error::PartialMoveOutOfBox => "can't move only part of a box's value",
+        Error::OtherImpl => "the impl that this calls doesn't give the type that is needed here",
+        Error::ImportedOperator =>
+            "this is built in, so it can't use the impl that the module imports",
+        Error::Mixed(_) => "this mixes a named impl with another",
+        Error::PartlyMutablePath => "put this pointer in a variable before writing through it",
+        Error::ClaimInConstant => "a value that is computed while compiling can't have a `prove!`",
+        Error::UncomputedDiscriminant =>
+            "this needs a discriminant that depends on itself, or can't be computed here",
+        Error::CannotCross =>
+            "this call passes a value that C can't take, or whose type is generic",
+        Error::StoreAcquires => "a store can't acquire; use `Release` or `SeqCst`, or call `swap`",
+        Error::LoadReleases => "this orders a load, which can't release; use `Acquire` or `SeqCst`",
+        Error::RelaxedFence => "a fence can't be `Relaxed`",
+        Error::LibraryLacksDialect => "`core` lacks an item that the Rust dialect needs for this",
+        Error::EmptyRange => "this range is empty",
+        Error::Refutable => "this pattern may not match",
+        Error::PartlyDestructured =>
+            "this type has a written `Drop`, so a pattern that moves a field must name every field",
+        Error::LinearFieldInDrop =>
+            "this type has a linear field, so it can't implement `Drop`; bound the field's type by `Drop`, or use it up in a method that takes `self`",
+        Error::PatternSkipsDrop => "this type has a destructor, so a pattern can't take it apart",
+        Error::ConstantKeepsTemporary =>
+            "a constant or a static that holds a raw pointer can't borrow a temporary yet",
+        Error::MissingLangItem(_) => "this needs the lang item",
+        Error::MissingMethod(_) => "this needs a method that is missing from",
+        Error::EndlessType =>
+            "this needs an impl whose associated type is endless, or too large for `--search-depth`",
+        Error::ClosureTooLarge =>
+            "this closure's type is too large for `--search-depth`, with those that it captures",
+        Error::Reached(limit) => limit.message(),
+        Error::GuardMayWriteSubject =>
+            "a guard could write this through a raw pointer between two tests, so match a copy",
+        Error::LetGuardOnAlternatives =>
+            "a second `let` in the guard of this pattern with `|` isn't supported yet",
+        Error::UnorderedAlternatives =>
+            "a guard isn't supported where two separate `|`s may each match twice",
+        Error::MissingFromCore => "this needs a function that `core` lacks",
+        Error::GuardUsesMutableBinding =>
+            "a guard can only read what a `ref mut` binding points to",
+
+        Error::MoveOutOfBorrowed =>
+            "can't move from behind a reference or a pointer, or out of a static or an array",
+        Error::MoveOutOfDrop =>
+            "this type has a written `Drop`, so a field can't be moved by itself; if `drop` has no body, use a pattern that names every field",
+        Error::MoveBesideHiddenFields =>
+            "can't move this field, since the struct has private fields that would have to be dropped",
+        Error::MoveOutOfPinned => "can't move out of a pinned place",
+        Error::LendsPinned =>
+            "can't take a `&mut` of this pinned place, since its type isn't `Unpin`",
+        Error::NotPinned =>
+            "can't take a pinned reference to this place, since it isn't pinned and its type isn't `Unpin`",
+        Error::PinsCaptured =>
+            "a closure can't pin a variable that it captures, so take the `&pin mut` outside and `move` it in",
+        Error::AssignOverLinear => "this assignment would lose a value that can't be dropped",
+        Error::LosesLinear =>
+            "a value that can't be dropped is lost here; pass it on, or give its type `Drop` by a derive or a bound",
+        Error::DropKeepsSelf => "this `drop` must take `self` apart, or it would call itself",
+        Error::MethodCallsItself =>
+            "this method always calls itself; if you meant the type's own method, the library may lack it; this is",
+        Error::ClosureChangesImmutable => "this closure changes a variable that isn't `mut`",
+
+        Error::Unimplemented(..) | Error::UnfitCapture { .. } => "this needs an impl of",
+        Error::ClosureChanges => "this closure changes what it captures, so it isn't `Fn`",
+        Error::ClosureMoves => "this closure moves out of what it captures, so it is only `FnOnce`",
+        Error::AsyncClosureLends =>
+            "this `async` closure can't lend what it captures to its future yet, so it is only `FnOnce`",
+        Error::AsyncClosureOwns =>
+            "an `async` closure can't lend what it owns to its future yet, so capture a reference to this, or move it out in the body",
+        Error::ClosureInItself => "a closure captures this, whose type contains that closure",
+        Error::HiddenTypeEscapes =>
+            "the type that a `dyn` hides exists only after its call, and in that branch or body; make it a `dyn` again to keep it, or call it through an immutable variable from before the branch or loop, such as `let it = &*shape;`",
+        Error::Internal(flaw) => elaborate_flaw(flaw),
+        Error::JumpOutOfFinally => "can't jump out of a `finally` block",
+        Error::AwaitAfterChangedReceiver =>
+            "one argument can't `await` if another changes the way to the receiver",
+        Error::LinearInFuture => "this future can be dropped, but it takes a value that can't",
+        Error::DistantSupertrait =>
+            "calling this supertrait's method through this `dyn` isn't supported yet",
+        Error::UnalignedReference => "reference to packed field is unaligned",
+    }
+}
+
+fn lower_error(error: lower::Error) -> String {
+    use lower::Error;
+
+    match error {
+        Error::MissingLangItem(item) => format!(
+            "no crate defines the lang item `{item:?}`, so this may need to depend on `std`"
+        ),
+        Error::TooManyGenerics => format!(
+            "this has more than {} generic parameters, counting bounds and closures' captures",
+            limits::MAX_TERMS
+        ),
+        Error::TooManyParts => format!(
+            "not supported yet: a `dyn` with more than {} traits, counting `Drop`",
+            limits::MAX_BUILT_IN_PARTS - 1
+        ),
+        Error::UnknownIntrinsic(_) => String::from(
+            "this calls an intrinsic that doesn't exist, or has another signature",
+        ),
+        Error::PointerToIntrinsic(_) => String::from(
+            "an intrinsic or a system call can only be called directly",
+        ),
+        Error::IncompleteImpl => String::from("this impl doesn't meet one of its trait's bounds"),
+        Error::StaticTooLarge => String::from(Limit::CopiedStaticBytes.message()),
+        Error::GenericStatic => String::from("this static's value depends on a generic parameter"),
+        Error::TooManyForeignTypes => String::from(Limit::ForeignTypes.message()),
+        Error::FieldCannotCross => String::from(
+            "a value that is passed to or from C here has a field whose layout C doesn't know",
+        ),
+        Error::NotZero => String::from(
+            "a thread local starts as all zeros, so its value has to be all zeros",
+        ),
+        Error::Uncomputed => resolve::Error::Uncomputed.message(),
+        Error::IdTaken(_) => String::from("an item's path has the hash of a built-in type or impl"),
+        Error::InvalidUpcast => String::from(
+            "this upcast has the wrong types, which is a bug in the compiler",
+        ),
+        Error::MisplacedOpening => String::from(
+            "this body names a `dyn`'s hidden type outside its scope, which is a bug in the compiler",
+        ),
+        Error::InvalidDiscriminant => String::from(
+            "two of this enum's discriminants are equal, or one is too large",
+        ),
+        Error::NotConstant => String::from(
+            "a static's value must be made of literals and constructors",
+        ),
+    }
+}

@@ -1,0 +1,211 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A step writes only within its arrays, and only numbers that fit.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.kernel.specs.Steps use
+    CAUSE, Crowd, DEPTH, END, Hit, LANES, LINK, Outcome, PARTS, TIME, Tables, WORDS, Words, across,
+    advanced, at_node, column, enqueue, in_rows, keys_of, least, nearest, pop, put, put_lanes,
+    ray_of, sooner, step, stop
+from Rattle.kernel.specs.Tests use Numbers, ball_time, bits, box_time, crossing, middle, square
+from Rattle.lanes.specs.Lanes use greater, lt, minus, nought
+use Rattle.routine.specs.Masks
+from RattleIeee.Arithmetic use sqrt
+from RattleIeee.Float use Float, binary32, neg
+from RattleSep.Proofs.Ieee.Bits use to_bits-lt
+from RattleSep.Proofs.Ieee.Fits use mul_add-fits, sub-fits
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, ◌≡◌
+
+either : {A : Type 0} (P : A → Type 0) (test : Bool) {a b : A}
+    → (test ≡ true → P a)
+    → P b
+    → P (cond test a b)
+either _ true h _ = h refl
+either _ false _ h = h
+
+folds : {A : Type 0} (P : A → Type 0) (f : A → A → A) (all : ℕ → A)
+    → ((a b : A) → P a → P b → P (f a b))
+    → ((k : ℕ) → P (all k))
+    → P (across f all)
+folds P f all keeps each =
+    let one = λ (k : ℕ). either P (eqb PARTS 1) (λ _. each k) (keeps _ _ (each k) (each (k + 8))) in
+    let pair = λ (j k : ℕ). keeps _ _ (one j) (one k) in
+    keeps _ _ (keeps _ _ (pair 0 4) (pair 2 6)) (keeps _ _ (pair 1 5) (pair 3 7))
+
+-- ---- Arrays
+
+pub record IsRow (width limit : ℕ) (w : Words) : Type 0 where
+  pub small : (i : ℕ) → w i < limit
+  pub ends : (i : ℕ) → width ≤ i → w i ≡ 0
+
+pub record IsGrid (rows width limit : ℕ) (all : ℕ → Words) : Type 0 where
+  pub row : (n : ℕ) → IsRow width limit (all n)
+  pub ends : (n i : ℕ) → rows ≤ n → all n i ≡ 0
+
+mod _ {width limit k : ℕ} {w : Words} where
+  unfolding put put_lanes
+
+  puts : {x : ℕ} → k < width × x < limit → IsRow width limit w → IsRow width limit (put k x w)
+  puts fits h = record {
+    small = λ i. grind_qf only (fits, h.small i);
+    ends = λ i late. grind_qf only (fits, late, h.ends i late);
+  }
+
+  puts_lanes : {x : Words}
+      → k + LANES ≤ width
+      → ((i : ℕ) → x i < limit)
+      → IsRow width limit w
+      → IsRow width limit (put_lanes k x w)
+  puts_lanes room each h = record {
+    small = λ i. grind only (each, h.small i);
+    ends = λ i late. grind_qf only (room, late, h.ends i late);
+  }
+
+  puts_row : {rows : ℕ} {all : ℕ → Words}
+      → k < rows
+      → IsRow width limit w
+      → IsGrid rows width limit all
+      → IsGrid rows width limit (put k w all)
+  puts_row inside new h = record {
+    row = λ n. either (IsRow width limit) (eqb n k) (λ _. new) (h.row n);
+    ends = λ n i late.
+        let apart : eqb n k ≡ false = grind_qf only (inside, late) in rw apart (h.ends n i late);
+  }
+
+-- ---- Times
+
+record IsWord (x : Float) : Type 0 where
+  small : bits x < 2 ^ 32
+
+later : {a b : Float} → IsWord a → IsWord b → IsWord (greater a b)
+later {a} {b} h = either IsWord (lt b a) λ _. h
+
+from_nought : (a : Float) → IsWord a → bits (greater a nought) < 2 ^ 32
+from_nought _ h = (later {b = nought} h record { small = omega }).small
+
+box_fits : (ray box : Numbers) → bits (box_time ray box) < 2 ^ 32
+unfolding box_time
+box_fits ray box =
+    let at = crossing ray box in
+    let face : (a k : ℕ) → IsWord (at a k) = λ a k. record {
+      small =
+          to_bits-lt binary32 (at a k) (mul_add-fits binary32 (ray a) (box k) (neg (ray (3 + a))));
+    } in
+    let enter =
+      λ (a : ℕ). either IsWord (lt (at a a) (at a (3 + a))) (λ _. face a a) (face a (3 + a)) in
+    from_nought _ (later (enter 0) (later (enter 1) (enter 2)))
+
+ball_fits : (ray ball : Numbers) → bits (ball_time ray ball) < 2 ^ 32
+unfolding ball_time
+ball_fits ray ball =
+    let half = sqrt binary32 (square ray ball) in
+    from_nought (minus (middle ray ball) half)
+      record { small = to_bits-lt binary32 _ (sub-fits binary32 (middle ray ball) half) }
+
+-- ---- One step
+
+abbrev IsWalker : Words → Type 0
+IsWalker = IsRow WORDS (2 ^ 32)
+
+record IsOutcome (it : Outcome) : Type 0 where
+  walker : IsWalker it.0
+
+record IsHit (it : Hit) : Type 0 where
+  small : it.0 < 2 ^ 32 × it.1 < 2 ^ 32
+
+gives : {w : Words} {more : Bool} → IsWalker w → IsOutcome (w, more)
+gives h = record { walker = h }
+
+is_lane : (keys : Words) → nearest keys < LANES
+is_lane _ = Masks.is_lane _
+
+least_fits : (keys : Words) → ((k : ℕ) → keys k < 2 ^ 32) → least keys < 2 ^ 32
+unfolding least
+least_fits keys =
+    folds (λ n. n < 2 ^ 32) (λ a b. cond (ltb a b) a b) keys λ _ _ h k. grind_qf only (h, k)
+
+sooner_fits : (a b : Hit) → IsHit a → IsHit b → IsHit (sooner a b)
+unfolding sooner
+sooner_fits _ _ h k = record { small = grind_qf only (h.small, k.small) }
+
+pops : {it : Tables} {depth : ℕ} {w : Words} → depth ≤ 16 → IsWalker w → IsOutcome (pop it depth w)
+unfolding pop
+pops {depth} {w} low h =
+    let timed = puts {k = TIME} (omega, least_fits (keys_of w depth) λ _. h.small _) h in
+    either IsOutcome _
+      (λ _. gives (
+        puts grind_qf (
+          puts (omega only low)
+            (puts omega (puts (omega only (low, is_lane (keys_of w depth))) timed)))))
+      (gives h)
+
+mod _ (it : Tables) {w : Words} (h : IsWalker w) where
+  pushes : w DEPTH < 16 → IsOutcome (at_node it w)
+  unfolding at_node
+  pushes low = pops (grind_qf only low) (
+      puts (omega only (low, h.small LINK)) (
+        puts_lanes (omega only low)
+          (λ k. grind_qf only (box_fits (ray_of w) (column it.boxes (w LINK / 8) k))) h))
+
+  hits : (rows k : ℕ) → IsHit (in_rows it w rows k)
+  unfolding in_rows
+  hits zero _ = record { small = (h.small END, h.small CAUSE) }
+  hits (suc n) k = record {
+    small =
+        grind_qf only ((hits n k).small, ball_fits (ray_of w) (column it.balls (w LINK / 8 + n) k));
+  }
+
+  stops : {enough : ℕ} {hit : Hit} → w DEPTH < 16 → IsHit hit → IsOutcome (stop it enough hit w)
+  unfolding stop
+  stops {enough} {hit} low fits =
+      let new : IsWalker (put END hit.0 (put CAUSE hit.1 w)) =
+        puts (omega, fits.small.0) (puts (omega, fits.small.1) h) in
+      either IsOutcome (ltb hit.0 enough) (λ _. gives new) (pops (omega only low) new)
+
+  steps : (enough : ℕ) → IsOutcome (step it enough w)
+  unfolding step
+  steps _ =
+      let kind = w LINK % 8 in
+      let soonest = folds IsHit sooner (in_rows it w kind) sooner_fits (hits kind) in
+      if_so (ltb (w DEPTH) 16) λ test.
+        let low : w DEPTH < 16 = grind_qf only test in
+        either IsOutcome (eqb kind 0) (λ _. if_so _ λ _. pushes low)
+          (either IsOutcome (ltb kind 5) (λ _. if_so _ λ _. stops low soonest)
+            (either IsOutcome (eqb kind 5)
+              (λ _. stops low record { small = (h.small TIME, h.small LINK) })
+              (if_so _ λ _. pops (omega only low) h)))
+    where
+      if_so : (test : Bool) {next : Outcome}
+          → (test ≡ true → IsOutcome next)
+          → IsOutcome (cond test next (w, false))
+      if_so test way = either IsOutcome test way (gives h)
+
+-- ---- All of them
+
+abbrev pub IsCrowd : Crowd → Type 0
+IsCrowd it = IsGrid 256 WORDS (2 ^ 32) it.walkers × IsGrid 8 256 256 it.queues
+
+enqueues : (link r : ℕ) {all : ℕ → Words}
+    → r < 256
+    → IsGrid 8 256 256 all
+    → IsGrid 8 256 256 (enqueue (link % 8) r all)
+unfolding enqueue
+enqueues link _ few h =
+    let queue = h.row (link % 8) in
+    puts_row omega (puts omega (puts (queue.small 255, few) queue)) h
+
+pub advances : (it : Tables) (enough : ℕ) {order : Words} (start : Crowd)
+    → IsRow 512 256 order
+    → IsCrowd start
+    → (turns : ℕ) → IsCrowd (advanced it enough order start turns)
+unfolding advanced
+advances _ _ _ _ h zero = h
+advances it enough {order} start bytes h (suc n) =
+    let (walkers, queues) = advances it enough start bytes h n in
+    let next = step it enough ((advanced it enough order start n).walkers (order n)) in
+    (puts_row (bytes.small n) (steps it (walkers.row (order n)) enough).walker walkers,
+      either (IsGrid 8 256 256) next.1 (λ _. enqueues (next.0 LINK) _ (bytes.small n) queues)
+        queues)

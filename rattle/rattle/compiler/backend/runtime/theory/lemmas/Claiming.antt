@@ -1,0 +1,592 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding the top of the stack and its size, and claiming it.
+
+from Prim.Native.Nat use max, min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Fragment, Label, When, from_far, from_near, label_address, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Running use starts_low
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, load, set_register, wrap
+from Rattle.assembler.types use
+    R10, R12, R13, R14, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Rsi, Rsp, Syscall
+from Rattle.object.types use Overflow, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Inputs use bounds_symbol
+from Rattle.runtime.specs.Launch use
+    GivesUp, KeepsHighest, Probes, ReadsAddress, ReadsByte, Retries, SkipsString, StartCode,
+    UsesLimit, UsesMemory, UsesStack, max_stack
+from Rattle.runtime.specs.Vdso use RecordsClock
+from Rattle.runtime_theory.specs.Built use settings_address
+from Rattle.runtime_theory.specs.Lemmas.Bounds use Bounds, with_bounds
+from Rattle.runtime_theory.specs.Lemmas.Environment use EndsAt, HasStrings, HasText, Rises
+from Rattle.runtime_theory.specs.Lemmas.Requests use Goal, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, RunsFrom, Site, Task, adds, branches, branches_to, clears_low_bits, finds, goes_on,
+    halves, here, jumps, jumps_to, labeled, labeled_first, later, loads, loads_far, loads_part,
+    looking_ahead, marks, plainly, regroups, selects, stops, stores, subtracts, symbol_is_low,
+    takes_address, within, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Start use
+    HasRecorded, Space, records_settings, with_settings, word_passes
+from Rattle.runtime_theory.specs.Linux use IsAt, Names
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from X86.Std.List use length
+from native.Bool use leb
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (task : Task) (first : Core) (Rest : Fragment) where
+  abbrev Keeps : Core → Type 0
+  Keeps s =
+      (s.bytes ≡ first.bytes)
+      × ((s.register Rsp ≡ first.register Rsp) × (s.register Rbx ≡ first.register Rsp))
+      × (s.register Rcx ≡ first.register Rcx)
+      × (s.register Rdx ≡ first.register Rdx)
+      × (s.register R8 ≡ first.register R8)
+      × (s.register R9 ≡ first.register R9)
+      × (s.register R10 ≡ first.register R10)
+
+  mod _ (next : Label)
+      (again : (s : Core)
+        → Performs task (ReadsAddress next ▹ Rest) s
+        → RunsFrom task (label_address task.site.at next) s) where
+    reads_addresses : (count address best highest : ℕ) (s : Core)
+        → Rises task.readable first.bytes count address best highest
+        → (s.register Rdi ≡ address) × (s.register Rsi ≡ best)
+        → Keeps s
+        → ((last : Core)
+            → (last.register Rdi ≡ address + 8 * count + 8) × (last.register Rsi ≡ highest)
+            → Keeps last
+            → Performs task Rest last)
+        → Performs task (ReadsAddress next ▹ Rest) s
+    reads_addresses zero address best _ _ (may_read, holds, is_best) has keeps afterwards =
+        regroups
+        ◁ loads address (omega only (has, may_read.is_low)) may_read
+            (ap (load 8 address) keeps.0 ∙ holds)
+        ◁ regroups
+        ◁ adds (address + 8) refl (omega only (has, may_read.is_low)) λ _.
+          regroups
+          ◁ plainly
+          ◁ regroups
+          ◁ selects best refl (grind_qf only has.1)
+          ◁ regroups
+          ◁ plainly
+          ◁ branches_to next refl (λ never. cc only never)
+              λ _. afterwards _ (omega only, is_best) keeps
+    reads_addresses (suc count) address _ highest _ (may_read, is_above, more) has keeps
+          afterwards =
+        let found = load 8 address first.bytes in
+        regroups
+        ◁ loads address (omega only (has, may_read.is_low)) may_read (ap (load 8 address) keeps.0)
+        ◁ regroups
+        ◁ adds (address + 8) refl (omega only (has, may_read.is_low)) λ _.
+          regroups
+          ◁ plainly
+          ◁ regroups
+          ◁ selects found refl (grind_qf only (has.1, is_above))
+          ◁ regroups
+          ◁ plainly
+          ◁ branches_to next refl
+              (λ _.
+                again _
+                ◁ reads_addresses count (address + 8) found highest _ more (refl, refl) keeps
+                    λ last ends. afterwards last (omega only ends.0, ends.1))
+              λ never. absurd (grind_qf only (never, is_above))
+
+  keeps_highest : {s : Core} (count address best highest : ℕ)
+      → Rises task.readable first.bytes count address best highest
+      → (s.register Rdi ≡ address) × (s.register Rsi ≡ best)
+      → Keeps s
+      → ((last : Core)
+          → (last.register Rdi ≡ address + 8 * count + 8) × (last.register Rsi ≡ highest)
+          → Keeps last
+          → Performs task Rest last)
+      → Performs task (KeepsHighest ▹ Rest) s
+  keeps_highest count address best highest listed has keeps afterwards = labeled_first λ next.
+      regroups
+      ◁ marks next λ again.
+        reads_addresses next again count address best highest _ listed has keeps afterwards
+
+  mod _ (next : Label)
+      (again : (s : Core)
+        → Performs task (ReadsByte next ▹ Rest) s
+        → RunsFrom task (label_address task.site.at next) s) where
+    reads_bytes : (text : List ℕ) (address : ℕ) (s : Core)
+        → HasText task.readable first.bytes address text
+        → s.register Rsi ≡ address
+        → Keeps s
+        → ((last : Core)
+            → (last.register Rsi ≡ address + length text + 1)
+              × IsUserAddress (last.register Rsi)
+              × (last.register Rdi ≡ s.register Rdi)
+            → Keeps last
+            → Performs task Rest last)
+        → Performs task (ReadsByte next ▹ Rest) s
+    reads_bytes [] address _ (may_read, holds) has keeps afterwards =
+        regroups
+        ◁ loads_part address (omega only (has, may_read.is_low)) may_read
+            (ap (load 1 address) keeps.0 ∙ holds)
+        ◁ regroups
+        ◁ adds (address + 1) refl (omega only (has, may_read.is_low)) λ _.
+          regroups
+          ◁ plainly
+          ◁ branches_to next refl (λ never. cc only never)
+              λ _. afterwards _ (omega only, may_read.is_low, refl) keeps
+    reads_bytes (_ ∷ rest) address _ (may_read, holds, is_code, more) has keeps afterwards =
+        regroups
+        ◁ loads_part address (omega only (has, may_read.is_low)) may_read
+            (ap (load 1 address) keeps.0 ∙ holds)
+        ◁ regroups
+        ◁ adds (address + 1) refl (omega only (has, may_read.is_low)) λ _.
+          regroups
+          ◁ plainly
+          ◁ branches_to next refl
+              (λ _.
+                again _
+                ◁ reads_bytes rest (address + 1) _ more refl keeps
+                    λ last ends. afterwards last (omega only ends.0, ends.1, ends.2))
+              λ never. absurd (grind_qf only (never, is_code))
+
+  skips_string : {s : Core} (start end : ℕ)
+      → EndsAt task.readable first.bytes start end
+      → s.register Rsi ≡ start
+      → Keeps s
+      → ((last : Core)
+          → (last.register Rsi ≡ end) × IsUserAddress end × (last.register Rdi ≡ s.register Rdi)
+          → Keeps last
+          → Performs task Rest last)
+      → Performs task (SkipsString ▹ Rest) s
+  skips_string start _ (text, has_text, is_end) has keeps afterwards = labeled_first λ next.
+      regroups
+      ◁ marks next λ again.
+        reads_bytes next again text start _ has_text has keeps
+          λ last ends. afterwards last (omega only (ends, is_end))
+
+abbrev pub IsOverflow : Site → (pc : ℕ) → Type 0
+IsOverflow site pc = pc ≡ site.at.image.address (Symbols.Runtime Overflow)
+
+pub overflows : {task : Task} {s : Core}
+    → ((pc : ℕ) (last : Core) → IsOverflow task.site pc → task.Then pc last)
+    → Performs task GivesUp s
+overflows {task} done =
+    let is_low = symbol_is_low task.site.at.image (Symbols.Runtime Overflow) in
+    record {
+      from = elim [
+        | from_near (_, is, target) ↦
+            goes_on task.site.has_code is (rw target is_low) tt λ _. stops (done _ _ target)
+        | from_far far ↦ jumps_to task far.leaves (starts_low far.goes_on.first) (
+            loads_far task far.goes_on.first
+              (goes_on task.site.has_code far.goes_on.rest is_low tt λ _. stops (done _ _ refl)))
+      ];
+    }
+
+-- At or above the top of a stack whose strings end here.
+abbrev pub top_above : (end : ℕ) → ℕ
+top_above end = (end + 9216) / 4096 * 4096
+
+-- The most that a thread gets if it names no size.
+abbrev pub usual_size : (limit default : ℕ) → ℕ
+usual_size limit default = cond (leb limit max_stack) limit (min default max_stack)
+
+abbrev pub probe_for : (top size : ℕ) → ℕ
+probe_for top size = top - size / 4096 * 4096
+
+mod _ (site : Site) (main : Symbol) (Fills : Fragment) (default tables reserve rsp top : ℕ) where
+  abbrev reading : (readable : ℕ → Bool) → Goal → Task
+  reading readable Then = record {
+    site = site;
+    readable = readable;
+    writable = λ _. false;
+    Then = Then;
+  }
+
+  pub record IsMeasuring (has_clock : Bool) (pc : ℕ) (s : Core) : Type 0 where
+    pub call : IsAt site.image Syscall pc
+    pub names : Names [ 99, settings_address site.at.image ] s.register
+    pub failed : Label
+    pub to : ℕ
+    pub code :
+        (When has_clock RecordsClock ▹ UsesMemory main default tables (pos reserve) Fills failed)
+          site.at call.next to
+    pub has_words : (s.register Rbp ≡ top) × (s.register Rsp ≡ rsp) × (s.register Rbx ≡ rsp)
+    pub is_low : top < 2 ^ 48
+
+  pub finds_top :
+      (has_clock : Bool) (readable writable : ℕ → Bool) (s : Core) (bounds : Bounds) (end : ℕ)
+      → let at = site.at.image.address bounds_symbol in
+        HasStrings readable s.bytes rsp bounds end
+        → AllPass writable (range at 48)
+        → (s.register Rsp ≡ rsp) × IsUserAddress rsp × (top_above end ≡ top)
+        → Performs
+            (record (reading readable λ pc last.
+              IsMeasuring has_clock pc last × (last.bytes ≡ with_bounds at bounds s.bytes)) {
+                writable = writable;
+              })
+            (StartCode has_clock main default tables (pos reserve) Fills)
+            s
+  finds_top _ _ writable s bounds end it may_write has =
+      let at = site.at.image.address bounds_symbol in
+      let may_store : (address : ℕ)
+          → (at ≤ address) × (address ≤ at + 40)
+          → AllPass writable (range address 8) =
+        λ _ inside. record {
+          each = λ address above below.
+              may_write.each address (omega only (inside, above)) (omega only (inside, below));
+          is_low = omega only (inside, may_write.is_low);
+        } in
+      let with_start = set_register Rdx bounds.start (set_register R9 (rsp + 8) s) in
+      let with_last = set_register R8 it.last_argument with_start in
+      let with_middle = set_register Rcx bounds.middle (set_register R10 bounds.envp with_last) in
+      plainly
+      ◁ regroups
+      ◁ finds (rsp + 8) (omega only has)
+      ◁ regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ loads (rsp + 8) (omega only has) it.has_first.0 it.has_first.1
+      ◁ regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ keeps_highest _ with_start _ _ _ _ _ it.has_arguments (refl, refl)
+          (refl, (refl, refl), refl, refl, refl, refl, refl)
+          λ _ one a.
+            regroups
+            ◁ plainly
+            ◁ regroups
+            ◁ skips_string _ with_last _ _ _ it.has_last_argument one.1
+                (a.0, a.1, a.2, a.3, one.1, a.5, a.6)
+                λ _ middle b.
+                  regroups
+                  ◁ plainly
+                  ◁ regroups
+                  ◁ plainly
+                  ◁ regroups
+                  ◁ plainly
+                  ◁ regroups
+                  ◁ keeps_highest _ with_middle _ _ _ _ _ it.has_variables (middle.2 ∙ one.0, b.4)
+                      (b.0, b.1, middle.0, b.3, b.4, b.5, middle.2 ∙ one.0 ∙ it.has_lists.1)
+                      λ _ two c.
+                        regroups
+                        ◁ skips_string _ with_middle _ _ _ it.has_last two.1 c λ _ three d.
+                          regroups
+                          ◁ plainly
+                          ◁ regroups
+                          ◁ skips_string _ (set_register R8 bounds.end with_middle) _ _ _
+                              it.has_path three.0 (d.0, d.1, d.2, d.3, three.0, d.5, d.6)
+                              λ _ four keeps.
+                                regroups
+                                ◁ adds (end + 9216) refl (omega only four) λ _.
+                                  regroups
+                                  ◁ clears_low_bits top (omega only (four, has))
+                                  ◁ plainly
+                                  ◁ regroups
+                                  ◁ takes_address
+                                  ◁ regroups
+                                  ◁ stores at (omega only may_write.is_low)
+                                      (may_store _ (omega only))
+                                  ◁ regroups
+                                  ◁ stores (at + 8) (omega only may_write.is_low)
+                                      (may_store _ (omega only))
+                                  ◁ regroups
+                                  ◁ stores (at + 8 + 8) (omega only may_write.is_low)
+                                      (may_store _ (omega only))
+                                  ◁ regroups
+                                  ◁ stores (at + 8 + 8 + 8) (omega only may_write.is_low)
+                                      (may_store _ (omega only))
+                                  ◁ regroups
+                                  ◁ stores (at + 8 + 8 + 8 + 8) (omega only may_write.is_low)
+                                      (may_store _ (omega only))
+                                  ◁ stores (at + 8 + 8 + 8 + 8 + 8) (omega only may_write.is_low)
+                                      (may_store _ (omega only))
+                                  ◁ labeled λ failed.
+                                    regroups ◁ takes_address ◁ regroups ◁ plainly ◁ record {
+                                      from = λ code.
+                                          stops
+                                            (record {
+                                              call = record {
+                                                at = site.at;
+                                                has_code = site.has_code;
+                                                next = _;
+                                                is = code.first;
+                                              };
+                                              names = refl;
+                                              failed = failed;
+                                              to = _;
+                                              code = code.rest;
+                                              has_words =
+                                                  (refl, keeps.1.0 ∙ has.0, keeps.1.1 ∙ has.0);
+                                              is_low = omega only (four, has);
+                                            },
+                                              λ i.
+                                                with_bounds at
+                                                  (record {
+                                                    start = keeps.3 i;
+                                                    middle = keeps.2 i;
+                                                    end = keeps.4 i;
+                                                    argv = (keeps.5 ∙ it.has_lists.0) i;
+                                                    envp = keeps.6 i;
+                                                    after_envp =
+                                                        (four.2 ∙ three.2 ∙ two.0 ∙ it.has_lists.2)
+                                                          i;
+                                                  })
+                                                  (keeps.0 i));
+                                    }
+
+  pub record IsAsking (pc : ℕ) (s : Core) : Type 0 where
+    pub call : IsAt site.image Syscall pc
+    pub names : Names [ 97, 3, settings_address site.at.image ] s.register
+    pub failed : Label
+    pub to : ℕ
+    pub code : UsesLimit main tables (pos reserve) Fills failed site.at call.next to
+    pub has_words : (s.register Rbp ≡ top) × (s.register Rsp ≡ rsp)
+    pub has_sizes :
+        (s.register R13 ≡ min default max_stack)
+        × (s.register R13 ≤ s.register R14)
+        × (s.register R14 ≤ max_stack)
+
+  pub picks_most : (failed : Label) (readable : ℕ → Bool) (s : Core)
+      → AllPass readable (range (settings_address site.at.image) 112)
+      → s.register Rdi ≡ settings_address site.at.image
+      → (s.register Rbp ≡ top) × (s.register Rsp ≡ rsp)
+      → Performs
+          (reading readable IsAsking)
+          (UsesMemory main default tables (pos reserve) Fills failed)
+          s
+  picks_most failed _ s may_read is_at has =
+      let at = settings_address site.at.image in
+      let total = wrap (load 8 (at + 32) s.bytes + load 8 (at + 64) s.bytes) in
+      let enough = max total (min default max_stack) in
+      regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ loads (at + 32) (omega only (is_at, may_read.is_low)) (word_passes may_read _ omega) refl
+      ◁ regroups
+      ◁ loads (at + 64) (omega only (is_at, may_read.is_low)) (word_passes may_read _ omega) refl
+      ◁ regroups
+      ◁ adds total refl (omega only) λ _.
+        regroups
+        ◁ plainly
+        ◁ regroups
+        ◁ selects enough refl (grind_qf only tt)
+        ◁ regroups
+        ◁ plainly
+        ◁ regroups
+        ◁ plainly
+        ◁ selects (min enough max_stack) refl (grind_qf only tt)
+        ◁ regroups
+        ◁ plainly
+        ◁ regroups
+        ◁ takes_address
+        ◁ regroups
+        ◁ plainly
+        ◁ record {
+          from = λ code. stops (record {
+            call = record { at = site.at; has_code = site.has_code; next = _; is = code.first };
+            names = refl;
+            failed = failed;
+            to = _;
+            code = code.rest;
+            has_words = has;
+            has_sizes = (refl, omega only, omega only);
+          });
+        }
+
+  abbrev pub AfterProbe : (again claimed failed : Label) → Fragment
+  AfterProbe again claimed failed =
+      Retries again claimed ▹ UsesStack main tables (pos reserve) Fills failed
+
+  abbrev pub Tries : (again claimed failed : Label) → Fragment
+  Tries again claimed failed =
+      (Probes (pos reserve) failed ▹ Retries again claimed)
+      ▹ UsesStack main tables (pos reserve) Fills failed
+
+  pub record Loop : Type 0 where
+    pub again : Label
+    pub claimed : Label
+    pub failed : Label
+    pub to : ℕ
+    pub code : Tries again claimed failed site.at (label_address site.at again) to
+    pub others : ℕ  -- the size for other threads
+
+  abbrev pub HasSize : Loop → (size : ℕ) → Core → Type 0
+  HasSize loop size s =
+      (s.register R12 ≡ size)
+      × (s.register Rbp ≡ top)
+      × (s.register Rsp ≡ rsp)
+      × (s.register R14 ≡ loop.others)
+
+  abbrev pub IsTrying : Loop → (size : ℕ) → Goal
+  IsTrying loop size pc s = (pc ≡ label_address site.at loop.again) × HasSize loop size s
+
+  pub picks_sizes : (failed : Label) (readable : ℕ → Bool) (s : Core) (limit : ℕ)
+      → let at = settings_address site.at.image in
+        AllPass readable (range at 112)
+        → load 8 at s.bytes ≡ limit
+        → (s.register Rax ≡ 0) × (s.register Rsi ≡ at)
+        → (s.register Rbp ≡ top) × (s.register Rsp ≡ rsp)
+        → (s.register R13 ≡ min default max_stack)
+          × (s.register R13 ≤ s.register R14)
+          × (s.register R14 ≤ max_stack)
+        → Performs
+            (reading readable λ pc last.
+              (loop : Loop) × loop.others ≤ usual_size limit default
+              × IsTrying loop (min limit (s.register R14)) pc last)
+            (UsesLimit main tables (pos reserve) Fills failed)
+            s
+  picks_sizes failed _ s limit may_read holds told has sizes =
+      let others = cond (leb limit (s.register R14)) limit (s.register R13) in
+      regroups
+      ◁ loads _ (omega only (told.1, may_read.is_low)) (word_passes may_read _ omega) holds
+      ◁ regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ selects limit refl (grind_qf only told.0)
+      ◁ regroups
+      ◁ plainly
+      ◁ regroups
+      ◁ selects (min limit (s.register R14)) refl (grind_qf only tt)
+      ◁ regroups
+      ◁ plainly
+      ◁ selects others refl (grind_qf only tt)
+      ◁ labeled_first λ again. labeled_first λ claimed. regroups ◁ record {
+        from = λ code.
+            stops
+              (record {
+                again = again;
+                claimed = claimed;
+                failed = failed;
+                to = _;
+                code = (here {label = again}).find code;
+                others = others;
+              },
+                grind_qf only sizes, (sym code.first.1, (refl, has.0, has.1, refl)));
+      }
+
+  mod _ (loop : Loop) (size : ℕ) where
+    pub record IsProbing (pc : ℕ) (s : Core) : Type 0 where
+      pub call : IsAt site.image Syscall pc
+      pub names : Names [ 14, 3, probe_for top size, 0, 8 ] s.register
+      pub to : ℕ
+      pub code : AfterProbe loop.again loop.claimed loop.failed site.at call.next to
+      pub has_size : HasSize loop size s
+      pub has_base : s.register Rbx ≡ probe_for top size + 4096
+      pub has_room : probe_for top size + 4096 + reserve + 16 ≤ rsp
+
+    pub probes : (s : Core)
+        → HasSize loop size s
+        → (size / 4096 * 4096 ≤ top) × (top < 2 ^ 48) × (reserve < 2 ^ 31)
+        → Performs
+            (task_of site (λ _. false) λ pc last. IsOverflow site pc ⊎ IsProbing pc last)
+            (Tries loop.again loop.claimed loop.failed)
+            s
+    probes _ has bounds =
+        let probe = probe_for top size in
+        looking_ahead (later (later (later here))) λ there.
+          regroups
+          ◁ regroups
+          ◁ plainly
+          ◁ regroups
+          ◁ clears_low_bits (size / 4096 * 4096) (omega only (has, bounds))
+          ◁ regroups
+          ◁ plainly
+          ◁ regroups
+          ◁ subtracts probe refl (omega only (has, bounds)) λ _.
+            regroups
+            ◁ plainly
+            ◁ regroups
+            ◁ adds (probe + 4096) refl (omega only bounds) λ _.
+              regroups
+              ◁ finds (probe + 4096 + reserve) (omega only bounds)
+              ◁ regroups
+              ◁ adds (probe + 4096 + reserve + 16) refl (omega only bounds) λ _.
+                regroups
+                ◁ plainly
+                ◁ regroups
+                ◁ branches_to loop.failed refl (λ _. there _ (overflows λ _ _ it. inl it))
+                    λ not_above.
+                      regroups
+                      ◁ plainly
+                      ◁ regroups
+                      ◁ plainly
+                      ◁ regroups
+                      ◁ plainly
+                      ◁ regroups
+                      ◁ plainly
+                      ◁ record {
+                        from = λ code. stops (inr (record {
+                          call = record {
+                            at = site.at;
+                            has_code = site.has_code;
+                            next = _;
+                            is = code.first;
+                          };
+                          names = refl;
+                          to = _;
+                          code = code.rest;
+                          has_size = has;
+                          has_base = refl;
+                          has_room = grind_qf only (not_above, has.2);
+                        }));
+                      }
+
+    pub retries : (s : Core)
+        → HasSize loop size s
+        → s.register Rax ≡ 2 ^ 64 - 14
+        → Performs
+            (task_of site
+              (λ _. false)
+              λ pc last. (smaller : ℕ) × smaller ≤ size / 2 × IsTrying loop smaller pc last)
+            (AfterProbe loop.again loop.claimed loop.failed)
+            s
+    retries s has is_refused =
+        let smaller = min (size / 2) (s.register R13) in
+        regroups
+        ◁ plainly
+        ◁ regroups
+        ◁ branches_to loop.claimed refl (λ never. absurd (grind_qf only (never, is_refused)))
+            λ _.
+              regroups
+              ◁ halves
+              ◁ regroups
+              ◁ plainly
+              ◁ regroups
+              ◁ selects smaller refl (grind_qf only has.0)
+              ◁ regroups
+              ◁ jumps loop.again
+              ◁ stops (smaller, omega only, (refl, (refl, has.1, has.2, has.3)))
+
+    pub accepts : (writable : ℕ → Bool) (s : Core) (space : Space)
+        → let at = settings_address site.at.image in
+          AllPass writable (range at 112)
+          → (at + 128 ≡ space.start)
+            × (tables ≡ space.table_size)
+            × (min size loop.others ≡ space.stack_size)
+          → HasSize loop size s
+          → s.register Rax ≡ 2 ^ 64 - 22
+          → Performs
+              (task_of site writable (
+                HasRecorded site main Fills reserve
+                  [ s.register Rbx, s.register Rsp ]
+                  (with_settings at space s.bytes)))
+              (AfterProbe loop.again loop.claimed loop.failed)
+              s
+    accepts writable _ space may_write is_space has is_granted =
+        regroups
+        ◁ plainly
+        ◁ regroups
+        ◁ branches (within (later (within (later (within (later (within (later (within here)))))))))
+            refl
+            (λ _.
+              regroups
+              ◁ plainly
+              ◁ regroups
+              ◁ plainly
+              ◁ selects space.stack_size refl (grind_qf only (has.0, has.3, is_space.2))
+              ◁ rw is_space.1 (
+                  records_settings site main Fills reserve loop.failed writable _ space may_write
+                    (is_space.0, refl)))
+            λ never. absurd (grind_qf only (never, is_granted))

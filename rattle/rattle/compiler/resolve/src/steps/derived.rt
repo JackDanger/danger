@@ -1,0 +1,417 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The steps that make derived impls.
+
+ghost { from Rattle.resolve.specs.Presence use AreLocated, AreMade, HaveItems, Replaces };
+ghost { from Rattle.resolve.specs.Terms use HasItem, HaveTheirTraits };
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTraits, HasTraits };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::attributes::{default_variant, paths};
+use crate::collect::Declared;
+use crate::definitions::Home;
+use crate::error::{Outcome, at};
+use crate::headers::WrittenType;
+use crate::macros::is_macro_derive;
+use crate::names::{Namespace, Target};
+use crate::resolver::Place;
+use crate::scope::Scope;
+use crate::steps::derive::{
+    Unwritten, derive, derive_by_parameters, derive_implicit_drop, unwritten_methods,
+};
+use crate::steps::{Batch, Edited, cleared, outline};
+use crate::{Definitions, Error, headers};
+use base::ItemId;
+use expansion::projections_in;
+use parallel::Cut;
+use syntax::ItemKind as Written;
+use types::proved::Inference;
+use types::{Head, Item, ItemKind, LangItem, Origin};
+
+/// The impls that each type's `#[derive]` asks for.
+pub(crate) fn derives<'s>(
+    definitions: &Definitions,
+    entries: &[&Declared<'s>],
+    cut: Cut,
+) -> Batch<'s>
+    requires cut { cut.end ≤ length entries.now }
+    requires defined { HaveItems definitions.now.items entries.now }
+    requires traits { HasTraits definitions.now.items }
+    ensures { AreMade definitions.now.items result.made }
+{
+    let mut batch = Batch::new(definitions);
+    for index in cut.start()..cut.end() {
+        let entry = entries[index];
+        batch.file = entry.file;
+        let outcome = push_derives(definitions, entry, &mut batch);
+        batch.end_item(entry.item, outcome);
+    }
+    batch.finished()
+}
+
+/// The functions that the compiler writes for these items, if they are impls.
+pub(crate) fn derived_methods<'s>(
+    definitions: &Definitions,
+    locations: &[Place<'s>],
+    cut: Cut,
+) -> Batch<'s>
+    requires cut { cut.end ≤ length locations.now }
+    requires located { AreLocated definitions.now.items locations.now }
+    requires traits { HasTraits definitions.now.items }
+    ensures made { AreMade definitions.now.items result.made }
+    ensures keeps { All (Replaces definitions.now.items) result.edited }
+{
+    let (mut batch, mut edited) = (Batch::new(definitions), Edited::new());
+    for index in cut.start()..cut.end() {
+        if let Some(item) = push_derived(definitions, &locations[index], &mut batch) {
+            edited.push(definitions.items(), item);
+        }
+    }
+    batch.finished_with(edited)
+}
+
+/// Gives the impl with its new members, if it has any.
+fn push_derived<'s>(
+    definitions: &Definitions,
+    location: &Place<'s>,
+    batch: &mut Batch<'s>,
+) -> Option<Item>
+    requires given { HasItem definitions.now.items location.now.id }
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    ensures keeps { IfSome result (Replaces definitions.now.items) }
+    ensures made { AreMade definitions.now.items batch.new.made }
+{
+    if let Written::Function(_) = location.item.kind() {
+        return None;
+    }
+    let item = definitions.items().present(location.id);
+    let ItemKind::Impl(it) = item.kind() else {
+        return None;
+    };
+    let (module, owner) = (location.module, Some(location.id));
+    let wanted = Unwritten::compiled_for(definitions, module, item, it)?;
+
+    let methods = unwritten_methods(definitions, cleared(&mut batch.types), module, item, wanted);
+    batch.file = location.file;
+    batch.end_item(location.item, Ok(()));
+    if methods.is_empty() {
+        return None;
+    }
+
+    let mut draft = item.draft();
+    draft.set_members(with_ids(it.members(), &methods));
+    batch.push_all(methods, Home { module, owner }, location.origin);
+    Some(item.edited(draft))
+}
+
+fn with_ids(ids: &[ItemId], more: &[Item]) -> Vec<ItemId> {
+    let mut all = ids.to_vec();
+    for item in more {
+        all.push(item.id());
+    }
+    all
+}
+
+const DERIVABLE: [LangItem; 9] = [
+    LangItem::Clone,
+    LangItem::Copy,
+    LangItem::Default,
+    LangItem::Drop,
+    LangItem::Eq,
+    LangItem::Hash,
+    LangItem::Ord,
+    LangItem::PartialEq,
+    LangItem::PartialOrd,
+];
+
+pub(crate) fn is_derivable(lang: Option<LangItem>) -> bool {
+    matches!(lang, Some(it) if DERIVABLE.contains(&it.lawful()))
+}
+
+/// A derive's bare name means the library's trait, even if that isn't in scope.
+fn built_in_trait<'a>(
+    definitions: &'a Definitions,
+    module: ItemId,
+    path: syntax::Path<'_>,
+) -> Option<&'a Item> {
+    let name = path.as_ident()?.as_str();
+    let items = definitions.items();
+    for lang in DERIVABLE {
+        if let Some(id) = items.lang(lang)
+            && let Some(item) = items.find(id)
+            && item.name() == name
+        {
+            // The dialect derives the lawful trait only where that is imported.
+            let names = definitions.names();
+            if names.is_loose(module)
+                && names.first(module, name, Namespace::Types) != Ok(Target::Item(id))
+            {
+                return items.find(items.lang(lang.loose())?);
+            }
+            return Some(item);
+        }
+    }
+    None
+}
+
+/// Derives come before fields, but have to see the type's bounds.
+fn with_early_bounds<'s>(
+    definitions: &Definitions,
+    types: &mut Inference,
+    entry: &Declared<'s>,
+    source: WrittenType<'s>,
+    item: &Item,
+) -> Outcome<Option<Item>>
+    requires { HasTraits definitions.now.items }
+    ensures { IfOk result (λ it. IfSome it (HasItsTraits definitions.now.items)) }
+{
+    if item.generics().parameters().is_empty() {
+        return Ok(None);
+    }
+    match headers::type_with_bounds(definitions, types, entry, source) {
+        Ok(bounded) => Ok(Some(bounded)),
+        Err(error) if types.has_given_up() => Err(error),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The impl that this path in a `derive` or a `derive_where` asks for, and then its methods.
+fn derived_impl<'s>(
+    definitions: &Definitions,
+    types: &mut Inference,
+    entry: &Declared<'s>,
+    item: &Item,
+    derived: &Item,
+    path: syntax::Path<'s>,
+    mut is_bounded: bool,
+    is_copy: bool,
+) -> Outcome<Vec<Item>>
+    requires traits { HasTraits definitions.now.items }
+    requires names { HasItsTraits definitions.now.items item.now }
+    ensures { IfOk result (λ it. HaveTheirTraits definitions.now.items it) }
+{
+    if derived.lang() == Some(LangItem::Default)
+        && let Written::Enum(written) = entry.item.kind()
+    {
+        default_variant(written)?.ok_or((path.span(), Error::DefaultVariant))?;
+        is_bounded = false;
+    }
+
+    let (module, trait_id) = (entry.home.module, derived.id());
+    let made = if is_bounded {
+        let scope = headers::scope_of(definitions, entry);
+        let projections = projections_in(entry.item);
+        derive_by_parameters(scope, types, item, trait_id, &projections, is_copy)
+    } else {
+        derive(
+            definitions,
+            types,
+            module,
+            item,
+            trait_id,
+            &[],
+            Origin::Derived,
+            is_copy,
+        )
+    };
+    let items = at(path.span(), made)?;
+    if let Some(header) = items.first() {
+        check_available(definitions, entry, header)?;
+    }
+    Ok(items)
+}
+
+/// While one file resolves again, a bound may name a type that isn't back yet.
+fn check_available(definitions: &Definitions, entry: &Declared<'_>, item: &Item) -> Outcome<()> {
+    if definitions.items().knows_types(item) {
+        Ok(())
+    } else {
+        Err((entry.item.span(), Error::Unavailable))
+    }
+}
+
+fn push_derives<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    batch: &mut Batch<'s>,
+) -> Outcome<()>
+    requires given { HasItem definitions.now.items entry.now.path.id }
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    let outline = definitions.items().present(entry.path.id());
+    let Some(source) = WrittenType::of(entry.item) else {
+        let impls = headers::opaque_impls(definitions, cleared(&mut batch.types), entry, outline)?;
+        batch.push_unwritten(entry.home.module, entry.origin, impls);
+        return Ok(());
+    };
+
+    let bounded = with_early_bounds(
+        definitions,
+        cleared(&mut batch.types),
+        entry,
+        source,
+        outline,
+    )?;
+    let Some(item) = &bounded else {
+        return push_written(definitions, entry, outline, batch);
+    };
+    check_available(definitions, entry, item)?;
+    push_written(definitions, entry, item, batch)
+}
+
+fn derived_lang<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    path: syntax::Path<'s>,
+) -> Option<LangItem> {
+    if is_macro_derive(definitions, entry, path) {
+        return None;
+    }
+    if let Some(found) = built_in_trait(definitions, entry.home.module, path) {
+        return found.lang();
+    }
+    Scope::new(definitions, entry.home.module)
+        .trait_named(path)
+        .ok()?
+        .lang()
+}
+
+fn has_copy<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    derived: &[syntax::Path<'s>],
+) -> bool {
+    for &path in derived {
+        if derived_lang(definitions, entry, path) == Some(LangItem::Copy) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_any_copy<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    bounded: &[syntax::Path<'s>],
+    unbounded: &[syntax::Path<'s>],
+) -> bool {
+    has_copy(definitions, entry, bounded) || has_copy(definitions, entry, unbounded)
+}
+
+/// As in Rust, a union derives only `Copy`, and `Clone` with it, which then copies it. The dialect's
+/// `Drop` drops no field.
+fn check_union_derive<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    path: syntax::Path<'s>,
+    is_copy: bool,
+) -> Outcome<()> {
+    if is_macro_derive(definitions, entry, path)
+        && crate::scope::last_segment(path).name().as_str() == "Debug"
+    {
+        return Ok(());
+    }
+    let built_in = derived_lang(definitions, entry, path);
+    match built_in.map(|it| it.lawful()) {
+        Some(LangItem::Copy | LangItem::Drop) => Ok(()),
+        Some(LangItem::Clone) if is_copy => Ok(()),
+        Some(LangItem::Clone) => Err((path.span(), Error::UnionCloneWithoutCopy)),
+        _ => Err((path.span(), Error::UnionDerive)),
+    }
+}
+
+fn push_written<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    item: &Item,
+    batch: &mut Batch<'s>,
+) -> Outcome<()>
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    requires names { HasItsTraits definitions.now.items item.now }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    let mut has_drop = false;
+
+    // `#[derive_where(Trait)]` asks nothing of the type's parameters.
+    let bounded = paths(entry.item.attributes(), "derive")?;
+    let unbounded = paths(entry.item.attributes(), "derive_where")?;
+    let is_copy = item.generics().parameters().is_empty()
+        && (has_copy(definitions, entry, &bounded) || has_copy(definitions, entry, &unbounded));
+    let is_union = headers::is_union(entry);
+    for (position, &path) in bounded.iter().chain(unbounded.iter()).enumerate() {
+        if is_union {
+            let has_copy = has_any_copy(definitions, entry, &bounded, &unbounded);
+            check_union_derive(definitions, entry, path, has_copy)?;
+        }
+        if position < bounded.len() && is_macro_derive(definitions, entry, path) {
+            continue;
+        }
+
+        let derived = match built_in_trait(definitions, entry.home.module, path) {
+            Some(found) => found,
+            None => Scope::new(definitions, entry.home.module).trait_named(path)?,
+        };
+        if !is_derivable(derived.lang()) {
+            return Err((path.span(), Error::NotDerivable));
+        }
+
+        let items = derived_impl(
+            definitions,
+            cleared(&mut batch.types),
+            entry,
+            item,
+            derived,
+            path,
+            position < bounded.len(),
+            is_copy,
+        )?;
+        batch.push_unwritten(entry.home.module, entry.origin, items);
+
+        has_drop |= match derived.lang() {
+            Some(LangItem::Copy) => item.generics().parameters().is_empty(),
+            lang => lang == Some(LangItem::Drop),
+        };
+    }
+
+    if has_drop {
+        Ok(())
+    } else {
+        push_implicit_drop(definitions, entry, item, batch)
+    }
+}
+
+/// In the Rust dialect, a type derives `Drop` unless it has an impl.
+fn push_implicit_drop<'s>(
+    definitions: &Definitions,
+    entry: &Declared<'s>,
+    item: &Item,
+    batch: &mut Batch<'s>,
+) -> Outcome<()>
+    requires traits { HasTraits definitions.now.items }
+    requires made { AreMade definitions.now.items batch.old.made }
+    requires names { HasItsTraits definitions.now.items item.now }
+    ensures { AreMade definitions.now.items batch.new.made }
+{
+    let (scope, id) = (Scope::new(definitions, entry.home.module), entry.path.id());
+    if let Some(trait_id) = scope.implicit_drop()
+        && definitions
+            .impls(Some(trait_id), Head::Named(id))
+            .is_empty()
+    {
+        let items = derive_implicit_drop(scope, cleared(&mut batch.types), item, trait_id);
+        batch.push_unwritten(
+            entry.home.module,
+            entry.origin,
+            at(entry.item.span(), items)?,
+        );
+    }
+    Ok(())
+}

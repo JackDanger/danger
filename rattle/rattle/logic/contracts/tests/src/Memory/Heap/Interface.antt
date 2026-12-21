@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The queue program's allocator and `Box`. No contract here names the allocator's static.
+mod Interface {𝓁} where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleContracts.Crate {𝓁} use Exports, no_exports
+from RattleContracts.Opaque {𝓁} use Supports, supported
+from RattleContracts.Witness {𝓁} use Covers, clone_contract, clones, drop_contract, drops
+from RattleContractsTests.Queue.Mir.Core use box_definition, clone_for_box, drop_for_box
+from RattleContractsTests.Queue.Mir.Ids use
+    allocate_id, box_clone_id, box_drop_id, box_get_id, box_into_inner_id, box_new_id, box_type,
+    clone_for_box_id, drop_for_box_id, free_id
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations, instance_of, next_arg, no_args
+from RattleLanguage.Value use Callee, Pointer, Value, ptr
+from RattleMemory.Memory use pages
+from RattleOwnership.Atom {𝓁} use has_allocation, has_raw_bytes
+from RattleOwnership.Builtin {𝓁} use Mut
+from RattleOwnership.Formula {𝓁} use Formula, Row, fatom, feither, fown, fshared, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Model use Model, model_at
+from RattleOwnership.Name {𝓁} use Name, concrete_of, elastic
+from RattleOwnership.Needs use Dropping, Needs
+from RattleOwnership.References use mut, reference
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Setting {𝓁} use Declared
+from RattleOwnership.Values use
+    HasLayout, IsValidTarget, a_usize, pointer_of, raw_pointer_type, type_align, unit_type
+from RattleSep.Places.Alignments use as_alignment
+from RattleSep.Places.Typing use aligned_enough
+from RattleSep.Statements.Scalars use usize_type
+from RattleSpecs.Bounds {𝓁} use provided
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Exports.OneTriple {𝓁} use one_triple_each
+from RattleSpecs.Forms.Picking {0, 𝓁} use Contract, contract, row_of
+from RattleSpecs.Witness {𝓁} use any_caller
+from RattleTriples.Fold use partial_fold
+from RattleTriples.Locations use offset_by
+from RattleTriples.Measure use Cost
+from RattleTypes.Formula {𝓁} use ffollows
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- ---- What any allocator offers. `heap` is what its two functions need of a caller.
+
+abbrev pub plain_callee : (id : ℕ) → Callee
+plain_callee id = record { id = id; generic_args = [] }
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub IsBlock : Pointer → (size : ℕ) → Type 0
+  IsBlock p size = (p.address % 64 ≡ 0) × 0 < p.address × p.address + size < address_space D.target
+
+  pub block_aligned : {c : Concrete}
+      → IsValidTarget D.target
+      → (address : ℕ) → HasLayout c
+      → type_align c ≤ 64
+      → address % 64 ≡ 0
+      → address % type_align c ≡ 0
+  block_aligned valid address laid =
+      aligned_enough valid address laid (as_alignment {n = 64} (6, refl))
+
+  abbrev pub StartsPage : Pointer → Type 0
+  StartsPage p = p.address % D.target.page_size ≡ 0
+
+  -- The right to free the bytes at p. A small block is the start of 64 bytes.
+  abbrev pub fblock : Pointer → (size : ℕ) → Formula
+  fblock p size =
+      feither (fgiven (64 < size × StartsPage p) (fatom (has_allocation pages p size)))
+        (fgiven (size ≤ 64 × IsBlock p 64) (fatom (has_raw_bytes (offset_by p size) (64 - size))))
+
+  abbrev pub allocate_contract : Needs → Contract
+  allocate_contract heap =
+      contract [ usize_type ] raw_pointer_type ℕ (λ size. [ a_usize size ]) (λ _. heap) (λ _. [])
+        (λ _. ftrue)
+        λ size v.
+          let p = pointer_of v in
+          fgiven (IsBlock p size) (fatom (has_raw_bytes p size) ⋆ fblock p size)
+
+  abbrev pub free_contract : Needs → Contract
+  free_contract heap =
+      contract [ raw_pointer_type, usize_type ] unit_type (Pointer × ℕ)
+        (λ g. [ ptr g.0, a_usize g.1 ]) (λ _. heap) (λ _. [])
+        (λ g. fatom (has_raw_bytes g.0 g.1) ⋆ fblock g.0 g.1) λ _ _. ftrue
+
+pub record HasAllocator ⦃R : Resources⦄ ⦃S : Setting⦄ (heap : Needs) : Type (𝓁 + 1) where
+  pub allocate : Declared (plain_callee allocate_id) (row_of (allocate_contract heap))
+  pub free : Declared (plain_callee free_id) (row_of (free_contract heap))
+  -- Some crate exports both, so the link may show them to another.
+  pub listed :
+      S.interface.Declares (plain_callee allocate_id) (row_of (allocate_contract heap))
+      × S.interface.Declares (plain_callee free_id) (row_of (free_contract heap))
+
+-- What the allocator needs of code that claims only safety: that it owes nothing.
+abbrev pub plain_heap : Needs
+plain_heap = any_caller partial_fold
+
+-- ---- `Box<T>`, whose model is its content's
+
+abbrev pub box_of : Concrete → Concrete
+box_of c = instance_of box_type (next_arg c no_args)
+
+abbrev pub Box : Name → Name
+Box T = elastic (box_of (concrete_of T)) 900 T
+
+-- Its generic arguments are T and then T's witnesses, starting with its drop glue.
+abbrev pub box_callee : (id : ℕ) → Name → (witnesses : List Concrete) → Callee
+box_callee id T witnesses = record { id = id; generic_args = concrete_of T ∷ witnesses }
+
+-- `Box::new` would panic on a type that is aligned to more than 64, but no layout is.
+abbrev pub MakesBoxes : (heap needs : Needs) → Type 0
+MakesBoxes heap needs = Covers needs heap
+
+pub plainly_covers : Covers (any_caller partial_fold) (any_caller partial_fold)
+plainly_covers = record { fold = (tt, tt); offers = λ t h. h }
+
+pub plainly_supports :
+    {cost : Cost} → Supports cost (any_caller partial_fold) (any_caller partial_fold)
+plainly_supports {cost} = supported cost (any_caller partial_fold)
+
+pub plainly_boxes : MakesBoxes plain_heap (any_caller partial_fold)
+plainly_boxes = plainly_covers
+
+mod _ ⦃D : Declarations⦄ where
+  -- fn new(value: T) -> Box<T>
+  abbrev pub box_new_contract : Name → Needs → Contract
+  box_new_contract T needs =
+      contract [ concrete_of T ] (box_of (concrete_of T)) (Model × Value) (λ g. [ g.1 ])
+        (λ _. needs) (λ _. []) (λ g. fown T g.0 g.1) λ g. fown (Box T) g.0
+
+  -- fn into_inner(self) -> T
+  abbrev pub into_inner_contract : Name → Needs → Contract
+  into_inner_contract T needs =
+      contract [ box_of (concrete_of T) ] (concrete_of T) (Model × Value) (λ g. [ g.1 ])
+        (λ _. needs) (λ _. []) (λ g. fown (Box T) g.0 g.1) λ g. fown T g.0
+
+  -- fn get(&'κ self) -> &'κ T
+  abbrev pub box_get_contract : Name → Lifetime → Needs → Contract
+  box_get_contract T κ needs =
+      contract [ reference ] reference (Model × Pointer) (λ g. [ ptr g.1 ]) (λ _. needs) (λ _. κ)
+        (λ g. fshared (Box T) κ g.0 g.1) λ g v. fshared T κ g.0 (pointer_of v)
+
+  -- fn get_mut(&'κ mut self) -> &'κ mut T. The box ends with whatever the result does.
+  abbrev pub box_get_mut_contract : Name → Lifetime → Needs → Contract
+  box_get_mut_contract T κ needs =
+      contract [ reference ] reference (ℕ × Model × Pointer) (λ g. [ ptr g.2 ]) (λ _. needs)
+        (λ _. κ) (λ g. fown (Mut κ (Box T)) (mut g.0 g.1) (ptr g.2))
+        λ g v. fsome ℕ λ ε. fown (Mut κ T) (mut ε g.1) v ⋆ ffollows g.0 [ ε ] λ xs. model_at xs 0
+
+  -- A client is proved for any floor and cost, so it can't tell what these bodies call.
+  pub data BoxDeclares (floor : Needs) (cost : Cost) : Callee → Row → Type (𝓁 + 1) where
+    box_new_declared : (T : Name) (glue : Concrete) (needs : Needs)
+        → MakesBoxes floor needs
+        → BoxDeclares floor cost
+            (box_callee box_new_id T [ glue ])
+            (row_of (box_new_contract T needs))
+    into_inner_declared : (T : Name) (glue : Concrete) (needs : Needs)
+        → Covers needs floor
+        → BoxDeclares floor cost
+            (box_callee box_into_inner_id T [ glue ])
+            (row_of (into_inner_contract T needs))
+    box_get_declared : (T : Name) (glue : Concrete) (κ : Lifetime) (needs : Needs)
+        → Covers needs floor
+        → BoxDeclares floor cost
+            (box_callee box_get_id T [ glue ])
+            (row_of (box_get_contract T κ needs))
+    box_get_mut_declared : (T : Name) (glue : Concrete) (κ : Lifetime) (needs : Needs)
+        → Covers needs floor
+        → BoxDeclares floor cost
+            (box_callee box_get_id T [ glue ])
+            (row_of (box_get_mut_contract T κ needs))
+    box_drop_declared :
+        (T : Name) (glue : Concrete) (β : Lifetime) (d : Dropping) (needs : Model → Needs)
+        → ((m : Model) → Supports cost (needs m) (d.needs m) × Covers (needs m) floor)
+        → BoxDeclares floor cost (box_callee box_drop_id T [ glue ]) (
+            provided
+              [ drops glue T β d ]
+              (row_of (drop_contract (Box T) β (record d { needs = needs }))))
+    box_clone_declared : (T : Name) (glue w : Concrete) (β : Lifetime) (inner needs : Model → Needs)
+        → ((m : Model) → Supports cost (needs m) (inner m) × Covers (needs m) floor)
+        → BoxDeclares floor cost
+            (box_callee box_clone_id T [ glue, w ])
+            (provided [ clones w T β inner ] (row_of (clone_contract (Box T) β needs)))
+
+-- It has the box's layout, but not what a box owns. `BoxLemmas.antt` has that.
+abbrev pub box_exports : (floor : Needs) → Cost → Exports
+box_exports floor cost = record no_exports {
+  types = [ (box_type, box_definition) ];
+  impls = [ (drop_for_box_id, drop_for_box), (clone_for_box_id, clone_for_box) ];
+  specs = one_triple_each (BoxDeclares floor cost);
+}

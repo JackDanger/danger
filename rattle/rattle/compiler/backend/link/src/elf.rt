@@ -1,0 +1,189 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes the executable. It has three segments.
+//!
+//! | Segment | Rights        | Sections                                             |
+//! |---------|---------------|------------------------------------------------------|
+//! | First   | Read          | A page of headers, `.rela.dyn` and `.rodata`         |
+//! | Second  | Read, execute | `.text`                                              |
+//! | Third   | Read, write   | `.data`, `.bss`, the shortcuts and the thread locals |
+//!
+//! The symbols and section headers come last in the file, and aren't loaded.
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_IMAGE_BYTES };
+ghost { from Rattle.link.specs.Internal.Bytes use HasAt };
+ghost { use Rattle.link.specs.Internal.Elf as spec };
+ghost { from Rattle.link.specs.Internal.Sections use padded_total };
+ghost { from Rattle.link.specs.Loading use FitsIn, IsStaticPie, WhenLoaded };
+ghost { from Rattle.link.specs.Memory use pointer_entry };
+ghost { from Rattle.link.specs.TheConstants use section-PAGE_BYTES as PAGE_BYTES };
+
+mod build_id;
+mod format;
+mod sections;
+pub mod symbols;
+
+use crate::Rope;
+use crate::contents::PADDING;
+use crate::section::{self, PAGE_BYTES, POINTER_ENTRY_BYTES, Section, Sizes};
+pub use format::SYMBOL_BYTES;
+use format::*;
+use pool::Pool;
+use sections::{SECTION_COUNT, SHSTRTAB_INDEX, SectionTable};
+pub use symbols::SymbolTable;
+
+const SEGMENT_COUNT: u16 = 7;
+
+// Where each part of the first page begins.
+const SEGMENTS_OFFSET: u64 = HEADER_BYTES;
+
+const BUILD_ID_OFFSET: u64 = SEGMENTS_OFFSET + SEGMENT_COUNT as u64 * SEGMENT_BYTES;
+
+const DYNSYM_OFFSET: u64 = BUILD_ID_OFFSET + 24;
+
+const HASH_OFFSET: u64 = DYNSYM_OFFSET + SYMBOL_BYTES;
+
+const DYNAMIC_OFFSET: u64 = HASH_OFFSET + 16;
+
+const DYNSTR_OFFSET: u64 = DYNAMIC_OFFSET + 10 * DYNAMIC_ENTRY_BYTES;
+
+const HEADERS_END: u64 = DYNSTR_OFFSET + 1;
+
+/// The id itself is the last eight bytes of its note.
+pub const BUILD_ID_VALUE_OFFSET: u64 = DYNSYM_OFFSET - 8;
+
+/// The sections that are in the file, which follow its first page.
+pub fn join_sections(
+    sizes: &Sizes,
+    pointers: Rope,
+    rodata: Rope,
+    text: Rope,
+    variables: Rope,
+) -> Rope
+    requires {
+        (length pointers ≡ sizes.now.pointers)
+        × (length rodata ≡ sizes.now.rodata)
+        × (length text ≡ sizes.now.text)
+        × (length variables ≡ sizes.now.variables)
+    }
+    ensures { result ≡ spec.body_of sizes.now pointers rodata text variables }
+{
+    let mut body = pad(pointers, sizes.size(Section::Pointers));
+    body.append(pad(rodata, sizes.size(Section::Rodata)));
+    body.append(pad(text, sizes.size(Section::Text)));
+    body.append(pad(variables, sizes.size(Section::Data)));
+    body
+}
+
+fn pad(mut bytes: Rope, size: u64) -> Rope
+    requires { (length bytes ≡ size) × (size ≤ MAX_IMAGE_BYTES) }
+    ensures bytes { result ≡ spec.padded bytes size }
+    ensures size { length result ≤ size + PAGE_BYTES }
+{
+    bytes.push(vec![PADDING; (section::in_pages(size) - size) as usize]);
+    bytes
+}
+
+#[partial]
+pub fn write(sizes: &Sizes, entry: u64, body: Rope, symbols: SymbolTable, pool: &Pool) -> Rope
+    requires { spec.CanWrite sizes.now entry body }
+    ensures format { IsStaticPie result }
+    ensures size { FitsIn (padded_total sizes.now) result }
+    ensures loads { WhenLoaded result (spec.MapsBody sizes.now entry body) }
+{
+    let build_id = build_id::compute(sizes, entry, &body, &symbols, pool);
+    let sections = SectionTable::new(sizes, &symbols);
+
+    let mut file = Rope::new();
+    file.push(first_page(sizes, entry, sections.offset(), build_id));
+    file.append(body);
+
+    file.append(symbols.entries);
+    file.append(symbols.names);
+    file.push(sections.into_bytes());
+    file
+}
+
+pub fn write_pointer_entry(out: &mut Vec<u8>, place: u64, target: u64)
+    ensures { out.new ≡ out.old ++ pointer_entry place target }
+{
+    put_u64s(out, &[place, R_X86_64_RELATIVE, target]);
+}
+
+fn first_page(sizes: &Sizes, entry: u64, section_table: u64, build_id: u64) -> Vec<u8>
+    ensures len { length result ≡ 4096 }
+    ensures headers {
+        HasAt result 0 (spec.headers (spec.bounds_of sizes.now) entry section_table)
+    }
+{
+    let mut page = Vec::with_capacity(PAGE_BYTES as usize);
+
+    write_header(&mut page, entry, section_table);
+    for segment in &segments(sizes) {
+        segment.write(&mut page);
+    }
+
+    page.extend_from_slice(&build_id::note(build_id));
+    page.extend_from_slice(&dynamic_tables(sizes));
+    page.resize(PAGE_BYTES as usize, 0);
+    page
+}
+
+fn write_header(out: &mut Vec<u8>, entry: u64, section_table: u64)
+    ensures { out.new ≡ out.old ++ spec.encode_header entry section_table }
+{
+    out.extend_from_slice(&IDENTIFICATION);
+    put_u16s(out, &[ET_DYN, EM_X86_64]);
+    put_u32s(out, &[EV_CURRENT]);
+    put_u64s(out, &[entry, SEGMENTS_OFFSET, section_table]);
+    put_u32s(out, &[0]); // No flags.
+    put_u16s(out, &[HEADER_BYTES as u16]);
+    put_u16s(out, &[SEGMENT_BYTES as u16, SEGMENT_COUNT]);
+    put_u16s(out, &[SECTION_BYTES as u16, SECTION_COUNT, SHSTRTAB_INDEX]);
+}
+
+fn segments(sizes: &Sizes) -> [Segment; SEGMENT_COUNT as usize]
+    ensures { result ≡ spec.segments (spec.bounds_of sizes.now) }
+{
+    let page = PAGE_BYTES;
+    let text = sizes.start(Section::Text);
+    let variables = sizes.start(Section::Data);
+    let zeros = sizes.start(Section::Bss);
+    let end = sizes.locals_end();
+
+    [
+        Segment::new(PT_PHDR, PF_R, SEGMENTS_OFFSET, BUILD_ID_OFFSET, 8),
+        Segment::new(PT_LOAD, PF_R, 0, text, sizes.align()),
+        Segment::new(PT_LOAD, PF_R | PF_X, text, variables, page),
+        Segment::new(PT_LOAD, PF_R | PF_W, variables, zeros, page).with_zeros_until(end),
+        Segment::new(PT_DYNAMIC, PF_R, DYNAMIC_OFFSET, DYNSTR_OFFSET, 8),
+        Segment::new(PT_GNU_STACK, PF_R | PF_W, 0, 0, 0),
+        Segment::new(PT_NOTE, PF_R, BUILD_ID_OFFSET, DYNSYM_OFFSET, 4),
+    ]
+}
+
+/// Tools tell a PIE from a shared library by a flag in its dynamic table, and that table in turn
+/// must point to three others, which are empty.
+fn dynamic_tables(sizes: &Sizes) -> Vec<u8> {
+    let mut tables = vec![0; SYMBOL_BYTES as usize];
+    put_u32s(&mut tables, &[1, 1, 0, 0]); // The hash table has one bucket and one chain.
+
+    for (tag, value) in [
+        (DT_FLAGS_1, DF_1_PIE),
+        (DT_RELA, sizes.start(Section::Pointers)),
+        (DT_RELASZ, sizes.size(Section::Pointers)),
+        (DT_RELAENT, POINTER_ENTRY_BYTES),
+        (DT_SYMTAB, DYNSYM_OFFSET),
+        (DT_SYMENT, SYMBOL_BYTES),
+        (DT_STRTAB, DYNSTR_OFFSET),
+        (DT_STRSZ, 1),
+        (DT_HASH, HASH_OFFSET),
+        (DT_NULL, 0),
+    ] {
+        put_u64s(&mut tables, &[tag, value]);
+    }
+
+    tables.push(0);
+    tables
+}

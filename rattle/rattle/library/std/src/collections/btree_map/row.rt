@@ -1,0 +1,788 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A node's entries. The keys lie apart from the values, so a search reads few cache lines.
+
+ghost { from Rattle.std.specs.Collections.BTree use IsEntryClone, keys, values };
+ghost { from Rattle.std.specs.Collections.Nodes.Merge use Advances, Compares };
+ghost {
+  from Rattle.std.specs.Collections.Nodes.Rows use IsFullTo, IsSized, Promotes, entries_in, skipping
+};
+
+use super::block::Block;
+use super::room::{checked, close, reserve, rounded, transfer, try_open};
+use super::shifting::{self, is_light};
+use crate::alloc::out_of_memory;
+use crate::collections::focus::{Held, Unshared};
+use crate::collections::ord_key::Order;
+use crate::vec::IntoIter;
+use core::cmp::Ordering::{Equal, Greater, Less};
+use core::marker::Model;
+use core::mem::{self, needs_drop};
+use core::slot::{self, Slot};
+
+/// It may have room at both ends, so a change at either moves nothing.
+pub(crate) struct Row<K, V> {
+    block: Block<K, V>,
+    len: u16,
+    start: u16,
+    capacity: u16,
+    /// The bytes from its first key to its first value, or 0 if that isn't worth keeping.
+    shortcut: u16,
+
+    ghost is_sized: { IsSized block start capacity },
+    ghost is_full: { IsFullTo block len },
+    ghost is_current: { shortcut ≡ block.shortcut },
+}
+
+impl<K, V> Model for Row<K, V> {
+    ghost Value = { List (K × V) };
+    ghost Row = { λ block len _ _ _. entries_in block len };
+}
+
+unsafe impl<#[may_dangle] K: Drop, #[may_dangle] V: Drop> Drop for Row<K, V> {
+    ghost dropped = { λ it. specs.dropping.AllEntries it K-Drop.dropped V-Drop.dropped };
+
+    #[inline]
+    fn drop(&mut self)
+        total_if { specs.dropping.AllEntries self (K-Drop.drop-total_if this-call) (V-Drop.drop-total_if this-call) }
+        panics_only_if { specs.dropping.AnyPanics self (K-Drop.drop-allows this-call) (V-Drop.drop-allows this-call) }
+        spec defaults {
+            record {
+                ends = λ bounds _ it _. ((bounds.0).0 it.0, (bounds.1.0).0 it.1);
+                panics = λ (_, it, _, cause). elim cause [
+                    | inl key ↦ inl (inl (it.0, key))
+                    | inr value ↦ inr (inl (inl (it.1, value)))
+                ];
+            }
+        }
+    {
+        // An empty map then skips the stores below.
+        if self.capacity == 0 {
+            return;
+        }
+        let (start, len, capacity) = (
+            self.start as usize,
+            self.len as usize,
+            self.capacity as usize,
+        );
+        let mut block = mem::replace(&mut self.block, Block::empty());
+        (self.start, self.len, self.capacity, self.shortcut) = (0, 0, 0, 0);
+
+        if needs_drop::<K>() || needs_drop::<V>() {
+            let (keys, values) = block.slots_mut(start, capacity);
+            let mut index = 0;
+            while index < len {
+                keys[index].clear();
+                values[index].clear();
+                index += 1;
+            }
+        }
+        block.free(start, capacity);
+    }
+}
+
+impl<#[may_dangle] K, #[may_dangle] V> Row<K, V> {
+    #[inline]
+    pub(super) const fn new() -> Row<K, V>
+        ensures { result ≡ [] }
+    {
+        Row {
+            block: Block::empty(),
+            len: 0,
+            start: 0,
+            capacity: 0,
+            shortcut: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn pop_first(&mut self) -> Option<(K, V)>
+        ensures { specs.iter.YieldsFirst self.old result self.new }
+    {
+        if self.len == 0 {
+            return None;
+        }
+        let start = self.start as usize;
+        let (keys, values) = self
+            .block
+            .slots_mut_by(start, self.capacity as usize, self.shortcut as usize);
+        let entry = (keys[0].take(), values[0].take());
+        self.block.move_start(start, start + 1);
+        self.start += 1;
+        self.shortcut = self
+            .block
+            .shortcut(self.start as usize, self.capacity as usize) as u16;
+        self.len -= 1;
+        Some(entry)
+    }
+}
+
+impl<K, V> Row<K, V> {
+    #[inline]
+    pub(super) fn with_capacity(capacity: usize) -> Row<K, V>
+        ensures { result ≡ [] }
+    {
+        let narrow = checked(capacity);
+        let block = Block::new(capacity);
+        Row {
+            shortcut: block.shortcut(0, capacity) as u16,
+            block,
+            len: 0,
+            start: 0,
+            capacity: narrow,
+        }
+    }
+
+    pub(super) fn destroy_empty(mut self)
+        requires { length self ≡ 0 }
+    {
+        mem::replace(&mut self.block, Block::empty()).free(
+            self.start as usize,
+            self.capacity as usize,
+        );
+        (self.start, self.capacity, self.shortcut) = (0, 0, 0);
+        unsafe { mem::forget_linear(self) }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.len as usize
+    }
+
+    #[inline(always)]
+    pub(super) fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub(super) fn keys(&self) -> &[K]
+        ensures { result.now ≡ keys self.now }
+    {
+        let (keys, _) = self.block.slots(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        slot::values(keys.split_at(self.len as usize).0)
+    }
+
+    #[inline(always)]
+    pub(super) fn values(&self) -> &[V]
+        ensures { result.now ≡ values self.now }
+    {
+        let (_, values) = self.block.slots(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        slot::values(values.split_at(self.len as usize).0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn at(&self, index: usize) -> (&K, &V)
+        requires { index < length self.now }
+        ensures { specs.vec.HasAt self.now index (result.0.now, result.1.now) }
+    {
+        let (keys, values) = self.block.slots(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        (keys[index].get(), values[index].get())
+    }
+
+    #[inline(always)]
+    pub(super) fn at_mut(&mut self, index: usize) -> (&K, &mut V)
+        requires { index < length self.old }
+        ensures value { specs.vec.HasAt self.old index (result.0.now, result.1.old) }
+        ensures writes_back { self.new ≡ specs.vec.set self.old index (result.0.now, result.1.new) }
+    {
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        let keys: &[Slot<K>] = keys;
+        (keys[index].get(), values[index].get_mut())
+    }
+
+    #[inline(always)]
+    pub(super) fn hold(&mut self, index: usize) -> Held<'_, K, V>
+        requires { index < length self.old }
+        ensures value { specs.vec.HasAt self.old index (result.0.now, result.1.old) }
+        ensures writes_back { self.new ≡ specs.vec.set self.old index (result.0.now, result.1.new) }
+    {
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        (
+            Unshared::new(keys[index].get_mut()),
+            values[index].get_mut(),
+        )
+    }
+
+    #[inline]
+    pub(super) fn replace(&mut self, index: usize, entry: (K, V)) -> (K, V)
+        requires { index < length self.old }
+        ensures value { specs.vec.HasAt self.old index result }
+        ensures writes_back { self.new ≡ specs.vec.set self.old index entry }
+    {
+        let (key, value) = entry;
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        (
+            mem::replace(keys[index].get_mut(), key),
+            mem::replace(values[index].get_mut(), value),
+        )
+    }
+
+    /// It takes no pair, and passes the value to no call, since either would copy a large one again.
+    #[inline(always)]
+    pub(super) fn insert(&mut self, index: usize, key: K, value: V)
+        requires { index ≤ length self.old }
+        ensures { self.new ≡ take index self.old ++ (key, value) ∷ drop index self.old }
+    {
+        let len = self.len as usize;
+        if !try_open(
+            &mut self.block,
+            &mut self.start,
+            &mut self.capacity,
+            &mut self.shortcut,
+            len,
+            index,
+        ) {
+            out_of_memory();
+        }
+
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        self.len += 1;
+        keys[index].put(key);
+        values[index].put(value);
+    }
+
+    /// The same as a call, for callers that seldom run.
+    #[inline(never)]
+    pub(super) fn insert_seldom(&mut self, index: usize, entry: (K, V))
+        requires { index ≤ length self.old }
+        ensures { self.new ≡ take index self.old ++ entry ∷ drop index self.old }
+    {
+        let (key, value) = entry;
+        self.insert(index, key, value);
+    }
+
+    /// It gives the entry back if there is no memory.
+    #[inline(always)]
+    pub(super) fn try_insert(&mut self, index: usize, key: K, value: V) -> Result<(), (K, V)>
+        requires { index ≤ length self.old }
+        ensures {
+            ((result ≡ Ok tt) × (self.new ≡ take index self.old ++ (key, value) ∷ drop index self.old))
+            ⊎ ((result ≡ Err (key, value)) × (self.new ≡ self.old))
+        }
+    {
+        let len = self.len as usize;
+        if !try_open(
+            &mut self.block,
+            &mut self.start,
+            &mut self.capacity,
+            &mut self.shortcut,
+            len,
+            index,
+        ) {
+            return Err((key, value));
+        }
+
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        self.len += 1;
+        keys[index].put(key);
+        values[index].put(value);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(super) fn remove(&mut self, index: usize) -> (K, V)
+        requires { index < length self.old }
+        ensures value { specs.vec.HasAt self.old index result }
+        ensures rest { self.new ≡ take index self.old ++ drop (index + 1) self.old }
+        ensures len { length self.old ≡ length self.new + 1 }
+    {
+        let (capacity, last) = (self.capacity as usize, self.len as usize - 1);
+        let (keys, values) = self
+            .block
+            .slots_mut_by(self.start as usize, capacity, self.shortcut as usize);
+        let key = keys[index].take();
+        let value = values[index].take();
+        self.len -= 1;
+        close(
+            &mut self.block,
+            &mut self.start,
+            capacity,
+            &mut self.shortcut,
+            last,
+            index,
+        );
+        (key, value)
+    }
+
+    /// The same as a call.
+    #[inline(never)]
+    pub(super) fn remove_seldom(&mut self, index: usize) -> (K, V)
+        requires { index < length self.old }
+        ensures value { specs.vec.HasAt self.old index result }
+        ensures rest { self.new ≡ take index self.old ++ drop (index + 1) self.old }
+        ensures len { length self.old ≡ length self.new + 1 }
+    {
+        self.remove(index)
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, entry: (K, V))
+        ensures { self.new ≡ self.old ++ [ entry ] }
+    {
+        let len = self.len as usize;
+        reserve(
+            &mut self.block,
+            &mut self.start,
+            &mut self.capacity,
+            &mut self.shortcut,
+            len,
+            1,
+        );
+
+        let (key, value) = entry;
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        self.len += 1;
+        keys[len].put(key);
+        values[len].put(value);
+    }
+
+    #[inline]
+    pub(super) fn pop_last(&mut self) -> Option<(K, V)>
+        ensures { specs.iter.YieldsLast self.old result self.new }
+    {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let last = self.len as usize;
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        Some((keys[last].take(), values[last].take()))
+    }
+
+    pub(super) fn append(&mut self, other: &mut Row<K, V>)
+        ensures elements { self.new ≡ self.old ++ other.old }
+        ensures empties { other.new ≡ [] }
+    {
+        other.move_tail(0, self);
+    }
+
+    /// The result has at least this capacity.
+    pub(super) fn split_off(&mut self, start: usize, capacity: usize) -> Row<K, V>
+        requires { start ≤ length self.old }
+        ensures front { self.new ≡ take start self.old }
+        ensures rest { result ≡ drop start self.old }
+        ensures keeps { length self.new ≡ start }
+        ensures takes { length self.old ≡ start + length result }
+    {
+        let mut rest = Row::with_capacity(capacity);
+        self.move_tail(start, &mut rest);
+        rest
+    }
+
+    /// Keeps the first `kept` entries, moves the next to the parent's index, and returns the others. It gets all
+    /// of its memory first, so without that it changes nothing.
+    pub(super) fn try_split(
+        &mut self,
+        kept: usize,
+        capacity: u16,
+        parent: &mut Row<K, V>,
+        index: usize,
+    ) -> Option<Row<K, V>>
+        requires cut { kept < length self.old × length self.old ≤ kept + capacity × kept < 2 ^ 16 }
+        requires inside { index ≤ length parent.old }
+        ensures { Promotes self kept parent index result }
+    {
+        let (block, has_room) = Block::try_new(capacity as usize);
+        if !has_room {
+            return None;
+        }
+        let len = parent.len as usize;
+        if !try_open(
+            &mut parent.block,
+            &mut parent.start,
+            &mut parent.capacity,
+            &mut parent.shortcut,
+            len,
+            index,
+        ) {
+            block.free(0, capacity as usize);
+            return None;
+        }
+
+        let rest = self.split_into(kept + 1, block, capacity);
+        let (key, value) = self.remove(kept);
+        let (keys, values) = parent.block.slots_mut_by(
+            parent.start as usize,
+            parent.capacity as usize,
+            parent.shortcut as usize,
+        );
+        parent.len += 1;
+        keys[index].put(key);
+        values[index].put(value);
+        Some(rest)
+    }
+
+    fn split_into(&mut self, kept: usize, mut block: Block<K, V>, capacity: u16) -> Row<K, V>
+        requires { kept ≤ length self.old × length self.old ≤ kept + capacity × IsSized block 0 capacity }
+        ensures front { self.new ≡ take kept self.old }
+        ensures rest { result ≡ drop kept self.old }
+    {
+        let count = self.len as usize - kept;
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        let (new_keys, new_values) = block.slots_mut(0, capacity as usize);
+        transfer(keys, kept, new_keys, 0, count);
+        transfer(values, kept, new_values, 0, count);
+        self.len = kept as u16;
+        Row {
+            shortcut: block.shortcut(0, capacity as usize) as u16,
+            block,
+            len: count as u16,
+            start: 0,
+            capacity,
+        }
+    }
+
+    #[inline(never)]
+    fn move_tail(&mut self, kept: usize, target: &mut Row<K, V>)
+        requires { kept ≤ length self.old }
+        ensures keeps { self.new ≡ take kept self.old }
+        ensures gives { target.new ≡ target.old ++ drop kept self.old }
+    {
+        let (count, len) = (self.len as usize - kept, target.len as usize);
+        reserve(
+            &mut target.block,
+            &mut target.start,
+            &mut target.capacity,
+            &mut target.shortcut,
+            len,
+            count,
+        );
+
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        let (target_keys, target_values) = target.block.slots_mut_by(
+            target.start as usize,
+            target.capacity as usize,
+            target.shortcut as usize,
+        );
+        transfer(keys, kept, target_keys, len, count);
+        transfer(values, kept, target_values, len, count);
+        self.len = kept as u16;
+        target.len = (len + count) as u16;
+    }
+}
+
+impl<K: Clone, V: Clone> Row<K, V> {
+    #[inline]
+    pub(super) fn duplicate(&self) -> Row<K, V>
+        ensures { specs.clone.AreClones (IsEntryClone K-Clone.is_clone V-Clone.is_clone) self.now result }
+    {
+        // Blocks of a few sizes are faster to get than those of many.
+        let len = self.len as usize;
+        let capacity = checked(if len > 16 { rounded(len, 8) } else { len });
+        let mut block = Block::new(capacity as usize);
+
+        let (keys, values) = block.slots_mut(0, capacity as usize);
+        let originals = self.block.slots(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        let mut index = 0;
+        while index < len {
+            keys[index].put(originals.0[index].get().clone());
+            values[index].put(originals.1[index].get().clone());
+            index += 1;
+        }
+        Row {
+            shortcut: block.shortcut(0, capacity as usize) as u16,
+            block,
+            len: self.len,
+            start: 0,
+            capacity,
+        }
+    }
+}
+
+impl<K: Drop, V: Drop> Row<K, V> {
+    #[partial]
+    #[never_panics]
+    #[inline]
+    pub(super) fn retain<F: FnMut(&K, &mut V) -> bool + Unconditional>(&mut self, keep: &mut F)
+        ensures thins { specs.nodes.Thins self.old self.new }
+        ensures sifts { specs.sifting.Sifts F-FnMut.post keep.old self.old self.new keep.new }
+    {
+        let len = self.len as usize;
+        let has_drop = needs_drop::<K>() || needs_drop::<V>();
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        let (mut index, mut kept) = (0, 0);
+        while index < len {
+            let stays = keep(keys[index].get(), values[index].get_mut());
+            if has_drop && !stays {
+                keys[index].clear();
+                values[index].clear();
+            }
+            shifting::bring(keys, index, kept, stays, is_light::<K, V>());
+            shifting::bring(values, index, kept, stays, is_light::<K, V>());
+            index += 1;
+            kept += stays as usize;
+        }
+        self.len = kept as u16;
+    }
+
+    /// A row of the source's first entries.
+    #[inline(always)]
+    pub(super) fn collect(source: &mut IntoIter<(K, V)>, len: usize, capacity: usize) -> Row<K, V>
+        requires { len ≤ length source.old × len ≤ capacity }
+        ensures { (source.old ≡ result ++ source.new) × (length result ≡ len) }
+    {
+        let narrow = checked(capacity);
+        let mut block = Block::new(capacity);
+        let (keys, values) = block.slots_mut(0, capacity);
+        let mut index = 0;
+        while index < len {
+            let (key, value) = unsafe { source.next().unwrap_unchecked() };
+            keys[index].put(key);
+            values[index].put(value);
+            index += 1;
+        }
+        Row {
+            shortcut: block.shortcut(0, capacity) as u16,
+            block,
+            len: len as u16,
+            start: 0,
+            capacity: narrow,
+        }
+    }
+
+    /// Adds up to `room` entries, each the lesser of two rows' first, until one of those is empty. Of equal keys,
+    /// the old one gets the new value.
+    #[inline]
+    pub(super) fn merge<O: Order<K>>(
+        &mut self,
+        old: &mut Taking<K, V>,
+        new: &mut Taking<K, V>,
+        room: usize,
+        order: O,
+    )
+        requires { 0 < room × room < 2 ^ 16 × 0 < length old.old × 0 < length new.old }
+        ensures fits { length self.old < length self.new × length self.new ≤ length self.old + room }
+        ensures shrinks { length old.new ≤ length old.old × length new.new ≤ length new.old }
+        ensures merges {
+            (cmp : _) → Compares O-Order.gives cmp
+            → (done : _) → Advances cmp (done ++ self.old) (done ++ self.new) old new
+        }
+    {
+        let mut len = self.len as usize;
+        reserve(
+            &mut self.block,
+            &mut self.start,
+            &mut self.capacity,
+            &mut self.shortcut,
+            len,
+            room,
+        );
+        let (keys, values) = self.block.slots_mut_by(
+            self.start as usize,
+            self.capacity as usize,
+            self.shortcut as usize,
+        );
+        let (old_keys, old_values) = old.block.slots_mut(0, old.capacity as usize);
+        let (new_keys, new_values) = new.block.slots_mut(0, new.capacity as usize);
+
+        let (end, old_end, new_end) = (len + room, old.end as usize, new.end as usize);
+        let (mut ours, mut theirs) = (old.next, new.next);
+        while ours < old_end && theirs < new_end && len < end {
+            match order.compare(new_keys[theirs].get(), old_keys[ours].get()) {
+                Less => {
+                    keys[len].put(new_keys[theirs].take());
+                    values[len].put(new_values[theirs].take());
+                    theirs += 1;
+                }
+                Greater => {
+                    keys[len].put(old_keys[ours].take());
+                    values[len].put(old_values[ours].take());
+                    ours += 1;
+                }
+                Equal => {
+                    new_keys[theirs].clear();
+                    old_values[ours].clear();
+                    keys[len].put(old_keys[ours].take());
+                    values[len].put(new_values[theirs].take());
+                    (ours, theirs) = (ours + 1, theirs + 1);
+                }
+            }
+            len += 1;
+        }
+        (self.len, old.next, new.next) = (len as u16, ours, theirs);
+    }
+}
+
+/// A row that only gives its entries away. Taking the first changes one field, where a `Row` changes three.
+pub(super) struct Taking<K, V> {
+    block: Block<K, V>,
+    next: usize,
+    end: u32,
+    capacity: u16,
+
+    ghost is_sized: { IsSized block 0 capacity × next ≤ end × end ≤ capacity },
+    ghost is_full: { IsFullTo (skipping block next) (end - next) },
+}
+
+impl<K, V> Model for Taking<K, V> {
+    ghost Value = { List (K × V) };
+    ghost Taking = { λ block next end _. entries_in (skipping block next) (end - next) };
+}
+
+unsafe impl<#[may_dangle] K: Drop, #[may_dangle] V: Drop> Drop for Taking<K, V> {
+    #[inline]
+    fn drop(&mut self) {
+        let _rest = self.take_all();
+    }
+}
+
+impl<#[may_dangle] K, #[may_dangle] V> Taking<K, V> {
+    #[inline]
+    pub(super) fn take_all(&mut self) -> Row<K, V>
+        ensures { result ≡ self.old }
+        ensures empties { self.new ≡ [] }
+    {
+        let (start, end, capacity) = (self.next, self.end, self.capacity);
+        let mut block = mem::replace(&mut self.block, Block::empty());
+        (self.next, self.end, self.capacity) = (0, 0, 0);
+        block.move_start(0, start);
+        Row {
+            shortcut: block.shortcut(start, capacity as usize) as u16,
+            block,
+            len: (end - start as u32) as u16,
+            start: start as u16,
+            capacity,
+        }
+    }
+}
+
+impl<K, V> Taking<K, V> {
+    #[inline]
+    pub(super) fn empty() -> Taking<K, V>
+        ensures { result ≡ [] }
+    {
+        Taking {
+            block: Block::empty(),
+            next: 0,
+            end: 0,
+            capacity: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn new(mut row: Row<K, V>) -> Taking<K, V>
+        ensures { result ≡ row }
+    {
+        let (start, len, capacity) = (row.start, row.len, row.capacity);
+        let mut block = mem::replace(&mut row.block, Block::empty());
+        (row.start, row.len, row.capacity, row.shortcut) = (0, 0, 0, 0);
+        unsafe { mem::forget_linear(row) };
+        block.move_start(start as usize, 0);
+        Taking {
+            block,
+            next: start as usize,
+            end: start as u32 + len as u32,
+            capacity,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.next == self.end as usize
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.end as usize - self.next
+    }
+
+    #[inline]
+    pub(super) fn key(&self, index: usize) -> &K
+        requires { index < length self.now }
+        ensures { (value : V) × specs.vec.HasAt self.now index (result.now, value) }
+    {
+        let capacity = self.capacity as usize;
+        let (keys, _) = self
+            .block
+            .slots(0, capacity, self.block.shortcut(0, capacity));
+        keys[self.next + index].get()
+    }
+
+    /// The result is an `Option` so that a large entry is moved only once.
+    #[inline]
+    pub(super) fn take_first(&mut self) -> Option<(K, V)>
+        requires { 0 < length self.old }
+        ensures { specs.iter.YieldsFirst self.old result self.new }
+    {
+        let index = self.next;
+        let (keys, values) = self.block.slots_mut(0, self.capacity as usize);
+        self.next = index + 1;
+        Some((keys[index].take(), values[index].take()))
+    }
+
+    #[inline]
+    pub(super) fn take_last(&mut self) -> Option<(K, V)>
+        requires { 0 < length self.old }
+        ensures { specs.iter.YieldsLast self.old result self.new }
+    {
+        self.end -= 1;
+        let index = self.end as usize;
+        let (keys, values) = self.block.slots_mut(0, self.capacity as usize);
+        Some((keys[index].take(), values[index].take()))
+    }
+}

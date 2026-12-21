@@ -1,0 +1,695 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Elaboration, which turns a typed tree into typed bodies.
+//!
+//! One walk writes a draft, with the temporaries, the tests of each pattern, and a release of each
+//! variable on each way out of its scope. What the draft does with each place then decides what a
+//! closure captures, which parts are dropped, and where each variable lives.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+ghost { from Rattle.elaborate.specs.Internal.Drafting use IsWhole };
+ghost {
+  from Rattle.elaborate.specs.Internal.Typing use
+    Extends, Fits, HasAnyTy, HasCaptures, HasDrafted, HasItem, HasMethod, HasTy, InTable
+};
+ghost { from Rattle.elaborate.specs.Internal.Walking use GoesOn, HasNothingOpen, IsReady };
+ghost { from Rattle.typeck.specs.Closed use CanSolve, IsFinished };
+ghost { from Rattle.typeck.specs.Ids use HasClosure };
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTypes, Knows };
+ghost { from Rattle.types.specs.Known use IsItem };
+
+mod closures;
+mod context;
+mod decisions;
+mod derived;
+mod draft;
+mod drops;
+mod emit;
+mod error;
+mod exhaustive;
+mod frame;
+mod op;
+mod place;
+mod promoted;
+mod returned;
+mod revealed;
+mod scratch;
+mod self_calls;
+mod subtrees;
+mod typed_body;
+mod walk;
+mod writer;
+
+use crate::closures::captures::Captures;
+use crate::context::known::{Drafted, Known};
+use crate::context::lang::TraitMethod;
+use crate::drops::unwind::Unwinding;
+use crate::writer::dyn_calls::{self, DynCall};
+use base::checked::to_u32;
+use base::{Diagnostics, ItemId, SmallVec, Span};
+use context::Context;
+use draft::Draft;
+use emit::Emitter;
+pub use emit::location::Locations;
+pub use error::{Error, Flaw};
+use held::Holdings;
+pub use promoted::elaborate_number;
+pub use scratch::Scratch;
+use traits::Solver;
+use typeck::{ClosedTree, Closure};
+pub use typed_body::TypedBody;
+use types::{Access, Head, Inference, Item, ItemKind, Items, LangItem, Ty};
+use walk::Walk;
+use writer::openings;
+
+// Most closures are called and dropped.
+const BODIES_PER_CLOSURE: usize = 2;
+
+const ITEMS_PER_CLOSURE: usize = 5;
+
+/// All that one function becomes.
+#[derive(Drop)]
+pub struct Elaborated {
+    items: Vec<Item>,
+    exported: Vec<Item>,
+    bodies: Vec<(ItemId, TypedBody)>,
+    closures: Vec<(ItemId, Span)>,
+    clauses: Vec<Span>,
+    strings: Vec<(ItemId, Vec<u8>)>,
+    in_const_blocks: Vec<ItemId>,
+    real_witnesses: Vec<(ItemId, Ty)>,
+    has_checked_borrows: bool,
+    holdings: Holdings,
+    assumed_at: Vec<Span>,
+    variant: Option<(u32, u32)>,
+    free_of_linear: Vec<ItemId>,
+    linear_places: Vec<(ItemId, Vec<body::Place>)>,
+}
+
+impl Elaborated {
+    /// Its closures' types, impls and methods, and its promoted statics.
+    pub fn items(&self) -> &[Item]
+        ensures { result.now ≡ self.now.items }
+    {
+        &self.items
+    }
+
+    /// Once it is revealed, those that its result shows to other functions. They aren't in [`Self::items`].
+    pub fn exported(&self) -> &[Item] {
+        &self.exported
+    }
+
+    /// Whether the body never holds a value that is neither `Copy` nor `Drop`, so a panic may leave it.
+    /// A body it doesn't know of may hold one.
+    pub fn is_free_of_linear(&self, body: ItemId) -> bool {
+        self.free_of_linear.contains(&body)
+    }
+
+    /// The places of a body that must be moved and whose type is neither trivial nor `Drop`, if the
+    /// body was written.
+    pub fn linear_places(&self, body: ItemId) -> Option<&[body::Place]> {
+        self.linear_places.iter().find(|(id, _)| *id == body).map(|(_, places)| places.as_slice())
+    }
+
+    /// The types that its result hides are the first, and get their lifetimes late.
+    pub fn replace_first_items(&mut self, items: &[Item]) {
+        for index in 0..items.len() {
+            if let Some(old) = self.items.get_mut(index) {
+                *old = items[index].clone();
+            }
+        }
+    }
+
+    /// Choosing those lifetimes may check the bodies' borrows.
+    pub fn has_checked_borrows(&self) -> bool {
+        self.has_checked_borrows
+    }
+
+    pub fn set_checked_borrows(&mut self, is_checked: bool) {
+        self.has_checked_borrows = is_checked;
+    }
+
+    /// Each impl of those types, with the witness that it stands for, which is in its type's table. An impl
+    /// may come again, with another witness that only has to agree.
+    pub fn real_witnesses(&self) -> &[(ItemId, Ty)] {
+        &self.real_witnesses
+    }
+
+    /// If it has any. They come with where the subject of each assumption is made.
+    pub fn take_holdings(&mut self) -> Option<(Holdings, Vec<Span>)> {
+        if self.holdings.is_empty() {
+            return None;
+        }
+        let empty = Holdings::new(self.holdings.item());
+        Some((
+            std::mem::replace(&mut self.holdings, empty),
+            self.assumed_at.clone(),
+        ))
+    }
+
+    /// The function's own is first.
+    pub fn bodies(&self) -> &[(ItemId, TypedBody)]
+        ensures { result.now ≡ self.now.bodies }
+    {
+        &self.bodies
+    }
+
+    /// Each closure's struct, and the whole expression that it is written as. Inner ones are first.
+    pub fn closures(&self) -> &[(ItemId, Span)] {
+        &self.closures
+    }
+
+    /// Where each `prove!`'s clause is written.
+    pub fn clauses(&self) -> &[Span] {
+        &self.clauses
+    }
+
+    /// What `Item::variant` should give, if this is a constant.
+    pub fn variant(&self) -> Option<(u32, u32)> {
+        self.variant
+    }
+
+    /// The static that holds each string literal.
+    pub fn strings(&self) -> &[(ItemId, Vec<u8>)]
+        ensures { result.now ≡ self.now.strings }
+    {
+        &self.strings
+    }
+
+    /// The promoted statics whose values are written inside a `const { .. }`.
+    pub fn in_const_blocks(&self) -> &[ItemId] {
+        &self.in_const_blocks
+    }
+}
+
+/// The tree has no errors, and its spans are in `source`. A constant or a static becomes a function
+/// with no parameters.
+pub fn elaborate<'a>(
+    scratch: &mut Scratch,
+    items: &'a Items,
+    solver: &'a Solver<'a>,
+    types: &mut Inference,
+    item: ItemId,
+    checked: &'a typeck::Tree,
+    function: Closure,
+    source: syntax::Input<'a>,
+) -> Result<Elaborated, Diagnostics<Error>>
+    requires known {
+        CanSolve items.now solver.now.inner types.old.inner
+        × IsItem items.now item
+        × IsFinished items.now types.old.inner checked.now function
+    }
+    ensures { Knows items.now types.new.inner.table }
+{
+    let unwinding = if scratch.unwinds { Unwinding::find(items) } else { None };
+    let (memory, emitter) = (&mut scratch.memory, &mut scratch.emitter);
+    let closure_count = to_u32(checked.closures().len());
+    let tree = &ClosedTree::new(checked, items, types);
+    let known = Known::new(items, solver, types, item, closure_count as usize);
+    let mut walk = Walk::new(Context::new(memory, known, source), tree);
+    walk.unwinding = unwinding;
+    emitter.in_tail = unwinding.and_then(|it| it.in_tail);
+    let all = write_all(&mut walk, emitter, tree, function, closure_count);
+    unless_refused(all, walk.finish().give_back(memory, types))
+}
+
+fn write_all(
+    walk: &mut Walk<'_>,
+    emitter: &mut Emitter,
+    tree: &ClosedTree<'_>,
+    function: Closure,
+    closures: u32,
+) -> Elaborated
+    requires known {
+        IsReady walk.old × (tree.now ≡ walk.old.tree.now) × HasClosure tree.now function
+    }
+    requires closed { HasNothingOpen walk.old }
+    ensures typed { GoesOn walk.old walk.new }
+{
+    openings::start_drafting(&mut walk.cx, tree.openings());
+    let (header, mut output) = (walk.cx.header(), None);
+    if walk.cx.is_async() {
+        output = start_async(&mut walk.cx);
+    }
+    let draft = walk.function(function, by_address(header).as_slice(), output.is_some());
+    self_calls::refuse(&mut walk.cx, &draft);
+
+    let closure_count = closures as usize;
+    let mut all = Elaborated {
+        items: Vec::with_capacity(closure_count * ITEMS_PER_CLOSURE),
+        exported: Vec::new(),
+        bodies: Vec::with_capacity(closure_count * BODIES_PER_CLOSURE + 1),
+        closures: Vec::with_capacity(closure_count),
+        clauses: walk.take_clauses(),
+        strings: tree.strings().to_vec(),
+        in_const_blocks: Vec::new(),
+        real_witnesses: Vec::new(),
+        has_checked_borrows: false,
+        holdings: Holdings::new(header.id()),
+        assumed_at: Vec::new(),
+        variant: None,
+        free_of_linear: Vec::new(),
+        linear_places: Vec::new(),
+    };
+    if !walk.cx.is_function() {
+        promoted::refuse_claims(&mut walk.cx, &all.clauses);
+        all.variant = exhaustive::variant_of_value(&mut walk.cx, tree, function.body());
+    }
+    if walk.cx.errors.is_empty() {
+        let span = tree.span(function.body());
+        add_bodies(walk, emitter, tree, span, draft, output, &mut all);
+        all.assumed_at = frame::holdings::finish(&walk.cx, tree, closures, span, &mut all.holdings);
+    }
+    all
+}
+
+fn add_bodies(
+    walk: &mut Walk<'_>,
+    emitter: &mut Emitter,
+    tree: &ClosedTree<'_>,
+    span: Span,
+    draft: Draft,
+    output: Option<Ty>,
+    all: &mut Elaborated,
+)
+    requires known {
+        IsReady walk.old
+        × (tree.now ≡ walk.old.tree.now)
+        × Fits walk.old.cx.types draft
+        × IsWhole draft
+        × HasAnyTy walk.old.cx.types output
+    }
+    ensures typed { GoesOn walk.old walk.new }
+{
+    let (header, drafted) = (walk.cx.header(), walk.cx.types.take_drafted());
+    openings::finish_drafting(&mut walk.cx, &drafted);
+    let body = emitter.emit(&mut walk.cx, span, draft, header, output);
+    all.bodies.extend(body);
+    frame::holdings::add_own(&walk.cx, tree, emitter.held_types(), &mut all.holdings);
+    if tree.hidden().is_some() {
+        returned::add_returned(walk, tree, all);
+    }
+    add_closures(&mut walk.cx, emitter, drafted, all);
+    promoted::add_promoted(walk, emitter, tree, all);
+    let in_promoted = walk.cx.types.take_drafted();
+    add_closures(&mut walk.cx, emitter, in_promoted, all);
+    add_functions(&mut walk.cx, emitter, &walk.coerced, all);
+    add_wanted(&mut walk.cx, emitter, all);
+    add_dyn_calls(&mut walk.cx, emitter, all);
+    closures::pointed::add_items(&mut walk.cx, &emitter.take_pointed_calls(), &mut all.items);
+    all.free_of_linear.extend(emitter.take_free_of_linear());
+    all.linear_places.extend(emitter.take_linear_places());
+    openings::report_escape(&mut walk.cx);
+}
+
+/// A method that nobody wrote: that of a derived impl, or one that calls its trait's default.
+pub fn derive<'a>(
+    scratch: &mut Scratch,
+    items: &'a Items,
+    solver: &'a Solver<'a>,
+    types: &mut Inference,
+    method: ItemId,
+    span: Span,
+) -> Result<Elaborated, Diagnostics<Error>>
+    requires known { CanSolve items.now solver.now.inner types.old.inner × IsItem items.now method }
+{
+    let (memory, emitter) = (&mut scratch.memory, &mut scratch.emitter);
+    let known = Known::new(items, solver, types, method, 0);
+    let mut cx = Context::new(memory, known, syntax::Input::source(""));
+    let Some(owner) = cx.types.owner() else {
+        cx.wrong_shape();
+        return Err(cx.give_back(memory, types));
+    };
+    let ty = own_type(&mut cx, owner.item, owner.header.self_ty());
+
+    let result = result_of(&mut cx);
+    let draft = match cx.implemented_trait() {
+        _ if let Some(default) = items.inherited_default(method) => derived::inherited_method(
+            &mut cx, span, owner, default, false,
+        ),
+        _ if let Some(listed) = items.forwarded_method(method) => derived::inherited_method(
+            &mut cx, span, owner, listed, true,
+        ),
+        _ if items.asks_its_fields(method) => derived::plain_method(&mut cx, span, ty, result),
+        Some(LangItem::Clone) if cx.header().name() != "clone" => derived::bulk_method(
+            &mut cx, span, ty,
+        ),
+        Some(LangItem::Clone) => derived::clone_method(&mut cx, span, ty),
+        Some(LangItem::Drop) if cx.header().name() != "drop" => derived::saying_yes(
+            &mut cx, span, result,
+        ),
+        Some(LangItem::Default) => derived::default_method(&mut cx, span, ty),
+        Some(LangItem::Future) => derived::finish_method(&mut cx, span, ty),
+        Some(lang)
+            if matches!(
+                lang.lawful(),
+                LangItem::PartialEq | LangItem::PartialOrd | LangItem::Ord
+            ) => derived::comparison_method(&mut cx, span, lang, ty, result),
+        Some(lang @ (LangItem::Hash | LangItem::LooseHash))
+            if let Some(hasher) = lent_hasher(&mut cx) => derived::hash_method(
+            &mut cx, span, lang, ty, hasher,
+        ),
+        _ => derived::drop_method(&mut cx, span, ty),
+    };
+    let mut all = Elaborated {
+        items: Vec::new(),
+        exported: Vec::new(),
+        bodies: Vec::new(),
+        closures: Vec::new(),
+        clauses: Vec::new(),
+        strings: Vec::new(),
+        in_const_blocks: Vec::new(),
+        real_witnesses: Vec::new(),
+        has_checked_borrows: false,
+        holdings: Holdings::new(method),
+        assumed_at: Vec::new(),
+        variant: None,
+        free_of_linear: Vec::new(),
+        linear_places: Vec::new(),
+    };
+    if cx.errors.is_empty() {
+        let header = cx.header();
+        all.bodies
+            .extend(emitter.emit(&mut cx, span, draft, header, None));
+        add_dyn_calls(&mut cx, emitter, &mut all);
+        all.free_of_linear = emitter.take_free_of_linear();
+        all.linear_places = emitter.take_linear_places();
+    }
+    unless_refused(all, cx.give_back(memory, types))
+}
+
+/// The type of the last parameter, if this is a method of `Hash`.
+fn lent_hasher(cx: &mut Context<'_>) -> Option<Ty>
+    ensures typed { Extends cx.old.types cx.new.types × HasAnyTy cx.new.types result }
+{
+    let (item, parts) = cx.signature_parts();
+    if item.name() != "hash" || parts.is_empty() {
+        return None;
+    }
+    Some(own_type(cx, item, parts[parts.len() - 1]))
+}
+
+fn unless_refused(
+    all: Elaborated,
+    errors: Diagnostics<Error>,
+) -> Result<Elaborated, Diagnostics<Error>> {
+    if errors.is_empty() {
+        Ok(all)
+    } else {
+        Err(errors)
+    }
+}
+
+/// For each parameter, the kind of owning reference that it is, if it is one.
+fn by_address(item: &Item) -> SmallVec<Option<Access>>
+    requires { HasItsTypes item.now }
+{
+    let mut accesses = SmallVec::new();
+    if let ItemKind::Function(signature) = item.kind() {
+        let types = item.table().children_at(signature.ty());
+        for index in 1..types.len() {
+            accesses.push(match item.table().head_at(types[index]) {
+                Head::Reference(access)
+                    if matches!(access, Access::Owning | Access::OwningPinned) => Some(access),
+                _ => None,
+            });
+        }
+    }
+    accesses
+}
+
+fn add_closures(
+    cx: &mut Context<'_>,
+    emitter: &mut Emitter,
+    drafts: Vec<Drafted>,
+    all: &mut Elaborated,
+)
+    requires known { HasDrafted cx.old.types drafts }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    for (it, span, draft) in drafts {
+        if !it.is_async {
+            add_closure(cx, emitter, span, &it, draft, all);
+        } else if add_block(cx, emitter, span, &it, draft, all).is_none() {
+            cx.wrong_shape();
+        }
+    }
+}
+
+fn add_block(
+    cx: &mut Context<'_>,
+    emitter: &mut Emitter,
+    span: Span,
+    it: &Captures,
+    draft: Draft,
+    all: &mut Elaborated,
+) -> Option<()>
+    requires known { HasCaptures cx.old.types it.now × Fits cx.old.types draft × IsWhole draft }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let (function, shape) = closures::futures::add_items(cx, it, &mut all.items)?;
+    let output = cx.types.child(cx.types.child(it.closure, 0), 0);
+    cx.is_linear_future = false;
+    cx.block_output = Some(shape);
+    let body = emitter.emit(cx, span, draft, &function, Some(output));
+    cx.block_output = None;
+    all.bodies.extend(body);
+    frame::holdings::add_block(cx, it, emitter.held_types(), &mut all.holdings);
+
+    let captures = closures::struct_item(cx, it, function.id())?;
+    all.closures.push((captures.id(), span));
+    all.items.push(function);
+    all.items.push(captures);
+    Some(())
+}
+
+/// One for each closure that becomes a pointer.
+fn add_functions(cx: &mut Context<'_>, emitter: &mut Emitter, coerced: &[u32], all: &mut Elaborated)
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    for &index in coerced {
+        if add_function(cx, emitter, index, all).is_none() {
+            cx.wrong_shape();
+        }
+    }
+}
+
+fn add_function(
+    cx: &mut Context<'_>,
+    emitter: &mut Emitter,
+    closure: u32,
+    all: &mut Elaborated,
+) -> Option<()>
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let it = cx.types.captures(closure)?.clone();
+    let draft = derived::closure_as_function(cx, it.body, it.closure, it.kind);
+    let item = closures::function_item(cx, &it)?;
+    all.bodies
+        .extend(emitter.emit(cx, it.body, draft, &item, None));
+    all.items.push(item);
+    Some(())
+}
+
+fn add_closure(
+    cx: &mut Context<'_>,
+    emitter: &mut Emitter,
+    span: Span,
+    it: &Captures,
+    draft: Draft,
+    all: &mut Elaborated,
+)
+    requires known { HasCaptures cx.old.types it.now × Fits cx.old.types draft × IsWhole draft }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let Some(own) = cx.lang_method(span, it.kind) else {
+        return;
+    };
+    let code = closures::names::code_of(cx, span, it, own, draft);
+    let Some(body) = add_impl(cx, emitter, span, it, own, code, all) else {
+        return;
+    };
+    let Some(item) = closures::struct_item(cx, it, body) else {
+        return cx.wrong_shape();
+    };
+    all.closures.push((item.id(), span));
+    all.items.push(item);
+}
+
+fn add_wanted(cx: &mut Context<'_>, emitter: &mut Emitter, all: &mut Elaborated)
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    // Writing one of these may ask for more.
+    let mut next = 0;
+    while let Some((captures, lang)) = cx.types.wanted(next) {
+        let (closure, span, kind) = (captures.closure, captures.body, captures.kind);
+        next += 1;
+
+        if lang != kind
+            && let Some(declared) = cx.lang_method(span, lang)
+        {
+            let draft = if lang == LangItem::Drop {
+                derived::drop_method(cx, span, closure)
+            } else if lang == LangItem::Clone {
+                derived::clone_method(cx, span, closure)
+            } else {
+                derived::forwarding_method(cx, span, closure, kind, declared)
+            };
+            add_impl(cx, emitter, span, &captures, declared, draft, all);
+        }
+    }
+}
+
+fn add_dyn_calls(cx: &mut Context<'_>, emitter: &mut Emitter, all: &mut Elaborated)
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    for (index, call) in cx.memory.dyn_calls.clone().into_iter().enumerate() {
+        if add_dyn_call(cx, emitter, index, call, all).is_none() {
+            cx.wrong_shape();
+        }
+    }
+}
+
+fn add_dyn_call(
+    cx: &mut Context<'_>,
+    emitter: &mut Emitter,
+    index: usize,
+    call: DynCall,
+    all: &mut Elaborated,
+) -> Option<()>
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let lang = cx.types.find(call.trait_id)?.lang()?;
+    let declared = cx.lang_method(call.span, lang)?;
+    if !cx.types.has(call.witness) {
+        return None;
+    }
+    let draft = derived::dyn_call_method(cx, call.span, call.witness, declared)?;
+    let path = dyn_calls::path(cx, index);
+    let (mut owner, mut method) = closures::items_of_shape(cx, path, call.shape, &[], declared)?;
+    owner.try_set_outlives(Vec::new())?;
+    method.try_set_outlives(Vec::new())?;
+    all.bodies
+        .extend(emitter.emit(cx, call.span, draft, &method, None));
+    all.items.push(owner);
+    all.items.push(method);
+    Some(())
+}
+
+/// Gives the impl's method, unless it reports an error.
+fn add_impl(
+    cx: &mut Context<'_>,
+    emitter: &mut Emitter,
+    span: Span,
+    closure: &Captures,
+    declared: TraitMethod,
+    draft: Draft,
+    all: &mut Elaborated,
+) -> Option<ItemId>
+    requires known {
+        HasCaptures cx.old.types closure.now
+        × HasMethod cx.old.types declared
+        × Fits cx.old.types draft
+        × IsWhole draft
+    }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let Some((owner, method)) = closures::impl_items(cx, closure, declared) else {
+        cx.wrong_shape();
+        return None;
+    };
+    let id = method.id();
+    let body = emitter.emit(cx, span, draft, &method, None);
+    all.bodies.extend(body);
+    let (of, mut answers) = (declared.trait_id, Vec::new());
+    for supplied in closures::answered_methods(cx, &owner, of) {
+        answers.extend(answer(cx, emitter, span, closure, &owner, of, supplied, all));
+    }
+    all.items.push(owner);
+    all.items.push(method);
+    all.items.append(&mut answers);
+    Some(id)
+}
+
+/// The impl's own function for a method that the library supplies. Adds its body.
+fn answer(
+    cx: &mut Context<'_>,
+    emitter: &mut Emitter,
+    span: Span,
+    closure: &Captures,
+    owner: &Item,
+    trait_id: ItemId,
+    supplied: ItemId,
+    all: &mut Elaborated,
+) -> Option<Item>
+    requires known { HasCaptures cx.old.types closure.now }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let declared = cx.types.find(supplied)?;
+    let answer = closures::answer_item(cx, closure, owner, trait_id, declared);
+    let draft = derived::saying_no(cx, span, declared, closure.closure);
+    let (Some(answer), Some(draft)) = (answer, draft) else {
+        cx.wrong_shape();
+        return None;
+    };
+    all.bodies
+        .extend(emitter.emit(cx, span, draft, &answer, None));
+    Some(answer)
+}
+
+/// Gives what an `async fn`'s body returns.
+fn start_async(cx: &mut Context<'_>) -> Option<Ty>
+    ensures typed { Extends cx.old.types cx.new.types × HasAnyTy cx.new.types result }
+{
+    let future = result_of(cx);
+    cx.is_linear_future = cx.is_linear(future);
+    let output = output_of(cx, future);
+    if output.is_none() {
+        cx.wrong_shape();
+    }
+    output
+}
+
+fn result_of(cx: &mut Context<'_>) -> Ty
+    ensures typed { Extends cx.old.types cx.new.types × HasTy cx.new.types result }
+{
+    let (item, parts) = cx.signature_parts();
+    if parts.is_empty() {
+        cx.wrong_shape();
+        return cx.types.unit();
+    }
+    own_type(cx, item, parts[0])
+}
+
+/// A type of this function or of its impl, at its own generic parameters.
+fn own_type(cx: &mut Context<'_>, item: &Item, ty: Ty) -> Ty
+    requires known { HasItem cx.old.types item.now × InTable item.now.table ty }
+    ensures typed { Extends cx.old.types cx.new.types × HasTy cx.new.types result }
+{
+    let arguments = closures::parameters_of(cx, item);
+    cx.types
+        .instantiate(item, ty, arguments.as_slice(), &mut Vec::new())
+}
+
+/// What an `async fn`'s future gives, with the lifetimes that the function's header wrote. The
+/// future's impl has the function's generics.
+fn output_of(cx: &mut Context<'_>, future: Ty) -> Option<Ty>
+    requires known { HasTy cx.old.types future }
+    ensures typed { Extends cx.old.types cx.new.types × HasAnyTy cx.new.types result }
+{
+    let witness = cx.witness(LangItem::Future, future)?;
+    let Head::Impl(id) = cx.types.head(witness) else {
+        return None;
+    };
+
+    let table = cx.types.item(id).table();
+    let fixed = *table
+        .children_at(cx.types.impl_of(id).implements()?)
+        .get(1)?;
+    Some(cx.copy_exactly(table, *table.children_at(fixed).first()?))
+}

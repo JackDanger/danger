@@ -1,0 +1,323 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A move or a locked update of an aligned word makes exactly one access.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌≤◌
+from RattleLemmas.Proofs.Tests use eqb_of_eq, leb_of_le
+from RattleLists.Cases use by_test
+from RattleX86Execution.Environment use Environment, context_of, places_of
+from RattleX86Execution.Proofs.Addresses use
+    Yields-linearAligned, Yields-noteBusLock, Yields-programAccess
+from RattleX86Execution.Proofs.Places use
+    Permits_ends_low, length-places_of, places_of_aligned, places_of_in_page
+from RattleX86Execution.Proofs.Yields use Yields-when
+from RattleX86Execution.User use Yields
+from RattleX86Instructions.Atomicity use AtMostOnce, IsAlignedWord, OnlyAsks, at_most_once
+from RattleX86Instructions.Cycle use
+    IsAt, LeadsTo, TreeLeadsTo, after_fetch, arrives, fetches, pages, translates
+from RattleX86Instructions.Operands use CanReach, offset_of
+from RattleX86Instructions.Proofs.Addresses use
+    IsLockable-Size-bytes, Yields-effectiveAddress, locateLocked_of_aligned
+from RattleX86Instructions.Proofs.Checks use Yields-singleStep, run_untracked
+from RattleX86Instructions.Proofs.Fetching use
+    LeadsTo-Yields, LeadsTo-instructionCycle, LeadsTo-lift, TreeLeadsTo-bind, TreeLeadsTo-translate
+from RattleX86Words.Proofs.Sizes use Size-bytes_bounds
+from X86.Base.Address use Bytes, Bytes-loc, Contents, Loc, Loc-Value
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Base.Size use Size, Size16Up, Size32Down, Size32Down-size, bits, bytes
+use X86.Base.Table
+from X86.Cycle use instructionCycle, singleStep
+from X86.Init use Bool, eqBits, false, none, refl, true, ◌!=◌, ◌≡◌
+from X86.Insn.ExecUnit use ExecUnit, Instr-unit, enter
+use X86.Insn.General.Exchange as Exchanges
+use X86.Insn.General.Move as Moves
+from X86.Insn.Instr use dispatch, exec, run
+from X86.Insn.ReadWrite use
+    RegImm-read, RegMem-read, RegMem-rmwDest, RegMem-write, RegMemImm-read, RmwDest-flagsFirst,
+    RmwDest-modify, TwoOperands-left, TwoOperands-readRight, locateMem, memFlagsFirst, modifyMem,
+    readGpr, readMem, readReg, writeGpr, writeMem, writeReg
+from X86.Machine.Memory use RmwKind, StoreKind
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+from X86.Proofs.Bytes use Loc-place_loc
+use X86.Sem.Access
+from X86.Sem.BusLock use detectsBusLocks, noteBusLock
+use X86.Sem.Physical
+from X86.Sem.Physical use Atomicity
+from X86.Sem.Registers use gpr, setFlags, setGpr
+use X86.Sem.Sem
+from X86.Sem.Sem use pure, ◌>>=◌
+from X86.State.Regs use Gpr, Regs
+from X86.State.Translation use AccessKind
+from X86.Std.List use headD, length
+from X86.Syntax.General use Exchange, Move, Sign
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Address, Lock, Reg, RegImm, RegMem, RegMemImm, RmwDest, TwoOperands
+from std.Bool use and-false
+
+-- ## The rules of `AtMostOnce`
+
+mod _ {env : Environment} {IsAccess : Req → Type 0} {memory : Contents} where
+  mod _ {A B : Type 0} (Between : A → Bool → Type 0) (Then : B → Bool → Type 0)
+      (second : A → Prog B)
+      (goes_on : (result : A) (has_asked : Bool)
+        → Between result has_asked
+        → at_most_once env.space IsAccess memory Then (second result) has_asked) where
+    at_most_once-bind : (first : Prog A) (has_asked : Bool)
+        → at_most_once env.space IsAccess memory Between first has_asked
+        → at_most_once env.space IsAccess memory Then (Prog.bind first second) has_asked
+    unfolding Prog.bind
+    at_most_once-bind (Prog.ret result) has_asked holds = goes_on result has_asked holds
+    at_most_once-bind (Prog.ask (Req.fetch _) next) _ holds =
+        (holds.0, at_most_once-bind (next _) false holds.1)
+    at_most_once-bind (Prog.ask (Req.translate _ _) next) _ holds =
+        (holds.0, λ found fits. at_most_once-bind (next found) false (holds.1 found fits))
+    at_most_once-bind (Prog.ask _ next) _ holds =
+        (holds.0, holds.1, λ answer. at_most_once-bind (next answer) true (holds.2 answer))
+    at_most_once-bind (Prog.exit (Exit.raise _)) _ not_yet = not_yet
+    at_most_once-bind (Prog.exit _) _ never = never
+
+  -- What follows the first tree only computes, so it can be unfolded into the postcondition.
+  AtMostOnce-bind : {A B : Type 0} {first : Prog A} {second : A → Prog B} {Then : B → Bool → Type 0}
+      → AtMostOnce env IsAccess memory first
+          (λ result. at_most_once env.space IsAccess memory Then (second result))
+      → AtMostOnce env IsAccess memory (Prog.bind first second) Then
+  AtMostOnce-bind {first} {second} {Then} holds = record {
+    out =
+        at_most_once-bind (λ result. at_most_once env.space IsAccess memory Then (second result))
+          Then second (λ _ _ same. same) first false holds.out;
+  }
+
+  AtMostOnce-TreeLeadsTo : {A : Type 0} {Then : A → Bool → Type 0} {rest tree : Prog A}
+      → TreeLeadsTo env memory rest tree
+      → AtMostOnce env IsAccess memory rest Then
+      → AtMostOnce env IsAccess memory tree Then
+  AtMostOnce-TreeLeadsTo (arrives same) holds = rw same holds
+  AtMostOnce-TreeLeadsTo (pages _ _) _ = record { out = refl }
+  AtMostOnce-TreeLeadsTo (translates _ later) holds = record {
+    out = (refl, λ found fits. (AtMostOnce-TreeLeadsTo (later found fits) holds).out);
+  }
+  AtMostOnce-TreeLeadsTo (fetches _ later) holds = record {
+    out = (refl, (AtMostOnce-TreeLeadsTo later holds).out);
+  }
+
+run_general : (env : Environment) (instruction : Instr) (regs : Regs)
+    → Instr-unit instruction ≡ ExecUnit.general
+    → run instruction (context_of env) regs ≡ exec instruction (context_of env) regs
+unfolding dispatch enter ◌>>=◌ pure Prog.bind
+run_general env instruction regs is_general =
+    rw (run_untracked {context = context_of env} env.is_user instruction regs, is_general)
+
+pub at_most_once-instructionCycle :
+    {env : Environment} (IsAccess : Req → Type 0) (asks : Bool) {memory : Contents}
+    {instruction : Instr} {end : ℕ}
+    → Instr-unit instruction ≡ ExecUnit.general
+    → IsAt env env.start memory instruction end
+    → ((next : Bits 64)
+        → toNat next ≡ end
+        → OnlyAsks env IsAccess asks memory instruction (after_fetch env.start next))
+    → at_most_once env.space IsAccess memory
+        (λ _ has_asked. has_asked ≡ asks)
+        (Sem.run instructionCycle env.cpu env.start)
+        false
+unfolding Sem.run ◌>>=◌
+at_most_once-instructionCycle {env} IsAccess asks {memory} {instruction} is_general is_at
+      only_asks =
+    let (next, is_end, leads) = LeadsTo-instructionCycle env.is_user is_at in
+    let whole : AtMostOnce env IsAccess memory (Sem.run instructionCycle env.cpu env.start)
+        (λ _ has_asked. has_asked ≡ asks) =
+      AtMostOnce-bind (
+        AtMostOnce-TreeLeadsTo leads.out (
+          AtMostOnce-bind (
+            rw (run_general env instruction (after_fetch env.start next) is_general) (
+              only_asks next is_end
+                (λ _ after.
+                  at_most_once env.space IsAccess memory (λ _ has_asked. has_asked ≡ asks)
+                    (singleStep instruction env.start (context_of env) after))
+                λ after no_trap.
+                  rw
+                    (Yields-singleStep {context = context_of env} {regs = after} instruction
+                      env.is_user no_trap).out)))) in
+    whole.out
+
+-- ## An aligned word
+
+aligned_stays_within :
+    (size : Size) (first : ℕ) → first % bytes size ≡ 0 → first % 8 + bytes size ≤ 8
+unfolding bytes
+aligned_stays_within Size.b64 _ is_aligned = omega
+aligned_stays_within _ _ is_aligned = omega
+
+mod _ {env : Environment} {IsAccess : Req → Type 0} {memory : Contents} {regs : Regs} {size : Size}
+    {address : Address} {first : ℕ} where
+  abbrev places : Loc
+  places = places_of env first (bytes size)
+
+  mod _ {kind : AccessKind} (word : IsAlignedWord env regs address kind first size) where
+    -- It lies in one page and one cache line, so it is translated once.
+    LeadsTo-locateMem :
+        LeadsTo env memory (locateMem address (bytes size) kind) regs (pure places) regs
+    unfolding locateMem Access.locate Physical.locate Physical.locateLines Physical.locateInPage
+    LeadsTo-locateMem =
+        let offset = offset_of address regs in
+        let is_at = word.is_at in
+        let (not_empty, _) = Size-bytes_bounds size in
+        let within = aligned_stays_within size first word.is_aligned in
+        let ends_low = Permits_ends_low word.permitted not_empty in
+        let one_page =
+          eqb_of_eq (min (bytes size) (4096 - toNat offset % 4096)) (bytes size) omega in
+        let one_line = leb_of_le (bytes size) (64 - toNat offset % 64) omega in
+        LeadsTo-Yields (Yields-effectiveAddress address) (
+          LeadsTo-Yields
+            (Yields-linearAligned word.is_user word.is_flat offset (bytes size) kind omega)
+            (LeadsTo-Yields (Yields-programAccess word.is_user kind) (
+              LeadsTo-lift (
+                rw (one_page, one_line)
+                  (TreeLeadsTo-bind
+                    (TreeLeadsTo-translate offset kind
+                      (word.permitted.out (toNat offset) omega omega))
+                    (arrives (rw (is_at, places_of_in_page env first (bytes size) omega))))))))
+
+    AtMostOnce-locateMem : {Then : Loc × Regs → Bool → Type 0}
+        → Then (places, regs) false
+        → AtMostOnce env IsAccess memory
+            (locateMem address (bytes size) kind (context_of env) regs)
+            Then
+    unfolding pure
+    AtMostOnce-locateMem rest = AtMostOnce-TreeLeadsTo LeadsTo-locateMem.out (record { out = rest })
+
+    place_is_aligned : headD places 0 % bytes size ≡ 0
+    place_is_aligned = places_of_aligned env first (IsLockable-Size-bytes size) word.is_aligned
+
+    never_tears :
+        Physical.tearing env.cpu Atomicity.ordinary (headD places 0) (length places) ≡ none
+    unfolding Physical.tearing Physical.within
+    never_tears =
+        rw (length-places_of, leb_of_le _ 8 (aligned_stays_within size _ place_is_aligned))
+
+  mod _ where
+    unfolding ◌>>=◌ pure Sem.regs Sem.cpu Sem.lift Prog.bind Prog.request Physical.split
+        Physical.tears
+
+    AtMostOnce-readMem : {Then : Bits (bits size) × Regs → Bool → Type 0}
+        → IsAlignedWord env regs address AccessKind.read first size
+        → IsAccess (Req.load places)
+        → ((value : Bits (bits size)) → Then (value, regs) true)
+        → AtMostOnce env IsAccess memory (readMem size address (context_of env) regs) Then
+    unfolding readMem Access.load Access.loadAs Physical.load Physical.loadPieces Physical.loadPiece
+        Prog.mapM
+    AtMostOnce-readMem word is_access rest =
+        AtMostOnce-bind
+          (AtMostOnce-locateMem word (rw (never_tears word) (refl, is_access, λ _. rest _)))
+
+    AtMostOnce-writeMem : {Then : Unit × Regs → Bool → Type 0} {value : Bits (bits size)}
+        → IsAlignedWord env regs address AccessKind.write first size
+        → ((stored : Bytes)
+            → Bytes-loc stored ≡ places
+            → IsAccess (Req.store StoreKind.plain stored))
+        → Then (tt, regs) true
+        → AtMostOnce env IsAccess memory (writeMem size address value (context_of env) regs) Then
+    unfolding Access.store Access.storeAs Physical.store Physical.storePieces Physical.storePiece
+        Physical.mayRepeat Prog.forM
+    AtMostOnce-writeMem word is_access rest = AtMostOnce-bind (
+        AtMostOnce-locateMem word
+          (rw (never_tears word, and-false) (refl, is_access _ (Loc-place_loc _ _), λ _. rest)))
+
+    AtMostOnce-modifyMem :
+        {Then : Bits (bits size) × Regs → Bool → Type 0}
+        {update : Bits (bits size) → Bits (bits size)}
+        → IsAlignedWord env regs address AccessKind.write first size
+        → ((change : Loc-Value places → Loc-Value places)
+            → IsAccess (Req.rmw RmwKind.lock places change))
+        → ((old : Bits (bits size)) → Then (old, regs) true)
+        → AtMostOnce env IsAccess memory
+            (modifyMem Lock.locked address update (context_of env) regs)
+            Then
+    unfolding modifyMem bytes Access.lockedRmw detectsBusLocks Physical.rmw
+    AtMostOnce-modifyMem word is_access rest =
+        let is_lockable = IsLockable-Size-bytes size in
+        let (not_empty, is_small) = Size-bytes_bounds size in
+        let fits_page : bytes size ≤ 4096 = omega in
+        let reaches : CanReach env regs address AccessKind.write first (bytes size) = record {
+          out = assumption;
+        } in
+        let stays_in_line : Yields (context_of env) regs
+            (noteBusLock (headD places 0) (length places)) tt =
+          rw length-places_of (Yields-noteBusLock is_lockable _ (place_is_aligned word)) in
+        let no_bus_lock = λ (detects : Bool). (Yields-when detects stays_in_line).out in
+        rw (locateLocked_of_aligned reaches (context_of env) is_lockable word.is_aligned) (
+          AtMostOnce-bind
+            (AtMostOnce-locateMem word (simp no_bus_lock (refl, is_access _, λ _. rest _))))
+
+-- ## The instructions
+
+mod _ {env : Environment} (IsAccess : Req → Type 0) {memory : Contents} {regs : Regs}
+    {address : Address} {first : ℕ} {register : Gpr} where
+  -- All that they do besides the access is to read and write registers.
+  unfolding exec Moves.run Exchanges.run Exchanges.compareExchange TwoOperands-left
+      TwoOperands-readRight RegImm-read RegMemImm-read RegMem-read RegMem-write RegMem-rmwDest
+      RmwDest-modify RmwDest-flagsFirst memFlagsFirst readReg writeReg readGpr writeGpr gpr setGpr
+      setFlags ◌>>=◌ pure Sem.regs Sem.modifyRegs Sem.when Prog.bind
+
+  pub OnlyAsks_load : {size : Size}
+      → IsAlignedWord env regs address AccessKind.read first size
+      → IsAccess (Req.load (places_of env first (bytes size)))
+      → OnlyAsks env IsAccess true memory
+          (Instr.move (Move.mov size (TwoOperands.reg (Reg.low register) (RegMemImm.mem address))))
+          regs
+  OnlyAsks_load word is_access _ rest =
+      AtMostOnce-bind (AtMostOnce-readMem word is_access λ _. rest _ word.is_user.no_single_step)
+
+  pub OnlyAsks-extend : {size : Size32Down} {sign : Sign} {wider : Size16Up}
+      → IsAlignedWord env regs address AccessKind.read first (Size32Down-size size)
+      → IsAccess (Req.load (places_of env first (bytes (Size32Down-size size))))
+      → OnlyAsks env IsAccess true memory
+          (Instr.move (Move.extend sign wider register size (RegMem.mem address)))
+          regs
+  OnlyAsks-extend word is_access _ rest =
+      AtMostOnce-bind (AtMostOnce-readMem word is_access λ _. rest _ word.is_user.no_single_step)
+
+  mod _ {size : Size} (word : IsAlignedWord env regs address AccessKind.write first size) where
+    pub OnlyAsks_store :
+        ((stored : Bytes)
+          → Bytes-loc stored ≡ places_of env first (bytes size)
+          → IsAccess (Req.store StoreKind.plain stored))
+        → OnlyAsks env IsAccess true memory
+            (Instr.move (Move.mov size (TwoOperands.mem address (RegImm.reg (Reg.low register)))))
+            regs
+    OnlyAsks_store is_access _ rest =
+        AtMostOnce-writeMem word is_access (rest regs word.is_user.no_single_step)
+
+    mod _
+        (is_access : (change : Loc-Value (places_of env first (bytes size))
+            → Loc-Value (places_of env first (bytes size)))
+          → IsAccess (Req.rmw RmwKind.lock (places_of env first (bytes size)) change)) where
+      pub OnlyAsks-xchg :
+          OnlyAsks env IsAccess true memory
+            (Instr.exchange (Exchange.xchg size (RegMem.mem address) (Reg.low register)))
+            regs
+      OnlyAsks-xchg _ rest =
+          AtMostOnce-bind
+            (AtMostOnce-modifyMem word is_access λ _. rest _ word.is_user.no_single_step)
+
+      pub OnlyAsks-xadd :
+          OnlyAsks env IsAccess true memory
+            (Instr.exchange
+              (Exchange.xadd size (RmwDest.mem Lock.locked address) (Reg.low register)))
+            regs
+      OnlyAsks-xadd _ rest =
+          AtMostOnce-bind
+            (AtMostOnce-modifyMem word is_access λ _. rest _ word.is_user.no_single_step)
+
+      pub OnlyAsks-cmpxchg :
+          OnlyAsks env IsAccess true memory
+            (Instr.exchange
+              (Exchange.cmpxchg size (RmwDest.mem Lock.locked address) (Reg.low register)))
+            regs
+      OnlyAsks-cmpxchg _ rest = AtMostOnce-bind (
+          AtMostOnce-modifyMem word is_access λ old.
+            by_test (old != zext (bits size) (Table.get regs.gpr Gpr.rax))
+              (λ differs. rw differs (rest _ word.is_user.no_single_step))
+              λ agrees. rw agrees (rest _ word.is_user.no_single_step))

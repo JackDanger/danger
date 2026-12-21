@@ -1,0 +1,293 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Loads and stores of values whose layout is in a table.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use meaning
+from Rattle.mid.types use Addr
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Builtins.Memory use
+    at_store, may_write_stored, settled_after_store, shows_after_store
+from Rattle.o3_rules.specs.Lemmas.Following use
+    as_tree, knowing, later_again, still_settled, still_shows
+from Rattle.o3_rules.specs.Lemmas.Open.Assigning use size_of_typed
+from Rattle.o3_rules.specs.Lemmas.Open.Delivering use Delivers
+from Rattle.o3_rules.specs.Lemmas.Open.Lending use
+    later_with_loans, settled_with_fewer, shows_with_fewer
+from Rattle.o3_rules.specs.Lemmas.Open.Lending.Spills use shows_ignores_spills
+from Rattle.o3_rules.specs.Lemmas.Open.Updating use defining_rule
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use still_public
+from Rattle.o3_rules.specs.Lemmas.Runtime.Routines use waiting
+from Rattle.o3_rules.specs.Lemmas.Values.Accesses use
+    Aborts, FindsPlace, GivesImage, HasLayout, IsLoaded, IsStored, Loaded, at_access, finds_as,
+    finds_loaded, image_nans, unless_no_action
+from Rattle.o3_rules.specs.Lemmas.Values.Accessing use at_valid, finds_nans
+from Rattle.o3_rules.specs.Lemmas.Values.Aggregates use operand_size
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use is_read, typed_size
+from Rattle.o3_rules.specs.Lemmas.Within use both_last, finds_less
+from Rattle.o3_rules.specs.Lemmas.Writing use scratch_is_own
+from Rattle.o3_tracking.specs.Activation use Public
+from Rattle.o3_tracking.specs.Assigning use Takes
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, Run, Scope, Shows, lending, this, types, with_loans
+from Rattle.o3_tracking.specs.Operands use image_of, operand_type
+from Rattle.o3_tracking.specs.Places use Found
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, AreHidden, Loan, Loans, memory
+from Rattle.o3_tracking.specs.Shared.Open use IsAddress
+from Rattle.o3_tracking.specs.Statements use At, Facts, IsLater, Passes, leaving, run_reserved
+from Rattle.o3_tracking.specs.Within use Finds, IsMore, Lasts, Taken
+from RattleDenotation.Context use Action, performs
+from RattleDenotation.Denotation use Flow, choose_nans, finish_with, normally, run_action
+from RattleDenotation.Expressions use holds_of, needed_align, read, store_action
+from RattleDenotation.Operations use on_memory
+use RattleLanguage.Bytes as Mir
+use RattleLanguage.MemoryOp
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Local, Operand, Place, assign, load, store
+from RattleLanguage.Value use Provenance, Value, has_nan, unit
+from RattleMachine.Thread use Computation
+from RattleTables.Stored use Tables
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from std.Bool use false
+from std.List use []
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub from_memory : Local → Loan
+from_memory local = record { local = local; source = memory; is_whole = false }
+
+abbrev pub IsAddressOf : Run → Addr → Known → Found → Tables → Facts
+IsAddressOf it address _ found _ = IsAddress it address (found.0.address % 2 ^ 64)
+
+pub record Storing : Type 0 where
+  pub found : Found
+  pub size : ℕ
+  pub align : ℕ
+  pub bytes : Mir.Bytes
+
+mod _ {it : Run} {scope : Scope} {taken : Taken} {from to : Code} (place : Place) (source : Operand)
+    (Located : Known → Found → Tables → Facts) (aborts : Aborts it scope from place)
+    (finds : FindsPlace it scope from place taken to (HasLayout it) Located) (known : Known) where
+  mod _ (next : Value → Computation) where
+    abbrev pub storing : Storing → Computation
+    storing own = node (
+        op (inl (on_memory (MemoryOp.store own.found.0 own.size own.align own.bytes)))
+          λ _. next unit)
+
+    abbrev pub IsStoring : Storing → MirState → Type 0
+    IsStoring own _ =
+        IsStored it known place source own.found own.size
+        × (own.bytes ≡ image_of it.context known source)
+
+    abbrev pub IsReached : Storing → MirState → Facts
+    IsReached own later regs bytes =
+        Public (this it) later own.found.0.provenance
+        × Located known own.found later.tables regs bytes
+
+    finds_encoded : (now : MirState) (nans : ℕ)
+        → IsSettled it scope known now
+        → GivesImage it source known nans
+        → Finds it taken from to known now
+            (run_action (store_action it.context known.locals place source nans) >>= next)
+            (λ _ _. Unit)
+            storing IsStoring IsReached
+    finds_encoded now nans settled gives_image = at_access scope place next settled _ aborts λ own.
+        let size = own.layout.size in
+        let encoded = bind (read it.context known.locals source) (own.layout.encode nans) in
+        let align = needed_align place own.layout.align in
+        let operation =
+          λ (bytes : Mir.Bytes). on_memory (MemoryOp.store own.found.0 size align bytes) in
+        let writing : Mir.Bytes → Option Action =
+          λ bytes. performs (operation bytes) λ _. some unit in
+        unless_no_action encoded writing next λ bytes is_encoded.
+          let (value, has_value, encodes) =
+            bind_found (read it.context known.locals source) (own.layout.encode nans) is_encoded in
+          let (is_image, has_size) =
+            gives_image value own.found.1 own.layout bytes has_value own.has_layout encodes in
+          finds_as
+            (node-bind _ next ∙ λ i. node (op (inl (operation bytes)) λ _. pure-bind unit next i))
+            (finds_less
+              (finds known now _ own.found settled own.locates (ap is_some own.has_layout))
+              (λ _ _ _ _. tt)
+              λ _ _ _ _. (record { found = own.found; size = size; align = align; bytes = bytes },
+                refl,
+                (record {
+                  value = value;
+                  layout = own.layout;
+                  locates = own.locates;
+                  has_layout = own.has_layout;
+                  has_value = has_value;
+                  has_size = (refl, has_size);
+                },
+                  is_image),
+                λ _ _ _ reached. reached))
+
+  -- MIR gives the value's NaNs the bits that its image has, and is about to store it.
+  pub at_storing : (points : Points (meaning it.graph)) (now : MirState) (rest : Flow → Computation)
+      → (scope.depth ≤ taken.depth) × (taken.depth ≤ it.call.scene.area)
+      → IsSettled it scope known now
+      → let next = λ (_ : Value). pure (normally known.locals) >>= rest in
+        ((own : Storing) (later : MirState)
+          → IsLater it known now known later
+          → IsSettled it scope known later
+          → IsStoring next own later
+          → At it points
+              (storing next own)
+              later to
+              λ regs bytes. Shows it known later regs bytes × IsReached next own later regs bytes)
+        → At it points
+            (run_reserved it (store place source) known.locals >>= rest)
+            now from
+            (Shows it known now)
+  at_storing points now rest fits settled then =
+      let found = read it.context known.locals source in
+      let next = λ (_ : Value). pure (normally known.locals) >>= rest in
+      let (nans, has_nans) = image_nans it source known now settled found refl in
+      as_tree
+        (bind_assoc _ _ rest
+          ∙ ap (λ own. choose_nans found >>= own) (fun_ext λ _. bind_assoc _ _ rest))
+        (knowing _ (λ _ _ shows. (shows, tt))
+          (finds_nans {taken = taken} (holds_of found has_nan) nans
+            (λ chosen.
+              run_action (store_action it.context known.locals place source chosen) >>= next)
+            points scope (λ _ _ _. Unit) fits (λ _ _ _ _ _ _ _ _. tt) settled (λ _ _ _. tt)
+            λ _ later is_later is_settled _.
+              knowing _ (λ _ _ shows. shows.0)
+                (finds_encoded next later _ is_settled has_nans points scope (λ _ _ _. Unit) fits
+                  (λ _ _ _ _ _ _ _ _. tt) is_settled (λ _ _ _. tt)
+                  λ own last again still is_storing.
+                    knowing _ (λ _ _ (shows, reached). (shows.0, reached))
+                      (then own last (later_again is_later again) still is_storing))))
+
+pub public_lasts : (it : Run) (scope : Scope) (taken : Taken) (provenance : Provenance)
+    → Lasts it scope taken λ now _ _. Public (this it) now provenance
+public_lasts it _ _ provenance now _ _ later _ _ leaves =
+    still_public (this it) now later leaves.memory leaves.tables provenance
+
+mod _ {it : Run} {scope : Scope} {taken more : Taken} {from middle to : Code} (place : Place)
+    (address : Addr) (after : Loans) (fits : scope.depth ≤ taken.depth)
+    (grows : IsMore it taken more) (aborts : Aborts it scope from place)
+    (finds : FindsPlace it scope from place taken middle
+      (HasLayout it)
+      (IsAddressOf it address)) where
+  pub loading_rule : (target : Local)
+      → Takes it scope more middle to (from_memory target) address after
+      → Passes it scope [] (leaving after []) (run_reserved it (assign target (load place))) from to
+  loading_rule target takes =
+      defining_rule {IsAnswer = λ known. IsLoaded it known place}
+        {Gives = λ known loaded later. IsAddressOf it address known loaded.found later.tables}
+        (fits, omega only grows.depth) more target (λ (loaded : Loaded). loaded.value) after
+        grows.depth
+        (λ known now rest settled.
+          let finish = finish_with it.context (types it) known.locals target in
+          finds_as (bind_assoc _ finish rest)
+            (finds_loaded place _ aborts finds known now (λ value. finish value >>= rest) settled))
+        λ known loaded later tree ty settled has exists is_typed.
+          let start = loaded.found.0.address in
+          let size = sym has.has_size ∙ size_of_typed it target ty loaded.value exists is_typed in
+          let same : (i : ℕ) → i < has.layout.size → start % 2 ^ 64 + i ≡ start + i =
+            λ i inside. omega only (has.has_loaded.may_read i inside).1 in
+          takes known later tree loaded.value ty loaded.image (start % 2 ^ 64) settled exists
+            is_typed has.is_image
+            (rw (← size) (record {
+              is_word = omega only;
+              lies = λ i inside. rw (same i inside) (has.has_loaded.is_in_block i inside,
+                  has.has_loaded.is_held i inside, (has.has_loaded.may_read i inside).1);
+              stands =
+                  λ _ bytes shows i inside. rw (same i inside) (has.stand bytes i shows.0 inside);
+            }))
+
+  -- The value may be borrowed from the memory that the store changes.
+  pub storing_rule : (source : Operand)
+      → AreAmong after scope.loans × AreHidden after
+      → Delivers it more middle to address memory source scope.loans
+      → Passes it scope [] (leaving after []) (run_reserved it (store place source)) from to
+  storing_rule source (among, hidden) delivers = record {
+    runs = λ points rest known now settled continues.
+        at_storing place source _ aborts finds known points now rest (fits, omega only grows.depth)
+          settled
+          λ storing found is_later is_found (stored, is_image).
+            let pointer = storing.found.0 in
+            let start = pointer.address % 2 ^ 64 in
+            let Placed : MirState → Facts = λ s regs bytes.
+              Public (this it) s pointer.provenance × IsAddress it address start regs bytes in
+            let listed : AreAmong scope.loans known.loans = rw settled.has_loans λ _ is_in. is_in in
+            let fewer : AreAmong after known.loans = rw settled.has_loans among in
+            let plain = with_loans known after in
+            let inner = lending scope after in
+            let size : operand_size it source ≡ storing.size =
+              sym (
+                typed_size it.context (operand_type (types it) source) stored.value
+                  (is_read source stored.value (is_for_x86 it) settled stored.has_value).is_typed)
+              ∙ stored.has_size.1 in
+            delivers.prepares known found _ stored.value listed stored.has_value points scope Placed
+              (omega only (fits, grows.depth))
+              (both_last _ _ (public_lasts it scope more pointer.provenance)
+                (delivers.place_lasts scope start))
+              is_found (λ _ _ _. tt)
+              λ _ before again is_before _. at_valid is_before.is_laid_out λ any_bytes valid.
+                at_store pointer storing.size storing.align storing.bytes _ is_before.is_laid_out
+                  (λ _ _ shows. shows.0.1.0)
+                  λ later has_stored.
+                    let lent = settled_with_fewer it after fewer is_before in
+                    let still = settled_after_store it inner valid lent has_stored hidden in
+                    let same : (i : ℕ) → i < storing.size → start + i ≡ pointer.address + i =
+                      λ i inside. omega only (has_stored.writes i inside).1 in
+                    at_valid still.0.is_laid_out λ others also_valid.
+                      (delivers.writes scope known before later stored.value start any_bytes
+                          (omega only (fits, grows.depth)) listed is_before valid stored.has_value
+                          has_stored.holds_more
+                          λ i inside.
+                            rw (same i (omega only (inside, size)))
+                              (has_stored.is_in_block i (omega only (inside, size)))).runs
+                        points _ inner plain others _ (Shows it plain later)
+                        (omega only (fits, grows.depth, delivers.grows.depth)) still.0 also_valid
+                        (λ i inside. rw (same i (omega only (inside, size))) (
+                          may_write_stored it inner valid lent has_stored i
+                            (omega only (inside, size))))
+                        (λ i inside scratch.
+                          let early : i < storing.size = omega only (inside, size) in
+                          let own = scratch_is_own it inner valid lent _ scratch in
+                          cc only
+                            (rw (same i early) at own.is_hidden, (has_stored.writes i early).2))
+                        (shows_ignores_spills still.0 also_valid)
+                        (λ _ _ (shows, ready). (shows.0, (ready, shows.1.1)))
+                        (λ regs bytes new_regs new (shows, _) changes _ wrote.
+                          shows_after_store it inner valid lent has_stored regs new_regs bytes new
+                            hidden (shows_with_fewer it after fewer regs bytes shows.0)
+                            (record {
+                              registers = changes.registers;
+                              memory = λ at. elim (changes.memory at) [
+                                | inl kept ↦ inl kept
+                                | inr (inl scratch, small) ↦ inr (inl scratch, small)
+                                | inr (inr may, small) ↦
+                                    inr (inr (grind_qf only (may, size, same 0)), small)
+                              ];
+                            })
+                            λ i inside.
+                              rw (is_image, ← same i inside) (wrote i (omega only (inside, size))))
+                        λ steps.
+                          let last = waiting later later.tables steps in
+                          let stored_by : IsLater it known before known last = record {
+                            slots = still.1.slots;
+                            frames = still.1.frames;
+                            memory = still.1.memory;
+                            tables = still.1.tables;
+                          } in
+                          as_tree (pure-bind _ rest) (
+                            knowing _ (still_shows later last refl refl it) (
+                              continues (normally known.locals) to plain last
+                                (later_with_loans it after
+                                  (later_again is_later (later_again again stored_by)))
+                                (still_settled later last refl refl it refl (λ _. omega only)
+                                  still.0)
+                                (refl, refl)));
+  }

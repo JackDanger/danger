@@ -1,0 +1,634 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From tests of parts, by id, to what is known of storage, by path.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use concrete
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Expressions use holds_of
+from RattleLanguage.Options use any, bind, is_some, repeat
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Place, Ty, assign, constant, copy, deref, element_of, extract, field_of,
+    further, skip, usize, ◌⨾◌
+from RattleLanguage.Types use Concrete, array_of
+from RattleMirOptimizer.Promote use
+    Implies, Known, Moves, Names, Sees, Steps, Within, a_field, after_store, after_test, all_of_it,
+    an_element, are_kept, at_element, in_element, in_field, is_kept, is_prefix, its_field, moved,
+    the_storage, the_whole
+from RattleMirOptimizer.Promote.Parts use HasType, NewLocals, split, stays
+from RattleMirOptimizer.Proofs.Promote.Assignments use compared
+from RattleMirOptimizer.Proofs.Promote.Holding use prefix_refl
+from RattlePlans.Checks use AllKept, Fewer, IsKept, IsWithin
+from RattlePlans.Code use
+    Opens, Site, below, opens_field, opens_whole, or_no_part, tag_of, tree, whole_type
+from RattlePlans.Plan use
+    IsReachable, IsReady, IsSeen, PartId, Plan, StartsAtRoot, Tests, Under, element_within, field,
+    field_within, further_on, has_only_fields, in_parent, in_scope, is_element, is_kept as is_left,
+    itself, part_at, seen_inside, seen_whole, staying_at, with_test
+from RattlePlans.Proofs.Emission use snoc_then
+from RattlePlans.Proofs.Trees use
+    IsChild, by_flag, field_found, is_an_enum, is_child, is_split, is_staying, is_whole, promotion,
+    splits, storage_of, typed, under_parent
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use false, false≢true, not, true, ◌||◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (plan : Plan) where
+  abbrev pub follow : Option PartId → Steps → Option PartId
+  follow start [] = start
+  follow start (first ∷ rest) = follow (bind start (field plan first.0 first.1)) rest
+
+  abbrev pub facts_of : Tests → Known
+  facts_of tests pointer steps variant =
+      holds_of (follow (plan.root pointer) steps) λ id. tests id variant
+
+  follow_on : (start : Option PartId) (steps : Steps) (last : ℕ × ℕ)
+      → follow start (steps ++ [ last ]) ≡ bind (follow start steps) (field plan last.0 last.1)
+  follow_on _ [] _ = refl
+  follow_on start (first ∷ rest) last =
+      follow_on (bind start (field plan first.0 first.1)) rest last
+
+  followed : (start : Option PartId) (steps : Steps) (id : PartId)
+      → follow start steps ≡ some id
+      → (first : PartId) × (start ≡ some first)
+  followed _ [] id found = (id, found)
+  followed start (step ∷ rest) id found =
+      let it =
+        bind_found start (field plan step.0 step.1)
+          (followed (bind start (field plan step.0 step.1)) rest id found).1 in
+      (it.0, it.1)
+
+  pub fact_found : (tests : Tests) (pointer : Local) (steps : Steps) (variant : ℕ)
+      → facts_of tests pointer steps variant ≡ true
+      → (id : PartId) × (follow (plan.root pointer) steps ≡ some id) × (tests id variant ≡ true)
+  fact_found tests pointer steps variant = go (follow (plan.root pointer) steps)
+    where
+      go : (found : Option PartId)
+          → holds_of found (λ id. tests id variant) ≡ true
+          → (id : PartId) × (found ≡ some id) × (tests id variant ≡ true)
+      go none wrong = absurd (false≢true wrong)
+      go (some id) holds = (id, refl, holds)
+
+  pub fewer_facts :
+      (fewer more : Tests) → Fewer fewer more → Implies (facts_of more) (facts_of fewer)
+  fewer_facts fewer _ less = λ pointer steps variant known.
+      let (id, e, holds) = fact_found fewer pointer steps variant known in
+      rw e (less id variant holds)
+
+position_in : (scope : List Local) (x : Local)
+    → any (eqb x) scope ≡ true
+    → (i : ℕ) × (get_elem? scope i ≡ some x)
+position_in [] _ wrong = absurd (false≢true wrong)
+position_in (first ∷ rest) x found =
+    let later = position_in rest x in
+    elim (compared x first) [
+      | inl e ↦ (0, ap some (sym e))
+      | inr other ↦ let it = later (grind_qf only (found, other)) in (suc it.0, it.1)
+    ]
+
+repeated : {A : Type 0} (count : ℕ) (a : A) (index : ℕ) (b : A)
+    → get_elem? (repeat count a) index ≡ some b
+    → (index < count) × (b ≡ a)
+repeated zero _ _ b found = absurd (none-ne-some b found)
+repeated (suc _) a zero b found = (omega, sym (some-injective a b found))
+repeated (suc count) a (suc index) b found =
+    let it = repeated count a index b found in (omega only it.0, it.1)
+
+mod _ {plan : Plan} {frame : NewLocals} (ready : IsReady plan frame) where
+  -- A path, by its last step.
+  data Leads (pointer : Local) : Steps → PartId → Type 0 where
+    to_root : (id : PartId) → plan.root pointer ≡ some id → Leads pointer [] id
+    to_field : {steps : Steps} {outer : PartId} (variant index id : ℕ)
+        → Leads pointer steps outer
+        → IsChild ready outer variant index id
+        → Leads pointer (steps ++ [ (variant, index) ]) id
+
+  exists : {pointer id : ℕ} {steps : Steps} → Leads pointer steps id → id < plan.size
+  exists {pointer} (to_root id found) = (ready.roots pointer id found).0
+  exists (to_field _ _ _ _ child) = child.exists
+
+  leads_on : {pointer : ℕ} (steps : Steps) (id : PartId) {outer : ℕ} {before : Steps}
+      → Leads pointer before outer
+      → follow plan (some outer) steps ≡ some id
+      → Leads pointer (before ++ steps) id × Under plan outer id
+  leads_on {pointer} [] id {outer} {before} leads found =
+      let e = some-injective outer id found in
+      (subst⁻¹ (λ it. Leads pointer it id) (append-nil before)
+          (subst (Leads pointer before) e leads),
+        itself id (sym e))
+  leads_on {pointer} (step ∷ rest) id {outer} {before} leads found =
+      let (own, e) = followed plan (field plan step.0 step.1 outer) rest id found in
+      let child = is_child ready outer step.0 step.1 own (exists leads) e in
+      let it =
+        leads_on rest id (to_field step.0 step.1 own leads child)
+          (ap (λ o. follow plan o rest) (sym e) ∙ found) in
+      (subst⁻¹ (λ steps. Leads pointer steps id) (snoc_then before step rest) it.0,
+        under_parent plan outer it.1 child.parent child.later)
+
+  leads : (pointer id : ℕ) (steps : Steps)
+      → follow plan (plan.root pointer) steps ≡ some id
+      → Leads pointer steps id
+  leads pointer id steps found =
+      let (first, e) = followed plan (plan.root pointer) steps id found in
+      (leads_on steps id (to_root first e) (ap (λ o. follow plan o steps) (sym e) ∙ found)).0
+
+  one_path : {p q i j : ℕ} {a b : Steps} → Leads p a i → Leads q b j → i ≡ j → (p ≡ q) × (a ≡ b)
+  one_path {p} {q} (to_root i x) (to_root j y) e =
+      (sym (ready.roots p i x).2 ∙ ap plan.index e ∙ (ready.roots q j y).2, refl)
+  one_path {p} (to_root i x) (to_field _ _ _ _ child) e =
+      absurd (omega only (e, ap plan.parent e, (ready.roots p i x).1, child.parent, child.later))
+  one_path {q} (to_field _ _ _ _ child) (to_root j y) e =
+      absurd (omega only (e, ap plan.parent e, (ready.roots q j y).1, child.parent, child.later))
+  one_path (to_field _ _ _ first x) (to_field _ _ _ second y) e =
+      let it = one_path first second (sym x.parent ∙ ap plan.parent e ∙ y.parent) in
+      (it.0,
+        rw (it.1, sym x.its_variant ∙ ap plan.variant e ∙ y.its_variant,
+          sym x.its_index ∙ ap plan.index e ∙ y.its_index))
+
+  prefix_splits : (a b : Steps) (start : Option PartId)
+      → is_prefix a b ≡ true
+      → (rest : Steps) × (follow plan (follow plan start a) rest ≡ follow plan start b)
+  prefix_splits [] b _ _ = (b, refl)
+  prefix_splits (_ ∷ _) [] _ wrong = absurd (false≢true wrong)
+  prefix_splits (x ∷ a) (y ∷ b) start holds =
+      let p : x.0 ≡ y.0 = grind_qf only holds in
+      let q : x.1 ≡ y.1 = grind_qf only holds in
+      rw (p, q) (prefix_splits a b (bind start (field plan y.0 y.1)) (grind_qf only holds))
+
+  pub after_storing : (fewer more : Tests) (pointer id : ℕ) (steps : Steps)
+      → follow plan (plan.root pointer) steps ≡ some id
+      → Fewer fewer more
+      → ((tested variant : ℕ) → fewer tested variant ≡ true → Under plan id tested → ⊥)
+      → Implies (after_store pointer steps (facts_of plan more)) (facts_of plan fewer)
+  after_storing fewer more pointer id steps found less spared = λ other path variant known.
+      let (tested, e, holds) = fact_found plan fewer other path variant known in
+      let elsewhere = λ (same : other ≡ pointer) (prefix : is_prefix steps path ≡ true).
+        let (rest, splits) = prefix_splits steps path (plan.root pointer) prefix in
+        spared tested variant holds
+          (leads_on rest tested (leads pointer id steps found) (
+            ap (λ o. follow plan o rest) (sym found)
+            ∙ splits
+            ∙ ap (λ p. follow plan (plan.root p) path) (sym same)
+            ∙ e)).1 in
+      rw (fewer_facts plan fewer more less other path variant known) (grind_qf only elsewhere)
+
+  pub after_testing : (tests : Tests) (pointer id variant : ℕ) (steps : Steps)
+      → follow plan (plan.root pointer) steps ≡ some id
+      → Implies
+          (after_test pointer steps variant (facts_of plan tests))
+          (facts_of plan (with_test (some (id, variant)) tests))
+  after_testing tests pointer id variant steps found = λ other path n known.
+      let (tested, e, holds) =
+        fact_found plan (with_test (some (id, variant)) tests) other path n known in
+      let here : id ≡ tested
+          → (pointer ≡ other) × (is_prefix steps path ≡ true) × (is_prefix path steps ≡ true) =
+        λ same.
+          let it = one_path (leads pointer id steps found) (leads other tested path e) same in
+          (it.0, rw it.1 (prefix_refl path), rw it.1 (prefix_refl path)) in
+      rw e (grind_qf only (holds, here))
+
+  mod _ (old_types : List Ty) (count : length old_types ≡ plan.locals) where
+    pub all_kept : (operands : List Operand)
+        → AllKept plan operands
+        → are_kept (promotion plan frame old_types) operands ≡ true
+    all_kept [] _ = refl
+    all_kept (copy _ ∷ rest) kept =
+        rw (all_kept rest kept.1, kept.0.1, count) (grind_qf only kept.0.0)
+    all_kept (constant _ _ ∷ rest) kept = all_kept rest kept.1
+
+    pub one_kept :
+        (x : Local) → IsKept plan (copy x) → is_kept (promotion plan frame old_types) x ≡ true
+    one_kept _ kept = rw (kept.1, count) (grind_qf only kept.0)
+
+    pub root_in_scope : {scope : List Local} {tests : Tests} {id : PartId} (pointer : Local)
+        → IsReachable plan scope tests id
+        → plan.root pointer ≡ some id
+        → (position : ℕ) × (get_elem? scope position ≡ some pointer)
+    root_in_scope {scope} pointer (in_scope id _ listed) found =
+        position_in scope pointer
+          (ap (λ x. any (eqb x) scope) (sym (ready.roots pointer id found).2) ∙ listed)
+    root_in_scope pointer (in_parent id less _ _ _) found =
+        absurd (omega only (less, (ready.roots pointer id found).1))
+
+    pub record Named (scope : List Local) (tests : Tests) (place : Place) (id : PartId)
+        : Type 0 where
+      pub pointer : Local
+      pub steps : Steps
+      pub depth : ℕ
+      pub site : Site plan frame id depth
+      pub found : follow plan (plan.root pointer) steps ≡ some id
+      pub names :
+          Names
+            (promotion plan frame old_types)
+            scope
+            (facts_of plan tests)
+            pointer place steps
+            (tree plan depth id)
+            (whole_type plan frame.context id)
+
+    as_element : (id : PartId)
+        → is_element plan id ≡ true
+        → (plan.parent id < id)
+          × (plan.is_array (plan.parent id) ≡ true)
+          × (plan.variants (plan.parent id) ≡ 1)
+    as_element _ is = grind_qf only is
+
+    sibling_found : (by : Operand) (from id : PartId)
+        → further_on plan by from ≡ some id
+        → (more : ℕ) × (by ≡ constant usize more)
+          × (is_element plan from ≡ true)
+          × (more < 2 ^ 32)
+          × (field plan 0 (plan.index from + more) (plan.parent from) ≡ some id)
+    sibling_found (constant usize more) _ _ found =
+        (more, refl, grind_qf only found, grind_qf only found, grind_qf only found)
+    sibling_found _ _ id found = absurd (none-ne-some id found)
+
+    part_exists : (place : Place) (id : PartId) → part_at plan place ≡ some id → id < plan.size
+    part_exists (deref (copy pointer) _) id found = (ready.roots pointer id found).0
+    part_exists (field_of place variant index) id found =
+        let it = bind_found (part_at plan place) (field plan variant index) found in
+        (is_child ready it.0 variant index id (part_exists place it.0 it.1) it.2).exists
+    part_exists (further place by) id found =
+        let (from, at, moves) = bind_found (part_at plan place) (further_on plan by) found in
+        let (more, _, is, _, has) = sibling_found by from id moves in
+        (is_child ready (plan.parent from) 0 (plan.index from + more) id
+          (omega only ((as_element from is).0, part_exists place from at)) has).exists
+    part_exists _ id found = absurd (none-ne-some id found)
+
+    parent_is_reachable : {scope : List Local} {tests : Tests} {outer variant index id : ℕ}
+        → IsReachable plan scope tests id
+        → IsChild ready outer variant index id
+        → IsReachable plan scope tests outer
+          × (1 < plan.variants outer → tests outer variant ≡ true)
+          × (plan.is_viewed outer ≡ false)
+    parent_is_reachable (in_scope _ late _) child =
+        absurd (omega only (late, child.parent, child.later))
+    parent_is_reachable (in_parent _ _ split_up tested rest) child =
+        rw (← child.parent, ← child.its_variant) (rest, tested, split_up)
+
+    pub root_is_listed : {scope : List Local} {tests : Tests} (pointer id : ℕ)
+        → plan.root pointer ≡ some id
+        → IsReachable plan scope tests id
+        → (position : ℕ) × (get_elem? scope position ≡ some pointer)
+    root_is_listed pointer _ found reachable = root_in_scope pointer reachable found
+
+    -- The place is an element of an array that is named too.
+    abbrev InArray : (scope : List Local) → Tests → Place → PartId → Type 0
+    InArray scope known place id =
+        is_element plan id ≡ true
+        → (array : Place) × Named scope known array (plan.parent id)
+          × ((element : Concrete) (count : ℕ)
+              → whole_type plan frame.context (plan.parent id) ≡ array_of element count
+              → Moves array count (plan.index id) place)
+
+    -- What names a split part's child, given how its place follows from the part's.
+    name_child :
+        {scope : List Local} {known : Tests} {place : Place} {outer : PartId} (inner : Place)
+        (variant index id : ℕ) (it : Named scope known place outer)
+        → field plan variant index outer ≡ some id
+        → plan.is_viewed outer ≡ false
+        → (Names
+              (promotion plan frame old_types)
+              scope
+              (facts_of plan known)
+              it.pointer place it.steps
+              (split (tag_of plan outer) (below plan (it.depth - 1) outer))
+              (whole_type plan frame.context outer)
+            → Names
+                (promotion plan frame old_types)
+                scope
+                (facts_of plan known)
+                it.pointer inner
+                (it.steps ++ [ (variant, index) ])
+                (below plan (it.depth - 1) outer variant index)
+                (whole_type plan frame.context id))
+        → Named scope known inner id
+    name_child {scope} {known} {place} {outer} inner variant index id it has split_up step =
+        let child = is_child ready outer variant index id it.site.exists has in
+        let depth = it.depth - 1 in
+        let deep : it.depth ≡ suc depth = omega only (it.site.exists, it.site.deep) in
+        let Own = Names (promotion plan frame old_types) scope (facts_of plan known) it.pointer in
+        record {
+          pointer = it.pointer;
+          steps = it.steps ++ [ (variant, index) ];
+          depth = depth;
+          site = record {
+            ready = ready;
+            exists = child.exists;
+            deep = omega only (it.site.deep, child.later);
+          };
+          found =
+              follow_on plan _ it.steps (variant, index)
+              ∙ ap (λ o. bind o (field plan variant index)) it.found
+              ∙ has;
+          names =
+              subst
+                (λ o.
+                  Own inner (it.steps ++ [ (variant, index) ]) (or_no_part (tree plan depth) o)
+                    (whole_type plan frame.context id))
+                has
+                (step (
+                  subst (λ part. Own place it.steps part (whole_type plan frame.context outer))
+                    (ap (λ n. tree plan n outer) deep
+                      ∙ is_split plan depth outer (
+                          rw split_up (omega only (field_found plan outer variant index id has).0)))
+                    it.names));
+        }
+
+    named : {scope : List Local} {tests : Tests} (known : Tests) (place : Place) (id : PartId)
+        → part_at plan place ≡ some id
+        → StartsAtRoot plan place
+        → IsReachable plan scope tests id
+        → Fewer tests known
+        → Named scope known place id × InArray scope known place id
+    named _ (deref (copy pointer) ty) id found same reachable _ =
+        let (inside, top, _) = ready.roots pointer id found in
+        let (position, listed) = root_in_scope pointer reachable found in
+        (record {
+          pointer = pointer;
+          steps = [];
+          depth = plan.size;
+          site = record { ready = ready; exists = inside; deep = omega only inside };
+          found = found;
+          names =
+              the_storage ty (storage_of plan frame.context id) position listed (rw found)
+                (ap (concrete frame.context) (same id found) ∙ (typed ready id inside).0);
+        },
+          λ is. absurd (omega only (top, (as_element id is).0)))
+    named {scope} known (field_of place variant index) id found same reachable less =
+        let (outer, at, has) = bind_found (part_at plan place) (field plan variant index) found in
+        let child = is_child ready outer variant index id (part_exists place outer at) has in
+        let (reaches, tested, split_up) = parent_is_reachable reachable child in
+        let it = (named known place outer at same reaches less).0 in
+        let passed : not (is_some (tag_of plan outer))
+              || facts_of plan known it.pointer it.steps variant
+            ≡ true =
+          rw it.found (grind_qf only (tested, less outer variant)) in
+        (name_child (field_of place variant index) variant index id it has split_up
+            λ names. a_field variant index _ names passed child.has_type,
+          λ is.
+            let one : plan.variants outer ≡ 1 =
+              ap plan.variants (sym child.parent) ∙ (as_element id is).2 in
+            let first : variant ≡ 0 =
+              omega only (one, (field_found plan outer variant index id has).0) in
+            (place, subst⁻¹ (Named scope known place) child.parent it,
+              λ element count e.
+                let typed : get_elem? (repeat count element) index
+                    ≡ some (whole_type plan frame.context id) =
+                  rw (sym (ap (whole_type plan frame.context) child.parent) ∙ e, first) at
+                    child.has_type in
+                rw (child.its_index, first)
+                  (at_element index (repeated count element index _ typed).0)))
+    named {scope} known (further place by) id found same reachable less =
+        let (from, at, moves) = bind_found (part_at plan place) (further_on plan by) found in
+        let (more, is_known, is, small, has) = sibling_found by from id moves in
+        let (earlier, listed, one) = as_element from is in
+        let outer = plan.parent from in
+        let index = plan.index from + more in
+        let exists : outer < plan.size = omega only (earlier, part_exists place from at) in
+        let child = is_child ready outer 0 index id exists has in
+        let (above, _, split_up) = parent_is_reachable reachable child in
+        let reaches =
+          in_parent from earlier split_up (λ several. absurd (omega only (several, one))) above in
+        let (array, it, before) = (named known place from at same reaches less).1 is in
+        let (count, (element, is_array)) = (ready.parts outer exists).4 listed in
+        let e = some-injective _ _ (sym (typed ready outer exists).0 ∙ is_array) in
+        let inside =
+          λ (element : Concrete) (count : ℕ)
+              (e : whole_type plan frame.context outer ≡ array_of element count).
+            repeated count element index (whole_type plan frame.context id)
+              (rw e at child.has_type) in
+        let after =
+          λ (element : Concrete) (count : ℕ)
+              (e : whole_type plan frame.context outer ≡ array_of element count).
+            subst⁻¹ (λ a. Moves array count index (further place a)) is_known
+              (moved more (before element count e) small (inside element count e).0) in
+        (name_child (further place by) 0 index id it has split_up λ names.
+            rw (inside element count e).1 (an_element (rw e at names) (after element count e)),
+          λ _. rw (child.parent, child.its_index) (array, it, after))
+    named _ _ id found _ _ _ = absurd (none-ne-some id found)
+
+    pub name_of : {scope : List Local} {tests : Tests} (known : Tests) (place : Place) (id : PartId)
+        → part_at plan place ≡ some id
+        → StartsAtRoot plan place
+        → IsReachable plan scope tests id
+        → Fewer tests known
+        → Named scope known place id
+    name_of known place id found same reachable less =
+        (named known place id found same reachable less).0
+
+    abbrev Inside : Place → PartId → Type 0
+    Inside place id =
+        (start : Place) × (part_at plan start ≡ some id)
+        × StartsAtRoot plan start
+        × Within (promotion plan frame old_types) start place
+        × (plan.stays id ≡ false → start ≡ place)
+
+    index_is_kept : (index : Operand)
+        → is_left plan index ≡ true
+        → are_kept (promotion plan frame old_types) [ index ] ≡ true
+    index_is_kept (constant _ _) _ = refl
+    index_is_kept (copy x) kept = go (plan.root x) refl
+      where
+        go : (found : Option PartId)
+            → plan.root x ≡ found
+            → are_kept (promotion plan frame old_types) [ copy x ] ≡ true
+        go none e = all_kept [ copy x ] ((grind_qf only (rw e at kept), e), tt)
+        go (some _) e = absurd (grind_qf only (rw e at kept))
+
+    inside : (place : Place) (id : PartId)
+        → staying_at plan place ≡ some id
+        → StartsAtRoot plan place
+        → Inside place id
+    inside (deref (copy pointer) ty) _ found same =
+        (deref (copy pointer) ty, found, same, all_of_it, λ _. refl)
+    inside (field_of place variant index) id found same =
+        let (outer, at, has) =
+          bind_found (staying_at plan place) (field_within plan variant index) found in
+        let (start, there, begins, within, is) = inside place outer at same in
+        by_flag (plan.stays outer)
+          (λ moves.
+            let above : part_at plan place ≡ some outer = rw (← is moves) there in
+            (field_of place variant index, rw above (rw moves at has), same, all_of_it, λ _. refl))
+          λ kept.
+            let e : outer ≡ id = some-injective outer id (rw kept at has) in
+            (start, there ∙ ap some e, begins, in_field variant index within,
+              λ moves. absurd (false≢true (sym moves ∙ ap plan.stays (sym e) ∙ kept)))
+    inside (element_of place index) id found same =
+        let (outer, at, has) =
+          bind_found (staying_at plan place) (element_within plan index) found in
+        let (start, there, begins, within, _) = inside place outer at same in
+        let kept : plan.stays outer ≡ true = grind_qf only has in
+        let own : is_left plan index ≡ true = grind_qf only has in
+        let e : outer ≡ id = some-injective outer id (rw (kept, own) at has) in
+        (start, there ∙ ap some e, begins, in_element index within (index_is_kept index own),
+          λ moves. absurd (false≢true (sym moves ∙ ap plan.stays (sym e) ∙ kept)))
+    inside _ id found _ = absurd (none-ne-some id found)
+
+    pub record Staying (scope : List Local) (tests : Tests) (place : Place) : Type 0 where
+      pub pointer : Local
+      pub start : Place
+      pub steps : Steps
+      pub type : Concrete
+      pub names :
+          Names
+            (promotion plan frame old_types)
+            scope
+            (facts_of plan tests)
+            pointer start steps stays type
+      pub within : Within (promotion plan frame old_types) start place
+
+    pub staying_in : {scope : List Local} {tests : Tests} (known : Tests) (place : Place)
+        → IsWithin plan scope tests place
+        → Fewer tests known
+        → Staying scope known place
+    staying_in {scope} known place (id, found, kept, same, reachable) less =
+        let (start, there, begins, within, _) = inside place id found same in
+        let own = name_of known start id there begins reachable less in
+        let deep : own.depth ≡ suc (own.depth - 1) = omega only (own.site.exists, own.site.deep) in
+        let (_, unsplit, apart, _) = (ready.orderly id own.site.exists).0 kept in
+        record {
+          pointer = own.pointer;
+          start = start;
+          steps = own.steps;
+          type = whole_type plan frame.context id;
+          names =
+              subst
+                (λ part.
+                  Names (promotion plan frame old_types) scope (facts_of plan known) own.pointer
+                    start own.steps part (whole_type plan frame.context id))
+                (ap (λ n. tree plan n id) deep
+                  ∙ is_staying plan (own.depth - 1) id (rw apart unsplit) kept)
+                own.names;
+          within = within;
+        }
+
+    pub record Seen (scope : List Local) (tests : Tests) (place : Place) (id : PartId)
+        (target : Local) (code : Body) : Type 0 where
+      pub pointer : Local
+      pub steps : Steps
+      pub exists : id < plan.size
+      pub found : follow plan (plan.root pointer) steps ≡ some id
+      pub sees :
+          Sees
+            (promotion plan frame old_types)
+            scope
+            (facts_of plan tests)
+            pointer place steps
+            (whole_type plan frame.context id)
+            target code
+
+    pub has_type : (id : PartId) (x : Local)
+        → id < plan.size
+        → get_elem? frame.types x ≡ some (plan.type id)
+        → HasType frame x (whole_type plan frame.context id)
+    has_type id _ exists e =
+        ap (λ it. bind it (concrete frame.context)) e ∙ (typed ready id exists).0
+
+    seen_whole_part : {scope : List Local} {tests : Tests} {id : PartId}
+        → IsSeen plan scope tests id
+        → (plan.is_viewed id ≡ true) ⊎ (id ≤ plan.parent id)
+        → (plan.is_viewed id ≡ true) × IsReachable plan scope tests id
+    seen_whole_part (seen_whole _ viewed reachable) _ = (viewed, reachable)
+    seen_whole_part (seen_inside _ inside _ _ _) (inl viewed) =
+        absurd (false≢true (sym inside ∙ viewed))
+    seen_whole_part (seen_inside _ _ less _ _) (inr top) = absurd (omega only (less, top))
+
+    seen_parent : {scope : List Local} {tests : Tests} {id : PartId}
+        → IsSeen plan scope tests id
+        → plan.is_viewed id ≡ false
+        → (1 < plan.variants (plan.parent id) → tests (plan.parent id) (plan.variant id) ≡ true)
+          × IsSeen plan scope tests (plan.parent id)
+    seen_parent (seen_whole _ viewed _) inside = absurd (false≢true (sym inside ∙ viewed))
+    seen_parent (seen_inside _ _ _ tested above) _ = (tested, above)
+
+    last_field : (place : Place) (id : PartId)
+        → part_at plan place ≡ some id
+        → has_only_fields place ≡ true
+        → plan.parent id < id
+        → (outer : Place) × (place ≡ field_of outer (plan.variant id) (plan.index id))
+          × (part_at plan outer ≡ some (plan.parent id))
+          × (field plan (plan.variant id) (plan.index id) (plan.parent id) ≡ some id)
+    last_field (deref (copy pointer) _) id found _ less =
+        absurd (omega only (less, (ready.roots pointer id found).1))
+    last_field (field_of place variant index) id found _ _ =
+        let (outer, at, has) = bind_found (part_at plan place) (field plan variant index) found in
+        let child = is_child ready outer variant index id (part_exists place outer at) has in
+        rw (child.parent, child.its_variant, child.its_index) (place, refl, at, has)
+    last_field (further _ _) _ _ wrong _ = absurd (false≢true wrong)
+    last_field _ id found _ _ = absurd (none-ne-some id found)
+
+    pub seen_at :
+        {scope : List Local} {tests : Tests} {id target : ℕ} {code : Body} (known : Tests)
+        (place : Place)
+        → part_at plan place ≡ some id
+        → StartsAtRoot plan place
+        → has_only_fields place ≡ true
+        → IsSeen plan scope tests id
+        → Fewer tests known
+        → Opens plan frame frame.scratch id target code
+        → Seen scope known place id target code
+    seen_at {scope} known place found same _ seen less (opens_whole id target top) =
+        let (viewed, reachable) = seen_whole_part seen top in
+        let own = name_of known place id found same reachable less in
+        let deep : own.depth ≡ suc (own.depth - 1) = omega only (own.site.exists, own.site.deep) in
+        record {
+          pointer = own.pointer;
+          steps = own.steps;
+          exists = own.site.exists;
+          found = own.found;
+          sees = the_whole (plan.locals + id) target (
+              subst
+                (λ part.
+                  Names (promotion plan frame old_types) scope (facts_of plan known) own.pointer
+                    place own.steps part (whole_type plan frame.context id))
+                (ap (λ n. tree plan n id) deep
+                  ∙ is_whole plan (own.depth - 1) id (rw viewed) (
+                      by_flag (plan.stays id) (λ it. it)
+                        λ kept. absurd (false≢true
+                            (sym ((ready.orderly id own.site.exists).0 kept).2 ∙ viewed))))
+                own.names);
+        }
+    seen_at {scope} known place found same plain seen less
+          (opens_field {first} id value target inside earlier late declared opens) =
+        let (outer, is, at, has) = last_field place id found plain earlier in
+        let (tested, above) = seen_parent seen inside in
+        let parent = plan.parent id in
+        let step : ℕ × ℕ = (plan.variant id, plan.index id) in
+        let it = seen_at known outer at (rw is at same) (rw is at plain) above less opens in
+        let small = (field_found plan parent step.0 step.1 id has).0 in
+        let some_variants : 0 < plan.variants parent = omega only small in
+        let split_up = splits ready parent it.exists some_variants in
+        let child = is_child ready parent step.0 step.1 id it.exists has in
+        let which : (plan.variants parent ≡ 1) ⊎ (1 < plan.variants parent) = omega only small in
+        subst⁻¹
+          (λ p.
+            Seen scope known p id target
+              (append first (assign target (extract (copy value) step.0 step.1) ⨾ skip)))
+          is
+          (record {
+            pointer = it.pointer;
+            steps = it.steps ++ [ step ];
+            exists = child.exists;
+            found =
+                follow_on plan _ it.steps step
+                ∙ ap (λ o. bind o (field plan step.0 step.1)) it.found
+                ∙ has;
+            sees =
+                its_field step.0 step.1 _ value target it.sees late
+                  (has_type parent value it.exists declared) split_up.can_split
+                  (elim which [
+                    | inl one ↦ inl (sym split_up.count ∙ one)
+                    | inr several ↦ inr (
+                        rw (it.found, less parent step.0 (tested several),
+                          is_an_enum ready parent it.exists
+                            (((ready.parts parent it.exists).1 some_variants).has_tag several)))
+                  ])
+                  child.has_type;
+          })

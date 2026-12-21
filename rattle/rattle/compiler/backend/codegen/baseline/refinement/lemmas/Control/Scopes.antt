@@ -1,0 +1,387 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Entering and leaving a scope.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.x64_refinement.specs.Convention use bytes_from
+from Rattle.x64_refinement.specs.Internal.Frame use is_placed, local_ty
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, DescribedIn, HoldsIn, Shared, advances_reflexive, advances_transitive,
+    frame_base, stack_limit, still_holds, still_represents, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    HasResultPart, IsFrame, IsInRoom, IsOwn, IsScope, IsTaken, Scope, local_place, result_part,
+    the_start
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use has_type
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Grows, InFrame, Slots, grows_reflexive
+from RattleLanguage.Bytes use in_range, is_inside
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Value use Value
+from RattleLists.Cases use same_some
+from RattleMemory.Memory use Memory
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) where
+  -- Another scope of the same call.
+  abbrev pub rescoped : (depth bottom : ℕ) → Slots → (pinned : ℕ → Option ℕ) → Scope this
+  rescoped depth bottom blocks pinned = record {
+    places = scope.places;
+    depth = depth;
+    bottom = bottom;
+    blocks = blocks;
+    pinned = pinned;
+    since = scope.since;
+    rooms = scope.rooms;
+    outcome = scope.outcome;
+  }
+
+  -- The scope takes more room, and has nothing in it yet.
+  abbrev pub widened : (depth bottom : ℕ) → Scope this
+  widened depth bottom = rescoped depth bottom scope.blocks scope.pinned
+
+  abbrev pub is_added : (depth bottom address : ℕ) → Bool
+  is_added depth bottom address =
+      leb (frame_base this) (address + depth) && ltb (address + scope.depth) (frame_base this)
+      || leb bottom address && ltb address scope.bottom
+
+  -- The scope takes more room, and keeps the bytes that are there.
+  abbrev pub pinning : (depth bottom : ℕ) (bytes : ℕ → ℕ) → Scope this
+  pinning depth bottom bytes =
+      rescoped depth bottom scope.blocks λ address.
+        cond (is_added depth bottom address) (some (bytes address)) (scope.pinned address)
+
+  -- The scope remembers what the thread shared at some time.
+  abbrev pub watching : Shared → Scope this
+  watching shared = record scope { since = some shared }
+
+  -- The scope keeps the bytes that are in the rooms.
+  abbrev pub holding : (bytes : ℕ → ℕ) → Scope this
+  holding bytes = record scope { rooms = some bytes }
+
+  abbrev marked : Option Shared → Option (ℕ → ℕ) → Scope this
+  marked since rooms = record scope { since = since; rooms = rooms }
+
+  abbrev pub CanWiden : (depth bottom : ℕ) → Type 0
+  CanWiden depth bottom =
+      (scope.depth ≤ depth)
+      × (depth ≤ this.plan.greatest_depth)
+      × (stack_limit this ≤ bottom)
+      × (bottom ≤ scope.bottom)
+      × (bottom % 16 ≡ 0)
+
+  pub local_place-rescoped :
+      (depth bottom : ℕ) (blocks : Slots) (pinned : ℕ → Option ℕ) (local : Local)
+      → local_place (rescoped depth bottom blocks pinned) local ≡ local_place scope local
+  unfolding local_place
+  local_place-rescoped _ _ _ _ _ = refl
+
+  pub local_place-outcome : (outcome : Option Local) (local : Local)
+      → local_place (record scope { outcome = outcome }) local ≡ local_place scope local
+  unfolding local_place
+  local_place-outcome _ _ = refl
+
+  local_place-marked : (since : Option Shared) (rooms : Option (ℕ → ℕ)) (local : Local)
+      → local_place (marked since rooms) local ≡ local_place scope local
+  unfolding local_place
+  local_place-marked _ _ _ = refl
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this}
+    (is_scope : IsScope scope) where
+  pub can_deepen : (depth : ℕ)
+      → scope.depth ≤ depth
+      → depth ≤ this.plan.greatest_depth
+      → CanWiden scope depth scope.bottom
+  can_deepen depth is_deeper has_room = omega only (is_deeper, has_room, is_scope.has_bottom)
+
+  pub can_lower : (bottom : ℕ)
+      → (stack_limit this ≤ bottom) × (bottom ≤ scope.bottom) × (bottom % 16 ≡ 0)
+      → CanWiden scope scope.depth bottom
+  can_lower bottom has_room = omega only (has_room, is_scope.has_depth)
+
+  -- What a scope has taken isn't in the room that it adds.
+  pub taken_is_not_added : (depth bottom : ℕ)
+      → CanWiden scope depth bottom
+      → (start end address : ℕ) → IsTaken scope start end
+      → (start ≤ address) × (address < end)
+      → is_added scope depth bottom address ≡ false
+  taken_is_not_added depth bottom can start end address is_taken is_inside =
+      grind_qf only (can, is_taken, is_inside, is_scope.has_depth, is_scope.has_bottom.1,
+        scope.places.is_ordered)
+
+  pub is_widened :
+      (depth bottom : ℕ) → CanWiden scope depth bottom → IsScope (widened scope depth bottom)
+  is_widened depth bottom can = record {
+    has_depth = omega only (can, is_scope.has_depth);
+    has_bottom = omega only (can, is_scope.has_bottom);
+    has_blocks = λ id part is_block. omega only (can, is_scope.has_blocks id part is_block);
+    has_pinned = λ address n is_pinned.
+        let (is_taken, is_apart) = is_scope.has_pinned address n is_pinned in
+        (omega only (can, is_taken), is_apart);
+    spares_buffers = λ address among.
+        let it = is_scope.spares_buffers address among in
+        record { no_pin = it.no_pin; no_block = it.no_block };
+    has_outcome = is_scope.has_outcome;
+  }
+
+  pub stays_pinned : (depth bottom : ℕ) (bytes : ℕ → ℕ)
+      → CanWiden scope depth bottom
+      → (address n : ℕ) → scope.pinned address ≡ some n
+      → (pinning scope depth bottom bytes).pinned address ≡ some n
+  stays_pinned depth bottom bytes can address n is_pinned = grind_qf only (is_pinned,
+      taken_is_not_added depth bottom can address (address + 1) address
+        (is_scope.has_pinned address n is_pinned).0 (omega only))
+
+  pub is_pinning : (depth bottom : ℕ) (bytes : ℕ → ℕ)
+      → CanWiden scope depth bottom
+      → IsScope (pinning scope depth bottom bytes)
+  is_pinning depth bottom bytes can =
+      let wide = is_widened depth bottom can in
+      record {
+        has_depth = wide.has_depth;
+        has_bottom = wide.has_bottom;
+        has_blocks = wide.has_blocks;
+        has_pinned = λ address n is_pinned.
+            by_test (is_added scope depth bottom address)
+              (λ added.
+                (grind_qf only
+                    (added, is_scope.has_depth, is_scope.has_bottom, scope.places.is_ordered),
+                  λ id part is_block.
+                    by_test (in_range part.addresses address)
+                      (λ inside. absurd (
+                        cc only (added,
+                          taken_is_not_added depth bottom can _ _ address
+                            (is_scope.has_blocks id part is_block) (grind_qf only inside))))
+                      λ outside. outside))
+              λ old. wide.has_pinned address n (grind_qf only (is_pinned, old));
+        spares_buffers = λ address among.
+            let it = is_scope.spares_buffers address among in
+            let is_old : is_added scope depth bottom address ≡ false =
+              grind_qf only (can, among.0, among.1, is_scope.has_bottom) in
+            record {
+              no_pin = λ n is_pinned. it.no_pin n (rw is_old at is_pinned);
+              no_block = it.no_block;
+            };
+        has_outcome = is_scope.has_outcome;
+      }
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) where
+  -- The general rule. MIR may have made or freed a block.
+  pub with_scope : (depth bottom : ℕ) (blocks : Slots) (pinned : ℕ → Option ℕ) (memory : Memory)
+      → IsScope (rescoped scope depth bottom blocks pinned)
+      → Grows this.host.setting shared.memory memory
+      → InFrame (the_start this) (DescribedIn this shared.tables) blocks memory bytes
+      → ((address n : ℕ) → pinned address ≡ some n → bytes address ≡ n)
+      → IsFrame
+          (rescoped scope depth bottom blocks pinned)
+          locals
+          (record shared { memory = memory })
+          bytes
+  with_scope depth bottom blocks pinned memory is_scope grows in_frame has_pinned =
+      let advances : Advances this shared (record shared { memory = memory }) = record {
+        memory = grows;
+        tables = (advances_reflexive {this = this} {shared = shared}).tables;
+      } in
+      record {
+        is_scope = is_scope;
+        in_frame = in_frame;
+        has_tables = frame.has_tables;
+        has_seen = frame.has_seen;
+        has_return_address = frame.has_return_address;
+        saves_rbp = frame.saves_rbp;
+        has_own_table = frame.has_own_table;
+        has_result_address = frame.has_result_address;
+        has_buffers = frame.has_buffers;
+        has_pinned = has_pinned;
+        has_advanced =
+            λ old is_since. advances_transitive (frame.has_advanced old is_since) advances;
+        keeps_rooms = frame.keeps_rooms;
+        has_values = λ local value is_set.
+            let old = frame.has_values local value is_set in
+            record {
+              can_hold = old.can_hold;
+              holds = λ is_there.
+                  rw (local_place-rescoped scope depth bottom blocks pinned local)
+                    (still_holds advances (old.holds is_there));
+              is_extended = λ is_scalar is_there.
+                  still_represents advances _ value (old.is_extended is_scalar is_there);
+              is_out = λ is_out. still_holds advances (old.is_out is_out);
+              is_away = λ lent.
+                  let loan = old.is_away lent in
+                  record {
+                    points = loan.points;
+                    is_above = loan.is_above;
+                    is_callers = loan.is_callers;
+                    holds = still_holds advances loan.holds;
+                  };
+            };
+      }
+
+  pub with_pins : (depth bottom : ℕ)
+      → CanWiden scope depth bottom
+      → IsFrame (pinning scope depth bottom bytes) locals shared bytes
+  with_pins depth bottom can =
+      with_scope depth bottom _ _ shared.memory (is_pinning frame.is_scope depth bottom bytes can)
+        grows_reflexive frame.in_frame
+        λ address n is_pinned.
+          by_test (is_added scope depth bottom address) (λ added. grind_qf only (is_pinned, added))
+            λ old. frame.has_pinned address n (grind_qf only (is_pinned, old))
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (is_scope : IsScope scope) (depth bottom : ℕ) where
+  pub without_pins : (old : ℕ → ℕ)
+      → CanWiden scope depth bottom
+      → IsFrame (pinning scope depth bottom old) locals shared bytes
+      → IsFrame scope locals shared bytes
+  without_pins old can inner =
+      with_scope inner scope.depth scope.bottom scope.blocks scope.pinned shared.memory is_scope
+        grows_reflexive inner.in_frame
+        λ address n is_pinned.
+          inner.has_pinned address n
+            (stays_pinned is_scope depth bottom old can address n is_pinned)
+
+  pub pinned_byte : (old : ℕ → ℕ)
+      → IsFrame (pinning scope depth bottom old) locals shared bytes
+      → (address : ℕ) → is_added scope depth bottom address ≡ true
+      → (bytes address ≡ old address) × IsOwn (pinning scope depth bottom old) address
+  pinned_byte old inner address added =
+      let is_pinned : (pinning scope depth bottom old).pinned address ≡ some (old address) =
+        rw added in
+      (inner.has_pinned address (old address) is_pinned, inr (inr (inl (old address, is_pinned))))
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} where
+  with_marks : (since : Option Shared) (rooms : Option (ℕ → ℕ))
+      → IsFrame scope locals shared bytes
+      → ((old : Shared) → since ≡ some old → Advances this old shared)
+      → (this.lends ≡ true
+          → (old : ℕ → ℕ) → rooms ≡ some old
+          → (address : ℕ) → IsInRoom this scope.places address
+          → bytes address ≡ old address)
+      → IsFrame (marked scope since rooms) locals shared bytes
+  with_marks since rooms frame has_advanced keeps_rooms = record {
+    is_scope = record {
+      has_depth = frame.is_scope.has_depth;
+      has_bottom = frame.is_scope.has_bottom;
+      has_blocks = frame.is_scope.has_blocks;
+      has_pinned = frame.is_scope.has_pinned;
+      spares_buffers = λ address among.
+          let it = frame.is_scope.spares_buffers address among in
+          record { no_pin = it.no_pin; no_block = it.no_block };
+      has_outcome = frame.is_scope.has_outcome;
+    };
+    in_frame = frame.in_frame;
+    has_tables = frame.has_tables;
+    has_seen = frame.has_seen;
+    has_return_address = frame.has_return_address;
+    saves_rbp = frame.saves_rbp;
+    has_own_table = frame.has_own_table;
+    has_result_address = frame.has_result_address;
+    has_buffers = frame.has_buffers;
+    has_pinned = frame.has_pinned;
+    has_advanced = has_advanced;
+    keeps_rooms = keeps_rooms;
+    has_values = λ local value is_set.
+        let old = frame.has_values local value is_set in
+        record {
+          can_hold = old.can_hold;
+          holds = rw (local_place-marked scope since rooms local) old.holds;
+          is_extended = old.is_extended;
+          is_out = old.is_out;
+          is_away = old.is_away;
+        };
+  }
+
+  pub with_outcome : (outcome : Option Local)
+      → IsFrame scope locals shared bytes
+      → ((local : Local)
+          → outcome ≡ some local
+          → (is_placed this.plan local ≡ true)
+            × ((value : Value)
+                → has_type (the_context this) value (local_ty this.plan local) ≡ true
+                → value_size (the_declarations this) value ≤ (result_part this).size)
+            × HasResultPart this)
+      → ((local : Local) (value : Value)
+          → locals local ≡ some value
+          → outcome ≡ some local
+          → HoldsIn this shared value (bytes_from (result_part this).start bytes))
+      → IsFrame (record scope { outcome = outcome }) locals shared bytes
+  with_outcome outcome frame has_outcome are_out = record {
+    is_scope = record {
+      has_depth = frame.is_scope.has_depth;
+      has_bottom = frame.is_scope.has_bottom;
+      has_blocks = frame.is_scope.has_blocks;
+      has_pinned = frame.is_scope.has_pinned;
+      spares_buffers = λ address among.
+          let it = frame.is_scope.spares_buffers address among in
+          record { no_pin = it.no_pin; no_block = it.no_block };
+      has_outcome = has_outcome;
+    };
+    in_frame = frame.in_frame;
+    has_tables = frame.has_tables;
+    has_seen = frame.has_seen;
+    has_return_address = frame.has_return_address;
+    saves_rbp = frame.saves_rbp;
+    has_own_table = frame.has_own_table;
+    has_result_address = frame.has_result_address;
+    has_buffers = frame.has_buffers;
+    has_pinned = frame.has_pinned;
+    has_advanced = frame.has_advanced;
+    keeps_rooms = frame.keeps_rooms;
+    has_values = λ local value is_set.
+        let old = frame.has_values local value is_set in
+        record {
+          can_hold = old.can_hold;
+          holds = rw (local_place-outcome scope outcome local) old.holds;
+          is_extended = old.is_extended;
+          is_out = are_out local value is_set;
+          is_away = old.is_away;
+        };
+  }
+
+  pub with_watch :
+      IsFrame scope locals shared bytes → IsFrame (watching scope shared) locals shared bytes
+  with_watch frame =
+      with_marks (some shared) scope.rooms frame
+        (λ old is_since.
+          subst (λ it. Advances this it shared) (same_some is_since) advances_reflexive)
+        frame.keeps_rooms
+
+  pub with_hold :
+      IsFrame scope locals shared bytes → IsFrame (holding scope bytes) locals shared bytes
+  with_hold frame =
+      with_marks scope.since (some bytes) frame frame.has_advanced λ _ old is_held address _.
+        subst (λ (it : ℕ → ℕ). bytes address ≡ it address) (same_some is_held) refl
+
+pub without_watch :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {earlier locals : Locals}
+    {old shared : Shared} {old_bytes bytes : ℕ → ℕ}
+    → IsFrame scope earlier old old_bytes
+    → IsFrame (watching scope old) locals shared bytes
+    → IsFrame scope locals shared bytes × Advances this old shared
+without_watch {scope} {old} before inner =
+    let advances = inner.has_advanced old refl in
+    (with_marks scope.since scope.rooms inner
+        (λ older is_since. advances_transitive (before.has_advanced older is_since) advances)
+        inner.keeps_rooms,
+      advances)
+
+pub without_hold :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {earlier locals : Locals}
+    {old shared : Shared} {old_bytes bytes : ℕ → ℕ}
+    → IsFrame scope earlier old old_bytes
+    → IsFrame (holding scope old_bytes) locals shared bytes
+    → IsFrame scope locals shared bytes
+without_hold {scope} {old_bytes} before inner =
+    with_marks scope.since scope.rooms inner inner.has_advanced
+      λ lends older is_held address inside.
+        inner.keeps_rooms lends old_bytes refl address inside
+        ∙ before.keeps_rooms lends older is_held address inside

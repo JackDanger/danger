@@ -1,0 +1,604 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Readers of registers.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{Size}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{DecodeM, PrefixField, eqPrefixField}
+use X86.Decode.DecodeM.PrefixField.{aaa, lock, nd, v4, vvvv, x4}
+use X86.Decode.Decoder.{Head-setFields}
+use X86.Decode.Field as DecField
+use X86.Decode.GeneralField as DecGeneralField
+use X86.Decode.Head.{Dialect, Dialect-is64Bit, Head}
+use X86.Decode.SimdField as DecSimdField
+use X86.Decode.SystemField as DecSystemField
+use X86.Encode.Field as EncField
+use X86.Encode.Form
+use X86.Encode.Form.{Form}
+use X86.Encode.GeneralField as EncGeneralField
+use X86.Encode.Operands.{
+  Need, Operands, RegField, RegField-fits, RegField-number, RmField, RmField-base,
+  RmField-baseNumber, RmField-indexNumber, RmField-isMemory, RmField-isRegister, RmField-register,
+  RmField-vectorIndex, merge as Operands-merge,
+}
+use X86.Encode.Prefixes.{bit3, bit4, byteIf, flag, headValid}
+use X86.Encode.SimdField as EncSimdField
+use X86.Encode.SystemField as EncSystemField
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqNat, false, id, modNat, mulNat, refl, some, subNat, true,
+  !◌, ~~~◌, ◌!=◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌∈◌, ◌∷◌, ◌≡◌,
+}
+use X86.Proofs.Basics.{beq_self, by_cases, by_option, or_true}
+use X86.Proofs.Encode.Address.{gpr_lt, ofNumber_number, run, zext_self}
+use X86.Proofs.Encode.Feed.{bits, field_byte, none_ne, some_inj}
+use X86.Proofs.Encode.PutsRule.{Ctx-facts, Puts-of, Puts-then, afterModrm, rules, sides}
+use X86.Proofs.Encode.Reads.{
+  Ctx, Ctx-bytes, Ctx-h, Ctx-state, Ctx-stateWith, Phase, Pos, Pos-sawModrm, Pos-sawRm, Pos-use,
+  Pos-uses, Puts, Puts-impossible, Puts-map, Puts-to, Reads, Reads-bind, Reads-consume,
+  Reads-dialect, Reads-head, Reads-long, Reads-map, Reads-modrm, Reads-no, Reads-pure,
+  Reads-require, Reads-skip, Reads-to, Reads-yes, filter_congr,
+}
+use X86.Proofs.Encode.Slots.{Only, RmField-bare, Slot, Slots, eqSlot, inRmSlots, regSlots}
+use X86.State.Regs.{Gpr, Gpr-number, KReg, MReg, Seg, VReg, eqGpr}
+use X86.State.Tiles.{TReg}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{Guard, SourceCond}
+use X86.Syntax.Operand.{Cond, ControlReg, Encoding, GprMem, LoadableSeg, Reg, RegImm, eqEncoding}
+use std.Path.{ap, subst, ◌∙◌}
+
+fields : Unit {0}
+unfolding Ctx-stateWith Form.head Form.upper bit3 bit4 Pos-sawModrm Pos-sawRm Pos-use
+    RegField-number RegField-fits RmField-register RmField-isRegister RmField-isMemory RmField-base
+    RmField-baseNumber RmField-indexNumber RmField-vectorIndex RmField-bare EncField.gpr
+fields = tt
+
+has_mem : {g : PrefixField} {l : List PrefixField} → g ∈ l → List.contains l g ≡ true
+has_mem {g} ◌∈◌.head = rw (beq_self g)
+has_mem (◌∈◌.tail m) = rw (has_mem m) (or_true _)
+
+no_x4 : (h : Head) → h.x4 ≡ 0 → List.contains (Head-setFields h) x4 ≡ false
+unfolding Head-setFields
+no_x4 h e = simp e grind_qf
+
+pub rm_low : {f : Form} (c : Ctx f) (r : RegField)
+    → Form.rm f ≡ RmField.reg r
+    → Bits.field c.m 0 3 ≡ RegField-number r % 8
+unfolding RmField-isMemory RmField-register
+rm_low c r e = rw e at (c.notMem (rw e)).1.0
+
+abbrev Fits : {f : Form} → Ctx f → RegField → Type 0
+Fits c r = RegField-fits c.d (Ctx-h c) r ≡ true
+
+short_vvvv :
+    (d : Dialect) (h : Head) → headValid d h ≡ true → Dialect-is64Bit d ≡ false → h.vvvv + h.v4 < 8
+unfolding headValid
+short_vvvv d h = grind_qf
+
+ofNat_toNat : {n : Nat} (v : Bits n) → Bits.ofNat n (Bits.toNat v) ≡ v
+unfolding bits
+ofNat_toNat {n} v = zext_self n v
+
+module _ {f : Form} {c : Ctx f} where
+  -- No address follows.
+  at_address : {α : Type 0} {m : DecodeM α} {a : α} {p : Pos} (q : Pos)
+      → run m (Ctx-state c p) (Ctx-bytes c p) ≡ (
+          some ((a,
+              record (Ctx-state c (Pos-use (record q { phase = Phase.modrm }) x4)) {
+                address = c.found;
+              }),
+            q.imm))
+      → Reads c m p a (Pos-sawRm q)
+  unfolding Ctx-stateWith Ctx-bytes Pos-sawRm Pos-use Pos-uses byteIf
+  at_address {a} q e = record {
+    out =
+        e
+        ∙ ap (λ u. some ((a, record (Ctx-state c (Pos-sawRm q)) { unused = u }), q.imm))
+            (filter_congr _ (λ g. ! Pos-uses (Pos-sawRm q) g) _ λ g _. grind_qf);
+  }
+
+  pub reads_rmByte : (p : Pos) (r : RegField)
+      → Form.rm f ≡ RmField.reg r
+      → RegField-number r < 32
+      → Reads c DecodeM.modrm p c.m (Pos-sawRm p)
+  unfolding fields Ctx-bytes byteIf
+  reads_rmByte p r e lt = go p.phase
+    where
+      clear : ¬ (x4 ∈ Head-setFields (Ctx-h c))
+      clear m = cc (has_mem m, no_x4 (Ctx-h c) (rw e grind_qf))
+
+      go : (x : Phase) → Reads c DecodeM.modrm (record p { phase = x }) c.m (Pos-sawRm p)
+      go Phase.address = Reads-modrm (rw e)
+      go x =
+          let n = (c.notMem (rw e)).1.1 in
+          at_address p (
+            (Reads-skip x4 (Reads-modrm {c = c} {p = record p { phase = x }} (rw e)) clear).out
+            ∙ simp (n.0, n.1))
+
+  reads_reg : {p : Pos} (r : RegField)
+      → Form.reg f ≡ r
+      → RegField-number r < 32
+      → RmField-bare (Form.rm f) ≡ false
+      → Reads c DecField.regNumber p (RegField-number r) (Pos-sawModrm p)
+  unfolding DecField.regNumber Ctx-stateWith Form.head Form.upper bit3 bit4
+  reads_reg r e lt b =
+      Reads-bind _ (Reads-modrm b) (Reads-to (Reads-map _ Reads-head) (rw (c.digit, e) omega))
+
+  reads_rm : {p : Pos} (r : RegField)
+      → Form.rm f ≡ RmField.reg r
+      → RegField-number r < 32
+      → Reads c DecField.rmNumber p (RmField-baseNumber (RmField.reg r)) (Pos-sawRm p)
+  unfolding DecField.rmNumber fields
+  reads_rm {p} r e lt =
+      Reads-bind _ (reads_rmByte p r e lt)
+        (Reads-to (Reads-map _ Reads-head) (rw (rm_low c r e, e) grind_qf))
+
+  pub reads_isReg : {p : Pos} (r : RegField)
+      → Form.rm f ≡ RmField.reg r
+      → RegField-number r < 32
+      → Reads c DecodeM.isRegister p true (Pos-sawRm p)
+  unfolding DecodeM.isRegister RmField-isMemory
+  reads_isReg {p} r e lt = Reads-to (Reads-map _ (reads_rmByte p r e lt)) (rw (c.notMem (rw e)).0)
+
+  reads_only : {p q : Pos} {m : DecodeM Nat} {n : Nat} (r : RegField)
+      → Form.rm f ≡ RmField.reg r
+      → RegField-number r < 32
+      → Reads c m (Pos-sawRm p) n q
+      → Reads c (DecField.registerOnly m) p n q
+  unfolding DecField.registerOnly
+  reads_only r e lt x = Reads-bind _ (reads_isReg r e lt) (Reads-bind _ (Reads-require refl) x)
+
+  reads_vvvv : {p : Pos} (r : RegField)
+      → Form.vvvv f ≡ r
+      → RegField-number r < 32
+      → Reads c DecField.vvvvNumber p (RegField-number r) (Pos-use (Pos-use p vvvv) v4)
+  unfolding DecField.vvvvNumber DecField.reachable Ctx-stateWith Form.head bit4
+  reads_vvvv r e lt = Reads-bind _ (Reads-consume vvvv) (
+      Reads-bind _ (Reads-consume v4) (
+        Reads-bind _ Reads-head (
+          Reads-bind _ Reads-head
+            (Reads-to (Reads-map _ Reads-long) (grind_qf (short_vvvv _ _ (Ctx-facts c).head))))))
+
+  reads_gpr : {p q : Pos} {m : DecodeM Nat} (r : Gpr)
+      → Fits c (EncField.gpr r)
+      → Reads c m p (Gpr-number r) q
+      → Reads c (DecField.gpr m) p r q
+  unfolding DecField.gpr EncField.gpr RegField-fits
+  reads_gpr r k x = Reads-bind _ x (
+      Reads-bind _ Reads-dialect
+        (Reads-bind _ (Reads-require k) (Reads-to Reads-pure (ofNumber_number r))))
+
+  reads_register : {p q : Pos} {m : DecodeM Nat} (sz : Size) (r : Reg sz)
+      → Fits c (EncField.register r)
+      → Reads c m p (RegField-number (EncField.register r)) q
+      → Reads c (DecField.register sz m) p r q
+  unfolding DecField.register EncField.register EncField.highNumber EncField.gpr RegField-fits
+      RegField-number Ctx-stateWith
+  reads_register Size.b8 (Reg.high r) k x =
+      Reads-bind _ x (Reads-to (Reads-map _ Reads-head) grind_qf)
+  reads_register Size.b8 (Reg.low r) k x =
+      Reads-bind _ x (Reads-to (Reads-map _ Reads-head) (grind_qf (ofNumber_number r)))
+  reads_register _ (Reg.low r) k x = Reads-map _ (reads_gpr r k x)
+
+  pub reads_unless :
+      {p : Pos} (d : Choice) {b : Bool} → b ≡ true → Reads c (DecodeM.mayRejectUnless d b) p tt p
+  unfolding DecodeM.mayRejectUnless
+  reads_unless d e = Reads-yes _ e Reads-pure
+
+  reads_below : {p q : Pos} {m : DecodeM Nat} (v : Bits 3)
+      → Reads c m p (Bits.toNat v) q
+      → Reads c (DecField.belowEight m) p v q
+  unfolding DecField.belowEight DecodeM.amd
+  reads_below v x =
+      let e : Bits.toNat v <ᵇ 8 ≡ true = grind_qf (BitVec.toNat_lt v) in
+      Reads-bind _ x (
+        Reads-bind _ Reads-head (
+          Reads-bind _ (Reads-map _ Reads-dialect) (
+            Reads-bind _ (Reads-require (rw e))
+              (Reads-bind _ (reads_unless _ e) (Reads-to Reads-pure (ofNat_toNat v))))))
+
+pub form_reg : (f : Form) (r : RegField) → f.operands.reg ≡ some r → Form.reg f ≡ r
+unfolding Form.reg
+form_reg f r e = simp e
+
+pub form_rm : (f : Form) (r : RmField) → f.operands.rm ≡ some r → Form.rm f ≡ r
+unfolding Form.rm
+form_rm f r e = simp e
+
+form_vvvv : (f : Form) (r : RegField) → f.operands.vvvv ≡ some r → Form.vvvv f ≡ r
+unfolding Form.vvvv
+form_vvvv f r e = simp e
+
+register_lt : {sz : Size} (r : Reg sz)
+    → let x = EncField.register r in
+      (RegField-number x < 32) × (RmField-baseNumber (RmField.reg x) ≡ RegField-number x)
+unfolding fields EncField.register EncField.highNumber
+register_lt (Reg.high r) = grind_qf
+register_lt (Reg.low r) = grind_qf (gpr_lt r)
+
+lt8 : (v : Bits 3) → Bits.toNat v < 32
+lt8 v = omega (BitVec.toNat_lt v)
+
+slice_is : (m : Bits 8) (lo : Nat) (v : Bits 3)
+    → Bits.field m lo 3 ≡ Bits.toNat v % 8
+    → Bits.slice m lo 3 ≡ v
+unfolding Bits.field
+slice_is m lo v e = BitVec.ext _ _ (omega (BitVec.toNat_lt v))
+
+module _ {α : Type 0} {m : DecodeM α} {a : α} where
+  in_reg : (r : RegField)
+      → ((f : Form) (c : Ctx f) (p : Pos)
+          → Form.reg f ≡ r
+          → RmField-bare (Form.rm f) ≡ false
+          → Reads c m p a (Pos-sawModrm p))
+      → Puts regSlots m a (EncField.inReg r)
+  unfolding sides EncField.inReg
+  in_reg r h =
+      Puts-of afterModrm [] search refl
+        λ f c p x. h f c p (form_reg f r λ i. (x.same i).reg) (x.modrm refl)
+
+  in_rm : (r : RegField)
+      → ((f : Form) (c : Ctx f) (p : Pos) → Form.rm f ≡ RmField.reg r → Reads c m p a (Pos-sawRm p))
+      → Puts inRmSlots m a (EncField.inRm r)
+  unfolding sides EncField.inRm Pos-sawRm
+  in_rm r h =
+      Puts-of (λ _. Phase.address) [] search refl
+        λ f c p x. h f c p (form_rm f _ λ i. (x.same i).rm)
+
+  in_vvvv : (r : RegField)
+      → ((f : Form) (c : Ctx f) (p : Pos)
+          → Form.vvvv f ≡ r
+          → Reads c m p a (Pos-use (Pos-use p vvvv) v4))
+      → Puts [ Slot.vvvv ] m a (EncField.inVvvv r)
+  unfolding sides EncField.inVvvv Pos-use
+  in_vvvv r h =
+      Puts-of id [ v4, vvvv ] search refl λ f c p x. h f c p (form_vvvv f r λ i. (x.same i).vvvv)
+
+  in_opcode : (r : RegField)
+      → RegField-number r < 32
+      → ((f : Form) (c : Ctx f) (p : Pos)
+          → Fits c r
+          → Reads c DecField.opcodeNumber p (RegField-number r) p
+          → Reads c m p a p)
+      → Puts [ Slot.rm, Slot.low, Slot.low8 ] m a (EncField.inOpcode r)
+  unfolding sides EncField.inOpcode DecField.opcodeNumber Ctx-stateWith Form.head Form.opcodeKey
+      Form.upper bit3 bit4 RmField-register RmField-baseNumber
+  in_opcode r lt h =
+      Puts-of id [] (record { formed = refl; within = refl; marked = grind_qf }) refl
+        λ f c p x.
+          let e = form_rm f (RmField.inOpcode r) λ i. (x.same i).rm in
+          let low : f.operands.low ≡ RegField-number r % 8 = λ i. (x.same i).low in
+          h f c p (subst (λ y. Fits c (RmField-register y)) e (Ctx-facts c).rm) (
+            Reads-bind _ Reads-head
+              (Reads-to (Reads-map _ Reads-head) (rw (field_byte, e) (omega x.low))))
+
+  never : {T : Slots} {o : Operands} → Only T o → Need.impossible ∈ o.needs → Puts T m a o
+  unfolding Form.grants
+  never l k = record { only = l; finds = λ f c p r x. absurd (cc (x.needs _ k)) }
+
+pub Puts-skipOperand_register : Puts inRmSlots DecodeM.skipOperand tt EncField.anyRegister
+unfolding DecodeM.skipOperand DecodeM.regOrMem EncField.anyRegister EncField.inRm RegField-number
+Puts-skipOperand_register = in_rm _ λ f c p e. Reads-bind _ (reads_isReg _ e omega) Reads-pure
+
+pub Puts-reg :
+    {sz : Size} {r : Reg sz} → Puts regSlots (DecField.reg {sz = sz}) r (EncField.reg {sz = sz} r)
+unfolding DecField.reg EncField.reg
+Puts-reg {sz} {r} = in_reg _ λ f c p e b.
+    reads_register sz r (subst (Fits c) e (Ctx-facts c).reg) (reads_reg _ e (register_lt r).0 b)
+
+pub Puts-regGpr : {r : Gpr} → Puts regSlots DecField.regGpr r (EncField.regGpr r)
+unfolding fields DecField.regGpr EncField.regGpr
+Puts-regGpr {r} =
+    in_reg _
+      λ f c p e b. reads_gpr r (subst (Fits c) e (Ctx-facts c).reg) (reads_reg _ e (gpr_lt r) b)
+
+pub Puts-rmGpr : {r : Gpr} → Puts inRmSlots DecField.rmGpr r (EncField.rmGpr r)
+unfolding fields DecField.rmGpr EncField.rmGpr
+Puts-rmGpr {r} = in_rm _ λ f c p e.
+    reads_gpr r (subst (λ y. Fits c (RmField-register y)) e (Ctx-facts c).rm)
+      (reads_rm _ e (gpr_lt r))
+
+pub Puts-onlyGpr : {r : Gpr}
+    → Puts inRmSlots (DecField.gpr (DecField.registerOnly DecField.rmNumber)) r (EncField.rmGpr r)
+unfolding fields EncField.rmGpr
+Puts-onlyGpr {r} = in_rm _ λ f c p e.
+    reads_gpr r (subst (λ y. Fits c (RmField-register y)) e (Ctx-facts c).rm)
+      (reads_only _ e (gpr_lt r) (reads_rm _ e (gpr_lt r)))
+
+pub Puts-opcodeGpr :
+    {r : Gpr} → Puts [ Slot.rm, Slot.low, Slot.low8 ] DecField.opcodeGpr r (EncField.opcodeGpr r)
+unfolding fields DecField.opcodeGpr EncField.opcodeGpr
+Puts-opcodeGpr {r} = in_opcode _ (gpr_lt r) λ f c p. reads_gpr r
+
+pub Puts-vvvvGpr : {r : Gpr} → Puts [ Slot.vvvv ] DecField.vvvvGpr r (EncField.vvvvGpr r)
+unfolding fields DecField.vvvvGpr EncField.vvvvGpr
+Puts-vvvvGpr {r} =
+    in_vvvv _
+      λ f c p e. reads_gpr r (subst (Fits c) e (Ctx-facts c).vvvv) (reads_vvvv _ e (gpr_lt r))
+
+pub Puts-rmReg : {sz : Size} {r : Reg sz}
+    → Puts inRmSlots (DecField.rmReg {sz = sz}) r (EncField.rmReg {sz = sz} r)
+unfolding Pos-sawRm RmField-register DecField.rmReg EncField.rmReg
+Puts-rmReg {sz} {r} =
+    let (lt, same) = register_lt r in
+    in_rm _ λ f c p e.
+      reads_register sz r (subst (λ y. Fits c (RmField-register y)) e (Ctx-facts c).rm)
+        (reads_only _ e lt (Reads-to (reads_rm _ e lt) same))
+
+pub Puts-opcodeReg : {sz : Size} {r : Reg sz}
+    → Puts
+        [ Slot.rm, Slot.low, Slot.low8 ]
+        (DecField.opcodeReg {sz = sz})
+        r
+        (EncField.opcodeReg {sz = sz} r)
+unfolding DecField.opcodeReg EncField.opcodeReg
+Puts-opcodeReg {sz} {r} = in_opcode _ (register_lt r).0 λ f c p. reads_register sz r
+
+pub Puts-vectorGpr : {r : GprMem} → Puts inRmSlots DecField.vectorGpr r (EncField.vectorGpr r)
+unfolding sides fields DecField.vectorGpr EncField.vectorGpr EncField.rmGpr EncField.inRm
+    DecodeM.amd Form.grants Form.meets Gpr-number
+Puts-vectorGpr {r = GprMem.reg r} = Puts-then _ Puts-onlyGpr λ f c q x.
+    let e = form_rm f _ λ i. (x.same i).rm in
+    Reads-bind _ Reads-head (Reads-to (Reads-map _ (Reads-map _ Reads-dialect)) (rw e grind_qf))
+Puts-vectorGpr {r = GprMem.mem _} = Puts-impossible refl
+Puts-vectorGpr {r = GprMem.anyRsp} =
+    Puts-of (λ _. Phase.address) [] search refl
+      λ f c p x.
+        let e = form_rm f _ λ i. (x.same i).rm in
+        let lt : 20 < 32 = omega in
+        let evex : f.variant.encoding == Encoding.evex ≡ true =
+          subst (λ y. Fits c (RmField-register y)) e (Ctx-facts c).rm in
+        Reads-bind _ (reads_gpr Gpr.rsp refl (reads_only _ e lt (reads_rm _ e lt))) (
+          Reads-bind _ Reads-head
+            (Reads-to (Reads-map _ (Reads-map _ Reads-dialect)) (rw (evex, e, x.needs _ ◌∈◌.head))))
+
+pub Puts-vecReg : {v : VReg} → Puts regSlots DecField.vecReg v (EncField.vecReg v)
+unfolding fields DecField.vecReg DecField.vec EncField.vecReg
+Puts-vecReg {v} =
+    let lt = BitVec.toNat_lt v in
+    in_reg _ λ f c p e b.
+      Reads-to (Reads-map _ (Reads-bind _ (reads_reg _ e lt b) (Reads-map _ Reads-head)))
+        (ap (Bits.ofNat 5) (grind_qf (subst (Fits c) e (Ctx-facts c).reg)) ∙ ofNat_toNat v)
+
+pub Puts-vvvvVec : {v : VReg} → Puts [ Slot.vvvv ] DecField.vvvvVec v (EncField.vvvvVec v)
+unfolding RegField-number DecField.vvvvVec DecField.vec EncField.vvvvVec
+Puts-vvvvVec {v} =
+    in_vvvv _ λ f c p e. Reads-to (Reads-map _ (reads_vvvv _ e (BitVec.toNat_lt v))) (ofNat_toNat v)
+
+pub Puts-vecRm : {v : VReg} → Puts inRmSlots DecField.vecRm v (EncField.vecRm v)
+unfolding fields DecField.vecRm DecField.vec EncField.vecRm
+Puts-vecRm {v} =
+    let lt = BitVec.toNat_lt v in
+    in_rm _ λ f c p e.
+      Reads-to
+        (Reads-map _ (reads_only _ e lt (Reads-bind _ Reads-head (Reads-map _ (reads_rm _ e lt)))))
+        (ap (Bits.ofNat 5)
+            (rw e (grind_qf (subst (λ y. Fits c (RmField-register y)) e (Ctx-facts c).rm)))
+          ∙ ofNat_toNat v)
+
+pub Puts-regBits : {v : Bits 3}
+    → Puts regSlots (DecField.threeBits 3) v (EncField.inReg (RegField.plain (Bits.toNat v)))
+unfolding RegField-number DecField.threeBits
+Puts-regBits {v} =
+    in_reg _
+      λ f c p e b. Reads-to (Reads-map _ (Reads-modrm b)) (slice_is c.m 3 v (rw e at c.digit))
+
+pub Puts-rmBits : {v : Bits 3}
+    → Puts inRmSlots (DecField.threeBits 0) v (EncField.inRm (RegField.plain (Bits.toNat v)))
+unfolding RegField-number DecField.threeBits
+Puts-rmBits {v} =
+    in_rm _ λ f c p e.
+      Reads-to (Reads-map _ (reads_rmByte p _ e (lt8 v))) (slice_is c.m 0 v (rm_low c _ e))
+
+pub Puts-mmxRm : {v : MReg} → Puts inRmSlots DecField.mmxRm v (EncField.mmxRm v)
+unfolding RegField-number Pos-sawRm DecField.mmxRm DecField.threeBits EncField.mmxRm
+Puts-mmxRm {v} =
+    let lt = lt8 v.number in
+    in_rm _ λ f c p e. Reads-bind _ (reads_isReg _ e lt) (
+      Reads-bind _ (Reads-require refl) (
+        Reads-map _ (
+          Reads-to (Reads-map _ (reads_rmByte _ _ e lt)) (slice_is c.m 0 v.number (rm_low c _ e)))))
+
+pub Puts-maskOrTileReg : {v : Bits 3}
+    → Puts regSlots DecField.maskOrTileReg v (EncField.inReg (RegField.plain (Bits.toNat v)))
+unfolding RegField-number DecField.maskOrTileReg
+Puts-maskOrTileReg {v} =
+    let lt = BitVec.toNat_lt v in
+    in_reg _ λ f c p e b. Reads-bind _ (reads_reg _ e (lt8 v) b) (
+      Reads-bind _ Reads-dialect (
+        Reads-bind _ (reads_below v (Reads-to Reads-pure grind_qf))
+          (Reads-bind _ (reads_unless _ grind_qf) Reads-pure)))
+
+pub Puts-vvvvBits : {v : Bits 3}
+    → Puts
+        [ Slot.vvvv ]
+        (DecField.belowEight DecField.vvvvNumber)
+        v
+        (EncField.inVvvv (RegField.plain (Bits.toNat v)))
+unfolding RegField-number
+Puts-vvvvBits {v} = in_vvvv _ λ f c p e. reads_below v (reads_vvvv _ e (lt8 v))
+
+pub Puts-maskRm : {v : KReg} → Puts inRmSlots DecField.maskRm v (EncField.maskRm v)
+unfolding RegField-number Pos-sawRm DecField.maskRm EncField.maskRm
+Puts-maskRm {v} =
+    let lt = lt8 v.number in
+    in_rm _ λ f c p e. Reads-map _ (
+      reads_below v.number (
+        reads_only _ e lt (
+          Reads-to (Reads-map _ (reads_rmByte _ _ e lt))
+            (omega (rm_low c _ e, BitVec.toNat_lt v.number)))))
+
+pub Puts-maskPair : {v : Bits 2} → Puts regSlots DecSimdField.maskPair v (EncSimdField.maskPair v)
+unfolding bits DecSimdField.maskPair DecField.maskReg EncSimdField.maskPair
+Puts-maskPair {v} =
+    let lt = BitVec.toNat_lt v in
+    let e : 2 * Bits.toNat v % 8 ≡ 2 * Bits.toNat v = omega in
+    subst (λ n. Puts regSlots DecSimdField.maskPair v (EncField.inReg (RegField.plain n))) e
+      (Puts-to (Puts-map _ (Puts-map _ (Puts-maskOrTileReg {v = Bits.ofNat 3 (2 * Bits.toNat v)})))
+        (BitVec.ext _ _ omega))
+
+pub Puts-tileRm : {v : TReg} → Puts inRmSlots DecSimdField.tileRm v (EncSimdField.tileRm v)
+unfolding fields DecSimdField.tileRm EncSimdField.tileRm
+Puts-tileRm {v} =
+    let lt = lt8 v.number in
+    in_rm _ λ f c p e. Reads-map _ (reads_below v.number (reads_only _ e lt (reads_rm _ e lt)))
+
+pub Puts-evexTileRm :
+    {v : TReg} → Puts inRmSlots DecSimdField.evexTileRm v (EncSimdField.evexTileRm v)
+unfolding fields DecSimdField.evexTileRm EncSimdField.evexTileRm EncSimdField.tileRm
+Puts-evexTileRm {v} =
+    let lt = lt8 v.number in
+    in_rm _ λ f c p e.
+      Reads-bind _
+        (reads_below v.number (
+          reads_only _ e lt
+            (Reads-to (Reads-map _ (reads_rm _ e lt)) (omega (BitVec.toNat_lt v.number)))))
+        (Reads-bind _ Reads-head (Reads-bind _ (reads_unless _ (rw e)) Reads-pure))
+
+pub Puts-rowInReg :
+    {v : RegImm Size.b32} → Puts [ Slot.vvvv ] DecSimdField.rowInReg v (EncSimdField.rowInReg v)
+unfolding rules sides fields Operands-merge DecSimdField.rowInReg EncSimdField.rowInReg
+    EncField.vvvvGpr EncField.inVvvv EncField.require EncField.impossible
+Puts-rowInReg {v = RegImm.imm _} = Puts-impossible refl
+Puts-rowInReg {v = RegImm.reg (Reg.low r)} =
+    by_cases (Gpr-number r <ᵇ 16)
+      (λ k. rw k (
+        Puts-then _ (Puts-vvvvGpr {r = r}) λ f c q x. Reads-bind _ Reads-head (
+          Reads-bind _ (reads_unless _ (rw (form_vvvv f _ λ i. (x.same i).vvvv) grind_qf))
+            Reads-pure)))
+      λ k. rw k (never search ◌∈◌.head)
+
+pub Puts-registerPair : {a b : Gpr}
+    → Puts
+        (Slot.nd ∷ Slot.vvvv ∷ inRmSlots)
+        DecGeneralField.registerPair
+        (a, b)
+        (EncGeneralField.registerPair a b)
+unfolding rules sides fields Operands-merge DecGeneralField.registerPair
+    EncGeneralField.registerPair DecField.vvvvGpr DecField.rmGpr EncField.vvvvGpr EncField.rmGpr
+    EncField.inVvvv EncField.inRm EncField.require EncField.impossible
+Puts-registerPair {a} {b} =
+    by_cases (a != Gpr.rsp && b != Gpr.rsp)
+      (λ k. rw k (
+        Puts-of (λ _. Phase.address) [ v4, vvvv, nd ] search refl
+          λ f c p x.
+            let v = form_vvvv f _ λ i. (x.same i).vvvv in
+            let e = form_rm f _ λ i. (x.same i).rm in
+            let on : f.operands.nd ≡ true = λ i. (x.same i).nd in
+            Reads-bind _ (Reads-consume nd) (
+              Reads-bind _
+                (reads_gpr a (subst (Fits c) v (Ctx-facts c).vvvv) (reads_vvvv _ v (gpr_lt a)))
+                (Reads-bind _
+                  (reads_gpr b (subst (λ y. Fits c (RmField-register y)) e (Ctx-facts c).rm)
+                    (reads_rm _ e (gpr_lt b)))
+                  (Reads-bind _ Reads-head
+                    (Reads-bind _ (Reads-require (simp on k)) Reads-pure))))))
+      λ k. rw k (never search ◌∈◌.head)
+
+flags_back : (hi : Nat) (a b c d : Bool)
+    → hi < 2
+    → let v = ~~~ Bits.ofNat 5 (31 - (16 * hi + (8 * flag a + 4 * flag b + 2 * flag c + flag d))) in
+      (Bits.field v 4 1 ≡ hi)
+      × (Bits.bit v 3 ≡ a)
+      × (Bits.bit v 2 ≡ b)
+      × (Bits.bit v 1 ≡ c)
+      × (Bits.bit v 0 ≡ d)
+unfolding bits flag
+flags_back hi a b c d lt = grind_qf
+
+code_back : (x : SourceCond) (code : Nat)
+    → EncGeneralField.sourceCode x ≡ some code
+    → (code < 16)
+      × (Option.getD
+            (List.lookup code [ (10, SourceCond.always), (11, SourceCond.never) ])
+            (SourceCond.cond (DecField.condOf code))
+          ≡ x)
+unfolding EncGeneralField.sourceCode EncField.condCode DecField.condOf
+code_back (SourceCond.cond Cond.parityEven) code e = none_ne e
+code_back (SourceCond.cond Cond.parityOdd) code e = none_ne e
+code_back _ code e = rw (← some_inj e) (omega, refl)
+
+pub Puts-dfv :
+    {g : Guard} → Puts [ Slot.mask, Slot.vvvv ] DecGeneralField.dfv g (EncGeneralField.dfv g)
+unfolding sides Pos-use Ctx-stateWith Form.head RegField-number DecGeneralField.dfv
+    EncGeneralField.dfv EncField.inVvvv
+Puts-dfv {g} =
+    by_option (EncGeneralField.sourceCode g.cond) (λ e. rw e (Puts-impossible refl))
+      λ code e.
+        let (lt, back) = code_back _ _ e in
+        let (hi, o, s, z, k) = flags_back (code / 8) g.of g.sf g.zf g.cf omega in
+        let sum : 8 * (code / 8) + Bits.toNat (Bits.ofNat 3 code) ≡ code =
+          omega (BitVec.toNat_ofNat 3 code) in
+        rw e (
+          Puts-of id [ v4, vvvv, aaa ] search refl λ f c p x.
+            let mask : f.operands.mask ≡ some (Bits.ofNat 3 code) = λ i. (x.same i).mask in
+            Reads-bind _ (Reads-consume aaa) (
+              Reads-bind _ (reads_vvvv _ (form_vvvv f _ λ i. (x.same i).vvvv) omega)
+                (Reads-to (Reads-map _ Reads-head) (simp (hi, o, s, z, k, mask, sum, back)))))
+
+pub Puts-segReg : {s : Seg} → Puts regSlots DecGeneralField.segReg s (EncGeneralField.segReg s)
+unfolding RegField-number DecGeneralField.segReg EncGeneralField.segReg DecodeM.orInvalid
+Puts-segReg {s = Seg.es} =
+    in_reg _ λ f c p e b. Reads-bind _ (Reads-modrm b) (rw (c.digit, e) Reads-pure)
+Puts-segReg = in_reg _ λ f c p e b. Reads-bind _ (Reads-modrm b) (rw (c.digit, e) Reads-pure)
+
+pub Puts-loadableSeg :
+    {s : LoadableSeg} → Puts regSlots DecGeneralField.loadableSeg s (EncGeneralField.loadableSeg s)
+unfolding RegField-number DecGeneralField.loadableSeg EncGeneralField.loadableSeg
+    EncGeneralField.segReg DecodeM.orInvalid
+Puts-loadableSeg {s = LoadableSeg.es} =
+    in_reg _ λ f c p e b. Reads-bind _ (Reads-modrm b) (rw (c.digit, e) Reads-pure)
+Puts-loadableSeg = in_reg _ λ f c p e b. Reads-bind _ (Reads-modrm b) (rw (c.digit, e) Reads-pure)
+
+pub Puts-x87Opcode : {v : Bits 11}
+    → Puts [ Slot.recorded, Slot.modrm ] DecSystemField.x87Opcode v (EncSystemField.x87Opcode v)
+unfolding sides Ctx-stateWith DecSystemField.x87Opcode EncSystemField.x87Opcode
+Puts-x87Opcode {v} = Puts-of afterModrm [] search refl λ f c p x. Reads-bind _ Reads-head (
+    Reads-to (Reads-map _ (Reads-modrm (x.modrm refl)))
+      (c.recorded (x.modrm refl) v λ i. (x.same i).recorded))
+
+unlocked : (n : Nat)
+    → n <ᵇ 32 ≡ true
+    → Puts (Slot.lock ∷ regSlots) DecSystemField.controlNumber n (EncField.inReg (RegField.plain n))
+unfolding sides fields EncField.inReg DecSystemField.controlNumber DecodeM.has
+unlocked n lt = Puts-of afterModrm [] search refl λ f c p x.
+    let off = ap (◌&& CpuModel-has c.d.cpu Feature.altMovCr8) λ i. (x.same i).lock in
+    Reads-bind _ Reads-head (
+      Reads-bind _ (Reads-map _ Reads-dialect)
+        (Reads-no _ off (reads_reg _ (form_reg f _ λ i. (x.same i).reg) grind_qf (x.modrm refl))))
+
+pub Puts-controlReg : {r : ControlReg}
+    → Puts (Slot.lock ∷ regSlots) DecSystemField.controlReg r (EncSystemField.controlReg r)
+unfolding DecSystemField.controlReg EncSystemField.controlReg DecodeM.orInvalid
+Puts-controlReg {r = ControlReg.cr0} = Puts-then _ (unlocked _ refl) λ f c q x. Reads-pure
+Puts-controlReg = Puts-then _ (unlocked _ refl) λ f c q x. Reads-pure
+
+pub Puts-controlReg_locked : {r : ControlReg}
+    → Puts (Slot.lock ∷ regSlots) DecSystemField.controlReg r (EncSystemField.lockedControlReg r)
+unfolding sides fields EncField.inReg DecSystemField.controlReg DecSystemField.controlNumber
+    EncSystemField.controlReg EncSystemField.lockedControlReg DecodeM.has DecodeM.orInvalid
+    Form.grants Form.meets
+Puts-controlReg_locked {r = ControlReg.cr8} = Puts-of afterModrm [ lock ] search refl λ f c p x.
+    let on = ap (◌&& CpuModel-has c.d.cpu Feature.altMovCr8) λ i. (x.same i).lock in
+    let e = form_reg f _ λ i. (x.same i).reg in
+    Reads-bind _
+      (Reads-bind _ Reads-head (
+        Reads-bind _ (Reads-map _ Reads-dialect) (
+          Reads-yes _ (on ∙ x.needs _ ◌∈◌.head) (
+            Reads-bind _ (Reads-consume lock) (
+              Reads-bind _ Reads-head (
+                Reads-bind _ (reads_unless _ (rw e))
+                  (Reads-map _ (Reads-modrm (x.modrm refl)))))))))
+      (rw (c.digit, e) Reads-pure)
+Puts-controlReg_locked = Puts-impossible refl
+
+pub Puts-debugReg :
+    {v : Bits 3} → Puts regSlots DecSystemField.debugReg v (EncSystemField.debugReg v)
+unfolding RegField-number DecSystemField.debugReg EncSystemField.debugReg
+Puts-debugReg {v} = in_reg _ λ f c p e b. reads_below v (reads_reg _ e (lt8 v) b)

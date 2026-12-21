@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The threads of a process that is ending.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.linux.specs.Executable use linux_with
+from Rattle.linux.specs.Observe use LinuxEvent
+from RattleLanguage.Options use is_some
+from X86.Base.Bits use Byte
+from X86.Init use if◌then◌else◌
+from X86.State.Regs use UserRegs
+use X86.Std.List
+from X86User.Linux.Exit use exitThread, removeTask, syncAndExit
+from X86User.Linux.Interface use ExitStatus, interface
+from X86User.Linux.Kernel use enter
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.Mm.Stack use growingStack, stillHeld
+from X86User.Linux.Mm.Touch use touchingBuffers
+from X86User.Linux.Monad use M, void
+from X86User.Linux.Return use
+    State-deliveryFuel, deliver, deliverLoop, deliverSignal, unlessGroupExit
+from X86User.Linux.State use Sigaction, State
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Kernel use Kernel, KernelEntry
+from X86User.Machine.KernelOps use get, getModifyState, request
+use X86User.Machine.KernelProg
+from X86User.Machine.KernelProg use KernelReq, KernelReq-Ans, ask, exit, pure, ret
+from X86User.Machine.Step use KernelAnswer, KernelStep
+from X86User.Machine.UserConfig use UserConfig
+from X86User.Machine.UserMachine use
+    Pins, Thread, Threads-get, UserMachine, absent, inKernel, setThread
+from X86User.Proofs.Threads use Threads-get_nil, Threads-get_set_same
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use subst, sym, ◌≡◌
+
+abbrev pub IsEnding : State → Type 0
+IsEnding kernel = is_some kernel.groupExit ≡ true
+
+abbrev pub MayAnswer : (asked : KernelReq interface State) → KernelReq-Ans asked → Type 0
+MayAnswer (KernelReq.getModify _) kernel = IsEnding kernel
+MayAnswer _ _ = Unit
+
+abbrev pub Doomed : {A : Type 0} → M A → Type 0
+Doomed (ret _) = ⊥
+Doomed (exit _) = Unit
+Doomed (ask asked next) = (it : KernelReq-Ans asked) → MayAnswer asked it → Doomed (next it)
+
+abbrev pub IsDoomed : Thread interface State → Type 0
+IsDoomed absent = Unit
+IsDoomed (inKernel _ rest) = Doomed rest
+IsDoomed _ = ⊥
+
+-- ## The code that delivers a signal
+
+record NeverReturns {A : Type 0} (program : M A) : Type 0 where
+  holds : Doomed program
+
+first_is_doomed : {A B : Type 0} (rest : A → M B) (first : M A)
+    → Doomed first
+    → Doomed (KernelProg.bind first rest)
+unfolding KernelProg.bind
+first_is_doomed _ (ret _) never = absurd never
+first_is_doomed _ (exit _) _ = tt
+first_is_doomed rest (ask _ next) each =
+    λ it possible. first_is_doomed rest (next it) (each it possible)
+
+rest_is_doomed : {A B : Type 0} (rest : A → M B)
+    → ((it : A) → Doomed (rest it))
+    → (first : M A) → Doomed (KernelProg.bind first rest)
+unfolding KernelProg.bind
+rest_is_doomed _ each (ret it) = each it
+rest_is_doomed _ _ (exit _) = tt
+rest_is_doomed rest each (ask _ next) = λ it _. rest_is_doomed rest each (next it)
+
+by_first : {A B : Type 0} (first : M A) (rest : A → M B)
+    → NeverReturns first
+    → NeverReturns (KernelProg.bind first rest)
+by_first first rest it = record { holds = first_is_doomed rest first it.holds }
+
+by_rest : {A B : Type 0} (first : M A) (rest : A → M B)
+    → ((it : A) → NeverReturns (rest it))
+    → NeverReturns (KernelProg.bind first rest)
+by_rest first rest each = record { holds = rest_is_doomed rest (λ it. (each it).holds) first }
+
+by_both : {A : Type 0} (test : Bool) (left right : M A)
+    → NeverReturns left
+    → NeverReturns right
+    → NeverReturns (if test then left else right)
+by_both true _ _ it _ = it
+by_both false _ _ _ it = it
+
+exit_never_returns :
+    (A : Type 0) (slot : ℕ) (status : ExitStatus) → NeverReturns (exitThread {α = A} slot status)
+unfolding exitThread syncAndExit
+exit_never_returns _ slot _ = by_rest _ _ λ _. by_rest _ _ λ kernel. by_rest _ _ λ _.
+    by_both (List.isEmpty (removeTask slot kernel).tasks) _ _
+      (by_rest _ _ λ _. record { holds = tt }) (record { holds = tt })
+
+check_never_returns : (slot : ℕ) → NeverReturns (unlessGroupExit slot)
+unfolding unlessGroupExit get getModifyState request KernelProg.bind
+check_never_returns slot = record { holds = λ kernel. by_status kernel kernel.groupExit }
+  where
+    by_status : (kernel : State) (ending : Option ExitStatus)
+        → is_some ending ≡ true
+        → Doomed (elim ending as (λ _. M State) [
+          | none ↦ pure kernel
+          | some status ↦ exitThread slot status
+        ])
+    by_status _ none never = false≢true never
+    by_status _ (some status) _ = (exit_never_returns State slot status).holds
+
+loop_never_returns :
+    (slot : ℕ) (trap : List (ℕ × List Byte)) (takes_all : Bool)
+    (after : (Option Sigaction → UserRegs) → M UserRegs) (context : Option Sigaction → UserRegs)
+    (fuel : ℕ)
+    → 0 < fuel
+    → NeverReturns (deliverLoop slot trap takes_all after context fuel)
+unfolding deliverLoop void
+loop_never_returns _ _ _ _ _ zero some_fuel = absurd (omega some_fuel)
+loop_never_returns slot _ _ _ _ (suc _) _ = by_first _ _ (by_first _ _ (check_never_returns slot))
+
+has_fuel : (kernel : State) (more : ℕ) → 0 < State-deliveryFuel kernel + more
+unfolding State-deliveryFuel
+has_fuel _ _ = omega
+
+delivery_never_returns : (slot : ℕ) (context : UserRegs) → NeverReturns (deliverSignal slot context)
+unfolding deliverSignal deliver
+delivery_never_returns slot _ =
+    by_rest _ _
+      λ kernel. by_rest _ _ λ more. loop_never_returns slot _ _ _ _ _ (has_fuel kernel more)
+
+by_answer : {A : Type 0} (asked : KernelReq interface State) (next : KernelReq-Ans asked → M A)
+    → ((it : KernelReq-Ans asked) → MayAnswer asked it → NeverReturns (next it))
+    → NeverReturns (KernelProg.bind (request asked) next)
+unfolding request KernelProg.bind
+by_answer _ _ each = record { holds = λ it possible. (each it possible).holds }
+
+growing_never_returns : (program : M UserRegs) (held : List Buffer)
+    → Doomed program
+    → NeverReturns (growingStack held program)
+unfolding growingStack
+growing_never_returns (ask asked next) held each = by_rest _ _ λ new. by_rest _ _ λ _.
+    by_rest _ _ λ _.
+      by_answer asked _
+        λ it possible. growing_never_returns (next it) (stillHeld new held asked) (each it possible)
+growing_never_returns _ _ it = record { holds = it }
+
+pub signal_is_doomed : (allocator : Allocator) (slot : ℕ) (context : UserRegs)
+    → Doomed ((linux_with allocator).enter slot context KernelEntry.signal)
+unfolding enter touchingBuffers
+signal_is_doomed _ slot context =
+    (growing_never_returns _ [] (delivery_never_returns slot context).holds).holds
+
+-- ## Steps
+
+own_thread : (real : UserMachine interface State) (slot : ℕ) (new : Thread interface State)
+    → IsDoomed new
+    → IsDoomed (Threads-get (setThread real slot new).threads slot)
+unfolding setThread
+own_thread real slot new holds = rw (Threads-get_set_same real.threads slot new) holds
+
+mod _ {config : UserConfig} {kernel : Kernel interface State} where
+  may_answer :
+      {real : UserMachine interface State} {slot : ℕ} {asked : KernelReq interface State}
+      {it : KernelReq-Ans asked} {event : Option LinuxEvent} {after : UserMachine interface State}
+      → KernelAnswer config kernel real slot asked it event after
+      → IsEnding real.kernel
+      → MayAnswer asked it
+  may_answer KernelAnswer.getModify ending = ending
+  may_answer _ _ = tt
+
+  pub stays_doomed :
+      {real : UserMachine interface State} {slot : ℕ} {pins : Pins} {rest : M UserRegs}
+      {event : Option LinuxEvent} {after : UserMachine interface State}
+      → KernelStep config kernel real slot pins rest event after
+      → IsEnding real.kernel
+      → Doomed rest
+      → IsDoomed (Threads-get after.threads slot)
+  stays_doomed KernelStep.resume _ never = absurd never
+  stays_doomed {real} {slot} (KernelStep.endThread _ _) _ _ = own_thread real slot absent tt
+  stays_doomed {slot} (KernelStep.endAll _) _ _ = subst IsDoomed (sym (Threads-get_nil slot)) tt
+  stays_doomed {slot} (KernelStep.answer given) ending each =
+      own_thread _ slot _ (each _ (may_answer given ending))
+  stays_doomed {real} {slot} (KernelStep.copyOut _ _ _ _) _ each =
+      own_thread real slot _ (each tt tt)

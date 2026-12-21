@@ -1,0 +1,244 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What terms stand for, whatever table holds them.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.specializer.types use terms-Kind as Kind
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Options use only_if, traverse, ◌>>=◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, a_const, add_terms, apply_witness, array_of, as_const,
+    concrete_type, from_args, instance_of, instantiate, lookup, maybe_uninit_of, part_of, simd_of,
+    to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub scalars : List Mir.Ty
+scalars = [ Mir.unit, Mir.bool, Mir.usize, Mir.isize, Mir.raw_pointer, Mir.non_null, Mir.int Mir.u8,
+    Mir.int Mir.i8, Mir.int Mir.u16, Mir.int Mir.i16, Mir.int Mir.u32, Mir.int Mir.i32,
+    Mir.int Mir.u64, Mir.int Mir.i64, Mir.int Mir.u128, Mir.int Mir.i128, Mir.float binary32,
+    Mir.float binary64, Mir.maybe_nan binary32, Mir.maybe_nan binary64 ]
+
+-- The term after the scalars. It stands for a term that an item names and doesn't have.
+abbrev pub nothing : ℕ
+nothing = 20
+
+-- ## Kinds
+
+abbrev pub is_type : Kind → Bool
+is_type Kind.Scalar = true
+is_type Kind.MaybeUninit = true
+is_type Kind.Array = true
+is_type Kind.Simd = true
+is_type Kind.Named = true
+is_type _ = false
+
+abbrev pub is_value : Kind → Bool
+is_value Kind.Const = true
+is_value Kind.Impl = true
+is_value kind = is_type kind
+
+abbrev pub is_wrapper : Kind → Bool
+is_wrapper Kind.Partial = true
+is_wrapper Kind.Private = true
+is_wrapper Kind.Shared = true
+is_wrapper _ = false
+
+abbrev pub is_callee : Kind → Bool
+is_callee Kind.Function = true
+is_callee kind = is_wrapper kind
+
+-- The memo of such a node is the number of a record.
+abbrev pub has_record : Kind → Bool
+has_record kind = is_callee kind
+
+-- It looks into the witness that is its first argument.
+abbrev pub is_reduced : Kind → Bool
+is_reduced Kind.Part = true
+is_reduced Kind.Method = true
+is_reduced Kind.Apply = true
+is_reduced _ = false
+
+abbrev pub has_meaning : Kind → Bool
+has_meaning Kind.Function = true
+has_meaning kind = is_value kind
+
+abbrev pub names_item : Kind → Bool
+names_item Kind.Named = true
+names_item Kind.Impl = true
+names_item Kind.Function = true
+names_item _ = false
+
+-- ## Meanings
+
+-- The part of a node that never changes.
+pub record Head : Type 0 where
+  pub kind : Kind
+  pub payload : ℕ
+  pub item : ℕ  -- the id that the payload names, if it names one
+  pub arguments : List ℕ
+  pub is_open : Bool
+
+abbrev pub Graph : Type 0
+Graph = List Head
+
+pub data Meant : Type 0 where
+  of_value : Concrete → Meant
+  of_callee : Callee → Meant
+
+abbrev pub as_value : Meant → Option Concrete
+as_value (of_value it) = some it
+as_value _ = none
+
+abbrev pub as_callee : Meant → Option Callee
+as_callee (of_callee it) = some it
+as_callee _ = none
+
+abbrev pub valued : Option Concrete → Option Meant
+valued found = found >>= λ it. some (of_value it)
+
+abbrev pub called : Option Callee → Option Meant
+called found = found >>= λ it. some (of_callee it)
+
+abbrev pub counted : (Concrete → ℕ → Concrete) → List Concrete → Option Concrete
+counted make [ first, count ] = as_const count >>= λ n. some (make first n)
+counted _ _ = none
+
+abbrev pub joined : (low : ℕ) → List Concrete → Option Concrete
+joined low [] = some (a_const low)
+joined low (a_const high ∷ _) = only_if (ltb high (2 ^ 32)) (a_const (low + 2 ^ 32 * high))
+joined _ _ = none
+
+abbrev pub built : Head → (arguments : List Concrete) → Option Meant
+built head arguments = elim head.kind [
+  | Kind.Scalar ↦ valued (get_elem? scalars head.payload >>= concrete_type x86_64 [])
+  | Kind.Const ↦ valued (joined head.payload arguments)
+  | Kind.MaybeUninit ↦ valued (get_elem? arguments 0 >>= λ inner. some (maybe_uninit_of inner))
+  | Kind.Array ↦ valued (counted array_of arguments)
+  | Kind.Simd ↦ valued (counted simd_of arguments)
+  | Kind.Named ↦ some (of_value (instance_of head.item (to_args arguments)))
+  | Kind.Impl ↦ some (of_value (witness_of head.item (to_args arguments)))
+  | Kind.Function ↦ some (of_callee (record { id = head.item; generic_args = arguments }))
+  | _ ↦ none
+]
+
+-- What open terms depend on.
+pub record Scope : Type 0 where
+  pub parameter : ℕ → Option Concrete
+  pub reduce : Head → (arguments : List Concrete) → Option Meant
+
+abbrev pub closed : Scope
+closed = record { parameter = λ _. none; reduce = λ _ _. none }
+
+abbrev pub meant_at : List (Option Meant) → (term : ℕ) → Option Meant
+meant_at meanings term = get_elem? meanings term >>= λ found. found
+
+mod _ (scope : Scope) where
+  abbrev pub combined : Head → List Concrete → Option Meant
+  combined head values = cond (is_reduced head.kind) (scope.reduce head values) (built head values)
+
+  abbrev pub meaning_by : (value : ℕ → Option Concrete) → Head → Option Meant
+  meaning_by value head = elim head.kind [
+    | Kind.Parameter ↦ valued (scope.parameter head.payload)
+    | _ ↦ traverse value head.arguments >>= combined head
+  ]
+
+  unfoldable pub meanings : Graph → (earlier : List (Option Meant)) → List (Option Meant)
+  meanings [] earlier = earlier
+  meanings (head ∷ rest) earlier =
+      meanings rest (earlier ++ [ meaning_by (λ it. meant_at earlier it >>= as_value) head ])
+
+  unfoldable pub meant : Graph → (term : ℕ) → Option Meant
+  meant graph = meant_at (meanings graph [])
+
+  abbrev pub value_in : Graph → (term : ℕ) → Option Concrete
+  value_in graph term = meant graph term >>= as_value
+
+-- What the parameters stand for, in the environment that is made of this term's arguments.
+abbrev pub bound_by : Graph → (term : ℕ) → Option (List Concrete)
+bound_by graph term =
+    get_elem? graph term >>= λ (head : Head). traverse (value_in closed graph) head.arguments
+
+mod _ (declarations : Declarations) where
+  abbrev pub method_by : Environment → Mir.FunctionId × List Mir.TermIndex → Option Callee
+  method_by environment entry = traverse (lookup environment) entry.1 >>= λ own.
+      some (record { id = entry.0; generic_args = own })
+
+  -- `method_of`, whatever trait the call names.
+  abbrev pub method_in : (witness : Concrete) (index : ℕ) (more : List Concrete) → Option Callee
+  method_in (witness_of id arguments) index more = do
+    impl ← declarations.impls id
+    environment ← instantiate declarations impl.generics (from_args arguments)
+    entry ← get_elem? impl.methods index
+    own ← method_by environment entry
+    some (record own { generic_args = own.generic_args ++ more })
+  method_in _ _ _ = none
+
+  abbrev pub reduced : (depth : ℕ) → Head → List Concrete → Option Meant
+  reduced _ _ [] = none
+  reduced depth head (witness ∷ more) = elim head.kind [
+    | Kind.Part ↦ valued (part_of declarations depth witness head.payload)
+    | Kind.Method ↦ called (method_in witness head.payload more)
+    | _ ↦ valued (apply_witness more witness)
+  ]
+
+  -- `depth` is how deeply parts may nest.
+  abbrev pub scope_at : (depth : ℕ) (arguments : List Concrete) → Scope
+  scope_at depth arguments = record { parameter = get_elem? arguments; reduce = reduced depth }
+
+  abbrev pub terms_at : (depth : ℕ) → Mir.Generics → (arguments : List Concrete) → Environment
+  terms_at depth generics arguments =
+      add_terms declarations.target (part_of declarations depth) generics.terms (map some arguments)
+
+  abbrev pub known : Environment → Mir.GenericArg → Option Concrete
+  known environment (Mir.known index) = lookup environment index
+  known _ _ = none
+
+  abbrev pub callee_in : Environment → Mir.FunctionRef → Option Callee
+  callee_in environment (Mir.function id arguments) =
+      traverse (known environment) arguments >>= λ values.
+      some (record { id = id; generic_args = values })
+  callee_in environment (Mir.method witness _ index arguments) = do
+    own ← known environment witness
+    more ← traverse (known environment) arguments
+    method_in own index more
+  callee_in _ _ = none
+
+abbrev pub AreIn : Graph → (terms : List ℕ) → Type 0
+AreIn graph terms = (term : ℕ) → IsIn term terms → term < length graph
+
+-- In this scope, the first term means what the second one does by itself.
+pub record Gives (scope : Scope) (graph : Graph) (term value : ℕ) : Type 0 where
+  pub has_term : term < length graph
+  pub has_value : value < length graph
+  pub same : meant scope graph term ≡ meant closed graph value
+
+pub record Mean (scope : Scope) (graph : Graph) (terms : List ℕ) (meanings : List (Option Meant))
+    : Type 0 where
+  pub are_in : AreIn graph terms
+  pub each : map (meant scope graph) terms ≡ meanings
+
+mod _ (declarations : Declarations) (graph : Graph) where
+  -- These are an item's parameters and terms.
+  abbrev pub Reads : Mir.Generics → (own : List ℕ) → Type 0
+  Reads generics own =
+      (depth : ℕ) (arguments : List Concrete)
+      → length arguments ≡ generics.parameter_count
+      → Mean (scope_at declarations depth arguments) graph own
+          (map valued (terms_at declarations depth generics arguments))
+
+  -- What evaluating a term gives, in the environment of `stamp`.
+  abbrev pub Evaluates : (stamp term value : ℕ) → Type 0
+  Evaluates stamp term value =
+      (arguments : List Concrete)
+      → bound_by graph stamp ≡ some arguments
+      → Gives (scope_at declarations declarations.limits.max_type_depth arguments) graph term value

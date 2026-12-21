@@ -1,0 +1,176 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The old side is sure to fault.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+use Rattle.specializer_rules.specs.Building
+from Rattle.specializer_rules.specs.Decoding use
+    IsLaidOut, are_read, is_late, place_reads, reads_of, root_of
+from Rattle.specializer_rules.specs.Following use Side, run
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Faults use
+    argument_unread, arguments_unread, callee_unread, list_unread, place_unread, rvalue_unread
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Types use nowhere, past_layout
+from Rattle.specializer_rules.specs.Lemmas.Sharing use faults_after_asking
+from Rattle.specializer_rules.specs.Lemmas.Values.Fizzling use
+    fizzles_at, fizzles_hides, fizzles_then, reads_of_vector, without_operand
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use
+    Flow, choose_nans, finish_with, normally, run_action, run_rvalue, run_statement
+from RattleDenotation.Expressions use
+    Locals, callee_too_deep, evaluate, holds_of, read, read_callee, store_action
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use is_some, traverse
+from RattleLanguage.Syntax use
+    FunctionRef, Local, Operand, Place, Rvalue, Statement, add, assign, bulk, call, fetch,
+    intrinsic, method, return, skip, store, switch, ◌⨾◌
+from RattleLanguage.Target use Target
+use RattleLanguage.Value
+from RattleLanguage.Value use Callee, has_nan
+from RattleMirOptimizer.Proofs.Copying.Guarded use reserving-bind
+from RattleMirOptimizer.Proofs.Hiding.Laws use drop_choice, hides_at, hides_fault
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, Relation, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use run_single
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleSpecializer.Leaves use argument_parts, callee_parts
+from RattleTrees.Node use choose, fault, ω
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- It may abort only after it has read these.
+abbrev pub ReadsFirst : Context → Locals → Statement → Type 0
+ReadsFirst context m (call _ name _) = callee_too_deep context m name ≡ false
+ReadsFirst context _ (store place _) = IsLaidOut context (root_of place)
+ReadsFirst _ _ s = is_late s ≡ false
+
+no_action : (target : Target) (e : Rvalue) → run_rvalue target e none ≡ node fault
+no_action target (intrinsic (fetch how order ty) operands) =
+    elim how
+      as (λ it. run_rvalue target (intrinsic (fetch it order ty) operands) none ≡ node fault) [
+        | add _ ↦ refl
+        | _ ↦ refl
+      ]
+no_action _ (intrinsic _ _) = refl
+no_action _ _ = refl
+
+both_read : (context : Context) (m : Locals) (first second : List Operand)
+    → are_read context m (first ++ second) ≡ false
+    → (are_read context m first ≡ false) ⊎ (are_read context m second ≡ false)
+both_read _ _ [] _ p = inr p
+both_read context m (_ ∷ rest) second p = grind_qf only (p, both_read context m rest second)
+
+unread_one : (context : Context) (m : Locals) (a : Operand)
+    → are_read context m [ a ] ≡ false
+    → read context m a ≡ none
+unread_one _ _ _ p = grind_qf only p
+
+callee_is_unread : (context : Context) (m : Locals) (name : FunctionRef)
+    → are_read context m (callee_parts name).operands ≡ false
+    → read_callee context m name ≡ none
+callee_is_unread context m (method witness _ _ arguments) p =
+    elim (both_read context m (argument_parts witness).operands _ p) [
+      | inl first ↦ rw (argument_unread context m witness first).0 refl
+      | inr second ↦ grind_qf only (arguments_unread context m arguments second)
+    ]
+callee_is_unread context m name p = (callee_unread context m name refl p).0
+
+mod _ {setting : Setting} {Q : Relation Flow Flow} {now : Secrets} {t : Code Flow} (old : Side)
+    (m : Locals) (rest : Flow → Code Flow) where
+  asking : (s : Statement)
+      → run_statement old.context old.types s m ≡ node fault
+      → Hides setting Q now t (run old (s ⨾ skip) m >>= rest)
+  asking s faults =
+      let needed = is_some (late_method s) in
+      hides_at refl
+        (ap (λ it. it >>= rest) (run_single old.context old.types s m)
+          ∙ reserving-bind needed for_tables (run_statement old.context old.types s m) rest)
+        (faults_after_asking needed (ap (λ it. it >>= rest) faults ∙ fault-bind rest))
+
+  pub without_action : (x : Local) (e : Rvalue)
+      → evaluate old.context m e ≡ none
+      → Hides setting Q now t (run old (assign x e ⨾ skip) m >>= rest)
+  without_action x e p = asking (assign x e) (
+      ap (λ it. it >>= finish_with old.context old.types m x)
+        (ap (run_rvalue old.context.declarations.target e) p
+          ∙ no_action old.context.declarations.target e)
+      ∙ fault-bind _)
+
+  pub without_callee : (x : Local) (name : FunctionRef) (arguments : List Operand)
+      → callee_too_deep old.context m name ≡ false
+      → read_callee old.context m name ≡ none
+      → Hides setting Q now t (run old (call x name arguments ⨾ skip) m >>= rest)
+  without_callee x name arguments shallow p =
+      asking (call x name arguments) (rw (shallow, p) (fault-bind _))
+
+  without_arguments : (x : Local) (name : FunctionRef) (arguments : List Operand)
+      → callee_too_deep old.context m name ≡ false
+      → traverse (read old.context m) arguments ≡ none
+      → (found : Option Callee) → read_callee old.context m name ≡ found
+      → Hides setting Q now t (run old (call x name arguments ⨾ skip) m >>= rest)
+  without_arguments x name arguments shallow _ none q = without_callee x name arguments shallow q
+  without_arguments x name arguments shallow p (some callee) q =
+      asking (call x name arguments) (rw (shallow, q, p) (pure-bind callee _ ∙ fault-bind _))
+
+  storing_nothing : (place : Place) (a : Operand)
+      → ((nans : ℕ) → store_action old.context m place a nans ≡ none)
+      → Hides setting Q now t (run old (store place a ⨾ skip) m >>= rest)
+  storing_nothing place a p =
+      hides_at refl
+        (ap (λ it. it >>= rest)
+            (run_single old.context old.types (store place a) m ∙ λ i.
+              choose_nans (read old.context m a) >>= λ nans. faults nans i)
+          ∙ bind_assoc _ _ rest
+          ∙ λ i. choose_nans (read old.context m a) >>= λ _. fault-bind rest i)
+        (by_test (holds_of (read old.context m a) has_nan))
+    where
+      faults : (nans : ℕ)
+          → (run_action (store_action old.context m place a nans) >>= λ _. pure (normally m))
+            ≡ node fault
+      faults nans = rw (p nans) (fault-bind _)
+
+      by_test : (test : Bool)
+          → Hides setting Q now t
+              (cond test (node (choose ω pure)) (pure 0) >>= λ (_ : ℕ). node {A = Flow} fault)
+      by_test false = hides_at refl (pure-bind 0 _) hides_fault
+      by_test true =
+          hides_at refl (node-bind _ _)
+            (drop_choice ω _ 0 (hides_at refl (pure-bind 0 _) hides_fault))
+
+  pub unread : (s : Statement)
+      → ReadsFirst old.context m s
+      → are_read old.context m (reads_of s) ≡ false
+      → Hides setting Q now t (run old (s ⨾ skip) m >>= rest)
+  unread (assign x e) early p = without_action x e (rvalue_unread old.context m e early p)
+  unread (call x name arguments) shallow p =
+      elim (both_read old.context m (callee_parts name).operands arguments p) [
+        | inl first ↦
+            without_callee x name arguments shallow (callee_is_unread old.context m name first)
+        | inr second ↦
+            without_arguments x name arguments shallow (list_unread old.context m arguments second)
+              _ refl
+      ]
+  unread (bulk x op operands) _ p =
+      asking (bulk x op operands) (rw (list_unread old.context m operands p) (fault-bind _))
+  unread (Statement.vector x op) _ p = fizzles_hides (
+      fizzles_then rest (
+        fizzles_at (run_single old.context old.types (Statement.vector x op) m)
+          (without_operand old.context old.types m x op (rw (reads_of_vector x op) at p))))
+  unread (store place a) laid p = storing_nothing place a λ _.
+      elim (both_read old.context m [ a ] (place_reads place) p) [
+        | inl first ↦
+            nowhere old.context m place _ laid
+              λ _ ty typed. past_layout old.context ty _ typed λ _. grind_qf only first
+        | inr second ↦ place_unread old.context m place _ second
+      ]
+  unread (Statement.cond a b c) _ p =
+      asking (Statement.cond a b c) (rw (unread_one old.context m a p) (fault-bind _))
+  unread (switch a arms) _ p =
+      asking (switch a arms) (rw (unread_one old.context m a p) (fault-bind _))
+  unread (return a) _ p = asking (return a) (rw (unread_one old.context m a p) refl)
+  unread _ _ never = absurd (false≢true (sym never))

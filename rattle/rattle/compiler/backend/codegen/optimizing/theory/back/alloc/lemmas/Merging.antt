@@ -1,0 +1,267 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Writing common tails once keeps what a function does.
+from Prim.Native.Nat use ℕ
+use Rattle.alloc_theory.specs.Merged as S
+from Rattle.alloc_theory.specs.Merged use Ends, Lands, Merged, Reads, Skips
+from Rattle.wide_low.specs.Graph use Code, End, Graph, jmp
+from Rattle.wide_low.specs.Meaning use
+    Regs, State, above, core, finish, from_core, get, goto, holds_bits, initial, meaning, put_both,
+    restored, state, step, word_in
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Lemmas.Trailing use
+    Trails, Trails-refines, both_call, both_return, opens_now, source_arrives, source_halts,
+    source_steps, target_steps
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Act, Junk, Mem, go, refill, stuck, ◌⊑◌
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Processor use Core
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+jump_of : {C : Type 0} → End C → Option ℕ
+jump_of (End.jmp a) = some a
+jump_of _ = none
+
+mod _ {O C : Type 0} {τ : Target O C} (G G' : Graph τ) where
+  abbrev IsNoJump : List (Inst O) → End C → Type 0
+  IsNoJump ls e = (m : ℕ) → ls ≡ [] → ¬ (e ≡ jmp m)
+
+  -- What does something and reads as a jump of G' reads as the block to which that goes.
+  taken : {ls ls' : List (Inst O)} {e e' : End C} {m : ℕ} (c' : Code O C)
+      → Reads G G' ls e ls' e'
+      → IsNoJump ls e
+      → ls' ≡ []
+      → e' ≡ jmp m
+      → get_elem? G'.blocks m ≡ some c'
+      → Reads G G' ls e c'.0 c'.1
+  unfolding jump_of
+  taken {m} _ (S.end (S.same _)) does _ is _ = absurd (does m refl is)
+  taken _ (S.end (S.jumps {a} _)) does _ _ _ = absurd (does a refl refl)
+  taken _ (S.end (S.branches _ _ _)) _ _ is _ = absurd (none-ne-some _ (ap jump_of is))
+  taken _ (S.line _ _) _ empty _ _ = absurd (omega (ap length empty))
+  taken _ (S.on _ found r) _ _ is there =
+      let same = some-injective _ _ (ap jump_of is) in
+      let one = some-injective _ _ (sym found ∙ rw same there) in rw one at r
+
+  skip_start : {a a' : ℕ} (c' : Code O C)
+      → Skips G' a a'
+      → get_elem? G'.blocks a' ≡ some c'
+      → (c : Code O C) × (get_elem? G'.blocks a ≡ some c)
+  skip_start c' S.stays there = (c', there)
+  skip_start c' (S.skips first rest) there = (_, first)
+
+  skipped : {ls : List (Inst O)} {e : End C} {a a' : ℕ} (c c' : Code O C)
+      → IsNoJump ls e
+      → Skips G' a a'
+      → get_elem? G'.blocks a ≡ some c
+      → get_elem? G'.blocks a' ≡ some c'
+      → Reads G G' ls e c.0 c.1
+      → Reads G G' ls e c'.0 c'.1
+  skipped c c' _ S.stays found there r = rw (some-injective _ _ (sym found ∙ there)) at r
+  skipped c c' does (S.skips first rest) found there r =
+      let is = some-injective _ _ (sym found ∙ first) in
+      let (c₁, found₁) = skip_start c' rest there in
+      skipped c₁ c' does rest found₁ there
+        (taken c₁ r does (ap (λ (x : Code O C). x.0) is) (ap (λ (x : Code O C). x.1) is) found₁)
+
+mod _ {O C : Type 0} {τ : Target O C} (π : ℕ → Places) (G G' : Graph τ) (H : Merged G G') where
+  record Related (s : State τ) (m : Mem) (t : State τ) (n : Mem) : Type 0 where
+    memory : m ≡ n
+    regs : t.regs ≡ s.regs
+    first : t.first ≡ s.first
+    reads : Reads G G' s.lines s.end t.lines t.end
+
+  abbrev Trailing : Bool → State τ → Mem → State τ → Mem → Type 0
+  Trailing = Trails (meaning π G) (meaning π G') Related
+
+  -- where G has the block at which a jump starts, G' has the one at which it lands
+  lands_in : {a a' : ℕ}
+      → Lands G G' a a'
+      → (c : Code O C) → get_elem? G.blocks a ≡ some c
+      → (c' : Code O C) × (get_elem? G'.blocks a' ≡ some c')
+  lands_in (S.here {a}) c found = let (c', there, _) = H.blocks a c found in (c', there)
+  lands_in (S.past c' _ _ there) _ _ = (c', there)
+  lands_in (S.ahead c' _ _ there) _ _ = (c', there)
+
+  mod _ (old : ℕ → ℕ) (m : Mem) where
+    abbrev related : (c c' : Code O C) (ρ : Regs τ)
+        → Reads G G' c.0 c.1 c'.0 c'.1
+        → Related (state c ρ old) m (state c' ρ old) m
+    related c c' ρ r = record { memory = refl; regs = refl; first = refl; reads = r }
+
+    abbrev entered : (Junk → Regs τ) → Option (Code O C) → Act (State τ)
+    entered ρ o = elim o [ none ↦ stuck | some c ↦ go (λ z. state c (ρ z) old) m ]
+
+    jumped : (F : Graph τ) (l : ℕ) (ρ : Regs τ)
+        → step π F [] (End.jmp l) ρ old m ≡ entered (λ _. ρ) (get_elem? F.blocks l)
+    unfolding step finish
+    jumped _ _ _ = refl
+
+    -- The target has landed, and the source follows past its empty blocks.
+    catches_up : {a a' : ℕ}
+        → Lands G G' a a'
+        → (c' : Code O C) → get_elem? G'.blocks a' ≡ some c'
+        → (s : State τ) (ρ : Junk → Regs τ) (z : Junk)
+        → (meaning π G).act s m ≡ entered ρ (get_elem? G.blocks a)
+        → Trailing true s m (state c' (ρ z) old) m
+    catches_up (S.past {m = l} _ empty rest _) c' there s ρ z e =
+        source_steps _ m (e ∙ ap (entered ρ) empty) z
+          (catches_up rest c' there _ (λ _. ρ z) z (jumped G l (ρ z)))
+    catches_up (S.here {a}) c' there s ρ z e = at (get_elem? G.blocks a) refl
+      where
+        at : (o : Option (Code O C))
+            → get_elem? G.blocks a ≡ o
+            → Trailing true s m (state c' (ρ z) old) m
+        at none missing = source_halts (e ∙ ap (entered ρ) missing)
+        at (some c) found =
+            let (c₀, found₀, reads) = H.blocks a c found in
+            let is = some-injective _ _ (sym found₀ ∙ there) in
+            source_arrives _ m (e ∙ ap (entered ρ) found) z (related c c' (ρ z) (rw is at reads))
+    catches_up (S.ahead {a} _ does skip _) c' there s ρ z e = at (get_elem? G.blocks a) refl
+      where
+        at : (o : Option (Code O C))
+            → get_elem? G.blocks a ≡ o
+            → Trailing true s m (state c' (ρ z) old) m
+        at none missing = source_halts (e ∙ ap (entered ρ) missing)
+        at (some c) found =
+            let (c₀, found₀, reads) = H.blocks a c found in
+            let no_jump = λ (l : ℕ) (empty : c.0 ≡ []) (is : c.1 ≡ jmp l).
+              does l (found ∙ ap some (ap₂ (λ (x : List (Inst O)) (y : End C). (x, y)) empty is)) in
+            source_arrives _ m (e ∙ ap (entered ρ) found) z
+              (related c c' (ρ z) (skipped G G' c₀ c' no_jump skip found₀ there reads))
+
+    abbrev Both : Option ℕ → Option ℕ → Type 0
+    Both none l' = Unit {0}
+    Both (some a) l' = (a' : ℕ) × (l' ≡ some a') × Lands G G' a a'
+
+    Both-same : (l : Option ℕ) → Both l l
+    Both-same none = tt
+    Both-same (some a) = (a, refl, S.here)
+
+    edge : (moved : Bool) (ρ : Junk → Regs τ) (s t : State τ) (l l' : Option ℕ)
+        → (meaning π G).act s m ≡ goto π G ρ old m l
+        → (meaning π G').act t m ≡ goto π G' ρ old m l'
+        → Both l l'
+        → Trailing moved s m t m
+    edge _ _ _ _ none _ e _ _ = source_halts e
+    edge moved ρ s t (some a) l' e e' (a', is, lands) = at (get_elem? G.blocks a) refl
+      where
+        at : (o : Option (Code O C)) → get_elem? G.blocks a ≡ o → Trailing moved s m t m
+        at none missing = source_halts (e ∙ ap (entered ρ) missing)
+        at (some c) found =
+            let (c', there) = lands_in lands c found in
+            target_steps _ m (e' ∙ ap (goto π G' ρ old m) is ∙ ap (entered ρ) there)
+              λ z. catches_up lands c' there s ρ z e
+
+    mod _ (moved : Bool) (ρ : Regs τ) where
+      abbrev From : Code O C → Code O C → Type 0
+      From c c' = Trailing moved (state c ρ old) m (state c' ρ old) m
+
+      alike : (e : End C) → From ([], e) ([], e)
+      unfolding step finish
+      alike (End.jmp a) = edge moved (λ _. ρ) _ _ (some a) (some a) refl refl (Both-same (some a))
+      alike (End.jcc c a b) =
+          edge moved (λ _. ρ) _ _ _ _ refl refl
+            (Both-same (τ.holds c ρ.gpr ρ.flags >>= λ t. some (cond t a b)))
+      alike (End.either c d a b) =
+          edge moved (λ _. ρ) _ _ _ _ refl refl
+            (Both-same (
+              τ.holds c ρ.gpr ρ.flags >>= λ t.
+              τ.holds d ρ.gpr ρ.flags >>= λ u. some (cond (t || u) a b)))
+      alike (End.table i b t ls) =
+          edge moved _ _ _ _ _ refl refl (Both-same (get_elem? ls (ρ.gpr i)))
+      alike End.ret = back (restored ρ.gpr old τ.saved) refl
+        where
+          back : (b : Bool) → restored ρ.gpr old τ.saved ≡ b → From ([], End.ret) ([], End.ret)
+          back false e = source_halts (rw e refl)
+          back true e =
+              both_return (map (word_in ρ ρ.ins) (π G.id).results) (rw e refl) (rw (e, H.id) refl)
+      alike End.trap = source_halts refl
+
+      ends : {e e' : End C} → Ends G G' e e' → From ([], e) ([], e')
+      unfolding step finish
+      ends (S.same e) = alike e
+      ends (S.jumps {a} {a'} d) = edge moved (λ _. ρ) _ _ (some a) (some a') refl refl (a', refl, d)
+      ends (S.branches {a} {a'} {b} {b'} c d d') =
+          edge moved (λ _. ρ) _ _ _ _ refl refl (which (τ.holds c ρ.gpr ρ.flags))
+        where
+          which : (o : Option Bool)
+              → Both (o >>= λ t. some (cond t a b)) (o >>= λ t. some (cond t a' b'))
+          which none = tt
+          which (some true) = (a', refl, d)
+          which (some false) = (b', refl, d')
+
+      mod _ (ls ls' : List (Inst O)) (e e' : End C) (r : Reads G G' ls e ls' e') where
+        together : (x : Inst O) (after : Junk → Regs τ) (n : Mem)
+            → step π G (x ∷ ls) e ρ old m ≡ go (λ z. state (ls, e) (after z) old) n
+            → step π G' (x ∷ ls') e' ρ old m ≡ go (λ z. state (ls', e') (after z) old) n
+            → From (x ∷ ls, e) (x ∷ ls', e')
+        together _ after n p p' = target_steps _ n p' λ z.
+            source_arrives _ n p z record { memory = refl; regs = refl; first = refl; reads = r }
+
+        both : (x : Inst O) → From (x ∷ ls, e) (x ∷ ls', e')
+        unfolding step
+        both Inst.Nop = together Inst.Nop (λ _. ρ) m refl refl
+        both (Inst.Op a) = ran (perform (τ.meaning a) (core ρ m)) refl
+          where
+            ran : (o : Option (Core τ.isa))
+                → perform (τ.meaning a) (core ρ m) ≡ o
+                → From (Inst.Op a ∷ ls, e) (Inst.Op a ∷ ls', e')
+            ran none runs = source_halts (rw runs refl)
+            ran (some c) runs =
+                together (Inst.Op a) (λ _. from_core ρ c) (refill m c.mem m.world) (rw runs refl)
+                  (rw runs refl)
+        both (Inst.Move d s) = fits (eqb (holds_bits d) (holds_bits s)) refl
+          where
+            fits : (b : Bool)
+                → eqb (holds_bits d) (holds_bits s) ≡ b
+                → From (Inst.Move d s ∷ ls, e) (Inst.Move d s ∷ ls', e')
+            fits false p = source_halts (rw p refl)
+            fits true p =
+                together (Inst.Move d s) (λ _. put_both ρ d (get ρ s) (above ρ s)) m (rw p refl)
+                  (rw p refl)
+        both (Inst.Call g) = both_call g.id _ _ _ refl refl λ _ _ _ z _ _ _.
+            opens_now z record { memory = refl; regs = refl; first = refl; reads = r }
+        both (Inst.Havoc d) = together (Inst.Havoc d) _ m refl refl
+        both (Inst.Address d at) = together (Inst.Address d at) _ m refl refl
+
+    reads : {ls ls' : List (Inst O)} {e e' : End C}
+        → Reads G G' ls e ls' e'
+        → (moved : Bool) (ρ : Regs τ) → From moved ρ (ls, e) (ls', e')
+    reads (S.end d) moved ρ = ends moved ρ d
+    reads (S.line {ls} {ls'} {e} {e'} x r) moved ρ = both moved ρ ls ls' e e' r x
+    reads (S.on {l} c' there r) _ ρ =
+        target_steps _ m (jumped G' l ρ ∙ ap (entered λ _. ρ) there) λ _. reads r true ρ
+
+  onward :
+      (s : State τ) (m : Mem) (t : State τ) (n : Mem) → Related s m t n → Trailing false s m t n
+  onward s m t n r =
+      let is : state (t.lines, t.end) s.regs s.first ≡ t = rw (← r.regs, ← r.first) in
+      subst (Trailing false s m t) r.memory
+        (subst (λ u. Trailing false s m u m) is (reads s.first m r.reads false s.regs))
+
+  starts : (base : ℕ) (ws : List ℕ) (z : Junk) (m : Mem)
+      → Related ((meaning π G).enter base ws z) m ((meaning π G').enter base ws z) m
+  unfolding initial
+  starts base ws z m =
+      let alike : initial π G' base ws z ≡ initial π G base ws z = rw (H.id, H.outgoing) in
+      record {
+        memory = refl;
+        regs = alike;
+        first = ap (λ (ρ : Regs τ). ρ.gpr) alike;
+        reads = S.end (S.same _);
+      }
+
+  pub merged_refines : meaning π G ⊑ meaning π G'
+  unfolding ◌⊑◌
+  merged_refines =
+      Trails-refines _ _ Related onward (λ _. Unit {0}) H.area
+        λ base ws m at z _ _ _. opens_now z (starts base ws z _)

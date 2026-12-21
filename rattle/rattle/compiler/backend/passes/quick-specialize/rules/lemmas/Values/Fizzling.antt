@@ -1,0 +1,446 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A vector statement that can only choose, and then fault.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌
+from Rattle.specializer_rules.specs.Decoding use are_read, is_late, reads_of, rvalue_reads
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Faults use none_after, rvalue_unread
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type, type_layout
+from RattleDenotation.Denotation use
+    Flow, choose_nans, finish_with, or_fault, run_action, run_actions, run_statement
+from RattleDenotation.Expressions use Locals, gives_in, holds_of, read, with_bits
+from RattleDenotation.Vectors use
+    Plan, as_all_ones, as_index, as_vector, becomes_bytes, build, fold_from, for_lanes, in_lane,
+    is_active, just, lane_of, plan_for, read_lane, read_lane_as, read_vector, read_words, shuffled,
+    top_bit
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Operators use binary_mode
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    BinaryOp, Local, Mask, Mode, Operand, Rvalue, Ty, VectorOp, all_ones_if, any_nan, assign,
+    binary, bit_cast, cast, choose_bits, constant, copy, each_lane, first_lanes, fold, from_array,
+    get_lane, intrinsic, lane_indices, mul_add, operand, reinterpret, rounding_cast,
+    saturating_cast, set_bits, set_lane, sha256_rounds, sha256_schedule, shuffle, shuffle_by, simd,
+    swizzle, to_array, to_bitmask, to_bools, top_bits, true_lanes, truncating_cast, unary, vector
+from RattleLanguage.Types use Concrete, Declarations, same_type, scalar, simd_of
+from RattleLanguage.Value use Value, has_nan, maybe_nan
+from RattleMirOptimizer.Proofs.Hiding.Laws use drop_choice, hides_at, hides_fault
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, Relation, Secrets
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleSpecializer.Leaves use Parts, inside, lane_parts, tested_by, vector_parts
+from RattleTrees.Node use choose, fault, ret, ω
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub data Fizzles {A : Type 0} : Code A → Type 0 where
+  faults : {it : Code A} → it ≡ node fault → Fizzles it
+  chooses :
+      {it : Code A} (next : ℕ → Code A) → it ≡ node (choose ω next) → Fizzles (next 0) → Fizzles it
+
+pub fizzles_at : {A : Type 0} {s t : Code A} → s ≡ t → Fizzles t → Fizzles s
+fizzles_at p (faults q) = faults (p ∙ q)
+fizzles_at p (chooses next q later) = chooses next (p ∙ q) later
+
+pub fizzles_then : {A B : Type 0} {s : Code A} (k : A → Code B) → Fizzles s → Fizzles (s >>= k)
+fizzles_then k (faults p) = faults (ap (λ it. it >>= k) p ∙ fault-bind k)
+fizzles_then k (chooses next p later) =
+    chooses (λ choice. next choice >>= k) (ap (λ it. it >>= k) p ∙ node-bind (choose ω next) k)
+      (fizzles_then k later)
+
+pub fizzles_hides :
+    {setting : Setting} {A B : Type 0} {Q : Relation A B} {now : Secrets} {t : Code A} {s : Code B}
+    → Fizzles s
+    → Hides setting Q now t s
+fizzles_hides (faults p) = hides_at refl p hides_fault
+fizzles_hides (chooses next p later) = hides_at refl p (drop_choice ω next 0 (fizzles_hides later))
+
+after_nans : {A : Type 0} (found : Option Value) (k : ℕ → Code A)
+    → Fizzles (k 0)
+    → Fizzles (choose_nans found >>= k)
+after_nans found k later = by_test (holds_of found has_nan)
+  where
+    by_test : (test : Bool) → Fizzles (cond test (node (choose ω pure)) (pure 0) >>= k)
+    by_test false = fizzles_at (pure-bind 0 k) later
+    by_test true =
+        chooses (λ choice. pure choice >>= k) (node-bind (choose ω pure) k)
+          (fizzles_at (pure-bind 0 k) later)
+
+-- ## Lanes that touch nothing
+
+data IsCalm : Option Action → Type 0 where
+  does_nothing : IsCalm none
+  returns : {value : Value} → IsCalm (gives value)
+  picks : {next : ℕ → Option Value} → IsCalm (some (choose ω next))
+
+abbrev AreCalm : List (Option Action) → Type 0
+AreCalm [] = Unit
+AreCalm (first ∷ rest) = IsCalm first × AreCalm rest
+
+data HasCalmLanes : Option Plan → Type 0 where
+  no_plan : HasCalmLanes none
+  planned : {plan : Plan} → AreCalm plan.lanes → HasCalmLanes (some plan)
+
+calm_action : {A : Type 0} (it : Option Action) (k : Value → Code A)
+    → IsCalm it
+    → ((value : Value) → Fizzles (k value))
+    → Fizzles (run_action it >>= k)
+calm_action _ k does_nothing _ = faults (fault-bind k)
+calm_action _ k (returns {value}) later = fizzles_at (pure-bind value k) (later value)
+calm_action _ k (picks {next}) later =
+    chooses (λ choice. or_fault (next choice) >>= k) (node-bind _ k) (by_choice (next 0))
+  where
+    by_choice : (found : Option Value) → Fizzles (or_fault found >>= k)
+    by_choice none = faults (fault-bind k)
+    by_choice (some value) = fizzles_at (pure-bind value k) (later value)
+
+calm_actions : {A : Type 0} (all : List (Option Action)) (k : List Value → Code A)
+    → AreCalm all
+    → ((values : List Value) → Fizzles (k values))
+    → Fizzles (run_actions all >>= k)
+calm_actions [] k _ later = fizzles_at (pure-bind [] k) (later [])
+calm_actions (first ∷ rest) k (calm, others) later = fizzles_at (bind_assoc _ _ k) (
+    calm_action first _ calm λ value. fizzles_at (bind_assoc _ _ k) (
+      calm_actions rest _ others
+        λ values. fizzles_at (pure-bind (value ∷ values) k) (later (value ∷ values))))
+
+calm_after : {A : Type 0} (found : Option A) (next : A → Option Action)
+    → ((a : A) → IsCalm (next a))
+    → IsCalm (bind found next)
+calm_after none _ _ = does_nothing
+calm_after (some a) _ each = each a
+
+calm_if : (test : Bool) {it : Option Action} → IsCalm it → IsCalm (cond test it none)
+calm_if true calm = calm
+calm_if false _ = does_nothing
+
+plans_after : {A : Type 0} (found : Option A) (next : A → Option Plan)
+    → ((a : A) → HasCalmLanes (next a))
+    → HasCalmLanes (bind found next)
+plans_after none _ _ = no_plan
+plans_after (some a) _ each = each a
+
+plans_if : (test : Bool) {it : Option Plan} → HasCalmLanes it → HasCalmLanes (cond test it none)
+plans_if true calm = calm
+plans_if false _ = no_plan
+
+calm_lanes : (count : ℕ) (action : ℕ → Option Action)
+    → ((lane : ℕ) → IsCalm (action lane))
+    → AreCalm (for_lanes count action)
+calm_lanes zero _ _ = tt
+calm_lanes (suc count) _ each = (each 0, calm_lanes count _ λ lane. each (suc lane))
+
+calm_result : (mode : Mode) (value : Value) → IsCalm (gives_in mode value)
+calm_result any_nan (maybe_nan _ (some _)) = returns
+calm_result any_nan (maybe_nan _ none) = picks
+calm_result any_nan _ = does_nothing
+calm_result _ _ = returns
+
+calm_ones : (ty : Ty) (it : Action) → IsCalm (as_all_ones ty it)
+calm_ones (Ty.int _) (ret (Value.bool _)) = returns
+calm_ones _ _ = does_nothing
+
+-- The others either compute freely in each lane or reach memory.
+abbrev pub only_moves : VectorOp → Bool
+only_moves (each_lane _) = false
+only_moves it = is_some (vector_parts it)
+
+pub moves_or_computes : (op : VectorOp) (it : Parts VectorOp)
+    → vector_parts op ≡ some it
+    → (only_moves op ≡ true) ⊎ ((e : Rvalue) × (op ≡ each_lane e))
+moves_or_computes (each_lane e) _ _ = inr (e, refl)
+moves_or_computes _ _ found = inl (ap is_some found)
+
+mod _ (context : Context) (m : Locals) (ty : Ty) (nans : ℕ) where
+  calm_build : (action : (lane_type : Ty) (count lane : ℕ) → Option Action)
+      → ((own : Ty) (count lane : ℕ) → IsCalm (action own count lane))
+      → HasCalmLanes (build context m ty nans action)
+  calm_build action each = plans_after (concrete context ty) _ (elim [
+    | simd_of (scalar own) count ↦ planned (calm_lanes count _ (each own count))
+    | _ ↦ no_plan
+  ])
+
+  calm_shuffle : (first second : Operand) (index_for : (count lane : ℕ) → Option ℕ)
+      → HasCalmLanes (shuffled context m ty nans first second index_for)
+  calm_shuffle first second index_for = calm_build _ λ _ count lane.
+      calm_after (read_vector context m ty nans first) _ λ a.
+        calm_after (read_vector context m ty nans second) _ λ b.
+          calm_after (index_for count lane) _ λ index.
+            calm_if (same_type (scalar a.lane_type) (scalar b.lane_type))
+              (calm_after (get_elem? (a.values ++ b.values) index) gives λ _. returns)
+
+  abbrev zero_of : Ty → Option Value
+  zero_of lane = elim lane as (λ _. Option Value) [
+    | Ty.int own ↦ some (Value.int own (pos 0))
+    | _ ↦ none
+  ]
+
+  abbrev entries_of : Option ℕ → List Value → (count lane : ℕ) → Option (List Value)
+  entries_of block values count lane = elim block as (λ _. Option (List Value)) [
+    | some size ↦
+        only_if (eqb (length values) count && eqb (count % size) 0)
+          (take size (drop (lane / size * size) values))
+    | none ↦ some values
+  ]
+
+  abbrev folded : BinaryOp → Value → Option Plan
+  folded operator total = some (record {
+    lanes = [ gives_in (binary_mode operator) total ];
+    result = λ values. get_or values 0 Value.unit;
+  })
+
+  is_calm : (op : VectorOp) → only_moves op ≡ true → HasCalmLanes (plan_for context m ty nans op)
+  is_calm (all_ones_if _) _ = calm_build _ λ own _ _. calm_after _ _ (calm_ones own)
+  is_calm lane_indices _ =
+      calm_build _ (elim [ Ty.int _ ↦ λ _ _. returns | _ ↦ λ _ _. does_nothing ])
+  is_calm (VectorOp.select mask a b) _ = calm_build _ λ own count lane.
+      calm_after (is_active context m ty nans mask count lane) _ λ _.
+        calm_after (read_lane_as context m ty nans own a count lane) _
+          λ _. calm_after (read_lane_as context m ty nans own b count lane) _ λ _. returns
+  is_calm (fold operator start source) _ =
+      plans_after (read_vector context m ty nans source) _ λ it.
+        plans_after (read context m start) _ λ first.
+          plans_after (fold_from operator first it.values) (folded operator)
+            λ total. planned (calm_result (binary_mode operator) total, tt)
+  is_calm (get_lane source position) _ = plans_after (read_vector context m ty nans source) _ λ it.
+      plans_after (bind (read context m position) as_index) _
+        λ index. plans_after (get_elem? it.values index) just λ _. planned tt
+  is_calm (set_lane source position new) _ = calm_build _ λ own count lane.
+      calm_after (bind (read context m position) as_index) _ λ index.
+        calm_after (read_lane_as context m ty nans own source count lane) _
+          λ _. calm_after (read context m new) _ λ _. calm_if (ltb index count) returns
+  is_calm (shuffle first second _) _ = calm_shuffle first second _
+  is_calm (shuffle_by first second _) _ = calm_shuffle first second _
+  is_calm (swizzle block table indices) _ = calm_build _ λ _ count lane.
+      calm_after (read_vector context m ty nans table) _ λ it.
+        calm_after (bind (read_lane context m ty nans indices count lane) as_index) _ λ index.
+          calm_after (zero_of it.lane_type) _
+            λ _. calm_after (entries_of block it.values count lane) _ λ _. returns
+  is_calm (to_bools mask) _ =
+      calm_build _
+        λ _ count lane. calm_after (is_active context m ty nans mask count lane) _ λ _. returns
+  is_calm (to_bitmask mask) _ =
+      plans_after
+        (bind (read_vector context m ty nans mask) λ it.
+          traverse {B = Bool} (elim [ Value.bool holds ↦ some holds | other ↦ top_bit other ])
+            it.values)
+        _ λ active. plans_if (leb (length active) 64) (planned tt)
+  is_calm (from_array source) _ =
+      plans_after (read context m source) _
+        (elim [ Value.aggregate (Concrete.array_of _ _) _ _ ↦ planned tt | _ ↦ no_plan ])
+  is_calm (to_array source) _ =
+      plans_after (read context m source) _
+        (elim [ Value.aggregate (simd_of _ _) _ _ ↦ planned tt | _ ↦ no_plan ])
+  is_calm (reinterpret source) _ = plans_after (read_vector context m ty nans source) _ λ it.
+      plans_after (type_layout context (simd it.lane_type (length it.values))) _ λ old.
+        plans_after (type_layout context ty) _ λ new.
+          plans_after (bind (bind (read context m source) (old.encode nans)) new.decode) _
+            λ value. plans_if (eqb old.size new.size && is_some (as_vector value)) (planned tt)
+  is_calm (sha256_rounds state words) _ =
+      plans_after (read_words context m ty nans 8 state) _
+        λ _. plans_after (read_words context m ty nans 4 words) _ λ _. planned tt
+  is_calm (sha256_schedule words) _ =
+      plans_after (read_words context m ty nans 16 words) _ λ _. planned tt
+  is_calm _ never = absurd (cc only never)
+
+-- ## Operands without a value
+
+has_no_lanes : (declarations : Declarations) (lane : Ty)
+    → layout_of declarations (simd_of (scalar lane) 0) ≡ none
+has_no_lanes _ Ty.unit = refl
+has_no_lanes _ _ = refl
+
+unread_in_lanes : (context : Context) (m : Locals) (count lane : ℕ) (all : List Operand)
+    → are_read context m all ≡ false
+    → are_read context (λ local. bind (m local) (lane_of count lane)) all ≡ false
+unread_in_lanes _ _ _ _ [] p = p
+unread_in_lanes context m count lane (copy _ ∷ rest) p =
+    grind_qf only (p, unread_in_lanes context m count lane rest)
+unread_in_lanes context m count lane (constant _ _ ∷ rest) p =
+    grind_qf only (p, unread_in_lanes context m count lane rest)
+
+lane_reads : (e : Rvalue) (it : Parts Rvalue)
+    → lane_parts e ≡ some it
+    → (rvalue_reads e ≡ it.operands) × (is_late (assign 0 e) ≡ false)
+lane_reads (operand _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (unary _ _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (binary _ _ _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (cast _ _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (truncating_cast _ _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (mul_add _ _ _ _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (saturating_cast _ _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (bit_cast _ _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (rounding_cast _ _ _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (choose_bits _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads (intrinsic _ _) it is = (rw (← some-injective _ it is), refl)
+lane_reads _ _ never = absurd (cc only never)
+
+abbrev pub read_by : {A : Type 0} → Option (Parts A) → List Operand
+read_by (some it) = it.operands
+read_by none = []
+
+pub reads_of_vector :
+    (x : Local) (op : VectorOp) → reads_of (vector x op) ≡ read_by (vector_parts op)
+reads_of_vector _ op = by_parts (vector_parts op) refl
+  where
+    by_parts : (found : Option (Parts VectorOp))
+        → vector_parts op ≡ found
+        → reads_of (vector 0 op) ≡ read_by (vector_parts op)
+    by_parts none is = rw is
+    by_parts (some _) is = rw is
+
+mod _ (context : Context) (m : Locals) (ty : Ty) (nans : ℕ) where
+  -- Its first lane faults, or it has none, and then no value has the destination's type.
+  abbrev Stops : Option Plan → Type 0
+  Stops none = Unit
+  Stops (some plan) =
+      ((rest : List (Option Action)) × (plan.lanes ≡ none ∷ rest))
+      ⊎ ((plan.lanes ≡ []) × (type_layout context ty ≡ none))
+
+  stops_build : (action : (lane_type : Ty) (count lane : ℕ) → Option Action)
+      → ((own : Ty) (count : ℕ) → action own count 0 ≡ none)
+      → Stops (build context m ty nans action)
+  stops_build action first = by_type (concrete context ty) refl
+    where
+      by_type : (found : Option Concrete)
+          → concrete context ty ≡ found
+          → Stops (build context m ty nans action)
+      by_type (some (simd_of (scalar own) zero)) is =
+          rw is (inr (refl, rw is (has_no_lanes context.declarations own)))
+      by_type (some (simd_of (scalar own) (suc count))) is = rw is (
+          inl
+            (for_lanes count λ lane. action own (suc count) (suc lane), rw (first own (suc count))))
+      by_type _ is = rw is tt
+
+  has_no_plan : {it : Option Plan} → it ≡ none → Stops it
+  has_no_plan is = rw is tt
+
+  lane_stops : (e : Rvalue) (count : ℕ)
+      → are_read context m (read_by (lane_parts e)) ≡ false
+      → in_lane context m ty nans e count 0 ≡ none
+  lane_stops e count p = by_parts (lane_parts e) refl
+    where
+      by_parts : (found : Option (Parts Rvalue))
+          → lane_parts e ≡ found
+          → in_lane context m ty nans e count 0 ≡ none
+      by_parts none is = let never = rw is at p in absurd (cc only never)
+      by_parts (some it) is =
+          let unread =
+            rvalue_unread context (λ local. bind (m local) (lane_of count 0)) e
+              (lane_reads e it is).1
+              (rw (lane_reads e it is).0
+                (unread_in_lanes context m count 0 it.operands (rw is at p))) in
+          grind_qf only unread
+
+  same_reads : (make : Rvalue → VectorOp) (found : Option (Parts Rvalue))
+      → read_by (inside make found) ≡ read_by found
+  same_reads _ none = refl
+  same_reads _ (some _) = refl
+
+  is_inactive : (mask : Mask) (count lane : ℕ)
+      → read context m (tested_by mask) ≡ none
+      → is_active context m ty nans mask count lane ≡ none
+  is_inactive (true_lanes _) _ _ p = rw p
+  is_inactive (top_bits _) _ _ p = rw p
+  is_inactive (set_bits _) _ _ p = rw p
+  is_inactive (first_lanes _) _ _ p = rw p
+
+  stops : (op : VectorOp)
+      → are_read context m (read_by (vector_parts op)) ≡ false
+      → Stops (plan_for context m ty nans op)
+  stops (each_lane e) p =
+      stops_build _ λ _ count. lane_stops e count (rw (same_reads each_lane (lane_parts e)) at p)
+  stops (all_ones_if e) p =
+      stops_build _
+        λ _ count. rw (lane_stops e count (rw (same_reads all_ones_if (lane_parts e)) at p))
+  stops (VectorOp.select mask _ _) p =
+      stops_build _ λ _ count. grind_qf only (p, is_inactive mask count 0)
+  stops (to_bools mask) p = stops_build _ λ _ count. grind_qf only (p, is_inactive mask count 0)
+  stops (set_lane _ _ _) p = stops_build _ λ _ _. grind_qf only p
+  stops (shuffle _ _ _) p = stops_build _ λ _ _. grind_qf only p
+  stops (shuffle_by _ _ _) p = stops_build _ λ _ _. grind_qf only p
+  stops (swizzle _ _ _) p = stops_build _ λ _ _. grind_qf only p
+  stops (fold _ _ _) p = has_no_plan (grind_qf only p)
+  stops (get_lane _ _) p = has_no_plan (grind_qf only p)
+  stops (to_bitmask _) p = has_no_plan (grind_qf only p)
+  stops (from_array _) p = has_no_plan (grind_qf only p)
+  stops (to_array _) p = has_no_plan (grind_qf only p)
+  stops (reinterpret _) p = has_no_plan (grind_qf only p)
+  stops (sha256_rounds _ _) p = has_no_plan (grind_qf only p)
+  stops (sha256_schedule _) p = has_no_plan (grind_qf only p)
+  stops _ never = absurd (cc only never)
+
+-- ## The statement
+
+mod _ (context : Context) (types : List Ty) (m : Locals) (x : Local) (op : VectorOp) where
+  abbrev carrying_out : Plan → Code Flow
+  carrying_out plan =
+      run_actions plan.lanes >>= λ lanes. finish_with context types m x (plan.result lanes)
+
+  by_plan :
+      Fizzles
+        (or_fault (bind (get_elem? types x) λ ty. plan_for context m ty 0 op) >>= carrying_out)
+      → Fizzles (run_statement context types (vector x op) m)
+  by_plan = after_nans (bind (becomes_bytes op) (read context m)) _
+
+  pub without_plan :
+      bind (get_elem? types x) (λ ty. plan_for context m ty 0 op) ≡ none
+      → Fizzles (run_statement context types (vector x op) m)
+  without_plan is = by_plan (faults (rw is (fault-bind carrying_out)))
+
+  mod _ (ty : Ty) (typed : get_elem? types x ≡ some ty) where
+    never_fits :
+        type_layout context ty ≡ none
+        → (value : Value) → Fizzles (finish_with context types m x value)
+    never_fits missing _ = faults (rw (typed, missing))
+
+    by_typed_plan :
+        Fizzles (or_fault (plan_for context m ty 0 op) >>= carrying_out)
+        → Fizzles (run_statement context types (vector x op) m)
+    by_typed_plan later = by_plan (
+        fizzles_at
+          (ap (λ it. or_fault (bind it λ own. plan_for context m own 0 op) >>= carrying_out) typed)
+          later)
+
+    pub without_layout :
+        type_layout context ty ≡ none
+        → only_moves op ≡ true
+        → Fizzles (run_statement context types (vector x op) m)
+    without_layout missing moves =
+        by_typed_plan (calmly (plan_for context m ty 0 op) (is_calm context m ty 0 op moves))
+      where
+        calmly :
+            (found : Option Plan) → HasCalmLanes found → Fizzles (or_fault found >>= carrying_out)
+        calmly _ no_plan = faults (fault-bind carrying_out)
+        calmly _ (planned {plan} calm) =
+            fizzles_at (pure-bind plan carrying_out)
+              (calm_actions plan.lanes _ calm λ lanes. never_fits missing (plan.result lanes))
+
+    stopped : (found : Option Plan)
+        → Stops context m ty 0 found
+        → Fizzles (or_fault found >>= carrying_out)
+    stopped none _ = faults (fault-bind carrying_out)
+    stopped (some plan) (inl (rest, is)) =
+        fizzles_at (pure-bind plan carrying_out) (rw is (fizzles_then _ (faults (fault-bind _))))
+    stopped (some plan) (inr (is, missing)) =
+        fizzles_at (pure-bind plan carrying_out)
+          (rw is (fizzles_at (pure-bind [] _) (never_fits missing (plan.result []))))
+
+  pub without_operand :
+      are_read context m (read_by (vector_parts op)) ≡ false
+      → Fizzles (run_statement context types (vector x op) m)
+  without_operand unread = by_type (get_elem? types x) refl
+    where
+      by_type : (found : Option Ty)
+          → get_elem? types x ≡ found
+          → Fizzles (run_statement context types (vector x op) m)
+      by_type none is = without_plan (rw is)
+      by_type (some ty) is = by_typed_plan ty is (stopped ty is _ (stops context m ty 0 op unread))

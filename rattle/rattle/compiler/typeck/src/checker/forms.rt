@@ -1,0 +1,539 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Paths that don't say which form they mean.
+//!
+//! `Box<str>` and `Box<T>` are different structs, and `AsRef<str>` and `AsRef<T>` are different traits.
+//! Each first one is a form of the second, its origin. `Box::leak` and `x.as_ref()` could mean either.
+
+ghost { from Rattle.typeck.specs.Forms use Continues, HasSite, HasSketch };
+ghost { from Rattle.typeck.specs.Ids use Grows, HasAnyTy, HasExpr, HasId, HasTy, HasTys, HasValue };
+ghost { from Rattle.types.specs.Closure.Closed use parameters_at };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::Checker;
+use super::calls::Site;
+use super::derefs::Derefs;
+use super::steps::{Rest, Step, done};
+use crate::{Error, Expr};
+use base::{ItemId, SmallVec, Span};
+use resolve::Value;
+use syntax::Path;
+use traits::Implements;
+use types::{Head, ItemKind, Owner, Ty, UnknownKind};
+
+/// What a path's function would take and give in one form. Making it adds no goal.
+#[derive(Clone, Copy)]
+pub(super) struct Sketch {
+    signature: Ty,
+    result: Ty,
+    first_parameter: Option<Ty>,
+    /// `Self: Trait`, if the function is a trait's.
+    bound: Option<Ty>,
+}
+
+#[derive(Clone, Copy)]
+enum Choice {
+    /// The origin, or one of its forms.
+    Item(ItemId),
+    /// The function is a trait's, and its `Self` is left to be inferred.
+    Open,
+    Unclear,
+}
+
+impl<'src> Checker<'src> {
+    /// Starts the call, unless only the origin can be meant.
+    #[inline(never)]
+    pub(super) fn call_through_origin(
+        &mut self,
+        site: Site<'src>,
+        path: Path<'src>,
+        origin: ItemId,
+    ) -> Option<Step>
+        requires { HasSite self.old.cx site }
+        ensures {
+            Grows self.old.cx self.new.cx × IfSome result (Continues self.old.cx self.new.cx)
+        }
+    {
+        let hint = match self.sketch(path, origin) {
+            Ok(Some(it)) if self.may_mean_form(it, origin) => {
+                if self
+                    .form_of_result(it, path, origin, site.expected)
+                    .is_some()
+                {
+                    return Some(self.call_in_form(site, path, origin, None));
+                }
+                self.hint_for_argument(it, site.expected)
+            }
+            Ok(_) => return None,
+            Err(_) => None,
+        };
+        match site.arguments.get(0) {
+            Some(first) => Some(self.expr(first, hint, Rest::FirstArgument(site, path, origin))),
+            None => Some(self.call_in_form(site, path, origin, None)),
+        }
+    }
+
+    fn may_mean_form(&self, sketch: Sketch, origin: ItemId) -> bool
+        requires { HasSketch self.now.cx sketch }
+    {
+        self.cx.is_trait(origin)
+            || self.takes_self(sketch, origin)
+            || sketch.bound.is_some() && self.gives_self(sketch, origin)
+    }
+
+    /// What the origin's function would expect of its first argument.
+    fn hint_for_argument(&mut self, sketch: Sketch, expected: Option<Ty>) -> Option<Ty>
+        requires { HasSketch self.old.cx sketch × HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        self.anticipate(sketch.result, expected);
+        if let Some(wanted) = expected {
+            let signature = SmallVec::from_slice(self.cx.children(sketch.signature));
+            self.pass_to_parameters(signature.as_slice(), 1, sketch.result, wanted);
+        }
+        sketch.first_parameter
+    }
+
+    /// For a function such as `clone`, an expected form comes before the argument's.
+    fn form_of_result(
+        &mut self,
+        sketch: Sketch,
+        path: Path<'src>,
+        origin: ItemId,
+        expected: Option<Ty>,
+    ) -> Option<ItemId>
+        requires { HasSketch self.old.cx sketch × HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if !self.takes_self(sketch, origin) || !self.gives_self(sketch, origin) {
+            return None;
+        }
+        let form = self.form_of(expected?, origin)?;
+        if form != origin && self.sketch(path, form).is_ok() {
+            Some(form)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn call_in_form(
+        &mut self,
+        site: Site<'src>,
+        path: Path<'src>,
+        origin: ItemId,
+        first: Option<Expr>,
+    ) -> Step
+        requires { HasSite self.old.cx site × IfSome first (HasExpr self.old.cx) }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let choice = self.choose(path, origin, first, site.expected);
+        let Some(value) = self.chosen_value(path, origin, choice) else {
+            return done(self.stand_in(site.span));
+        };
+        if let Value::Item(id, types) = value
+            && let Some(step) = self.call_item(site, id, types.as_slice(), first)
+        {
+            return step;
+        }
+        done(self.reject(site.span, Error::WrongConstructor))
+    }
+
+    /// For a path that isn't called.
+    #[inline(never)]
+    pub(super) fn value_in_any_form(&mut self, path: Path<'src>, origin: ItemId) -> Option<Value>
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasValue self.new.cx) }
+    {
+        let choice = match self.sketch(path, origin) {
+            Ok(Some(it))
+                if it.bound.is_some() && (self.cx.is_trait(origin) || !self.is_assumed(it)) =>
+                Choice::Open,
+            _ => Choice::Item(origin),
+        };
+        self.chosen_value(path, origin, choice)
+    }
+
+    /// The first argument decides if it stands for `self`. Otherwise the expected type does.
+    fn choose(
+        &mut self,
+        path: Path<'src>,
+        origin: ItemId,
+        first: Option<Expr>,
+        expected: Option<Ty>,
+    ) -> Choice
+        requires { IfSome first (HasExpr self.old.cx) × HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if self.cx.is_trait(origin) {
+            return Choice::Open;
+        }
+
+        let is_of_origin = match self.sketch(path, origin) {
+            Ok(Some(it)) if !self.takes_self(it, origin) => {
+                return match self.choose_by_result(path, origin, first, expected) {
+                    Choice::Item(id) if id == origin => Choice::Item(id),
+                    _ if self.is_assumed(it) => Choice::Unclear,
+                    choice => choice,
+                };
+            }
+            Ok(Some(it)) => match self.form_of_result(it, path, origin, expected) {
+                Some(form) => return Choice::Item(form),
+                None => true,
+            },
+            other => other.is_ok(),
+        };
+        if let Some(argument) = first
+            && let Some(form) = self.form_behind(argument, origin)
+        {
+            return Choice::Item(form);
+        }
+        match expected {
+            Some(wanted) if !is_of_origin => Choice::Item(
+                self.form_of(wanted, origin).unwrap_or(origin),
+            ),
+            _ => Choice::Item(origin),
+        }
+    }
+
+    /// For a function such as `from`. The origin's result may coerce to a form, so the origin is never
+    /// chosen while a form with an impl of its own could still be meant.
+    fn choose_by_result(
+        &mut self,
+        path: Path<'src>,
+        origin: ItemId,
+        first: Option<Expr>,
+        expected: Option<Ty>,
+    ) -> Choice
+        requires { IfSome first (HasExpr self.old.cx) × HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let mut if_rivaled = Choice::Open;
+        if let Some(wanted) = expected
+            && let Some(form) = self.form_of(wanted, origin)
+        {
+            if form != origin && self.may_call(path, form, first, expected) {
+                return Choice::Item(form);
+            }
+            if form != origin || !self.holds_unknown(wanted) {
+                return Choice::Item(origin);
+            }
+            if_rivaled = Choice::Unclear;
+        }
+
+        if first.is_some() && self.may_call_any_form(path, origin, first) {
+            if_rivaled
+        } else {
+            Choice::Item(origin)
+        }
+    }
+
+    fn may_call_any_form(&mut self, path: Path<'src>, origin: ItemId, first: Option<Expr>) -> bool
+        requires { IfSome first (HasExpr self.old.cx) }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let forms = self.cx.scope().forms_of(origin);
+        for &form in forms.as_slice() {
+            if self.may_call(path, form, first, None) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the form may implement the function's trait, at this argument and this result.
+    fn may_call(
+        &mut self,
+        path: Path<'src>,
+        form: ItemId,
+        first: Option<Expr>,
+        expected: Option<Ty>,
+    ) -> bool
+        requires { IfSome first (HasExpr self.old.cx) × HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let sketch = match self.sketch(path, form) {
+            Ok(Some(it)) => it,
+            Ok(None) => return false,
+            Err(error) => return error == resolve::Error::AmbiguousName,
+        };
+        let Some(bound) = sketch.bound else {
+            return true;
+        };
+
+        self.anticipate(sketch.result, expected);
+        if let (Some(parameter), Some(argument)) = (sketch.first_parameter, first)
+            && matches!(self.cx.head(parameter), Head::Unknown(_))
+        {
+            self.cx.unify(parameter, self.cx.ty(argument));
+        }
+        self.cx.may_hold(bound)
+    }
+
+    fn chosen_value(&mut self, path: Path<'src>, origin: ItemId, choice: Choice) -> Option<Value>
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasValue self.new.cx) }
+    {
+        let span = self.at(path.span());
+        match choice {
+            Choice::Item(form) => self.resolve_path(path, false, Some(form)),
+            Choice::Open => self.open_value(span, path, origin),
+            Choice::Unclear => {
+                self.report(span, Error::AnnotationNeeded);
+                None
+            }
+        }
+    }
+
+    /// The trait's own function. What its `Self` turns out to be is checked at the end.
+    fn open_value(&mut self, span: Span, path: Path<'src>, origin: ItemId) -> Option<Value>
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasValue self.new.cx) }
+    {
+        let Ok(
+            Some(
+                Sketch {
+                    bound: Some(bound),
+                    ..
+                },
+            ),
+        ) = self.sketch(path, origin)
+        else {
+            return self.resolve_value(path);
+        };
+        let Some((trait_id, subject)) = self.cx.as_bound(bound) else {
+            return self.resolve_value(path);
+        };
+
+        let value = self.resolve_path(path, false, Some(trait_id))?;
+        if let Value::Item(_, types) = &value {
+            let plain = if trait_id == origin { bound } else { subject };
+            self.cx
+                .keep_open_path(span, self.cx.type_at(types.as_slice(), 0), plain);
+        }
+        Some(value)
+    }
+
+    /// A type that nothing has decided is the origin.
+    pub(super) fn default_open_paths(&mut self)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let mut index = 0;
+        while let Some(&(_, self_ty, plain)) = self.cx.open_paths().get(index) {
+            if matches!(
+                (self.cx.head(self_ty), self.cx.head(plain)),
+                (Head::Unknown(_), Head::Named(_))
+            ) {
+                self.cx.unify(self_ty, plain);
+                self.solve();
+            }
+            index += 1;
+        }
+    }
+
+    pub(super) fn check_open_paths(&mut self)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let mut index = 0;
+        while let Some(&(span, self_ty, plain)) = self.cx.open_paths().get(index) {
+            self.check_open_path(span, self_ty, plain);
+            index += 1;
+        }
+    }
+
+    /// A type's path has to have given one of its forms. A trait's was taken for the origin, so no
+    /// form may fit too.
+    fn check_open_path(&mut self, span: Span, self_ty: Ty, plain: Ty)
+        requires { HasTy self.old.cx self_ty × HasTy self.old.cx plain }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        match self.cx.head(plain) {
+            Head::Named(origin) => {
+                if self.form_of(self_ty, origin).is_none() {
+                    self.expect(span, plain, self_ty);
+                }
+            }
+            Head::Bound { trait_id, .. } => {
+                if self.may_implement_form(self_ty, trait_id) {
+                    self.report(span, Error::AnnotationNeeded);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the `_` of an `AsRef<_>` could stand for something with no size, so that no sole impl decides it.
+    pub(super) fn may_mean_other_trait(&mut self, bound: Ty) -> bool
+        requires { HasTy self.old.cx bound }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (Head::Bound { trait_id, .. }, &[subject, argument, ..]) = self.cx.node(bound) else {
+            return false;
+        };
+        self.cx.unknown_kind(argument) == Some(UnknownKind::Any)
+            && self.may_implement_form(subject, trait_id)
+    }
+
+    fn may_implement_form(&mut self, ty: Ty, origin: ItemId) -> bool
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let forms = self.cx.scope().forms_of(origin);
+        for &form in forms.as_slice() {
+            if self.cx.is_trait(form) && !matches!(self.cx.probe(form, ty), Implements::No) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// It is `None` if the member isn't a function, or takes its first argument in place.
+    fn sketch(&mut self, path: Path<'src>, form: ItemId) -> Result<Option<Sketch>, resolve::Error>
+        ensures {
+            Grows self.old.cx self.new.cx × IfOk result (λ it. IfSome it (HasSketch self.new.cx))
+        }
+    {
+        let sketch = match self.cx.resolve_in_form(path, form) {
+            Ok(Value::Item(id, types)) => Ok(self.sketch_of(id, types.as_slice())),
+            Ok(_) => Ok(None),
+            Err((_, error)) => Err(error),
+        };
+        self.cx.drop_new_goals();
+        sketch
+    }
+
+    fn sketch_of(&mut self, id: ItemId, types: &[Ty]) -> Option<Sketch>
+        requires {
+            HasId self.old.cx id
+            × HasTys self.old.cx types.now
+            × (parameters_at self.old.cx.items id ≤ length types.now)
+        }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasSketch self.new.cx) }
+    {
+        let function = self.cx.item(id);
+        let (ItemKind::Function(declared), None) = (function.kind(), function.constant()) else {
+            return None;
+        };
+
+        let (signature, parts) = self.cx.instantiate_function(function, declared.ty(), types);
+        let first_parameter = parts.as_slice().get(1).copied();
+        if matches!(first_parameter, Some(ty) if self.owned_by(ty).is_some()) {
+            return None;
+        }
+
+        let bound = self.owner_bound(declared.owner(), function.generics().inherited(), types);
+        Some(Sketch {
+            signature,
+            result: parts.as_slice()[0],
+            first_parameter,
+            bound,
+        })
+    }
+
+    /// A trait's function has that trait's arguments first, and the last of those is its witness.
+    fn owner_bound(&mut self, owner: Owner, inherited: u32, types: &[Ty]) -> Option<Ty>
+        requires { HasTys self.old.cx types.now }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        let (Owner::Trait(trait_id, _) | Owner::Final(trait_id)) = owner else {
+            return None;
+        };
+        let count = (inherited as usize).saturating_sub(1);
+        if count > types.len() || !self.cx.is_trait(trait_id) {
+            self.cx.note_flaw();
+            return None;
+        }
+        Some(self.cx.bound(trait_id, true, &types[..count]))
+    }
+
+    /// Whether the first parameter is `Self`, or a reference to it.
+    fn takes_self(&self, sketch: Sketch, origin: ItemId) -> bool
+        requires { HasSketch self.now.cx sketch }
+    {
+        let Some(mut ty) = sketch.first_parameter else {
+            return false;
+        };
+        if let Some((_, pointee)) = self.cx.as_reference(ty) {
+            ty = pointee;
+        }
+        self.is_self(sketch, ty, origin)
+    }
+
+    fn gives_self(&self, sketch: Sketch, origin: ItemId) -> bool
+        requires { HasSketch self.now.cx sketch }
+    {
+        self.is_self(sketch, sketch.result, origin)
+    }
+
+    fn is_self(&self, sketch: Sketch, ty: Ty, origin: ItemId) -> bool
+        requires { HasSketch self.now.cx sketch × HasTy self.now.cx ty }
+    {
+        match sketch.bound {
+            Some(bound) => self.cx.are_equal(ty, self.cx.child(bound, 0)),
+            None => self.cx.head(ty) == Head::Named(origin),
+        }
+    }
+
+    fn is_assumed(&self, sketch: Sketch) -> bool
+        requires { HasSketch self.now.cx sketch }
+    {
+        if let Some(bound) = sketch.bound
+            && let Some((trait_id, subject)) = self.cx.as_bound(bound)
+        {
+            return self.may_be_assumed(trait_id, subject);
+        }
+        false
+    }
+
+    /// Whether a bound may give this type the trait, in some form. That form would come before any that
+    /// an impl gives, so the expected type can't pick.
+    pub(super) fn may_be_assumed(&self, trait_id: ItemId, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.cx.is_too_large(ty)
+            || self.cx.assumes_within(trait_id, ty)
+            || self
+                .cx
+                .any_part(&[ty], |part| matches!(self.cx.head(part), Head::Part(_)))
+    }
+
+    /// The first form that dereferencing a value leads to.
+    fn form_behind(&mut self, value: Expr, origin: ItemId) -> Option<ItemId>
+        requires { HasExpr self.old.cx value }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (mut place, mut derefs) = (value, Derefs::new());
+        loop {
+            if let Some(form) = self.form_of(self.cx.ty(place), origin) {
+                return Some(form);
+            }
+            let Some(next) = self.next_deref(&mut derefs, place) else {
+                break;
+            };
+            place = next;
+        }
+
+        self.cx.scope().tail_reference_of(origin)?;
+        let target = self.unsized_target(place)?;
+        self.form_of(self.cx.ty(target), origin)
+    }
+
+    /// The type's item, if that is the origin or one of its forms.
+    fn form_of(&mut self, ty: Ty, origin: ItemId) -> Option<ItemId>
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        match self.head(ty) {
+            Head::Named(id) if self.cx.scope().origin_of(id) == origin => Some(id),
+            _ => None,
+        }
+    }
+
+    /// As `Box<_>` does, where the `_` might stand for something with no size.
+    pub(super) fn holds_unknown(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        match self.cx.children(ty).first() {
+            Some(&held) => self.cx.unknown_kind(held) == Some(UnknownKind::Any),
+            None => false,
+        }
+    }
+}

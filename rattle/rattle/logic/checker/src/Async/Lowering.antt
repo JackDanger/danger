@@ -1,0 +1,96 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR of an `async fn`'s own steps. Local 0 points to the frame, and local 1 to the context.
+mod Lowering {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from RattleChecker.Steps {𝓁} use
+    Await, Housing, Kept, TaskStep, Variable, await, copied, find_again, in_slot, leave_frame,
+    passed_in, pointing, reside
+from RattleChecker.Tables {𝓁} use LocalUse, Tables, an_address, callee, info, mir_of_local
+from RattleChecker.Tests use nth
+use RattleLanguage.Syntax as Mir
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+
+mod _ (P : Tables) where
+  abbrev pub slot_use : (slot : ℕ) → LocalUse
+  slot_use = nth an_address P.frame.slots
+
+  abbrev pub whole_frame : Mir.Place
+  whole_frame = Mir.deref (Mir.copy 0) P.frame.mir
+
+  -- Field 0 is the state.
+  abbrev pub slot_place : (slot : ℕ) → Mir.Place
+  slot_place slot = Mir.field_of whole_frame 0 (suc slot)
+
+  abbrev pub point_at : (local slot : ℕ) → Mir.Statement
+  point_at x slot = Mir.assign x (Mir.address_of (slot_place slot))
+
+  abbrev pub set_state : ℕ → Mir.Statement
+  set_state k = Mir.store (Mir.field_of whole_frame 0 0) (Mir.constant (Mir.Ty.int Mir.u32) k)
+
+  -- The cursor is a scratch local that points to a slot.
+  abbrev pub at_cursor : LocalUse → Mir.Place
+  at_cursor it = Mir.deref (Mir.copy P.frame.cursor) (mir_of_local P it)
+
+  abbrev pub save_code : List Kept → (rest : Mir.Body) → Mir.Body
+  save_code [] rest = rest
+  save_code (pointing _ _ ∷ more) rest = save_code more rest
+  save_code (copied x slot ∷ more) rest =
+      Mir.seq (point_at P.frame.cursor slot)
+        (Mir.seq (Mir.store (at_cursor (slot_use slot)) (Mir.copy x)) (save_code more rest))
+
+  abbrev pub restore_code : List Kept → (rest : Mir.Body) → Mir.Body
+  restore_code [] rest = rest
+  restore_code (pointing x slot ∷ more) rest = Mir.seq (point_at x slot) (restore_code more rest)
+  restore_code (copied x slot ∷ more) rest =
+      Mir.seq (point_at P.frame.cursor slot)
+        (Mir.seq (Mir.assign x (Mir.load (at_cursor (slot_use slot)))) (restore_code more rest))
+
+  -- The last local has the result.
+  abbrev pub result_local : ℕ
+  result_local = P.local_count - 1
+
+  -- `Pending` is variant 0 of `Poll`, and `Ready` is variant 1.
+  abbrev pub return_pending : Mir.Body
+  return_pending =
+      Mir.seq (Mir.assign result_local (Mir.construct (info P P.result.type).mir 0 []))
+        (Mir.seq (Mir.return (Mir.copy result_local)) Mir.skip)
+
+  abbrev pub suspend_code : Await → Mir.Body
+  suspend_code a = save_code a.kept (Mir.seq (set_state a.state) return_pending)
+
+  abbrev pub unless_pending : Await → (rest : Mir.Body) → Mir.Body
+  unless_pending a rest = Mir.seq (Mir.assign P.frame.tag (Mir.variant_of (Mir.copy a.polled))) (
+      Mir.seq
+        (Mir.switch (Mir.copy P.frame.tag)
+          (Mir.arm [ 0 ] (suspend_code a) (Mir.otherwise Mir.skip)))
+        (Mir.seq (Mir.assign a.destination (Mir.extract (Mir.copy a.polled) 1 0)) rest))
+
+  abbrev pub poll_call : Await → Mir.Statement
+  poll_call a = Mir.call a.polled (callee P a.callee).name [ Mir.copy a.future, Mir.copy 1 ]
+
+  abbrev pub poll_code : Await → (rest : Mir.Body) → Mir.Body
+  poll_code a rest = Mir.seq (poll_call a) (unless_pending a rest)
+
+  -- What follows an `await`'s label.
+  abbrev pub resume_code : Await → (rest : Mir.Body) → Mir.Body
+  resume_code a rest = restore_code a.kept (poll_code a rest)
+
+  -- Only a resume enters this branch.
+  abbrev pub if_resumed : Await → Mir.Statement
+  if_resumed a =
+      Mir.Statement.cond (Mir.constant Mir.Ty.bool 0)
+        (Mir.seq (Mir.label a.state) (restore_code a.kept Mir.skip)) Mir.skip
+
+  abbrev pub reside_code : Variable → Housing → (rest : Mir.Body) → Mir.Body
+  reside_code x (in_slot slot) rest = Mir.seq (point_at x slot) rest
+  reside_code _ passed_in rest = rest
+
+  abbrev pub task_code : TaskStep → (rest : Mir.Body) → Mir.Body
+  task_code (reside it _) rest = reside_code it.variable it.housing rest
+  task_code (find_again x slot) rest = Mir.seq (point_at x slot) rest
+  task_code (await a _) rest = Mir.seq (if_resumed a) (poll_code a rest)
+  task_code (leave_frame true) rest = Mir.seq (set_state P.frame.finished) rest
+  task_code _ rest = rest

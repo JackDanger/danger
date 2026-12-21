@@ -1,0 +1,515 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The source's accesses to promoted storage are private steps, which the target's locals follow.
+
+from Prim.Native.Nat use max, min, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Action, Context, gives, performs, with_layout
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, choose_nans, finish_with, normally, or_fault, run_action, run_body, run_statement
+from RattleDenotation.Expressions use
+    Locals, evaluate, needed_align, offset_by, read, store_action, update, with_place
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, Call, Op, on_memory
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, from_offset, overwrite, range
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Shape, read_variant, variant_of_tag
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Bytes use overwrite_inside, same_number
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Place, Rvalue, assign, constant, copy, load, store, u32, variant_at, ◌⨾◌
+from RattleLanguage.Target use int_align
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, has_nan, int, uninit, unit
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.BlockIds use in_value, map_some
+from RattleMirOptimizer.Promote use
+    IsLaidOut, Known, Promotion, Steps, after_store, after_test, are_kept, is_kept
+from RattleMirOptimizer.Promote.Parts use
+    Gathers, HasNoPlace, IsBelow, Part, Scatters, Uses, is_enum, variant_count
+from RattleMirOptimizer.Proofs.BlockIds.Layouts use layout_is_blind
+from RattleMirOptimizer.Proofs.BlockIds.Options use moved_path
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use in_bytes
+from RattleMirOptimizer.Proofs.Hiding.Fixed use fixed_bytes, fixed_value, known_bytes, known_value
+from RattleMirOptimizer.Proofs.Hiding.Known use overwrite_is_known
+from RattleMirOptimizer.Proofs.Hiding.Laws use
+    drop_choice, hides_at, hides_fault, hides_pure, holding-other, holding-same, loading, storing
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Hides, KnowsBytes, KnowsValue, Relation, Secrets, holding, read_private
+from RattleMirOptimizer.Proofs.Promote.Assignments use
+    IsPlain, accepts, assigning, both_hold, finish_with-accepts, run_body-assign
+from RattleMirOptimizer.Proofs.Promote.Avoiding use read_is_known
+from RattleMirOptimizer.Proofs.Promote.Code use
+    Below, IsApartFrom, Runs, gathered, runs_assign, runs_first, scattered
+from RattleMirOptimizer.Proofs.Promote.Fields use some_found, tag_at, value_at, value_stored
+from RattleMirOptimizer.Proofs.Promote.Holding use
+    Moment, Site, holds_tested, moment, nothing_stays, still_holds, tag_in
+from RattleMirOptimizer.Proofs.Promote.Layouts use layout_is_local
+from RattleMirOptimizer.Proofs.Promote.Matching use
+    Focus, Located, Matching, Shares, held_as, is_free, kept_are_spared, kept_is_early, kept_is_old,
+    located, matching_changed, matching_less, matching_update, reads_alike
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleTrees.Node use choose, fault, op, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ {setting : Setting} {A B : Type 0} {Q : Relation A B} {secrets : Secrets} {t : Code A} where
+  pub source_does :
+      (o : Builtin) (k : BuiltinAnswer o → Option Value) (g : Value → Code B)
+      {action : Option Action}
+      → action ≡ performs o k
+      → Hides setting Q secrets t (node (op (inl o) λ answer. or_fault (k answer) >>= g))
+      → Hides setting Q secrets t (run_action action >>= g)
+  source_does o k g e = hides_at refl (
+      ap (λ it. run_action it >>= g) e
+      ∙ node-bind {E = Op ⊕ Call} (op (inl o) λ answer. or_fault (k answer)) g)
+
+  pub source_gets : {C : Type 0} (found : Option C) (g : C → Code B)
+      → ((c : C) → found ≡ some c → Hides setting Q secrets t (g c))
+      → Hides setting Q secrets t (or_fault found >>= g)
+  source_gets none g _ = hides_at refl (fault-bind g) hides_fault
+  source_gets (some c) g next = hides_at refl (pure-bind c g) (next c refl)
+
+  pub source_needs :
+      {C : Type 0} (found : Option C) (k : C → Option Action) (g : Value → Code B)
+      {action : Option Action}
+      → action ≡ bind found k
+      → ((c : C) → found ≡ some c → Hides setting Q secrets t (run_action (k c) >>= g))
+      → Hides setting Q secrets t (run_action action >>= g)
+  source_needs none _ g e _ =
+      hides_at refl (ap (λ it. run_action it >>= g) e ∙ fault-bind g) hides_fault
+  source_needs (some c) _ g e next = hides_at refl (ap (λ it. run_action it >>= g) e) (next c refl)
+
+mod _ {setting : Setting} {Q : Relation Flow Flow} {now : Secrets} {t : Code Flow}
+    (rest : ℕ → Code Flow) (hides : Hides setting Q now t (rest 0)) where
+  choosing : (b : Bool) → Hides setting Q now t (cond b (node (choose ω pure)) (pure 0) >>= rest)
+  choosing true =
+      hides_at refl (node-bind {E = Op ⊕ Call} (choose ω pure) rest)
+        (drop_choice ω (λ n. pure n >>= rest) 0 (hides_at refl (pure-bind 0 rest) hides))
+  choosing false = hides_at refl (pure-bind 0 rest) hides
+
+  pub with_no_nans : (found : Option Value) → Hides setting Q now t (choose_nans found >>= rest)
+  with_no_nans none = choosing false
+  with_no_nans (some value) = choosing (has_nan value)
+
+pub read_agrees : (contents : Bytes) (address size i : ℕ)
+    → i < size
+    → read_private contents address size i ≡ contents (address + i)
+read_agrees contents address size i small =
+    ap (read_private contents address size) (let e : i ≡ 0 + i = omega in e)
+    ∙ overwrite_inside (range 0 size) (from_offset address contents) (λ _. uninit) i small
+
+mod _ (secrets : Secrets) (declarations : Declarations) (ty : Concrete) (layout : Layout)
+    (found : layout_of declarations ty ≡ some layout) (value : Value) (bytes : Bytes) where
+  pub encoded_is_known : (nans : ℕ)
+      → layout.encode nans value ≡ some bytes
+      → KnowsValue secrets.known value
+      → KnowsBytes secrets.known bytes
+  encoded_is_known nans encodes known = fixed_bytes secrets.known bytes λ f apart fixes.
+      some-injective bytes (in_bytes f bytes) (
+        sym encodes
+        ∙ ap (layout.encode nans) (known_value secrets.known f fixes value known)
+        ∙ moved_path ((layout_is_blind f apart declarations ty layout found).encodes nans value)
+        ∙ ap (map_some (in_bytes f)) encodes)
+
+  pub decoded_is_known :
+      layout.decode bytes ≡ some value
+      → KnowsBytes secrets.known bytes
+      → KnowsValue secrets.known value
+  decoded_is_known decodes known = fixed_value secrets.known value λ f apart fixes.
+      some-injective value (in_value f value) (
+        sym decodes
+        ∙ ap layout.decode (known_bytes secrets.known f fixes bytes known)
+        ∙ moved_path ((layout_is_blind f apart declarations ty layout found).decodes bytes)
+        ∙ ap (map_some (in_value f)) decodes)
+
+mod _ {it : Promotion} (plan : IsLaidOut it) where
+  abbrev context : Context
+  context = it.frame.context
+
+  pub accepts_alike : (x : Local) (value : Value)
+      → is_kept it x ≡ true
+      → accepts it.frame.context it.frame.types x value
+        ≡ accepts it.frame.context it.old_types x value
+  accepts_alike x _ kept = rw (plan.keeps_types x (kept_is_old plan x kept))
+
+  -- Reads of a place in promoted storage, whichever locals hold it.
+  mod _ {pointers : List Local} {facts : Known} {own : Secrets} {new old : Locals} {pointer : Local}
+      {place : Place} {ty : Concrete} (matching : Matching it pointers facts own new old)
+      (here : Located it facts own new old pointer place ty) where
+    pub with_layout_at : (layout : Layout) (k : Pointer → Concrete → Layout → Option Action)
+        → layout_of context.declarations ty ≡ some layout
+        → (with_place context old place λ p own. with_layout context own (k p own))
+          ≡ k (pointer_into here.root.id here.address) ty layout
+    with_layout_at layout k e =
+        let p = pointer_into here.root.id here.address in
+        here.finds (λ p own. with_layout context own (k p own))
+        ∙ let it : with_layout context ty (k p ty) ≡ k p ty layout = rw e in it
+
+    pub load_by : {setting : Setting} {Q : Relation Flow Flow} (x : Local) (code : Body)
+        → is_kept it x ≡ true
+        → ((value : Value)
+            → value_at it.frame.context.declarations ty here.address here.root.contents ≡ some value
+            → accepts it.frame.context it.frame.types x value ≡ true
+            → (after : Locals) × Runs it.frame code new (update after x value)
+              × Below it.frame.scratch new after)
+        → ((newer older : Locals)
+            → Matching it pointers facts own newer older
+            → Q own (normally newer) (normally older))
+        → Hides setting Q own
+            (run_body it.frame.context it.frame.types code new)
+            (run_statement it.frame.context it.old_types (assign x (load place)) old)
+    load_by {setting} {Q} x code kept assigns done =
+        let (layout, e) = some_found (layout_of context.declarations ty) here.laid in
+        let block = here.root in
+        let align = needed_align place layout.align in
+        let bytes = read_private block.contents here.address layout.size in
+        let finish = finish_with context it.old_types old x in
+        source_does (on_memory (load (pointer_into block.id here.address) layout.size align))
+          layout.decode finish
+          (with_layout_at layout
+            (λ p _ it.
+              performs (on_memory (load p it.size (needed_align place it.align))) it.decode)
+            e)
+          (loading block.id (held_as block.contents block.theirs) here.address layout.size align
+            (λ answer. or_fault (layout.decode answer) >>= finish) here.root.has_block
+            (source_gets (layout.decode bytes) finish λ value decodes.
+              hides_at refl (finish_with-accepts context it.old_types old x value) (
+                written value
+                  (ap
+                      (λ o.
+                        bind o λ (it : Layout). it.decode (from_offset here.address block.contents))
+                      e
+                    ∙ sym (
+                        (layout_is_local context.declarations ty layout e).same bytes
+                          (from_offset here.address block.contents)
+                          (read_agrees block.contents here.address layout.size))
+                    ∙ decodes)
+                  (decoded_is_known own context.declarations ty layout e value bytes decodes (
+                    overwrite_is_known own.known (range 0 layout.size)
+                      (from_offset here.address block.contents) (λ _. uninit)
+                      (λ i. block.is_known (here.address + i)) λ _. tt))
+                  (accepts context it.old_types x value) refl)))
+      where
+        written : (value : Value)
+            → value_at context.declarations ty here.address here.root.contents ≡ some value
+            → KnowsValue own.known value
+            → (b : Bool) → accepts context it.old_types x value ≡ b
+            → Hides setting Q own
+                (run_body context it.frame.types code new)
+                (cond b (pure (normally (update old x value))) (node fault))
+        written _ _ _ false _ = hides_fault
+        written value found is_known true typed =
+            let (after, runs, same) = assigns value found (accepts_alike x value kept ∙ typed) in
+            hides_at runs.path refl (
+              hides_pure _ _ (
+                done _ _ (
+                  matching_update plan (matching_less plan matching (λ _ _ _ known. known) same) own
+                    x value refl (λ _ p. p) kept typed is_known)))
+
+    pub variant_by :
+        {setting : Setting} {Q : Relation Flow Flow} (steps : Steps) (x : Local) (first : Body)
+        (tag : Rvalue) (later rest : Body)
+        → is_kept it x && is_enum it.frame.context.declarations ty ≡ true
+        → IsPlain it.frame.context it.frame.types tag
+        → ((variant : ℕ)
+            → tag_at it.frame.context.declarations ty here.address here.root.contents ≡ some variant
+            → (variant < variant_count it.frame.context.declarations ty)
+              × Matching it pointers (after_test pointer steps variant facts) own new old
+              × (after : Locals) × Runs it.frame first new after
+              × Below it.frame.scratch new after
+              × (evaluate it.frame.context after tag ≡ gives (int u32 (pos variant))))
+        → ((variant : ℕ) (newer : Locals)
+            → variant < variant_count it.frame.context.declarations ty
+            → tag_at it.frame.context.declarations ty here.address here.root.contents ≡ some variant
+            → let value : Value = int u32 (pos variant) in
+              Matching it pointers
+                (after_test pointer steps variant facts)
+                own
+                (update newer x value)
+                (update old x value)
+              → Hides setting Q own
+                  (run_body it.frame.context it.frame.types later (update newer x value))
+                  (run_body it.frame.context it.old_types rest (update old x value)))
+        → Hides setting Q own
+            (run_body it.frame.context it.frame.types (append first (assign x tag ⨾ later)) new)
+            (run_body it.frame.context it.old_types (assign x (variant_at place) ⨾ rest) old)
+    variant_by {setting} {Q} _ x first tag later rest tests plain finds next =
+        let (layout, e) = some_found (layout_of context.declarations ty) here.laid in
+        let block = here.root in
+        let finish = assigning context it.old_types old x rest in
+        let align = λ (shape : Shape). needed_align place (
+          max 1 (
+            min (int_align context.declarations.target shape.tag.size)
+              context.declarations.target.pointer_align)) in
+        let loads = λ (p : Pointer) (shape : Shape).
+          performs (on_memory (load (offset_by p shape.tag.start) shape.tag.size (align shape)))
+            (result shape) in
+        hides_at refl
+          (run_body-assign context it.old_types x (variant_at place) rest old (refl, refl))
+          (source_needs (shape_of context.declarations ty)
+            (loads (pointer_into block.id here.address)) finish
+            (with_layout_at layout (λ p own _. bind (shape_of context.declarations own) (loads p))
+              e)
+            λ shape has_shape.
+              let address = here.address + shape.tag.start in
+              let bytes = read_private block.contents address shape.tag.size in
+              source_does
+                (on_memory (load (pointer_into block.id address) shape.tag.size (align shape)))
+                (result shape) finish refl
+                (loading block.id (held_as block.contents block.theirs) address shape.tag.size
+                  (align shape) (λ answer. or_fault (result shape answer) >>= finish)
+                  here.root.has_block
+                  (source_gets (result shape bytes) finish λ value found.
+                    let (variant, reads, is) =
+                      bind_found (read_variant shape context.declarations.target bytes) as_value
+                        found in
+                    hides_at refl (ap finish (sym (some-injective _ value is)))
+                      (assigned variant (tag_is shape has_shape ∙ reads)))))
+      where
+        kept : (is_kept it x ≡ true) × (is_enum context.declarations ty ≡ true)
+        kept = both_hold (is_kept it x) (is_enum context.declarations ty) tests
+
+        as_value : ℕ → Option Value
+        as_value variant = some (int u32 (pos variant))
+
+        result : Shape → Bytes → Option Value
+        result shape bytes = bind (read_variant shape context.declarations.target bytes) as_value
+
+        tag_is : (shape : Shape)
+            → shape_of context.declarations ty ≡ some shape
+            → tag_at context.declarations ty here.address here.root.contents
+              ≡ read_variant shape context.declarations.target
+                  (read_private here.root.contents (here.address + shape.tag.start) shape.tag.size)
+        tag_is shape e =
+            rw e
+              let address = here.address + shape.tag.start in
+                ap (λ n. bind n (variant_of_tag shape))
+                  (same_number context.declarations.target.endianness shape.tag.size
+                    (from_offset shape.tag.start (from_offset here.address here.root.contents))
+                    (read_private here.root.contents address shape.tag.size)
+                    λ i small.
+                      ap here.root.contents (
+                        let e : here.address + (shape.tag.start + i) ≡ address + i =
+                          omega only small in
+                        e)
+                      ∙ sym (read_agrees here.root.contents address shape.tag.size i small))
+
+        Goal : Code Flow → Type 1
+        Goal =
+            Hides setting Q own
+              (run_body context it.frame.types (append first (assign x tag ⨾ later)) new)
+
+        assigned : (variant : ℕ)
+            → tag_at context.declarations ty here.address here.root.contents ≡ some variant
+            → Goal (assigning context it.old_types old x rest (int u32 (pos variant)))
+        assigned variant reads = go (accepts context it.old_types x value) refl
+          where
+            value : Value
+            value = int u32 (pos variant)
+
+            go : (b : Bool)
+                → accepts context it.old_types x value ≡ b
+                → Goal
+                    (cond b (run_body context it.old_types rest (update old x value)) (node fault))
+            go false _ = hides_fault
+            go true typed =
+                let (exists, tested, after, runs, same, gives_it) = finds variant reads in
+                hides_at
+                  (runs_first {frame = it.frame} (assign x tag ⨾ later) runs
+                    ∙ runs_first {frame = it.frame} later (
+                        runs_assign x tag after value plain gives_it
+                          (accepts_alike x value kept.0 ∙ typed)))
+                  refl
+                  (next variant after exists reads (
+                    matching_update plan (matching_less plan tested (λ _ _ _ known. known) same) own
+                      x value refl (λ _ p. p) kept.0 typed tt))
+
+  mod _ {pointers : List Local} {facts : Known} {own : Secrets} {new old : Locals} {pointer : Local}
+      {place : Place} {steps : Steps} {part : Part} {ty : Concrete}
+      (matching : Matching it pointers facts own new old)
+      (here : Focus it pointers facts own new old pointer place steps part ty) where
+    abbrev site : Site
+    site = record { type = ty; steps = steps; address = here.address }
+
+    abbrev now : Moment
+    now = moment here.root.contents new (facts pointer)
+
+    is_new : (x : Local) → Uses part x → (length it.old_types ≤ x) × (x < it.frame.scratch)
+    is_new x uses =
+        plan.parts_are_new pointer x here.root.storage here.root.is_promoted (here.uses x uses)
+
+    with_its_layout : (layout : Layout) (k : Pointer → Concrete → Layout → Option Action)
+        → layout_of context.declarations ty ≡ some layout
+        → (with_place context old place λ p own. with_layout context own (k p own))
+          ≡ k (pointer_into here.root.id here.address) ty layout
+    with_its_layout = with_layout_at matching (located here)
+
+    pub load_hides : {setting : Setting} {Q : Relation Flow Flow} (x : Local) (code : Body)
+        → is_kept it x ≡ true
+        → HasNoPlace part
+        → Gathers it.frame part ty it.frame.scratch x code
+        → ((newer older : Locals)
+            → Matching it pointers facts own newer older
+            → Q own (normally newer) (normally older))
+        → Hides setting Q own
+            (run_body it.frame.context it.frame.types code new)
+            (run_statement it.frame.context it.old_types (assign x (load place)) old)
+    load_hides x code kept free gathers =
+        load_by matching (located here) x code kept λ value found typed.
+          gathered it.frame part site now value it.frame.scratch x code free here.fits here.laid
+            (λ y uses. (is_new y uses).1) omega here.holds found typed gathers new λ _ _. refl
+
+    is_apart : (source : Operand)
+        → are_kept it [ source ] ≡ true
+        → IsBelow source it.frame.scratch × IsApartFrom it.frame part source
+    is_apart (copy x) kept =
+        let own = (both_hold (is_kept it x) true kept).0 in
+        (kept_is_early plan x own, λ uses. omega only (kept_is_old plan x own, (is_new x uses).0))
+    is_apart (constant _ _) _ = (tt, tt)
+
+    pub source_is_known : (source : Operand) (value : Value)
+        → are_kept it [ source ] ≡ true
+        → read it.frame.context old source ≡ some value
+        → KnowsValue own.known value
+    source_is_known source value kept =
+        read_is_known (is_free it) context it.old_types old own.known source value
+          (kept_are_spared plan [ source ] kept).0 matching.known
+
+    -- The source's block has the value, and the code gives it to the part's locals.
+    pub stored :
+        (source : Operand) (code : Body) (layout : Layout) (nans : ℕ) (bytes theirs : Bytes)
+        (value : Value)
+        → are_kept it [ source ] ≡ true
+        → Scatters it.frame part ty it.frame.scratch source code
+        → layout_of it.frame.context.declarations ty ≡ some layout
+        → read it.frame.context old source ≡ some value
+        → layout.encode nans value ≡ some bytes
+        → is_some (layout.encode 0 value) ≡ true
+        → let changed = overwrite (range here.address layout.size) bytes here.root.contents in
+          Shares it here.root.storage here.root.address changed theirs
+          → (after : Locals) × Runs it.frame code new after
+            × Matching it pointers
+                (after_store pointer steps facts)
+                (record own { own = holding here.root.id (held_as changed theirs) own.own })
+                after old
+    stored source code layout nans bytes theirs value kept scatters e reads encodes typed shares =
+        let changed = overwrite (range here.address layout.size) bytes here.root.contents in
+        let held = held_as changed theirs in
+        let fewer = after_store pointer steps facts in
+        let (decodes, valid, outside) =
+          value_stored context.declarations ty layout here.address nans here.root.contents bytes
+            value e encodes here.root.are_bytes in
+        let (after, runs, holds, same) =
+          scattered it.frame part site changed value it.frame.scratch source code here.fits
+            here.laid (λ x uses. (is_new x uses).1) (is_apart source kept).0
+            (is_apart source kept).1 decodes
+            (ap (λ o. is_some (bind o λ (it : Layout). it.encode 0 value)) e ∙ typed) scatters new
+            ((reads_alike plan matching [ source ] kept).0 ∙ reads) in
+        let later = moment changed after (fewer pointer) in
+        let is_known =
+          encoded_is_known own context.declarations ty layout e value bytes nans encodes
+            (source_is_known source value kept reads) in
+        (after, runs,
+          matching_changed plan matching here.position pointer here.root changed theirs
+            (holding here.root.id held own.own) after fewer here.in_scope
+            (holding-same here.root.id held own.own) shares
+            (λ id. holding-other here.root.id id held own.own)
+            (λ x early unused. same x early λ uses. unused (here.uses x uses))
+            (λ other path n _ known. (both_hold (facts other path n) _ known).0) valid
+            (overwrite_is_known own.known (range here.address layout.size) bytes here.root.contents
+              is_known here.root.is_known)
+            (here.put_back later
+              (record {
+                bytes = outside;
+                locals = same;
+                facts = λ path n _ known. (both_hold (facts pointer path n) _ known).0;
+                are_bytes = valid;
+                stays_valid = λ _. ap is_some decodes;
+              })
+              (still_holds it.frame part site (moment changed after λ _ _. false) later here.fits
+                here.laid
+                (record {
+                  bytes = λ _ _. refl;
+                  locals = λ _ _. refl;
+                  facts = λ _ _ under known. grind_qf only (under, known);
+                })
+                holds)))
+
+    pub store_hides : {setting : Setting} {Q : Relation Flow Flow} (source : Operand) (code : Body)
+        → are_kept it [ source ] ≡ true
+        → HasNoPlace part
+        → Scatters it.frame part ty it.frame.scratch source code
+        → ((later : Secrets) (newer : Locals)
+            → Matching it pointers (after_store pointer steps facts) later newer old
+            → Q later (normally newer) (normally old))
+        → Hides setting Q own
+            (run_body it.frame.context it.frame.types code new)
+            (run_statement it.frame.context it.old_types (store place source) old)
+    store_hides source code kept free scatters done =
+        let (layout, e) = some_found (layout_of context.declarations ty) here.laid in
+        let align = needed_align place layout.align in
+        let writes = λ (p : Pointer) (it : Layout) (bytes : Bytes).
+          performs (on_memory (store p it.size (needed_align place it.align) bytes))
+            λ _. some unit in
+        let at = pointer_into here.root.id here.address in
+        with_no_nans rest
+          (source_needs (bind (read context old source) (layout.encode 0)) (writes at layout) finish
+            (with_its_layout layout
+              (λ p _ it. bind (bind (read context old source) (it.encode 0)) (writes p it)) e)
+            λ bytes found.
+              let (value, reads, encodes) =
+                bind_found (read context old source) (layout.encode 0) found in
+              let outside =
+                (value_stored context.declarations ty layout here.address 0 here.root.contents bytes
+                  value e encodes here.root.are_bytes).2 in
+              let (after, runs, matches) =
+                stored source code layout 0 bytes here.root.theirs value kept scatters e reads
+                  encodes (ap is_some encodes)
+                  λ i staying.
+                    outside i (λ within.
+                      nothing_stays it.frame part site i free (here.narrows i within staying))
+                    ∙ here.root.shares i staying in
+              source_does (on_memory (store at layout.size align bytes)) (λ _. some unit) finish
+                refl
+                (storing here.root.id (held_as here.root.contents here.root.theirs) here.address
+                  layout.size align bytes (λ _. pure unit >>= finish) here.root.has_block
+                  (hides_at runs.path (pure-bind unit finish)
+                    (hides_pure _ _ (done _ after matches)))))
+          (read context old source)
+      where
+        finish : Value → Code Flow
+        finish _ = pure (normally old)
+
+        rest : ℕ → Code Flow
+        rest nans = run_action (store_action context old place source nans) >>= finish
+
+    pub tested : (variant : ℕ)
+        → tag_in it.frame site now.contents ≡ some variant
+        → Matching it pointers (after_test pointer steps variant facts) own new old
+    tested variant reads =
+        let more = after_test pointer steps variant facts in
+        matching_changed plan matching here.position pointer here.root now.contents here.root.theirs
+          own.own new more here.in_scope here.root.has_block here.root.shares (λ _ _. refl)
+          (λ _ _ _. refl) (λ _ _ _ differs known. grind_qf only (differs, known))
+          here.root.are_bytes here.root.is_known
+          (here.put_back (moment now.contents new (more pointer))
+            (record {
+              bytes = λ _ _. refl;
+              locals = λ _ _ _. refl;
+              facts = λ _ _ outside known. grind_qf only (outside, known);
+              are_bytes = here.root.are_bytes;
+              stays_valid = λ valid. valid;
+            })
+            (holds_tested it.frame part site now (more pointer) variant here.fits here.laid reads
+              (λ _ _ known. grind_qf only known) here.holds))

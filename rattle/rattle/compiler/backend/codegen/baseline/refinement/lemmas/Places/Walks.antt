@@ -1,0 +1,422 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that computes a place's address.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement, When, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Running use already, set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, set_register, wrap
+from Rattle.x64_refinement.specs.Instructions use Address, Rax, Register, Rsi
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, ShapeId, above
+from Rattle.x64_refinement.specs.Internal.Generic use CheckLayout
+from Rattle.x64_refinement.specs.Internal.Place use
+    AddOffset, AddressOfPlace, ClosedPlace, ElementCode, FurtherCode, Known, PlaceCode, PlaceFrom,
+    Steps, address_from, closed_address, closed_known, field_address, has_field, known_from,
+    known_path, known_shape, path_of, place_address, place_known
+from Rattle.x64_refinement.specs.Internal.TableRuntime use WillStop
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, along, at_address, at_fault, go, the_context,
+    the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use Computes
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Places.Further use run_further
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use HasLayout, IsWellTyped, field_has_layout
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use
+    IsCompiled, LacksLayout, Locates, by_option, gives-bind, is_projected, overflow_aborts,
+    place_cases, root_ty
+from Rattle.x64_refinement.specs.Lemmas.Places.Offsets use run_add_offset
+from Rattle.x64_refinement.specs.Lemmas.Places.Open use run_steps
+from Rattle.x64_refinement.specs.Lemmas.Places.Projections use
+    IsBase, IsKnownAs, PointsAt, base_is_apart, is_known_of, run_element, run_field
+from Rattle.x64_refinement.specs.Lemmas.Tables.Slots use run_check_layout, will_stop
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Denotation use run_action
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Operations use resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Place, TermIndex, Ty, address_of, deref, element_of, field_of, generic, unaligned
+use RattleLanguage.Target
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use Concrete, lookup
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use fault-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The code has found the place.
+pub record HasFound {linked : Linked} {this : Activation linked} (scope : Scope this)
+    (locals : Locals) (base : Register) (place : Place) (found : Pointer × Concrete) (h : Heap)
+    (s : Core) : Type 0 where
+  pub ready : Ready scope scope.bottom locals h.shared (kept s)
+  pub points : PointsAt base (place_address this.plan base place) found.0.address s
+  pub is_public : PublicIn this h.shared found.0.provenance
+  pub is_known :
+      HasLayout (the_declarations this) found.1
+      → IsKnownAs this (place_known this.plan place) found.1
+
+field_address-base : (plan : Plan) (address : Address) (whole : Known) (variant index : ℕ)
+    → (field_address plan address whole variant index).base ≡ address.base
+field_address-base _ _ (known_shape _) _ _ = refl
+field_address-base _ _ _ _ _ = refl
+
+closed_address-base :
+    (plan : Plan) (base : Register) (place : Place) → (closed_address plan base place).base ≡ base
+closed_address-base _ _ (deref _ _) = refl
+closed_address-base plan base (field_of place variant index) =
+    field_address-base plan (closed_address plan base place) (closed_known plan place) variant index
+    ∙ closed_address-base plan base place
+closed_address-base plan base (element_of place _) = closed_address-base plan base place
+closed_address-base plan base (Place.further place _) = closed_address-base plan base place
+closed_address-base plan base (unaligned place) = closed_address-base plan base place
+
+pub place_address-base :
+    (plan : Plan) (base : Register) (place : Place) → (place_address plan base place).base ≡ base
+place_address-base plan base place =
+    elim (plan.shapes.shape (root_ty place))
+      as (λ root. (address_from plan root base place).base ≡ base) [
+        | some _ ↦ closed_address-base plan base place
+        | none ↦ refl
+      ]
+
+pub is_compiled : (place : Place) → IsCompiled place
+is_compiled (deref _ _) = tt
+is_compiled (field_of place _ _) = is_compiled place
+is_compiled (element_of place _) = is_compiled place
+is_compiled (Place.further place _) = is_compiled place
+is_compiled (unaligned place) = is_compiled place
+
+mod _ (context : Context) (locals : Locals) where
+  root_of : (place : Place) (found : Pointer × Concrete)
+      → Locates context locals place found
+      → (root : Concrete) × (concrete context (root_ty place) ≡ some root)
+        × (HasLayout context.declarations found.1 ⊎ (is_projected place ≡ true)
+            → HasLayout context.declarations root)
+  root_of (deref _ _) found locates =
+      (found.1, locates.1, elim [ inl exists ↦ exists | inr never ↦ absurd (cc only never) ])
+  root_of (field_of place _ _) _ (outer, locates, field) =
+      let (root, is_root, exists) = root_of place outer locates in
+      (root, is_root, λ _. exists (inl field.has_layout))
+  root_of (element_of place _) _ (outer, _, _, _, locates, _, _, field) =
+      let (root, is_root, exists) = root_of place outer locates in
+      (root, is_root, λ _. exists (inl field.has_layout))
+  root_of (Place.further place _) _ (outer, _, _, locates, _, has_layout, _, _) =
+      let (root, is_root, exists) = root_of place outer locates in
+      (root, is_root, λ _. exists (inl (ap is_some has_layout)))
+  root_of (unaligned place) found locates = root_of place found locates
+
+  field_is_laid_out :
+      context.declarations.target ≡ x86_64
+      → (place : Place) (found : Pointer × Concrete) → Locates context locals place found
+      → has_field place ≡ true
+      → HasLayout context.declarations found.1
+  field_is_laid_out _ (deref _ _) _ _ never = absurd (cc only never)
+  field_is_laid_out is_for_x86 (field_of _ variant index) found (outer, _, field) _ =
+      (field_has_layout context.declarations is_for_x86 outer.1 found.1 variant index field.offset
+        field.has_layout field.is_at).0
+  field_is_laid_out is_for_x86 (element_of _ _) found (outer, index, _, _, _, _, _, field) _ =
+      (field_has_layout context.declarations is_for_x86 outer.1 found.1 0 index field.offset
+        field.has_layout field.is_at).0
+  field_is_laid_out _ (Place.further _ _) _ (_, _, _, _, _, has_layout, _, same) _ =
+      ap is_some (ap (layout_of context.declarations) same ∙ has_layout)
+  field_is_laid_out is_for_x86 (unaligned place) found locates holds =
+      field_is_laid_out is_for_x86 place found locates holds
+
+record HasWalked {linked : Linked} {this : Activation linked} (scope : Scope this) (locals : Locals)
+    (base : Register) (place : Place) (found : Pointer × Concrete) (h : Heap) (s : Core)
+    : Type 0 where
+  ready : Ready scope scope.bottom locals h.shared (kept s)
+  points : PointsAt base (closed_address this.plan base place) found.0.address s
+  is_public : PublicIn this h.shared found.0.provenance
+  is_known : IsKnownAs this (closed_known this.plan place) found.1
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (from : ℕ) (s : Core) {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) where
+  -- MIR aborts as the type has no layout, and so does the code.
+  pub run_without_layout : (to : ℕ) (base : Register) (place : Place) (lays_out : Bool)
+      → PlaceCode this.plan base place lays_out at from to
+      → (lays_out ≡ true) ⊎ (is_projected place ≡ true)
+      → LacksLayout (the_context this) locals (root_ty place)
+      → WillStop (resumed tree this.site.callers)
+      → At aim tree h from s
+  run_without_layout to base place lays_out code does_lay_out lacks is_aborting =
+      by_root _ (root_ty place) refl lacks.is_concrete code
+    where
+      by_root : (root : Option ShapeId) (ty : Ty)
+          → this.plan.shapes.shape ty ≡ root
+          → concrete (the_context this) ty ≡ some lacks.own
+          → PlaceFrom this.plan root ty base place lays_out at from to
+          → At aim tree h from s
+      by_root (some shape) ty has_shape is_concrete _ =
+          let (own, is_own, describes) = this.has_shapes.shape ty shape has_shape in
+          let (layout, has_layout, _, _) = this.has_shapes.layout shape own describes in
+          absurd (
+            none-ne-some layout (
+              sym lacks.has_none
+              ∙ ap (layout_of (the_declarations this))
+                  (some-injective lacks.own own (sym is_concrete ∙ is_own))
+              ∙ has_layout))
+      by_root none (generic term) _ is_concrete it =
+          let checks : lays_out || is_projected place ≡ true = grind_qf only does_lay_out in
+          run_check_layout at it.middle ready term lacks.own
+            (subst (λ b. When b (CheckLayout this.plan term) at from it.middle) checks it.first)
+            is_concrete (λ _. will_stop is_aborting)
+            λ _ layout _ found. absurd (none-ne-some layout (sym lacks.has_none ∙ found))
+      by_root none _ _ _ never = absurd never
+
+  run_closed : (to : ℕ) (base : Register) (place : Place) (found : Pointer × Concrete)
+      → ClosedPlace this.plan base place at from to
+      → IsBase base
+      → Locates (the_context this) locals place found
+      → ((t : Core) → HasWalked scope locals base place found h t → At aim tree h to t)
+      → At aim tree h from s
+  run_closed to base (deref source ty) found code is_base (has_pointer, is_concrete) rest =
+      run_load_scalar at to ready base source (ptr found.0) code has_pointer
+        λ word (_, is_address, is_public). rest (set_register base word s) (record {
+          ready =
+              subst⁻¹ (Ready scope scope.bottom locals h.shared)
+                ((base_is_apart base is_base).from_frame word s) ready;
+          points = record {
+            has_base = inl refl;
+            is_near = omega only;
+            is_at = omega only (set_register-same base word s, is_address);
+          };
+          is_public = is_public;
+          is_known = is_known_of this (this.plan.shapes.shape ty) found.1 λ shape has_shape.
+              let (own, is_own, describes) = this.has_shapes.shape ty shape has_shape in
+              subst (this.Describes shape) (some-injective own found.1 (sym is_own ∙ is_concrete))
+                describes;
+        })
+  run_closed to base (field_of place variant index) found code is_base (outer, locates, field)
+        rest =
+      let has_base = closed_address-base this.plan base place in
+      run_closed code.middle base place outer code.first is_base locates λ t whole.
+        run_field at to whole.ready base is_base _ outer.0.address whole.points outer.1 found.1
+          field.offset field.has_layout (closed_known this.plan place) variant index code.rest
+          whole.is_known (inl has_base, λ _ _. has_base) field.is_at
+          λ u now _ points is_known. rest u (record {
+            ready = now;
+            points =
+                subst⁻¹
+                  (λ (p : Pointer).
+                    PointsAt base (closed_address this.plan base (field_of place variant index))
+                      p.address u)
+                  field.has_pointer points;
+            is_public =
+                subst⁻¹ (λ (p : Pointer). PublicIn this h.shared p.provenance) field.has_pointer
+                  whole.is_public;
+            is_known = is_known;
+          })
+  run_closed to base (element_of place source) found code is_base
+        (outer, index, element, count, locates, has_index, is_array, field) rest =
+      let address = closed_address this.plan base place in
+      let has_base = closed_address-base this.plan base place in
+      run_closed code.middle base place outer code.first is_base locates λ t whole.
+        run_element at to whole.ready address outer.0.address (closed_known this.plan place) source
+          outer.1 element found.1 count index field.offset
+          (subst⁻¹
+            (λ r. ElementCode this.plan r (closed_known this.plan place) source at code.middle to)
+            has_base code.rest)
+          (subst⁻¹ IsBase has_base is_base)
+          (subst⁻¹ (λ r. PointsAt r address outer.0.address t) has_base whole.points) whole.is_known
+          has_index field.has_layout is_array field.is_at
+          λ u now points is_known. rest u (record {
+            ready = now;
+            points =
+                subst⁻¹ (λ (p : Pointer). PointsAt base address p.address u) field.has_pointer
+                  (subst (λ r. PointsAt r address (outer.0.address + field.offset) u) has_base
+                    points);
+            is_public =
+                subst⁻¹ (λ (p : Pointer). PublicIn this h.shared p.provenance) field.has_pointer
+                  whole.is_public;
+            is_known = is_known;
+          })
+  run_closed to base (Place.further place source) found code is_base
+        (outer, count, layout, locates, has_count, has_layout, has_pointer, has_type) rest =
+      let address = closed_address this.plan base place in
+      let known = closed_known this.plan place in
+      let has_base = closed_address-base this.plan base place in
+      run_closed code.middle base place outer code.first is_base locates λ t whole.
+        run_further at aim tree h to scope scope.bottom locals address
+          (subst⁻¹ IsBase has_base is_base) outer.0 source count outer.1 layout has_count has_layout
+          known code.middle t
+          (subst⁻¹ (λ r. FurtherCode this.plan r known source at code.middle to) has_base code.rest)
+          whole.is_known whole.ready
+          (subst⁻¹ (λ r. PointsAt r address outer.0.address t) has_base whole.points)
+          λ u now points. rest u (record {
+            ready = now;
+            points =
+                subst (λ (it : Register × Pointer). PointsAt it.0 address it.1.address u)
+                  (λ i. (has_base i, sym has_pointer i)) points;
+            is_public =
+                subst⁻¹ (λ (p : Pointer). PublicIn this h.shared p.provenance) has_pointer
+                  whole.is_public;
+            is_known = subst⁻¹ (IsKnownAs this known) has_type whole.is_known;
+          })
+  run_closed to base (unaligned place) found code is_base locates rest =
+      run_closed to base place found code is_base locates λ t it. rest t (record {
+        ready = it.ready;
+        points = it.points;
+        is_public = it.is_public;
+        is_known = it.is_known;
+      })
+
+  mod _ (to : ℕ) (base : Register) (is_base : IsBase base) (place : Place)
+      (found : Pointer × Concrete) (locates : Locates (the_context this) locals place found) where
+    abbrev TakesPlace : Address → Known → Type 0
+    TakesPlace address known =
+        (t : Core)
+        → Ready scope scope.bottom locals h.shared (kept t)
+        → PointsAt base address found.0.address t
+        → PublicIn this h.shared found.0.provenance
+        → (HasLayout (the_declarations this) found.1 → IsKnownAs this known found.1)
+        → At aim tree h to t
+
+    run_follow : (pc : ℕ) (start : Core) (term : TermIndex) (root : Concrete)
+        → (Steps this.plan base term place
+              ▹ When (has_field place) (AddOffset this.plan base term (path_of place)))
+            at pc to
+        → kept start ≡ kept s
+        → root_ty place ≡ generic term
+        → lookup this.environment term ≡ some root
+        → TakesPlace (above base 0) (known_path term (path_of place))
+        → At aim tree h pc start
+    run_follow pc start term root code is_kept is_root has_root rest =
+        let ready_at = λ (t : Core) (same : kept t ≡ kept start).
+          subst⁻¹ (Ready scope scope.bottom locals h.shared) (same ∙ is_kept) ready in
+        let Adds =
+          λ (b : Bool). When b (AddOffset this.plan base term (path_of place)) at code.middle to in
+        run_steps at aim tree h pc start (ready_at start refl) base is_base term root has_root
+          code.middle place found code.first is_root locates
+          λ t it.
+            let finish =
+              λ (u : Core) (same : kept u ≡ kept t)
+                  (is_at : wrap (u.register base) ≡ wrap (t.register base + it.offset)).
+                rest u (ready_at u (same ∙ it.is_kept))
+                  (record {
+                    has_base = inl refl;
+                    is_near = omega only;
+                    is_at = omega only (is_at, it.is_at);
+                  })
+                  it.is_public λ exists. (root, it.offset, has_root, it.has_path exists) in
+            by_test (has_field place)
+              (λ holds.
+                run_add_offset at to {s = t} (ready_at t it.is_kept) base is_base term root has_root
+                  (path_of place) (it.offset, found.1) (subst Adds holds code.rest)
+                  (it.has_path (
+                    field_is_laid_out (the_context this) locals this.host.is_linked.is_for_x86 place
+                      found locates holds))
+                  λ u same has_base. finish u same (omega only has_base))
+              λ fails.
+                at_address (subst Adds fails code.rest)
+                  (finish t refl (omega only (it.unless_field fails)))
+
+    run_from : (lays_out : Bool) (root : Option ShapeId) (ty : Ty)
+        → PlaceFrom this.plan root ty base place lays_out at from to
+        → root_ty place ≡ ty
+        → HasLayout (the_declarations this) found.1 ⊎ (lays_out ≡ false)
+        → TakesPlace (address_from this.plan root base place) (known_from this.plan root ty place)
+        → At aim tree h from s
+    run_from _ (some _) _ code _ _ rest =
+        run_closed to base place found code is_base locates
+          λ t it. rest t it.ready it.points it.is_public λ _. it.is_known
+    run_from lays_out none (generic term) code is_root has_layout rest =
+        let (root, is_concrete, exists) = root_of (the_context this) locals place found locates in
+        let has_root = sym (ap (concrete (the_context this)) is_root) ∙ is_concrete in
+        let Checks = λ (b : Bool). When b (CheckLayout this.plan term) at from code.middle in
+        by_test (lays_out || is_projected place)
+          (λ holds.
+            run_check_layout at code.middle ready term root (subst Checks holds code.first) has_root
+              (λ missing.
+                let wrong : false ≡ true =
+                  sym (ap is_some missing)
+                  ∙ exists (elim has_layout [
+                    | inl has ↦ inl has
+                    | inr does_not ↦ inr (grind_qf only (holds, does_not))
+                  ]) in
+                absurd (cc only wrong))
+              λ t _ is_kept _.
+                run_follow code.middle t term root code.rest is_kept is_root has_root rest)
+          λ fails.
+            at_address (subst Checks fails code.first)
+              (run_follow code.middle s term root code.rest refl is_root has_root rest)
+    run_from _ none _ never _ _ _ = absurd never
+
+  pub run_place :
+      (to : ℕ) (base : Register) (place : Place) (lays_out : Bool) (found : Pointer × Concrete)
+      → PlaceCode this.plan base place lays_out at from to
+      → IsBase base
+      → Locates (the_context this) locals place found
+      → HasLayout (the_declarations this) found.1 ⊎ (lays_out ≡ false)
+      → ((after : Heap) (t : Core)
+          → HasFound scope locals base place found after t
+          → At aim tree after to t)
+      → At aim tree h from s
+  run_place to base place lays_out found code is_base locates has_layout rest =
+      run_from to base is_base place found locates lays_out (this.plan.shapes.shape (root_ty place))
+        (root_ty place) code refl has_layout
+        λ t now points is_public is_known.
+          rest h t
+            (record { ready = now; points = points; is_public = is_public; is_known = is_known })
+
+pub is_well_typed : (context : Context) (value : Value) (ty : Ty)
+    → has_type context value ty ≡ true
+    → IsWellTyped context.declarations value
+is_well_typed context value ty is_typed =
+    by_option (bind (type_layout context ty) λ layout. layout.encode 0 value)
+      (λ has_none. absurd (cc only (sym (ap is_some has_none) ∙ is_typed)))
+      λ bytes has_bytes.
+        let (layout, has_layout, encodes) = bind_found (type_layout context ty) _ has_bytes in
+        let (found, _, is_layout) = bind_found (concrete context ty) _ has_layout in
+        let (own, has_own, _, same, _) =
+          own_layout context.declarations found layout 0 value bytes is_layout encodes in
+        rw has_own (ap is_some (same 0 ∙ encodes))
+
+address_is_word : (context : Context)
+    → context.declarations.target ≡ x86_64
+    → (pointer : Pointer) (ty : Ty) → has_type context (ptr pointer) ty ≡ true
+    → pointer.address < 2 ^ 64
+address_is_word context is_for_x86 pointer ty is_typed =
+    by_test (ltb pointer.address (256 ^ Target.word_bytes context.declarations.target))
+      (λ holds. grind_qf only (
+        subst (λ target. ltb pointer.address (256 ^ Target.word_bytes target) ≡ true) is_for_x86
+          holds))
+      λ fails. absurd (grind_qf only (fails, is_well_typed context (ptr pointer) ty is_typed))
+
+pub address_of_computes :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (place : Place)
+    → AddressOfPlace this.plan place at from to
+    → Computes aim scope from to (address_of place)
+address_of_computes at {this} aim scope from to place code locals h s next budget ready rest =
+    place_cases (λ action. At aim (run_action action >>= next) h from s)
+      (along (fault-bind next) at_fault) (the_context this) this.host.is_linked.is_for_x86 locals
+      place (is_compiled place) _
+      (λ projects lacks.
+        run_without_layout at aim _ h from s ready code.middle Rsi place false code.first
+          (inr projects) lacks (already (inl (overflow_aborts next this.site.callers))))
+      λ found locates. along (gives-bind (ptr found.0) next) (
+        run_place at aim _ h from s ready code.middle Rsi place false found code.first (inl refl)
+          locates (inr refl)
+          λ after t it. go code.rest tt tt refl (
+            rest (ptr found.0) after
+              (set_register Rax (effective (place_address this.plan Rsi place) t) t) it.ready
+              λ ty is_typed. (omega only,
+                it.points.is_at
+                  ∙ omega only (
+                      address_is_word (the_context this) this.host.is_linked.is_for_x86 found.0 ty
+                        is_typed),
+                it.is_public)))

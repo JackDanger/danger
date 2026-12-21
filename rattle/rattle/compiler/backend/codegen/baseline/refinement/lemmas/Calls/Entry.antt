@@ -1,0 +1,644 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the call instruction to the callee's entry, and what its exit then gives.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, Runner, World, after_a_step, after_an_instruction, assume_valid, forget_step,
+    has_aborted, state_of, take_step, the_processor
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, load, push, set_flags, unknown_flags
+from Rattle.x64_refinement.specs.Convention use
+    HasArgument, HasArguments, HasDescriptor, HasReturned, IsInCaller, IsStart, Passing, Signature,
+    Slot, Taken, after_arguments, arguments_end, by_address, bytes_from, in_float, in_many_words,
+    in_two_words, in_word, next_slot, next_word, none_taken, not_passed, padded, result_bytes,
+    result_place, slot_word, stack_slot, take_next, type_size, word_bytes, word_register
+from Rattle.x64_refinement.specs.Instructions use R10, R11, R15, Rsp
+from Rattle.x64_refinement.specs.Internal.Frame use IsHoused, local_ty
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, MayStop, Shared, frame_base, passed,
+    past_reserves, runner_of, stack_limit, the_context, the_declarations, updates_extend, world_at
+from Rattle.x64_refinement.specs.Lemmas.Calls.Arguments use IsWord, PointsAt, local_is_lendable
+from Rattle.x64_refinement.specs.Lemmas.Calls.Outgoing use
+    IsLendable, IsReadyFor, Keeps, Making, frame_order, outgoing, word_is_not_rsp
+from Rattle.x64_refinement.specs.Lemmas.Calls.Passing use AllPassed, HasRoomFor, Passed
+from Rattle.x64_refinement.specs.Lemmas.Calls.Results use
+    AfterCall, Ending, caller_of, landing, shared_of
+from Rattle.x64_refinement.specs.Lemmas.Calls.Returning use result_in
+from Rattle.x64_refinement.specs.Lemmas.Calls.Types use place_fits
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    is_unreachable, own_is_not_scratch, with_result_changes, with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Control.Continuations use ending
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsOwn, IsScope, IsScratch, Ready, Scope, arguments_top, bounds, destination,
+    destination_cases, in_range_of, kept, lent_destination, of_in_range, own_destination, the_start,
+    without
+from Rattle.x64_refinement.specs.Lemmas.Operands use place_is_inside
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use by_option
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use Flow
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program, tree_for
+from RattleFunction.Agreement use
+    Encodes, IsWellFormed, MayBecome, is_own, is_private, lies_on, own_part
+from RattleFunction.Cache use Updates
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use CallSite, CallsThen, IsEntry, routine_of
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use function, program_in
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use
+    callers_stay_private, frame_after_others, is_callers, whose_block
+from RattleFunction.Proofs.Moves use lies_on_cases
+from RattleFunction.Simulation use InSync, Reaches, State, the_cache
+from RattleInstances.Program use enter, or_instance, own_tree, picked
+from RattleInstances.Thread use calls, chooses
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Layout use has_bytes
+from RattleLanguage.Syntax use Function, FunctionId, Local, stack_overflow
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Callee, Value
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMemory.Memory use Block
+from RattleTables.Proofs.Lists use value_in
+from RattleTrees.Node use choose, fault, op, ω
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node
+from native.Bool use leb, ltb
+from native.List use drop, get_or
+from std.Bool use cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+own_is_above : {linked : Linked} {this : Activation linked} {scope : Scope this}
+    → IsScope scope
+    → (a : ℕ) → IsOwn scope a
+    → scope.bottom ≤ a
+own_is_above {this} {scope} is_scope a (inr (inr (inr (inr (_, _, (inside, _)))))) =
+    omega only (inside, is_scope.has_bottom.1, scope.places.is_ordered, bounds this)
+own_is_above {this} {scope} is_scope a (inr (inr (inr (inl (local, is_out, inside))))) =
+    omega only (inside, (is_scope.has_outcome local is_out).2.is_above, is_scope.has_bottom.1,
+      scope.places.is_ordered, bounds this)
+own_is_above {scope = scope} is_scope a (inr (inr (inl (n, is_pinned)))) =
+    omega only ((is_scope.has_pinned a n is_pinned).0, is_scope.has_depth, is_scope.has_bottom.1,
+      scope.places.is_ordered)
+own_is_above {scope = scope} is_scope a (inr (inl inside)) =
+    omega only (inside, is_scope.has_bottom.1)
+own_is_above {scope = scope} is_scope a (inl inside) =
+    omega only (inside.0, is_scope.has_depth, is_scope.has_bottom.1, scope.places.is_ordered)
+
+blocks_are_above :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ}
+    → IsFrame scope locals shared bytes
+    → (low : ℕ) → low ≤ scope.bottom
+    → (id : BlockId) (part : Block) → own_part this.host.setting shared.memory id ≡ some part
+    → lies_on (range low (end_of this.host.setting.stack - low)) part.addresses ≡ true
+blocks_are_above {this = this} {scope = scope} frame low is_low id part is_own =
+    let limits = bounds this in
+    let order : (low ≤ scope.bottom)
+        × (scope.bottom ≤ scope.places.bottom)
+        × (scope.places.bottom + scope.depth ≤ frame_base this)
+        × (frame_base this ≤ arguments_top this)
+        × (arguments_top this ≤ end_of this.host.setting.stack) =
+      omega only (is_low, frame.is_scope.has_depth, frame.is_scope.has_bottom.1,
+        scope.places.is_ordered, limits.2, limits.3) in
+    elim (whose_block frame.in_frame id part is_own) [
+      | inl is_mine ↦
+          lies_between low _ part.addresses
+            (omega only (frame.is_scope.has_blocks id part is_mine, order))
+      | inr is_callers ↦ lies_between low _ part.addresses (
+          omega only
+            (lies_on_cases (arguments_top this) (end_of this.host.setting.stack) part.addresses
+                order.4 ((the_start this).stack_is_free id part is_callers),
+              order))
+    ]
+  where
+    lies_between : (first last : ℕ) (it : Range)
+        → (first ≤ last)
+          × (((first ≤ it.start) × (end_of it ≤ last))
+              ⊎ ((2 ^ 63 + 2 ^ 15 * first ≤ it.start) × (end_of it ≤ 2 ^ 63 + 2 ^ 15 * last)))
+        → lies_on (range first (last - first)) it ≡ true
+    lies_between _ _ _ inside = grind_qf only inside
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) where
+  -- What the call is to.
+  pub record Invoking : Type 0 where
+    pub callee : Callee
+    pub way : ℕ
+    pub values : List Value
+    pub target : Local
+    pub aside : Option (Local × ℕ)
+    pub result : Concrete
+    pub signature : Signature
+    pub has_result : concrete (the_context this) (local_ty this.plan target) ≡ some result
+    pub has_signature :
+        signature_in this.host.linking this.host.setting (function callee result way) values
+        ≡ signature
+    pub is_aside : (found : Local × ℕ)
+        → aside ≡ some found
+        → (frame_base this ≤ found.1 + this.plan.greatest_depth)
+          × (found.1 + padded (type_size (the_declarations this) result) + m.scope.depth
+              ≤ frame_base this)
+
+  abbrev pub place_of : Invoking → Range
+  place_of it =
+      landing m.scope it.aside it.target (padded (type_size (the_declarations this) it.result))
+
+  abbrev pub CanTake : Invoking → Type 0
+  CanTake it =
+      ((it.aside ≡ none) × IsHoused this.plan it.target)
+      ⊎ ((it.aside ≡ none)
+          × (m.scope.outcome ≡ some it.target)
+          × (type_size (the_declarations this) it.result
+              ≡ type_size (the_declarations this) this.site.result_type))
+      ⊎ (is_some it.aside ≡ true)
+
+  pub record CanCall (it : Invoking) (s : Core) : Type 0 where
+    pub ready : IsReadyFor m s
+    pub is_aligned : m.rsp % 16 ≡ 0
+    pub has_room : HasRoomFor m (after_arguments it.signature.parameters none_taken)
+    pub has_arguments : (t : Core)
+        → Keeps m this.plan.greatest_depth (after_arguments it.signature.parameters none_taken) s t
+        → AllPassed m it.signature.parameters it.values none_taken t
+          × HasDescriptor m.heap.shared.tables.view it.callee (t.register R10)
+    pub has_result_address :
+        it.signature.result ≡ by_address → (s.register R11 ≡ (place_of it).start) × CanTake it
+
+  -- The core at the callee's first instruction.
+  record HasCalled (it : Invoking) (signature : Signature) (back : ℕ) (s : Core) : Type 0 where
+    is_start :
+        IsStart this.host.setting signature s
+          (Encodes (DescribedIn this m.heap.shared.tables) m.heap.shared.memory)
+          (is_private this.host.setting m.heap.shared.memory)
+          m.heap.shared.tables.view it.callee it.values it.result
+    ready :
+        Ready m.scope m.rsp m.locals m.heap.shared (record (kept s) { rsp = s.register Rsp + 8 })
+    has_top :
+        (m.rsp ≤ arguments_end this.host.setting signature s)
+        × (arguments_end this.host.setting signature s ≤ m.scope.bottom)
+    goes_back : load 8 (s.register Rsp) s.bytes ≡ back
+    lends_target : (a : ℕ)
+        → in_range (result_place this.host.setting signature s it.result) a ≡ true
+        → in_range (place_of it) a ≡ true
+    has_result_bytes : (t : Core)
+        → result_bytes this.host.setting signature s t
+          ≡ result_in it.signature.result (place_of it).start t
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) (signature : Signature)
+    (s : Core)
+    (is_hidden : (a : ℕ)
+      → IsOwn m.scope a ⊎ IsScratch m.scope a
+      → is_private this.host.setting m.heap.shared.memory a ≡ true)
+    (has_pushed : s.register Rsp + 8 ≡ m.rsp)
+    (has_top : arguments_end this.host.setting signature s ≤ m.scope.bottom) where
+  in_caller : (part : Range)
+      → IsLendable m part
+      → IsInCaller this.host.setting signature s
+          (Encodes (DescribedIn this m.heap.shared.tables) m.heap.shared.memory)
+          (is_private this.host.setting m.heap.shared.memory)
+          part
+  in_caller part lendable = record {
+    is_above = omega only (lendable.is_inside, has_top, (bounds this).2, (bounds this).3);
+    each = λ a inside. is_hidden a (lendable.each a (of_in_range part a inside));
+  }
+
+  same_word : (slot : Slot) → slot_word this.host.setting signature s slot ≡ outgoing m s slot
+  same_word (stack_slot index) = ap (λ rsp. load 8 (rsp + 8 * index) s.bytes) has_pushed
+  same_word _ = refl
+
+  has_argument : (passing : Passing) (value : Value) (taken : Taken)
+      → Passed m passing value taken s
+      → HasArgument this.host.setting signature s
+          (Encodes (DescribedIn this m.heap.shared.tables) m.heap.shared.memory)
+          (is_private this.host.setting m.heap.shared.memory)
+          passing value taken
+  has_argument not_passed _ _ _ = tt
+  has_argument in_word value taken passed =
+      subst⁻¹ (λ word. IsWord m value word s.bytes) (same_word (next_word taken)) passed
+  has_argument (in_many_words _) value taken passed =
+      subst⁻¹ (λ word. IsWord m value word s.bytes) (same_word (next_word taken)) passed
+  has_argument in_float value taken passed =
+      subst⁻¹ (λ word. IsWord m value word s.bytes) (same_word (next_slot in_float taken)) passed
+  has_argument in_two_words value taken passed = holds_moves _ passed λ i _.
+      ap (λ word. word_bytes word i)
+        (omega only (same_word (next_word taken), same_word (next_word (take_next in_word taken))))
+  has_argument by_address value taken passed =
+      let (lendable, holds) =
+        subst⁻¹ (λ word. PointsAt m value word s.bytes) (same_word (next_word taken)) passed in
+      (in_caller _ lendable, holds)
+
+  has_arguments : (passings : List Passing) (values : List Value) (taken : Taken)
+      → AllPassed m passings values taken s
+      → HasArguments this.host.setting signature s
+          (Encodes (DescribedIn this m.heap.shared.tables) m.heap.shared.memory)
+          (is_private this.host.setting m.heap.shared.memory)
+          passings values taken
+  has_arguments (passing ∷ others) (value ∷ rest) taken passed =
+      (has_argument passing value taken passed.0, has_arguments others rest _ passed.1)
+  has_arguments _ _ _ _ = tt
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) (it : Invoking m) (s : Core)
+    (ready : IsReadyFor m s) (parameters : List Passing) (u : Core) where
+  abbrev with_result : Passing → Signature
+  with_result passing = record { parameters = parameters; result = passing }
+
+  about_result : (passing : Passing)
+      → (passing ≡ by_address → (u.register R11 ≡ (place_of m it).start) × CanTake m it)
+      → ((part : Range)
+          → IsLendable m part
+          → IsInCaller this.host.setting
+              (with_result passing)
+              u
+              (Encodes (DescribedIn this m.heap.shared.tables) m.heap.shared.memory)
+              (is_private this.host.setting m.heap.shared.memory)
+              part)
+      → arguments_end this.host.setting (with_result passing) u ≤ m.scope.bottom
+      → IsInCaller this.host.setting
+          (with_result passing)
+          u
+          (Encodes (DescribedIn this m.heap.shared.tables) m.heap.shared.memory)
+          (is_private this.host.setting m.heap.shared.memory)
+          (result_place this.host.setting (with_result passing) u it.result)
+        × ((a : ℕ)
+            → in_range (result_place this.host.setting (with_result passing) u it.result) a ≡ true
+            → in_range (place_of m it) a ≡ true)
+        × ((t : Core)
+            → result_bytes this.host.setting (with_result passing) u t
+              ≡ result_in passing (place_of m it).start t)
+  about_result by_address points lends _ =
+      let (is_start, can_take) = points refl in
+      let size = padded (type_size (the_declarations this) it.result) in
+      let place = place_of m it in
+      let (has_room, is_lendable) : (size ≤ place.size) × IsLendable m (range place.start size) =
+        elim can_take [
+          | inl (is_own, is_housed) ↦
+              let fits = place_fits m.scope it.target it.result it.has_result is_housed in
+              rw (is_own, own_destination m.scope it.target ready.frame.is_scope is_housed)
+                (fits, local_is_lendable m s ready it.target size fits)
+          | inr (inr is_set) ↦
+              let (found, is_found) = value_in it.aside is_set in
+              let limits = it.is_aside found is_found in
+              rw is_found (omega only,
+                record {
+                  is_inside = omega only (limits, frame_order ready, bounds this);
+                  each = λ _ inside. inr (inr (omega only (limits, inside)));
+                })
+          | inr (inl (is_own, is_out, same_size)) ↦
+              let part = (ready.frame.is_scope.has_outcome it.target is_out).2 in
+              rw (is_own, lent_destination m.scope it.target is_out, same_size) (omega only,
+                  record {
+                    is_inside = omega only (part.is_above, frame_order ready);
+                    each = λ _ inside. inl (inr (inr (inr (inl (it.target, is_out, inside)))));
+                  })
+        ] in
+      (lends _ (subst⁻¹ (λ start. IsLendable m (range start size)) is_start is_lendable),
+        λ a inside.
+          in_range_of _ a
+            (omega only (of_in_range (range (u.register R11) size) a inside, is_start, has_room)),
+        λ t. ap (λ start. bytes_from start t.bytes) is_start)
+  about_result _ _ _ has_top =
+      (record {
+        is_above = omega only (has_top, frame_order ready);
+        each = λ _a inside. absurd (grind_qf only inside);
+      },
+        λ _a inside. absurd (grind_qf only inside), λ _. refl)
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) (it : Invoking m)
+    {bytes : ℕ → ℕ} (well_formed : IsWellFormed this.host.setting m.heap.shared.memory bytes) where
+  has_called : (s : Core) (back : ℕ)
+      → CanCall m it s
+      → IsUserAddress back
+      → HasCalled m it it.signature back (set_flags unknown_flags (push back s))
+  has_called s back can_call is_low =
+      let ready = can_call.ready in
+      let order = frame_order ready in
+      let u = set_flags unknown_flags (push back s) in
+      let changes = stored_writes 8 (s.register Rsp - 8) back s.bytes in
+      let (passed, has_descriptor) = can_call.has_arguments u (record {
+        r10 = refl;
+        words = λ index _.
+            ap (λ b. cond b (s.register Rsp - 8) (s.register (word_register index)))
+              (word_is_not_rsp index);
+        floats = λ _ _. refl;
+        bytes = λ a is_kept. changes.keeps a (omega only (is_kept, order));
+      }) in
+      let has_pushed : u.register Rsp + 8 ≡ m.rsp = omega only order in
+      let has_top : arguments_end this.host.setting it.signature u ≤ m.scope.bottom =
+        omega only (has_pushed, can_call.has_room) in
+      let is_hidden = is_unreachable ready.frame well_formed in
+      let lends = in_caller m it.signature u is_hidden has_pushed has_top in
+      let (has_place, lends_target, has_bytes) =
+        about_result m it s ready it.signature.parameters u it.signature.result
+          can_call.has_result_address lends has_top in
+      let goes_back : load 8 (u.register Rsp) u.bytes ≡ back =
+        omega only (load-stored 8 (s.register Rsp - 8) back s.bytes, is_low) in
+      let own = this.is_entry.is_call.passes in
+      let has_limit : s.register R15 ≡ stack_limit this =
+        ap (λ others. get_or others 4 0) ready.keeps_others in
+      record {
+        is_start = record {
+          has_arguments =
+              has_arguments m it.signature u is_hidden has_pushed has_top it.signature.parameters
+                it.values none_taken passed;
+          has_descriptor = λ _. has_descriptor;
+          has_result_place = has_place;
+          can_return = subst⁻¹ IsUserAddress goes_back is_low;
+          is_aligned = omega only (has_pushed, can_call.is_aligned);
+          has_thread_pointer =
+              ap (λ others. get_or others 3 0) ready.keeps_others ∙ own.has_thread_pointer;
+          has_limit = omega only (has_limit, own.has_limit);
+          is_above_limit = omega only (has_limit, has_pushed, ready.has_rsp);
+        };
+        ready = record {
+          frame = with_scratch ready.frame well_formed u.bytes λ a.
+              by_test (leb m.rsp (a + 8) && ltb a m.rsp)
+                (λ inside. inr (inl (grind_qf only (inside, order.0, order.1))))
+                λ outside. inl (changes.keeps a (grind_qf only (outside, order.0, order.8)));
+          has_rsp = (has_pushed, ready.has_rsp.1, ready.has_rsp.2);
+          has_rbp = ready.has_rbp;
+          keeps_others = ready.keeps_others;
+        };
+        has_top = (omega only has_pushed, has_top);
+        goes_back = goes_back;
+        lends_target = lends_target;
+        has_result_bytes = has_bytes;
+      }
+
+  mod _ (start now : State (the_processor (runner_of this.host))) (back : ℕ) (signature : Signature)
+      (called : HasCalled m it signature back (core_of this.host.chip start.cpu)) where
+    ready_again : (result : Value) (pc : ℕ)
+        → HasReturned this.host.setting signature
+            (core_of this.host.chip start.cpu)
+            (Encodes (DescribedIn this now.tables) now.memory)
+            result pc
+            (core_of this.host.chip now.cpu)
+        → MayBecome this.host.setting
+            (λ a.
+              leb (arguments_end this.host.setting signature (core_of this.host.chip start.cpu)) a
+              && not (
+                  in_range
+                    (result_place this.host.setting signature
+                      (core_of this.host.chip start.cpu)
+                      it.result)
+                    a))
+            m.heap.shared.memory start.cpu.bytes now.memory now.cpu.bytes
+        → InSync (the_processor (runner_of this.host)) this.host.setting now
+        → Updates
+            (the_cache (the_processor (runner_of this.host)) this.host.setting)
+            (λ _. true)
+            m.heap.shared.tables now.tables
+        → Ready m.scope m.rsp
+            (without m.locals it.target)
+            (shared_of this now)
+            (kept (core_of this.host.chip now.cpu))
+    ready_again result pc returned becomes in_sync has_tables =
+        let frame = called.ready.frame in
+        let order = frame_order called.ready in
+        let s = core_of this.host.chip start.cpu in
+        let is_lent = in_range (result_place this.host.setting signature s it.result) in
+        let is_kept : (a : ℕ)
+            → m.scope.bottom ≤ a
+            → in_range (destination m.scope it.target) a ≡ false
+            → ¬ (IsScratch m.scope a)
+            → leb (arguments_end this.host.setting signature s) a && not (is_lent a) ≡ true =
+          λ a is_above outside is_not_scratch.
+            by_test (is_lent a)
+              (λ lent.
+                let inside = called.lends_target a lent in
+                by_option it.aside (λ is_own. absurd (cc only (outside, rw is_own at inside)))
+                  λ found is_found. absurd (is_not_scratch (inr (
+                      omega only
+                        (it.is_aside found is_found, of_in_range _ a (rw is_found at inside))))))
+              λ not_lent. rw not_lent (grind_qf only (is_above, called.has_top.1)) in
+        let same = λ (index : ℕ). ap (λ all. get_or all index 0) returned.keeps_registers in
+        let others : List ℕ → List ℕ = λ all. get_or all 0 0 ∷ drop 2 all in
+        record {
+          frame =
+              with_result_changes frame it.target (shared_of this now) now.cpu.bytes
+                (record {
+                  memory = record { keeps = becomes.same_addresses };
+                  tables = (updates_extend this.host m.heap.shared.tables now.tables has_tables).0;
+                })
+                (frame_after_others frame.in_frame (DescribedIn this now.tables)
+                  (callers_stay_private frame.in_frame well_formed) becomes
+                  (λ a is_above is_theirs.
+                    is_kept a (omega only (is_above, order, (bounds this).2))
+                      (elim (destination_cases m.scope it.target) [
+                        | inl (is_out, is_part) ↦
+                            let part = (frame.is_scope.has_outcome it.target is_out).2 in
+                            by_test (in_range (destination m.scope it.target) a)
+                              (λ inside. absurd (
+                                cc only (is_theirs,
+                                  (part.is_lent a (of_in_range _ a (rw is_part at inside))).1)))
+                              λ outside. outside
+                        | inr (_, is_own) ↦ rw is_own (
+                            grind_qf only
+                              (is_above, (bounds this).2, (place_is_inside m.scope it.target).1))
+                      ])
+                      λ is_scratch. omega only (is_scratch, is_above, order, bounds this))
+                  in_sync)
+                has_tables
+                λ a is_own outside.
+                  becomes.same_private_bytes a
+                    (is_kept a (own_is_above frame.is_scope a is_own) outside
+                      (own_is_not_scratch frame a is_own))
+                    (is_unreachable frame well_formed a (inl is_own));
+          has_rsp = (returned.is_back.1 ∙ called.ready.has_rsp.0, called.ready.has_rsp.1,
+              called.ready.has_rsp.2);
+          has_rbp = same 1 ∙ called.ready.has_rbp;
+          keeps_others = ap others returned.keeps_registers ∙ called.ready.keeps_others;
+        }
+
+-- The goal holds at a callee's entry.
+abbrev pub AimsAtCalls : (at : Placement) {this : Activation at.image}
+    → Aim this
+    → Scope this
+    → (aside : Option (Local × ℕ)) (to : ℕ) (rest : Flow → Computation) → Type 0
+AimsAtCalls at {this} aim scope aside to rest =
+    (now : State (the_processor (runner_of this.host)))
+    → aim.goal.steps < now.steps
+    → aim.goal.instructions < now.instructions
+    → CallsThen (the_processor (runner_of this.host)) this.host.setting
+        (AfterCall at scope aside aim.frames to rest) now
+    → aim.goal.Holds now
+
+abbrev pub calling : {linked : Linked}
+    → Activation linked
+    → Locals
+    → Local
+    → (rest : Flow → Computation) → Callee
+    → List Value
+    → (result : Concrete) → Computation
+calling this locals target rest callee values result =
+    node (op (inr (call callee values result)) (caller_of this locals target rest))
+
+chooses_own :
+    {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) (pc : ℕ)
+    (s : Core) (callee : Callee) (values : List Value) (result : Concrete) (callers : List Caller)
+    (found : List FunctionId)
+    → let program = program_in runner.setting in
+      From goal
+        (record w { thread = resumed (own_tree program (call callee values result)) callers })
+        pc s
+      → From goal
+          (record w {
+            thread = resumed (or_instance program found (call callee values result)) callers;
+          })
+          pc s
+chooses_own _ _ _ _ _ _ _ _ [] later = later
+chooses_own {runner} goal w pc s callee values result callers (id ∷ more) later =
+    let tree = λ (choice : ℕ).
+      own_tree (program_in runner.setting)
+        (call (picked callee (id ∷ more) choice) values result) in
+    subst⁻¹ (λ n. From goal (record w { thread = at_node n callers }) pc s)
+      (root-node (choose ω tree)) (take_step _ (chooses ω tree callers 0) (forget_step later))
+
+starts_by_reserving :
+    (program : Program) (found : Option Function) (callee : Callee) (values : List Value)
+    (result : Concrete) (callers : List Caller)
+    → runs_out (resumed (tree_for program found (call callee values result)) callers)
+      ≡ some stack_overflow
+starts_by_reserving _ (some _) _ _ _ callers = ap (λ n. runs_out (at_node n callers)) (root-node _)
+starts_by_reserving _ none _ _ _ callers = ap (λ n. runs_out (at_node n callers)) (root-node _)
+
+mod _ {linked : Linked} {this : Activation linked} (aim : Aim this) (h : Heap) (callee : Callee)
+    (values : List Value) (result : Concrete) (caller : Caller) where
+  -- MIR passes its reserves, and makes the call.
+  makes_call : (pc : ℕ) (s : Core)
+      → From
+          (after_a_step aim.goal)
+          (record (world_at this (call_frame ∷ aim.frames) (node fault) h) {
+            thread =
+                resumed
+                  (enter (program_in this.host.setting) (call callee values result))
+                  (caller ∷ this.site.callers);
+          })
+          pc s
+      → At aim (node (op (inr (call callee values result)) caller)) h pc s
+  makes_call pc s rest = past_reserves (record {
+    from =
+        subst⁻¹
+          (λ n.
+            From aim.goal
+              (record (world_at this aim.frames (node fault) h) {
+                thread = at_node n this.site.callers;
+              })
+              pc s)
+          (root-node (op (inr (call callee values result)) caller))
+          (take_step _ (calls (call callee values result) caller this.site.callers) rest);
+  })
+
+  -- If the arguments don't fit on the stack, MIR runs out at the callee's reserve.
+  pub call_overflows : MayStop aim (node (op (inr (call callee values result)) caller)) h
+  call_overflows =
+      let program = this.host.setting.program in
+      record {
+        stops = λ pc s is_at. makes_call pc s (
+            chooses_own _ (world_at this (call_frame ∷ aim.frames) (node fault) h) pc s callee
+              values result (caller ∷ this.site.callers) (this.host.setting.image.instance callee)
+              (has_aborted is_at (
+                inr (inl (
+                  starts_by_reserving program (program.functions callee.id) callee values result
+                    (caller ∷ this.site.callers))))));
+      }
+
+pub enters_callee :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (m : Making this)
+    (it : Invoking m) (s : Core) (entry back to : ℕ) (rest : Flow → Computation)
+    → CanCall m it s
+    → this.host.setting.image.entry (function it.callee it.result it.way) ≡ some entry
+    → IsUserAddress back
+    → Ending at m.scope m.rsp it.aside it.target it.signature.result back to
+    → AimsAtCalls at aim m.scope it.aside to rest
+    → From
+        (after_an_instruction aim.goal)
+        (world_at this aim.frames
+          (calling this m.locals it.target rest it.callee it.values it.result)
+          m.heap)
+        entry
+        (push back s)
+enters_callee at {this} aim m it s entry back to rest can_call is_entry is_low ending arrived =
+    let setting = this.host.setting in
+    let caller = caller_of this m.locals it.target rest in
+    let invocation = call it.callee it.values it.result in
+    let w = world_at this aim.frames (node fault) m.heap in
+    let site : CallSite = record {
+      callee = it.callee;
+      arguments = it.values;
+      result_type = it.result;
+      way = it.way;
+      callers = caller ∷ this.site.callers;
+    } in
+    let signature = signature_in this.host.linking setting (routine_of site) it.values in
+    (makes_call (record aim { goal = after_an_instruction aim.goal }) m.heap it.callee it.values
+      it.result caller entry (push back s)
+      (assume_valid λ valid. record {
+        reaches = λ registers steps count shows counts.
+            let start =
+              state_of
+                (record w {
+                  thread = resumed (enter (program_in setting) invocation) site.callers;
+                  frames = call_frame ∷ aim.frames;
+                })
+                registers (push back s).bytes steps count in
+            let u = set_flags unknown_flags (push back s) in
+            let is_core : core_of this.host.chip start.cpu ≡ u = λ i. record u {
+              register = shows.register i;
+              xmm = shows.xmm i;
+              wide = shows.wide i;
+            } in
+            let called : HasCalled m it signature back (core_of this.host.chip start.cpu) =
+              subst⁻¹ (HasCalled m it signature back) is_core (
+                subst⁻¹ (λ own. HasCalled m it own back u) it.has_signature
+                  (has_called m it valid.well_formed s back can_call is_low)) in
+            let has_entered : IsEntry (the_processor (runner_of this.host)) setting site start =
+              record {
+                has_entered = refl;
+                is_call = record {
+                  is_at = is_entry ∙ ap some (sym shows.is_at);
+                  in_sync = called.ready.frame.in_frame.agree;
+                  passes = called.is_start;
+                  stack_is_free = blocks_are_above called.ready.frame _ called.has_top.1;
+                };
+                has_frame = refl;
+              } in
+            Reaches.arrives (
+              arrived start counts.0 counts.1 (site, has_entered,
+                λ now exit.
+                  let returned = exit.is_return.returns in
+                  record {
+                    rsp = m.rsp;
+                    locals = m.locals;
+                    target = it.target;
+                    passing = it.signature.result;
+                    result = exit.result;
+                    room = padded (type_size (the_declarations this) it.result);
+                    ending =
+                        subst⁻¹
+                          (λ pc.
+                            Ending at m.scope m.rsp it.aside it.target it.signature.result pc to)
+                          (returned.is_back.0 ∙ called.goes_back) ending;
+                    is_returning = exit.is_returning;
+                    has_frames = ap (drop 1) exit.same_frames;
+                    ready =
+                        ready_again m it valid.well_formed start now back signature called
+                          exit.result _ returned exit.is_return.memory exit.is_return.in_sync
+                          exit.is_return.tables;
+                    has_result =
+                        subst (HoldsIn this (shared_of this now) exit.result)
+                          (called.has_result_bytes (core_of this.host.chip now.cpu))
+                          returned.has_result;
+                  }));
+      })).from

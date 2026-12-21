@@ -1,0 +1,429 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- String instructions copy, fill, load or compare one element at RSI and RDI and step those
+-- registers. With a repeat prefix they loop RCX times. A repeated instruction saves its progress
+-- after each batch of elements and is usually fetched again, so interrupts and faults can come
+-- between.
+use X86.Arith.Scalar.{compareFlags, negateIf}
+use X86.Base.Address.{Loc, lineBytes, overlap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{
+  Size16Up, Size16Up-bits, Size16Up-size, bits as Size-bits, bytes as Size-bytes, eqSize,
+  eqSize16Up,
+}
+use X86.Base.Size.Size.{b32, b8}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  accessesReorder, aliasedCopyUndefined, cmpsChecksRdiFirst, laterFaultFirst, loadsReorder,
+  repClearsUpper, repLoadClearsUpper, repMovsRaisesGp, repOutlivesCode, repProbesTarget,
+  repTargetFaultsFirst, repeCmpsbChecksRdiFirst, repeatedStores, stepShowsOldFlags,
+  stringElementTears, stringLoadsReorder, stringStoresReorder, suspendShowsOldFlags,
+}
+use X86.Init.{
+  Bool, List, Nat, [], addBits, addNat, divNat, eqBits, eqBool, eqNat, false, inl, inr, min, mulNat,
+  none, some, subBits, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌,
+  ◌/◌, ◌==◌, ◌>>>◌, ◌^^^◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{locateBoth, readGpr, writeGpr}
+use X86.Machine.Memory.{BufferedFence, Fence, StoreKind}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Prog}
+use X86.Sem.Access.{atomicUnless, fence, linearAddress, loadAs, locate, programAccess, transfer}
+use X86.Sem.Interleave.{Prog-interleaveAll}
+use X86.Sem.Order.{inTurnUnder, loadAhead, orLoad}
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, DataMove, MoveOrder, MoveSource, eqMoveOrder}
+use X86.Sem.Physical.MoveOrder.{free, inOrder, loadsFree}
+use X86.Sem.Physical.MoveSource.{memory, value}
+use X86.Sem.Progress.{commitProgress, setResumeFlag, suspendInstruction}
+use X86.Sem.Registers.{gpr, setFlags}
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyUpTo, attempt, beforeFault, detach, lift, modifyRegs, par, persist, pure, raise,
+  raiseIf, regs, shows, showsIf, startRegs, unlessShown, void, when, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Flags}
+use X86.State.Interrupt.Exception.{generalProtection, stackFault}
+use X86.State.Mode.{Regs-ignoresTags, Regs-stepsInstructions}
+use X86.State.Regs.{Gpr, InterruptShadow, Regs, Seg, eqGpr}
+use X86.State.Regs.Gpr.{rax, rcx, rdi, rsi}
+use X86.State.Translation.{AccessKind}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.List
+use X86.Std.Option
+use X86.Std.Sum
+use X86.Syntax.General.{StringInstr, StringOp}
+use X86.Syntax.General.StringOp.{cmps, lods, movs, scas, stos}
+use X86.Syntax.General.Times.{counted, once}
+use X86.Syntax.Operand.{Rep, eqRep}
+
+-- How one batch runs: its extra elements, the order of its accesses, and whether stores repeat.
+pub record StringBatch : Type 0 where
+  pub ahead : Nat
+  pub order : MoveOrder
+  pub redo : Bool
+
+unfoldable pub StringOp-rep : StringOp → Rep
+StringOp-rep (cmps _ loop) = loop
+StringOp-rep (scas loop) = loop
+StringOp-rep (movs _ once) = Rep.none
+StringOp-rep (stos once) = Rep.none
+StringOp-rep (lods _ once) = Rep.none
+StringOp-rep (movs _ counted) = Rep.rep
+StringOp-rep (stos counted) = Rep.rep
+StringOp-rep (lods _ counted) = Rep.rep
+
+abbrev pub single : (s : StringInstr) → Bool
+single s = StringOp-rep s.op == Rep.none
+
+abbrev pub repeats : (s : StringInstr) → Bool
+repeats s = StringOp-rep s.op != Rep.none
+
+abbrev pub storeKind : (s : StringInstr) → StoreKind
+storeKind s = if single s then StoreKind.plain else StoreKind.string
+
+-- Pointer register `g` after `k` elements.
+unfoldable pub pointer :
+    (s : StringInstr) (g : Gpr) (k : Nat) → Sem (Bits (Size16Up-bits s.addressSize))
+pointer s g k = do
+  let distance = Bits.ofNat (Size16Up-bits s.addressSize) (k * Size-bytes s.size)
+  pure ((← readGpr (Size16Up-size s.addressSize) g) + negateIf (← regs).flags.df distance)
+
+unfoldable pub step : (s : StringInstr) (g : Gpr) (k : Nat) → Sem Unit
+step s g k = do writeGpr (Size16Up-size s.addressSize) g (← pointer s g k)
+
+unfoldable pub source : (s : StringInstr) (seg : Seg) (k : Nat) → Sem Loc
+source s seg k = do locate seg (Bits.zext 64 (← pointer s rsi k)) (Size-bytes s.size) read
+
+unfoldable pub target : (s : StringInstr) (kind : AccessKind) (k : Nat) → Sem Loc
+target s kind k = do locate Seg.es (Bits.zext 64 (← pointer s rdi k)) (Size-bytes s.size) kind
+
+-- Element 0, and those of the extra elements that precede any failure.
+unfoldable pub batch : {α : Type 0} (plan : StringBatch) (element : Nat → Sem α) → Sem (List α)
+batch plan element = do
+  let first = Prog.bind (← detach (element 0)) λ a. Prog.ret (some a)
+  later ← Sem.mapM (λ k. detach (element k)) (List.range' 1 plan.ahead)
+  let trees = first ∷ List.map Prog.toOption later
+  results ← if plan.order == inOrder then Sem.mapM lift trees else lift (Prog-interleaveAll trees)
+  pure (List.filterMap (λ x. x) (List.takeWhile Option.isSome results))
+
+-- Whether a write to `la` would reach `loc`. Finding out may mark the page of `la` dirty.
+unfoldable pub writesInto : (loc : Loc) (la : Bits 64) → Sem Bool
+writesInto loc la = do
+  a ← lift (Prog.toOption (Physical.translate la (← programAccess write)))
+  pure (overlap (List.ofOption a) loc)
+
+unfoldable pub remaining : (s : StringInstr) → Sem Nat
+remaining s = do pure (Bits.toNat (← readGpr (Size16Up-size s.addressSize) rcx))
+
+-- Whether the byte at a short `distance` from target `k` is among those that the instruction
+-- writes, counting from when it was fetched.
+unfoldable pub isTarget : (s : StringInstr) (k : Nat) (distance : Bits 64) → Sem Bool
+isTarget s k distance = do
+  let all = Bits.toNat (Bits.zext (Size16Up-bits s.addressSize) (Table.get (← startRegs).gpr rcx))
+  let left = (← remaining s) - k
+  let below = if (← regs).flags.df then left - 1 else all - left
+  let bytes : Nat → Bits 64 = λ count. Bits.ofNat 64 (min 128 (count * Size-bytes s.size))
+  pure (Bits.ult (distance + bytes below) (bytes below + bytes (all - below)))
+
+-- Whether a repeated copy may store any value, because it also writes one of the source bytes
+-- `loc` through another address or tag, at `twin`, 1 to 63 bytes from the target.
+unfoldable pub aliased : (s : StringInstr) (seg : Seg) (k : Nat) (loc : Loc) → Sem Bool
+aliased s seg k loc = do
+  src ← linearAddress seg (Bits.zext 64 (← pointer s rsi k)) 1 read
+  dst ← linearAddress Seg.es (Bits.zext 64 (← pointer s rdi k)) 1 write
+  let distance = Bits.sext 64 (Bits.slice (dst - src) 0 12)
+  let twin = dst - distance
+  let apart = Bits.zext 64 ((← pointer s rsi k) ^^^ (← pointer s rdi k))
+  let other = twin != src || (Regs-ignoresTags (← regs) && apart >>> 48 != 0 # 64)
+  let near = repeats s && other && twin != dst && Bits.ult (distance + 63 # 64) (127 # 64)
+  if (← showsIf aliasedCopyUndefined near)
+      then do
+        let la = twin + Bits.ofNat 64 (← anyUpTo (List.length loc - 1))
+        let written = Segmentation.canonical (← regs) la && (← isTarget s k (la - dst))
+        if written then writesInto loc la else pure false
+      else pure false
+
+unfoldable pub copySource : (s : StringInstr) (seg : Seg) (k : Nat) → Sem Loc
+copySource s seg k = do
+  elim (← attempt (source s seg k)) [
+    | inr loc ↦ pure loc
+    | inl (stackFault code) ↦ do
+      whenShownIf repMovsRaisesGp (repeats s) (raise (generalProtection code))
+      raise (stackFault code)
+    | inl e ↦ raise e
+  ]
+
+-- Without `repTargetFaultsFirst`, a fault of the target gives way to one of the source.
+unfoldable pub copyTarget : (s : StringInstr) (seg : Seg) (k : Nat) → Sem Loc
+copyTarget s seg k =
+    beforeFault (target s write k) (unlessShown repTargetFaultsFirst (void (copySource s seg k)))
+
+unfoldable pub copy : (s : StringInstr) (seg : Seg) (k : Nat) → Sem (DataMove (Size-bits s.size))
+copy s seg k = do
+  locs ←
+      if single s
+      then locateBoth (copySource s seg k) (target s write k)
+      else par (copySource s seg k) (copyTarget s seg k)
+  if (← aliased s seg k locs.0)
+      then do pure (record { src = value (← anyBits (Size-bits s.size)); dst = locs.1 })
+      else pure (record { src = memory locs.0; dst = locs.1 })
+
+unfoldable pub fill : (s : StringInstr) (k : Nat) → Sem (DataMove (Size-bits s.size))
+fill s k = do pure (record { src = value (← readGpr s.size rax); dst = (← target s write k) })
+
+unfoldable pub atomicity : (s : StringInstr) → Sem Atomicity
+atomicity s =
+    if single s || s.size == b8 then pure Atomicity.ordinary else atomicUnless stringElementTears
+
+unfoldable pub loadSource : (s : StringInstr) (seg : Seg) (k : Nat) → Sem (Bits (Size-bits s.size))
+loadSource s seg k = do loadAs (← atomicity s) (Size-bits s.size) (← source s seg k)
+
+unfoldable pub loadCopied :
+    (s : StringInstr) (seg : Seg) (k : Nat) → Sem (Loc × Bits (Size-bits s.size))
+loadCopied s seg k = do
+  loc ← copySource s seg k
+  pure (loc, (← loadAs (← atomicity s) (Size-bits s.size) loc))
+
+-- Load the sources before the targets are translated, and again in turn if the two overlap. The
+-- first source is not loaded again unless the batch may be redone.
+unfoldable pub copyLoaded :
+    (s : StringInstr) (plan : StringBatch) (seg : Seg) → Sem (List (DataMove (Size-bits s.size)))
+copyLoaded s plan seg = do
+  loaded ← batch plan (loadCopied s seg)
+  targets ← batch plan (target s write)
+  let again = overlap (List.flatMap (λ x. x.0) loaded) (List.flatten targets)
+  let sources =
+      List.map (λ x. if again && (plan.redo || x.1 != 0) then memory x.0.0 else value x.0.1)
+        (List.zipIdx loaded)
+  pure (List.map (λ x. record { src = x.0; dst = x.1 }) (List.zip sources targets))
+
+unfoldable pub loadTarget : (s : StringInstr) (k : Nat) → Sem (Bits (Size-bits s.size))
+loadTarget s k = do loadAs (← atomicity s) (Size-bits s.size) (← target s read k)
+
+unfoldable pub compare :
+    (s : StringInstr) (left : Sem (Bits (Size-bits s.size))) (k : Nat) → Sem Flags
+compare s left k = do
+  let bytes = StringOp-rep s.op == Rep.rep && s.size == b8
+  let fast = repeats s && s.size == b8
+  let order = if fast then accessesReorder else loadsReorder
+  (a, b) ←
+      if (← shows (if bytes then repeCmpsbChecksRdiFirst else cmpsChecksRdiFirst))
+      then do
+        void (target s read k)
+        (b, a) ← inTurnUnder order laterFaultFirst (loadTarget s k) left
+        pure (a, b)
+      else inTurnUnder order laterFaultFirst left (loadTarget s k)
+  pure (compareFlags a b (← regs).flags)
+
+unfoldable pub sourceBytes : {n : Nat} → MoveSource n → Loc
+sourceBytes (value _) = []
+sourceBytes (memory loc) = loc
+
+-- RF was set at the start. It always is after a suspension that counted no element.
+unfoldable pub resumed : Sem Bool
+resumed = do pure (← startRegs).systemFlags.rf
+
+-- How many trailing moves are done again: none if the batch overwrites its sources, and not
+-- all once the instruction is resumed.
+unfoldable pub uncounted : {n : Nat} (moves : List (DataMove n)) → Sem Nat
+uncounted moves =
+    if overlap (List.flatMap (λ m. sourceBytes m.src) moves) (List.flatMap (λ x. x.dst) moves)
+    then pure 0
+    else do anyUpTo (if (← resumed) then List.length moves - 1 else List.length moves)
+
+-- How many trailing moves a reordered batch gives up after a failure: up to a line's worth.
+unfoldable pub abandoned : (s : StringInstr) (plan : StringBatch) (found : Nat) → Sem Nat
+abandoned s plan found =
+    if plan.order == inOrder || plan.ahead <ᵇ found
+    then pure 0
+    else anyUpTo (min (found - 1) (lineBytes / Size-bytes s.size))
+
+unfoldable pub storeAll :
+    (s : StringInstr) (plan : StringBatch) (found : List (DataMove (Size-bits s.size))) → Sem Nat
+storeAll s plan found = do
+  let moves = List.take (List.length found - (← abandoned s plan (List.length found))) found
+  transfer (← atomicity s) (storeKind s) plan.order moves
+  redone ← if plan.redo then uncounted moves else pure 0
+  pure (List.length moves - redone)
+
+unfoldable pub continues : (s : StringInstr) (f : Flags) → Bool
+continues s f = f.zf == (StringOp-rep s.op == Rep.rep)
+
+-- Use the comparisons up to the first that ends the loop.
+unfoldable pub settle : (s : StringInstr) (results : List Flags) → Sem Nat
+settle s results = do
+  let used = List.take (List.length (List.takeWhile (continues s) results) + 1) results
+  Sem.forM (λ f. setFlags λ _. f) used
+  pure (List.length used)
+
+-- Process a batch; returns how many elements were done.
+unfoldable pub elements : (s : StringInstr) (plan : StringBatch) → Sem Nat
+elements s plan = elim s.op [
+  | movs seg _ ↦ do
+    moves ← if (← shows accessesReorder) then copyLoaded s plan seg else batch plan (copy s seg)
+    storeAll s plan moves
+  | stos _ ↦ do storeAll s plan (← batch plan (fill s))
+  | lods seg _ ↦ do
+    xs ← batch plan (loadSource s seg)
+    Sem.forM (writeGpr s.size rax) xs
+    pure (List.length xs)
+  | cmps seg _ ↦ do
+    let block = if plan.ahead == 0 then [] else List.range (plan.ahead + 1)
+    early ← loadAhead accessesReorder (loadSource s seg) block
+    settle s
+        (← batch plan λ k. compare s (orLoad (loadSource s seg) (List.getD early k (k, none))) k)
+  | scas _ ↦ do settle s (← batch plan (compare s (readGpr s.size rax)))
+]
+
+unfoldable pub pointers : (s : StringInstr) → List Gpr
+pointers s = elim s.op [
+  | movs _ _ ↦ [ rsi, rdi ]
+  | cmps _ _ ↦ [ rsi, rdi ]
+  | stos _ ↦ [ rdi ]
+  | scas _ ↦ [ rdi ]
+  | lods _ _ ↦ [ rsi ]
+]
+
+unfoldable pub advance : (s : StringInstr) (k : Nat) → Sem Unit
+advance s k = Sem.forM (λ g. step s g k) (pointers s)
+
+unfoldable pub compares : (s : StringInstr) → Bool
+compares s = elim s.op [
+  | cmps _ _ ↦ true
+  | scas _ ↦ true
+  | movs _ _ ↦ false
+  | stos _ ↦ false
+  | lods _ _ ↦ false
+]
+
+-- No element has been counted since the instruction was fetched.
+unfoldable pub stalled : (s : StringInstr) → Sem Bool
+stalled s = do
+  let count : Regs → Bits (Size16Up-bits (StringInstr.addressSize s)) =
+      λ r. Bits.zext (Size16Up-bits s.addressSize) (Table.get r.gpr rcx)
+  pure (count (← regs) == count (← startRegs))
+
+-- An interrupt or fault may see the flags from before a comparison. SDM 2B REPE.
+unfoldable pub mayShowOldFlags : (s : StringInstr) (before : Flags) → Sem Unit
+mayShowOldFlags s before = do
+  let d = if Regs-stepsInstructions (← regs) then stepShowsOldFlags else suspendShowsOldFlags
+  whenShownIf d (compares s) (setFlags λ _. before)
+
+unfoldable pub suspend : (s : StringInstr) (before : Flags) → Sem Unit
+suspend s before = do mayShowOldFlags s before; when (← stalled s) setResumeFlag; suspendInstruction
+
+unfoldable pub showsIfStoring : (s : StringInstr) (d : Choice) → Sem Bool
+showsIfStoring s d = elim s.op [
+  | movs _ _ ↦ shows d
+  | stos _ ↦ shows d
+  | lods _ _ ↦ pure false
+  | cmps _ _ ↦ pure false
+  | scas _ ↦ pure false
+]
+
+unfoldable pub chooseOrder : Sem MoveOrder
+chooseOrder = do
+  if (← shows stringLoadsReorder)
+      then do pure (if (← shows stringStoresReorder) then free else loadsFree)
+      else pure inOrder
+
+-- CMPSB may load a line's worth of its source before its target.
+unfoldable pub blockSize : (s : StringInstr) → Sem Nat
+blockSize s = elim s.op [
+  | cmps _ _ ↦ do pure (if (← showsIf accessesReorder (s.size == b8)) then lineBytes else 1)
+  | _ ↦ pure 1
+]
+
+-- A single step does one element.
+unfoldable pub choosePlan : (s : StringInstr) (count : Nat) → Sem StringBatch
+choosePlan s count = do
+  let stepping = Regs-stepsInstructions (← regs)
+  order ← if stepping then pure inOrder else chooseOrder
+  redo ← if stepping then pure false else showsIfStoring s repeatedStores
+  block ← if stepping then pure 1 else blockSize s
+  let most = if order != inOrder || redo then count else min count block
+  pure (record { ahead = (← anyUpTo (most - 1)); order = order; redo = redo })
+
+unfoldable pub writable : (s : StringInstr) → Sem Bool
+writable s = do pure (Option.isSome (Sum.getRight? (← attempt (target s write 0))))
+
+-- Faults only if the page is writable just before or after.
+unfoldable pub probeNext : (s : StringInstr) → Sem Unit
+probeNext s = do
+  when (← showsIfStoring s repProbesTarget) do
+    before ← writable s
+    elim (← attempt (target s read 0)) [
+      | inr _ ↦ pure tt
+      | inl e ↦ do raiseIf (before || (← writable s)) e
+    ]
+
+unfoldable pub recheck : (s : StringInstr) (k : Nat) → Sem Unit
+recheck s k = elim s.op [
+  | movs seg _ ↦ void (par (source s seg k) (target s write k))
+  | _ ↦ void (target s write k)
+]
+
+-- A fault here finds the element already counted.
+unfoldable pub probeLast : (s : StringInstr) (last : Prog Unit) → Sem Unit
+probeLast s last = do when (← showsIfStoring s repProbesTarget) do commitProgress; lift last
+
+-- One batch, then `next` if the repetition is not over.
+unfoldable pub runBatch : (s : StringInstr) (next : (before : Flags) → Sem Unit) → Sem Unit
+runBatch s next = do
+  let before = (← regs).flags
+  count ← remaining s
+  probeNext s
+  done ← elements s (← choosePlan s count)
+  last ← detach (recheck s (done - 1))
+  advance s done
+  writeGpr (Size16Up-size s.addressSize) rcx
+      (Bits.ofNat (Size16Up-bits s.addressSize) (count - done))
+  let stopped = compares s && ! continues s (← regs).flags
+  let over = done == count || stopped
+  when over (fence (Fence.buffered BufferedFence.endString))
+  when (! over) do probeLast s last; next before
+
+-- One batch, and up to `more` others before the instruction is fetched again.
+unfoldable pub iterate : (s : StringInstr) (more : Nat) → Sem Unit
+iterate s zero = runBatch s (suspend s)
+iterate s (suc more) =
+    runBatch s λ before. do mayShowOldFlags s before; commitProgress; iterate s more
+
+-- The upper half may be cleared even if no element completes.
+unfoldable pub mayClearUpper : (d : Choice) (g : Gpr) → Sem Unit
+mayClearUpper d g = do
+  let low = Bits.zext 64 (← readGpr b32 g)
+  whenShownIf d (low != (← gpr g)) (persist λ r. record r { gpr = Table.set r.gpr g low })
+
+unfoldable pub pointerChoice : (s : StringInstr) → Choice
+pointerChoice s = elim s.op [
+  | movs _ _ ↦ repClearsUpper
+  | stos _ ↦ repClearsUpper
+  | lods _ _ ↦ repLoadClearsUpper
+  | cmps _ _ ↦ repLoadClearsUpper
+  | scas _ ↦ repLoadClearsUpper
+]
+
+-- A single step that STI or a load of SS delayed is not delayed again.
+unfoldable pub repeated : (s : StringInstr) → Sem Unit
+repeated s = do
+  when (s.addressSize == Size16Up.b32)
+      do mayClearUpper repClearsUpper rcx; Sem.forM (mayClearUpper (pointerChoice s)) (pointers s)
+  count ← remaining s
+  when (count != 0) do
+    let goesOn = (← shows repOutlivesCode) && ! Regs-stepsInstructions (← regs)
+    iterate s (← anyUpTo (if goesOn then count - 1 else 0))
+    when (Regs-stepsInstructions (← regs))
+        (modifyRegs λ r. record r { interruptShadow = InterruptShadow.none })
+
+unfoldable pub run : (s : StringInstr) → Sem Unit
+run s =
+    if single s
+    then do advance s (← elements s (record { ahead = 0; order = inOrder; redo = false }))
+    else repeated s

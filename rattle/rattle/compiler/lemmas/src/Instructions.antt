@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an instruction does, if it ignores the program counter: it reads some operands, computes,
+-- and writes some. A pass can then learn which registers matter without knowing the computation.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Processor use
+    Architecture, Core, get_whole, load, load_lanes, set_flags, set_gpr, set_mask, set_vec,
+    set_whole, store, store_lanes
+from native.List use get_or
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- An operand in memory whose lanes each have an address of their own, or none.
+pub record Spread (I : Architecture) : Type 0 where
+  pub base : I.Address
+  -- A mask register and two vector registers, of which the low `span` bytes count.
+  pub mask : ℕ
+  pub guard : ℕ
+  pub vector : ℕ
+  pub span : ℕ
+  -- The bytes in a lane.
+  pub size : ℕ
+  -- The lanes' addresses, given the values of the first four fields.
+  pub places : ℕ → ℕ → ℕ → ℕ → List (Option ℕ)
+
+pub data Source (I : Architecture) : Type 0 where
+  gpr vec mask : (register : ℕ) → Source I
+  literal : ℕ → Source I
+  whole : (register size : ℕ) → Source I
+  mem : I.Address → (size : ℕ) → Source I
+  -- As many bytes as the register says.
+  counted : I.Address → (register : ℕ) → Source I
+  spread : Spread I → Source I
+  -- The address itself, with no access.
+  address_of : I.Address → Source I
+
+pub data Destination (I : Architecture) : Type 0 where
+  to_gpr to_vec to_whole to_mask : (register : ℕ) → Destination I
+  to_mem : I.Address → (size : ℕ) → Destination I
+  to_counted : I.Address → (register : ℕ) → Destination I
+  to_spread : Spread I → Destination I
+
+-- The values to write and the new flags. `none` is a fault, an undefined result, or a case that
+-- isn't modeled.
+abbrev pub Outcome : Architecture → Type 0
+Outcome I = Option (List ℕ × I.Flags)
+
+abbrev pub gives : {Flags : Type 0} → ℕ → Flags → Option (List ℕ × Flags)
+gives value flags = some ([ value ], flags)
+
+-- `run` takes a value for each of `reads`, and gives one for each of `writes`.
+pub record MicroOp (I : Architecture) : Type 0 where
+  pub reads : List (Source I)
+  pub writes : List (Destination I)
+  pub run : List ℕ → I.Flags → Outcome I
+
+mod _ {I : Architecture} where
+  -- ## Building one
+
+  abbrev pub reading0 : List (Destination I) → (I.Flags → Outcome I) → MicroOp I
+  reading0 writes f = record { reads = []; writes = writes; run = λ _ flags. f flags }
+
+  abbrev pub reading1 : Source I → List (Destination I) → (ℕ → I.Flags → Outcome I) → MicroOp I
+  reading1 a writes f = record {
+    reads = [ a ];
+    writes = writes;
+    run = λ values flags. f (get_or values 0 0) flags;
+  }
+
+  abbrev pub reading2 :
+      (a b : Source I) → List (Destination I) → (ℕ → ℕ → I.Flags → Outcome I) → MicroOp I
+  reading2 a b writes f = record {
+    reads = [ a, b ];
+    writes = writes;
+    run = λ values flags. f (get_or values 0 0) (get_or values 1 0) flags;
+  }
+
+  abbrev pub reading3 :
+      (a b c : Source I) → List (Destination I) → (ℕ → ℕ → ℕ → I.Flags → Outcome I) → MicroOp I
+  reading3 a b c writes f = record {
+    reads = [ a, b, c ];
+    writes = writes;
+    run = λ values flags. f (get_or values 0 0) (get_or values 1 0) (get_or values 2 0) flags;
+  }
+
+  -- This one keeps the flags.
+  abbrev pub move : Source I → Destination I → (ℕ → ℕ) → MicroOp I
+  move from to f = reading1 from [ to ] λ value flags. gives (f value) flags
+
+  -- ## Performing one
+
+  abbrev pub lane_addresses : (registers : ℕ → ℕ) → Core I → Spread I → List (Option ℕ)
+  lane_addresses registers core it =
+      it.places (I.address registers it.base) (core.mask it.mask) (get_whole core it.guard it.span)
+        (get_whole core it.vector it.span)
+
+  abbrev pub read : Core I → Source I → Option ℕ
+  read core (gpr register) = some (core.gpr register)
+  read core (vec register) = some (core.vec register)
+  read core (mask register) = some (core.mask register)
+  read _ (literal value) = some value
+  read core (whole register size) = some (get_whole core register size)
+  read core (mem place size) = load core size (I.address core.gpr place)
+  read core (counted place register) = load core (core.gpr register) (I.address core.gpr place)
+  read core (spread it) = load_lanes core it.size (lane_addresses core.gpr core it)
+  read core (address_of place) = some (I.address core.gpr place)
+
+  -- Addresses and counts use the general registers from `before` the instruction. A spread's other
+  -- registers are read as they are now, so an instruction lists it first.
+  abbrev pub write : (before : ℕ → ℕ) → Core I → Destination I → (value : ℕ) → Option (Core I)
+  write _ core (to_gpr register) value = some (set_gpr core register value)
+  write _ core (to_vec register) value = some (set_vec core register value)
+  write _ core (to_whole register) value = some (set_whole core register value)
+  write _ core (to_mask register) value = some (set_mask core register value)
+  write before core (to_mem place size) value = store core size (I.address before place) value
+  write before core (to_counted place register) value =
+      store core (before register) (I.address before place) value
+  write before core (to_spread it) value =
+      store_lanes core it.size (lane_addresses before core it) value
+
+  abbrev pub read_all : Core I → List (Source I) → Option (List ℕ)
+  read_all _ [] = some []
+  read_all core (first ∷ rest) =
+      read core first >>= λ value. read_all core rest >>= λ others. some (value ∷ others)
+
+  abbrev pub write_all : (before : ℕ → ℕ) → List (Destination I) → List ℕ → Core I → Option (Core I)
+  write_all _ [] _ core = some core
+  write_all _ (_ ∷ _) [] _ = none
+  write_all before (first ∷ rest) (value ∷ others) core =
+      write before core first value >>= write_all before rest others
+
+  abbrev pub write_back : Core I → List (Destination I) → Outcome I → Option (Core I)
+  write_back core writes outcome =
+      outcome >>= λ it. write_all core.gpr writes it.0 (set_flags core it.1)
+
+  unfoldable pub perform : MicroOp I → Core I → Option (Core I)
+  perform op core =
+      read_all core op.reads >>= λ values. write_back core op.writes (op.run values core.flags)
+
+  -- ## Keeping registers in range
+
+  -- What is known of a value that was read from a well-formed state.
+  abbrev pub FitsSource : Source I → (value : ℕ) → Type 0
+  FitsSource (gpr _) value = value < 2 ^ 64
+  FitsSource (vec _) value = value < 2 ^ 128
+  FitsSource (literal n) value = value ≡ n
+  FitsSource (whole _ size) value = value < 256 ^ size
+  FitsSource (mem _ size) value = value < 256 ^ size
+  FitsSource (address_of _) value = value < 2 ^ 64
+  FitsSource _ _ = Unit {0}
+
+  abbrev pub SourcesFitFrom : (index : ℕ) → List (Source I) → (values : List ℕ) → Type 0
+  SourcesFitFrom _ [] _ = Unit {0}
+  SourcesFitFrom index (first ∷ rest) values =
+      FitsSource first (get_or values index 0) × SourcesFitFrom (suc index) rest values
+
+  abbrev pub SourcesFit : List (Source I) → (values : List ℕ) → Type 0
+  SourcesFit = SourcesFitFrom 0
+
+  -- What a value needs, for the state to stay well formed when it is written.
+  abbrev pub FitsDestination : Destination I → (value : ℕ) → Type 0
+  FitsDestination (to_gpr _) value = value < 2 ^ 64
+  FitsDestination (to_vec _) value = value < 2 ^ 128
+  FitsDestination _ _ = Unit {0}
+
+  abbrev pub DestinationsFit : List (Destination I) → (values : List ℕ) → Type 0
+  DestinationsFit (first ∷ rest) (value ∷ others) =
+      FitsDestination first value × DestinationsFit rest others
+  DestinationsFit _ _ = Unit {0}
+
+  abbrev pub OutcomeFits : List (Destination I) → Outcome I → Type 0
+  OutcomeFits writes outcome = IfSome outcome λ it. DestinationsFit writes it.0
+
+  -- Values that fit their sources lead to values that fit their destinations.
+  abbrev pub KeepsRanges : MicroOp I → Type 0
+  KeepsRanges op =
+      (values : List ℕ)
+      → SourcesFit op.reads values
+      → (flags : I.Flags) → OutcomeFits op.writes (op.run values flags)

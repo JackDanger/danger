@@ -1,0 +1,368 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each projection moves an address as it moves MIR's pointer.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Shape use Matches, at_field, offsets_in, offsets_of
+use Rattle.layout.specs.Soundness
+from Rattle.layout.specs.Soundness use field_type
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.machine.types use Size
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use Addr, BinOp, Operand as Word
+from Rattle.mir.specs.Meaning use operand_of, project, ty_of
+from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Projection as Projection, ty-Ty as Ty
+from Rattle.o3_rules.specs.Lemmas.Values.Places use
+    count_word, index_word, to_element, to_field, to_further
+from Rattle.to_mid.specs.Internal.Places use
+    Addresses, Describes, IsFoundAt, Projects, Trusts, distance, offset_of
+from Rattle.to_mid.specs.Internal.Statements use word_for
+from Rattle.to_mid.specs.Internal.Temporaries use address_in
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Lemmas.Building.Lists use get_elem?-map, some_same
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use computes_less
+from Rattle.to_mid.specs.Lemmas.Values.Locals use is_word_for
+from Rattle.to_mid.types use builder-Builder as Builder, place-address-Movement as Movement
+from Rattle.x64_refinement.specs.Internal.Shapes use IsArrayOf, field_at
+from RattleDenotation.Context use Context, as_usize
+from RattleDenotation.Expressions use read
+from RattleDenotation.Intrinsics use as_word
+from RattleIntegers.Integer use modulo, pos
+from RattleLanguage.Layout use is_vector, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Rules use Extent
+use RattleLanguage.Layout.Scalars
+use RattleLanguage.Layout.Shapes
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+use RattleLanguage.Types
+from RattleLanguage.Types use Concrete, concrete_type
+from RattleLanguage.Value use fits, to_bits
+from RattleLemmas.Options use IfSome, MatchOption
+from native.List use get_elem?
+from native.Nat use add-mul, mod-mul-mod, mul-mod
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option as prelude-Option, none, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub product_bits : (x y : ℕ) → Words.binary BinOp.Mul Size.S64 x y ≡ x * y % 2 ^ 64
+unfolding bin
+product_bits x y = sym (mul-mod x y (2 ^ 64))
+
+element_offset : (layout : Scalars.Layout) (start total index : ℕ) (field : Shapes.Field)
+    → get_elem? (Shapes.elements layout start total) index ≡ some field
+    → field.offset ≡ start + index * layout.size
+element_offset _ _ zero _ _ never = absurd (grind_qf only never)
+element_offset layout start (suc _) zero field found = grind_qf only found
+element_offset layout start (suc total) (suc index) field found =
+    omega only (element_offset layout (start + layout.size) total index field found,
+      add-mul index 1 layout.size)
+
+abbrev stride_in : List (List Shapes.Field) → ℕ
+stride_in variants =
+    Words.or_zero (at_field (map (map λ (it : Shapes.Field). it.offset) variants) 0 1)
+
+abbrev IsEven : List (List Shapes.Field) → Type 0
+IsEven variants =
+    (index : ℕ) (field : Shapes.Field)
+    → at_field variants 0 index ≡ some field
+    → field.offset ≡ index * stride_in variants
+
+even_elements : (layout : Scalars.Layout) (total : ℕ) → IsEven [ Shapes.elements layout 0 total ]
+even_elements _ zero _ _ never = absurd (grind_qf only never)
+even_elements _ (suc zero) zero field found = grind_qf only found
+even_elements _ (suc zero) (suc _) _ never = absurd (grind_qf only never)
+even_elements layout (suc (suc total)) index field found =
+    let is_size : layout.size ≡ 0 + layout.size = omega in
+    omega only
+      (element_offset layout 0 (suc (suc total)) index field found, ap (λ it. index * it) is_size)
+
+pub offset_listed : (variants : List (List Shapes.Field)) (variant index : ℕ) (field : Shapes.Field)
+    → at_field variants variant index ≡ some field
+    → at_field (map (map λ (it : Shapes.Field). it.offset) variants) variant index
+      ≡ some field.offset
+offset_listed variants variant index field found =
+    let offset = λ (it : Shapes.Field). it.offset in
+    let fields =
+      bind_found (get_elem? variants variant) (λ (it : List Shapes.Field). get_elem? it index)
+        found in
+    ap (λ row. bind row λ (it : List ℕ). get_elem? it index)
+      (get_elem?-map (map offset) variants variant fields.0 fields.1)
+    ∙ get_elem?-map offset fields.0 index field fields.2
+
+even_array : (context : Context) (element : Concrete) (total : ℕ) (whole : Shapes.Shape)
+    → shape_of context.declarations (Types.array_of element total) ≡ some whole
+    → IsEven whole.variants
+even_array context element total _ found =
+    let it =
+      bind_found
+        (layout_within context.declarations context.declarations.limits.max_type_depth element)
+        (λ layout. some (Shapes.array_shape layout total)) found in
+    subst (λ (shape : Shapes.Shape). IsEven shape.variants) (some_same it.2)
+      (even_elements it.0 total)
+
+even_simd : (context : Context) (element : Concrete) (total : ℕ) (whole : Shapes.Shape)
+    → shape_of context.declarations (Types.simd_of element total) ≡ some whole
+    → IsEven whole.variants
+even_simd context element total _ found =
+    let it =
+      bind_found
+        (bind (only_if (is_vector element total) element)
+          (layout_within context.declarations context.declarations.limits.max_type_depth))
+        (λ layout. some (record (Shapes.array_shape layout total) { align = total * layout.size }))
+        found in
+    subst (λ (shape : Shapes.Shape). IsEven shape.variants) (some_same it.2)
+      (even_elements it.0 total)
+
+pub add_reduced : (a b : ℕ) → (a + b % 2 ^ 64) % 2 ^ 64 ≡ (a + b) % 2 ^ 64
+add_reduced a b = omega
+
+steps_of : (regs : Regs) (movement : Movement) (word : Word) (stride steps : ℕ)
+    → movement ≡ Movement.Steps word stride
+    → operand regs word ≡ steps
+    → distance regs movement ≡ steps * stride % 2 ^ 64
+steps_of regs _ _ stride steps moves same =
+    ap (distance regs) moves
+    ∙ ap (λ it. Words.binary BinOp.Mul Size.S64 it stride) same
+    ∙ product_bits steps stride
+
+pub natural_bits : (ty : Mir.IntTy) (n : ℕ) → fits ty (pos n) ≡ true → to_bits ty (pos n) ≡ n
+natural_bits Mir.u8 n is_in_range = grind_qf
+natural_bits _ n is_in_range = grind_qf
+
+mod _ (layouts : Layouts) (context : Context) (trusts : Trusts layouts context) (shape : ShapeId)
+    (ty : Concrete) (stands : StandsFor layouts context.declarations shape ty) where
+  pub has_shape : (whole : Shapes.Shape)
+      → shape_of context.declarations ty ≡ some whole
+      → (own : Shape) × ((answers_of layouts).get shape ≡ Some own) × Matches own whole
+  has_shape whole found =
+      let each : (answer : prelude-Option Shape)
+          → MatchOption answer (shape_of context.declarations ty ≡ none) (λ own.
+            (other : Shapes.Shape) × (shape_of context.declarations ty ≡ some other)
+            × Matches own other)
+          → (own : Shape) × (answer ≡ Some own) × Matches own whole =
+        elim [
+          | None ↦ λ lacks. absurd (grind_qf only (sym lacks ∙ found))
+          | Some own ↦ λ has. (own, refl, subst (Matches own) (some_same (sym has.1 ∙ found)) has.2)
+        ] in
+      each ((answers_of layouts).get shape) (trusts.1.get shape ty stands)
+
+  same_offsets : (whole : Shapes.Shape) (variant index : ℕ)
+      → shape_of context.declarations ty ≡ some whole
+      → offset_of layouts shape variant index ≡ at_field (offsets_of whole) variant index
+  same_offsets whole variant index found =
+      let own = has_shape whole found in
+      let unfolded : offset_of layouts shape variant index
+          ≡ at_field (offsets_in own.0.parts) variant index =
+        rw own.1 in
+      unfolded ∙ ap (λ offsets. at_field offsets variant index) own.2.offsets
+
+  record IsListed (variant index offset : ℕ) (inner : Concrete) : Type 0 where
+    whole : Shapes.Shape
+    field : Shapes.Field
+    has_whole : shape_of context.declarations ty ≡ some whole
+    has_field : at_field whole.variants variant index ≡ some field
+    has_offset : field.offset ≡ offset
+    has_type : field_type context.declarations ty variant index ≡ some inner
+
+  is_listed : (variant index offset : ℕ) (inner : Concrete)
+      → field_at context.declarations ty variant index ≡ some (offset, inner)
+      → IsListed variant index offset inner
+  is_listed variant index offset inner found =
+      let (whole, has_whole, in_whole) = bind_found (shape_of context.declarations ty) _ found in
+      let (field, has_field, in_field) =
+        bind_found (at_field whole.variants variant index) _ in_whole in
+      let (variants, has_variants, in_variants) =
+        bind_found (Types.variants_of context.declarations ty) _ in_field in
+      let (own, has_own, same) = bind_found (at_field variants variant index) _ in_variants in
+      let equal = some-injective (field.offset, own) (offset, inner) same in
+      record {
+        whole = whole;
+        field = field;
+        has_whole = has_whole;
+        has_field = has_field;
+        has_offset = ap (λ (it : ℕ × Concrete). it.0) equal;
+        has_type = rw has_variants (has_own ∙ ap (λ (it : ℕ × Concrete). some it.1) equal);
+      }
+
+  pub field_is_described : (variant index offset own : ℕ) (inner : Concrete)
+      → offset_of layouts shape variant index ≡ some own
+      → field_at context.declarations ty variant index ≡ some (offset, inner)
+      → (own ≡ offset)
+        × Describes layouts context ((answers_of layouts).field shape variant index) inner
+  field_is_described variant index offset own inner has_offset found =
+      let it = is_listed variant index offset inner found in
+      let fields = has_shape it.whole it.has_whole in
+      let is_own = sym (same_offsets it.whole variant index it.has_whole) ∙ has_offset in
+      let answer =
+        trusts.1.field shape ty fields.0 variant index own stands fields.1
+          (ap (λ offsets. at_field offsets variant index) fields.2.offsets ∙ is_own) in
+      let described : (id : prelude-Option ShapeId)
+          → IfSome id (λ found. StandsFor layouts context.declarations found answer.0)
+          → Describes layouts context id answer.0 =
+        elim [ Some _ ↦ λ holds. holds | None ↦ λ _. tt ] in
+      (some_same (sym is_own ∙ offset_listed it.whole.variants variant index it.field it.has_field)
+          ∙ it.has_offset,
+        subst (Describes layouts context ((answers_of layouts).field shape variant index))
+          (some_same (sym answer.1 ∙ it.has_type))
+          (described ((answers_of layouts).field shape variant index) answer.2))
+
+  element_is_described : (element : Concrete) (total : ℕ) (answer : prelude-Option ShapeId)
+      → IsArrayOf ty element total
+      → (answers_of layouts).element shape ≡ answer
+      → Describes layouts context answer element
+  element_is_described _ _ None _ _ = tt
+  element_is_described element _ (Some id) is_array is_answer =
+      let inner = trusts.1.element shape id ty stands is_answer in
+      let has_element : Soundness.element_type ty ≡ some element = elim is_array [
+        | inl same ↦ ap Soundness.element_type same
+        | inr same ↦ ap Soundness.element_type same
+      ] in
+      subst (StandsFor layouts context.declarations id) (some_same (sym inner.1 ∙ has_element))
+        inner.2
+
+  has_stride : (element inner : Concrete) (total index offset : ℕ)
+      → IsArrayOf ty element total
+      → field_at context.declarations ty 0 index ≡ some (offset, inner)
+      → offset ≡ index * Words.or_zero (offset_of layouts shape 0 1)
+  has_stride element inner total index offset is_array found =
+      let it = is_listed 0 index offset inner found in
+      let is_even : IsEven it.whole.variants = elim is_array [
+        | inl same ↦
+            even_array context element total it.whole
+              (ap (shape_of context.declarations) (sym same) ∙ it.has_whole)
+        | inr same ↦
+            even_simd context element total it.whole
+              (ap (shape_of context.declarations) (sym same) ∙ it.has_whole)
+      ] in
+      sym it.has_offset
+      ∙ is_even index it.field it.has_field
+      ∙ ap (λ stride. index * Words.or_zero stride) (sym (same_offsets it.whole 0 1 it.has_whole))
+
+  pub has_size : (layout : Scalars.Layout)
+      → layout_of context.declarations ty ≡ some layout
+      → ((answers_of layouts).layout shape).size ≡ layout.size
+  has_size layout found =
+      let (own, is_laid_out, same) = trusts.1.layout shape ty stands in
+      ap (λ (it : Extent). it.size) (sym same)
+      ∙ ap (λ (it : Scalars.Layout). it.size) (some_same (sym is_laid_out ∙ found))
+
+mod _ (layouts : Layouts) (regs : Regs) where
+  pub at_root : (source : Operand) (ty : Ty) (root : ShapeId) (address : ℕ)
+      → (answers_of layouts).shape ty ≡ Some root
+      → address ≡ operand regs (word_for source) % 2 ^ 64
+      → IsFoundAt layouts (Mir.deref (operand_of source) (ty_of ty)) address (Some root) regs
+  at_root source ty root _ has_root is_at = record {
+    out = λ context _ found trusts has_words locates.
+        let is_word = has_words (word_for source) _ (is_word_for source) locates.0 in
+        let (own, is_own, stands) = trusts.1.shape ty root has_root in
+        let on_x86 =
+          ap (λ target. concrete_type target context.environment (ty_of ty)) (sym trusts.0) in
+        (omega only (is_at, is_word),
+          subst (StandsFor layouts context.declarations root)
+            (some_same (sym is_own ∙ on_x86 ∙ locates.1)) stands);
+  }
+
+  pub projected :
+      (place : Mir.Place) (address : ℕ) (shape : prelude-Option ShapeId) (projection : Projection)
+      (movement : Movement) (inner : prelude-Option ShapeId)
+      → Projects layouts shape projection movement inner
+      → IsFoundAt layouts place address shape regs
+      → IsFoundAt layouts
+          (project place [ projection ])
+          ((address + distance regs movement) % 2 ^ 64)
+          inner regs
+  projected _ _ None Projection.Unaligned _ _ (is_still, is_inner) outer = record {
+    out = λ context locals found trusts has_words locates.
+        let (is_at, _) = outer.out context locals found trusts has_words locates in
+        (omega only (is_at, ap (distance regs) is_still), rw is_inner tt);
+  }
+  projected _ _ (Some _) Projection.Unaligned _ _ (is_still, is_inner) outer = record {
+    out = λ context locals found trusts has_words locates.
+        let (is_at, stands) = outer.out context locals found trusts has_words locates in
+        (omega only (is_at, ap (distance regs) is_still), rw is_inner stands);
+  }
+  projected _ address (Some shape) (Projection.Field variant index) _ _
+        (moves, is_inner, has_offset) outer =
+      record {
+        out = λ context locals found trusts has_words (whole, locates, field).
+            let (is_at, stands) = outer.out context locals whole trusts has_words locates in
+            let (same, described) =
+              field_is_described layouts context trusts shape whole.1 stands variant index
+                field.offset _ found.1 has_offset field.is_at in
+            let (moved, _) =
+              to_field context locals whole found address is_at variant index field.offset found.1
+                field field.is_at in
+            (omega only (moved, same, ap (distance regs) moves), rw is_inner described);
+      }
+  projected _ address (Some shape) (Projection.Element written) movement _ (moves, is_inner) outer =
+      record {
+        out =
+            λ context locals found trusts has_words
+                (whole, index, element, total, locates, has_index, is_array, field).
+              let (is_at, stands) = outer.out context locals whole trusts has_words.0 locates in
+              let (value, is_read, is_index) =
+                bind_found (read context locals (operand_of written)) (as_usize context)
+                  has_index in
+              let stride = Words.or_zero (offset_of layouts shape 0 1) in
+              let bytes = steps_of regs movement (word_for written) stride (index % 2 ^ 64) moves (
+                index_word context trusts.0 _ value index is_index
+                  (has_words.1 (word_for written) value (is_word_for written) is_read)) in
+              let (moved, _) =
+                to_field context locals whole found address is_at 0 index field.offset found.1 field
+                  field.is_at in
+              let offset =
+                has_stride layouts context trusts shape whole.1 stands element found.1 total index
+                  field.offset is_array field.is_at in
+              let (_, is_element) =
+                to_element context locals whole found address is_at trusts.0 index total element
+                  is_array field in
+              (omega only (moved, offset, bytes, mod-mul-mod index stride (2 ^ 64)),
+                rw (is_inner, ← is_element)
+                  (element_is_described layouts context trusts shape whole.1 stands element total _
+                    is_array refl));
+      }
+  projected _ address (Some shape) (Projection.Further written) movement _ (moves, is_inner) outer =
+      record {
+        out =
+            λ context locals found trusts has_words
+                (whole, steps, layout, locates, has_steps, has_layout, has_pointer, has_type).
+              let (is_at, stands) = outer.out context locals whole trusts has_words.0 locates in
+              let (value, is_read, is_count) =
+                bind_found (read context locals (operand_of written)) (as_word context) has_steps in
+              let bytes =
+                steps_of regs movement (word_for written) _ (modulo steps (2 ^ 64)) moves (
+                  count_word context trusts.0 _ value steps is_count
+                    (has_words.1 (word_for written) value (is_word_for written) is_read)) in
+              let size = has_size layouts context trusts shape whole.1 stands layout has_layout in
+              (rw (bytes, size)
+                  (to_further context locals whole found address is_at trusts.0 steps layout.size
+                    has_pointer),
+                rw (is_inner, has_type) stands);
+      }
+  projected _ _ None _ _ _ never _ = absurd never
+
+pub project-cons : (place : Mir.Place) (first : Projection) (rest : List Projection)
+    → project (project place [ first ]) rest ≡ project place (first ∷ rest)
+project-cons _ Projection.Unaligned _ = refl
+project-cons _ _ _ = refl
+
+pub same_address : {old new : Builder} (address : Addr) (value other : Regs → ℕ)
+    → Addresses old new address value
+    → ((regs : Regs) → value regs % 2 ^ 64 ≡ other regs % 2 ^ 64)
+    → Addresses old new address other
+same_address address value other (has_base, computes) same = (has_base,
+    computes_less (λ regs. address_in regs address ≡ value regs % 2 ^ 64)
+      (λ regs. address_in regs address ≡ other regs % 2 ^ 64) computes
+      λ regs holds. holds ∙ same regs)
+
+pub sum_bits : (x y : ℕ) → Words.binary BinOp.Add Size.S64 x y % 2 ^ 64 ≡ (x + y) % 2 ^ 64
+unfolding bin
+sum_bits x y = grind_qf

@@ -1,0 +1,330 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each of an `async fn`'s own steps needs of a state, and what it leaves.
+mod Rules {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleChecker.Async.Lowering {𝓁} use result_local, slot_use
+from RattleChecker.Operators {𝓁} use same_scalar
+from RattleChecker.Places {𝓁} use
+    binding_of, field_kind, forgetting, is_alive, is_no_resident, is_spare, may_end_storage,
+    same_resident, same_residents, setting
+from RattleChecker.Rules {𝓁} use Rule, and_then, define_rule, is_fixed, is_in_a_local, rule
+from RattleChecker.Rules.ByHand {𝓁} use has_ghost
+from RattleChecker.Rules.Flags {𝓁} use may_test_flag
+from RattleChecker.Rules.Keyed use Keyed, entries, in_each_list, those_with, with_entry
+from RattleChecker.Rules.StepRules {𝓁} use has_address, is_all_there, is_kept
+from RattleChecker.Steps {𝓁} use
+    Await, Binding, Case, Housing, Kept, Resident, State, TaskStep, Variable, a_case, await,
+    binding, copied, find_again, in_slot, keep_polling, kept_local, leave_frame, of_variant,
+    passed_in, pointing, reside, resident, state, vacate
+from RattleChecker.Tables {𝓁} use
+    Kind, LocalUse, Region, Scheme, Starring, Tables, a_flag, a_scratch, a_value, an_address,
+    applied_to, callee, field_scheme, field_schemes, has_a_local, has_places, holds_address,
+    holds_value, if_debts, info, is_by_name, is_data, is_flag, is_in_place, is_pinned_as,
+    is_subtype, is_within, kind, mir_of_local, referent_kind, region_for, same_region, same_regions,
+    scheme
+from RattleChecker.Tests use Test, always, find, for_every, is, isn't, nth, passes, ◌&◌
+from RattleIntegers.Integer use pos
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use fits
+from RattleTyping.Loans {𝓁} use Key, Loans, a_guard, any_of, clean, has_key, moved_out, only
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub is_same_name : Mir.Ty → Mir.Ty → Bool
+is_same_name (Mir.Ty.named a) (Mir.Ty.named b) = eqb a b
+is_same_name (Mir.Ty.generic a) (Mir.Ty.generic b) = eqb a b
+is_same_name _ _ = false
+
+abbrev pub slots_of : Housing → (later : List ℕ) → List ℕ
+slots_of (in_slot slot) later = slot ∷ later
+slots_of _ later = later
+
+abbrev pub taken_slots : List Resident → List ℕ
+taken_slots [] = []
+taken_slots (it ∷ rest) = slots_of it.housing (taken_slots rest)
+
+abbrev pub may_vacate : Housing → Test
+may_vacate (in_slot _) = always
+may_vacate passed_in = is false
+
+abbrev pub has_resident : Resident → List Resident → Bool
+has_resident _ [] = false
+has_resident it (other ∷ rest) = passes (same_resident other it) || has_resident it rest
+
+abbrev pub is_in_slot : Variable → (slot : ℕ) → List Resident → Bool
+is_in_slot _ _ [] = false
+is_in_slot x slot (it ∷ rest) =
+    passes (same_resident it (resident x it.type (in_slot slot))) || is_in_slot x slot rest
+
+abbrev pub without_resident : Resident → List Resident → List Resident
+without_resident _ [] = []
+without_resident it (other ∷ rest) =
+    cond (passes (same_resident other it)) rest (other ∷ without_resident it rest)
+
+-- The first two are the frame and the context.
+abbrev pub own_residents : State → List Resident
+own_residents s = elim s.residents [ _ ∷ _ ∷ rest ↦ rest | _ ↦ [] ]
+
+abbrev pub only_those : (kept : List ℕ) → Keyed Binding → Keyed Binding
+only_those kept = in_each_list (those_with (has_key kept))
+
+abbrev pub saved_locals : Await → List ℕ
+saved_locals a = map kept_local a.kept
+
+-- A state's number is a `u32`.
+abbrev pub is_a_state : ℕ → Test
+is_a_state k = is (ltb k (2 ^ 32)) & is (fits Mir.u32 (pos k))
+
+abbrev pub is_clean : Loans → Test
+is_clean (only []) = always
+is_clean _ = is false
+
+abbrev pub with_whole : Option Starring → Keyed Binding → Keyed Binding
+with_whole none all = all
+with_whole (some it) all =
+    with_entry (it.variable, binding (kind it.on_return []) false [ a_case [] clean ]) all
+
+abbrev pub with_ghost_variable : Option Starring → State → State
+with_ghost_variable ghost s = record s { variables = with_whole ghost s.variables }
+
+mod _ (P : Tables) where
+  abbrev pub with_arguments : List Resident → List Resident
+  with_arguments own =
+      resident 0 P.frame.argument_type passed_in ∷ resident 1 P.frame.argument_type passed_in ∷ own
+
+  abbrev pub housing_only : List Resident → State → State
+  housing_only own s = record s { residents = with_arguments own }
+
+  -- Locals 0 and 1 are variables, so that the checker remembers their values.
+  abbrev pub with_argument : Variable → State → State
+  with_argument x = setting x (binding (kind P.frame.argument_type []) true [ a_case [] moved_out ])
+
+  -- The body hasn't left the frame yet.
+  abbrev pub is_in_frame : State → Test
+  is_in_frame s = same_residents s.residents (with_arguments (own_residents s)) & has_address P 0 s
+
+  abbrev pub is_scratch : State → (local : ℕ) → Mir.Ty → Test
+  is_scratch s x ty =
+      is_spare P s x
+      & is (ltb x P.local_count)
+      & is (same_scalar (mir_of_local P (find P.locals x)) ty)
+
+  -- ---- Residents
+
+  -- Whether they differ only in what MIR erases, such as levels.
+  abbrev pub has_same_mir : (type other : ℕ) → Bool
+  has_same_mir type other =
+      (info P type).has_mir
+      && ((info P other).has_mir && is_same_name (info P type).mir (info P other).mir)
+
+  abbrev pub has_field_like : (inner : ℕ) → List Scheme → Bool
+  has_field_like _ [] = false
+  has_field_like inner (it ∷ rest) =
+      (eqb it.type inner || has_same_mir it.type inner) || has_field_like inner rest
+
+  -- Variables share a slot through nested enums. Only variants 0 and 1 count, with one field each.
+  abbrev pub has_room_for : (fuel outer inner : ℕ) → Bool
+  has_room_for zero _ _ = false
+  has_room_for (suc fuel) outer inner =
+      let in_variant = λ (k : ℕ).
+        elim (is_data (info P outer) && eqb (length (field_schemes P outer k)) 1) as (λ _. Bool) [
+          | true ↦ has_room_for fuel (field_scheme P outer k 0).type inner
+          | false ↦ false
+        ] in
+      eqb outer inner || (has_same_mir outer inner || (in_variant 0 || in_variant 1))
+
+  -- A struct also has room for any one of its fields.
+  abbrev pub fits_in : LocalUse → (type : ℕ) → Test
+  fits_in (a_value outer) type = is (
+      has_room_for (length P.types) outer type
+      || (is_data (info P outer) && has_field_like type (field_schemes P outer 0)))
+  fits_in _ _ = is false
+
+  abbrev pub is_vacant : (taken : List ℕ) (slot : ℕ) → Test
+  is_vacant taken slot = is (ltb slot (length P.frame.slots)) & isn't (has_key taken slot)
+
+  abbrev pub may_reside : State → (type : ℕ) → Housing → Test
+  may_reside s type (in_slot slot) =
+      is_vacant (taken_slots (own_residents s)) slot & fits_in (slot_use P slot) type
+  may_reside _ _ passed_in = is false
+
+  -- ---- `await`
+
+  -- A variable that isn't kept is forgotten.
+  abbrev pub saved_state : Await → State → State
+  saved_state a s = housing_only (own_residents s) (record (state s.alive []) {
+    variables = only_those (saved_locals a) s.variables;
+    step_number = s.step_number;
+  })
+
+  abbrev pub resumed_state : Await → State → State
+  resumed_state a s =
+      with_argument 0
+        (with_argument 1 (with_ghost_variable (if_debts P.starring) (saved_state a s)))
+
+  -- The local has a value, of the type that the slot has in MIR.
+  abbrev pub may_copy : State → (local : ℕ) → LocalUse → Test
+  may_copy s x (a_value type) =
+      let own = (binding_of s.variables x).kind.type in
+      is_in_a_local P x own s & is (eqb own type || has_same_mir type own)
+  may_copy s x an_address = holds_address P x & has_address P x s
+  may_copy s x (a_flag owner) = may_test_flag P owner x s
+  may_copy _ _ (a_scratch _) = is false
+
+  abbrev pub may_use_slot : (local slot : ℕ) → Test
+  may_use_slot x slot =
+      is (ltb slot (length P.frame.slots)) & isn't (eqb x P.frame.cursor) & isn't (eqb 0 x)
+
+  abbrev pub may_keep : State → Kept → Test
+  may_keep s (copied x slot) = may_use_slot x slot & may_copy s x (slot_use P slot)
+  may_keep s (pointing x slot) =
+      may_use_slot x slot & may_copy s x an_address & is (is_in_slot x slot (own_residents s))
+
+  -- Each copy has a slot to itself.
+  abbrev pub may_save : (taken : List ℕ) → List Kept → Test
+  may_save _ [] = always
+  may_save taken (pointing _ _ ∷ rest) = may_save taken rest
+  may_save taken (copied _ slot ∷ rest) = is_vacant taken slot & may_save (slot ∷ taken) rest
+
+  -- The account belongs to the poll's thread, so the future doesn't keep it.
+  abbrev pub may_set_aside : Await → State → Option Starring → Test
+  may_set_aside _ _ none = always
+  may_set_aside a s (some it) =
+      has_ghost P s (some it) & isn't (has_key (saved_locals a) it.variable)
+
+  abbrev pub may_take_up : Option Starring → Test
+  may_take_up none = always
+  may_take_up (some it) = isn't (is_flag P it.variable) & isn't (info P it.on_return).has_mir
+
+  abbrev pub may_suspend : Await → State → Test
+  may_suspend a s =
+      (is_in_frame s & has_address P 1 s)
+      & (same_regions s.guards [] & may_set_aside a s (if_debts P.starring))
+      & is_a_state a.state
+      & may_save (taken_slots (own_residents s)) a.kept
+
+  -- A ghost variable's resource can't be in a type's name, and a guard has some of one poll's token.
+  abbrev pub may_wait : Variable × Binding → Test
+  may_wait y =
+      is (has_a_local P y.1.is_in_memory y.1.kind.type)
+      & for_every (λ (c : Case). isn't (any_of true [ a_guard ] c.loans)) y.1.cases
+
+  -- Each call passes locals 0 and 1 again.
+  abbrev pub is_passed_again : Await → State → (local : ℕ) → Test
+  is_passed_again a s x = isn't (has_key (saved_locals a) x) & is_no_resident x (own_residents s)
+
+  abbrev pub may_restore : Await → (saved : State) → Test
+  may_restore a s =
+      (for_every (may_keep s) a.kept & isn't (has_key (saved_locals a) P.frame.cursor))
+      & (for_every may_wait (entries s.variables)
+          & for_every (is_kept P (saved_locals a)) (entries s.variables))
+      & (is_passed_again a s 0 & is_passed_again a s 1)
+
+  abbrev pub is_poll_type : (type : ℕ) → Test
+  is_poll_type type =
+      let it = info P type in
+      is (is_data it)
+      & is (not it.has_invariant)
+      & is it.has_mir
+      & same_region (map length it.variants) [ 0, 1 ]
+
+  abbrev pub poll_kind : Await → Kind
+  poll_kind a = applied_to a.regions (callee P a.callee).result
+
+  abbrev pub future_kind : Await → Kind
+  future_kind a =
+      referent_kind P (applied_to a.regions (nth (scheme 0 []) (callee P a.callee).parameters 0))
+
+  -- The future is pinned, and has no loans.
+  abbrev pub is_awaitable : Await → (saved : State) → Test
+  is_awaitable a s =
+      let b = binding_of s.variables a.future in
+      is_all_there P a.future s
+      & is_pinned_as P (future_kind a) b.kind
+      & for_every (λ (c : Case). is_clean c.loans) b.cases
+
+  abbrev pub is_the_futures : (position : ℕ) → Bool
+  is_the_futures zero = true
+  is_the_futures (suc (suc (suc (suc _)))) = true
+  is_the_futures _ = false
+
+  abbrev pub may_assume_of_future : List Region → ℕ × ℕ → Test
+  may_assume_of_future regions it =
+      is (is_the_futures it.0)
+      & is (is_the_futures it.1)
+      & is_within P (region_for regions it.0) (region_for regions it.1)
+
+  -- Everything outlives the call's two references.
+  abbrev pub may_assume : List Region → ℕ × ℕ → Test
+  may_assume regions it =
+      is ((eqb it.0 1 || eqb it.0 2) || passes (may_assume_of_future regions it))
+
+  abbrev pub may_fix : List Region → ℕ × Key → Test
+  may_fix regions it = is (is_the_futures it.0) & is_fixed P regions it
+
+  abbrev pub may_poll : Await → (saved : State) → Test
+  may_poll a s =
+      let f = callee P a.callee in
+      (isn't (is_in_place f.receiver) & is (is_by_name f.pointer_use))
+      & for_every (is_alive P s) a.regions
+      & (for_every (may_assume a.regions) f.bounds & for_every (may_fix a.regions) f.fixed)
+      & holds_value P a.polled f.result.type
+
+  abbrev pub may_test_result : Await → (resumed : State) → Test
+  may_test_result a s =
+      is_poll_type (poll_kind a).type
+      & is_spare P s a.polled
+      & is_scratch s P.frame.tag (Mir.Ty.int Mir.u32)
+      & isn't (eqb a.polled P.frame.tag)
+
+  abbrev pub may_return_pending : Test
+  may_return_pending = is_poll_type P.result.type & holds_value P (result_local P) P.result.type
+
+  abbrev pub await_rule : Await → State → Rule
+  await_rule a s =
+      let saved = saved_state a s in
+      let resumed = resumed_state a s in
+      and_then
+        (rule
+          (may_restore a saved
+            & may_suspend a s
+            & (is_awaitable a saved & may_poll a saved)
+            & (may_test_result a resumed & may_return_pending)
+            & is_subtype P (field_kind P (of_variant 1 0) (poll_kind a)) a.output)
+          resumed)
+        (define_rule P a.destination a.output)
+
+  abbrev pub task_rule : TaskStep → State → Rule
+  task_rule (reside it regions) s =
+      rule
+        (is_in_frame s
+          & (holds_address P it.variable
+              & is_no_resident it.variable s.residents
+              & is (has_places P true it.type))
+          & may_reside s it.type it.housing)
+        (housing_only (it ∷ own_residents s)
+          (setting it.variable (binding (kind it.type regions) true [ a_case [] moved_out ]) s))
+  task_rule (vacate it) s =
+      rule
+        (is_in_frame s
+          & (is (has_resident it (own_residents s))
+              & may_end_storage it.variable it.type s
+              & is (has_places P true it.type))
+          & may_vacate it.housing)
+        (housing_only (without_resident it (own_residents s)) (forgetting it.variable s))
+  task_rule (find_again x slot) s =
+      rule
+        (is_in_frame s
+          & may_copy s x an_address
+          & (is (ltb slot (length P.frame.slots)) & is (is_in_slot x slot (own_residents s))))
+        s
+  task_rule (await a _) s = await_rule a s
+  task_rule (keep_polling _) s = rule (is false) s
+  task_rule (leave_frame _) s =
+      rule (is_in_frame s & same_residents (own_residents s) [] & is_a_state P.frame.finished)
+        (record s { residents = [] })

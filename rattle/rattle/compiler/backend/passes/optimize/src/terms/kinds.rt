@@ -1,0 +1,153 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What kind of type a term is, and which witness a table holds.
+
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost {
+  from Rattle.mir_optimizer.specs.Terms use
+    HasOutline, IsTrueIn, IsTypeBelow, KeepsItems, Knows, Learns, count_of
+};
+ghost { from Rattle.mir_optimizer.types use terms-fact-Fact as Fact };
+ghost { from RattleDenotation.Context use concrete };
+ghost { from RattleLanguage.Syntax use TypeDefinition as Definition };
+ghost { from RattleLanguage.Types use Concrete, maybe_uninit_of, simd_of };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsFalse, IsTrue };
+ghost { from RattleMirOptimizer.Propagate use IsArray as IsArrayOf, IsVector };
+ghost { from RattlePlans.Plan use IsArray };
+ghost { from std.Option use none, some };
+
+use super::evaluate::first_of;
+use super::fields::{definition, named_term};
+use super::{Head, TermId, Terms};
+use crate::passes::common::is_same_type;
+use crate::table::try_u32;
+use mir::Ty;
+
+/// Whether the type is anything but an array, or a struct or an enum that has all its fields'
+/// values, as `char` doesn't. A packed type or a union is too, since their fields are not laid
+/// out as their types are.
+pub fn is_restricted(terms: &Terms<'_>, ty: Ty) -> bool
+    requires { IsTypeBelow (count_of terms.now) ty }
+    ensures {
+        Knows terms.now
+          λ c. IsFalse result → (it : Definition) × HasOutline c ty it × (it.repr.valid ≡ none)
+    }
+{
+    if let Some(_count) = array_length(terms, ty) {
+        return false;
+    }
+    match definition(terms, ty) {
+        Some(found) => {
+            found.repr.valid.is_some()
+                | found.repr.pack.is_some()
+                | matches!(found.repr.form, mir::Form::Overlaid)
+        }
+        None => true,
+    }
+}
+
+pub fn array_length(terms: &Terms<'_>, ty: Ty) -> Option<u32>
+    requires { IsTypeBelow (count_of terms.now) ty }
+    ensures { Knows terms.now λ c. IfSome result (IsArray c (ty_of ty)) }
+{
+    let term = named_term(terms, ty)?;
+    match terms.head(term) {
+        Head::Array(count) => try_u32(count as usize),
+        _ => None,
+    }
+}
+
+/// What a `MaybeUninit` holds.
+pub fn inside_uninit(terms: &Terms<'_>, ty: Ty) -> Option<Ty>
+    requires { IsTypeBelow (count_of terms.now) ty }
+    ensures has { IfSome result (IsTypeBelow (count_of terms.now)) }
+    ensures inside {
+        Knows terms.now λ c. IfSome result λ it. (own : Concrete)
+          → concrete c (ty_of it) ≡ some own
+          → concrete c (ty_of ty) ≡ some (maybe_uninit_of own)
+    }
+{
+    let term = named_term(terms, ty)?;
+    let (head, arguments) = terms.unpack(term);
+    match head {
+        Head::MaybeUninit => Some(terms.to_ty(first_of(&arguments))),
+        _ => None,
+    }
+}
+
+/// The length of `array`, if its elements have this type.
+pub fn length_of(terms: &Terms<'_>, array: Ty, element: Ty) -> Option<u32>
+    requires { IsTypeBelow (count_of terms.now) array }
+    ensures { Knows terms.now λ c. IfSome result (IsArrayOf c (ty_of array) (ty_of element)) }
+{
+    let count = array_length(terms, array)?;
+    let own = terms.element(array)?;
+    if is_same_type(own, element) {
+        Some(count)
+    } else {
+        None
+    }
+}
+
+pub fn is_maybe_uninit(terms: &Terms<'_>, ty: Ty) -> bool
+    requires { IsTypeBelow (count_of terms.now) ty }
+    ensures {
+        Knows terms.now λ c.
+          IsTrue result
+          → (inner : Concrete) × (concrete c (ty_of ty) ≡ some (maybe_uninit_of inner))
+    }
+{
+    let Some(term) = named_term(terms, ty) else {
+        return false;
+    };
+    match terms.head(term) {
+        Head::MaybeUninit => true,
+        _ => false,
+    }
+}
+
+pub fn is_vector(terms: &Terms<'_>, ty: Ty) -> bool
+    requires { IsTypeBelow (count_of terms.now) ty }
+    ensures {
+        Knows terms.now λ c.
+          IsTrue result
+          → (lane : Concrete) × (count : ℕ) × (concrete c (ty_of ty) ≡ some (simd_of lane count))
+    }
+{
+    let Some(term) = named_term(terms, ty) else {
+        return false;
+    };
+    match terms.head(term) {
+        Head::Simd(_) => true,
+        _ => false,
+    }
+}
+
+/// The type of a vector's lanes, and how many it has.
+pub fn lanes_of(terms: &Terms<'_>, ty: Ty) -> Option<(Ty, u32)>
+    requires { IsTypeBelow (count_of terms.now) ty }
+    ensures { Knows terms.now λ c. IfSome result λ it. IsVector c (ty_of ty) (ty_of it.0) it.1 }
+{
+    let term = named_term(terms, ty)?;
+    let Head::Simd(count) = terms.head(term) else {
+        return None;
+    };
+    Some((terms.element(ty)?, count))
+}
+
+/// The witness that a table of this one has at the position.
+pub fn part_of_table(terms: &mut Terms<'_>, witness: TermId, position: u32) -> Option<TermId>
+    requires { witness < count_of terms.old }
+    ensures learns {
+        Learns terms.old terms.new
+          λ c. IsTrueIn c (Fact.Part witness position c.declarations.limits.max_type_depth result)
+    }
+    ensures items { KeepsItems terms.old terms.new }
+    ensures has { IfSome result λ term. term < count_of terms.new }
+{
+    let depth = terms.max_type_depth();
+    terms.part(witness, position, depth)
+}

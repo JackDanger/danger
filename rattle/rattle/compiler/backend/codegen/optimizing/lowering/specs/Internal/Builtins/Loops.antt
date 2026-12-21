@@ -1,0 +1,142 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that works on many bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand, suits
+from Rattle.mid.types use
+    Addr, Cond, Operand as Word, Reg-Type as Reg, Term, Test-Type as Test, Work
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_tracking.specs.Builtins.Bulk use IsAnswer, IsOrdering, Yields, transferring
+from Rattle.o3_tracking.specs.Builtins.Operating use AreExactlyIn
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.to_mid.specs.Internal.Builtins.Acting use Acts, taken_by
+from Rattle.to_mid.specs.Internal.Code use Binds, EndsWith, SkipsUnless, Writes, ◌▹◌
+from Rattle.to_mid.specs.Internal.Moves use
+    AreDisjoint, CanRead, CanWrite, IsReadable, Matches, Moves, Nowhere, Part, nothing, start_of
+from Rattle.to_mid.specs.Internal.Temporaries use GivesIn, address_at, can_load, count
+from Rattle.to_mid.types use
+    builder-Builder as Builder, place-bulk-Counted as Counted, value-Value as Value
+from RattleDenotation.Bulk use bulk_transfer
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use BulkOp
+use RattleLanguage.Value as Mir
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use true
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+mod _ (old new : Builder) where
+  -- The register comes to hold this word, and nothing else changes that existed.
+  abbrev pub SetsTo : Reg → (word : Regs → ℕ) → Type 0
+  SetsTo register word =
+      (new.depth ≡ old.depth)
+      × Moves old new (λ _. eqb register.id) Nowhere (λ _ _. Unit)
+          λ world regs new_regs new_bytes.
+            (new_bytes ≡ world.memory.at) × (new_regs register.id ≡ word regs)
+
+  abbrev pub StartsAtZero : Reg → Type 0
+  StartsAtZero register =
+      ((count old ≤ register.id) × (register.id < count new)) × SetsTo register λ _. 0
+
+-- The element, so many times in a row.
+abbrev pub AreRepeated : (element : Value) (times : ℕ) → List Part → Type 0
+AreRepeated element times parts =
+    (length parts ≡ times)
+    × ((index : ℕ) (part : Part)
+        → get_elem? parts index ≡ some part
+        → part ≡ (index * element.size, element))
+
+abbrev pub is_below : Reg → (limit : Word) → Test
+is_below index limit = Test.Int Cond.Ult Width.W64 (Word.Reg index) limit
+
+mod _ (old new : Builder) where
+  abbrev pub BeginsLoop : (limit : Word) → Counted → Type 0
+  BeginsLoop limit loop =
+      (middle : Builder) × StartsAtZero old middle loop.index
+      × Writes middle new (Binds loop.start ▹ SkipsUnless (is_below loop.index limit) loop.done)
+
+  abbrev pub EndsLoop : Counted → Type 0
+  EndsLoop loop =
+      (middle : Builder) × SetsTo old middle loop.index
+        (λ regs. (regs loop.index.id % 2 ^ 64 + 1) % 2 ^ 64)
+      × Writes middle new (EndsWith (Term.Jump loop.start) ▹ Binds loop.done)
+
+  abbrev pub CopiesBytes : Work → (to from size : Word) → Type 0
+  CopiesBytes work to from size =
+      (new.depth ≡ old.depth)
+      × Moves old new nothing
+          (λ _ regs it. in_range (range (operand regs to) (operand regs size)) it ≡ true)
+          (λ world regs.
+            CanWrite world (operand regs to) (operand regs size)
+            × CanRead world (operand regs from) (operand regs size)
+            × (suits work (operand regs from) (operand regs to) (operand regs size) ≡ true)
+            × operand regs size < 2 ^ 63)
+          λ world regs _ new_bytes.
+            (i : ℕ)
+            → i < operand regs size
+            → new_bytes (operand regs to + i) ≡ world.memory.at (operand regs from + i)
+
+  abbrev pub FillsMemory : (start : Addr) (element : Value) (times : Word) → Type 0
+  FillsMemory start element times =
+      (new.depth ≡ old.depth)
+      × Moves old new nothing
+          (λ world regs it.
+            in_range (range (address_at world regs start) (operand regs times * element.size)) it
+            ≡ true)
+          (λ world regs.
+            operand regs times < 2 ^ 64
+            × IsReadable world regs element
+            × CanWrite world (address_at world regs start) (operand regs times * element.size)
+            × ((from : ℕ)
+                → start_of world regs element ≡ some from
+                → AreDisjoint from (address_at world regs start) element.size
+                    (operand regs times * element.size)))
+          λ world regs _ new_bytes.
+            (index : ℕ)
+            → index < operand regs times
+            → Matches world regs element
+                λ i. new_bytes (address_at world regs start + index * element.size + i)
+
+  abbrev pub FillsBytes : (to byte size : Word) → Type 0
+  FillsBytes to byte size =
+      Moves old new nothing
+        (λ _ regs it. in_range (range (operand regs to) (operand regs size)) it ≡ true)
+        (λ world regs.
+          operand regs byte < 256 × CanWrite world (operand regs to) (operand regs size))
+        λ _ regs _ new_bytes.
+          (i : ℕ) → i < operand regs size → new_bytes (operand regs to + i) ≡ operand regs byte
+
+  abbrev pub ComparesBytes : (left right size result : Word) → Type 0
+  ComparesBytes left right size result =
+      (new.depth ≡ old.depth)
+      × Moves old new nothing Nowhere
+          (λ world regs.
+            CanRead world (operand regs left) (operand regs size)
+            × CanRead world (operand regs right) (operand regs size))
+          λ world regs new_regs _.
+            IsOrdering (λ i. world.memory.at (operand regs left + i))
+              (λ i. world.memory.at (operand regs right + i)) (operand regs size)
+              (operand new_regs result)
+
+  abbrev pub LoadsByte : (pointer : Word) (index : Reg) (result : Word) → Type 0
+  LoadsByte pointer index result =
+      GivesIn old new result
+        (λ world regs. can_load world regs 1 ((operand regs pointer + regs index.id) % 2 ^ 64))
+        λ world regs. world.memory.at ((operand regs pointer + regs index.id) % 2 ^ 64)
+
+  -- With its operands in these words, the code does what the operation does.
+  pub record Transfers (op : BulkOp) (words : List Word) (result : Word) : Type 1 where
+    pub acts : Acts old new λ it _ from to.
+        (known : Known) (now : MirState) (values : List Mir.Value)
+        → Yields it
+            (taken_by old)
+            from to known now
+            (transferring (bulk_transfer it.context op values))
+            (λ regs _. AreExactlyIn it now regs words values)
+            (IsAnswer op)
+            result

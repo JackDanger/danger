@@ -1,0 +1,665 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a function puts its result where the caller takes it.
+
+from native.Bool use leb
+from Rattle.x64_refinement.specs.Lemmas.Calls.Returning use
+    few_by_size, keeps_result, many_words_repr, position-result_register, result_keeps_frame,
+    result_position, spread
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌, min, zero, ◌/◌
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌, ForEach
+from Rattle.assembler.specs.Lemmas.Running use
+    set_register-own, set_register-twice, set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, effective, load, set_flags, set_register, set_xmm, wrap
+from Rattle.x64_refinement.specs.Convention use
+    IsInCaller, Passing, arguments_end, by_address, bytes_from, in_float, in_two_words, in_word,
+    not_passed, padded, result_bytes, result_place, type_size, word_bytes, in_many_words,
+    result_register, returning_by_size
+from Rattle.x64_refinement.specs.Instructions use Mem, Mov, R11, Rax, Rbp, Rdi, Rdx, Register, Xmm0
+from Rattle.x64_refinement.specs.Internal.Call use PutResult, WordOfAs
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    FindLocal, local_address, operand_repr, scalar_width, word_at
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, Scalar, a_float, above, all_types, depth_after, fixed_repr, is_kept, is_long, local_repr,
+    no_repr, open_repr, own_signature, passing_of, plus, repr_of, result_home, scalar_repr,
+    unit_repr, returning_of
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, Shared, assuming, at_address, at_core,
+    entry_core, frame_base, go, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable, stays_private
+from Rattle.x64_refinement.specs.Lemmas.Constants use
+    both_words, holds_constant, holds_open_constant, long_constant_fits, word_fits
+from Rattle.x64_refinement.specs.Lemmas.Copies use HasBase, effective-plus
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    Kept, Places, Ready, Scope, bounds, kept, kept_as, local_place, the_start
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    found_is_housed, place_has_room, place_is_own, repr_of_operand, run_load_scalar, run_load_word,
+    written_is_housed
+from Rattle.x64_refinement.specs.Lemmas.Places.Buffers use run_find_local
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Locals use in_frame_base, same_word_at
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use
+    frame_after_writes, read_private, write_private
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use
+    SuitsSize, depth_grows, suits_size, ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Received use
+    at_most_a_word, holds_nothing, is_some_found, load-add, starts_with, unwrapped
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Transfers use run_write
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_moves, holds_of_represents, own_layout, scalar_size, value_size, word_bytes-load
+from RattleDenotation.Context use has_type, type_layout
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, scalar_value
+from RattleFunction.Agreement use is_private
+from RattleFunction.Proofs.Blocks use by_test, by_equality
+from RattleFunction.Proofs.Frame use InFrame, no_slots
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Local, Operand, Ty, constant, copy
+from RattleLanguage.Value use BlockId, Value
+from RattleTrees.Tree use pure
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub in_padded : (address size a : ℕ)
+    → (address ≤ a) × (a < address + size)
+    → in_range (range address (padded size)) a ≡ true
+in_padded _ _ _ inside = grind_qf only inside
+
+is_in_range : (part : Range) (a : ℕ) → (part.start ≤ a) × (a < end_of part) → in_range part a ≡ true
+is_in_range _ _ inside = grind_qf only inside
+
+abbrev is_a_scalar : Repr → Bool
+is_a_scalar (scalar_repr _) = true
+is_a_scalar _ = false
+
+abbrev pub FitsResult : Passing → (size : ℕ) → Type 0
+FitsResult in_float size = SuitsSize in_word size
+FitsResult by_address _ = Unit
+FitsResult (in_many_words count) size = (16 < size) × (padded size ≡ 8 * min count 7)
+FitsResult passing size = SuitsSize passing size
+
+mod _ {linked : Linked} (this : Activation linked) where
+  pub fits_result : (repr : Repr) (value : Value)
+      → HasRepr this repr value
+      → FitsResult (returning_of repr) (value_size (the_declarations this) value)
+  fits_result unit_repr _ is_unit = ap (value_size (the_declarations this)) is_unit
+  fits_result (scalar_repr kind) value has_kind = in_a_word kind (
+      omega only
+        (scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+            (DescribedIn this this.start.tables) this.start.memory value kind has_kind,
+          at_most_a_word (scalar_width kind)))
+    where
+      in_a_word : (own : Scalar)
+          → SuitsSize in_word (value_size (the_declarations this) value)
+          → FitsResult (passing_of (scalar_repr own)) (value_size (the_declarations this) value)
+      in_a_word (a_float _) suits = suits
+      in_a_word _ suits = suits
+  fits_result (fixed_repr size shape) _ has_repr =
+      subst⁻¹ (FitsResult (returning_by_size size)) has_repr.1 (by_way _ refl)
+    where
+      by_size : (passing : Passing) → SuitsSize passing size → FitsResult passing size
+      by_size in_float suits = absurd suits
+      by_size (in_many_words _) suits = absurd suits
+      by_size by_address _ = tt
+      by_size _ suits = suits
+
+      by_way : (passing : Passing) → passing ≡ returning_by_size size → FitsResult passing size
+      by_way by_address _ = tt
+      by_way (in_many_words count) is =
+          let (own, _, same, has_size, is_large) =
+            many_words_repr (fixed_repr size shape) count (inr is) in
+          let is_own : size ≡ own = cc only same in rw is_own (is_large, has_size)
+      by_way passing is =
+          let few : leb size 16 ≡ true = grind_qf only is in
+          subst⁻¹ (λ it. FitsResult it size) (is ∙ few_by_size size few)
+            (by_size _ (suits_size size))
+  fits_result _ _ _ = tt
+
+  size_of_result : (places : Places this) (value : Value)
+      → has_type (the_context this) value this.plan.f.result ≡ true
+      → value_size (the_declarations this) value
+        ≡ type_size (the_declarations this) this.site.result_type
+  size_of_result places value is_typed =
+      let ty = this.plan.f.result in
+      let (bytes, is_encoded) =
+        is_some_found (bind (type_layout (the_context this) ty) λ layout. layout.encode 0 value)
+          is_typed in
+      let (layout, has_layout, encodes) =
+        bind_found (type_layout (the_context this) ty) _ is_encoded in
+      let lays_out : layout_of (the_declarations this) this.site.result_type ≡ some layout =
+        ap (λ found. bind found (layout_of (the_declarations this))) (sym places.has_result)
+        ∙ has_layout in
+      let own =
+        own_layout (the_declarations this) this.site.result_type layout 0 value bytes lays_out
+          encodes in
+      rw (own.1, lays_out) own.2
+
+  -- What the last three instructions need.
+  pub record IsLeaving (shared : Shared) (k : Kept) : Type 0 where
+    pub in_frame :
+        InFrame (the_start this) (DescribedIn this shared.tables) no_slots shared.memory k.bytes
+    pub has_return_address :
+        load 8 (frame_base this + 8) k.bytes ≡ load 8 (frame_base this + 8) this.start.cpu.bytes
+    pub saves_rbp : load 8 (frame_base this) k.bytes ≡ (entry_core this).register Rbp
+    pub has_rbp : k.rbp ≡ frame_base this
+    pub keeps_others : k.others ≡ (kept (entry_core this)).others
+
+  abbrev pub HasResult : Passing → Shared → Value → Core → Type 0
+  HasResult passing shared value s = HoldsIn this shared value (
+      result_bytes this.host.setting (record (own_signature this.plan) { result = passing })
+        (entry_core this) s)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (h : Heap) (scope : Scope this)
+    (rsp : ℕ) (locals : Locals) (value : Value)
+    (has_no_blocks : (id : BlockId) → scope.blocks id ≡ none)
+    (is_typed : has_type (the_context this) value this.plan.f.result ≡ true) where
+  abbrev Returns : (pc : ℕ) → Core → Type 0
+  Returns = At aim (pure value) h
+
+  abbrev result_size : ℕ
+  result_size = value_size (the_declarations this) value
+
+  pub is_leaving : (k : Kept) → Ready scope rsp locals h.shared k → IsLeaving this h.shared k
+  is_leaving k ready = record {
+    in_frame =
+        subst
+          (λ blocks.
+            InFrame (the_start this) (DescribedIn this h.shared.tables) blocks h.shared.memory
+              k.bytes)
+          (fun_ext has_no_blocks) ready.frame.in_frame;
+    has_return_address = ready.frame.has_return_address;
+    saves_rbp = ready.frame.saves_rbp;
+    has_rbp = ready.has_rbp;
+    keeps_others = ready.keeps_others;
+  }
+
+  run_part : (r : Register) (local : Local) (offset from to : ℕ) (s : Core)
+      → Ready scope rsp locals h.shared (kept s)
+      → (FindLocal this.plan r local
+            ▹ Is (Mov r (Mem (plus (local_address this.plan r local) offset))))
+          at from to
+      → ¬ (r ≡ Rbp)
+      → locals local ≡ some value
+      → (offset % 8 ≡ 0) × (offset < result_size)
+      → ((flags : Flags)
+          → Returns to (
+              set_register r
+                (load 8 ((local_place scope local).start + offset) s.bytes)
+                (set_flags flags s)))
+      → Returns from s
+  run_part r local offset _ _ s ready code is_other is_local inside rest =
+      let start = (local_place scope local).start in
+      let limits =
+        place_has_room ready.frame local value
+          (ready.frame.has_values local value is_local).can_hold (found_is_housed code.first)
+        & inside
+        & bounds this in
+      run_find_local at code.middle ready r local code.first is_other λ junk flags is_start.
+        let u = set_flags flags s in
+        let t = set_register r junk u in
+        let address = effective (plus (local_address this.plan r local) offset) t in
+        let is_address : address ≡ start + offset =
+          effective-plus r (local_address this.plan r local) offset t
+            (has_base (local_repr this.plan local) refl)
+          ∙ ap (λ a. wrap (a + offset)) is_start
+          ∙ unwrapped (start + offset) (omega only limits) in
+        assuming λ well_formed _.
+          go code.rest tt
+            (read_private this h address 8 λ a is_in. is_unreachable ready.frame well_formed a (
+              inl (
+                place_is_own ready.frame local a (
+                  is_in_range (local_place scope local) a
+                    (omega only (limits, is_address, is_in))))))
+            refl
+            (at_core
+              (sym (
+                set_register-twice r junk _ u
+                ∙ ap (λ a. set_register r (load 8 a s.bytes) u) is_address))
+              (rest flags))
+    where
+      has_base : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → HasBase r (local_address this.plan r local)
+      has_base (open_repr _) is =
+          let holds : HasBase r (above r 0) = (inl refl, omega only) in rw is holds
+      has_base _ is = rw is (
+          in_frame_base r (depth_after this.plan (suc local)) (
+            omega only (scope.places.has_locals,
+              depth_grows this.plan (suc local) _
+                (ready.frame.has_values local value is_local).can_hold.exists)))
+
+  mod _ (from to : ℕ) (s : Core) (ready : Ready scope rsp locals h.shared (kept s))
+      (are_bytes : (a : ℕ) → s.bytes a < 256) where
+    emits_nothing : (repr : Repr) (ty : Ty) (bits : ℕ) (r : Register) (offset start stop : ℕ)
+        → repr_of this.plan.shapes ty ≡ repr
+        → (is_a_scalar repr ≡ false) × (is_long this.plan.shapes repr ≡ false)
+        → WordOfAs this.plan repr r (constant ty bits) offset at start stop
+        → stop ≡ start
+    emits_nothing (scalar_repr _) _ _ _ _ _ _ _ never _ = absurd (cc only never.0)
+    emits_nothing (fixed_repr _ _) _ _ _ _ _ _ _ is_other code = rw is_other.1 at code
+    emits_nothing no_repr _ _ _ _ _ _ _ _ never = absurd never
+    emits_nothing (open_repr _) _ _ _ _ _ _ _ _ given = given.code
+    emits_nothing _ _ _ _ _ _ _ _ _ code = code
+
+    -- A constant that isn't a scalar has no bytes that matter.
+    any_will_do : (repr : Repr) (ty : Ty) (bits : ℕ) (r : Register) (offset start stop : ℕ)
+        → repr_of this.plan.shapes ty ≡ repr
+        → (is_a_scalar repr ≡ false) × (is_long this.plan.shapes repr ≡ false)
+        → WordOfAs this.plan repr r (constant ty bits) offset at start stop
+        → scalar_value (the_context this) ty bits ≡ some value
+        → (actual : ℕ → ℕ) → HoldsIn this h.shared value actual
+    any_will_do repr ty bits r offset start stop is is_other code is_value actual =
+        by_repr repr is_other code (
+          subst (λ it. HasRepr this it value) is
+            (repr_of_operand ready.frame (constant ty bits) value is_value))
+      where
+        by_repr : (own : Repr)
+            → (is_a_scalar own ≡ false) × (is_long this.plan.shapes own ≡ false)
+            → WordOfAs this.plan own r (constant ty bits) offset at start stop
+            → HasRepr this own value
+            → HoldsIn this h.shared value actual
+        by_repr (scalar_repr _) never _ _ = absurd (cc only never.0)
+        by_repr no_repr _ never _ = absurd never
+        by_repr unit_repr _ _ is_unit =
+            holds_nothing this h.shared this.plan.f.result value actual is_typed
+              (ap (value_size (the_declarations this)) is_unit)
+        by_repr (fixed_repr _ _) is_short _ has_repr =
+            (holds_constant this h.shared ty bits value is_value actual has_repr
+              λ wide. absurd (cc only (wide, is_short.1))).0
+        by_repr (open_repr term) _ given has_repr =
+            (holds_open_constant this h.shared ty bits value is_value actual term given.fact
+              has_repr).0
+
+    in_words : (local : Local)
+        → locals local ≡ some value
+        → is_kept this.plan local ≡ true
+        → (count word : ℕ) → word ≡ load count (local_place scope local).start s.bytes
+        → result_size ≤ count
+        → HoldsIn this h.shared value (word_bytes word)
+    in_words local is_value is_there count word loads is_small =
+        holds_moves _ ((ready.frame.has_values local value is_value).holds is_there) λ i is_below.
+          ap (λ n. word_bytes n i) loads
+          ∙ word_bytes-load count _ i s.bytes (omega only (is_below, is_small))
+          ∙ omega only (are_bytes ((local_place scope local).start + i))
+
+    run_one_word : (repr : Repr) (source : Operand)
+        → operand_repr this.plan source ≡ repr
+        → WordOfAs this.plan repr Rax source 0 at from to
+        → Expressions.read (the_context this) locals source ≡ some value
+        → SuitsSize in_word result_size
+        → ((word : ℕ) (flags : Flags)
+            → HoldsIn this h.shared value (word_bytes word)
+            → Returns to (set_register Rax word (set_flags flags s)))
+        → Returns from s
+    run_one_word (scalar_repr _) source _ code is_value _ rest =
+        run_load_scalar at to ready Rax source value code is_value λ word represents.
+          rest word s.flags (
+            holds_of_represents (the_declarations this) this.host.is_linked.is_for_x86
+              (DescribedIn this h.shared.tables) h.shared.memory word value represents)
+    run_one_word no_repr _ _ never _ _ _ = absurd never
+    run_one_word (fixed_repr size shape) (constant ty bits) is code is_value suits rest =
+        let has_repr =
+          subst (λ it. HasRepr this it value) is
+            (repr_of_operand ready.frame (constant ty bits) value is_value) in
+        by_test (is_long this.plan.shapes (fixed_repr size shape))
+          (λ wide. absurd (
+            omega only (suits, has_repr.1,
+              (long_constant_fits this h.shared ty bits value is_value s.bytes has_repr wide).1)))
+          λ short. at_address (emits_nothing _ ty bits Rax 0 from to is (refl, short) code) (
+            at_core (set_register-own Rax s) (
+              rest (s.register Rax) s.flags
+                (any_will_do _ ty bits Rax 0 from to is (refl, short) code is_value _)))
+    run_one_word _ (constant ty bits) is code is_value _ rest =
+        at_address (emits_nothing _ ty bits Rax 0 from to is (refl, refl) code) (
+          at_core (set_register-own Rax s) (
+            rest (s.register Rax) s.flags
+              (any_will_do _ ty bits Rax 0 from to is (refl, refl) code is_value _)))
+    run_one_word _ (copy local) is code is_value suits rest =
+        run_part Rax local 0 from to s ready code (λ same. cc only same) is_value (refl, suits.0)
+          λ flags. rest _ flags (
+            in_words local is_value (kept_as this.plan local _ is refl) 8
+              (load 8 ((local_place scope local).start + 0) s.bytes) (grind_qf only tt) suits.1)
+
+    run_two_words : (repr : Repr) (source : Operand)
+        → operand_repr this.plan source ≡ repr
+        → (WordOfAs this.plan repr Rax source 0 ▹ WordOfAs this.plan repr Rdx source 8) at from to
+        → Expressions.read (the_context this) locals source ≡ some value
+        → SuitsSize in_two_words result_size
+        → ((low high : ℕ) (flags : Flags)
+            → HoldsIn this h.shared value (word_bytes (low + 2 ^ 64 * high))
+            → Returns to (set_register Rdx high (set_register Rax low (set_flags flags s))))
+        → Returns from s
+    run_two_words (scalar_repr kind) source is _ is_value suits _ =
+        let has_kind =
+          subst (λ repr. HasRepr this repr value) is
+            (repr_of_operand ready.frame source value is_value) in
+        absurd (
+          omega only (suits, at_most_a_word (scalar_width kind),
+            scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+              (DescribedIn this this.start.tables) this.start.memory value kind has_kind))
+    run_two_words no_repr _ _ never _ _ _ = absurd never.first
+    run_two_words repr (constant ty bits) is code is_value suits rest = by_repr repr is code
+      where
+        with_nothing : (own : Repr)
+            → repr_of this.plan.shapes ty ≡ own
+            → (is_a_scalar own ≡ false) × (is_long this.plan.shapes own ≡ false)
+            → (WordOfAs this.plan own Rax (constant ty bits) 0
+                  ▹ WordOfAs this.plan own Rdx (constant ty bits) 8)
+                at from to
+            → Returns from s
+        with_nothing own is_own is_other parts =
+            at_address
+              (emits_nothing own ty bits Rdx 8 parts.middle to is_own is_other parts.rest
+                ∙ emits_nothing own ty bits Rax 0 from parts.middle is_own is_other parts.first)
+              (at_core
+                (ap (set_register Rdx (s.register Rdx)) (set_register-own Rax s)
+                  ∙ set_register-own Rdx s)
+                (rest (s.register Rax) (s.register Rdx) s.flags (
+                  any_will_do own ty bits Rax 0 from parts.middle is_own is_other parts.first
+                    is_value _)))
+
+        by_repr : (own : Repr)
+            → repr_of this.plan.shapes ty ≡ own
+            → (WordOfAs this.plan own Rax (constant ty bits) 0
+                  ▹ WordOfAs this.plan own Rdx (constant ty bits) 8)
+                at from to
+            → Returns from s
+        by_repr (fixed_repr size shape) is_own parts =
+            let has_repr =
+              subst (λ it. HasRepr this it value) is_own
+                (repr_of_operand ready.frame (constant ty bits) value is_value) in
+            by_test (is_long this.plan.shapes (fixed_repr size shape))
+              (λ wide.
+                let (is_small, _) =
+                  long_constant_fits this h.shared ty bits value is_value s.bytes has_repr wide in
+                run_load_word at parts.middle Rax (word_at bits 0) (rw wide at parts.first)
+                  (word_fits bits 0 is_small)
+                  (run_load_word at to Rdx (word_at bits 8) (rw wide at parts.rest)
+                    (word_fits bits 8 is_small)
+                    (rest _ _ s.flags
+                      (holds_constant this h.shared ty bits value is_value _ has_repr
+                        λ _ _ _. rw (both_words bits)).0)))
+              λ short. with_nothing _ is_own (refl, short) parts
+        by_repr (scalar_repr kind) is_own _ = absurd (
+            omega only (suits, at_most_a_word (scalar_width kind),
+              scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+                (DescribedIn this this.start.tables) this.start.memory value kind
+                (subst (λ it. HasRepr this it value) is_own
+                  (repr_of_operand ready.frame (constant ty bits) value is_value))))
+        by_repr no_repr _ never = absurd never.first
+        by_repr own is_own parts = with_nothing own is_own (refl, refl) parts
+    run_two_words _ (copy local) is code is_value suits rest =
+        let start = (local_place scope local).start in
+        let low = load 8 (start + 0) s.bytes in
+        let high = load 8 (start + 8) s.bytes in
+        run_part Rax local 0 from code.middle s ready code.first (λ same. cc only same) is_value
+          (refl, omega only suits)
+          λ early.
+            run_part Rdx local 8 code.middle to (set_register Rax low (set_flags early s)) ready
+              code.rest (λ same. cc only same) is_value (refl, suits.0)
+              λ flags. rest low high flags (
+                in_words local is_value (kept_as this.plan local _ is refl) 16 (low + 2 ^ 64 * high)
+                  (grind_qf only (load-add 8 8 start s.bytes)) suits.1)
+
+    load_words : (repr : Repr) (local : Local) (count stop : ℕ)
+        → locals local ≡ some value
+        → ((r : Register) (offset start end : ℕ)
+            → WordOfAs this.plan repr r (copy local) offset at start end
+            → (FindLocal this.plan r local
+                  ▹ Is (Mov r (Mem (plus (local_address this.plan r local) offset))))
+                at start end)
+        → ForEach count
+            (λ index. WordOfAs this.plan repr (result_register index) (copy local) (8 * index))
+            at from stop
+        → (count ≤ 7) × (8 * count ≤ padded result_size)
+        → ((register : Register → ℕ) (flags : Flags)
+            → kept (record s { register = register }) ≡ kept s
+            → ((index : ℕ)
+                → index < count
+                → register (result_register index)
+                  ≡ load 8 ((local_place scope local).start + 8 * index) s.bytes)
+            → Returns stop (record s { register = register; flags = flags }))
+        → Returns from s
+    load_words _ _ zero _ _ _ code _ rest =
+        at_address code (rest s.register s.flags refl λ _ never. absurd (omega only never))
+    load_words repr local (suc count) stop is_value loads code limits rest =
+        load_words repr local count code.middle is_value loads code.first (omega only limits)
+          λ register flags keeps so_far.
+            let t = record s { register = register; flags = flags } in
+            let r = result_register count in
+            let word = load 8 ((local_place scope local).start + 8 * count) s.bytes in
+            run_part r local (8 * count) code.middle stop t
+              (subst⁻¹ (Ready scope rsp locals h.shared) keeps ready) (loads _ _ _ _ code.rest)
+              (λ same. omega only (ap result_position same, position-result_register count))
+              is_value (omega only limits)
+              λ later.
+                rest (set_register r word t).register later
+                  (result_keeps_frame count word t ∙ keeps)
+                  λ index inside.
+                    by_equality index count (λ same. rw same (set_register-same r word t))
+                      λ differs.
+                        keeps_result r word t index
+                          (omega only (differs, inside, limits, position-result_register count))
+                        ∙ so_far index (omega only (differs, inside))
+
+    emit_nothing : (repr : Repr) (ty : Ty) (bits count stop : ℕ)
+        → repr_of this.plan.shapes ty ≡ repr
+        → (is_a_scalar repr ≡ false) × (is_long this.plan.shapes repr ≡ false)
+        → ForEach count
+            (λ index.
+              WordOfAs this.plan repr (result_register index) (constant ty bits) (8 * index))
+            at from stop
+        → stop ≡ from
+    emit_nothing _ _ _ zero _ _ _ code = code
+    emit_nothing repr ty bits (suc count) stop is is_other code =
+        emits_nothing repr ty bits (result_register count) (8 * count) code.middle stop is is_other
+          code.rest
+        ∙ emit_nothing repr ty bits count code.middle is is_other code.first
+
+    run_many_words : (repr : Repr) (source : Operand) (count : ℕ)
+        → operand_repr this.plan source ≡ repr
+        → ForEach count (λ index. WordOfAs this.plan repr (result_register index) source (8 * index))
+            at from to
+        → Expressions.read (the_context this) locals source ≡ some value
+        → (count ≤ 7) × (16 < result_size) × (padded result_size ≡ 8 * count)
+        → ((t : Core)
+            → kept t ≡ kept s
+            → HoldsIn this h.shared value (spread t)
+            → Returns to t)
+        → Returns from s
+    run_many_words _ _ zero _ _ _ suits _ = absurd (omega only suits)
+    run_many_words no_repr _ (suc _) _ never _ _ _ = absurd never.rest
+    run_many_words (scalar_repr kind) source _ is _ is_value suits _ = absurd (
+        omega only (suits, at_most_a_word (scalar_width kind),
+          scalar_size (the_declarations this) this.host.is_linked.is_for_x86
+            (DescribedIn this this.start.tables) this.start.memory value kind
+            (subst (λ repr. HasRepr this repr value) is
+              (repr_of_operand ready.frame source value is_value))))
+    run_many_words repr (constant ty bits) (suc count) is code is_value suits rest =
+        let is_other =
+          is_not_long repr
+            (subst (λ it. HasRepr this it value) is
+              (repr_of_operand ready.frame (constant ty bits) value is_value))
+            refl in
+        at_address (emit_nothing repr ty bits (suc count) to is is_other code) (
+          rest s refl
+            (any_will_do repr ty bits (result_register count) (8 * count) code.middle to is is_other
+              code.rest is_value (spread s)))
+      where
+        is_not_long : (own : Repr)
+            → HasRepr this own value
+            → is_a_scalar own ≡ false
+            → (is_a_scalar own ≡ false) × (is_long this.plan.shapes own ≡ false)
+        is_not_long (fixed_repr size shape) has_repr is_other = (is_other,
+            by_test (is_long this.plan.shapes (fixed_repr size shape))
+              (λ wide. absurd (
+                omega only (suits, has_repr.1,
+                  (long_constant_fits this h.shared ty bits value is_value s.bytes has_repr
+                    wide).1)))
+              λ short. short)
+        is_not_long _ _ is_other = (is_other, refl)
+    run_many_words repr (copy local) (suc count) is code is_value suits rest =
+        let start = (local_place scope local).start in
+        load_words repr local (suc count) to is_value (λ _ _ _ _ it. it) code (omega only suits)
+          λ register flags keeps loaded.
+            rest _ keeps (
+              holds_moves _
+                ((ready.frame.has_values local value is_value).holds
+                  (kept_as this.plan local _ is refl))
+                λ i is_byte.
+                  let here : start + 8 * (i / 8) + i % 8 ≡ start + i = omega only in
+                  ap (λ word. word_bytes word (i % 8)) (loaded (i / 8) (omega only (is_byte, suits)))
+                  ∙ word_bytes-load 8 _ (i % 8) s.bytes (omega only)
+                  ∙ ap (λ a. s.bytes a % 256) here
+                  ∙ omega only (are_bytes (start + i)))
+
+    run_by_address : (source : Operand)
+        → (own_signature this.plan).result ≡ by_address
+        → PutResult this.plan by_address source at from to
+        → Expressions.read (the_context this) locals source ≡ some value
+        → ((t : Core)
+            → IsLeaving this h.shared (kept t)
+            → HasResult this by_address h.shared value t
+            → Returns to t)
+        → Returns from s
+    run_by_address source is code is_value rest =
+        assuming {aim = aim} {h = h} {s = s} λ well_formed _.
+          let target = (entry_core this).register R11 in
+          let size = type_size (the_declarations this) this.site.result_type in
+          let is_place : result_place this.host.setting (own_signature this.plan) (entry_core this)
+                this.site.result_type
+              ≡ range target (padded size) =
+            ap
+              (λ passing.
+                result_place this.host.setting
+                  (record (own_signature this.plan) { result = passing }) (entry_core this)
+                  this.site.result_type)
+              is in
+          let in_caller =
+            subst (IsInCaller this.host.setting (own_signature this.plan) (entry_core this) _ _)
+              is_place (starts_with this scope.places.has_signature).has_result_place in
+          let limits =
+            in_caller.is_above
+            & bounds this
+            & ap (λ it. arguments_end this.host.setting it (entry_core this))
+                scope.places.has_signature
+            & size_of_result this scope.places value is_typed
+            & ready.has_rsp
+            & ready.has_rbp
+            & ready.frame.is_scope.has_bottom
+            & scope.places.is_ordered
+            & scope.places.has_locals
+            & depth_grows this.plan (length (all_types this.plan)) (length (all_types this.plan))
+                (omega only) in
+          let leaving = is_leaving (kept s) ready in
+          let is_hidden : (a : ℕ)
+              → (target ≤ a) × (a < target + size)
+              → is_private this.host.setting h.shared.memory a ≡ true =
+            λ a inside.
+              stays_private this leaving.in_frame well_formed a (omega only (limits, inside))
+                (in_caller.each a (in_padded target size a inside)) in
+          let is_home : effective result_home s ≡ frame_base this - 16 = omega only limits in
+          let aimed = set_register Rdi target s in
+          let is_target : effective (above Rdi 0) aimed ≡ target = omega only limits in
+          go code.first tt
+            (read_private this h _ 8 λ a inside.
+              is_unreachable ready.frame well_formed a
+                (inl (inl (omega only (limits, is_home, inside)))))
+            refl
+            (at_core
+              (ap (λ n. set_register Rdi n s)
+                (sym (ap (λ a. load 8 a s.bytes) is_home ∙ ready.frame.has_result_address is)))
+              (run_write at to {s = aimed} {memory = h.shared.memory} ready (above Rdi 0) source
+                value code.rest is_value (is_unreachable ready.frame well_formed)
+                (inl refl, omega only)
+                (write_private this h _ _
+                  λ a inside. is_hidden a (omega only (limits, is_target, inside)))
+                (omega only (limits, is_target))
+                (λ local is_local. inr (
+                  omega only (limits, is_target,
+                    place_has_room ready.frame local value
+                      (ready.frame.has_values local value (
+                        ap (Expressions.read (the_context this) locals) (sym is_local)
+                        ∙ is_value)).can_hold
+                      (written_is_housed code.rest local is_local))))
+                λ t changes holds _.
+                  rest t
+                    (record {
+                      in_frame = frame_after_writes leaving.in_frame t.bytes λ a.
+                          elim (changes.1 a) [
+                            | inl same ↦ inl same
+                            | inr (inl is_in) ↦
+                                let inside : (target ≤ a) × (a < target + size) =
+                                  omega only (limits, is_target, is_in) in
+                                inr (is_hidden a inside,
+                                  inr (
+                                    ap (λ it. in_range it a)
+                                      (ap
+                                          (λ it.
+                                            result_place this.host.setting it (entry_core this)
+                                              this.site.result_type)
+                                          scope.places.has_signature
+                                        ∙ is_place)
+                                    ∙ in_padded target size a inside))
+                            | inr (inr is_in) ↦
+                                inr
+                                  (is_unreachable ready.frame well_formed a
+                                      (inr (inl (omega only (limits, is_in)))),
+                                    inl (omega only (limits, is_in)))
+                          ];
+                      has_return_address =
+                          same_word_at this _ s.bytes t.bytes
+                            (λ a inside. omega only (changes.1 a, limits, is_target, inside))
+                          ∙ leaving.has_return_address;
+                      saves_rbp =
+                          same_word_at this _ s.bytes t.bytes
+                            (λ a inside. omega only (changes.1 a, limits, is_target, inside))
+                          ∙ leaving.saves_rbp;
+                      has_rbp = ap (λ (it : Kept). it.rbp) changes.0 ∙ ready.has_rbp;
+                      keeps_others = ap (λ (it : Kept). it.others) changes.0 ∙ ready.keeps_others;
+                    })
+                    (subst (λ a. HoldsIn this h.shared value (bytes_from a t.bytes)) is_target
+                      holds)))
+
+  pub run_put_result : (passing : Passing) (source : Operand) (from to : ℕ) (s : Core)
+      → Ready scope rsp locals h.shared (kept s)
+      → ((a : ℕ) → s.bytes a < 256)
+      → (own_signature this.plan).result ≡ passing
+      → PutResult this.plan passing source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → FitsResult passing result_size
+      → ((t : Core)
+          → IsLeaving this h.shared (kept t)
+          → HasResult this passing h.shared value t
+          → Returns to t)
+      → Returns from s
+  run_put_result not_passed _ _ _ s ready _ _ code _ is_empty rest = at_address code (
+      rest s (is_leaving _ ready)
+        (holds_nothing this h.shared this.plan.f.result value _ is_typed is_empty))
+  run_put_result in_word source from to s ready are_bytes _ code is_value suits rest =
+      run_one_word from to s ready are_bytes _ source refl code is_value suits
+        λ word flags. rest (set_register Rax word (set_flags flags s)) (is_leaving _ ready)
+  run_put_result in_two_words source from to s ready are_bytes _ code is_value suits rest =
+      run_two_words from to s ready are_bytes _ source refl code is_value suits λ low high flags.
+        rest (set_register Rdx high (set_register Rax low (set_flags flags s))) (is_leaving _ ready)
+  run_put_result (in_many_words count) source from to s ready are_bytes _ code is_value suits rest =
+      run_many_words from to s ready are_bytes _ source (min count 7) refl code is_value
+        (omega only suits)
+        λ t keeps. rest t (subst⁻¹ (IsLeaving this h.shared) keeps (is_leaving _ ready))
+  run_put_result in_float source from _ s ready are_bytes _ code is_value suits rest =
+      run_one_word from code.middle s ready are_bytes _ source refl code.first is_value suits
+        λ word flags holds. go code.rest tt tt refl (
+          rest (set_xmm Xmm0 word (set_register Rax word (set_flags flags s))) (is_leaving _ ready)
+            holds)
+  run_put_result by_address source from to s ready are_bytes is code is_value _ rest =
+      run_by_address from to s ready are_bytes source is code is_value rest

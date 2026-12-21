@@ -1,0 +1,573 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Intrinsics: addresses, atomics, and calls to the runtime.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.mid.specs.Meaning use operand };
+ghost { from Rattle.mid.types use Operand as Word };
+ghost { from Rattle.mir.specs.Meaning use intrinsic_of, operand_of, wide_op_of };
+ghost { from Rattle.to_mid.specs.Internal.Builtins.Acting use Performs };
+ghost {
+  from Rattle.to_mid.specs.Internal.Builtins.Intrinsics use
+    CanOperate, SetsPair, funnel_to, is_on_words, takes
+};
+ghost {
+  from Rattle.to_mid.specs.Internal.Existing use
+    AreAfter, CallsFor, HasLong, HasWords, IsSet as IsSet_, IsSound, Knows, Makes, MakesLong, Stays,
+    greatest, named_by, needed_by
+};
+ghost { from Rattle.to_mid.specs.Internal.Shaped use AreSized, IsSized };
+ghost { from Rattle.to_mid.specs.Internal.Statements use LowersStatement };
+ghost { use Rattle.to_mid.specs.Internal.Words.Long as Halves };
+ghost { from Rattle.to_mid.specs.Internal.Words.Long use GivesHalves };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from native.List use get_elem? as get_elem__ };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+pub(crate) mod answer;
+mod atomic;
+mod checked;
+mod pointer;
+mod routine;
+
+use crate::builder::{Builder, Word, is_true, number};
+use crate::call::words;
+use crate::function::{Lowering, word_for};
+use crate::operator::long::{Long, long};
+use crate::operator::{bits, integer, long, overflow};
+use crate::place::{address, blank, storage};
+use crate::scalar::{Int, bytes_in};
+use crate::value::{Source, Value};
+use crate::{Declined, assign, value};
+use layout::Layouts;
+use machine::{Size, Width};
+use mid::BinOp;
+use mir::{Intrinsic, List, Local, Operand, WideOp};
+use o3_graph::Target;
+
+pub fn nth(list: &[Word], index: usize) -> Word
+    requires { index < length list.now }
+    ensures value { get_elem__ list.now index ≡ some result }
+    ensures exists { needed_by result ≤ greatest needed_by list.now }
+{
+    let Some(&found) = list.get(index) else {
+        unreachable!()
+    };
+    found
+}
+
+fn takes(intrinsic: &Intrinsic<'_>, operands: usize) -> bool
+    ensures { result ≡ takes intrinsic.now operands }
+{
+    match *intrinsic {
+        Intrinsic::Transmute(..) | Intrinsic::Repeat(_) | Intrinsic::BlackBox(_) => operands == 1,
+        Intrinsic::FunnelShl | Intrinsic::FunnelShr => operands == 3,
+        Intrinsic::Select(_) => 3 <= operands,
+        Intrinsic::Prefetch
+        | Intrinsic::Addr
+        | Intrinsic::ExposeProvenance
+        | Intrinsic::WithExposedProvenance
+        | Intrinsic::Wake => 1 <= operands,
+        Intrinsic::Wide(..)
+        | Intrinsic::WithAddr
+        | Intrinsic::Offset
+        | Intrinsic::Distance
+        | Intrinsic::Wait
+        | Intrinsic::Fetch(..) => 2 <= operands,
+        _ => true,
+    }
+}
+
+pub(crate) fn intrinsic<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    intrinsic: &Intrinsic<'_>,
+    operands: List<'_, Operand>,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (greatest named_by operands)
+        × AreSized pass.old operands
+    }
+    ensures value {
+        LowersStatement pass.old pass.new (
+          Mir.assign local
+            (Mir.intrinsic (intrinsic_of intrinsic.now) (map operand_of operands)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    if !takes(intrinsic, operands.len()) {
+        return pass.out.declined = Some(Declined::IllTyped);
+    }
+
+    match *intrinsic {
+        Intrinsic::Transmute(..) => transmute(pass, local, only(operands)),
+        Intrinsic::Repeat(_) => blank::repeat(pass, local, only(operands)),
+        Intrinsic::BlackBox(_) => black_box(pass, local, only(operands)),
+        Intrinsic::Select(_) => choose(pass, local, operands),
+        Intrinsic::Wide(op, _) => wide(pass, local, op, operands),
+        Intrinsic::FunnelShl => funnel_shift(pass, local, true, operands),
+        Intrinsic::FunnelShr => funnel_shift(pass, local, false, operands),
+        _ => on_words(pass, local, intrinsic, operands),
+    }
+}
+
+fn on_words<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    intrinsic: &Intrinsic<'_>,
+    operands: List<'_, Operand>,
+)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (greatest named_by operands)
+        × AreSized pass.old operands
+    }
+    requires given { takes intrinsic.now (length operands) ≡ true }
+    requires kind { is_on_words intrinsic.now ≡ true }
+    ensures value {
+        LowersStatement pass.old pass.new (
+          Mir.assign local
+            (Mir.intrinsic (intrinsic_of intrinsic.now) (map operand_of operands)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    if !answer::are_words(pass, operands.clone()) {
+        pass.out.decline(Declined::Long);
+        return;
+    }
+    let words = answer::words_of(operands);
+    let found = operate(&mut pass.out, pass.layouts, intrinsic, &words);
+    answer::set(pass, local, found);
+}
+
+/// The answer may have any bits beyond the value's own.
+fn operate<level l>(
+    out: &mut Builder,
+    layouts: &Layouts,
+    intrinsic: &Intrinsic<'_>,
+    words: &[Word],
+) -> Word
+where
+    l >= 1,
+    logic l
+    requires exist { HasWords out.old words.now × IsSound out.old }
+    requires given { takes intrinsic.now (length words.now) ≡ true }
+    requires kind { is_on_words intrinsic.now ≡ true }
+    ensures value {
+        Performs out.old out.new
+          (CanOperate layouts.now)
+          (intrinsic_of intrinsic.now)
+          words.now result
+    }
+    ensures exists { CallsFor out.old out.new result }
+{
+    match *intrinsic {
+        Intrinsic::Prefetch
+        | Intrinsic::SpinLoop
+        | Intrinsic::Addr
+        | Intrinsic::ExposeProvenance
+        | Intrinsic::WithExposedProvenance
+        | Intrinsic::WithAddr
+        | Intrinsic::Offset
+        | Intrinsic::Distance => pointer::operate(out, intrinsic, words),
+
+        Intrinsic::MapPages
+        | Intrinsic::UnmapPages
+        | Intrinsic::RemapPages
+        | Intrinsic::Spawn
+        | Intrinsic::Wake
+        | Intrinsic::Wait
+        | Intrinsic::SystemCall(_)
+        | Intrinsic::MapFile
+        | Intrinsic::AdviseFile => routine::operate(out, intrinsic, words),
+
+        _ => atomic::operate(out, layouts, intrinsic, words),
+    }
+}
+
+fn decline<level l>(out: &mut Builder, reason: Declined) -> Word
+where
+    l >= 1,
+    logic l
+    ensures value {
+        (Needs : _) (name : Mir.Intrinsic) (words : List Word)
+        → Performs out.old out.new Needs name words result
+    }
+    ensures exists { Makes out.old out.new result }
+{
+    out.decline(reason);
+    number(0)
+}
+
+fn funnel_shift<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    to_the_left: bool,
+    mut operands: List<'_, Operand>,
+)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (greatest named_by operands)
+        × AreSized pass.old operands
+    }
+    requires given { length operands ≡ 3 }
+    ensures value {
+        LowersStatement pass.old pass.new
+          (Mir.assign local (Mir.intrinsic (funnel_to to_the_left) (map operand_of operands)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let high = next(&mut operands);
+    let low = next(&mut operands);
+    let amount = only(operands);
+    let Some(int) = answer::integer_type(pass, high) else {
+        pass.out.decline(Declined::Long);
+        return;
+    };
+
+    let shifted = bits::funnel_shift(
+        &mut pass.out,
+        to_the_left,
+        int,
+        word_for(high),
+        word_for(low),
+        word_for(amount),
+    );
+    answer::set(pass, local, shifted);
+}
+
+fn transmute<level l>(pass: &mut Lowering<'_>, local: Local, operand: Operand)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by operand)
+        × IsSized pass.old operand
+    }
+    ensures value {
+        (from to : Mir.Ty)
+        → LowersStatement pass.old pass.new
+            (Mir.assign local (Mir.intrinsic (Mir.transmute from to) [ operand_of operand ]))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let value = pass.value(operand);
+    pass.set(local, value);
+}
+
+fn black_box<level l>(pass: &mut Lowering<'_>, local: Local, operand: Operand)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (named_by operand)
+        × IsSized pass.old operand
+    }
+    ensures value {
+        (ty : Mir.Ty)
+        → LowersStatement pass.old pass.new
+            (Mir.assign local (Mir.intrinsic (Mir.black_box ty) [ operand_of operand ]))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let value = pass.value(operand);
+    let address = value::spill(&mut pass.out, value);
+    let pointer = address::pointer(&mut pass.out, address);
+    words::call_for_effect(&mut pass.out, Target::Opaque, &[pointer]);
+
+    if let Source::Memory(_) = value.source {
+        return pass.set(local, value);
+    }
+    pass.set(local, Value::new(Source::Memory(address), value.size));
+}
+
+fn choose<level l>(pass: &mut Lowering<'_>, local: Local, mut operands: List<'_, Operand>)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (greatest named_by operands)
+        × AreSized pass.old operands
+    }
+    requires given { 3 ≤ length operands }
+    ensures value {
+        (ty : Mir.Ty)
+        → LowersStatement pass.old pass.new (
+            Mir.assign local
+              (Mir.intrinsic (Mir.Intrinsic.select ty) (map operand_of operands)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let flag = word_for(next(&mut operands));
+    let otherwise = pass.out.skip_unless(is_true(flag));
+    let done = pass.out.new_label();
+
+    assign::copy(pass, local, next(&mut operands));
+    pass.out.jump(done);
+    pass.out.bind(otherwise);
+    assign::copy(pass, local, next(&mut operands));
+    pass.out.bind(done);
+}
+
+fn wide<level l>(pass: &mut Lowering<'_>, local: Local, op: WideOp, operands: List<'_, Operand>)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (greatest named_by operands)
+        × AreSized pass.old operands
+    }
+    requires given { 2 ≤ length operands }
+    ensures value {
+        (ty : Mir.Ty)
+        → LowersStatement pass.old pass.new (
+            Mir.assign local
+              (Mir.intrinsic (Mir.wide (wide_op_of op) ty) (map operand_of operands)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(int) = answer::integer_type(pass, next(&mut operands.clone())) else {
+        return long_wide(pass, local, op, operands);
+    };
+    if !answer::are_words(pass, operands.clone()) {
+        pass.out.decline(Declined::Long);
+        return;
+    }
+    if !covers(op, int.signed) {
+        pass.out.decline(Declined::Operator);
+        return;
+    }
+
+    let words = answer::words_of(operands);
+    let both = halves(&mut pass.out, op, int, &words);
+    let size = bytes_in(int.width);
+    set_pair(pass, local, both, size, second_size(op, size));
+}
+
+fn long_wide<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    op: WideOp,
+    mut operands: List<'_, Operand>,
+)
+where
+    l >= 1,
+    logic l
+    requires exist {
+        IsSet_ pass.old
+        × Knows pass.old (suc local)
+        × Knows pass.old (greatest named_by operands)
+        × AreSized pass.old operands
+    }
+    requires given { 2 ≤ length operands }
+    ensures value {
+        (ty : Mir.Ty)
+        → LowersStatement pass.old pass.new (
+            Mir.assign local
+              (Mir.intrinsic (Mir.wide (wide_op_of op) ty) (map operand_of operands)))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let is_plain = operands.len() == 2;
+    let left = next(&mut operands);
+    match checked::long_type(pass, left) {
+        Some(signed) if is_plain => {
+            checked::overflowing(pass, local, op, signed, left, only(operands))
+        }
+        _ => {
+            pass.out.decline(Declined::Long);
+        }
+    }
+}
+
+fn halves(out: &mut Builder, op: WideOp, int: Int, words: &[Word]) -> Long
+    requires exist { HasWords out.old words.now }
+    requires given { 2 ≤ length words.now }
+    ensures value {
+        GivesHalves out.old out.new result λ regs. Halves.wide int op (map (operand regs) words.now)
+    }
+    ensures is_new { AreAfter out.old result }
+    ensures exists { MakesLong out.old out.new result }
+{
+    match op {
+        WideOp::OverflowingAdd => with_overflow(out, BinOp::Add, int, words),
+        WideOp::OverflowingSub => with_overflow(out, BinOp::Sub, int, words),
+        WideOp::OverflowingMul => with_overflow(out, BinOp::Mul, int, words),
+        WideOp::WideningMul => widening_mul(out, int, words),
+        WideOp::WideningCarrylessMul => widening_carryless(out, int, words),
+    }
+}
+
+fn covers(op: WideOp, signed: bool) -> bool
+    ensures { result ≡ Halves.covers_wide signed op }
+{
+    match op {
+        WideOp::WideningCarrylessMul => {
+            if signed {
+                false
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
+fn second_size(op: WideOp, first_size: u32) -> u32
+    ensures { result ≡ Halves.second_size op first_size }
+{
+    match op {
+        WideOp::WideningMul | WideOp::WideningCarrylessMul => first_size,
+        _ => 1,
+    }
+}
+
+/// The local's two fields are the low bytes of these words.
+fn set_pair<level l>(
+    pass: &mut Lowering<'_>,
+    local: Local,
+    both: Long,
+    first_size: u32,
+    second_size: u32,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × HasLong pass.old.out both
+        × Knows pass.old (suc local)
+        × (first_size ≤ 8)
+        × (second_size ≤ 8)
+    }
+    ensures value { SetsPair pass.old pass.new local both first_size second_size }
+    ensures exists { Stays pass.old pass.new }
+{
+    let pair = value::from_words(&mut pass.out, &[both.low, both.high], 16);
+    let shape = pass.shape_of(Operand::Copy(local));
+    if !address::has_fields(pass.layouts, shape, 0, 2) {
+        pass.out.decline(Declined::IllTyped);
+        return;
+    }
+    storage::construct_from(
+        pass,
+        local,
+        shape,
+        0,
+        &[pair.slice(0, first_size), pair.slice(8, second_size)],
+    );
+}
+
+/// The wrapped result and the flag. A third word is a carry.
+fn with_overflow(out: &mut Builder, op: BinOp, int: Int, words: &[Word]) -> Long
+    requires exist { HasWords out.old words.now }
+    requires given { 2 ≤ length words.now }
+    ensures value {
+        GivesHalves out.old out.new result
+          λ regs. Halves.with_overflow int op (map (operand regs) words.now)
+    }
+    ensures is_new { AreAfter out.old result }
+    ensures exists { MakesLong out.old out.new result }
+{
+    let (wrapped, overflowed) = overflow::overflowing(out, op, int, nth(words, 0), nth(words, 1));
+    let flag = out.flag(overflowed);
+    if words.len() < 3 {
+        return long(wrapped, flag);
+    }
+
+    // A second overflow can only undo the first, and only if they are signed.
+    let (carried, again) = overflow::overflowing(out, op, int, wrapped, nth(words, 2));
+    let second = out.flag(again);
+    let joins = if int.signed { BinOp::Xor } else { BinOp::Or };
+    long(carried, out.whole(joins, flag, second))
+}
+
+/// The halves of a product, plus any words after its factors. Each may have extra high bits.
+fn widening_mul(out: &mut Builder, int: Int, words: &[Word]) -> Long
+    requires exist { HasWords out.old words.now }
+    requires given { 2 ≤ length words.now }
+    ensures value {
+        GivesHalves out.old out.new result
+          λ regs. Halves.widening_mul int (map (operand regs) words.now)
+    }
+    ensures is_new { AreAfter out.old result }
+    ensures exists { MakesLong out.old out.new result }
+{
+    let left = integer::extend(out, int, Size::S64, nth(words, 0));
+    let right = integer::extend(out, int, Size::S64, nth(words, 1));
+    let low = out.whole(BinOp::Mul, left, right);
+    let mut total = long(low, overflow::high_product(out, int.signed, left, right));
+
+    for index in 2..words.len() {
+        let addend = long::widen(out, int, nth(words, index));
+        total = long::long_add(out, total, addend);
+    }
+
+    if let Width::W64 = int.width {
+        return total;
+    }
+    long(
+        total.low,
+        out.whole(BinOp::Shr, total.low, number(int.last_bit() + 1)),
+    )
+}
+
+fn widening_carryless(out: &mut Builder, int: Int, words: &[Word]) -> Long
+    requires exist { HasWords out.old words.now }
+    requires given { 2 ≤ length words.now }
+    ensures value {
+        GivesHalves out.old out.new result
+          λ regs. Halves.widening_carryless int (map (operand regs) words.now)
+    }
+    ensures is_new { AreAfter out.old result }
+    ensures exists { MakesLong out.old out.new result }
+{
+    let left = integer::extend(out, int, Size::S64, nth(words, 0));
+    let right = integer::extend(out, int, Size::S64, nth(words, 1));
+    let low = out.whole(BinOp::ClmulLow, left, right);
+    if let Width::W64 = int.width {
+        return long(low, out.whole(BinOp::ClmulHigh, left, right));
+    }
+    long(low, out.whole(BinOp::Shr, low, number(int.last_bit() + 1)))
+}
+
+fn next(operands: &mut List<'_, Operand>) -> Operand
+    requires { 0 < length operands.old }
+    ensures { operands.old ≡ result ∷ operands.new }
+{
+    let Some(operand) = operands.next() else {
+        unreachable!()
+    };
+    operand
+}
+
+pub(crate) fn only(mut operands: List<'_, Operand>) -> Operand
+    requires { length operands ≡ 1 }
+    ensures { operands ≡ [ result ] }
+{
+    next(&mut operands)
+}

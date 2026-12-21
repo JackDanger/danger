@@ -1,0 +1,300 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A store, and what the walk remembers of it.
+
+ghost { from Rattle.ids.types use Class };
+ghost { from Rattle.mid.specs.TheConstants use INSTS };
+ghost { from Rattle.simplify.specs.Kept use Good };
+ghost { from Rattle.simplify.specs.Rules.Addressing use AddrLive };
+ghost { from Rattle.simplify.specs.Variants use a_key_load };
+ghost { from Rattle.simplify.specs.Walk.Between use CanName, Framed, Onward };
+ghost {
+  from Rattle.simplify.specs.Walk.Storing use
+    AsLoaded, GivenFor, Lasted, StoreHas, StoreLike, StoredPart, StoresAnew, WordRow
+};
+ghost { from Rattle.simplify.specs.Walk.Table use Finds, IsIndexed };
+ghost {
+  from Rattle.simplify.specs.Walk.Told use
+    HeldIn, Live, Readable as Readable_, WalkOk, dom_of, out_of, table_of
+};
+ghost { from Rattle.simplify.types use walk-state-Dest as Dest };
+
+use crate::blocks::row_in;
+use crate::link::Link;
+use crate::values::known;
+use crate::walk::lanes::floats::relaned::cleared;
+use crate::walk::memory::address::folded;
+use crate::walk::memory::carrying::carry_loads;
+use crate::walk::memory::{Version, class_of, forget, inside, key_of, patched};
+use crate::walk::state::{Dest, Stage, Walk, held_if_wide, in_reg};
+use crate::walk::tables::value_table::{Expr, Key};
+use crate::walk::tables::values::{Values, def};
+use crate::walk::{bytes, lanes};
+use ids::{Class, Label};
+use machine::Width;
+use mid::{Addr, BLOCKS, BinOp, Func, INSTS, Inst, LaneOp, Operand, REGS, Reg, Term};
+use mid_func::build;
+use mid_func::operand::{imm, reg, same, same_start};
+use support::word;
+
+/// A vector has no more words.
+const MAX_WORDS: u32 = 64;
+
+/// How many rows just before `row` load the words just below the one that it loads.
+pub fn words_below(f: &Func, row: u32) -> u32
+    ensures { result ≤ 64 }
+{
+    let mut count = 0;
+    while count < row && count < MAX_WORDS {
+        let at = (row - count) as usize;
+        if at >= f.ninsts || at >= INSTS {
+            return count;
+        }
+        let (Inst::Load { addr, .. }, Inst::Load { w, addr: below, .. }) = (
+            f.insts[at],
+            f.insts[at - 1],
+        ) else {
+            return count;
+        };
+        if w != Width::W64
+            || !same_start(addr, below)
+            || below.disp as i64 + 8 != addr.disp as i64
+        {
+            return count;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Longer blocks are not searched.
+pub const MAX_ROWS: u32 = 1024;
+
+pub fn row_of(w: &Walk, dst: mid::Reg) -> Option<u32>
+    ensures { (r : ℕ) → result ≡ Option.some r → r < INSTS }
+{
+    match w.t.places.load_of(dst) {
+        Some(row) if (row as usize) < INSTS => Some(row),
+        _ => None,
+    }
+}
+
+/// How many words lie in the run of loads around `own`, which has `below` under it, up to about
+/// `MAX_WORDS`.
+fn run_length(f: &Func, own: u32, below: u32) -> u32
+    requires { (own < INSTS) × (below ≤ 64) }
+{
+    let mut above = 0;
+    while above < MAX_WORDS && words_below(f, own + above + 1) > above + below {
+        above += 1;
+    }
+    above + below + 1
+}
+
+/// Whether the word was loaded at another place of a vector than this load has in its own. To share
+/// it would part it from its neighbors. A run of odd length may have lost its first word to an
+/// earlier walk, and then its places count from one more.
+pub fn is_of_other_vector(w: &Walk, dst: mid::Reg, at: Addr) -> bool
+    requires { WalkOk w.now }
+{
+    let key = key_of(w.version.nth, Class::Float, Width::W64, at);
+    let Some(Operand::Reg { reg: found }) = w.t.table.find(&w.analyses.dom, &key, w.block) else {
+        return false;
+    };
+    let v = &w.t.values;
+    let Link::Row { row } = v.writer[found.id as usize] else {
+        return false;
+    };
+    let Inst::Load { .. } = def(w.out, v, reg(found)) else {
+        return false;
+    };
+    match row_of(w, dst) {
+        Some(own) => {
+            let below = words_below(w.f, own);
+            let has_mate = below > 0 || words_below(w.f, own + 1) > 0;
+            let place = words_below(w.out, row) % 4;
+            has_mate && below % 4 != place && (below + run_length(w.f, own, below) % 2) % 4 != place
+        }
+        None => false,
+    }
+}
+
+/// A vector register has no store of one or two bytes.
+fn is_storable(out: &Func, width: Width, word: Reg) -> bool {
+    let is_general = out.classes[word.id as usize % REGS] == Class::Int;
+    is_general || matches!(width, Width::W32 | Width::W64)
+}
+
+/// Looks through a zero extension that the store ignores, and resolves a known value.
+fn stored_part(out: &Func, v: &Values, width: Width, src: Operand) -> Operand
+    requires { Readable_ out.now v.now × Live out.now src }
+    ensures { StoredPart out.now v.now width src result }
+{
+    if let Inst::Zext {
+        from,
+        src: first,
+        ..
+    } = def(out, v, src)
+    {
+        if is_storable(out, width, first) {
+            if word::bits(width) <= word::bits(from) {
+                return reg(first);
+            }
+        }
+    }
+    let k = known::low(width, v.known_of(src));
+    if k.is_exact() {
+        return imm(k.lo);
+    }
+    unmasked(out, v, width, src)
+}
+
+/// Looks through a mask on lanes that keeps all that the store takes.
+pub fn unmasked(out: &Func, v: &Values, width: Width, src: Operand) -> Operand
+    requires { Readable_ out.now v.now × Live out.now src }
+    ensures { StoredPart out.now v.now width src result }
+{
+    if let Inst::Lanes { op, lhs, rhs, .. } = def(out, v, src) {
+        if let LaneOp::Each { op: BinOp::And } = op {
+            let mask = v.known_of(rhs);
+            if mask.is_exact() && word::low(width, mask.lo) == word::low(width, u64::MAX) {
+                return lhs;
+            }
+        }
+    }
+    src
+}
+
+fn swapped_if_byte(w: &mut Walk, width: Width, addr: Addr, at: Addr, src: Operand) -> Operand
+    requires { WalkOk w.old × Live (out_of w.old) src × Good w.old.f.now }
+    ensures { GivenFor w.old w.new width src result }
+{
+    if width == Width::W8 && class_of(w.out, src) == Class::Int {
+        bytes::to_store(w, addr, src)
+    } else {
+        inside::keep_high_half(w, width, at);
+        src
+    }
+}
+
+/// Whether a load from there would give the word already.
+fn is_there(w: &Walk, width: Width, at: Addr, word: Operand) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) word }
+    ensures {
+        result ≡ true
+        → (c : Class) × Finds
+            (dom_of w.now)
+            (table_of w.now)
+            (a_key_load width at c w.now.version.nth)
+            w.now.block
+            (Option.some word)
+    }
+{
+    let key = key_of(w.version.nth, class_of(w.out, word), width, at);
+    match w.t.table.find(&w.analyses.dom, &key, w.block) {
+        Some(value) => same(value, word),
+        None => false,
+    }
+}
+
+/// `below` has the rows after the store, in the function that is read.
+pub fn store(w: &mut Walk, width: Width, addr: Addr, src: Operand, below: &[Inst])
+    requires {
+        WalkOk w.old
+        × AddrLive (out_of w.old) addr
+        × Live (out_of w.old) src
+        × Good w.old.f.now
+        × CanName w.old 1
+    }
+    ensures {
+        WalkOk w.new
+        × Framed w.old w.new
+        × Onward w.old w.new
+        × StoresAnew w.old w.new (StoreHas addr src) (StoreLike width addr src)
+    }
+{
+    let at = folded(w, addr);
+    let given = swapped_if_byte(w, width, addr, at, src);
+    let part = stored_part(w.out, &w.t.values, width, given);
+    let word = as_loaded(w, width, part);
+    if is_there(w, width, at, word) {
+        return;
+    }
+    let whole = cleared::to_store(w, width, part);
+    let held = held_to_store(w, width, whole);
+    let patch = patched::prepared(w, width, at, word, below);
+    build::push(
+        w.out,
+        Inst::Store {
+            w: width,
+            addr: at,
+            src: held,
+        },
+    );
+    let Version { nth, rows, .. } = w.version;
+    forget(w);
+    carry_loads(w, nth, rows, width, at);
+    remember_word(w, width, at, word);
+    patched::note(w, patch);
+}
+
+/// A word of two floats is joined where they are.
+fn held_to_store(w: &mut Walk, width: Width, word: Operand) -> Operand
+    requires { WalkOk w.old × Live (out_of w.old) word }
+    ensures { HeldIn w.old w.new Dest.Fresh word result }
+{
+    if width == Width::W64 && w.stage == Stage::Last && lanes::is_of_lanes(w, word) {
+        return reg(lanes::moved(w, Dest::Fresh, word));
+    }
+    held_if_wide(w, word::size_for(width), word)
+}
+
+/// A loop that fills has four rows, and may have the extension of its word.
+const FILL_ROWS: u32 = 5;
+
+/// Whether the block is a short loop that loads nothing. A row more would hide it from `expand`.
+fn only_fills(f: &Func, b: Label) -> bool {
+    let block = f.blocks[b.id as usize % BLOCKS];
+    let repeats = matches!(block.term, Term::Branch { yes, .. } if yes.id == b.id);
+    let loads = |k: u32| matches!(row_in(f, block.insts, k), Inst::Load { .. });
+    repeats && block.insts.len <= FILL_ROWS && !(0..block.insts.len).any(loads)
+}
+
+/// What a load of the stored word gives. The extension is dead code where no load follows.
+fn as_loaded(w: &mut Walk, width: Width, word: Operand) -> Operand
+    requires { WalkOk w.old × Live (out_of w.old) word }
+    ensures { AsLoaded w.old w.new width word result }
+{
+    if only_fills(w.f, w.block) {
+        return word;
+    }
+    match class_of(w.out, word) {
+        Class::Int => extended_word(w, width, word),
+        Class::Float | Class::Low | Class::High => word,
+    }
+}
+
+pub fn extended_word(w: &mut Walk, width: Width, word: Operand) -> Operand
+    requires { WalkOk w.old × Live (out_of w.old) word }
+    ensures { AsLoaded w.old w.new width word result }
+{
+    if w.t.values.known_of(word).fits(width) {
+        return word;
+    }
+    let src = in_reg(w, Dest::Fresh, word);
+    let k = known::low(width, w.t.values.known_of(reg(src)));
+    w.value(Dest::Fresh, Expr::Zext { from: width, src }, k)
+}
+
+/// Says that a load of this version gives the word, if it fits the width.
+fn remember_word(w: &mut Walk, width: Width, at: Addr, word: Operand)
+    requires { WalkOk w.old × Live (out_of w.old) word × IsIndexed at.index }
+    ensures { WalkOk w.new × Lasted w.old w.new (WordRow w.old width at word) }
+{
+    if !w.t.values.known_of(word).fits(width) {
+        return;
+    }
+    let key = key_of(w.version.nth, class_of(w.out, word), width, at);
+    w.remember(key, word);
+}

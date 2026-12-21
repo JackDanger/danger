@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Twins of the tests on weak memory. Each has a run that goes wrong, so it has no proof.
+mod Broken {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleContracts.Crate {𝓁} use Crate
+from RattleContracts.Main {𝓁} use
+    Executable, IsAdequate, guarantee_for, incorrect, main_call, program_for
+from RattleContractsTests.Memory.Heap.Closing {𝓁} use with_heap
+from RattleContractsTests.Queue.Mir.Ids use join_id
+from RattleContractsTests.Support.Status use as_status
+from RattleContractsTests.Support.Targets use little64
+from RattleContractsTests.Support.Twins use EndsWith, ends_badly, faults, may_end
+from RattleContractsTests.Threads.Sync.Borrowing {𝓁} use borrowing
+from RattleContractsTests.Threads.Sync.BrokenCode use
+    dekker_side, drop_then_read, join_without_waiting, raise_without_fence
+from RattleContractsTests.Threads.Sync.Buffering {𝓁} use buffering, buffering_with
+from RattleContractsTests.Threads.Sync.Claims {𝓁} use joined_by
+from RattleContractsTests.Threads.Sync.Code use do_nothing, small, write_and_look
+from RattleContractsTests.Threads.Sync.Counting {𝓁} use counting
+from RattleContractsTests.Threads.Sync.Helping {𝓁} use helping
+from RattleContractsTests.Threads.Sync.JoinProof {𝓁} use join_crate
+from RattleLanguage.Syntax use
+    Function, Intrinsic, Ty, acquire_release, atomic_load, atomic_store, seq_cst, swap
+from RattleMachine.Machine use Outcome
+from RattleMachineTests.Run use Schedule
+from RattleOwnership.Setting {𝓁} use the_declarations, the_lifetimes, the_machine, the_notes
+from RattleSep.Conclusion use Guarantee, Guarantees
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Crate {𝓁} use Items
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+-- Some functions take the place of the crate's own.
+abbrev replacing : Items Function → Crate → Crate
+replacing functions c = record c { functions = functions ++ c.functions }
+
+abbrev linked : (test join_library : Crate) → Executable
+linked test join_library = with_heap (joined_by little64 test join_library)
+
+abbrev pub IsUnsafe : Executable → Type (𝓁 + 1)
+IsUnsafe e = (g : Guarantee {𝓁}) → ¬ (Guarantees (program_for e) (main_call e) g)
+
+pub not_waiting_races :
+    IsUnsafe (linked borrowing (replacing [ (join_id, join_without_waiting) ] join_crate))
+not_waiting_races = faults _ _ [ (0, 0), (1, 0) ] refl
+
+-- The parent spawns, stores and loads. The child stores, loads the older value and finishes.
+abbrev overtaking : Schedule
+overtaking = [ (0, 0), (0, 0), (0, 0), (1, 0), (1, 1), (1, 0) ]
+
+abbrev unfenced : Crate
+unfenced = replacing [ (603, raise_without_fence) ] buffering
+
+pub both_read_zero : ¬ (IsAdequate (linked unfenced join_crate))
+both_read_zero =
+    incorrect _
+      let e = linked unfenced join_crate in
+        ends_badly (program_for e) (main_call e) (guarantee_for e) (Outcome.returned (as_status 0))
+          []
+          (may_end (program_for e) (main_call e) {how = Outcome.returned (as_status 0)}
+            {events = []} overtaking refl)
+          λ is_one. let clash : 1 ≡ 0 = ap RattleOwnership.Values.number_of is_one.lower in omega
+
+abbrev ordering : (write look : Intrinsic) (old : Ty) → Executable
+ordering write look old = linked (buffering_with (write_and_look write look old)) join_crate
+
+reads_zero_twice : (write look : Intrinsic) (old : Ty)
+    → let e = ordering write look old in
+      EndsWith (program_for e) (main_call e) overtaking (Outcome.returned (as_status 0)) []
+      → ¬ (IsAdequate e)
+reads_zero_twice write look old run =
+    let e = ordering write look old in
+    incorrect e (
+      ends_badly (program_for e) (main_call e) (guarantee_for e) (Outcome.returned (as_status 0)) []
+        (may_end (program_for e) (main_call e) overtaking run)
+        λ is_one. let clash : 1 ≡ 0 = ap RattleOwnership.Values.number_of is_one.lower in omega)
+
+-- Both the write and the load have to be `SeqCst`.
+pub release_store_is_missed : ¬ (
+    IsAdequate (ordering (atomic_store acquire_release small) (atomic_load seq_cst small) Ty.unit))
+release_store_is_missed =
+    reads_zero_twice (atomic_store acquire_release small) (atomic_load seq_cst small) Ty.unit refl
+
+pub release_swap_is_missed :
+    ¬ (IsAdequate (ordering (swap acquire_release small) (atomic_load seq_cst small) small))
+release_swap_is_missed =
+    reads_zero_twice (swap acquire_release small) (atomic_load seq_cst small) small refl
+
+pub acquire_load_misses : ¬ (
+    IsAdequate (ordering (atomic_store seq_cst small) (atomic_load acquire_release small) Ty.unit))
+acquire_load_misses =
+    reads_zero_twice (atomic_store seq_cst small) (atomic_load acquire_release small) Ty.unit refl
+
+pub unfenced_lock_races :
+    IsUnsafe
+      (linked (replacing [ (601, dekker_side 0 1), (602, dekker_side 1 0) ] unfenced) join_crate)
+unfenced_lock_races = faults _ _ {events = []} overtaking refl
+
+-- The child decrements, the parent decrements and frees, and then the child goes on.
+abbrev freeing_first : Schedule
+freeing_first = [ (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (0, 0), (0, 0), (0, 0), (1, 0) ]
+
+pub late_read_races : IsUnsafe (linked (replacing [ (605, drop_then_read) ] counting) join_crate)
+late_read_races = faults _ _ {events = []} freeing_first refl
+
+-- ---- Controls. Each test can return, and each twin's code runs when the threads don't meet.
+
+abbrev Gives : Executable → Schedule → ℕ → Type 0
+Gives e schedule n =
+    EndsWith (program_for e) (main_call e) schedule (Outcome.returned (as_status n)) []
+
+borrowing_returns : Gives (linked borrowing join_crate) [ (0, 0), (1, 0) ] 1
+borrowing_returns = refl
+
+buffering_returns : Gives (linked buffering join_crate) [ (0, 0), (1, 0), (1, 0), (1, 0) ] 1
+buffering_returns = refl
+
+counting_returns : Gives (linked counting join_crate) freeing_first 1
+counting_returns = refl
+
+helping_returns :
+    Gives (linked helping join_crate) [ (0, 0), (0, 0), (1, 0), (1, 0), (1, 0), (1, 0) ] 1
+helping_returns = refl
+
+child_never_runs :
+    Gives (linked borrowing (replacing [ (join_id, join_without_waiting) ] join_crate)) [] 0
+child_never_runs = refl
+
+rival_is_seen :
+    Gives
+      (linked (replacing [ (601, dekker_side 0 1), (602, dekker_side 1 0) ] unfenced) join_crate)
+      [ (0, 0), (1, 0), (1, 0), (1, 0) ]
+      1
+rival_is_seen = refl
+
+nobody_frees :
+    Gives
+      (linked (replacing [ (605, drop_then_read), (601, do_nothing) ] counting) join_crate)
+      [ (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (1, 0) ]
+      1
+nobody_frees = refl

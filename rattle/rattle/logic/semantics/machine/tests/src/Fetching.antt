@@ -1,0 +1,100 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Atomic updates: which are loops, and those that are always one step.
+
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Local, Rvalue, Statement, acquire_release, add, atomic_load, bit_or,
+    bit_xor, constant, copy, fetch, intrinsic, load, raw_pointer, return, skip, sub, unit, wrapping,
+    ◌⨾◌
+from RattleLanguage.Target use Target, x86_64
+from RattleMachine.Machine use returned
+from RattleMachineTests.Build use at, long, number, word, ◌≔◌
+from RattleMachineTests.Threads use Scheduled, scheduled, two_threads
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Path use refl
+
+-- `main` fetches with 1 and returns what it found. The child adds 2.
+abbrev contended : Target → BinaryOp → Program
+contended target op =
+    let plain =
+      two_threads
+        (λ x _ _ a _ _.
+          a ≔ intrinsic (fetch op acquire_release long) [ copy x, constant long 1 ]
+          ⨾ return (copy a)
+          ⨾ skip)
+        λ x _ _ a _ _.
+          a ≔ intrinsic (fetch (add wrapping) acquire_release long) [ copy x, constant long 2 ]
+          ⨾ return (constant unit 0)
+          ⨾ skip in
+    record plain { declarations = record plain.declarations { target = target } }
+
+-- In each of these the child goes right after `main`'s first access.
+a_failed_try_is_repeated : Scheduled (contended x86_64 bit_or) (returned (number 2)) []
+a_failed_try_is_repeated =
+    scheduled {outcome = returned (number 2)} {trace = []} [ (0, 0), (0, 0), (1, 0) ] refl
+
+one_instruction_is_already_done :
+    Scheduled
+      (contended (record x86_64 { has_fetch = λ _ _. true }) bit_or)
+      (returned (number 0))
+      []
+one_instruction_is_already_done =
+    scheduled {outcome = returned (number 0)} {trace = []} [ (0, 0), (0, 0), (1, 0) ] refl
+
+so_is_a_subtraction_on_any_target :
+    Scheduled (contended x86_64 (sub wrapping)) (returned (number 0)) []
+so_is_a_subtraction_on_any_target =
+    scheduled {outcome = returned (number 0)} {trace = []} [ (0, 0), (0, 0), (1, 0) ] refl
+
+-- The same, but `main` does this and then returns the word.
+abbrev left_by : ((x a nothing : Local) → Statement) → Program
+left_by change =
+    two_threads
+      (λ x _ _ a _ nothing.
+        change x a nothing
+        ⨾ a ≔ intrinsic (atomic_load acquire_release long) [ copy x ]
+        ⨾ return (copy a)
+        ⨾ skip)
+      λ x _ _ a _ _.
+        a ≔ intrinsic (fetch (add wrapping) acquire_release long) [ copy x, constant long 2 ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+-- An xor with 2 leaves 0 if it comes after the child's addition, and 4 if it comes before.
+the_second_try_writes :
+    Scheduled
+      (left_by
+        λ x a _. a ≔ intrinsic (fetch bit_xor acquire_release long) [ copy x, constant long 2 ])
+      (returned (number 0))
+      []
+the_second_try_writes =
+    scheduled {outcome = returned (number 0)} {trace = []} [ (0, 0), (0, 0), (1, 0) ] refl
+
+-- `x` holds `y`'s address with no provenance. The child stores `y` between the load and the try.
+abbrev same_address : (use_result : Bool) → Program
+same_address use_result =
+    two_threads
+      (λ x y _ a _ nothing.
+        a ≔ intrinsic Intrinsic.addr [ copy y ]
+        ⨾ nothing ≔ intrinsic (Intrinsic.atomic_store acquire_release long) [ copy x, copy a ]
+        ⨾ 0 ≔ intrinsic (fetch bit_or acquire_release raw_pointer) [ copy x, word 0 ]
+        ⨾ 0 ≔ cond use_result (Rvalue.operand (copy 0))
+            (intrinsic (atomic_load acquire_release raw_pointer) [ copy x ])
+        ⨾ a ≔ load (at 0 long)
+        ⨾ return (copy a)
+        ⨾ skip)
+      λ x y _ _ _ nothing.
+        nothing ≔ intrinsic (Intrinsic.atomic_store acquire_release raw_pointer) [ copy x, copy y ]
+        ⨾ return (constant unit 0)
+        ⨾ skip
+
+the_result_has_the_provenance_found : Scheduled (same_address true) (returned (number 0)) []
+the_result_has_the_provenance_found =
+    scheduled {outcome = returned (number 0)} {trace = []} [ (0, 0), (0, 0), (0, 0), (1, 0) ] refl
+
+and_so_do_the_bytes_written : Scheduled (same_address false) (returned (number 0)) []
+and_so_do_the_bytes_written =
+    scheduled {outcome = returned (number 0)} {trace = []} [ (0, 0), (0, 0), (0, 0), (1, 0) ] refl

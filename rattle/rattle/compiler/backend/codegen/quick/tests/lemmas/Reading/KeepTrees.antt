@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `keep`'s tree comes to.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.flat_tests.specs.Lemmas.Reading.Plain use stores
+from Rattle.flat_tests.specs.Samples use keep
+from Rattle.o3_refinement_tests.specs.Lemmas.SubtractLowered use plain
+from Rattle.o3_refinement_tests.specs.Lemmas.Trees use finishes, returns_value
+from Rattle.o3_rules.specs.Lemmas.Function.Functions use whole_body
+from RattleDenotation.Context use has_type, performs
+from RattleDenotation.Denotation use
+    Flow, and_then, finish_with, or_fault, returned_value, returning, run_action, run_body, write
+from RattleDenotation.Expressions use
+    Locals, begin_storage, end_storage, evaluate, store_action, update
+from RattleDenotation.Operations use Call, Op, on_memory
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, digits, read_digits
+use RattleLanguage.MemoryOp
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use
+    Body, Place, Ty, assign, copy, deref, load, local_types, return, skip, store, u64, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use
+    Pointer, Value, fits, from_bits, int, no_provenance, ptr, to_bits, unit
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use fault, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub place : Place
+place = deref (copy 1) (Ty.int u64)
+
+abbrev pub giving : Body
+giving = return (copy 2) ⨾ skip
+
+abbrev pub loading : Body
+loading = assign 2 (load place) ⨾ giving
+
+abbrev pub image : ℤ → Bytes
+image a = digits (to_bits u64 a) no_provenance
+
+abbrev pub decode : Bytes → Option Value
+decode bytes = bind (read_digits 8 bytes) λ bits. some (int u64 (from_bits u64 bits))
+
+mod _ (declarations : Declarations) (a : ℤ) where
+  abbrev pub outer : Locals
+  outer = get_elem? [ int u64 a ]
+
+  abbrev pub run : Body → Locals → Tree (Op ⊕ Call) Flow
+  run = run_body (plain declarations) (local_types keep)
+
+  abbrev pub finally : Flow → Computation
+  finally flow = and_then (run skip) flow >>= λ last.
+      or_fault (returned_value (plain declarations) (Ty.int u64) last)
+
+  abbrev pub ending : Value → Flow → Tree (Op ⊕ Call) Flow
+  ending pointer flow =
+      run_action (end_storage (plain declarations) (Ty.int u64) pointer) >>= λ _. pure flow
+
+  abbrev pub scope : Value → Tree (Op ⊕ Call) Flow
+  scope pointer =
+      or_fault (write (plain declarations) (local_types keep) outer 1 pointer) >>= λ inner.
+      run (store place (copy 0) ⨾ loading) inner >>= ending pointer
+
+  abbrev pub allocated : Pointer → Computation
+  allocated pointer = scope (ptr pointer) >>= finally
+
+  pub allocates :
+      declarations.target ≡ x86_64
+      → whole_body (plain declarations) keep outer
+        ≡ node (op (inl (on_memory (MemoryOp.allocate_stack 8 8))) allocated)
+  allocates is_for_x86 =
+      let o = on_memory (MemoryOp.allocate_stack 8 8) in
+      let acts : begin_storage (plain declarations) (Ty.int u64)
+          ≡ performs o λ pointer. some (ptr pointer) =
+        rw is_for_x86 in
+      let next = λ (pointer : Value). scope pointer >>= finally in
+      bind_assoc _ _ _
+      ∙ bind_assoc _ scope finally
+      ∙ ap (λ it. run_action it >>= next) acts
+      ∙ node-bind _ next
+      ∙ λ i. node (op (inl o) λ pointer. pure-bind (ptr pointer) next i)
+
+  mod _ (pointer : Pointer) where
+    abbrev pub inner : Locals
+    inner = update outer 1 (ptr pointer)
+
+    abbrev pub after : Flow → Computation
+    after flow = ending (ptr pointer) flow >>= finally
+
+    abbrev pub stored_then : Computation
+    stored_then = run loading inner >>= after
+
+    abbrev pub assigned : Value → Computation
+    assigned value = finish_with (plain declarations) (local_types keep) inner 2 value >>= λ flow.
+        and_then (run giving) flow >>= after
+
+    abbrev pub decoded : Bytes → Computation
+    decoded bytes = or_fault (decode bytes) >>= assigned
+
+    pub stores_first :
+        declarations.target ≡ x86_64
+        → fits u64 a ≡ true
+        → (0 < pointer.address) × (pointer.address < 2 ^ 64)
+        → allocated pointer
+          ≡ node (op (inl (on_memory (MemoryOp.store pointer 8 8 (image a)))) λ _. stored_then)
+    stores_first is_for_x86 small is_word =
+        let context = plain declarations in
+        let o = on_memory (MemoryOp.store pointer 8 8 (image a)) in
+        let is_typed : has_type context (ptr pointer) Ty.non_null ≡ true =
+          rw is_for_x86 (grind_qf only is_word) in
+        let acts : store_action context inner place (copy 0) 0 ≡ performs o λ _. some unit =
+          rw (is_for_x86, small) in
+        let body = λ (locals : Locals).
+          run (store place (copy 0) ⨾ loading) locals >>= ending (ptr pointer) in
+        ap (λ test. or_fault (only_if test inner) >>= body >>= finally) is_typed
+        ∙ ap (λ t. t >>= finally) (pure-bind inner body)
+        ∙ bind_assoc _ (ending (ptr pointer)) finally
+        ∙ bind_assoc _ (and_then (run loading)) after
+        ∙ stores context (local_types keep) inner place (copy 0) o
+            (λ flow. and_then (run loading) flow >>= after) refl acts
+
+    pub loads :
+        declarations.target ≡ x86_64
+        → stored_then ≡ node (op (inl (on_memory (MemoryOp.load pointer 8 8))) decoded)
+    loads is_for_x86 =
+        let context = plain declarations in
+        let acts : evaluate context inner (load place)
+            ≡ performs (on_memory (MemoryOp.load pointer 8 8)) decode =
+          rw is_for_x86 in
+        bind_assoc _ (and_then (run giving)) after
+        ∙ bind_assoc _ (finish_with context (local_types keep) inner 2) _
+        ∙ ap (λ it. run_action it >>= assigned) acts
+        ∙ node-bind _ assigned
+
+    mod _ (bytes : Bytes) where
+      pub faults_unless_number : read_digits 8 bytes ≡ none → decoded bytes ≡ node fault
+      faults_unless_number missing =
+          ap
+            (λ found.
+              or_fault (bind found λ bits. some (int u64 (from_bits u64 bits))) >>= assigned)
+            missing
+          ∙ fault-bind assigned
+
+      mod _ (bits : ℕ) (reads : read_digits 8 bytes ≡ some bits) where
+        assigns : decoded bytes ≡ assigned (int u64 (from_bits u64 bits))
+        assigns =
+            ap
+              (λ found.
+                or_fault (bind found λ own. some (int u64 (from_bits u64 own))) >>= assigned)
+              reads
+            ∙ pure-bind _ assigned
+
+        pub faults_unless_fits : fits u64 (from_bits u64 bits) ≡ false → decoded bytes ≡ node fault
+        faults_unless_fits is_not = assigns ∙ rw is_not (fault-bind _)
+
+        pub frees :
+            fits u64 (from_bits u64 bits) ≡ true
+            → decoded bytes
+              ≡ node (
+                  op
+                    (inl (on_memory (MemoryOp.free_stack pointer 8)))
+                    λ _. pure (int u64 (from_bits u64 bits)))
+        frees fitting =
+            let context = plain declarations in
+            let value = int u64 (from_bits u64 bits) in
+            let is_typed : has_type context value (Ty.int u64) ≡ true = rw fitting in
+            let then = λ (flow : Flow). and_then (run giving) flow >>= after in
+            let last = λ (_ : Value). pure (returning value) >>= finally in
+            assigns
+            ∙ ap (λ t. t >>= then)
+                (finishes context (local_types keep) inner 2 (Ty.int u64) value refl is_typed)
+            ∙ pure-bind _ then
+            ∙ returns_value context (local_types keep) (update inner 2 value) after skip (copy 2)
+                value refl
+            ∙ bind_assoc _ _ finally
+            ∙ node-bind _ last
+            ∙ ap (λ t. node (op (inl (on_memory (MemoryOp.free_stack pointer 8))) λ _. t))
+                (pure-bind unit last
+                  ∙ pure-bind (returning value) finally
+                  ∙ pure-bind (returning value) _
+                  ∙ ap (λ test. or_fault (only_if test value)) is_typed)

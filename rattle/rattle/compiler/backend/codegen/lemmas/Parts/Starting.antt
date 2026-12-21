@@ -1,0 +1,530 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The copies that a link defines, and the thunk that starts them.
+
+from Prim use grind_qf
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Assembler use Fragment, Meets
+from Rattle.codegen.specs.Internal.Copies use
+    AlwaysEvaluate, AreListed, CallsLast, Drops, Fitting, HasCopy, IsUsable, is_thunk
+from Rattle.codegen.specs.Internal.Definitions use HasEach
+from Rattle.codegen.specs.Internal.Index use Every, has_id
+from Rattle.codegen.specs.Internal.Parts use CopyPart, Startup
+from Rattle.codegen.specs.Internal.Sides use has_tables
+from Rattle.codegen.specs.Lemmas.Lists use in_back, in_either, in_front, not_some, same_value
+from Rattle.codegen.specs.Types.CompareSides use Sides
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Meaning use generic_arg_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    symbol-Runtime as Runtimes, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.recipes.specs.Slots use as_known, is_plain
+from Rattle.runtime.specs.Routines use Hole
+from Rattle.table_linking.specs.Codes use a_descriptor, a_recipe, a_static, a_thunk
+use Rattle.table_linking.specs.Objects as Tables
+from Rattle.table_linking.specs.Objects use HoldsRecipe, IsKnown
+from Rattle.tables.specs.Object use DefinesRuntime
+from Rattle.x64_linking.specs.Fills use HoldsFills
+from Rattle.x64_linking.specs.Objects use
+    Choices, Defines, DefinesCode, DefinesRoutine, HoldsCode, HoldsFunction, HoldsStartup
+from Rattle.x64_linking.specs.Statics use HoldsStatics
+from Rattle.x64_refinement.specs.Internal.Startup use AlwaysFills, IsLikeMain, StartupCode
+from RattleDenotation.Program use Program
+from RattleInstances.Program use Instances
+from RattleLanguage.Options use is_some, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, compare_numbers, lookup
+from RattleLanguage.Value use Callee
+from RattleLists.Ends use is_empty
+from RattleLists.Members use gathers
+from RattleTables.Prepared use part_at
+from RattleTables.Requests use Needs
+from RattleTables.Table use IsIn, Item, gather, startup_item
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+compare_callees : Discrete Callee
+compare_callees = hlevel compare_numbers
+
+abbrev if_so : {A : Type 0} → Dec A → (id : ℕ) → List ℕ
+if_so (yes _) id = [ id ]
+if_so (no _) _ = []
+
+is_so : {A : Type 0} {id other : ℕ} (test : Dec A) → IsIn other (if_so test id) → A × (id ≡ other)
+is_so (yes it) (inl same) = (it, cc only same)
+is_so (yes _) (inr never) = absurd never
+is_so (no _) never = absurd never
+
+since_so : {A : Type 0} (id : ℕ) (test : Dec A) → A → IsIn id (if_so test id)
+since_so _ (yes _) _ = inl refl
+since_so _ (no never) it = absurd (never it)
+
+membership : (id : ℕ) (ids : List ℕ) → IsIn id ids ⊎ ¬ (IsIn id ids)
+membership _ [] = inr λ never. never
+membership id (first ∷ rest) = elim (compare_numbers id first) [
+  | yes same ↦ inl (inl (cc only same))
+  | no differs ↦ elim (membership id rest) [
+    | inl later ↦ inl (inr later)
+    | inr nowhere ↦
+        inr λ listed. elim listed [ inl same ↦ differs (cc only same) | inr later ↦ nowhere later ]
+  ]
+]
+
+known_differ : (xs ys : List ℕ) → map Mir.known xs ≡ map Mir.known ys → xs ≡ ys
+known_differ [] [] _ = refl
+known_differ [] (_ ∷ _) never = absurd (cc only never)
+known_differ (_ ∷ _) [] never = absurd (cc only never)
+known_differ (x ∷ xs) (y ∷ ys) same =
+    let first : x ≡ y = cc only same in rw (first, known_differ xs ys (cc only same))
+
+pub are_known : (terms : List ℕ) → map generic_arg_of (as_known terms) ≡ map Mir.known terms
+are_known [] = refl
+are_known (_ ∷ rest) = rw (are_known rest)
+
+-- What else the link found of a copy's recipe.
+pub record IsCheckedCopy (Fits : Fitting) (listed : List (Named Function)) {program : Program}
+    {whole : List Definition} {copies : Instances} {id : ℕ} (it : CopyPart program whole copies id)
+    : Type 0 where
+  pub copy : Named Function
+  pub is_listed : IsIn copy listed
+  pub is_this : copy.id ≡ it.copy
+  pub fits : Fits copy id it.written
+  pub values : AlwaysEvaluate it.generics
+
+mod _ (program : Program) (is_x86 : program.declarations.target ≡ x86_64) {Fits : Fitting}
+    {copies : List (Named Function)} {ids : List ℕ} {whole : List Definition}
+    (has : HasEach (HasCopy Fits copies) ids whole) (more : Instances)
+    (are_more : AreListed copies more) where
+  abbrev copy_with :
+      (id : ℕ) → IsIn id ids ⊎ ¬ (IsIn id ids) → Option (HasCopy Fits copies id whole × IsIn id ids)
+  copy_with id (inl listed) = some (has.each id listed, listed)
+  copy_with _ (inr _) = none
+
+  abbrev copy_at : (id : ℕ) → Option (HasCopy Fits copies id whole × IsIn id ids)
+  copy_at id = copy_with id (membership id ids)
+
+  abbrev if_for : {id : ℕ} → Callee → HasCopy Fits copies id whole → Option (List Concrete) → List ℕ
+  if_for callee it (some values) =
+      if_so
+        (compare_callees (record { id = it.defines.is_recipe.callee; generic_args = values })
+          callee)
+        it.copy.id
+  if_for _ _ none = []
+
+  abbrev arguments_in : {id : ℕ} → HasCopy Fits copies id whole → Option (List Concrete)
+  arguments_in it =
+      traverse (lookup it.defines.is_recipe.values.environment) it.defines.is_recipe.is_recipe.terms
+
+  abbrev declared_by :
+      {id : ℕ} → Callee → Option (HasCopy Fits copies id whole × IsIn id ids) → List ℕ
+  declared_by callee (some it) = if_for callee it.0 (arguments_in it.0)
+  declared_by _ none = []
+
+  abbrev instances : Instances
+  instances callee = gather (λ id. declared_by callee (copy_at id)) ids ++ more callee
+
+  abbrev IsListed : Callee → ℕ → Type 0
+  IsListed callee id =
+      (it : Named Function) × IsIn it copies × (it.id ≡ id) × CallsLast (function_of it.item) callee
+
+  is_for :
+      {own id : ℕ} {callee : Callee} (it : HasCopy Fits copies own whole)
+      (found : Option (List Concrete))
+      → arguments_in it ≡ found
+      → IsIn id (if_for callee it found)
+      → IsListed callee id
+  is_for _ none _ never = absurd never
+  is_for it (some _) are_these listed =
+      let (same, has_id) = is_so _ listed in
+      let recipe = it.defines.is_recipe in
+      (it.copy, it.is_listed, has_id,
+        subst (CallsLast (function_of it.copy.item)) same (record {
+          terms = recipe.is_recipe.terms;
+          is_last =
+              rw (recipe.is_recipe.are_known, are_known recipe.is_recipe.terms) at recipe.is_last;
+          values = recipe.values;
+          has_arguments = are_these;
+        }))
+
+  is_listed :
+      {own id : ℕ} {callee : Callee} (found : Option (HasCopy Fits copies own whole × IsIn own ids))
+      → IsIn id (declared_by callee found)
+      → IsListed callee id
+  is_listed (some it) listed = is_for it.0 _ refl listed
+  is_listed none never = absurd never
+
+  are_listed : (callee : Callee) (id : ℕ) (some_ids : List ℕ)
+      → IsIn id (gather (λ own. declared_by callee (copy_at own)) some_ids)
+      → IsListed callee id
+  are_listed _ _ [] never = absurd never
+  are_listed callee id (first ∷ rest) listed =
+      elim (in_either id (declared_by callee (copy_at first)) _ listed) [
+        | inl here ↦ is_listed (copy_at first) here
+        | inr later ↦ are_listed callee id rest later
+      ]
+
+  record PartAt (id : ℕ) : Type 0 where
+    pub part : Option (CopyPart program whole instances id)
+    pub is_there : IsIn id ids → is_some part ≡ true
+    pub is_from :
+        (it : CopyPart program whole instances id) → part ≡ some it → IsCheckedCopy Fits copies it
+
+  part_with :
+      (id : ℕ) (test : IsIn id ids ⊎ ¬ (IsIn id ids)) → copy_at id ≡ copy_with id test → PartAt id
+  part_with _ (inr nowhere) _ = record {
+    part = none;
+    is_there = λ listed. absurd (nowhere listed);
+    is_from = λ _ never. absurd (not_some never);
+  }
+  part_with id (inl listed) found =
+      let it = has.each id listed in
+      let recipe = it.defines.is_recipe in
+      let part : CopyPart program whole instances id = record {
+        generics = (function_of it.copy.item).generics;
+        callee = recipe.callee;
+        terms = recipe.is_recipe.terms;
+        copy = it.copy.id;
+        written = it.defines.written;
+        writes = recipe.is_recipe.writes program.declarations id is_x86;
+        is_defined = it.defines.is_defined;
+        is_declared = λ environment values is_environment are_values.
+            let callee : Callee = record { id = recipe.callee; generic_args = values } in
+            let same =
+              same_value
+                (sym (recipe.values.are_these program.declarations is_x86) ∙ is_environment) in
+            let are_these : arguments_in it ≡ some values = rw same are_values in
+            in_front it.copy.id _ (more callee) (
+              gathers (λ own. declared_by callee (copy_at own)) it.copy.id ids id listed
+                (subst (IsIn it.copy.id)
+                  (sym (ap (declared_by callee) found ∙ ap (if_for callee it) are_these))
+                  (since_so it.copy.id (compare_callees callee callee) refl)));
+      } in
+      record {
+        part = some part;
+        is_there = λ _. refl;
+        is_from = λ _ same.
+            subst (λ (own : CopyPart program whole instances id). IsCheckedCopy Fits copies own)
+              (same_value same)
+              (record {
+                copy = it.copy;
+                is_listed = it.is_listed;
+                is_this = refl;
+                fits = it.defines.fits;
+                values = recipe.values;
+              });
+      }
+
+  pub startup_of :
+      (it : Startup program whole) × (it.ids ≡ ids)
+      × AreListed copies it.copies
+      × ((id : ℕ) (part : CopyPart program whole it.copies id)
+          → it.part_at id ≡ some part
+          → IsCheckedCopy Fits copies part)
+      × ((callee : Callee) (id : ℕ) → IsIn id (more callee) → IsIn id (it.copies callee))
+  startup_of =
+      let found = λ (id : ℕ). part_with id (membership id ids) refl in
+      (record {
+        copies = instances;
+        ids = ids;
+        part_at = λ id. (found id).part;
+        has_each = λ id. (found id).is_there;
+      },
+        refl,
+        λ callee id listed. elim (in_either id _ (more callee) listed) [
+          | inl declared ↦ are_listed callee id ids declared
+          | inr other ↦ are_more callee id other
+        ],
+        λ id. (found id).is_from, λ callee id. in_back id _ (more callee))
+
+-- ## Copies that functions use
+
+same_callee : (declarations : Declarations) (f : Mir.Function) (a b : Callee)
+    → declarations.target ≡ x86_64
+    → CallsLast f a
+    → CallsLast f b
+    → a ≡ b
+same_callee declarations _ a b is_x86 first second =
+    let names = same_value (sym first.is_last ∙ second.is_last) in
+    let id : a.id ≡ b.id = cc only names in
+    let known : map Mir.known first.terms ≡ map Mir.known second.terms = cc only names in
+    let environment = same_value (
+      sym (first.values.are_these declarations is_x86)
+      ∙ second.values.are_these declarations is_x86) in
+    let arguments = same_value (
+      sym (rw (environment, known_differ _ _ known) at first.has_arguments)
+      ∙ second.has_arguments) in
+    λ i. record { id = id i; generic_args = arguments i }
+
+mod _ (declarations : Declarations) (is_x86 : declarations.target ≡ x86_64) {sides : Sides}
+    {copies : List (Named Function)} where
+  abbrev callee_of : {it : Named Function} → IsUsable sides copies it → Callee
+  callee_of it = record { id = it.callee; generic_args = it.describes.arguments }
+
+  abbrev later : {first : Named Function} {rest : List (Named Function)}
+      → Every (IsUsable sides copies) (first ∷ rest)
+      → Every (IsUsable sides copies) rest
+  later all = record { each = λ it listed. all.each it (inr listed) }
+
+  pub offered : (used : List (Named Function)) → Every (IsUsable sides copies) used → Instances
+  offered [] _ _ = []
+  offered (first ∷ rest) all callee =
+      if_so (compare_callees (callee_of (all.each first (inl refl))) callee) first.id
+      ++ offered rest (later all) callee
+
+  pub offered_are_listed : (used : List (Named Function)) (all : Every (IsUsable sides copies) used)
+      → AreListed copies (offered used all)
+  unfolding offered
+  offered_are_listed [] _ _ _ never = absurd never
+  offered_are_listed (first ∷ rest) all callee id listed =
+      elim (in_either id _ (offered rest (later all) callee) listed) [
+        | inl here ↦
+            let it = all.each first (inl refl) in
+            let (same, has_id) = is_so _ here in
+            (it.is_listed.own, it.is_listed.is_listed, it.is_listed.is_same.0 ∙ has_id,
+              rw (it.is_listed.is_same.1, ← same) it.describes.calls)
+        | inr further ↦ offered_are_listed rest (later all) callee id further
+      ]
+
+  pub is_offered :
+      (used : List (Named Function)) (all : Every (IsUsable sides copies) used)
+      (it : Named Function) (callee : Callee)
+      → IsIn it used
+      → CallsLast (function_of it.item) callee
+      → IsIn it.id (offered used all callee)
+  unfolding offered
+  is_offered [] _ _ _ never _ = absurd never
+  is_offered (first ∷ rest) all _ callee (inl here) calls =
+      let own = all.each first (inl refl) in
+      rw here (
+        in_front first.id _ (offered rest (later all) callee) (
+          since_so first.id (compare_callees (callee_of own) callee)
+            (same_callee declarations _ _ callee is_x86 own.describes.calls (rw here at calls))))
+  is_offered (_ ∷ rest) all it callee (inr further) calls =
+      in_back it.id _ _ (is_offered rest (later all) it callee further calls)
+
+-- ## Giving `main` that thunk
+
+mod _ {program : Program} {choices : Choices} {compiled whole : List Definition}
+    (code : HoldsCode program choices compiled) (main : ℕ) (drops : Drops main compiled whole)
+    (f : Mir.Function) (is_main : program.functions main ≡ some f)
+    (is_like : IsLikeMain program.declarations f) (thunk : DefinesCode whole (Symbols.Thunk main))
+    (meets : Meets thunk.code (StartupCode main choices.tables.startup))
+    (fills : (id : ℕ)
+      → IsIn id choices.tables.startup
+      → (needs : Needs) × (choices.tables.needs (startup_item id) ≡ some needs)
+        × AlwaysFills program.declarations needs) where
+  abbrev has_thunk : ℕ → Bool
+  has_thunk id = cond (eqb id main) true (choices.tables.has_thunk id)
+
+  abbrev more : Choices
+  more = record choices { tables = record choices.tables { has_thunk = has_thunk } }
+
+  still_has : (id : ℕ) → choices.tables.has_thunk id ≡ true → has_thunk id ≡ true
+  still_has _ had = grind_qf only had
+
+  had_or_is_main : (id : ℕ) (is_main : Bool)
+      → eqb id main ≡ is_main
+      → cond is_main true (choices.tables.has_thunk id) ≡ true
+      → ((choices.tables.has_thunk id ≡ true) × (eqb id main ≡ false)) ⊎ (id ≡ main)
+  had_or_is_main _ false differs had = inl (had, differs)
+  had_or_is_main _ true same _ = inr (grind_qf only same)
+
+  abbrev moved : {symbol : Symbol} {contents : Contents}
+      → is_thunk main symbol ≡ false
+      → Defines compiled symbol contents
+      → Defines whole symbol contents
+  moved is_kept it = record {
+    it = it.it;
+    is_listed = drops.keeps it.it (ap (is_thunk main) it.has_symbol ∙ is_kept) it.is_listed;
+    has_symbol = it.has_symbol;
+    has_contents = it.has_contents;
+  }
+
+  still_routine : (name : Runtimes) (fragment : Fragment)
+      → DefinesRoutine compiled name fragment
+      → DefinesRoutine whole name fragment
+  still_routine _ _ (routine, is_defined, meets) = (routine, moved refl is_defined, meets)
+
+  still_known : (it : _) → IsKnown choices.tables it → IsKnown more.tables it
+  still_known (a_thunk id) had = still_has id had
+  still_known (a_recipe _) had = had
+  still_known (a_descriptor _) had = had
+  still_known (a_static _) had = had
+
+  still_recipe : {item : Item}
+      → HoldsRecipe program choices.tables compiled item
+      → HoldsRecipe program more.tables whole item
+  still_recipe it = record {
+    recipe = it.recipe;
+    code = it.code;
+    targets = it.targets;
+    is_defined = moved refl it.is_defined;
+    encodes = it.encodes;
+    is_closed = λ target listed. still_known target (it.is_closed target listed);
+    is_right = it.is_right;
+    has_globals = λ has.
+        let own = it.has_globals has in
+        record {
+          is_code = own.is_code;
+          needs = own.needs;
+          has_needs = own.has_needs;
+          is_plain = own.is_plain;
+          has_slots = own.has_slots;
+          is_defined = moved refl own.is_defined;
+        };
+  }
+
+  still_function :
+      (id : ℕ) → HoldsFunction program choices compiled id → HoldsFunction program more whole id
+  still_function id it =
+      let if_main : id ≡ main → IsLikeMain program.declarations it.plan.f = λ same.
+        subst (IsLikeMain program.declarations)
+          (same_value (sym is_main ∙ ap program.functions (sym same) ∙ it.is_planned.has_function))
+          is_like in
+      record {
+        plan = it.plan;
+        is_planned = it.is_planned;
+        has_needs = it.has_needs;
+        is_outermost = it.is_outermost;
+        has_scopes = it.has_scopes;
+        body = record {
+          code = it.body.code;
+          is_defined = moved refl it.body.is_defined;
+          has_bytes = it.body.has_bytes;
+        };
+        runs = elim it.runs [
+          | inl meets ↦ inl meets
+          | inr (has_shapes, linked) ↦
+              inr
+                (λ has. elim (had_or_is_main id _ refl has) [
+                  | inl had ↦ has_shapes had.0
+                  | inr same ↦ inr (if_main same)
+                ],
+                  record { runs = linked.runs })
+        ];
+        has_tables = it.has_tables;
+        thunk = λ has. elim (had_or_is_main id _ refl has) [
+          | inl (had, differs) ↦ record {
+            instantiates = (it.thunk had).instantiates;
+            code = elim (it.thunk had).code [
+              | inl (inl (own, is_thunk_code)) ↦ inl (
+                  inl
+                    (record {
+                      code = own.code;
+                      is_defined = moved differs own.is_defined;
+                      has_bytes = own.has_bytes;
+                    },
+                      is_thunk_code))
+              | inl (inr (own, agree)) ↦ inl (
+                  inr
+                    (record {
+                      it = own.it;
+                      code = own.code;
+                      comes_before =
+                          drops.keeps_pair _ _ (ap (is_thunk main) own.has_symbol ∙ differs)
+                            (ap (is_thunk main) it.body.is_defined.has_symbol) own.comes_before;
+                      has_symbol = own.has_symbol;
+                      is_empty = own.is_empty;
+                    },
+                      agree))
+              | inr own ↦ inr (record {
+                it = record {
+                  code = own.it.code;
+                  is_defined = moved differs own.it.is_defined;
+                  has_bytes = own.it.has_bytes;
+                };
+                meets = own.meets;
+                is_like_main = own.is_like_main;
+                fills = own.fills;
+              })
+            ];
+          }
+          | inr same ↦ record {
+            instantiates = false;
+            code = inr (
+                subst (λ own. HoldsStartup program more whole own it.plan) (sym same)
+                  (record {
+                    it = thunk;
+                    meets = meets;
+                    is_like_main = if_main same;
+                    fills = fills;
+                  }));
+          }
+        ];
+      }
+
+  pub with_thunk : (statics : HoldsStatics program compiled)
+      → ((own : List Definition) × DefinesRuntime program.declarations.limits own
+          × ((it : Definition) → IsIn it own → IsIn it whole))
+      → (moved_statics : HoldsStatics program whole) × (chosen : Choices) × HoldsCode program chosen
+          whole
+        × (chosen.tables.has_thunk main ≡ true)
+        × (chosen.tables.copies ≡ choices.tables.copies)
+        × ((ids : List ℕ) (holes : List Hole)
+            → HoldsFills program choices.tables.needs choices.tables.has_globals statics.compiled
+                ids holes
+            → HoldsFills program chosen.tables.needs chosen.tables.has_globals
+                moved_statics.compiled ids holes)
+  with_thunk statics table_runtime =
+      (record {
+        compiled = statics.compiled;
+        each = λ item listed.
+            let it = statics.each item listed in
+            record {
+              is_compiled = it.is_compiled;
+              is_typed = it.is_typed;
+              contents = it.contents;
+              is_defined = moved refl it.is_defined;
+              has_shape = it.has_shape;
+              has_bytes = it.has_bytes;
+              has_pointers = it.has_pointers;
+              has_functions = it.has_functions;
+              has_generics = it.has_generics;
+              is_variable = it.is_variable;
+            };
+        ids_differ = statics.ids_differ;
+      },
+        more,
+        record {
+          function = λ id exists. still_function id (code.function id exists);
+          tables = record {
+            recipe = λ item has. still_recipe (code.tables.recipe item has);
+            globals = code.tables.globals;
+            only_code = code.tables.only_code;
+            startup = code.tables.startup;
+            descriptor = λ id has. still_has id (code.tables.descriptor id has);
+            ids_differ = code.tables.ids_differ;
+          };
+          needs_fit = code.needs_fit;
+          descriptor = λ id has.
+              let it = code.descriptor id has in
+              record {
+                contents = it.contents;
+                is_defined = moved refl it.is_defined;
+                is_descriptor = it.is_descriptor;
+              };
+          thread_local = λ id item found.
+              let (layout, has_layout, it) = code.thread_local id item found in
+              (layout, has_layout, moved refl it);
+          copy_routine = still_routine Runtimes.Copy _ code.copy_routine;
+          fill_routine = still_routine Runtimes.Fill _ code.fill_routine;
+          compare_routine = still_routine Runtimes.Compare _ code.compare_routine;
+          remainder_routine = still_routine Runtimes.Remainder _ code.remainder_routine;
+          table_runtime = table_runtime;
+          has_named = code.has_named;
+          statics_name = code.statics_name;
+          thunks_have_code = λ id has. elim (had_or_is_main id _ refl has) [
+            | inl had ↦ code.thunks_have_code id had.0
+            | inr same ↦ rw (same, is_main)
+          ];
+        },
+        grind_qf, refl, λ _ _ same. same)

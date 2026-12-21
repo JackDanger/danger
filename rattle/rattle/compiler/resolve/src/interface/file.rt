@@ -1,0 +1,143 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! An interface's file. It has the names, the tables, the items, most of which are packed, and a checksum.
+//!
+//! It has all that a dependent would work out from the items, so that it decodes only those it uses.
+
+use super::tables::{Entries, Saved, Sorted};
+use super::{Contents, Interface, List, Paths, Tables};
+use crate::definitions::paths::id_of;
+use crate::definitions::paths::stored::{self, StoredPaths};
+use base::Name;
+use encoding::{DecodeError, DecodeErrorKind};
+use pool::Pool;
+use std::sync::Arc;
+use types::{Directory, Library, Listings, Needs, Packed};
+
+type File = ((Contents, SavedPaths), (Saved, Directory));
+
+/// A list, or else columns to look them up in.
+type SavedPaths = (List<Name>, Option<stored::Columns>);
+
+/// Columns have a copy of each path that another starts with.
+const DEEPEST_IN_COLUMNS: usize = 64;
+
+impl Interface {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        if self.is_flawed() {
+            return Vec::new();
+        }
+
+        let (ids, items) = (self.library().ids(), self.items());
+        let saved = Entries::of(items, Sorted { ids, items }).save(ids);
+        let directory = types::pack(self.krate(), items);
+        let Some(paths) = self.saved_paths() else {
+            return Vec::new();
+        };
+        encoding::to_bytes::<File>(&((self.contents(), paths), (saved, directory)))
+    }
+
+    fn saved_paths(&self) -> Option<SavedPaths> {
+        let is_deep = |it: &Name| it.as_str().split("::").nth(DEEPEST_IN_COLUMNS).is_some();
+        if !(self.is_core() || self.is_std()) || self.paths().iter().any(is_deep) {
+            return Some((List::from_vec(self.paths().to_vec()), None));
+        }
+        let columns = || StoredPaths::columns(self.krate(), self.paths());
+        let reads_back = StoredPaths::new(columns()).listed() == self.paths();
+        reads_back.then(|| (List::new(), Some(columns())))
+    }
+
+    /// The same, with every item decoded and its tables worked out from them again. It is `None` if
+    /// some item doesn't decode.
+    pub fn rebuilt(&self, pool: &Pool) -> Option<Interface> {
+        // Its stand-in has another item's path.
+        if self
+            .items()
+            .iter()
+            .any(|it| id_of(it.path().as_str()) != it.id())
+        {
+            return None;
+        }
+        let tables = Tables::in_parallel(List::from_vec(self.items().to_vec()), pool);
+        let needs = Some(Needs::of(tables.library.clone()));
+        let paths = Paths::Sorted(List::from_vec(self.paths().to_vec()));
+        let (contents, checksum) = (self.contents(), self.checksum());
+        Some(Interface::from_parts(contents, paths, tables, needs, checksum, self.is_flawed()))
+    }
+
+    /// That of the file that it was read from.
+    pub fn checksum(&self) -> Option<u64> {
+        self.indexed.checksum
+    }
+
+    /// The part of its file that has its names and macros. It has no items, and no index's keys.
+    pub fn names_to_bytes(&self) -> Vec<u8> {
+        let paths = List::from_vec(self.paths().to_vec());
+        encoding::to_payload::<(Contents, List<Name>)>(&(self.contents(), paths))
+    }
+
+    fn contents(&self) -> Contents {
+        Contents {
+            krate: Name::new(self.krate()),
+            targets: List::from_vec(self.targets().to_vec()),
+            unwinds: self.unwinds(),
+            prelude: self.prelude(),
+            bindings: List::from_vec(self.bindings().to_vec()),
+            macros: List::from_vec(self.macros().to_vec()),
+            omitted: self.indexed.omitted,
+            forms: List::from_vec(self.forms().to_vec()),
+        }
+    }
+
+    /// This checks the file's form, and trusts that the compiler wrote its items.
+    pub fn from_bytes(file: Vec<u8>) -> Result<Interface, DecodeError> {
+        Interface::from_bytes_at(file, 0)
+    }
+
+    /// Ignores what comes before `start`, which saves moving the rest.
+    pub fn from_bytes_at(file: Vec<u8>, start: usize) -> Result<Interface, DecodeError> {
+        let invalid = DecodeError::new(DecodeErrorKind::InvalidValue, file.len());
+        if start > file.len() {
+            return Err(invalid);
+        }
+        let (checksum, file) = (encoding::stored_checksum(&file), Arc::new(file));
+        let ((contents, paths), (saved, directory)) = encoding::from_shared_bytes::<File>(
+            &file, start,
+        )?;
+        let Some(packed) = Packed::new(directory) else {
+            return Err(invalid);
+        };
+        let ids = packed.id_words();
+
+        let ((index, (impls, homes)), (langs, crates)) = saved;
+        let (Some(index), Some(impls), Some(impls_by_home), Some(paths)) = (
+            Listings::from_stored(index, ids.share()),
+            Listings::from_stored(impls, ids.share()),
+            Listings::from_stored(homes, ids),
+            read_paths(paths),
+        ) else {
+            return Err(invalid);
+        };
+        let Some(library) = Library::packed(packed, langs.into_vec(), impls) else {
+            return Err(invalid);
+        };
+        let tables = Tables {
+            library: Arc::new(library),
+            crates: crates.into_vec(),
+            index,
+            impls_by_home,
+        };
+        Ok(Interface::from_parts(contents, paths, tables, None, Some(checksum), false))
+    }
+}
+
+fn read_paths(saved: SavedPaths) -> Option<Paths> {
+    let (listed, columns) = saved;
+    let Some(columns) = columns else {
+        return Some(Paths::Sorted(listed));
+    };
+    let stored = StoredPaths::new(columns);
+    stored.are_apart().then(|| Paths::File(Arc::new(stored)))
+}

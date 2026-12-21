@@ -1,0 +1,257 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What lowering an impl gives.
+
+from Prim.Native.Nat use zero, ℕ, ◌+◌
+from Rattle.base.specs.Item use child_id
+from Rattle.lower.specs.Items use Declares, HasTerms, LacksTerms, bounds_of
+from Rattle.lower.specs.Known use Known, as_trait, bind, trait_in
+from Rattle.lower.specs.Layout use family_parts, trait_parts
+from Rattle.lower.specs.Making use
+    Made, Making, all_found, each, generics_in, make, parameters, passing_from, pure, reach,
+    reach_terms, ◌>>=◌
+from Rattle.lower.specs.Terms use children, head
+from Rattle.lower.specs.Typing use has_table
+from Rattle.lower.types use context-Error as Error, context-Lowered as Lowered
+from Rattle.mir.specs.Items use impl_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemImpl use Impl as code-Impl
+from Rattle.mir.types use item-Declaration as Declaration-variants
+from Rattle.std_lemmas.specs.Comparisons use bytes_eq
+from Rattle.types.specs.Checks.Kinds use World
+from Rattle.types.specs.Families use arguments_of
+from Rattle.types.specs.Items use name_of
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.specs.Naming use FindsMembers
+from Rattle.types.specs.Types.ItemHeader use Header
+from Rattle.types.types use
+    head-Head as Head, item-Impl as Impl, item-Initializer as Initializer, item-Part as Part,
+    item-Trait as Trait, item-signature-Owner as Owner, table-Ty as Ty
+from RattleLanguage.Options use any, find, without
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use filter_map
+from RattleLemmas.Options use IsSomeAnd
+from RattleLemmas.Text use codes
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, get_or, map as option_map, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- What fills a part that the trait declares.
+pub data Filling : Type 0 where
+  written : Ty → Filling
+  nothing : Filling  -- a marker keeps its place, as `()`
+  hidden : (impl : ℕ) → Filling  -- without the family's own arguments
+
+-- Where one of the trait's constants has its value.
+pub data Keeping : Type 0 where
+  in_static_of : (constant : ℕ) → Keeping
+  as_parameter : (index : ℕ) → Keeping
+  forwarded_to : (parameter trait index : ℕ) → Keeping
+
+abbrev pub value_id : (constant : ℕ) → ℕ
+value_id constant = child_id constant (codes "constant-value")
+
+-- A trait's constant has the trait and an index.
+abbrev pub slot_in_trait : (constant : Option Header) → Option (ℕ × ℕ)
+slot_in_trait constant = elim (bind constant λ its. its.constant) [
+  | Some (Owner.Trait trait index, _) ↦ Some (trait, index)
+  | _ ↦ None
+]
+
+mod _ (world : World) (item : Header) where
+  abbrev pub kept_by : (own : ℕ) → Option (Owner × Initializer) → Keeping
+  kept_by _ (Some (_, Initializer.Parameter index)) = as_parameter index
+  kept_by own (Some (_, Initializer.Forwarded other parameter)) =
+      elim (slot_in_trait (world other)) [
+        | Some slot ↦ forwarded_to parameter slot.0 slot.1
+        | None ↦ in_static_of own
+      ]
+  kept_by own _ = in_static_of own
+
+  -- An impl that doesn't give it a value keeps the trait's.
+  abbrev pub keeping : (declared : Header) → Keeping
+  keeping declared =
+      let own = child_id item.path.id (name_of declared) in
+      elim (world own) [
+        | Some member ↦
+            cond (bytes_eq (name_of declared) (name_of member)) (kept_by own member.constant)
+              (in_static_of declared.path.id)
+        | None ↦ in_static_of declared.path.id
+      ]
+
+abbrev pub read_by : Keeping → Option Ty
+read_by (in_static_of _) = None
+read_by (as_parameter index) = Some (record { index = index })
+read_by (forwarded_to parameter _ _) = Some (record { index = parameter })
+
+abbrev pub keep : Known → Header → Keeping → Making Mir.ImplConstant
+keep _ _ (in_static_of constant) = pure (Mir.in_static (value_id constant))
+keep known item (as_parameter index) =
+    reach known item (record { index = index }) >>= λ term. pure (Mir.const_parameter term)
+keep known item (forwarded_to parameter trait index) =
+    reach known item (record { index = parameter }) >>= λ term.
+    pure (Mir.forwarded term trait index)
+
+mod _ (table : Table) (header : Ty) where
+  abbrev pub binds : (index : ℕ) → Ty → Bool
+  binds index ty = elim (head table ty) [ Head.Binding its ↦ eqb its index | _ ↦ false ]
+
+  abbrev pub is_binding : Ty → Bool
+  is_binding ty = elim (head table ty) [ Head.Binding _ ↦ true | _ ↦ false ]
+
+  abbrev pub written_type : (index : ℕ) → Option Ty
+  written_type zero = get_elem? (children table header) 0
+  written_type index =
+      bind (find (binds index) (children table header))
+        λ binding. get_elem? (children table binding) 0
+
+  abbrev pub written_arguments : List Ty
+  written_arguments = without is_binding (children table header)
+
+abbrev pub written_witness : Impl → (index : ℕ) → Option Ty
+written_witness it index =
+    option_map (λ (row : ℕ × Ty). row.1) (find (λ (row : ℕ × Ty). eqb row.0 index) it.witnesses)
+
+-- `global` has the crate's items.
+mod _ (known : Known) (global : World) (item : Header) (it : Impl) (header : Ty) where
+  abbrev pub filling : (trait : Header) (index : ℕ) → Part → Option Filling
+  filling _ index (Part.«Type» _) = option_map written (written_type item.table header index)
+  filling trait index (Part.Witness bound) =
+      cond (has_table known trait.table bound) (option_map written (written_witness it index))
+        (Some nothing)
+  filling _ _ (Part.Family id) =
+      option_map (λ family. hidden (child_id item.path.id (name_of family))) (global id)
+
+  abbrev pub fillings : (trait : Header) (index : ℕ) → List Part → List (Option Filling)
+  fillings _ _ [] = []
+  fillings trait index (first ∷ rest) = filling trait index first ∷ fillings trait (index + 1) rest
+
+abbrev pub entry_of : Option Filling → Option Ty
+entry_of (Some (written ty)) = Some ty
+entry_of _ = None
+
+abbrev pub fill : Known → Header → Filling → Making ℕ
+fill known item (written ty) = reach known item ty
+fill _ _ nothing = make (Mir.type_term Mir.unit)
+fill _ _ (hidden id) = parameters >>= λ own. make (Mir.impl_term id own)
+
+-- A default method takes the trait's arguments, and then this impl.
+abbrev pub method_for : Header → Impl → (own for_default : List ℕ) (declared : Header) → ℕ × List ℕ
+method_for item it own for_default declared =
+    let member = child_id item.path.id (name_of declared) in
+    cond (any (eqb member) it.members) (member, own) (declared.path.id, for_default)
+
+-- A bound's arguments come first, as for a type.
+abbrev pub start : Known → Header → (spare : ℕ) → Made
+start known item spare =
+    (each (bounds_of known item) (reach known item) (passing_from known item 0 spare)).1
+
+abbrev pub read_for : World → Header → (constant : ℕ) → Option Ty
+read_for world item id = bind (world id) λ declared. read_by (keeping world item declared)
+
+-- Its parts, constants and methods.
+abbrev pub Slots : Type 0
+Slots = List ℕ × List Mir.ImplConstant × List (ℕ × List ℕ)
+
+-- `world` also has the items that elaborating a body made.
+mod _ (known : Known) (global world : World) (item : Header) (it : Impl) (header : Ty)
+    (spare : ℕ) where
+  abbrev pub finish : (trait : ℕ) → Making Slots → Mir.Impl
+  finish trait action =
+      let (result, made) = action (start known item spare) in
+      record {
+        trait = trait;
+        generics = generics_in made;
+        parts = result.0;
+        constants = result.1;
+        methods = result.2;
+      }
+
+  abbrev pub fill_plain : List Filling → (constants methods : List Header) → Making Slots
+  fill_plain parts constants methods = do
+    declared ← each parts (fill known item)
+    arguments ← each (written_arguments item.table header) (reach known item)
+    kept ← each (map (keeping world item) constants) (keep known item)
+    own ← parameters
+    itself ← make (Mir.impl_term item.path.id own)
+    pure (trait_parts declared arguments, kept,
+        map (method_for item it own (arguments ++ [ itself ])) methods)
+
+  abbrev pub fill_hidden : List Filling → (outer : Ty) (arguments : List Ty) → Making Slots
+  fill_hidden parts outer arguments = do
+    passed ← reach_terms known item arguments
+    around ← reach known item outer
+    declared ← each parts (fill known item)
+    pure (family_parts passed around declared, [], [])
+
+  abbrev pub plain_impl : (trait : Header) → Trait → Option Mir.Impl
+  plain_impl trait its =
+      bind (all_found (fillings known global item it header trait 0 its.parts)) λ parts.
+        bind (all_found (map world its.constants)) λ constants.
+          bind (all_found (map global its.methods))
+            λ methods. Some (finish trait.path.id (fill_plain parts constants methods))
+
+  abbrev pub hidden_impl : (family : Header) → Trait → Option Mir.Impl
+  hidden_impl family its =
+      bind (all_found (fillings known global item it header family 0 its.parts)) λ parts.
+        elim (arguments_of family item) [
+          | Some (outer ∷ arguments) ↦
+              Some (finish family.path.id (fill_hidden parts outer arguments))
+          | _ ↦ None
+        ]
+
+  -- Only a family inherits parameters.
+  abbrev pub impl_for : (trait : Header) → Trait → Option Mir.Impl
+  impl_for trait its =
+      cond (ltb 0 trait.generics.inherited) (hidden_impl trait its) (plain_impl trait its)
+
+  -- The entries that need terms, in order.
+  abbrev pub uses_for : (trait : Header) → Trait → List Ty
+  uses_for trait its =
+      let parts = filter_map entry_of (fillings known global item it header trait 0 its.parts) in
+      let arguments = get_or (arguments_of trait item) [] in
+      bounds_of known item
+      ++ cond (ltb 0 trait.generics.inherited) (drop 1 arguments ++ (take 1 arguments ++ parts)) (
+          parts
+          ++ (written_arguments item.table header
+              ++ filter_map (read_for world item) its.constants))
+
+mod _ (known : Known) (global world : World) (item : Header) (it : Impl) where
+  pub record DeclaresImpl (header : Ty) (trait : Header) (its : Trait) (old new : Lowered)
+      : Type 0 where
+    pub declared : code-Impl
+    pub declares : Declares old new [ (item.path.id, Declaration-variants.Impl declared) ]
+    pub is_erased : (spare : ℕ)
+        → impl_for known global world item it header spare trait its ≡ Some (impl_of declared)
+    pub finds : FindsMembers world item trait
+    pub has_terms : HasTerms known item (uses_for known global world item it header 0 trait its)
+
+  abbrev pub LowersImpl : (old new : Lowered) → Type 0
+  LowersImpl old new = elim it.implements [
+    | None ↦ Declares old new []
+    | Some header ↦ elim (bind (trait_in item.table header) global) [
+      | None ↦ ⊥
+      | Some trait ↦ elim (as_trait trait) [
+        | None ↦ ⊥
+        | Some its ↦ elim its.is_marker [
+          | true ↦ Declares old new []
+          | false ↦ DeclaresImpl header trait its old new
+        ]
+      ]
+    ]
+  ]
+
+  abbrev pub RefusesImpl : Error → Type 0
+  RefusesImpl error = IsSomeAnd it.implements λ header.
+      IsSomeAnd (bind (trait_in item.table header) global) λ trait.
+        IsSomeAnd (as_trait trait) λ its.
+          (its.is_marker ≡ false)
+          × (((error ≡ Error.IncompleteImpl)
+                × (impl_for known global world item it header 0 trait its ≡ None))
+              ⊎ LacksTerms known item (uses_for known global world item it header 0 trait its)
+                  error)

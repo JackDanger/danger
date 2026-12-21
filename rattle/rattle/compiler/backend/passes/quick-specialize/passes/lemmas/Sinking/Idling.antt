@@ -1,0 +1,291 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The old side goes on to return what the new side has returned.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.specializer_passes.specs.Sinking use
+    AreTails, Leads, Tails, gets, gives_back, is_passed, jumps, passes
+from Rattle.specializer_rules.specs.Following use Side, run
+from RattleDenotation.Context use gives
+from RattleDenotation.Denotation use
+    Flow, and_then, exiting, finish_with, normally, or_fault, returning, run_action
+from RattleDenotation.Expressions use Locals, read, update
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Body, Local, Operand, Rvalue, Statement, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Copying.Agreement use accepts, finish_with-accepts, update-same
+from RattleMirOptimizer.Proofs.Hiding.Confined use KnowsFlow
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_at, hides_fault, hides_pure
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, KnowsValue, Secrets
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleSpecializer.Code use Op, is_address
+from RattleSpecializer.Meaning use
+    Computes, Frame, IsOperand, Ready, Says, Spells, Steps, Target, aborts, acts, allocates, at,
+    calls, computes, copies, encloses, ends, exits, faults, goes_on, leaves, local_of, of_constant,
+    of_position, repeats, returns, sets, skips, steps, stores, switches, tests, to_element,
+    to_field, to_further, variable
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub side_of : Frame → Side
+side_of it = record { context = it.context; types = it.types }
+
+abbrev pub may_lead : Op → Bool
+may_lead Op.case = true
+may_lead Op.exit = true
+may_lead Op.get = true
+may_lead Op.return = true
+may_lead op = is_passed op
+
+passed_may_lead : (op : Op) → is_passed op ≡ true → may_lead op ≡ true
+passed_may_lead Op.case _ = refl
+passed_may_lead Op.exit _ = refl
+passed_may_lead Op.get _ = refl
+passed_may_lead Op.return _ = refl
+passed_may_lead _ is = is
+
+-- The source assigns what an operand holds, or faults.
+pub source_copies :
+    {setting : Setting} {Q : Secrets → Flow → Flow → Type 0} {now : Secrets} {t : Code Flow}
+    (old : Side) (m : Locals) (y : Local) (a : Operand) (rest : Body)
+    → ((value : Value)
+        → read old.context m a ≡ some value
+        → Hides setting Q now t (run old rest (update m y value)))
+    → Hides setting Q now t (run old (Mir.assign y (Mir.operand a) ⨾ rest) m)
+source_copies {setting} {Q} {now} {t} old m y a rest next = by_value (read old.context m a) refl
+  where
+    by_test : (value : Value)
+        → read old.context m a ≡ some value
+        → (test : Bool)
+        → Hides setting Q now t (
+            cond test (pure (normally (update m y value))) (node fault) >>= and_then (run old rest))
+    by_test _ _ false = hides_at refl (fault-bind _) hides_fault
+    by_test value is true =
+        hides_at refl (pure-bind (normally (update m y value)) (and_then (run old rest)))
+          (next value is)
+
+    by_value : (found : Option Value)
+        → read old.context m a ≡ found
+        → Hides setting Q now t (
+            run_action (bind found gives)
+            >>= finish_with old.context old.types m y
+            >>= and_then (run old rest))
+    by_value none _ =
+        hides_at refl (ap (λ it. it >>= and_then (run old rest)) (fault-bind _) ∙ fault-bind _)
+          hides_fault
+    by_value (some value) is =
+        hides_at refl
+          (ap (λ it. it >>= and_then (run old rest))
+            (pure-bind value (finish_with old.context old.types m y)
+              ∙ finish_with-accepts old.context old.types m y value))
+          (by_test value is (accepts old.context old.types y value))
+
+abbrev pub holder : Frame → (number : ℕ) → Local
+holder it number = cond (ltb number (2 ^ 31)) (variable it number) (local_of it (number - 2 ^ 31))
+
+pub holds_variable :
+    (it : Frame) (number : ℕ) → number < 2 ^ 31 → holder it number ≡ variable it number
+holds_variable _ number small =
+    let p : ltb number (2 ^ 31) ≡ true = grind_qf only small in rw p refl
+
+holds_value : (it : Frame) (value : ℕ) → holder it (2 ^ 31 + value) ≡ local_of it value
+holds_value it value =
+    let p : ltb (2 ^ 31 + value) (2 ^ 31) ≡ false = grind_qf in
+    let back : 2 ^ 31 + value - 2 ^ 31 ≡ value = omega in rw p (ap (local_of it) back)
+
+mod _ (old : Frame) (tails : Tails) where
+  mod _ (around : List Target) (to : ℕ) where
+    pub data Heads (number : ℕ) (m : Locals) : Flow → Type 0 where
+      falls : tails.from to ≡ some number → Heads number m (normally m)
+      leaves_for : (depth position : ℕ) (there : Ready)
+          → get_elem? around depth ≡ some (position, there)
+          → tails.after position ≡ some number
+          → Heads number m (exiting depth m)
+
+    pub data Ends (now : Secrets) (new : Flow) : Flow → Type 0 where
+      both : KnowsFlow now.known new → Ends now new new
+      ahead : {y : Flow} (number : ℕ) (value : Value) (m : Locals)
+          → new ≡ returning value
+          → KnowsValue now.known value × (m (holder old number) ≡ some value)
+          → Heads number m y
+          → Ends now new y
+
+  leads_by :
+      {here number : ℕ} → Leads old.listing tails here number → may_lead (at old here).op ≡ true
+  leads_by (passes is _) = passed_may_lead _ is
+  leads_by (jumps (inl is) _) = ap may_lead is
+  leads_by (jumps (inr is) _) = ap may_lead is
+  leads_by (gets is _) = ap may_lead is.0
+  leads_by (gives_back is _) = ap may_lead is.0
+
+  -- No way leads through a row with this operation.
+  pub never_leads : {here number : ℕ} (op : Op)
+      → (at old here).op ≡ op
+      → may_lead op ≡ false
+      → ¬ (Leads old.listing tails here number)
+  never_leads _ is fixed leads = grind_qf only (sym (ap may_lead is) ∙ leads_by leads, fixed)
+
+  stops : {here number : ℕ} {A : Type 1} (op : Op)
+      → (at old here).op ≡ op
+      → may_lead op ≡ false
+      → Leads old.listing tails here number
+      → A
+  stops op is fixed leads = absurd (never_leads op is fixed leads)
+
+  pub goes_past : {here number : ℕ} (op : Op)
+      → (at old here).op ≡ op
+      → is_passed op ≡ true
+      → Leads old.listing tails here number
+      → tails.from (suc here) ≡ some number
+  goes_past _ _ _ (passes _ next) = next
+  goes_past _ is passed (jumps (inl other) _) =
+      absurd (grind_qf only (ap is_passed (sym other ∙ is), passed))
+  goes_past _ is passed (jumps (inr other) _) =
+      absurd (grind_qf only (ap is_passed (sym other ∙ is), passed))
+  goes_past _ is passed (gets other _) =
+      absurd (grind_qf only (ap is_passed (sym other.0 ∙ is), passed))
+  goes_past _ is passed (gives_back other _) =
+      absurd (grind_qf only (ap is_passed (sym other.0 ∙ is), passed))
+
+  pub jumps_from : {here number : ℕ} (op : Op)
+      → (at old here).op ≡ op
+      → (is_passed op ≡ false) × ¬ (op ≡ Op.get) × ¬ (op ≡ Op.return)
+      → Leads old.listing tails here number
+      → tails.after (at old here).c ≡ some number
+  jumps_from _ is other (passes passed _) =
+      absurd (grind_qf only (sym (ap is_passed is) ∙ passed, other.0))
+  jumps_from _ _ _ (jumps _ lands) = lands
+  jumps_from _ is other (gets get _) = absurd (other.1 (sym is ∙ get.0))
+  jumps_from _ is other (gives_back it _) = absurd (other.2 (sym is ∙ it.0))
+
+  abbrev pub Idles : Setting → (number : ℕ) → Value → List Target → (to : ℕ) → Body → Type 1
+  Idles setting number value around to body =
+      (now : Secrets) (m : Locals)
+      → KnowsValue now.known value × (m (holder old number) ≡ some value)
+      → Hides setting (Ends around to) now (pure (returning value)) (run (side_of old) body m)
+
+  gets_from : {here number : ℕ}
+      → (at old here).op ≡ Op.get
+      → Leads old.listing tails here number
+      → (((at old here).c ≡ number) × (number < 2 ^ 31))
+        × (tails.from (suc here) ≡ some (2 ^ 31 + here))
+  gets_from get (passes passed _) = absurd (grind_qf only (ap is_passed get, passed))
+  gets_from get (jumps (inl other) _) = absurd (cc only (get, other))
+  gets_from get (jumps (inr other) _) = absurd (cc only (get, other))
+  gets_from _ (gets own next) = ((own.1, own.2), next)
+  gets_from get (gives_back other _) = absurd (cc only (get, other.0))
+
+  gives_from : {here number : ℕ}
+      → (at old here).op ≡ Op.return
+      → Leads old.listing tails here number
+      → ((at old here).a < 2 ^ 31) × (number ≡ 2 ^ 31 + (at old here).a)
+  gives_from is (passes passed _) = absurd (grind_qf only (ap is_passed is, passed))
+  gives_from is (jumps (inl other) _) = absurd (cc only (is, other))
+  gives_from is (jumps (inr other) _) = absurd (cc only (is, other))
+  gives_from is (gets other _) = absurd (cc only (is, other.0))
+  gives_from _ (gives_back own same) = (own.1, same)
+
+  only_gets : (here : ℕ) (op : Op) (e : Rvalue)
+      → Computes old (at old here) op e
+      → may_lead op ≡ true
+      → (op ≡ Op.get) × (e ≡ Mir.operand (Mir.copy (variable old (at old here).c)))
+  only_gets _ Op.get _ it _ = (refl, it.1)
+  only_gets _ Op.nothing _ never _ = absurd never
+  only_gets _ Op.case _ never _ = absurd never
+  only_gets _ Op.exit _ never _ = absurd never
+  only_gets _ Op.return _ never _ = absurd never
+  only_gets _ Op.end_storage _ never _ = absurd never
+  only_gets _ Op.end_block _ never _ = absurd never
+  only_gets _ Op.end_switch _ never _ = absurd never
+  only_gets _ _ _ _ never = absurd (grind_qf only never)
+
+  is_own : (value : ℕ) (a : Operand)
+      → value < 2 ^ 31
+      → IsOperand old value a
+      → a ≡ Mir.copy (local_of old value)
+  is_own _ _ _ (of_position _ _) = refl
+  is_own _ _ below (of_constant _ _ found _) = absurd (grind_qf only (below, found))
+
+  address_stops : (op : Op) → is_address op ≡ true → ¬ (may_lead op ≡ true)
+  address_stops Op.field _ never = grind_qf only never
+  address_stops Op.element _ never = grind_qf only never
+  address_stops Op.further _ never = grind_qf only never
+  address_stops _ never _ = grind_qf only never
+
+  mod _ (setting : Setting) (value : Value) where
+    by_statement :
+        {around : List Target} {here next to number : ℕ} {before middle : Ready} {s : Statement}
+        {rest : Body}
+        → Says old around before here next s middle
+        → ((other : ℕ) → tails.from next ≡ some other → Idles setting other value around to rest)
+        → Leads old.listing tails here number
+        → Idles setting number value around to (s ⨾ rest)
+    by_statement {number = number} {rest = rest} (acts {here = here} (computes {e} it _)) later
+          leads =
+        let (get, copied) = only_gets here _ e it (leads_by leads) in
+        let ((own, small), next) = gets_from get leads in
+        let x = local_of old here in
+        rw (copied, own)
+          λ now m (known, has).
+            source_copies (side_of old) m x (Mir.copy (variable old number)) rest λ found reads.
+              let same : found ≡ value =
+                some-injective _ _
+                  (sym reads ∙ ap m (sym (holds_variable old number small)) ∙ has) in
+              later _ next now (update m x found)
+                (known, update-same m x _ found (holds_value old here) ∙ ap some same)
+    by_statement (acts (steps (to_field is _) _ _)) _ leads = stops _ is refl leads
+    by_statement (acts (steps (to_element is _ _) _ _)) _ leads = stops _ is refl leads
+    by_statement (acts (steps (to_further is _ _) _ _)) _ leads = stops _ is refl leads
+    by_statement (acts (sets is _ _)) _ leads = stops _ is refl leads
+    by_statement (acts (stores is _ _)) _ leads = stops _ is refl leads
+    by_statement (acts (calls is _ _ _)) _ leads = stops _ is refl leads
+    by_statement (acts (copies is _ _)) _ leads = stops _ is refl leads
+    by_statement {number = number} {rest = rest} (leaves (exits {depth} {there} is found _)) _
+          leads =
+        λ _ m h. hides_at refl (pure-bind (exiting depth m) (and_then (run (side_of old) rest))) (
+          hides_pure _ _ (
+            ahead number value m refl h (
+              leaves_for depth _ there found
+                (jumps_from _ is (refl, λ never. cc only never, λ never. cc only never) leads))))
+    by_statement {here = here} {rest = rest} (leaves (returns {a} is given)) _ leads =
+        let (small, same) = gives_from is leads in
+        let own = (at old here).a in
+        rw (is_own own a small given) λ _ m (known, has).
+          hides_at refl
+            (ap
+                (λ (it : Option Value).
+                  or_fault (bind it λ found. some (returning found))
+                  >>= and_then (run (side_of old) rest))
+                (ap m (sym (ap (holder old) same ∙ holds_value old own)) ∙ has)
+              ∙ pure-bind (returning value) (and_then (run (side_of old) rest)))
+            (hides_pure _ _ (both known))
+    by_statement (leaves (aborts is)) _ leads = stops _ is refl leads
+    by_statement (leaves (faults is)) _ leads = stops _ is refl leads
+    by_statement (allocates is _ _ _ _) _ leads = stops _ is refl leads
+    by_statement (encloses is _ _) _ leads = stops _ is refl leads
+    by_statement (repeats is _ _ _) _ leads = stops _ is refl leads
+    by_statement (tests is _ _ _ _ _) _ leads = stops _ is.0 refl leads
+    by_statement (switches is _ _) _ leads = stops _ is.0 refl leads
+
+    pub idles : {around : List Target} {before after : Ready} {from to : ℕ} {body : Body}
+        → AreTails old.listing tails
+        → Spells old around before from to body after
+        → (number : ℕ) → tails.from from ≡ some number
+        → Idles setting number value around to body
+    idles _ (ends _) number is = λ _ m h. hides_pure _ _ (ahead number value m refl h (falls is))
+    idles are (skips {from = from} (inl idle) _ _ rest) number is =
+        idles are rest number (goes_past _ idle refl (are.leads from number is))
+    idles are (skips {from = from} (inr idle) _ _ _) number is =
+        absurd (address_stops _ idle.0 (leads_by (are.leads from number is)))
+    idles are (goes_on {from = from} _ _ first rest) number is =
+        by_statement first (idles are rest) (are.leads from number is)

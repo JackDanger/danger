@@ -1,0 +1,230 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Refinement is transitive, and it keeps whatever a function is sure to do.
+from Prim.Native.Nat use ℕ
+from Rattle.wide_run.specs.Calls use
+    Calls, Does, EachLeavesRom, Post, Regained, Run, calls, goes, returns
+from Rattle.wide_run.specs.Run use
+    Act, AreBytes, AreWords, Around, Bytes, Comes, Ends, Explains, Fresh, Fun, IsCallOrReturn, Junk,
+    MayDo, MayDoLikewise, MayGetStuck, Mem, Refinement, call, comes_later, comes_now, ends_later,
+    ends_now, go, grant, refill, ret, stuck, ◌⊑◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub SomeStep : {S : Type 0} → (S → Mem → Type 0) → Act S → Type 0
+SomeStep Then (go k m') = (z : Junk) × Then (k z) m'
+SomeStep _ _ = ⊥
+
+pub comes_cases : {f : Fun} {action : Act f.S} {last m : Mem} {s : f.S}
+    → Comes f action last s m
+    → ((f.act s m ≡ action) × (m ≡ last)) ⊎ SomeStep (Comes f action last) (f.act s m)
+comes_cases (comes_now e) = inl (e, refl)
+comes_cases {f} {action} {last} (comes_later _ _ e z rest) =
+    inr (subst (SomeStep (Comes f action last)) (sym e) (z, rest))
+
+abbrev EndsNext : (f : Fun) → Act f.S → Type 0
+EndsNext f (go k m') = (z : Junk) → Ends f (k z) m'
+EndsNext _ _ = Unit {0}
+
+ends_next : {f : Fun} {s : f.S} {m : Mem} → Ends f s m → EndsNext f (f.act s m)
+ends_next {f} {s} {m} (ends_now leaves) = by (f.act s m) leaves
+  where
+    by : (action : Act f.S) → IsCallOrReturn action → EndsNext f action
+    by (go _ _) never = absurd never
+    by _ _ = tt
+ends_next {f} (ends_later _ _ e rest) = subst (EndsNext f) (sym e) rest
+
+mod _ {f f' : Fun} {R : (Junk → f.S) → f'.S → Mem → Type 0} {start : Junk → f.S} {m n : Mem}
+    {t : f'.S} where
+  pub explains_after : (k' : Junk → f'.S) (n' : Mem)
+      → f'.act t n ≡ go k' n'
+      → Explains f f' R start m t n
+      → (z' : Junk) → Explains f f' R start m (k' z') n'
+  explains_after k' n' e explains z' = record {
+    actions = λ action last comes. explains.actions action last (comes_later k' n' e z' comes);
+    ends = λ source. subst (EndsNext f') e (ends_next (explains.ends source)) z';
+  }
+
+  pub explains_before : (k' : Junk → f'.S) (n' : Mem)
+      → f'.act t n ≡ go k' n'
+      → ((z' : Junk) → Explains f f' R start m (k' z') n')
+      → Explains f f' R start m t n
+  explains_before k' n' e next = record {
+    actions = λ action last comes. elim (comes_cases comes) [
+      | inl (same, _) ↦ inr (subst (λ it. MayDoLikewise f f' R start m it last) (sym e ∙ same) tt)
+      | inr steps ↦
+          let (z', rest) = subst (SomeStep (Comes f' action last)) e steps in
+          (next z').actions action last rest
+    ];
+    ends = λ source. ends_later k' n' e λ z'. (next z').ends source;
+  }
+
+pub assuming_more : {Given More : Mem → Type 0} {f f' : Fun}
+    → ((m : Mem) → More m → Given m)
+    → Refinement Given f f'
+    → Refinement More f f'
+assuming_more implies refines = record {
+  area = refines.area;
+  R = refines.R;
+  entry = λ base ws m at z more. refines.entry base ws m at z (implies m more);
+  onward = refines.onward;
+}
+
+mod _ {Given : Mem → Type 0} (f g h : Fun) (first : Refinement Given f g)
+    (second : Refinement Given g h) where
+  abbrev Both : (Junk → f.S) → h.S → Mem → Type 0
+  Both start u m =
+      (middle : Junk → g.S) × ((z : Junk) → first.R start (middle z) m) × second.R middle u m
+
+  mod _ (start : Junk → f.S) (middle : Junk → g.S) (m : Mem)
+      (related : (z : Junk) → first.R start (middle z) m) where
+    by_source : (action : Act g.S) (last : Mem)
+        → MayDo g middle m action last
+        → MayGetStuck f start m ⊎ MayDoLikewise f g first.R start m action last
+    by_source action last (z, comes) =
+        (first.onward start (middle z) m (related z)).actions action last comes
+
+    through : (action : Act h.S) (last : Mem)
+        → MayDoLikewise g h second.R middle m action last
+        → MayGetStuck f start m ⊎ MayDoLikewise f h Both start m action last
+    through stuck _ never = absurd never
+    through (go _ _) _ _ = inr tt
+    through (call callee ws _) last (k', does, after) =
+        elim (by_source (call callee ws k') last does) [
+          | inl gets_stuck ↦ inl gets_stuck
+          | inr (k, source, before) ↦ inr (k, source,
+              λ rs at w z words bytes rom.
+                (k' rs, λ z'. before rs at w z' words bytes rom, after rs at w z words bytes rom))
+        ]
+    through (ret rs) last does = by_source (ret rs) last does
+
+  pub Refinement-trans : Refinement Given f h
+  Refinement-trans = record {
+    area = second.area ∙ first.area;
+    R = Both;
+    entry = λ base ws m at z given words fresh. (g.enter base ws,
+        λ z'. first.entry base ws m at z' given words fresh,
+        subst (λ n. second.R (g.enter base ws) (h.enter base ws z) (grant m base n at)) first.area
+          (second.entry base ws m at z given words
+            (subst (λ n. Fresh m base n at) (sym first.area) fresh)));
+    onward = λ start u m (middle, before, after).
+        let explains = second.onward middle u m after in
+        record {
+          actions = λ action last comes. elim (explains.actions action last comes) [
+            | inl (end, does) ↦ elim (by_source start middle m before stuck end does) [
+              | inl gets_stuck ↦ inl gets_stuck
+              | inr never ↦ absurd never
+            ]
+            | inr likewise ↦ through start middle m before action last likewise
+          ];
+          ends =
+              λ source. explains.ends λ z. (first.onward start (middle z) m (before z)).ends source;
+        };
+  }
+
+pub ⊑_trans : (f g h : Fun) → f ⊑ g → g ⊑ h → f ⊑ h
+unfolding ◌⊑◌
+⊑_trans f g h = Refinement-trans f g h
+
+mod _ (X : Calls) (stills : EachLeavesRom X) (f f' : Fun) (Q : Post) {Given : Mem → Type 0}
+    (refines : Refinement Given f f') where
+  -- What a run of the source says of an action that it comes to.
+  abbrev Allows : Act f.S → Mem → Type 0
+  Allows stuck _ = ⊥
+  Allows (go _ _) _ = Unit {0}
+  Allows (call g ws k) m =
+      (need : X.Need g ws m) × ((rs : List ℕ) (at : Bytes) (w : Around) (t : f'.S)
+        → AreWords rs
+        → AreBytes at
+        → X.Gives g ws m need rs at w
+        → refines.R (k rs) t (refill m at w)
+        → Run X f' Q t (refill m at w))
+  Allows (ret rs) m = Q rs m.at m.world
+
+  abbrev IsGood : f.S → Mem → Type 0
+  IsGood s m =
+      Ends f s m × ((action : Act f.S) (last : Mem) → Comes f action last s m → Allows action last)
+
+  mod _ (start : Junk → f.S) (m : Mem) (good : (z : Junk) → IsGood (start z) m) where
+    allowed : (action : Act f.S) (last : Mem) → MayDo f start m action last → Allows action last
+    allowed action last (z, comes) = (good z).1 action last comes
+
+    run_out : (t : f'.S) (n : Mem) (action : Act f'.S)
+        → f'.act t n ≡ action
+        → IsCallOrReturn action
+        → MayDoLikewise f f' refines.R start m action n
+        → Run X f' Q t n
+    run_out _ n (call g ws k') e _ (k, does, after) =
+        let (need, next) = allowed (call g ws k) n does in
+        calls g ws k' e need λ rs at w z words bytes gives.
+          next rs at w (k' rs z) words bytes gives
+            (after rs at w z words bytes (stills g ws n need rs at w gives))
+    run_out _ n (ret rs) e _ does = returns rs e (allowed (ret rs) n does)
+    run_out _ _ _ _ never _ = absurd never
+
+    run_on :
+        {t : f'.S} {n : Mem} → Ends f' t n → Explains f f' refines.R start m t n → Run X f' Q t n
+    run_on {t} {n} (ends_now leaves) explains =
+        elim (explains.actions (f'.act t n) n (comes_now refl)) [
+          | inl (last, does) ↦ absurd (allowed stuck last does)
+          | inr likewise ↦ run_out t n (f'.act t n) refl leaves likewise
+        ]
+    run_on (ends_later k' n' e rest) explains =
+        goes k' n' e λ z. run_on (rest z) (explains_after k' n' e explains z)
+
+    run_from : (t : f'.S) → refines.R start t m → Run X f' Q t m
+    run_from t related =
+        let explains = refines.onward start t m related in
+        run_on (explains.ends λ z. (good z).0) explains
+
+  good_at_end : (s : f.S) (m : Mem) (action : Act f.S)
+      → f.act s m ≡ action
+      → IsCallOrReturn action
+      → Allows action m
+      → IsGood s m
+  good_at_end s m action e leaves allows = (ends_now (subst IsCallOrReturn (sym e) leaves),
+      λ other last comes. elim (comes_cases comes) [
+        | inl (same, same_memory) ↦
+            subst (Allows other) same_memory (subst (λ it. Allows it m) (sym e ∙ same) allows)
+        | inr steps ↦ absurd (
+            no_step (Comes f other last) action leaves
+              (subst (SomeStep (Comes f other last)) e steps))
+      ])
+    where
+      no_step :
+          (Then : f.S → Mem → Type 0) (it : Act f.S) → IsCallOrReturn it → ¬ (SomeStep Then it)
+      no_step _ (go _ _) never _ = never
+      no_step _ _ _ never = never
+
+  run_is_good : {s : f.S} {m : Mem} → Run X f Q s m → IsGood s m
+  run_is_good (goes k m' e next) = (ends_later k m' e λ z. (run_is_good (next z)).0,
+      λ action last comes. elim (comes_cases comes) [
+        | inl (same, _) ↦ subst (λ it. Allows it last) (sym e ∙ same) tt
+        | inr steps ↦
+            let step = subst (SomeStep (Comes f action last)) e steps in
+            (run_is_good (next step.0)).1 action last step.1
+      ])
+  run_is_good {s} {m} (calls g ws k e need next) = good_at_end s m (call g ws k) e tt (need,
+      λ rs at w t words bytes gives.
+        run_from (k rs) (refill m at w) (λ z. run_is_good (next rs at w z words bytes gives)) t)
+  run_is_good {s} {m} (returns rs e q) = good_at_end s m (ret rs) e tt q
+
+-- What `f` is sure to do, `f'` is too, for calls that leave read-only memory.
+pub Refinement-Does : {Given : Mem → Type 0} (f f' : Fun)
+    → Refinement Given f f'
+    → (X : Calls) → EachLeavesRom X
+    → (ws : List ℕ) (m : Mem) (Q : Post) → Given m
+    → AreWords ws
+    → Does X f ws m Q
+    → Does X f' ws m Q
+unfolding Does
+Refinement-Does f f' refines X stills ws m Q given words does base at z' fresh' =
+    let fresh = subst (λ n. Fresh m base n at) refines.area fresh' in
+    subst (λ n. Run X f' (Regained base n Q) (f'.enter base ws z') (grant m base n at))
+      (sym refines.area)
+      (run_from X stills f f' (Regained base f.area Q) refines (f.enter base ws)
+        (grant m base f.area at)
+        (λ z. run_is_good X stills f f' (Regained base f.area Q) refines (does base at z fresh))
+        (f'.enter base ws z') (refines.entry base ws m at z' given words fresh))

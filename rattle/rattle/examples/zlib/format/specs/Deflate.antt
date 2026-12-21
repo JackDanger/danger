@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- RFC 1951: what a deflate stream decodes to.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
+from Rattle.format.specs.Bits use BitParser, number, on_bits
+from Rattle.format.specs.Bytes use ByteParser
+from Rattle.format.specs.Huffman use is_complete, is_empty, is_lone, symbol
+from Rattle.format.specs.Parser use
+    Turn, again, done, fail, loop, peek, pure, require, skip, times, if◌then◌else◌, ◌<?◌, ◌==◌,
+    ◌>>=◌, ◌>>◌, ◌≤?◌
+from Rattle.format.specs.Tables use
+    distance_base, distance_extra, length_base, length_code_order, length_extra
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+
+-- A block's parser gets the output so far, and gives it with the block's bytes added.
+
+-- ---- compressed data (3.2.3, 3.2.5)
+
+-- n bytes, one at a time, each from d back, so that a match may reach into itself
+unfoldable pub copy_back : (n d : ℕ) → List ℕ → List ℕ
+copy_back zero d out = out
+copy_back (suc n) d out = copy_back n d (out ++ [ get_or out (length out - d) 0 ])
+
+unfoldable pub match_length : (s : ℕ) → BitParser ℕ
+match_length s = do
+  require (s ≤? 285)
+  extra ← number (length_extra (s - 257))
+  pure (length_base (s - 257) + extra)
+
+unfoldable pub match_distance : (s : ℕ) → BitParser ℕ
+match_distance s = do
+  require (s ≤? 29)
+  extra ← number (distance_extra s)
+  pure (distance_base s + extra)
+
+mod _ (literals distances : List ℕ) where
+  unfoldable pub next_symbol : List ℕ → BitParser (Turn (List ℕ))
+  next_symbol out = do
+    s ← symbol literals
+    if s <? 256 then pure (again (out ++ [ s ])) else if s == 256 then pure (done out) else do
+      len ← match_length s
+      distance ← symbol distances >>= match_distance
+      require (distance ≤? length out)
+      pure (again (copy_back len distance out))
+
+  abbrev pub symbols : List ℕ → BitParser (List ℕ)
+  symbols = loop next_symbol
+
+-- ---- a stored block (3.2.4)
+
+unfoldable pub stored : List ℕ → BitParser (List ℕ)
+stored out = do
+  bits_left ← peek
+  skip (length bits_left % 8)  -- up to the next byte
+  len ← number 16
+  nlen ← number 16
+  require (len + nlen == 0xFFFF)
+  bytes ← times len (number 8)
+  pure (out ++ bytes)
+
+-- ---- the fixed codes (3.2.6)
+
+unfoldable pub fixed_lengths : List ℕ
+fixed_lengths = replicate 144 8 ++ replicate 112 9 ++ replicate 24 7 ++ replicate 8 8
+
+unfoldable pub fixed_distances : List ℕ
+fixed_distances = replicate 32 5
+
+-- ---- dynamic codes (3.2.7)
+
+-- `table`, with the values set at the places
+unfoldable pub place : (places values table : List ℕ) → List ℕ
+place places [] table = table
+place [] (v ∷ values) table = table
+place (at ∷ places) (v ∷ values) table = place places values (set table at v)
+
+-- the code length code, from the lengths that the header has
+unfoldable pub length_code : List ℕ → List ℕ
+unfolding place length_code_order
+length_code given = place length_code_order given (replicate 19 0)
+
+abbrev pub copies_of : (len least extra_bits : ℕ) → BitParser (List ℕ)
+copies_of len least extra_bits = do extra ← number extra_bits; pure (replicate (least + extra) len)
+
+-- the lengths that a symbol of the code length code stands for
+unfoldable pub run : (before : List ℕ) (s : ℕ) → BitParser (List ℕ)
+run before s =
+    let previous = get_or before (length before - 1) 0 in
+    if s <? 16 then pure [ s ]
+    else if s == 16 then require (0 <? length before) >> copies_of previous 3 2
+    else if s == 17 then copies_of 0 3 3
+    else copies_of 0 11 7
+
+unfoldable pub next_run : (code : List ℕ) (total : ℕ) → List ℕ → BitParser (Turn (List ℕ))
+next_run code total before = do
+  more ← symbol code >>= run before
+  let lengths = before ++ more
+  require (length lengths ≤? total)
+  pure (if length lengths == total then done lengths else again lengths)
+
+abbrev pub runs : (code : List ℕ) (total : ℕ) → BitParser (List ℕ)
+runs code total = loop (next_run code total) []
+
+-- the literal/length code and the distance code
+unfoldable pub header : BitParser (List ℕ × List ℕ)
+header = do
+  hlit ← number 5
+  hdist ← number 5
+  hclen ← number 4
+  require (hlit + 257 ≤? 286 && hdist + 1 ≤? 30)
+  given ← times (hclen + 4) (number 3)
+  require (is_complete (length_code given))
+  lengths ← runs (length_code given) (hlit + 257 + (hdist + 1))
+  let literals = take (hlit + 257) lengths
+  let distances = drop (hlit + 257) lengths
+  require ((is_complete literals || is_lone literals) && 0 <? get_or literals 256 0)
+  require (is_complete distances || is_lone distances || is_empty distances)
+  pure (literals, distances)
+
+-- ---- the stream (3.2.3)
+
+unfoldable pub block : (btype : ℕ) → List ℕ → BitParser (List ℕ)
+block btype out =
+    if btype == 0 then stored out
+    else if btype == 1 then symbols fixed_lengths fixed_distances out
+    else if btype == 2 then (header >>= λ (literals, distances). symbols literals distances out)
+    else fail
+
+unfoldable pub next_block : List ℕ → BitParser (Turn (List ℕ))
+next_block before = do
+  bfinal ← number 1
+  btype ← number 2
+  out ← block btype before
+  pure (if bfinal == 1 then done out else again out)
+
+abbrev pub blocks : BitParser (List ℕ)
+blocks = loop next_block []
+
+unfoldable pub inflate : ByteParser (List ℕ)
+inflate = on_bits blocks

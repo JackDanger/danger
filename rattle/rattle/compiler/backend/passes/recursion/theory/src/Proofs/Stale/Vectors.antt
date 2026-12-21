@@ -1,0 +1,312 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The same for operations on vectors, where one lane may fault after another has acted.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Action, Context, concrete, type_layout
+from RattleDenotation.Denotation use choose_nans, or_fault, run_action, run_actions
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Vectors use
+    Plan, becomes_bytes, build, for_lanes, in_lane, is_active, lane_of, lane_pointer, loads,
+    plan_for, read_lane, read_lane_as, read_numbers, read_vector, read_words, shuffled, stores
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    IntTy, Mask, Operand, Rvalue, Ty, VectorOp, all_ones_if, each_lane, first_lanes, fold,
+    from_array, gather, get_lane, lane_indices, masked_load, masked_store, reinterpret, scatter,
+    select, set_bits, set_lane, sha256_rounds, sha256_schedule, shuffle, shuffle_by, swizzle,
+    to_array, to_bitmask, to_bools, top_bits, true_lanes, works_on_lanes
+from RattleLanguage.Types use scalar, simd_of
+from RattleLanguage.Value use Value, aggregate, to_values
+from RattleMirOptimizer.Proofs.Copying.Agreement use refines_unless
+from RattleMirOptimizer.Proofs.Copying.Guarded use source_is, target_is
+from RattleMirOptimizer.Proofs.Refinement use
+    refines_bind, refines_fault, refines_pure, refines_refl
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Same, Setting
+from RattleMirOptimizer.Proofs.Renaming use
+    Kept, kept_after, kept_bind, kept_then, mapped, unchanged, was_faulty
+from RattleRecursion.Proofs.Stale.Expressions use Carries, kept_if, kept_read, kept_rvalue
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+data KeptLanes : (old new : List (Option Action)) → Type 0 where
+  no_lanes : KeptLanes [] []
+  next_lane : {a b : Option Action} {old new : List (Option Action)}
+      → Kept a b
+      → KeptLanes old new
+      → KeptLanes (a ∷ old) (b ∷ new)
+
+data KeptPlan : (old new : Option Plan) → Type 0 where
+  no_plan : (new : Option Plan) → KeptPlan none new
+  kept_lanes : (old new : List (Option Action)) (result : List Value → Value)
+      → KeptLanes old new
+      → KeptPlan
+          (some (record { lanes = old; result = result }))
+          (some (record { lanes = new; result = result }))
+
+same_lanes : (lanes : List (Option Action)) → KeptLanes lanes lanes
+same_lanes [] = no_lanes
+same_lanes (_ ∷ rest) = next_lane (unchanged refl) (same_lanes rest)
+
+same_plan : (it : Option Plan) → KeptPlan it it
+same_plan none = no_plan none
+same_plan (some it) = kept_lanes it.lanes it.lanes it.result (same_lanes it.lanes)
+
+whole_plan : {old new : Option Plan} → Kept old new → KeptPlan old new
+whole_plan {new} (was_faulty p) = subst (λ it. KeptPlan it new) (sym p) (no_plan new)
+whole_plan {old} (unchanged p) = subst (KeptPlan old) p (same_plan old)
+
+plan_after : {A : Type 0} (first : Option A) (f g : A → Option Plan)
+    → ((a : A) → KeptPlan (f a) (g a))
+    → KeptPlan (bind first f) (bind first g)
+plan_after (some a) _ _ next = next a
+plan_after none _ _ _ = no_plan none
+
+plan_bind : {A : Type 0} {old new : Option A} (f g : A → Option Plan)
+    → Kept old new
+    → ((a : A) → KeptPlan (f a) (g a))
+    → KeptPlan (bind old f) (bind new g)
+plan_bind {new} f g (was_faulty p) _ =
+    subst (λ it. KeptPlan (bind it f) (bind new g)) (sym p) (no_plan _)
+plan_bind {old} f g (unchanged p) next =
+    subst (λ it. KeptPlan (bind old f) (bind it g)) p (plan_after old f g next)
+
+each_kept : (count : ℕ) (f g : ℕ → Option Action)
+    → ((lane : ℕ) → Kept (f lane) (g lane))
+    → KeptLanes (for_lanes count f) (for_lanes count g)
+each_kept zero _ _ _ = no_lanes
+each_kept (suc count) f g h =
+    next_lane (h 0)
+      (each_kept count (λ lane. f (suc lane)) (λ lane. g (suc lane)) λ lane. h (suc lane))
+
+mod _ (context : Context) (old new : Locals) (carries : Carries old new) (destination : Ty)
+    (nans : ℕ) where
+  operand : (it : Operand) → Kept (read context old it) (read context new it)
+  operand = kept_read context old new carries
+
+  vector : (it : Operand)
+      → Kept
+          (read_vector context old destination nans it)
+          (read_vector context new destination nans it)
+  vector it = kept_then _ (operand it)
+
+  lane : (it : Operand) (count index : ℕ)
+      → Kept
+          (read_lane context old destination nans it count index)
+          (read_lane context new destination nans it count index)
+  lane it _ _ = kept_then _ (operand it)
+
+  lane_as : (ty : Ty) (it : Operand) (count index : ℕ)
+      → Kept
+          (read_lane_as context old destination nans ty it count index)
+          (read_lane_as context new destination nans ty it count index)
+  lane_as _ it count index = kept_then _ (lane it count index)
+
+  active : (mask : Mask) (count index : ℕ)
+      → Kept
+          (is_active context old destination nans mask count index)
+          (is_active context new destination nans mask count index)
+  active (true_lanes it) count index = kept_then _ (lane it count index)
+  active (top_bits it) count index = kept_then _ (lane it count index)
+  active (set_bits it) _ _ = kept_then _ (operand it)
+  active (first_lanes it) _ _ = kept_then _ (kept_then _ (operand it))
+
+  inside : (it : Rvalue) (count index : ℕ)
+      → Kept
+          (in_lane context old destination nans it count index)
+          (in_lane context new destination nans it count index)
+  inside it count index = kept_if (works_on_lanes it) (
+      kept_rvalue context (λ x. bind (old x) (lane_of count index))
+        (λ x. bind (new x) (lane_of count index)) (λ x. kept_then _ (carries x)) it)
+
+  pointer : (is_scattered : Bool) (it : Operand) (count index size : ℕ)
+      → Kept
+          (lane_pointer context old destination nans is_scattered it count index size)
+          (lane_pointer context new destination nans is_scattered it count index size)
+  pointer true it count index _ = kept_then _ (lane it count index)
+  pointer false it _ _ _ = kept_then _ (kept_then _ (operand it))
+
+  built : (f g : (lane_type : Ty) (count index : ℕ) → Option Action)
+      → ((ty : Ty) (count index : ℕ) → Kept (f ty count index) (g ty count index))
+      → KeptPlan (build context old destination nans f) (build context new destination nans g)
+  built f g h = plan_after (concrete context destination) _ _ (elim [
+    | simd_of (scalar ty) count ↦
+        kept_lanes _ _ (λ values. aggregate (simd_of (scalar ty) count) 0 (to_values values))
+          (each_kept count (f ty count) (g ty count) (h ty count))
+    | _ ↦ no_plan none
+  ])
+
+  shuffles : (first second : Operand) (f g : (count index : ℕ) → Option ℕ)
+      → ((count index : ℕ) → Kept (f count index) (g count index))
+      → KeptPlan
+          (shuffled context old destination nans first second f)
+          (shuffled context new destination nans first second g)
+  shuffles first second _ _ h = built _ _ λ _ count index.
+      kept_bind (vector first) λ _. kept_bind (vector second) λ _. kept_then _ (h count index)
+
+  loaded : (is_scattered : Bool) (mask : Mask) (from fallback : Operand)
+      → KeptPlan
+          (loads context old destination nans is_scattered mask from fallback)
+          (loads context new destination nans is_scattered mask from fallback)
+  loaded is_scattered mask from fallback = built _ _ λ ty count index.
+      kept_bind (active mask count index) λ _. kept_bind (lane_as ty fallback count index) λ _.
+        kept_after (type_layout context ty)
+          λ layout. kept_then _ (pointer is_scattered from count index layout.size)
+
+  stored : (is_scattered : Bool) (mask : Mask) (to source : Operand)
+      → KeptPlan
+          (stores context old destination nans is_scattered mask to source)
+          (stores context new destination nans is_scattered mask to source)
+  stored is_scattered mask to source = plan_bind _ _ (vector source) λ it.
+      plan_after (type_layout context it.lane_type) _ _ λ layout.
+        kept_lanes _ _ (λ _. Value.unit)
+          (each_kept (length it.values) _ _ λ index.
+            kept_bind (active mask (length it.values) index)
+              λ _. kept_then _ (pointer is_scattered to (length it.values) index layout.size))
+
+  numbers : (ty : IntTy) (it : Operand)
+      → Kept
+          (read_numbers context old destination nans ty it)
+          (read_numbers context new destination nans ty it)
+  numbers _ it = kept_then _ (vector it)
+
+  words : (count : ℕ) (it : Operand)
+      → Kept
+          (read_words context old destination nans count it)
+          (read_words context new destination nans count it)
+  words _ it = kept_then _ (numbers RattleLanguage.Syntax.u32 it)
+
+  kept_plan : (operation : VectorOp)
+      → KeptPlan
+          (plan_for context old destination nans operation)
+          (plan_for context new destination nans operation)
+  kept_plan (each_lane it) = built _ _ λ _. inside it
+  kept_plan (all_ones_if it) = built _ _ λ _ count index. kept_then _ (inside it count index)
+  kept_plan lane_indices = same_plan _
+  kept_plan (select mask a b) = built _ _ λ ty count index.
+      kept_bind (active mask count index)
+        λ _. kept_bind (lane_as ty a count index) λ _. kept_then _ (lane_as ty b count index)
+  kept_plan (fold _ start source) =
+      whole_plan (kept_bind (vector source) λ _. kept_then _ (operand start))
+  kept_plan (get_lane source position) =
+      whole_plan (kept_bind (vector source) λ _. kept_then _ (kept_then _ (operand position)))
+  kept_plan (set_lane source position value) = built _ _ λ ty count index.
+      kept_bind (kept_then _ (operand position))
+        λ _. kept_bind (lane_as ty source count index) λ _. kept_then _ (operand value)
+  kept_plan (shuffle first second _) = shuffles first second _ _ λ _ _. unchanged refl
+  kept_plan (shuffle_by first second indices) =
+      shuffles first second _ _ λ count index. kept_then _ (lane indices count index)
+  kept_plan (swizzle _ table indices) = built _ _ λ _ count index.
+      kept_bind (vector table) λ _. kept_then _ (kept_then _ (lane indices count index))
+  kept_plan (to_bitmask mask) = whole_plan (kept_then _ (kept_then _ (vector mask)))
+  kept_plan (to_bools mask) = built _ _ λ _ count index. kept_then _ (active mask count index)
+  kept_plan (from_array source) = whole_plan (kept_then _ (operand source))
+  kept_plan (to_array source) = whole_plan (kept_then _ (operand source))
+  kept_plan (reinterpret source) = whole_plan (
+      kept_bind (vector source) λ it.
+        kept_after (type_layout context (Ty.simd it.lane_type (length it.values))) λ from.
+          kept_after (type_layout context destination)
+            λ to. kept_then _ (kept_then to.decode (kept_then (from.encode nans) (operand source))))
+  kept_plan (masked_load mask from fallback) = loaded false mask from fallback
+  kept_plan (gather mask from fallback) = loaded true mask from fallback
+  kept_plan (masked_store mask to source) = stored false mask to source
+  kept_plan (scatter mask to source) = stored true mask to source
+  kept_plan (sha256_rounds state more) =
+      whole_plan (kept_bind (words 8 state) λ _. kept_then _ (words 4 more))
+  kept_plan (sha256_schedule it) = whole_plan (kept_then _ (words 16 it))
+
+-- An operation faults if the operand that it turns into bytes has no value.
+needs_its_bytes :
+    (context : Context) (locals : Locals) (ty : Ty) (operation : VectorOp) (source : Operand)
+    → becomes_bytes operation ≡ some source
+    → read context locals source ≡ none
+    → plan_for context locals ty 0 operation ≡ none
+needs_its_bytes context locals _ (reinterpret it) source p unset =
+    rw (ap (read context locals) (some-injective it source p) ∙ unset)
+needs_its_bytes context locals _ (masked_store _ _ it) source p unset =
+    rw (ap (read context locals) (some-injective it source p) ∙ unset)
+needs_its_bytes context locals _ (scatter _ _ it) source p unset =
+    rw (ap (read context locals) (some-injective it source p) ∙ unset)
+needs_its_bytes _ _ _ _ source never _ = absurd (none-ne-some source never)
+
+abbrev carrying_out : Plan → Code Value
+carrying_out plan = run_actions plan.lanes >>= λ lanes. pure (plan.result lanes)
+
+mod _ (setting : Setting) where
+  lanes_refine : {old new : List (Option Action)}
+      → KeptLanes old new
+      → Refines setting Same (run_actions new) (run_actions old)
+  lanes_refine no_lanes = refines_refl _
+  lanes_refine (next_lane first rest) =
+      refines_unless (mapped run_action first) λ value.
+        refines_bind (lanes_refine rest) λ a b p. refines_pure _ _ (ap (λ it. value ∷ it) p)
+
+  plan_refines : {old new : Option Plan}
+      → KeptPlan old new
+      → Refines setting Same (or_fault new >>= carrying_out) (or_fault old >>= carrying_out)
+  plan_refines (no_plan _) = source_is (fault-bind carrying_out) refines_fault
+  plan_refines (kept_lanes _ _ result lanes) = target_is (pure-bind _ carrying_out) (
+      source_is (pure-bind _ carrying_out)
+        (refines_bind (lanes_refine lanes) λ a b p. refines_pure _ _ (ap result p)))
+
+-- All of a vector statement but its write.
+abbrev pub vector_value : Context → Option Ty → VectorOp → Locals → Code Value
+vector_value context destination operation locals = do
+  nans ← choose_nans (bind (becomes_bytes operation) (read context locals))
+  plan ← or_fault (bind destination λ ty. plan_for context locals ty nans operation)
+  lanes ← run_actions plan.lanes
+  pure (plan.result lanes)
+
+pub kept_vector :
+    (setting : Setting) (context : Context) (destination : Option Ty) (operation : VectorOp)
+    (old new : Locals)
+    → Carries old new
+    → Refines setting Same
+        (vector_value context destination operation new)
+        (vector_value context destination operation old)
+kept_vector setting context destination operation old new carries =
+    by_operand (becomes_bytes operation) refl
+  where
+    planned : Locals → ℕ → Code Value
+    planned locals nans =
+        or_fault (bind destination λ ty. plan_for context locals ty nans operation) >>= carrying_out
+
+    with_nans : (nans : ℕ) → Refines setting Same (planned new nans) (planned old nans)
+    with_nans nans =
+        plan_refines setting
+          (plan_after destination _ _ λ ty. kept_plan context old new carries ty nans operation)
+
+    has_no_plan : (source : Operand) (it : Option Ty)
+        → becomes_bytes operation ≡ some source
+        → read context old source ≡ none
+        → bind it (λ ty. plan_for context old ty 0 operation) ≡ none
+    has_no_plan source (some ty) p unset = needs_its_bytes context old ty operation source p unset
+    has_no_plan _ none _ _ = refl
+
+    by_value : (source : Operand)
+        → becomes_bytes operation ≡ some source
+        → Kept (read context old source) (read context new source)
+        → Refines setting Same
+            (choose_nans (read context new source) >>= planned new)
+            (choose_nans (read context old source) >>= planned old)
+    by_value _ _ (unchanged p) = refines_unless (unchanged (ap choose_nans p)) with_nans
+    by_value source p (was_faulty unset) =
+        source_is
+          ((λ i. choose_nans (unset i) >>= planned old)
+            ∙ pure-bind 0 (planned old)
+            ∙ (λ i. or_fault (has_no_plan source destination p unset i) >>= carrying_out)
+            ∙ fault-bind carrying_out)
+          refines_fault
+
+    by_operand : (it : Option Operand)
+        → becomes_bytes operation ≡ it
+        → Refines setting Same
+            (choose_nans (bind it (read context new)) >>= planned new)
+            (choose_nans (bind it (read context old)) >>= planned old)
+    by_operand (some source) p = by_value source p (kept_read context old new carries source)
+    by_operand none _ = refines_unless (unchanged refl) with_nans

@@ -1,0 +1,205 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Moving many elements at once. Each method panics if its positions or lengths don't fit.
+
+use super::{MutSlice, copy_run, range};
+use crate::mem;
+use crate::ops::RangeBounds;
+use crate::slice::slots::{LEAST_IN_BULK, clone_over, clones_in_bulk};
+use crate::slot::{Slot, empty_array, move_from, move_within, with_slots};
+
+impl<'a, T> MutSlice<'a, T> {
+    #[track_caller]
+    pub fn rotate_left(self, count: usize)
+        ensures { self.new ≡ drop count self.old ++ take count self.old }
+        panics_only_if { length self.old < count }
+    {
+        if self.len() < count {
+            crate::panicking::abort("range out of bounds");
+        }
+        if rotate_if_short(self, count) {
+            return;
+        }
+        let (front, rest) = self.split_at_mut(count);
+        front.reverse();
+        rest.reverse();
+        self.reverse();
+    }
+
+    #[track_caller]
+    pub fn rotate_right(self, count: usize)
+        ensures { let others = length self.old - count in self.new ≡ drop others self.old ++ take others self.old }
+        panics_only_if { length self.old < count }
+    {
+        let len = self.len();
+        if len < count {
+            crate::panicking::abort("range out of bounds");
+        }
+        self.rotate_left(len - count);
+    }
+
+    /// The two ranges may overlap.
+    #[track_caller]
+    pub fn copy_within<R: RangeBounds<usize> + Drop>(self, source: R, target: usize)
+    where
+        T: Copy,
+        ensures {
+            specs.bound.Picks (R-RangeBounds.starts_at source) (R-RangeBounds.ends_at source) (length self.old)
+                λ start end.
+                    target + (end - start) ≤ length self.old
+                    × (self.new ≡ take target self.old
+                        ++ (take (end - start) (drop start self.old) ++ drop (target + (end - start)) self.old))
+        }
+        panics_only_if {
+            specs.bound.Misses (R-RangeBounds.starts_at source) (R-RangeBounds.ends_at source) (length self.old)
+                (λ start end. target + (end - start) ≤ length self.old)
+            ⊎ R-RangeBounds.start_bound-allows this-call (record { now = source }) panic
+            ⊎ R-RangeBounds.end_bound-allows this-call (record { now = source }) panic
+            ⊎ R-Drop.drop-allows this-call source panic
+        }
+    {
+        let len = self.len();
+        let picked = range(source, ..len);
+        let count = picked.end - picked.start;
+        if target > len - count {
+            crate::panicking::abort("range out of bounds");
+        }
+        copy_run(self, picked.start, target, count);
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn clone_from_slice(self, source: &[T])
+    where
+        T: Clone + Drop,
+        ensures { specs.clone.AreClones T-Clone.is_clone source.now self.new }
+        panics_only_if { ¬ (length self.old ≡ length source.now) ⊎ bounds-panic }
+    {
+        if self.len() != source.len() {
+            crate::panicking::abort("the slices' lengths differ");
+        }
+        if LEAST_IN_BULK <= source.len() && clones_in_bulk::<T>() {
+            clone_over(self, source)
+        } else {
+            self.clone_each_from(source)
+        }
+    }
+
+    #[inline]
+    fn clone_each_from(self, source: &[T])
+    where
+        T: Clone + Drop,
+        requires { length self.old ≡ length source.now }
+        ensures { specs.clone.AreClones T-Clone.is_clone source.now self.new }
+    {
+        let len = source.len();
+        let mut index = 0;
+        while index < len {
+            self[index] = T::clone(&source[index]);
+            index += 1;
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn swap_with_slice(self, other: &mut [T])
+        ensures { (self.new ≡ other.old) × (other.new ≡ self.old) }
+        panics_only_if { ¬ (length self.old ≡ length other.old) }
+    {
+        if other.len() != self.len() {
+            crate::panicking::abort("the slices' lengths differ");
+        }
+        self.swap_each_with(other)
+    }
+
+    #[inline]
+    fn swap_each_with(self, other: &mut [T])
+        requires { length self.old ≡ length other.old }
+        ensures { (self.new ≡ other.old) × (other.new ≡ self.old) }
+    {
+        let len = self.len();
+        let mut index = 0;
+        while index < len {
+            mem::swap(&mut self[index], &mut other[index]);
+            index += 1;
+        }
+    }
+
+    #[partial]
+    pub fn fill_with<F: FnMut() -> T + Unconditional + Drop>(self, mut make: F)
+    where
+        T: Drop,
+    {
+        for item in self {
+            *item = make();
+        }
+    }
+}
+
+/// Shorter slices are reversed as quickly.
+const LEAST_FOR_SPARE: usize = 17;
+
+/// Whether it rotated the elements. It leaves them alone if both sides are long.
+#[inline]
+fn rotate_if_short<T>(items: &mut [T], count: usize) -> bool
+    requires { count ≤ length items.old }
+    ensures rotates { result ≡ true → items.new ≡ drop count items.old ++ take count items.old }
+    ensures keeps { result ≡ false → items.new ≡ items.old }
+{
+    let (len, size) = (items.len(), size_of::<T>());
+    let shorter = count.min(len - count);
+    if shorter == 0 {
+        return true;
+    }
+    if shorter == 1 && size <= mem::MAX_HELD {
+        rotate_through::<T, 1>(items, count);
+    } else if len < LEAST_FOR_SPARE {
+        return false;
+    } else if size <= 1 && shorter <= 256 {
+        rotate_through::<T, 256>(items, count);
+    } else if 1 < size && size <= 8 && shorter <= 32 {
+        rotate_through::<T, 32>(items, count);
+    } else if 8 < size && size <= 32 && shorter <= 8 {
+        rotate_through::<T, 8>(items, count);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Its array takes up the stack only if it is called.
+#[inline(never)]
+fn rotate_through<T, const N: usize>(items: &mut [T], count: usize)
+    requires { count ≤ length items.old × min count (length items.old - count) ≤ N }
+    ensures { items.new ≡ drop count items.old ++ take count items.old }
+{
+    let mut spare = empty_array::<T, N>();
+    rotate_with(items, count, &mut spare);
+    mem::forget(spare);
+}
+
+/// The shorter side waits in `spare` while the other one moves.
+fn rotate_with<T>(items: &mut [T], count: usize, spare: &mut [Slot<T>])
+    requires { count ≤ length items.old × min count (length items.old - count) ≤ length spare.old }
+    ensures { items.new ≡ drop count items.old ++ take count items.old }
+{
+    let work = move |slots: &mut [Slot<T>]|
+        requires { count ≤ length slots.old × min count (length slots.old - count) ≤ length spare.old }
+        ensures { slots.new ≡ drop count slots.old ++ take count slots.old }
+    {
+        let spare = spare;
+        let others = slots.len() - count;
+        if count <= others {
+            let aside = spare.split_at_mut(count).0;
+            move_from(aside, slots.split_at_mut(count).0);
+            move_within(slots, count, 0, others);
+            return move_from(slots.split_at_mut(others).1, aside);
+        }
+        let aside = spare.split_at_mut(others).0;
+        move_from(aside, slots.split_at_mut(count).1);
+        move_within(slots, 0, others, count);
+        move_from(slots.split_at_mut(others).0, aside);
+    };
+    with_slots(items, work);
+}

@@ -1,0 +1,245 @@
+-- ===-- Implementation using the __builtin_XXX_inline ---------------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- The target's side of a loop that copies or fills: its pieces, and the registers as it leaves.
+pub mod Running
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand_theory.specs.Expanded use Flows, steps
+from Rattle.expand_theory.specs.Lemmas.Bulk.Fills.Stated use Fills
+from Rattle.expand_theory.specs.Lemmas.Bulk.Turns use len, to
+from Rattle.expand_theory.specs.Turning use Loop, Source, again, byte, loaded
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Scale, Size, Width
+from Rattle.mid.specs.Graph use Code, Graph, Line, branch, jump, plain
+from Rattle.mid.specs.Meaning use
+    Regs, State, address, apply, effect, finish, operand, set, state, step, write
+from Rattle.mid.types use
+    Addr, Base, BinOp, Cond, Index, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.wide_run.specs.Lemmas.Lending use writes_reads
+from Rattle.wide_run.specs.Run use Mem, go, load, perm_of, refill, store, stuck as halt
+from RattleIntegers.Integer use pos, ℤ
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes, store_bytes, update
+from RattleLemmas.Proofs.Tests use Passes-ltb, true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from native.Bool use ltb
+from native.Decide use ℕ_discrete
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+
+pub data Made : Type 0 where
+  copied : Reg → Made
+  filled : Reg → Made
+
+abbrev pub past : Reg → Reg → ℤ → Addr
+past base by disp = record { base = Base.Reg base; index = Index.Scaled by Scale.X1; disp = disp }
+
+abbrev pub piece : Reg → Reg → Reg → List Line → List Line
+piece dst by from rest =
+    plain (Inst.Copy (past dst by (pos 0)) (past from by (pos 0)) 16 true) ∷ rest
+
+abbrev pub small : Reg → Reg → Reg → Width → Line
+small dst by from w =
+    plain (Inst.Copy (past dst by (pos 0)) (past from by (pos 0)) (bytes (width w)) true)
+
+abbrev pub wide : BinOp → Reg → Reg → Operand → Line
+wide op d a b = plain (Inst.Bin op Size.S64 d (Operand.Reg a) b)
+
+abbrev pub words : Cond → Reg → Operand → Test
+words c a b = Test.Int c Width.W64 (Operand.Reg a) b
+
+abbrev pub made_reg : Made → Reg
+made_reg (copied r) = r
+made_reg (filled r) = r
+
+abbrev pub reload : Loop → Source → List Line → List Line
+reload l (loaded from d) rest = plain (Inst.Load l.w d l.to) ∷ rest
+reload l (byte v) rest = rest
+reload l (again from d) rest = plain (Inst.Load l.w d l.to) ∷ rest
+
+-- the lines that leave the loop's registers as its last turn does
+abbrev pub leaving : Loop → Reg → List Line
+leaving l end =
+    wide BinOp.Sub l.at end (Operand.Imm 1)
+    ∷ reload l l.source
+        [ wide BinOp.Add l.sum l.at (Operand.Imm 1), plain (Inst.Move l.phi (Operand.Reg l.sum)) ]
+
+-- the block that repeats, and the block after it
+abbrev pub round_code : Reg → Reg → Reg → Reg → ℕ → ℕ → Code
+round_code dst last done from body tail =
+    (piece dst done from [ wide BinOp.Add done done (Operand.Imm 16) ],
+      branch (words Cond.Ult done (Operand.Reg last)) body tail)
+
+abbrev pub final_code : Loop → Reg → Reg → Reg → Reg → Code
+final_code l end dst last from = (piece dst last from (leaving l end), jump l.exit)
+
+-- the address that a register holds
+abbrev pub at_reg : Reg → Addr
+at_reg r = record { base = Base.Reg r; index = Index.None; disp = pos 0 }
+
+-- one line copies a range of a length known as the code is written
+abbrev pub line_code : Loop → Reg → Reg → Reg → ℕ → Code
+line_code l end dst from len =
+    (plain (Inst.Copy (at_reg dst) (at_reg from) len false) ∷ leaving l end, jump l.exit)
+
+pub record Span : Type 0 where
+  pub end : Reg
+  pub dst : Reg
+  pub span : Reg
+  pub last : Reg
+  pub done : Reg
+
+abbrev pub Holds : Graph → ℕ → (Graph → Code → Type 0) → Type 0
+Holds G b Q = (c : Code) × (get_elem? G.blocks b ≡ some c) × Q G c
+
+-- the code for each length, in registers from r on
+mod _ (l : Loop) where
+  abbrev pub Two : ℕ → Span → Reg → Width → Graph → Code → Type 0
+  Two r s from w G c =
+      (x : Reg) × (r ≤ x.id)
+      × (c ≡ (small s.dst s.done from w
+              ∷ wide BinOp.Sub x s.span (Operand.Imm (bytes (width w)))
+              ∷ small s.dst x from w
+              ∷ leaving l s.end,
+            jump l.exit))
+
+  abbrev pub Short : ℕ → Span → Reg → Graph → Code → Type 0
+  Short r s from G c =
+      (eight four : ℕ) × (c ≡ ([], branch (words Cond.Uge s.span (Operand.Imm 8)) eight four))
+      × Holds G eight (Two r s from Width.W64)
+      × Holds G four (Two r s from Width.W32)
+
+  abbrev pub Long : Span → Reg → ℕ → Graph → Code → Type 0
+  Long s from body G c =
+      (tail : ℕ) × (c ≡ round_code s.dst s.last s.done from body tail)
+      × (get_elem? G.blocks tail ≡ some (final_code l s.end s.dst s.last from))
+
+  -- in the block b: with `big` the range is known to be 16 bytes or more, so its pieces need no
+  -- test
+  abbrev pub Copying : ℕ → Span → Reg → Bool → ℕ → Graph → Code → Type 0
+  Copying r s from big b G c =
+      ((big ≡ true) × Long s from b G c)
+      ⊎ ((many few : ℕ) × (c ≡ ([], branch (words Cond.Uge s.span (Operand.Imm 16)) many few))
+          × Holds G many (Long s from many)
+          × Holds G few (Short r s from))
+
+  abbrev pub Filling : ℕ → Span → Reg → Bool → Graph → Code → Type 0
+  Filling r s word big G c =
+      (after : ℕ) × Fills (record { to = s.dst; word = Operand.Reg word; len = s.span }) none r
+        (cond big 16 4) (2 ^ 64 - 1) after G c
+      × (get_elem? G.blocks after ≡ some (leaving l s.end, jump l.exit))
+
+  abbrev pub ByLength : ℕ → Span → Made → Bool → ℕ → Graph → Code → Type 0
+  ByLength r s (copied from) big b = Copying r s from big b
+  ByLength r s (filled word) big b = Filling r s word big
+
+pub address-past : (area : ℕ) (ρ : Regs) (base by : Reg) (d a o : ℕ)
+    → ρ base.id ≡ a
+    → ρ by.id ≡ o
+    → d < 16
+    → a + o + d < 2 ^ 64
+    → address area ρ (past base by (pos d)) ≡ a + (o + d)
+unfolding address
+address-past area ρ base by d a o p q small fits = rw (p, q) omega
+
+pub store-effect : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (v : Operand) (x : ℕ)
+    → address area ρ a ≡ x
+    → x + bytes (width w) < 2 ^ 64
+    → Passes (allowed can_write (perm_of m) (bytes (width w)) x)
+    → effect area ρ m (Inst.Store w a v)
+      ≡ some (write (refill m (store_bytes m.at (bytes (width w)) x (operand ρ v)) m.world))
+unfolding effect store
+store-effect area ρ m w a v x is fits can = rw (is,
+    true_of_Passes (ltb (x + bytes (width w)) (2 ^ 64)) (Passes-ltb _ _ fits),
+    true_of_Passes (allowed can_write (perm_of m) (bytes (width w)) x) can)
+
+pub load-effect : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (d : Reg) (a : Addr) (x : ℕ)
+    → address area ρ a ≡ x
+    → x + bytes (width w) < 2 ^ 64
+    → Passes (allowed can_read (perm_of m) (bytes (width w)) x)
+    → effect area ρ m (Inst.Load w d a) ≡ some (set d.id (load_bytes m.at (bytes (width w)) x))
+unfolding effect load
+load-effect area ρ m w d a x is fits can = rw (is,
+    true_of_Passes (ltb (x + bytes (width w)) (2 ^ 64)) (Passes-ltb _ _ fits),
+    true_of_Passes (allowed can_read (perm_of m) (bytes (width w)) x) can)
+
+pub address-at : (area : ℕ) (ρ : Regs) (r : Reg) (a : ℕ)
+    → ρ r.id ≡ a
+    → a < 2 ^ 64
+    → address area ρ (at_reg r) ≡ a
+unfolding address
+address-at area ρ r a is low = rw is omega
+
+copy-effect : (area : ℕ) (ρ : Regs) (m : Mem) (d x : Reg) (n t f : ℕ)
+    → ρ d.id ≡ t
+    → ρ x.id ≡ f
+    → t + n < 2 ^ 64
+    → f + n < 2 ^ 64
+    → allowed can_read (perm_of m) n f ≡ true
+    → allowed can_write (perm_of m) n t ≡ true
+    → effect area ρ m (Inst.Copy (at_reg d) (at_reg x) n false)
+      ≡ some (write (refill m (store_bytes m.at n t (load_bytes m.at n f)) m.world))
+unfolding effect load store
+copy-effect area ρ m d x n t f has_d has_x fits_t fits_f may_read may_write =
+    rw (address-at area ρ d t has_d omega, address-at area ρ x f has_x omega,
+        true_of_Passes (ltb (f + n) (2 ^ 64)) (Passes-ltb _ _ fits_f),
+        true_of_Passes (ltb (t + n) (2 ^ 64)) (Passes-ltb _ _ fits_t), may_read, may_write)
+      refl
+
+-- what may be written may be read
+readable : (m : Mem) (x : ℕ) → Passes (can_write (perm_of m x)) → Passes (can_read (perm_of m x))
+readable m x h = writes_reads _ h
+
+all_but_one :
+    (w : Width) (n : ℕ) → 0 < n → (n - 1) * bytes (width w) ≡ n * bytes (width w) - bytes (width w)
+all_but_one Width.W8 n l = omega
+all_but_one Width.W16 n l = omega
+all_but_one Width.W32 n l = omega
+all_but_one Width.W64 n l = omega
+
+within_count : (w : Width) (c : ℕ) → 0 < c → bytes (width w) ≤ c * bytes (width w)
+within_count Width.W8 c h = omega
+within_count Width.W16 c h = omega
+within_count Width.W32 c h = omega
+within_count Width.W64 c h = omega
+
+pub small_size : (w : Width) → bytes (width w) ≤ 8
+small_size Width.W8 = omega
+small_size Width.W16 = omega
+small_size Width.W32 = omega
+small_size Width.W64 = omega
+
+mod _ (G : Graph) (area : ℕ) (P : State → Mem → Type 0) where
+  pub sets : (i : Inst) (c : Code) (ρ : Regs) (m : Mem) (d v : ℕ)
+      → effect area ρ m i ≡ some (set d v)
+      → Flows G P (state c (update ρ d v) area) m
+      → Flows G P (state (plain i ∷ c.0, c.1) ρ area) m
+  unfolding step
+  sets i c ρ m d v p k = steps _ m (ap (apply c ρ area m) p) λ z. k
+
+  pub writes : (i : Inst) (c : Code) (ρ : Regs) (m m' : Mem)
+      → effect area ρ m i ≡ some (write m')
+      → Flows G P (state c ρ area) m'
+      → Flows G P (state (plain i ∷ c.0, c.1) ρ area) m
+  unfolding step
+  writes i c ρ m m' p k = steps _ m' (ap (apply c ρ area m) p) λ z. k
+
+  pub jumps : (l : ℕ) (c : Code) (ρ : Regs) (m : Mem)
+      → get_elem? G.blocks l ≡ some c
+      → Flows G P (state c ρ area) m
+      → Flows G P (state ([], jump l) ρ area) m
+  unfolding step finish
+  jumps l c ρ m q k =
+      steps _ m
+        (ap (λ (o : Option Code). elim o [ none ↦ halt | some x ↦ go (λ z. state x ρ area) m ]) q)
+        λ z. k

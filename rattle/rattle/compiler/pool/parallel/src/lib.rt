@@ -1,0 +1,273 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Parallel forms of the cheap steps between passes, such as filtering a list or filling a table.
+//!
+//! No result depends on the number of threads. A short list stays on the caller's thread.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+ghost { from RattleLemmas.Options use IsNone, IsSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+mod search;
+mod shards;
+mod sort;
+
+use limits::CHEAP_STEPS_PER_TASK;
+use pool::Pool;
+pub use search::Reached;
+pub use shards::{Numbered, Shard, Shards, Table, shard_count};
+pub use sort::{SortKey, sort_by_hash};
+use std::sync::Mutex;
+
+/// Cuts a list into pieces of this size.
+#[never_panics]
+pub fn pieces<T>(list: &[T], size: usize) -> Vec<&[T]> {
+    let mut pieces = Vec::new();
+    let mut rest = list;
+    while !rest.is_empty() {
+        let (front, back) = rest.split_at(rest.len().min(size.max(1)));
+        pieces.push(front);
+        rest = back;
+    }
+    pieces
+}
+
+/// The same, for a list that is used up.
+#[never_panics]
+pub fn into_pieces<T: Drop>(list: Vec<T>, size: usize) -> Vec<Vec<T>> {
+    let (mut pieces, mut last) = (Vec::new(), Vec::new());
+    for it in list {
+        last.push(it);
+        if last.len() >= size {
+            pieces.push(std::mem::replace(&mut last, Vec::new()));
+        }
+    }
+    pieces.push(last);
+    pieces
+}
+
+/// At most `most`, and less where that would leave threads idle.
+#[never_panics]
+pub fn task_size(pool: &Pool, len: usize, most: usize) -> usize {
+    len.div_ceil(pool.threads().max(1)).min(most).max(most / 4)
+}
+
+#[never_panics]
+pub fn tasks<'a, T>(pool: &Pool, list: &'a [T], most: usize) -> Vec<&'a [T]> {
+    pieces(list, task_size(pool, list.len(), most))
+}
+
+/// For work that takes well under a microsecond an entry.
+#[never_panics]
+pub fn cheap_tasks<'a, T>(pool: &Pool, list: &'a [T]) -> Vec<&'a [T]> {
+    tasks(pool, list, CHEAP_STEPS_PER_TASK)
+}
+
+/// A piece by its position. The borrow checker doesn't cover a list of pieces whose entries borrow.
+#[derive(Clone, Copy)]
+pub struct Cut {
+    start: usize,
+    end: usize,
+    ghost ordered: { start ≤ end },
+}
+
+impl Cut {
+    #[inline]
+    #[total]
+    pub fn start(self) -> usize
+        ensures { result ≡ self.start }
+    {
+        self.start
+    }
+
+    #[inline]
+    #[total]
+    pub fn end(self) -> usize
+        ensures { result ≡ self.end }
+    {
+        self.end
+    }
+
+    #[total]
+    pub fn within<T>(self, list: &[T]) -> &[T]
+        requires { self.end ≤ length list.now }
+    {
+        &list[self.start..self.end]
+    }
+}
+
+#[never_panics]
+pub fn cuts(len: usize, size: usize) -> Vec<Cut>
+    ensures { All (λ cut. cut.end ≤ len) result }
+{
+    let (mut cuts, mut start) = (Vec::new(), 0usize);
+    while start < len {
+        let end = start.saturating_add(size.max(1)).min(len);
+        cuts.push(Cut { start, end });
+        start = end;
+    }
+    cuts
+}
+
+#[never_panics]
+pub fn cheap_cuts(pool: &Pool, len: usize) -> Vec<Cut>
+    ensures { All (λ cut. cut.end ≤ len) result }
+{
+    cuts(len, task_size(pool, len, CHEAP_STEPS_PER_TASK))
+}
+
+#[never_panics]
+pub fn slices<T>(lists: &[Vec<T>]) -> Vec<&[T]> {
+    let mut slices = Vec::with_capacity(lists.len());
+    for list in lists {
+        slices.push(list.as_slice());
+    }
+    slices
+}
+
+#[never_panics]
+pub fn concat<T: Drop>(lists: Vec<Vec<T>>) -> Vec<T> {
+    let mut all = Vec::new();
+    for mut list in lists {
+        if all.is_empty() {
+            all = list;
+        } else {
+            all.append(&mut list);
+        }
+    }
+    all
+}
+
+#[never_panics]
+pub fn unzip<A: Drop, B: Drop>(pairs: Vec<(A, B)>) -> (Vec<A>, Vec<B>) {
+    let (mut firsts, mut seconds) = (
+        Vec::with_capacity(pairs.len()),
+        Vec::with_capacity(pairs.len()),
+    );
+    for (first, second) in pairs {
+        firsts.push(first);
+        seconds.push(second);
+    }
+    (firsts, seconds)
+}
+
+/// Work that uses up its input. It runs under a lock, so it must not wait.
+pub trait Job: Send + Drop {
+    type Output: Send + Drop;
+
+    fn run(self) -> Self::Output;
+}
+
+#[never_panics]
+pub fn run_all<J: Job>(pool: &Pool, jobs: Vec<J>) -> Vec<J::Output>
+    requires run_never_panics { (call : _) (job : _) → J-Job.run-allows call job panic → ⊥ }
+    ensures { length result ≡ length jobs }
+{
+    let cells = into_cells(jobs);
+    pool.map(
+        &cells,
+        |cell|
+            panics_only_if { (job : _) × J-Job.run-allows this-call job panic }
+        { run_in_place(cell) },
+    );
+    into_outputs(cells)
+}
+
+/// A job, or what it gave. So the outputs are right under any schedule.
+#[derive(Drop)]
+struct Stage<J, U> {
+    waiting: Option<J>,
+    output: Option<U>,
+    ghost has_one: { IsNone waiting → IsSome output },
+}
+
+impl<J: Job> Stage<J, J::Output> {
+    #[never_panics]
+    fn new(job: J) -> Self {
+        Stage {
+            waiting: Some(job),
+            output: None,
+        }
+    }
+
+    fn run(&mut self)
+        ensures { IsSome self.new.output }
+        panics_only_if { (job : _) × J-Job.run-allows this-call job panic }
+    {
+        if let Some(job) = self.waiting.take() {
+            std::mem::forget(self.output.replace(job.run()));
+        }
+    }
+
+    #[never_panics]
+    fn finish(mut self) -> J::Output {
+        self.run();
+        let Stage { waiting: _, output } = self;
+        output.unwrap()
+    }
+}
+
+#[never_panics]
+fn into_cells<J: Job>(jobs: Vec<J>) -> Vec<Mutex<Stage<J, J::Output>>>
+    ensures { length result ≡ length jobs }
+{
+    let mut cells = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        cells.push(Mutex::new(Stage::new(job)));
+    }
+    cells
+}
+
+/// No other thread wants the lock, so holding it costs nothing.
+fn run_in_place<J: Job>(cell: &Mutex<Stage<J, J::Output>>)
+    panics_only_if { (job : _) × J-Job.run-allows this-call job panic }
+{
+    cell.lock().run();
+}
+
+#[never_panics]
+fn into_outputs<J: Job>(cells: Vec<Mutex<Stage<J, J::Output>>>) -> Vec<J::Output>
+    ensures { length result ≡ length cells }
+{
+    let mut outputs = Vec::with_capacity(cells.len());
+    for cell in cells {
+        outputs.push(cell.into_inner().finish());
+    }
+    outputs
+}
+
+#[derive(Drop)]
+struct Garbage<T>(T);
+
+impl<T: Send + Drop> Job for Garbage<T> {
+    type Output = ();
+
+    #[never_panics]
+    fn run(self) {}
+}
+
+#[never_panics]
+pub fn drop_all<T: Send + Drop>(pool: &Pool, values: Vec<T>)
+    requires drop_never_panics { (call : _) (it : _) → T-Drop.drop-allows call it panic → ⊥ }
+{
+    let mut jobs = Vec::with_capacity(values.len());
+    for value in values {
+        jobs.push(Garbage(value));
+    }
+    run_all(pool, jobs);
+}
+
+/// For values that would be left to the process's exit, which gives memory back on one thread. Several
+/// threads do it side by side.
+#[never_panics]
+pub fn leave<T: Send + Drop>(pool: &Pool, values: Vec<T>)
+    requires drop_never_panics { (call : _) (it : _) → T-Drop.drop-allows call it panic → ⊥ }
+{
+    if !pool.frees_sooner() {
+        return std::mem::forget(values);
+    }
+    drop_all(pool, values);
+}

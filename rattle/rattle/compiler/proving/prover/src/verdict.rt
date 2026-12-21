@@ -1,0 +1,541 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The last step, which links the crates' theorems.
+
+mod assembling;
+pub(crate) mod assuming;
+mod layer;
+pub(crate) mod owners;
+mod quoting;
+pub(crate) mod staged;
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.antt.specs.Project use definitions_of, libraries_of };
+ghost { from Rattle.antt.specs.Term use term_of };
+ghost { from Rattle.base.specs.Item use item_id };
+ghost { from Rattle.prover.specs.Internal.Quoted use StaysDirect, backward, path_of };
+ghost { from Rattle.prover.specs.Internal.Routines use code_in };
+ghost {
+  from Rattle.prover.specs.Verdict use
+    HasRoutines, IsStated, StepsAreStated, WasChecked, claim_of, statement, statement_of,
+    steps_statement, steps_statement_of
+};
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleLemmas.Text use codes };
+ghost { from std.List use map };
+
+use crate::instances::{Added, find_added};
+use crate::layers::stack;
+use crate::layouts::{Shown, crate_is_typed, explain_untyped};
+use crate::link::routines::Routines;
+use crate::link::slices::{add_slices, cut_to_slices};
+use crate::select::find_missing;
+use crate::target::{all_for_the_build, for_the_build};
+use crate::verdict::staged::{
+    Host, define_crates, is_verified, keeps_steps, program_path, quote_limits,
+};
+use crate::{Error, Prover, Theorem};
+use antt::{Interface, Later, Module, Project, StoredInterface, Term};
+use base::{ItemId, ItemPath, Name};
+use codegen::{Named, Unit};
+use goals::Library;
+pub use layer::Assembled;
+use layer::{Layer, layers_of};
+use limits::CompilationConfig;
+use mir::Declaration;
+use quote::{cite, cons, nil, quote_id};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// MIR that antt has found to meet `main`'s contract, on x86-64 Linux with these limits.
+#[derive(Drop)]
+pub struct Verdict<level l> logic l {
+    crates: Vec<Unit>,
+    main: ItemId,
+    limits: CompilationConfig,
+    uses_avx512: bool,
+    assembly: Vec<Named<Vec<u8>>>,
+    references: Unit,
+    kept: Vec<Name>,
+    axioms: Vec<String>,
+    steps: Vec<ItemId>,
+    pub ghost was_checked: {
+        ∥ (WasChecked {l}) crates main limits uses_avx512
+          (map (λ it. (it.id, it.item)) assembly) axioms steps ∥₁
+    },
+}
+
+impl Prover {
+    /// Each theorem comes after those of its crate's dependencies. `proved` has each crate's interface.
+    pub fn check_program(
+        &self,
+        mut theorems: Vec<Theorem>,
+        proved: &[StoredInterface],
+        main_crate: &str,
+        limits: CompilationConfig,
+        allows_avx512: bool,
+    ) -> Result<Verdict, Vec<Error>>
+        panics_only_if { AnttMayPanic }
+        ensures { IfOk result λ it. allows_avx512 ≡ false → it.uses_avx512 ≡ false }
+    {
+        owners::check_program(&theorems)?;
+        cut_to_slices(&mut theorems);
+        let mut missing = find_missing(&theorems, main_crate);
+        missing.append(&mut find_too_deep(&theorems, limits));
+        missing.append(&mut find_total_and_relaxed(&theorems, main_crate));
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+
+        let stacked = stack(&theorems)?;
+        let added = find_added(&stacked).map_err(|error| vec![error])?;
+        let mut project = self.project();
+        add_interfaces(&mut project, proved);
+        add_slices(&mut project, &theorems, &added, &stacked);
+
+        let routines = Routines::of(&theorems);
+        routines.check_processor(allows_avx512)?;
+        add_typing_with(&mut project, &theorems, &routines, limits);
+
+        let stacked: Vec<&Theorem> = stacked.iter().map(|it| it.1).collect();
+        let (layers, assembled) = (layers_of(&stacked), routines.assembled());
+        let uses_avx512 = assembling::uses_avx512(&assembled, allows_avx512);
+        quoting::add_all(&mut project, &layers);
+        let steps = steps_of(&theorems, assembled.is_empty());
+        let program = program_theorem(
+            &theorems,
+            added,
+            &stacked,
+            &layers,
+            &assembled,
+            main_crate,
+            limits,
+            uses_avx512,
+            &steps,
+        );
+        project.add_module(program_path(), program);
+        let axioms = match self.check_generated(project) {
+            Ok(it) => it,
+            Err(errors) => {
+                let crates: Vec<&Theorem> = theorems.iter().collect();
+                return Err(explain_untyped(errors, &crates, limits));
+            }
+        };
+
+        Ok(Verdict {
+            crates: mir_of(layers),
+            main: main_of(main_crate),
+            limits,
+            uses_avx512,
+            assembly: assembling::code_of(assembled),
+            references: routines.references(),
+            kept: routines.kept(),
+            axioms,
+            steps,
+        })
+    }
+}
+
+impl Verdict {
+    /// The crates' layers, in the order that the theorem lists them.
+    #[total]
+    pub fn crates(&self) -> &[Unit]
+        ensures { result.now ≡ self.now.crates }
+    {
+        self.crates.as_slice()
+    }
+
+    #[total]
+    pub fn into_crates(self) -> Vec<Unit>
+        ensures { result ≡ self.crates }
+    {
+        self.crates
+    }
+
+    #[total]
+    pub fn main(&self) -> ItemId
+        ensures { result ≡ self.now.main }
+    {
+        self.main
+    }
+
+    /// The machine code that each `asm fn`'s stub calls.
+    #[total]
+    pub fn assembly(&self) -> &[Named<Vec<u8>>]
+        ensures { result.now ≡ self.now.assembly }
+    {
+        self.assembly.as_slice()
+    }
+
+    /// Each `asm fn`'s own body, under the id of what runs: its machine code, or else that body.
+    #[total]
+    pub fn references(&self) -> &Unit {
+        &self.references
+    }
+
+    /// The `asm fn`s whose bodies run, since the processor can't run their code.
+    #[total]
+    pub fn kept(&self) -> &[Name] {
+        self.kept.as_slice()
+    }
+
+    /// The functions whose calls a back end may compute as steps inside one block.
+    #[total]
+    pub fn steps(&self) -> &[ItemId] {
+        self.steps.as_slice()
+    }
+
+    /// Those of the logic that the proofs may use.
+    #[total]
+    pub fn axioms(&self) -> &[String]
+        ensures { result.now ≡ self.now.axioms }
+    {
+        self.axioms.as_slice()
+    }
+
+    #[total]
+    pub fn limits(&self) -> CompilationConfig
+        ensures { result ≡ self.now.limits }
+    {
+        self.limits
+    }
+
+    /// Whether the machine code may use AVX-512.
+    #[total]
+    pub fn uses_avx512(&self) -> bool
+        ensures { result ≡ self.now.uses_avx512 }
+    {
+        self.uses_avx512
+    }
+}
+
+/// Each theorem's steps, in the theorems' order. A verdict with `asm fn` routines lists none,
+/// since `KeepsAllSteps` speaks of a standalone program without foreign routines.
+#[never_panics]
+fn steps_of(theorems: &[Theorem], is_standalone: bool) -> Vec<ItemId> {
+    let mut steps = Vec::new();
+    if !is_standalone {
+        return steps;
+    }
+    for it in theorems {
+        for id in it.steps.as_slice() {
+            steps.push(*id);
+        }
+    }
+    steps
+}
+
+/// The crates whose theorems need a larger `max_type_depth`. antt's own refusal is harder to read.
+#[never_panics]
+fn find_too_deep(theorems: &[Theorem], limits: CompilationConfig) -> Vec<Error> {
+    let mut errors = Vec::new();
+    for it in theorems {
+        if it.type_depth > limits.max_type_depth() && it.lower.is_none() {
+            errors.push(Error::NeedsTypeDepth(it.krate.clone(), it.type_depth));
+        }
+    }
+    errors
+}
+
+const RELAXED_TYPES: [&str; 12] = [
+    "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool", "mut-T",
+];
+
+const RELAXED_ACCESSES: [&str; 4] = [
+    "relaxed_load",
+    "relaxed_store",
+    "relaxed_swap",
+    "relaxed_exchange",
+];
+
+pub(crate) const FENCES: [&str; 4] = [
+    "acquire_fence",
+    "release_fence",
+    "acquire_release_fence",
+    "seq_cst_fence",
+];
+
+#[never_panics]
+fn relaxing_functions() -> Vec<(ItemId, String)> {
+    let atomic = ItemId::root("core").child("sync").child("atomic");
+    let mut all = relaxed_accesses();
+    for name in FENCES {
+        all.push((atomic.child(name), format!("core::sync::atomic::{name}")));
+    }
+    all
+}
+
+#[never_panics]
+pub(crate) fn relaxed_accesses() -> Vec<(ItemId, String)> {
+    let plain = ItemId::root("core").child("sync").child("atomic").child("plain");
+    let mut all = Vec::new();
+    for ty in RELAXED_TYPES {
+        let own = format!("impl-Atomic-{ty}");
+        for name in RELAXED_ACCESSES {
+            let path = format!("core::sync::atomic::plain::{own}::{name}");
+            all.push((plain.child(&own).child(name), path));
+        }
+        if ty != "bool" && ty != "mut-T" {
+            let adding = format!("{own}-2");
+            let path = format!("core::sync::atomic::plain::{adding}::relaxed_fetch_add");
+            all.push((plain.child(&adding).child("relaxed_fetch_add"), path));
+        }
+    }
+    all
+}
+
+#[never_panics]
+fn find_total_and_relaxed(theorems: &[Theorem], main_crate: &str) -> Vec<Error> {
+    if !theorems
+        .iter()
+        .any(|it| it.krate.as_str() == main_crate && it.main_is_total)
+    {
+        return Vec::new();
+    }
+
+    let mut edges: BTreeMap<ItemId, Vec<ItemId>> = BTreeMap::new();
+    for theorem in theorems {
+        for it in theorem.mir.functions() {
+            let mut named = edges.remove(&it.id()).unwrap_or(Vec::new());
+            goals::in_function(it.item().get(), &mut named);
+            edges.insert(it.id(), named);
+        }
+        for it in theorem.mir.declarations() {
+            if let Declaration::Impl(implementation) = it.item().get() {
+                let (trait_id, mut methods) = (implementation.trait_id, Vec::new());
+                goals::in_impl(implementation, &mut methods);
+                for owner in [it.id(), trait_id] {
+                    let mut named = edges.remove(&owner).unwrap_or(Vec::new());
+                    named.extend_from_slice(methods.as_slice());
+                    edges.insert(owner, named);
+                }
+            }
+        }
+    }
+
+    let relaxing = relaxing_functions();
+    let (mut reached, mut pending) = (BTreeSet::new(), vec![main_of(main_crate)]);
+    while let Some(id) = pending.pop() {
+        if !reached.insert(id) {
+            continue;
+        }
+        if let Some((_, path)) = relaxing.iter().find(|it| it.0 == id) {
+            return vec![Error::TotalAndRelaxed(Name::new(main_crate), Name::new(path))];
+        }
+        if let Some(next) = edges.get(&id) {
+            pending.extend_from_slice(next.as_slice());
+        }
+    }
+    Vec::new()
+}
+
+fn add_interfaces<level l>(project: &mut Project, interfaces: &[StoredInterface])
+    logic l
+    ensures { (libraries_of {l}) project.new ≡ (libraries_of {l}) project.old }
+    panics_only_if { AnttMayPanic }
+{
+    for it in interfaces {
+        project.add_stored(it, Later::Shared);
+    }
+}
+
+/// The last comes first.
+#[never_panics]
+fn mir_of<level l>(layers: Vec<Layer>) -> Vec<Unit>
+    logic l
+    ensures { result ≡ (backward {l}) (λ it. it.mir) layers [] }
+{
+    let mut crates = Vec::new();
+    for Layer { mir, .. } in layers {
+        crates.insert(0, mir);
+    }
+    crates
+}
+
+/// The routines' stand-ins are a crate for the type check alone.
+fn add_typing_with<level l>(
+    project: &mut Project,
+    theorems: &[Theorem],
+    routines: &Routines,
+    limits: CompilationConfig,
+)
+    logic l
+    ensures { (StaysDirect {l}) ((libraries_of {l}) project.old) ((libraries_of {l}) project.new) }
+    panics_only_if { AnttMayPanic }
+{
+    if routines.is_empty() {
+        let typed: Vec<&Theorem> = theorems.iter().collect();
+        return add_typing(project, &typed, limits);
+    }
+    let stand_ins = routines.add_stand_ins(project);
+    let mut typed: Vec<&Theorem> = theorems.iter().collect();
+    typed.push(&stand_ins);
+    add_typing(project, &typed, limits);
+}
+
+/// A slice, or a crate whose typing step was skipped or ran with other limits, is checked here.
+fn add_typing<level l>(project: &mut Project, theorems: &[&Theorem], limits: CompilationConfig)
+    logic l
+    ensures { (StaysDirect {l}) ((libraries_of {l}) project.old) ((libraries_of {l}) project.new) }
+    panics_only_if { AnttMayPanic }
+{
+    let all: Vec<Shown<'_>> = theorems.iter().map(|it| Shown::by(*it)).collect();
+
+    let mut number: u32 = 0;
+    for &it in theorems {
+        add_typing_of(project, it, number, &all, limits);
+        number = number.saturating_add(1);
+    }
+}
+
+fn add_typing_of<level l>(
+    project: &mut Project,
+    theorem: &Theorem,
+    number: u32,
+    all: &[Shown<'_>],
+    limits: CompilationConfig,
+)
+    logic l
+    ensures { (StaysDirect {l}) ((libraries_of {l}) project.old) ((libraries_of {l}) project.new) }
+    panics_only_if { AnttMayPanic }
+{
+    if !matches!(theorem.typed_with, Some(own) if own.is_same(limits)) {
+        project.add_module(
+            theorem.place().path(Library::Typing),
+            crate_is_typed(theorem, number, all, limits),
+        );
+    } else if theorem.lower.is_none() {
+        project.add_interface(&Interface::from_bytes(theorem.typing.as_slice().to_vec()));
+    }
+}
+
+#[never_panics]
+fn main_of(main_crate: &str) -> ItemId
+    ensures { result ≡ item_id [ main_crate.now, codes "main" ] }
+{
+    ItemId::root(main_crate).child("main")
+}
+
+/// `theorem : IsVerified x86_64 limits linux_calls linux_loader code main main-guarantee`
+///
+/// With machine code, it is `IsVerifiedWith routines` of the same. `steps` is `KeepsAllSteps` of the steps.
+#[never_panics]
+fn program_theorem<level l>(
+    theorems: &[Theorem],
+    added: Vec<Added>,
+    stacked: &[&Theorem],
+    layers: &[Layer],
+    routines: &[Assembled],
+    main_crate: &str,
+    limits: CompilationConfig,
+    uses_avx512: bool,
+    steps: &[ItemId],
+) -> Module
+    logic l
+    ensures stated {
+        (IsStated {l})
+          (definitions_of result)
+          ((statement {l}) (length routines.now) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now)
+    }
+    ensures assembled {
+        0 < length routines.now
+        → (HasRoutines {l}) uses_avx512 (definitions_of result) (map (code_in {l}) routines.now)
+    }
+    ensures steps_stated {
+        (StepsAreStated {l})
+          (definitions_of result)
+          ((steps_statement {l}) limits ((backward {l}) (path_of {l}) layers.now []) main_crate.now steps.now)
+    }
+{
+    let mut program = Module::new();
+    program.take_level();
+    let host = Host {
+        limits,
+        has_routines: !routines.is_empty(),
+        has_imports: false,
+    };
+
+    let about = statement(routines, Term::Innermost(0), main_crate, limits);
+    define_crates(&mut program, theorems, added);
+    let proof = is_verified(&mut program, stacked, main_crate, &host);
+    let carried = quoting::carry(&mut program, layers, Term::lambda("code", about), proof);
+    all_for_the_build(&mut program);
+
+    let stated = statement(routines, quoting::code(layers), main_crate, limits);
+    let (stated, proof) = (for_the_build(stated), for_the_build(carried));
+    assembling::define(&mut program, routines, uses_avx512);
+    program.define_opaque("theorem", stated, proof, None);
+
+    let about = steps_about(Term::Innermost(0), main_crate, limits, steps);
+    let kept = keeps_steps(stacked, main_crate, &host, steps);
+    let kept = quoting::carry_again(Term::lambda("code", about), kept);
+    let stated = steps_about(quoting::code(layers), main_crate, limits, steps);
+    let (stated, kept) = (for_the_build(stated), for_the_build(kept));
+    program.define_opaque("steps", stated, kept, None);
+    program
+}
+
+#[never_panics]
+fn steps_about<level l>(
+    code: Term,
+    main_crate: &str,
+    limits: CompilationConfig,
+    steps: &[ItemId],
+) -> Term
+    logic l
+    ensures {
+        term_of result ≡ (steps_statement_of {l}) limits (term_of code) main_crate.now steps.now
+    }
+{
+    let (mut ids, mut rest) = (nil(), steps);
+    while let Some((last, before)) = rest.split_last() {
+        ids = cons(quote_id(*last), ids);
+        rest = before;
+    }
+    cite("RattleGuarantees", "Verified", "KeepsAllSteps")
+        .apply(cite("RattleLanguage", "Target", "x86_64"))
+        .apply(quote_limits(limits))
+        .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
+        .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))
+        .apply(code)
+        .apply(quote_id(main_of(main_crate)))
+        .apply(ids)
+}
+
+#[never_panics]
+fn claim<level l>(routines: &[Assembled]) -> Term
+    logic l
+    ensures { term_of result ≡ (claim_of {l}) (length routines.now) }
+{
+    if routines.is_empty() {
+        return cite("RattleGuarantees", "Verified", "IsVerified");
+    }
+    let all = Term::global(&program_path(), "routines");
+    cite("RattleRoutines", "Verified", "IsVerifiedWith").apply(all)
+}
+
+#[never_panics]
+fn statement<level l>(
+    routines: &[Assembled],
+    code: Term,
+    main_crate: &str,
+    limits: CompilationConfig,
+) -> Term
+    logic l
+    ensures {
+        term_of result ≡ (statement_of {l}) (length routines.now) limits (term_of code) main_crate.now
+    }
+{
+    let contracts = ItemPath::root("Rattle")
+        .child(main_crate)
+        .child("contracts");
+    claim(routines)
+        .apply(cite("RattleLanguage", "Target", "x86_64"))
+        .apply(quote_limits(limits))
+        .apply(cite("RattleLinux", "SystemCalls", "linux_calls"))
+        .apply(cite("RattleLinuxInputs", "Inputs", "linux_loader"))
+        .apply(code)
+        .apply(quote_id(main_of(main_crate)))
+        .apply(Term::global(&contracts, "main-guarantee"))
+}

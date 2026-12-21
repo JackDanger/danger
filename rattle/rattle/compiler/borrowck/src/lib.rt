@@ -1,0 +1,407 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The borrow checker: moves, mutability, loans and lifetimes, for one function at a time.
+//!
+//! `README.md` has the design.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+mod closures;
+mod context;
+mod error;
+mod facts;
+mod families;
+mod ids;
+mod impls;
+mod loans;
+mod moves;
+mod origins;
+mod range;
+mod regions;
+mod rules;
+mod signature;
+mod solution;
+mod tables;
+mod walk;
+mod witnesses;
+
+ghost { from Rattle.body.specs.Ranges use CanStart, IsInRange };
+ghost { from Rattle.borrowck.specs.Faults use IsRefused, KeepsFault, ListsIf };
+ghost { from Rattle.borrowck.specs.Ids.Body use AreOf, IsByPoint, body_of };
+ghost { from Rattle.borrowck.specs.Ids.Closures use InheritsFrom };
+ghost { from Rattle.borrowck.specs.Ids.Rows use StartBelow };
+ghost { from Rattle.borrowck.specs.Ids.Walk use IsWalk, IsWalkOf };
+ghost { from Rattle.borrowck.specs.Internal.Known.Scopes use Serves };
+ghost { from Rattle.known.specs.Bodies use AreReady };
+ghost { from Rattle.known.specs.Passing use Passed as Passed_ };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfErr, IfOk, IsErr, OnOk };
+
+use crate::families::members::limits_of;
+use crate::families::projections::decide_projections;
+pub use crate::signature::promised::check_returned_outlives;
+pub use crate::signature::returned::RealTypes;
+use crate::signature::returned::is_open;
+use crate::signature::unmet_bounds;
+use crate::witnesses::promises::read_promises;
+use base::{Diagnostics, Id, ItemId, ItemIndex, Span};
+use body::{Function, Ranged};
+use closures::{ClosureBounds, Order, PassedBounds, as_listed};
+use context::{Context, Known};
+pub use error::{Error, LoanKind, Subject, Use};
+pub use impls::{copies_fields, witnesses_fit_self};
+use known::{Admitted, Listing, admit, are_in_range};
+use loans::Loans;
+use moves::Moves;
+use regions::nth;
+use signature::lifetime_of;
+pub use solution::{Atom, LocalLifetime, Moment, Origin, Solution, Solved};
+use types::{Item, Lifetime, Tested};
+use walk::Walk;
+
+/// Like [`Scratch::check`], with a solution for each body if there is no error. Each has its body's
+/// position, and a closure's comes before its maker's.
+pub fn solve_item(
+    tested: &mut Tested<'_>,
+    local: &[Item],
+    bodies: &[(ItemId, &Function)],
+) -> Result<Vec<(usize, Solution)>, Diagnostics<Error>>
+    ensures some { IfErr result λ errors. 0 < length errors }
+    ensures positions { IfOk result λ it. StartBelow it (length bodies.now) }
+    ensures in_range { OnOk result (All (λ it. IsInRange it.1.now) bodies.now) }
+{
+    Scratch::new().solve(tested, local, bodies)
+}
+
+fn only(error: Error) -> Diagnostics<Error>
+    ensures { 0 < length result }
+{
+    let mut diagnostics = Diagnostics::new();
+    diagnostics.report(Span::new(0, 0), error);
+    diagnostics
+}
+
+/// Keeps its memory from one function to the next, and nothing else.
+#[derive(Drop)]
+pub struct Scratch {
+    walk: Walk,
+    moves: Moves,
+    loans: Loans,
+    errors: Vec<(Span, Error)>,
+
+    wants_solutions: bool,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        Scratch {
+            walk: Walk::new(),
+            moves: Moves::new(),
+            loans: Loans::new(),
+            errors: Vec::new(),
+            wants_solutions: false,
+        }
+    }
+
+    /// Call this before it serves other items.
+    pub fn forget_items(&mut self) {
+        self.walk.relations.promising = ItemIndex::new();
+    }
+
+    /// Each entry starts with this, so that nothing is left of an earlier one.
+    fn forgive(&mut self)
+        ensures { self.new.walk.relations.tables.refused ≡ 0 }
+    {
+        self.walk.relations.tables.forgive();
+        self.walk.relations.limits.clear();
+        self.walk.relations.unheld.is_tracked = false;
+        self.errors.clear();
+    }
+
+    fn report_fault(&self, out: &mut Diagnostics<Error>)
+        ensures { ListsIf self.now.walk.relations.tables out.new }
+    {
+        if let Err(fault) = self.walk.relations.tables.fault() {
+            out.report(Span::new(0, 0), fault);
+        }
+    }
+
+    /// Checks all the bodies that one function becomes. Its own is first, and `local` has the items
+    /// that its closures add.
+    pub fn check(
+        &mut self,
+        tested: &mut Tested<'_>,
+        local: &[Item],
+        bodies: &[(ItemId, &Function)],
+    ) -> Diagnostics<Error>
+        ensures { ListsIf self.new.walk.relations.tables result }
+    {
+        self.check_with(tested, local, bodies, &mut Vec::new())
+    }
+
+    fn check_with(
+        &mut self,
+        tested: &mut Tested<'_>,
+        local: &[Item],
+        bodies: &[(ItemId, &Function)],
+        solutions: &mut Vec<(usize, Solution)>,
+    ) -> Diagnostics<Error>
+        requires { StartBelow solutions.old (length bodies.now) }
+        ensures lists { ListsIf self.new.walk.relations.tables result }
+        ensures positions { StartBelow solutions.new (length bodies.now) }
+        ensures in_range { result ≡ [] → All (λ it. IsInRange it.1.now) bodies.now }
+    {
+        self.forgive();
+        if !are_in_range(bodies) {
+            return only(Error::IllFormed);
+        }
+        let mut listing = Listing::new();
+        let Some(admitted) = admit(tested, &mut listing, local, bodies, &[]) else {
+            return only(Error::IllFormed);
+        };
+        self.check_tested(&admitted, solutions)
+    }
+
+    /// Like [`Self::check`], for bodies that have been tested.
+    pub fn check_admitted(&mut self, admitted: &Admitted<'_>) -> Diagnostics<Error>
+        requires { Passed_ admitted.now }
+        ensures { ListsIf self.new.walk.relations.tables result }
+    {
+        self.forgive();
+        self.check_tested(admitted, &mut Vec::new())
+    }
+
+    fn check_tested(
+        &mut self,
+        admitted: &Admitted<'_>,
+        solutions: &mut Vec<(usize, Solution)>,
+    ) -> Diagnostics<Error>
+        requires passed { Passed_ admitted.now }
+        requires positions { StartBelow solutions.old (length admitted.now.bodies) }
+        ensures lists { ListsIf self.new.walk.relations.tables result }
+        ensures positions { StartBelow solutions.new (length admitted.now.bodies) }
+    {
+        let (known, bodies, inherited) = admitted.parts();
+        self.walk.relations.limits = limits_of(known.items(), bodies);
+        let mut diagnostics = self.check_all(known, bodies, inherited, solutions);
+
+        // A proof needs all of a type's lifetimes to last as long as it does, so that is tried first.
+        if !diagnostics.is_empty() {
+            self.walk.relations.unheld.is_tracked = true;
+            solutions.clear();
+            diagnostics = self.check_all(known, bodies, inherited, solutions);
+        }
+        self.report_fault(&mut diagnostics);
+        diagnostics
+    }
+
+    fn solve(
+        &mut self,
+        tested: &mut Tested<'_>,
+        local: &[Item],
+        bodies: &[(ItemId, &Function)],
+    ) -> Result<Vec<(usize, Solution)>, Diagnostics<Error>>
+        ensures refuses { IsRefused self.new.walk.relations.tables → IsErr result }
+        ensures some { IfErr result λ errors. 0 < length errors }
+        ensures lists { IfErr result (ListsIf self.new.walk.relations.tables) }
+        ensures positions { IfOk result λ it. StartBelow it (length bodies.now) }
+        ensures in_range { OnOk result (All (λ it. IsInRange it.1.now) bodies.now) }
+    {
+        self.wants_solutions = true;
+        let mut solutions = Vec::new();
+        let errors = self.check_with(tested, local, bodies, &mut solutions);
+        if errors.is_empty() {
+            Ok(solutions)
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn check_all(
+        &mut self,
+        known: Known<'_>,
+        bodies: &[(ItemId, Ranged<'_>)],
+        inherited: usize,
+        solutions: &mut Vec<(usize, Solution)>,
+    ) -> Diagnostics<Error>
+        requires ready { AreReady known inherited bodies.now }
+        requires positions { StartBelow solutions.old (length bodies.now) }
+        ensures fault { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+        ensures positions { StartBelow solutions.new (length bodies.now) }
+    {
+        let (mut closures, mut diagnostics) = (PassedBounds::new(), Diagnostics::new());
+
+        let mut order = Order::innermost_first(known, bodies, inherited);
+        while let Some((index, closure)) = order.next() {
+            let (id, function) = known.body_at(bodies, inherited, index);
+            let context = Context::new(known, id, function, &closures);
+            self.moves.run(&context, &mut diagnostics);
+            let read = self.analyze(&context);
+
+            let relations = &mut self.walk.relations;
+            let mut bounds = ClosureBounds::new(
+                &context,
+                relations,
+                closure,
+                order.is_method(index),
+                inherited,
+            );
+            let assumed = self.check_bounds(&context, &mut bounds);
+            read_late_errors(&self.walk, &context, read, &mut self.errors);
+            if let Some(solution) = self.finish(assumed, &mut diagnostics) {
+                solutions.push((index, solution));
+            }
+            closures.add(bounds);
+        }
+        *solutions = as_listed(&order, std::mem::take(solutions), bodies.len());
+        diagnostics
+    }
+
+    /// Gives how many of the relations' errors it has read.
+    fn analyze(&mut self, context: &Context<'_>) -> u32
+        requires start { CanStart (body_of context.now) }
+        requires drops { IsByPoint (body_of context.now) (length self.old.moves.may_drop) }
+        ensures walk { IsWalkOf context.now self.new.walk }
+        ensures fault { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+    {
+        let read = self.analyze_with(context, true);
+
+        // Reused evidence has its flows at an earlier step, so no loan can be followed through it.
+        if self.walk.relations.kept.differs
+            && !(self.errors.is_empty() && self.loans.by_path.is_empty())
+        {
+            self.errors.clear();
+            return self.analyze_with(context, false);
+        }
+        read
+    }
+
+    fn analyze_with(&mut self, context: &Context<'_>, may_reuse: bool) -> u32
+        requires start { CanStart (body_of context.now) }
+        requires drops { IsByPoint (body_of context.now) (length self.old.moves.may_drop) }
+        ensures drops { IsByPoint (body_of context.now) (length self.new.moves.may_drop) }
+        ensures walk { IsWalkOf context.now self.new.walk }
+        ensures fault { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+    {
+        let walk = &mut self.walk;
+        walk.run(
+            context,
+            self.moves.may_drop(),
+            self.wants_solutions,
+            may_reuse,
+        );
+        read_promises(&mut walk.relations, &context.scope);
+        decide_projections(&mut walk.relations, origins::static_origin());
+        walk.infer_openings(context);
+        let read = read_errors(&self.walk, context, 0, &mut self.errors);
+        self.loans.run(
+            context,
+            &self.walk.facts,
+            &mut self.walk.relations.tables,
+            &self.walk.relations.unheld,
+            &mut self.errors,
+        );
+        read
+    }
+
+    /// Gives the bounds that a closure passes to its maker. Any other that isn't met is an error.
+    fn check_bounds(
+        &mut self,
+        context: &Context<'_>,
+        passed: &mut ClosureBounds,
+    ) -> Vec<(Subject, Lifetime)>
+        requires ready { IsWalk self.old.walk }
+        requires serves { Serves context.now.scope self.old.walk.relations.tables }
+        requires body { AreOf (body_of context.now) self.old.walk.facts }
+        requires passed { passed.old.regions.end ≤ self.old.walk.relations.tables.regions }
+        requires inherits { InheritsFrom passed.old.inherited passed.old }
+        ensures walk { IsWalk self.new.walk }
+        ensures body { AreOf (body_of context.now) self.new.walk.facts }
+        ensures inherits {
+            (passed.new.inherited ≡ passed.old.inherited)
+            × InheritsFrom passed.new.inherited passed.new
+        }
+        ensures fault { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+    {
+        let (unmet, mut assumed) = (
+            unmet_bounds(&mut self.walk.relations, &context.scope),
+            Vec::new(),
+        );
+        let shown = passed.shown_by_maker(&self.walk.relations, &unmet);
+        self.walk.relations.assumptions.extend(&shown);
+
+        for bound in unmet.as_slice() {
+            let (longer, shorter) = (
+                self.walk.relations.subject(bound.longer),
+                lifetime_of(bound.shorter),
+            );
+            if passed.try_add(&self.walk.relations, *bound) || context.is_closure_as_function {
+                assumed.push((longer, shorter));
+            } else if !self.walk.relations.is_known(bound.longer, bound.shorter)
+                && !is_open(&self.walk.relations, *bound)
+                && !passed.try_add_stronger(&self.walk.relations, *bound, &mut assumed)
+            {
+                let span = self.walk.facts.span_of(context, bound.step);
+                self.errors.push((span, Error::MustOutlive { longer }));
+            }
+        }
+        assumed
+    }
+
+    fn report(&mut self, out: &mut Diagnostics<Error>)
+        ensures { self.new.walk ≡ self.old.walk }
+    {
+        for (span, error) in self.errors.as_slice() {
+            out.report(*span, *error);
+        }
+        self.errors.clear();
+    }
+
+    fn finish(
+        &mut self,
+        assumed: Vec<(Subject, Lifetime)>,
+        out: &mut Diagnostics<Error>,
+    ) -> Option<Solution>
+        requires ready { IsWalk self.old.walk }
+        ensures { KeepsFault self.old.walk.relations.tables self.new.walk.relations.tables }
+    {
+        self.report(out);
+
+        // The walk leaves traces exactly if solutions are wanted.
+        let walk = &mut self.walk;
+        if !walk.relations.tables.is_traced() {
+            return None;
+        }
+        Some(Solution::new(
+            &walk.facts,
+            &mut walk.relations,
+            &self.loans.by_path,
+            assumed,
+        ))
+    }
+}
+
+/// A late error may repeat an earlier one, and one is enough to refuse the body.
+fn read_late_errors(walk: &Walk, context: &Context<'_>, first: u32, out: &mut Vec<(Span, Error)>)
+    requires ready { IsWalk walk.now }
+    requires body { AreOf (body_of context.now) walk.now.facts }
+{
+    if out.is_empty() {
+        read_errors(walk, context, first, out);
+    }
+}
+
+fn read_errors(walk: &Walk, context: &Context<'_>, first: u32, out: &mut Vec<(Span, Error)>) -> u32
+    requires ready { IsWalk walk.now }
+    requires body { AreOf (body_of context.now) walk.now.facts }
+{
+    let reported = walk.relations.tables.errors();
+    for index in first..reported.len() {
+        let (step, error) = reported.get(Id::new(index));
+        out.push((walk.facts.span_of(context, step), error));
+    }
+    reported.len()
+}

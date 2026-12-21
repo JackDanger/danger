@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The sizes of a frame's parts.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.x64_refinement.specs.Convention use padded, type_size
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, is_pooled, local_repr, open_repr, pool_size, rank
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use has_lane_spare
+from Rattle.x64_refinement.specs.Internal.Prologue use fixed_size, is_open
+from Rattle.x64_refinement.specs.Lemmas.Activation use Activation, frame_base, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Invariant use buffer_size, room_size
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use is_monotone
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleLanguage.Syntax use Local, TermIndex
+from RattleLanguage.Types use Concrete, lookup
+from native.Bool use eqb
+from native.Nat use mul_right_comm
+from std.Bool use cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) where
+  -- `rsp` stays aligned, so a buffer takes a little more than its size.
+  abbrev pub buffer_room : Local → ℕ
+  buffer_room local = (buffer_size this local + 15) / 16 * 16
+
+  abbrev pub lanes_room : Local → ℕ
+  lanes_room local = (room_size this local + 15) / 16 * 16
+
+  -- A pool's second member takes the stack for all of them.
+  pub taken : Local → ℕ
+  taken local =
+      cond (is_pooled this.plan local)
+        (cond (eqb (rank this.plan local) 1) (buffer_room local * pool_size this.plan local) 0)
+        (buffer_room local + lanes_room local)
+
+  pub taken_alone : (local : Local)
+      → is_pooled this.plan local ≡ false
+      → taken local ≡ buffer_room local + lanes_room local
+  unfolding taken
+  taken_alone _ alone = rw alone
+
+  pub taken_by_second : (local : Local)
+      → is_pooled this.plan local ≡ true
+      → rank this.plan local ≡ 1
+      → taken local ≡ buffer_room local * pool_size this.plan local
+  unfolding taken
+  taken_by_second _ pooled is_second = rw (pooled, is_second)
+
+  pub taken_by_other : (local : Local)
+      → is_pooled this.plan local ≡ true
+      → ¬ (rank this.plan local ≡ 1)
+      → taken local ≡ 0
+  unfolding taken
+  taken_by_other local pooled is_other =
+      let differs : eqb (rank this.plan local) 1 ≡ false = grind_qf only is_other in
+      rw (pooled, differs)
+
+  taken_is_aligned : (local : Local) → taken local % 16 ≡ 0
+  taken_is_aligned local =
+      by_test (is_pooled this.plan local)
+        (λ pooled.
+          by_equality (rank this.plan local) 1
+            (λ is_second. omega only (taken_by_second local pooled is_second,
+              mul_right_comm ((buffer_size this local + 15) / 16) 16 (pool_size this.plan local)))
+            λ is_other. omega only (taken_by_other local pooled is_other))
+        λ alone. omega only (taken_alone local alone)
+
+  -- The stack below `rbp` once the first `count` locals are set up.
+  abbrev pub stack_after : (count : ℕ) → ℕ
+  stack_after zero = fixed_size this.plan
+  stack_after (suc local) = stack_after local + taken local
+
+  pub stack_grows : (a b : ℕ) → a ≤ b → stack_after a ≤ stack_after b
+  stack_grows = is_monotone stack_after λ _. omega only
+
+  pub stack_is_aligned : (count : ℕ) → stack_after count % 16 ≡ 0
+  stack_is_aligned zero = omega only
+  stack_is_aligned (suc local) = omega only (stack_is_aligned local, taken_is_aligned local)
+
+  pub no_buffer : (local : Local) (repr : Repr)
+      → local_repr this.plan local ≡ repr
+      → is_open repr ≡ false
+      → buffer_size this local ≡ 0
+  unfolding buffer_size
+  no_buffer _ (open_repr _) _ is_closed = absurd (cc only is_closed)
+  no_buffer _ _ is _ = rw is
+
+  pub room_cases : (local : Local)
+      → ((has_lane_spare this.plan local ≡ true) × (room_size this local ≡ buffer_size this local))
+        ⊎ ((has_lane_spare this.plan local ≡ false) × (room_size this local ≡ 0))
+  unfolding room_size
+  room_cases local =
+      by_test (has_lane_spare this.plan local) (λ has. inl (has, rw has))
+        λ lacks. inr (lacks, rw lacks)
+
+  pub size_of_buffer : (local : Local) (term : TermIndex) (ty : Concrete)
+      → local_repr this.plan local ≡ open_repr term
+      → lookup this.environment term ≡ some ty
+      → buffer_size this local ≡ padded (type_size (the_declarations this) ty + 1)
+  unfolding buffer_size
+  size_of_buffer _ _ _ is found = rw (is, found)
+
+  pub same_buffer_size : (a b : Local)
+      → local_repr this.plan a ≡ local_repr this.plan b
+      → buffer_size this a ≡ buffer_size this b
+  unfolding buffer_size
+  same_buffer_size _ _ same = rw same
+
+  -- Where the buffer of a local with no pool starts.
+  abbrev pub buffer_at : Local → ℕ
+  buffer_at local = frame_base this - (stack_after local + buffer_room local)
+
+  -- What the home of an open local has.
+  pub record IsWordFor (local : Local) (word : ℕ) : Type 0 where
+    pub if_alone : is_pooled this.plan local ≡ false → word ≡ buffer_at local
+    pub if_first :
+        is_pooled this.plan local ≡ true → rank this.plan local ≡ 0 → word ≡ buffer_room local
+    pub if_second :
+        is_pooled this.plan local ≡ true
+        → rank this.plan local ≡ 1
+        → word + stack_after (suc local) ≡ frame_base this
+
+  pub word_alone : {local word : ℕ}
+      → is_pooled this.plan local ≡ false
+      → word ≡ buffer_at local
+      → IsWordFor local word
+  word_alone alone same = record {
+    if_alone = λ _. same;
+    if_first = λ pooled. absurd (cc only (alone, pooled));
+    if_second = λ pooled. absurd (cc only (alone, pooled));
+  }

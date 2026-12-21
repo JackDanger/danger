@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that drops `store_one`'s store is wrong.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Encoding use constant, encode, head, opcode_bytes, rex_prefix
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Appends use split_text
+from Rattle.mir.specs.Items use function_of
+from Rattle.o3_interface.specs.Compiled use IsRight, host_of
+from Rattle.o3_refinement_tests.specs.Effects use only_returns, store_one
+from Rattle.o3_refinement_tests.specs.Lemmas.Entering use after_prologue, runs_when_typed
+from Rattle.o3_refinement_tests.specs.Lemmas.Lines use IsPlain, Line, line_moves
+from Rattle.o3_refinement_tests.specs.Lemmas.OneStep use
+    IsReserving, IsStill, after_reserve, has_function, may_return, no_step, past_reserve,
+    starts_at_entry
+from Rattle.o3_refinement_tests.specs.Lemmas.Refuting use
+    IsQuiet, entry, first, is_wrong, processor, starts_badly
+from Rattle.o3_refinement_tests.specs.Lemmas.SubtractLowered use plain
+from Rattle.o3_refinement_tests.specs.Lemmas.Trees use returns_value
+from Rattle.o3_refinement_tests.specs.Witness use Call, IsOffImage
+from Rattle.object.specs.Code use little_endian
+from Rattle.x64_refinement.specs.Convention use HasArgument, direct_passing, in_word, none_taken
+from Rattle.x64_refinement.specs.Instructions use Instruction, MovAbs, Rax, Rdi, Ret, Rsp
+from Rattle.x64_refinement.specs.Lemmas.Activation use EndsCall, StartsCall
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, represents_of_holds
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use Context, have_types, performs
+from RattleDenotation.Denotation use
+    Flow, and_then, normally, or_fault, returned_value, run_action, run_body
+from RattleDenotation.Expressions use Locals, store_action
+use RattleDenotation.Operations
+from RattleDenotation.Operations use Invocation, for_frame, on_memory, on_world, reserve
+from RattleDenotation.Program use tree_for
+from RattleFunction.Agreement use
+    Encodes, IsPublic, IsWellFormed, block_is, has_byte, is_own, is_private, is_real
+from RattleFunction.Frames use Frame, frames_after
+from RattleFunction.Function use CallSite, routine_of
+from RattleFunction.Operations use at_builtin, number, perform_local, resumed
+from RattleFunction.Processor use Setting, program_in
+from RattleFunction.Proofs.Blocks use set_changes, store_writes
+from RattleFunction.Proofs.Moves use has_reached_bytes, public_is_shared, store_keeps_private
+from RattleFunction.Simulation use encoding, the_cache
+from RattleInstances.Program use Program
+from RattleInstances.Thread use ThreadStep, calls, chooses, reserves, returns
+from RattleLanguage.Bytes use Bytes, in_range, number_bytes, overwrite, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, store
+from RattleLanguage.Options use any, bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Ty, u64, ◌⨾◌
+from RattleLanguage.Target use little_endian as in_order
+from RattleLanguage.Types use Declarations, scalar
+from RattleLanguage.Value use Byte, Pointer, Provenance, Value, no_provenance, ptr, uninit
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMemory.Memory use Block, Memory, MemoryChoice, has_address, holds_static, store_bytes
+from RattleMemory.Result use done
+from RattleTrees.Node use op, ret
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind, root-node
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.List use get_elem?, set
+from std.Bool use Bool, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## A store changes no block's place
+
+abbrev blank : Block → Block
+blank block = record block { contents = λ _. uninit }
+
+any_blank : (test : Block → Bool) (memory : Memory)
+    → any (λ it. test (blank it)) memory ≡ any test (map blank memory)
+any_blank _ [] = refl
+any_blank test (first ∷ rest) = ap (λ it. test (blank first) || it) (any_blank test rest)
+
+is_blank : (test : Block → Bool) (memory : Memory) (id : ℕ)
+    → block_is (λ it. test (blank it)) memory id ≡ block_is test (map blank memory) id
+is_blank _ [] _ = refl
+is_blank _ (_ ∷ _) zero = refl
+is_blank test (_ ∷ rest) (suc id) = is_blank test rest id
+
+same_block : (old new : Memory) (id : ℕ) (block : Block)
+    → map blank old ≡ map blank new
+    → get_elem? new id ≡ some block
+    → (other : Block) × (get_elem? old id ≡ some other) × (blank other ≡ blank block)
+same_block _ [] _ _ _ never = absurd (cc only never)
+same_block [] (_ ∷ _) _ _ never _ = absurd (cc only never)
+same_block (first ∷ _) (_ ∷ _) zero _ same found =
+    (first, refl, cc only (same, ap (λ it. bind it λ b. some (blank b)) found))
+same_block (_ ∷ rest) (_ ∷ more) (suc id) block same found =
+    same_block rest more id block (cc only same) found
+
+blank_set : (memory : Memory) (id : ℕ) (old new : Block)
+    → get_elem? memory id ≡ some old
+    → blank old ≡ blank new
+    → map blank memory ≡ map blank (set memory id new)
+blank_set [] _ _ _ _ _ = refl
+blank_set (first ∷ rest) zero old _ found same =
+    ap (λ it. it ∷ map blank rest) (ap blank (some-injective first old found) ∙ same)
+blank_set (first ∷ rest) (suc id) old new found same =
+    ap (λ it. blank first ∷ it) (blank_set rest id old new found same)
+
+stays_well_formed : (setting : Setting) (old new : Memory) (bytes : ℕ → ℕ)
+    → map blank old ≡ map blank new
+    → IsWellFormed setting old bytes
+    → IsWellFormed setting new bytes
+stays_well_formed setting old new _ same it =
+    let same_any = λ (test : Block → Bool).
+      any_blank test new ∙ ap (any test) (sym same) ∙ sym (any_blank test old) in
+    let same_is = λ (test : Block → Bool) (id : ℕ).
+      is_blank test new id ∙ ap (λ m. block_is test m id) (sym same) ∙ sym (is_blank test old id) in
+    record {
+      has_bytes = it.has_bytes;
+      has_image = it.has_image;
+      is_mapped = λ address is. it.is_mapped address (rw (same_any (has_byte address)) at is);
+      image_is_apart = λ address is.
+          rw (same_any λ block. has_byte address block && block.writable)
+            (it.image_is_apart address is);
+      cache_is_apart =
+          λ address is. rw (same_any (has_byte address)) (it.cache_is_apart address is);
+      has_statics = λ id block item found holds.
+          let (other, was, alike) = same_block old new id block same found in
+          subst
+            (λ (b : Block).
+              (is_real b ≡ true) × (b.addresses.start ≡ setting.image.static_address item))
+            alike (it.has_statics id other item was (ap (holds_static item) alike ∙ holds));
+      are_disjoint = λ id other address both.
+          it.are_disjoint id other address
+            (rw (same_is (has_byte address) id, same_is (has_byte address) other) at both);
+      owns_stack = λ id block address found has inside.
+          let (other, was, alike) = same_block old new id block same found in
+          sym (ap (is_own setting) alike)
+          ∙ it.owns_stack id other address was (ap (λ b. has_address b address) alike ∙ has) inside;
+    }
+
+-- ## The run
+
+abbrev one : Bytes
+one = number_bytes in_order 8 1 no_provenance
+
+abbrev IsStoring : Thread → Type 0
+IsStoring (at_builtin (on_world (Operations.plain _)) _ _) = Unit
+IsStoring _ = ⊥
+
+storing_stays : {program : Program} {thread next : Thread}
+    → ThreadStep program thread next
+    → ¬ (IsStoring thread)
+storing_stays (chooses _ _ _ _) never = never
+storing_stays (reserves _ _ _) never = never
+storing_stays (calls _ _ _) never = never
+storing_stays (returns _ _ _) never = never
+
+mod _ (pointer : Pointer) (it : Call store_one [ ptr pointer ] only_returns) (after : Memory)
+    (went : store_bytes it.start.memory pointer 8 8 one ≡ done after) where
+  abbrev declarations : Declarations
+  declarations = it.x86.setting.program.declarations
+
+  abbrev context : Context
+  context = plain declarations
+
+  abbrev site : CallSite
+  site = record {
+    callee = record { id = it.site.callee.id; generic_args = [] };
+    arguments = [ ptr pointer ];
+    result_type = scalar (Ty.int u64);
+    way = 0;
+    callers = [];
+  }
+
+  is_site : it.site ≡ site
+  is_site = λ i. record {
+    callee = record { id = it.site.callee.id; generic_args = it.is_direct.1 i };
+    arguments = it.has_types.0 i;
+    result_type = it.has_types.1 i;
+    way = it.is_direct.2 i;
+    callers = it.is_outermost i;
+  }
+
+  abbrev Describes : Provenance → Type 0
+  Describes = (the_cache (processor it) it.x86.setting).Describes it.start.tables
+
+  has_pointer :
+      Represents (IsPublic Describes it.start.memory) ((first it).register Rdi) (ptr pointer)
+  has_pointer =
+      let is_word : direct_passing declarations (scalar Ty.raw_pointer) ≡ in_word =
+        rw it.x86.is_linked.is_for_x86 in
+      represents_of_holds declarations it.x86.is_linked.is_for_x86 Describes it.start.memory _
+        (ptr pointer) _ refl (it.x86.follows.are_words it.start.cpu.registers Rdi)
+        (subst
+          (λ passing.
+            HasArgument it.x86.setting
+              (signature_in it.x86.linking it.x86.setting (routine_of site) site.arguments)
+              (first it) (encoding (processor it) it.x86.setting it.start)
+              (is_private it.x86.setting it.start.memory) passing (ptr pointer) none_taken)
+          is_word
+          (subst (λ own. StartsCall (host_of it.x86) own it.start) is_site
+            it.starts).is_call.passes.has_arguments.0)
+
+  abbrev zero_word : Value
+  zero_word = number u64 0
+
+  abbrev storing : Thread
+  storing = at_builtin (on_memory (store pointer 8 8 one)) (λ _. pure zero_word) []
+
+  abbrev tree : Computation
+  tree = after_prologue declarations store_one it.site
+
+  is_storing : resumed tree [] ≡ storing
+  is_storing =
+      let types = [ Ty.raw_pointer ] in
+      let locals : Locals = get_elem? [ ptr pointer ] in
+      let rest = Mir.return (Mir.constant (Ty.int u64) 0) ⨾ Mir.skip in
+      let finally = λ (flow : Flow). or_fault (returned_value context (Ty.int u64) flow) in
+      let is_small : pointer.address < 2 ^ 64 = omega only (has_pointer.0, has_pointer.1) in
+      let are_typed : have_types context [ ptr pointer ] types ≡ true =
+        rw it.x86.is_linked.is_for_x86 (grind_qf only is_small) in
+      let action : store_action context locals (Mir.deref (Mir.copy 0) (Ty.int u64))
+            (Mir.constant (Ty.int u64) 1) 0
+          ≡ performs (on_memory (store pointer 8 8 one)) λ _. some Value.unit =
+        rw it.x86.is_linked.is_for_x86 in
+      let then = λ (flow : Flow). and_then (run_body context types rest) flow >>= finally in
+      let o = on_memory (store pointer 8 8 one) in
+      ap (λ own. resumed (after_prologue declarations store_one own) []) is_site
+      ∙ ap (λ t. resumed t [])
+          (runs_when_typed declarations store_one site context refl refl refl are_typed
+            ∙ bind_assoc _ (and_then (run_body context types rest)) finally
+            ∙ ap (λ t. t >>= then)
+                (pure-bind 0 _
+                  ∙ ap (λ a. run_action a >>= λ _. pure (normally locals)) action
+                  ∙ node-bind (op (inl o) λ _. pure Value.unit) λ _. pure (normally locals))
+            ∙ node-bind _ then
+            ∙ ap (λ t. node (op (inl o) λ _. t))
+                (ap (λ t. t >>= then) (pure-bind Value.unit λ _. pure (normally locals))
+                  ∙ pure-bind (normally locals) then
+                  ∙ returns_value context types locals finally Mir.skip
+                      (Mir.constant (Ty.int u64) 0) zero_word refl))
+      ∙ ap (λ n. at_node n []) (root-node _)
+
+  abbrev reserving : Thread
+  reserving = at_builtin (reserve for_frame) (λ _. tree) []
+
+  abbrev Waits : Thread → Memory → ℕ → Type 0
+  Waits thread memory steps =
+      ((thread ≡ reserving) × (memory ≡ it.start.memory) × (steps ≡ it.start.steps))
+      ⊎ ((thread ≡ storing) × (memory ≡ it.start.memory) × (steps ≡ it.start.steps + 1))
+      ⊎ ((thread ≡ at_node (ret zero_word) []) × (memory ≡ after) × (steps ≡ it.start.steps + 2))
+
+  begins : it.start.thread ≡ reserving
+  begins =
+      it.starts.has_entered
+      ∙ ap
+          (λ found.
+            resumed
+              (tree_for it.x86.setting.program found
+                (Invocation.call it.site.callee it.site.arguments it.site.result_type))
+              it.site.callers)
+          (has_function it)
+      ∙ (rw it.is_outermost (ap (λ n. at_node n []) (root-node _)))
+
+  abbrev Stored : Memory → ℕ → Thread → Type 0
+  Stored memory steps
+        (at_builtin (on_world (Operations.plain (store to size align new))) next callers) =
+      (changed : Memory) × (store_bytes memory to size align new ≡ done changed)
+      × Waits (resumed (next tt) callers) changed (suc steps)
+  Stored _ _ _ = ⊥
+
+  by_operation :
+      (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller) (memory : Memory)
+      (steps : ℕ) (choice : MemoryChoice o)
+      → Stored memory steps (at_builtin (on_memory o) next callers)
+      → (answer : MemoryAnswer o) × (changed : Memory) × (perform_local memory o choice 0
+          ≡ done (answer, changed))
+        × Waits (resumed (next answer) callers) changed (suc steps)
+        × ((frames : List Frame)
+            → frames_after (at_builtin (on_memory o) next callers) frames ≡ frames)
+  by_operation (store _ _ _ _) _ _ _ _ _ (changed, is_done, waits) =
+      (tt, changed, rw is_done, waits, λ _. refl)
+  by_operation _ _ _ _ _ _ never = absurd never
+
+  abbrev line : List Instruction
+  line = [ MovAbs Rax 0, Ret ]
+
+  is_plain : IsPlain it line (entry it) (first it)
+  unfolding encode constant head rex_prefix opcode_bytes little_endian
+  is_plain =
+      let text = it.is_loaded.has_text in
+      (omega only, text, omega only, refl, tt, λ _ _ _. tt, λ _. refl, refl, (tt,
+        (split_text [ 0xb8, 0, 0, 0, 0 ] [ 0xc3 ] text).1, omega only, refl,
+        it.starts.is_call.passes.can_return, λ _ _ may. may, λ _. refl, refl, it.returns_to_trap))
+
+  is_refused : it.start.cpu.bytes pointer.address ≡ 0 → IsRight it.input it.needs only_returns → ⊥
+  is_refused is_zero is_right =
+      let Spot = Line line (entry it) (first it) in
+      let moves = line_moves it Spot line (entry it) (first it) is_plain λ _ _ on. on in
+      let (id, old, points, is_after) =
+        store_writes it.start.memory pointer 8 8 one after omega went in
+      let new = record old { contents = overwrite (range pointer.address 8) one old.contents } in
+      let is_quiet : (thread : Thread) (memory : Memory) (steps : ℕ)
+          → Waits thread memory steps
+          → IsQuiet thread =
+        λ _ _ _. elim [
+          | inl (same, _, _) ↦ subst⁻¹ IsQuiet same tt
+          | inr (inl (same, _, _)) ↦ subst⁻¹ IsQuiet same tt
+          | inr (inr (same, _, _)) ↦ subst⁻¹ IsQuiet same tt
+        ] in
+      let is_early : (thread : Thread) (memory : Memory) (steps : ℕ)
+          → Waits thread memory steps
+          → steps ≤ it.start.steps + 2 =
+        λ _ _ _. elim [
+          | inl (_, _, count) ↦ omega only count
+          | inr (inl (_, _, count)) ↦ omega only count
+          | inr (inr (_, _, count)) ↦ omega only count
+        ] in
+      let steps_on : (thread next : Thread) (memory : Memory) (steps : ℕ)
+          → Waits thread memory steps
+          → ThreadStep (program_in it.x86.setting) thread next
+          → Waits next memory (suc steps)
+            × ((frames : List Frame) → frames_after thread frames ≡ frames) =
+        λ _ _ _ _ waits step. elim waits [
+          | inl (same, kept, count) ↦
+              (inr (
+                  inl
+                    (past_reserve step (subst⁻¹ IsReserving same tt)
+                        ∙ ap after_reserve same
+                        ∙ is_storing,
+                      kept, omega only count)),
+                λ frames. ap (λ t. frames_after t frames) same)
+          | inr (inl (same, _, _)) ↦ absurd (storing_stays step (subst⁻¹ IsStoring same tt))
+          | inr (inr (same, _, _)) ↦ absurd (no_step step (subst⁻¹ IsStill same tt))
+        ] in
+      let stores =
+        λ (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller)
+            (memory : Memory) (steps : ℕ) (choice : MemoryChoice o)
+            (waits : Waits (at_builtin (on_memory o) next callers) memory steps).
+          by_operation o next callers memory steps choice (elim waits [
+            | inl (same, _, _) ↦ absurd (subst⁻¹ IsReserving same tt)
+            | inr (inl (same, kept, count)) ↦ subst⁻¹ (Stored memory steps) same (after,
+                ap (λ m. store_bytes m pointer 8 8 one) kept ∙ went,
+                inr (inr (ap (λ n. at_node n []) (root-node _), refl, omega only count)))
+            | inr (inr (same, _, _)) ↦ absurd (subst⁻¹ IsStill same tt)
+          ]) in
+      let has_begun : (thread : Thread) (memory : Memory) (steps : ℕ)
+            (next : Unit {0} → Computation) (callers : List Caller)
+          → Waits thread memory steps
+          → thread ≡ at_builtin (reserve for_frame) next callers
+          → steps ≡ it.start.steps =
+        λ _ _ _ _ _ waits is_at. elim waits [
+          | inl (_, _, count) ↦ count
+          | inr (inl (same, _, _)) ↦ absurd (subst IsStoring (sym same ∙ is_at) tt)
+          | inr (inr (same, _, _)) ↦ absurd (subst IsStill (sym same ∙ is_at) tt)
+        ] in
+      let is_fine : (thread : Thread) (memory : Memory) (steps : ℕ)
+          → Waits thread memory steps
+          → IsWellFormed it.x86.setting memory it.start.cpu.bytes
+            × AllPass (is_private it.x86.setting memory) (range ((first it).register Rsp) 8)
+            × IsOffImage it.x86 memory =
+        λ _ _ _. elim [
+          | inl (_, kept, _) ↦ rw kept (it.is_valid.0, may_return it, it.is_off_image)
+          | inr (inl (_, kept, _)) ↦ rw kept (it.is_valid.0, may_return it, it.is_off_image)
+          | inr (inr (_, kept, _)) ↦
+              let alike =
+                blank_set it.start.memory id old new points.1 refl ∙ ap (map blank) is_after in
+              rw kept (stays_well_formed it.x86.setting it.start.memory after _ alike it.is_valid.0,
+                record {
+                  each = λ address high low.
+                      store_keeps_private it.x86.setting it.start.memory pointer 8 8 one after omega
+                        went address
+                      ∙ (may_return it).each address high low;
+                  is_low = (may_return it).is_low;
+                },
+                λ address on_image.
+                  any_blank (has_byte address) after
+                  ∙ ap (any (has_byte address)) (sym alike)
+                  ∙ sym (any_blank (has_byte address) it.start.memory)
+                  ∙ it.is_off_image address on_image)
+        ] in
+      is_wrong it Spot moves Waits 2 is_quiet is_early steps_on stores has_begun is_fine
+        (EndsCall (host_of it.x86) (function_of it.input.function) it.site it.start)
+        (λ now bad ends. elim bad.waits [
+          | inl (same, _, _) ↦ subst IsReserving (sym same ∙ ends.0.is_returning) tt
+          | inr (inl (same, _, _)) ↦ subst IsStoring (sym same ∙ ends.0.is_returning) tt
+          | inr (inr (_, kept, _)) ↦
+              let found =
+                ap (λ m. get_elem? m id) (kept ∙ sym is_after)
+                ∙ (set_changes it.start.memory id old new points.1).here in
+              let has =
+                (has_reached_bytes it.start.memory pointer 8 id old
+                    (public_is_shared Describes it.start.memory pointer has_pointer.2) points).1
+                  pointer.address grind_qf in
+              let is_one : new.contents pointer.address ≡ Byte.byte 1 no_provenance =
+                let inside : in_range (range pointer.address 8) pointer.address ≡ true = grind_qf in
+                let nothing : pointer.address - pointer.address ≡ 0 = omega only in
+                rw (inside, nothing) in
+              let agrees =
+                subst
+                  (λ b.
+                    Encodes ((the_cache (processor it) it.x86.setting).Describes now.tables)
+                      now.memory b (now.cpu.bytes pointer.address))
+                  is_one (ends.0.is_return.in_sync id new pointer.address found has) in
+              omega only (agrees.0, is_zero, ap (λ (b : ℕ → ℕ). b pointer.address) bad.has_bytes.1)
+        ])
+        it.start
+        (is_right it.linked it.x86 it.is_linked it.is_loaded it.site it.start it.is_direct.0
+          it.is_direct.2 it.starts)
+        (starts_badly it Spot moves Waits 2 is_quiet is_early steps_on stores has_begun is_fine
+          (subst⁻¹ (λ at. Spot at (first it)) (starts_at_entry it) (inl (refl, refl)))
+          (inl (begins, refl, refl)))
+        omega
+
+pub drops_the_store : (pointer : Pointer) (it : Call store_one [ ptr pointer ] only_returns)
+    → ((bytes : Bytes)
+        → (after : Memory) × (store_bytes it.start.memory pointer 8 8 bytes ≡ done after))
+    → it.start.cpu.bytes pointer.address ≡ 0
+    → IsRight it.input it.needs only_returns
+    → ⊥
+drops_the_store pointer it stores = is_refused pointer it (stores one).0 (stores one).1

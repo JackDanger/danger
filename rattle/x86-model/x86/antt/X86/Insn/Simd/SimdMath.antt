@@ -1,0 +1,198 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Rounding, scaling, decomposition, selection, classification and estimates of floats.
+use X86.Arith.FloatArith.{LaneFn, Precision-control, Rounding-neverFaulting}
+use X86.Arith.FloatCompare.{Precision-format}
+use X86.Arith.FloatLane.{FloatBinaryOp-apply, FloatUnaryOp-apply, inClasses, timesPower}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{FloatFormat, FloatFormat-width, FloatValue, eqFloatValue}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{eqSize}
+use X86.Base.Size.Size.{b16, b32}
+use X86.Base.Table
+use X86.Config.ChipResult.ChipResult.{bf16DenormalScaled, bf16InfinityInvalid, bf16ScaleKeepsNan}
+use X86.Config.Choice.Choice.{fixupNeverFaults, reduceKeepsDenormal, scaleLosesUnderflow}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqNat, false, id, mulNat, subNat, true, !◌, if◌then◌else◌,
+  ◌!=◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌∷◌,
+}
+use X86.Insn.Simd.Estimate.{Accuracy, estimateLanes}
+use X86.Insn.Simd.Estimate.Accuracy.{coarse, fine}
+use X86.Insn.Simd.FloatEnv.{
+  Operands-runBfloat16, Operands-runLanes, Operands-runLowest, Operands-runWhole, Scalar-run,
+  Unary-run, raiseSimdExceptions,
+}
+use X86.Insn.Simd.VecMemory.{activeAmong, activeLanes}
+use X86.Insn.Simd.VecOperand.{readScalar, readSource, readVec, writeBits, writeScalar}
+use X86.Sem.Sem.{Sem, maybe, pure, quirk, regs, showsIf, usuallyIf, when, ◌>>=◌, ◌>>◌}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{RoundMode}
+use X86.State.Mxcsr.FloatException.{inexact, invalid, underflow, zeroDivide}
+use X86.State.Regs.{KReg}
+use X86.Std.Empty
+use X86.Std.List
+use X86.Syntax.LaneSize.{IeeePrecision-precision, Precision-lane}
+use X86.Syntax.Operand.{Encoding, FloatSource, Length, Packed, Rounding, Unary}
+use X86.Syntax.Simd.{EstimateOp, FloatBinaryOp, FloatUnaryOp, Precision, SimdMath}
+use X86.Syntax.Simd.FloatBinaryOp.{fixupimm, minmax, range, scalef}
+use X86.Syntax.Simd.FloatUnaryOp.{getexp, getmant, reduce, round}
+use X86.Syntax.Simd.Precision.{bfloat16}
+use X86.Syntax.Simd.SimdMath.{
+  binaryPacked, binaryScalar, estimatePacked, estimateScalar, fineEstimatePacked,
+  fineEstimateScalar, fpclassPacked, fpclassScalar, unaryPacked, unaryScalar,
+}
+use X86.Syntax.VecShape.{
+  FloatScalar-source, FloatSource-source, Operands, Packed-operands, Packed-rounding,
+  Scalar-operands, Scalar-rounding, Shape, Shape-bits, Shape-lanes, Unary-operands, VecMem-source,
+  merging,
+}
+
+-- Whether the value of a lane is computed as if all exceptions were masked.
+unfoldable pub FloatUnaryOp-asMasked : FloatUnaryOp → Sem Bool
+FloatUnaryOp-asMasked (reduce _) = do
+  let m = (← regs).mxcsr
+  usuallyIf reduceKeepsDenormal true
+      (m.flushToZero && ! Table.get m.masked underflow && (← quirk Quirk.reduceAlwaysFlushes))
+FloatUnaryOp-asMasked (round _) = pure false
+FloatUnaryOp-asMasked getexp = pure false
+FloatUnaryOp-asMasked (getmant _ _ _) = pure false
+
+unfoldable pub FloatUnaryOp-lane : (op : FloatUnaryOp) (p : Precision) (asMasked : Bool) → LaneFn p
+FloatUnaryOp-lane op p asMasked = λ c _ _ x.
+    FloatUnaryOp-apply (Precision-format p) (if asMasked then Mxcsr.allMasked c else c) x op
+
+unfoldable pub FloatBinaryOp-lane : (op : FloatBinaryOp) (p : Precision) → LaneFn p
+FloatBinaryOp-lane op p = λ c old x y. FloatBinaryOp-apply (Precision-format p) c old x y op
+
+unfoldable pub twoToFour : (t : FloatFormat) (x : Bits (FloatFormat-width t)) → Bool
+twoToFour t x = Bits.field x t.fraction t.exponent == 2 ^ (t.exponent - 1)
+
+-- A power just above -512, or -4096 for doubles, scales a number from 2 to 4 to a quiet zero.
+unfoldable pub losingUnderflow : (p : Precision) (f : LaneFn p) → LaneFn p
+losingUnderflow p f = λ c old x y.
+    let t = Precision-format p in
+    let power = Ieee.unpack t c y in
+    let whole = Ieee.roundToMultiple RoundMode.down (Ieee.one t) power in
+    if twoToFour t x
+      && whole != power
+      && whole == FloatValue.finite true (2 ^ (t.exponent + 1) * Ieee.one t)
+    then record { value = Ieee.pack t (Bits.msb x) 0; raised = [] }
+    else f c old x y
+
+unfoldable pub FloatBinaryOp-laneOf :
+    (v : Operands) (lanes : List Nat) (encoded : Rounding) (p : Precision)
+    → FloatBinaryOp
+    → Sem (LaneFn p)
+FloatBinaryOp-laneOf v lanes encoded p scalef = do
+  let m = (← regs).mxcsr
+  x ← readVec (Shape-bits v.shape) v.left
+  let near =
+      List.any (← activeAmong lanes v.shape.masking)
+        λ i. twoToFour (Precision-format p) (Bits.lane x (FloatFormat-width (Precision-format p)) i)
+  if (← showsIf scaleLosesUnderflow (m.denormalsAreZero && Precision-lane p != b16 && near))
+      then do
+        when m.flushToZero
+            (maybe (raiseSimdExceptions [ inexact ] (Rounding-neverFaulting encoded)))
+        pure (losingUnderflow p (FloatBinaryOp-lane scalef p))
+      else pure (FloatBinaryOp-lane scalef p)
+FloatBinaryOp-laneOf v lanes encoded p op = pure (FloatBinaryOp-lane op p)
+
+unfoldable pub FloatBinaryOp-reporting : (encoded : Rounding) → FloatBinaryOp → Sem Rounding
+FloatBinaryOp-reporting encoded (fixupimm _) = do
+  let unmasked = ! List.all [ invalid, zeroDivide ] (Table.get (← regs).mxcsr.masked)
+  pure (if (← showsIf fixupNeverFaults unmasked) then Rounding-neverFaulting encoded else encoded)
+FloatBinaryOp-reporting encoded scalef = pure encoded
+FloatBinaryOp-reporting encoded (range _ _) = pure encoded
+FloatBinaryOp-reporting encoded (minmax _ _ _) = pure encoded
+
+-- Any denormal becomes half the smallest normal number.
+unfoldable pub belowNormal :
+    (t : FloatFormat) (x : Bits (FloatFormat-width t)) → Bits (FloatFormat-width t)
+belowNormal t x =
+    if Ieee.subnormal t (Ieee.unpack t Mxcsr.initial x)
+    then Ieee.pack t (Bits.msb x) (Ieee.smallestNormal t / 2)
+    else x
+
+unfoldable pub FloatUnaryOp-runPacked :
+    (v : Unary FloatSource) → FloatUnaryOp → Precision → Sem Unit
+FloatUnaryOp-runPacked v (getmant interval sign negatives) bfloat16 =
+    let f = FloatUnaryOp-lane (getmant interval sign negatives) bfloat16 false in
+    Operands-runBfloat16 (Unary-operands FloatSource-source b16 v) bf16DenormalScaled f
+      λ _ old x y. f Mxcsr.initial old x (belowNormal Ieee.bfloat16 y)
+FloatUnaryOp-runPacked v (reduce grid) bfloat16 =
+    let f = FloatUnaryOp-lane (reduce grid) bfloat16 false in
+    Operands-runBfloat16 (Unary-operands FloatSource-source b16 v) bf16InfinityInvalid f
+      λ c old x y.
+        f c old x (if Ieee.isInfinity Ieee.bfloat16 y then Ieee.defaultNan Ieee.bfloat16 else y)
+FloatUnaryOp-runPacked v op p = do
+  Unary-run v p (FloatUnaryOp-lane op p (← FloatUnaryOp-asMasked op))
+
+unfoldable pub FloatBinaryOp-runPacked :
+    (v : Packed FloatSource) → FloatBinaryOp → Precision → Sem Unit
+FloatBinaryOp-runPacked v scalef bfloat16 =
+    Operands-runBfloat16 (Packed-operands FloatSource-source b16 v) bf16ScaleKeepsNan
+      (FloatBinaryOp-lane scalef bfloat16)
+      λ c _. Ieee.binary Ieee.bfloat16 c (timesPower Ieee.bfloat16)
+FloatBinaryOp-runPacked v op p = do
+  let x = Packed-operands FloatSource-source (Precision-lane p) v
+  Operands-runLanes x (← FloatBinaryOp-reporting (Packed-rounding v) op) p
+      (← FloatBinaryOp-laneOf x (Shape-lanes x.shape) (Packed-rounding v) p op)
+
+unfoldable pub EstimateOp-runScalar : (op : EstimateOp) (a : Accuracy) (v : Operands) → Sem Unit
+EstimateOp-runScalar op a v = do
+  let x = Bits.splice (← readVec 128 v.left) 0 (← readScalar v.shape v.right)
+  writeScalar v.shape v.dst (← estimateLanes op a [ 0 ] x)
+
+unfoldable pub EstimateOp-runPacked : (op : EstimateOp) (a : Accuracy) (v : Operands) → Sem Unit
+EstimateOp-runPacked op a v =
+    Operands-runWhole v λ _ x. do estimateLanes op a (← activeLanes v.shape) x
+
+unfoldable pub classify :
+    {n : Nat} (p : Precision) (s : Shape) (dst : KReg) (classes : Byte) (x : Bits n) → Sem Unit
+classify {n} p s dst classes x = do
+  let c = Precision-control (← regs).mxcsr p
+  let t = Precision-format p
+  writeBits s dst λ i.
+      i <ᵇ n / FloatFormat-width t
+      && inClasses t classes (Ieee.unpack t c (Bits.lane x (FloatFormat-width t) i))
+
+unfoldable pub run : SimdMath → Sem Unit
+run (unaryScalar op p v) = do
+  Scalar-run v (IeeePrecision-precision p)
+      (FloatUnaryOp-lane op (IeeePrecision-precision p) (← FloatUnaryOp-asMasked op))
+run (unaryPacked op p v) = FloatUnaryOp-runPacked v op p
+run (binaryScalar op p v) = do
+  let x = Scalar-operands FloatScalar-source (Precision-lane (IeeePrecision-precision p)) v
+  Operands-runLowest x (← FloatBinaryOp-reporting (Scalar-rounding v) op) (λ y. y.left)
+      (IeeePrecision-precision p)
+      (← FloatBinaryOp-laneOf x [ 0 ] (Scalar-rounding v) (IeeePrecision-precision p) op)
+run (binaryPacked op p v) = FloatBinaryOp-runPacked v op p
+run (estimateScalar op v) =  -- RCPSS RSQRTSS
+    EstimateOp-runScalar op coarse (Scalar-operands Empty.«elim» b32 v)
+run (estimatePacked op v) =  -- RCPPS RSQRTPS
+    EstimateOp-runPacked op coarse (Unary-operands Empty.«elim» b32 v)
+run (fineEstimateScalar op p v) =
+    EstimateOp-runScalar op (fine (IeeePrecision-precision p))
+      (Scalar-operands VecMem-source (Precision-lane (IeeePrecision-precision p)) v)
+run (fineEstimatePacked op p v) =
+    EstimateOp-runPacked op (fine p) (Unary-operands id (Precision-lane p) v)
+run (fpclassScalar p mask dst src classes) = do
+  let s : Shape = record {
+    encoding = Encoding.evex;
+    length = Length.v128;
+    lane = Precision-lane (IeeePrecision-precision p);
+    masking = merging mask;
+  }
+  classify (IeeePrecision-precision p) s dst classes (← readScalar s (VecMem-source src))
+run (fpclassPacked p length mask dst src classes) = do
+  let s : Shape = record {
+    encoding = Encoding.evex;
+    length = length;
+    lane = Precision-lane p;
+    masking = merging mask;
+  }
+  classify p s dst classes (← readSource s (Shape-bits s) src)

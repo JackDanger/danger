@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A number's bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, low_bytes-suc
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use bytes_from, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleLanguage.Bytes use Bytes, byte_number, digits, read_digits
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use Byte, Provenance, uninit
+from RattleMemory.Memory use Memory
+from native.Nat use div-div-eq-div-mul, mod-eq_of_lt, pow-add, pow-suc
+from std.Option use some
+from std.Path use ap, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub word_bytes-shift : (n count i : ℕ) → word_bytes (n / 256 ^ count) i ≡ word_bytes n (count + i)
+word_bytes-shift n count i =
+    ap (λ m. m % 256)
+      (div-div-eq-div-mul n (256 ^ count) (256 ^ i) ∙ ap (λ m. n / m) (sym (pow-add 256 count i)))
+
+later_byte : (n i : ℕ) → word_bytes n (suc i) ≡ word_bytes (n / 256) i
+later_byte n i =
+    let same : suc i ≡ 1 + i = omega in ap (word_bytes n) same ∙ sym (word_bytes-shift n 1 i)
+
+pub digit_is_byte : (n : ℕ) (provenance : Provenance) (i : ℕ)
+    → digits n provenance i ≡ Byte.byte (word_bytes n i) provenance
+digit_is_byte n provenance zero = ap (λ m. Byte.byte m provenance) omega
+digit_is_byte n provenance (suc i) =
+    digit_is_byte (n / 256) provenance i ∙ ap (λ m. Byte.byte m provenance) (sym (later_byte n i))
+
+-- The number's first bytes are these.
+abbrev pub HasDigits : (size n : ℕ) (actual : ℕ → ℕ) → Type 0
+HasDigits size n actual = (i : ℕ) → i < size → word_bytes n i ≡ actual i
+
+pub same_digits : (size a b : ℕ) → HasDigits size a (word_bytes b) → a % 256 ^ size ≡ b % 256 ^ size
+same_digits zero a b _ = omega
+same_digits (suc size) a b same =
+    let high =
+      same_digits size (a / 256) (b / 256)
+        λ i is_early. sym (later_byte a i) ∙ same (suc i) (omega only is_early) ∙ later_byte b i in
+    let low : a % 256 ≡ b % 256 = omega only (same 0 (omega only)) in
+    low_bytes-suc size a
+    ∙ ap (λ n. n + 256 * (a / 256 % 256 ^ size)) low
+    ∙ ap (λ n. b % 256 + 256 * n) high
+    ∙ sym (low_bytes-suc size b)
+
+pub load_of_digits : (size n address : ℕ) (bytes : ℕ → ℕ)
+    → n < 256 ^ size
+    → HasDigits size n (bytes_from address bytes)
+    → load size address bytes ≡ n
+load_of_digits size n address bytes is_small has_digits =
+    sym (mod-eq_of_lt (load-lt size address bytes))
+    ∙ same_digits size (load size address bytes) n (λ i is_early.
+      word_bytes-load size address i bytes is_early
+      ∙ ap (λ m. m % 256) (sym (has_digits i is_early))
+      ∙ twice (n / 256 ^ i))
+    ∙ mod-eq_of_lt is_small
+  where
+    twice : (m : ℕ) → m % 256 % 256 ≡ m % 256
+    twice m = omega only
+
+pub digits_of_load : (size : ℕ) (actual : ℕ → ℕ)
+    → ((i : ℕ) → i < size → actual i < 256)
+    → HasDigits size (load size 0 actual) actual
+digits_of_load size actual are_bytes i is_early =
+    let same : 0 + i ≡ i = omega only in
+    word_bytes-load size 0 i actual is_early
+    ∙ ap (λ j. actual j % 256) same
+    ∙ mod-eq_of_lt (are_bytes i is_early)
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+  -- MIR's first bytes are these of the processor's.
+  abbrev pub StandFor : (size : ℕ) → Bytes → (actual : ℕ → ℕ) → Type 0
+  StandFor size bytes actual =
+      (i : ℕ) → i < size → Encodes Describes memory (bytes i) (actual i) × actual i < 256
+
+  number_of_byte : (it : Byte) (actual n : ℕ)
+      → Encodes Describes memory it actual
+      → byte_number it ≡ some n
+      → actual ≡ n
+  number_of_byte uninit _ _ _ reads_it = absurd (cc only reads_it)
+  number_of_byte (Byte.byte m _) actual n stands reads_it = stands.0 ∙ cc only reads_it
+
+  pub digits_of_read : (size n : ℕ) (bytes : Bytes) (actual : ℕ → ℕ)
+      → read_digits size bytes ≡ some n
+      → StandFor size bytes actual
+      → (n < 256 ^ size) × HasDigits size n actual
+  digits_of_read zero n _ _ reads_it _ =
+      let is_zero : 0 ≡ n = cc only reads_it in
+      (omega only is_zero, λ i is_early. absurd (omega only is_early))
+  digits_of_read (suc size) n bytes actual reads_it stand =
+      let (low, is_low, more) = bind_found (byte_number (bytes 0)) _ reads_it in
+      let (high, is_high, gives) = bind_found (read_digits size λ i. bytes (suc i)) _ more in
+      let is_sum : low + 256 * high ≡ n = cc only gives in
+      let (first, is_byte) = stand 0 (omega only) in
+      let has_low = number_of_byte (bytes 0) (actual 0) low first is_low in
+      let (is_small, later) =
+        digits_of_read size high _ (λ i. actual (suc i)) is_high
+          λ i is_early. stand (suc i) (omega only is_early) in
+      let has_high : n / 256 ≡ high = omega only (is_sum, has_low, is_byte) in
+      (omega only (is_sum, has_low, is_byte, is_small, pow-suc 256 size),
+        elim [
+          | zero ↦ λ _. omega only (is_sum, has_low, is_byte)
+          | suc i ↦ λ is_early.
+              later_byte n i ∙ ap (λ m. word_bytes m i) has_high ∙ later i (omega only is_early)
+        ])
+
+  pub digits_stand : (size n : ℕ) (provenance : Provenance) (actual : ℕ → ℕ)
+      → HasDigits size n actual
+      → IsPublic Describes memory provenance
+      → (i : ℕ) → i < size
+      → Encodes Describes memory (digits n provenance i) (actual i)
+  digits_stand size n provenance actual has_digits is_public i is_early =
+      subst⁻¹ (λ it. Encodes Describes memory it (actual i)) (digit_is_byte n provenance i)
+        (sym (has_digits i is_early), is_public)

@@ -1,0 +1,232 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+#[cfg(panic = "abort")]
+mod object;
+
+#[cfg(panic = "abort")]
+pub use object::RefRwLock;
+
+use crate::fmt::{self, Absent, Debug, Formatter};
+use crate::sync::{self, RwLockReadGuard};
+#[cfg(panic = "abort")]
+use crate::sync::RwLockWriteGuard;
+use super::{LockResult, TryLockError, TryLockResult};
+
+#[cfg(panic = "unwind")]
+use core::ops::{Deref, DerefMut};
+#[cfg(panic = "unwind")]
+use core::sync::atomic::AtomicBool;
+#[cfg(panic = "unwind")]
+use core::sync::atomic::Ordering::Relaxed;
+#[cfg(panic = "unwind")]
+use crate::fmt::Display;
+#[cfg(panic = "unwind")]
+use super::{PoisonError, errors::Poison};
+
+#[cfg(panic = "abort")]
+#[derive(Drop)]
+#[tail_ref_form(RefRwLock)]
+pub struct RwLock<T>(sync::RwLock<T>);
+
+/// In an unwind program a write guard dropped by a panic's cleanup poisons it, as Rust's does. An
+/// `RwLock<dyn Trait>` has no form here.
+#[cfg(panic = "unwind")]
+#[derive(Drop)]
+pub struct RwLock<T> {
+    poisoned: AtomicBool,
+    inner: sync::RwLock<T>,
+}
+
+#[cfg(panic = "abort")]
+impl<T> RwLock<T> {
+    pub const fn new(value: T) -> RwLock<T> {
+        RwLock(sync::RwLock::new(value))
+    }
+
+    #[partial]
+    pub fn into_inner(self) -> LockResult<T> {
+        Ok(self.0.into_inner())
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        false
+    }
+
+    pub fn clear_poison(&self) {}
+}
+
+#[cfg(panic = "abort")]
+impl<T: Drop> RwLock<T> {
+    #[partial]
+    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
+        Ok(self.0.read())
+    }
+
+    #[partial]
+    pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
+        self.0.try_read().map_err(|_| TryLockError::WouldBlock)
+    }
+
+    #[partial]
+    pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
+        Ok(self.0.write())
+    }
+
+    #[partial]
+    pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
+        self.0.try_write().map_err(|_| TryLockError::WouldBlock)
+    }
+
+    #[partial]
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        Ok(self.0.get_mut())
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<T> RwLock<T> {
+    pub const fn new(value: T) -> RwLock<T> {
+        RwLock { poisoned: AtomicBool::new(false), inner: sync::RwLock::new(value) }
+    }
+
+    #[partial]
+    pub fn into_inner(self) -> LockResult<T> {
+        let RwLock { poisoned, inner } = self;
+        let value = inner.into_inner();
+        if poisoned.load(Relaxed) { Err(PoisonError::new(value)) } else { Ok(value) }
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Relaxed)
+    }
+
+    pub fn clear_poison(&self) {
+        self.poisoned.store(false, Relaxed);
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<T: Drop> RwLock<T> {
+    #[partial]
+    pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
+        let guard = self.inner.read();
+        if self.is_poisoned() { Err(PoisonError::new(guard)) } else { Ok(guard) }
+    }
+
+    #[partial]
+    pub fn try_read(&self) -> TryLockResult<RwLockReadGuard<'_, T>> {
+        match self.inner.try_read() {
+            Ok(guard) if self.is_poisoned() => Err(TryLockError::Poisoned(PoisonError::new(guard))),
+            Ok(guard) => Ok(guard),
+            Err(_) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    #[partial]
+    pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
+        self.written(self.inner.write())
+    }
+
+    #[partial]
+    pub fn try_write(&self) -> TryLockResult<RwLockWriteGuard<'_, T>> {
+        match self.inner.try_write() {
+            Ok(held) => match self.written(held) {
+                Ok(guard) => Ok(guard),
+                Err(error) => Err(TryLockError::Poisoned(error)),
+            },
+            Err(_) => Err(TryLockError::WouldBlock),
+        }
+    }
+
+    #[partial]
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        let poisoned = self.is_poisoned();
+        let value = self.inner.get_mut();
+        if poisoned { Err(PoisonError::new(value)) } else { Ok(value) }
+    }
+
+    #[partial]
+    fn written<'a>(&'a self, held: sync::RwLockWriteGuard<'a, T>) -> LockResult<RwLockWriteGuard<'a, T>> {
+        let guard = RwLockWriteGuard { poison: Poison::of(&self.poisoned), held };
+        if self.is_poisoned() { Err(PoisonError::new(guard)) } else { Ok(guard) }
+    }
+}
+
+/// `poison` is dropped before `held`, so the flag is set before the lock is released.
+#[cfg(panic = "unwind")]
+#[derive(Drop)]
+pub struct RwLockWriteGuard<'a, T> {
+    poison: Poison<'a>,
+    held: sync::RwLockWriteGuard<'a, T>,
+}
+
+#[cfg(panic = "unwind")]
+impl<T> Deref for RwLockWriteGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &*self.held
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<T> DerefMut for RwLockWriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut *self.held
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<T: Debug> Debug for RwLockWriteGuard<'_, T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        T::fmt(&**self, f)
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<T: Display> Display for RwLockWriteGuard<'_, T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        T::fmt(&**self, f)
+    }
+}
+
+impl<T: Default> Default for RwLock<T> {
+    fn default() -> RwLock<T> {
+        RwLock::new(T::default())
+    }
+}
+
+impl<T> From<T> for RwLock<T> {
+    fn from(value: T) -> RwLock<T> {
+        RwLock::new(value)
+    }
+}
+
+#[cfg(panic = "abort")]
+impl<T: Debug + Drop> Debug for RwLock<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut fields = f.debug_struct("RwLock");
+        match self.0.try_read() {
+            Ok(value) => fields.field("data", &value),
+            Err(_) => fields.field("data", &Absent("<locked>")),
+        };
+        fields.field("poisoned", &false).finish_non_exhaustive()
+    }
+}
+
+#[cfg(panic = "unwind")]
+impl<T: Debug + Drop> Debug for RwLock<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut fields = f.debug_struct("RwLock");
+        match self.inner.try_read() {
+            Ok(value) => fields.field("data", &value),
+            Err(_) => fields.field("data", &Absent("<locked>")),
+        };
+        fields.field("poisoned", &self.is_poisoned()).finish_non_exhaustive()
+    }
+}

@@ -1,0 +1,255 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a register or a constant of Mid is spelled in Low, and lines that put a word in a general
+-- register.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.ids.types use Class
+from Rattle.machine.types use Reg as XReg, Size
+from Rattle.mid.specs.Graph use Graph as MidGraph, Line
+from Rattle.mid.specs.Meaning use Regs as Words, effect, operand, set
+from Rattle.mid.types use Inst as MidInst, Operand, Reg-Type as Reg
+from Rattle.selected.specs.Lemmas.Kit use
+    Keeps, Keeps-then, Runs-append, Runs-map, StaysGeneral, Tidy, free_own, runs-op
+from Rattle.selected.specs.Lemmas.Lines use Gives, Value, sets
+from Rattle.selected.specs.Lemmas.Registers use
+    Lone, Only, Only-Keeps, Only-wrote, Readable, mov_code, mov_word
+from Rattle.selected.specs.Lemmas.Values use Move-gives
+from Rattle.selected.specs.Selected use Becomes, Holds, Live, Moment, Runs, Stands
+from Rattle.wide_low.specs.Meaning use core, from_core
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Mem, refill
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst, Regs
+from Rattle.x64.specs.Flags use Flags
+from Rattle.x64.specs.Meaning use exec_op, meaning as row
+from Rattle.x64.specs.State use Core
+from Rattle.x64.types use Op-Type as Op
+from Rattle.x64_select_theory.specs.At use Choice
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg, vxmm
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Tests use Passes
+from native.Nat use mod-eq_of_lt
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- what lines that read Mid's register r put in g
+abbrev pub from_class : Class → XReg → Reg → List LowInst
+from_class Class.Int g r = mov_code g (vreg r)
+from_class Class.Float g r = [ Inst.Op (Op.FromXmm Size.S64 g (vxmm r)) ]
+from_class Class.Low g r = []
+from_class Class.High g r = []
+
+abbrev pub set_code : Choice → XReg → Operand → List LowInst
+set_code κ g (Operand.Imm n) = [ Inst.Op (Op.Const g n) ]
+set_code κ g (Operand.Reg r) = from_class (κ.class r.id) g r
+
+-- an operation that left memory's bytes
+refilled_same : (m : Mem) (b : ℕ → ℕ) → b ≡ m.at → refill m b m.world ≡ m
+refilled_same m b e = ap (λ (x : ℕ → ℕ). refill m x m.world) e
+
+-- a constant goes to a register whatever stands
+pub const_word : (κ : Choice) (g : XReg) (n : ℕ) (t : Regs) (m : Mem)
+    → n < 2 ^ 64
+    → Runs
+        (set_code κ g (Operand.Imm n))
+        t m
+        λ t' m'. (m' ≡ m) × (t'.gpr g.n ≡ n) × Only g.n t t' × (t'.flags ≡ t.flags)
+unfolding Runs perform row
+const_word κ g n t m f = (refl, update_same t.gpr g.n (n % 2 ^ 64) ∙ mod-eq_of_lt f,
+    record {
+      general = λ q h. update_other t.gpr g.n (n % 2 ^ 64) q h;
+      vector = λ x. refl;
+      arguments = λ k. refl;
+      outgoing = λ k. refl;
+    },
+    refl)
+
+mod _ (π : ℕ → Places) (G : MidGraph) (L : Graph) (κ : Choice) where
+  pub set_word :
+      {live : Live} {ρ : Words} {area : ℕ} {m : Mem} {t : Regs} {first : ℕ → ℕ} (g : XReg)
+      (a : Operand)
+      → Readable κ.class live a
+      → Stands π G L κ live ρ area m t first
+      → Runs
+          (set_code κ g a)
+          t m
+          λ t' m'. (m' ≡ m) × (t'.gpr g.n ≡ operand ρ a) × Only g.n t t' × (t'.flags ≡ t.flags)
+  unfolding Runs perform row
+  set_word {t = t} g (Operand.Imm n) f st = const_word κ g n t _ f
+  set_word {live} {ρ} {area} {m} {t} {first} g (Operand.Reg r) f st = by (κ.class r.id) refl f.1
+    where
+      by : (c : Class)
+          → κ.class r.id ≡ c
+          → Lone c
+          → Runs
+              (from_class c g r)
+              t m
+              λ t' m'. (m' ≡ m) × (t'.gpr g.n ≡ ρ r.id) × Only g.n t t' × (t'.flags ≡ t.flags)
+      by Class.Int e one =
+          let held : t.gpr (32 + r.id) ≡ ρ r.id = rw e at (st.values r.id f.0) in
+          Runs-map (mov_code g (vreg r)) t m _
+            (λ t' m'. (m' ≡ m) × (t'.gpr g.n ≡ ρ r.id) × Only g.n t t' × (t'.flags ≡ t.flags))
+            (λ t' m' a. (a.0, a.1 ∙ held, a.2, a.3)) (mov_word g (vreg r) t m)
+      by Class.Float e one =
+          let held : t.vec (32 + r.id) % 2 ^ 64 ≡ ρ r.id = rw e at (st.values r.id f.0) in
+          (refl, update_same t.gpr g.n (t.vec (32 + r.id) % 2 ^ 64) ∙ held,
+            record {
+              general = λ q h. update_other t.gpr g.n (t.vec (32 + r.id) % 2 ^ 64) q h;
+              vector = λ x. refl;
+              arguments = λ k. refl;
+              outgoing = λ k. refl;
+            },
+            refl)
+      by Class.Low e one = absurd one
+      by Class.High e one = absurd one
+
+  -- ---- lines that work a word out in a general register, and leave it in d's
+  abbrev pub Worked : Live → ℕ → ℕ → Regs → Op → ℕ → Regs → Mem → Type 0
+  Worked after d g t op v t₁ m₁ =
+      Keeps κ after d t t₁
+      × (f : Flags) × (exec_op op (core t₁ m₁) ≡ some (set_gpr (set_flags (core t₁ m₁) f) g v))
+
+  pub lands :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (f : Value) (d : Reg)
+      (acc : XReg) (pre : List LowInst) (op : Op)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → ¬ (StaysGeneral κ after d.id acc.n)
+      → Gives i d.id f
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first.
+        effect area ρ m i ≡ some (set d.id (f area ρ m))
+        → Runs pre t m λ t₁ m₁. (m₁ ≡ m) × Worked after d.id acc.n t op (f area ρ m) t₁ m₁)
+      → Becomes π G L κ past live i (pre ++ (Inst.Op op ∷ mov_code (vreg d) acc)) after
+  lands past live after tidy i f d acc pre op l c free gives more work =
+      sets π G L κ past live after i f (pre ++ (Inst.Op op ∷ mov_code (vreg d) acc)) d.id gives more
+        λ area ρ m t first p st q.
+          let v = f area ρ m in
+          let goal : Regs → Mem → Type 0 = λ t' m'.
+            (m' ≡ m)
+            × Keeps κ after d.id t t'
+            × (Passes (after d.id) → Holds π G L κ (κ.class d.id) t' d.id v) in
+          Runs-append pre (Inst.Op op ∷ mov_code (vreg d) acc) t m goal (
+            Runs-map pre t m _ _
+              (λ t₁ m₁ x. runs-op op (mov_code (vreg d) acc) t₁ m₁ goal _ x.1.2 (
+                Runs-map (mov_code (vreg d) acc) _ _ _ goal
+                  (λ t₃ m₃ z. (z.0 ∙ x.0,
+                    Keeps-then κ after d.id x.1.0 (
+                      Keeps-then κ after d.id
+                        (Only-Keeps κ after d.id acc.n free (Only-wrote t₁ m₁ acc.n v x.1.1))
+                        (Only-Keeps κ after d.id (32 + d.id) (free_own κ tidy after d.id l) z.2)),
+                    λ here. rw c (z.1 ∙ update_same _ _ _)))
+                  (mov_word (vreg d) acc _ _)))
+              (work area ρ m t first p st q))
+
+  -- the same where the word is worked out in d's own register
+  pub lands_here :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (f : Value) (d : Reg)
+      (pre : List LowInst) (op : Op)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Gives i d.id f
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first.
+        effect area ρ m i ≡ some (set d.id (f area ρ m))
+        → Runs pre t m λ t₁ m₁. (m₁ ≡ m) × Worked after d.id (32 + d.id) t op (f area ρ m) t₁ m₁)
+      → Becomes π G L κ past live i (pre ++ [ Inst.Op op ]) after
+  unfolding Runs
+  lands_here past live after tidy i f d pre op l c gives more work =
+      sets π G L κ past live after i f (pre ++ [ Inst.Op op ]) d.id gives more
+        λ area ρ m t first p st q.
+          let v = f area ρ m in
+          let goal : Regs → Mem → Type 0 = λ t' m'.
+            (m' ≡ m)
+            × Keeps κ after d.id t t'
+            × (Passes (after d.id) → Holds π G L κ (κ.class d.id) t' d.id v) in
+          Runs-append pre [ Inst.Op op ] t m goal (
+            Runs-map pre t m _ _
+              (λ t₁ m₁ x. runs-op op [] t₁ m₁ goal _ x.1.2 (x.0,
+                Keeps-then κ after d.id x.1.0 (
+                  Only-Keeps κ after d.id (32 + d.id) (free_own κ tidy after d.id l)
+                    (Only-wrote t₁ m₁ (32 + d.id) v x.1.1)),
+                λ here. rw c (update_same _ _ _)))
+              (work area ρ m t first p st q))
+
+  -- the same where the operation writes more than acc, as the pair rdx:rax
+  pub lands_any :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (f : Value) (d : Reg)
+      (acc : XReg) (pre : List LowInst) (op : Op)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Gives i d.id f
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Moment π G L κ past live (λ area ρ m t first.
+        effect area ρ m i ≡ some (set d.id (f area ρ m))
+        → Runs pre t m λ t₁ m₁.
+          (m₁ ≡ m)
+          × (c : Core) × (exec_op op (core t₁ m₁) ≡ some c)
+          × (c.mem ≡ m₁.at)
+          × Keeps κ after d.id t (from_core t₁ c)
+          × (c.gpr acc.n ≡ f area ρ m))
+      → Becomes π G L κ past live i (pre ++ (Inst.Op op ∷ mov_code (vreg d) acc)) after
+  lands_any past live after tidy i f d acc pre op l c gives more work =
+      sets π G L κ past live after i f (pre ++ (Inst.Op op ∷ mov_code (vreg d) acc)) d.id gives more
+        λ area ρ m t first p st q.
+          let v = f area ρ m in
+          let goal : Regs → Mem → Type 0 = λ t' m'.
+            (m' ≡ m)
+            × Keeps κ after d.id t t'
+            × (Passes (after d.id) → Holds π G L κ (κ.class d.id) t' d.id v) in
+          let ready : Regs → Mem → Type 0 = λ t₁ m₁.
+            (m₁ ≡ m)
+            × (c : Core) × (exec_op op (core t₁ m₁) ≡ some c)
+            × (c.mem ≡ m₁.at)
+            × Keeps κ after d.id t (from_core t₁ c)
+            × (c.gpr acc.n ≡ v) in
+          Runs-append pre (Inst.Op op ∷ mov_code (vreg d) acc) t m goal (
+            Runs-map pre t m ready _
+              (λ t₁ m₁ x. runs-op op (mov_code (vreg d) acc) t₁ m₁ goal x.1 x.2 (
+                Runs-map (mov_code (vreg d) acc) _ _ _ goal
+                  (λ t₃ m₃ z. (z.0 ∙ refilled_same m₁ x.1.mem x.3 ∙ x.0,
+                    Keeps-then κ after d.id x.4
+                      (Only-Keeps κ after d.id (32 + d.id) (free_own κ tidy after d.id l) z.2),
+                    λ here. rw c (z.1 ∙ x.5)))
+                  (mov_word (vreg d) acc _ _)))
+              (work area ρ m t first p st q))
+
+  -- ---- a word in a general register with no operation of its own
+  pub moved :
+      (past : List Line) (live after : Live) (tidy : Tidy κ) (i : MidInst) (f : Value) (d : Reg)
+      (a : Operand)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Readable κ.class live a
+      → Gives i d.id f
+      → Moment π G L κ past live (λ area ρ m t first.
+        effect area ρ m i ≡ some (set d.id (f area ρ m)) → operand ρ a ≡ f area ρ m)
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Becomes π G L κ past live i (set_code κ (vreg d) a) after
+  moved past live after tidy i f d a l c r gives same more =
+      sets π G L κ past live after i f (set_code κ (vreg d) a) d.id gives more
+        λ area ρ m t first p st q.
+          Runs-map (set_code κ (vreg d) a) t m _
+            (λ t' m'.
+              (m' ≡ m)
+              × Keeps κ after d.id t t'
+              × (Passes (after d.id) → Holds π G L κ (κ.class d.id) t' d.id (f area ρ m)))
+            (λ t' m' b. (b.0,
+              Only-Keeps κ after d.id (32 + d.id) (free_own κ tidy after d.id l) b.2,
+              λ here. rw c (b.1 ∙ same area ρ m t first p st q)))
+            (set_word (vreg d) a r st)
+
+  pub Move-Int : (past : List Line) (live after : Live) (tidy : Tidy κ) (d : Reg) (a : Operand)
+      → d.id < κ.regs
+      → κ.class d.id ≡ Class.Int
+      → Readable κ.class live a
+      → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+      → Becomes π G L κ past live (MidInst.Move d a) (set_code κ (vreg d) a) after
+  Move-Int past live after tidy d a l c r more =
+      moved past live after tidy (MidInst.Move d a) (λ area ρ m. operand ρ a) d a l c r
+        (Move-gives d a) (λ area ρ m t first p st q. refl) more

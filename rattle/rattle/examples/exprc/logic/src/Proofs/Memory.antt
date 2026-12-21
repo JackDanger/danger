@@ -1,0 +1,368 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory stays private to the thread, so each request gets the answer that `saving_wp` expects.
+
+from Prim.Native.Nat use ℕ
+from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
+from RattleX86Execution.Trees use AllowsSaving, IsAnswer, memory_after
+from RattleX86Process.Memory use AllPrefetched
+from RattleX86Process.Proofs.Memory use
+    AllPrefetched-addPrefetched, AllPrefetched-land, AllPrefetched-noteWrites, AllPrefetched-set,
+    Internal_adds_nothing, Internal_keeps_others, Internal_keeps_view, buffer-setBuffer,
+    get-view_unwritten, get-write_unwritten, not-drained_of_Internal, view-enqueue
+from RattleX86Thread.Plan use space
+from RattleX86Thread.Setup use IsUsed, Setup, linux
+from RattleX86Thread.Thread use IsPrivate, view
+from RattleX86Words.Lists use Every
+from X86.Base.Address use
+    Bytes, Bytes-loc, Contents, Contents-read, Contents-write, Loc, Loc-Value, Loc-change,
+    Loc-place, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+use X86.Base.Table
+from X86.Config.Profile use Profile
+from X86.Init use
+    Bool, List, Option, [], eqBits, eqNat, false, inl, inr, refl, some, true, ◌#◌, ◌∈◌, ◌∷◌, ◌≡◌
+use X86.Machine.Memory
+from X86.Machine.Memory use
+    Agent, BufferEntry, BufferEntry-bytes, Fence, MemEvent, Memory, Prefetched, RmwKind, StoreKind,
+    eqAgent
+from X86.Machine.Request use Req, Req-Ans
+from X86.Proofs.Basics use beq_false_of_ne, beq_self, get_set_other
+from X86.Proofs.Bytes use
+    Contents-holds_place, Loc-newBytes_change, Loc-oldBytes_change, Loc-place_loc, Unqueued,
+    codeView_free, drained_empty, fetch_fresh, seenBy_drained
+from X86.State.Regs use Regs
+from X86.State.Translation use AccessKind
+use X86.Std.List
+from X86User.Linux.Interface use interface
+use X86User.Linux.Mm.Allocator
+from X86User.Linux.Mm.Touch use residentSpace
+from X86User.Linux.State use State
+use X86User.Machine.AddressSpace
+from X86User.Machine.Modelled use Req-Modelled
+from X86User.Machine.Pins use Thread-pinned, UserMachine-Unknown, dropLoc
+from X86User.Machine.Step use UserAnswer
+use X86User.Machine.UserMachine
+from X86User.Machine.UserMachine use Threads-get, UserMachine
+from X86User.Proofs.Basics use by_eq, forall_mem_append, mem_filter, mem_singleton
+from X86User.Proofs.Lent use
+    Contents-holds_iff, UserMachine-Pins, UserMachine-Serves-exact, UserMachine-mem_lent,
+    addr_of_place, without_mem
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev thread : Agent ℕ
+thread = Agent.processor 0
+
+abbrev Becomes : Setup → Memory ℕ → (seen : Contents) → Type 0
+Becomes setup new seen = IsPrivate setup new × (view new ≡ seen)
+
+abbrev pub Keeps : Setup → (old new : Memory ℕ) → Type 0
+Keeps setup old new = IsPrivate setup new × (view new ≡ view old)
+
+abbrev IsRight : Setup → Contents → PAddr × Byte → Type 0
+IsRight setup seen byte = IsUsed setup AccessKind.execute byte.0 → byte.1 ≡ Table.get seen byte.0
+
+pub IsPrivate-initial : (setup : Setup) (contents : Contents)
+    → IsPrivate setup (Memory.initial contents) × (view (Memory.initial contents) ≡ contents)
+unfolding Memory.initial Memory.drained Table.get Table.const Table.ofFn
+IsPrivate-initial setup contents =
+    (record {
+      others_drained = λ _ _. refl;
+      stores_data = λ _ held. elim held [ ];
+      copies_are_right = λ _ _ held. elim held [ ];
+    },
+      seenBy_drained (Memory.initial contents) thread refl)
+
+-- ## Code isn't written
+
+only_read : (permission : Permission)
+    → can_fetch permission ≡ true
+    → (can_read permission ≡ true) × (can_write permission ≡ false)
+only_read Permission.executable _ = (refl, refl)
+only_read _ fetches = absurd cc
+
+code_is_fixed : (setup : Setup) {place : PAddr}
+    → IsUsed setup AccessKind.execute place
+    → ¬ IsUsed setup AccessKind.write place
+code_is_fixed setup (code, fetches, here) (written, writes, there) =
+    let (reads, fixed) = only_read _ fetches in
+    cc only (setup.no_aliases written code writes reads (sym there ∙ here), writes, fixed)
+
+mod _ {setup : Setup} {memory : Memory ℕ} (is_private : IsPrivate setup memory) where
+  unqueued : (agent : Agent ℕ) {place : PAddr}
+      → IsUsed setup AccessKind.execute place
+      → Unqueued memory agent place
+  unqueued agent {place} code entry held inside =
+      by_eq agent thread
+        (λ own. code_is_fixed setup code (is_private.stores_data entry (rw own at held) _ inside))
+        λ other.
+          elim (rw (drained_empty memory agent (is_private.others_drained agent other)) at held) [ ]
+
+  same_code : (agent : Agent ℕ) (place : PAddr)
+      → IsRight setup (view memory) (place, Table.get (Memory.view memory agent) place)
+  same_code agent place code =
+      get-view_unwritten memory agent place (unqueued agent code)
+      ∙ sym (get-view_unwritten memory thread place (unqueued thread code))
+
+  right_after : (bytes : Bytes)
+      → Every (Bytes-loc bytes) (IsUsed setup AccessKind.write)
+      → AllPrefetched (IsRight setup (Contents-write (view memory) bytes)) memory.prefetched
+  right_after bytes writes agent copy held byte inside code =
+      is_private.copies_are_right agent copy held byte inside code
+      ∙ sym (get-write_unwritten _ bytes _ λ hit. code_is_fixed setup code (writes _ hit))
+
+-- ## Steps that change only the copies
+
+mod _ {setup : Setup} {memory : Memory ℕ} (is_private : IsPrivate setup memory) where
+  unfolding Memory.drained Memory.view Memory.pending Memory.setPrefetched Memory.addPrefetched
+      Memory.noteWrites
+
+  with_copies : {copies : Table.Table (Agent ℕ) (List Prefetched)}
+      → AllPrefetched (IsRight setup (view memory)) copies
+      → Keeps setup memory (record memory { prefetched = copies })
+  with_copies right =
+      (record {
+        others_drained = is_private.others_drained;
+        stores_data = is_private.stores_data;
+        copies_are_right = right;
+      },
+        refl)
+
+  with_fewer : (agent : Agent ℕ) (copies : List Prefetched)
+      → Every copies (◌∈ Table.get memory.prefetched agent)
+      → Keeps setup memory (Memory.setPrefetched memory agent copies)
+  with_fewer agent copies kept = with_copies (
+      AllPrefetched-set _ _ agent copies is_private.copies_are_right
+        λ copy held. is_private.copies_are_right agent copy (kept copy held))
+
+  noted : (kind : StoreKind) (places : Loc)
+      → Keeps setup memory (Memory.noteWrites memory thread kind places)
+  noted kind places =
+      with_copies (AllPrefetched-noteWrites _ memory is_private.copies_are_right thread kind places)
+
+  pub Keeps-addPrefetched : (agent : Agent ℕ) (place : PAddr)
+      → Keeps setup memory (Memory.addPrefetched memory agent place)
+  Keeps-addPrefetched agent place = with_copies (
+      AllPrefetched-addPrefetched _ memory is_private.copies_are_right agent place
+        (λ code.
+          codeView_free memory agent place (unqueued is_private agent code)
+          ∙ same_code is_private agent place code)
+        (same_code is_private agent))
+
+  pub Keeps-forget : (agent : Agent ℕ) → Keeps setup memory (Memory.setPrefetched memory agent [])
+  Keeps-forget agent = with_fewer agent [] λ _ held. elim held [ ]
+
+-- ## Steps of the store buffer
+
+mod _ {setup : Setup} {memory : Memory ℕ} (is_private : IsPrivate setup memory) where
+  unfolding Memory.drained Memory.setBuffer Memory.enqueue Memory.land Memory.overwrite
+
+  copies_land : {profile : Profile} {new : Memory ℕ}
+      → Memory.Internal profile memory thread new
+      → AllPrefetched (IsRight setup (view memory)) new.prefetched
+  copies_land (Memory.propagate _ entry _ _ _) =
+      AllPrefetched-land _ memory is_private.copies_are_right _ (BufferEntry-bytes entry)
+  copies_land (Memory.repeatStore _ entry _ _ _ _ _) =
+      AllPrefetched-land _ memory is_private.copies_are_right _ (BufferEntry-bytes entry)
+
+  pub Keeps-Internal : {profile : Profile} {agent : Agent ℕ} {new : Memory ℕ}
+      → Memory.Internal profile memory agent new
+      → Keeps setup memory new
+  Keeps-Internal {profile} {agent} {new} step =
+      by_eq agent thread
+        (λ own.
+          let ours = subst (λ it. Memory.Internal profile memory it new) own step in
+          let same = Internal_keeps_view ours in
+          (record {
+            others_drained = λ other differs.
+                ap List.isEmpty (Internal_keeps_others ours other differs)
+                ∙ is_private.others_drained other differs;
+            stores_data = λ entry held.
+                is_private.stores_data entry (Internal_adds_nothing ours thread entry held);
+            copies_are_right = rw same (copies_land ours);
+          },
+            same))
+        λ other. absurd (
+          cc only (
+            sym (not-drained_of_Internal memory agent step)
+            ∙ is_private.others_drained agent other))
+
+  enqueued : (entry : BufferEntry)
+      → Every (Bytes-loc (BufferEntry-bytes entry)) (IsUsed setup AccessKind.write)
+      → Becomes setup
+          (Memory.enqueue memory thread entry)
+          (Contents-write (view memory) (BufferEntry-bytes entry))
+  enqueued entry writes =
+      let seen = view-enqueue memory thread entry in
+      (record {
+        others_drained = λ other differs.
+            ap List.isEmpty
+              (get_set_other memory.buffer thread other _ (beq_false_of_ne other thread differs))
+            ∙ is_private.others_drained other differs;
+        stores_data = rw (buffer-setBuffer memory thread _) (
+            forall_mem_append _ [ entry ] is_private.stores_data
+              λ _ held. rw (mem_singleton held) writes);
+        copies_are_right = rw seen (right_after is_private _ writes);
+      },
+        seen)
+
+  landed : (is_noticed : Bool) (bytes : Bytes)
+      → Memory.drained memory thread ≡ true
+      → Every (Bytes-loc bytes) (IsUsed setup AccessKind.write)
+      → Becomes setup (Memory.land memory is_noticed bytes) (Contents-write (view memory) bytes)
+  landed is_noticed bytes drained writes =
+      let seen =
+        seenBy_drained (Memory.land memory is_noticed bytes) thread drained
+        ∙ ap (λ old. Contents-write old bytes) (sym (seenBy_drained memory thread drained)) in
+      (record {
+        others_drained = is_private.others_drained;
+        stores_data = is_private.stores_data;
+        copies_are_right =
+            rw seen
+              (AllPrefetched-land _ memory (right_after is_private bytes writes) is_noticed bytes);
+      },
+        seen)
+
+-- ## What memory does for the thread
+
+mod _ {setup : Setup} {memory : Memory ℕ} (is_private : IsPrivate setup memory)
+    {profile : Profile} where
+  abbrev Serves : MemEvent → Memory ℕ → Type 0
+  Serves = Memory.Serve profile memory thread
+
+  fetches : {places : Loc} {found : Option (List Byte)} {new : Memory ℕ}
+      → Every places (IsUsed setup AccessKind.execute)
+      → Serves (MemEvent.fetch places found) new
+      → (some (List.map (Table.get (view memory)) places) ≡ found) × Keeps setup memory new
+  fetches code served =
+      let (value, (copies, kept, same)) =
+        fetch_fresh memory thread served
+          (λ copy held byte inside used.
+            is_private.copies_are_right thread copy held byte inside (code _ used))
+          λ place used. unqueued is_private thread (code place used) in
+      (sym value, rw same (with_fewer is_private thread copies kept))
+
+  loads : (places : Loc) (value : Loc-Value places) (unknown : Loc) {new : Memory ℕ}
+      → Every places (λ place. ¬ (place ∈ unknown))
+      → Serves (MemEvent.load (dropLoc unknown (Loc-place places value))) new
+      → (Contents-read (view memory) _ places ≡ value) × Keeps setup memory new
+  loads places value _ known (Memory.Serve.load _ _ current) =
+      let holds = (Contents-holds_iff _ (Loc-place places value)).1 λ byte inside.
+        (Contents-holds_iff _ _).0 current byte
+          (without_mem _ _ byte inside (known _ (addr_of_place places value byte inside))) in
+      (sym ((Contents-holds_place _ places refl value).0 holds), (is_private, refl))
+
+  stores : {kind : StoreKind} {bytes : Bytes} {new : Memory ℕ}
+      → Every (Bytes-loc bytes) (IsUsed setup AccessKind.write)
+      → Serves (MemEvent.store kind bytes) new
+      → Becomes setup new (Contents-write (view memory) bytes)
+  unfolding BufferEntry-bytes
+  stores writes (Memory.Serve.store kind bytes) =
+      let (queued, seen) = enqueued is_private (BufferEntry.write kind bytes) writes in
+      let (after, same) = noted queued kind (Bytes-loc bytes) in (after, same ∙ seen)
+
+  updates : (places : Loc) (old value : Loc-Value places) {new : Memory ℕ}
+      → Every places (IsUsed setup AccessKind.write)
+      → Serves (MemEvent.rmw RmwKind.lock (Loc-change places old value)) new
+      → (Contents-read (view memory) _ places ≡ old)
+        × Becomes setup new (Contents-write (view memory) (Loc-place places value))
+  unfolding Memory.canRmw
+  updates places old value writes (Memory.Serve.rmw _ _ drained current) =
+      (rw (seenBy_drained memory thread drained)
+          (sym ((Contents-holds_place _ places refl old).0 (rw Loc-oldBytes_change at current))),
+        rw Loc-newBytes_change
+          let written = λ (is_noticed : Bool).
+              landed is_private is_noticed (Loc-place places value) drained
+                (rw Loc-place_loc writes) in
+            ((noted (written _).0 _ _).0, (noted (written _).0 _ _).1 ∙ (written _).1))
+
+  fences :
+      {fence : Fence} {new : Memory ℕ} → Serves (MemEvent.fence fence) new → Keeps setup memory new
+  unfolding BufferEntry-bytes Bytes-loc Contents-write
+  fences (Memory.Serve.buffered kind) =
+      enqueued is_private (BufferEntry.fence kind) λ _ inside. elim inside [ ]
+  fences Memory.Serve.discardPrefetch = Keeps-forget is_private thread
+  fences Memory.Serve.discardRewritten =
+      with_fewer is_private thread _ λ _ held. (mem_filter _ _ held).0
+  fences _ = (is_private, refl)
+
+-- ## Requests
+
+mod _ (setup : Setup) (start : Regs) (MayPage : Type 0) where
+  unfolding residentSpace Allocator.any UserMachine.space
+
+  permitted : (kind : AccessKind) {places : Loc}
+      → Every places (IsUsed setup kind)
+      → AddressSpace.Permits (linux.space setup.kernel) kind places
+  permitted kind used place inside =
+      let (address, allowed, same) = used place inside in
+      (address, setup.is_mapped kind address allowed ∙ ap some (sym same))
+
+  pub allowed_is_modeled : (request : Req)
+      → Bits.slice start.pkru 0 2 ≡ 0 # 2
+      → AllowsSaving (space setup start MayPage) start request
+      → Req-Modelled (linux.space setup.kernel) start request
+  allowed_is_modeled (Req.translate _ _) keys (user, plain, canonical) =
+      rw (user, plain, canonical, keys, beq_self (0 # 2))
+  allowed_is_modeled (Req.fetch _) _ code = permitted AccessKind.execute code
+  allowed_is_modeled (Req.store _ _) _ (_, writes) = permitted AccessKind.write writes
+  allowed_is_modeled (Req.rmw _ _ _) _ (_, used) =
+      permitted AccessKind.write λ place inside. (used place inside).1
+  allowed_is_modeled (Req.changeTlb _) _ same = same
+  allowed_is_modeled (Req.any _) _ _ = tt
+  allowed_is_modeled (Req.choice _) _ _ = tt
+  allowed_is_modeled (Req.load _) _ _ = tt
+  allowed_is_modeled (Req.fence _) _ _ = tt
+  allowed_is_modeled _ _ never = absurd never
+
+  mod _ {machine : UserMachine interface State} (kernel : machine.kernel ≡ setup.kernel)
+      (is_private : IsPrivate setup machine.mem)
+      (unpinned : (other : ℕ) → Thread-pinned (Threads-get machine.threads other) ≡ []) where
+    not_pinned : (place : PAddr) → ¬ UserMachine-Pins machine place
+    not_pinned _ (other, _, held, _, _) = elim (rw (unpinned other) at held) [ ]
+
+    is_known : {places : Loc}
+        → Every places (IsUsed setup AccessKind.read)
+        → Every places λ place. ¬ UserMachine-Unknown linux machine place
+    is_known _ place _ (inl lent) = not_pinned place ((UserMachine-mem_lent machine place).0 lent)
+    is_known reads place inside (inr (unreachable, _)) =
+        (rw kernel at unreachable) AccessKind.read _
+          (permitted AccessKind.read reads place inside).1
+
+    pub answer_is_expected :
+        {request : Req} {answer : Req-Ans request} {saved : Regs} {new : Memory ℕ}
+        → AllowsSaving (space setup start MayPage) start request
+        → UserAnswer setup.config linux machine 0 start request answer saved new
+        → IsAnswer (space setup start MayPage) (view machine.mem) request answer
+          × (saved ≡ start)
+          × IsPrivate setup new
+          × (view new ≡ memory_after request (view machine.mem))
+    answer_is_expected _ (UserAnswer.any within) = (within, refl, is_private, refl)
+    answer_is_expected _ (UserAnswer.choice admitted) =
+        (λ taken. rw taken at admitted, refl, is_private, refl)
+    answer_is_expected _ UserAnswer.translate = (inl (rw kernel), refl, is_private, refl)
+    answer_is_expected _ (UserAnswer.unpromised strays) =
+        (inr (inl (_, refl, rw kernel at strays.0)), refl, is_private, refl)
+    answer_is_expected code (UserAnswer.fetch served) =
+        let (found, kept) = fetches is_private code served in (found, refl, kept.0, kept.1)
+    answer_is_expected reads (UserAnswer.load unknown any served) =
+        let (found, kept) =
+          loads is_private _ _ unknown
+            (λ place inside free. is_known reads place inside (any place free)) served in
+        (found, refl, kept.0, kept.1)
+    answer_is_expected (_, writes) (UserAnswer.store served) =
+        let after = stores is_private writes served in (tt, refl, after.0, after.1)
+    answer_is_expected (locked, used) (UserAnswer.rmw old served known) =
+        let exact =
+          UserMachine-Serves-exact setup.config machine 0 _ old _ _ served known
+            λ place _. not_pinned place in
+        let (found, after) =
+          updates is_private _ old _ (λ place inside. (used place inside).1)
+            (rw locked at served) in
+        (found ∙ sym exact, refl, after.0, rw found after.1)
+    answer_is_expected _ (UserAnswer.fence served) =
+        let kept = fences is_private served in (tt, refl, kept.0, kept.1)
+    answer_is_expected _ UserAnswer.changeTlb = (tt, refl, is_private, refl)
+    answer_is_expected never _ = absurd never

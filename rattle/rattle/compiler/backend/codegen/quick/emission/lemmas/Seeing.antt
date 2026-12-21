@@ -1,0 +1,603 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the invariant to what a position's lines ask of a core, and back.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_emission.specs.Internal use
+    Acts, Call, Holds, IsOpen, Midway, Never, body_rsp, entry_core, frame, function, line_of,
+    starting
+from Rattle.flat_emission.specs.Lemmas.Keys use
+    Travels, incoming_is_keyed, keyed_alike, parameter_travels
+from Rattle.flat_emission.specs.Lemmas.Lines use AreAt, processor, symbol_is_low
+from Rattle.flat_emission.specs.Lemmas.Processor use Leads, ShownAt, granted
+from Rattle.flat_emission.specs.Lemmas.Straight use leads_straight
+use Rattle.flat_ir.specs.Meaning
+from Rattle.flat_ir.specs.Meaning use State, pending
+from Rattle.flat_ir.specs.Program use is_among, place_of, stack_keys
+from Rattle.flat_ir.specs.Words use Word, unknown
+from Rattle.flat_machine.specs.Allocated use Occurs
+use Rattle.flat_machine.specs.Internal.Selected
+from Rattle.flat_machine.specs.Internal.Shows use
+    IsAbove, IsAtHome, IsDue, Keeps, Sees, Setup, Shows, Waiting, in_slot, is_spill, register_word,
+    word_in
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.flat_machine.specs.Live use Item, is_float
+from Rattle.o3_emission.specs.Lemmas.Permissions use widened
+from Rattle.o3_emission.specs.Lemmas.Runs use runs_then
+from Rattle.o3_interface.specs.Emitted use HoldsNext, Performs, Runs
+use Rattle.o3_interface.specs.Frame as Stack
+from Rattle.o3_interface.specs.Frame use
+    AreMapped, AvoidsSpills, GrantsSpills, IsWithin, KeepsSpills, space, top
+from Rattle.o3_interface.specs.Held use Held, memory_of
+from Rattle.o3_interface.specs.Names use on_stack, stack_words
+from Rattle.wide_run.specs.Run use Act, AreBytes, Bytes, Junk, Mem, call, go, perm_of, ret, stuck
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Registers, is_code
+from Rattle.x86_processor.specs.Lemmas.Attempt use permission_allows
+from RattleFunction.Processor use Cpu
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLemmas.Memory use load_bytes, unmapped
+from RattleLemmas.Processor use set_mem
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+among_or_not : (number : ℕ) (list : List ℕ) → IsIn number list ⊎ (is_among list number ≡ false)
+among_or_not _ [] = inr refl
+among_or_not number (first ∷ rest) = elim (among_or_not number rest) [
+  | inl later ↦ inl (inr later)
+  | inr other ↦
+      let cases : (number ≡ first) ⊎ (eqb number first ≡ false) = grind_qf in
+      elim cases [ inl same ↦ inl (inl same) | inr differs ↦ inr (rw (differs, other) refl) ]
+]
+
+pub pending_has_slot : (outgoing : List (ℕ × Word)) (key : ℕ)
+    → 32 ≤ key
+    → (pending outgoing key ≡ unknown) ⊎ (key - 32 < Meaning.stack_words outgoing)
+pending_has_slot [] _ _ = inl refl
+pending_has_slot (first ∷ rest) key is_slot =
+    let cases : (first.0 ≡ key) ⊎ (eqb first.0 key ≡ false) = grind_qf in
+    elim cases [
+      | inl same ↦ inr (omega only (same, is_slot))
+      | inr other ↦ elim (pending_has_slot rest key is_slot) [
+        | inl is_unknown ↦ inl (rw other is_unknown)
+        | inr inside ↦ inr (omega only inside)
+      ]
+    ]
+
+-- ## The frame
+
+words_with : (count : ℕ) (more : List ℕ)
+    → stack_words (map place_of (stack_keys count ++ more))
+      ≡ max count (stack_words (map place_of more))
+words_with zero _ = omega
+words_with (suc count) more =
+    let slot : place_of (32 + count) ≡ on_stack count = grind_qf in
+    let one : stack_words (map place_of ((32 + count) ∷ more))
+        ≡ max (count + 1) (stack_words (map place_of more)) =
+      rw slot refl in
+    rw (append_assoc (stack_keys count) [ 32 + count ] more)
+      (omega only (words_with count ((32 + count) ∷ more), one))
+
+pub stack_keys_count : (count : ℕ) → stack_words (map place_of (stack_keys count)) ≡ count
+stack_keys_count count = rw (← append-nil (stack_keys count)) (omega only (words_with count []))
+
+mod _ (it : Call) where
+  pub top_is : top (frame it) ≡ (entry_core it).gpr 4 + 8 + 8 * it.setup.program.stack_parameters
+  top_is = rw (stack_keys_count it.setup.program.stack_parameters) refl
+
+  abbrev pub seen : Held → Bytes → Mem
+  seen = memory_of (space (frame it))
+
+  -- The core has the function's bytes.
+  abbrev pub Matches : Bytes → Core → Type 0
+  Matches bytes core =
+      (address : ℕ) → Stack.is_spill (frame it) address ≡ false → core.mem address ≡ bytes address
+
+  mod _ {address : ℕ} {core : Core} {cpu : Cpu Registers} {bytes : Bytes}
+      (shown : ShownAt (processor it) address core cpu) where
+    pub matches_shown : Stack.Shows (frame it) bytes cpu → Matches bytes core
+    matches_shown shows at outside = sym (shown.bytes at) ∙ shows at outside
+
+    pub shows_matched : Matches bytes core → Stack.Shows (frame it) bytes cpu
+    shows_matched matches at outside = shown.bytes at ∙ matches at outside
+
+  mod _ {core : Core} (opened : IsOpen it core) where
+    pub is_deep : it.x86.setting.stack.start + 16 ≤ body_rsp it
+    is_deep =
+        let called = opened.entered.is_called in
+        let laid = it.setup.is_allocated.is_laid_out in
+        by_test it.setup.layout.checks_late
+          (λ late. omega only (called.has_limit, called.is_above_limit, opened.has_rsp,
+            (laid.waits late).0, laid.saves_once))
+          λ early. grind_qf only (called.has_limit, called.is_above_limit, opened.is_above_limit,
+            early, opened.has_rsp, laid.is_aligned, laid.saves_once)
+
+    -- What lies from `rsp` up, but for the area.
+    pub is_spill_at : (address : ℕ)
+        → body_rsp it ≤ address
+        → address < top (frame it)
+        → (address < (frame it).base) ⊎ ((frame it).base + it.setup.placement.area ≤ address)
+        → Stack.is_spill (frame it) address ≡ true
+    is_spill_at address above below outside =
+        grind_qf only (above, below, outside, is_deep, opened.entered.is_on_stack)
+
+    pub own_is_spill : (address : ℕ)
+        → is_spill it.setup (core.gpr 4) address ≡ true
+        → Stack.is_spill (frame it) address ≡ true
+    own_is_spill address spill =
+        is_spill_at address (grind_qf only (spill, opened.has_rsp))
+          (grind_qf only (spill, opened.has_rsp, top_is)) (grind_qf only (spill, opened.has_rsp))
+
+    pub top_is_low : top (frame it) + 4096 ≤ 2 ^ 47
+    top_is_low =
+        let last : in_range it.x86.setting.stack (top (frame it) - 1) ≡ true =
+          grind_qf only (opened.entered.is_on_stack, is_deep, opened.has_rsp, top_is) in
+        omega only (opened.sane.stack_is_mapped _ last).1
+
+    pub spill_is_hidden : (held : Held) (bytes : Bytes) (address : ℕ)
+        → AvoidsSpills (frame it) held
+        → Stack.is_spill (frame it) address ≡ true
+        → perm_of (seen held bytes) address ≡ unmapped
+    spill_is_hidden held _ address avoids spill =
+        let image = opened.sane.image_is_apart address in
+        let no_rom : (space (frame it)).rom address ≡ false = grind_qf only (spill, image) in
+        let none_held = avoids address spill in grind_qf only (no_rom, none_held)
+
+    pub sees : (held : Held) (bytes : Bytes) (readable writable : ℕ → Bool)
+        → AvoidsSpills (frame it) held
+        → IsWithin (frame it) held readable writable
+        → GrantsSpills (frame it) readable writable
+        → Matches bytes core
+        → AreMapped readable writable
+        → Sees it.setup it.linked.address
+            (granted (processor it) readable writable core)
+            (seen held bytes)
+    sees held bytes readable writable avoids within grants matches mapped =
+        let allows = λ (address : ℕ).
+          permission_allows (writable address) (is_code it.x86.setting.image address)
+            (readable address) in
+        record {
+          is_low = omega only (top_is_low, top_is, opened.has_rsp);
+          has_symbols = λ _. refl;
+          symbols_are_low = symbol_is_low it;
+          has_bytes = λ address may.
+              let hidden = spill_is_hidden held bytes address avoids in
+              let outside : Stack.is_spill (frame it) address ≡ false =
+                grind_qf only (may, hidden) in
+              let own = own_is_spill address in
+              (matches address outside, grind_qf only (own, outside));
+          are_low = λ address may. (mapped address (grind_qf only ((within address).0 may))).1;
+          may_read = λ address may.
+              let read = (within address).0 may in (allows address).0 ∙ grind_qf only read;
+          may_write = λ address may. (allows address).1 ∙ (within address).1 may;
+          has_spills = λ address spill.
+              let both = grants address (own_is_spill address spill) in
+              rw ((allows address).0, (allows address).1) (grind_qf only both);
+        }
+
+    mod _ (held : Held) (bytes : Bytes) (avoids : AvoidsSpills (frame it) held) (rights : Held)
+        (new : Core) (later : Mem)
+        (keeps : Keeps it.setup (widened rights core) new (seen held bytes) later) where
+      pub still_matches : Matches bytes core → Matches later.at new
+      still_matches matches address outside = elim (keeps.bytes address) [
+        | inl (same, inl kept) ↦ kept ∙ matches address outside ∙ sym same
+        | inl (_, inr slot) ↦
+            let holds = it.setup.is_allocated.is_laid_out.holds_area in
+            let spill =
+              is_spill_at address (omega only (slot, opened.has_rsp))
+                (omega only (slot, opened.has_rsp, top_is, holds))
+                (inl (omega only (slot, opened.has_rsp))) in
+            absurd (cc only (spill, outside))
+        | inr (_, written) ↦ written
+      ]
+
+      keeps_above : (address : ℕ)
+          → body_rsp it + it.setup.layout.size ≤ address
+          → address < top (frame it)
+          → new.mem address ≡ core.mem address
+      keeps_above address above below =
+          let holds = it.setup.is_allocated.is_laid_out.holds_area in
+          elim (keeps.bytes address) [
+            | inl (_, inl kept) ↦ kept
+            | inl (_, inr slot) ↦ absurd (omega only (slot, above, holds, opened.has_rsp))
+            | inr (may, _) ↦
+                let hidden = spill_is_hidden held bytes address avoids (
+                  is_spill_at address (omega only above) below (inr (omega only (above, holds)))) in
+                absurd (grind_qf only (may, hidden))
+          ]
+
+      pub still_open : IsOpen it new
+      still_open = record {
+        entered = opened.entered;
+        sane = opened.sane;
+        has_rsp = (keeps.registers 4 (inl refl) ∙ opened.has_rsp.0, opened.has_rsp.1);
+        is_above_limit = opened.is_above_limit;
+        reserved = (keeps.registers 14 (inr (inl refl)) ∙ opened.reserved.0,
+            keeps.registers 15 (inr (inr (inl refl))) ∙ opened.reserved.1);
+        has_return_address =
+            load_bytes_alike new.mem core.mem 8 _ _
+              (λ k small. keeps_above _ (omega only opened.has_rsp) (omega only (small, top_is)))
+            ∙ opened.has_return_address;
+        has_saved = λ index register found.
+            let inside = index_in_bounds it.setup.layout.saved index register found in
+            load_bytes_alike new.mem core.mem 8 _ _ (λ k small.
+              keeps_above _ (omega only (opened.has_rsp, inside))
+                (omega only (small, top_is, opened.has_rsp, inside)))
+            ∙ opened.has_saved index register found;
+        keeps_others = λ register kept. elim (opened.keeps_others register kept) [
+          | inl saved ↦ inl saved
+          | inr same ↦ elim (among_or_not register it.setup.layout.saved) [
+            | inl saved ↦ inl saved
+            | inr other ↦
+                inr
+                  (keeps.registers register (inr (inr (inr (grind_qf only (kept, other))))) ∙ same)
+          ]
+        ];
+      }
+
+-- ## Permissions don't show
+
+pub shows_under : {it : Setup} {waiting : Waiting} {core : Core} {now : State} (rights : Held)
+    → Shows it waiting core now
+    → Shows it waiting (widened rights core) now
+shows_under _ shows = record {
+  fits = shows.fits;
+  goes_on = shows.goes_on;
+  has_base = shows.has_base;
+  has_thread_pointer = shows.has_thread_pointer;
+  are_later = shows.are_later;
+  are_unset = shows.are_unset;
+  are_at_home = λ item word live found.
+      let home = shows.are_at_home item word live found in
+      record {
+        in_its_slot = home.in_its_slot;
+        in_its_register = home.in_its_register;
+        above = λ float. elim (home.above float) [
+          | inl narrow ↦ inl narrow
+          | inr wide ↦
+              inr
+                (record { in_its_slot = wide.in_its_slot; in_its_register = wide.in_its_register })
+        ];
+        in_its_source = home.in_its_source;
+      };
+  are_values = shows.are_values;
+  has_keys = shows.has_keys;
+  has_slots = shows.has_slots;
+  has_incoming = shows.has_incoming;
+  has_arrivals = shows.has_arrivals;
+  has_outgoing = shows.has_outgoing;
+  has_product = shows.has_product;
+}
+
+-- ## Steps that hold no memory
+
+mod _ (it : Call) where
+  -- It has these bytes, and none may be touched.
+  abbrev pub blind : Bytes → Mem
+  blind =
+      memory_of (record (space (frame it)) { fixed = λ _. false; heap = λ _. false }) λ _. unmapped
+
+  mod _ {core : Core} (opened : IsOpen it core) (bytes : Bytes) where
+    pub sees_spills : (readable writable : ℕ → Bool)
+        → GrantsSpills (frame it) readable writable
+        → Sees it.setup it.linked.address
+            (granted (processor it) readable writable core)
+            (blind bytes)
+    sees_spills readable writable grants = record {
+      is_low = omega only (top_is_low it opened, top_is it, opened.has_rsp);
+      has_symbols = λ _. refl;
+      symbols_are_low = symbol_is_low it;
+      has_bytes = λ _ never. cc;
+      are_low = λ _ never. cc;
+      may_read = λ _ never. cc;
+      may_write = λ _ never. cc;
+      has_spills = λ address spill.
+          let allows =
+            permission_allows (writable address) (is_code it.x86.setting.image address)
+              (readable address) in
+          let both = grants address (own_is_spill it opened address spill) in
+          rw (allows.0, allows.1) (grind_qf only both);
+    }
+
+    mod _ (rights : Held) (new : Core)
+        (keeps : Keeps it.setup (widened rights core) new (blind bytes) (blind bytes)) where
+      abbrev holding_nothing : Mem
+      holding_nothing = seen it (λ _. unmapped) bytes
+
+      keeps_seen : Keeps it.setup (widened rights core) new holding_nothing holding_nothing
+      keeps_seen = record {
+        rights = keeps.rights;
+        registers = keeps.registers;
+        bytes = λ address. elim (keeps.bytes address) [ inl kept ↦ inl kept | inr (never, _) ↦ cc ];
+      }
+
+      pub blindly_open : IsOpen it new
+      blindly_open =
+          still_open it opened (λ _. unmapped) bytes (λ _ _. refl) rights new _ keeps_seen
+
+      pub blindly_matches : Matches it bytes core → Matches it bytes new
+      blindly_matches =
+          still_matches it opened (λ _. unmapped) bytes (λ _ _. refl) rights new _ keeps_seen
+
+  -- Others may change what lies below the saved registers, and the registers that aren't kept.
+  pub open_again : {core : Core} (new : Core)
+      → IsOpen it core
+      → ((register : ℕ)
+          → is_among [ 3, 4, 5, 12, 13, 14, 15 ] register ≡ true
+          → new.gpr register ≡ core.gpr register)
+      → KeepsSpills (frame it) (body_rsp it + it.setup.layout.size) core.mem new.mem
+      → IsOpen it new
+  open_again {core} new opened registers keeps =
+      let holds = it.setup.is_allocated.is_laid_out.holds_area in
+      let above : (address : ℕ)
+          → body_rsp it + it.setup.layout.size ≤ address
+          → address < top (frame it)
+          → new.mem address ≡ core.mem address =
+        λ address from below. keeps address from (
+          is_spill_at it opened address (omega only from) below (inr (omega only (from, holds)))) in
+      record {
+        entered = opened.entered;
+        sane = opened.sane;
+        has_rsp = (registers 4 refl ∙ opened.has_rsp.0, opened.has_rsp.1);
+        is_above_limit = opened.is_above_limit;
+        reserved = (registers 14 refl ∙ opened.reserved.0, registers 15 refl ∙ opened.reserved.1);
+        has_return_address =
+            load_bytes_alike new.mem core.mem 8 _ _
+              (λ k small. above _ (omega only opened.has_rsp) (omega only (small, top_is it)))
+            ∙ opened.has_return_address;
+        has_saved = λ index register found.
+            let inside = index_in_bounds it.setup.layout.saved index register found in
+            load_bytes_alike new.mem core.mem 8 _ _ (λ k small.
+              above _ (omega only (opened.has_rsp, inside))
+                (omega only (small, top_is it, opened.has_rsp, inside)))
+            ∙ opened.has_saved index register found;
+        keeps_others = λ register kept. elim (opened.keeps_others register kept) [
+          | inl saved ↦ inl saved
+          | inr same ↦ inr (registers register (grind_qf only kept) ∙ same)
+        ];
+      }
+
+mod _ (it : Setup) (core new : Core) (same_rsp : new.gpr 4 ≡ core.gpr 4) where
+  -- The bytes from `from` above `rsp` are kept, where they are spills.
+  abbrev pub KeepsFrom : (from : ℕ) → Type 0
+  KeepsFrom from =
+      (address : ℕ)
+      → core.gpr 4 + from ≤ address
+      → is_spill it (core.gpr 4) address ≡ true
+      → new.mem address ≡ core.mem address
+
+  low_slot_is_kept : (from offset : ℕ)
+      → KeepsFrom from
+      → from ≤ offset
+      → offset + 8 ≤ it.layout.first
+      → word_in new (in_slot offset) ≡ word_in core (in_slot offset)
+  low_slot_is_kept from offset keeps above below =
+      let holds = it.is_allocated.is_laid_out.holds_area in
+      rw same_rsp (
+        load_bytes_alike new.mem core.mem 8 _ _
+          λ k small. keeps _ (omega only above) (grind_qf only (small, below, holds)))
+
+  -- All of it, if it holds vectors.
+  abbrev pub KeepsRegister : (register : ℕ) → Type 0
+  KeepsRegister register =
+      (register_word new register ≡ register_word core register)
+      × ((16 ≤ register) × (register < 32) → new.vec (register - 16) ≡ core.vec (register - 16))
+
+  pub above_is_kept : {waiting : Waiting} (item : Item) (word : Word)
+      → Occurs it.program it.homes item
+      → is_float it.program item ≡ true
+      → KeepsFrom (8 * it.layout.stack_slots)
+      → ((register : ℕ)
+          → it.homes.register (it.homes.life item) ≡ some register
+          → KeepsRegister register ⊎ IsDue it waiting new (it.homes.life item))
+      → IsAbove it waiting core item word
+      → IsAbove it waiting new item word
+  above_is_kept item word occurs float keeps registers home =
+      let homes = it.is_allocated.are_homes in
+      let holds = it.is_allocated.is_laid_out.holds_area in
+      record {
+        in_its_slot = λ offset found.
+            let above = (homes.slots _ offset found).0 in
+            let below = (homes.wide_slots item offset occurs float found).0 in
+            let same : load_bytes new.mem 16 (new.gpr 4 + offset)
+                ≡ load_bytes core.mem 16 (core.gpr 4 + offset) =
+              rw same_rsp (
+                load_bytes_alike new.mem core.mem 16 _ _
+                  λ k small. keeps _ (omega only above) (grind_qf only (small, below, holds))) in
+            rw same (home.in_its_slot offset found);
+        in_its_register = λ register found.
+            let (stays, held) = home.in_its_register register found in
+            let suits = rw float at (homes.registers item register occurs found).0 in
+            (stays,
+              elim held [
+                | inr due ↦ inr due
+                | inl spells ↦ elim (registers register found) [
+                  | inl same ↦ inl (rw (same.1 (grind_qf only suits)) spells)
+                  | inr due ↦ inr due
+                ]
+              ]);
+      }
+
+  pub home_is_kept : {waiting : Waiting} (item : Item) (word : Word)
+      → Occurs it.program it.homes item
+      → waiting.arrivals ≡ []
+      → KeepsFrom (8 * it.layout.stack_slots)
+      → ((register : ℕ)
+          → it.homes.register (it.homes.life item) ≡ some register
+          → KeepsRegister register ⊎ IsDue it waiting new (it.homes.life item))
+      → IsAtHome it waiting core item word
+      → IsAtHome it waiting new item word
+  home_is_kept item word occurs no_arrivals keeps registers home = record {
+    in_its_slot = λ offset found.
+        let slot = it.is_allocated.are_homes.slots _ offset found in
+        rw (low_slot_is_kept _ offset keeps slot.0 slot.1) (home.in_its_slot offset found);
+    in_its_register = λ register found. elim (home.in_its_register register found) [
+      | inl (_, moves, _) ↦ absurd (rw no_arrivals at moves)
+      | inr (stays, inr due) ↦ inr (stays, inr due)
+      | inr (stays, inl spells) ↦ elim (registers register found) [
+        | inl same ↦ inr (stays, inl (rw same.0 spells))
+        | inr due ↦ inr (stays, inr due)
+      ]
+    ];
+    above = λ float. elim (home.above float) [
+      | inl narrow ↦ inl narrow
+      | inr wide ↦ inr (above_is_kept item word occurs float keeps registers wide)
+    ];
+    in_its_source = λ offset found due.
+        let source = it.is_allocated.are_homes.sources _ offset found in
+        rw (low_slot_is_kept _ offset keeps source.0 source.1)
+          (home.in_its_source offset found due);
+  }
+
+-- Only bytes that aren't spills have changed, and no move is waiting.
+pub still_shows : {it : Setup} {waiting : Waiting} {core : Core} {now : State} (bytes : Bytes)
+    → AreBytes bytes
+    → (waiting.arrivals ≡ []) × (waiting.departures ≡ [])
+    → ((address : ℕ) → is_spill it (core.gpr 4) address ≡ true → bytes address ≡ core.mem address)
+    → Shows it waiting core now
+    → Shows it waiting (set_mem core bytes) now
+still_shows {it} {waiting} {core} {now} bytes are_bytes (no_arrivals, no_departures) keeps shows =
+    let new : Core = set_mem core bytes in
+    let holds = it.is_allocated.is_laid_out.holds_area in
+    let count = it.program.stack_parameters in
+    record {
+      fits = (shows.fits.0, shows.fits.1, are_bytes);
+      goes_on = shows.goes_on;
+      has_base = shows.has_base;
+      has_thread_pointer = shows.has_thread_pointer;
+      are_later = shows.are_later;
+      are_unset = shows.are_unset;
+      are_at_home = λ item word live found.
+          home_is_kept it core new refl item word (now.position, rw live refl) no_arrivals
+            (λ address _. keeps address) (λ _ _. inl (refl, λ _. refl))
+            (shows.are_at_home item word live found);
+      are_values = shows.are_values;
+      has_keys = shows.has_keys;
+      has_slots = shows.has_slots;
+      has_incoming = λ key n found.
+          let travels : Travels count key = elim shows.has_keys [
+            | inl within ↦ parameter_travels count key (within key n found)
+            | inr within ↦ inl (grind_qf only (within key n found))
+          ] in
+          incoming_is_keyed it new key
+          ∙ keyed_alike new core _ _ count key (λ _. refl) refl
+              (λ _ below. keeps _ (grind_qf only (below, holds))) travels
+          ∙ sym (incoming_is_keyed it core key)
+          ∙ shows.has_incoming key n found;
+      has_arrivals = shows.has_arrivals;
+      has_outgoing = λ key. elim (shows.has_outgoing key) [
+        | inl is_unknown ↦ inl is_unknown
+        | inr (inl (_, (_, moves, _))) ↦ absurd (rw no_departures at moves)
+        | inr (inr (is_slot, spells)) ↦ elim (pending_has_slot now.outgoing key is_slot) [
+          | inl is_unknown ↦ inl is_unknown
+          | inr inside ↦
+              let same =
+                low_slot_is_kept it core new refl 0 (8 * (key - 32)) (λ address _. keeps address)
+                  omega (omega only (inside, is_slot, shows.has_slots, holds)) in
+              inr (inr (is_slot, rw same spells))
+        ]
+      ];
+      has_product = shows.has_product;
+    }
+
+-- ## Running a position's lines
+
+mod _ (it : Call) where
+  pub leads_by_lines :
+      {readable writable : ℕ → Bool} {Goal : ℕ → Cpu Registers → Type 0} {count first : ℕ}
+      {has_sent : Bool} {before : Waiting} {part : List Line}
+      {Then : State → Mem → (old new : Core) → Type 0} {If : State → Mem → Type 0} (now : State)
+      (memory : Mem) (core : Core)
+      → let old = granted (processor it) readable writable core in
+        Selected.Runs it.setup now.position has_sent before part Then If
+        → AreAt it first part
+        → is_some now.sent ≡ has_sent
+        → Shows it.setup before core now
+        → (AreMapped readable writable → Sees it.setup it.linked.address old memory)
+        → If now memory
+        → ((new : Core)
+            → Then now memory old new
+            → Leads
+                (processor it)
+                readable writable Goal count
+                (it.behaves.address (first + length part))
+                new)
+        → Leads (processor it) readable writable Goal count (it.behaves.address first) core
+  leads_by_lines {part = part} now memory _ runs listed sent shows sees holds rest = record {
+    out = λ more cpu grows shown. Runs.assumes λ _ mapped.
+        let (new, ran, done) =
+          runs.runs it.linked.address now memory _ (refl, sent) (shows_under _ shows) (sees mapped)
+            holds in
+        (leads_straight it part new runs.are_straight listed shows.fits ran (rest new done)).out
+          more cpu grows shown;
+  }
+
+  -- At the first line of a position.
+  pub holds_at :
+      (Pending : State → Cpu Registers → Type 0) (position : ℕ) (now : State) (bytes : Bytes)
+      (core : Core) (cpu : Cpu Registers)
+      → (now.position ≡ position) × (now.sent ≡ none)
+      → it.selected.is_reached position ≡ true
+      → IsOpen it core × Matches it bytes core
+      → Shows it.setup (it.selected.waiting position) core now
+      → ShownAt (processor it) (it.behaves.address (line_of it position)) core cpu
+      → Holds it Pending (2 * (length it.setup.program.ops - position) + 40) now bytes cpu
+  holds_at _ _ now _ core cpu (is_here, unsent) reached (opened, matches) shows shown =
+      let back = sym is_here in
+      (shows_matched it shown matches,
+        inl (omega only is_here,
+          starting (subst (λ at. it.selected.is_reached at ≡ true) back reached, unsent)
+            (record {
+              core = core;
+              is_shown =
+                  subst (λ at. ShownAt (processor it) (it.behaves.address (line_of it at)) core cpu)
+                    back shown;
+              is_open = opened;
+              shows = subst (λ at. Shows it.setup (it.selected.waiting at) core now) back shows;
+            })))
+
+  holds_more : (rank : ℕ) (next : Junk → State) (bytes : Bytes) (count : ℕ) (cpu : Cpu Registers)
+      → HoldsNext (frame it) (function it) (Holds it (Never it)) rank next bytes count cpu
+      → HoldsNext (frame it) (function it) (Holds it (Midway it)) rank next bytes count cpu
+  holds_more _ _ _ _ _ (junk, rank, falls, (shows, inl stage)) =
+      (junk, rank, falls, (shows, inl stage))
+  holds_more _ _ _ _ _ (_, _, _, (_, inr (inl (_, _, never)))) = absurd never
+  holds_more _ _ _ _ _ (junk, rank, falls, (shows, inr (inr copies))) =
+      (junk, rank, falls, (shows, inr (inr copies)))
+
+  performs_more :
+      (rank : ℕ) (held : Held) (bytes : Bytes) (cpu : Cpu Registers) (action : Act State)
+      → Performs (frame it) (function it) (Holds it (Never it)) rank held bytes cpu action
+      → Performs (frame it) (function it) (Holds it (Midway it)) rank held bytes cpu action
+  performs_more _ _ _ _ stuck _ = tt
+  performs_more rank _ _ _ (go next after) performs = λ readable writable within grants.
+      runs_then (performs readable writable within grants)
+        λ count later _ holds. Runs.arrives (holds_more rank next after.at count later holds)
+  performs_more rank _ _ _ (call _ _ next) performs = λ readable writable grants ready.
+      runs_then (performs readable writable grants ready) λ count _ _. elim [
+        | inl stopped ↦ Runs.arrives (inl stopped)
+        | inr (at_call, jumped, resumes) ↦ Runs.arrives (
+            inr (at_call, jumped,
+              λ results after words back may_read may_write spills.
+                runs_then (resumes results after words back may_read may_write spills)
+                  λ more last _ holds.
+                    Runs.arrives
+                      (holds_more rank (next results) after.bytes (count + more) last holds)))
+      ]
+  performs_more _ _ _ _ (ret _) performs = performs
+
+  pub acts_midway : (rank : ℕ) (now : State) (held : Held) (bytes : Bytes) (cpu : Cpu Registers)
+      → Acts it (Never it) rank now held bytes cpu
+      → Acts it (Midway it) rank now held bytes cpu
+  acts_midway rank _ held bytes cpu = performs_more rank held bytes cpu _

@@ -1,0 +1,420 @@
+-- Runs a small program on the model.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌
+from Rattle.linux.specs.Executable use
+    IsHost, IsStart, Process, Subscription, hear, is_at_most_sigpipe, may_dump, outside,
+    subscription_at
+from Rattle.linux.specs.Observe use Allocation, LinuxEvent
+from RattleBehavior.Behavior use HangingCalls, Source
+from RattleLinux.Proofs use call_table
+from X86.Base.Address use Contents-read
+from X86.Base.Bits use Byte, ofNat, toNat
+use X86.Base.Lts
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Chip.Claim use Evidence
+from X86.Init use eqBits, eqNat, ◌==◌
+from X86.Isa use x86Isa
+use X86.Machine.Memory
+from X86.Machine.Memory use Agent, Prefetched, eqAgent, processor
+from X86.Machine.Prog use Prog, ask
+from X86.Machine.Request use fetch, rmw
+from X86.Proofs.Basics use beq_self, by_cases
+from X86.State.Regs use HiddenRegs-initial, Regs
+use X86.Std.BitVec
+use X86.Std.Fin
+from X86.Std.List use length
+from X86User.Abi.Elf use File, File-ofList
+from X86User.Abi.Errno use EAGAIN, ENOMEM, EPERM, ERESTARTSYS
+from X86User.Abi.Limits use taskSize
+from X86User.Abi.Signal use SIGPIPE
+from X86User.Abi.Sysno use Sysno
+use X86User.Exec.Interp
+from X86User.Exec.Interp use
+    UserMachineAction, UserMachineAction-Valid, execute, kernel, start, stutter
+from X86User.Exec.Load use load
+from X86User.Exec.PlainHost use plainHost
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from X86User.Linux.Execve.Loaded use Launch
+from X86User.Linux.Host use Host, boot
+from X86User.Linux.Interface use
+    AllocVerdict, Chance, KernelChoice, KernelChoice-Ans, Request, Request-Reply, SyscallReply,
+    eqKernelChoice, eqRequest, interface
+from X86User.Linux.Kernel use linux
+from X86User.Linux.Monad use negErrno
+from X86User.Linux.Settings use usual
+from X86User.Linux.State use AllocRequest, State
+use X86User.Machine.Closed
+from X86User.Machine.Closed use Label, ofMachine, sync
+from X86User.Machine.Interface use OrError, notice, reply, request
+from X86User.Machine.KernelProg use KernelProg, KernelReq
+from X86User.Machine.Properties use Reachable, Run
+from X86User.Machine.Step use Activity, Step, StepLabel, background, stutter
+from X86User.Machine.UserConfig use UserConfig, xfdValue
+from X86User.Machine.UserMachine use
+    Thread, Threads-get, UserMachine, absent, inKernel, ready, running
+use X86User.Machine.World
+from X86User.Proofs.Interp use UserConfig-userMode, userInterpreterExact
+from X86User.Proofs.Load use load_loaded
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from X86User.Proofs.ValidHost use valid
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## Files and a host
+
+abbrev pub little_endian : (size n : ℕ) → List ℕ
+little_endian zero _ = []
+little_endian (suc size) n = n ∷ little_endian size (n / 256)
+
+-- One segment with these rights, and the code after the headers.
+abbrev pub elf_of : (rights : ℕ) (code : List ℕ) → File
+elf_of rights code =
+    let size = little_endian 8 (120 + length code) in
+    let header =
+      [ 0x7f, 0x45, 0x4c, 0x46, 2, 1, 1 ]
+      ++ little_endian 9 0
+      ++ [ 2, 0, 62, 0, 1, 0, 0, 0 ]
+      ++ little_endian 8 (0x400000 + 120)
+      ++ little_endian 8 64
+      ++ little_endian 12 0
+      ++ [ 64, 0, 56, 0, 1, 0 ]
+      ++ little_endian 6 0 in
+    let segment =
+      [ 1, 0, 0, 0, rights, 0, 0, 0 ]
+      ++ little_endian 8 0
+      ++ little_endian 8 0x400000
+      ++ little_endian 8 0x400000
+      ++ size
+      ++ size
+      ++ little_endian 8 4096 in
+    File-ofList (map (ofNat 8) (header ++ segment ++ code))
+
+-- It can be read and executed.
+abbrev pub elf_with : (code : List ℕ) → File
+elf_with = elf_of 5
+
+abbrev pub plain_host : Host
+plain_host = plainHost 0 Evidence.manual
+
+abbrev pub host : UserConfig
+host = plain_host.config
+
+abbrev pub launch : Launch
+launch = record {
+  path = [];
+  args = [ [] ];
+  env = [];
+  stackLimit = ofNat 64 0x800000;
+  fixedLayout = false;
+  descriptors = [];
+  lowestFds = false;
+  fdLimit = none;
+  refusals = [ EPERM ];
+  keepsIds = false;
+  auxv = [];
+  blocked = ofNat 64 0;
+  ignored = ofNat 64 0;
+  seccomp = λ _ _. none;
+  interpreter = File-ofList [];
+}
+
+-- Unfolding this computes the sizes that `launch` gives.
+unfoldable pub launch_sizes : Unit {0}
+unfolding BitVec.toNat BitVec.ofNat taskSize usual
+launch_sizes = tt
+
+pub host_exists :
+    {source : Source} → source.config.uses_avx512 ≡ false → IsHost source plain_host launch
+unfolding x86_user-specs-Proofs-Unfold-all
+host_exists is_plain = record {
+  evidence = Evidence.manual;
+  is_modeled = valid 0 Evidence.manual omega;
+  has_features = λ _. refl;
+  enables_avx = refl;
+  has_avx512 = λ uses. absurd (cc only (is_plain, uses));
+  lets_sigpipe_in = refl;
+  is_loose = refl;
+  is_unfiltered = λ _ _ _ _. refl;
+  lists_clock = λ _ _ never. absurd (cc only never);
+}
+
+-- ## Running
+
+abbrev pub Machine : Type 0
+Machine = UserMachine interface State
+
+abbrev pub main_thread : ℕ
+main_thread = 0
+
+abbrev pub loaded : File → Option Machine
+loaded file = load (boot plain_host) file launch (record { random = ofNat 128 0; pid = ofNat 64 2 })
+
+abbrev first_answer : (it : KernelChoice) → Option (KernelChoice-Ans it)
+first_answer (KernelChoice.chance Chance.endHeard) = some true
+first_answer (KernelChoice.chance _) = some false
+first_answer KernelChoice.retries = some 0
+first_answer (KernelChoice.upTo _) = some 0
+first_answer KernelChoice.uid = some (ofNat 32 0)
+first_answer (KernelChoice.faultCode _) = some (ofNat 64 0)
+first_answer (KernelChoice.bits width) = some (ofNat width 0)
+-- It refuses a map that may go anywhere, and allows one whose place is given.
+first_answer (KernelChoice.verdict _ _ (some _)) = some (AllocVerdict.refuse ENOMEM)
+first_answer (KernelChoice.verdict page _ none) = some (AllocVerdict.allow page)
+first_answer _ = none
+
+-- Growing the stack once uses up the memory, as it can under `ulimit -v`.
+abbrev answer_after : List Allocation → (it : KernelChoice) → Option (KernelChoice-Ans it)
+answer_after ((AllocRequest.growStack _, _) ∷ _) (KernelChoice.verdict _ _ _) =
+    some (AllocVerdict.refuse ENOMEM)
+answer_after _ it = first_answer it
+
+abbrev if_cut : Bool → (outputs : List (List Byte)) → Option SyscallReply
+if_cut true outputs =
+    some (record { result = negErrno ERESTARTSYS; outputs = outputs; signal = none })
+if_cut false _ = none
+
+-- A read or a lock returns only if it is cut short, and a write finds a broken pipe.
+abbrev failing : (may_spawn : Bool) (asked : Request) → Option (Request-Reply asked)
+failing _ (Request.syscall Sysno.read _ is_cut) = if_cut is_cut [ [] ]
+failing _ (Request.syscall Sysno.flock _ is_cut) = if_cut is_cut []
+failing _ (Request.syscall _ _ _) =
+    some (record { result = ofNat 64 0xffffffffffffffe0; outputs = []; signal = some SIGPIPE })
+failing may_spawn Request.threadId =
+    some (cond may_spawn (OrError.ok (ofNat 64 3)) (OrError.error EAGAIN))
+failing _ _ = none
+
+mod _ (slot : ℕ) (machine : UserMachine interface State) where
+  abbrev code_at : Prog Regs → Option (List Byte)
+  code_at (ask (fetch place) _) = Memory.fetched machine.mem (processor slot) place
+  code_at _ = none
+
+  abbrev number_for : Prog Regs → ℕ
+  number_for (ask (rmw _ place _) _) =
+      toNat (Contents-read machine.mem.contents (8 * length place) place)
+  number_for _ = 0
+
+  -- The world replies only to a thread that would otherwise wait.
+  abbrev is_waiting : Thread interface State → Bool
+  is_waiting (inKernel _ (KernelProg.ask (KernelReq.receive _ _ gives_up) _)) =
+      not (gives_up machine.kernel)
+  is_waiting _ = false
+
+  abbrev action_for :
+      (may_spawn : Bool) → Thread interface State → UserMachineAction host.lastCore interface State
+  action_for _ absent = stutter
+  action_for _ (ready _) =
+      start slot (Fin.first host.lastCore) (UserConfig-systemRegs host 0) HiddenRegs-initial
+  action_for _ (running _ _ rest) =
+      execute slot
+        (record { number = number_for rest; flag = false; code = code_at rest; register = none })
+  action_for may_spawn (inKernel pins rest) = kernel slot (record {
+    choice = answer_after machine.kernel.allocHistory;
+    number = 0;
+    reply = λ asked. cond (is_waiting (inKernel pins rest)) (failing may_spawn asked) none;
+    pieces = none;
+    junk = [];
+  })
+
+  is_valid : (may_spawn : Bool) (thread : Thread interface State)
+      → UserMachineAction-Valid host linux machine (action_for may_spawn thread)
+  unfolding plainHost UserConfig-systemRegs
+  is_valid _ (ready _) = ((UserConfig-userMode host 0, beq_self (xfdValue host false)), refl)
+  is_valid _ _ = tt
+
+  abbrev Attempt : Type 0
+  Attempt = Option (StepLabel interface × UserMachine interface State)
+
+  abbrev attempt : (may_spawn : Bool) → Attempt
+  attempt may_spawn =
+      Interp.next x86Isa host linux machine
+        (action_for may_spawn (Threads-get machine.threads slot))
+
+  abbrev if_silent : Attempt → Activity × UserMachine interface State
+  if_silent (some ((activity, none), after)) = (activity, after)
+  if_silent _ = (background, machine)
+
+  -- One step of the thread in this slot.
+  unfoldable pub advance : Activity × UserMachine interface State
+  advance = if_silent (attempt false)
+
+  attempt_steps :
+      (may_spawn : Bool) (after : UserMachine interface State) (label : StepLabel interface)
+      → attempt may_spawn ≡ some (label, after)
+      → Step x86Isa host linux machine label after
+  attempt_steps may_spawn after label found =
+      (userInterpreterExact interface eqRequest eqKernelChoice State x86Isa host linux machine after
+          label).1
+        (_, is_valid may_spawn (Threads-get machine.threads slot), found)
+
+  silent_steps : (result : Attempt)
+      → attempt false ≡ result
+      → Step x86Isa host linux machine ((if_silent result).0, none) (if_silent result).1
+  silent_steps (some ((_, none), after)) found = attempt_steps false after _ found
+  silent_steps _ _ = stutter
+
+  pub advance_steps : Step x86Isa host linux machine (advance.0, none) advance.1
+  unfolding advance
+  advance_steps = silent_steps _ refl
+
+abbrev pub after_steps : Machine → ℕ → Machine
+after_steps machine zero = machine
+after_steps machine (suc n) = (advance main_thread (after_steps machine n)).1
+
+-- A table of empty lists, written at these threads. This lets two be compared by computing.
+abbrev pub cleared : (slots : List ℕ) → Table (Agent ℕ) (List Prefetched)
+cleared [] = Table.const []
+cleared (latest ∷ earlier) = Table.set (cleared earlier) (processor latest) []
+
+pub stays_empty : (slots : List ℕ) → cleared slots ≡ cleared []
+unfolding Table.const Table.get Table.set
+stays_empty [] = refl
+stays_empty (latest ∷ earlier) =
+    ap (λ (it : Table (Agent ℕ) (List Prefetched)). Table.set it (processor latest) [])
+      (stays_empty earlier)
+    ∙ Table.ext (cleared [ latest ]) (cleared [])
+        λ agent. by_cases (agent == processor latest) (λ same. rw same) λ other. rw other
+
+abbrev pub no_subscription : Subscription
+no_subscription = subscription_at launch
+
+abbrev pub in_world : Machine → Process
+in_world machine = record { machine = machine; world = no_subscription; trace = [] }
+
+mod _ (may_hang : HangingCalls) (first : Machine) where
+  pub starts : (file : File)
+      → loaded file ≡ some first
+      → IsStart plain_host may_hang file launch (in_world first)
+  starts file found = record {
+    machine = load_loaded (boot plain_host) file launch _ first found;
+    world = refl;
+    trace = refl;
+  }
+
+  abbrev label_at : ℕ → Label
+  label_at time = record {
+    activity = (advance main_thread (after_steps first time)).0;
+    task = none;
+  }
+
+  abbrev StepsTo : (time later : ℕ) → Type 0
+  StepsTo time later =
+      Closed.Step x86Isa host linux (outside may_hang) (in_world (after_steps first time))
+        (label_at time) (in_world (after_steps first later))
+
+  pub next_step : (time : ℕ) → StepsTo time (suc time)
+  next_step time = ofMachine (advance_steps main_thread (after_steps first time))
+
+  pub step_at : (time : ℕ) → StepsTo time (time + 1)
+  step_at time =
+      let same : suc time ≡ time + 1 = omega in subst (StepsTo time) same (next_step time)
+
+  abbrev pub run_from : Run x86Isa host linux (outside may_hang) (in_world first)
+  run_from = record {
+    run = record {
+      state = λ time. in_world (after_steps first time);
+      label = label_at;
+      step = step_at;
+    };
+    first = refl;
+  }
+
+-- ## With the world too
+
+abbrev is_heard : Subscription → LinuxEvent → Bool
+is_heard _ (notice _ _) = true
+is_heard _ (request _ _) = true
+is_heard _ (reply _ (Request.syscall _ _ _) answer) = is_at_most_sigpipe answer.signal
+is_heard it (reply _ Request.threadId (OrError.ok _)) = not (may_dump it)
+is_heard _ (reply _ Request.threadId _) = true
+is_heard _ _ = false
+
+hears : (may_hang : HangingCalls) {before : Subscription} (event : LinuxEvent)
+    → is_heard before event ≡ true
+    → World.Step (outside may_hang) before (none, some event) (hear before event)
+hears _ (notice _ _) _ = World.Step.notice
+hears _ (request _ _) _ = World.Step.request
+hears _ (reply _ (Request.syscall _ _ _) _) may_reply = World.Step.reply (may_reply, refl, tt)
+hears _ (reply _ Request.threadId (OrError.ok _)) may =
+    World.Step.reply (tt, refl, grind_qf only may)
+hears _ (reply _ Request.threadId _) _ = World.Step.reply (tt, refl, tt)
+hears _ _ never = absurd (false≢true never)
+
+mod _ (may_spawn : Bool) (slot : ℕ) where
+  abbrev Outcome : Type 0
+  Outcome = Option (StepLabel interface × UserMachine interface State)
+
+  abbrev with_events : Process → Outcome → Process
+  with_events now (some ((_, none), after)) = record now { machine = after }
+  with_events now (some ((_, some event), after)) =
+      cond (is_heard now.world event)
+        (record now {
+          machine = after;
+          world = hear now.world event;
+          trace = now.trace ++ [ event ];
+        })
+        now
+  with_events now _ = now
+
+  unfoldable pub proceed : Process → Process
+  unfolding call_table
+  proceed now = with_events now (attempt slot now.machine may_spawn)
+
+  -- The thread in this slot takes some steps.
+  abbrev pub turns : Process → ℕ → Process
+  turns now zero = now
+  turns now (suc n) = proceed (turns now n)
+
+  mod _ (may_hang : HangingCalls) (first : Process) where
+    abbrev HasStep : (before after : Process) → Type 0
+    HasStep before after =
+        (label : Label) × Closed.Step x86Isa host linux (outside may_hang) before label after
+
+    one_more : (now : Process) (result : Outcome)
+        → attempt slot now.machine may_spawn ≡ result
+        → HasStep now (with_events now result)
+    one_more now (some ((_, none), after)) found =
+        (_, ofMachine (attempt_steps slot now.machine may_spawn after _ found))
+    one_more now (some ((_, some event), after)) found =
+        by_cases (is_heard now.world event)
+          (λ heard. rw heard (_,
+            sync (attempt_steps slot now.machine may_spawn after _ found)
+              (hears may_hang event heard)))
+          λ unheard. rw unheard (_, ofMachine stutter)
+    one_more _ _ _ = (_, ofMachine stutter)
+
+    next_turn : (now : Process) (time : ℕ) → HasStep (turns now time) (turns now (suc time))
+    unfolding proceed
+    next_turn now time = one_more (turns now time) _ refl
+
+    pub turns_are_reached : (now : Process)
+        → Reachable x86Isa host linux (outside may_hang) first now
+        → (time : ℕ) → Reachable x86Isa host linux (outside may_hang) first (turns now time)
+    turns_are_reached _ reached zero = reached
+    turns_are_reached now reached (suc time) =
+        Lts.Reachable.step (turns_are_reached now reached time) (next_turn now time).1
+
+    pub turn_at : (time : ℕ) → HasStep (turns first time) (turns first (time + 1))
+    turn_at time =
+        let same : suc time ≡ time + 1 = omega in
+        subst (λ next. HasStep (turns first time) (turns first next)) same (next_turn first time)
+
+    abbrev pub all_turns : Run x86Isa host linux (outside may_hang) first
+    all_turns = record {
+      run = record {
+        state = turns first;
+        label = λ time. (turn_at time).0;
+        step = λ time. (turn_at time).1;
+      };
+      first = refl;
+    }
+
+abbrev pub later : Process → ℕ → Process
+later = turns false main_thread
+
+pub later_is_reached : (may_hang : HangingCalls) (first : Process) (time : ℕ)
+    → Reachable x86Isa host linux (outside may_hang) first (later first time)
+later_is_reached may_hang first =
+    turns_are_reached false main_thread may_hang first first Lts.Reachable.start

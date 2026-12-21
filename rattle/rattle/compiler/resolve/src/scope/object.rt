@@ -1,0 +1,308 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a `dyn` asks of its traits and their supertraits.
+//!
+//! Two `dyn`s of one type may hide different types, so no bound that it lists depends on which. A call
+//! that needs the others opens it.
+
+ghost { from Rattle.resolve.specs.Scopes use IsReady, items_of };
+ghost { from Rattle.resolve.specs.Terms use Adds, AreBounds, AreFacts, HasTrait, IsBound, IsFact };
+ghost { from Rattle.types.specs.Ranges use HasBoth };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use super::witness::fixed_parts;
+use crate::scope::bound::sharing::are_identical;
+use crate::scope::{Fact, Scope, with_bindings_sorted};
+use crate::terms::{
+    Arguments, Rebinding, TraitBound, add_bound_lifetimes, are_same, names_outer_binder,
+    trait_arguments,
+};
+use crate::{Error, Feature};
+use base::{ItemId, SmallVec, checked};
+use types::proved::Inference;
+use types::{Head, LangItem, Lifetime, Part, Ty};
+
+/// Stands for the hidden type and its witness. No written or plain type has this head.
+pub(super) const HIDDEN: Head = Head::DynTable;
+
+impl Scope<'_> {
+    /// This adds the bound and its supertraits to `listed`, so that each has a part of the table.
+    /// If a supertrait has an open associated type, it adds only the bound, so that one route leads to that.
+    /// It always adds `Send` and `Sync`, which have no part, since proofs go by what a `dyn` lists.
+    pub(crate) fn add_dyn_bound(
+        &self,
+        types: &mut Inference,
+        without_self: TraitBound,
+        listed: &mut Vec<TraitBound>,
+    ) -> Result<(), Error>
+        requires ready { IsReady self.now types.old }
+        requires without_self { IsBound (items_of self.now) types.old.table without_self }
+        requires listed { AreBounds (items_of self.now) types.old.table listed.old }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures listed { AreBounds (items_of self.now) types.new.table listed.new }
+    {
+        crate::definitions::supertraits::check_routes(self.items(), without_self.trait_id)?;
+        let hidden = types.leaf(HIDDEN);
+        let mut arguments = SmallVec::from_slice(&[hidden]);
+        let (head, written) = types.node(without_self.ty);
+        arguments.extend_from_slice(written);
+        let bound = without_self.like(types.with_children(
+            without_self.ty,
+            head.with_self(true),
+            arguments.as_slice(),
+        ));
+
+        let facts = self.facts_about(types, &[Fact::new(bound, hidden)], hidden)?;
+        let is_alone = self.inherits_open_type(types, facts.as_slice())?;
+        for &fact in facts.as_slice() {
+            let is_written = fact.bound == bound.ty;
+            if is_alone && !is_written && !self.is_send_or_sync(fact.trait_id) {
+                continue;
+            }
+
+            let has_inner_binder = self.may_be_under_binder(types, facts.as_slice(), fact.trait_id);
+            self.list_in_dyn(
+                types,
+                fact,
+                without_self.ty,
+                is_written,
+                has_inner_binder,
+                listed,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn is_send_or_sync(&self, trait_id: ItemId) -> bool {
+        let items = self.items();
+        items.lang(LangItem::Send) == Some(trait_id) || items.lang(LangItem::Sync) == Some(trait_id)
+    }
+
+    /// Adds a fact's bound, unless it is listed already.
+    fn list_in_dyn(
+        &self,
+        types: &mut Inference,
+        fact: Fact,
+        written: Ty,
+        is_written: bool,
+        has_inner_binder: bool,
+        listed: &mut Vec<TraitBound>,
+    ) -> Result<(), Error>
+        requires ready { IsReady self.now types.old }
+        requires fact { IsFact (items_of self.now) types.old.table fact }
+        requires written { Has types.old.table written }
+        requires listed { AreBounds (items_of self.now) types.old.table listed.old }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures listed { AreBounds (items_of self.now) types.new.table listed.new }
+    {
+        let shown = self.shown_in_dyn(fact);
+        let Some(ty) = as_listed(
+            self.items(),
+            types,
+            shown,
+            written,
+            is_written,
+            has_inner_binder,
+        ) else {
+            return Ok(());
+        };
+        if is_among(types, listed.as_slice(), ty)? {
+            return Ok(());
+        }
+        listed.push(shown.like(ty));
+        Ok(())
+    }
+
+    /// A caller can't pass a value of unknown size, so a `dyn` lists `core`'s shim in place of `FnOnce`.
+    fn shown_in_dyn(&self, fact: Fact) -> TraitBound
+        requires { HasTrait (items_of self.now) fact.trait_id }
+        ensures { HasTrait (items_of self.now) result.trait_id × (result.ty ≡ fact.bound) }
+    {
+        let shown = fact.shown();
+        if self.items().lang(LangItem::FnOnce) == Some(fact.trait_id)
+            && let Some(trait_id) = self.lang_trait(LangItem::DynFnOnce)
+        {
+            return TraitBound { trait_id, ..shown };
+        }
+        shown
+    }
+
+    /// Whether any but the first has a `for<..>` and leads to this trait.
+    fn may_be_under_binder(&self, types: &Inference, facts: &[Fact], trait_id: ItemId) -> bool
+        requires bounds { All (λ it. Has types.now.table it.bound) facts.now }
+        requires traits { All (λ it. HasTrait (items_of self.now) it.trait_id) facts.now }
+    {
+        for index in 1..facts.len() {
+            let other = facts[index];
+            if has_binder(types, other.bound)
+                && self.definitions.implies(other.trait_id, trait_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether any but the first has an associated type that isn't fixed.
+    fn inherits_open_type(&self, types: &Inference, facts: &[Fact]) -> Result<bool, Error>
+        requires { AreFacts (items_of self.now) types.now.table facts.now }
+    {
+        let mut is_open = false;
+        for index in 1..facts.len() {
+            let fact = facts[index];
+            if self.definitions.has_associated_type(fact.trait_id)? {
+                is_open |= self.has_open_type(types, fact);
+            }
+        }
+        Ok(is_open)
+    }
+
+    fn has_open_type(&self, types: &Inference, fact: Fact) -> bool
+        requires { IsFact (items_of self.now) types.now.table fact }
+    {
+        let arguments = types.children(fact.bound);
+        for position in 1..arguments.len() {
+            if mentions_hidden(types, arguments[position]) {
+                return true;
+            }
+        }
+
+        let parts = self.items().present_trait(fact.trait_id).parts();
+        for index in 1..checked::to_u32(parts.len()) {
+            match parts.get(index as usize) {
+                Some(Part::Family(_)) => return true,
+                Some(Part::Type(_)) if fixed_parts(types, fact.bound, index).is_empty() => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+fn as_listed(
+    items: &types::Items,
+    types: &mut Inference,
+    bound: TraitBound,
+    written: Ty,
+    is_written: bool,
+    has_inner_binder: bool,
+) -> Option<Ty>
+    requires { HasBoth types.old.table bound.ty written }
+    ensures keeps { Adds items.now types.old types.new }
+    ensures has { IfSome result (Has types.new.table) }
+{
+    let ty = if is_written {
+        without_subject(items, types, bound, written)
+    } else {
+        listed_supertrait(items, types, bound, written, has_inner_binder)?
+    };
+    types.find_plain(ty);
+    if mentions_hidden(types, ty) {
+        None
+    } else {
+        Some(ty)
+    }
+}
+
+fn has_binder(types: &Inference, bound: Ty) -> bool
+    requires { Has types.now.table bound }
+{
+    !matches!(types.head(bound), Head::Bound { binds: 0, .. })
+}
+
+/// A supertrait is found under the `for<..>` of each bound that leads to it, and is listed beside them.
+/// So it takes over the written one's. It isn't listed if it may need another's.
+fn listed_supertrait(
+    items: &types::Items,
+    types: &mut Inference,
+    bound: TraitBound,
+    written: Ty,
+    has_inner_binder: bool,
+) -> Option<Ty>
+    requires { HasBoth types.old.table bound.ty written }
+    ensures keeps { Adds items.now types.old types.new }
+    ensures has { IfSome result (Has types.new.table) }
+{
+    let is_inside = has_inner_binder || has_binder(types, written);
+    if !is_inside || !names_outer_binder(types, bound.ty) {
+        return Some(without_subject(items, types, bound, written));
+    }
+    if has_inner_binder || trait_arguments(types, bound.ty).len() < types.children(bound.ty).len() {
+        return None;
+    }
+
+    let merged = bound.like(Rebinding::Merge.apply(types, bound.ty, 0));
+    Some(without_subject(items, types, merged, written))
+}
+
+/// How many lifetimes a supertrait binds, with the written bound's `for<..>` if it uses that.
+fn binder_of(types: &Inference, supertrait: Ty, written: Ty) -> u32
+    requires { HasBoth types.now.table supertrait written }
+{
+    let mut used = SmallVec::new();
+    for &child in types.children(supertrait) {
+        add_bound_lifetimes(types, child, 0, true, &mut used);
+    }
+    for &lifetime in types.lifetimes(supertrait) {
+        if matches!(lifetime, Lifetime::HigherRanked { depth: 0, .. }) {
+            used.push(lifetime);
+        }
+    }
+
+    match (types.head(supertrait), types.head(written)) {
+        (Head::Bound { binds: own, .. }, Head::Bound { binds, .. }) if !used.is_empty() => {
+            binds.max(own)
+        }
+        (Head::Bound { binds, .. }, _) => binds,
+        _ => 0,
+    }
+}
+
+fn without_subject(
+    items: &types::Items,
+    types: &mut Inference,
+    bound: TraitBound,
+    written: Ty,
+) -> Ty
+    requires { HasBoth types.old.table bound.ty written }
+    ensures keeps { Adds items.now types.old types.new }
+    ensures has { Has types.new.table result }
+{
+    let head = Head::Bound {
+        trait_id: bound.trait_id,
+        binds: binder_of(types, bound.ty, written),
+        has_self: false,
+    };
+    let whole = Arguments::of(types, bound.ty);
+    let mut rest = whole.after(0, 1);
+    rest.terms = with_bindings_sorted(types, rest.terms.as_slice());
+    rest.levels = SmallVec::from_slice(whole.levels.as_slice());
+    rest.make_counted(items, types, head)
+}
+
+fn mentions_hidden(types: &Inference, ty: Ty) -> bool
+    requires { Has types.now.table ty }
+{
+    !types.is_plain(ty) && types.contains(ty, HIDDEN)
+}
+
+/// Types are compared without their lifetimes, so one that differs only in those would be lost.
+fn is_among(types: &Inference, listed: &[TraitBound], bound: Ty) -> Result<bool, Error>
+    requires listed { All (λ it. Has types.now.table it.ty) listed.now }
+    requires has { Has types.now.table bound }
+{
+    for &other in listed {
+        if are_identical(types, &[other.ty], &[bound]) {
+            return Ok(true);
+        }
+        if are_same(types, other.ty, bound) {
+            return Err(Error::Unsupported(Feature::DynAtTwoLifetimes));
+        }
+    }
+    Ok(false)
+}

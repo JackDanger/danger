@@ -1,0 +1,216 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a contract sees the parser.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.base.specs.Span use Extent
+from Rattle.base.specs.Text use Text
+from Rattle.syntax.specs.Ast use Sort
+from Rattle.syntax.specs.Characters use has_forbidden
+from Rattle.syntax.specs.Input use Input, from_source, joined, past_trivia, size
+from Rattle.syntax.specs.Internal.Cursor use position
+from Rattle.syntax.specs.Internal.Meaning use last_tree, make_tree
+from Rattle.syntax.specs.Internal.Nesting use unlimited
+from Rattle.syntax.specs.Internal.Nodes use are_packed, has_pieces, stack_of, trees_of
+from Rattle.syntax.specs.Internal.Productions use file
+from Rattle.syntax.specs.Internal.Spans use
+    AllEndBy, AreFrom, AreNested, AreUpTo, Gap, HasGap, HasGaps, IsTidy, Splits, gap_of
+from Rattle.syntax.specs.Internal.Steps use Rule, State
+from Rattle.syntax.specs.Internal.Tasks use
+    are_on_edges, are_sound, first_mark, kept, load, rank, resume, starts_of
+from Rattle.syntax.specs.Internal.Tree use Role, Tree, children_fit, is_whole
+from Rattle.syntax.specs.Lookahead use Test, at, at_byte, ◌or◌
+from Rattle.syntax.specs.Positions use is_edge
+from Rattle.syntax.specs.Types.Parser use Parser
+from Rattle.syntax.types use
+    And, AndAnd, End, Lt, Shl, error-Error as Error, form-Form as Form, parser-Mark as Mark,
+    parser-tasks-Task as Task, tree-Node as Node
+from RattleLanguage.Options use is_some
+from RattleLemmas.Tests use if◌then◌else◌, ◌==◌
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, []
+from std.Path use ◌≡◌
+
+abbrev pub state_of : Parser → State
+state_of parser = record {
+  rest = parser.tokens.rest;
+  stack = stack_of parser.tokens.input parser.nodes;
+  has_failed = is_some parser.failure;
+  has_errors = is_some parser.failure || ltb 0 (length parser.errors);
+  unread = parser.unread;
+}
+
+abbrev pub stack_len : Parser → ℕ
+stack_len parser = length parser.nodes.stack
+
+-- No span splits a character or leaves the text.
+abbrev pub HasPieces : Parser → Type 0
+HasPieces parser = has_pieces (joined parser.tokens.input) parser.nodes ≡ true
+
+abbrev pub HasMarksOnEdges : Parser → Type 0
+HasMarksOnEdges parser = are_on_edges (joined parser.tokens.input) parser.tasks ≡ true
+
+abbrev pub IsMark : Mark → Parser → Type 0
+IsMark start parser =
+    (start.stack_len ≤ stack_len parser)
+    × (is_edge (joined parser.tokens.input) start.position ≡ true)
+
+abbrev pub IsMarkAt : Mark → Parser → Type 0
+IsMarkAt start parser =
+    (start.stack_len ≡ stack_len parser)
+    × (is_edge (joined parser.tokens.input) start.position ≡ true)
+    × (start.position ≡ position parser.tokens)
+
+-- The next byte is a whole character.
+abbrev pub IsAtSign : Parser → Type 0
+IsAtSign parser =
+    let at_sign =
+      at_byte b'&' or at_byte b'<' or at_byte b'>' or at And or at AndAnd or at Lt or at Shl in
+    (0 < size parser.tokens.rest) × (at_sign parser.tokens.rest ≡ true)
+
+abbrev pub rest_len : Parser → ℕ
+rest_len parser = size parser.tokens.rest
+
+abbrev pub KeepsText : (old new : Parser) → Type 0
+KeepsText old new = (new.tokens.input ≡ old.tokens.input) × (HasPieces old → HasPieces new)
+
+abbrev pub here : Parser → Gap
+here parser = record {
+  nodes = stack_len parser;
+  start = parser.tokens.read;
+  end = position parser.tokens;
+}
+
+abbrev pub IsNested : Parser → Type 0
+IsNested parser =
+    IsTidy parser.nodes
+    × (parser.tokens.read ≤ position parser.tokens)
+    × ((at : ℕ) → parser.tokens.read ≤ at → AllEndBy parser.nodes.stack at)
+
+abbrev pub IsPast : Gap → Parser → Type 0
+IsPast gap parser =
+    IsNested parser × HasGap parser.nodes.stack gap × (gap.end ≤ position parser.tokens)
+
+-- A function makes no node that starts before `floor`, and keeps the spans nested.
+abbrev pub Nests : (floor : Gap) (old new : Parser) → Type 0
+Nests floor old new =
+    ((count at : ℕ)
+      → count ≤ floor.nodes
+      → at ≤ floor.end
+      → at ≤ position old.tokens
+      → Splits old.nodes.stack count at
+      → Splits new.nodes.stack count at)
+    × (IsPast floor old → IsNested new)
+
+-- The same for one that begins nodes, and leaves it to tasks to end them.
+abbrev pub LeavesOpen :
+    (floor : Gap) (old : Parser) (before : List Gap) (new : Parser) (after : List Gap) → Type 0
+LeavesOpen floor old before new after =
+    Nests floor old new
+    × (floor.nodes ≤ stack_len new)
+    × ((count at : ℕ)
+        → count ≤ floor.nodes
+        → at ≤ floor.end
+        → at ≤ position old.tokens
+        → AreFrom before count at
+        → AreFrom after count at × (at ≤ position new.tokens))
+    × (IsPast floor old
+        → HasGaps new.nodes.stack before
+        → AreUpTo before floor.nodes floor.end
+        → HasGaps new.nodes.stack after × AreUpTo after (stack_len new) (position new.tokens))
+
+-- A function does just what the rule does, and leaves at least `floor` nodes on the stack.
+abbrev pub Follows : (floor : ℕ) → Rule → (old new : Parser) → Type 0
+Follows floor rule old new =
+    KeepsText old new
+    × (new.tasks ≡ old.tasks)
+    × (rest_len new ≤ rest_len old)
+    × (floor ≤ stack_len new)
+    × (state_of new ≡ rule unlimited (state_of old))
+
+abbrev pub Continues : Mark → Rule → (old new : Parser) → Type 0
+Continues start rule old new = Follows start.stack_len rule old new × Nests (gap_of start) old new
+
+abbrev pub Parses : Rule → (old new : Parser) → Type 0
+Parses rule old new = Follows (stack_len old) rule old new × Nests (here old) old new
+
+abbrev pub Advances : (old new : Parser) → Type 0
+Advances old new = 0 < rest_len old → rest_len new < rest_len old
+
+abbrev pub AreReady : List Task → (nodes : ℕ) → Type 0
+AreReady tasks nodes = (are_sound tasks ≡ true) × (first_mark tasks ≤ nodes)
+
+-- It bounds how many more tasks will run. A byte pays for more than any rule's budget.
+abbrev pub work : Parser → ℕ
+work parser = rank 22 * rest_len parser + load parser.tasks
+
+-- The budget of a list, which stops at the end of the text.
+abbrev pub rounds : (limit number : ℕ) → Parser → ℕ
+rounds limit number parser = if rest_len parser == 0 then 0 else limit * rank number
+
+-- A function does the start of the rule, and adds tasks for the rest. Together they leave at least
+-- `floor` nodes on the stack, and the work grows by at most the budget.
+abbrev pub Defers : (floor : ℕ) → Rule → (budget : ℕ) (old new : Parser) → Type 0
+Defers floor rule budget old new =
+    KeepsText old new
+    × (rest_len new ≤ rest_len old)
+    × (HasMarksOnEdges old → HasMarksOnEdges new)
+    × (AreReady old.tasks floor → AreReady new.tasks (stack_len new))
+    × (kept old.tasks floor ≤ kept new.tasks (stack_len new))
+    × (work new ≤ work old + budget)
+    × (resume new.tasks (state_of new) ≡ resume old.tasks (rule unlimited (state_of old)))
+
+abbrev pub Proceeds : (floor : Gap) → Rule → (budget : ℕ) (old new : Parser) → Type 0
+Proceeds floor rule budget old new =
+    Defers floor.nodes rule budget old new
+    × LeavesOpen floor old (starts_of old.tasks) new (starts_of new.tasks)
+
+abbrev pub Extends : Mark → Rule → (budget : ℕ) (old new : Parser) → Type 0
+Extends start = Proceeds (gap_of start)
+
+abbrev pub Begins : Rule → (budget : ℕ) (old new : Parser) → Type 0
+Begins rule budget old = Proceeds (here old) rule budget old
+
+abbrev pub passes : Test → Parser → Bool
+passes test parser = test parser.tokens.rest
+
+-- A text that fails as a whole has an empty tree.
+abbrev pub Concludes : State → Input → List Node → List (Extent × Error) → Type 0
+Concludes state input nodes errors =
+    (last_tree (trees_of input nodes)
+      ≡ (if state.has_failed then make_tree Form.Absent End [] [] else last_tree state.stack))
+    × (are_packed (joined input) nodes ≡ true)
+    × (0 < length nodes)
+    × (length errors ≡ 0 → state.has_errors || state.has_failed ≡ false)
+    × (state.has_errors ≡ false → length errors ≡ 0)
+    × AreNested nodes
+
+abbrev pub HasRoot : Sort → List Tree → Type 0
+HasRoot sort stack =
+    (0 < length stack)
+    × (is_whole (last_tree stack) ≡ true)
+    × (children_fit (last_tree stack) (Role.of sort) ≡ true)
+
+abbrev pub IsRooted : State → Sort → Type 0
+IsRooted state sort = state.has_failed ≡ false → HasRoot sort state.stack
+
+abbrev pub good : Input → List Tree → State
+good rest stack = record {
+  rest = rest;
+  stack = stack;
+  has_failed = false;
+  has_errors = false;
+  unread = 0;
+}
+
+abbrev pub run : Rule → Input → State
+run rule input = rule unlimited (good (past_trivia input) [])
+
+abbrev pub refusal : Rule
+refusal deeper state = record state { has_failed = true; has_errors = true }
+
+abbrev pub run_file : Text → State
+run_file text =
+    if has_forbidden text then run refusal (from_source text) else run file (from_source text)

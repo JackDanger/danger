@@ -1,0 +1,389 @@
+-- ===-- X86ISelLowering.cpp - X86 DAG Lowering Implementation -------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- What shifts leave in each lane.
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Operating.Long use moved, on, spread
+from Rattle.flat.specs.Internal.Operating.Shifts use IsShift, shifted
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Lanes use
+    both, in_lane, just_one, long-lt, spreads
+from Rattle.flat_ir.specs.Lemmas.Numbers use among_cases, by_width
+from Rattle.flat_ir.specs.Operators use is_width, lane_of, width_of
+from Rattle.flat_ir.specs.Program use is_among
+from Rattle.lanes_theory.specs.Lane use lane
+from Rattle.lanes_theory.specs.Lemmas.Words use lane-lt, lane_byte
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.o3_lanes.specs.Lemmas.Numbers use lane-each
+from Rattle.x64_theory.specs.Lemmas.Packed use sar_by_law, shl_by_law, shr_by_law, sub_law
+from Rattle.x64_theory.specs.Lemmas.Shifts use shift_sar, shift_shl, shift_shr
+from Rattle.x64_theory.specs.Lemmas.Shuffles use broadcast_law
+from RattleLemmas.Lanes use join_lanes, lanes
+from RattleLemmas.Proofs.Lanes.Joining use map_lanes-lt
+from RattleLemmas.Proofs.Words use shift_right_signed-lt
+from RattleLemmas.Widths use bits, bytes, w16, w32, w64, w8
+from RattleLemmas.Words use shift_right_signed, sign_bit, wrapping_sub
+from RattleLists.Cases use by_test
+from X86.Syntax.Operand use Length
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use all_below, eqb, of_all_below
+from native.Nat use
+    div-div-eq-div-mul, div-le_self, mod-eq_of_lt, mod-lt, mod-mul-mod, mul_assoc, pow-add
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsSmall : (size : ℕ) → Type 0
+IsSmall size = (size ≡ 1) ⊎ (size ≡ 2)
+
+-- ## One lane
+
+mod _ (size x : ℕ) (small : x < 2 ^ bits (width (lane_of size))) where
+  pub shifted-lt : (operator amount : ℕ)
+      → IsShift operator
+      → shifted operator size x amount < 2 ^ bits (width (lane_of size))
+  shifted-lt _ _ (inl left) = rw left (mod-lt _ (omega only small))
+  shifted-lt _ amount (inr (inl right)) = rw right (omega only (small, div-le_self x (2 ^ amount)))
+  shifted-lt _ amount (inr (inr signed)) = rw signed (shift_right_signed-lt _ x amount)
+
+signed_twice : (size x a b : ℕ)
+    → IsSmall size
+    → x < 2 ^ bits (width (lane_of size))
+    → let w = width (lane_of size) in
+      shift_right_signed w (shift_right_signed w x a) b ≡ shift_right_signed w x (a + b)
+signed_twice _ x a b (inl one) small =
+    rw (one, pow-add 2 a b)
+      (grind_qf only (rw one at small, div-div-eq-div-mul x (2 ^ a) (2 ^ b), div-le_self x (2 ^ a),
+        div-div-eq-div-mul (255 - x) (2 ^ a) (2 ^ b), div-le_self (255 - x) (2 ^ a)))
+signed_twice _ x a b (inr two) small =
+    rw (two, pow-add 2 a b)
+      (grind_qf only (rw two at small, div-div-eq-div-mul x (2 ^ a) (2 ^ b), div-le_self x (2 ^ a),
+        div-div-eq-div-mul (65535 - x) (2 ^ a) (2 ^ b), div-le_self (65535 - x) (2 ^ a)))
+
+mod _ (size x : ℕ) (few : IsSmall size) (small : x < 2 ^ bits (width (lane_of size))) where
+  twice : (operator a b : ℕ)
+      → IsShift operator
+      → shifted operator size (shifted operator size x a) b ≡ shifted operator size x (a + b)
+  twice _ a b (inl left) =
+      rw (left, pow-add 2 a b, ← mul_assoc x (2 ^ a) (2 ^ b)) (mod-mul-mod _ (2 ^ b) _)
+  twice _ a b (inr (inl right)) = rw (right, pow-add 2 a b) (div-div-eq-div-mul x (2 ^ a) (2 ^ b))
+  twice _ a b (inr (inr signed)) = rw signed (signed_twice size x a b few small)
+
+  pub by_nothing : (operator : ℕ) → IsShift operator → shifted operator size x 0 ≡ x
+  by_nothing _ shift = grind_qf only (shift, few, small)
+
+  pub one_bit_more : (operator count bit : ℕ)
+      → IsShift operator
+      → is_among [ 0, 1, 2, 3 ] bit ≡ true
+      → let so_far = shifted operator size x (count % 2 ^ bit) in
+        cond (eqb (count / 2 ^ bit % 2) 1) (shifted operator size so_far (2 ^ bit)) so_far
+        ≡ shifted operator size x (count % 2 ^ (bit + 1))
+  one_bit_more operator count bit shift among =
+      let Adds =
+        λ (own : ℕ). count % 2 ^ (own + 1) ≡ count % 2 ^ own + count / 2 ^ own % 2 * 2 ^ own in
+      let adds =
+        among_cases Adds [ 0, 1, 2, 3 ] (omega only, (omega only, (omega only, (omega only, tt))))
+          bit among in
+      by_test (eqb (count / 2 ^ bit % 2) 1)
+        (λ set.
+          let one : count / 2 ^ bit % 2 ≡ 1 = grind_qf only set in
+          rw set
+            (twice operator _ _ shift ∙ ap (shifted operator size x) (omega only (rw one at adds))))
+        λ clear.
+          let zero : count / 2 ^ bit % 2 ≡ 0 = grind_qf only clear in
+          rw clear (ap (shifted operator size x) (omega only (rw zero at adds)))
+
+-- ## All lanes by one amount
+
+mod _ (size : ℕ) (sized : is_width size ≡ true) (index : ℕ) (inside : index < 16 / size) where
+  same : (bytes (width (lane_of size)) ≡ size) × (width_of size ≡ width (lane_of size))
+  same =
+      by_width (λ own. (bytes (width (lane_of own)) ≡ own) × (width_of own ≡ width (lane_of own)))
+        (refl, refl) (refl, refl) (refl, refl) (refl, refl) size sized
+
+  pub moved_lane : (operator amount x : ℕ)
+      → IsShift operator
+      → lane (lane_of size) (moved operator size amount x) index
+        ≡ shifted operator size (lane (lane_of size) x index) amount
+  moved_lane operator amount x shift =
+      let w = lane_of size in
+      let own = lane w x index in
+      let fits = shifted-lt size own (lane-lt w x index) operator amount shift in
+      let within : index < 16 / bytes (width w) = rw same.0 inside in
+      elim shift [
+        | inl left ↦
+            rw (left, same.1, mod-eq_of_lt (map_lanes-lt 16 (width w) _ x))
+              (lane-each 16 w _ x index within
+                ∙ rw (shift_shl _ own (lane-lt w x index) amount) (mod-eq_of_lt (rw left at fits)))
+        | inr (inl right) ↦
+            rw (right, same.1, mod-eq_of_lt (map_lanes-lt 16 (width w) _ x))
+              (lane-each 16 w _ x index within
+                ∙ rw (shift_shr _ own (lane-lt w x index) amount) (mod-eq_of_lt (rw right at fits)))
+        | inr (inr signed) ↦
+            rw (signed, same.1, mod-eq_of_lt (map_lanes-lt 16 (width w) _ x))
+              (lane-each 16 w _ x index within
+                ∙ rw (shift_sar _ own (lane-lt w x index) amount)
+                    (mod-eq_of_lt (rw signed at fits)))
+      ]
+
+  -- ## Each lane by its own
+
+  pub each_lane : (operator x y : ℕ)
+      → IsShift operator
+      → let code = cond (eqb operator 4) 34 (cond (eqb operator 5) 35 36) in
+        lane (lane_of size) (on code size x y) index
+        ≡ shifted operator size (lane (lane_of size) x index) (lane (lane_of size) y index)
+  each_lane operator x y shift =
+      let w = lane_of size in
+      let own = lane w x index in
+      let count = lane w y index in
+      let fits = shifted-lt size own (lane-lt w x index) operator count shift in
+      elim shift [
+        | inl left ↦ rw left (
+            in_lane size sized index inside _ x y _ refl
+            ∙ rw (shl_by_law _ own count (lane-lt w x index)) (mod-eq_of_lt (rw left at fits)))
+        | inr (inl right) ↦ rw right (
+            in_lane size sized index inside _ x y _ refl
+            ∙ rw (shr_by_law _ own count (lane-lt w x index)) (mod-eq_of_lt (rw right at fits)))
+        | inr (inr signed) ↦ rw signed (
+            in_lane size sized index inside _ x y _ refl
+            ∙ rw (sar_by_law _ own count (lane-lt w x index)) (mod-eq_of_lt (rw signed at fits)))
+      ]
+
+pub low_counts : (size y index : ℕ)
+    → (size ≡ 4) ⊎ (size ≡ 8)
+    → y < 2 ^ 128
+    → index < 16 / size
+    → lane (lane_of size) (on 13 size y (spread 8 (cond (eqb size 4) 0x1F0000001F 0x3F))) index
+      ≡ lane (lane_of size) y index % (8 * size)
+unfolding lanes join_lanes
+low_counts _ y index (inl four) is_long inside =
+    let alike : spread 8 0x1F0000001F ≡ spread 4 31 =
+      rw (broadcast_law Length.v128 w64 0x1F0000001F, broadcast_law Length.v128 w32 31) in
+    let within : index < 16 / 4 = rw four at inside in
+    rw (four, alike, both 4 refl index within y _ is_long (long-lt _),
+        spreads 4 refl index within 31 omega)
+      (omega only (bit_and-two-pow-sub-one 5 (lane Width.W32 y index)))
+low_counts _ y index (inr eight) is_long inside =
+    let within : index < 16 / 8 = rw eight at inside in
+    rw (eight, both 8 refl index within y _ is_long (long-lt _),
+        spreads 8 refl index within 63 omega)
+      (omega only (bit_and-two-pow-sub-one 6 (lane Width.W64 y index)))
+
+-- ## Bytes, by pairs
+
+abbrev amounts : List ℕ
+amounts = [ 0, 1, 2, 3, 4, 5, 6, 7 ]
+
+in_bytes : (m : ℕ) → m < 256 → spread 8 (m * 0x0101010101010101) ≡ spread 1 m
+unfolding lanes join_lanes
+in_bytes m small =
+    rw (broadcast_law Length.v128 w64 (m * 0x0101010101010101), broadcast_law Length.v128 w8 m)
+      (omega only small)
+
+in_pair :
+    (n index : ℕ) → lane Width.W8 n index ≡ lane Width.W16 n (index / 2) / 256 ^ (index % 2) % 256
+unfolding lane
+in_pair n index =
+    let whole : index / 2 * 2 + index % 2 ≡ index = omega only in
+    rw whole at (lane_byte Width.W16 n (index / 2) (index % 2) (omega only))
+
+pub low_byte : (n pair : ℕ) → lane Width.W8 n (2 * pair) ≡ lane Width.W16 n pair % 256
+low_byte n pair =
+    let (half, odd) : (2 * pair / 2 ≡ pair) × (2 * pair % 2 ≡ 0) = omega only in
+    rw (half, odd) at (in_pair n (2 * pair)) ∙ omega only
+
+pub high_byte : (n pair : ℕ) → lane Width.W8 n (2 * pair + 1) ≡ lane Width.W16 n pair / 256 % 256
+high_byte n pair =
+    let (half, odd) : ((2 * pair + 1) / 2 ≡ pair) × ((2 * pair + 1) % 2 ≡ 1) = omega only in
+    rw (half, odd) at (in_pair n (2 * pair + 1))
+
+pub by_pairs : (P : ℕ → Type 0)
+    → ((pair : ℕ) → pair < 8 → P (2 * pair) × P (2 * pair + 1))
+    → (index : ℕ) → index < 16
+    → P index
+by_pairs P each index inside =
+    let (low, high) = each (index / 2) (omega only inside) in
+    by_test (eqb (index % 2) 0) (λ even. subst P (grind_qf only even) low)
+      λ odd. subst P (grind_qf only odd) high
+
+is_amount : (amount : ℕ) → amount < 8 → is_among amounts amount ≡ true
+is_amount _ few = grind_qf only few
+
+by_amount : (P : ℕ → Type 0)
+    → P 0 × P 1 × P 2 × P 3 × P 4 × P 5 × P 6 × P 7
+    → (amount : ℕ) → amount < 8
+    → P amount
+by_amount P (a, b, c, d, e, f, g, h) amount few =
+    among_cases P amounts (a, (b, (c, (d, (e, (f, (g, (h, tt)))))))) amount (is_amount amount few)
+
+mod _ (amount : ℕ) (few : amount < 8) where
+  masks :
+      (255 / 2 ^ amount ≡ 2 ^ (8 - amount) - 1)
+      × (255 / 2 ^ amount < 256)
+      × (128 / 2 ^ amount < 256)
+  masks =
+      by_amount
+        (λ own. (255 / 2 ^ own ≡ 2 ^ (8 - own) - 1) × (255 / 2 ^ own < 256) × (128 / 2 ^ own < 256))
+        (omega, omega, omega, omega, omega, omega, omega, omega) amount few
+
+  abbrev kept : ℕ
+  kept = spread 8 (255 / 2 ^ amount * 0x0101010101010101)
+
+  abbrev sign : ℕ
+  sign = spread 8 (128 / 2 ^ amount * 0x0101010101010101)
+
+  masked : (x index : ℕ)
+      → x < 2 ^ 128
+      → index < 16
+      → lane Width.W8 (on 13 1 x kept) index ≡ lane Width.W8 x index % 2 ^ (8 - amount) % 256
+  masked x index is_long inside =
+      let (ones, small, _) = masks in
+      rw (in_bytes _ small, both 1 refl index inside x _ is_long (long-lt _),
+        spreads 1 refl index inside _ small, ones,
+        bit_and-two-pow-sub-one (8 - amount) (lane Width.W8 x index))
+
+  pair_left : (pair low high : ℕ)
+      → pair < 65536
+      → (pair % 256 ≡ low % 2 ^ (8 - amount) % 256)
+        × (pair / 256 % 256 ≡ high % 2 ^ (8 - amount) % 256)
+      → (pair * 2 ^ amount % 65536 % 256 ≡ low * 2 ^ amount % 256)
+        × (pair * 2 ^ amount % 65536 / 256 % 256 ≡ high * 2 ^ amount % 256)
+  pair_left pair low high small =
+      by_amount
+        (λ own.
+          (pair % 256 ≡ low % 2 ^ (8 - own) % 256) × (pair / 256 % 256 ≡ high % 2 ^ (8 - own) % 256)
+          → (pair * 2 ^ own % 65536 % 256 ≡ low * 2 ^ own % 256)
+            × (pair * 2 ^ own % 65536 / 256 % 256 ≡ high * 2 ^ own % 256))
+        (λ same. omega only (small, same), λ same. omega only (small, same),
+          λ same. omega only (small, same), λ same. omega only (small, same),
+          λ same. omega only (small, same), λ same. omega only (small, same),
+          λ same. omega only (small, same), λ same. omega only (small, same))
+        amount few
+
+  pair_right : (pair : ℕ)
+      → (pair / 2 ^ amount % 256 % 2 ^ (8 - amount) % 256 ≡ pair % 256 / 2 ^ amount)
+        × (pair < 65536
+            → pair / 2 ^ amount / 256 % 256 % 2 ^ (8 - amount) % 256
+              ≡ pair / 256 % 256 / 2 ^ amount)
+  pair_right pair =
+      by_amount
+        (λ own.
+          (pair / 2 ^ own % 256 % 2 ^ (8 - own) % 256 ≡ pair % 256 / 2 ^ own)
+          × (pair < 65536
+              → pair / 2 ^ own / 256 % 256 % 2 ^ (8 - own) % 256 ≡ pair / 256 % 256 / 2 ^ own))
+        ((omega only, λ small. omega only small), (omega only, λ small. omega only small),
+          (omega only, λ small. omega only small), (omega only, λ small. omega only small),
+          (omega only, λ small. omega only small), (omega only, λ small. omega only small),
+          (omega only, λ small. omega only small), (omega only, λ small. omega only small))
+        amount few
+
+  pub bytes_left : (x index : ℕ)
+      → x < 2 ^ 128
+      → index < 16
+      → lane Width.W8 (moved 4 2 amount (on 13 1 x kept)) index
+        ≡ shifted 4 1 (lane Width.W8 x index) amount
+  bytes_left x index is_long =
+      let low = on 13 1 x kept in
+      by_pairs
+        (λ own. lane Width.W8 (moved 4 2 amount low) own ≡ shifted 4 1 (lane Width.W8 x own) amount)
+        (λ pair inside.
+          let went = moved_lane 2 refl pair (omega only inside) 4 amount low (inl refl) in
+          let (first, second) =
+            pair_left (lane Width.W16 low pair) _ _ (lane-lt Width.W16 low pair)
+              (sym (low_byte low pair) ∙ masked x _ is_long (omega only inside),
+                sym (high_byte low pair) ∙ masked x _ is_long (omega only inside)) in
+          (low_byte _ pair ∙ ap (λ n. n % 256) went ∙ first,
+            high_byte _ pair ∙ ap (λ n. n / 256 % 256) went ∙ second))
+        index
+
+  pub bytes_right : (x index : ℕ)
+      → index < 16
+      → lane Width.W8 (on 13 1 (moved 5 2 amount x) kept) index
+        ≡ shifted 5 1 (lane Width.W8 x index) amount
+  bytes_right x =
+      let far = moved 5 2 amount x in
+      by_pairs
+        (λ own. lane Width.W8 (on 13 1 far kept) own ≡ shifted 5 1 (lane Width.W8 x own) amount)
+        λ pair inside.
+          let went = moved_lane 2 refl pair (omega only inside) 5 amount x (inr (inl refl)) in
+          let (first, second) = pair_right (lane Width.W16 x pair) in
+          (masked far _ (long-lt _) (omega only inside)
+              ∙ rw (low_byte far pair, went, low_byte x pair) first,
+            masked far _ (long-lt _) (omega only inside)
+              ∙ rw (high_byte far pair, went, high_byte x pair) (second (lane-lt Width.W16 x pair)))
+
+  with_sign : (x : ℕ)
+      → x < 256
+      → let top = 128 / 2 ^ amount in
+        wrapping_sub w8 (bit_xor (x / 2 ^ amount) top % 256) top % 256
+        ≡ shift_right_signed w8 x amount
+  with_sign x small =
+      let Holds = λ (own byte : ℕ).
+        eqb (wrapping_sub w8 (bit_xor (byte / 2 ^ own) (128 / 2 ^ own) % 256) (128 / 2 ^ own) % 256)
+          (shift_right_signed w8 byte own) in
+      let all : all_below 8 (λ own. all_below 256 (Holds own)) ≡ true = refl in
+      grind_qf only (
+        of_all_below 256 (Holds amount)
+          (of_all_below 8 (λ own. all_below 256 (Holds own)) all amount few) x small)
+
+  pub signed_bytes_right : (x far index : ℕ)
+      → far < 2 ^ 128
+      → index < 16
+      → lane Width.W8 far index ≡ shifted 5 1 (lane Width.W8 x index) amount
+      → lane Width.W8 (on 1 1 (on 16 1 far sign) sign) index
+        ≡ shifted 7 1 (lane Width.W8 x index) amount
+  signed_bytes_right x far index is_long inside went =
+      let small = masks.2 in
+      in_lane 1 refl index inside (wrapping_sub w8) _ _ _ (sub_law Width.W8 (on 16 1 far sign) sign)
+      ∙ rw (just_one 1 refl index inside far sign is_long (long-lt _), in_bytes _ small,
+            spreads 1 refl index inside _ small, went)
+          (with_sign _ (lane-lt Width.W8 x index))
+
+-- ## The bits of a count
+
+pub top_is_bit : (size counts bit index : ℕ)
+    → IsSmall size × (bit < size + 2)
+    → index < 16 / size
+    → sign_bit
+        (width (lane_of size))
+        (lane (lane_of size) (moved 4 2 (8 * size - 1 - bit) counts) index)
+      ≡ eqb (lane (lane_of size) counts index / 2 ^ bit % 2) 1
+top_is_bit _ counts bit index (inr two, few) inside =
+    let count = lane Width.W16 counts index in
+    let within : index < 16 / 2 = rw two at inside in
+    let Is = λ (own : ℕ).
+      sign_bit w16 (count * 2 ^ (8 * 2 - 1 - own) % 2 ^ 16) ≡ eqb (count / 2 ^ own % 2) 1 in
+    rw two (
+      ap (sign_bit w16) (moved_lane 2 refl index within 4 _ counts (inl refl))
+      ∙ among_cases Is [ 0, 1, 2, 3 ] (grind_qf, (grind_qf, (grind_qf, (grind_qf, tt)))) bit
+          (grind_qf only (few, two)))
+top_is_bit _ counts bit index (inl one, few) inside =
+    let far = moved 4 2 (8 * 1 - 1 - bit) counts in
+    rw one (
+      by_pairs
+        (λ own.
+          sign_bit w8 (lane Width.W8 far own) ≡ eqb (lane Width.W8 counts own / 2 ^ bit % 2) 1)
+        (λ pair early.
+          let count = lane Width.W16 counts pair in
+          let went =
+            moved_lane 2 refl pair (omega only early) 4 (8 * 1 - 1 - bit) counts (inl refl) in
+          let Is = λ (own : ℕ).
+            let whole = count * 2 ^ (8 * 1 - 1 - own) % 2 ^ 16 in
+            (sign_bit w8 (whole % 256) ≡ eqb (count % 256 / 2 ^ own % 2) 1)
+            × (sign_bit w8 (whole / 256 % 256) ≡ eqb (count / 256 % 256 / 2 ^ own % 2) 1) in
+          let (first, second) =
+            among_cases Is [ 0, 1, 2 ]
+              ((grind_qf, grind_qf), ((grind_qf, grind_qf), ((grind_qf, grind_qf), tt))) bit
+              (grind_qf only (few, one)) in
+          (rw (low_byte far pair, went, low_byte counts pair) first,
+            rw (high_byte far pair, went, high_byte counts pair) second))
+        index (omega only (rw one at inside)))

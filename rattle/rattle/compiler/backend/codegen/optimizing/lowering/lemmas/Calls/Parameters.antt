@@ -1,0 +1,546 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that takes an argument to its local's home.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Run
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, address, effect
+from Rattle.mid.types use Inst, Operand as Word, Reg-Type as Reg
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.o3_rules.specs.Lemmas.Values.Bytes use byte_of_low, byte_of_two
+from Rattle.o3_tracking.specs.Arguments use places_for
+from Rattle.o3_tracking.specs.Arriving use arrived_bytes
+use Rattle.o3_tracking.specs.Homes
+from Rattle.o3_tracking.specs.Homes use AreClean, piece_byte
+from Rattle.to_mid.specs.Internal.Calls use AreFrom, in_so_many
+from Rattle.to_mid.specs.Internal.Calls.Parameters use
+    CanReceive, HasReceived, IsMadeFrom, IsPassedAs, MovesHome, Receives, ReceivesValue, numbers
+from Rattle.to_mid.specs.Internal.Code use Instructions, Writes
+from Rattle.to_mid.specs.Internal.Moves use
+    Assigns, CanAssign, CanRead, IsAssigned, IsReadable, Joins, Moves, SparesPiece, byte_of,
+    is_part_of, pieces_from, start_of, with_bytes
+from Rattle.to_mid.specs.Internal.Operands use Sets
+from Rattle.to_mid.specs.Internal.Slots use
+    IsInArea, is_open, register_of, scalar_of, types_of, width_for, words_in
+from Rattle.to_mid.specs.Internal.Temporaries use ComputesWhen, World, count
+from Rattle.to_mid.specs.Internal.Words.Kinds use covers_slot, covers_word, is_unit_type
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use computes_nothing, when_less
+from Rattle.to_mid.specs.Lemmas.Calls.Slots use in_registers
+from Rattle.to_mid.specs.Lemmas.Moving.Reading use part_fits
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    Keeps, computing_advances, moves_by_computing, moves_less, moves_nothing, moves_once, moves_then
+from Rattle.to_mid.types use
+    builder-Builder as Builder, call-arguments-Parameters as Parameters,
+    function-Lowering as Lowering, value-Piece as Piece, value-Source as Source,
+    value-Value as Value
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Bytes
+from Rattle.x64_backend.specs.Meaning use passing_from
+from Rattle.x64_backend.types use signature-Passing as Written-Passing
+from Rattle.x64_refinement.specs.Convention use
+    Passing, by_address, in_float, in_many_words, in_two_words, in_word, none_taken, not_passed,
+    word_bytes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Widths use bytes as Widths-bytes
+from RattleLemmas.Words use truncate
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, length-map, take, take-nil
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## In the local's own registers
+
+abbrev piece : (offset size register : ℕ) → Homes.Piece
+piece offset size register = record { offset = offset; size = size; register = register }
+
+in_first : (size register : ℕ) (rest : List Homes.Piece) (regs : Regs) (i : ℕ)
+    → i < size
+    → piece_byte (piece 0 size register ∷ rest) regs i ≡ some (word_bytes (regs register) i)
+in_first size _ _ _ i inside =
+    let within : in_range (range 0 size) i ≡ true = grind_qf only inside in
+    let from_start : i - 0 ≡ i = omega in rw (within, from_start) refl
+
+in_second : (first second : ℕ) (regs : Regs) (i : ℕ)
+    → i < 8
+    → piece_byte [ piece 0 8 first, piece 8 8 second ] regs (8 + i)
+      ≡ some (word_bytes (regs second) i)
+in_second _ _ _ i inside =
+    let past : in_range (range 0 8) (8 + i) ≡ false = grind_qf only in
+    let within : in_range (range 8 8) (8 + i) ≡ true = grind_qf only inside in
+    let from_start : 8 + i - 8 ≡ i = omega in rw (past, within, from_start) refl
+
+-- Only pieces or no bytes.
+byte_of_pieces : (world : World) (regs : Regs) (home : Value) (i : ℕ)
+    → 0 < length (pieces_from world.pieces home)
+    → byte_of world regs home i ≡ piece_byte (pieces_from world.pieces home) regs (home.start + i)
+byte_of_pieces _ _ record { source = Source.Pieces _; .. } _ _ = refl
+byte_of_pieces _ _ record { source = Source.Bits _; .. } _ never = absurd (omega only never)
+byte_of_pieces _ _ record { source = Source.Memory _; .. } _ never = absurd (omega only never)
+
+mod _ (first second size : ℕ) (regs : Regs) (bytes : Bytes) where
+  abbrev pair : List Homes.Piece
+  pair = [ piece 0 8 first, piece 8 8 second ]
+
+  abbrev IsIn : (total : ℕ) → List Homes.Piece → Type 0
+  IsIn total pieces =
+      AreClean pieces regs
+      × ((i : ℕ)
+          → i < size
+          → 0 < length pieces
+            × (piece_byte pieces regs i
+                ≡ some (
+                    arrived_bytes (in_so_many total) (take total [ regs first, regs second ]) bytes
+                      i)))
+
+  pair_is_in : (total needed : ℕ)
+      → (needed ≡ (size + 7) / 8) × (size ≤ 8 * length (take total [ regs first, regs second ]))
+      → AreWords (take total [ regs first, regs second ])
+      → IsIn total (take needed pair)
+  pair_is_in _ zero sizes _ = (tt, λ _ inside. absurd (omega only (inside, sizes.0)))
+  pair_is_in zero (suc _) sizes _ = absurd (omega only sizes)
+  pair_is_in (suc zero) (suc zero) sizes words = ((words 0, tt),
+      λ i inside. (omega, in_first 8 first [] regs i (omega only (inside, sizes.1))))
+  pair_is_in (suc zero) (suc (suc _)) sizes _ = absurd (omega only sizes)
+  pair_is_in (suc (suc _)) (suc zero) sizes words = ((words 0, tt),
+      λ i inside.
+        let low : i < 8 = omega only (inside, sizes.0) in
+        (omega,
+          in_first 8 first [] regs i low
+            ∙ ap some (sym ((byte_of_two (regs first) (regs second) i (words 0)).0 low))))
+  pair_is_in (suc (suc more)) (suc (suc others)) sizes words =
+      let small : size ≤ 16 = omega only (sizes.1, ap length (take-nil {A = ℕ} more)) in
+      rw (take-nil {A = Homes.Piece} others) ((words 0, (words 1, tt)),
+        λ i inside. (omega,
+          by_test (ltb i 8)
+            (λ test.
+              let low : i < 8 = grind_qf only test in
+              in_first 8 first [ piece 8 8 second ] regs i low
+              ∙ ap some (sym ((byte_of_two (regs first) (regs second) i (words 0)).0 low)))
+            λ test.
+              let high : 8 + (i - 8) ≡ i = grind_qf only test in
+              subst
+                (λ at.
+                  piece_byte pair regs at
+                  ≡ some (word_bytes (regs first + 2 ^ 64 * regs second) at))
+                high
+                (in_second first second regs (i - 8) (omega only (inside, small))
+                  ∙ ap some (sym (byte_of_two (regs first) (regs second) (i - 8) (words 0)).1))))
+
+is_cut : (w : Width) (word : ℕ) → truncate (width w) word ≡ word % 256 ^ Widths-bytes (width w)
+is_cut _ _ = grind_qf
+
+one_word :
+    (pass : Lowering) (ty : Mir.Ty) → covers_word ty ≡ true → words_in pass.layouts.now ty ≡ 1
+one_word _ (Mir.generic _) never = absurd (cc only never)
+one_word _ Mir.unit never = absurd (cc only never)
+one_word _ _ _ = refl
+
+is_generic : (pass : Lowering) (ty : Mir.Ty)
+    → covers_slot pass.layouts.now ty ≡ true
+    → (covers_word ty ≡ false) × (is_unit_type ty ≡ false)
+    → (is_open ty ≡ true) × (width_for (scalar_of ty) ≡ Width.W64)
+is_generic _ (Mir.generic _) _ _ = (refl, refl)
+is_generic _ ty covered other = absurd (grind_qf only (covered, other))
+
+listed_words : (regs : Regs) (total first second : ℕ)
+    → map regs (numbers (take total [ register_of first, register_of second ]))
+      ≡ take total [ regs first, regs second ]
+listed_words _ zero _ _ = refl
+listed_words _ (suc zero) _ _ = refl
+listed_words _ (suc (suc more)) _ _ = rw (take-nil {A = Reg} more, take-nil {A = ℕ} more) refl
+
+first_word : (total first second : ℕ)
+    → AreWords (take total [ first, second ])
+    → 0 < length (take total [ first, second ])
+    → first < 2 ^ 64
+first_word zero _ _ _ never = absurd (omega only never)
+first_word (suc _) _ _ words _ = words 0
+
+update_again : (regs : Regs) (register : ℕ) → update regs register (regs register) ≡ regs
+update_again regs register = fun_ext λ other.
+    by_test (eqb other register)
+      (λ test.
+        let same : other ≡ register = grind_qf only test in rw same (update_same regs register _))
+      λ test. update_other regs register _ other (grind_qf only test)
+
+pub moves_in_place : (old new : Lowering) (local : ℕ) (ty : Ty) (home : Value) (from : Width)
+    → (covers_slot old.layouts.now (ty_of ty) ≡ true) × (is_unit_type (ty_of ty) ≡ false)
+    → (covers_word (ty_of ty) || is_open (ty_of ty) ≡ true
+        → from ≡ width_for (scalar_of (ty_of ty)))
+    → Writes old.out new.out
+        (Instructions [ Inst.Zext from (register_of local) (register_of local) ])
+    → let total = words_in old.layouts.now (ty_of ty) in
+      MovesHome old new local ty home
+        (in_so_many total)
+        (take total [ register_of local, register_of (local + length (types_of old)) ])
+unfolding effect
+moves_in_place old new local ty home from (covered, not_unit) has_width written =
+    let total = words_in old.layouts.now (ty_of ty) in
+    let second = local + length (types_of old) in
+    let registers = take total [ register_of local, register_of second ] in
+    moves_once (Inst.Zext from (register_of local) (register_of local)) _ _
+      (CanReceive old local ty home (in_so_many total) registers)
+      (HasReceived old local ty home (in_so_many total) registers) written (λ _. refl)
+      λ world regs are_bytes can.
+        let next = update regs local (truncate (width from) (regs local)) in
+        let from_start : (i : ℕ) → home.start + i ≡ i = λ _. omega only can.is_whole.0 in
+        (record {
+          registers = λ register _ unwritten.
+              update_other regs local _ register λ same. grind_qf only (same, unwritten);
+          memory = λ _. inl refl;
+          are_bytes = are_bytes;
+        },
+          by_test (covers_word (ty_of ty))
+            (λ is_word.
+              let pieces : pieces_from world.pieces home ≡ [ piece 0 home.size local ] =
+                rw is_word at (can.is_slot covered) in
+              let is_set : next local ≡ regs local % 256 ^ home.size =
+                update_same regs local _
+                ∙ is_cut from (regs local)
+                ∙ rw (has_width (rw is_word refl), can.has_width is_word) refl in
+              record {
+                are_clean = rw (pieces, is_set) (part_fits (regs local) home.size, tt);
+                each = λ i found inside is_there.
+                    let here =
+                      byte_of_pieces (with_bytes world world.memory.at) next home i
+                        (rw pieces omega)
+                      ∙ rw (pieces, from_start i) (in_first home.size local [] next i inside) in
+                    rw (one_word old (ty_of ty) is_word) (
+                      some-injective _ _ (sym is_there ∙ here)
+                      ∙ ap (λ word. word_bytes word i) is_set
+                      ∙ byte_of_low home.size (regs local) i inside);
+              })
+            λ is_pair.
+              let pieces : pieces_from world.pieces home
+                  ≡ take ((home.size + 7) / 8) (pair local second home.size regs world.memory.at) =
+                rw is_pair at (can.is_slot covered) in
+              let (is_term, whole) = is_generic old (ty_of ty) covered (is_pair, not_unit) in
+              let listed = listed_words regs total local second in
+              let size : home.size ≤ 8 * length (take total [ regs local, regs second ]) =
+                omega only (can.fits (in_registers total), ap length listed,
+                  length-map (numbers registers) regs, length-map registers λ (it : Reg). it.id) in
+              let words = subst AreWords listed can.are_words in
+              let (clean, each) =
+                pair_is_in local second home.size regs world.memory.at total _ (refl, size) words in
+              by_test (ltb 0 home.size)
+                (λ has_bytes.
+                  let is_same : truncate (width from) (regs local) ≡ regs local =
+                    rw (has_width (rw (is_pair, is_term) refl), whole)
+                      (mod-eq_of_lt (
+                        first_word total (regs local) (regs second) words
+                          (grind_qf only (has_bytes, size)))) in
+                  let same : next ≡ regs = rw is_same (update_again regs local) in
+                  rw same (record {
+                    are_clean = rw pieces clean;
+                    each = λ i found inside is_there.
+                        let (some_pieces, here) = each i inside in
+                        rw listed (
+                          some-injective _ _ (
+                            sym is_there
+                            ∙ byte_of_pieces (with_bytes world world.memory.at) regs home i
+                                (rw pieces some_pieces)
+                            ∙ rw (pieces, from_start i) here));
+                  }))
+                λ has_none.
+                  let needed : (home.size + 7) / 8 ≡ 0 = grind_qf only has_none in
+                  record {
+                    are_clean = rw (pieces, needed) tt;
+                    each = λ _ _ inside _. absurd (grind_qf only (inside, has_none));
+                  })
+
+-- ## From new registers
+
+-- What the value is, at the registers after the code that makes it.
+record IsArriving (limit : ℕ) (passing : Passing) (registers : List Reg) (size : ℕ) (value : Value)
+    (world : World) (regs : Regs) : Type 0 where
+  has_size : value.size ≡ size
+  is_readable :
+      AreWords (map regs (numbers registers))
+      → (passing ≡ by_address
+          → CanRead world (get_or (map regs (numbers registers)) 0 0) size
+            × AreBytes world.memory.at)
+      → IsReadable world regs value
+  starts : (from : ℕ)
+      → AreWords (map regs (numbers registers))
+      → start_of world regs value ≡ some from
+      → (passing ≡ by_address) × (from ≡ get_or (map regs (numbers registers)) 0 0)
+  spares : (own : Homes.Piece) → own.register < limit → SparesPiece world regs value own (0, value)
+  each : (i : ℕ)
+      → AreWords (map regs (numbers registers))
+      → (¬ (passing ≡ by_address) → i < 8 * length registers)
+      → byte_of world regs value i
+        ≡ some (arrived_bytes passing (map regs (numbers registers)) world.memory.at i)
+
+listed_is_late : (limit : ℕ) (registers : List Reg) (i register : ℕ)
+    → AreFrom limit registers
+    → get_elem? (map Word.Reg registers) i ≡ some (Word.Reg (register_of register))
+    → limit ≤ register
+listed_is_late _ [] _ _ _ never = absurd (cc only never)
+listed_is_late _ (first ∷ _) zero register next found =
+    let same : first.id ≡ register = cc only found in omega only (same, next.0)
+listed_is_late limit (_ ∷ rest) (suc i) register next found =
+    omega only (listed_is_late (limit + 1) rest i register next.1 found)
+
+mod _ (world : World) (regs : Regs) where
+  spares_late : (value : Value) (own : Homes.Piece) {run : Run}
+      → value.source ≡ Source.Pieces run
+      → ((i : ℕ) (it : Homes.Piece)
+          → get_elem? (pieces_from world.pieces value) i ≡ some it
+          → own.register < it.register)
+      → SparesPiece world regs value own (0, value)
+  spares_late record { source = Source.Pieces _; .. } _ _ late =
+      λ i it found same. absurd (omega only (late i it found, same))
+  spares_late _ _ never _ = absurd (cc only never)
+
+in_one :
+    (limit : ℕ) (old new : Builder) (passing : Passing) (first : Reg) (size : ℕ) (value : Value)
+    → AreFrom limit [ first ] × (limit ≤ count old)
+    → ¬ (passing ≡ by_address)
+    → ((word : ℕ) (bytes : Bytes) (i : ℕ)
+        → arrived_bytes passing [ word ] bytes i ≡ word_bytes word i)
+    → Joins old new [ Word.Reg first ] size value
+    → ComputesWhen old new (λ _ _. Unit) (IsArriving limit passing [ first ] size value)
+in_one limit _ _ _ first _ value (next, early) differs arrived (shape, joins) =
+    when_less _ _ joins (λ _ _ _. tt)
+      λ world regs (made, from_words). record {
+        has_size = shape.has_size;
+        is_readable = λ words _. made.is_readable (grind_qf only (words 0));
+        starts = λ from _ found. absurd (none-ne-some from (sym from_words.in_registers ∙ found));
+        spares = λ own is_early. spares_late world regs value own shape.is_run λ i it found.
+            elim (from_words.each i it found).2 [
+              | inr late ↦ omega only (late, early, is_early)
+              | inl listed ↦
+                  omega only (listed_is_late limit [ first ] i it.register next listed, is_early)
+            ];
+        each = λ i _ inside.
+            let at : (i / 8 ≡ 0) × (i % 8 ≡ i) = omega only (inside differs) in
+            made.bytes i
+            ∙ rw (at.0, at.1) (ap some (sym (arrived (regs first.id) world.memory.at i)));
+      }
+
+is_arriving :
+    (limit : ℕ) (old new : Builder) (passing : Passing) (registers : List Reg) (size : ℕ)
+    (value : Value)
+    → length registers ≡ length (places_for passing none_taken)
+    → AreFrom limit registers × (limit ≤ count old)
+    → IsMadeFrom old new passing registers size value
+    → ComputesWhen old new (λ _ _. Unit) (IsArriving limit passing registers size value)
+unfolding address
+is_arriving _ old _ not_passed [] _ _ _ _ (same, made) =
+    rw (same, made)
+      (when_less _ _ (computes_nothing old) (λ _ _ _. tt)
+        λ _ _ _. record {
+          has_size = refl;
+          is_readable = λ _ _. (tt, λ _ _ _ _ never. absurd (cc only never));
+          starts = λ _ _ never. absurd (cc only never);
+          spares = λ _ _ _ _ never. absurd (cc only never);
+          each = λ _ _ never. absurd (omega only (never λ same. cc only same));
+        })
+is_arriving _ old _ by_address [ first ] size _ _ (next, _) (same, made) =
+    rw (same, made)
+      (when_less _ _ (computes_nothing old) (λ _ _ _. tt)
+        λ world regs _.
+          let is_at : regs first.id < 2 ^ 64
+              → (regs first.id + 0 + 0) % 2 ^ 64 + 0 ≡ regs first.id =
+            λ small. omega only small in
+          record {
+            has_size = refl;
+            is_readable = λ words can.
+                (subst⁻¹ (λ at. CanRead world at size) (is_at (words 0)) (can refl).0,
+                  (can refl).1);
+            starts =
+                λ from words found. (refl, sym (some-injective _ from found) ∙ is_at (words 0));
+            spares = λ own early. grind_qf only (early, next.0);
+            each = λ i words _. ap (λ at. some (world.memory.at (at + i))) (is_at (words 0));
+          })
+is_arriving limit old new in_word [ first ] size value _ next made =
+    in_one limit old new in_word first size value next (λ never. cc only never) (λ _ _ _. refl) made
+is_arriving limit old new (in_many_words total) [ first ] size value _ next made =
+    in_one limit old new (in_many_words total) first size value next (λ never. cc only never)
+      (λ _ _ _. refl) made
+is_arriving limit old new in_float [ first ] size value _ next made =
+    in_one limit old new in_float first size value next (λ never. cc only never) (λ _ _ _. refl)
+      made
+is_arriving limit _ _ in_two_words [ first, second ] _ value _ (next, early) (shape, joins) =
+    when_less _ _ joins (λ _ _ _. tt)
+      λ world regs (made, from_words). record {
+        has_size = shape.has_size;
+        is_readable = λ words _. made.is_readable (grind_qf only (words 0, words 1));
+        starts = λ from _ found. absurd (none-ne-some from (sym from_words.in_registers ∙ found));
+        spares = λ own is_early. spares_late world regs value own shape.is_run λ i it found.
+            elim (from_words.each i it found).2 [
+              | inr late ↦ omega only (late, early, is_early)
+              | inl listed ↦
+                  omega only
+                    (listed_is_late limit [ first, second ] i it.register next listed, is_early)
+            ];
+        each = λ i words inside.
+            let both = byte_of_two (regs first.id) (regs second.id) in
+            made.bytes i
+            ∙ by_test (ltb i 8)
+                (λ test.
+                  let at : (i / 8 ≡ 0) × (i % 8 ≡ i) × (i < 8) = grind_qf only test in
+                  rw (at.0, at.1) (ap some (sym ((both i (words 0)).0 at.2))))
+                λ test.
+                  let small = inside λ never. cc only never in
+                  let at : (i / 8 ≡ 1) × (8 + i % 8 ≡ i) = grind_qf only (test, small) in
+                  rw at.0 (
+                    ap some (
+                      sym (both (i % 8) (words 0)).1
+                      ∙ ap (word_bytes (regs first.id + 2 ^ 64 * regs second.id)) at.1));
+      }
+is_arriving _ _ _ _ _ _ _ never _ _ = absurd (omega only never)
+
+same_start : (world : World) (regs last : Regs) (home : Value)
+    → IsInArea home
+    → start_of world last home ≡ start_of world regs home
+unfolding address
+same_start _ _ _ record { source = Source.Memory start; .. } in_area =
+    rw (in_area start refl).1 refl
+same_start _ _ _ _ _ = refl
+
+same_words : (limit high : ℕ) (registers : List Reg) (regs last : Regs)
+    → AreFrom limit registers
+    → limit + length registers ≤ high
+    → ((register : ℕ) → register < high → last register ≡ regs register)
+    → map last (numbers registers) ≡ map regs (numbers registers)
+same_words _ _ [] _ _ _ _ _ = refl
+same_words limit high (first ∷ rest) regs last next below same =
+    rw (same first.id (omega only (next.0, below)),
+        same_words (limit + 1) high rest regs last next.1 (omega only below) same)
+      refl
+
+moves_from_value :
+    (old new : Lowering) (made : Builder) (before after : Parameters) (local : ℕ) (ty : Ty)
+    (home value : Value) (passing : Passing)
+    (it : ReceivesValue old.out made before after passing home.size value)
+    → Assigns made new.out home [ (0, value) ]
+    → MovesHome old new local ty home passing it.registers
+moves_from_value old new made _ _ local ty home value passing it assigns =
+    let writes =
+      λ (table : List Piece) (register : ℕ). is_part_of home table register || eqb register local in
+    let May = λ (world : World) (regs : Regs) (at : ℕ).
+      (start : ℕ) × (start_of world regs home ≡ some start)
+      × (in_range (range start home.size) at ≡ true) in
+    let Needs = CanReceive old local ty home passing it.registers in
+    let Arriving = IsArriving (count old.out) passing it.registers home.size value in
+    let Made = λ (world : World) (regs : Regs) (last : Regs) (bytes : Bytes).
+      (bytes ≡ world.memory.at) × Keeps it.middle made regs last × Arriving world last in
+    let arriving =
+      is_arriving (count old.out) it.middle made passing it.registers home.size value it.has_count
+        (it.are_next.0, omega only it.are_next.1) it.makes in
+    let first : Moves old.out made writes May Needs Made =
+      moves_then Made (moves_nothing writes May Needs it.takes)
+        (moves_by_computing arriving writes May)
+        λ _ _ _ _ _ _ _ (same_regs, same_bytes).
+          rw (same_regs, same_bytes)
+            (record { needs = λ _ _ _. tt; may = λ _ may. may; gives = λ _ _ _ gives. gives }) in
+    let second =
+      moves_less writes May (λ world regs. CanAssign world regs home [ (0, value) ])
+        (λ world regs. IsAssigned world regs home [ (0, value) ]) assigns.1
+        λ _ _ _ can.
+          (can, λ _ unwritten. grind_qf only unwritten, λ _ may. may, λ _ _ _ done. done) in
+    moves_then (HasReceived old local ty home passing it.registers) first second
+      λ world regs last _ _ can _ (same_bytes, keeps, is_made).
+        let listed =
+          same_words (count old.out) (count it.middle) it.registers regs last it.are_next.0
+            (omega only it.are_next.1) λ register early. keeps register (inl early) in
+        let words = subst⁻¹ AreWords listed can.are_words in
+        let start = same_start world regs last home can.is_whole.1 in
+        rw same_bytes (record {
+          needs = record {
+            is_whole = can.is_whole.0;
+            are_apart = can.are_apart;
+            can_write = λ at found. can.can_write at (sym start ∙ found);
+            each = elim [
+              | zero ↦ λ part found.
+                  rw (← some-injective (0, value) part found)
+                    (is_made.is_readable words λ by_place.
+                        let (readable, are_bytes, _) = can.can_read by_place in
+                        (rw listed readable, are_bytes),
+                      omega only is_made.has_size,
+                      λ i own is_own. is_made.spares own (can.are_early i own is_own),
+                      λ at is_at. inr λ from is_from.
+                        let (by_place, same) = is_made.starts from words is_from in
+                        rw (same, listed, is_made.has_size)
+                          ((can.can_read by_place).2 at (sym start ∙ is_at)))
+              | suc _ ↦ λ _ never. absurd (cc only never)
+            ];
+            are_disjoint = λ i. elim [
+              | zero ↦ λ _ _ _ _ never. absurd (omega only never)
+              | suc _ ↦ λ _ _ _ never _. absurd (cc only never)
+            ];
+          };
+          may = λ _ (at, is_at, inside). (at, sym start ∙ is_at, inside);
+          gives = λ _ _ _ done. record {
+            are_clean = done.are_clean;
+            each = λ i found inside is_there.
+                let from_start : 0 + i ≡ i = omega in
+                done.each 0 (0, value) i _ found refl (omega only (inside, is_made.has_size))
+                  (is_made.each i words λ differs. omega only (inside, can.fits differs))
+                  (rw from_start is_there)
+                ∙ ap (λ all. arrived_bytes passing all world.memory.at i) listed;
+          };
+        })
+
+made_advances :
+    (old new : Builder) (passing : Passing) (registers : List Reg) (size : ℕ) (value : Value)
+    → IsMadeFrom old new passing registers size value
+    → (count old ≤ count new) × (new.depth ≡ old.depth)
+made_advances _ _ not_passed _ _ _ (same, _) = rw same (omega only, refl)
+made_advances _ _ by_address _ _ _ (same, _) = rw same (omega only, refl)
+made_advances _ _ _ _ _ _ (_, joins) =
+    let (advances, level) = computing_advances joins in (advances.registers, level)
+
+pub receives_value :
+    (old new : Lowering) (made : Builder) (before after : Parameters) (local : ℕ) (ty : Ty)
+    (home value : Value) (passing : Passing)
+    → get_elem? old.types local ≡ some ty
+    → get_elem? old.homes local ≡ some home
+    → IsPassedAs old.layouts.now ty passing
+    → ReceivesValue old.out made before after passing home.size value
+    → Sets (record old { out = made }) new local value
+    → Receives old new before after local
+receives_value old new made before after local ty home value passing has_type has_home is_passed it
+      (other, is_other, same, sets) =
+    let assigns : Assigns made new.out home [ (0, value) ] =
+      rw (some-injective home other (sym has_home ∙ is_other)) sets in
+    let (grows, level) = made_advances it.middle made passing it.registers _ value it.makes in
+    record {
+      ty = ty;
+      home = home;
+      passing = passing;
+      registers = it.registers;
+      has_type = has_type;
+      has_home = has_home;
+      is_passed = is_passed;
+      adds = it.adds;
+      has_count = it.has_count;
+      are_own_or_new =
+          inr (it.are_next.0, omega only (it.are_next.1, grows, assigns.1.advances.registers));
+      keeps = (same, assigns.0 ∙ level ∙ it.takes.keeps.1);
+      moves = moves_from_value old new made before after local ty home value passing it assigns;
+    }
+
+pub counts_words : (total : ℕ) (first second : Reg)
+    → length (take total [ first, second ]) ≡ length (places_for (in_so_many total) none_taken)
+counts_words zero _ _ = refl
+counts_words (suc zero) _ _ = refl
+counts_words (suc (suc more)) _ _ = rw (take-nil {A = Reg} more) refl
+
+pub is_not_address : (passing : Written-Passing)
+    → ¬ (passing ≡ Written-Passing.Address)
+    → ¬ (passing_from passing ≡ by_address)
+is_not_address Written-Passing.Address differs _ = differs refl
+is_not_address _ _ never = cc only never

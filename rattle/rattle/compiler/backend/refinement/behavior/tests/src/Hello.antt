@@ -1,0 +1,242 @@
+-- A program that writes once and exits, with behaviors that it allows and ones that it doesn't.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBehavior.Behavior use
+    Allows, Behavior, HangingCalls, IsSafe, MayReach, Source, Status, exited, has_returned,
+    is_running, overflowed, running
+from RattleBehaviorTests.OneCall use
+    HarmlessCall, main, making_call, may_not_abort_later, may_not_call_twice_at_once,
+    may_not_skip_call, may_not_spin, may_not_withhold_request, never_hangs, one_call,
+    one_call_is_safe, reserving_frame, reserving_table, success, world_with
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use
+    Call, Op, await_reply, for_frame, for_tables, on_world, system_call
+from RattleDenotation.Platform use Event, SystemCall, SystemRequest, replied, requested
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use Run, access_count, missed_writes
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    Starts, State, Step, calls_platform, first_step, halted, halts, moves, no_steps, pauses,
+    performs, returned, running, schedules
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, new_thread, reserves, returns
+from RattleTrees.Node use Node, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.Bool use leb
+from native.List use get_or
+from std.Bool use cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, ◌≡◌
+
+-- A write of nothing, so that the program needs no memory.
+abbrev write : SystemCall
+write = record {
+  header = λ _. record { start = null; size = 0 };
+  list = λ _ _. record { start = null; size = 0 };
+  footprint = λ _ _ _. some (record { arguments = []; sent = []; filled = [] });
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _ _. true;
+  can_answer = λ _ _. (pos 0, refl, refl);
+}
+
+abbrev writing : SystemRequest
+writing = record { name = "write"; arguments = []; sent = [] }
+
+abbrev pub one_write : HarmlessCall
+one_write = record {
+  is_launched = false;
+  platform = λ _. some write;
+  name = "write";
+  operands = [];
+  opened = record { row = write; request = writing; filled = [] };
+  only_logs = λ _ _. refl;
+  goes_on = refl;
+  fills_nothing = refl;
+}
+
+abbrev pub hello : Source
+hello = one_call one_write
+
+abbrev asked : List Event
+asked = [ requested 0 writing ]
+
+abbrev wrote : List Event
+wrote =
+    [ requested 0 writing, replied 0 (record { request = writing; received = []; result = pos 0 }) ]
+
+abbrev forever : Status → List Event → Behavior
+forever status trace _ = record {
+  status = status;
+  trace = trace;
+  ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+}
+
+is_safe : IsSafe hello
+is_safe = one_call_is_safe one_write
+
+overflowing_after_the_write_is_wrong : ¬ (Allows hello never_hangs (forever overflowed wrote))
+overflowing_after_the_write_is_wrong allowed = may_not_abort_later one_write _ allowed 0 refl omega
+
+spinning_is_wrong : ¬ (Allows hello never_hangs (forever running wrote))
+spinning_is_wrong allowed = may_not_spin one_write _ allowed λ _. tt
+
+dropping_the_write_is_wrong : ¬ (Allows hello never_hangs (forever (exited 0) []))
+dropping_the_write_is_wrong allowed = may_not_skip_call one_write _ allowed 0 0 refl refl
+
+hanging_is_wrong : ¬ (Allows hello never_hangs (forever running asked))
+hanging_is_wrong allowed = may_not_spin one_write _ allowed λ _. tt
+
+abbrev any_may_hang : HangingCalls
+any_may_hang _ _ = true
+
+never_asking_is_wrong : ¬ (Allows hello any_may_hang (forever running []))
+never_asking_is_wrong allowed =
+    may_not_withhold_request one_write any_may_hang _ allowed (λ _. tt) λ _. refl
+
+two_writes_at_once_are_wrong : (hangs : HangingCalls) (behavior : Behavior) (time one other : ℕ)
+    → (behavior time).trace ≡ [ requested one writing, requested other writing ]
+    → ¬ (Allows hello hangs behavior)
+two_writes_at_once_are_wrong hangs behavior time one other both allowed =
+    may_not_call_twice_at_once one_write hangs behavior allowed time one other writing both
+
+-- ## The run that explains the right behavior
+
+abbrev thread_at : (time : ℕ) → Thread
+thread_at time =
+    get_or [ new_thread main, at_node (reserving_frame one_write) [ pure ],
+        at_node (reserving_table one_write) [ pure ], at_node (making_call one_write) [ pure ],
+        at_node (op (inl (on_world (await_reply one_write.opened))) λ _. pure success) [ pure ],
+        at_node (root (pure success)) [ pure ] ]
+      time (at_node (ret success) [])
+
+abbrev state_at : (time : ℕ) → State
+state_at (suc (suc (suc (suc (suc (suc (suc _))))))) = halted (returned success) wrote
+state_at time =
+    running [ thread_at time ] (world_with (cond (leb time 3) [] (cond (leb time 4) asked wrote)))
+
+arrives : {before : Thread} (top : Node (Op ⊕ Call) Value Computation) (callers : List Caller)
+    → ThreadStep hello.program before (at_node (root (node top)) callers)
+    → ThreadStep hello.program before (at_node top callers)
+arrives {before} top callers =
+    subst (λ own. ThreadStep hello.program before (at_node own callers)) (root-node top)
+
+leaves : ThreadStep hello.program (thread_at 5) (thread_at 6)
+leaves =
+    let same : root (pure {E = Op ⊕ Call} success) ≡ ret success = root-node _ in
+    subst⁻¹ (λ top. ThreadStep hello.program (at_node top [ pure ]) (thread_at 6)) same
+      (arrives (ret success) [] (returns success pure []))
+
+abbrev step_at : (time : ℕ) → Step hello.program (state_at time) (state_at (suc time))
+step_at zero =
+    schedules _ _ 0 (thread_at 0) refl refl
+      (moves (arrives (reserving_frame one_write) [ pure ] (calls main pure [])))
+step_at (suc zero) =
+    schedules _ _ 0 (thread_at 1) refl refl
+      (moves (arrives (reserving_table one_write) [ pure ] (reserves for_frame _ [ pure ])))
+step_at (suc (suc zero)) =
+    schedules _ _ 0 (thread_at 2) refl refl
+      (moves (arrives (making_call one_write) [ pure ] (reserves for_tables _ [ pure ])))
+step_at (suc (suc (suc zero))) = schedules _ _ 0 (thread_at 3) refl refl (
+    calls_platform "write" [] (λ _. pure success) [ pure ] (λ _. 0) one_write.opened
+      (world_with asked) refl)
+step_at (suc (suc (suc (suc zero)))) = schedules _ _ 0 (thread_at 4) refl refl (
+    performs (await_reply one_write.opened) (λ _. pure success) [ pure ] ([], pos 0) (pos 0)
+      (world_with wrote) refl)
+step_at (suc (suc (suc (suc (suc zero))))) = schedules _ _ 0 _ refl refl (moves leaves)
+step_at (suc (suc (suc (suc (suc (suc zero)))))) =
+    schedules _ _ 0 _ refl refl (halts (thread_at 6) (returned success) refl)
+step_at _ = pauses _
+
+abbrev the_run : Run hello.program
+the_run = record { state = state_at; step = step_at }
+
+abbrev after_the_end : ℕ → ℕ
+after_the_end time = suc (suc (suc (suc (suc (suc (suc time))))))
+
+nothing_missed : (time : ℕ) → missed_writes (step_at time) ≡ []
+nothing_missed (suc (suc (suc (suc (suc (suc (suc _))))))) = refl
+nothing_missed _ = refl
+
+starts : Starts hello.program main (state_at 0)
+starts =
+    (record {
+      of_static = λ _. 0;
+      of_nans = λ _. 0;
+      of_function = λ _ _. (0, omega);
+      of_table = λ _ _. (0, omega);
+    },
+      refl)
+
+pub reaches_its_write : MayReach hello (system_call "write" [])
+reaches_its_write = record {
+  first = state_at 0;
+  starts = starts;
+  threads = [ thread_at 3 ];
+  world = world_with [];
+  steps = first_step (step_at 0) (first_step (step_at 1) (first_step (step_at 2) (no_steps _)));
+  id = 0;
+  is_next = refl;
+}
+
+writing_is_right : Allows hello never_hangs (forever (exited 0) wrote)
+writing_is_right = ∣ record {
+  run = the_run;
+  starts = starts;
+  is_fair = record {
+    to_threads = λ _ now. (after_the_end now, omega, λ never. absurd (false≢true never));
+    to_writes = λ now. (0,
+        λ time _.
+          ap (all λ (write : Message). leb (access_count (state_at now)) write.access)
+            (nothing_missed time));
+  };
+  clock = after_the_end;
+  never_goes_back = λ time. omega;
+  never_stops = λ target. (target, omega);
+  explains = λ time. (has_returned, tt, λ _. omega, λ _. omega);
+} ∣₁
+
+-- ## The run in which no reply comes
+
+abbrev hung_at : (time : ℕ) → State
+hung_at (suc (suc (suc (suc _)))) = state_at 4
+hung_at time = state_at time
+
+abbrev step_or_pause : (time : ℕ) → Step hello.program (hung_at time) (hung_at (suc time))
+step_or_pause (suc (suc (suc (suc _)))) = pauses _
+step_or_pause time = step_at time
+
+abbrev the_hung_run : Run hello.program
+the_hung_run = record { state = hung_at; step = step_or_pause }
+
+abbrev once_hung : ℕ → ℕ
+once_hung time = suc (suc (suc (suc time)))
+
+is_plain_step : (time : ℕ) → missed_writes (step_or_pause time) ≡ []
+is_plain_step (suc (suc (suc (suc _)))) = refl
+is_plain_step _ = refl
+
+hanging_may_be_right : Allows hello any_may_hang (forever running asked)
+hanging_may_be_right = ∣ record {
+  run = the_hung_run;
+  starts = starts;
+  is_fair = record {
+    to_threads = elim [
+      | zero ↦ λ now. (once_hung now, omega, λ never. absurd (false≢true never))
+      | suc _ ↦ λ now. (once_hung now, omega, λ never. absurd (false≢true never))
+    ];
+    to_writes = λ now. (0,
+        λ time _.
+          ap (all λ (write : Message). leb (access_count (hung_at now)) write.access)
+            (is_plain_step time));
+  };
+  clock = once_hung;
+  never_goes_back = λ time. omega;
+  never_stops = λ target. (target, omega);
+  explains = λ time. (is_running, λ _. omega, λ _. omega, λ _. omega);
+} ∣₁

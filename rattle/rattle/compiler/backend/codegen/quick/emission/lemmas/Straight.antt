@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Straight lines run on the processor as they do on a core.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.flat_emission.specs.Internal use Call, scene
+from Rattle.flat_emission.specs.Lemmas.Lines use
+    AreAt, processor, runs_line, runs_spread, symbol_is_low
+from Rattle.flat_emission.specs.Lemmas.Processor use Leads, ShownAt, granted, shown_under
+from Rattle.flat_machine.specs.Internal.Selected use is_straight, run
+from Rattle.flat_machine.specs.Lines use
+    Line, address_of, effect, exchanges, plain as instruction, spread, spreads
+from Rattle.o3_bytes.specs.Behaves use IsShown, under
+from Rattle.o3_interface.specs.Emitted use Runs
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64.specs.Exec use exec, exec_op
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Coding, Inst, vector-Whole as Whole
+from Rattle.x64_theory.specs.Lemmas.Keeps use exec-Kept
+from Rattle.x64_theory.specs.Lemmas.Packed use whole-lt
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu, plain
+from RattleLanguage.Options use all, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLemmas.Processor use IsWellFormed, Kept, at, set_gpr, set_high
+from RattleLemmas.Proofs.Options use IfSome_found
+from RattleLemmas.Proofs.Processor use IsWellFormed-set_gpr, IsWellFormed-set_vec
+from native.List use get_elem?, length
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+goes_on : (next : ℕ) (ran : Option Core) (finish : Core → Core) (after : State)
+    → (ran >>= λ core. some (at 0 (finish core))) ≡ some after
+    → (ran >>= λ core. some (at next (finish core))) ≡ some (at next after.core)
+goes_on _ none _ _ never = cc
+goes_on next (some core) finish after same =
+    ap (λ (it : State). some (at next it.core)) (some-injective (at 0 (finish core)) after same)
+
+mod _ (place : Symbol → ℕ) (core : Core) (after : State) where
+  -- A straight line goes on to the next, wherever that is.
+  goes_to_next : (label : ℕ → ℕ) (next : ℕ) (line : Line)
+      → is_straight line ≡ true
+      → effect (λ _. 0) place line 0 core ≡ some after
+      → effect label place line next core ≡ some (at next after.core)
+  unfolding exec
+  goes_to_next _ next (instruction (Inst.Op Coding.Plain op)) _ =
+      goes_on next (exec_op op core) (λ new. set_high new core.high) after
+  goes_to_next _ next (instruction (Inst.Op _ op)) _ =
+      goes_on next (exec_op op core) (λ new. new) after
+  goes_to_next _ next (instruction Inst.Pause) _ = goes_on next (some core) (λ new. new) after
+  goes_to_next _ next (exchanges first second) _ =
+      goes_on next (some core)
+        (λ new. set_gpr (set_gpr new first (new.gpr second)) second (new.gpr first)) after
+  goes_to_next _ next (address_of register symbol) _ =
+      goes_on next (some core) (λ new. set_gpr new register (place symbol)) after
+  goes_to_next _ next (spreads lane register bits) _ =
+      goes_on next (some core) (spread lane register bits) after
+  goes_to_next _ _ _ never = cc
+
+  abbrev IsKept : State → Type 0
+  IsKept new = Kept core new.core
+
+  is_kept : (line : Line)
+      → ((symbol : Symbol) → place symbol < 2 ^ 47)
+      → is_straight line ≡ true
+      → IsWellFormed core
+      → effect (λ _. 0) place line 0 core ≡ some after
+      → Kept core after.core
+  is_kept (instruction it) _ _ fits = exec-Kept it 0 core after fits
+  is_kept (exchanges first second) _ _ fits = IfSome_found IsKept _ after (refl,
+      IsWellFormed-set_gpr (set_gpr core first (core.gpr second)) second _
+        (IsWellFormed-set_gpr core first _ fits (fits.0 second)) (fits.0 first))
+  is_kept (address_of register symbol) low _ fits =
+      IfSome_found IsKept _ after
+        (refl, IsWellFormed-set_gpr core register _ fits (omega only (low symbol)))
+  is_kept (spreads lane register bits) _ _ fits = IfSome_found IsKept _ after (refl,
+      IsWellFormed-set_vec (set_gpr core 0 (bits % 2 ^ 64)) register _
+        (IsWellFormed-set_gpr core 0 _ fits (omega only)) (whole-lt (Whole.Spread lane) 0 bits))
+  is_kept _ _ never _ = cc
+
+pub run_fits : (place : Symbol → ℕ) (part : List Line) (core new : Core)
+    → ((symbol : Symbol) → place symbol < 2 ^ 47)
+    → all is_straight part ≡ true
+    → IsWellFormed core
+    → run place part core ≡ some new
+    → IsWellFormed new
+unfolding run
+run_fits _ [] core new _ _ fits ran = subst IsWellFormed (some-injective core new ran) fits
+run_fits place (line ∷ part) core new low straight fits ran =
+    let (after, ran_line, ran_part) = bind_found (effect (λ _. 0) place line 0 core) _ ran in
+    run_fits place part after.core new low (grind_qf only straight)
+      (is_kept place core after line low (grind_qf only straight) fits ran_line).1 ran_part
+
+runs_one :
+    (it : Call) {readable writable : ℕ → Bool} {Goal : ℕ → Cpu Registers → Type 0} {count : ℕ}
+    (i : ℕ) (line : Line) (core after : Core) (cpu : Cpu Registers)
+    → is_straight line ≡ true
+    → get_elem? it.lines i ≡ some line
+    → IsWellFormed core
+    → ShownAt (processor it) (it.behaves.address i) core cpu
+    → let next = it.behaves.address (suc i) in
+      effect it.behaves.label it.linked.address line next
+        (granted (processor it) readable writable core)
+      ≡ some (at next after)
+      → ((more : ℕ) (later : Cpu Registers)
+          → count < more
+          → ShownAt (processor it) next after later
+          → Runs (scene it) readable writable Goal more later)
+      → Runs (scene it) readable writable Goal count cpu
+runs_one it i (instruction own) core _ cpu _ = runs_line it i (instruction own) core cpu _ refl
+runs_one it i (exchanges a b) core _ cpu _ = runs_line it i (exchanges a b) core cpu _ refl
+runs_one it i (address_of r s) core _ cpu _ = runs_line it i (address_of r s) core cpu _ refl
+runs_one it i (spreads lane register bits) core after cpu _ = λ found fits shown ran rest.
+    let same = ap (λ (state : State). state.core) (some-injective _ _ ran) in
+    runs_spread it i lane register bits core cpu found fits shown (rw same rest)
+runs_one _ _ _ _ _ _ never = cc
+
+pub runs_straight :
+    (it : Call) (readable writable : ℕ → Bool) (Goal : ℕ → Cpu Registers → Type 0)
+    (part : List Line) (first count : ℕ) (core new : Core) (cpu : Cpu Registers)
+    → all is_straight part ≡ true
+    → ((i : ℕ) → i < length part → get_elem? it.lines (first + i) ≡ get_elem? part i)
+    → IsWellFormed core
+    → IsShown it.x86.machine it.x86.setting.image (at (it.behaves.address first) core) cpu
+    → run it.linked.address part
+        (under it.x86.machine it.x86.setting.image (plain readable writable) core)
+      ≡ some new
+    → ((more : ℕ) (later : Cpu Registers)
+        → IsShown it.x86.machine it.x86.setting.image
+            (at (it.behaves.address (first + length part)) new)
+            later
+        → Runs (scene it) readable writable Goal (count + more) later)
+    → Runs (scene it) readable writable Goal count cpu
+unfolding run
+runs_straight it readable writable Goal [] first count core new cpu _ _ _ shown ran rest =
+    let same : new ≡ granted (processor it) readable writable core = cc only ran in
+    let stays : first + 0 ≡ first = omega in
+    subst (λ total. Runs (scene it) readable writable Goal total cpu) omega
+      (rest 0 cpu (rw (same, stays) (shown_under (processor it) _ shown)))
+runs_straight it readable writable Goal (line ∷ part) first count core new cpu straight listed fits
+      shown ran rest =
+    let before = granted (processor it) readable writable core in
+    let (after, ran_line, ran_part) =
+      bind_found (effect (λ _. 0) it.linked.address line 0 before) _ ran in
+    let is_first : is_straight line ≡ true = grind_qf only straight in
+    let (rights, still_fits) =
+      is_kept it.linked.address before after line (symbol_is_low it) is_first fits ran_line in
+    runs_one it first line core after.core cpu is_first
+      (ap (get_elem? it.lines) omega ∙ listed 0 omega) fits shown
+      (goes_to_next it.linked.address before after it.behaves.label _ line is_first ran_line)
+      λ more later moved there.
+        runs_straight it readable writable Goal part (suc first) more after.core new later
+          (grind_qf only straight) (λ i small. ap (get_elem? it.lines) omega ∙ listed (suc i) omega)
+          still_fits there
+          (ap (λ perm. run it.linked.address part (record after.core { perm = perm })) (sym rights)
+            ∙ ran_part)
+          λ extra last shown_last.
+            let end : suc first + length part ≡ first + length (line ∷ part) = omega in
+            subst (λ total. Runs (scene it) readable writable Goal total last) omega
+              (rest (more - count + extra) last (rw end at shown_last))
+
+pub leads_straight :
+    (it : Call) {readable writable : ℕ → Bool} {Goal : ℕ → Cpu Registers → Type 0} {count first : ℕ}
+    {core : Core} (part : List Line) (new : Core)
+    → all is_straight part ≡ true
+    → AreAt it first part
+    → IsWellFormed core
+    → run it.linked.address part (granted (processor it) readable writable core) ≡ some new
+    → Leads
+        (processor it)
+        readable writable Goal count
+        (it.behaves.address (first + length part))
+        new
+    → Leads (processor it) readable writable Goal count (it.behaves.address first) core
+leads_straight it {readable} {writable} {Goal} {first = first} {core} part new straight listed fits
+      ran rest =
+    record {
+      out = λ more cpu later shown.
+          runs_straight it readable writable Goal part first more core new cpu straight listed fits
+            shown ran λ extra last. rest.out (more + extra) last omega;
+    }

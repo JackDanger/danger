@@ -1,0 +1,306 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A leaf reads only locals that are whole or have been gathered.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Meaning use option_of, ty_of
+from Rattle.mir.types use ty-Ty as MirTy
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use
+    all_allowed_more, all_joined, allowed_more, everywhere_both, everywhere_more, names_more
+from Rattle.mir_optimizer.specs.Lemmas.Lists use at_end, still_at
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Naming use all_parts
+from Rattle.mir_optimizer.specs.Locals.Keeping use
+    AllWait, CanWait, IfItself, IsListed, IsPassedOver, IsStored, IsSurveyed, OpensOnly, Spares,
+    StillPasses, StoresOnly, gathered_by, kept_by, opened_by, opens, waits
+from Rattle.mir_optimizer.specs.Locals.Splitting use
+    AssignsWhole, CanOpen, CanStore, Fewer, HasRead, IsOld, IsReady, IsSplit, IsSplittable,
+    IsUnsplit, ReadsReady, StillReads, part_if, part_in, parts_in
+from Rattle.mir_optimizer.specs.Promote.Reading use passed_by, read_by
+from Rattle.mir_optimizer.specs.Traversal.Scoping use ByKind, IsAllowed, IsScoped, NamesOnly, below
+from Rattle.mir_optimizer.specs.Traversal.Walking use Everywhere, IsLeaf
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPart use Part as Pieces
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPlan use Plan
+from Rattle.mir_optimizer.types use passes-split-plan-Opening as Opening
+from RattleDenotation.Context use Context, type_layout
+use RattleLanguage.Options as options
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use All, all_at
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Statement, Ty, assign, bulk, call, copy, extract, return, store, switch,
+    with_storage
+from RattleLists.Members use at_in
+from RattleMirOptimizer.Operands use have_layouts
+from RattleMirOptimizer.Promote.Reads use callee_operands, operands_of
+from RattleMirOptimizer.Split use Part, Wholes, field_slot, is_method, local_in
+from RattlePlans.Checks use mentioned
+from native.List use get_elem?, get_elem? as slice_get, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use
+    Option, Option as Maybe, none, none as None, none-ne-some, some, some as Some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Passing over locals
+
+pub passes_over :
+    (wanted : List Bool) (x : Local) → x < length wanted → IsPassedOver (set wanted x false) x
+passes_over [] _ inside = absurd (omega only inside)
+passes_over (_ ∷ _) zero _ = refl
+passes_over (_ ∷ rest) (suc x) inside = passes_over rest x (omega only inside)
+
+pub still_passes : (wanted : List Bool) (x : Local) → StillPasses wanted (set wanted x false)
+still_passes [] _ _ h = absurd (cc only h)
+still_passes (_ ∷ _) zero zero _ = refl
+still_passes (_ ∷ _) zero (suc _) h = h
+still_passes (_ ∷ _) (suc _) zero h = h
+still_passes (_ ∷ rest) (suc x) (suc y) h = still_passes rest x y h
+
+passed_is_below : (wanted : List Bool) (x : Local) → IsPassedOver wanted x → x < length wanted
+passed_is_below [] _ h = absurd (cc only h)
+passed_is_below (_ ∷ _) zero _ = omega
+passed_is_below (_ ∷ rest) (suc x) h = omega only (passed_is_below rest x h)
+
+pub still_whole : (parts : List (Maybe Pieces)) (last : Maybe Pieces) (x : Local)
+    → parts_in parts x ≡ none
+    → (length parts ≡ x → last ≡ None)
+    → parts_in (parts ++ [ last ]) x ≡ none
+still_whole [] _ zero _ is_none = rw (is_none refl)
+still_whole [] _ (suc _) _ _ = refl
+still_whole (_ ∷ _) _ zero h _ = h
+still_whole (_ ∷ rest) last (suc x) h is_none =
+    still_whole rest last x h λ same. is_none (omega only same)
+
+-- ## Dropping parts
+
+pub still_none : (old new : List (Maybe Pieces)) (x : Local)
+    → Fewer old new
+    → parts_in old x ≡ none
+    → parts_in new x ≡ none
+still_none old new x fewer is_none = by_cases (parts_in new x) (fewer x)
+  where
+    by_cases : (it : Option Part)
+        → ((part : Part) → it ≡ some part → parts_in old x ≡ some part)
+        → it ≡ none
+    by_cases none _ = refl
+    by_cases (some part) was = absurd (none-ne-some part (sym is_none ∙ was part refl))
+
+pub past_end :
+    {A : Type 0} (items : List A) (index : ℕ) → length items ≤ index → get_elem? items index ≡ none
+past_end [] _ _ = refl
+past_end (_ ∷ _) zero never = absurd (omega only never)
+past_end (_ ∷ rest) (suc index) h = past_end rest index (omega only h)
+
+pub has_field : (parts : List (Maybe Pieces)) (it : Opening) (pieces : Pieces) (found : Maybe Local)
+    → slice_get parts it.local ≡ Some (Some pieces)
+    → local_in (part_in pieces) (field_slot it.variant it.index) ≡ option_of found
+    → is_some found ≡ true
+    → CanOpen parts it
+has_field _ _ _ None _ _ never _ _ = absurd (cc only never)
+has_field _ it pieces (Some own) has is_own _ part found = (own,
+    subst (λ other. local_in other (field_slot it.variant it.index) ≡ some own)
+      (some-injective (part_in pieces) part (sym (ap part_if has) ∙ found)) is_own)
+
+pub is_another : (plan : Plan) (target x : Local) (part : Part)
+    → IfItself (IsUnsplit plan) target (copy x)
+    → parts_in plan.parts x ≡ some part
+    → target ≢ x
+is_another _ _ _ part if_same found same =
+    none-ne-some part (sym (if_same (grind_qf only same)).1 ∙ found)
+
+pub opens_more : {P Q : Opening → Type 0}
+    → ((it : Opening) → P it → Q it)
+    → (it : Statement) → OpensOnly P it
+    → OpensOnly Q it
+opens_more more (assign _ (extract (copy _) _ _)) h = more _ h
+opens_more _ _ _ = tt
+
+pub stores_more : {P Q : Local → Ty → Type 0}
+    → ((x : Local) (ty : Ty) → P x ty → Q x ty)
+    → (it : Statement) → StoresOnly P it
+    → StoresOnly Q it
+stores_more more (store _ (copy _)) h = more _ _ h
+stores_more _ _ _ = tt
+
+pub stored_waits : (c : Context) (wanted : List Bool) (stored : List (Local × MirTy))
+    → AllWait c wanted stored
+    → (x : Local) (ty : Ty) → IsStored stored x ty
+    → CanWait c wanted x ty
+stored_waits c wanted stored each x _ (own, same, listed) =
+    let (index, found) = at_in stored listed in
+    subst (CanWait c wanted x) same (
+      all_at (λ (it : Local × MirTy). CanWait c wanted it.0 (ty_of it.1)) stored index (x, own) each
+        found)
+
+pub waits_either_way : (c : Context) (wanted : List Bool) (x : Local) (ty : Ty) (has_layout : Bool)
+    → (has_layout ≡ true → options.is_some (type_layout c ty) ≡ true)
+    → (has_layout ≡ false → IsPassedOver wanted x)
+    → CanWait c wanted x ty
+waits_either_way _ _ _ _ true laid _ = inr λ i. laid refl i && true
+waits_either_way _ _ _ _ false _ passed = inl (passed refl)
+
+-- ## The operands of a statement, by what splitting does with them
+
+mod _ (P : Operand → Type 0) where
+  if_taken : (test : Bool) (all : List Operand) → All P all → All P (cond test all [])
+  if_taken true _ h = h
+  if_taken false _ _ = tt
+
+  if_left : (test : Bool) (all : List Operand) → All P all → All P (cond test [] all)
+  if_left true _ _ = tt
+  if_left false _ h = h
+
+  either_way : (test : Bool) (all : List Operand)
+      → All P (cond test all [])
+      → All P (cond test [] all)
+      → All P all
+  either_way true _ h _ = h
+  either_way false _ _ h = h
+
+  one_of_three : (first second : Bool) (all : List Operand)
+      → All P (cond first all [])
+      → All P (cond second all [])
+      → All P (cond first [] (cond second [] all))
+      → All P all
+  one_of_three true _ _ h _ _ = h
+  one_of_three false second all _ opened kept = either_way second all opened kept
+
+  pub kept_are_mentioned : (it : Statement) → All P (mentioned it) → All P (kept_by it)
+  kept_are_mentioned (assign x value) h = if_left (waits value) _ (if_left (opens x value) _ h.1)
+  kept_are_mentioned (store _ _) h = h.1
+  kept_are_mentioned (return _) _ = tt
+  kept_are_mentioned (call _ callee arguments) h =
+      let (named, passed) = all_parts P (callee_operands callee) arguments h.1 in
+      all_joined P (callee_operands callee) _ named (if_taken (is_method callee) arguments passed)
+  kept_are_mentioned _ h = h
+
+  all_reads : (it : Statement)
+      → All P (gathered_by it)
+      → All P (opened_by it)
+      → All P (kept_by it)
+      → All P (read_by it)
+  all_reads (assign x value) gathered opened kept =
+      one_of_three (waits value) (opens x value) (operands_of value) gathered opened kept
+  all_reads (store _ _) gathered _ kept = (gathered.0, kept)
+  all_reads (return _) gathered _ _ = gathered
+  all_reads (call _ callee arguments) gathered _ kept =
+      let (named, passed) = all_parts P (callee_operands callee) _ kept in
+      all_joined P (callee_operands callee) arguments named
+        (either_way (is_method callee) arguments passed gathered)
+  all_reads (Statement.vector _ _) _ _ kept = kept.1
+  all_reads (bulk _ _ _) _ _ kept = kept.1
+  all_reads (with_storage _ _ _) _ _ _ = tt
+  all_reads _ _ _ kept = kept
+
+mod _ (plan : Plan) where
+  pub whole_is_ready : (reads : Wholes) (x : Local) → IsUnsplit plan x → IsReady plan reads x
+  whole_is_ready _ _ h = (h.0, λ part found. absurd (none-ne-some part (sym h.1 ∙ found)))
+
+  pub still_ready : (old new : Wholes) (it : Operand)
+      → StillReads old new
+      → IsAllowed (IsReady plan old) it
+      → IsAllowed (IsReady plan new) it
+  still_ready old new it more =
+      allowed_more {P = IsReady plan old} {Q = IsReady plan new}
+        (λ x h. (h.0, λ part found. more x (h.1 part found))) it
+
+  wholes_are_ready : (reads : Wholes) (all : List Operand)
+      → All (IsAllowed (IsUnsplit plan)) all
+      → All (IsAllowed (IsReady plan reads)) all
+  wholes_are_ready reads =
+      all_allowed_more {P = IsUnsplit plan} {Q = IsReady plan reads} (whole_is_ready reads)
+
+  pub reads_are_ready : (reads : Wholes) (it : Statement)
+      → Spares (IsUnsplit plan) it
+      → All (IsAllowed (IsUnsplit plan)) (opened_by it)
+      → All (IsAllowed (IsReady plan reads)) (gathered_by it)
+      → ReadsReady plan reads it
+  reads_are_ready reads it (kept, passed) opened gathered =
+      (all_reads (IsAllowed (IsReady plan reads)) it gathered
+          (wholes_are_ready reads (opened_by it) opened) (wholes_are_ready reads (kept_by it) kept),
+        wholes_are_ready reads (passed_by it) passed)
+
+  pub names_are_ready : (reads : Wholes) (it : Statement)
+      → IsSplittable plan it
+      → AssignsWhole plan it
+      → ReadsReady plan reads it
+      → NamesOnly (IsReady plan reads) it
+  names_are_ready reads (assign x _) h whole ready =
+      ((whole_is_ready reads x (h.0.0.0, whole), ready.0), ready.1)
+  names_are_ready reads (call x _ _) h whole ready =
+      ((whole_is_ready reads x (h.0.0.0, whole), ready.0), ready.1)
+  names_are_ready reads (Statement.vector x _) h _ ready =
+      ((whole_is_ready reads x h.1.0.0, ready.0), ready.1)
+  names_are_ready reads (bulk x _ _) h _ ready =
+      ((whole_is_ready reads x h.1.0.0, ready.0), ready.1)
+  names_are_ready reads (with_storage x _ _) h _ _ = ((whole_is_ready reads x h.1.0.0, tt), tt)
+  names_are_ready _ _ _ _ ready = ready
+
+  by_kind : (it : Statement) → IsSplittable plan it → ByKind (IsUnsplit plan) (IsSplittable plan) it
+  by_kind (Statement.cond _ _ _) h = h.1.0.0
+  by_kind (switch _ _) h = h.1.0.0
+  by_kind (with_storage _ _ _) h = h.1.0.0
+  by_kind _ h = h
+
+  pub leaf_is_splittable : (depth : ℕ) (it : Statement)
+      → IsLeaf depth it
+      → ByKind (IsUnsplit plan) (IsSplittable plan) it
+      → IsSplittable plan it
+  leaf_is_splittable _ (Statement.cond _ _ _) never _ = absurd never
+  leaf_is_splittable _ (switch _ _) never _ = absurd never
+  leaf_is_splittable _ (with_storage _ _ _) never _ = absurd never
+  leaf_is_splittable _ _ _ h = h
+
+  pub body_is_splittable : (wanted : List Bool) (opened : List Opening) (body : Body)
+      → (length plan.types ≡ length wanted) × (length plan.parts ≡ length wanted)
+      → ((x : Local) → IsPassedOver wanted x → parts_in plan.parts x ≡ none)
+      → All (CanOpen plan.parts) opened
+      → IsScoped (length wanted) body
+      → Everywhere (IsSurveyed (wanted, opened)) body
+      → Everywhere (ByKind (IsUnsplit plan) (IsSplittable plan)) body
+  body_is_splittable wanted opened body counts spares can_open =
+      everywhere_both
+        (λ it names ((kept, passed), listed).
+          by_kind it (names_more {P = below (length wanted)} {Q = IsOld plan} is_old it names,
+            (are_whole (kept_by it) kept, are_whole (passed_by it) passed),
+            opens_more {P = IsListed opened} {Q = CanOpen plan.parts} if_listed it listed))
+        body
+    where
+      if_listed : (it : Opening) → IsListed opened it → CanOpen plan.parts it
+      if_listed it listed =
+          let (index, found) = at_in opened listed in
+          all_at (CanOpen plan.parts) opened index it can_open found
+
+      is_old : (x : Local) → x < length wanted → IsOld plan x
+      is_old _ inside = (omega only (inside, counts.0), omega only (inside, counts.1))
+
+      are_whole : (all : List Operand)
+          → All (IsAllowed (IsPassedOver wanted)) all
+          → All (IsAllowed (IsUnsplit plan)) all
+      are_whole =
+          all_allowed_more {P = IsPassedOver wanted} {Q = IsUnsplit plan}
+            λ x h. (is_old x (passed_is_below wanted x h), spares x h)
+
+  pub body_can_store : (c : Context) (wanted : List Bool) (body : Body)
+      → ((x : Local) → IsPassedOver wanted x → parts_in plan.parts x ≡ none)
+      → Everywhere (StoresOnly (CanWait c wanted)) body
+      → Everywhere (CanStore c (parts_in plan.parts)) body
+  body_can_store c wanted body spares =
+      everywhere_more
+        (stores_more {P = CanWait c wanted}
+          {Q = λ x ty. IsSplit (parts_in plan.parts) x → have_layouts c [ ty ] ≡ true}
+          λ x _ waits (part, found). elim waits [
+            | inl passed ↦ absurd (none-ne-some part (sym (spares x passed) ∙ found))
+            | inr laid ↦ laid
+          ])
+        body
+
+-- ## Reads
+
+pub reads_more : (old : Wholes) (x temporary : Local) {new : Wholes}
+    → new ≡ old ++ [ (x, temporary) ]
+    → StillReads old new × HasRead new x
+reads_more old x temporary same =
+    rw same (λ _ (index, own, found). (index, own, still_at old [ (x, temporary) ] index found),
+      (length old, temporary, at_end old (x, temporary)))

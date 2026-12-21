@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding lanes, and gathering them.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.assembly_theory.specs.Direct use of_lanes
+from Rattle.assembly_theory.specs.Lemmas.Direct.Masks use
+    at-eq, bit-eq, by_registers, by_test, count_of, is_width, names_writemask
+from Rattle.assembly_theory.specs.Lemmas.Direct.Performs use
+    IsRight, all-eq, all-lt, names_mask, names_vector
+from Rattle.assembly_theory.specs.Lemmas.Numbers use is_less
+from Rattle.assembly_theory.specs.Lemmas.Vectors use sets_whole
+from Rattle.x64.specs.Flags use undefined
+from RattleAssembly.Forms use is_far, is_mask
+from RattleAssembly.State use Size, bits, size8
+use RattleAssembly.Vector as V
+use RattleAssembly.Wide as W
+from RattleAssembly.Wide use has_bit, selected
+from RattleLemmas.Processor use get_whole, set_flags, set_whole
+from RattleX86Execution.Proofs.Representation use Represents-with_flags
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure, Wp-setFlags
+from RattleX86Instructions.Proofs.Vectors.Masks use Wp-readLowMask, Wp-readMask
+from RattleX86Instructions.Proofs.Vectors.Registers use Wp-writeVec
+from RattleX86Instructions.Proofs.Vectors.Wide use Wp-readVec_512
+from RattleX86Words.Proofs.Bits use toNat-splice
+from RattleX86Words.Proofs.Words use toNat-allOnes, toNat-and, toNat-or, toNat-zero
+from X86.Arith.Lanes use setLanes
+from X86.Arith.Packed use IntPredicate-holds
+from X86.Arith.Shuffle use compressLanes
+from X86.Base.Bits use Bits, bit, lane, ofNat, splice, toNat
+use X86.Insn.Instr as Model
+use X86.Insn.Simd.Opmask
+from X86.Insn.Simd.SimdCompare use setZeroCarry
+use X86.Insn.Simd.SimdShuffle
+from X86.Insn.Simd.VecMemory use activeAmong, activeLanes
+from X86.Insn.Simd.VecOperand use inactiveLanes
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+from X86.Std.List use filter, range, range', zipIdxFrom
+from X86.Syntax.LaneSize use Lane-bits
+from X86.Syntax.Operand use Encoding
+use X86.Syntax.VecShape as Shape
+from native.Bool use eqb
+from native.Nat use div-eq_of_lt, mul-add, mul-le-mul_left, pow-add, zero-mod
+from std.Bool use not, true
+from std.List use map
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub overlap : (size : Size) (mask a : ℕ) (b : V.Source) → IsRight (W.overlap size mask a b)
+unfolding IntPredicate-holds
+overlap size mask a b =
+    by_test _ size mask a b (λ x y. not (eqb (bit_and x y) 0)) λ x y. rw (toNat-and x y, toNat-zero)
+
+-- A lane above all that a vector holds.
+appends : (w place : ℕ) (low : Bits 512) (it : Bits w)
+    → toNat low < 2 ^ (w * place)
+    → w * (place + 1) ≤ 512
+    → toNat (splice low (w * place) it) ≡ toNat low + 2 ^ (w * place) * toNat it
+appends w place low it small fits = omega only (
+    rw (div-eq_of_lt small, zero-mod) at
+      (toNat-splice low (w * place) it (omega only (fits, mul-add w place 1))))
+
+packs : (size : Size) (mask n count first place : ℕ) (low : Bits 512)
+    → n < 2 ^ 512
+    → first + count ≤ 64
+    → bits size * (place + count) ≤ 512
+    → toNat low < 2 ^ (bits size * place)
+    → toNat (
+        setLanes low (
+          map
+            (λ (it : ℕ × ℕ). (it.1, lane (ofNat 512 n) (bits size) it.0))
+            (zipIdxFrom (filter (bit (ofNat 64 mask)) (range' first count)) place)))
+      ≡ toNat low + 2 ^ (bits size * place) * selected size count first mask n
+unfolding setLanes selected
+packs _ _ _ zero _ _ _ _ _ _ _ = omega
+packs size mask n (suc count) first place low small few fits below =
+    let w = bits size in
+    let it = lane (ofNat 512 n) w first in
+    let room : (k : ℕ) → k ≤ place + suc count → w * k ≤ 512 =
+      λ _ is_in. omega only (mul-le-mul_left w is_in, fits) in
+    let added = appends w place low it below (room _ omega) in
+    let scale : 2 ^ (w * suc place) ≡ 2 ^ (w * place) * 2 ^ w =
+      ap (λ k. 2 ^ k) omega ∙ pow-add 2 (w * place) w in
+    let still : toNat (splice low (w * place) it) < 2 ^ (w * suc place) = omega only (added, scale,
+      below,
+      mul-le-mul_left {m = toNat it + 1} {n = 2 ^ w} (2 ^ (w * place)) (omega (toNat_lt it))) in
+    rw (bit-eq mask first omega) (
+      by_cases (has_bit mask first)
+        (λ is_set. rw is_set (
+          packs size mask n count (suc first) (suc place) _ small omega (room _ omega) still
+          ∙ rw (added, scale, at-eq size first n small) omega))
+        λ is_clear.
+          rw is_clear
+            (packs size mask n count (suc first) place low small omega (room _ omega) below))
+
+abbrev compressed : (width mask n : ℕ) → Bits 512
+compressed width mask n =
+    compressLanes width (filter (bit (ofNat 64 mask)) (range (512 / width))) (ofNat 512 0)
+      (ofNat 512 n)
+
+compressed-eq : (size : Size) (mask n : ℕ)
+    → n < 2 ^ 512
+    → toNat (compressed (Lane-bits (of_lanes size)) mask n) ≡ selected size (count_of size) 0 mask n
+unfolding compressLanes
+compressed-eq size mask n small =
+    let none : bits size * 0 ≡ 0 = omega in
+    ap (λ width. toNat (compressed width mask n)) (is_width size).in_lanes
+    ∙ packs size mask n _ 0 0 _ small (omega (is_width size).few) (whole size)
+        (rw (none, toNat-zero) omega)
+    ∙ rw (none, toNat-zero, (is_width size).count) omega
+  where
+    whole : (it : Size) → bits it * (0 + 512 / bits it) ≤ 512
+    whole size8 = omega
+    whole _ = omega
+
+pub compress : (size : Size) (to mask from : ℕ) → IsRight (W.compress size to mask from)
+unfolding Model.exec SimdShuffle.run SimdShuffle.writeCompressed Shape.VecDest-shape
+    Shape.VecForm-shape Shape.VecDest-src Shape.Shape-lanes inactiveLanes activeLanes activeAmong
+compress size to mask from is_valid =
+    let has_from : is_far from ≡ true = grind_qf only is_valid in
+    let result = compressed (Lane-bits (of_lanes size)) in
+    by_registers {theirs = λ c. set_whole c to (toNat (result (c.mask mask) (get_whole c from 64)))}
+      _
+      (λ _ _ _ _ _ h on. Wp-bind (
+        Wp-readVec_512 h on (names_vector from has_from) (
+          Wp-bind (
+            Wp-pure _ (
+              Wp-bind (Wp-bind (
+                Wp-readMask h
+                  (names_writemask mask (grind_qf only is_valid) (grind_qf only is_valid))
+                  (Wp-pure _ (
+                    Wp-writeVec h (names_vector to (grind_qf only is_valid)) Encoding.evex _ omega
+                      omega λ _ it. it)))))))))
+      λ c v f next ok.
+        let same = compressed-eq size (c.mask mask) _ (all-lt c v f next ok from has_from) in
+        rw (all-eq c v f next ok from has_from)
+          (sets_whole c v f next ok to same (rw (← same) (toNat_lt _)))
+
+pub test_masks : (a b : ℕ) → IsRight (W.test_masks a b)
+unfolding Model.exec Opmask.run setZeroCarry
+test_masks a b is_valid =
+    let has_a : is_mask a ≡ true = grind_qf only is_valid in
+    let has_b : is_mask b ≡ true = grind_qf only is_valid in
+    by_registers
+      {theirs = λ c.
+        let any = bit_or (c.mask a % 2 ^ 64) (c.mask b % 2 ^ 64) in
+        set_flags c (record undefined { cf = some (eqb any (2 ^ 64 - 1)); zf = some (eqb any 0) })}
+      _
+      (λ _ _ _ _ _ h _. Wp-bind (
+        Wp-readLowMask h (names_mask a has_a) (
+          Wp-bind (
+            Wp-readLowMask h (names_mask b has_b) (
+              Wp-setFlags _ (
+                Represents-with_flags h refl (record {
+                  cf = rw (toNat-or, toNat_ofNat, toNat_ofNat, toNat-allOnes);
+                  pf = tt;
+                  zf = rw (toNat-zero, toNat-or, toNat_ofNat, toNat_ofNat);
+                  sf = tt;
+                  of = tt;
+                })))))))
+      λ _ _ _ _ ok.
+        rw (ok.has_masks a (is_less has_a), ok.has_masks b (is_less has_b))
+          (record {
+            is_next = refl;
+            has_general = λ _. refl;
+            has_vectors = ok.has_vectors;
+            has_masks = ok.has_masks;
+            agrees = record { carry = refl; zero = refl; sign = tt; less = tt };
+            has_memory = refl;
+          })

@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each way in which a sparse file is filled further.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.sparse_file.specs.Internal.Sparse use Gathers, Place, Puts, padded, place
+from Rattle.sparse_file.specs.Lemmas.Writing use Writes-then, put_after
+from Rattle.sparse_file.specs.Writing use Writes, nothing, put
+from Rattle.std.specs.System.Fs.Clauses use OpenFile
+from native.List use
+    drop-nil, drop-replicate, length, lengths, replicate, replicate-append-replicate,
+    take_of_length-le
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+as_many : {one other : ℕ} → one ≡ other → replicate {A = ℕ} one 0 ≡ replicate other 0
+as_many = ap λ count. replicate count 0
+
+put-padded : (size : ℕ) (front bytes : List ℕ)
+    → put (length front) bytes (padded size front) ≡ padded size (front ++ bytes)
+put-padded size front bytes =
+    put_after front bytes _
+    ∙ ap (λ zeros. (front ++ bytes) ++ zeros)
+        (drop-replicate (length bytes) (size - length front) 0 ∙ as_many (omega lengths))
+
+padded-replicate : (size count : ℕ) (front : List ℕ)
+    → length front + count ≤ size
+    → padded size (front ++ replicate count 0) ≡ padded size front
+padded-replicate size count front fits =
+    append_assoc front _ _
+    ∙ ap (λ zeros. front ++ zeros) (replicate-append-replicate count _ 0 ∙ as_many (omega lengths))
+
+padded-length : (bytes : List ℕ) → padded (length bytes) bytes ≡ bytes
+unfolding replicate
+padded-length bytes =
+    let none : length bytes - length bytes ≡ 0 = omega in
+    ap (λ zeros. bytes ++ zeros) (as_many none) ∙ append-nil bytes
+
+pub Gathers-then : {one two three : Place} {first second : List ℕ}
+    → Gathers one first two
+    → Gathers two second three
+    → Gathers one (first ++ second) three
+Gathers-then early late = record {
+  ends = omega only (lengths, early.ends, late.ends);
+  fills = λ front size reaches fits.
+      let before = early.fills front size reaches (omega only (late.ends, fits)) in
+      let after = late.fills before.longer size before.reaches fits in
+      record {
+        longer = after.longer;
+        reaches = after.reaches;
+        has_all = grind only (append_assoc, before.has_all, after.has_all);
+        writes = Writes-then before.writes after.writes;
+      };
+}
+
+pub by_waiting : (file : OpenFile) (offset : ℕ) (waiting added : List ℕ)
+    → Gathers (place file offset waiting) added (place file offset (waiting ++ added))
+by_waiting _ _ _ _ = record {
+  ends = omega lengths;
+  fills = λ front _ reaches _. record {
+    longer = front;
+    reaches = reaches;
+    has_all = refl;
+    writes = nothing;
+  };
+}
+
+filling : {old new : OpenFile} {offset : ℕ} {bytes : List ℕ}
+    → Puts old offset bytes new
+    → (front : List ℕ) (size : ℕ) → length front ≡ offset
+    → Writes old (padded size front) new (padded size (front ++ bytes))
+filling {old} {new} {bytes = bytes} puts front size reaches =
+    let held = padded size front in
+    subst (Writes old held new)
+      (ap (λ it. put it bytes held) (sym reaches) ∙ put-padded size front bytes) (puts held)
+
+pub by_flushing : {old new : OpenFile} {offset : ℕ} {waiting : List ℕ}
+    → Puts old offset waiting new
+    → Gathers (place old offset waiting) [] (place new (offset + length waiting) [])
+by_flushing {waiting = waiting} puts = record {
+  ends = omega;
+  fills = λ front size reaches _. record {
+    longer = front ++ waiting;
+    reaches = omega lengths;
+    has_all = append_assoc front waiting [];
+    writes = filling puts front size reaches;
+  };
+}
+
+pub by_writing : {old new : OpenFile} {offset : ℕ} {bytes : List ℕ}
+    → Puts old offset bytes new
+    → Gathers (place old offset []) bytes (place new (offset + length bytes) [])
+by_writing {bytes = bytes} puts = record {
+  ends = omega;
+  fills = λ front size reaches _. record {
+    longer = front ++ bytes;
+    reaches = omega lengths;
+    has_all = append-nil _;
+    writes = filling puts front size reaches;
+  };
+}
+
+pub by_skipping : (file : OpenFile) (offset count : ℕ)
+    → Gathers (place file offset []) (replicate count 0) (place file (offset + count) [])
+by_skipping file _ count = record {
+  ends = omega lengths;
+  fills = λ front size reaches fits. record {
+    longer = front ++ replicate count 0;
+    reaches = omega lengths;
+    has_all = append-nil _;
+    writes =
+        subst (Writes file (padded size front) file)
+          (sym (padded-replicate size count front (omega only (reaches, fits)))) nothing;
+  };
+}
+
+last_zero : (last : ℕ) → put last [ 0 ] [] ≡ padded (last + 1) []
+unfolding replicate
+last_zero last =
+    let start = take_of_length-le (replicate (last - 0) 0) {i = last} (omega lengths) in
+    (λ i. start i ++ (0 ∷ drop-nil (last + 1) i))
+    ∙ replicate-append-replicate (last - 0) 1 0
+    ∙ as_many omega
+
+pub is_sized : {old new : OpenFile} {last : ℕ}
+    → Puts old last [ 0 ] new
+    → Writes old [] new (padded (last + 1) [])
+is_sized {old} {new} {last} puts = subst (Writes old [] new) (last_zero last) (puts [])
+
+pub is_filled : {first sized last : OpenFile} {bytes : List ℕ} {offset : ℕ}
+    → Writes first [] sized (padded (length bytes) [])
+    → Gathers (place sized 0 []) bytes (place last offset [])
+    → Writes first [] last bytes
+is_filled {first} {last = last} {bytes} sizing gathers =
+    let it = gathers.fills [] (length bytes) refl (omega only gathers.ends) in
+    let all : it.longer ≡ bytes = sym (append-nil it.longer) ∙ it.has_all in
+    subst (Writes first [] last) (ap (padded (length bytes)) all ∙ padded-length bytes)
+      (Writes-then sizing it.writes)

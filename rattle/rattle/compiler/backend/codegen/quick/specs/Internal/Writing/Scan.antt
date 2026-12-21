@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds while registers and slots are given out.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Placed use AreAscending
+from Rattle.flat.specs.Swept use
+    AreDescending, PartnersExist, SharesExist, count, life_at, may_cross, no_life, start_of, swept
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    allocate-Allocator as Allocator, allocate-Holder as Holder, allocate-slots-Tenant as Tenant,
+    builder-Builder as Builder
+from Rattle.flat_ir.specs.Program use gives_value, kind_at, op_at
+from Rattle.flat_machine.specs.Allocated use is_kept, may_hold
+from Rattle.flat_machine.specs.Live use may_jump
+from RattleLemmas.Bits use bit_value
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub Has : (set member : ℕ) → Type 0
+Has set member = bit_value set member ≡ 1
+
+abbrev pub registers : Sweeper → (life : ℕ) → ℕ
+registers s life = (get_or s.lives life no_life).register
+
+abbrev pub slots : Sweeper → (life : ℕ) → ℕ
+slots s life = (get_or s.lives life no_life).slot
+
+abbrev pub positions : List (ℕ × ℕ) → List ℕ
+positions = map λ (it : ℕ × ℕ). it.0
+
+-- The calls that need a frame: after the others, no run goes on.
+abbrev pub crossed : Builder → List (ℕ × ℕ) → List (ℕ × ℕ)
+crossed _ [] = []
+crossed b (first ∷ rest) =
+    cond (may_jump (program_of b) first.0) (crossed b rest) (first ∷ crossed b rest)
+
+abbrev pub tenant_at : List Tenant → (word : ℕ) → Tenant
+tenant_at tenants word =
+    get_or tenants word (record { life = 0xffffffff; end = 0xffffffff; is_float = false })
+
+abbrev pub IsVacated : List Tenant → (word : ℕ) (is_float : Bool) (end call : ℕ) → Type 0
+IsVacated tenants word is_float end call =
+    (word < length tenants)
+    × ((tenant_at tenants word).end < call)
+    × ((tenant_at tenants word).is_float ≡ is_float)
+    × ((tenant_at tenants word).end ≤ end)
+
+abbrev pub holder_of : Allocator → (register : ℕ) → Holder
+holder_of a register = get_or a.holders register (record { life = 0; start = 0; end = 0 })
+
+-- Only registers and slots have changed.
+pub record Keeps (old new : Sweeper) : Type 0 where
+  pub rest : new ≡ record old { lives = new.lives }
+  pub count : length new.lives ≡ length old.lives
+  pub ends : (life : ℕ) → (get_or new.lives life no_life).end ≡ (get_or old.lives life no_life).end
+  pub shares :
+      (life : ℕ) → (get_or new.lives life no_life).shared ≡ (get_or old.lives life no_life).shared
+  pub partners :
+      (life : ℕ) → (get_or new.lives life no_life).partner ≡ (get_or old.lives life no_life).partner
+
+-- Some lives that have a word's register have lost their slots.
+pub record Frees (old new : Sweeper) : Type 0 where
+  pub keeps : Keeps old new
+  pub same_registers : registers old ≡ registers new
+  pub each : (life : ℕ)
+      → (slots new life ≡ slots old life)
+        ⊎ ((slots new life ≡ 0xffffffff) × (registers old life < 16))
+
+-- The slots of the first `count` reloaded lives.
+abbrev pub AreSources : Sweeper → (reloaded : List (ℕ × ℕ)) (sources : List ℕ) → ℕ → Type 0
+AreSources s reloaded sources count =
+    (length sources ≡ count)
+    × ((index : ℕ) (entry : ℕ × ℕ)
+        → index < count
+        → get_elem? reloaded index ≡ some entry
+        → get_or sources index 0xffffffff ≡ slots s entry.0)
+
+abbrev pub Changes : (old new : ℕ → ℕ) (index value : ℕ) → Type 0
+Changes old new index value =
+    (new index ≡ value) × ((other : ℕ) → ¬ (other ≡ index) → new other ≡ old other)
+
+-- What the scan reads and never changes.
+pub record Plan : Type 0 where
+  pub start : (life : ℕ) → ℕ
+  pub end : (life : ℕ) → ℕ
+  pub is_float : (life : ℕ) → Bool
+  pub needs_home : (life : ℕ) → Bool
+  pub may_cross : (life : ℕ) → Bool
+  pub hint : (life : ℕ) → ℕ
+  pub calls : List ℕ
+  pub divisions : List ℕ
+  pub stack_slots : ℕ
+
+abbrev pub plan_of : Builder → Sweeper → Plan
+plan_of b s = record {
+  start = start_of b s;
+  end = λ life. (life_at b s life).end;
+  is_float = λ life.
+      cond (ltb life (count b s)) (eqb (op_at (swept b s) life).class 16)
+        ((swept b s).is_float (life - count b s));
+  needs_home = λ life.
+      cond (ltb life (count b s))
+        (gives_value (kind_at (swept b s) life)
+          && ltb life (life_at b s life).end
+          && eqb (life_at b s life).shared 0)
+        (ltb (start_of b s life) (count b s));
+  may_cross = may_cross s;
+  hint = registers s;
+  calls = positions (crossed b s.calls);
+  divisions = s.divisions;
+  stack_slots = s.stack_slots;
+}
+
+pub record Follows (plan : Plan) (s : Sweeper) : Type 0 where
+  pub ends : (life : ℕ) → (get_or s.lives life no_life).end ≡ plan.end life
+  pub crosses : (life : ℕ) → may_cross s life ≡ plan.may_cross life
+  pub divisions : s.divisions ≡ plan.divisions
+  pub descend : AreDescending plan.calls × AreDescending plan.divisions
+
+-- All but the first `left` positions of the list are behind us.
+abbrev pub AreGone : List ℕ → (left now : ℕ) → Type 0
+AreGone positions left now =
+    (index : ℕ) → left ≤ index → index < length positions → get_or positions index 0 ≤ now
+
+-- No position of the list lies strictly between the two.
+abbrev pub NoneBetween : List ℕ → (from to : ℕ) → Type 0
+NoneBetween positions from to =
+    (position : ℕ) → IsIn position positions → from < position → to ≤ position
+
+abbrev pub Passes : List ℕ → (left new_left now next : ℕ) → Type 0
+Passes positions left new_left now next =
+    AreDescending positions
+    → AreGone positions left now
+    → AreGone positions new_left now × NoneBetween positions now next
+
+mod _ (plan : Plan) where
+  abbrev pub IsBefore : (first second : ℕ) → Type 0
+  IsBefore first second =
+      (plan.start first ≤ plan.start second) × (plan.end first ≤ plan.start second)
+
+  -- The life can stay in the register from its start to its end.
+  pub record Suits (reloaded : List (ℕ × ℕ)) (life register : ℕ) : Type 0 where
+    pub kind : may_hold (plan.is_float life) register ≡ true
+    pub divisions : register ≡ 2 → NoneBetween plan.divisions (plan.start life) (plan.end life)
+    pub calls :
+        (is_kept register ≡ true)
+        ⊎ IsIn {A = ℕ × ℕ} (life, plan.start life) reloaded
+        ⊎ NoneBetween plan.calls (plan.start life) (plan.end life)
+        ⊎ (plan.may_cross life ≡ false)
+
+  -- A call lies between the two.
+  abbrev pub IsLongBefore : (first second : ℕ) → Type 0
+  IsLongBefore first second =
+      (call : ℕ) × IsIn call plan.calls × (plan.end first < call) × (call ≤ plan.start second)
+
+  -- It may take the slot of lives that ended before the call.
+  pub record MovesIn (life : ℕ) (is_float : Bool) (end call : ℕ) : Type 0 where
+    pub is_needed : plan.needs_home life ≡ true
+    pub kind : plan.is_float life ≡ is_float
+    pub ends : plan.end life ≡ end
+    pub is_after : (call ≡ 0) ⊎ (IsIn call plan.calls × (call ≤ plan.start life))
+
+  pub record AreTenants (slot : ℕ → ℕ) (size : ℕ) (tenants : List Tenant) : Type 0 where
+    pub count : 8 * length tenants ≡ size
+    pub are_there : (word : ℕ)
+        → let it = tenant_at tenants word in
+          (it.end ≡ 0xffffffff)
+          ⊎ ((slot it.life ≡ 8 * word) × (plan.is_float it.life ≡ it.is_float))
+    pub are_last : (life : ℕ)
+        → ¬ (slot life ≡ 0xffffffff)
+        → plan.end life ≤ (tenant_at tenants (slot life / 8)).end
+
+  pub record AreSlots (slot : ℕ → ℕ) (size : ℕ) (tenants : List Tenant) : Type 0 where
+    pub has_tenants : AreTenants slot size tenants
+    pub size_fits : (8 * plan.stack_slots ≤ size) × (size % 8 ≡ 0)
+    pub inside : (life : ℕ)
+        → ¬ (slot life ≡ 0xffffffff)
+        → (8 * plan.stack_slots ≤ slot life) × (slot life + 8 ≤ size) × (slot life % 8 ≡ 0)
+    pub differ : (life other : ℕ)
+        → ¬ (slot life ≡ 0xffffffff)
+        → slot life ≡ slot other
+        → (life ≡ other) ⊎ IsLongBefore life other ⊎ IsLongBefore other life
+    pub are_needed : (life : ℕ) → plan.needs_home life ≡ false → slot life ≡ 0xffffffff
+    pub are_wide : (life : ℕ)
+        → ¬ (slot life ≡ 0xffffffff)
+        → plan.is_float life ≡ true
+        → (slot life + 16 ≤ size) × ((other : ℕ) → ¬ (slot other ≡ slot life + 8))
+
+  pub record IsReload (now : ℕ) (slot : ℕ → ℕ) (it : ℕ × ℕ) : Type 0 where
+    pub is_needed : plan.needs_home it.0 ≡ true
+    pub starts : it.1 ≡ plan.start it.0
+    pub has_started : it.1 ≤ now
+    pub has_slot : ¬ (slot it.0 ≡ 0xffffffff)
+
+  mod _ (placed : List ℕ) (now : ℕ) (register : ℕ → ℕ) where
+    -- Every life that was given the register has ended.
+    abbrev pub IsVacant : (it : ℕ) → Type 0
+    IsVacant it = (life : ℕ) → IsIn life placed → register life ≡ it → plan.end life ≤ now
+
+    pub record Scan (slot : ℕ → ℕ) (a : Allocator) : Type 0 where
+      pub have_started : (life : ℕ) → IsIn life placed → plan.start life ≤ now
+      pub have_homes :
+          (life : ℕ) → IsIn life placed → register life ≡ 255 → ¬ (slot life ≡ 0xffffffff)
+      pub suit : (life : ℕ)
+          → IsIn life placed
+          → ¬ (register life ≡ 255)
+          → Suits a.reloaded life (register life) × Has a.used (register life)
+      pub are_apart : (first second : ℕ)
+          → IsIn first placed
+          → IsIn second placed
+          → ¬ (register first ≡ 255)
+          → register first ≡ register second
+          → (first ≡ second) ⊎ IsBefore first second ⊎ IsBefore second first
+      pub are_held : (life : ℕ)
+          → IsIn life placed
+          → ¬ (register life ≡ 255)
+          → plan.end life ≤ now
+            ⊎ (Has a.busy (register life) × ((holder_of a (register life)).life ≡ life))
+      pub holders : (it : ℕ)
+          → Has a.busy it
+          → let holder = holder_of a it in
+            (plan.needs_home holder.life ≡ true) × (holder.end ≡ plan.end holder.life)
+      pub holders_suit :
+          (it : ℕ) → Has a.busy it → may_hold (plan.is_float (holder_of a it).life) it ≡ true
+      pub hints_stay : (life : ℕ) → plan.needs_home life ≡ false → register life ≡ plan.hint life
+      pub are_slots : AreSlots slot a.frame_size a.tenants
+      pub reloads_ascend : AreAscending a.reloaded
+      pub are_reloads : (it : ℕ × ℕ) → IsIn it a.reloaded → IsReload now slot it
+      pub calls_gone : (positions a.calls ≡ plan.calls) × AreGone plan.calls a.calls_left now
+      pub divisions_gone : AreGone plan.divisions a.divisions_left now
+
+  abbrev pub Scans : (placed : List ℕ) (now : ℕ) → Sweeper → Allocator → Type 0
+  Scans placed now s a = Scan placed now (registers s) (slots s) a
+
+  -- It is this life's turn.
+  pub record IsDue (life position : ℕ) (is_float : Bool) : Type 0 where
+    pub is_needed : plan.needs_home life ≡ true
+    pub starts : plan.start life ≡ position
+    pub kind : plan.is_float life ≡ is_float
+
+abbrev pub housed : Allocator → (size : ℕ) → List Tenant → (next : ℕ) → Allocator
+housed a size tenants next = record a { frame_size = size; tenants = tenants; next_tenant = next }
+
+-- Only the frame has changed, and it has grown by no more than this.
+abbrev pub Grows : (old new : Allocator) (most : ℕ) → Type 0
+Grows old new most =
+    (new ≡ housed old new.frame_size new.tenants new.next_tenant)
+    × (new.frame_size ≤ old.frame_size + most)
+
+abbrev pub with_slot : List Tenant → Tenant → List Tenant
+with_slot tenants it =
+    cond it.is_float ((tenants ++ [ it ]) ++ [ tenant_at [] 0 ]) (tenants ++ [ it ])
+
+abbrev pub AddsSlot : (old new : Allocator) → Tenant → Type 0
+AddsSlot old new it =
+    new ≡ housed old (old.frame_size + cond it.is_float 16 8) (with_slot old.tenants it)
+      new.next_tenant
+
+-- The scan's own tables have changed, and the frame has grown by no more than this.
+pub record Leaves (old new : Allocator) (most : ℕ) : Type 0 where
+  pub waiting : new.waiting ≡ old.waiting
+  pub offsets : new.offsets ≡ old.offsets
+  pub size : new.frame_size ≤ old.frame_size + most
+
+pub record Expires (old new : Allocator) (now : ℕ) : Type 0 where
+  pub rest : new ≡ record old { busy = new.busy }
+  pub were_busy : (it : ℕ) → Has new.busy it → Has old.busy it
+  pub have_ended : (it : ℕ) → Has old.busy it → Has new.busy it ⊎ ((holder_of old it).end ≤ now)
+
+abbrev pub HasRoom : Allocator → (more : ℕ) → Type 0
+HasRoom a more = a.frame_size + more < 2 ^ 32 - 1
+
+-- The lives that have these registers are in the table.
+abbrev pub AreHeld : Allocator → Sweeper → (registers : ℕ) → Type 0
+AreHeld a s registers = (it : ℕ) → Has registers it → (holder_of a it).life < length s.lives
+
+-- What the scan looks up is in its table.
+abbrev pub IsWithin : Allocator → Sweeper → Type 0
+IsWithin a s =
+    (a.calls_left ≤ length a.calls) × (a.divisions_left ≤ length s.divisions) × AreHeld a s a.busy
+
+abbrev pub AreLinked : Sweeper → Type 0
+AreLinked s = SharesExist s × PartnersExist s

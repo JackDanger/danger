@@ -1,0 +1,426 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The checks of a plan give what `Rewritten` asks.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.types use Label
+use Rattle.o3_emission.specs.Rewritten as Spec
+from Rattle.o3_emission.specs.Rewritten use comes_back, register, unchecked_size
+from Rattle.o3_emission.specs.Stances use framed
+from Rattle.o3_emit.specs.Based use AreBases, PassesHere, Reaches, Stays
+from Rattle.o3_emit.specs.Planned use
+    FitsHere, Follows, IsPlanned, IsSound, Loads, MayCall, MayOperate, MayPop, MayPush, MaySwitch,
+    NeverReturnsTo, StacksWell, closes_at, is_clearing, is_closing, is_exit, known_at, label_at,
+    mark_at, need_of, stance_of
+from Rattle.o3_emit.specs.Shifted use shift_of
+from Rattle.o3_emit.types use
+    base-Bases as Bases, plan-Frame as Frame, plan-Mark as Mark, plan-Plan as Plan,
+    plan-Stance as Stance
+from Rattle.o3_graph.specs.Meaning use callee_of, names_of
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Names use Action, is_jump, is_trap, may_overflow, to_symbol
+from Rattle.x64.types use AluOp, Coding, Imm, Inst, Op-Type as Op, Rm
+from Rattle.x64_asm.types use Item
+from native.List use get_elem?
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+only_jumps_stop : (action : Action)
+    → is_jump action ≡ false
+    → (is_trap action ≡ false) × (may_overflow action ≡ false)
+only_jumps_stop (to_symbol _) never = absurd (false≢true (sym never))
+only_jumps_stop _ stays = (refl, grind_qf only stays)
+
+mod _ (graph : Graph) (items : List Item) (size : ℕ) (plan : Plan) (bases : Bases)
+    (is_late : Bool) where
+  abbrev Fits : ℕ → Item → Type 0
+  Fits =
+      Spec.Fits (names_of graph) items size is_late (shift_of (size - 8)) bases.base
+        (known_at plan bases)
+
+  abbrev Flows : (from to : ℕ) → Type 0
+  Flows =
+      Spec.Flows (names_of graph) items size is_late (shift_of (size - 8)) bases.base
+        (known_at plan bases)
+
+  flows_by : (from to : ℕ)
+      → Follows (mark_at plan from) (mark_at plan to)
+      → Stays graph items bases from to
+      → Flows from to
+  flows_by _ _ follows stays = (follows.0, follows.1, stays)
+
+  abbrev Switches : (from to : Stance) → Type 0
+  Switches from to =
+      Spec.MaySwitch (names_of graph) items size is_late (shift_of (size - 8)) bases.base
+        (known_at plan bases) (stance_of from) (stance_of to)
+
+  switches : (from to : Stance) → MaySwitch size from to → Switches from to
+  switches Stance.Framed Stance.Bare may = may
+  switches Stance.Bare Stance.Framed may = may
+  switches Stance.Framed _ may = may
+  switches Stance.Bare _ may = may
+  switches Stance.Either _ may = may
+  switches (Stance.Stacking _ _) _ may = may
+
+  can_call : (i callee : ℕ)
+      → MayCall size
+          (need_of (callee_of graph callee).action)
+          (mark_at plan i)
+          (mark_at plan (suc i))
+      → (is_trap (callee_of graph callee).action ≡ false → Stays graph items bases i (suc i))
+      → Spec.CanCall
+          (names_of graph)
+          items size is_late
+          (shift_of (size - 8))
+          bases.base
+          (known_at plan bases)
+          i callee
+  can_call i callee may based =
+      let action = (callee_of graph callee).action in
+      let by_kind : (overflows : Bool)
+          → may_overflow action ≡ overflows
+          → is_jump action ≡ true
+          → is_trap action ≡ false
+          → ((known_at plan bases i).stance ≡ framed)
+            × (((known_at plan bases i).is_checked ≡ true) ⊎ (may_overflow action ≡ true))
+            × Switches (mark_at plan i).stance (mark_at plan (suc i)).stance
+            × Stays graph items bases i (suc i) =
+        elim [
+          | true ↦ λ overflows _ returns.
+              let (is_framed, moves) = rw (returns, overflows) at may in
+              (ap stance_of is_framed, inr overflows, switches _ _ moves, based returns)
+          | false ↦ λ fits jumps returns.
+              let (is_framed, checked, moves) = rw (returns, fits, jumps) at may in
+              (ap stance_of is_framed, inl checked, switches _ _ moves, based returns)
+        ] in
+      (λ stays.
+          let (returns, fits) = only_jumps_stop action stays in
+          flows_by i (suc i) (rw (returns, fits, stays) at may) (based returns),
+        λ back. by_kind _ refl (grind_qf only back) (grind_qf only back))
+
+  exits : (i : ℕ) (found : Option Item)
+      → get_elem? items i ≡ found
+      → is_exit found ≡ true
+      → Spec.Exits
+          (names_of graph)
+          items size is_late
+          (shift_of (size - 8))
+          bases.base
+          (known_at plan bases)
+          i
+  exits _ (some (Item.Inst Inst.Ret)) found _ = inl found
+  exits _ (some (Item.Tail callee)) found _ = inr (callee, found)
+  exits _ (some (Item.Inst _)) _ never = absurd (false≢true never)
+  exits _ (some _) _ never = absurd (false≢true never)
+  exits _ _ _ never = absurd (false≢true never)
+
+  closes : (i : ℕ) (found : Option Item)
+      → get_elem? items i ≡ found
+      → is_closing found ≡ true
+      → Spec.IsClosing
+          (names_of graph)
+          items size is_late
+          (shift_of (size - 8))
+          bases.base
+          (known_at plan bases)
+          i
+  closes _ (some (Item.Inst (Inst.Op coding it))) found raises = (coding, it, found, raises)
+  closes _ (some (Item.Inst _)) _ never = absurd (false≢true never)
+  closes _ (some _) _ never = absurd (false≢true never)
+  closes _ _ _ never = absurd (false≢true never)
+
+  is_cleared :
+      (found : Option Item) → is_clearing found ≡ true → found ≡ some (Item.Inst Inst.Vzeroupper)
+  is_cleared (some (Item.Inst Inst.Vzeroupper)) _ = refl
+  is_cleared (some (Item.Inst _)) never = absurd (false≢true never)
+  is_cleared (some _) never = absurd (false≢true never)
+  is_cleared _ never = absurd (false≢true never)
+
+  can_pop : (i distance : ℕ) (it : Op)
+      → Loads it distance
+      → MayPop size distance (mark_at plan i) (mark_at plan (suc i)) (closes_at items (suc i))
+      → Stays graph items bases i (suc i)
+      → Spec.Pops
+          (names_of graph)
+          items size is_late
+          (shift_of (size - 8))
+          bases.base
+          (known_at plan bases)
+          i distance it
+  can_pop i _ _ (to, is_load, other) (rises, checked) stays = record {
+    to = to;
+    is_load = is_load;
+    spares_rsp = other;
+    rises = elim rises [
+      | inl goes_on ↦ inl (ap stance_of goes_on)
+      | inr (is_last, at_top, unmakes) ↦ inr (ap stance_of is_last, omega only at_top,
+          elim unmakes [
+            | inl now ↦ inl (closes (suc i) _ refl now)
+            | inr (clears, later) ↦
+                let next : suc i + 1 ≡ suc (suc i) = omega in
+                inr (is_cleared _ clears, closes (suc (suc i)) _ refl (rw next at later))
+          ])
+    ];
+    stays_checked = checked;
+    stays_based = stays;
+  }
+
+  can_push : (i height : ℕ) (it : Op)
+      → MayPush it height (mark_at plan i) (mark_at plan (suc i))
+      → Stays graph items bases i (suc i)
+      → Spec.Pushes
+          (names_of graph)
+          items size is_late
+          (shift_of (size - 8))
+          bases.base
+          (known_at plan bases)
+          i height it
+  can_push _ _ _ (distance, (from, is_store, other), is_next, sinks, checked) stays = record {
+    from = from;
+    distance = distance;
+    is_store = is_store;
+    is_next = is_next;
+    spares_rsp = other;
+    sinks = elim sinks [
+      | inl goes_on ↦ inl (ap stance_of goes_on)
+      | inr is_last ↦ inr (ap stance_of is_last)
+    ];
+    stays_checked = checked;
+    stays_based = stays;
+  }
+
+  can_operate : (i : ℕ) (it : Op) (here : Stance)
+      → MayOperate size it here
+          (mark_at plan i)
+          (mark_at plan (suc i))
+          (is_exit (get_elem? items (suc i)))
+          (closes_at items (suc i))
+      → Stays graph items bases i (suc i)
+      → Spec.CanOperate
+          (names_of graph)
+          items size is_late
+          (shift_of (size - 8))
+          bases.base
+          (known_at plan bases)
+          i
+          (stance_of here)
+          it
+  can_operate i it Stance.Framed may stays = elim may [
+    | inl follows ↦ inl (flows_by i (suc i) follows stays)
+    | inr (distance, loads, pops) ↦ inr (inr (distance, can_pop i distance it loads pops stays))
+  ]
+  can_operate i it Stance.Bare (closing, shifts) stays =
+      (λ raises.
+          let (is_whole, checked, leaves) = closing raises in
+          (is_whole, checked, exits (suc i) _ refl leaves),
+        λ keeps. elim (shifts keeps) [
+          | inl (shifted, follows) ↦ inl (shifted, flows_by i (suc i) follows stays)
+          | inr pushes ↦ inr (can_push i _ it pushes stays)
+        ])
+  can_operate i _ Stance.Either may stays = (may.0, flows_by i (suc i) may.1 stays)
+  can_operate i it (Stance.Stacking true height) (loads, pops) stays =
+      can_pop i height it loads pops stays
+  can_operate i it (Stance.Stacking false height) pushes stays = can_push i height it pushes stays
+
+  mod _ (based : AreBases graph items bases) where
+    arrives : (from at : ℕ) (to : Label)
+        → get_elem? items at ≡ some (Item.Here to)
+        → Reaches graph items bases from to.id
+        → Stays graph items bases from at
+    arrives _ at _ found was wanted = inl (was ((based.passes at _ found).0 ∙ wanted))
+
+    leaves_table : (at there : ℕ) (table to : Label)
+        → get_elem? items at ≡ some (Item.Here table)
+        → get_elem? items there ≡ some (Item.Here to)
+        → PassesHere graph items bases 0 (Item.Entry table to)
+        → Stays graph items bases at there
+    leaves_table at there _ to found other was =
+        arrives at there to other λ wanted. sym (based.passes at _ found).0 ∙ was wanted
+
+    -- Each label's item has the marks that the plan's table has.
+    mod _
+        (are_marked : (at : ℕ) (label : Label)
+          → get_elem? items at ≡ some (Item.Here label)
+          → ((label_at plan label.id).here ≡ mark_at plan at)
+            × ((label_at plan label.id).next ≡ mark_at plan (suc at))) where
+      reaches : (from : ℕ) (to : Label)
+          → Follows (mark_at plan from) (label_at plan to.id).here
+          → Reaches graph items bases from to.id
+          → (at : ℕ) → get_elem? items at ≡ some (Item.Here to)
+          → Flows from at
+      reaches from to follows was at found =
+          flows_by from at (subst (Follows (mark_at plan from)) (are_marked at to found).0 follows)
+            (arrives from at to found was)
+
+      fits : (i : ℕ) (it : Item)
+          → FitsHere graph items plan size i it
+          → PassesHere graph items bases i it
+          → Fits i it
+      fits _ (Item.Here _) (_, _, moves, checked) passes = (switches _ _ moves, checked, passes.1)
+      fits i (Item.Jmp to) follows passes = reaches i to follows passes
+      fits i (Item.Jcc _ to) (follows, onward) passes =
+          (reaches i to follows passes.0, flows_by i (suc i) onward passes.1)
+      fits i (Item.AddrOf _ table) (follows, onward) passes =
+          (reaches i table follows passes.0, flows_by i (suc i) onward passes.1)
+      fits _ (Item.Entry table to) (onward, follows) passes = λ at found.
+          let (here, next) = are_marked at table found in
+          (flows_by at (suc at) (rw (← here, ← next) onward) (based.passes at _ found).1,
+            λ there other.
+              flows_by at there (rw (← here, ← (are_marked there to other).0) follows)
+                (leaves_table at there table to found other passes))
+      fits i (Item.Call it) may passes = can_call i it.id may passes
+      fits i (Item.CallVia it) may passes = can_call i it.id may passes
+      fits _ (Item.Tail _) _ _ = tt
+      fits i (Item.Address _ _) onward passes = flows_by i (suc i) onward passes.0
+      fits i (Item.Inst (Inst.Op _ it)) may passes = can_operate i it _ may passes.0
+      fits _ (Item.Inst Inst.Ret) _ _ = tt
+      fits _ (Item.Inst (Inst.JmpTo _)) _ _ = tt
+      fits _ (Item.Inst Inst.Ud2) _ _ = tt
+      fits _ (Item.Inst (Inst.Push _)) never _ = never
+      fits _ (Item.Inst (Inst.Pop _)) never _ = never
+      fits i (Item.Inst _) onward passes = flows_by i (suc i) onward passes
+
+mod _ (graph : Graph) (items : List Item) (frame : Frame) (plan : Plan) where
+  mod _ (sound : IsSound items frame) (is_framed : (mark_at plan 0).stance ≡ Stance.Framed)
+      (first : (mark_at plan 0).is_checked ≡ plan.is_checked)
+      (second : (mark_at plan 1).is_checked ≡ true → plan.is_checked ≡ true)
+      (is_level : (is_popping : Bool) (height : ℕ)
+        → ¬ ((mark_at plan 1).stance ≡ Stance.Stacking is_popping height))
+      (stacks : (i : ℕ) → StacksWell frame.size (mark_at plan i).stance (get_elem? items i))
+      (each : (i : ℕ) (it : Item)
+        → 0 < i
+        → get_elem? items i ≡ some it
+        → FitsHere graph items plan frame.size i it) where
+    are_marked : (at : ℕ) (label : Label)
+        → get_elem? items at ≡ some (Item.Here label)
+        → ((label_at plan label.id).here ≡ mark_at plan at)
+          × ((label_at plan label.id).next ≡ mark_at plan (suc at))
+    are_marked zero _ found = absurd (cc only (found, sound.takes.1))
+    are_marked (suc at) _ found = let it = each (suc at) _ omega found in (it.0, it.1)
+
+    opens : (bases : Bases) (is_late : Bool)
+        → ((mark_at plan 1).stance ≡ Stance.Bare → is_late ≡ false)
+        → Stays graph items bases 0 1
+        → (next : Stance) → (mark_at plan 1).stance ≡ next
+        → Fits graph items frame.size plan bases is_late 0 (
+            Item.Inst (
+              Inst.Op Coding.Plain
+                (Op.AluImm AluOp.Sub (Rm.Reg (register 4)) (Imm.I64 sound.takes.0))))
+    opens _ _ early stays Stance.Bare is_next =
+        rw is_framed (inr (inl (refl, ap stance_of is_next, early is_next, stays)))
+    opens _ _ _ _ (Stance.Stacking _ _) is_next = absurd (is_level _ _ is_next)
+    opens _ _ _ stays _ is_next =
+        rw is_framed (inl (rw (is_framed, is_next) refl, λ checked. first ∙ second checked, stays))
+
+    pub is_planned : IsPlanned graph items frame plan
+    is_planned = record {
+      may_skip = λ _. sound.is_small;
+      fits = λ bases is_late based early. elim [
+        | zero ↦ λ _ found.
+            rw (some-injective _ _ (sym found ∙ sound.takes.1))
+              (opens bases is_late early (based.passes 0 _ sound.takes.1).0 _ refl)
+        | suc i ↦ λ it found.
+            fits graph items frame.size plan bases is_late based are_marked (suc i) it
+              (each (suc i) it omega found) (based.passes (suc i) it found)
+      ];
+      may_be_bare = elim [
+        | zero ↦ λ never. absurd (false≢true (rw is_framed at never))
+        | suc _ ↦ λ _. (omega, sound)
+      ];
+      stacks = stacks;
+      is_tested = elim [
+        | zero ↦ λ checked. inl (sym first ∙ checked)
+        | suc zero ↦ λ checked. inl (second checked)
+        | suc (suc _) ↦ λ _. inr (omega, sound.takes)
+      ];
+    }
+
+  mod _ (has_no_marks : plan.marks ≡ []) where
+    is_even :
+        (i : ℕ) → mark_at plan i ≡ record { stance = Stance.Framed; is_checked = plan.is_checked }
+    is_even _ = rw has_no_marks refl
+
+    follows : (i j : ℕ) → Follows (mark_at plan i) (mark_at plan j)
+    follows i j = rw (is_even i, is_even j) (refl, λ checked. checked)
+
+    mod _ (bases : Bases) (is_late : Bool) (based : AreBases graph items bases) where
+      abbrev flowing : (i j : ℕ)
+          → Stays graph items bases i j
+          → Flows graph items frame.size plan bases is_late i j
+      flowing i j = flows_by graph items frame.size plan bases is_late i j (follows i j)
+
+      abbrev jumping : (i : ℕ) (to : Label)
+          → Reaches graph items bases i to.id
+          → (at : ℕ) → get_elem? items at ≡ some (Item.Here to)
+          → Flows graph items frame.size plan bases is_late i at
+      jumping i to was at found =
+          flowing i at (arrives graph items frame.size plan bases is_late based i at to found was)
+
+      calls : (i callee : ℕ)
+          → (plan.is_checked ≡ false → comes_back (callee_of graph callee).action ≡ false)
+          → (is_trap (callee_of graph callee).action ≡ false → Stays graph items bases i (suc i))
+          → Spec.CanCall
+              (names_of graph)
+              items frame.size is_late
+              (shift_of (frame.size - 8))
+              bases.base
+              (known_at plan bases)
+              i callee
+      calls i _ never_back stays =
+          (λ in_line. flowing i (suc i) (stays (only_jumps_stop _ in_line).0),
+            λ back.
+              rw (is_even i, is_even (suc i))
+                (refl, inl (grind_qf only (back, never_back)), refl, stays (grind_qf only back)))
+
+      fits_evenly : (i : ℕ) (it : Item)
+          → (plan.is_checked ≡ false → NeverReturnsTo graph it) × Spec.SparesReserved it
+          → PassesHere graph items bases i it
+          → Fits graph items frame.size plan bases is_late i it
+      fits_evenly i (Item.Here _) _ passes =
+          rw (is_even i, is_even (suc i)) (refl, λ checked. checked, passes.1)
+      fits_evenly i (Item.Jmp to) _ passes = jumping i to passes
+      fits_evenly i (Item.Jcc _ to) _ passes = (jumping i to passes.0, flowing i (suc i) passes.1)
+      fits_evenly i (Item.AddrOf _ to) _ passes =
+          (jumping i to passes.0, flowing i (suc i) passes.1)
+      fits_evenly _ (Item.Entry table to) _ passes = λ at found.
+          (flowing at (suc at) (based.passes at _ found).1,
+            λ there other. flowing at there (
+              leaves_table graph items frame.size plan bases is_late based at there table to found
+                other passes))
+      fits_evenly i (Item.Call it) never_back passes = calls i it.id never_back.0 passes
+      fits_evenly i (Item.CallVia it) never_back passes = calls i it.id never_back.0 passes
+      fits_evenly _ (Item.Tail _) _ _ = tt
+      fits_evenly i (Item.Address _ _) _ passes = flowing i (suc i) passes.0
+      fits_evenly i (Item.Inst (Inst.Op _ it)) _ passes =
+          can_operate graph items frame.size plan bases is_late i it _
+            (subst⁻¹
+              (λ here.
+                MayOperate frame.size it here (mark_at plan i) (mark_at plan (suc i))
+                  (is_exit (get_elem? items (suc i))) (closes_at items (suc i)))
+              (ap (λ (mark : Mark). mark.stance) (is_even i)) (inl (follows i (suc i))))
+            passes.0
+      fits_evenly _ (Item.Inst Inst.Ret) _ _ = tt
+      fits_evenly _ (Item.Inst (Inst.JmpTo _)) _ _ = tt
+      fits_evenly _ (Item.Inst Inst.Ud2) _ _ = tt
+      fits_evenly _ (Item.Inst (Inst.Push _)) (_, never) _ = never
+      fits_evenly _ (Item.Inst (Inst.Pop _)) (_, never) _ = never
+      fits_evenly i (Item.Inst _) _ passes = flowing i (suc i) passes
+
+    pub prompt_is_planned :
+        (plan.is_checked ≡ false → frame.size ≤ unchecked_size)
+        → ((i : ℕ) (it : Item)
+            → get_elem? items i ≡ some it
+            → (plan.is_checked ≡ false → NeverReturnsTo graph it) × Spec.SparesReserved it)
+        → IsPlanned graph items frame plan
+    prompt_is_planned may_skip never_back = record {
+      may_skip = may_skip;
+      fits = λ bases is_late based _ i it found.
+          fits_evenly bases is_late based i it (never_back i it found) (based.passes i it found);
+      may_be_bare = λ i never. absurd (false≢true (rw (is_even i) at never));
+      stacks = λ i. rw (is_even i) tt;
+      is_tested = λ i checked. inl (rw (is_even i) at checked);
+    }

@@ -1,0 +1,522 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writing types into the table of a new item or body.
+
+pub(crate) mod dyn_calls;
+mod inferred;
+pub(crate) mod openings;
+mod witnesses;
+
+ghost { from Rattle.elaborate.specs.Internal.Typing use InTable };
+
+use crate::context::answers::Answers;
+use crate::writer::openings::Opened;
+use base::checked::to_u32;
+use base::{SmallVec, Span};
+use limits::TUPLE_WIDTH;
+use types::{Generics, Head, Interner, Item, Level, Lifetime, Scalar, Table, Ty};
+use walk::{Postorder, Step as Visit};
+use witnesses::holds_witness_by_parts;
+pub(crate) use witnesses::{
+    clone_by_copying, closure_witness, copies_parts, drop_for_copy, with_library_drop,
+};
+
+/// The top of a type, as a typed body has it. Its parts are still in the table that it came from.
+#[derive(Drop)]
+pub(crate) struct Root {
+    pub(crate) head: Head,
+    pub(crate) lifetimes: SmallVec<Lifetime>,
+    pub(crate) parts: SmallVec<Ty>,
+}
+
+/// What becomes of a type's free lifetimes.
+#[derive(Clone, Copy)]
+pub(crate) enum Style {
+    /// They are left to the borrow checker.
+    Erased,
+    /// The same, and the entry is remembered for the type and for what was resolved to it.
+    Remembered { found: Ty, asked: Ty },
+    Exact,
+    /// Each is the next parameter, in a closure's shape.
+    Numbered,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Writing {
+    span: Span,
+    style: Style,
+    binders: u32,
+    /// In a closure's shape, whether no binder reaches behind an unknown.
+    stops_at_unknowns: bool,
+}
+
+impl Writing {
+    pub fn new(span: Span, style: Style) -> Self {
+        Writing {
+            span,
+            style,
+            binders: 0,
+            stops_at_unknowns: false,
+        }
+    }
+
+    pub fn of_signature(span: Span, stops_at_unknowns: bool) -> Self {
+        Writing {
+            stops_at_unknowns,
+            ..Writing::new(span, Style::Numbered)
+        }
+    }
+
+    /// How the parts are written. With `None`, each is erased like a whole type.
+    fn of_parts(self) -> Option<Writing> {
+        match self.style {
+            Style::Exact | Style::Numbered => Some(self),
+            _ if self.binders > 0 => Some(Writing {
+                style: Style::Erased,
+                ..self
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) enum Top {
+    Inferred(Ty),
+    Made(Root),
+}
+
+/// A type whose first parts are written. `binders` includes the type's own.
+#[derive(Drop)]
+pub(crate) struct Parts {
+    writing: Writing,
+    top: Top,
+    written: SmallVec<Ty>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Writer {
+    interner: Interner,
+    /// The types that closures' impls share. It lasts for the whole function.
+    shapes: Interner,
+    has_shapes: bool,
+    spare: Vec<Table>,
+    parameter_count: usize,
+    pub(crate) opened: Opened,
+    /// For a type whose parameters are all the item's own.
+    unopened: Opened,
+    /// The entry of each inferred type, once it has been written with no lifetimes.
+    pub(crate) erased: Answers<Ty>,
+    /// For some entries, the first inferred type that was written as it.
+    examples: Answers<Ty>,
+    /// Those of the type that is being written.
+    lifetimes: Vec<Lifetime>,
+    /// In the shape that is being numbered.
+    next_lifetime: u32,
+    /// What `holds_witness_by_parts` has found for this item.
+    holds_drop_by_parts: Option<bool>,
+    holds_clone_by_parts: Option<bool>,
+    /// Whether it was asked for a type that a table lacks.
+    is_flawed: bool,
+}
+
+impl Writer {
+    pub fn new() -> Self {
+        Writer {
+            interner: Interner::new(0),
+            shapes: Interner::new(0),
+            has_shapes: false,
+            spare: Vec::new(),
+            parameter_count: 0,
+            opened: Opened::none(),
+            unopened: Opened::none(),
+            erased: Answers::new(),
+            examples: Answers::new(),
+            lifetimes: Vec::new(),
+            next_lifetime: 0,
+            holds_drop_by_parts: None,
+            holds_clone_by_parts: None,
+            is_flawed: false,
+        }
+    }
+
+    pub fn start(&mut self, parameter_count: usize) {
+        // A table that has only its parameters needs no restart.
+        if parameter_count != self.parameter_count
+            || parameter_count != self.interner.table().len() as usize
+        {
+            self.parameter_count = parameter_count;
+            self.restart_table();
+        }
+        self.forget_entries();
+    }
+
+    /// The same, for a witness that another item's type may hold.
+    pub fn start_by_parts(&mut self, parameter_count: usize) {
+        self.start(parameter_count);
+        self.holds_drop_by_parts = Some(true);
+        self.holds_clone_by_parts = Some(true);
+    }
+
+    fn restart_table(&mut self) {
+        self.interner.restart(to_u32(self.parameter_count));
+    }
+
+    fn forget_entries(&mut self) {
+        self.opened.clear();
+        self.erased.clear();
+        self.holds_drop_by_parts = None;
+        self.holds_clone_by_parts = None;
+        self.examples.clear();
+    }
+
+    pub fn finish(&self) -> Table {
+        self.interner.table().clone()
+    }
+
+    /// The same, for a table that will come back to `recycle`.
+    pub fn lend(&mut self) -> Table {
+        match self.spare.pop() {
+            Some(spare) => {
+                // A question about a type writes it, and may come before the next table starts.
+                let table = self.interner.exchange(spare);
+                self.restart_table();
+                self.forget_entries();
+                table
+            }
+            None => self.finish(),
+        }
+    }
+
+    pub fn recycle(&mut self, table: Table) {
+        self.spare.push(table);
+    }
+
+    #[inline(always)]
+    fn parameter(&mut self, index: u32) -> Ty {
+        self.opened.entry(index, &mut self.interner)
+    }
+
+    pub fn make(&mut self, head: Head, parts: &[Ty]) -> Ty {
+        let added = self.interner.try_add(head, &[], parts);
+        self.or_flawed(added)
+    }
+
+    #[inline(always)]
+    fn or_flawed(&mut self, added: Option<Ty>) -> Ty {
+        match added {
+            Some(ty) => ty,
+            None => self.flawed(),
+        }
+    }
+
+    /// The inferred type has this entry, whatever lifetimes that names.
+    pub fn write_as(&mut self, inferred: Ty, entry: Ty) {
+        self.erased.set(inferred, entry);
+    }
+
+    pub fn copy(&mut self, from: &Table, ty: Ty) -> Ty {
+        if !from.has(ty) {
+            return self.flawed();
+        }
+        let copied = copy(&mut self.interner, &mut self.unopened, from, ty);
+        self.or_flawed(copied)
+    }
+
+    #[cold]
+    fn flawed(&mut self) -> Ty {
+        self.is_flawed = true;
+        self.interner.add(Head::Never, &[], &[])
+    }
+
+    pub fn take_flaw(&mut self) -> bool {
+        std::mem::replace(&mut self.is_flawed, false)
+    }
+
+    pub fn start_shapes(&mut self) {
+        self.shapes.restart(to_u32(self.parameter_count));
+        self.has_shapes = true;
+    }
+
+    /// Starts the table of shapes, unless this body has. Most need none.
+    pub fn need_shapes(&mut self) {
+        if !self.has_shapes {
+            self.start_shapes();
+        }
+    }
+
+    pub fn forget_shapes(&mut self) {
+        self.has_shapes = false;
+    }
+
+    pub fn make_shape(&mut self, head: Head, lifetimes: &[Lifetime], parts: &[Ty]) -> Ty {
+        match head {
+            Head::Parameter(index) => Ty::from_index(index),
+            _ => {
+                let added = self.shapes.try_add(head, lifetimes, parts);
+                self.or_flawed(added)
+            }
+        }
+    }
+
+    /// It nests as [`Inference::tuple`](types::proved::Inference::tuple) does.
+    pub fn tuple_shape(&mut self, fields: &[Ty]) -> Ty {
+        if fields.is_empty() {
+            return self.make_shape(Head::Scalar(Scalar::Unit), &[], &[]);
+        }
+
+        let mut start = (fields.len() - 1) / TUPLE_WIDTH * TUPLE_WIDTH;
+        let mut rest = self.make_shape(Head::Tuple, &[], &fields[start..]);
+        while start >= TUPLE_WIDTH {
+            let mut row = SmallVec::from_slice(&fields[start - TUPLE_WIDTH..start]);
+            row.push(rest);
+            rest = self.make_shape(Head::Tuple, &[], row.as_slice());
+            start -= TUPLE_WIDTH;
+        }
+        rest
+    }
+
+    pub fn is_bare_shape(&self, shape: Ty) -> bool {
+        let table = self.shapes.table();
+        table.has(shape)
+            && table.children_at(shape).is_empty()
+            && table.lifetimes_at(shape).is_empty()
+    }
+
+    pub fn shape_root(&mut self, shape: Ty) -> Root {
+        let table = self.shapes.table();
+        if !table.has(shape) {
+            self.is_flawed = true;
+            return Root {
+                head: Head::Never,
+                lifetimes: SmallVec::new(),
+                parts: SmallVec::new(),
+            };
+        }
+        Root {
+            head: table.head_at(shape),
+            lifetimes: SmallVec::from_slice(table.lifetimes_at(shape)),
+            parts: SmallVec::from_slice(table.children_at(shape)),
+        }
+    }
+
+    pub fn copy_shape(&mut self, shape: Ty) -> Ty {
+        let from = self.shapes.table();
+        if !from.has(shape) {
+            return self.flawed();
+        }
+        let copied = copy(&mut self.interner, &mut self.opened, from, shape);
+        self.or_flawed(copied)
+    }
+
+    /// Restarts the count at `first`, and gives the number that would have been next.
+    pub fn number_from(&mut self, first: u32) -> u32 {
+        std::mem::replace(&mut self.next_lifetime, first)
+    }
+
+    fn numbered(
+        &mut self,
+        old: &[Lifetime],
+        binders: u32,
+        keeps_declared: bool,
+    ) -> SmallVec<Lifetime> {
+        let mut lifetimes = SmallVec::new();
+        for &lifetime in old {
+            let is_kept = match lifetime {
+                Lifetime::HigherRanked { depth, .. } => depth < binders,
+                Lifetime::Declared(index) => keeps_declared && index < self.next_lifetime,
+                _ => false,
+            };
+            if is_kept {
+                lifetimes.push(lifetime);
+            } else {
+                let next = to_u32(self.next_lifetime as usize + 1);
+                lifetimes.push(Lifetime::Declared(self.number_from(next)));
+            }
+        }
+        lifetimes
+    }
+
+    /// A shape's lifetimes are numbered already, since they come before those of its parts.
+    fn entry(
+        &mut self,
+        style: Style,
+        binders: u32,
+        head: Head,
+        lifetimes: &[Lifetime],
+        levels: &[Option<Level>],
+        parts: &[Ty],
+    ) -> Ty {
+        if let Style::Numbered = style {
+            return self.make_shape(head, lifetimes, parts);
+        }
+        self.lifetimes.clear();
+        for &lifetime in lifetimes {
+            let is_kept = match lifetime {
+                Lifetime::HigherRanked { depth, .. } => depth < binders,
+                _ => matches!(style, Style::Exact),
+            };
+            self.lifetimes.push(if is_kept {
+                lifetime
+            } else {
+                Lifetime::Inferred
+            });
+        }
+        let entry = match head {
+            Head::Parameter(index) => self.parameter(index),
+            _ => {
+                let kept = if let Style::Exact = style {
+                    levels
+                } else {
+                    &[]
+                };
+                let added = self
+                    .interner
+                    .try_add_with_levels(head, &self.lifetimes, kept, parts);
+                self.or_flawed(added)
+            }
+        };
+        self.remember(style, entry);
+        entry
+    }
+
+    /// The same as `entry`, for a type that is remembered and has no binder around it.
+    #[inline(always)]
+    pub fn erased_entry(
+        &mut self,
+        found: Ty,
+        asked: Ty,
+        head: Head,
+        lifetime_count: usize,
+        parts: &[Ty],
+    ) -> Ty {
+        let entry = match head {
+            Head::Parameter(index) => self.parameter(index),
+            _ => {
+                self.lifetimes.clear();
+                for _ in 0..lifetime_count {
+                    self.lifetimes.push(Lifetime::Inferred);
+                }
+                let added = self.interner.try_add(head, &self.lifetimes, parts);
+                self.or_flawed(added)
+            }
+        };
+        self.erased.set(found, entry);
+        self.erased.set(asked, entry);
+        entry
+    }
+
+    fn remember(&mut self, style: Style, entry: Ty) {
+        if let Style::Remembered { found, asked } = style {
+            self.erased.set(found, entry);
+            self.erased.set(asked, entry);
+        }
+    }
+
+    /// An item's generics, for a method that inherits every parameter.
+    pub fn member_generics(&mut self, item: &Item, lifetime_count: usize) -> Generics {
+        let mut generics = self.extended(
+            item,
+            lifetime_count,
+            Vec::new(),
+            to_u32(item.generics().parameters().len() + self.opened.parameters.len()),
+        );
+        generics.set_levels(item.generics().levels_for_part(true));
+        generics
+    }
+
+    /// A copy of one of this table's types, with `'static` for each inferred lifetime.
+    pub fn with_static_lifetimes(&mut self, ty: Ty) -> Ty {
+        if !self.interner.table().has(ty) {
+            return self.flawed();
+        }
+        let mut walk = Postorder::new(ty);
+        loop {
+            let table = self.interner.table();
+            match walk.step() {
+                Visit::Enter(part) => walk.open(part, table.children_at(part)),
+                Visit::Leave(part) => {
+                    let (head, lifetimes) = (
+                        table.head_at(part),
+                        made_static(table.lifetimes_at(part)),
+                    );
+                    let levels = SmallVec::from_slice(table.levels(part));
+                    walk.finish(
+                        self.interner.add_with_levels(
+                            head,
+                            lifetimes.as_slice(),
+                            levels.as_slice(),
+                            walk.results(),
+                        ),
+                    );
+                }
+                Visit::Done => return walk.result(),
+            }
+        }
+    }
+}
+
+fn copy(into: &mut Interner, opened: &mut Opened, from: &Table, ty: Ty) -> Option<Ty>
+    requires { InTable from.now ty }
+{
+    if from.children_at(ty).is_empty() {
+        return copy_top(into, opened, from, ty, &[]);
+    }
+    let mut walk = Postorder::new(ty);
+    loop {
+        match walk.step() {
+            Visit::Enter(part) => match copy_shallow(into, opened, from, part) {
+                Some(entry) => walk.finish(entry),
+                None => walk.open(part, from.children_at(part)),
+            },
+            Visit::Leave(part) => {
+                let entry = copy_top(into, opened, from, part, walk.results())?;
+                walk.finish(entry);
+            }
+            Visit::Done => return Some(walk.result()),
+        }
+    }
+}
+
+/// It gives `None` if a part has parts of its own.
+fn copy_shallow(into: &mut Interner, opened: &mut Opened, from: &Table, ty: Ty) -> Option<Ty>
+    requires { InTable from.now ty }
+{
+    let mut parts = SmallVec::new();
+    for &part in from.children_at(ty) {
+        if !from.children_at(part).is_empty() {
+            return None;
+        }
+        parts.push(copy_top(into, opened, from, part, &[])?);
+    }
+    copy_top(into, opened, from, ty, parts.as_slice())
+}
+
+#[inline(always)]
+fn copy_top(
+    into: &mut Interner,
+    opened: &mut Opened,
+    from: &Table,
+    ty: Ty,
+    parts: &[Ty],
+) -> Option<Ty>
+    requires { InTable from.now ty }
+{
+    match from.head_at(ty) {
+        Head::Parameter(index) => Some(opened.entry(index, into)),
+        head => into.try_add_with_levels(head, from.lifetimes_at(ty), from.levels(ty), parts),
+    }
+}
+
+fn made_static(old: &[Lifetime]) -> SmallVec<Lifetime> {
+    let mut lifetimes = SmallVec::new();
+    for &lifetime in old {
+        lifetimes.push(if lifetime == Lifetime::Inferred {
+            Lifetime::Static
+        } else {
+            lifetime
+        });
+    }
+    lifetimes
+}

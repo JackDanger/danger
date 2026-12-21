@@ -1,0 +1,330 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A request or a reply keeps the kernel's table of descriptors in balance with the trace.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Atomic.Continues use continues_anyway
+from Rattle.linux.specs.Lemmas.Atomic.Due use
+    Callers, Due, Goes, before_replying, before_requesting, closes, closes_one, goes_no_further,
+    request_by, steps_of
+from Rattle.linux.specs.Lemmas.Atomic.Picks use Picks, times_picked
+from Rattle.linux.specs.Lemmas.Atomic.Queue use Fits, never_queued
+from Rattle.linux.specs.Lemmas.Follows.Table use
+    Balances, ContinuesAt, Describes, Duties, Duty, IsAtWork, IsBacked, IsOwn, MayFollow,
+    assign_duty, closers_of, doing, is_closing, jobs_in, live_in, marks_in, own_duty, own_in, weigh,
+    work_of
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Moments use AreAtWork, Partway, closes_once
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Picking use can_pick, only_closers
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Reuses use
+    has_none_left, others_are_left, others_in, own_closes
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Slots use has_no_marks
+from Rattle.linux.specs.Lemmas.Follows.Waiters use is_waiting
+from Rattle.linux.specs.Observe use waits_after
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, replied, requested
+from RattleIntegers.Integer use negsuc
+from RattleLinuxDescriptors.Proofs.Steps use times_in
+from RattleLinuxDescriptors.Table use Descriptors, IsRunFrom
+from X86.Proofs.Basics use by_cases
+from X86User.Linux.State use FdTable, FdWork
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], foldl-append, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record Began (slot : ℕ) (request : SystemRequest) (listed : List FdWork) (old new : FdTable)
+    : Type 0 where
+  pub others : (other : ℕ) → eqb slot other ≡ false → work_of other old ≡ work_of other new
+  pub own : work_of slot new ≡ listed
+  pub at_work : IsAtWork true request listed
+  pub is_backed : IsBacked new
+  pub undoes : (callers : Callers) (owed : Due) (rest : List Event)
+      → ContinuesAt callers new owed rest
+      → ContinuesAt callers old owed rest
+
+mod _ (slot : ℕ) where
+  abbrev pub Begins : List FdWork → SystemRequest → (old new : FdTable) → Type 0
+  Begins listed request old new =
+      work_of slot old ≡ [] → IsBacked old → Began slot request listed old new
+
+  -- Going from one table to the other takes these steps of the slot's.
+  abbrev pub Takes : SystemRequest → (own : ℕ → ℕ) (old new : FdTable) → Type 0
+  Takes request own old new =
+      (callers : Callers) (rest : List Event)
+      → callers.waits slot ≡ true
+      → request ≡ request_by callers slot
+      → AreAtWork callers (jobs_in old.calls)
+      → Partway callers slot rest new (λ _. 0)
+      → Partway callers slot rest old own
+
+  abbrev pub Ends : List FdWork → Exchange → (old new : FdTable) → Type 0
+  Ends listed call old new =
+      IsOwn listed (work_of slot old)
+      → IsBacked old
+      → (jobs_in new.calls ≡ others_in slot (jobs_in old.calls))
+        × IsBacked new
+        × Takes call.request (steps_of call) old new
+
+pub when_idle :
+    {inherited : Descriptors} {held : Option FdTable × Option ℕ} {trace : List Event}
+    {duties : Duties} (it : Balances inherited held trace duties) (slot : ℕ)
+    → is_waiting slot trace ≡ false
+    → work_of slot it.table ≡ []
+when_idle {trace} it slot is_idle = has_none _ (it.at_work slot)
+  where
+    has_none : (own : List FdWork) → IsAtWork (is_waiting slot trace) (it.asked slot) own → own ≡ []
+    has_none [] _ = refl
+    has_none (_ ∷ _) works = absurd (false≢true (sym is_idle ∙ works.1))
+
+never_picked : (slot number : ℕ) (table : FdTable)
+    → IsBacked table
+    → work_of slot table ≡ []
+    → (picks : Picks number table.reused) → times_picked number table.reused picks slot ≡ 0
+never_picked slot number table backed is_idle =
+    only_closers number (closers_of number table) slot
+      (own_closes slot number (jobs_in table.calls) ∙ ap (weigh (is_closing number)) is_idle)
+      table.reused 0 (backed number)
+
+not_queued : (slot number : ℕ) (table : FdTable)
+    → work_of slot table ≡ []
+    → (queue : List ℕ) → Fits (λ thread. marks_in table.calls thread number) 0 queue
+    → times_in slot queue ≡ 0
+not_queued slot number table is_idle =
+    never_queued (λ thread. marks_in table.calls thread number) slot
+      (λ depth. has_no_marks slot number depth table.calls is_idle) 0
+
+none_taken : (items : List ℕ) → weigh (λ _. false) items ≤ 0
+none_taken [] = omega
+none_taken (_ ∷ rest) = omega only (none_taken rest)
+
+-- If the trace stops here, each call under way acts as if it were to fail.
+may_stop : (trace : List Event) (asked : ℕ → SystemRequest) (table : FdTable)
+    → IsBacked table
+    → ((slot : ℕ) → IsAtWork (is_waiting slot trace) (asked slot) (work_of slot table))
+    → MayFollow trace asked table []
+may_stop trace asked table backed works =
+    let call : ℕ → Exchange =
+      λ slot. record { request = asked slot; received = []; result = negsuc 0 } in
+    let once = λ (slot n : ℕ).
+      closes_once (is_waiting slot trace) (asked slot) slot n (jobs_in table.calls) (works slot) in
+    let picked = λ (n : ℕ).
+      can_pick n (closers_of n table) (λ slot. grind_qf only (once slot n)) table.reused 0
+        (λ _. false) (none_taken (closers_of n table)) (backed n) in
+    record {
+      call = call;
+      is_asked = λ _ _. refl;
+      continues = record {
+        due = λ slot n. steps_of (call slot) n - times_picked n table.reused (picked n).0 slot;
+        picks = λ n. (picked n).0;
+        queue = λ _. [];
+        fits = λ _. tt;
+        at_most = λ slot n. grind_qf only ((picked n).1 slot, once slot n,
+            λ (does : closes (asked slot) n ≡ true). closes_one (call slot) n does n);
+        unless_marked = λ _ _ _. omega;
+        goes = goes_no_further;
+      };
+    }
+
+moves_over : (trace : List Event) (event : Event) (rest : List Event)
+    → trace ++ event ∷ rest ≡ (trace ++ [ event ]) ++ rest
+moves_over [] _ _ = refl
+moves_over (first ∷ trace) event rest = ap (first ∷◌) (moves_over trace event rest)
+
+mod _ {inherited : Descriptors} {held : Option FdTable × Option ℕ} {trace : List Event} (slot : ℕ)
+    (before : Duty) (others : Duties)
+    (it : Balances inherited held trace (assign_duty slot before others)) (new : FdTable) where
+  abbrev asking : SystemRequest → (thread : ℕ) → SystemRequest
+  asking request thread = cond (eqb slot thread) request (it.asked thread)
+
+  waits_later : (event : Event) (thread : ℕ)
+      → is_waiting thread (trace ++ [ event ]) ≡ waits_after thread (is_waiting thread trace) event
+  waits_later event thread = foldl-append (waits_after thread) false trace [ event ]
+
+  after_event :
+      (after : Duty) (event : Event) (request : SystemRequest) (waits : Bool) (own : List FdWork)
+      → ((thread : ℕ) (was : Bool)
+          → waits_after thread was event ≡ cond (eqb slot thread) waits was)
+      → ((other : ℕ) → eqb slot other ≡ false → work_of other it.table ≡ work_of other new)
+      → work_of slot new ≡ own
+      → IsBacked new
+      → IsAtWork waits request own
+      → Describes after waits request own
+      → ((rest : List Event)
+          → MayFollow (trace ++ [ event ]) (asking request) new rest
+          → MayFollow trace it.asked it.table (event ∷ rest))
+      → Balances inherited (some new, none) (trace ++ [ event ]) (assign_duty slot after others)
+  after_event after event request waits own changes spares is_own backed works does undoes =
+      let later = trace ++ [ event ] in
+      let for_each : (Holds : Duty → Bool → SystemRequest → List FdWork → Type 0)
+          → Holds after waits request own
+          → ((thread : ℕ)
+              → Holds (assign_duty slot before others thread) (is_waiting thread trace)
+                  (it.asked thread) (work_of thread it.table))
+          → (thread : ℕ)
+          → Holds (assign_duty slot after others thread) (is_waiting thread later)
+              (asking request thread) (work_of thread new) =
+        λ Holds here each thread.
+          rw (waits_later event thread ∙ changes thread (is_waiting thread trace)) (
+            by_cases (eqb slot thread)
+              (λ is.
+                let same : slot ≡ thread = grind_qf only is in
+                rw is (
+                  subst (Holds after waits request) (sym is_own ∙ ap (λ n. work_of n new) same)
+                    here))
+              λ differ. rw differ (rw (← spares thread differ) (rw differ at (each thread)))) in
+      let at_work = for_each (λ _. IsAtWork) works it.at_work in
+      record {
+        table = new;
+        has_table = refl;
+        asked = asking request;
+        is_backed = backed;
+        at_work = at_work;
+        does_duty = for_each Describes does it.does_duty;
+        explains = λ rest follows.
+            subst (IsRunFrom inherited) (moves_over trace event rest)
+              (it.explains _ (undoes rest follows));
+        is_run = it.explains _ (undoes [] (may_stop later (asking request) new backed at_work));
+      }
+
+  pub after_requesting : (request : SystemRequest) (listed own : List FdWork)
+      → is_waiting slot trace ≡ false
+      → IsOwn listed own
+      → Begins slot own request it.table new
+      → Balances inherited
+          (some new, none)
+          (trace ++ [ requested slot request ])
+          (assign_duty slot (doing request listed) others)
+  after_requesting request listed own is_idle is_own begins =
+      let had_none = when_idle it slot is_idle in
+      let began = begins had_none it.is_backed in
+      let waits = waits_later (requested slot request) in
+      after_event (doing request listed) (requested slot request) request true own
+        (λ _ _. grind_qf only tt) began.others began.own began.is_backed began.at_work
+        (λ _. refl, is_own)
+        λ rest follows.
+          let earlier : Callers = record {
+            waits = λ thread. is_waiting thread trace;
+            call = follows.call;
+          } in
+          let later = began.undoes _ _ rest follows.continues in
+          let is_same : (follows.call slot).request ≡ request =
+            grind_qf only (follows.is_asked slot, waits slot) in
+          record {
+            call = follows.call;
+            is_asked = λ thread.
+                grind_qf only (follows.is_asked thread, waits thread, is_idle, same_wait thread);
+            continues = record {
+              due = later.due;
+              picks = later.picks;
+              queue = later.queue;
+              fits = later.fits;
+              at_most = later.at_most;
+              unless_marked = later.unless_marked;
+              goes =
+                  subst
+                    (λ sent. Goes earlier (live_in it.table) later.due (requested slot sent ∷ rest))
+                    is_same
+                    (before_requesting earlier later.due slot later.goes
+                      (λ other differ is.
+                        (grind_qf only (is, differ, waits other), refl, λ _. refl))
+                      λ n. omega only (later.at_most slot n,
+                        later.unless_marked slot n (has_no_marks slot n 0 it.table.calls had_none),
+                        not_queued slot n it.table had_none (later.queue n) (later.fits n),
+                        never_picked slot n it.table it.is_backed had_none (later.picks n)));
+            };
+          }
+    where
+      same_wait : (thread : ℕ) → slot ≡ thread → is_waiting slot trace ≡ is_waiting thread trace
+      same_wait _ same i = is_waiting (same i) trace
+
+  pub after_replying : (after : Duty) (call : Exchange) (listed : List FdWork)
+      → before ≡ doing call.request listed
+      → is_waiting slot trace ≡ true
+      → Ends slot listed call it.table new
+      → Balances inherited
+          (some new, none)
+          (trace ++ [ replied slot call ])
+          (assign_duty slot after others)
+  after_replying after call listed is_doing did_wait ends =
+      let (was_asked, is_own) = rw is_doing at (own_duty slot before after others it) in
+      let (jobs, backed, takes) = ends is_own it.is_backed in
+      let is_done = ap (own_in slot) jobs ∙ has_none_left slot (jobs_in it.table.calls) in
+      let if_done : (duty : Duty) → Describes duty false call.request [] = elim [
+        | doing _ _ ↦ (λ never. absurd (false≢true never), inl refl)
+        | _ ↦ tt
+      ] in
+      let waits = waits_later (replied slot call) in
+      after_event after (replied slot call) call.request false [] (λ _ _. grind_qf only tt)
+        (λ other differ.
+          others_are_left slot other differ (jobs_in it.table.calls) ∙ ap (own_in other) (sym jobs))
+        is_done backed tt (if_done after)
+        λ rest follows.
+          let earlier : Callers = record {
+            waits = λ thread. is_waiting thread trace;
+            call = λ thread. cond (eqb slot thread) call (follows.call thread);
+          } in
+          let later = follows.continues in
+          let is_itself : eqb slot slot ≡ true = grind_qf only tt in
+          let is_asked : (thread : ℕ)
+              → is_waiting thread trace ≡ true
+              → it.asked thread ≡ request_by earlier thread =
+            λ thread was.
+              by_cases (eqb slot thread)
+                (λ is.
+                  let same : thread ≡ slot = grind_qf only is in
+                  rw is (ap it.asked same ∙ was_asked did_wait))
+                λ differ. rw differ (
+                  rw differ at
+                    (follows.is_asked thread (grind_qf only (was, differ, waits thread)))) in
+          let due = λ (thread n : ℕ). cond (eqb slot thread) 0 (later.due thread n) in
+          let unpicked : (thread n : ℕ)
+              → slot ≡ thread
+              → times_picked n new.reused (later.picks n) thread ≡ 0 =
+            λ _ n same.
+              ap (times_picked n new.reused (later.picks n)) (sym same)
+              ∙ never_picked slot n new backed is_done (later.picks n) in
+          let unqueued : (thread n : ℕ) → slot ≡ thread → times_in thread (later.queue n) ≡ 0 =
+            λ _ n same.
+              ap (λ own. times_in own (later.queue n)) (sym same)
+              ∙ not_queued slot n new is_done (later.queue n) (later.fits n) in
+          record {
+            call = earlier.call;
+            is_asked = is_asked;
+            continues =
+                continues_anyway
+                  (takes earlier (replied slot call ∷ rest) did_wait (rw is_itself)
+                    (λ thread.
+                      with_request (is_asked thread) (work_of thread it.table) (it.at_work thread))
+                    (record {
+                      due = due;
+                      picks = later.picks;
+                      queue = later.queue;
+                      fits = later.fits;
+                      at_most = λ thread n.
+                          grind_qf only
+                            (later.at_most thread n, unpicked thread n, unqueued thread n);
+                      unless_marked =
+                          λ thread n is. grind_qf only (later.unless_marked thread n is);
+                      goes =
+                          subst
+                            (λ own.
+                              Goes earlier (live_in new) due
+                                (replied slot (cond own call (follows.call slot)) ∷ rest))
+                            is_itself
+                            (before_replying earlier due slot later.goes
+                              (λ other differ is.
+                                (grind_qf only (is, waits other), rw differ, λ _. rw differ))
+                              did_wait (grind_qf only (waits slot)) λ _. rw is_itself);
+                    }))
+                  (λ _ is. is) (λ _ _. grind_qf only tt) (λ _ _ _ is. is) λ _ _ _. grind_qf only tt;
+          }
+    where
+      with_request : {does_wait : Bool} {first second : SystemRequest}
+          → (does_wait ≡ true → first ≡ second)
+          → (own : List FdWork) → IsAtWork does_wait first own
+          → IsAtWork does_wait second own
+      with_request _ [] _ = tt
+      with_request {does_wait} same (work ∷ more) works =
+          subst (λ sent. IsAtWork does_wait sent (work ∷ more)) (same works.1) works

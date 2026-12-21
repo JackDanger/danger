@@ -1,0 +1,254 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a mask's lanes and bits stand for its Booleans.
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Simd use
+    all-bitmask, any-bitmask, bitmask-lt, map-replicate, zip_with-flip, earlier_are_unset,
+    first_is_set, leading_unset-lt, test_bit-bitmask
+from Rattle.core.specs.Numbers.Simd use
+    all, any, bitmask, bools, both, differ, either, leading_unset
+use RattleIeee.Compare
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos, ℤ, ◌≤ℤ◌
+from RattleLanguage.Bits use count_places
+from RattleLanguage.Operators use bitwise
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-lt
+from RattleLanguage.Syntax use IntTy
+from RattleLanguage.Value use from_bits, is_signed, max_value, min_value, to_bits, width
+from RattleOwnership.Slice.Masks use low_bits, select_lanes
+from native.Bits use
+    bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow, eq_of_test_bit-eq, test_bit,
+    test_bit-bit_and, test_bit-bit_or, test_bit-bit_xor, test_bit-mod-two-pow, two-pow-lt-two-pow,
+    two-pow-pos, zero-test_bit
+from native.Bool use eqb, ltb
+from native.List use get_or, length, replicate
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, zip_with, ◌∷◌
+from std.Option use Option
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Making masks
+
+is_set : (bit : Bool) → ltb_ℤ (cond bit (negsuc 0) (pos 0)) (pos 0) ≡ bit
+is_set true = refl
+is_set false = refl
+
+pub compared : {A : Type 0} (test : A → A → Bool) (a b : List A)
+    → bools (zip_with (λ x y. cond (test x y) (negsuc 0) (pos 0)) a b) ≡ zip_with test a b
+unfolding zip_with
+compared _ [] _ = refl
+compared _ (_ ∷ _) [] = refl
+compared test (x ∷ a) (y ∷ b) = λ j. is_set (test x y) j ∷ compared test a b j
+
+pub bools_of_bits : (count bits : ℕ)
+    → bools
+        (select_lanes (low_bits count bits) (replicate count (negsuc 0)) (replicate count (pos 0)))
+      ≡ low_bits count bits
+unfolding low_bits replicate select_lanes
+bools_of_bits zero _ = refl
+bools_of_bits (suc count) bits = λ j. is_set (eqb (bits % 2) 1) j ∷ bools_of_bits count (bits / 2) j
+
+-- ---- The first lane that is set
+
+divides : (mask : List Bool) (place : ℕ)
+    → any mask ≡ true
+    → eqb (bitmask mask % 2 ^ (place + 1)) 0 ≡ ltb place (leading_unset mask)
+divides mask place some =
+    let n = bitmask mask in
+    let k = leading_unset mask in
+    (elim (ltb place k) as (λ b. ltb place k ≡ b → eqb (n % 2 ^ (place + 1)) 0 ≡ b) [
+      | true ↦ λ below.
+          ap (λ rest. eqb rest 0)
+            (eq_of_test_bit-eq (n % 2 ^ (place + 1)) 0 λ i.
+              grind only (test_bit-mod-two-pow (place + 1) n i, test_bit-bitmask mask i,
+                earlier_are_unset mask i, zero-test_bit i, below))
+      | false ↦ λ above. grind only (test_bit-mod-two-pow (place + 1) n k, test_bit-bitmask mask k,
+          first_is_set mask some, zero-test_bit k, above)
+    ])
+      refl
+
+count_below : (count k : ℕ) → count_places count (λ place. ltb place k) ≡ min count k
+count_below zero _ = grind_qf
+count_below (suc count) k = grind_qf only (count_below count k)
+
+trailing_zeros : (size : ℕ) (mask : List Bool)
+    → any mask ≡ true
+    → length mask ≤ size
+    → count_places size (λ place. eqb (bitmask mask % 2 ^ (place + 1)) 0) ≡ leading_unset mask
+trailing_zeros size mask some fits =
+    let below : min size (leading_unset mask) ≡ leading_unset mask =
+      grind_qf only (leading_unset-lt mask some, fits) in
+    (λ j. count_places size λ place. divides mask place some j)
+    ∙ count_below size (leading_unset mask)
+    ∙ below
+
+pub found_first : (mask : List Bool) (word : ℕ)
+    → word ≡ bitmask mask
+    → ¬ (word ≡ 0)
+    → length mask ≤ 64
+    → Option.some (count_places 64 λ place. eqb (word % 2 ^ (place + 1)) 0)
+      ≡ cond (any mask) (Option.some (leading_unset mask)) Option.none
+found_first mask word is_mask has_bit fits =
+    let some : any mask ≡ true = grind_qf only (any-bitmask mask, is_mask, has_bit) in
+    let first =
+      (λ j. count_places 64 λ place. eqb (is_mask j % 2 ^ (place + 1)) 0)
+      ∙ trailing_zeros 64 mask some fits in
+    λ j. cond (sym some j) (Option.some (first j)) Option.none
+
+pub first_fits : (mask : List Bool) {index : ℕ}
+    → cond (any mask) (Option.some (leading_unset mask)) Option.none ≡ Option.some index
+    → index < length mask
+first_fits mask is = grind only (is, leading_unset-lt mask)
+
+-- ---- Operators on masks
+
+abbrev pub FitsIn : IntTy → ℤ → Type 0
+FitsIn ty x = min_value ty ≤ℤ x × x ≤ℤ max_value ty
+
+abbrev pub AllFit : IntTy → List ℤ → Type 0
+AllFit ty lanes = (i : ℕ) → i < length lanes → FitsIn ty (get_or lanes i (pos 0))
+
+sign_from_bits : (ty : IntTy) (bits : ℕ)
+    → is_signed ty ≡ true
+    → bits < 2 ^ width ty
+    → ltb_ℤ (from_bits ty bits) (pos 0) ≡ test_bit bits (width ty - 1)
+unfolding test_bit
+sign_from_bits IntTy.u8 _ signed small = grind_qf
+sign_from_bits _ _ signed small = grind_qf
+
+flips : (ty : IntTy) (bits : ℕ)
+    → bits < 2 ^ width ty
+    → test_bit (2 ^ width ty - 1 - bits) (width ty - 1) ≡ not (test_bit bits (width ty - 1))
+unfolding test_bit
+flips IntTy.u8 _ small = grind_qf
+flips _ _ small = grind_qf
+
+mod _ (ty : IntTy) (signed : is_signed ty ≡ true) where
+  sign_to_bits : (x : ℤ) → FitsIn ty x → test_bit (to_bits ty x) (width ty - 1) ≡ ltb_ℤ x (pos 0)
+  sign_to_bits x (low, high) =
+      sym (sign_from_bits ty (to_bits ty x) signed (to_bits-lt ty x))
+      ∙ ap (λ y. ltb_ℤ y (pos 0)) (from_bits-to_bits ty x (grind only (low, high)))
+
+  mod _ (on_bits : ℕ → ℕ → ℕ) (on_bools : Bool → Bool → Bool)
+      (each_bit : (a b i : ℕ) → test_bit (on_bits a b) i ≡ on_bools (test_bit a i) (test_bit b i))
+      (stays : (a b : ℕ) → a < 2 ^ width ty → b < 2 ^ width ty → on_bits a b < 2 ^ width ty) where
+    combined : (a b : List ℤ)
+        → AllFit ty a
+        → AllFit ty b
+        → bools (zip_with (bitwise on_bits ty) a b) ≡ zip_with on_bools (bools a) (bools b)
+    unfolding zip_with
+    combined [] _ _ _ = refl
+    combined (_ ∷ _) [] _ _ = refl
+    combined (x ∷ a) (y ∷ b) p q =
+        let m = to_bits ty x in
+        let n = to_bits ty y in
+        let first =
+          sign_from_bits ty (on_bits m n) signed (stays m n (to_bits-lt ty x) (to_bits-lt ty y))
+          ∙ each_bit m n (width ty - 1)
+          ∙ λ j. on_bools (sign_to_bits x (p 0 omega) j) (sign_to_bits y (q 0 omega) j) in
+        λ j.
+          first j
+          ∷ combined a b (λ i below. p (suc i) (omega only below))
+              (λ i below. q (suc i) (omega only below)) j
+
+  pub inverted : (a : List ℤ)
+      → AllFit ty a
+      → bools (map (λ x. from_bits ty (2 ^ width ty - 1 - to_bits ty x)) a) ≡ map not (bools a)
+  inverted [] _ = refl
+  inverted (x ∷ a) p =
+      let n = to_bits ty x in
+      let first =
+        sign_from_bits ty (2 ^ width ty - 1 - n) signed (omega only (to_bits-lt ty x))
+        ∙ flips ty n (to_bits-lt ty x)
+        ∙ ap not (sign_to_bits x (p 0 omega)) in
+      λ j. first j ∷ inverted a (λ i below. p (suc i) (omega only below)) j
+
+-- ---- The tactic
+
+mod _ (ty : IntTy) (signed : is_signed ty ≡ true) (a b : List ℤ) (p : AllFit ty a)
+    (q : AllFit ty b) where
+  pub in_both : bools (zip_with (bitwise bit_and ty) a b) ≡ zip_with both (bools a) (bools b)
+  in_both =
+      combined ty signed bit_and both test_bit-bit_and
+        (λ m n small _. omega only (bit_and-le_left m n, small)) a b p q
+
+  pub in_either : bools (zip_with (bitwise bit_or ty) a b) ≡ zip_with either (bools a) (bools b)
+  in_either =
+      combined ty signed bit_or either test_bit-bit_or (bit_or-lt-two-pow (width ty)) a b p q
+
+  pub in_one : bools (zip_with (bitwise bit_xor ty) a b) ≡ zip_with differ (bools a) (bools b)
+  in_one =
+      combined ty signed bit_xor differ test_bit-bit_xor (bit_xor-lt-two-pow (width ty)) a b p q
+
+pub splatted : {A B C : Type 0} (f : A → B → C) (x : A) (count : ℕ) (lanes : List B)
+    → length lanes ≡ count
+    → zip_with f (replicate count x) lanes ≡ map (f x) lanes
+unfolding replicate zip_with
+splatted _ _ zero [] _ = refl
+splatted _ _ (suc _) [] _ = refl
+splatted _ _ zero (_ ∷ _) counted = absurd (omega only counted)
+splatted f x (suc count) (y ∷ rest) counted =
+    λ j. f x y ∷ splatted f x count rest (omega only counted) j
+
+pub flipped : {A : Type 0} (test : A → A → Bool) (a b : List A)
+    → bools (zip_with (λ x y. cond (test y x) (negsuc 0) (pos 0)) a b) ≡ zip_with test b a
+flipped test a b = compared (λ x y. test y x) a b ∙ zip_with-flip test a b
+
+pub negated : {A : Type 0} (test : A → A → Bool) (a b : List A)
+    → map not (zip_with test a b) ≡ zip_with (λ x y. not (test x y)) a b
+unfolding zip_with
+negated _ [] _ = refl
+negated _ (_ ∷ _) [] = refl
+negated test (x ∷ a) (y ∷ b) = λ j. not (test x y) ∷ negated test a b j
+
+with_itself :
+    {A B : Type 0} (f : A → A → B) (a : List A) → zip_with f a a ≡ map (λ x. f x x) a
+unfolding zip_with
+with_itself _ [] = refl
+with_itself f (x ∷ a) = λ j. f x x ∷ with_itself f a j
+
+pub fused : {A : Type 0} (f g h : A → A → A) (a b : List A)
+    → zip_with f (zip_with g a b) (zip_with h a b) ≡ zip_with (λ x y. f (g x y) (h x y)) a b
+unfolding zip_with
+fused _ _ _ [] _ = refl
+fused _ _ _ (_ ∷ _) [] = refl
+fused f g h (x ∷ a) (y ∷ b) = λ j. f (g x y) (h x y) ∷ fused f g h a b j
+
+pub all_equal : {A : Type 0} (eq : A → A → Bool) (a b : List A)
+    → length a ≡ length b
+    → list_eq eq a b ≡ all (zip_with eq a b)
+unfolding zip_with
+all_equal _ [] [] _ = refl
+all_equal _ [] (_ ∷ _) same = absurd (omega only same)
+all_equal _ (_ ∷ _) [] same = absurd (omega only same)
+all_equal eq (x ∷ a) (y ∷ b) same = λ j. eq x y && all_equal eq a b (omega only same) j
+
+pub in_a_word : (count : ℕ)
+    → (count < 64 → 0 < 2 ^ count × 2 ^ count < 2 ^ 64) × (count ≡ 64 → 2 ^ count ≡ 2 ^ 64)
+in_a_word count =
+    (λ small. (two-pow-pos count, two-pow-lt-two-pow count 64 small), ap λ n. 2 ^ n)
+
+mod _ (count : ℕ) (a : List ℤ) (counted : length a ≡ count) where
+  pub are_positive :
+      bools (zip_with (λ x y. cond (ltb_ℤ x y) (negsuc 0) (pos 0)) (replicate count (pos 0)) a)
+      ≡ map (ltb_ℤ (pos 0)) a
+  are_positive = compared ltb_ℤ _ a ∙ splatted ltb_ℤ (pos 0) count a counted
+
+  pub are_negative :
+      bools (zip_with (λ x y. cond (ltb_ℤ y x) (negsuc 0) (pos 0)) (replicate count (pos 0)) a)
+      ≡ bools a
+  are_negative =
+      compared (λ x y. ltb_ℤ y x) _ a ∙ splatted (λ x y. ltb_ℤ y x) (pos 0) count a counted
+
+pub are_nan : (a : List Float)
+    → bools (zip_with (λ x y. cond (not (Compare.eq x y)) (negsuc 0) (pos 0)) a a)
+      ≡ map (λ x. not (Compare.eq x x)) a
+are_nan a = compared (λ x y. not (Compare.eq x y)) a a ∙ with_itself _ a
+
+pub ruleset simd-default_tactic = (auto, compared, flipped, negated, are_positive, are_negative,
+    are_nan, splatted, fused, all_equal, map-replicate, bools_of_bits, any-bitmask, all-bitmask,
+    bitmask-lt, in_a_word)

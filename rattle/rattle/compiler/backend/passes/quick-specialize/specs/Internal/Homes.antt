@@ -1,0 +1,256 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `homes.rt` holds, in the theory's terms.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer.specs.Inside use IsInside, IsReadable, IsReadyAt, IsSmall, rows_in
+from Rattle.specializer.specs.Internal.Tables use
+    HasFlags, code_of, instruction_of, op_of, tables_of
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.PackHomes use Homes
+from Rattle.specializer.types use
+    code-Code as Code, code-Constant as Constant, code-Instruction as Instruction,
+    pack-homes-Usage as Usage
+from Rattle.specializer_passes.specs.Nested use op_at
+from Rattle.specializer_passes.specs.Packing use AreRows, AreUnfolded, is_access, no_home
+from Rattle.specializer_passes.specs.Readable use HasLeaf
+from Rattle.specializer_passes.specs.Scanning use Decides, IsScanned, Notes, Offers, Scan
+from Rattle.specializer_rules.specs.Building use can_be_read, has_list
+from RattleSpecializer.Code use Op, listing_of, reads_b, slice
+from RattleSpecializer.Meaning use Frame, at
+from RattleTables.Table use IsIn
+from RattleUsable.Conditions use Each
+from native.List use get_elem?, get_or, length, set
+from std.Bool use Bool, false, true
+from std.List use List, map
+from std.Logic use ◌⊎◌
+from std.Option use some as Some
+from std.Path use ◌≡◌
+
+abbrev pub unused : Usage
+unused = record { last = 0; places = 0; home = no_home; lends = no_home; is_folded = false }
+
+abbrev pub usage_at : List Usage → (value : ℕ) → Usage
+usage_at values value = get_or values value unused
+
+abbrev pub folds_of : List Usage → List Bool
+folds_of = map λ (it : Usage). it.is_folded
+
+abbrev pub scan_of : Homes → Scan
+scan_of it = record {
+  last = λ value. (usage_at it.values value).last;
+  places = λ value. (usage_at it.values value).places;
+  home = λ value. (usage_at it.values value).home;
+  lends = λ value. (usage_at it.values value).lends;
+  folds = λ value. (usage_at it.values value).is_folded;
+  next_set = λ number. get_or it.next_sets number no_home;
+  loops = it.loops.all;
+  innermost = it.loops.innermost;
+}
+
+abbrev pub variables_of : Store → Code → List ℕ
+variables_of store code = slice store.lists code.variables.start code.variables.len
+
+-- ## What reading the code back looks up
+
+abbrev pub IsListed : Store → (start count : ℕ) → Type 0
+IsListed store start count = (start + count ≤ length store.lists) × (start + count < 2 ^ 32)
+
+abbrev pub HasRow : Store → Code → (position : ℕ) → Type 0
+HasRow store code position =
+    (position < code.instructions.len)
+    × (code.instructions.start + code.instructions.len ≤ length store.instructions)
+    × (length store.instructions < 2 ^ 32)
+
+abbrev pub HasScalars : Store → Type 0
+HasScalars store = (own : Constant) → IsIn own store.constants → own.ty < 20
+
+abbrev pub IsAtHand : Store → (count value : ℕ) → Type 0
+IsAtHand store count value = IsReadyAt store count value × HasScalars store
+
+pub record AreAtHand (store : Store) (count start len : ℕ) : Type 0 where
+  pub listed : IsListed store start len
+  pub scalars : HasScalars store
+  pub each : (index : ℕ)
+      → (start ≤ index) × (index < start + len)
+      → IsReadyAt store count (get_or store.lists index 0)
+
+abbrev pub HasSmallLeaf : Store → Instruction → Type 0
+HasSmallLeaf store row = HasLeaf (tables_of store) (instruction_of row) × IsSmall store
+
+abbrev pub HasLists : Store → Instruction → Type 0
+HasLists store row =
+    (has_list (op_of row.op) ≡ true → IsListed store row.a row.b)
+    × (op_of row.op ≡ Op.other → HasSmallLeaf store row)
+
+pub record IsLegible (store : Store) (code : Code) : Type 0 where
+  pub readable : IsReadable store code
+  pub is_small : IsSmall store
+  pub has_flags : Each HasFlags store.instructions
+  pub scalars : HasScalars store
+
+pub record IsLegibleAt (store : Store) (code : Code) (position : ℕ) (row : Instruction)
+    : Type 0 where
+  pub whole : IsLegible store code
+  pub inside : IsInside store code position row
+  pub has_flags : HasFlags row
+
+abbrev pub HasRoomFor : Homes → Code → Type 0
+HasRoomFor it code =
+    (length it.values ≡ code.instructions.len) × (length it.next_sets ≡ code.variables.len)
+
+abbrev pub HasFewLocals : Code → Type 0
+HasFewLocals code = code.parameter_count + code.variables.len < 2 ^ 32
+
+-- ## Values that have a local
+
+-- The first `count` values are in the locals of their own numbers.
+abbrev pub with_parameters : List Usage → (count : ℕ) → List Usage
+with_parameters values zero = values
+with_parameters values (suc last) =
+    let earlier = with_parameters values last in
+    set earlier last (record (usage_at earlier last) { home = last })
+
+abbrev pub HasHome : List Usage → (value : ℕ) → Type 0
+HasHome values value = ¬ ((usage_at values value).home ≡ no_home)
+
+abbrev pub IsHoused : List Usage → (value : ℕ) → Type 0
+IsHoused values value = value < 2 ^ 31 → HasHome values value
+
+abbrev pub CanLend : List Usage → Type 0
+CanLend values = (value : ℕ) → ¬ ((usage_at values value).lends ≡ no_home) → HasHome values value
+
+pub record KeepsHomes (old new : List Usage) : Type 0 where
+  pub homes : (value : ℕ) → HasHome old value → HasHome new value
+  pub lenders : CanLend old → CanLend new
+
+abbrev pub GivesHome : (old new : List Usage) (value : ℕ) → Type 0
+GivesHome old new value = KeepsHomes old new × (CanLend old → HasHome new value)
+
+-- The value may take over the local of the earlier one.
+pub record IsSpare (values : List Usage) (value term earlier : ℕ) : Type 0 where
+  pub is_earlier : earlier < value
+  pub lends : (usage_at values earlier).lends ≡ term
+  pub is_over : (usage_at values earlier).last < value
+
+mod _ (store : Store) where
+  abbrev pub AreListedHoused : List Usage → (start len : ℕ) → Type 0
+  AreListedHoused values start len =
+      (index : ℕ)
+      → (start ≤ index) × (index < start + len)
+      → IsHoused values (get_or store.lists index 0)
+
+  mod _ (code : Code) (values : List Usage) where
+    -- Each row before `here` that can be read by name has been given its local.
+    pub record AreHoused (here : ℕ) : Type 0 where
+      pub unfolded :
+          AreUnfolded
+            (tables_of store)
+            (rows_in store code)
+            λ value. (usage_at values value).is_folded
+      pub homes : (value : ℕ)
+          → value < here
+          → can_be_read (op_at (rows_in store code) value) ≡ true
+          → (usage_at values value).is_folded ≡ false
+          → HasHome values value
+      pub lenders : CanLend values
+
+    -- What a step of a place reads.
+    abbrev pub IsHousedStep : Instruction → Type 0
+    IsHousedStep row =
+        (position : ℕ) × IsInside store code position row
+        × AreHoused position
+        × (reads_b (op_of row.op) ≡ true → IsHoused values row.b)
+
+-- ## What the scan finds
+
+-- The code has a meaning, in this frame.
+pub record IsFrameOf (store : Store) (code : Code) (it : Frame) : Type 0 where
+  pub tables : it.store ≡ tables_of store
+  pub listing : it.listing ≡ listing_of (tables_of store) (code_of code)
+  pub counts :
+      (it.parameter_count ≡ code.parameter_count) × (it.variable_count ≡ code.variables.len)
+  pub is_inside :
+      (code.instructions.start + code.instructions.len ≤ length store.instructions)
+      × (code.variables.start + code.variables.len ≤ length store.lists)
+  pub is_small : IsSmall store
+  pub has_few_variables : HasFewLocals code
+  pub has_flags : Each HasFlags store.instructions
+  pub rows : AreRows it
+
+pub record IsStoredAt (store : Store) (code : Code) (position : ℕ) (row : Instruction)
+    : Type 0 where
+  pub is :
+      (code.instructions.start + position) < length store.instructions
+      → get_elem? store.instructions (code.instructions.start + position) ≡ Some row
+
+pub record IsRowAt (it : Frame) (position : ℕ) (row : Instruction) : Type 0 where
+  pub is_inside : position < length it.listing
+  pub is : at it position ≡ instruction_of row
+  pub has_flags : HasFlags row
+
+abbrev pub Suits : Op → (HasSameType : Type 0) → Type 0
+Suits Op.parameter _ = ⊥
+Suits Op.get _ = ⊥
+Suits Op.storage _ = ⊥
+Suits Op.call HasSameType = HasSameType
+Suits Op.other HasSameType = HasSameType
+Suits _ _ = Unit
+
+-- The value that a `Set` moves may be computed in the variable.
+abbrev pub MayMove : Store → Code → (set : Instruction) → Type 0
+MayMove store code set =
+    (source : Instruction) × IsStoredAt store code set.a source
+    × Suits (op_of source.op) (source.ty ≡ get_or store.lists (code.variables.start + set.c) 0)
+
+pub record HaveRoom (old new : Homes) : Type 0 where
+  pub values : length new.values ≡ length old.values
+  pub next_sets : length new.next_sets ≡ length old.next_sets
+
+abbrev pub Raises : (old new : Homes) (value position places : ℕ) → Type 0
+Raises old new value position places =
+    HaveRoom old new
+    × Notes (scan_of old) (scan_of new) position (λ other. other ≡ value)
+        λ other. (other ≡ value) × (places ≡ no_home)
+
+abbrev pub NotesUse : (old new : Homes) (value position places : ℕ) → Type 0
+NotesUse old new value position places =
+    HaveRoom old new
+    × Notes (scan_of old) (scan_of new) position
+        (λ other. (other ≡ value) × (other < length old.values))
+        λ other. (other ≡ value) × (other < length old.values) × (places ≡ no_home)
+
+abbrev pub OffersHome : (old new : Homes) (value number : ℕ) → Code → Type 0
+OffersHome old new value number code =
+    HaveRoom old new
+    × Offers (scan_of old) (scan_of new) value number (code.parameter_count + number)
+
+abbrev pub IsScannedTo : Store → Code → Frame → (done : ℕ) → Homes → Type 0
+IsScannedTo store code it done homes = IsScanned it (variables_of store code) done (scan_of homes)
+
+abbrev pub ScansRow :
+    Store → Code → (old new : Homes) → Instruction → (position : ℕ) (Is : Op → Type 0) → Type 0
+ScansRow store code old new row position Is =
+    (it : Frame)
+    → IsFrameOf store code it
+    → IsRowAt it position row
+    → Is (instruction_of row).op
+    → (length old.next_sets ≡ code.variables.len) × (position < length old.values)
+    → IsScannedTo store code it (suc position) old
+    → IsScannedTo store code it position new
+
+-- What `decide` leaves for the operands: where they are read, and how `a` is.
+pub record DecidesRow (old new : Homes) (it : Frame) (here position places : ℕ) : Type 0 where
+  pub only_folds : scan_of new ≡ record (scan_of old) { folds = (scan_of new).folds }
+  pub decides : Decides it (scan_of old) (scan_of new) here position
+  pub plain :
+      let row = at it here in
+      (is_access row.op ≡ false) ⊎ ¬ ((at it row.a).ty ≡ row.c)
+      → (row.a < here) × (row.a < 2 ^ 31)
+      → places ≡ no_home
+
+abbrev pub NotesList : (old new : Homes) (position : ℕ) (values : List ℕ) → Type 0
+NotesList old new position values =
+    let Listed = λ (it : ℕ). IsIn it values × (it < length old.values) in
+    Notes (scan_of old) (scan_of new) position Listed Listed

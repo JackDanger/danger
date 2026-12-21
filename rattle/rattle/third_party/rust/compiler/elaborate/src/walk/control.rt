@@ -1,0 +1,451 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Conditions, loops and jumps.
+
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use IsSettled, OwesValue, Settles };
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    CanExit, Has, HasAny, HasExpr, HasPattern, HasTy, HasValue, IsReady, depth_of
+};
+
+use crate::draft::{Cleanup, Depth, Target};
+use crate::op::{Name, Op, Rvalue, Value};
+use crate::place::{Place, Use};
+use crate::walk::task::Task;
+use crate::walk::tasks::{Tasks, then};
+use crate::walk::{Destination, Walk, Way};
+use crate::{Error, Flaw};
+use base::Span;
+use typeck::{Expr, ExprKind, Label, Origin, Pattern, UnaryOp};
+use types::{LangItem, Ty};
+
+pub(crate) fn name_for(origin: Origin) -> Name {
+    match origin {
+        Origin::AsIs => Name::None,
+        Origin::While => Name::While,
+        Origin::For => Name::For,
+        Origin::Question => Name::Question,
+    }
+}
+
+impl<'a> Walk<'a> {
+    pub(crate) fn if_else(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        destination: Destination,
+        span: Span,
+        condition: Expr,
+        on_true: Expr,
+        on_false: Expr,
+    )
+        requires destination { HasAny self.old destination }
+        requires known {
+            IsReady self.old
+            × HasExpr self.old condition
+            × HasExpr self.old on_true
+            × HasExpr self.old on_false
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if !self.has_exits(condition) {
+            return then!(self, todo, after self.test_value(todo, condition), [
+                Task::Branch(destination, span, self.subject_of(condition), on_true, on_false)
+            ]);
+        }
+
+        let end = self.open.draft.open(span, Name::None, Op::Block);
+        let otherwise = self.open.draft.open(span, Name::None, Op::Block);
+        let keeper = self.open.draft.keeper();
+        self.open.draft.open_scope(span);
+        if self.tree.settings().late_temporaries
+            && let ExprKind::Let(..) = self.tree.kind(condition)
+        {
+            self.open.draft.set_keeper(keeper);
+        }
+        then!(self, todo, after self.condition(todo, condition, otherwise), [
+            Task::Scoped(destination, on_true),
+            Task::CloseScope(self.tree.span(on_true)),
+            Task::Exit(span, end),
+            Task::Close(span),
+            Task::Scoped(destination, on_false),
+            Task::Close(span),
+        ]);
+    }
+
+    pub(crate) fn branch(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        destination: Destination,
+        span: Span,
+        name: Name,
+        value: Value,
+        on_true: Expr,
+        on_false: Expr,
+    )
+        requires destination { HasAny self.old destination }
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × HasExpr self.old on_true × HasExpr self.old on_false }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.open.draft.open(span, name, Op::Branch(value));
+        then!(self, todo, after self.scoped(todo, destination, on_true), [
+            Task::Otherwise(span),
+            Task::Scoped(destination, on_false),
+            Task::Close(span),
+        ]);
+    }
+
+    /// `&&` or `||` as a value.
+    pub(crate) fn truth_of(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        destination: Destination,
+        condition: Expr,
+    )
+        requires destination { HasAny self.old destination }
+        requires known { IsReady self.old × HasExpr self.old condition }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let span = self.tree.span(condition);
+        let result = self.or_temporary(destination, condition);
+
+        let end = self.open.draft.open(span, Name::None, Op::Block);
+        let otherwise = self.open.draft.open(span, Name::None, Op::Block);
+        let boolean = self.cx.types.boolean();
+        then!(self, todo, after self.condition(todo, condition, otherwise), [
+            Task::Push(span, Op::Assign(result, Rvalue::Value(Value::Constant(boolean, 1)))),
+            Task::Exit(span, end),
+            Task::Close(span),
+            Task::Push(span, Op::Assign(result, Rvalue::Value(Value::Constant(boolean, 0)))),
+            Task::Close(span),
+        ]);
+    }
+
+    /// Goes on if the condition holds. Its bindings join the innermost scope.
+    pub(crate) fn condition(&mut self, todo: &mut Tasks<'a>, condition: Expr, otherwise: Depth)
+        requires otherwise { otherwise < depth_of self.old }
+        requires known { IsReady self.old × HasExpr self.old condition }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let span = self.tree.span(condition);
+        match self.tree.kind(condition) {
+            ExprKind::And(left, right) => {
+                then!(
+                    self,
+                    todo,
+                    [
+                        Task::Condition(left, otherwise),
+                        Task::Condition(right, otherwise)
+                    ]
+                );
+            }
+            ExprKind::Or(left, right) => {
+                let holds = self.open.draft.open(span, Name::None, Op::Block);
+                let next = self.open.draft.open(span, Name::None, Op::Block);
+                then!(
+                    self,
+                    todo,
+                    [
+                        Task::Condition(left, next),
+                        Task::Exit(span, holds),
+                        Task::Close(span),
+                        Task::Condition(right, otherwise),
+                        Task::Close(span),
+                    ]
+                );
+            }
+            ExprKind::Unary(UnaryOp::Not, inner) if self.has_exits(inner) => {
+                let holds = self.open.draft.open(span, Name::None, Op::Block);
+                then!(
+                    self,
+                    todo,
+                    [
+                        Task::Condition(inner, holds),
+                        Task::Jump(span, otherwise),
+                        Task::Close(span),
+                    ]
+                );
+            }
+            ExprKind::Let(pattern, scrutinee) => {
+                let need = self.need_of(pattern);
+                then!(self, todo, after self.place_for_fields(todo, scrutinee, need), [
+                    Task::LetCondition(pattern, scrutinee, otherwise)
+                ]);
+            }
+            _ => then!(self, todo, after self.test_value(todo, condition), [
+                Task::GoOnIf(span, self.subject_of(condition), Some(otherwise))
+            ]),
+        }
+    }
+
+    pub(crate) fn let_condition(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        pattern: Pattern,
+        scrutinee: Expr,
+        place: Place,
+        otherwise: Depth,
+    )
+        requires place { Has self.old place }
+        requires otherwise { otherwise < depth_of self.old }
+        requires known {
+            IsReady self.old × HasPattern self.old pattern × HasExpr self.old scrutinee
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        // A closure captures all of what an `if let` looks at.
+        let ty = self.tree.ty(scrutinee);
+        if self.cx.access(ty).is_none() && self.cx.lang_of(ty) != Some(LangItem::MutSlice) {
+            self.open.draft.mark(place, Use::Read);
+        }
+        let scope = self.open.draft.innermost_scope();
+        self.declare_unless_shared(scope, pattern);
+        then!(self, todo, after self.match_pattern(todo, pattern, place, Some(otherwise)), [
+            Task::ReleaseBindingsLater(scope, pattern)
+        ]);
+    }
+
+    pub(crate) fn go_on_if(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        span: Span,
+        name: Name,
+        value: Value,
+        otherwise: Option<Depth>,
+    )
+        requires value { HasValue self.old value }
+        requires otherwise { CanExit self.old otherwise }
+        requires known { IsReady self.old }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.open.draft.open(span, name, Op::Branch(value));
+        self.open.draft.otherwise(span);
+        then!(self, todo, after self.fail(todo, span, otherwise), [Task::Close(span)]);
+    }
+
+    /// With no target, a test can't fail.
+    pub(crate) fn fail(&mut self, todo: &mut Tasks<'a>, span: Span, otherwise: Option<Depth>)
+        requires otherwise { CanExit self.old otherwise }
+        requires known { IsReady self.old }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match otherwise {
+            Some(target) => self.jump(todo, span, target),
+            None => self.push(span, Op::Unreachable),
+        }
+    }
+
+    /// A `bool` whose temporaries end before it is tested.
+    fn test_value(&mut self, todo: &mut Tasks<'a>, condition: Expr)
+        requires known { IsReady self.old × HasExpr self.old condition }
+        requires todo { OwesValue self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if matches!(
+            self.tree.kind(condition),
+            ExprKind::Constant(_) | ExprKind::Variable(_)
+        ) {
+            return self.last_operand(todo, condition);
+        }
+        let result = self.temporary(self.tree.span(condition), self.cx.types.boolean());
+        todo.give_value(self, Value::Move(result));
+        todo.push(self, Task::Scoped(Some(result), condition));
+    }
+
+    fn has_exits(&self, condition: Expr) -> bool
+        requires known { IsReady self.now × HasExpr self.now condition }
+    {
+        let mut kind = self.tree.kind(condition);
+        while let ExprKind::Unary(UnaryOp::Not, inner) = kind {
+            kind = self.tree.kind(inner);
+        }
+        matches!(
+            kind,
+            ExprKind::And(..) | ExprKind::Or(..) | ExprKind::Let(..)
+        )
+    }
+
+    /// The first variable that a test binds or looks at.
+    fn subject_of(&self, expr: Expr) -> Name
+        requires known { IsReady self.now × HasExpr self.now expr }
+    {
+        let mut current = expr;
+        loop {
+            current = match self.tree.kind(current) {
+                ExprKind::Let(pattern, _) => return self.first_binding(pattern),
+                ExprKind::Match(Origin::For, _, arms) => {
+                    let mut name = Name::None;
+                    for arm in self.tree.arms(arms) {
+                        if let Name::Written(_) = self.first_binding(arm.pattern()) {
+                            name = self.first_binding(arm.pattern());
+                        }
+                    }
+                    return name;
+                }
+                ExprKind::If(first, _, _)
+                | ExprKind::And(first, _)
+                | ExprKind::Or(first, _)
+                | ExprKind::Binary(_, first, _)
+                | ExprKind::Unary(_, first)
+                | ExprKind::Borrow(_, first)
+                | ExprKind::Reserve(first) => first,
+                ExprKind::Call(_, arguments) => match self.tree.exprs(arguments).first() {
+                    Some(&first) => first,
+                    None => return Name::None,
+                },
+                _ => return self.name_of(current),
+            };
+        }
+    }
+
+    pub(crate) fn labeled(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        destination: Destination,
+        span: Span,
+        label: Label,
+        inner: Expr,
+    )
+        requires destination { HasAny self.old destination }
+        requires known { IsReady self.old × HasExpr self.old inner }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (name, end) = (Name::Written(label.name()), Target::Break(label.id()));
+        self.open
+            .draft
+            .open_labeled(end, destination, span, name, Op::Block);
+        then!(
+            self,
+            todo,
+            [Task::Expr(destination, inner), Task::Close(span)]
+        );
+    }
+
+    pub(crate) fn repeat(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        destination: Destination,
+        span: Span,
+        origin: Origin,
+        label: Label,
+        inner: Expr,
+    )
+        requires destination { HasAny self.old destination }
+        requires known { IsReady self.old × HasExpr self.old inner }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let is_labeled = label.name().len() > 0;
+        let name = if is_labeled || origin == Origin::AsIs {
+            Name::Written(label.name())
+        } else {
+            self.subject_of(inner)
+        };
+
+        let (end, top) = (Target::Break(label.id()), Target::Continue(label.id()));
+        self.open
+            .draft
+            .open_labeled(end, destination, span, name_for(origin), Op::Block);
+        self.open
+            .draft
+            .open_labeled(top, None, span, name, Op::Loop);
+        then!(
+            self,
+            todo,
+            [
+                Task::Scoped(None, inner),
+                Task::Close(span),
+                Task::Close(span)
+            ]
+        );
+    }
+
+    pub(crate) fn with_finally(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        destination: Destination,
+        span: Span,
+        inner: Expr,
+        cleanup: Expr,
+    )
+        requires destination { HasAny self.old destination }
+        requires known { IsReady self.old × HasExpr self.old inner × HasExpr self.old cleanup }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let scope = self.open.draft.open_scope(span);
+        self.open.draft.schedule(scope, Cleanup::Finally(cleanup));
+        then!(
+            self,
+            todo,
+            [Task::Scoped(destination, inner), Task::CloseScope(span)]
+        );
+    }
+
+    pub(crate) fn break_out(&mut self, todo: &mut Tasks<'a>, span: Span, label: Label, value: Expr)
+        requires known { IsReady self.old × HasExpr self.old value }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let Some((end, destination)) = self.open.draft.find(Target::Break(label.id())) else {
+            return self.cx.flaw(span, Flaw::MissingTarget);
+        };
+        then!(
+            self,
+            todo,
+            [Task::Expr(destination, value), Task::Jump(span, end)]
+        );
+    }
+
+    pub(crate) fn continue_loop(&mut self, todo: &mut Tasks<'a>, span: Span, label: Label)
+        requires known { IsReady self.old }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match self.open.draft.find(Target::Continue(label.id())) {
+            Some((top, _)) => self.jump(todo, span, top),
+            None => self.cx.flaw(span, Flaw::MissingTarget),
+        }
+    }
+
+    pub(crate) fn return_value(&mut self, todo: &mut Tasks<'a>, span: Span, value: Expr)
+        requires known { IsReady self.old × HasExpr self.old value }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if self.open.floor > 0 {
+            return self.cx.report(span, Error::JumpOutOfFinally);
+        }
+        let ty = self.tree.ty(value);
+        match self.start_operand(value, false) {
+            Ok(result) => self.finish_return(todo, span, ty, result),
+            Err(rest) => then!(self, todo, after self.finish_operand(todo, value, rest), [
+                Task::Return(span, ty)
+            ]),
+        }
+    }
+
+    pub(crate) fn finish_return(&mut self, todo: &mut Tasks<'a>, span: Span, ty: Ty, value: Value)
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × HasTy self.old ty }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let mut result = value;
+        // The variable may end before the return reads it.
+        if let Value::Copy(_) = result {
+            result = self.computed(span, ty, Rvalue::Value(result));
+        }
+
+        self.used(result);
+        self.leave(todo, span, Way::Return(result));
+    }
+}

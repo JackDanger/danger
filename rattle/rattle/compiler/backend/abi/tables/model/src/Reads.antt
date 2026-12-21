@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What compiled code finds when it reads a table. A backend's proof assumes only this and `Queries`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Expressions use impl_of
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Impl
+from RattleLanguage.Types use Concrete, a_const
+from RattleLanguage.Value use Callee
+from RattleTables.Executable use Executable, IsCodeFor, IsPlaced, IsSharedWord, needs_of, number_at
+from RattleTables.Format use
+    code_slot, constant_head, first_address, first_argument, first_part, info_at, uncallable_head
+from RattleTables.Metadata use HasLayout, is_scalar_type
+from RattleTables.Prepared use IsStarted, address_of, part_at
+from RattleTables.Requests use Needs, in_slot
+from RattleTables.Table use
+    Item, Table, descriptor, function_item, globals, slot_at, uncallable, value_table, vtable,
+    word_at
+from RattleTables.View use IsSet, PointsTo, Represents, View
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+mod _ (executable : Executable) (view : View) where
+  -- Code tests only a slot 0 or a vtable's part while it may be empty.
+  pub data IsAwaited (address : ℕ) : Type 0 where
+    first_slot : (own : ℕ) (table : Table) (needs : Needs)
+        → view.table_at own ≡ some table
+        → needs_of executable table ≡ some needs
+        → 0 < needs.slot_count
+        → address ≡ address_of table own (in_slot 0)
+        → IsAwaited address
+    vtable_part : (own : ℕ) (witness : Concrete) (impl : Impl) (index : ℕ)
+        → view.table_at own ≡ some (vtable witness)
+        → impl_of executable.program.declarations witness ≡ some impl
+        → index < length impl.parts
+        → address ≡ word_at own (first_part + index)
+        → IsAwaited address
+
+  -- The word can be loaded, and is zero unless it is filled.
+  abbrev pub CanRead : (address : ℕ) → Type 0
+  CanRead address =
+      (IsSharedWord executable address × IsAwaited address) ⊎ (is_some (view.word address) ≡ true)
+
+  pub record IsValue (table : ℕ) (value : Concrete) : Type 0 where
+    pub if_const : (n : ℕ) → value ≡ a_const n → view.word (word_at table first_argument) ≡ some n
+    -- A thunk asks whether a type is a scalar, before anything has laid it out.
+    pub head : ℕ
+    pub has_head : view.word table ≡ some head
+    pub if_scalar : is_scalar_type value ≡ true → head ≡ constant_head
+    pub if_constant :
+        head ≡ constant_head
+        → HasLayout executable.program.declarations view.word table value
+          ⊎ ((is_scalar_type value ≡ false) × (view.word (slot_at table info_at) ≡ some 0))
+
+  pub record IsVtable (address : ℕ) (witness : Concrete) : Type 0 where
+    pub has_witness : PointsTo view (word_at address first_argument) witness
+    pub too_deep : (impl : Impl) (index : ℕ)
+        → impl_of executable.program.declarations witness ≡ some impl
+        → index < length impl.parts
+        → part_at executable view witness index ≡ none
+        → CanRead (word_at address (first_part + index))
+          × ¬ IsSet view (word_at address (first_part + index))
+
+  pub record HasSlots (address : ℕ) (table : Table) : Type 0 where
+    pub if_none : (needs : Needs)
+        → needs_of executable table ≡ some needs
+        → needs.slot_count ≡ 0
+        → IsStarted executable view address table
+    pub if_any : (needs : Needs)
+        → needs_of executable table ≡ some needs
+        → 0 < needs.slot_count
+        → CanRead (address_of table address (in_slot 0))
+          × (IsSet view (address_of table address (in_slot 0))
+              → IsStarted executable view address table)
+
+  pub record IsDescriptor (address : ℕ) (callee : Callee) : Type 0 where
+    pub code :
+        (n : ℕ) × IsCodeFor executable callee n × (view.word (slot_at address code_slot) ≡ some n)
+    pub arguments : (index : ℕ) (value : Concrete)
+        → get_elem? callee.generic_args index ≡ some value
+        → PointsTo view (word_at address (first_argument + index)) value
+    pub slots : HasSlots address (descriptor callee)
+    pub has_needs :
+        0 < length callee.generic_args → is_some (executable.needs (function_item callee.id)) ≡ true
+
+  abbrev pub Overflows : (address head : ℕ) → Type 0
+  Overflows address head =
+      (view.word address ≡ some head)
+      × (view.word (slot_at address code_slot) ≡ some executable.overflow_address)
+
+  abbrev pub IsTable : (address : ℕ) → Table → Type 0
+  IsTable address (value_table value) = IsValue address value
+  IsTable address (vtable witness) = IsVtable address witness
+  IsTable address (descriptor callee) = IsDescriptor address callee
+  IsTable address uncallable = Overflows address uncallable_head
+  IsTable address table = HasSlots address table
+
+  pub record AreTables : Type 0 where
+    pub is_placed : IsPlaced executable
+    -- A constant table's words are the executable's own.
+    pub words : (address n : ℕ)
+        → view.word address ≡ some n
+        → n < 2 ^ 64 × (IsSharedWord executable address ⊎ (number_at executable 8 address ≡ some n))
+    pub tables : (address : ℕ) (table : Table)
+        → view.table_at address ≡ some table
+        → first_address ≤ address × address < 2 ^ 47 × IsTable address table
+    pub has_globals : (item : Item) (address : ℕ)
+        → executable.globals_address item ≡ some address
+        → view.table_at address ≡ some (globals item)
+    -- So comparing addresses compares witnesses.
+    pub is_unique :
+        (a b : ℕ) (value : Concrete) → Represents view a value → Represents view b value → a ≡ b

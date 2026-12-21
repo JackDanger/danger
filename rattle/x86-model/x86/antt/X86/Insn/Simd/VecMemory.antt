@@ -1,0 +1,370 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Masks, and vectors in memory. An inactive lane is not loaded or stored and does not fault, but
+-- processors differ in what they check and translate around the active ones.
+use X86.Arith.Lanes.{setLanes}
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size, Size16Up, bits as Size-bits, bytes as Size-bytes, eqSize, eqSize16Up}
+use X86.Base.Size.Size.{b8}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  accessesReorder, firstLaneBeforeAlignment, laterFaultFirst, loadsReorder, maskedAlignmentChecked,
+  maskedFaultAnywhere, maskedMadeWhole, maskedRangeFirst, maskedStoreProbesEnds, maskedTriedWhole,
+  maskedWholeAligned, partOrderFree, partialStoreOnFault, repeatedLoads, storesReorder,
+  unselectedLaneTranslated, upperHalfApart, wideStoreHalvesApart, wrapFree,
+}
+use X86.Config.Quirk.Quirk.{lanesWrap, maskedOperandAlignment, opmaskLanesApart}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqBits, eqNat, false, inl, inr, modNat, mulNat, none, subNat,
+  true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌|||◌, ◌||◌,
+  ◌∷◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-plus, checkAlignedWrap, effectiveAddress, linearPart, linearStart, locateMem,
+  locateWrapping, overhang, readWide, writeWide,
+}
+use X86.Machine.Memory.{StoreKind}
+use X86.Machine.Memory.StoreKind.{plain}
+use X86.Sem.Access.{checksAlignment, linearAddress, load, locatePages}
+use X86.Sem.Breakpoint.{rangeHits, watchRange}
+use X86.Sem.Fault.{alignmentFault}
+use X86.Sem.Interleave.{Prog-shuffle}
+use X86.Sem.Order.{loadInTurn}
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, Piece}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBool, anyOf, attempt, cpu, lift, maybe, modifyRegs, parUnder, pure, quirk, raise, regs,
+  shows, showsIf, unlessShown, unlessShownIf, usuallyIf, void, when, whenShown, whenShownIf, ◌>>=◌,
+  ◌>>◌,
+}
+use X86.State.Mode.{Regs-in64BitMode}
+use X86.State.Regs.{KReg, Seg, eqKReg}
+use X86.State.Translation.{AccessKind, eqAccessKind}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.List
+use X86.Std.Sum
+use X86.Syntax.Operand.{AddrOrigin, Address, Masking}
+use X86.Syntax.VecShape.{Shape, Shape-lanes, Writemask-reg}
+
+unfoldable pub readMask : (k : KReg) → Sem (Bits 64)
+readMask k = do pure (Table.get (← regs).mask k)
+
+unfoldable pub writeMask : (k : KReg) (x : Bits 64) → Sem Unit
+writeMask k x = modifyRegs λ r. record r { mask = Table.set r.mask k x }
+
+unfoldable pub activeAmong : (lanes : List Nat) → Masking → Sem (List Nat)
+activeAmong lanes Masking.none = pure lanes
+activeAmong lanes (Masking.merge k) = do
+  pure (List.filter (Bits.bit (← readMask (Writemask-reg k))) lanes)
+activeAmong lanes (Masking.zero k) = do
+  pure (List.filter (Bits.bit (← readMask (Writemask-reg k))) lanes)
+
+unfoldable pub activeLanes : (s : Shape) → Sem (List Nat)
+activeLanes s = activeAmong (Shape-lanes s) s.masking
+
+-- The active lanes of an operand of `n` bits, which may be narrower than the vector.
+abbrev pub activeWithin : (s : Shape) (n : Nat) → Sem (List Nat)
+activeWithin s n = activeAmong (List.range (n / Size-bits s.lane)) s.masking
+
+-- ## Single lanes
+
+-- Single lanes are exempt from alignment checking.
+unfoldable pub locateLane :
+    (lane : Size) (seg : Seg) (offset : Bits 64) (kind : AccessKind) → Sem Loc
+locateLane lane seg offset kind = do
+  locatePages (← linearAddress seg offset (Size-bytes lane) kind) (Size-bytes lane) kind
+
+-- The same operand, with no part that wraps.
+unfoldable pub unwrapped : (a : Address) → Sem Address
+unwrapped a = do
+  pure (record {
+    seg = a.seg;
+    origin = AddrOrigin.regs none none;
+    disp = (← effectiveAddress a);
+    addressSize = Size16Up.b64;
+  })
+
+-- The operand as its lanes see it. Only lanes that are `apart` may wrap, within 64 bytes.
+unfoldable pub laneBase : (apart : Sem Bool) (a : Address) → Sem Address
+laneBase apart a = do
+  if (← overhang a 64) == 0 then pure a else do if (← apart) then pure a else unwrapped a
+
+unfoldable pub opmaskBase : (a : Address) → Sem Address
+opmaskBase a = laneBase (quirk opmaskLanesApart) a
+
+-- Whether a lane past the end of the address range usually wraps.
+unfoldable pub laneWraps : (a : Address) → Sem Bool
+laneWraps a = do
+  pure ((a.addressSize == Size16Up.b32 && ! Regs-in64BitMode (← regs)) || (← quirk lanesWrap))
+
+unfoldable pub lanePiece : (lane : Size) (a : Address) (kind : AccessKind) (i : Nat) → Sem Piece
+lanePiece lane a kind i = do
+  pure (record {
+    offset = i * Size-bytes lane;
+    loc = (← locateWrapping (← laneWraps a) a (i * Size-bytes lane) (Size-bytes lane) kind);
+  })
+
+-- Check one byte, anywhere in the given lanes.
+unfoldable pub probeAnyByte :
+    (lane : Size) (a : Address) (kind : AccessKind) (lanes : List Nat) → Sem Unit
+probeAnyByte lane a kind lanes = whenShown maskedFaultAnywhere do
+  let bytes = List.flatMap (λ i. List.range' (i * Size-bytes lane) (Size-bytes lane)) lanes
+  void (lanePiece b8 a kind (← anyOf (List.headD bytes 0) (List.drop 1 bytes)))
+
+-- A fault may report any byte that faults, before or after lower lanes are translated.
+unfoldable pub lanePieces :
+    (lane : Size) (a : Address) (kind : AccessKind) (lanes : List Nat) → Sem (List Piece)
+lanePieces lane a kind lanes = do
+  whenShownIf accessesReorder (1 <ᵇ List.length lanes) (probeAnyByte lane a kind lanes)
+  elim (← attempt (Sem.mapM (lanePiece lane a kind) lanes)) [
+    | inr pieces ↦ do
+      let order = if kind == write then storesReorder else loadsReorder
+      lift (Physical.unordered (← cpu) Atomicity.lane (kind == write) order pieces)
+    | inl e ↦ do probeAnyByte lane a kind lanes; raise e
+  ]
+
+-- The two end bytes of the given lanes.
+unfoldable pub laneEnds : (lane : Size) (lanes : List Nat) → List Nat
+laneEnds lane lanes =
+    List.map (◌* Size-bytes lane) (List.take 1 lanes)
+    ++ List.map (λ i. (i + 1) * Size-bytes lane - 1) (List.take 1 (List.reverse lanes))
+
+-- Check the first and last byte of the lanes against the segment. One past the end of the address
+-- range may be left until it is accessed.
+unfoldable pub checkLaneRange :
+    (lane : Size) (a : Address) (kind : AccessKind) (lanes : List Nat) → Sem Unit
+checkLaneRange lane a kind lanes = whenShown maskedRangeFirst do
+  Sem.forM
+      (λ k. do
+        let beyond = (← overhang a (k + 1)) != 0
+        if (← usuallyIf wrapFree (← laneWraps a) beyond)
+            then void (linearPart (Address-plus a k) 0 1 kind)
+            else unlessShownIf wrapFree beyond (void (linearPart a k 1 kind)))
+      (laneEnds lane lanes)
+
+unfoldable pub probeEnds : (lane : Size) (a : Address) (lanes : List Nat) → Sem Unit
+probeEnds lane a lanes = do
+  checkLaneRange lane a write lanes
+  whenShown maskedStoreProbesEnds
+      (Sem.forM (λ k. void (lanePiece b8 a write k)) (laneEnds lane lanes))
+
+unfoldable pub loadChecked : (n : Nat) (lane : Size) (a : Address) (lanes : List Nat) → Sem (Bits n)
+loadChecked n lane a lanes = do lift (Physical.loadPieces n (← lanePieces lane a read lanes))
+
+-- The given lanes of memory, and zero elsewhere. Each may be translated just before its load.
+unfoldable pub loadLanes : (n : Nat) (lane : Size) (a : Address) (lanes : List Nat) → Sem (Bits n)
+loadLanes n lane a lanes = do
+  checkLaneRange lane a read lanes
+  if (← showsIf accessesReorder (1 <ᵇ List.length lanes))
+      then do
+        values ←
+            Sem.mapM (λ i. loadChecked n lane a [ i ])
+              (← lift (Prog-shuffle maskedFaultAnywhere lanes))
+        pure (List.foldl ◌|||◌ (0 # n) values)
+      else loadChecked n lane a lanes
+
+unfoldable pub storeChecked :
+    {n : Nat} (kind : StoreKind) (lane : Size) (a : Address) (x : Bits n) (lanes : List Nat)
+    → Sem Unit
+storeChecked kind lane a x lanes = do
+  lift (Physical.storePieces kind x (← lanePieces lane a write lanes))
+
+-- Past the end of the address range, lanes may be checked and stored one at a time.
+unfoldable pub storeLanes :
+    {n : Nat} (lane : Size) (a : Address) (lanes : List Nat) (x : Bits n) → Sem Unit
+storeLanes {n} lane a lanes x = do
+  probeEnds lane a lanes
+  singly ← if (← overhang a (n / 8)) == 0 then pure false else anyBool
+  if singly then Sem.forM (λ i. storeChecked plain lane a x [ i ]) lanes else do
+    if (← shows partialStoreOnFault)
+        then do
+          unlessShown laterFaultFirst (void (lanePieces lane a write lanes))
+          Sem.forM (λ i. storeChecked plain lane a x [ i ])
+              (← lift (Prog-shuffle storesReorder lanes))
+        else storeChecked plain lane a x lanes
+
+-- ## Whole vectors
+
+-- Half `i` of an operand of `n` bits.
+abbrev pub Address-half : (a : Address) (n i : Nat) → Address
+Address-half a n i = Address-plus a (n / 16 * i)
+
+abbrev pub checkHalves : (n : Nat) (a : Address) → Sem Unit
+checkHalves n a = Sem.forM (λ i. void (locateMem (Address-half a n i) (n / 16) write)) [ 0, 1 ]
+
+-- Whether an operand of `n` bits is two accesses, each with its own address and checks.
+unfoldable pub inHalves : (n : Nat) (kind : AccessKind) → Sem Bool
+inHalves n kind =
+    showsIf (if n == 512 && kind == write then wideStoreHalvesApart else upperHalfApart) (256 ≤ᵇ n)
+
+unfoldable pub loadUnmasked : (atomicity : Atomicity) (n : Nat) (a : Address) → Sem (Bits n)
+loadUnmasked atomicity n a = do
+  let half : Nat → Sem (Bits (n / 2)) = λ i. readWide atomicity (n / 2) (Address-half a n i)
+  if (← inHalves n read)
+      then do
+        (low, high) ← loadInTurn partOrderFree (half 0) (half 1)
+        pure (Bits.zext n (high +++ low))
+      else readWide atomicity n a
+
+unfoldable pub mustAlign : Atomicity → Bool
+mustAlign Atomicity.alignedMove = true
+mustAlign Atomicity.nonTemporal = true
+mustAlign _ = false
+
+unfoldable pub storeUnmasked :
+    {n : Nat} (atomicity : Atomicity) (kind : StoreKind) (a : Address) (x : Bits n) → Sem Unit
+storeUnmasked {n} atomicity kind a x = do
+  let half : Nat → Sem Unit =
+      λ i. writeWide atomicity kind (Address-half a n i) (Bits.lane x (n / 2) i)
+  when (n == 512 && mustAlign atomicity) (checkAlignedWrap a)
+  if (← inHalves n write)
+      then do
+        unlessShown partOrderFree (checkHalves n a)
+        void (parUnder storesReorder (half 0) (half 1))
+      else writeWide atomicity kind a x
+
+-- ## Masked vectors
+
+unfoldable pub succeeds : {α : Type 0} (m : Sem α) → Sem Bool
+succeeds m = do pure (Sum.isRight (← attempt m))
+
+unfoldable pub withoutAlignmentCheck : {α : Type 0} (m : Sem α) → Sem α
+withoutAlignmentCheck m = do
+  let am = (← regs).cr0.am
+  modifyRegs λ r. record r { cr0.am = false }
+  x ← m
+  modifyRegs λ r. record r { cr0.am = am }
+  pure x
+
+-- Try the access without its mask, and drop any fault. A hit in the lower half ends the try.
+-- Returns whether the operand was found in one piece.
+unfoldable pub tryWhole :
+    (watched : Sem Bool) (n : Nat) (a : Address) (kind : AccessKind) → Sem Bool
+tryWhole watched n a kind = do
+  start ← linearStart a
+  if (← inHalves n kind)
+      then do
+        low ← succeeds (locateMem a (n / 16) kind)
+        when (low && (← rangeHits start (n / 16) kind) == 0 # 4)
+            (void (succeeds (locateMem (Address-plus a (n / 16)) (n / 16) kind)))
+        pure false
+      else do
+        found ← succeeds (locateMem a (n / 8) kind)
+        when found (watchRange watched start (n / 8) kind)
+        pure found
+
+-- Either end of a masked operand, or of its lower half, may be translated, without a fault.
+unfoldable pub touchEnds : (n : Nat) (a : Address) (kind : AccessKind) → Sem Unit
+touchEnds n a kind =
+    whenShown unselectedLaneTranslated
+      (Sem.forM (λ i. maybe (void (attempt (lanePiece b8 a kind i)))) [ 0, n / 16 - 1, n / 8 - 1 ])
+
+-- A masked operand of `n` bits is also tried whole under `tried`.
+unfoldable pub touchUnder : (tried : Choice) (n : Nat) (a : Address) (kind : AccessKind) → Sem Unit
+touchUnder tried n a kind = do
+  whenShown tried (void (tryWhole (shows maskedMadeWhole) n a kind))
+  touchEnds n a kind
+
+unfoldable pub touchMasked : (n : Nat) (a : Address) (kind : AccessKind) → Sem Unit
+touchMasked n a kind = touchUnder maskedTriedWhole n a kind
+
+unfoldable pub checkElementRange : (lane : Size) (a : Address) → Masking → Sem Unit
+checkElementRange lane a Masking.none = pure tt
+checkElementRange lane a _ = checkLaneRange lane a read [ 0 ]
+
+-- One element of memory copied to the given lanes.
+unfoldable pub loadBroadcast :
+    (n : Nat) (lane : Size) (a : Address) (masking : Masking) → List Nat → Sem (Bits n)
+loadBroadcast n lane a masking [] = do touchMasked (Size-bits lane) a read; pure (0 # n)
+loadBroadcast n lane a masking (i ∷ rest) = do
+  checkElementRange lane a masking
+  loc ← locateMem a (Size-bytes lane) read
+  if (← shows repeatedLoads)
+      then do
+        let pieces = List.map (λ j. record { offset = j * Size-bytes lane; loc = loc }) (i ∷ rest)
+        shuffled ← lift (Physical.unordered (← cpu) Atomicity.ordinary false repeatedLoads pieces)
+        lift (Physical.loadPieces n shuffled)
+      else do
+        x ← load (Size-bits lane) loc
+        pure (setLanes (0 # n) (List.map (λ j. (j, x)) (i ∷ rest)))
+
+-- A misaligned masked operand of `n` bits may fault if some lane is accessed.
+unfoldable pub checkMaskedAlignment :
+    (n : Nat) (lane : Size) (a : Address) (kind : AccessKind) (lanes : List Nat) → Sem Unit
+checkMaskedAlignment n lane a kind lanes = do
+  let checked = n ≤ᵇ 64 || (← quirk maskedOperandAlignment)
+  let start = Bits.toNat (← linearStart a)
+  when (checked && checksAlignment (← regs) && start % (n / 8) != 0 && ! List.isEmpty lanes) do
+    checkLaneRange lane a kind lanes
+    whenShown firstLaneBeforeAlignment
+        (void (linearPart a (List.headD lanes 0 * Size-bytes lane) (Size-bytes lane) kind))
+    whenShown (if start % Size-bytes lane == 0 then maskedWholeAligned else maskedAlignmentChecked)
+        alignmentFault
+
+-- The active lanes of a masked memory operand of `n` bits.
+unfoldable pub maskedAccess :
+    (s : Shape) (n : Nat) (a : Address) (kind : AccessKind) → Sem (List Nat)
+maskedAccess s n a kind = do
+  lanes ← activeWithin s n
+  checkMaskedAlignment n s.lane a kind lanes
+  pure lanes
+
+-- The choice under which a masked operand is tried whole.
+unfoldable pub triedUnder : (n : Nat) (a : Address) → Atomicity → Sem Choice
+triedUnder n a Atomicity.alignedMove = do
+  let aligned = Bits.toNat (← linearStart a) % (n / 8) == 0
+  pure (if aligned then maskedTriedWhole else unselectedLaneTranslated)
+triedUnder n a _ = pure maskedTriedWhole
+
+unfoldable pub loadVec : (s : Shape) (atomicity : Atomicity) (n : Nat) (a : Address) → Sem (Bits n)
+loadVec s atomicity n a = elim s.masking [
+  | Masking.none ↦ loadUnmasked atomicity n a
+  | _ ↦ do
+    touchUnder (← triedUnder n a atomicity) n a read
+    a ← opmaskBase a
+    loadLanes n s.lane a (← maskedAccess s n a read)
+]
+
+-- Whether the upper half of a store wraps and both halves can be written.
+unfoldable pub halvesFound : (tried : Choice) (n : Nat) (a : Address) → Sem Bool
+halvesFound tried n a = do
+  if ! (← showsIf tried (n / 16 ≤ᵇ (← overhang a (n / 8))))
+      then pure false
+      else do if (← inHalves n write) then succeeds (checkHalves n a) else pure false
+
+unfoldable pub storeHalf : {n : Nat} (s : Shape) (a : Address) (x : Bits n) (i : Nat) → Sem Unit
+storeHalf {n} s a x i = do
+  let count = n / 2 / Size-bits s.lane
+  lanes ← activeAmong (List.range' (count * i) count) s.masking
+  half ← unwrapped (Address-half a n i)
+  storeLanes s.lane half (List.map (λ y. y - count * i) lanes) (Bits.lane x (n / 2) i)
+
+-- A 512-bit store of bytes may check its upper half again after it has stored the lower.
+unfoldable pub storeActive :
+    {n : Nat} (lane : Size) (a : Address) (lanes : List Nat) (x : Bits n) → Sem Unit
+storeActive {n} lane a lanes x = do
+  if (← showsIf partialStoreOnFault (n == 512 && lane == b8))
+      then do
+        probeEnds lane a lanes
+        void (lanePieces lane a write lanes)
+        storeChecked plain lane a x (List.filter (◌<ᵇ 32) lanes)
+        storeLanes lane a (List.filter (32 ≤ᵇ◌) lanes) x
+      else storeLanes lane a lanes x
+
+unfoldable pub storeVec :
+    {n : Nat} (s : Shape) (atomicity : Atomicity) (a : Address) (x : Bits n) → Sem Unit
+storeVec {n} s atomicity a x = elim s.masking [
+  | Masking.none ↦ storeUnmasked atomicity plain a x
+  | _ ↦ do
+    tried ← triedUnder n a atomicity
+    touchUnder tried n a write
+    if (← halvesFound tried n a)
+        then Sem.forM (storeHalf s a x) [ 0, 1 ]
+        else do a ← opmaskBase a; storeActive s.lane a (← maskedAccess s n a write) x
+]

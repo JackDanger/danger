@@ -1,0 +1,169 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The words that a `.rs` file reads otherwise than a `.rt` file.
+
+use expansion::rs_tokens;
+use syntax::{Kind, TokenKind};
+
+/// The text, with `<` and `>` around each token that is read otherwise.
+fn marked(text: &str) -> Option<String> {
+    let tokens = rs_tokens(text)?;
+    let (mut pieces, mut out) = (tokens.input().pieces(), String::new());
+    while let Some((piece, is_token)) = pieces.next() {
+        if is_token {
+            out.push_str(&format!("<{piece}>"));
+        } else {
+            out.push_str(piece);
+        }
+    }
+    Some(out)
+}
+
+fn kinds(text: &str) -> Vec<TokenKind> {
+    let (tokens, mut found) = (rs_tokens(text).expect("it changes"), Vec::new());
+    for (_, token) in &tokens.input().tokens().expect("it has only tokens") {
+        if let Kind::Plain(kind) = token.kind() {
+            found.push(kind);
+        }
+    }
+    found
+}
+
+/// A `W` stands for each of the words in turn, and a `<W>` for one that has to be found.
+fn check(shapes: &[&str]) {
+    for word in ["ensures", "gen", "ghost", "requires"] {
+        for shape in shapes {
+            let expected = shape.replace("W", word);
+            let text = expected.replace("<", "").replace(">", "");
+            assert_eq!(marked(&text), shape.contains("<").then_some(expected));
+        }
+    }
+}
+
+#[test]
+fn each_word_is_a_name() {
+    check(&[
+        "<W>",
+        "<W> = 1",
+        "a = <W>",
+        "(<W>,<W>)",
+        "W1 <W>",
+        "a\n<W>\n",
+    ]);
+    assert_eq!(kinds("ensures gen ghost requires"), vec![TokenKind::Identifier; 4]);
+}
+
+#[test]
+fn a_word_outside_code_changes_nothing() {
+    check(&[
+        "// W",
+        "a // W",
+        "  /// W\na",
+        "/* W */",
+        "\"W\"",
+        "r#\"\" W\"#",
+        "'W",
+    ]);
+}
+
+#[test]
+fn a_longer_word_or_a_prefix_changes_nothing() {
+    check(&["Ws", "_W", "W_", "W2", "aWa", "WW", "W\"a\"", "W'a'", "W#"]);
+}
+
+#[test]
+fn other_texts_change_nothing() {
+    for text in [
+        "",
+        "fn f() {}",
+        "yield r#yield r#try",
+        "0..1 ..=2",
+        "// ...",
+        "\"...\"",
+    ] {
+        assert_eq!(marked(text), None);
+    }
+}
+
+#[test]
+fn a_word_after_a_comment_is_found() {
+    check(&[
+        "// W\n<W>",
+        "// W W\n// W\n  <W>",
+        "<W> // W",
+        "/* W */<W>",
+        "\"W\" <W>",
+    ]);
+}
+
+#[test]
+fn slashes_in_a_string_or_a_block_start_no_comment() {
+    check(&[
+        "\"\n// \" <W>",
+        "\"\n// W\" <W>",
+        "r#\"\n// W \"# <W>",
+        "/*\n// */ <W>",
+        "/*\n  // W */ <W>",
+        "\"\n// W\n\"",
+        "/*\n// W\n*/",
+    ]);
+}
+
+#[test]
+fn the_raw_form_is_respelled_in_as_many_bytes() {
+    assert_eq!(marked("r#gen"), Some("<gen>  ".to_string()));
+    assert_eq!(marked("a.r#gen(gen)"), Some("a.<gen>  (<gen>)".to_string()));
+    assert_eq!(kinds("r#gen"), vec![TokenKind::Identifier]);
+    assert_eq!(marked("r#general"), None);
+}
+
+#[test]
+fn a_number_before_the_dot_stays_whole() {
+    use TokenKind::{Dot, Identifier, Number};
+
+    check(&["a.<W>", "1.<W>()", "a.0.<W>", "1 . <W>", "0..<W>"]);
+    assert_eq!(kinds("1.ghost"), vec![Number, Dot, Identifier]);
+    assert_eq!(kinds("1.r#gen"), vec![Number, Dot, Identifier]);
+    assert_eq!(kinds("1. ghost"), vec![Number, Identifier]);
+}
+
+#[test]
+fn an_invisible_character_counts_as_a_change() {
+    assert_eq!(marked("a // \u{200c}"), Some("a // \u{200c}".to_string()));
+}
+
+/// The text that a `.rs` file is read as.
+fn read_as(text: &str) -> Option<String> {
+    Some(String::from(rs_tokens(text)?.input().as_str()))
+}
+
+#[test]
+fn a_union_item_is_a_marked_struct() {
+    assert_eq!(
+        read_as("union U { a: u8 }").as_deref(),
+        Some("#[union] struct U { a: u8 }")
+    );
+    assert_eq!(
+        read_as("#[repr(C)]\npub(crate) union U<T> { a: T }").as_deref(),
+        Some("#[repr(C)]\n#[union] pub(crate) struct U<T> { a: T }")
+    );
+    assert_eq!(
+        read_as("pub union U { a: u8 }").as_deref(),
+        Some("#[union] pub struct U { a: u8 }")
+    );
+    assert_eq!(read_as("fn f(union: u8) -> u8 { union }"), None);
+    assert_eq!(read_as("let union = 1; communion(reunion);"), None);
+}
+
+#[test]
+fn a_union_item_keeps_its_place() {
+    let text = "pub union U { a: u8 }";
+    let (_, map) = expansion::rs_tokens_mapped(text).expect("it changes");
+    let map = map.expect("a union moves text");
+    assert_eq!(map.original(base::Span::new(20, 1)), Some(base::Span::new(10, 1)));
+    assert_eq!(map.original(base::Span::new(0, 8)), Some(base::Span::new(4, 5)));
+    assert_eq!(map.original(base::Span::new(13, 6)), Some(base::Span::new(4, 5)));
+    assert_eq!(map.original(base::Span::new(9, 3)), Some(base::Span::new(0, 3)));
+}

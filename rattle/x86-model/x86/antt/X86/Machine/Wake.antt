@@ -1,0 +1,92 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What is sure to end a wait: a real interrupt that is promised and that only IF holds back, or
+-- a write to the monitored line.
+use X86.Base.Address.{Bytes-loc, Loc, PAddr, overlap}
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Init.{
+  Bool, Fin, Nat, addNat, eqBits, eqFin, eqNat, eqOption, false, some, true, !◌, ◌!=◌, ◌&&◌, ◌+◌,
+  ◌<◌, ◌==◌, ◌||◌, ◌∈◌, ◌≡◌, ◌≢◌, ◌≤◌,
+}
+use X86.Machine.Accept.{Regs-masks}
+use X86.Machine.ApicRules.{Apic-deliverable}
+use X86.Machine.Guest.Route.{Regs-interruptFlag}
+use X86.Machine.Label.{Label}
+use X86.Machine.Label.Label.{memory, processor}
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory
+use X86.Machine.Memory.{Agent, BufferEntry-isWrite, Memory, RmwKind, StoreKind}
+use X86.Machine.Memory.Agent.{processor}
+use X86.Machine.Memory.MemEvent.{load, rmw}
+use X86.Machine.Processor.{Processor, Status}
+use X86.Machine.Processor.ProcessorEvent.{memory, speculative}
+use X86.Machine.Prog.{Stop}
+use X86.State.Apic.{Apic}
+use X86.Std.List
+use X86.Std.Option
+
+-- Fairness may demand the vector. The spurious vector, and what a disabled controller holds, may
+-- never come, but for an ExtINT.
+unfoldable pub Apic-promises : (a : Apic) (vector : Bits 8) → Bool
+Apic-promises a vector = (a.enabled && vector != a.spuriousVector) || a.extIntPending == some vector
+
+-- An interrupt is requested that setting IF would let in.
+unfoldable pub Processor-maskedPending : (c : Processor) → Bool
+Processor-maskedPending c =
+    Option.isSome c.apic.extIntPending
+    || Option.any (λ v. ! Regs-masks c.regs v && Apic-promises c.apic v) (Apic-deliverable c.apic)
+
+-- The processor still waits, though the interrupt it asked to be woken by is there.
+unfoldable pub Processor-wakeDue : (c : Processor) → Bool
+Processor-wakeDue c = elim c.status [
+  | Status.stopped (Stop.waiting masked) ↦
+      masked
+      && c.regs.virt.gif
+      && Regs-interruptFlag (record c.regs { systemFlags.ie = true })
+      && Processor-maskedPending c
+  | _ ↦ false
+]
+
+unfoldable pub Status-isWaiting : Status → Bool
+Status-isWaiting (Status.stopped (Stop.waiting _)) = true
+Status-isWaiting _ = false
+
+unfoldable pub Memory-nonTemporalCount : {n : Nat} (m : Memory (Fin n)) (a : Agent (Fin n)) → Nat
+Memory-nonTemporalCount m a =
+    List.length (List.filter (BufferEntry-isWrite StoreKind.nonTemporal) (Table.get m.buffer a))
+
+-- Processor `i` loads from `line`, and not from its buffer.
+unfoldable pub Label-loads :
+    {n : Nat} (m : Memory (Fin n)) (i : Fin n) (line : Loc) → Label n → Bool
+Label-loads m i line (processor j (memory (load bytes))) =
+    j == i && overlap (Bytes-loc bytes) line && Memory.avoids m (processor i) (Bytes-loc bytes)
+Label-loads m i line (processor j (speculative (load bytes))) =
+    j == i && overlap (Bytes-loc bytes) line && Memory.avoids m (processor i) (Bytes-loc bytes)
+Label-loads m i line _ = false
+
+-- A locked update or a buffered store, not a non-temporal one, of a processor other than `i`
+-- reaches memory.
+unfoldable pub Label-remoteWrite :
+    {n : Nat} (before after : Memory (Fin n)) (i : Fin n) → Label n → Bool
+Label-remoteWrite before after i (memory (processor j)) =
+    j != i
+    && Memory-nonTemporalCount after (processor j) == Memory-nonTemporalCount before (processor j)
+Label-remoteWrite before after i (processor j (memory (rmw RmwKind.lock _))) = j != i
+Label-remoteWrite before after i _ = false
+
+-- Since its last MONITOR before `now`, processor `i` loaded from the line, and then another
+-- processor changed it. Other writes may be missed, against SDM 3A 11.10.4 and APM 3 MWAIT.
+abbrev pub MonitorTriggered :
+    {n : Nat} (state : Nat → X86Machine n) (label : Nat → Label n) (i : Fin n) (now : Nat) → Type 0
+MonitorTriggered state label i now =
+    (line : Loc) × (t : Nat) × (u : Nat) × (a : PAddr) × ((v : Nat)
+      → t ≤ v
+      → v ≤ now
+      → (Table.get (state v).processors i).regs.monitored ≡ line)
+    × (Label-loads (state t).mem i line (label t) ≡ true)
+    × (t ≤ u)
+    × (u < now)
+    × (Label-remoteWrite (state u).mem (state (u + 1)).mem i (label u) ≡ true)
+    × (a ∈ line)
+    × (Table.get (state (u + 1)).mem.contents a ≢ Table.get (state u).mem.contents a)

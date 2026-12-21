@@ -1,0 +1,217 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Ports are a separate space of 65536 byte addresses that devices answer. Code less privileged
+-- than RFLAGS.IOPL, or in virtual-8086 mode, may use a port only if its bits are clear in a map in
+-- the task-state segment. SDM 1 20.3, 20.5 and 20.6, APM 1 3.8 and 2 12.2.4.
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{
+  Size16To32, Size16Up, Size16Up-bits, Size16Up-size, Size32Down, Size32Down-size,
+  bits as Size-bits, bytes as Size-bytes, eqSize16To32, eqSize16Up,
+}
+use X86.Base.Size.Size.{b16}
+use X86.Base.Size.Size32Down.{b16, b8}
+use X86.Config.Choice.Choice.{
+  emptyPortRepIdle, highPortMapRefused, portOperandFirst, portSuspendSetsRf, repPortClearsUpper,
+  systemChecksReorder,
+}
+use X86.Delivery.Tss
+use X86.Delivery.Tss.{SystemTable-ioMapBase, longModeTask}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, divNat, eqNat, false, modNat, mulNat, subBits,
+  subNat, suc, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌||◌,
+  ◌∷◌,
+}
+use X86.Insn.General.StringInstr
+use X86.Insn.ReadWrite.{readGpr, writeGpr}
+use X86.Machine.Memory.{BufferedFence}
+use X86.Machine.Memory.Fence.{buffered, drain}
+use X86.Machine.Request.{Port, Port-Value}
+use X86.Machine.Request.PlatformReq.{portIn, portOut}
+use X86.Sem.Access.{fence, storeAs}
+use X86.Sem.Fault.{gpIf}
+use X86.Sem.Interleave.{Prog-permute}
+use X86.Sem.Progress.{commitProgress, setResumeFlag}
+use X86.Sem.SegmentLoad.{SystemTable-read}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, anyOf, anyUpTo, askPlatform, lift, par, pure, regs, showsIf, unlessShown,
+  unlessShownIf, void, when, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Interrupt.{ErrorCode-zero, Exception}
+use X86.State.Mode.{Regs-inV86Mode, Regs-ioPrivileged, Regs-stepsInstructions}
+use X86.State.Regs.{Seg}
+use X86.State.Regs.Gpr.{rax, rcx, rdx}
+use X86.State.Translation.{AccessKind}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{PortInstr, StringInstr, StringOp, Times}
+use X86.Syntax.General.PortInstr.{inPort, ins, outPort, outs}
+
+unfoldable pub Port-numbered : (number : Option (Bits 8)) → Sem (Bits 16)
+Port-numbered number = do pure (Option.getD (Option.map (Bits.zext 16) number) (← readGpr b16 rdx))
+
+unfoldable pub Port-bytes : (p : Port) → Nat
+Port-bytes p = Size-bytes (Size32Down-size p.width)
+
+-- Two bytes of the map are read. A map that starts in the last 8 KB of 64 KB may be refused;
+-- APM 2 12.2.4 and SDM 3B 25.28.5 differ. A 16-bit task may be refused after the reads.
+unfoldable pub Port-checkMap : (p : Port) → Sem Unit
+Port-checkMap p = do
+  let tss = (← regs).tr.table
+  let size = (← Tss.current).size
+  let long = (← regs).efer.lma
+  let checkTask = if long then void (longModeTask false) else gpIf (size == Size16To32.b16)
+  unlessShownIf systemChecksReorder (! long && size == Size16To32.b16) checkTask
+  map ← SystemTable-ioMapBase tss
+  let offset = Bits.toNat map + Bits.toNat p.number / 8
+  gpIf (← showsIf highPortMapRefused (0xE000 ≤ᵇ Bits.toNat map))
+  denied ← SystemTable-read tss 16 offset (Exception.generalProtection ErrorCode-zero)
+  checkTask
+  gpIf (Bits.field denied (Bits.toNat p.number % 8) (Port-bytes p) != 0)
+
+unfoldable pub Port-authorize : (p : Port) → Sem Unit
+Port-authorize p = do r ← regs; when (! Regs-ioPrivileged r || Regs-inV86Mode r) (Port-checkMap p)
+
+unfoldable pub Port-aligned : (p : Port) → Bool
+Port-aligned p = Bits.toNat p.number % Port-bytes p == 0
+
+-- The offset and width of the largest aligned parts of a misaligned access.
+unfoldable pub Port-alignedParts : (p : Port) → List (Nat × Size32Down)
+Port-alignedParts p =
+    if Port-bytes p == 2 then [ (0, b8), (1, b8) ]
+    else if Bits.bit p.number 0 then [ (0, b8), (1, b16), (3, b8) ]
+    else [ (0, b16), (2, b16) ]
+
+-- A misaligned access may be split, in any order. Parts past the last port wrap around or reach
+-- no device. SDM 1 20.3, APM 1 3.8.2.1.
+unfoldable pub Port-parts : (p : Port) → Sem (List (Nat × Port))
+Port-parts p = do
+  split ←
+      anyOf [ (0, p.width) ]
+        [ Port-alignedParts p, List.map (λ x. (x, b8)) (List.range (Port-bytes p)) ]
+  made ← anyOf split [ List.filter (λ x. Bits.toNat p.number + x.0 <ᵇ 2 ^ 16) split ]
+  lift (Prog-permute
+        (List.map (λ x. (x.0, record { number = p.number + Bits.ofNat 16 x.0; width = x.1 })) made))
+
+unfoldable pub Port-readParts : {n : Nat} (v : Bits n) → List (Nat × Port) → Sem (Bits n)
+Port-readParts v [] = pure v
+Port-readParts v (x ∷ rest) = do
+  Port-readParts (Bits.splice v (8 * x.0) (← askPlatform (portIn x.1))) rest
+
+unfoldable pub Port-read : (p : Port) → Sem (Port-Value p)
+Port-read p = do
+  if Port-aligned p
+      then askPlatform (portIn p)
+      else do Port-readParts (← anyBits (Size-bits (Size32Down-size p.width))) (← Port-parts p)
+
+unfoldable pub Port-write : (p : Port) (v : Port-Value p) → Sem Unit
+Port-write p v = do
+  if Port-aligned p then askPlatform (portOut p v) else do
+    Sem.forM
+        (λ x.
+          askPlatform
+            (portOut x.1 (Bits.slice v (8 * x.0) (Size-bits (Size32Down-size x.1.width)))))
+        (← Port-parts p)
+
+-- Input waits for older stores.
+unfoldable pub Port-reading : (permit body : Sem Unit) → Sem Unit
+Port-reading permit body = do permit; fence drain; body
+
+-- Output waits for older stores, and the next instruction for the output. SDM 3A 11.2.5, APM 1
+-- 3.8.2.
+unfoldable pub Port-writing : (permit body : Sem Unit) → Sem Unit
+Port-writing permit body = do permit; fence drain; body; fence drain
+
+-- Transfer this many elements, keeping the progress made if one faults.
+unfoldable pub Port-transferSome : (s : StringInstr) (element : Sem Unit) → Nat → Sem Unit
+Port-transferSome s element zero = pure tt
+Port-transferSome s element (suc left) = do
+  element
+  StringInstr.advance s 1
+  count ← readGpr (Size16Up-size s.addressSize) rcx
+  writeGpr (Size16Up-size s.addressSize) rcx (count - 1 # Size16Up-bits s.addressSize)
+  commitProgress
+  Port-transferSome s element left
+
+-- One element when single-stepping, otherwise from one to all.
+unfoldable pub Port-transferBatch : (s : StringInstr) (element : Sem Unit) (count : Nat) → Sem Unit
+Port-transferBatch s element count = do
+  r ← regs
+  extra ← anyUpTo (if Regs-stepsInstructions r then 0 else count - 1)
+  Port-transferSome s element (extra + 1)
+  if extra + 1 == count
+      then fence (buffered BufferedFence.endString)
+      else do whenShown portSuspendSetsRf setResumeFlag; StringInstr.suspend s r.flags
+
+unfoldable pub Port-transferRepeated : (s : StringInstr) (element : Sem Unit) → Sem Unit
+Port-transferRepeated s element = do
+  when (s.addressSize == Size16Up.b32)
+      (Sem.forM (StringInstr.mayClearUpper repPortClearsUpper) (rcx ∷ StringInstr.pointers s))
+  count ← StringInstr.remaining s
+  when (count != 0) (Port-transferBatch s element count)
+
+-- Step the registers as `s` does, with `element` in place of its memory access.
+unfoldable pub Port-transfer : (s : StringInstr) (element : Sem Unit) → Sem Unit
+Port-transfer s element =
+    if StringInstr.single s
+    then do element; StringInstr.advance s 1
+    else Port-transferRepeated s element
+
+-- Permission is checked first, even with a zero count, except under `portOperandFirst` and
+-- `emptyPortRepIdle`. A zero count need not wait for stores.
+unfoldable pub Port-permittedFirst :
+    (permit : Sem Unit) (s : StringInstr) (operand : Sem Loc) (body : Sem Unit) → Sem Unit
+Port-permittedFirst permit s operand body = do
+  let empty = StringInstr.repeats s && (← StringInstr.remaining s) == 0
+  whenShownIf portOperandFirst (! empty) (void operand)
+  if ! empty then body else unlessShown emptyPortRepIdle do permit; Port-transfer s (pure tt)
+
+-- The port may be read even if the store faults. SDM 2 INS.
+unfoldable pub Port-readString :
+    (p : Port) (permit : Sem Unit) (addressSize : Size16Up) (times : Times) → Sem Unit
+Port-readString p permit addressSize times =
+    let s : StringInstr = record {
+      op = StringOp.stos times;
+      size = Size32Down-size p.width;
+      addressSize = addressSize;
+    } in
+    Port-permittedFirst permit s (StringInstr.target s AccessKind.write 0) (
+      Port-reading permit (
+        Port-transfer s do
+          (loc, v) ← par (StringInstr.target s AccessKind.write 0) (Port-read p)
+          storeAs (← StringInstr.atomicity s) (StringInstr.storeKind s) loc v))
+
+unfoldable pub Port-writeString :
+    (p : Port) (permit : Sem Unit) (seg : Seg) (addressSize : Size16Up) (times : Times) → Sem Unit
+Port-writeString p permit seg addressSize times =
+    let s : StringInstr = record {
+      op = StringOp.lods seg times;
+      size = Size32Down-size p.width;
+      addressSize = addressSize;
+    } in
+    Port-permittedFirst permit s (StringInstr.source s seg 0)
+      (Port-writing permit (Port-transfer s do Port-write p (← StringInstr.loadSource s seg 0)))
+
+-- The permission is not looked up again if it was `granted` already.
+unfoldable pub runAfter : (granted : Bool) → PortInstr → Sem Unit
+runAfter granted (inPort size number) = do
+  let port : Port = record { number = (← Port-numbered number); width = size }
+  Port-reading (when (! granted) (Port-authorize port))
+      do writeGpr (Size32Down-size size) rax (← Port-read port)
+runAfter granted (outPort size number) = do
+  let port : Port = record { number = (← Port-numbered number); width = size }
+  Port-writing (when (! granted) (Port-authorize port))
+      do Port-write port (← readGpr (Size32Down-size size) rax)
+runAfter granted (ins size addressSize times) = do
+  let port : Port = record { number = (← readGpr b16 rdx); width = size }
+  Port-readString port (when (! granted) (Port-authorize port)) addressSize times
+runAfter granted (outs size seg addressSize times) = do
+  let port : Port = record { number = (← readGpr b16 rdx); width = size }
+  Port-writeString port (when (! granted) (Port-authorize port)) seg addressSize times
+
+unfoldable pub run : (i : PortInstr) → Sem Unit
+run i = runAfter false i

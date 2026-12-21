@@ -1,0 +1,383 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `madvise` for or against huge pages asks the allocator twice, and changes no page.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Calls use HasResult, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Becomes, Stay, Wp
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Steps use
+    after_claim, changes_space, handed_over, new_task, no_change, same_pages, same_tasks,
+    wp_allocate, wp_checked
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Updates use not_lifted, rest_of
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use Opens
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    accounts_allocation, as_last_step, assigned_own, own_task, wp_bind, wp_chance, wp_demand,
+    wp_fail, wp_fail_if, wp_get, wp_pure, wp_request, wp_same, wp_weaken, wp_when, ◌◁◌
+from Rattle.linux.specs.Lemmas.Follows.Scene use Accounts, Scene, Sees, Setup, allocator_of, host_of
+from Rattle.linux.specs.Lemmas.Follows.Space use Loading, layout_with
+from Rattle.linux.specs.Lemmas.Services use may_advise, register
+from Rattle.linux.specs.Observe use is_page_advice
+from Rattle.x86_processor.specs.Instruction use Registers
+from Rattle.x86_processor.specs.Lemmas.User.Thread use IsContext
+from RattleLanguage.Bytes use Range, range
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Kernel use Service, advises
+from RattleThreads.Machine use
+    Phase, answered, by_kernel, charged, entered, has_advised, in_kernel, other_step, takes_advice,
+    working
+from RattleThreads.Runs use ProcessSteps, stays, then_steps
+from X86.Base.Bits use toNat
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+use X86.Base.Table
+from X86.Init use ◌#◌
+from X86.State.Regs use UserRegs, rdi, rdx, rsi
+use X86.Std.BitVec
+from X86User.Abi.Errno use EINVAL
+from X86User.Abi.Flags use MADV_HUGEPAGE, MADV_NOHUGEPAGE
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Choose use choose
+from X86User.Linux.External.Marshal use argNat
+from X86User.Linux.Interface use KernelChoice
+from X86User.Linux.Mm.Allocator use
+    AllocRequest-removed, AllocResult, allocateAt, askAllocator, failRefused, grantOrFail
+from X86User.Linux.Mm.Madvise use madvise, never, setAdvice, untilRefused
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.PageRange use findFrom, misaligned, nowhere
+from X86User.Linux.Mm.Pages use State-clip, State-spacePages, failAtHole, onPages
+from X86User.Linux.Mm.Remapping use changingSpace
+from X86User.Linux.Monad use M, failIf, getMm, negErrno, returnZero, syscallArgs
+from X86User.Linux.State use
+    AllocRequest, MmState, PageRange, Scope-alone, State, SyscallArgs, VdsoMap
+from X86User.Linux.Syscalls use doSyscall
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelProg use KernelReq, pure, ◌>>◌
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+assigned_twice : {A : Type 0} (table : ThreadId → A) (id : ThreadId) (first second : A)
+    → assigned (assigned table id first) id second ≡ assigned table id second
+assigned_twice table id first second = fun_ext λ other. grind_qf
+
+found_between : (test : ℕ → Bool) (left page : ℕ)
+    → (page ≤ findFrom test page left) × (findFrom test page left ≤ page + left)
+unfolding findFrom
+found_between _ zero _ = (omega, omega)
+found_between test (suc left) page = grind_qf (found_between test left (page + 1))
+
+-- The pages between two that a search finds lie within the space.
+is_valid : (kernel : State) (whole : PageRange) (first last : ℕ → Bool) (other : ℕ)
+    → 0 < whole.first
+    → let part = State-clip kernel whole in
+      let stop = min other (PageRange.find part last) in
+      PageRange.find part first <ᵇ stop ≡ true
+      → PageRange.valid (PageRange.span (PageRange.find part first) stop) ≡ true
+unfolding PageRange.valid PageRange.find State-clip State-spacePages
+is_valid kernel whole first last _ is_above is_before =
+    let part = State-clip kernel whole in
+    grind_qf only (is_above, is_before, found_between first part.count part.first,
+      found_between last part.count part.first)
+
+one_of : (a b : Bool) → (a || b) ≡ true → (a ≡ true) ⊎ (b ≡ true)
+one_of true _ _ = inl refl
+one_of false _ holds = inr holds
+
+mod _ (cause : SyscallArgs) (part : PageRange) (mm : MmState) where
+  abbrev after_asking : Option PageRange → MmState
+  after_asking = handed_over (AllocRequest.modify cause part) (λ _ x. x) mm
+
+  same_rest : (found : Option PageRange) → rest_of (after_asking found) ≡ rest_of mm
+  same_rest none = refl
+  same_rest (some _) = refl
+
+  opens_none : (loading : Loading) (vdso : VdsoMap) (found : Option PageRange) {window : ℕ → Bool}
+      → Opens loading (layout_with vdso mm) (layout_with vdso (after_asking found)) window
+  opens_none _ _ none _ _ _ it = inl it
+  opens_none _ _ (some _) _ _ _ it = inl it
+
+  same_layout : (vdso : VdsoMap) (found : Option PageRange)
+      → layout_with vdso mm ≡ layout_with vdso (after_asking found)
+  unfolding AllocRequest-removed
+  same_layout _ none = refl
+  same_layout _ (some _) = rw (not_lifted (AllocRequest.modify cause part) mm refl)
+
+mod _ (setup : Setup) (slot : ℕ) (id : ThreadId) (registers : Registers) (region : Range)
+    (args : List U64) (is_plain : is_page_advice (argNat args 2) ≡ true) where
+  abbrev cause : SyscallArgs
+  cause = record { call = Sysno.madvise; args = args }
+
+  abbrev at_phase : Phase → Stay setup
+  at_phase phase = entering setup id (in_kernel registers (advises region) phase)
+
+  abbrev Gives : U64 → Stay setup → Type 0
+  Gives = HasResult slot registers (advises region)
+
+  abbrev Fails : (code : ℕ) → Stay setup → Type 0
+  Fails code = Gives (negErrno code)
+
+  -- The middle machine answers as the thread returns.
+  gives_after : (word : U64) → Gives word (at_phase working)
+  gives_after word =
+      let task = (at_phase (answered (from_bits i64 (toNat word)))).local.task in
+      (refl,
+        inr (refl,
+          λ now sees. (_,
+            as_last_step
+              ◁ changes_space (at_phase working) sees now.kernel.mm
+                  (record (no_change now) { tasks = assigned now.process.tasks id task }) task none
+                  (then_steps id sees.scene.is_running
+                    (by_kernel (own_task sees refl) (has_advised _)) stays)
+                  (new_task (at_phase working) sees task refl refl refl refl)
+                  (inl (assigned_own now.process.tasks id task)) (refl, refl, refl)
+                  (λ _ _ _ found. inl found) (λ _ _ never. absurd (false≢true never)) refl
+                  (same_pages (at_phase working) sees refl λ _. refl) tt sees.scene.ledger,
+            (refl, refl))))
+
+  gives_before : (word : U64) → Gives word (at_phase entered)
+  gives_before word =
+      let task = (at_phase (answered (from_bits i64 (toNat word)))).local.task in
+      let between = (at_phase working).local.task in
+      (refl,
+        inr (refl,
+          λ now sees.
+            let ledger = charged now.process.ledger (advises region) in
+            (_,
+              as_last_step
+                ◁ changes_space (at_phase entered) sees now.kernel.mm
+                    (record (no_change now) {
+                      tasks = assigned now.process.tasks id task;
+                      ledger = ledger;
+                    })
+                    task none
+                    (subst
+                      (λ tasks.
+                        ProcessSteps (host_of setup) now.process [ other_step, other_step ]
+                          (record now.process { tasks = tasks; ledger = ledger }))
+                      (assigned_twice now.process.tasks id between task)
+                      (then_steps id sees.scene.is_running
+                        (by_kernel (own_task sees refl) takes_advice)
+                        (then_steps id sees.scene.is_running
+                          (by_kernel (assigned_own now.process.tasks id between) (has_advised _))
+                          stays)))
+                    (new_task (at_phase entered) sees task refl refl refl refl)
+                    (inl (assigned_own now.process.tasks id task)) (refl, refl, refl)
+                    (λ _ _ _ found. inl found) (λ _ _ never. absurd (false≢true never)) refl
+                    (same_pages (at_phase entered) sees refl λ _. refl) tt
+                    (record {
+                      are_plain = sees.scene.ledger.are_plain;
+                      bytes = omega only sees.scene.ledger.bytes;
+                      unmaps = omega only sees.scene.ledger.unmaps;
+                      threads = omega only sees.scene.ledger.threads;
+                      refused_maps = sees.scene.ledger.refused_maps;
+                      refused_threads = sees.scene.ledger.refused_threads;
+                    }),
+              (refl, refl))))
+
+  mod _ {now : Scene setup} (sees : Sees slot (at_phase entered).local now)
+      (found : Option PageRange) where
+    abbrev After : PageRange → Phase → Type 0
+    After part phase =
+        Becomes slot (at_phase entered) now
+          (record now.kernel { mm = after_asking cause part now.kernel.mm found }) now.events
+          (at_phase phase).local
+
+    -- A request for no pages isn't counted.
+    is_probed : After nowhere entered
+    unfolding nowhere
+    is_probed =
+        changes_space (at_phase entered) sees _ (no_change now) _ none stays
+          (same_tasks (at_phase entered) sees) sees.knows.task (refl, refl, refl)
+          (opens_none cause nowhere now.kernel.mm setup.loading now.kernel.vdsoMap found)
+          (λ _ _ never. absurd (false≢true never)) (same_rest cause nowhere now.kernel.mm found)
+          (same_pages (at_phase entered) sees
+            (same_layout cause nowhere now.kernel.mm now.kernel.vdsoMap found)
+            (after_claim (at_phase entered) sees refl refl))
+          tt
+          (accounts_allocation sees.scene.ledger _ (AllocRequest.modify cause nowhere, found) refl
+            is_plain (omega, omega, omega, λ _. omega, omega))
+
+    is_taken : (part : PageRange) → After part working
+    is_taken part =
+        let task = (at_phase working).local.task in
+        changes_space (at_phase entered) sees _
+          (record (no_change now) {
+            tasks = assigned now.process.tasks id task;
+            ledger = charged now.process.ledger (advises region);
+          })
+          task none
+          (then_steps id sees.scene.is_running (by_kernel (own_task sees refl) takes_advice) stays)
+          (new_task (at_phase entered) sees task refl refl refl refl)
+          (inl (assigned_own now.process.tasks id task)) (refl, refl, refl)
+          (opens_none cause part now.kernel.mm setup.loading now.kernel.vdsoMap found)
+          (λ _ _ never. absurd (false≢true never)) (same_rest cause part now.kernel.mm found)
+          (same_pages (at_phase entered) sees
+            (same_layout cause part now.kernel.mm now.kernel.vdsoMap found)
+            (after_claim (at_phase entered) sees refl refl))
+          tt
+          (accounts_allocation sees.scene.ledger _ (AllocRequest.modify cause part, found) refl
+            is_plain (omega, grind_qf, omega, λ _. omega, omega))
+
+  mod _ {Returns : Unit {0} → Stay setup → Type 0} where
+    asks : (part : PageRange) (phase : Phase) (usual : ℕ) (others : List ℕ)
+        → ((now : Scene setup) (sees : Sees slot (at_phase entered).local now)
+              (found : Option PageRange)
+            → After sees found part phase)
+        → ((word : U64) → Gives word (at_phase phase))
+        → Returns tt (at_phase phase)
+        → Wp slot Returns Fails
+            (grantOrFail (allocator_of setup) (AllocRequest.modify cause part) usual others λ x. x)
+            (at_phase entered)
+    unfolding allocateAt failRefused
+    asks part phase usual others becomes gives next = wp_bind _ _ (
+        wp_allocate nowhere none (λ _. AllocRequest.modify cause part) (λ _ x. x)
+          λ now sees _. (_, becomes now sees _, either_way _))
+      where
+        either_way : (result : AllocResult)
+            → Wp slot Returns Fails
+                (elim result [
+                  | AllocResult.granted _ _ ↦ pure tt
+                  | AllocResult.refused _ error ↦ failRefused usual others error
+                ])
+                (at_phase phase)
+        either_way (AllocResult.granted _ _) = wp_pure next
+        either_way (AllocResult.refused _ _) = wp_fail _ (gives _)
+
+    passes_holes : (stay : Stay setup) (mm : MmState) (part : PageRange)
+        → ((word : U64) → Gives word stay)
+        → Returns tt stay
+        → Wp slot Returns Fails (failAtHole mm part part) stay
+    unfolding failAtHole
+    passes_holes _ _ _ gives next =
+        wp_when _ _ (λ _. wp_bind _ _ (wp_chance _ λ _. wp_fail_if _ _ (λ _. gives _) λ _. next))
+          λ _. next
+
+  mod _ {Returns : Unit {0} → Stay setup → Type 0} where
+    walks : (kernel : State) (whole : PageRange)
+        → 0 < whole.first
+        → Returns tt (at_phase entered)
+        → Returns tt (at_phase working)
+        → Wp slot Returns Fails
+            (untilRefused never never
+              (setAdvice (allocator_of setup) cause [ EINVAL ] λ x. x)
+              (State-clip kernel whole))
+            (at_phase entered)
+    unfolding untilRefused setAdvice getMm choose
+    walks kernel whole is_above before after = wp_bind _ _ (
+        wp_bind _ _ (
+          wp_get λ now _. wp_pure (
+            wp_bind _ _ (
+              wp_request (KernelReq.choose (KernelChoice.upTo _)) λ _ _. wp_bind _ _ (
+                wp_when _ _
+                  (λ is_before. wp_bind _ _ (
+                    wp_demand _ (is_valid kernel whole _ _ _ is_above is_before) (
+                      wp_bind _ _ (
+                        wp_bind _ _ (
+                          wp_get λ _ _. wp_pure (
+                            asks _ working _ _ (λ _ sees found. is_taken sees found _) gives_after
+                              (wp_bind _ _ (
+                                wp_fail_if _ _ (λ _. gives_after _)
+                                  λ _. passes_holes _ now.kernel.mm _ gives_after after))))))))
+                  λ _. wp_bind _ _ (
+                    wp_fail_if _ _ (λ _. gives_before _)
+                      λ _. passes_holes _ now.kernel.mm _ gives_before before))))))
+
+  mod _ (start size : U64) (is_above : 4096 ≤ toNat start) where
+    abbrev advice : M (Unit {0})
+    advice = do
+      failIf (misaligned start) EINVAL
+      askAllocator (allocator_of setup) cause nowhere EINVAL []
+      onPages start size
+          (untilRefused never never (setAdvice (allocator_of setup) cause [ EINVAL ] λ x. x))
+
+    is_advice :
+        (madvise (allocator_of setup) cause slot start size (MADV_HUGEPAGE # 64) ≡ advice)
+        × (madvise (allocator_of setup) cause slot start size (MADV_NOHUGEPAGE # 64) ≡ advice)
+    unfolding x86_user-specs-Proofs-Unfold-all
+    is_advice = (refl, refl)
+
+    either_advice : (kind : U64)
+        → is_page_advice (toNat kind) ≡ true
+        → madvise (allocator_of setup) cause slot start size kind ≡ advice
+    unfolding BitVec.toNat BitVec.ofNat
+    either_advice kind is_known =
+        elim (one_of (eqb (toNat kind) MADV_HUGEPAGE) (eqb (toNat kind) MADV_NOHUGEPAGE) is_known) [
+          | inl first ↦
+              ap (madvise (allocator_of setup) cause slot start size)
+                (BitVec.ext kind (MADV_HUGEPAGE # 64) (grind_qf only first))
+              ∙ is_advice.0
+          | inr second ↦
+              ap (madvise (allocator_of setup) cause slot start size)
+                (BitVec.ext kind (MADV_NOHUGEPAGE # 64) (grind_qf only second))
+              ∙ is_advice.1
+        ]
+
+    has_page_below : 0 < (PageRange.of start size).first
+    unfolding x86_user-specs-Proofs-Unfold-all
+    has_page_below = omega is_above
+
+    ends : (stay : Stay setup) (test : Bool) (code : ℕ)
+        → ((word : U64) → Gives word stay)
+        → Wp slot (λ (_ : Unit {0}). Gives (0 # 64)) Fails (failIf test code) stay
+    ends _ _ _ gives = wp_fail_if _ _ (λ _. gives _) λ _. gives _
+
+    advises_pages : Wp slot (λ (_ : Unit {0}). Gives (0 # 64)) Fails advice (at_phase entered)
+    unfolding askAllocator onPages
+    advises_pages = wp_bind _ _ (
+        wp_fail_if _ _ (λ _. gives_before _)
+          λ _. wp_bind _ _ (
+            asks nowhere entered _ _ (λ _ sees found. is_probed sees found) gives_before
+              (wp_bind _ _ (
+                wp_fail_if _ _ (λ _. gives_before _)
+                  λ _. wp_bind _ _ (
+                    wp_get λ now _. wp_bind _ _ (
+                      wp_when _ _
+                        (λ _.
+                          walks now.kernel (PageRange.of start size) has_page_below
+                            (ends _ _ _ gives_before) (ends _ _ _ gives_after))
+                        λ _. ends _ _ _ gives_before))))))
+
+    advises_in_space : (kind : U64)
+        → is_page_advice (toNat kind) ≡ true
+        → Wp slot Gives Fails
+            (changingSpace (returnZero (madvise (allocator_of setup) cause slot start size kind)))
+            (at_phase entered)
+    unfolding changingSpace returnZero
+    advises_in_space kind is_known = wp_checked _ _ (
+        wp_bind _ _ (
+          wp_weaken (wp_same advice (either_advice kind is_known) advises_pages)
+            (λ _ _ holds. wp_pure holds) λ _ _ holds. holds))
+
+pub provides_advice :
+    (setup : Setup) (slot : ℕ) (id : ThreadId) (registers : Registers) (context : UserRegs)
+    (service : Service)
+    → IsContext registers context
+    → let value = register registers in
+      (may_advise value ≡ true) × (advises (range (value rdi) (value rsi)) ≡ service)
+      → Wp slot
+          (HasResult slot registers service)
+          (λ code. HasResult slot registers service (negErrno code))
+          (doSyscall (allocator_of setup) Scope-alone slot context Sysno.madvise)
+          (entering setup id (in_kernel registers service entered))
+unfolding doSyscall syscallArgs argNat
+provides_advice setup slot id registers context _ is_context (fit, same) =
+    let value = register registers in
+    let start = ap toNat (is_context.same_gpr rdi cc cc) in
+    let kind = ap toNat (is_context.same_gpr rdx cc cc) in
+    subst
+      (λ it.
+        Wp slot (HasResult slot registers it) (λ code. HasResult slot registers it (negErrno code))
+          (doSyscall (allocator_of setup) Scope-alone slot context Sysno.madvise)
+          (entering setup id (in_kernel registers it entered)))
+      same
+      (advises_in_space setup slot id registers (range (value rdi) (value rsi))
+        (syscallArgs context) (grind_qf only (fit, kind)) (Table.get context.gpr rdi)
+        (Table.get context.gpr rsi) (grind_qf only (fit, start)) (Table.get context.gpr rdx)
+        (grind_qf only (fit, kind)))

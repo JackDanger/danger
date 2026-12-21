@@ -1,0 +1,291 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a function's MIR stands to the rows that are written for it.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+use Rattle.specializer_rules.specs.Building
+from Rattle.specializer_rules.specs.Building use Condition, Holds, IsAtHand, IsLaid, Scene, World
+from Rattle.specializer_rules.specs.Following use Side, run
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use Flow, exiting, normally, returning
+from RattleDenotation.Expressions use Locals, read
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, FunctionRef, GenericArg, Local, Operand, Place, Rvalue, Statement, Ty,
+    abort, address_of, arm, assign, binary, block, bulk, call, cast, construct, copy, deref,
+    element_of, exit, extract, field_of, function_pointer, further, is_same, known, load, loop,
+    method, operand, otherwise, return, skip, store, switch, table_part, truncating_cast, unaligned,
+    unary, unreachable, variant_at, variant_of, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations
+use RattleLanguage.Value
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Hiding.Confined use KnowsLocals
+from RattleMirOptimizer.Proofs.Hiding.Relation use KnowsValue, Relation, Secrets
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleSpecializer.Leaves use leaf_parts
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use AreAmong, Frame, IsOperand, Ready, Target, also
+from RattleTables.Table use IsIn
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- ## Locals that are sure to have values
+
+abbrev pub Assigned : Type 0
+Assigned = Local → Bool
+
+abbrev pub is_assigned : Assigned → Operand → Bool
+is_assigned sure (copy x) = sure x
+is_assigned _ _ = true
+
+abbrev pub is_known : GenericArg → Bool
+is_known (known _) = true
+is_known _ = false
+
+abbrev pub uses_tables : FunctionRef → Bool
+uses_tables (method witness _ _ arguments) = not (is_known witness && all is_known arguments)
+uses_tables _ = false
+
+-- It may abort before it reads all of its operands.
+abbrev pub is_late : Statement → Bool
+is_late (call _ name _) = uses_tables name
+is_late (assign _ (function_pointer name)) = uses_tables name
+is_late (assign _ (is_same (table_part _ _) _)) = true
+is_late _ = false
+
+abbrev pub operands_in : Statement → List Operand
+operands_in s = elim (leaf_parts s) [ some parts ↦ parts.operands | none ↦ [] ]
+
+abbrev pub place_reads : Place → List Operand
+place_reads (deref a _) = [ a ]
+place_reads (field_of place _ _) = place_reads place
+place_reads (element_of place a) = a ∷ place_reads place
+place_reads (further place a) = a ∷ place_reads place
+place_reads (unaligned place) = place_reads place
+
+abbrev pub rvalue_reads : Rvalue → List Operand
+rvalue_reads (operand a) = [ a ]
+rvalue_reads (unary _ _ a) = [ a ]
+rvalue_reads (binary _ _ a b) = [ a, b ]
+rvalue_reads (cast _ _ a) = [ a ]
+rvalue_reads (truncating_cast _ _ a) = [ a ]
+rvalue_reads (construct _ _ fields) = fields
+rvalue_reads (extract a _ _) = [ a ]
+rvalue_reads (variant_of a) = [ a ]
+rvalue_reads (load place) = place_reads place
+rvalue_reads (address_of place) = place_reads place
+rvalue_reads (variant_at place) = place_reads place
+rvalue_reads e = operands_in (assign 0 e)
+
+abbrev pub reads_of : Statement → List Operand
+reads_of (assign _ e) = rvalue_reads e
+reads_of (store place a) = a ∷ place_reads place
+reads_of (Statement.cond a _ _) = [ a ]
+reads_of (switch a _) = [ a ]
+reads_of (return a) = [ a ]
+reads_of s = operands_in s
+
+abbrev pub are_read : Context → Locals → List Operand → Bool
+are_read context m = all λ a. is_some (read context m a)
+
+abbrev pub after_leaf : Statement → Assigned → Assigned
+after_leaf (assign x _) sure = also x sure
+after_leaf (bulk x _ _) sure = also x sure
+after_leaf (Statement.vector x _) sure = also x sure
+after_leaf (call x _ _) sure = also x sure
+after_leaf _ sure = sure
+
+abbrev pub is_nested : Statement → Bool
+is_nested (with_storage _ _ _) = true
+is_nested (Statement.cond _ _ _) = true
+is_nested (switch _ _) = true
+is_nested (block _) = true
+is_nested (loop _) = true
+is_nested (exit _) = true
+is_nested (return _) = true
+is_nested (abort _) = true
+is_nested unreachable = true
+is_nested _ = false
+
+abbrev pub reads_safely : (watched sure : Assigned) → Statement → Bool
+reads_safely watched sure s =
+    not (is_late s) || all (is_assigned λ x. not (watched x) || sure x) (operands_in s)
+
+-- A late statement reads no watched local that may have no value. `around` has those that have one
+-- at each target.
+mod _ (watched : Assigned) where
+  mutual
+    pub data Assigns : (around : List Assigned) (before : Assigned) → Body → Assigned → Type 0 where
+      at_the_end : {around : List Assigned} {before after : Assigned}
+          → AreAmong after before
+          → Assigns around before skip after
+      then : {around : List Assigned} {before middle after : Assigned} {s : Statement} {rest : Body}
+          → AssignsIn around before s middle
+          → Assigns around middle rest after
+          → Assigns around before (s ⨾ rest) after
+
+    pub data AssignsIn
+        : (around : List Assigned) (before : Assigned) → Statement → Assigned → Type 0 where
+      via_leaf : {around : List Assigned} {before after : Assigned} {s : Statement}
+          → is_nested s ≡ false
+          → reads_safely watched before s ≡ true
+          → AreAmong after (after_leaf s before)
+          → AssignsIn around before s after
+      via_storage :
+          {around : List Assigned} {before inside after : Assigned} {x : Local} {ty : Ty}
+          {body : Body}
+          → Assigns around inside body after
+          → AreAmong inside (also x before)
+          → AssignsIn around before (with_storage x ty body) after
+      via_cond : {around : List Assigned} {before after : Assigned} {test : Operand} {a b : Body}
+          → Assigns around before a after
+          → Assigns around before b after
+          → AssignsIn around before (Statement.cond test a b) after
+      via_switch : {around : List Assigned} {before after : Assigned} {test : Operand} {arms : Arms}
+          → AssignsInArms around before arms after
+          → AssignsIn around before (switch test arms) after
+      via_block : {around : List Assigned} {before after : Assigned} {body : Body}
+          → Assigns (after ∷ around) before body after
+          → AssignsIn around before (block body) after
+      via_loop : {around : List Assigned} {before head after : Assigned} {body : Body}
+          → Assigns (head ∷ around) head body head
+          → AreAmong head before
+          → AssignsIn around before (loop body) after
+      via_exit : {around : List Assigned} {before after : Assigned} {depth : ℕ}
+          → ((there : Assigned) → get_elem? around depth ≡ some there → AreAmong there before)
+          → AssignsIn around before (exit depth) after
+      via_return : {around : List Assigned} {before after : Assigned} {a : Operand}
+          → AssignsIn around before (return a) after
+      via_abort : {around : List Assigned} {before after : Assigned} {kind : AbortKind}
+          → AssignsIn around before (abort kind) after
+      via_fault : {around : List Assigned} {before after : Assigned}
+          → AssignsIn around before unreachable after
+
+    pub data AssignsInArms
+        : (around : List Assigned) (before : Assigned) → Arms → Assigned → Type 0 where
+      via_last : {around : List Assigned} {before after : Assigned} {body : Body}
+          → Assigns around before body after
+          → AssignsInArms around before (otherwise body) after
+      via_next :
+          {around : List Assigned} {before after : Assigned} {keys : List ℕ} {body : Body}
+          {rest : Arms}
+          → Assigns around before body after
+          → AssignsInArms around before rest after
+          → AssignsInArms around before (arm keys body rest) after
+
+abbrev pub HasAll : Assigned → Locals → Type 0
+HasAll sure m = (x : Local) → sure x ≡ true → is_some (m x) ≡ true
+
+-- ## The two sides
+
+abbrev pub HasLayout : Declarations → Concrete → Type 0
+HasLayout declarations ty = is_some (layout_of declarations ty) ≡ true
+
+abbrev pub root_of : Place → Ty
+root_of (deref _ ty) = ty
+root_of (field_of place _ _) = root_of place
+root_of (element_of place _) = root_of place
+root_of (further place _) = root_of place
+root_of (unaligned place) = root_of place
+
+abbrev pub IsLaidOut : Context → Ty → Type 0
+IsLaidOut context ty =
+    (own : Concrete) → concrete context ty ≡ some own → HasLayout context.declarations own
+
+-- The value stands for the old side's operand.
+abbrev pub Fact : Type 0
+Fact = ℕ × Operand
+
+mod _ (world : World) (old : Side) where
+  abbrev it : Frame
+  it = world.frame
+
+  abbrev pub IsTypeTerm : Ty → (term : ℕ) → Type 0
+  IsTypeTerm ty term = (concrete old.context ty ≡ it.reading.value term) × IsLaid it term
+
+  -- Each local has the variable of its number.
+  pub record IsSource : Type 0 where
+    pub same_program : it.context.declarations ≡ old.context.declarations
+    pub types : (x : Local) (term : ℕ)
+        → get_elem? world.variables x ≡ some term
+        → (ty : Ty) × (get_elem? old.types x ≡ some ty) × IsTypeTerm ty term
+    pub counted : length world.variables ≡ length old.types
+
+  pub record Agree (now : Secrets) (l m : Locals) : Type 0 where
+    pub are_known : KnowsLocals now.known m
+    pub holds : (x : Local) (value : Value) → m x ≡ some value → Holds world l x value
+
+  abbrev pub IsFact : (l m : Locals) → Fact → Type 0
+  IsFact l m fact =
+      (a : Operand) (x : Value)
+      → IsOperand it fact.0 a
+      → read old.context m fact.1 ≡ some x
+      → read it.context l a ≡ some x
+
+  abbrev pub AreFacts : (l m : Locals) → List Fact → Type 0
+  AreFacts l m facts = (fact : Fact) → IsIn fact facts → IsFact l m fact
+
+  abbrev pub AreAtHand : Ready → List Fact → Type 0
+  AreAtHand ready facts = (fact : Fact) → IsIn fact facts → IsAtHand it ready fact.0
+
+  abbrev pub StandsFor : List Fact → (new own : Operand) → Type 0
+  StandsFor facts new own = (value : ℕ) × IsIn (value, own) facts × IsOperand it value new
+
+  abbrev pub IsSamePlace : List Fact → (new own : Place) → Type 0
+  IsSamePlace facts (deref a s) (deref b t) =
+      StandsFor facts a b × (concrete it.context s ≡ concrete old.context t)
+  IsSamePlace facts (field_of p i j) (field_of q k n) = IsSamePlace facts p q × (i ≡ k) × (j ≡ n)
+  IsSamePlace facts (element_of p a) (element_of q b) = IsSamePlace facts p q × StandsFor facts a b
+  IsSamePlace facts (further p a) (further q b) = IsSamePlace facts p q × StandsFor facts a b
+  IsSamePlace _ _ _ = ⊥
+
+  -- Part of the way through a statement.
+  abbrev pub Midway : (P : Locals → Type 0) → List Fact → Relation Locals Locals
+  Midway P facts now l m = Agree now l m × P m × AreFacts l m facts
+
+abbrev pub Within : {Index : Type 0}
+    → World
+    → Side
+    → (P : Locals → Type 0) → List Fact
+    → (todo : Index → Locals → Code Flow) → Condition Index
+Within world old P facts todo i now l left =
+    (m : Locals) × Midway world old P facts now l m × (left ≡ todo i m)
+
+-- ## One body
+
+pub record Visit (Index : Type 0) : Type 0 where
+  pub old : Side
+  pub watched : Assigned
+  pub around : List Assigned
+  pub rest : Index → Flow → Code Flow  -- what the old side does after the body
+
+mod _ (scene : Scene) (visit : Visit scene.Index) where
+  abbrev pub Ahead : Assigned → Body → Condition scene.Index
+  Ahead sure body =
+      Within scene.world visit.old (HasAll sure) [] λ i m. run visit.old body m >>= visit.rest i
+
+  abbrev pub Behind : Assigned → Condition scene.Index
+  Behind sure = Within scene.world visit.old (HasAll sure) [] λ i m. visit.rest i (normally m)
+
+  pub record Accepts (labels : List ℕ) : Type 0 where
+    pub is_source : IsSource scene.world visit.old
+    pub are_targets : map (λ (it : Target). it.0) scene.around ≡ labels
+    pub counted : length visit.around ≡ length labels
+    pub are_ready : (depth target : ℕ) (there : Ready)
+        → get_elem? scene.around depth ≡ some (target, there)
+        → AreAmong there scene.before
+    pub lands :
+        (depth target : ℕ) (sure : Assigned) (i : scene.Index) (now : Secrets) (l m : Locals)
+        → get_elem? labels depth ≡ some target
+        → get_elem? visit.around depth ≡ some sure
+        → Agree scene.world visit.old now l m × HasAll sure m
+        → scene.Lands target i now l (visit.rest i (exiting depth m))
+    pub returns : (i : scene.Index) (now : Secrets) (value : Value)
+        → KnowsValue now.known value
+        → scene.Returns i now value (visit.rest i (returning value))

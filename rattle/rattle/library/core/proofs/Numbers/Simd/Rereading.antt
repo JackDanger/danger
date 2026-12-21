@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of a vector of floats are also those of one of unsigned numbers, with the same model.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Format, binary32, binary64
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, from_offset, read_number
+from RattleLanguage.Layout use Layout, if_small, is_vector, layout_within
+from RattleLanguage.Layout.Scalars use float_layout, int_layout, scalar_layout
+from RattleLanguage.Layout.Shapes use aggregate_layout, array_shape, decode_fields, elements
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Ty, u32, u64
+from RattleLanguage.Types use Declarations, scalar, simd_of
+from RattleLanguage.Value use
+    Value, Values, aggregate, from_bits, from_values, next_value, no_values
+from RattleOwnership.Builtin {0} use modeled_float
+from RattleOwnership.Model use Model, listed, number, number_of, unlisted
+from RattleOwnership.References use scalar_model
+from RattleOwnership.Values use AreBytes, HasLayout, layout_for, type_size
+from RattleSep.Places.Aggregates use size_limit
+from RattleSep.Places.Restricted {0} use read_small
+from RattleSep.Places.Typing use layout_found
+from native.Bool use leb
+from std.List use List, map, ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev models : Values → List Model
+models values = map scalar_model (from_values values)
+
+abbrev IsNumber : Format → Model → Type 0
+IsNumber f m = modeled_float f m ≡ of_bits f (number_of m)
+
+-- The floats that a clause sees in this model have the bits that it sees there.
+abbrev pub AreNumbers : Format → Model → Type 0
+AreNumbers f m = map (modeled_float f) (unlisted m) ≡ map (of_bits f) (map number_of (unlisted m))
+
+abbrev Rereads : Format → (old new : Layout) → Type 0
+Rereads f old new =
+    (old.size ≡ new.size)
+    × ((bytes : Bytes) (v : Value)
+        → AreBytes bytes
+        → old.decode bytes ≡ some v
+        → (w : Value) × (new.decode bytes ≡ some w)
+          × (scalar_model w ≡ scalar_model v)
+          × IsNumber f (scalar_model w))
+
+each_reread : {f : Format} {old new : Layout}
+    → Rereads f old new
+    → (bytes : Bytes) → AreBytes bytes
+    → (start count : ℕ) (values : Values)
+    → decode_fields (elements old start count) bytes ≡ some values
+    → (others : Values) × (decode_fields (elements new start count) bytes ≡ some others)
+      × (models others ≡ models values)
+      × AreNumbers f (listed (models others))
+each_reread _ _ _ _ zero values is = (no_values, refl, ap models (some-injective _ values is), refl)
+each_reread {old} {new} it bytes valid start (suc count) values is =
+    let own = from_offset start bytes in
+    let later = λ (l : Layout) (size : ℕ). decode_fields (elements l (start + size) count) bytes in
+    let (first, is_first, goes_on) =
+      bind_found (old.decode own) (λ v. bind (later old old.size) λ rest. some (next_value v rest))
+        is in
+    let (rest, is_rest, same) =
+      bind_found (later old old.size) (λ rest. some (next_value first rest)) goes_on in
+    let head = it.1 own first (λ i. valid (start + i)) is_first in
+    let tail = each_reread it bytes valid (start + old.size) count rest is_rest in
+    let found = ap (later new) (sym it.0) ∙ tail.1 in
+    let alike : models (next_value head.0 tail.0) ≡ models (next_value first rest) =
+      λ j. head.2 j ∷ tail.2 j in
+    (next_value head.0 tail.0,
+      λ j. bind (head.1 j) λ v. bind (found j) λ all. some (next_value v all),
+      alike ∙ ap models (some-injective _ values same), λ j. head.3 j ∷ tail.3 j)
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub AreAlike : Format → (from to : Ty) → Type 0
+  AreAlike f from to =
+      (old : Layout) × (new : Layout) × (scalar_layout D.target from ≡ some old)
+      × (scalar_layout D.target to ≡ some new)
+      × Rereads f old new
+
+  by_number : (f : Format) (size : ℕ) (old new : ℕ → Value)
+      → ((n : ℕ)
+          → n < 256 ^ size
+          → (scalar_model (old n) ≡ number n) × (scalar_model (new n) ≡ number n))
+      → (bytes : Bytes) (v : Value) → AreBytes bytes
+      → let read = read_number D.target.endianness size bytes in
+        bind read (λ n. some (old n)) ≡ some v
+        → (w : Value) × (bind read (λ n. some (new n)) ≡ some w)
+          × (scalar_model w ≡ scalar_model v)
+          × IsNumber f (scalar_model w)
+  by_number f size old new alike bytes v valid is =
+      let (n, found, same) =
+        bind_found (read_number D.target.endianness size bytes) (λ n. some (old n)) is in
+      let short = read_small D.target.endianness size bytes n valid found in
+      let (first, second) = alike n (grind_qf only short) in
+      (new n, λ j. bind (found j) λ m. some (new m),
+        second ∙ sym first ∙ ap scalar_model (some-injective _ v same),
+        subst (IsNumber f) (sym second) refl)
+
+  pub as_bits : AreAlike binary32 (Ty.float binary32) (Ty.int u32)
+  as_bits = (float_layout D.target binary32, int_layout D.target u32, refl, refl, (refl,
+      by_number binary32 4 (Value.float binary32) (λ n. Value.int u32 (from_bits u32 n))
+        λ n short. (refl,
+          ap (λ z. scalar_model (Value.int u32 z)) {x = from_bits u32 n} {y = pos n}
+            (grind_qf only short))))
+
+  pub as_floats : AreAlike binary32 (Ty.int u32) (Ty.float binary32)
+  as_floats = (int_layout D.target u32, float_layout D.target binary32, refl, refl, (refl,
+      by_number binary32 4 (λ n. Value.int u32 (from_bits u32 n)) (Value.float binary32)
+        λ n short.
+          (ap (λ z. scalar_model (Value.int u32 z)) {x = from_bits u32 n} {y = pos n}
+              (grind_qf only short),
+            refl)))
+
+  pub as_words : AreAlike binary64 (Ty.float binary64) (Ty.int u64)
+  as_words = (float_layout D.target binary64, int_layout D.target u64, refl, refl, (refl,
+      by_number binary64 8 (Value.float binary64) (λ n. Value.int u64 (from_bits u64 n))
+        λ n short. (refl,
+          ap (λ z. scalar_model (Value.int u64 z)) {x = from_bits u64 n} {y = pos n}
+            (grind_qf only short))))
+
+  pub as_reals : AreAlike binary64 (Ty.int u64) (Ty.float binary64)
+  as_reals = (int_layout D.target u64, float_layout D.target binary64, refl, refl, (refl,
+      by_number binary64 8 (λ n. Value.int u64 (from_bits u64 n)) (Value.float binary64)
+        λ n short.
+          (ap (λ z. scalar_model (Value.int u64 z)) {x = from_bits u64 n} {y = pos n}
+              (grind_qf only short),
+            refl)))
+
+  lane_layout : {ty : Ty} {it : Layout} (depth : ℕ)
+      → layout_within D depth (scalar ty) ≡ some it
+      → scalar_layout D.target ty ≡ some it
+  lane_layout {it} zero never = absurd (none-ne-some it never)
+  lane_layout (suc _) is = is
+
+  pub vector_layout : (ty : Ty) (lane : Layout) (count : ℕ)
+      → scalar_layout D.target ty ≡ some lane
+      → let vector = simd_of (scalar ty) count in
+        HasLayout vector
+        → layout_for vector
+          ≡ aggregate_layout D.target vector
+              (record (array_shape lane count) { align = count * lane.size })
+  vector_layout ty lane count known laid =
+      let whole = aggregate_layout D.target (simd_of (scalar ty) count) in
+      let within = layout_within D D.limits.max_type_depth in
+      let aligned = λ (l : Layout). record (array_shape l count) { align = count * l.size } in
+      let checked = only_if (is_vector (scalar ty) count) (scalar ty) in
+      let found = bind (bind checked within) λ l. some (aligned l) in
+      let (shape, is_small, is_layout) =
+        bind_found (bind found (if_small D)) (λ s. some (whole s)) (layout_found laid) in
+      let (own, is_found, passes) = bind_found found (if_small D) is_small in
+      let (inner, is_inner, is_own) =
+        bind_found (bind checked within) (λ l. some (aligned l)) is_found in
+      let (_, is_lane, has_layout) = bind_found checked within is_inner in
+      let same = lane_layout D.limits.max_type_depth (
+        ap within (only_if_found (is_vector (scalar ty) count) (scalar ty) is_lane).1
+        ∙ has_layout) in
+      sym (
+        ap whole (
+          ap aligned (some-injective lane inner (sym known ∙ same))
+          ∙ some-injective _ own is_own
+          ∙ (only_if_found (leb own.size size_limit) own passes).1)
+        ∙ some-injective _ _ is_layout)
+
+  mod _ (f : Format) {from to : Ty} (alike : AreAlike f from to) (count : ℕ)
+      (old : HasLayout (simd_of (scalar from) count))
+      (new : HasLayout (simd_of (scalar to) count)) where
+    pub same_size : type_size (simd_of (scalar from) count) ≡ type_size (simd_of (scalar to) count)
+    same_size =
+        ap (λ (l : Layout). l.size) (vector_layout from alike.0 count alike.2 old)
+        ∙ ap (λ n. count * n) alike.4.0
+        ∙ ap (λ (l : Layout). l.size) (sym (vector_layout to alike.1 count alike.3 new))
+
+    pub reread : (bytes : Bytes) (v : Value)
+        → AreBytes bytes
+        → (layout_for (simd_of (scalar from) count)).decode bytes ≡ some v
+        → (values : Values) × (others : Values) × (aggregate (simd_of (scalar from) count) 0 values
+            ≡ v)
+          × ((layout_for (simd_of (scalar to) count)).decode bytes
+              ≡ some (aggregate (simd_of (scalar to) count) 0 others))
+          × (map scalar_model (from_values others) ≡ map scalar_model (from_values values))
+          × AreNumbers f (listed (map scalar_model (from_values others)))
+    reread bytes v valid decodes =
+        let decode = λ (l : Layout). l.decode bytes in
+        let (values, found, is) =
+          bind_found (decode_fields (elements alike.0 0 count) bytes)
+            (λ all. some (aggregate (simd_of (scalar from) count) 0 all))
+            (ap decode (sym (vector_layout from alike.0 count alike.2 old)) ∙ decodes) in
+        let (others, again, same, numbers) = each_reread alike.4 bytes valid 0 count values found in
+        (values, others, some-injective _ v is,
+          ap decode (vector_layout to alike.1 count alike.3 new)
+            ∙ ap (λ it. bind it λ all. some (aggregate (simd_of (scalar to) count) 0 all)) again,
+          same, numbers)

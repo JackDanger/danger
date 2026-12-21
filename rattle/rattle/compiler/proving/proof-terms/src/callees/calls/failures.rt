@@ -1,0 +1,126 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The call that a checked operator makes if its test fails. It takes constants and, if the operator
+//! has a location, the reference to its file. It doesn't return.
+
+use super::Resolved;
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::callees::bounds::Called;
+use crate::callees::relaxed::CallLifetimes;
+use crate::certificate::tables::CalleeRow;
+use crate::handles::{Body, Statement};
+use crate::ownership::values::Typed;
+use crate::terms::expr::{Expr, Hole};
+use crate::terms::instances::Type;
+
+/// The call, resolved, before its goals are shown.
+pub(crate) struct Failing<'a> {
+    pub(crate) called: Called<'a>,
+    pub(crate) values: Vec<Typed<'a>>,
+    ty: Type<'a>,
+    /// The step that makes it.
+    pub(crate) step: Expr<'a>,
+}
+
+/// The proof being written for the branch, and what it replaced.
+#[derive(Clone, Copy)]
+pub(crate) struct Entered {
+    proof: Hole,
+    outer: Hole,
+    bound_count: usize,
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn failing_call(&mut self, body: Body<'a>) -> Result<Failing<'a>, Unsupported> {
+        let &[first, _] = body.own_points().as_slice() else {
+            return self.unsupported("this checked operator");
+        };
+        let Statement::Call(variable, callee, operands) = self.function.statement(first) else {
+            return self.unsupported("this checked operator");
+        };
+
+        let (x, mut regions) = (self.exprs, Vec::new());
+        self.calling.described = CallLifetimes::new(&regions);
+        self.begin_callee();
+        self.calling.assumed = Some(Vec::new());
+        let Resolved {
+            called,
+            code,
+            meaning,
+        } = self.resolve(callee)?;
+        self.check_assumed(&called)?;
+        let info = self.callee_info(code, &called)?;
+        let row = CalleeRow {
+            info: self.with_own_lifetimes(info, &mut regions),
+            meaning,
+        };
+
+        let (arguments, passed) = self.arguments(&self.function.operands(operands))?;
+        let mut values = Vec::new();
+        for it in &passed {
+            values.push(it.typed);
+        }
+        let ty = self.variable_type(variable, &[]);
+        let parts = [
+            self.local(variable),
+            self.kind(&ty),
+            x.number(self.callee_number(row)),
+            x.list(&regions),
+            arguments,
+        ];
+        Ok(Failing {
+            called,
+            values,
+            ty,
+            step: x.call("call", &parts),
+        })
+    }
+
+    /// Opens the proof of its branch, within the callee's locks, so that its goals can be asked there as an
+    /// ordinary call's are.
+    pub(crate) fn enter_failure(&mut self, failing: &Failing<'a>) -> Entered {
+        let proof = self.exprs.hole();
+        let outer = std::mem::replace(&mut self.state.rest.proof, proof);
+        let bound_count = self.state.since_cut.bound.len();
+        self.enter_under_locks(failing.called.function);
+        Entered { proof, outer, bound_count }
+    }
+
+    /// The proof of its goals. `allowed` shows that the function may do what it does.
+    pub(crate) fn never_returns(
+        &mut self,
+        failing: Failing<'a>,
+        entered: Entered,
+        name: &str,
+        allowed: Expr<'a>,
+    ) -> Expr<'a> {
+        let Failing { called, mut values, ty, .. } = failing;
+        let (called, ty, x) = (&called, &ty, self.exprs);
+        let asked = self.clause(called.function, "requires", &called.arguments, &values);
+        let required = x.convert(asked.term, x.unit(), true);
+        let mut decoded = Vec::new();
+        for value in &values {
+            decoded.push(value.term);
+        }
+        let ends = self.call_ends(called, name, &values, &decoded);
+        let goals = self.guaranteed_goals(called, name, &values, [required, ends, allowed]);
+        self.show_with_debts(name, goals);
+
+        let (model, ensured) = (self.assume("returned"), self.assume("ensured"));
+        values.push(Typed::fixed(self.decode(ty, model)));
+        let claim = self.clause(called.function, "ensures", &called.arguments, &values);
+        x.fill(
+            self.state.rest.proof,
+            x.call(
+                "from_empty",
+                &[x.convert(claim.term, claim.forward(x, ensured), false)],
+            ),
+        );
+        self.state.rest.proof = entered.outer;
+        self.state.since_cut.bound.truncate(entered.bound_count);
+        x.at(entered.proof)
+    }
+}

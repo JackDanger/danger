@@ -1,0 +1,379 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Loads, stores, copies and addresses.
+
+ghost { from Rattle.machine.specs.Sizes use width };
+ghost { from Rattle.mid.types use Inst as MidInst };
+ghost { from Rattle.select_base.specs.Made use Nothing };
+ghost {
+  from Rattle.select_base.specs.Views use
+    AddrOk, Emitted, Fine, OperandIn, OperandOk, OperandStood, ReadOk, RegOk, SameFrame, out
+};
+ghost { from Rattle.select_base.specs.Words use LoadsBoth, StoresBoth };
+ghost { from Rattle.wide_x64_low.specs.Low use LowInst as X64Inst };
+ghost { from Rattle.x64.types use Rm };
+ghost { from Rattle.x64_select.specs.At use Did, LineSelected, Ready as Ready_ };
+ghost {
+  from Rattle.x64_select.specs.Steps use
+    Applied, HeldBytes, NewHeld, float_width, piece_load, piece_store, width_of_piece
+};
+ghost { from Rattle.x64_select.specs.Views use InMemory, InPlaceOf, PieceOf, RowReads, Spelled };
+ghost { from Rattle.x64_select_theory.specs.Chip use chip };
+ghost { from Rattle.x64_select_theory.specs.Lemmas.Addresses use move_on, spell };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use crate::cx::Cx;
+use crate::ints::arith;
+use crate::{cx, operand};
+use ids::Class;
+use machine::{Float, Reg, Size, Vreg, Width};
+use mid::{Addr, BinOp, Inst, MAX_APART_COPY, MAX_LONG_COPY, Operand};
+use mid_func::operand::same_addr;
+use refusal::Refusal;
+use select_base::cx::class;
+use select_base::defs;
+use select_base::defs::Found;
+use select_base::words::{is_half, one};
+use support::word;
+use x64::{AluOp, Mem, Op, RAX, Rm};
+
+pub fn lea(cx: &mut Cx, to: mid::Reg, addr: Addr)
+    requires { Ready_ cx.old × RegOk cx.old to × AddrOk cx.old addr }
+    ensures { LineSelected cx.old cx.new (MidInst.Lea to addr) }
+{
+    let s = Size::S64;
+    let dst = cx.def_gpr(to);
+    let src = cx::mem(cx, addr);
+    cx.op(Op::Lea { s, dst, src });
+}
+
+pub fn prefetch(cx: &mut Cx, addr: Addr)
+    requires { Ready_ cx.old × AddrOk cx.old addr }
+    ensures { Nothing chip cx.old cx.new }
+{
+    let at = cx::mem(cx, addr);
+    cx.op(Op::Prefetch { at });
+}
+
+/// Whether a vector register moves `w` bits by itself.
+fn has_format(w: Width) -> bool {
+    w == Width::W32 || w == Width::W64
+}
+
+/// The format in which a vector register moves `w` bits.
+fn format(cx: &mut Cx, w: Width) -> Float
+    requires { Ready_ cx.old }
+    ensures { Did cx.old cx.new [] × (Fine cx.new → width w ≡ float_width result) }
+{
+    if w == Width::W8 || w == Width::W16 {
+        cx.refuse(Refusal::Internal);
+    }
+    if w == Width::W32 {
+        Float::F32
+    } else {
+        Float::F64
+    }
+}
+
+pub fn load(cx: &mut Cx, w: Width, to: mid::Reg, addr: Addr)
+    requires { Ready_ cx.old × RegOk cx.old to × AddrOk cx.old addr }
+    ensures { LineSelected cx.old cx.new (MidInst.Load w to addr) }
+{
+    let src = cx::mem(cx, addr);
+    if class(cx.f, to) == Class::Int {
+        let dst = cx.def_gpr(to);
+        return arith::zext_from(cx, w, dst, Rm::Mem { mem: src });
+    }
+    let f = format(cx, w);
+    let dst = cx.def_xmm(to);
+    cx.op(Op::FloatLoad { f, dst, src });
+}
+
+pub fn store(cx: &mut Cx, w: Width, addr: Addr, from: Operand)
+    requires { Ready_ cx.old × AddrOk cx.old addr × OperandOk cx.old from }
+    ensures { LineSelected cx.old cx.new (MidInst.Store w addr from) }
+{
+    if is_half(cx.f, from) {
+        return store_half(cx, w, addr, from);
+    }
+    if update(cx, w, addr, from) {
+        return;
+    }
+    let dst = cx::mem(cx, addr);
+    if let Operand::Reg { reg } = from {
+        if class(cx.f, reg) == Class::Float && has_format(w) {
+            let f = format(cx, w);
+            let src = cx.use_xmm(reg);
+            return cx.op(Op::FloatStore { f, dst, src });
+        }
+    }
+    match cx::immediate(w, from) {
+        Some(imm) => cx.op(Op::StoreImm { dst, imm }),
+        None => {
+            let src = cx::in_gpr(cx, from);
+            cx.op(Op::Store { w, dst, src });
+        }
+    }
+}
+
+/// Loads `low` from `addr`, and `high` from the 8 bytes above.
+pub fn load_both(cx: &mut Cx, low: mid::Reg, high: mid::Reg, addr: Addr)
+    requires { Ready_ cx.old × RegOk cx.old low × RegOk cx.old high × AddrOk cx.old addr }
+    ensures { LoadsBoth chip cx.old cx.new low high addr }
+{
+    let src = cx::mem(cx, addr);
+    let dst = cx.def_pair(low, high);
+    cx.op(Op::VecLoad { dst, src });
+}
+
+/// Stores `low` at `addr`, and `high` in the 8 bytes above.
+pub fn store_both(cx: &mut Cx, addr: Addr, low: mid::Reg, high: mid::Reg)
+    requires { Ready_ cx.old × AddrOk cx.old addr × ReadOk cx.old low × ReadOk cx.old high }
+    ensures { StoresBoth chip cx.old cx.new addr low high }
+{
+    let dst = cx::mem(cx, addr);
+    let src = cx.use_pair(low, high);
+    cx.op(Op::VecStore { dst, src });
+}
+
+/// Stores one word of a shared vector register.
+fn store_half(cx: &mut Cx, w: Width, addr: Addr, from: Operand)
+    requires { Ready_ cx.old × AddrOk cx.old addr × OperandOk cx.old from }
+    ensures { LineSelected cx.old cx.new (MidInst.Store w addr from) }
+{
+    let f = format(cx, w);
+    let src = one(cx, from);
+    let dst = cx::mem(cx, addr);
+    cx.op(Op::FloatStore { f, dst, src });
+}
+
+/// Whether the operand, as read at `point`, has the `w` bits that are at `addr` now.
+fn is_held_at(cx: &mut Cx, w: Width, addr: Addr, operand: Operand, point: u32) -> bool
+    requires { Ready_ cx.old × AddrOk cx.old addr × OperandIn cx.old operand × (point ≤ cx.old.at) }
+    ensures {
+        Did cx.old cx.new [] × (T result → InMemory cx.old w operand point (Option.some addr))
+    }
+{
+    match operand::from_memory(cx, w, operand, point, point) {
+        Some(from) => same_addr(addr, from),
+        None => false,
+    }
+}
+
+/// The operations whose low bits depend on the low bits of their operands alone.
+fn alu_of(op: BinOp) -> Option<AluOp>
+    ensures { InPlaceOf op result }
+{
+    match op {
+        BinOp::Add => Some(AluOp::Add),
+        BinOp::Sub => Some(AluOp::Sub),
+        BinOp::And => Some(AluOp::And),
+        BinOp::Or => Some(AluOp::Or),
+        BinOp::Xor => Some(AluOp::Xor),
+        BinOp::Mul
+        | BinOp::MulHigh
+        | BinOp::Shl
+        | BinOp::Shr
+        | BinOp::Sar
+        | BinOp::Rol
+        | BinOp::Deposit
+        | BinOp::Extract
+        | BinOp::MulHighSigned
+        | BinOp::ClmulLow
+        | BinOp::ClmulHigh => None,
+    }
+}
+
+/// Emits `[addr] op= by` if the instruction at `point` worked on what `addr` holds.
+fn update_by(
+    cx: &mut Cx,
+    op: AluOp,
+    w: Width,
+    addr: Addr,
+    held: Operand,
+    by: Operand,
+    point: u32,
+) -> bool
+    requires {
+        Ready_ cx.old
+        × AddrOk cx.old addr
+        × OperandIn cx.old held
+        × OperandIn cx.old by
+        × RowReads cx.old point by
+        × (point < cx.old.at)
+    }
+    ensures {
+        (T (not result) → Did cx.old cx.new [])
+        × (T result
+            → Ready_ cx.new
+              × SameFrame cx.old cx.new
+              × (Fine cx.new
+                  → Fine cx.old
+                    × (code : List X64Inst) × Emitted cx.old cx.new code
+                    × Applied cx.old cx.new code op w (Rm.Mem (spell (out cx.old).outgoing addr)) by
+                    × InMemory cx.old w held point (Option.some addr)
+                    × OperandStood cx.old by point
+                    × Spelled cx.old cx.new addr 0 (move_on (spell (out cx.old).outgoing addr) 0)))
+    }
+{
+    if !is_held_at(cx, w, addr, held, point) || !defs::operand_unchanged_since(cx, by, point) {
+        return false;
+    }
+    let dst = cx::mem_operand(cx, addr);
+    operand::apply(cx, op, w, dst, by);
+    true
+}
+
+/// Emits the store as a read-modify-write instruction, if its value was computed from a load of
+/// the same address. Returns whether it did.
+fn update(cx: &mut Cx, w: Width, addr: Addr, from: Operand) -> bool
+    requires { Ready_ cx.old × AddrOk cx.old addr × OperandOk cx.old from }
+    ensures {
+        (T (not result) → Did cx.old cx.new [])
+        × (T result → LineSelected cx.old cx.new (MidInst.Store w addr from))
+    }
+{
+    let Operand::Reg { reg } = from else {
+        return false;
+    };
+    let point = cx.at;
+    if let Found::Def {
+        inst: Inst::Bin {
+            op: kind,
+            s,
+            lhs,
+            rhs,
+            ..
+        },
+        at,
+    } = defs::sole_def(cx, reg, point)
+    {
+        if let Some(op) = alu_of(kind) {
+            return word::bytes(word::width_of(s)) >= word::bytes(w)
+                && (update_by(cx, op, w, addr, lhs, rhs, at)
+                    || op != AluOp::Sub && update_by(cx, op, w, addr, rhs, lhs, at));
+        }
+    }
+    false
+}
+
+/// The most pieces held at once: one byte short of `MAX_LONG_COPY` ends in pieces of 8, 4, 2 and 1.
+const MAX_PIECES: usize = MAX_LONG_COPY as usize / 16 + 3;
+
+/// The largest of 1, 2, 4, 8 and 16 bytes that fits.
+fn piece_for(len: u32) -> u32
+    requires { 1 ≤ len }
+    ensures { PieceOf len result }
+{
+    let mut piece = 16;
+    while piece > len {
+        piece /= 2;
+    }
+    piece
+}
+
+fn width_of_piece(piece: u32) -> Width
+    ensures { result ≡ width_of_piece piece }
+{
+    match piece {
+        1 => Width::W8,
+        2 => Width::W16,
+        4 => Width::W32,
+        _ => Width::W64,
+    }
+}
+
+/// The new register into which a piece was loaded.
+#[derive(Clone, Copy)]
+enum Held {
+    Gpr { reg: Reg },
+    Xmm { xmm: Vreg },
+}
+
+fn load_piece(cx: &mut Cx, piece: u32, src: Mem) -> Held
+    requires { Ready_ cx.old }
+    ensures {
+        Ready_ cx.new
+        × SameFrame cx.old cx.new
+        × (Fine cx.new
+            → Fine cx.old
+              × Emitted cx.old cx.new (piece_load piece src result)
+              × NewHeld cx.old cx.new result
+              × HeldBytes piece result)
+    }
+{
+    if piece == 16 {
+        let dst = cx.fresh_xmm();
+        cx.op(Op::VecLoad { dst, src });
+        return Held::Xmm { xmm: dst };
+    }
+    let reg = cx.fresh();
+    arith::zext_from(cx, width_of_piece(piece), reg, Rm::Mem { mem: src });
+    Held::Gpr { reg }
+}
+
+fn store_piece(cx: &mut Cx, piece: u32, dst: Mem, held: Held)
+    requires { Ready_ cx.old }
+    ensures { Did cx.old cx.new (piece_store (width_of_piece piece) dst held ∷ []) }
+{
+    let w = width_of_piece(piece);
+    match held {
+        Held::Gpr { reg: src } => cx.op(Op::Store { w, dst, src }),
+        Held::Xmm { xmm: src } => cx.op(Op::VecStore { dst, src }),
+    }
+}
+
+/// How many bytes of ranges that are apart are loaded before they are stored, so that neighboring
+/// pieces can be joined.
+const BATCH: u32 = 64;
+
+fn batch_end(stored: u32, len: u32) -> u32
+    requires { stored < len }
+    ensures { (stored < result) × (result ≤ len) }
+{
+    if len - stored > BATCH {
+        stored + BATCH
+    } else {
+        len
+    }
+}
+
+/// The pieces do not overlap, so that a later load of a piece is served by one store. Unless the
+/// ranges are apart, every piece is loaded before any is stored, and too many pieces are refused.
+pub fn copy(cx: &mut Cx, dst: Addr, src: Addr, len: u32, apart: bool)
+    requires { Ready_ cx.old × AddrOk cx.old dst × AddrOk cx.old src }
+    ensures { LineSelected cx.old cx.new (MidInst.Copy dst src len apart) }
+{
+    if len == 0 || len > MAX_APART_COPY {
+        return cx.refuse(Refusal::Internal);
+    }
+    cx::mem_at_offset(cx, src, 0);
+    cx::mem_at_offset(cx, dst, 0);
+    let mut held = [Held::Gpr { reg: RAX }; MAX_PIECES];
+    let mut stored = 0;
+    while stored < len {
+        let end = if apart { batch_end(stored, len) } else { len };
+        let mut loaded = stored;
+        let mut k = 0;
+        while loaded < end {
+            if k >= MAX_PIECES {
+                return cx.refuse(Refusal::Internal);
+            }
+            let piece = piece_for(len - loaded);
+            let at = cx::mem_at_offset(cx, src, loaded);
+            held[k] = load_piece(cx, piece, at);
+            loaded += piece;
+            k += 1;
+        }
+        k = 0;
+        while stored < end {
+            let piece = piece_for(len - stored);
+            let at = cx::mem_at_offset(cx, dst, stored);
+            store_piece(cx, piece, at, held[k]);
+            stored += piece;
+            k += 1;
+        }
+    }
+}

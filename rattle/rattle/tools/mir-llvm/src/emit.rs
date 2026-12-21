@@ -1,0 +1,3779 @@
+mod arch;
+mod asm;
+mod carryless;
+mod lanes;
+mod placement;
+
+use crate::features::Features;
+use crate::foreign::{Foreign, ForeignCall, Role};
+use crate::hints::Hints;
+use crate::layout::{Layout, Layouts, Shape, Tagging};
+use crate::mir::*;
+use crate::program::{INPUT_BOUNDS, INPUT_BYTES, INPUT_POINTERS, Program};
+use crate::system_calls::SYSTEM_CALLS;
+use crate::target::Target;
+use crate::terms::{Concrete, Environment, Node, Terms};
+use crate::unwind::{Facts, Known, UNWIND_THREAD_LOCAL_BYTES};
+use crate::weak::{self, Relaxing};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt::Write;
+use std::rc::Rc;
+
+mod unwinding;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+const RUNTIME_THREAD_LOCAL_BYTES: u64 = 40;
+pub(crate) const FUNCTION_ATTRIBUTES: u32 = 0;
+
+const FENCE: [&str; 4] = ["core", "sync", "atomic", "fence"];
+const FENCE_BY_SWAP: [&str; 4] = ["core", "sync", "atomic", "fence_by_swap"];
+const REF_SLICE: &str = "core::slice::RefSlice";
+const MUT_SLICE: &str = "core::slice::MutSlice";
+const UNSAFE_CELL: &str = "core::cell::UnsafeCell";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    Skip,
+    Scalar(Ty),
+    Pointer,
+    Slice(SlicePass),
+}
+
+/// A `&[T]` or `&mut [T]` parameter, passed as its start and its length, as rustc passes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlicePass {
+    start_offset: u64,
+    length_offset: u64,
+    element_align: u64,
+    unique: bool,
+    frozen: bool,
+}
+
+impl SlicePass {
+    /// Rust's rules: a `&mut [T]` aliases nothing during the call, and neither does a `&[T]` whose
+    /// elements have no `UnsafeCell`, which the call only reads.
+    fn attributes(&self) -> String {
+        let aliasing = match (self.unique, self.frozen) {
+            (true, _) => "noalias ",
+            (false, true) => "noalias readonly ",
+            (false, false) => "",
+        };
+        format!("{aliasing}nonnull noundef align {}", self.element_align)
+    }
+}
+
+struct Signature {
+    parameters: Vec<Pass>,
+    result: Pass,
+}
+
+impl Signature {
+    fn return_type(&self) -> String {
+        match self.result {
+            Pass::Scalar(ty) => value_type(ty).to_string(),
+            _ => "void".to_string(),
+        }
+    }
+
+    /// A returned reference is `nonnull noundef`: the semantics check a return value against its
+    /// type (`Denotation.antt`), and a `non_null` below 1 does not decode (`Layout/Scalars.antt`).
+    fn defined_return_type(&self) -> String {
+        match self.result {
+            Pass::Scalar(Ty::NonNull) => format!("nonnull noundef {}", self.return_type()),
+            _ => self.return_type(),
+        }
+    }
+
+    fn type_string(&self) -> String {
+        let mut parts = Vec::new();
+        if self.result == Pass::Pointer {
+            parts.push("ptr".to_string());
+        }
+        for parameter in &self.parameters {
+            match parameter {
+                Pass::Skip => {}
+                Pass::Scalar(ty) => parts.push(value_type(*ty).to_string()),
+                Pass::Pointer => parts.push("ptr".to_string()),
+                Pass::Slice(_) => parts.push("ptr, i64".to_string()),
+            }
+        }
+        format!("{} ({})", self.return_type(), parts.join(", "))
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Value {
+    Empty,
+    Scalar(Ty, String),
+    Memory(Concrete, String),
+}
+
+pub fn value_type(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Unit => "{}",
+        Ty::Bool => "i1",
+        Ty::Usize | Ty::Isize => "i64",
+        Ty::RawPointer | Ty::NonNull => "ptr",
+        Ty::Int(int) => match int.bits() {
+            8 => "i8",
+            16 => "i16",
+            32 => "i32",
+            64 => "i64",
+            _ => "i128",
+        },
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => "float",
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => "double",
+        Ty::Term(_) => unreachable!(),
+    }
+}
+
+fn c_parameter_type(ty: Ty) -> String {
+    match ty {
+        Ty::Bool => String::from("i1 zeroext"),
+        Ty::Int(int) if int.bits() < 32 && is_signed(ty) => format!("{} signext", value_type(ty)),
+        Ty::Int(int) if int.bits() < 32 => format!("{} zeroext", value_type(ty)),
+        _ => value_type(ty).to_string(),
+    }
+}
+
+fn memory_type(ty: Ty) -> &'static str {
+    if ty == Ty::Bool { "i8" } else { value_type(ty) }
+}
+
+fn bits_of(ty: Ty) -> u32 {
+    match ty {
+        Ty::Bool => 1,
+        Ty::Usize | Ty::Isize | Ty::RawPointer | Ty::NonNull => 64,
+        Ty::Int(int) => int.bits(),
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => 32,
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => 64,
+        _ => 0,
+    }
+}
+
+fn is_signed(ty: Ty) -> bool {
+    match ty {
+        Ty::Int(int) => int.signed(),
+        Ty::Isize => true,
+        _ => false,
+    }
+}
+
+fn is_float(ty: Ty) -> bool {
+    matches!(ty, Ty::Float(_) | Ty::MaybeNan(_))
+}
+
+fn is_pointer(ty: Ty) -> bool {
+    matches!(ty, Ty::RawPointer | Ty::NonNull)
+}
+
+fn is_integer(ty: Ty) -> bool {
+    matches!(ty, Ty::Int(_) | Ty::Usize | Ty::Isize)
+}
+
+fn constant_text(ty: Ty, bits: u128) -> String {
+    match ty {
+        Ty::Bool => if bits & 1 == 1 { "true" } else { "false" }.to_string(),
+        Ty::RawPointer | Ty::NonNull => {
+            if bits == 0 {
+                "null".to_string()
+            } else {
+                format!("inttoptr (i64 {} to ptr)", bits as u64 as i64)
+            }
+        }
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => {
+            format!("0x{:016X}", (f32::from_bits(bits as u32) as f64).to_bits())
+        }
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => format!("0x{:016X}", bits as u64),
+        _ => {
+            let width = bits_of(ty);
+            let masked = if width >= 128 { bits } else { bits & ((1u128 << width) - 1) };
+            if width < 128 && masked >> (width - 1) & 1 == 1 {
+                format!("-{}", (1u128 << width) - masked)
+            } else if width == 128 && masked >> 127 == 1 {
+                format!("-{}", masked.wrapping_neg())
+            } else {
+                format!("{masked}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+
+pub struct InstanceId(usize);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct DispatchKey {
+    trait_id: ItemId,
+    method: u32,
+    part: Option<u32>,
+    extra: Vec<DynArg>,
+    signature: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum DynArg {
+    Known(Concrete),
+    Table,
+    TablePart(u32),
+}
+
+pub struct Module<'p> {
+    pub terms: Terms<'p>,
+    pub alias_attributes: bool,
+    /// In an unwind program, the facts that say where the barriers are.
+    pub unwind: Option<Facts>,
+    /// The inline and cold attributes of the functions that MIR defines.
+    pub hints: Hints,
+    pub machine: Machine,
+    pub features: Features,
+    placement: placement::Placement,
+    pub foreign: Option<Foreign>,
+    frozen: HashMap<Concrete, bool>,
+    pub layouts: Layouts,
+    program: &'p Program,
+    target: Target,
+    instances: HashMap<(ItemId, Vec<Concrete>), InstanceId>,
+    instance_list: Vec<(ItemId, Vec<Concrete>)>,
+    queue: VecDeque<InstanceId>,
+    function_texts: BTreeMap<usize, String>,
+    tables_seen_by_openers: BTreeMap<usize, usize>,
+    statics: BTreeMap<ItemId, String>,
+    static_queue: VecDeque<ItemId>,
+    globals: String,
+    tables: BTreeMap<Concrete, String>,
+    dispatchers: BTreeMap<DispatchKey, (String, BTreeSet<Concrete>)>,
+    part_queries: BTreeSet<(u32, bool)>,
+    part_tables: BTreeSet<u32>,
+    thread_locals: BTreeMap<ItemId, u64>,
+    thread_local_size: u64,
+    declarations: BTreeSet<String>,
+    pub failures: Vec<String>,
+}
+
+impl<'p> Module<'p> {
+    pub fn new(program: &'p Program, target: Target) -> Self {
+        Module {
+            terms: Terms::new(program),
+            alias_attributes: true,
+            unwind: None,
+            hints: Hints::default(),
+            machine: Machine::AcquireRelease,
+            features: Features::plain(target),
+            placement: placement::Placement::default(),
+            foreign: None,
+            frozen: HashMap::new(),
+            layouts: Layouts::new(),
+            program,
+            target,
+            instances: HashMap::new(),
+            instance_list: Vec::new(),
+            queue: VecDeque::new(),
+            function_texts: BTreeMap::new(),
+            tables_seen_by_openers: BTreeMap::new(),
+            statics: BTreeMap::new(),
+            static_queue: VecDeque::new(),
+            globals: String::new(),
+            tables: BTreeMap::new(),
+            dispatchers: BTreeMap::new(),
+            part_queries: BTreeSet::new(),
+            part_tables: BTreeSet::new(),
+            thread_locals: BTreeMap::new(),
+            thread_local_size: 0,
+            declarations: BTreeSet::new(),
+            failures: Vec::new(),
+        }
+    }
+
+    fn layout(&mut self, ty: Concrete) -> Result<Rc<Layout>> {
+        self.layouts.of(&mut self.terms, ty)
+    }
+
+    fn declare(&mut self, line: &str) {
+        self.declarations.insert(line.to_string());
+    }
+
+    fn runtime_thread_local_bytes(&self) -> u64 {
+        if self.unwind.is_some() { UNWIND_THREAD_LOCAL_BYTES } else { RUNTIME_THREAD_LOCAL_BYTES }
+    }
+
+    /// What follows a definition's parameters, after its own `attributes`.
+    fn definition_suffix(&mut self, attributes: &str) -> String {
+        if self.unwind.is_some() {
+            self.declare("declare i32 @rattle_personality(...)");
+            format!("{attributes}#{FUNCTION_ATTRIBUTES} personality ptr @rattle_personality")
+        } else {
+            format!("{attributes}#{FUNCTION_ATTRIBUTES}")
+        }
+    }
+
+    /// An abort routine is `nounwind` in an unwind program, so that inlining never turns the call
+    /// in a barrier's pad into an `invoke`.
+    fn declare_abort(&mut self, routine: &str) {
+        if self.unwind.is_some() {
+            self.declare(&format!("declare void {routine}() noreturn nounwind"));
+        } else {
+            self.declare(&format!("declare void {routine}() noreturn"));
+        }
+    }
+
+    fn instance(&mut self, id: ItemId, arguments: Vec<Concrete>) -> InstanceId {
+        let key = (id, arguments);
+        if let Some(&found) = self.instances.get(&key) {
+            return found;
+        }
+        let instance = InstanceId(self.instance_list.len());
+        self.instance_list.push(key.clone());
+        self.instances.insert(key, instance);
+        self.queue.push_back(instance);
+        instance
+    }
+
+    fn instance_name(&self, instance: InstanceId) -> String {
+        let (id, arguments) = &self.instance_list[instance.0];
+        let name = self.program.functions.get(id).map(|(n, _)| n.as_str()).unwrap_or("?");
+        if arguments.is_empty() {
+            format!("@\"{name}#{}\"", instance.0)
+        } else {
+            let shown: Vec<String> = arguments.iter().take(4).map(|&a| self.terms.describe(a)).collect();
+            let shown = shown.join(",").replace('"', "'");
+            let shown: String = shown.chars().take(80).collect();
+            format!("@\"{name}<{shown}>#{}\"", instance.0)
+        }
+    }
+
+    fn signature(&mut self, environment: &Environment, function: &Function) -> Result<Signature> {
+        let mut parameters = Vec::new();
+        for &ty in &function.parameters {
+            let concrete = self.terms.resolve(environment, ty)?;
+            parameters.push(self.parameter_pass(concrete)?);
+        }
+        let result = self.terms.resolve(environment, function.result)?;
+        Ok(Signature { parameters, result: self.pass_of(result)? })
+    }
+
+    /// Rust's attributes for each `&T` and `&mut T` parameter, each with a leading space, or none
+    /// at all unless the `.references` header agrees with this instance's MIR on every parameter.
+    fn reference_attributes(&mut self, id: ItemId, arguments: &[Concrete], function: &Function, environment: &Environment) -> Vec<String> {
+        if !self.alias_attributes {
+            return Vec::new();
+        }
+        let program = self.program;
+        let Some((kinds, header)) = program.references.get(&id) else { return Vec::new() };
+        let count = function.parameters.len();
+        if header.generics.parameter_count != function.generics.parameter_count
+            || header.parameters.len() != count
+            || header.variables.len() != count
+            || kinds.len() != count
+        {
+            return Vec::new();
+        }
+        let header_environment = self.terms.instantiate(&header.generics, arguments);
+        let mut attributes = Vec::new();
+        for (index, kind) in kinds.bytes().enumerate() {
+            let real = self.terms.resolve(environment, function.parameters[index]);
+            let claimed = self.terms.resolve(&header_environment, header.parameters[index]);
+            if real.is_err() || real != claimed {
+                return Vec::new();
+            }
+            let is_reference = matches!(kind, b's' | b'u') && function.parameters[index] == Ty::NonNull;
+            if !is_reference {
+                attributes.push(String::new());
+                continue;
+            }
+            let Ok(pointee) = self.terms.resolve(&header_environment, header.variables[index]) else { return Vec::new() };
+            let (Ok(layout), Ok(frozen)) = (self.layout(pointee), self.is_frozen(pointee)) else { return Vec::new() };
+            let aliasing = match (kind, frozen) {
+                (b'u', _) => " noalias",
+                (_, true) => " noalias readonly",
+                _ => "",
+            };
+            let dereferenceable = if layout.size > 0 { format!(" dereferenceable({})", layout.size) } else { String::new() };
+            attributes.push(format!("{aliasing} nonnull noundef align {}{dereferenceable}", layout.align));
+        }
+        attributes
+    }
+
+    fn runtime_system_call(&self, name: &str) -> Option<String> {
+        if self.foreign.is_some() && name == "exit_group" {
+            Some(String::from("rattle_hosted_exit_group"))
+        } else if self.target.has_runtime_system_call(name) {
+            Some(format!("rattle_aarch64_{name}"))
+        } else {
+            None
+        }
+    }
+
+    fn slice_words(&mut self, ty: Concrete) -> Result<Option<(u64, u64)>> {
+        if let Some(slice) = self.slice_pass(ty)? {
+            return Ok(Some((slice.start_offset, slice.length_offset)));
+        }
+        let layout = self.layout(ty)?;
+        let Shape::Composite { variants, .. } = &layout.shape else { return Ok(None) };
+        let [only] = variants.as_slice() else { return Ok(None) };
+        let mut sized = Vec::new();
+        for (index, &field) in only.fields.iter().enumerate() {
+            if self.layout(field)?.size > 0 {
+                sized.push((field, only.offsets[index]));
+            }
+        }
+        let [(field, offset)] = sized[..] else { return Ok(None) };
+        Ok(self.slice_words(field)?.map(|(start, length)| (offset + start, offset + length)))
+    }
+
+    fn parameter_pass(&mut self, ty: Concrete) -> Result<Pass> {
+        match self.slice_pass(ty)? {
+            Some(slice) => Ok(Pass::Slice(slice)),
+            None => self.pass_of(ty),
+        }
+    }
+
+    fn slice_pass(&mut self, ty: Concrete) -> Result<Option<SlicePass>> {
+        let Node::Named(id, arguments) = self.terms.node(ty).clone() else { return Ok(None) };
+        let unique = match self.program.types.get(&id).map(|(name, _)| name.as_str()) {
+            Some(MUT_SLICE) => true,
+            Some(REF_SLICE) => false,
+            _ => return Ok(None),
+        };
+        let Some(&element) = arguments.last() else { return Ok(None) };
+        let layout = self.layout(ty)?;
+        let Shape::Composite { variants, .. } = &layout.shape else { return Ok(None) };
+        let [only] = variants.as_slice() else { return Ok(None) };
+        let [start_offset, length_offset] = only.offsets[..] else { return Ok(None) };
+        let element_align = self.layout(element)?.align;
+        let frozen = self.is_frozen(element)?;
+        Ok(Some(SlicePass { start_offset, length_offset, element_align, unique: unique && self.alias_attributes, frozen: frozen && self.alias_attributes }))
+    }
+
+    /// Whether a value of this type holds no `UnsafeCell` outside its pointers, as Rust's `Freeze`.
+    fn is_frozen(&mut self, ty: Concrete) -> Result<bool> {
+        if let Some(&known) = self.frozen.get(&ty) {
+            return Ok(known);
+        }
+        self.frozen.insert(ty, true);
+        let frozen = match self.terms.node(ty).clone() {
+            Node::Named(id, _) if self.program.types.get(&id).is_some_and(|(name, _)| name == UNSAFE_CELL) => false,
+            Node::Array(element, _) | Node::Simd(element, _) | Node::MaybeUninit(element) => self.is_frozen(element)?,
+            Node::Named(..) => {
+                let layout = self.layout(ty)?;
+                let mut all = true;
+                if let Shape::Composite { variants, .. } = &layout.shape {
+                    for variant in variants {
+                        for &field in &variant.fields {
+                            all &= self.is_frozen(field)?;
+                        }
+                    }
+                }
+                all
+            }
+            _ => true,
+        };
+        self.frozen.insert(ty, frozen);
+        Ok(frozen)
+    }
+
+    fn pass_of(&mut self, ty: Concrete) -> Result<Pass> {
+        if let Node::Scalar(scalar) = self.terms.node(ty) {
+            return Ok(if *scalar == Ty::Unit { Pass::Skip } else { Pass::Scalar(*scalar) });
+        }
+        let layout = self.layout(ty)?;
+        Ok(if layout.size == 0 { Pass::Skip } else { Pass::Pointer })
+    }
+
+    pub fn emit_program(&mut self, main: ItemId) -> Result<String> {
+        let main_instance = self.instance(main, Vec::new());
+        let main_name = self.instance_name(main_instance);
+        loop {
+            while let Some(instance) = self.queue.pop_front() {
+                self.emit_instance(instance);
+            }
+            while let Some(id) = self.static_queue.pop_front() {
+                if let Err(error) = self.emit_static(id) {
+                    self.failures.push(format!("static {id:#x}: {error}"));
+                }
+            }
+            self.close_part_tables();
+            let table_count = self.tables.len();
+            let stale: Vec<usize> = self
+                .tables_seen_by_openers
+                .iter()
+                .filter(|&(_, &seen)| seen < table_count)
+                .map(|(&instance, _)| instance)
+                .collect();
+            for instance in &stale {
+                self.queue.push_back(InstanceId(*instance));
+            }
+            if !self.refresh_dispatchers()? && stale.is_empty() && self.queue.is_empty() && self.static_queue.is_empty() {
+                break;
+            }
+        }
+        let mut out = String::new();
+        writeln!(out, "target datalayout = \"{}\"", self.target.datalayout()).unwrap();
+        writeln!(out, "target triple = \"{}\"", self.target.triple()).unwrap();
+        out.push_str(&self.module_assembly()?);
+        out.push_str(&self.globals);
+        for text in self.statics.values() {
+            out.push_str(text);
+        }
+        for (witness, name) in &self.tables.clone() {
+            let (size, align) = match self.layout(*witness) {
+                Ok(layout) => (layout.size, layout.align),
+                Err(_) => (0, 1),
+            };
+            writeln!(out, "{name} = internal constant {{ i64, i64 }} {{ i64 {size}, i64 {align} }}, align 8").unwrap();
+        }
+        let reserved = self.runtime_thread_local_bytes();
+        if self.unwind.is_some() {
+            writeln!(
+                out,
+                "@rattle_unwind_area_bytes = constant i64 {reserved}\n@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr @rattle.root\nattributes #{FUNCTION_ATTRIBUTES} = {{ uwtable \"probe-stack\"=\"inline-asm\" }}",
+                self.thread_local_size.max(reserved)
+            )
+            .unwrap();
+            self.declare("declare i32 @rattle_personality(...)");
+            self.declare("declare void @rattle_caught(ptr) nounwind");
+            out.push_str(&crate::unwind::root_text(&main_name));
+        } else {
+            writeln!(
+                out,
+                "@rattle_thread_local_size = constant i64 {}\n@rattle_main_function = constant ptr {main_name}\nattributes #{FUNCTION_ATTRIBUTES} = {{ nounwind \"probe-stack\"=\"inline-asm\" }}",
+                self.thread_local_size.max(reserved)
+            )
+            .unwrap();
+        }
+        for (part, is_size) in self.part_queries.clone() {
+            out.push_str(&self.part_query_text(part, is_size));
+        }
+        for part in self.part_tables.clone() {
+            out.push_str(&self.part_table_text(part));
+        }
+        for (key, (name, candidates)) in self.dispatchers.clone() {
+            out.push_str(&self.dispatcher_text(&key, &name, &candidates)?);
+        }
+        for text in self.function_texts.values() {
+            out.push_str(text);
+        }
+        for line in &self.declarations {
+            out.push_str(line);
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
+    fn emit_instance(&mut self, instance: InstanceId) {
+        let (id, arguments) = self.instance_list[instance.0].clone();
+        let name = self.instance_name(instance);
+        self.tables_seen_by_openers.remove(&instance.0);
+        let result = self.instance_text(instance, id, &arguments, &name);
+        let text = match result {
+            Ok(text) => text,
+            Err(error) => {
+                let label = self.program.functions.get(&id).map(|(n, _)| n.clone()).unwrap_or(format!("{id:#x}"));
+                self.failures.push(format!("{label}: {error}"));
+                self.stub_text(id, &arguments, &name).unwrap_or_default()
+            }
+        };
+        self.function_texts.insert(instance.0, text);
+    }
+
+    fn stub_text(&mut self, id: ItemId, arguments: &[Concrete], name: &str) -> Result<String> {
+        let program = self.program;
+        let (_, function) = program.functions.get(&id).ok_or("no function")?;
+        let environment = self.terms.instantiate(&function.generics, arguments);
+        let signature = self.signature(&environment, function)?;
+        let (ret, args) = split_signature(&signature.type_string());
+        let parameters: Vec<String> =
+            args.split(", ").filter(|a| !a.is_empty()).enumerate().map(|(i, a)| format!("{a} %p{i}")).collect();
+        Ok(format!(
+            "define internal {ret} {name}({}) {{\n  call void @rattle_unsupported()\n  unreachable\n}}\n",
+            parameters.join(", ")
+        ))
+    }
+
+    fn instance_text(&mut self, instance: InstanceId, id: ItemId, arguments: &[Concrete], name: &str) -> Result<String> {
+        let program = self.program;
+        let (_, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
+        let environment = self.terms.instantiate(&function.generics, arguments);
+        let signature = self.signature(&environment, function)?;
+        if self.machine == Machine::AcquireRelease && id == crate::program::item_id(&FENCE) {
+            return self.fence_text(name, id, &environment, function, &signature);
+        }
+        if id == crate::program::item_id(&FENCE_BY_SWAP) {
+            return self.fence_by_swap_text(name, id, &signature);
+        }
+        if let Some(text) = self.in_tail_text(id, arguments, name, &signature)? {
+            return Ok(text);
+        }
+        let known = self.unwind.as_ref().and_then(|_| Known::of(id));
+        match known {
+            Some(Known::Raise) => return self.raise_text(name, &signature),
+            Some(Known::Caught) => return self.caught_text(name, &environment, function, &signature),
+            _ => {}
+        }
+        let (pad, sites) = self.unwind_plan(id, known, function, arguments);
+        let reference_attributes = self.reference_attributes(id, arguments, function, &environment);
+        let relaxing = if self.machine == Machine::Weak { weak::relaxing(id) } else { None };
+        let relaxed = relaxing == Some(Relaxing::Access) && is_relaxed_atomic(function);
+        let feature_set = self.feature_set_of(instance, id);
+        let mut emitter = FunctionEmitter::new(self, environment.clone(), &signature);
+        emitter.reference_attributes = reference_attributes;
+        emitter.feature_set = feature_set;
+        emitter.constants = arch::constant_locals(function);
+        emitter.instance = instance.0;
+        emitter.steps_in_bounds = program.steps.contains(&id) && is_bare_step(function);
+        emitter.relaxed = relaxed;
+        emitter.pad = pad;
+        emitter.set_sites(sites);
+        emitter.prologue(function)?;
+        if let Some(Relaxing::Fence(order)) = relaxing {
+            emitter.line(&format!("fence {order}"));
+        }
+        if let Entry::Resume(tag, tag_local, label_count) = &function.entry {
+            emitter.resume_at_label(tag, *tag_local, *label_count)?;
+        }
+        emitter.body(&function.body)?;
+        if !emitter.terminated {
+            emitter.line("call void @llvm.trap()");
+            emitter.line("unreachable");
+        }
+        emitter.abort_at_missing_labels();
+        emitter.write_pad()?;
+        emitter.write_unwind_pads();
+        let FunctionEmitter { allocas, code, parameters, .. } = emitter;
+        let return_type = signature.defined_return_type();
+        let attributes = self.function_attributes(feature_set, id);
+        let suffix = self.definition_suffix(&attributes);
+        Ok(format!(
+            "define internal {return_type} {name}({}) {suffix} {{\nstart:\n{allocas}  br label %body\nbody:\n{code}}}\n",
+            parameters.join(", ")
+        ))
+    }
+
+    /// Core's `fence` on the acquire/release machine is rustc's for `SeqCst`: LLVM's `fence
+    /// seq_cst`, `mfence` on x86-64 and `dmb ish` on AArch64, and nothing for the rest, since every
+    /// access already acquires and releases. Its body makes a `SeqCst` fence a `SeqCst` swap on a
+    /// fresh local, which the machine treats as a fence (`World.antt`); both instructions are full
+    /// barriers, which order every earlier access before every later one, as `Replay.antt` models a
+    /// fence, and the swap they replace was an `xchg` or `swpal` on memory no thread shares.
+    /// Core's `fence_by_swap`, which `seq_cst_fence` calls, is LLVM's `fence seq_cst` on either
+    /// machine, for the reason `fence_text` gives: its `SeqCst` swap on a fresh local is a fence in
+    /// Rattle's machine and in `Weak`, and LLVM's model would let an optimizer delete it.
+    fn fence_by_swap_text(&mut self, name: &str, id: ItemId, signature: &Signature) -> Result<String> {
+        if signature.type_string() != "void ()" {
+            return Err(format!("fence_by_swap has the signature {}", signature.type_string()));
+        }
+        let suffix = self.definition_suffix(&self.hints.attributes(id));
+        Ok(format!("define internal void {name}() {suffix} {{\nstart:\n  fence seq_cst\n  ret void\n}}\n"))
+    }
+
+    fn fence_text(&mut self, name: &str, id: ItemId, environment: &Environment, function: &Function, signature: &Signature) -> Result<String> {
+        if signature.type_string() != "void (ptr)" {
+            return Err(format!("fence has the signature {}", signature.type_string()));
+        }
+        let ordering = self.terms.resolve(environment, function.parameters[0])?;
+        let layout = self.layout(ordering)?;
+        let Shape::Composite { variants, tagging: Tagging::InFront { size } } = &layout.shape else {
+            return Err("fence's Ordering has no tag in front".into());
+        };
+        let [_relaxed, _release, _acquire, _acquire_release, seq_cst] = variants.as_slice() else {
+            return Err(format!("fence's Ordering has {} variants, not 5", variants.len()));
+        };
+        let tag = seq_cst.tag.ok_or("fence's SeqCst has no tag")?;
+        let bits = size * 8;
+        let suffix = self.definition_suffix(&self.hints.attributes(id));
+        Ok(format!(
+            "define internal void {name}(ptr %order) {suffix} {{\nstart:\n  %tag = load i{bits}, ptr %order, align 1\n  %is_seq_cst = icmp eq i{bits} %tag, {tag}\n  br i1 %is_seq_cst, label %fence, label %done\nfence:\n  fence seq_cst\n  br label %done\ndone:\n  ret void\n}}\n"
+        ))
+    }
+
+    /// `raise` hands its payload's two words to the runtime, which starts unwinding.
+    fn raise_text(&mut self, name: &str, signature: &Signature) -> Result<String> {
+        if signature.type_string() != "void (ptr, ptr)" {
+            return Err(format!("raise has the signature {}", signature.type_string()));
+        }
+        self.declare("declare void @rattle_pend(ptr, ptr, ptr, i64) nounwind");
+        self.declare("declare void @rattle_raise() noreturn");
+        let suffix = self.definition_suffix("");
+        Ok(format!(
+            "define internal void {name}(ptr %data, ptr %table) {suffix} {{\n  call void @rattle_pend(ptr %data, ptr %table, ptr null, i64 0)\n  call void @rattle_raise()\n  unreachable\n}}\n"
+        ))
+    }
+
+    /// `caught` gives the two words of the payload that the last catch took.
+    fn caught_text(&mut self, name: &str, environment: &Environment, function: &Function, signature: &Signature) -> Result<String> {
+        let result = self.terms.resolve(environment, function.result)?;
+        let layout = self.layout(result)?;
+        let Shape::Composite { variants, .. } = &layout.shape else {
+            return Err("caught gives no pair".into());
+        };
+        let [only] = variants.as_slice() else { return Err("caught gives no pair".into()) };
+        let [data_offset, table_offset] = only.offsets[..] else { return Err("caught gives no pair".into()) };
+        if signature.type_string() != "void (ptr)" {
+            return Err(format!("caught has the signature {}", signature.type_string()));
+        }
+        self.declare("declare void @rattle_take_caught(ptr) nounwind");
+        let suffix = self.definition_suffix("");
+        Ok(format!(
+            "define internal void {name}(ptr %out) {suffix} {{\n  %payload = alloca [256 x i8], align 8\n  call void @rattle_take_caught(ptr %payload)\n  %data = load ptr, ptr %payload\n  %table.at = getelementptr i8, ptr %payload, i64 8\n  %table = load ptr, ptr %table.at\n  %data.to = getelementptr i8, ptr %out, i64 {data_offset}\n  store ptr %data, ptr %data.to\n  %table.to = getelementptr i8, ptr %out, i64 {table_offset}\n  store ptr %table, ptr %table.to\n  ret void\n}}\n"
+        ))
+    }
+
+    fn part_query(&mut self, part: u32, is_size: bool) -> String {
+        self.part_queries.insert((part, is_size));
+        format!("@table.part.{part}.{}", if is_size { "size" } else { "align" })
+    }
+
+    fn part_query_text(&mut self, part: u32, is_size: bool) -> String {
+        let name = format!("@table.part.{part}.{}", if is_size { "size" } else { "align" });
+        let mut text = format!("define internal i64 {name}(ptr %table) {{\nstart:\n");
+        let tables: Vec<(Concrete, String)> = self.tables.iter().map(|(w, n)| (*w, n.clone())).collect();
+        for (index, (witness, table)) in tables.iter().enumerate() {
+            let Ok(ty) = self.terms.part(*witness, part) else { continue };
+            let Ok(layout) = self.layout(ty) else { continue };
+            let value = if is_size { layout.size } else { layout.align };
+            writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %hit{index}, label %next{index}\nhit{index}:\n  ret i64 {value}\nnext{index}:").unwrap();
+        }
+        text.push_str("  call void @rattle_unsupported()\n  unreachable\n}\n");
+        text
+    }
+
+    fn tables_of_trait(&mut self, trait_id: ItemId) -> Vec<(Concrete, String)> {
+        let program = self.program;
+        self.tables
+            .iter()
+            .filter(|&(&witness, _)| {
+                self.terms.impl_of(witness).is_some_and(|(impl_id, count)| {
+                    program.impls.get(&impl_id).is_some_and(|found| {
+                        found.trait_id == trait_id && found.generics.parameter_count as usize == count
+                    })
+                })
+            })
+            .map(|(&witness, name)| (witness, name.clone()))
+            .collect()
+    }
+
+    fn table_query(&mut self, part: u32) -> String {
+        self.part_tables.insert(part);
+        format!("@table.part.{part}.table")
+    }
+
+    fn close_part_tables(&mut self) {
+        loop {
+            let before = self.tables.len();
+            let parts: Vec<u32> = self.part_tables.iter().copied().collect();
+            let tables: Vec<Concrete> = self.tables.keys().copied().collect();
+            for part in parts {
+                for &witness in &tables {
+                    if let Ok(part_witness) = self.terms.part(witness, part) {
+                        self.table_for(part_witness);
+                    }
+                }
+            }
+            if self.tables.len() == before {
+                return;
+            }
+        }
+    }
+
+    fn part_table_text(&mut self, part: u32) -> String {
+        let name = format!("@table.part.{part}.table");
+        let mut text = format!("define internal ptr {name}(ptr %table) {{\nstart:\n");
+        let tables: Vec<(Concrete, String)> = self.tables.iter().map(|(w, n)| (*w, n.clone())).collect();
+        for (index, (witness, table)) in tables.iter().enumerate() {
+            let Ok(part_witness) = self.terms.part(*witness, part) else { continue };
+            let part_table = self.table_for(part_witness);
+            writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %hit{index}, label %next{index}\nhit{index}:\n  ret ptr {part_table}\nnext{index}:").unwrap();
+        }
+        text.push_str("  call void @llvm.trap()\n  unreachable\n}\n");
+        text
+    }
+
+    fn table_for(&mut self, witness: Concrete) -> String {
+        if let Some(name) = self.tables.get(&witness) {
+            return name.clone();
+        }
+        let shown: String = self.terms.describe(witness).replace('"', "'").chars().take(100).collect();
+        let name = format!("@\"table.{}:{shown}\"", self.tables.len());
+        self.tables.insert(witness, name.clone());
+        name
+    }
+
+    fn static_for(&mut self, id: ItemId) -> String {
+        let input = match id {
+            INPUT_BYTES => Some(("@rattle_input_bytes", 1)),
+            INPUT_BOUNDS => Some(("@rattle_input_bounds", 6)),
+            INPUT_POINTERS => Some(("@rattle_input_pointers", 1)),
+            _ => None,
+        };
+        if let Some((name, words)) = input {
+            self.declare(&format!("{name} = external global [{words} x i64]"));
+            return name.into();
+        }
+        let name = format!("@static.{id:x}");
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.statics.entry(id) {
+            slot.insert(String::new());
+            self.static_queue.push_back(id);
+        }
+        name
+    }
+
+    fn thread_local_offset(&mut self, id: ItemId) -> Result<u64> {
+        if let Some(&offset) = self.thread_locals.get(&id) {
+            return Ok(offset);
+        }
+        let program = self.program;
+        let (_, local) = program.thread_locals.get(&id).ok_or_else(|| format!("no thread local {id:#x}"))?;
+        let environment = self.terms.instantiate(&Generics { parameter_count: 0, terms: local.terms.clone() }, &[]);
+        let ty = self.terms.resolve(&environment, local.ty)?;
+        let layout = self.layout(ty)?;
+        let offset = crate::layout::round_up(self.thread_local_size.max(self.runtime_thread_local_bytes()), layout.align.max(8));
+        self.thread_local_size = offset + layout.size;
+        self.thread_locals.insert(id, offset);
+        Ok(offset)
+    }
+
+    fn emit_static(&mut self, id: ItemId) -> Result<()> {
+        let program = self.program;
+        let (_, item) = program.statics.get(&id).ok_or_else(|| format!("no static {id:#x}"))?;
+        let environment = self.terms.instantiate(&Generics { parameter_count: 0, terms: item.terms.clone() }, &[]);
+        let ty = self.terms.resolve(&environment, item.ty)?;
+        let layout = self.layout(ty)?;
+        let mut image = StaticImage::new(layout.size as usize);
+        self.fill_constant(&environment, &mut image, 0, &item.initial)?;
+        let kind = if item.writable { "global" } else { "constant" };
+        let text = format!(
+            "@static.{id:x} = internal {kind} {}, align {}\n",
+            image.llvm_constant(),
+            layout.align.max(1)
+        );
+        self.statics.insert(id, text);
+        Ok(())
+    }
+
+    fn fill_constant(&mut self, environment: &Environment, image: &mut StaticImage, at: usize, constant: &Constant) -> Result<()> {
+        match constant {
+            Constant::Scalar(ty, bits) => {
+                let ty = self.terms.resolve(environment, *ty)?;
+                let layout = self.layout(ty)?;
+                image.write_bytes(at, *bits, layout.size as usize);
+            }
+            Constant::Aggregate(ty, variant, fields) => {
+                let ty = self.terms.resolve(environment, *ty)?;
+                let layout = self.layout(ty)?;
+                match &layout.shape {
+                    Shape::Array { element, .. } => {
+                        let element_size = self.layout(*element)?.size as usize;
+                        for (index, field) in fields.iter().enumerate() {
+                            self.fill_constant(environment, image, at + index * element_size, field)?;
+                        }
+                    }
+                    Shape::Composite { variants, .. } => {
+                        let shape = &variants[*variant as usize];
+                        for (index, field) in fields.iter().enumerate() {
+                            self.fill_constant(environment, image, at + shape.offsets[index] as usize, field)?;
+                        }
+                        if let (Some((offset, size)), Some(tag)) = (layout.tag_location(), shape.tag) {
+                            image.write_bytes(at + offset as usize, tag as u128, size as usize);
+                        }
+                    }
+                    Shape::MaybeUninit | Shape::Scalar | Shape::Simd { .. } => {
+                        let mut offset = at;
+                        for field in fields {
+                            self.fill_constant(environment, image, offset, field)?;
+                            offset += image.last_width;
+                        }
+                    }
+                }
+            }
+            Constant::Function(id, indices) => {
+                let arguments: Vec<Concrete> =
+                    indices.iter().map(|&i| self.terms.lookup(environment, i)).collect::<Result<_>>()?;
+                let instance = self.instance(*id, arguments);
+                image.write_pointer(at, self.instance_name(instance));
+            }
+            Constant::Table(index) => {
+                let witness = self.terms.lookup(environment, *index)?;
+                let name = self.table_for(witness);
+                image.write_pointer(at, name);
+            }
+            Constant::Static(id, offset) => {
+                let name = self.static_for(*id);
+                image.write_pointer(at, format!("getelementptr (i8, ptr {name}, i64 {offset})"));
+            }
+            Constant::Repeat(ty, count, inner) => {
+                let ty = self.terms.resolve(environment, *ty)?;
+                let element = match &self.layout(ty)?.shape {
+                    Shape::Array { element, .. } => *element,
+                    _ => ty,
+                };
+                let element_size = self.layout(element)?.size as usize;
+                for index in 0..*count as usize {
+                    self.fill_constant(environment, image, at + index * element_size, inner)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_dispatchers(&mut self) -> Result<bool> {
+        let mut changed = false;
+        let keys: Vec<DispatchKey> = self.dispatchers.keys().cloned().collect();
+        let tables: Vec<Concrete> = self.tables.keys().copied().collect();
+        for key in keys {
+            for &witness in &tables {
+                if self.dispatchers[&key].1.contains(&witness) {
+                    continue;
+                }
+                match self.dispatch_target(&key, witness) {
+                    Ok(_) => {
+                        self.dispatchers.get_mut(&key).unwrap().1.insert(witness);
+                        changed = true;
+                    }
+                    Err(reason) if std::env::var_os("MIR_LLVM_DEBUG").is_some() => {
+                        eprintln!("{} is not a candidate for {key:?}: {reason}", self.terms.describe(witness));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    fn dispatch_target(&mut self, key: &DispatchKey, table: Concrete) -> Result<InstanceId> {
+        let witness = match key.part {
+            None => table,
+            Some(part) => self.terms.part(table, part)?,
+        };
+        let (function, mut arguments) = self.terms.method(witness, key.trait_id, key.method)?;
+        for argument in &key.extra {
+            arguments.push(match argument {
+                DynArg::Known(c) => *c,
+                DynArg::Table => table,
+                DynArg::TablePart(part) => self.terms.part(table, *part)?,
+            });
+        }
+        let program = self.program;
+        let (_, callee) = program.functions.get(&function).ok_or("no MIR for a method")?;
+        let environment = self.terms.instantiate(&callee.generics, &arguments);
+        let signature = self.signature(&environment, callee)?;
+        if signature.type_string() != key.signature {
+            return Err("another signature".into());
+        }
+        Ok(self.instance(function, arguments))
+    }
+
+    fn dispatcher_text(&mut self, key: &DispatchKey, name: &str, candidates: &BTreeSet<Concrete>) -> Result<String> {
+        let (ret, args) = split_signature(&key.signature);
+        let arguments: Vec<&str> = args.split(", ").filter(|a| !a.is_empty()).collect();
+        let parameters: Vec<String> = arguments.iter().enumerate().map(|(i, a)| format!("{a} %a{i}")).collect();
+        let forwarded = parameters.join(", ");
+        let mut text = format!("define internal {ret} {name}(ptr %table{}{}) {{\nstart:\n", if parameters.is_empty() { "" } else { ", " }, forwarded);
+        for (index, &witness) in candidates.iter().enumerate() {
+            let table = self.tables[&witness].clone();
+            let target = self.dispatch_target(key, witness)?;
+            let callee = self.instance_name(target);
+            writeln!(text, "  %is{index} = icmp eq ptr %table, {table}\n  br i1 %is{index}, label %call{index}, label %next{index}\ncall{index}:").unwrap();
+            if ret == "void" {
+                writeln!(text, "  call void {callee}({forwarded})\n  ret void").unwrap();
+            } else {
+                writeln!(text, "  %r{index} = call {ret} {callee}({forwarded})\n  ret {ret} %r{index}").unwrap();
+            }
+            writeln!(text, "next{index}:").unwrap();
+        }
+        text.push_str("  call void @rattle_unsupported()\n  unreachable\n}\n");
+        Ok(text)
+    }
+}
+
+fn split_signature(signature: &str) -> (String, String) {
+    let open = signature.find(" (").unwrap();
+    (signature[..open].to_string(), signature[open + 2..signature.len() - 1].to_string())
+}
+
+struct StaticImage {
+    bytes: Vec<u8>,
+    pointers: BTreeMap<usize, String>,
+    last_width: usize,
+}
+
+impl StaticImage {
+    fn new(size: usize) -> Self {
+        StaticImage { bytes: vec![0; size], pointers: BTreeMap::new(), last_width: 0 }
+    }
+
+    fn write_bytes(&mut self, at: usize, bits: u128, width: usize) {
+        for index in 0..width.min(16) {
+            if at + index < self.bytes.len() {
+                self.bytes[at + index] = (bits >> (8 * index)) as u8;
+            }
+        }
+        self.last_width = width;
+    }
+
+    fn write_pointer(&mut self, at: usize, target: String) {
+        self.pointers.insert(at, target);
+        self.last_width = 8;
+    }
+
+    fn llvm_constant(&self) -> String {
+        if self.pointers.is_empty() {
+            return format!("[{} x i8] {}", self.bytes.len(), bytes_constant(&self.bytes));
+        }
+        let mut types = Vec::new();
+        let mut values = Vec::new();
+        let mut at = 0;
+        for (&offset, target) in &self.pointers {
+            if offset > at {
+                let chunk = &self.bytes[at..offset];
+                types.push(format!("[{} x i8]", chunk.len()));
+                values.push(format!("[{} x i8] {}", chunk.len(), bytes_constant(chunk)));
+            }
+            types.push("ptr".to_string());
+            values.push(format!("ptr {target}"));
+            at = offset + 8;
+        }
+        if at < self.bytes.len() {
+            let chunk = &self.bytes[at..];
+            types.push(format!("[{} x i8]", chunk.len()));
+            values.push(format!("[{} x i8] {}", chunk.len(), bytes_constant(chunk)));
+        }
+        format!("<{{ {} }}> <{{ {} }}>", types.join(", "), values.join(", "))
+    }
+}
+
+fn bytes_constant(bytes: &[u8]) -> String {
+    if bytes.iter().all(|&b| b == 0) {
+        return "zeroinitializer".to_string();
+    }
+    let mut text = String::from("c\"");
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || b == b' ' {
+            text.push(b as char);
+        } else {
+            write!(text, "\\{b:02X}").unwrap();
+        }
+    }
+    text.push('"');
+    text
+}
+
+enum Scope {
+    Block(String),
+    Loop(String),
+}
+
+struct LocalSlot {
+    ty: Concrete,
+    layout: Rc<Layout>,
+    slot: Option<String>,
+}
+
+pub struct FunctionEmitter<'m, 'p> {
+    module: &'m mut Module<'p>,
+    environment: Environment,
+    locals: Vec<LocalSlot>,
+    allocas: String,
+    code: String,
+    parameters: Vec<String>,
+    scopes: Vec<Scope>,
+    next: u32,
+    terminated: bool,
+    result_pass: Pass,
+    parameter_passes: Vec<Pass>,
+    reference_attributes: Vec<String>,
+    lane: Option<u64>,
+    resume_labels: Vec<Option<String>>,
+    /// How many enclosing `WithWitness` bodies are emitted once for each of several tables.
+    witness_choices: u32,
+    storage_depth: u32,
+    instance: usize,
+    steps_in_bounds: bool,
+    relaxed: bool,
+    feature_set: u32,
+    constants: HashMap<Local, u128>,
+    /// Where a call that unwinds lands, if anywhere.
+    pad: Option<Pad>,
+    pad_label: Option<String>,
+    /// Whether the call being written is of a function that never unwinds.
+    call_never_unwinds: bool,
+    unwinding: unwinding::State,
+}
+
+/// What a call's landing pad does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pad {
+    /// Abort before any cleanup runs.
+    Barrier,
+    /// Stop the panic, and return `true` from `attempt`.
+    Catch,
+}
+
+impl<'m, 'p> FunctionEmitter<'m, 'p> {
+    fn new(module: &'m mut Module<'p>, environment: Environment, signature: &Signature) -> Self {
+        FunctionEmitter {
+            module,
+            environment,
+            locals: Vec::new(),
+            allocas: String::new(),
+            code: String::new(),
+            parameters: Vec::new(),
+            scopes: Vec::new(),
+            next: 0,
+            terminated: false,
+            result_pass: signature.result,
+            parameter_passes: signature.parameters.clone(),
+            reference_attributes: Vec::new(),
+            lane: None,
+            resume_labels: Vec::new(),
+            witness_choices: 0,
+            storage_depth: 0,
+            instance: 0,
+            steps_in_bounds: false,
+            relaxed: false,
+            feature_set: 0,
+            constants: HashMap::new(),
+            pad: None,
+            pad_label: None,
+            call_never_unwinds: false,
+            unwinding: unwinding::State::default(),
+        }
+    }
+
+    /// A call, or an `invoke` that lands on the function's pad. `text` follows the word.
+    fn call_line(&mut self, assigned: Option<&str>, text: &str) -> Result<()> {
+        let prefix = assigned.map(|value| format!("{value} = ")).unwrap_or_default();
+        let Some(landing) = self.landing()? else {
+            self.line(&format!("{prefix}call {text}"));
+            return Ok(());
+        };
+        let next = self.label();
+        self.terminate(&format!("{prefix}invoke {text} to label %{next} unwind label %{landing}"));
+        self.start_block(&next);
+        Ok(())
+    }
+
+    fn write_pad(&mut self) -> Result<()> {
+        let (Some(pad), Some(label)) = (self.pad, self.pad_label.clone()) else { return Ok(()) };
+        self.start_block(&label);
+        match pad {
+            Pad::Barrier => {
+                self.module.declare_abort("@rattle_user_abort");
+                self.line("%landed = landingpad { ptr, i32 } filter [0 x ptr] zeroinitializer");
+                self.line("call void @rattle_user_abort()");
+                self.terminate("unreachable");
+            }
+            Pad::Catch => {
+                if self.result_pass != Pass::Scalar(Ty::Bool) {
+                    return Err("attempt doesn't give a bool".into());
+                }
+                self.module.declare("declare void @rattle_caught(ptr) nounwind");
+                self.line("%landed = landingpad { ptr, i32 } catch ptr null");
+                self.line("%exception = extractvalue { ptr, i32 } %landed, 0");
+                self.line("call void @rattle_caught(ptr %exception)");
+                self.terminate("ret i1 1");
+            }
+        }
+        Ok(())
+    }
+
+    fn fresh(&mut self) -> String {
+        self.next += 1;
+        format!("%v{}", self.next)
+    }
+
+    fn label(&mut self) -> String {
+        self.next += 1;
+        format!("L{}", self.next)
+    }
+
+    fn line(&mut self, text: &str) {
+        if self.terminated {
+            let label = self.label();
+            self.code.push_str(&format!("{label}:\n"));
+            self.terminated = false;
+        }
+        self.code.push_str("  ");
+        self.code.push_str(text);
+        self.code.push('\n');
+    }
+
+    fn terminate(&mut self, text: &str) {
+        self.line(text);
+        self.terminated = true;
+    }
+
+    fn start_block(&mut self, label: &str) {
+        if !self.terminated {
+            self.code.push_str(&format!("  br label %{label}\n"));
+        }
+        self.code.push_str(&format!("{label}:\n"));
+        self.terminated = false;
+    }
+
+    fn alloca(&mut self, size: u64, align: u64) -> String {
+        self.next += 1;
+        let name = format!("%s{}", self.next);
+        writeln!(self.allocas, "  {name} = alloca [{} x i8], align {}", size.max(1), align.max(1)).unwrap();
+        name
+    }
+
+    fn resolve(&mut self, ty: Ty) -> Result<Concrete> {
+        self.module.terms.resolve(&self.environment, ty)
+    }
+
+    fn scalar_of(&mut self, ty: Ty) -> Result<Ty> {
+        let concrete = self.resolve(ty)?;
+        match self.module.terms.node(concrete) {
+            Node::Scalar(scalar) => Ok(*scalar),
+            _ => Err(format!("{} is not a scalar", self.module.terms.describe(concrete))),
+        }
+    }
+
+    fn concrete_scalar(&self, ty: Concrete) -> Option<Ty> {
+        match self.module.terms.node(ty) {
+            Node::Scalar(scalar) => Some(*scalar),
+            _ => None,
+        }
+    }
+
+    fn table_of_argument(&mut self, argument: &GenericArg) -> Result<String> {
+        match argument {
+            GenericArg::Known(index) => {
+                let witness = self.module.terms.lookup(&self.environment, *index)?;
+                Ok(self.module.table_for(witness))
+            }
+            GenericArg::FromTable(table) => self.pointer_operand(table),
+            GenericArg::TablePart(table, part) => {
+                let table = self.pointer_operand(table)?;
+                let query = self.module.table_query(*part);
+                let found = self.fresh();
+                self.line(&format!("{found} = call ptr {query}(ptr {table})"));
+                Ok(found)
+            }
+        }
+    }
+
+    fn open_witness(&mut self, table: &Operand, trait_id: ItemId, terms: &[Term], variables: &[Ty], body: &[Statement]) -> Result<()> {
+        let table = self.pointer_operand(table)?;
+        let candidates = self.module.tables_of_trait(trait_id);
+        let seen = self.module.tables.len();
+        let recorded = self.module.tables_seen_by_openers.entry(self.instance).or_insert(seen);
+        *recorded = (*recorded).min(seen);
+        let join = self.label();
+        let chooses = u32::from(candidates.len() > 1);
+        for (witness, candidate) in candidates {
+            let (is, open, next) = (self.fresh(), self.label(), self.label());
+            self.line(&format!("{is} = icmp eq ptr {table}, {candidate}"));
+            self.terminate(&format!("br i1 {is}, label %{open}, label %{next}"));
+            self.start_block(&open);
+            let outer = self.environment.clone();
+            let local_count = self.locals.len();
+            self.environment = self.module.terms.opened(&outer, witness, terms);
+            self.witness_choices += chooses;
+            let opened = self.declare_locals(variables).and_then(|_| self.body(body));
+            self.witness_choices -= chooses;
+            self.environment = outer;
+            self.locals.truncate(local_count);
+            opened?;
+            if !self.terminated {
+                self.terminate(&format!("br label %{join}"));
+            }
+            self.start_block(&next);
+        }
+        self.line("call void @llvm.trap()");
+        self.terminate("unreachable");
+        self.start_block(&join);
+        Ok(())
+    }
+
+    fn resume_at_label(&mut self, tag: &Place, tag_local: Local, label_count: u32) -> Result<()> {
+        let tag_ty = self.locals[tag_local as usize].ty;
+        let value = self.rvalue(&Rvalue::Load(tag.clone()), tag_ty)?;
+        self.write_local(tag_local, value)?;
+        let (ty, tag) = self.scalar_operand(&Operand::Copy(tag_local))?;
+        let t = value_type(ty);
+        self.resume_labels = (0..label_count).map(|_| Some(self.label())).collect();
+        let missing = self.label();
+        let cases: Vec<String> = self
+            .resume_labels
+            .iter()
+            .enumerate()
+            .map(|(index, block)| format!("{t} {index}, label %{}", block.as_ref().unwrap()))
+            .collect();
+        self.terminate(&format!("switch {t} {tag}, label %{missing} [ {} ]", cases.join(" ")));
+        self.start_block(&missing);
+        self.abort_with(AbortKind::UserAbort);
+        Ok(())
+    }
+
+    fn abort_with(&mut self, kind: AbortKind) {
+        let routine = match kind {
+            AbortKind::UserAbort => "@rattle_user_abort",
+            _ => "@rattle_resource_abort",
+        };
+        self.module.declare_abort(routine);
+        self.line(&format!("call void {routine}()"));
+        self.terminate("unreachable");
+    }
+
+    fn abort_at_missing_labels(&mut self) {
+        for block in std::mem::take(&mut self.resume_labels).into_iter().flatten() {
+            self.start_block(&block);
+            self.abort_with(AbortKind::UserAbort);
+        }
+    }
+
+    fn declare_locals(&mut self, types: &[Ty]) -> Result<()> {
+        for &ty in types {
+            let concrete = self.resolve(ty)?;
+            let layout = self.module.layout(concrete)?;
+            let slot = if layout.size == 0 { None } else { Some(self.alloca(layout.size, layout.align)) };
+            self.locals.push(LocalSlot { ty: concrete, layout, slot });
+        }
+        Ok(())
+    }
+
+    fn prologue(&mut self, function: &Function) -> Result<()> {
+        let mut argument = 0;
+        if self.result_pass == Pass::Pointer {
+            self.parameters.push("ptr %result".to_string());
+        }
+        let all: Vec<Ty> = function.parameters.iter().chain(function.variables.iter()).copied().collect();
+        for (local, &ty) in all.iter().enumerate() {
+            let concrete = self.resolve(ty)?;
+            let layout = self.module.layout(concrete)?;
+            let slot = if layout.size == 0 { None } else { Some(self.alloca(layout.size, layout.align)) };
+            if local < function.parameters.len() {
+                match self.parameter_passes[local] {
+                    Pass::Skip => {}
+                    Pass::Scalar(scalar) => {
+                        let name = format!("%arg{argument}");
+                        let attributes = self.reference_attributes.get(local).map_or("", String::as_str);
+                        self.parameters.push(format!("{}{attributes} {name}", value_type(scalar)));
+                        let stored = self.memory_form(scalar, &name);
+                        writeln!(self.allocas, "  store {} {stored}, ptr {}", memory_type(scalar), slot.as_ref().unwrap()).unwrap();
+                        argument += 1;
+                    }
+                    Pass::Slice(slice) => {
+                        let (start, length) = (format!("%arg{argument}"), format!("%arg{}", argument + 1));
+                        self.parameters.push(format!("ptr {} {start}", slice.attributes()));
+                        self.parameters.push(format!("i64 {length}"));
+                        let slot = slot.as_ref().unwrap();
+                        writeln!(self.allocas, "  %{}.start = getelementptr inbounds i8, ptr {slot}, i64 {}", &start[1..], slice.start_offset).unwrap();
+                        writeln!(self.allocas, "  store ptr {start}, ptr %{}.start", &start[1..]).unwrap();
+                        writeln!(self.allocas, "  %{}.length = getelementptr inbounds i8, ptr {slot}, i64 {}", &start[1..], slice.length_offset).unwrap();
+                        writeln!(self.allocas, "  store i64 {length}, ptr %{}.length", &start[1..]).unwrap();
+                        argument += 2;
+                    }
+                    Pass::Pointer => {
+                        let name = format!("%arg{argument}");
+                        self.parameters.push(format!("ptr {name}"));
+                        writeln!(
+                            self.allocas,
+                            "  call void @llvm.memcpy.p0.p0.i64(ptr align {} {}, ptr align {} {name}, i64 {}, i1 false)",
+                            layout.align,
+                            slot.as_ref().unwrap(),
+                            layout.align,
+                            layout.size
+                        )
+                        .unwrap();
+                        argument += 1;
+                    }
+                }
+            }
+            self.locals.push(LocalSlot { ty: concrete, layout, slot });
+        }
+        self.module.declare("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
+        self.module.declare("declare void @llvm.trap()");
+        self.module.declare("declare void @rattle_unsupported()");
+        Ok(())
+    }
+
+    fn memory_form(&mut self, ty: Ty, value: &str) -> String {
+        if ty == Ty::Bool {
+            if value == "true" || value == "false" {
+                return if value == "true" { "1".into() } else { "0".into() };
+            }
+            let widened = self.fresh_alloca_free();
+            writeln!(self.allocas, "  {widened} = zext i1 {value} to i8").unwrap_or(());
+            widened
+        } else {
+            value.to_string()
+        }
+    }
+
+    fn fresh_alloca_free(&mut self) -> String {
+        self.fresh()
+    }
+
+    fn widen_bool(&mut self, value: &str) -> String {
+        match value {
+            "true" => "1".to_string(),
+            "false" => "0".to_string(),
+            _ => {
+                let widened = self.fresh();
+                self.line(&format!("{widened} = zext i1 {value} to i8"));
+                widened
+            }
+        }
+    }
+
+    fn store_scalar(&mut self, ty: Ty, value: &str, pointer: &str, align: u64) {
+        if ty == Ty::Unit {
+            return;
+        }
+        let stored = if ty == Ty::Bool { self.widen_bool(value) } else { value.to_string() };
+        self.line(&format!("store {} {stored}, ptr {pointer}, align {align}", memory_type(ty)));
+    }
+
+    fn load_scalar(&mut self, ty: Ty, pointer: &str, align: u64) -> String {
+        if ty == Ty::Unit {
+            return "zeroinitializer".to_string();
+        }
+        let loaded = self.fresh();
+        self.line(&format!("{loaded} = load {}, ptr {pointer}, align {align}", memory_type(ty)));
+        if ty == Ty::Bool {
+            let narrowed = self.fresh();
+            self.line(&format!("{narrowed} = trunc i8 {loaded} to i1"));
+            return narrowed;
+        }
+        loaded
+    }
+
+    fn copy_bytes(&mut self, to: &str, from: &str, size: u64, align: u64) {
+        if size == 0 {
+            return;
+        }
+        self.line(&format!(
+            "call void @llvm.memcpy.p0.p0.i64(ptr align {align} {to}, ptr align {align} {from}, i64 {size}, i1 false)"
+        ));
+    }
+
+    /// Tells LLVM that a pointer reread as a reference is not null: the semantics decode a `non_null`
+    /// below 1 as a fault (`Layout/Scalars.antt`), so a run with no fault never holds one, which is
+    /// the same fact a reference parameter's `nonnull` states and, unlike that attribute, outlives inlining.
+    fn assume_nonnull(&mut self, pointer: &str) {
+        self.module.declare("declare void @llvm.assume(i1 noundef)");
+        self.line(&format!("call void @llvm.assume(i1 true) [ \"nonnull\"(ptr {pointer}) ]"));
+    }
+
+    fn value_at(&mut self, ty: Concrete, pointer: &str, align: Option<u64>) -> Result<Value> {
+        let layout = self.module.layout(ty)?;
+        if layout.size == 0 {
+            return Ok(Value::Empty);
+        }
+        if let Some(scalar) = self.concrete_scalar(ty) {
+            let loaded = self.load_scalar(scalar, pointer, align.unwrap_or(layout.align));
+            return Ok(Value::Scalar(scalar, loaded));
+        }
+        let copy = self.alloca(layout.size, layout.align);
+        let align = align.unwrap_or(layout.align).min(layout.align);
+        self.line(&format!(
+            "call void @llvm.memcpy.p0.p0.i64(ptr align {} {copy}, ptr align {align} {pointer}, i64 {}, i1 false)",
+            layout.align, layout.size
+        ));
+        Ok(Value::Memory(ty, copy))
+    }
+
+    fn put_at(&mut self, ty: Concrete, pointer: &str, value: &Value, align: Option<u64>) -> Result<()> {
+        let layout = self.module.layout(ty)?;
+        let align = align.unwrap_or(layout.align);
+        match value {
+            Value::Empty => {}
+            Value::Scalar(scalar, text) => {
+                let scalar = *scalar;
+                let text = text.clone();
+                self.store_scalar(scalar, &text, pointer, align);
+            }
+            Value::Memory(_, from) => {
+                let from = from.clone();
+                self.line(&format!(
+                    "call void @llvm.memmove.p0.p0.i64(ptr align {align} {pointer}, ptr align {align} {from}, i64 {}, i1 false)",
+                    layout.size
+                ));
+                self.module.declare("declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)");
+            }
+        }
+        Ok(())
+    }
+
+    fn operand(&mut self, operand: &Operand) -> Result<Value> {
+        match operand {
+            Operand::Copy(local) => {
+                let slot = self.locals.get(*local as usize).ok_or_else(|| format!("no local {local}"))?;
+                let (ty, slot, size) = (slot.ty, slot.slot.clone(), slot.layout.size);
+                if size == 0 {
+                    return Ok(Value::Empty);
+                }
+                let slot = slot.unwrap();
+                if let (Some(lane), Node::Simd(lane_ty, _)) = (self.lane, self.module.terms.node(ty).clone()) {
+                    let size = self.module.layout(lane_ty)?.size;
+                    let at = self.offset_pointer(&slot, lane * size);
+                    return self.value_at(lane_ty, &at, None);
+                }
+                if let Some(scalar) = self.concrete_scalar(ty) {
+                    let align = self.locals[*local as usize].layout.align;
+                    return Ok(Value::Scalar(scalar, self.load_scalar(scalar, &slot, align)));
+                }
+                Ok(Value::Memory(ty, slot))
+            }
+            Operand::Constant(ty, bits) => {
+                let concrete = self.resolve(*ty)?;
+                match self.module.terms.node(concrete).clone() {
+                    Node::Scalar(Ty::Unit) => Ok(Value::Empty),
+                    Node::Scalar(scalar) => Ok(Value::Scalar(scalar, constant_text(scalar, *bits))),
+                    _ => {
+                        let layout = self.module.layout(concrete)?;
+                        if layout.size == 0 {
+                            return Ok(Value::Empty);
+                        }
+                        let memory = self.alloca(layout.size, layout.align);
+                        let width = layout.size.min(16) as u32 * 8;
+                        self.line(&format!("store i{width} {}, ptr {memory}", constant_text(Ty::Int(IntTy::U128), *bits).replace("i128", "")));
+                        Ok(Value::Memory(concrete, memory))
+                    }
+                }
+            }
+        }
+    }
+
+    fn operand_type(&mut self, operand: &Operand) -> Result<Concrete> {
+        match operand {
+            Operand::Copy(local) => Ok(self.locals.get(*local as usize).ok_or("no such local")?.ty),
+            Operand::Constant(ty, _) => self.resolve(*ty),
+        }
+    }
+
+    fn scalar_operand(&mut self, operand: &Operand) -> Result<(Ty, String)> {
+        match self.operand(operand)? {
+            Value::Scalar(ty, text) => Ok((ty, text)),
+            Value::Empty => Ok((Ty::Unit, "zeroinitializer".into())),
+            Value::Memory(ty, _) => Err(format!("{} used as a scalar", self.module.terms.describe(ty))),
+        }
+    }
+
+    fn pointer_operand(&mut self, operand: &Operand) -> Result<String> {
+        let (ty, text) = self.scalar_operand(operand)?;
+        if is_pointer(ty) {
+            Ok(text)
+        } else if is_integer(ty) {
+            let converted = self.fresh();
+            self.line(&format!("{converted} = inttoptr {} {text} to ptr", value_type(ty)));
+            Ok(converted)
+        } else {
+            Err(format!("{ty:?} used as a pointer"))
+        }
+    }
+
+    fn integer_operand(&mut self, operand: &Operand, width: u32) -> Result<String> {
+        let (ty, text) = self.scalar_operand(operand)?;
+        Ok(self.convert_integer(ty, &text, width, false))
+    }
+
+    fn convert_integer(&mut self, ty: Ty, text: &str, width: u32, signed: bool) -> String {
+        let from = bits_of(ty);
+        if is_pointer(ty) {
+            let converted = self.fresh();
+            self.line(&format!("{converted} = ptrtoint ptr {text} to i{width}"));
+            return converted;
+        }
+        if from == width && ty != Ty::Bool {
+            return text.to_string();
+        }
+        let source = if ty == Ty::Bool { "i1".to_string() } else { format!("i{from}") };
+        let op = if from > width {
+            "trunc"
+        } else if signed && ty != Ty::Bool {
+            "sext"
+        } else {
+            "zext"
+        };
+        if from == width && ty == Ty::Bool {
+            return text.to_string();
+        }
+        let converted = self.fresh();
+        self.line(&format!("{converted} = {op} {source} {text} to i{width}"));
+        converted
+    }
+
+    fn coerce(&mut self, value: Value, target: Concrete) -> Result<Value> {
+        let Some(want) = self.concrete_scalar(target) else {
+            return Ok(value);
+        };
+        match value {
+            Value::Scalar(have, text) if have != want && value_type(have) != value_type(want) => {
+                if (is_integer(want) || want == Ty::Bool) && (is_integer(have) || have == Ty::Bool) {
+                    if want == Ty::Bool {
+                        let converted = self.fresh();
+                        self.line(&format!("{converted} = icmp ne {} {text}, 0", value_type(have)));
+                        return Ok(Value::Scalar(want, converted));
+                    }
+                    let converted = self.convert_integer(have, &text, bits_of(want), is_signed(have));
+                    return Ok(Value::Scalar(want, converted));
+                }
+                if is_pointer(want) && is_integer(have) {
+                    let converted = self.fresh();
+                    self.line(&format!("{converted} = inttoptr {} {text} to ptr", value_type(have)));
+                    return Ok(Value::Scalar(want, converted));
+                }
+                if is_integer(want) && is_pointer(have) {
+                    let converted = self.fresh();
+                    self.line(&format!("{converted} = ptrtoint ptr {text} to {}", value_type(want)));
+                    return Ok(Value::Scalar(want, converted));
+                }
+                Err(format!("a {have:?} where a {want:?} goes"))
+            }
+            Value::Scalar(_, text) => Ok(Value::Scalar(want, text)),
+            other => Ok(other),
+        }
+    }
+
+    fn write_local(&mut self, local: Local, value: Value) -> Result<()> {
+        let slot = &self.locals[local as usize];
+        let (ty, slot_name, align) = (slot.ty, slot.slot.clone(), slot.layout.align);
+        let Some(slot_name) = slot_name else {
+            return Ok(());
+        };
+        let value = self.coerce(value, ty)?;
+        self.put_at(ty, &slot_name, &value, Some(align))
+    }
+
+    fn body(&mut self, body: &[Statement]) -> Result<()> {
+        let mut index = 0;
+        while index < body.len() {
+            match self.unwinding_statement(&body[index..])? {
+                Some(written) => index += written,
+                None => {
+                    self.statement(&body[index])?;
+                    index += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn statement(&mut self, statement: &Statement) -> Result<()> {
+        match statement {
+            Statement::Assign(target, rvalue) => {
+                let target_ty = self.locals[*target as usize].ty;
+                let value = self.rvalue(rvalue, target_ty)?;
+                if let Value::Scalar(Ty::RawPointer, pointer) = &value
+                    && self.concrete_scalar(target_ty) == Some(Ty::NonNull)
+                {
+                    self.assume_nonnull(pointer);
+                }
+                self.write_local(*target, value)
+            }
+            Statement::Store(place, operand) => {
+                let (pointer, ty, align) = self.place(place)?;
+                let value = self.operand(operand)?;
+                let value = self.coerce(value, ty)?;
+                self.put_at(ty, &pointer, &value, align)
+            }
+            Statement::Vector(target, op) => self.vector(*target, op),
+            Statement::Bulk(target, op, operands) => self.bulk(*target, *op, operands),
+            Statement::Call(target, callee, arguments) => self.call(*target, callee, arguments),
+            Statement::ReadConstant(target, witness, trait_id, index) => {
+                let target_ty = self.locals[*target as usize].ty;
+                let value = self.read_constant(*witness, *trait_id, *index, target_ty)?;
+                self.write_local(*target, value)
+            }
+            Statement::WithStorage(local, ty, body) => {
+                let concrete = self.resolve(*ty)?;
+                let layout = self.module.layout(concrete)?;
+                let memory = self.alloca(layout.size, layout.align);
+                self.write_local(*local, Value::Scalar(Ty::RawPointer, memory))?;
+                self.storage_depth += 1;
+                let result = self.body(body);
+                self.storage_depth -= 1;
+                result
+            }
+            Statement::WithWitness(table, trait_id, terms, variables, body) => self.open_witness(table, *trait_id, terms, variables, body),
+            Statement::Cond(test, on_true, on_false) => {
+                let (ty, test) = self.scalar_operand(test)?;
+                let test = if ty == Ty::Bool { test } else { self.convert_integer(ty, &test, 1, false) };
+                let (yes, no, join) = (self.label(), self.label(), self.label());
+                self.terminate(&format!("br i1 {test}, label %{yes}, label %{no}"));
+                self.start_block(&yes);
+                self.body(on_true)?;
+                if !self.terminated {
+                    self.terminate(&format!("br label %{join}"));
+                }
+                self.start_block(&no);
+                self.body(on_false)?;
+                self.start_block(&join);
+                Ok(())
+            }
+            Statement::Switch(test, arms, otherwise) => {
+                let (ty, test) = self.scalar_operand(test)?;
+                let width = bits_of(ty).max(1);
+                let int_type = if ty == Ty::Bool { "i1".to_string() } else { format!("i{width}") };
+                let test = if is_pointer(ty) { self.convert_integer(ty, &test, 64, false) } else { test };
+                let int_type = if is_pointer(ty) { "i64".to_string() } else { int_type };
+                let join = self.label();
+                let default = self.label();
+                let labels: Vec<String> = arms.iter().map(|_| self.label()).collect();
+                let mut cases = String::new();
+                let mut seen = BTreeSet::new();
+                for (arm, label) in arms.iter().zip(&labels) {
+                    for &key in &arm.keys {
+                        let masked = if width >= 128 { key } else { key & ((1u128 << width) - 1) };
+                        if seen.insert(masked) {
+                            let value = if ty == Ty::Bool { (masked & 1).to_string() } else { constant_text(Ty::Int(int_of_width(width)), masked) };
+                            write!(cases, " {int_type} {value}, label %{label}").unwrap();
+                        }
+                    }
+                }
+                self.terminate(&format!("switch {int_type} {test}, label %{default} [{cases} ]"));
+                for (arm, label) in arms.iter().zip(&labels) {
+                    self.start_block(label);
+                    self.body(&arm.body)?;
+                    if !self.terminated {
+                        self.terminate(&format!("br label %{join}"));
+                    }
+                }
+                self.start_block(&default);
+                self.body(otherwise)?;
+                self.start_block(&join);
+                Ok(())
+            }
+            Statement::Block(body) => {
+                let end = self.label();
+                self.scopes.push(Scope::Block(end.clone()));
+                self.body(body)?;
+                self.scopes.pop();
+                self.start_block(&end);
+                Ok(())
+            }
+            Statement::Loop(body) => {
+                let top = self.label();
+                self.start_block(&top);
+                self.scopes.push(Scope::Loop(top.clone()));
+                self.body(body)?;
+                self.scopes.pop();
+                if !self.terminated {
+                    self.terminate(&format!("br label %{top}"));
+                }
+                Ok(())
+            }
+            Statement::Exit(depth) => {
+                let index = self.scopes.len().checked_sub(1 + *depth as usize).ok_or("an exit past the function")?;
+                let target = match &self.scopes[index] {
+                    Scope::Block(end) => end.clone(),
+                    Scope::Loop(top) => top.clone(),
+                };
+                self.terminate(&format!("br label %{target}"));
+                Ok(())
+            }
+            Statement::Return(operand) => {
+                let value = self.operand(operand)?;
+                match (self.result_pass, value) {
+                    (Pass::Scalar(want), value) => {
+                        let wanted = self.module.terms.scalar(want);
+                        let value = self.coerce(value, wanted)?;
+                        let Value::Scalar(_, text) = value else {
+                            return Err("a scalar function returns memory".into());
+                        };
+                        self.terminate(&format!("ret {} {text}", value_type(want)));
+                    }
+                    (Pass::Pointer, Value::Memory(ty, from)) => {
+                        let layout = self.module.layout(ty)?;
+                        self.copy_bytes("%result", &from, layout.size, layout.align);
+                        self.terminate("ret void");
+                    }
+                    (Pass::Pointer, Value::Scalar(..)) => return Err("returning a scalar into memory".into()),
+                    _ => self.terminate("ret void"),
+                }
+                Ok(())
+            }
+            Statement::Label(label) => {
+                let index = *label as usize;
+                if self.storage_depth > 0 || index >= self.resume_labels.len() {
+                    return Ok(());
+                }
+                if self.witness_choices > 0 {
+                    return Err("a resume label inside a witness opened for several tables".into());
+                }
+                let Some(block) = self.resume_labels[index].take() else {
+                    return Ok(());
+                };
+                if !self.terminated {
+                    self.terminate(&format!("br label %{block}"));
+                }
+                self.start_block(&block);
+                Ok(())
+            }
+            Statement::Abort(kind) => {
+                self.abort_with(*kind);
+                Ok(())
+            }
+            Statement::Unreachable => {
+                self.line("call void @llvm.trap()");
+                self.terminate("unreachable");
+                Ok(())
+            }
+        }
+    }
+
+    fn place(&mut self, place: &Place) -> Result<(String, Concrete, Option<u64>)> {
+        let mut pointer = self.pointer_operand(&place.pointer)?;
+        let mut ty = self.resolve(place.ty)?;
+        let mut unaligned = false;
+        for projection in &place.projections {
+            let layout = self.module.layout(ty)?;
+            match projection {
+                Projection::Field(variant, field) => {
+                    let shape = layout
+                        .variants()
+                        .get(*variant as usize)
+                        .ok_or_else(|| format!("no variant {variant} of {}", self.module.terms.describe(ty)))?;
+                    let offset = *shape.offsets.get(*field as usize).ok_or("no such field")?;
+                    let field_ty = shape.fields[*field as usize];
+                    pointer = self.offset_pointer(&pointer, offset);
+                    ty = field_ty;
+                }
+                Projection::Element(index) => {
+                    let element = match &layout.shape {
+                        Shape::Array { element, .. } => *element,
+                        Shape::Simd { lane, .. } => *lane,
+                        _ => return Err("an element of a non-array".into()),
+                    };
+                    let size = self.module.layout(element)?.size;
+                    let index = self.integer_operand(index, 64)?;
+                    pointer = self.index_pointer(&pointer, &index, size);
+                    ty = element;
+                }
+                Projection::Further(count) => {
+                    let count = self.integer_operand(count, 64)?;
+                    pointer = self.index_pointer(&pointer, &count, layout.size);
+                }
+                Projection::Unaligned => unaligned = true,
+            }
+        }
+        Ok((pointer, ty, if unaligned { Some(1) } else { None }))
+    }
+
+    fn offset_pointer(&mut self, pointer: &str, offset: u64) -> String {
+        if offset == 0 {
+            return pointer.to_string();
+        }
+        let moved = self.fresh();
+        self.line(&format!("{moved} = getelementptr i8, ptr {pointer}, i64 {offset}"));
+        moved
+    }
+
+    fn index_pointer(&mut self, pointer: &str, index: &str, size: u64) -> String {
+        let moved = self.fresh();
+        self.line(&format!("{moved} = getelementptr [{size} x i8], ptr {pointer}, i64 {index}"));
+        moved
+    }
+
+    fn tag_of(&mut self, ty: Concrete, pointer: &str) -> Result<String> {
+        let layout = self.module.layout(ty)?;
+        let variants = layout.variants().to_vec();
+        let Some((offset, size)) = layout.tag_location() else {
+            return Ok(layout.untagged().unwrap_or(0).to_string());
+        };
+        let at = self.offset_pointer(pointer, offset);
+        let width = size * 8;
+        let tag = self.fresh();
+        self.line(&format!("{tag} = load i{width}, ptr {at}, align 1"));
+        let fallback = layout.untagged().unwrap_or(0);
+        let mut current = fallback.to_string();
+        for (index, variant) in variants.iter().enumerate().rev() {
+            if let Some(value) = variant.tag {
+                let is = self.fresh();
+                self.line(&format!("{is} = icmp eq i{width} {tag}, {}", constant_text(Ty::Int(int_of_width(width as u32)), value as u128)));
+                let chosen = self.fresh();
+                self.line(&format!("{chosen} = select i1 {is}, i32 {index}, i32 {current}"));
+                current = chosen;
+            }
+        }
+        Ok(current)
+    }
+
+    fn rvalue(&mut self, rvalue: &Rvalue, target: Concrete) -> Result<Value> {
+        match rvalue {
+            Rvalue::Operand(operand) => self.operand(operand),
+            Rvalue::Unary(op, ty, operand) => self.unary(*op, *ty, operand, target),
+            Rvalue::Binary(op, ty, left, right) => self.binary(*op, *ty, left, right, target),
+            Rvalue::MulAdd(_, ty, a, b, c) => {
+                let ty = self.scalar_of(*ty)?;
+                let (_, a) = self.scalar_operand(a)?;
+                let (_, b) = self.scalar_operand(b)?;
+                let (_, c) = self.scalar_operand(c)?;
+                let t = value_type(ty);
+                let result = self.fresh();
+                if is_float(ty) {
+                    self.module.declare(&format!("declare {t} @llvm.fma.{}({t}, {t}, {t})", float_suffix(ty)));
+                    self.line(&format!("{result} = call {t} @llvm.fma.{}({t} {a}, {t} {b}, {t} {c})", float_suffix(ty)));
+                } else {
+                    let product = self.fresh();
+                    self.line(&format!("{product} = mul {t} {a}, {b}"));
+                    self.line(&format!("{result} = add {t} {product}, {c}"));
+                }
+                Ok(Value::Scalar(ty, result))
+            }
+            Rvalue::Cast(from, to, operand) => self.cast(*from, *to, operand, CastKind::Exact),
+            Rvalue::TruncatingCast(from, to, operand) => self.cast(*from, *to, operand, CastKind::Truncating),
+            Rvalue::SaturatingCast(from, to, operand) => self.cast(*from, *to, operand, CastKind::Saturating),
+            Rvalue::RoundingCast(_, from, to, operand) => self.cast(*from, *to, operand, CastKind::Exact),
+            Rvalue::BitCast(from, to, operand) => {
+                let to = self.scalar_of(*to)?;
+                let _ = self.scalar_of(*from)?;
+                let (have, text) = self.scalar_operand(operand)?;
+                let result = self.fresh();
+                self.line(&format!("{result} = bitcast {} {text} to {}", value_type(have), value_type(to)));
+                Ok(Value::Scalar(to, result))
+            }
+            Rvalue::ChooseBits(format, operand) => {
+                let (_, text) = self.scalar_operand(operand)?;
+                Ok(Value::Scalar(Ty::Float(*format), text))
+            }
+            Rvalue::Construct(ty, variant, operands) => {
+                let concrete = self.resolve(*ty)?;
+                self.construct(concrete, *variant, operands)
+            }
+            Rvalue::Extract(operand, variant, field) => {
+                let value = self.operand(operand)?;
+                let (ty, pointer) = match value {
+                    Value::Memory(ty, pointer) => (ty, pointer),
+                    Value::Empty => return Ok(Value::Empty),
+                    other => return Err(format!("extracting field {field} of variant {variant} from {other:?}")),
+                };
+                let layout = self.module.layout(ty)?;
+                let shape = layout.variants().get(*variant as usize).ok_or("no such variant")?.clone();
+                let field_ty = shape.fields[*field as usize];
+                let at = self.offset_pointer(&pointer, shape.offsets[*field as usize]);
+                self.value_at(field_ty, &at, None)
+            }
+            Rvalue::VariantOf(operand) => match self.operand(operand)? {
+                Value::Memory(ty, pointer) => Ok(Value::Scalar(Ty::Int(IntTy::U32), self.tag_of(ty, &pointer)?)),
+                _ => {
+                    let ty = self.operand_type(operand)?;
+                    let sole = self.module.layout(ty)?.untagged().unwrap_or(0);
+                    Ok(Value::Scalar(Ty::Int(IntTy::U32), sole.to_string()))
+                }
+            },
+            Rvalue::Load(place) => {
+                let (pointer, ty, align) = self.place(place)?;
+                self.value_at(ty, &pointer, align)
+            }
+            Rvalue::AddressOf(place) => {
+                let (pointer, _, _) = self.place(place)?;
+                Ok(Value::Scalar(Ty::RawPointer, pointer))
+            }
+            Rvalue::VariantAt(place) => {
+                let (pointer, ty, _) = self.place(place)?;
+                Ok(Value::Scalar(Ty::Int(IntTy::U32), self.tag_of(ty, &pointer)?))
+            }
+            Rvalue::SizeOf(ty) => {
+                let concrete = self.resolve(*ty)?;
+                let size = self.module.layout(concrete)?.size;
+                Ok(Value::Scalar(Ty::Usize, size.to_string()))
+            }
+            Rvalue::AlignOf(ty) => {
+                let concrete = self.resolve(*ty)?;
+                let align = self.module.layout(concrete)?.align;
+                Ok(Value::Scalar(Ty::Usize, align.to_string()))
+            }
+            Rvalue::SizeFrom(argument) | Rvalue::AlignFrom(argument) => {
+                let is_size = matches!(rvalue, Rvalue::SizeFrom(_));
+                match argument {
+                    GenericArg::Known(index) => {
+                        let concrete = self.module.terms.lookup(&self.environment, *index)?;
+                        let layout = self.module.layout(concrete)?;
+                        Ok(Value::Scalar(Ty::Usize, if is_size { layout.size } else { layout.align }.to_string()))
+                    }
+                    GenericArg::FromTable(table) => {
+                        let table = self.pointer_operand(table)?;
+                        let at = self.offset_pointer(&table, if is_size { 0 } else { 8 });
+                        let loaded = self.fresh();
+                        self.line(&format!("{loaded} = load i64, ptr {at}, align 8"));
+                        Ok(Value::Scalar(Ty::Usize, loaded))
+                    }
+                    GenericArg::TablePart(table, part) => {
+                        let table = self.pointer_operand(table)?;
+                        let query = self.module.part_query(*part, is_size);
+                        let loaded = self.fresh();
+                        self.line(&format!("{loaded} = call i64 {query}(ptr {table})"));
+                        Ok(Value::Scalar(Ty::Usize, loaded))
+                    }
+                }
+            }
+            Rvalue::ConstValue(index) => {
+                let concrete = self.module.terms.lookup(&self.environment, *index)?;
+                let value = self.module.terms.as_const(concrete)?;
+                Ok(Value::Scalar(Ty::Usize, value.to_string()))
+            }
+            Rvalue::IsSame(a, b) => match (a, b) {
+                (GenericArg::Known(a), GenericArg::Known(b)) => {
+                    let a = self.module.terms.lookup(&self.environment, *a)?;
+                    let b = self.module.terms.lookup(&self.environment, *b)?;
+                    Ok(Value::Scalar(Ty::Bool, (a == b).to_string()))
+                }
+                _ => {
+                    let a = self.table_of_argument(a)?;
+                    let b = self.table_of_argument(b)?;
+                    let same = self.fresh();
+                    self.line(&format!("{same} = icmp eq ptr {a}, {b}"));
+                    Ok(Value::Scalar(Ty::Bool, same))
+                }
+            },
+            Rvalue::FunctionPointer(callee) => {
+                let (instance, _) = self.static_callee(callee)?;
+                Ok(Value::Scalar(Ty::RawPointer, self.module.instance_name(instance)))
+            }
+            Rvalue::CFunctionPointer(id) => {
+                let (instance, _) = self.static_callee(&FunctionRef::Function(*id, Vec::new()))?;
+                Ok(Value::Scalar(Ty::RawPointer, self.module.instance_name(instance)))
+            }
+            Rvalue::TablePointer(index) => {
+                let witness = self.module.terms.lookup(&self.environment, *index)?;
+                Ok(Value::Scalar(Ty::RawPointer, self.module.table_for(witness)))
+            }
+            Rvalue::StaticPointer(id) => Ok(Value::Scalar(Ty::RawPointer, self.module.static_for(*id))),
+            Rvalue::ThreadLocalPointer(id) => {
+                let offset = self.module.thread_local_offset(*id)?;
+                self.module.declare("declare ptr @rattle_thread_locals()");
+                let base = self.fresh();
+                self.line(&format!("{base} = call ptr @rattle_thread_locals()"));
+                Ok(Value::Scalar(Ty::RawPointer, self.offset_pointer(&base, offset)))
+            }
+            Rvalue::Intrinsic(intrinsic, operands) => self.intrinsic(intrinsic, operands, target),
+        }
+    }
+
+    fn construct(&mut self, ty: Concrete, variant: u32, operands: &[Operand]) -> Result<Value> {
+        let layout = self.module.layout(ty)?;
+        if layout.size == 0 {
+            return Ok(Value::Empty);
+        }
+        let memory = self.alloca(layout.size, layout.align);
+        match &layout.shape {
+            Shape::Composite { variants, .. } => {
+                let shape = variants.get(variant as usize).ok_or("no such variant")?.clone();
+                for (index, operand) in operands.iter().enumerate() {
+                    let value = self.operand(operand)?;
+                    let field_ty = shape.fields[index];
+                    let value = self.coerce(value, field_ty)?;
+                    let at = self.offset_pointer(&memory, shape.offsets[index]);
+                    self.put_at(field_ty, &at, &value, None)?;
+                }
+                if let (Some((offset, size)), Some(tag)) = (layout.tag_location(), shape.tag) {
+                    let at = self.offset_pointer(&memory, offset);
+                    self.line(&format!("store i{} {}, ptr {at}, align 1", size * 8, constant_text(Ty::Int(int_of_width(size as u32 * 8)), tag as u128)));
+                }
+            }
+            Shape::Array { element, .. } => {
+                let element = *element;
+                let size = self.module.layout(element)?.size;
+                for (index, operand) in operands.iter().enumerate() {
+                    let value = self.operand(operand)?;
+                    let value = self.coerce(value, element)?;
+                    let at = self.offset_pointer(&memory, index as u64 * size);
+                    self.put_at(element, &at, &value, None)?;
+                }
+            }
+            _ => return Err(format!("constructing {}", self.module.terms.describe(ty))),
+        }
+        Ok(Value::Memory(ty, memory))
+    }
+
+    fn unary(&mut self, op: UnaryOp, ty: Ty, operand: &Operand, target: Concrete) -> Result<Value> {
+        let ty = self.scalar_of(ty)?;
+        let (_, a) = self.scalar_operand(operand)?;
+        let t = value_type(ty);
+        let result = self.fresh();
+        match op {
+            UnaryOp::Neg if is_float(ty) => self.line(&format!("{result} = fneg {t} {a}")),
+            UnaryOp::Neg => self.line(&format!("{result} = sub {t} 0, {a}")),
+            UnaryOp::Not if ty == Ty::Bool => self.line(&format!("{result} = xor i1 {a}, true")),
+            UnaryOp::Not => self.line(&format!("{result} = xor {t} {a}, -1")),
+            UnaryOp::Abs(_) if is_float(ty) => {
+                self.module.declare(&format!("declare {t} @llvm.fabs.{}({t})", float_suffix(ty)));
+                self.line(&format!("{result} = call {t} @llvm.fabs.{}({t} {a})", float_suffix(ty)));
+            }
+            UnaryOp::Abs(_) if !is_signed(ty) => return Ok(Value::Scalar(ty, a)),
+            UnaryOp::Abs(Mode::Saturating) => {
+                self.module.declare(&format!("declare {t} @llvm.abs.{t}({t}, i1)"));
+                let (wrapped, negative) = (self.fresh(), self.fresh());
+                self.line(&format!("{wrapped} = call {t} @llvm.abs.{t}({t} {a}, i1 false)"));
+                self.line(&format!("{negative} = icmp slt {t} {wrapped}, 0"));
+                let largest = (1u128 << (bits_of(ty) - 1)) - 1;
+                self.line(&format!("{result} = select i1 {negative}, {t} {largest}, {t} {wrapped}"));
+            }
+            UnaryOp::Abs(_) => {
+                self.module.declare(&format!("declare {t} @llvm.abs.{t}({t}, i1)"));
+                self.line(&format!("{result} = call {t} @llvm.abs.{t}({t} {a}, i1 false)"));
+            }
+            UnaryOp::LeadingZeros | UnaryOp::TrailingZeros => {
+                let name = if op == UnaryOp::LeadingZeros { "ctlz" } else { "cttz" };
+                self.module.declare(&format!("declare {t} @llvm.{name}.{t}({t}, i1)"));
+                self.line(&format!("{result} = call {t} @llvm.{name}.{t}({t} {a}, i1 false)"));
+            }
+            UnaryOp::CountOnes | UnaryOp::SwapBytes | UnaryOp::ReverseBits => {
+                let name = match op {
+                    UnaryOp::CountOnes => "ctpop",
+                    UnaryOp::SwapBytes => "bswap",
+                    _ => "bitreverse",
+                };
+                if name == "bswap" && t == "i8" {
+                    return Ok(Value::Scalar(ty, a));
+                }
+                self.module.declare(&format!("declare {t} @llvm.{name}.{t}({t})"));
+                self.line(&format!("{result} = call {t} @llvm.{name}.{t}({t} {a})"));
+            }
+            UnaryOp::IsNan => {
+                self.line(&format!("{result} = fcmp uno {t} {a}, {a}"));
+                return Ok(Value::Scalar(Ty::Bool, result));
+            }
+            UnaryOp::Canonical => return Ok(Value::Scalar(ty, a)),
+            UnaryOp::Sqrt(_) => {
+                self.module.declare(&format!("declare {t} @llvm.sqrt.{}({t})", float_suffix(ty)));
+                self.line(&format!("{result} = call {t} @llvm.sqrt.{}({t} {a})", float_suffix(ty)));
+            }
+            UnaryOp::ToWhole(_, rounding) => {
+                let name = match rounding {
+                    Rounding::TowardZero => "trunc",
+                    Rounding::TowardNegative => "floor",
+                    Rounding::TowardPositive => "ceil",
+                    Rounding::TiesAway => "round",
+                    Rounding::TiesEven => "roundeven",
+                };
+                self.module.declare(&format!("declare {t} @llvm.{name}.{}({t})", float_suffix(ty)));
+                self.line(&format!("{result} = call {t} @llvm.{name}.{}({t} {a})", float_suffix(ty)));
+            }
+        }
+        self.coerce(Value::Scalar(ty, result), target)
+    }
+
+    fn binary(&mut self, op: BinaryOp, ty: Ty, left: &Operand, right: &Operand, target: Concrete) -> Result<Value> {
+        let ty = self.scalar_of(ty)?;
+        let (_, a) = self.scalar_operand(left)?;
+        let (right_ty, b) = self.scalar_operand(right)?;
+        self.binary_values(op, ty, a, right_ty, b, target)
+    }
+
+    fn binary_values(&mut self, op: BinaryOp, ty: Ty, a: String, right_ty: Ty, b: String, target: Concrete) -> Result<Value> {
+        let t = value_type(ty);
+        let signed = is_signed(ty);
+        let result = self.fresh();
+        if is_float(ty) {
+            let instruction = match op {
+                BinaryOp::Add(_) => Some("fadd"),
+                BinaryOp::Sub(_) => Some("fsub"),
+                BinaryOp::Mul(_) => Some("fmul"),
+                BinaryOp::Div(_) => Some("fdiv"),
+                BinaryOp::Rem(_) => Some("frem"),
+                _ => None,
+            };
+            if let Some(instruction) = instruction {
+                self.line(&format!("{result} = {instruction} {t} {a}, {b}"));
+                return Ok(Value::Scalar(ty, result));
+            }
+            let predicate = match op {
+                BinaryOp::Eq => Some("oeq"),
+                BinaryOp::Ne => Some("une"),
+                BinaryOp::Lt => Some("olt"),
+                BinaryOp::Le => Some("ole"),
+                BinaryOp::Gt => Some("ogt"),
+                BinaryOp::Ge => Some("oge"),
+                _ => None,
+            };
+            if let Some(predicate) = predicate {
+                self.line(&format!("{result} = fcmp {predicate} {t} {a}, {b}"));
+                return Ok(Value::Scalar(Ty::Bool, result));
+            }
+            match op {
+                BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                    let (lesser, greater) = if matches!(op, BinaryOp::Min(_)) { (&b, &a) } else { (&a, &b) };
+                    let (a_is_nan, b_beats_a, keep_b) = (self.fresh(), self.fresh(), self.fresh());
+                    self.line(&format!("{a_is_nan} = fcmp uno {t} {a}, {a}"));
+                    self.line(&format!("{b_beats_a} = fcmp olt {t} {lesser}, {greater}"));
+                    self.line(&format!("{keep_b} = or i1 {a_is_nan}, {b_beats_a}"));
+                    self.line(&format!("{result} = select i1 {keep_b}, {t} {b}, {t} {a}"));
+                }
+                BinaryOp::Minimum(_) | BinaryOp::Maximum(_) | BinaryOp::CopySign => {
+                    let name = match op {
+                        BinaryOp::Minimum(_) => "minimum",
+                        BinaryOp::Maximum(_) => "maximum",
+                        _ => "copysign",
+                    };
+                    self.module.declare(&format!("declare {t} @llvm.{name}.{}({t}, {t})", float_suffix(ty)));
+                    self.line(&format!("{result} = call {t} @llvm.{name}.{}({t} {a}, {t} {b})", float_suffix(ty)));
+                }
+                _ => return Err(format!("float {op:?}")),
+            }
+            return Ok(Value::Scalar(ty, result));
+        }
+        let predicate = |signed: bool, op: BinaryOp| match op {
+            BinaryOp::Eq => Some("eq"),
+            BinaryOp::Ne => Some("ne"),
+            BinaryOp::Lt => Some(if signed { "slt" } else { "ult" }),
+            BinaryOp::Le => Some(if signed { "sle" } else { "ule" }),
+            BinaryOp::Gt => Some(if signed { "sgt" } else { "ugt" }),
+            BinaryOp::Ge => Some(if signed { "sge" } else { "uge" }),
+            _ => None,
+        };
+        if let Some(predicate) = predicate(signed, op) {
+            self.line(&format!("{result} = icmp {predicate} {t} {a}, {b}"));
+            return Ok(Value::Scalar(Ty::Bool, result));
+        }
+        let b = if matches!(op, BinaryOp::Shl(_) | BinaryOp::Shr(_) | BinaryOp::RotateLeft | BinaryOp::RotateRight)
+            && bits_of(right_ty) != bits_of(ty)
+        {
+            self.convert_integer(right_ty, &b, bits_of(ty), false)
+        } else {
+            b
+        };
+        let width = bits_of(ty);
+        let overflow_name = |name: &str| format!("{}{name}", if signed { "s" } else { "u" });
+        match op {
+            BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating) => {
+                let name = overflow_name(if matches!(op, BinaryOp::Add(_)) { "add.sat" } else { "sub.sat" });
+                self.module.declare(&format!("declare {t} @llvm.{name}.{t}({t}, {t})"));
+                self.line(&format!("{result} = call {t} @llvm.{name}.{t}({t} {a}, {t} {b})"));
+            }
+            BinaryOp::Add(_) => self.line(&format!("{result} = add {t} {a}, {b}")),
+            BinaryOp::Sub(_) => self.line(&format!("{result} = sub {t} {a}, {b}")),
+            BinaryOp::Mul(Mode::Saturating) => {
+                let name = overflow_name("mul.with.overflow");
+                self.module.declare(&format!("declare {{{t}, i1}} @llvm.{name}.{t}({t}, {t})"));
+                let pair = self.fresh();
+                self.line(&format!("{pair} = call {{{t}, i1}} @llvm.{name}.{t}({t} {a}, {t} {b})"));
+                let (product, overflowed) = (self.fresh(), self.fresh());
+                self.line(&format!("{product} = extractvalue {{{t}, i1}} {pair}, 0"));
+                self.line(&format!("{overflowed} = extractvalue {{{t}, i1}} {pair}, 1"));
+                let limit = if signed {
+                    let (sign, negative) = (self.fresh(), self.fresh());
+                    self.line(&format!("{sign} = xor {t} {a}, {b}"));
+                    self.line(&format!("{negative} = icmp slt {t} {sign}, 0"));
+                    let limit = self.fresh();
+                    let max = (1u128 << (width - 1)) - 1;
+                    self.line(&format!("{limit} = select i1 {negative}, {t} {}, {t} {max}", constant_text(Ty::Int(int_of_width(width)), 1u128 << (width - 1))));
+                    limit
+                } else {
+                    "-1".to_string()
+                };
+                self.line(&format!("{result} = select i1 {overflowed}, {t} {limit}, {t} {product}"));
+            }
+            BinaryOp::Mul(_) => self.line(&format!("{result} = mul {t} {a}, {b}")),
+            BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
+                let is_div = matches!(op, BinaryOp::Div(_));
+                if !signed || mode == Mode::Strict {
+                    let instruction = match (is_div, signed) {
+                        (true, true) => "sdiv",
+                        (true, false) => "udiv",
+                        (false, true) => "srem",
+                        (false, false) => "urem",
+                    };
+                    self.line(&format!("{result} = {instruction} {t} {a}, {b}"));
+                } else {
+                    let minus_one = self.fresh();
+                    self.line(&format!("{minus_one} = icmp eq {t} {b}, -1"));
+                    let safe = self.fresh();
+                    self.line(&format!("{safe} = select i1 {minus_one}, {t} 1, {t} {b}"));
+                    let plain = self.fresh();
+                    self.line(&format!("{plain} = {} {t} {a}, {safe}", if is_div { "sdiv" } else { "srem" }));
+                    let special = if !is_div {
+                        "0".to_string()
+                    } else if mode == Mode::Saturating {
+                        self.module.declare(&format!("declare {t} @llvm.ssub.sat.{t}({t}, {t})"));
+                        let negated = self.fresh();
+                        self.line(&format!("{negated} = call {t} @llvm.ssub.sat.{t}({t} 0, {t} {a})"));
+                        negated
+                    } else {
+                        let negated = self.fresh();
+                        self.line(&format!("{negated} = sub {t} 0, {a}"));
+                        negated
+                    };
+                    self.line(&format!("{result} = select i1 {minus_one}, {t} {special}, {t} {plain}"));
+                }
+            }
+            BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                let name = match (matches!(op, BinaryOp::Min(_)), signed) {
+                    (true, true) => "smin",
+                    (true, false) => "umin",
+                    (false, true) => "smax",
+                    (false, false) => "umax",
+                };
+                self.module.declare(&format!("declare {t} @llvm.{name}.{t}({t}, {t})"));
+                self.line(&format!("{result} = call {t} @llvm.{name}.{t}({t} {a}, {t} {b})"));
+            }
+            BinaryOp::BitAnd => self.line(&format!("{result} = and {t} {a}, {b}")),
+            BinaryOp::BitOr => self.line(&format!("{result} = or {t} {a}, {b}")),
+            BinaryOp::BitXor => self.line(&format!("{result} = xor {t} {a}, {b}")),
+            BinaryOp::BitNand => {
+                let both = self.fresh();
+                self.line(&format!("{both} = and {t} {a}, {b}"));
+                self.line(&format!("{result} = xor {t} {both}, -1"));
+            }
+            BinaryOp::Shl(mode) | BinaryOp::Shr(mode) => {
+                let amount = if mode == Mode::Wrapping {
+                    let masked = self.fresh();
+                    self.line(&format!("{masked} = and {t} {b}, {}", width - 1));
+                    masked
+                } else {
+                    b
+                };
+                let instruction = match (matches!(op, BinaryOp::Shl(_)), signed) {
+                    (true, _) => "shl",
+                    (false, true) => "ashr",
+                    (false, false) => "lshr",
+                };
+                self.line(&format!("{result} = {instruction} {t} {a}, {amount}"));
+            }
+            BinaryOp::RotateLeft | BinaryOp::RotateRight => {
+                let name = if op == BinaryOp::RotateLeft { "fshl" } else { "fshr" };
+                self.module.declare(&format!("declare {t} @llvm.{name}.{t}({t}, {t}, {t})"));
+                self.line(&format!("{result} = call {t} @llvm.{name}.{t}({t} {a}, {t} {a}, {t} {b})"));
+            }
+            BinaryOp::ThreeWay => {
+                let (less, more) = (self.fresh(), self.fresh());
+                let (lt, gt) = if signed { ("slt", "sgt") } else { ("ult", "ugt") };
+                self.line(&format!("{less} = icmp {lt} {t} {a}, {b}"));
+                self.line(&format!("{more} = icmp {gt} {t} {a}, {b}"));
+                let (less8, more8) = (self.fresh(), self.fresh());
+                self.line(&format!("{less8} = zext i1 {less} to i8"));
+                self.line(&format!("{more8} = zext i1 {more} to i8"));
+                self.line(&format!("{result} = sub i8 {more8}, {less8}"));
+                return self.coerce(Value::Scalar(Ty::Int(IntTy::I8), result), target);
+            }
+            BinaryOp::CarrylessMul if self.carryless_in_hardware(width) => self.carryless_low(ty, &a, &b, &result),
+            BinaryOp::BitDeposit | BinaryOp::BitExtract | BinaryOp::CarrylessMul => {
+                let function = match op {
+                    BinaryOp::BitDeposit => "rattle_bit_deposit",
+                    BinaryOp::BitExtract => "rattle_bit_extract",
+                    _ => "rattle_carryless_low",
+                };
+                let wide = self.runtime_bits(function, ty, &a, &b);
+                self.narrow_from_i128(&wide, ty, &result);
+            }
+            other => return Err(format!("{other:?}")),
+        }
+        Ok(Value::Scalar(ty, result))
+    }
+
+    fn widen_to_i128(&mut self, ty: Ty, value: &str) -> String {
+        if bits_of(ty) == 128 {
+            return value.to_string();
+        }
+        let wide = self.fresh();
+        self.line(&format!("{wide} = zext {} {value} to i128", value_type(ty)));
+        wide
+    }
+
+    fn narrow_from_i128(&mut self, wide: &str, ty: Ty, result: &str) {
+        if bits_of(ty) == 128 {
+            self.line(&format!("{result} = or i128 {wide}, 0"));
+        } else {
+            self.line(&format!("{result} = trunc i128 {wide} to {}", value_type(ty)));
+        }
+    }
+
+    fn runtime_bits(&mut self, function: &str, ty: Ty, a: &str, b: &str) -> String {
+        let (wa, wb) = (self.widen_to_i128(ty, a), self.widen_to_i128(ty, b));
+        let wide = self.fresh();
+        if function.starts_with("rattle_carryless") {
+            self.module.declare(&format!("declare i128 @{function}(i128, i128, i32)"));
+            self.line(&format!("{wide} = call i128 @{function}(i128 {wa}, i128 {wb}, i32 {})", bits_of(ty)));
+        } else {
+            self.module.declare(&format!("declare i128 @{function}(i128, i128)"));
+            self.line(&format!("{wide} = call i128 @{function}(i128 {wa}, i128 {wb})"));
+        }
+        wide
+    }
+
+    fn cast(&mut self, from: Ty, to: Ty, operand: &Operand, kind: CastKind) -> Result<Value> {
+        let from = self.scalar_of(from)?;
+        let to = self.scalar_of(to)?;
+        let (have, text) = self.scalar_operand(operand)?;
+        let from = if have == Ty::Unit { from } else { have };
+        let (f, t) = (value_type(from), value_type(to));
+        if f == t {
+            return Ok(Value::Scalar(to, text));
+        }
+        let result = self.fresh();
+        let integer_like = |ty: Ty| is_integer(ty) || ty == Ty::Bool;
+        if integer_like(from) && integer_like(to) {
+            if kind == CastKind::Saturating && bits_of(to) < bits_of(from) || kind == CastKind::Saturating && is_signed(from) != is_signed(to) {
+                return self.saturate_integer(from, to, &text);
+            }
+            if to == Ty::Bool {
+                self.line(&format!("{result} = icmp ne {f} {text}, 0"));
+            } else {
+                let converted = self.convert_integer(from, &text, bits_of(to), is_signed(from));
+                return Ok(Value::Scalar(to, converted));
+            }
+        } else if integer_like(from) && is_float(to) {
+            let instruction = if is_signed(from) { "sitofp" } else { "uitofp" };
+            self.line(&format!("{result} = {instruction} {f} {text} to {t}"));
+        } else if is_float(from) && integer_like(to) {
+            if kind == CastKind::Saturating {
+                let name = if is_signed(to) { "fptosi.sat" } else { "fptoui.sat" };
+                self.module.declare(&format!("declare {t} @llvm.{name}.{t}.{}({f})", float_suffix(from)));
+                self.line(&format!("{result} = call {t} @llvm.{name}.{t}.{}({f} {text})", float_suffix(from)));
+            } else {
+                let instruction = if is_signed(to) { "fptosi" } else { "fptoui" };
+                self.line(&format!("{result} = {instruction} {f} {text} to {t}"));
+            }
+        } else if is_float(from) && is_float(to) {
+            let instruction = if bits_of(from) < bits_of(to) { "fpext" } else { "fptrunc" };
+            self.line(&format!("{result} = {instruction} {f} {text} to {t}"));
+        } else if is_pointer(from) && integer_like(to) {
+            self.line(&format!("{result} = ptrtoint ptr {text} to {t}"));
+        } else if integer_like(from) && is_pointer(to) {
+            self.line(&format!("{result} = inttoptr {f} {text} to ptr"));
+        } else {
+            return Err(format!("a cast from {from:?} to {to:?}"));
+        }
+        Ok(Value::Scalar(to, result))
+    }
+
+    fn saturate_integer(&mut self, from: Ty, to: Ty, text: &str) -> Result<Value> {
+        let wide = bits_of(from).max(bits_of(to)) + 1;
+        let wide = if wide <= 64 { 64 } else { 128 };
+        let extended = self.convert_integer(from, text, wide, is_signed(from));
+        let to_bits = bits_of(to);
+        let (low, high): (i128, i128) = if is_signed(to) {
+            (-(1i128 << (to_bits - 1)), (1i128 << (to_bits - 1)) - 1)
+        } else {
+            (0, if to_bits >= 128 { i128::MAX } else { (1i128 << to_bits) - 1 })
+        };
+        let w = format!("i{wide}");
+        let (above, below, clamped_high, clamped) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
+        let compare_signed = is_signed(from);
+        let (gt, lt) = if compare_signed { ("sgt", "slt") } else { ("ugt", "ult") };
+        self.line(&format!("{above} = icmp {gt} {w} {extended}, {high}"));
+        self.line(&format!("{clamped_high} = select i1 {above}, {w} {high}, {w} {extended}"));
+        self.line(&format!("{below} = icmp {lt} {w} {clamped_high}, {low}"));
+        self.line(&format!("{clamped} = select i1 {below}, {w} {low}, {w} {clamped_high}"));
+        let narrowed = self.convert_integer(Ty::Int(int_of_width(wide)), &clamped, to_bits, false);
+        Ok(Value::Scalar(to, narrowed))
+    }
+
+    fn bulk(&mut self, target: Local, op: BulkOp, operands: &[Operand]) -> Result<()> {
+        let [first, second, size] = operands else {
+            return Err("a bulk operation without three operands".into());
+        };
+        let first = self.pointer_operand(first)?;
+        let size = self.integer_operand(size, 64)?;
+        match op {
+            BulkOp::CopyBytes | BulkOp::CopyNonoverlapping => {
+                let second = self.pointer_operand(second)?;
+                let name = if op == BulkOp::CopyBytes { "memmove" } else { "memcpy" };
+                self.module.declare(&format!("declare void @llvm.{name}.p0.p0.i64(ptr, ptr, i64, i1)"));
+                self.line(&format!("call void @llvm.{name}.p0.p0.i64(ptr {first}, ptr {second}, i64 {size}, i1 false)"));
+                Ok(())
+            }
+            BulkOp::FillBytes => {
+                let byte = self.integer_operand(second, 8)?;
+                self.module.declare("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
+                self.line(&format!("call void @llvm.memset.p0.i64(ptr {first}, i8 {byte}, i64 {size}, i1 false)"));
+                Ok(())
+            }
+            BulkOp::CompareBytes => {
+                let second = self.pointer_operand(second)?;
+                self.module.declare("declare i32 @memcmp(ptr, ptr, i64)");
+                let compared = self.fresh();
+                self.line(&format!("{compared} = call i32 @memcmp(ptr {first}, ptr {second}, i64 {size})"));
+                let (less, more) = (self.fresh(), self.fresh());
+                self.line(&format!("{less} = icmp slt i32 {compared}, 0"));
+                self.line(&format!("{more} = icmp sgt i32 {compared}, 0"));
+                let (less8, more8, result) = (self.fresh(), self.fresh(), self.fresh());
+                self.line(&format!("{less8} = zext i1 {less} to i8"));
+                self.line(&format!("{more8} = zext i1 {more} to i8"));
+                self.line(&format!("{result} = sub i8 {more8}, {less8}"));
+                self.write_local(target, Value::Scalar(Ty::Int(IntTy::I8), result))
+            }
+        }
+    }
+
+    fn known_arguments(&mut self, arguments: &[GenericArg]) -> Result<Vec<Concrete>> {
+        arguments
+            .iter()
+            .map(|argument| match argument {
+                GenericArg::Known(index) => self.module.terms.lookup(&self.environment, *index),
+                _ => Err("a generic argument from a table".into()),
+            })
+            .collect()
+    }
+
+    fn static_callee(&mut self, callee: &FunctionRef) -> Result<(InstanceId, Signature)> {
+        let (id, arguments) = match callee {
+            FunctionRef::Function(id, arguments) => (*id, self.known_arguments(arguments)?),
+            FunctionRef::Method(GenericArg::Known(witness), trait_id, index, extra) => {
+                let witness = self.module.terms.lookup(&self.environment, *witness)?;
+                let (id, mut arguments) = self.module.terms.method(witness, *trait_id, *index)?;
+                arguments.extend(self.known_arguments(extra)?);
+                (id, arguments)
+            }
+            _ => return Err("not a static callee".into()),
+        };
+        let program = self.module.program;
+        let (_, function) = program.functions.get(&id).ok_or_else(|| format!("no MIR for {id:#x}"))?;
+        let environment = self.module.terms.instantiate(&function.generics, &arguments);
+        let signature = self.module.signature(&environment, function)?;
+        Ok((self.callee_instance(id, arguments), signature))
+    }
+
+    fn argument_list(&mut self, arguments: &[Operand], passes: Option<&[Pass]>) -> Result<(Vec<String>, Vec<Pass>)> {
+        let mut texts = Vec::new();
+        let mut used = Vec::new();
+        for (index, argument) in arguments.iter().enumerate() {
+            let value = self.operand(argument)?;
+            let expected = passes.and_then(|p| p.get(index).copied());
+            match (value, expected) {
+                (Value::Empty, _) | (_, Some(Pass::Skip)) => used.push(Pass::Skip),
+                (Value::Scalar(ty, text), expected) => {
+                    let (ty, text) = match expected {
+                        Some(Pass::Scalar(want)) if value_type(want) != value_type(ty) => {
+                            let wanted = self.module.terms.scalar(want);
+                            match self.coerce(Value::Scalar(ty, text), wanted)? {
+                                Value::Scalar(ty, text) => (ty, text),
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => (ty, text),
+                    };
+                    texts.push(format!("{} {text}", value_type(ty)));
+                    used.push(Pass::Scalar(ty));
+                }
+                (Value::Memory(ty, pointer), _) if let Some(slice) = self.module.slice_pass(ty)? => {
+                    let at = self.offset_pointer(&pointer, slice.start_offset);
+                    let start = self.fresh();
+                    self.line(&format!("{start} = load ptr, ptr {at}"));
+                    let at = self.offset_pointer(&pointer, slice.length_offset);
+                    let length = self.fresh();
+                    self.line(&format!("{length} = load i64, ptr {at}"));
+                    texts.push(format!("ptr {start}"));
+                    texts.push(format!("i64 {length}"));
+                    used.push(Pass::Slice(slice));
+                }
+                (Value::Memory(ty, pointer), _) => {
+                    let layout = self.module.layout(ty)?;
+                    let copy = self.alloca(layout.size, layout.align);
+                    self.copy_bytes(&copy, &pointer, layout.size, layout.align);
+                    texts.push(format!("ptr {copy}"));
+                    used.push(Pass::Pointer);
+                }
+            }
+        }
+        Ok((texts, used))
+    }
+
+    fn finish_call(&mut self, target: Local, callee: &str, result: Pass, table: Option<String>, mut arguments: Vec<String>) -> Result<()> {
+        if result != Pass::Pointer
+            && let Some(table) = &table
+        {
+            arguments.insert(0, format!("ptr {table}"));
+        }
+        match result {
+            Pass::Pointer => {
+                let slot = self.locals[target as usize].slot.clone();
+                let layout = self.locals[target as usize].layout.clone();
+                let destination = match slot {
+                    Some(slot) => slot,
+                    None => self.alloca(layout.size, layout.align),
+                };
+                arguments.insert(0, format!("ptr {destination}"));
+                if let Some(table) = &table {
+                    arguments.insert(0, format!("ptr {table}"));
+                }
+                self.call_line(None, &format!("void {callee}({})", arguments.join(", ")))?;
+                return Ok(());
+            }
+            Pass::Scalar(ty) => {
+                let value = self.fresh();
+                self.call_line(Some(&value), &format!("{} {callee}({})", value_type(ty), arguments.join(", ")))?;
+                self.write_local(target, Value::Scalar(ty, value))?;
+            }
+            Pass::Skip => {
+                self.call_line(None, &format!("void {callee}({})", arguments.join(", ")))?;
+            }
+            Pass::Slice(_) => return Err("a slice passed as a result".into()),
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, target: Local, callee: &FunctionRef, arguments: &[Operand]) -> Result<()> {
+        if let Some(done) = self.inline_assembly(callee, arguments) {
+            return done;
+        }
+        self.call_never_unwinds = matches!(callee, FunctionRef::Function(id, _) if Known::never_unwinds(*id));
+        if self.known_call(target, callee)? {
+            return Ok(());
+        }
+        if let FunctionRef::Function(id, _) = callee
+            && !self.module.program.functions.contains_key(id)
+            && let Some(foreign) = self.module.foreign.as_ref().and_then(|foreign| foreign.call(*id)).cloned()
+        {
+            self.call_never_unwinds = true;
+            return self.foreign_call(target, &foreign, arguments);
+        }
+        match callee {
+            FunctionRef::Function(..) | FunctionRef::Method(GenericArg::Known(_), ..) => {
+                if self.arch_call(target, callee, arguments)? {
+                    return Ok(());
+                }
+                let (instance, signature) = self.static_callee(callee)?;
+                let name = self.module.instance_name(instance);
+                let (texts, _) = self.argument_list(arguments, Some(&signature.parameters))?;
+                self.finish_call(target, &name, signature.result, None, texts)
+            }
+            FunctionRef::Method(source, trait_id, index, extra) => {
+                let (table, part) = match source {
+                    GenericArg::FromTable(table) => (table, None),
+                    GenericArg::TablePart(table, part) => (table, Some(*part)),
+                    GenericArg::Known(_) => unreachable!(),
+                };
+                let mut dyn_extra = Vec::new();
+                for argument in extra {
+                    dyn_extra.push(match argument {
+                        GenericArg::Known(index) => DynArg::Known(self.module.terms.lookup(&self.environment, *index)?),
+                        GenericArg::FromTable(_) => DynArg::Table,
+                        GenericArg::TablePart(_, part) => DynArg::TablePart(*part),
+                    });
+                }
+                let table = self.pointer_operand(table)?;
+                let (texts, passes) = self.argument_list(arguments, None)?;
+                let target_ty = self.locals[target as usize].ty;
+                let result = self.module.pass_of(target_ty)?;
+                let signature = Signature { parameters: passes, result };
+                let key = DispatchKey {
+                    trait_id: *trait_id,
+                    method: *index,
+                    part,
+                    extra: dyn_extra,
+                    signature: signature.type_string(),
+                };
+                let count = self.module.dispatchers.len();
+                let name = self
+                    .module
+                    .dispatchers
+                    .entry(key)
+                    .or_insert_with(|| (format!("@dispatch.{count}"), BTreeSet::new()))
+                    .0
+                    .clone();
+                self.finish_call(target, &name, result, Some(table), texts)
+            }
+            FunctionRef::Indirect(pointer) | FunctionRef::IndirectC(pointer) => {
+                let pointer = self.pointer_operand(pointer)?;
+                let (texts, _) = self.argument_list(arguments, None)?;
+                let target_ty = self.locals[target as usize].ty;
+                let result = self.module.pass_of(target_ty)?;
+                self.finish_call(target, &pointer, result, None, texts)
+            }
+        }
+    }
+
+    fn foreign_call(&mut self, target: Local, foreign: &ForeignCall, arguments: &[Operand]) -> Result<()> {
+        let crossing = &foreign.crossing;
+        let (mut parameters, mut texts) = (Vec::new(), Vec::new());
+        for (index, argument) in arguments.iter().enumerate() {
+            match self.operand(argument)? {
+                Value::Empty | Value::Scalar(Ty::Unit, _) => {}
+                Value::Scalar(ty, text) => {
+                    parameters.push(c_parameter_type(ty));
+                    texts.push(format!("{} {text}", c_parameter_type(ty)));
+                }
+                Value::Memory(ty, pointer) if crossing.slices.get(index) == Some(&true) => {
+                    let (start_offset, length_offset) = self
+                        .module
+                        .slice_words(ty)?
+                        .ok_or_else(|| format!("{}: parameter {index} is a slice whose words aren't found", crossing.path))?;
+                    let at = self.offset_pointer(&pointer, start_offset);
+                    let start = self.fresh();
+                    self.line(&format!("{start} = load ptr, ptr {at}"));
+                    let at = self.offset_pointer(&pointer, length_offset);
+                    let length = self.fresh();
+                    self.line(&format!("{length} = load i64, ptr {at}"));
+                    parameters.extend(["ptr".to_string(), "i64".to_string()]);
+                    texts.extend([format!("ptr {start}"), format!("i64 {length}")]);
+                }
+                Value::Memory(ty, pointer) if crossing.role == Role::ShimImport && self.module.layout(ty)?.size == 8 => {
+                    let boxed = self.fresh();
+                    self.line(&format!("{boxed} = load ptr, ptr {pointer}"));
+                    parameters.push("ptr".to_string());
+                    texts.push(format!("ptr {boxed}"));
+                }
+                Value::Memory(ty, _) => {
+                    return Err(format!("{}: parameter {index}, a {}, by value to foreign code", crossing.path, self.module.terms.describe(ty)));
+                }
+            }
+        }
+        let target_ty = self.locals[target as usize].ty;
+        let target_layout = self.module.layout(target_ty)?;
+        let symbol = format!("@\"{}\"", foreign.symbol);
+        let list = texts.join(", ");
+        let declared = parameters.join(", ");
+        if target_layout.size == 0 {
+            self.module.declare(&format!("declare void {symbol}({declared})"));
+            return self.call_line(None, &format!("void {symbol}({list})"));
+        }
+        if let Some(scalar) = self.concrete_scalar(target_ty).filter(|&scalar| scalar != Ty::Unit) {
+            let returned = value_type(scalar);
+            self.module.declare(&format!("declare {returned} {symbol}({declared})"));
+            let value = self.fresh();
+            self.call_line(Some(&value), &format!("{returned} {symbol}({list})"))?;
+            return self.write_local(target, Value::Scalar(scalar, value));
+        }
+        let slot = self.locals[target as usize].slot.clone().ok_or("a foreign result with no slot")?;
+        if let Some((start_offset, length_offset)) = self.module.slice_words(target_ty)? {
+            self.module.declare(&format!("declare {{ ptr, i64 }} {symbol}({declared})"));
+            let pair = self.fresh();
+            self.call_line(Some(&pair), &format!("{{ ptr, i64 }} {symbol}({list})"))?;
+            let (start, length) = (self.fresh(), self.fresh());
+            self.line(&format!("{start} = extractvalue {{ ptr, i64 }} {pair}, 0"));
+            self.line(&format!("{length} = extractvalue {{ ptr, i64 }} {pair}, 1"));
+            let at = self.offset_pointer(&slot, start_offset);
+            self.line(&format!("store ptr {start}, ptr {at}"));
+            let at = self.offset_pointer(&slot, length_offset);
+            self.line(&format!("store i64 {length}, ptr {at}"));
+            return Ok(());
+        }
+        if crossing.role == Role::ShimImport && target_layout.size == 8 {
+            self.module.declare(&format!("declare ptr {symbol}({declared})"));
+            let boxed = self.fresh();
+            self.call_line(Some(&boxed), &format!("ptr {symbol}({list})"))?;
+            self.line(&format!("store ptr {boxed}, ptr {slot}"));
+            return Ok(());
+        }
+        Err(format!("{}: a {} returned by value from foreign code", crossing.path, self.module.terms.describe(target_ty)))
+    }
+
+    fn read_constant(&mut self, witness: GenericArg, trait_id: ItemId, index: u32, target: Concrete) -> Result<Value> {
+        let GenericArg::Known(witness) = witness else {
+            return Err("a constant from a table".into());
+        };
+        let mut witness = self.module.terms.lookup(&self.environment, witness)?;
+        let (mut trait_id, mut index) = (trait_id, index);
+        for _ in 0..64 {
+            let (id, environment) = self.module.terms.impl_environment(witness)?;
+            let program = self.module.program;
+            let implementation = &program.impls[&id];
+            if implementation.trait_id != trait_id {
+                return Err("a constant of another trait".into());
+            }
+            match implementation.constants.get(index as usize).ok_or("no such constant")? {
+                ImplConstant::InStatic(id) => {
+                    let name = self.module.static_for(*id);
+                    let (_, item) = &program.statics[id];
+                    let static_environment =
+                        self.module.terms.instantiate(&Generics { parameter_count: 0, terms: item.terms.clone() }, &[]);
+                    let ty = self.module.terms.resolve(&static_environment, item.ty)?;
+                    let value = self.value_at(ty, &name, None)?;
+                    return self.coerce(value, target);
+                }
+                ImplConstant::ConstParameter(term) => {
+                    let value = self.module.terms.lookup(&environment, *term)?;
+                    let value = self.module.terms.as_const(value)?;
+                    return self.coerce(Value::Scalar(Ty::Usize, value.to_string()), target);
+                }
+                ImplConstant::Forwarded(term, next_trait, next_index) => {
+                    witness = self.module.terms.lookup(&environment, *term)?;
+                    trait_id = *next_trait;
+                    index = *next_index;
+                }
+            }
+        }
+        Err("constants forwarded too far".into())
+    }
+
+    fn intrinsic(&mut self, intrinsic: &Intrinsic, operands: &[Operand], target: Concrete) -> Result<Value> {
+        match intrinsic {
+            Intrinsic::AtomicLoad(ordering, ty) => {
+                let ty = self.scalar_of(*ty)?;
+                let pointer = self.pointer_operand(&operands[0])?;
+                let order = self.atomic_order(*ordering).load();
+                let kept = kept_if_seq_cst(*ordering);
+                let loaded = self.fresh();
+                let size = (bits_of(ty) / 8).max(1);
+                self.line(&format!("{loaded} = load atomic {kept}{}, ptr {pointer} {order}, align {size}", memory_type(ty)));
+                if ty == Ty::Bool {
+                    let narrowed = self.fresh();
+                    self.line(&format!("{narrowed} = trunc i8 {loaded} to i1"));
+                    return Ok(Value::Scalar(ty, narrowed));
+                }
+                Ok(Value::Scalar(ty, loaded))
+            }
+            Intrinsic::AtomicStore(ordering, ty) => {
+                let ty = self.scalar_of(*ty)?;
+                let pointer = self.pointer_operand(&operands[0])?;
+                let (_, value) = self.scalar_operand(&operands[1])?;
+                let value = if ty == Ty::Bool { self.widen_bool(&value) } else { value };
+                let order = self.atomic_order(*ordering).store();
+                let kept = kept_if_seq_cst(*ordering);
+                let size = (bits_of(ty) / 8).max(1);
+                self.line(&format!("store atomic {kept}{} {value}, ptr {pointer} {order}, align {size}", memory_type(ty)));
+                Ok(Value::Empty)
+            }
+            Intrinsic::Fetch(BinaryOp::BitNand, ordering, ty) if self.scalar_of(*ty)? == Ty::Bool => {
+                let pointer = self.pointer_operand(&operands[0])?;
+                let (_, value) = self.scalar_operand(&operands[1])?;
+                self.bool_fetch_nand(&pointer, &value, *ordering)
+            }
+            Intrinsic::Swap(ordering, ty) | Intrinsic::Fetch(_, ordering, ty) => {
+                let ty = self.scalar_of(*ty)?;
+                let pointer = self.pointer_operand(&operands[0])?;
+                let (_, value) = self.scalar_operand(&operands[1])?;
+                let value = if ty == Ty::Bool { self.widen_bool(&value) } else { value };
+                let operation = match intrinsic {
+                    Intrinsic::Swap(..) => "xchg",
+                    Intrinsic::Fetch(op, ..) => match op {
+                        BinaryOp::Add(_) => "add",
+                        BinaryOp::Sub(_) => "sub",
+                        BinaryOp::BitAnd => "and",
+                        BinaryOp::BitOr => "or",
+                        BinaryOp::BitXor => "xor",
+                        BinaryOp::BitNand => "nand",
+                        BinaryOp::Min(_) => if is_signed(ty) { "min" } else { "umin" },
+                        BinaryOp::Max(_) => if is_signed(ty) { "max" } else { "umax" },
+                        other => return Err(format!("an atomic {other:?}")),
+                    },
+                    _ => unreachable!(),
+                };
+                let order = self.atomic_order(*ordering).read_modify_write();
+                let kept = kept_if_seq_cst(*ordering);
+                let old = self.fresh();
+                self.line(&format!("{old} = atomicrmw {kept}{operation} ptr {pointer}, {} {value} {order}", memory_type(ty)));
+                if ty == Ty::Bool {
+                    let narrowed = self.fresh();
+                    self.line(&format!("{narrowed} = trunc i8 {old} to i1"));
+                    return Ok(Value::Scalar(ty, narrowed));
+                }
+                Ok(Value::Scalar(ty, old))
+            }
+            Intrinsic::CompareExchange(ordering, ty) => {
+                let ty = self.scalar_of(*ty)?;
+                let pointer = self.pointer_operand(&operands[0])?;
+                let (_, expected) = self.scalar_operand(&operands[1])?;
+                let (_, new) = self.scalar_operand(&operands[2])?;
+                let (expected, new) = if ty == Ty::Bool {
+                    (self.widen_bool(&expected), self.widen_bool(&new))
+                } else {
+                    (expected, new)
+                };
+                let (success, failure) = self.atomic_order(*ordering).compare_exchange();
+                let m = memory_type(ty);
+                let kept = kept_if_seq_cst(*ordering);
+                let pair = self.fresh();
+                self.line(&format!("{pair} = cmpxchg {kept}ptr {pointer}, {m} {expected}, {m} {new} {success} {failure}"));
+                let old = self.fresh();
+                self.line(&format!("{old} = extractvalue {{ {m}, i1 }} {pair}, 0"));
+                if ty == Ty::Bool {
+                    let narrowed = self.fresh();
+                    self.line(&format!("{narrowed} = trunc i8 {old} to i1"));
+                    return Ok(Value::Scalar(ty, narrowed));
+                }
+                Ok(Value::Scalar(ty, old))
+            }
+            Intrinsic::Fence => {
+                self.line("fence seq_cst");
+                Ok(Value::Empty)
+            }
+            Intrinsic::Spawn => {
+                let entry = self.pointer_operand(&operands[0])?;
+                let argument = self.pointer_operand(&operands[1])?;
+                let size = self.integer_operand(&operands[2], 64)?;
+                self.module.declare("declare i1 @rattle_spawn(ptr, ptr, i64)");
+                let started = self.fresh();
+                self.line(&format!("{started} = call i1 @rattle_spawn(ptr {entry}, ptr {argument}, i64 {size})"));
+                Ok(Value::Scalar(Ty::Bool, started))
+            }
+            Intrinsic::Wait => {
+                let pointer = self.pointer_operand(&operands[0])?;
+                let expected = self.integer_operand(&operands[1], 32)?;
+                let timeout = match operands.get(2) {
+                    Some(timeout) => self.integer_operand(timeout, 64)?,
+                    None => "-1".to_string(),
+                };
+                self.module.declare("declare void @rattle_wait(ptr, i32, i64)");
+                self.line(&format!("call void @rattle_wait(ptr {pointer}, i32 {expected}, i64 {timeout})"));
+                Ok(Value::Empty)
+            }
+            Intrinsic::Wake => {
+                let pointer = self.pointer_operand(&operands[0])?;
+                let count = match operands.get(1) {
+                    Some(count) => self.integer_operand(count, 32)?,
+                    None => "-1".to_string(),
+                };
+                self.module.declare("declare void @rattle_wake(ptr, i32)");
+                self.line(&format!("call void @rattle_wake(ptr {pointer}, i32 {count})"));
+                Ok(Value::Empty)
+            }
+            Intrinsic::MapPages => {
+                let size = self.integer_operand(&operands[0], 64)?;
+                self.module.declare("declare ptr @rattle_map_pages(i64)");
+                let mapped = self.fresh();
+                self.line(&format!("{mapped} = call ptr @rattle_map_pages(i64 {size})"));
+                Ok(Value::Scalar(Ty::RawPointer, mapped))
+            }
+            Intrinsic::UnmapPages => {
+                let pointer = self.pointer_operand(&operands[0])?;
+                let size = self.integer_operand(&operands[1], 64)?;
+                self.module.declare("declare void @rattle_unmap_pages(ptr, i64)");
+                self.line(&format!("call void @rattle_unmap_pages(ptr {pointer}, i64 {size})"));
+                Ok(Value::Empty)
+            }
+            Intrinsic::RemapPages => {
+                let pointer = self.pointer_operand(&operands[0])?;
+                let old = self.integer_operand(&operands[1], 64)?;
+                let new = self.integer_operand(&operands[2], 64)?;
+                self.module.declare("declare ptr @rattle_remap_pages(ptr, i64, i64)");
+                let moved = self.fresh();
+                self.line(&format!("{moved} = call ptr @rattle_remap_pages(ptr {pointer}, i64 {old}, i64 {new})"));
+                Ok(Value::Scalar(Ty::RawPointer, moved))
+            }
+            Intrinsic::MapFile => {
+                let descriptor = self.integer_operand(&operands[0], 64)?;
+                let offset = self.integer_operand(&operands[1], 64)?;
+                let size = self.integer_operand(&operands[2], 64)?;
+                self.module.declare("declare ptr @rattle_map_file(i64, i64, i64)");
+                let mapped = self.fresh();
+                self.line(&format!("{mapped} = call ptr @rattle_map_file(i64 {descriptor}, i64 {offset}, i64 {size})"));
+                Ok(Value::Scalar(Ty::RawPointer, mapped))
+            }
+            Intrinsic::AdviseFile => {
+                let pointer = self.pointer_operand(&operands[0])?;
+                let size = self.integer_operand(&operands[1], 64)?;
+                let advice = self.integer_operand(&operands[2], 64)?;
+                self.module.declare("declare void @rattle_advise_file(ptr, i64, i64)");
+                self.line(&format!("call void @rattle_advise_file(ptr {pointer}, i64 {size}, i64 {advice})"));
+                Ok(Value::Empty)
+            }
+            Intrinsic::SystemCall(name) if name == "end_by_signal" => {
+                let signal = self.integer_operand(&operands[0], 64)?;
+                self.module.declare("declare i64 @rattle_end_by_signal(i64)");
+                let result = self.fresh();
+                self.line(&format!("{result} = call i64 @rattle_end_by_signal(i64 {signal})"));
+                Ok(Value::Scalar(Ty::Int(IntTy::I64), result))
+            }
+            Intrinsic::SystemCall(name) => self.system_call(name, operands),
+            Intrinsic::Offset => {
+                let pointer = self.pointer_operand(&operands[0])?;
+                let offset = self.integer_operand(&operands[1], 64)?;
+                let moved = self.fresh();
+                self.line(&format!("{moved} = getelementptr i8, ptr {pointer}, i64 {offset}"));
+                Ok(Value::Scalar(Ty::RawPointer, moved))
+            }
+            Intrinsic::Distance => {
+                let to = self.integer_operand(&operands[0], 64)?;
+                let from = self.integer_operand(&operands[1], 64)?;
+                let distance = self.fresh();
+                self.line(&format!("{distance} = sub i64 {to}, {from}"));
+                Ok(Value::Scalar(Ty::Isize, distance))
+            }
+            Intrinsic::Addr | Intrinsic::ExposeProvenance => {
+                let address = self.integer_operand(&operands[0], 64)?;
+                Ok(Value::Scalar(Ty::Usize, address))
+            }
+            Intrinsic::WithAddr => {
+                let pointer = self.pointer_operand(&operands[0])?;
+                let address = self.integer_operand(&operands[1], 64)?;
+                let current = self.fresh();
+                self.line(&format!("{current} = ptrtoint ptr {pointer} to i64"));
+                let difference = self.fresh();
+                self.line(&format!("{difference} = sub i64 {address}, {current}"));
+                let moved = self.fresh();
+                let flag = if self.steps_in_bounds { "inbounds " } else { "" };
+                self.line(&format!("{moved} = getelementptr {flag}i8, ptr {pointer}, i64 {difference}"));
+                Ok(Value::Scalar(Ty::RawPointer, moved))
+            }
+            Intrinsic::WithExposedProvenance => {
+                let address = self.integer_operand(&operands[0], 64)?;
+                let pointer = self.fresh();
+                self.line(&format!("{pointer} = inttoptr i64 {address} to ptr"));
+                Ok(Value::Scalar(Ty::RawPointer, pointer))
+            }
+            Intrinsic::BlackBox(_) => {
+                let value = self.operand(&operands[0])?;
+                if let Value::Scalar(ty, text) = &value
+                    && bits_of(*ty) > 64
+                {
+                    let t = value_type(*ty);
+                    let slot = self.alloca(16, 16);
+                    self.line(&format!("store {t} {text}, ptr {slot}, align 16"));
+                    self.line(&format!("call void asm sideeffect \"\", \"r,~{{memory}}\"(ptr {slot})"));
+                    let hidden = self.fresh();
+                    self.line(&format!("{hidden} = load {t}, ptr {slot}, align 16"));
+                    return Ok(Value::Scalar(*ty, hidden));
+                }
+                if let Value::Scalar(ty, text) = &value
+                    && (is_integer(*ty) || is_pointer(*ty))
+                {
+                    let t = value_type(*ty);
+                    let hidden = self.fresh();
+                    self.line(&format!("{hidden} = call {t} asm sideeffect \"\", \"=r,0,~{{memory}}\"({t} {text})"));
+                    return Ok(Value::Scalar(*ty, hidden));
+                }
+                if let Value::Memory(_, pointer) = &value {
+                    self.line(&format!("call void asm sideeffect \"\", \"r,~{{memory}}\"(ptr {pointer})"));
+                }
+                Ok(value)
+            }
+            Intrinsic::Select(_) => {
+                let (_, test) = self.scalar_operand(&operands[0])?;
+                let a = self.operand(&operands[1])?;
+                let b = self.operand(&operands[2])?;
+                match (a, b) {
+                    (Value::Scalar(ty, a), Value::Scalar(_, b)) => {
+                        let chosen = self.fresh();
+                        self.line(&format!("{chosen} = select i1 {test}, {t} {a}, {t} {b}", t = value_type(ty)));
+                        Ok(Value::Scalar(ty, chosen))
+                    }
+                    (Value::Memory(ty, a), Value::Memory(_, b)) => {
+                        let chosen = self.fresh();
+                        self.line(&format!("{chosen} = select i1 {test}, ptr {a}, ptr {b}"));
+                        Ok(Value::Memory(ty, chosen))
+                    }
+                    (Value::Empty, _) => Ok(Value::Empty),
+                    _ => Err("a select of mixed values".into()),
+                }
+            }
+            Intrinsic::Transmute(_, to) => {
+                let to = self.resolve(*to)?;
+                let value = self.operand(&operands[0])?;
+                let layout = self.module.layout(to)?;
+                if layout.size == 0 {
+                    return Ok(Value::Empty);
+                }
+                let memory = self.alloca(layout.size, layout.align.max(16));
+                match &value {
+                    Value::Scalar(ty, text) => {
+                        let (ty, text) = (*ty, text.clone());
+                        self.store_scalar(ty, &text, &memory, 1);
+                    }
+                    Value::Memory(_, from) => {
+                        let from = from.clone();
+                        self.copy_bytes(&memory, &from, layout.size, 1);
+                    }
+                    Value::Empty => {}
+                }
+                let result = self.value_at(to, &memory, Some(1))?;
+                if let Value::Scalar(Ty::NonNull, pointer) = &result {
+                    self.assume_nonnull(pointer);
+                }
+                Ok(result)
+            }
+            Intrinsic::Repeat(ty) => {
+                let array = self.resolve(*ty)?;
+                let layout = self.module.layout(array)?;
+                let Shape::Array { element, count } = layout.shape.clone() else {
+                    return Err("a repeat that is not an array".into());
+                };
+                let value = self.operand(&operands[0])?;
+                let memory = self.alloca(layout.size, layout.align);
+                let element_size = self.module.layout(element)?.size;
+                if count > 0 && element_size > 0 {
+                    let (top, done) = (self.label(), self.label());
+                    let counter = self.alloca(8, 8);
+                    self.line(&format!("store i64 0, ptr {counter}"));
+                    self.start_block(&top);
+                    let index = self.fresh();
+                    self.line(&format!("{index} = load i64, ptr {counter}"));
+                    let at = self.index_pointer(&memory, &index, element_size);
+                    self.put_at(element, &at, &value, None)?;
+                    let next = self.fresh();
+                    self.line(&format!("{next} = add i64 {index}, 1"));
+                    self.line(&format!("store i64 {next}, ptr {counter}"));
+                    let again = self.fresh();
+                    self.line(&format!("{again} = icmp ult i64 {next}, {count}"));
+                    self.terminate(&format!("br i1 {again}, label %{top}, label %{done}"));
+                    self.start_block(&done);
+                }
+                Ok(Value::Memory(array, memory))
+            }
+            Intrinsic::Wide(op, pair) => self.wide(*op, *pair, operands),
+            Intrinsic::FunnelShl | Intrinsic::FunnelShr => {
+                let (ty, high) = self.scalar_operand(&operands[0])?;
+                let (_, low) = self.scalar_operand(&operands[1])?;
+                let amount = self.integer_operand(&operands[2], bits_of(ty))?;
+                let t = value_type(ty);
+                let name = if matches!(intrinsic, Intrinsic::FunnelShl) { "fshl" } else { "fshr" };
+                self.module.declare(&format!("declare {t} @llvm.{name}.{t}({t}, {t}, {t})"));
+                let result = self.fresh();
+                self.line(&format!("{result} = call {t} @llvm.{name}.{t}({t} {high}, {t} {low}, {t} {amount})"));
+                Ok(Value::Scalar(ty, result))
+            }
+            Intrinsic::Prefetch => Ok(Value::Empty),
+            Intrinsic::SpinLoop => {
+                let instruction = self.module.target.spin_hint();
+                self.line(&format!("call void asm sideeffect \"{instruction}\", \"\"()"));
+                Ok(Value::Empty)
+            }
+        }
+        .and_then(|value| self.coerce(value, target))
+    }
+
+    fn wide(&mut self, op: WideOp, pair: Ty, operands: &[Operand]) -> Result<Value> {
+        let pair = self.resolve(pair)?;
+        let layout = self.module.layout(pair)?;
+        let shape = layout.variants().first().ok_or("a wide result with no fields")?.clone();
+        let (ty, a) = self.scalar_operand(&operands[0])?;
+        let (_, b) = self.scalar_operand(&operands[1])?;
+        let t = value_type(ty);
+        let width = bits_of(ty);
+        let signed = is_signed(ty);
+        let (first, second): (String, String) = match op {
+            WideOp::OverflowingAdd | WideOp::OverflowingSub | WideOp::OverflowingMul => {
+                let base = match op {
+                    WideOp::OverflowingAdd => "add",
+                    WideOp::OverflowingSub => "sub",
+                    _ => "mul",
+                };
+                let name = format!("{}{base}.with.overflow", if signed { "s" } else { "u" });
+                self.module.declare(&format!("declare {{{t}, i1}} @llvm.{name}.{t}({t}, {t})"));
+                let pair_value = self.fresh();
+                self.line(&format!("{pair_value} = call {{{t}, i1}} @llvm.{name}.{t}({t} {a}, {t} {b})"));
+                let (mut value, mut flag) = (self.fresh(), self.fresh());
+                self.line(&format!("{value} = extractvalue {{{t}, i1}} {pair_value}, 0"));
+                self.line(&format!("{flag} = extractvalue {{{t}, i1}} {pair_value}, 1"));
+                if let Some(carry) = operands.get(2) {
+                    let carry = self.integer_operand(carry, width)?;
+                    let again = self.fresh();
+                    self.line(&format!("{again} = call {{{t}, i1}} @llvm.{name}.{t}({t} {value}, {t} {carry})"));
+                    let (value2, flag2, either) = (self.fresh(), self.fresh(), self.fresh());
+                    self.line(&format!("{value2} = extractvalue {{{t}, i1}} {again}, 0"));
+                    self.line(&format!("{flag2} = extractvalue {{{t}, i1}} {again}, 1"));
+                    self.line(&format!("{either} = {} i1 {flag}, {flag2}", if signed { "xor" } else { "or" }));
+                    value = value2;
+                    flag = either;
+                }
+                (value, flag)
+            }
+            WideOp::WideningMul => {
+                let wide = format!("i{}", width * 2);
+                let extend = if signed { "sext" } else { "zext" };
+                let (wa, wb, product) = (self.fresh(), self.fresh(), self.fresh());
+                self.line(&format!("{wa} = {extend} {t} {a} to {wide}"));
+                self.line(&format!("{wb} = {extend} {t} {b} to {wide}"));
+                self.line(&format!("{product} = mul {wide} {wa}, {wb}"));
+                let mut total = product;
+                for addend in operands.iter().skip(2) {
+                    let (_, addend) = self.scalar_operand(addend)?;
+                    let (widened, sum) = (self.fresh(), self.fresh());
+                    self.line(&format!("{widened} = {extend} {t} {addend} to {wide}"));
+                    self.line(&format!("{sum} = add {wide} {total}, {widened}"));
+                    total = sum;
+                }
+                let (low, shifted, high) = (self.fresh(), self.fresh(), self.fresh());
+                self.line(&format!("{low} = trunc {wide} {total} to {t}"));
+                self.line(&format!("{shifted} = lshr {wide} {total}, {width}"));
+                self.line(&format!("{high} = trunc {wide} {shifted} to {t}"));
+                (low, high)
+            }
+            WideOp::WideningCarrylessMul if width <= 64 && self.carryless_in_hardware(width) => self.carryless_halves(width, &a, &b),
+            WideOp::WideningCarrylessMul => {
+                let ty = Ty::Int(int_of_width(width));
+                let low_wide = self.runtime_bits("rattle_carryless_low", ty, &a, &b);
+                let high_wide = self.runtime_bits("rattle_carryless_high", ty, &a, &b);
+                let (low, high) = (self.fresh(), self.fresh());
+                self.narrow_from_i128(&low_wide, ty, &low);
+                self.narrow_from_i128(&high_wide, ty, &high);
+                (low, high)
+            }
+        };
+        let memory = self.alloca(layout.size, layout.align);
+        let first_ty = shape.fields[0];
+        let second_ty = shape.fields[1];
+        let first_scalar = self.concrete_scalar(first_ty).ok_or("a wide field that is not a scalar")?;
+        let second_scalar = self.concrete_scalar(second_ty).ok_or("a wide field that is not a scalar")?;
+        let at = self.offset_pointer(&memory, shape.offsets[0]);
+        self.store_scalar(first_scalar, &first, &at, 1);
+        let at = self.offset_pointer(&memory, shape.offsets[1]);
+        self.store_scalar(second_scalar, &second, &at, 1);
+        Ok(Value::Memory(pair, memory))
+    }
+
+    fn simd_shape(&mut self, ty: Concrete) -> Result<(Concrete, u64, u64)> {
+        match self.module.terms.node(ty).clone() {
+            Node::Simd(lane, count) => {
+                let size = self.module.layout(lane)?.size;
+                Ok((lane, count, size))
+            }
+            _ => Err(format!("{} is not a vector", self.module.terms.describe(ty))),
+        }
+    }
+
+    fn lane_value(&mut self, operand: &Operand, lane: u64) -> Result<Value> {
+        let saved = self.lane;
+        self.lane = Some(lane);
+        let value = self.operand(operand);
+        self.lane = saved;
+        value
+    }
+
+    fn lane_is_active(&mut self, mask: &Mask, lane: u64) -> Result<String> {
+        match mask {
+            Mask::TrueLanes(source) => match self.lane_value(source, lane)? {
+                Value::Scalar(_, text) => Ok(text),
+                _ => Err("a mask lane that is not a scalar".into()),
+            },
+            Mask::TopBits(source) => match self.lane_value(source, lane)? {
+                Value::Scalar(ty, text) => {
+                    let negative = self.fresh();
+                    self.line(&format!("{negative} = icmp slt {} {text}, 0", value_type(ty)));
+                    Ok(negative)
+                }
+                _ => Err("a mask lane that is not a scalar".into()),
+            },
+            Mask::SetBits(source) => {
+                let (ty, bits) = self.scalar_operand(source)?;
+                let t = value_type(ty);
+                let (shifted, bit) = (self.fresh(), self.fresh());
+                self.line(&format!("{shifted} = lshr {t} {bits}, {lane}"));
+                self.line(&format!("{bit} = trunc {t} {shifted} to i1"));
+                Ok(bit)
+            }
+            Mask::FirstLanes(source) => {
+                let count = self.integer_operand(source, 64)?;
+                let active = self.fresh();
+                self.line(&format!("{active} = icmp ult i64 {lane}, {count}"));
+                Ok(active)
+            }
+        }
+    }
+
+    fn lane_address(&mut self, base: Option<&str>, pointers: &Operand, lane: u64, size: u64) -> Result<String> {
+        match base {
+            Some(base) => Ok(self.offset_pointer(base, lane * size)),
+            None => match self.lane_value(pointers, lane)? {
+                Value::Scalar(_, pointer) => Ok(pointer),
+                _ => Err("a scattered address that is not a pointer".into()),
+            },
+        }
+    }
+
+    fn lane_index(&mut self, indices: &Operand, lane: u64) -> Result<String> {
+        match self.lane_value(indices, lane)? {
+            Value::Scalar(ty, index) => Ok(self.convert_integer(ty, &index, 64, false)),
+            _ => Err("a lane index that is not a scalar".into()),
+        }
+    }
+
+    fn vector(&mut self, target: Local, op: &VectorOp) -> Result<()> {
+        if self.vector_in_registers(target, op)? {
+            return Ok(());
+        }
+        let target_ty = self.locals[target as usize].ty;
+        match op {
+            VectorOp::ToBitmask(source) => {
+                let source_ty = self.operand_type(source)?;
+                let (_, count, _) = self.simd_shape(source_ty)?;
+                let mut bits = "0".to_string();
+                for lane in 0..count {
+                    let active = match self.lane_value(source, lane)? {
+                        Value::Scalar(Ty::Bool, text) => text,
+                        Value::Scalar(ty, text) => {
+                            let negative = self.fresh();
+                            self.line(&format!("{negative} = icmp slt {} {text}, 0", value_type(ty)));
+                            negative
+                        }
+                        _ => return Err("a bitmask of a lane that is not a scalar".into()),
+                    };
+                    let (wide, shifted, merged) = (self.fresh(), self.fresh(), self.fresh());
+                    self.line(&format!("{wide} = zext i1 {active} to i64"));
+                    self.line(&format!("{shifted} = shl i64 {wide}, {lane}"));
+                    self.line(&format!("{merged} = or i64 {bits}, {shifted}"));
+                    bits = merged;
+                }
+                return self.write_local(target, Value::Scalar(Ty::Int(IntTy::U64), bits));
+            }
+            VectorOp::FromArray(source) | VectorOp::ToArray(source) | VectorOp::Reinterpret(source) => {
+                let value = self.operand(source)?;
+                let Value::Memory(_, pointer) = value else {
+                    return Err("a vector conversion of a scalar".into());
+                };
+                let converted = self.value_at(target_ty, &pointer, Some(1))?;
+                return self.write_local(target, converted);
+            }
+            VectorOp::Fold(op, start, source) => {
+                let source_ty = self.operand_type(source)?;
+                let (_, count, _) = self.simd_shape(source_ty)?;
+                let (start_ty, mut total) = self.scalar_operand(start)?;
+                for lane in 0..count {
+                    let Value::Scalar(lane_ty, value) = self.lane_value(source, lane)? else {
+                        return Err("a fold over lanes that are not scalars".into());
+                    };
+                    let accumulator = self.module.terms.scalar(start_ty);
+                    let Value::Scalar(_, next) = self.binary_values(*op, start_ty, total, lane_ty, value, accumulator)? else {
+                        return Err("a fold step that is not a scalar".into());
+                    };
+                    total = next;
+                }
+                return self.write_local(target, Value::Scalar(start_ty, total));
+            }
+            VectorOp::MaskedStore(mask, pointer, source) | VectorOp::Scatter(mask, pointer, source) => {
+                let scattered = matches!(op, VectorOp::Scatter(..));
+                let source_ty = self.operand_type(source)?;
+                let (lane_ty, count, size) = self.simd_shape(source_ty)?;
+                let base = if scattered { None } else { Some(self.pointer_operand(pointer)?) };
+                for lane in 0..count {
+                    let active = self.lane_is_active(mask, lane)?;
+                    let address = self.lane_address(base.as_deref(), pointer, lane, size)?;
+                    let value = self.lane_value(source, lane)?;
+                    let (store, join) = (self.label(), self.label());
+                    self.terminate(&format!("br i1 {active}, label %{store}, label %{join}"));
+                    self.start_block(&store);
+                    self.put_at(lane_ty, &address, &value, None)?;
+                    self.terminate(&format!("br label %{join}"));
+                    self.start_block(&join);
+                }
+                return Ok(());
+            }
+            VectorOp::Sha256Rounds(..) | VectorOp::Sha256Schedule(..) => {
+                let layout = self.module.layout(target_ty)?;
+                let memory = self.alloca(layout.size, layout.align);
+                let (function, sources) = match op {
+                    VectorOp::Sha256Rounds(state, words) => ("rattle_sha256_rounds", vec![state, words]),
+                    VectorOp::Sha256Schedule(words) => ("rattle_sha256_schedule", vec![words]),
+                    _ => unreachable!(),
+                };
+                let mut arguments = vec![format!("ptr {memory}")];
+                for source in sources {
+                    let source_ty = self.operand_type(source)?;
+                    let (lane_ty, _, _) = self.simd_shape(source_ty)?;
+                    if self.concrete_scalar(lane_ty) != Some(Ty::Int(IntTy::U32)) {
+                        return Err("SHA-256 lanes that are not u32".into());
+                    }
+                    let Value::Memory(_, pointer) = self.operand(source)? else {
+                        return Err("SHA-256 words that are not in memory".into());
+                    };
+                    arguments.push(format!("ptr {pointer}"));
+                }
+                let parameters = vec!["ptr"; arguments.len()].join(", ");
+                self.module.declare(&format!("declare void @{function}({parameters})"));
+                self.line(&format!("call void @{function}({})", arguments.join(", ")));
+                return self.write_local(target, Value::Memory(target_ty, memory));
+            }
+            VectorOp::GetLane(source, index) => {
+                let source_ty = self.operand_type(source)?;
+                let (lane_ty, _, size) = self.simd_shape(source_ty)?;
+                let Value::Memory(_, pointer) = self.operand(source)? else {
+                    return Err("a lane of a scalar".into());
+                };
+                let index = self.integer_operand(index, 64)?;
+                let at = self.index_pointer(&pointer, &index, size);
+                let value = self.value_at(lane_ty, &at, None)?;
+                return self.write_local(target, value);
+            }
+            _ => {}
+        }
+        let (lane_ty, count, size) = self.simd_shape(target_ty)?;
+        let layout = self.module.layout(target_ty)?;
+        let memory = self.alloca(layout.size, layout.align);
+        for lane in 0..count {
+            let value = match op {
+                VectorOp::EachLane(rvalue) => {
+                    let saved = self.lane;
+                    self.lane = Some(lane);
+                    let value = self.rvalue(rvalue, lane_ty);
+                    self.lane = saved;
+                    value?
+                }
+                VectorOp::AllOnesIf(test) => {
+                    let saved = self.lane;
+                    self.lane = Some(lane);
+                    let boolean = self.module.terms.scalar(Ty::Bool);
+                    let holds = self.rvalue(test, boolean);
+                    self.lane = saved;
+                    let Value::Scalar(_, holds) = holds? else {
+                        return Err("a lane test that is not a scalar".into());
+                    };
+                    let scalar = self.concrete_scalar(lane_ty).ok_or("a mask of non-scalar lanes")?;
+                    let t = value_type(scalar);
+                    let ones = self.fresh();
+                    self.line(&format!("{ones} = select i1 {holds}, {t} -1, {t} 0"));
+                    Value::Scalar(scalar, ones)
+                }
+                VectorOp::LaneIndices => {
+                    let scalar = self.concrete_scalar(lane_ty).ok_or("indices of non-scalar lanes")?;
+                    Value::Scalar(scalar, lane.to_string())
+                }
+                VectorOp::Select(mask, on_true, on_false) => {
+                    let active = self.lane_is_active(mask, lane)?;
+                    let yes = self.lane_value(on_true, lane)?;
+                    let no = self.lane_value(on_false, lane)?;
+                    match (yes, no) {
+                        (Value::Scalar(ty, yes), Value::Scalar(_, no)) => {
+                            let chosen = self.fresh();
+                            self.line(&format!("{chosen} = select i1 {active}, {t} {yes}, {t} {no}", t = value_type(ty)));
+                            Value::Scalar(ty, chosen)
+                        }
+                        _ => return Err("a select of non-scalar lanes".into()),
+                    }
+                }
+                VectorOp::SetLane(source, position, new) => {
+                    let old = self.lane_value(source, lane)?;
+                    let new = self.operand(new)?;
+                    let position = self.integer_operand(position, 64)?;
+                    match (old, new) {
+                        (Value::Scalar(ty, old), Value::Scalar(_, new)) => {
+                            let (here, chosen) = (self.fresh(), self.fresh());
+                            self.line(&format!("{here} = icmp eq i64 {position}, {lane}"));
+                            self.line(&format!("{chosen} = select i1 {here}, {t} {new}, {t} {old}", t = value_type(ty)));
+                            Value::Scalar(ty, chosen)
+                        }
+                        _ => return Err("setting a non-scalar lane".into()),
+                    }
+                }
+                VectorOp::ToBools(mask) => Value::Scalar(Ty::Bool, self.lane_is_active(mask, lane)?),
+                VectorOp::MaskedLoad(mask, pointer, fallback) | VectorOp::Gather(mask, pointer, fallback) => {
+                    let base = if matches!(op, VectorOp::Gather(..)) { None } else { Some(self.pointer_operand(pointer)?) };
+                    let address = self.lane_address(base.as_deref(), pointer, lane, size)?;
+                    let active = self.lane_is_active(mask, lane)?;
+                    let fallback = self.lane_value(fallback, lane)?;
+                    let fallback = self.coerce(fallback, lane_ty)?;
+                    let at = self.offset_pointer(&memory, lane * size);
+                    self.put_at(lane_ty, &at, &fallback, None)?;
+                    let (load, join) = (self.label(), self.label());
+                    self.terminate(&format!("br i1 {active}, label %{load}, label %{join}"));
+                    self.start_block(&load);
+                    let loaded = self.value_at(lane_ty, &address, None)?;
+                    self.put_at(lane_ty, &at, &loaded, None)?;
+                    self.terminate(&format!("br label %{join}"));
+                    self.start_block(&join);
+                    continue;
+                }
+                VectorOp::Swizzle(block, table, indices) => {
+                    let table_ty = self.operand_type(table)?;
+                    let (_, table_count, _) = self.simd_shape(table_ty)?;
+                    let (start, extent) = match block {
+                        Some(block) if *block > 0 => (lane - lane % *block as u64, *block as u64),
+                        Some(_) => return Err("a swizzle with empty blocks".into()),
+                        None => (0, table_count),
+                    };
+                    let index = self.lane_index(indices, lane)?;
+                    let Value::Memory(_, table_memory) = self.operand(table)? else {
+                        return Err("a swizzle table that is not in memory".into());
+                    };
+                    let scalar = self.concrete_scalar(lane_ty).ok_or("a swizzle of non-scalar lanes")?;
+                    let (inside, safe, position) = (self.fresh(), self.fresh(), self.fresh());
+                    self.line(&format!("{inside} = icmp ult i64 {index}, {extent}"));
+                    self.line(&format!("{safe} = select i1 {inside}, i64 {index}, i64 0"));
+                    self.line(&format!("{position} = add i64 {safe}, {start}"));
+                    let at = self.index_pointer(&table_memory, &position, size);
+                    let Value::Scalar(_, picked) = self.value_at(lane_ty, &at, None)? else {
+                        return Err("a swizzle lane that is not a scalar".into());
+                    };
+                    let chosen = self.fresh();
+                    let t = value_type(scalar);
+                    self.line(&format!("{chosen} = select i1 {inside}, {t} {picked}, {t} {}", zero_of(scalar)));
+                    Value::Scalar(scalar, chosen)
+                }
+                VectorOp::ShuffleBy(first, second, indices) => {
+                    let first_ty = self.operand_type(first)?;
+                    let (_, first_count, _) = self.simd_shape(first_ty)?;
+                    let second_ty = self.operand_type(second)?;
+                    let (_, second_count, _) = self.simd_shape(second_ty)?;
+                    let lane_align = self.module.layout(lane_ty)?.align;
+                    let joined = self.alloca((first_count + second_count) * size, lane_align);
+                    for (offset, source, count) in [(0, first, first_count), (first_count, second, second_count)] {
+                        let Value::Memory(_, from) = self.operand(source)? else {
+                            return Err("a shuffle source that is not in memory".into());
+                        };
+                        let to = self.offset_pointer(&joined, offset * size);
+                        self.line(&format!("call void @llvm.memcpy.p0.p0.i64(ptr {to}, ptr {from}, i64 {}, i1 false)", count * size));
+                    }
+                    self.module.declare("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
+                    let index = self.lane_index(indices, lane)?;
+                    let (inside, safe) = (self.fresh(), self.fresh());
+                    self.line(&format!("{inside} = icmp ult i64 {index}, {}", first_count + second_count));
+                    self.line(&format!("{safe} = select i1 {inside}, i64 {index}, i64 0"));
+                    let at = self.index_pointer(&joined, &safe, size);
+                    self.value_at(lane_ty, &at, None)?
+                }
+                VectorOp::Shuffle(first, second, indices) => {
+                    let source_ty = self.operand_type(first)?;
+                    let (_, source_count, _) = self.simd_shape(source_ty)?;
+                    let index = *indices.get(lane as usize).ok_or("a shuffle with too few indices")? as u64;
+                    if index < source_count {
+                        self.lane_value(first, index)?
+                    } else {
+                        self.lane_value(second, index - source_count)?
+                    }
+                }
+                other => return Err(format!("the vector operation {}", format!("{other:?}").split('(').next().unwrap_or(""))),
+            };
+            let value = self.coerce(value, lane_ty)?;
+            let at = self.offset_pointer(&memory, lane * size);
+            self.put_at(lane_ty, &at, &value, None)?;
+        }
+        self.write_local(target, Value::Memory(target_ty, memory))
+    }
+
+    fn system_call(&mut self, name: &str, operands: &[Operand]) -> Result<Value> {
+        let mut arguments = Vec::new();
+        if name == "report" {
+            let pointer = self.integer_operand(&operands[0], 64)?;
+            let length = self.integer_operand(&operands[1], 64)?;
+            let number = self.module.target.write_number();
+            arguments.extend([number.to_string(), "2".to_string(), pointer, length]);
+        } else {
+            let call = SYSTEM_CALLS.iter().find(|c| c.name == name).ok_or_else(|| format!("the system call {name}"))?;
+            if self.module.runtime_system_call(name).is_none() {
+                let number = self.module.target.system_call_number(call).ok_or_else(|| format!("{name} on this target"))?;
+                arguments.push(number.to_string());
+            }
+            for (index, operand) in operands.iter().enumerate() {
+                let narrow = call.narrow >> index & 1 == 1;
+                let (ty, text) = self.scalar_operand(operand)?;
+                let value = if narrow && bits_of(ty) > 32 {
+                    let low = self.convert_integer(ty, &text, 32, false);
+                    self.convert_integer(Ty::Int(IntTy::U32), &low, 64, false)
+                } else {
+                    self.convert_integer(ty, &text, 64, is_signed(ty) && !narrow)
+                };
+                arguments.push(value);
+            }
+        }
+        let (callee, width) = match self.module.runtime_system_call(name) {
+            Some(function) => (function, 6),
+            None => (String::from("rattle_system_call"), 7),
+        };
+        arguments.truncate(width);
+        arguments.resize(width, "0".to_string());
+        let parameters = vec!["i64"; arguments.len()].join(", ");
+        self.module.declare(&format!("declare i64 @{callee}({parameters})"));
+        let result = self.fresh();
+        let list: Vec<String> = arguments.iter().map(|a| format!("i64 {a}")).collect();
+        self.line(&format!("{result} = call i64 @{callee}({})", list.join(", ")));
+        Ok(Value::Scalar(Ty::Int(IntTy::I64), result))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CastKind {
+    Exact,
+    Truncating,
+    Saturating,
+}
+
+fn float_suffix(ty: Ty) -> &'static str {
+    if bits_of(ty) == 32 { "f32" } else { "f64" }
+}
+
+fn int_of_width(width: u32) -> IntTy {
+    match width {
+        8 => IntTy::U8,
+        16 => IntTy::U16,
+        32 => IntTy::U32,
+        64 => IntTy::U64,
+        _ => IntTy::U128,
+    }
+}
+
+impl FunctionEmitter<'_, '_> {
+    fn atomic_order(&self, ordering: Ordering) -> AtomicOrder {
+        match ordering {
+            Ordering::SeqCst => AtomicOrder::SeqCst,
+            Ordering::AcquireRelease if self.relaxed => AtomicOrder::Relaxed,
+            Ordering::AcquireRelease => AtomicOrder::AcquireRelease,
+        }
+    }
+
+    /// A `bool`'s `nand` as Rust's `AtomicBool::fetch_nand` does it, since `atomicrmw nand` on its
+    /// byte would store 0xFE or 0xFF: with `true` it flips the value, and with `false` it stores `true`.
+    fn bool_fetch_nand(&mut self, pointer: &str, value: &str, ordering: Ordering) -> Result<Value> {
+        let order = self.atomic_order(ordering).read_modify_write();
+        let kept = kept_if_seq_cst(ordering);
+        let (flip, store, join) = (self.label(), self.label(), self.label());
+        self.terminate(&format!("br i1 {value}, label %{flip}, label %{store}"));
+        self.start_block(&flip);
+        let flipped = self.fresh();
+        self.line(&format!("{flipped} = atomicrmw {kept}xor ptr {pointer}, i8 1 {order}"));
+        self.terminate(&format!("br label %{join}"));
+        self.start_block(&store);
+        let stored = self.fresh();
+        self.line(&format!("{stored} = atomicrmw {kept}xchg ptr {pointer}, i8 1 {order}"));
+        self.terminate(&format!("br label %{join}"));
+        self.start_block(&join);
+        let old = self.fresh();
+        self.line(&format!("{old} = phi i8 [ {flipped}, %{flip} ], [ {stored}, %{store} ]"));
+        let narrowed = self.fresh();
+        self.line(&format!("{narrowed} = trunc i8 {old} to i1"));
+        Ok(Value::Scalar(Ty::Bool, narrowed))
+    }
+}
+
+/// The second guard on a function `Weak` relaxes by id, such as `Atomic<u32>::relaxed_store`: its
+/// MIR makes exactly one atomic access, acquire/release, and calls nothing, so the relaxed step
+/// `Weak` takes inside its frame is that access and lowering it as relaxed changes nothing else.
+fn is_relaxed_atomic(function: &Function) -> bool {
+    let mut accesses = 0;
+    let mut plain = true;
+    count_accesses(&function.body, &mut accesses, &mut plain);
+    plain && accesses == 1
+}
+
+fn count_accesses(body: &Body, accesses: &mut u32, plain: &mut bool) {
+    for statement in body {
+        match statement {
+            Statement::Assign(_, Rvalue::Intrinsic(intrinsic, _)) => match intrinsic {
+                Intrinsic::AtomicLoad(Ordering::AcquireRelease, _)
+                | Intrinsic::AtomicStore(Ordering::AcquireRelease, _)
+                | Intrinsic::Swap(Ordering::AcquireRelease, _)
+                | Intrinsic::CompareExchange(Ordering::AcquireRelease, _)
+                | Intrinsic::Fetch(_, Ordering::AcquireRelease, _) => *accesses += 1,
+                Intrinsic::AtomicLoad(..)
+                | Intrinsic::AtomicStore(..)
+                | Intrinsic::Swap(..)
+                | Intrinsic::CompareExchange(..)
+                | Intrinsic::Fetch(..)
+                | Intrinsic::Fence => *plain = false,
+                _ => {}
+            },
+            Statement::Call(..) | Statement::Bulk(..) | Statement::Vector(..) => *plain = false,
+            Statement::WithStorage(_, _, inner) | Statement::WithWitness(_, _, _, _, inner) | Statement::Block(inner) | Statement::Loop(inner) => {
+                count_accesses(inner, accesses, plain)
+            }
+            Statement::Cond(_, yes, no) => {
+                count_accesses(yes, accesses, plain);
+                count_accesses(no, accesses, plain);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                for arm in arms {
+                    count_accesses(&arm.body, accesses, plain);
+                }
+                count_accesses(otherwise, accesses, plain);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The machine whose runs a build's verdict covers. `Weak` adds a relaxed mode to Rattle's
+/// acquire/release machine (Danger's `docs/proof-track.md`), and only a build whose semantics have
+/// it may lower core's `relaxed_store` as a plain store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Machine {
+    AcquireRelease,
+    Weak,
+}
+
+/// A function whose MIR is exactly `WithAddr` of its two parameters, as core's
+/// `ptr::with_addr_inbounds` is. Only there, and only when the verdict's claim lists the function in
+/// `steps`, is the step `inbounds`: the claim's `keeps_steps` puts the pointer and the address in one
+/// live block, a stack local is its own `alloca`, and a step of zero bytes is LLVM 19's base pointer.
+fn is_bare_step(function: &Function) -> bool {
+    let [Statement::Assign(result, Rvalue::Intrinsic(Intrinsic::WithAddr, operands)), Statement::Return(Operand::Copy(returned))] =
+        function.body.as_slice()
+    else {
+        return false;
+    };
+    function.parameters.len() == 2
+        && result == returned
+        && matches!(operands.as_slice(), [Operand::Copy(0), Operand::Copy(1)])
+}
+
+/// MIR's `SeqCst` write publishes the thread's view as a fence does, and its `SeqCst` read learns
+/// what fences have published (`World.antt`, `before_seq_cst` and `after_seq_cst`), even on memory
+/// no other thread sees. LLVM may delete or forward an atomic on such memory, so `volatile` keeps
+/// each one, and the target's mapping of the operation does the fencing.
+fn kept_if_seq_cst(ordering: Ordering) -> &'static str {
+    match ordering {
+        Ordering::SeqCst => "volatile ",
+        Ordering::AcquireRelease => "",
+    }
+}
+
+/// The LLVM ordering of each atomic. Rattle's acquire/release machine has no relaxed mode: every
+/// read learns its message's view and every write publishes the thread's, so a store weaker than
+/// `release` lets AArch64 show stale data after a flag (`proofs/src/Views.antt` in Danger), and a
+/// load weaker than `acquire` allows load buffering (`proofs/src/Relaxed.antt`). Under `Weak`, the
+/// one access of core's `relaxed_` functions is relaxed, lowered as Danger's `docs/proof-track.md`
+/// states `relaxed_row`: a relaxed store publishes no view, so it is `monotonic`, a plain `str`,
+/// and every read keeps `acquire`, so no load is buffered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtomicOrder {
+    Relaxed,
+    AcquireRelease,
+    SeqCst,
+}
+
+impl AtomicOrder {
+    fn load(self) -> &'static str {
+        match self {
+            AtomicOrder::Relaxed | AtomicOrder::AcquireRelease => "acquire",
+            AtomicOrder::SeqCst => "seq_cst",
+        }
+    }
+
+    fn store(self) -> &'static str {
+        match self {
+            AtomicOrder::Relaxed => "monotonic",
+            AtomicOrder::AcquireRelease => "release",
+            AtomicOrder::SeqCst => "seq_cst",
+        }
+    }
+
+    fn read_modify_write(self) -> &'static str {
+        match self {
+            AtomicOrder::Relaxed => "acquire",
+            AtomicOrder::AcquireRelease => "acq_rel",
+            AtomicOrder::SeqCst => "seq_cst",
+        }
+    }
+
+    fn compare_exchange(self) -> (&'static str, &'static str) {
+        match self {
+            AtomicOrder::Relaxed => ("acquire", "acquire"),
+            AtomicOrder::AcquireRelease => ("acq_rel", "acquire"),
+            AtomicOrder::SeqCst => ("seq_cst", "seq_cst"),
+        }
+    }
+}
+
+fn zero_of(ty: Ty) -> &'static str {
+    if is_float(ty) {
+        "0.0"
+    } else if ty == Ty::RawPointer || ty == Ty::NonNull {
+        "null"
+    } else {
+        "0"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(operands: Vec<Operand>, returned: Local) -> Function {
+        Function {
+            generics: Generics::default(),
+            parameters: vec![Ty::RawPointer, Ty::Usize],
+            result: Ty::RawPointer,
+            variables: vec![Ty::RawPointer],
+            entry: Entry::Start,
+            body: vec![
+                Statement::Assign(2, Rvalue::Intrinsic(Intrinsic::WithAddr, operands)),
+                Statement::Return(Operand::Copy(returned)),
+            ],
+        }
+    }
+
+    #[test]
+    fn only_a_bare_step_is_in_bounds() {
+        assert!(is_bare_step(&step(vec![Operand::Copy(0), Operand::Copy(1)], 2)));
+        assert!(!is_bare_step(&step(vec![Operand::Copy(1), Operand::Copy(0)], 2)));
+        assert!(!is_bare_step(&step(vec![Operand::Copy(0), Operand::Copy(1)], 0)));
+        assert!(!is_bare_step(&step(vec![Operand::Copy(0), Operand::Constant(Ty::Usize, 8)], 2)));
+    }
+
+    #[test]
+    fn only_a_relaxed_store_is_weaker_than_acquire_release() {
+        assert_eq!(AtomicOrder::Relaxed.load(), "acquire");
+        assert_eq!(AtomicOrder::Relaxed.store(), "monotonic");
+        assert_eq!(AtomicOrder::Relaxed.read_modify_write(), "acquire");
+        assert_eq!(AtomicOrder::Relaxed.compare_exchange(), ("acquire", "acquire"));
+        assert_eq!(AtomicOrder::AcquireRelease.load(), "acquire");
+        assert_eq!(AtomicOrder::AcquireRelease.store(), "release");
+        assert_eq!(AtomicOrder::AcquireRelease.read_modify_write(), "acq_rel");
+        assert_eq!(AtomicOrder::AcquireRelease.compare_exchange(), ("acq_rel", "acquire"));
+        assert_eq!(AtomicOrder::SeqCst.read_modify_write(), "seq_cst");
+    }
+}

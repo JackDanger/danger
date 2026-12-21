@@ -1,0 +1,93 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Moving out of a box takes all of its value, and leaves nothing to be dropped with the box.
+-- So the rest mustn't need dropping, unless the box is a temporary.
+
+from Rattle.body.specs.Syntax use Variable
+from RattleReference.Checks.Exhaustiveness use require_exhaustive
+from RattleReference.Elaboration.Builder use Build, Steps
+from RattleReference.Elaboration.Drops use needs_drop
+from RattleReference.Elaboration.Fields use variant_types
+from RattleReference.Elaboration.Places use body_variable
+from RattleReference.Prelude use
+    Bool, List, [], any, attempt, done, false, for_each, get, get_or, is_empty, is_some, length,
+    map, modify, not, numbered, pure, require, true, try_filter, undecided, when, without, ℕ,
+    if◌then◌else◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Types use Ty, same
+from RattleReference.Typing.Tree use
+    Expr, Pattern, Tree, adjusted, apply, binding, by_value, cons, either, expr, field, local, many,
+    nil, overloaded_deref, pat, type_of, variant, wild, written
+
+abbrev others_need_drop : Ty → (which : ℕ) (taken : List ℕ) → Build Bool
+others_need_drop τ which taken = do
+  let fields = numbered (get_or (← variant_types τ) which [])
+  let others = without (λ it. any (it.0 ==◌) taken) fields
+  pure (not (is_empty (← try_filter others λ it. needs_drop it.1)))
+
+abbrev mutual
+  leaves_rest : Tree pat → Build Bool
+  leaves_rest (wild τ) = needs_drop τ
+  leaves_rest (binding _ _ by_value _) = pure false
+  leaves_rest (binding τ _ _ _) = needs_drop τ
+  leaves_rest (either _ left right) = do pure ((← leaves_rest left) || (← leaves_rest right))
+  leaves_rest (variant τ which numbers fields) = do
+    pure ((← others_need_drop τ which numbers) || (← any_leaves_rest fields))
+  leaves_rest _ = pure false
+
+  any_leaves_rest : Tree (many pat) → Build Bool
+  any_leaves_rest nil = pure false
+  any_leaves_rest (cons first rest) = do pure ((← leaves_rest first) || (← any_leaves_rest rest))
+
+-- The unguarded patterns before the first that leaves something to drop.
+abbrev taking_all : List (Pattern × Bool) → Build (List Pattern)
+taking_all [] = pure []
+taking_all ((first, is_guarded) ∷ rest) = do
+  later ← taking_all rest
+  pure (if (← leaves_rest first) then [] else if is_guarded then later else first ∷ later)
+
+-- Each pattern comes with whether it has a guard.
+abbrev pub match_leaves_rest : Ty → List (Pattern × Bool) → Build Bool
+match_leaves_rest τ patterns = do
+  let variants : List Pattern = map (λ it. variant τ it.0 [] nil) (numbered (← variant_types τ))
+  empty ← try_filter variants λ it. do pure (not (← leaves_rest it))
+  let harmless = (← taking_all patterns) ++ (if 1 < length variants then empty else [])
+  pure (not (is_some (← attempt (require_exhaustive (body_variable 0 τ) harmless))))
+
+abbrev is_temporary : Expr → Bool
+is_temporary = elim [
+  | local _ _ ↦ false
+  | apply _ (field _) _ ↦ false
+  | apply _ (written overloaded_deref) _ ↦ false
+  | apply _ (adjusted overloaded_deref) _ ↦ false
+  | _ ↦ true
+]
+
+abbrev variable_under : Tree expr → List Variable
+variable_under (local _ x) = [ x ]
+variable_under (apply τ how (cons base rest)) =
+    let below = variable_under base in
+    if is_temporary (apply τ how (cons base rest)) then [] else below
+variable_under _ = []
+
+-- The move frees the box, so a `Copy` field that it left can't be read. This goes by written order.
+abbrev pub check_still_boxed : (box : Expr) (moves_out : Bool) → Steps
+check_still_boxed box moves_out = for_each (variable_under box) λ x. do
+  when (any (λ (it : Variable × Ty). it.0 == x && same it.1 (type_of box)) (← get).unboxed)
+      (undecided "a use of a box after a move out of it")
+  when moves_out (modify λ it. record it { unboxed = (x, type_of box) ∷ it.unboxed })
+
+abbrev check_box : (box : Expr) (has_rest : Build Bool) → Steps
+check_box box has_rest =
+    if is_temporary box
+    then done
+    else do require (not (← has_rest)) "a move of only part of a box's value"
+
+abbrev pub check_move_from : Tree expr → (has_rest : Build Bool) → Steps
+check_move_from (apply _ (field number) (cons base nil)) has_rest =
+    check_move_from base do pure ((← has_rest) || (← others_need_drop (type_of base) 0 [ number ]))
+check_move_from (apply _ (written overloaded_deref) (cons box nil)) has_rest =
+    check_box box has_rest >> check_move_from box (pure false)
+check_move_from (apply _ (adjusted overloaded_deref) (cons box nil)) has_rest =
+    check_box box has_rest >> check_move_from box (pure false)
+check_move_from _ _ = done

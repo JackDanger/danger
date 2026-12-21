@@ -1,0 +1,457 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No function's tree awaits a reply. If its body has been `Checked`, it also panics after any report.
+
+mod Trees (Checked : Type 0) where
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleDenotation.Bulk use Transfer, finally, loading
+from RattleDenotation.Constants use Held, by_static, by_table
+from RattleDenotation.Context use Action, Context
+from RattleDenotation.Denotation use
+    Flow, aborting, and_then, by_tries, choose_nans, denotation, exiting, finish_with,
+    load_constant, normally, or_fault, reserving, returning, run_action, run_actions, run_arms,
+    run_body, run_fetch, run_rvalue, run_statement, run_transfer, write
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleDenotation.Operations use
+    AtomicOp, Builtin, Call, Invocation, Op, Room, atomic, on_memory, on_world
+from RattleDenotation.Program use Program, enter, no_foreign_code, tree_for
+from RattleDenotation.Tables use late_method
+from RattleDenotation.Vectors use becomes_bytes
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Syntax use
+    AbortKind, Arms, BinaryOp, Body, Function, Intrinsic, Ordering, Rvalue, Statement, Ty, skip, ◌⨾◌
+from RattleLanguage.Target use Target, is_report, signed_word
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value
+from RattleReordering.Proofs.Actions use
+    AllOrdinary, IfAny, IsNoIo, IsOrdinary, Ordinary, TransfersOrdinarily, UnlessIo, a_load, a_plan,
+    a_store, a_transfer, absent, after, an_rvalue, beginning, finishing, present, unless_io
+from RattleReordering.Reports use IsPanic
+from RattleTrees.Node use Node, choose, fault, fin, graft, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use
+    again, bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind, root-bind, root-node
+from RattleTrees.Tree use Tree, iterate, node, pure, root, trigger, ◌>>=◌
+from RattleTypeCheck.Reports use
+    arms_reports_ok, inner_reports_ok, makes_report, panics_at_once, reports_ok
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Code : Type 0 → Type 0
+Code = Tree (Op ⊕ Call)
+
+abbrev pub MayAppear : (Op ⊕ Call).Operation → (PanicsAfter : Type 0) → Type 0
+MayAppear (inl (Builtin.system_call name _)) PanicsAfter =
+    Checked → is_report name ≡ true → PanicsAfter
+MayAppear it _ = IsOrdinary it
+
+still_may : {P Q : Type 0} (it : (Op ⊕ Call).Operation) → (P → Q) → MayAppear it P → MayAppear it Q
+still_may (inl (Builtin.system_call _ _)) change may =
+    λ checked reports. change (may checked reports)
+still_may _ _ may = may
+
+may_appear : {P : Type 0} (it : (Op ⊕ Call).Operation) → IsNoIo it → MayAppear it P
+may_appear (inl (Builtin.system_call _ _)) never = absurd never
+may_appear _ is = is
+
+pub is_ordinary : {P : Type 0} (it : (Op ⊕ Call).Operation) → MayAppear it P → IsOrdinary it
+is_ordinary (inl (Builtin.system_call _ _)) _ = tt
+is_ordinary _ is = is
+
+still_panics : {A B : Type 0} (first : Code A) (next : A → Code B)
+    → IsPanic (root first)
+    → IsPanic (root (first >>= next))
+still_panics {A} {B} first next is =
+    subst IsPanic (sym (root-bind first next)) (of_node (root first) is)
+  where
+    of_node : (it : Node (Op ⊕ Call) A (Code A))
+        → IsPanic it
+        → IsPanic (graft (λ a. root (next a)) (λ (child : Code A). child >>= next) it)
+    of_node (op (inl (Builtin.abort AbortKind.user_abort)) _) _ = tt
+    of_node fault _ = tt
+    of_node _ never = absurd never
+
+mod _ {A : Type 0} where
+  abbrev pub AtNode :
+      (Child : Tree (Op ⊕ Call) A → Type 0) → Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A) → Type 0
+  AtNode _ (ret _) = Unit {0}
+  AtNode _ fault = Unit {0}
+  AtNode Child (choose _ next) = (choice : _) → Child (next choice)
+  AtNode Child (op it next) =
+      MayAppear it ((answer : _) → IsPanic (root (next answer)))
+      × ((answer : _) → Child (next answer))
+
+  abbrev pub ToDepth : ℕ → Tree (Op ⊕ Call) A → Type 0
+  ToDepth zero _ = Unit {0}
+  ToDepth (suc depth) tree = AtNode (ToDepth depth) (root tree)
+
+  pub record NeverAwaits (tree : Tree (Op ⊕ Call) A) : Type 0 where
+    to_depth : (depth : ℕ) → ToDepth depth tree
+
+  each_child : {P Q : Code A → Type 0} (it : Node (Op ⊕ Call) A (Code A))
+      → ((tree : Code A) → P tree → Q tree)
+      → AtNode P it
+      → AtNode Q it
+  each_child (ret _) _ _ = tt
+  each_child fault _ _ = tt
+  each_child (choose _ next) change all = λ choice. change (next choice) (all choice)
+  each_child (op _ next) change (it, all) = (it, λ answer. change (next answer) (all answer))
+
+  shallower : (depth : ℕ) (tree : Code A) → ToDepth (suc depth) tree → ToDepth depth tree
+  shallower zero _ _ = tt
+  shallower (suc depth) tree all =
+      each_child {P = ToDepth (suc depth)} {Q = ToDepth depth} (root tree) (shallower depth) all
+
+  pub a_node :
+      (it : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A)) → AtNode NeverAwaits it → NeverAwaits (node it)
+  a_node it all = record {
+    to_depth = elim [
+      | zero ↦ tt
+      | suc depth ↦ subst (AtNode (ToDepth depth)) (sym (root-node it)) (
+          each_child {P = NeverAwaits} {Q = ToDepth depth} it (λ _ child. child.to_depth depth) all)
+    ];
+  }
+
+  pub at_root : {tree : Tree (Op ⊕ Call) A} → NeverAwaits tree → AtNode NeverAwaits (root tree)
+  at_root {tree} all = of_node (root tree) λ depth. all.to_depth (suc depth)
+    where
+      of_node : (it : Node (Op ⊕ Call) A (Code A))
+          → ((depth : ℕ) → AtNode (ToDepth depth) it)
+          → AtNode NeverAwaits it
+      of_node (ret _) _ = tt
+      of_node fault _ = tt
+      of_node (choose _ _) each = λ choice. record { to_depth = λ depth. each depth choice }
+      of_node (op _ _) each =
+          ((each 0).0, λ answer. record { to_depth = λ depth. (each depth).1 answer })
+
+  pub ends : (a : A) → NeverAwaits (pure a)
+  ends a = a_node (ret a) tt
+
+  branches : (b : Bool) {x y : Code A} → NeverAwaits x → NeverAwaits y → NeverAwaits (cond b x y)
+  branches true x _ = x
+  branches false _ y = y
+
+  checked : (it : Option A) → NeverAwaits (or_fault it)
+  checked (some _) = ends _
+  checked none = a_node fault tt
+
+  an_abort : (kind : AbortKind) → NeverAwaits (aborting kind)
+  an_abort _ = a_node _ (tt, λ never. absurd never)
+
+  reserved : (needed : Bool) (room : Room) {next : Code A}
+      → NeverAwaits next
+      → NeverAwaits (reserving needed room next)
+  reserved true _ next = a_node _ (tt, λ _. next)
+  reserved false _ next = next
+
+mod _ {A B : Type 0} where
+  bind_to_depth : (depth : ℕ) (first : Code A) (next : A → Code B)
+      → ToDepth depth first
+      → ((a : A) → ToDepth depth (next a))
+      → ToDepth depth (first >>= next)
+  bind_to_depth zero _ _ _ _ = tt
+  bind_to_depth (suc depth) first next all each =
+      subst (AtNode (ToDepth depth)) (sym (root-bind first next)) (
+        of_node (root first) all λ child holds.
+          bind_to_depth depth child next holds λ a. shallower depth (next a) (each a))
+    where
+      of_node : (it : Node (Op ⊕ Call) A (Code A))
+          → AtNode (ToDepth depth) it
+          → ((child : Code A) → ToDepth depth child → ToDepth depth (child >>= next))
+          → AtNode
+              (ToDepth depth)
+              (graft (λ a. root (next a)) (λ (child : Code A). child >>= next) it)
+      of_node (ret a) _ _ = each a
+      of_node fault _ _ = tt
+      of_node (choose _ child) holds later = λ choice. later (child choice) (holds choice)
+      of_node (op it child) holds later =
+          (still_may {P = (answer : _) → IsPanic (root (child answer))}
+              {Q = (answer : _) → IsPanic (root (child answer >>= next))} it
+              (λ panics answer. still_panics (child answer) next (panics answer)) holds.0,
+            λ answer. later (child answer) (holds.1 answer))
+
+  infixr 10 ◌▸◌
+  ◌▸◌ : {first : Code A} {next : A → Code B}
+      → NeverAwaits first
+      → ((a : A) → NeverAwaits (next a))
+      → NeverAwaits (first >>= next)
+  ◌▸◌ {first} {next} all each = record {
+    to_depth =
+        λ depth. bind_to_depth depth first next (all.to_depth depth) λ a. (each a).to_depth depth;
+  }
+
+  given : {Known : A → Type 0} {it : Option A} {next : A → Code B}
+      → IfAny Known it
+      → ((a : A) → Known a → NeverAwaits (next a))
+      → NeverAwaits (or_fault it >>= next)
+  given {next} absent _ = subst NeverAwaits (sym (fault-bind next)) (a_node fault tt)
+  given {next} (present {a} holds) each = subst NeverAwaits (sym (pure-bind a next)) (each a holds)
+
+mod _ {A B : Type 0} {body : A → Code (A ⊎ B)} (each : (a : A) → NeverAwaits (body a)) where
+  loop_to_depth : (depth : ℕ) (a : A) → ToDepth depth (iterate body a)
+  loop_to_depth zero _ = tt
+  loop_to_depth (suc depth) a = subst (ToDepth (suc depth)) (sym (iterate_unfold body a)) (
+      bind_to_depth (suc depth) (body a) (again body) ((each a).to_depth (suc depth)) (elim [
+        | inl next ↦
+            subst (AtNode (ToDepth depth)) (sym (root-node (choose (fin 0) λ _. iterate body next)))
+              λ _. loop_to_depth depth next
+        | inr last ↦ (ends last).to_depth (suc depth)
+      ]))
+
+  a_loop : (a : A) → NeverAwaits (iterate body a)
+  a_loop a = record { to_depth = λ depth. loop_to_depth depth a }
+
+an_operation : {A : Type 0} (it : (Op ⊕ Call).Operation) (next : (Op ⊕ Call).Answer it → Code A)
+    → IsNoIo it
+    → ((answer : _) → NeverAwaits (next answer))
+    → NeverAwaits (node (op it next))
+an_operation it next is each =
+    a_node (op it next) (may_appear {P = (answer : _) → IsPanic (root (next answer))} it is, each)
+
+one_operation : (it : (Op ⊕ Call).Operation) → IsNoIo it → NeverAwaits (trigger it)
+one_operation it is = an_operation it pure is λ _. ends _
+
+-- ---- MIR's statements
+
+an_action : {it : Option Action} → Ordinary it → NeverAwaits (run_action it)
+an_action absent = a_node fault tt
+an_action (present {a = ret _} _) = ends _
+an_action (present {a = fault} _) = a_node fault tt
+an_action (present {a = choose _ _} _) = a_node _ λ _. checked _
+an_action (present {a = op it _} is) = an_operation it _ is λ _. checked _
+
+all_actions : (all : List (Option Action)) → AllOrdinary all → NeverAwaits (run_actions all)
+all_actions [] _ = ends _
+all_actions (_ ∷ rest) all = an_action all.0 ▸ λ _. all_actions rest all.1 ▸ λ _. ends _
+
+trying :
+    (target : Target) (order : Ordering) (change : Bytes → Bytes) (pointer : Pointer) (size : ℕ)
+    → NeverAwaits (by_tries target order change pointer size)
+trying target order change pointer size =
+    one_operation (inl (on_world (atomic order AtomicOp.atomic_load pointer size))) tt
+    ▸ a_loop {A = Bytes} {B = Bytes} λ guess.
+      checked (read_number target.endianness size guess) ▸ λ expected.
+      one_operation
+        (inl (on_world (atomic order (AtomicOp.update_if expected change) pointer size))) tt
+      ▸ λ found. checked (read_number target.endianness size found) ▸ λ n.
+          ends (cond (eqb n expected) (inr found) (inl found))
+
+a_fetch :
+    (target : Target) (how : BinaryOp) (it : Option Action) → NeverAwaits (run_fetch target how it)
+a_fetch target how
+      (some (op (inl (on_world (atomic order (AtomicOp.update change) pointer size))) result)) =
+    branches (target.has_fetch how size)
+      (one_operation (inl (on_world (atomic order (AtomicOp.update change) pointer size))) tt)
+      (trying target order change pointer size)
+    ▸ λ old. checked (result old)
+a_fetch _ _ _ = a_node fault tt
+
+evaluated : (target : Target) (rvalue : Rvalue) {it : Option Action}
+    → Ordinary it
+    → NeverAwaits (run_rvalue target rvalue it)
+evaluated _ (Rvalue.intrinsic (Intrinsic.fetch (BinaryOp.add _) _ _) _) is = an_action is
+evaluated _ (Rvalue.intrinsic (Intrinsic.fetch (BinaryOp.sub _) _ _) _) is = an_action is
+evaluated target (Rvalue.intrinsic (Intrinsic.fetch how _ _) _) {it} _ = a_fetch target how it
+evaluated _ _ is = an_action is
+
+any_nans : (value : Option Value) → NeverAwaits (choose_nans value)
+any_nans _ = branches _ (a_node _ λ _. ends _) (ends _)
+
+transferred : (it : Transfer) → TransfersOrdinarily it → NeverAwaits (run_transfer it)
+transferred (loading _ _ next) each = a_node _ (tt, λ bytes. transferred (next bytes) (each bytes))
+transferred (finally _) is = an_action is
+
+a_constant :
+    (context : Context) (ty : Ty) (held : Held) → NeverAwaits (load_constant context ty held)
+a_constant _ _ (by_table _) = ends _
+a_constant context ty (by_static id) =
+    one_operation (inl (on_memory (find_static id))) tt ▸ λ pointer.
+    an_action (a_load context ty pointer)
+
+going_on : {rest : Locals → Code Flow}
+    → ((locals : Locals) → NeverAwaits (rest locals))
+    → (flow : Flow) → NeverAwaits (and_then rest flow)
+going_on each (normally locals) = each locals
+going_on _ (exiting _ _) = ends _
+going_on _ (returning _) = ends _
+
+-- ---- A system call, and what follows it
+
+abbrev Passed : Bool → Type 0
+Passed test = Checked → test ≡ true
+
+first_passed : (a b : Bool) → Passed (a && b) → Passed a
+first_passed a b ok checked = let both = ok checked in grind only both
+
+second_passed : (a b : Bool) → Passed (a && b) → Passed b
+second_passed a b ok checked = let both = ok checked in grind only both
+
+abbrev UnlessCall : Statement → Type 0 → Type 0
+UnlessCall (Statement.assign _ it) P = UnlessIo it P
+UnlessCall _ P = P
+
+a_fault : {A B : Type 0} (next : A → Code B) → NeverAwaits (node fault >>= next)
+a_fault next = subst NeverAwaits (sym (fault-bind next)) (a_node fault tt)
+
+panics_here : {A B : Type 0} (it : Node (Op ⊕ Call) A (Code A)) (next : A → Code B)
+    → IsPanic it
+    → IsPanic (root (node it >>= next))
+panics_here it next is = still_panics (node it) next (subst IsPanic (sym (root-node it)) is)
+
+mod _ (context : Context) (types : List Ty) where
+  a_call : (name : String) (next : Value → Code Flow) (has_it : Bool) (found : Option (List Value))
+      → ((value : Value) → NeverAwaits (next value))
+      → (Checked → is_report name ≡ true → (value : Value) → IsPanic (root (next value)))
+      → NeverAwaits (
+          run_action
+            (cond has_it (bind found (intrinsic_action context (Intrinsic.system_call name))) none)
+          >>= next)
+  a_call name next true (some operands) each panics =
+      let given = Value.int (signed_word context.declarations.target) in
+      let call : (Op ⊕ Call).Operation = inl (Builtin.system_call name operands) in
+      subst NeverAwaits
+        (sym (
+          node-bind (op call λ reply. pure (given reply)) next ∙ λ i.
+          node (op call λ reply. pure-bind (given reply) next i)))
+        (a_node (op call λ reply. next (given reply))
+          (λ checked reports reply. panics checked reports (given reply),
+            λ reply. each (given reply)))
+  a_call _ next _ _ _ _ = a_fault next
+
+  then_panics : (rest : Body) (written : Option Locals)
+      → panics_at_once rest ≡ true
+      → IsPanic (root (
+          or_fault (bind written λ changed. some (normally changed))
+          >>= and_then (run_body context types rest)))
+  then_panics _ none _ = panics_here fault _ tt
+  then_panics (Statement.abort AbortKind.user_abort ⨾ more) (some changed) _ =
+      let rest = and_then (run_body context types (Statement.abort AbortKind.user_abort ⨾ more)) in
+      subst (λ (it : Code Flow). IsPanic (root it)) (sym (pure-bind (normally changed) rest))
+        (panics_here (op (inl (Builtin.abort AbortKind.user_abort)) absurd)
+          (and_then (run_body context types more)) tt)
+  then_panics _ (some _) clash = absurd (false≢true clash)
+
+  in_turn : (first : Statement) (rest : Body) (locals : Locals)
+      → Passed (cond (makes_report first) (panics_at_once rest) (inner_reports_ok first))
+      → (Passed (inner_reports_ok first)
+          → UnlessCall first (NeverAwaits (run_statement context types first locals)))
+      → ((later : Locals) → NeverAwaits (run_body context types rest later))
+      → NeverAwaits (run_body context types (first ⨾ rest) locals)
+  in_turn (Statement.assign target (Rvalue.intrinsic (Intrinsic.system_call name) sources)) rest
+        locals ok _ each =
+      let finish = finish_with context types locals target in
+      let later = and_then (run_body context types rest) in
+      let action =
+        evaluate context locals (Rvalue.intrinsic (Intrinsic.system_call name) sources) in
+      subst NeverAwaits (sym (bind_assoc (run_action action) finish later)) (
+        a_call name (λ value. finish value >>= later)
+          (context.declarations.target.has_system_calls || is_report name)
+          (traverse (read context locals) sources) (λ _. checked _ ▸ going_on each)
+          λ is_checked reports value.
+            then_panics rest (write context types locals target value)
+              (ap (λ b. cond b (panics_at_once rest) true) (sym reports) ∙ ok is_checked))
+  in_turn first _ _ ok own each =
+      reserved (is_some (late_method first)) Room.for_tables (own ok) ▸ going_on each
+
+mutual
+  a_statement : (context : Context) (types : List Ty) (it : Statement) (locals : Locals)
+      → Passed (inner_reports_ok it)
+      → UnlessCall it (NeverAwaits (run_statement context types it locals))
+  a_statement context types (Statement.assign target rvalue) locals _ =
+      unless_io {P = Ordinary (evaluate context locals rvalue)}
+        {Q = NeverAwaits (run_statement context types (Statement.assign target rvalue) locals)}
+        rvalue (λ is. evaluated context.declarations.target rvalue is ▸ λ _. checked _)
+        (an_rvalue context locals rvalue)
+  a_statement context _ (Statement.store place source) locals _ =
+      any_nans (read context locals source) ▸ λ nans.
+      an_action (a_store context locals place source nans) ▸ λ _. ends _
+  a_statement context _ (Statement.vector _ operation) locals _ =
+      any_nans (bind (becomes_bytes operation) (read context locals)) ▸ λ nans.
+      given (after _ λ ty. a_plan context locals ty nans operation)
+        λ plan all. all_actions plan.lanes all ▸ λ _. checked _
+  a_statement context _ (Statement.bulk _ operation _) _ _ =
+      given (after _ (a_transfer context operation)) λ it is. transferred it is ▸ λ _. checked _
+  a_statement _ _ (Statement.call _ _ _) _ _ = branches _ (an_abort _) (checked _) ▸ λ callee.
+      checked _ ▸ λ values. checked _ ▸ λ result.
+      one_operation (inr (Invocation.call callee values result)) tt ▸ λ _. checked _
+  a_statement context _ (Statement.read_constant _ _ _ _) _ _ =
+      branches _ (an_abort _) (checked _) ▸ λ _.
+      checked _ ▸ λ held. checked _ ▸ λ ty. a_constant context ty held ▸ λ _. checked _
+  a_statement context types (Statement.with_storage _ ty body) _ ok =
+      an_action (beginning context ty) ▸ λ pointer. checked _ ▸ λ inner.
+      a_body context types body inner ok ▸ λ _.
+      an_action (finishing context ty pointer) ▸ λ _. ends _
+  a_statement _ _ (Statement.with_witness _ _ _ _ body) locals ok = checked _ ▸ λ _.
+      reserved true _ (
+        branches _ (reserved true _ (a_body _ _ body locals ok ▸ λ _. reserved true _ (ends _)))
+          (an_abort _))
+  a_statement context types (Statement.cond _ on_true on_false) locals ok = checked _ ▸ λ _.
+      branches _ (a_body context types on_true locals (first_passed (reports_ok on_true) _ ok))
+        (a_body context types on_false locals (second_passed (reports_ok on_true) _ ok))
+  a_statement context types (Statement.switch _ arms) locals ok =
+      checked _ ▸ λ bits. some_arm context types arms bits locals ok
+  a_statement context types (Statement.block body) locals ok =
+      a_body context types body locals ok ▸ λ _. ends _
+  a_statement context types (Statement.loop body) locals ok =
+      a_loop (λ current. a_body context types body current ok ▸ λ _. ends _) locals
+  a_statement _ _ (Statement.exit _) _ _ = ends _
+  a_statement _ _ (Statement.return _) _ _ = checked _
+  a_statement _ _ (Statement.label _) _ _ = ends _
+  a_statement _ _ (Statement.abort _) _ _ = an_abort _
+  a_statement _ _ Statement.unreachable _ _ = a_node fault tt
+
+  a_body : (context : Context) (types : List Ty) (it : Body) (locals : Locals)
+      → Passed (reports_ok it)
+      → NeverAwaits (run_body context types it locals)
+  a_body _ _ skip _ _ = ends _
+  a_body context types (first ⨾ rest) locals ok =
+      let test = cond (makes_report first) (panics_at_once rest) (inner_reports_ok first) in
+      in_turn context types first rest locals (first_passed test _ ok)
+        (a_statement context types first locals)
+        λ later. a_body context types rest later (second_passed test _ ok)
+
+  some_arm : (context : Context) (types : List Ty) (it : Arms) (bits : ℕ) (locals : Locals)
+      → Passed (arms_reports_ok it)
+      → NeverAwaits (run_arms context types it bits locals)
+  some_arm context types (Arms.arm _ body rest) bits locals ok =
+      branches _ (a_body context types body locals (first_passed (reports_ok body) _ ok))
+        (some_arm context types rest bits locals (second_passed (reports_ok body) _ ok))
+  some_arm context types (Arms.otherwise body) _ locals ok = a_body context types body locals ok
+
+a_function :
+    (declarations : Declarations) (f : Function) (generic_args : List Concrete)
+    (arguments : List Value) (result : Concrete)
+    → Passed (reports_ok f.body)
+    → NeverAwaits (denotation declarations f generic_args arguments result)
+a_function _ f _ _ _ ok = reserved true _ (
+    reserved _ _ (
+      checked _ ▸ λ context.
+      branches _
+        (checked _ ▸ λ _. checked _ ▸ λ locals. a_body context _ f.body locals ok ▸ λ _. checked _)
+        (an_abort _)))
+
+pub a_callee : (program : Program)
+    → no_foreign_code ≡ program.foreign
+    → (Checked → (id : ℕ) (f : Function) → program.functions id ≡ some f → reports_ok f.body ≡ true)
+    → (it : Invocation) → NeverAwaits (enter program it)
+a_callee program is_own all_pass (Invocation.call callee arguments result) =
+    (elim (program.functions callee.id)
+        as (λ found.
+          program.functions callee.id ≡ found
+          → NeverAwaits (tree_for program found (Invocation.call callee arguments result))) [
+            | some f ↦ λ is.
+                a_function program.declarations f callee.generic_args arguments result
+                  λ is_checked. all_pass is_checked callee.id f is
+            | none ↦ λ _.
+                reserved true _
+                  (subst NeverAwaits (λ i. is_own i callee.id arguments result) (a_node fault tt))
+          ])
+      refl

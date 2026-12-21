@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operation whose lists don't have the stack pointer doesn't name it.
+
+from Rattle.o3_emission.specs.Stances use Spares, SparesAddress, SparesSource, SparesTarget
+from Rattle.o3_emit.specs.Shifted use IsOther
+from Rattle.wide_low.types use Loc
+from Rattle.x64.specs.Exec use
+    Dst, alu_writes, bit_writes, lane_of, longer, meaning, rm, to_rm, xm_of, ym
+from Rattle.x64.types use
+    AluOp, BitOp, Mem-Type as Mem, Op-Type as Op, Rm, WideOp, Xm, vector-Lane as Lane,
+    vector-Long as Long
+from Rattle.x64_layout_theory.specs.Laid use Each
+from Rattle.x64_machine.specs.Named use
+    address_read, lane_read, long_reads, long_writes, op_reads, op_writes, rm_read, xm_read
+from RattleLemmas.Widths use Width, w128, w32, w8
+from std.List use List, [], ◌++◌, ◌∷◌
+
+spares_address : (place : Mem) → Each IsOther (address_read place) → SparesAddress place
+spares_address (Mem.Base _ _) named = named.0
+spares_address (Mem.Indexed _ _ _ _) named = (named.0, named.1.0)
+spares_address (Mem.Scaled _ _ _) named = named.0
+
+reads_rm :
+    (width : Width) (place : Rm) → Each IsOther (rm_read place) → SparesSource (rm width place)
+reads_rm _ (Rm.Reg _) named = named.0
+reads_rm _ (Rm.Mem place) named = spares_address place named
+
+writes_rm :
+    (width : Width) (place : Rm) → Each IsOther (rm_read place) → SparesTarget (to_rm width place)
+writes_rm _ (Rm.Reg _) named = named.0
+writes_rm _ (Rm.Mem place) named = spares_address place named
+
+reads_xm :
+    (width : Width) (place : Xm) → Each IsOther (xm_read place) → SparesSource (xm_of width place)
+reads_xm _ (Xm.Xmm _) _ = tt
+reads_xm _ (Xm.Mem place) named = spares_address place named
+
+reads_ym : (place : Xm) → Each IsOther (xm_read place) → SparesSource (ym place)
+reads_ym (Xm.Xmm _) _ = tt
+reads_ym (Xm.Mem place) named = spares_address place named
+
+reads_lane : (width : Width) (place : Lane)
+    → Each IsOther (lane_read place)
+    → SparesSource (lane_of width place)
+reads_lane _ (Lane.Xmm _) _ = tt
+reads_lane _ (Lane.Mem place) named = spares_address place named
+
+writes_result : (kind : AluOp) (to : Dst) → SparesTarget to → Each SparesTarget (alu_writes kind to)
+writes_result AluOp.Cmp _ _ = tt
+writes_result _ _ spared = (spared, tt)
+
+writes_bit : (kind : BitOp) (to : Dst) → SparesTarget to → Each SparesTarget (bit_writes kind to)
+writes_bit BitOp.Test _ _ = tt
+writes_bit _ _ spared = (spared, tt)
+
+long_spares : (it : Long)
+    → Each IsOther (long_reads it)
+    → Each IsOther (long_writes it)
+    → Each SparesSource (longer it).reads × Each SparesTarget (longer it).writes
+unfolding longer
+long_spares (Long.Vector _ _ _ place) reads _ = ((tt, (reads_ym place reads.1, tt)), (tt, tt))
+long_spares (Long.Load _ place) reads _ =
+    ((spares_address place reads, (spares_address place reads, tt)), (tt, tt))
+long_spares (Long.Store place _) reads _ =
+    ((spares_address place reads.1, (tt, tt)), (spares_address place reads.1, tt))
+long_spares (Long.Widen _ _ _ place) reads _ = ((reads_xm w128 place reads, tt), (tt, tt))
+long_spares (Long.WidenFloats _ _ place) reads _ = ((reads_xm w128 place reads, tt), (tt, tt))
+long_spares (Long.Broadcast _ _ place) reads _ = ((reads_lane _ place reads, tt), (tt, tt))
+long_spares (Long.Mix _ _ _ place) reads _ = ((tt, (tt, (reads_ym place reads.1.1, tt))), (tt, tt))
+long_spares (Long.Insert _ _ _ _) _ _ = ((tt, (tt, tt)), (tt, tt))
+long_spares (Long.Signs _ _ _) _ writes = ((tt, tt), (writes.0, tt))
+long_spares _ _ _ = ((tt, tt), (tt, tt))
+
+spares : (it : Op) → Each IsOther (op_reads it) → Each IsOther (op_writes it) → Spares it
+unfolding meaning
+spares (Op.Mov _ _ place) reads writes = ((reads_rm _ place reads, tt), (writes.0, tt))
+spares (Op.Const _ _) _ writes = (tt, (writes.0, tt))
+spares (Op.Store _ place _) reads _ = ((reads.0, tt), (spares_address place reads.1, tt))
+spares (Op.StoreImm place _) reads _ = (tt, (spares_address place reads, tt))
+spares (Op.Movzx _ _ place) reads writes = ((reads_rm _ place reads, tt), (writes.0, tt))
+spares (Op.Movsx _ _ _ place) reads writes = ((reads_rm _ place reads, tt), (writes.0, tt))
+spares (Op.Movsxd _ place) reads writes = ((reads_rm w32 place reads, tt), (writes.0, tt))
+spares (Op.Lea _ _ place) reads writes = ((spares_address place reads, tt), (writes.0, tt))
+spares (Op.Prefetch place) reads _ = ((spares_address place reads, tt), tt)
+spares (Op.Alu kind _ _ place) reads _ =
+    ((reads.0, (reads_rm _ place reads.1, tt)), writes_result kind _ reads.0)
+spares (Op.AluTo kind _ place _) reads _ =
+    ((reads_rm _ place reads.1, (reads.0, tt)), writes_result kind _ (writes_rm _ place reads.1))
+spares (Op.AluImm kind place _) reads _ =
+    ((reads_rm _ place reads, tt), writes_result kind _ (writes_rm _ place reads))
+spares (Op.Test _ place _) reads _ = ((reads_rm _ place reads.1, (reads.0, tt)), tt)
+spares (Op.TestImm place _) reads _ = ((reads_rm _ place reads, tt), tt)
+spares (Op.Unary _ _ place) reads _ = ((reads_rm _ place reads, tt), (writes_rm _ place reads, tt))
+spares (Op.Shift _ _ place _) reads _ =
+    ((reads_rm _ place reads, tt), (writes_rm _ place reads, tt))
+spares (Op.ShiftCl _ _ place) reads _ =
+    ((reads_rm _ place reads.1, (reads.0, tt)), (writes_rm _ place reads.1, tt))
+spares (Op.Imul _ _ place) reads writes =
+    ((reads.0, (reads_rm _ place reads.1, tt)), (writes.0, tt))
+spares (Op.ImulImm _ _ place _) reads writes = ((reads_rm _ place reads, tt), (writes.0, tt))
+spares (Op.Wide WideOp.Mul _ place) reads writes =
+    ((reads.0, (reads.0, (reads_rm _ place reads.1, tt))), (writes.0, (writes.1.0, tt)))
+spares (Op.Wide WideOp.Imul _ place) reads writes =
+    ((reads.0, (reads.0, (reads_rm _ place reads.1, tt))), (writes.0, (writes.1.0, tt)))
+spares (Op.Wide WideOp.Div _ place) reads writes =
+    ((reads.1.0, (reads.0, (reads_rm _ place reads.1.1, tt))), (writes.0, (writes.1.0, tt)))
+spares (Op.Wide WideOp.Idiv _ place) reads writes =
+    ((reads.1.0, (reads.0, (reads_rm _ place reads.1.1, tt))), (writes.0, (writes.1.0, tt)))
+spares (Op.Mulx _ _ _ place) reads writes =
+    ((reads.0, (reads_rm _ place reads.1, tt)), (writes.0, (writes.1.0, tt)))
+spares (Op.Cdq _) reads writes = ((reads.0, tt), (writes.0, tt))
+spares (Op.Set _ place) reads _ = ((reads_rm w8 place reads, tt), (writes_rm w8 place reads, tt))
+spares (Op.Cmov _ _ _ place) reads writes =
+    ((reads.0, (reads_rm _ place reads.1, tt)), (writes.0, tt))
+spares (Op.Bits _ _ _ place) reads writes = ((reads_rm _ place reads, tt), (writes.0, tt))
+spares (Op.Three _ _ _ place _) reads writes =
+    ((reads_rm _ place reads.1, (reads.0, tt)), (writes.0, tt))
+spares (Op.Rorx _ _ place _) reads writes = ((reads_rm _ place reads, tt), (writes.0, tt))
+spares (Op.Bit kind _ _ _) reads _ = ((reads.0, (reads.1.0, tt)), writes_bit kind _ reads.0)
+spares (Op.FloatLoad _ _ place) reads _ = ((spares_address place reads, tt), (tt, tt))
+spares (Op.FloatStore _ place _) reads _ = ((tt, tt), (spares_address place reads.1, tt))
+spares (Op.Movaps _ _) _ _ = ((tt, tt), (tt, tt))
+spares (Op.VecLoad _ place) reads _ =
+    ((spares_address place reads, (spares_address place reads, tt)), (tt, tt))
+spares (Op.VecStore place _) reads _ =
+    ((spares_address place reads.1, (tt, tt)), (spares_address place reads.1, tt))
+spares (Op.ToXmm _ _ _) reads _ = ((reads.0, tt), (tt, tt))
+spares (Op.FromXmm _ _ _) _ writes = ((tt, tt), (writes.0, tt))
+spares (Op.FloatArith _ _ _ _ place) reads _ = ((tt, (reads_xm _ place reads.1, tt)), (tt, tt))
+spares (Op.Fma _ _ _ place) reads _ = ((tt, (tt, (reads_xm _ place reads.1.1, tt))), (tt, tt))
+spares (Op.MixLanes _ _ _ place) reads _ =
+    ((tt, (tt, (reads_xm w128 place reads.1.1, tt))), (tt, tt))
+spares (Op.Ucomis _ _ place) reads _ = ((tt, (reads_xm _ place reads.1, tt)), tt)
+spares (Op.IntToFloat _ _ _ _ place) reads _ = ((tt, (reads_rm _ place reads.1, tt)), (tt, tt))
+spares (Op.FloatToInt _ _ _ place) reads writes = ((reads_xm _ place reads, tt), (writes.0, tt))
+spares (Op.FloatToFloat _ _ _ place) reads _ = ((tt, (reads_xm _ place reads.1, tt)), (tt, tt))
+spares (Op.Vector _ _ _ place) reads _ = ((tt, (reads_xm w128 place reads.1, tt)), (tt, tt))
+spares (Op.ShiftLanes _ _ _ _ _) _ _ = ((tt, tt), (tt, tt))
+spares (Op.Pshufd _ _ _) _ _ = ((tt, tt), (tt, tt))
+spares (Op.Signs _ _ _) _ writes = ((tt, tt), (writes.0, tt))
+spares (Op.Long it) reads writes = long_spares it reads writes
+
+both_parts : (first second : List Loc)
+    → Each IsOther (first ++ second)
+    → Each IsOther first × Each IsOther second
+both_parts [] _ all = (tt, all)
+both_parts (_ ∷ rest) second (other, more) =
+    let (front, back) = both_parts rest second more in ((other, front), back)
+
+pub spares_rsp : (it : Op) → Each IsOther (op_reads it ++ op_writes it) → Spares it
+spares_rsp it all =
+    let (reads, writes) = both_parts (op_reads it) (op_writes it) all in spares it reads writes

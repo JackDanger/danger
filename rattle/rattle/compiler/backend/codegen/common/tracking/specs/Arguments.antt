@@ -1,0 +1,106 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call's words in order, and the places that they take.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.mir.types use ty-IntTy as IntTy, ty-Ty as Ty
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use Place, in_register, in_xmm
+from Rattle.o3_tracking.specs.Activation use Activation
+from Rattle.o3_tracking.specs.Words use Has, IsAboveCallee, place_for_slot, room_at
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Taken, after_argument, by_address, bytes_from, in_float, in_many_words, in_two_words,
+    in_word, next_slot, not_passed, passing_by_size, result_register, returning_by_size, take_next,
+    type_of, word_bytes
+from Rattle.x64_refinement.specs.Instructions use R10, R11, Rax, Rdx, Xmm0
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Value use Value
+from native.List use take
+from std.Bool use Bool, cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- `direct_passing`, `direct_returning` and `word_passing`, from what the layouts say of a type.
+abbrev pub direct_for : Kind → (size : ℕ) → Passing
+direct_for (Kind.Scalar (Ty.Float _)) _ = in_float
+direct_for (Kind.Scalar (Ty.MaybeNan _)) _ = in_float
+direct_for _ size = passing_by_size size
+
+abbrev pub direct_result_for : Kind → (size : ℕ) → Passing
+direct_result_for (Kind.Scalar (Ty.Float _)) _ = in_float
+direct_result_for (Kind.Scalar (Ty.MaybeNan _)) _ = in_float
+direct_result_for _ size = returning_by_size size
+
+abbrev pub indirect_for : Kind → Passing
+indirect_for (Kind.Scalar (Ty.Int IntTy.U128)) = by_address
+indirect_for (Kind.Scalar (Ty.Int IntTy.I128)) = by_address
+indirect_for (Kind.Scalar _) = in_word
+indirect_for _ = by_address
+
+abbrev pub next_place : Passing → Taken → Place
+next_place passing taken = place_for_slot (next_slot passing taken)
+
+abbrev pub places_for : Passing → Taken → List Place
+places_for not_passed _ = []
+places_for in_two_words taken =
+    [ next_place in_word taken, next_place in_word (take_next in_word taken) ]
+places_for passing taken = [ next_place passing taken ]
+
+abbrev pub places_of : List Passing → Taken → List Place
+places_of [] _ = []
+places_of (first ∷ rest) taken =
+    places_for first taken ++ places_of rest (after_argument first taken)
+
+-- These come after the arguments.
+abbrev pub last_places : (has_result_place has_pointer : Bool) → List Place
+last_places has_result_place has_pointer =
+    cond has_result_place [ in_register R11 ] [] ++ cond has_pointer [ in_register R10 ] []
+
+abbrev pub result_places : Passing → List Place
+result_places in_word = [ in_register Rax ]
+result_places in_two_words = [ in_register Rax, in_register Rdx ]
+result_places (in_many_words count) =
+    take count (map (λ index. in_register (result_register index)) [ 0, 1, 2, 3, 4, 5, 6 ])
+result_places in_float = [ in_xmm Xmm0 ]
+result_places _ = []
+
+mod _ (this : Activation) (now : MirState) (bytes : Bytes) where
+  -- The words are all that a value of registers takes.
+  abbrev pub IsInWords : Passing → Value → List ℕ → Type 0
+  IsInWords in_word value [ word ] = Has this now bytes value (word_bytes word)
+  IsInWords in_float value [ word ] = Has this now bytes value (word_bytes word)
+  IsInWords in_two_words value [ low, high ] =
+      Has this now bytes value (word_bytes (low + 2 ^ 64 * high))
+  IsInWords (in_many_words _) value [ word ] = Has this now bytes value (word_bytes word)
+  IsInWords _ _ _ = ⊥
+
+  -- `Lies` says where a value that goes by address may be.
+  mod _ (Lies : Range → Type 0) where
+    abbrev pub IsPassedAt : Passing → Value → List ℕ → Type 0
+    IsPassedAt not_passed _ words = words ≡ []
+    IsPassedAt by_address value [ address ] =
+        Lies (room_at this now bytes (type_of value) address)
+        × Has this now bytes value (bytes_from address bytes)
+    IsPassedAt passing value words = IsInWords passing value words
+
+    abbrev pub ArePassedAt : List Passing → List Value → List ℕ → Type 0
+    ArePassedAt [] _ words = words ≡ []
+    ArePassedAt (passing ∷ others) (value ∷ rest) words =
+        (own : List ℕ) × (later : List ℕ) × (words ≡ own ++ later)
+        × IsPassedAt passing value own
+        × ArePassedAt others rest later
+    ArePassedAt _ _ _ = ⊥
+
+  abbrev pub IsPassedIn : Passing → Value → List ℕ → Type 0
+  IsPassedIn = IsPassedAt (IsAboveCallee this now bytes)
+
+  abbrev pub ArePassedIn : List Passing → List Value → List ℕ → Type 0
+  ArePassedIn = ArePassedAt (IsAboveCallee this now bytes)
+
+-- The words for `last_places`.
+abbrev pub last_words : (has_result_place has_pointer : Bool) (address pointer : ℕ) → List ℕ
+last_words has_result_place has_pointer address pointer =
+    cond has_result_place [ address ] [] ++ cond has_pointer [ pointer ] []

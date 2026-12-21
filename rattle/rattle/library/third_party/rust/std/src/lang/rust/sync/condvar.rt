@@ -1,0 +1,180 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+use core::marker::Unconditional;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::time::Duration;
+use crate::fmt::{self, Debug, Formatter};
+use crate::sync::futex;
+use crate::time::Instant;
+use super::{LockResult, MutexGuard};
+#[cfg(panic = "unwind")]
+use super::PoisonError;
+
+#[derive(Default, Drop)]
+pub struct Condvar {
+    /// How many notices there have been, wrapping around. A waiter reads this before it unlocks, so it misses none.
+    notices: AtomicU32,
+
+    /// A wait doesn't say what ended it, so this tells a waiter whose time is up whether it was notified. The low
+    /// half counts the notices that no waiter has taken. The high half is the round, and a waiter whose round has
+    /// ended counts as notified.
+    untaken: AtomicU64,
+}
+
+const ROUND: u64 = 1 << 32;
+
+fn next_round(untaken: u64) -> u64 {
+    (untaken | (ROUND - 1)).wrapping_add(1)
+}
+
+impl Condvar {
+    pub const fn new() -> Condvar {
+        Condvar { notices: AtomicU32::new(0), untaken: AtomicU64::new(0) }
+    }
+
+    /// Returns a new waiter's round. Notices that are left are for earlier waiters, so it ends theirs.
+    #[partial]
+    fn enter(&self) -> u64 {
+        let old = self.untaken.fetch_update(Ordering::AcqRel, Ordering::Acquire, |untaken| {
+            if untaken % ROUND == 0 { None } else { Some(next_round(untaken)) }
+        });
+        match old {
+            Ok(old) => next_round(old),
+            Err(round) => round,
+        }
+    }
+
+    /// Takes a notice if its round has one, and returns whether the waiter counts as notified.
+    #[partial]
+    fn leave(&self, round: u64) -> bool {
+        let old = self.untaken.fetch_update(Ordering::AcqRel, Ordering::Acquire, |untaken| {
+            if round < untaken && untaken - round < ROUND { Some(untaken - 1) } else { None }
+        });
+        old != Err(round)
+    }
+
+    /// Unlocks the mutex until the next notice. It may return sooner, so call it in a loop.
+    #[cfg(panic = "abort")]
+    #[partial]
+    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
+        let seen = self.notices.load(Ordering::Acquire);
+        let round = self.enter();
+        let mutex = MutexGuard::release(guard);
+        futex::wait(&self.notices, seen);
+        self.leave(round);
+        Ok(mutex.relock())
+    }
+
+    /// Unlocks the mutex until the next notice. It may return sooner, so call it in a loop. It gives
+    /// `Err` if the mutex is poisoned when it locks it again, as Rust's does.
+    #[cfg(panic = "unwind")]
+    #[partial]
+    pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> LockResult<MutexGuard<'a, T>> {
+        let seen = self.notices.load(Ordering::Acquire);
+        let round = self.enter();
+        let mutex = MutexGuard::release(guard);
+        futex::wait(&self.notices, seen);
+        self.leave(round);
+        mutex.relock_checked()
+    }
+
+    #[partial]
+    pub fn wait_while<'a, T, F>(&self, mut guard: MutexGuard<'a, T>, mut condition: F) -> LockResult<MutexGuard<'a, T>>
+    where
+        F: FnMut(&mut T) -> bool + Unconditional + Drop,
+    {
+        while condition(&mut *guard) {
+            guard = self.wait(guard)?;
+        }
+        Ok(guard)
+    }
+
+    #[cfg(panic = "abort")]
+    #[partial]
+    #[unconfined]
+    pub fn wait_timeout<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        timeout: Duration,
+    ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
+        let seen = self.notices.load(Ordering::Acquire);
+        let round = self.enter();
+        let mutex = MutexGuard::release(guard);
+        let start = Instant::now();
+        let has_notice = futex::wait_timeout(&self.notices, seen, timeout);
+        let timed_out = !self.leave(round) && (!has_notice || start.elapsed() >= timeout);
+        Ok((mutex.relock(), WaitTimeoutResult(timed_out)))
+    }
+
+    #[cfg(panic = "unwind")]
+    #[partial]
+    #[unconfined]
+    pub fn wait_timeout<'a, T>(
+        &self,
+        guard: MutexGuard<'a, T>,
+        timeout: Duration,
+    ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)> {
+        let seen = self.notices.load(Ordering::Acquire);
+        let round = self.enter();
+        let mutex = MutexGuard::release(guard);
+        let start = Instant::now();
+        let has_notice = futex::wait_timeout(&self.notices, seen, timeout);
+        let timed_out = !self.leave(round) && (!has_notice || start.elapsed() >= timeout);
+        let result = WaitTimeoutResult(timed_out);
+        match mutex.relock_checked() {
+            Ok(guard) => Ok((guard, result)),
+            Err(error) => Err(PoisonError::new((error.into_inner(), result))),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn wait_timeout_while<'a, T, F>(
+        &self,
+        mut guard: MutexGuard<'a, T>,
+        timeout: Duration,
+        mut condition: F,
+    ) -> LockResult<(MutexGuard<'a, T>, WaitTimeoutResult)>
+    where
+        F: FnMut(&mut T) -> bool + Unconditional + Drop,
+    {
+        let start = Instant::now();
+        while condition(&mut *guard) {
+            let Some(left) = timeout.checked_sub(start.elapsed()) else {
+                return Ok((guard, WaitTimeoutResult(true)));
+            };
+            guard = self.wait_timeout(guard, left)?.0;
+        }
+        Ok((guard, WaitTimeoutResult(false)))
+    }
+
+    pub fn notify_one(&self) {
+        self.untaken.fetch_add(1, Ordering::AcqRel);
+        self.notices.fetch_add(1, Ordering::AcqRel);
+        futex::wake_one(&self.notices);
+    }
+
+    pub fn notify_all(&self) {
+        self.untaken.fetch_add(ROUND, Ordering::AcqRel);
+        self.notices.fetch_add(1, Ordering::AcqRel);
+        futex::wake_all(&self.notices);
+    }
+}
+
+impl Debug for Condvar {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("Condvar { .. }")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitTimeoutResult(bool);
+
+impl WaitTimeoutResult {
+    /// Where waits and notices overlap it errs toward `false`, even after the whole time.
+    pub fn timed_out(&self) -> bool {
+        self.0
+    }
+}

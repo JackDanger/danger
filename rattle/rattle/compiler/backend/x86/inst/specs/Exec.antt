@@ -1,0 +1,84 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an instruction does to a state. There is none where it faults or leaves user space.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg
+pub from Rattle.x64.specs.Meaning use
+    alu, alu_writes, bit_writes, exec_op, imul, lane_of, mulx, one_bit, shift, three, unary, wide,
+    wide_high
+unfoldable pub from Rattle.x64.specs.Meaning use longer, meaning
+pub from Rattle.x64.specs.Places use
+    Dst, Micro, Result, Src, distance, fetched, imm_val, imm_width, narrow, put, rax, rcx, rdi, rdx,
+    rm, rsi, stored, to_rm, xm, xm_of, ym
+from Rattle.x64.specs.State use Core, State, address, rsp
+from Rattle.x64.specs.Values use alu_flags, alu_val, holds
+from Rattle.x64.types use AluOp, Coding, Inst, Mem-Type as Mem, SyncOp
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Instructions use gpr, mem, move, perform, reading2, reading3, to_gpr, to_mem
+from RattleLemmas.Processor use at, load, set_gpr, set_high, store
+from RattleLemmas.Widths use Width, bytes
+from RattleLemmas.Words use displace, low_part
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+-- An access of w bits to a word that other threads see.
+abbrev pub synced : SyncOp → Width → Mem → Reg → Micro
+synced SyncOp.Load w m r = move (mem m (bytes w)) (to_gpr r.n) λ old. old
+synced SyncOp.Swap w m r =
+    reading2 (mem m (bytes w)) (gpr r.n) [ to_gpr r.n, to_mem m (bytes w) ]
+      λ old b f. some ([ put w b old, low_part w b ], f)
+synced SyncOp.Add w m r =
+    reading2 (mem m (bytes w)) (gpr r.n) [ to_gpr r.n, to_mem m (bytes w) ] λ old b f.
+      some ([ put w b old, alu_val AluOp.Add 0 w old (low_part w b) ],
+        alu_flags AluOp.Add 0 w old (low_part w b))
+synced SyncOp.CompareSwap w m r =
+    reading3 (gpr rax) (mem m (bytes w)) (gpr r.n) [ to_gpr rax, to_mem m (bytes w) ] λ a old b f.
+      let same = eqb (low_part w a) old in
+      some ([ cond same a (put w a old), cond same (low_part w b) old ],
+        alu_flags AluOp.Cmp 0 w (low_part w a) old)
+
+abbrev pub push : Core → ℕ → Option Core
+push c v = let top = (c.gpr rsp + (2 ^ 64 - 8)) % 2 ^ 64 in store (set_gpr c rsp top) 8 top v
+
+abbrev pub pop : Core → Option (ℕ × Core)
+pop c = load c 8 (c.gpr rsp) >>= λ v. some (v, set_gpr c rsp ((c.gpr rsp + 8) % 2 ^ 64))
+
+abbrev pub goto : ℕ → Core → Option State
+goto a c = only_if (ltb a (2 ^ 47)) (at a c)
+
+-- `next` is the address after the instruction. Only VEX reaches the bits above 128.
+unfoldable pub exec : Inst → (next : ℕ) → Core → Option State
+exec (Inst.Op Coding.Plain op) next c = exec_op op c >>= λ d. some (at next (set_high d c.high))
+exec (Inst.Op _ op) next c = exec_op op c >>= λ d. some (at next d)
+exec (Inst.Jmp r) next c = goto (displace next (distance r)) c
+exec (Inst.Jcc k r) next c =
+    holds k c.flags >>= λ taken. cond taken (goto (displace next (distance r)) c) (some (at next c))
+exec (Inst.JmpTo r) next c = goto (c.gpr r.n) c
+exec (Inst.Call z) next c = push c next >>= goto (displace next z)
+exec (Inst.CallTo r) next c = push c next >>= goto (c.gpr r.n)
+exec Inst.Ret next c = pop c >>= λ r. goto r.0 r.1
+exec (Inst.LeaRip r z) next c = some (at next (set_gpr c r.n (displace next z)))
+exec Inst.Ud2 next c = none
+exec Inst.Vzeroupper next c = some (at next (set_high c λ x. cond (ltb x 16) 0 (c.high x)))
+exec Inst.Pause next c = some (at next c)
+exec (Inst.Sync o w m r) next c = only_if (eqb (address c.gpr m % bytes (width w)) 0) c >>= λ e.
+    perform (synced o (width w) m r) e >>= λ d. some (at next d)
+exec (Inst.Push r) next c = push c (c.gpr r.n) >>= λ d. some (at next d)
+exec (Inst.Pop r) next c = pop c >>= λ p. some (at next (set_gpr p.1 r.n p.0))
+
+abbrev pub is_sync : Inst → Bool
+is_sync (Inst.Sync o w m r) = true
+is_sync _ = false
+
+-- the address of the shared word, and its bytes
+abbrev pub named : Core → Inst → ℕ
+named c (Inst.Sync o w m r) = address c.gpr m
+named c _ = 0
+
+abbrev pub spanned : Inst → ℕ
+spanned (Inst.Sync o w m r) = bytes (width w)
+spanned _ = 0

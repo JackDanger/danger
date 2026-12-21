@@ -1,0 +1,231 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Iterators that finish editing a vector when they are dropped.
+
+use super::Vec;
+use super::gap::Gap;
+use core::iter::FusedIterator;
+use core::marker::Model;
+use core::ops::RangeBounds;
+
+impl<T: Drop> Vec<T> {
+    /// Gives the elements in the range, and puts the new ones in their place. It panics unless the range fits.
+    #[inline]
+    pub fn splice<R, I>(&mut self, range: R, replacement: I) -> Splicing<'_, T, I::IntoIter>
+    where
+        R: RangeBounds<usize> + Drop,
+        I: IntoIterator<Item = T>,
+        ensures cuts {
+            specs.bound.Picks (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) (length self.old)
+                λ start end.
+                    (result.left ≡ specs.slice.between self.old start end)
+                    × (result.front ≡ take start self.old)
+                    × (result.tail ≡ drop end self.old)
+        }
+        ensures adds { I-IntoIterator.into_iter_gives replacement result.replacement }
+        ensures returns { result.vector.new ≡ self.new }
+        panics_only_if {
+            specs.bound.Misses (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) (length self.old) (λ _ _. ⊤)
+            ⊎ R-RangeBounds.start_bound-allows this-call (record { now = range }) panic
+            ⊎ R-RangeBounds.end_bound-allows this-call (record { now = range }) panic
+            ⊎ R-Drop.drop-allows this-call range panic
+            ⊎ I-IntoIterator.into_iter-allows this-call replacement panic
+        }
+    {
+        Splicing { gap: self.open(range), source: self, replacement: replacement.into_iter() }
+    }
+
+    /// Removes and gives the chosen elements of the range. Those that it hasn't reached stay.
+    #[inline]
+    pub fn extract_if<F, R>(&mut self, range: R, is_chosen: F) -> ExtractIf<'_, T, F>
+    where
+        F: FnMut(&mut T) -> bool,
+        R: RangeBounds<usize> + Drop,
+        ensures cuts {
+            specs.bound.Picks (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) (length self.old)
+                λ start end.
+                    (result.range.kept ≡ take start self.old)
+                    × (result.range.rest ≡ specs.slice.between self.old start end)
+                    × (result.tail ≡ drop end self.old)
+        }
+        ensures test { result.range.test ≡ is_chosen }
+        ensures returns { result.vector.new ≡ self.new }
+        panics_only_if {
+            specs.bound.Misses (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) (length self.old) (λ _ _. ⊤)
+            ⊎ R-RangeBounds.start_bound-allows this-call (record { now = range }) panic
+            ⊎ R-RangeBounds.end_bound-allows this-call (record { now = range }) panic
+            ⊎ R-Drop.drop-allows this-call range panic
+        }
+    {
+        ExtractIf { gap: self.open(range), source: self, is_chosen }
+    }
+}
+
+pub type Splice<'a, I: Iterator> = Splicing<'a, I::Item, I>;
+
+/// The vector gets its new elements when this is dropped.
+pub struct Splicing<'a, T, I> {
+    source: &'a mut Vec<T>,
+    gap: Gap<T>,
+    replacement: I,
+}
+
+impl<'a, T, I> Model for Splicing<'a, T, I> {
+    ghost Value = { specs.vec.Spliced T I };
+    ghost Splicing = {
+        λ source gap replacement.
+          record { left = gap.middle; front = gap.front; tail = gap.tail; replacement = replacement; vector = source }
+    };
+}
+
+impl<'a, T: Drop, I: Iterator<Item = T> + Drop> Drop for Splicing<'a, T, I> {
+    ghost dropped = {
+        λ it.
+          (longer : List T)
+          × specs.lists.Extends I-Iterator.next_gives (λ item. item) it.replacement it.front longer
+          × (it.vector.new ≡ longer ++ it.tail)
+    };
+
+    #[inline]
+    #[partial]
+    #[never_panics]
+    fn drop(&mut self)
+        total_if {
+            specs.ending.RunsOut I-Iterator.remaining (I-Iterator.next-total_if this-call) self.replacement
+            × ((x : _) → I-Iterator.size_hint-total_if this-call x)
+            × ((x : _) → I-Drop.drop-total_if this-call x)
+            × ((x : _) → T-Drop.drop-total_if this-call x)
+        }
+    {
+        self.gap.drop_middle();
+        fill(&mut self.gap, &mut self.replacement);
+        *self.source = self.gap.take_closed();
+    }
+}
+
+/// If the iterator doesn't say how long it is, each move of the tail makes twice the room of the last.
+#[inline]
+#[partial]
+#[never_panics]
+fn fill<T, I: Iterator<Item = T>>(gap: &mut Gap<T>, items: &mut I)
+    requires { gap.old.middle ≡ [] }
+    ensures adds { specs.lists.Extends I-Iterator.next_gives (λ item. item) items.old gap.old.front gap.new.front }
+    ensures keeps { (gap.new.middle ≡ []) × (gap.new.tail ≡ gap.old.tail) }
+    total_if {
+        specs.ending.RunsOut I-Iterator.remaining (I-Iterator.next-total_if this-call) items.old
+        × ((x : _) → I-Iterator.size_hint-total_if this-call x)
+    }
+{
+    let mut least: usize = 1;
+    while let Some(element) = items.next() {
+        if gap.is_tight() {
+            gap.widen(least.max(I::size_hint(items).0.saturating_add(1)));
+            least = least.saturating_add(least);
+        }
+        gap.push(element);
+    }
+}
+
+impl<'a, T, I> Iterator for Splicing<'a, T, I> {
+    type Item = T;
+
+    ghost next_gives = { specs.vec.Splices specs.iter.YieldsFirst };
+    ghost remaining = { specs.vec.spliced_from_first };
+
+    #[inline]
+    fn next(&mut self) -> Option<T> {
+        if self.gap.is_empty() { None } else { Some(self.gap.take_first()) }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.gap.len(), Some(self.gap.len()))
+    }
+}
+
+impl<'a, T, I> FusedIterator for Splicing<'a, T, I> {}
+
+impl<'a, T, I> DoubleEndedIterator for Splicing<'a, T, I> {
+    ghost next_back_gives = { specs.vec.Splices specs.iter.YieldsLast };
+    ghost remaining_back = { specs.vec.spliced_from_last };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<T> {
+        if self.gap.is_empty() { None } else { Some(self.gap.take_last()) }
+    }
+}
+
+impl<'a, T, I> ExactSizeIterator for Splicing<'a, T, I> {
+    ghost len_gives = { λ it len. len ≡ length it.left };
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.gap.len()
+    }
+}
+
+/// The vector gets back what wasn't chosen when this is dropped.
+pub struct ExtractIf<'a, T, F> {
+    source: &'a mut Vec<T>,
+    gap: Gap<T>,
+    is_chosen: F,
+}
+
+impl<'a, T, F> Model for ExtractIf<'a, T, F> {
+    ghost Value = { specs.extracting.Extracting T F };
+    ghost ExtractIf = {
+        λ source gap is_chosen. record {
+          range = record { kept = gap.front; rest = gap.middle; test = is_chosen };
+          tail = gap.tail;
+          vector = source;
+        }
+    };
+}
+
+impl<'a, level l, T: Drop<l>, F: Drop<l>> Drop<l> for ExtractIf<'a, T, F> logic l {
+    ghost dropped = { λ it. Lift {0, l} (it.vector.new ≡ it.range.kept ++ it.range.rest ++ it.tail) };
+
+    #[inline]
+    fn drop(&mut self) {
+        *self.source = self.gap.take_closed();
+    }
+}
+
+impl<'a, T, F: FnMut(&mut T) -> bool + Unconditional> Iterator for ExtractIf<'a, T, F> {
+    type Item = T;
+
+    ghost next_gives = { specs.extracting.Extracts F-FnMut.post };
+
+    #[inline]
+    #[partial]
+    #[never_panics]
+    fn next(&mut self) -> Option<T> {
+        extract_first(&mut self.gap, &mut self.is_chosen)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.gap.len()))
+    }
+}
+
+#[inline]
+#[partial]
+#[never_panics]
+fn extract_first<T, F>(gap: &mut Gap<T>, is_chosen: &mut F) -> Option<T>
+where
+    F: FnMut(&mut T) -> bool + Unconditional,
+    ensures chooses {
+        specs.extracting.ChoosesIn F-FnMut.post is_chosen.old gap.old.front gap.old.middle result
+          (record { kept = gap.new.front; rest = gap.new.middle; test = is_chosen.new })
+    }
+    ensures keeps { gap.new.tail ≡ gap.old.tail }
+{
+    while !gap.is_empty() {
+        if (*is_chosen)(gap.first_mut()) {
+            return Some(gap.take_first());
+        }
+        gap.keep_first();
+    }
+    None
+}

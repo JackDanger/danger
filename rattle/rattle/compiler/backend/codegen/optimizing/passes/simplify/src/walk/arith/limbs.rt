@@ -1,0 +1,579 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sums and differences of limbs, as lines that take a carry and give one.
+
+mod rests;
+
+ghost { from Rattle.machine.types use Size };
+ghost { from Rattle.mid.types use BinOp, Operand };
+ghost {
+  from Rattle.simplify.specs.Rules.Limbing use
+    Alike, Flagged, LimbFlags, LimbRule, LimbTested, Made, Parts, Step as Step_, StepCarry, StepOf,
+    SumCarry
+};
+ghost { from Rattle.simplify.specs.Walk.Conditions use LiveTest };
+ghost { from Rattle.simplify.specs.Walk.Conditions.FlagArms use IsBit };
+ghost {
+  from Rattle.simplify.specs.Walk.Told use
+    Aimed, Both as Both_, Live, Valued, WalkOk, out_of, values_of, word_of
+};
+ghost { from Rattle.walk_rules.specs.Lemmas.Arith use P };
+ghost { from Rattle.walk_rules.specs.Lemmas.Arms.Kit use On };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use crate::values::known;
+use crate::walk::arith;
+use crate::walk::state::{Dest, Stage, Walk, in_reg};
+use crate::walk::tables::value_table::{Expr, Key, Limbs};
+use crate::walk::tables::values::{def, resolved};
+use crate::walk::words::exact::checked;
+use crate::walk::words::pairs::steps;
+use machine::{Size, Width};
+use mid::{BinOp, Cond, Inst, Operand, Reg, Test, ThreeOp};
+use mid_func::operand::same;
+
+/// Two operands, of a test or of an operation.
+#[derive(Clone, Copy)]
+struct Two {
+    x: Operand,
+    y: Operand,
+}
+
+/// Whether the word is known to be 0 or 1.
+fn is_bit(w: &Walk, x: Operand) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) x }
+    ensures { T result → IsBit (values_of w.now) x }
+{
+    w.t.values.known_of(x).hi <= 1
+}
+
+fn made_by(w: &Walk, op: BinOp, a: Operand) -> Option<Two>
+    requires { WalkOk w.now × Live (out_of w.now) a }
+    ensures { Made (out_of w.now) (values_of w.now) op a result }
+{
+    match def(w.out, &w.t.values, a) {
+        Inst::Bin {
+            op: own,
+            s: Size::S64,
+            lhs,
+            rhs,
+            ..
+        } if own == op => Some(Two { x: lhs, y: rhs }),
+        _ => None,
+    }
+}
+
+/// The operands of the test `x < y` that set the flag.
+fn below(w: &Walk, a: Operand) -> Option<Two>
+    requires { WalkOk w.now × Live (out_of w.now) a }
+    ensures { Flagged (out_of w.now) (values_of w.now) a result }
+{
+    match def(w.out, &w.t.values, a) {
+        Inst::Set {
+            test: Test::Int {
+                cond: Cond::Ult,
+                w: Width::W64,
+                lhs,
+                rhs,
+            },
+            ..
+        } => Some(Two { x: lhs, y: rhs }),
+        _ => None,
+    }
+}
+
+/// The step whose word this is.
+fn step_of(w: &Walk, less: bool, low: Operand) -> Option<Limbs>
+    requires { WalkOk w.now × Live (out_of w.now) low }
+    ensures { StepOf (out_of w.now) (values_of w.now) less low result }
+{
+    match def(w.out, &w.t.values, low) {
+        Inst::Three {
+            op: ThreeOp::Sum { less: made },
+            a,
+            b,
+            c,
+            ..
+        } if made == less => Some(Limbs { less, a, b, c }),
+        _ => None,
+    }
+}
+
+fn is_carry(w: &Walk, a: Operand) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) a }
+{
+    match def(w.out, &w.t.values, a) {
+        Inst::Three {
+            op: ThreeOp::Carry { .. },
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+/// Whether a test or a step made the bit, as two rules ask of a bit beside a number.
+fn is_flag(w: &Walk, a: Operand) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) a }
+{
+    below(w, a).is_some() || is_carry(w, a)
+}
+
+fn was_tested(w: &Walk, lhs: Operand, rhs: Operand) -> bool
+    requires { WalkOk w.now }
+{
+    let test = Test::Int {
+        cond: Cond::Ult,
+        w: Width::W64,
+        lhs,
+        rhs,
+    };
+    let key = Key::Pure {
+        expr: Expr::Set { test },
+    };
+    w.t.table.find(&w.analyses.dom, &key, w.block).is_some()
+}
+
+/// Whether the sum may wrap, and a line above asked if it did.
+fn was_watched(w: &Walk, sum: Operand, of: Two) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) of.x × Live (out_of w.now) of.y }
+{
+    let (x, y) = (w.t.values.known_of(of.x), w.t.values.known_of(of.y));
+    x.hi > !y.hi && (was_tested(w, sum, of.x) || was_tested(w, sum, of.y))
+}
+
+/// Whether a line above took the carry of the two words and the bit.
+fn was_stepped(w: &Walk, of: Two, bit: Operand) -> bool
+    requires { WalkOk w.now }
+{
+    let (Operand::Reg { reg: a }, Operand::Reg { reg: b }, Operand::Reg { reg: c }) = (
+        of.x, of.y, bit,
+    ) else {
+        return false;
+    };
+    let (less, carry) = (false, true);
+    let of = Limbs { less, a, b, c };
+    let expr = Expr::Limb { of, carry };
+    let key = Key::Pure { expr };
+    w.t.table.find(&w.analyses.dom, &key, w.block).is_some()
+}
+
+/// The carry and the word of `a + b + c`, or of `a - b - c`. The carry comes first, so that the
+/// word goes last to `dest`.
+fn both(w: &mut Walk, dest: Dest, less: bool, a: Reg, b: Operand, c: Reg) -> Operand
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) (Operand.Reg a)
+        × Live (out_of w.old) b
+        × Live (out_of w.old) (Operand.Reg c)
+    }
+    ensures { Step_ w.old w.new dest less a b c result }
+{
+    let held = in_reg(w, Dest::Fresh, b);
+    let of = Limbs {
+        less,
+        a,
+        b: held,
+        c,
+    };
+    w.value(
+        Dest::Fresh,
+        Expr::Limb { of, carry: true },
+        known::range(0, 1),
+    );
+    w.value(dest, Expr::Limb { of, carry: false }, known::ANY)
+}
+
+/// The carry of `a + b + c`, with the word of the step beside it.
+pub fn carry_after(w: &mut Walk, dest: Dest, a: Reg, b: Reg, c: Reg) -> Operand
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) (Operand.Reg a)
+        × Live (out_of w.old) (Operand.Reg b)
+        × Live (out_of w.old) (Operand.Reg c)
+    }
+    ensures { SumCarry w.old w.new dest a b c result }
+{
+    let less = false;
+    both(w, Dest::Fresh, less, a, Operand::Reg { reg: b }, c);
+    let of = Limbs { less, a, b, c };
+    w.value(dest, Expr::Limb { of, carry: true }, known::range(0, 1))
+}
+
+/// `(a + b) + c`, where a line above took the carry of `a + b`.
+fn summed(w: &mut Walk, dest: Dest, sum: Operand, c: Operand) -> Option<Operand>
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) sum × Live (out_of w.old) c
+    }
+    ensures { LimbRule w.old w.new dest Size.S64 BinOp.Add sum c result }
+{
+    let of = made_by(w, BinOp::Add, sum)?;
+    if !is_bit(w, c) {
+        return None;
+    }
+    if !was_watched(w, sum, of) && !is_carry(w, c) && !was_stepped(w, of, c) {
+        return None;
+    }
+    let Operand::Reg { reg: a } = of.x else {
+        return None;
+    };
+    let Operand::Reg { reg: flag } = c else {
+        return None;
+    };
+    Some(both(w, dest, false, a, of.y, flag))
+}
+
+/// The line that gives the carry of `a - b - c`, with `b` in a register.
+fn step_carry(w: &mut Walk, dest: Dest, a: Reg, b: Operand, c: Reg) -> Operand
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) (Operand.Reg a)
+        × Live (out_of w.old) b
+        × Live (out_of w.old) (Operand.Reg c)
+    }
+    ensures { StepCarry w.old w.new dest a b c result }
+{
+    let held = in_reg(w, Dest::Fresh, b);
+    let of = Limbs {
+        less: true,
+        a,
+        b: held,
+        c,
+    };
+    w.value(dest, Expr::Limb { of, carry: true }, known::range(0, 1))
+}
+
+/// The parts of a sum of a word and a bit, the bit last.
+fn parts(w: &Walk, sum: Operand) -> Option<Two>
+    requires { WalkOk w.now × Live (out_of w.now) sum }
+    ensures { Parts (out_of w.now) (values_of w.now) sum result }
+{
+    let of = made_by(w, BinOp::Add, sum)?;
+    if is_bit(w, of.y) {
+        return Some(of);
+    }
+    if is_bit(w, of.x) {
+        return Some(Two { x: of.y, y: of.x });
+    }
+    None
+}
+
+/// `a - (b + c)`, where a test or a step made `c` and `b` is a number, where `c` is a carry, or
+/// where a line above asked if the sum wrapped.
+fn taken(w: &mut Walk, dest: Dest, a: Operand, sum: Operand) -> Option<Operand>
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × Live (out_of w.old) sum
+    }
+    ensures { LimbRule w.old w.new dest Size.S64 BinOp.Sub a sum result }
+{
+    let of = parts(w, sum)?;
+    let is_number = w.t.values.known_of(of.x).is_exact() && is_flag(w, of.y);
+    if !is_number && !is_carry(w, of.y) && !was_watched(w, sum, of) {
+        return None;
+    }
+    let Operand::Reg { reg: x } = a else {
+        return None;
+    };
+    let Operand::Reg { reg: flag } = of.y else {
+        return None;
+    };
+    Some(both(w, dest, true, x, of.x, flag))
+}
+
+/// `(a - b) - c`, where `c` is the carry of a step.
+fn taken_twice(w: &mut Walk, dest: Dest, d: Operand, c: Operand) -> Option<Operand>
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) d × Live (out_of w.old) c
+    }
+    ensures { LimbRule w.old w.new dest Size.S64 BinOp.Sub d c result }
+{
+    let of = made_by(w, BinOp::Sub, d)?;
+    if !is_bit(w, c) || !is_carry(w, c) {
+        return None;
+    }
+    let Operand::Reg { reg: x } = of.x else {
+        return None;
+    };
+    let Operand::Reg { reg: flag } = c else {
+        return None;
+    };
+    Some(both(w, dest, true, x, of.y, flag))
+}
+
+/// Whether the two are one word. A number held in a register and the number are.
+fn alike(w: &Walk, a: Operand, b: Operand) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) a × Live (out_of w.now) b }
+    ensures { T result → Alike (values_of w.now) a b }
+{
+    same(
+        resolved(w.out, &w.t.values, a),
+        resolved(w.out, &w.t.values, b),
+    )
+}
+
+/// Whether the word is one of the two.
+fn either(w: &Walk, r: Operand, a: Operand, b: Operand) -> bool
+    requires {
+        WalkOk w.now × Live (out_of w.now) r × Live (out_of w.now) a × Live (out_of w.now) b
+    }
+    ensures { T result → Alike (values_of w.now) r a ⊎ Alike (values_of w.now) r b }
+{
+    if alike(w, r, a) {
+        return true;
+    }
+    alike(w, r, b)
+}
+
+/// `first + second`, the carries of the two sums of a step.
+fn carried(w: &mut Walk, dest: Dest, op: BinOp, first: Operand, second: Operand) -> Option<Operand>
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) first
+        × Live (out_of w.old) second
+    }
+    ensures { LimbFlags w.old w.new dest op first second result }
+{
+    let test = below(w, second)?;
+    let of = step_of(w, false, test.x)?;
+    let inner = below(w, first)?;
+    let sum = made_by(w, BinOp::Add, inner.x)?;
+    let (a, b, c) = (
+        Operand::Reg { reg: of.a },
+        Operand::Reg { reg: of.b },
+        Operand::Reg { reg: of.c },
+    );
+    if !alike(w, sum.x, a) {
+        return None;
+    }
+    if !alike(w, sum.y, b) {
+        return None;
+    }
+    if !is_bit(w, c) {
+        return None;
+    }
+    if !either(w, inner.y, sum.x, sum.y) {
+        return None;
+    }
+    if !either(w, test.y, inner.x, c) {
+        return None;
+    }
+    Some(w.value(dest, Expr::Limb { of, carry: true }, known::range(0, 1)))
+}
+
+/// The two borrows of `a - (b + c)`, as one.
+fn borrowed_sum(
+    w: &mut Walk,
+    dest: Dest,
+    op: BinOp,
+    first: Operand,
+    second: Operand,
+) -> Option<Operand>
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) first
+        × Live (out_of w.old) second
+    }
+    ensures { LimbFlags w.old w.new dest op first second result }
+{
+    let x = below(w, first)?;
+    let y = below(w, second)?;
+    if !same(x.x, y.y) {
+        return None;
+    }
+    let of = parts(w, x.x)?;
+    if !either(w, x.y, of.x, of.y) {
+        return None;
+    }
+    let Operand::Reg { reg: a } = y.x else {
+        return None;
+    };
+    let Operand::Reg { reg: flag } = of.y else {
+        return None;
+    };
+    Some(step_carry(w, dest, a, of.x, flag))
+}
+
+/// The two borrows of `(a - b) - c`, as one.
+fn borrowed_twice(
+    w: &mut Walk,
+    dest: Dest,
+    op: BinOp,
+    first: Operand,
+    second: Operand,
+) -> Option<Operand>
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) first
+        × Live (out_of w.old) second
+    }
+    ensures { LimbFlags w.old w.new dest op first second result }
+{
+    let x = below(w, first)?;
+    let y = below(w, second)?;
+    let d = made_by(w, BinOp::Sub, y.x)?;
+    if !alike(w, d.x, x.x) {
+        return None;
+    }
+    if !alike(w, d.y, x.y) {
+        return None;
+    }
+    if !is_bit(w, y.y) {
+        return None;
+    }
+    let Operand::Reg { reg: a } = d.x else {
+        return None;
+    };
+    let Operand::Reg { reg: flag } = y.y else {
+        return None;
+    };
+    Some(step_carry(w, dest, a, d.y, flag))
+}
+
+/// The two flags of one limb, in either order.
+fn joined(w: &mut Walk, dest: Dest, op: BinOp, a: Operand, b: Operand) -> Option<Operand>
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × Live (out_of w.old) b
+    }
+    ensures { LimbFlags w.old w.new dest op a b result }
+{
+    if let Some(value) = carried(w, dest, op, a, b) {
+        return Some(value);
+    }
+    if let Some(value) = borrowed_sum(w, dest, op, a, b) {
+        return Some(value);
+    }
+    borrowed_twice(w, dest, op, a, b)
+}
+
+pub fn rule(w: &mut Walk, dest: Dest, op: BinOp, s: Size, a: Operand, b: Operand) -> Option<Operand>
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × Live (out_of w.old) b
+    }
+    ensures { LimbRule w.old w.new dest s op a b result }
+{
+    if w.stage == Stage::Early || s != Size::S64 {
+        return None;
+    }
+    match op {
+        BinOp::Add => {
+            if let Some(value) = joined(w, dest, op, a, b) {
+                return Some(value);
+            }
+            if let Some(value) = joined(w, dest, op, b, a) {
+                return Some(value);
+            }
+            if let Some(value) = summed(w, dest, a, b) {
+                return Some(value);
+            }
+            summed(w, dest, b, a)
+        }
+        BinOp::Or => {
+            if let Some(value) = joined(w, dest, op, a, b) {
+                return Some(value);
+            }
+            joined(w, dest, op, b, a)
+        }
+        BinOp::Sub => {
+            if let Some(value) = taken(w, dest, a, b) {
+                return Some(value);
+            }
+            if let Some(value) = rests::rule(w, dest, a, b) {
+                return Some(value);
+            }
+            taken_twice(w, dest, a, b)
+        }
+        _ => None,
+    }
+}
+
+fn any_rule(w: &mut Walk, dest: Dest, op: BinOp, s: Size, a: Operand, b: Operand) -> Option<Operand>
+    requires {
+        WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) a × Live (out_of w.old) b
+    }
+    ensures { LimbRule w.old w.new dest s op a b result }
+{
+    if let Some(value) = steps::of_flags(w, dest, op, s, a, b) {
+        return Some(value);
+    }
+    if let Some(value) = checked::rule(w, dest, op, s, a, b) {
+        return Some(value);
+    }
+    // Two bits join alike at either size.
+    if s == Size::S32 && steps::joins(op) && is_bit(w, a) && is_bit(w, b) {
+        return rule(w, dest, op, Size::S64, a, b);
+    }
+    rule(w, dest, op, s, a, b)
+}
+
+/// The rules for an operation with a register on the right, those of limbs first.
+pub fn with_register(
+    w: &mut Walk,
+    dest: Dest,
+    op: BinOp,
+    s: Size,
+    a: Operand,
+    b: Operand,
+) -> Operand
+    requires {
+        WalkOk w.old
+        × Aimed (out_of w.old) dest
+        × Live (out_of w.old) a
+        × Live (out_of w.old) b
+        × ((n : ℕ) → a ≡ Operand.Imm n → n < P s)
+    }
+    ensures { Valued w.old w.new dest (Both_ a b) (word_of (On s op a b)) result }
+{
+    match any_rule(w, dest, op, s, a, b) {
+        Some(value) => value,
+        None => arith::on_registers(w, dest, op, s, a, b),
+    }
+}
+
+/// `a < b + c`, where the sum cannot wrap, is the borrow of `a - b - c`.
+pub fn tested(w: &mut Walk, dest: Dest, test: Test) -> Option<Operand>
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × LiveTest (out_of w.old) test }
+    ensures { LimbTested w.old w.new dest test result }
+{
+    if w.stage == Stage::Early {
+        return None;
+    }
+    let Test::Int {
+        cond,
+        w: width,
+        lhs,
+        rhs,
+    } = test
+    else {
+        return None;
+    };
+    let Cond::Ult = cond else {
+        return None;
+    };
+    let Width::W64 = width else {
+        return None;
+    };
+    let of = parts(w, rhs)?;
+    if !is_flag(w, of.y) {
+        return None;
+    }
+    let k = w.t.values.known_of(of.x);
+    if !k.is_exact() {
+        return None;
+    }
+    if k.hi == u64::MAX {
+        return None;
+    }
+    let Operand::Reg { reg: a } = lhs else {
+        return None;
+    };
+    let Operand::Reg { reg: flag } = of.y else {
+        return None;
+    };
+    Some(step_carry(w, dest, a, of.x, flag))
+}

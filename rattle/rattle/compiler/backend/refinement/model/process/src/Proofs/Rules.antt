@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How `Proceeds` follows the structure of kernel code. With these rules `hlevel` walks through any
+-- definitions that are unfolded, so most of the kernel needs no lemma of its own.
+
+from Prim.Native.Nat use ℕ
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleX86Process.Refusals use TakesPlainReply
+from RattleX86Process.Replies use Anything, HasReply, IsExpected, IsLoose, IsQuiet, Proceeds
+from X86.Base.Prelude use compareNat
+from X86.Init use
+    Bool, List, Option, [], addNat, eqBits, eqList, eqNat, eqOption, false, none, some, true,
+    if◌then◌else◌, ◌∷◌, ◌≡◌
+from X86.Machine.Memory use eqAgent
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Sysno use eqSysno, number
+from X86User.Linux.Choose use choose
+from X86User.Linux.External.OpenFiles use start
+from X86User.Linux.Interface use
+    KernelChoice, Request, Request-Reply, SyscallReply, eqArg, interface
+from X86User.Linux.Mm.Madvise use never
+use X86User.Linux.Monad
+from X86User.Linux.Monad use M, anyBits, forM
+from X86User.Linux.State use State
+from X86User.Machine.Interface use OrError
+use X86User.Machine.KernelOps
+from X86User.Machine.KernelOps use admitIf, get, getModifyState, request
+from X86User.Machine.KernelProg use
+    KernelExit, KernelProg, KernelReq, KernelReq-Ans, attempt, bind, interpret
+
+pub nil_of_isEmpty : {A : Type 0} (items : List A) → List.isEmpty items ≡ true → items ≡ []
+nil_of_isEmpty _ is_empty = grind_qf
+
+mod _ {Good : SyscallReply → Type 0} {A : Type 0} {Then : A → Type 0} where
+  pub Proceeds-bind : {B : Type 0} {Middle : B → Type 0} {first : M B} {rest : B → M A}
+      → Proceeds Good Middle first
+      → ((value : B) → Middle value → Proceeds Good Then (rest value))
+      → Proceeds Good Then (bind first rest)
+  unfolding bind
+  Proceeds-bind (Proceeds.returns middle) next = next _ middle
+  Proceeds-bind Proceeds.exits _ = Proceeds.exits
+  Proceeds-bind (Proceeds.asks now later) next =
+      Proceeds.asks now λ answer expected. Proceeds-bind (later answer expected) next
+
+  pub Proceeds_then : {B : Type 0} {first : M B} {rest : B → M A}
+      → Proceeds Good Anything first
+      → ((value : B) → Proceeds Good Then (rest value))
+      → Proceeds Good Then (bind first rest)
+  Proceeds_then start next = Proceeds-bind start λ value _. next value
+
+  pub Proceeds-get : {rest : State → M A}
+      → ((state : State) → IsLoose state → Proceeds Good Then (rest state))
+      → Proceeds Good Then (bind get rest)
+  unfolding bind get getModifyState request
+  Proceeds-get next = Proceeds.asks tt next
+
+  pub Proceeds-if : (test : Bool) {taken skipped : M A}
+      → Proceeds Good Then taken
+      → Proceeds Good Then skipped
+      → Proceeds Good Then (if test then taken else skipped)
+  Proceeds-if true first _ = first
+  Proceeds-if false _ second = second
+
+  pub Proceeds-if_applied :
+      {B C : Type 0} (test : Bool) (taken skipped : B → C → M A) (b : B) (c : C)
+      → Proceeds Good Then (taken b c)
+      → Proceeds Good Then (skipped b c)
+      → Proceeds Good Then ((if test then taken else skipped) b c)
+  Proceeds-if_applied true _ _ _ _ first _ = first
+  Proceeds-if_applied false _ _ _ _ _ second = second
+
+  pub Proceeds-Bool : (test : Bool) (taken skipped : M A)
+      → Proceeds Good Then taken
+      → Proceeds Good Then skipped
+      → Proceeds Good Then (elim test [ true ↦ taken | false ↦ skipped ])
+  Proceeds-Bool true _ _ first _ = first
+  Proceeds-Bool false _ _ _ second = second
+
+  pub Proceeds-Option : {B : Type 0} (value : Option B) (missing : M A) (present : B → M A)
+      → Proceeds Good Then missing
+      → ((found : B) → Proceeds Good Then (present found))
+      → Proceeds Good Then (elim value [ none ↦ missing | some found ↦ present found ])
+  Proceeds-Option none _ _ first _ = first
+  Proceeds-Option (some found) _ _ _ second = second found
+
+  pub Proceeds-OrError : {B : Type 0} (value : OrError B) (failed : ℕ → M A) (passed : B → M A)
+      → ((number : ℕ) → Proceeds Good Then (failed number))
+      → ((found : B) → Proceeds Good Then (passed found))
+      → Proceeds Good Then
+          (elim value [ OrError.error number ↦ failed number | OrError.ok found ↦ passed found ])
+  Proceeds-OrError (OrError.error number) _ _ first _ = first number
+  Proceeds-OrError (OrError.ok found) _ _ _ second = second found
+
+  -- A wrapper that replaces each request has to keep its reply, and what is known of its answer.
+  pub Proceeds-interpret :
+      {serve : (asked : KernelReq interface State) → M (KernelReq-Ans asked)} {code : M A}
+      → ((asked : KernelReq interface State)
+          → HasReply Good asked
+          → Proceeds Good (IsExpected asked) (serve asked))
+      → Proceeds Good Then code
+      → Proceeds Good Then (interpret serve code)
+  unfolding interpret
+  Proceeds-interpret _ (Proceeds.returns post) = Proceeds.returns post
+  Proceeds-interpret _ Proceeds.exits = Proceeds.exits
+  Proceeds-interpret serves (Proceeds.asks now later) =
+      Proceeds-bind (serves _ now)
+        λ answer expected. Proceeds-interpret serves (later answer expected)
+
+mod _ {Good Better : SyscallReply → Type 0}
+    (implies : (reply : SyscallReply) → Better reply → Good reply) where
+  HasReply_weaken :
+      (asked : KernelReq interface State) → HasReply Better asked → HasReply Good asked
+  HasReply_weaken (KernelReq.receive (Request.syscall _ _ _) _ _) replies = λ before loose waits.
+      let (reply, after, admitted, quiet) = replies before loose waits in
+      (reply, after, admitted, (quiet.0, implies reply quiet.1, quiet.2))
+  HasReply_weaken _ replies = replies
+
+  pub Proceeds_weaken : {A : Type 0} {Then Stronger : A → Type 0} {code : M A}
+      → ((result : A) → Stronger result → Then result)
+      → Proceeds Better Stronger code
+      → Proceeds Good Then code
+  Proceeds_weaken weaker (Proceeds.returns post) = Proceeds.returns (weaker _ post)
+  Proceeds_weaken _ Proceeds.exits = Proceeds.exits
+  Proceeds_weaken weaker (Proceeds.asks {request = asked} now later) =
+      Proceeds.asks (HasReply_weaken asked now)
+        λ answer expected. Proceeds_weaken weaker (later answer expected)
+
+mod _ {Good : SyscallReply → Type 0} where
+  pub Proceeds-request : (asked : KernelReq interface State)
+      → HasReply Good asked
+      → Proceeds Good (IsExpected asked) (request asked)
+  unfolding request
+  Proceeds-request _ replies = Proceeds.asks replies λ _ expected. Proceeds.returns expected
+
+  pub Proceeds-anyBits : (width : ℕ) → Proceeds Good Anything (anyBits width)
+  unfolding anyBits choose
+  Proceeds-anyBits width = Proceeds-request (KernelReq.choose (KernelChoice.bits width)) tt
+
+  pub Proceeds-attempt : {A : Type 0} {code : M A}
+      → Proceeds Good Anything code
+      → Proceeds Good Anything (attempt code)
+  unfolding attempt
+  Proceeds-attempt (Proceeds.returns _) = Proceeds.returns tt
+  Proceeds-attempt (Proceeds.exits {how = KernelExit.fail _}) = Proceeds.returns tt
+  Proceeds-attempt Proceeds.exits = Proceeds.exits
+  Proceeds-attempt (Proceeds.asks now later) =
+      Proceeds.asks now λ answer expected. Proceeds-attempt (later answer expected)
+
+  pub Proceeds-forM : {A : Type 0} {visit : A → M Unit} (items : List A)
+      → ((item : A) → Proceeds Good Anything (visit item))
+      → Proceeds Good Anything (forM visit items)
+  unfolding forM
+  Proceeds-forM [] _ = Proceeds.returns tt
+  Proceeds-forM (item ∷ rest) each = Proceeds_then (each item) λ _. Proceeds-forM rest each
+
+-- ## Requests that aren't system calls
+
+pub admitIf_of_true : {A B : Type 0} (test : A → Bool) (tested : A) (kept : B)
+    → test tested ≡ true
+    → admitIf test tested kept ≡ some kept
+unfolding admitIf
+admitIf_of_true _ _ _ passes = rw passes
+
+plain_reply : (Good : SyscallReply → Type 0) (asked : Request) (fits : Request-Reply asked → Bool)
+    → TakesPlainReply asked fits
+    → (reply : Request-Reply asked) × Passes (fits reply)
+      × ((after : State) → IsQuiet Good asked reply after)
+plain_reply _ (Request.syscall _ _ _) _ never = absurd never
+plain_reply _ _ _ passes = (_, passes, λ _. tt)
+
+mod _ {Good : SyscallReply → Type 0} {A : Type 0} (asked : Request)
+    (admit : Request-Reply asked → State → Option State)
+    {rest : Option (Request-Reply asked) → M A} where
+  pub Proceeds_plain : (is_ready : State → Bool)
+      → ((state : State) → TakesPlainReply asked λ reply. Option.isSome (admit reply state))
+      → ((answer : Option (Request-Reply asked)) → Proceeds Good Anything (rest answer))
+      → Proceeds Good Anything (KernelProg.ask (KernelReq.receive asked admit is_ready) rest)
+  Proceeds_plain _ takes later =
+      Proceeds.asks
+        (λ state _ _.
+          let (reply, passes, quiet) =
+            plain_reply Good asked (λ it. Option.isSome (admit it state)) (takes state) in
+          (reply, Option.getD (admit reply state) state,
+            grind_qf only (true_of_Passes (Option.isSome (admit reply state)) passes), quiet _))
+        λ answer _. later answer
+
+  -- A poll doesn't wait, so it needs no reply.
+  pub Proceeds_poll :
+      ((answer : Option (Request-Reply asked)) → Proceeds Good Anything (rest answer))
+      → Proceeds Good Anything (KernelProg.ask (KernelReq.receive asked admit λ _. true) rest)
+  Proceeds_poll later = Proceeds.asks (λ _ _ waits. absurd cc) λ answer _. later answer
+
+-- ## The rules together
+
+-- `hlevel` closes a premise that computes to `Unit` only by a listed term.
+pub unit_holds : Unit {0}
+unit_holds = tt
+
+pub ruleset structure_rules = (unit_holds, Proceeds.returns, Proceeds.exits, Proceeds_then,
+    Proceeds-if, Proceeds-Bool, Proceeds-Option, Proceeds-OrError, Proceeds.asks, Proceeds_poll,
+    Proceeds_plain, Proceeds-anyBits, Proceeds-attempt, Proceeds-forM)
+
+-- Unfolding this unfolds the kernel's basic operations.
+unfoldable pub kernel_operations : Unit {0}
+unfolding request admitIf choose get getModifyState KernelOps.store Monad.chance Monad.modifyState
+    Monad.getModifyMm Monad.getMm Monad.modifyMm Monad.pinRead Monad.pin Monad.unpinReads Monad.peek
+    Monad.load32 Monad.update32 Monad.change32 Monad.drain Monad.block Monad.notify Monad.askWorld
+    Monad.unmodelled Monad.demand Monad.orUnmodelled Monad.when Monad.void Monad.fail Monad.failIf
+    Monad.failIfSome Monad.failAny Monad.failAmong Monad.orFail Monad.onFail Monad.ofWord
+    Monad.toWord Monad.returnZero Monad.mayFail Monad.boundedChance Monad.pinReadU32 Monad.copyOut
+    Monad.store32 Monad.havoc Monad.copyOutAny
+kernel_operations = tt

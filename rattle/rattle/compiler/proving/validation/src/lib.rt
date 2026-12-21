@@ -1,0 +1,257 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Proves that each statement is what its item's description means. antt checks the proofs, so this isn't
+//! trusted.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+mod data;
+mod functions;
+mod futures;
+
+use antt::Term;
+use base::ItemId;
+use descriptions::{Choices, Kind};
+pub use futures::{members_of, pick};
+use statements::{Error, Summaries, if_stated};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{ItemRef, KindRef, OwnerRef};
+
+/// What `compiler/proving/statements` picked for these items, which are all of one crate.
+/// It also gives each item that has a fault, and so lacks its choices.
+pub fn choices_for(
+    items: &[ItemRef<'_>],
+    summaries: &Summaries,
+) -> (Choices, Vec<(ItemId, Error)>) {
+    let mut choices = Choices {
+        late_lifetimes: BTreeMap::new(),
+        dangling_lifetimes: BTreeMap::new(),
+        idle_bounds: BTreeMap::new(),
+        constructors: BTreeMap::new(),
+        ghosts: BTreeMap::new(),
+        required: BTreeMap::new(),
+        derived: BTreeMap::new(),
+        by_fields: BTreeMap::new(),
+        relied_defaults: BTreeMap::new(),
+        exported: BTreeSet::new(),
+        unseen: BTreeSet::new(),
+        alive: BTreeMap::new(),
+        allowances: BTreeMap::new(),
+        rings: BTreeMap::new(),
+        in_rings: BTreeSet::new(),
+    };
+
+    let mut described = Vec::new();
+    for item in items {
+        if let KindRef::Impl(it) = &item.kind()
+            && let Some(ty) = statements::described_type(*it)
+        {
+            described.push(ty.id());
+        }
+    }
+
+    let mut faults = Vec::new();
+    for &item in items {
+        if let Err(fault) = add_choices(&mut choices, item, &described, summaries) {
+            faults.push((item.id(), fault));
+        }
+    }
+    (choices, faults)
+}
+
+fn add_choices(
+    choices: &mut Choices,
+    item: ItemRef<'_>,
+    described: &[ItemId],
+    summaries: &Summaries,
+) -> Result<(), Error> {
+    let id = item.id();
+    match &item.kind() {
+        KindRef::Type(it) => {
+            if it.get().keeps_invariants() {
+                choices.derived.insert(id, kept_variables(item, summaries)?);
+            }
+            choices
+                .constructors
+                .insert(id, statements::constructors(*it));
+            if summaries.is_unseen(id) {
+                choices.unseen.insert(id);
+            }
+            if summaries.is_in_a_ring(id) {
+                choices.in_rings.insert(id);
+                if let Some(ring) = data::in_ring(*it, described) {
+                    choices.rings.insert(id, ring);
+                }
+            }
+        }
+        KindRef::Function(it) => {
+            let relied = statements::relied_defaults(summaries, *it);
+            if let OwnerRef::Trait(of, _) = &it.owner()
+                && !relied.is_empty()
+            {
+                add_ghosts(choices, of.id(), summaries)?;
+                choices.relied_defaults.insert(id, relied);
+            }
+            choices
+                .alive
+                .insert(item.id(), summaries.asked_by(item.id()).to_vec());
+            choices
+                .late_lifetimes
+                .insert(id, statements::late_lifetimes(item));
+            choices.dangling_lifetimes.insert(
+                id,
+                if_stated(functions::dangling_lifetimes(item, summaries))?.unwrap_or(Vec::new()),
+            );
+            choices.idle_bounds.insert(
+                id,
+                if_stated(functions::idle_bounds(item))?.unwrap_or(Vec::new()),
+            );
+            let summary = summaries.required(id)?;
+            if statements::allowance_of(summary).restricts() {
+                let text = statements::allowance_text(summary);
+                choices.allowances.insert(id, base::Name::new(text));
+            }
+            if let OwnerRef::Impl(owner) = &it.owner()
+                && !summaries.by_fields(owner.id()).counted.is_empty()
+            {
+                choices
+                    .derived
+                    .insert(id, variables_of(owner.item(), summaries)?);
+                choices
+                    .by_fields
+                    .insert(id, summaries.required(id)?.keeps_defaults);
+            }
+            if summaries.required(id)?.is_exported {
+                choices.exported.insert(id);
+            }
+        }
+        KindRef::Trait(_) => {
+            if let Ok(false) = has_family_members(item)
+                && let Ok(mut variables) = variables_of(item, summaries)
+            {
+                // The last is the record itself.
+                variables.pop();
+                choices.derived.insert(id, variables);
+            }
+        }
+        KindRef::Impl(it) => {
+            if let Some(of) = it.trait_of() {
+                let (mut required, mut is_specified) = (Vec::new(), false);
+                for declared in summaries.required(of.id())?.ghosts.as_slice() {
+                    if !declared.has_default {
+                        required.push(declared.name.clone());
+                    } else if summaries.is_specified(item, declared.name.as_str()) {
+                        is_specified = true;
+                    }
+                }
+                let is_derived =
+                    matches!(it.with_trait(), Some(own) if statements::goes_by_fields(own))
+                        || statements::shows_fields(summaries, id)
+                        || !summaries.by_fields(id).shown.is_empty();
+                if (is_derived || is_specified || !required.is_empty())
+                    && let Ok(variables) = variables_of(item, summaries)
+                {
+                    choices.derived.insert(id, variables);
+                }
+                choices.required.insert(of.id(), required);
+                add_ghosts(choices, of.id(), summaries)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn add_ghosts(choices: &mut Choices, of: ItemId, summaries: &Summaries) -> Result<(), Error> {
+    let names = summaries
+        .required(of)?
+        .ghosts
+        .iter()
+        .map(|it| it.name.clone())
+        .collect();
+    choices.ghosts.insert(of, names);
+    Ok(())
+}
+
+/// A proof of one of an item's claims.
+pub fn prove(item: ItemRef<'_>, kind: Kind<'_>, summaries: &Summaries) -> Result<Term, Error> {
+    match &kind {
+        Kind::Contract => functions::is_its_contract(item, summaries),
+        Kind::Spec => functions::is_its_spec(item, summaries),
+        Kind::Rows => functions::has_more_too(item, summaries),
+        Kind::Io => functions::is_its_io_contract(item, summaries),
+        Kind::Async(opaque) => futures::has_a_pick(item, *opaque, summaries),
+        Kind::Main => {
+            let refl = || statements::logic("refl");
+            let proves = statements::Named::new()
+                .with("is_main", refl())
+                .with("claims", refl())
+                .with("lock_limit", statements::lock_limit(item.krate()))
+                .with("asks", refl());
+            let lemmas = base::ItemPath::root("RattleGlue")
+                .child("Proofs")
+                .child("Claims");
+            let claims = Term::global(&lemmas, "is_its_claim").apply(refl());
+            Ok(Term::pair(claims, proves.into_record()))
+        }
+        Kind::Ownership(ty) => Ok(data::is_as_declared(*ty, summaries)),
+        Kind::Step => functions::is_its_step(item, summaries),
+    }
+}
+
+/// `λ _ .. _. body`
+fn ignoring(count: usize, mut body: Term) -> Term {
+    for _ in 0..count {
+        body = Term::lambda("_", body);
+    }
+    body
+}
+
+/// A trait's description doesn't take those of a bound on `type Of<T>`, so it can't pass them on.
+fn has_family_members(item: ItemRef<'_>) -> Result<bool, statements::Error> {
+    let scope = statements::Scope::new(item)?;
+    for slot in scope.slots() {
+        if slot.sort == statements::Sort::FamilyMembers {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The fields of a type's `Bounds`.
+fn kept_variables(
+    item: ItemRef<'_>,
+    summaries: &Summaries,
+) -> Result<Vec<(String, Vec<String>)>, statements::Error> {
+    let (slots, mut kept) = (statements::kept_slots(item)?, Vec::new());
+    for variable in variables_of(item, summaries)? {
+        if slots.iter().any(|slot| slot.name == variable.0) {
+            kept.push(variable);
+        }
+    }
+    Ok(kept)
+}
+
+fn variables_of(
+    item: ItemRef<'_>,
+    summaries: &Summaries,
+) -> Result<Vec<(String, Vec<String>)>, statements::Error> {
+    let (mut scope, mut variables) = (statements::Scope::with_bounds(item, false)?, Vec::new());
+    let (own, slots) = (scope.own(), scope.slots().to_vec());
+    for slot in &slots {
+        let mut fields = Vec::new();
+        if slot.sort == statements::Sort::Members {
+            let witness = scope.follow(&slot.path, &own)?;
+            fields = statements::member_names(summaries, scope.bound_of(&witness)?.0)?;
+            fields.push(String::from("is-large"));
+        }
+        if statements::Selection::Plain.has(slot.sort) {
+            variables.push((slot.name.clone(), fields));
+        }
+    }
+    Ok(variables)
+}

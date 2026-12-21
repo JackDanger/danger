@@ -1,0 +1,424 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operator in each lane.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use Operand as Word
+from Rattle.mir.specs.Meaning use
+    binary_op_of, format_of, mode_of, operand_of, rvalue_of, ty_of, unary_op_of
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
+from Rattle.mir.types use operator-Mode as Mode, rvalue-Rvalue as Rvalue-variants, ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_lanes.specs.Lanes use IsVectorOf, Shows, lane_view
+from Rattle.o3_rules.specs.Lemmas.Floats.Casts use IsInRange, casting_bits
+from Rattle.o3_rules.specs.Lemmas.Floats.Operators use multiplying_and_adding
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use
+    Evaluates, IsComputed, IsValid, IsWordOf, ReadsAs, evaluates_binary, evaluates_cast,
+    evaluates_mul_add, evaluates_rounding, evaluates_saturation, evaluates_truncation,
+    evaluates_unary
+from Rattle.o3_rules.specs.Lemmas.Values.Lanes use
+    each_gives_less, gives_less, is_operator, lanes_can_give
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use gives_bits, unless_none
+from Rattle.o3_tracking.specs.Known use Run
+from Rattle.o3_tracking.specs.Numbers use CanGive, IsNumberOf, IsResult, int_type
+from Rattle.o3_tracking.specs.Reading.Vectors use CanFollow, CanOperate, lane_inputs
+from Rattle.to_mid.specs.Internal.Statements use Fits
+from Rattle.to_mid.specs.Internal.Words.Scalars use IsKindOf, is_long, is_short_number
+from Rattle.to_mid.specs.Internal.Words.Vectors use
+    Inputs, IsRecipeFor, can_cook, cooked, in_each, ones_unless_zero, width_of
+from Rattle.to_mid.specs.Lemmas.Statements.Evaluated use has_kind, is_scalar_type
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Sides use IsWordAt, word_of
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Types use IsVectorType
+from Rattle.to_mid.specs.Lemmas.Values.Words.Scalars use
+    CastsIn, IsOfKind, IsTypeOf, applying, casting_to_float, casting_to_int, float_word, operating
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, scalar-Scalar as Scalar, vector-Lanes as Lanes,
+    vector-Side as Side, vector-lanes-Recipe as Recipe
+from Rattle.wide_run.specs.Run use Floats
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use operands_of
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Renaming use LackOne, needs_operands
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use vector_of
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type
+from RattleDenotation.Expressions use Locals, cast_by, evaluate, read, read_as, with_bits
+use RattleDenotation.Vectors
+from RattleDenotation.Vectors use as_all_ones, build, for_lanes
+from RattleIeee.Float use Format
+from RattleLanguage.Operators use reinterpreted_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use works_on_lanes
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value, aggregate, from_bits, to_bits, to_values, width
+from RattleLemmas.Widths use of_bool
+from RattleLists.Elements use at_below
+from RattleTrees.Node use ret
+from native.List use get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some, some as Some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub input_at : List Mir.Operand → (index : ℕ) → Mir.Operand
+input_at inputs index = get_or inputs index (Mir.copy 0)
+
+abbrev pub Gave : (needs : Bool) (n : ℕ) → Value → Type 0
+Gave needs n value = (needs ≡ true) × IsNumberOf n value
+
+mod _ (context : Context) where
+  abbrev pub Reads : Locals → Mir.Operand → Width → (n : ℕ) → Type 0
+  Reads locals source w n =
+      (value : Value) → read context locals source ≡ some value → IsWordAt w n value
+
+  -- Of operands with these widths and numbers.
+  abbrev pub GivesBy :
+      Mir.Rvalue
+      → (a b c : Mir.Operand) (u v w : Width) (needs : (x y z : ℕ) → Bool) (value : (x y z : ℕ) → ℕ)
+      → Type 0
+  GivesBy rvalue a b c u v w needs value =
+      (locals : Locals) (x y z : ℕ)
+      → Reads locals a u x × Reads locals b v y × Reads locals c w z
+      → CanGive (Gave (needs x y z) (value x y z)) (evaluate context locals rvalue)
+
+  mod _ (locals : Locals) where
+    pub reads_as : (source : Mir.Operand) (w : Width) (n : ℕ)
+        → Reads locals source w n
+        → ReadsAs context locals (λ _. Unit) source (Word.Imm n)
+    reads_as _ _ n reads value found _ = (n, word_of (reads value found).2, λ _ _. refl)
+
+    pub by_evaluating : (rvalue : Mir.Rvalue) (needs : Bool) (n : ℕ)
+        → Evaluates context locals (λ _. Unit) (λ _. needs) (λ _. n) rvalue
+        → CanGive (Gave needs n) (evaluate context locals rvalue)
+    by_evaluating rvalue needs n =
+        gives_less
+          {Holds = λ value.
+            (own : ℕ) × IsNumberOf own value
+            × IsComputed context locals (λ _. Unit) (λ _. needs) (λ _. n) own value}
+          {Less = Gave needs n} (evaluate context locals rvalue)
+          λ value (_, is_number, computed).
+            let (has, same) = computed.each (λ _. 0) tt in
+            (has, subst (λ it. IsNumberOf it value) (sym same) is_number)
+
+    -- An operand of the expression has a value, or MIR faults.
+    pub when_read : (rvalue : Mir.Rvalue) (source : Mir.Operand) (Holds : Value → Type 0)
+        → (read context locals source ≡ none → LackOne context locals (operands_of rvalue))
+        → ((value : Value)
+            → read context locals source ≡ some value
+            → CanGive Holds (evaluate context locals rvalue))
+        → CanGive Holds (evaluate context locals rvalue)
+    when_read rvalue source Holds lacks gives = by_value (read context locals source) refl
+      where
+        by_value : (found : Option Value)
+            → read context locals source ≡ found
+            → CanGive Holds (evaluate context locals rvalue)
+        by_value (some value) has = gives value has
+        by_value none has_none =
+            subst⁻¹ (CanGive Holds) (needs_operands context locals rvalue (lacks has_none)) tt
+
+    read_so : (ty : Mir.Ty) (source : Mir.Operand) (value : Value)
+        → read_as context locals ty source ≡ some value
+        → read context locals source ≡ some value
+    read_so ty source _ found =
+        let (own, is_read, checked) =
+          bind_found (read context locals source) (λ it. only_if (has_type context it ty) it)
+            found in
+        is_read ∙ ap some (only_if_found (has_type context own ty) own checked).1
+
+    in_range : (value : Value) → IsValid value → IsInRange value
+    in_range (Value.int _ _) fits = fits
+    in_range _ _ = tt
+
+    keeps_bits : (from to : Mir.Ty) (source : Mir.Operand) (w : Width) (n : ℕ)
+        → Reads locals source w n
+        → CanGive (Gave true n) (evaluate context locals (Mir.bit_cast from to source))
+    keeps_bits from to source _ n reads =
+        unless_none (CanGive (Gave true n)) tt
+          (cast_by context locals reinterpreted_value from to source) gives
+          λ new is_cast.
+            let (value, is_typed, converted) =
+              bind_found (read_as context locals from source) _ is_cast in
+            let convert : Concrete → Option Value = elim [
+              | scalar own ↦ reinterpreted_value own value
+              | _ ↦ none
+            ] in
+            let (ty, _, is_bits) = bind_found (concrete context to) convert converted in
+            let it = (reads value (read_so from source value is_typed)).2 in
+            let by_type : (made : Concrete) → convert made ≡ some new → Gave true n new = elim [
+              | scalar own ↦ λ same.
+                  subst (IsResult true n) same
+                    (casting_bits own value n (in_range value it.is_valid) it.is_number)
+              | _ ↦ λ never. absurd (cc only never)
+            ] in
+            by_type ty is_bits
+
+    chooses_bits : (format : Format) (source : Mir.Operand) (w : Width) (n : ℕ)
+        → Reads locals source w n
+        → CanGive (Gave true n) (evaluate context locals (Mir.choose_bits format source))
+    chooses_bits format source _ n reads =
+        unless_none (CanGive (Gave true n)) tt
+          (read_as context locals (Mir.Ty.maybe_nan format) source) with_bits
+          λ value is_typed. gives_bits true n value (refl,
+            (reads value (read_so (Mir.Ty.maybe_nan format) source value is_typed)).2.is_number)
+
+casting :
+    (floats : Floats) (mode : Mode) (from to : Scalar) (side : Side) (own : Mir.Ty) (a : Value)
+    (x y z : ℕ)
+    → ¬ (mode ≡ Mode.AnyNan)
+    → (is_long from ≡ false) × (is_short_number to ≡ true)
+    → IsTypeOf to own
+    → IsOfKind from a
+    → IsWordOf x a
+    → let recipe = Recipe.Cast mode from to side in
+      CastsIn mode (IsResult (can_cook floats recipe x y z) (cooked floats recipe x y z)) own a
+casting floats mode from (Scalar.Int int) _ own a x _ _ is_mode kinds =
+    casting_to_int floats mode from int own a x is_mode kinds.0
+casting floats mode from (Scalar.Float f) _ own a x _ _ _ kinds =
+    casting_to_float floats mode from f own a x kinds.0
+casting _ _ _ _ _ _ _ _ _ _ _ kinds = absurd (cc only kinds.1)
+
+mod _ {pass : Lowering} {it : Run} {graph : Graph} (fits : Fits it graph pass) (total target : ℕ)
+    (u v w : Width) where
+  abbrev floats : Floats
+  floats = it.call.scene.floats
+
+  abbrev pub Cooks : Rvalue → Recipe → Type 0
+  Cooks rvalue recipe =
+      let at = λ (index : ℕ). input_at (lane_inputs target (rvalue_of rvalue)) index in
+      GivesBy it.context (rvalue_of rvalue) (at 0) (at 1) (at 2) u v w (can_cook floats recipe)
+        (cooked floats recipe)
+
+  cooked_so : (rvalue : Rvalue) (recipe : Recipe) (locals : Locals) (x y z : ℕ)
+      → Evaluates it.context locals
+          (λ _. Unit)
+          (λ _. can_cook floats recipe x y z)
+          (λ _. cooked floats recipe x y z)
+          (rvalue_of rvalue)
+      → CanGive
+          (Gave (can_cook floats recipe x y z) (cooked floats recipe x y z))
+          (evaluate it.context locals (rvalue_of rvalue))
+  cooked_so rvalue _ locals _ _ _ = by_evaluating it.context locals (rvalue_of rvalue) _ _
+
+  mod _ (mode : Mode) (from to : Ty) (first last : Scalar) (side : Side)
+      (is_mode : ¬ (mode ≡ Mode.AnyNan))
+      (is_first : IsKindOf pass.layouts.now from first × (is_long first ≡ false))
+      (is_last : (IsKindOf pass.layouts.now to last × (is_long last ≡ false))
+        × (is_short_number last ≡ true)) where
+    casts : (a : Value) (x y z : ℕ)
+        → has_type it.context a (ty_of from) ≡ true
+        → IsWordOf x a
+        → let recipe = Recipe.Cast mode first last side in
+          CastsIn mode
+            (IsResult (can_cook floats recipe x y z) (cooked floats recipe x y z))
+            (is_scalar_type fits to last is_last.0.0).0
+            a
+    casts a x y z is_typed =
+        casting floats mode first last side _ a x y z is_mode (is_first.1, is_last.1)
+          (is_scalar_type fits to last is_last.0.0).2
+          (has_kind fits from first a is_first.0 is_typed)
+
+  pub cooks : (rvalue : Rvalue) (recipe : Recipe)
+      → IsRecipeFor pass total rvalue recipe
+      → Cooks rvalue recipe
+  cooks (Rvalue-variants.Operand source) (Recipe.Same _) _ = λ locals x _ _ reads.
+      unless_none (CanGive (Gave true x)) tt (read it.context locals (operand_of source)) gives
+        λ value found. (refl, (reads.0 value found).2.is_number)
+  cooks (Rvalue-variants.BitCast from to source) (Recipe.Same _) _ = λ locals x _ _ reads.
+      keeps_bits it.context locals (ty_of from) (ty_of to) (operand_of source) u x reads.0
+  cooks (Rvalue-variants.ChooseBits format source) (Recipe.Same _) _ = λ locals x _ _ reads.
+      chooses_bits it.context locals (format_of format) (operand_of source) u x reads.0
+  cooks (Rvalue-variants.Unary operator ty source) (Recipe.Unary _ kind side)
+        (same, (is_kind, covered), _) =
+      rw same λ locals x y z reads.
+        let recipe = Recipe.Unary operator kind side in
+        cooked_so (Rvalue-variants.Unary operator ty source) recipe locals x y z (
+          evaluates_unary it.context locals (λ _. Unit) (operand_of source) (Word.Imm x)
+            (reads_as it.context locals (operand_of source) u x reads.0)
+            (λ n. can_cook floats recipe n n n) (λ n. cooked floats recipe n n n)
+            (unary_op_of operator) (ty_of ty)
+            λ a n is_typed.
+              applying floats kind operator a n is_kind.1 (λ _ is_int. rw is_int at covered)
+                (has_kind fits ty kind a is_kind.0 is_typed))
+  cooks (Rvalue-variants.Binary operator ty left right) (Recipe.Binary _ kind first second)
+        (same, (is_kind, covered), _, _) =
+      rw same λ locals x y z reads.
+        let recipe = Recipe.Binary operator kind first second in
+        cooked_so (Rvalue-variants.Binary operator ty left right) recipe locals x y z (
+          evaluates_binary it.context locals (λ _. Unit) (binary_op_of operator) (ty_of ty)
+            (operand_of left) (operand_of right) (Word.Imm x) (Word.Imm y)
+            (λ m n. can_cook floats recipe m n m) (λ m n. cooked floats recipe m n m)
+            (reads_as it.context locals (operand_of left) u x reads.0)
+            (reads_as it.context locals (operand_of right) v y reads.1)
+            λ a b m n is_typed _.
+              operating floats kind operator a b m n is_kind.1 covered
+                (has_kind fits ty kind a is_kind.0 is_typed))
+  cooks (Rvalue-variants.MulAdd mode ty a b c) (Recipe.MulAdd f first second third)
+        (is_kind, _, _, _) =
+      λ locals x y z reads.
+        let recipe = Recipe.MulAdd f first second third in
+        cooked_so (Rvalue-variants.MulAdd mode ty a b c) recipe locals x y z (
+          evaluates_mul_add it.context locals (λ _. Unit) (mode_of mode) (ty_of ty) (operand_of a)
+            (operand_of b) (operand_of c) (Word.Imm x) (Word.Imm y) (Word.Imm z)
+            (can_cook floats recipe) (cooked floats recipe)
+            (reads_as it.context locals (operand_of a) u x reads.0,
+              reads_as it.context locals (operand_of b) v y reads.1,
+              reads_as it.context locals (operand_of c) w z reads.2)
+            λ p q r l m n is_typed words.
+              multiplying_and_adding floats f (mode_of mode) l m n p q r
+                (has_kind fits ty (Scalar.Float f) p is_kind is_typed)
+                (float_word l p words.0, float_word m q words.1, float_word n r words.2))
+  cooks (Rvalue-variants.Cast from to source) (Recipe.Cast _ first last side)
+        (same, is_first, is_last, _) =
+      rw same λ locals x y z reads.
+        let recipe = Recipe.Cast Mode.Strict first last side in
+        let (own, is_scalar, _) = is_scalar_type fits to last is_last.0.0 in
+        by_evaluating it.context locals (rvalue_of (Rvalue-variants.Cast from to source))
+          (can_cook floats recipe x y z) (cooked floats recipe x y z)
+          (evaluates_cast it.context locals (λ _. Unit) (operand_of source) (Word.Imm x)
+            (reads_as it.context locals (operand_of source) u x reads.0)
+            (λ n. can_cook floats recipe n y z) (λ n. cooked floats recipe n y z) (ty_of from)
+            (ty_of to) own is_scalar
+            λ a n is_typed is_word.
+              (casts Mode.Strict from to first last side (λ never. cc only never) is_first is_last a
+                n y z is_typed is_word).0)
+  cooks (Rvalue-variants.RoundingCast rounding from to source) (Recipe.Cast _ first last side)
+        (same, is_first, is_last, _) =
+      rw same λ locals x y z reads.
+        let recipe = Recipe.Cast Mode.Strict first last side in
+        let (own, is_scalar, _) = is_scalar_type fits to last is_last.0.0 in
+        by_evaluating it.context locals
+          (rvalue_of (Rvalue-variants.RoundingCast rounding from to source))
+          (can_cook floats recipe x y z) (cooked floats recipe x y z)
+          (evaluates_rounding it.context locals (λ _. Unit) (operand_of source) (Word.Imm x)
+            (reads_as it.context locals (operand_of source) u x reads.0)
+            (λ n. can_cook floats recipe n y z) (λ n. cooked floats recipe n y z) (ty_of from)
+            (ty_of to) own is_scalar (mode_of rounding)
+            λ a n is_typed is_word.
+              (casts Mode.Strict from to first last side (λ never. cc only never) is_first is_last a
+                  n y z is_typed is_word).1
+                refl (mode_of rounding))
+  cooks (Rvalue-variants.TruncatingCast from to source) (Recipe.Cast _ first last side)
+        (same, is_first, is_last, _) =
+      rw same λ locals x y z reads.
+        let recipe = Recipe.Cast Mode.Wrapping first last side in
+        let (own, is_scalar, _) = is_scalar_type fits to last is_last.0.0 in
+        by_evaluating it.context locals (rvalue_of (Rvalue-variants.TruncatingCast from to source))
+          (can_cook floats recipe x y z) (cooked floats recipe x y z)
+          (evaluates_truncation it.context locals (λ _. Unit) (operand_of source) (Word.Imm x)
+            (reads_as it.context locals (operand_of source) u x reads.0)
+            (λ n. can_cook floats recipe n y z) (λ n. cooked floats recipe n y z) (ty_of from)
+            (ty_of to) own is_scalar
+            λ a n is_typed is_word.
+              (casts Mode.Wrapping from to first last side (λ never. cc only never) is_first is_last
+                a n y z is_typed is_word).0)
+  cooks (Rvalue-variants.SaturatingCast from to source) (Recipe.Cast _ first last side)
+        (same, is_first, is_last, _) =
+      rw same λ locals x y z reads.
+        let recipe = Recipe.Cast Mode.Saturating first last side in
+        let (own, is_scalar, _) = is_scalar_type fits to last is_last.0.0 in
+        by_evaluating it.context locals (rvalue_of (Rvalue-variants.SaturatingCast from to source))
+          (can_cook floats recipe x y z) (cooked floats recipe x y z)
+          (evaluates_saturation it.context locals (λ _. Unit) (operand_of source) (Word.Imm x)
+            (reads_as it.context locals (operand_of source) u x reads.0)
+            (λ n. can_cook floats recipe n y z) (λ n. cooked floats recipe n y z) (ty_of from)
+            (ty_of to) own is_scalar
+            λ a n is_typed is_word.
+              (casts Mode.Saturating from to first last side (λ never. cc only never) is_first
+                is_last a n y z is_typed is_word).0)
+  cooks _ _ never = absurd never
+
+-- ## Every lane
+
+works : (rvalue : Mir.Rvalue) → is_operator rvalue ≡ true → works_on_lanes rvalue ≡ true
+works (Mir.intrinsic _ _) never = absurd (cc only never)
+works _ is = is
+
+all_or_none : (w : Width) (signed holds : Bool)
+    → let ty = int_type w signed in
+      ones_unless_zero w (of_bool holds)
+      ≡ to_bits ty (from_bits ty (cond holds (2 ^ width ty - 1) 0))
+unfolding compare
+all_or_none Width.W8 true true = refl
+all_or_none Width.W8 true false = refl
+all_or_none Width.W8 false true = refl
+all_or_none Width.W8 false false = refl
+all_or_none _ true true = refl
+all_or_none _ true false = refl
+all_or_none _ false true = refl
+all_or_none _ false false = refl
+
+ones : (kind : Scalar) (w : Width) (lane : Mir.Ty) (needs : Bool) (n : ℕ) (action : Option Action)
+    → IsTypeOf kind lane × (width_of kind ≡ Some w)
+    → CanGive (Gave needs n) action
+    → CanGive (Gave needs (ones_unless_zero w n)) (bind action (as_all_ones lane))
+ones _ _ _ _ _ none _ _ = tt
+ones (Scalar.Int int) w (Mir.int ty) _ n (some (ret (Value.bool holds))) (is_type, has_width)
+      (has, same) =
+    let own : ty ≡ int_type w int.signed = grind_qf only (is_type, has_width) in
+    (has, rw (same, own) (all_or_none w int.signed holds))
+ones _ _ (Mir.int _) _ _ (some (ret (Value.bool _))) (is_type, has_width) _ =
+    absurd (grind_qf only (is_type, has_width))
+ones _ _ (Mir.int _) _ _ (some (ret _)) _ _ = tt
+ones _ _ (Mir.int _) _ _ (some _) _ _ = tt
+ones _ _ _ _ _ (some _) _ _ = tt
+
+mod _ (context : Context) (locals : Locals) (ty : Mir.Ty) (made : Lanes)
+    (own : IsVectorType context ty made) (inputs : Inputs) (needs : (x y z : ℕ) → Bool) where
+  abbrev pub GaveAll : (value : (x y z : ℕ) → ℕ) → Value → Type 0
+  GaveAll value it =
+      ((index : ℕ) → index < made.count → in_each needs inputs index ≡ true)
+      × IsVectorOf own.lane made.count IsNumberOf (in_each value inputs) it
+
+  builds : (value : (x y z : ℕ) → ℕ) (action : (lane : Mir.Ty) (total index : ℕ) → Option Action)
+      → ((index : ℕ)
+          → index < made.count
+          → CanGive
+              (Gave (in_each needs inputs index) (in_each value inputs index))
+              (action own.lane made.count index))
+      → CanFollow (GaveAll value) (build context locals ty 0 action)
+  builds value action each = rw own.is_vector (
+      each_gives_less (for_lanes made.count (action own.lane made.count))
+        {Less = λ values.
+          GaveAll value (aggregate (vector_of own.lane made.count) 0 (to_values values))}
+        (λ values (counted, lanes).
+          (λ index inside.
+              let (found, listed) = at_below values index (omega only (inside, counted)) in
+              (lanes index found listed).0,
+            (values, refl, (counted, λ index found listed. (lanes index found listed).1))))
+        (lanes_can_give made.count (action own.lane made.count)
+          (λ index. Gave (in_each needs inputs index) (in_each value inputs index)) each))
+
+  mod _ (rvalue : Mir.Rvalue) (a b c : Mir.Operand) (u v w : Width) (value : (x y z : ℕ) → ℕ)
+      (is_plain : is_operator rvalue ≡ true)
+      (gives : GivesBy context rvalue a b c u v w needs value)
+      (shown : Shows context locals (IsWordAt u) made.count inputs.first a
+        × Shows context locals (IsWordAt v) made.count inputs.second b
+        × Shows context locals (IsWordAt w) made.count inputs.third c) where
+    in_lane : (index : ℕ)
+        → index < made.count
+        → CanGive
+            (Gave (in_each needs inputs index) (in_each value inputs index))
+            (evaluate context (lane_view locals made.count index) rvalue)
+    in_lane index inside =
+        gives (lane_view locals made.count index) _ _ _ (λ found. shown.0 index found inside,
+          λ found. shown.1 index found inside, λ found. shown.2 index found inside)
+
+    pub gives_lanes : CanOperate context locals (GaveAll value) ty (Mir.each_lane rvalue)
+    gives_lanes =
+        (0, builds value _ λ index inside. rw (works rvalue is_plain) (in_lane index inside))
+
+    pub gives_ones :
+        CanOperate context locals
+          (GaveAll λ x y z. ones_unless_zero made.width (value x y z))
+          ty
+          (Mir.all_ones_if rvalue)
+    gives_ones = (0,
+        builds (λ x y z. ones_unless_zero made.width (value x y z))
+          (λ lane total index.
+            bind (Vectors.in_lane context locals ty 0 rvalue total index) (as_all_ones lane))
+          λ index inside. rw (works rvalue is_plain) (
+            ones made.kind made.width own.lane _ (in_each value inputs index)
+              (evaluate context (lane_view locals made.count index) rvalue)
+              (own.is_type.0, own.has_width) (in_lane index inside)))

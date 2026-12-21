@@ -1,0 +1,744 @@
+-- If A's `or` is one step, the program in `Contended.antt` is safe and has to end. That takes both
+-- kinds of fairness: A gets its turns, and B can't pass over A's store forever.
+
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Allows, Behavior, HangingCalls, IsSafe, Shows, Source, Status, exited, has_aborted, has_returned
+from RattleBehavior.Proofs.Behavior use IsRunning, IsUnfinished, keeps_termination
+from RattleBehaviorTests.Atomics use
+    Has, all_are_awake, calm, first_message, has, has_at_first, having_accessed, having_written,
+    messages_after, new_message, on_messages, once_found, performs_on_cell
+from RattleBehaviorTests.Cells use
+    Places, first_cell, four_bytes, held_in, id_of, no_thread_locals, pointer_of, second_cell,
+    starts_with_cells
+from RattleBehaviorTests.Contended use
+    Position, Prelude, adding, after_prelude, broken, by_value, calling, contended, ended, entering,
+    fetching, finding_flag, finding_x, finished, on, one_step_or, opened, opens, polling, spawning,
+    starting, storing, thread_at
+from RattleBehaviorTests.Eventually use
+    Advances, AfterFairStep, EachThread, UntilEnd, after_fair_step, arrives, eventually,
+    gets_closer, marks_time, until_end_more, while_running
+from RattleBehaviorTests.Exploring use both
+from RattleBehaviorTests.Next use
+    Holds, given, holds_more, holds_then, if_possible, is_done, is_impossible
+from RattleBehaviorTests.OneCall use main
+from RattleBehaviorTests.Sketches use atomic_on, location_of, one_more
+from RattleDenotation.Operations use AtomicOp, atomic, atomic_load, atomic_store
+from RattleDenotation.Platform use Event, calls_in, spawn_refused
+from RattleLanguage.Bytes use Bytes, digits, read_number
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use FunctionId, acquire_release
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use no_provenance
+from RattleMachine.Fairness use IsFair, Run, access_count, in_calls, is_runnable, missed_writes
+from RattleMachine.History use AccessId, Message, View, insert_message, learn, message_at_age
+from RattleMachine.Machine use
+    Outcome, Starts, State, Step, Steps, aborted, first_step, halted, has_ended, is_asleep,
+    is_blocked, no_steps, pauses, returned, running
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World, latest_writes, perform
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use assumed, done, require
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, set, take
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev with_one_step : Source
+with_one_step = contended one_step_or
+
+-- ## Each operation
+
+abbrev is_number : Message → Bool
+is_number it = is_some (read_number little_endian 4 it.bytes)
+
+if_found : {A : Type 0} (found : Option A) → Holds (λ a. found ≡ some a) (assumed found)
+if_found (some _) = is_done refl
+if_found none = is_impossible
+
+finds_message : (view : View) (age : ℕ) (messages : List Message)
+    → Holds (λ found. get_elem? messages age ≡ some found) (message_at_age view age messages)
+finds_message view age messages =
+    holds_then _
+      (if_possible (all (λ (newer : Message). not (view newer.access)) (take age messages)))
+      λ _ _. if_found (get_elem? messages age)
+
+number_at : (messages : List Message) (age : ℕ) (found : Message)
+    → get_elem? messages age ≡ some found
+    → all is_number messages ≡ true
+    → is_number found ≡ true
+number_at [] _ found never _ = absurd (none-ne-some found never)
+number_at (first ∷ rest) zero found same each =
+    ap is_number (sym (some-injective first found same))
+    ∙ (both (is_number first) (all is_number rest) each).0
+number_at (first ∷ rest) (suc age) found same each =
+    number_at rest age found same (both (is_number first) (all is_number rest) each).1
+
+still_numbers : (new : Message) (age : ℕ) (messages : List Message)
+    → is_number new ≡ true
+    → all is_number messages ≡ true
+    → all is_number (take age messages ++ new ∷ drop age messages) ≡ true
+still_numbers _ zero _ one each = ap₂ ◌&&◌ one each
+still_numbers _ (suc _) [] one each = ap₂ ◌&&◌ one each
+still_numbers new (suc age) (first ∷ rest) one each =
+    let parts = both (is_number first) (all is_number rest) each in
+    ap₂ ◌&&◌ parts.0 (still_numbers new age rest one parts.1)
+
+inserts : (new : Message) (age : ℕ) (messages : List Message)
+    → Holds
+        (λ inserted.
+          (newest : Message) × (older : List Message) × (newest ∷ older ≡ inserted)
+          × (take age messages ++ new ∷ drop age messages ≡ newest ∷ older))
+        (insert_message new age messages)
+inserts _ zero _ = is_done (_, _, refl, refl)
+inserts _ (suc _) [] = is_impossible
+inserts _ (suc age) (first ∷ rest) =
+    holds_then _ (if_found (get_elem? (first ∷ rest) age)) λ following _.
+      holds_then _ (if_possible (not following.is_update)) λ _ _. is_done (_, _, refl, refl)
+
+passes_newest :
+    (test : Message → Bool) (newest : Message) (age : ℕ) (kept : List Message) (current : Bytes)
+    → elim kept as (λ _. List Message) [
+      | [] ↦ [ record first_message { bytes = current } ]
+      | first ∷ rest ↦ first ∷ rest
+    ]
+      ≡ [ newest, first_message ]
+    → all test (take (suc age) kept) ≡ true
+    → test newest ≡ true
+passes_newest _ _ _ [] _ never _ =
+    let wrong : 1 ≡ 2 = ap length never in absurd (grind_qf only wrong)
+passes_newest test newest age (first ∷ rest) _ same each =
+    ap test (sym (some-injective first newest (ap (λ list. get_elem? list 0) same)))
+    ∙ (both (test first) (all test (take age rest)) each).0
+
+abbrev raised_flag : (access : AccessId) → View → Message
+raised_flag access view = record {
+  access = access;
+  bytes = four_bytes (digits 1 no_provenance);
+  view = view;
+  is_update = false;
+}
+
+mod _ (places : Places) where
+  -- `x` has only ever held numbers, and `done` has these messages.
+  data Tidy (flags : List Message) (world : World) : Type 0 where
+    tidy : {firsts : List Message} {trace : List Event}
+        → Has places firsts flags trace world
+        → all is_number firsts ≡ true
+        → Tidy flags world
+
+  is_awake : {flags : List Message} {world : World}
+      → Tidy flags world
+      → (id : ThreadId) → is_asleep world id ≡ false
+  is_awake (tidy it _) = (all_are_awake places it).0
+
+  after_fetch : {flags : List Message} {world : World} (me : ThreadId) (change : ℕ → ℕ) (age : ℕ)
+      → Tidy flags world
+      → Holds
+          (λ (result : Bytes × World). Tidy flags result.1)
+          (perform x86_64 me
+            (atomic acquire_release (fetching change) (pointer_of places first_cell) 4)
+            age world)
+  after_fetch {flags} me change age
+        (tidy {firsts} {trace} (has scene same_firsts same_flags) numbers) =
+      let o = fetching change in
+      let IsTidy : Bytes × World → Type 0 = λ result. Tidy flags result.1 in
+      subst⁻¹ (Holds IsTidy)
+        (performs_on_cell places me o first_cell age scene trace firsts same_firsts)
+        (holds_then {First = IsTidy} _
+          (holds_then _ (finds_message (scene.history.views me) age firsts) λ found is_found.
+            let has_number = number_at firsts age found is_found numbers in
+            let new_bytes : Option ℕ → Bytes =
+              λ held. elim held [ some n ↦ digits (change n) no_provenance | none ↦ found.bytes ] in
+            let stays_number : (held : Option ℕ)
+                → is_some held ≡ true
+                → is_number (record found { bytes = four_bytes (new_bytes held) }) ≡ true =
+              elim [ some _ ↦ λ _. refl | none ↦ λ never. absurd (false≢true never) ] in
+            let bytes = new_bytes (read_number little_endian 4 found.bytes) in
+            let new = new_message places me o first_cell age scene found bytes in
+            given _ (ap require has_number) (
+              holds_then _ (inserts found age firsts) λ _ _.
+                holds_then _ (inserts new age firsts) λ _ facts. is_done (
+                  subst
+                    (λ messages. Tidy flags (
+                      calm places
+                        (having_written places me o first_cell age scene found bytes messages)
+                        trace))
+                    facts.2
+                    (tidy
+                      (has
+                        (having_written places me o first_cell age scene found bytes
+                          (facts.0 ∷ facts.1))
+                        (messages_after places me o first_cell age scene found bytes facts.0 facts.1
+                            first_cell
+                          ∙ sym facts.3)
+                        (messages_after places me o first_cell age scene found bytes facts.0 facts.1
+                            second_cell
+                          ∙ same_flags))
+                      (still_numbers new age firsts
+                        (stays_number (read_number little_endian 4 found.bytes) has_number)
+                        numbers)))))
+          λ _ then. is_done then)
+
+  after_poll : {flags : List Message} {world : World} (age : ℕ)
+      → Tidy flags world
+      → Holds
+          (λ (result : Bytes × World).
+            Tidy flags result.1
+            × (found : Message) × (get_elem? flags age ≡ some found)
+            × (found.bytes ≡ result.0))
+          (perform x86_64 0
+            (atomic acquire_release atomic_load (pointer_of places second_cell) 4)
+            age world)
+  after_poll {flags} age (tidy {trace} (has scene same_firsts same_flags) numbers) =
+      let Then : Bytes × World → Type 0 = λ result.
+        Tidy flags result.1
+        × (found : Message) × (get_elem? flags age ≡ some found)
+        × (found.bytes ≡ result.0) in
+      subst⁻¹ (Holds Then)
+        (performs_on_cell places 0 atomic_load second_cell age scene trace flags same_flags)
+        (holds_then {First = Then} _
+          (holds_then _ (finds_message (scene.history.views 0) age flags) λ found is_found.
+            is_done
+              (tidy
+                  (has (having_accessed places 0 atomic_load second_cell age scene found false)
+                    same_firsts same_flags)
+                  numbers,
+                found, is_found, refl))
+          λ _ then. is_done then)
+
+  misses_flag : {newest : Message} {world : World} (test : Message → Bool) (age : ℕ)
+      → Tidy [ newest, first_message ] world
+      → all test (latest_writes world (pointer_of places second_cell) 4 (suc age)) ≡ true
+      → test newest ≡ true
+  misses_flag {newest} test age (tidy (has scene _ same) _) =
+      passes_newest test newest age (scene.history.messages (location_of places second_cell))
+        (held_in places scene.contents second_cell) same
+
+  abbrev IsRaised : World → Type 0
+  IsRaised world =
+      (access : AccessId) × (view : View) × access < length world.history.accesses
+      × Tidy [ raised_flag access view, first_message ] world
+
+  after_raising : {world : World} (age : ℕ)
+      → Tidy [ first_message ] world
+      → Holds
+          (λ (result : Unit {0} × World). IsRaised result.1)
+          (perform x86_64 1
+            (atomic acquire_release
+              (atomic_store (digits 1 no_provenance))
+              (pointer_of places second_cell)
+              4)
+            age world)
+  after_raising age (tidy {trace} (has scene same_firsts same_flags) numbers) =
+      let bytes = digits 1 no_provenance in
+      let o : AtomicOp = atomic_store bytes in
+      let Then : Unit {0} × World → Type 0 = λ result. IsRaised result.1 in
+      let new = new_message places 1 o second_cell 0 scene first_message bytes in
+      let after =
+        messages_after places 1 o second_cell 0 scene first_message bytes new [ first_message ] in
+      let at_age : (own : ℕ)
+          → Holds Then (on_messages places 1 o second_cell own scene trace [ first_message ]) =
+        elim [
+          | zero ↦ is_done (new.access, new.view,
+              omega only (one_more scene.history.accesses (atomic_on places second_cell true)),
+              tidy
+                (has
+                  (having_written places 1 o second_cell 0 scene first_message bytes
+                    [ new, first_message ])
+                  (after first_cell ∙ same_firsts) (after second_cell))
+                numbers)
+          | suc older ↦
+              holds_then {First = λ (_ : Bytes × World). ⊥} (λ result. done (tt, result.1))
+                (holds_then
+                  (λ found.
+                    once_found places 1 o second_cell (suc older) scene trace [ first_message ]
+                      found (some bytes))
+                  (finds_message (scene.history.views 1) (suc older) [ first_message ])
+                  λ found never. absurd (none-ne-some found never))
+                λ _ never. absurd never
+        ] in
+      subst⁻¹ (Holds Then)
+        (performs_on_cell places 1 o second_cell age scene trace [ first_message ] same_flags)
+        (at_age age)
+
+  after_spawn : {flags : List Message} {world : World}
+      → Tidy flags world
+      → Tidy flags (record world { history = learn 1 (world.history.views 0) world.history })
+        × Tidy flags (record world { trace = world.trace ++ [ spawn_refused 0 ] })
+  after_spawn (tidy (has scene same_firsts same_flags) numbers) =
+      (tidy
+          (has
+            (record scene {
+              history = learn 1 (scene.history.views 0) scene.history;
+              never_races = scene.never_races;
+            })
+            same_firsts same_flags)
+          numbers,
+        tidy (has scene same_firsts same_flags) numbers)
+
+  -- ## Each thread's steps
+
+  abbrev placed : FunctionId → Position → Thread
+  placed = thread_at places one_step_or
+
+  abbrev looping : (polls : Bool) → Thread
+  looping polls = placed 0 (on (cond polls polling adding))
+
+  abbrev having_polled : Bytes → Thread
+  having_polled bytes = placed 0 (on (by_value bytes (λ n. cond (eqb n 0) adding finished) broken))
+
+  record Leads (may_miss : Message → Bool) (Then : List Thread → World → Type 0)
+      (threads : List Thread) (world : World) (me : ThreadId) (position : Position) : Type 0 where
+    once_open :
+        AfterFairStep with_one_step.program may_miss Then threads world me
+          (opened places one_step_or me position)
+
+  mod _ {may_miss : Message → Bool} {Then : List Thread → World → Type 0}
+      {threads : List Thread} where
+    leads : {world : World} {me : ThreadId} {position : Position}
+        → Leads may_miss Then threads world me position
+        → AfterFairStep with_one_step.program may_miss Then threads world me (placed me position)
+    leads {world} {me} {position} it =
+        subst⁻¹ (AfterFairStep with_one_step.program may_miss Then threads world me)
+          (opens places one_step_or me position) it.once_open
+
+    starts_up : {flags : List Message} {world : World} {me : ThreadId} (stage : Prelude)
+        → Tidy flags world
+        → Then (set threads me (placed me (after_prelude one_step_or me stage))) world
+        → Leads may_miss Then threads world me (starting stage)
+    starts_up finding_x (tidy (has _ _ _) _) then = record { once_open = λ _. is_done λ _. then }
+    starts_up finding_flag (tidy (has _ _ _) _) then = record { once_open = λ _. is_done λ _. then }
+    starts_up _ _ then = record { once_open = then }
+
+    leaves : {world : World} {me : ThreadId}
+        → Then (set threads me (placed me ended)) world
+        → Leads may_miss Then threads world me (on finished)
+    leaves then = record { once_open = then }
+
+    is_over : {flags : List Message} {world : World} {me : ThreadId}
+        → Tidy flags world
+        → Leads may_miss Then threads world me ended
+    is_over {me} (tidy (has scene _ _) _) = record {
+      once_open = (λ _. refl, no_thread_locals places scene.contents me);
+    }
+
+    adds : {flags : List Message} {world : World}
+        → Tidy flags world
+        → ((after : World) → Tidy flags after → Then (set threads 0 (looping true)) after)
+        → Leads may_miss Then threads world 0 (on adding)
+    adds it then = record {
+      once_open = λ age.
+          holds_more (after_fetch 0 (λ n. n + 2) age it) λ result after _. then result.1 after;
+    }
+
+    polls_flag : {flags : List Message} {world : World}
+        → Tidy flags world
+        → ((age : ℕ) (after : World)
+            → Tidy flags after
+            → all may_miss (latest_writes world (pointer_of places second_cell) 4 age) ≡ true
+            → elim (get_elem? flags age) as (λ _. Type 0) [
+              | some found ↦ Then (set threads 0 (having_polled found.bytes)) after
+              | none ↦ Unit
+            ])
+        → Leads may_miss Then threads world 0 (on polling)
+    polls_flag it then = record {
+      once_open = λ age. holds_more (after_poll age it) λ result facts is_fair.
+          subst (λ bytes. Then (set threads 0 (having_polled bytes)) result.1) facts.3
+            (subst
+              (λ (own : Option Message). elim own as (λ _. Type 0) [
+                | some found ↦ Then (set threads 0 (having_polled found.bytes)) result.1
+                | none ↦ Unit
+              ])
+              facts.2 (then age result.1 facts.0 is_fair));
+    }
+
+    keeps_looping : {world : World} (polls : Bool)
+        → Tidy [ first_message ] world
+        → ((next : Bool) (after : World)
+            → Tidy [ first_message ] after
+            → Then (set threads 0 (looping next)) after)
+        → Leads may_miss Then threads world 0 (on (cond polls polling adding))
+    keeps_looping true it then =
+        polls_flag it
+          (elim [ zero ↦ λ after still _. then false after still | suc _ ↦ λ _ _ _. tt ])
+    keeps_looping false it then = adds it (then true)
+
+  record Covers (may_miss : Message → Bool) (Then : ThreadId → List Thread → World → Type 0)
+      (helper : ThreadId) (threads : List Thread) (world : World) : Type 0 where
+    each : EachThread with_one_step.program may_miss Then threads world
+    can_help :
+        (hangs : HangingCalls) → is_runnable (in_calls hangs) (running threads world) helper ≡ true
+
+  abbrev is_busy : ThreadId → Position → Bool
+  is_busy id ended = eqb id 0
+  is_busy _ _ = true
+
+  may_run :
+      {flags : List Message} {world : World} (hangs : HangingCalls) (id : ThreadId)
+      (position : Position)
+      → Tidy flags world
+      → is_busy id position ≡ true
+      → not (
+          cond
+            (is_asleep world id)
+            (is_blocked world id)
+            (in_calls hangs (placed id position) || has_ended id (placed id position)))
+        ≡ true
+  may_run {world} hangs id position it busy =
+      let is_idle = λ (thread : Thread). in_calls hangs thread || has_ended id thread in
+      let at_work : (own : Position)
+          → is_busy id own ≡ true
+          → is_idle (opened places one_step_or id own) ≡ false =
+        elim [
+          | starting calling ↦ λ _. refl
+          | on polling ↦ λ _. refl
+          | ended ↦ ap not
+          | _ ↦ λ _. refl
+        ] in
+      λ i. not (
+        cond (is_awake it id i) (is_blocked world id)
+          ((ap is_idle (opens places one_step_or id position) ∙ at_work position busy) i))
+
+  mod _ {may_miss : Message → Bool} {Then : ThreadId → List Thread → World → Type 0}
+      {flags : List Message} {world : World} (it : Tidy flags world) (b : Position) where
+    only_b :
+        Leads may_miss (Then 0) [ placed 0 b ] world 0 b
+        → Covers may_miss Then 0 [ placed 0 b ] world
+    only_b first = record {
+      each = (is_awake it, elim [ zero ↦ leads first | suc _ ↦ tt ]);
+      can_help = λ hangs.
+          may_run hangs 0 b it
+            (elim b as (λ own. is_busy 0 own ≡ true) [ ended ↦ refl | _ ↦ refl ]);
+    }
+
+    b_and_a : {helper : ThreadId} (a : Position)
+        → elim helper [ zero ↦ is_busy 0 b | suc zero ↦ is_busy 1 a | _ ↦ false ] ≡ true
+        → Leads may_miss (Then 0) [ placed 0 b, placed 1 a ] world 0 b
+        → Leads may_miss (Then 1) [ placed 0 b, placed 1 a ] world 1 a
+        → Covers may_miss Then helper [ placed 0 b, placed 1 a ] world
+    b_and_a {helper} a busy first second = record {
+      each = (is_awake it, elim [ zero ↦ leads first | suc zero ↦ leads second | _ ↦ tt ]);
+      can_help = λ hangs.
+          (elim helper
+              as (λ own.
+                elim own [ zero ↦ is_busy 0 b | suc zero ↦ is_busy 1 a | _ ↦ false ] ≡ true
+                → is_runnable (in_calls hangs) (running [ placed 0 b, placed 1 a ] world) own
+                  ≡ true) [
+                    | zero ↦ may_run hangs 0 b it
+                    | suc zero ↦ may_run hangs 1 a it
+                    | _ ↦ λ never. never
+                  ])
+            busy;
+    }
+
+  -- ## After A's store, B is at most four steps from the end, unless it passes over that store
+
+  abbrev a_is_done : (has_left : Bool) → Position
+  a_is_done has_left = cond has_left ended (on finished)
+
+  data ToGo : Position → (rank : ℕ) → Type 0 where
+    to_add : ToGo (on adding) 4
+    to_poll : ToGo (on polling) 3
+    to_leave : ToGo (on finished) 2
+    to_halt : ToGo ended 1
+
+  data Stored (access : AccessId) (view : View) (rank : ℕ)
+      : (helper : ThreadId) → List Thread → World → Type 0 where
+    stored : {b : Position} {world : World}
+        → ToGo b rank
+        → (has_left : Bool) → Tidy [ raised_flag access view, first_message ] world
+        → Stored access view rank 0 [ placed 0 b, placed 1 (a_is_done has_left) ] world
+
+  mod _ (may_miss : Message → Bool) (access : AccessId) (view : View) where
+    abbrev Missed : List Thread → World → Type 0
+    Missed threads world =
+        (may_miss (raised_flag access view) ≡ true) × Stored access view 4 0 threads world
+
+    b_advances : {b : Position} {rank : ℕ} {world : World}
+        → ToGo b rank
+        → (has_left : Bool) → Tidy [ raised_flag access view, first_message ] world
+        → (is_busy 0 b ≡ true)
+          × Leads may_miss
+              (Advances (Stored access view) Missed rank 0 0)
+              [ placed 0 b, placed 1 (a_is_done has_left) ]
+              world 0 b
+    b_advances to_add has_left it =
+        (refl, adds it λ _ after. gets_closer (stored to_poll has_left after) refl)
+    b_advances to_poll has_left it = (refl,
+        polls_flag it (elim [
+          | zero ↦ λ _ after _. gets_closer (stored to_leave has_left after) refl
+          | suc zero ↦ λ _ after is_fair.
+              arrives (misses_flag may_miss 0 it is_fair, stored to_add has_left after)
+          | _ ↦ λ _ _ _. tt
+        ]))
+    b_advances to_leave has_left it = (refl, leaves (gets_closer (stored to_halt has_left it) refl))
+    b_advances to_halt _ it = (refl, is_over it)
+
+    stored_advances : {rank : ℕ} {helper : ThreadId} {threads : List Thread} {world : World}
+        → Stored access view rank helper threads world
+        → Covers may_miss (Advances (Stored access view) Missed rank helper) helper threads world
+    stored_advances (stored {b} to_go true it) =
+        let own = b_advances to_go true it in b_and_a it b ended own.0 own.1 (is_over it)
+    stored_advances (stored {b} to_go false it) =
+        let own = b_advances to_go false it in
+        b_and_a it b (on finished) own.0 own.1 (leaves (marks_time (stored to_go true it) refl))
+
+  -- ## Until then, each of A's steps brings the store closer
+
+  abbrev steps_to_go : Prelude → ℕ
+  steps_to_go calling = 4
+  steps_to_go entering = 3
+  steps_to_go finding_x = 2
+  steps_to_go finding_flag = 1
+
+  data Alone : Position → (rank : ℕ) → Type 0 where
+    b_starts : (stage : Prelude) → Alone (starting stage) (steps_to_go stage + 7)
+    b_spawns : Alone (on spawning) 7
+    b_gives_up : Alone (on finished) 2
+    b_is_gone : Alone ended 1
+
+  data ToStore : Position → (rank : ℕ) → Type 0 where
+    a_starts : (stage : Prelude) → ToStore (starting stage) (steps_to_go stage + 2)
+    a_fetches : ToStore (on one_step_or) 2
+    a_stores : ToStore (on storing) 1
+
+  data Waiting (rank : ℕ) : (helper : ThreadId) → List Thread → World → Type 0 where
+    alone : {b : Position} {world : World}
+        → Alone b rank
+        → Tidy [ first_message ] world
+        → Waiting rank 0 [ placed 0 b ] world
+    together : {a : Position} {world : World}
+        → ToStore a rank
+        → (polls : Bool) → Tidy [ first_message ] world
+        → Waiting rank 1 [ looping polls, placed 1 a ] world
+
+  abbrev JustStored : List Thread → World → Type 0
+  JustStored threads world =
+      (access : AccessId) × (view : View) × (rank : ℕ) × access < length world.history.accesses
+      × Stored access view rank 0 threads world
+
+  mod _ (may_miss : Message → Bool) where
+    alone_advances : {b : Position} {rank : ℕ} {world : World}
+        → Alone b rank
+        → Tidy [ first_message ] world
+        → Leads may_miss (Advances Waiting JustStored rank 0 0) [ placed 0 b ] world 0 b
+    alone_advances (b_starts calling) it =
+        starts_up calling it (gets_closer (alone (b_starts entering) it) refl)
+    alone_advances (b_starts entering) it =
+        starts_up entering it (gets_closer (alone (b_starts finding_x) it) refl)
+    alone_advances (b_starts finding_x) it =
+        starts_up finding_x it (gets_closer (alone (b_starts finding_flag) it) refl)
+    alone_advances (b_starts finding_flag) it =
+        starts_up finding_flag it (gets_closer (alone b_spawns it) refl)
+    alone_advances b_spawns it = record {
+      once_open = (gets_closer (together (a_starts calling) true (after_spawn it).0) refl,
+          gets_closer (alone b_gives_up (after_spawn it).1) refl);
+    }
+    alone_advances b_gives_up it = leaves (gets_closer (alone b_is_gone it) refl)
+    alone_advances b_is_gone it = is_over it
+
+    a_advances : {a : Position} {rank : ℕ} {world : World}
+        → ToStore a rank
+        → (polls : Bool) → Tidy [ first_message ] world
+        → (is_busy 1 a ≡ true)
+          × Leads may_miss
+              (Advances Waiting JustStored rank 1 1)
+              [ looping polls, placed 1 a ]
+              world 1 a
+    a_advances (a_starts calling) polls it =
+        (refl, starts_up calling it (gets_closer (together (a_starts entering) polls it) refl))
+    a_advances (a_starts entering) polls it =
+        (refl, starts_up entering it (gets_closer (together (a_starts finding_x) polls it) refl))
+    a_advances (a_starts finding_x) polls it = (refl,
+        starts_up finding_x it (gets_closer (together (a_starts finding_flag) polls it) refl))
+    a_advances (a_starts finding_flag) polls it =
+        (refl, starts_up finding_flag it (gets_closer (together a_fetches polls it) refl))
+    a_advances a_fetches polls it = (refl,
+        record {
+          once_open = λ age.
+              holds_more (after_fetch 1 (λ n. bit_or n 1) age it)
+                λ _ after _. gets_closer (together a_stores polls after) refl;
+        })
+    a_advances a_stores polls it =
+        let to_go : (own : Bool) → ToGo (on (cond own polling adding)) (cond own 3 4) = elim [
+          | true ↦ to_poll
+          | false ↦ to_add
+        ] in
+        (refl,
+          record {
+            once_open = λ age. holds_more (after_raising age it) λ _ after _.
+                arrives
+                  (after.0, after.1, cond polls 3 4, after.2, stored (to_go polls) false after.3);
+          })
+
+    waiting_advances : {rank : ℕ} {helper : ThreadId} {threads : List Thread} {world : World}
+        → Waiting rank helper threads world
+        → Covers may_miss (Advances Waiting JustStored rank helper) helper threads world
+    waiting_advances (alone {b} stage it) = only_b it b (alone_advances stage it)
+    waiting_advances (together {a} stage polls it) =
+        let own = a_advances stage polls it in
+        b_and_a it (on (cond polls polling adding)) a own.0
+          (keeps_looping polls it λ next _ after. marks_time (together stage next after) refl) own.1
+
+  -- ## Every run
+
+  abbrev anything : Message → Bool
+  anything _ = true
+
+  may_miss_any : (missed : List Message) → all anything missed ≡ true
+  may_miss_any [] = refl
+  may_miss_any (_ ∷ rest) = may_miss_any rest
+
+  after_any_step :
+      (Ranked : ℕ → ThreadId → List Thread → World → Type 0)
+      (Goal Then : List Thread → World → Type 0) {now after : State}
+      → ((rank : ℕ) (helper : ThreadId) (threads : List Thread) (world : World)
+          → Ranked rank helper threads world
+          → Then threads world
+            × Covers anything (Advances Ranked Goal rank helper) helper threads world)
+      → ((threads : List Thread) (world : World) → Goal threads world → Then threads world)
+      → (rank : ℕ) (helper : ThreadId) → Step with_one_step.program now after
+      → UntilEnd (Ranked rank helper) now
+      → UntilEnd Then after
+  after_any_step Ranked Goal Then {now} {after} ranked at_goal rank helper step holds =
+      elim (after_fair_step with_one_step.program anything (Advances Ranked Goal rank helper) step
+        (may_miss_any (missed_writes step))
+        (until_end_more (Ranked rank helper)
+          (EachThread with_one_step.program anything (Advances Ranked Goal rank helper)) now
+          (λ threads world it. (ranked rank helper threads world it).1.each) holds)) [
+            | inl (same, _) ↦ subst (UntilEnd Then) same (
+                until_end_more (Ranked rank helper) Then now
+                  (λ threads world it. (ranked rank helper threads world it).0) holds)
+            | inr (moved, _, change) ↦
+                until_end_more (Advances Ranked Goal rank helper moved.0) Then after
+                  (λ threads world. elim [
+                    | arrives goal ↦ at_goal threads world goal
+                    | gets_closer {lower} {other} it _ ↦ (ranked lower other threads world it).0
+                    | marks_time it _ ↦ (ranked rank helper threads world it).0
+                  ])
+                  change
+          ]
+
+  abbrev HasStored : AccessId → View → List Thread → World → Type 0
+  HasStored access view threads world =
+      (rank : ℕ) × (helper : ThreadId) × Stored access view rank helper threads world
+
+  stays_stored : (access : AccessId) (view : View) (now : State) {after : State}
+      → Step with_one_step.program now after
+      → UntilEnd (HasStored access view) now
+      → UntilEnd (HasStored access view) after
+  stays_stored _ _ (halted _ _) (pauses _) holds = holds
+  stays_stored access view (running _ _) step (rank, helper, it) =
+      after_any_step (Stored access view) (Missed anything access view) (HasStored access view)
+        (λ own other _ _ still. ((own, other, still), stored_advances anything access view still))
+        (λ _ _ missed. (4, 0, missed.1)) rank helper step it
+
+  abbrev Invariant : List Thread → World → Type 0
+  Invariant threads world =
+      ((rank : ℕ) × (helper : ThreadId) × Waiting rank helper threads world)
+      ⊎ ((access : AccessId) × (view : View) × HasStored access view threads world)
+
+  is_kept : (now : State) {after : State}
+      → Step with_one_step.program now after
+      → UntilEnd Invariant now
+      → UntilEnd Invariant after
+  is_kept (halted _ _) (pauses _) holds = holds
+  is_kept (running _ _) step (inl (rank, helper, it)) =
+      after_any_step Waiting JustStored Invariant
+        (λ own other _ _ still. (inl (own, other, still), waiting_advances anything still))
+        (λ _ _ just. inr (just.0, just.1, (just.2, 0, just.4))) rank helper step it
+  is_kept (running threads world) {after} step (inr (access, view, it)) =
+      until_end_more (HasStored access view) Invariant after
+        (λ _ _ still. inr (access, view, still))
+        (stays_stored access view (running threads world) step it)
+
+  is_always_kept : {now after : State}
+      → Steps with_one_step.program now after
+      → UntilEnd Invariant now
+      → UntilEnd Invariant after
+  is_always_kept (no_steps _) holds = holds
+  is_always_kept {now} (first_step step rest) holds = is_always_kept rest (is_kept now step holds)
+
+  is_shown : (outcome : Outcome) (trace : List Event)
+      → UntilEnd Invariant (halted outcome trace)
+      → (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+  is_shown (returned _) trace same = (exited 0, calls_in trace,
+      subst (λ value. Shows (halted (returned value) trace) (exited 0) (calls_in trace)) same
+        has_returned)
+  is_shown (aborted _) _ _ = (_, _, has_aborted)
+  is_shown _ _ never = absurd never
+
+  -- ## Every fair run
+
+  still_stored : (run : Run with_one_step.program) (access : AccessId) (view : View) (now : ℕ)
+      → UntilEnd (HasStored access view) (run.state now)
+      → (least : ℕ)
+      → (later : ℕ) × least ≤ later × UntilEnd (HasStored access view) (run.state later)
+  still_stored _ _ _ now holds zero = (now, omega, holds)
+  still_stored run access view now holds (suc least) =
+      let (later, order, still) = still_stored run access view now holds least in
+      (suc later, omega only order,
+        stays_stored access view (run.state later) (run.step later) still)
+
+  has_to_end : (hangs : HangingCalls) (run : Run with_one_step.program)
+      → IsFair (in_calls hangs) run
+      → UntilEnd (Waiting 11 0) (run.state 0)
+      → ¬ ((time : ℕ) → IsRunning (run.state time))
+  has_to_end hangs run is_fair at_first endless =
+      let (now, has_stored) =
+        eventually Waiting JustStored (in_calls hangs) run is_fair endless anything 0
+          (λ time _. may_miss_any (missed_writes (run.step time)))
+          (λ _ _ _ _ it.
+            let covered = waiting_advances anything it in (covered.can_help hangs, covered.each))
+          12 11 0 0 omega omega at_first in
+      let (_, _, same, just) = while_running JustStored (run.state now) (endless now) has_stored in
+      let (access, view, first_rank, is_made, first) = just in
+      let (settled, misses_little) = is_fair.to_writes now in
+      let is_newer = λ (it : Message). leb (access_count (run.state now)) it.access in
+      let (later, is_late, still) =
+        still_stored run access view now
+          (subst (UntilEnd (HasStored access view)) same (first_rank, 0, first)) settled in
+      let (_, _, same_later, ranked) =
+        while_running (HasStored access view) (run.state later) (endless later) still in
+      let (last, has_missed) =
+        eventually (Stored access view) (Missed is_newer access view) (in_calls hangs) run is_fair
+          endless is_newer settled misses_little
+          (λ _ _ _ _ it.
+            let covered = stored_advances is_newer access view it in
+            (covered.can_help hangs, covered.each))
+          (suc ranked.0) ranked.0 ranked.1 later (omega only is_late) is_late
+          (subst (UntilEnd (Stored access view ranked.0 ranked.1)) same_later ranked.2) in
+      let (_, _, _, missed) =
+        while_running (Missed is_newer access view) (run.state last) (endless last) has_missed in
+      grind_qf only (missed.0, is_made, ap access_count same)
+
+at_start : {first : State}
+    → Starts with_one_step.program main first
+    → (places : Places) × UntilEnd (Waiting places 11 0) first
+at_start {first} starts =
+    let (places, same) =
+      starts_with_cells (λ cell. starts.0.of_static (id_of cell)) (digits 0 no_provenance) first
+        starts.1 in
+    (places,
+      subst (UntilEnd (Waiting places 11 0)) same
+        (alone (b_starts calling) (tidy (has_at_first places) refl)))
+
+one_step_is_safe : IsSafe (contended one_step_or)
+one_step_is_safe outcome trace (first, starts, steps) =
+    let (places, holds) = at_start {first = first} starts in
+    ∣ is_shown places outcome trace (
+      is_always_kept places steps (
+        until_end_more (Waiting places 11 0) (Invariant places) first (λ _ _ it. inl (11, 0, it))
+          holds)) ∣₁
+
+one_step_has_to_end : (hangs : HangingCalls) (behavior : Behavior)
+    → Allows (contended one_step_or) hangs behavior
+    → ¬ ((time : ℕ) → IsUnfinished (behavior time).status)
+one_step_has_to_end hangs _ allowed endless = ∥∥₁_elim allowed ⊥_prop λ it.
+    let (places, holds) = at_start {first = it.run.state 0} it.starts in
+    has_to_end places hangs it.run it.is_fair holds (keeps_termination it endless)

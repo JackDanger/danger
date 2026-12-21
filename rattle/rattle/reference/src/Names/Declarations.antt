@@ -1,0 +1,300 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- This step numbers a crate's items, binds their names and lists the imports.
+
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
+from Rattle.syntax.specs.Ast use Ast, Sort
+use Rattle.syntax.specs.Grammar as Grammar
+from Rattle.syntax.specs.Input use from_source, front
+from Rattle.syntax.specs.Notation use Rule, repeat
+from RattleLemmas.Options use and_then
+from RattleReference.Checks.Placement use check_placement, is_unsafe_in
+from RattleReference.Macros.Expansion use Call, derive_input, output_of, static_input
+from RattleReference.Macros.Pieces use inside
+from RattleReference.Names.Attributes use
+    attributes_of, defined_in, uses_in, visibility_in, visibility_of
+from RattleReference.Names.Bindings use is_named, name_binding, narrowest
+from RattleReference.Names.Dialect use is_rust_inside
+from RattleReference.Names.Items use
+    Id, Item, Items, NameBinding, Visibility, attribute, item, macros, members, push, put, to_item,
+    to_variant, types, values
+from RattleReference.Names.Macros use macro_named
+from RattleReference.Names.Outlines use
+    Segment, fields_of, heading, levels_of, lone, parameters_of, unqualified, written_variants
+from RattleReference.Prelude use
+    Action, Bool, List, Option, Result, String, Text, [], after_prefix, any, expect, false, filter,
+    find, flat_map, get, is_empty, is_some, last_or, length, lift, list_of, map, modify, no_fuel,
+    none, not, numbered, pure, same_list, same_text, skip, some, spells, suc, take, text, true,
+    try_flat_map, try_map, undecided, unwrap_or, when, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+    ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+
+pub data ImportKind : Type 0 where
+  named_import : (name : Text) → ImportKind  -- `use a::b as name`
+  self_import : (name : Text) → ImportKind  -- `use a::{self as name}`
+  glob_import : ImportKind
+
+pub record Import : Type 0 where
+  pub into : Id
+  pub visibility : Visibility
+  pub path : List Text
+  pub kind : ImportKind
+
+-- What has to wait until the rest of the crate is declared.
+pub data Pending : Type 0 where
+  an_import : Import → Pending
+  a_call : (parent : Item) (macro : Ast Sort.path) → Call → Pending
+  an_allocator : (root : Item) → Pending  -- the default one, if the crate needs it
+
+abbrev import_into : (here : Item) (path : List Text) → ImportKind → Import
+import_into here path kind = record {
+  into = here.parent;
+  visibility = here.visibility;
+  path = path;
+  kind = kind;
+}
+
+-- For an import, or for a group's list of them.
+abbrev imports_of : (here : Item) {s : Sort} → Ast s → (prefix : List Text) → List Import
+imports_of here (Ast.import_within name rest) prefix = imports_of here rest (prefix ++ [ name ])
+imports_of here (Ast.import_group group) prefix = imports_of here group prefix
+imports_of here (Ast.cons first rest) prefix =
+    imports_of here first prefix ++ imports_of here rest prefix
+imports_of here (Ast.import_name name alias) prefix =
+    let alias_or = unwrap_or alias in
+    if spells "self" name && not (is_empty prefix)
+    then [ import_into here prefix (self_import (alias_or (last_or name prefix))) ]
+    else [ import_into here (prefix ++ [ name ]) (named_import (alias_or name)) ]
+imports_of here Ast.import_all prefix = [ import_into here prefix glob_import ]
+imports_of _ _ _ = []
+
+-- Without braces, a struct or a variant is a value too.
+abbrev with_constructor : Ast Sort.fields → (as_value : Visibility) → NameBinding → List NameBinding
+with_constructor (Ast.named_fields _) _ type = [ type ]
+with_constructor _ as_value type =
+    [ type, record type { namespace = values; visibility = as_value } ]
+
+abbrev names_of : Item → Result (List NameBinding)
+names_of here =
+    let name = name_binding here.name here.visibility (to_item here.id) in
+    elim here.syntax [
+      | Ast.impl_item _ _ _ _ _ _ _ ↦ pure []
+      | Ast.extern_block _ _ ↦ pure []
+      | Ast.function_item _ _ _ _ _ _ _ _ ↦ pure [ name values ]
+      | Ast.macro_rules _ _ ↦ pure [ record (name macros) { visibility = take 1 here.address } ]
+      | Ast.const_item _ _ _ ↦ pure [ name values ]
+      | Ast.static_item _ _ _ _ ↦ pure [ name values ]
+      | Ast.struct_item _ _ _ fields ↦ do
+        limits ←
+            try_map (fields_of fields).1
+              (elim [ Ast.real_field _ seen _ _ _ ↦ visibility_of here.address seen | _ ↦ pure [] ])
+        pure (with_constructor fields (narrowest (here.visibility ∷ limits)) (name types))
+      | _ ↦ pure [ name types ]
+    ]
+
+abbrev names_of_variants : (enum : Item) → Result (List NameBinding)
+names_of_variants enum = do
+  try_flat_map (numbered (← written_variants enum.syntax)) λ (index, (name, fields)).
+      let as_type = name_binding name enum.visibility (to_variant enum.id index) types in
+      pure (with_constructor fields enum.visibility as_type)
+
+abbrev bind_in : (scope : Id) → List NameBinding → Action Items Unit
+bind_in id more = modify λ items.
+    let scope = item items id in put items (record scope { bindings = scope.bindings ++ more })
+
+abbrev is_built_in_derive : Text → Bool
+is_built_in_derive name =
+    any (λ it. spells it name)
+      [ "Clone", "Copy", "Default", "Drop", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd" ]
+
+-- The reference doesn't use the loose comparisons, so it leaves out their derives.
+abbrev is_loose_derive : Ast Sort.path → Bool
+is_loose_derive path =
+    any (λ (it : Segment). is_some (after_prefix "Loose" it.name)) (unqualified path)
+
+abbrev pub derive_macros : Ast Sort.attribute → List (Ast Sort.path)
+derive_macros (Ast.attribute_named _ name _ arguments) =
+    flat_map
+      (elim [
+        | Ast.named path ↦
+            if spells "derive" name
+              && not (is_built_in_derive (unwrap_or (lone path) []) || is_loose_derive path)
+            then [ path ]
+            else []
+        | _ ↦ []
+      ])
+      (list_of arguments)
+derive_macros _ = []
+
+abbrev is_redefined : Items → Item → Bool
+is_redefined items here = elim here.syntax [
+  | Ast.macro_rules _ _ ↦ any (is_named macros here.name) (item items here.parent).bindings
+  | _ ↦ false
+]
+
+-- No other macro can hide the library's.
+abbrev pub call_to : (library : String) (parent : Item) (macro : String) (input : Text) → Pending
+call_to library parent macro input =
+    let segment = λ (name : String). Ast.cons (Ast.plain_segment (text name) Ast.nil) in
+    a_call parent (Ast.plain_path (segment "::" (segment library (segment macro Ast.nil))))
+      (record { input = input; is_derive = false; locals = none })
+
+abbrev allocator_calls : Items → (parent here : Item) (source : Text) → Result (List Pending)
+allocator_calls items parent here source = elim (attribute here "global_allocator") [
+  | some _ ↦ do
+    when (is_empty source) (undecided "a global allocator is between braces")
+    let has_std = any (λ it. spells "std" (item items it).name) here.dependencies
+    let library = if has_std then "std" else "alloc"
+    pure [ call_to library parent "global_allocator" (static_input source) ]
+  | none ↦ pure []
+]
+
+abbrev rattle_externs : Ast Sort.declaration → List (Ast Sort.item)
+rattle_externs (Ast.extern_block _ members) = list_of members
+rattle_externs _ = []
+
+-- An item, with the source from its start on. One between braces has none, so it can't use a derive macro.
+abbrev pub Written : Type 0
+Written = Ast Sort.item × Text
+
+abbrev with_dialect : List Written → Item → Item
+with_dialect contents here = record here {
+  is_rust = is_rust_inside here.is_rust (map (λ (it : Written). it.0) contents);
+}
+
+abbrev with_sources : Rule (List Written)
+with_sources =
+    repeat MAX_FILE_BYTES is_empty
+      λ inner input. and_then (λ it. some ((it.0, front input), it.1)) (Grammar.item inner input)
+
+abbrev pub parse_items : Text → Result (List Written)
+parse_items source = expect "a syntax error" (Grammar.parse with_sources (from_source source))
+
+-- The items inside an item, and the length of their text if that is another file.
+abbrev pub Inside : Type 0
+Inside = List Written × Option ℕ
+
+abbrev without_sources : Ast (Sort.many Sort.item) → Result Inside
+without_sources members = pure (map (λ it. (it, [])) (list_of members), none)
+
+-- Each module's path from the root, and its items.
+abbrev pub Files : Type 0
+Files = List (List Text × Result Inside)
+
+abbrev pub parsed : List (List Text × Text) → Files
+parsed = map λ (path, source). (path, do pure ((← parse_items source), some (length source)))
+
+-- Items nest no deeper than their text is long, so that is the fuel.
+abbrev Declare : Type 0
+Declare = (fuel : ℕ) (parent : Item) → Written → Action Items (List Pending)
+
+mod _ (files : Files) where
+  abbrev written_inside : Items → Item → Result Inside
+  written_inside items here = elim here.syntax [
+    | Ast.trait_item _ _ _ _ members ↦ without_sources members
+    | Ast.impl_item _ _ _ _ _ _ members ↦ without_sources members
+    | Ast.module_item _ (Ast.some members) ↦ without_sources members
+    | Ast.module_item _ _ ↦ do
+      let path = map (λ id. (item items id).name) (skip 1 here.address)
+      (_, contents) ←
+          expect "a module has no file" (find (λ file. same_list same_text file.0 path) files)
+      contents
+    | _ ↦ pure ([], none)
+  ]
+
+  -- `other` is for the items of another text: a file, or what a macro wrote.
+  abbrev declare_item : (other : Declare) → Declare
+  declare_item _ (suc _) _ (Ast.declared _ _ _ (Ast.ghost_item _ _ _), _) = pure []
+  declare_item _ (suc _) _ (Ast.declared _ _ _ (Ast.ghost_use _), _) = pure []
+  declare_item _ (suc _) _ (Ast.declared _ _ _ (Ast.inner_attribute inner), _) =
+      lift (attributes_of false inner) >> pure []
+  declare_item other (suc _) parent (Ast.declared _ _ _ (Ast.macro_item path input), _) = do
+    let call : Call = record { input = inside (front input); is_derive = false; locals = none }
+    elim (macro_named (← get) false parent path) [
+      | none ↦ pure [ a_call parent path call ]
+      | some macro ↦ do
+        output ← lift (output_of macro call)
+        try_flat_map (← lift (parse_items output)) (other (length output) parent)
+    ]
+  declare_item other (suc fuel) parent (Ast.declared attributes seen modifiers syntax, source) = do
+    let id = (← get).count
+    let crate_name = (item (← get) parent.crate).name
+    let is_library =
+        parent.crate == 0
+        || spells "alloc" crate_name
+        || spells "os" crate_name
+        || spells "std" crate_name
+    defined ← lift (defined_in (list_of attributes))
+    let here : Item = record parent {
+      id = id;
+      name = if is_some defined then [] else (heading syntax).0;
+      parent = parent.id;
+      address = parent.address ++ elim syntax [ Ast.module_item _ _ ↦ [ id ] | _ ↦ [] ];
+      visibility = (← lift (visibility_in parent seen));
+      attributes =
+          filter (λ it. not (spells "derive" it.0) || is_built_in_derive it.1)
+            (← lift (try_flat_map (list_of attributes) (attributes_of is_library)));
+      uses = (← lift (try_flat_map (list_of attributes) uses_in));
+      defines = defined;
+      is_unsafe = is_unsafe_in parent modifiers syntax;
+      is_async = modifiers.is_async;
+      is_const = modifiers.is_const;
+      is_final = modifiers.is_final;
+      syntax = syntax;
+      bindings = [];
+      generics.parameters = parent.generics.parameters ++ parameters_of syntax;
+      generics.inherited = length parent.generics.parameters;
+      generics.levels = parent.generics.levels ++ levels_of syntax;
+    }
+    lift (check_placement parent here modifiers)
+    when (is_redefined (← get) here) (undecided "a module has two macros of one name")
+    elim syntax [
+      | Ast.use_item tree ↦ pure (map an_import (imports_of here tree []))
+      | _ ↦ do
+        modify λ old. push old here
+        when (not (is_some defined)) (lift (names_of here) >>= bind_in parent.id)
+        bind_in id (← lift (names_of_variants here))
+        when (is_some (attribute here "macro_export"))
+            (bind_in here.crate [ name_binding here.name [] (to_item id) macros ])
+        (contents, file) ← lift (written_inside (← get) here)
+        let around = with_dialect contents here
+        inner ←
+            try_flat_map contents
+              (elim file [ none ↦ declare_item other fuel around | some len ↦ other len around ])
+        externs ←
+            try_flat_map (rattle_externs here.syntax)
+              λ it. declare_item other fuel (record parent { is_extern = true }) (it, [])
+        items ← get
+        let call : Call = record { input = derive_input source; is_derive = true; locals = none }
+        pure (
+            inner
+            ++ externs
+            ++ (← lift (allocator_calls items parent here source))
+            ++ map (λ it. a_call parent it call) (flat_map derive_macros (list_of attributes)))
+    ]
+  declare_item _ _ _ _ = no_fuel
+
+  abbrev declare_within : (texts : ℕ) → Declare
+  declare_within zero _ _ _ = no_fuel
+  declare_within (suc texts) fuel parent written =
+      declare_item (λ len. declare_within texts len) fuel parent written
+
+  -- A macro may call itself without end. The compiler limits both its rounds and the calls in each.
+  abbrev declare : Declare
+  declare fuel parent written = do
+    let depth = (← get).effort.max_macro_depth
+    declare_within (suc (length files + depth * depth)) fuel parent written
+
+  abbrev pub declare_text : (parent : Item) (source : Text) → Action Items (List Pending)
+  declare_text parent source = do
+    try_flat_map (← lift (parse_items source)) (declare (length source) parent)
+
+  abbrev pub declare_file : Item → Action Items (List Pending)
+  declare_file here = do
+    (contents, file) ← lift (written_inside (← get) here)
+    let around = with_dialect contents here
+    pending ← try_flat_map contents (declare (unwrap_or file 0) around)
+    pure (if here.id == here.crate then an_allocator around ∷ pending else pending)
+
+  abbrev pub declare_crate : (root : Item) → Action Items (List Pending)
+  declare_crate root = modify (λ old. push old root) >> declare_file root

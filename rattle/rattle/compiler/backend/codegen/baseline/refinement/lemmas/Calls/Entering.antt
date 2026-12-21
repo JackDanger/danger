@@ -1,0 +1,777 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call statement, up to its callee's entry.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Running use
+    call_ends_low, end_is_low, forget_instruction, run_call, run_counted, symbol_is_low,
+    the_processor
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, set_flags, set_register, wrap
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use
+    HasDescriptor, Passing, Signature, Taken, after_arguments, by_address, descriptor_signature,
+    direct_passing, direct_signature, none_taken, type_of, type_size
+from Rattle.x64_refinement.specs.Instructions use
+    CallIndirect, Lea, Mem, Mov, R10, R11, Rax, Rbp, Rsp
+from Rattle.x64_refinement.specs.Internal.Call use
+    AreClosed, CallCode, CallDirectly, CallGeneric, CallThrough, FreeRoom, IsClosed, LocalAddress,
+    MakeCall, MakeRoom, PassDirectly, PassEach, PassWords, PointAtResult, callers_signature,
+    stack_room
+from Rattle.x64_refinement.specs.Internal.Codegen use CheckStack, argument_repr, operand_repr
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, below, local_repr, local_ty, passing_of, result_home, returning_of
+from Rattle.x64_refinement.specs.Internal.Generic use descriptor_depth
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, MayBuild, MayStop, along, assuming, at_address, at_core,
+    frame_base, go, passed, runner_of, the_context, the_declarations, unless_fault
+from Rattle.x64_refinement.specs.Lemmas.Calls.Arguments use
+    Reads, run_local_address, run_result_address
+from Rattle.x64_refinement.specs.Lemmas.Calls.Entry use
+    AimsAtCalls, CanCall, CanTake, Invoking, call_overflows, calling, enters_callee, place_of
+from Rattle.x64_refinement.specs.Lemmas.Calls.Outgoing use
+    IsReadyFor, Keeps, Making, frame_order, keeps_reflexive, keeps_transitive, r11_is_free,
+    rax_is_free, setting_keeps, takes_two_each, with_flags
+from Rattle.x64_refinement.specs.Lemmas.Calls.Passing use
+    AllPassed, HasRoomFor, ReadsAll, Settles, reads_all, run_pass_each
+from Rattle.x64_refinement.specs.Lemmas.Calls.Results use AfterCall, Takes
+from Rattle.x64_refinement.specs.Lemmas.Calls.Types use
+    TypeHasRepr, closed_returning, local_has_repr, needs_address, source_passing, value_passing
+from Rattle.x64_refinement.specs.Lemmas.Calls.Words use run_pass_each_word, word_passings
+from Rattle.x64_refinement.specs.Lemmas.Changes use CanAfford, is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, Ready, Scope, bounds, kept, lent_destination, local_place, own_destination, own_type,
+    result_part
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    constant_cases, effective-below, found_is_housed, run_check_stack, run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Tables.Descriptors use
+    points_to_function, run_descriptor, run_load_site
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    IsResolved, LeadsTo, choosing_code, reading_code, reads_below, run_load_known, seeing_cache
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use IsRunning, seeing
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use Flow, aborting, finish_with, or_fault, run_statement
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, callee_too_deep, read_callee, read_known
+from RattleDenotation.Intrinsics use as_c_callee, as_callee
+use RattleDenotation.Operations
+from RattleDenotation.Operations use Invocation, Op
+from RattleDenotation.Tables use if_late
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Function use CallsThen
+from RattleFunction.Operations use IsOverflowing, is_writable
+from RattleFunction.Processor use Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    FunctionId, FunctionRef, GenericArg, Local, Operand, Statement, constant, copy, from_table,
+    function, indirect, indirect_c, known, local_types, method, table_part, type_overflow
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value, ptr, to_c_function, to_function
+from RattleMachine.Thread use Computation, at_node
+from RattleTables.Table use uncallable
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, root-node, trigger-bind
+from RattleTrees.Tree use Tree, trigger, ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+lowered : (size : ℕ) (s : Core)
+    → size ≤ 2 ^ 63
+    → effective (below Rsp size) s ≡ wrap (s.register Rsp + 2 ^ 64 - size)
+lowered zero _ _ = omega only
+lowered (suc _) _ is_small = omega only is_small
+
+pub as_many_passings :
+    (plan : Plan) (at : Placement) (passings : List Passing) (sources : List Operand) (depth : ℕ)
+    (taken : Taken) (from to : ℕ)
+    → PassEach plan depth taken passings sources at from to
+    → length passings ≡ length sources
+as_many_passings _ _ [] [] _ _ _ _ _ = refl
+as_many_passings plan at (_ ∷ others) (_ ∷ rest) _ _ _ to code =
+    omega only (as_many_passings plan at others rest _ _ code.middle to code.rest)
+as_many_passings _ _ _ _ _ _ _ _ code = absurd code
+
+no_shallower : (depth : ℕ) (witness : GenericArg) (trait index : ℕ) (more : List GenericArg)
+    → depth ≤ descriptor_depth depth (method witness trait index more)
+no_shallower _ (known _) _ _ _ = omega only
+no_shallower _ (from_table _) _ _ [] = omega only
+no_shallower _ (from_table _) _ _ (_ ∷ _) = omega only
+no_shallower _ (table_part _ _) _ _ [] = omega only
+no_shallower _ (table_part _ _) _ _ (_ ∷ _) = omega only
+
+mod _ {linked : Linked} {this : Activation linked} (m : Making this) where
+  as_many_values : (sources : List Operand) (values : List Value)
+      → ReadsAll m sources values
+      → length (word_passings values) ≡ length sources
+  as_many_values [] [] _ = refl
+  as_many_values (_ ∷ others) (_ ∷ rest) are_read =
+      omega only (as_many_values others rest are_read.1)
+  as_many_values _ _ are_read = absurd are_read
+
+  mod _ {bytes : ℕ → ℕ} (frame : IsFrame m.scope m.locals m.heap.shared bytes) (target : Local)
+      (result : Concrete)
+      (has_result : concrete (the_context this) (local_ty this.plan target) ≡ some result) where
+    operand_passing : (source : Operand) (value : Value)
+        → Reads m source value
+        → IsClosed this.plan (argument_repr this.plan source)
+        → direct_passing (the_declarations this) (type_of value)
+          ≡ passing_of (operand_repr this.plan source)
+    operand_passing (copy local) value is_read is_closed =
+        source_passing this local value (frame.has_values local value is_read).can_hold.is_typed
+          is_closed
+    operand_passing (constant ty bits) value is_read is_closed =
+        value_passing this ty value (constant_cases (the_context this) ty bits value is_read).0
+          is_closed
+
+    pub is_callers_signature : (sources : List Operand) (values : List Value)
+        → ReadsAll m sources values
+        → AreClosed this.plan target sources
+        → direct_signature (the_declarations this) values result
+          ≡ callers_signature this.plan target sources
+    is_callers_signature [] [] _ is_closed =
+        ap (λ passing. record (callers_signature this.plan target []) { result = passing })
+          (closed_returning this (local_ty this.plan target) result has_result is_closed)
+    is_callers_signature (source ∷ others) (value ∷ rest) are_read are_closed =
+        let with_first : Passing → Signature → Signature =
+          λ first it. record it { parameters = first ∷ it.parameters } in
+        ap (with_first (direct_passing (the_declarations this) (type_of value)))
+          (is_callers_signature others rest are_read.1 are_closed.1)
+        ∙ ap (λ first. with_first first (callers_signature this.plan target others))
+            (operand_passing source value are_read.0 are_closed.0)
+    is_callers_signature _ _ are_read _ = absurd are_read
+
+  -- A call that is about to make room for its arguments.
+  pub record Begins (it : Invoking m) (sources : List Operand) (depth : ℕ) (s : Core) : Type 0 where
+    pub ready : Ready m.scope m.scope.bottom m.locals m.heap.shared (kept s)
+    pub is_rsp : m.rsp ≡ m.scope.bottom - stack_room (length sources)
+    pub is_deep : m.scope.depth ≤ depth
+    pub are_read : ReadsAll m sources it.values
+    pub has_descriptor : HasDescriptor m.heap.shared.tables.view it.callee (s.register R10)
+
+  target_has_repr : (it : Invoking m) → TypeHasRepr this (local_repr this.plan it.target) it.result
+  target_has_repr it = local_has_repr this it.target it.result it.has_result
+
+  pub can_push : (s : Core) {bytes : ℕ → ℕ}
+      → IsReadyFor m s
+      → IsWellFormed this.host.setting m.heap.shared.memory bytes
+      → AllPass
+          (is_writable this.host.setting m.heap.shared.memory m.heap.touched)
+          (range (s.register Rsp - 8) 8)
+  can_push s ready well_formed = record {
+    each = λ a low high. grind_qf only (
+        is_unreachable ready.frame well_formed a
+          (inr (inl (omega only (low, high, frame_order ready)))));
+    is_low = omega only (frame_order ready);
+  }
+
+  pub with_rax : (it : Invoking m) (s : Core) (word : ℕ)
+      → CanCall m it s
+      → CanCall m it (set_register Rax word s)
+  with_rax it s word can_call = record {
+    ready = can_call.ready;
+    is_aligned = can_call.is_aligned;
+    has_room = can_call.has_room;
+    has_arguments = λ t keeps.
+        can_call.has_arguments t (keeps_transitive (setting_keeps (rax_is_free _) word) keeps);
+    has_result_address = can_call.has_result_address;
+  }
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (m : Making this) (it : Invoking m) (sources : List Operand) (depth : ℕ) {from : ℕ} (to : ℕ)
+    (s : Core) (begins : Begins m it sources depth s) (may_stop : MayStop aim tree m.heap)
+    (rest : (t : Core)
+      → CanCall m it t
+      → m.rsp + stack_room (length sources) ≡ m.scope.bottom
+      → t.register R10 ≡ s.register R10
+      → At aim tree m.heap to t) where
+  -- Both ways make room, pass each argument, and then may point at the result.
+  pub run_passing : (passed pointed : ℕ)
+      → MakeRoom (length sources) at from passed
+      → length it.signature.parameters ≡ length sources
+      → ((t : Core)
+          → IsReadyFor m t
+          → HasRoomFor m (after_arguments it.signature.parameters none_taken)
+          → ((u : Core)
+              → Settles m depth this.plan.greatest_depth none_taken
+                  (after_arguments it.signature.parameters none_taken)
+                  (AllPassed m it.signature.parameters it.values none_taken)
+                  t u
+              → At aim tree m.heap pointed u)
+          → At aim tree m.heap passed t)
+      → ((it.aside ≡ none) × LocalAddress this.plan R11 it.target at pointed to)
+        ⊎ ((to ≡ pointed) × ¬ (it.signature.result ≡ by_address))
+        ⊎ ((deep : ℕ) × Is (Lea R11 (below Rbp deep)) at pointed to
+            × (deep ≤ this.plan.greatest_depth)
+            × (it.aside ≡ some (it.target, frame_base this - deep)))
+        ⊎ (Is (Mov R11 (Mem result_home)) at pointed to
+            × (it.aside ≡ none)
+            × (m.scope.outcome ≡ some it.target)
+            × (type_size (the_declarations this) it.result
+                ≡ type_size (the_declarations this) this.site.result_type))
+      → At aim tree m.heap from s
+  run_passing passed pointed makes_room has_length passes points =
+      by_test (ltb 3 (length sources))
+        (λ is_long.
+          let room = stack_room (length sources) in
+          let order = frame_order begins.ready in
+          let code : (Is (Lea Rsp (below Rsp room)) ▹ CheckStack) at from passed =
+            rw is_long at makes_room.code in
+          let t = set_register Rsp (effective (below Rsp room) s) s in
+          let is_lowered : t.register Rsp ≡ wrap (m.scope.bottom + 2 ^ 64 - room) =
+            omega only (lowered room s (omega only makes_room.fact), order.8) in
+          go code.first tt tt refl (
+            run_check_stack at passed {s = t} m.scope.bottom room code.rest
+              (ap (λ others. get_or others 4 0) begins.ready.keeps_others, omega only order,
+                omega only makes_room.fact, is_lowered)
+              (λ _. may_stop)
+              λ flags has_room.
+                with_room_made (set_flags flags t) refl refl (omega only (has_room, begins.is_rsp))
+                  (record {
+                    frame = begins.ready.frame;
+                    has_rsp = omega only (is_lowered, has_room, begins.is_rsp, order);
+                    has_rbp = begins.ready.has_rbp;
+                    keeps_others = begins.ready.keeps_others;
+                  })))
+        λ is_short.
+          let is_bottom : m.rsp ≡ m.scope.bottom = grind_qf only (is_short, begins.is_rsp) in
+          at_address (rw is_short at makes_room.code) (
+            with_room_made s refl refl (grind_qf only (is_short, is_bottom)) (
+              subst⁻¹ (λ rsp. Ready m.scope rsp m.locals m.heap.shared (kept s)) is_bottom
+                begins.ready))
+    where
+      with_room_made : (t : Core)
+          → t.bytes ≡ s.bytes
+          → t.register R10 ≡ s.register R10
+          → m.rsp + stack_room (length sources) ≡ m.scope.bottom
+          → IsReadyFor m t
+          → At aim tree m.heap passed t
+      with_room_made t same_bytes same_r10 is_below ready =
+          let all = after_arguments it.signature.parameters none_taken in
+          let has_room : HasRoomFor m all =
+            omega only (is_below, has_length, takes_two_each it.signature.parameters none_taken) in
+          passes t ready has_room λ u settles.
+            let finish : (v : Core)
+                → IsReadyFor m v
+                → Keeps m this.plan.greatest_depth all u v
+                → (it.signature.result ≡ by_address
+                    → (v.register R11 ≡ (place_of m it).start) × CanTake m it)
+                → At aim tree m.heap to v =
+              λ v is_ready keeps points_there.
+                rest v
+                  (record {
+                    ready = is_ready;
+                    is_aligned = omega only (is_below, ready.frame.is_scope.has_bottom.2);
+                    has_room = has_room;
+                    has_arguments = λ last later.
+                        let both = keeps_transitive keeps later in
+                        (settles.fact last both,
+                          subst⁻¹ (λ r10. HasDescriptor m.heap.shared.tables.view it.callee r10)
+                            (both.r10 ∙ settles.keeps.r10 ∙ same_r10) begins.has_descriptor);
+                    has_result_address = points_there;
+                  })
+                  is_below (keeps.r10 ∙ settles.keeps.r10 ∙ same_r10) in
+            elim points [
+              | inl (is_own, code) ↦
+                  run_local_address at m to u settles.ready (r11_is_free all) it.target code
+                    λ flags.
+                      finish _ settles.ready
+                        (with_flags flags
+                          (setting_keeps (r11_is_free all) (local_place m.scope it.target).start))
+                        λ _.
+                          let is_housed = found_is_housed code.first in
+                          (rw (is_own,
+                              own_destination m.scope it.target ready.frame.is_scope is_housed),
+                            inl (is_own, is_housed))
+              | inr (inl (is_empty, is_not_address)) ↦ at_address is_empty (
+                  finish u settles.ready keeps_reflexive
+                    λ is_address. absurd (is_not_address is_address))
+              | inr (inr (inl (deep, code, is_near, is_aside))) ↦
+                  let address = effective (below Rbp deep) u in
+                  let is_address : address ≡ frame_base this - deep =
+                    omega only
+                      (effective-below Rbp deep u (
+                          omega only (is_near, settles.ready.has_rbp, m.scope.places.is_ordered,
+                            m.scope.places.has_locals, bounds this)),
+                        settles.ready.has_rbp) in
+                  go code tt tt refl (
+                    finish _ settles.ready (setting_keeps (r11_is_free all) address)
+                      λ _. (rw is_aside is_address, inr (inr (ap is_some is_aside))))
+              | inr (inr (inr (code, is_own, is_out, same_size))) ↦
+                  run_result_address at m to u settles.ready it.target code is_out (
+                    finish _ settles.ready
+                      (setting_keeps (r11_is_free all) (result_part this).start)
+                      λ _. (rw (is_own, lent_destination m.scope it.target is_out),
+                        inr (inl (is_own, is_out, same_size))))
+            ]
+
+  either_way : {A B C : Type 0} → it.aside ≡ none → A ⊎ B → ((it.aside ≡ none) × A) ⊎ B ⊎ C
+  either_way is_own (inl first) = inl (is_own, first)
+  either_way _ (inr second) = inr (inl second)
+
+  run_pass_directly :
+      it.aside ≡ none
+      → PassDirectly this.plan depth it.target it.signature sources at from to
+      → At aim tree m.heap from s
+  run_pass_directly is_own code =
+      run_passing code.middle code.rest.middle code.first
+        (as_many_passings this.plan at it.signature.parameters sources depth none_taken _ _
+          code.rest.first)
+        (λ t ready has_room.
+          run_pass_each at m code.rest.middle it.signature.parameters sources it.values depth
+            none_taken t code.rest.first ready begins.is_deep begins.are_read has_room)
+        (either_way is_own (points it.signature.result code.rest.rest.code))
+    where
+      points : (passing : Passing)
+          → PointAtResult this.plan passing it.target at code.rest.middle to
+          → LocalAddress this.plan R11 it.target at code.rest.middle to
+            ⊎ ((to ≡ code.rest.middle) × ¬ (passing ≡ by_address))
+      points by_address pointing = inl pointing
+      points _ is_empty = inr (is_empty, λ same. cc only same)
+
+  run_pass_words :
+      it.aside ≡ none
+      → PassWords this.plan depth it.target sources at from to
+      → it.signature ≡ descriptor_signature (the_declarations this) it.values it.result
+      → At aim tree m.heap from s
+  run_pass_words is_own code is_words =
+      let are_words = ap (λ (own : Signature). own.parameters) is_words in
+      run_passing code.middle code.rest.middle code.first
+        (ap length are_words ∙ as_many_values m sources it.values begins.are_read)
+        (λ t ready.
+          subst⁻¹
+            (λ passings.
+              HasRoomFor m (after_arguments passings none_taken)
+              → ((u : Core)
+                  → Settles m depth this.plan.greatest_depth none_taken
+                      (after_arguments passings none_taken)
+                      (AllPassed m passings it.values none_taken) t u
+                  → At aim tree m.heap code.rest.middle u)
+              → At aim tree m.heap code.middle t)
+            are_words
+            (run_pass_each_word at m code.rest.middle sources it.values depth none_taken t
+              code.rest.first ready begins.is_deep begins.are_read))
+        (either_way is_own (
+          points (returning_of (local_repr this.plan it.target)) code.rest.rest λ is_address.
+            needs_address this (local_repr this.plan it.target) it.result (target_has_repr m it)
+              (sym (ap (λ (own : Signature). own.result) is_words) ∙ is_address)))
+    where
+      points : (passing : Passing)
+          → PointAtResult this.plan passing it.target at code.rest.middle to
+          → (it.signature.result ≡ by_address → passing ≡ by_address)
+          → LocalAddress this.plan R11 it.target at code.rest.middle to
+            ⊎ ((to ≡ code.rest.middle) × ¬ (it.signature.result ≡ by_address))
+      points by_address pointing _ = inl pointing
+      points _ is_empty needs = inr (is_empty, λ is_address. cc only (needs is_address))
+
+c_callee : (value : Value) (callee : Callee)
+    → as_c_callee value ≡ some callee
+    → (id : FunctionId) × (origin : ℕ) × (value ≡ ptr
+          (record { address = origin; provenance = to_c_function origin id }))
+      × (record { id = id; generic_args = [] } ≡ callee)
+c_callee (ptr record { address = address; provenance = to_c_function origin id }) callee finds =
+    let (is_origin, same) = only_if_found (eqb address origin) _ finds in
+    let is_at : address ≡ origin = grind_qf only is_origin in
+    (id, origin, ap (λ a. ptr (record { address = a; provenance = to_c_function origin id })) is_at,
+      same)
+c_callee _ _ finds = absurd (cc only finds)
+
+-- One call statement, whose operands MIR has read.
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (locals : Locals) (target : Local) (sources : List Operand) (values : List Value)
+    (result : Concrete) (rest : Flow → Computation) (middle to : ℕ)
+    (are_read : traverse (Expressions.read (the_context this) locals) sources ≡ some values)
+    (has_result : concrete (the_context this) (local_ty this.plan target) ≡ some result)
+    (frees : FreeRoom (length sources) at middle to)
+    (arrived : AimsAtCalls at aim scope none to rest) where
+  abbrev making : Heap → Making this
+  making h = record {
+    scope = scope;
+    rsp = scope.bottom - stack_room (length sources);
+    locals = locals;
+    heap = h;
+  }
+
+  abbrev invoking : (h : Heap) (callee : Callee) (way : ℕ) (signature : Signature)
+      → signature_in this.host.linking this.host.setting (Routine.function callee result way) values
+        ≡ signature
+      → Invoking (making h)
+  invoking h callee way signature has_signature = record {
+    callee = callee;
+    way = way;
+    values = values;
+    target = target;
+    aside = none;
+    is_aside = λ _ never. absurd (cc only never);
+    result = result;
+    signature = signature;
+    has_result = has_result;
+    has_signature = has_signature;
+  }
+
+  abbrev Enters : Callee → Heap → (from : ℕ) → Core → Type 0
+  Enters callee = At aim (calling this locals target rest callee values result)
+
+  call_directly : (h : Heap) (s : Core) (from depth : ℕ) (callee : Callee) (signature : Signature)
+      → CallDirectly this.plan depth target callee.id signature sources at from middle
+      → signature_in this.host.linking this.host.setting (Routine.function callee result 0) values
+        ≡ signature
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → scope.depth ≤ depth
+      → HasDescriptor h.shared.tables.view callee (s.register R10)
+      → Enters callee h from s
+  call_directly h s from depth callee signature code has_signature ready is_deep has_descriptor =
+      let m = making h in
+      let it = invoking h callee 0 signature has_signature in
+      run_pass_directly at m it sources depth code.middle s
+        (record {
+          ready = ready;
+          is_rsp = refl;
+          is_deep = is_deep;
+          are_read = reads_all m sources values are_read;
+          has_descriptor = has_descriptor;
+        })
+        (call_overflows aim h callee values result _)
+        (λ t can_call is_below _. assuming λ well_formed _. record {
+          from =
+              run_call code.rest.first (symbol_is_low at.image (Symbol.Function callee.id))
+                (omega only (frame_order can_call.ready)) (can_push m t can_call.ready well_formed)
+                λ junk.
+                  enters_callee at aim m it _ _ code.rest.middle to rest
+                    (with_rax m it t junk can_call)
+                    (this.host.is_linked.entry (Routine.function callee result 0))
+                    (call_ends_low code.rest.first)
+                    (record {
+                      count = length sources;
+                      middle = middle;
+                      takes = inl (refl, inl (code.first.rest.rest.fact, code.rest.rest));
+                      frees = frees;
+                      has_room = is_below;
+                    })
+                    arrived;
+        })
+        refl code.first
+
+  -- The callee's address is in `rax`.
+  call_rax : (h : Heap) (it : Invoking (making h)) (t : Core) (from back : ℕ) (symbol : Symbol)
+      → it.aside ≡ none
+      → Is (CallIndirect Rax) at from back
+      → CanCall (making h) it t
+      → (making h).rsp + stack_room (length sources) ≡ scope.bottom
+      → this.host.setting.image.entry (Routine.function it.callee it.result it.way)
+        ≡ some (at.image.address symbol)
+      → Takes this it.target it.signature.result at back middle
+      → At aim
+          (calling this locals it.target rest it.callee it.values it.result)
+          h from
+          (set_register Rax (at.image.address symbol) t)
+  call_rax h it t from back symbol is_own code can_call is_below is_entry takes =
+      assuming λ well_formed _. record {
+        from =
+            run_counted code
+              (symbol_is_low at.image symbol, omega only (frame_order can_call.ready))
+              (can_push (making h) t can_call.ready well_formed)
+              λ _ _.
+                enters_callee at aim (making h) it _ _ back to rest
+                  (with_rax (making h) it t (at.image.address symbol) can_call) is_entry
+                  (end_is_low code)
+                  (record {
+                    count = length sources;
+                    middle = middle;
+                    takes = inl (is_own, takes);
+                    frees = frees;
+                    has_room = is_below;
+                  })
+                  (rw is_own arrived);
+      }
+
+  call_resolved : (h : Heap) (s : Core) (from depth : ℕ) (callee : Callee)
+      → CallThrough this.plan depth target sources at from middle
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → scope.depth ≤ depth
+      → IsResolved this h.shared (s.register Rax) callee
+      → Enters callee h from s
+  call_resolved h s from depth callee code ready is_deep describes =
+      let m = making h in
+      let tail = code.rest.rest in
+      choosing_code _ callee describes λ choice id is_chosen leads has_descriptor has_thunk.
+        let it = invoking h callee (suc choice) _ refl in
+        go code.first tt tt refl (
+          run_pass_words at m it sources depth code.rest.middle
+            (set_register R10 (s.register Rax) s)
+            (record {
+              ready = ready;
+              is_rsp = refl;
+              is_deep = is_deep;
+              are_read = reads_all m sources values are_read;
+              has_descriptor = has_descriptor;
+            })
+            (call_overflows aim h callee values result _)
+            (λ t can_call is_below same_r10.
+              reading_code R10 id (subst⁻¹ (λ origin. LeadsTo this h origin id) same_r10 leads)
+                λ head. go tail.first tt head.can_read refl (
+                  at_core (ap (λ word. set_register Rax word t) (sym head.has_word)) (
+                    call_rax h it t _ _ (Symbol.Thunk id) refl tail.rest.first can_call is_below
+                      (this.host.is_linked.entry (Routine.function callee result (suc choice))
+                        ∙ rw (is_chosen, has_thunk) refl)
+                      (inr (result, target_has_repr m it, refl, tail.rest.rest)))))
+            refl code.rest.first refl)
+
+  -- The descriptor's code overflows, as MIR may in any call.
+  call_uncallable : (h : Heap) (s : Core) (from depth : ℕ) (callee : Callee)
+      → CallThrough this.plan depth target sources at from middle
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → scope.depth ≤ depth
+      → h.shared.tables.view.table_at (s.register Rax) ≡ some uncallable
+      → Enters callee h from s
+  call_uncallable h s from depth callee code ready is_deep is_at =
+      let m = making h in
+      let it = invoking h (record { id = callee.id; generic_args = [] }) 1 _ refl in
+      let tail = code.rest.rest in
+      let overflow_address = at.image.address (Symbol.Runtime Runtime.Overflow) in
+      go code.first tt tt refl (
+        run_pass_words at m it sources depth code.rest.middle (set_register R10 (s.register Rax) s)
+          (record {
+            ready = ready;
+            is_rsp = refl;
+            is_deep = is_deep;
+            are_read = reads_all m sources values are_read;
+            has_descriptor = λ never. absurd (omega only never);
+          })
+          (call_overflows aim h callee values result _)
+          (λ t can_call _ same_r10. seeing_cache λ cache. assuming λ well_formed words.
+            let has_code =
+              (cache.are_tables.tables (t.register R10) uncallable
+                (ap h.shared.tables.view.table_at same_r10 ∙ is_at)).2.1 in
+            run_load_known t overflow_address tail.first
+              (reads_below t cache R10 8 _ words
+                (has_code ∙ ap some this.host.has_table_runtime.data_agree.has_overflow))
+              (record {
+                from =
+                    run_counted tail.rest.first
+                      (symbol_is_low at.image (Symbol.Runtime Runtime.Overflow),
+                        omega only (frame_order can_call.ready))
+                      (can_push m t can_call.ready well_formed)
+                      λ _ _.
+                        forget_instruction
+                          ((call_overflows aim h callee values result _).stops _ _
+                            (this.host.is_linked.entry Routine.overflow)).from;
+              }))
+          refl code.rest.first refl)
+
+  call_through : (h : Heap) (s : Core) (from depth : ℕ) (callee : Callee)
+      → CallThrough this.plan depth target sources at from middle
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → scope.depth ≤ depth
+      → DescribedIn this h.shared.tables (to_function (s.register Rax) callee)
+      → Enters callee h from s
+  call_through h s from depth callee code ready is_deep (inl (inl is_at)) =
+      call_resolved h s from depth callee code ready is_deep (inl is_at)
+  call_through h s from depth callee code ready is_deep (inl (inr it)) =
+      call_uncallable h s from depth callee code ready is_deep it.0
+  call_through h s from depth callee code ready is_deep (inr is_constant) =
+      call_resolved h s from depth callee code ready is_deep (inr is_constant)
+
+  call_c : (h : Heap) (s : Core) (from : ℕ) (pointer : Operand) (callee : Callee)
+      → MakeCall this.plan scope.depth target (indirect_c pointer) sources at from middle
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → read_callee (the_context this) locals (indirect_c pointer) ≡ some callee
+      → Enters callee h from s
+  call_c h s from pointer callee whole ready finds =
+      let (value, is_read, is_callee) =
+        bind_found (Expressions.read (the_context this) locals pointer) _ finds in
+      let (id, origin, is_pointer, same) = c_callee value callee is_callee in
+      let m = making h in
+      let code = whole.code in
+      let all_read = reads_all m sources values are_read in
+      let it =
+        invoking h (record { id = id; generic_args = [] }) 0 _
+          (is_callers_signature m ready.frame target result has_result sources values all_read
+            whole.fact) in
+      subst (λ own. Enters own h from s) same
+        (run_pass_directly at m it sources scope.depth code.middle s
+          (record {
+            ready = ready;
+            is_rsp = refl;
+            is_deep = omega only;
+            are_read = all_read;
+            has_descriptor = λ never. absurd (omega only never);
+          })
+          (call_overflows aim h it.callee values result _)
+          (λ t can_call is_below _.
+            run_load_scalar at code.rest.middle can_call.ready Rax pointer _ code.rest.first
+              (is_read ∙ ap some is_pointer)
+              λ word represents.
+                at_core
+                  (ap (λ address. set_register Rax address t)
+                    (sym
+                      (represents.1 ∙ (this.host.is_linked.c_pointers origin id).0 represents.2)))
+                  (call_rax h it t _ _ (Symbol.Function id) refl code.rest.rest.first can_call
+                    is_below (this.host.is_linked.entry (Routine.function it.callee result 0))
+                    (inl (code.first.rest.rest.fact, code.rest.rest.rest))))
+          refl code.first)
+
+  call_function :
+      (h : Heap) (s : Core) (from : ℕ) (id : FunctionId) (arguments : List GenericArg)
+      (generic_args : List Concrete)
+      → MakeCall this.plan scope.depth target (function id arguments) sources at from middle
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → traverse (read_known (the_context this) locals) arguments ≡ some generic_args
+      → Enters (record { id = id; generic_args = generic_args }) h from s
+  call_function h s from id [] [] code ready _ =
+      call_directly h s from scope.depth _ _ code.code
+        (is_callers_signature (making h) ready.frame target result has_result sources values
+          (reads_all (making h) sources values are_read) code.fact)
+        ready (omega only) λ never. absurd (omega only never)
+  call_function _ _ _ _ [] (_ ∷ _) _ _ are_known = absurd (cc only are_known)
+  call_function h s from id (first ∷ others) generic_args (inr code) ready are_known =
+      run_load_site at code.middle ready Rax id (first ∷ others) generic_args code.first are_known
+        λ address is_descriptor.
+          call_resolved h (set_register Rax address s) code.middle scope.depth _ code.rest ready
+            (omega only) (inl is_descriptor)
+  call_function h s from id (first ∷ others) generic_args (inl whole) ready are_known =
+      with_signature (this.plan.signatures id) refl whole
+    where
+      with_signature : (found : Option Signature)
+          → this.plan.signatures id ≡ found
+          → CallGeneric this.plan found scope.depth target id
+              (first ∷ others)
+              sources at from middle
+          → Enters (record { id = id; generic_args = generic_args }) h from s
+      with_signature none _ code = absurd code
+      with_signature (some signature) is_declared code =
+          run_load_site at code.middle ready R10 id (first ∷ others) generic_args code.first
+            are_known
+            λ address is_descriptor.
+              let is_generic : eqb (length generic_args) 0 ≡ false = grind_qf only (
+                RattleTables.Proofs.Lists.traverse_length (read_known (the_context this) locals)
+                  (first ∷ others) generic_args are_known) in
+              call_directly h (set_register R10 address s) _ scope.depth _ signature code.rest
+                (rw is_generic (this.has_signatures id signature is_declared)) ready (omega only)
+                λ _. is_descriptor
+
+  make_call : (h : Heap) (s : Core) (from : ℕ) (name : FunctionRef) (callee : Callee)
+      → MakeCall this.plan scope.depth target name sources at from middle
+      → IsRunning this aim.frames
+      → (is_some (if_late name) ≡ true → MayBuild h)
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → callee_too_deep (the_context this) locals name ≡ false
+      → read_callee (the_context this) locals name ≡ some callee
+      → Enters callee h from s
+  make_call h s from (function id arguments) callee code _ _ ready _ finds =
+      let (generic_args, are_known, is_callee) =
+        bind_found (traverse (read_known (the_context this) locals) arguments) _ finds in
+      let same : record { id = id; generic_args = generic_args } ≡ callee = cc only is_callee in
+      subst (λ own. Enters own h from s) same
+        (call_function h s from id arguments generic_args code ready are_known)
+  make_call h s from (indirect_c pointer) callee code _ _ ready _ finds =
+      call_c h s from pointer callee code ready finds
+  make_call h s from (indirect pointer) callee code _ _ ready _ finds =
+      let (value, has_value, is_callee) =
+        bind_found (Expressions.read (the_context this) locals pointer) as_callee finds in
+      run_load_scalar at code.middle ready Rax pointer value code.first has_value λ word represents.
+        call_through h (set_register Rax word s) code.middle scope.depth callee code.rest ready
+          (omega only) (points_to_function this h.shared word value callee represents is_callee)
+  make_call h s from (method witness trait index more) callee code is_running budget ready has_depth
+        finds =
+      run_descriptor at code.middle ready (method witness trait index more) code.first
+        (λ _ never. absurd (cc only never)) is_running budget
+        (λ is_too_deep. absurd (cc only (has_depth, is_too_deep))) (λ _. ap is_some finds)
+        λ found tables t _ is_found now_ready is_descriptor.
+          let same : found ≡ callee = cc only (finds, is_found) in
+          call_through (seeing tables h) t code.middle
+            (descriptor_depth scope.depth (method witness trait index more)) callee code.rest
+            now_ready (no_shallower scope.depth witness trait index more)
+            (subst (λ it. DescribedIn this tables (to_function (t.register Rax) it)) same
+              is_descriptor)
+
+-- Only a method can be too deep, and then finding it aborts.
+too_deep :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {scope : Scope this} {from : ℕ}
+    (to : ℕ) (target : Local) (name : FunctionRef) (sources : List Operand) (locals : Locals)
+    (h : Heap) (s : Core) (next : Callee → Computation)
+    → MakeCall this.plan scope.depth target name sources at from to
+    → IsRunning this aim.frames
+    → (is_some (if_late name) ≡ true → MayBuild h)
+    → Ready scope scope.bottom locals h.shared (kept s)
+    → callee_too_deep (the_context this) locals name ≡ true
+    → At aim (aborting type_overflow >>= next) h from s
+too_deep at {this} to target (method witness trait index more) sources locals h s next code
+      is_running budget ready is_too_deep =
+    along (node-bind _ next) (
+      run_descriptor at code.middle ready (method witness trait index more) code.first
+        (λ _ never. absurd (cc only never)) is_running budget
+        (λ _. subst⁻¹ (λ n. IsOverflowing (at_node n this.site.callers)) (root-node _) tt)
+        (λ has_depth. absurd (cc only (has_depth, is_too_deep)))
+        λ _ _ _ has_depth _ _ _. absurd (cc only (has_depth, is_too_deep)))
+too_deep _ _ _ _ _ _ _ _ _ _ _ _ _ is_too_deep = absurd (cc only is_too_deep)
+
+-- The code reaches the callee's entry.
+pub before_call :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {scope : Scope this} {from : ℕ}
+    (to : ℕ) (target : Local) (callee : FunctionRef) (arguments : List Operand) (locals : Locals)
+    (h : Heap) (s : Core) (rest : Flow → Computation)
+    → CallCode this.plan scope.depth target callee arguments at from to
+    → CanAfford this aim.frames (if_late callee) h
+    → Ready scope scope.bottom locals h.shared (kept s)
+    → ((now : State (the_processor (runner_of this.host)))
+        → aim.goal.steps < now.steps
+        → aim.goal.instructions < now.instructions
+        → CallsThen
+            (the_processor (runner_of this.host))
+            this.host.setting
+            (AfterCall at scope none aim.frames to rest)
+            now
+        → aim.goal.Holds now)
+    → At aim
+        (run_statement
+            (the_context this)
+            (local_types this.plan.f)
+            (Statement.call target callee arguments)
+            locals
+          >>= rest)
+        h from s
+before_call at {this} {aim} {scope} {from} to target name sources locals h s rest code has_budget
+      ready arrived =
+    let context = the_context this in
+    let types = local_types this.plan.f in
+    let with_callee : Callee → Tree (Op ⊕ Operations.Call) Flow = λ callee.
+      or_fault (traverse (Expressions.read context locals) sources) >>= λ values.
+      or_fault (bind (get_elem? types target) (concrete context)) >>= λ result.
+      trigger (inr (Invocation.call callee values result))
+      >>= finish_with context types locals target in
+    let Goes : Bool → Type 0 = λ b.
+      At aim
+        (cond b (aborting type_overflow) (or_fault (read_callee context locals name)) >>= λ callee.
+          with_callee callee >>= rest)
+        h from s in
+    along (bind_assoc _ with_callee rest) (
+      by_test (callee_too_deep context locals name)
+        (λ is_too_deep. subst⁻¹ Goes is_too_deep (
+          too_deep at code.middle target name sources locals h s _ code.first has_budget.0
+            has_budget.1.may_build ready is_too_deep))
+        λ has_depth. subst⁻¹ Goes has_depth (
+          unless_fault (read_callee context locals name) λ callee finds.
+            along (bind_assoc _ _ rest) (
+              unless_fault (traverse (Expressions.read context locals) sources) λ values are_read.
+                along (bind_assoc _ _ rest) (
+                  unless_fault (bind (get_elem? types target) (concrete context)) λ result has_type.
+                    let (ty, is_local, is_result) =
+                      bind_found (get_elem? types target) _ has_type in
+                    along (bind_assoc _ _ rest ∙ trigger-bind _ _) (
+                      make_call at aim scope locals target sources values result rest code.middle to
+                        are_read (rw (own_type this.plan target ty is_local) is_result) code.rest
+                        arrived h s from name callee code.first has_budget.0 has_budget.1.may_build
+                        ready has_depth finds)))))

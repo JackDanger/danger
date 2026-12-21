@@ -1,0 +1,391 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- From a linear address to memory requests. An access is translated to the physical address of
+-- each byte, split into the pieces that are atomic, and issued piece by piece. Nothing here reads
+-- or writes registers, so these computations may be interleaved.
+use X86.Base.Address.{Loc, Loc-place, PAddr, Size32Up-wrap, lineBytes, overlap, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size32Up}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  accessesReorder, laterFaultFirst, linesTranslatedApart, loadsReorder, pagesTranslatedTwice,
+  partialStoreOnFault, storeTearsMidLine, storesReorder, tearAligned16, tearInLine, tearInsideLine,
+  tearInsideWord, tearIntoBytes, tearUnpromised, tornLoadTranslatesLate, tornMoveTranslatesLate,
+  wideStoresRepeat,
+}
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addBits, addNat, divNat, eqNat, false, min, modNat,
+  mulNat, none, ofDiscrete, some, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌,
+  ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Memory.{RmwKind, StoreKind}
+use X86.Machine.Prog.{
+  Prog, Unmodelled, anyUpTo, forM, mapM, pure, request, shows, showsIf, ◌>>=◌, ◌>>◌,
+}
+use X86.Machine.Prog.Exit.{raise, stuck}
+use X86.Machine.Prog.Prog.{exit, ret}
+use X86.Machine.Request.{Req}
+use X86.Sem.Interleave.{Prog-parAll, Prog-permute, Prog-reorder, Prog-shuffle}
+use X86.State.Interrupt.{Exception}
+use X86.State.Translation.{Access, Access-isShadow, AccessKind, Privilege, eqPrivilege}
+use X86.State.Translation.Translation.{ok, pageFault, unmodelled}
+use X86.Std.List
+
+-- Which atomicity promise covers an access. SDM 3A 11.1.1, APM 2 7.3.2.
+pub data Atomicity : Type 0 where
+  -- Atomic inside an aligned 8 bytes. Intel also promises up to 8 bytes inside a cache line, and
+  -- AMD, with AVX, 16 aligned bytes.
+  ordinary : Atomicity
+  -- As `ordinary`, for a vector move of 16 bytes or more that need not be aligned.
+  move : Atomicity
+  -- Atomic if 16 aligned bytes, on a processor with AVX.
+  alignedMove : Atomicity
+  -- Atomic inside an aligned 8 bytes.
+  nonTemporal : Atomicity
+  -- Atomic if aligned to its size, else two parts. SDM 2 and APM 3 MOVDIRI.
+  direct : Atomicity
+  -- A lane of a masked vector, for which nothing is promised.
+  lane : Atomicity
+  -- Only single bytes are atomic.
+  bytewise : Atomicity
+
+-- A vector move or non-temporal store.
+unfoldable pub Atomicity-isMove : Atomicity → Bool
+Atomicity-isMove move = true
+Atomicity-isMove alignedMove = true
+Atomicity-isMove nonTemporal = true
+Atomicity-isMove ordinary = false
+Atomicity-isMove direct = false
+Atomicity-isMove lane = false
+Atomicity-isMove bytewise = false
+
+-- All but `bytewise`, which may be cut between any bytes and land in any order.
+unfoldable pub Atomicity-isSingle : Atomicity → Bool
+Atomicity-isSingle bytewise = false
+Atomicity-isSingle _ = true
+
+-- The bytes at `loc` are those of an operand from byte `offset` on.
+pub record Piece : Type 0 where
+  pub offset : Nat
+  pub loc : Loc
+
+pub data MoveSource (n : Nat) : Type 0 where
+  value : (v : Bits n) → MoveSource n
+  memory : (loc : Loc) → MoveSource n
+
+-- One element of an instruction that stores several values.
+pub record DataMove (n : Nat) : Type 0 where
+  pub src : MoveSource n
+  pub dst : Loc
+
+-- Which accesses of a move may go ahead of older moves.
+pub data MoveOrder : Type 0 where
+  -- None.
+  inOrder : MoveOrder
+  -- Its loads.
+  loadsFree : MoveOrder
+  -- Its loads and stores.
+  free : MoveOrder
+
+instance abbrev pub eqMoveOrder : DecidableEq MoveOrder
+eqMoveOrder = ofDiscrete hlevel
+
+-- One atomic access of the move numbered `move`.
+pub record MovePart : Type 0 where
+  pub move : Nat
+  pub isStore : Bool
+  pub piece : Piece
+
+-- ## Translation
+
+unfoldable pub translate : (address : Bits 64) (acc : Access) → Prog PAddr
+translate address acc = do
+  let la = Size32Up-wrap acc.width address
+  elim (← request (Req.translate la acc)) [
+    | ok a ↦ pure a
+    | pageFault cause ↦ exit (raise (Exception.pageFault la acc cause))
+    | unmodelled ↦ exit (stuck Unmodelled.memory)
+  ]
+
+unfoldable pub translatePhysical : (a : PAddr) (kind : AccessKind) → Prog PAddr
+translatePhysical a kind = do
+  elim (← request (Req.translatePhysical a kind)) [
+    | ok b ↦ pure b
+    | pageFault cause ↦ exit (raise (
+          Exception.pageFault (0 # 64)
+            (record { kind = kind; privilege = Privilege.implicit; width = Size32Up.b64 }) cause))
+    | unmodelled ↦ exit (stuck Unmodelled.memory)
+  ]
+
+unfoldable pub locateInPage : (la : Bits 64) (size : Nat) (acc : Access) → Prog Loc
+locateInPage la size acc = do pure (List.range' (← translate la acc) size)
+
+-- An access in one page. The bytes after its first cache line may be translated on their own.
+unfoldable pub locateLines : (la : Bits 64) (size : Nat) (acc : Access) → Prog Loc
+locateLines la size acc = do
+  let first = lineBytes - Bits.toNat la % lineBytes
+  if size ≤ᵇ first then locateInPage la size acc else do
+    if (← shows linesTranslatedApart)
+        then do
+          head ← locateInPage la first acc
+          pure (head ++ (← locateInPage (la + Bits.ofNat 64 first) (size - first) acc))
+        else locateInPage la size acc
+
+-- An access may translate its pages twice and use the second result. The first may have set flags.
+unfoldable pub retried : (pages : Prog (List Loc)) → Prog (List Loc)
+retried pages = do first ← pages; if (← shows pagesTranslatedTwice) then pages else pure first
+
+-- Translate each page of an access, lowest first, except under `laterFaultFirst`, or under
+-- `accessesReorder` for implicit and shadow-stack accesses.
+unfoldable pub locate : (la : Bits 64) (size : Nat) (acc : Access) → Prog Loc
+locate la size acc = do
+  let first = min size (pageBytes - Bits.toNat la % pageBytes)
+  if first == size then locateLines la size acc else do
+    let starts =
+        List.map (λ x. first + pageBytes * x) (List.range ((size - first - 1) / pageBytes + 1))
+    let later = λ (k : Nat). locateInPage (la + Bits.ofNat 64 k) (min pageBytes (size - k)) acc
+    let system = acc.privilege == Privilege.implicit || Access-isShadow acc
+    let d = if system then accessesReorder else laterFaultFirst
+    pure (List.flatten
+          (← retried (Prog-parAll d (locateInPage la first acc ∷ List.map later starts))))
+
+-- ## Tearing
+
+unfoldable pub within : (block start size : Nat) → Bool
+within block start size = start % block + size ≤ᵇ block
+
+-- Whether `start` is a multiple of `size`, which divides 64.
+unfoldable pub aligned : (start size : Nat) → Bool
+aligned start size = start % 64 % size == 0
+
+-- The choice under which an access tears, if any.
+unfoldable pub tearing : (cpu : CpuModel) (atomicity : Atomicity) (start size : Nat) → Option Choice
+tearing cpu atomicity start size =
+    let aligned16 = size == 16 && within 16 start size && CpuModel-has cpu Feature.avx in
+    elim atomicity [
+      | ordinary ↦
+          if within 8 start size then none
+          else if size ≤ᵇ 8 && within lineBytes start size then some tearInLine
+          else if aligned16 then some tearAligned16
+          else some tearUnpromised
+      | move ↦ if aligned16 then some tearAligned16 else some tearUnpromised
+      | alignedMove ↦ if aligned16 then none else some tearUnpromised
+      | nonTemporal ↦ if within 8 start size then none else some tearUnpromised
+      | direct ↦ if aligned start size then none else some tearUnpromised
+      | lane ↦ if size ≤ᵇ 1 then none else some tearUnpromised
+      | bytewise ↦ if size ≤ᵇ 1 then none else some tearUnpromised
+    ]
+
+unfoldable pub tears : (cpu : CpuModel) (atomicity : Atomicity) (start size : Nat) → Prog Bool
+tears cpu atomicity start size = elim (tearing cpu atomicity start size) [
+  | none ↦ pure false
+  | some d ↦ shows d
+]
+
+unfoldable pub lineOffset : (start : Nat) → Nat
+lineOffset start = start % lineBytes
+
+-- Cut at addresses that are multiples of 8, or under `d` everywhere.
+unfoldable pub words : (d : Choice) (skew : Nat) → Prog (Nat → Bool)
+words d skew = do bytes ← shows d; pure λ k. bytes || (skew + k) % 8 == 0
+
+-- The finest cuts of an access that begins `skew` bytes into a line. An operand may be accessed
+-- in halves.
+unfoldable pub fineGrain : (atomicity : Atomicity) (skew size : Nat) → Prog (Nat → Bool)
+fineGrain atomicity skew size = elim atomicity as (λ _. Prog (Nat → Bool)) [
+  | bytewise ↦ pure λ _. true
+  | direct ↦ do last ← anyUpTo (size - 2); pure λ k. k == last + 1
+  | lane ↦ words tearIntoBytes skew
+  | _ ↦ do
+    let wordMove = Atomicity-isMove atomicity && skew % 8 == 0
+    starts ← words (if wordMove then tearInsideWord else tearIntoBytes) skew
+    pure λ k. starts k || 2 * k == size
+]
+
+-- The bytes that start a piece of a torn access.
+unfoldable pub grain :
+    (atomicity : Atomicity) (isStore : Bool) (skew size : Nat) → Prog (Nat → Bool)
+grain atomicity isStore skew size = do
+  fine ← if Atomicity-isSingle atomicity then shows tearInsideLine else pure true
+  if fine then fineGrain atomicity skew size else do
+    middle ← showsIf storeTearsMidLine isStore
+    pure λ k. (skew + k) % (if middle then lineBytes / 2 else lineBytes) == 0
+
+-- The order of the pieces of a torn access.
+unfoldable pub arrange :
+    {α : Type 0} (atomicity : Atomicity) (isStore : Bool) (ps : List α) → Prog (List α)
+arrange atomicity isStore ps =
+    if Atomicity-isSingle atomicity
+    then Prog-shuffle (if isStore then storesReorder else loadsReorder) ps
+    else Prog-permute ps
+
+-- Put `x`, numbered `k`, in a group of its own or in the first of the groups after it.
+unfoldable pub join :
+    {α : Type 0} (alone : Bool) (k : Nat) (x : α) → List (Nat × List α) → List (Nat × List α)
+join alone k x [] = [ (k, [ x ]) ]
+join alone k x (next ∷ rest) = if alone then (k, [ x ]) ∷ next ∷ rest else (k, x ∷ next.1) ∷ rest
+
+-- Elements numbered from `k`, in groups that end before each number that `starts` one. Each
+-- group comes with the number of its first element.
+unfoldable pub groups : {α : Type 0} (starts : Nat → Bool) (k : Nat) → List α → List (Nat × List α)
+groups starts k [] = []
+groups starts k (x ∷ rest) = join (starts (k + 1)) k x (groups starts (k + 1) rest)
+
+unfoldable pub cut : (starts : Nat → Bool) (p : Piece) → List Piece
+cut starts p =
+    List.map (λ g. record { offset = g.0; loc = g.1 })
+      (groups (λ k. starts (k - p.offset)) p.offset p.loc)
+
+unfoldable pub split :
+    (cpu : CpuModel) (atomicity : Atomicity) (isStore : Bool) (p : Piece) → Prog (List Piece)
+split cpu atomicity isStore p = do
+  let start = List.headD p.loc 0
+  if (← tears cpu atomicity start (List.length p.loc))
+      then do
+        arrange atomicity isStore
+            (cut (← grain atomicity isStore (lineOffset start) (List.length p.loc)) p)
+      else pure [ p ]
+
+-- The pieces of several accesses, mixed under `d`.
+unfoldable pub unordered :
+    (cpu : CpuModel) (atomicity : Atomicity) (isStore : Bool) (d : Choice) (ps : List Piece)
+    → Prog (List Piece)
+unordered cpu atomicity isStore d ps = do
+  Prog-shuffle d (List.flatten (← mapM (split cpu atomicity isStore) ps))
+
+-- ## Loads and stores
+
+unfoldable pub loadPiece : (n : Nat) (p : Piece) → Prog (Bits n)
+loadPiece n p = do pure (Bits.zext n (← request (Req.load p.loc)) <<< (8 * p.offset))
+
+unfoldable pub loadPieces : (n : Nat) (ps : List Piece) → Prog (Bits n)
+loadPieces n ps = do pure (List.foldl ◌|||◌ (0 # n) (← mapM (loadPiece n) ps))
+
+unfoldable pub storePiece : {n : Nat} (kind : StoreKind) (v : Bits n) (p : Piece) → Prog Unit
+storePiece kind v p = request (Req.store kind (Loc-place p.loc (v >>> (8 * p.offset))))
+
+-- The pieces of a store, once or twice. `n` is the width of the value given, even if fewer bytes
+-- are written.
+unfoldable pub mayRepeat : {α : Type 0} (n : Nat) (ps : List α) → Prog (List α)
+mayRepeat n ps = do
+  twice ← showsIf wideStoresRepeat (64 <ᵇ n && 1 <ᵇ List.length ps)
+  pure (if twice then ps ++ ps else ps)
+
+unfoldable pub storePieces : {n : Nat} (kind : StoreKind) (v : Bits n) (ps : List Piece) → Prog Unit
+storePieces {n} kind v ps = do forM (storePiece kind v) (← mayRepeat n ps)
+
+unfoldable pub load : (cpu : CpuModel) (atomicity : Atomicity) (n : Nat) (loc : Loc) → Prog (Bits n)
+load cpu atomicity n loc = do
+  loadPieces n (← split cpu atomicity false (record { offset = 0; loc = loc }))
+
+unfoldable pub store :
+    {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (kind : StoreKind) (loc : Loc) (v : Bits n)
+    → Prog Unit
+store cpu atomicity kind loc v = do
+  storePieces kind v (← split cpu atomicity true (record { offset = 0; loc = loc }))
+
+-- Never torn. Returns the old value.
+unfoldable pub rmw : {n : Nat} (who : RmwKind) (loc : Loc) (f : Bits n → Bits n) → Prog (Bits n)
+rmw {n} who loc f = do
+  pure (Bits.zext n (← request (Req.rmw who loc λ old. Bits.zext _ (f (Bits.zext n old)))))
+
+unfoldable pub locateGroup : (acc : Access) (la : Bits 64) (g : Nat × List Nat) → Prog Piece
+locateGroup acc la g = do
+  pure (record { offset = g.0; loc = (← locate (la + Bits.ofNat 64 g.0) (List.length g.1) acc) })
+
+-- The pieces of an access. All bytes are translated before any is accessed. Under `d` a torn access
+-- wider than 8 bytes may translate each just before its piece, again or, under `laterFaultFirst`,
+-- for the first time.
+unfoldable pub linearPieces :
+    (cpu : CpuModel) (atomicity : Atomicity) (isStore : Bool) (d : Choice) (acc : Access)
+    (la : Bits 64) (size : Nat)
+    → Prog (List (Prog Piece))
+linearPieces cpu atomicity isStore d acc la size = do
+  let whole : Prog Piece = do pure (record { offset = 0; loc = (← locate la size acc) })
+  if (← tears cpu atomicity (Bits.toNat la) size)
+      then do
+        late ← showsIf d (8 <ᵇ size)
+        each ← grain atomicity isStore (lineOffset (Bits.toNat la)) size
+        if late
+            then do
+              _ ← if (← shows laterFaultFirst) then pure [] else locate la size acc
+              arrange atomicity isStore
+                  (List.map (locateGroup acc la) (groups each 0 (List.range size)))
+            else do arrange atomicity isStore (List.map ret (cut each (← whole)))
+      else pure [ whole ]
+
+unfoldable pub loadLinear :
+    (cpu : CpuModel) (atomicity : Atomicity) (acc : Access) (la : Bits 64) (n : Nat) → Prog (Bits n)
+loadLinear cpu atomicity acc la n = do
+  ps ← linearPieces cpu atomicity false tornLoadTranslatesLate acc la (n / 8)
+  pure (List.foldl ◌|||◌ (0 # n) (← mapM (λ p. do loadPiece n (← p)) ps))
+
+unfoldable pub storeLinear :
+    {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (kind : StoreKind) (acc : Access)
+    (la : Bits 64) (v : Bits n)
+    → Prog Unit
+storeLinear {n} cpu atomicity kind acc la v = do
+  let late = if Atomicity-isMove atomicity then tornMoveTranslatesLate else partialStoreOnFault
+  ps ← linearPieces cpu atomicity true late acc la (n / 8)
+  forM (λ p. do storePiece kind v (← p)) (← mayRepeat n ps)
+
+-- ## Moves
+
+unfoldable pub sourcePieces :
+    {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) → MoveSource n → Prog (List Piece)
+sourcePieces cpu atomicity (value _) = pure []
+sourcePieces cpu atomicity (memory loc) =
+    split cpu atomicity false (record { offset = 0; loc = loc })
+
+unfoldable pub known : {n : Nat} → MoveSource n → Bits n
+known (value v) = v
+known {n} (memory _) = 0 # n
+
+unfoldable pub parts :
+    {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (m : DataMove n) (number : Nat)
+    → Prog (List MovePart)
+parts cpu atomicity m number = do
+  loads ← sourcePieces cpu atomicity m.src
+  stores ← split cpu atomicity true (record { offset = 0; loc = m.dst })
+  pure (
+      List.map (λ x. record { move = number; isStore = false; piece = x }) loads
+      ++ List.map (λ x. record { move = number; isStore = true; piece = x }) stores)
+
+unfoldable pub passes : (order : MoveOrder) (later earlier : MovePart) → Bool
+passes order later earlier =
+    let conflict =
+      (later.isStore || earlier.isStore) && overlap later.piece.loc earlier.piece.loc in
+    let free = if later.isStore then order == MoveOrder.free else order != MoveOrder.inOrder in
+    later.move != earlier.move && free && ! conflict
+
+-- The accesses of the moves in some order. Conflicting accesses keep their order.
+unfoldable pub schedule :
+    {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (order : MoveOrder) (ms : List (DataMove n))
+    → Prog (List MovePart)
+schedule cpu atomicity order ms = do
+  Prog-reorder (passes order)
+      (List.flatten (← mapM (λ x. parts cpu atomicity x.0 x.1) (List.zipIdx ms)))
+
+-- `values` holds what each move has loaded so far.
+unfoldable pub perform :
+    {n : Nat} (kind : StoreKind) (values : List (Bits n)) → List MovePart → Prog Unit
+perform kind values [] = pure tt
+perform {n} kind values (part ∷ rest) = elim part.isStore [
+  | true ↦ do
+    storePiece kind (List.getD values part.move (0 # n)) part.piece
+    perform kind values rest
+  | false ↦ do
+    v ← loadPiece n part.piece
+    perform kind (List.set values part.move (List.getD values part.move (0 # n) ||| v)) rest
+]
+
+unfoldable pub transfer :
+    {n : Nat} (cpu : CpuModel) (atomicity : Atomicity) (kind : StoreKind) (order : MoveOrder)
+    (ms : List (DataMove n))
+    → Prog Unit
+transfer cpu atomicity kind order ms = do
+  perform kind (List.map (λ m. known m.src) ms) (← schedule cpu atomicity order ms)

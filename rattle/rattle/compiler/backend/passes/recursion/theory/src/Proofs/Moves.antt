@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Checked moves don't fault, and leave the locals as a call would find them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Context use Context, gives, has_type, have_types
+from RattleDenotation.Denotation use run_body
+from RattleDenotation.Expressions use Locals, holds_of, read, update
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Body, Local, Operand, Ty, constant, copy, operand
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Copying.Agreement use update-other
+from RattleMirOptimizer.Proofs.Renaming use Kept, kept_found, unchanged, was_faulty
+from RattleRecursion.Moves use
+    Move, Origins, hold_arguments, is_passed_as, is_same_operand, moving, origin_of, pass_arguments,
+    pass_from
+from RattleRecursion.Owed use Join, is_same_type
+from RattleRecursion.Proofs.Gatherer use assigns
+from RattleRecursion.Proofs.Locals use
+    agree_at_start, both_hold, found_holding, is_not_gatherer, same_type_lem
+from RattleRecursion.Proofs.Setup use Agree, Case, types
+from RattleRecursion.Turning use is_gatherer
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+same_operand_lem : (a b : Operand) → is_same_operand a b ≡ true → a ≡ b
+same_operand_lem (copy a) (copy b) p = ap copy ((eqb-eq-true_iff a b).0 p)
+same_operand_lem (constant s m) (constant t n) p =
+    let (same_type, same_bits) = both_hold (is_same_type s t) (eqb m n) p in
+    λ i. constant (same_type_lem s t same_type i) ((eqb-eq-true_iff m n).0 same_bits i)
+same_operand_lem _ _ never = absurd (false≢true never)
+
+either_holds : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either_holds true _ _ = inl refl
+either_holds false _ p = inr p
+
+mod _ (context : Context) (old : Locals) where
+  -- The operands have these values.
+  data Reads : List Operand → List Value → Type 0 where
+    reads_none : Reads [] []
+    reads_next : {first : Operand} {value : Value} {rest : List Operand} {values : List Value}
+        → read context old first ≡ some value
+        → Reads rest values
+        → Reads (first ∷ rest) (value ∷ values)
+
+  reads_of : (arguments : List Operand) (values : List Value)
+      → traverse (read context old) arguments ≡ some values
+      → Reads arguments values
+  reads_of [] values p = subst (Reads []) (some-injective [] values p) reads_none
+  reads_of (first ∷ rest) values p =
+      let (value, q, later) = bind_found (read context old first) _ p in
+      let (others, r, same) = bind_found (traverse (read context old) rest) _ later in
+      subst (Reads (first ∷ rest)) (some-injective (value ∷ others) values same)
+        (reads_next q (reads_of rest others r))
+
+  passed_value : (it : Operand) (ty : Ty) {arguments : List Operand} {values : List Value}
+      → Reads arguments values
+      → (parameters : List Ty) → have_types context values parameters ≡ true
+      → is_passed_as it ty arguments parameters ≡ true
+      → (value : Value) × (read context old it ≡ some value) × (has_type context value ty ≡ true)
+  passed_value _ _ reads_none _ _ never = absurd (false≢true never)
+  passed_value _ _ (reads_next _ _) [] never _ = absurd (false≢true never)
+  passed_value it ty (reads_next {first} {value} {rest} {values} p later) (own ∷ parameters) typed
+        passed =
+      let (has, have) =
+        both_hold (has_type context value own) (have_types context values parameters) typed in
+      elim (either_holds (is_same_operand it first && is_same_type ty own)
+        (is_passed_as it ty rest parameters) passed) [
+          | inl here ↦
+              let (a, b) = both_hold (is_same_operand it first) (is_same_type ty own) here in
+              (value, ap (read context old) (same_operand_lem it first a) ∙ p,
+                ap (has_type context value) (same_type_lem ty own b) ∙ has)
+          | inr further ↦ passed_value it ty later parameters have further
+        ]
+
+  abbrev Follow : Origins → Locals → Type 0
+  Follow origins now = (x : Local) → Kept (read context old (origins x)) (now x)
+
+  follows_operand : (origins : Origins) (now : Locals)
+      → Follow origins now
+      → (it : Operand) → Kept (read context old (origin_of origins it)) (read context now it)
+  follows_operand _ _ h (copy x) = h x
+  follows_operand _ _ _ (constant _ _) = unchanged refl
+
+  follows_move : (origins : Origins) (now : Locals) (x : Local) (it : Operand) (value : Value)
+      → read context old it ≡ some value
+      → Follow origins now
+      → Follow (λ y. cond (eqb y x) it (origins y)) (update now x value)
+  follows_move origins now x it value p h y = by_test (eqb y x)
+    where
+      by_test :
+          (b : Bool) → Kept (read context old (cond b it (origins y))) (cond b (some value) (now y))
+      by_test true = unchanged p
+      by_test false = h y
+
+  held_values : (origins : Origins) (now : Locals)
+      → Follow origins now
+      → {arguments : List Operand} {values : List Value} → Reads arguments values
+      → (first : Local) (parameters : List Ty)
+      → hold_arguments origins first arguments parameters ≡ true
+      → (index : ℕ) → Kept (get_elem? values index) (now (first + index))
+  held_values _ _ _ reads_none _ _ _ _ = was_faulty refl
+  held_values _ _ _ (reads_next _ _) _ [] never _ = absurd (false≢true never)
+  held_values origins now h (reads_next {first = argument} p _) first (_ ∷ _) held zero =
+      let same = same_operand_lem (origins first) argument (both_hold _ _ held).0 in
+      let at : first ≡ first + 0 = omega in
+      unchanged (sym (kept_found (h first) (ap (read context old) same ∙ p)) ∙ ap now at)
+  held_values origins now h (reads_next {values} _ later) first (_ ∷ parameters) held (suc index) =
+      let at : suc first + index ≡ first + suc index = omega in
+      subst (λ x. Kept (get_elem? values index) (now x)) at
+        (held_values origins now h later (suc first) parameters (both_hold _ _ held).1 index)
+
+mod _ (c : Case) (arguments : List Operand) (rest : Body) (so_far : Value) (old : Locals)
+    (values : List Value) (reads : Reads c.context old arguments values)
+    (typed : have_types c.context values c.f.parameters ≡ true) where
+  abbrev Gathered : Locals → Type 0
+  Gathered now = (it : Join) → c.join ≡ some it → now it.gatherer ≡ some so_far
+
+  is_spared : (b : Bool) → not b ≡ true → b ≡ false
+  is_spared b p = grind_qf
+
+  moves_from : (moves : List Move) (origins : Origins) (now : Locals)
+      → pass_from
+          (types c)
+          c.f.parameters
+          (λ local. not (is_gatherer c.join local))
+          arguments origins moves
+        ≡ true
+      → Follow c.context old origins now
+      → Gathered now
+      → (moved : Locals) × (run_body c.context (types c) (moving moves rest) now
+          ≡ run_body c.context (types c) rest moved)
+        × ((x : Local) → Kept (get_elem? values x) (moved x))
+        × Gathered moved
+  moves_from [] origins now passes h gathered = (now, refl,
+      λ x.
+        let at : 0 + x ≡ x = omega in
+        subst (λ y. Kept (get_elem? values x) (now y)) at
+          (held_values c.context old origins now h reads 0 c.f.parameters passes x),
+      gathered)
+  moves_from ((x, source) ∷ others) origins now passes h gathered =
+      let it = origin_of origins source in
+      let (may, checked) = both_hold (not (is_gatherer c.join x)) _ passes in
+      let is_argument = λ (ty : Ty). is_passed_as it ty arguments c.f.parameters in
+      let (fits, later) = both_hold (holds_of (get_elem? (types c) x) is_argument) _ checked in
+      let (ty, declared, passed) = found_holding (get_elem? (types c) x) is_argument fits in
+      let (value, was, has) = passed_value c.context old it ty reads c.f.parameters typed passed in
+      let is = kept_found (follows_operand c.context old origins now h source) was in
+      let (moved, runs, holds, still) =
+        moves_from others (λ y. cond (eqb y x) it (origins y)) (update now x value) later
+          (follows_move c.context old origins now x it value was h)
+          λ join p.
+            update-other now x join.gatherer value (is_not_gatherer c join x p (is_spared _ may))
+            ∙ gathered join p in
+      (moved,
+        assigns c.context (types c) x ty (operand source) value (moving others rest) now refl
+            declared (λ i. bind (is i) gives) has
+          ∙ runs,
+        holds, still)
+
+pub moves_pass :
+    (c : Case) (arguments : List Operand) (moves : List Move) (rest : Body) (so_far : Value)
+    (assigned : List Local) (new old : Locals) (values : List Value)
+    → pass_arguments
+        (types c)
+        c.f.parameters
+        (λ local. not (is_gatherer c.join local))
+        arguments moves
+      ≡ true
+    → Agree c so_far assigned new old
+    → traverse (read c.context old) arguments ≡ some values
+    → have_types c.context values c.f.parameters ≡ true
+    → (moved : Locals) × (run_body c.context (types c) (moving moves rest) new
+        ≡ run_body c.context (types c) rest moved)
+      × Agree c so_far [] moved (get_elem? values)
+moves_pass c arguments moves rest so_far _ new old values passes agree found typed =
+    let (moved, runs, holds, gathered) =
+      moves_from c arguments rest so_far old values (reads_of c.context old arguments values found)
+        typed moves copy new passes agree.carries λ it p. (agree.gathers it p).0 in
+    let fresh = agree_at_start c values so_far typed λ it p. (agree.gathers it p).2 in
+    (moved, runs,
+      record {
+        carries = holds;
+        unset = fresh.unset;
+        parameters = fresh.parameters;
+        variables = fresh.variables;
+        typed = fresh.typed;
+        gathers = λ it p. (gathered it p, (fresh.gathers it p).1, (fresh.gathers it p).2);
+      })

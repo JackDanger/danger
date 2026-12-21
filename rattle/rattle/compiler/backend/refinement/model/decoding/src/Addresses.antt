@@ -1,0 +1,79 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How ModRM, SIB and a displacement name an address in 64-bit mode.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleX86Decoding.Decoding use user_dialect
+from RattleX86Decoding.Heads use address_size
+from X86.Base.Bits use Bits, Byte
+from X86.Config.Config use CpuModel
+from X86.Decode.DecodeM use
+    DecodeState, ModrmAddress, PrefixField, TupleType-unscaled, eqPrefixField, mem, usualSeg
+from X86.Decode.Head use Head, modOf, regOf, rmOf
+from X86.Decode.Parser use Parser, signed
+from X86.Init use
+    Bool, List, Option, [], eqNat, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.State.Regs use Gpr, Gpr-ofNumber, eqGpr
+from X86.Std.List use filter, getD
+from X86.Std.Option use bind
+from X86.Syntax.Operand use AddrOrigin, Address, Scale
+
+abbrev pub decoder_state :
+    CpuModel
+    → (has_apx : Bool) → Head
+    → (modrm : Option Byte) → Option ModrmAddress
+    → (unused : List PrefixField) → DecodeState
+decoder_state cpu has_apx head modrm address unused = record {
+  dialect = user_dialect cpu has_apx;
+  head = record head { modrm = modrm };
+  tuple = TupleType-unscaled;
+  address = address;
+  unused = unused;
+}
+
+-- SIB has its scale, index and base where ModRM has its mode, register and base. So `last` is SIB
+-- if there is one, and otherwise ModRM again.
+abbrev pub has_no_base : (modrm last : Byte) → Bool
+has_no_base modrm last = modOf modrm == 0 && rmOf last == 5
+
+abbrev pub displacement_parser : (mode : ℕ) (has_no_base : Bool) → Parser (Bits 64)
+displacement_parser mode has_no_base =
+    if mode == 1 then signed 8 else signed (if has_no_base || mode == 2 then 32 else 0)
+
+abbrev pub scale_of : (exponent : ℕ) → Scale
+scale_of exponent = getD [ Scale.x1, Scale.x2, Scale.x4 ] exponent Scale.x8
+
+abbrev pub address_parts :
+    Head → (modrm : Byte) (has_sib : Bool) (last : Byte) (displacement : Bits 64) → ModrmAddress
+address_parts head modrm has_sib last displacement = record {
+  base = if has_no_base modrm last then none else some (Gpr-ofNumber (rmOf last + head.b));
+  index = if has_sib then some (regOf last + head.x) else none;
+  scale = scale_of (modOf last);
+  disp = displacement;
+  ripRelative = has_no_base modrm last && ! has_sib;
+}
+
+-- The stack pointer can't be an index, so its number stands for none.
+abbrev pub address_of : Head → ModrmAddress → Address
+address_of head parts =
+    let index = bind parts.index λ number.
+      let gpr = Gpr-ofNumber number in
+      if gpr == Gpr.rsp then none else some (record { reg = gpr; scale = parts.scale }) in
+    record {
+      origin = if parts.ripRelative then AddrOrigin.rip else AddrOrigin.regs parts.base index;
+      disp = parts.disp;
+      seg = usualSeg parts.base;
+      addressSize = address_size head;
+    }
+
+-- Just after ModRM, the decoder takes an address from the bytes, and remembers its parts.
+abbrev pub ReadsAddress :
+    DecodeState → (bytes : List Byte) → ModrmAddress → Address → (rest : List Byte) → Type 0
+ReadsAddress state bytes parts address rest =
+    let after = record state {
+      address = some parts;
+      unused = filter (◌!= PrefixField.x4) state.unused;
+    } in
+    Parser-feed (mem state) bytes ≡ some ((address, after), rest)

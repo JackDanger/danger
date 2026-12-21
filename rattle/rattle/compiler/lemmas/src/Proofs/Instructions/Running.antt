@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What follows from an instruction having run.
+
+from Prim.Native.Nat use ℕ
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use
+    Destination, Outcome, Source, move, perform, read, read_all, reading0, reading1, reading2,
+    reading3, to_counted, to_mem, to_spread, write, write_all, write_back
+from RattleLemmas.Memory use allowed, can_write, store_bytes
+from RattleLemmas.Processor use Architecture, Core, set_flags, set_mem, store_lanes
+from RattleLemmas.Proofs.Options use by_bind
+from RattleLists.Cases use by_test, none_or_some, same_some
+from RattleLists.Options use bind-some
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ## It read its operands, and wrote the outcome
+
+mod _ {I : Architecture} where
+  unfolding perform
+
+  pub reading0_ran :
+      (writes : List (Destination I)) (f : I.Flags → Outcome I) (core : Core I) {after : Core I}
+      → perform (reading0 writes f) core ≡ some after
+      → write_back core writes (f core.flags) ≡ some after
+  reading0_ran _ _ _ ran = ran
+
+  -- Once the first operand is read, what remains is an instruction with one fewer.
+  first_read :
+      {Goal : Type 0} (a : Source I) (rest : List (Source I)) (writes : List (Destination I))
+      (run : List ℕ → I.Flags → Outcome I) (core : Core I) {after : Core I}
+      → perform (record { reads = a ∷ rest; writes = writes; run = run }) core ≡ some after
+      → ((x : ℕ)
+          → read core a ≡ some x
+          → perform
+              (record { reads = rest; writes = writes; run = λ others. run (x ∷ others) })
+              core
+            ≡ some after
+          → Goal)
+      → Goal
+  first_read a rest _ _ core ran next =
+      by_bind (read_all core (a ∷ rest)) _ ran λ values all_read written.
+        by_bind (read core a) _ all_read λ x first later.
+          by_bind (read_all core rest) _ later
+            λ others rest_read same. next x first (rw (rest_read, same_some same) written)
+
+mod _ {I : Architecture} {Goal : Type 0} where
+  pub reading1_ran :
+      (a : Source I) (writes : List (Destination I)) (f : ℕ → I.Flags → Outcome I) (core : Core I)
+      {after : Core I}
+      → perform (reading1 a writes f) core ≡ some after
+      → ((x : ℕ)
+          → read core a ≡ some x
+          → write_back core writes (f x core.flags) ≡ some after
+          → Goal)
+      → Goal
+  reading1_ran a writes f core ran next =
+      first_read a _ writes _ core ran
+        λ x first rest. next x first (reading0_ran writes (f x) core rest)
+
+  pub reading2_ran :
+      (a b : Source I) (writes : List (Destination I)) (f : ℕ → ℕ → I.Flags → Outcome I)
+      (core : Core I) {after : Core I}
+      → perform (reading2 a b writes f) core ≡ some after
+      → ((x y : ℕ)
+          → read core a ≡ some x
+          → read core b ≡ some y
+          → write_back core writes (f x y core.flags) ≡ some after
+          → Goal)
+      → Goal
+  reading2_ran a b writes f core ran next =
+      first_read a _ writes _ core ran
+        λ x first rest. reading1_ran b writes (f x) core rest λ y. next x y first
+
+  pub reading3_ran :
+      (a b c : Source I) (writes : List (Destination I)) (f : ℕ → ℕ → ℕ → I.Flags → Outcome I)
+      (core : Core I) {after : Core I}
+      → perform (reading3 a b c writes f) core ≡ some after
+      → ((x y z : ℕ)
+          → read core a ≡ some x
+          → read core b ≡ some y
+          → read core c ≡ some z
+          → write_back core writes (f x y z core.flags) ≡ some after
+          → Goal)
+      → Goal
+  reading3_ran a b c writes f core ran next =
+      first_read a _ writes _ core ran
+        λ x first rest. reading2_ran b c writes (f x) core rest λ y z. next x y z first
+
+mod _ {I : Architecture} where
+  pub wrote_one :
+      (before : ℕ → ℕ) (to : Destination I) (value : ℕ) (unused : List ℕ) (core : Core I)
+      {after : Core I}
+      → write_all before [ to ] (value ∷ unused) core ≡ some after
+      → write before core to value ≡ some after
+  wrote_one before to value _ core wrote = sym (bind-some (write before core to value)) ∙ wrote
+
+  pub perform-move : (from : Source I) (to : Destination I) (f : ℕ → ℕ) (core : Core I)
+      → perform (move from to f) core ≡ (read core from >>= λ x. write core.gpr core to (f x))
+  unfolding perform
+  perform-move from to f core = elim (none_or_some (read core from)) [
+    | inl faults ↦ rw faults refl
+    | inr (x, got) ↦ rw got (bind-some (write core.gpr core to (f x)))
+  ]
+
+  pub move_ran :
+      {Goal : Type 0} (from : Source I) (to : Destination I) (f : ℕ → ℕ) (core : Core I)
+      {after : Core I}
+      → perform (move from to f) core ≡ some after
+      → ((x : ℕ) → read core from ≡ some x → write core.gpr core to (f x) ≡ some after → Goal)
+      → Goal
+  move_ran from to f core ran =
+      by_bind (read core from) (λ x. write core.gpr core to (f x))
+        (sym (perform-move from to f core) ∙ ran)
+
+-- ## The flags can be set before a write or after it
+
+mod _ {I : Architecture} (flags : I.Flags) where
+  store_lanes-set_flags : (core : Core I) (size : ℕ) (places : List (Option ℕ)) (value : ℕ)
+      → store_lanes (set_flags core flags) size places value
+        ≡ (store_lanes core size places value >>= λ next. some (set_flags next flags))
+  unfolding store_lanes
+  store_lanes-set_flags _ _ [] _ = refl
+  store_lanes-set_flags core size (none ∷ rest) _ = store_lanes-set_flags core size rest _
+  store_lanes-set_flags core size (some address ∷ rest) value =
+      let next = set_mem core (store_bytes core.mem size address value) in
+      by_test (allowed can_write core.perm size address)
+        (λ is. rw is (store_lanes-set_flags next size rest _)) λ is. rw is refl
+
+  pub write-set_flags : (before : ℕ → ℕ) (core : Core I) (to : Destination I) (value : ℕ)
+      → write before (set_flags core flags) to value
+        ≡ (write before core to value >>= λ next. some (set_flags next flags))
+  write-set_flags before core (to_mem place size) _ =
+      by_test (allowed can_write core.perm size (I.address before place)) (λ is. rw is refl)
+        λ is. rw is refl
+  write-set_flags before core (to_counted place register) _ =
+      by_test (allowed can_write core.perm (before register) (I.address before place))
+        (λ is. rw is refl) λ is. rw is refl
+  write-set_flags _ core (to_spread _) _ = store_lanes-set_flags core _ _ _
+  write-set_flags _ _ _ _ = refl
+
+pub wrote_before_flags :
+    {I : Architecture} {Goal : Type 0} (before : ℕ → ℕ) (to : Destination I) (value : ℕ)
+    (unused : List ℕ) (core : Core I) (flags : I.Flags) {after : Core I}
+    → write_all before [ to ] (value ∷ unused) (set_flags core flags) ≡ some after
+    → ((next : Core I)
+        → write before core to value ≡ some next
+        → some (set_flags next flags) ≡ some after
+        → Goal)
+    → Goal
+wrote_before_flags before to value unused core flags wrote =
+    by_bind (write before core to value) (λ next. some (set_flags next flags))
+      (sym (write-set_flags flags before core to value)
+        ∙ wrote_one before to value unused (set_flags core flags) wrote)

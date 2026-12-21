@@ -1,0 +1,290 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What operands show in each lane, and the operations that move lanes of any type.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use eqb-refl
+from Rattle.machine.specs.Sizes use width as Number-width
+from Rattle.machine.types use Width
+from Rattle.o3_lanes.specs.Lanes use
+    Bits, Fact, HasFlag, HasTop, IsArrayOf, IsLane, IsOfScalars, IsVectorOf, Shows, flag_of,
+    lane_view
+from Rattle.o3_rules.specs.Lemmas.Values.Lanes use each_gives_less, lanes_can_give
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use unless_none, when_true
+from Rattle.o3_tracking.specs.Numbers use CanGive, int_type
+from Rattle.o3_tracking.specs.Reading.Vectors use CanFollow, CanOperate
+from Rattle.x64_refinement.specs.Lemmas.Operands use constant_cases
+from Rattle.x64_refinement.specs.Lemmas.Places.Encodings use from_values-to_values
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type
+from RattleDenotation.Expressions use Locals, read, scalar_value
+from RattleDenotation.Vectors use
+    as_index, as_vector, build, for_lanes, is_active, just, lane_of, top_bit
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, Ty
+from RattleLanguage.Types use scalar, simd_of
+from RattleLanguage.Value use Value, aggregate, int, is_signed, to_values, width
+from RattleLemmas.Words use sign_bit
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub lanes_are_scalars : (ty : Ty) → IsOfScalars (IsLane ty)
+lanes_are_scalars (Ty.int _) _ _ (_, is, _, _) = ap as_vector is
+lanes_are_scalars (Ty.float _) _ _ (is, _) = ap as_vector is
+lanes_are_scalars _ _ _ never = absurd never
+
+same_top : (w : Width) (signed : Bool) (n : ℕ)
+    → leb (2 ^ (width (int_type w signed) - 1)) n ≡ sign_bit (Number-width w) n
+same_top Width.W8 true _ = refl
+same_top Width.W8 false _ = refl
+same_top _ true _ = refl
+same_top _ false _ = refl
+
+made_is_scalar : (ty : Ty) (bits : ℕ) (value : Value)
+    → constant_value ty bits ≡ some value
+    → as_vector value ≡ none
+made_is_scalar (Ty.maybe_nan format) bits _ found = sym (ap as_vector (only_if_found _ _ found).1)
+made_is_scalar Ty.raw_pointer _ _ found = sym (ap as_vector (some-injective _ _ found))
+made_is_scalar Ty.unit _ _ found = sym (ap as_vector (only_if_found _ _ found).1)
+made_is_scalar Ty.bool _ _ found = sym (ap as_vector (only_if_found _ _ found).1)
+made_is_scalar (Ty.int _) _ _ found = sym (ap as_vector (only_if_found _ _ found).1)
+made_is_scalar (Ty.float _) _ _ found = sym (ap as_vector (only_if_found _ _ found).1)
+made_is_scalar _ _ _ never = absurd (cc only never)
+
+pub constant_is_scalar : (context : Context) (ty : Ty) (bits : ℕ) (value : Value)
+    → scalar_value context ty bits ≡ some value
+    → as_vector value ≡ none
+constant_is_scalar context ty bits value found =
+    elim (constant_cases context ty bits value found).1 [
+      | inl (own, makes) ↦ made_is_scalar own bits value makes
+      | inr (_, (_, same)) ↦ sym (ap as_vector same)
+    ]
+
+pub has_top : (w : Width) (signed : Bool) (bits : ℕ) (value : Value)
+    → IsLane (Ty.int (int_type w signed)) bits value
+    → HasTop w bits value
+has_top w signed _ _ (n, is, _, same) top found =
+    sym (some-injective _ top (sym (ap top_bit is) ∙ found)) ∙ same_top w signed _ ∙ rw same
+
+pub has_flag : (w : Width) (signed : Bool) (bits : ℕ) (value : Value)
+    → IsLane (Ty.int (int_type w signed)) bits value
+    → HasFlag w bits value
+has_flag w signed bits value lane flag found =
+    let (_, is, _, _) = lane in
+    has_top w signed bits value lane flag (ap top_bit is ∙ sym (ap flag_of is) ∙ found)
+
+either : (Is : Fact) (test : Bool) (x y : ℕ) (a b : Value)
+    → Is x a
+    → Is y b
+    → Is (cond test x y) (cond test a b)
+either _ true _ _ _ _ is _ = is
+either _ false _ _ _ _ _ is = is
+
+abbrev flag_in : (lane : ℕ) → Value → Option Bool
+flag_in lane = elim [
+  | Value.int ty (pos bits) ↦
+      only_if (not (is_signed ty) && ltb lane (width ty)) (eqb (bits / 2 ^ lane % 2) 1)
+  | _ ↦ none
+]
+
+flag_is : (lane : ℕ) (value : Value) (active : Bool)
+    → flag_in lane value ≡ some active
+    → (ty : Mir.IntTy) × (n : ℕ) × (value ≡ Value.int ty (pos n))
+      × (active ≡ eqb (n / 2 ^ lane % 2) 1)
+flag_is _ (Value.int ty (pos n)) _ found = (ty, n, refl, sym (only_if_found _ _ found).1)
+flag_is _ _ _ never = absurd (cc only never)
+
+mod _ (context : Context) (locals : Locals) (count : ℕ) where
+  pub shows_vector : (Is : Fact) (ty : Ty) (bits : Bits) (local : Local) (value : Value)
+      → locals local ≡ some value
+      → IsVectorOf ty count Is bits value
+      → Shows context locals Is count bits (Mir.copy local)
+  shows_vector _ ty _ local _ found (values, is, (counted, each)) index own _ seen =
+      let whole = aggregate (simd_of (scalar ty) count) 0 (to_values values) in
+      let listed : lane_of count index whole ≡ get_elem? values index =
+        rw (from_values-to_values values, counted, eqb-refl count) in
+      each index own
+        (sym listed ∙ sym (ap (λ it. bind it (lane_of count index)) (found ∙ ap some is)) ∙ seen)
+
+  pub shows_scalar : (Is : Fact) (bits : ℕ) (source : Operand)
+      → IsOfScalars Is
+      → ((value : Value) → read context locals source ≡ some value → Is bits value)
+      → Shows context locals Is count (λ _. bits) source
+  shows_scalar _ _ (Mir.constant _ _) _ holds _ value _ seen = holds value seen
+  shows_scalar Is bits (Mir.copy local) alone holds index value _ seen =
+      let (own, found, is) = bind_found (locals local) (lane_of count index) seen in
+      let lane = holds own found in
+      let itself : lane_of count index own ≡ some own = rw (alone bits own lane) in
+      subst (Is bits) (some-injective _ _ (sym itself ∙ is)) lane
+
+  pub shows_alike : (Is : Fact) (bits other : Bits) (source : Operand)
+      → ((index : ℕ) → index < count → bits index ≡ other index)
+      → Shows context locals Is count bits source
+      → Shows context locals Is count other source
+  shows_alike Is _ _ _ same shows index value inside seen =
+      subst (λ it. Is it value) (same index inside) (shows index value inside seen)
+
+  abbrev lane_at : Operand → (index : ℕ) → Option Value
+  lane_at source index = bind (read context locals source) (lane_of count index)
+
+  abbrev lane_as : Ty → Operand → (index : ℕ) → Option Value
+  lane_as ty source index =
+      bind (lane_at source index) λ value. only_if (has_type context value ty) value
+
+  seen_so : (source : Operand) (index : ℕ) (value : Value)
+      → lane_at source index ≡ some value
+      → read context (lane_view locals count index) source ≡ some value
+  seen_so (Mir.copy _) _ _ found = found
+  seen_so (Mir.constant ty bits) index value found =
+      let (own, is_read, is) =
+        bind_found (scalar_value context ty bits) (lane_of count index) found in
+      let itself : lane_of count index own ≡ some own =
+        rw (constant_is_scalar context ty bits own is_read) in
+      is_read ∙ sym itself ∙ is
+
+  seen_as : (ty : Ty) (source : Operand) (index : ℕ) (value : Value)
+      → lane_as ty source index ≡ some value
+      → read context (lane_view locals count index) source ≡ some value
+  seen_as ty source index value found =
+      let (own, is_read, checked) = bind_found (lane_at source index) _ found in
+      seen_so source index own is_read
+      ∙ ap some (only_if_found (has_type context own ty) own checked).1
+
+  mod _ (destination ty : Ty)
+      (is_vector : concrete context destination ≡ some (simd_of (scalar ty) count)) (Is : Fact)
+      (bits : Bits) where
+    pub builds : (nans : ℕ) (action : (lane_type : Ty) (count lane : ℕ) → Option Action)
+        → ((index : ℕ) → index < count → CanGive (Is (bits index)) (action ty count index))
+        → CanFollow (IsVectorOf ty count Is bits) (build context locals destination nans action)
+    builds _ action each = rw is_vector (
+        each_gives_less (for_lanes count (action ty count))
+          {Less = λ values.
+            IsVectorOf ty count Is bits
+              (aggregate (simd_of (scalar ty) count) 0 (to_values values))}
+          (λ values lanes. (values, refl, lanes))
+          (lanes_can_give count (action ty count) (λ index. Is (bits index)) each))
+
+    -- This is also how a scalar is spread.
+    pub copies : (source : Operand)
+        → Shows context locals Is count bits source
+        → CanOperate context locals
+            (IsVectorOf ty count Is bits)
+            destination
+            (Mir.each_lane (Mir.Rvalue.operand source))
+    copies source shows = (0,
+        builds 0 _ λ index inside.
+          unless_none (CanGive (Is (bits index))) tt
+            (read context (lane_view locals count index) source) gives
+            λ value. shows index value inside)
+
+    pub selects_by : (w : Width) (tops first second : Bits) (mask a b : Operand)
+        → Shows context locals (HasTop w) count tops mask
+        → Shows context locals Is count first a
+        → Shows context locals Is count second b
+        → ((index : ℕ)
+            → index < count
+            → bits index
+              ≡ cond (sign_bit (Number-width w) (tops index)) (first index) (second index))
+        → CanOperate context locals
+            (IsVectorOf ty count Is bits)
+            destination
+            (Mir.VectorOp.select (Mir.top_bits mask) a b)
+    selects_by w _ _ _ mask a b shows_mask shows_a shows_b each = (0,
+        builds 0 _ λ index inside.
+          let Gives = CanGive (Is (bits index)) in
+          unless_none Gives tt (bind (lane_at mask index) top_bit) _ λ active tested.
+            unless_none Gives tt (lane_as ty a index) _ λ x has_a.
+              unless_none Gives tt (lane_as ty b index) _ λ y has_b.
+                let (lane, found, top) = bind_found (lane_at mask index) top_bit tested in
+                let is_top =
+                  shows_mask index lane inside (seen_so mask index lane found) active top in
+                rw (each index inside, ← is_top)
+                  (either Is active _ _ x y (shows_a index x inside (seen_as ty a index x has_a))
+                    (shows_b index y inside (seen_as ty b index y has_b))))
+
+    pub selects : (w : Width) (signed : Bool) (tops first second : Bits) (mask a b : Operand)
+        → Shows context locals (IsLane (Ty.int (int_type w signed))) count tops mask
+        → Shows context locals Is count first a
+        → Shows context locals Is count second b
+        → ((index : ℕ)
+            → index < count
+            → bits index
+              ≡ cond (sign_bit (Number-width w) (tops index)) (first index) (second index))
+        → CanOperate context locals
+            (IsVectorOf ty count Is bits)
+            destination
+            (Mir.VectorOp.select (Mir.top_bits mask) a b)
+    selects w signed tops first second mask a b shows_mask =
+        selects_by w tops first second mask a b
+          λ index value inside seen. has_top w signed _ value (shows_mask index value inside seen)
+
+    pub selects_by_bits : (flags : ℕ) (first second : Bits) (mask a b : Operand)
+        → ((own : Mir.IntTy) (n : ℕ)
+            → read context locals mask ≡ some (Value.int own (pos n))
+            → n ≡ flags)
+        → Shows context locals Is count first a
+        → Shows context locals Is count second b
+        → ((index : ℕ)
+            → index < count
+            → bits index ≡ cond (eqb (flags / 2 ^ index % 2) 1) (first index) (second index))
+        → CanOperate context locals
+            (IsVectorOf ty count Is bits)
+            destination
+            (Mir.VectorOp.select (Mir.set_bits mask) a b)
+    selects_by_bits flags _ _ mask a b has_flags shows_a shows_b each = (0,
+        builds 0 _ λ index inside.
+          let Gives = CanGive (Is (bits index)) in
+          unless_none Gives tt
+            (is_active context locals destination 0 (Mir.set_bits mask) count index) _
+            λ active tested. unless_none Gives tt (lane_as ty a index) _ λ x has_a.
+              unless_none Gives tt (lane_as ty b index) _ λ y has_b.
+                let (value, found, is_set) = bind_found (read context locals mask) _ tested in
+                let (own, n, is, same) = flag_is index value active is_set in
+                rw (each index inside, ← has_flags own n (found ∙ ap some is), ← same)
+                  (either Is active _ _ x y (shows_a index x inside (seen_as ty a index x has_a))
+                    (shows_b index y inside (seen_as ty b index y has_b))))
+
+    pub sets_lane : (first : Bits) (place new : ℕ) (source position value : Operand)
+        → Shows context locals Is count first source
+        → bind (read context locals position) as_index ≡ some place
+        → ((it : Value) → read context locals value ≡ some it → Is new it)
+        → ((index : ℕ) → index < count → bits index ≡ cond (eqb index place) new (first index))
+        → CanOperate context locals
+            (IsVectorOf ty count Is bits)
+            destination
+            (Mir.set_lane source position value)
+    sets_lane _ place _ source _ value shows has_place is_new each = (0,
+        builds 0 _ λ index inside.
+          let Gives = CanGive (Is (bits index)) in
+          rw has_place (
+            unless_none Gives tt (lane_as ty source index) _ λ old has_old.
+              unless_none Gives tt (read context locals value) _ λ it found.
+                when_true Gives tt (ltb place count) _ λ _. rw (each index inside) (
+                  either Is (eqb index place) _ _ it old (is_new it found)
+                    (shows index old inside (seen_as ty source index old has_old)))))
+
+  mod _ (destination ty : Ty) (Is : Fact) (bits : Bits) (source : Operand) (value : Value)
+      (found : read context locals source ≡ some value) where
+    pub reads_array :
+        IsArrayOf ty count Is bits value
+        → CanOperate context locals
+            (IsVectorOf ty count Is bits)
+            destination
+            (Mir.from_array source)
+    reads_array (values, is, lanes) = (0, rw (found, is) (values, refl, lanes))
+
+    pub gets_lane : (position : Operand) (place : ℕ)
+        → IsVectorOf ty count Is bits value
+        → bind (read context locals position) as_index ≡ some place
+        → CanOperate context locals (Is (bits place)) destination (Mir.get_lane source position)
+    gets_lane _ place (values, is, (_, each)) has_place = (0,
+        rw (found, is, has_place, from_values-to_values values)
+          (unless_none (CanFollow (Is (bits place))) tt (get_elem? values place) just (each place)))

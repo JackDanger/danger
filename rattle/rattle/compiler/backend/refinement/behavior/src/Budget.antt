@@ -1,0 +1,71 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- How much an executable may ask of the operating system.
+--
+-- MIR's machine may always fail to map pages or start a thread, but an executable has to have been
+-- refused. Nothing bounds the stack or witness tables yet, so an executable may overflow wherever
+-- MIR may.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleDenotation.Operations use map_file, on_world, plain, remap_pages, spawn
+from RattleDenotation.Program use Program
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from RattleLinuxInputs.Inputs use Inputs
+from RattleMachine.Fairness use Run, mover
+from RattleMachine.Thread use Thread, at_node
+from RattleMemory.Memory use ThreadId
+from RattleTrees.Node use op
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond
+from std.Logic use inl
+from std.Option use Option, none, some
+
+-- How a program is run. Sizes are in bytes. With the sizes that spawns name, the first two limit
+-- what an executable may ask for. Nothing promises that a program gets this much.
+pub record RuntimeConfig : Type 0 where
+  pub stack_size : ℕ  -- the default for a thread
+  pub thread_overhead : ℕ  -- what a thread takes besides its stack
+  pub table_space : ℕ  -- loaded with the file, so no theorem uses it
+  pub uses_avx512 : Bool  -- only an `asm fn` does, and then the processor needs it
+  pub inputs : Option Inputs  -- none until it is launched
+
+-- What a program asks of the operating system.
+pub data Resource : Type 0 where
+  mapped_bytes unmappings new_threads : Resource
+
+-- Whole pages. A size that Linux rejects outright counts as zero, and needn't be asked for.
+abbrev pub bytes_for : (size : ℕ) → ℕ
+bytes_for size = cond (leb size (2 ^ 47 - 8192)) ((max 1 size + 4095) / 4096 * 4096) 0
+
+-- The most that starting a thread may take. Asking for 0 means the default.
+abbrev pub thread_size : RuntimeConfig → (asked : ℕ) → ℕ
+thread_size config asked =
+    bytes_for (cond (eqb asked 0) config.stack_size asked) + config.thread_overhead
+
+-- The most that a thread's next step may ask for. Asking for more could provoke a refusal.
+abbrev pub asks : RuntimeConfig → Thread → Resource → ℕ
+asks _ (at_node (op (inl (on_world (plain (map_pages size)))) _) _) mapped_bytes = bytes_for size
+-- Advice about the new pages can split a mapping.
+asks _ (at_node (op (inl (on_world (plain (map_pages _)))) _) _) unmappings = 1
+asks _ (at_node (op (inl (on_world (plain (unmap_pages _ _)))) _) _) unmappings = 1
+asks _ (at_node (op (inl (on_world (remap_pages _ _ size))) _) _) mapped_bytes = bytes_for size
+asks _ (at_node (op (inl (on_world (remap_pages _ _ _))) _) _) unmappings = 1
+asks _ (at_node (op (inl (on_world (map_file _ _ size))) _) _) mapped_bytes = bytes_for size
+asks config (at_node (op (inl (spawn _ asked)) _) _) mapped_bytes = thread_size config asked
+asks _ (at_node (op (inl (spawn _ _)) _) _) _ = 1
+asks _ _ _ = 0
+
+-- What a run has used so far.
+abbrev pub Usage : Type 0
+Usage = Resource → ℕ
+
+abbrev pub usage_after : RuntimeConfig → Option (ThreadId × Thread) → Usage → Usage
+usage_after config (some (_, thread)) used = λ resource. used resource + asks config thread resource
+usage_after _ none used = used
+
+mod _ {program : Program} where
+  abbrev pub usage : RuntimeConfig → Run program → (time : ℕ) → Usage
+  usage _ _ zero = λ _. 0
+  usage config run (suc time) = usage_after config (mover (run.step time)) (usage config run time)

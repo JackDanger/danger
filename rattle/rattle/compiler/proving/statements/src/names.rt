@@ -1,0 +1,310 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where generated definitions are, and the logic's names that they cite.
+
+use antt::{Fields, Term};
+use base::ItemPath;
+pub use quote::{quote_id, quote_index};
+use drafts::without_identity;
+use types::{FullName, Item, ItemRef};
+
+/// The antt libraries that make up a crate. Each may import only those above it, and the public ones
+/// of the crates below.
+#[derive(Clone, Copy)]
+pub enum Library {
+    /// What a clause sees of each struct and enum that is just its fields.
+    Values,
+    /// The author's `specs/`. A clause names what its root exports as `specs.item`.
+    Specs,
+    /// The author's `specs/Impls.antt`, with the members that impls leave out.
+    Impls,
+    /// The author's `proofs/Impls.antt`, with those of them that are only proofs.
+    ImplProofs,
+    /// Each type, trait and impl, and the contract of each function that other crates can reach.
+    Contracts,
+    /// The other functions' contracts.
+    PrivateContracts,
+    /// All that belongs to a closure that only its function's body shows.
+    Closures,
+}
+
+impl Library {
+    pub fn path(self, krate: &str) -> ItemPath {
+        let public = ItemPath::root("Rattle").child(krate);
+        match self {
+            Library::Values => public.child("types"),
+            Library::Specs => public.child("specs"),
+            Library::Impls => public.child("crate").child("impls"),
+            Library::ImplProofs => public.child("crate").child("impl_proofs"),
+            Library::Contracts => public.child("contracts"),
+            Library::PrivateContracts => public.child("crate").child("contracts"),
+            Library::Closures => public.child("crate").child("closures"),
+        }
+    }
+
+    /// Where an item's definitions go that would otherwise go here.
+    pub fn of_item<T: Cited>(self, item: T) -> Library {
+        if item.is_in_a_body() {
+            Library::Closures
+        } else {
+            self
+        }
+    }
+
+    /// An item's definition `part`.
+    pub fn cite<T: Cited>(self, item: T, part: &str) -> Term {
+        Term::global(
+            &self.of_item(item).path(item.full_name().first()),
+            &self.name_in(item, part),
+        )
+    }
+
+    /// Such a closure's libraries are all one, so what would be in `Values` is marked.
+    pub fn name_in<T: Cited>(self, item: T, part: &str) -> String {
+        let name = part_name(item.full_name(), part);
+        if matches!(self, Library::Values) && item.is_in_a_body() {
+            format!("{name}-early")
+        } else {
+            name
+        }
+    }
+}
+
+/// An item that has definitions. Its path serves, unless it may belong to a closure.
+pub trait Cited: Copy {
+    fn full_name(&self) -> &FullName;
+
+    /// A closure that a function returns is public, and is stated as a header is.
+    fn is_in_a_body(&self) -> bool;
+}
+
+impl Cited for &FullName {
+    fn full_name(&self) -> &FullName {
+        *self
+    }
+
+    fn is_in_a_body(&self) -> bool {
+        is_of_closure(*self)
+    }
+}
+
+impl Cited for &Item {
+    fn full_name(&self) -> &FullName {
+        self.path()
+    }
+
+    fn is_in_a_body(&self) -> bool {
+        !self.is_public() && is_of_closure(self.path())
+    }
+}
+
+impl Cited for ItemRef<'_> {
+    fn full_name(&self) -> &FullName {
+        self.path()
+    }
+
+    fn is_in_a_body(&self) -> bool {
+        self.get().is_in_a_body()
+    }
+}
+
+pub fn is_of_closure(path: &FullName) -> bool {
+    path.is_of_closure()
+}
+
+/// The path of the captures, if this is an `async` block's function or belongs to that one's future.
+pub fn block_of<'a>(path: &'a FullName) -> Option<&'a str> {
+    // An impl's name, such as `impl-async-block`, doesn't count.
+    let (before, _) = path.as_str().rsplit_once(body::ASYNC_BLOCK_FUNCTION)?;
+    before.strip_suffix("::")
+}
+
+/// An item's path below its crate, like `mem-replace`.
+pub fn name_of(path: &FullName) -> String {
+    path.as_str()
+        .split_once("::")
+        .map_or("", |(_, below)| below)
+        .replace("::", "-")
+}
+
+/// Like `mem-replace-ensures`.
+pub fn part_name(path: &FullName, part: &str) -> String {
+    if part.is_empty() {
+        name_of(path)
+    } else {
+        format!("{}-{part}", name_of(path))
+    }
+}
+
+/// An item of `RattleGlue.Logic`, which passes on all that generated terms cite.
+pub fn logic(name: &str) -> Term {
+    Term::global(&ItemPath::root("RattleGlue").child("Logic"), name)
+}
+
+/// The same, at the logic's level. A declaration that cites it then takes one too.
+pub(crate) fn leveled_logic(name: &str) -> Term {
+    let mut level = antt::Level::number(0);
+    level.raise_to_logic(0);
+    logic(name).at_levels(vec![level])
+}
+
+/// What a clause gives at its arguments.
+pub(crate) fn sort_of(keyword: &str) -> Term {
+    if keyword == "allows" {
+        logic("Effects")
+    } else {
+        Term::UniverseAboveLevel(0)
+    }
+}
+
+pub fn quote_bool(value: bool) -> Term {
+    Term::global(
+        &ItemPath::root("std").child("Bool"),
+        if value { "true" } else { "false" },
+    )
+}
+
+pub fn list(items: Vec<Term>) -> Term {
+    let mut list = logic("nil");
+    for item in items.into_iter().rev() {
+        list = logic("cons").apply(item).apply(list);
+    }
+    list
+}
+
+pub fn apply_all(mut function: Term, arguments: Vec<Term>) -> Term {
+    for argument in arguments {
+        function = function.apply(argument);
+    }
+    function
+}
+
+/// Terms with names: a record's fields, or binders with their types. Only a binder keeps a generic's identity.
+#[derive(Drop)]
+pub struct Named {
+    entries: Vec<(String, Term)>,
+}
+
+impl Named {
+    pub fn new() -> Self {
+        Named {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, name: &str, term: Term) {
+        self.entries.push((String::from(name), term));
+    }
+
+    pub fn with(mut self, name: &str, term: Term) -> Self {
+        self.push(name, term);
+        self
+    }
+
+    pub fn then(mut self, later: Named) -> Self {
+        let Named { mut entries } = later;
+        self.entries.append(&mut entries);
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Primes each name that one of the others has.
+    pub fn apart_from(mut self, others: &Named) -> Self {
+        for (name, _) in &mut self.entries {
+            if others.has(name) {
+                *name = format!("{}'", without_identity(name));
+            }
+        }
+        self
+    }
+
+    pub fn shares_a_name(&self, others: &Named) -> bool {
+        self.entries.iter().any(|(name, _)| others.has(name))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        let name = without_identity(name);
+        self.entries
+            .iter()
+            .any(|(it, _)| without_identity(it) == name)
+    }
+
+    pub fn into_fields(self) -> Fields {
+        let Named { entries } = self;
+        let mut fields = Fields::Empty;
+        for (name, term) in entries.into_iter().rev() {
+            fields = Fields::cons(without_identity(&name), term, fields);
+        }
+        fields
+    }
+
+    /// `record { name = term; .. }`
+    pub fn into_record(self) -> Term {
+        Term::record_value(self.into_fields())
+    }
+
+    /// `record { name = it.name; .. }`, where `it` is this local.
+    pub fn copied_from(&self, local: usize) -> Term {
+        let mut fields = Fields::Empty;
+        for (name, _) in self.entries.iter().rev() {
+            let name = without_identity(name);
+            fields = Fields::cons(name, Term::project(Term::Local(local), name), fields);
+        }
+        Term::record_value(fields)
+    }
+
+    /// `λ name ... body`
+    pub fn lambdas(&self, mut body: Term) -> Term {
+        for (name, _) in self.entries.iter().rev() {
+            body = Term::lambda(name, body);
+        }
+        body
+    }
+
+    /// `(name : term) .. → codomain`
+    pub fn into_pis(self, mut codomain: Term) -> Term {
+        let Named { entries } = self;
+        for (name, domain) in entries.into_iter().rev() {
+            codomain = Term::pi(&name, domain, codomain);
+        }
+        codomain
+    }
+
+    /// `(name : term) × .. claim`
+    pub fn into_sigmas(self, mut claim: Term) -> Term {
+        let Named { entries } = self;
+        for (name, domain) in entries.into_iter().rev() {
+            claim = logic("ForSome")
+                .apply(domain)
+                .apply(Term::lambda(&name, claim));
+        }
+        claim
+    }
+
+    /// `let name = term in .. body`
+    pub fn into_lets(self, mut body: Term) -> Term {
+        let Named { entries } = self;
+        for (name, value) in entries.into_iter().rev() {
+            body = Term::let_in(&name, value, body);
+        }
+        body
+    }
+}
+
+/// Takes the items from this position on.
+pub fn take_from<T: Drop>(all: &mut Vec<T>, first: usize) -> Vec<T> {
+    if first <= all.len() {
+        all.split_off(first)
+    } else {
+        Vec::new()
+    }
+}
+
+/// What a lifted value holds.
+pub(crate) fn lowered(lifted: Term) -> Term {
+    Term::project(lifted, "lower")
+}

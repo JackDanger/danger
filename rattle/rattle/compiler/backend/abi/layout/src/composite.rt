@@ -1,0 +1,263 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Lays out a struct, an enum or a union, given its fields' layouts, as `Rules.antt` does.
+//!
+//! The semantics also checks that the tags differ. `usable/` proves that they do, given the checks
+//! of the `repr` that are made here.
+
+ghost { from Rattle.layout.specs.Errors use IsDefinite, Relates };
+ghost { from Rattle.layout.specs.Handles use Meaning, value_of };
+ghost { from Rattle.layout.specs.Internal.Bounds use AreFromFields };
+ghost {
+  from Rattle.layout.specs.Internal.Composite use
+    IsAligned, IsInstanceOfShape, extents_in, field_extents
+};
+ghost { from Rattle.layout.specs.Internal.Ends use HasUntagged, end_of_shape };
+ghost { from Rattle.layout.specs.Internal.Owning use AreSized };
+ghost {
+  from Rattle.layout.specs.Internal.Variants use
+    AreArranged, CarriesOut, HasOwnTags, IsPlaced, IsPlanFor, IsPrepared, IsPreparedAs, IsTooLarge,
+    cap_all, case_with, cases_in, inhabited_in, plan_by_form
+};
+ghost { from Rattle.layout.specs.Shape use as_extent, niche_of, types_in };
+ghost { from Rattle.layout.specs.Types.Memo use Memo };
+ghost {
+  from Rattle.layout.types use
+    shape-Parts as Parts_variants_, third_party-enum_layout-plan-Tagging as Tagging_variants_
+};
+ghost { from Rattle.mir.specs.Items use integer_of, repr_of, type_definition_of };
+ghost { from Rattle.mir.specs.Meaning use option_of };
+ghost { from RattleLanguage.Layout use arrange, extent_of, if_small };
+ghost { from RattleLanguage.Layout.Rules use Case, cases_from, has_no_values };
+ghost { use RattleLanguage.Layout.Scalars };
+ghost { from RattleLanguage.Layout.Scalars use no_niche };
+ghost { from RattleLanguage.Options use all, bind };
+ghost { from RattleLanguage.Target use max_type_size, x86_64 };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk, MatchResult };
+ghost {
+  from RattleUsable.Conditions use Each, In, IsPacking, IsProper, is_shaped_for, is_supported_repr
+};
+ghost { from std.List use map };
+ghost { from std.Option use none };
+
+use crate::error::Error;
+use crate::layout::{Layout, NO_NICHE, Niche, int_size};
+use crate::repr::{
+    is_order, is_shaped, is_supported, next_discriminant, next_order, overlays, restrict,
+};
+use crate::shape::{Parts, Shape};
+use crate::third_party::enum_layout::arrange::{
+    arrange, overlay, put_payloads_after, put_tag_in_front,
+};
+use crate::third_party::enum_layout::plan::Plan;
+use crate::variant::Variant;
+use base::{Id, IdVec};
+use limits::MAX_TYPE_BYTES;
+use mir::{Element, Form, Repr, TypeDefinition};
+
+/// `used` is a spare buffer, for the tags.
+pub(crate) fn lay_out_variants(
+    definition: &TypeDefinition<'_>,
+    unplaced: IdVec<Variant, Variant>,
+    used: &mut Vec<u64>,
+) -> Result<(Layout, Shape), Error>
+    requires proper { Each (Each IsProper) (extents_in unplaced) }
+    requires aligned { Each (Each IsAligned) (extents_in unplaced) }
+    ensures proper { IfOk result (λ own. IsProper (as_extent own.0)) }
+    ensures aligned { IfOk result (λ own. IsAligned (as_extent own.0)) }
+    ensures inside { IfOk result (λ own. end_of_shape own.1 ≤ own.0.size) }
+    ensures untagged { IfOk result (λ own. HasUntagged own.1) }
+    ensures types { IfOk result (λ own. types_in own.1.parts ≡ types_in (Parts_variants_.Variants unplaced)) }
+    ensures sized {
+        (memo : Memo)
+        → AreSized memo (Parts_variants_.Variants unplaced)
+        → IfOk result λ own. AreSized memo own.1.parts
+    }
+    ensures shape {
+        (m : Meaning) (layouts : List (List Scalars.Layout))
+        → map (map extent_of) layouts ≡ extents_in unplaced
+        → let types = map (map (value_of m)) (types_in (Parts_variants_.Variants unplaced)) in
+          Relates result (IsInstanceOfShape (type_definition_of definition.now)) (
+            bind
+              (arrange m.program (repr_of definition.now.repr) types layouts)
+              (if_small m.program))
+    }
+{
+    let mut variants = unplaced;
+    let plan = make_plan(&definition.repr, &mut variants, used)?;
+
+    let plain = Layout {
+        size: plan.size,
+        align: plan.align,
+        niche: plan.niche,
+        inhabited: has_values(&definition.repr, variants.as_slice()),
+    };
+    let Some(gap) = restrict(variants.as_slice(), plain, definition.repr.valid) else {
+        return Err(Error::BadRepr);
+    };
+    let layout = Layout {
+        niche: unless_hidden(definition.hides_niche, gap),
+        ..plain
+    };
+
+    let shape = Shape {
+        tag: plan.tagging.tag(),
+        untagged: plan.tagging.untagged(),
+        parts: Parts::Variants(variants),
+    };
+    Ok((layout, shape))
+}
+
+#[inline]
+fn make_plan(
+    repr: &Repr<'_>,
+    variants: &mut IdVec<Variant, Variant>,
+    used: &mut Vec<u64>,
+) -> Result<Plan, Error>
+    requires proper { Each (Each IsProper) (extents_in variants.old) }
+    requires aligned { Each (Each IsAligned) (extents_in variants.old) }
+    ensures {
+        MatchResult result
+          (λ plan.
+            IsPlanFor (repr_of repr.now) variants.old variants.new plan
+            × (plan.size ≤ max_type_size x86_64))
+          (λ error. IsDefinite error → IsTooLarge (repr_of repr.now) (extents_in variants.old))
+    }
+{
+    if !is_supported(repr) || !is_shaped(repr, variants.len()) {
+        return Err(Error::BadRepr);
+    }
+    prepare_all(repr, variants)?;
+
+    let Some(plan) = choose_plan(repr, variants, used) else {
+        return Err(Error::BadRepr);
+    };
+    if plan.size > MAX_TYPE_BYTES {
+        return Err(Error::TooLarge);
+    }
+    Ok(plan)
+}
+
+#[inline]
+fn choose_plan(
+    repr: &Repr<'_>,
+    variants: &mut IdVec<Variant, Variant>,
+    used: &mut Vec<u64>,
+) -> Option<Plan>
+    requires prepared { Each IsPrepared variants.old }
+    requires placed { Each (IsPlaced 0 none) variants.old }
+    requires fields { AreFromFields (cases_in variants.old) }
+    requires supported { is_supported_repr (repr_of repr.now) ≡ true }
+    ensures {
+        let cases = cases_in variants.old in
+        IfSome result λ plan.
+          CarriesOut (plan_by_form cases (repr_of repr.now)) variants.old variants.new plan
+          × HasOwnTags cases (repr_of repr.now).form (repr_of repr.now).tag
+    }
+{
+    match repr.form {
+        Form::Rust => match repr.tag {
+            Some(int) => put_tag_in_front(variants, int_size(int), used),
+            None => arrange(variants, used),
+        },
+        Form::CPayloads => match repr.tag {
+            Some(int) => put_payloads_after(variants, int_size(int), used),
+            None => put_payloads_after(variants, 4, used),
+        },
+        Form::Overlaid => Some(overlay(variants.as_slice())),
+    }
+}
+
+/// Lays out each variant as a struct, with its fields' alignment capped by the packing.
+#[inline]
+fn prepare_all(repr: &Repr<'_>, variants: &mut IdVec<Variant, Variant>) -> Result<(), Error>
+    requires proper { Each (Each IsProper) (extents_in variants.old) }
+    requires packing { IsPacking (option_of repr.now.pack) }
+    ensures few { length variants.old < 2 ^ 32 }
+    ensures cases {
+        let cases =
+          cases_from (repr_of repr.now) 0
+            (map (cap_all (option_of repr.now.pack)) (extents_in variants.old)) in
+        MatchResult result
+          (λ _. AreArranged (Tagging_variants_.Absent None) cases variants.old variants.new)
+          (λ error.
+            IsDefinite error → (case : Case) × In case cases × (max_type_size x86_64 < case.size))
+    }
+{
+    let mut orders = repr.orders.copy();
+    let mut given = repr.discriminants.copy();
+    let count = variants.len();
+    for index in 0..count {
+        let order = next_order(&mut orders);
+        let discriminant = next_discriminant(&mut given, index);
+        let variant = variants.at_mut(Id::new(index));
+        prepare(variant, index, discriminant, order, repr.align, repr.pack)?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn prepare(
+    variant: &mut Variant,
+    index: u32,
+    discriminant: i64,
+    order: IdVec<u32, u32>,
+    least_align: u64,
+    pack: Option<u64>,
+) -> Result<(), Error>
+    requires proper { Each IsProper (field_extents variant.old.fields) }
+    requires packing { IsPacking (option_of pack) }
+    ensures {
+        let case =
+          case_with index
+            (integer_of discriminant)
+            order least_align
+            (cap_all (option_of pack) (field_extents variant.old.fields)) in
+        MatchResult result
+          (λ _. IsPreparedAs case variant.old variant.new)
+          (λ error. IsDefinite error → max_type_size x86_64 < case.size)
+    }
+{
+    if !is_order(variant.fields.len(), order.as_slice()) {
+        return Err(Error::BadRepr);
+    }
+    if !variant.prepare(index, discriminant, order, least_align, pack) {
+        return Err(Error::TooLarge);
+    }
+    Ok(())
+}
+
+/// A union has values whatever its fields, since any bytes are one.
+#[inline]
+fn has_values(repr: &Repr<'_>, variants: &[Variant]) -> bool
+    requires { Each IsPrepared variants.now }
+    ensures { result ≡ inhabited_in (repr_of repr.now).form (cases_in variants.now) }
+{
+    if overlays(repr) {
+        return true;
+    }
+    any_has_values(variants)
+}
+
+#[inline]
+fn any_has_values(variants: &[Variant]) -> bool
+    requires { Each IsPrepared variants.now }
+    ensures { result ≡ not (all has_no_values (cases_in variants.now)) }
+{
+    for variant in variants {
+        if variant.layout.inhabited {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn unless_hidden(is_hidden: bool, gap: Niche) -> Niche
+    ensures { niche_of result ≡ cond is_hidden no_niche (niche_of gap) }
+{
+    if is_hidden { NO_NICHE } else { gap }
+}

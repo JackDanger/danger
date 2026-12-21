@@ -1,0 +1,109 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading, borrowing and writing places. Each use is recorded, for drops and for captures.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+from Rattle.body.specs.Types use Access, shared, unique
+from RattleReference.Elaboration.Builder use
+    Build, Steps, all_items, compute, emit, entry_of, moves_near
+from RattleReference.Elaboration.Drops use check_no_leak, drop_place, forget_fields, needs_drop
+from RattleReference.Elaboration.Fields use code_place, has_trait
+from RattleReference.Elaboration.Places use
+    Place, Use, contents, empties, is_index, is_prefix, moving, project, reading, root_key, route,
+    same_place, type_at, use_for, writing
+from RattleReference.Names.Items use Items, lang
+from RattleReference.Names.Queries use lang_bound
+from RattleReference.Prelude use
+    Bool, List, String, [], any, done, false, filter, find, get, invalid, is_empty, modify, none,
+    not, pure, reverse, reversed_onto, some, try_filter, undecided, unwrap_or, when, if◌then◌else◌,
+    ◌&&◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Tries use at, change
+from RattleReference.Types use
+    Ty, array_ty, has_head, leaf, of_dyn, of_named, parts, reference_ty, shape
+
+abbrev meaning_in : List (Place × Place) → Place → Place
+meaning_in meanings (project base projection τ) =
+    elim (find (λ it. same_place it.0 (project base projection τ)) meanings) [
+      | some it ↦ it.1
+      | none ↦ project (meaning_in meanings base) projection τ
+    ]
+meaning_in meanings root = (unwrap_or (find (λ it. same_place it.0 root) meanings) (root, root)).1
+
+abbrev pub current_place : Place → Build Place
+current_place place = do pure (meaning_in (at (← get).meanings (root_key place)) place)
+
+abbrev pub stands_for : (name : Place) → Place → Steps
+stands_for name place = do
+  found ← current_place place
+  modify λ it. record it { meanings = change ((name, found) ∷◌) it.meanings (root_key name) }
+
+abbrev pub record_uses : List (Place × Use) → Steps
+record_uses uses = modify λ it. record it { uses = reversed_onto uses it.uses }
+
+abbrev pub use_place : Use → Place → Build Code.Place
+use_place how place = do
+  found ← current_place place
+  record_uses [ (found, how) ]
+  elim how [ moving ↦ forget_fields found | _ ↦ done ]
+  code_place found
+
+-- Gives its uses instead of recording them, so that they can be recorded in written order.
+abbrev pub withhold_uses : {A : Type 0} → Build A → Build (A × List (Place × Use))
+withhold_uses action = do
+  before ← get
+  modify λ it. record it { uses = [] }
+  a ← action
+  after ← get
+  modify λ it. record it { uses = before.uses }
+  pure (a, reverse after.uses)
+
+abbrev pub use_by_value : Ty → Build Use
+use_by_value τ = do pure (if (← has_trait "copy" τ) then reading else moving)
+
+abbrev drops_elements : Ty → Build Bool
+drops_elements (array_ty (reference_ty unique _) _) = pure false
+drops_elements τ = needs_drop τ
+
+abbrev pub copy_or_move : Place → Build Variable
+copy_or_move (project _ contents _) = invalid "a value has no size"
+copy_or_move place = do
+  how ← use_by_value (type_at place)
+  left ← try_filter (filter is_index (route place)) λ it. drops_elements (type_at it.0)
+  when (empties how && not (is_empty left)) (undecided "a move out of an array that has a drop")
+  found ← use_place how place
+  compute (type_at place) (if empties how then Code.take found else Code.read found)
+
+abbrev pub borrow_type : Items → Access → Place → Ty
+borrow_type _ _ (project _ contents (leaf text)) = leaf text
+borrow_type items access (project _ contents τ) =
+    let (if_shared, if_unique) : String × String =
+      if any (has_head of_dyn) (parts τ)
+      then ("ref_dyn", "mut_dyn")
+      else ("ref_slice", "mut_slice") in
+    shape (of_named (lang items (elim access [ shared ↦ if_shared | _ ↦ if_unique ]))) (parts τ)
+borrow_type _ access place = reference_ty access (type_at place)
+
+abbrev pub borrow : Access → Place → Build Variable
+borrow access place = do
+  found ← use_place (use_for access) place
+  compute (borrow_type (← all_items) access place) (elim place [
+    | project _ contents (leaf _) ↦ Code.read found  -- a `&str`
+    | project _ contents _ ↦ Code.reborrow found
+    | _ ↦ Code.borrow access found
+  ])
+
+-- Drops the old value first.
+abbrev pub overwrite : Place → (value : Variable) → Steps
+overwrite target value = do
+  place ← current_place target
+  found ← use_place writing place
+  let write = emit (Code.write found (Code.move value))
+  let replace : Steps = do
+    witness ← entry_of (lang_bound (← all_items) "drop" [ type_at place ])
+    emit (Code.replace found (Code.move value) witness)
+  let may_be_empty = is_empty (route place) || any (λ it. is_prefix place it.0) (← moves_near place)
+  if may_be_empty then (drop_place place >> write)
+      else if (← needs_drop (type_at place)) then replace
+      else (check_no_leak (type_at place) >> write)

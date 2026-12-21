@@ -1,0 +1,343 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a table of terms means.
+--
+-- A draft's types and terms are indices into the table, so it runs in a context whose environment
+-- has a value for each. The table only grows, so contracts speak of every context that fits it.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Internal.Memos use FixedItems, Includes
+from Rattle.layout.specs.Soundness use element_type, field_type
+from Rattle.mir.specs.Meaning use term_of, ty_of
+from Rattle.mir.specs.Types.TyTerm use Term as WrittenTerm
+from Rattle.mir.types use rvalue-Projection as Projection, ty-Ty as Written
+from Rattle.mir_library.specs.Ordered use AreBefore, AreInOrder, AreInOrder-prop, NamesBefore
+from Rattle.mir_optimizer.types use
+    terms-fact-Fact as Fact, terms-fact-Size as Size, terms-node-Head as Head,
+    terms-node-Instance as Instance, terms-node-Node as Node
+from Rattle.std.specs.Collections.Hashed use Map
+from Rattle.std_lemmas.specs.Maps use get
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Expressions use holds_of
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Layout use shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use all, bind, is_some, traverse
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Generics, Impl, Ty, TypeDefinition, generic
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, GenericArgs, a_const, array_of, concrete_term,
+    environment_by, from_args, instance_of, instantiate, lookup, maybe_uninit_of, part_of, scalar,
+    simd_of, to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Quantifiers use All as Listed-All
+from RattleMirOptimizer.Operands use have_layouts
+from RattleMirOptimizer.Propagate use IsArray, StartsWith
+from RattlePlans.Plan use IsDefinedAs
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_elem? as slice_get, length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+use std.Option as maybe
+from std.Option use Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub value_of : Context → (term : ℕ) → maybe.Option Concrete
+value_of c = lookup c.environment
+
+abbrev pub first_value : List Concrete → Concrete
+first_value [] = scalar Ty.unit
+first_value (first ∷ _) = first
+
+-- An instance isn't a term of MIR, so it has the value of a witness with its id.
+abbrev pub made : Context → Head → (arguments : List Concrete) → maybe.Option Concrete
+made c (Head.Scalar ty) _ = concrete c (ty_of ty)
+made _ Head.MaybeUninit arguments = some (maybe_uninit_of (first_value arguments))
+made _ (Head.Array count) arguments = some (array_of (first_value arguments) count)
+made _ (Head.Simd count) arguments = some (simd_of (first_value arguments) count)
+made _ (Head.Const n) _ = some (a_const n)
+made _ (Head.Named id) arguments = some (instance_of id (to_args arguments))
+made _ (Head.Applied id) arguments = some (witness_of id (to_args arguments))
+
+abbrev pub IsInstance : Context → (term : ℕ) → Callee → Type 0
+IsInstance c term callee =
+    value_of c term ≡ some (witness_of callee.id (to_args callee.generic_args))
+
+abbrev pub StandsFor : Context → Instance → Callee → Type 0
+StandsFor c it callee = IsInstance c it.term callee × (callee.id ≡ it.function)
+
+abbrev pub as_callee : Concrete → maybe.Option Callee
+as_callee (witness_of id arguments) = some (record { id = id; generic_args = from_args arguments })
+as_callee _ = none
+
+-- The one callee of which the term is an instance.
+abbrev pub callee_of : Context → (term : ℕ) → maybe.Option Callee
+callee_of c term = bind (value_of c term) as_callee
+
+pub record Means (c : Context) (term : ℕ) (head : Head) (arguments : List ℕ) : Type 0 where
+  pub values : List Concrete
+  pub has_values : traverse (value_of c) arguments ≡ some values
+  pub is_made : value_of c term ≡ made c head values
+  pub exists : is_some (value_of c term) ≡ true
+
+abbrev pub Explains : Context → List Node → Type 0
+Explains c nodes =
+    (term : ℕ) (it : Node) → slice_get nodes term ≡ Some it → Means c term it.head it.arguments
+
+abbrev pub IsHead : Head → Type 0
+IsHead (Head.Scalar (Written.Term _)) = ⊥
+IsHead (Head.Const n) = n < 2 ^ 64
+IsHead _ = ⊤
+
+abbrev pub HasArguments : Head → (count : ℕ) → Type 0
+HasArguments Head.MaybeUninit count = 0 < count
+HasArguments (Head.Array _) count = 0 < count
+HasArguments (Head.Simd _) count = 0 < count
+HasArguments _ _ = ⊤
+
+abbrev pub AreBelow : (limit : ℕ) → List ℕ → Type 0
+AreBelow limit = Listed-All λ term. term < limit
+
+abbrev pub AreCallsBelow : (limit : ℕ) → List (ℕ × ℕ) → Type 0
+AreCallsBelow limit = Listed-All λ call. call.1 < limit
+
+abbrev pub AreInstancesBelow : (limit : ℕ) → List Instance → Type 0
+AreInstancesBelow limit = Listed-All λ it. it.term < limit
+
+abbrev pub AreFoundBelow : (limit : ℕ) → List (Option ℕ) → Type 0
+AreFoundBelow limit = Listed-All λ found. IfSome found λ term. term < limit
+
+-- A table with this many terms has each one that the type names.
+abbrev pub TypeIn : (count : ℕ) → Ty → Type 0
+TypeIn count (Ty.array element _) = TypeIn count element
+TypeIn count (Ty.simd lane _) = TypeIn count lane
+TypeIn count (Ty.maybe_uninit inner) = TypeIn count inner
+TypeIn count (generic term) = term < count
+TypeIn _ _ = ⊤
+
+abbrev pub IsTypeBelow : (limit : ℕ) → Written → Type 0
+IsTypeBelow limit ty = TypeIn limit (ty_of ty)
+
+abbrev pub IsFactBelow : (limit : ℕ) → Fact → Type 0
+IsFactBelow limit (Fact.Part _ _ _ part) = IfSome part λ term. term < limit
+IsFactBelow _ (Fact.Size _ _) = ⊤
+IsFactBelow limit (Fact.Field _ _ _ field) = IsTypeBelow limit field
+
+abbrev pub MapsBelow : (limit : ℕ) → Map ℕ ℕ → Type 0
+MapsBelow limit map = (key index : ℕ) → get eqb map key ≡ Some index → index < limit
+
+-- This is true of every table, so some context explains it.
+abbrev pub IsInOrder : List Node → Type 0
+IsInOrder nodes =
+    (term : ℕ) (it : Node)
+    → slice_get nodes term ≡ Some it
+    → IsHead it.head
+      × All (λ argument. argument < term) it.arguments
+      × HasArguments it.head (length it.arguments)
+
+-- The model of `Terms`: its limits and items, which only `Terms::new` sets, its nodes, and whether it
+-- has refused.
+abbrev pub Known : Type 0
+Known = FixedItems × List Node × Bool
+
+-- It stands for the table of a walker that has none.
+abbrev pub no_terms : Known
+no_terms = ((record { max_type_depth = 0 }, []), [], false)
+
+abbrev pub count_of : Known → ℕ
+count_of terms = length terms.1
+
+abbrev pub SameItems : (one other : Known) → Type 0
+SameItems one other = other.0 ≡ one.0
+
+-- It also keeps its terms, so an index into it stays one.
+abbrev pub KeepsItems : (old new : Known) → Type 0
+KeepsItems old new = SameItems old new × count_of old ≤ count_of new
+
+-- Nothing has been refused.
+abbrev pub IsAccepting : Known → Type 0
+IsAccepting terms = terms.2 ≡ false
+
+abbrev pub StaysAccepting : (old new : Known) → Type 0
+StaysAccepting old new = IsAccepting old → IsAccepting new
+
+-- Layouts come from a crate that knows only this target. Nothing fits after a refusal.
+pub record Fits (c : Context) (terms : Known) : Type 0 where
+  pub target : c.declarations.target ≡ x86_64
+  pub items : Includes c.declarations terms.0
+  pub nodes : Explains c terms.1
+  pub accepts : terms.2 ≡ false
+
+-- It is the context of some function with no generic parameters, as a draft's has to be.
+abbrev pub IsClosed : Context → Type 0
+IsClosed c =
+    (generics : Generics) × (instantiate c.declarations generics [] ≡ some c.environment)
+    × (all is_some c.environment ≡ true)
+
+-- So what holds of every context that fits isn't said in vain.
+abbrev pub HasContext : Known → Type 0
+HasContext terms =
+    (declarations : Declarations)
+    → declarations.target ≡ x86_64
+    → Includes declarations terms.0
+    → (values : Environment) × let c : Context = record {
+      declarations = declarations;
+      environment = values;
+    } in
+        Fits c terms × IsClosed c
+
+abbrev pub AreLaidOut : Context → List Written → Type 0
+AreLaidOut c types = have_layouts c (map ty_of types) ≡ true
+
+abbrev pub Learns : (old new : Known) → (Context → Type 0) → Type 0
+Learns old new P = (c : Context) → Fits c new → Fits c old × P c
+
+abbrev pub Knows : Known → (Context → Type 0) → Type 0
+Knows terms P = (c : Context) → Fits c terms → P c
+
+abbrev pub IsSameTerm : Known → (term : ℕ) → Known → (other_term : ℕ) → Type 0
+IsSameTerm terms term other other_term =
+    (c d : Context) → Fits c terms → Fits d other → value_of c term ≡ value_of d other_term
+
+abbrev pub AreSameTerms : Known → (own : List ℕ) → Known → (others : List ℕ) → Type 0
+AreSameTerms terms own other others =
+    (c d : Context)
+    → Fits c terms
+    → Fits d other
+    → traverse (value_of c) own ≡ traverse (value_of d) others
+
+pub record AreMatched (terms other : Known) (matches : Map ℕ ℕ) : Type 0 where
+  pub each : (term other_term : ℕ)
+      → get eqb matches term ≡ Some other_term
+      → IsSameTerm terms term other other_term
+
+-- `None` promises nothing.
+abbrev pub Finds : Context → Option ℕ → maybe.Option Concrete → Type 0
+Finds _ None _ = ⊤
+Finds c (Some term) value = value ≡ value_of c term
+
+abbrev pub FindsEach : Context → List (Option ℕ) → Environment → Type 0
+FindsEach _ [] [] = ⊤
+FindsEach c (term ∷ terms) (value ∷ values) = Finds c term value × FindsEach c terms values
+FindsEach _ _ _ = ⊥
+
+abbrev pub parts_within : Context → (depth : ℕ) → Concrete → ℕ → maybe.Option Concrete
+parts_within c depth witness index = part_of c.declarations depth witness index
+
+abbrev pub FindsTerms :
+    Context → (depth : ℕ) → Generics → (arguments : List Concrete) → List (Option ℕ) → Type 0
+FindsTerms c depth generics arguments terms =
+    (values : Environment) × (environment_by c.declarations.target (parts_within c depth) generics
+        arguments
+      ≡ some values)
+    × FindsEach c terms values
+
+abbrev pub IsDefined : Context → Written → TypeDefinition → Type 0
+IsDefined c ty definition =
+    (id : ℕ) × (arguments : GenericArgs) × (concrete c (ty_of ty) ≡ some (instance_of id arguments))
+    × (c.declarations.types id ≡ some definition)
+
+-- A struct, an enum, or an array as the struct of its elements.
+abbrev pub HasOutline : Context → Written → TypeDefinition → Type 0
+HasOutline c ty = IsDefinedAs c (ty_of ty)
+
+abbrev pub fields_before : List (List Ty) → (variant : ℕ) → ℕ
+fields_before (first ∷ rest) (suc variant) = length first + fields_before rest variant
+fields_before _ _ = 0
+
+abbrev pub HasFields : List (List Ty) → (variant start end : ℕ) → Type 0
+HasFields variants variant start end =
+    (own : List Ty) × (get_elem? variants variant ≡ some own)
+    × (start ≡ fields_before variants variant)
+    × (end ≡ start + length own)
+
+abbrev pub HasTag : Declarations → Concrete → Type 0
+HasTag declarations ty = holds_of (shape_of declarations ty) (λ shape. ltb 0 shape.tag.size) ≡ true
+
+abbrev pub HasSize : Context → Ty → Size → Type 0
+HasSize c ty size =
+    (layout : Layout) × (type_layout c ty ≡ some layout)
+    × (layout.size ≡ size.bytes)
+    × (layout.align ≡ size.align)
+    × (size.has_tag ≡ true
+        → (whole : Concrete) → concrete c ty ≡ some whole
+        → HasTag c.declarations whole)
+
+abbrev pub IsField : Context → Written → (variant index : ℕ) → Written → Type 0
+IsField c ty variant index field =
+    (whole own : Concrete)
+    → concrete c (ty_of ty) ≡ some whole
+    → field_type c.declarations whole variant index ≡ some own
+    → concrete c (ty_of field) ≡ some own
+
+abbrev pub IsElement : Context → (ty element : Written) → Type 0
+IsElement c ty element = bind (concrete c (ty_of ty)) element_type ≡ concrete c (ty_of element)
+
+abbrev pub OpensWith : Context → (outer inner : Ty) → Type 0
+OpensWith c outer inner =
+    StartsWith c outer inner
+    ⊎ ((count : ℕ) × IsArray c outer inner (suc count) × (is_some (type_layout c outer) ≡ true))
+
+abbrev pub IsProjected : Context → Written → Projection → Written → Type 0
+IsProjected c ty (Projection.Field variant index) part =
+    IsField c ty variant index part ⊎ IsElement c ty part
+IsProjected c ty (Projection.Element _) part = IsElement c ty part
+IsProjected _ ty _ part = part ≡ ty
+
+abbrev pub IsTrueIn : Context → Fact → Type 0
+IsTrueIn c (Fact.Part witness index depth part) =
+    Finds c part (bind (value_of c witness) λ it. part_of c.declarations depth it index)
+IsTrueIn c (Fact.Size term size) = HasSize c (generic term) size
+IsTrueIn c (Fact.Field term variant index field) = IsField c (Written.Term term) variant index field
+
+abbrev pub AreTrueIn : Context → List Fact → Type 0
+AreTrueIn c facts = (index : ℕ) (fact : Fact) → slice_get facts index ≡ Some fact → IsTrueIn c fact
+
+-- The context of a function whose terms are these of the table.
+abbrev pub with_terms : Context → List ℕ → Context
+with_terms c terms = record c { environment = map (value_of c) terms }
+
+abbrev pub HasTerms : Context → Generics → (arguments : List Concrete) (terms : List ℕ) → Type 0
+HasTerms c generics arguments terms =
+    (instantiate c.declarations generics arguments ≡ some (map (value_of c) terms))
+    × (all is_some (map (value_of c) terms) ≡ true)
+
+abbrev pub HaveValues : Known → (terms : List ℕ) → List WrittenTerm → Type 0
+HaveValues table terms written =
+    Knows table
+      λ c. HasTerms c (record { parameter_count = 0; terms = map term_of written }) [] terms
+
+-- These terms of the table are written as those of a function with no generic parameters.
+pub record AreWritten (table : Known) (terms : List ℕ) (written : List WrittenTerm) : Type 0 where
+  pub count : length written ≡ length terms
+  pub values : HaveValues table terms written
+  pub in_order : AreInOrder 0 written
+
+pub AreWritten-prop : (table : Known) (terms : List ℕ) (written : List WrittenTerm)
+    → IsProp (AreWritten table terms written)
+AreWritten-prop table terms written p q i =
+    let count : IsProp (length written ≡ length terms) = Prim.hlevel in
+    let values : IsProp (HaveValues table terms written) = Prim.hlevel in
+    record {
+      count = count p.count q.count i;
+      values = values p.values q.values i;
+      in_order = AreInOrder-prop 0 written p.in_order q.in_order i;
+    }
+
+-- One more term has been written. It has this value, if the earlier ones are the context's.
+abbrev pub AddsTerm : Context → (old new : List WrittenTerm) → maybe.Option Concrete → Type 0
+AddsTerm c old new value =
+    (term : WrittenTerm) × (new ≡ old ++ [ term ])
+    × (concrete_term c.declarations.target (parts_within c c.declarations.limits.max_type_depth)
+          c.environment (term_of term)
+        ≡ value)
+
+-- One more term has been written, which names only these.
+abbrev pub AddsTermOf : (arguments : List ℕ) (old new : List WrittenTerm) → Type 0
+AddsTermOf arguments old new =
+    (term : WrittenTerm) × (new ≡ old ++ [ term ])
+    × ((count : ℕ) → AreBefore count arguments → NamesBefore count term)

@@ -1,0 +1,606 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Atomics and fences.
+
+pub mod Synchronizing
+pub mod Spelling
+pub mod Locked
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use
+    Alu, Bits8, Locked as Lock, LockedOp, MovAbs, R12, R13, R14, R15, Rax, Rbp, Rbx, Rcx, Rdx, Reg,
+    Register, Rsp, Sub, Width
+from Rattle.assembler.specs.Lemmas.Bytes use load-one
+from Rattle.assembler.specs.Lemmas.Running use Goal, assume_words, same_address
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    Core, byte_count, compute, effective, load, set_register, stored
+from Rattle.x64_refinement.specs.Convention use Holds, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_unit, holds_weaken, represents_of_holds
+from RattleDenotation.Context use Action
+from RattleDenotation.Denotation use Flow, finish_with, run_action
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Intrinsics use atomic_layout, atomically, fetched, intrinsic_action
+use RattleDenotation.Operations as Operations
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, Request, on_world
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Operations use is_fence
+from RattleFunction.Processor use updates
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use Grows, stays_encoded
+from RattleFunction.Proofs.Moves use from_done
+from RattleLanguage.Bytes use Bytes, range, read_digits, read_number
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Local, Operand, Ordering, Ty, add, assign, atomic_load, atomic_store,
+    can_fetch, compare_exchange, fence, fetch, intrinsic, local_types, sub, swap, wrapping
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Byte, Pointer, Value, no_provenance, ptr, uninit, unit
+from RattleMachine.Thread use Computation, Thread
+from RattleMachine.World use atomic_answer
+from RattleMemory.Memory use Memory
+from RattleMini.Code use Code, above, assemble, below, emit, ◌++◌
+from RattleMini.Control use intrinsic_code
+from RattleMini.Frames use Home
+from RattleMini.Statements.Atomics use
+    at_pointer, atomic_width, exchange_code, fence_code, load_code, subtract_code, update_code
+from RattleMini.Statements.Calls use Passed, as_word, keep_result, put
+from RattleMiniProof.Activation.Accesses use afresh, is_hidden
+from RattleMiniProof.Activation.Changes use is_ordered, is_unreachable
+from RattleMiniProof.Activation.Trees use
+    along, assuming, if_found, no_action, performing, regrouped, unless_fault
+from RattleMiniProof.Control.Atomics.Locked use
+    HasOperands, atomic_instruction, has_answer, run_atomic
+from RattleMiniProof.Control.Atomics.Spelling use
+    IsPlain, IsTotal, Spells, atomic_is_plain, decodes, encodes, fetched_holds, small_fits,
+    spelled_number
+from RattleMiniProof.Control.Atomics.Synchronizing use MatchesAtomic, go_atomic
+from RattleMiniProof.Control.Claims use GoesOn, IsAt, IsRunBy
+from RattleMiniProof.Control.Passing use FitsWord, keeps_result, puts_word
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, At, Described, HasRegisters, Heap, IsFrame, Ready, Scope, encoding_in, frame_pointer
+from RattleMiniProof.Machine.Placed use
+    first_of, moved_to, past, past-join, rest_of, size_of-nothing
+from RattleMiniProof.Machine.X64.Steps use step
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from std.Bool use cond, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsAtomic : Intrinsic → Type 0
+IsAtomic (atomic_load _ _) = Unit
+IsAtomic (atomic_store _ _) = Unit
+IsAtomic (swap _ _) = Unit
+IsAtomic (compare_exchange _ _) = Unit
+IsAtomic (fetch _ _ _) = Unit
+IsAtomic fence = Unit
+IsAtomic _ = ⊥
+
+adds_nothing : (address : ℕ) (bytes : ℕ → ℕ)
+    → bytes address < 256
+    → stored 1 address (load 1 address bytes + 0) bytes ≡ bytes
+unfolding stored
+adds_nothing address bytes is_byte = fun_ext λ a.
+    by_test (eqb a address)
+      (λ same.
+        let is_here : a ≡ address = grind_qf only same in
+        let is_kept : (load 1 address bytes + 0) % 256 ≡ bytes address =
+          omega only (is_byte, load-one address bytes) in
+        ap (λ b. cond b ((load 1 address bytes + 0) % 256) (bytes a)) same
+        ∙ is_kept
+        ∙ ap bytes (sym is_here))
+      (ap λ b. cond b ((load 1 address bytes + 0) % 256) (bytes a))
+
+abbrev AreRead : (Operand → Option Value) → List Operand → List Value → Type 0
+AreRead _ [] [] = Unit
+AreRead read_one (a ∷ operands) (value ∷ values) =
+    (read_one a ≡ some value) × AreRead read_one operands values
+AreRead _ _ _ = ⊥
+
+are_read : (read_one : Operand → Option Value) (operands : List Operand) (values : List Value)
+    → traverse read_one operands ≡ some values
+    → AreRead read_one operands values
+are_read read_one [] values found = subst (AreRead read_one []) (some-injective _ _ found) tt
+are_read read_one (a ∷ operands) values found =
+    let (value, is_read, more) = bind_found (read_one a) _ found in
+    let (others, are, same) = bind_found (traverse read_one operands) _ more in
+    subst (AreRead read_one (a ∷ operands)) (some-injective _ _ same)
+      (is_read, are_read read_one operands others are)
+
+abbrev or_uninit : Option Bytes → Bytes
+or_uninit new = elim new [ some bytes ↦ bytes | none ↦ λ _. uninit ]
+
+mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target : Local)
+    (home : Home) (is_home : this.plan.home target ≡ some home) (goal : Goal (runner_of this.host))
+    (locals : Locals) (h : Heap) (rest : Flow → Computation) where
+  abbrev next : Value → Computation
+  next value = finish_with this.context (local_types this.f) locals target value >>= rest
+
+  abbrev Acts : Option Action → (from : ℕ) → Core → Type 0
+  Acts action = At this goal scope.frames (run_action action >>= next) h
+
+  abbrev Has : Memory → Value → (word : ℕ) → Type 0
+  Has memory value word =
+      Holds this.context.declarations (encoding_in this memory) value (word_bytes word)
+
+  is_for_x86 : this.context.declarations.target ≡ x86_64
+  is_for_x86 = rw this.same_declarations this.host.is_for_x86
+
+  still_has : {later : Memory} {value : Value} {word : ℕ}
+      → Grows this.host.setting h.memory later
+      → Has h.memory value word
+      → Has later value word
+  still_has grows = holds_weaken (stays_encoded (Described this) grows)
+
+  -- Puts an operand in a register, which the frame doesn't depend on.
+  putting :
+      {action : Option Action} {from : ℕ} {s : Core} (r : Register) (a : Operand) (it : Passed)
+      (value : Value) (later : Code)
+      → as_word this.context this.plan a ≡ some it
+      → read this.context locals a ≡ some value
+      → IsAt this (put r it ++ later) from
+      → Ready this scope locals h.memory s
+      → ((word : ℕ)
+          → Has h.memory value word
+          → IsAt this later (past (put r it) from)
+          → Acts action (past (put r it) from) (set_register r word s))
+      → Acts action from s
+  putting r a it value _ is_word is_read code ready go = record {
+    from =
+        puts_word r a it value is_word is_read (first_of code) ready.registers.rbp ready.frame
+          λ word held. (go word held (rest_of code)).from;
+  }
+
+  abbrev same_frame : {s : Core} (t : Core)
+      → Ready this scope locals h.memory s
+      → HasRegisters this t
+      → s.bytes ≡ t.bytes
+      → Ready this scope locals h.memory t
+  same_frame _ ready registers same = record {
+    registers = registers;
+    frame = subst (IsFrame this scope locals h.memory) same ready.frame;
+  }
+
+  mod _ (order : Ordering) (o : AtomicOp) (pointer : Pointer) {own : Concrete} (layout : Layout)
+      (w : Width) (facts : IsPlain this.context.declarations own layout w) (from : ℕ) (s : Core)
+      (code : IsAt this (emit (atomic_instruction o w) ++ keep_result home) from)
+      (ready : Ready this scope locals h.memory s)
+      (has_pointer : Has h.memory (ptr pointer) (s.register Rcx))
+      (has_operands : (later : Memory)
+        → Grows this.host.setting h.memory later
+        → HasOperands (Encodes (Described this) later) (byte_count w) s.register o)
+      (goes_on : GoesOn this goal scope
+        (past (emit (atomic_instruction o w) ++ keep_result home) from)
+        rest) where
+    acting : (result : AtomicAnswer o → Option Value)
+        → ((old : Bytes) (memory : Memory) (word : ℕ) (value : Value)
+            → (has_answer o ≡ true
+                → Spells (Encodes (Described this) memory) (byte_count w) old word)
+            → result (atomic_answer o old) ≡ some value
+            → Has memory value word × FitsWord value)
+        → Acts (atomically this.context order layout pointer o result) from s
+    acting result answers = assuming λ _ words.
+        performing next (on_world (Request.atomic order o pointer layout.size)) result (
+          run_atomic h ready order o pointer layout.size w _ facts.has_size (first_of code)
+            (represents_of_holds this.context.declarations is_for_x86 (Described this) h.memory _
+              (ptr pointer) _ refl (words.register Rcx) has_pointer)
+            has_operands
+            λ old after t still spells. unless_fault (result (atomic_answer o old)) λ value found.
+              let (held, fits) = answers old after.memory (t.register Rax) value spells found in
+              keeps_result target home value rest is_home (rest_of code) still held fits
+                (rw (← past-join _ _ from) goes_on))
+
+  gives_old : {own : Concrete} {layout : Layout} {w : Width}
+      → IsPlain this.context.declarations own layout w
+      → (old : Bytes) (memory : Memory) (word : ℕ) (value : Value)
+      → (true ≡ true → Spells (Encodes (Described this) memory) (byte_count w) old word)
+      → layout.decode old ≡ some value
+      → Has memory value word × FitsWord value
+  gives_old facts old memory word value spells found =
+      (decodes is_for_x86 (Described this) memory facts word value old (spells refl) found,
+        small_fits value (facts.is_small old value found))
+
+  spells_change :
+      {own : Concrete} {layout : Layout} {w : Width} (op : BinaryOp) (value : Value) (y : ℕ)
+      (memory : Memory) (old : Bytes) (word total : ℕ)
+      → IsPlain this.context.declarations own layout w
+      → Has memory value y
+      → IsTotal op word y total
+      → word < 2 ^ 64
+      → Spells (Encodes (Described this) memory) (byte_count w) old word
+      → (new : Option Bytes)
+      → bind (bind (layout.decode old) λ it. fetched this.context op it value) (layout.encode 0)
+        ≡ new
+      → Spells (Encodes (Described this) memory) (byte_count w) (or_uninit new) total
+  spells_change _ _ _ _ _ _ _ _ _ _ _ _ none _ = λ _ _. tt
+  spells_change {layout} op value y memory old word total facts held sum is_low spells (some bytes)
+        changes =
+      let (new, has_new, is_encoded) =
+        bind_found (bind (layout.decode old) λ it. fetched this.context op it value) _ changes in
+      let (first, is_decoded, is_fetched) = bind_found (layout.decode old) _ has_new in
+      encodes is_for_x86 (Described this) memory facts total new bytes
+        (fetched_holds this.context is_for_x86 (Described this) memory word y total op first value
+          new sum is_low (facts.is_small old first is_decoded)
+          (decodes is_for_x86 (Described this) memory facts word first old spells is_decoded) held
+          is_fetched)
+        is_encoded
+
+  -- The address goes in `rcx` first.
+  pointing :
+      (ty : Ty) (a : Operand) (pointer : Pointer) (more : Width → Option Code) (code : Code)
+      (from : ℕ) (s : Core) (action : Layout → Option Action)
+      → at_pointer this.context this.plan ty home a more ≡ some code
+      → read this.context locals a ≡ some (ptr pointer)
+      → IsAt this code from
+      → Ready this scope locals h.memory s
+      → GoesOn this goal scope (past code from) rest
+      → ((own : Concrete) (layout : Layout) (w : Width) (later : Code) (pc : ℕ) (t : Core)
+          → IsPlain this.context.declarations own layout w
+          → more w ≡ some later
+          → IsAt this later pc
+          → Ready this scope locals h.memory t
+          → Has h.memory (ptr pointer) (t.register Rcx)
+          → GoesOn this goal scope (past later pc) rest
+          → Acts (action layout) pc t)
+      → Acts (bind (atomic_layout this.context ty) action) from s
+  unfolding at_pointer atomic_width
+  pointing ty a pointer more code from s action is_code is_read at ready goes_on go =
+      let (address, is_word, others) = bind_found (as_word this.context this.plan a) _ is_code in
+      let (later, is_later, same) =
+        bind_found (bind (atomic_width this.context this.plan ty home) more) _ others in
+      let (w, is_width, is_more) =
+        bind_found (atomic_width this.context this.plan ty home) more is_later in
+      let is_it : put Rcx address ++ later ≡ code = some-injective _ _ same in
+      if_found next (atomic_layout this.context ty) action λ layout found.
+        let (own, facts) = atomic_is_plain this.context is_for_x86 ty layout w found is_width in
+        putting Rcx a address (ptr pointer) later is_word is_read (rw is_it at) ready
+          λ word held there.
+            go own layout w later _ (set_register Rcx word s) facts is_more there
+              (record {
+                registers = record {
+                  rsp = ready.registers.rsp;
+                  rbp = ready.registers.rbp;
+                  others = ready.registers.others;
+                };
+                frame = ready.frame;
+              })
+              held (rw (← past-join _ _ from, is_it) goes_on)
+
+  abbrev Operates : Intrinsic → List Operand → List Value → Type 0
+  Operates name operands values =
+      (code : Code) (from : ℕ) (s : Core)
+      → intrinsic_code this.host.places this.context this.plan this.site.result_type name operands
+          home scope.top
+        ≡ some code
+      → IsAt this code from
+      → Ready this scope locals h.memory s
+      → GoesOn this goal scope (past code from) rest
+      → AreRead (read this.context locals) operands values
+      → Acts (intrinsic_action this.context name values) from s
+
+  abbrev again : {s : Core} (t : Core)
+      → Ready this scope locals h.memory s
+      → (t.register Rsp ≡ s.register Rsp) × (t.register Rbp ≡ s.register Rbp)
+      → map t.register [ Rbx, R12, R13, R14, R15 ] ≡ map s.register [ Rbx, R12, R13, R14, R15 ]
+      → s.bytes ≡ t.bytes
+      → Ready this scope locals h.memory t
+  again t ready same others = same_frame t ready (record {
+    rsp = same.0 ∙ ready.registers.rsp;
+    rbp = same.1 ∙ ready.registers.rbp;
+    others = others ∙ ready.registers.others;
+  })
+
+  loads : (order : Ordering) (ty : Ty) (a : Operand) (values : List Value)
+      → Operates (atomic_load order ty) [ a ] values
+  unfolding load_code
+  loads order ty a [ ptr pointer ] code from s is_code at ready goes_on are =
+      pointing ty a pointer _ code from s _ is_code are.0 at ready goes_on
+        λ _ layout w later pc t facts is_later there still held goes.
+          let same = some-injective _ later is_later in
+          acting order Operations.atomic_load pointer layout w facts pc t (rw same there) still held
+            (λ _ _. tt) (rw same goes) layout.decode (gives_old facts)
+  loads _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
+
+  -- An operation whose other operand goes in `rax`.
+  updating :
+      (op : LockedOp) (ty : Ty) (a b : Operand) (pointer : Pointer) (value : Value) (code : Code)
+      (from : ℕ) (s : Core) (action : Layout → Option Action)
+      → update_code this.context this.plan ty home op a b ≡ some code
+      → (read this.context locals a ≡ some (ptr pointer))
+        × (read this.context locals b ≡ some value)
+      → IsAt this code from
+      → Ready this scope locals h.memory s
+      → GoesOn this goal scope (past code from) rest
+      → ((own : Concrete) (layout : Layout) (w : Width) (pc : ℕ) (t : Core)
+          → let later = emit (Lock op w (above Rcx 0) Rax) ++ keep_result home in
+            IsPlain this.context.declarations own layout w
+            → IsAt this later pc
+            → Ready this scope locals h.memory t
+            → Has h.memory (ptr pointer) (t.register Rcx)
+            → Has h.memory value (t.register Rax)
+            → GoesOn this goal scope (past later pc) rest
+            → Acts (action layout) pc t)
+      → Acts (bind (atomic_layout this.context ty) action) from s
+  unfolding update_code
+  updating op ty a b pointer value code from s action is_code are at ready goes_on go =
+      pointing ty a pointer _ code from s action is_code are.0 at ready goes_on
+        λ own layout w later pc t facts is_later there still held goes.
+          let (it, is_word, is_it) = bind_found (as_word this.context this.plan b) _ is_later in
+          let same = some-injective _ later is_it in
+          putting Rax b it value _ is_word are.1 (rw same there) still λ word has_value last.
+            go own layout w _ (set_register Rax word t) facts last
+              (again _ still (refl, refl) refl refl) held has_value
+              (rw (← past-join _ _ pc, same) goes)
+
+  stores : (order : Ordering) (ty : Ty) (a b : Operand) (values : List Value)
+      → Operates (atomic_store order ty) [ a, b ] values
+  stores order ty a b [ ptr pointer, value ] code from s is_code at ready goes_on are =
+      updating LockedOp.Swap ty a b pointer value code from s _ is_code (are.0, are.1.0) at ready
+        goes_on
+        λ _ layout w pc t facts there still held has_value goes.
+          if_found next (layout.encode 0 value) _ λ new is_new.
+            acting order (Operations.atomic_store new) pointer layout w facts pc t there still held
+              (λ later grows.
+                encodes is_for_x86 (Described this) later facts _ value new
+                  (still_has grows has_value) is_new)
+              goes (λ _. some unit)
+              λ _ memory word it _ found.
+                subst (λ v. Has memory v word × FitsWord v) (some-injective unit it found)
+                  (holds_unit this.context.declarations is_for_x86 (Described this) memory _, refl)
+  stores _ _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
+
+  swaps : (order : Ordering) (ty : Ty) (a b : Operand) (values : List Value)
+      → Operates (swap order ty) [ a, b ] values
+  swaps order ty a b [ ptr pointer, value ] code from s is_code at ready goes_on are =
+      updating LockedOp.Swap ty a b pointer value code from s _ is_code (are.0, are.1.0) at ready
+        goes_on
+        λ _ layout w pc t facts there still held has_value goes.
+          if_found next (layout.encode 0 value) _ λ new is_new.
+            acting order (Operations.swap new) pointer layout w facts pc t there still held
+              (λ later grows.
+                encodes is_for_x86 (Described this) later facts _ value new
+                  (still_has grows has_value) is_new)
+              goes layout.decode (gives_old facts)
+  swaps _ _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
+
+  abbrev change_of : BinaryOp → Layout → Value → (old : Bytes) → Option Bytes
+  change_of op layout value old =
+      bind (bind (layout.decode old) λ it. fetched this.context op it value) (layout.encode 0)
+
+  -- `rax` has what is added, and `y` is the operand.
+  fetching :
+      (op : BinaryOp) (order : Ordering) (pointer : Pointer) (value : Value) (y : ℕ)
+      {own : Concrete} (layout : Layout) (w : Width) (pc : ℕ) (t : Core)
+      → let later = emit (Lock LockedOp.Add w (above Rcx 0) Rax) ++ keep_result home in
+        IsPlain this.context.declarations own layout w
+        → IsAt this later pc
+        → Ready this scope locals h.memory t
+        → Has h.memory (ptr pointer) (t.register Rcx)
+        → Has h.memory value y
+        → ((word : ℕ) → IsTotal op word y (word + t.register Rax))
+        → GoesOn this goal scope (past later pc) rest
+        → Acts
+            (bind
+              (cond (can_fetch op) (change_of op layout value λ _. Byte.byte 0 no_provenance) none)
+              λ _.
+                atomically this.context order layout pointer
+                  (AtomicOp.update λ old. or_uninit (change_of op layout value old))
+                  layout.decode)
+            pc t
+  fetching op order pointer value y layout w pc t facts there still held has_value sums goes =
+      if_found next
+        (cond (can_fetch op) (change_of op layout value λ _. Byte.byte 0 no_provenance) none) _
+        λ _ _.
+          acting order (AtomicOp.update λ old. or_uninit (change_of op layout value old)) pointer
+            layout w facts pc t there still held
+            (λ later grows old word is_low spells.
+              spells_change op value y later old word _ facts (still_has grows has_value)
+                (sums word) is_low spells _ refl)
+            goes layout.decode (gives_old facts)
+
+  adds : (order : Ordering) (ty : Ty) (a b : Operand) (values : List Value)
+      → Operates (fetch (add wrapping) order ty) [ a, b ] values
+  adds order ty a b [ ptr pointer, value ] code from s is_code at ready goes_on are =
+      updating LockedOp.Add ty a b pointer value code from s _ is_code (are.0, are.1.0) at ready
+        goes_on
+        λ _ layout w pc t facts there still held has_value.
+          fetching (add wrapping) order pointer value _ layout w pc t facts there still held
+            has_value λ _. refl
+  adds _ _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
+
+  subtracts : (order : Ordering) (ty : Ty) (a b : Operand) (values : List Value)
+      → Operates (fetch (sub wrapping) order ty) [ a, b ] values
+  unfolding subtract_code
+  subtracts order ty a b [ ptr pointer, value ] code from s is_code at ready goes_on are =
+      pointing ty a pointer _ code from s _ is_code are.0 at ready goes_on
+        λ _ layout w later pc t facts is_later there still held goes.
+          let (it, is_word, is_it) = bind_found (as_word this.context this.plan b) _ is_later in
+          let same = some-injective _ later is_it in
+          putting Rdx b it value _ is_word are.1.0 (rw same there) still λ word has_value last.
+            assuming λ _ words. record {
+              from = step (MovAbs Rax 0) (first_of last) tt tt refl (
+                  step (Alu Sub Rax (Reg Rdx)) (first_of (rest_of last)) tt tt refl
+                    (fetching (sub wrapping) order pointer value word layout w _ _ facts
+                      (rest_of (rest_of last)) (again _ still (refl, refl) refl refl) held has_value
+                      (λ _. omega only (words.register Rdx))
+                      (rw (← past-join _ _ _, ← past-join _ _ _, ← past-join _ _ pc, same)
+                        goes)).from);
+            }
+  subtracts _ _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
+
+  exchanges : (order : Ordering) (ty : Ty) (a b c : Operand) (values : List Value)
+      → Operates (compare_exchange order ty) [ a, b, c ] values
+  unfolding exchange_code
+  exchanges order ty a b c [ ptr pointer, old_value, new_value ] code from s is_code at ready
+        goes_on are =
+      pointing ty a pointer _ code from s _ is_code are.0 at ready goes_on
+        λ _ layout w later pc t facts is_later there still held goes.
+          let (first, is_first, more) = bind_found (as_word this.context this.plan b) _ is_later in
+          let (second, is_second, is_it) = bind_found (as_word this.context this.plan c) _ more in
+          let same = some-injective _ later is_it in
+          putting Rax b first old_value _ is_first are.1.0 (rw same there) still λ x has_old middle.
+            putting Rdx c second new_value _ is_second are.1.1.0 middle
+              (again (set_register Rax x t) still (refl, refl) refl refl)
+              λ y has_new last.
+                if_found next
+                  (bind (layout.encode 0 old_value)
+                    (read_number this.context.declarations.target.endianness layout.size))
+                  _
+                  λ expected is_expected. if_found next (layout.encode 0 new_value) _ λ new is_new.
+                    let (old, is_old, is_number) =
+                      bind_found (layout.encode 0 old_value) _ is_expected in
+                    let has_expected =
+                      spelled_number (Described this) h.memory (byte_count w) old x expected
+                        (encodes is_for_x86 (Described this) h.memory facts x old_value old has_old
+                          is_old)
+                        (ap (λ size. read_digits size old) (sym facts.has_size)
+                          ∙ ap (λ (it : Target). read_number it.endianness layout.size old)
+                              (sym is_for_x86)
+                          ∙ is_number) in
+                    acting order (Operations.compare_exchange expected new) pointer layout w facts _
+                      (set_register Rdx y (set_register Rax x t)) last
+                      (again _ still (refl, refl) refl refl) held
+                      (λ memory grows. (has_expected,
+                        encodes is_for_x86 (Described this) memory facts y new_value new
+                          (still_has grows has_new) is_new))
+                      (rw (← past-join _ _ _, ← past-join _ _ pc, same) goes) layout.decode
+                      (gives_old facts)
+  exchanges _ _ _ _ _ _ _ _ _ _ _ _ _ _ = no_action next
+
+  -- It adds zero to a byte below the frame.
+  fences : (values : List Value) → Operates fence [] values
+  unfolding fence_code
+  fences [] code from s is_code at ready goes_on _ = assuming λ well_formed _.
+      let same = some-injective _ code is_code in
+      let there : IsAt this (fence_code ++ keep_result home) from = rw same at in
+      let i = Lock LockedOp.Add Bits8 (below Rsp 8) Rax in
+      let t = set_register Rax 0 s in
+      let address = effective (below Rsp 8) t in
+      let order = is_ordered this in
+      let limits : ((this.host.setting.stack.start ≤ address)
+            × (address + scope.top < frame_pointer this))
+          × IsUserAddress (address + 1) =
+        omega only (order.has_reserve, order.has_frame, order.has_plan, order.is_low, scope.has_top,
+          ready.registers.rsp) in
+      let middle = past (emit (MovAbs Rax 0)) from in
+      let ends : past fence_code from ≡ past (emit i) middle = past-join _ _ from in
+      record {
+        from =
+            step (MovAbs Rax 0) (first_of (first_of there)) tt tt refl
+              (performing {this = this} next (on_world Request.fence) (λ _. some unit)
+                (go_atomic h {s = t} ready.frame (rest_of (first_of there)) _
+                  (updates (range address 1)) tt
+                  (is_fence (
+                    is_unreachable ready.frame.is_laid_out well_formed address
+                      (inr (inl limits.0))))
+                  refl
+                  λ before bytes thread memory _ frame is_sound performed.
+                    subst
+                      (λ (pair : Thread × Memory).
+                        MatchesAtomic goal scope locals i (past (emit i) middle)
+                          (updates (range address 1)) (record t { bytes = bytes }) pair.0 pair.1)
+                      (from_done _ _ performed)
+                      (record {
+                        can_execute = tt;
+                        is_allowed = (refl, omega, limits.1);
+                        is_hidden = is_hidden frame.is_laid_out is_sound;
+                        frame = λ _.
+                            subst⁻¹ (IsFrame this scope locals before)
+                              (adds_nothing address bytes (is_sound.has_bytes address)) frame;
+                        goes_on = λ result after last _ _ last_frame.
+                            (along {this = this} (pure-bind unit next) (
+                              keeps_result {h = afresh after}
+                                {s = record (compute Rax result t) { bytes = last }} target home
+                                unit rest is_home (moved_to ends (rest_of there))
+                                (record {
+                                  registers = record {
+                                    rsp = ready.registers.rsp;
+                                    rbp = ready.registers.rbp;
+                                    others = ready.registers.others;
+                                  };
+                                  frame = last_frame;
+                                })
+                                (holds_unit this.context.declarations is_for_x86 (Described this)
+                                  after _)
+                                refl (rw (← ends, ← past-join _ _ from, same) goes_on))).from;
+                      }))).from;
+      }
+  fences _ _ _ _ _ _ _ _ _ = no_action next
+
+  reading : (name : Intrinsic) (operands : List Operand) (code : Code) (from : ℕ) (s : Core)
+      → ((values : List Value) → Operates name operands values)
+      → intrinsic_code this.host.places this.context this.plan this.site.result_type name operands
+          home scope.top
+        ≡ some code
+      → IsAt this code from
+      → Ready this scope locals h.memory s
+      → GoesOn this goal scope (past code from) rest
+      → At this goal scope.frames
+          (run_action (
+              bind
+                (traverse (read this.context locals) operands)
+                (intrinsic_action this.context name))
+            >>= finish_with this.context (local_types this.f) locals target
+            >>= rest)
+          h from s
+  reading name operands code from s operates is_code at ready goes_on = regrouped _ _ rest (
+      if_found next (traverse (read this.context locals) operands) _ λ values found.
+        operates values code from s is_code at ready goes_on (are_read _ operands values found))
+
+pub atomic_runs :
+    {linked : Linked} (this : Activation linked) (scope : Scope this) (target : Local) (home : Home)
+    (name : Intrinsic) (operands : List Operand) (code : Code)
+    → IsAtomic name
+    → this.plan.home target ≡ some home
+    → intrinsic_code this.host.places this.context this.plan this.site.result_type name operands
+        home scope.top
+      ≡ some code
+    → IsRunBy this scope (assign target (intrinsic name operands)) code
+atomic_runs this scope target home (atomic_load order ty) [ a ] code _ is_home is_code =
+    λ goal locals h from s rest.
+      reading this scope target home is_home goal locals h rest (atomic_load order ty) [ a ] code
+        from s (loads this scope target home is_home goal locals h rest order ty a) is_code
+atomic_runs this scope target home (atomic_store order ty) [ a, b ] code _ is_home is_code =
+    λ goal locals h from s rest.
+      reading this scope target home is_home goal locals h rest (atomic_store order ty) [ a, b ]
+        code from s (stores this scope target home is_home goal locals h rest order ty a b) is_code
+atomic_runs this scope target home (swap order ty) [ a, b ] code _ is_home is_code =
+    λ goal locals h from s rest.
+      reading this scope target home is_home goal locals h rest (swap order ty) [ a, b ] code from s
+        (swaps this scope target home is_home goal locals h rest order ty a b) is_code
+atomic_runs this scope target home (compare_exchange order ty) [ a, b, c ] code _ is_home is_code =
+    λ goal locals h from s rest.
+      reading this scope target home is_home goal locals h rest (compare_exchange order ty)
+        [ a, b, c ] code from s
+        (exchanges this scope target home is_home goal locals h rest order ty a b c) is_code
+atomic_runs this scope target home (fetch (add wrapping) order ty) [ a, b ] code _ is_home is_code =
+    λ goal locals h from s rest.
+      reading this scope target home is_home goal locals h rest (fetch (add wrapping) order ty)
+        [ a, b ] code from s (adds this scope target home is_home goal locals h rest order ty a b)
+        is_code
+atomic_runs this scope target home (fetch (sub wrapping) order ty) [ a, b ] code _ is_home is_code =
+    λ goal locals h from s rest.
+      reading this scope target home is_home goal locals h rest (fetch (sub wrapping) order ty)
+        [ a, b ] code from s
+        (subtracts this scope target home is_home goal locals h rest order ty a b) is_code
+atomic_runs this scope target home fence [] code _ is_home is_code = λ goal locals h from s rest.
+    reading this scope target home is_home goal locals h rest fence [] code from s
+      (fences this scope target home is_home goal locals h rest) is_code
+atomic_runs _ _ _ _ (atomic_load _ _) _ _ _ _ never = absurd (cc only never)
+atomic_runs _ _ _ _ (atomic_store _ _) _ _ _ _ never = absurd (cc only never)
+atomic_runs _ _ _ _ (swap _ _) _ _ _ _ never = absurd (cc only never)
+atomic_runs _ _ _ _ (compare_exchange _ _) _ _ _ _ never = absurd (cc only never)
+atomic_runs _ _ _ _ (fetch _ _ _) [] _ _ _ never = absurd (cc only never)
+atomic_runs _ _ _ _ (fetch _ _ _) [ _ ] _ _ _ never = absurd (cc only never)
+atomic_runs _ _ _ _ (fetch _ _ _) [ _, _ ] _ _ _ never = absurd (cc only never)
+atomic_runs _ _ _ _ (fetch _ _ _) (_ ∷ _ ∷ _ ∷ _) _ _ _ never = absurd (cc only never)
+atomic_runs _ _ _ _ fence _ _ _ _ never = absurd (cc only never)
+atomic_runs _ _ _ _ _ _ _ never _ _ = absurd never

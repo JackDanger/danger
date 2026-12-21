@@ -1,0 +1,123 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The target makes the source's operations in order, but an atomic update may be a load and a store.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Call, Op, atomic, atomic_store, compare_exchange, on_memory, on_world,
+    plain, spawn, swap, update, update_if
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Proofs.Information use AreBytes
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer
+from RattleMachine.World use atomic_answer, reads, written
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root
+from RattleTrees.Node use Arity, Choice, choose, fault, op, ret, ◌⊕◌
+from RattleTrees.Tree use root
+from std.Bool use Bool, false, true
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub is_shared : (Op ⊕ Call).Operation → Bool
+is_shared (inl (spawn _ _)) = false
+is_shared _ = true
+
+-- Memory only ever holds numbers below 256. An atomic's message keeps what memory holds.
+abbrev pub WritesBytes : (Op ⊕ Call).Operation → Type 0
+WritesBytes (inl (on_world (plain (store _ _ _ bytes)))) = AreBytes bytes
+WritesBytes (inl (on_world (atomic _ (atomic_store bytes) _ _))) = AreBytes bytes
+WritesBytes (inl (on_world (atomic _ (swap bytes) _ _))) = AreBytes bytes
+WritesBytes (inl (on_world (atomic _ (compare_exchange _ bytes) _ _))) = AreBytes bytes
+WritesBytes (inl (on_world (atomic _ (update change) _ _))) = (old : Bytes) → AreBytes (change old)
+WritesBytes (inl (on_world (atomic _ (update_if _ change) _ _))) =
+    (old : Bytes) → AreBytes (change old)
+WritesBytes _ = Unit
+
+abbrev pub GivesBytes : (o : (Op ⊕ Call).Operation) → (Op ⊕ Call).Answer o → Type 0
+GivesBytes (inl (on_world (plain (load _ _ _)))) bytes = AreBytes bytes
+GivesBytes _ _ = Unit
+
+-- Where a plain access stands in for an atomic one.
+pub record Site : Type 0 where
+  pub pointer : Pointer
+  pub size : ℕ
+  pub align : ℕ
+  pub is_not_empty : 0 < size
+  pub is_aligned : pointer.address % size ≡ 0 → pointer.address % align ≡ 0
+
+mod _ {B : Type 0} where
+  abbrev pub atomically : Site → Ordering → (o : AtomicOp) → (AtomicAnswer o → Code B) → Root B
+  atomically at order o next = op (inl (on_world (atomic order o at.pointer at.size))) next
+
+-- The target has loaded `old`, which is still there, and the source is about to update it.
+pub data Pending (target : Target) {A B : Type 0} (Next : Code A → Code B → Type 0) (at : Site)
+    (old : Bytes) : Root A → Root B → Type 0 where
+  commits :
+      (order : Ordering) (o : AtomicOp) (new : Bytes) (t : Unit {0} → Code A)
+      (s : AtomicAnswer o → Code B)
+      → written target.endianness o at.size old ≡ some new
+      → AreBytes new
+      → Next (t tt) (s (atomic_answer o old))
+      → Pending target Next at old
+          (op (inl (on_memory (store at.pointer at.size at.align new))) t)
+          (atomically at order o s)
+  is_doomed : (n : Root A) (order : Ordering) (o : AtomicOp) (s : AtomicAnswer o → Code B)
+      → root (s (atomic_answer o old)) ≡ fault
+      → Pending target Next at old n (atomically at order o s)
+
+-- What the source does while the target loads.
+pub data Meanwhile (target : Target) {A B : Type 0} (Next : Code A → Code B → Type 0) (at : Site)
+    (old : Bytes) (t : Code A) (order : Ordering) (o : AtomicOp) (s : AtomicAnswer o → Code B)
+    : Type 0 where
+  waits :
+      Pending target Next at old (root t) (atomically at order o s)
+      → Meanwhile target Next at old t order o s
+  only_reads :
+      written target.endianness o at.size old ≡ none
+      → Next t (s (atomic_answer o old))
+      → Meanwhile target Next at old t order o s
+  reads_first :
+      written target.endianness o at.size old ≡ none
+      → Pending target Next at old (root t) (root (s (atomic_answer o old)))
+      → Meanwhile target Next at old t order o s
+
+pub data InStep (target : Target) {A B : Type 0} (Results : A → B → Type 0)
+    (Next : Code A → Code B → Type 0) : Root A → Root B → Type 0 where
+  source_faults : (n : Root A) → InStep target Results Next n fault
+  both_return : (a : A) (b : B) → Results a b → InStep target Results Next (ret a) (ret b)
+  both_choose : (arity : Arity) (t : Choice arity → Code A) (s : Choice arity → Code B)
+      → ((choice : Choice arity) → Next (t choice) (s choice))
+      → InStep target Results Next (choose arity t) (choose arity s)
+  both_perform :
+      (o : (Op ⊕ Call).Operation) (t : (Op ⊕ Call).Answer o → Code A)
+      (s : (Op ⊕ Call).Answer o → Code B)
+      → is_shared o ≡ true
+      → WritesBytes o
+      → ((answer : (Op ⊕ Call).Answer o) → GivesBytes o answer → Next (t answer) (s answer))
+      → InStep target Results Next (op o t) (op o s)
+  loads :
+      (at : Site) (t : Bytes → Code A) (order : Ordering) (o : AtomicOp)
+      (s : AtomicAnswer o → Code B)
+      → reads o ≡ true
+      → ((old : Bytes) → AreBytes old → Meanwhile target Next at old (t old) order o s)
+      → InStep target Results Next
+          (op (inl (on_memory (load at.pointer at.size at.align))) t)
+          (atomically at order o s)
+
+pub record Closed (target : Target) {A B : Type 0} (Results : A → B → Type 0) : Type 1 where
+  pub Related : Code A → Code B → Type 0
+  pub closed :
+      (t : Code A) (s : Code B) → Related t s → InStep target Results Related (root t) (root s)
+
+pub record FollowsFrom (target : Target) {A B : Type 0} (Results : A → B → Type 0) (n : Root A)
+    (m : Root B) : Type 1 where
+  pub by : Closed target Results
+  pub now : InStep target Results by.Related n m
+
+abbrev pub Follows :
+    (target : Target) {A B : Type 0} (Results : A → B → Type 0) → Code A → Code B → Type 1
+Follows target Results t s = FollowsFrom target Results (root t) (root s)

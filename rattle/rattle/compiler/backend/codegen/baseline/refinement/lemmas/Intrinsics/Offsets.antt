@@ -1,0 +1,128 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Pointer arithmetic, and the hints that need no code.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core, add_with, negate, set_register, subtract_with, wrap
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi, Rsi
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, at_address, go, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
+    Operates, Poised, giving, in_word_bytes, no_action, no_answer
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use
+    add-to_word, extend_int-to_word, to_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use fits-wrap
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+from RattleDenotation.Context use Context, gives
+from RattleDenotation.Denotation use run_action
+from RattleDenotation.Intrinsics use moved_by
+from RattleIntegers.Integer use difference, modulo, negsuc, pos, ℤ, ◌+ℤ◌
+use RattleLanguage.Operators as Mir
+from RattleLanguage.Syntax use Intrinsic, i64
+from RattleLanguage.Target use Target, address_space, signed_word, x86_64
+from RattleLanguage.Value use Pointer, Provenance, Value, int, ptr, unit
+from RattleMachine.Thread use Computation
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub moved_address : (context : Context)
+    → context.declarations.target ≡ x86_64
+    → (pointer : Pointer) (bytes : ℤ)
+    → wrap (wrap pointer.address + to_word bytes + 0) ≡ (moved_by context pointer bytes).address
+moved_address _ is_for_x86 pointer bytes =
+    add-to_word (pos pointer.address) bytes
+    ∙ ap (λ target. modulo (pos pointer.address +ℤ bytes) (address_space target)) (sym is_for_x86)
+
+difference-to_word :
+    (a b : ℕ) → (a < 2 ^ 64) × (b < 2 ^ 64) → wrap (a + negate (b + 0)) ≡ to_word (difference a b)
+difference-to_word a b are_words = by_order (leb b a) refl
+  where
+    by_order : (is_ahead : Bool)
+        → leb b a ≡ is_ahead
+        → wrap (a + negate (b + 0)) ≡ to_word (cond is_ahead (pos (a - b)) (negsuc (b - suc a)))
+    by_order true holds =
+        let ordered : b ≤ a = grind_qf only holds in omega only (ordered, are_words)
+    by_order false fails =
+        let ordered : a < b = grind_qf only fails in omega only (ordered, are_words)
+
+represents_difference : (Public : Provenance → Type 0) (a b : ℕ)
+    → (a < 2 ^ 64) × (b < 2 ^ 64)
+    → Represents Public (wrap (a + negate (b + 0))) (int i64 (Mir.wrap i64 (difference a b)))
+represents_difference _ a b are_words = (fits-wrap i64 (difference a b),
+    difference-to_word a b are_words ∙ extend_int-to_word i64 (difference a b) tt, tt)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
+    {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
+  does_nothing : to ≡ from → At aim (run_action (gives unit) >>= next) h from s
+  does_nothing code =
+      giving next unit
+        (at_address code (poised.takes_answer unit h s poised.ready (no_answer this h.shared _)))
+
+  pub spin_loop_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.spin_loop values
+  spin_loop_operates [] code _ =
+      giving next unit
+        (go code tt tt refl (poised.takes_answer unit h s poised.ready (no_answer this h.shared _)))
+  spin_loop_operates _ _ _ = no_action next
+
+  pub prefetch_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.prefetch values
+  prefetch_operates [ ptr _ ] code _ = does_nothing code
+  prefetch_operates _ _ _ = no_action next
+
+  only_when : (passes : Bool) (value : Value)
+      → At aim (next value) h from s
+      → At aim (run_action (cond passes (gives value) none) >>= next) h from s
+  only_when true value rest = giving next value rest
+  only_when false _ _ = no_action next
+
+  pub offset_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.offset values
+  offset_operates [ ptr pointer, int _ bytes ] code given =
+      let (is_word, is_address, is_public) = given.0.represents in
+      let answer = ptr (moved_by (the_context this) pointer bytes) in
+      let total = wrap (s.register Rdi + s.register Rsi + 0) in
+      let is_sum : total ≡ wrap (wrap pointer.address + to_word bytes + 0) =
+        omega only (is_word, is_address, given.1.0.represents.1) in
+      only_when _ answer (
+        go code.first tt tt refl (
+          go code.rest tt tt refl (
+            poised.takes_answer answer h
+              (add_with Rax (s.register Rsi) 0 (set_register Rax (s.register Rdi) s)) poised.ready
+              (in_word_bytes this h.shared total answer (omega only,
+                is_sum
+                  ∙ moved_address (the_context this) this.host.is_linked.is_for_x86 pointer bytes,
+                is_public)))))
+  offset_operates _ _ _ = no_action next
+
+  pub distance_operates :
+      (values : List Value) → Operates at aim h from to s next Intrinsic.distance values
+  distance_operates [ ptr last, ptr first ] code given =
+      let word = wrap (s.register Rdi + negate (s.register Rsi + 0)) in
+      let answer_on : Target → Value = λ target.
+        int (signed_word target)
+          (Mir.wrap (signed_word target) (difference last.address first.address)) in
+      let answer = answer_on (the_declarations this).target in
+      let is_word : word ≡ wrap (last.address + negate (first.address + 0)) =
+        λ i. wrap (given.0.represents.1 i + negate (given.1.0.represents.1 i + 0)) in
+      let represents : Represents (PublicIn this h.shared) word (answer_on x86_64) =
+        subst⁻¹ (λ it. Represents (PublicIn this h.shared) it (answer_on x86_64)) is_word
+          (represents_difference (PublicIn this h.shared) last.address first.address (
+            omega only (given.0.represents.0, given.0.represents.1, given.1.0.represents.0,
+              given.1.0.represents.1))) in
+      only_when _ answer (
+        go code.first tt tt refl (
+          go code.rest tt tt refl (
+            poised.takes_answer answer h
+              (subtract_with Rax (s.register Rsi) 0 (set_register Rax (s.register Rdi) s))
+              poised.ready
+              (in_word_bytes this h.shared word answer (
+                subst⁻¹ (λ target. Represents (PublicIn this h.shared) word (answer_on target))
+                  this.host.is_linked.is_for_x86 represents)))))
+  distance_operates _ _ _ = no_action next

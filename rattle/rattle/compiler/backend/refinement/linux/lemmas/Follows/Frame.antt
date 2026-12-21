@@ -1,0 +1,455 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for putting `Tied` back together after one thread's step.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.linux.specs.Executable use Subscription, has_sent
+from Rattle.linux.specs.Lemmas.Follows.Calls use Never, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Becomes, Folds, Stay, Then
+from Rattle.linux.specs.Lemmas.Follows.Group use Blocks, Feels, calm, listing
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Keeping use
+    HasWindow, OpensFor, opens_for, other_window_stays, window_moves
+from Rattle.linux.specs.Lemmas.Follows.Relation use
+    AllSound, IsThread, Purpose, RealThread, Returning, Shifts, StaysSound, Tied, scene_has_pages,
+    thread_stays
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    Accounts, IsScene, IsUnfiltered, Knows, Local, Moves, Scene, Sees, Setup, host_of, linux_of,
+    pages_in, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Lists use the_value
+from Rattle.linux.specs.Lemmas.Follows.Signals.Subscribed use
+    IsSubscribed, hears_block, still_subscribed
+from Rattle.linux.specs.Lemmas.Follows.Table use
+    Duties, Duty, HasDuty, after_counting, assign_duty, keeps_duty
+from Rattle.linux.specs.Lemmas.Follows.Waiters use ShowsWaiters
+from Rattle.linux.specs.NewMemory use IsInKernel
+from Rattle.linux.specs.Observe use LinuxEvent, add_event, is_ordinary, numbers, status_of
+from Rattle.x86_processor.specs.Lemmas.User.Matches use HasPages, MemoryMatches, Pages
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use is_some
+from RattleLinuxDescriptors.Table use IsRunFrom
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Buffered, Store, patched, seen_by, through
+from RattleThreads.Kernel use waits
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use Task, asleep, in_kernel
+from RattleThreads.Runs use ProcessSteps, is_being_filled, stays, then_steps
+from RattleX86Process.Proofs.Steps use switchTo_alone
+from X86.Base.Bits use Byte
+from X86.Init use ◌∈◌
+from X86.Machine.Memory use Memory
+from X86.State.Regs use UserRegs
+from X86.Std.BitVec use toNat_lt
+use X86.Std.List
+from X86User.Linux.Interface use ExitStatus, Notice, interface
+from X86User.Linux.Mm.Touch use residentSpace
+from X86User.Linux.Monad use M
+use X86User.Linux.State
+from X86User.Linux.State use KernelTask, State
+from X86User.Machine.Interface use U64, notice
+use X86User.Machine.Kernel
+from X86User.Machine.KernelProg use KernelReq, ask
+from X86User.Machine.Pins use Thread-pinned, Thread-pinnedForWrite
+from X86User.Machine.UserMachine use Threads-get, Threads-set, UserMachine, seenBy
+from X86User.Proofs.Reach use Kernel-lookup_reach
+from X86User.Proofs.Threads use
+    Threads-get_set_ne, Threads-get_set_same, Threads-length_set, Threads-mem_flatMap
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], foldl, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub with_event : List LinuxEvent → Option LinuxEvent → List LinuxEvent
+with_event events (some last) = events ++ [ last ]
+with_event events none = events
+
+pub by_number : {Goal : Type 0} (a b : ℕ) → (a ≡ b → Goal) → (a ≢ b → Goal) → Goal
+by_number a b same differ =
+    let cases : (a ≡ b) ⊎ ¬ (a ≡ b) = omega in elim cases [ inl it ↦ same it | inr it ↦ differ it ]
+
+pub has_bytes : {pages : Pages} {seat : ℕ → Option ThreadId} {real : Memory ℕ} {middle : Buffered}
+    → MemoryMatches pages seat real middle
+    → (address : ℕ) → pages.is_present address ≡ true
+    → middle.ram address < 256
+has_bytes matches address present = subst (◌< 256) (matches.ram address present) (toNat_lt _)
+
+pub each_after_set :
+    (Holds : ℕ → RealThread → Type 0) (threads : List RealThread) (slot : ℕ) (new : RealThread)
+    → Holds slot new
+    → ((other : ℕ) → other ≢ slot → Holds other (Threads-get threads other))
+    → (other : ℕ) → Holds other (Threads-get (Threads-set threads slot new) other)
+each_after_set Holds threads slot new own others other =
+    by_number other slot (λ same. rw (same, Threads-get_set_same threads slot new) own)
+      λ differ. rw (Threads-get_set_ne threads slot other new differ) (others other differ)
+
+pub pinned_by_some : (threads : List RealThread) (it : ℕ)
+    → it ∈ List.flatMap Thread-pinnedForWrite threads
+    → (slot : ℕ) × it ∈ Thread-pinnedForWrite (Threads-get threads slot)
+unfolding Thread-pinnedForWrite Thread-pinned
+pinned_by_some threads it = (Threads-mem_flatMap Thread-pinnedForWrite refl it threads).0
+
+pub same_view : (queue : List Store) (old new : ℕ → ℕ) (address : ℕ)
+    → new address ≡ old address
+    → through queue new address ≡ through queue old address
+same_view [] _ _ _ same = same
+same_view (first ∷ rest) old new address same =
+    same_view rest (patched first.patch old) (patched first.patch new) address (grind_qf only same)
+
+pub filled_is_awake : {processor : Processor} (task : Task processor) (address : ℕ)
+    → is_being_filled task address ≡ true
+    → sleeps_on task ≡ none
+filled_is_awake (in_kernel _ (waits _ _ _) (asleep _)) _ never = absurd (false≢true never)
+filled_is_awake (in_kernel _ (waits _ _ _) _) _ _ = refl
+filled_is_awake _ _ _ = refl
+
+pub steps_append :
+    {processor : Processor} {host : Middle.Host processor} {a b c : Middle.Process processor}
+    {first second : List Middle.Label}
+    → ProcessSteps host a first b
+    → ProcessSteps host b second c
+    → ProcessSteps host a (first ++ second) c
+steps_append stays rest = rest
+steps_append (then_steps id alive one more) rest = then_steps id alive one (steps_append more rest)
+
+pub numbers_length : (bytes : List Byte) → length (numbers bytes) ≡ length bytes
+numbers_length [] = refl
+numbers_length (_ ∷ rest) = grind_qf (numbers_length rest)
+
+mod _ {setup : Setup} where
+  abbrev pub real_of : List RealThread → Memory ℕ → Scene setup → UserMachine interface State
+  real_of threads memory now = record {
+    threads = threads;
+    kernel = now.kernel;
+    mem = memory;
+    status = none;
+  }
+
+  pub sees_itself : (threads : List RealThread) (memory : Memory ℕ) {now : Scene setup}
+      → IsScene now
+      → (slot : ℕ)
+      → seenBy (linux_of setup) (real_of threads memory now) slot ≡ real_of threads memory now
+  unfolding seenBy State.alone
+  sees_itself threads memory {now} scene slot =
+      ap (λ (it : State). record (real_of threads memory now) { kernel = it })
+        (switchTo_alone slot now.kernel (rw (scene.plain.0, scene.plain.1)))
+
+  pub space_has_pages : {now : Scene setup}
+      → IsScene now
+      → HasPages ((linux_of setup).space now.kernel) (pages_in now)
+  unfolding residentSpace
+  space_has_pages scene = scene_has_pages scene
+
+  pub reach_has_pages : {now : Scene setup}
+      → IsScene now
+      → HasPages (Kernel.reach (linux_of setup) now.kernel) (pages_in now)
+  reach_has_pages {now} scene = record {
+    are_valid = (space_has_pages scene).are_valid;
+    looks_up = λ kind address granted.
+        Kernel-lookup_reach (linux_of setup) now.kernel kind address
+          ((space_has_pages scene).looks_up kind address granted);
+  }
+
+  pub all_sound : {now : Scene setup} → IsScene now → StaysSound now → AllSound now
+  all_sound {now} scene safe = (safe [] now.process stays scene.is_running).0
+
+  pub all_unfiltered :
+      {now : Scene setup} → IsScene now → StaysSound now → IsUnfiltered setup now.process
+  all_unfiltered {now} scene safe = (safe [] now.process stays scene.is_running).1
+
+  pub all_waiters : {now : Scene setup} → IsScene now → StaysSound now → ShowsWaiters now.process
+  all_waiters {now} scene safe = (safe [] now.process stays scene.is_running).2
+
+  pub count_after_set :
+      {threads : List RealThread} {memory : Memory ℕ} {now : Scene setup} {retired : ℕ → Bool}
+      → Tied threads memory now retired
+      → (slot : ℕ) (id : ThreadId) → now.seats slot ≡ some id
+      → (thread : RealThread)
+      → List.length (Threads-set threads slot thread) ≡ now.process.task_count
+  count_after_set {threads} tied slot id seated thread =
+      omega only (Threads-length_set threads slot thread, tied.same_count,
+        tied.scene.seating.own_seat slot id seated, tied.scene.seating.in_bounds slot id seated)
+
+  -- Until it starts a thread, a thread's mask is every thread's.
+  pub tells_block :
+      {threads : List RealThread} {memory : Memory ℕ} {now : Scene setup} {retired : ℕ → Bool}
+      → Tied threads memory now retired
+      → (slot how : ℕ) (set : U64)
+      → ((it : KernelTask) × (listing now.kernel.tasks slot ≡ some it) × Blocks set it)
+      → IsSubscribed setup.subscription
+          (now.events ++ [ notice slot (Notice.sigprocmask how set) ])
+          now.kernel.tasks now.process.task_count
+  tells_block {now} tied slot how set (own, found, blocks) =
+      let listed = tied.scene.group.listed in
+      let seating = tied.scene.seating in
+      let is_low : (place : ℕ) (it : KernelTask)
+          → listing now.kernel.tasks place ≡ some it
+          → place < now.process.task_count =
+        λ place it is_listed.
+          let (id, seated) =
+            the_value (now.seats place)
+              (sym (seating.are_threads place) ∙ (listed.each place it is_listed).2) in
+          omega only (seating.own_seat place id seated, seating.in_bounds place id seated) in
+      hears_block tied.subscribed slot how set (λ signo member. (blocks signo member).0)
+        λ alone it member.
+          let theirs = listed.has_all it member in
+          let same : slot ≡ it.thread =
+            omega only (alone, is_low slot own found, is_low it.thread it theirs) in
+          subst (Blocks set)
+            (some-injective own it (sym found ∙ ap (listing now.kernel.tasks) same ∙ theirs)) blocks
+
+  pub being_filled : {slot : ℕ} {local : Local setup} {now : Scene setup}
+      → Knows slot local now
+      → (address : ℕ) → is_being_filled local.task address ≡ true
+      → is_being_filled (now.process.tasks local.id) address ≡ true
+  being_filled {local} knows address filled = elim knows.task [
+    | inl same ↦ ap (λ task. is_being_filled task address) same ∙ filled
+    | inr woken ↦
+        absurd (false≢true (ap is_some (sym (filled_is_awake local.task address filled)) ∙ woken.0))
+  ]
+
+  pub knows_less : {slot : ℕ} {local : Local setup} {now : Scene setup}
+      → Knows slot local now
+      → local.mood ≡ calm
+      → Knows slot (entering setup local.id local.task).local now
+  knows_less {slot} {now} knows no_race = record {
+    seat = knows.seat;
+    task = knows.task;
+    mood = subst (λ mood. Feels now.world slot mood now.kernel.current) no_race knows.mood;
+    reserved = tt;
+    drained = λ never. absurd (false≢true never);
+    seen = (λ _ never. absurd (false≢true never), λ _ n never. absurd (none-ne-some n never));
+  }
+
+  -- Only the middle machine's memory changes.
+  pub scene_with_memory : {now : Scene setup} (memory : Buffered)
+      → IsScene now
+      → IsScene (record now { process.memory = memory })
+  scene_with_memory _ scene = assumption scene
+
+  pub knows_with_duties : {slot : ℕ} {local : Local setup} {now : Scene setup} (duties : Duties)
+      → Knows slot local now
+      → Knows slot local (record now { duties = duties })
+  knows_with_duties _ knows = assumption knows
+
+  pub moves_with_duties : {slot : ℕ} {now later : Scene setup} (duties : Duties)
+      → Moves slot now later
+      → Moves slot now (record later { duties = duties })
+  moves_with_duties duties it = record {
+    labels = it.labels;
+    steps = it.steps;
+    is_scene = assumption it.is_scene;
+    keeps_memory = it.keeps_memory;
+    keeps_stable = it.keeps_stable;
+    keeps_ending = it.keeps_ending;
+    keeps_held = it.keeps_held;
+    keeps_others = λ other local differ knows.
+        knows_with_duties duties (it.keeps_others other local differ knows);
+  }
+
+  pub knows_stays : {slot : ℕ} {local : Local setup} {now : Scene setup}
+      → Knows slot local now
+      → (process : Middle.Process (processor_of setup))
+      → process.tasks local.id ≡ now.process.tasks local.id
+      → (now.process.memory.buffers local.id ≡ [] → process.memory.buffers local.id ≡ [])
+      → ((address : ℕ)
+          → is_being_filled (now.process.tasks local.id) address ≡ true
+          → seen_by process.memory local.id address ≡ seen_by now.process.memory local.id address)
+      → Knows slot local (record now { process = process })
+  knows_stays knows _ same empty view = record {
+    seat = knows.seat;
+    task = elim knows.task [ inl it ↦ inl (same ∙ it) | inr it ↦ inr (it.0, same ∙ it.1) ];
+    mood = knows.mood;
+    reserved = knows.reserved;
+    drained = λ known. empty (knows.drained known);
+    seen = (knows.seen.0,
+        λ address n found.
+          view address (being_filled knows address (knows.seen.0 address (ap is_some found)))
+          ∙ knows.seen.1 address n found);
+  }
+
+  pub memory_shifts : {now : Scene setup}
+      → IsScene now
+      → StaysSound now
+      → (memory : Buffered) {labels : List Middle.Label}
+      → ProcessSteps (host_of setup) now.process labels (record now.process { memory = memory })
+      → (slot : ℕ) → Shifts slot now (record now { process.memory = memory })
+  memory_shifts scene safe _ steps _ = record {
+    are_valid = ((scene_has_pages scene).are_valid, (scene_has_pages scene).are_valid);
+    are_sound = (all_sound scene safe, (safe _ _ steps scene.is_running).0);
+    seat = refl;
+    less_stable = λ _ _ _ it. it;
+    keeps_stable = λ _ _ _ it. it;
+    same_frames = λ _ _ _. refl;
+  }
+
+  mod _ {slot : ℕ} {now later : Scene setup} (scene : IsScene now) (safe : StaysSound now)
+      (moves : Moves slot now later) where
+    pub moves_shift : (other : ℕ) → later.seats other ≡ now.seats other → Shifts other now later
+    moves_shift _ seat = record {
+      are_valid = ((scene_has_pages scene).are_valid, (scene_has_pages moves.is_scene).are_valid);
+      are_sound = (all_sound scene safe, (safe _ _ moves.steps moves.is_scene.is_running).0);
+      seat = seat;
+      less_stable = λ id _. moves.keeps_memory.less_stable id;
+      keeps_stable = moves.keeps_stable;
+      same_frames = moves.keeps_memory.same_frames;
+    }
+
+    pub moves_match : {memory : Memory ℕ}
+        → MemoryMatches (pages_in now) now.seats memory now.process.memory
+        → MemoryMatches (pages_in later) now.seats memory later.process.memory
+    moves_match {memory} =
+        moves.keeps_memory.matches now.seats memory
+          ((scene_has_pages scene).are_valid, (scene_has_pages moves.is_scene).are_valid)
+          λ id address held.
+            (((safe _ _ moves.steps moves.is_scene.is_running).0 id).buffer address held).is_mapped
+
+  -- ## Where a step leads
+
+  pub record Continues (now : Scene setup) (labels : List Middle.Label) (retired : ℕ → Bool)
+      (real : UserMachine interface State) (events : List LinuxEvent) : Type 0 where
+    pub later : Scene setup
+    pub steps : ProcessSteps (host_of setup) now.process labels later.process
+    pub is_real : real ≡ real_of real.threads real.mem later
+    pub has_events : events ≡ later.events
+    pub same_world : later.world ≡ now.world
+    pub tied : Tied real.threads real.mem later retired
+    pub keeps_seats : (slot : ℕ) (id : ThreadId)
+        → later.seats slot ≡ some id
+        → (now.seats slot ≡ some id) ⊎ (now.process.task_count ≡ id)
+    pub keeps_ending :
+        is_some now.kernel.groupExit ≡ true
+        → (is_some later.kernel.groupExit ≡ true)
+          × ((slot : ℕ) → now.seats slot ≡ none → later.seats slot ≡ none)
+    pub keeps_windows : (slot page : ℕ)
+        → HasWindow now slot page
+        → IsInKernel (Threads-get real.threads slot)
+        → HasWindow later slot page
+
+pub record HasEnded (setup : Setup) (world : Subscription) (real : UserMachine interface State)
+    (events : List LinuxEvent) (process : Middle.Process (processor_of setup)) : Type 0 where
+  pub status : ExitStatus
+  pub has_status : real.status ≡ some status
+  pub no_threads : real.threads ≡ []
+  -- A kill leaves the middle machine running.
+  pub ended :
+      process.ended ≡ cond
+        (has_sent world real.kernel.pid real.status)
+        none
+        (some (status_of (some status) false))
+  pub ordinary : List.all events is_ordinary ≡ true
+  pub trace : process.trace ≡ foldl add_event [] events
+  pub ledger : Accounts process.ledger events real.kernel.allocHistory
+  pub table : IsRunFrom setup.inherited process.trace
+
+mod _ {setup : Setup} where
+  -- As `Folds`, but a first read of the kernel's state is only for this scene.
+  abbrev pub Ready : Scene setup → (slot : ℕ) → Purpose setup → M UserRegs → Stay setup → Type 0
+  Ready now slot purpose (ask (KernelReq.getModify f) next) stay =
+      Then slot stay now (f now.kernel) now.events
+        (Folds slot (Returning slot purpose) Never (next now.kernel))
+  Ready _ slot purpose rest stay = Folds slot (Returning slot purpose) Never rest stay
+
+  pub folds_ready : {now : Scene setup} {slot : ℕ} (purpose : Purpose setup) (stay : Stay setup)
+      → Sees slot stay.local now
+      → (rest : M UserRegs) → Folds slot (Returning slot purpose) Never rest stay
+      → Ready now slot purpose rest stay
+  folds_ready {now} _ _ sees (ask (KernelReq.getModify _) _) holds = holds now sees
+  folds_ready _ _ _ _ holds = holds
+
+  abbrev pub Outcome : (slot : ℕ)
+      → Scene setup
+      → (retired : ℕ → Bool) → UserMachine interface State
+      → List LinuxEvent
+      → Type 0
+  Outcome slot now retired real events =
+      (labels : List Middle.Label) × (((goes : Continues now labels retired real events)
+          × (IsInKernel (Threads-get real.threads slot) → OpensFor slot now goes.later))
+        ⊎ ((last : Middle.Process (processor_of setup)) × ProcessSteps (host_of setup) now.process
+              labels last
+            × HasEnded setup now.world real events last))
+
+mod _ {setup : Setup} {threads : List RealThread} {memory : Memory ℕ} {now : Scene setup}
+    {retired : ℕ → Bool} (tied : Tied threads memory now retired) (safe : StaysSound now)
+    (slot : ℕ) where
+  pub others_stay : {later : Scene setup}
+      → Moves slot now later
+      → (other : ℕ) → other ≢ slot
+      → later.seats other ≡ now.seats other
+      → ((duty : Duty) → HasDuty other now.duties duty → HasDuty other later.duties duty)
+      → IsThread later other (Threads-get threads other) (retired other)
+  others_stay moves other differ seat duties =
+      thread_stays (moves_shift tied.scene safe moves other seat) duties
+        (λ local. moves.keeps_others other local differ) (Threads-get threads other) (retired other)
+        (tied.each other)
+
+  pub windows_stay : {later : Scene setup} {others : List RealThread} (thread : RealThread)
+      → Moves slot now later
+      → (IsInKernel thread → (page : ℕ) → HasWindow now slot page → HasWindow later slot page)
+      → (place page : ℕ) → HasWindow now place page
+      → IsInKernel (Threads-get (Threads-set others slot thread) place)
+      → HasWindow later place page
+  windows_stay {later} {others} thread moves own place page has inside =
+      by_number place slot
+        (λ same.
+          subst (λ it. HasWindow later it page) (sym same)
+            (own (rw (same, Threads-get_set_same others slot thread) at inside) page
+              (subst (λ it. HasWindow now it page) same has)))
+        λ differ.
+          other_window_stays tied place (λ local. moves.keeps_others place local differ) page has
+
+  abbrev pub scene_after :
+      {stay : Stay setup} {kernel : State} {events : List LinuxEvent} {local : Local setup}
+      → Becomes slot stay now kernel events local
+      → Scene setup
+  scene_after {kernel} {events} {local} change = record now {
+    kernel = kernel;
+    events = events;
+    process = change.process;
+    reserved = change.reserved;
+    duties = assign_duty slot local.duty now.duties;
+  }
+
+  pub by_becoming :
+      {stay : Stay setup} {kernel : State} {events : List LinuxEvent} {local : Local setup}
+      (change : Becomes slot stay now kernel events local) (thread : RealThread)
+      → IsSubscribed setup.subscription events now.kernel.tasks now.process.task_count
+      → HasDuty slot now.duties stay.local.duty
+      → Knows slot stay.local now × (IsInKernel thread → stay.is_returning ≡ false)
+      → IsThread (scene_after change) slot thread (retired slot)
+      → Outcome slot now retired
+          (real_of (Threads-set threads slot thread) memory (record now { kernel = kernel }))
+          events
+  by_becoming {local} change thread told has_duty (knows, stays_on) own =
+      let later = scene_after change in
+      let informed = knows_with_duties later.duties change.knows in
+      let moves = moves_with_duties later.duties change.moves in
+      (change.moves.labels,
+        inl
+          (record {
+            later = later;
+            steps = change.moves.steps;
+            is_real = refl;
+            has_events = refl;
+            tied = record {
+              scene = moves.is_scene;
+              table = after_counting slot now.duties change.table has_duty tied.table;
+              subscribed = still_subscribed told moves.keeps_held change.same_count;
+              same_count = count_after_set tied slot _ change.knows.seat thread ∙ change.same_count;
+              matches = moves_match tied.scene safe change.moves tied.matches;
+              each =
+                  each_after_set (λ place it. IsThread later place it (retired place)) threads slot
+                    thread own
+                    λ other differ.
+                      others_stay moves other differ refl
+                        λ duty. keeps_duty slot other now.duties local.duty duty differ;
+            };
+            same_world = refl;
+            keeps_seats = λ _ _. inl;
+            keeps_ending = λ ending. (change.moves.keeps_ending ending, λ _ it. it);
+            keeps_windows =
+                windows_stay thread moves
+                  λ inside. window_moves knows informed (change.keeps_window (stays_on inside));
+          },
+            λ _. opens_for now moves.is_scene informed change.opens))

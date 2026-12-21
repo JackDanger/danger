@@ -1,0 +1,1 @@
+(zero, suc zero, zero)

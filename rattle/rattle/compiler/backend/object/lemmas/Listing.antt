@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What stays listed while a listing grows, and where its parts lie.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.encoding.specs.File use read_all, read_file
+from Rattle.encoding.specs.Format use Format
+from Rattle.encoding.specs.Paged use Keeps
+from Rattle.encoding.types use paged-Writer as Writer
+from Rattle.object.specs.File use cut, join, last
+from Rattle.object.specs.Formats.ItemDeclaration use format as format_of_Declaration
+from Rattle.object.specs.Lemmas.Footer use all_but_last-append, last-append
+from Rattle.object.specs.Lemmas.Stored use read_block-places
+from Rattle.object.specs.Listing use
+    Agrees, IsFileOf, IsImport, Lists, marked_among, without_listing
+from Rattle.object.specs.Object use Declaration, Definition, Object
+from Rattle.object.specs.Stored use places, read_block
+from Rattle.object.types use
+    directory-Entry as Entry, stored-Import as Import, stored-Place as Place
+from RattleLemmas.Lists use flat_map, slice
+from RattleLemmas.Options use MatchOption
+from RattleLemmas.Proofs.Lists.Appending use drop-append_at, take-append_at
+from RattleLemmas.Quantifiers use AllZip, Contains, StartsWith
+from native.Bool use leb
+from native.List use
+    drop, drop-append_of_le, length, length-append, length-drop, take-append-drop,
+    take-append_of_le, take_of_length-le
+from std.Bool use true
+from std.List use List, [], append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub Keeps-same : (writer : Writer) → Keeps writer writer
+Keeps-same _ = record { records = λ _ _ it. it; names = λ _ _ _ it. it }
+
+pub Keeps-then :
+    {first second third : Writer} → Keeps first second → Keeps second third → Keeps first third
+Keeps-then earlier later = record {
+  records = λ at words it. later.records at words (earlier.records at words it);
+  names = λ key row extra it. later.names key row extra (earlier.names key row extra it);
+}
+
+pub AllZip_weaken : {A B : Type 0} {R S : A → B → Type 0} (xs : List A) (ys : List B)
+    → ((x : A) (y : B) → R x y → S x y)
+    → AllZip R xs ys
+    → AllZip S xs ys
+AllZip_weaken [] [] _ each = each
+AllZip_weaken [] (_ ∷ _) _ each = absurd each
+AllZip_weaken (_ ∷ _) [] _ each = absurd each
+AllZip_weaken (x ∷ xs) (y ∷ ys) step each = (step x y each.0, AllZip_weaken xs ys step each.1)
+
+either : {A B : Type 0} {P Q : ℕ → Type 0} (item : Option ℕ)
+    → (A → B)
+    → ((id : ℕ) → P id → Q id)
+    → MatchOption item A P
+    → MatchOption item B Q
+either None absent _ it = absent it
+either (Some id) _ present it = present id it
+
+pub Lists_weaken :
+    {Has Has2 : ℕ → List ℕ → Type 0} {Named Named2 : ℕ → ℕ → ℕ → Type 0} {loose more : List ℕ}
+    → ((at : ℕ) (words : List ℕ) → Has at words → Has2 at words)
+    → ((key row extra : ℕ) → Named key row extra → Named2 key row extra)
+    → ((at : ℕ) → Contains loose at → Contains more at)
+    → (place : Place) (it : Entry × List ℕ) → Lists Has Named loose place it
+    → Lists Has2 Named2 more place it
+Lists_weaken records names grows place it listed = record {
+  at = listed.at;
+  words = listed.words;
+  has = records listed.at listed.words listed.has;
+  reads = listed.reads;
+  is_found = either it.0.item (grows listed.at) (λ id. names id _ _) listed.is_found;
+}
+
+slice-append : (front back : Bytes) (start end : ℕ)
+    → start ≤ end
+    → end ≤ length front
+    → slice (front ++ back) start end ≡ slice front start end
+slice-append front back start end ordered inside = rw (drop-append_of_le start front back omega,
+    take-append_of_le (end - start) (drop start front) back (omega (length-drop start front)))
+
+pub IsImport-append : (declared more : Bytes) (row : Import) (it : Declaration)
+    → IsImport declared row it
+    → IsImport (declared ++ more) row it
+IsImport-append declared more row it is = record {
+  agrees = is.agrees;
+  is_inside = (is.is_inside.0, omega only (is.is_inside.1, length-append declared more));
+  reads = rw (slice-append declared more row.start row.end is.is_inside.0 is.is_inside.1) is.reads;
+}
+
+pub cut-append : (blocks : List Bytes) (rest : Bytes)
+    → cut (map length blocks) (flat_map (λ list. list) blocks ++ rest) ≡ blocks
+cut-append [] _ = refl
+cut-append (block ∷ blocks) rest =
+    let after = flat_map (λ list. list) blocks ++ rest in
+    rw (append_assoc, take-append_at block after _ refl, drop-append_at block after _ refl,
+      cut-append blocks rest)
+
+pub IsImport-last : (declared own : Bytes) (row : Import) (it : Declaration)
+    → Agrees row it
+    → row.start ≡ length declared
+    → row.end ≡ length (declared ++ own)
+    → read_all format_of_Declaration own ≡ Some it
+    → IsImport (declared ++ own) row it
+IsImport-last declared own row it agrees start end reads = record {
+  agrees = agrees;
+  is_inside = omega only (start, end, length-append declared own);
+  reads =
+      let size : length (declared ++ own) - length declared ≡ length own =
+        omega only (length-append declared own) in
+      rw (start, end, size, drop-append_at declared own _ refl, take_of_length-le own omega) reads;
+}
+
+pub read_block-front :
+    (batch : Format (List Definition)) (blocks : List Bytes) (front : Bytes) (all : List Definition)
+    → StartsWith front (flat_map (λ list. list) blocks)
+    → join (map (read_file batch) blocks) ≡ Some all
+    → map (read_block batch front) (places 0 (map length blocks) (flat_map (last 8) blocks))
+      ≡ map (read_file batch) blocks
+read_block-front batch blocks front all starts joined =
+    let flat = flat_map (λ list. list) blocks in
+    let split : front ≡ flat ++ drop (length flat) front =
+      sym (take-append-drop (length flat) front)
+      ∙ ap (λ it. it ++ drop (length flat) front) starts in
+    let parts : cut (map length blocks) (drop 0 front) ≡ blocks =
+      ap (cut (map length blocks)) split ∙ cut-append blocks _ in
+    read_block-places batch front (map length blocks) 0 _ (rw parts) (rw (parts, joined))
+    ∙ ap (map (read_file batch)) parts
+
+pub flat_map-map : {A B : Type 0} (part : A → List B) (all : List A)
+    → flat_map (λ list. list) (map part all) ≡ flat_map part all
+flat_map-map part [] = refl
+flat_map-map part (_ ∷ all) = rw (flat_map-map part all)
+
+-- So the whole object can be read from its file too.
+pub without_listing-front :
+    (object : Object) (marked : _) (file : Bytes) (is : IsFileOf object marked file)
+    → without_listing file ≡ Some is.front
+without_listing-front object _ file is =
+    let it = is.parts in
+    let listing = it.declared ++ (it.pages ++ it.head) in
+    let rest = is.front ++ listing in
+    let split : file ≡ rest ++ it.footer = rw (is.is_all, it.is_all, append_assoc is.front,
+      append_assoc it.declared, append_assoc it.pages) in
+    let size : length listing ≡ length it.declared + length it.pages + length it.head =
+      omega only
+        (length-append it.declared (it.pages ++ it.head), length-append it.pages it.head) in
+    let fits : leb (length listing) (length rest) ≡ true =
+      grind_qf only (length-append is.front listing) in
+    rw (split, last-append rest it.footer 24 it.has_footer,
+      all_but_last-append rest it.footer 24 it.has_footer, it.has_lengths, ← size, fits,
+      all_but_last-append is.front listing _ refl)
+
+pub marked_among-push :
+    (marked : _) (places : List Place) (described : List (Entry × List ℕ)) (place : Place)
+    (it : Entry × List ℕ)
+    → length places ≡ length described
+    → marked_among marked (places ++ [ place ]) (described ++ [ it ])
+      ≡ marked_among marked places described ++ marked_among marked [ place ] [ it ]
+marked_among-push _ [] [] _ _ _ = refl
+marked_among-push _ [] (_ ∷ _) _ _ never = absurd (omega only never)
+marked_among-push _ (_ ∷ _) [] _ _ never = absurd (omega only never)
+marked_among-push marked (_ ∷ places) (_ ∷ rest) place it same =
+    rw (marked_among-push marked places rest place it (omega only same), append_assoc)

@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each step of measuring is given, and what it owes.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir_optimizer.specs.Control.Leaving use has_shape
+from Rattle.mir_optimizer.specs.Control.Shapes use
+    AddsArms, AddsCompound, AddsRest, AreNeeded, CanMeasure, CanMeasureArms, CanMeasureStatement,
+    IsNested, Rises, local_count
+from Rattle.mir_optimizer.specs.Traversal.Scoping use IsScoped
+from Rattle.mir_optimizer.specs.Traversal.Taming use IsTame
+from Rattle.mir_optimizer.specs.Traversal.Writing use arm_bodies
+from Rattle.mir_optimizer.specs.Types.Control.PassesControlShapesMeasurer use Measurer
+from Rattle.mir_optimizer.types use
+    passes-control-shapes-Arms as Arms, passes-control-shapes-Candidate as Candidate,
+    passes-control-shapes-Frame as Frame, passes-control-shapes-Nest as Nest,
+    passes-control-shapes-Open as Open, passes-control-shapes-Outer as Outer,
+    passes-control-shapes-Rest as Rest, passes-control-shapes-Shape as Shape,
+    passes-control-shapes-Target as Target
+from Rattle.stack.specs.Pieces use Ends, Pieces
+from Rattle.stack.types use step-Step as Step
+from RattleLanguage.Syntax use Statement, ◌⨾◌
+from native.List use length, set
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+abbrev pub IsReady : Measurer → Rest → Type 0
+IsReady it rest = IsNested it rest.nest × CanMeasure it (body_of rest.body)
+
+abbrev pub IsDone : (old : Measurer) → Rest → (new : Measurer) → Type 0
+IsDone old rest new = AddsRest old new rest.nest rest.candidate (body_of rest.body)
+
+abbrev pub CanBegin : Measurer → Statement → Rest → Type 0
+CanBegin it first rest = (has_shape first ≡ true) × CanMeasureStatement it first × IsReady it rest
+
+abbrev pub IsDoneAfter : (old : Measurer) → Statement → Rest → (new : Measurer) → Type 0
+IsDoneAfter old first rest new =
+    AddsRest old new rest.nest rest.candidate (first ⨾ body_of rest.body)
+
+-- The rest of the outer body can be measured, with this many locals and targets.
+abbrev pub CanFollow : (locals targets : ℕ) → Outer → Type 0
+CanFollow locals targets outer =
+    ((outer.nest.ending ≤ targets) × (outer.nest.near ≤ targets))
+    × (IsScoped locals (body_of outer.body) × IsTame targets (body_of outer.body))
+
+-- `P` came to hold, and then the rest of the outer body was measured.
+pub record Then (P : Measurer → Type 0) (outer : Outer) (new : Measurer) : Type 0 where
+  pub middle : Measurer
+  pub first : P middle
+  pub candidate : Option Candidate
+  pub later : AddsRest middle new outer.nest candidate (body_of outer.body)
+
+pub record Opens (old new : Measurer) (opened : Open) : Type 0 where
+  pub plain : Shape
+  pub shapes : new.shapes ≡ old.shapes ++ [ plain ]
+  pub number : opened.number ≡ length old.shapes
+  pub targets : new.targets ≡ old.targets
+  pub locals : local_count new ≡ local_count old
+
+pub record Begins (old new : Measurer) (first : Statement) (rest : Rest) (outer : Outer)
+    (nest : Nest) : Type 0 where
+  pub opens : Opens old new outer.opened
+  pub nested : IsNested old nest
+  pub follows : CanFollow (local_count old) (length old.targets) outer
+  pub leads : (last : Measurer)
+      → Then (λ middle. AddsCompound old middle nest outer.opened.is_copied first) outer last
+      → IsDoneAfter old first rest last
+
+pub record OpensScope (old new : Measurer) (nest : Nest) (is_block : Bool) (deeper : Nest)
+    : Type 0 where
+  pub target : Target
+  pub targets : new.targets ≡ old.targets ++ [ target ]
+  pub shapes : new.shapes ≡ old.shapes
+  pub locals : local_count new ≡ local_count old
+  pub ending : deeper.ending ≡ cond is_block (nest.ending + 1) 0
+  pub near : deeper.near ≡ nest.near + 1
+
+abbrev pub closed : Measurer → Open → Shape → Shape
+closed it opened shape = record shape {
+  inside = length it.shapes - opened.number - 1;
+  is_copied = opened.is_copied;
+}
+
+-- The shape ends, with these targets left around it.
+pub record Closes (old : Measurer) (around : List Target) (opened : Open) (shape : Shape)
+    (new : Measurer) : Type 0 where
+  pub shapes : new.shapes ≡ set old.shapes opened.number (closed old opened shape)
+  pub targets : Rises around new.targets
+  pub locals : local_count new ≡ local_count old
+
+-- The innermost target, and those around it.
+pub record Scope (it : Measurer) : Type 0 where
+  pub around : List Target
+  pub last : Target
+  pub parts : it.targets ≡ around ++ [ last ]
+
+abbrev pub IsOpen : Measurer → Open → Type 0
+IsOpen it opened = opened.number < length it.shapes
+
+abbrev pub CanEnd : Measurer → Outer → Type 0
+CanEnd it outer = IsOpen it outer.opened × CanFollow (local_count it) (length it.targets) outer
+
+abbrev pub CanEndScope : Measurer → Outer → (ending : ℕ) → Type 0
+CanEndScope it outer ending =
+    (around : ℕ) × (length it.targets ≡ suc around)
+    × (ending ≤ around)
+    × IsOpen it outer.opened
+    × CanFollow (local_count it) around outer
+
+abbrev pub CanBranch : Measurer → Arms → Type 0
+CanBranch it arms =
+    (IsNested it arms.nest × CanMeasureArms it (arm_bodies arms.branch)) × CanEnd it arms.outer
+
+abbrev pub Resumes : Measurer → Frame → Type 0
+Resumes it (Frame.Block outer ending) = CanEndScope it outer ending
+Resumes it (Frame.Loop outer _) = CanEndScope it outer 0
+Resumes it (Frame.Storage outer) = CanEnd it outer
+Resumes it (Frame.Arm opened arms) = IsOpen it opened × CanBranch it arms
+
+mod _ (old : Measurer) (opened : Open) where
+  abbrev pub EndsBlock : (ending : ℕ) (new : Measurer) → Type 0
+  EndsBlock ending new =
+      (scope : Scope old) × (edges : ℕ) × Closes old scope.around opened
+        (record scope.last.shape { edges = edges }) new
+      × (scope.last.shape.is_pinned ≡ true → AreNeeded new.targets ending)
+
+  abbrev pub EndsLoop : (new : Measurer) → Type 0
+  EndsLoop new = (scope : Scope old) × (shape : Shape) × Closes old scope.around opened shape new
+
+  abbrev pub EndsPlain : (new : Measurer) → Type 0
+  EndsPlain new = (shape : Shape) × Closes old old.targets opened shape new
+
+abbrev pub EndsArms : (old : Measurer) → Arms → (new : Measurer) → Type 0
+EndsArms old arms new =
+    (inside : Measurer) × AddsArms old inside arms.nest (arm_bodies arms.branch)
+    × Then (EndsPlain inside arms.outer.opened) arms.outer new
+
+abbrev pub After : (old : Measurer) → Frame → (new : Measurer) → Type 0
+After old (Frame.Block outer ending) = Then (EndsBlock old outer.opened ending) outer
+After old (Frame.Loop outer _) = Then (EndsLoop old outer.opened) outer
+After old (Frame.Storage outer) = Then (EndsPlain old outer.opened) outer
+After old (Frame.Arm opened arms) =
+    λ new. (middle : Measurer) × EndsPlain old opened middle × EndsArms middle arms new
+
+-- These ignore the counts of edges, since no contract depends on one.
+abbrev pub measuring : Pieces Measurer Rest Frame ℕ
+measuring = record {
+  Pre = IsReady;
+  Post = λ old task new _. IsDone old task new;
+  Resumes = λ it frame _. Resumes it frame;
+  After = λ old frame _ new _. After old frame new;
+}
+
+abbrev pub Leads : (Goal : Measurer → Type 0) (now : Measurer) → Step Rest Frame ℕ → Type 0
+Leads Goal = Ends measuring λ new _. Goal new

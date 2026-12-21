@@ -1,0 +1,776 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! MIR's terms for a table of source types, as in `Erasure.antt`.
+
+mod adding;
+mod chains;
+mod declared;
+mod forms;
+mod library_drops;
+mod reaching;
+
+ghost { from Rattle.lower.types use context-Error as Error, erasure-Erased as Erased };
+ghost { from Rattle.types.types use head-Head as Head };
+
+use crate::checked::{after, append, nth, to_u32};
+use crate::families::argument_count;
+use crate::headers::part_for_argument;
+use crate::{Context, Error};
+use base::ItemId;
+use body::{Callee, CalleeId, Coroutine, Place, Point, Ranged, Rvalue, Statement};
+use chains::start_chains;
+use declared::add_declared_parts;
+pub(crate) use forms::{is_marker, shown_by, trait_in, trait_item};
+use forms::{past_bindings, scalar_for};
+pub(crate) use library_drops::{in_core_ops, library_arguments, library_impl};
+use mir::{Term, TermBuf, TermIndex};
+use types::{Access, Family, Head, Item, LangItem, Parameter, Scalar, Table, Ty};
+
+const UNIT: Head = Head::Scalar(Scalar::Unit);
+
+const POINTER: Head = Head::Reference(Access::Shared);
+
+/// The family's term has the index.
+const APPLY: Head = Head::Apply(0);
+
+/// What an entry of the table has become so far.
+#[derive(Clone, Copy)]
+enum Erased {
+    Unvisited,
+    /// MIR can write this type without a term, so it gets one only as an argument.
+    Scalar(mir::Ty),
+    Term(TermIndex, mir::Ty),
+    Marker,
+}
+
+/// A term that has been written, with where its arguments are.
+#[derive(Clone, Copy)]
+struct Known {
+    form: Head,
+    start: usize,
+    end: usize,
+    /// The one before it in its chain.
+    earlier: Option<u32>,
+}
+
+/// MIR's type and term for each entry of a table that needs one. Entries that erase alike share a term.
+#[derive(Drop)]
+pub struct Erasure {
+    parameter_count: u32,
+    terms: TermBuf,
+    /// Each with its trait, if it is a witness.
+    parameters: Vec<(Erased, Option<ItemId>)>,
+    entries: Vec<Erased>,
+    /// From this one on, a term gets a number but isn't written.
+    first_sealed: Option<TermIndex>,
+    /// The two lang types that erase to a bare pointer.
+    non_null: Option<ItemId>,
+    table: Option<ItemId>,
+    known: Vec<Known>,
+    /// Those of each known term, and then those of the next.
+    arguments: Vec<TermIndex>,
+    /// The latest term with each hash.
+    chains: Vec<Option<u32>>,
+}
+
+impl Erasure {
+    ghost { from Rattle.body.specs.Ranges use HasCallee, IsInRange };
+    ghost { from Rattle.body.specs.Storage use stored };
+    ghost { from Rattle.lower.specs.OfImpls use start };
+    ghost {
+      from Rattle.lower.specs.Internal.Erasures.Erasable use
+        AreAsked, CanRead, CanStartOn, CanVisit, CanVisitFrame, GetsTerm, HasArity, HasVisitedAll,
+        IsEmptyFor, IsInFamily, IsInTrait, IsMade, IsOn, IsSound, IsStartedFor, IsTerm, IsWhole,
+        Matches, OnlyMakes, ServesFrame, StaysOn, VisitsBody, hidden_in
+    };
+    ghost {
+      from Rattle.lower.specs.Internal.Erasures.Erasing use
+        Advances, Fills, HasEntry, HasTerm, HasType, IsVisited, Stops, Visits, VisitsOr, known_by
+    };
+    ghost { from Rattle.lower.specs.Internal.Finding use term_in };
+    ghost { from Rattle.lower.specs.Internal.Erasures.Following use Follows };
+    ghost { from Rattle.lower.specs.Internal.Erasures.Interning use InternsNew };
+    ghost {
+      from Rattle.lower.specs.Internal.Ready use
+        HasVisited, KnowsEntry, KnowsTerm, KnowsType, Serves, world_by
+    };
+    ghost { from Rattle.lower.specs.Items use LacksTerms, whole_table };
+    ghost { from Rattle.lower.specs.Known use known_of };
+    ghost {
+      from Rattle.lower.specs.Order use
+        bounds_among, callee_uses, coroutine_uses, entries_below, function_uses, reached_from,
+        values_use
+    };
+    ghost { from Rattle.lower.specs.Refusals use ExplainsTerms, IsAcceptable, PointsToIntrinsic };
+    ghost { from Rattle.lower.specs.Traits use HasSeats, LacksSeats, in_family, in_trait };
+    ghost { from Rattle.lower.specs.Typing use part_count };
+    ghost { from Rattle.lower.types use context-Error as Error };
+    ghost { from Rattle.lower.types use erasure-Erased as Erased };
+    ghost { from Rattle.mir.types use ty-Ty as mir_Ty_ };
+    ghost { from RattleLemmas.Quantifiers use All };
+    ghost { from native.List use get_elem? as slice_get };
+    ghost { from RattleLemmas.Results use IfErr, IfOk, MatchResult, OnOk };
+    ghost { from RattleLemmas.Options use IfSome };
+    ghost { from RattleLemmas.Tests use IsTrue };
+    ghost { from Rattle.types.specs.Items use find };
+    ghost { from Rattle.types.specs.Table use Has };
+    ghost { from Rattle.types.types use head-Head as Head };
+    ghost { from Rattle.types.types use item-Generics as Generics };
+    ghost { from Rattle.types.specs.Types.ItemHeader use Header };
+
+    pub(crate) fn empty() -> Self {
+        Erasure {
+            parameter_count: 0,
+            terms: TermBuf::new(),
+            parameters: Vec::new(),
+            entries: Vec::new(),
+            first_sealed: None,
+            non_null: None,
+            table: None,
+            known: Vec::new(),
+            arguments: Vec::new(),
+            chains: Vec::new(),
+        }
+    }
+
+    pub(crate) fn of_item(cx: &Context<'_>, item: &Item) -> Result<Self, Error>
+        requires { CanRead cx.now item.now.table item.now.generics }
+        ensures whole { IfOk result (IsWhole cx.now item.now.table item.now.generics) }
+        ensures fills {
+            let known = known_by cx.now in
+            let uses = whole_table known item.now in
+            MatchResult result
+              (Fills known item.now.generics item.now.table uses)
+              (LacksTerms known item.now uses)
+        }
+    {
+        let mut it = Erasure::empty();
+        it.start_declaration(cx, item.generics().parameters(), item.table())?;
+        it.visit_all(cx, item.table())?;
+        Ok(it)
+    }
+
+    pub(crate) fn fill_for(
+        &mut self,
+        cx: &Context<'_>,
+        function: &body::Function,
+    ) -> Result<(), Error>
+        requires { CanVisit cx.now function.now }
+        ensures serves { OnOk result (Serves self.new (world_by cx.now) function.now) }
+        ensures ready { OnOk result (IsOn cx.now function.now.table self.new) }
+        ensures matches { OnOk result (Matches function.now.table function.now.generics self.new) }
+        ensures fills {
+            let known = known_of cx.now.items.now cx.now.local.now in
+            let f = function.now in
+            MatchResult result
+              (λ _.
+                Fills known f.generics f.table (function_uses f) self.new
+                × IsAcceptable known f (reached_from known f.generics f.table (function_uses f)))
+              (λ error.
+                ExplainsTerms known f.generics f.table
+                  (reached_from known f.generics f.table (function_uses f))
+                  error
+                ⊎ PointsToIntrinsic known f error)
+        }
+    {
+        self.start(cx, function.generics().parameters(), function.table())?;
+        self.visit_function(cx, function)
+    }
+
+    fn visit_function(&mut self, cx: &Context<'_>, function: &body::Function) -> Result<(), Error>
+        requires ready { IsOn cx.now function.now.table self.old }
+        requires in_range { IsInRange function.now }
+        ensures ready { OnOk result (StaysOn cx.now function.now.table self.old self.new) }
+        ensures body { OnOk result (VisitsBody cx.now function.now self.new) }
+        ensures visits {
+            VisitsOr
+              (PointsToIntrinsic (known_by cx.now) function.now)
+              (known_by cx.now)
+              function.now.table
+              (function_uses function.now)
+              self.old self.new result
+        }
+        ensures accepts {
+            OnOk result ((error : Error) → ¬ PointsToIntrinsic (known_by cx.now) function.now error)
+        }
+    {
+        let (table, ranged) = (function.table(), Ranged::proved(function));
+        self.visit_value(cx, table, function.result())?;
+        for index in 0..ranged.places().len() {
+            self.visit_value(cx, table, ranged.places().ty(Place::from_index(index)))?;
+        }
+
+        for index in 0..ranged.on_cancel().end().index() {
+            match *ranged.statement(Point::from_index(index)) {
+                Statement::Call(_, callee, _) => self.visit_callee(cx, function, callee)?,
+                Statement::Assign(_, Rvalue::ToPointer(callee)) => {
+                    if let Callee::Function(id, _) = ranged.callee(callee) {
+                        cx.check_pointer_to(id)?;
+                    }
+                    self.visit_callee(cx, function, callee)?;
+                }
+                Statement::Replace(_, _, ty)
+                | Statement::Drop(_, ty)
+                | Statement::Assign(
+                    _,
+                    Rvalue::ToSlice(_, ty) | Rvalue::ConstValue(ty) | Rvalue::ToTable(ty, _),
+                ) => self.visit(cx, table, ty)?,
+                Statement::Await(it, _) => self.visit(cx, table, it.witness)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The terms of its bounds and its function, and then those of the frame, of `Poll` and of the shared fields.
+    pub(crate) fn of_coroutine_in(cx: &Context<'_>, coroutine: &Coroutine) -> Result<Self, Error>
+        requires { CanVisitFrame cx.now coroutine.now }
+        ensures serves { IfOk result (ServesFrame cx.now coroutine.now) }
+        ensures accepts {
+            let known = known_of cx.now.items.now cx.now.local.now in
+            let f = coroutine.now.function in
+            OnOk result (
+              IsAcceptable known f
+                (reached_from known f.generics f.table (coroutine_uses known coroutine.now)))
+        }
+        ensures fills {
+            let known = known_of cx.now.items.now cx.now.local.now in
+            let f = coroutine.now.function in
+            let uses = coroutine_uses known coroutine.now in
+            MatchResult result (Fills known f.generics f.table uses) (λ error.
+              ExplainsTerms known f.generics f.table
+                (reached_from known f.generics f.table uses)
+                error
+              ⊎ PointsToIntrinsic known f error)
+        }
+    {
+        let (mut it, table) = (Erasure::empty(), coroutine.function().table());
+        it.start_declaration(cx, coroutine.function().generics().parameters(), table)?;
+        it.visit_function(cx, coroutine.function())?;
+        it.visit(cx, table, coroutine.frame())?;
+        it.visit(cx, table, coroutine.poll())?;
+        for slot in coroutine.shared() {
+            it.visit_value(cx, table, slot.0)?;
+        }
+        Ok(it)
+    }
+
+    fn visit_callee(
+        &mut self,
+        cx: &Context<'_>,
+        function: &body::Function,
+        callee: CalleeId,
+    ) -> Result<(), Error>
+        requires ready { IsOn cx.now function.now.table self.old }
+        requires in_range { IsInRange function.now × HasCallee function.now callee }
+        ensures ready { OnOk result (StaysOn cx.now function.now.table self.old self.new) }
+        ensures visited {
+            OnOk result
+              (All (HasVisited self.new) (callee_uses (stored function.now.tables) callee))
+        }
+        ensures visits {
+            Visits
+              (known_by cx.now)
+              function.now.table
+              (callee_uses (stored function.now.tables) callee)
+              self.old self.new result
+        }
+    {
+        let ranged = Ranged::proved(function);
+        let arguments = match ranged.callee(callee) {
+            Callee::Function(_, arguments) | Callee::DynMethod { arguments, .. } => arguments,
+            Callee::Method {
+                witness,
+                arguments,
+                ..
+            } => {
+                self.visit(cx, function.table(), witness)?;
+                arguments
+            }
+            Callee::Indirect(_) => return Ok(()),
+        };
+        for &ty in ranged.terms(arguments) {
+            self.visit(cx, function.table(), ty)?;
+        }
+        Ok(())
+    }
+
+    /// A declaration's first terms are those of its bounds, so its kinds don't depend on the rest of it.
+    pub(crate) fn start_declaration(
+        &mut self,
+        cx: &Context<'_>,
+        parameters: &[Parameter],
+        table: &Table,
+    ) -> Result<(), Error>
+        requires { CanStartOn cx.now parameters.now table.now }
+        ensures ready { OnOk result (IsStartedFor cx.now parameters.now table.now self.new) }
+        ensures fills {
+            let known = known_of cx.now.items.now cx.now.local.now in
+            let uses = bounds_among known table.now parameters.now in
+            (generics : Generics)
+            → generics.parameters ≡ parameters.now
+            → MatchResult result
+                (λ _. Fills known generics table.now uses self.new)
+                (ExplainsTerms known generics table.now
+                  (reached_from known generics table.now uses))
+        }
+        ensures follows {
+            let known = known_by cx.now in
+            (item : Header) (spare : ℕ)
+            → item.table ≡ table.now
+            → item.generics.parameters ≡ parameters.now
+            → OnOk result (Follows known item (start known item spare) self.new)
+        }
+    {
+        self.start(cx, parameters, table)?;
+        for parameter in parameters {
+            if let Parameter::Witness(bound) = *parameter
+                && !is_marker(cx, trait_in(table, bound))
+            {
+                for &argument in table.children_at(bound) {
+                    self.visit(cx, table, past_bindings(table, argument))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A trait or one of its methods, as the type checker sees it. The last inherited parameter is the
+    /// witness, which becomes parameter 0, and those before it become its parts.
+    pub(crate) fn in_trait(
+        cx: &Context<'_>,
+        item: &Item,
+        inherited: usize,
+        part_count: u32,
+    ) -> Result<Self, Error>
+        requires { IsInTrait cx.now item.now inherited }
+        ensures whole { IfOk result (IsWhole cx.now item.now.table item.now.generics) }
+        ensures follows {
+            let known = known_by cx.now in
+            (spare : ℕ)
+            → IfOk result
+                (Follows known item.now (in_trait known item.now spare inherited part_count))
+        }
+        ensures seats {
+            MatchResult result
+              (λ _. HasSeats (known_by cx.now) item.now (inherited - 1))
+              (LacksSeats (known_by cx.now) item.now (inherited - 1))
+        }
+    {
+        let argument_count = inherited - 1;
+        let mut it = Erasure::empty();
+        it.start(
+            cx,
+            after(item.generics().parameters(), argument_count),
+            item.table(),
+        )?;
+
+        let mut parameters = Vec::new();
+        for index in 0..to_u32(argument_count) {
+            parameters.push((it.part(0, part_for_argument(part_count, index)), None));
+        }
+        append(&mut parameters, &it.parameters);
+        it.parameters = parameters;
+
+        it.visit_all(cx, item.table())?;
+        Ok(it)
+    }
+
+    /// The same for a family. Its own parameters become its parts, and the others the outer witness's.
+    pub(crate) fn in_family(cx: &Context<'_>, family: Family<'_>) -> Result<Self, Error>
+        requires { IsInFamily cx.now family }
+        ensures whole {
+            IfOk result (IsWhole cx.now family.item.now.table family.item.now.generics)
+        }
+        ensures follows {
+            let known = known_by cx.now in
+            let item = family.item.now in
+            let declared = part_count (find cx.now.items.now) family.outer.now.path.id in
+            (spare : ℕ) → IfOk result (Follows known item (in_family known item spare declared))
+        }
+        ensures seats {
+            let item = family.item.now in
+            let last = length item.generics.parameters - 1 in
+            MatchResult result
+              (λ _. HasSeats (known_by cx.now) item last)
+              (LacksSeats (known_by cx.now) item last)
+        }
+    {
+        let (table, generics) = (family.item().table(), family.item().generics());
+        let mut it = Erasure::empty();
+        let own = generics.parameters().len() - 1;
+        it.start(cx, after(generics.parameters(), own), table)?;
+
+        let outer = it.make_term(Head::Part(argument_count(cx, family.item())), &[0]);
+        let part_count = to_u32(trait_item(cx, family.outer().id()).1.parts().len());
+        let mut parameters = Vec::new();
+        for index in 0..generics.inherited() - 1 {
+            parameters.push((it.part(outer, part_for_argument(part_count, index)), None));
+        }
+        parameters.push((
+            Erased::Term(outer, mir::Ty::Term(outer)),
+            Some(family.outer().id()),
+        ));
+
+        let mut next = 0;
+        for parameter in &generics.parameters()[generics.inherited() as usize..own] {
+            let shows = shown_by(table, parameter);
+            if is_marker(cx, shows) {
+                parameters.push((Erased::Marker, shows));
+            } else {
+                parameters.push((it.part(0, next), shows));
+                next = to_u32(next as usize + 1);
+            }
+        }
+        append(&mut parameters, &it.parameters);
+        it.parameters = parameters;
+
+        add_declared_parts(&mut it, cx, table, to_u32(own), to_u32(next as usize + 1));
+        it.visit_all(cx, table)?;
+        Ok(it)
+    }
+
+    fn part(&mut self, witness: TermIndex, index: u32) -> Erased
+        requires { IsSound self.old × IsTerm self.old witness }
+        ensures sound { IsSound self.new × OnlyMakes self.old self.new }
+        ensures made { IsMade self.new result }
+        ensures interns {
+            (term : ℕ) × (result ≡ Erased.Term term (mir_Ty_.Term term))
+            × InternsNew self.old self.new (Head.Part index) [ witness ] term
+        }
+    {
+        let term = self.make_term(Head::Part(index), &[witness]);
+        Erased::Term(term, mir::Ty::Term(term))
+    }
+
+    fn visit_all(&mut self, cx: &Context<'_>, table: &Table) -> Result<(), Error>
+        requires { IsOn cx.now table.now self.old }
+        ensures ready { OnOk result (StaysOn cx.now table.now self.old self.new) }
+        ensures all { OnOk result (HasVisitedAll cx.now table.now self.new) }
+        ensures counted { IfErr result λ it. it ≢ Error.TooManyGenerics }
+        ensures visits {
+            Visits
+              (known_by cx.now)
+              table.now
+              (entries_below (length table.now.entries))
+              self.old self.new result
+        }
+    {
+        for index in 0..table.len() {
+            self.visit(cx, table, Ty::from_index(index))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        cx: &Context<'_>,
+        parameters: &[Parameter],
+        table: &Table,
+    ) -> Result<(), Error>
+        requires { AreAsked cx.now table.now parameters.now }
+        ensures empty { OnOk result (IsEmptyFor cx.now parameters.now table.now self.new) }
+        ensures ready {
+            CanStartOn cx.now parameters.now table.now
+            → OnOk result (IsStartedFor cx.now parameters.now table.now self.new)
+        }
+        ensures fills {
+            (generics : Generics)
+            → generics.parameters ≡ parameters.now
+            → MatchResult result
+                (λ _. Fills (known_by cx.now) generics table.now [] self.new)
+                (ExplainsTerms (known_by cx.now) generics table.now [])
+        }
+    {
+        self.non_null = cx.items.lang(LangItem::NonNull);
+        self.table = cx.items.lang(LangItem::Table);
+        self.parameter_count = 0;
+        self.first_sealed = None;
+        self.terms.clear();
+        self.parameters.clear();
+        self.entries.clear();
+        self.known.clear();
+        self.arguments.clear();
+        start_chains(&mut self.chains, table.len());
+
+        for parameter in parameters {
+            let shows = shown_by(table, parameter);
+            if is_marker(cx, shows) {
+                self.parameters.push((Erased::Marker, shows));
+            } else {
+                let term = self.parameter_count;
+                self.parameters
+                    .push((Erased::Term(term, mir::Ty::Term(term)), shows));
+                self.parameter_count = to_u32(term as usize + 1);
+            }
+        }
+
+        for index in 0..table.len() {
+            self.entries
+                .push(match scalar_for(table.head_at(Ty::from_index(index))) {
+                    Some(scalar) => Erased::Scalar(scalar),
+                    None => Erased::Unvisited,
+                });
+        }
+
+        if self.parameter_count > limits::MAX_TERMS {
+            return Err(Error::TooManyGenerics);
+        }
+        Ok(())
+    }
+
+    /// It answers for every type of the function's table, but `generics` has only the terms that it uses.
+    pub(crate) fn of_function_in(cx: &Context<'_>, function: &body::Function) -> Result<Self, Error>
+        requires { CanVisit cx.now function.now }
+        ensures whole { IfOk result (IsWhole cx.now function.now.table function.now.generics) }
+        ensures serves { IfOk result λ it. Serves it (world_by cx.now) function.now }
+    {
+        let mut it = Erasure::empty();
+        it.fill_for(cx, function)?;
+        it.first_sealed = Some(to_u32(it.parameter_count as usize + it.known.len()));
+        it.visit_all(cx, function.table())?;
+        Ok(it)
+    }
+
+    pub fn generics(&self) -> mir::Generics<'_>
+        ensures count { result.parameter_count ≡ self.now.parameter_count }
+        ensures terms { result.terms ≡ self.now.terms }
+    {
+        mir::Generics {
+            parameter_count: self.parameter_count,
+            terms: self.terms.as_list(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, term: &Term<'_>) -> mir::Ty
+        ensures index { result ≡ mir_Ty_.Term (self.old.parameter_count + length self.old.terms) }
+        ensures terms { self.new.terms ≡ self.old.terms ++ [ term.now ] }
+        ensures count { self.new.parameter_count ≡ self.old.parameter_count }
+    {
+        mir::Ty::Term(to_u32(self.parameter_count as usize + self.terms.push(term) as usize))
+    }
+
+    /// Visits a value's type, which may need no term.
+    pub(crate) fn add_type(
+        &mut self,
+        cx: &Context<'_>,
+        table: &Table,
+        ty: Ty,
+    ) -> Result<mir::Ty, Error>
+        requires ready { IsOn cx.now table.now self.old }
+        requires ty { Has table.now ty × GetsTerm cx.now table.now self.old ty }
+        ensures ready { OnOk result (StaysOn cx.now table.now self.old self.new) }
+        ensures visits {
+            let uses = values_use table.now [ ty ] in
+            MatchResult result
+              (λ _. Advances (known_by cx.now) table.now uses self.old self.new)
+              (Stops (known_by cx.now) table.now uses self.old λ _. ⊥)
+        }
+        ensures value { IfOk result λ its. HasEntry self.new ty (HasType its) }
+    {
+        self.visit_value(cx, table, ty)?;
+        Ok(self.ty(ty))
+    }
+
+    /// The term for something that isn't in the table.
+    pub(crate) fn make_term(&mut self, form: Head, arguments: &[TermIndex]) -> TermIndex
+        requires sound { IsSound self.old }
+        requires arguments {
+            All (IsTerm self.old) arguments.now × HasArity form (length arguments.now)
+        }
+        ensures sound { IsSound self.new × OnlyMakes self.old self.new }
+        ensures term { IsTerm self.new result }
+        ensures interns { InternsNew self.old self.new form arguments.now result }
+    {
+        let start = self.arguments.len();
+        append(&mut self.arguments, arguments);
+        self.intern(form, start)
+    }
+
+    #[inline(always)]
+    pub fn ty(&self, ty: Ty) -> mir::Ty
+        requires { KnowsType self.now ty }
+        ensures { HasEntry self.now ty (HasType result) }
+    {
+        match nth(&self.entries, ty.index() as usize) {
+            Erased::Scalar(erased) | Erased::Term(_, erased) => erased,
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn term(&self, ty: Ty) -> TermIndex
+        requires { KnowsTerm self.now ty }
+        ensures { HasEntry self.now ty (HasTerm result) }
+    {
+        match nth(&self.entries, ty.index() as usize) {
+            Erased::Term(term, _) => term,
+            _ => unreachable!(),
+        }
+    }
+
+    /// A marker's witness has none.
+    pub fn parameter_term(&self, index: u32) -> Option<TermIndex> {
+        self.term_of_parameter(index as usize)
+    }
+
+    pub(crate) fn term_of_parameter(&self, index: usize) -> Option<TermIndex>
+        ensures { result ≡ term_in self.now index }
+    {
+        match self.parameters.get(index)?.0 {
+            Erased::Term(term, _) => Some(term),
+            _ => None,
+        }
+    }
+
+    /// The term that the term of a `Head::Apply` with types gives them to.
+    pub fn family_of(&self, term: TermIndex) -> Option<TermIndex> {
+        let known = self
+            .known
+            .get(term.checked_sub(self.parameter_count)? as usize)?;
+        self.arguments.get(known.start).copied()
+    }
+
+    #[inline(always)]
+    fn entry(&self, ty: Ty) -> Erased
+        requires { KnowsEntry self.now ty }
+        ensures { slice_get self.now.entries ty.index ≡ Some result }
+    {
+        nth(&self.entries, ty.index() as usize)
+    }
+
+    /// Its term, if it has been visited and is no marker.
+    pub fn find_term(&self, ty: Ty) -> Option<TermIndex>
+        requires { KnowsEntry self.now ty }
+        ensures { IfSome result λ term. HasEntry self.now ty (HasTerm term) }
+    {
+        match self.entry(ty) {
+            Erased::Term(term, _) => Some(term),
+            _ => None,
+        }
+    }
+
+    /// Its type, if the MIR can name it.
+    pub fn named_type(&self, ty: Ty) -> Option<mir::Ty>
+        requires { KnowsEntry self.now ty }
+        ensures { IfSome result λ its. HasEntry self.now ty (HasType its) }
+    {
+        match self.entry(ty) {
+            Erased::Scalar(erased) | Erased::Term(_, erased) if self.can_name(ty) => Some(erased),
+            _ => None,
+        }
+    }
+
+    /// Its term, if it has one and the MIR can name its type.
+    pub fn named_term(&self, ty: Ty) -> Option<TermIndex>
+        requires { KnowsEntry self.now ty }
+        ensures { IfSome result λ term. HasEntry self.now ty (HasTerm term) }
+    {
+        if self.can_name(ty) {
+            self.find_term(ty)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the MIR can name this type. It has no term for what is only pointed to.
+    pub fn can_name(&self, ty: Ty) -> bool
+        requires { KnowsEntry self.now ty }
+    {
+        match self.entry(ty) {
+            Erased::Term(_, mir::Ty::Term(term)) => term < self.first_sealed.unwrap_or(u32::MAX),
+            Erased::Term(..) | Erased::Scalar(_) => true,
+            Erased::Unvisited | Erased::Marker => false,
+        }
+    }
+
+    #[inline]
+    pub fn is_marker(&self, ty: Ty) -> bool
+        requires { KnowsEntry self.now ty }
+        ensures { HasEntry self.now ty (λ it. IsTrue result ↔ (it ≡ Erased.Marker)) }
+    {
+        matches!(self.entry(ty), Erased::Marker)
+    }
+
+    #[inline(always)]
+    fn visit_value(&mut self, cx: &Context<'_>, table: &Table, ty: Ty) -> Result<(), Error>
+        requires ready { IsOn cx.now table.now self.old }
+        requires has { Has table.now ty }
+        ensures ready { OnOk result (StaysOn cx.now table.now self.old self.new) }
+        ensures typed {
+            OnOk result (GetsTerm cx.now table.now self.old ty → KnowsType self.new ty)
+        }
+        ensures visited { OnOk result (All (HasVisited self.new) (values_use table.now [ ty ])) }
+        ensures visits {
+            Visits
+              (known_by cx.now)
+              table.now
+              (values_use table.now [ ty ])
+              self.old self.new result
+        }
+    {
+        match nth(&self.entries, ty.index() as usize) {
+            Erased::Unvisited => self.add(cx, table, ty),
+            _ => Ok(()),
+        }
+    }
+
+    /// Terms are numbered in order of first use, so they don't depend on what else is in the table.
+    #[inline(always)]
+    fn visit(&mut self, cx: &Context<'_>, table: &Table, ty: Ty) -> Result<(), Error>
+        requires ready { IsOn cx.now table.now self.old }
+        requires has { Has table.now ty }
+        ensures ready { OnOk result (StaysOn cx.now table.now self.old self.new) }
+        ensures visited { OnOk result (HasVisited self.new ty) }
+        ensures visits { Visits (known_by cx.now) table.now [ ty ] self.old self.new result }
+        ensures counted { IfErr result λ it. it ≢ Error.TooManyGenerics }
+    {
+        if self.is_visited(ty) {
+            Ok(())
+        } else {
+            self.add(cx, table, ty)
+        }
+    }
+
+    #[inline(always)]
+    fn is_visited(&self, ty: Ty) -> bool
+        requires { KnowsEntry self.now ty }
+        ensures { HasEntry self.now ty (λ it. IsTrue result ↔ IsVisited it) }
+    {
+        matches!(self.entry(ty), Erased::Term(..) | Erased::Marker)
+    }
+
+    fn are_visited(&self, types: &[Ty]) -> bool
+        requires { All (KnowsEntry self.now) types.now }
+        ensures { IsTrue result → All (λ ty. HasEntry self.now ty IsVisited) types.now }
+    {
+        for &ty in types {
+            if !self.is_visited(ty) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// MIR's index for a part that the witness's trait declares. A family's parts start with its
+    /// arguments and the outer witness.
+    fn part_index(&self, table: &Table, witness: Ty, index: u32) -> u32
+        requires {
+            Has table.now witness × (length self.now.entries ≡ length table.now.entries)
+        }
+        ensures { result ≡ index + hidden_in table.now self.now witness }
+    {
+        let (Head::Apply(_), [_, own @ ..]) = (table.head_at(witness), table.children_at(witness))
+        else {
+            return index;
+        };
+        let mut found = to_u32(index as usize + 1);
+        for &ty in own {
+            if !self.is_marker(ty) {
+                found = to_u32(found as usize + 1);
+            }
+        }
+        found
+    }
+}

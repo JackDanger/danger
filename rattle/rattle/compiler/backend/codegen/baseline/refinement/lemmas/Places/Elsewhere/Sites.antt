@@ -1,0 +1,344 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes outside the frame's locals, where the code builds a value in several steps.
+
+from Prim.Native.Nat use max, min, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, set_register, wrap
+from Rattle.x64_refinement.specs.Instructions use Address, Mem, Mov, Rbp, Register, Rsp
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, Aim, At, CanWrite, DescribedIn, Heap, PublicIn, Shared, at_core,
+    frame_base, go, no_reserves
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    is_unreachable, own_is_not_scratch, same_word, with_local_written
+from Rattle.x64_refinement.specs.Lemmas.Copies use CanCallOn, IsClearOfCalls, OnlyWrites
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsOwn, IsScratch, Kept, Ready, Scope, bounds, kept, local_place, without
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, can_write_private, place_is_inside, place_is_own, places_are_apart
+from Rattle.x64_refinement.specs.Lemmas.Places.Accesses use HasStored, has_stored, is_shared
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use Encodes, IsWellFormed, is_private
+from RattleFunction.Proofs.Blocks use by_equality, by_test, set_changes, store_writes
+from RattleFunction.Proofs.Moves use frame_after_store
+from RattleLanguage.Bytes use Bytes, in_range, overwrite, range
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Value use BlockId, Byte, Pointer, Provenance, Value, byte, to_block, uninit
+use RattleMachine.History
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Block, Memory, access, store_bytes, write_block
+from RattleMemory.Result use Result, done, require, ◌>>=◌, ◌>>◌
+from RattleTables.Proofs.View use same_view
+from native.Bool use eqb, ltb
+from native.List use set
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} {this : Activation linked} (h : Heap) (scope : Scope this)
+    (locals : Locals) where
+  abbrev pub Differ : (start size : ℕ) (first new : ℕ → ℕ) → Type 0
+  Differ start size first new =
+      (a : ℕ) → (new a ≡ first a) ⊎ ((start ≤ a) × (a < start + size)) ⊎ IsScratch scope a
+
+  -- The frame agrees with `memory` whatever these bytes are.
+  pub record Site : Type 0 where
+    pub memory : Memory
+    pub start : ℕ
+    pub size : ℕ
+    pub first : ℕ → ℕ  -- the bytes before any is written
+    pub frame : (new : ℕ → ℕ)
+        → Differ start size first new
+        → IsFrame scope locals (record h.shared { memory = memory }) new
+    pub is_hidden : (a : ℕ)
+        → IsOwn scope a ⊎ IsScratch scope a
+        → is_private this.host.setting h.shared.memory a ≡ true
+    pub avoids_scratch : (a : ℕ) → IsScratch scope a → (a < start) ⊎ (start + size ≤ a)
+    pub avoids_locals : (local : Local) (value : Value) (a : ℕ)
+        → locals local ≡ some value
+        → in_range (local_place scope local) a ≡ true
+        → (a < start) ⊎ (start + size ≤ a)
+    pub can_write : CanWrite this h start size
+    pub is_low : start + size < 2 ^ 47
+
+mod _ {linked : Linked} {this : Activation linked} {h : Heap} {scope : Scope this} {locals : Locals}
+    (site : Site h scope locals) (rsp : ℕ) where
+  abbrev pub shared_at : Shared
+  shared_at = record h.shared { memory = site.memory }
+
+  pub record IsBuilding (k : Kept) : Type 0 where
+    pub differ : Differ h scope locals site.start site.size site.first k.bytes
+    pub ready : Ready scope rsp locals shared_at k
+
+  -- The site's address is in this word of the frame.
+  pub record HasWord (word : Address) : Type 0 where
+    pub address : ℕ
+    pub is_at : (s : Core) → s.register Rbp ≡ frame_base this → effective word s ≡ address
+    pub is_own : (a : ℕ)
+        → (address ≤ a) × (a < address + 8)
+        → IsOwn scope a × ((a < site.start) ⊎ (site.start + site.size ≤ a))
+    pub has_start : load 8 address site.first ≡ site.start
+
+  pub own_is_kept : {k : Kept}
+      → IsBuilding k
+      → (a : ℕ) → IsOwn scope a × ((a < site.start) ⊎ (site.start + site.size ≤ a))
+      → k.bytes a ≡ site.first a
+  own_is_kept now a (is_own, is_outside) = elim (now.differ a) [
+    | inl same ↦ same
+    | inr (inl inside) ↦ absurd (omega only (inside, is_outside))
+    | inr (inr is_scratch) ↦ absurd (own_is_not_scratch now.ready.frame a is_own is_scratch)
+  ]
+
+  pub still_building : {k : Kept}
+      → IsBuilding k
+      → (new : ℕ → ℕ) → Differ h scope locals site.start site.size k.bytes new
+      → IsBuilding (record k { bytes = new })
+  still_building {k} now new changes =
+      let differ : Differ h scope locals site.start site.size site.first new = λ a.
+        elim (changes a) [
+          | inl same ↦ elim (now.differ a) [
+            | inl unchanged ↦ inl (same ∙ unchanged)
+            | inr other ↦ inr other
+          ]
+          | inr other ↦ inr other
+        ] in
+      record {
+        differ = differ;
+        ready = record {
+          frame = site.frame new differ;
+          has_rsp = now.ready.has_rsp;
+          has_rbp = now.ready.has_rbp;
+          keeps_others = now.ready.keeps_others;
+        };
+      }
+
+  mod _ (offset size : ℕ) (is_part : offset + size ≤ site.size) where
+    pub can_write_part : CanWrite this h (site.start + offset) size
+    can_write_part a low high = site.can_write a (omega only low) (omega only (high, is_part))
+
+    pub part_avoids : (start end : ℕ)
+        → ((a : ℕ) → start ≤ a → a < end → (a < site.start) ⊎ (site.start + site.size ≤ a))
+        → min (site.start + offset + size) end ≤ max (site.start + offset) start
+    part_avoids start end is_outside =
+        let common = max (site.start + offset) start in
+        by_test (ltb common (min (site.start + offset + size) end))
+          (λ meets.
+            let inside : common < min (site.start + offset + size) end = grind_qf only meets in
+            absurd
+              (omega only (inside, is_part, is_outside common (omega only) (omega only inside))))
+          λ apart. grind_qf only apart
+
+    pub part_is_clear : {k : Kept} → IsBuilding k → IsClearOfCalls (site.start + offset) size rsp
+    part_is_clear now = omega only ((bounds this).0, now.ready.has_rsp,
+        part_avoids (rsp - 8) rsp λ a low high.
+          site.avoids_scratch a (inl (omega only (low, high, (bounds this).0, now.ready.has_rsp))))
+
+    pub can_call_on_part : (s : Core)
+        → IsBuilding (kept s)
+        → CanCallOn this h (site.start + offset) size (s.register Rsp)
+    can_call_on_part _ now = record {
+      can_push = record {
+        has_room = omega only (now.ready.has_rsp, (bounds this).0);
+        is_hidden = λ a low high.
+            site.is_hidden a
+              (inr (inl (omega only (low, high, now.ready.has_rsp, (bounds this).0))));
+      };
+      can_write = can_write_part;
+      is_clear = omega only (part_is_clear now, now.ready.has_rsp.0);
+    }
+
+    pub after_writing : (s t : Core)
+        → IsBuilding (kept s)
+        → OnlyWrites (site.start + offset) size s t
+        → IsBuilding (kept t)
+    after_writing _ t now wrote = subst⁻¹ IsBuilding wrote.0 (
+        still_building now t.bytes λ a. elim (wrote.1 a) [
+          | inl same ↦ inl same
+          | inr (inl inside) ↦ inr (inl (omega only (inside, is_part)))
+          | inr (inr is_pushed) ↦
+              inr (inr (inl (omega only (is_pushed, now.ready.has_rsp, (bounds this).0))))
+        ])
+
+    -- The rest of the site keeps its bytes.
+    pub keeps_others : (s t : Core)
+        → IsBuilding (kept s)
+        → OnlyWrites (site.start + offset) size s t
+        → (i : ℕ) → (i < site.size) × ((i < offset) ⊎ (offset + size ≤ i))
+        → t.bytes (site.start + i) ≡ s.bytes (site.start + i)
+    keeps_others _ _ now wrote i is_other = elim (wrote.1 (site.start + i)) [
+      | inl same ↦ same
+      | inr (inl inside) ↦ absurd (omega only (inside, is_other))
+      | inr (inr is_pushed) ↦ absurd (
+          omega only (is_other,
+            site.avoids_scratch (site.start + i)
+              (inl (omega only (is_pushed, now.ready.has_rsp, (bounds this).0)))))
+    ]
+
+pub run_load_start :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {scope : Scope this} {locals : Locals} (site : Site h scope locals) (rsp : ℕ) {word : Address}
+    → HasWord site rsp word
+    → (r : Register) {from to : ℕ} (s : Core) → Is (Mov r (Mem word)) at from to
+    → IsBuilding site rsp (kept s)
+    → At aim tree h to (set_register r site.start s)
+    → At aim tree h from s
+run_load_start _ {this} {h} site rsp it r s code now rest =
+    let is_word = it.is_at s now.ready.has_rbp in
+    go code tt
+      (can_read_private this h _ 8
+        λ a low high. site.is_hidden a (inl (it.is_own a (omega only (low, high, is_word))).0))
+      refl
+      (at_core
+        (ap (λ n. set_register r n s)
+          (sym (
+            ap (λ a. load 8 a s.bytes) is_word
+            ∙ same_word it.address site.first s.bytes
+                (λ a inside. own_is_kept site rsp now a (it.is_own a inside))
+            ∙ it.has_start)))
+        rest)
+
+-- ## A local's own place
+
+mod _ {linked : Linked} {this : Activation linked} (h : Heap) (s : Core) {scope : Scope this}
+    {locals : Locals} (ready : Ready scope scope.bottom locals h.shared (kept s))
+    (well_formed : IsWellFormed this.host.setting h.shared.memory s.bytes) (target : Local) where
+  abbrev pub local_site : Site h scope (without locals target)
+  local_site =
+      let place = local_place scope target in
+      let is_own = place_is_own ready.frame target in
+      record {
+        memory = h.shared.memory;
+        start = place.start;
+        size = place.size;
+        first = s.bytes;
+        frame = λ new differ. with_local_written ready.frame well_formed target new λ a.
+            elim (differ a) [
+              | inl same ↦ inl same
+              | inr (inl inside) ↦ inr (inr (grind_qf only inside))
+              | inr (inr is_scratch) ↦ inr (inl is_scratch)
+            ];
+        is_hidden = is_unreachable ready.frame well_formed;
+        avoids_scratch = λ a is_scratch.
+            by_test (in_range place a)
+              (λ inside. absurd (own_is_not_scratch ready.frame a (is_own a inside) is_scratch))
+              λ outside. grind_qf only outside;
+        avoids_locals = λ other _ a is_set inside. grind_qf only (inside,
+            places_are_apart ready.frame other target λ same. grind_qf only (same, is_set));
+        can_write = can_write_private this h _ _ λ a low high.
+            is_unreachable ready.frame well_formed a (inl (is_own a (grind_qf only (low, high))));
+        is_low = omega only (place_is_inside scope target, bounds this);
+      }
+
+  pub starts_on_local : IsBuilding local_site scope.bottom (kept s)
+  starts_on_local = record {
+    differ = λ _. inl refl;
+    ready = record {
+      frame = local_site.frame s.bytes λ _. inl refl;
+      has_rsp = ready.has_rsp;
+      has_rbp = ready.has_rbp;
+      keeps_others = ready.keeps_others;
+    };
+  }
+
+-- ## What a store is about to replace
+
+mod _ (memory : Memory) (pointer : Pointer) (size align : ℕ) where
+  abbrev written : BlockId → Block → Bytes → Memory
+  written id block bytes =
+      set memory id
+        (record block { contents = overwrite (range pointer.address size) bytes block.contents })
+
+  stores_any : (some_bytes others : Bytes) (after : Memory)
+      → store_bytes memory pointer size align some_bytes ≡ done after
+      → (it : Memory) × (store_bytes memory pointer size align others ≡ done it)
+  stores_any some_bytes others after =
+      by_parts (eqb (pointer.address % align) 0) (eqb size 0) (access memory pointer size)
+    where
+      if_writable : (id : BlockId) (block : Block) (may : Bool)
+          → (require may >> done (written id block some_bytes)) ≡ done after
+          → (it : Memory) × ((require may >> done (written id block others)) ≡ done it)
+      if_writable _ _ true _ = (_, refl)
+      if_writable _ _ false never = absurd (cc only never)
+
+      by_parts : (is_aligned is_empty : Bool) (found : Result (BlockId × Block))
+          → (require is_aligned
+              >> cond is_empty (done memory) (found >>= write_block memory pointer size some_bytes))
+            ≡ done after
+          → (it : Memory) × ((require is_aligned
+                >> cond is_empty (done memory) (found >>= write_block memory pointer size others))
+              ≡ done it)
+      by_parts true true _ _ = (memory, refl)
+      by_parts true false (done (id, block)) went = if_writable id block block.writable went
+      by_parts _ _ _ never = absurd (cc only never)
+
+  encoded_before : (Describes : Provenance → Type 0) (bytes : Bytes) (after : Memory)
+      → 0 < size
+      → store_bytes memory pointer size align bytes ≡ done after
+      → (it : Byte) (actual : ℕ) → Encodes Describes after it actual
+      → Encodes Describes memory it actual
+  encoded_before _ bytes after is_positive stores (byte _ (to_block other)) _ encodes =
+      let (id, block, points, is_set) =
+        store_writes memory pointer size align bytes after is_positive stores in
+      let changed = record block {
+        contents = overwrite (range pointer.address size) bytes block.contents;
+      } in
+      let changes = set_changes memory id block changed points.1 in
+      let is_real_after = rw (← is_set) at encodes.1 in
+      (encodes.0,
+        by_equality other id
+          (λ same. rw (same, points.1) (rw (same, changes.here) at is_real_after))
+          λ differs. elim (changes.elsewhere other differs) [
+            | inl same ↦ rw (← same) is_real_after
+            | inr (_, filler) ↦ absurd (cc only (rw filler at is_real_after))
+          ])
+  encoded_before _ _ _ _ _ _ _ encodes = encodes
+
+mod _ {linked : Linked} {this : Activation linked} (h : Heap) (s : Core) {scope : Scope this}
+    {locals : Locals} (frame : IsFrame scope locals h.shared s.bytes)
+    (well_formed : IsWellFormed this.host.setting h.shared.memory s.bytes) (pointer : Pointer)
+    (is_public : PublicIn this h.shared pointer.provenance) (size align : ℕ) (encoded : Bytes)
+    (memory : Memory) (touched : List History.Access)
+    (stored : HasStored h s frame well_formed pointer is_public size align encoded memory touched)
+    (is_positive : 0 < size) where
+  abbrev pub after_storing : Heap
+  after_storing = record h { shared.memory = memory; touched = touched; reserves = no_reserves }
+
+  -- Memory in which the bytes are uninitialized.
+  pub record Meanwhile : Type 0 where
+    pub hidden : Memory
+    pub agrees : (new : ℕ → ℕ)
+        → ((a : ℕ)
+            → (new a ≡ s.bytes a)
+              ⊎ ((wrap pointer.address ≤ a) × (a < wrap pointer.address + size))
+              ⊎ IsScratch scope a)
+        → IsFrame scope locals (record h.shared { memory = hidden }) new
+    pub advances : Advances this h.shared (record h.shared { memory = hidden })
+    pub encoded_before : (it : Byte) (actual : ℕ)
+        → Encodes (DescribedIn this h.shared.tables) hidden it actual
+        → Encodes (DescribedIn this h.shared.tables) h.shared.memory it actual
+
+  pub meanwhile : Meanwhile
+  meanwhile =
+      let (hidden, hides) =
+        stores_any h.shared.memory pointer size align encoded (λ _. uninit) memory stored.stores in
+      record {
+        hidden = hidden;
+        agrees = λ new.
+            (has_stored h s frame well_formed pointer is_public size align (λ _. uninit) hidden
+                is_positive hides).catches_up
+              new λ _ _. tt;
+        advances = record {
+          memory =
+              (frame_after_store frame.in_frame well_formed pointer size align (λ _. uninit) hidden
+                s.bytes (is_shared h s frame well_formed pointer is_public size align) is_positive
+                hides (λ _ _. tt) λ _ _. refl).1;
+          tables = same_view _;
+        };
+        encoded_before =
+            encoded_before h.shared.memory pointer size align (DescribedIn this h.shared.tables)
+              (λ _. uninit) hidden is_positive hides;
+      }

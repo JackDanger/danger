@@ -1,0 +1,134 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Holding more bytes changes no step of Low, unless it was stuck.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.o3_emission.specs.Lemmas.Permissions use IsWider, performs_wider
+from Rattle.o3_interface.specs.Held use Held, IsMonotone, holding, memory_of, rank, ◌≼◌
+from Rattle.wide_low.specs.Graph use either, jcc, jmp, ret, table, trap
+from Rattle.wide_low.specs.Meaning use
+    above, core, finish, get, goto, holds_bits, meaning, put_both, restored, state, step
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Act, Bytes, Junk, Space, go, perm_of, stuck
+from Rattle.wide_x64_low.specs.Low use Code, Graph, LowEnd, LowInst, Regs, State, x64
+from Rattle.x64.specs.State use Core
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use
+    Permission, can_read, can_write, executable, readable, shared, unmapped, writable
+from RattleLemmas.Tests use Passes
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+reads_more : (a b : Permission) → rank a ≤ rank b → Passes (can_read a) → Passes (can_read b)
+reads_more unmapped _ _ never = absurd never
+reads_more shared unmapped below _ = absurd omega
+reads_more readable unmapped below _ = absurd omega
+reads_more writable unmapped below _ = absurd omega
+reads_more executable unmapped below _ = absurd omega
+reads_more _ shared _ _ = tt
+reads_more _ readable _ _ = tt
+reads_more _ writable _ _ = tt
+reads_more _ executable _ _ = tt
+
+writes_more : (a b : Permission) → rank a ≤ rank b → Passes (can_write a) → Passes (can_write b)
+writes_more _ writable _ _ = tt
+writes_more writable unmapped below _ = absurd omega
+writes_more writable shared below _ = absurd omega
+writes_more writable readable below _ = absurd omega
+writes_more writable executable below _ = absurd omega
+writes_more unmapped _ _ never = absurd never
+writes_more shared _ _ never = absurd never
+writes_more readable _ _ never = absurd never
+writes_more executable _ _ never = absurd never
+
+under : (can : Permission → Bool) (is_ok is_rom : Bool) (a b : Permission)
+    → (Passes (can a) → Passes (can b))
+    → Passes (can (cond is_ok (cond is_rom readable a) unmapped))
+    → Passes (can (cond is_ok (cond is_rom readable b) unmapped))
+under _ false _ _ _ _ may = may
+under _ true true _ _ _ may = may
+under _ true false _ _ more may = more may
+
+mod _ (places : ℕ → Places) (function : Graph) (space : Space) (held more : Held) (bytes : Bytes)
+    (grows : held ≼ more) where
+  abbrev Same : (Held → Act State) → Type 0
+  Same action = (action held ≡ stuck) ⊎ (action more ≡ holding space more (action held))
+
+  wider : IsWider (perm_of (memory_of space held bytes)) (perm_of (memory_of space more bytes))
+  wider = record {
+    reads = λ address.
+        under can_read (space.fixed address || space.heap address) (space.rom address) _ _
+          (reads_more _ _ (grows address));
+    writes = λ address.
+        under can_write (space.fixed address || space.heap address) (space.rom address) _ _
+          (writes_more _ _ (grows address));
+  }
+
+  goes : (registers : Junk → Regs) (first : ℕ → ℕ) (block : Option ℕ)
+      → Same λ it. goto places function registers first (memory_of space it bytes) block
+  goes registers first block = by_code _ refl
+    where
+      by_code : (found : Option Code)
+          → (block >>= get_elem? function.blocks) ≡ found
+          → Same λ it. goto places function registers first (memory_of space it bytes) block
+      by_code none found = inl (rw found refl)
+      by_code (some _) found = inr (rw found refl)
+
+  guarded : (test : Bool) (action : Held → Act State)
+      → action more ≡ holding space more (action held)
+      → Same λ it. cond test (action it) stuck
+  guarded true _ same = inr same
+  guarded false _ _ = inl refl
+
+  finishes : (end : LowEnd) (registers : Regs) (first : ℕ → ℕ)
+      → Same λ it. finish places function end registers first (memory_of space it bytes)
+  unfolding finish
+  finishes (jmp block) registers first = goes (λ _. registers) first (some block)
+  finishes (jcc _ _ _) registers first = goes (λ _. registers) first _
+  finishes (either _ _ _ _) registers first = goes (λ _. registers) first _
+  finishes (table _ _ _ _) _ first = goes _ first _
+  finishes ret registers first = guarded (restored registers.gpr first x64.saved) (λ _. _) refl
+  finishes trap _ _ = inl refl
+
+  steps : (lines : List LowInst) (end : LowEnd) (registers : Regs) (first : ℕ → ℕ)
+      → Same λ it. step places function lines end registers first (memory_of space it bytes)
+  unfolding step
+  steps [] end registers first = finishes end registers first
+  steps (Inst.Nop ∷ _) _ _ _ = inr refl
+  steps (Inst.Op operation ∷ lines) end registers first = by_result _ refl
+    where
+      by_result : (result : Option Core)
+          → perform (x64.meaning operation) (core registers (memory_of space held bytes)) ≡ result
+          → Same λ it.
+            step places function
+              (Inst.Op operation ∷ lines)
+              end registers first
+              (memory_of space it bytes)
+      by_result none ran = inl (rw ran refl)
+      by_result (some after) ran =
+          inr (rw (ran, performs_wider _ (x64.meaning operation) _ after wider ran) refl)
+  steps (Inst.Move to from ∷ lines) end registers first =
+      guarded (eqb (holds_bits to) (holds_bits from))
+        (λ it.
+          go
+            (λ _.
+              state (lines, end) (put_both registers to (get registers from) (above registers from))
+                first)
+            (memory_of space it bytes))
+        refl
+  steps (Inst.Call _ ∷ _) _ _ _ = inr refl
+  steps (Inst.Havoc _ ∷ _) _ _ _ = inr refl
+  steps (Inst.Address _ _ ∷ _) _ _ _ = inr refl
+
+pub low_is_monotone :
+    (places : ℕ → Places) (function : Graph) → IsMonotone (meaning places function)
+low_is_monotone places function space held more state bytes grows =
+    steps places function space held more bytes grows state.lines state.end state.regs state.first

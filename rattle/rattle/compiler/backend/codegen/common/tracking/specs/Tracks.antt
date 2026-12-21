@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `Follows`, with a rule for loops, so that a proof needn't list its points in advance.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.o3_interface.specs.Boundary use
+    AtCall, AtReturn, HasOpened, HasStopped, IsReadyFor, entry_words
+from Rattle.o3_interface.specs.Frame use CpuOf, Frame, Scene, Shows, frame_at, processor_of, space
+from Rattle.o3_interface.specs.Held use ◌≼◌
+from Rattle.o3_interface.specs.Lowered use
+    Ahead, EveryStep, GoesOn, IsDropped, IsFrom, Leads, MayOpen, MirState, Points, Soon,
+    SpillsArePrivate, beside, held_at, may_read, memory_at, mir_of
+from Rattle.o3_interface.specs.Names use AreOrderly, is_jump
+from Rattle.wide_run.specs.Run use Act, Bytes, Fun, Junk, call, ret
+from RattleFunction.Simulation use IsValid, State
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌
+
+mod _ {f : Fun} where
+  abbrev pub either : Points f → Points f → Points f
+  either first second = record {
+    At = λ now. first.At now ⊎ second.At now;
+    Related = elim [ inl point ↦ first.Related point | inr point ↦ second.Related point ];
+  }
+
+abbrev pub no_points : (f : Fun) → Points f
+no_points _ = record { At = λ _. ⊥; Related = λ never. absurd never }
+
+mod _ {scene : Scene} (frame : Frame scene) (f : Fun)
+    (Done : State (processor_of scene) → Type 0) where
+  mutual
+    pub data Tracks
+        : Points f
+          → (mir_has_moved mid_has_moved : Bool) → MirState
+          → (Holds : f.S → Bytes → Type 0) → Type 1 where
+      arrives :
+          {points : Points f} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          (point : points.At now)
+          → ((s : f.S) (bytes : Bytes) → Holds s bytes → points.Related point s bytes)
+          → Tracks points true true now Holds
+      by_mir :
+          {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          (moves : Bool) (Next : MirState → Type 0)
+          → ((cpu : CpuOf scene)
+              → Ahead scene
+                  (λ later.
+                    Next later
+                    × (moves ≡ true → now.steps < later.steps)
+                    × held_at frame now ≼ held_at frame later
+                    × SpillsArePrivate frame later.memory)
+                  now cpu)
+          → ((later : MirState) → Next later → Tracks points (mir || moves) mid later Holds)
+          → Tracks points mir mid now Holds
+      by_mid :
+          {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          (Next : f.S → Bytes → Type 0)
+          → ((s : f.S) (bytes : Bytes)
+              → Holds s bytes
+              → EveryStep
+                  (Leads (space frame) f (held_at frame now) Next)
+                  (f.act s (memory_at frame now bytes)))
+          → Tracks points mir true now Next
+          → Tracks points mir mid now Holds
+      -- The head of a loop becomes a point for what follows.
+      by_loop :
+          {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          (head : Points f) (first : head.At now)
+          → ((s : f.S) (bytes : Bytes) → Holds s bytes → head.Related first s bytes)
+          → ((later : MirState) (point : head.At later)
+              → Tracks (either points head) false false later (head.Related point))
+          → Tracks points mir mid now Holds
+      by_dropping :
+          {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          (Kept : f.S → Bytes → Type 0)
+          → ((s : f.S) (bytes : Bytes) → Holds s bytes → Kept s bytes ⊎ IsDropped frame f s bytes)
+          → Tracks points mir mid now Kept
+          → Tracks points mir mid now Holds
+      -- Mid calls or returns, and its state comes to be known.
+      by_stopping :
+          {points : Points f} {mir mid : Bool} {now : MirState} {Holds : f.S → Bytes → Type 0}
+          → ((s : f.S) (bytes : Bytes)
+              → Holds s bytes
+              → Halts points mir now bytes (f.act s (memory_at frame now bytes)))
+          → Tracks points mir mid now Holds
+
+    pub data Halts : Points f → (mir_has_moved : Bool) → MirState → Bytes → Act f.S → Type 1 where
+      returns : {points : Points f} {mir : Bool} {now : MirState} {bytes : Bytes} {words : List ℕ}
+          → length words ≡ length scene.names.results
+          → ((cpu : CpuOf scene) (count : ℕ)
+              → AtReturn frame words bytes cpu
+              → Soon scene Done (beside scene now cpu count))
+          → Halts points mir now bytes (ret words)
+      calls :
+          {points : Points f} {mir : Bool} {now : MirState} {bytes : Bytes} {number : ℕ}
+          {words : List ℕ} {next : List ℕ → Junk → f.S} (moves : Bool) (Ready : MirState → Type 0)
+          (Back : List ℕ → State (processor_of scene) → Type 0)
+          → (is_jump (scene.names.callee number).action ≡ true
+              → length words ≡ length (scene.names.callee number).parameters)
+          → ((cpu : CpuOf scene)
+              → Shows frame bytes cpu
+              → Ahead scene
+                  (λ ready.
+                    Ready ready
+                    × SpillsArePrivate frame ready.memory
+                    × IsReadyFor frame
+                        (scene.names.callee number)
+                        words
+                        (scene.names.callee number).action
+                        (may_read scene ready)
+                        bytes)
+                  now cpu)
+          → ((ready : MirState) (cpu : CpuOf scene) (count : ℕ)
+              → Ready ready
+              → AtCall frame (scene.names.callee number) words bytes cpu
+              → Soon scene
+                  (GoesOn frame number words Back ready cpu moves)
+                  (beside scene ready cpu count))
+          → ((ready : MirState) (cpu : CpuOf scene) (count : ℕ)
+              → Ready ready
+              → HasStopped frame (scene.names.callee number) words bytes cpu
+              → Soon scene (λ _. ⊥) (beside scene ready cpu count))
+          → ((results : List ℕ) (later : State (processor_of scene))
+              → Back results later
+              → Tracks points
+                  (mir || moves)
+                  true
+                  (mir_of scene later)
+                  (IsFrom (next results) later.cpu.bytes))
+          → Halts points mir now bytes (call number words next)
+
+pub record Tracked (scene : Scene) (f : Fun) (start : State (processor_of scene))
+    (Done : State (processor_of scene) → Type 0) : Type 1 where
+  pub are_orderly : AreOrderly scene.names
+  pub Opens : State (processor_of scene) → Type 0
+  pub opens : Soon scene (λ now. Opens now × MayOpen scene Done now) start
+  pub begins : (now : State (processor_of scene)) (base : ℕ) (cpu : CpuOf scene)
+      → Opens now
+      → let frame = frame_at scene now.cpu base in
+        HasOpened frame cpu
+        → IsValid (processor_of scene) scene.host.setting (beside scene (mir_of scene now) cpu 0)
+        → Tracks frame f Done
+            (no_points f)
+            false false
+            (mir_of scene now)
+            (IsFrom (f.enter base (entry_words frame)) cpu.bytes)

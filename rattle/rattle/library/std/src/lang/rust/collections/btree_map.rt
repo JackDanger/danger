@@ -1,0 +1,561 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the dialect means by `btree_map`.
+
+pub use crate::collections::btree_map::raw_entry::{Entry, OccupiedEntry, VacantEntry};
+pub use crate::collections::btree_map::{
+    IntoIter, IntoKeys, IntoValues, Iter, IterMut, Keys, Range, RangeMut, Values, ValuesMut,
+};
+use super::queries::{ByLooseOrd, LooseQuery};
+use super::{LooseBoundedBy, LooseComparable};
+use crate::collections::btree_map::{
+    self as lawful, FIRST, LAST, MOST, Position, RawMap, Untested,
+};
+use crate::fmt::{self, Debug, Formatter};
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::lang::rust::{LooseEq, LooseHash, LooseOrd, LoosePartialEq, LoosePartialOrd};
+use core::ops::Bound::{self, Excluded, Included, Unbounded};
+use core::ops::{Index, RangeBounds};
+use core::process::abort;
+
+#[derive(Drop)]
+#[keyed_by(LooseOrd)]
+pub struct BTreeMap<K, V>(RawMap<K, V>);
+
+impl<K, V> BTreeMap<K, V> {
+    pub const fn new() -> Self
+        ensures { result.field-0.len ≡ 0 }
+    {
+        BTreeMap(RawMap::new())
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.field-0.len }
+    {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (self.now.field-0.len) 0 }
+    {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        self.0.iter()
+    }
+
+    pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
+        self.0.iter_mut()
+    }
+
+    pub fn keys(&self) -> Keys<'_, K, V> {
+        self.0.keys()
+    }
+
+    pub fn values(&self) -> Values<'_, K, V> {
+        self.0.values()
+    }
+
+    pub fn values_mut(&mut self) -> ValuesMut<'_, K, V> {
+        self.0.values_mut()
+    }
+
+    pub fn into_keys(self) -> IntoKeys<K, V> {
+        self.into_raw().into_keys()
+    }
+
+    pub fn into_values(self) -> IntoValues<K, V> {
+        self.into_raw().into_values()
+    }
+
+    pub fn first_key_value(&self) -> Option<(&K, &V)> {
+        self.0.first_key_value()
+    }
+
+    pub fn last_key_value(&self) -> Option<(&K, &V)> {
+        self.0.last_key_value()
+    }
+
+    pub fn first_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
+        self.0.end_entry(FIRST)
+    }
+
+    pub fn last_entry(&mut self) -> Option<OccupiedEntry<'_, K, V>> {
+        self.0.end_entry(LAST)
+    }
+
+    #[partial]
+    #[inline]
+    pub fn get<Q: LooseComparable<K>>(&self, key: Q) -> Option<&V> {
+        Some(self.get_key_value(key)?.1)
+    }
+
+    #[partial]
+    #[inline]
+    pub fn get_key_value<Q: LooseComparable<K>>(&self, key: Q) -> Option<(&K, &V)> {
+        self.0.get_by(LooseQuery(key))
+    }
+
+    #[partial]
+    #[inline]
+    pub fn get_mut<Q: LooseComparable<K>>(&mut self, key: Q) -> Option<&mut V> {
+        self.0.get_mut_by(LooseQuery(key))
+    }
+
+    #[partial]
+    #[inline]
+    pub fn contains_key<Q: LooseComparable<K>>(&self, key: Q) -> bool {
+        self.get_key_value(key).is_some()
+    }
+}
+
+impl<K: LooseOrd, V> BTreeMap<K, V> {
+    #[partial]
+    #[inline]
+    pub fn range<E: LooseOrd, R: RangeBounds<E> + Drop>(&self, range: R) -> Range<'_, K, V>
+    where
+        K: LooseBoundedBy<E>,
+    {
+        let (start, end) = (R::start_bound(&range), R::end_bound(&range));
+        self.check_range(start, end);
+        self.0.range_by(
+            start,
+            end,
+            &|end: &E, stored: &K| K::compare_end(end, stored),
+        )
+    }
+
+    #[partial]
+    #[inline]
+    pub fn range_mut<E: LooseOrd, R: RangeBounds<E> + Drop>(
+        &mut self,
+        range: R,
+    ) -> RangeMut<'_, K, V>
+    where
+        K: LooseBoundedBy<E>,
+    {
+        self.check_range(R::start_bound(&range), R::end_bound(&range));
+        let (start, end) = self.ends_of(&range);
+        self.0.range_mut_between(start, end)
+    }
+
+    /// An empty map accepts any range.
+    #[partial]
+    #[inline]
+    fn check_range<E: LooseOrd>(&self, start: Bound<&E>, end: Bound<&E>) {
+        if self.is_empty() {
+            return;
+        }
+
+        let is_backward = match (start, end) {
+            (Excluded(start), Excluded(end)) => LooseOrd::cmp(start, end).is_ge(),
+            (Included(start) | Excluded(start), Included(end) | Excluded(end)) => {
+                LooseOrd::cmp(start, end).is_gt()
+            }
+            _ => false,
+        };
+        if is_backward {
+            core::panicking::abort("the range starts after its end");
+        }
+    }
+
+    #[partial]
+    fn ends_of<E, R: RangeBounds<E>>(&self, range: &R) -> (Position, Position)
+    where
+        K: LooseBoundedBy<E>,
+    {
+        let start = match R::start_bound(range) {
+            Included(end) => self.boundary(end, false),
+            Excluded(end) => self.boundary(end, true),
+            Unbounded => self.0.first_gap(),
+        };
+        (start, self.end_of(range))
+    }
+
+    #[partial]
+    fn end_of<E, R: RangeBounds<E>>(&self, range: &R) -> Position
+    where
+        K: LooseBoundedBy<E>,
+    {
+        match R::end_bound(range) {
+            Included(end) => self.boundary(end, true),
+            Excluded(end) => self.boundary(end, false),
+            Unbounded => self.0.last_gap(),
+        }
+    }
+
+    #[partial]
+    fn boundary<E>(&self, end: &E, is_after: bool) -> Position
+    where
+        K: LooseBoundedBy<E>,
+    {
+        self.0.boundary_by(
+            end,
+            is_after,
+            &|end: &E, stored: &K| K::compare_end(end, stored),
+        )
+    }
+}
+
+impl<K: Drop, V: Drop> BTreeMap<K, V> {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[partial]
+    #[inline]
+    pub fn pop_first(&mut self) -> Option<(K, V)> {
+        self.0.pop_first()
+    }
+
+    #[partial]
+    #[inline]
+    pub fn pop_last(&mut self) -> Option<(K, V)> {
+        self.0.pop_last()
+    }
+
+    #[partial]
+    pub fn retain<F: FnMut(&K, &mut V) -> bool + Unconditional + Drop>(&mut self, keep: F) {
+        self.0.keep_if(keep);
+    }
+}
+
+impl<K: LooseOrd + Drop, V: Drop> BTreeMap<K, V> {
+    #[partial]
+    pub fn extract_if<F, R>(&mut self, range: R, test: F) -> ExtractIf<'_, K, V, R, F>
+    where
+        F: FnMut(&K, &mut V) -> bool + Unconditional,
+        R: RangeBounds<K> + Drop,
+    {
+        let rest = self.untested_in(&range);
+        ExtractIf {
+            map: self,
+            range,
+            rest,
+            test,
+        }
+    }
+
+    #[partial]
+    pub(super) fn untested_in<R: RangeBounds<K>>(&self, range: &R) -> Untested {
+        let (start, end) = self.ends_of(range);
+        Untested { start, end }
+    }
+
+    #[partial]
+    pub(super) fn remove_next<R, F>(
+        &mut self,
+        range: &R,
+        rest: &mut Untested,
+        test: &mut F,
+    ) -> Option<(K, V)>
+    where
+        R: RangeBounds<K>,
+        F: FnMut(&K, &mut V) -> bool + Unconditional,
+    {
+        let entry = self.0.remove_next(rest, test)?;
+        if rest.is_closed() {
+            *rest = self.untested_after(&entry.0, range);
+        }
+        Some(entry)
+    }
+
+    /// It stays a call, so that it isn't compiled again for each test.
+    #[partial]
+    #[inline(never)]
+    fn untested_after<R: RangeBounds<K>>(&self, key: &K, range: &R) -> Untested {
+        Untested {
+            start: self.boundary(key, true),
+            end: self.end_of(range),
+        }
+    }
+
+    #[partial]
+    #[inline]
+    pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
+        self.0.entry_by(key, ByLooseOrd)
+    }
+
+    #[partial]
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        self.0.insert_by(key, value, ByLooseOrd)
+    }
+
+    #[partial]
+    pub(super) fn replace(&mut self, key: K, value: V) -> Option<K> {
+        self.0.replace_by(key, value, ByLooseOrd)
+    }
+
+    #[partial]
+    pub fn remove<Q: LooseComparable<K>>(&mut self, key: Q) -> Option<V> {
+        let (_key, value) = self.remove_entry(key)?;
+        Some(value)
+    }
+
+    #[partial]
+    pub fn remove_entry<Q: LooseComparable<K>>(&mut self, key: Q) -> Option<(K, V)> {
+        self.0.remove_by(LooseQuery(key))
+    }
+
+    #[partial]
+    pub fn append(&mut self, other: &mut Self) {
+        self.0.append_by(&mut other.0, ByLooseOrd);
+    }
+
+    #[partial]
+    pub fn split_off<Q: LooseComparable<K>>(&mut self, key: Q) -> Self {
+        let gap = self
+            .0
+            .boundary_by(key, false, &|key: Q, stored: &K| key.compare(stored));
+        BTreeMap(self.0.split_off_at(gap))
+    }
+}
+
+impl<K, V> BTreeMap<K, V> {
+    #[inline]
+    pub(super) fn from_raw(raw: RawMap<K, V>) -> Self {
+        BTreeMap(raw)
+    }
+
+    #[inline(always)]
+    pub(super) fn raw(&self) -> &RawMap<K, V> {
+        &self.0
+    }
+
+    pub(super) fn into_raw(self) -> RawMap<K, V> {
+        let BTreeMap(raw) = self;
+        raw
+    }
+}
+
+impl<K: Ord, V> BTreeMap<K, V> {
+    pub fn from_native(lawful: lawful::BTreeMap<K, V>) -> Self {
+        BTreeMap(lawful.into_raw())
+    }
+
+    /// Checks the order, and panics if it is wrong.
+    #[partial]
+    pub fn into_native(self) -> lawful::BTreeMap<K, V> {
+        lawful::BTreeMap::from_raw(self.into_raw())
+    }
+}
+
+impl<K, V> Default for BTreeMap<K, V> {
+    ghost is_default = { λ it. it.field-0.len ≡ 0 };
+
+    fn default() -> Self {
+        BTreeMap::new()
+    }
+}
+
+impl<K: Clone, V: Clone> Clone for BTreeMap<K, V> {
+    fn clone(&self) -> Self {
+        BTreeMap(self.0.duplicate())
+    }
+}
+
+impl<K: Debug, V: Debug> Debug for BTreeMap<K, V> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl<K: LooseOrd + Drop, V: Drop, const N: usize> From<[(K, V); N]> for BTreeMap<K, V> {
+    #[partial]
+    fn from(items: [(K, V); N]) -> Self {
+        if N > MOST {
+            return items.into_iter().collect();
+        }
+        BTreeMap(RawMap::from_few(items, ByLooseOrd))
+    }
+}
+
+impl<K: LooseOrd + Drop, V: Drop> Extend<(K, V)> for BTreeMap<K, V> {
+    #[partial]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = (K, V)> + Drop,
+        I::IntoIter: Drop,
+    {
+        for (key, value) in items {
+            self.insert(key, value);
+        }
+    }
+}
+
+impl<'a, K: LooseOrd + Copy + 'a, V: Copy + 'a> Extend<(&'a K, &'a V)> for BTreeMap<K, V> {
+    #[partial]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = (&'a K, &'a V)> + Drop,
+        I::IntoIter: Drop,
+    {
+        for (key, value) in items {
+            self.insert(*key, *value);
+        }
+    }
+}
+
+impl<K: LooseOrd + Drop, V: Drop> FromIterator<(K, V)> for BTreeMap<K, V> {
+    #[partial]
+    fn from_iter<I>(items: I) -> BTreeMap<K, V>
+    where
+        I: IntoIterator<Item = (K, V)> + Drop,
+        I::IntoIter: Drop,
+    {
+        let entries = items.into_iter().collect();
+        BTreeMap(RawMap::from_unsorted(entries, ByLooseOrd))
+    }
+}
+
+impl<K: Drop, V: Drop> IntoIterator for BTreeMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = IntoIter<K, V>;
+
+    fn into_iter(self) -> IntoIter<K, V> {
+        self.into_raw().into_iter()
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a BTreeMap<K, V> {
+    type Item = (&'a K, &'a V);
+    type IntoIter = Iter<'a, K, V>;
+
+    fn into_iter(self) -> Iter<'a, K, V> {
+        self.iter()
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a mut BTreeMap<K, V> {
+    type Item = (&'a K, &'a mut V);
+    type IntoIter = IterMut<'a, K, V>;
+
+    fn into_iter(self) -> IterMut<'a, K, V> {
+        self.iter_mut()
+    }
+}
+
+impl<K, V, Q: LooseComparable<K>> Index<Q> for BTreeMap<K, V> {
+    type Output = V;
+
+    #[partial]
+    fn index(&self, key: Q) -> &V {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
+// ---- Maps compare as their entries do, in order
+
+impl<K: LoosePartialEq, V: LoosePartialEq> LoosePartialEq for BTreeMap<K, V> {
+    #[partial]
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+
+        // Starting two walks costs more than comparing a few entries.
+        if let Some(left) = self.0.only_leaf()
+            && let Some(right) = other.0.only_leaf()
+        {
+            let (mut index, len) = (0, left.len().min(right.len()));
+            while index < len {
+                let (one, another) = (left.at(index), right.at(index));
+                if !LoosePartialEq::eq(one.0, another.0) || !LoosePartialEq::eq(one.1, another.1) {
+                    return false;
+                }
+                index += 1;
+            }
+            return true;
+        }
+
+        self.0.equals_by(
+            &other.0,
+            &|key: &K, their_key: &K, value: &V, their_value: &V| {
+                LoosePartialEq::eq(key, their_key) && LoosePartialEq::eq(value, their_value)
+            },
+        )
+    }
+}
+
+impl<K: LooseEq, V: LooseEq> LooseEq for BTreeMap<K, V> {}
+
+impl<K: LoosePartialOrd, V: LoosePartialOrd> LoosePartialOrd for BTreeMap<K, V> {
+    #[partial]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let (mut ours, mut theirs) = (self.iter(), other.iter());
+        while let Some(one) = ours.next()
+            && let Some(another) = theirs.next()
+        {
+            match LoosePartialOrd::partial_cmp(one.0, another.0) {
+                Some(Ordering::Equal) => {}
+                unequal => return unequal,
+            }
+            match LoosePartialOrd::partial_cmp(one.1, another.1) {
+                Some(Ordering::Equal) => {}
+                unequal => return unequal,
+            }
+        }
+        Some(Ord::cmp(&self.len(), &other.len()))
+    }
+}
+
+impl<K: LooseOrd, V: LooseOrd> LooseOrd for BTreeMap<K, V> {
+    #[partial]
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (mut ours, mut theirs) = (self.iter(), other.iter());
+        while let Some(one) = ours.next()
+            && let Some(another) = theirs.next()
+        {
+            match LooseOrd::cmp(one.0, another.0) {
+                Ordering::Equal => {}
+                unequal => return unequal,
+            }
+            match LooseOrd::cmp(one.1, another.1) {
+                Ordering::Equal => {}
+                unequal => return unequal,
+            }
+        }
+        Ord::cmp(&self.len(), &other.len())
+    }
+}
+
+impl<K: LooseHash, V: LooseHash> LooseHash for BTreeMap<K, V> {
+    #[partial]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Hash::hash(&self.len(), state);
+        for (key, value) in self.iter() {
+            LooseHash::hash(key, state);
+            LooseHash::hash(value, state);
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct ExtractIf<'a, K, V, R, F> {
+    map: &'a mut BTreeMap<K, V>,
+    range: R,
+    rest: Untested,
+    test: F,
+}
+
+impl<K: LooseOrd + Drop, V: Drop, R, F> Iterator for ExtractIf<'_, K, V, R, F>
+where
+    R: RangeBounds<K>,
+    F: FnMut(&K, &mut V) -> bool + Unconditional,
+{
+    type Item = (K, V);
+
+    #[partial]
+    fn next(&mut self) -> Option<(K, V)> {
+        self.map
+            .remove_next(&self.range, &mut self.rest, &mut self.test)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.map.len()))
+    }
+}

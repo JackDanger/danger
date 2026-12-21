@@ -1,0 +1,514 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Words that the builder computes, loads, stores or gets from a call.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use symbol_is_low
+from Rattle.assembler.specs.Machine use bit
+from Rattle.ids.types use Atomic, Label
+from Rattle.machine.types use Size, Width
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use Addr, BinOp, Cond, Operand as Word, Reg-Type as Reg, Test-Type as Test
+from Rattle.o3_graph.types use Target
+from Rattle.o3_interface.specs.Lowered use MirState, memory_at
+from Rattle.o3_interface.specs.Names use Callee, Names, in_register
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Bits use part_is_loaded
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Cache use MayHold, filled_is_loaded, reads_cache
+use Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Listing
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Rvalues use Compares
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Serving use Takes, calls_routine
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Statics use Adds, thread_local_pointer_evaluates
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Stopping use stops_if
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Words use FindsWord, after_altering, word_seeing
+from Rattle.o3_rules.specs.Lemmas.Builtins.Memory use Alters
+from Rattle.o3_rules.specs.Lemmas.Runtime.Tables use load_le-load
+from Rattle.o3_rules.specs.Lemmas.Within use
+    Sees, finds_by_computing, finds_less, finds_seeing, operand_lasts
+from Rattle.o3_tracking.specs.Arguments use places_of
+from Rattle.o3_tracking.specs.Known use Known, Shows, base, this
+from Rattle.o3_tracking.specs.Reading.Builtins.Finding use AddsTo, RaisesTwo
+from Rattle.o3_tracking.specs.Statements use ComputesOn, Facts, ground_at, reader_of
+from Rattle.o3_tracking.specs.Within use IsEarly
+from Rattle.object.types use
+    symbol-Runtime as Runtime, symbol-Symbol as Named, symbol-Symbol as Symbol
+from Rattle.tables.specs.Object use routine_index
+from Rattle.tables.types use routine-Routine as Routine
+from Rattle.to_mid.specs.Internal.Builtins.Acting use Acts, CallsForWord, Deed, Hosts, taken_by
+from Rattle.to_mid.specs.Internal.Builtins.Finding use
+    CallsTables, FindsThreadLocal, LoadsLowest, LoadsSlot, ReadsSlot, StopsAt, TakesSymbol,
+    routine_of
+from Rattle.to_mid.specs.Internal.Calls use Traps
+from Rattle.to_mid.specs.Internal.Code use Binds, SkipsUnless, Writes
+from Rattle.to_mid.specs.Internal.Gathering use StoresWord
+from Rattle.to_mid.specs.Internal.Locals use in_area
+from Rattle.to_mid.specs.Internal.Moves use LoadsWord, Nowhere, PointsTo, nothing, world_at
+from Rattle.to_mid.specs.Internal.Temporaries use
+    Computes, ComputesWhen, Gives, GivesIn, World, address_at, can_load, count, is_earlier
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Internal.Words use bytes_in
+from Rattle.to_mid.specs.Lemmas.Building.Acting use
+    acts_alters, acts_by_moving, acts_by_writing, acts_so, hosted_scratch, hosts_part, is_early,
+    is_fresh, is_more, names_callee, ◌▸▸◌
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use is_spared, travels_computes
+from Rattle.to_mid.specs.Lemmas.Building.Lists use get_or-found
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use
+    always, always_in, then_computes, when_of_in
+from Rattle.to_mid.specs.Lemmas.Building.Writing use whole_start
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use Keeps, computing_advances, moves_by_computing
+from Rattle.to_mid.types use builder-Builder as Builder
+from Rattle.wide_run.specs.Run use AreBytes, Bytes, Mem, load, perm_of
+from Rattle.x64_refinement.specs.Convention use in_word, none_taken
+from Rattle.x64_refinement.specs.Instructions use Rcx, Rdi, Rdx, Rsi
+from Rattle.x64_refinement.specs.Internal.Generic use routine_number
+from RattleFunction.Proofs.Frame use grows_reflexive
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Syntax use type_overflow
+from RattleLemmas.Memory use allowed, can_read, load_bytes
+from RattleLemmas.Proofs.Memory use load_bytes-store_bytes
+from RattleLemmas.Widths use of_bool
+from RattleLemmas.Words use displace
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.View use same_view
+from native.Bits use two-pow-le-two-pow
+from native.Bool use eqb, ltb
+from native.List use length, take
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub kept_word : (old new : Builder) (regs last : Regs) (word : Word)
+    → IsEarly (taken_by old) word
+    → Keeps old new regs last
+    → operand last word ≡ operand regs word
+kept_word _ _ _ _ (Word.Reg register) early keeps = keeps register.id (inl early)
+kept_word _ _ _ _ (Word.Imm _) _ _ = refl
+
+-- ## Computing a word
+
+abbrev pub ComputesWord : (old new : Builder) (Needs Then : World → Regs → Type 0) → Deed
+ComputesWord old new Needs Then it graph from to =
+    (known : Known) (now : MirState) (tree : Computation) (Given : Facts) (result : Word) (word : ℕ)
+    → ((regs : Regs) (bytes : Bytes) (last : Regs)
+        → let world = world_at graph (ground_at it now) new.pieces bytes in
+          Sees (this it) now
+          → Shows it known now regs bytes
+          → Given regs bytes
+          → Keeps old new regs last
+          → Then world last
+          → Needs world last × (operand last result ≡ word) × word < 2 ^ 64)
+    → FindsWord it (taken_by old) from to known now tree Given result λ n _. n ≡ word
+
+pub computes_word : {old new : Builder} {Needs Then : World → Regs → Type 0}
+    → ComputesWhen old new Needs Then
+    → Acts old new (ComputesWord old new Needs Then)
+computes_word computes =
+    acts_so _ (acts_by_moving (moves_by_computing computes nothing Nowhere))
+      λ _ _ _ _ _ moved known now tree Given result word each. record {
+        finds = finds_seeing λ _ _ _ sees.
+            finds_less
+              (moved known now tree Given (λ regs _. (operand regs result ≡ word) × word < 2 ^ 64)
+                (λ regs bytes shows given last keeps then.
+                  (each regs bytes last sees shows given keeps then).0)
+                λ regs bytes last _ shows given _ gave.
+                  let holds = each regs bytes last sees shows given gave.1 gave.2 in
+                  (holds.1, holds.2))
+              (λ _ _ _ given. given) λ _ _ _ _. (word, refl, tt, λ _ _ _ has. (has.0, has.1, refl));
+      }
+
+pub loaded_word : (memory : Mem) (at n : ℕ)
+    → load memory 8 at ≡ some n
+    → (allowed can_read (perm_of memory) 8 at ≡ true) × (load_bytes memory.at 8 at ≡ n)
+unfolding load
+loaded_word _ _ _ found = grind_qf only found
+
+pub loads_slot : {old new : Builder} (table : Word) (offset : ℤ) (result : Word)
+    → LoadsWord old new table offset result
+    → is_earlier (count new) result ≡ true
+    → LoadsSlot old new table offset result
+loads_slot {old} {new} table offset result loads is_there = record {
+  acts = acts_so _ (computes_word (when_of_in _ _ loads)) λ it _ _ _ _ computes early. record {
+    loads = λ known now tree address n.
+        computes known now tree _ result n
+          λ regs bytes last sees shows ((is_table, _), filled) keeps then.
+            let at = displace address offset in
+            let same : operand last table ≡ address =
+              kept_word old new regs last table early keeps ∙ is_table in
+            let (bounds, _, loaded) = filled_is_loaded (this it) at n sees shows.0 filled in
+            let (may, has) = loaded_word (memory_at it.call.frame now bytes) at n loaded in
+            let fits : ltb (at + 8) (2 ^ 64) ≡ true = grind_qf only bounds in
+            (rw (same, fits) may, then ∙ rw same has, bounds.2);
+  };
+  is_there = is_there;
+}
+
+pub loads_lowest : {old new : Builder} (width : Width) (table : Word) (offset : ℤ) (result : Word)
+    → GivesIn old new result
+        (λ world regs. can_load world regs (bytes_in width) (displace (operand regs table) offset))
+        (λ world regs.
+          load_bytes world.memory.at (bytes_in width) (displace (operand regs table) offset))
+    → is_earlier (count new) result ≡ true
+    → LoadsLowest old new width table offset result
+loads_lowest {old} {new} _ table offset result loads is_there = record {
+  acts = acts_so _ (computes_word (when_of_in _ _ loads)) λ it _ _ _ _ computes is_byte early.
+      record {
+        loads = λ known now tree address n.
+            computes known now tree _ result (n % 256)
+              λ regs bytes last sees shows ((is_table, _), filled) keeps then.
+                let at = displace address offset in
+                let same : operand last table ≡ address =
+                  kept_word old new regs last table early keeps ∙ is_table in
+                let (bounds, may, has) =
+                  part_is_loaded (this it) at n 0 1 sees shows.0 filled (omega only) in
+                let here : at + 0 ≡ at = omega only in
+                let fits : ltb (at + 1) (2 ^ 64) ≡ true = grind_qf only bounds in
+                (rw (is_byte, same, fits) (rw here at may),
+                  then ∙ rw (is_byte, same) (omega only (rw here at has)), omega only);
+      };
+  is_there = is_there;
+}
+
+pub takes_symbol : {old new : Builder} (symbol : Named) (result : Word)
+    → PointsTo old new symbol result
+    → is_earlier (count new) result ≡ true
+    → TakesSymbol old new symbol result
+takes_symbol symbol result points is_there = record {
+  acts = acts_so _ (computes_word points) λ it graph _ _ hosts computes. record {
+    finds = λ known now tree.
+        let address = it.call.scene.linked.address symbol in
+        let is_low = symbol_is_low it.call.scene.linked symbol in
+        computes known now tree _ result address λ _ _ _ _ _ _ _ (number, (is_some, listed), has).
+          let is_next : number ≡ suc (number - 1) = omega only is_some in
+          let named : it.call.scene.names.symbol (number - 1) ≡ symbol =
+            ap (λ (names : Names). names.symbol (number - 1)) hosts.has_names
+            ∙ get_or-found graph.symbols (number - 1) symbol _ listed in
+          let same : address % 2 ^ 64 ≡ address = omega only is_low in
+          (tt, has ∙ rw (is_next, named) same, omega only is_low);
+  };
+  is_there = is_there;
+}
+
+equal_words : (regs : Regs) (first second : Word) (a b : ℕ) (same : Bool)
+    → (operand regs first ≡ a) × a < 2 ^ 64
+    → (operand regs second ≡ b) × b < 2 ^ 64
+    → eqb a b ≡ same
+    → of_bool (Mid.test regs (Test.Int Cond.Eq Width.W64 first second)) ≡ bit same
+unfolding compare
+equal_words _ _ _ _ _ true is_a is_b same = grind_qf only (is_a, is_b, same)
+equal_words _ _ _ _ _ false is_a is_b same = grind_qf only (is_a, is_b, same)
+
+pub compares : {old new : Builder} (first second result : Word)
+    → Gives old new result
+        (λ regs. of_bool (Mid.test regs (Test.Int Cond.Eq Width.W64 first second)))
+    → Acts old new λ it _ from to.
+      IsEarly (taken_by old) first × IsEarly (taken_by old) second
+      → Compares it (taken_by old) from to first second result
+compares {old} {new} first second result gives =
+    acts_so _ (computes_word (always _ gives)) λ _ _ _ _ _ computes early. record {
+      compares = λ known now tree a b same.
+          computes known now tree _ result (bit same)
+            λ regs _ last _ _ (has_a, has_b, is_same) keeps then.
+              let is_a = kept_word old new regs last first early.0 keeps ∙ has_a.0 in
+              let is_b = kept_word old new regs last second early.1 keeps ∙ has_b.0 in
+              (tt,
+                then
+                  ∙ equal_words last first second a b same (is_a, has_a.1) (is_b, has_b.1) is_same,
+                grind_qf only);
+    }
+
+whole_sum : (a b : ℕ) → Words.binary BinOp.Add Size.S64 a b ≡ (a + b) % 2 ^ 64
+unfolding bin
+whole_sum _ _ = grind_qf only
+
+adds : {old new : Builder} (first second result : Word)
+    → Gives old new result
+        (λ regs. Words.binary BinOp.Add Size.S64 (operand regs first) (operand regs second))
+    → Acts old new λ it _ from to.
+      IsEarly (taken_by old) first × IsEarly (taken_by old) second
+      → Adds it (taken_by old) from to first second result
+adds {old} {new} first second result gives =
+    acts_so _ (computes_word (always _ gives)) λ _ _ _ _ _ computes early. record {
+      adds = λ known now tree a b.
+          computes known now tree _ result _ λ regs _ last _ _ (has_a, has_b) keeps then.
+            let is_a = kept_word old new regs last first early.0 keeps ∙ has_a.0 in
+            let is_b = kept_word old new regs last second early.1 keeps ∙ has_b.0 in
+            (tt, then ∙ rw (is_a, is_b) (whole_sum a b), omega only);
+    }
+
+pub adds_to : {old new : Builder} (word result : Word) (more : ℕ)
+    → Gives old new result (λ regs. Words.binary BinOp.Add Size.S64 (operand regs word) more)
+    → Acts old new λ it _ from to.
+      IsEarly (taken_by old) word → AddsTo (reader_of it) (taken_by old) from to word more result
+adds_to {old} {new} word result more gives =
+    acts_so _ (computes_word (always _ gives)) λ _ _ _ _ _ computes early. record {
+      finds = λ known now tree n fits.
+          computes known now tree _ result _ λ regs _ last _ _ has keeps then.
+            let same = kept_word old new regs last word early keeps ∙ has in
+            (tt, then ∙ rw same (omega only (whole_sum n more, fits)), fits);
+    }
+
+pub whole_power :
+    (n : ℕ) → (Words.binary BinOp.Shl Size.S64 1 n ≡ 2 ^ (n % 64)) × 2 ^ (n % 64) < 2 ^ 64
+unfolding bin
+whole_power n =
+    let small : 2 ^ (n % 64) ≤ 2 ^ 63 = two-pow-le-two-pow (n % 64) 63 (omega only) in
+    let same : n % 2 ^ 64 % 64 ≡ n % 64 = omega only in
+    (rw same (omega only small), omega only small)
+
+pub raises_two : {old new : Builder} (word result : Word)
+    → Gives old new result (λ regs. Words.binary BinOp.Shl Size.S64 1 (operand regs word))
+    → Acts old new λ it _ from to.
+      IsEarly (taken_by old) word → RaisesTwo (reader_of it) (taken_by old) from to word result
+raises_two {old} {new} word result gives =
+    acts_so _ (computes_word (always _ gives)) λ _ _ _ _ _ computes early. record {
+      finds = λ known now tree n.
+          computes known now tree _ result _ λ regs _ last _ _ (has, _) keeps then.
+            let same = kept_word old new regs last word early keeps ∙ has in
+            (tt, then ∙ rw same (whole_power n).0, (whole_power n).1);
+    }
+
+-- ## Calls
+
+abbrev Prepares : (old new : Builder) (Then : Regs → Type 0) → Deed
+Prepares old new Then it _ from to =
+    (known : Known) (now : MirState)
+    → Alters it (taken_by old) from to known now (λ _. ⊥) (λ _. AreBytes)
+        λ regs _ last _. Keeps old new regs last × Then last
+
+prepares : {old new : Builder} (Then : Regs → Type 0)
+    → Computes old new (λ _. true) Then
+    → Acts old new (Prepares old new Then)
+prepares Then computes =
+    acts_so _ (acts_alters (moves_by_computing (always Then computes) nothing Nowhere))
+      λ _ _ _ _ _ altered known now.
+        altered known now _ _ _ (λ _ _ are_bytes. (are_bytes, λ _ _ _. tt, λ _ never. never))
+          (λ _ _ _ _ _ never _. never) λ _ _ _ _ _ _ gave. (gave.1, gave.2)
+
+call_is_there : {old new : Builder} {target : Target} {words : List Word} {result : Word}
+    → CallsForWord old new target words result
+    → is_earlier (count new) result ≡ true
+call_is_there call = rw call.is_result (grind_qf only call.is_next)
+
+same_places : (words : List Word)
+    → length words ≤ 4
+    → places_of (map (λ _. in_word) words) none_taken
+      ≡ map in_register (take (length words) [ Rdi, Rsi, Rdx, Rcx ])
+same_places [] _ = refl
+same_places [ _ ] _ = refl
+same_places [ _, _ ] _ = refl
+same_places [ _, _, _ ] _ = refl
+same_places [ _, _, _, _ ] _ = refl
+same_places (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) many = absurd (omega only many)
+
+same_number : (routine : Routine) → routine_index routine ≡ routine_number (routine_of routine)
+same_number Routine.Start = refl
+same_number _ = refl
+
+pub calls_tables : {old new : Builder} (routine : Routine) (words : List Word) (result : Word)
+    → CallsForWord old new
+        (Target.Symbol (Symbol.Runtime (Runtime.Table (routine_index routine))))
+        words result
+    → CallsTables old new routine words result
+calls_tables {old} routine words _ call = record {
+  acts =
+      acts_so _ (acts_by_writing call.calls) λ it _ _ to hosts ((number, is_row, is_line), _) few.
+        let row = names_callee hosts number ∙ is_row in
+        let takes : Takes it number (routine_of routine) (length words) =
+          rw row (rw (same_number routine), same_places words few, refl) in
+        rw (is_line, call.is_result)
+          (calls_routine (routine_of routine) number call.register.id words to takes
+            (is_fresh hosts old call.register.id (omega only call.is_next)));
+  is_there = call_is_there call;
+}
+
+pub displaced : {old middle new : Builder} (pointer result : Word) (register : Reg) (offset : ℤ)
+    → Gives old middle (Word.Reg register) (λ regs. operand regs pointer)
+    → Gives middle new result (λ regs. displace (regs register.id + 0) offset)
+    → Gives old new result λ regs. displace (operand regs pointer) offset
+displaced _ _ _ _ first second = then_computes _ _ _ first second λ _ a b. omega only (a, b)
+
+pub reads_slot : {old middle new : Builder} (pointer address : Word) (offset : ℤ) (result : Word)
+    → Gives old middle address (λ regs. displace (operand regs pointer) offset)
+    → is_earlier (count middle) address ≡ true
+    → CallsForWord middle new (Target.Atomic Atomic.Load) [ address ] result
+    → ReadsSlot old new pointer offset result
+reads_slot {old} {middle} {new} pointer address offset _ gives earlier call = record {
+  acts =
+      acts_so _ (prepares _ gives ▸▸ acts_by_writing call.calls)
+        λ it _ _ to hosts (ready, prepared, ((number, is_row, is_line), _)) early. record {
+          reads = λ known now tree table Holds. record {
+            finds =
+                let grows = (computing_advances (always _ gives)).0 in
+                let at = displace table offset in
+                after_altering
+                  {Next = λ regs _.
+                    (operand regs address ≡ at) × MayHold it now.tables.view at Holds}
+                  (taken_by middle) ready
+                  (is_more hosts old middle
+                    (omega only (grows.registers, grows.depth, call.calls.keeps.1)))
+                  (prepared known now) (λ _ _ shows. shows.0.are_bytes)
+                  (λ regs _ last _ given (keeps, has).
+                    (has ∙ rw (kept_word old middle regs last pointer early keeps, given.0.0),
+                      given.1))
+                  (λ scope s regs bytes later new_regs new leaves has.
+                    (operand_lasts it scope _ address _ (is_early middle address earlier) s regs
+                        bytes later new_regs new leaves has.0,
+                      has.1))
+                  (rw (is_line, call.is_result)
+                    (reads_cache number call.register.id address (displace table offset) Holds to
+                      (ap (λ (row : Callee). row.action) (names_callee hosts number ∙ is_row))
+                      (is_fresh hosts middle call.register.id
+                        (omega only (call.is_next, grows.registers)))).finds);
+          };
+        };
+  is_there = call_is_there call;
+}
+
+pub stops_at : {old skipped trapped new : Builder} (test : Test) (done : Label)
+    → Writes old skipped (SkipsUnless test done)
+    → Writes skipped trapped (Traps type_overflow)
+    → Writes trapped new (Binds done)
+    → StopsAt old new test
+stops_at _ done skips traps binds =
+    acts_so _ (acts_by_writing skips ▸▸ acts_by_writing traps ▸▸ acts_by_writing binds)
+      λ it _ _ _ hosts (slow, ((missing, is_branch, is_slow), _), (_,
+            ((callee, beyond, row, is_call), _), ((_, is_done), _)))
+          word n is_test fits _.
+        let has_row = names_callee hosts callee.id ∙ row in
+        rw (is_branch, is_test)
+          (stops_if word n missing.id done.id callee.id [] beyond.0 beyond.1 fits
+            (rw (hosts.has_graph, ← is_call) is_slow) (rw hosts.has_graph is_done)
+            (ap (λ (own : Callee). own.action) has_row)
+            (ap (λ (own : Callee). own.parameters) has_row))
+
+pub finds_thread_local : {old called found new : Builder} (id : ℕ) (offset in_main result : Word)
+    → CallsForWord old called Target.ThreadOffset [] offset
+    → TakesSymbol called found (Symbol.ThreadLocal id) in_main
+    → Gives found new result
+        (λ regs. Words.binary BinOp.Add Size.S64 (operand regs in_main) (operand regs offset))
+    → is_earlier (count new) result ≡ true
+    → FindsThreadLocal old new id result
+finds_thread_local {old} {called} {found} id offset in_main result call taking gives is_there =
+    record {
+      acts =
+          acts_so _ (acts_by_writing call.calls ▸▸ taking.acts ▸▸ adds in_main offset result gives)
+            λ it _ _ _ hosts (_, ((number, is_row, is_line), _), (_, takes, sums)) known now hidden.
+              let last = (computing_advances (always _ gives)).0 in
+              let next = taking.acts.advances in
+              let early : IsEarly (taken_by found) offset =
+                rw call.is_result (omega only (call.is_next, next.registers)) in
+              rw is_line (
+                thread_local_pointer_evaluates id number call.register.id
+                  (is_more hosts old called
+                      (omega only (call.is_next, call.calls.keeps.1, next.depth, last.depth)),
+                    is_more hosts called found (next.registers, next.depth, last.depth))
+                  (omega only call.is_next, is_early found in_main taking.is_there)
+                  (ap (λ (row : Callee). row.action) (names_callee hosts number ∙ is_row))
+                  (is_fresh hosts old call.register.id
+                    (omega only (call.is_next, next.registers, last.registers)))
+                  takes
+                  (rw call.is_result at (sums (is_early found in_main taking.is_there, early)))
+                  known now hidden);
+      is_there = is_there;
+    }
+
+-- ## The area
+
+area_address : (area offset : ℕ) (regs : Regs)
+    → area + offset < 2 ^ 64
+    → Mid.address area regs (in_area offset) ≡ area + offset
+unfolding Mid.address
+area_address _ _ _ fits = omega only fits
+
+pub stores_word : {old new : Builder} (next : Addr) (source : Word)
+    → StoresWord old new Width.W64 next source
+    → Acts old new λ it _ from to. (offset : ℕ)
+        → next ≡ in_area offset
+        → offset + 8 ≤ old.depth
+        → Listing.StoresWord it (taken_by old) from to offset source
+stores_word {old} {new} next source (level, moves) = record {
+  advances = moves.advances;
+  back = λ graph to before.
+      let (from, earlier, travels) = moves.back graph to before in
+      (from, earlier,
+        λ it hosts offset is_there inside. record {
+          stores = λ known now _ floor word below.
+              finds_by_computing _ λ scope _ First Then fits settled valid first then.
+                let lower : Hosts it graph (record old { depth = floor }) new =
+                  hosts_part hosts _ new (omega only) in
+                let scratch = hosted_scratch lower scope fits.0 settled valid in
+                let room : offset + 8 ≤ graph.area = omega only (inside, hosts.has_depth, level) in
+                let at = λ (regs : Regs).
+                  ap (Mid.address (base it) regs) is_there
+                  ∙ area_address (base it) offset regs (omega only (scratch.is_low, room)) in
+                subst⁻¹ (λ whole. ComputesOn whole (ground_at it now) from to First Then)
+                  hosts.has_graph
+                  (travels_computes graph (ground_at it now) from to _ First Then _
+                    (travels (ground_at it now) new.pieces (whole_start _)
+                      (hosted_scratch hosts scope (omega only (fits, below, inside)) settled valid))
+                    (λ regs bytes holds. ((first regs bytes holds).0.0.are_bytes,
+                      rw (at regs) (omega only (scratch.is_low, room),
+                        λ i small.
+                          let same : base it + offset + i ≡ base it + (offset + i) = omega only in
+                          rw same (
+                            scratch.is_free (offset + i) (omega only below)
+                              (omega only (room, small))))))
+                    λ regs bytes new_regs new_bytes holds (spares, gave).
+                      let has = (first regs bytes holds).1 in
+                      let place = at regs in
+                      then regs bytes new_regs new_bytes holds
+                        (record {
+                          registers = λ register matters unwritten.
+                              spares.registers register
+                                (is_spared it old new register hosts.are_temporary matters)
+                                unwritten;
+                          memory = λ address. elim (spares.memory address) [
+                            | inl same ↦ inl same
+                            | inr (inl never) ↦ absurd (omega only (never, level))
+                            | inr (inr may) ↦
+                                inr
+                                  (inl (
+                                      grind_qf only
+                                        (may, place, fits, below, room, hosts.has_area)),
+                                    spares.are_bytes address)
+                          ];
+                        })
+                        (record {
+                          memory = grows_reflexive;
+                          tables = same_view _;
+                          registers = λ register early. spares.registers register (inl early) refl;
+                          temporaries = λ address _ under. elim (spares.memory address) [
+                            | inl same ↦ same
+                            | inr (inl never) ↦ absurd (omega only (never, level))
+                            | inr (inr may) ↦ grind_qf only (may, place, under, below)
+                          ];
+                        })
+                        (sym (load_le-load 8 _ new_bytes spares.are_bytes)
+                          ∙ rw (gave, place, has.0) (load_bytes-store_bytes bytes 8 _ word has.1)));
+        });
+}
+
+pub points_into_area : {old new : Builder} (offset : ℕ) (result : Word)
+    → GivesIn old new result (λ _ _. true) (λ world regs. address_at world regs (in_area offset))
+    → Acts old new λ it _ from to.
+      offset ≤ old.depth
+      → (known : Known) (now : MirState) (tree : Computation)
+      → FindsWord it
+          (taken_by old)
+          from to known now tree
+          (λ _ _. Unit)
+          result
+          λ n _. n ≡ base it + offset
+points_into_area offset result gives =
+    acts_so _ (computes_word (always_in _ gives)) λ it _ _ _ hosts computes inside known now tree.
+      word_seeing λ scope fits settled sees.
+        let is_low = (hosted_scratch hosts scope fits settled sees.well_formed).is_low in
+        let fits : base it + offset < 2 ^ 64 =
+          omega only
+            (is_low, inside, hosts.has_depth, (computing_advances (always_in _ gives)).1) in
+        computes known now tree _ result _
+          λ _ _ last _ _ _ _ then. (tt, then ∙ area_address (base it) offset last fits, fits)

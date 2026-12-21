@@ -1,0 +1,435 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Casts from and to 128-bit integers, and saturating casts.
+
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement, ◌▹◌
+from Rattle.assembler.specs.Machine use Core, bit
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdx
+from Rattle.x64_refinement.specs.Internal.Call use WordOf
+from Rattle.x64_refinement.specs.Internal.Codegen use Extend, LoadScalar, as_scalar, operand_repr
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, Scalar, a_float, an_int, is_long, is_signed_long, repr_of, repr_of_scalar, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Long use LoadLong, is_long_operand, is_signed_operand
+from Rattle.x64_refinement.specs.Internal.Number.Cast use
+    CastInteger, FloatToLong, LongCast, LongCastFrom, LongToFloat, SaturateInteger, SaturatePair,
+    SaturatingCast, SaturatingCastFrom
+from Rattle.x64_refinement.specs.Internal.Number.Integer use Narrow
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, assuming, the_context
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use repr_of_operand, run_extend, run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use
+    float_operand, float_type, represents_result, seen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Floats use
+    CastsFloat, Converts, casts_float, from_int, is_scalar_as, sized_type
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.FromFloats use
+    run_float_to_long, run_saturate_float
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use
+    long_is_no_scalar, long_operand, long_sign, long_value, run_load_bool, run_load_long,
+    run_long_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Registers use is_long_result, wraps
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Targets use integer_target, long_target
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Temporaries use run_narrow_long, run_widen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.ToFloats use run_long_to_float
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Narrowing use run_narrow
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use IsWordKind, wrapped_represents
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use InPair, WithPair, by_choice, still_ready
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Rvalues use bool_casts, repr_of_concrete
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use EndsAt, long, word
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, cond_found, extend, scalar_of
+from RattleDenotation.Context use concrete, has_type
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIeee.Bits use of_bits
+from RattleIeee.Convert use to_signed, whole
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, is_nan, nan, prec, up
+from RattleIntegers.Integer use neg_ℤ, negsuc, pos, ℤ
+from RattleLanguage.Floats use FloatTy
+use RattleLanguage.Operators as Mir
+from RattleLanguage.Operators use exact, int_result, saturated_value, truncated_value
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Proofs.Value use from_bits-to_bits
+from RattleLanguage.Syntax use
+    IntTy, Mode, Operand, Ty, i128, saturating, strict, u128, u8, wrapping
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Provenance, Value, bool, fits, float, int, is_signed, maybe_nan
+from RattleMachine.Thread use Computation
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Casts : (to : Ty) (a result : Value) → Type 0
+Casts to a result = Converts to a result ⊎ (truncated_value to a ≡ some result)
+
+pub word_in_pair : (Public : Provenance → Type 0) (low high : ℕ) (value : Value)
+    → Represents Public low value
+    → InPair Public low high value
+word_in_pair _ _ _ (int u128 _) represents = absurd represents.2
+word_in_pair _ _ _ (int i128 _) represents = absurd represents.2
+word_in_pair _ _ _ (int _ _) represents = represents
+word_in_pair _ _ _ _ represents = represents
+
+ends_early : (ty : IntTy) (n : ℤ)
+    → fits ty n ≡ true
+    → EndsAt (is_signed ty) 1 n
+      × EndsAt (is_signed ty) 3 n
+      × (is_signed ty ≡ false → word n 3 < 2 ^ 63)
+ends_early u8 (pos _) does_fit = grind_qf only does_fit
+ends_early _ (pos _) does_fit = grind_qf only does_fit
+ends_early _ (negsuc _) does_fit = grind_qf only does_fit
+
+-- An integer is cast exactly, or truncated.
+int_mode : (ty own : IntTy) (n : ℤ) (result : Value)
+    → Casts (Ty.int ty) (int own n) result
+    → (mode : Mode) × (int_result mode ty n ≡ some result) × ¬ (mode ≡ saturating)
+int_mode _ _ _ _ (inl (inl casts)) = (strict, casts, λ same. cc only same)
+int_mode _ _ _ _ (inl (inr (_, casts))) = absurd (cc only casts)
+int_mode _ _ _ _ (inr casts) = (wrapping, casts, λ same. cc only same)
+
+is_wrapped : (ty own : IntTy) (n : ℤ) (result : Value)
+    → Casts (Ty.int ty) (int own n) result
+    → int ty (Mir.wrap ty n) ≡ result
+is_wrapped ty _ n _ (inl (inl casts)) =
+    let (does_fit, same) = only_if_found (fits ty n) (int ty n) casts in
+    ap (int ty) (from_bits-to_bits ty n does_fit) ∙ same
+is_wrapped _ _ _ _ (inl (inr (_, casts))) = absurd (cc only casts)
+is_wrapped _ _ _ _ (inr casts) = cc only casts
+
+only_to_integers : (ty : Ty) (kind : Scalar) (own : IntTy) (n : ℤ) (result : Value)
+    → repr_of_scalar ty ≡ scalar_repr kind
+    → IsWordKind kind
+    → Casts ty (int own n) result
+    → (target : IntTy) × (ty ≡ Ty.int target)
+only_to_integers (Ty.int target) _ _ _ _ _ _ _ = (target, refl)
+only_to_integers (Ty.float format) kind _ _ _ is_kind is_word _ =
+    let same : kind ≡ a_float format = cc only is_kind in absurd (subst IsWordKind same is_word)
+only_to_integers (Ty.maybe_nan format) kind _ _ _ is_kind is_word _ =
+    let same : kind ≡ a_float format = cc only is_kind in absurd (subst IsWordKind same is_word)
+only_to_integers _ _ _ _ _ _ _ (inl (inl casts)) = absurd (cc only casts)
+only_to_integers _ _ _ _ _ _ _ (inl (inr (_, casts))) = absurd (cc only casts)
+only_to_integers _ _ _ _ _ _ _ (inr casts) = absurd (cc only casts)
+
+converts_to_float : (ty : Ty) (format : Format) (own : IntTy) (n : ℤ) (result : Value)
+    → repr_of_scalar ty ≡ scalar_repr (a_float format)
+    → Casts ty (int own n) result
+    → Converts ty (int own n) result
+converts_to_float _ _ _ _ _ _ (inl converts) = converts
+converts_to_float (Ty.int ty) _ _ _ _ is_float (inr _) =
+    absurd (cc only (is_float, (sized_type ty (is_scalar_as _ _ is_float)).1))
+converts_to_float _ _ _ _ _ _ (inr casts) = absurd (cc only casts)
+
+whole_is_near : (format : Format) (x : Float)
+    → whole format x ≡ true
+    → (is_nan x ≡ false) × (to_signed 129 x ≡ to_signed 64 x)
+whole_is_near format (fin sign m e) is_whole =
+    (refl, same_part sign (m * up e / down e) (is_small format _ (m * up e / down e) _ is_whole))
+  where
+    is_small : (f : Format) (a : Bool) (k : ℕ) (b : Bool)
+        → a && leb k (2 ^ prec f) && b ≡ true
+        → k ≤ 2 ^ 53
+    is_small binary32 _ _ _ holds = grind_qf only holds
+    is_small binary64 _ _ _ holds = grind_qf only holds
+
+    same_part : (b : Bool) (k : ℕ)
+        → k ≤ 2 ^ 53
+        → cond b (neg_ℤ (pos (min k (2 ^ 129)))) (pos (min k (2 ^ 129 - 1)))
+          ≡ cond b (neg_ℤ (pos (min k (2 ^ 64)))) (pos (min k (2 ^ 64 - 1)))
+    same_part true k bound =
+        let same : min k (2 ^ 129) ≡ min k (2 ^ 64) = omega only bound in
+        ap (λ j. neg_ℤ (pos j)) same
+    same_part false k bound =
+        let same : min k (2 ^ 129 - 1) ≡ min k (2 ^ 64 - 1) = omega only bound in ap pos same
+whole_is_near _ _ is_whole = absurd (cc only is_whole)
+
+unless_nan : (test : Bool) {found : _} {result : Value}
+    → cond test none found ≡ some result
+    → (test ≡ false) × (found ≡ some result)
+unless_nan true gives = absurd (cc only gives)
+unless_nan false gives = (refl, gives)
+
+long_part : (signed : Bool) (own : FloatTy) (x : Float) (result : Value)
+    → CastsFloat (Ty.int (long signed)) (some (own, x)) result
+    → (is_nan x ≡ false) × (exact (long signed) (to_signed 129 x) ≡ some result)
+long_part _ own x _ (inl casts) =
+    let (is_whole, gives) = cond_found _ _ casts in
+    let (is_number, same) = whole_is_near own.format x is_whole in (is_number, rw same gives)
+long_part true _ x _ (inr casts) = unless_nan (is_nan x) casts
+long_part false _ x _ (inr casts) = unless_nan (is_nan x) casts
+
+seen_number : (forgets : Bool) (x : Float) → is_nan (seen forgets x) ≡ false → seen forgets x ≡ x
+seen_number true (nan _ _ _) is_number = absurd (cc only is_number)
+seen_number true _ _ = refl
+seen_number false _ _ = refl
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (from to : ℕ) (s : Core) {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (source : Operand) (target ty : Ty)
+    (is_ty : concrete (the_context this) target ≡ some (scalar ty)) (result : Value)
+    (rest : WithPair scope locals h aim tree to result) where
+  abbrev new : Repr
+  new = repr_of this.plan.shapes target
+
+  abbrev Reads : Value → Type 0
+  Reads a = Expressions.read (the_context this) locals source ≡ some a
+
+  -- `load_long` takes a float only if the pass knows that it is one.
+  float_is_known : (a : Value) (format : Format) (middle : ℕ)
+      → LoadLong this.plan Rax Rdx source at from middle
+      → Reads a
+      → scalar_of a ≡ some (a_float format)
+      → operand_repr this.plan source ≡ scalar_repr (a_float format)
+  float_is_known a format middle code is_read has_kind =
+      by_choice (is_long_operand this.plan source) _ _ at code.middle middle code.rest
+        (λ is _. absurd (
+          long_is_no_scalar _ _ _
+            (rw (long_operand ready.frame source a is_read is).1 at has_kind)))
+        λ _ extends.
+          let same : scalar_of a ≡ some (as_scalar (operand_repr this.plan source)) =
+            subst (λ repr. HasRepr this repr a) extends.fact
+              (repr_of_operand ready.frame source a is_read) in
+          extends.fact ∙ cc only (same, has_kind)
+
+  from_float : (a : Value) (format : Format)
+      → (LoadScalar this.plan Rax source ▹ FloatToLong this.plan scope.depth format) at from to
+      → Reads a
+      → scalar_of a ≡ some (a_float format)
+      → is_long this.plan.shapes new ≡ true
+      → Casts ty a result
+      → At aim tree h from s
+  from_float a format code is_read has_kind is casts =
+      let signed = is_signed_long this.plan.shapes new in
+      let is_long_type = long_target this target ty is_ty is in
+      run_load_scalar at _ ready Rax source a code.first is_read λ bits is_a.
+        let x = of_bits format bits in
+        let (forgets, operand) = float_operand _ bits a format is_a has_kind in
+        let (is_number, gives) =
+          long_part signed (float_type format forgets) (seen forgets x) result (
+            subst (λ found. CastsFloat (Ty.int (long signed)) found result) operand.reads_as
+              (casts_float a (Ty.int (long signed)) result has_kind
+                (subst (λ it. Casts it a result) is_long_type casts))) in
+        let same = seen_number forgets x is_number in
+        let exactly =
+          subst (λ it. exact (long signed) (to_signed 129 it) ≡ some result) same gives in
+        run_float_to_long at to ready format signed _ code.rest operand.is_small
+          (ap is_nan (sym same) ∙ is_number) refl (only_if_found _ _ exactly).0
+          λ t still has.
+            rest t still (wraps _ _ _ signed result strict _ exactly (λ it. cc only it) has)
+
+  to_float : (signed : Bool) (n : ℤ) (format : Format)
+      → (LoadLong this.plan Rax Rdx source
+            ▹ LongToFloat this.plan scope.depth (is_signed_operand this.plan source) format)
+          at from to
+      → Reads (int (long signed) n)
+      → new ≡ scalar_repr (a_float format)
+      → Casts ty (int (long signed) n) result
+      → At aim tree h from s
+  to_float signed n format code is_read is_new casts =
+      let is_float = repr_of_concrete this target ty is_ty (is_scalar_as _ _ is_new) ∙ is_new in
+      let (mode, forgets, gives) =
+        from_int ty format _ n result is_float
+          (converts_to_float ty format _ n result is_float casts) in
+      run_load_long at _ ready Rax Rdx source _ n code.first (refl, refl) is_read
+        λ _ (does_fit, has_sign).
+          run_long_to_float at to ready format signed n
+            (subst (λ it. LongToFloat this.plan scope.depth it format at code.middle to)
+              (has_sign ∙ long_sign signed) code.rest)
+            (refl, refl) does_fit
+            λ t still has. rest t still (
+              word_in_pair _ _ _ result
+                (represents_result _ format _ _ mode forgets result has gives))
+
+  to_word : (signed : Bool) (n : ℤ) (kind : Scalar)
+      → (WordOf this.plan Rax source 0 ▹ Extend kind) at from to
+      → Reads (int (long signed) n)
+      → new ≡ scalar_repr kind
+      → IsWordKind kind
+      → Casts ty (int (long signed) n) result
+      → At aim tree h from s
+  to_word signed n kind code is_read is_new is_word casts =
+      let is_kind = repr_of_concrete this target ty is_ty (is_scalar_as _ _ is_new) ∙ is_new in
+      let (own, is_own) = only_to_integers ty kind _ n result is_kind is_word casts in
+      let is_int = ap repr_of_scalar (sym is_own) ∙ is_kind in
+      let (is_sized, has_repr) = sized_type own (is_scalar_as _ _ is_int) in
+      let same : an_int own ≡ kind = cc only (is_int, has_repr) in
+      run_long_word at _ ready Rax source false signed n code.first refl is_read λ _ _.
+        run_extend at to kind code.rest (
+          rest _ ready (
+            word_in_pair _ _ _ result (
+              subst (λ it. Represents (PublicIn this h.shared) (extend it (word n 0)) result) same
+                (subst (Represents (PublicIn this h.shared) _)
+                  (is_wrapped own (long signed) n result
+                    (subst (λ it. Casts it (int (long signed) n) result) is_own casts))
+                  (wrapped_represents (PublicIn this h.shared) own n _ is_sized refl)))))
+
+  to_long : (a : Value) (signed : Bool)
+      → LoadLong this.plan Rax Rdx source at from to
+      → Reads a
+      → ((format : Format) → ¬ (operand_repr this.plan source ≡ scalar_repr (a_float format)))
+      → Casts (Ty.int (long signed)) a result
+      → At aim tree h from s
+  to_long (int own n) signed code is_read _ casts =
+      let (mode, gives, does_wrap) = int_mode _ own n result casts in
+      run_load_long at to ready Rax Rdx source own n code (refl, refl) is_read
+        λ _ _. rest _ ready (wraps _ _ _ signed result mode n gives does_wrap (refl, refl))
+  to_long (bool b) signed code is_read _ casts =
+      run_load_bool at to ready source b code is_read λ _. rest _ ready (
+        is_long_result _ _ _ signed result (pos (bit b))
+          (bool_casts (Ty.int (long signed)) b result casts) (grind_qf only) (grind_qf only))
+  to_long (float format bits) _ code is_read no_float _ =
+      absurd (no_float format (float_is_known _ format to code is_read refl))
+  to_long (maybe_nan format bits) _ code is_read no_float _ =
+      absurd (no_float format (float_is_known _ format to code is_read refl))
+  to_long _ _ _ _ _ (inl (inl casts)) = absurd (cc only casts)
+  to_long _ _ _ _ _ (inl (inr (_, casts))) = absurd (cc only casts)
+  to_long _ _ _ _ _ (inr casts) = absurd (cc only casts)
+
+  mod _ (old : Ty) (a : Value) (is_read : Reads a)
+      (is_typed : has_type (the_context this) a old ≡ true)
+      (is_wide : is_long this.plan.shapes (repr_of this.plan.shapes old)
+          || is_long this.plan.shapes new
+        ≡ true)
+      (casts : Casts ty a result) where
+    from_long : (kind : Scalar)
+        → new ≡ scalar_repr kind
+        → (signed : Bool) × (n : ℤ) × (a ≡ int (long signed) n)
+    from_long _ is_new =
+        let (n, same) = long_value this old a is_typed (grind_qf only (rw is_new at is_wide)) in
+        (_, n, same)
+
+    from_integer : (repr : Repr)
+        → new ≡ repr
+        → CastInteger this.plan scope.depth source repr at from to
+        → ((format : Format) → ¬ (operand_repr this.plan source ≡ scalar_repr (a_float format)))
+        → At aim tree h from s
+    from_integer (scalar_repr (a_float format)) is_new code _ =
+        let (signed, n, same) = from_long _ is_new in
+        to_float signed n format code (is_read ∙ ap some same) is_new
+          (subst (λ it. Casts ty it result) same casts)
+    from_integer (scalar_repr kind) is_new code _ =
+        let (signed, n, same) = from_long kind is_new in
+        to_word signed n kind code (is_read ∙ ap some same) is_new tt
+          (subst (λ it. Casts ty it result) same casts)
+    from_integer _ is_new code no_float =
+        let is = ap (is_long this.plan.shapes) is_new ∙ code.fact in
+        to_long a _ code.code is_read no_float
+          (subst (λ it. Casts it a result) (long_target this target ty is_ty is) casts)
+
+    pub run_long_cast : LongCast this.plan scope.depth source new at from to → At aim tree h from s
+    run_long_cast = by_repr _ refl
+      where
+        by_repr : (repr : Repr)
+            → operand_repr this.plan source ≡ repr
+            → LongCastFrom this.plan scope.depth repr source new at from to
+            → At aim tree h from s
+        by_repr (scalar_repr (a_float format)) is_repr code =
+            let has_kind : scalar_of a ≡ some (a_float format) =
+              subst (λ it. HasRepr this it a) is_repr
+                (repr_of_operand ready.frame source a is_read) in
+            by_test (is_long this.plan.shapes (repr_of this.plan.shapes old))
+              (λ is.
+                absurd
+                  (long_is_no_scalar _ _ _ (rw (long_value this old a is_typed is).1 at has_kind)))
+              λ is_not. from_float a format code is_read has_kind (rw is_not at is_wide) casts
+        by_repr (scalar_repr _) is_repr code =
+            from_integer new refl code λ _ same. cc only (is_repr, same)
+        by_repr _ is_repr code = from_integer new refl code λ _ same. cc only (is_repr, same)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (from to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (target : Ty) (ty : IntTy)
+    (is_ty : concrete (the_context this) target ≡ some (scalar (Ty.int ty))) (result : Value)
+    (rest : WithPair scope locals h aim tree to result) where
+  run_saturate_pair : (own : IntTy) (n : ℤ)
+      → SaturatePair this.plan scope.depth
+          (is_signed own)
+          (repr_of this.plan.shapes target)
+          at from to
+      → fits own n ≡ true
+      → (s.register Rax ≡ word n 0) × (s.register Rdx ≡ word n 1)
+      → int_result saturating ty n ≡ some result
+      → At aim tree h from s
+  run_saturate_pair own n code does_fit has_words gives =
+      let new = repr_of this.plan.shapes target in
+      let (in_two, in_four, is_small) = ends_early own n does_fit in
+      by_choice (is_long this.plan.shapes new) _ _ at from to code
+        (λ is widens. assuming λ well_formed _.
+          let signed = is_signed_long this.plan.shapes new in
+          let same : ty ≡ long signed = cc only (long_target this target _ is_ty is) in
+          run_widen at _ ready scope.depth (omega only) _ n widens.first has_words in_two
+            λ t spills is_widened.
+              run_narrow_long at to (still_ready well_formed (omega only) spills ready) scope.depth
+                (omega only) saturating signed _ n result widens.rest is_widened in_four
+                (λ _. is_small) (subst (λ it. int_result saturating it n ≡ some result) same gives)
+                rest)
+        λ is_not narrows. elim (integer_target this target ty is_ty (rw narrows.fact)) [
+          | inl (is_sized, is_int) ↦
+              run_narrow at to saturating ty _ n result
+                (subst (λ it. Narrow saturating (as_scalar it) (is_signed own) at from to) is_int
+                  narrows.code)
+                is_sized in_two has_words gives
+                λ t keeps represents.
+                  rest t (subst⁻¹ (Ready scope scope.bottom locals h.shared) keeps ready)
+                    (word_in_pair _ _ _ result represents)
+          | inr wide ↦ absurd (cc only (wide.0, is_not))
+        ]
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    (from to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (source : Operand) (target : Ty)
+    (result : Value) (rest : WithPair scope locals h aim tree to result) where
+  saturate_integer : (ty : IntTy) (a : Value)
+      → SaturateInteger this.plan scope.depth source (repr_of this.plan.shapes target) at from to
+      → concrete (the_context this) target ≡ some (scalar (Ty.int ty))
+      → Expressions.read (the_context this) locals source ≡ some a
+      → ((format : Format) → ¬ (operand_repr this.plan source ≡ scalar_repr (a_float format)))
+      → saturated_value (Ty.int ty) a ≡ some result
+      → At aim tree h from s
+  saturate_integer ty (int own n) code is_ty is_read _ gives =
+      run_load_long at _ ready Rax Rdx source own n code.first (refl, refl) is_read
+        λ _ (does_fit, has_sign).
+          run_saturate_pair at _ to ready target ty is_ty result rest own n
+            (subst
+              (λ it.
+                SaturatePair this.plan scope.depth it (repr_of this.plan.shapes target) at
+                  code.middle to)
+              has_sign code.rest)
+            does_fit (refl, refl) gives
+  saturate_integer _ (float format _) code is_ty is_read no_float _ = absurd (
+      no_float format (
+        float_is_known at from to s ready source target _ is_ty result rest _ format _ code.first
+          is_read refl))
+  saturate_integer _ (maybe_nan format _) code is_ty is_read no_float _ = absurd (
+      no_float format (
+        float_is_known at from to s ready source target _ is_ty result rest _ format _ code.first
+          is_read refl))
+  saturate_integer _ _ _ _ _ _ gives = absurd (cc only gives)
+
+  pub run_saturating_cast : (ty : Ty) (a : Value)
+      → SaturatingCast this.plan scope.depth source (repr_of this.plan.shapes target) at from to
+      → concrete (the_context this) target ≡ some (scalar ty)
+      → Expressions.read (the_context this) locals source ≡ some a
+      → saturated_value ty a ≡ some result
+      → At aim tree h from s
+  run_saturating_cast (Ty.int ty) a code is_ty is_read gives = by_repr _ refl code
+    where
+      by_repr : (repr : Repr)
+          → operand_repr this.plan source ≡ repr
+          → SaturatingCastFrom this.plan scope.depth repr source
+              (repr_of this.plan.shapes target)
+              at from to
+          → At aim tree h from s
+      by_repr (scalar_repr (a_float format)) is_repr saturates =
+          run_saturate_float at to ready format source _ ty a result saturates is_read
+            (subst (λ it. HasRepr this it a) is_repr (repr_of_operand ready.frame source a is_read))
+            (integer_target this target ty is_ty saturates.fact) gives rest
+      by_repr (scalar_repr _) is_repr saturates =
+          saturate_integer ty a saturates is_ty is_read (λ _ same. cc only (is_repr, same)) gives
+      by_repr _ is_repr saturates =
+          saturate_integer ty a saturates is_ty is_read (λ _ same. cc only (is_repr, same)) gives
+  run_saturating_cast _ _ _ _ _ gives = absurd (cc only gives)

@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `prctl` and `arch_prctl`: settings of a thread or process, chosen by a number.
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Init.{
+  Bool, Nat, [], divNat, eqBits, eqNat, min, some, subBits, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌,
+  ◌&&&◌, ◌&&◌, ◌++◌, ◌-◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.XsaveOffsets.{tileDataOnly}
+use X86.State.Regs.{UserRegs}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Commands.{
+  PR_FUTEX_HASH, PR_GET_AUXV, PR_GET_TID_ADDRESS, PR_SET_MM, PR_SET_MM_AUXV, PR_SET_MM_BRK,
+  PR_SET_PTRACER, PR_SET_SECCOMP, PR_SET_SPECULATION_CTRL, PR_SET_VMA, foreignPrctls,
+}
+use X86User.Abi.ElfNumbers.{AT_MINSIGSTKSZ}
+use X86User.Abi.Errno.{EINVAL, ENOSPC, EOPNOTSUPP}
+use X86User.Abi.Flags.{
+  ARCH_GET_FS, ARCH_GET_GS, ARCH_GET_XCOMP_PERM, ARCH_GET_XCOMP_SUPP, ARCH_REQ_XCOMP_PERM,
+  ARCH_SET_FS, ARCH_SET_GS, ARCH_SHSTK_STATUS, XFEATURE_XTILE_DATA, archPrctlGroups, flagIf, has,
+}
+use X86User.Abi.Signal.{FP_XSTATE_MAGIC2_SIZE, fregsBytes}
+use X86User.Abi.Sysno.{Sysno}
+use X86User.Linux.External.Signature.{Param, Param-truncate}
+use X86User.Linux.Interface.Chance.{featureMissing, zombieFound}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{pageOf}
+use X86User.Linux.Mm.Pages.{
+  MmState-frame, MmState-isStack, MmState-stackFloor, demandUserAddress, noteChange,
+}
+use X86User.Linux.Mm.UserCopy.{copyToUser}
+use X86User.Linux.Monad.{
+  M, anyBits, chance, demand, ensuring, fail, failAmong, failIf, getMm, modifyMm, orUnmodelled,
+  returnZero, toWord, when,
+}
+use X86User.Linux.Return.{syscallReturn}
+use X86User.Linux.Seccomp.{prctlSeccomp}
+use X86User.Linux.Signal.Pending.{State-forking}
+use X86User.Linux.State
+use X86User.Linux.State.{KernelTask, State}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get, getModifyState}
+use X86User.Machine.KernelProg.{pure, ◌>>=◌, ◌>>◌}
+
+-- Options of `prctl` that Linux does not have on x86.
+unfoldable pub foreignOption : (option : Nat) → Bool
+foreignOption option =
+    List.contains foreignPrctls option
+    || (PR_FUTEX_HASH <ᵇ option
+        && ! List.contains [ PR_GET_AUXV, PR_SET_VMA, PR_SET_PTRACER ] option)
+
+unfoldable pub getTidAddress : (i : Nat) (a : U64) → M Unit
+getTidAddress i a = do
+  failIf (← chance featureMissing) EINVAL
+  copyToUser a (Bits.toBytes (State.task (← get) i).clearChildTid)
+
+-- Success is undefined unless the option is past `PR_SET_MM_BRK` and the address is in the main
+-- stack, as the manual pages ask, above what it gained.
+unfoldable pub prctlSetMm : (option page : Nat) (world : M U64) → M U64
+prctlSetMm option page world = do
+  result ← world
+  x ← getMm
+  demand (
+      PR_SET_MM_BRK <ᵇ option
+      && MmState-isStack x page
+      && PageRange.contains x.initialFrames (MmState-frame x page))
+  pure result
+
+-- The world gives only the size. Zeros follow the vector.
+unfoldable pub getAuxv : (a size : U64) (world : M U64) → M U64
+getAuxv a size world = do
+  result ← world
+  let bytes = List.flatMap (λ y. Bits.toBytes y.0 ++ Bits.toBytes y.1) (← get).savedAuxv
+  copyToUser a (
+      List.map (λ k. List.getD bytes k (0 # 8))
+        (List.range (min (Bits.toNat result) (Bits.toNat size))))
+  pure result
+
+-- A name may split mappings, and the stack also once it has grown to these bytes.
+unfoldable pub noteName : (a size : U64) → M Unit
+noteName a size = modifyMm λ x.
+    let y = noteChange Sysno.prctl (PageRange.of a size) x in
+    if PageRange.stop (PageRange.of a size) ≤ᵇ MmState-stackFloor x
+    then y
+    else record y { stack.seam = min x.stack.seam (pageOf a) }
+
+unfoldable pub prctl : (i option : Nat) (a b c : U64) (world : M U64) → M U64
+prctl i option a b c world = do
+  failIf (foreignOption option) EINVAL
+  -- The row sees only 32 bits of the second argument, so it must fit.
+  demand (option != PR_SET_SPECULATION_CTRL || a == Param-truncate a Param.int)
+  demand (option != PR_SET_MM || Bits.field a 0 32 <ᵇ PR_SET_MM_AUXV)
+  when (option == PR_SET_VMA) (noteName b c)
+  if option == PR_GET_AUXV then getAuxv a b world
+      else if option == PR_GET_TID_ADDRESS then returnZero (getTidAddress i a)
+      else if option == PR_SET_MM then prctlSetMm (Bits.field a 0 32) (pageOf b) world
+      else if option == PR_SET_VMA then ensuring world (noteName b c)
+      else if option == PR_SET_SECCOMP then prctlSeccomp i a b
+      else world
+
+-- ## `arch_prctl`
+
+unfoldable pub State-altStacksHold : (x : State) (least : U64) (ended : Bool) → Bool
+State-altStacksHold x least ended =
+    List.all
+      (List.map (λ (t : KernelTask). t.altStack.size) x.tasks
+        ++ (if ended then x.lastStacks else []))
+      λ size. size == 0 # 64 || Bits.ule least size
+
+-- Ask for permission to use AMX tile data. Each alternate signal stack must have `AT_MINSIGSTKSZ`
+-- bytes, perhaps even that of a thread that has ended. Later ones must exceed that, less the marker
+-- that ends a frame and, if Linux is built for 32-bit programs, their header. A `fork` must not be
+-- under way, as Linux copies the permission later than the pages.
+unfoldable pub requestTiles : (feature : U64) → M Unit
+requestTiles feature = do
+  when (feature != XFEATURE_XTILE_DATA) (failAmong EOPNOTSUPP [ EINVAL ])
+  failIf (! has (← get).boot.xfeatures tileDataOnly) EOPNOTSUPP
+  least ← orUnmodelled (List.lookup AT_MINSIGSTKSZ (← get).savedAuxv)
+  let header = if (← chance featureMissing) then 0 # 64 else fregsBytes
+  let later = least - FP_XSTATE_MAGIC2_SIZE - header
+  ended ← chance zombieFound
+  x ← getModifyState λ y.
+      if State-altStacksHold y least ended
+      then record y { tileGrant = Option.or y.tileGrant (some later) }
+      else y
+  when (Option.isNone x.tileGrant)
+      do failIf (! State-altStacksHold x least ended) ENOSPC; demand (! State-forking x)
+
+-- Questions answered in the word at `a`. Shadow stacks are off, if Linux knows of them. Other codes
+-- in `archPrctlGroups` are undefined.
+unfoldable pub archPrctlGet : (u : UserRegs) (code : Nat) (a : U64) → M Unit
+archPrctlGet u code a =
+    if ! List.contains archPrctlGroups (code / 0x1000) then fail EINVAL
+    else if code == ARCH_GET_FS then copyToUser a (Bits.toBytes u.fs.base)
+    else if code == ARCH_GET_GS then copyToUser a (Bits.toBytes u.gs.base)
+    else if code == ARCH_SHSTK_STATUS
+    then do failIf (← chance featureMissing) EINVAL; copyToUser a (Bits.toBytes (0 # 64))
+    else do
+      demand (code == ARCH_GET_XCOMP_SUPP || code == ARCH_GET_XCOMP_PERM)
+      x ← get
+      let barred = flagIf (code == ARCH_GET_XCOMP_PERM && Option.isNone x.tileGrant) tileDataOnly
+      let all = x.boot.xfeatures
+      mask ← if all == 0 # 64 then anyBits 64 else pure (all &&& ~~~ barred)
+      copyToUser a (Bits.toBytes mask)
+
+unfoldable pub archPrctl : (i : Nat) (u : UserRegs) (code : Nat) (a : U64) → M UserRegs
+archPrctl i u code a =
+    if code == ARCH_SET_FS
+    then do demandUserAddress a; syscallReturn i (record u { fs.base = a }) (0 # 64)
+    else if code == ARCH_SET_GS
+    then do demandUserAddress a; syscallReturn i (record u { gs.base = a }) (0 # 64)
+    else if code == ARCH_REQ_XCOMP_PERM
+    then do syscallReturn i u (← toWord (returnZero (requestTiles a)))
+    else do syscallReturn i u (← toWord (returnZero (archPrctlGet u code a)))

@@ -1,0 +1,433 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Operations on integers that write one register, in the processor's two-address form.
+
+ghost { from Rattle.ids.types use Class };
+ghost { from Rattle.machine.types use Width };
+ghost { from Rattle.mid.specs.Shape use operand_regs };
+ghost { from Rattle.mid.types use BinOp, Inst as MidInst };
+ghost {
+  from Rattle.select_base.specs.Views use Emitted, Fine, OperandOk, ReadOk, RegOk, SameFrame, out
+};
+ghost { from Rattle.selected.specs.Lemmas.Registers use mov_code };
+ghost { from Rattle.selected.specs.Lemmas.Values use bin_of };
+ghost { from Rattle.wide_low.types use Inst as LowInst };
+ghost { from Rattle.x64.types use Op-Type as Op, Rm };
+ghost {
+  from Rattle.x64_select.specs.At use Did, LineSelected, Ready as Ready_, choice_now, frame_of
+};
+ghost { from Rattle.x64_select.specs.Steps use Commuting, RmBelow, Writing, width_of };
+ghost {
+  from Rattle.x64_select.specs.Views use ForLines, IsWord, Noted, bin_of_alu, bin_of_shift, same_reg
+};
+ghost { from Rattle.x64_select_theory.specs.Lemmas.At use vreg };
+ghost { from Rattle.x64_select_theory.specs.Lemmas.Operands use set_code };
+ghost { from Rattle.x64_select_theory.specs.Lemmas.Rules.Ints use zext_op };
+ghost { from Rattle.x64_select_theory.specs.Lemmas.Sources use rm_names };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use crate::cx::Cx;
+use crate::ints::{bits, carry, carryless, lea, one_bit, wide};
+use crate::vectors::{float, signs, words};
+use crate::{cx, made, operand};
+use ids::Class;
+use machine::{Reg, Size, Width};
+use mid::{BinOp, Operand, UnOp};
+use mid_func::operand::imm;
+use refusal::Refusal;
+use select_base::cx::class;
+use support::word;
+use x64::{AluOp, BitOp, BitsOp, Narrow, Op, RCX, Rm, ShiftOp, ThreeOp, UnaryOp};
+
+pub fn bin(cx: &mut Cx, op: BinOp, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { LineSelected cx.old cx.new (MidInst.Bin op s to lhs rhs) }
+{
+    match op {
+        BinOp::Add => {
+            if !carry::absorb(cx, op, s, to, lhs, rhs) && !carry::absorb(cx, op, s, to, rhs, lhs) {
+                add(cx, s, to, lhs, rhs);
+            }
+        }
+        BinOp::Sub => {
+            if !carry::absorb(cx, op, s, to, lhs, rhs) {
+                sub(cx, s, to, lhs, rhs);
+            }
+        }
+        BinOp::Mul => mul(cx, s, to, lhs, rhs),
+        BinOp::MulHigh => bits::mul_high(cx, s, to, lhs, rhs),
+        BinOp::MulHighSigned => wide::mul_high_signed(cx, s, to, lhs, rhs),
+        BinOp::And => and(cx, s, to, lhs, rhs),
+        BinOp::Or => {
+            if !one_bit::absorb(cx, BitOp::Set, s, to, lhs, rhs)
+                && !signs::absorb(cx, s, to, lhs, rhs)
+                && !signs::absorb(cx, s, to, rhs, lhs)
+            {
+                commuting(cx, AluOp::Or, s, to, lhs, rhs);
+            }
+        }
+        BinOp::Xor => {
+            if !one_bit::absorb(cx, BitOp::Flip, s, to, lhs, rhs) {
+                commuting(cx, AluOp::Xor, s, to, lhs, rhs);
+            }
+        }
+        BinOp::Shl => shl(cx, s, to, lhs, rhs),
+        BinOp::Shr => shift(cx, ShiftOp::Shr, s, to, lhs, rhs),
+        BinOp::Sar => shift(cx, ShiftOp::Sar, s, to, lhs, rhs),
+        BinOp::Rol => shift(cx, ShiftOp::Rol, s, to, lhs, rhs),
+        BinOp::Deposit => bits::three(cx, ThreeOp::Pdep, s, to, rhs, lhs),
+        BinOp::Extract => bits::three(cx, ThreeOp::Pext, s, to, rhs, lhs),
+        BinOp::ClmulLow => carryless::product(cx, false, s, to, lhs, rhs),
+        BinOp::ClmulHigh => carryless::product(cx, true, s, to, lhs, rhs),
+    }
+}
+
+/// Returns the register in which to compute `lhs op src`, holding `lhs`. It is the one for `to`,
+/// unless writing that first would clobber `src`.
+fn accumulator(cx: &mut Cx, to: mid::Reg, lhs: Operand, src: Rm) -> Reg
+    requires {
+        Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × (Fine cx.old → RmBelow cx.old src)
+    }
+    ensures {
+        Ready_ cx.new
+        × SameFrame cx.old cx.new
+        × (Fine cx.new
+            → Fine cx.old
+              × Emitted cx.old cx.new (set_code (choice_now cx.old) result lhs)
+              × Noted cx.new (operand_regs lhs)
+              × IsWord cx.old lhs
+              × ((frame_of cx.old).class to.id ≡ Class.Int)
+              × ((result ≡ vreg to) ⊎ ((out cx.old).nregs ≤ result.n))
+              × (T (not (rm_names src result.n)) ⊎ T (same_reg lhs to)))
+    }
+{
+    let mut acc = cx.def_gpr(to);
+    if cx::rm_names(src, acc) && !cx::is_reg(lhs, to) {
+        acc = cx.fresh();
+    }
+    cx::materialize(cx, acc, lhs);
+    acc
+}
+
+pub fn finish(cx: &mut Cx, to: mid::Reg, acc: Reg)
+    requires { Ready_ cx.old × RegOk cx.old to }
+    ensures {
+        Did cx.old cx.new (mov_code (vreg to) acc)
+        × (Fine cx.new → (frame_of cx.old).class to.id ≡ Class.Int)
+    }
+{
+    let dst = cx.def_gpr(to);
+    cx.move_gpr(dst, acc);
+}
+
+fn alu(cx: &mut Cx, op: AluOp, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires {
+        Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs × Writing op
+    }
+    ensures { ForLines cx.old cx.new to (bin_of (bin_of_alu op) s lhs rhs) }
+{
+    let w = word::width_of(s);
+    if let Operand::Imm { .. } = rhs {
+        let dst = cx.def_gpr(to);
+        cx::materialize(cx, dst, lhs);
+        return operand::apply(cx, op, w, cx::rm(dst), rhs);
+    }
+    let src = operand::rm_operand(cx, w, rhs);
+    let dst = accumulator(cx, to, lhs, src);
+    cx.op(Op::Alu { op, w, dst, src });
+    finish(cx, to, dst);
+}
+
+/// Whether a commutative operation is cheaper with its operands swapped: the first is overwritten,
+/// and the second may be an immediate or memory.
+fn swaps(cx: &mut Cx, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand) -> bool
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { Did cx.old cx.new [] }
+{
+    match lhs {
+        Operand::Imm { bits } => cx::fits_imm32(s, bits) || !cx::outlives(cx, to, rhs),
+        Operand::Reg { reg: a } => match rhs {
+            Operand::Imm { bits } => !cx::fits_imm32(s, bits) && cx::outlives(cx, to, lhs),
+            Operand::Reg { reg: b } => {
+                let at = cx.at;
+                let may = a.id != to.id && cx.s.dies(cx.block, b);
+                may && (b.id == to.id
+                    || !cx.s.dies(cx.block, a)
+                    || operand::folds(cx, word::width_of(s), lhs, at))
+            }
+        },
+    }
+}
+
+fn commuting(cx: &mut Cx, op: AluOp, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires {
+        Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs × Commuting op
+    }
+    ensures { ForLines cx.old cx.new to (bin_of (bin_of_alu op) s lhs rhs) }
+{
+    if swaps(cx, s, to, lhs, rhs) {
+        alu(cx, op, s, to, rhs, lhs)
+    } else {
+        alu(cx, op, s, to, lhs, rhs)
+    }
+}
+
+fn add(cx: &mut Cx, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { ForLines cx.old cx.new to (bin_of BinOp.Add s lhs rhs) }
+{
+    if !lea::add(cx, s, to, lhs, rhs) {
+        commuting(cx, AluOp::Add, s, to, lhs, rhs);
+    }
+}
+
+fn sub(cx: &mut Cx, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { ForLines cx.old cx.new to (bin_of BinOp.Sub s lhs rhs) }
+{
+    match rhs {
+        Operand::Imm { bits } => add(cx, s, to, lhs, imm(word::neg(bits))),
+        Operand::Reg { .. } => match lhs {
+            Operand::Imm { bits: 0 } => unary(cx, UnaryOp::Neg, s, to, rhs),
+            _ => difference(cx, s, to, lhs, rhs),
+        },
+    }
+}
+
+fn difference(cx: &mut Cx, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { ForLines cx.old cx.new to (bin_of BinOp.Sub s lhs rhs) }
+{
+    if !bits::less_part(cx, s, to, lhs, rhs) {
+        alu(cx, AluOp::Sub, s, to, lhs, rhs);
+    }
+}
+
+/// A mask of 32 bits clears the upper half, as an operation of that size does.
+fn and(cx: &mut Cx, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { LineSelected cx.old cx.new (MidInst.Bin BinOp.And s to lhs rhs) }
+{
+    match rhs {
+        Operand::Imm {
+            bits: 0..=0xffff_ffff,
+        } => alu(cx, AluOp::And, Size::S32, to, lhs, rhs),
+        _ => {
+            if !bits::and(cx, s, to, lhs, rhs) {
+                commuting(cx, AluOp::And, s, to, lhs, rhs);
+            }
+        }
+    }
+}
+
+fn mul(cx: &mut Cx, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { ForLines cx.old cx.new to (bin_of BinOp.Mul s lhs rhs) }
+{
+    if swaps(cx, s, to, lhs, rhs) {
+        mul_by(cx, s, to, rhs, lhs)
+    } else {
+        mul_by(cx, s, to, lhs, rhs)
+    }
+}
+
+fn mul_by(cx: &mut Cx, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { ForLines cx.old cx.new to (bin_of BinOp.Mul s lhs rhs) }
+{
+    let w = word::width_of(s);
+    if let Operand::Imm { bits } = rhs {
+        if cx::fits_imm32(s, bits) {
+            let dst = cx.def_gpr(to);
+            let src = operand::rm_operand(cx, w, lhs);
+            let imm = word::low_i32(bits);
+            return cx.op(Op::ImulImm { s, dst, src, imm });
+        }
+    }
+    let src = operand::rm_operand(cx, w, rhs);
+    let dst = accumulator(cx, to, lhs, src);
+    cx.op(Op::Imul { s, dst, src });
+    finish(cx, to, dst);
+}
+
+fn shl(cx: &mut Cx, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { LineSelected cx.old cx.new (MidInst.Bin BinOp.Shl s to lhs rhs) }
+{
+    if !lea::shl(cx, s, to, lhs, rhs) {
+        shift(cx, ShiftOp::Shl, s, to, lhs, rhs);
+    }
+}
+
+fn shift(cx: &mut Cx, op: ShiftOp, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures { LineSelected cx.old cx.new (MidInst.Bin (bin_of_shift op) s to lhs rhs) }
+{
+    if shift_apart(cx, op, s, to, lhs, rhs) {
+        return;
+    }
+    let acc = cx.def_gpr(to);
+    let dst = cx::rm(acc);
+    match rhs {
+        Operand::Imm { bits } => {
+            cx::materialize(cx, acc, lhs);
+            let count = (bits % word::bits(word::width_of(s)) as u64) as u8;
+            cx.op(Op::Shift { op, s, dst, count });
+        }
+        Operand::Reg { .. } => {
+            cx::materialize(cx, RCX, rhs);
+            cx::materialize(cx, acc, lhs);
+            cx.op(Op::ShiftCl { op, s, dst });
+        }
+    }
+}
+
+/// The forms of BMI2, where there is one. Returns whether it selected the line.
+fn shift_apart(cx: &mut Cx, op: ShiftOp, s: Size, to: mid::Reg, lhs: Operand, rhs: Operand) -> bool
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old lhs × OperandOk cx.old rhs }
+    ensures {
+        (T (not result) → Did cx.old cx.new [])
+        × (T result → LineSelected cx.old cx.new (MidInst.Bin (bin_of_shift op) s to lhs rhs))
+    }
+{
+    if let Operand::Imm { bits } = rhs {
+        if op == ShiftOp::Rol {
+            let left = (bits % word::bits(word::width_of(s)) as u64) as u8;
+            bits::rotate(cx, s, to, lhs, left);
+        }
+        return op == ShiftOp::Rol;
+    }
+    match op {
+        ShiftOp::Rol => return false,
+        ShiftOp::Shl => bits::three(cx, ThreeOp::Shlx, s, to, lhs, rhs),
+        ShiftOp::Shr => bits::three(cx, ThreeOp::Shrx, s, to, lhs, rhs),
+        ShiftOp::Sar => bits::three(cx, ThreeOp::Sarx, s, to, lhs, rhs),
+    }
+    true
+}
+
+pub fn un(cx: &mut Cx, op: UnOp, s: Size, to: mid::Reg, reg: mid::Reg)
+    requires { Ready_ cx.old × RegOk cx.old to × ReadOk cx.old reg }
+    ensures { LineSelected cx.old cx.new (MidInst.Un op s to reg) }
+{
+    let from = Operand::Reg { reg };
+    match op {
+        UnOp::Not => unary(cx, UnaryOp::Not, s, to, from),
+        UnOp::LeadingZeros => bits::of(cx, BitsOp::Lzcnt, s, to, from),
+        UnOp::TrailingZeros => bits::of(cx, BitsOp::Tzcnt, s, to, from),
+        UnOp::SwapBytes => unary(cx, UnaryOp::Swap, s, to, from),
+        UnOp::CountOnes => bits::of(cx, BitsOp::Popcnt, s, to, from),
+        UnOp::Prefetch => zext(cx, word::width_of(s), to, reg),
+        UnOp::Reciprocal => cx.refuse(Refusal::Internal),
+    }
+}
+
+fn unary(cx: &mut Cx, op: UnaryOp, s: Size, to: mid::Reg, from: Operand)
+    requires { Ready_ cx.old × RegOk cx.old to × OperandOk cx.old from }
+    ensures {
+        Did cx.old cx.new (
+          set_code (choice_now cx.old) (vreg to) from
+          ++ (LowInst.Op (Op.Unary op (width_of s) (Rm.Reg (vreg to))) ∷ []))
+        × (Fine cx.new
+            → ((frame_of cx.old).class to.id ≡ Class.Int)
+              × Noted cx.new (operand_regs from)
+              × IsWord cx.old from)
+    }
+{
+    let acc = cx.def_gpr(to);
+    cx::materialize(cx, acc, from);
+    let w = word::width_of(s);
+    let dst = cx::rm(acc);
+    cx.op(Op::Unary { op, w, dst });
+}
+
+pub fn zext(cx: &mut Cx, from: Width, to: mid::Reg, reg: mid::Reg)
+    requires { Ready_ cx.old × RegOk cx.old to × ReadOk cx.old reg }
+    ensures { LineSelected cx.old cx.new (MidInst.Zext from to reg) }
+{
+    if is_whole_float(cx, from, to) {
+        return words::move_whole(cx, to, reg);
+    }
+    if let Width::W32 = from {
+        if let Some(float) = made::by_move(cx, reg) {
+            return float::bits(cx, to, reg, float);
+        }
+    }
+    zext_general(cx, from, to, reg);
+}
+
+fn is_whole_float(cx: &Cx, from: Width, to: mid::Reg) -> bool
+    requires { Ready_ cx.now × RegOk cx.now to }
+    ensures { T result → from ≡ Width.W64 }
+{
+    matches!(from, Width::W64) && matches!(class(cx.f, to), Class::Float)
+}
+
+fn zext_general(cx: &mut Cx, from: Width, to: mid::Reg, reg: mid::Reg)
+    requires { Ready_ cx.old × RegOk cx.old to × ReadOk cx.old reg }
+    ensures { LineSelected cx.old cx.new (MidInst.Zext from to reg) }
+{
+    let dst = cx.def_gpr(to);
+    let src = operand::rm_operand(cx, from, Operand::Reg { reg });
+    zext_from(cx, from, dst, src);
+}
+
+/// The low `w` bits of a register or of memory.
+pub fn zext_from(cx: &mut Cx, w: Width, dst: Reg, src: Rm)
+    requires { Ready_ cx.old }
+    ensures { Did cx.old cx.new (LowInst.Op (zext_op w dst src) ∷ []) }
+{
+    let op = match w {
+        Width::W8 => Op::Movzx {
+            from: Narrow::N8,
+            dst,
+            src,
+        },
+        Width::W16 => Op::Movzx {
+            from: Narrow::N16,
+            dst,
+            src,
+        },
+        Width::W32 => Op::Mov {
+            s: Size::S32,
+            dst,
+            src,
+        },
+        Width::W64 => Op::Mov {
+            s: Size::S64,
+            dst,
+            src,
+        },
+    };
+    cx.op(op);
+}
+
+pub fn sext(cx: &mut Cx, w: Width, size: Size, to: mid::Reg, reg: mid::Reg)
+    requires { Ready_ cx.old × RegOk cx.old to × ReadOk cx.old reg }
+    ensures { LineSelected cx.old cx.new (MidInst.Sext w size to reg) }
+{
+    let dst = cx.def_gpr(to);
+    let src = operand::rm_operand(cx, w, Operand::Reg { reg });
+    let op = match w {
+        Width::W8 => Op::Movsx {
+            from: Narrow::N8,
+            to: size,
+            dst,
+            src,
+        },
+        Width::W16 => Op::Movsx {
+            from: Narrow::N16,
+            to: size,
+            dst,
+            src,
+        },
+        Width::W32 => match size {
+            Size::S32 => Op::Mov { s: size, dst, src },
+            Size::S64 => Op::Movsxd { dst, src },
+        },
+        Width::W64 => return cx.refuse(Refusal::Internal),
+    };
+    cx.op(op);
+}

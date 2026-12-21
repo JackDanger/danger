@@ -1,0 +1,539 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The dialect's operators, which panic where a plain one has a goal.
+//!
+//! Each is a scope of a few statements. Its tests don't branch the proof, and what they show answers the plain
+//! operator's goal.
+//!
+//! The tests repeat the operands. So they see each as its decoded model, which is small however it was computed.
+
+mod results;
+
+use super::{Input, Operator};
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::handles::steps::Step;
+use crate::handles::{Body, Operand, Point, Rvalue, Statement, Variable, Variables};
+use crate::ownership::values::{Typed, Value};
+use crate::scalars::fixed_width;
+use crate::terms::expr::Expr;
+use body::BinaryOp;
+use results::Outcome;
+use types::{IntTy, Scalar};
+
+/// The left operand and the right one.
+type Inputs<'a> = (Input<'a>, Input<'a>);
+
+/// An integer operator.
+#[derive(Clone, Copy)]
+struct Checked<'a> {
+    op: BinaryOp,
+    /// `-a` is written as `0 - a`.
+    negates: bool,
+    int: IntTy,
+    in_goals: Inputs<'a>,
+    in_tests: Inputs<'a>,
+    /// The terms of `in_tests`.
+    left: Expr<'a>,
+    right: Expr<'a>,
+}
+
+/// What is known between an operator's statements.
+#[derive(Clone, Copy)]
+struct Progress<'a> {
+    /// That the operator's cause lets the function panic. There is none if it always may.
+    allowed: Option<Expr<'a>>,
+    /// Of the operands, where a lemma needs them.
+    left_range: Expr<'a>,
+    right_range: Expr<'a>,
+    /// That these tests were false. Only a signed division has a second.
+    first: Option<Expr<'a>>,
+    second: Option<Expr<'a>>,
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn checked_operator(
+        &mut self,
+        temporaries: Variables<'a>,
+        body: Body<'a>,
+        step: &Step<'a>,
+    ) -> Result<(), Unsupported> {
+        let points = &body.own_points();
+        let Some((last, earlier)) = points.split_last() else {
+            return self.unsupported("this checked operator");
+        };
+        match &self.function.statement(*last) {
+            Statement::Assign(variable, Rvalue::Binary(op, left, right)) => {
+                let operands = [*left, *right];
+                let it = self.begin_tests(*op, operands)?;
+                let progress = self.pass_tests(it, operands, earlier, step)?;
+                let outcome = self.operate_after_tests(it, progress, operands, *variable)?;
+                self.end_tests(it, operands);
+                self.tell_outcome(it, outcome, *variable, self.name_of(step)?);
+            }
+            Statement::Assign(variable, _) => {
+                let &[left, right, ..] = self.passed_in(points).as_slice() else {
+                    return self.unsupported("this checked operator");
+                };
+                let operands = [left, right];
+                let it = self.begin_tests(self.wrapping_op(), operands)?;
+                let progress = self.pass_tests(it, operands, points, step)?;
+                let outcome = self.unwrapped(it, progress, *variable);
+                self.end_tests(it, operands);
+                self.tell_outcome(it, outcome, *variable, self.name_of(step)?);
+            }
+            // A float's has no test.
+            _ => {
+                for point in points {
+                    self.part_of_operator(*point, step)?;
+                }
+            }
+        }
+
+        for variable in &self.function.variables(temporaries) {
+            self.discard(*variable);
+        }
+        Ok(())
+    }
+
+    /// An operator that wraps starts by passing its operands to intrinsics.
+    fn passed_in(&self, points: &[Point<'a>]) -> Vec<Operand<'a>> {
+        let mut all = Vec::new();
+        for point in points {
+            if let Statement::Call(_, _, operands) = self.function.statement(*point) {
+                all.append(&mut self.function.operands(operands));
+            }
+        }
+        all
+    }
+
+    fn operator_name(&self) -> &'a str {
+        self.function.name(self.function.site(self.walk.point))
+    }
+
+    fn wrapping_op(&self) -> BinaryOp {
+        match self.operator_name() {
+            "add" => BinaryOp::Add,
+            "mul" => BinaryOp::Mul,
+            _ => BinaryOp::Sub,
+        }
+    }
+
+    // Operands
+
+    fn begin_tests(
+        &mut self,
+        op: BinaryOp,
+        operands: [Operand<'a>; 2],
+    ) -> Result<Checked<'a>, Unsupported> {
+        let Scalar::Int(int) = self.scalar_of(operands[0])? else {
+            return self.unsupported("this checked operator");
+        };
+
+        let in_goals = (self.peek(operands[0])?, self.peek(operands[1])?);
+        self.see_decoded(operands[0]);
+        self.see_decoded(operands[1]);
+        let in_tests = (self.peek(operands[0])?, self.peek(operands[1])?);
+        Ok(Checked {
+            op,
+            negates: self.operator_name() == "neg",
+            int,
+            in_goals,
+            in_tests,
+            left: in_tests.0.value.term,
+            right: in_tests.1.value.term,
+        })
+    }
+
+    fn end_tests(&mut self, it: Checked<'a>, operands: [Operand<'a>; 2]) {
+        self.see_as(operands[0], it.in_goals.0.value);
+        self.see_as(operands[1], it.in_goals.1.value);
+    }
+
+    /// Reads it without moving it.
+    fn peek(&mut self, operand: Operand<'a>) -> Result<Input<'a>, Unsupported> {
+        match operand {
+            Operand::Move(variable) => self.input(Operand::Copy(variable)),
+            _ => self.input(operand),
+        }
+    }
+
+    fn see_decoded(&mut self, operand: Operand<'a>) {
+        if let Operand::Copy(variable) | Operand::Move(variable) = operand {
+            let bound = &self.binding(variable);
+            let decoded = self.decode(&bound.ty, bound.value.model);
+            self.see_as(operand, Typed::fixed(decoded));
+        }
+    }
+
+    fn see_as(&mut self, operand: Operand<'a>, typed: Typed<'a>) {
+        if let Operand::Copy(variable) | Operand::Move(variable) = operand
+            && self.state.binding(variable).is_some()
+        {
+            let mut bound = self.binding(variable);
+            let model = bound.value.model;
+            bound.value = Value { model, typed };
+            self.rebind(&bound);
+        }
+    }
+
+    // Statements
+
+    fn pass_tests(
+        &mut self,
+        it: Checked<'a>,
+        operands: [Operand<'a>; 2],
+        points: &[Point<'a>],
+        step: &Step<'a>,
+    ) -> Result<Progress<'a>, Unsupported> {
+        let x = self.exprs;
+        let mut progress = Progress {
+            allowed: None,
+            left_range: x.unit(),
+            right_range: x.unit(),
+            first: None,
+            second: None,
+        };
+        let (needs_left, needs_right) = match it.op {
+            BinaryOp::Add => (it.int.is_signed(), true),
+            BinaryOp::Sub if it.negates => (false, true),
+            BinaryOp::Sub | BinaryOp::Div | BinaryOp::Rem => {
+                (it.int.is_signed(), it.int.is_signed())
+            }
+            _ => (false, false),
+        };
+        if needs_left {
+            progress.left_range = self.range_of(operands[0], it.int, it.left);
+        }
+        if needs_right {
+            progress.right_range = self.range_of(operands[1], it.int, it.right);
+        }
+
+        for point in points {
+            if let Statement::Branch(test, failure, _) = &self.function.statement(*point) {
+                progress = self.pass_test(it, progress, *test, *failure, self.name_of(step)?)?;
+            } else {
+                self.part_of_operator(*point, step)?;
+            }
+        }
+        Ok(progress)
+    }
+
+    fn part_of_operator(&mut self, point: Point<'a>, step: &Step<'a>) -> Result<(), Unsupported> {
+        if let Statement::Call(variable, callee, operands) = self.function.statement(point)
+            && let Some(intrinsic) = self.pure_intrinsic(callee, operands)
+        {
+            return self.intrinsic(intrinsic, variable, step);
+        }
+        match self.function.statement(point) {
+            Statement::Assign(variable, computed) => self.assign_part(variable, computed, step),
+            _ => self.unsupported("this checked operator"),
+        }
+    }
+
+    fn assign_part(
+        &mut self,
+        variable: Variable<'a>,
+        computed: Rvalue<'a>,
+        step: &Step<'a>,
+    ) -> Result<(), Unsupported> {
+        let ty = self.variable_type(variable, &[]);
+        let value = match &computed {
+            Rvalue::Read(place) => {
+                // A field is extracted into an empty local, and that of `a *= b` is full.
+                self.discard(variable);
+                self.read(variable, &ty, *place)?
+            }
+            Rvalue::Operand(operand) => self.copy_or_move(variable, &ty, *operand)?,
+            _ => self.operator(computed, &ty, variable, step)?,
+        };
+        Ok(self.define(variable, &ty, value))
+    }
+
+    fn pass_test(
+        &mut self,
+        it: Checked<'a>,
+        mut progress: Progress<'a>,
+        test: Operand<'a>,
+        failure: Body<'a>,
+        name: &str,
+    ) -> Result<Progress<'a>, Unsupported> {
+        if !self.bans_more() && progress.first.is_none() && !self.may_always_panic() {
+            progress.allowed = Some(self.ask_may_panic(name, self.cause_of_panic(it, it.in_goals), None));
+        }
+
+        let (x, (argument, value)) = (self.exprs, self.argument(test)?);
+        let failing = self.failing_call(failure)?;
+        let entered = self.enter_failure(&failing);
+        if self.bans_more() {
+            let effects = self.clause(failing.called.function, "allows", &failing.called.arguments, &failing.values);
+            let asked = if progress.first.is_none() { String::from(name) } else { format!("{name}-second") };
+            progress.allowed = Some(self.ask_may_panic(&asked, self.cause_of_panic(it, it.in_goals), Some(effects)));
+        }
+
+        let fails = self.as_answer(value.typed, true, x.the("fails"));
+        let call = failing.step;
+        let allowed = self.show_may_panic(it, progress, fails);
+        let proof = self.never_returns(failing, entered, name, allowed);
+        self.step("fail_if", &[argument, call]);
+        self.show(x.function(&["fails"], proof));
+
+        let passes = self.assume("passes");
+        let passed = Some(self.as_answer(value.typed, false, passes));
+        if progress.first.is_none() {
+            progress.first = passed;
+        } else {
+            progress.second = passed;
+        }
+        Ok(progress)
+    }
+
+    fn as_answer(&self, test: Typed<'a>, answer: bool, proof: Expr<'a>) -> Expr<'a> {
+        let x = self.exprs;
+        self.equation(x.library("Boolean"), test, Typed::fixed(x.truth(answer)))
+            .forward(x, proof)
+    }
+
+    fn operate_after_tests(
+        &mut self,
+        it: Checked<'a>,
+        progress: Progress<'a>,
+        operands: [Operand<'a>; 2],
+        variable: Variable<'a>,
+    ) -> Result<Outcome<'a>, Unsupported> {
+        let (x, ty) = (self.exprs, &self.variable_type(variable, &[]));
+        let (first, second) = (self.input(operands[0])?, self.input(operands[1])?);
+        let applied = self.applied(first, Operator::Binary(it.op, second), Scalar::Int(it.int));
+        self.setting_step(
+            "operate",
+            variable,
+            ty,
+            &[applied.operator, applied.arguments],
+        );
+        let condition = applied.partial.field(x, "Defined");
+        let is_defined = condition.backward(x, self.show_defined(it, progress));
+        self.show(is_defined);
+
+        let (model, is) = (self.assume("result"), self.assume("is"));
+        Ok(Outcome {
+            model,
+            is,
+            passed: progress.first.and(Some(is_defined)),
+        })
+    }
+
+    // Panics
+
+    /// Under a limit, the failure may do only what its callee allows, `effects`.
+    fn ask_may_panic(&mut self, name: &str, cause: Typed<'a>, effects: Option<Typed<'a>>) -> Expr<'a> {
+        self.note_this_poll();
+        let own = match effects {
+            Some(effects) => {
+                let sides = [effects, self.own_clause("allows", None)];
+                Typed::apply(self.exprs, self.exprs.library("DoesNoMore"), &sides)
+            }
+            None => self.own_clause("panics_only_if", None),
+        };
+        let (x, sides) = (self.exprs, [cause, own]);
+        self.ask(
+            &format!("{name}-allowed"),
+            Typed::apply(x, x.library("Entails"), &sides),
+        )
+    }
+
+    /// That the function may do whatever the failure does.
+    fn show_may_panic(&self, it: Checked<'a>, progress: Progress<'a>, fails: Expr<'a>) -> Expr<'a> {
+        let (x, Some(answer)) = (self.exprs, progress.allowed) else {
+            return self.anything_allowed();
+        };
+        let cause = self.cause_of_panic(it, it.in_tests);
+        let happens = cause.backward(x, self.show_cause(it, progress, fails));
+        let own = x.apply(answer, &[happens]);
+        if self.bans_more() {
+            self.for_each_operation(x.apply(
+                own,
+                &[x.the("operation"), x.the("bannable"), x.the("does")],
+            ))
+        } else {
+            self.by_panics(x.constantly(own))
+        }
+    }
+
+    /// It is the `panics_only_if` of `core`'s method. A word's is stated by the target, as its range is.
+    fn cause_of_panic(&self, it: Checked<'a>, inputs: Inputs<'a>) -> Typed<'a> {
+        let (x, right) = (self.exprs, inputs.1.value);
+        let both = &[inputs.0.value, right];
+        match (it.op, it.int.is_signed()) {
+            (BinaryOp::Shl | BinaryOp::Shr, _) => {
+                let bits = match fixed_width(it.int) {
+                    Some(bits) => Typed::fixed(x.number(bits)),
+                    None => Typed::apply(x, x.library("width"), &[self.int_ty(it.int)]),
+                };
+                Typed::apply(x, x.library("NaturalAtMost"), &[bits, right])
+            }
+            (BinaryOp::Add, false) => self.overflows(it.int, x.library("natural_add"), both),
+            (BinaryOp::Sub, false) => Typed::apply(x, x.library("NaturalLess"), both),
+            (BinaryOp::Mul, false) => self.overflows(it.int, x.library("natural_mul"), both),
+            (_, false) => self.equation(x.library("Natural"), right, Typed::fixed(x.number(0))),
+            (BinaryOp::Add, true) => self.overflows(it.int, x.library("integer_add"), both),
+            (BinaryOp::Sub, true) => self.overflows(it.int, x.library("integer_sub"), both),
+            (BinaryOp::Mul, true) => self.overflows(it.int, x.library("integer_mul"), both),
+            (_, true) => {
+                let zero = Typed::fixed(self.signed_term(it.int, 0));
+                let ways = [
+                    self.equation(x.library("Integer"), right, zero),
+                    self.overflows(it.int, x.library("integer_div"), both),
+                ];
+                Typed::apply(x, x.library("Either"), &ways)
+            }
+        }
+    }
+
+    fn overflows(&self, int: IntTy, function: Expr<'a>, operands: &[Typed<'a>]) -> Typed<'a> {
+        let x = self.exprs;
+        let exact = Typed::apply(x, function, operands);
+        if !int.is_signed() {
+            return Typed::apply(
+                x,
+                x.library("NaturalAtMost"),
+                &[self.unsigned_limit(int), exact],
+            );
+        }
+
+        let fits = match fixed_width(int) {
+            Some(bits) => Typed::apply(x, x.call("FitsBits", &[x.number(bits)]), &[exact]),
+            None => self.in_range(Scalar::Int(int), exact),
+        };
+        Typed::apply(x, x.library("Not"), &[fits])
+    }
+
+    // Lemmas
+
+    /// From a proof that the next test is true.
+    fn show_cause(&self, it: Checked<'a>, progress: Progress<'a>, fails: Expr<'a>) -> Expr<'a> {
+        let (x, plain) = (self.exprs, &[it.left, it.right, fails]);
+        let ranged = &[
+            it.left,
+            it.right,
+            progress.left_range,
+            progress.right_range,
+            fails,
+        ];
+        match (it.op, it.int.is_signed()) {
+            (BinaryOp::Shl | BinaryOp::Shr, _) => self.at_int(
+                x.library("shift_cause"),
+                it.int,
+                &[it.right, fails],
+            ),
+            (BinaryOp::Add, false) => self.at_int(x.library("sum_cause"), it.int, plain),
+            (BinaryOp::Sub, false) => self.show_order(it, true, fails),
+            (BinaryOp::Mul, false) => self.at_int(x.library("product_cause"), it.int, plain),
+            (_, false) => self.show_zero_divisor(it, fails),
+            (BinaryOp::Add, true) => self.at_int(x.library("signed_sum_cause"), it.int, plain),
+            (BinaryOp::Sub, true) => self.at_int(
+                x.library("signed_difference_cause"),
+                it.int,
+                plain,
+            ),
+            (BinaryOp::Mul, true) => self.at_int(x.library("signed_product_cause"), it.int, plain),
+            _ if progress.first.is_none() => x.call("inl", &[self.show_zero_divisor(it, fails)]),
+            _ => x.call(
+                "inr",
+                &[self.at_int(x.library("quotient_cause"), it.int, ranged)],
+            ),
+        }
+    }
+
+    /// The plain operator's goal. A division or a shift by a literal may have had no test.
+    fn show_defined(&self, it: Checked<'a>, progress: Progress<'a>) -> Expr<'a> {
+        let (x, left, right) = (self.exprs, progress.left_range, progress.right_range);
+        let passed = progress.first.unwrap_or(x.refl());
+        match (it.op, progress.first, progress.second) {
+            (BinaryOp::Add, ..) => self.at_int(
+                x.library("checked_adds"),
+                it.int,
+                &[it.left, it.right, right, passed],
+            ),
+            (BinaryOp::Sub, ..) => self.show_order(it, false, passed),
+            (BinaryOp::Shl | BinaryOp::Shr, None, _) => self.at_int(
+                x.library("literal_shifts"),
+                it.int,
+                &[it.right, passed],
+            ),
+            (BinaryOp::Shl | BinaryOp::Shr, Some(_), _) => self.at_int(
+                x.library("checked_shifts"),
+                it.int,
+                &[it.right, passed],
+            ),
+            _ if !it.int.is_signed() => x.call("divisor_is_positive", &[it.right, passed]),
+            (_, _, None) => self.at_int(
+                x.library("literal_divides"),
+                it.int,
+                &[it.left, it.right, left, passed],
+            ),
+            (_, _, Some(second)) => {
+                let parts = [it.left, it.right, left, right, passed, second];
+                self.at_int(x.library("checked_divides"), it.int, &parts)
+            }
+        }
+    }
+
+    /// From the answer to `left < right`.
+    fn show_order(&self, it: Checked<'a>, answer: bool, proof: Expr<'a>) -> Expr<'a> {
+        let (x, sort) = (self.exprs, self.sort(Scalar::Int(it.int)).term);
+        x.call(
+            "compared",
+            &[
+                x.library("op_lt"),
+                sort,
+                x.truth(answer),
+                it.left,
+                it.right,
+                proof,
+            ],
+        )
+    }
+
+    fn show_zero_divisor(&self, it: Checked<'a>, fails: Expr<'a>) -> Expr<'a> {
+        let (x, scalar) = (self.exprs, Scalar::Int(it.int));
+        let (sort, zero) = (self.sort(scalar).term, self.literal_term(scalar, 0).term);
+        x.call(
+            "compared",
+            &[
+                x.library("op_eq"),
+                sort,
+                x.truth(true),
+                it.right,
+                zero,
+                fails,
+            ],
+        )
+    }
+
+    fn at_int(&self, lemma: Expr<'a>, int: IntTy, rest: &[Expr<'a>]) -> Expr<'a> {
+        let (x, ty) = (self.exprs, self.scalar_ty(Scalar::Int(int)));
+        x.apply(x.apply(lemma, &[self.any_target(), ty]), rest)
+    }
+
+    /// Goals have no target unless the function uses a word.
+    fn any_target(&self) -> Expr<'a> {
+        match self.state.machine {
+            Some(it) => it.term,
+            None => self.exprs.field(self.exprs.the("declarations"), "target"),
+        }
+    }
+
+    fn range_of(&mut self, operand: Operand<'a>, int: IntTy, term: Expr<'a>) -> Expr<'a> {
+        match operand {
+            Operand::Copy(it) | Operand::Move(it) => {
+                let bound = &self.binding(it);
+                let fact = self.recall_only_fact(it, &bound.ty);
+                self.in_range(Scalar::Int(int), bound.value.typed)
+                    .forward(self.exprs, fact)
+            }
+            Operand::Constant(_, bits) => self.literal_range(int, bits, term),
+        }
+    }
+}

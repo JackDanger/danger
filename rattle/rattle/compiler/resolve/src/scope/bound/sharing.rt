@@ -1,0 +1,656 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bounds that reach one associated type by two routes.
+//!
+//! An associated type is taken from a witness, and each bound has its own witness of a supertrait.
+//! So `I: Front + Back` is read as `I: Front + Back<Item = I::Item>`, which says that they agree.
+//! The witnesses of such a type's bounds are fixed too, so a caller can't pass two that differ.
+//! No binding can say that of a generic one at every argument, so there the whole witness is fixed.
+
+mod fixed;
+mod order;
+
+ghost { from Rattle.resolve.specs.Scopes use Declares, IsReady, items_of };
+ghost {
+  from Rattle.resolve.specs.Terms use AreFacts, HasFact, HasSubject, HasTrait, IsBound, IsFact
+};
+ghost { from Rattle.types.specs.Ranges use Grows, HasAll, HasBoth };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::Error;
+use crate::definitions::supertraits::{Parts, Supertraits, Visit};
+use crate::scope::witness::{fixed_parts, fixed_witness};
+use crate::scope::{Elision, Fact, Scope, Subject};
+use crate::terms::{Arguments, TraitBound, add_bound_lifetimes, trait_arguments};
+use base::{ItemId, SmallVec};
+use syntax::{Segment, SegmentArguments};
+use traits::Repeats;
+use types::proved::Inference;
+use types::{Head, Lifetime, Ty};
+use walk::Preorder;
+
+impl<'a> Scope<'a> {
+    /// Fixes each associated type that a bound leaves open to what an earlier bound makes it.
+    pub(crate) fn share_associated_types(
+        &mut self,
+        types: &mut Inference,
+        bound: TraitBound,
+    ) -> Result<TraitBound, Error>
+        requires ready { IsReady self.old types.old }
+        requires bound { IsBound (items_of self.old) types.old.table bound }
+        ensures keeps { Declares self.old self.new types.old types.new }
+        ensures has { IfOk result (IsBound (items_of self.old) types.new.table) }
+    {
+        if !self.may_share(types, bound) {
+            return Ok(bound);
+        }
+
+        match self.with_shared_bindings(types, bound) {
+            // Traits that bound each other's associated types can't each wait for the other.
+            Err(Error::Unavailable)
+                if self.open_trait.is_some()
+                    && self.definitions.is_last_resort()
+                    && types.head(types.child(bound.ty, 0)) != Head::Parameter(0) => Ok(bound),
+            outcome => outcome,
+        }
+    }
+
+    /// The same for a bound such as `for<'a> T::Iter<'a>: ExactSizeIterator`.
+    pub(crate) fn share_under_binder(
+        &mut self,
+        types: &mut Inference,
+        bound: TraitBound,
+    ) -> Result<TraitBound, Error>
+        requires ready { IsReady self.old types.old }
+        requires bound { IsBound (items_of self.old) types.old.table bound }
+        ensures keeps { Declares self.old self.new types.old types.new }
+        ensures has { IfOk result (IsBound (items_of self.old) types.new.table) }
+    {
+        let is_plain = matches!(types.head(bound.ty), Head::Bound { binds: 0, .. });
+        if !binds_family_argument(types, bound.ty)
+            && (is_plain || !self.may_fix_witness(types, bound))
+        {
+            return Ok(bound);
+        }
+
+        // This is the bound as it would be inside a separate `for<..>`.
+        let (head, mut arguments) = Arguments::with_head(types, bound.ty);
+        let plain = arguments.make_bound(self.items(), types, bound.trait_id, true);
+
+        let shared = self.share_associated_types(types, plain)?;
+        let added = Arguments::of(types, shared.ty).after(0, arguments.terms.len());
+        arguments.extend(added.terms.as_slice());
+        Ok(bound.like(arguments.make(types, head)))
+    }
+
+    /// Whether an earlier bound shows this one, which would only be a second route to its families.
+    pub(crate) fn is_repeated_family(&self, types: &mut Inference, bound: TraitBound) -> bool
+        requires ready { IsReady self.now types.old }
+        requires bound { IsBound (items_of self.now) types.old.table bound }
+        ensures { Grows types.old.table types.new.table }
+    {
+        let has_bindings = trait_arguments(types, bound.ty).len() < types.children(bound.ty).len();
+        if self.is_in_table || has_bindings || !self.has_family(bound.trait_id) {
+            return false;
+        }
+        // With no such bound, a search of the impls couldn't change the answer, but might give up.
+        let earlier = self.facts_where(types, false);
+        if self.follows_from(types, earlier.as_slice(), bound) != Ok(true) {
+            return false;
+        }
+
+        match self.find_fact(types, bound) {
+            Ok(found) => !matches!(types.head(found.witness), Head::Impl(_))
+                && has_same_arguments(types, found.bound, bound.ty),
+            Err(_) => false,
+        }
+    }
+
+    fn with_shared_bindings(
+        &mut self,
+        types: &mut Inference,
+        bound: TraitBound,
+    ) -> Result<TraitBound, Error>
+        requires ready { IsReady self.old types.old }
+        requires bound { IsBound (items_of self.old) types.old.table bound }
+        ensures keeps { Declares self.old self.new types.old types.new }
+        ensures has { IfOk result (IsBound (items_of self.old) types.new.table) }
+    {
+        let known = self.sharing_facts(types);
+        let subject = types.child(bound.ty, 0);
+        let earlier = self.facts_about(types, known.as_slice(), subject)?;
+        if earlier.is_empty() && !self.may_fix_witness(types, bound) {
+            return Ok(bound);
+        }
+
+        self.missing_witness = None;
+
+        // The bound has no witness yet, and none of its bindings mentions this one.
+        let witness = types.leaf(Head::Never);
+        let bindings = self.shared_bindings(types, earlier.as_slice(), Fact::new(bound, witness))?;
+        if let Some(error) = self.missing_witness {
+            return Err(error);
+        }
+
+        let (head, mut arguments) = Arguments::with_head(types, bound.ty);
+        arguments.extend(bindings.as_slice());
+        Ok(bound.like(arguments.make(types, head)))
+    }
+
+    /// Fixes each of a bound's witnesses that has a generic associated type to the one in scope. That
+    /// covers supertraits, and the `Q: Query` of `trait Borrow<Q: Query>`.
+    pub(crate) fn share_witnesses(
+        &self,
+        types: &mut Inference,
+        bound: TraitBound,
+    ) -> Result<TraitBound, Error>
+        requires ready { IsReady self.now types.old }
+        requires bound { IsBound (items_of self.now) types.old.table bound }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures has { IfOk result (IsBound (items_of self.now) types.new.table) }
+    {
+        // Waiting for a trait could close a cycle, so this does only if it may have something to share.
+        let trait_id = bound.trait_id;
+        let is_ready = self.open_trait.is_none()
+            && self.definitions.finished_trait(trait_id).is_ok();
+        let may_share_family = if is_ready {
+            self.has_witness_with_family(trait_id)
+        } else {
+            self.may_name_family(types)
+        };
+        if !may_share_family && !self.shares_condition(trait_id)? {
+            return Ok(bound);
+        }
+
+        let witness = types.leaf(Head::Never);
+        let bindings = self.witness_bindings(types, Fact::new(bound, witness))?;
+        let (head, mut arguments) = Arguments::with_head(types, bound.ty);
+        arguments.extend(bindings.as_slice());
+        Ok(bound.like(arguments.make(types, head)))
+    }
+
+    /// The `F: Farm` of `trait Basket<F: Farm>` has to be the one in scope, or `F::Fruit` would be two
+    /// types. Traits that bound each other can't each wait for the other.
+    fn shares_condition(&self, trait_id: ItemId) -> Result<bool, Error>
+        requires { HasTrait (items_of self.now) trait_id }
+    {
+        // Each trait has `Self` and its own witness.
+        let has_parameters = self.items().present(trait_id).generics().parameters().len() > 2;
+        if !has_parameters || matches!(&self.open_trait, Some(open) if open.id == trait_id) {
+            return Ok(false);
+        }
+        match self.definitions.check_finished(trait_id) {
+            Ok(()) => self.has_condition_with_type(trait_id),
+            Err(_) if self.definitions.is_last_resort() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn has_condition_with_type(&self, trait_id: ItemId) -> Result<bool, Error>
+        requires { HasTrait (items_of self.now) trait_id }
+    {
+        let mut walk = Supertraits::new(self.definitions, trait_id);
+        while let Some(implied) = walk.next() {
+            let count = self.items().present_trait(implied).parts().len();
+            for index in 0..base::checked::to_u32(count) {
+                if self.is_condition_with_type(implied, index)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_condition_with_type(&self, trait_id: ItemId, index: u32) -> Result<bool, Error>
+        requires { HasTrait (items_of self.now) trait_id }
+    {
+        let items = self.items();
+        if let Some((id, _)) = items.part_bound(items.present(trait_id), index as usize)
+            && traits::is_condition(items, trait_id, index).ok_or(Error::Internal)?
+        {
+            return Ok(self.definitions.has_associated_type(id) != Ok(false));
+        }
+        Ok(false)
+    }
+
+    fn has_witness_with_family(&self, trait_id: ItemId) -> bool
+        requires { HasTrait (items_of self.now) trait_id }
+    {
+        let mut walk = Supertraits::new(self.definitions, trait_id);
+        while let Some(implied) = walk.next() {
+            let item = self.items().present(implied);
+            if implied != trait_id && self.items().present_trait(implied).has_family() {
+                return true;
+            }
+            for index in 0..self.definitions.part_count(implied) {
+                if self.definitions.supertrait(implied, index).is_none()
+                    && let Some((id, _)) = self.items().part_bound(item, index as usize)
+                    && self.has_family(id)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn witness_bindings(&self, types: &mut Inference, fact: Fact) -> Result<Vec<Ty>, Error>
+        requires ready { IsReady self.now types.old }
+        requires fact { IsFact (items_of self.now) types.old.table fact }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures has { IfOk result (λ it. HasAll types.new.table it) }
+    {
+        let (mut bindings, mut repeats) = (Vec::new(), Repeats::new());
+        let mut walk = Parts::new((fact, 0), 1..self.part_count(fact.trait_id)?);
+        while let Some((whole, index)) = self.next_to_bind(types, &mut walk, &mut bindings) {
+            let Some(part) = self.own_part(types, whole, index) else {
+                continue;
+            };
+
+            let is_supertrait = self.definitions.supertrait(whole.trait_id, index).is_some();
+            match self.shared_witness(types, part.shown(), is_supertrait)? {
+                Some(witness) => bindings.push(types.make(Head::Binding(index), &[], &[witness])),
+                None if is_supertrait && !repeats.is_closed(self.items(), part.trait_id) =>
+                    walk.enter(
+                        index,
+                        (part, bindings.len()),
+                        1..self.part_count(part.trait_id)?,
+                    ),
+                None => {}
+            }
+        }
+        Ok(bindings)
+    }
+
+    /// The next part of a walk in which each fact has the index where its bindings start. Once a
+    /// supertrait has no part left, each of its bindings goes inside a binding for it.
+    fn next_to_bind(
+        &self,
+        types: &mut Inference,
+        walk: &mut Parts<(Fact, usize)>,
+        bindings: &mut Vec<Ty>,
+    ) -> Option<(Fact, u32)>
+        requires bindings { HasAll types.old.table bindings.old }
+        requires walk { All (λ it. IsFact (items_of self.now) types.old.table it.0) walk.old }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures bindings { HasAll types.new.table bindings.new }
+        ensures walk { All (λ it. IsFact (items_of self.now) types.new.table it.0) walk.new }
+        ensures has { IfSome result (λ it. IsFact (items_of self.now) types.new.table it.0) }
+    {
+        loop {
+            match walk.next()? {
+                Visit::Part((fact, _), index) => return Some((fact, index)),
+                Visit::End((_, first), index) => nest(types, bindings, first, index),
+            }
+        }
+    }
+
+    /// A witness among a fact's parts, unless the fact fixes it.
+    fn own_part(&self, types: &mut Inference, fact: Fact, index: u32) -> Option<Fact>
+        requires ready { IsReady self.now types.old }
+        requires fact { IsFact (items_of self.now) types.old.table fact }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures has { IfSome result (IsFact (items_of self.now) types.new.table) }
+    {
+        match fixed_witness(types, fact.bound, index) {
+            Some(_) => None,
+            None => self.part_fact(types, fact, index),
+        }
+    }
+
+    /// A header has to state the bounds of its traits' parameters.
+    fn shared_witness(
+        &self,
+        types: &mut Inference,
+        bound: TraitBound,
+        is_supertrait: bool,
+    ) -> Result<Option<Ty>, Error>
+        requires ready { IsReady self.now types.old }
+        requires bound { IsBound (items_of self.now) types.old.table bound }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures has { IfOk result (HasAny types.new.table) }
+    {
+        let has_bindings = trait_arguments(types, bound.ty).len() < types.children(bound.ty).len();
+        if has_bindings {
+            return Ok(None);
+        }
+        if depends_on_bound(types, bound.ty) {
+            return Ok(self.impl_under_binder(types, bound, is_supertrait));
+        }
+        if !self.has_family(bound.trait_id)
+            && (is_supertrait || self.definitions.has_associated_type(bound.trait_id) == Ok(false))
+        {
+            return Ok(None);
+        }
+
+        let is_generic = matches!(
+            types.head(types.child(bound.ty, 0)),
+            Head::Parameter(_) | Head::Part(_)
+        );
+        match self.find_fact(types, bound) {
+            Ok(found)
+                if matches!(types.head(found.witness), Head::Impl(_))
+                    || has_same_arguments(types, found.bound, bound.ty) => Ok(Some(found.witness)),
+            Err(error) if is_generic && !is_supertrait => Err(error),
+            // The impl may not be resolved yet.
+            Err(error) if !self.has_family(bound.trait_id) && !self.definitions.is_last_resort() =>
+                Err(error),
+            _ => Ok(None),
+        }
+    }
+
+    /// The impl for the `&'q str: Query` of `for<'q> Key<&'q str>`, which gives its generic associated types.
+    fn impl_under_binder(
+        &self,
+        types: &mut Inference,
+        bound: TraitBound,
+        is_supertrait: bool,
+    ) -> Option<Ty>
+        requires ready { IsReady self.now types.old }
+        requires bound { IsBound (items_of self.now) types.old.table bound }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures has { HasAny types.new.table result }
+    {
+        if !is_supertrait
+            && self.has_family(bound.trait_id)
+            && !types.contains(bound.ty, Head::Never)
+            && let Ok(found) = self.find_fact(types, bound)
+            && matches!(types.head(found.witness), Head::Impl(_))
+        {
+            return Some(found.witness);
+        }
+        None
+    }
+
+    fn sharing_facts(&self, types: &Inference) -> SmallVec<Fact>
+        requires { IsReady self.now types.now }
+        ensures { AreFacts (items_of self.now) types.now.table result }
+    {
+        let mut known = SmallVec::new();
+        for fact in self.facts() {
+            if self.may_share(types, fact.shown()) {
+                known.push(*fact);
+            }
+        }
+        known
+    }
+
+    fn may_share(&self, types: &Inference, bound: TraitBound) -> bool
+        requires ready { IsReady self.now types.now }
+        requires bound { IsBound (items_of self.now) types.now.table bound }
+    {
+        let trait_id = bound.trait_id;
+        if !matches!(types.head(bound.ty), Head::Bound { binds: 0, .. }) {
+            return false;
+        }
+        match &self.open_trait {
+            Some(open) if open.id == trait_id => false,
+            _ => !matches!(self.definitions.has_associated_type(trait_id), Ok(false)),
+        }
+    }
+
+    fn shared_bindings(
+        &mut self,
+        types: &mut Inference,
+        earlier: &[Fact],
+        fact: Fact,
+    ) -> Result<Vec<Ty>, Error>
+        requires ready { IsReady self.old types.old }
+        requires earlier { AreFacts (items_of self.old) types.old.table earlier.now }
+        requires fact { IsFact (items_of self.old) types.old.table fact }
+        ensures keeps { Declares self.old self.new types.old types.new }
+        ensures has { IfOk result (λ it. HasAll types.new.table it) }
+    {
+        let (mut bindings, mut repeats) = (Vec::new(), Repeats::new());
+        let mut walk = Parts::new((fact, 0), 1..self.part_count(fact.trait_id)?);
+        while let Some((whole, index)) = self.next_to_bind(types, &mut walk, &mut bindings) {
+            match self.part_fact(types, whole, index) {
+                Some(part) if self.may_share_in(types, &mut repeats, whole, index, part) => {
+                    let count = self.part_count(part.trait_id)?;
+                    walk.enter(index, (part, bindings.len()), 1..count);
+                }
+                Some(_) => self.push_shared_witness(types, earlier, whole, index, &mut bindings),
+                None => self.push_shared(types, earlier, whole, index, &mut bindings),
+            }
+        }
+        Ok(bindings)
+    }
+
+    /// Whether this part is a supertrait that may have open types.
+    fn may_share_in(
+        &self,
+        types: &Inference,
+        repeats: &mut Repeats,
+        whole: Fact,
+        index: u32,
+        part: Fact,
+    ) -> bool
+        requires whole { IsFact (items_of self.now) types.now.table whole }
+        requires part { IsFact (items_of self.now) types.now.table part }
+    {
+        fixed_witness(types, whole.bound, index).is_none()
+            && !self.takes_lifetimes(whole.trait_id, index)
+            && !repeats.is_closed(self.items(), part.trait_id)
+            && self.definitions.supertrait(whole.trait_id, index).is_some()
+    }
+
+    /// A type may hold the witness for the `L` of `type S: L`, so that is shared along with `S`.
+    fn push_shared_witness(
+        &mut self,
+        types: &mut Inference,
+        earlier: &[Fact],
+        whole: Fact,
+        index: u32,
+        bindings: &mut Vec<Ty>,
+    )
+        requires ready { IsReady self.old types.old }
+        requires earlier { AreFacts (items_of self.old) types.old.table earlier.now }
+        requires fact { IsFact (items_of self.old) types.old.table whole }
+        requires has { HasAll types.old.table bindings.old }
+        ensures keeps { Declares self.old self.new types.old types.new }
+        ensures has { HasAll types.new.table bindings.new }
+    {
+        if let Some(witness) = self.witness_of_fixed(types, whole, index) {
+            bindings.push(types.make(Head::Binding(index), &[], &[witness]));
+        } else if let Some(position) = earlier_route(types, earlier, whole.bound, index)
+            && let Some(witness) = self.earlier_witness(types, earlier[position], whole, index)
+        {
+            bindings.push(types.make(Head::Binding(index), &[], &[witness]));
+        }
+    }
+
+    /// A bound that fixes one of its own types may give that witness another subject.
+    fn earlier_witness(
+        &self,
+        types: &mut Inference,
+        earlier: Fact,
+        whole: Fact,
+        index: u32,
+    ) -> Option<Ty>
+        requires ready { IsReady self.now types.old }
+        requires earlier { IsFact (items_of self.now) types.old.table earlier }
+        requires whole { IsFact (items_of self.now) types.old.table whole }
+        ensures keeps { Grows types.old.table types.new.table }
+        ensures has { HasAny types.new.table result }
+    {
+        if trait_arguments(types, whole.bound).len() < types.children(whole.bound).len()
+            || self.takes_lifetimes(whole.trait_id, index)
+            || self.has_family(whole.trait_id)
+            || self.definitions.supertrait(whole.trait_id, index).is_some()
+        {
+            return None;
+        }
+        let part = self.part_fact(types, earlier, index)?;
+        if self.definitions.has_associated_type(part.trait_id) == Ok(false) {
+            return None;
+        }
+        Some(part.witness)
+    }
+
+    fn push_shared(
+        &mut self,
+        types: &mut Inference,
+        earlier: &[Fact],
+        whole: Fact,
+        index: u32,
+        bindings: &mut Vec<Ty>,
+    )
+        requires ready { IsReady self.old types.old }
+        requires earlier { AreFacts (items_of self.old) types.old.table earlier.now }
+        requires fact { IsFact (items_of self.old) types.old.table whole }
+        requires has { HasAll types.old.table bindings.old }
+        ensures keeps { Declares self.old self.new types.old types.new }
+        ensures has { HasAll types.new.table bindings.new }
+    {
+        if self.is_type_part(whole.trait_id, index)
+            && fixed_parts(types, whole.bound, index).is_empty()
+            && let Some(position) = earlier_route(types, earlier, whole.bound, index)
+        {
+            let value = self.project(types, earlier[position], index);
+            bindings.push(types.make(Head::Binding(index), &[], &[value]));
+        }
+    }
+
+    pub(crate) fn subject_so_far(
+        &mut self,
+        types: &mut Inference,
+        subject: Subject<'a>,
+    ) -> Option<Ty>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures keeps { Declares self.old self.new types.old types.new }
+        ensures has { HasAny types.new.table result }
+    {
+        self.recover(Elision::Forbidden);
+        match subject {
+            Subject::Known(ty) => Some(ty),
+            Subject::Written(_, ty) => self.ty(types, ty).ok(),
+        }
+    }
+}
+
+/// Puts the bindings from `first` on under this part.
+fn nest(types: &mut Inference, bindings: &mut [Ty], first: usize, index: u32)
+    requires { HasAll types.old.table bindings.old }
+    ensures keeps { Grows types.old.table types.new.table }
+    ensures has { HasAll types.new.table bindings.new }
+{
+    for position in first..bindings.len() {
+        let inner = bindings[position];
+        bindings[position] = types.make(Head::Binding(index), &[], &[inner]);
+    }
+}
+
+/// Whether a part of a bound mentions that bound's own witness, or a lifetime of its `for<..>`.
+fn depends_on_bound(types: &Inference, ty: Ty) -> bool
+    requires { Has types.now.table ty }
+{
+    let mut walk = Preorder::new(ty);
+    while let Some(part) = walk.next() {
+        for &lifetime in types.lifetimes(part) {
+            if matches!(lifetime, Lifetime::HigherRanked { .. }) {
+                return true;
+            }
+        }
+        if matches!(types.head(part), Head::Part(_) | Head::Apply(_)) {
+            for &child in types.children(part) {
+                if types.head(child) == Head::Never {
+                    return true;
+                }
+            }
+        }
+        walk.enter(types.children(part));
+    }
+    false
+}
+
+fn binds_family_argument(types: &Inference, bound: Ty) -> bool
+    requires { Has types.now.table bound }
+{
+    let (mut anywhere, mut outside) = (SmallVec::new(), SmallVec::new());
+    if !matches!(types.head(bound), Head::Bound { binds: 0, .. }) {
+        for &argument in trait_arguments(types, bound) {
+            add_bound_lifetimes(types, argument, 0, true, &mut anywhere);
+            add_bound_lifetimes(types, argument, 0, false, &mut outside);
+        }
+    }
+    outside.len() < anywhere.len()
+}
+
+pub(crate) fn has_binding(segment: Segment<'_>) -> bool {
+    if let SegmentArguments::Angle(written) = segment.arguments() {
+        for index in 0..written.len() {
+            if written.element(index).as_binding().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The first fact of the same bound that fixes this part, or else the first at all.
+fn earlier_route(types: &Inference, earlier: &[Fact], bound: Ty, index: u32) -> Option<usize>
+    requires earlier { All (HasFact types.now.table) earlier.now }
+    requires has { Has types.now.table bound }
+    ensures { IfSome result (λ it. it < length earlier.now) }
+{
+    let mut first = None;
+    for position in 0..earlier.len() {
+        let fact = earlier[position];
+        if is_identical_bound(types, fact.bound, bound) {
+            if !fixed_parts(types, fact.bound, index).is_empty() {
+                return Some(position);
+            }
+            first = first.or(Some(position));
+        }
+    }
+    first
+}
+
+/// Lifetimes count here, since `Lend<'a>` and `Lend<'b>` have different associated types.
+fn is_identical_bound(types: &Inference, a: Ty, b: Ty) -> bool
+    requires { HasBoth types.now.table a b }
+{
+    matches!(types.head(a), Head::Bound { binds: 0, .. })
+        && types.head(a) == types.head(b)
+        && has_same_arguments(types, a, b)
+}
+
+fn has_same_arguments(types: &Inference, a: Ty, b: Ty) -> bool
+    requires { HasBoth types.now.table a b }
+{
+    types.lifetimes(a) == types.lifetimes(b)
+        && types.levels(a) == types.levels(b)
+        && are_identical(types, trait_arguments(types, a), trait_arguments(types, b))
+}
+
+/// Lifetimes and levels included.
+pub(crate) fn are_identical(types: &Inference, left: &[Ty], right: &[Ty]) -> bool
+    requires left { HasAll types.now.table left.now }
+    requires right { HasAll types.now.table right.now }
+{
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut walk = Preorder::empty();
+    walk.enter_pairs(left, right);
+    while let Some((a, b)) = walk.next() {
+        if a == b {
+            continue;
+        }
+        let (first, second) = (types.children(a), types.children(b));
+        if types.head(a) != types.head(b)
+            || types.lifetimes(a) != types.lifetimes(b)
+            || types.levels(a) != types.levels(b)
+            || first.len() != second.len()
+        {
+            return false;
+        }
+        walk.enter_pairs(first, second);
+    }
+    true
+}

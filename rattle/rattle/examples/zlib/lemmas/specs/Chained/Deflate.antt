@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.format.specs.Bits use bits
+from Rattle.format.specs.Deflate use copy_back, fixed_distances, fixed_lengths, length_code
+from Rattle.format.specs.Parser use and_then, ◌==◌
+from Rattle.format.specs.Tables use distance_base, distance_extra, length_base, length_extra
+from Rattle.lemmas.specs.Chained.Bits use bytes_of, pick, with_bits, with_number
+from Rattle.lemmas.specs.Chained.Huffman use codeless, lone, whole, with_code, words
+from native.Bool use leb, ltb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- ---- a block's data (3.2.3, 3.2.5)
+
+-- what decoding a block gives: the output so far, and the bits after the block
+abbrev pub Decoded : Type 0
+Decoded = Option (List ℕ × List ℕ)
+
+-- A distance, given its symbol: 0 to 29; then its extra bits. It may not reach back past the start of the output.
+unfoldable pub distance_of : ℕ → List ℕ → List ℕ → (ℕ → List ℕ → Decoded) → Decoded
+unfolding pick with_number distance_extra distance_base
+distance_of k r out K =
+    pick (leb k 29)
+      (with_number (distance_extra k) r
+        λ e r'. pick (leb (distance_base k + e) (length out)) (K (distance_base k + e) r') none)
+      none
+
+-- under the literal/length code whose words are ws and the distance code whose words are ds
+mod _ (ws ds : List (List ℕ)) where
+  unfoldable pub with_distance : List ℕ → List ℕ → (ℕ → List ℕ → Decoded) → Decoded
+  unfolding with_code distance_of
+  with_distance bs out K = with_code ds bs λ k r. distance_of k r out K
+
+  -- A match, given its length's symbol, 0 to 28 (the values 257 to 285): the length's extra bits, and a distance
+  unfoldable pub match_of : (List ℕ → List ℕ → Decoded) → ℕ → List ℕ → List ℕ → Decoded
+  unfolding length_extra with_distance copy_back length_base
+  match_of go k r out =
+      pick (leb k 28)
+        (with_number (length_extra k) r
+          λ e r'. with_distance r' out λ d r''. go r'' (copy_back (length_base k + e) d out))
+        none
+
+  -- What a literal/length value stands for; `go` decodes what follows.
+  -- Below 256 it is a literal byte; 256 ends the block; from 257 it is a length's symbol.
+  unfoldable pub value_of : (List ℕ → List ℕ → Decoded) → ℕ → List ℕ → List ℕ → Decoded
+  unfolding match_of
+  value_of go v r out =
+      pick (ltb v 256) (go r (out ++ [ v ]))
+        (pick (v == 256) (some (out, r)) (match_of go (v - 257) r out))
+
+  unfoldable pub decode_one : (List ℕ → List ℕ → Decoded) → List ℕ → List ℕ → Decoded
+  unfolding value_of
+  decode_one go bs out = with_code ws bs λ v r. value_of go v r out
+
+  unfoldable pub coded_block : ℕ → List ℕ → List ℕ → Decoded
+  unfolding decode_one
+  coded_block zero bs out = none
+  coded_block (suc f) bs out = decode_one (λ r o. coded_block f r o) bs out
+
+-- ---- the fixed codes (3.2.6)
+
+unfoldable pub fixed_block : ℕ → List ℕ → List ℕ → Decoded
+unfolding coded_block words fixed_lengths fixed_distances
+fixed_block f bs out = coded_block (words fixed_lengths) (words fixed_distances) f bs out
+
+-- ---- a stored block (3.2.4): the rest of the current byte is skipped; then LEN, and NLEN, its one's complement; then LEN bytes.
+-- The stream is whole bytes, so what is left of the current byte is the count of bits left, modulo 8.
+unfoldable pub stored_block : List ℕ → List ℕ → Decoded
+unfolding with_number pick bytes_of
+stored_block bs out = with_number 16 (drop (length bs % 8) bs) λ len r. with_number 16 r λ nlen r'.
+    pick (len + nlen == 2 ^ 16 - 1)
+      (with_bits {X = List ℕ × List ℕ} (len * 8) r' λ xs r''. some (out ++ bytes_of len xs, r''))
+      none
+
+-- ---- a dynamic block's header (3.2.7)
+
+-- n numbers of three bits
+unfoldable pub with_triples {ℓ} :
+    {X : Type ℓ} → ℕ → List ℕ → (List ℕ → List ℕ → Option X) → Option X
+unfolding with_number
+with_triples zero bs K = K [] bs
+with_triples (suc n) bs K = with_number 3 bs λ t r. with_triples n r λ ts r'. K (t ∷ ts) r'
+
+-- A symbol of the code length alphabet stands for a run of equal lengths:
+--   0 to 15    the length itself, once
+--   16         the previous length, 3 to 6 times: two extra bits
+--   17         the length 0, 3 to 10 times: three extra bits
+--   18         the length 0, 11 to 138 times: seven extra bits
+unfoldable pub run_extra : ℕ → ℕ
+unfolding pick
+run_extra s = pick (ltb s 16) 0 (pick (s == 16) 2 (pick (s == 17) 3 7))
+
+unfoldable pub run_least : ℕ → ℕ
+unfolding pick
+run_least s = pick (ltb s 16) 1 (pick (s == 16) 3 (pick (s == 17) 3 11))
+
+-- acc is the lengths so far
+unfoldable pub run_value : ℕ → List ℕ → ℕ
+unfolding pick
+run_value s acc = pick (ltb s 16) s (pick (s == 16) (get_or acc (length acc - 1) zero) 0)
+
+unfoldable pub with_run {ℓ} :
+    {X : Type ℓ} → ℕ → List ℕ → List ℕ → (List ℕ → List ℕ → Option X) → Option X
+unfolding with_number run_extra run_least run_value
+with_run s acc bs K = with_number (run_extra s) bs λ e r.
+    pick (s == 16 && length acc == zero) none
+      (K (acc ++ replicate (run_least s + e) (run_value s acc)) r)
+
+-- Lengths are read with the code length code, whose words are cs, until there are `total`. Each turn adds one at least.
+unfoldable pub lengths_from : ℕ → List (List ℕ) → ℕ → List ℕ → List ℕ → Option (List ℕ × List ℕ)
+unfolding with_code with_run
+lengths_from zero cs total acc bs = none
+lengths_from (suc f) cs total acc bs =
+    pick (ltb (length acc) total)
+      (with_code cs bs λ s r.
+        with_run s acc r
+          λ acc' r'. pick (leb (length acc') total) (lengths_from f cs total acc' r') none)
+      (some (acc, bs))
+
+unfoldable pub read_lengths : List (List ℕ) → ℕ → List ℕ → Option (List ℕ × List ℕ)
+unfolding lengths_from
+read_lengths cs total bs = lengths_from (suc total) cs total [] bs
+
+-- which codes will do
+unfoldable pub literals_do : List ℕ → Bool
+unfolding whole lone
+literals_do ls = (whole ls || lone ls) && ltb zero (get_or ls 256 zero)
+
+unfoldable pub distances_do : List ℕ → Bool
+unfolding whole lone codeless
+distances_do ls = whole ls || lone ls || codeless ls
+
+-- the two codes' lengths from the one sequence
+unfoldable pub split : ℕ → Option (List ℕ × List ℕ) → Option (List ℕ × List ℕ × List ℕ)
+unfolding literals_do distances_do
+split n none = none
+split n (some p) =
+    pick (literals_do (take n p.0) && distances_do (drop n p.0))
+      (some (take n p.0, drop n p.0, p.1)) none
+
+-- HLIT, HDIST, HCLEN; the code length code; the lengths.
+-- It gives the literal/length code's lengths, the distance code's lengths, and the bits after the header.
+unfoldable pub header : List ℕ → Option (List ℕ × List ℕ × List ℕ)
+unfolding with_triples length_code split read_lengths words
+header bs = with_number 5 bs λ hlit r₁. with_number 5 r₁ λ hdist r₂. with_number 4 r₂ λ hclen r₃.
+    pick (leb (hlit + 257) 286 && leb (hdist + 1) 30)
+      (with_triples (hclen + 4) r₃ λ ts r₄.
+        pick (whole (length_code ts))
+          (split (hlit + 257) (read_lengths (words (length_code ts)) (hlit + 257 + (hdist + 1)) r₄))
+          none)
+      none
+
+-- the block's data under the header's two codes
+unfoldable pub under_header : Option (List ℕ × List ℕ × List ℕ) → List ℕ → Decoded
+unfolding coded_block words
+under_header none out = none
+under_header (some h) out = coded_block (words h.0) (words h.1) (suc (length h.2)) h.2 out
+
+unfoldable pub dynamic : List ℕ → List ℕ → Decoded
+unfolding under_header header
+dynamic bs out = under_header (header bs) out
+
+-- ---- the stream (3.2.3): blocks, each headed by BFINAL and the two bits of BTYPE, the lower first, up to the one whose BFINAL is set
+
+-- BTYPE: 00 stored, 01 the fixed codes, 10 dynamic codes, 11 an error
+unfoldable pub block : ℕ → List ℕ → List ℕ → Decoded
+unfolding stored_block fixed_block dynamic
+block zero r out = stored_block r out
+block (suc zero) r out = fixed_block (suc (length r)) r out
+block (suc (suc zero)) r out = dynamic r out
+block (suc (suc (suc k))) r out = none
+
+unfoldable pub blocks : ℕ → List ℕ → List ℕ → Decoded
+unfolding and_then block
+blocks zero bs out = none
+blocks (suc f) bs out = with_number 1 bs λ final r. with_number 2 r λ kind r'.
+    and_then (block kind r' out) λ o r''. pick (final == 1) (some (o, r'')) (blocks f r'' o)
+
+-- The stream at the start of `input`: its output, and the whole bytes that follow it.
+unfoldable pub inflate : List ℕ → Option (List ℕ × List ℕ)
+unfolding blocks
+inflate input =
+    and_then (blocks (suc (length (bits input))) (bits input) [])
+      λ out r. some (out, drop (length input - length r / 8) input)

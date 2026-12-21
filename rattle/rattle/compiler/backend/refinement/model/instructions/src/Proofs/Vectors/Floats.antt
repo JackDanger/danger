@@ -1,0 +1,431 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Float instructions. Each rule leaves only a fact about the model's arithmetic, under the default
+-- controls, which the library `floats` proves.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from RattleLemmas.Processor use Core, set_gpr, set_whole
+from RattleX86Execution.Environment use CanFault, Environment, Post, Wp
+from RattleX86Execution.Proofs.Representation use Represents-with_raised, Represents_is_user
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure, Wp-regs, Wp-setGpr
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Floats.Formats use default_controls
+from RattleX86Instructions.Operands use IsRegister
+from RattleX86Instructions.Proofs.Registers use Represents-with_gpr
+from RattleX86Instructions.Proofs.Vectors.FloatFlags use
+    IsUserState-default_controls, Wp-ReadsValue, Wp-computeFrom, Wp-computeLanes,
+    Wp-raiseSimdExceptions
+from RattleX86Instructions.Proofs.Vectors.Registers use
+    Wp-readVec, Wp-readVec_low, Wp-readVec_wide, Wp-writeLanes, Wp-writeScalar, Wp-writeVec_128,
+    toNat-register_bits_128
+from RattleX86Instructions.Proofs.Vectors.Shapes use max_bits_at_most
+from RattleX86Instructions.Vectors use
+    Converts, IsVector, ReadsValue, all_bits, as_encoded, float_bits, max_bits, set_lowest,
+    set_results, unmasked_operands
+from RattleX86Words.Proofs.Bits use toNat-splice_low
+from RattleX86Words.Proofs.Lanes use lane_whole, setLanes_all
+from RattleX86Words.Proofs.Sizes use Size-bits_bounds, lanes_fill
+from RattleX86Words.Proofs.Words use toNat-zero, toNat-zext_wider
+from X86.Arith.Convert use Conversion-apply, Conversion-count, Conversion-reporting
+from X86.Arith.FloatArith use LaneFn, Precision-control, Precision-rounding
+from X86.Arith.FloatCompare use Precision-format
+use X86.Arith.Ieee
+from X86.Arith.Ieee use FloatFormat-width, FloatOrder, FloatResult
+from X86.Arith.Lanes use setLanes
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, lane, ofLanes, toNat, zext
+from X86.Base.Size use Size, bits as Size-bits
+from X86.Insn.ReadWrite use GprMem-read
+from X86.Insn.Simd.FloatEnv use
+    Operands-runEachLane, Operands-runLanes, Operands-runLowest, computeFrom
+use X86.Insn.Simd.SimdConvert
+from X86.Insn.Simd.SimdConvert use
+    Conversion-lanes, Conversion-lanesFrom, Unary-convert, convertInteger, convertToGpr
+from X86.Insn.Simd.SimdFloat use compareLowest
+from X86.Insn.Simd.VecMemory use activeAmong, activeLanes
+from X86.Insn.Simd.VecOperand use readScalar, readSource, readVec, writeScalar
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem
+from X86.State.Mxcsr use Mxcsr
+from X86.State.Regs use Gpr, Regs, VReg
+from X86.Syntax.LaneSize use
+    Conversion-source, Conversion-target, IeeePrecision-precision, Precision-lane,
+    SsePrecision-precision
+from X86.Syntax.Operand use
+    Encoding, FloatScalar, FloatSource, GprMem, Length, Rounding, Scalar, ScalarSource, Unary,
+    VecSource
+use X86.Syntax.Simd
+from X86.Syntax.Simd use CompareKind, Conversion, IeeePrecision, Precision, SsePrecision
+from X86.Syntax.VecShape use
+    FloatScalar-source, FloatSource-rounding, FloatSource-source, Length-bits, Operands,
+    Scalar-operands, Scalar-rounding, ScalarSource-rounding, ScalarSource-shape,
+    ScalarSource-source, Shape-lanes, Shape-whole, Unary-operands, Unary-rounding
+from native.Bool use eqb
+from native.Nat use mul-zero
+from std.Bool use false
+from std.List use [], ◌∷◌
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- What single and double precision have in common.
+pub record IsOrdinary (precision : Precision) : Type 0 where
+  pub same_rounding : Precision-rounding Rounding.mxcsr precision ≡ Rounding.mxcsr
+  pub same_controls : (mxcsr : Mxcsr) → Precision-control mxcsr precision ≡ mxcsr
+  pub fills_lane :
+      FloatFormat-width (Precision-format precision) ≡ Size-bits (Precision-lane precision)
+  pub not_half : eqb (FloatFormat-width (Precision-format precision)) 16 ≡ false
+  pub by_lane : (operands : Operands) (f : LaneFn precision)
+      → Operands-runLanes operands Rounding.mxcsr precision f
+        ≡ Operands-runEachLane operands Rounding.mxcsr precision λ _. f
+
+pub is_ordinary : (precision : SsePrecision) → IsOrdinary (SsePrecision-precision precision)
+unfolding Precision-rounding Precision-control Operands-runLanes
+is_ordinary SsePrecision.single = assumption
+is_ordinary SsePrecision.double = assumption
+
+toNat-set_results : {bits width : ℕ} (old : Bits bits) (result : ℕ → FloatResult width)
+    → width ≤ bits
+    → toNat (set_results old [ 0 ] result)
+      ≡ toNat old - toNat old % 2 ^ width + toNat (result 0).value
+unfolding setLanes
+toNat-set_results {width} old result inside =
+    rw (mul-zero width) (toNat-splice_low old (result 0).value inside)
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} where
+  -- How each scalar instruction ends.
+  Wp_lowest_lane :
+      {n a width bits operand result : ℕ} {target upper : VReg} {size : Size}
+      {get : VecSource → Sem (Bits bits)} {source : VecSource}
+      {f : Bits bits → Mxcsr → ℕ → FloatResult width} (encoding : Encoding)
+      → Represents view env core pc regs memory
+      → CanFault env memory
+      → IsVector n target
+      → IsVector a upper
+      → eqb width 16 ≡ false
+      → width ≤ 128
+      → ReadsValue env regs memory (get source) operand
+      → ((mxcsr : Mxcsr) (word : Bits bits)
+          → toNat word ≡ operand
+          → toNat (f word (default_controls mxcsr) 0).value ≡ result)
+      → Wp env
+          (Sem.◌>>=◌ (readVec 128 upper) λ old.
+            Sem.◌>>=◌
+              (computeFrom Rounding.mxcsr [ 0 ] old get source f)
+              (writeScalar (Shape-whole encoding Length.v128 size) target))
+          regs memory
+          λ _. Represents view env (as_encoded encoding core (set_lowest core n a width result)) pc
+  Wp_lowest_lane {f} encoding represents can_fault is_target is_upper not_half is_low reads
+        computes =
+      Wp-bind (Wp-readVec (Wp-bind (
+        Wp-computeFrom represents can_fault not_half reads λ mxcsr word _ is_word flagged.
+          Wp-writeScalar encoding _ flagged is_target _
+            (toNat-set_results _ (f word (default_controls mxcsr)) is_low
+              ∙ rw (toNat-register_bits_128 represents is_upper, computes mxcsr word is_word))
+            λ _ written. written)))
+
+  -- ## Arithmetic
+
+  pub Wp-Operands-runLanes :
+      {n a : ℕ} {target left : VReg} (encoding : Encoding) (length : Length)
+      (precision : SsePrecision) (f : LaneFn (SsePrecision-precision precision)) (right : VecSource)
+      (operand result : ℕ)
+      → Represents view env core pc regs memory
+      → CanFault env memory
+      → IsVector n target
+      → IsVector a left
+      → Length-bits length ≤ max_bits encoding
+      → let bits = Length-bits length in
+        let width = float_bits precision in
+        let operands =
+          unmasked_operands encoding length
+            (Precision-lane (SsePrecision-precision precision))
+            target left right in
+        ReadsValue env regs memory (readSource operands.shape bits right) operand
+        → ((mxcsr : Mxcsr) (old x y : Bits bits)
+            → toNat old ≡ all_bits core n % 2 ^ bits
+            → toNat x ≡ all_bits core a % 2 ^ bits
+            → toNat y ≡ operand
+            → let each = λ (i : ℕ).
+              f (default_controls mxcsr) (lane old width i) (lane x width i) (lane y width i) in
+              toNat (ofLanes bits width λ i. (each i).value) ≡ result)
+        → Wp env
+            (Operands-runLanes operands Rounding.mxcsr (SsePrecision-precision precision) f)
+            regs memory
+            λ _. Represents view env (as_encoded encoding core (set_whole core n result)) pc
+  unfolding Operands-runEachLane activeLanes activeAmong Shape-lanes
+  Wp-Operands-runLanes encoding length precision f _ _ _ represents can_fault is_target is_left
+        at_most reads computes =
+      let ordinary = is_ordinary precision in
+      let size = Precision-lane (SsePrecision-precision precision) in
+      let is_on : Length-bits length ≤ 256 = omega (max_bits_at_most encoding) in
+      let all_lanes =
+        setLanes_all {n = Length-bits length} (float_bits precision)
+          (rw ordinary.fills_lane (lanes_fill length size)) in
+      rw (ordinary.by_lane _ f, ordinary.same_rounding)
+        (Wp-bind (
+          Wp-readVec_wide represents is_target is_on λ old is_old. Wp-bind (
+            Wp-readVec_wide represents is_left is_on λ x is_x. Wp-bind (
+              Wp-pure _ (
+                Wp-bind (
+                  Wp-computeFrom represents can_fault ordinary.not_half reads
+                    λ mxcsr y _ is_y flagged.
+                      Wp-writeLanes flagged is_target encoding length size _
+                        (lanes_fill length size) at_most
+                        (rw (← ordinary.fills_lane, ordinary.same_controls (default_controls mxcsr))
+                          (ap toNat (all_lanes _ x) ∙ computes mxcsr old x y is_old is_x is_y))
+                        λ _ written. written))))))
+
+  pub Wp-Operands-runLowest :
+      {n a b : ℕ} {target left : VReg} (encoding : Encoding) (precision : SsePrecision)
+      (upper : Operands → VReg) (f : LaneFn (SsePrecision-precision precision)) (right : VecSource)
+      (operand result : ℕ)
+      → let width = float_bits precision in
+        let operands =
+          unmasked_operands encoding Length.v128
+            (Precision-lane (SsePrecision-precision precision))
+            target left right in
+        Represents view env core pc regs memory
+        → CanFault env memory
+        → IsVector n target
+        → IsVector a left
+        → IsVector b (upper operands)
+        → ReadsValue env regs memory (readScalar operands.shape right) operand
+        → ((mxcsr : Mxcsr) (old x y : Bits width)
+            → toNat old ≡ core.vec n % 2 ^ width
+            → toNat x ≡ core.vec a % 2 ^ width
+            → toNat y ≡ operand
+            → toNat (f (default_controls mxcsr) old x y).value ≡ result)
+        → Wp env
+            (Operands-runLowest operands Rounding.mxcsr upper (SsePrecision-precision precision) f)
+            regs memory
+            λ _.
+              Represents view env (as_encoded encoding core (set_lowest core n b width result)) pc
+  unfolding Operands-runLowest activeAmong
+  Wp-Operands-runLowest encoding precision _ f _ _ _ represents can_fault is_target is_left is_upper
+        reads computes =
+      let ordinary = is_ordinary precision in
+      let width = float_bits precision in
+      let is_low : width ≤ 128 = omega (ordinary.fills_lane,
+        Size-bits_bounds (Precision-lane (SsePrecision-precision precision))) in
+      rw ordinary.same_rounding (
+        Wp-bind (
+          Wp-readVec_low represents is_target is_low λ old is_old. Wp-bind (
+            Wp-readVec_low represents is_left is_low λ x is_x. Wp-bind (
+              Wp-pure _ (
+                Wp_lowest_lane encoding represents can_fault is_target is_upper ordinary.not_half
+                  is_low reads
+                  λ mxcsr y is_y. rw (ordinary.same_controls (default_controls mxcsr)) (
+                    computes mxcsr old x (zext width y) is_old is_x
+                      (toNat-zext_wider width y (omega ordinary.fills_lane) ∙ is_y)))))))
+
+  pub Wp-compareLowest :
+      {n : ℕ} {left : VReg} {Then : Post FloatOrder} (encoding : Encoding)
+      (precision : SsePrecision) (kind : CompareKind) (right : ScalarSource) (operand : ℕ)
+      → let size = Precision-lane (SsePrecision-precision precision) in
+        let shape = Shape-whole encoding Length.v128 size in
+        ScalarSource-shape size right ≡ shape
+        → ScalarSource-rounding right ≡ Rounding.mxcsr
+        → Represents view env core pc regs memory
+        → IsVector n left
+        → ReadsValue env regs memory (readScalar shape (ScalarSource-source right)) operand
+        → ((mxcsr : Mxcsr) (x y : Bits (float_bits precision)) (after : Regs) (last : Contents)
+            → toNat x ≡ core.vec n % 2 ^ float_bits precision
+            → toNat y ≡ operand
+            → Represents view env core pc after last
+            → let unpack =
+                Ieee.unpack
+                  (Precision-format (SsePrecision-precision precision))
+                  (default_controls mxcsr) in
+              Then (Ieee.compare (unpack x) (unpack y)) after last)
+        → Wp env (compareLowest kind (SsePrecision-precision precision) left right) regs memory Then
+  unfolding compareLowest
+  Wp-compareLowest _ precision _ _ _ has_shape has_rounding represents is_left reads rest =
+      let ordinary = is_ordinary precision in
+      let width = float_bits precision in
+      let is_low : width ≤ 128 = omega (ordinary.fills_lane,
+        Size-bits_bounds (Precision-lane (SsePrecision-precision precision))) in
+      let controls =
+        ordinary.same_controls regs.mxcsr
+        ∙ IsUserState-default_controls (Represents_is_user represents) in
+      rw (has_shape, has_rounding, ordinary.same_rounding)
+        (Wp-bind (Wp-regs (Wp-bind (
+            Wp-readVec_low represents is_left is_low λ x is_x. Wp-bind (
+              Wp-ReadsValue reads λ y is_y.
+                let same = toNat-zext_wider width y (omega ordinary.fills_lane) ∙ is_y in
+                Wp-bind (
+                  Wp-raiseSimdExceptions (Represents_is_user represents) λ flags. Wp-pure _ (
+                    rw controls (
+                      rest regs.mxcsr x (zext width y) _ memory is_x same
+                        (Represents-with_raised represents flags)))))))))
+
+  -- ## Conversions
+
+  pub Wp-Unary-convert :
+      {n : ℕ} {target : VReg} (encoding : Encoding) (length : Length) (conversion : Conversion)
+      (operands : Unary FloatSource) (source : VecSource) (operand result : ℕ)
+      → let from = Size-bits (Conversion-source conversion) in
+        let to = Size-bits (Conversion-target conversion) in
+        let count = Length-bits length / max from to in
+        Unary-operands FloatSource-source (Conversion-target conversion) operands
+          ≡ unmasked_operands encoding length (Conversion-target conversion) target target source
+        → Unary-rounding FloatSource-rounding operands ≡ Rounding.mxcsr
+        → Conversion-reporting Rounding.mxcsr conversion ≡ Rounding.mxcsr
+        → eqb to 16 ≡ false
+        → count * to / to ≡ count
+        → count * to ≤ max_bits encoding
+        → Represents view env core pc regs memory
+        → CanFault env memory
+        → IsVector n target
+        → ReadsValue env regs memory
+            (readSource
+              (Shape-whole encoding length (Conversion-source conversion))
+              (count * from)
+              source)
+            operand
+        → ((mxcsr : Mxcsr) (word : Bits (count * from))
+            → toNat word ≡ operand
+            → let each = λ (i : ℕ).
+              Conversion-apply (default_controls mxcsr) to (lane word from i) conversion in
+              toNat (ofLanes (count * to) to λ i. (each i).value) ≡ result)
+        → Wp env
+            (Unary-convert operands conversion)
+            regs memory
+            λ _. Represents view env (as_encoded encoding core (set_whole core n result)) pc
+  unfolding Unary-convert Conversion-lanesFrom Conversion-count activeAmong
+  Wp-Unary-convert encoding length conversion _ _ _ _ is_unmasked has_rounding reports not_half
+        divides at_most represents can_fault is_target reads computes =
+      let to = Size-bits (Conversion-target conversion) in
+      let bits = Conversion-count conversion (Length-bits length) * to in
+      let fills : to * (bits / to) ≡ bits = rw divides omega in
+      let all_lanes = rw divides at (setLanes_all to fills) in
+      rw (is_unmasked, has_rounding, reports)
+        (Wp-bind (
+          Wp-pure _ (
+            Wp-bind (
+              Wp-computeFrom represents can_fault not_half reads λ mxcsr word _ is_word flagged.
+                Wp-writeLanes flagged is_target encoding length _ _ fills at_most
+                  (ap toNat (all_lanes _ _) ∙ computes mxcsr word is_word) λ _ written. written))))
+
+  -- Between the two precisions.
+  pub Wp_convert_scalar :
+      {n a : ℕ} {target left : VReg} (encoding : Encoding) (from to : IeeePrecision)
+      (operands : Scalar FloatScalar) (source : VecSource) (operand result : ℕ)
+      → let old_size = Precision-lane (IeeePrecision-precision from) in
+        let new_size = Precision-lane (IeeePrecision-precision to) in
+        Scalar-operands FloatScalar-source new_size operands
+          ≡ unmasked_operands encoding Length.v128 new_size target left source
+        → Scalar-rounding operands ≡ Rounding.mxcsr
+        → eqb (Size-bits new_size) 16 ≡ false
+        → Represents view env core pc regs memory
+        → CanFault env memory
+        → IsVector n target
+        → IsVector a left
+        → ReadsValue env regs memory
+            (readScalar (Shape-whole encoding Length.v128 old_size) source)
+            operand
+        → ((mxcsr : Mxcsr) (word : Bits (Size-bits old_size))
+            → toNat word ≡ operand
+            → toNat
+                (Conversion-apply
+                  (default_controls mxcsr)
+                  (Size-bits new_size)
+                  word
+                  (Conversion.float from to)).value
+              ≡ result)
+        → Wp env (SimdConvert.run (Simd.SimdConvert.scalar from to operands)) regs memory λ _.
+          Represents view env
+            (as_encoded encoding core (set_lowest core n a (Size-bits new_size) result))
+            pc
+  unfolding SimdConvert.run Conversion-lanesFrom Conversion-reporting Conversion-source
+      Conversion-target activeAmong
+  Wp_convert_scalar encoding _ to _ _ _ _ is_unmasked has_rounding not_half represents can_fault
+        is_target is_left reads computes =
+      rw (is_unmasked, has_rounding)
+        (Wp-bind (
+          Wp-pure _ (
+            Wp_lowest_lane encoding represents can_fault is_target is_left not_half
+              (omega (Size-bits_bounds (Precision-lane (IeeePrecision-precision to)))) reads
+              λ mxcsr word. rw (lane_whole word) (computes mxcsr word))))
+
+  mod _ (conversion : Conversion) where
+    Wp-Conversion-lanes :
+        {bits operand result : ℕ} {Then : Post (Bits bits)}
+        (word : Bits (Size-bits (Conversion-source conversion))) (old : Bits bits)
+        → let width = Size-bits (Conversion-target conversion) in
+          Conversion-reporting Rounding.mxcsr conversion ≡ Rounding.mxcsr
+          → eqb width 16 ≡ false
+          → 64 ≤ bits
+          → Represents view env core pc regs memory
+          → toNat word ≡ operand
+          → Converts conversion operand result
+          → ((new : Bits bits) (after : Regs)
+              → toNat new ≡ toNat old - toNat old % 2 ^ width + result
+              → Represents view env core pc after memory
+              → Then new after memory)
+          → Wp env (Conversion-lanes conversion Rounding.mxcsr [ 0 ] word old) regs memory Then
+    unfolding Conversion-lanes
+    Wp-Conversion-lanes word old reports not_half has_room represents is_word converts rest =
+        let each = λ (i : ℕ).
+          Conversion-apply (default_controls regs.mxcsr) (Size-bits (Conversion-target conversion))
+            (lane word (Size-bits (Conversion-source conversion)) i) conversion in
+        rw reports (
+          Wp-computeLanes [ 0 ] old _ represents not_half λ after. rest _ after (
+            toNat-set_results old each (omega (Size-bits_bounds (Conversion-target conversion)))
+            ∙ rw (lane_whole word, converts regs.mxcsr word is_word)))
+
+  pub Wp-convertInteger :
+      {n a : ℕ} {target left : VReg} (encoding : Encoding) (conversion : Conversion)
+      (source : GprMem) (operand result : ℕ)
+      → let width = Size-bits (Conversion-target conversion) in
+        Conversion-reporting Rounding.mxcsr conversion ≡ Rounding.mxcsr
+        → eqb width 16 ≡ false
+        → Represents view env core pc regs memory
+        → IsVector n target
+        → IsVector a left
+        → ReadsValue env regs memory (GprMem-read (Conversion-source conversion) source) operand
+        → Converts conversion operand result
+        → Wp env
+            (convertInteger
+              (Conversion-source conversion)
+              conversion encoding Rounding.mxcsr target left source)
+            regs memory
+            λ _.
+              Represents view env (as_encoded encoding core (set_lowest core n a width result)) pc
+  unfolding convertInteger
+  Wp-convertInteger encoding conversion _ _ _ reports not_half represents is_target is_left reads
+        converts =
+      Wp-bind (
+        Wp-ReadsValue reads λ word is_word. Wp-bind (Wp-readVec (Wp-bind (
+            Wp-Conversion-lanes conversion word _ reports not_half omega represents is_word converts
+              λ new _ is_new flagged.
+                Wp-writeVec_128 encoding flagged is_target new
+                  (rw (toNat-register_bits_128 represents is_left) at is_new)
+                  λ _ written. written))))
+
+  pub Wp-convertToGpr :
+      {n : ℕ} {target : Gpr} (encoding : Encoding) (conversion : Conversion) (source : ScalarSource)
+      (operand result : ℕ)
+      → let shape = Shape-whole encoding Length.v128 (Conversion-source conversion) in
+        ScalarSource-shape (Conversion-source conversion) source ≡ shape
+        → ScalarSource-rounding source ≡ Rounding.mxcsr
+        → Conversion-reporting Rounding.mxcsr conversion ≡ Rounding.mxcsr
+        → eqb (Size-bits (Conversion-target conversion)) 16 ≡ false
+        → Represents view env core pc regs memory
+        → IsRegister n target
+        → ReadsValue env regs memory (readScalar shape (ScalarSource-source source)) operand
+        → Converts conversion operand result
+        → Wp env
+            (convertToGpr conversion target source)
+            regs memory
+            λ _. Represents view env (set_gpr core n result) pc
+  unfolding convertToGpr
+  Wp-convertToGpr _ conversion _ _ _ has_shape has_rounding reports not_half represents is_target
+        reads converts =
+      rw (has_shape, has_rounding)
+        (Wp-bind (
+          Wp-ReadsValue reads λ word is_word. Wp-bind (
+            Wp-Conversion-lanes conversion word _ reports not_half omega represents is_word converts
+              λ new _ is_new flagged.
+                Wp-setGpr _ new
+                  (Represents-with_gpr flagged is_target new (omega (toNat-zero 64))))))

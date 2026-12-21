@@ -1,0 +1,613 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A trap ends the process, whatever signals it began with blocked or ignored.
+--
+-- This restates a few lines of the model's `Linux/Signal/Pending.antt`.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from Rattle.linux.specs.Executable use Subscription
+from Rattle.linux.specs.Lemmas.Follows.Follows use Becomes, Stay, Wp
+from Rattle.linux.specs.Lemmas.Follows.Group use
+    Feels, IsGroup, Mood, aims_at, calm, dying, has_signal, has_trap, is_from_trap, is_trap_among,
+    is_trap_for, known_in, listing, may_hold, other_than, stays_default, threatens, trap_handler,
+    trap_is_fatal, trap_signo, trapped, unaware
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    all_snoc, wp_bind, wp_get_modify, wp_modify, wp_pure
+from Rattle.linux.specs.Lemmas.Follows.Scene use IsSeating, Scene, Sees, Setup, ends_with, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Exit use wp_exit_group
+from Rattle.linux.specs.Lemmas.Follows.Signals.Held use
+    held_is_blocked, kill_is_unblockable, stays_blocked, updated_holds
+from Rattle.linux.specs.Lemmas.Follows.Signals.Lists use
+    none_or_some, none_passes, updated, updated_lets_through, updated_other, updated_own
+from Rattle.linux.specs.Lemmas.Follows.Signals.Quiet use task_is, trap_is_for
+from Rattle.linux.specs.Lemmas.Follows.Signals.Return use
+    loop_dies, restoring_dies, wp_deliver, wp_unless_ending
+from Rattle.linux.specs.Lemmas.Follows.Signals.Steps use
+    KeepsIdentity, KeepsOthers, changes_group, feels_as, seating_group, updated_is_group,
+    updated_is_listed
+from Rattle.linux.specs.Lemmas.Follows.Signals.Taking use
+    finds_any, finds_trap, has_signo, next_is_pending, taking_is_group, taking_keeps,
+    trap_comes_first
+from Rattle.linux.specs.Lemmas.Services use trap_status
+from Rattle.linux.specs.Observe use status_of
+from RattleLanguage.Options use is_some
+from RattleX86Words.Proofs.Bits use bit-and, bit-not
+use X86.Base.Bits
+from X86.Base.Bits use Bits, Byte, toNat
+from X86.Base.Prelude use compareNat
+use X86.Base.Table
+from X86.Base.Table use Table
+from X86.Init use eqBits, eqNat, eqOption, eqPair, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌==◌, ◌∈◌
+from X86.Proofs.Basics use
+    and_left, and_right, beq_self, by_cases, by_option, get_set_other, get_set_same
+from X86.State.Regs use UserRegs
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Flags use has
+from X86User.Abi.Signal use
+    ILL_ILLOPN, SA_IMMUTABLE, SIGKILL, SIGPIPE, SIGSTOP, SIG_DFL, SIG_IGN, SI_KERNEL, Signo
+from X86User.Linux.Interface use ExitStatus, ExitStatus-nextProgram, SigInfo, eqSigInfo
+from X86User.Linux.Monad use M, void
+from X86User.Linux.Return use
+    State-deliverable, deliverLoop, dequeueForDelivery, lookUpAction, spendHandler
+from X86User.Linux.Signal.Fault use signalFault
+from X86User.Linux.Signal.Pending use
+    Disposition, KernelTask-setBlocked, State-disposition, State-effectiveDisposition,
+    State-keepsSignal, State-nextSignal, State-unblocked, blockable, checkTimer, dequeueSignal,
+    eqDisposition, forceInfo, forceSignal, isQueueable, queueSignal, sameQueue, setHandler,
+    sigismember, sigset, stopSignals, timerOf
+from X86User.Linux.State use KernelTask, ProcessState, Sigaction, State, updateTask
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Basics use any_append, any_of_mem, of_find?
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev trap_code : (is_panic : Bool) → Bits 32
+trap_code true = ILL_ILLOPN
+trap_code false = SI_KERNEL
+
+-- Its place in a set of signals.
+abbrev trap_bit : (is_panic : Bool) → ℕ
+trap_bit is_panic = trap_signo is_panic - 1
+
+abbrev trap_signal : (is_panic : Bool) (number : U64) (detail : Bits 256) → SigInfo
+trap_signal is_panic number detail = record {
+  target = number;
+  processDirected = false;
+  signo = trap_signo is_panic;
+  code = some (trap_code is_panic);
+  fields = detail;
+  queued = none;
+}
+
+signal_facts : (is_panic : Bool) (number : U64) (detail : Bits 256)
+    → (is_from_trap (trap_signal is_panic number detail) ≡ true)
+      × (timerOf (trap_signal is_panic number detail) ≡ none)
+      × (isQueueable (trap_signal is_panic number detail) ≡ false)
+unfolding x86_user-specs-Proofs-Unfold-all
+signal_facts true _ _ = (refl, refl, refl)
+signal_facts false _ _ = (refl, refl, refl)
+
+masks_facts : (is_panic : Bool)
+    → (Bits.bit (~~~ sigset [ trap_signo is_panic ]) (trap_bit is_panic) ≡ false)
+      × (sigismember (0 # 64) (trap_signo is_panic) ≡ false)
+      × (toNat SIG_DFL ≡ 0)
+      × (toNat SIG_IGN ≡ 1)
+unfolding x86_user-specs-Proofs-Unfold-all
+masks_facts true = (refl, refl, refl, refl)
+masks_facts false = (refl, refl, refl, refl)
+
+is_unblocked : (is_panic : Bool) (blocked : U64)
+    → sigismember (blockable (blocked &&& ~~~ sigset [ trap_signo is_panic ])) (trap_signo is_panic)
+      ≡ false
+unfolding sigismember blockable
+is_unblocked is_panic blocked = grind_qf only ((masks_facts is_panic).0,
+    bit-and blocked (~~~ sigset [ trap_signo is_panic ]) (trap_bit is_panic),
+    bit-and (blocked &&& ~~~ sigset [ trap_signo is_panic ]) (~~~ sigset [ SIGKILL, SIGSTOP ])
+      (trap_bit is_panic))
+
+pipe_bits : (is_panic : Bool)
+    → (Bits.bit (~~~ sigset [ trap_signo is_panic ]) 12 ≡ true)
+      × (Bits.bit (~~~ sigset [ SIGKILL, SIGSTOP ]) 12 ≡ true)
+unfolding x86_user-specs-Proofs-Unfold-all
+pipe_bits true = (refl, refl)
+pipe_bits false = (refl, refl)
+
+keeps_pipe_bit : (is_panic : Bool) (blocked : U64)
+    → sigismember (blockable (blocked &&& ~~~ sigset [ trap_signo is_panic ])) SIGPIPE
+      ≡ sigismember blocked SIGPIPE
+unfolding sigismember blockable
+keeps_pipe_bit is_panic blocked = grind_qf only ((pipe_bits is_panic).0, (pipe_bits is_panic).1,
+    bit-and blocked (~~~ sigset [ trap_signo is_panic ]) 12,
+    bit-and (blocked &&& ~~~ sigset [ trap_signo is_panic ]) (~~~ sigset [ SIGKILL, SIGSTOP ]) 12)
+
+in_complement : (is_panic : Bool) (blocked : U64)
+    → sigismember blocked (trap_signo is_panic) ≡ false
+    → sigismember (~~~ blocked) (trap_signo is_panic) ≡ true
+unfolding sigismember
+in_complement true blocked off = bit-not blocked (trap_bit true) ∙ ap not off
+in_complement false blocked off = bit-not blocked (trap_bit false) ∙ ap not off
+
+default_kills : (is_panic : Bool) (kernel : State)
+    → trap_handler is_panic kernel.current == SIG_DFL ≡ true
+    → State-disposition kernel (trap_signo is_panic) ≡ Disposition.kill
+unfolding State-disposition stopSignals
+default_kills is_panic _ usual =
+    grind_qf only (usual, (masks_facts is_panic).2, (masks_facts is_panic).3)
+
+fatal_kills : (is_panic : Bool) (kernel : State)
+    → trap_is_fatal is_panic kernel.current ≡ true
+    → State-effectiveDisposition kernel (trap_signo is_panic) ≡ Disposition.kill
+unfolding State-effectiveDisposition
+fatal_kills is_panic kernel fatal =
+    let killable : kernel.unkillable ≡ false = grind_qf only fatal in
+    simp killable (default_kills is_panic kernel (and_left _ _ fatal))
+
+-- ## Raising the signal
+
+abbrev with_trap :
+    (is_panic : Bool) → ProcessState → (number : U64) (detail : Bits 256) → ProcessState
+with_trap is_panic group number detail = record group {
+  pending = group.pending ++ [ trap_signal is_panic number detail ];
+}
+
+record IsPrepared (world : Subscription) (is_panic : Bool) (slot : ℕ) (number : U64)
+    (group : ProcessState) : Type 0 where
+  is_group : IsGroup world group
+  entry : KernelTask
+  found : listing group.tasks slot ≡ some entry
+  has_number : entry.tid ≡ number
+  none_due : has_signal group.pending (toNat number) ≡ false
+  unblocked : sigismember entry.blocked (trap_signo is_panic) ≡ false
+  fatal : trap_is_fatal is_panic group ≡ true
+
+any_never : {A : Type 0} (items : List A) → List.any items (λ _. false) ≡ false
+any_never [] = refl
+any_never (_ ∷ rest) = any_never rest
+
+mod _ {world : Subscription} (is_panic : Bool) (slot : ℕ) (number : U64) (detail : Bits 256)
+    (kernel : State) (it : IsPrepared world is_panic slot number kernel.current) where
+  trap_is_kept : State-keepsSignal kernel (trap_signal is_panic number detail) ≡ true
+  unfolding State-keepsSignal sameQueue
+  trap_is_kept =
+      let signal = trap_signal is_panic number detail in
+      let named : (tasks : List KernelTask)
+          → it.entry ∈ tasks
+          → Option.isSome (List.find? (λ t. t.tid == number) tasks) ≡ true =
+        λ tasks member.
+          finds_any (λ (t : KernelTask). t.tid == number) tasks
+            (any_of_mem (λ (t : KernelTask). t.tid == number) member
+              (grind_qf only it.has_number)) in
+      let fresh : List.any kernel.pending
+            (λ other. sameQueue signal other && other.signo == signal.signo)
+          ≡ false =
+        none_passes (is_trap_for (toNat number)) _
+          (known_in it.is_group kernel.groupExit kernel.tasks)
+          (λ other known passes. grind_qf only (known, passes, trap_is_for number other))
+          kernel.pending it.is_group.only_known it.none_due in
+      grind_qf only (named kernel.tasks (of_find? _ kernel.tasks it.found).0, fresh,
+        ap (λ (action : Disposition). action != Disposition.ignore)
+          (fatal_kills is_panic kernel it.fatal))
+
+  trap_is_queued :
+      queueSignal (trap_signal is_panic number detail) kernel
+      ≡ record kernel { current = with_trap is_panic kernel.current number detail }
+  unfolding queueSignal
+  trap_is_queued = simp ((signal_facts is_panic number detail).1,
+      (signal_facts is_panic number detail).2, trap_is_kept, any_never kernel.pending)
+
+mod _ (is_panic : Bool) {setup : Setup} {slot : ℕ} (stay : Stay setup) {now : Scene setup}
+    (sees : Sees slot stay.local now) (detail : Bits 256) where
+  queues_trap : (number : U64) (group : ProcessState)
+      → IsPrepared now.world is_panic slot number group
+      → KeepsOthers slot now.kernel.current group
+      → IsSeating now.seats now.process.tasks now.process.task_count group
+      → Becomes slot stay now
+          (queueSignal (trap_signal is_panic number detail) (record now.kernel { current = group }))
+          now.events
+          (record stay.local { mood = trapped is_panic })
+  unfolding Feels
+  queues_trap number group it kept seating =
+      let new = with_trap is_panic group number detail in
+      let old = it.is_group in
+      let signal = trap_signal is_panic number detail in
+      let is_trap = (signal_facts is_panic number detail).0 in
+      let appended : (wanted : Signo → Bool) (other : ℕ)
+          → has_trap wanted new.pending other ≡ (
+              has_trap wanted group.pending other || (is_trap_among wanted other signal || false)) =
+        λ wanted other. any_append group.pending [ signal ] (is_trap_among wanted other) in
+      let no_other : has_trap (other_than is_panic) group.pending (toNat number) ≡ false =
+        none_passes (is_trap_for (toNat number)) _ (known_in old group.groupExit group.tasks)
+          (λ _ _ passes. and_right _ _ passes) group.pending old.only_known it.none_due in
+      subst
+        (λ kernel.
+          Becomes slot stay now kernel now.events (record stay.local { mood = trapped is_panic }))
+        (sym
+          (trap_is_queued is_panic slot number detail (record now.kernel { current = group }) it))
+        (changes_group stay sees new (trapped is_panic)
+          (record {
+            is_usual = old.is_usual;
+            are_default = old.are_default;
+            is_killable = old.is_killable;
+            was_sent = old.was_sent;
+            orders_once = old.orders_once;
+            is_single = old.is_single;
+            pipe_can_change = old.pipe_can_change;
+            blocks_pipe = old.blocks_pipe;
+            masks = old.masks;
+            has_no_handler = old.has_no_handler;
+            is_not_replaced = old.is_not_replaced;
+            listed = old.listed;
+            only_known =
+                all_snoc (known_in old group.groupExit group.tasks) group.pending
+                  (trap_signal is_panic number detail) old.only_known (grind_qf only is_trap);
+            has_targets = λ other due.
+                by_cases (List.any group.pending (aims_at other)) (old.has_targets other) λ off.
+                  (slot, it.entry, it.found,
+                    grind_qf only (due, any_append group.pending [ signal ] (aims_at other), off,
+                      it.has_number));
+          })
+          (record {
+            entries = λ other theirs differ found.
+                let before = kept.entries other theirs differ found in
+                let apart : toNat theirs.tid ≢ toNat it.entry.tid = λ same.
+                  differ (old.listed.distinct other slot theirs it.entry before.0 it.found same) in
+                (before.0,
+                  λ wanted.
+                    grind_qf only
+                      (appended wanted (toNat theirs.tid), before.1 wanted, apart, it.has_number));
+            threats = λ other theirs differ found why.
+                grind_qf only (any_append group.pending [ signal ] (threatens theirs),
+                  kept.threats other theirs differ found why);
+            woken = kept.woken;
+            ending = kept.ending;
+            fatal = kept.fatal;
+            filter = kept.filter;
+            held = kept.held;
+            given = kept.given;
+            table = kept.table;
+            pipe = kept.pipe;
+          })
+          (seating_group seating new refl (λ alive. alive) (λ _ _ _ _ _ listed. listed)
+            seating.has_cause)
+          (it.entry, it.found,
+            grind_qf only (appended (λ _. true) (toNat it.entry.tid), it.has_number, is_trap),
+            it.unblocked, it.fatal,
+            rw it.has_number
+              (grind_qf only (appended (other_than is_panic) (toNat number), no_other))))
+
+  mod _ (own : KernelTask) (found : listing now.kernel.tasks slot ≡ some own)
+      (none_due : has_signal now.kernel.pending (toNat own.tid) ≡ false) where
+    abbrev Traps : State → Type 0
+    Traps kernel =
+        Becomes slot stay now (queueSignal (trap_signal is_panic own.tid detail) kernel) now.events
+          (record stay.local { mood = trapped is_panic })
+
+    abbrev with_actions : (actions : Table Signo Sigaction)
+        → ((either : Bool)
+            → let handler = (Table.get actions (trap_signo either)).handler in
+              handler == SIG_DFL || handler == SIG_IGN ≡ true)
+        → has (Table.get actions SIGPIPE).flags SA_IMMUTABLE ≡ false
+        → ((signo : Signo)
+            → stays_default now.world signo ≡ true
+            → Table.get actions signo ≡ Table.get now.kernel.actions signo)
+        → IsGroup now.world (record now.kernel.current { actions = actions; unkillable = false })
+    with_actions _ usual soft same =
+        let old = sees.scene.group in
+        record {
+          is_usual = old.is_usual;
+          are_default =
+              λ signo kills. (λ i. (same signo kills i).handler) ∙ old.are_default signo kills;
+          is_killable = λ never. absurd (false≢true never);
+          was_sent = old.was_sent;
+          orders_once = old.orders_once;
+          is_single = old.is_single;
+          pipe_can_change = soft;
+          blocks_pipe = old.blocks_pipe;
+          masks = old.masks;
+          has_no_handler = usual;
+          is_not_replaced = old.is_not_replaced;
+          listed = old.listed;
+          only_known = old.only_known;
+          has_targets = old.has_targets;
+        }
+
+    traps_as_it_is :
+        sigismember own.blocked (trap_signo is_panic) ≡ false
+        → trap_handler is_panic now.kernel.current == SIG_DFL ≡ true
+        → Traps (record now.kernel { unkillable = false })
+    traps_as_it_is unblocked usual =
+        let group = record now.kernel.current { unkillable = false } in
+        let fatal : trap_is_fatal is_panic group ≡ true = λ i. usual i && true in
+        queues_trap own.tid group
+          (record {
+            is_group =
+                with_actions now.kernel.actions sees.scene.group.has_no_handler
+                  sees.scene.group.pipe_can_change λ _ _. refl;
+            entry = own;
+            found = found;
+            has_number = refl;
+            none_due = none_due;
+            unblocked = unblocked;
+            fatal = fatal;
+          })
+          (record {
+            entries = λ _ _ _ listed. (listed, λ _. refl);
+            threats = λ _ _ _ _ _. refl;
+            woken = λ _ _ _ _ _ it. it;
+            ending = λ it. it;
+            fatal = λ _ was. grind_qf only was;
+            filter = λ _ _ it. it;
+            held = λ _ it. it;
+            given = refl;
+            table = refl;
+            pipe = λ it. it;
+          })
+          (seating_group sees.scene.seating group refl (λ alive. alive) (λ _ _ _ _ _ listed. listed)
+            sees.scene.seating.has_cause)
+
+    traps_by_force : Traps (
+        updateTask slot
+          (λ it. KernelTask-setBlocked it (own.blocked &&& ~~~ sigset [ trap_signo is_panic ]))
+          (setHandler (trap_signo is_panic) SIG_DFL (record now.kernel { unkillable = false })))
+    unfolding updateTask setHandler KernelTask-setBlocked
+    traps_by_force =
+        let f : KernelTask → KernelTask =
+          λ it. KernelTask-setBlocked it (own.blocked &&& ~~~ sigset [ trap_signo is_panic ]) in
+        let keeps : KeepsIdentity f = λ _. (refl, refl, λ it. it, refl) in
+        let holds = updated_holds slot f now.kernel.tasks λ signo held _ _.
+          stays_blocked is_panic own.blocked signo (and_left (may_hold signo) _ held)
+            (held_is_blocked now.kernel.tasks signo (of_find? _ now.kernel.tasks found).0 held) in
+        let action = record (Table.get now.kernel.actions (trap_signo is_panic)) {
+          handler = SIG_DFL;
+        } in
+        let actions = Table.set now.kernel.actions (trap_signo is_panic) action in
+        let group = record now.kernel.current {
+          unkillable = false;
+          actions = actions;
+          tasks = updated slot f now.kernel.tasks;
+        } in
+        let usual : trap_handler is_panic group == SIG_DFL ≡ true =
+          ap (λ (it : Sigaction). it.handler == SIG_DFL)
+            (get_set_same now.kernel.actions (trap_signo is_panic) action)
+          ∙ beq_self SIG_DFL in
+        let one_changes : (either : Bool)
+            → (trap_handler either group == SIG_DFL ≡ true)
+              ⊎ (trap_handler either group ≡ trap_handler either now.kernel.current) =
+          λ either.
+            let cases : (either ≡ is_panic) ⊎ (trap_signo either == trap_signo is_panic ≡ false) =
+              grind_qf only tt in
+            elim cases [
+              | inl same ↦ inl (rw same usual)
+              | inr differ ↦ inr (
+                  ap (λ (it : Sigaction). it.handler)
+                    (get_set_other now.kernel.actions (trap_signo is_panic) (trap_signo either)
+                      action (grind_qf only differ)))
+            ] in
+        let no_handler : (either : Bool)
+            → trap_handler either group == SIG_DFL || trap_handler either group == SIG_IGN ≡ true =
+          λ either. grind_qf only (one_changes either, sees.scene.group.has_no_handler either) in
+        let soft : has (Table.get actions SIGPIPE).flags SA_IMMUTABLE ≡ false =
+          rw
+            (get_set_other now.kernel.actions (trap_signo is_panic) SIGPIPE action
+              (grind_qf only tt))
+            sees.scene.group.pipe_can_change in
+        let fatal : trap_is_fatal is_panic group ≡ true = λ i. usual i && true in
+        queues_trap own.tid group
+          (record {
+            is_group =
+                updated_is_group slot f keeps
+                  (with_actions actions no_handler soft λ signo kills.
+                    get_set_other now.kernel.actions (trap_signo is_panic) signo action
+                      (grind_qf only kills))
+                  holds
+                  λ _ mask. (mask.0,
+                    (keeps_pipe_bit is_panic own.blocked
+                      ∙ (sees.scene.group.masks own (of_find? _ now.kernel.tasks found).0).1.0,
+                    kill_is_unblockable _));
+            entry = f own;
+            found = updated_own slot f (λ _. refl) now.kernel.tasks ∙ ap (Option.map f) found;
+            has_number = refl;
+            none_due = none_due;
+            unblocked = is_unblocked is_panic own.blocked;
+            fatal = fatal;
+          })
+          (record {
+            entries = λ other _ differ listed.
+                (updated_other slot f (λ _. refl) other differ now.kernel.tasks ∙ listed,
+                  λ _. refl);
+            threats = λ _ _ _ _ _. refl;
+            woken = λ _ _ _ _ _ it. it;
+            ending = λ it. it;
+            fatal = λ either was. grind_qf only (was, one_changes either);
+            filter = updated_lets_through slot f (λ _. refl) now.kernel.tasks;
+            held = holds;
+            given = refl;
+            table = refl;
+            pipe = λ it.
+                ap (λ (new : Sigaction). new.handler == SIG_IGN)
+                  (get_set_other now.kernel.actions (trap_signo is_panic) SIGPIPE action
+                    (grind_qf only tt))
+                ∙ it;
+          })
+          (seating_group sees.scene.seating group refl (λ alive. alive)
+            (λ _ other _ _ _. updated_is_listed slot f keeps now.kernel.tasks other)
+            sees.scene.seating.has_cause)
+
+  not_ignored :
+      State-disposition now.kernel (trap_signo is_panic) == Disposition.ignore ≡ false
+      → trap_handler is_panic now.kernel.current == SIG_DFL ≡ true
+  not_ignored off =
+      by_cases (trap_handler is_panic now.kernel.current == SIG_IGN)
+        (λ on.
+          let ignores : State-disposition now.kernel (trap_signo is_panic) ≡ Disposition.ignore =
+            unfold State-disposition in simp on in
+          absurd (false≢true
+            (sym off ∙ ap (λ (action : Disposition). action == Disposition.ignore) ignores)))
+        λ other. grind_qf only (other, sees.scene.group.has_no_handler is_panic)
+
+  raises_trap :
+      stay.local.mood ≡ calm
+      → Becomes slot stay now
+          (forceSignal slot (trap_signo is_panic) (trap_code is_panic) detail now.kernel)
+          now.events
+          (record stay.local { mood = trapped is_panic })
+  unfolding forceSignal forceInfo Feels
+  raises_trap is_calm =
+      let h = feels_as sees.knows calm is_calm in
+      simp (task_is now.kernel slot h.0 h.1) (
+        by_cases
+          (sigismember h.0.blocked (trap_signo is_panic)
+            || State-disposition now.kernel (trap_signo is_panic) == Disposition.ignore)
+          (λ on. simp on (traps_by_force h.0 h.1 h.2))
+          λ off.
+            let usual = not_ignored (grind_qf only off) in
+            simp off (
+              simp (default_kills is_panic now.kernel usual)
+                (traps_as_it_is h.0 h.1 h.2 (grind_qf only off) usual)))
+
+-- ## Taking it
+
+mod _ {world : Subscription} (kernel : State) (slot : ℕ) (group : IsGroup world kernel.current)
+    (own : KernelTask) (found : listing kernel.tasks slot ≡ some own) (is_panic : Bool)
+    (fatal : trap_is_fatal is_panic kernel.current ≡ true)
+    (no_other : has_trap (other_than is_panic) kernel.pending (toNat own.tid) ≡ false)
+    (due : has_signal kernel.pending (toNat own.tid) ≡ true)
+    (unblocked : sigismember own.blocked (trap_signo is_panic) ≡ false) where
+  is_open :
+      kernel.groupExit ≡ none
+      → sigismember (State-deliverable kernel slot true) (trap_signo is_panic) ≡ true
+  unfolding State-deliverable State-unblocked
+  is_open alive =
+      simp (alive, task_is kernel slot own found) (in_complement is_panic own.blocked unblocked)
+
+  abbrev next_signal : Option SigInfo
+  next_signal = State-nextSignal kernel slot (State-deliverable kernel slot true)
+
+  next_facts : (it : SigInfo)
+      → next_signal ≡ some it
+      → (it.signo ≡ trap_signo is_panic) × (timerOf it ≡ none)
+  next_facts it next =
+      let trap =
+        trap_comes_first kernel slot group own found is_panic no_other due is_open it next in
+      (has_signo kernel slot group own found is_panic no_other it
+          (next_is_pending kernel slot group own found it next) trap,
+        grind_qf only trap)
+
+  only_dequeues :
+      dequeueForDelivery slot true kernel
+      ≡ dequeueSignal slot (State-deliverable kernel slot true) kernel
+  unfolding dequeueForDelivery
+  only_dequeues =
+      by_option next_signal (λ nothing. simp (nothing, group.is_usual.2))
+        λ it next.
+          let facts = next_facts it next in
+          let after = dequeueSignal slot (State-deliverable kernel slot true) kernel in
+          let kept : spendHandler it after ≡ after =
+            unfold spendHandler in
+            simp (
+              ap (State-disposition after) facts.0
+              ∙ default_kills is_panic after unfold dequeueSignal in and_left _ _ fatal) in
+          simp (next, group.is_usual.2, facts.1,
+            ap (State-effectiveDisposition kernel) facts.0 ∙ fatal_kills is_panic kernel fatal,
+            kept)
+
+ends_as_asked : (is_panic : Bool)
+    → trap_status is_panic ≡ status_of (some (ExitStatus.killed (trap_signo is_panic))) false
+ends_as_asked true = refl
+ends_as_asked false = refl
+
+mod _ (is_panic : Bool) {setup : Setup} {slot : ℕ} {Returns : UserRegs → Stay setup → Type 0}
+    {Fails : ℕ → Stay setup → Type 0} (trap : List (ℕ × List Byte))
+    (after : (Option Sigaction → UserRegs) → M UserRegs) (regs : Option Sigaction → UserRegs) where
+  wp_takes_trap : (stay : Stay setup) (left : ℕ)
+      → stay.local.mood ≡ trapped is_panic
+      → sleeps_on stay.local.task ≡ none
+      → ends_with stay.local.task ≡ some (trap_status is_panic)
+      → Wp slot Returns Fails
+          (deliverLoop slot trap true after (λ _. regs none) left)
+          (record stay { local.mood = dying })
+      → Wp slot Returns Fails (deliverLoop slot trap true after regs (suc left)) stay
+  unfolding deliverLoop void Feels checkTimer lookUpAction
+  wp_takes_trap stay _ is_trapped awake asks again = wp_bind _ _ (
+      wp_bind _ _ (
+        wp_unless_ending awake λ _ _ _. wp_pure (
+          wp_bind _ _ (
+            wp_get_modify _ λ now sees.
+              let kernel = now.kernel in
+              let group = sees.scene.group in
+              let h = feels_as sees.knows (trapped is_panic) is_trapped in
+              let set = State-deliverable kernel slot true in
+              let next = State-nextSignal kernel slot set in
+              let new = (dequeueSignal slot set kernel).current in
+              let takes : (mood : Mood)
+                  → Feels now.world slot mood new
+                  → Becomes slot stay now (dequeueForDelivery slot true kernel) now.events
+                      (record stay.local { mood = mood }) =
+                λ mood feels.
+                  subst
+                    (λ it. Becomes slot stay now it now.events (record stay.local { mood = mood }))
+                    (sym (only_dequeues kernel slot group h.0 h.1 is_panic h.4 h.5 h.2 h.3))
+                    unfold dequeueSignal in
+                      changes_group stay sees new mood (taking_is_group kernel slot group h.0 h.1)
+                        (taking_keeps kernel slot group h.0 h.1)
+                        (seating_group sees.scene.seating new refl (λ alive. alive)
+                          (λ _ _ _ _ _ listed. listed) sees.scene.seating.has_cause)
+                        feels in
+              by_option next
+                (λ nothing.
+                  let ending : is_some kernel.groupExit ≡ true =
+                    elim (none_or_some kernel.groupExit) [
+                      | inr on ↦ on
+                      | inl alive ↦ absurd (
+                          finds_trap kernel slot group h.0 h.1 is_panic h.5 h.2
+                            (is_open kernel slot group h.0 h.1 is_panic h.4 h.5 h.2 h.3) alive
+                            nothing)
+                    ] in
+                  (_, takes dying unfold dequeueSignal in ending,
+                    simp (group.is_usual.2, nothing) (restoring_dies awake refl _ _ again)))
+                λ it found.
+                  let facts =
+                    next_facts kernel slot group h.0 h.1 is_panic h.4 h.5 h.2 h.3 it found in
+                  (_, takes unaware tt,
+                    simp (group.is_usual.2, found, facts.1)
+                      (wp_bind _ _ (
+                        wp_pure (
+                          simp facts.1 (
+                            wp_bind _ _ (
+                              wp_pure (
+                                simp
+                                  (ap (State-effectiveDisposition kernel) facts.0
+                                    ∙ fatal_kills is_panic kernel h.4)
+                                  (wp_exit_group (ExitStatus.killed it.signo) awake (
+                                    inl ((unfold ExitStatus-nextProgram in refl,
+                                        grind_qf only facts.0),
+                                      asks
+                                        ∙ ap some (ends_as_asked is_panic)
+                                        ∙ ap
+                                            (λ signo.
+                                              some
+                                                (status_of (some (ExitStatus.killed signo)) false))
+                                            (sym facts.0)))))))))))))))
+
+pub wp_trap :
+    {setup : Setup} {slot : ℕ} {Returns : UserRegs → Stay setup → Type 0}
+    {Fails : ℕ → Stay setup → Type 0} {stay : Stay setup} (is_panic : Bool) (context : UserRegs)
+    (vector : Byte) (address : U64)
+    → stay.local.mood ≡ calm
+    → sleeps_on stay.local.task ≡ none
+    → ends_with stay.local.task ≡ some (trap_status is_panic)
+    → Wp slot Returns Fails
+        (signalFault slot context vector [] (trap_signo is_panic) (trap_code is_panic) address)
+        stay
+unfolding signalFault
+wp_trap {stay} is_panic _ _ _ is_calm awake asks = wp_bind _ _ (
+    wp_modify _ λ _ sees. (_, raises_trap is_panic stay sees _ is_calm,
+      wp_deliver _ _ λ left.
+        wp_takes_trap is_panic _ _ _ (record stay { local.mood = trapped is_panic }) (suc left) refl
+          awake asks (loop_dies awake refl _ _ _ left)))

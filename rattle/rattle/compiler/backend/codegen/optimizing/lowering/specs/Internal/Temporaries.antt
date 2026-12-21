@@ -1,0 +1,321 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Straight-line code that defines new registers, each once.
+--
+-- A contract speaks of the registers as they are at the end of such code. So it needn't say that an
+-- earlier result is still in its register.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.ids.types use At, Case, Label
+from Rattle.machine.specs.Sizes use format, size as Number-size, width
+from Rattle.mid.specs.Blocks use block, half_word, spelled
+from Rattle.mid.specs.Floats use arith, three, to_int
+from Rattle.mid.specs.Lanes use on_lanes
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use
+    Addr, Base, Block-Type as Block, BlockOp, Both, Index, Inst, Operand as Word, Reg-Type as Reg,
+    Test-Type as Test, ThreeOp
+from Rattle.o3_graph.types use Callee
+from Rattle.object.types use symbol-Symbol as Symbol
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.types use Declined, builder-Builder as Builder, value-Piece as Piece
+from Rattle.wide_run.specs.Run use Floats, Mem, perm_of
+from RattleLanguage.Options use is_some
+from RattleLemmas.Floats use convert, from_int, negated, other_format
+from RattleLemmas.Memory use allowed, can_read, load_bytes
+from RattleLemmas.Widths use bits, bytes, of_bool, w64, width_of
+from RattleLemmas.Words use displace, truncate
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option as prelude-Option
+from std.Path use ◌≡◌
+
+abbrev pub IsStart : {A : Type 0} (start whole : List A) → Type 0
+IsStart {A} start whole = (rest : List A) × (whole ≡ start ++ rest)
+
+abbrev pub count : Builder → ℕ
+count builder = length builder.graph.classes
+
+pub record Others : Type 0 where
+  pub results : List Reg
+  pub callees : List Callee
+  pub declined : prelude-Option Declined
+  pub locations : List At
+  pub symbols : List Symbol
+  pub area : ℕ
+  pub pieces : List Piece
+  pub depth : ℕ
+
+abbrev pub others_of : Builder → Others
+others_of builder = record {
+  results = builder.graph.results;
+  callees = builder.graph.callees;
+  declined = builder.declined;
+  locations = builder.graph.locations;
+  symbols = builder.graph.symbols;
+  area = builder.graph.area;
+  pieces = builder.pieces;
+  depth = builder.depth;
+}
+
+pub record WrittenParts : Type 0 where
+  pub blocks : List Block
+  pub instructions : List Inst
+  pub operands : List Word
+  pub cases : List Case
+  pub ended : List Bool
+  pub block : prelude-Option Label
+  pub others : Others
+
+-- What such code leaves alone.
+abbrev pub written : Builder → WrittenParts
+written builder = record {
+  blocks = builder.graph.blocks;
+  instructions = builder.graph.instructions;
+  operands = builder.graph.operands;
+  cases = builder.graph.cases;
+  ended = builder.ended;
+  block = builder.block;
+  others = others_of builder;
+}
+
+abbrev pub without_lists : WrittenParts → WrittenParts
+without_lists it = record it { others.pieces = []; others.symbols = [] }
+
+-- The same, but for the tables of pieces and symbols, which may grow.
+abbrev pub unlisted : Builder → WrittenParts
+unlisted builder = without_lists (written builder)
+
+mod _ (next : ℕ) where
+  abbrev pub is_earlier : Word → Bool
+  is_earlier (Word.Reg reg) = ltb reg.id next
+  is_earlier (Word.Imm _) = true
+
+  abbrev pub tests_earlier : Test → Bool
+  tests_earlier (Test.Int _ _ left right) = is_earlier left && is_earlier right
+  tests_earlier (Test.Float _ _ left right) = ltb left.id next && ltb right.id next
+
+  -- The instruction computes register `next` from earlier ones.
+  abbrev pub defines : Inst → Bool
+  defines (Inst.Move to source) = eqb to.id next && is_earlier source
+  defines (Inst.Bin _ _ to left right) = eqb to.id next && is_earlier left && is_earlier right
+  defines (Inst.Div _ _ to left right) = eqb to.id next && is_earlier left && is_earlier right
+  defines (Inst.Un _ _ to source) = eqb to.id next && ltb source.id next
+  defines (Inst.Zext _ to source) = eqb to.id next && ltb source.id next
+  defines (Inst.Sext _ _ to source) = eqb to.id next && ltb source.id next
+  defines (Inst.AssumeFits _ to source) = eqb to.id next && ltb source.id next
+  defines (Inst.AssumeIs to source _) = eqb to.id next && ltb source.id next
+  defines (Inst.Set test to) = eqb to.id next && tests_earlier test
+  defines (Inst.Select test to on_true on_false) =
+      eqb to.id next && tests_earlier test && is_earlier on_true && is_earlier on_false
+  defines _ = false
+
+  abbrev pub is_earlier_address : Addr → Bool
+  is_earlier_address it =
+      elim it.base [ Base.Area ↦ true | Base.Reg base ↦ ltb base.id next ]
+      && elim it.index [ Index.None ↦ true | Index.Scaled index _ ↦ ltb index.id next ]
+
+  abbrev pub are_earlier : Both → Bool
+  are_earlier it = ltb it.low.id next && ltb it.high.id next
+
+  -- It may also read memory, the area's address and the processor's choices.
+  abbrev pub is_definition : Inst → Bool
+  is_definition (Inst.Lea to address) = eqb to.id next && is_earlier_address address
+  is_definition (Inst.Load _ to address) = eqb to.id next && is_earlier_address address
+  is_definition (Inst.Address to _) = eqb to.id next
+  is_definition (Inst.FloatBin _ _ to left right) =
+      eqb to.id next && ltb left.id next && ltb right.id next
+  is_definition (Inst.Lanes _ _ to left right) =
+      eqb to.id next && is_earlier left && is_earlier right
+  is_definition (Inst.FloatNeg _ to source) = eqb to.id next && ltb source.id next
+  is_definition (Inst.IntToFloat _ _ to source) = eqb to.id next && ltb source.id next
+  is_definition (Inst.FloatToInt _ _ to source) = eqb to.id next && ltb source.id next
+  is_definition (Inst.FloatToFloat _ to source) = eqb to.id next && ltb source.id next
+  is_definition (Inst.Three (ThreeOp.Fma _) to first second third) =
+      eqb to.id next && ltb first.id next && ltb second.id next && ltb third.id next
+  is_definition (Inst.Three (ThreeOp.Divide _) to first second third) =
+      eqb to.id next && ltb first.id next && ltb second.id next && ltb third.id next
+  is_definition (Inst.Block _ _ to first second third) =
+      eqb to.id next && are_earlier first && are_earlier second && are_earlier third
+  is_definition instruction = defines instruction
+
+mod _ (regs : Regs) where
+  -- For an address that isn't in the function's area.
+  abbrev pub address_in : Addr → ℕ
+  address_in address =
+      displace (Mid.base_of 0 regs address.base + Mid.index_of 0 regs address.index) address.disp
+
+  abbrev pub result_of : Inst → ℕ
+  result_of (Inst.Move _ source) = operand regs source
+  result_of (Inst.Bin operator s _ left right) =
+      Words.binary operator s (operand regs left) (operand regs right)
+  result_of (Inst.Div operator s _ left right) =
+      Words.or_zero (Words.division operator s (operand regs left) (operand regs right))
+  result_of (Inst.Un operator s _ source) = Words.unary operator s (regs source.id)
+  result_of (Inst.Zext w _ source) = truncate (width w) (regs source.id)
+  result_of (Inst.Sext w s _ source) = Words.sign_extend w s (regs source.id)
+  result_of (Inst.AssumeFits _ _ source) = regs source.id
+  result_of (Inst.AssumeIs _ source _) = regs source.id
+  result_of (Inst.Set test _) = of_bool (Mid.test regs test)
+  result_of (Inst.Select test _ on_true on_false) =
+      cond (Mid.test regs test) (operand regs on_true) (operand regs on_false)
+  result_of _ = 0
+
+  abbrev pub can_run : Inst → Bool
+  can_run (Inst.Div operator s _ left right) =
+      is_some (Words.division operator s (operand regs left) (operand regs right))
+  can_run (Inst.Sext w s _ _) = Words.can_extend w s
+  can_run (Inst.AssumeFits w _ source) = Words.fits_in w (regs source.id)
+  can_run (Inst.AssumeIs _ source bits) = eqb (regs source.id) bits
+  can_run _ = true
+
+-- All that a definition depends on but the registers, and the builder's tables once they are whole.
+pub record World : Type 0 where
+  pub area : ℕ  -- where it starts
+  pub room : ℕ  -- its size
+  pub memory : Mem
+  pub pieces : List Piece
+  pub symbols : List Symbol
+
+abbrev pub floats_of : World → Floats
+floats_of world = world.memory.space.floats
+
+mod _ (world : World) (regs : Regs) where
+  abbrev pub address_at : Addr → ℕ
+  address_at = Mid.address world.area regs
+
+  abbrev pub half_of : BlockOp → (high : Bool) (first second third : Both) → ℕ
+  half_of operator high first second third =
+      let number = λ (it : Both). spelled (regs it.low.id) (regs it.high.id) in
+      half_word high
+        (block (floats_of world) operator (number first) (number second) (number third))
+
+  abbrev pub result_in : Inst → ℕ
+  result_in (Inst.Lea _ address) = address_at address
+  result_in (Inst.Load w _ address) =
+      load_bytes world.memory.at (bytes (width w)) (address_at address)
+  result_in (Inst.Address _ number) = world.memory.space.symbol number % 2 ^ 64
+  result_in (Inst.FloatBin operator f _ left right) =
+      arith world.memory.space.floats operator (format f) (regs left.id)
+        (truncate (width_of (format f)) (regs right.id))
+  result_in (Inst.Lanes operator w _ left right) = truncate w64 (
+      on_lanes world.memory.space.floats operator (width w) (truncate w64 (operand regs left))
+        (truncate w64 (operand regs right)))
+  result_in (Inst.FloatNeg f _ source) = negated (format f) (regs source.id)
+  result_in (Inst.IntToFloat f s _ source) =
+      from_int (format f) (Number-size s) (truncate (Number-size s) (regs source.id))
+  result_in (Inst.FloatToInt f s _ source) =
+      to_int world.memory.space.floats (format f) (Number-size s)
+        (truncate (width_of (format f)) (regs source.id))
+  result_in (Inst.FloatToFloat f _ source) =
+      convert (format f) (truncate (width_of (other_format (format f))) (regs source.id))
+  result_in (Inst.Three (ThreeOp.Divide rest) _ first second third) = truncate w64 (
+      three world.memory.space.floats (ThreeOp.Divide rest) (regs first.id) (regs second.id)
+        (regs third.id))
+  result_in (Inst.Three operator _ first second third) =
+      three world.memory.space.floats operator (regs first.id) (regs second.id) (regs third.id)
+  result_in (Inst.Block operator high _ first second third) =
+      half_of operator high first second third
+  result_in instruction = result_of regs instruction
+
+  abbrev pub can_load : (size start : ℕ) → Bool
+  can_load size start =
+      ltb (start + size) (2 ^ 64) && allowed can_read (perm_of world.memory) size start
+
+  abbrev pub can_run_in : Inst → Bool
+  can_run_in (Inst.Load w _ address) = can_load (bytes (width w)) (address_at address)
+  can_run_in (Inst.FloatBin _ f _ left _) = ltb (regs left.id) (2 ^ bits (width_of (format f)))
+  can_run_in (Inst.FloatNeg f _ source) = ltb (regs source.id) (2 ^ bits (width_of (format f)))
+  can_run_in (Inst.Three (ThreeOp.Fma f) _ _ _ third) =
+      ltb (regs third.id) (2 ^ bits (width_of (format f)))
+  can_run_in (Inst.Three (ThreeOp.Divide _) _ first _ third) =
+      ltb (truncate w64 (regs first.id)) (truncate w64 (regs third.id))
+  can_run_in instruction = can_run regs instruction
+
+abbrev pub with_register : Regs → (register value : ℕ) → Regs
+with_register regs register value other_format =
+    cond (eqb other_format register) value (regs other_format)
+
+-- The registers after some definitions, even if one gets stuck.
+abbrev pub after : World → List Inst → (next : ℕ) → Regs → Regs
+after _ [] _ regs = regs
+after world (first ∷ rest) next regs =
+    after world rest (next + 1) (with_register regs next (result_in world regs first))
+
+abbrev pub all_run : World → List Inst → (next : ℕ) → Regs → Bool
+all_run _ [] _ _ = true
+all_run world (first ∷ rest) next regs =
+    is_definition next first
+    && can_run_in world regs first
+    && all_run world rest (next + 1) (with_register regs next (result_in world regs first))
+
+-- One run of the code that is written after `start`.
+pub record Sample : Type 0 where
+  pub start : Builder
+  pub world : World
+  pub first : Regs
+  pub last : Regs
+  pub is_checked : Bool  -- whether it matters that the code gets stuck
+
+abbrev pub HasAdded : Sample → Builder → List Inst → Type 0
+HasAdded sample builder added =
+    (builder.pending ≡ sample.start.pending ++ added)
+    × (count builder ≡ count sample.start + length added)
+
+-- The tables begin as the builder has them. Tactics needn't look inside.
+unfoldable pub AreListed : Builder → World → Type 0
+AreListed builder world =
+    IsStart builder.pieces world.pieces × IsStart builder.graph.symbols world.symbols
+
+-- `last` has what the code so far computes.
+pub record Agrees (sample : Sample) (builder : Builder) : Type 0 where
+  pub each : (added : List Inst) (register : ℕ)
+      → HasAdded sample builder added
+      → register < count builder
+      → sample.last register ≡ after sample.world added (count sample.start) sample.first register
+  pub lists : AreListed builder sample.world
+
+-- The code so far doesn't get stuck.
+pub record Runs (sample : Sample) (builder : Builder) : Type 0 where
+  pub added : List Inst
+  pub has_added : HasAdded sample builder added
+  pub runs :
+      sample.is_checked ≡ true → all_run sample.world added (count sample.start) sample.first ≡ true
+  pub rest : unlisted builder ≡ unlisted sample.start
+
+abbrev pub ComputesIn :
+    (old new : Builder) (needs : World → Regs → Bool) (Then : World → Regs → Type 0) → Type 0
+ComputesIn old new needs Then =
+    (sample : Sample)
+    → Agrees sample new
+    → Agrees sample old
+      × (Runs sample old
+          → not sample.is_checked || needs sample.world sample.last ≡ true
+          → Runs sample new × Then sample.world sample.last)
+
+-- The same, where the need is no test.
+pub record ComputesWhen (old new : Builder) (Needs Then : World → Regs → Type 0) : Type 0 where
+  pub out : (sample : Sample)
+      → Agrees sample new
+      → Agrees sample old
+        × (Runs sample old
+            → (sample.is_checked ≡ true → Needs sample.world sample.last)
+            → Runs sample new × Then sample.world sample.last)
+
+abbrev pub GivesIn :
+    (old new : Builder) → Word → (needs : World → Regs → Bool) (value : World → Regs → ℕ) → Type 0
+GivesIn old new word needs value =
+    ComputesIn old new needs λ world regs. operand regs word ≡ value world regs
+
+abbrev pub Computes : (old new : Builder) (needs : Regs → Bool) (Then : Regs → Type 0) → Type 0
+Computes old new needs Then = ComputesIn old new (λ _. needs) λ _. Then
+
+abbrev pub GivesIf : (old new : Builder) → Word → (needs : Regs → Bool) (value : Regs → ℕ) → Type 0
+GivesIf old new word needs value = Computes old new needs λ regs. operand regs word ≡ value regs
+
+abbrev pub Gives : (old new : Builder) → Word → (value : Regs → ℕ) → Type 0
+Gives old new word value = GivesIf old new word (λ _. true) value

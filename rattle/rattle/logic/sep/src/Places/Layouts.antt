@@ -1,0 +1,653 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Every type's layout is well formed, by induction on how deeply the type nests.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use Bytes, from_offset, number_bytes, overwrite, range, read_number
+from RattleLanguage.Layout use
+    Layout, arrange, can_restrict, capped_layout, composite_layout, has_overlaid_fields, if_small,
+    is_overlaid, is_supported, is_vector, layout_within, scalar_layout, shape_by
+from RattleLanguage.Layout.Scalars use
+    if_outside, in_niche, int_layout, maybe_uninit_layout, no_niche, restricted
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, encode_fields, encode_variant, field_niche,
+    field_range, is_number, overlaid_layout, tag_of_variant, tags_differ, with_tag
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Layout use OfFields, both_true, shape_is_good
+from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found, traverse_found
+from RattleLanguage.Proofs.Usable.Checks use is_usable
+from RattleLanguage.Proofs.Usable.Layouts use GivesProper, instance_is_usable, is_proper_within
+from RattleLanguage.Syntax use IntTy, Repr, Ty, TypeDefinition
+from RattleLanguage.Target use PointerSize, bits32, bits64, int_align, max_align
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, instance_of, maybe_uninit_of, same_type, scalar,
+    simd_of, variants_of
+from RattleLanguage.Value use Value, Values, aggregate, next_value, no_provenance, no_values, width
+from RattleOwnership.Place.Alignments use IsAlignment
+from RattleOwnership.Values use AreBytes, IsValidTarget
+from RattleSep.Places.Aggregates use
+    HasFields, HaveValues, IsField, IsLayout, IsModest, PackedNiches, WellShaped, all_aligned,
+    arranged, array_shaped, elements_match, if_some, instance_shaped, lane_size, scalar_is_layout,
+    size_limit, tag_of_size, variants_match, word_facts
+from RattleSep.Places.Alignments use divides_power, has_one_bit, int_alignment
+from RattleSep.Places.Plans use IfAny, all_weaken, if_bound, if_found, if_only, int_small
+from RattleSep.Places.Shapes use
+    AlsoGives, Gives, GivesBytes, NicheAligned, PacksSuit, Regular, VariantMatches,
+    fields_give_bytes, maybe_uninit_regular, no_niche_aligned, number_gives_bytes,
+    overwritten_bytes, when_both
+from RattleSep.Places.Variants use Lawful, LawfulIfAny, is_shape, lawful_within, pack_of
+from native.Bool use leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ ⦃D : Declarations⦄ where
+  -- ---- A shape's layout
+
+  -- An integer field, whose alignment packing may have lowered.
+  abbrev int_field : IntTy → (offset align : ℕ) → Field
+  int_field ty offset align =
+      record { offset = offset; layout = record (int_layout D.target ty) { align = align } }
+
+  pub fields_have_values : (nans : ℕ) (fields : List Field) (values : Values)
+      → OfFields IsField fields
+      → IfAny (λ _. HaveValues fields) (encode_fields nans fields values)
+  fields_have_values _ [] no_values _ = tt
+  fields_have_values nans (field ∷ fields) (next_value v values) each =
+      let P = λ (_ : Bytes). HaveValues (field ∷ fields) in
+      if_bound P (field.layout.encode (nans / 256 ^ field.offset) v) _ λ head e.
+        if_bound P (encode_fields nans fields values)
+          (λ tail. some (overwrite (field_range field) head tail))
+          λ _ f. (each.0.1.inhabited _ v head e,
+            if_found (λ _. HaveValues fields) f (fields_have_values nans fields values each.1))
+  fields_have_values _ _ _ _ = tt
+
+  mod _ (c : Concrete) (shape : Shape) (has : HasFields shape)
+      (shaped : WellShaped (has_overlaid_fields D c) shape) where
+    tag_gives_bytes : (k : ℕ) (a b : Bytes)
+        → AreBytes b
+        → (tag : Option ℕ)
+        → AlsoGives (with_tag D.target c shape k a tag) (with_tag D.target c shape k b tag)
+    tag_gives_bytes _ _ b good (some n) = (_, refl,
+        overwritten_bytes shape.tag
+          (number_bytes D.target.endianness shape.tag.size n no_provenance) b
+          (number_gives_bytes D.target.endianness shape.tag.size n no_provenance) good)
+    tag_gives_bytes k a b good none =
+        when_both (is_number k shape.untagged) (some a) (some b) λ _. (b, refl, good)
+
+    variant_encodes : (first nans k : ℕ) (values : Values)
+        → IfAny
+            (λ _.
+              GivesBytes (encode_variant D.target c shape nans k values) × (shape.inhabited ≡ true))
+            (encode_variant D.target c shape first k values)
+    variant_encodes first nans k values =
+        let P = λ (_ : Bytes).
+          GivesBytes (encode_variant D.target c shape nans k values) × (shape.inhabited ≡ true) in
+        let tagged = λ (b : Bytes). with_tag D.target c shape k b (tag_of_variant shape k) in
+        if_bound P (get_elem? shape.variants k) _ λ fields found.
+          if_bound P (encode_fields first fields values) tagged λ a e.
+            let each = all_at _ shape.variants k fields has.layouts found in
+            let (b, encodes, good) =
+              if_found (λ _. GivesBytes (encode_fields nans fields values)) e
+                (fields_give_bytes first nans fields values (
+                  all_weaken _ (λ (field : Field). Gives field.layout)
+                    (λ field (is : IsField field.layout). is.1.regular.gives_bytes) fields each)) in
+            (elim (tagged a) as (λ o. AlsoGives o (tagged b) → IfAny P o) [
+              | some _ ↦ λ it. ((it.0,
+                    ap (λ o. bind o λ own. bind (encode_fields nans own values) tagged) found
+                      ∙ ap (λ o. bind o tagged) encodes
+                      ∙ it.1,
+                    it.2),
+                  (shaped.writes k fields found (
+                    if_found (λ _. HaveValues fields) e
+                      (fields_have_values first fields values each))).0)
+              | none ↦ λ _. tt
+            ])
+              (tag_gives_bytes k a b good (tag_of_variant shape k))
+
+    value_encodes : (first nans : ℕ) (v : Value) (b : Bytes)
+        → let layout = aggregate_layout D.target c shape in
+          layout.encode first v ≡ some b
+          → GivesBytes (layout.encode nans v) × (shape.inhabited ≡ true)
+    value_encodes first nans (aggregate own k values) b =
+        let encoded = λ (n : ℕ). encode_variant D.target c shape n k values in
+        elim (same_type own c)
+          as (λ t.
+            cond t (encoded first) none ≡ some b
+            → GivesBytes (cond t (encoded nans) none) × (shape.inhabited ≡ true)) [
+              | true ↦ λ e.
+                  if_found (λ _. GivesBytes (encoded nans) × (shape.inhabited ≡ true)) e
+                    (variant_encodes first nans k values)
+              | false ↦ λ e. absurd (none-ne-some b e)
+            ]
+    value_encodes _ _ _ b = λ e. absurd (none-ne-some b e)
+
+    aggregate_is_layout : shape.size ≤ size_limit → IsLayout (aggregate_layout D.target c shape)
+    aggregate_is_layout small =
+        let layout = aggregate_layout D.target c shape in
+        record {
+          regular = record {
+            size_aligned = shaped.size_aligned;
+            niche_aligned = shaped.suitable.0;
+            gives_bytes = λ first nans v.
+                if_some (λ _. GivesBytes (layout.encode nans v)) (layout.encode first v)
+                  λ b e. (value_encodes first nans v b e).0;
+          };
+          modest = shaped.modest;
+          small = small;
+          inhabited = λ nans v b e. (value_encodes nans nans v b e).1;
+          harmless = shaped.suitable.1;
+        }
+
+    -- A struct of one integer, with a range of valid values. Packing could lower the integer's
+    -- alignment, but a packed type has no valid range.
+    mod _ (ty : IntTy) (offset kept : ℕ)
+        (one : [ [ int_field ty offset kept ] ] ≡ shape.variants)
+        (sized : shape.size ≡ width ty / 8)
+        (natural : PacksSuit → kept ≡ (int_layout D.target ty).align) where
+      no_nans : (first nans : ℕ) (v : Value)
+          → (aggregate_layout D.target c shape).encode first v
+            ≡ (aggregate_layout D.target c shape).encode nans v
+      no_nans first nans (aggregate own k values) =
+          let encoded = λ (variants : List (List Field)) (n index : ℕ) (vs : Values).
+            encode_variant D.target c (record shape { variants = variants }) n index vs in
+          let only : List (List Field) = [ [ int_field ty offset kept ] ] in
+          let alike : (index : ℕ) (vs : Values)
+              → encoded only first index vs ≡ encoded only nans index vs =
+            elim [
+              | zero ↦ elim [
+                | no_values ↦ refl
+                | next_value _ no_values ↦ refl
+                | next_value _ (next_value _ _) ↦ refl
+              ]
+              | suc _ ↦ λ _. refl
+            ] in
+          ap (λ o. cond (same_type own c) o none)
+            (subst (λ variants. encoded variants first k values ≡ encoded variants nans k values)
+              one (alike k values))
+      no_nans _ _ _ = refl
+
+      restricted_is_layout : (bounds : ℕ × ℕ)
+          → shape.size ≤ size_limit
+          → IsLayout (restricted D.target (some bounds) (aggregate_layout D.target c shape))
+      restricted_is_layout bounds small =
+          let plain = aggregate_layout D.target c shape in
+          let layout = restricted D.target (some bounds) plain in
+          let outside = if_outside D.target layout.niche in
+          let fits = (shaped.fits 0 _ (ap (λ list. get_elem? list 0) (sym one))).0 in
+          record {
+            regular = record {
+              size_aligned = shaped.size_aligned;
+              niche_aligned = λ packs.
+                  subst (λ n. NicheAligned shape.align (range 0 n)) (sym sized)
+                    λ valid a h. tag_of_size (width ty / 8) a valid (int_alignment ty) (
+                      subst (λ n. n % int_align D.target (width ty / 8) ≡ 0)
+                        (omega only (fits.0, sized))
+                        (subst (λ align. (a + offset) % align ≡ 0) (natural packs)
+                          (fits.1 valid a h)));
+              gives_bytes = λ first nans v.
+                  if_some (λ _. GivesBytes (layout.encode nans v)) (layout.encode first v)
+                    λ b e.
+                      let (a, encodes, passes) = bind_found (plain.encode first v) outside e in
+                      let (n, _, kept) =
+                        bind_found (read_number D.target.endianness shape.size (from_offset 0 a))
+                          (λ n. only_if (not (in_niche layout.niche n)) a) passes in
+                      let own = (value_encodes first first v a encodes).0 in
+                      (b, ap (λ o. bind o outside) (no_nans nans first v) ∙ e,
+                        subst AreBytes
+                          (some-injective own.0 a (sym own.1 ∙ encodes)
+                            ∙ (only_if_found (not (in_niche layout.niche n)) a kept).1)
+                          own.2);
+            };
+            modest = shaped.modest;
+            small = small;
+            inhabited = λ nans v b e.
+                let it = bind_found (plain.encode nans v) outside e in
+                (value_encodes nans nans v it.0 it.1).1;
+            harmless = λ empty. absurd (omega only (empty, sized, (int_small ty).0));
+          }
+
+  abbrev pub hiding : (hides : Bool) → Layout → Layout
+  hiding hides layout = record layout { niche = cond hides no_niche layout.niche }
+
+  hidden_is_layout :
+      (hides : Bool) (layout : Layout) → IsLayout layout → IsLayout (hiding hides layout)
+  hidden_is_layout false _ is = is
+  hidden_is_layout true layout is = record {
+    regular = record {
+      size_aligned = is.regular.size_aligned;
+      niche_aligned = λ _. no_niche_aligned layout.align;
+      gives_bytes = is.regular.gives_bytes;
+    };
+    modest = is.modest;
+    small = is.small;
+    inhabited = is.inhabited;
+    harmless = λ _. refl;
+  }
+
+  -- A union's layout is a `maybe_uninit` of its aggregate.
+  abbrev pub composed : Concrete → Shape → Layout
+  composed c shape =
+      cond (has_overlaid_fields D c) (overlaid_layout D.target c shape)
+        (aggregate_layout D.target c shape)
+
+  either_is_layout : (c : Concrete) (shape : Shape) (overlays : Bool)
+      → IsLayout (aggregate_layout D.target c shape)
+      → IsLayout
+          (cond overlays (overlaid_layout D.target c shape) (aggregate_layout D.target c shape))
+  either_is_layout _ _ false is = is
+  either_is_layout c shape true is = record {
+    regular = maybe_uninit_regular c (aggregate_layout D.target c shape) is.regular;
+    modest = is.modest;
+    small = is.small;
+    inhabited = λ _ _ _ _. refl;
+    harmless = λ _. refl;
+  }
+
+  realigned : (pack : Option ℕ) (layout : Layout)
+      → capped_layout pack layout ≡ record layout { align = (capped_layout pack layout).align }
+  realigned none _ = refl
+  realigned (some _) _ = refl
+
+  no_pack : (pack : Option ℕ) (valid : Option (ℕ × ℕ)) (bounds : ℕ × ℕ)
+      → valid ≡ some bounds
+      → ((most : ℕ) → pack ≡ some most → valid ≡ none)
+      → pack ≡ none
+  no_pack none _ _ _ _ = refl
+  no_pack (some most) _ bounds restricted never =
+      absurd (none-ne-some bounds (sym (never most refl) ∙ restricted))
+
+  -- ---- Every layout
+
+  -- A function that gives some of the types' own layouts.
+  pub record GivesLayouts (f : Concrete → Option Layout) : Type 0 where
+    pub proper : GivesProper f
+    pub lawful : (c : Concrete) (layout : Layout) → f c ≡ some layout → Lawful layout
+    pub layout : (c : Concrete) (layout : Layout) → f c ≡ some layout → IsLayout layout
+    pub scalars : (ty : Ty) (layout : Layout)
+        → f (scalar ty) ≡ some layout
+        → scalar_layout D.target ty ≡ some layout
+
+  pub record Arranged (f : Concrete → Option Layout) (c : Concrete) (repr : Repr) (shape : Shape)
+      : Type 0 where
+    pub types : List (List Concrete)
+    pub layouts : List (List Layout)
+    pub are_types : variants_of D c ≡ some types
+    pub laid_out : traverse (traverse f) types ≡ some layouts
+    pub usable : is_usable shape ≡ true
+    pub supported : is_supported D.target repr types shape ≡ true
+    pub is : arranged repr layouts ≡ shape
+
+  pub is_arranged :
+      (f : Concrete → Option Layout) (proper : GivesProper f) (id : ℕ) (arguments : GenericArgs)
+      (definition : TypeDefinition) (shape : Shape)
+      → D.types id ≡ some definition
+      → shape_by D f (instance_of id arguments) ≡ some shape
+      → Arranged f (instance_of id arguments) definition.repr shape
+  is_arranged f proper id arguments definition shape defined found =
+      let declared = variants_of D (instance_of id arguments) in
+      let finish = λ (repr : Repr) (types : List (List Concrete)).
+        bind (traverse (traverse f) types) (arrange D repr types) in
+      let repr = definition.repr in
+      let (types, are_types, more) = bind_found declared (finish repr) (
+        ap (λ o. bind o λ (d : TypeDefinition). bind declared (finish d.repr)) (sym defined)
+        ∙ found) in
+      let (layouts, laid_out, chosen) =
+        bind_found (traverse (traverse f) types) (arrange D repr types) more in
+      let own = arranged repr layouts in
+      let (passes, is) =
+        only_if_found (tags_differ own.tags && is_supported D.target repr types own) own chosen in
+      let both =
+        both_true D.target (tags_differ shape.tags) (is_supported D.target repr types shape) (
+          subst (λ (s : Shape). tags_differ s.tags && is_supported D.target repr types s ≡ true) is
+            passes) in
+      record {
+        types = types;
+        layouts = layouts;
+        are_types = are_types;
+        laid_out = laid_out;
+        usable = instance_is_usable D f proper id arguments shape found;
+        supported = both.1;
+        is = is;
+      }
+
+  max_align_is_power : (size : PointerSize)
+      → (exponent : ℕ) × (2 ^ exponent ≡ max_align (record D.target { pointer_size = size }))
+  max_align_is_power bits32 = (30, refl)
+  max_align_is_power bits64 = (62, refl)
+
+  asked_is_modest : (repr : Repr) (types : List (List Concrete)) (shape : Shape)
+      → is_supported D.target repr types shape ≡ true
+      → IsModest repr.align × (can_restrict types shape.size repr.valid ≡ true)
+  asked_is_modest repr types shape h =
+      let most = max_align D.target in
+      let (exponent, is_power) = max_align_is_power D.target.pointer_size in
+      let divides : most % repr.align ≡ 0 = grind_qf only h in
+      let which : (repr.align ≤ most) ⊎ (most < repr.align) = omega in
+      ((divides_power exponent repr.align (ap (λ n. n % repr.align) is_power ∙ divides),
+          elim which [
+            | inl low ↦ omega only (low, (word_facts D.target).1)
+            | inr high ↦
+                let clash : most ≡ 0 =
+                  sym (native.Nat.mod-eq_of_lt {n = most} {m = repr.align} high) ∙ divides in
+                absurd (omega only (clash, (word_facts D.target).1))
+          ]),
+        grind_qf only h)
+
+  -- A packing that the checks accept is a power of two, no larger than any alignment may be.
+  pack_is_modest : (repr : Repr) (types : List (List Concrete)) (shape : Shape)
+      → is_supported D.target repr types shape ≡ true
+      → (most : ℕ) → repr.pack ≡ some most
+      → IsValidTarget D.target
+      → IsModest (max 1 most)
+  pack_is_modest repr types shape h most given _ =
+      let passes = rw given at h in
+      let positive : 0 < most = grind_qf only passes in
+      let one_bit : Prim.Native.Nat.bit_and most (most - 1) ≡ 0 = grind_qf only passes in
+      let below : most ≤ max_align D.target = grind_qf only passes in
+      subst IsModest (omega only positive)
+        (has_one_bit most positive one_bit, omega only (below, (word_facts D.target).1))
+
+  mod _ (f : Concrete → Option Layout) (gives : GivesLayouts f) where
+    pub has_fields : (c : Concrete) (shape : Shape) → shape_by D f c ≡ some shape → HasFields shape
+    has_fields c shape e =
+        let it =
+          shape_is_good Lawful D f gives.lawful
+            (λ _ _ lawful. record {
+              is_local = lawful.is_local;
+              avoids_niche = lawful.avoids_niche;
+              niche_inside = lawful.niche_inside;
+            })
+            gives.proper c shape e in
+        record {
+          good = it.0;
+          lawful = it.1;
+          layouts =
+              (shape_is_good IsField D f
+                (λ ty layout found. (layout.align, gives.layout ty layout found))
+                (λ _ _ field. field) gives.proper c shape e).1;
+        }
+
+    abbrev pub Describes : Concrete → Shape → Type 0
+    Describes c shape =
+        WellShaped (has_overlaid_fields D c) shape
+        × IfAny
+            (λ types.
+              (k : ℕ)
+              → VariantMatches f (pack_of c) (get_elem? types k) (get_elem? shape.variants k))
+            (variants_of D c)
+
+    vector_size : (lane : Concrete) (count : ℕ) (layout : Layout)
+        → is_vector lane count ≡ true
+        → f lane ≡ some layout
+        → IsAlignment (count * layout.size)
+    vector_size (scalar ty) count layout h e =
+        if_found (λ (l : Layout). IsAlignment (count * l.size)) (gives.scalars ty layout e)
+          (lane_size ty count h)
+    vector_size _ _ _ h _ = absurd cc
+
+    pub well_shaped : (c : Concrete) (shape : Shape)
+        → shape_by D f c ≡ some shape
+        → shape.size ≤ size_limit
+        → Describes c shape
+    well_shaped (array_of element count) shape e _ =
+        let (layout, found, is) = bind_found (f element) (λ l. some (array_shape l count)) e in
+        let own = gives.layout element layout found in
+        subst (λ s. HasFields s → Describes (array_of element count) s)
+          (some-injective (array_shape layout count) shape is)
+          (λ has.
+            (array_shaped layout own layout.align (λ _. native.Nat.mod_self layout.align) count
+                (λ valid. (own.modest valid, all_aligned layout own count valid)) has,
+              elim [ zero ↦ elements_match f element layout found count 0 | suc _ ↦ tt ]))
+          (has_fields (array_of element count) shape e)
+    well_shaped (simd_of lane count) shape e small =
+        let aligned = λ (l : Layout). record (array_shape l count) { align = count * l.size } in
+        let (layout, checked, is) =
+          bind_found (bind (only_if (is_vector lane count) lane) f) (λ l. some (aligned l)) e in
+        let (element, passes, has_layout) =
+          bind_found (only_if (is_vector lane count) lane) f checked in
+        let (vector, same) = only_if_found (is_vector lane count) lane passes in
+        let found = ap f same ∙ has_layout in
+        let own = gives.layout lane layout found in
+        subst (λ (s : Shape). s.size ≤ size_limit → HasFields s → Describes (simd_of lane count) s)
+          (some-injective (aligned layout) shape is)
+          (λ fits has.
+            (array_shaped layout own (count * layout.size) (all_aligned layout own count) count
+                (λ _. ((vector_size lane count layout vector found,
+                    omega only (fits, (word_facts D.target).1)),
+                  native.Nat.mod_self (count * layout.size)))
+                has,
+              elim [ zero ↦ elements_match f lane layout found count 0 | suc _ ↦ tt ]))
+          small (has_fields (simd_of lane count) shape e)
+    well_shaped (instance_of id arguments) shape e _ =
+        let c = instance_of id arguments in
+        let (definition, defined, _) =
+          bind_found (D.types id)
+            (λ (d : TypeDefinition).
+              bind (variants_of D c)
+                λ types. bind (traverse (traverse f) types) (arrange D d.repr types))
+            e in
+        let repr = definition.repr in
+        let it = is_arranged f gives.proper id arguments definition shape defined e in
+        let declared = is_shape f gives.proper id arguments shape e in
+        let overlays : has_overlaid_fields D c ≡ is_overlaid repr =
+          ap
+            (λ (o : Option TypeDefinition). elim o as (λ _. Bool) [
+              | some d ↦ is_overlaid d.repr
+              | none ↦ false
+            ])
+            defined in
+        let packed : PackedNiches repr it.layouts = λ most given packs k fields found.
+          subst
+            (λ (s : Shape).
+              All (λ (field : Field). NicheAligned s.align (field_niche field).bytes) fields)
+            (sym it.is)
+            (packs.fields_aligned f id arguments definition most shape defined given e k fields
+              (ap (λ (s : Shape). get_elem? s.variants k) (sym it.is) ∙ found)) in
+        (subst (λ b. WellShaped b shape) (sym overlays)
+            (subst (λ s. is_usable s ≡ true → HasFields s → WellShaped (is_overlaid repr) s) it.is
+              (instance_shaped repr it.layouts
+                (traverse_found (All IsLayout) (traverse f) (traverse_found IsLayout f gives.layout)
+                  it.types it.layouts it.laid_out)
+                (asked_is_modest repr it.types shape it.supported).0
+                (pack_is_modest repr it.types shape it.supported) packed)
+              it.usable (has_fields c shape e)),
+          subst
+            (IfAny
+              λ types.
+                (k : ℕ)
+                → VariantMatches f (pack_of c) (get_elem? types k) (get_elem? shape.variants k))
+            (sym declared.are_types)
+            (variants_match f (pack_of c) declared.types declared.layouts shape.variants
+              declared.are_layouts declared.kept))
+    well_shaped _ shape e _ = absurd (none-ne-some shape e)
+
+    pub if_composite : (P : Layout → Type 0) (c : Concrete)
+        → ((shape : Shape)
+            → shape_by D f c ≡ some shape
+            → shape.size ≤ size_limit
+            → P (composed c shape))
+        → IfAny P (composite_layout D f c)
+    if_composite P c h =
+        let Q = λ (shape : Shape). P (composed c shape) in
+        if_bound P (bind (shape_by D f c) (if_small D)) (λ shape. some (composed c shape))
+          λ _ e. if_found Q e (
+            if_bound Q (shape_by D f c) (if_small D) λ shape found.
+              if_only Q (leb shape.size size_limit) (some shape)
+                λ small. h shape found ((native.Bool.leb-eq-true_iff _ _).0 small))
+
+    plain_is_layout : (c : Concrete) (shape : Shape)
+        → shape_by D f c ≡ some shape
+        → shape.size ≤ size_limit
+        → IsLayout (aggregate_layout D.target c shape)
+    plain_is_layout c shape e small =
+        aggregate_is_layout c shape (has_fields c shape e) (well_shaped c shape e small).0 small
+
+    composed_is_layout : (c : Concrete) (shape : Shape)
+        → shape_by D f c ≡ some shape
+        → shape.size ≤ size_limit
+        → IsLayout (composed c shape)
+    composed_is_layout c shape e small =
+        either_is_layout c shape (has_overlaid_fields D c) (plain_is_layout c shape e small)
+
+    abbrev OneInteger : List (List Field) → (size : ℕ) → Type 0
+    OneInteger variants size =
+        (ty : IntTy) × (offset : ℕ) × (kept : ℕ)
+        × ◌≡◌ {A = List (List Field)} [ [ int_field ty offset kept ] ] variants
+        × (size ≡ width ty / 8)
+        × (PacksSuit → kept ≡ (int_layout D.target ty).align)
+
+    one_field : (ty : IntTy) (size : ℕ) (pack : Option ℕ)
+        → size ≡ width ty / 8
+        → (PacksSuit → pack ≡ none)
+        → (variants : List (List Field))
+        → ((k : ℕ)
+            → VariantMatches f pack (get_elem? [ [ scalar (Ty.int ty) ] ] k) (get_elem? variants k))
+        → OneInteger variants size
+    one_field _ _ _ _ _ [] m = absurd (m 0)
+    one_field _ _ _ _ _ (_ ∷ _ ∷ _) m = absurd (m 1)
+    one_field _ _ _ _ _ [ [] ] m = absurd (m 0)
+    one_field _ _ _ _ _ [ _ ∷ _ ∷ _ ] m = absurd (m 0).1
+    one_field ty _ pack sized unpacked [ [ field ] ] m =
+        let (own, found, laid) = (m 0).0 in
+        let int = int_layout D.target ty in
+        let is : int ≡ own = some-injective int own (gives.scalars (Ty.int ty) own found) in
+        let kept = (capped_layout pack int).align in
+        let same : record int { align = kept } ≡ field.layout =
+          sym (realigned pack int) ∙ ap (capped_layout pack) is ∙ laid in
+        (ty, field.offset, kept,
+          λ j. [ [ record { offset = field.offset; layout = same j } ] ], sized,
+          λ packs. ap (λ (it : Option ℕ). (capped_layout it int).align) (unpacked packs))
+
+    one_integer : (bounds : ℕ × ℕ) (size : ℕ) (pack : Option ℕ) (types : List (List Concrete))
+        → can_restrict types size (some bounds) ≡ true
+        → (PacksSuit → pack ≡ none)
+        → (variants : List (List Field))
+        → ((k : ℕ) → VariantMatches f pack (get_elem? types k) (get_elem? variants k))
+        → OneInteger variants size
+    one_integer _ size pack [ [ scalar (Ty.int ty) ] ] h unpacked =
+        one_field ty size pack (grind_qf only h) unpacked
+    one_integer _ _ _ _ h _ = absurd (std.Bool.false≢true h)
+
+    -- A type with a valid range is no union, and has no packing.
+    narrowed_is_layout : (c : Concrete) (shape : Shape) (types : List (List Concrete))
+        → shape_by D f c ≡ some shape
+        → shape.size ≤ size_limit
+        → variants_of D c ≡ some types
+        → (valid : Option (ℕ × ℕ)) → can_restrict types shape.size valid ≡ true
+        → ((bounds : ℕ × ℕ)
+            → valid ≡ some bounds
+            → (has_overlaid_fields D c ≡ false) × (PacksSuit → pack_of c ≡ none))
+        → IsLayout (restricted D.target valid (composed c shape))
+    narrowed_is_layout c shape _ e small _ none _ _ = composed_is_layout c shape e small
+    narrowed_is_layout c shape types e small declared (some bounds) h plain =
+        let (flat, unpacked) = plain bounds refl in
+        let (shaped, matches) = well_shaped c shape e small in
+        let it = one_integer bounds shape.size (pack_of c) types h unpacked shape.variants (
+          if_found
+            (λ all.
+              (k : ℕ) → VariantMatches f (pack_of c) (get_elem? all k) (get_elem? shape.variants k))
+            declared matches) in
+        subst
+          (λ b.
+            IsLayout
+              (restricted D.target (some bounds)
+                (cond b (overlaid_layout D.target c shape) (aggregate_layout D.target c shape))))
+          (sym flat)
+          (restricted_is_layout c shape (has_fields c shape e) shaped it.0 it.1 it.2 it.3 it.4 it.5
+            bounds small)
+
+  pub if_instance : (P : Layout → Type 0) (depth : ℕ)
+      → GivesLayouts (layout_within D depth)
+      → (id : ℕ) (arguments : GenericArgs)
+      → ((definition : TypeDefinition) (shape : Shape)
+          → D.types id ≡ some definition
+          → shape_by D (layout_within D depth) (instance_of id arguments) ≡ some shape
+          → shape.size ≤ size_limit
+          → P (
+              hiding definition.hides_niche (
+                restricted D.target definition.repr.valid
+                  (composed (instance_of id arguments) shape))))
+      → IfAny P (layout_within D (suc depth) (instance_of id arguments))
+  if_instance P depth gives id arguments h = if_bound P (D.types id) _ λ definition defined.
+      let plain = composite_layout D (layout_within D depth) (instance_of id arguments) in
+      let narrowed = restricted D.target definition.repr.valid in
+      let Q = λ (l : Layout). P (hiding definition.hides_niche l) in
+      if_bound P (bind plain λ l. some (narrowed l)) (λ l. some (hiding definition.hides_niche l))
+        λ _ e. if_found Q e (
+          if_bound Q plain (λ l. some (narrowed l))
+            λ _ found.
+              if_found (λ l. Q (narrowed l)) found
+                (if_composite (layout_within D depth) gives (λ l. Q (narrowed l))
+                  (instance_of id arguments) λ shape. h definition shape defined))
+
+  one_deeper : (depth : ℕ)
+      → GivesLayouts (layout_within D depth)
+      → (c : Concrete) → IfAny IsLayout (layout_within D (suc depth) c)
+  one_deeper _ _ (scalar ty) = scalar_is_layout ty
+  one_deeper depth gives (maybe_uninit_of c) =
+      if_bound IsLayout (layout_within D depth c) (λ inner. some (maybe_uninit_layout c inner))
+        λ inner e.
+          let is = gives.layout c inner e in
+          record {
+            regular = maybe_uninit_regular c inner is.regular;
+            modest = is.modest;
+            small = is.small;
+            inhabited = λ _ _ _ _. refl;
+            harmless = λ _. refl;
+          }
+  one_deeper depth gives (array_of element count) =
+      if_composite (layout_within D depth) gives IsLayout (array_of element count)
+        (plain_is_layout _ gives (array_of element count))
+  one_deeper depth gives (simd_of lane count) =
+      if_composite (layout_within D depth) gives IsLayout (simd_of lane count)
+        (plain_is_layout _ gives (simd_of lane count))
+  one_deeper depth gives (instance_of id arguments) =
+      if_instance IsLayout depth gives id arguments λ definition shape defined e small.
+        let c = instance_of id arguments in
+        let repr = definition.repr in
+        let it =
+          is_arranged (layout_within D depth) (is_proper_within D depth) id arguments definition
+            shape defined e in
+        let overlays : has_overlaid_fields D c ≡ is_overlaid repr =
+          ap
+            (λ (o : Option TypeDefinition). elim o as (λ _. Bool) [
+              | some d ↦ is_overlaid d.repr
+              | none ↦ false
+            ])
+            defined in
+        let packed : pack_of c ≡ repr.pack =
+          ap
+            (λ (o : Option TypeDefinition). elim o as (λ _. Option ℕ) [
+              | some d ↦ d.repr.pack
+              | none ↦ none
+            ])
+            defined in
+        hidden_is_layout definition.hides_niche _ (
+          narrowed_is_layout _ gives c shape it.types e small it.are_types repr.valid
+            (asked_is_modest repr it.types shape it.supported).1
+            λ bounds restricted.
+              (overlays ∙ grind_qf only (it.supported, restricted),
+                λ packs.
+                  packed
+                  ∙ no_pack repr.pack repr.valid bounds restricted
+                      λ most given. packs.unrestricted id definition most defined given))
+  one_deeper _ _ _ = tt
+  pub gives_within : (depth : ℕ) → GivesLayouts (layout_within D depth)
+  gives_within zero = record {
+    proper = is_proper_within D zero;
+    lawful = λ _ layout e. absurd (none-ne-some layout e);
+    layout = λ _ layout e. absurd (none-ne-some layout e);
+    scalars = λ _ layout e. absurd (none-ne-some layout e);
+  }
+  gives_within (suc depth) = record {
+    proper = is_proper_within D (suc depth);
+    lawful = λ c _ e. subst LawfulIfAny e (lawful_within (suc depth) c);
+    layout = λ c _ e. if_found IsLayout e (one_deeper depth (gives_within depth) c);
+    scalars = λ _ _ e. e;
+  }

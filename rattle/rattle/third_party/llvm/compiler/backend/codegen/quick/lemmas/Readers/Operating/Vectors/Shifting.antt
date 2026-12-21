@@ -1,0 +1,292 @@
+-- ===-- X86ISelLowering.cpp - X86 DAG Lowering Implementation -------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- Shifts of lanes, step by step.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Operating.Lanes use WorksWhole
+from Rattle.flat.specs.Internal.Operating.Long use
+    OnNone, OnOne, OnThree, OnTwo, chosen, moved, on, spread
+from Rattle.flat.specs.Internal.Operating.Shifts use
+    IsShift, Shifts, ShiftsBy, ShiftsByBits, ShiftsIf, shifted
+from Rattle.flat.specs.Internal.Operating.Tops use IsSpreadOf
+from Rattle.flat.specs.Internal.Types use is_signed
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Going use
+    fact_lasts, goes_keeping, goes_less, moves_here
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Running use runs_as
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Writing use ends_before
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Lanes use long-lt, on-lt, selects, spreads
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Long use
+    any_how, lowers_so, on_made, one_then, picks_by, then_with_second, with_constant, works_on_two
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Shifted use
+    IsSmall, by_nothing, bytes_left, bytes_right, each_lane, low_counts, moved_lane, one_bit_more,
+    shifted-lt, signed_bytes_right, top_is_bit
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Tops use of_spread
+from Rattle.flat.types use data-Lowerer as Lowerer, data-Type as Written-Type, lanes-Work as Work
+from Rattle.flat_ir.specs.Lemmas.Numbers use by_width, width_is_few
+from Rattle.flat_ir.specs.Operators use is_width, lane_of
+from Rattle.flat_ir.specs.Program use is_among
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use covers_itself
+from Rattle.flat_rules.specs.Reading.Moving use nothing
+from Rattle.lanes_theory.specs.Lane use lane
+from Rattle.lanes_theory.specs.Lemmas.Words use lane-lt
+from Rattle.machine.specs.Sizes use width
+from Rattle.mir.specs.Meaning use binary_op_of, mode_of
+from Rattle.mir.types use operator-BinaryOp as BinaryOp, operator-Mode as Mode
+from Rattle.o3_lanes.specs.Lemmas.Numbers use lane-lanewise
+use Rattle.o3_lanes.specs.Lemmas.Shifting as Shared
+use Rattle.o3_lanes.specs.Operators
+from Rattle.o3_tracking.specs.Numbers use int_type
+from RattleLanguage.Operators use binary_mode
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lanes use lanewise
+from RattleLemmas.Proofs.Lanes.Joining use lanewise-lt
+from RattleLemmas.Widths use bits, bytes
+from RattleLists.Cases use by_test
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## By one amount
+
+pub at_once : {old new : Lowerer} (result operator size value amount : ℕ)
+    → IsShift operator × (is_width size ≡ true)
+    → OnOne old new result value (moved operator size amount)
+    → ShiftsBy old new result operator size value amount
+at_once _ operator size _ amount (shift, sized) moves = (_, moves,
+    λ x _ _.
+      (long-lt _, λ index inside. moved_lane size sized index inside operator amount x shift))
+
+mod _ {old first second new : Lowerer} {mask middle result value : ℕ} (amount : ℕ)
+    (few : amount < 8) where
+  pub goes_left :
+      OnNone old first mask (spread 8 (255 / 2 ^ amount * 0x0101010101010101))
+      → OnTwo first second middle value mask (on 13 1)
+      → OnOne second new result middle (moved 4 2 amount)
+      → ShiftsBy old new result 4 1 value amount
+  goes_left fills masks moves = (_, one_then (with_constant fills masks) moves,
+      λ x _ small. (long-lt _, λ index inside. bytes_left amount few x index small.0 inside))
+
+  pub goes_right :
+      OnOne old first middle value (moved 5 2 amount)
+      → OnNone first second mask (spread 8 (255 / 2 ^ amount * 0x0101010101010101))
+      → OnTwo second new result middle mask (on 13 1)
+      → ShiftsBy old new result 5 1 value amount
+  goes_right moves fills masks = (_, one_then moves (with_constant fills masks),
+      λ x _ _. (long-lt _, λ index inside. bytes_right amount few x index inside))
+
+-- The second is a value that was there before the first step.
+after_both : {old first second new : Lowerer} {mask middle result value n : ℕ} {f g : ℕ → ℕ → ℕ}
+    → OnNone old first mask n
+    → OnTwo first second middle value mask f
+    → OnTwo second new result middle mask g
+    → OnOne old new result value λ x. g (f x n) n
+after_both fills one two = with_constant fills (then_with_second one two)
+
+pub goes_right_signed :
+    {old first second third new : Lowerer} {far mask middle result value : ℕ} (amount : ℕ)
+    → amount < 8
+    → ShiftsBy old first far 5 1 value amount
+    → OnNone first second mask (spread 8 (128 / 2 ^ amount * 0x0101010101010101))
+    → OnTwo second third middle far mask (on 16 1)
+    → OnTwo third new result middle mask (on 1 1)
+    → ShiftsBy old new result 7 1 value amount
+goes_right_signed amount few (whole, moves, each) fills flips takes = (_,
+    one_then moves (after_both fills flips takes),
+    λ x y small. (long-lt _,
+      λ index inside.
+        signed_bytes_right amount few x (whole x) index (each x y small).0 inside
+          ((each x y small).1 index inside)))
+
+-- ## By the bits of each count
+
+mod _ (operator size : ℕ) (shift : IsShift operator) (few : IsSmall size) where
+  sized : is_width size ≡ true
+  sized = grind_qf only few
+
+  pub if_set : {old first second new : Lowerer} {mask other result value counts : ℕ} (bit : ℕ)
+      → bit < size + 2
+      → OnOne old first mask counts (moved 4 2 (8 * size - 1 - bit))
+      → ShiftsBy first second other operator size value (2 ^ bit)
+      → OnThree second new result mask other value (chosen size)
+      → ShiftsIf old new result operator size value counts bit
+  if_set bit early tests (whole, moves, each) picks = (_, picks_by tests moves picks,
+      λ x y small. (long-lt _,
+        λ index inside.
+          selects size sized index inside _ (whole x) x ((each x y small).0, small.0)
+          ∙ rw (top_is_bit size y bit index (few, early) inside, (each x y small).1 index inside)))
+
+  pub first_bit : {old new : Lowerer} {result value counts : ℕ}
+      → ShiftsIf old new result operator size value counts 0
+      → ShiftsByBits old new result operator size value counts 1
+  first_bit (whole, steps, each) = (whole, steps,
+      λ x y small. ((each x y small).0,
+        λ index inside.
+          let own = lane (lane_of size) x index in
+          let count = lane (lane_of size) y index in
+          let fits = lane-lt (lane_of size) x index in
+          let none : count % 2 ^ 0 ≡ 0 = omega only in
+          (each x y small).1 index inside
+          ∙ rw (none, by_nothing size own few fits operator shift) at
+              (one_bit_more size own few fits operator count 0 shift refl)))
+
+  pub next_bit : {old middle new : Lowerer} {so_far result value counts : ℕ} (bit : ℕ)
+      → is_among [ 0, 1, 2, 3 ] bit ≡ true
+      → ShiftsByBits old middle so_far operator size value counts bit
+      → ShiftsIf middle new result operator size so_far counts bit
+      → ShiftsByBits old new result operator size value counts (bit + 1)
+  next_bit bit among (early, before, had) (late, steps, each) = (_, then_with_second before steps,
+      λ x y small.
+        let (is_long, was) = had x y small in
+        let (also, now) = each (early x y) y (is_long, small.1) in
+        (also,
+          λ index inside.
+            now index inside
+            ∙ rw (was index inside) (
+                one_bit_more size _ few (lane-lt (lane_of size) x index) operator _ bit shift
+                  among)))
+
+-- ## By each count at once
+
+pub by_lanes :
+    {old first second new : Lowerer} {most low result value counts : ℕ} (operator size : ℕ)
+    → IsShift operator × ((size ≡ 4) ⊎ (size ≡ 8))
+    → OnNone old first most (spread 8 (cond (eqb size 4) 0x1F0000001F 0x3F))
+    → OnTwo first second low counts most (on 13 size)
+    → OnTwo second new result value low
+        (on (cond (eqb operator 4) 34 (cond (eqb operator 5) 35 36)) size)
+    → Shifts old new result operator size value counts
+by_lanes operator size (shift, large) fills masks moves = (_,
+    on_made (with_constant fills masks) moves,
+    λ x y small.
+      (on-lt (cond (eqb operator 4) 34 (cond (eqb operator 5) 35 36)) size x
+          (on 13 size y (spread 8 (cond (eqb size 4) 0x1F0000001F 0x3F))),
+        λ index inside.
+          each_lane size (grind_qf only large) index inside operator x _ shift
+          ∙ ap (shifted operator size _) (low_counts size y index large small.1 inside)))
+
+-- ## By a count that is known
+
+widths : (size : ℕ)
+    → is_width size ≡ true
+    → (bytes (width (lane_of size)) ≡ size)
+      × (bits (width (lane_of size)) ≡ 8 * size)
+      × ((n : ℕ) → n < 256 → (n % 256 ^ size ≡ n) × (n < 2 ^ bits (width (lane_of size))))
+widths =
+    by_width
+      (λ size.
+        (bytes (width (lane_of size)) ≡ size)
+        × (bits (width (lane_of size)) ≡ 8 * size)
+        × ((n : ℕ) → n < 256 → (n % 256 ^ size ≡ n) × (n < 2 ^ bits (width (lane_of size)))))
+      (refl, refl, λ _ small. omega only small) (refl, refl, λ _ small. omega only small)
+      (refl, refl, λ _ small. omega only small) (refl, refl, λ _ small. omega only small)
+
+knows_second : {old new : Lowerer} {result a b : ℕ} (size n : ℕ) {f : ℕ → ℕ} (other : ℕ → ℕ → ℕ)
+    → IsSpreadOf old.b b size n × (0 < n) × (n % 256 ^ size ≡ n)
+    → OnOne old new result a f
+    → OnTwo old new result a b λ x y. cond (eqb y (spread size n)) (f x) (other x y)
+knows_second {old} {b = b} size n _ (spread_of, positive, fits) moves =
+    lowers_so moves λ fit start (is_a, is_b).
+      let adds = start is_a in
+      record {
+        keeps = adds.keeps;
+        is_vector = adds.is_vector;
+        runs = runs_as adds.runs λ it _ _ ends going (x, y). moves_here it (
+            goes_less it (covers_itself it _ nothing)
+              (λ regs _ _ (here, (first, (second, _))).
+                let same =
+                  of_spread old fit.1 it regs (ends_before adds.runs.writes it.program ends).is_end
+                    here b size n y (is_b, spread_of) (positive, fits) second in
+                ((first, tt), grind_qf only same))
+              (goes_keeping it (fact_lasts it (eqb y (spread size n) ≡ true)) (going x))
+              λ _ _ _ (has, same). rw same has);
+      }
+
+pub by_known : {old new : Lowerer} {result value counts : ℕ} (operator size n : ℕ)
+    → IsShift operator × (is_width size ≡ true)
+    → IsSpreadOf old.b counts size n × (0 < n) × (n < 256)
+    → ShiftsBy old new result operator size value (n % (8 * size))
+    → Shifts old new result operator size value counts
+by_known operator size n (shift, sized) (spread_of, positive, small) (whole, moves, each) =
+    let w = lane_of size in
+    let (in_bytes, _, fits) = widths size sized in
+    let by_count = λ (x count : ℕ). shifted operator size x (count % (8 * size)) in
+    (_,
+      knows_second size n (lanewise 16 (width w) by_count) (spread_of, positive, (fits n small).0)
+        moves,
+      λ x y long.
+        by_test (eqb y (spread size n))
+          (λ same.
+            let is : y ≡ spread size n = grind_qf only same in
+            rw same ((each x y long).0,
+              λ index inside.
+                (each x y long).1 index inside
+                ∙ rw (is, spreads size sized index inside n (fits n small).1)))
+          λ other. rw other (lanewise-lt 16 (width w) by_count x y,
+            λ index inside.
+              lane-lanewise 16 w by_count x y index (rw in_bytes inside)
+              ∙ mod-eq_of_lt (shifted-lt size _ (lane-lt w x index) operator _ shift)))
+
+-- ## As a work
+
+mod _ {old new : Lowerer} (own : Written-Type) (a b result : ℕ) where
+  works_by : (operator : BinaryOp) (code : ℕ)
+      → IsShift code × ¬ (binary_mode (binary_op_of operator) ≡ Mir.any_nan)
+      → Operators.Shifts
+          (lane_of own.size)
+          (is_signed own.form)
+          (binary_op_of operator)
+          (shifted code own.size)
+      → Shifts old new result code (min own.size 8) a b
+      → (c : ℕ) → WorksWhole old new (Work.Computes operator) own a b c result
+  works_by operator code (shift, plain) (_, shifts) (whole, steps, each) c =
+      let w = lane_of own.size in
+      works_on_two (Work.Computes operator) own a b c result
+        (record any_how {
+          computes = λ _ x count. shifted code own.size x (count % bits (width w));
+        })
+        (omega only) steps
+        λ (_, sized). ((plain, λ _. shifts (int_type w (is_signed own.form))),
+          λ x y _ small.
+            let (is_long, lanes) =
+              rw (width_is_few own.size sized) at (each x y (small.0, small.1)) in
+            (is_long,
+              λ index inside.
+                lanes index inside
+                ∙ rw (widths own.size sized).1 (
+                    sym (mod-eq_of_lt (
+                      rw (← (widths own.size sized).1)
+                        (shifted-lt own.size _ (lane-lt w x index) code _ shift))))))
+
+  mod _ (mode : Mode) where
+    pub works_left :
+        Shifts old new result 4 (min own.size 8) a b
+        → (c : ℕ) → WorksWhole old new (Work.Computes (BinaryOp.Shl mode)) own a b c result
+    works_left =
+        works_by (BinaryOp.Shl mode) 4 (grind_qf, λ never. cc only never)
+          (Shared.shifts_left _ _ (mode_of mode))
+
+    pub works_right :
+        is_signed own.form ≡ false
+        → Shifts old new result 5 (min own.size 8) a b
+        → (c : ℕ) → WorksWhole old new (Work.Computes (BinaryOp.Shr mode)) own a b c result
+    works_right plain_lanes =
+        works_by (BinaryOp.Shr mode) 5 (grind_qf, λ never. cc only never)
+          (rw plain_lanes (Shared.shifts_right _ (mode_of mode)))
+
+    pub works_right_signed :
+        is_signed own.form ≡ true
+        → Shifts old new result 7 (min own.size 8) a b
+        → (c : ℕ) → WorksWhole old new (Work.Computes (BinaryOp.Shr mode)) own a b c result
+    works_right_signed signed =
+        works_by (BinaryOp.Shr mode) 7 (grind_qf, λ never. cc only never)
+          (rw signed (Shared.shifts_right_signed _ (mode_of mode)))

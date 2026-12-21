@@ -1,0 +1,377 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The contents of a save area: each component is a list of fields, about one per register. Unused
+-- bytes inside a field are stored as zero. SDM 1 13.5, APM 2 11.5.10.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size32Up}
+use X86.Base.Size.Size32Up.{b32, b64}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{pointersWide, restoreClearsSelectors, restoreKeepsPointers}
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature.{la57, misalignedSse, x87NoSelectors}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, [], addNat, divNat, eqBits, mulNat, ofDiscrete, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.CetMsr
+use X86.Msr.CetMsr.{CetMsr}
+use X86.Msr.CetMsr.CetMsr.{plSsp, uCet}
+use X86.Msr.MiscMsr
+use X86.Msr.MiscMsr.{MiscMsr}
+use X86.Msr.UintrMsr
+use X86.Msr.UintrMsr.{UintrMsr}
+use X86.Msr.UintrMsr.UintrMsr.{handler, misc, stackAdjust, uirr, uitt, upid}
+use X86.Msr.XsaveOffsets.{
+  XsaveFormat, XsaveFormat-extent, XsaveFormat-isCompacted, XsaveFormat-offset, mxcsrStart,
+}
+use X86.Sem.Fault.{gpIf, stuckUnless}
+use X86.Sem.Sem.{Sem, cpu, pure, quirk, shows, showsIf, ◌>>=◌, ◌>>◌}
+use X86.State.Cet
+use X86.State.Mode
+use X86.State.Mode.{Mode}
+use X86.State.Mxcsr
+use X86.State.Regs.{Gpr, Gpr-ofNumber, Regs, eqGpr, eqKReg}
+use X86.State.Segment.{ring3}
+use X86.State.Tiles
+use X86.State.Tiles.{TReg, Tile}
+use X86.State.Uintr
+use X86.State.X87
+use X86.State.X87.{X87, X87Control-ofBits, X87Control-toBits, X87Status-ofBits}
+use X86.Std.List
+
+-- The bits of MXCSR that may be set.
+unfoldable pub CpuModel-mxcsrMask : (c : CpuModel) → Bits 32
+CpuModel-mxcsrMask c = if CpuModel-has c misalignedSse then 0x2FFFF # 32 else 0xFFFF # 32
+
+-- An x87 selector as it is saved.
+unfoldable pub CpuModel-savedSelector : (c : CpuModel) (s : Bits 16) → Bits 16
+CpuModel-savedSelector c s = if CpuModel-has c x87NoSelectors then 0 # 16 else s
+
+abbrev pub RegUpdate : Type 0
+RegUpdate = Regs → Regs
+
+pub record XsaveField : Type 0 where
+  pub offset : Nat
+  pub bytes : Nat
+  -- Bytes above this many are reserved.
+  pub used : Nat
+  pub get : Regs → Bits 512
+  -- The effect of restoring a value, which may be refused.
+  pub parse : Bits 512 → Sem RegUpdate
+
+pub data XsaveComponent : Type 0 where
+  x87 sse avx bndregs bndcsr opmask zmmHi256 hi16Zmm pt pkru pasid : XsaveComponent
+  cetU cetS hdc uintr lbr hwp tilecfg tiledata apx : XsaveComponent
+
+instance abbrev pub eqXsaveComponent : DecidableEq XsaveComponent
+eqXsaveComponent = ofDiscrete hlevel
+
+-- How one instruction sees a save area.
+pub record XsaveView : Type 0 where
+  pub cpu : CpuModel
+  pub mode : Mode
+  pub pointers : Size32Up
+  pub format : XsaveFormat
+
+unfoldable pub parseMxcsr : (x : Bits 32) → Sem RegUpdate
+parseMxcsr x = do
+  gpIf (x &&& ~~~ CpuModel-mxcsrMask (← cpu) != 0 # 32)
+  pure λ r. record r { mxcsr = Mxcsr.ofBits x }
+
+-- R16 to R31.
+unfoldable pub extendedGpr : (i : Nat) → Gpr
+extendedGpr i = Gpr-ofNumber (16 + i)
+
+unfoldable pub XsaveField-plain :
+    {n : Nat} (offset bytes : Nat) (get : Regs → Bits n) (set : Bits n → RegUpdate) → XsaveField
+XsaveField-plain {n} offset bytes get set = record {
+  offset = offset;
+  bytes = bytes;
+  used = bytes;
+  get = λ r. Bits.zext 512 (get r);
+  parse = λ x. pure (set (Bits.zext n x));
+}
+
+unfoldable pub XsaveField-ofX87 :
+    {n : Nat} (offset bytes used : Nat) (get : X87 → Bits n) (set : Bits n → X87 → X87) → XsaveField
+XsaveField-ofX87 offset bytes used get set =
+    record (XsaveField-plain offset bytes (λ r. get r.x87) λ x r. record r { x87 = set x r.x87 }) {
+      used = used;
+    }
+
+unfoldable pub XsaveField-x87Words : XsaveField
+XsaveField-x87Words =
+    XsaveField-ofX87 0 6 5
+      (λ f. X87.shortTags f +++ X87.statusWord f +++ X87Control-toBits f.control)
+      λ x f. record (X87.withShortTags f (Bits.lane x 8 4)) {
+        control = X87Control-ofBits (Bits.lane x 16 0);
+        status = X87Status-ofBits (Bits.lane x 16 1);
+      }
+
+-- The width of an address (SDM 3A 4.5.3), which may be 57 bits even if that is not reported.
+unfoldable pub XsaveField-addressBits : Sem Nat
+XsaveField-addressBits = do
+  pure (if CpuModel-has (← cpu) la57 || (← shows pointersWide) then 57 else 48)
+
+unfoldable pub XsaveField-dataPointerBits : Sem Nat
+XsaveField-dataPointerBits = do
+  if (← quirk Quirk.dataPointerKeptWhole) then pure 64 else XsaveField-addressBits
+
+-- An offset with its selector, or a 64-bit offset alone, of which a restore sign-extends the low
+-- `kept` bits. On AMD it may clear the selector or keep all 64 bits. SDM 1 8.1.8, 3A 4.5.3.
+unfoldable pub XsaveField-pointer :
+    (a : XsaveView) (offset : Nat) (kept : Sem Nat) (address : X87 → Bits 64)
+    (selector : X87 → Bits 16) (set : Bits 64 → Bits 16 → X87 → X87)
+    → XsaveField
+XsaveField-pointer a offset kept address selector set = elim a.pointers [
+  | b32 ↦
+      let shown : X87 → Bits 16 = λ f. CpuModel-savedSelector a.cpu (selector f) in
+      record {
+        offset = offset;
+        bytes = 8;
+        used = 6;
+        get = λ r. Bits.zext 512 (shown r.x87 +++ Bits.zext 32 (address r.x87));
+        parse = λ x. do
+          dropped ←
+              showsIf restoreClearsSelectors (Mode.is64Bit a.mode && Bits.slice x 32 16 != 0 # 16)
+          let s = if dropped then 0 # 16 else Bits.slice x 32 16
+          pure λ r. record r { x87 = set (Bits.zext 64 (Bits.slice x 0 32)) s r.x87 };
+      }
+  | b64 ↦ record {
+    offset = offset;
+    bytes = 8;
+    used = 8;
+    get = λ r. Bits.zext 512 (address r.x87);
+    parse = λ x. do
+      width ← kept
+      let cut = Bits.sext 64 (Bits.zext width x)
+      whole ← showsIf restoreKeepsPointers (cut != Bits.zext 64 x)
+      pure λ r. record r { x87 = set (if whole then Bits.zext 64 x else cut) (0 # 16) r.x87 };
+  }
+]
+
+unfoldable pub XsaveField-x87Last : (a : XsaveView) → List XsaveField
+XsaveField-x87Last a =
+    [ XsaveField-ofX87 6 2 2 (λ x. x.lastOpcode) λ x f. record f { lastOpcode = x },
+      XsaveField-pointer a 8 XsaveField-addressBits (λ x. x.lastIp) (λ x. x.lastCs)
+        λ p s f. record f { lastIp = p; lastCs = s },
+      XsaveField-pointer a 16 XsaveField-dataPointerBits (λ x. x.lastData) (λ x. x.lastDs)
+        λ p s f. record f { lastData = p; lastDs = s } ]
+
+unfoldable pub XsaveField-stack : (i : Nat) → XsaveField
+XsaveField-stack i =
+    XsaveField-ofX87 (32 + 16 * i) 16 10 (λ x. X87.st x (record { depth = Bits.ofNat 3 i }))
+      λ x f. record f {
+        reg = Table.set f.reg (X87.physical f (record { depth = Bits.ofNat 3 i })) x;
+      }
+
+unfoldable pub XsaveField-mxcsr : (c : CpuModel) → XsaveField
+XsaveField-mxcsr c = record {
+  offset = mxcsrStart;
+  bytes = 8;
+  used = 8;
+  get = λ r. Bits.zext 512 (CpuModel-mxcsrMask c +++ Mxcsr.toBits r.mxcsr);
+  parse = λ x. parseMxcsr (Bits.zext 32 x);
+}
+
+-- The `len` bits from bit `lo` of `count` registers, starting with register `first`.
+unfoldable pub XsaveField-vectors : (start first count lo len : Nat) → List XsaveField
+XsaveField-vectors start first count lo len =
+    List.map
+      (λ i.
+        let v = Bits.ofNat 5 (first + i) in
+        XsaveField-plain (start + i * (len / 8)) (len / 8)
+          (λ r. Bits.slice (Table.get r.vec v) lo len)
+          λ x r. record r { vec = Table.set r.vec v (Bits.splice (Table.get r.vec v) lo x) })
+      (List.range count)
+
+-- Registers the model does not hold. Restoring a value that is not `modelled` is stuck.
+unfoldable pub XsaveField-absent : (bytes : Nat) (modelled : Bits 512 → Bool) → XsaveField
+XsaveField-absent bytes modelled = record {
+  offset = 0;
+  bytes = bytes;
+  used = bytes;
+  get = λ _. 0 # 512;
+  parse = λ x. do
+    stuckUnless (modelled x)
+    pure λ r. r;
+}
+
+unfoldable pub XsaveField-mask : (i : Nat) → XsaveField
+XsaveField-mask i =
+    XsaveField-plain (8 * i) 8 (λ r. Table.get r.mask (record { number = Bits.ofNat 3 i }))
+      λ x r. record r { mask = Table.set r.mask (record { number = Bits.ofNat 3 i }) x }
+
+-- Refuses what a write to the MSR refuses.
+unfoldable pub XsaveField-ofMsr :
+    (offset : Nat) (admit : CpuModel → Bits 64 → Sem Unit) (get : Regs → Bits 64)
+    (set : Bits 64 → RegUpdate)
+    → XsaveField
+XsaveField-ofMsr offset admit get set = record {
+  offset = offset;
+  bytes = 8;
+  used = 8;
+  get = λ r. Bits.zext 512 (get r);
+  parse = λ x. do
+    admit (← cpu) (Bits.zext 64 x)
+    pure (set (Bits.zext 64 x));
+}
+
+unfoldable pub XsaveField-ofCet : (offset : Nat) (reg : CetMsr) → XsaveField
+XsaveField-ofCet offset reg =
+    XsaveField-ofMsr offset (λ c x. CetMsr.admit c x reg) (λ x. CetMsr.read x.cet reg)
+      λ x r. record r { cet = CetMsr.assign r.cet x reg }
+
+unfoldable pub XsaveField-ofUintr : (offset : Nat) (reg : UintrMsr) → XsaveField
+XsaveField-ofUintr offset reg =
+    XsaveField-ofMsr offset (λ c x. UintrMsr.admit c x reg) (λ x. UintrMsr.read x.uintr reg)
+      λ x r. record r { uintr = UintrMsr.assign r.uintr x reg }
+
+-- The top bit of the word it shares with a 5-byte register.
+unfoldable pub XsaveField-uintrFlag : XsaveField
+XsaveField-uintrFlag = record {
+  offset = 21;
+  bytes = 3;
+  used = 3;
+  get = λ r. Bits.ofFlags 512 [ (23, r.uintr.uif) ];
+  parse = λ x. do
+    gpIf (Bits.slice x 0 23 != 0 # 23)
+    pure λ r. record r { uintr.uif = Bits.bit x 23 };
+}
+
+-- An unsupported configuration restores as the initial one. SDM 1 13.5.14.
+unfoldable pub XsaveField-tileShapes : XsaveField
+XsaveField-tileShapes =
+    XsaveField-plain 0 64 (λ r. Tiles.config r.tiles)
+      λ x r. record r {
+        tiles = Tiles.withConfig r.tiles (if Tiles.configures x then x else 0 # 512);
+      }
+
+unfoldable pub XsaveField-tileRow : (i : Nat) → XsaveField
+XsaveField-tileRow i =
+    let t : TReg = record { number = Bits.ofNat 3 (i / 16) } in
+    let tile : Regs → Tile = λ r. Table.get r.tiles.tile t in
+    XsaveField-plain (64 * i) 64 (λ r. Table.get (tile r).row (Bits.ofNat 4 i))
+      λ x r. record r {
+        tiles = Tiles.withRows r.tiles t (Table.set (tile r).row (Bits.ofNat 4 i) x);
+      }
+
+unfoldable pub XsaveField-extended : (i : Nat) → XsaveField
+XsaveField-extended i =
+    XsaveField-plain (8 * i) 8 (λ r. Table.get r.gpr (extendedGpr i))
+      λ x r. record r { gpr = Table.set r.gpr (extendedGpr i) x }
+
+unfoldable pub XsaveComponent-number : XsaveComponent → Nat
+XsaveComponent-number x87 = 0
+XsaveComponent-number sse = 1
+XsaveComponent-number avx = 2
+XsaveComponent-number bndregs = 3
+XsaveComponent-number bndcsr = 4
+XsaveComponent-number opmask = 5
+XsaveComponent-number zmmHi256 = 6
+XsaveComponent-number hi16Zmm = 7
+XsaveComponent-number pt = 8
+XsaveComponent-number pkru = 9
+XsaveComponent-number pasid = 10
+XsaveComponent-number cetU = 11
+XsaveComponent-number cetS = 12
+XsaveComponent-number hdc = 13
+XsaveComponent-number uintr = 14
+XsaveComponent-number lbr = 15
+XsaveComponent-number hwp = 16
+XsaveComponent-number tilecfg = 17
+XsaveComponent-number tiledata = 18
+XsaveComponent-number apx = 19
+
+unfoldable pub XsaveComponent-isIn : (k : XsaveComponent) (set : Bits 64) → Bool
+XsaveComponent-isIn k set = Bits.bit set (XsaveComponent-number k)
+
+unfoldable pub XsaveComponent-among : (set : Bits 64) → List XsaveComponent
+XsaveComponent-among set = List.filter (λ x. XsaveComponent-isIn x set) [ x87, sse, avx, bndregs,
+    bndcsr, opmask, zmmHi256, hi16Zmm, pt, pkru, pasid, cetU, cetS, hdc, uintr, lbr, hwp, tilecfg,
+    tiledata, apx ]
+
+unfoldable pub XsaveComponent-toBits : (ks : List XsaveComponent) → Bits 64
+XsaveComponent-toBits ks = Bits.ofFlags 64 (List.map (λ k. (XsaveComponent-number k, true)) ks)
+
+-- The model keeps the component's state. It keeps none for monitoring and power controls.
+unfoldable pub XsaveComponent-tracked : (k : XsaveComponent) → Bool
+XsaveComponent-tracked k = ! List.contains [ pt, hdc, lbr, hwp ] k
+
+-- Offsets are from the start of the component. The x87 stack is restored after the word that
+-- gives its top. Only the compacted layout treats MXCSR like the rest of its component.
+-- The retired MPX registers stay zero and tracing stays off.
+unfoldable pub XsaveComponent-contents : (a : XsaveView) → XsaveComponent → List XsaveField
+XsaveComponent-contents a x87 =
+    XsaveField-x87Words ∷ XsaveField-x87Last a ++ List.map XsaveField-stack (List.range 8)
+XsaveComponent-contents a sse =
+    (if XsaveFormat-isCompacted a.format then [ XsaveField-mxcsr a.cpu ] else [])
+    ++ XsaveField-vectors 160 0 (Mode.lowVectors a.mode) 0 128
+XsaveComponent-contents a avx = XsaveField-vectors 0 0 (Mode.lowVectors a.mode) 128 128
+XsaveComponent-contents a bndregs = [ XsaveField-absent 64 (◌== 0 # 512) ]
+XsaveComponent-contents a bndcsr = [ XsaveField-absent 16 (◌== 0 # 512) ]
+XsaveComponent-contents a opmask = List.map XsaveField-mask (List.range 8)
+XsaveComponent-contents a zmmHi256 = XsaveField-vectors 0 0 (Mode.lowVectors a.mode) 256 256
+XsaveComponent-contents a hi16Zmm =
+    if Mode.is64Bit a.mode then XsaveField-vectors 0 16 16 0 512 else []
+XsaveComponent-contents a pkru = [ XsaveField-plain 0 4 (λ x. x.pkru) λ x r. record r { pkru = x } ]
+XsaveComponent-contents a pasid =
+    [ XsaveField-ofMsr 0 (λ x y. MiscMsr.admit x y MiscMsr.pasid) (λ x. x.pasid)
+        λ x r. record r { pasid = x } ]
+XsaveComponent-contents a pt = [ XsaveField-absent 8 λ x. ! Bits.bit x 0 ]
+XsaveComponent-contents a hdc = [ XsaveField-absent 8 λ _. true ]
+XsaveComponent-contents a lbr = [ XsaveField-absent 8 λ _. true ]
+XsaveComponent-contents a hwp = [ XsaveField-absent 8 λ _. true ]
+XsaveComponent-contents a cetU = [ XsaveField-ofCet 0 uCet, XsaveField-ofCet 8 (plSsp ring3) ]
+XsaveComponent-contents a cetS =
+    List.map (λ i. XsaveField-ofCet (8 * i) (plSsp (Bits.ofNat 2 i))) (List.range 3)
+XsaveComponent-contents a uintr = [ XsaveField-ofUintr 0 handler, XsaveField-ofUintr 8 stackAdjust,
+    record (XsaveField-ofUintr 16 misc) { bytes = 5 }, XsaveField-uintrFlag,
+    XsaveField-ofUintr 24 upid, XsaveField-ofUintr 32 uirr, XsaveField-ofUintr 40 uitt ]
+XsaveComponent-contents a tilecfg = [ XsaveField-tileShapes ]
+XsaveComponent-contents a tiledata = List.map XsaveField-tileRow (List.range 128)
+XsaveComponent-contents a apx = List.map XsaveField-extended (List.range 16)
+
+unfoldable pub XsaveComponent-start : (a : XsaveView) (k : XsaveComponent) → Nat
+XsaveComponent-start a k = XsaveFormat-offset a.format a.cpu (XsaveComponent-number k)
+
+unfoldable pub XsaveComponent-fields : (a : XsaveView) (k : XsaveComponent) → List XsaveField
+XsaveComponent-fields a k =
+    List.map (λ (c : XsaveField). record c { offset = XsaveComponent-start a k + c.offset })
+      (XsaveComponent-contents a k)
+
+unfoldable pub XsaveComponent-agrees : (a : XsaveView) (r s : Regs) (k : XsaveComponent) → Bool
+XsaveComponent-agrees a r s k =
+    List.all
+      (XsaveComponent-contents (record a { pointers = b32 }) k
+        ++ XsaveComponent-contents (record a { pointers = b64 }) k)
+      λ c. c.get r == c.get s
+
+unfoldable pub XsaveView-extent : (a : XsaveView) (set : Bits 64) → Nat
+XsaveView-extent a set = XsaveFormat-extent a.format a.cpu set
+
+-- The standard layout moves MXCSR whenever SSE or AVX state is requested.
+unfoldable pub XsaveView-looseFields :
+    (a : XsaveView) (requested : List XsaveComponent) → List XsaveField
+XsaveView-looseFields a requested =
+    if ! XsaveFormat-isCompacted a.format && List.any requested (List.contains [ sse, avx ])
+    then [ XsaveField-mxcsr a.cpu ]
+    else []
+
+-- Every component in its initial state. SDM 1 13.6.
+unfoldable pub Regs-xsaveInitial : (r : Regs) → Regs
+Regs-xsaveInitial r = record r {
+  gpr = List.foldl (λ t i. Table.set t (extendedGpr i) (0 # 64)) r.gpr (List.range 16);
+  vec = Table.const (0 # 512);
+  mask = Table.const (0 # 64);
+  x87 = X87.initial;
+  mxcsr = Mxcsr.initial;
+  tiles = Tiles.initial;
+  pkru = 0 # 32;
+  pasid = 0 # 64;
+  cet = Cet.initial;
+  uintr = Uintr.initial;
+}

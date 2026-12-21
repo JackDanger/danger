@@ -1,0 +1,537 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas about propagation's stack of events.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Meaning use operand_of, project, ty_of
+from Rattle.mir.types use rvalue-Operand as MirOperand, rvalue-Projection as Projection
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use place_whole
+from Rattle.mir_optimizer.specs.Lemmas.Lists use unmapped_at
+from Rattle.mir_optimizer.specs.Propagating.Facts use
+    Among, AreTimes, Every, Has, HasEach, HasField, HasNames, HasPlace, IsAt, IsFresh, IsRecorded,
+    IsUnchanged, KnowsOf, StepIsUnchanged, Tells, after_assigning, assigned_at, claims, facts_of,
+    field_claims, forget, forget_all, latest_at, learn, onto, place_at
+from Rattle.mir_optimizer.specs.Traversal.Scoping use PlaceNames, below
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsEvent use Event
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsFact use Fact as Recorded
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsPlaceBuf use PlaceBuf
+from Rattle.mir_optimizer.types use passes-propagate-facts-Fact as Recorded-variants
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Local, Operand, Place, copy, deref, element_of, field_of, further, unaligned
+from RattleLists.Cases use by_test
+from RattleMirOptimizer.Proofs.Locals.Numbers use and_true
+from RattleMirOptimizer.Propagate use
+    Assigned, Fact, Facts, Implies, IsBuilt, Knows, has_field, ignores, operand_ignores,
+    place_ignores
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use
+    get_elem?, get_elem? as slice_get, get_or, get_or-set-ne, get_or-set_same, length, length-map,
+    length-set, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option as Maybe, none as None, none-ne-some, some, some as Some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  pub onto_last :
+      (items stack : List A) (last : A) → onto (items ++ [ last ]) stack ≡ last ∷ onto items stack
+  onto_last [] _ _ = refl
+  onto_last (first ∷ rest) stack last = onto_last rest (first ∷ stack) last
+
+  pub onto_length : (items stack : List A) → length (onto items stack) ≡ length items + length stack
+  onto_length [] _ = omega
+  onto_length (first ∷ rest) stack = omega only (onto_length rest (first ∷ stack))
+
+pub onto_is_at : (items stack : List Event) (index time : ℕ) (event : Event)
+    → ((slice_get items index ≡ Some event) × (index + length stack ≡ time)) ⊎ IsAt stack time event
+    → IsAt (onto items stack) time event
+onto_is_at [] _ _ _ _ (inl h) = absurd (grind_qf only h.0)
+onto_is_at [] _ _ _ _ (inr h) = h
+onto_is_at (first ∷ rest) stack zero time event (inl h) =
+    onto_is_at rest (first ∷ stack) 0 time event (inr (inl (omega only h.1, cc only h.0)))
+onto_is_at (first ∷ rest) stack (suc index) time event (inl h) =
+    onto_is_at rest (first ∷ stack) index time event (inl (h.0, omega only h.1))
+onto_is_at (first ∷ rest) stack _ time event (inr h) =
+    onto_is_at rest (first ∷ stack) 0 time event (inr (inr h))
+
+at_is_early :
+    (events : List Event) (time : ℕ) (event : Event) → IsAt events time event → time < length events
+at_is_early [] _ _ never = absurd never
+at_is_early (_ ∷ _) _ _ (inl h) = omega only h.0
+at_is_early (_ ∷ earlier) time event (inr h) = omega only (at_is_early earlier time event h)
+
+pub assigned_early : (events : List Event) (x : Local) → assigned_at events x ≤ length events
+assigned_early [] _ = omega only
+assigned_early (_ ∷ earlier) x = grind_qf only (assigned_early earlier x)
+
+pub latest_event : (events : List Event) (x : Local) (time : ℕ)
+    → latest_at events x ≡ Some time
+    → (time < length events)
+      × (assigned_at events x ≤ suc time)
+      × ((event : Event) → IsAt events time event → event.local ≡ x)
+latest_event [] _ _ never = absurd (cc only never)
+latest_event (last ∷ earlier) x time found =
+    by_test (eqb x last.local)
+      (λ here.
+        let now : length earlier ≡ time = cc only (rw here at found) in
+        (omega only now, grind_qf only (now, assigned_early earlier x),
+          λ event. elim [
+            | inl (_, same) ↦ rw (← same) (grind_qf only here)
+            | inr older ↦ absurd (omega only (now, at_is_early earlier time event older))
+          ]))
+      λ other.
+        let (early, before, about) = latest_event earlier x time (rw other at found) in
+        (omega only early, grind_qf only (other, before),
+          λ event. elim [
+            | inl (now, _) ↦ absurd (omega only (now, early))
+            | inr older ↦ about event older
+          ])
+
+pub holds_at : (P : Event → Type 0) (events : List Event) (time : ℕ) (event : Event)
+    → All P events
+    → IsAt events time event
+    → P event
+holds_at _ [] _ _ _ never = absurd never
+holds_at P (_ ∷ _) _ _ all (inl h) = subst P h.1 all.0
+holds_at P (_ ∷ earlier) time event all (inr h) = holds_at P earlier time event all.1 h
+
+mod _ (count : ℕ) where
+  pub has_at : (all : List MirOperand) (index : ℕ) (it : MirOperand)
+      → HasEach count all
+      → slice_get all index ≡ Some it
+      → Has count it
+  has_at [] _ _ _ never = absurd (cc only never)
+  has_at (first ∷ _) zero it each found =
+      let same : first ≡ it = cc only found in subst (Has count) same each.0
+  has_at (_ ∷ rest) (suc index) it each found = has_at rest index it each.1 found
+
+  pub names_of_place : (it : PlaceBuf) → HasPlace count it → PlaceNames (below count) (place_at it)
+  names_of_place it h =
+      place_whole (below count) (deref (operand_of it.pointer) (ty_of it.ty)) it.steps (h.0, tt) h.1
+
+  pub has_field_lem : (fact : Recorded) (variant index : ℕ) (field : MirOperand)
+      → HasNames count fact
+      → HasField fact variant index field
+      → Has count field
+  has_field_lem (Recorded-variants.Construct _ fields) _ index field each found =
+      has_at fields index field each found.1
+  has_field_lem _ _ _ _ _ never = absurd never
+
+mod _ (events : List Event) (times : List ℕ) (latest : List (Maybe ℕ)) (last : Event) where
+  pub times_after_push :
+      AreTimes events times latest
+      → length events + 1 < 2 ^ 32
+      → last.previous ≡ (get_or times last.local 0, get_or latest last.local None)
+      → AreTimes
+          (last ∷ events)
+          (set times last.local (cond last.is_assignment (length events + 1) last.previous.0))
+          (set latest last.local (Some (length events)))
+  times_after_push old room previous =
+      let time = cond last.is_assignment (length events + 1) last.previous.0 in
+      let same = length-set times last.local time in
+      record {
+        counts = (length-set latest last.local _ ∙ old.counts.0 ∙ sym same, omega only room);
+        is_chained = rw same (λ inside. rw previous (old.each last.local inside), old.is_chained);
+        each = λ x below.
+            let inside : x < length times = omega only (below, same) in
+            let (had, was) = old.each x inside in
+            by_test (eqb x last.local)
+              (λ here.
+                let is : x ≡ last.local = grind_qf only here in
+                rw is
+                  (get_or-set_same times last.local time 0 (rw is at inside)
+                      ∙ grind_qf only (previous, rw is at had),
+                    get_or-set_same latest last.local _ None (omega only (inside, is, old.counts.0))
+                      ∙ grind_qf only))
+              λ other.
+                let differs : ¬ (last.local ≡ x) = grind_qf only other in
+                (get_or-set-ne times last.local x time 0 differs ∙ grind_qf only (other, had),
+                  get_or-set-ne latest last.local x _ None differs ∙ rw other was);
+      }
+
+  pub times_after_pop :
+      AreTimes (last ∷ events) times latest
+      → AreTimes events
+          (set times last.local last.previous.0)
+          (set latest last.local last.previous.1)
+  times_after_pop old =
+      let same = length-set times last.local last.previous.0 in
+      record {
+        counts =
+            (length-set latest last.local _ ∙ old.counts.0 ∙ sym same, omega only old.counts.1);
+        is_chained = rw same old.is_chained.1;
+        each = λ x below.
+            let inside : x < length times = omega only (below, same) in
+            let (had, was) = old.each x inside in
+            by_test (eqb x last.local)
+              (λ here.
+                let is : x ≡ last.local = grind_qf only here in
+                let (time, event) = old.is_chained.0 (rw is at inside) in
+                rw is (get_or-set_same times last.local _ 0 (rw is at inside) ∙ time,
+                  get_or-set_same latest last.local _ None (omega only (inside, is, old.counts.0))
+                    ∙ event))
+              λ other.
+                let differs : ¬ (last.local ≡ x) = grind_qf only other in
+                (get_or-set-ne times last.local x _ 0 differs ∙ grind_qf only (other, had),
+                  get_or-set-ne latest last.local x _ None differs ∙ rw other at was);
+      }
+
+pub knows_of_among : (facts : Facts) (x : Local) (fact : Fact)
+    → Among {A = Local × Fact} (x, fact) facts
+    → Knows facts x fact
+knows_of_among [] _ _ h = absurd h
+knows_of_among (_ ∷ _) _ _ (inl same) = record { position = 0; found = ap some same }
+knows_of_among (_ ∷ rest) x fact (inr h) =
+    let it = knows_of_among rest x fact h in record { position = suc it.position; found = it.found }
+
+pub among_of_knows : {facts : Facts} {x : Local} {fact : Fact}
+    → Knows facts x fact
+    → Among {A = Local × Fact} (x, fact) facts
+among_of_knows {facts} {x} {fact} knows = by_position facts knows.position knows.found
+  where
+    by_position : (list : Facts) (position : ℕ)
+        → get_elem? list position ≡ some (x, fact)
+        → Among {A = Local × Fact} (x, fact) list
+    by_position [] _ found = none-ne-some _ found
+    by_position (_ ∷ _) zero found = inl (some-injective _ _ found)
+    by_position (_ ∷ rest) (suc position) found = inr (by_position rest position found)
+
+abbrev pub spares : Local → Local × Fact → Bool
+spares x it = not (eqb it.0 x) && ignores x it.1
+
+among_if : {A : Type 0} (a first : A) (rest : List A) (test : Bool)
+    → Among a (cond test (first ∷ rest) rest)
+    → ((test ≡ true) × (first ≡ a)) ⊎ Among a rest
+among_if _ _ _ true (inl same) = inl (refl, same)
+among_if _ _ _ true (inr h) = inr h
+among_if _ _ _ false h = inr h
+
+if_among : {A : Type 0} (a first : A) (rest : List A) (test : Bool)
+    → ((test ≡ true) × (first ≡ a)) ⊎ Among a rest
+    → Among a (cond test (first ∷ rest) rest)
+if_among _ _ _ true (inl h) = inl h.1
+if_among _ _ _ true (inr h) = inr h
+if_among _ _ _ false (inl h) = absurd (std.Bool.false≢true h.0)
+if_among _ _ _ false (inr h) = h
+
+mod _ (x : Local) (it : Local × Fact) where
+  pub in_forget :
+      (facts : Facts) → Among it (forget x facts) → Among it facts × (spares x it ≡ true)
+  in_forget [] h = absurd h
+  in_forget (first ∷ rest) h =
+      let later = in_forget rest in
+      elim (among_if it first (forget x rest) (spares x first) h) [
+        | inl (passes, same) ↦ (inl same, ap (spares x) (sym same) ∙ passes)
+        | inr other ↦ (inr (later other).0, (later other).1)
+      ]
+
+  pub forget_keeps :
+      spares x it ≡ true → (facts : Facts) → Among it facts → Among it (forget x facts)
+  forget_keeps _ [] h = h
+  forget_keeps passes (first ∷ rest) (inl same) =
+      if_among it first (forget x rest) (spares x first) (inl (ap (spares x) same ∙ passes, same))
+  forget_keeps passes (first ∷ rest) (inr h) =
+      if_among it first (forget x rest) (spares x first) (inr (forget_keeps passes rest h))
+
+  mod _ (test : Fact → Bool) (facts : Facts) where
+    abbrev pub IsLearned : List Fact → Type 0
+    IsLearned list = ((x ≡ it.0) × (test it.1 ≡ true) × Among it.1 list) ⊎ Among it facts
+
+    pub in_learn : (list : List Fact) → Among it (learn x test list facts) → IsLearned list
+    in_learn [] h = inr h
+    in_learn (first ∷ rest) h =
+        let later = in_learn rest in
+        elim (among_if it (x, first) (learn x test rest facts) (test first) h) [
+          | inl (passes, same) ↦ inl (ap (λ (pair : Local × Fact). pair.0) same,
+              ap (λ (pair : Local × Fact). test pair.1) (sym same) ∙ passes,
+              inl (ap (λ (pair : Local × Fact). pair.1) same))
+          | inr other ↦ elim (later other) [ inl (a, b, d) ↦ inl (a, b, inr d) | inr old ↦ inr old ]
+        ]
+
+    pub learn_has : (list : List Fact) → IsLearned list → Among it (learn x test list facts)
+    learn_has [] (inl h) = absurd h.2
+    learn_has [] (inr h) = h
+    learn_has (first ∷ rest) (inl (a, b, inl same)) =
+        if_among it (x, first) (learn x test rest facts) (test first)
+          (inl (ap test same ∙ b, λ i. (a i, same i)))
+    learn_has (first ∷ rest) (inl (a, b, inr h)) =
+        if_among it (x, first) (learn x test rest facts) (test first)
+          (inr (learn_has rest (inl (a, b, h))))
+    learn_has (first ∷ rest) (inr h) =
+        if_among it (x, first) (learn x test rest facts) (test first) (inr (learn_has rest (inr h)))
+
+pub implies_by : (more fewer : Facts)
+    → ((it : Local × Fact) → Among it fewer → Among it more)
+    → Implies more fewer
+implies_by more _ each = record {
+  has = λ x fact knows. knows_of_among more x fact (each (x, fact) (among_of_knows knows));
+}
+
+pub implies_itself : {facts : Facts} → Implies facts facts
+implies_itself = record { has = λ _ _ knows. knows }
+
+pub implies_twice : {a b d : Facts} → Implies a b → Implies b d → Implies a d
+implies_twice first second = record {
+  has = λ x fact knows. first.has x fact (second.has x fact knows);
+}
+
+in_joined : (it : Local × Fact) (first second : Facts)
+    → (Among it (first ++ second) → Among it first ⊎ Among it second)
+      × (Among it first ⊎ Among it second → Among it (first ++ second))
+in_joined _ [] _ = (λ h. inr h, elim [ inl never ↦ absurd never | inr h ↦ h ])
+in_joined it (_ ∷ rest) second =
+    let (parts, joins) = in_joined it rest second in
+    (elim [
+      | inl same ↦ inl (inl same)
+      | inr h ↦ elim (parts h) [ inl early ↦ inl (inr early) | inr late ↦ inr late ]
+    ],
+      elim [
+        | inl (inl same) ↦ inl same
+        | inl (inr early) ↦ inr (joins (inl early))
+        | inr late ↦ inr (joins (inr late))
+      ])
+
+pub implies_first : (first second : Facts) → Implies (first ++ second) first
+implies_first first second = implies_by _ _ λ it h. (in_joined it first second).1 (inl h)
+
+pub implies_second : (first second : Facts) → Implies (first ++ second) second
+implies_second first second = implies_by _ _ λ it h. (in_joined it first second).1 (inr h)
+
+pub implies_both : {more first second : Facts}
+    → Implies more first
+    → Implies more second
+    → Implies more (first ++ second)
+implies_both {first = first} {second} p q = record {
+  has = λ x fact knows. elim ((in_joined (x, fact) first second).0 (among_of_knows knows)) [
+    | inl h ↦ p.has x fact (knows_of_among first x fact h)
+    | inr h ↦ q.has x fact (knows_of_among second x fact h)
+  ];
+}
+
+pub implies_each : {a b d e : Facts} → Implies a d → Implies b e → Implies (a ++ b) (d ++ e)
+implies_each {a} {b} p q =
+    implies_both (implies_twice (implies_first a b) p) (implies_twice (implies_second a b) q)
+
+pub implies_nothing : {facts : Facts} → Implies facts []
+implies_nothing = implies_by _ [] λ _ never. absurd never
+
+abbrev pub SparesAll : List Local → Local × Fact → Type 0
+SparesAll locals it = (x : Local) → Among x locals → spares x it ≡ true
+
+pub in_forget_all : (it : Local × Fact) (locals : List Local) (facts : Facts)
+    → Among it (forget_all locals facts)
+    → Among it facts × SparesAll locals it
+in_forget_all _ [] _ h = (h, λ _ it. absurd it)
+in_forget_all it (x ∷ rest) facts h =
+    let (inner, others) = in_forget_all it rest (forget x facts) h in
+    let (old, passes) = in_forget x it facts inner in
+    (old,
+      λ y. elim [
+        | inl same ↦ ap (λ z. spares z it) (sym same) ∙ passes
+        | inr later ↦ others y later
+      ])
+
+pub forget_all_keeps : (it : Local × Fact) (locals : List Local) (facts : Facts)
+    → SparesAll locals it
+    → Among it facts
+    → Among it (forget_all locals facts)
+forget_all_keeps _ [] _ _ h = h
+forget_all_keeps it (x ∷ rest) facts each h =
+    forget_all_keeps it rest (forget x facts) (λ y later. each y (inr later))
+      (forget_keeps x it (each x (inl refl)) facts h)
+
+pub forget_all-joined : (first second : List Local) (facts : Facts)
+    → forget_all (first ++ second) facts ≡ forget_all second (forget_all first facts)
+forget_all-joined [] _ _ = refl
+forget_all-joined (x ∷ rest) second facts = forget_all-joined rest second (forget x facts)
+
+pub forgets_some : (locals : List Local) (facts : Facts) → Implies facts (forget_all locals facts)
+forgets_some locals facts = implies_by _ _ λ it h. (in_forget_all it locals facts h).0
+
+pub forgets_alike : (locals : List Local) {more fewer : Facts}
+    → Implies more fewer
+    → Implies (forget_all locals more) (forget_all locals fewer)
+forgets_alike locals {more} {fewer} implies = implies_by _ _ λ it h.
+    let (old, each) = in_forget_all it locals fewer h in
+    forget_all_keeps it locals more each
+      (among_of_knows (implies.has it.0 it.1 (knows_of_among fewer it.0 it.1 old)))
+
+pub assigning_keeps : (x : Local) (fact : Recorded) (facts : Facts)
+    → Implies (after_assigning x fact facts) (forget x facts)
+assigning_keeps x fact facts =
+    implies_by _ _ λ it h. learn_has x it (ignores x) (forget x facts) (claims fact) (inr h)
+
+pub assigning_is_sound : (x : Local) (fact : Recorded) (facts : Facts) (New : Fact → Type 0)
+    → ((claim : Fact) → Among claim (claims fact) → New claim)
+    → Assigned x New facts (after_assigning x fact facts)
+assigning_is_sound x fact facts _ are_new = record {
+  each = λ y claim knows.
+      elim (in_learn x (y, claim) (ignores x) (forget x facts) (claims fact)
+        (among_of_knows knows)) [
+          | inl (same, passes, is_claimed) ↦ (passes, inr (sym same, are_new claim is_claimed))
+          | inr h ↦
+              let (old, passes) = in_forget x (y, claim) facts h in
+              let both = and_true (not (eqb y x)) (ignores x claim) passes in
+              (both.1, inl (λ same. grind_qf only (both.0, same), knows_of_among facts y claim old))
+        ];
+}
+
+is_earlier :
+    (events : List Event) (time : ℕ) (event : Event) → IsAt events time event → time < length events
+is_earlier [] _ _ h = absurd h
+is_earlier (_ ∷ _) _ _ (inl h) = omega only h.0
+is_earlier (_ ∷ earlier) time event (inr h) = omega only (is_earlier earlier time event h)
+
+-- An event's claim lasts while neither its local nor any that it mentions is assigned.
+pub claim_lasts : (time : ℕ) (event : Event) (claim : Fact)
+    → Among claim (claims event.fact)
+    → (events : List Event) → IsAt events time event
+    → assigned_at events event.local ≤ suc time
+    → ((y : Local) → time < assigned_at events y → ignores y claim ≡ true)
+    → Among {A = Local × Fact} (event.local, claim) (facts_of events)
+claim_lasts _ _ _ _ [] h _ _ = h
+claim_lasts time event claim is_claimed (last ∷ earlier) (inl (is_now, same)) _ fresh =
+    by_cases last.is_assignment (fresh last.local)
+  where
+    learned : (test : Fact → Bool) (facts : Facts)
+        → test claim ≡ true
+        → Among {A = Local × Fact}
+            (event.local, claim)
+            (learn last.local test (claims last.fact) facts)
+    learned test facts passes =
+        learn_has last.local (event.local, claim) test facts (claims last.fact)
+          (inl (ap (λ (it : Event). it.local) same, passes,
+            subst (λ (it : Event). Among claim (claims it.fact)) (sym same) is_claimed))
+
+    by_cases : (it : Bool)
+        → (time < assigned_at (record last { is_assignment = it } ∷ earlier) last.local
+            → ignores last.local claim ≡ true)
+        → Among {A = Local × Fact}
+            (event.local, claim)
+            (facts_of (record last { is_assignment = it } ∷ earlier))
+    by_cases true h =
+        learned (ignores last.local) (forget last.local (facts_of earlier))
+          (h (grind_qf only is_now))
+    by_cases false _ = learned (λ _. true) (facts_of earlier) refl
+claim_lasts time event claim is_claimed (last ∷ earlier) (inr is_at) is_latest fresh =
+    by_cases (claim_lasts time event claim is_claimed earlier is_at) last.is_assignment is_latest
+      fresh
+  where
+    by_cases :
+        (assigned_at earlier event.local ≤ suc time
+          → ((y : Local) → time < assigned_at earlier y → ignores y claim ≡ true)
+          → Among {A = Local × Fact} (event.local, claim) (facts_of earlier))
+        → (it : Bool)
+        → assigned_at (record last { is_assignment = it } ∷ earlier) event.local ≤ suc time
+        → ((y : Local)
+            → time < assigned_at (record last { is_assignment = it } ∷ earlier) y
+            → ignores y claim ≡ true)
+        → Among {A = Local × Fact}
+            (event.local, claim)
+            (facts_of (record last { is_assignment = it } ∷ earlier))
+    by_cases before false own others =
+        learn_has last.local (event.local, claim) (λ _. true) (facts_of earlier) (claims last.fact)
+          (inr (before own others))
+    by_cases before true own others =
+        let is_old = is_earlier earlier time event is_at in
+        let is_other : eqb event.local last.local ≡ false = grind_qf only (own, is_old) in
+        let old =
+          before (grind_qf only (own, is_old)) λ y h. others y (grind_qf only (h, is_old)) in
+        learn_has last.local (event.local, claim) (ignores last.local)
+          (forget last.local (facts_of earlier)) (claims last.fact)
+          (inr (
+            forget_keeps last.local (event.local, claim)
+              (ap₂ (λ a b. not a && b) is_other (others last.local (grind_qf only is_old)))
+              (facts_of earlier) old))
+
+mod _ (events : List Event) (since : ℕ) (y : Local) (is_later : since < assigned_at events y) where
+  pub unchanged_ignores :
+      (a : MirOperand) → IsUnchanged events since a → operand_ignores y (operand_of a) ≡ true
+  unchanged_ignores (MirOperand.Copy x) h =
+      ap not
+        ((eqb-eq-false_iff x y).1 λ same. omega only (h, is_later, ap (assigned_at events) same))
+  unchanged_ignores _ _ = refl
+
+  steps_ignore : (steps : List Projection) (base : Place)
+      → place_ignores y base ≡ true
+      → Every (StepIsUnchanged events since) steps
+      → place_ignores y (project base steps) ≡ true
+  steps_ignore [] _ h _ = h
+  steps_ignore (Projection.Element a ∷ rest) base h each =
+      steps_ignore rest (element_of base (operand_of a))
+        (ap₂ ◌&&◌ h (unchanged_ignores a (each 0 _ refl))) λ index. each (suc index)
+  steps_ignore (Projection.Further a ∷ rest) base h each =
+      steps_ignore rest (further base (operand_of a))
+        (ap₂ ◌&&◌ h (unchanged_ignores a (each 0 _ refl))) λ index. each (suc index)
+  steps_ignore (Projection.Field variant field ∷ rest) base h each =
+      steps_ignore rest (field_of base variant field) h λ index. each (suc index)
+  steps_ignore (Projection.Unaligned ∷ rest) base h each =
+      steps_ignore rest (unaligned base) h λ index. each (suc index)
+
+pub fresh_tells : (events : List Event) (a : Operand) (time : ℕ) (fact : Recorded)
+    → IsRecorded events a fact time
+    → IsFresh events time fact
+    → Tells (facts_of events) a fact
+fresh_tells _ _ _ Recorded-variants.Unknown _ _ = tt
+fresh_tells _ _ _ (Recorded-variants.Storage _) _ _ = tt
+fresh_tells events _ time (Recorded-variants.Value b) recorded h =
+    recorded _ (inl refl) λ y later. unchanged_ignores events time y later b h
+fresh_tells events _ time (Recorded-variants.AddressOf place) recorded h =
+    recorded _ (inl refl) λ y later.
+      steps_ignore events time y later place.steps
+        (deref (operand_of place.pointer) (ty_of place.ty))
+        (unchanged_ignores events time y later place.pointer h.0) h.1
+fresh_tells _ _ _ (Recorded-variants.Construct _ _) recorded _ = recorded _ (inl refl) λ _ _. refl
+fresh_tells events _ time (Recorded-variants.Addr pointer) recorded h =
+    recorded _ (inl refl)
+      λ y later. unchanged_ignores events time y later (MirOperand.Copy pointer) h
+fresh_tells events _ time (Recorded-variants.Scaled count _ _) recorded h =
+    recorded _ (inl refl) λ y later. unchanged_ignores events time y later count h
+fresh_tells events _ time (Recorded-variants.Further pointer count _ _) recorded h =
+    recorded _ (inl refl) λ y later.
+      ap₂ ◌&&◌ (unchanged_ignores events time y later (MirOperand.Copy pointer) h.0)
+        (unchanged_ignores events time y later count h.1)
+fresh_tells _ _ _ (Recorded-variants.Numbers _) recorded _ = recorded _ (inl refl) λ _ _. refl
+fresh_tells _ _ _ (Recorded-variants.Lanes _) recorded _ = recorded _ (inl refl) λ _ _. refl
+
+pub field_is_claimed : (fact : Recorded) (variant index : ℕ) (field : MirOperand)
+    → HasField fact variant index field
+    → Among (has_field variant index (operand_of field)) (claims fact)
+field_is_claimed (Recorded-variants.Construct own fields) variant index field h =
+    inr (inr (by_position fields 0 index omega h.1))
+  where
+    by_position : (list : List MirOperand) (first position : ℕ)
+        → first + position ≡ index
+        → slice_get list position ≡ Some field
+        → Among (has_field variant index (operand_of field)) (field_claims own first list)
+    by_position [] _ _ _ found = grind_qf only found
+    by_position (_ ∷ _) first zero same found =
+        let is_first : first ≡ index = omega only same in inl (cc only (is_first, found, h.0))
+    by_position (_ ∷ rest) first (suc position) same found =
+        inr (by_position rest (suc first) position (omega only same) found)
+field_is_claimed _ _ _ _ h = absurd h
+
+pub still_built :
+    (events : List Event) (x : Local) (variant : ℕ) (fields : List MirOperand) (time : ℕ)
+    → IsRecorded events (copy x) (Recorded-variants.Construct variant fields) time
+    → Every (IsUnchanged events time) fields
+    → IsBuilt (facts_of events) x variant (map operand_of fields)
+still_built events x variant fields time recorded unchanged = record {
+  of_variant = of_it _ (recorded _ (inl refl) λ _ _. refl);
+  of_count = rw (length-map fields operand_of) (of_it _ (recorded _ (inr (inl refl)) λ _ _. refl));
+  each = λ index a found.
+      let (field, is_field, same) = unmapped_at operand_of fields index found in
+      rw (← same) (
+        of_it _ (
+          recorded _
+            (field_is_claimed (Recorded-variants.Construct variant fields) variant index field
+              (refl, is_field))
+            λ y later.
+              unchanged_ignores events time y later field (unchanged index field is_field)));
+}
+  where
+    of_it : (fact : Fact) → KnowsOf (facts_of events) (copy x) fact → Knows (facts_of events) x fact
+    of_it _ (y, same, knows) = let is_it : y ≡ x = cc only same in rw (← is_it) knows

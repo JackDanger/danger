@@ -1,0 +1,785 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Splitting keeps a function's meaning.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, gives
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use run_function
+from RattleDenotation.Expressions use Locals, evaluate, holds_of, read, union_value, update
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use has_overlaid_fields
+from RattleLanguage.Layout.Shapes use encode_fields
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
+from RattleLanguage.Syntax use
+    Body, Function, Local, Operand, Rvalue, Statement, Ty, assign, constant, construct, copy,
+    extract, int, operand, skip, u32, unit, unreachable, variant_of, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use
+    Value, Values, aggregate, from_values, has_nan, int, to_bits, to_values, unit
+from RattleMirOptimizer.Operands use arm_for, with_body
+from RattleMirOptimizer.Proofs.Locals.Aggregates use each_backward, each_forward, each_of_traverse
+from RattleMirOptimizer.Proofs.Locals.Alike use
+    ReadAlike, by_cond, by_definition, by_return, by_storage, by_store, by_switch
+from RattleMirOptimizer.Proofs.Locals.Numbers use tag_constant
+from RattleMirOptimizer.Proofs.Locals.Operands use place_at_most, same_align
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost, at_most_equal, at_most_none, at_most_refl
+from RattleMirOptimizer.Proofs.Locals.Parts use
+    ChangesOnly, Every, Fills, HasSlot, Runs, Suits, by_suiting, field_local, fills_all, fills_both,
+    fills_fields, fills_tag, gathers, operand_gives, own_field, reads_variant, runs_assign,
+    runs_both, runs_skip, runs_switch, runs_variant, scatter_fills, slot_cases, typed_as, value_in
+from RattleMirOptimizer.Proofs.Locals.ReadsFirst use reads_first_faults
+from RattleMirOptimizer.Proofs.Locals.Simplify use from_values-to_values, update_other, update_same
+from RattleMirOptimizer.Proofs.Locals.Simulation use
+    Fits, Gives, GivesAtMost, Reads, Relation, Sides, Simulates, by_abort, by_append, by_block,
+    by_exit, by_exits, by_fault, by_label, by_loop, by_new_assign, by_new_switch, by_old_assign,
+    by_same_body, by_skip, by_state, by_weakening
+from RattleMirOptimizer.Proofs.Locals.WithBody use
+    AreArguments, AreTyped, StartsWith, still_fits, typed_update, with_body_refines,
+    with_body_starts
+from RattleMirOptimizer.Proofs.Refinement.Relation use Refines, Same, Setting
+from RattleMirOptimizer.Split use
+    Gathered, IsSplit, IsWellFormed, Part, ReadsFirst, Scatters, Sets, Slot, Split, SplitLeaf,
+    Splitting, Starts, Whole, Wholes, by_construct, by_copy, by_field, by_tag, copy_each,
+    field_slot, gathered, into_part, into_whole, local_in, no_label, no_parameters, none_gathered,
+    not_split, one_more, same_abort, same_exit, same_unreachable, set_tag, sets_part, sets_whole,
+    split_block, split_both, split_cond, split_leaf, split_loop, split_parameter, split_skip,
+    split_storage, split_switch, splitting, tag_slot, variant_in, whole_constant, whole_parameter,
+    whole_return, whole_store
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+abbrev pub sides_for : Setting → Splitting → Sides
+sides_for setting s = record {
+  setting = setting;
+  context = s.context;
+  old_types = s.old_types;
+  new_types = s.new_types;
+}
+
+-- The new body has the old one's values: whole, or in the parts of the locals that are `Tracked`.
+pub record Mirrors (s : Splitting) (Tracked : Local → Type 0) (l m : Locals) : Type 0 where
+  pub same : (x : Local) → x < length s.old_types → s.parts x ≡ none → m x ≡ l x
+  pub typed : AreTyped s.context s.old_types m
+  pub in_parts : (x : Local) (part : Part) (value : Value)
+      → Tracked x
+      → s.parts x ≡ some part
+      → m x ≡ some value
+      → (slot : Slot) → HasSlot part value l slot
+
+abbrev pub Mirrored : Splitting → Relation
+Mirrored s = Mirrors s λ _. Unit
+
+record Holding (s : Splitting) (wholes : Wholes) (next : Local) (l m : Locals) : Type 0 where
+  mirrors : Mirrored s l m
+  is_temporary : s.first_temporary ≤ next
+  held : (position : ℕ) (x temporary : Local)
+      → get_elem? wholes position ≡ some (x, temporary)
+      → (s.first_temporary ≤ temporary) × (temporary < next) × (m x ≡ l temporary)
+
+get_or_found : {A : Type 0} (list : List A) (index : ℕ) (default a : A)
+    → get_elem? list index ≡ some a
+    → native.List.get_or list index default ≡ a
+get_or_found [] _ _ a found = absurd (none-ne-some a found)
+get_or_found (first ∷ _) zero _ a found = some-injective first a found
+get_or_found (_ ∷ rest) (suc index) default a found = get_or_found rest index default a found
+
+copies_found : (list : List Local) (index y : ℕ)
+    → get_elem? list index ≡ some y
+    → get_elem? (map copy list) index ≡ some (copy y)
+copies_found [] _ y found = absurd (none-ne-some y found)
+copies_found (first ∷ _) zero y found = ap (λ it. some (copy it)) (some-injective first y found)
+copies_found (_ ∷ rest) (suc index) y found = copies_found rest index y found
+
+abbrev variant_number : Value → ℕ
+variant_number (aggregate _ variant _) = variant
+variant_number _ = 0
+
+abbrev field_values : Value → List Value
+field_values (aggregate _ _ values) = from_values values
+field_values _ = []
+
+builds : (declarations : Declarations) (variant : ℕ) (own : Option Concrete) (list : Option (List Value))
+    → AtMost
+        (bind own λ t. bind list λ it.
+          cond (has_overlaid_fields declarations t)
+            (bind (union_value declarations t variant (to_values it)) gives)
+            (gives (aggregate t variant (to_values it))))
+        (bind
+          (bind own λ t. bind list λ it.
+            cond (has_overlaid_fields declarations t)
+              (union_value declarations t variant (to_values it))
+              (some (aggregate t variant (to_values it))))
+          gives)
+builds declarations variant (some t) (some it) = by_overlaid (has_overlaid_fields declarations t)
+  where
+    by_overlaid : (overlaid : Bool)
+        → AtMost
+            (cond overlaid
+              (bind (union_value declarations t variant (to_values it)) gives)
+              (gives (aggregate t variant (to_values it))))
+            (bind
+              (cond overlaid
+                (union_value declarations t variant (to_values it))
+                (some (aggregate t variant (to_values it))))
+              gives)
+    by_overlaid true = at_most_refl
+    by_overlaid false = at_most_refl
+builds _ _ _ _ = at_most_none
+
+variant_is_small : {s : Splitting} {part : Part} {ty : Concrete} {variant : ℕ} {values : Values}
+    → Suits s part ty variant values
+    → (tag : Option Local) → part.tag ≡ tag
+    → variant < 2 ^ 32
+variant_is_small suits (some tag) found = (suits.tag_fits tag found).1
+variant_is_small suits none found = omega only (suits.is_first found)
+
+last_or_before : (y x : ℕ) → y < suc x → (y ≡ x) ⊎ (y < x)
+last_or_before y x h = omega
+
+abbrev reading : Slot → Operand → Rvalue
+reading tag_slot a = variant_of a
+reading (field_slot variant index) a = extract a variant index
+
+reads_slot : (context : Context) (m : Locals) (y : Local) (slot : Slot)
+    → GivesAtMost context m (reading slot (copy y)) (bind (m y) (value_in slot))
+reads_slot context m y tag_slot = record { keeps = (by_cases (m y)).keeps }
+  where
+    by_cases : (found : Option Value)
+        → AtMost
+            (evaluate context (λ _. found) (variant_of (copy 0)))
+            (bind (bind found (value_in tag_slot)) gives)
+    by_cases (some (aggregate _ _ _)) = at_most_refl
+    by_cases _ = at_most_none
+reads_slot context m y (field_slot variant index) = record { keeps = (by_cases (m y)).keeps }
+  where
+    by_cases : (found : Option Value)
+        → AtMost
+            (evaluate context (λ _. found) (extract (copy 0) variant index))
+            (bind (bind found (value_in (field_slot variant index))) gives)
+    by_cases (some (aggregate _ own fields)) =
+        elim (eqb own variant)
+          as (λ it.
+            AtMost (cond it (bind (get_elem? (from_values fields) index) gives) none)
+              (bind (cond it (get_elem? (from_values fields) index) none) gives)) [
+                | true ↦ at_most_refl
+                | false ↦ at_most_none
+              ]
+    by_cases _ = at_most_none
+
+mod _ (setting : Setting) (s : Splitting) (well_formed : IsWellFormed s) where
+  abbrev pub Keeps : Relation → (old new : Body) → Relation → Type 1
+  Keeps = Simulates (sides_for setting s) λ _. Mirrored s
+
+  runs_alone : (m : Locals) {body : Body} {l last : Locals}
+      → Runs s body l last
+      → Keeps (λ a b. (l ≡ a) × (m ≡ b)) skip body λ a b. (last ≡ a) × (m ≡ b)
+  runs_alone _ runs_skip = by_skip λ _ _ h. h
+  runs_alone _ (runs_assign {x} {e} {value} given fit) = by_new_assign x e λ _ _ h. (value,
+      subst (λ it. Gives s.context it e value) h.0 given, fit,
+      (ap (λ (it : Locals). update it x value) h.0, h.1))
+  runs_alone m (runs_both first second) = by_append (runs_alone m first) (runs_alone m second)
+  runs_alone m (runs_switch tag variant arms has_tag is_small inner) =
+      by_new_switch (copy tag) arms u32 (pos variant)
+        (λ _ _ h. record { is_read = ap (λ (it : Locals). it tag) (sym h.0) ∙ has_tag })
+        (by_same_body
+          (ap (arm_for arms) let same : variant ≡ variant % 2 ^ 32 = omega only is_small in same)
+          (runs_alone m inner))
+
+  by_running : {before after : Relation} {body : Body}
+      → ((l m : Locals) → before l m → (last : Locals) × Runs s body l last × after last m)
+      → Keeps before skip body after
+  by_running {after} each = by_state λ l m h.
+      let (_, runs, holds) = each l m h in
+      (λ a b. (l ≡ a) × (m ≡ b), (refl, refl),
+        by_weakening (λ _ _ it. it) (λ _ _ it. subst₂ after it.0 it.1 holds) (runs_alone m runs))
+
+  abbrev IsInNoPart : Local → Type 0
+  IsInNoPart y = (y < length s.old_types) ⊎ (s.first_temporary ≤ y)
+
+  not_in_part : (x : Local) (part : Part)
+      → s.parts x ≡ some part
+      → (y : Local) → IsInNoPart y
+      → (slot : Slot) → local_in part slot ≢ some y
+  not_in_part x part found y outside slot has_y =
+      let bounds = (well_formed.each x part found).is_new slot y has_y in
+      elim outside [ inl h ↦ omega only (h, bounds.0) | inr h ↦ omega only (h, bounds.1) ]
+
+  own_slots : (x : Local) (part : Part)
+      → s.parts x ≡ some part
+      → (y : Local) (slot slot' : Slot) → local_in part slot ≡ some y
+      → local_in part slot' ≡ some y
+      → slot ≡ slot'
+  own_slots x part found y slot slot' a b =
+      (well_formed.are_apart x x y part part slot slot' found found a b).1
+
+  after_write : (x : Local) {part : Part}
+      → s.parts x ≡ some part
+      → (y : Local) → IsInNoPart y
+      → (it : Value) {value : Value} {l : Locals} {slot : Slot} → HasSlot part value l slot
+      → HasSlot part value (update l y it) slot
+  after_write x {part} found y outside it {l} {slot} right = record {
+    has = λ z has_z own has_own.
+        update_other l y z it (
+          (eqb-eq-false_iff z y).1
+            λ same. not_in_part x part found y outside slot (has_z ∙ ap some same))
+        ∙ right.has z has_z own has_own;
+  }
+
+  after_fill : (x y : Local) {to from : Part} {l last : Locals}
+      → x ≢ y
+      → s.parts x ≡ some to
+      → s.parts y ≡ some from
+      → ChangesOnly to l last
+      → {value : Value} {slot : Slot} → HasSlot from value l slot
+      → HasSlot from value last slot
+  after_fill x y {to} {from} differ has_to has_from changes {slot} right = record {
+    has = λ z has_z own has_own.
+        changes.others z (λ other h.
+          differ (well_formed.are_apart x y z to from other slot has_to has_from h has_z).0)
+        ∙ right.has z has_z own has_own;
+  }
+
+  with_temporary : {l m : Locals} (temporary : Local) (value : Value)
+      → s.first_temporary ≤ temporary
+      → Mirrored s l m
+      → Mirrored s (update l temporary value) m
+  with_temporary {l} temporary value is_late h = record {
+    typed = h.typed;
+    same = λ x is_old is_whole.
+        h.same x is_old is_whole
+        ∙ sym (
+            update_other l temporary x value (
+              (eqb-eq-false_iff x temporary).1
+                λ same. omega only (same, is_old, is_late, well_formed.in_order)));
+    in_parts = λ x part own _ found has_own slot.
+        after_write x found temporary (inr is_late) value
+          (h.in_parts x part own tt found has_own slot);
+  }
+
+  mod _ (starts : StartsWith s.new_types s.old_types) where
+    with_whole : {l m : Locals} {x : Local} {value : Value}
+        → s.parts x ≡ none
+        → Mirrored s l m
+        → Fits s.context s.old_types x value
+        → Fits s.context s.new_types x value × Mirrored s (update l x value) (update m x value)
+    with_whole {m} {x} {value} is_whole h fit = (still_fits starts fit,
+        record {
+          typed = typed_update h.typed fit;
+          same = λ y is_old other. ap (cond (eqb y x) (some value)) (h.same y is_old other);
+          in_parts = λ y part own _ found has_own slot.
+              after_write y found x (inl (index_in_bounds s.old_types x fit.ty fit.found)) value (
+                h.in_parts y part own tt found
+                  (sym (
+                      update_other m x y value (
+                        (eqb-eq-false_iff y x).1
+                          λ same. none-ne-some part (sym is_whole ∙ ap s.parts (sym same) ∙ found)))
+                    ∙ has_own)
+                  slot);
+        })
+
+    abbrev Ends : Body → (l m : Locals) → Type 0
+    Ends body l m = (last : Locals) × Runs s body l last × Mirrored s last m
+
+    with_part : {l m : Locals} {x : Local} {part : Part} {value : Value} {body : Body}
+        → s.parts x ≡ some part
+        → Mirrored s l m
+        → Fits s.context s.old_types x value
+        → Fills part s value Every body l
+        → Ends body l (update m x value)
+    with_part {m} {x} {part} {value} found h fit fills = (fills.after, fills.runs,
+        record {
+          typed = typed_update h.typed fit;
+          same = λ y is_old is_whole.
+              update_other m x y value (
+                (eqb-eq-false_iff y x).1
+                  λ same. none-ne-some part (sym is_whole ∙ ap s.parts same ∙ found))
+              ∙ h.same y is_old is_whole
+              ∙ sym (fills.changes.others y (not_in_part x part found y (inl is_old)));
+          in_parts = λ y other own _ has_other. by_cases y other own has_other (eqb y x) refl;
+        })
+      where
+        by_cases : (y : Local) (other : Part) (own : Value)
+            → s.parts y ≡ some other
+            → (is_x : Bool) → eqb y x ≡ is_x
+            → cond is_x (some value) (m y) ≡ some own
+            → (slot : Slot) → HasSlot other own fills.after slot
+        by_cases y other own has_other true same has_own slot =
+            subst₂ (λ a b. HasSlot a b fills.after slot)
+              (some-injective part other
+                (sym found ∙ ap s.parts (sym ((eqb-eq-true_iff y x).0 same)) ∙ has_other))
+              (some-injective value own has_own) (fills.right slot (inl tt))
+        by_cases y other own has_other false differ has_own slot =
+            after_fill x y (λ same. (eqb-eq-false_iff y x).0 differ (sym same)) found has_other
+              fills.changes (h.in_parts y other own tt has_other has_own slot)
+
+    scattered :
+        {x : Local} {part : Part} {value : Value} {source : Operand} {body : Body} (l : Locals)
+        → s.parts x ≡ some part
+        → Fits s.context s.old_types x value
+        → Scatters part source body
+        → ((next : Locals) → ChangesOnly part l next → Reads s.context next source value)
+        → Fills part s value Every body l
+    scattered {x} {part} {source} {body} l found fit code =
+        by_suiting (well_formed.each x part found) fit
+          (λ it.
+            ((next : Locals) → ChangesOnly part l next → Reads s.context next source it)
+            → Fills part s it Every body l)
+          λ _ _ _ suits. scatter_fills suits (own_slots x part found) l code
+
+    with_set : {l m : Locals} {x : Local} {value : Value} {source : Operand} {body : Body}
+        → Sets s x source body
+        → Mirrored s l m
+        → Fits s.context s.old_types x value
+        → Reads s.context l source value
+        → ((part : Part)
+            → s.parts x ≡ some part
+            → (next : Locals) → ChangesOnly part l next
+            → Reads s.context next source value)
+        → Ends body l (update m x value)
+    with_set {l} {x} {value} (sets_whole is_whole) h fit reads _ =
+        let (new_fit, after) = with_whole is_whole h fit in
+        (update l x value, runs_assign (operand_gives reads) new_fit, after)
+    with_set {l} (sets_part part found code) h fit _ reads =
+        with_part found h fit (scattered l found fit code (reads part found))
+
+    -- The old body makes a pure assignment, and the new one then catches up.
+    by_catching_up : {wholes : Wholes} {next : Local} {body : Body} (x : Local) (e : Rvalue)
+        → ((l m : Locals)
+            → Holding s wholes next l m
+            → (found : Option Value) × GivesAtMost s.context m e found
+              × ((value : Value)
+                  → found ≡ some value
+                  → Fits s.context s.old_types x value
+                  → Ends body l (update m x value)))
+        → Keeps (Holding s wholes next) (assign x e ⨾ skip) body (Mirrored s)
+    by_catching_up {body} x e each =
+        by_append {middle = Ends body} {a = assign x e ⨾ skip} {a' = skip} {b = skip} {b' = body}
+          (by_old_assign x e each) (by_running λ _ _ h. h)
+
+    by_slot :
+        {wholes : Wholes} {next : Local} {body : Body} {source : Operand} (x y : Local)
+        (from : Part) (slot : Slot)
+        → x ≢ y
+        → s.parts y ≡ some from
+        → Sets s x source body
+        → ((whole value : Value) (l : Locals)
+            → Fits s.context s.old_types y whole
+            → value_in slot whole ≡ some value
+            → HasSlot from whole l slot
+            → Reads s.context l source value)
+        → Keeps (Holding s wholes next) (assign x (reading slot (copy y)) ⨾ skip) body (Mirrored s)
+    by_slot x y from slot differ has_from code reads =
+        by_catching_up x (reading slot (copy y)) λ l m h. (bind (m y) (value_in slot),
+          reads_slot s.context m y slot,
+          λ value found fit.
+            let (whole, has_whole, has_value) = bind_found (m y) (value_in slot) found in
+            let right = h.mirrors.in_parts y from whole tt has_from has_whole slot in
+            let typed = h.mirrors.typed.each y whole has_whole in
+            with_set code h.mirrors fit (reads whole value l typed has_value right)
+              λ _ has_to later changes.
+                reads whole value later typed has_value
+                  (after_fill x y differ has_to has_from changes right))
+
+    whole_reads : {wholes : Wholes} {next : Local} {l m : Locals} {a b : Operand}
+        → Holding s wholes next l m
+        → Whole s wholes a b
+        → read s.context m a ≡ read s.context l b
+    whole_reads _ (whole_constant _ _) = refl
+    whole_reads h (not_split x is_old is_whole) = h.mirrors.same x is_old is_whole
+    whole_reads h (gathered position x temporary found) = (h.held position x temporary found).2
+
+    wholes_alike : (wholes : Wholes) (next : Local)
+        → ReadAlike s.context (Holding s wholes next) (Whole s wholes)
+    wholes_alike _ _ = record {
+      at_most = λ _ _ h _ _ r. at_most_equal (whole_reads h r);
+      same_nans = λ _ _ h _ _ r. ap (λ (it : Option Value). holds_of it has_nan) (whole_reads h r);
+    }
+
+    whole_stays :
+        {wholes : Wholes} {next : Local} {l m last : Locals} {part : Part} {a b : Operand}
+        (x : Local)
+        → s.parts x ≡ some part
+        → ChangesOnly part l last
+        → Holding s wholes next l m
+        → Whole s wholes a b
+        → read s.context last b ≡ read s.context l b
+    whole_stays _ _ _ _ (whole_constant _ _) = refl
+    whole_stays {part} x found changes _ (not_split y is_old _) =
+        changes.others y (not_in_part x part found y (inl is_old))
+    whole_stays {part} x found changes h (gathered position y temporary is_held) =
+        changes.others temporary
+          (not_in_part x part found temporary (inr (h.held position y temporary is_held).0))
+
+    leaf_simulates : (wholes : Wholes) (next : Local) {statement : Statement} {body : Body}
+        → SplitLeaf s wholes statement body
+        → Keeps (Holding s wholes next) (statement ⨾ skip) body (Mirrored s)
+    leaf_simulates _ _ (by_construct {old} {new} x part ty variant fields found has_fields each) =
+        by_catching_up x (construct ty variant old) λ l m h.
+          let built = λ (own : Option Concrete) (list : Option (List Value)).
+            bind own λ t. bind list λ it.
+              cond (has_overlaid_fields s.context.declarations t)
+                (union_value s.context.declarations t variant (to_values it))
+                (some (aggregate t variant (to_values it))) in
+          (built (concrete s.context ty) (traverse (read s.context m) old),
+            record {
+              keeps =
+                  (builds s.context.declarations variant (concrete s.context ty)
+                    (traverse (read s.context m) old)).keeps;
+            },
+            λ value is_built fit.
+              let (own, _, more) = bind_found (concrete s.context ty) _ is_built in
+              let (list, are_read, is_value) =
+                bind_found (traverse (read s.context m) old) _ more in
+              let code = λ (v : ℕ) (locals : List Local).
+                append (copy_each locals new) (set_tag part (operand (constant (int u32) v))) in
+              with_part found h.mirrors fit (
+                by_suiting (well_formed.each x part found) fit
+                  (λ it.
+                    cond (has_overlaid_fields s.context.declarations own)
+                      (union_value s.context.declarations own variant (to_values list))
+                      (some (aggregate own variant (to_values list)))
+                      ≡ some it
+                    → Fills part s it Every (code variant fields) l)
+                  (λ t v values suits same_opt.
+                    let same : aggregate own variant (to_values list) ≡ aggregate t v values =
+                      by_overlaid (has_overlaid_fields s.context.declarations own) same_opt in
+                    let is_variant : v ≡ variant = ap variant_number (sym same) in
+                    let is_list : from_values values ≡ list =
+                      ap field_values (sym same) ∙ from_values-to_values list in
+                    subst₂ (λ a b. Fills part s (aggregate t v values) Every (code a b) l)
+                      is_variant
+                      (some-injective suits.fields fields
+                        (sym suits.has_fields ∙ ap (get_elem? part.fields) is_variant ∙ has_fields))
+                      (fills_both
+                        (fills_fields suits (own_slots x part found)
+                          (λ index. operand (native.List.get_or new index (constant unit 0))) l
+                          λ index it later has_it changes.
+                            let (a, has_a, reads) =
+                              each_backward (each_of_traverse (read s.context m) old list are_read)
+                                index it (ap (λ u. get_elem? u index) (sym is_list) ∙ has_it) in
+                            let (b, has_b, r) = each_forward each index a has_a in
+                            operand_gives (record {
+                              is_read =
+                                  ap (read s.context later)
+                                    (get_or_found new index (constant unit 0) b has_b)
+                                  ∙ whole_stays x found changes h r
+                                  ∙ sym (whole_reads h r)
+                                  ∙ reads;
+                            }))
+                        (λ later _. fills_tag suits (own_slots x part found) {l = later} (
+                          operand_gives {a = constant (int u32) v} (record {
+                            is_read =
+                                tag_constant s.context v (variant_is_small suits part.tag refl);
+                          })))
+                        λ slot _. elim (slot_cases suits (own_slots x part found) l slot) [
+                          | inl it ↦ inr (inl it)
+                          | inr (inl it) ↦ inl it
+                          | inr (inr it) ↦ inr (inr it)
+                        ]))
+                  is_value))
+      where
+        by_overlaid : {own t : Concrete} {v : ℕ} {list : List Value} {values : Values}
+            (overlaid : Bool)
+            → cond overlaid
+                (union_value s.context.declarations own variant (to_values list))
+                (some (aggregate own variant (to_values list)))
+                ≡ some (aggregate t v values)
+            → aggregate own variant (to_values list) ≡ aggregate t v values
+        by_overlaid false p = some-injective _ _ p
+        by_overlaid {own} {list} true p =
+            let (shape, _, m1) = bind_found (RattleLanguage.Layout.shape_of s.context.declarations own) _ p in
+            let (fs, _, m2) = bind_found (get_elem? shape.variants variant) _ m1 in
+            let (_, _, m3) = bind_found (encode_fields 0 fs (to_values list)) _ m2 in
+            absurd (cc only m3)
+    leaf_simulates _ _ (by_copy {body = inner} x y to from differ has_to has_from _ code) =
+        by_catching_up x (operand (copy y)) λ l m h. (m y, record { keeps = λ _ it. it },
+          λ value found fit.
+            let Goal = λ (it : Value).
+              ((slot : Slot) → HasSlot from it l slot)
+              → Fills to s it Every (append (set_tag to (operand (variant_in from))) inner) l in
+            with_part has_to h.mirrors fit (
+              by_suiting (well_formed.each x to has_to) fit
+                (λ it. Fits s.context s.old_types y it → Goal it)
+                (λ t v values suits typed right.
+                  let source : Suits s from t v values =
+                    by_suiting (well_formed.each y from has_from) typed
+                      (elim [ aggregate a b c ↦ Suits s from a b c | _ ↦ Unit ]) λ _ _ _ it. it in
+                  fills_all suits (own_slots x to has_to) {l = l}
+                    (λ index.
+                      operand (native.List.get_or (map copy source.fields) index (constant unit 0)))
+                    inner (operand_gives (reads_variant source (right tag_slot)))
+                    (λ index it later has_it changes.
+                      let (z, has_z, _) = each_backward source.fit index it has_it in
+                      operand_gives (record {
+                        is_read =
+                            ap (read s.context later) (
+                              get_or_found (map copy source.fields) index (constant unit 0) (copy z)
+                                (copies_found source.fields index z has_z))
+                            ∙ (after_fill x y differ has_to has_from changes
+                                  (right (field_slot v index))).has
+                                z (field_local source index ∙ has_z) it
+                                (own_field t v index values ∙ has_it);
+                      }))
+                    λ later last changes _ runs.
+                      runs_variant source later last code
+                        (after_fill x y differ has_to has_from changes (right tag_slot))
+                        (subst (λ it. Runs s (copy_each it (map copy source.fields)) later last)
+                          (sym (get_or_found to.fields v [] suits.fields suits.has_fields)) runs))
+                (h.mirrors.typed.each y value found)
+                (h.mirrors.in_parts y from value tt has_from found)))
+    leaf_simulates _ _ (by_tag x y from differ found code) =
+        by_slot x y from tag_slot differ found code λ _ value l typed.
+          by_suiting (well_formed.each y from found) typed
+            (λ it.
+              value_in tag_slot it ≡ some value
+              → HasSlot from it l tag_slot
+              → Reads s.context l (variant_in from) value)
+            λ _ _ _ suits same right.
+              subst (Reads s.context l (variant_in from)) (some-injective _ value same)
+                (reads_variant suits right)
+    leaf_simulates _ _ (by_field x y field from variant index differ found has_field code) =
+        by_slot x y from (field_slot variant index) differ found code λ _ value _ _ has_value right.
+          record { is_read = right.has field has_field value has_value }
+    leaf_simulates wholes next (into_whole x is_whole definition) =
+        by_definition _ (wholes_alike wholes next) x x definition (starts.each x)
+          λ _ _ h _ fit. with_whole is_whole h.mirrors fit
+    leaf_simulates wholes next
+          (into_part {old} {new} {body = inner} x temporary part found definition is_late
+            has_its_type code) =
+        let of_local = (well_formed.each x part found).of_local in
+        by_append {middle = Ends inner} {a = old x ⨾ skip} {a' = new temporary ⨾ skip} {b = skip}
+          {b' = inner}
+          (by_definition _ (wholes_alike wholes next) x temporary definition
+            (λ _ p. has_its_type ∙ sym of_local ∙ p)
+            λ l _ h value fit.
+              (record { ty = part.ty; found = has_its_type; typed = typed_as part.ty fit of_local },
+                with_part found (with_temporary temporary value is_late h.mirrors) fit (
+                  scattered (update l temporary value) found fit code λ _ changes. record {
+                    is_read =
+                        changes.others temporary (not_in_part x part found temporary (inr is_late))
+                        ∙ update_same l temporary value;
+                  })))
+          (by_running λ _ _ h. h)
+    leaf_simulates wholes next (whole_store {p} {q} place value) =
+        by_store _ (wholes_alike wholes next) p q value λ l m h.
+          let reads = (wholes_alike wholes next).at_most l m h in
+          (record {
+            leads = place_at_most s.context m l reads place;
+            align = same_align s.context m l reads place;
+          },
+            h.mirrors)
+    leaf_simulates wholes next (whole_return r) = by_return _ (wholes_alike wholes next) r
+    leaf_simulates _ _ (same_exit depth) = by_exit depth λ _ _ h. h.mirrors
+    leaf_simulates _ _ (same_abort kind) = by_abort kind
+    leaf_simulates _ _ same_unreachable = by_fault unreachable λ _ _ _. refl
+    leaf_simulates _ _ (no_label number) =
+        by_weakening (λ _ _ h. h.mirrors) (λ _ _ h. h) (by_label {before = Mirrored s} number)
+
+    holding_nothing : (l m : Locals) → Mirrored s l m → Holding s [] s.first_temporary l m
+    holding_nothing _ _ h = record {
+      mirrors = h;
+      is_temporary = omega;
+      held = λ _ _ _ found. absurd (none-ne-some _ found);
+    }
+
+    -- Either a local that the statement needs is unassigned, or gathering works.
+    gathering : (statement : Statement) (l m : Locals)
+        → Mirrored s l m
+        → {wholes : Wholes} {next : Local} {body : Body} → Gathered s statement wholes next body
+        → ((x : Local) × (m x ≡ none) × ReadsFirst s.context x statement)
+          ⊎ ((last : Locals) × Runs s body l last × Holding s wholes next last m)
+    gathering _ l m h none_gathered = inr (l, runs_skip, holding_nothing l m h)
+    gathering statement l m start
+          (one_more {wholes = held} {next = bound} {earlier = first} {body = inner} x temporary part
+            earlier found reads_first is_late has_its_type code) =
+        elim (gathering statement l m start earlier) [
+          | inl it ↦ inl it
+          | inr (last, runs, h) ↦ by_cases last runs h (m x) refl
+        ]
+      where
+        by_cases : (last : Locals)
+            → Runs s first l last
+            → Holding s held bound last m
+            → (it : Option Value) → m x ≡ it
+            → ((y : Local) × (m y ≡ none) × ReadsFirst s.context y statement)
+              ⊎ ((after : Locals) × Runs s (append first inner) l after
+                  × Holding s ((x, temporary) ∷ held) (suc temporary) after m)
+        by_cases _ _ _ none is_unassigned = inl (x, is_unassigned, reads_first)
+        by_cases last runs h (some value) has_value =
+            let it = well_formed.each x part found in
+            let fit = h.mirrors.typed.each x value has_value in
+            let is_temporary : s.first_temporary ≤ temporary =
+              omega only (is_late, h.is_temporary) in
+            inr (update last temporary value,
+              runs_both runs (
+                by_suiting it fit
+                  (λ own.
+                    Fits s.context s.new_types temporary own
+                    → ((slot : Slot) → HasSlot part own last slot)
+                    → Runs s inner last (update last temporary own))
+                  (λ _ _ _ suits new_fit. gathers suits new_fit code)
+                  (record {
+                    ty = part.ty;
+                    found = has_its_type;
+                    typed = typed_as part.ty fit it.of_local;
+                  })
+                  (h.mirrors.in_parts x part value tt found has_value)),
+              record {
+                mirrors = with_temporary temporary value is_temporary h.mirrors;
+                is_temporary = omega only is_temporary;
+                held = elim [
+                  | zero ↦ λ _ _ same.
+                      subst
+                        (λ (pair : Local × Local).
+                          (s.first_temporary ≤ pair.1)
+                          × (pair.1 < suc temporary)
+                          × (m pair.0 ≡ update last temporary value pair.1))
+                        (some-injective _ _ same)
+                        (is_temporary, omega, has_value ∙ sym (update_same last temporary value))
+                  | suc position ↦ λ y other is_held.
+                      let (low, high, same) = h.held position y other is_held in
+                      (low, omega only (high, is_late),
+                        same
+                          ∙ sym (
+                              update_other last temporary other value (
+                                (eqb-eq-false_iff other temporary).1
+                                  λ is_it. omega only (is_it, high, is_late))))
+                ];
+              })
+
+    pub split_simulates :
+        {old new : Body} → Split s old new → Keeps (Mirrored s) old new (Mirrored s)
+    split_simulates split_skip = by_skip λ _ _ h. h
+    split_simulates (split_both first second) =
+        by_append (split_simulates first) (split_simulates second)
+    split_simulates (split_leaf {statement} {wholes} {next} {first} {rest} gathers_them leaf) =
+        by_state λ l m h. (λ a b. (l ≡ a) × (m ≡ b), (refl, refl),
+          elim (gathering statement l m h gathers_them) [
+            | inl (x, is_unassigned, reads) ↦ by_fault statement λ _ other it.
+                reads_first_faults s.context other s.old_types x
+                  (ap (λ (own : Locals). own x) (sym it.1) ∙ is_unassigned) reads
+            | inr (_, runs, holds) ↦
+                by_append {a = skip} {a' = first} {b = statement ⨾ skip} {b' = rest}
+                  (by_weakening (λ _ _ it. it)
+                    (λ _ _ it. subst₂ (Holding s wholes next) it.0 it.1 holds) (runs_alone m runs))
+                  (leaf_simulates wholes next leaf)
+          ])
+    split_simulates (split_block inner) = by_block (
+        by_exits {inner = λ _. Mirrored s} (elim [ zero ↦ λ _ _ h. h | suc _ ↦ λ _ _ h. h ])
+          (split_simulates inner))
+    split_simulates (split_loop inner) = by_loop (
+        by_exits {inner = λ _. Mirrored s} (elim [ zero ↦ λ _ _ h. h | suc _ ↦ λ _ _ h. h ])
+          (split_simulates inner))
+    split_simulates (split_storage x ty is_whole inner) =
+        by_storage {inside = Mirrored s} x ty (λ _ _ h _ fit. with_whole is_whole h fit)
+          (split_simulates inner)
+    split_simulates (split_cond r on_true on_false written) =
+        let first = split_simulates on_true in
+        let second = split_simulates on_false in
+        by_weakening holding_nothing (λ _ _ h. h)
+          (by_cond _ (wholes_alike [] s.first_temporary) r written (elim [
+            | true ↦ by_weakening (λ _ _ h. h.0.mirrors) (λ _ _ h. h) first
+            | false ↦ by_weakening (λ _ _ h. h.0.mirrors) (λ _ _ h. h) second
+          ]))
+    split_simulates (split_switch r each written) =
+        by_weakening holding_nothing (λ _ _ h. h)
+          (by_switch _ (wholes_alike [] s.first_temporary) r written λ ty n.
+            by_weakening (λ _ _ h. h.0.mirrors) (λ _ _ h. h)
+              (split_simulates (each (to_bits ty n))))
+
+    starting : (m : Locals)
+        → AreTyped s.context s.old_types m
+        → {count : ℕ} {body : Body} → Starts s count body
+        → ((x : Local) → x < count → (value : Value) × (m x ≡ some value))
+        → (l : Locals) × Runs s body m l
+          × ((x : Local) → x < length s.old_types → m x ≡ l x)
+          × Mirrors s (λ x. x < count) l m
+    starting m typed no_parameters _ = (m, runs_skip, λ _ _. refl,
+        record { same = λ _ _ _. refl; typed = typed; in_parts = λ _ _ _ h. absurd (omega only h) })
+    starting m typed (whole_parameter {x} earlier is_whole) assigned =
+        let (l, runs, same, h) =
+          starting m typed earlier λ y is_early. assigned y (omega only is_early) in
+        (l, runs, same,
+          record {
+            same = h.same;
+            typed = typed;
+            in_parts = λ y part value is_early found. elim (last_or_before y x is_early) [
+              | inl is_x ↦ absurd (none-ne-some part (sym is_whole ∙ ap s.parts (sym is_x) ∙ found))
+              | inr it ↦ h.in_parts y part value it found
+            ];
+          })
+    starting m typed (split_parameter {x} part earlier found code) assigned =
+        let (l, runs, same, h) =
+          starting m typed earlier λ y is_early. assigned y (omega only is_early) in
+        let (value, has_value) = assigned x omega in
+        let fit = typed.each x value has_value in
+        let kept =
+          λ (next : Locals) (changes : ChangesOnly part l next) (y : Local)
+              (is_old : y < length s.old_types).
+            same y is_old ∙ sym (changes.others y (not_in_part x part found y (inl is_old))) in
+        let fills = scattered l found fit code λ next changes. record {
+          is_read =
+              sym (kept next changes x (index_in_bounds s.old_types x fit.ty fit.found))
+              ∙ has_value;
+        } in
+        (fills.after, runs_both runs fills.runs, kept fills.after fills.changes,
+          record {
+            same = λ y is_old _. kept fills.after fills.changes y is_old;
+            typed = typed;
+            in_parts = λ y other own is_early has_other has_own slot.
+                elim (last_or_before y x is_early) [
+                  | inl is_x ↦
+                      subst₂ (λ a b. HasSlot a b fills.after slot)
+                        (some-injective part other (sym found ∙ ap s.parts (sym is_x) ∙ has_other))
+                        (some-injective value own (sym has_value ∙ ap m (sym is_x) ∙ has_own))
+                        (fills.right slot (inl tt))
+                  | inr it ↦
+                      after_fill x y (λ is_y. omega only (is_y, it)) found has_other fills.changes
+                        (h.in_parts y other own it has_other has_own slot)
+                ];
+          })
+
+pub splitting_refines :
+    (setting : Setting) (context : Context) (f : Function) (more : List Ty) (body : Body)
+    → IsSplit context f more body
+    → (arguments : List Value)
+    → Refines setting Same
+        (run_function context (with_body f more body) arguments)
+        (run_function context f arguments)
+splitting_refines setting context f more body it =
+    with_body_refines setting f more body context
+      let s = splitting context f more it.parts it.first_temporary in
+        let starts = with_body_starts f more body in
+        let Start : Relation = λ l m. (m ≡ l) × AreArguments context f m in
+        record {
+          before = Start;
+          after = Mirrored s;
+          exits = λ _. Mirrored s;
+          starts = λ _ h. (refl, h);
+          simulates = by_same_body it.is_body (
+              by_append {a = skip} {b = f.body}
+                (by_running setting s it.is_well_formed {before = Start} {after = Mirrored s}
+                  {body = it.start}
+                  λ _ m (same, given).
+                    let (l, runs, _, h) =
+                      starting setting s it.is_well_formed starts m given.typed it.of_parameters
+                        given.are_assigned in
+                    (l, subst (λ first. Runs s it.start first l) same runs,
+                      record {
+                        same = h.same;
+                        typed = h.typed;
+                        in_parts = λ x part value _ is_split has_value.
+                            h.in_parts x part value (given.are_all x value has_value) is_split
+                              has_value;
+                      }))
+                (split_simulates setting s it.is_well_formed starts it.of_body));
+        }

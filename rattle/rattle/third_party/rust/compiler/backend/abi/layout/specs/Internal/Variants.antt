@@ -1,0 +1,375 @@
+-- Modified by Anthropic, 2026-12-21
+-- Modified by Jack Danger for Danger, 2026
+
+-- How variants and plans relate to those of `Rules.antt`.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Errors use to_maybe
+from Rattle.layout.specs.Handles use Meaning, value_of
+from Rattle.layout.specs.Internal.Composite use extents_in, field_extents
+from Rattle.layout.specs.Shape use as_extent, bytes_of, niche_of, types_in
+from Rattle.layout.specs.Types.Plan use Plan
+from Rattle.layout.specs.Types.PlanTagging use Tagging
+from Rattle.layout.specs.Types.ShapeParts use Parts
+from Rattle.layout.types use
+    concrete-Concrete as Concrete, layout-Layout as Layout, layout-Niche as Niche,
+    third_party-enum_layout-plan-Tagging as Tagging-variants, shape-Parts as Parts-variants,
+    variant-Field as Field, variant-Variant as Variant
+from Rattle.mir.specs.Items use integer_of
+use RattleIntegers.Integer
+from RattleIntegers.Integer use modulo
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Layout use can_restrict
+use RattleLanguage.Layout.Rules
+from RattleLanguage.Layout.Rules use
+    Case, Extent, Slot, arrangement_of, best_niche, best_plan, capped, case_of, cases_align,
+    cases_from, discriminants, fields_end, has_no_values, largest, overlaid_plan, place_in_order,
+    present, round_up, smallest, tag_size, takes_no_room, takes_the_end, with_payloads_after,
+    with_tag_in_front
+use RattleLanguage.Layout.Scalars
+from RattleLanguage.Layout.Scalars use moved_niche, niche, no_niche, restricted, unit_layout
+use RattleLanguage.Options
+from RattleLanguage.Options use all, any, only_if, without
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use c_payloads, overlaid, rust
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Value use width
+from RattleUsable.Conditions use
+    Each, IsProper, are_distinct, is_order, is_shaped_for, is_supported_repr, range_fits
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+use std.Option as maybe
+from std.Option use Option, none, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub as_slot : Field → Slot
+as_slot field = record { offset = field.offset; extent = as_extent field.layout }
+
+abbrev pub field_types : List Field → List Concrete
+field_types = map λ (field : Field). field.ty
+
+abbrev pub niche_in : Field → Scalars.Niche
+niche_in field = moved_niche field.offset (niche_of field.layout.niche)
+
+abbrev pub lacks_values : Extent → Bool
+lacks_values extent = not extent.inhabited
+
+abbrev pub as_case : Variant → Case
+as_case it = record {
+  index = it.index;
+  discriminant = integer_of it.discriminant;
+  order = it.order;
+  extents = field_extents it.fields;
+  size = it.layout.size;
+  align = it.layout.align;
+  niche = niche_of it.layout.niche;
+}
+
+abbrev pub cases_in : List Variant → List Case
+cases_in = map as_case
+
+-- `case_of`, given what it takes from the `repr`.
+abbrev pub case_with :
+    (index : ℕ) (discriminant : Integer.ℤ) (order : List ℕ) (least_align : ℕ) → List Extent → Case
+case_with index discriminant order least_align extents =
+    record (case_of (record Syntax.default_repr { orders = [ order ]; align = least_align }) 0
+      extents) { index = index; discriminant = discriminant }
+
+abbrev pub is_absent_case : Case → Bool
+is_absent_case case = has_no_values case && all takes_no_room case.extents
+
+abbrev pub first_align_in : List Extent → ℕ
+first_align_in extents =
+    elim (Options.find (λ (extent : Extent). not (takes_no_room extent)) extents) [
+      | some extent ↦ extent.align
+      | none ↦ 32
+    ]
+
+pub record IsPrepared (it : Variant) : Type 0 where
+  pub order : is_order (length it.fields) it.order ≡ true
+  pub inhabited : has_no_values (as_case it) ≡ not it.layout.inhabited
+  pub absent : is_absent_case (as_case it) ≡ it.is_absent
+  pub small : it.layout.size ≤ max_type_size x86_64
+  pub align : it.layout.align < 2 ^ 64
+
+pub record IsPlaced (start : ℕ) (number : maybe.Option ℕ) (it : Variant) : Type 0 where
+  pub slots : map as_slot it.fields ≡ place_in_order it.order start (field_extents it.fields)
+  pub tag : to_maybe it.tag ≡ number
+
+abbrev pub start_beside : (host : ℕ) (tag : Range) → Case → ℕ
+start_beside host tag case =
+    cond (eqb case.index host || leb case.size tag.start) 0 (round_up (end_of tag) case.align)
+
+abbrev pub start_by : Tagging → Case → ℕ
+start_by (Tagging-variants.Absent _) _ = 0
+start_by (Tagging-variants.InFront tag) _ = tag.size
+start_by (Tagging-variants.Ahead _ start) _ = start
+start_by (Tagging-variants.InNiche it) case = start_beside it.host (bytes_of it.tag) case
+
+abbrev pub tag_by : Tagging → Case → maybe.Option ℕ
+tag_by (Tagging-variants.Absent _) _ = none
+tag_by (Tagging-variants.InFront tag) case =
+    only_if (not (has_no_values case)) (modulo case.discriminant (256 ^ tag.size))
+tag_by (Tagging-variants.InNiche it) case =
+    only_if (in_range (range it.lowest it.count) case.index && not (eqb case.index it.host))
+      ((it.first + case.index - it.lowest) % 256 ^ it.tag.size)
+tag_by (Tagging-variants.Ahead tag _) case = tag_by (Tagging-variants.InFront tag) case
+
+abbrev pub bytes_by : Tagging → Range
+bytes_by (Tagging-variants.Absent _) = range 0 0
+bytes_by (Tagging-variants.InFront tag) = bytes_of tag
+bytes_by (Tagging-variants.InNiche it) = bytes_of it.tag
+bytes_by (Tagging-variants.Ahead tag _) = bytes_of tag
+
+abbrev pub in_front : (size : ℕ) → Tagging
+in_front size = Tagging-variants.InFront (record { offset = 0; size = size })
+
+abbrev pub untagged_by : Tagging → maybe.Option ℕ
+untagged_by (Tagging-variants.Absent sole) = to_maybe sole
+untagged_by (Tagging-variants.InFront _) = none
+untagged_by (Tagging-variants.InNiche it) = some it.host
+untagged_by (Tagging-variants.Ahead _ _) = none
+
+-- As C's struct of a tag and a union: the tag in front, and every variant at `start`.
+abbrev pub ahead : (size start : ℕ) → Tagging
+ahead size start = Tagging-variants.Ahead (record { offset = 0; size = size }) start
+
+abbrev pub plan_with : (size align : ℕ) → Scalars.Niche → Tagging → Rules.Plan
+plan_with size align gap tagging = record {
+  size = size;
+  align = align;
+  start = start_by tagging;
+  tag = bytes_by tagging;
+  tag_of = tag_by tagging;
+  untagged = untagged_by tagging;
+  niche = gap;
+}
+
+abbrev pub as_plan : Plan → Rules.Plan
+as_plan it = plan_with it.size it.align (niche_of it.niche) it.tagging
+
+abbrev pub IsTaggedBy : Tagging → Variant → Type 0
+IsTaggedBy tagging it = IsPlaced (start_by tagging (as_case it)) (tag_by tagging (as_case it)) it
+
+-- Only offsets and tags have changed.
+pub record IsMoved (tagging : Tagging) (old new : Variant) : Type 0 where
+  pub case : as_case new ≡ as_case old
+  pub types : field_types new.fields ≡ field_types old.fields
+  pub prepared : IsPrepared new
+  pub placed : IsTaggedBy tagging new
+
+pub record AreArranged (tagging : Tagging) (wanted : List Case) (old new : List Variant)
+    : Type 0 where
+  pub cases : cases_in new ≡ wanted
+  pub types : types_in (Parts-variants.Variants new) ≡ types_in (Parts-variants.Variants old)
+  pub prepared : Each IsPrepared new
+  pub placed : Each (IsTaggedBy tagging) new
+
+abbrev pub CarriesOut : Rules.Plan → (old new : List Variant) → Plan → Type 0
+CarriesOut wanted old new plan =
+    (as_plan plan ≡ wanted) × AreArranged plan.tagging (cases_in old) old new
+
+abbrev pub tags_in_front : (size : ℕ) → List Case → List ℕ
+tags_in_front size cases =
+    map (λ (it : Integer.ℤ). modulo it (256 ^ size)) (discriminants x86_64 cases)
+
+abbrev pub fits_between : (size below_zero above_zero : ℕ) → Bool
+fits_between size below_zero above_zero =
+    let limit = cond (eqb below_zero 0) (256 ^ size) (256 ^ size / 2) in
+    leb below_zero limit && ltb above_zero limit
+
+abbrev pub guests_of : (host : ℕ) → List Case → List ℕ
+guests_of host cases =
+    map (λ (case : Case). case.index)
+      (without (λ (case : Case). eqb case.index host) (present cases))
+
+abbrev pub guest_indices : (host : ℕ) → List Case → Range
+guest_indices host cases =
+    let lowest = smallest (λ n. n) (length cases) (guests_of host cases) in
+    range lowest (largest (λ n. n) (guests_of host cases) + 1 - lowest)
+
+abbrev pub fits_beside : (host : ℕ) (tag : Range) (size : ℕ) → Case → Bool
+fits_beside host tag size case = leb (start_beside host tag case + case.size) size
+
+abbrev pub first_tag_in : Scalars.Niche → (count : ℕ) → ℕ
+first_tag_in gap count =
+    gap.numbers.start + cond (takes_the_end gap count) (gap.numbers.size - count) 0
+
+abbrev pub niche_after : Scalars.Niche → (count : ℕ) → Scalars.Niche
+niche_after gap count =
+    niche gap.bytes (
+      range (gap.numbers.start + cond (takes_the_end gap count) 0 count) (gap.numbers.size - count))
+
+-- `with_tag_in_niche`, once it has picked a host.
+abbrev pub hosted_plan :
+    List Case
+    → (host size : ℕ) (gap : Scalars.Niche) (indices : Range) (align : ℕ) → maybe.Option Rules.Plan
+hosted_plan cases host size gap indices align =
+    only_if (leb indices.size gap.numbers.size && all (fits_beside host gap.bytes size) cases) (
+      plan_with size align (niche_after gap indices.size) (
+        Tagging-variants.InNiche (record {
+          host = host;
+          lowest = indices.start;
+          count = indices.size;
+          tag = record { offset = gap.bytes.start; size = gap.bytes.size };
+          first = first_tag_in gap indices.size;
+        })))
+
+abbrev pub hosted_by : List Case → (host : Case) → maybe.Option Rules.Plan
+hosted_by cases host =
+    hosted_plan cases host.index (round_up host.size (cases_align x86_64 cases)) host.niche
+      (guest_indices host.index cases) (cases_align x86_64 cases)
+
+abbrev pub steps_to : (count from to : ℕ) → ℕ
+steps_to count from to = (to + count - from - 1) % count
+
+abbrev pub gap_after : (count : ℕ) (used : List ℕ) → ℕ → ℕ × ℕ
+gap_after count used n = (n, smallest (steps_to count n) count used)
+
+abbrev pub gap_score : (count greatest : ℕ) → ℕ × ℕ → ℕ
+gap_score count greatest it = it.1 * count + steps_to count it.0 greatest
+
+abbrev pub Undoes : (first second : List ℕ) → Type 0
+Undoes first second =
+    (index value : ℕ) → get_elem? first index ≡ Some value → get_elem? second value ≡ Some index
+
+abbrev pub IsConsecutive : List ℕ → Type 0
+IsConsecutive numbers = (index value : ℕ) → get_elem? numbers index ≡ Some value → value ≡ index
+
+abbrev pub later_best : {A : Type 0} (score : A → ℕ) (best later : A) → A
+later_best score best later = cond (ltb (score later) (score best)) best later
+
+abbrev pub niches_of_pair : Niche × Niche → Scalars.Niche × Scalars.Niche
+niches_of_pair ends = (niche_of ends.0, niche_of ends.1)
+
+abbrev pub EndsBy : (size : ℕ) → Niche → Type 0
+EndsBy size gap = gap.offset + gap.size ≤ size
+
+abbrev pub considering : (size : ℕ) (ends : Scalars.Niche × Scalars.Niche)
+    → Scalars.Niche
+    → Scalars.Niche × Scalars.Niche
+considering size ends gap =
+    cond (ltb ends.0.numbers.size gap.numbers.size) (gap, gap)
+      (cond (ltb gap.numbers.size (max 1 ends.0.numbers.size)) ends
+        (later_best (λ (it : Scalars.Niche). size - it.bytes.start) ends.0 gap,
+          later_best (λ (it : Scalars.Niche). it.bytes.start) ends.1 gap))
+
+abbrev pub struct_extent : (least_align : ℕ) → List Extent → List Slot → Extent
+struct_extent least_align extents slots =
+    let align = max (max 1 least_align) (largest (λ (extent : Extent). extent.align) extents) in
+    let size = round_up (fields_end slots) align in
+    record {
+      size = size;
+      align = align;
+      inhabited = not (any lacks_values extents);
+      niche =
+          best_niche size (map (λ (slot : Slot). moved_niche slot.offset slot.extent.niche) slots);
+    }
+
+pub record IsPreparedAs (wanted : Case) (old new : Variant) : Type 0 where
+  pub case : as_case new ≡ wanted
+  pub types : field_types new.fields ≡ field_types old.fields
+  pub prepared : IsPrepared new
+  pub placed : IsPlaced 0 none new
+
+abbrev pub beats : (other plain : Rules.Plan) → Bool
+beats other plain =
+    ltb other.size plain.size
+    || eqb other.size plain.size && ltb plain.niche.numbers.size other.niche.numbers.size
+
+abbrev pub IsFirstOf : List Case → Option ℕ × Niche → Type 0
+IsFirstOf [] found = (to_maybe found.0 ≡ none) × (niche_of found.1 ≡ no_niche)
+IsFirstOf (case ∷ _) found = (to_maybe found.0 ≡ some case.index) × (niche_of found.1 ≡ case.niche)
+
+abbrev pub narrowest_of : (fits : ℕ → Bool) → ℕ
+narrowest_of fits = smallest (λ size. size) 8 (without (λ size. not (fits size)) [ 1, 2, 4 ])
+
+abbrev pub end_of_variant : Variant → ℕ
+end_of_variant it = fields_end (map as_slot it.fields)
+
+abbrev pub plan_by_tag : List Case → (tag : maybe.Option Syntax.IntTy) → Rules.Plan
+plan_by_tag cases tag = elim tag [
+  | some ty ↦ with_tag_in_front x86_64 cases (width ty / 8)
+  | none ↦ best_plan x86_64 cases
+]
+
+-- A C enum's tag is 4 bytes unless the `repr` names its type.
+abbrev pub payloads_by : List Case → (tag : maybe.Option Syntax.IntTy) → Rules.Plan
+payloads_by cases tag = elim tag [
+  | some ty ↦ with_payloads_after x86_64 cases (width ty / 8)
+  | none ↦ with_payloads_after x86_64 cases 4
+]
+
+-- The plan of `arrangement_of`, as `chosen_plan` cases on the form.
+abbrev pub plan_in : List Case → Syntax.Form → (tag : maybe.Option Syntax.IntTy) → Rules.Plan
+plan_in cases form tag = elim form [
+  | rust ↦ plan_by_tag cases tag
+  | c_payloads ↦ payloads_by cases tag
+  | overlaid ↦ overlaid_plan x86_64 cases
+]
+
+abbrev pub plan_by_form : List Case → Syntax.Repr → Rules.Plan
+plan_by_form cases repr = plan_in cases repr.form repr.tag
+
+-- A union has values whatever its fields hold, since any bytes are one.
+abbrev pub inhabited_in : Syntax.Form → List Case → Bool
+inhabited_in form cases = elim form [
+  | overlaid ↦ true
+  | _ ↦ not (all has_no_values cases)
+]
+
+-- One variant's fields' extents as the rules place them. Without packing they are the same list.
+abbrev pub cap_all : (pack : maybe.Option ℕ) → List Extent → List Extent
+cap_all none extents = extents
+cap_all (some most) extents = map (capped (some most)) extents
+
+-- The fields' extents as the rules place them.
+abbrev pub capped_in : (pack : maybe.Option ℕ) → List (List Extent) → List (List Extent)
+capped_in pack = map (map (capped pack))
+
+-- The cases that the rules place for these variants.
+abbrev pub wanted_cases : Syntax.Repr → List Variant → List Case
+wanted_cases repr old = cases_from repr 0 (capped_in repr.pack (extents_in old))
+
+abbrev pub HasTagsBy : List Case → (tag : maybe.Option Syntax.IntTy) → Type 0
+HasTagsBy cases (some ty) = are_distinct (tags_in_front (width ty / 8) cases) ≡ true
+HasTagsBy cases none =
+    1 < length (present cases) → are_distinct (tags_in_front (tag_size x86_64 cases) cases) ≡ true
+
+abbrev pub payload_tag_size : (tag : maybe.Option Syntax.IntTy) → ℕ
+payload_tag_size (some ty) = width ty / 8
+payload_tag_size none = 4
+
+-- A union's variants have no tags, so none of them can clash.
+abbrev pub HasOwnTags : List Case → Syntax.Form → (tag : maybe.Option Syntax.IntTy) → Type 0
+HasOwnTags cases rust tag = HasTagsBy cases tag
+HasOwnTags cases c_payloads tag =
+    are_distinct (tags_in_front (payload_tag_size tag) cases) ≡ true
+HasOwnTags _ overlaid _ = are_distinct [] ≡ true
+
+pub record IsPlanFor (repr : Syntax.Repr) (old new : List Variant) (plan : Plan) : Type 0 where
+  pub supported : is_supported_repr repr ≡ true
+  pub shaped : is_shaped_for repr (length old) ≡ true
+  pub arranged : AreArranged plan.tagging (wanted_cases repr old) old new
+  pub is : as_plan plan ≡ plan_by_form (wanted_cases repr old) repr
+  pub tags : HasOwnTags (wanted_cases repr old) repr.form repr.tag
+
+abbrev pub IsTooLarge : Syntax.Repr → List (List Extent) → Type 0
+IsTooLarge repr extents =
+    Each (Each IsProper) extents
+    → max_type_size x86_64 < (arrangement_of x86_64 repr extents).extent.size
+
+pub record IsRestricted (variants : List Variant) (plain : Layout) (valid : maybe.Option (ℕ × ℕ))
+    (gap : Niche) : Type 0 where
+  pub allowed : (m : Meaning)
+      → can_restrict
+          (map (map (value_of m)) (types_in (Parts-variants.Variants variants)))
+          plain.size valid
+        ≡ true
+  pub fits : range_fits valid plain.size ≡ true
+  pub is :
+      niche_of gap
+      ≡ (restricted x86_64 valid
+          (record unit_layout { size = plain.size; niche = niche_of plain.niche })).niche

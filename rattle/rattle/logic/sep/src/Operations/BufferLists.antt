@@ -1,0 +1,306 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `by_call` needs for a call that takes a list of buffers.
+mod BufferLists {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Quantifiers use truth
+from RattleAssertions.Shares use Share, whole
+from RattleDenotation.Platform use Buffer, Exchange, Footprint
+from RattleIntegers.Integer use difference, pos, ℤ
+from RattleLanguage.Bytes use Bytes, from_offset, read_number
+from RattleLanguage.Layout.Scalars use int_layout, pointer_layout
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Bytes use Agree, same_number
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Target use Target, bits32, bits64, unsigned_word, word_bytes
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, Value, fits, from_bits, int, ptr, width
+from RattleOwnership.Values use AreBytes
+from RattleSep.Derived {𝓁} use anything
+from RattleSep.Ghost {𝓁} use each_out
+from RattleSep.Obtaining use learn
+from RattleSep.Operations.SystemCalls {𝓁} use MayRecord, Sent, Callable, CanCall, incoming
+from RattleSep.Places.Agreement use same_origin
+from RattleSep.Places.Restricted {𝓁} use read_small
+from RattleSep.Signature use list_footprint, takes_list
+from RattleSep.State.Accessing {𝓁} use trimmed, trimmed_at
+from RattleSep.State.Addresses {𝓁} use address_exclusive
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, first, forget, itself, mono, second, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.SystemCalls use
+    AreApart, AreOptions, IsBefore, IsList, Position, at_cursor, footprint_with, list_at,
+    list_operands, option_operands, options_of, size_operand, sizes_in, takes_buffers
+from RattleTriples.Locations use offset_by
+from RattleTriples.Memory {𝓁} use Machine, address_at, byte_at, bytes_at
+from RattleTriples.Rule {𝓁} use Logic
+from native.Bool use leb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+word_facts : (target : Target)
+    → 0 < word_bytes target × (width (unsigned_word target) / 8 ≡ word_bytes target)
+word_facts target =
+    elim target.pointer_size
+      as (λ size.
+        let it = record target { pointer_size = size } in
+        0 < word_bytes it × (width (unsigned_word it) / 8 ≡ word_bytes it)) [
+          | bits32 ↦ (omega, refl)
+          | bits64 ↦ (omega, refl)
+        ]
+
+one_more_item : (item count : ℕ) → item * suc count ≡ item + item * count
+one_more_item _ _ = grind
+
+both_lengths : (a b : List ℕ) → length (a ++ b) ≡ length a + length b
+both_lengths [] _ = omega
+both_lengths (_ ∷ a) b = let shorter = both_lengths a b in omega only shorter
+
+past_start : (a b : List ℕ) → drop (length a) (a ++ b) ≡ b
+past_start [] _ = refl
+past_start (_ ∷ a) b = past_start a b
+
+pub last_sizes : (descriptor : ℕ) (options sizes : List ℕ)
+    → sizes_in (descriptor ∷ length sizes ∷ options ++ sizes) ≡ sizes
+last_sizes descriptor options sizes =
+    let start = descriptor ∷ length sizes ∷ options in
+    let total = both_lengths start sizes in
+    let same : length (start ++ sizes) - length sizes ≡ length start = omega only total in
+    ap (λ n. drop n (start ++ sizes)) same ∙ past_start start sizes
+
+abbrev sizes_of : List Buffer → List ℕ
+sizes_of = map λ (it : Buffer). it.size
+
+as_many : (buffers : List Buffer) → length buffers ≡ length (sizes_of buffers)
+as_many [] = refl
+as_many (_ ∷ rest) = λ i. suc (as_many rest i)
+
+-- `IsAnswer` counts against these.
+pub listed_sizes : (descriptor : ℕ) (options : List ℕ) (buffers : List Buffer)
+    → let sizes = map (λ (it : Buffer). it.size) buffers in
+      sizes_in (descriptor ∷ length buffers ∷ options ++ sizes) ≡ sizes
+listed_sizes descriptor options buffers =
+    ap (λ (n : ℕ). sizes_in (descriptor ∷ n ∷ options ++ sizes_of buffers)) (as_many buffers)
+    ∙ last_sizes descriptor options (sizes_of buffers)
+
+-- Only the list's own bytes matter.
+pub same_list : (target : Target) (buffers : List Buffer) (a b : Bytes)
+    → Agree (2 * word_bytes target * length buffers) a b
+    → IsList target buffers b
+    → IsList target buffers a
+same_list _ [] _ _ _ _ = tt
+same_list target (_ ∷ rest) a b agree (start, size, not_empty, later) =
+    let word = word_bytes target in
+    let has_bytes = (word_facts target).0 in
+    let total = one_more_item (2 * word) (length rest) in
+    let on_start : Agree word a b = λ i below. agree i (grind_qf only (below, total)) in
+    let on_size : Agree word (from_offset word a) (from_offset word b) =
+      λ i below. agree (word + i) (grind_qf only (below, total)) in
+    let same_start : (pointer_layout target 0).decode a ≡ (pointer_layout target 0).decode b = λ j.
+      bind (same_number target.endianness word a b on_start j) λ address. only_if (leb 0 address) (
+        ptr
+          (record { address = address; provenance = same_origin word a b has_bytes on_start j })) in
+    let same_size =
+      same_number target.endianness word (from_offset word a) (from_offset word b) on_size in
+    (same_start ∙ start, same_size ∙ size, not_empty,
+      same_list target rest (from_offset (2 * word) a) (from_offset (2 * word) b)
+        (λ i below. agree (2 * word + i) (grind_qf only (below, total))) later)
+
+same_word : (target : Target) (n : ℕ)
+    → n < 256 ^ word_bytes target
+    → from_bits (unsigned_word target) n ≡ pos n
+same_word target n =
+    elim target.pointer_size
+      as (λ size.
+        let it = record target { pointer_size = size } in
+        n < 256 ^ word_bytes it → from_bits (unsigned_word it) n ≡ pos n) [
+          | bits32 ↦ λ (small : n < 4294967296).
+              let it : fits u32 (pos n) ≡ true = grind only small in
+              λ i. cond (it i) (pos n) (difference n (2 ^ 32))
+          | bits64 ↦ λ (small : n < 18446744073709551616).
+              let it : fits u64 (pos n) ≡ true = grind only small in
+              λ i. cond (it i) (pos n) (difference n (2 ^ 64))
+        ]
+
+-- An item's size, from what a place of type `usize` holds.
+pub reads_size : (target : Target) (bytes : Bytes) (size : ℕ)
+    → AreBytes bytes
+    → (int_layout target (unsigned_word target)).decode bytes ≡ some (size_operand target size)
+    → read_number target.endianness (word_bytes target) bytes ≡ some size
+reads_size target bytes size are_bytes decodes =
+    let ty = unsigned_word target in
+    let read = λ (count : ℕ). read_number target.endianness count bytes in
+    let value = λ (found : Option ℕ). bind found λ bits. some (int ty (from_bits ty bits)) in
+    (elim (read (word_bytes target))
+        as (λ found.
+          read (word_bytes target) ≡ found
+          → value found ≡ some (size_operand target size)
+          → found ≡ some size) [
+            | none ↦ λ _ e. absurd (none-ne-some _ e)
+            | some n ↦ λ is_read e.
+                let same : pos n ≡ pos size =
+                  sym (
+                    same_word target n
+                      (read_small target.endianness (word_bytes target) bytes n are_bytes is_read))
+                  ∙ ap
+                      (λ (found : Option Value). elim found as (λ _. ℤ) [
+                        | some (int _ it) ↦ it
+                        | _ ↦ pos 0
+                      ])
+                      e in
+                ap {B = Option ℕ}
+                  (λ (it : ℤ). elim it as (λ _. Option ℕ) [ pos own ↦ some own | _ ↦ none ]) same
+          ])
+      refl (ap (λ count. value (read count)) (sym (word_facts target).1) ∙ decodes)
+
+in_order : (a b : ℕ) → a ≤ b ⊎ b < a
+in_order a b =
+    (elim (leb a b) as (λ it. leb a b ≡ it → a ≤ b ⊎ b < a) [
+      | true ↦ λ e. inl (grind_qf only e)
+      | false ↦ λ e. inr (grind_qf only e)
+    ])
+      refl
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  abbrev pub list_held : Share → Buffer → Bytes → Assertion
+  list_held q list bytes = bytes_at q list.start list.size bytes
+
+  pub owns_address : (q : Share) (it : Buffer) (xs : Bytes) (address : ℕ)
+      → it.start.address ≤ address
+      → address < it.start.address + it.size
+      → list_held q it xs ⊢ address_at q address
+  unfolding bytes_at byte_at
+  owns_address q it xs address low high =
+      let each = λ (i : ℕ). byte_at q (offset_by it.start i) (xs i) in
+      let same : it.start.address + (address - it.start.address) ≡ address = omega only low in
+      each_out it.size (address - it.start.address) each each (omega only (low, high))
+        (λ _ _. itself)
+      ⨾ first _
+      ⨾ for_each λ _. second _ ⨾ along (address_at q) same
+
+  one_apart : (q : Share) (list it : Buffer) (bytes old : Bytes)
+      → 0 < list.size
+      → 0 < it.size ⊎ (it.start.address ≡ 0)
+      → list_held whole it old ∗ list_held q list bytes
+        ⊢ truth (IsBefore list it ⊎ IsBefore it list)
+  one_apart q list it bytes old has_items filled =
+      let list_low = list.start.address in
+      let low = it.start.address in
+      elim (in_order (list_low + list.size) low) [
+        | inl before ↦ forget ⨾ give (inl before)
+        | inr starts_before ↦ elim (in_order (low + it.size) list_low) [
+          | inl after ↦ forget ⨾ give (inr after)
+          | inr ends_after ↦
+              let not_empty : 0 < it.size = elim filled [
+                | inl it ↦ it
+                | inr is_null ↦ omega only (is_null, ends_after)
+              ] in
+              let shared = list_low + (low - list_low) in
+              mono (owns_address whole it old shared omega (omega only (not_empty, ends_after)))
+                (owns_address q list bytes shared omega (omega only (has_items, starts_before)))
+              ⨾ address_exclusive q shared
+              ⨾ anything
+        ]
+      ]
+
+  pub all_apart :
+      (target : Target) (q : Share) (list : Buffer) (bytes : Bytes) (buffers : List Buffer)
+      (listed : Bytes) (old : ℕ → Bytes)
+      → 0 < list.size
+      → IsList target buffers listed
+      → incoming buffers old ∗ list_held q list bytes ⊢ truth (AreApart list buffers)
+  all_apart _ _ _ _ [] _ _ _ _ = forget ⨾ give tt
+  all_apart target q list bytes (it ∷ rest) listed old has_items is_list = by do
+    from [ "buffers", "list" ]
+    have [ "buffers" ] [ "first", "rest" ] itself
+    one ← learn [ "first", "list" ] (one_apart q list it bytes (old 0) has_items is_list.2)
+    others ← learn [ "rest", "list" ] (
+        all_apart target q list bytes rest (from_offset (2 * word_bytes target) listed)
+          (λ i. old (suc i)) has_items is_list.3)
+    exact [] (give (one, others))
+
+  -- Owning the buffers to fill, and a share of the list, shows that they don't overlap it.
+  pub list_is_apart :
+      (target : Target) (q : Share) (start : Pointer) (buffers : List Buffer) (bytes : Bytes)
+      (old : ℕ → Bytes)
+      → IsList target buffers bytes
+      → let list = list_at target start (length buffers) in
+        incoming buffers old ∗ list_held q list bytes ⊢ truth (AreApart list buffers)
+  list_is_apart _ _ _ [] _ _ _ = forget ⨾ give tt
+  list_is_apart target q start (it ∷ rest) bytes old is_list =
+      let has_bytes = (word_facts target).0 in
+      let total = one_more_item (2 * word_bytes target) (length rest) in
+      all_apart target q (list_at target start (suc (length rest))) bytes (it ∷ rest) bytes old
+        (grind_qf only (has_bytes, total)) is_list
+
+  abbrev pub called_with_options :
+      ⦃D : Declarations⦄ {name : String} {fills : Bool} {position : Position}
+      → CanCall name (takes_buffers fills position)
+      → (offset flags : ℕ) → AreOptions fills position offset flags
+      → (descriptor : ℕ) (start : Pointer) (buffers : List Buffer) (bytes : Bytes)
+      → IsList D.target buffers bytes
+      → length buffers ≤ 1024
+      → (fills ≡ true → AreApart (list_at D.target start (length buffers)) buffers)
+      → Callable name
+          (list_operands D.target descriptor start (length buffers)
+            ++ option_operands D.target position offset flags)
+          (footprint_with fills descriptor (options_of position offset flags) buffers)
+  called_with_options ⦃D⦄ can offset flags are_known descriptor start buffers bytes is_list is_short
+        apart =
+      let list = list_at D.target start (length buffers) in
+      let loaded = trimmed list.size bytes in
+      let loads = can.loads descriptor start buffers offset flags are_known in
+      record {
+        row = can.row;
+        listed = can.listed;
+        kind = can.kind;
+        list = (none, some (list, bytes));
+        has_footprint = (loads.0,
+            λ header. ((loads.1 header).0,
+              (loads.1 header).1 loaded
+                (same_list D.target buffers loaded bytes (trimmed_at list.size bytes) is_list)
+                is_short apart));
+      }
+
+  abbrev pub called_with_list : ⦃D : Declarations⦄ {name : String} {fills : Bool}
+      → CanCall name (takes_list fills)
+      → (descriptor : ℕ) (start : Pointer) (buffers : List Buffer) (bytes : Bytes)
+      → IsList D.target buffers bytes
+      → length buffers ≤ 1024
+      → (fills ≡ true → AreApart (list_at D.target start (length buffers)) buffers)
+      → Callable name
+          (list_operands D.target descriptor start (length buffers))
+          (list_footprint fills descriptor buffers)
+  called_with_list {fills} can =
+      called_with_options can 0 0
+        (elim fills as (λ it. AreOptions it at_cursor 0 0) [ true ↦ omega | false ↦ omega ])
+
+beside : ⦃R : Resources⦄ {W : Assertion} (A B T U Held : Assertion)
+    → Update W (A ∗ T) (B ∗ U)
+    → Update W (A ∗ Held ∗ T) (B ∗ Held ∗ U)
+beside _ _ _ _ _ step = by do
+  begin [ "state", "list", "right" ]
+  update [ "state", "right" ] [ "state", "right" ] step
+  finish [ "state", "list", "right" ] itself
+
+-- The list is carried beside the right to log the call.
+pub with_list :
+    ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ {name : String}
+    {operands : List Value} {it : Footprint} (callable : Callable name operands it)
+    (sent : ℕ → Sent) (thread : ℕ) (Held : Assertion) {T U : Assertion} {T' : Exchange → Assertion}
+    → MayRecord callable sent thread T U T'
+    → MayRecord callable sent thread (Held ∗ T) (Held ∗ U) λ call. Held ∗ T' call
+with_list _ _ _ Held may = record {
+  returns = may.returns;
+  request = λ earlier. beside _ _ _ _ Held (may.request earlier);
+  reply =
+      λ earlier received code valid. beside _ _ _ _ Held (may.reply earlier received code valid);
+}

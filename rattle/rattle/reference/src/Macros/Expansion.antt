@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The text that a macro writes for a call. Start with `output_of`, at the end.
+
+from Rattle.syntax.specs.Ast use Ast
+use Rattle.syntax.specs.Grammar as Grammar
+from Rattle.syntax.specs.Input use from_source, front
+from RattleReference.Macros.Formatting use derive_debug, format_args
+from RattleReference.Macros.Hygiene use
+    as_written, crate_name, marked, may_be_local, names_within, new_mark
+from RattleReference.Macros.Matching use Capture, fragment, match_all, round, trimmed
+from RattleReference.Macros.Pieces use
+    Pieces, after_tree, first_byte, first_word, inside, max_tokens, no_pieces, pieces_of,
+    repetition, tree_len, variable, variables_of, word
+from RattleReference.Macros.Reading use after_token, at_word, next, second
+from RattleReference.Names.Items use Item
+from RattleReference.Prelude use
+    Bool, List, Option, Result, Text, [], any, expect, false, filter, find, flat_map, get_or,
+    invalid, is_empty, is_some, map, none, not, pure, same_text, skip, some, suc, take, text, true,
+    undecided, unwrap_or, when, without_last, zero, zip, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌,
+    ◌>>◌, ◌||◌, ◌∷◌
+
+abbrev Captures : Type 0
+Captures = List (Text × Capture)
+
+abbrev rounds_of : (fuel : ℕ) → Captures → List Captures
+rounds_of zero _ = []
+rounds_of (suc fuel) captures =
+    let each =
+      λ (f : Capture → Capture). zip (map (λ it. it.0) captures) (map (λ it. f it.1) captures) in
+    elim (any (λ it. elim it.1 [ round _ _ ↦ true | _ ↦ false ]) captures) [
+      | false ↦ []
+      | true ↦
+          each (elim [ round first _ ↦ first | other ↦ other ])
+          ∷ rounds_of fuel (each (elim [ round _ rest ↦ rest | other ↦ other ]))
+    ]
+
+abbrev separated : (separator : Text) → List (Text → Text) → (later : Text) → Text
+separated _ [] later = later
+separated _ [ last ] later = last later
+separated separator (first ∷ rest) later =
+    first (separator ++ b' ' ∷ separated separator rest later)
+
+mod _ (has_labels : Bool) (taken : List Text) (mark : Text) where
+  abbrev transcribe : Pieces → (before : Text) → Captures → (later : Text) → Text
+  transcribe no_pieces _ _ later = later
+  transcribe (word name rest) before captures later =
+      let after : Text = elim rest [ word it _ ↦ it | _ ↦ [] ] in
+      let clashes = may_be_local has_labels before name after && any (same_text name) taken in
+      (if clashes then marked mark name else name) ++ b' ' ∷ transcribe rest name captures later
+  transcribe (variable name _ rest) _ captures later =
+      elim (find (λ it. same_text it.0 name) captures) [
+        | some (_, fragment it) ↦ it
+        | _ ↦ b'$' ∷ name
+      ]
+      ++ b' ' ∷ transcribe rest [] captures later
+  transcribe (repetition inner separator _ rest) _ captures later =
+      let used = filter (λ it. any (same_text it.0) (variables_of inner)) captures in
+      separated separator
+        (map (λ own after. transcribe inner [] own after) (rounds_of max_tokens used))
+        (transcribe rest [] captures later)
+
+abbrev fragments : Capture → List Text
+fragments (fragment it) = [ it ]
+fragments (round first rest) = fragments first ++ fragments rest
+fragments _ = []
+
+abbrev quoted : Text → Text
+quoted source =
+    0x22 ∷ flat_map (λ it. if it == 0x22 || it == b'\\' then [ b'\\', it ] else [ it ]) source
+    ++ [ 0x22 ]
+
+-- `name = value` was put in parentheses as an expression.
+abbrev as_argument : Text → Text
+as_argument it = if first_byte it == b'(' && second "=" (inside it) then inside it else it
+
+-- For a rule that writes `builtin # NAME MODULE`.
+abbrev built_in : (name input : Text) (given : List Text) → Result Text
+built_in name input given =
+    let fmt = after_token name in
+    let first = get_or given 0 [] in
+    let chain = λ (opening closing ending : Text).
+      format_args fmt (map as_argument (skip 1 given)) opening closing
+        (without_last (skip 1 (first_word first)) ++ ending) in
+    let format = chain (fmt ++ text "::Arguments::new(") [] in
+    let print =
+      chain (fmt ++ text "::Arguments::begin(&mut " ++ fmt ++ text "::Option::None,")
+        (text ".print()") in
+    let if_literal : Text → Result Text = λ output.
+      if first_byte first == 0x22 then pure output else undecided "a template isn't a plain string" in
+    if at_word (text "format_args") name then if_literal (format [])
+    else if at_word (text "format_args_nl") name then if_literal (format (text "\\n"))
+    else if at_word (text "print") name then if_literal (print [])
+    else if at_word (text "print_nl") name then if_literal (print (text "\\n"))
+    else if at_word (text "check_format") name then pure (text "()")
+    else if at_word (text "stringify") name
+    then pure (quoted (as_written (trimmed input)))
+    else if at_word (text "derive_debug") name
+    then do
+      pure (
+          derive_debug fmt
+            (← expect "a syntax error" (Grammar.parse Grammar.item (from_source first))))
+    else invalid "an unknown built-in macro"
+
+abbrev item_within : (fuel : ℕ) → Text → Text
+item_within zero _ = []
+item_within _ [] = []
+item_within (suc fuel) source =
+    let rest = item_within fuel (after_tree source) in
+    elim (next "#" source && at_word (text "derive") (inside (after_token source))) [
+      | true ↦ item_within fuel (after_tree (after_token source))
+      | false ↦
+          take (tree_len source) source
+          ++ (if next "{" source || next ";" source then [] else b' ' ∷ rest)
+    ]
+
+-- The struct or the enum that a text starts with, less its derives.
+abbrev pub derive_input : Text → Text
+derive_input = item_within max_tokens
+
+abbrev through_semicolon : (fuel : ℕ) → Text → Text
+through_semicolon zero _ = []
+through_semicolon _ [] = []
+through_semicolon (suc fuel) source =
+    take (tree_len source) source
+    ++ (if next ";" source then [] else b' ' ∷ through_semicolon fuel (after_tree source))
+
+-- The static that a text starts with.
+abbrev pub static_input : Text → Text
+static_input = through_semicolon max_tokens
+
+pub record Call : Type 0 where
+  pub input : Text  -- a derive's item, or what is between a call's brackets
+  pub is_derive : Bool
+  pub locals : Option (List Text)  -- in a body, the variables and labels in scope
+
+abbrev by_rule : (crate : ℕ) → Call → (matcher template : Text) → Option (Result Text)
+by_rule crate call matcher template = elim (match_all (pieces_of true matcher) call.input) [
+  | none ↦ none
+  | some found ↦
+      let captures = zip (variables_of (pieces_of true matcher)) found in
+      let taken = names_within call.input ++ unwrap_or call.locals [] in
+      let output =
+        transcribe (is_some call.locals) taken (new_mark (taken ++ names_within template))
+          (pieces_of false template) [] ((text "crate", fragment (crate_name crate)) ∷ captures)
+          [] in
+      some (
+        if at_word (text "builtin") output && second "#" output
+        then built_in (after_token (after_token output)) call.input (flat_map fragments found)
+        else pure output)
+]
+
+-- Each rule is `(matcher) => { template };`, after `derive()` if it is a derive's.
+abbrev first_rule : (fuel crate : ℕ) → Call → (rules : Text) → Result Text
+first_rule (suc fuel) crate call (first ∷ rest) =
+    let is_derive = at_word (text "derive") (first ∷ rest) in
+    let matcher = if is_derive then after_tree (after_token (first ∷ rest)) else first ∷ rest in
+    let template = after_token (after_tree matcher) in
+    let applies : Bool = if is_derive then call.is_derive else not call.is_derive in
+    elim (if applies then by_rule crate call (inside matcher) (inside template) else none) [
+      | some output ↦ output
+      | none ↦ first_rule fuel crate call (after_token (after_tree template))
+    ]
+first_rule _ _ _ _ = invalid "no rule of a macro matches"
+
+abbrev words_of : Pieces → List Text
+words_of no_pieces = []
+words_of (word name rest) = name ∷ words_of rest
+words_of (variable _ _ rest) = words_of rest
+words_of (repetition inner _ _ rest) = words_of inner ++ words_of rest
+
+abbrev pub output_of : (macro : Item) → Call → Result Text
+output_of macro call = elim macro.syntax [
+  | Ast.macro_rules _ rules ↦ do
+    when (not (is_empty macro.blocks)) do
+      let is_local = λ (name : Text). any (same_text name) (unwrap_or call.locals [])
+      when (any is_local (words_of (pieces_of false (front rules))))
+          (undecided "a macro in a body names a variable of that body")
+    first_rule max_tokens macro.crate call (inside (front rules))
+  | _ ↦ invalid "not a macro"
+]

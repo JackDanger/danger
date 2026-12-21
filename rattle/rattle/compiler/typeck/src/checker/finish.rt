@@ -1,0 +1,385 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What waits until the whole body has been seen.
+
+ghost { from Rattle.typeck.specs.Ids use Grows, HasError, HasExpr, HasTy };
+ghost { from RattleLemmas.Options use IfSome };
+
+use super::Checker;
+use crate::tree::is_in;
+use crate::{
+    BinaryOp, Callee, Computing, Error, Expr, ExprKind, Feature, PatternKind, Promoting, UnaryOp,
+};
+use base::{ItemId, Span};
+use traits::Pretense;
+use types::{Head, IntTy, Scalar, Ty};
+use walk::Seen;
+
+impl Checker<'_> {
+    pub(super) fn finish(&mut self, promoting: &Promoting)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        self.is_finishing = true;
+        self.cx.shorten_chains();
+        self.wake_goals();
+        self.stuck_operators.wake_all();
+        self.solve();
+        if !self.cx.postponed().is_empty() {
+            self.cx.clear_postponed();
+            self.wake_goals();
+            self.solve();
+        }
+        if !self.cx.open_paths().is_empty() {
+            self.default_open_paths();
+        }
+        self.settle_casts();
+        self.settle_comparisons();
+        if self.cx.has_reported() {
+            self.explain_errors();
+        }
+        self.check_contested();
+        for read in std::mem::take(&mut self.union_fields_outside_unsafe) {
+            let span = self.cx.span(read);
+            self.report(span, Error::UnionFieldNeedsUnsafe);
+        }
+
+        let undecided = self.undecided();
+        self.cx.default_unknowns();
+        self.solve();
+        self.default_operands();
+        self.settle_casts();
+        self.blame_tried(&undecided);
+
+        // After an error, a number may have the default type only because its real one was hidden.
+        if self.cx.has_reported() {
+            return;
+        }
+        if let Some(span) = self.first_ambiguous() {
+            return self.report(
+                span,
+                Error::Unresolved(resolve::Error::Impl(resolve::ImplError::AmbiguousImpl)),
+            );
+        }
+        if self.cx.settings().constants_as_methods && !self.cx.pending().is_empty() {
+            let pending = self.cx.pending().to_vec();
+            let mut progressed = false;
+            for &(_, goal) in &pending {
+                if let types::Goal::Holds { bound, .. } = goal {
+                    self.cx.follow_assumption(bound);
+                    progressed = true;
+                }
+            }
+            if progressed {
+                self.wake_goals();
+                self.solve();
+            }
+        }
+        if let Some(&(span, _)) = self.cx.pending().first() {
+            return self.report(span, Error::AnnotationNeeded);
+        }
+
+        if let Some(span) = self.first_undecided().or(self.first_unknown()) {
+            return self.report(span, Error::AnnotationNeeded);
+        }
+
+        // Names and returned types are checked by walking each witness as a tree.
+        let has_trees = self.cx.has_named_impls()
+            | self.cx.has_imports()
+            | self.cx.hidden_span().is_some();
+        // This gives up, which is reported later.
+        if self.cx.any_is_too_large_to_infer(has_trees) {
+            return;
+        }
+
+        if self.cx.has_named_impls() || self.cx.has_imports() {
+            self.check_named_impls();
+        }
+
+        self.check_open_paths();
+        self.check_sizes();
+        self.settle_numbers();
+        self.settle_constants(promoting);
+        self.check_operators();
+        self.check_patterns();
+        if self.cx.any_is_private() {
+            self.check_privacy();
+        }
+    }
+
+    fn settle_constants(&mut self, promoting: &Promoting)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (sources, blocks) = (self.pointer_sources(), self.blocks_with_pointers());
+        let mut index = 0;
+        while let Some(&expr) = self.cx.constants().get(index) {
+            self.settle_constant(expr);
+            self.settle_const_block(expr);
+            let span = self.cx.span(expr);
+            let computing = promoting.computing_at(span);
+            let may_be_kept = sources.contains(&expr.0)
+                || blocks.iter().any(|block| is_in(span, *block));
+            let computing = if !computing.has_elements() && may_be_kept {
+                Computing::Elements
+            } else {
+                computing
+            };
+            self.promote_if_plain(expr, computing);
+            index += 1;
+        }
+    }
+
+    fn check_operators(&mut self)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        let mut index = 0;
+        while let Some(&expr) = self.cx.operators().get(index) {
+            if let Some(error) = self.error_in(expr) {
+                self.report(self.cx.span(expr), error);
+            }
+            index += 1;
+        }
+    }
+
+    fn check_patterns(&mut self)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        let mut index = 0;
+        while let Some(&(kind, ty, span)) = self.cx.all_patterns().get(index) {
+            if let PatternKind::Equal(value) = kind
+                && self.is_generic(value, &mut Seen::new())
+            {
+                self.report(span, Error::GenericConstant);
+            } else if let Some(error) = self.error_in_pattern(kind, ty) {
+                self.report(span, error);
+            }
+            index += 1;
+        }
+    }
+
+    /// A body can't use a type that it couldn't name, such as one that a public function returns.
+    #[cold]
+    fn check_privacy(&mut self)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        if let Some((span, id)) = self.first_private() {
+            self.report(span, Error::PrivateType(id));
+        }
+    }
+
+    fn first_private(&self) -> Option<(Span, ItemId)> {
+        let mut seen = Seen::new();
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if let Some(id) = self.private_in(expr, &mut seen) {
+                return Some((self.cx.span(expr), id));
+            }
+        }
+        for &(_, ty, span) in self.cx.all_patterns() {
+            if let Some(id) = self.cx.private_part(&[ty], &mut seen) {
+                return Some((span, id));
+            }
+        }
+        None
+    }
+
+    fn private_in(&self, expr: Expr, seen: &mut Seen<Ty>) -> Option<ItemId>
+        requires { HasExpr self.now.cx expr }
+    {
+        if let ExprKind::Call(Callee::Item(_, types) | Callee::Dyn(_, types), _)
+        | ExprKind::Function(_, types)
+        | ExprKind::Const(_, types) = self.cx.kind(expr)
+            && let Some(id) = self.cx.private_part(self.cx.types(types), seen)
+        {
+            return Some(id);
+        }
+        self.cx.private_part(&[self.cx.ty(expr)], seen)
+    }
+
+    /// Some errors come from a missing feature, so those are reported as unsupported.
+    #[cold]
+    fn explain_errors(&mut self)
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let reported = self.cx.take_errors();
+        for &(span, error) in reported.as_slice() {
+            let explained = self.explained(error);
+            self.cx.report(span, explained);
+        }
+    }
+
+    fn explained(&mut self, error: Error) -> Error
+        requires { HasError self.old.cx error }
+        ensures { Grows self.old.cx self.new.cx × HasError self.new.cx result }
+    {
+        self.cause_of(&error).unwrap_or(error)
+    }
+
+    fn cause_of(&mut self, error: &Error) -> Option<Error>
+        requires { HasError self.old.cx error.now }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasError self.new.cx) }
+    {
+        match *error {
+            Error::AnnotationNeeded => {
+                self.first_ambiguous()?;
+                Some(Error::Unresolved(resolve::Error::Impl(resolve::ImplError::AmbiguousImpl)))
+            }
+            Error::MismatchedTypes { expected, found } if self.asks_for_unsized(expected, found) =>
+                Some(Error::UnsizedArgument),
+            Error::MismatchedTypes { expected, found } => {
+                if self.cx.differ_only_by_witness(expected, found) {
+                    return Some(Error::Unsupported(Feature::TwoWitnesses));
+                }
+                self.cx
+                    .differ_only_by_held_impl(expected, found)
+                    .then_some(Error::OtherImpl)
+            }
+            Error::UnsatisfiedBound(bound) => {
+                if self.cx.needs(Pretense::UnsizedArguments, bound) {
+                    return Some(Error::UnsizedArgument);
+                }
+                self.cx
+                    .needs(Pretense::MissingImpls, bound)
+                    .then_some(Error::Unsupported(Feature::MissingImpl))
+            }
+            _ => None,
+        }
+    }
+
+    fn error_in_pattern(&self, kind: PatternKind, ty: Ty) -> Option<Error>
+        requires { HasTy self.now.cx ty }
+        ensures { IfSome result (HasError self.now.cx) }
+    {
+        match (kind, self.cx.head(ty)) {
+            (
+                PatternKind::Between(..),
+                Head::Scalar(Scalar::Int(_) | Scalar::Float(_) | Scalar::Char),
+            ) => None,
+            (PatternKind::Between(..), _) => Some(Error::WrongOperand(ty)),
+            _ => None,
+        }
+    }
+
+    fn first_undecided(&self) -> Option<Span> {
+        for id in 0..self.undecided.len() {
+            if let Some(node) = self.undecided_at(id) {
+                return Some(self.cx.span(node));
+            }
+        }
+        None
+    }
+
+    /// An unknown that the tree doesn't mention is harmless.
+    fn first_unknown(&self) -> Option<Span> {
+        if self.cx.is_settled() {
+            return None;
+        }
+
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if self.has_unknown(expr) {
+                return Some(self.cx.span(expr));
+            }
+        }
+        for variable in self.cx.variables() {
+            if self.cx.has_unknown(variable.ty) {
+                return Some(variable.name());
+            }
+        }
+        None
+    }
+
+    fn has_unknown(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        if let ExprKind::Call(Callee::Item(_, types) | Callee::Dyn(_, types), _)
+        | ExprKind::Function(_, types)
+        | ExprKind::Const(_, types) = self.cx.kind(expr)
+        {
+            for &argument in self.cx.types(types) {
+                if self.cx.has_unknown(argument) {
+                    return true;
+                }
+            }
+        }
+        self.cx.has_unknown(self.cx.ty(expr))
+    }
+
+    fn error_in(&self, expr: Expr) -> Option<Error>
+        requires { HasExpr self.now.cx expr }
+        ensures { IfSome result (HasError self.now.cx) }
+    {
+        let ty = self.cx.ty(expr);
+        match self.cx.kind(expr) {
+            ExprKind::Unary(op, _) if !self.takes_unary(op, ty) => Some(Error::WrongOperand(ty)),
+            ExprKind::Binary(op, left, right) | ExprKind::Assign(Some(op), left, right) => self
+                .wrong_operand(op, left)
+                .or(self.wrong_operand(op, right)),
+            ExprKind::Cast(operand) if !self.can_cast(self.cx.ty(operand), ty) => Some(
+                Error::InvalidCast {
+                    from: self.cx.ty(operand),
+                    to: ty,
+                },
+            ),
+            _ => None,
+        }
+    }
+
+    fn takes_unary(&self, op: UnaryOp, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        match self.cx.head(ty) {
+            Head::Scalar(Scalar::Int(int)) => op == UnaryOp::Not || int.is_signed(),
+            Head::Scalar(Scalar::Bool) => op == UnaryOp::Not,
+            Head::Scalar(Scalar::Float(_) | Scalar::MaybeNan(_)) => op == UnaryOp::Neg,
+            _ => false,
+        }
+    }
+
+    fn wrong_operand(&self, op: BinaryOp, operand: Expr) -> Option<Error>
+        requires { HasExpr self.now.cx operand }
+        ensures { IfSome result (HasError self.now.cx) }
+    {
+        use BinaryOp::{Add, BitAnd, BitOr, BitXor, Div, Eq, Ge, Gt, Le, Lt, Mul, Ne, Rem, Sub};
+
+        let ty = self.cx.ty(operand);
+        let is_comparison = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
+        let is_taken = match self.cx.head(ty) {
+            Head::Scalar(Scalar::Int(_)) => true,
+            Head::Scalar(Scalar::Char) => is_comparison,
+            Head::Scalar(Scalar::Bool) => is_comparison || matches!(op, BitAnd | BitOr | BitXor),
+            Head::Scalar(Scalar::Float(_) | Scalar::MaybeNan(_)) => is_comparison
+                || matches!(op, Add | Sub | Mul | Div | Rem),
+            _ => false,
+        };
+        if is_taken {
+            None
+        } else {
+            Some(Error::WrongOperand(ty))
+        }
+    }
+
+    fn can_cast(&self, from: Ty, to: Ty) -> bool
+        requires { HasTy self.now.cx from × HasTy self.now.cx to }
+    {
+        match (self.cx.head(from), self.cx.head(to)) {
+            (Head::Scalar(a), Head::Scalar(b)) => (is_number(a) && is_number(b))
+                || matches!(
+                        (a, b),
+                        (Scalar::Bool | Scalar::Char, Scalar::Int(_))
+                            | (Scalar::Int(IntTy::U8) | Scalar::Char, Scalar::Char)
+                    ),
+            (
+                Head::Pointer { .. } | Head::Function { .. } | Head::Scalar(Scalar::Int(IntTy::Usize)),
+                Head::Pointer { .. },
+            ) => true,
+            (Head::Pointer { .. } | Head::Function { .. }, Head::Scalar(Scalar::Int(IntTy::Usize))) => true,
+            _ => false,
+        }
+    }
+}
+
+fn is_number(scalar: Scalar) -> bool {
+    matches!(scalar, Scalar::Int(_) | Scalar::Float(_))
+}

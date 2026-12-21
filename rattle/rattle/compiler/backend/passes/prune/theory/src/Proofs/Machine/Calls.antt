@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A system call touches only visible blocks. Swapping two hidden ones changes none of its operands.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Platform use Buffer, Footprint, SystemCall
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Value use
+    BlockId, Byte, Provenance, Value, Values, aggregate, any_bytes, byte, next_value, no_values,
+    ptr, to_block, uninit
+from RattleMirOptimizer.BlockIds use
+    KeepsApart, in_buffer, in_byte, in_footprint, in_provenance, in_value, in_values, map_some
+from RattlePruning.Proofs.Live use
+    Clear, ClearProvenance, Every, LiveBuffers, LiveByte, LiveBytes, LiveProvenance, LiveValue,
+    LiveValues, Scene, Visible, hidden
+from RattlePruning.Proofs.Options use every_cons, every_head, every_tail, no_element
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev swapped : (a b : BlockId) → BlockId → BlockId
+swapped a b id = cond (eqb id a) b (cond (eqb id b) a id)
+
+swapping_keeps_apart : (a b : BlockId) → KeepsApart (swapped a b)
+swapping_keeps_apart _ _ _ _ = grind_qf
+
+mod _ (scene : Scene) where
+  mod _ (f : BlockId → BlockId) (fixes : (id : BlockId) → Visible scene id → f id ≡ id) where
+    same_provenance : (it : Provenance) → LiveProvenance scene it → in_provenance f it ≡ it
+    same_provenance (to_block id) live = ap to_block (fixes id live)
+    same_provenance _ _ = refl
+
+    same_byte : (it : Byte) → LiveByte scene it → in_byte f it ≡ it
+    same_byte uninit _ = refl
+    same_byte (byte n provenance) live = ap (byte n) (same_provenance provenance live)
+
+    same_bytes : (bytes : Bytes) → LiveBytes scene bytes → (λ (i : ℕ). in_byte f (bytes i)) ≡ bytes
+    same_bytes bytes live = λ j i. same_byte (bytes i) (live i) j
+
+    same_list : (bytes : List Byte) → Every (LiveByte scene) bytes → map (in_byte f) bytes ≡ bytes
+    same_list [] _ = refl
+    same_list (first ∷ rest) live =
+        λ i. same_byte first (every_head live) i ∷ same_list rest (every_tail live) i
+
+    mutual
+      same_value : (it : Value) → LiveValue scene it → in_value f it ≡ it
+      same_value (ptr pointer) live =
+          λ i. ptr (record pointer { provenance = same_provenance pointer.provenance live i })
+      same_value (any_bytes ty bytes) live = ap (any_bytes ty) (same_list bytes live)
+      same_value (aggregate ty variant fields) live =
+          ap (aggregate ty variant) (same_values fields live.1)
+      same_value _ _ = refl
+
+      same_values : (it : Values) → LiveValues scene it → in_values f it ≡ it
+      same_values no_values _ = refl
+      same_values (next_value first rest) live =
+          λ i. next_value (same_value first live.0 i) (same_values rest live.1 i)
+
+    same_operands :
+        (values : List Value) → Every (LiveValue scene) values → map (in_value f) values ≡ values
+    same_operands [] _ = refl
+    same_operands (first ∷ rest) live =
+        λ i. same_value first (every_head live) i ∷ same_operands rest (every_tail live) i
+
+  abbrev Swap : BlockId → Type 0
+  Swap id = hidden scene id ≡ true
+
+  abbrev away : (id : BlockId) → Swap id → BlockId → BlockId
+  away id is = swapped id (scene.partner id is).1.0
+
+  leaves_visible : (id : BlockId) (is : Swap id) (other : BlockId)
+      → Visible scene other
+      → away id is other ≡ other
+  leaves_visible id is other visible =
+      let (partner, _, also) = (scene.partner id is).1 in
+      let first : ¬ (other ≡ id) = λ same. cc only (is, visible, ap (hidden scene) same) in
+      let second : ¬ (other ≡ partner) = λ same. cc only (also, visible, ap (hidden scene) same) in
+      grind_qf only (first, second)
+
+  abbrev Stays : Buffer → Type 0
+  Stays buffer = (id : BlockId) (is : Swap id) → buffer ≡ in_buffer (away id is) buffer
+
+  stays_visible : (it : Provenance)
+      → ((id : BlockId) (is : Swap id) → it ≡ in_provenance (away id is) it)
+      → ClearProvenance scene it
+  stays_visible (to_block id) stays = by_test (hidden scene id) refl
+    where
+      by_test : (test : Bool) → hidden scene id ≡ test → Visible scene id
+      by_test false is = is
+      by_test true is =
+          let differs = (scene.partner id is).1.1 in
+          let same : id ≡ away id is id = cc only (stays id is) in
+          absurd (grind_qf only (differs, same))
+  stays_visible _ _ = tt
+
+  is_clear : (buffer : Buffer) → Stays buffer → Clear scene buffer.start
+  is_clear buffer stays =
+      stays_visible buffer.start.provenance λ id is i. (stays id is i).start.provenance
+
+  are_clear : (buffers : List Buffer)
+      → ((id : BlockId) (is : Swap id) → buffers ≡ map (in_buffer (away id is)) buffers)
+      → LiveBuffers scene buffers
+  are_clear [] _ = no_element
+  are_clear (first ∷ rest) stay =
+      every_cons (is_clear first λ id is. cc only (stay id is))
+        (are_clear rest λ id is. cc only (stay id is))
+
+  mod _ (name : String) (row : SystemCall) (operands : List Value)
+      (found : scene.source.system_calls name ≡ some row)
+      (given : Every (LiveValue scene) operands) where
+    mod _ (id : BlockId) (is : Swap id) where
+      abbrev f : BlockId → BlockId
+      f = away id is
+
+      unmoved : map (in_value f) operands ≡ operands
+      unmoved = same_operands f (leaves_visible id is) operands given
+
+      laws :
+          let moved = map (in_value f) operands in
+          let in_bytes = λ (bytes : Bytes) (i : ℕ). in_byte f (bytes i) in
+          (row.header moved ≡ in_buffer f (row.header operands))
+          × ((header : Bytes)
+              → row.list (in_bytes header) moved ≡ in_buffer f (row.list header operands))
+          × ((header list : Bytes)
+              → row.footprint (in_bytes header) (in_bytes list) moved
+                ≡ map_some (in_footprint f) (row.footprint header list operands))
+      laws = (scene.partner id is).0 f (swapping_keeps_apart id _) name row operands found
+
+    pub header_is_live : Clear scene (row.header operands).start
+    header_is_live = is_clear _ λ id is. ap row.header (sym (unmoved id is)) ∙ (laws id is).0
+
+    mod _ (header : Bytes) (held : LiveBytes scene header) where
+      pub list_is_live : Clear scene (row.list header operands).start
+      list_is_live = is_clear _ λ id is.
+          sym (λ i.
+            row.list (same_bytes (away id is) (leaves_visible id is) header held i)
+              (unmoved id is i))
+          ∙ (laws id is).1 header
+
+      pub footprint_is_live : (list : Bytes)
+          → LiveBytes scene list
+          → (it : Footprint) → row.footprint header list operands ≡ some it
+          → LiveBuffers scene it.sent × LiveBuffers scene it.filled
+      footprint_is_live list listed it has =
+          let stays = λ (id : BlockId) (is : Swap id).
+            some-injective it (in_footprint (away id is) it) (
+              sym has
+              ∙ sym (λ i.
+                row.footprint (same_bytes (away id is) (leaves_visible id is) header held i)
+                  (same_bytes (away id is) (leaves_visible id is) list listed i) (unmoved id is i))
+              ∙ (laws id is).2 header list
+              ∙ ap (map_some (in_footprint (away id is))) has) in
+          (are_clear it.sent λ id is i. (stays id is i).sent,
+            are_clear it.filled λ id is i. (stays id is i).filled)

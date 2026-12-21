@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations that add neighboring lanes' products or distances.
+
+from Prim.Native.Nat use max, min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use magnitude, pos
+from RattleLanguage.Options use pair_up
+from RattleLemmas.Integers use extent
+from RattleLemmas.Lanes use byte_product_sums, distance_sums, lanes, product_sums, saturate_signed
+from RattleLemmas.Proofs.Integers use extent-+ℤ, extent-magnitude, magnitude-*ℤ
+from RattleLemmas.Widths use Width, bits, bytes, w16, w32, w64, w8
+from RattleLemmas.Words use sign_extend, truncate
+from RattleX86Arithmetic.Proofs.Lanes use Tabulates-lanes, toNat-ofLanes_joined
+from RattleX86Arithmetic.Proofs.Packed use ofInt-toInt_wider
+from RattleX86Arithmetic.Proofs.Saturation use toNat-saturateSigned_of_pattern
+from RattleX86Arithmetic.Proofs.Tabulation use Tabulates-map, Tabulates-pair_sums, Tabulates-pair_up
+from RattleX86Arithmetic.Tabulation use Tabulates
+from RattleX86Words.Conversions use from_Int
+from RattleX86Words.Proofs.Integers use from_Int-add, from_Int-mul
+from RattleX86Words.Proofs.Lanes use lane-lane
+from RattleX86Words.Proofs.Signed use extent-toInt, ofInt-add, ofInt-mul, ofInt-ofNat
+from RattleX86Words.Proofs.Widths use toNat-ofInt_at_width
+from RattleX86Words.Proofs.Words use toNat-add, toNat-mul
+from X86.Arith.Lanes use zipLanes
+from X86.Arith.Packed use PmaddOp-apply, byteDistance, dotProduct, sumLanes
+from X86.Arith.Scalar use Sign-toInt
+from X86.Base.Bits use Bits, Byte, lane, ofInt, toInt, toNat
+from X86.Base.Size use Size
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+use X86.Std.Int
+from X86.Std.Int use Int
+from X86.Std.List use foldl, range
+from X86.Syntax.General use Sign
+from X86.Syntax.Simd use PmaddOp
+from native.Nat use mul-le-mul
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Two vectors' narrow lanes, combined place by place.
+combined : (w : Width) (f : ℕ → ℕ → ℕ) (x y : Bits 128)
+    → Tabulates
+        (pair_up f (lanes 16 w (toNat x)) (lanes 16 w (toNat y)))
+        (16 / bytes w)
+        λ i. f (toNat (lane x (bits w) i)) (toNat (lane y (bits w) i))
+combined w f x y = Tabulates-pair_up f (Tabulates-lanes 16 w x) (Tabulates-lanes 16 w y)
+
+-- Two neighboring lanes are the halves of one of twice the width.
+mod _ (k i : ℕ) (z : Bits 128) where
+  even_lane : lane z k (2 * i) ≡ lane (lane z (2 * k) i) k 0
+  even_lane = sym (lane-lane z (2 * k) k 2 i 0 omega omega ∙ ap (lane z k) omega)
+
+  odd_lane : lane z k (suc (2 * i)) ≡ lane (lane z (2 * k) i) k 1
+  odd_lane = sym (lane-lane z (2 * k) k 2 i 1 omega omega ∙ ap (lane z k) omega)
+
+-- ## Products
+
+dotProduct_of_two : (k : ℕ) (left right : Sign) (x y : Bits (2 * k))
+    → 2 * k / k ≡ 2
+    → let product =
+        λ (i : ℕ). Int.mul (Sign-toInt (lane x k i) left) (Sign-toInt (lane y k i) right) in
+      dotProduct k left right x y ≡ Int.add (product 0) (product 1)
+unfolding dotProduct sumLanes
+dotProduct_of_two k left right x y has_two =
+    let product =
+      λ (i : ℕ). Int.mul (Sign-toInt (lane x k i) left) (Sign-toInt (lane y k i) right) in
+    rw has_two (ap (λ first. Int.add first (product 1)) (from_zero (product 0)))
+  where
+    from_zero : (a : Int) → Int.add (Int.ofNat 0) a ≡ a
+    from_zero a = grind_qf
+
+toNat_two_products : (a b c d : Int)
+    → let pattern = λ (it : Int). toNat (ofInt 32 it) in
+      pattern (Int.add (Int.mul a b) (Int.mul c d))
+      ≡ truncate w32 (pattern a * pattern b + pattern c * pattern d)
+toNat_two_products a b c d =
+    rw (ofInt-add 32 (Int.mul a b) (Int.mul c d), ofInt-mul 32 a b, ofInt-mul 32 c d)
+      (simp (toNat-add, toNat-mul) omega)
+
+pub toNat-pmaddwd : (x y : Bits 128)
+    → toNat (zipLanes 32 (λ a b. PmaddOp-apply a b PmaddOp.pmaddwd) x y)
+      ≡ product_sums 16 (toNat x) (toNat y)
+unfolding zipLanes PmaddOp-apply Sign-toInt
+toNat-pmaddwd x y =
+    let products = combined w16 (λ a b. sign_extend w16 w32 a * sign_extend w16 w32 b) x y in
+    let widened = λ (half : Bits 16). ofInt-toInt_wider w16 w32 half omega in
+    toNat-ofLanes_joined 128 w32 refl (Tabulates-pair_sums products) refl λ i _.
+      let half = λ (z : Bits 128) (j : ℕ). toInt (lane (lane z 32 i) 16 j) in
+      rw (dotProduct_of_two 16 _ _ (lane x 32 i) (lane y 32 i) refl) (
+        toNat_two_products (half x 0) (half y 0) (half x 1) (half y 1)
+        ∙ simp (widened, even_lane 16 i, odd_lane 16 i))
+
+magnitude_of_product :
+    (a b : Byte) → magnitude (from_Int (Int.mul (Int.ofNat (toNat a)) (toInt b))) ≤ 255 * 128
+magnitude_of_product a b =
+    rw (from_Int-mul (Int.ofNat (toNat a)) (toInt b),
+        magnitude-*ℤ (pos (toNat a)) (from_Int (toInt b)))
+      (mul-le-mul {n₂ = 255} {m₂ = 128} (omega (toNat_lt a))
+        (omega (extent-toInt b, extent-magnitude (from_Int (toInt b)))))
+
+extent_of_sum : (a b : Int)
+    → magnitude (from_Int a) ≤ 255 * 128
+    → magnitude (from_Int b) ≤ 255 * 128
+    → extent (from_Int (Int.add a b)) < 2 ^ 31
+extent_of_sum a b a_is_small b_is_small =
+    rw (from_Int-add a b)
+      (omega (extent-+ℤ (from_Int a) (from_Int b), extent-magnitude (from_Int a)))
+
+toNat-pmaddubsw_lane : (x y : Bits 16)
+    → let product = λ (i : ℕ). toNat (lane x 8 i) * sign_extend w8 w32 (toNat (lane y 8 i)) in
+      toNat (PmaddOp-apply x y PmaddOp.pmaddubsw)
+      ≡ truncate w16 (saturate_signed w16 (truncate w32 (product 0 + product 1)))
+unfolding PmaddOp-apply Sign-toInt
+toNat-pmaddubsw_lane x y =
+    let left = λ (i : ℕ). Int.ofNat (toNat (lane x 8 i)) in
+    let right = λ (i : ℕ). toInt (lane y 8 i) in
+    let product = λ (i : ℕ). Int.mul (left i) (right i) in
+    let is_small = λ (i : ℕ). magnitude_of_product (lane x 8 i) (lane y 8 i) in
+    let unsigned : (i : ℕ) → toNat (ofInt 32 (left i)) ≡ toNat (lane x 8 i) = λ i.
+      toNat-ofInt_at_width w32 refl (pos (toNat (lane x 8 i))) (omega (toNat_lt (lane x 8 i))) in
+    let signed = λ (byte : Byte). ofInt-toInt_wider w8 w32 byte omega in
+    rw (dotProduct_of_two 8 _ _ x y refl) (
+      toNat-saturateSigned_of_pattern Size.b16 (Int.add (product 0) (product 1))
+        (extent_of_sum (product 0) (product 1) (is_small 0) (is_small 1))
+        (toNat_two_products (left 0) (right 0) (left 1) (right 1))
+      ∙ simp (unsigned, signed))
+
+pub toNat-pmaddubsw : (x y : Bits 128)
+    → toNat (zipLanes 16 (λ a b. PmaddOp-apply a b PmaddOp.pmaddubsw) x y)
+      ≡ byte_product_sums 16 (toNat x) (toNat y)
+unfolding zipLanes
+toNat-pmaddubsw x y =
+    let sums = Tabulates-pair_sums (combined w8 (λ a b. a * sign_extend w8 w32 b) x y) in
+    let results = Tabulates-map (saturate_signed w16) (Tabulates-map (truncate w32) sums) in
+    toNat-ofLanes_joined 128 w16 refl results refl
+      λ i _. simp (even_lane 8 i, odd_lane 8 i) (toNat-pmaddubsw_lane (lane x 16 i) (lane y 16 i))
+
+-- ## Distances
+
+abbrev distance : ℕ → ℕ → ℕ
+distance a b = (a - b) + (b - a)
+
+toNat-byteDistance : (x y : Bits 64)
+    → toNat (byteDistance 64 x y)
+      ≡ truncate w64
+          (foldl (λ sum i. sum + distance (toNat (lane x 8 i)) (toNat (lane y 8 i))) 0 (range 8))
+unfolding byteDistance sumLanes
+toNat-byteDistance x y =
+    let is_distance : (a b : ℕ) → max a b - min a b ≡ distance a b = λ _ _. omega in
+    simp (ofInt-ofNat, toNat_ofNat, is_distance)
+
+pub toNat-psadbw : (x y : Bits 128)
+    → toNat (zipLanes 64 (byteDistance 64) x y) ≡ distance_sums 16 (toNat x) (toNat y)
+unfolding zipLanes
+toNat-psadbw x y =
+    let sums =
+      Tabulates-pair_sums (Tabulates-pair_sums (Tabulates-pair_sums (combined w8 distance x y))) in
+    toNat-ofLanes_joined 128 w64 refl sums refl λ i _.
+      let byte = λ (z : Bits 128) (j : ℕ). lane-lane z 64 8 8 i j refl in
+      toNat-byteDistance _ _
+      ∙ ap (truncate w64) (
+          regroup i
+            (λ j. distance (toNat (lane (lane x 64 i) 8 j)) (toNat (lane (lane y 64 i) 8 j)))
+            (λ j. distance (toNat (lane x 8 j)) (toNat (lane y 8 j)))
+            λ j inside. rw (byte x j inside, byte y j inside))
+  where
+    regroup : (i : ℕ) (local global : ℕ → ℕ)
+        → ((j : ℕ) → j < 8 → local j ≡ global (8 * i + j))
+        → let pairs = λ (f : ℕ → ℕ) (j : ℕ). f (2 * j) + f (suc (2 * j)) in
+          foldl (λ sum j. sum + local j) 0 (range 8) ≡ pairs (pairs (pairs global)) i
+    regroup i local global same = grind same

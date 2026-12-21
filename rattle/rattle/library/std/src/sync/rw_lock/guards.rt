@@ -1,0 +1,103 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! As with a mutex's, a guard's drop pays no debt if it is reached through a bound, as by `drop(guard)`.
+
+use core::marker::Owns;
+use core::ops::{Deref, DerefMut};
+use crate::intrinsics;
+use os::lock::RawLock;
+use os::semaphore;
+use super::{READER, WRITER};
+
+pub(super) const LESS_READER: u32 = !READER + 1;
+pub(super) const LESS_WRITER: u32 = !WRITER + 1;
+const WRITER_TO_READER: u32 = LESS_WRITER + READER;
+
+#[dyn_form(super::RwLockReadGuardDyn)]
+pub struct RwLockReadGuard<'a, T> {
+    pub(super) lock: *mut RawLock,
+    pub(super) value: &'a T,
+}
+
+unsafe impl<'a, T> Owns for RwLockReadGuard<'a, T> {
+    ghost Value = { specs.mutex.Guard T };
+    ghost decode = { specs.mutex.decode_guard T-decode };
+    ghost definition = { specs.rw_lock.reader_definition Self-mir T-name lifetime-a };
+}
+
+unsafe impl<T: Sync> Sync for RwLockReadGuard<'_, T> {}
+
+impl<T> Drop for RwLockReadGuard<'_, T> {
+    fn drop(&mut self)
+        spec { λ run. releasing (λ _ _. specs.only_allocations) (λ _ self. self.debt) run }
+    {
+        unsafe { semaphore::release(self.lock, LESS_READER) }
+    }
+}
+
+impl<T> Deref for RwLockReadGuard<'_, T> {
+    type Target = T;
+
+    ghost deref_gives = { λ guard target. target ≡ guard.value };
+
+    fn deref(&self) -> &T {
+        self.value
+    }
+}
+
+#[dyn_form(super::RwLockWriteGuardDyn)]
+pub struct RwLockWriteGuard<'a, T> {
+    pub(super) lock: *mut RawLock,
+    pub(super) value: &'a mut T,
+}
+
+unsafe impl<'a, T> Owns for RwLockWriteGuard<'a, T> {
+    ghost Value = { specs.mutex.Guard T };
+    ghost decode = { specs.mutex.decode_guard T-decode };
+    ghost definition = { specs.rw_lock.writer_definition Self-mir T-name lifetime-a };
+}
+
+unsafe impl<T: Sync> Sync for RwLockWriteGuard<'_, T> {}
+
+impl<'a, T> RwLockWriteGuard<'a, T> {
+    /// Makes it a reader, with no writer in between. A reader that is queued behind a writer goes on
+    /// waiting until this one leaves. If the lock has a level, so does any reader that is already asleep.
+    pub fn downgrade(this: RwLockWriteGuard<'a, T>) -> RwLockReadGuard<'a, T>
+        ensures { result ≡ this }
+    {
+        let lock = this.lock;
+        let value = &raw const *this.value;
+        intrinsics::forget(this);
+
+        unsafe { semaphore::release(lock, WRITER_TO_READER) };
+        RwLockReadGuard { lock, value: unsafe { &*value } }
+    }
+}
+
+impl<T> Drop for RwLockWriteGuard<'_, T> {
+    fn drop(&mut self)
+        spec { λ run. releasing (λ _ _. specs.only_allocations) (λ _ self. self.debt) run }
+    {
+        unsafe { semaphore::release(self.lock, LESS_WRITER) }
+    }
+}
+
+impl<T> Deref for RwLockWriteGuard<'_, T> {
+    type Target = T;
+
+    ghost deref_gives = { λ guard target. target ≡ guard.value };
+
+    fn deref(&self) -> &T {
+        self.value
+    }
+}
+
+impl<T> DerefMut for RwLockWriteGuard<'_, T> {
+    ghost deref_mut_gives = { λ guard target. target ≡ guard.value };
+    ghost writes_back = { λ guard value after. after ≡ record guard { value = value } };
+
+    fn deref_mut(&mut self) -> &mut T {
+        self.value
+    }
+}

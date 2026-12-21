@@ -1,0 +1,460 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread's plain rights give it: bytes that nobody else is changing or reading.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Intrinsics use waiting
+from RattleFunction.Agreement use has_byte, is_private, is_real, is_visible, lies_on
+from RattleFunction.Cache use Cache, Purpose, Updates, no_updates, then_update
+from RattleFunction.Operations use is_readable
+from RattleFunction.Processor use Processor, in_cache
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_equality, by_test
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Value use BlockId
+from RattleMachine.History use Access
+from RattleMemory.Memory use Block, ThreadId, is_stack
+from RattleThreads.Buffers use lets_read, lets_write, patched, seen_by
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Proofs.Landing.Laws use calm_sees_flat, held_is_calm
+from RattleThreads.Proofs.Landing.Ledger use IsCalm
+from RattleThreads.Proofs.Sharing.Blocks use
+    becomes_place, becomes_view, block_at, block_found_at, some_has, stays_private, which_has
+from RattleThreads.Proofs.Sharing.Effect use held_write_is_taken, holds_access, write_touches
+from RattleThreads.Proofs.Sharing.Invariant use
+    Core, Global, Present, Shared, global_of, ledger_of, touches, writes_to
+from RattleThreads.Proofs.Sharing.Space use
+    both_true, byte_is_mapped, byte_is_not_aside, is_aside, is_outside, owned_is_mapped,
+    owns_own_stack, region_is_writable, stack_owner
+from RattleThreads.Proofs.Sharing.Sync use touched_is_current
+from RattleThreads.Proofs.SharingLaws use
+    HasAlone, Local, ReadsAlone, Whole, WritesAlone, cache_of, rights_of
+from RattleThreads.Runs use is_buffered
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub either_true : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either_true _ _ either = grind_qf
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor) where
+  -- It is on the thread's stack, and in no block.
+  pub record IsPrivate (id : ThreadId) (address : ℕ) : Type 0 where
+    pub region : Region
+    pub has_region : g.chart.regions id ≡ some region
+    pub on_stack : in_range region.stack address ≡ true
+    pub in_no_block : (block : BlockId) → ¬ (has_byte address (block_at g.memory block) ≡ true)
+
+  pub data MayStore (id : ThreadId) (address : ℕ) : Type 0 where
+    to_private : IsPrivate id address → MayStore id address
+    to_held : (block : BlockId)
+        → has_byte address (block_at g.memory block) ≡ true
+        → writes_to (g.held id) block address ≡ true
+        → MayStore id address
+
+  pub data MayLoad (id : ThreadId) (address : ℕ) : Type 0 where
+    from_private : IsPrivate id address → MayLoad id address
+    from_held : (block : BlockId)
+        → has_byte address (block_at g.memory block) ≡ true
+        → touches (g.held id) block address ≡ true
+        → MayLoad id address
+    from_constant : (block : BlockId)
+        → has_byte address (block_at g.memory block) ≡ true
+        → (block_at g.memory block).writable ≡ false
+        → MayLoad id address
+    from_outside : is_outside build address ≡ true → MayLoad id address
+
+pub stays_fixed_along :
+    {Tables : Type 0} {cache : Cache Tables} {by : Purpose → Bool} {old new : Tables}
+    → Updates cache by old new
+    → (address : ℕ) → cache.is_fixed old address ≡ true
+    → (cache.is_fixed new address ≡ true) × (cache.bytes new address ≡ cache.bytes old address)
+stays_fixed_along no_updates _ fixed = (fixed, refl)
+stays_fixed_along {cache} (then_update earlier purpose _ updated) address fixed =
+    let before = stays_fixed_along earlier address fixed in
+    let after = cache.stays_fixed purpose _ _ address updated before.0 in
+    (after.0, after.1 ∙ before.1)
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor)
+    (core : Core build g) where
+  mod _ (id : ThreadId) (own : Local processor) (present : Present build g id own)
+      (address : ℕ) where
+    pub really_private :
+        is_private (setting_of build own.region) own.memory address ≡ true
+        → IsPrivate build g id address
+    really_private private =
+        let setting = setting_of build own.region in
+        let really =
+          both_true (in_range setting.stack address) (not (any (has_byte address) g.memory)) (
+            stays_private setting own.memory g.memory
+              (owns_own_stack core.space id own.region present.settled.has_region)
+              (becomes_view setting present.becomes) address private) in
+        record {
+          region = own.region;
+          has_region = present.settled.has_region;
+          on_stack = really.0;
+          in_no_block = λ block has. grind_qf only (really.1, some_has g.memory block address has);
+        }
+
+    pub may_store : lets_write (rights_of build id own) address ≡ true → MayStore build g id address
+    may_store allowed =
+        elim (either_true (is_private (setting_of build own.region) own.memory address) _ allowed) [
+          | inl private ↦ to_private (really_private private)
+          | inr touched ↦
+              let parts = both_true (any (has_byte address) own.memory) _ touched in
+              let found = which_has own.memory address parts.0 in
+              let write =
+                any_found (λ (it : Access). it.writes && in_range it.location.addresses address)
+                  own.touched parts.1 in
+              let claim = present.claimed found.0 address found.1 (
+                any_at (λ (it : Access). in_range it.location.addresses address) own.touched write.0
+                  write.1 write.2 (both_true _ _ write.3).1) in
+              to_held found.0 claim.0
+                (ap (λ list. writes_to list found.0 address) present.has_held ∙ claim.2 parts.1)
+        ]
+
+    abbrev Loads : Type 0
+    Loads =
+        (MayLoad build g id address × (own.bytes address ≡ g.flat address))
+        × (in_cache build.host.image address ≡ false)
+
+    loads_touched :
+        any (has_byte address) own.memory ≡ true
+        → any (λ (it : Access). in_range it.location.addresses address) own.touched ≡ true
+        → Loads
+    loads_touched has touched =
+        let found = which_has own.memory address has in
+        let claim = present.claimed found.0 address found.1 touched in
+        ((from_held found.0 claim.0
+              (ap (λ list. touches list found.0 address) present.has_held ∙ claim.1),
+            (touched_is_current build present found.0 address claim.1 claim.0).1),
+          (byte_is_mapped core.space found.0 address claim.0).1)
+
+    loads_constant :
+        any (λ (block : Block). has_byte address block && not block.writable) own.memory ≡ true
+        → Loads
+    loads_constant is_constant =
+        let found = any_found _ own.memory is_constant in
+        let it = block_at own.memory found.0 in
+        let parts = both_true (has_byte address it) (not it.writable) (
+          ap (λ (block : Block). has_byte address block && not block.writable)
+            (block_found_at own.memory found.0 found.2)
+          ∙ found.3) in
+        let real : is_real it ≡ true = grind_qf only parts.0 in
+        let visible : is_visible (setting_of build own.region) it ≡ true = rw real in
+        let read_only : (block_at g.memory found.0).writable ≡ false =
+          grind_qf only (parts.1, (present.flags found.0 visible).0) in
+        let has : has_byte address (block_at g.memory found.0) ≡ true = grind_qf only (parts.0,
+          read_only, core.space.sane found.0,
+          (becomes_place (setting_of build own.region) present.becomes found.0 visible).1) in
+        ((from_constant found.0 has read_only,
+            elim (present.contents found.0 address has real) [
+              | inl (_, writable, _) ↦ absurd (false≢true (sym read_only ∙ writable))
+              | inr current ↦ current.1
+            ]),
+          (byte_is_mapped core.space found.0 address has).1)
+
+    pub cache_is_unreadable :
+        in_cache build.host.image address ≡ true
+        → is_readable (setting_of build own.region) own.memory own.touched address ≡ false
+    cache_is_unreadable cached =
+        none_of (is_private (setting_of build own.region) own.memory address)
+          (any (has_byte address) own.memory
+            && any (λ (it : Access). in_range it.location.addresses address) own.touched)
+          (any (λ (block : Block). has_byte address block && not block.writable) own.memory)
+          (is_some (build.host.image.bytes address))
+          (λ private.
+            let it = really_private private in
+            grind_qf only (stack_owner core.space id it.region address it.has_region it.on_stack,
+              core.space.regions.has_image address, cached))
+          (λ touched.
+            let parts = both_true (any (has_byte address) own.memory) _ touched in
+            false≢true (sym (loads_touched parts.0 parts.1).1 ∙ cached))
+          (λ is_constant. false≢true (sym (loads_constant is_constant).1 ∙ cached))
+          (ap is_some (core.space.laid_out.cache_is_loaded address cached).1)
+      where
+        none_of : (a b c d : Bool)
+            → ¬ (a ≡ true)
+            → ¬ (b ≡ true)
+            → ¬ (c ≡ true)
+            → d ≡ false
+            → a || b || c || d ≡ false
+        none_of = grind_qf only tt
+
+    pub may_load :
+        lets_read (rights_of build id own) address ≡ true
+        → MayLoad build g id address × (own.bytes address ≡ g.flat address)
+    may_load allowed =
+        by_test (is_private (setting_of build own.region) own.memory address)
+          (λ private. (from_private (really_private private),
+            sym (present.becomes.same_private_bytes address refl private)))
+          λ not_private.
+            by_test
+              (any (has_byte address) own.memory
+                && any (λ (it : Access). in_range it.location.addresses address) own.touched)
+              (λ touched.
+                let parts = both_true (any (has_byte address) own.memory) _ touched in
+                (loads_touched parts.0 parts.1).0)
+              λ not_touched.
+                by_test
+                  (any (λ (block : Block). has_byte address block && not block.writable) own.memory)
+                  (λ is_constant. (loads_constant is_constant).0)
+                  λ not_constant.
+                    by_test (is_some (build.host.image.bytes address))
+                      (λ in_image.
+                        let n = patched build.host.image.bytes (λ _. 0) address in
+                        let found : build.host.image.bytes address ≡ some n =
+                          grind_qf only in_image in
+                        (from_outside (rw in_image),
+                          present.well_formed.has_image address n found
+                            ∙ sym (core.has_image address n found)))
+                      λ not_image.
+                        let parts =
+                          both_true (in_cache build.host.image address)
+                            ((cache_of build).is_fixed own.tables address)
+                            (last_of _ _ _ _ _ not_private not_touched not_constant not_image
+                              allowed) in
+                        (from_outside (rw (not_image, parts.0)),
+                          present.holds_tables address parts.0
+                            ∙ sym (
+                                core.has_cache address parts.0
+                                ∙ (stays_fixed_along present.others_update address parts.1).1))
+      where
+        last_of : (a b c d e : Bool)
+            → a ≡ false
+            → b ≡ false
+            → c ≡ false
+            → d ≡ false
+            → (a || b || c || d) || e ≡ true
+            → e ≡ true
+        last_of = grind_qf only tt
+
+  mod _ (address : ℕ) where
+    pub one_private : (id other : ThreadId) (region : Region)
+        → IsPrivate build g other address
+        → g.chart.regions id ≡ some region
+        → in_range region.stack address ≡ true
+        → other ≡ id
+    one_private id other region theirs has_region on_stack =
+        grind_qf only (stack_owner core.space id region address has_region on_stack,
+          stack_owner core.space other theirs.region address theirs.has_region theirs.on_stack)
+
+    pub stack_is_inside : (id : ThreadId) (region : Region)
+        → g.chart.regions id ≡ some region
+        → in_range region.stack address ≡ true
+        → ¬ (is_outside build address ≡ true)
+    stack_is_inside id region has_region on_stack outside =
+        grind_qf only (stack_owner core.space id region address has_region on_stack,
+          core.space.regions.has_image address outside)
+
+    pub writable_is_inside : (block : BlockId)
+        → has_byte address (block_at g.memory block) ≡ true
+        → (block_at g.memory block).writable ≡ true
+        → ¬ (is_outside build address ≡ true)
+    writable_is_inside block has writable outside =
+        false≢true (sym ((byte_is_mapped core.space block address has).2 writable).1 ∙ outside)
+
+    pub stored_is_inside :
+        (id : ThreadId) → MayStore build g id address → ¬ (is_outside build address ≡ true)
+    stored_is_inside id (to_private it) = stack_is_inside id it.region it.has_region it.on_stack
+    stored_is_inside id (to_held block has wrote) =
+        writable_is_inside block has (core.held_writable id block address wrote)
+
+    mod _ (block : BlockId) (has : has_byte address (block_at g.memory block) ≡ true)
+        (id : ThreadId) where
+      pub storer_holds : MayStore build g id address → writes_to (g.held id) block address ≡ true
+      storer_holds (to_private it) = absurd (it.in_no_block block has)
+      storer_holds (to_held other also wrote) =
+          ap (λ it. writes_to (g.held id) it address)
+            (core.space.disjoint block other address has also)
+          ∙ wrote
+
+      pub loader_holds :
+          (block_at g.memory block).writable ≡ true
+          → MayLoad build g id address
+          → touches (g.held id) block address ≡ true
+      loader_holds _ (from_private it) = absurd (it.in_no_block block has)
+      loader_holds _ (from_held other also touched) =
+          ap (λ it. touches (g.held id) it address)
+            (core.space.disjoint block other address has also)
+          ∙ touched
+      loader_holds writable (from_constant other also read_only) = absurd (false≢true (
+            sym read_only
+            ∙ ap (λ it. (block_at g.memory it).writable)
+                (core.space.disjoint other block address also has)
+            ∙ writable))
+      loader_holds writable (from_outside outside) =
+          absurd (writable_is_inside block has writable outside)
+
+    private_is_alone : (id other : ThreadId)
+        → IsPrivate build g id address
+        → MayLoad build g other address
+        → other ≡ id
+    private_is_alone id other mine (from_private theirs) =
+        one_private id other mine.region theirs mine.has_region mine.on_stack
+    private_is_alone _ _ mine (from_held block has _) = absurd (mine.in_no_block block has)
+    private_is_alone _ _ mine (from_constant block has _) = absurd (mine.in_no_block block has)
+    private_is_alone id _ mine (from_outside outside) =
+        absurd (stack_is_inside id mine.region mine.has_region mine.on_stack outside)
+
+    pub store_is_alone : (id other : ThreadId)
+        → MayStore build g id address
+        → MayLoad build g other address
+        → other ≡ id
+    store_is_alone id other (to_private mine) theirs = private_is_alone id other mine theirs
+    store_is_alone id other (to_held block has wrote) theirs =
+        by_equality other id (λ same. same)
+          λ differs. absurd (false≢true (
+              sym (held_write_is_taken build g id block address core.landing wrote other differs).1
+              ∙ loader_holds block has other (core.held_writable id block address wrote) theirs))
+
+    pub storer_may_load : (id : ThreadId) → MayStore build g id address → MayLoad build g id address
+    storer_may_load _ (to_private it) = from_private it
+    storer_may_load _ (to_held block has wrote) =
+        from_held block has (write_touches _ block address wrote)
+
+    pub outside_is_unbuffered :
+        (id : ThreadId) → is_outside build address ≡ true → ¬ (is_buffered g.real id address ≡ true)
+    outside_is_unbuffered id outside waiting = elim (core.buffered id address waiting) [
+      | inl (block, has, writable) ↦ writable_is_inside block has writable outside
+      | inr (region, has_region, inl on_stack) ↦
+          stack_is_inside id region has_region on_stack outside
+      | inr (_, _, inr owned) ↦ grind_qf only (owned, core.space.regions.has_image address outside)
+    ]
+
+    pub load_is_not_aside :
+        (id : ThreadId) → MayLoad build g id address → ¬ (is_aside (g.chart.owner address) ≡ true)
+    load_is_not_aside id (from_private it) aside =
+        grind_qf only (aside, stack_owner core.space id it.region address it.has_region it.on_stack)
+    load_is_not_aside _ (from_held block has _) aside =
+        byte_is_not_aside core.space block address has aside
+    load_is_not_aside _ (from_constant block has _) aside =
+        byte_is_not_aside core.space block address has aside
+    load_is_not_aside _ (from_outside outside) aside =
+        grind_qf only (aside, core.space.regions.has_image address outside)
+
+    pub load_is_calm : (id : ThreadId) → MayLoad build g id address → IsCalm g.real id address
+    load_is_calm id (from_private mine) other waiting = elim (core.buffered other address waiting) [
+      | inl (block, has, _) ↦ absurd (mine.in_no_block block has)
+      | inr (region, has_region, inl on_stack) ↦
+          sym (one_private other id region mine has_region on_stack)
+      | inr (_, _, inr owned) ↦
+          absurd (load_is_not_aside id (from_private mine) (ap is_aside owned))
+    ]
+    load_is_calm id (from_held block has touched) other waiting =
+        let it = holds_access build g id block address touched in
+        held_is_calm g.real g.tags (ledger_of build g) core.landing id it.0 block address it.1 it.2
+          has other waiting
+    load_is_calm _ (from_constant block has read_only) other waiting =
+        absurd (elim (core.buffered other address waiting) [
+          | inl (same, also, writable) ↦ false≢true (
+              sym read_only
+              ∙ ap (λ it. (block_at g.memory it).writable)
+                  (core.space.disjoint block same address has also)
+              ∙ writable)
+          | inr (_, _, inr owned) ↦
+              byte_is_not_aside core.space block address has (ap is_aside owned)
+          | inr (region, has_region, inl on_stack) ↦
+              let is_theirs =
+                owns_own_stack core.space other region has_region block address has on_stack in
+              grind_qf only
+                ((both_true (is_stack (block_at g.memory block).kind)
+                    (lies_on region.stack (block_at g.memory block).addresses) is_theirs).0,
+                  read_only, core.space.sane block)
+        ])
+    load_is_calm _ (from_outside outside) other waiting =
+        absurd (outside_is_unbuffered other outside waiting)
+
+    load_is_mapped : (id : ThreadId)
+        → MayLoad build g id address
+        → build.host.is_loaded address || g.mapped address ≡ true
+    load_is_mapped id (from_private it) =
+        owned_is_mapped core.space address
+          (grind_qf only (stack_owner core.space id it.region address it.has_region it.on_stack))
+    load_is_mapped _ (from_held block has _) = (byte_is_mapped core.space block address has).0
+    load_is_mapped _ (from_constant block has _) = (byte_is_mapped core.space block address has).0
+    load_is_mapped _ (from_outside outside) =
+        owned_is_mapped core.space address
+          (grind_qf only (core.space.regions.has_image address outside))
+
+    store_is_mapped : (id : ThreadId)
+        → MayStore build g id address
+        → build.host.is_loaded_writable address || g.mapped address ≡ true
+    store_is_mapped id (to_private it) =
+        region_is_writable core.space id address
+          (stack_owner core.space id it.region address it.has_region it.on_stack)
+    store_is_mapped id (to_held block has wrote) =
+        ((byte_is_mapped core.space block address has).2
+          (core.held_writable id block address wrote)).0
+
+mod _ {processor : Processor} (build : Build processor) (whole : Whole processor)
+    (shared : Shared build whole) where
+  abbrev g : Global processor
+  g = global_of whole shared.ghost
+
+  mod _ (id : ThreadId) (address : ℕ) where
+    pub reads_alone :
+        build.host.is_loaded address || whole.mapped address ≡ true
+        → ((other : ThreadId) → MayStore build g other address → other ≡ id)
+        → ReadsAlone build whole id address
+    reads_alone is_mapped alone = (is_mapped,
+        λ other theirs found allowed. alone other (
+          may_store build g shared.core other theirs (shared.present other theirs found) address
+            allowed))
+
+    pub writes_alone :
+        build.host.is_loaded_writable address || whole.mapped address ≡ true
+        → ((other : ThreadId) → MayLoad build g other address → other ≡ id)
+        → WritesAlone build whole id address
+    writes_alone is_mapped alone = (is_mapped,
+        λ other theirs found allowed.
+          alone other
+            (may_load build g shared.core other theirs (shared.present other theirs found) address
+              allowed).0)
+
+    pub loader_is_alone : MayLoad build g id address → ReadsAlone build whole id address
+    loader_is_alone mine =
+        reads_alone (load_is_mapped build g shared.core address id mine)
+          λ other theirs. sym (store_is_alone build g shared.core address other id theirs mine)
+
+    pub storer_is_alone : MayStore build g id address → WritesAlone build whole id address
+    storer_is_alone mine =
+        writes_alone (store_is_mapped build g shared.core address id mine)
+          λ other. store_is_alone build g shared.core address id other mine
+
+    pub shared_has_buffer :
+        is_buffered whole.real id address ≡ true → WritesAlone build whole id address
+    shared_has_buffer waiting =
+        writes_alone
+          (elim (shared.core.buffered id address waiting) [
+            | inl (block, has, writable) ↦
+                ((byte_is_mapped shared.core.space block address has).2 writable).0
+            | inr (region, has_region, inl on_stack) ↦
+                region_is_writable shared.core.space id address
+                  (stack_owner shared.core.space id region address has_region on_stack)
+            | inr (_, _, inr owned) ↦
+                grind_qf only (owned, shared.core.space.regions.backed address)
+          ])
+          λ other theirs. sym (load_is_calm build g shared.core address other theirs id waiting)
+
+  mod _ (id : ThreadId) (own : Local processor) (found : whole.locals id ≡ some own) where
+    pub shared_has_rights : HasAlone build whole id (rights_of build id own)
+    shared_has_rights =
+        (λ address allowed.
+            loader_is_alone id address
+              (may_load build g shared.core id own (shared.present id own found) address allowed).0,
+          λ address allowed.
+            storer_is_alone id address
+              (may_store build g shared.core id own (shared.present id own found) address allowed))
+
+    pub shared_sees : (address : ℕ)
+        → lets_read (rights_of build id own) address ≡ true
+        → seen_by whole.real id address ≡ own.bytes address
+    shared_sees address allowed =
+        let it =
+          may_load build g shared.core id own (shared.present id own found) address allowed in
+        calm_sees_flat g.real g.tags (ledger_of build g) shared.core.landing id address
+          (load_is_calm build g shared.core address id it.0)
+        ∙ sym it.1

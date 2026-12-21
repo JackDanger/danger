@@ -1,0 +1,186 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks that a function of Mid does what it did before its graph got another shape: blocks were
+//! joined, copied, passed over or numbered anew.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod edges;
+pub mod equal;
+mod plain;
+
+ghost { from Rattle.check_reshape.specs.Moved use Noted };
+ghost { from Rattle.check_reshape.specs.Paths use Path as ThePath, Rows, SameFrame, Takes, Whole };
+ghost { from Rattle.mid.specs.Graph use graph };
+ghost { from Rattle.mid.specs.TheConstants use BLOCKS, INSTS };
+ghost { from Rattle.mid.types use Inst };
+ghost { from Rattle.simplify_theory.specs.Reshaped use Reshaped };
+
+use edges::Goes;
+use ids::{Label, Run};
+use mid::{BLOCKS, Func, INSTS, Inst};
+use support::run;
+
+/// The block of the source whose code a block of the target begins with.
+#[derive(Clone, Copy)]
+pub enum Origin {
+    /// A block that the pass put in. It has no rows, and control enters it only to jump on, or
+    /// where the source is stuck.
+    Inserted,
+    From { block: Label },
+}
+
+pub fn is_nop(inst: &Inst) -> bool
+    ensures { result ≡ true → inst.now ≡ Inst.Nop }
+{
+    match *inst {
+        Inst::Nop => true,
+        _ => false,
+    }
+}
+
+#[derive(Drop)]
+enum Matched {
+    UpTo { row: usize },
+    Differs,
+}
+
+/// Takes the instructions of a block of the source off the rows `from .. end` of the target.
+fn match_block_insts(source: &Func, target: &Func, block: Label, from: usize, end: usize) -> Matched
+    requires { (block.id < BLOCKS) × Rows target.now × (from ≤ end) × (end ≤ INSTS) }
+    ensures { Rows source.now × Takes source.now target.now block.id from end result }
+{
+    let insts = source.blocks[block.id as usize].insts;
+    if !run::within(insts, INSTS) {
+        return Matched::Differs;
+    }
+    let mut row = from;
+    for k in 0..insts.len {
+        let x = (insts.first + k) as usize;
+        if row < end && equal::inst(source, target, x, row) {
+            row += 1;
+        } else if !is_nop(&source.insts[x]) {
+            return Matched::Differs;
+        }
+    }
+    Matched::UpTo { row }
+}
+
+/// As `match_block_insts`, with no comparison of rows that `moved` tells to be the block's.
+fn take_block_insts(
+    source: &Func,
+    target: &Func,
+    moved: &[Run],
+    block: Label,
+    from: usize,
+    end: usize,
+) -> Matched
+    requires {
+        (block.id < source.now.nblocks)
+        × (block.id < BLOCKS)
+        × Rows source.now
+        × Rows target.now
+        × (from ≤ end)
+        × (end ≤ INSTS)
+        × Noted source.now target.now moved.now
+    }
+    ensures { Rows source.now × Takes source.now target.now block.id from end result }
+{
+    if (block.id as usize) < moved.len() {
+        let run = moved[block.id as usize];
+        if run.len > 0 && run.first as usize == from && run.len as usize <= end - from {
+            return Matched::UpTo {
+                row: from + run.len as usize,
+            };
+        }
+    }
+    match_block_insts(source, target, block, from, end)
+}
+
+/// Whether this block of the target is what the source runs from `origin` on.
+fn matches_path_from(
+    source: &Func,
+    target: &Func,
+    origins: &[Origin],
+    moved: &[Run],
+    block: usize,
+    origin: Label,
+) -> bool
+    requires {
+        Whole source.now
+        × Whole target.now
+        × (target.now.nblocks ≤ length origins.now)
+        × (block < target.now.nblocks)
+        × Noted source.now target.now moved.now
+    }
+    ensures { result ≡ true → ThePath source.now target.now origins.now block origin.id }
+{
+    let insts = target.blocks[block].insts;
+    if !run::within(insts, INSTS) {
+        return false;
+    }
+    let end = (insts.first + insts.len) as usize;
+    let mut row = insts.first as usize;
+    let mut at = origin;
+    let mut steps = 0;
+    while steps < source.nblocks && (at.id as usize) < source.nblocks {
+        let term = &source.blocks[at.id as usize].term;
+        match take_block_insts(source, target, moved, at, row, end) {
+            Matched::UpTo { row: next } => row = next,
+            Matched::Differs => return false,
+        }
+        if row == end && edges::follows(source, target, origins, term, &target.blocks[block].term) {
+            return true;
+        }
+        match edges::common_successor(source, term) {
+            Goes::To { block: next } => at = next,
+            Goes::Nowhere => return false,
+        }
+        steps += 1;
+    }
+    false
+}
+
+fn same_frame(source: &Func, target: &Func, origins: &[Origin]) -> bool
+    ensures { result ≡ true → SameFrame source.now target.now origins.now }
+{
+    source.nblocks <= BLOCKS
+        && 0 < target.nblocks
+        && target.nblocks <= BLOCKS
+        && target.nblocks <= origins.len()
+        && source.area == target.area
+        && !source.full
+        && !target.full
+        && equal::results(source, target, source.params, target.params)
+}
+
+/// `origins` gives the origin of each block of the target.
+pub fn holds(source: &Func, target: &Func, origins: &[Origin]) -> bool
+    ensures { result ≡ true → Reshaped (graph source.now) (graph target.now) }
+{
+    let none = [Run { first: 0, len: 0 }];
+    holds_where_moved(source, target, origins, &none)
+}
+
+/// The same, where `moved` tells for blocks of the source which rows of the target are theirs. An
+/// empty run tells nothing.
+pub fn holds_where_moved(source: &Func, target: &Func, origins: &[Origin], moved: &[Run]) -> bool
+    requires { Noted source.now target.now moved.now }
+    ensures { result ≡ true → Reshaped (graph source.now) (graph target.now) }
+{
+    if !same_frame(source, target, origins) || !edges::is_from(origins[0], Label { id: 0 }) {
+        return false;
+    }
+    for b in 0..target.nblocks {
+        if let Origin::From { block } = origins[b] {
+            if !matches_path_from(source, target, origins, moved, b, block) {
+                return false;
+            }
+        } else if !edges::settles(target, origins, Label { id: b as u32 }) {
+            return false;
+        }
+    }
+    true
+}

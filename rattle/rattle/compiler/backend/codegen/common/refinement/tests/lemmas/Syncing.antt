@@ -1,0 +1,396 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lowering's side of an atomic load, a plain load and a call.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.o3_interface.specs.Boundary use CanAccess, HasAccessed, IsAtAtomic
+from Rattle.o3_interface.specs.Frame use
+    CpuOf, Frame, Scene, Shows, frame_at, is_spill, processor_of, top
+from Rattle.o3_interface.specs.Lowered use MirState, Soon, SpillsArePrivate, beside, mir_of
+from Rattle.o3_interface.specs.Names use Callee, atomic_load
+from Rattle.o3_refinement_tests.specs.Lemmas.Boundaries use
+    block_is_shown, first, frame_top, shown_frame
+from Rattle.o3_refinement_tests.specs.Lemmas.Words use byte_of_load, load_le-load, store_le-load_le
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    StartsCall, updates_extend, updates_transitive
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Spelling use spelled_number
+use RattleDenotation.Operations
+from RattleDenotation.Operations use on_world
+from RattleFunction.Agreement use Agree, Encodes, IsPublic, IsWellFormed, MayBecome, has_byte
+from RattleFunction.Function use CallSite
+from RattleFunction.Operations use IsShared, at_builtin, is_atomic, perform_atomic, resumed
+use RattleFunction.Processor
+from RattleFunction.Proofs.Blocks use any_at
+from RattleFunction.Proofs.Frame use
+    InFrame, callers_stay_private, frame_after_others, is_spill as is_below_top, no_slots,
+    stays_public
+from RattleFunction.Proofs.Moves use from_done, loaded_from, public_is_shared
+from RattleFunction.Simulation use
+    State, Synchronizes, TablesGrow, after_instruction, after_step, arrives, by_atomic,
+    synchronizes, the_cache
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use read_number
+from RattleLanguage.Syntax use Function, acquire_release
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Pointer, Provenance, no_provenance, to_block
+from RattleLemmas.Memory use load_bytes as load_le
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMemory.Memory use Memory, load_bytes
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleTables.Proofs.Growing use still_describes
+from RattleTables.Stored use Tables
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none-ne-some, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub load_is_aligned : (memory : Memory) (pointer : Pointer) (size align : ℕ) (loaded : Mir.Bytes)
+    → load_bytes memory pointer size align ≡ done loaded
+    → pointer.address % align ≡ 0
+load_is_aligned _ _ _ _ _ went = grind_qf only went
+
+atomic_load_reads :
+    (memory after : Memory) (pointer : Pointer) (then : Mir.Bytes → Computation)
+    (callers : List Caller) (thread : Thread)
+    → perform_atomic
+        (at_builtin
+          (on_world (Operations.atomic acquire_release Operations.atomic_load pointer 8))
+          then callers)
+        memory
+      ≡ done (thread, after)
+    → (old : Mir.Bytes) × (load_bytes memory pointer 8 8 ≡ done old)
+      × (resumed (then old) callers ≡ thread)
+      × (memory ≡ after)
+atomic_load_reads memory after pointer then callers thread = by_result _ refl
+  where
+    by_result : (found : Result Mir.Bytes)
+        → load_bytes memory pointer 8 8 ≡ found
+        → perform_atomic
+            (at_builtin
+              (on_world (Operations.atomic acquire_release Operations.atomic_load pointer 8))
+              then callers)
+            memory
+          ≡ done (thread, after)
+        → (old : Mir.Bytes) × (load_bytes memory pointer 8 8 ≡ done old)
+          × (resumed (then old) callers ≡ thread)
+          × (memory ≡ after)
+    by_result (done old) is went =
+        let same = from_done _ (thread, after) (rw is at went) in
+        (old, is, ap (λ (it : Thread × Memory). it.0) same,
+          ap (λ (it : Thread × Memory). it.1) same)
+    by_result undefined is went = absurd (cc only (rw is at went))
+    by_result impossible is went = absurd (cc only (rw is at went))
+
+mod _ (scene : Scene) where
+  abbrev pub Describes : Tables → Provenance → Type 0
+  Describes = (the_cache (processor_of scene) scene.host.setting).Describes
+
+  pub still_public :
+      (memory after : Memory) (bytes new : Bytes) (kept : ℕ → Bool) (old tables : Tables)
+      → MayBecome scene.host.setting kept memory bytes after new
+      → TablesGrow (processor_of scene) scene.host.setting old tables
+      → (it : Provenance) → IsPublic (Describes old) memory it
+      → IsPublic (Describes tables) after it
+  still_public _ _ _ _ _ _ _ _ _ no_provenance _ = tt
+  still_public _ _ _ _ _ old _ becomes _ (to_block id) is_public =
+      stays_public {setting = scene.host.setting} (Describes old)
+        (record { keeps = becomes.same_addresses }) (to_block id) is_public
+  still_public _ _ _ _ _ old tables _ grown it is_public =
+      still_describes (updates_extend scene.host old tables grown).0 scene.host.linking.executable
+        scene.host.linking.IsConstant it is_public
+
+  -- The word that the bytes spell is the number that MIR reads.
+  pub reads_word :
+      (tables : Tables) (memory : Memory) (bytes : Bytes) (pointer : Pointer) (loaded : Mir.Bytes)
+      (n : ℕ)
+      → IsShared memory pointer
+      → Agree (Describes tables) memory bytes
+      → AreBytes bytes
+      → load_bytes memory pointer 8 8 ≡ done loaded
+      → read_number little_endian 8 loaded ≡ some n
+      → load_le bytes 8 pointer.address ≡ n
+  reads_word tables memory bytes pointer loaded n is_shared agree are_bytes went found =
+      let word = load_le bytes 8 pointer.address in
+      let spelled =
+        spelled_number (Describes tables) memory 8 loaded word n
+          (λ i inside.
+            let (id, block, _, has_block, has, same) =
+              loaded_from memory pointer 8 8 loaded is_shared went i inside in
+            subst⁻¹ (Encodes (Describes tables) memory (loaded i))
+              (byte_of_load 8 pointer.address i bytes are_bytes inside)
+              (subst (λ it. Encodes (Describes tables) memory it (bytes (pointer.address + i))) same
+                (agree id block (pointer.address + i) has_block has)))
+          found in
+      omega only
+        (spelled, load_le-load 8 pointer.address bytes are_bytes, load-lt 8 pointer.address bytes)
+
+mod _ (scene : Scene) (f : Function) (site : CallSite) (start : State (processor_of scene))
+    (starts : StartsCall scene.host site start) (base : ℕ)
+    (same_top : top (frame_at scene start.cpu 0) ≡ frame_top scene f site start starts) where
+  abbrev frame : Frame scene
+  frame = frame_at scene start.cpu base
+
+  -- A function with no stack storage is under way, and Mid has caught up.
+  pub record Running (now : MirState) (bytes : Bytes) : Type 0 where
+    pub in_frame :
+        InFrame
+          (first scene f site start starts)
+          (Describes scene now.tables)
+          no_slots now.memory bytes
+    pub frames : now.frames ≡ start.frames
+    pub tables : TablesGrow (processor_of scene) scene.host.setting start.tables now.tables
+    pub spills : SpillsArePrivate frame now.memory
+
+  pub shown : {now : MirState} {bytes : Bytes} (cpu : CpuOf scene)
+      → Running now bytes
+      → Shows frame bytes cpu
+      → Running now cpu.bytes
+  shown cpu it shows = record {
+    in_frame = shown_frame frame cpu.bytes same_top it.spills shows it.in_frame;
+    frames = it.frames;
+    tables = it.tables;
+    spills = it.spills;
+  }
+
+  pub after_others :
+      {now : MirState} {bytes some_bytes : Bytes} (later : MirState) (new : Bytes) (kept : ℕ → Bool)
+      → Running now bytes
+      → IsWellFormed scene.host.setting now.memory some_bytes
+      → MayBecome scene.host.setting kept now.memory bytes later.memory new
+      → ((address : ℕ)
+          → frame_top scene f site start starts ≤ address
+          → (first scene f site start starts).is_lent address ≡ false
+          → kept address ≡ true)
+      → Agree (Describes scene later.tables) later.memory new
+      → IsWellFormed scene.host.setting later.memory new
+      → TablesGrow (processor_of scene) scene.host.setting now.tables later.tables
+      → later.frames ≡ now.frames
+      → Running later new
+  after_others later _ _ it well_formed becomes is_kept agree now_well_formed grown same_frames =
+      let in_frame =
+        frame_after_others it.in_frame (Describes scene later.tables)
+          (callers_stay_private it.in_frame well_formed) becomes is_kept agree in
+      record {
+        in_frame = in_frame;
+        frames = same_frames ∙ it.frames;
+        tables = updates_transitive it.tables grown;
+        spills = λ address spilled.
+            is_below_top in_frame now_well_formed address (grind_qf only (spilled, same_top))
+              (grind_qf only spilled) λ _ part never. absurd (none-ne-some part never);
+      }
+
+  record Synced (now later : State (processor_of scene)) : Type 0 where
+    running : Running (mir_of scene later) later.cpu.bytes
+    well_formed : IsWellFormed scene.host.setting later.memory later.cpu.bytes
+    thread : later.thread ≡ now.thread
+    steps : later.steps ≡ now.steps
+    registers : later.cpu.registers ≡ now.cpu.registers
+    keeps : (address : ℕ)
+        → is_spill frame address ≡ true
+        → later.cpu.bytes address ≡ now.cpu.bytes address
+    public : (it : Provenance)
+        → IsPublic (Describes scene now.tables) now.memory it
+        → IsPublic (Describes scene later.tables) later.memory it
+
+  synced : (now later : State (processor_of scene)) {some_bytes : Bytes}
+      → Synchronizes (processor_of scene) scene.host.setting now later
+      → Running (mir_of scene now) now.cpu.bytes
+      → IsWellFormed scene.host.setting now.memory some_bytes
+      → Synced now later
+  synced now _ (synchronizes {memory} {bytes} {tables} becomes grown in_sync valid) it well_formed =
+      record {
+        running =
+            after_others
+              (record (mir_of scene now) { memory = memory; tables = tables; touched = [] }) bytes
+              (λ _. true) it well_formed becomes (λ _ _ _. refl) in_sync valid.0 grown refl;
+        well_formed = valid.0;
+        thread = refl;
+        steps = refl;
+        registers = refl;
+        keeps =
+            λ address spilled. becomes.same_private_bytes address refl (it.spills address spilled);
+        public = still_public scene _ _ _ _ _ _ _ becomes grown;
+      }
+
+  mod _ (ready : MirState) (cpu : CpuOf scene) (count : ℕ) (pointer : Pointer)
+      (then : Mir.Bytes → Computation) (callers : List Caller) (callee : Callee)
+      (running : Running ready cpu.bytes)
+      (is_public : IsPublic (Describes scene ready.tables) ready.memory pointer.provenance)
+      (at_atomic : IsAtAtomic frame callee [ pointer.address ] atomic_load 8 cpu)
+      (valid : IsWellFormed scene.host.setting ready.memory cpu.bytes) where
+    abbrev waiting : Thread
+    waiting =
+        at_builtin (on_world (Operations.atomic acquire_release Operations.atomic_load pointer 8))
+          then callers
+
+    abbrev now : State (processor_of scene)
+    now = beside scene (record ready { thread = waiting }) cpu count
+
+    can_access : (before : State (processor_of scene)) (old : Mir.Bytes)
+        → Synced now before
+        → load_bytes before.memory pointer 8 8 ≡ done old
+        → CanAccess frame callee [ pointer.address ] 8
+    can_access before old sync went =
+        let is_shared =
+          public_is_shared (Describes scene before.tables) before.memory pointer
+            (sync.public pointer.provenance is_public) in
+        let byte = loaded_from before.memory pointer 8 8 old is_shared went in
+        record {
+          is_aligned = load_is_aligned before.memory pointer 8 8 old went;
+          has_no_spill = λ address high low.
+              let same : pointer.address + (address - pointer.address) ≡ address =
+                omega only high in
+              let (id, block, _, found, has, _) =
+                byte (address - pointer.address) (omega only (high, low)) in
+              block_is_shown frame before.memory id block address sync.running.spills found
+                (ap (λ it. has_byte it block) (sym same) ∙ has);
+          is_low =
+              let (id, block, _, found, has, _) = byte 0 omega in
+              let has_it =
+                any_at (has_byte (pointer.address + 0)) before.memory id block found has in
+              omega only (sync.well_formed.is_mapped (pointer.address + 0) (grind_qf only has_it));
+        }
+
+    record Loads (before : State (processor_of scene)) (thread : Thread) (memory : Memory)
+        : Type 0 where
+      sync : Synced now before
+      old : Mir.Bytes
+      went : load_bytes before.memory pointer 8 8 ≡ done old
+      has_thread : resumed (then old) callers ≡ thread
+      has_memory : before.memory ≡ memory
+      has_cpu : record cpu { bytes = before.cpu.bytes } ≡ before.cpu
+      may_run :
+          (processor_of scene).MayRun scene.host.setting.image
+            (Processor.atomic (Processor.reads (Mir.range pointer.address 8)))
+            before.cpu
+      same_bytes : (after : CpuOf scene)
+          → (processor_of scene).Step scene.host.setting.image
+              (Processor.atomic (Processor.reads (Mir.range pointer.address 8)))
+              before.cpu after
+          → after.bytes ≡ before.cpu.bytes
+
+    loads : (before : State (processor_of scene)) (thread : Thread) (memory : Memory)
+        → Synchronizes (processor_of scene) scene.host.setting now before
+        → perform_atomic before.thread before.memory ≡ done (thread, memory)
+        → Loads before thread memory
+    loads before thread memory synchronized performed =
+        let sync =
+          synced now before synchronized
+            (record {
+              in_frame = running.in_frame;
+              frames = running.frames;
+              tables = running.tables;
+              spills = running.spills;
+            })
+            valid in
+        let (old, went, has_thread, has_memory) =
+          atomic_load_reads before.memory memory pointer then callers thread
+            (ap (λ it. perform_atomic it before.memory) (sym sync.thread) ∙ performed) in
+        let has_cpu : record cpu { bytes = before.cpu.bytes } ≡ before.cpu =
+          λ i. record before.cpu { registers = sym sync.registers i } in
+        let rights = Processor.atomic (Processor.reads (Mir.range pointer.address 8)) in
+        let (may_run, goes) =
+          at_atomic before.cpu.bytes (λ address _. sync.keeps address) sync.well_formed.has_bytes
+            (can_access before old sync went) in
+        record {
+          sync = sync;
+          old = old;
+          went = went;
+          has_thread = has_thread;
+          has_memory = has_memory;
+          has_cpu = has_cpu;
+          may_run =
+              subst ((processor_of scene).MayRun scene.host.setting.image rights) has_cpu may_run;
+          same_bytes = λ after step. fun_ext λ address.
+              goes after
+                (subst⁻¹ (λ it. (processor_of scene).Step scene.host.setting.image rights it after)
+                  has_cpu step)
+                address
+              ∙ store_le-load_le 8 pointer.address before.cpu.bytes sync.well_formed.has_bytes
+                  address;
+        }
+
+    pub acquires_word : (Goal : State (processor_of scene) → Type 0)
+        → ((old : Mir.Bytes) (found : ℕ) (later : State (processor_of scene))
+            → later.thread ≡ resumed (then old) callers
+            → Running (mir_of scene later) later.cpu.bytes
+            → AreBytes later.cpu.bytes
+            → IsPublic (Describes scene later.tables) later.memory pointer.provenance
+            → ready.steps < later.steps
+            → found < 2 ^ 64
+            → ((n : ℕ) → read_number little_endian 8 old ≡ some n → found ≡ n)
+            → HasAccessed frame callee [ pointer.address ] cpu [ found ] later.cpu atomic_load 8
+            → Goal later)
+        → Soon scene Goal now
+    acquires_word Goal rest =
+        by_atomic
+          (is_atomic
+            (public_is_shared (Describes scene ready.tables) ready.memory pointer is_public) refl
+            false)
+          running.in_frame.agree
+          (λ before thread memory synchronized performed.
+            let it = loads before thread memory synchronized performed in
+            (it.may_run,
+              λ after step.
+                subst (λ m. Agree (Describes scene before.tables) m after.bytes) it.has_memory
+                  (subst⁻¹ (Agree (Describes scene before.tables) before.memory)
+                    (it.same_bytes after step) it.sync.running.in_frame.agree)))
+          λ before later thread memory after synchronized performed step again.
+            let it = loads before thread memory synchronized performed in
+            let middle =
+              after_instruction (processor_of scene) scene.host.setting
+                (after_step (processor_of scene) scene.host.setting before thread memory) after in
+            let same_bytes = it.same_bytes after step in
+            let still : Running (mir_of scene middle) after.bytes = record {
+              in_frame =
+                  subst
+                    (λ m.
+                      InFrame (first scene f site start starts) (Describes scene before.tables)
+                        no_slots m after.bytes)
+                    it.has_memory
+                    (subst⁻¹ (InFrame _ _ no_slots before.memory) same_bytes
+                      it.sync.running.in_frame);
+              frames = rw it.sync.thread it.sync.running.frames;
+              tables = it.sync.running.tables;
+              spills = subst (SpillsArePrivate frame) it.has_memory it.sync.running.spills;
+            } in
+            let sync = synced middle later again still (
+              subst (λ m. IsWellFormed scene.host.setting m before.cpu.bytes) it.has_memory
+                it.sync.well_formed) in
+            let was_public = it.sync.public pointer.provenance is_public in
+            let found = load_le before.cpu.bytes 8 pointer.address in
+            arrives (
+              rest it.old found later (sync.thread ∙ sym it.has_thread) sync.running
+                sync.well_formed.has_bytes
+                (sync.public pointer.provenance (
+                  subst (λ m. IsPublic (Describes scene before.tables) m pointer.provenance)
+                    it.has_memory was_public))
+                (omega only (sync.steps, it.sync.steps))
+                (omega only
+                  (load_le-load 8 pointer.address before.cpu.bytes it.sync.well_formed.has_bytes,
+                    load-lt 8 pointer.address before.cpu.bytes))
+                (λ n.
+                  reads_word scene before.tables before.memory before.cpu.bytes pointer it.old n
+                    (public_is_shared (Describes scene before.tables) before.memory pointer
+                      was_public)
+                    it.sync.running.in_frame.agree it.sync.well_formed.has_bytes it.went)
+                (record {
+                  can_access = can_access before it.old it.sync it.went;
+                  seen = before.cpu.bytes;
+                  are_bytes = it.sync.well_formed.has_bytes;
+                  stepped = after;
+                  kept_before = λ address _. it.sync.keeps address;
+                  step =
+                      subst⁻¹
+                        (λ c.
+                          (processor_of scene).Step scene.host.setting.image
+                            (Processor.atomic (Processor.reads (Mir.range pointer.address 8))) c
+                            after)
+                        it.has_cpu step;
+                  has_results = refl;
+                  same_registers = sync.registers;
+                  kept_after = λ address _. sync.keeps address;
+                }))

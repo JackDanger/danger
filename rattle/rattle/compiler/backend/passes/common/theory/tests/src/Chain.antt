@@ -1,0 +1,434 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- `fn main() -> u8 { let x = identity(7); let w = Wrapper(x); x }`, after one pass of each kind.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    Body, Function, FunctionRef, GenericArg, Local, Operand, Statement, Term, Ty, TypeDefinition,
+    assign, block, constant, construct, copy, default_repr, function, local_types, operand, return,
+    skip, ◌⨾◌
+from RattleLanguage.Types use Declarations, Environment, instance_of, scalar, to_args
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Control use
+    Implements, Point, Rearranges, at_start, copies, drops_block, ends, joins, nowhere, start_of,
+    takes_first
+from RattleMirOptimizer.Copying use
+    CopiesFunction, Host, Inlining, Instances, IsPlaced, Returning, call_instance, copy_assign,
+    copy_next, copy_nothing, copy_return, host_of, inline_body, last_return, local_type, names,
+    shifted, to_caller
+from RattleMirOptimizer.Foreign use no_code_is_tame
+from RattleMirOptimizer.Inlined use Functions, origin, plain_callee, with_functions
+from RattleMirOptimizer.Matching use next_pair, no_pairs, same_construct
+from RattleMirOptimizer.Operands use EachBy, both_empty, both_next, in_assign, in_operand
+from RattleMirOptimizer.Optimized use
+    AreDerived, Derived, after_copying, after_pass, by_propagating, by_rearranging, by_splitting,
+    from_source, offering
+from RattleMirOptimizer.Propagate use
+    Assigned, Fact, Facts, IsPropagation, Yields, by_fact, by_itself, equals, ignores, in_turn,
+    of_assign, of_block, of_return, stays, yields_equal
+from RattleMirOptimizer.Renaming use new_context, old_context, same_constant, same_copy
+from RattleMirOptimizer.Split use
+    HasType, IsPart, IsSplit, Part, Slot, Splitting, by_construct, field_slot, into_whole, local_in,
+    no_parameters, none_gathered, not_split, split_block, split_both, split_leaf, splitting,
+    whole_constant, whole_return
+from RattleMirOptimizerTests.Examples use byte_type, function_of
+from RattleMirOptimizerTests.Returning use on_linux
+from RattleTables.Table use IsIn
+from native.Bool use leb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The source
+
+abbrev wrapper : TypeDefinition
+wrapper = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ [ byte_type ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev declarations : Declarations
+declarations = record (on_linux []).declarations { types = λ _. some wrapper }
+
+abbrev terms : Environment
+terms = [ some (scalar byte_type), some (instance_of 0 (to_args [])) ]
+
+abbrev context : Context
+context = record { declarations = declarations; environment = terms }
+
+abbrev seven : Operand
+seven = constant byte_type 7
+
+abbrev last : Body
+last = return (copy 0) ⨾ skip
+
+abbrev identity_at : (count : ℕ) → Ty → Function
+identity_at count ty = record {
+  generics = record { parameter_count = count; terms = [] };
+  parameters = [ ty ];
+  result = ty;
+  variables = [];
+  body = last;
+}
+
+abbrev main_with : (more : List Ty) → Body → Function
+main_with more body = record (function_of [] (byte_type ∷ Ty.generic 1 ∷ more) body) {
+  generics = record {
+    parameter_count = 0;
+    terms = [ Term.type_term byte_type, Term.named_term 0 [] ];
+  };
+}
+
+abbrev wrapping : Statement
+wrapping = assign 1 (construct (Ty.generic 1) 0 [ copy 0 ])
+
+abbrev calling : FunctionRef → Function
+calling name = main_with [] (Statement.call 0 name [ seven ] ⨾ wrapping ⨾ last)
+
+abbrev shared : Functions
+shared zero = some (calling (function 1 [ GenericArg.known 0 ]))
+shared (suc zero) = some (identity_at 1 (Ty.generic 0))
+shared _ = none
+
+abbrev pub original : Program
+original = record (on_linux []) { declarations = declarations; functions = shared }
+
+-- ## Specializing and inlining
+
+abbrev at_byte : Callee
+at_byte = record { id = 1; generic_args = [ scalar byte_type ] }
+
+abbrev only_at : {A : Type 0} → A → ℕ → Option A
+only_at a (suc (suc zero)) = some a
+only_at _ _ = none
+
+abbrev one_instance : Instances
+one_instance = only_at at_byte
+
+for_only : {A : Type 0} {a : A} (P : ℕ → A → Type 0)
+    → P 2 a
+    → (id : ℕ) (b : A) → only_at a id ≡ some b
+    → P id b
+for_only {a} P holds (suc (suc zero)) b p = subst (P 2) (some-injective a b p) holds
+for_only _ _ _ b never = absurd (none-ne-some b never)
+
+placed : (host : Host) (f : Function) (own : Environment) (first : ℕ) (how : Returning)
+    → (let r = names host (shifted f own first how) in
+        (x : ℕ)
+        → x < length (local_types f)
+        → local_type (old_context r) (local_types f) x
+          ≡ local_type (new_context r) host.types (first + x))
+    → IsPlaced host (shifted f own first how)
+placed host f own first how same =
+    let r = names host (shifted f own first how) in
+    record {
+      in_range = λ x y p. omega (some-injective (first + x) y p);
+      apart = λ x x' y p q. omega (some-injective (first + x) y p, some-injective (first + x') y q);
+      typed = λ x y declared p. same x declared ∙ λ i.
+          local_type (new_context r) host.types (some-injective (first + x) y p i);
+    }
+
+identity_is_derived : Derived original one_instance at_byte (identity_at 0 byte_type)
+identity_is_derived = from_source at_byte (identity_at 1 (Ty.generic 0)) _ refl (record {
+  old_terms = [ some (scalar byte_type) ];
+  new_terms = [];
+  local = λ x. some (0 + x);
+  is_dead = λ _. false;
+  old_starts = record { has_terms = refl; has_layouts = refl };
+  new_starts = record { has_terms = refl; has_layouts = refl };
+  keeps_parameters = elim [ zero ↦ λ _. refl | suc _ ↦ λ never. absurd omega ];
+  parts = (next_pair refl no_pairs, refl,
+      placed _ (identity_at 1 (Ty.generic 0)) _ 0 to_caller
+        (elim [ zero ↦ λ _. refl | suc _ ↦ λ never. absurd omega ]),
+      copy_next (refl, refl) (copy_return refl (same_copy refl)) copy_nothing);
+})
+
+abbrev specialized : Function
+specialized = calling (function 2 [])
+
+specializes :
+    CopiesFunction original one_instance
+      (calling (function 1 [ GenericArg.known 0 ]))
+      [] specialized
+specializes = record {
+  old_terms = terms;
+  new_terms = terms;
+  local = λ x. some (0 + x);
+  is_dead = λ _. false;
+  old_starts = record { has_terms = refl; has_layouts = refl };
+  new_starts = record { has_terms = refl; has_layouts = refl };
+  keeps_parameters = λ _ never. absurd omega;
+  parts = (no_pairs, refl,
+      placed _ specialized terms 0 to_caller
+        (elim [ zero ↦ λ _. refl | suc zero ↦ λ _. refl | suc (suc _) ↦ λ never. absurd omega ]),
+      copy_next (refl, refl)
+        (call_instance at_byte refl refl refl (next_pair (same_constant refl) no_pairs))
+        (copy_next (refl, refl)
+          (copy_assign refl (same_construct refl (next_pair (same_copy refl) no_pairs)))
+          (copy_next (refl, refl) (copy_return refl (same_copy refl)) copy_nothing)));
+}
+
+abbrev offered : Functions
+offered = only_at (identity_at 0 byte_type)
+
+abbrev passes_seven : Statement
+passes_seven = assign 2 (operand seven)
+
+abbrev result_is : Operand → Statement
+result_is a = assign 0 (operand a)
+
+abbrev expanded : Function
+expanded =
+    main_with [ byte_type ] (passes_seven ⨾ block (result_is (copy 2) ⨾ skip) ⨾ wrapping ⨾ last)
+
+inlines : CopiesFunction (offering original offered λ _. none) one_instance specialized [] expanded
+inlines = record {
+  old_terms = terms;
+  new_terms = terms;
+  local = λ x. some (0 + x);
+  is_dead = λ _. false;
+  old_starts = record { has_terms = refl; has_layouts = refl };
+  new_starts = record { has_terms = refl; has_layouts = refl };
+  keeps_parameters = λ _ never. absurd omega;
+  parts = (no_pairs, refl,
+      placed host specialized terms 0 to_caller
+        (elim [ zero ↦ λ _. refl | suc zero ↦ λ _. refl | suc (suc _) ↦ λ never. absurd omega ]),
+      inline_body {news = [ seven ]} {start = skip} {ending = last} {body = skip}
+        {last = result_is (copy 2) ⨾ skip} {new = wrapping ⨾ last} site refl
+        (next_pair (same_constant refl) no_pairs)
+        (placed host site.f [] 2 (Returning.by_exit 0)
+          (elim [ zero ↦ λ _. refl | suc _ ↦ λ never. absurd omega ]))
+        refl copy_nothing (last_return skip (same_copy refl))
+        (copy_next (refl, refl)
+          (copy_assign refl (same_construct refl (next_pair (same_copy refl) no_pairs)))
+          (copy_next (refl, refl) (copy_return refl (same_copy refl)) copy_nothing)));
+}
+  where
+    host : Host
+    host = host_of (offering original offered λ _. none) one_instance expanded terms
+
+    site : Inlining host (shifted specialized terms 0 to_caller) (function 2 [])
+    site = record {
+      callee = plain_callee 2;
+      f = identity_at 0 byte_type;
+      terms = [];
+      first = 2;
+      has_block = true;
+      is_named = refl;
+      is_defined = refl;
+      starts = record { has_terms = refl; has_layouts = refl };
+      is_later = (omega, λ x y declared p. omega (some-injective (0 + x) y p));
+    }
+
+-- ## Splitting the wrapper
+
+abbrev part : Part
+part = record { ty = Ty.generic 1; tag = none; fields = [ [ 3 ] ] }
+
+abbrev parts : Local → Option Part
+parts x = only_at part (suc x)
+
+only_slot :
+    (slot : Slot) (y : Local) → local_in part slot ≡ some y → (slot ≡ field_slot 0 0) × (3 ≡ y)
+only_slot (field_slot zero zero) y p = (refl, some-injective 3 y p)
+only_slot _ y never = absurd (none-ne-some y never)
+
+only_part : (x : Local) (it : Part)
+    → parts x ≡ some it
+    → (slot : Slot) (y : Local) → local_in it slot ≡ some y
+    → (x ≡ 1) × (slot ≡ field_slot 0 0)
+only_part (suc zero) it p slot y q =
+    (refl, (only_slot slot y ((λ i. local_in (some-injective part it p i) slot) ∙ q)).0)
+only_part _ it never _ _ _ = absurd (none-ne-some it never)
+
+abbrev plan : Splitting
+plan = splitting context expanded [ byte_type ] parts 4
+
+is_part : IsPart plan 1 part
+is_part = record {
+  own = instance_of 0 (to_args []);
+  has_parts = refl;
+  is_flat = refl;
+  of_local = refl;
+  of_type = refl;
+  has_fields = λ variants p.
+      subst (EachBy (EachBy (HasType plan)) part.fields)
+        (some-injective [ [ scalar byte_type ] ] variants p)
+        (both_next
+          (both_next (record { written = byte_type; is_written = refl; means = refl }) both_empty)
+          both_empty);
+  has_tag = λ tag never. absurd (none-ne-some tag never);
+  tag_fits = (leb-eq-true_iff _ _).0 refl;
+  is_new = λ slot y p. let same = (only_slot slot y p).1 in (omega, omega);
+}
+
+abbrev sets_field : Statement
+sets_field = assign 3 (operand (copy 0))
+
+abbrev with_field : Statement → Function
+with_field middle = main_with [ byte_type, byte_type ] (passes_seven ⨾ middle ⨾ sets_field ⨾ last)
+
+abbrev in_fields : Function
+in_fields = with_field (block (result_is (copy 2) ⨾ skip))
+
+splits : IsSplit context expanded [ byte_type ] in_fields.body
+splits = record {
+  parts = parts;
+  first_temporary = 4;
+  start = skip;
+  rest = in_fields.body;
+  has_layouts = refl;
+  is_well_formed = record {
+    in_order = omega;
+    each = elim [
+      | suc zero ↦ λ it p. subst (IsPart plan 1) (some-injective part it p) is_part
+      | _ ↦ λ it never. absurd (none-ne-some it never)
+    ];
+    are_apart = λ x x' y it it' slot slot' p p' q q'.
+        let a = only_part x it p slot y q in
+        let b = only_part x' it' p' slot' y q' in (a.0 ∙ sym b.0, a.1 ∙ sym b.1);
+  };
+  of_parameters = no_parameters;
+  of_body =
+      split_both
+        (split_leaf none_gathered
+          (into_whole 2 refl (in_assign (in_operand (whole_constant byte_type 7)))))
+        (split_both
+          (split_block (
+            split_leaf none_gathered
+              (into_whole 0 refl (in_assign (in_operand (not_split 2 omega refl))))))
+          (split_both
+            (split_leaf none_gathered (
+              by_construct 1 part (Ty.generic 1) 0 [ 3 ] refl refl
+                (both_next (not_split 0 omega refl) both_empty)))
+            (split_leaf none_gathered (whole_return (not_split 0 omega refl)))));
+  is_body = refl;
+}
+
+-- ## Propagating the argument, and dropping the block
+
+abbrev knows_seven : Facts
+knows_seven = [ (2, equals seven) ]
+
+learns_seven : Assigned 2 (Yields context [] (operand seven)) [] knows_seven
+learns_seven = record {
+  each =
+      λ y fact known. let it = by_position (y, fact) known.position known.found in (it.0, inr it.1);
+}
+  where
+    IsNew : Local × Fact → Type 0
+    IsNew it = (ignores 2 it.1 ≡ true) × ((it.0 ≡ 2) × Yields context [] (operand seven) it.1)
+
+    by_position :
+        (it : Local × Fact) (position : ℕ) → get_elem? knows_seven position ≡ some it → IsNew it
+    by_position it zero p =
+        subst IsNew (some-injective (2, equals seven) it p) (refl, (refl, yields_equal seven))
+    by_position it (suc _) never = absurd (none-ne-some it never)
+
+forgets : {x : Local} {New : Fact → Type 0} {before : Facts} → Assigned x New before []
+forgets = record { each = λ y fact never. absurd (none-ne-some (y, fact) never.found) }
+
+abbrev propagated : Function
+propagated = with_field (block (result_is seven ⨾ skip))
+
+propagates : IsPropagation context in_fields [] propagated.body
+propagates = record {
+  has_layouts = refl;
+  ending = none;
+  of_body =
+      in_turn {a = passes_seven ⨾ skip} {a' = passes_seven ⨾ skip}
+        (of_assign 2 (in_operand (by_itself seven refl)) (stays _) learns_seven)
+        (in_turn {middle = []} {a = block (result_is (copy 2) ⨾ skip) ⨾ skip}
+          {a' = block (result_is seven ⨾ skip) ⨾ skip}
+          (of_block (
+            of_assign 0 (in_operand (by_fact 2 seven omega (record { position = 0; found = refl })))
+              (stays _) forgets))
+          (in_turn {middle = []} {a = sets_field ⨾ skip} {a' = sets_field ⨾ skip}
+            (of_assign 3 (in_operand (by_itself (copy 0) refl)) (stays _) forgets)
+            (of_return (by_itself (copy 0) refl))));
+}
+
+abbrev before : Body → Point
+before body = start_of 0 body nowhere λ _. nowhere
+
+one_by_one : {s t : Statement} {old new : Body}
+    → Implements 0
+        (before old)
+        (λ _. nowhere)
+        (start_of 0 (s ⨾ skip) (before old) λ _. nowhere)
+        (t ⨾ skip)
+    → Rearranges new old
+    → Rearranges (t ⨾ new) (s ⨾ old)
+one_by_one {t} {old} {new} first rest =
+    takes_first (at_start old) (joins (before old) (t ⨾ skip) new first rest)
+
+abbrev finished : Function
+finished = with_field (result_is seven)
+
+rearranges : Rearranges finished.body propagated.body
+rearranges =
+    one_by_one (copies _ refl)
+      (one_by_one (drops_block (copies _ refl)) (one_by_one (copies _ refl) (ends _ refl)))
+
+-- ## The whole chain
+
+main_is_derived : Derived original one_instance (plain_callee 0) finished
+main_is_derived =
+    let Main = Derived original one_instance (plain_callee 0) in
+    let first : Main specialized = from_source _ _ _ refl specializes in
+    let second : Main expanded =
+      after_copying offered (λ _. none) first
+        (for_only (λ id. Derived original one_instance (origin (one_instance id) id))
+          identity_is_derived)
+        (λ _ f never. absurd (none-ne-some f never)) inlines in
+    let third : Main in_fields =
+      after_pass terms second (record { has_terms = refl; has_layouts = refl })
+        (by_splitting [ byte_type ] _ splits) in
+    let fourth : Main propagated =
+      after_pass terms third (record { has_terms = refl; has_layouts = refl })
+        (by_propagating [] _ propagates) in
+    after_pass terms fourth (record { has_terms = refl; has_layouts = refl })
+      (by_rearranging _ rearranges)
+
+abbrev pub optimized : Functions
+optimized zero = some finished
+optimized (suc (suc zero)) = some (identity_at 0 byte_type)
+optimized id = shared id
+
+for_both : (P : ℕ → Type 0) → P 0 → P 2 → (id : ℕ) → IsIn id [ 0, 2 ] → P id
+for_both P a _ _ (inl p) = subst P (sym p) a
+for_both P _ b _ (inr (inl p)) = subst P (sym p) b
+for_both _ _ _ _ (inr (inr never)) = absurd never
+
+pub is_optimized : AreDerived original optimized
+is_optimized =
+    let target = with_functions original optimized in
+    record {
+      instances = one_instance;
+      are_new = for_only (λ id _. shared id ≡ none) refl;
+      changed = [ 0, 2 ];
+      shared = [];
+      still_shared = λ _ never. absurd never;
+      others = elim [
+        | zero ↦ inl (inl refl)
+        | suc (suc zero) ↦ inl (inr (inl refl))
+        | _ ↦ inr (refl, inr refl)
+      ];
+      derived =
+          for_both
+            (λ id.
+              (f : Function) × (optimized id ≡ some f)
+              × Derived original one_instance (origin (one_instance id) id) f)
+            (finished, refl, main_is_derived) (identity_at 0 byte_type, refl, identity_is_derived);
+      are_unused = λ _ _ _. refl;
+      is_tame = no_code_is_tame;
+    }

@@ -1,0 +1,391 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- In a program with no foreign code, each reply follows a request by its thread.
+
+from RattleReordering.Reports use IsPanic
+from RattleReordering.Proofs.Trees ⊥ use AtNode, NeverAwaits, a_callee, at_root, ends, is_ordinary
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Operations use
+    Call, Invocation, Op, Request, RequestAnswer, await_reply, on_world, plain
+from RattleDenotation.Platform use Event, OpenCall, map_refused, replied, requested, spawn_refused
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Target use signed_word
+from RattleLanguage.Value use Value, fits
+from RattleMachine.Machine use
+    MayHaveTrace, State, Step, StepBy, Steps, calls_platform, cleans_up, exhausts, first_step,
+    halted, halts, misuses_platform, moves, no_steps, pauses, performs, running, schedules,
+    spawn_fails, spawns, start, stopped, trace_of, violates, wakes_up
+from RattleMachine.Statics use initial_memory
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use RequestChoice, World, fill_buffers, perform
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use Result, assume, done, impossible, undefined
+from RattleReordering.Early use IsPaired, RepliesOnce, next_reply
+from RattleReordering.Proofs.Actions use IsOrdinary
+from RattleReordering.Proofs.Basics use Gives, anyway, in_turn, its_trace, no_more
+from RattleReordering.Proofs.Retraced use IsNoReply, exchange, performing, requesting, trace_after
+from RattleTrees.Node use Node, choose, fault, op, ret, ◌⊕◌
+from RattleTrees.Tree use pure, root
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Threads
+
+abbrev AllCallers : List Caller → Type 0
+AllCallers [] = Unit {0}
+AllCallers (first ∷ rest) = ((value : Value) → NeverAwaits (first value)) × AllCallers rest
+
+abbrev Below : Node (Op ⊕ Call) Value Computation → Type 0
+Below (op _ next) = (answer : _) → NeverAwaits (next answer)
+Below (choose _ next) = (choice : _) → NeverAwaits (next choice)
+Below _ = Unit {0}
+
+-- Only its next operation may await a reply.
+abbrev IsSound : Thread → Type 0
+IsSound (at_node it callers) = Below it × AllCallers callers
+
+abbrev IsOutOfCall : Thread → Type 0
+IsOutOfCall (at_node (op it _) _) = IsOrdinary it
+IsOutOfCall _ = Unit {0}
+
+abbrev IsReady : Thread → Type 0
+IsReady thread = IsSound thread × IsOutOfCall thread
+
+resuming : {tree : Computation} (callers : List Caller)
+    → NeverAwaits tree
+    → AllCallers callers
+    → IsReady (at_node (root tree) callers)
+resuming {tree} callers code all = of_node (root tree) (at_root code)
+  where
+    of_node : (it : Node (Op ⊕ Call) Value Computation)
+        → AtNode NeverAwaits it
+        → IsReady (at_node it callers)
+    of_node (ret _) _ = ((tt, all), tt)
+    of_node fault _ = ((tt, all), tt)
+    of_node (choose _ _) each = ((each, all), tt)
+    of_node (op it next) (may, each) =
+        ((each, all), is_ordinary {P = (answer : _) → IsPanic (root (next answer))} it may)
+
+abbrev AllSound : List Thread → Type 0
+AllSound [] = Unit {0}
+AllSound (first ∷ rest) = IsSound first × AllSound rest
+
+sound_at : (threads : List Thread) (me : ℕ) {thread : Thread}
+    → get_elem? threads me ≡ some thread
+    → AllSound threads
+    → IsSound thread
+sound_at [] _ found _ = absurd (cc only found)
+sound_at (first ∷ _) zero {thread} found all =
+    let is : first ≡ thread = cc only found in subst IsSound is all.0
+sound_at (_ ∷ rest) (suc me) found all = sound_at rest me found all.1
+
+sound_with : (threads : List Thread) (me : ℕ) (new : Thread)
+    → IsSound new
+    → AllSound threads
+    → AllSound (set threads me new)
+sound_with [] _ _ _ _ = tt
+sound_with (_ ∷ _) zero _ it all = (it, all.1)
+sound_with (_ ∷ rest) (suc me) new it all = (all.0, sound_with rest me new it all.1)
+
+with_child : (threads : List Thread) (it : Invocation)
+    → AllSound threads
+    → AllSound (threads ++ [ new_thread it ])
+with_child [] _ _ = ((ends, tt), tt)
+with_child (_ ∷ rest) it all = (all.0, with_child rest it all.1)
+
+-- The next event of a thread that is in no call isn't a reply.
+abbrev Expect : (replies : ℕ → Option ℤ) → List Thread → Type 0
+Expect replies [] = (thread : ℕ) → replies thread ≡ none
+Expect replies (first ∷ rest) =
+    (IsOutOfCall first → replies 0 ≡ none) × Expect (λ i. replies (suc i)) rest
+
+with_none :
+    (replies : ℕ → Option ℤ) (threads : List Thread) → Expect replies [] → Expect replies threads
+with_none _ [] each = each
+with_none replies (_ ∷ rest) each =
+    (λ _. each 0, with_none (λ i. replies (suc i)) rest λ i. each (suc i))
+
+without_child : (replies : ℕ → Option ℤ) (threads : List Thread) (it : Invocation)
+    → Expect replies (threads ++ [ new_thread it ])
+    → Expect replies threads
+without_child _ [] _ all = elim [ zero ↦ all.0 tt | suc i ↦ all.1 i ]
+without_child replies (_ ∷ rest) it all =
+    (all.0, without_child (λ i. replies (suc i)) rest it all.1)
+
+its_own : (replies : ℕ → Option ℤ) (threads : List Thread) (me : ℕ) (new : Thread) {thread : Thread}
+    → get_elem? threads me ≡ some thread
+    → Expect replies (set threads me new)
+    → IsOutOfCall new
+    → replies me ≡ none
+its_own _ [] _ _ found _ = absurd (cc only found)
+its_own _ (_ ∷ _) zero _ _ all = all.0
+its_own replies (_ ∷ rest) (suc me) new found all =
+    its_own (λ i. replies (suc i)) rest me new found all.1
+
+before_it :
+    (old later : ℕ → Option ℤ) (threads : List Thread) (me : ℕ) (new : Thread) {thread : Thread}
+    → get_elem? threads me ≡ some thread
+    → Expect later (set threads me new)
+    → ((i : ℕ) → eqb i me ≡ false → old i ≡ later i)
+    → (IsOutOfCall thread → old me ≡ none)
+    → Expect old threads
+before_it _ _ [] _ _ found _ _ _ = absurd (cc only found)
+before_it old later (first ∷ rest) zero _ {thread} found all same mine =
+    let is : first ≡ thread = cc only found in
+    let differs : (n : ℕ) → eqb (suc n) 0 ≡ false = λ n. grind in
+    let each : (λ (n : ℕ). old (suc n)) ≡ (λ (n : ℕ). later (suc n)) =
+      λ i n. same (suc n) (differs n) i in
+    (λ out. mine (subst IsOutOfCall is out),
+      subst (λ replies. Expect replies rest) (sym each) all.1)
+before_it old later (_ ∷ rest) (suc me) new found all same mine = (λ out. same 0 grind ∙ all.0 out,
+    before_it (λ i. old (suc i)) (λ i. later (suc i)) rest me new found all.1
+      (λ i differs. same (suc i) (grind only differs)) mine)
+
+-- ---- Runs
+
+abbrev threads_of : State → List Thread
+threads_of (running threads _) = threads
+threads_of (halted _ _) = []
+
+-- The events that take these threads from one trace to another.
+record Between (threads : List Thread) (old new : List Event) : Type 0 where
+  events : List Event
+  grows : old ++ events ≡ new
+  once : RepliesOnce events
+  expected : Expect (next_reply events) threads
+
+abbrev Pairs : (threads : List Thread) (old new : List Event) → Type 0
+Pairs threads old new = AllSound threads → Between threads old new
+
+mod _ {threads others : List Thread} {old now new : List Event}
+    (later : Between others now new) where
+  after_one : (event : Event)
+      → old ++ [ event ] ≡ now
+      → RepliesOnce (event ∷ later.events)
+      → Expect (next_reply (event ∷ later.events)) threads
+      → Between threads old new
+  after_one event is once expected = record {
+    events = event ∷ later.events;
+    grows =
+        in_turn old [ event ] later.events
+        ∙ ap (λ (it : List Event). it ++ later.events) is
+        ∙ later.grows;
+    once = once;
+    expected = expected;
+  }
+
+for_threads : {threads others : List Thread} {old new : List Event} (later : Between others old new)
+    → Expect (next_reply later.events) threads
+    → Between threads old new
+for_threads later expected = record {
+  events = later.events;
+  grows = later.grows;
+  once = later.once;
+  expected = expected;
+}
+
+halting :
+    (threads : List Thread) {old new : List Event} → Between [] old new → Between threads old new
+halting threads later =
+    for_threads later (with_none (next_reply later.events) threads later.expected)
+
+any_refusal :
+    (request : Request) (answer : RequestAnswer request) (old : List Event) {threads : List Thread}
+    {new : List Event}
+    → Between threads (trace_after request old answer) new
+    → Between threads old new
+any_refusal (plain (map_pages size)) none _ later =
+    after_one later (map_refused size) refl later.once later.expected
+any_refusal _ _ _ later = later
+
+mod _ (program : Program) (is_own : no_foreign_code ≡ program.foreign) (last : List Event) where
+  moved : {a b : Thread} → ThreadStep program a b → IsSound a → IsReady b
+  moved (chooses _ _ callers choice) (each, all) = resuming callers (each choice) all
+  moved (reserves _ _ callers) (each, all) = resuming callers (each tt) all
+  moved (calls it next callers) (each, all) =
+      resuming (next ∷ callers) (a_callee program is_own (λ never. absurd never) it) (each, all)
+  moved (returns value _ callers) (_, all) = resuming callers (all.0 value) all.1
+
+  mod _ (threads : List Thread) (world : World) (me : ℕ) (all : AllSound threads) where
+    going_on : {thread : Thread} (new : Thread) (trace : List Event)
+        → get_elem? threads me ≡ some thread
+        → IsReady new
+        → Pairs (set threads me new) trace last
+        → Between threads trace last
+    going_on new _ found ready rest =
+        let later = rest (sound_with threads me new ready.0 all) in
+        let replies = next_reply later.events in
+        for_threads later (
+          before_it replies replies threads me new found later.expected (λ _ _. refl)
+            λ _. its_own replies threads me new found later.expected ready.1)
+
+    a_request : {thread : Thread} (it : OpenCall) (new : Thread) (after : World) (exits : Bool)
+        → get_elem? threads me ≡ some thread
+        → IsSound new
+        → world.trace ++ [ requested me it.request ] ≡ after.trace
+        → let state =
+            cond exits (halted stopped after.trace) (running (set threads me new) after) in
+          Pairs (threads_of state) (trace_of state) last → Between threads world.trace last
+    a_request it _ _ true _ _ is rest =
+        let later = rest tt in
+        let event = requested me it.request in
+        after_one later event is later.once (
+          with_none (next_reply (event ∷ later.events)) threads λ i.
+            elim (eqb i me) as (λ b. cond b none (next_reply later.events i) ≡ none) [
+              | true ↦ refl
+              | false ↦ later.expected i
+            ])
+    a_request it new _ false found sound is rest =
+        let later = rest (sound_with threads me new sound all) in
+        let event = requested me it.request in
+        let at = λ (i : ℕ) (b : Bool). cond b none (next_reply later.events i) in
+        let is_me : eqb me me ≡ true = grind in
+        after_one later event is later.once (
+          before_it (next_reply (event ∷ later.events)) (next_reply later.events) threads me new
+            found later.expected (λ i differs. ap (at i) differs) λ _. ap (at me) is_me)
+
+    mod _ (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+        (choice : RequestChoice request) (answer : RequestAnswer request) (after : World) where
+      abbrev IsCovered : Type 0
+      IsCovered =
+          let new = at_node (root (next answer)) callers in
+          get_elem? threads me ≡ some (at_node (op (inl (on_world request)) next) callers)
+          → perform program.declarations.target me request choice world ≡ done (answer, after)
+          → IsReady new
+          → Pairs (set threads me new) after.trace last
+          → Between threads world.trace last
+
+      no_reply : IsNoReply request → IsCovered
+      no_reply other found is ready rest =
+          let grows =
+            its_trace is (trace_after request world.trace)
+              (performing program.declarations.target me world.trace request other choice world) in
+          any_refusal request answer world.trace (
+            subst (λ trace. Between threads trace last) (sym grows)
+              (going_on (at_node (root (next answer)) callers) after.trace found ready rest))
+
+    an_operation :
+        (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+        (choice : RequestChoice request) (answer : RequestAnswer request) (after : World)
+        → IsCovered request next callers choice answer after
+    an_operation (await_reply it) next callers reply answer after = λ found is ready rest.
+        let target = program.declarations.target in
+        let new = at_node (root (next answer)) callers in
+        let event = replied me (exchange it reply) in
+        let later = rest (sound_with threads me new ready.0 all) in
+        let grows : world.trace ++ [ event ] ≡ after.trace =
+          subst (Gives λ (now : ℤ × World). world.trace ++ [ event ] ≡ (now.1).trace) is (
+            anyway _ _ (fill_buffers target me it.filled reply.0 world) λ _.
+              anyway _ _
+                (assume (
+                  fits (signed_word target) reply.1
+                  && it.row.allows world.trace (exchange it reply)))
+                λ _. refl) in
+        after_one later event grows
+          (its_own (next_reply later.events) threads me new found later.expected ready.1,
+            later.once)
+          (before_it (next_reply (event ∷ later.events)) (next_reply later.events) threads me new
+            found later.expected
+            (λ i differs.
+              ap (λ (b : Bool). cond b (some reply.1) (next_reply later.events i)) differs)
+            λ never. absurd never)
+    an_operation (plain o) next callers choice answer after =
+        no_reply (plain o) next callers choice answer after tt
+    an_operation (Request.remap_pages a b c) next callers choice answer after =
+        no_reply (Request.remap_pages a b c) next callers choice answer after tt
+    an_operation (Request.map_file a b c) next callers choice answer after =
+        no_reply (Request.map_file a b c) next callers choice answer after tt
+    an_operation (Request.advise_file a b c) next callers choice answer after =
+        no_reply (Request.advise_file a b c) next callers choice answer after tt
+    an_operation (Request.atomic a b c d) next callers choice answer after =
+        no_reply (Request.atomic a b c d) next callers choice answer after tt
+    an_operation (Request.find_thread_local a b c) next callers choice answer after =
+        no_reply (Request.find_thread_local a b c) next callers choice answer after tt
+    an_operation Request.fence next callers choice answer after =
+        no_reply Request.fence next callers choice answer after tt
+    an_operation (Request.wait a b c) next callers choice answer after =
+        no_reply (Request.wait a b c) next callers choice answer after tt
+    an_operation (Request.wake a b) next callers choice answer after =
+        no_reply (Request.wake a b) next callers choice answer after tt
+
+    by_one_thread : {thread : Thread} {after : State}
+        → StepBy program threads world me thread after
+        → get_elem? threads me ≡ some thread
+        → IsSound thread
+        → Pairs (threads_of after) (trace_of after) last
+        → Between threads world.trace last
+    by_one_thread (moves {after} step) found sound rest =
+        going_on after world.trace found (moved step sound) rest
+    by_one_thread (halts _ _ _) _ _ rest = halting threads (rest tt)
+    by_one_thread (performs request next callers choice answer after is) found sound rest =
+        an_operation request next callers choice answer after found is
+          (resuming callers (sound.0 answer) sound.1) rest
+    by_one_thread (violates _ _ _ _ _) _ _ rest = halting threads (rest tt)
+    by_one_thread (calls_platform name operands next callers junk it after is) found sound rest =
+        a_request it (at_node (op (inl (on_world (await_reply it))) next) callers) after
+          it.row.exits found sound
+          (its_trace is (λ (call : OpenCall). world.trace ++ [ requested me call.request ])
+            (requesting program.declarations.target me world.trace (program.system_calls name) name
+              operands junk world))
+          rest
+    by_one_thread (misuses_platform _ _ _ _ _ _) _ _ rest = halting threads (rest tt)
+    by_one_thread (exhausts _ _) _ _ rest = halting threads (rest tt)
+    by_one_thread (cleans_up value _ o _) found _ rest =
+        going_on (at_node (op (inl (on_world (plain o))) λ _. pure value) []) world.trace found
+          ((λ _. ends value, tt), tt) rest
+    by_one_thread (spawns it next callers) found sound rest =
+        let new = at_node (root (next true)) callers in
+        going_on new world.trace found (resuming callers (sound.0 true) sound.1) λ others.
+          let later = rest (with_child (set threads me new) it others) in
+          for_threads later
+            (without_child (next_reply later.events) (set threads me new) it later.expected)
+    by_one_thread (spawn_fails {stack_size} _ next callers) found sound rest =
+        let later =
+          going_on (at_node (root (next false)) callers)
+            (world.trace ++ [ spawn_refused stack_size ]) found
+            (resuming callers (sound.0 false) sound.1) rest in
+        after_one later (spawn_refused stack_size) refl later.once later.expected
+
+  abbrev PairsFrom : State → Type 0
+  PairsFrom state = Pairs (threads_of state) (trace_of state) last
+
+  one_step : {a b : State} → Step program a b → PairsFrom b → PairsFrom a
+  one_step (schedules threads world me _ found _ step) rest =
+      λ all. by_one_thread threads world me all step found (sound_at threads me found all) rest
+  one_step (wakes_up _ _ _ _) rest = rest
+  one_step (pauses _) rest = rest
+
+  all_steps : {a b : State} → Steps program a b → trace_of b ≡ last → PairsFrom a
+  all_steps (no_steps a) is = λ _. record {
+    events = [];
+    grows = no_more (trace_of a) ∙ is;
+    once = tt;
+    expected = with_none (next_reply []) (threads_of a) λ _. refl;
+  }
+  all_steps (first_step step rest) is = one_step step (all_steps rest is)
+
+  abbrev Suffices : Option State → Type 0
+  Suffices none = Unit {0}
+  Suffices (some first) = PairsFrom first → IsPaired last
+
+  at_first : (main : Invocation) (memory : Result Memory) → Suffices (start main memory)
+  at_first main (done _) = λ pairs.
+      let it = pairs (with_child [] main tt) in
+      subst IsPaired it.grows (without_child (next_reply it.events) [] main it.expected, it.once)
+  at_first _ undefined =
+      λ pairs. let it = pairs tt in subst IsPaired it.grows (it.expected, it.once)
+  at_first _ impossible = tt
+
+  pub replies_follow_requests : (main : Invocation) → MayHaveTrace program main last → IsPaired last
+  replies_follow_requests main (_, _, (placement, starts), steps, is) =
+      subst Suffices starts (at_first main (initial_memory program placement)) (all_steps steps is)

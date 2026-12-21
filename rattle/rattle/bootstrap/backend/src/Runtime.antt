@@ -1,0 +1,132 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The routines that start a program and call Linux. They are the compiler's own.
+
+pub mod Drafts
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.assembler.specs.Instructions use Ud2
+from Rattle.base.specs.Item use item_id
+from Rattle.link.specs.Link use suits
+from Rattle.object.specs.Code use are_inside
+from Rattle.object.specs.Contents use align_of, pointers_of, relocations_of, size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Symbol use key_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, Start, UnmapPages, Wait,
+    Wake, contents-Contents as Kinds, relocation-Relocation as Relocation,
+    symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.runtime.specs.Inputs use bounds_symbol
+from Rattle.runtime.specs.Object use breakpoint, call_named, ignore_action, routine_for, wants_clock
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all, any, bind, only_if
+from RattleLemmas.Text use codes
+from RattleLinux.SystemCalls use Entry, allowed
+from RattleListing.Launch use StartCode
+from RattleListing.Listing use Fragment, Is
+from RattleListing.Routines use
+    FillsTables, MapCode, RemapCode, ReportCode, SpawnCode, UnmapCode, WaitCode, WakeCode
+from RattleListing.Vdso use CallCode
+from RattleMini.Runtime.Drafts use assembled
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+
+-- The convention's `reserved_stack`.
+abbrev pub reserve : ℕ
+reserve = 4112
+
+-- Nothing builds a table, but the settings end with room for some.
+abbrev pub table_space : ℕ
+table_space = 4096
+
+abbrev pub definition : Symbol → Contents → Definition
+definition symbol contents = record {
+  declaration = record { symbol = symbol; name = []; interface = [] };
+  contents = contents;
+}
+
+abbrev pub Listed : Type 0
+Listed = List (Runtime × Fragment)
+
+unfoldable pub assemble_all : Listed → Option (List Definition)
+assemble_all [] = some []
+assemble_all ((name, listing) ∷ rest) = bind (assembled listing) λ code.
+    bind (assemble_all rest)
+      λ later. some (definition (Symbol.Runtime name) (Kinds.Code code) ∷ later)
+
+mod _ (wanted : ℕ → Bool) where
+  unfoldable pub calls_among : List Entry → Listed
+  calls_among [] = []
+  calls_among (it ∷ rest) = elim (wanted (item_id [ codes it.0 ])) [
+    | true ↦
+        let call = routine_for it in (call_named call.0, CallCode call.1 call.2) ∷ calls_among rest
+    | false ↦ calls_among rest
+  ]
+
+  abbrev pub with_report : (is_wanted : Bool) → Listed → Listed
+  with_report true rest = (call_named (codes "report"), ReportCode) ∷ rest
+  with_report false rest = rest
+
+  abbrev pub listings : (main : Symbol) (stack_size : ℕ) → Listed
+  listings main stack_size =
+      (Start,
+        StartCode (wants_clock wanted) main stack_size table_space (pos reserve)
+          (FillsTables [] []))
+      ∷ (Panic, Is Ud2)
+      ∷ (MapPages, MapCode (pos reserve))
+      ∷ (UnmapPages, UnmapCode)
+      ∷ (RemapPages, RemapCode)
+      ∷ (Spawn, SpawnCode (pos reserve))
+      ∷ (Wait, WaitCode)
+      ∷ (Wake, WakeCode)
+      ∷ with_report (wanted (item_id [ codes "report" ])) (calls_among allowed)
+
+abbrev pub with_fixed : List Definition → List Definition
+with_fixed routines =
+    definition (Symbol.Runtime Settings) (Kinds.Zeroed (128 + table_space) 8)
+    ∷ definition bounds_symbol (Kinds.Zeroed 48 8)
+    ∷ definition (Symbol.Runtime Overflow) (Kinds.Code breakpoint)
+    ∷ definition (Symbol.Runtime IgnoreAction) (Kinds.Code ignore_action)
+    ∷ routines
+
+-- ---- What a linker needs
+
+abbrev pub defines : List Definition → Symbol → Bool
+defines definitions symbol = any (λ it. eqb (key_of (symbol_of it)) (key_of symbol)) definitions
+
+abbrev pub are_distinct : List Definition → Bool
+are_distinct [] = true
+are_distinct (first ∷ rest) = not (defines rest (symbol_of first)) && are_distinct rest
+
+abbrev pub is_own : Symbol → Bool
+is_own (Symbol.Runtime _) = true
+is_own symbol = eqb (key_of symbol) (key_of bounds_symbol)
+
+abbrev pub is_known : (main : Symbol) → List Definition → Symbol → Bool
+is_known _ _ (Symbol.Marker _) = true
+is_known main definitions symbol = eqb (key_of symbol) (key_of main) || defines definitions symbol
+
+abbrev pub is_linkable : (main : Symbol) → List Definition → Definition → Bool
+is_linkable main definitions it =
+    is_own (symbol_of it)
+    && (suits (symbol_of it) it.contents
+        && (eqb (length (pointers_of it.contents)) 0
+            && ((eqb (align_of it.contents) 1 || eqb (align_of it.contents) 8)
+                && (ltb 0 (size_of it.contents)
+                    && (eqb (length it.declaration.name) 0
+                        && (are_inside (relocations_of it.contents) (size_of it.contents)
+                            && all (λ (r : Relocation Symbol). is_known main definitions r.target)
+                                (relocations_of it.contents)))))))
+
+-- `wanted` goes by the id of a system call's name.
+unfoldable pub runtime_definitions :
+    (wanted : ℕ → Bool) (main : Symbol) (stack_size : ℕ) → Option (List Definition)
+runtime_definitions wanted main stack_size =
+    bind (assemble_all (listings wanted main stack_size)) λ routines.
+      let definitions = with_fixed routines in
+      only_if (are_distinct definitions && all (is_linkable main definitions) definitions)
+        definitions

@@ -1,0 +1,368 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the steps of measuring add up.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.mir_optimizer.specs.Control.Leaving use
+    IsMarked, Split, has_shape, in_block, in_loop, is_tail, last_if, no_exit
+from Rattle.mir_optimizer.specs.Control.Shapes use
+    AddsArm, AddsArms, AddsCompound, AddsRest, AreNeeded, Encloses, Grows, HasMarks, IsAhead,
+    IsNoted, Leaves, Passes, Rises, Steps, in_scope, noted
+from Rattle.mir_optimizer.specs.Lemmas.Control.Blocks use found_in_set
+from Rattle.mir_optimizer.specs.Lemmas.Control.Leaving use
+    Implies, at_test, inside_more, leaf_more, no_arm, obeys_more, obeys_nothing, of_arm,
+    of_compound, of_leaf, past_assignment
+from Rattle.mir_optimizer.specs.Lemmas.Control.Points use found_in_range, found_or_last
+from Rattle.mir_optimizer.specs.Lemmas.Lists use at_end, still_at
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsBranch
+from Rattle.mir_optimizer.specs.Types.Control.PassesControlShapesMeasurer use Measurer
+from Rattle.mir_optimizer.types use
+    passes-control-shapes-Candidate as Candidate, passes-control-shapes-Nest as Nest,
+    passes-control-shapes-Shape as Shape, passes-control-shapes-Target as Target
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Body, Statement, skip, ◌⨾◌
+from RattleLists.Cases use by_test
+from RattleMirOptimizer.Copying use is_skip
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, length-append, length-set, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Marks
+
+pub same_marks : {targets : List Target} → Rises targets targets
+same_marks = record { count = refl; keeps = λ _ _ _ it. it }
+
+pub rises_twice : {a b c : List Target} → Rises a b → Rises b c → Rises a c
+rises_twice first second = record {
+  count = second.count ∙ first.count;
+  keeps = λ index l h it. second.keeps index l h (first.keeps index l h it);
+}
+
+mod _ (targets : List Target) (index : ℕ) (old new : Target)
+    (found : get_elem? targets index ≡ Some old) where
+  pub marks_set : (l h : Bool) → IsMarked new.shape l h → HasMarks (set targets index new) index l h
+  marks_set _ _ marks = record {
+    target = new;
+    found = grind_qf only (found_in_set targets index index old new found);
+    marks = marks;
+  }
+
+  pub rises_set :
+      ((l h : Bool) → IsMarked old.shape l h → IsMarked new.shape l h)
+      → Rises targets (set targets index new)
+  rises_set more = record {
+    count = length-set targets index new;
+    keeps = λ other l h it. record {
+      target = cond (eqb index other) new it.target;
+      found = found_in_set targets index other it.target new it.found;
+      marks =
+          by_test (eqb index other)
+            (λ same.
+              let is_old : it.target ≡ old = grind_qf only (same, found, it.found) in
+              rw same (more l h (subst (λ t. IsMarked t.shape l h) is_old it.marks)))
+            λ differ. rw differ it.marks;
+    };
+  }
+
+asks_less : {targets : List Target} {depth : ℕ} {l h : Bool} (last here : Bool)
+    → (last ≡ false → l ≡ false)
+    → (here ≡ false → h ≡ false)
+    → IsNoted targets depth l h
+    → IsNoted targets depth last here
+asks_less _ _ first second it = record {
+  index = it.index;
+  from_end = it.from_end;
+  marks = record {
+    target = it.marks.target;
+    found = it.marks.found;
+    marks = (λ p. it.marks.marks.0 (first p), λ p. it.marks.marks.1 (second p));
+  };
+}
+
+pub still_noted : {old new : List Target} {depth : ℕ} {l h : Bool}
+    → Rises old new
+    → IsNoted old depth l h
+    → IsNoted new depth l h
+still_noted {l} {h} rises it = record {
+  index = it.index;
+  from_end = it.from_end ∙ sym rises.count;
+  marks = rises.keeps it.index l h it.marks;
+}
+
+pub noted_later : {old new : List Target} (nest : Nest)
+    → Rises old new
+    → Implies (noted old nest) (noted new nest)
+noted_later _ rises _ _ _ = still_noted rises
+
+pub needs_one_more : (old new : List Target) (count : ℕ)
+    → Rises old new
+    → AreNeeded old count
+    → IsNoted new count false true
+    → AreNeeded new (count + 1)
+needs_one_more _ new count rises earlier last depth early =
+    by_test (ltb depth count) (λ below. still_noted rises (earlier depth (grind_qf only below)))
+      λ other.
+        let same : count ≡ depth = grind_qf only (other, early) in
+        subst (λ it. IsNoted new it false true) same last
+
+pub none_noted : (targets : List Target) (nest : Nest)
+    → length targets ≡ 0
+    → Implies (noted targets nest) no_exit
+none_noted _ _ empty _ _ _ it = omega only (empty, it.from_end)
+
+-- ## Blocks and loops
+
+mod _ (front : List Target) (last : Target) where
+  in_front : (index : ℕ) (l h : Bool)
+      → index < length front
+      → HasMarks (front ++ [ last ]) index l h
+      → HasMarks front index l h
+  in_front index _ _ early it = record {
+    target = it.target;
+    found = elim (found_or_last front last index it.target it.found) [
+      | inl found ↦ found
+      | inr (never, _) ↦ absurd (omega only (never, early))
+    ];
+    marks = it.marks;
+  }
+
+  pub rises_popped : (old : List Target) (first : Target)
+      → Rises (old ++ [ first ]) (front ++ [ last ])
+      → Rises old front
+  rises_popped old first rises =
+      let count : length front ≡ length old =
+        omega only (rises.count, length-append old [ first ], length-append front [ last ]) in
+      record {
+        count = count;
+        keeps = λ index l h it.
+            in_front index l h (omega only (count, found_in_range old index it.target it.found)) (
+              rises.keeps index l h (record {
+                target = it.target;
+                found = still_at old [ first ] index it.found;
+                marks = it.marks;
+              }));
+      }
+
+  pub leaves_scope : (is_block : Bool) (nest deeper : Nest)
+      → deeper.ending ≡ cond is_block (nest.ending + 1) 0
+      → deeper.near ≡ nest.near + 1
+      → Implies (noted (front ++ [ last ]) deeper) (in_scope is_block last.shape (noted front nest))
+  leaves_scope _ _ _ ending near zero l h it =
+      let at_last : it.index ≡ length front =
+        omega only (it.from_end, length-append front [ last ]) in
+      let same : it.marks.target ≡ last =
+        grind_qf only (it.marks.found, at_last, at_end front last) in
+      (λ p. rw (← same) (it.marks.marks.0 (grind_qf only (p, ending))),
+        λ p. rw (← same) (it.marks.marks.1 (grind_qf only p)))
+  leaves_scope _ _ _ ending near (suc depth) l h it =
+      let from_end : it.index + depth + 1 ≡ length front =
+        omega only (it.from_end, length-append front [ last ]) in
+      asks_less _ _ (λ p. grind_qf only (p, ending)) (λ p. grind_qf only (p, near))
+        (record {
+          index = it.index;
+          from_end = from_end;
+          marks = in_front it.index _ _ (omega only from_end) it.marks;
+        })
+
+mod _ (own : Shape) (targets : List Target) (nest : Nest) where
+  pub loose_block : (later : List Target)
+      → own.is_pinned ≡ false
+      → Rises targets later
+      → Implies (in_scope true own (noted targets nest)) (in_block own (noted later nest))
+  loose_block _ _ _ zero _ _ it = it
+  loose_block _ loose rises (suc _) _ _ it = rw loose (still_noted rises it)
+
+  pub pinned_block : (later : List Target)
+      → own.is_pinned ≡ true
+      → Rises targets later
+      → AreNeeded later nest.ending
+      → Implies (in_scope true own (noted targets nest)) (in_block own (noted later nest))
+  pinned_block _ _ _ _ zero _ _ it = it
+  pinned_block later pinned rises needed (suc depth) l h it =
+      let now = still_noted rises it in
+      rw pinned (
+        by_test (ltb depth nest.ending)
+          (λ ends.
+            let need = needed depth (grind_qf only ends) in
+            let same : need.marks.target ≡ now.marks.target =
+              grind_qf only (need.marks.found, now.marks.found, need.from_end, now.from_end) in
+            record {
+              index = now.index;
+              from_end = now.from_end;
+              marks = record {
+                target = now.marks.target;
+                found = now.marks.found;
+                marks = (λ _. rw (← same) (need.marks.marks.0 refl), now.marks.marks.1);
+              };
+            })
+          λ beyond. asks_less false _ (λ _. grind_qf only beyond) (λ p. p) now)
+
+  pub whole_loop : (later : List Target)
+      → Rises targets later
+      → Implies (in_scope false own (noted targets nest)) (in_loop (noted later nest))
+  whole_loop _ _ zero _ _ _ = tt
+  whole_loop _ rises (suc _) _ _ it = still_noted rises it
+
+pub in_new_storage : (targets : List Target) (nest : Nest)
+    → Implies
+        (noted targets (record { ending = 0; near = 0 }))
+        λ depth _ _. noted targets nest depth false false
+in_new_storage _ _ _ _ _ = asks_less false false (λ _. grind_qf) λ _. grind_qf
+
+-- ## Shapes
+
+pub grows_twice : {a b c : Measurer} → Grows a b → Grows b c → Grows a c
+grows_twice first second = record {
+  targets = rises_twice first.targets second.targets;
+  locals = second.locals ∙ first.locals;
+}
+
+set_next : (front back : List Shape) (old new : Shape)
+    → set ((front ++ [ old ]) ++ back) (length front) new ≡ front ++ (new ∷ back)
+set_next [] _ _ _ = refl
+set_next (first ∷ rest) back old new = ap (first ∷◌) (set_next rest back old new)
+
+-- A plain shape is added, then those inside it, and it is replaced by one with their count.
+pub encloses :
+    (old : List Shape) (plain shape : Shape) (number : ℕ) {opened inside new : List Shape}
+    (more : List Shape)
+    → opened ≡ old ++ [ plain ]
+    → number ≡ length old
+    → inside ≡ opened ++ more
+    → new ≡ set inside number shape
+    → shape.inside ≡ length inside - number - 1
+    → (new ≡ old ++ (shape ∷ more)) × (shape.inside ≡ length more)
+encloses old plain shape _ {opened} more pushed is_next adds closes count =
+    (rw (closes, adds, pushed, is_next) (set_next old more plain shape),
+      omega only (count, ap length pushed, is_next, ap length adds, length-append old [ plain ],
+        length-append opened more))
+
+abbrev split_of : {P : Shape → List Shape → Type 0} {more : List Shape}
+    → Encloses P more
+    → (later : List Shape) → Split (more ++ later)
+split_of it later = record {
+  own = it.own;
+  inside = it.inside;
+  after = later;
+  parts = ap (◌++ later) it.parts;
+  count = it.count;
+}
+
+mod _ {a b : Measurer} (nest : Nest) where
+  pub compound_steps :
+      (inner : Nest) (is_last is_copied : Bool) (before after : Option Candidate) (it : Statement)
+      → has_shape it ≡ true
+      → inner.ending ≡ cond (is_last && not is_copied) nest.ending 0
+      → inner.near ≡ nest.near
+      → (is_copied ≡ true → (is_some before ≡ true) × IsBranch it)
+      → AddsCompound a b inner is_copied it
+      → Steps a b nest is_last before after it
+  compound_steps inner is_last is_copied _ _ it has ending near copies adds = record {
+    grows = adds.grows;
+    more = adds.more;
+    shapes = adds.shapes;
+    holds = λ targets rises rest ends later ahead.
+        let own = adds.holds.own in
+        let (flag, inside) = adds.holds.holds in
+        let tail : is_last ≡ true → is_skip rest ≡ true = λ p. ap is_skip (ends p) in
+        record {
+          obeys =
+              of_compound (noted targets nest) it rest (split_of adds.holds later) has
+                (inside_more it (noted b.targets inner)
+                    (last_if (is_tail own rest) (noted targets nest)) own adds.holds.inside
+                    (λ depth l h noticed.
+                      asks_less _ _ (λ p. grind_qf only (p, ending, flag, tail))
+                        (λ p. grind_qf only (p, near)) (still_noted rises noticed))
+                    inside,
+                  λ p. (ahead.copies p).1, ahead.obeys);
+          copies = λ p.
+              let (found, is_test) = copies (sym flag ∙ rw adds.holds.parts at p) in
+              (found, at_test it rest is_test);
+        };
+  }
+
+  pub leaf_steps : (is_last : Bool) (before after : Option Candidate) (it : Statement)
+      → has_shape it ≡ false
+      → Leaves a b nest it
+      → Passes before after it
+      → Steps a b nest is_last before after it
+  leaf_steps _ _ _ it lacks leaves passes = record {
+    grows = leaves.grows;
+    more = [];
+    shapes = leaves.shapes ∙ sym (append-nil a.shapes);
+    holds = λ targets rises rest _ later ahead. record {
+      obeys =
+          of_leaf (noted targets nest) it rest later lacks
+            (leaf_more it _ _ (noted_later nest rises) leaves.holds, ahead.obeys);
+      copies = λ p.
+          let (found, leads) = ahead.copies p in
+          let (is_assign, earlier) = passes found in
+          (earlier, past_assignment it rest is_assign ∙ leads);
+    };
+  }
+
+  mod _ {c : Measurer} where
+    pub measures_next :
+        {before after : Option Candidate} (it : Statement) (is_last : Bool) {left rest : Body}
+        → left ≡ (it ⨾ rest)
+        → (is_last ≡ true → rest ≡ skip)
+        → Steps a b nest is_last before after it
+        → AddsRest b c nest after rest
+        → AddsRest a c nest before left
+    measures_next {before} _ _ {rest} taken ends step later = record {
+      grows = grows_twice step.grows later.grows;
+      more = step.more ++ later.more;
+      shapes =
+          later.shapes
+          ∙ ap (◌++ later.more) step.shapes
+          ∙ append_assoc a.shapes step.more later.more;
+      holds =
+          subst (λ body. IsAhead (noted c.targets nest) before body (step.more ++ later.more))
+            (sym taken) (step.holds c.targets later.grows.targets rest ends later.more later.holds);
+    }
+
+    pub measures_arm : (first : Body) {left rest : List Body}
+        → left ≡ first ∷ rest
+        → AddsArm a b nest first
+        → AddsArms b c nest rest
+        → AddsArms a c nest left
+    measures_arm first {rest} taken step later = record {
+      grows = grows_twice step.grows later.grows;
+      more = step.more ++ later.more;
+      shapes =
+          later.shapes
+          ∙ ap (◌++ later.more) step.shapes
+          ∙ append_assoc a.shapes step.more later.more;
+      holds = rw taken (
+          of_arm (noted c.targets nest) first rest (split_of step.holds later.more)
+            (obeys_more first _ _ step.holds.inside (noted_later nest later.grows.targets)
+              step.holds.holds)
+            later.holds);
+    }
+
+mod _ (it : Measurer) (nest : Nest) where
+  pub measures_nothing : (candidate : Option Candidate) {left : Body}
+      → left ≡ skip
+      → AddsRest it it nest candidate left
+  measures_nothing _ ended = record {
+    grows = record { targets = same_marks; locals = refl };
+    more = [];
+    shapes = sym (append-nil it.shapes);
+    holds = record {
+      obeys = rw ended (obeys_nothing (noted it.targets nest) []);
+      copies = λ never. absurd (false≢true never);
+    };
+  }
+
+  pub measures_no_arm : {left : List Body} → left ≡ [] → AddsArms it it nest left
+  measures_no_arm ended = record {
+    grows = record { targets = same_marks; locals = refl };
+    more = [];
+    shapes = sym (append-nil it.shapes);
+    holds = rw ended (no_arm (noted it.targets nest) []);
+  }

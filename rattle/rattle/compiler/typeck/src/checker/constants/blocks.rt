@@ -1,0 +1,120 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `const { .. }`, which is a constant with no name.
+
+ghost { from Rattle.typeck.specs.Forms use Continues };
+ghost { from Rattle.typeck.specs.Ids use Builds, Grows, HasAnyTy, HasExpr, HasFrame };
+
+use super::Purpose;
+use crate::checker::Checker;
+use crate::checker::steps::{Rest, Step};
+use crate::context::Frame;
+use crate::tree::is_in;
+use crate::{Error, Expr, ExprKind};
+use base::Span;
+use types::{Head, Ty};
+
+impl<'src> Checker<'src> {
+    /// Nothing jumps out of it.
+    pub(crate) fn const_block(
+        &mut self,
+        span: Span,
+        block: syntax::Block<'src>,
+        expected: Option<Ty>,
+    ) -> Step
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let outer = self.cx.frame();
+        self.cx.set_frame(Frame {
+            innermost: None,
+            first_variable: self.cx.variables().len(),
+            may_return: false,
+            is_async: false,
+            ..outer
+        });
+        self.block(block, expected, Rest::ConstBlock(span, outer))
+    }
+
+    pub(crate) fn end_const_block(&mut self, span: Span, outer: Frame, value: Expr) -> Expr
+        requires { HasFrame self.old.cx outer × HasExpr self.old.cx value }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if let Some(variable) = self.outer_variable_in(span) {
+            self.report(variable, Error::VariableInConstant);
+        }
+        self.cx.set_frame(outer);
+
+        let whole = self.cx.add(ExprKind::Value(value), self.cx.ty(value), span);
+        self.cx.keep_constant(whole);
+        self.cx.note_const_block(whole);
+        whole
+    }
+
+    pub(crate) fn outer_variable_in(&self, block: Span) -> Option<Span> {
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if let ExprKind::Variable(variable) = self.cx.kind(expr)
+                && variable.index() < self.cx.frame().first_variable
+                && is_in(self.cx.span(expr), block)
+            {
+                return Some(self.cx.span(expr));
+            }
+        }
+        None
+    }
+
+    pub(super) fn is_in_const_block(&self, inner: Span) -> bool {
+        self.cx
+            .const_block_spans()
+            .iter()
+            .any(|block| is_in(inner, *block))
+    }
+
+    /// A `Copy` value is read from a static, unless its type names a closure or it just borrows statics.
+    /// Any other is made again at each use, and its static holds none of it, and only shows that making
+    /// it can't fail.
+    pub(crate) fn settle_const_block(&mut self, whole: Expr)
+        requires { HasExpr self.old.cx whole }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (ty, span) = (self.cx.ty(whole), self.cx.span(whole));
+        let ExprKind::Value(value) = self.cx.kind(whole) else {
+            return;
+        };
+        // A closure has the parameters of the function around it.
+        let own = self.cx.item(self.cx.own_id());
+        let purpose = if own.generics().parameters().is_empty() {
+            Purpose::Value
+        } else {
+            Purpose::Number
+        };
+        if let Some((at, error)) = self.first_uncomputable(purpose, span) {
+            return self.report(at, error);
+        }
+
+        self.promote_pointed(value);
+        self.promote_kept(value);
+        if self.is_covariant(ty)
+            && !self.names_closure(ty)
+            && self.is_copy(ty)
+            && !self.is_plain_borrow(value)
+        {
+            let id = self.cx.add_promoted(self.cx.own_id(), value);
+            let place = self.cx.add(ExprKind::Static(id), ty, span);
+            self.cx.set_kind(whole, ExprKind::Value(place));
+        } else {
+            self.promote_scalar_calls(value);
+
+            // A borrow may later replace `whole` by a static.
+            let again = self.cx.add(ExprKind::Value(value), ty, span);
+            self.cx.note_const_block(again);
+
+            let length = self.cx.leaf(Head::Number(0));
+            let array = self.cx.make(Head::Array, &[], &[ty, length]);
+            let empty = self.cx.add(ExprKind::Repeat(again, length), array, span);
+            self.cx.add_promoted(self.cx.own_id(), empty);
+        }
+    }
+}

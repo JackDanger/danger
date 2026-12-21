@@ -1,0 +1,439 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Following `Runs` along one real run of a call, to find what the back end can't claim.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Rattle.assembler.specs.Encoding use encode, head, opcode_bytes, rex_prefix
+from Rattle.assembler.specs.Lemmas.Running use symbol_is_low
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress
+from Rattle.assembler.specs.Machine use Core
+from Rattle.o3_interface.specs.Boundary use HasStopped, entry_words
+from Rattle.o3_interface.specs.Compiled use IsEmitted, host_of, scene_of
+from Rattle.o3_interface.specs.Emitted use Emitted, Runs, arrives, assumes, executes
+from Rattle.o3_interface.specs.Frame use CpuOf, Frame, GrantsSpills, Scene, frame_at, top
+from Rattle.o3_interface.specs.Lowered use MirState, held_at, may_read, mir_of
+from Rattle.o3_interface.specs.Names use
+    Callee, Names, is_trap, may_overflow, stack_words, to_symbol
+from Rattle.o3_refinement.specs.Lemmas.Running use
+    are_mapped, avoids_spills, free_spills, grants_frame, grants_spills, is_sane, may_write
+from Rattle.o3_refinement.specs.Lemmas.Traps use has_trapped, never_stops
+from Rattle.o3_refinement_tests.specs.Lemmas.Aborting use
+    jumping_code, jumps_directly, names_calling
+from Rattle.o3_refinement_tests.specs.Lemmas.Boundaries use frame_is_free, frame_top, is_at_entry
+from Rattle.o3_refinement_tests.specs.Lemmas.OneStep use may_return, starts_at_entry
+from Rattle.o3_refinement_tests.specs.Lemmas.Refuting use
+    Goes, IsOn, Moves, entry, first, keeps_direction, moving_goes, processor, stays_on, trap, traps
+from Rattle.o3_refinement_tests.specs.Lemmas.Running use first_instruction
+from Rattle.o3_refinement_tests.specs.Lemmas.Written.WrongCode use is_site
+from Rattle.o3_refinement_tests.specs.Subtract use aborting, subtract
+from Rattle.o3_refinement_tests.specs.Witness use Call
+from Rattle.object.specs.Code use Code
+from Rattle.object.types use
+    symbol-Runtime as Runtime, symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.wide_run.specs.Run use Bytes, Floats, Fun, Junk
+from Rattle.x64_refinement.specs.Instructions use Jump, Relative, Ret
+from Rattle.x64_refinement.specs.Lemmas.Activation use StartsCall
+from Rattle.x86_processor.specs.Instruction use
+    Host, MayRun, Registers, Retries, Step, after_fault, at_first, grants_write, retires
+from RattleFunction.Agreement use has_byte, is_outside_mir
+from RattleFunction.Operations use number
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use IsValid, plain_rights
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use Function, u64
+from RattleLanguage.Value use Value
+from X86.Std.BitVec use toNat_lt
+from native.Bool use ltb
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Any code
+
+mod _ (host : Host) (image : Image) (rights : Rights) (cpu : Cpu Registers) where
+  abbrev WritesOnly : Cpu Registers → Type 0
+  WritesOnly after =
+      (address : ℕ)
+      → (after.bytes address ≡ cpu.bytes address)
+        ⊎ ((grants_write rights address ≡ true) × after.bytes address < 256)
+
+  retried : {last : Cpu Registers} → Retries host image rights cpu last → WritesOnly last
+  retried at_first _ = inl refl
+  retried (after_fault _ _ retries _ _) address =
+      by_test (grants_write rights address) (λ may. inr (may, rw may (toNat_lt _)))
+        λ may_not. rw may_not (rw may_not at (retried retries address))
+
+  writes_only : {after : Cpu Registers} → Step host image rights cpu after → WritesOnly after
+  writes_only (retires _ _ _ retries _ _) address =
+      by_test (grants_write rights address) (λ may. inr (may, rw may (toNat_lt _)))
+        λ may_not. rw may_not (rw may_not at (retried retries address))
+
+mod _ {f : Function} {arguments : List Value} {code : Code} (it : Call f arguments code) where
+  abbrev rights : Rights
+  rights = plain_rights (processor it) it.x86.setting it.start
+
+  abbrev abort : ℕ
+  abort = it.linked.address (Symbols.Runtime Runtime.Overflow)
+
+  abbrev pub CanGoOn : Cpu Registers → Type 0
+  CanGoOn cpu =
+      IsValid (processor it) it.x86.setting (record it.start { cpu = cpu })
+      × (cpu.registers.flags.df ≡ false)
+
+  goes_on : (cpu after : Cpu Registers)
+      → CanGoOn cpu
+      → MayRun it.x86.machine it.x86.setting.image rights cpu
+      → Step it.x86.machine it.x86.setting.image rights cpu after
+      → CanGoOn after
+  goes_on cpu after ((well_formed, reachable, holds), _) may_run went =
+      let changes = writes_only _ _ _ cpu went in
+      let kept : (address : ℕ)
+          → is_outside_mir it.x86.setting address ≡ true
+          → any (has_byte address) it.start.memory ≡ false
+          → after.bytes address ≡ cpu.bytes address =
+        λ address outside free. elim (changes address) [
+          | inl same ↦ same
+          | inr (may, _) ↦
+              absurd (grind_qf only (may, free, well_formed.image_is_apart address outside))
+        ] in
+      ((record {
+        has_bytes = λ address. elim (changes address) [
+          | inl same ↦ omega only (same, well_formed.has_bytes address)
+          | inr (_, small) ↦ small
+        ];
+        has_image = λ address n found.
+            kept address (grind_qf only found) (it.is_off_image address (grind_qf only found))
+            ∙ well_formed.has_image address n found;
+        is_mapped = well_formed.is_mapped;
+        image_is_apart = well_formed.image_is_apart;
+        cache_is_apart = well_formed.cache_is_apart;
+        has_statics = well_formed.has_statics;
+        are_disjoint = well_formed.are_disjoint;
+        owns_stack = well_formed.owns_stack;
+      },
+          reachable,
+          λ address inside.
+            kept address (grind_qf only inside)
+              (grind_qf only (well_formed.cache_is_apart address inside))
+            ∙ holds address inside),
+        keeps_direction _ _ _ cpu after may_run went)
+
+  -- However far the processor runs from the start, it comes only to such addresses.
+  pub record ComesOnlyTo (IsPlace : (address : ℕ) → Type 0) : Type 1 where
+    pub Stays : Cpu Registers → Type 0
+    pub at_start : Stays it.start.cpu
+    pub is_kept : (cpu after : Cpu Registers)
+        → Stays cpu
+        → MayRun it.x86.machine it.x86.setting.image rights cpu
+        → Step it.x86.machine it.x86.setting.image rights cpu after
+        → Stays after
+    pub is_there :
+        (cpu : Cpu Registers) → Stays cpu → IsPlace ((processor it).program_counter cpu.registers)
+
+  -- Any code may overflow its stack as it starts. This code doesn't go to the abort routine.
+  abbrev pub NeverAborts : Type 1
+  NeverAborts = ComesOnlyTo λ address. ¬ (address ≡ abort)
+
+  -- ## Code whose instructions are known
+
+  mod _ (Spot : ℕ → Core → Type 0) (starts : Spot (entry it) (first it)) where
+    pub comes_only_to_spots : (IsPlace : (address : ℕ) → Type 0)
+        → ((at : ℕ) (s : Core) → Spot at s → (at ≡ trap it) ⊎ Goes it Spot at s)
+        → ((at : ℕ) (s : Core) → Spot at s → IsPlace at)
+        → ComesOnlyTo IsPlace
+    comes_only_to_spots IsPlace goes is_place = record {
+      Stays = IsOn it Spot;
+      at_start = record {
+        at = entry it;
+        s = first it;
+        shows = record {
+          is_at = starts_at_entry it;
+          register = refl;
+          xmm = refl;
+          wide = refl;
+          flags = it.x86.follows.has_unknown_flags it.start.cpu.registers;
+        };
+        spot = starts;
+        has_bytes = (refl, refl);
+      };
+      is_kept = λ cpu after on may_run step. elim (goes on.at on.s on.spot) [
+        | inl is_trap ↦ absurd (traps it _ cpu (on.shows.is_at ∙ is_trap) may_run)
+        | inr move ↦
+            stays_on it _ _ cpu after on move
+              (record {
+                each = λ address high low. grind_qf only ((may_return it).each address high low);
+                is_low = (may_return it).is_low;
+              })
+              step
+      ];
+      is_there = λ _ on. subst⁻¹ IsPlace on.shows.is_at (is_place on.at on.s on.spot);
+    }
+
+    pub moving_never_aborts :
+        ((at : ℕ) (s : Core) → Spot at s → (at ≡ trap it) ⊎ Moves it Spot at s) → NeverAborts
+    moving_never_aborts moves =
+        comes_only_to_spots _
+          (λ at s spot. elim (moves at s spot) [
+            | inl is_trap ↦ inl is_trap
+            | inr move ↦ inr (moving_goes it move)
+          ])
+          λ at s spot same. elim (moves at s spot) [
+            | inl is_trap ↦ omega only (same, is_trap)
+            | inr move ↦ grind_qf only (same, move.is_inside, it.abort_is_later)
+          ]
+
+-- ## What the back end claims
+
+mod _ {code : Code} (it : Call subtract [ number u64 5, number u64 3 ] code) (names : Names)
+    (floats : Floats) (constants : (entry : ℕ) → ℕ) (f : Fun) where
+  abbrev pub scene : Scene
+  scene = scene_of (host_of it.x86) names floats (entry it) (constants (entry it)) f
+
+  abbrev pub now : MirState
+  now = mir_of scene it.start
+
+  abbrev pub frame : (base : ℕ) → Frame scene
+  frame = frame_at scene it.start.cpu
+
+  mod _ {IsPlace : (address : ℕ) → Type 0} (only : ComesOnlyTo it IsPlace) where
+    abbrev pub IsReached : Cpu Registers → Type 0
+    IsReached cpu = CanGoOn it cpu × only.Stays cpu
+
+    -- Whatever the code is, the processor runs it.
+    pub follow : {Goal : ℕ → Cpu Registers → Type 0} {count : ℕ} {cpu : Cpu Registers}
+        → Runs scene (may_read scene now) (may_write (frame 0) now) Goal count cpu
+        → IsReached cpu
+        → (total : ℕ) × (last : Cpu Registers) × IsReached last × Goal total last
+    follow {count} {cpu} (arrives goal) reached = (count, cpu, reached, goal)
+    follow (assumes next) reached =
+        let well_formed = reached.0.0.0 in
+        follow (next (is_sane well_formed) (are_mapped (frame 0) now well_formed)) reached
+    follow {cpu} (executes may_run next) (can, stays) =
+        let (after, went) =
+          it.can_step (record it.start { cpu = cpu }) can.0 it.is_off_image can.1 may_run in
+        follow (next after went)
+          (goes_on it cpu after can may_run went, only.is_kept cpu after stays may_run went)
+
+    -- The prologue is over.
+    pub record Opened : Type 1 where
+      pub base : ℕ
+      pub emitted : Emitted (frame base) f
+      pub grants : GrantsSpills (frame base) (may_read scene now) (may_write (frame 0) now)
+      pub cpu : Cpu Registers
+      pub is_reached : IsReached cpu
+      pub rank : ℕ
+      pub junk : Junk
+      pub holds : emitted.Holds rank (f.enter base (entry_words (frame base)) junk) cpu.bytes cpu
+
+    pub opens :
+        stack_words names.parameters ≡ 0
+        → ¬ (IsPlace (abort it))
+        → IsEmitted names floats constants f code
+        → Opened
+    opens in_registers never_aborts emits =
+        let (base, emitted) = emits it.linked it.x86 (entry it) it.is_loaded it.start.cpu in
+        let same_top : top (frame 0) ≡ frame_top scene subtract it.site it.start it.starts =
+          subst⁻¹
+            (λ site.
+              (starts : StartsCall (host_of it.x86) site it.start)
+              → top (frame 0) ≡ frame_top scene subtract site it.start starts)
+            (is_site it) (λ _. rw in_registers) it.starts in
+        let at_entry =
+          is_at_entry scene subtract it.site it.start it.starts it.is_direct.2
+            (ap (λ id. it.linked.address (Symbols.Function id)) (sym it.is_direct.0)) same_top in
+        let is_free =
+          λ (address : ℕ)
+              (inside : in_range it.x86.setting.stack address && ltb address (top (frame base))
+                ≡ true).
+            frame_is_free scene subtract it.site it.start it.starts it.is_valid.0 address
+              (grind_qf only (inside, same_top)) (grind_qf only inside) in
+        let (_, opened, reached, outcome) =
+          follow
+            (emitted.opens _ _
+              (record {
+                is_at = at_entry.is_at;
+                is_called = at_entry.is_called;
+                is_on_stack = at_entry.is_on_stack;
+              })
+              (grants_frame (frame base) now is_free))
+            ((it.is_valid, it.copies_forward), only.at_start) in
+        elim outcome [
+          | inl overflows ↦
+              absurd (never_aborts (subst IsPlace overflows.is_at (only.is_there opened reached.1)))
+          | inr (_, rank, junk, holds) ↦ record {
+            base = base;
+            emitted = emitted;
+            grants = grants_spills (frame base) now (free_spills (frame base) now is_free);
+            cpu = opened;
+            is_reached = reached;
+            rank = rank;
+            junk = junk;
+            holds = holds;
+          }
+        ]
+
+-- ## A jump to the wrong callee
+
+-- The code at `other` returns at once, and `callee` is at none of the places on the way.
+pub record IsMisdirected {f : Function} {arguments : List Value} {code : Code}
+    (it : Call f arguments code) (callee other : Symbol) : Type 0 where
+  pub returns : HasText it.linked.text (it.linked.address other) [ 0xc3 ]
+  pub is_not_own : ¬ (it.linked.address callee ≡ it.linked.address (Symbols.Function it.input.id))
+  pub is_not_other : ¬ (it.linked.address callee ≡ it.linked.address other)
+  pub is_not_trap :
+      ¬ (it.linked.address callee ≡ it.linked.address (Symbols.Runtime Runtime.Overflow) + 2)
+
+mod _ (callee other : Symbol)
+    (it : Call subtract [ number u64 5, number u64 3 ] (jumping_code other))
+    (misdirected : IsMisdirected it callee other) where
+  abbrev IsPlace : ℕ → Type 0
+  IsPlace at = (at ≡ entry it) ⊎ (at ≡ it.linked.address other) ⊎ (at ≡ trap it)
+
+  abbrev Spot : ℕ → Core → Type 0
+  Spot at s = (((at ≡ entry it) ⊎ (at ≡ it.linked.address other)) × (s ≡ first it)) ⊎ (at ≡ trap it)
+
+  goes : (at : ℕ) (s : Core) → Spot at s → (at ≡ trap it) ⊎ Goes it Spot at s
+  unfolding encode head rex_prefix opcode_bytes
+  goes _ _ (inr is_trap) = inl is_trap
+  goes _ _ (inl (inl same_place, same_core)) =
+      let (offset, is, lands) =
+        jumps_directly it.linked (entry it) other it.is_loaded it.has_no_stubs in
+      inr (
+        rw (same_place, same_core)
+          (record {
+            instruction = Relative Jump offset;
+            next = entry it + 5;
+            is = is;
+            can = subst⁻¹ IsUserAddress lands (symbol_is_low it.linked other);
+            allows = λ _ _ _. tt;
+            keeps = λ _. refl;
+            goes = λ _. inl (inr lands, refl);
+          }))
+  goes _ _ (inl (inr same_place, same_core)) = inr (
+      rw (same_place, same_core)
+        (record {
+          instruction = Ret;
+          next = _;
+          is = (first_instruction it.linked _ Ret [] tt misdirected.returns).0;
+          can = it.starts.is_call.passes.can_return;
+          allows = λ _ _ may. may;
+          keeps = λ _. refl;
+          goes = λ _. inr it.returns_to_trap;
+        }))
+
+  jumps_and_returns : ComesOnlyTo it IsPlace
+  jumps_and_returns = comes_only_to_spots it Spot (inl (inl refl, refl)) IsPlace goes λ _ _. elim [
+    | inl (inl is_entry, _) ↦ inl is_entry
+    | inl (inr is_other, _) ↦ inr (inl is_other)
+    | inr is_trap ↦ inr (inr is_trap)
+  ]
+
+  never_aborts : ¬ (IsPlace (abort it))
+  never_aborts (inl is_entry) = omega only (is_entry, it.abort_is_later)
+  never_aborts (inr (inr is_trap)) = omega only is_trap
+  never_aborts (inr (inl is_other)) =
+      cc only (rw (← is_other) at (misdirected.returns.byte 0 omega), it.abort_traps.byte 0 omega)
+
+  misses_callee : ¬ (IsPlace (it.linked.address callee))
+  misses_callee (inl is_entry) = misdirected.is_not_own is_entry
+  misses_callee (inr (inl is_other)) = misdirected.is_not_other is_other
+  misses_callee (inr (inr is_trap)) = misdirected.is_not_trap is_trap
+
+  pub misses_the_call : (floats : Floats) (constants : ℕ → ℕ)
+      → IsEmitted (names_calling callee []) floats constants aborting (jumping_code other)
+      → ⊥
+  misses_the_call floats constants emits =
+      let names = names_calling callee [] in
+      let start = now it names floats constants aborting in
+      let opened =
+        opens it names floats constants aborting jumps_and_returns refl never_aborts emits in
+      let own = frame it names floats constants aborting opened.base in
+      let (_, last, reached, stopped_or_called) =
+        follow it names floats constants aborting jumps_and_returns
+          (opened.emitted.performs opened.rank (held_at own start) _ opened.cpu.bytes opened.cpu
+            (avoids_spills own start) opened.holds _ _ opened.grants tt)
+          opened.is_reached in
+      let is_place = jumps_and_returns.is_there last reached.1 in
+      elim stopped_or_called [
+        | inl stopped ↦ elim stopped.is_at [
+          | inl (_, overflows) ↦ never_aborts (subst IsPlace overflows.is_at is_place)
+          | inr (_, is_at) ↦ misses_callee (subst IsPlace is_at is_place)
+        ]
+        | inr (at_call, _, _) ↦ misses_callee (subst IsPlace at_call.1.is_at is_place)
+      ]
+
+-- ## The wrong end
+
+mod _
+    (it : Call subtract
+      [ number u64 5, number u64 3 ]
+      (jumping_code (Symbols.Runtime Runtime.Panic))) where
+  abbrev IsOnTheWay : ℕ → Type 0
+  IsOnTheWay at = (at ≡ entry it) ⊎ (at ≡ trap it)
+
+  abbrev Stop : ℕ → Core → Type 0
+  Stop at s = ((at ≡ entry it) × (s ≡ first it)) ⊎ (at ≡ trap it)
+
+  goes_to_panic : (at : ℕ) (s : Core) → Stop at s → (at ≡ trap it) ⊎ Goes it Stop at s
+  goes_to_panic _ _ (inr is_trap) = inl is_trap
+  goes_to_panic _ _ (inl (same_place, same_core)) =
+      let panic = Symbols.Runtime Runtime.Panic in
+      let (offset, is, lands) =
+        jumps_directly it.linked (entry it) panic it.is_loaded it.has_no_stubs in
+      inr (
+        rw (same_place, same_core)
+          (record {
+            instruction = Relative Jump offset;
+            next = entry it + 5;
+            is = is;
+            can = subst⁻¹ IsUserAddress lands (symbol_is_low it.linked panic);
+            allows = λ _ _ _. tt;
+            keeps = λ _. refl;
+            goes = λ _. inr (lands ∙ it.panic_is_second);
+          }))
+
+  only_panics : ComesOnlyTo it IsOnTheWay
+  only_panics =
+      comes_only_to_spots it Stop (inl (refl, refl)) IsOnTheWay goes_to_panic
+        λ _ _. elim [ inl (is_entry, _) ↦ inl is_entry | inr is_trap ↦ inr is_trap ]
+
+  never_overflows : ¬ (IsOnTheWay (abort it))
+  never_overflows (inl is_entry) = omega only (is_entry, it.abort_is_later)
+  never_overflows (inr is_trap) = omega only is_trap
+
+  pub panic_is_no_overflow : (floats : Floats) (constants : ℕ → ℕ)
+      → IsEmitted
+          (names_calling (Symbols.Runtime Runtime.Overflow) [])
+          floats constants aborting
+          (jumping_code (Symbols.Runtime Runtime.Panic))
+      → ⊥
+  panic_is_no_overflow floats constants emits =
+      let names = names_calling (Symbols.Runtime Runtime.Overflow) [] in
+      let start = now it names floats constants aborting in
+      let opened =
+        opens it names floats constants aborting only_panics refl never_overflows emits in
+      let own = frame it names floats constants aborting opened.base in
+      let (_, last, reached, stopped_or_called) =
+        follow it names floats constants aborting only_panics
+          (opened.emitted.performs opened.rank (held_at own start) _ opened.cpu.bytes opened.cpu
+            (avoids_spills own start) opened.holds _ _ opened.grants tt)
+          opened.is_reached in
+      let is_place = only_panics.is_there last reached.1 in
+      elim stopped_or_called [
+        | inl stopped ↦
+            never_overflows (subst IsOnTheWay (has_trapped stopped Runtime.Overflow refl) is_place)
+        | inr (at_call, _, _) ↦ never_overflows (subst IsOnTheWay at_call.1.is_at is_place)
+      ]
+
+-- MIR doesn't run out of stack at a call of a routine.
+pub routine_has_room :
+    {setting : Scene} (own : Frame setting) (callee : Callee) (words : List ℕ) (bytes : Bytes)
+    (cpu : CpuOf setting)
+    → callee.action ≡ to_symbol (Symbols.Runtime Runtime.Copy)
+    → ¬ HasStopped own callee words bytes cpu
+routine_has_room _ _ _ _ _ is_copy stopped =
+    never_stops stopped (ap may_overflow is_copy) (ap is_trap is_copy)

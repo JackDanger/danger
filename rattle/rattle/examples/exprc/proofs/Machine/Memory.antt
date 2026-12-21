@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where the code and the stack are in memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.exprc.crate.proofs.Lists use length-as_bytes
+from Rattle.exprc.specs.Assembler use Encodes, Instr
+from Rattle.exprc.specs.Machine use Code, HasFile, HasStack, Setting, U64, layout, pointer, unsigned
+from Rattle.exprc.specs.Numbers use bits
+from Rattle.exprc.specs.Process use as_bytes
+from Rattle.exprc.types use elf-BASE, elf-STACK_TOP
+from RattleIntegers.Integer use negsuc, pos, ℤ, ◌+ℤ◌
+from RattleLemmas.Memory use Permission, store_bytes
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes, load_bytes-store_bytes_apart, store_bytes_outside
+from RattleX86Thread.Instructions use IsCode
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Init use List, [], inl, inr, refl, some, ◌#◌, ◌++◌, ◌∷◌, ◌≡◌
+use X86.Std.BitVec
+from X86.Std.List use get?
+from X86User.Proofs.Basics use ofNat_add
+from native.List use length, length-append
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- ---- Lists
+
+pub found_inside :
+    (code : Code) (index byte : ℕ) → get? code index ≡ some byte → index < length code
+found_inside [] _ _ found = absurd cc
+found_inside (_ ∷ _) zero _ _ = omega
+found_inside (_ ∷ rest) (suc index) byte found = omega only (found_inside rest index byte found)
+
+get?_after : (before code : Code) (index : ℕ)
+    → get? (before ++ code) (length before + index) ≡ get? code index
+get?_after [] code index = ap (get? code) omega
+get?_after (first ∷ before) code index =
+    let same : suc (length before) + index ≡ suc (length before + index) = omega in
+    rw same (get?_after before code index)
+
+get?-as_bytes : (code rest : Code) (index : ℕ) (byte : Byte)
+    → get? (as_bytes code) index ≡ some byte
+    → (number : ℕ) × (get? (code ++ rest) index ≡ some number) × (Bits.toNat byte ≡ number % 256)
+get?-as_bytes [] _ _ _ found = absurd cc
+get?-as_bytes (first ∷ _) _ zero byte found =
+    let same : byte ≡ Bits.ofNat 8 first = cc in (first, refl, rw (same, BitVec.toNat_ofNat))
+get?-as_bytes (_ ∷ code) rest (suc index) byte found = get?-as_bytes code rest index byte found
+
+-- ---- Code
+
+abbrev pub EndsWith : Setting → Code → Type 0
+EndsWith x code = (before : Code) × (x.file ≡ before ++ code)
+
+pub later : (x : Setting) (first rest : Code) → EndsWith x (first ++ rest) → EndsWith x rest
+later x first rest (before, is) = (before ++ first, is ∙ sym (append_assoc before first rest))
+
+unfoldable pub address : Setting → Code → U64
+address x code = Bits.ofNat 64 (elf-BASE + length x.file - length code)
+
+mod _ (x : Setting) (code : Code) (ends : EndsWith x code) where
+  file_size : length x.file ≡ length ends.0 + length code
+  file_size = ap length ends.1 ∙ length-append ends.0 code
+
+  pub address_after : address x code ≡ Bits.ofNat 64 (elf-BASE + length ends.0)
+  unfolding address
+  address_after = ap (Bits.ofNat 64) (omega only file_size)
+
+  toNat-address : unsigned (address x code) ≡ elf-BASE + length ends.0
+  toNat-address = rw (address_after, BitVec.toNat_ofNat) (omega only (x.fits, file_size))
+
+  pub address_is_low : unsigned (address x code) < 2 ^ 47
+  address_is_low = omega only (x.fits, file_size, toNat-address)
+
+pub address-jump : (x : Setting) (target rest : Code) (offset : ℤ)
+    → EndsWith x target
+    → EndsWith x rest
+    → pos (length target) +ℤ offset ≡ pos (length rest)
+    → BitVec.add (address x rest) (bits offset) ≡ address x target
+unfolding address BitVec.add BitVec.ofNat BitVec.toNat
+address-jump x target rest (pos n) there here lands =
+    let sum : length target + n ≡ length rest = cc in
+    BitVec.ext _ _ (omega only (x.fits, sum, file_size x target there, file_size x rest here))
+address-jump x target rest (negsuc n) there here lands =
+    let sum : length target ≡ length rest + suc n = grind_qf only lands in
+    BitVec.ext _ _ (omega only (x.fits, sum, file_size x target there, file_size x rest here))
+
+is_executable : (x : Setting) (index : ℕ)
+    → index < length x.file
+    → x.setup.permissions (elf-BASE + index) ≡ Permission.executable
+unfolding layout
+is_executable x _ inside = rw x.laid_out (grind_qf only inside)
+
+pub is_code : (x : Setting) (memory : ℕ → ℕ) {instruction : Instr} (bytes rest : Code)
+    → HasFile memory x.file
+    → EndsWith x (bytes ++ rest)
+    → Encodes bytes instruction
+    → IsCode x.setup memory
+        (unsigned (address x (bytes ++ rest)))
+        instruction
+        (unsigned (address x rest))
+is_code x _ bytes rest has_file here encodes =
+    let first = toNat-address x (bytes ++ rest) here in
+    let next = later x bytes rest here in
+    record {
+      code = as_bytes bytes;
+      decodes = encodes.decodes;
+      ends = omega only (first, toNat-address x rest next, file_size x rest next,
+          file_size x _ here, length-append bytes rest, length-as_bytes bytes);
+      in_memory = λ index byte found.
+          let (number, in_code, value) = get?-as_bytes bytes rest index byte found in
+          let offset = length here.0 + index in
+          let in_file : get? x.file offset ≡ some number =
+            ap (λ file. get? file offset) here.1 ∙ get?_after here.0 _ index ∙ in_code in
+          let place : unsigned (address x (bytes ++ rest)) + index ≡ elf-BASE + offset =
+            omega only first in
+          rw (place, is_executable x offset (found_inside x.file offset number in_file))
+            (refl, value ∙ sym (has_file offset number in_file));
+    }
+
+-- ---- The stack
+
+pub toNat-pointer : (stack : List U64) → unsigned (pointer stack) ≡ elf-STACK_TOP - 8 * length stack
+unfolding pointer
+toNat-pointer stack = rw BitVec.toNat_ofNat omega
+
+HasStack-store_below : (memory : ℕ → ℕ) (place value : ℕ) (stack : List U64)
+    → place + 8 ≤ unsigned (pointer stack)
+    → HasStack memory stack
+    → HasStack (store_bytes memory 8 place value) stack
+HasStack-store_below _ _ _ [] _ _ = tt
+HasStack-store_below memory place value (top ∷ rest) below (has_top, has_rest) =
+    (load_bytes-store_bytes_apart memory 8 place value 8 _ (inr below) ∙ has_top,
+      HasStack-store_below memory place value rest
+        (omega only (below, toNat-pointer (top ∷ rest), toNat-pointer rest)) has_rest)
+
+mod _ (x : Setting) (top : U64) (stack : List U64) (room : length stack < length x.file) where
+  abbrev place : ℕ
+  place = unsigned (pointer (top ∷ stack))
+
+  pub pointer_above : pointer stack ≡ BitVec.add (pointer (top ∷ stack)) (8 # 64)
+  unfolding pointer
+  pointer_above =
+      ap (Bits.ofNat 64) (omega only (x.fits, room))
+      ∙ ofNat_add (elf-STACK_TOP - 8 * suc (length stack)) 8
+
+  pub slot_is_writable : (it : ℕ)
+      → unsigned (pointer (top ∷ stack)) ≤ it
+      → it < unsigned (pointer (top ∷ stack)) + 8
+      → x.setup.permissions it ≡ Permission.writable
+  unfolding layout
+  slot_is_writable it above below =
+      let inside : (elf-BASE + length x.file ≤ it)
+          × (elf-STACK_TOP - 8 * length x.file ≤ it)
+          × (it < elf-STACK_TOP) =
+        omega only (x.fits, room, above, below, toNat-pointer (top ∷ stack)) in
+      rw x.laid_out (grind_qf only inside)
+
+  abbrev pub pushed : (memory : ℕ → ℕ) → ℕ → ℕ
+  pushed memory = store_bytes memory 8 (unsigned (pointer (top ∷ stack))) (unsigned top)
+
+  pub HasFile-pushed : (memory : ℕ → ℕ) → HasFile memory x.file → HasFile (pushed memory) x.file
+  HasFile-pushed memory has_file index byte found =
+      let inside = found_inside x.file index byte found in
+      store_bytes_outside memory 8 place (unsigned top) _
+        (inl (omega only (x.fits, room, inside, toNat-pointer (top ∷ stack))))
+      ∙ has_file index byte found
+
+  pub HasStack-pushed :
+      (memory : ℕ → ℕ) → HasStack memory stack → HasStack (pushed memory) (top ∷ stack)
+  HasStack-pushed memory has_stack =
+      (load_bytes-store_bytes memory 8 place (unsigned top) (omega only (BitVec.toNat_lt top)),
+        HasStack-store_below memory place (unsigned top) stack
+          (omega only (x.fits, room, toNat-pointer (top ∷ stack), toNat-pointer stack)) has_stack)

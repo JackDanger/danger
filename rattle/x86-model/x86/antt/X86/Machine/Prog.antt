@@ -1,0 +1,101 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The free monad over `Req`, with early exits. An instruction that loads from `loc` and returns the
+-- value is `ask (.load loc) fun v => ret v`. The machine answers one request per step, so other
+-- processors can run between any two requests of an instruction.
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], eqNat, false, inl, inr, none, ofDiscrete, some,
+  if◌then◌else◌, ◌!=◌, ◌==◌, ◌∷◌, ◌⊎◌,
+}
+use X86.Machine.Request.{Req, Req-Ans}
+use X86.State.Interrupt.{Exception}
+
+-- What the model leaves out at a stuck state: an encoding, a kind of memory or caching, a system
+-- feature, or running code that changed after it was fetched.
+pub data Unmodelled : Type 0 where
+  instruction memory system staleCode : Unmodelled
+  -- A host misused the structures that control its guest.
+  controlBlock : Unmodelled
+
+instance abbrev pub eqUnmodelled : DecidableEq Unmodelled
+eqUnmodelled = ofDiscrete hlevel
+
+-- Why a processor runs nothing.
+pub data Stop : Type 0 where
+  -- It waits for an interrupt.
+  halted : Stop
+  -- As `halted`, but it may resume at any time. `masked` asks to wake on an interrupt that IF
+  -- holds back (`Processor.wakeDue`).
+  waiting : (masked : Bool) → Stop
+  shutdown : Stop
+  -- After INIT, it waits for a startup signal.
+  waitForSipi : Stop
+
+-- How a computation ends early. The saved registers stay.
+pub data Exit : Type 0 where
+  raise : (e : Exception) → Exit
+  stop : (s : Stop) → Exit
+  -- Go on from the saved registers, as a switch between host and guest does.
+  resume : Exit
+  -- The model makes no claim about what the processor does next.
+  stuck : (reason : Unmodelled) → Exit
+
+-- A computation that interacts with the machine through requests.
+pub data Prog (α : Type 0) : Type 0 where
+  ret : (a : α) → Prog α
+  exit : (x : Exit) → Prog α
+  ask : (q : Req) (k : Req-Ans q → Prog α) → Prog α
+
+unfoldable pub bind : {α β : Type 0} → Prog α → (α → Prog β) → Prog β
+bind (ret a) f = f a
+bind (exit x) _ = exit x
+bind (ask q k) f = ask q λ a. bind (k a) f
+
+abbrev pub pure : {α : Type 0} → α → Prog α
+pure = ret
+
+abbrev pub ◌>>=◌ : {α β : Type 0} → Prog α → (α → Prog β) → Prog β
+◌>>=◌ = bind
+
+abbrev pub ◌>>◌ : {β : Type 0} → Prog Unit → Prog β → Prog β
+◌>>◌ m k = ◌>>=◌ m λ _. k
+
+unfoldable pub request : (q : Req) → Prog (Req-Ans q)
+request q = ask q ret
+
+unfoldable pub anyUpTo : (bound : Nat) → Prog Nat
+anyUpTo bound = if bound == 0 then pure 0 else request (Req.any bound)
+
+unfoldable pub anyBool : Prog Bool
+anyBool = do pure ((← anyUpTo 1) != 0)
+
+unfoldable pub shows : (d : Choice) → Prog Bool
+shows d = request (Req.choice d)
+
+-- `shows d` if it `matters`, and otherwise false without asking.
+abbrev pub showsIf : (d : Choice) (matters : Bool) → Prog Bool
+showsIf d matters = if matters then shows d else pure false
+
+unfoldable pub mapM : {α β : Type 0} (f : α → Prog β) → List α → Prog (List β)
+mapM f [] = pure []
+mapM f (a ∷ rest) = do b ← f a; bs ← mapM f rest; pure (b ∷ bs)
+
+unfoldable pub forM : {α : Type 0} (f : α → Prog Unit) → List α → Prog Unit
+forM f [] = pure tt
+forM f (a ∷ rest) = do f a; forM f rest
+
+-- Return a fault instead of raising it.
+unfoldable pub attempt : {α : Type 0} → Prog α → Prog (Exception ⊎ α)
+attempt (ret a) = ret (inr a)
+attempt (exit (raise e)) = ret (inl e)
+attempt (exit x) = exit x
+attempt (ask q k) = ask q λ a. attempt (k a)
+
+-- `none` if the tree faults or is stuck.
+unfoldable pub toOption : {α : Type 0} → Prog α → Prog (Option α)
+toOption (ret a) = ret (some a)
+toOption (exit (raise _)) = ret none
+toOption (exit (stuck _)) = ret none
+toOption (exit x) = exit x
+toOption (ask q k) = ask q λ a. toOption (k a)

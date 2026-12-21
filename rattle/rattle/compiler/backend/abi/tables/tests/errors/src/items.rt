@@ -1,0 +1,195 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Which error each item gets.
+
+use base::ItemId;
+use layout::Layouts;
+use limits::{MAX_FIELDS, MAX_RECIPE_UNIT, MAX_VARIANTS};
+use mir::{Form, Generics, Impl, IntTy, List, Repr, Term, Ty, TypeDefinition};
+use recipes::Error;
+
+const BYTE: Ty = Ty::Int(IntTy::U8);
+
+fn assert_fails<T: Drop>(found: Result<T, Error>, expected: Error) {
+    let error = found.err().expect("there is no recipe");
+    assert_eq!(format!("{error:?}"), format!("{expected:?}"));
+}
+
+fn parameters<'a>(count: u32) -> Generics<'a> {
+    Generics {
+        parameter_count: count,
+        terms: List::empty(),
+    }
+}
+
+fn plain_repr<'a>() -> Repr<'a> {
+    Repr {
+        orders: List::empty(),
+        discriminants: List::empty(),
+        tag: None,
+        align: 1,
+        valid: None,
+        pack: None,
+        form: Form::Rust,
+    }
+}
+
+fn ordered<'a>(orders: &'a [List<'a, u32>]) -> Repr<'a> {
+    Repr {
+        orders: List::new(orders),
+        ..plain_repr()
+    }
+}
+
+/// The size of the recipe of a type with one parameter.
+fn type_recipe<'a>(variants: &'a [List<'a, Ty>], repr: Repr<'a>) -> Result<usize, Error> {
+    let definition = TypeDefinition {
+        generics: parameters(1),
+        variants: List::new(variants),
+        repr,
+        hides_niche: false,
+    };
+    let recipe = recipes::type_recipe(
+        &definition,
+        &Layouts::with_capacity(0),
+        &mut recipes::Scratch::new(),
+    )?;
+    Ok(recipe.code.bytes().len())
+}
+
+fn impl_recipe<'a>(generics: Generics<'a>, parts: &'a [u32]) -> Result<usize, Error> {
+    let item = Impl {
+        trait_id: ItemId::root("Trait"),
+        generics,
+        parts: List::new(parts),
+        constants: List::empty(),
+        methods: List::empty(),
+    };
+    let recipe = recipes::impl_recipe(&item, &mut recipes::Scratch::new())?;
+    Ok(recipe.code.bytes().len())
+}
+
+#[test]
+fn items_at_the_edges_have_recipes() {
+    let fields = [Ty::Term(0)];
+    assert!(type_recipe(&[List::new(&fields)], plain_repr()).is_ok());
+    assert!(impl_recipe(parameters(MAX_RECIPE_UNIT), &[0]).is_ok());
+}
+
+#[test]
+fn too_many_parameters() {
+    let found = impl_recipe(parameters(MAX_RECIPE_UNIT + 1), &[]);
+    assert_fails(found, Error::TooLarge);
+}
+
+#[test]
+fn too_many_members() {
+    let mut variants = Vec::new();
+    for _ in 0..=MAX_VARIANTS {
+        variants.push(List::empty());
+    }
+    let found = type_recipe(variants.as_slice(), plain_repr());
+    assert_fails(found, Error::TooManyMembers);
+
+    let mut fields = Vec::new();
+    for _ in 0..=MAX_FIELDS {
+        fields.push(BYTE);
+    }
+    let found = type_recipe(&[List::new(fields.as_slice())], plain_repr());
+    assert_fails(found, Error::TooManyMembers);
+}
+
+#[test]
+fn a_plain_type_has_no_layout() {
+    let definition = TypeDefinition {
+        generics: parameters(0),
+        variants: List::empty(),
+        repr: plain_repr(),
+        hides_niche: false,
+    };
+    let found = recipes::type_recipe(
+        &definition,
+        &Layouts::with_capacity(0),
+        &mut recipes::Scratch::new(),
+    );
+    assert_fails(found, Error::NoLayout);
+}
+
+#[test]
+fn a_term_uses_itself() {
+    let terms = [Term::Type(Ty::Term(1))];
+    let generics = Generics {
+        parameter_count: 1,
+        terms: List::new(&terms),
+    };
+    assert_fails(impl_recipe(generics, &[]), Error::TermOutOfScope);
+}
+
+#[test]
+fn an_item_names_a_term_that_it_lacks() {
+    let missing = [Ty::Term(1)];
+
+    let results = [
+        type_recipe(&[List::new(&missing)], plain_repr()),
+        impl_recipe(parameters(1), &[1]),
+    ];
+    for found in results {
+        assert_fails(found, Error::TermOutOfScope);
+    }
+}
+
+#[test]
+fn a_repr_is_not_supported() {
+    let odd = Repr {
+        align: 3,
+        ..plain_repr()
+    };
+    let wide = Repr {
+        tag: Some(IntTy::U128),
+        ..plain_repr()
+    };
+    assert_fails(type_recipe(&[], odd), Error::UnsupportedRepr);
+    assert_fails(type_recipe(&[], wide), Error::UnsupportedRepr);
+}
+
+#[test]
+fn a_range_is_not_on_an_integer() {
+    let fields = [Ty::Bool];
+    let repr = Repr {
+        valid: Some((0, 1)),
+        ..plain_repr()
+    };
+    assert_fails(
+        type_recipe(&[List::new(&fields)], repr),
+        Error::MisplacedRange,
+    );
+}
+
+#[test]
+fn an_order_repeats_a_field() {
+    let (fields, order) = ([BYTE, BYTE], [1, 1]);
+    let orders = [List::new(&order)];
+    let found = type_recipe(&[List::new(&fields)], ordered(&orders));
+    assert_fails(found, Error::BadOrder);
+}
+
+#[test]
+fn two_discriminants_have_one_tag() {
+    let discriminants = [-1, 255];
+    let repr = Repr {
+        discriminants: List::new(&discriminants),
+        tag: Some(IntTy::U16),
+        ..plain_repr()
+    };
+    assert!(type_recipe(&[List::empty(), List::empty()], repr).is_ok());
+
+    let discriminants = [3, 0, 3];
+    let repr = Repr {
+        discriminants: List::new(&discriminants),
+        ..plain_repr()
+    };
+    let variants = [List::empty(), List::empty(), List::empty()];
+    assert_fails(type_recipe(&variants, repr), Error::RepeatedDiscriminant);
+}

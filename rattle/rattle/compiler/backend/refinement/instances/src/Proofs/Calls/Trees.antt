@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Trees that make only some system calls.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use Call, Op, system_call
+from RattleDenotation.Program use no_foreign_code
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleTrees.Node use Node, choose, fault, graft, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, iterate_unfold, root-bind, root-node
+from RattleTrees.Tree use Tree, iterate, node, pure, root, ◌>>=◌
+from std.Bool use Bool, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use subst⁻¹, ◌≡◌
+
+mod _ (may_call : (name : String) → Bool) where
+  abbrev pub may_perform : (Op ⊕ Call).Operation → Bool
+  may_perform (inl (system_call name _)) = may_call name
+  may_perform _ = true
+
+  mod _ {A : Type 0} where
+    abbrev pub NodeKeeps :
+        (Tree (Op ⊕ Call) A → Type 0) → Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A) → Type 0
+    NodeKeeps _ (ret _) = Unit
+    NodeKeeps _ fault = Unit
+    NodeKeeps Then (choose _ next) = (choice : _) → Then (next choice)
+    NodeKeeps Then (op o next) = (may_perform o ≡ true) × ((answer : _) → Then (next answer))
+
+    abbrev pub KeepsTo : (depth : ℕ) → Tree (Op ⊕ Call) A → Type 0
+    KeepsTo zero _ = Unit
+    KeepsTo (suc depth) tree = NodeKeeps (KeepsTo depth) (root tree)
+
+    pub record Keeps (tree : Tree (Op ⊕ Call) A) : Type 0 where
+      pub to : (depth : ℕ) → KeepsTo depth tree
+
+mod _ (may_call : (name : String) → Bool) where
+  mod _ {A : Type 0} where
+    cut : (depth : ℕ) (it : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A))
+        → NodeKeeps may_call (Keeps may_call) it
+        → NodeKeeps may_call (KeepsTo may_call depth) it
+    cut _ (ret _) _ = tt
+    cut _ fault _ = tt
+    cut depth (choose _ _) each = λ choice. (each choice).to depth
+    cut depth (op _ _) each = (each.0, λ answer. (each.1 answer).to depth)
+
+    join : (it : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A))
+        → ((depth : ℕ) → NodeKeeps may_call (KeepsTo may_call depth) it)
+        → NodeKeeps may_call (Keeps may_call) it
+    join (ret _) _ = tt
+    join fault _ = tt
+    join (choose _ _) each = λ choice. record { to = λ depth. each depth choice }
+    join (op _ _) each = ((each 0).0, λ answer. record { to = λ depth. (each depth).1 answer })
+
+    pub at_root : {tree : Tree (Op ⊕ Call) A}
+        → Keeps may_call tree
+        → NodeKeeps may_call (Keeps may_call) (root tree)
+    at_root {tree} keeps = join (root tree) λ depth. keeps.to (suc depth)
+
+    pub by_node : (it : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A))
+        → NodeKeeps may_call (Keeps may_call) it
+        → Keeps may_call (node it)
+    by_node it each = record {
+      to = elim [
+        | zero ↦ tt
+        | suc depth ↦
+            subst⁻¹ (NodeKeeps may_call (KeepsTo may_call depth)) (root-node it) (cut depth it each)
+      ];
+    }
+
+    pub by_pure : (a : A) → Keeps may_call (pure a)
+    by_pure a = by_node (ret a) tt
+
+  mod _ {A B : Type 0} (next : A → Tree (Op ⊕ Call) B) where
+    grafted : (Old : Tree (Op ⊕ Call) A → Type 0) (New : Tree (Op ⊕ Call) B → Type 0)
+        → ((a : A) → NodeKeeps may_call New (root (next a)))
+        → ((tree : Tree (Op ⊕ Call) A) → Old tree → New (tree >>= next))
+        → (it : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A)) → NodeKeeps may_call Old it
+        → NodeKeeps may_call New (graft (λ a. root (next a)) (λ tree. tree >>= next) it)
+    grafted _ _ after _ (ret a) _ = after a
+    grafted _ _ _ _ fault _ = tt
+    grafted _ _ _ below (choose _ _) each = λ choice. below _ (each choice)
+    grafted _ _ _ below (op _ _) each = (each.0, λ answer. below _ (each.1 answer))
+
+    abbrev KeepsUpTo : (depth : ℕ) → Type 0
+    KeepsUpTo zero = Unit
+    KeepsUpTo (suc depth) = ((a : A) → KeepsTo may_call (suc depth) (next a)) × KeepsUpTo depth
+
+    bind_to : (depth : ℕ)
+        → KeepsUpTo depth
+        → (tree : Tree (Op ⊕ Call) A) → KeepsTo may_call depth tree
+        → KeepsTo may_call depth (tree >>= next)
+    bind_to zero _ _ _ = tt
+    bind_to (suc depth) after tree first =
+        subst⁻¹ (NodeKeeps may_call (KeepsTo may_call depth)) (root-bind tree next) (
+          grafted (KeepsTo may_call depth) (KeepsTo may_call depth) after.0 (bind_to depth after.1)
+            (root tree) first)
+
+    up_to : ((a : A) → Keeps may_call (next a)) → (depth : ℕ) → KeepsUpTo depth
+    up_to _ zero = tt
+    up_to each (suc depth) = (λ a. (each a).to (suc depth), up_to each depth)
+
+  pub by_bind : {A B : Type 0} {tree : Tree (Op ⊕ Call) A} (next : A → Tree (Op ⊕ Call) B)
+      → Keeps may_call tree
+      → ((a : A) → Keeps may_call (next a))
+      → Keeps may_call (tree >>= next)
+  by_bind {tree = tree} next first each = record {
+    to = λ depth. bind_to next depth (up_to next each depth) tree (first.to depth);
+  }
+
+  mod _ {A B : Type 0} (body : A → Tree (Op ⊕ Call) (A ⊎ B))
+      (each : (a : A) → Keeps may_call (body a)) where
+    loop_to : (depth : ℕ)
+        → KeepsUpTo (again body) depth
+        → (a : A) → KeepsTo may_call depth (iterate body a)
+    loop_to depth after a =
+        subst⁻¹ (KeepsTo may_call depth) (iterate_unfold body a)
+          (bind_to (again body) depth after (body a) ((each a).to depth))
+
+    once_more : (depth : ℕ)
+        → KeepsUpTo (again body) depth
+        → (it : A ⊎ B) → KeepsTo may_call (suc depth) (again body it)
+    once_more depth after (inl a) =
+        subst⁻¹ (NodeKeeps may_call (KeepsTo may_call depth)) (root-node _)
+          λ _. loop_to depth after a
+    once_more depth _ (inr b) = (by_pure b).to (suc depth)
+
+    again_to : (depth : ℕ) → KeepsUpTo (again body) depth
+    again_to zero = tt
+    again_to (suc depth) = (once_more depth (again_to depth), again_to depth)
+
+    pub by_iterate : (a : A) → Keeps may_call (iterate body a)
+    by_iterate a = record { to = λ depth. loop_to depth (again_to depth) a }
+
+-- The code of the functions that have no MIR.
+abbrev pub Foreign : Type 0
+Foreign = FunctionId → (arguments : List Value) (result : Concrete) → Tree (Op ⊕ Call) Value
+
+abbrev pub ForeignKeeps : (may_call : (name : String) → Bool) → Foreign → Type 0
+ForeignKeeps may_call foreign =
+    (id : FunctionId) (arguments : List Value) (result : Concrete)
+    → Keeps may_call (foreign id arguments result)
+
+pub no_foreign_keeps : (may_call : (name : String) → Bool) → ForeignKeeps may_call no_foreign_code
+no_foreign_keeps may_call _ _ _ = by_node may_call fault tt

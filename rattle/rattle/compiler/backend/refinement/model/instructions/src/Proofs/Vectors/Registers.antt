@@ -1,0 +1,296 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading and writing vector registers.
+--
+-- The model's register has 512 bits, of which Linux turns on 256 or all. A `Core` keeps the low 128
+-- apart from the rest, and says nothing of bits that are off.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use Architecture, Core, set_high, set_vec, set_whole
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use by_equality
+from RattleX86Execution.Environment use Environment, Post, Wp
+from RattleX86Execution.Proofs.Representation use
+    Represents_is_user, Represents_of_eq, Represents_same_system
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-modifyRegs, Wp-pure, Wp-regs
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Execution.User use fixed_part
+from RattleX86Instructions.Proofs.Registers use update_unchanged
+from RattleX86Instructions.Proofs.Vectors.Shapes use
+    contains_first_lane, max_bits_at_least, max_bits_writable, set_whole-eq-set_vec
+from RattleX86Instructions.Vectors use
+    ContinuesFrom, IsVector, all_bits, as_encoded, clear_high, max_bits, register_bits,
+    writable_bits
+from RattleX86Words.Proofs.Bits use toNat-splice_low
+from RattleX86Words.Proofs.Equality use get-set_of_ne
+from RattleX86Words.Proofs.Lanes use eq-ofLanes, setLanes_all
+from RattleX86Words.Proofs.Numbers use mod-two-pow-mod_of_le
+from RattleX86Words.Proofs.Words use toNat-zero, toNat-zext, toNat-zext_wider, zext_self
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, lane, ofNat, splice, toNat, zext
+from X86.Base.Size use Size, bits as Size-bits
+use X86.Base.Table
+from X86.Init use eqBits
+from X86.Insn.Simd.VecMemory use activeAmong, activeLanes
+from X86.Insn.Simd.VecOperand use
+    inactiveLanes, keepLowBits, readVec, setVec, writeLanes, writeScalar, writeVec
+from X86.Insn.Xsave.StateInstr use vzero
+from X86.Proofs.Basics use get_set_same
+use X86.Sem.Sem
+from X86.State.Mode use is64Bit, lowVectors
+from X86.State.Regs use Regs, VReg
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+from X86.Std.List use range'
+from X86.Syntax.Operand use Encoding, Length
+from X86.Syntax.VecShape use Shape-whole
+from std.Bool use Bool, cond, false, true
+from std.List use map
+from std.Logic use ◌≢◌
+from std.Path use ap, ap₂, fun_ext, refl, ◌∙◌, ◌≡◌
+
+-- The word agrees with the two parts on the bits that are turned on.
+abbrev HasParts : (has_512 : Bool) → Bits 512 → (low high : ℕ) → Type 0
+HasParts has_512 word low high =
+    let size = 2 ^ cond has_512 512 256 in
+    (toNat word % size ≡ (low + 2 ^ 128 * high) % size) × low < 2 ^ 128
+
+-- `setVec` changes only those bits.
+HasParts-splice : (has_512 : Bool) (old new : Bits 512) (low high : ℕ)
+    → HasParts has_512 new low high
+    → HasParts has_512 (splice old 0 (zext (cond has_512 512 256) new)) low high
+HasParts-splice true old new _ _ has_parts =
+    omega (toNat-splice_low old (zext 512 new) omega, toNat-zext 512 new)
+HasParts-splice false old new _ _ has_parts =
+    omega (toNat-splice_low old (zext 256 new) omega, toNat-zext 256 new)
+
+HasParts_with_low : (has_512 : Bool) (old : Bits 512) {bits : ℕ} (new : Bits bits) (low high : ℕ)
+    → bits ≡ 128
+    → HasParts has_512 old low high
+    → HasParts has_512 (splice old 0 new) (toNat new % 2 ^ 128) high
+HasParts_with_low has_512 old {bits} new _ _ is_128 has_parts =
+    let size = ap (2 ^◌) is_128 in
+    grind_qf only
+      (has_parts, rw size at (toNat-splice_low old new omega), rw size at (toNat_lt new))
+
+pub Wp-readVec :
+    {env : Environment} {regs : Regs} {memory : Contents} {bits : ℕ} {register : VReg}
+    {Then : Post (Bits bits)}
+    → Then (register_bits regs bits register) regs memory
+    → Wp env (readVec bits register) regs memory Then
+unfolding readVec
+Wp-readVec rest = Wp-bind (Wp-regs (Wp-pure _ rest))
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} {n : ℕ} {register : VReg} where
+  mod _ (represents : Represents view env core pc regs memory)
+      (is_vector : IsVector n register) where
+    Represents-HasParts :
+        HasParts env.start.xcr0.zmmHi256 (Table.get regs.vec register) (core.vec n) (core.high n)
+    Represents-HasParts = (rw is_vector.same (represents.vec n is_vector.exists),
+        represents.vec_fits n is_vector.exists)
+
+    -- ## Reading
+
+    pub toNat-register_bits : (bits : ℕ)
+        → bits ≤ 256
+        → toNat (register_bits regs bits register) ≡ all_bits core n % 2 ^ bits
+    toNat-register_bits bits is_on =
+        let word = Table.get regs.vec register in
+        let agree : toNat word % 2 ^ 256 ≡ all_bits core n % 2 ^ 256 =
+          grind_qf only Represents-HasParts in
+        cc (toNat-zext bits word, mod-two-pow-mod_of_le (toNat word) 256 bits is_on,
+          mod-two-pow-mod_of_le (all_bits core n) 256 bits is_on)
+
+    pub toNat-register_bits_low :
+        (bits : ℕ) → bits ≤ 128 → toNat (register_bits regs bits register) ≡ core.vec n % 2 ^ bits
+    toNat-register_bits_low bits is_low =
+        let agree : all_bits core n % 2 ^ 128 ≡ core.vec n = omega Represents-HasParts.1 in
+        cc (toNat-register_bits bits omega, mod-two-pow-mod_of_le (all_bits core n) 128 bits is_low)
+
+    pub toNat-register_bits_128 : toNat (register_bits regs 128 register) ≡ core.vec n
+    toNat-register_bits_128 = omega (toNat-register_bits_low 128 omega, Represents-HasParts.1)
+
+    mod _ {bits : ℕ} {Then : Post (Bits bits)} where
+      pub Wp-readVec_wide :
+          bits ≤ 256
+          → ((word : Bits bits) → toNat word ≡ all_bits core n % 2 ^ bits → Then word regs memory)
+          → Wp env (readVec bits register) regs memory Then
+      Wp-readVec_wide is_on rest = Wp-readVec (rest _ (toNat-register_bits bits is_on))
+
+      pub Wp-readVec_low :
+          bits ≤ 128
+          → ((word : Bits bits) → toNat word ≡ core.vec n % 2 ^ bits → Then word regs memory)
+          → Wp env (readVec bits register) regs memory Then
+      Wp-readVec_low is_low rest = Wp-readVec (rest _ (toNat-register_bits_low bits is_low))
+
+    -- ## Writing
+
+    HasParts-set : (word : Bits 512) (low high : ℕ)
+        → HasParts env.start.xcr0.zmmHi256 word low high
+        → (i : ℕ) → i < 32
+        → HasParts env.start.xcr0.zmmHi256
+            (Table.get (Table.set regs.vec register word) (ofNat 5 i))
+            (update core.vec n low i)
+            (update core.high n high i)
+    HasParts-set word low high has_parts i exists =
+        by_equality i n
+          (λ same.
+            rw (same, ← is_vector.same, get_set_same regs.vec register word,
+                update_same core.vec n low, update_same core.high n high)
+              has_parts)
+          λ differs.
+            let is_other : ofNat 5 i ≢ register = λ same. differs (
+              omega (ap toNat (same ∙ is_vector.same), toNat_ofNat 5 i, toNat_ofNat 5 n,
+                is_vector.exists)) in
+            rw (get-set_of_ne regs.vec register (ofNat 5 i) word is_other,
+                update_other core.vec n low i differs, update_other core.high n high i differs)
+              (represents.vec i exists, represents.vec_fits i exists)
+
+    mod _ {Then : Post Unit} where
+      Wp-setVec : (word : Bits 512) (low high : ℕ)
+          → HasParts env.start.xcr0.zmmHi256 word low high
+          → ContinuesFrom view env
+              (set_high (set_vec core n low) (update core.high n high))
+              pc memory Then
+          → Wp env (setVec register word) regs memory Then
+      unfolding setVec fixed_part
+      Wp-setVec word low high has_parts rest =
+          let same_size : regs.xcr0.zmmHi256 ≡ env.start.xcr0.zmmHi256 =
+            rw (Represents_same_system represents) in
+          let old = Table.get regs.vec register in
+          let each =
+            HasParts-set (splice old 0 (zext (cond regs.xcr0.zmmHi256 512 256) word)) low high
+              (rw same_size (HasParts-splice _ old word low high has_parts)) in
+          Wp-modifyRegs _ (
+            rest _ (
+              assumption (λ (i : ℕ) (exists : i < 32). (each i exists).0,
+                λ (i : ℕ) (exists : i < 32). (each i exists).1)))
+
+      pub Wp-writeVec : (encoding : Encoding) {bits : ℕ} (word : Bits bits)
+          → 128 ≤ bits
+          → bits ≤ writable_bits encoding
+          → ContinuesFrom view env
+              (as_encoded encoding core (set_whole core n (toNat word)))
+              pc memory Then
+          → Wp env (writeVec encoding register word) regs memory Then
+      unfolding writeVec
+      Wp-writeVec Encoding.legacy word at_least at_most rest =
+          let old = Table.get regs.vec register in
+          let has_parts =
+            HasParts_with_low _ old word (core.vec n) (core.high n) omega Represents-HasParts in
+          Wp-bind (Wp-readVec (
+            rw (zext_self old)
+              (Wp-setVec _ _ (core.high n) has_parts (rw (update_unchanged core.high n) rest))))
+      Wp-writeVec _ word _ at_most rest =
+          let parts : toNat (splice (ofNat 512 0) 0 word)
+              ≡ toNat word % 2 ^ 128 + 2 ^ 128 * (toNat word / 2 ^ 128) =
+            omega (toNat-splice_low (ofNat 512 0) word omega, toNat-zero 512) in
+          Wp-bind (
+            Wp-pure _
+              (Wp-setVec _ (toNat word % 2 ^ 128) (toNat word / 2 ^ 128) (rw parts, omega) rest))
+
+      -- With no mask, each lane is the word's. The bits above a short word become zero.
+      pub Wp-writeLanes_writable :
+          (encoding : Encoding) (length : Length) (size : Size) {bits value : ℕ} (word : Bits bits)
+          → Size-bits size * (bits / Size-bits size) ≡ bits
+          → bits ≤ writable_bits encoding
+          → toNat word ≡ value
+          → ContinuesFrom view env
+              (as_encoded encoding core (set_whole core n value))
+              pc memory Then
+          → Wp env (writeLanes (Shape-whole encoding length size) register word) regs memory Then
+      unfolding writeLanes inactiveLanes activeAmong
+      Wp-writeLanes_writable encoding _ size {bits} word fills at_most is_value rest =
+          let width = Size-bits size in
+          Wp-bind (Wp-readVec (Wp-bind (
+            Wp-pure _ (
+              rw (setLanes_all width fills (lane word width) (register_bits regs bits register),
+                  ← eq-ofLanes width word (lane word width) fills λ _ _. refl)
+                (Wp-writeVec encoding (zext (max bits 128) word) omega
+                  (omega (max_bits_at_least encoding, max_bits_writable encoding))
+                  (rw (toNat-zext_wider (max bits 128) word omega, is_value) rest))))))
+
+      pub Wp-writeLanes :
+          (encoding : Encoding) (length : Length) (size : Size) {bits value : ℕ} (word : Bits bits)
+          → Size-bits size * (bits / Size-bits size) ≡ bits
+          → bits ≤ max_bits encoding
+          → toNat word ≡ value
+          → ContinuesFrom view env
+              (as_encoded encoding core (set_whole core n value))
+              pc memory Then
+          → Wp env (writeLanes (Shape-whole encoding length size) register word) regs memory Then
+      Wp-writeLanes encoding length size word fills at_most =
+          Wp-writeLanes_writable encoding length size word fills
+            (omega (max_bits_writable encoding))
+
+  mod _ {value : ℕ} {Then : Post Unit} (encoding : Encoding) where
+    pub Wp-writeVec_128 :
+        Represents view env core pc regs memory
+        → IsVector n register
+        → (word : Bits 128) → toNat word ≡ value
+        → ContinuesFrom view env (as_encoded encoding core (set_vec core n value)) pc memory Then
+        → Wp env (writeVec encoding register word) regs memory Then
+    Wp-writeVec_128 represents is_vector word is_value rest =
+        let same : set_whole core n (toNat word) ≡ set_vec core n value =
+          set_whole-eq-set_vec core n (toNat word) (toNat_lt word) ∙ ap (set_vec core n) is_value in
+        Wp-writeVec represents is_vector encoding word omega
+          (omega (max_bits_at_least encoding, max_bits_writable encoding))
+          λ after written.
+            rest after (Represents_of_eq (ap (as_encoded encoding core) same) written)
+
+    pub Wp-writeScalar : (size : Size)
+        → Represents view env core pc regs memory
+        → IsVector n register
+        → (word : Bits 128) → toNat word ≡ value
+        → ContinuesFrom view env (as_encoded encoding core (set_vec core n value)) pc memory Then
+        → Wp env
+            (writeScalar (Shape-whole encoding Length.v128 size) register word)
+            regs memory Then
+    unfolding writeScalar inactiveLanes activeLanes activeAmong
+    Wp-writeScalar size represents is_vector word is_value rest = Wp-bind (Wp-readVec (Wp-bind (
+          Wp-pure _ (
+            rw (contains_first_lane encoding size)
+              (Wp-writeVec_128 represents is_vector word is_value rest)))))
+
+-- ## `vzeroupper`
+
+clear_high-suc : {I : Architecture} (core : Core I) (n : ℕ)
+    → set_vec (clear_high core n) n (core.vec n) ≡ clear_high core (suc n)
+unfolding update
+clear_high-suc core n =
+    let one_more : update (clear_high core n).high n 0 ≡ (clear_high core (suc n)).high =
+      fun_ext λ i. grind_qf in
+    ap₂ (λ low high. record core { vec = low; high = high }) (update_unchanged core.vec n) one_more
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {memory : Contents}
+    {Then : Post Unit} where
+  Wp-keepLowBits_each : (done left : ℕ) {regs : Regs}
+      → done + left ≡ 16
+      → Represents view env (clear_high core done) pc regs memory
+      → ContinuesFrom view env (clear_high core 16) pc memory Then
+      → Wp env (Sem.forM (keepLowBits 128) (map (ofNat 5) (range' done left))) regs memory Then
+  unfolding Sem.forM
+  Wp-keepLowBits_each done zero total represents rest =
+      let is_last : done ≡ 16 = omega in Wp-pure tt (rest _ (rw is_last at represents))
+  Wp-keepLowBits_each done (suc left) total represents rest =
+      let is_vector : IsVector done (ofNat 5 done) = record { exists = omega; same = refl } in
+      Wp-bind (Wp-bind (Wp-readVec (
+        Wp-writeVec_128 Encoding.vex represents is_vector _
+          (toNat-register_bits_128 represents is_vector)
+          λ _ written.
+            Wp-keepLowBits_each (suc done) left omega
+              (Represents_of_eq (clear_high-suc core done) written) rest)))
+
+  pub Wp-vzeroupper : {regs : Regs}
+      → Represents view env core pc regs memory
+      → ContinuesFrom view env (clear_high core 16) pc memory Then
+      → Wp env (vzero 128) regs memory Then
+  unfolding vzero lowVectors is64Bit
+  Wp-vzeroupper represents rest =
+      let none_yet : core.high ≡ (clear_high core 0).high = fun_ext λ n. grind_qf in
+      Wp-bind (Wp-regs (
+        rw (Represents_is_user represents).is_long_mode (
+          Wp-keepLowBits_each 0 16 refl (Represents_of_eq (ap (set_high core) none_yet) represents)
+            rest)))

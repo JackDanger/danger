@@ -1,0 +1,376 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Any operator or cast on scalars, with floats among them. Only `any_nan` and `choose_bits` have
+-- more than one result, and a proof then covers every NaN's bits.
+
+mod Floats {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleDenotation.Context use Action, gives
+from RattleDenotation.Denotation use finish_with, or_fault, run_action
+from RattleDenotation.Expressions use Locals, cast_by, evaluate, gives_in, with_bits
+from RattleLanguage.Floats use FloatTy
+from RattleLanguage.Operators use
+    binary_mode, binary_value, cast_value, mul_add_value, reinterpreted_value, rounded_value,
+    unary_mode, unary_value
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Mode, Operand, Rvalue, Ty, any_nan, assign, binary, bit_cast, cast, choose_bits, mul_add,
+    rounding_cast, strict, unary
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Value
+from RattleOwnership.Values use HasLayout, HasType, float_ty, int_type, or_nan, plain
+from RattleSep.Places.Floats use
+    TypedIn, binary_type, cast_typed, float_binary_typed, float_in, float_type, float_unary_typed,
+    from_bits_typed, given_bits, given_bits_typed, is_float_type, is_or_nan, mul_add_typed,
+    rounded_typed, to_bits_typed, type_given, unary_type
+from RattleSep.Places.Shapes use IfAny, if_bound, if_found
+from RattleSep.Proofs.Floats use is_float_ty
+from RattleSep.Proofs.OneStep use IsOneStep, unless_a_fetch
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Knows, Stack, Started, context_for, resume, same_code
+from RattleSep.Statements.Expressions {𝓁} use Right, outcome_right, type_at, typed_read
+from RattleSep.Statements.Operands {𝓁} use
+    AllRead, ReadsAs, next_read, none_read, operands_read, present, when_some
+from RattleSep.Statements.Rules {𝓁} use assign_rule, receive_rule
+from RattleSep.Statements.Steps {𝓁} use After, At
+from RattleSep.Statements.Symbolic use
+    Assigned, Frame, Outcome, Typed, local_type, operand_in, operands_of, outcome_of, type_in,
+    types_of
+from RattleSep.Triple {𝓁} use choose_rule
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Plain
+from RattleTrees.Proofs.Tree use node-bind
+from RattleTrees.Tree use choose, ω, ◌>>=◌
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Logic
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- An outcome, and whether its value still has to get its bits.
+abbrev pub Result : Type 0
+Result = Mode × Outcome
+
+abbrev pub resulting : Mode → (operands : List Concrete) → Concrete → Option Value → Option Result
+resulting mode operands c value = some (mode, ((operands, c), value))
+
+abbrev pub chosen : Mode → Value → (choice : ℕ) → Value
+chosen any_nan v = given_bits v
+chosen _ v = λ _. v
+
+abbrev pub bits_result : (from to : Concrete) → Value → Option Result
+bits_result (scalar (Ty.float format)) (scalar (Ty.int to)) v =
+    resulting strict [ float_type (plain format) ] (int_type to) (reinterpreted_value (Ty.int to) v)
+bits_result (scalar (Ty.int from)) (scalar (Ty.float format)) v =
+    resulting strict [ int_type from ] (float_type (plain format))
+      (reinterpreted_value (Ty.float format) v)
+bits_result _ _ _ = none
+
+mod _ ⦃D : Declarations⦄ where
+  -- An action gives one of these values, each of which has the type.
+  pub record Yields (c : Concrete) (action : Option Action) (values : ℕ → Value) : Type 0 where
+    pub acts :
+        (action ≡ gives (values 0)) ⊎ (action ≡ some (choose ω λ choice. some (values choice)))
+    pub typed : (choice : ℕ) → HasType c (values choice)
+
+  pub yields : {c : Concrete} (v : Value) (mode : Mode)
+      → TypedIn mode c v
+      → Yields c (gives_in mode v) (chosen mode v)
+  yields _ any_nan typed =
+      let it = is_or_nan {format = typed.0} typed.2 in
+      let Acts = λ (w : Value).
+        (with_bits w ≡ gives (given_bits w 0))
+        ⊎ (with_bits w ≡ some (choose ω λ choice. some (given_bits w choice))) in
+      record {
+        acts = subst Acts it.1 (elim it.0 as (λ number. Acts (Value.maybe_nan typed.0 number)) [
+          | some _ ↦ inl refl
+          | none ↦ inr refl
+        ]);
+        typed = given_bits_typed typed;
+      }
+  yields _ _ typed = record { acts = inl refl; typed = λ _. typed }
+
+  mod _ (F : Frame) where
+    abbrev pub at_float : Ty → (FloatTy → Option Result) → Option Result
+    at_float ty next = bind (type_in F ty) λ c. bind (float_in c) next
+
+    abbrev pub float_result : Rvalue → List Typed → Option Result
+    float_result (unary o ty _) [ a ] =
+        at_float ty
+          λ t. resulting (unary_mode o) [ float_type t ] (unary_type o t) (unary_value o a.1)
+    float_result (binary o ty _ _) [ a, b ] = at_float ty λ t. bind (float_in b.0) λ u.
+        bind (binary_type o t u)
+          λ c. resulting (binary_mode o) [ float_type t, b.0 ] c (binary_value o a.1 b.1)
+    float_result (mul_add mode ty _ _ _) [ a, b, c ] = at_float ty λ t.
+        resulting mode [ float_type t, float_type t, float_type t ] (type_given mode t)
+          (mul_add_value mode a.1 b.1 c.1)
+    float_result (cast from to _) [ a ] = at_float to λ t.
+        bind (type_in F from)
+          λ c. resulting strict [ c ] (float_type t) (cast_value (float_ty t) a.1)
+    float_result (rounding_cast mode from to _) [ a ] = at_float to λ t.
+        bind (type_in F from)
+          λ c. resulting mode [ c ] (type_given mode t) (rounded_value mode (float_ty t) a.1)
+    float_result (bit_cast from to _) [ a ] =
+        bind (type_in F from) λ c. bind (type_in F to) λ d. bits_result c d a.1
+    float_result (choose_bits format _) [ a ] =
+        resulting any_nan [ float_type (or_nan format) ] (float_type (plain format)) (some a.1)
+    float_result _ _ = none
+
+    abbrev pub or_plain : Option Result → Option Outcome → Option Result
+    or_plain (some result) _ = some result
+    or_plain none other = bind other λ outcome. some (strict, outcome)
+
+    -- This covers every expression that `outcome_of` does, too.
+    abbrev pub scalar_result : Rvalue → List Typed → Option Result
+    scalar_result r found = or_plain (float_result r found) (outcome_of F r found)
+
+    mod _ (l : Locals) where
+      abbrev IsRight : Option Action → List Concrete → Result → Type 0
+      IsRight action types result =
+          types ≡ result.1.0.0
+          → (action ≡ bind result.1.1 (gives_in result.0))
+            × IfAny (TypedIn result.0 result.1.0.1) result.1.1
+
+      if_float : (P : Result → Type 0) (ty : Ty) (next : FloatTy → Option Result)
+          → ((t : FloatTy) → type_in F ty ≡ some (float_type t) → IfAny P (next t))
+          → IfAny P (at_float ty next)
+      if_float P ty next h =
+          if_bound P (type_in F ty) (λ c. bind (float_in c) next)
+            λ c e. if_bound P (float_in c) next λ t f.
+              h t (e ∙ ap some (sym (if_found (λ own. float_type own ≡ c) f (is_float_type c))))
+
+      as_type : {c : Concrete} (source : Operand) (a : Typed)
+          → ReadsAs F l source a
+          → a.0 ≡ c
+          → HasType c a.1
+      as_type _ a reads same = subst (λ d. HasType d a.1) same reads.1
+
+      casts :
+          {target : Ty} {c : Concrete} (from to : Ty) (convert : Ty → Value → Option Value)
+          (source : Operand) (a : Typed)
+          → ReadsAs F l source a
+          → type_in F from ≡ some c
+          → a.0 ≡ c
+          → type_in F to ≡ some (scalar target)
+          → cast_by (context_for F) l convert from to source ≡ convert target a.1
+      casts {c} from _ convert source a reads e same f = λ i.
+          bind (typed_read F l source a from c reads e same i)
+            λ v. bind {B = Value} (f i) (elim [ scalar ty ↦ convert ty v | _ ↦ none ])
+
+      bits_right : (from to : Ty) (source : Operand) (a : Typed) (c d : Concrete)
+          → ReadsAs F l source a
+          → type_in F from ≡ some c
+          → type_in F to ≡ some d
+          → IfAny
+              (IsRight (evaluate (context_for F) l (bit_cast from to source)) [ a.0 ])
+              (bits_result c d a.1)
+      bits_right from to source a (scalar (Ty.float format)) (scalar (Ty.int t)) reads e f = λ same.
+          (λ i.
+              bind (casts from to reinterpreted_value source a reads e (ap (type_at 0) same) f i)
+                gives,
+            to_bits_typed {format = format} t (as_type source a reads (ap (type_at 0) same)))
+      bits_right from to source a (scalar (Ty.int t)) (scalar (Ty.float format)) reads e f = λ same.
+          (λ i.
+              bind (casts from to reinterpreted_value source a reads e (ap (type_at 0) same) f i)
+                gives,
+            from_bits_typed {from = t} format (as_type source a reads (ap (type_at 0) same)))
+      bits_right _ _ _ _ _ _ _ _ _ = tt
+
+      float_right : (r : Rvalue) (found : List Typed)
+          → AllRead F l (operands_of r) found
+          → IfAny (IsRight (evaluate (context_for F) l r) (types_of found)) (float_result r found)
+      float_right (unary o ty source) _ (next_read a reads none_read) =
+          if_float (IsRight (evaluate (context_for F) l (unary o ty source)) [ a.0 ]) ty
+            (λ t. resulting (unary_mode o) [ float_type t ] (unary_type o t) (unary_value o a.1))
+            λ t e same.
+              let own = ap (type_at 0) same in
+              (λ i.
+                  bind
+                    (bind (typed_read F l source a ty (float_type t) reads e own i) (unary_value o))
+                    (gives_in (unary_mode o)),
+                float_unary_typed o (as_type source a reads own) (is_float_ty t))
+      float_right (binary o ty left right) _ (next_read a first (next_read b second none_read)) =
+          let P = IsRight (evaluate (context_for F) l (binary o ty left right)) [ a.0, b.0 ] in
+          let result = λ (t : FloatTy) (c : Concrete).
+            resulting (binary_mode o) [ float_type t, b.0 ] c (binary_value o a.1 b.1) in
+          if_float P ty (λ t. bind (float_in b.0) λ u. bind (binary_type o t u) (result t))
+            λ t e.
+              if_bound P (float_in b.0) (λ u. bind (binary_type o t u) (result t))
+                λ u f. if_bound P (binary_type o t u) (result t) λ _ gives_type same.
+                  let own = ap (type_at 0) same in
+                  (λ i. bind (typed_read F l left a ty (float_type t) first e own i) λ x.
+                      bind (second.0 i) λ y. bind (binary_value o x y) (gives_in (binary_mode o)),
+                    float_binary_typed o (as_type left a first own) (is_float_ty t) second.1 f
+                      gives_type)
+      float_right (mul_add mode ty left right last) _
+            (next_read a first (next_read b second (next_read c third none_read))) =
+          if_float
+            (IsRight (evaluate (context_for F) l (mul_add mode ty left right last))
+              [ a.0, b.0, c.0 ])
+            ty
+            (λ t.
+              resulting mode [ float_type t, float_type t, float_type t ] (type_given mode t)
+                (mul_add_value mode a.1 b.1 c.1))
+            λ t e same.
+              (λ i.
+                  bind (typed_read F l left a ty (float_type t) first e (ap (type_at 0) same) i)
+                    λ x.
+                      bind (second.0 i)
+                        λ y. bind (third.0 i) λ z. bind (mul_add_value mode x y z) (gives_in mode),
+                mul_add_typed {c = float_type t} mode (is_float_ty t)
+                  (as_type left a first (ap (type_at 0) same))
+                  (as_type right b second (ap (type_at 1) same))
+                  (as_type last c third (ap (type_at 2) same)))
+      float_right (cast from to source) _ (next_read a reads none_read) =
+          let P = IsRight (evaluate (context_for F) l (cast from to source)) [ a.0 ] in
+          let result = λ (t : FloatTy) (c : Concrete).
+            resulting strict [ c ] (float_type t) (cast_value (float_ty t) a.1) in
+          if_float P to (λ t. bind (type_in F from) (result t))
+            λ t f. if_bound P (type_in F from) (result t) λ _ e same.
+              (λ i.
+                  bind (casts from to cast_value source a reads e (ap (type_at 0) same) f i) gives,
+                cast_typed t a.1)
+      float_right (rounding_cast mode from to source) _ (next_read a reads none_read) =
+          let P =
+            IsRight (evaluate (context_for F) l (rounding_cast mode from to source)) [ a.0 ] in
+          let result = λ (t : FloatTy) (c : Concrete).
+            resulting mode [ c ] (type_given mode t) (rounded_value mode (float_ty t) a.1) in
+          if_float P to (λ t. bind (type_in F from) (result t))
+            λ t f. if_bound P (type_in F from) (result t) λ _ e same.
+              (λ i.
+                  bind
+                    (casts from to (rounded_value mode) source a reads e (ap (type_at 0) same) f i)
+                    (gives_in mode),
+                rounded_typed (float_ty t) mode a.1 (is_float_ty t))
+      float_right (bit_cast from to source) _ (next_read a reads none_read) =
+          let P = IsRight (evaluate (context_for F) l (bit_cast from to source)) [ a.0 ] in
+          if_bound P (type_in F from) (λ c. bind (type_in F to) λ d. bits_result c d a.1)
+            λ c e.
+              if_bound P (type_in F to) (λ d. bits_result c d a.1)
+                λ d. bits_right from to source a c d reads e
+      float_right (choose_bits format source) _ (next_read a reads none_read) = λ same.
+          let own = ap (type_at 0) same in
+          (λ i.
+              bind
+                (typed_read F l source a (Ty.maybe_nan format) (float_type (or_nan format)) reads
+                  refl own i)
+                with_bits,
+            (format, refl, as_type source a reads own))
+      float_right _ _ _ = tt
+
+      pub scalar_right : {mode : Mode} {c : Concrete} {v : Value} (r : Rvalue) (found : List Typed)
+          → AllRead F l (operands_of r) found
+          → scalar_result r found ≡ resulting mode (types_of found) c (some v)
+          → HasLayout c
+          → Yields c (evaluate (context_for F) l r) (chosen mode v)
+      scalar_right {c} {v} r found reads e laid_out =
+          let action = evaluate (context_for F) l r in
+          let P = λ (result : Result).
+            types_of found ≡ result.1.0.0
+            → HasLayout result.1.0.1
+            → result.1.1 ≡ some v
+            → Yields result.1.0.1 action (chosen result.0 v) in
+          if_found P e
+            ((elim (float_result r found)
+                as (λ o.
+                  IfAny (IsRight action (types_of found)) o
+                  → IfAny P (or_plain o (outcome_of F r found))) [
+                    | some result ↦ λ right same _ is.
+                        subst (λ own. Yields result.1.0.1 own (chosen result.0 v))
+                          (sym ((right same).0 ∙ λ i. bind (is i) (gives_in result.0)))
+                          (yields v result.0
+                            (if_found (TypedIn result.0 result.1.0.1) is (right same).1))
+                    | none ↦ λ _.
+                        if_bound P (outcome_of F r found) (λ outcome. some (strict, outcome))
+                          λ outcome f same has_layout is.
+                            let right =
+                              when_some (Right F l action (types_of found)) f
+                                (outcome_right F l r found reads) in
+                            let it =
+                              when_some (λ w. (action ≡ gives w) × HasType outcome.0.1 w) is
+                                (right same has_layout) in
+                            record { acts = inl it.0; typed = λ _. it.1 }
+                  ])
+              (float_right r found reads))
+            refl laid_out refl
+
+    -- The types that an assignment has, and then its result.
+    abbrev pub operation : Assigned → ℕ → Rvalue → Option ((List Concrete × Concrete) × Result)
+    operation A x r = bind (local_type F x) λ c.
+        bind (traverse (operand_in A) (operands_of r))
+          λ found. bind (scalar_result r found) λ result. some ((types_of found, c), result)
+
+    is_no_fetch : {found : (List Concrete × Concrete) × Result} (A : Assigned) (x : ℕ) (r : Rvalue)
+        → operation A x r ≡ some found
+        → IsOneStep r
+    is_no_fetch {found} A x =
+        unless_a_fetch (λ r. operation A x r ≡ some found)
+          λ _ _ _ sources is.
+            let (_, _, typed) = bind_found (local_type F x) _ is in
+            let (_, _, clash) = bind_found (traverse (operand_in A) sources) _ typed in
+            std.Option.none-ne-some _ clash
+
+    pub operation_right :
+        {A : Assigned} {mode : Mode} {types : List Concrete} {c : Concrete} {v : Value} (l : Locals)
+        → Started F
+        → Knows A l
+        → (x : ℕ) (r : Rvalue) → operation A x r ≡ some ((types, c), (mode, ((types, c), some v)))
+        → (local_type F x ≡ some c) × Yields c (evaluate (context_for F) l r) (chosen mode v)
+    operation_right {A} {mode} {types} {c} {v} l begun knows x r e =
+        let P = λ (it : (List Concrete × Concrete) × Result).
+          it.1 ≡ (mode, (it.0, some v))
+          → (local_type F x ≡ some it.0.1)
+            × Yields it.0.1 (evaluate (context_for F) l r) (chosen mode v) in
+        let paired = λ (own : Concrete) (found : List Typed) (result : Result).
+          present {A = (List Concrete × Concrete) × Result} ((types_of found, own), result) in
+        let sources = traverse (operand_in A) (operands_of r) in
+        if_found P e
+          (if_bound P (local_type F x)
+            (λ own. bind sources λ found. bind (scalar_result r found) (paired own found))
+            λ own is_own.
+              if_bound P sources (λ found. bind (scalar_result r found) (paired own found))
+                λ found are. if_bound P (scalar_result r found) (paired own found) λ _ is same.
+                  (is_own,
+                    scalar_right l r found
+                      (when_some (AllRead F l (operands_of r)) are
+                        (operands_read F l knows (operands_of r)))
+                      (is ∙ ap some same) (begun.each x own is_own)))
+          refl
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ {X : Activation} {Γ : Hypotheses}
+    {A : Assigned} {s : Stack} {x : ℕ} {r : Rvalue} {c : Concrete} {result : Option Value}
+    {v : Value} where
+  -- The first argument is `refl`, and `Proofs/Floats.antt` gives the second.
+  pub choosing_bits : {mode : Mode} {types : List Concrete}
+      → operation X.frame A x r ≡ some ((types, c), (mode, ((types, c), result)))
+      → result ≡ some v
+      → ((choice : ℕ) → After X Γ ((x, (c, chosen mode v choice)) ∷ A) s)
+      → At X Γ A (assign x r) s
+  choosing_bits {mode} {types} e defined rest = record {
+    it = assign_rule ⦃one = is_no_fetch X.frame A x r e⦄ λ begun l knows.
+        let (is_c, it) =
+          operation_right X.frame l begun knows x r
+            (e ∙ λ i. some ((types, c), (mode, ((types, c), defined i)))) in
+        let k = λ (w : Value).
+          finish_with (context_for X.frame) X.frame.locals l x w >>= resume X.frame s in
+        let value = λ (choice : ℕ). or_fault (some (chosen mode v choice)) in
+        let goes_on = λ (choice : ℕ).
+          (receive_rule {X = X} {A = A} {s = s} {x = x} c (chosen mode v choice) is_c refl
+              (it.typed choice) (rest choice).it).it
+            begun l knows tt in
+        elim it.acts [
+          | inl one ↦ same_code (ap (λ a. run_action a >>= k) one) (goes_on 0)
+          | inr many ↦
+              same_code (ap (λ a. run_action a >>= k) many ∙ node-bind (choose ω value) k)
+                (choose_rule ω (λ choice. value choice >>= k) goes_on)
+        ];
+  }
+
+  pub operating : {types : List Concrete}
+      → operation X.frame A x r ≡ some ((types, c), (strict, ((types, c), result)))
+      → result ≡ some v
+      → Plain (After X Γ ((x, (c, v)) ∷ A) s) (At X Γ A (assign x r) s)
+  operating e defined = record { run = λ rest. choosing_bits e defined λ _. rest }

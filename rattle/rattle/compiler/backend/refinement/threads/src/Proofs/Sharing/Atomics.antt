@@ -1,0 +1,710 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Fences and atomic instructions.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Request, RequestAnswer, atomic, fence, on_world
+from RattleFunction.Agreement use Agree, Encodes, IsWellFormed, is_private, is_real
+from RattleFunction.Operations use
+    IsAtomic, at_builtin, atomic_access, is_atomic, is_fence, perform_atomic, resumed
+from RattleFunction.Processor use Access, Processor, Rights, Setting, atomic, in_cache, updates
+from RattleFunction.Proofs.Blocks use by_test, when_done
+from RattleFunction.Simulation use HoldsTables
+from RattleLanguage.Bytes use Bytes, Range, in_range, range, read_number
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use BlockId, Pointer, Provenance
+from RattleMachine.History use after_fence
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World, atomic_answer, may_write, needs_a_number, written
+from RattleMemory.Memory use Memory, ThreadId, store_bytes
+from RattleMemory.Result use done
+from RattleThreads.Buffers use
+    Action, CanAct, Covers, Holds, IsLocked, Patch, Permits, after_action, lets_read, lets_write,
+    locks, patched, seen_by, written_by
+from RattleThreads.Build use Build, setting_of
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Landing.Laws use
+    Lands, calm_sees_flat, lands_atomically, lands_fenced, others_still_miss
+from RattleThreads.Proofs.Landing.Ledger use Appends, HoldsNothing, MeansAt, atomic_at, location_at
+from RattleThreads.Proofs.Sharing.Actions use
+    acted, action_effect, action_keeps_bytes, buffered_after, core_acted, patched_cases,
+    seen_is_byte, settled_acted
+from RattleThreads.Proofs.Sharing.Blocks use
+    Becomes, agree_at, agree_each, becomes_then, block_at, shape_has
+from RattleThreads.Proofs.Sharing.Clear use
+    IsClear, aimed_is_real, away_rebuffered, away_rewritten, has_gone, has_let_go, is_placed,
+    word_is_encoded, word_is_read_alone, word_is_written_alone
+from RattleThreads.Proofs.Sharing.Effect use others_stay
+from RattleThreads.Proofs.Sharing.Invariant use Global, Shared, ghost_of, global_of, ledger_of
+from RattleThreads.Proofs.Sharing.Recorded use done_injective
+from RattleThreads.Proofs.Sharing.Rights use
+    IsPrivate, MayStore, from_outside, from_private, load_is_calm, loader_is_alone, really_private,
+    stored_is_inside, storer_is_alone, to_private
+from RattleThreads.Proofs.Sharing.Space use
+    both_true, byte_is_mapped, is_outside, owns_own_stack, space_is_well_formed, space_reshaped
+from RattleThreads.Proofs.Sharing.Sync use
+    Away, acquire, becomes_picture, picture_agrees, picture_of, picture_shape, picture_space,
+    picture_view, released
+from RattleThreads.Proofs.Sharing.Words use
+    Aims, Alike, access_fits, aimed_has, aims_alike, alike_back, alike_becomes, alike_encodes,
+    alike_itself, alike_real, alike_then, atomic_loads, atomic_stores, can_store_writable,
+    digits_are_numbers, divisor_is_positive, finds_number, left_by, load_aimed, load_aims,
+    number_has_one_encoding, option_cases, patched_alike, picture_step, rewritten, rewritten_alike,
+    rewritten_byte, rewritten_exposed, rewritten_here, store_writable, word_in, word_in_overwritten,
+    writes_all
+from RattleThreads.Proofs.SharingLaws use
+    Agrees, IsDefined, Local, OnceRenewed, Performs, Picture, ReadsAlone, RetagsFor, Whole,
+    WritesAlone, cache_of, renewed
+from RattleThreads.Runs use is_buffered, is_update
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+mod _ {processor : Processor} (build : Build processor) where
+  mod _ (whole : Whole processor) (id : ThreadId) (own : Local processor)
+      (shared : Shared build whole) (found : whole.locals id ≡ some own)
+      (agrees : Agrees build own) where
+    abbrev g : Global processor
+    g = released build (global_of whole shared.ghost) id
+
+    abbrev setting : Setting
+    setting = setting_of build own.region
+
+    abbrev Describes : Provenance → Type 0
+    Describes = (cache_of build).Describes whole.tables
+
+    away : Away build g whole.locals id own.region own.spare
+    away = has_gone build whole id own shared found agrees
+
+    let_go : HoldsNothing (ledger_of build g) id
+    let_go = has_let_go build whole id own shared found agrees
+
+    abbrev pub AtomicLaw : (request : Request) (next : RequestAnswer request → Computation)
+        → List Caller
+        → Access
+        → Type 0
+    AtomicLaw request next callers kind =
+        (before : Picture build id own whole.tables) × (answer : RequestAnswer request)
+        × (memory : Memory) × IsWellFormed setting before.memory before.bytes
+        × HoldsTables processor setting whole.tables before.bytes
+        × (perform_atomic (at_builtin (on_world request) next callers) before.memory
+            ≡ done (resumed (next answer) callers, memory))
+        × ((address : ℕ)
+            → lets_read (atomic kind) address ≡ true
+            → ReadsAlone build whole id address)
+        × ((address : ℕ)
+            → lets_write (atomic kind) address ≡ true
+            → build.host.is_loaded_writable address || whole.mapped address ≡ true)
+        × (((address : ℕ)
+              → lets_write (atomic kind) address ≡ true
+              → WritesAlone build whole id address)
+            ⊎ ((is_update (atomic kind) ≡ true)
+                × ((bytes : ℕ → ℕ) (address : ℕ)
+                    → Agree Describes memory bytes
+                    → lets_write (atomic kind) address ≡ true
+                    → bytes address ≡ before.bytes address)))
+        × ((address : ℕ)
+            → lets_read (atomic kind) address ≡ true
+            → seen_by whole.real id address ≡ before.bytes address)
+        × ((action : Action) (tags : Tags)
+            → Permits (atomic kind) action
+            → CanAct whole.real id action
+            → RetagsFor build whole id action tags
+            → let after = record (renewed build before) {
+              memory = memory;
+              bytes = patched (written_by action) before.bytes;
+            } in
+              Agrees build after
+              → (world : World) × Performs build whole id request answer world
+                × OnceRenewed build (Shared build)
+                    (record whole {
+                      world = world;
+                      real = after_action whole.real id action;
+                      tags = tags;
+                    })
+                    id after λ _. Unit)
+
+    abbrev picture : Memory
+    picture = picture_of build g away.core
+
+    picture_is_alike : Alike g.memory picture
+    picture_is_alike = record {
+      shape = picture_shape build g away.core;
+      view = picture_view build g away.core;
+    }
+
+    own_becomes : {memory : Memory} {bytes : ℕ → ℕ}
+        → Becomes setting g.memory g.flat memory bytes
+        → Becomes setting own.memory own.bytes memory bytes
+    own_becomes =
+        becomes_then setting (shared.present id own found).becomes
+          (owns_own_stack away.core.space id own.region away.settled.has_region)
+
+    on_fence : (next : Unit {0} → Computation) (callers : List Caller) (start : ℕ)
+        → is_private setting own.memory start ≡ true
+        → AtomicLaw fence next callers (updates (range start 1))
+    on_fence _ _ start is_mine =
+        let core = away.core in
+        let first = global_of whole shared.ghost in
+        let private : (address : ℕ)
+            → in_range (range start 1) address ≡ true
+            → IsPrivate build first id address =
+          λ address inside.
+            let same : start ≡ address = grind_qf only inside in
+            subst (IsPrivate build first id) same (
+              really_private build first shared.core id own (shared.present id own found) start
+                is_mine) in
+        (record {
+          memory = picture;
+          bytes = g.flat;
+          may_become = own_becomes (becomes_picture build g core setting);
+          agree = picture_agrees build g core;
+        },
+          tt, picture,
+          space_is_well_formed (picture_space build g core) id own.region away.settled.has_region
+            g.flat core.has_bytes core.has_image,
+          core.has_cache, refl,
+          λ address inside.
+            loader_is_alone build whole shared id address (from_private (private address inside)),
+          λ address inside.
+            (storer_is_alone build whole shared id address (to_private (private address inside))).0,
+          inl λ address inside.
+            storer_is_alone build whole shared id address (to_private (private address inside)),
+          λ address inside.
+            calm_sees_flat g.real g.tags (ledger_of build g) core.landing id address (
+              load_is_calm build first shared.core address id
+                (from_private (private address inside))),
+          λ action tags permits can retags _.
+            let allowed : (address : ℕ)
+                → is_some (written_by action address) ≡ true
+                → MayStore build g id address
+                  ⊎ ((in_cache build.host.image address ≡ true) × IsLocked action) =
+              λ address is_written.
+                let it = private address (
+                  sym (writes_all (updates (range start 1)) action permits address) ∙ is_written) in
+                inl (to_private (record {
+                  region = it.region;
+                  has_region = it.has_region;
+                  on_stack = it.on_stack;
+                  in_no_block = it.in_no_block;
+                })) in
+            let after = acted build g id action tags g.tables in
+            let new_core =
+              core_acted build g core id action tags g.tables (inl refl) allowed _ can retags
+                λ address cached. elim (patched_cases (written_by action) address) [
+                  | inr (_, same) ↦ same g.flat ∙ core.has_cache address cached
+                  | inl (_, is_n, _) ↦ absurd (
+                      stored_is_inside build first shared.core address id
+                        (to_private (
+                          private address (
+                            sym (writes_all (updates (range start 1)) action permits address)
+                            ∙ ap is_some is_n)))
+                        (grind_qf only cached))
+                ] in
+            let has_acted : Away build after whole.locals id own.region own.spare = record {
+              core = new_core;
+              others =
+                  others_stay build core.space
+                    (action_effect build g core id action tags g.tables (inl refl) allowed
+                      own.region away.settled.has_region new_core)
+                    whole.locals away.others;
+              settled =
+                  settled_acted build g core id action tags g.tables (inl refl) allowed
+                    away.settled;
+              holds_nothing = away.holds_nothing;
+            } in
+            let world = record whole.world { history = after_fence id g.history } in
+            (world, (tt, refl, λ _ write never. absurd (none-ne-some write never)),
+              acquire build (record whole { world = world; real = after.real; tags = tags })
+                (ghost_of after) id _ (λ _. Unit)
+                (away_rebuffered build after world.history after.real tags has_acted
+                  (lands_fenced after.real tags (ledger_of build after) new_core.landing id let_go
+                    (stays_drained action permits can))
+                  (λ other _ _ differs missed.
+                    let test : eqb other id ≡ false = grind_qf only differs in
+                    (missed.0, missed.1, missed.2, missed.3, missed.4, rw test missed.5))
+                  new_core.real_bytes λ _ _ waiting. inl waiting)
+                (alike_becomes (alike_back picture_is_alike) setting after.flat after.flat
+                  λ _. inl refl)
+                λ _ _. tt))
+      where
+        stays_drained : (action : Action)
+            → Permits (atomic (updates (range start 1))) action
+            → CanAct g.real id action
+            → (after_action g.real id action).buffers id ≡ []
+        stays_drained (locks _ _) _ can = can.is_drained tt
+        stays_drained _ never _ = absurd never
+
+    -- ## An atomic access, which finds `old`
+
+    mod _ (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ) (is_locked : Bool)
+        (block : BlockId) (old : Bytes) where
+      abbrev word : Range
+      word = range pointer.address size
+
+      abbrev rights : Rights
+      rights = atomic (atomic_access setting order o is_locked word)
+
+      abbrev wrote : Option Bytes
+      wrote = written little_endian o size old
+
+      is_written : (address : ℕ)
+          → lets_write rights address ≡ true
+          → (may_write o ≡ true) × (in_range word address ≡ true)
+      is_written address allowed =
+          both_true (may_write o) (in_range word address)
+            (sym ((access_fits setting order o is_locked word).write address) ∙ allowed)
+
+      -- The picture before the instruction has the value that it is going to find.
+      abbrev before : Memory
+      before = rewritten picture block word old
+
+      abbrev bytes : (address : ℕ) → ℕ
+      bytes address = cond (in_range word address) (seen_by g.real id address) (g.flat address)
+
+      is_seen :
+          (address : ℕ) → in_range word address ≡ true → bytes address ≡ seen_by g.real id address
+      is_seen address inside =
+          ap (λ it. cond it (seen_by g.real id address) (g.flat address)) inside
+
+      is_flat : (address : ℕ) → in_range word address ≡ false → bytes address ≡ g.flat address
+      is_flat address outside =
+          ap (λ it. cond it (seen_by g.real id address) (g.flat address)) outside
+
+      outside_is_flat :
+          (address : ℕ) → is_outside build address ≡ true → bytes address ≡ g.flat address
+      outside_is_flat address outside =
+          by_test (in_range word address)
+            (λ inside.
+              is_seen address inside
+              ∙ calm_sees_flat g.real g.tags (ledger_of build g) away.core.landing id address
+                  (load_is_calm build g away.core address id (from_outside outside)))
+            (is_flat address)
+
+      -- How the ledger follows the instruction.
+      abbrev Follows : Action → Tags → World → Type 0
+      Follows action tags world =
+          ((world.memory ≡ g.memory)
+            × Lands (after_action g.real id action) tags
+                (record (ledger_of build g) { history = world.history }))
+          ⊎ ((new : Bytes) × (wrote ≡ some new)
+              × (store_bytes g.memory pointer size size new ≡ done world.memory)
+              × Lands (after_action g.real id action) tags (record (ledger_of build g) {
+                history = world.history;
+                flat = patched (written_by action) g.flat;
+              }))
+
+      mod _ (aims : Aims g.memory pointer size block)
+          (real : is_real (block_at g.memory block) ≡ true)
+          (clear : IsClear build whole id own shared found agrees aims real (is_some wrote))
+          (old_means : MeansAt (ledger_of build g) word old (seen_by g.real id))
+          (is_number : not (needs_a_number o) || is_some (read_number little_endian size old)
+            ≡ true)
+          (writable : may_write o ≡ true → (block_at g.memory block).writable ≡ true) where
+        picture_aims : Aims picture pointer size block
+        picture_aims = aims_alike aims picture_is_alike
+
+        picture_real : is_real (block_at picture block) ≡ true
+        picture_real = alike_real picture_is_alike block real
+
+        changed : Alike picture before
+        changed = rewritten_alike picture_aims picture_real old
+
+        before_is_alike : Alike g.memory before
+        before_is_alike = alike_then picture_is_alike changed
+
+        before_becomes : Becomes setting own.memory own.bytes before bytes
+        before_becomes = own_becomes (
+            alike_becomes before_is_alike setting g.flat bytes λ address.
+              by_test (in_range word address)
+                (λ inside. inr (block,
+                  shape_has (before_is_alike.shape block) address
+                    ∙ aimed_has aims real address inside))
+                λ outside. inl (is_flat address outside))
+
+        before_agrees : Agree Describes before bytes
+        before_agrees = agree_each Describes before bytes λ other address has.
+            let had = sym (shape_has (changed.shape other) address) ∙ has in
+            elim (rewritten_byte picture_aims picture_real old other address λ inside.
+              (picture_space build g away.core).disjoint other block address had
+                (aimed_has picture_aims picture_real address inside)) [
+                  | inl (inside, is_old) ↦
+                      transport
+                        (sym λ i. Encodes Describes before (is_old i) (is_seen address inside i))
+                        (alike_encodes before_is_alike Describes (old (address - pointer.address))
+                          (seen_by g.real id address) (old_means address inside))
+                  | inr (outside, same) ↦
+                      transport
+                        (sym λ i. Encodes Describes before (same i) (is_flat address outside i))
+                        (alike_encodes changed Describes ((block_at picture other).contents address)
+                          (g.flat address)
+                          (agree_at Describes picture g.flat (picture_agrees build g away.core)
+                            other address had))
+                ]
+
+        before_is_well_formed : IsWellFormed setting before bytes
+        before_is_well_formed =
+            space_is_well_formed
+              (space_reshaped (picture_space build g away.core) before changed.shape
+                λ other exposed.
+                  grind_qf only (sym (rewritten_exposed picture_aims old other) ∙ exposed))
+              id own.region away.settled.has_region bytes
+              (λ address.
+                by_test (in_range word address)
+                  (λ inside.
+                    omega
+                      (is_seen address inside, seen_is_byte g.real away.core.real_bytes id address))
+                  λ outside. omega (is_flat address outside, away.core.has_bytes address))
+              λ address n is_n.
+                outside_is_flat address (rw is_n) ∙ away.core.has_image address n is_n
+
+        -- `memory` is the picture once MIR has made the access.
+        mod _ (memory : Memory) (alike : Alike g.memory memory)
+            (has_word : (address : ℕ)
+              → in_range word address ≡ true
+              → (block_at memory block).contents address
+                ≡ left_by wrote old (address - pointer.address)) where
+          new_means : (actual : ℕ → ℕ)
+              → Agree Describes memory actual
+              → {result : Option Bytes} → wrote ≡ result
+              → MeansAt (ledger_of build g) word (left_by result old) actual
+          new_means actual agree {result} is_result address inside =
+              alike_encodes (alike_back alike) Describes
+                (left_by result old (address - pointer.address)) (actual address)
+                (subst (λ it. Encodes Describes memory it (actual address))
+                  (has_word address inside ∙ λ i.
+                    left_by (is_result i) old (address - pointer.address))
+                  (agree_at Describes memory actual agree block address
+                    (shape_has (alike.shape block) address ∙ aimed_has aims real address inside)))
+
+          unchanged :
+              wrote ≡ none
+              → (actual : ℕ → ℕ) (address : ℕ) → Agree Describes memory actual
+              → lets_write rights address ≡ true
+              → actual address ≡ seen_by g.real id address
+          unchanged nothing actual address agree allowed =
+              let it = is_written address allowed in
+              number_has_one_encoding Describes g.memory g.memory (old (address - pointer.address))
+                (actual address) (seen_by g.real id address)
+                (digits_are_numbers size old (address - pointer.address)
+                  (sym (
+                      ap (λ test. not test || is_some (read_number little_endian size old))
+                        ((access_fits setting order o is_locked word).unwritten old nothing it.0).0)
+                    ∙ is_number)
+                  (grind_qf only it.1))
+                (new_means actual agree nothing address it.1) (old_means address it.1)
+
+          alone_or_unchanged :
+              ((address : ℕ)
+                → lets_write rights address ≡ true
+                → WritesAlone build whole id address)
+              ⊎ ((is_update rights ≡ true)
+                  × ((actual : ℕ → ℕ) (address : ℕ)
+                      → Agree Describes memory actual
+                      → lets_write rights address ≡ true
+                      → actual address ≡ bytes address))
+          alone_or_unchanged = elim (option_cases wrote) [
+            | inr (_, something) ↦ inl λ address allowed.
+                let it = is_written address allowed in
+                word_is_written_alone build whole id own shared found agrees aims real
+                  (is_some wrote) clear address it.1 (ap is_some something) (writable it.0)
+            | inl nothing ↦
+                by_test (may_write o)
+                  (λ is_write.
+                    inr
+                      (((access_fits setting order o is_locked word).unwritten old nothing
+                          is_write).1,
+                        λ actual address agree allowed.
+                          unchanged nothing actual address agree allowed
+                          ∙ sym (is_seen address (is_written address allowed).1)))
+                  λ is_load. inl λ address allowed.
+                    absurd (false≢true (sym is_load ∙ (is_written address allowed).0))
+          ]
+
+          mod _ (action : Action) (tags : Tags) (permits : Permits rights action)
+              (can : CanAct g.real id action)
+              (agree : Agree Describes memory (patched (written_by action) bytes)) where
+            abbrev patch : Patch
+            patch = written_by action
+
+            is_allowed :
+                (address : ℕ) → is_some (patch address) ≡ true → lets_write rights address ≡ true
+            is_allowed address is_new =
+                sym
+                  (writes_all (atomic_access setting order o is_locked word) action permits address)
+                ∙ is_new
+
+            covers_word : may_write o ≡ true → Covers patch word
+            covers_word is_write address =
+                writes_all (atomic_access setting order o is_locked word) action permits address
+                ∙ (access_fits setting order o is_locked word).write address
+                ∙ ap (λ it. it && in_range word address) is_write
+
+            unwritten : (flat : ℕ → ℕ) (address : ℕ)
+                → in_range word address ≡ false
+                → patched patch flat address ≡ flat address
+            unwritten flat address outside = elim (patched_cases patch address) [
+              | inl (_, is_n, _) ↦ absurd (false≢true
+                    (sym outside ∙ (is_written address (is_allowed address (ap is_some is_n))).1))
+              | inr (_, same) ↦ same flat
+            ]
+
+            writes_back : wrote ≡ none → Holds (seen_by g.real id) patch
+            writes_back nothing address n is_n =
+                sym (
+                  unchanged nothing (patched patch bytes) address agree
+                    (is_allowed address (ap is_some is_n)))
+                ∙ rw is_n
+
+            had_to_write : (new : Bytes) → wrote ≡ some new → may_write o ≡ true
+            had_to_write _ something =
+                (access_fits setting order o is_locked word).wrote old (ap is_some something)
+
+            writes_new : (new : Bytes)
+                → wrote ≡ some new
+                → MeansAt (ledger_of build g) word new (patched patch g.flat)
+            writes_new new something address inside =
+                subst (Encodes Describes g.memory (new (address - pointer.address)))
+                  (patched_alike patch bytes g.flat address
+                    (covers_word (had_to_write new something) address ∙ inside))
+                  (new_means (patched patch bytes) agree something address inside)
+
+            sources : (other : ThreadId) (address : ℕ)
+                → is_buffered (after_action g.real id action) other address ≡ true
+                → (is_buffered g.real other address ≡ true)
+                  ⊎ ((may_write o ≡ true) × (in_range word address ≡ true))
+            sources other address waiting =
+                elim (buffered_after g.real id action other address waiting) [
+                  | inl earlier ↦ inl earlier
+                  | inr (_, is_new, _) ↦ inr (is_written address (is_allowed address is_new))
+                ]
+
+            abbrev Renewed : World → Memory → Type 0
+            Renewed world last =
+                OnceRenewed build (Shared build)
+                  (record whole {
+                    world = record world { memory = last };
+                    real = after_action g.real id action;
+                    tags = tags;
+                  })
+                  id
+                  (record own {
+                    memory = memory;
+                    touched = [];
+                    bytes = patched patch bytes;
+                    tables = whole.tables;
+                  })
+                  λ _. Unit
+
+            renew : (world : World) (last : Memory) (flat : ℕ → ℕ)
+                → Alike g.memory last
+                → ((address : ℕ) → in_range word address ≡ false → flat address ≡ g.flat address)
+                → Away build
+                    (record g {
+                      memory = last;
+                      history = world.history;
+                      real = after_action g.real id action;
+                      tags = tags;
+                      flat = flat;
+                    })
+                    whole.locals id own.region own.spare
+                → Renewed world last
+            renew world last flat still same is_away =
+                acquire build
+                  (record whole {
+                    world = record world { memory = last };
+                    real = after_action g.real id action;
+                    tags = tags;
+                  })
+                  (record (ghost_of g) { flat = flat }) id
+                  (record own {
+                    memory = memory;
+                    touched = [];
+                    bytes = patched patch bytes;
+                    tables = whole.tables;
+                  })
+                  (λ _. Unit) is_away
+                  (alike_becomes (alike_then (alike_back alike) still) setting (patched patch bytes)
+                    flat
+                    λ address.
+                      by_test (in_range word address)
+                        (λ inside. inr (block,
+                          shape_has (still.shape block) address
+                            ∙ aimed_has aims real address inside))
+                        λ outside. inl (
+                          same address outside
+                          ∙ sym (unwritten bytes address outside ∙ is_flat address outside)))
+                  λ _ _. tt
+
+            renewed_after : (world : World)
+                → Appends id
+                    (atomic_at (location_at block word) (is_some wrote))
+                    g.history world.history
+                → Follows action tags world
+                → Renewed world world.memory
+            renewed_after world appends (inl (same_memory, holds)) =
+                subst (Renewed world) (sym same_memory) (
+                  renew world g.memory g.flat (alike_itself g.memory) (λ _ _. refl)
+                    (away_rebuffered build g world.history (after_action g.real id action) tags away
+                      holds
+                      (λ other home address.
+                        others_still_miss id other _ g.history world.history home address appends)
+                      (action_keeps_bytes g.real id action can away.core.real_bytes)
+                      λ other address waiting. elim (sources other address waiting) [
+                        | inl earlier ↦ inl earlier
+                        | inr (is_write, inside) ↦
+                            inr (block, aimed_has aims real address inside, writable is_write)
+                      ]))
+            renewed_after world appends (inr (new, something, stored, holds)) =
+                let did_write = ap is_some something in
+                let is_write = had_to_write new something in
+                subst (Renewed world)
+                  (done_injective (sym (store_writable aims (writable is_write) new) ∙ stored))
+                  (renew world (rewritten g.memory block word new) (patched patch g.flat)
+                    (rewritten_alike aims real new) (unwritten g.flat)
+                    (away_rewritten build whole id own shared found agrees aims real new patch
+                      world.history (after_action g.real id action) tags
+                      (subst (IsClear build whole id own shared found agrees aims real) did_write
+                        clear)
+                      (covers_word is_write) (writable is_write) (writes_new new something)
+                      can.writes_bytes
+                      (subst
+                        (λ it.
+                          Appends id (atomic_at (location_at block word) it) g.history
+                            world.history)
+                        did_write appends)
+                      holds (action_keeps_bytes g.real id action can away.core.real_bytes)
+                      λ other address waiting. elim (sources other address waiting) [
+                        | inl earlier ↦ inl earlier
+                        | inr it ↦ inr it.1
+                      ]))
+
+          access_law : (next : AtomicAnswer o → Computation) (callers : List Caller)
+              → perform_atomic
+                  (at_builtin (on_world (atomic order o pointer size)) next callers)
+                  before
+                ≡ done (resumed (next (atomic_answer o old)) callers, memory)
+              → ((action : Action) (tags : Tags)
+                  → Permits rights action
+                  → CanAct g.real id action
+                  → RetagsFor build whole id action tags
+                  → (wrote ≡ none → Holds (seen_by g.real id) (written_by action))
+                  → ((new : Bytes)
+                      → wrote ≡ some new
+                      → MeansAt (ledger_of build g) word new (patched (written_by action) g.flat))
+                  → (world : World) × Performs build whole id
+                      (atomic order o pointer size)
+                      (atomic_answer o old)
+                      world
+                    × Appends id
+                        (atomic_at (location_at block word) (is_some wrote))
+                        g.history world.history
+                    × Follows action tags world)
+              → AtomicLaw
+                  (atomic order o pointer size)
+                  next callers
+                  (atomic_access setting order o is_locked word)
+          access_law _ _ is_done on_action =
+              (record {
+                memory = before;
+                bytes = bytes;
+                may_become = before_becomes;
+                agree = before_agrees;
+              },
+                atomic_answer o old, memory, before_is_well_formed,
+                λ address cached.
+                  outside_is_flat address (grind_qf only cached)
+                  ∙ away.core.has_cache address cached,
+                is_done,
+                λ address allowed.
+                  word_is_read_alone build whole id own shared found agrees aims real
+                    (is_some wrote) clear address
+                    ((access_fits setting order o is_locked word).read address allowed),
+                λ address allowed.
+                  let it = is_written address allowed in
+                  ((byte_is_mapped away.core.space block address
+                      (aimed_has aims real address it.1)).2
+                    (writable it.0)).0,
+                alone_or_unchanged,
+                λ address allowed. sym (
+                  is_seen address
+                    ((access_fits setting order o is_locked word).read address allowed)),
+                λ action tags permits can retags agree.
+                  let it =
+                    on_action action tags permits can retags
+                      (writes_back action tags permits can agree)
+                      (writes_new action tags permits can agree) in
+                  (it.0, it.1, renewed_after action tags permits can agree it.0 it.2 it.3))
+
+    on_access :
+        (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ)
+        (next : AtomicAnswer o → Computation) (callers : List Caller) (is_locked : Bool)
+        (block : BlockId)
+        → Aims g.memory pointer size block
+        → is_real (block_at g.memory block) ≡ true
+        → IsDefined build whole id (atomic order o pointer size)
+        → AtomicLaw
+            (atomic order o pointer size)
+            next callers
+            (atomic_access setting order o is_locked (range pointer.address size))
+    on_access order o pointer size next callers is_locked block aims real defined =
+        let (old, beyond, (age, after, went), (clear, given_means)) =
+          lands_atomically g.real g.tags (ledger_of build g) away.core.landing id let_go whole.world
+            refl pointer block setting order o size is_locked _
+            (is_placed build whole id own shared found agrees aims real) (load_aimed aims)
+            defined in
+        let part = range pointer.address size in
+        let given = given_means (
+          word_is_encoded build whole id own shared found agrees aims real
+            (is_some (written little_endian o size old)) clear) in
+        let is_number = finds_number id order o pointer size age old whole.world after went in
+        let writable : may_write o ≡ true → (block_at g.memory block).writable ≡ true = λ is_write.
+          can_store_writable aims
+            (when_done _ _ went (atomic_stores id order o pointer size age whole.world is_write)) in
+        let alike =
+          before_is_alike order o pointer size is_locked block old aims real clear given.0 is_number
+            writable in
+        let step =
+          picture_step (aims_alike aims alike) (alike_real alike block real) order o next callers
+            old
+            (ap (word_in part) (rewritten_here (aims_alike aims picture_is_alike) old)
+              ∙ word_in_overwritten part old (block_at picture block).contents beyond)
+            is_number λ is_write. (alike.shape block).writable ∙ writable is_write in
+        access_law order o pointer size is_locked block old aims real clear given.0 is_number
+          writable step.after (alike_then alike step.alike) step.has_word next callers step.is_done
+          given.1
+
+    pub shared_on_atomic :
+        (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+        (kind : Access)
+        → IsAtomic setting own.memory (at_builtin (on_world request) next callers) kind
+        → IsDefined build whole id request
+        → AtomicLaw request next callers kind
+    shared_on_atomic _ _ _ _ = by_cases
+      where
+        Law : Thread → Access → Type 0
+        Law (at_builtin (on_world request) next callers) kind =
+            IsDefined build whole id request → AtomicLaw request next callers kind
+        Law _ _ = Unit
+
+        by_cases : {thread : Thread} {kind : Access}
+            → IsAtomic setting own.memory thread kind
+            → Law thread kind
+        by_cases
+              (is_atomic {order} {o} {pointer} {size} {next} {callers} is_shared divides
+                is_locked) =
+            λ defined.
+              let aims =
+                load_aims g.memory pointer size (divisor_is_positive size divides)
+                  λ never. defined 0 (atomic_loads id order o pointer size whole.world never) in
+              on_access order o pointer size next callers is_locked aims.0 aims.1
+                (aimed_is_real build whole id own shared found agrees is_shared aims.1) defined
+        by_cases (is_fence {address} {next} {callers} is_mine) =
+            λ _. on_fence next callers address is_mine

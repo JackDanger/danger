@@ -1,0 +1,123 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a piece of antt text ends. Braces don't count in what antt reads as a comment, a string, a
+-- byte or an escaped name. A step gives the next mode, and how many more bytes go with the first.
+-- The mode is `Gap` where a word may start, and `Word` inside one.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.base.specs.Text use Text
+from Rattle.syntax.specs.Tokens use after_comment
+from Rattle.syntax.types use antt_text-Mode as Mode
+from RattleLanguage.Options use any
+from RattleLemmas.Lists use get_or_zero
+from RattleLemmas.Options use and_then
+from RattleLemmas.Tests use if◌then◌else◌, ◌==◌
+from RattleLemmas.Text use codes
+from native.Bool use eqb, leb
+from native.List use drop, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+
+abbrev pub is_code : Mode → Bool
+is_code Mode.Gap = true
+is_code Mode.Word = true
+is_code _ = false
+
+-- A byte right behind a dot has no delimiter in it, so it is read as a word.
+abbrev pub step_in_word : (first second third : ℕ) → Mode × ℕ
+step_in_word first second third =
+    if first == b'{' && second == b'-' then (Mode.BlockComment 0, 1)
+    else if first == 0x22 then (Mode.InString, 0)
+    else if first == 0xc2 && second == 0xab then (Mode.EscapedName, 1)  -- «
+    else if first == 0xe2 && second == 0xa6 && (third == 0x83 || third == 0x84) then (Mode.Gap, 2)  -- ⦃ ⦄
+    else if first == b'.' && second == b'b' && third == 0x27 then (Mode.Word, 0)
+    else if any (eqb first) (codes " \n(){}.;,@") then (Mode.Gap, 0)
+    else (Mode.Word, 0)
+
+abbrev pub is_plain_byte : ℕ → Bool
+is_plain_byte byte = leb b' ' byte && leb byte b'~' && not (byte == 0x27) && not (byte == b'\\')
+
+-- One like `\x41` has only letters and digits, so it passes as part of a word.
+abbrev pub is_escape : (first second : ℕ) → Bool
+is_escape first second = first == b'\\' && any (eqb second) (codes "\\\"'nrt0")
+
+abbrev pub ends_word : (first second third : ℕ) → Bool
+ends_word first second third =
+    any (eqb first) (codes " \n(){}.;,@\"")
+    || first == 0xc2 && (second == 0xab || second == 0xbb)  -- « »
+    || first == 0xe2 && second == 0xa6 && (third == 0x83 || third == 0x84)  -- ⦃ ⦄
+
+abbrev pub closes_literal : Text → (at : ℕ) → Bool
+closes_literal text at =
+    get_or_zero text at == 0x27
+    && ends_word (get_or_zero text (at + 1)) (get_or_zero text (at + 2)) (get_or_zero text (at + 3))
+
+-- How many bytes lie between a byte's `b` and its closing quote. It is 0 if no such word starts here,
+-- since any other `b'` starts a name.
+unfoldable pub literal_len : Text → (start : ℕ) → ℕ
+literal_len text start =
+    let third = get_or_zero text (start + 2) in
+    if not (get_or_zero text start == b'b') || not (get_or_zero text (start + 1) == 0x27) then 0
+    else if is_plain_byte third && closes_literal text (start + 3) then 2
+    else if is_escape third (get_or_zero text (start + 3)) && closes_literal text (start + 4) then 3
+    else 0
+
+abbrev pub step_in_gap : (first second third literal : ℕ) → Mode × ℕ
+step_in_gap first second third literal =
+    if first == b'-' && second == b'-' then (Mode.LineComment, 0)
+    else if not (literal == 0) then (Mode.Word, literal)
+    else step_in_word first second third
+
+abbrev pub step_in_comment : (outer first second : ℕ) → Mode × ℕ
+step_in_comment outer first second =
+    if first == b'{' && second == b'-' then (Mode.BlockComment (outer + 1), 1)
+    else if first == b'-' && second == b'}'
+    then (if outer == 0 then Mode.Gap else Mode.BlockComment (outer - 1), 1)
+    else (Mode.BlockComment outer, 0)
+
+unfoldable pub antt_step : Mode → (first second third literal : ℕ) → Mode × ℕ
+antt_step Mode.Gap first second third literal = step_in_gap first second third literal
+antt_step Mode.Word first second third _ = step_in_word first second third
+antt_step (Mode.BlockComment outer) first second third _ = step_in_comment outer first second
+antt_step Mode.LineComment first second third _ =
+    (if first == b'\n' then Mode.Gap else Mode.LineComment, 0)
+antt_step Mode.InString first second third _ =
+    if first == b'\n' || first == 0x22
+    then (Mode.Gap, 0)
+    else (Mode.InString, if first == b'\\' && not (second == b'\n') then 1 else 0)
+antt_step Mode.EscapedName first second third _ =
+    if first == b'\n' then (Mode.Gap, 0)
+    else if first == 0xc2 && second == 0xbb then (Mode.Gap, 1)  -- »
+    else (Mode.EscapedName, 0)
+
+-- The index past the brace that closes `depth` open ones. The first `ignored` bytes don't count.
+unfoldable pub close_antt : Mode → (ignored depth index : ℕ) → Text → Option ℕ
+close_antt mode ignored depth index [] = None
+close_antt mode (suc ignored) depth index (_ ∷ rest) =
+    close_antt mode ignored depth (index + 1) rest
+close_antt mode zero depth index (byte ∷ rest) =
+    let opens = is_code mode && byte == b'{' && not (get_or_zero rest 0 == b'-') in
+    let closes = is_code mode && byte == b'}' in
+    let literal = literal_len (byte ∷ rest) 0 in
+    let next = antt_step mode byte (get_or_zero rest 0) (get_or_zero rest 1) literal in
+    let new_depth = if opens then depth + 1 else if closes then depth - 1 else depth in
+    let later = close_antt next.0 next.1 new_depth (index + 1) rest in
+    if closes && depth == 1 then Some (index + 1) else later
+
+abbrev pub matched_len : Text → Option ℕ
+matched_len text = close_antt Mode.Gap 0 1 1 (drop 1 text)
+
+abbrev pub line_len : Text → ℕ
+line_len text = length text - length (after_comment text)
+
+-- antt's layout compares the columns of a term's lines. So text of several lines must start on the
+-- line after its brace. Then the text itself holds every column, and moving it keeps its meaning.
+abbrev pub holds_its_columns : Text → (len : ℕ) → Bool
+holds_its_columns text len =
+    get_or_zero text 1 == b'\n' || get_or_zero text 1 == b'\r' || leb len (line_len text)
+
+-- The length of the `{ .. }` that a text starts with.
+unfoldable pub antt_len : Text → Option ℕ
+antt_len text =
+    and_then (λ len. if holds_its_columns text len then Some len else None) (matched_len text)

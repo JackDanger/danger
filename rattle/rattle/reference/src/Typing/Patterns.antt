@@ -1,0 +1,279 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Patterns. Their variables are declared first, so alternatives share them.
+
+from Rattle.body.specs.Syntax use Variable
+from Rattle.body.specs.Types use Access, shared, unique
+from Rattle.limits.specs.TheConstants use TUPLE_WIDTH
+use Rattle.syntax.specs.Ast
+from Rattle.syntax.specs.Ast use Ast
+from RattleReference.Names.Items use Id
+from RattleReference.Names.Outlines use access_of, lone
+from RattleReference.Prelude use
+    Bool, List, Option, Text, [], all, any, are_distinct, distinct, done, expect, false, filter,
+    filter_map, find, get_elem?, invalid, is_empty, is_some, length, lift, list_of, map, no_fuel,
+    none, not, numbered, position, pure, require, same_text, skip, some, suc, take, true,
+    try_filter, try_flat_map, try_map, undecided, unwrap_or, when, without, zero, ℕ, if◌then◌else◌,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌, ◌≤◌
+from RattleReference.Traits use ParamEnv
+from RattleReference.Types use
+    Ty, fuel, has_head, inner_tuples, is_unknown, leaf, of_array, of_number, of_slice, of_tuple,
+    part, reference_ty, slice_ty, tuple_fields, tuple_of
+from RattleReference.Typing.Literals use is_scalar, is_unsized
+from RattleReference.Typing.Tree use
+    Expr, Mode, Pattern, Sort, Tree, absent, apply, between, binding, by_ref, by_value, call,
+    construct, either, elements, equal_to, nil, operation, pointee, present, to_many, variant, wild
+mod Patterns (env : ParamEnv) (here : Id) where
+from RattleReference.Names.Lookups env.items here use a_constructor, lone_name, struct_of, value_of
+from RattleReference.Typing.Calls env here use path_value
+from RattleReference.Typing.Coercions env use as_reference, coerce, reference
+from RattleReference.Typing.Fields env here use field_named, positional_fields, variant_of
+from RattleReference.Typing.Operators env use literal_of
+from RattleReference.Typing.Rules env use
+    Rule, equate, instantiate, known, known_type, new_number, unknown
+
+pub record Name : Type 0 where
+  pub text : Text
+  pub variable : Variable
+  pub type : Ty
+
+abbrev pub name_in : List Name → Text → Option Name
+name_in names word = find (λ it. same_text word it.text) names
+
+abbrev binds : Text → Rule Bool
+binds name = do pure (not (is_some (← lift (lone_name name))))
+
+-- The variable that a path pattern binds, if any.
+abbrev as_variable : Ast Ast.path → Rule (List Text)
+as_variable path = try_filter (filter_map lone [ path ]) binds
+
+-- Each name that a pattern binds, and whether it says `ref`.
+abbrev pub bound_by : {s : Ast.Sort} → Ast s → Rule (List (Text × Bool))
+bound_by (Ast.binding is_ref _ name) = pure [ (name, is_ref) ]
+bound_by (Ast.path_pattern path) = do pure (map (λ it. (it, false)) (← as_variable path))
+bound_by (Ast.or_pattern several) = do
+  all_names ← bound_by several
+  let names = distinct same_text (map (λ it. it.0) all_names)
+  require (length all_names == length names * length (list_of several)) "alternatives bind unalike"
+  pure (map (λ name. (name, any (λ it. it.1) all_names)) names)
+bound_by (Ast.at_pattern outer inner) = do pure ((← bound_by outer) ++ (← bound_by inner))
+bound_by (Ast.cons first rest) = do pure ((← bound_by first) ++ (← bound_by rest))
+bound_by (Ast.reference_pattern _ inner) = bound_by inner
+bound_by (Ast.tuple_pattern inner) = bound_by inner
+bound_by (Ast.slice_pattern inner) = bound_by inner
+bound_by (Ast.variant_pattern _ inner) = bound_by inner
+bound_by (Ast.struct_pattern _ inner _) = bound_by inner
+bound_by (Ast.field_pattern _ inner) = bound_by inner
+bound_by _ = pure []
+
+-- A pattern's rule is given the type of its value, and how a plain name binds.
+abbrev Matcher : Type 0
+Matcher = Ty → Mode → Rule Pattern
+
+abbrev behind : Access → Mode → Mode
+behind _ (by_ref _ shared) = by_ref false shared
+behind access _ = by_ref false access
+
+-- A pattern that looks at its value goes through any references, and then binds by reference.
+abbrev through : (steps : ℕ) → Matcher → Matcher
+through zero _ _ _ = no_fuel
+through (suc steps) matcher type mode = known type >>= elim [
+  | reference_ty access σ ↦ do pure (pointee type (← through steps matcher σ (behind access mode)))
+  | τ ↦ matcher τ mode
+]
+
+abbrev through_slice : Matcher → Matcher
+through_slice matcher = through fuel λ τ mode. elim (as_reference τ) [
+  | some (access, σ) ↦ do pure (pointee τ (← matcher σ (behind access mode)))
+  | none ↦ matcher τ mode
+]
+
+abbrev through_all_but_last : (steps : ℕ) → Matcher → Matcher
+through_all_but_last zero _ _ _ = no_fuel
+through_all_but_last (suc steps) matcher type mode = known type >>= λ τ. elim (as_reference τ) [
+  | some (_, σ) ↦
+      if not (is_some (as_reference σ))
+      then matcher τ mode
+      else do pure (pointee τ (← through_all_but_last steps matcher σ mode))
+  | none ↦ matcher τ mode
+]
+
+abbrev only_by_value : Mode → Rule Unit
+only_by_value by_value = done
+only_by_value _ = invalid "a pattern already binds by reference"
+
+abbrev constant : Ast Ast.pat → Rule Expr
+constant (Ast.literal_pattern is_negative token) = literal_of is_negative token
+constant (Ast.path_pattern path) = lift (value_of path) >>= path_value >>= elim [
+  | apply τ (call id types) _ ↦ pure (operation τ (call id types) [])
+  | _ ↦ invalid "not a constant"
+]
+constant _ = invalid "not a constant"
+
+abbrev range_end : Ty → Ast (Ast.maybe Ast.pat) → Rule (Tree (Sort.maybe Sort.expr))
+range_end τ (Ast.some it) = do pure (present (← constant it >>= coerce τ))
+range_end τ _ = pure absent
+
+abbrev in_range :
+    (low : Ast (Ast.maybe Ast.pat)) (is_inclusive : Bool) (high : Ast (Ast.maybe Ast.pat)) → Matcher
+in_range Ast.none _ Ast.none = λ _ _. invalid "a range has no end"
+in_range _ true Ast.none = λ _ _. invalid "`..=` has no end"
+in_range low is_inclusive high =
+    through fuel λ τ _. do pure (between τ (← range_end τ low) is_inclusive (← range_end τ high))
+
+-- A constant that is a reference, such as a string, is compared as one.
+abbrev is_constant : Expr → Matcher
+is_constant value = through_all_but_last fuel λ τ mode. do
+  if is_some (as_reference (← known_type value))
+      then (do pure (equal_to τ (← coerce τ value)))
+      else through fuel
+          (λ σ _. do
+            it ← coerce σ value
+            let only = present it
+            pure (if is_scalar (← known σ) then between σ only true only else equal_to σ it))
+          τ mode
+
+abbrev with_fields : (type : Ty) (which : ℕ) → List ((ℕ × Ty) × Matcher) → Matcher
+with_fields type which fields = through fuel λ τ mode. do
+  equate type τ
+  let numbers = map (λ it. it.0.0) fields
+  require (are_distinct ◌==◌ numbers) "a field is named twice"
+  pure (variant τ which numbers (to_many (← try_map fields λ (it, matcher). matcher it.1 mode)))
+
+abbrev one_value : Ast Ast.path → Matcher
+one_value path τ mode = lift (value_of path) >>= path_value >>= elim [
+  | apply σ (construct which _ _) _ ↦ with_fields σ which [] τ mode
+  | _ ↦ do is_constant (← constant (Ast.path_pattern path)) τ mode
+]
+
+-- A `..` is `none`.
+abbrev by_position : List (ℕ × Ty) → List (Option Matcher) → Rule (List ((ℕ × Ty) × Matcher))
+by_position fields (none ∷ rest) = do
+  require (all is_some rest) "a pattern has `..` twice"
+  by_position (skip (length fields - length rest) fields) rest
+by_position (first ∷ fields) (some it ∷ rest) = do pure ((first, it) ∷ (← by_position fields rest))
+by_position [] [] = pure []
+by_position _ _ = invalid "the wrong number of fields"
+
+abbrev with_nested_fields : Ty → (inner : List Ty) → List ((ℕ × Ty) × Matcher) → Matcher
+with_nested_fields τ [] fields = with_fields τ 0 fields
+with_nested_fields τ (rest ∷ inner) fields =
+    let Field = (ℕ × Ty) × Matcher in
+    let is_later = λ (it : Field). TUPLE_WIDTH ≤ it.0.0 in
+    let later : List Field =
+      map (λ (it : Field). ((it.0.0 - TUPLE_WIDTH, it.0.1), it.1)) (filter is_later fields) in
+    let last : List Field =
+      if is_empty later
+      then []
+      else [ ((TUPLE_WIDTH, rest), with_nested_fields rest inner later) ] in
+    with_fields τ 0 (without is_later fields ++ last)
+
+abbrev of_tuple_type : List (Option Matcher) → Matcher
+of_tuple_type inner = through fuel λ τ mode. do
+  require (all is_some inner || not (is_unknown τ)) "a type has to be known here"
+  σ ← if has_head of_tuple τ then pure τ else do pure (tuple_of (← try_map inner λ _. unknown))
+  with_nested_fields σ (inner_tuples σ) (← by_position (numbered (tuple_fields σ)) inner) τ mode
+
+abbrev is_rest : Ast Ast.pat → Bool
+is_rest Ast.rest_pattern = true
+is_rest (Ast.at_pattern _ Ast.rest_pattern) = true
+is_rest _ = false
+
+-- Each pattern comes with whether it is the `..`.
+abbrev of_elements : List (Bool × Matcher) → Matcher
+of_elements inner τ mode = do
+  require (has_head of_array τ || has_head of_slice τ) "not an array or a slice"
+  let count = unwrap_or (position (λ it. it.0) inner) (length inner)
+  let each = λ (some_inner : List (Bool × Matcher)).
+      try_map some_inner
+        λ it. do require (not it.0) "a pattern has `..` twice" >> it.1 (part τ 0) mode
+  front ← each (take count inner)
+  back ← each (skip (count + 1) inner)
+  elim (get_elem? inner count) [
+    | some it ↦ do
+      rest ← it.1 (slice_ty (part τ 0)) mode
+      when (has_head of_array τ && elim rest [ binding _ _ by_value _ ↦ true | _ ↦ false ])
+          (undecided "the rest of an array, by value")
+      pure (elements τ (to_many front) (present rest) (to_many back))
+    | none ↦ do
+      when (has_head of_array τ) (equate (part τ 1) (leaf (of_number count)))
+      pure (elements τ (to_many front) absent nil)
+  ]
+
+mod _ (names : List Name) where
+  abbrev bind_as : Text → Mode → Ty → Rule Pattern
+  bind_as word mode τ = do
+    name ← expect "no such variable" (name_in names word)
+    equate name.type (elim mode [ by_ref _ access ↦ reference access τ | by_value ↦ τ ])
+    pure (binding (if is_unsized τ then name.type else τ) name.variable mode (wild τ))
+
+  abbrev mutual
+    matcher_of : Ast Ast.pat → Matcher
+    matcher_of Ast.wildcard τ _ = pure (wild τ)
+    matcher_of (Ast.binding is_ref access name) τ mode = do
+      require (← binds name) "a variable has an item's name"
+      when (is_ref || access.is_mutable || access.is_pinned) (only_by_value mode)
+      if is_ref
+          then do bind_as name (by_ref true (← lift (access_of access))) τ
+          else bind_as name mode τ
+    matcher_of (Ast.at_pattern outer inner) τ mode = matcher_of outer τ mode >>= elim [
+      | binding σ x how _ ↦ do pure (binding σ x how (← matcher_of inner τ mode))
+      | _ ↦ invalid "`@` follows no variable"
+    ]
+    matcher_of (Ast.path_pattern path) τ mode =
+        as_variable path >>= elim [ name ∷ _ ↦ bind_as name mode τ | [] ↦ one_value path τ mode ]
+    matcher_of (Ast.range_pattern low is_inclusive high) τ mode =
+        in_range low is_inclusive high τ mode
+    matcher_of (Ast.reference_pattern is_mutable inner) τ mode = do
+      σ ← elim (as_reference (← known τ)) [ some (_, it) ↦ pure it | none ↦ unknown ]
+      only_by_value mode >> equate τ (reference (if is_mutable then unique else shared) σ)
+      pure (pointee τ (← matcher_of inner σ by_value))
+    matcher_of (Ast.or_pattern several) τ mode = alternatives several τ mode
+    matcher_of (Ast.tuple_pattern inner) τ mode = of_tuple_type (listed inner) τ mode
+    matcher_of (Ast.variant_pattern path inner) τ mode = lift (value_of path) >>= elim [
+      | a_constructor type which _ ↦ do
+        σ ← instantiate type
+        fields ← by_position (numbered (← positional_fields σ which)) (listed inner)
+        with_fields σ which fields τ mode
+      | _ ↦ invalid "not a constructor"
+    ]
+    matcher_of (Ast.struct_pattern path inner has_rest) τ mode = do
+      (type, which) ← lift (struct_of path)
+      σ ← instantiate type
+      fields ← try_map (by_name inner) λ (name, it). do pure ((← field_named σ which name), it)
+      require (has_rest || length fields == length (← variant_of σ which).fields) "a missing field"
+      with_fields σ which fields τ mode
+    matcher_of (Ast.slice_pattern inner) τ mode =
+        through_slice (of_elements (items_of inner)) τ mode
+    matcher_of Ast.rest_pattern τ _ = pure (wild τ)
+    matcher_of other τ mode = do is_constant (← constant other) τ mode
+
+    alternatives : Ast (Ast.many Ast.pat) → Matcher
+    alternatives (Ast.cons last Ast.nil) τ mode = matcher_of last τ mode
+    alternatives (Ast.cons first rest) τ mode = do
+      pure (either τ (← matcher_of first τ mode) (← alternatives rest τ mode))
+    alternatives _ _ _ = invalid "no alternatives"
+
+    listed : Ast (Ast.many Ast.pat) → List (Option Matcher)
+    listed (Ast.cons Ast.rest_pattern rest) = none ∷ listed rest
+    listed (Ast.cons first rest) = some (matcher_of first) ∷ listed rest
+    listed _ = []
+
+    items_of : Ast (Ast.many Ast.pat) → List (Bool × Matcher)
+    items_of (Ast.cons first rest) = (is_rest first, matcher_of first) ∷ items_of rest
+    items_of _ = []
+
+    by_name : Ast (Ast.many Ast.field_pat) → List (Text × Matcher)
+    by_name (Ast.cons (Ast.field_pattern name first) rest) = (name, matcher_of first) ∷ by_name rest
+    by_name _ = []
+
+abbrev pub declare_all : List (Ast Ast.pat) → Rule (List Name)
+declare_all patterns = do
+  let words = map (λ it. it.0) (← try_flat_map patterns bound_by)
+  require (are_distinct same_text words) "a name is bound twice"
+  try_map words
+      λ word. do pure (record { text = word; variable = (← new_number); type = (← unknown) })
+
+abbrev pub pattern_of : List Name → Ast Ast.pat → Ty → Rule Pattern
+pattern_of names left τ = matcher_of names left τ by_value

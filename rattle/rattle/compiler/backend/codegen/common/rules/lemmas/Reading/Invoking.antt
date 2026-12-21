@@ -1,0 +1,425 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rule for a statement that calls a function.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+use Rattle.o3_interface.specs.Names as Names
+from Rattle.o3_interface.specs.Names use Place, gives_up, is_jump
+from Rattle.o3_rules.specs.Lemmas.Calls use by_calling, by_overflowing
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use assuming
+from Rattle.o3_rules.specs.Lemmas.Reading.Finishing use finish_computed
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use
+    as_tree, is_now, knowing, later_again, reserving-bind, unless_fault, unless_faults
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use both_last, lasts_longer, seeing
+from Rattle.o3_tracking.specs.Activation use IsOwn, Passed, Sees, setting
+from Rattle.o3_tracking.specs.Known use Known, Scope, lending, without
+from Rattle.o3_tracking.specs.Reading.Invoking use
+    AreReady, AreReturned, Calls, Completes, Invokes, IsInvocation, Lands, Line, OnceFound,
+    PassesAndLands, ShowsBack, naming, result_passing, row, waiting, way_to
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+from Rattle.o3_tracking.specs.Reading.Reader use
+    Facts, IsLater, IsMore, Reader, Shows, Taken, steady, types
+from Rattle.o3_tracking.specs.Reading.Statements use At, Passes, run_reserved
+from Rattle.o3_tracking.specs.Reading.Within use Finds, Lasts, ShowsAlso
+from Rattle.o3_tracking.specs.Shared.Loans use Loans
+from Rattle.o3_tracking.specs.Words use IsDirect, Sends, for_call, is_lent, may_change
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use Signature
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Denotation use Flow, finish_with, normally, or_fault, reserving
+from RattleDenotation.Expressions use Locals, callee_too_deep, read, read_callee, update
+from RattleDenotation.Operations use Call, Op, call
+from RattleDenotation.Tables use if_late
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Processor use function
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use FunctionRef, Local, Operand, Statement, Ty
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMachine.Thread use Computation, at_node
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, root-node, trigger-bind
+from RattleTrees.Tree use Tree, root, trigger, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, ◌∙◌, ◌≡◌
+
+pub update_without : (known : Known) (target : Local) (value : Value)
+    → update known.locals target value ≡ update (without known target).locals target value
+update_without known target value =
+    let same : (test : Bool) (old : Option Value)
+        → cond test (some value) old ≡ cond test (some value) (cond test none old) =
+      elim [ true ↦ λ _. refl | false ↦ λ _. refl ] in
+    fun_ext λ local. same (eqb local target) (known.locals local)
+
+finish_without :
+    (context : Context) (types : List Ty) (known : Known) (target : Local) (value : Value)
+    → finish_with context types known.locals target value
+      ≡ finish_with context types (without known target).locals target value
+finish_without context types known target value =
+    ap
+      (λ (locals : Locals). or_fault (
+        bind (bind (get_elem? types target) λ ty. only_if (has_type context value ty) locals)
+          λ changed. some (normally changed)))
+      (update_without known target value)
+
+mod _ (it : Reader) (now : MirState) (bytes : Bytes) (callee : Callee) (ty : Concrete)
+    (arguments : List Value) (address choice : ℕ) where
+  same_loan : (row : Names.Callee) (way : ℕ)
+      → may_change it.call now bytes row (function callee ty (way_to way choice)) arguments address
+        ≡ may_change it.call now bytes row (function callee ty way) arguments address
+  same_loan _ zero = refl
+  same_loan _ (suc _) = refl
+
+  abbrev signature : (way : ℕ) → Signature
+  signature way =
+      signature_in it.call.scene.host.linking (setting it.call) (function callee ty way) arguments
+
+  still_direct : (way : ℕ) → IsDirect (signature way) → IsDirect (signature (way_to way choice))
+  still_direct zero direct = direct
+  still_direct (suc _) direct = direct
+
+  same_passing : (way : ℕ)
+      → result_passing it.call (function callee ty (way_to way choice)) arguments
+        ≡ result_passing it.call (function callee ty way) arguments
+  same_passing zero = refl
+  same_passing (suc _) = refl
+
+  sends_alike : {places : List Place} {words : List ℕ} (way : ℕ)
+      → Sends it.call now bytes (function callee ty way) arguments places words address
+      → Sends it.call now bytes
+          (function callee ty (way_to way choice))
+          arguments places words address
+  sends_alike zero sends = sends
+  sends_alike (suc _) sends = record {
+    passes = record {
+      has_arguments = sends.passes.has_arguments;
+      has_descriptor = sends.passes.has_descriptor;
+      has_result_place = sends.passes.has_result_place;
+    };
+    stack_count = sends.stack_count;
+    lends_its_own = sends.lends_its_own;
+  }
+
+-- The code has nothing left to do before it sends its words.
+pub at_invocation :
+    {it : Reader} (scope : Scope) (target : Local) (fewer : Loans) (line : Line it) {known : Known}
+    {now : MirState} {points : Points it.call.mid} (Given : Facts it) (callee : Callee)
+    (ty : Concrete) (way : ℕ) (arguments : List Value) (address : ℕ) (next : Value → Computation)
+    → let routine = function callee ty way in
+      let own_row = row it scope target fewer line in
+      is_jump own_row.action ≡ true
+      → (gives_up own_row ≡ true
+          → IsDirect (signature_in it.call.scene.host.linking (setting it.call) routine arguments))
+      → IsInvocation it scope target fewer line known now
+          (may_change it.call now (λ _. 0) own_row routine arguments address)
+          Given
+      → it.IsSettled scope known now
+      → ((regs : it.Regs) (bytes : Bytes) (words : List ℕ)
+          → Sees it.call now
+          → Shows it known now regs bytes × Given regs bytes
+          → line.Sends regs words
+          → AreReady it.call routine arguments own_row words address now bytes)
+      → ((regs : it.Regs) (bytes : Bytes) (value : Value) (words : List ℕ) (later : MirState)
+            (new : Bytes)
+          → Shows it known now regs bytes × Given regs bytes
+          → ((other : ℕ)
+              → is_lent it.call now bytes routine arguments address other ≡ true
+              → IsOwn it.call now other)
+          → Passed it.call known.slots
+              (may_change it.call now bytes own_row routine arguments address)
+              now bytes later new
+          → IsLater it known now (waiting known fewer target) later
+            × it.IsSettled (lending scope fewer) (waiting known fewer target) later
+          → AreReturned it.call routine arguments own_row words address value later new
+          → At it points
+              (next value)
+              later line.back
+              (ShowsBack it scope target fewer line known later regs words new))
+      → At it points
+          (trigger (inr (call callee arguments ty)) >>= next)
+          now line.start
+          λ regs bytes. Shows it known now regs bytes × Given regs bytes
+at_invocation {it} _ _ _ line {known} {now} {points} _ callee ty way arguments address next jumps
+      direct invokes settled is_ready rest =
+    record {
+      goes = λ is_running. seeing it.call (steady it settled).is_laid_out λ sees.
+          (invokes.calls points _ sees.bytes settled sees.well_formed
+              λ regs bytes words _ shows sent (in_frame, above) running resumes.
+                let has = is_ready regs bytes words sees shows sent in
+                let is_calling =
+                  running
+                  ∙ ap (λ top. at_node top it.call.site.callers)
+                      (ap root (trigger-bind (inr (call callee arguments ty)) next)
+                        ∙ root-node _) in
+                let laid_out = (steady it settled).is_laid_out in
+                elim has.gets_in [
+                  | inl (choice, has_entry, sends) ↦
+                      by_calling it.call (function callee ty (way_to way choice)) arguments address
+                        (for_call (way_to way choice) next it.call.site.callers is_calling) laid_out
+                        in_frame
+                        (λ leaves.
+                          (still_direct it now bytes callee ty arguments address choice way
+                              (direct leaves),
+                            above leaves))
+                        shows.0.0 jumps has.is_no_trap has.count has.is_ready has_entry
+                        (sends_alike it now bytes callee ty arguments address choice way sends)
+                        λ value results later new has_moved went are_words gave.
+                          let passed =
+                            subst (λ lent. Passed it.call known.slots lent now bytes later new)
+                              (same_loan it now bytes callee ty arguments address choice
+                                (it.call.scene.names.callee line.number) way)
+                              went in
+                          let is_result =
+                            rw (same_passing it now bytes callee ty arguments address choice way) at
+                              gave in
+                          resumes results later new (next value) has_moved passed are_words
+                            λ is_later is_settled.
+                              rest regs bytes value results later new shows sends.lends_its_own
+                                passed (is_later, is_settled)
+                                (record { are_words = are_words; is_result = is_result })
+                  | inr overflows ↦
+                      by_overflowing it.call callee arguments ty laid_out is_calling jumps
+                        has.is_no_trap has.count has.is_ready overflows
+                ]).goes
+            is_running;
+    }
+
+mod _ {it : Reader} (scope : Scope) (target : Local) (fewer : Loans) (line : Line it)
+    {before : Taken} {from : it.Code} {known : Known} {now : MirState} (Given : MirState → Facts it)
+    (callee : Callee) (ty : Concrete) (way : ℕ) (arguments : List Value)
+    (fits : (scope.depth ≤ before.depth) × (before.depth ≤ it.limit)) where
+  mod _
+      (calls : Calls it scope target fewer line before from known now Given
+        (function callee ty way)
+        arguments) where
+    -- What is known once the callee has returned to the state that called it.
+    pub record IsBack (ready : MirState) (regs : it.Regs) (bytes : Bytes) (value : Value)
+        (words : List ℕ) (later : MirState) (new : Bytes) : Type 0 where
+      pub was_ready : ShowsAlso it known Given ready regs bytes × calls.Prepared ready regs bytes
+      pub passed :
+          Passed it.call known.slots
+            (may_change it.call ready bytes
+              (row it scope target fewer line)
+              (function callee ty way)
+              arguments calls.address)
+            ready bytes later new
+      pub is_later : IsLater it known now (waiting known fewer target) later
+      pub is_settled : it.IsSettled (lending scope fewer) (waiting known fewer target) later
+      pub are_returned :
+          AreReturned it.call
+            (function callee ty way)
+            arguments
+            (row it scope target fewer line)
+            words calls.address value later new
+
+    pub at_calling : {points : Points it.call.mid} (next : Value → Computation)
+        → Lasts it scope before Given
+        → it.IsSettled scope known now
+        → ((ready : MirState) (regs : it.Regs) (bytes : Bytes) (value : Value) (words : List ℕ)
+              (later : MirState) (new : Bytes)
+            → IsBack ready regs bytes value words later new
+            → At it points
+                (next value)
+                later line.back
+                (ShowsBack it scope target fewer line known later regs words new))
+        → At it points
+            (trigger (inr (call callee arguments ty)) >>= next)
+            now from
+            (ShowsAlso it known Given now)
+    at_calling {points} next lasts settled rest =
+        let tree = trigger (inr (call callee arguments ty)) >>= next in
+        calls.prepares tree points scope Given fits lasts settled (λ _ _ shows. shows.1)
+          λ _ ready is_ready still _.
+            knowing _ (λ _ _ (shows, prepared). (shows.0, (shows.1, prepared)))
+              (at_invocation scope target fewer line _ callee ty way arguments calls.address next
+                calls.jumps calls.is_direct (calls.invokes ready is_ready) still
+                (λ regs bytes words sees (shows, given).
+                  calls.is_ready ready regs bytes sees.bytes words still sees.well_formed sees shows
+                    given)
+                λ regs bytes value words later new (shows, given) _ passed (is_later, is_settled)
+                    are_returned.
+                  rest ready regs bytes value words later new (record {
+                    was_ready = ((shows, given.0), given.1);
+                    passed = passed;
+                    is_later = later_again is_ready is_later;
+                    is_settled = is_settled;
+                    are_returned = are_returned;
+                  }))
+
+  -- The target gets the result in any way, and the loans are then `loans`.
+  pub invocation_delivers :
+      (targets : List ℕ) (loans : Loans) {to : it.Code}
+      (calls : Calls it scope target fewer line before from known now Given
+        (function callee ty way)
+        arguments)
+      → ((ready : MirState) (regs : it.Regs) (bytes : Bytes) (value : Value) (words : List ℕ)
+            (later : MirState) (new any_bytes : Bytes) (written : Ty) (points : Points it.call.mid)
+            (tree : Computation)
+          → IsBack calls ready regs bytes value words later new
+          → IsWellFormed (setting it.call) later.memory any_bytes
+          → (get_elem? (types it) target ≡ some written)
+            × (has_type it.context value written ≡ true)
+          → ((next : Known) (last : MirState)
+              → IsLater it (waiting known fewer target) later next last
+              → it.IsSettled (lending scope loans) next last
+              → next.locals ≡ update known.locals target value
+              → At it points tree last to (Shows it next last))
+          → At it points tree later line.back
+              (ShowsBack it scope target fewer line known later regs words new))
+      → Lands it scope targets
+          (λ _. loans)
+          target before from to known now Given callee arguments ty
+  invocation_delivers _ _ {to} calls delivers points rest _ _ lasts since settled continues =
+      at_calling calls _ lasts settled λ ready regs bytes value words later new is_back.
+        let changed = update known.locals target value in
+        let typed : Ty → Option Locals = λ own. only_if (has_type it.context value own) changed in
+        let ending : Locals → Option Flow = λ locals. some (normally locals) in
+        unless_fault (bind (bind (get_elem? (types it) target) typed) ending) rest λ flow found.
+          let written = bind_found (bind (get_elem? (types it) target) typed) ending found in
+          let has_ty = bind_found (get_elem? (types it) target) typed written.1 in
+          let checked = only_if_found (has_type it.context value has_ty.0) changed has_ty.2 in
+          let same : flow ≡ normally changed = cc only (written.2, checked.1) in
+          record {
+            goes = λ is_running.
+                assuming it.call (steady it is_back.is_settled).is_laid_out λ any_bytes valid.
+                  (delivers ready regs bytes value words later new any_bytes has_ty.0 points
+                      (rest flow) is_back valid (has_ty.1, checked.0)
+                      λ next last again still has_locals. as_tree (ap rest same) (
+                        continues (normally changed) to next last
+                          (later_again since (later_again is_back.is_later again)) still
+                          (has_locals, refl))).goes
+                    is_running;
+          }
+
+  pub invocation_lands : ⦃laws : Obeys it⦄ (targets : List ℕ) {after : Taken} {to : it.Code}
+      → Invokes it scope target fewer line before after from to known now Given
+          (function callee ty way)
+          arguments
+      → scope.owned target ≡ none
+      → (scope.depth ≤ after.depth) × (after.depth ≤ it.limit)
+      → Lands it scope targets
+          (λ _. fewer)
+          target before from to known now Given callee arguments ty
+  invocation_lands targets invokes is_free fits_after _ rest _ _ lasts is_later settled continues =
+      at_calling invokes.calls _ lasts settled λ ready regs bytes value words later new is_back.
+        as_tree
+          (ap (λ tree. tree >>= rest) (finish_without it.context (types it) known target value))
+          (finish_computed it (lending scope fewer) targets target value is_free
+            (later_again is_later is_back.is_later) is_back.is_settled continues
+            λ own any_bytes exists is_typed valid.
+              invokes.receives ready regs bytes value words later new
+                (is_back.was_ready.0.1, is_back.was_ready.1) is_back.are_returned
+                (lending scope fewer) own any_bytes fits_after is_back.is_settled exists is_typed
+                valid)
+
+pub named_at_once :
+    {it : Reader} {taken : Taken} {code : it.Code} {known : Known} {now : MirState}
+    (name : FunctionRef) (next : Callee → Computation)
+    → if_late name ≡ none
+    → callee_too_deep it.context known.locals name ≡ false
+    → Finds it taken code code known now
+        (naming it known name next)
+        (λ _ _. Unit)
+        next
+        (λ callee later. (read_callee it.context known.locals name ≡ some callee) × (later ≡ now))
+        λ _ _ _ _. Unit
+named_at_once {it} {known} name next is_early is_shallow _ _ _ _ _ settled _ rest =
+    rw (is_early, is_shallow)
+      (unless_fault (read_callee it.context known.locals name) next λ callee found.
+        knowing _ (λ _ _ shows. (shows, tt)) (rest callee _ is_now settled (found, refl)))
+
+-- The code finds the callee, passes the arguments, and calls.
+mod _ {it : Reader} ⦃laws : Obeys it⦄ {scope : Scope} (targets : List ℕ) {taken first : Taken}
+    {from named to : it.Code} {Answer : Type 0} (callee : Answer → Callee)
+    (IsFound : Known → Answer → MirState → Type 0) (Found : Known → Answer → MirState → Facts it)
+    (target : Local) (name : FunctionRef) (sources : List Operand)
+    (fits : (scope.depth ≤ taken.depth) × IsMore it taken first)
+    (names : (known : Known) (now : MirState) (next : Callee → Computation)
+      → it.IsSettled scope known now
+      → Finds it taken from named known now
+          (naming it known name next)
+          (λ _ _. Unit)
+          (λ answer. next (callee answer))
+          (IsFound known)
+          (Found known))
+    (found_lasts : (known : Known) (answer : Answer)
+      → Lasts it scope first (Found known answer)) where
+  pub landing_rule : (left : Flow → Loans)
+      → OnceFound it scope IsFound target sources (λ known answer now values ty.
+        PassesAndLands it scope targets left target first named to known now
+          (Found known answer)
+          (callee answer)
+          values ty)
+      → Passes it scope targets left (run_reserved it (Statement.call target name sources)) from to
+  landing_rule _ completes = record {
+    runs = λ points rest known now settled continues.
+        let grows = fits.1 in
+        let reads = traverse (read it.context known.locals) sources in
+        let typed = bind (get_elem? (types it) target) (concrete it.context) in
+        let calls : Callee → List Value → Concrete → Tree (Op ⊕ Call) Flow = λ own values ty.
+          trigger (inr (call own values ty))
+          >>= finish_with it.context (types it) known.locals target in
+        let next : Callee → Computation =
+          λ own. (or_fault reads >>= λ values. or_fault typed >>= calls own values) >>= rest in
+        as_tree
+          (reserving-bind (is_some (if_late name)) _ _ rest
+            ∙ ap (reserving (is_some (if_late name)) _) (bind_assoc _ _ rest))
+          (knowing _ (λ _ _ shows. (shows, tt))
+            (names known now next settled points scope (λ _ _ _. Unit)
+              (omega only (fits.0, grows.depth)) (λ _ _ _ _ _ _ _ _. tt) settled (λ _ _ _. tt)
+              λ answer found is_later still is_found.
+                knowing _ (λ _ _ shows. (shows.0.0, shows.1))
+                  (unless_faults reads _ rest λ values are_read.
+                    unless_faults typed _ rest λ ty is_typed.
+                      let last =
+                        completes known answer found values ty still is_found are_read is_typed in
+                      last.passes _ points scope (Found known answer)
+                        (omega only (fits.0, grows.depth)) (found_lasts known answer) still
+                        (λ _ _ shows. shows.1)
+                        λ _ later still_later is_settled _.
+                          knowing _ (λ _ _ shows. (shows.0.0, (shows.0.1, shows.1)))
+                            (as_tree (bind_assoc _ _ rest) (
+                              last.lands later still_later points rest known now
+                                (both_last (Found known answer) last.Handed
+                                  (lasts_longer (last.grows.registers, last.grows.depth.0)
+                                    (found_lasts known answer))
+                                  last.lasts)
+                                (later_again is_later still_later) is_settled continues)))));
+  }
+
+  pub call_rule : (way : ℕ) (fewer : Loans)
+      → scope.owned target ≡ none
+      → OnceFound it scope IsFound target sources (λ known answer now values ty.
+        Completes it scope target fewer first named to known now
+          (Found known answer)
+          (function (callee answer) ty way)
+          values)
+      → Passes it scope targets
+          (λ _. fewer)
+          (run_reserved it (Statement.call target name sources))
+          from to
+  call_rule way fewer is_free completes =
+      landing_rule _ λ known answer now values ty settled is_found are_read is_typed.
+        let last = completes known answer now values ty settled is_found are_read is_typed in
+        record {
+          before = last.before;
+          passed = last.passed;
+          Handed = last.Handed;
+          grows = last.grows;
+          lasts = last.lasts;
+          passes = last.passes;
+          lands = λ later is_later points rest start began lasts since is_settled.
+              invocation_lands scope target fewer last.line _ (callee answer) ty way values
+                (omega only (fits.0, fits.1.depth, last.grows.depth)) targets
+                (last.invokes later is_later is_settled) is_free last.fits points rest start began
+                lasts since is_settled;
+        }

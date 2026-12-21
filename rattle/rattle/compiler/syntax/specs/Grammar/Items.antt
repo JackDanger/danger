@@ -1,0 +1,525 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The grammar of items, with their attributes, generics, fields and imports.
+from Prim.Native.String use String
+from Rattle.base.specs.Text use Text
+from Rattle.syntax.specs.Ast use Ast, Modifiers, Sort, no_modifiers
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
+from Rattle.syntax.specs.Contextual use
+    at_after, at_always, at_aux, at_constraint, at_danger_item, at_defer, at_discipline, at_entry,
+    at_eventually, at_expect, at_fair, at_from, at_hot, at_invariant, at_leads_to, at_level_word,
+    at_machine, at_mailbox, at_model, at_model_value, at_model_word, at_on, at_param, at_proc,
+    at_process_word, at_property, at_refines, at_reply_word, at_start_word, at_state_head,
+    at_state_word, at_strength, at_transition, at_var, at_variant_flag, at_verdict, at_violates,
+    at_spec, at_fair_word, at_strong, at_action_word, at_action_head, at_when, at_monitor,
+    at_observes
+from Rattle.syntax.specs.Grammar.Expressions use
+    at_asm, at_macro_rules, at_shared, clauses, condition, pattern_parameter
+from Rattle.syntax.specs.Grammar.Patterns use alternative
+from Rattle.syntax.specs.Grammar.Types use
+    angle_comma, argument, at_angle_end, at_logic, binder, bounds, closing_angle, expr, operand, path,
+    trait, type
+from Rattle.syntax.specs.Grammar.Words use
+    abi, antt, at_pin, at_plain_path, borrow_access, hinted, identifier, lifetime, name, value_name
+from Rattle.syntax.specs.Hints use at_hinted_call, at_tool
+from Rattle.syntax.specs.Input use Input, braced_len
+from Rattle.syntax.specs.Lookahead use
+    Test, at, at_clause, at_list_end, at_word, next, non, second, second_is, third_is, ◌and◌, ◌or◌
+from Rattle.syntax.specs.Notation use
+    Rule, any_token, braced, flag, group, is, its_kind, just, list, maybe_token, only_if, optional,
+    repeat, separator, token, until, when, while, ◌<·◌, ◌>>=◌, ◌~◌, ◌·◌, ◌⇒◌, ◌∣◌
+from Rattle.syntax.specs.TheConstants use operator-RANGE as RANGE
+from Rattle.syntax.types use
+    CloseBrace, CloseBracket, CloseFragment, CloseParen, Identifier, Lifetime, OpenBlock, OpenBrace,
+    OpenPath
+from RattleLemmas.Text use codes
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none as None, some as Some
+
+-- A name that may be the first or the last of a `$p:path`.
+abbrev pub in_path : Rule Text → Rule Text
+in_path word = just <· maybe_token (at OpenPath) · word <· maybe_token (at CloseFragment)
+
+unfoldable pub attribute : Rule (Ast Sort.attribute)
+attribute =
+    is Ast.attribute_named
+    ~ "#"
+    · flag "!"
+    ~ "["
+    · in_path (
+        when (next "unsafe") any_token
+        ∣ when at_tool (identifier <· any_token <· identifier)
+        ∣ identifier)
+    · optional "=" expr
+    · ("(" ⇒ list expr ")" ∣ is Ast.nil)
+    ~ "]"
+
+unfoldable pub attributes : Rule (Ast (Sort.many Sort.attribute))
+attributes = while (next "#") attribute
+
+abbrev pub maybe_bounds : Rule (Ast (Sort.many Sort.bound))
+maybe_bounds = ":" ⇒ bounds ∣ is Ast.nil
+
+abbrev pub at_level : Test
+at_level = at_word (codes "level") and second_is Identifier
+
+unfoldable pub generic : Rule (Ast Sort.generic)
+generic = attributes >>= λ before.
+    when (at Lifetime) (is (Ast.lifetime_parameter before) · any_token · maybe_bounds)
+    ∣ "const" ⇒ is (Ast.const_parameter before) · identifier ~ ":" · type · optional "=" argument
+    ∣ when at_level (is (Ast.level_parameter before) <· any_token · identifier)
+    ∣ is (Ast.type_parameter before) · identifier · maybe_bounds · optional "=" type
+
+unfoldable pub generics : Rule (Ast (Sort.many Sort.generic))
+generics = "<" ⇒ until at_angle_end (generic <· angle_comma) <· closing_angle ∣ is Ast.nil
+
+unfoldable pub predicate : Rule (Ast Sort.predicate)
+predicate =
+    when at_logic (is Ast.logic_level <· any_token · identifier)
+    ∣ when (at Identifier and second ">=") (is Ast.level_bound · any_token <· any_token · condition)
+    ∣ is Ast.bounded
+      · binder
+      · (when (at Lifetime) (is Ast.lifetime_argument · any_token) ∣ is Ast.type_argument · type)
+      ~ ":"
+      · bounds
+
+abbrev pub at_where_end : Test
+at_where_end = at_list_end OpenBrace or at OpenBlock or next ";" or next "=" or at_clause
+
+abbrev pub where_comma : Rule Text
+where_comma = when (at_where_end or at_logic) (is []) ∣ token (next ",")
+
+unfoldable pub predicates : Rule (Ast (Sort.many Sort.predicate))
+predicates =
+    let each = until at_where_end (predicate <· where_comma) in
+    "where" ⇒ each ∣ when at_logic each ∣ is Ast.nil
+
+unfoldable pub parameter : Rule (Ast Sort.parameter)
+parameter =
+    "&" ⇒ (
+      when (at Lifetime or at_pin or next "self" or next "mut" and second "self")
+        (is Ast.receiver · lifetime · borrow_access · token (next "self"))
+      ∣ is Ast.pattern_parameter
+        · (is Ast.reference_pattern · flag "mut" · alternative)
+        · optional ":" type)
+    ∣ pattern_parameter
+
+-- The `(` after `pub` may also start a field's tuple type.
+abbrev pub at_restriction : Test
+at_restriction =
+    next "("
+    and (second "in" or (second "crate" or second "self" or second "super") and third_is CloseParen)
+
+unfoldable pub visibility : Rule (Ast Sort.visibility)
+visibility =
+    "pub" ⇒ (
+      when at_restriction
+        (is Ast.restricted ~ "(" <· flag "in" · path false ~ ")")
+      ∣ is Ast.public)
+    ∣ is Ast.private
+
+abbrev pub pin : Rule Bool
+pin = when at_pin (is true <· any_token) ∣ is false
+
+unfoldable pub named_field : Rule (Ast Sort.field_def)
+named_field = attributes >>= λ before. visibility >>= λ scope.
+    "ghost" ⇒ is (Ast.ghost_field before scope) · identifier ~ ":" · antt
+    ∣ is (Ast.real_field before scope) · pin · (is Some · identifier) ~ ":" · type
+
+unfoldable pub tuple_field : Rule (Ast Sort.field_def)
+tuple_field = is Ast.real_field · attributes · visibility · pin · is None · type
+
+unfoldable pub fields : Rule (Ast Sort.fields)
+fields =
+    "{" ⇒ is Ast.named_fields · list named_field "}"
+    ∣ "(" ⇒ is Ast.tuple_fields · list tuple_field ")"
+    ∣ is Ast.no_fields
+
+unfoldable pub variant : Rule (Ast Sort.variant)
+variant = is Ast.variant_named · attributes · identifier · fields · optional "=" expr
+
+abbrev pub import : Rule (Ast Sort.import)
+import = λ inner. inner.import
+
+unfoldable pub any_import : Rule (Ast Sort.import)
+any_import =
+    "*" ⇒ is Ast.import_all
+    ∣ "{" ⇒ is Ast.import_group · list import "}"
+    ∣ when (next "::" or at OpenPath and second "::")
+        (is Ast.import_within · in_path (token (next "::")) · import)
+    ∣ in_path name >>= λ it.
+        "::" ⇒ is (Ast.import_within it) · import
+        ∣ is (Ast.import_name it) · ("as" ⇒ is Some · token (next "_" or at Identifier) ∣ is None)
+
+abbrev pub members : Rule (Ast (Sort.many Sort.item))
+members = λ inner. inner.members
+
+unfoldable pub impl : Rule (Ast Sort.declaration)
+impl =
+    is Ast.impl_item
+      ~ "impl"
+      · generics
+      · (when (next "!" or next "?") (is Some · its_kind) ∣ is None)
+    >>= λ head.
+        (when at_plain_path (
+            trait >>= λ it.
+            "!" ⇒ is (head Ast.none) · (is (Ast.macro_type it) · group)
+            ∣ "for" ⇒ is (head (Ast.some it)) · type
+            ∣ is (head Ast.none (Ast.named_type it)))
+          ∣ is (head Ast.none) · type)
+        · ("as" ⇒ is Some · token (at Identifier) ∣ is None)
+        · predicates
+        · members
+
+-- A tuple struct's predicates follow its fields.
+abbrev pub struct : Rule (Ast Sort.declaration)
+struct = is Ast.struct_item · identifier · generics >>= λ head.
+    when (next "(") (is (λ parts later. head later parts) · fields · predicates ~ ";")
+    ∣ is head · predicates · (when (next "{") fields ∣ fields ~ ";")
+
+abbrev pub maybe_antt : (sign : String) → Rule (Option Text)
+maybe_antt sign = sign ⇒ is Some · antt ∣ is None
+
+abbrev pub item_group : Rule Input
+item_group = when (next "{") group ∣ group ~ ";"
+
+abbrev pub function : (abi : Option Text) → Rule (Ast Sort.declaration)
+function abi =
+    is (Ast.function_item abi)
+    · identifier
+    · generics
+    ~ "("
+    · list (hinted parameter) ")"
+    · optional "->" type
+    · predicates
+    · clauses
+    · (";" ⇒ is None ∣ is Some · braced braced_len)
+
+unfoldable pub ghost_use : Rule (Ast Sort.declaration)
+ghost_use = is Ast.ghost_use ~ "ghost" · antt ~ ";"
+
+abbrev pub typed_global : (Text → Ast Sort.type → Ast (Sort.maybe Sort.expr) → Ast Sort.declaration)
+    → Rule (Ast Sort.declaration)
+typed_global item = is item <· any_token · value_name ~ ":" · type · optional "=" expr ~ ";"
+
+abbrev pub named_condition : (Text → Ast Sort.expr → Ast Sort.declaration)
+    → Rule (Ast Sort.declaration)
+named_condition item = is item <· any_token · identifier ~ ":" · expr ~ ";"
+
+abbrev pub process_index : {A : Type 0} → (Option Text → Ast (Sort.maybe Sort.expr) → A) → Rule A
+process_index item =
+    "[" ⇒ is (λ index range. item (Some index) (Ast.some range)) · identifier ~ "in" · expr ~ "]"
+    ∣ is (item None Ast.none)
+
+abbrev pub process_words : Rule (List Text)
+process_words = repeat MAX_FILE_BYTES (non at_process_word) (token (at Identifier))
+
+abbrev pub disciplines : Rule (List Text)
+disciplines =
+    "(" ⇒ repeat MAX_FILE_BYTES (at_list_end CloseParen)
+        (token (at_discipline and at Identifier) <· separator "," (at CloseParen))
+      ~ ")"
+    ∣ is []
+
+abbrev pub mailbox : {A : Type 0}
+    → (Ast (Sort.maybe Sort.type) → Ast (Sort.maybe Sort.type) → List Text → A) → Rule A
+mailbox item =
+    when at_mailbox (
+      is (λ message. item (Ast.some message))
+      <· any_token
+      ~ "<"
+      · type
+      · ("," ⇒ is Ast.some <· token at_reply_word · type ∣ is Ast.none)
+      <· closing_angle
+      · disciplines)
+    ∣ is (item Ast.none Ast.none [])
+
+unfoldable pub process : Rule (Ast Sort.declaration)
+process =
+    is Ast.process_item <· any_token · identifier >>= λ named.
+    process_index named >>= λ indexed.
+    is indexed · process_words >>= λ moded.
+    mailbox moded >>= λ boxed.
+    is boxed · clauses · braced braced_len
+
+abbrev pub property_bound : {A : Type 0} → (Option Text → Ast (Sort.maybe Sort.expr) → A) → Rule A
+property_bound item =
+    "for" ⇒ is (λ bound range. item (Some bound) (Ast.some range)) · identifier ~ "in" · expr
+    ∣ is (item None Ast.none)
+
+abbrev pub temporal : {A : Type 0}
+    → (List Text → Ast Sort.expr → Ast (Sort.maybe Sort.expr) → A) → Rule A
+temporal item =
+    when at_eventually (
+      is (λ first rest holds. item (first ∷ rest) holds Ast.none)
+      · token (at Identifier)
+      · (when at_always (is (λ word. word ∷ []) · token (at Identifier)) ∣ is [])
+      · expr)
+    ∣ when at_always (
+      is (λ first second holds. item (first ∷ second ∷ []) holds Ast.none)
+      · token (at Identifier)
+      · token (at_eventually and at Identifier)
+      · expr)
+    ∣ is (λ holds target. item [] holds (Ast.some target)) · expr <· token at_leads_to · expr
+
+unfoldable pub property : Rule (Ast Sort.declaration)
+property =
+    is Ast.property_item <· any_token · identifier >>= λ named.
+    property_bound named ~ ":" >>= λ bounded.
+    temporal bounded ~ ";"
+
+unfoldable pub fair : Rule (Ast Sort.declaration)
+fair =
+    is Ast.fair_item
+    <· any_token
+    · token (at_strength and at Identifier)
+    · identifier
+    · ("[" ⇒ is Ast.some · expr ~ "]" ∣ is Ast.none)
+    · ("." ⇒ is Some · identifier ∣ is None)
+    ~ ";"
+
+abbrev pub refinement : Rule (Ast Sort.field_expr)
+refinement = is Ast.field_value · identifier ~ ":" · expr <· separator "," (at CloseBrace)
+
+unfoldable pub refines : Rule (Ast Sort.declaration)
+refines =
+    is Ast.refines_item
+    <· any_token
+    · identifier
+    ~ "{"
+    <· only_if (non (at_list_end CloseBrace))
+    · until (at_list_end CloseBrace) refinement
+    ~ "}"
+
+abbrev pub model_value : Rule (Ast Sort.field_expr)
+model_value = is Ast.field_value · identifier ~ "=" · expr ~ ";"
+
+abbrev pub model_constraint : Rule (Ast Sort.expr)
+model_constraint = just <· any_token · expr ~ ";"
+
+unfoldable pub model : Rule (Ast Sort.declaration)
+model =
+    is Ast.model_item
+    <· any_token
+    · maybe_token (at Identifier)
+    ~ "{"
+    · while at_model_value model_value
+    · while at_constraint model_constraint
+    ~ "}"
+
+abbrev pub expected_variant : Rule Text
+expected_variant =
+    token (at Identifier)
+    <· ("," ⇒ only_if (non (at CloseBracket)) ∣ only_if (at CloseBracket))
+
+unfoldable pub expect : Rule (Ast Sort.declaration)
+expect =
+    is Ast.expect_item
+    <· any_token
+    ~ "["
+    · repeat MAX_FILE_BYTES (at_list_end CloseBracket) expected_variant
+    ~ "]"
+    · (when at_model_word (is Some <· any_token · identifier) ∣ is None)
+    ~ "=>"
+    >>= λ partial.
+    (when at_violates (is partial · token (at Identifier) · (is Some · identifier))
+      ∣ is partial · token (at_verdict and at Identifier) · is None)
+    ~ ";"
+
+abbrev pub handler : Rule (Ast Sort.declaration)
+handler =
+    is Ast.handler_item
+    <· any_token
+    · alternative
+    · (when at_from (is Some <· any_token · identifier) ∣ is None)
+    · ("if" ⇒ is Ast.some · condition ∣ is Ast.none)
+    · clauses
+    ~ "=>"
+    · braced braced_len
+
+abbrev pub state_member : Rule (Ast Sort.declaration)
+state_member =
+    when at_entry (is Ast.entry_item <· any_token · braced braced_len)
+    ∣ when at_on handler
+    ∣ when at_defer (is Ast.defer_item <· any_token · alternative ~ ";")
+    ∣ is Ast.timeout_item
+      <· token (next "else")
+      · (when at_after (is Ast.some <· any_token · expr) ∣ is Ast.none)
+      ~ "=>"
+      · braced braced_len
+
+abbrev pub state_words : Rule (List Text)
+state_words =
+    (when at_start_word (is (λ word rest. word ∷ rest) · token (at Identifier)) ∣ just)
+    · (when at_hot (is (λ word. word ∷ []) · token (at Identifier)) ∣ is [])
+
+unfoldable pub state : Rule (Ast Sort.declaration)
+state =
+    is Ast.state_item
+    · state_words
+    <· token at_state_word
+    · identifier
+    ~ "{"
+    · until (at_list_end CloseBrace) state_member
+    ~ "}"
+
+abbrev pub machine_member : Rule (Ast Sort.declaration)
+machine_member =
+    when at_var (typed_global Ast.state_var)
+    ∣ "ghost" ⇒ is Ast.ghost_item · identifier · maybe_antt ":" · maybe_antt "=" ~ ";"
+    ∣ only_if at_state_head >>= λ _. state
+
+unfoldable pub machine : Rule (Ast Sort.declaration)
+machine =
+    is Ast.machine_item <· any_token · identifier >>= λ named.
+    process_index named >>= λ indexed.
+    is indexed · process_words >>= λ moded.
+    mailbox moded >>= λ boxed.
+    is boxed ~ "{" · until (at_list_end CloseBrace) machine_member ~ "}"
+
+abbrev pub action_binding : Rule (Ast Sort.field_expr)
+action_binding =
+    is Ast.field_value
+    · identifier
+    ~ "in"
+    · expr
+    <· ("," ⇒ only_if (non (at CloseParen)) ∣ only_if (at CloseParen))
+
+abbrev pub action_words : Rule (List Text)
+action_words =
+    when at_fair_word (
+      is (λ word rest. word ∷ rest)
+      · token (at Identifier)
+      · (when at_strong (is (λ word. word ∷ []) · token (at Identifier)) ∣ is []))
+    ∣ is []
+
+unfoldable pub action_rule : Rule (Ast Sort.declaration)
+action_rule =
+    is Ast.action_item
+    · action_words
+    <· token at_action_word
+    · identifier
+    ~ "("
+    · until (at_list_end CloseParen) action_binding
+    ~ ")"
+    · (when at_when (is Ast.some <· any_token · condition) ∣ is Ast.none)
+    · braced braced_len
+
+abbrev pub spec_member : Rule (Ast Sort.declaration)
+spec_member =
+    when at_var (typed_global Ast.state_var)
+    ∣ when at_action_head action_rule
+    ∣ when at_invariant (named_condition Ast.invariant_item)
+    ∣ only_if at_property >>= λ _. property
+
+unfoldable pub spec_block : Rule (Ast Sort.declaration)
+spec_block =
+    is Ast.spec_item <· any_token · identifier ~ "{" · until (at_list_end CloseBrace) spec_member ~ "}"
+
+abbrev pub monitor_member : Rule (Ast Sort.declaration)
+monitor_member = when at_var (typed_global Ast.state_var) ∣ only_if at_state_head >>= λ _. state
+
+unfoldable pub monitor_block : Rule (Ast Sort.declaration)
+monitor_block =
+    is Ast.monitor_item
+    <· any_token
+    · identifier
+    <· token at_observes
+    · type
+    ~ "{"
+    · until (at_list_end CloseBrace) monitor_member
+    ~ "}"
+
+unfoldable pub danger_item : Rule (Ast Sort.declaration)
+danger_item =
+    when at_aux (typed_global Ast.aux_item)
+    ∣ when at_param (typed_global Ast.param_item)
+    ∣ when at_variant_flag (is Ast.variant_flag <· any_token · identifier ~ ";")
+    ∣ when at_invariant (named_condition Ast.invariant_item)
+    ∣ when at_proc process
+    ∣ when at_transition (named_condition Ast.transition_item)
+    ∣ when at_property property
+    ∣ when at_fair fair
+    ∣ when at_refines refines
+    ∣ when at_machine machine
+    ∣ when at_spec spec_block
+    ∣ when at_monitor monitor_block
+    ∣ when at_model model
+    ∣ only_if at_expect >>= λ _. expect
+
+unfoldable pub declaration : Rule (Ast Sort.declaration)
+declaration =
+    "fn" ⇒ function None
+    ∣ "struct" ⇒ struct
+    ∣ "enum" ⇒ is Ast.enum_item · identifier · generics · predicates ~ "{" · list variant "}"
+    ∣ "trait" ⇒ is Ast.trait_item · identifier · generics · maybe_bounds · predicates · members
+    ∣ when (next "impl") impl
+    ∣ "type" ⇒ is Ast.type_alias
+        · identifier
+        · generics
+        · maybe_bounds
+        · predicates
+        · optional "=" type
+        · predicates
+        ~ ";"
+    ∣ "const" ⇒ is Ast.const_item · value_name ~ ":" · type · optional "=" expr ~ ";"
+    ∣ "static" ⇒ is Ast.static_item · flag "mut" · value_name ~ ":" · type · optional "=" expr ~ ";"
+    ∣ "mod" ⇒ is Ast.module_item · identifier · (";" ⇒ is Ast.none ∣ is Ast.some · members)
+    ∣ when (next "ghost" and second "{") ghost_use
+    ∣ "ghost" ⇒ is Ast.ghost_item · identifier · maybe_antt ":" · maybe_antt "=" ~ ";"
+    ∣ "use" ⇒ is Ast.use_item · import ~ ";"
+    ∣ when (next "extern" and second "crate") (
+        is Ast.extern_crate
+        <· any_token
+        <· any_token
+        · name
+        · ("as" ⇒ is Some · value_name ∣ is None)
+        ~ ";")
+    ∣ "extern" ⇒ (abi >>= λ it. "fn" ⇒ function (Some it) ∣ is (Ast.extern_block it) · members)
+    ∣ when at_shared (
+        is Ast.shared_item
+        <· any_token
+        · value_name
+        ~ ":"
+        · type
+        · (when at_level_word (is Ast.some <· any_token · operand RANGE true) ∣ is Ast.none)
+        · optional "=" expr
+        ~ ";")
+    ∣ when at_danger_item danger_item
+    ∣ is Ast.macro_rules <· token at_macro_rules <· any_token · identifier · item_group
+
+abbrev pub at_modifier_word : Test
+at_modifier_word = at_word (codes "safe") and (second "fn" or second "static") or at_asm
+
+abbrev pub modifiers : Rule Modifiers
+modifiers =
+    is (λ a b c d e. record { is_final = a; is_const = b; is_async = c; is_unsafe = d; word = e })
+    · flag "final"
+    · (when (next "const" and (second "async" or second "unsafe" or second "extern" or second "fn"))
+          (flag "const")
+        ∣ is false)
+    · flag "async"
+    · flag "unsafe"
+    · (when at_modifier_word (is Some · identifier) ∣ is None)
+
+-- Later passes check which items, modifiers and attributes may stand where.
+unfoldable pub item : Rule (Ast Sort.item)
+item =
+    when (next "#" and second "!")
+      (is (Ast.declared Ast.nil Ast.private no_modifiers) · (is Ast.inner_attribute · attribute))
+    ∣ when
+        (at_plain_path
+            and non at_modifier_word
+            and non at_macro_rules
+            and non at_shared
+            and non at_danger_item
+          or next "#" and at_hinted_call)
+        (is (Ast.declared Ast.nil Ast.private no_modifiers)
+          · (is Ast.macro_item · hinted (path false) ~ "!" · item_group))
+    ∣ is Ast.declared · attributes · visibility · modifiers · declaration
+
+abbrev pub any_members : Rule (Ast (Sort.many Sort.item))
+any_members = just ~ "{" · until (at_list_end CloseBrace) item ~ "}"

@@ -1,0 +1,111 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A processor that runs what may run, and an executable around any code.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use HasText, IsLoaded, Linked
+from Rattle.o3_interface.specs.Compiled use X86
+from Rattle.o3_interface.specs.Frame use AreMapped
+from Rattle.object.specs.Code use AreInside, Code, relocate
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_backend.specs.SystemCalls use system_call_id
+from Rattle.x64_refinement.specs.Internal.Uses use body_uses
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers, Step, is_code
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Cpu, Image, in_cache, plain
+from RattleLanguage.Bytes use range
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use
+    Function, FunctionId, FunctionRef, Local, StaticId, assign, function_pointer
+from RattleLanguage.Target use x86_64
+from RattleTables.Requests use Needs
+from RattleTables.Table use IsIn, function_item
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+mod _ (image : Image) (writable : ℕ → Bool) where
+  pub record IsRunnable (cpu : Cpu Registers) : Type 0 where
+    pub copies_forward : cpu.registers.flags.df ≡ false
+    pub has_bytes : (address : ℕ) → cpu.bytes address < 256
+    pub has_image : (address n : ℕ)
+        → image.bytes address ≡ some n
+        → (cpu.bytes address ≡ n) × (writable address ≡ false)
+
+abbrev pub IsLive : Host → Type 0
+IsLive machine =
+    (image : Image) (readable writable : ℕ → Bool) (cpu : Cpu Registers)
+    → AreMapped readable writable
+    → AreMapped (is_code image) writable
+    → IsRunnable image writable cpu
+    → MayRun machine image (plain readable writable) cpu
+    → (later : Cpu Registers) × Step machine image (plain readable writable) cpu later
+      × IsRunnable image writable later
+
+-- What the executable's runtime is built for.
+abbrev pub sample_limits : CompilationConfig
+sample_limits = record { max_type_depth = 128 }
+
+abbrev pub no_needs : Needs
+no_needs = record {
+  generics = record { parameter_count = 0; terms = [] };
+  within = none;
+  asked = [];
+  required = [];
+  first_checked = 0;
+  slot_count = 0;
+}
+
+-- It needs no tables and no thread locals.
+pub record IsPlain (program : Program) : Type 0 where
+  pub is_for_x86 : program.declarations.target ≡ x86_64
+  pub has_limits : program.declarations.limits ≡ sample_limits
+  pub has_no_locals : (id : StaticId) → program.declarations.thread_locals id ≡ none
+  pub has_no_pointers : (caller id : FunctionId) (f : Function) (local : Local)
+      → program.functions caller ≡ some f
+      → ¬ IsIn (assign local (function_pointer (FunctionRef.function id []))) (body_uses f.body)
+
+pub record IsSmall (code : Code) : Type 0 where
+  pub are_bytes : (i : ℕ) → get_or code.bytes i 0 < 256
+  pub is_short : length code.bytes < 2 ^ 20
+  pub are_inside : AreInside code.relocations (length code.bytes)
+
+abbrev pub HasNoStubs : Linked → (base : ℕ) → Code → Type 0
+HasNoStubs linked base code =
+    HasText linked.text base (relocate linked.address base code.relocations code.bytes)
+    × (linked.end < linked.start + 2 ^ 31)
+
+pub record Link (machine : Host) (program : Program) (id : FunctionId) (code : Code) : Type 1 where
+  pub linked : Linked
+  pub x86 : X86 linked
+  pub has_machine : x86.machine ≡ machine
+  pub has_program : x86.setting.program ≡ program
+  pub has_limits : x86.setting.program.declarations.limits ≡ sample_limits
+  pub has_system_calls : x86.linking.system_call_id ≡ system_call_id
+  pub needs_nothing : x86.linking.executable.needs (function_item id) ≡ some no_needs
+  pub starts_zero : (address : ℕ)
+      → in_cache x86.setting.image address ≡ true
+      → x86.linking.growth.bytes x86.linking.growth.first address ≡ 0
+  pub is_loaded : IsLoaded linked (linked.address (Symbol.Function id)) code
+  pub has_no_stubs : HasNoStubs linked (linked.address (Symbol.Function id)) code
+  -- The second trap is for the call to return to, and for a panic.
+  pub abort_traps :
+      HasText linked.text
+        (linked.address (Symbol.Runtime Runtime.Overflow))
+        [ 0x0f, 0x0b, 0x0f, 0x0b ]
+  pub panic_is_second :
+      linked.address (Symbol.Runtime Runtime.Panic)
+      ≡ linked.address (Symbol.Runtime Runtime.Overflow) + 2
+  pub abort_is_later :
+      linked.address (Symbol.Function id) + 2 ^ 20
+      ≤ linked.address (Symbol.Runtime Runtime.Overflow)
+  pub is_short : length code.bytes < 2 ^ 20
+  pub has_stack : x86.setting.stack ≡ range (2 ^ 40) (2 ^ 24)
+  pub has_cache : x86.setting.image.table_space ≡ range (2 ^ 29) (2 ^ 28)
+  pub has_no_cache_words : x86.setting.image.cache_words ≡ range (2 ^ 29) 0
+  pub image_is_low : (address n : ℕ)
+      → x86.setting.image.bytes address ≡ some n
+      → (4096 ≤ address) × (address < 2 ^ 29) × (n < 256)

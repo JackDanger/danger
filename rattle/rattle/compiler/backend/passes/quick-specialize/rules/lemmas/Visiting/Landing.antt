@@ -1,0 +1,279 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What is ready where control lands, and code that can only fault.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+use Rattle.specializer_rules.specs.Alike
+from Rattle.specializer_rules.specs.Building use
+    AreReady, Expects, IsClosed, IsWorld, Keeps, ReadsEarlier, State, World, can_be_read
+use Rattle.specializer_rules.specs.Moves
+from Rattle.specializer_rules.specs.Visiting use
+    AreBelow, AreBound, AreWritten, Guest, WillFault, faults, frees, needs, wanted, written_in
+from RattleDenotation.Context use Context, performs, type_layout
+from RattleDenotation.Denotation use Flow, run_action
+from RattleDenotation.Expressions use end_storage
+from RattleDenotation.Operations use on_memory
+from RattleLanguage.Layout use Layout
+from RattleLanguage.MemoryOp use free_stack
+from RattleLanguage.Options use any, bind
+from RattleLanguage.Syntax use Ty
+use RattleLanguage.Value
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleLemmas.Proofs.Tests use or_of_right
+from RattleLists.Cases use both_true, either_true
+from RattleLists.Elements use at_below, is_below, or_is
+from RattleMirOptimizer.Proofs.Hiding.Laws use by_one_step
+use RattleMirOptimizer.Proofs.Hiding.Relation as Hiding
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Hides, Relation, Secrets, source_faults, source_frees
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root, Setting
+from RattleSpecializer.Code use blank, indices
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use AreAmong, Frame, Ready, at, operands_of
+from RattleSpecializer.Proofs.Spans use in_indices
+from RattleTables.Table use IsIn
+from RattleTrees.Node use fault, graft
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind, root-bind, root-node
+from RattleTrees.Tree use pure, root, ◌>>=◌
+from native.Bool use eqb-eq-true_iff, ltb-eq-true_iff
+from native.List use length
+from std.Bool use Bool, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Code that will fault
+
+pub faults_then : {t : Code Flow} (next : Flow → Code Flow) → WillFault t → WillFault (t >>= next)
+faults_then {t} next (faults is) = faults (root-bind t next ∙ ap (graft _ λ u. u >>= next) is)
+faults_then {t} next (frees pointer size rest is more) =
+    frees pointer size (λ x. rest x >>= next) (root-bind t next ∙ ap (graft _ λ u. u >>= next) is)
+      (faults_then next more)
+
+pub frees_then_faults : (context : Context) (ty : Ty) (pointer : Pointer) {left : Code Flow}
+    → WillFault left
+    → WillFault (run_action (end_storage context ty (ptr pointer)) >>= λ _. left)
+frees_then_faults context ty pointer {left} doomed = by_layout (type_layout context ty)
+  where
+    by_layout : (found : Option Layout)
+        → WillFault (
+            run_action (
+              bind found λ layout.
+                performs (on_memory (free_stack pointer layout.size)) λ _. some Value.unit)
+            >>= λ _. left)
+    by_layout none = faults (ap root (fault-bind _) ∙ root-node fault)
+    by_layout (some layout) =
+        frees pointer layout.size (λ _. pure Value.unit >>= λ _. left)
+          (ap root (node-bind _ _) ∙ root-node _)
+          (subst WillFault (sym (pure-bind Value.unit λ _. left)) doomed)
+
+mod _ {setting : Setting} {Last : Relation Flow Flow} {now : Secrets} where
+  keeps_faulting : {R : Relation (Code Flow) (Code Flow)} {s : Code Flow} (n : Root Flow)
+      → WillFault s
+      → Hiding.Keeps setting Last R now n (root s)
+  keeps_faulting n (faults is) = rw is (source_faults now n)
+  keeps_faulting n (frees pointer size rest is more) =
+      rw is (source_frees now n pointer size rest (keeps_faulting fault more))
+
+  pub hides_faulting : (t : Code Flow) {s : Code Flow} → WillFault s → Hides setting Last now t s
+  hides_faulting t doomed =
+      by_one_step {I = ⊥} {w = absurd} {t = absurd} {s = absurd} (λ never. absurd never) refl refl
+        λ _ _ _. keeps_faulting (root t) doomed
+
+-- ## What a value is computed from
+
+pub any_found : (test : ℕ → Bool) (all : List ℕ)
+    → any test all ≡ true
+    → (it : ℕ) × IsIn it all × (test it ≡ true)
+any_found _ [] never = absurd (false≢true never)
+any_found test (first ∷ rest) p = elim (either_true _ _ p) [
+  | inl holds ↦ (first, inl refl, holds)
+  | inr later ↦ let (it, listed, holds) = any_found test rest later in (it, inr listed, holds)
+]
+
+pub any_holds :
+    (test : ℕ → Bool) (all : List ℕ) (it : ℕ) → IsIn it all → test it ≡ true → any test all ≡ true
+any_holds _ [] _ never _ = absurd never
+any_holds _ (_ ∷ _) _ (inl same) holds = rw (← same, holds) refl
+any_holds test (_ ∷ rest) it (inr later) holds =
+    or_of_right _ _ (any_holds test rest it later holds)
+
+mod _ (it : Frame) where
+  pub needs_itself : (fuel value : ℕ) → needs it (suc fuel) value value ≡ true
+  needs_itself _ value = rw ((eqb-eq-true_iff value value).1 refl) refl
+
+  pub needs_within : (ready : Ready)
+      → IsClosed it ready
+      → (fuel value other : ℕ) → value < 2 ^ 31
+      → ready value ≡ true
+      → needs it fuel value other ≡ true
+      → ready other ≡ true
+  needs_within _ _ zero _ _ _ _ never = absurd (false≢true never)
+  needs_within ready closed (suc fuel) value other small has needed =
+      elim (either_true _ _ needed) [
+        | inl same ↦ rw ((eqb-eq-true_iff other value).0 same) has
+        | inr deeper ↦
+            let (operand, listed, both) = any_found _ (operands_of it (at it value)) deeper in
+            let (earlier, more) = both_true _ _ both in
+            let below : operand < 2 ^ 31 =
+              omega only ((ltb-eq-true_iff operand value).0 earlier, small) in
+            needs_within ready closed fuel operand other below
+              (closed value has operand listed below) more
+      ]
+
+  mod _ (written : Ready) (closed : IsClosed it written)
+      (earlier : (position : ℕ) → written position ≡ true → ReadsEarlier it position) where
+    pub needs_closed : (fuel value : ℕ)
+        → value < fuel × value < 2 ^ 31
+        → written value ≡ true
+        → IsClosed it (needs it fuel value)
+    needs_closed zero _ never _ _ _ _ _ _ = absurd (omega only never.0)
+    needs_closed (suc fuel) value (enough, is_value) has other needed operand listed small =
+        elim (either_true _ _ needed) [
+          | inl same ↦
+              let found : IsIn operand (operands_of it (at it value)) =
+                rw ((eqb-eq-true_iff other value).0 same) at listed in
+              let below = (earlier value has operand found small).0 in
+              or_of_right _ _ (
+                any_holds _ (operands_of it (at it value)) operand found (
+                  rw ((ltb-eq-true_iff operand value).1 below)
+                    (some_fuel fuel operand (omega only (below, enough)))))
+          | inr deeper ↦
+              let (first, found, both) = any_found _ (operands_of it (at it value)) deeper in
+              let (test, more) = both_true _ _ both in
+              let below = (ltb-eq-true_iff first value).0 test in
+              let is_small : first < 2 ^ 31 = omega only (below, is_value) in
+              or_of_right _ _ (
+                any_holds _ (operands_of it (at it value)) first found (
+                  rw test (
+                    needs_closed fuel first (omega only (below, enough), is_small)
+                      (closed value has first found is_small) other more operand listed small)))
+        ]
+      where
+        some_fuel : (count at : ℕ) → at < count → needs it count at at ≡ true
+        some_fuel zero _ never = absurd (omega only never)
+        some_fuel (suc count) at _ = needs_itself count at
+
+mod _ (world : World) (guest : Guest) (final : State) (base own : Ready) where
+  abbrev there : Ready
+  there = wanted world guest final base own
+
+  abbrev Wants : (value position : ℕ) → Type 0
+  Wants value position =
+      IsIn position (indices 0 (length guest.frame.listing))
+      × (own position ≡ true)
+      × (can_be_read (at guest.frame position).op ≡ true)
+      × (written_in final (guest.binding position) ≡ true)
+      × (needs world.frame (suc (guest.binding position)) (guest.binding position) value ≡ true)
+
+  why : (value : ℕ)
+      → there value ≡ true
+      → (base value ≡ true) ⊎ ((position : ℕ) × Wants value position)
+  why value p = elim (either_true _ _ p) [
+    | inl earlier ↦ inl earlier
+    | inr some_row ↦
+        let (position, listed, all) = any_found _ _ some_row in
+        inr (position, (listed, grind_qf only all, grind_qf only all, grind_qf only all,
+          grind_qf only all))
+  ]
+
+  because : (value position : ℕ) → Wants value position → there value ≡ true
+  because value position (listed, p, q, r, s) =
+      or_of_right _ _ (any_holds _ _ position listed (rw (p, q, r, s) refl))
+
+  is_small :
+      IsWorld world
+      → Expects world final
+      → (value : ℕ) → written_in final value ≡ true
+      → value < 2 ^ 31
+  is_small is_world expects value written =
+      let (inside, lasting) = both_true _ _ written in
+      let (now, found) = at_below final.out value ((ltb-eq-true_iff value _).0 inside) in
+      let (_, there, _) =
+        expects.rows value now found (rw (or_is final.out value blank found) at lasting) in
+      omega only (is_below world.frame.listing value there, is_world.is_small.0)
+
+  pub wants_base : AreAmong base there
+  wants_base value p = rw p refl
+
+  pub wants_no_more :
+      IsWorld world
+      → Expects world final
+      → (ready : Ready) → IsClosed world.frame ready × AreAmong base ready
+      → AreBound world guest ready own
+      → AreAmong there ready
+  wants_no_more is_world expects ready (closed, has_base) all value p = elim (why value p) [
+    | inl earlier ↦ has_base value earlier
+    | inr (position, (_, is_own, readable, written, needed)) ↦
+        let small = is_small is_world expects _ written in
+        needs_within world.frame ready closed (suc (guest.binding position)) _ value small
+          ((all position is_own readable).0 small).0 needed
+  ]
+
+  earlier : (ready : Ready)
+      → AreReady world.frame final ready
+      → (position : ℕ) → written_in final position ≡ true
+      → (other : ℕ) → IsIn other (operands_of world.frame (at world.frame position))
+      → other < 2 ^ 31
+      → (other < position)
+        × (can_be_read (at world.frame other).op ≡ true)
+        × (written_in final other ≡ true)
+  earlier _ are_ready position written other listed small =
+      let (inside, lasting) = both_true _ _ written in
+      let below = (ltb-eq-true_iff position _).0 inside in
+      let (reads, lasts, _) = are_ready.earlier position below lasting in
+      let (before, can) = reads other listed small in
+      let also_inside : other < length final.out = omega only (before, below) in
+      (before, can, rw ((ltb-eq-true_iff other _).1 also_inside) (lasts other listed small))
+
+  pub wants_written :
+      IsWorld world
+      → Expects world final
+      → (ready : Ready) → AreReady world.frame final ready
+      → AreAmong base (written_in final)
+      → Moves.AreWritten final.out there
+  wants_written is_world expects ready are_ready has_base value p =
+      let written : written_in final value ≡ true = elim (why value p) [
+        | inl earlier_one ↦ has_base value earlier_one
+        | inr (position, (_, _, _, written, needed)) ↦
+            needs_within world.frame (written_in final)
+              (λ at q other in_row below. (earlier ready are_ready at q other in_row below).2)
+              (suc (guest.binding position)) _ value (is_small is_world expects _ written) written
+              needed
+      ] in
+      let (inside, lasting) = both_true _ _ written in ((ltb-eq-true_iff value _).0 inside, lasting)
+
+  pub wants_closed :
+      IsWorld world
+      → Expects world final
+      → (ready : Ready) → AreReady world.frame final ready
+      → IsClosed world.frame base
+      → IsClosed world.frame there
+  wants_closed is_world expects ready are_ready closed value p operand listed small =
+      elim (why value p) [
+        | inl before ↦ wants_base operand (closed value before operand listed small)
+        | inr (position, (found, is_own, readable, written, needed)) ↦
+            because operand position (found, is_own, readable, written,
+              needs_closed world.frame (written_in final)
+                (λ at q other in_row below. (earlier ready are_ready at q other in_row below).2)
+                (λ at q other in_row below.
+                  let (before, can, _) = earlier ready are_ready at q other in_row below in
+                  (before, can))
+                (suc (guest.binding position)) _ (omega only, is_small is_world expects _ written)
+                written value needed operand listed small)
+      ]
+
+  pub wants_bound : (here : ℕ)
+      → here ≤ length guest.frame.listing
+      → AreWritten world guest final own × AreBelow own here
+      → AreBound world guest there own
+  wants_bound here inside (all, below) position is_own readable =
+      let (reads, is_for) = all position is_own readable in
+      (λ small.
+          (because _ position
+              (in_indices 0 _ position (omega only) (omega only (below position is_own, inside)),
+                is_own, readable, (reads small).0, needs_itself world.frame _ _),
+            (reads small).1),
+        is_for)

@@ -1,0 +1,218 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The whole invariant: the scene that the real buffers and MIR's history make is coherent.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Operations use AtomicOp, atomic, wait
+from RattleFunction.Operations use atomic_access
+from RattleFunction.Processor use Setting, atomic
+from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Ordering
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use BlockId, Pointer, Provenance, byte, uninit
+from RattleMachine.History use Access, Location, Message, View, conflict
+from RattleMachine.World use World, atomic_answer, perform, written
+from RattleMemory.Memory use ThreadId, store_bytes
+from RattleMemory.Result use done
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Holds, Permits, after_action, patched, seen_by, written_by
+from RattleThreads.Machine use word_at
+from RattleThreads.Proofs.Foresight use Retags, Tags
+from RattleThreads.Proofs.Landing.Facts use IsAmong, IsSorted, not_both
+from RattleThreads.Proofs.Landing.Invariant use IsCoherent, Release, Scene
+from RattleThreads.Proofs.Landing.Ledger use
+    Appends, CanPerform, Ledger, MeansAt, atomic_at, location_at
+from RattleThreads.Proofs.Landing.Queue use IsQueue, Queue, QueueFirm, QueuePuts
+from RattleThreads.Proofs.Landing.Stores use coherent_restated
+from RattleThreads.Proofs.Landing.Views use with_access
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- Each location's messages, split into those that are buffered and the rest.
+pub record Mail : Type 0 where
+  pub pending : Location → List Release
+  pub tail : Location → List Message
+
+pub record Ghost : Type 0 where
+  pub queue : Queue
+  pub landed : View
+  pub released : (due : ℕ) → View
+  pub mail : Mail
+
+abbrev pub message_of : Release → Message
+message_of it = it.message
+
+abbrev pub LandsAfter : Release → Release → Type 0
+LandsAfter a b = b.due < a.due
+
+pub record IsMail (messages : Location → List Message) (mail : Mail) : Type 0 where
+  pub splits : (location : Location)
+      → messages location ≡ map message_of (mail.pending location) ++ mail.tail location
+  pub sorted : (location : Location) → IsSorted LandsAfter (mail.pending location)
+
+abbrev pub MailListed : Mail → Location → Release → Type 0
+MailListed mail location it = IsAmong it (mail.pending location)
+
+abbrev pub MailSettled : Mail → Location → Message → Type 0
+MailSettled mail location it = get_elem? (mail.tail location) 0 ≡ some it
+
+abbrev pub scene_of : (ram : ℕ → ℕ) → Ghost → Ledger → Scene
+scene_of ram ghost ledger = record {
+  known = record {
+    accesses = ledger.history.accesses;
+    views = ledger.history.views;
+    landed = ghost.landed;
+    released = ghost.released;
+  };
+  ram = ram;
+  Puts = QueuePuts ghost.queue;
+  Firm = QueueFirm ghost.queue;
+  Listed = MailListed ghost.mail;
+  Settled = MailSettled ghost.mail;
+  flat = ledger.flat;
+  Place = ledger.Place;
+  Held = ledger.Held;
+  Means = ledger.Means;
+}
+
+pub record Lands (real : Buffered) (tags : Tags) (ledger : Ledger) : Type 0 where
+  pub ghost : Ghost
+  pub queue : IsQueue real.buffers tags ghost.queue
+  pub mail : IsMail ledger.history.messages ghost.mail
+  pub fenced : (number : ℕ) → ledger.history.fenced number ≡ true → ghost.landed number ≡ true
+  pub woken : (address number : ℕ)
+      → address % 4 ≡ 0
+      → address + 4096 < 2 ^ 47
+      → ledger.history.woken address number ≡ true
+      → ghost.landed number ≡ true
+  pub coherent : IsCoherent (scene_of real.ram ghost ledger)
+
+mod _ (real : Buffered) (tags : Tags) (ledger : Ledger) (id : ThreadId) (world : World)
+    (pointer : Pointer) (block : BlockId) where
+  -- MIR's wait sleeps if the kernel's does. The agreement of `current` is asked for only once it is
+  -- known that nobody holds a write.
+  abbrev pub MatchesWait : (expected : ℕ) (has_timeout : Bool) (current : Bytes) → Type 0
+  MatchesWait expected has_timeout current =
+      let part = range pointer.address 4 in
+      let new = atomic_at (location_at block part) false in
+      (after : World) × CanPerform tags id world (wait pointer expected has_timeout) tt after
+      × (after.memory ≡ world.memory)
+      × Appends id new world.history after.history
+      × Lands real tags (record ledger { history = after.history })
+      × ((other : ThreadId) (it : Access) → ledger.Held other it → conflict it new ≡ false)
+      × (MeansAt ledger part current ledger.flat
+          → ((n actual : ℕ) (provenance : Provenance)
+              → ledger.Means (byte n provenance) actual
+              → actual ≡ n)
+          → real.buffers id ≡ []
+          → word_at real.ram pointer.address ≡ expected
+          → after.sleepers ≡ record {
+            thread = id;
+            address = pointer.address;
+            has_timeout = has_timeout;
+          }
+              ∷ world.sleepers)
+
+  -- `old` is what MIR reads, whatever the instruction goes on to write.
+  abbrev pub MatchesAtomic :
+      Setting → Ordering → AtomicOp → (size : ℕ) (is_locked : Bool) (current : Bytes) → Type 0
+  MatchesAtomic setting order o size is_locked current =
+      let part = range pointer.address size in
+      (old : Bytes) × ((i : ℕ) → size ≤ i → old i ≡ uninit)
+      × ((age : ℕ) × (after : World) × (perform x86_64 id (atomic order o pointer size) age world
+            ≡ done (atomic_answer o old, after)))
+      × let wrote = written little_endian o size old in
+        let new = atomic_at (location_at block part) (is_some wrote) in
+        ((other : ThreadId) (it : Access) → ledger.Held other it → conflict it new ≡ false)
+        × (MeansAt ledger part current ledger.flat
+            → MeansAt ledger part old (seen_by real id)
+              × ((action : Action) (new_tags : Tags)
+                  → Permits (atomic (atomic_access setting order o is_locked part)) action
+                  → CanAct real id action
+                  → Retags tags id (length world.history.accesses) (length (real.buffers id))
+                      (length ((after_action real id action).buffers id)) new_tags
+                  → (wrote ≡ none → Holds (seen_by real id) (written_by action))
+                  → ((bytes : Bytes)
+                      → wrote ≡ some bytes
+                      → MeansAt ledger part bytes (patched (written_by action) ledger.flat))
+                  → (after : World) × CanPerform tags id world (atomic order o pointer size)
+                      (atomic_answer o old) after
+                    × Appends id new world.history after.history
+                    × (((after.memory ≡ world.memory)
+                          × Lands (after_action real id action) new_tags
+                              (record ledger { history = after.history }))
+                        ⊎ ((bytes : Bytes) × (wrote ≡ some bytes)
+                            × (store_bytes world.memory pointer size size bytes ≡ done after.memory)
+                            × Lands (after_action real id action) new_tags (record ledger {
+                              history = after.history;
+                              flat = patched (written_by action) ledger.flat;
+                            })))))
+
+-- The messages that an access leaves.
+abbrev pub spared_by : Access → Mail → Mail
+spared_by new mail = record {
+  pending = λ location. cond (conflict new (atomic_at location false)) [] (mail.pending location);
+  tail = λ location. cond (conflict new (atomic_at location false)) [] (mail.tail location);
+}
+
+pub mail_spared : {messages : Location → List Message} {mail : Mail}
+    → IsMail messages mail
+    → (new : Access) (after : Location → List Message)
+    → ((location : Location)
+        → after location ≡ cond (conflict new (atomic_at location false)) [] (messages location))
+    → IsMail after (spared_by new mail)
+mail_spared {messages} {mail} holds new _ same = record {
+  splits = λ location.
+      same location
+      ∙ elim (conflict new (atomic_at location false))
+          as (λ b.
+            cond b [] (messages location)
+            ≡ map message_of (cond b [] (mail.pending location))
+              ++ cond b [] (mail.tail location)) [ true ↦ refl | false ↦ holds.splits location ];
+  sorted = λ location.
+      elim (conflict new (atomic_at location false))
+        as (λ b. IsSorted LandsAfter (cond b [] (mail.pending location))) [
+          | true ↦ tt
+          | false ↦ holds.sorted location
+        ];
+}
+
+mod _ {A : Type 0} (Fact : List A → Type 0) (list : List A) where
+  if_spared : (clears : Bool) → Fact list × (clears ≡ false) → Fact (cond clears [] list)
+  if_spared true it = absurd (true≢false it.1)
+  if_spared false it = it.0
+
+  was_spared :
+      (clears : Bool) → ¬ (Fact []) → Fact (cond clears [] list) → Fact list × (clears ≡ false)
+  was_spared true never it = absurd (never it)
+  was_spared false _ it = (it, refl)
+
+-- Recording an access, in terms of the mail.
+pub coherent_spared :
+    (ram : ℕ → ℕ) (ghost : Ghost) (ledger : Ledger) (id : ThreadId) (new : Access)
+    (views : ThreadId → View)
+    → IsCoherent (with_access (scene_of ram ghost ledger) id new views)
+    → IsCoherent (record (with_access (scene_of ram ghost ledger) id new views) {
+      Listed = MailListed (spared_by new ghost.mail);
+      Settled = MailSettled (spared_by new ghost.mail);
+    })
+coherent_spared _ ghost _ _ new _ holds =
+    let clears : Location → Bool = λ location. conflict new (atomic_at location false) in
+    coherent_restated _ holds (QueuePuts ghost.queue) (QueueFirm ghost.queue)
+      (MailListed (spared_by new ghost.mail)) (MailSettled (spared_by new ghost.mail))
+      (λ _ _ _ _ it. it) (λ _ _ _ _ it. it) (λ _ _ _ it. it)
+      (λ location it. if_spared (IsAmong it) (ghost.mail.pending location) (clears location))
+      (λ location it.
+        was_spared (IsAmong it) (ghost.mail.pending location) (clears location) λ never. never)
+      (λ location it settled. (it,
+        if_spared (λ list. get_elem? list 0 ≡ some it) (ghost.mail.tail location) (clears location)
+          settled))
+      λ location it settled. holds.settled location it (
+        was_spared (λ list. get_elem? list 0 ≡ some it) (ghost.mail.tail location) (clears location)
+          (not_both refl) settled)

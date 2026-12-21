@@ -1,0 +1,300 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Atomics and futexes, which may read an old value. See `World.antt`, and `Machine.antt` for who is
+//! asleep.
+
+use crate::choices::Choices;
+use crate::denotation::encoding::decode_scalar;
+use crate::language::bytes::{self, Byte};
+use crate::language::operators::binary_value;
+use crate::language::value::{Pointer, Provenance, Value};
+use crate::machine::history::{Access, Message};
+use crate::machine::memory::Location;
+use crate::machine::view::{AccessId, ThreadId, View};
+use crate::machine::world::{Sleeper, World};
+use crate::outcome::Fault;
+use mir::{BinaryOp, Ordering, Ty};
+
+/// Every atomic read acquires, and every atomic write releases.
+#[derive(Drop)]
+#[partial]
+pub(crate) enum AtomicOp {
+    Load,
+    Store(Vec<Byte>),
+    Swap(Vec<Byte>),
+    CompareExchange(u128, Vec<Byte>),
+    /// Applies an operator to the old value, of this type, and an operand.
+    Update(BinaryOp, Ty, Value),
+}
+
+impl AtomicOp {
+    pub(crate) fn reads(&self) -> bool {
+        !matches!(self, AtomicOp::Store(_))
+    }
+
+    fn may_write(&self) -> bool {
+        !matches!(self, AtomicOp::Load)
+    }
+
+    /// A compare-exchange or an update faults unless the old bytes are a number.
+    fn written(&self, old: &[Byte]) -> Result<Option<Vec<Byte>>, Fault> {
+        match self {
+            AtomicOp::Load => Ok(None),
+            AtomicOp::Store(new) | AtomicOp::Swap(new) => Ok(Some(new.clone())),
+            AtomicOp::CompareExchange(expected, new) => {
+                if bytes::read_number(old)? == *expected {
+                    Ok(Some(new.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+            AtomicOp::Update(op, ty, operand) => Ok(Some(updated(*op, *ty, old, operand)?)),
+        }
+    }
+}
+
+/// On a pointer, the operator changes the address by a `usize` and keeps the provenance.
+fn updated(op: BinaryOp, ty: Ty, old: &[Byte], operand: &Value) -> Result<Vec<Byte>, Fault> {
+    let (value, provenance) = match decode_scalar(ty, old)? {
+        Value::Pointer(pointer, ..) => (Value::usize(pointer.address), pointer.provenance),
+        other => (other, Provenance::None),
+    };
+
+    let new = binary_value(op, &value, operand)?
+        .bits()
+        .ok_or(Fault::InvalidOperands)?;
+    Ok(bytes::number_bytes(old.len() as u64, new, provenance))
+}
+
+/// An atomic access may pass over any latest messages that the view hasn't seen. Its age is how many
+/// it passes over. Half the time that is none, so a loop that waits for a write soon sees it.
+fn choose_age(messages: &[Message], view: &View, choices: &mut Choices) -> usize
+    requires { 0 < length messages.now }
+    ensures { result < length messages.now }
+{
+    let seen = messages
+        .iter()
+        .position(|message| view.contains(message.access));
+    let oldest = seen.unwrap_or(messages.len() - 1);
+    if choices.takes_latest() {
+        return 0;
+    }
+    if choices.is_scripted() {
+        let age = choices.pick(oldest + 1);
+        if age > 0 {
+            if let Some(script) = &mut choices.script {
+                if !script.is_judging {
+                    script.last_stale = Some(script.counts.len());
+                }
+            }
+        }
+        return age;
+    }
+    let age = choices.below(oldest + 1);
+    if choices.one_in(2) { 0 } else { age }
+}
+
+/// A write goes directly after the message that it finds. If an update is already there, this falls
+/// back on the latest message.
+fn choose_age_for(op: &AtomicOp, messages: &[Message], view: &View, choices: &mut Choices) -> usize
+    requires { 0 < length messages.now }
+    ensures { result < length messages.now }
+{
+    let age = choose_age(messages, view, choices);
+    let is_taken = age > 0 && messages[age - 1].is_update;
+    if is_taken && matches!(op.written(&messages[age].bytes), Ok(Some(_))) {
+        0
+    } else {
+        age
+    }
+}
+
+impl World {
+    fn record_atomic(&mut self, location: Location, writes: bool) -> Result<AccessId, Fault> {
+        if !self.choices.is_opaque_step && !self.history.is_judging {
+            let addr = location.addresses.start;
+            if writes {
+                if !self.step_writes.contains(&addr) {
+                    self.step_writes.push(addr);
+                }
+            } else if !self.step_reads.contains(&addr) {
+                self.step_reads.push(addr);
+            }
+        }
+        self.history.record_access(
+            self.me,
+            Access {
+                location,
+                writes,
+                is_atomic: true,
+            },
+        )
+    }
+
+    /// Gives the bytes that the operation found.
+    pub(crate) fn atomic(
+        &mut self,
+        order: Ordering,
+        op: &AtomicOp,
+        pointer: Pointer,
+        size: u64,
+    ) -> Result<Vec<Byte>, Fault> {
+        self.events = self.events.wrapping_add(1);
+        let current = self.memory.load(pointer, size, size)?;
+        if op.may_write() {
+            // A compare-exchange needs writable memory even when it fails.
+            self.memory.check_writable(pointer, size, size)?;
+        }
+
+        let location = Location::new(pointer, size)?;
+        if matches!(op, AtomicOp::Load) {
+            if self.history.is_judging {
+                return Ok(current);
+            }
+            if !self.history.has_spawned {
+                self.history.advance(self.me);
+                return Ok(current);
+            }
+            if self.choices.takes_latest() {
+                if order == Ordering::SeqCst {
+                    self.history.learn_fenced();
+                }
+                self.history.learn_latest(location);
+                self.record_atomic(location, false)?;
+                return Ok(current);
+            }
+        }
+
+        // A `SeqCst` access passes over nothing that has been published, and a read acquires it.
+        let mut view = self.history.view();
+        if order == Ordering::SeqCst {
+            view.join(&self.history.fenced);
+            if !self.choices.takes_latest()
+                && !self.choices.is_opaque_step
+                && !self.history.is_judging
+                && !self.step_writes.contains(&u64::MAX)
+            {
+                self.step_writes.push(u64::MAX);
+            }
+        }
+
+        // Recording a write erases the messages that it overlaps, so these are taken out first.
+        let mut messages = self.history.take_messages(location, &current);
+        let age = choose_age_for(op, &messages, &view, &mut self.choices);
+        let found = messages[age].bytes.clone();
+        if op.reads() {
+            view.join(&messages[age].view);
+            self.history.learn(&view);
+        }
+
+        let written = op.written(&found)?;
+        let access = self.record_atomic(location, written.is_some())?;
+        if let Some(bytes) = written {
+            // Memory always holds a location's latest message.
+            if age == 0 {
+                self.memory.store(pointer, size, &bytes)?;
+            }
+            if order == Ordering::SeqCst {
+                self.history.publish();
+            }
+            messages.insert(
+                age,
+                Message {
+                    access,
+                    bytes,
+                    view: self.history.view(),
+                    is_update: op.reads(),
+                },
+            );
+        }
+
+        self.history.restore_messages(location, messages);
+        Ok(found)
+    }
+
+    /// A wait may compare with an old value, but none older than a waker or the global view has. It
+    /// acquires nothing.
+    pub(crate) fn wait(
+        &mut self,
+        pointer: Pointer,
+        expected: u64,
+        timeout: Option<u64>,
+    ) -> Result<(), Fault> {
+        self.events = self.events.wrapping_add(1);
+        let current = self.memory.load(pointer, 4, 4)?;
+        let mut view = self.history.view();
+        if let Some(woken) = self.history.woken.get(&pointer.address) {
+            view.join(woken);
+        }
+        view.join(&self.history.fenced);
+
+        let location = Location::new(pointer, 4)?;
+        let messages = self.history.take_messages(location, &current);
+        let age = choose_age(&messages, &view, &mut self.choices);
+        let held = bytes::read_number(&messages[age].bytes)?;
+        self.history.restore_messages(location, messages);
+        self.record_atomic(location, false)?;
+
+        if held == expected as u128 {
+            self.step_dirty = true;
+            self.sleepers.push(Sleeper {
+                thread: self.me,
+                futex: Some(pointer.address),
+                deadline: timeout.map(|it| self.deadline_in(it)),
+            });
+        }
+        Ok(())
+    }
+
+    /// Wakes any `count` of the futex's sleepers, or all of them if there are fewer.
+    pub(crate) fn wake(&mut self, address: u64, count: u64) {
+        self.step_dirty = true;
+        self.events = self.events.wrapping_add(1);
+        self.history.after_wake(address);
+
+        let mut here: Vec<ThreadId> = self
+            .sleepers
+            .iter()
+            .filter(|sleeper| sleeper.futex == Some(address))
+            .map(|sleeper| sleeper.thread)
+            .collect();
+        here.sort();
+        for _ in 0..count {
+            if here.is_empty() {
+                break;
+            }
+            let index = self.choices.pick(here.len());
+            self.awaken(here.remove(index));
+        }
+    }
+
+    pub(crate) fn is_asleep(&self, thread: ThreadId) -> bool {
+        self.sleepers.iter().any(|sleeper| sleeper.thread == thread)
+    }
+
+    /// How many threads are asleep with no timeout.
+    pub(crate) fn blocked_count(&self) -> usize {
+        self.sleepers
+            .iter()
+            .filter(|sleeper| sleeper.deadline.is_none())
+            .count()
+    }
+
+    /// Gives a thread its turn. If it is asleep its time may be up, and if it waits on a futex it may
+    /// wake up for no reason.
+    pub(crate) fn switch_to(&mut self, thread: ThreadId) {
+        self.me = thread;
+        let is_early = !self.choices.is_scripted() && self.choices.one_in(16);
+        let now = self.now;
+        self.sleepers.retain(|sleeper| {
+            let is_due = matches!(sleeper.deadline, Some(deadline) if deadline <= now);
+            sleeper.thread != thread || !(is_due || is_early && sleeper.futex.is_some())
+        });
+    }
+
+    fn awaken(&mut self, thread: ThreadId) {
+        self.sleepers.retain(|sleeper| sleeper.thread != thread);
+    }
+}

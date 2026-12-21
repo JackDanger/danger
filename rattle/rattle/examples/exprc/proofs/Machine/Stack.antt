@@ -1,0 +1,141 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `push` and `pop` do to registers and memory.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.exprc.crate.proofs.Machine.Instructions use on_registers
+use Rattle.exprc.specs.Assembler as x86
+from RattleLemmas.Memory use load_bytes, store_bytes
+from RattleX86Execution.Environment use CanPage, Environment, Permits, Post, Wp, permits, places_of
+from RattleX86Execution.Proofs.Accesses use Wp-load, Wp-locate, Wp-store
+from RattleX86Execution.Proofs.Rules use Wp-Yields, Wp-bind, Wp-pure, Wp-setGpr, Wp_of_same_tree
+from RattleX86Execution.Proofs.User use IsUserState-in64BitMode
+from RattleX86Execution.User use IsFlat, IsUserState, with_gpr
+from RattleX86Thread.Instructions use Computes, Integers
+from RattleX86Thread.Setup use Setup
+from RattleX86Words.Proofs.Bits use toNat-splice_low
+from RattleX86Words.Proofs.Words use ofNat-toNat, slice_lowest, word_arithmetic, zext_self
+from X86.Base.Address use Contents, Loc
+from X86.Base.Bits use splice, toNat
+from X86.Base.Table use get, set
+from X86.Init use refl, true, ◌#◌, ◌≡◌
+use X86.Insn.General.StackInstr
+use X86.Sem.Access
+from X86.Sem.Registers use setGpr
+from X86.Sem.Sem use usuallyIf, ◌>>=◌
+from X86.Sem.Stack use moveStack, popValue, pushValue, setStack, stackBits, stackOffset, stackSlot
+from X86.State.Regs use Gpr, Regs, Seg, eqGpr
+from X86.State.Translation use AccessKind
+from X86.Std.BitVec use add, ext, neg, toNat_lt
+from X86User.Machine.Interface use U64
+
+-- The eight bytes from `top` may be used in this way.
+abbrev pub IsSlot : Setup → AccessKind → (top : U64) → Type 0
+IsSlot setup kind top =
+    (address : ℕ)
+    → toNat top ≤ address
+    → address < toNat top + 8
+    → permits kind (setup.permissions address) ≡ true
+
+splice_all : (old new : U64) → splice old 0 new ≡ new
+splice_all old new = ext _ _ (omega (toNat-splice_low old new omega, toNat_lt old))
+
+mod _ (top : U64) where
+  unfolding word_arithmetic neg
+
+  up_and_down : add (add top (8 # 64)) (neg (8 # 64)) ≡ top
+  up_and_down = ext _ _ (omega (toNat_lt top))
+
+  not_moved : add top (0 # 64) ≡ top
+  not_moved = ext _ _ (omega (toNat_lt top))
+
+mod _ {env : Environment} {regs : Regs} {memory : Contents} (user : IsUserState regs)
+    {distance top : U64} (is_top : add (get regs.gpr Gpr.rsp) distance ≡ top) where
+  unfolding on_registers stackBits usuallyIf
+
+  Wp-stackOffset :
+      {Then : Post U64} → Then top regs memory → Wp env (stackOffset distance) regs memory Then
+  unfolding stackOffset
+  Wp-stackOffset =
+      Wp-Yields
+        (record { out = simp (IsUserState-in64BitMode user, slice_lowest, zext_self, is_top) })
+
+  Wp-moveStack : {Then : Post (Unit {0})}
+      → Then tt (with_gpr regs Gpr.rsp top) memory
+      → Wp env (moveStack distance) regs memory Then
+  unfolding moveStack setStack
+  Wp-moveStack next =
+      Wp_of_same_tree {other = setGpr Gpr.rsp top}
+        (simp (IsUserState-in64BitMode user, slice_lowest, zext_self, splice_all, is_top))
+        (Wp-setGpr _ _ next)
+
+Wp_locate_slot :
+    {env : Environment} {regs : Regs} {memory : Contents} {kind : AccessKind} {top : U64}
+    {Then : Post Loc}
+    → IsUserState regs
+    → Permits env kind (toNat top) 8
+    → CanPage env memory
+    → Then (places_of env (toNat top) 8) regs memory
+    → Wp env (Access.locate Seg.ss top 8 kind) regs memory Then
+Wp_locate_slot user permitted = Wp-locate (record {
+  is_user = user;
+  is_flat = IsFlat.ss;
+  is_at = refl;
+  not_empty = omega;
+  fits_page = omega;
+  permitted = permitted;
+})
+
+mod _ (setup : Setup) (before : Integers) (bytes : ℕ → ℕ) (Then : Integers → (ℕ → ℕ) → Type 0)
+    (r : Gpr) (top : U64) where
+  pub pushes :
+      get before.gpr Gpr.rsp ≡ add top (8 # 64)
+      → IsSlot setup AccessKind.write top
+      → Then
+          (record before { gpr = set before.gpr Gpr.rsp top })
+          (store_bytes bytes 8 (toNat top) (toNat (get before.gpr r)))
+      → Computes setup (x86.push r) before bytes Then
+  unfolding pushValue stackSlot
+  pushes above slot next env regs _ laid_out user same has can_page =
+      let value = get regs.gpr r in
+      let permitted : Permits env AccessKind.write (toNat top) 8 = record {
+        out = rw laid_out slot;
+      } in
+      let is_top : add (get regs.gpr Gpr.rsp) (neg (8 # 64)) ≡ top =
+        rw (rw (← same) at above) (up_and_down top) in
+      Wp_of_same_tree {other = pushValue value} (unfold on_registers StackInstr.run in rw zext_self)
+        (Wp-bind (Wp-bind (
+            Wp-stackOffset user is_top (
+              Wp_locate_slot user permitted can_page (
+                Wp-bind (
+                  Wp-store has value permitted λ _ stored.
+                    Wp-moveStack user is_top
+                      (_, _, refl, user.copies_forward, stored, rw (← same) at next)))))))
+
+  pub pops : (value : U64)
+      → get before.gpr Gpr.rsp ≡ top
+      → IsSlot setup AccessKind.read top
+      → load_bytes bytes 8 (toNat top) ≡ toNat value
+      → Then (record before { gpr = set (set before.gpr Gpr.rsp (add top (8 # 64))) r value }) bytes
+      → Computes setup (x86.pop r) before bytes Then
+  unfolding popValue
+  pops value at_top slot holds next env regs _ laid_out user same has can_page =
+      let rsp : get regs.gpr Gpr.rsp ≡ top = rw (← same) at at_top in
+      let permitted : Permits env AccessKind.read (toNat top) 8 = record {
+        out = rw laid_out slot;
+      } in
+      Wp_of_same_tree {other = ◌>>=◌ (popValue 64) (setGpr r)}
+        (unfold on_registers StackInstr.run StackInstr.popInto in simp zext_self)
+        (Wp-bind (Wp-bind (
+            Wp-stackOffset user (rw rsp (not_moved top)) (
+              Wp-bind (
+                Wp_locate_slot user permitted can_page (
+                  Wp-bind (
+                    Wp-load has permitted (
+                      rw (holds, ofNat-toNat)
+                        (Wp-bind (
+                          Wp-moveStack user (rw rsp refl) (
+                            Wp-pure _ (
+                              Wp-setGpr _ _ (_, _, refl, user.copies_forward, has,
+                                rw (← same) at next)))))))))))))

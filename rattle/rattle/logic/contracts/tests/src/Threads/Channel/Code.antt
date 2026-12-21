@@ -1,0 +1,237 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A bounded channel with one sender and one receiver, made of two semaphores.
+--
+--     struct Semaphore { lock: Mutex<()>, count: u32, is_closed: bool, changed: Condvar }
+--
+--     fn acquire(s: &Semaphore) -> bool {
+--         let mut guard = s.lock.lock();
+--         loop {
+--             if s.count != 0 { s.count -= 1; guard.unlock(); return true }
+--             if s.is_closed { guard.unlock(); return false }
+--             guard = s.changed.wait(&s.lock, guard);
+--         }
+--     }
+--     fn release(s: &Semaphore) { let g = s.lock.lock(); s.count += 1; s.changed.notify_all(); g.unlock() }
+--     fn close(s: &Semaphore) { let g = s.lock.lock(); s.is_closed = true; s.changed.notify_all(); g.unlock() }
+--
+--     struct Cursor { buffer: *mut u8, capacity: usize, index: usize }
+--     struct Channel { full: Semaphore, empty: Semaphore, sender: Cursor, receiver: Cursor }
+--
+--     fn send<T>(c: &Channel, from: *mut T) -> bool {
+--         if !acquire(&c.empty) { return false }
+--         *next_slot::<T>(&c.sender) = *from;
+--         release(&c.full);
+--         true
+--     }
+--
+-- `recv` is its mirror image, and each side closes the semaphore that it releases.
+mod Code {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleContractsTests.Queue.Mir.Core use drop_for_u32
+from RattleContractsTests.Queue.Mir.Ids use cell_type, guard_type, mutex_type
+from RattleContractsTests.Threads.Condvar.Interface {𝓁} use condvar_wait_id, notify_all_id
+from RattleContractsTests.Threads.Levels.Contracts {𝓁} use leveled_lock_id, leveled_unlock_id
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, Generics, Impl, Intrinsic, Place, Rvalue, Statement, Ty, address_of,
+    arm, binary, call, cast, constant, construct, copy, extract, field_of, function, generic,
+    impl_term, intrinsic, known, loop, named_term, non_null, otherwise, raw_pointer, return,
+    size_of, skip, strict, switch, type_term, u32, usize, with_storage, ◌⨾◌ as ◌⨟◌
+from RattleMachineTests.Build use at as place_at, generic_fn, over, ◌≔◌
+from std.Bool use Bool, cond
+from std.List use [], ◌∷◌
+
+abbrev pub acquire_id : ℕ
+acquire_id = 1770
+
+abbrev pub release_id : ℕ
+release_id = 1771
+
+abbrev pub close_id : ℕ
+close_id = 1772
+
+abbrev pub next_slot_id : ℕ
+next_slot_id = 1773
+
+abbrev pub channel_new_id : ℕ
+channel_new_id = 1774
+
+abbrev pub semaphore_type : ℕ
+semaphore_type = 1770
+
+abbrev pub cursor_type : ℕ
+cursor_type = 1771
+
+abbrev pub channel_type : ℕ
+channel_type = 1772
+
+abbrev pub drop_for_unit_id : ℕ
+drop_for_unit_id = 1770
+
+abbrev pub transfer_id : (is_sender : Bool) → ℕ
+transfer_id is_sender = cond is_sender 1775 1776
+
+abbrev pub hang_up_id : (is_sender : Bool) → ℕ
+hang_up_id is_sender = cond is_sender 1777 1778
+
+abbrev pub drop_for_unit : Impl
+drop_for_unit = record drop_for_u32 { generics = over 0 [ type_term Ty.unit ] }
+
+-- ---- The semaphore
+
+-- 0 = (), 1 = (): Drop, 2 = Mutex<()>, 3 = Guard<()>, 4 = Semaphore, 5 = Cursor, 6 = Channel,
+-- 7 = Cell<()>, 8 = u32, 9 = Cell<u32>
+abbrev pub terms : Generics
+terms = over 0 [ type_term Ty.unit, impl_term drop_for_unit_id [], named_term mutex_type [ 0 ],
+    named_term guard_type [ 0 ], named_term semaphore_type [], named_term cursor_type [],
+    named_term channel_type [], named_term cell_type [ 0 ], type_term (Ty.int u32),
+    named_term cell_type [ 8 ] ]
+
+abbrev at_unit : (id : ℕ) → RattleLanguage.Syntax.FunctionRef
+at_unit id = function id [ known 0, known 1 ]
+
+abbrev part_of : (semaphore index : ℕ) → Place
+part_of s index = field_of (place_at s (generic 4)) 0 index
+
+abbrev locking : (s lock changed locked guard : ℕ) → Body → Body
+locking s lock changed locked guard rest =
+    lock ≔ address_of (part_of s 0)
+    ⨟ changed ≔ address_of (part_of s 3)
+    ⨟ with_storage guard (generic 3) (
+        call locked (at_unit leveled_lock_id) [ copy lock ]
+        ⨟ Statement.store (place_at guard (generic 3)) (copy locked)
+        ⨟ rest)
+    ⨟ skip
+
+abbrev pub semaphore_acquire : Function
+semaphore_acquire =
+    generic_fn terms [ non_null ] Ty.bool
+      [ non_null, non_null, generic 3, non_null, Ty.int u32, Ty.bool, Ty.unit ]
+      λ s lock changed locked guard count is_closed done.
+        let leave = λ (result : ℕ).
+          call done (at_unit leveled_unlock_id) [ copy guard ]
+          ⨟ return (constant Ty.bool result)
+          ⨟ skip in
+        locking s lock changed locked guard (
+          loop (
+            count ≔ Rvalue.load (part_of s 1)
+            ⨟ switch (copy count) (
+                arm [ 0 ] skip (
+                  otherwise (
+                    count ≔ binary (BinaryOp.sub strict) (Ty.int u32) (copy count)
+                        (constant (Ty.int u32) 1)
+                    ⨟ Statement.store (part_of s 1) (copy count)
+                    ⨟ leave 1)))
+            ⨟ is_closed ≔ Rvalue.load (part_of s 2)
+            ⨟ Statement.cond (copy is_closed) (leave 0) skip
+            ⨟ call locked (at_unit condvar_wait_id) [ copy changed, copy lock, copy guard ]
+            ⨟ Statement.store (place_at guard (generic 3)) (copy locked)
+            ⨟ skip)
+          ⨟ skip)
+
+-- The twins leave the notification out.
+abbrev pub signaling : (notifies : Bool) (change : (s count : ℕ) → Body → Body) → Function
+signaling notifies change =
+    generic_fn terms [ non_null ] Ty.unit
+      [ non_null, non_null, generic 3, non_null, Ty.int u32, Ty.unit ]
+      λ s lock changed locked guard count done.
+        let leave =
+          call done (at_unit leveled_unlock_id) [ copy guard ]
+          ⨟ return (constant Ty.unit 0)
+          ⨟ skip in
+        locking s lock changed locked guard (
+          change s count
+            (cond notifies (call done (function notify_all_id []) [ copy changed ] ⨟ leave) leave))
+
+abbrev pub add_one : (s count : ℕ) → Body → Body
+add_one s count rest =
+    count ≔ Rvalue.load (part_of s 1)
+    ⨟ count ≔ binary (BinaryOp.add strict) (Ty.int u32) (copy count) (constant (Ty.int u32) 1)
+    ⨟ Statement.store (part_of s 1) (copy count)
+    ⨟ rest
+
+abbrev pub semaphore_release : Function
+semaphore_release = signaling Bool.true add_one
+
+abbrev pub semaphore_close : Function
+semaphore_close =
+    signaling Bool.true λ s _ rest. Statement.store (part_of s 2) (constant Ty.bool 1) ⨟ rest
+
+-- ---- The channel
+
+-- 0 = T, 1 = Cursor, 2 = Channel
+abbrev item_terms : Generics
+item_terms = over 1 [ named_term cursor_type [], named_term channel_type [] ]
+
+abbrev pub next_slot : Function
+next_slot =
+    generic_fn item_terms [ non_null ] raw_pointer
+      [ generic 1, raw_pointer, usize, usize, usize, usize, raw_pointer, Ty.bool ]
+      λ this cursor buffer capacity index offset address slot wraps.
+        cursor ≔ Rvalue.load (place_at this (generic 1))
+        ⨟ buffer ≔ extract (copy cursor) 0 0
+        ⨟ capacity ≔ extract (copy cursor) 0 1
+        ⨟ index ≔ extract (copy cursor) 0 2
+        ⨟ offset ≔ size_of (generic 0)
+        ⨟ offset ≔ binary (BinaryOp.mul strict) usize (copy index) (copy offset)
+        ⨟ address ≔ intrinsic Intrinsic.addr [ copy buffer ]
+        ⨟ address ≔ binary (BinaryOp.add strict) usize (copy address) (copy offset)
+        ⨟ slot ≔ intrinsic Intrinsic.with_addr [ copy buffer, copy address ]
+        ⨟ index ≔ binary (BinaryOp.add strict) usize (copy index) (constant usize 1)
+        ⨟ wraps ≔ binary BinaryOp.eq usize (copy index) (copy capacity)
+        ⨟ Statement.cond (copy wraps) (index ≔ Rvalue.operand (constant usize 0) ⨟ skip) skip
+        ⨟ cursor ≔ construct (generic 1) 0 [ copy buffer, copy capacity, copy index ]
+        ⨟ Statement.store (place_at this (generic 1)) (copy cursor)
+        ⨟ return (copy slot)
+        ⨟ skip
+
+-- `send` or `recv`. The twins give it another `release`.
+abbrev pub transfer_with : (release : ℕ) (is_sender : Bool) → Function
+transfer_with release is_sender =
+    generic_fn item_terms [ raw_pointer, non_null ] Ty.bool
+      [ non_null, non_null, non_null, Ty.bool, raw_pointer, generic 0, Ty.unit ]
+      λ this outside source target cursor is_ready slot value done.
+        let field = λ (index : ℕ). address_of (field_of (place_at this (generic 2)) 0 index) in
+        source ≔ field (cond is_sender 1 0)
+        ⨟ target ≔ field (cond is_sender 0 1)
+        ⨟ cursor ≔ field (cond is_sender 2 3)
+        ⨟ call is_ready (function acquire_id []) [ copy source ]
+        ⨟ Statement.cond (copy is_ready)
+            (call slot (function next_slot_id [ known 0 ]) [ copy cursor ]
+              ⨟ value ≔ Rvalue.load (place_at (cond is_sender outside slot) (generic 0))
+              ⨟ Statement.store (place_at (cond is_sender slot outside) (generic 0)) (copy value)
+              ⨟ call done (function release []) [ copy target ]
+              ⨟ return (constant Ty.bool 1)
+              ⨟ skip)
+            (return (constant Ty.bool 0) ⨟ skip)
+        ⨟ skip
+
+abbrev pub transfer : (is_sender : Bool) → Function
+transfer = transfer_with release_id
+
+abbrev pub hang_up : (is_sender : Bool) → Function
+hang_up is_sender =
+    generic_fn terms [ raw_pointer ] Ty.unit [ non_null, Ty.unit ] λ this target done.
+      target ≔ address_of (field_of (place_at this (generic 6)) 0 (cond is_sender 0 1))
+      ⨟ call done (function close_id []) [ copy target ]
+      ⨟ return (constant Ty.unit 0)
+      ⨟ skip
+
+-- fn new(buffer: *mut u8, capacity: u32) -> Channel
+abbrev pub channel_new : Function
+channel_new =
+    generic_fn terms [ raw_pointer, Ty.int u32 ] (generic 6)
+      [ generic 9, generic 7, generic 2, generic 4, generic 4, usize, generic 5, generic 6 ]
+      λ buffer capacity flag content lock full empty wide cursor this.
+        let none = constant (Ty.int u32) 0 in
+        flag ≔ construct (generic 9) 0 [ none ]
+        ⨟ content ≔ construct (generic 7) 0 [ constant Ty.unit 0 ]
+        ⨟ lock ≔ construct (generic 2) 0 [ copy flag, copy content ]
+        ⨟ full ≔ construct (generic 4) 0 [ copy lock, none, constant Ty.bool 0, none ]
+        ⨟ empty ≔ construct (generic 4) 0 [ copy lock, copy capacity, constant Ty.bool 0, none ]
+        ⨟ wide ≔ cast (Ty.int u32) usize (copy capacity)
+        ⨟ cursor ≔ construct (generic 5) 0 [ copy buffer, copy wide, constant usize 0 ]
+        ⨟ this ≔ construct (generic 6) 0 [ copy full, copy empty, copy cursor, copy cursor ]
+        ⨟ return (copy this)
+        ⨟ skip

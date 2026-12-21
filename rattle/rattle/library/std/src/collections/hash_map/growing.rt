@@ -1,0 +1,220 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Making room in a map. Its slots grow where they lie, if the allocator can do that.
+
+use super::RawMap;
+use super::slots::key_at;
+use crate::alloc::{AllocError, out_of_memory};
+use crate::collections::hash_table::{Cursor, FEWEST_SLOTS, HashTable, WINDOW};
+use crate::slot::{Slot, Slots};
+
+impl<K, V> RawMap<K, V> {
+    #[inline(always)]
+    pub(crate) fn reserve_by<H: Fn(&K) -> u64 + Unconditional + Drop>(
+        &mut self,
+        additional: usize,
+        hash_of: H,
+    )
+        ensures room { additional ≤ specs.raw.room self.new }
+        ensures keeps { specs.raw.Rehashes (λ key. H-Fn.post hash_of (record { now = key })) self.old self.new }
+    {
+        if additional > self.table.room() {
+            self.grow_or_abort(additional, hash_of);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_or_abort<H: Fn(&K) -> u64 + Unconditional + Drop>(
+        &mut self,
+        additional: usize,
+        hash_of: H,
+    )
+        ensures room { additional ≤ specs.raw.room self.new }
+        ensures keeps { specs.raw.Rehashes (λ key. H-Fn.post hash_of (record { now = key })) self.old self.new }
+    {
+        // Many maps never grow again, so their first table has a short path.
+        if !self.table.has_slots() && additional <= FEWEST_SLOTS {
+            self.table = HashTable::smallest();
+            self.slots = Slots::with_capacity(FEWEST_SLOTS);
+            return;
+        }
+        let Ok(()) = self.grow_by(additional, hash_of) else {
+            out_of_memory()
+        };
+    }
+
+    pub(crate) fn try_reserve_by<H>(
+        &mut self,
+        additional: usize,
+        hash_of: H,
+    ) -> Result<(), AllocError>
+    where
+        H: Fn(&K) -> u64 + Unconditional + Drop,
+        ensures keeps { specs.raw.Rehashes (λ key. H-Fn.post hash_of (record { now = key })) self.old self.new }
+    {
+        if additional <= self.table.room() {
+            return Ok(());
+        }
+        self.grow_by(additional, hash_of)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_by<H>(&mut self, additional: usize, hash_of: H) -> Result<(), AllocError>
+    where
+        H: Fn(&K) -> u64 + Unconditional + Drop,
+        ensures room { (done : _) → result ≡ Ok done → additional ≤ specs.raw.room self.new }
+        ensures keeps { specs.raw.Rehashes (λ key. H-Fn.post hash_of (record { now = key })) self.old self.new }
+    {
+        let Ok(count) = self.table.next_slots(additional) else {
+            return Err(AllocError)
+        };
+        if self.table.can_widen(count) {
+            return self.widen(count);
+        }
+
+        let len = self.table.len();
+        let Ok(mut table) = HashTable::try_with_slots(count) else {
+            return Err(AllocError)
+        };
+
+        // A small table's slots don't follow their homes, and growing a sparse one would copy mostly empty slots.
+        if len <= WINDOW + self.slots.capacity() / 8 {
+            let mut slots = Slots::new();
+            let Ok(()) = slots.try_grow(count) else {
+                return Err(AllocError)
+            };
+            self.move_by(table, slots, hash_of);
+            return Ok(());
+        }
+
+        let Ok(()) = self.slots.try_grow(count) else {
+            return Err(AllocError)
+        };
+        table.set_len(len);
+        spread(&self.table, &mut table, self.slots.as_mut_slice(), &hash_of);
+        settle(&mut table, self.slots.as_mut_slice(), &hash_of);
+        self.table = table;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn widen(&mut self, count: usize) -> Result<(), AllocError>
+        requires is_power { specs.table.IsPower count }
+        requires sizes {
+            0 < specs.table.slot_count self.old.table × specs.table.slot_count self.old.table ≤ count × count ≤ 16
+        }
+        ensures room { (done : _) → result ≡ Ok done → specs.raw.room self.new ≡ count - self.old.table.len }
+        ensures entries { specs.raw.entries self.new ≡ specs.raw.entries self.old }
+        ensures hashes { specs.raw.KeepsHashes self.old self.new }
+    {
+        let Ok(()) = self.slots.try_grow(count) else {
+            return Err(AllocError)
+        };
+        self.table.widen(count);
+        Ok(())
+    }
+
+    /// Moves every entry to a smaller table, if they need at most half of this one's full capacity.
+    pub(crate) fn shrink_by<H: Fn(&K) -> u64 + Unconditional + Drop>(
+        &mut self,
+        capacity: usize,
+        hash_of: H,
+    )
+        ensures keeps { specs.raw.Rehashes (λ key. H-Fn.post hash_of (record { now = key })) self.old self.new }
+    {
+        let capacity = if capacity < self.len() {
+            self.len()
+        } else {
+            capacity
+        };
+        let full = self.table.full_capacity();
+        let is_smallest = capacity > 0 && full <= FEWEST_SLOTS;
+        if is_smallest {
+            return;
+        }
+        if capacity <= full >> 1 {
+            let table = HashTable::with_capacity(capacity);
+            let slots = Slots::with_capacity(table.slots());
+            self.move_by(table, slots, hash_of);
+        }
+    }
+
+    fn move_by<H>(&mut self, table: HashTable, slots: Slots<(K, V)>, hash_of: H)
+    where
+        H: Fn(&K) -> u64 + Unconditional + Drop,
+        requires table { specs.table.IsUnused table × specs.raw.size self.old ≤ table.capacity }
+        requires slots { slots ≡ specs.slot.vacant (specs.table.slot_count table) }
+        ensures room { table.capacity ≤ specs.raw.size self.old + specs.raw.room self.new }
+        ensures keeps { specs.raw.Rehashes (λ key. H-Fn.post hash_of (record { now = key })) self.old self.new }
+    {
+        let mut rest = self.swap_entries(table, slots);
+
+        // Only the proof reads this.
+        let mut left = rest.len();
+        while let Some(entry) = rest.next() {
+            left -= 1;
+            self.put(hash_of(&entry.0), entry);
+        }
+    }
+}
+
+/// Moves each entry to the slot that the new table adopts it at.
+#[inline(always)]
+fn spread<K, V, H>(old: &HashTable, table: &mut HashTable, slots: &mut [Slot<(K, V)>], hash_of: &H)
+where
+    H: Fn(&K) -> u64 + Unconditional,
+    requires is_blank { specs.table.IsBlank table.old × 0 < old.now.len }
+    requires sizes {
+        specs.table.slot_count old.now ≤ length slots.old × (length slots.old ≡ specs.table.slot_count table.old)
+    }
+    requires is_large { 16 < specs.table.slot_count table.old }
+    requires are_full { (slot : ℕ) → specs.table.is_used old.now slot ≡ specs.hash_slots.is_full slots.old slot }
+    ensures {
+        specs.hash_layout.IsSettling (λ key. H-Fn.post hash_of.now (record { now = key })) table.new slots.new 0
+    }
+    ensures moves { specs.hash_layout.Rearranges table.old slots.old table.new slots.new }
+{
+    let old_slots = old.slots();
+    let mut cursor = Cursor::new(old);
+    while let Some(from) = cursor.next(old) {
+        let hash = (*hash_of)(key_at(slots, from));
+        let to = table.adopt(hash, from, old_slots);
+        relocate(slots, from, to);
+    }
+}
+
+/// Moves each pending entry to a slot where a search finds it.
+#[inline(always)]
+fn settle<K, V, H>(table: &mut HashTable, slots: &mut [Slot<(K, V)>], hash_of: &H)
+where
+    H: Fn(&K) -> u64 + Unconditional,
+    requires is_large { 16 < specs.table.slot_count table.old }
+    requires is_settling {
+        specs.hash_layout.IsSettling (λ key. H-Fn.post hash_of.now (record { now = key })) table.old slots.old 0
+    }
+    ensures {
+        specs.hash_layout.IsSettling (λ key. H-Fn.post hash_of.now (record { now = key })) table.new slots.new
+          (length slots.new)
+    }
+    ensures moves { specs.hash_layout.Rearranges table.old slots.old table.new slots.new }
+{
+    let mut start = 0;
+    while let Some(from) = table.next_pending(start) {
+        let hash = (*hash_of)(key_at(slots, from));
+        let to = table.settle(hash, from);
+        relocate(slots, from, to);
+        start = from + 1;
+    }
+}
+
+#[inline(always)]
+fn relocate<T>(slots: &mut [Slot<T>], from: usize, to: usize)
+    requires { specs.slot.IsFullAt slots.old from × to < length slots.old }
+    ensures { slots.new ≡ specs.hash_slots.relocated slots.old from to }
+{
+    let entry = slots[from].take();
+    slots[to].put(entry);
+}

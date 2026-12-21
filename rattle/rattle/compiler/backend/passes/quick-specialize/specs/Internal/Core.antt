@@ -1,0 +1,204 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The part of a specializer that its proofs rely on.
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.folded.specs.Listed use IsAmong
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as Written-Function
+from Rattle.specializer.specs.Internal.Tables use tables_of
+from Rattle.specializer.specs.Internal.Terms.Meaning use is_callee
+from Rattle.specializer.specs.Internal.Terms.Table use recorded_callee, value_of
+from Rattle.specializer.specs.Types.CodeStore use Store as Tables-Store
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.Specializer use Specializer
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, finish-Visit as Visit, graph-Edge as Edge, graph-Read as Read,
+    graph-Record as Record, graph-Template as Template, terms-Node as Node
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Syntax use Function, FunctionId, Static
+from RattleLemmas.Widths use w64
+from RattleLemmas.Words use rotate_left
+use RattleSpecializer.Code as Theory
+from RattleSpecializer.Code use Extends, Name, Reading, Store, by_instance, by_itself, listing_of
+from RattleTables.Table use IsIn
+from native.List use get_elem?, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, map
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as Maybe, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- What isn't in `Terms` or `Graph`.
+pub record Rest : Type 0 where
+  pub store : Tables-Store
+  pub lasting : Maybe (ℕ × ℕ)
+  pub sites : List (ℕ × ℕ)
+
+pub record Links : Type 0 where
+  pub edges : List Edge
+  pub targets : List ℕ
+  pub bought : List ℕ
+  pub visits : List Visit
+
+-- What the code so far relies on.
+pub data Seen : Type 0 where
+  a_function : Written-Function → Seen
+  a_static : Declaration → Seen
+
+pub record Core : Type 0 where
+  pub rest : Rest
+  pub terms : Terms
+  pub crate_id : ℕ
+  pub read : List (ℕ × Seen)
+  pub templates : List Template
+  pub codes : List Code
+  pub records : List Record
+  pub evaluated : List ℕ
+  pub queue : List ℕ
+  pub links : Links
+
+abbrev pub seen_in : Read → Seen
+seen_in (Read.Function it) = a_function it.now
+seen_in (Read.Static it) = a_static it.now
+
+abbrev pub seen_entry : ℕ × Read → ℕ × Seen
+seen_entry it = (it.0, seen_in it.1)
+
+abbrev pub bodies_of : Graph → List (ℕ × Seen)
+bodies_of g = map seen_entry g.read
+
+abbrev pub core : Rest → Terms → Graph → Core
+core rest terms g = record {
+  rest = rest;
+  terms = terms;
+  crate_id = g.crate_id;
+  read = bodies_of g;
+  templates = g.templates;
+  codes = g.codes;
+  records = g.records;
+  evaluated = g.evaluated;
+  queue = g.queue;
+  links = record { edges = g.edges; targets = g.targets; bought = g.bought; visits = g.visits };
+}
+
+abbrev pub rest_of : Specializer → Rest
+rest_of it = record { store = it.b.store; lasting = it.lasting; sites = it.decoder.sites }
+
+abbrev pub core_of : Specializer → Core
+core_of it = core (rest_of it) it.b.terms it.graph
+
+abbrev pub mixed : (hash word : ℕ) → ℕ
+mixed hash word =
+    let product = bit_xor (rotate_left w64 hash 23) word * 0x9e3779b97f4a7c15 % 2 ^ 64 in
+    bit_xor product (product / 2 ^ 32) * 0x9e3779b97f4a7c15 % 2 ^ 64
+
+abbrev pub cut : Maybe (ℕ × ℕ) → Store → Store
+cut (Some (instructions, lists)) store = record store {
+  instructions = take instructions store.instructions;
+  lists = take lists store.lists;
+}
+cut None store = store
+
+-- A callee that hasn't been explored is never named, so any name will do.
+abbrev pub or_itself : Option Name → Option Name
+or_itself (some name) = some name
+or_itself none = some by_itself
+
+abbrev pub completed : Reading → Reading
+completed it = record it { name = λ term. or_itself (it.name term) }
+
+pub record Bodies : Type 0 where
+  pub functions : FunctionId → Option Function
+  pub statics : List Static
+
+abbrev pub with_bodies : Program → Bodies → Program
+with_bodies program bodies = record program {
+  functions = bodies.functions;
+  statics = bodies.statics;
+}
+
+abbrev pub bodies_in : Program → Bodies
+bodies_in program = record { functions = program.functions; statics = program.statics }
+
+abbrev pub HasSeen : Bodies → (id : ℕ) → Seen → Type 0
+HasSeen bodies id (a_function body) = bodies.functions id ≡ some (function_of body)
+HasSeen bodies _ (a_static it) = IsAmong it bodies.statics
+
+mod _ (it : Core) where
+  abbrev pub store_in : Store
+  store_in = tables_of it.rest.store
+
+  -- What outlasts the latest function.
+  abbrev pub lasting_in : Store
+  lasting_in = cut it.rest.lasting store_in
+
+  abbrev pub record_in : (term : ℕ) → Option Record
+  record_in term = get_elem? it.terms.nodes term >>= λ (node : Node).
+      cond (is_callee node.kind) (get_elem? it.records node.memo) none
+
+  abbrev pub term_in : (id : ℕ) → Option ℕ
+  term_in id = get_elem? it.records id >>= λ (own : Record). some own.term
+
+  -- Until it is explored, an instance may yet stay shared.
+  abbrev pub name_for : Record → Node → Option Name
+  name_for own node =
+      cond own.is_copied (only_if own.is_explored (by_instance (mixed it.crate_id node.hash)))
+        (some by_itself)
+
+  abbrev pub name_in : (term : ℕ) → Option Name
+  name_in term = get_elem? it.terms.nodes term >>= λ (node : Node).
+      record_in term >>= λ (own : Record). name_for own node
+
+  abbrev pub reading_in : Reading
+  reading_in = record {
+    value = value_of it.terms;
+    callee = recorded_callee it.terms;
+    name = name_in;
+    is_open = false;
+  }
+
+  -- The instances that have been named and not yet handed out.
+  abbrev pub waiting_in : List ℕ
+  waiting_in =
+      map (λ (entry : ℕ). elim (term_in entry) [ some term ↦ term | none ↦ 2 ^ 32 - 1 ]) it.queue
+
+  -- An instance is owed from when it is first named, and waits until it is handed out.
+  abbrev pub is_owed_in : (term : ℕ) → Bool
+  is_owed_in term = elim (record_in term) [ some own ↦ own.is_queued | none ↦ false ]
+
+  abbrev pub OwesCallsIn : Theory.Code → Type 0
+  OwesCallsIn code =
+      (call : Theory.Instruction) (id : ℕ)
+      → IsIn call (listing_of store_in code)
+      → call.op ≡ Theory.call
+      → (completed reading_in).name call.c ≡ some (by_instance id)
+      → is_owed_in call.c ≡ true
+
+  -- The program has each function that has been decoded, and each static whose value was read.
+  abbrev pub HasBodies : Program → Type 0
+  HasBodies program =
+      (id : ℕ) (entry : Seen) → IsIn (id, entry) it.read → HasSeen (bodies_in program) id entry
+
+-- What was known of terms still holds.
+pub record KnowsMore (old new : Core) : Type 0 where
+  pub reading : Extends (reading_in old) (reading_in new)
+  pub records : (id term : ℕ) → term_in old id ≡ some term → term_in new id ≡ some term
+  pub read : (program : Program) → HasBodies new program → HasBodies old program
+
+pub record OwesAlike (old new : Core) : Type 0 where
+  pub still_waiting : (term : ℕ) → IsIn term (waiting_in old) → IsIn term (waiting_in new)
+  pub still_owed : (term : ℕ) → is_owed_in old term ≡ true → is_owed_in new term ≡ true
+  pub newly_owed : (term : ℕ)
+      → is_owed_in new term ≡ true
+      → (is_owed_in old term ≡ true) ⊎ IsIn term (waiting_in new)
+
+-- Code that could be read before means what it did.
+pub record KeepsCode (old new : Core) : Type 0 where
+  pub store : store_in new ≡ store_in old
+  pub grows : KnowsMore old new
+  pub reading : Extends (completed (reading_in old)) (completed (reading_in new))

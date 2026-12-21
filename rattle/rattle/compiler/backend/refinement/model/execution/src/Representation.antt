@@ -1,0 +1,129 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for the model's state to stand for a backend's `Core`, and for an instruction to
+-- do what a function on cores does.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from RattleLemmas.Memory use can_write, unmapped
+from RattleLemmas.Processor use Architecture, Core, State, set_flags, set_mem
+from RattleX86Execution.Environment use CanFault, CanFaultAfterStores, Environment, HasBytes, Wp
+from RattleX86Execution.User use IsEnabled, fixed_part, with_flags
+from X86.Base.Address use Contents
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Table
+from X86.Init use Bool, Option, false, some, true, if◌then◌else◌, ◌≡◌
+use X86.Insn.Instr
+from X86.Sem.Sem use Sem
+from X86.State.Control use Flag, Flags
+from X86.State.Regs use Gpr-ofNumber, Regs
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Encoding
+
+-- How a backend sees the flags. It may know only some of them.
+pub record View : Type 1 where
+  pub isa : Architecture
+  pub Known : Flags → isa.Flags → Type 0
+  pub forget : (is_lost : Flag → Bool) → isa.Flags → isa.Flags
+  pub forget_none : (flags : isa.Flags) → forget (λ _. false) flags ≡ flags
+
+-- How many bits of each vector register Linux has turned on.
+abbrev pub vector_bits : Environment → ℕ
+vector_bits env = if env.start.xcr0.zmmHi256 then 512 else 256
+
+-- The registers and memory stand for the core, at `pc`. That includes AVX-512's registers, so a
+-- rule also says what happens to them on a processor that has them.
+pub record Represents (view : View) (env : Environment) (core : Core view.isa) (pc : ℕ)
+    (regs : Regs) (memory : Contents) : Type 0 where
+  pub same_fixed : fixed_part regs ≡ fixed_part env.start
+  pub rip : toNat regs.rip ≡ pc
+  pub flags : view.Known regs.flags core.flags
+  pub gpr : (n : ℕ) → n < 16 → toNat (Table.get regs.gpr (Gpr-ofNumber n)) ≡ core.gpr n
+  pub vec : (n : ℕ)
+      → n < 32
+      → let size = 2 ^ vector_bits env in
+        toNat (Table.get regs.vec (ofNat 5 n)) % size ≡ (core.vec n + 2 ^ 128 * core.high n) % size
+  pub vec_fits : (n : ℕ) → n < 32 → core.vec n < 2 ^ 128
+  pub mask : (n : ℕ)
+      → n < 8
+      → toNat (Table.get regs.mask (record { number = ofNat 3 n })) ≡ core.mask n % 2 ^ 64
+  pub mem : HasBytes env core.mem memory
+  pub perm : core.perm ≡ env.permissions
+
+-- ## Faults that come late
+
+-- A fault may leave any flags that agree with these.
+pub record MayLeaveFlags (view : View) (env : Environment) (known : view.isa.Flags) : Type 0 where
+  pub out : (flags : Flags)
+      → flags.df ≡ false
+      → view.Known flags known
+      → env.space.IsHarmless λ saved. with_flags saved flags
+
+-- It is safe to fault with such flags, as long as memory has these bytes.
+pub record CanFaultLate (view : View) (env : Environment) (bytes : ℕ → ℕ) (known : view.isa.Flags)
+    : Type 0 where
+  pub may_leave : MayLeaveFlags view env known
+  pub can_fault : (memory : Contents) → HasBytes env bytes memory → CanFault env memory
+
+-- What an instruction does, given the address after it.
+abbrev pub Meaning : Architecture → Type 0
+Meaning I = (next : ℕ) → Core I → Option (State I)
+
+abbrev pub without_memory : {I : Architecture} → Core I → Core I
+without_memory core = record core { mem = λ _. 0; perm = λ _. unmapped }
+
+-- Addresses that an instruction writes and doesn't read. Only the registers decide which.
+pub record Overwrites {I : Architecture} (meaning : Meaning I) : Type 0 where
+  pub is_written : Core I → ℕ → Bool
+  pub writable : (next : ℕ) (core : Core I) (after : State I)
+      → meaning next core ≡ some after
+      → (address : ℕ) → is_written (without_memory core) address ≡ true
+      → can_write (core.perm address) ≡ true
+  pub ignores : (next : ℕ) (core : Core I) (bytes : ℕ → ℕ)
+      → ((address : ℕ)
+          → is_written (without_memory core) address ≡ false
+          → bytes address ≡ core.mem address)
+      → meaning next (set_mem core bytes) ≡ meaning next core
+
+-- ## Instructions
+
+mod _ (view : View) (encoding : Encoding) where
+  -- The action changes the core as the function does, and doesn't jump.
+  abbrev pub Simulates : (Core view.isa → Option (Core view.isa)) → Sem Unit → Type 1
+  Simulates step action =
+      (env : Environment)
+      → IsEnabled env.start encoding
+      → (core : Core view.isa) (pc : ℕ) (regs : Regs) (memory : Contents) (after : Core view.isa)
+      → Represents view env core pc regs memory
+      → CanFault env memory
+      → step core ≡ some after
+      → Wp env action regs memory λ _. Represents view env after pc
+
+  -- The instruction has this meaning, and changes nothing before it faults.
+  pub record Executes (meaning : Meaning view.isa) (instruction : Instr) : Type 1 where
+    pub out : (env : Environment)
+        → IsEnabled env.start encoding
+        → (core : Core view.isa) (next : ℕ) (regs : Regs) (memory : Contents)
+          (after : State view.isa)
+        → Represents view env core next regs memory
+        → CanFault env memory
+        → meaning next core ≡ some after
+        → after.pc < 2 ^ 47
+        → Wp env (Instr.exec instruction) regs memory λ _. Represents view env after.core after.pc
+
+  -- This one may change some bytes and flags first, but its meaning doesn't depend on those.
+  pub record ExecutesRestartably (meaning : Meaning view.isa) (instruction : Instr) : Type 1 where
+    pub overwrites : Overwrites meaning
+    pub is_lost : Flag → Bool
+    pub ignores_lost : (next : ℕ) (core : Core view.isa)
+        → meaning next (set_flags core (view.forget is_lost core.flags)) ≡ meaning next core
+    pub out : (env : Environment)
+        → IsEnabled env.start encoding
+        → (core : Core view.isa) (next : ℕ) (regs : Regs) (memory : Contents)
+          (after : State view.isa)
+        → Represents view env core next regs memory
+        → CanFaultAfterStores env (overwrites.is_written (without_memory core)) memory
+        → MayLeaveFlags view env (view.forget is_lost core.flags)
+        → meaning next core ≡ some after
+        → after.pc < 2 ^ 47
+        → Wp env (Instr.exec instruction) regs memory λ _. Represents view env after.core after.pc

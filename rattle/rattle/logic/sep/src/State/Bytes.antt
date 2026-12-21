@@ -1,0 +1,319 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The machine's side of the bytes and their history, and how one access changes it.
+mod Bytes {𝓁} where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Objective, Resources, emp, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Quantifiers use given, truth
+from RattleAssertions.Shares use Share, whole
+from RattleAssertions.Views use ◌⊆◌
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Proofs.Options use All, index_in_bounds
+from RattleLanguage.Value use Byte
+from RattleMachine.History use
+    Access, History, Location, Message, View, after_wake, collide, conflict, join,
+    learn as acquiring, record_access
+from RattleMachine.Proofs.History use sees_conflicts_iff
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use done, require, ◌>>◌ as and_next
+from RattleSep.Obtaining use learn
+from RattleSep.State.Log {𝓁} use
+    Sees, accessed, accessed_extends, get_earlier, length_snoc, log_add, log_objective, log_sees,
+    snapshots_add, snapshots_extend, snapshots_later, snapshots_objective
+from RattleSep.State.Values {𝓁} use Contains, replaced, values_contain
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    along, both_objective, first, forget, itself, mono, second, ⊆_refl, ⊆_right, ◌⨾◌
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use
+    choosing, exists_objective, for_each, for_each_beside, give
+from RattleSpecs.Proofs.SepScript {𝓁} use begin, by, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Locations use covers
+from RattleTriples.Memory {𝓁} use Machine, snapshot, untouched, values_at
+from RattleTriples.State.Bytes {𝓁} use
+    Bounded, Coherent, Contents, Extends, IsLatest, Stored, bytes_state, log_state, stored,
+    values_state
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- d has each writable byte of c, except those that were changed.
+abbrev pub Keeps : (changed : ℕ → ℕ → Bool) (c d : Contents) → Type 0
+Keeps changed c d =
+    (b a : ℕ) (x : Byte) → changed b a ≡ false → c b a ≡ stored x true → d b a ≡ stored x true
+
+pub replaced_keeps :
+    (l : Location) (new : ℕ → Stored) (c : Contents) → Keeps (covers l) c (replaced l new c)
+replaced_keeps l new c b a x outside e = ap (λ t. cond t (new a) (c b a)) outside ∙ e
+
+pub not_yet : (V : View) (n : ℕ) → Bounded V n → V n ≡ false
+not_yet V n bounded = let h = bounded n in grind only h
+
+pub all_weaker :
+    {A : Type 0} (P Q : A → Type 0) → ((a : A) → P a → Q a) → (xs : List A) → All P xs → All Q xs
+all_weaker P Q f [] h = tt
+all_weaker P Q f (x ∷ xs) h = (f x h.0, all_weaker P Q f xs h.1)
+
+pub my_view :
+    (me : ThreadId) (V : View) (h : History) → (acquiring me V h).views me ≡ join V (h.views me)
+my_view me V h =
+    let here : eqb me me ≡ true = grind in
+    ap {B = View} (λ t. cond t (join V (h.views me)) (h.views me)) here
+
+pub acquiring_grows :
+    (me : ThreadId) (V : View) (h : History) (t : ThreadId) → h.views t ⊆ (acquiring me V h).views t
+acquiring_grows me V h t =
+    elim (eqb t me) as (λ b. h.views t ⊆ cond b (join V (h.views t)) (h.views t)) [
+      | true ↦ ⊆_right V (h.views t)
+      | false ↦ ⊆_refl
+    ]
+
+either_bounded :
+    (V W : View) (n : ℕ) → Bounded V n → Bounded W n → (b : Bool) → Bounded (cond b (join V W) W) n
+either_bounded V W n p q false = q
+either_bounded V W n p q true = λ k e. let a = p k in let b = q k in grind only (a, b, e)
+
+pub coherent_acquiring : {c : Contents} {h : History} (me : ThreadId) (V : View)
+    → Bounded V (length h.accesses)
+    → Coherent c h
+    → Coherent c (acquiring me V h)
+coherent_acquiring {h} me V bounded p = record {
+  views = λ t. either_bounded V (h.views t) _ bounded (p.views t) (eqb t me);
+  fenced = p.fenced;
+  released = p.released;
+  latest = p.latest;
+}
+
+still_latest : (c d : Contents) (old new : List Access) (l : Location)
+    → ((a : ℕ) (x : Byte)
+        → in_range l.addresses a ≡ true
+        → c l.block a ≡ stored x true
+        → d l.block a ≡ stored x true)
+    → ((k : ℕ) → k < length old → get_elem? new k ≡ get_elem? old k)
+    → (ms : List Message) → IsLatest c old l ms
+    → IsLatest d new l ms
+still_latest c d old new l kept logged [] h = tt
+still_latest c d old new l kept logged (m ∷ _) h = (λ a inside. kept a _ inside (h.0 a inside), h.1,
+    logged m.access (index_in_bounds old m.access h.1 h.2) ∙ h.2, h.3, h.4)
+
+pub coherent_keeps : {c : Contents} {h : History} (d : Contents)
+    → Keeps (λ _ _. false) c d
+    → Coherent c h
+    → Coherent d h
+coherent_keeps {c} {h} d kept p = record {
+  views = p.views;
+  fenced = p.fenced;
+  released = p.released;
+  latest = λ l.
+      still_latest c d h.accesses h.accesses l (λ a x _. kept l.block a x refl) (λ _ _. refl)
+        (h.messages l) (p.latest l);
+}
+
+pub coherent_accessed : {c : Contents} {h : History} (d : Contents) (me : ThreadId) (new : Access)
+    → Keeps (λ b a. new.writes && covers new.location b a) c d
+    → Coherent c h
+    → Coherent d (accessed me new h)
+coherent_accessed {c} {h} d me new kept p = record {
+  views = λ t.
+      either_bounded (eqb (length h.accesses)) (h.views t) _
+        (λ k e. let size = length_snoc new h.accesses in grind only (e, size)) (later _ (p.views t))
+        (eqb t me);
+  fenced = later _ p.fenced;
+  released = λ l. released l (new.writes && collide l new.location);
+  latest = λ l. latest l (new.writes && collide l new.location) refl;
+}
+  where
+    later : (V : View) → Bounded V (length h.accesses) → Bounded V (length (h.accesses ++ [ new ]))
+    later V bounded k e = let size = length_snoc new h.accesses in let early = bounded k e in omega
+
+    released : (l : Location) (b : Bool)
+        → All
+            (λ (m : Message). Bounded m.view (length (h.accesses ++ [ new ])))
+            (cond b [] (h.messages l))
+    released l true = tt
+    released l false =
+        all_weaker (λ (m : Message). Bounded m.view (length h.accesses)) _ (λ m. later m.view)
+          (h.messages l) (p.released l)
+
+    latest : (l : Location) (b : Bool)
+        → (new.writes && collide l new.location) ≡ b
+        → IsLatest d (h.accesses ++ [ new ]) l (cond b [] (h.messages l))
+    latest l true _ = tt
+    latest l false far =
+        still_latest c d h.accesses (h.accesses ++ [ new ]) l
+          (λ a x inside. kept l.block a x (grind only (far, inside))) (get_earlier new h.accesses)
+          (h.messages l) (p.latest l)
+
+-- An access by a thread that has seen all that it conflicts with.
+pub no_race : (me : ThreadId) (new : Access) (h : History)
+    → ((k : ℕ) (old : Access)
+        → get_elem? h.accesses k ≡ some old
+        → conflict old new ≡ true
+        → h.views me k ≡ true)
+    → record_access me new h ≡ done (accessed me new h)
+no_race me new h sees =
+    ap (λ t. and_next (require t) (done (accessed me new h)))
+      ((sees_conflicts_iff (h.views me) new 0 h.accesses).1 λ k old found clash.
+        let e : 0 + k ≡ k = omega in ap (h.views me) e ∙ sees k old found clash)
+
+pub sees_no_race : (me : ThreadId) (new : Access) (h : History) (q : Share)
+    → (new.writes ≡ true → q ≡ whole)
+    → Sees h q new.location (h.views me)
+    → record_access me new h ≡ done (accessed me new h)
+sees_no_race me new h q may sees = no_race me new h λ k old found clash.
+    let parts = conflict_parts (collide old.location new.location) old.writes new.writes _ clash in
+    sees k old found parts.0 (elim parts.1 [ inl e ↦ inl e | inr e ↦ inr (may e) ])
+  where
+    conflict_parts :
+        (a b c d : Bool) → (a && (b || c) && d) ≡ true → (a ≡ true) × ((b ≡ true) ⊎ (c ≡ true))
+    conflict_parts false b c d e = absurd cc
+    conflict_parts true true c d e = (refl, inl refl)
+    conflict_parts true false true d e = (refl, inr refl)
+    conflict_parts true false false d e = absurd cc
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  pub bytes_state_objective : (c : Contents) (h : History) → Objective (bytes_state c h)
+  unfolding bytes_state
+  bytes_state_objective c h = exists_objective λ _.
+      both_objective (M.bytes.objective _)
+        (both_objective (log_objective _) (snapshots_objective _))
+
+  pub state_coherent : (c : Contents) (h : History) → bytes_state c h ⊢ truth (Coherent c h)
+  unfolding bytes_state
+  state_coherent c h = for_each λ p. forget ⨾ give p
+
+  pub state_contains : (c : Contents) (h : History) (q : Share) (l : Location) (f : ℕ → Byte)
+      → bytes_state c h ∗ values_at q l f ⊢ truth (Contains c q l f)
+  unfolding bytes_state
+  state_contains c h q l f = for_each_beside _ _ λ _. mono (first _) itself ⨾ values_contain c q l f
+
+  pub state_sees : (c : Contents) (h : History) (q : Share) (l : Location) (V : View)
+      → bytes_state c h ∗ untouched q l V ⊢ truth (Sees h q l V)
+  unfolding bytes_state
+  state_sees c h q l V =
+      for_each_beside _ _ λ _. mono (second _ ⨾ first _) itself ⨾ log_sees h q l V
+
+  pub state_extends :
+      (c : Contents) (h old : History) → bytes_state c h ∗ snapshot old ⊢ truth (Extends old h)
+  unfolding bytes_state
+  state_extends c h old =
+      for_each_beside _ _ λ _. mono (second _ ⨾ second _) itself ⨾ snapshots_extend old h
+
+  pub take_snapshot :
+      (c : Contents) (h : History) → Update emp (bytes_state c h) (bytes_state c h ∗ snapshot h)
+  unfolding bytes_state
+  take_snapshot c h = by do
+    begin [ "state" ]
+    p ← obtain "state" itself
+    have [ "state" ] [ "values", "log", "snapshots" ] itself
+    update [ "snapshots" ] [ "snapshots", "new" ] (snapshots_add h)
+    have [ "values", "log", "snapshots" ] [ "state" ] (give p)
+    finish [ "state", "new" ] itself
+
+  -- The history changes with no access.
+  pub change_history : (c : Contents) (g h : History)
+      → Extends g h
+      → g.accesses ≡ h.accesses
+      → (Coherent c g → Coherent c h)
+      → bytes_state c g ⊢ bytes_state c h
+  unfolding bytes_state
+  change_history c g h extends e still =
+      for_each
+        λ p. choosing _ (still p) (mono itself (mono (along log_state e) (snapshots_later extends)))
+
+  pub state_acquiring : (c : Contents) (h : History) (me : ThreadId) (V : View)
+      → (Coherent c h → Bounded V (length h.accesses))
+      → bytes_state c h ⊢ bytes_state c (acquiring me V h)
+  state_acquiring c h me V bounded =
+      change_history _ h (acquiring me V h)
+        (record {
+          longer = omega;
+          accesses = λ _ _. refl;
+          messages = λ _ _ _. refl;
+          fenced = ⊆_refl;
+          woken = λ _. ⊆_refl;
+        })
+        refl λ p. coherent_acquiring me V (bounded p) p
+
+  pub state_after_wake : (c : Contents) (h : History) (me : ThreadId) (address : ℕ)
+      → bytes_state c h ⊢ bytes_state c (after_wake me address h)
+  state_after_wake c h me address =
+      change_history _ h (after_wake me address h)
+        (record {
+          longer = omega;
+          accesses = λ _ _. refl;
+          messages = λ _ _ _. refl;
+          fenced = ⊆_refl;
+          woken = λ a.
+              elim (eqb a address)
+                as (λ b. h.woken a ⊆ cond b (join (h.views me) (h.woken a)) (h.woken a)) [
+                  | true ↦ ⊆_right (h.views me) (h.woken a)
+                  | false ↦ ⊆_refl
+                ];
+        })
+        refl
+        λ p. record { views = p.views; fenced = p.fenced; released = p.released; latest = p.latest }
+
+  -- Bytes appear with no access.
+  pub change_values : (c d : Contents) (h : History) (Q : Assertion)
+      → Keeps (λ _ _. false) c d
+      → Update emp (values_state c) (values_state d ∗ Q)
+      → Update emp (bytes_state c h) (bytes_state d h ∗ Q)
+  unfolding bytes_state
+  change_values c d h Q kept e = by do
+    begin [ "state" ]
+    p ← obtain "state" itself
+    have [ "state" ] [ "values", "rest" ] itself
+    update [ "values" ] [ "values", "q" ] e
+    have [ "values", "rest" ] [ "state" ] (give (coherent_keeps d kept p))
+    finish [ "state", "q" ] itself
+
+  -- One access, by an owner whose rights are at the view V.
+  pub make_access :
+      (c d : Contents) (h : History) (me : ThreadId) (new : Access) (q : Share) (V : View)
+      (P Q : Assertion)
+      → (new.writes ≡ true → q ≡ whole)
+      → Bounded V (length h.accesses)
+      → Keeps (λ b a. new.writes && covers new.location b a) c d
+      → Update emp (values_state c ∗ P) (values_state d ∗ Q)
+      → Update emp (bytes_state c h ∗ P ∗ untouched q new.location V) (
+          bytes_state d (accessed me new h)
+          ∗ Q
+          ∗ untouched q new.location (join (eqb (length h.accesses)) V))
+  unfolding bytes_state
+  make_access c d h me new q V P Q may bounded kept e = by do
+    begin [ "state", "p", "rights" ]
+    p ← obtain "state" itself
+    have [ "state" ] [ "values", "log", "snapshots" ]
+        (mono itself (mono itself (snapshots_later (accessed_extends me new h))))
+    update [ "values", "p" ] [ "values", "q" ] e
+    update [ "log", "rights" ] [ "log", "rights" ]
+        (log_add h.accesses new q V may (not_yet V _ bounded))
+    have [ "values", "log", "snapshots" ] [ "state" ] (give (coherent_accessed d me new kept p))
+    finish [ "state", "q", "rights" ] itself
+
+  -- The same for an owner at its own view, which then has no race.
+  pub own_access :
+      (c d : Contents) (h : History) (me : ThreadId) (new : Access) (q : Share) (P Q : Assertion)
+      → (new.writes ≡ true → q ≡ whole)
+      → Keeps (λ b a. new.writes && covers new.location b a) c d
+      → Update emp (values_state c ∗ P) (values_state d ∗ Q)
+      → Update emp (bytes_state c h ∗ P ∗ untouched q new.location (h.views me)) (
+          given (record_access me new h ≡ done (accessed me new h)) (
+            bytes_state d (accessed me new h)
+            ∗ Q
+            ∗ untouched q new.location ((accessed me new h).views me)))
+  own_access c d h me new q P Q may kept e = by do
+    begin [ "state", "p", "rights" ]
+    p ← learn [ "state" ] (state_coherent _ _)
+    sees ← learn [ "state", "rights" ] (state_sees _ _ q new.location (h.views me))
+    update [ "state", "p", "rights" ] [ "state", "q", "rights" ]
+        (make_access c d h me new q (h.views me) P Q may (p.views me) kept e)
+    have [ "rights" ] [ "rights" ]
+        (along (untouched q new.location) (sym (my_view me (eqb (length h.accesses)) h)))
+    finish [ "state", "q", "rights" ] (give (sees_no_race me new h q may sees))

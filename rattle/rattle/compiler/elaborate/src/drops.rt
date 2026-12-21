@@ -1,0 +1,712 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Which parts of each variable are dropped, and where each variable lives.
+//!
+//! A variable is split wherever the function moves a part of it.
+
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost {
+  from Rattle.elaborate.specs.Internal.Drafting use
+    Edits, Has, HasAll, IsBalanced, IsWhole, KeepsOps
+};
+ghost { from Rattle.elaborate.specs.Internal.Ends use Holds, place_end, ty_end };
+ghost { from Rattle.elaborate.specs.Internal.Planning use HasUnseen, IsFor, plan_terms };
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends, Fits };
+ghost { from RattleLemmas.Options use IfSome, option_to_list };
+
+mod early;
+mod linear;
+pub(crate) mod moves;
+pub(crate) mod unwind;
+
+use crate::Error;
+use crate::context::Context;
+use crate::draft::sharing::{DROP_COST, NOTE_COST, Sharing};
+use crate::draft::{Draft, know_balanced};
+use crate::drops::moves::{Flow, Fullness};
+use crate::op::Op;
+use crate::place::{Origin, Place, Places, Step, Use};
+use base::{ItemId, SmallVec};
+use base::checked::to_u32;
+use early::drop_early;
+use std::collections::HashSet;
+use types::{Head, LangItem, Ty};
+use walk::Preorder;
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlannedDrop {
+    /// Of the `Release` or `Store`.
+    position: usize,
+    pub(crate) place: Place,
+    pub(crate) witness: Ty,
+}
+
+/// What is left to look at, in a place that is being released.
+#[derive(Clone, Copy)]
+enum Unseen {
+    /// A step from a place. The part may not be in the draft yet.
+    Part(Place, Step, Ty),
+    /// For an unpacked place, those of this variant and of the later ones that are ever unpacked.
+    Fields(Place, Option<u32>),
+    /// What is left of an emptied box's value, which goes in the box's turn. Each move has its own
+    /// variable, and this many have been seen.
+    Contents(Place, usize),
+}
+
+#[derive(Drop)]
+pub(crate) struct Plan {
+    /// Each place that may be dropped, and each unsplit variable that turns out to be linear. Then
+    /// any other that an `await` asks about.
+    parts: Vec<Place>,
+    flow: Flow,
+    sharing: Sharing,
+    /// Each place and variant that is unpacked, sorted. It is filled when it is first needed.
+    unpacked: Vec<(usize, u32)>,
+    drops: Vec<PlannedDrop>,
+    next_drop: usize,
+    next_at_await: usize,
+    /// The parts with no `Drop` of the place that is being split.
+    linear: Vec<Place>,
+    /// What can't be left full at the end of its scope.
+    pub(crate) must_move: Vec<Place>,
+    pub(crate) flagged: Vec<Place>,
+    /// In an unwind build, the impl whose witness drops a bare type parameter in a tail.
+    pub(crate) in_tail: Option<ItemId>,
+}
+
+impl Plan {
+    pub fn new() -> Self
+        ensures { IsFor result 0 }
+    {
+        Plan {
+            parts: Vec::new(),
+            flow: Flow::new(),
+            sharing: Sharing::new(),
+            unpacked: Vec::new(),
+            drops: Vec::new(),
+            next_drop: 0,
+            next_at_await: 0,
+            linear: Vec::new(),
+            must_move: Vec::new(),
+            flagged: Vec::new(),
+            in_tail: None,
+        }
+    }
+
+    /// Replaces the last plan.
+    pub fn make(&mut self, cx: &mut Context<'_>, draft: &mut Draft)
+        requires known { Fits cx.old.types draft.old × IsWhole draft.old }
+        ensures nests { IsBalanced draft.new }
+        ensures is_for { IsFor self.new draft.new.places }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (plan_terms self.new ≤ cx.new.types.terms)
+            × Fits cx.new.types draft.new
+        }
+    {
+        mark_tails(draft);
+        self.find_parts(cx, draft);
+        let structs = linear::split_linear_structs(cx, draft);
+        if draft.tail(0).is_some() {
+            self.write_tails(cx, draft, &structs);
+        }
+        know_balanced(draft);
+        linear::refuse_lost_structs(cx, draft, structs);
+        if self.parts.is_empty() {
+            return;
+        }
+
+        self.flow.run(draft, &self.parts);
+        let has_changed = drop_early(cx, draft, &self.flow);
+        know_balanced(draft);
+        if has_changed {
+            self.flow.run_again(draft, &self.parts);
+        }
+        self.mark_drops(cx, draft);
+    }
+
+    fn find_parts(&mut self, cx: &mut Context<'_>, draft: &mut Draft)
+        requires known { Fits cx.old.types draft.old }
+        ensures keeps { KeepsOps draft.old draft.new }
+        ensures is_for { IsFor self.new draft.new.places }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (plan_terms self.new ≤ cx.new.types.terms)
+            × Fits cx.new.types draft.new
+        }
+    {
+        self.parts.clear();
+        self.flow.clear();
+        self.unpacked.clear();
+        self.drops.clear();
+        self.linear.clear();
+        self.must_move.clear();
+        self.flagged.clear();
+        self.next_drop = 0;
+        self.next_at_await = 0;
+
+        let count = draft.places().len();
+        for index in 0..count {
+            let places = draft.places();
+            let place = places.at(index);
+            if places.is(place, Use::Stored) && may_be_empty(cx, places, place) {
+                draft.mark(place, Use::Released);
+            }
+            if draft.places().step(place).is_some() {
+                split_around(draft, place);
+            }
+        }
+        for number in 0..count {
+            let place = draft.places().at(number);
+            if !cx.is_plainly_trivial(draft.places().ty(place)) {
+                self.add_parts(cx, draft, place);
+            }
+        }
+        if draft.has_await(draft.outermost_scope()) {
+            self.add_suspended(draft);
+        }
+    }
+
+    fn write_tails(&mut self, cx: &mut Context<'_>, draft: &mut Draft, structs: &[Place])
+        requires is_for { IsFor self.old draft.old.places }
+        requires known { (plan_terms self.old ≤ cx.old.types.terms) × Fits cx.old.types draft.old }
+        requires whole { IsWhole draft.old }
+        ensures whole { IsWhole draft.new }
+        ensures grows { draft.old.places ≤ draft.new.places }
+        ensures is_for { IsFor self.new draft.new.places }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (plan_terms self.new ≤ cx.new.types.terms)
+            × Fits cx.new.types draft.new
+        }
+    {
+        add_tails(cx, draft, &self.flow, structs, &mut self.sharing);
+        if let Some(variable) = self.sharing.rewrite(draft) {
+            self.add_parts(cx, draft, variable);
+        }
+    }
+
+    /// The next drop of the statement at this position.
+    #[inline(always)]
+    pub fn next_drop(&mut self, position: usize) -> Option<PlannedDrop>
+        ensures same { self.new ≡ record self.old { next_drop = self.new.next_drop } }
+        ensures has {
+            IfSome result
+              (λ it. place_end it.place ≤ bound self.old.drops (λ x. place_end x.place))
+        }
+        ensures typed { IfSome result (λ it. ty_end it.witness ≤ plan_terms self.old) }
+    {
+        let planned = *self.drops.get(self.next_drop)?;
+        if planned.position > position {
+            return None;
+        }
+        self.next_drop += 1;
+        Some(planned)
+    }
+
+    /// Of the next variable of the next `await`.
+    pub fn next_fullness(&mut self) -> Fullness
+        ensures { self.new ≡ record self.old { next_at_await = self.new.next_at_await } }
+    {
+        // The flow isn't run for a body that has no parts.
+        let Some(&fullness) = self.flow.at_awaits().get(self.next_at_await) else {
+            return Fullness::Full;
+        };
+        self.next_at_await += 1;
+        fullness
+    }
+
+    fn mark_drops(&mut self, cx: &mut Context<'_>, draft: &mut Draft)
+        requires draft { IsFor self.old draft.old.places }
+        requires known { (plan_terms self.old ≤ cx.old.types.terms) × Fits cx.old.types draft.old }
+        ensures keeps { KeepsOps draft.old draft.new }
+        ensures is_for { IsFor self.new draft.new.places }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (plan_terms self.new ≤ cx.new.types.terms)
+            × Fits cx.new.types draft.new
+        }
+    {
+        let mut index = 0;
+        while let Some(&found) = self.flow.drops().get(index) {
+            index += 1;
+            let place = found.place;
+            let ty = draft.places().ty(place);
+            let Some(witness) = cx.witness(LangItem::Drop, ty).or_else(|| self.in_tail_witness(cx, ty)) else {
+                continue;
+            };
+            self.drops.push(PlannedDrop {
+                position: found.position,
+                place,
+                witness,
+            });
+
+            if would_recur(cx, draft, place) {
+                cx.report(found.span, Error::DropKeepsSelf);
+            }
+            let root = draft.places().root(place);
+            if draft.places().is(root, Use::Unboxed)
+                && !draft.places().is(root, Use::Emptied)
+                && let Origin::Variable(local) = draft.places().origin(root)
+            {
+                cx.report(local.span, Error::PartialMoveOutOfBox);
+                draft.mark(root, Use::Emptied);
+            }
+            draft.mark(place, Use::Dropped);
+            draft.mark(root, Use::DroppedFrom);
+            if found.needs_flag && !self.flagged.contains(&place) {
+                self.flagged.push(place);
+                draft.mark(root, Use::Flagged);
+            }
+        }
+    }
+
+    fn in_tail_witness(&self, cx: &mut Context<'_>, ty: Ty) -> Option<Ty> {
+        let id = self.in_tail?;
+        if !matches!(cx.types.head(ty), Head::Parameter(_)) {
+            return None;
+        }
+        Some(cx.types.make(Head::Impl(id), &[], &[ty]))
+    }
+
+    fn add_parts(&mut self, cx: &mut Context<'_>, draft: &mut Draft, place: Place)
+        requires is_for { IsFor self.old draft.old.places }
+        requires place { Has draft.old place }
+        requires known { (plan_terms self.old ≤ cx.old.types.terms) × Fits cx.old.types draft.old }
+        ensures keeps { KeepsOps draft.old draft.new }
+        ensures is_for { IsFor self.new draft.new.places }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (plan_terms self.new ≤ cx.new.types.terms)
+            × Fits cx.new.types draft.new
+        }
+    {
+        if !draft.places().is(place, Use::Released) {
+            // Such an operand is moved on every path, so it isn't worth asking whether it has to be.
+            let is_used_up = draft.places().is(place, Use::Pending)
+                && draft.places().is(place, Use::Moved);
+            if draft.places().step(place).is_none()
+                && !draft.places().is(place, Use::Split)
+                && (is_used_up || !cx.is_trivial(draft.places().ty(place)))
+            {
+                require_move(draft, place, &mut self.must_move);
+            }
+            return;
+        }
+
+        self.linear.clear();
+        self.collect(cx, draft, place);
+        self.flow.end_release(place);
+        require_moves(draft, &self.linear, &mut self.must_move);
+    }
+
+    fn add_suspended(&mut self, draft: &Draft)
+        requires { IsFor self.old draft.now.places }
+        ensures has { IsFor self.new draft.now.places }
+        ensures typed { plan_terms self.new ≤ plan_terms self.old }
+    {
+        let places = draft.places();
+        let mut known = HashSet::new();
+        for part in &self.parts {
+            known.insert(part.index());
+        }
+        for index in 0..places.len() {
+            let place = places.at(index);
+            if places.is(place, Use::Suspended)
+                && places.is(place, Use::Moved)
+                && known.insert(place.index())
+            {
+                self.parts.push(place);
+            }
+        }
+    }
+
+    /// Finds what releasing a place comes to, in order.
+    fn collect(&mut self, cx: &mut Context<'_>, draft: &mut Draft, place: Place)
+        requires is_for { IsFor self.old draft.old.places }
+        requires place { Has draft.old place }
+        requires known { (plan_terms self.old ≤ cx.old.types.terms) × Fits cx.old.types draft.old }
+        ensures keeps { KeepsOps draft.old draft.new }
+        ensures is_for { IsFor self.new draft.new.places }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (plan_terms self.new ≤ cx.new.types.terms)
+            × Fits cx.new.types draft.new
+        }
+    {
+        let Some(first) = self.look_at(cx, draft, place) else {
+            return;
+        };
+        let mut unseen = Preorder::new(first);
+        while let Some(next) = unseen.next() {
+            match next {
+                Unseen::Part(whole, step, ty) => {
+                    let part = draft.child(whole, step, ty);
+                    if let Some(inside) = self.look_at(cx, draft, part) {
+                        unseen.push(inside);
+                    }
+                }
+                Unseen::Contents(boxed, seen) => {
+                    self.add_content(cx, draft, boxed, seen, &mut unseen)
+                }
+                Unseen::Fields(whole, unpacked) => {
+                    if draft.places().is(whole, Use::HoldsEmptied) {
+                        unseen.push(Unseen::Contents(whole, 0));
+                    }
+                    if unpacked.is_some()
+                        && let Some(later) = next_variant(&self.unpacked, whole, unpacked)
+                    {
+                        unseen.push(Unseen::Fields(whole, Some(later)));
+                    }
+                    add_fields(cx, draft, whole, unpacked, &mut unseen)
+                }
+            }
+        }
+    }
+
+    /// Gives what to look at inside the place.
+    fn look_at(&mut self, cx: &mut Context<'_>, draft: &mut Draft, place: Place) -> Option<Unseen>
+        requires is_for { IsFor self.old draft.old.places }
+        requires place { Has draft.old place }
+        requires known { (plan_terms self.old ≤ cx.old.types.terms) × Fits cx.old.types draft.old }
+        ensures keeps { KeepsOps draft.old draft.new }
+        ensures is_for { IsFor self.new draft.new.places }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (plan_terms self.new ≤ cx.new.types.terms)
+            × Fits cx.new.types draft.new
+        }
+        ensures unseen { HasUnseen draft.new cx.new.types (option_to_list result) }
+    {
+        let ty = draft.places().ty(place);
+        if cx.is_trivial(ty) {
+            return None;
+        }
+        if cx.is_owning(ty) {
+            return Some(Unseen::Part(place, Step::Deref, cx.types.child(ty, 0)));
+        }
+
+        let is_in_pieces = draft.places().is(place, Use::Split)
+            || (is_open(cx, draft.places(), place) && cx.witness(LangItem::Drop, ty).is_some());
+        if is_in_pieces && !cx.is_dropped_whole(ty) {
+            return Some(Unseen::Fields(place, None));
+        }
+
+        // Most variables are moved, so the search for their witness waits for a real drop.
+        if is_lone_variable(draft.places(), place) || cx.witness(LangItem::Drop, ty).is_some() {
+            let part = self.number_of(draft, place);
+            self.flow.add_released(to_u32(part), place);
+        } else {
+            self.linear.push(place);
+        }
+        if draft.places().is(place, Use::Unpacked) {
+            let first = first_variant(&mut self.unpacked, draft, place)?;
+            return Some(Unseen::Fields(place, Some(first)));
+        }
+        if draft.places().is(place, Use::HoldsEmptied) {
+            return Some(Unseen::Contents(place, 0));
+        }
+        None
+    }
+
+    fn add_content(
+        &mut self,
+        cx: &mut Context<'_>,
+        draft: &mut Draft,
+        boxed: Place,
+        seen: usize,
+        unseen: &mut Preorder<Unseen>,
+    )
+        requires is_for { IsFor self.old draft.old.places }
+        requires known { (plan_terms self.old ≤ cx.old.types.terms) × Fits cx.old.types draft.old }
+        requires unseen { HasUnseen draft.old cx.old.types unseen.old }
+        ensures keeps { KeepsOps draft.old draft.new }
+        ensures is_for { IsFor self.new draft.new.places }
+        ensures typed {
+            Extends cx.old.types cx.new.types
+            × (plan_terms self.new ≤ cx.new.types.terms)
+            × Fits cx.new.types draft.new
+        }
+        ensures unseen { HasUnseen draft.new cx.new.types unseen.new }
+    {
+        let contents = draft.contents_of(boxed);
+        if seen >= contents.len() {
+            return;
+        }
+        unseen.push(Unseen::Contents(boxed, seen + 1));
+        if let Some(inside) = self.look_at(cx, draft, contents[seen]) {
+            unseen.push(inside);
+        }
+    }
+
+    fn number_of(&mut self, draft: &mut Draft, part: Place) -> usize
+        requires is_for { IsFor self.old draft.old.places }
+        requires part { Has draft.old part }
+        ensures keeps { KeepsOps draft.old draft.new }
+        ensures is_for { IsFor self.new draft.new.places }
+        ensures typed {
+            (plan_terms self.new ≤ plan_terms self.old) × (draft.new.terms ≤ draft.old.terms)
+        }
+    {
+        if draft.places().is(part, Use::Tracked) {
+            for number in (0..self.parts.len()).rev() {
+                if self.parts[number] == part {
+                    return number;
+                }
+            }
+        }
+        require_move(draft, part, &mut self.must_move);
+        self.parts.push(part);
+        self.parts.len() - 1
+    }
+}
+
+fn mark_tails(draft: &mut Draft)
+    ensures { Edits draft.old draft.new }
+{
+    let mut id: usize = 0;
+    while let Some(it) = draft.tail(id) {
+        draft.mark(it.place, Use::Released);
+        id = id.saturating_add(1);
+    }
+}
+
+/// A release that costs nothing is left out, but those of these linear structs have yet to be checked.
+fn add_tails(cx: &Context<'_>, draft: &Draft, flow: &Flow, structs: &[Place], sharing: &mut Sharing)
+    requires { Fits cx.now.types draft.now × (flow.now.places ≤ draft.now.places) }
+{
+    sharing.clear();
+    while let Some(it) = draft.tail(sharing.next_tail()) {
+        let cost = match cost_of_release(cx, draft.places(), flow, it.place) {
+            0 if linear::holds_any(draft.places(), it.place, structs) => NOTE_COST,
+            cost => cost,
+        };
+        sharing.add_tail(it, cost);
+    }
+}
+
+/// A guess, made before it is known what is full. It is zero only if the release does nothing.
+fn cost_of_release(cx: &Context<'_>, places: &Places, flow: &Flow, place: Place) -> u64
+    requires place { Holds places.now place × (flow.now.places ≤ places.now.count) }
+    requires known { places.now.terms ≤ cx.now.types.terms }
+{
+    let parts = flow.released_with(place);
+    if parts.is_empty() && !needs_memory(cx, places, place) && !places.is(place, Use::Unassigned) {
+        return 0;
+    }
+    // A temporary that is taken apart, as by `?`, is seldom left with anything.
+    if places.is(place, Use::Unpacked)
+        && matches!(places.origin(place), Origin::Variable(it) if it.name.len() == 0)
+    {
+        return NOTE_COST;
+    }
+
+    let mut cost: u64 = 0;
+    for index in 0..parts.len() {
+        if !places.is_in_payload(parts[index].1) {
+            cost = cost.saturating_add(DROP_COST);
+        }
+    }
+    cost.max(NOTE_COST)
+}
+
+fn first_variant(unpacked: &mut Vec<(usize, u32)>, draft: &Draft, place: Place) -> Option<u32> {
+    if unpacked.is_empty() {
+        for position in 0..draft.op_count() {
+            if let Some((Op::Unpack(whole, variant), _, _)) = draft.op(position) {
+                unpacked.push((whole.index(), variant));
+            }
+        }
+        unpacked.sort_unstable();
+    }
+    next_variant(unpacked, place, None)
+}
+
+fn next_variant(unpacked: &[(usize, u32)], place: Place, after: Option<u32>) -> Option<u32> {
+    let least = match after {
+        Some(variant) => (place.index(), variant.checked_add(1)?),
+        None => (place.index(), 0),
+    };
+    let (Ok(index) | Err(index)) = unpacked.binary_search(&least);
+    let (whole, variant) = *unpacked.get(index)?;
+    (whole == place.index()).then_some(variant)
+}
+
+fn add_fields(
+    cx: &mut Context<'_>,
+    draft: &Draft,
+    whole: Place,
+    unpacked: Option<u32>,
+    unseen: &mut Preorder<Unseen>,
+)
+    requires whole { Has draft.now whole }
+    requires known { Fits cx.old.types draft.now }
+    requires unseen { HasUnseen draft.now cx.old.types unseen.old }
+    ensures typed { Extends cx.old.types cx.new.types }
+    ensures unseen { HasUnseen draft.now cx.new.types unseen.new }
+{
+    let fields = cx.drop_order(draft.places().ty(whole), unpacked.unwrap_or(0));
+    let mut parts = SmallVec::new();
+    for &(index, ty) in fields.as_slice() {
+        let step = match unpacked {
+            Some(variant) => Step::Payload { variant, index },
+            None => Step::Field(index),
+        };
+        parts.push(Unseen::Part(whole, step, ty));
+    }
+    unseen.enter(parts.as_slice());
+}
+
+fn require_moves(draft: &mut Draft, places: &[Place], must_move: &mut Vec<Place>)
+    requires places { HasAll draft.old places.now }
+    requires must_move { HasAll draft.old must_move.old }
+    ensures keeps { KeepsOps draft.old draft.new }
+    ensures must_move { HasAll draft.new must_move.new }
+    ensures typed { draft.new.terms ≤ draft.old.terms }
+{
+    for &place in places {
+        require_move(draft, place, must_move);
+    }
+}
+
+fn require_move(draft: &mut Draft, place: Place, must_move: &mut Vec<Place>)
+    requires place { Has draft.old place }
+    requires must_move { HasAll draft.old must_move.old }
+    ensures keeps { KeepsOps draft.old draft.new }
+    ensures must_move { HasAll draft.new must_move.new }
+    ensures typed { draft.new.terms ≤ draft.old.terms }
+{
+    if !draft.places().is(place, Use::Tracked) {
+        let root = draft.places().root(place);
+        draft.mark(place, Use::Tracked);
+        draft.mark(root, Use::HoldsTracked);
+        must_move.push(place);
+    }
+}
+
+/// Whether this is all of `self`, in a written `drop`.
+pub(crate) fn would_recur(cx: &Context<'_>, draft: &Draft, dropped: Place) -> bool
+    requires dropped { Has draft.now dropped }
+    requires known { Fits cx.now.types draft.now }
+{
+    let Origin::Inside(owner, Step::Deref) = draft.places().origin(dropped) else {
+        return false;
+    };
+    draft.parameters().iter().any(|it| it.place == owner) && cx.is_drop_method()
+}
+
+/// Any other place is inside a value that is either whole or absent.
+pub(crate) fn may_be_empty(cx: &Context<'_>, places: &Places, place: Place) -> bool
+    requires place { Holds places.now place }
+    requires known { places.now.terms ≤ cx.now.types.terms }
+{
+    let mut current = place;
+    while let Origin::Inside(parent, step) = places.origin(current) {
+        let is_separable = match step {
+            Step::Field(_) => !cx.has_hidden_fields(places.ty(parent)),
+            Step::Deref => cx.is_owning(places.ty(parent)),
+            _ => false,
+        };
+        if !is_separable {
+            return false;
+        }
+        current = parent;
+    }
+    true
+}
+
+/// A local can be read whole or one field deep, and written whole.
+#[inline(always)]
+pub(crate) fn needs_memory(cx: &Context<'_>, places: &Places, variable: Place) -> bool
+    requires variable { Holds places.now variable }
+    requires known { places.now.terms ≤ cx.now.types.terms }
+{
+    has_address(places, variable)
+        || (places.has_children(variable)
+            && (cx.is_union(places.ty(variable)) || part_needs_memory(cx, places, variable)))
+}
+
+#[inline(never)]
+fn part_needs_memory(cx: &Context<'_>, places: &Places, variable: Place) -> bool
+    requires variable { Holds places.now variable }
+    requires known { places.now.terms ≤ cx.now.types.terms }
+{
+    let mut next = places.last_child(variable);
+    while let Some(child) = next {
+        match places.step(child) {
+            Some(Step::Deref) => {}
+            Some(Step::Element(_)) => return true,
+            _ => {
+                if field_needs_memory(cx, places, child) {
+                    return true;
+                }
+            }
+        }
+        next = places.earlier_sibling(child);
+    }
+    false
+}
+
+#[inline(never)]
+fn field_needs_memory(cx: &Context<'_>, places: &Places, field: Place) -> bool
+    requires field { Holds places.now field }
+    requires known { places.now.terms ≤ cx.now.types.terms }
+{
+    let mut next = places.last_child(field);
+    while let Some(child) = next {
+        if !matches!(places.step(child), Some(Step::Deref))
+            || cx.definition(places.ty(field)).is_some()
+        {
+            return true;
+        }
+        next = places.earlier_sibling(child);
+    }
+    has_address(places, field) || places.is(field, Use::Written) || places.is(field, Use::Switched)
+}
+
+fn is_lone_variable(places: &Places, place: Place) -> bool
+    requires { Holds places.now place }
+{
+    places.step(place).is_none()
+        && !places.is(place, Use::Unpacked)
+        && !places.is(place, Use::Suspended)
+}
+
+fn has_address(places: &Places, place: Place) -> bool
+    requires { Holds places.now place }
+{
+    places.is(place, Use::Shared) || places.is(place, Use::Lent) || places.is(place, Use::Dropped)
+}
+
+fn split_around(draft: &mut Draft, place: Place)
+    requires { Has draft.old place }
+    ensures keeps { KeepsOps draft.old draft.new }
+    ensures typed { draft.new.terms ≤ draft.old.terms }
+{
+    if draft.places().is(place, Use::Moved)
+        || draft.places().is(place, Use::Unpacked)
+        || draft.places().is(place, Use::Released)
+    {
+        let mut current = place;
+        while let Origin::Inside(parent, _) = draft.places().origin(current) {
+            draft.mark(parent, Use::Split);
+            current = parent;
+        }
+    }
+}
+
+/// Whether to drop a value field by field although it is whole. A drop of the whole needs all of
+/// it, even what a reference in it points to and may have lent.
+fn is_open(cx: &Context<'_>, places: &Places, place: Place) -> bool
+    requires place { Holds places.now place }
+    requires known { places.now.terms ≤ cx.now.types.terms }
+{
+    let ty = places.ty(place);
+    match cx.types.head(ty) {
+        Head::Closure(_) => true,
+        Head::Tuple | Head::Named(_) => places.has_children(place) && !cx.has_hidden_fields(ty),
+        _ => false,
+    }
+}

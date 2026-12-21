@@ -1,0 +1,436 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Readers for the operand types. `reg` and `rm` are the two fields of the ModRM byte, and `vvvv`
+-- is the register named in a VEX or EVEX prefix.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{Size, Size16To32, Size16Up, bits as Size-bits, eqSize16Up}
+use X86.Config.Choice.{Choice}
+use X86.Config.Feature
+use X86.Decode.DecodeM.{
+  DecodeM, PrefixField, amd, broadcastBytes, consume, dialect, has, hasEmbeddedRounding, head,
+  in64BitMode, isRegister, length, mayRejectUnless, mem, modrm, opSize, orInvalid, parse, pure,
+  regOrMem, require, reservedIf, skipOperand, state, vexLength, ◌>>=◌, ◌>>◌,
+}
+use X86.Decode.Head
+use X86.Decode.Head.{Dialect-apx, MandatoryPrefix, eqMandatoryPrefix, regOf, rmOf}
+use X86.Decode.Parser
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, eqBits, eqNat, false, min, modNat, mulNat, none, some, true,
+  !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌==◌, ◌>>>◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Mxcsr.{RoundMode, RoundMode-ofBits}
+use X86.State.Regs.{Gpr, Gpr-ofNumber, KReg, MReg, VReg, eqGpr}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{FlagEffect, RegMem16}
+use X86.Syntax.Operand.{
+  Address, Cond, Encoding, FloatScalar, FloatSource, GprMem, HighByte, Lock, MaskOperands, Masking,
+  Merged, MmxMem, Ndd, OrMmx, Packed, Reg, RegImm, RegMem, RegMemImm, RmwDest, RmwOperands,
+  Rounding, Scalar, ScalarSource, TwoOperands, Unary, Unmasked, VecDest, VecForm, VecMem, VecSource,
+  Writemask, eqEncoding,
+}
+use X86.Syntax.Operand.Cond.{
+  above, aboveOrEqual, below, belowOrEqual, equal, greater, greaterOrEqual, less, lessOrEqual,
+  negative, noOverflow, nonNegative, notEqual, overflow, parityEven, parityOdd,
+}
+use X86.Syntax.Operand.HighByte.{ah, bh, ch, dh}
+use X86.Syntax.Operand.Writemask.{k1, k2, k3, k4, k5, k6, k7}
+
+-- ## Register numbers
+
+unfoldable pub regNumber : DecodeM Nat
+regNumber = do pure (regOf (← modrm) + (← head).r)
+
+unfoldable pub rmNumber : DecodeM Nat
+rmNumber = do pure (rmOf (← modrm) + (← head).b)
+
+unfoldable pub opcodeNumber : DecodeM Nat
+opcodeNumber = do pure (Bits.field (← head).opcode 0 3 + (← head).b)
+
+unfoldable pub reachable : (n : Nat) → DecodeM Nat
+reachable n = do pure (if (← in64BitMode) then n else n % 8)
+
+unfoldable pub vvvvNumber : DecodeM Nat
+vvvvNumber = do
+  consume PrefixField.vvvv
+  consume PrefixField.v4
+  reachable ((← head).vvvv + (← head).v4)
+
+unfoldable pub registerOnly : (number : DecodeM Nat) → DecodeM Nat
+registerOnly number = do require (← isRegister); number
+
+-- ## Integer operands
+
+unfoldable pub opSize16or32 : DecodeM Size16To32
+opSize16or32 = do pure (if (← opSize) == Size16Up.b16 then Size16To32.b16 else Size16To32.b32)
+
+unfoldable pub gpr : (number : DecodeM Nat) → DecodeM Gpr
+gpr number = do n ← number; require (n <ᵇ 16 || Dialect-apx (← dialect)); pure (Gpr-ofNumber n)
+
+-- Byte registers 4 to 7 without REX are the high bytes.
+unfoldable pub register : (sz : Size) → DecodeM Nat → DecodeM (Reg sz)
+register Size.b8 number = do
+  n ← number
+  let highBytes : List (Nat × HighByte) = [ (4, ah), (5, ch), (6, dh), (7, bh) ]
+  let high = if (← head).rex then none else List.lookup n highBytes
+  pure (Option.getD (Option.map Reg.high high) (Reg.low (Gpr-ofNumber n)))
+register _ number = do pure (Reg.low (← gpr number))
+
+unfoldable pub reg : {sz : Size} → DecodeM (Reg sz)
+reg {sz} = register sz regNumber
+
+unfoldable pub regGpr : DecodeM Gpr
+regGpr = gpr regNumber
+
+unfoldable pub rmGpr : DecodeM Gpr
+rmGpr = gpr rmNumber
+
+unfoldable pub opcodeGpr : DecodeM Gpr
+opcodeGpr = gpr opcodeNumber
+
+unfoldable pub vvvvGpr : DecodeM Gpr
+vvvvGpr = gpr vvvvNumber
+
+unfoldable pub rmReg : {sz : Size} → DecodeM (Reg sz)
+rmReg {sz} = register sz (registerOnly rmNumber)
+
+unfoldable pub opcodeReg : {sz : Size} → DecodeM (Reg sz)
+opcodeReg {sz} = register sz opcodeNumber
+
+unfoldable pub rm : {sz : Size} → DecodeM (RegMem sz)
+rm = regOrMem (do pure (RegMem.reg (← rmReg))) RegMem.mem
+
+unfoldable pub rmSource : {sz : Size} → DecodeM (RegMemImm sz)
+rmSource = regOrMem (do pure (RegMemImm.reg (← rmReg))) RegMemImm.mem
+
+unfoldable pub regMem16 : DecodeM RegMem16
+regMem16 = regOrMem (do pure (RegMem16.reg (← opSize) (← rmGpr))) RegMem16.mem
+
+-- With EVEX.X set, AMD may misread RSP. AMD erratum 1513.
+unfoldable pub vectorGpr : DecodeM GprMem
+vectorGpr = do
+  g ← gpr (registerOnly rmNumber)
+  h ← head
+  pure (
+      if g == Gpr.rsp && h.encoding == Encoding.evex && h.x != 0 && (← amd)
+      then GprMem.anyRsp
+      else GprMem.reg g)
+
+unfoldable pub gprMem : DecodeM GprMem
+gprMem = regOrMem vectorGpr GprMem.mem
+
+unfoldable pub unsigned : (n : Nat) → DecodeM (Bits n)
+unsigned n = do pure (Bits.zext n (← parse (Parser.unsigned n)))
+
+unfoldable pub imm8 : DecodeM (Bits 8)
+imm8 = unsigned 8
+
+-- An immediate byte whose bits from `used` up are reserved.
+unfoldable pub controlByte : (d : Choice) (used : Nat) → DecodeM Byte
+controlByte d used = do b ← imm8; reservedIf d (b >>> used != 0 # 8); pure b
+
+-- At most four bytes, sign-extended.
+unfoldable pub signedFor : (sz : Size) → DecodeM (Bits 64)
+signedFor sz = parse (Parser.signed (min (Size-bits sz) 32))
+
+unfoldable pub imm : (sz : Size) → DecodeM (Bits (Size-bits sz))
+imm sz = do pure (Bits.zext (Size-bits sz) (← signedFor sz))
+
+unfoldable pub signedImm8 : (sz : Size) → DecodeM (Bits (Size-bits sz))
+signedImm8 sz = do pure (Bits.zext (Size-bits sz) (← signedFor Size.b8))
+
+unfoldable pub regSource : {sz : Size} → DecodeM (RegImm sz)
+regSource = do pure (RegImm.reg (← reg))
+
+unfoldable pub immSource : {sz : Size} (v : DecodeM (Bits (Size-bits sz))) → DecodeM (RegImm sz)
+immSource v = do pure (RegImm.imm (← v))
+
+unfoldable pub fullImm : {sz : Size} → DecodeM (RegImm sz)
+fullImm {sz} = immSource (imm sz)
+
+-- One byte, sign-extended.
+unfoldable pub byteImm : {sz : Size} → DecodeM (RegImm sz)
+byteImm {sz} = immSource (signedImm8 sz)
+
+unfoldable pub asSource : {sz : Size} → RegImm sz → RegMemImm sz
+asSource (RegImm.reg r) = RegMemImm.reg r
+asSource (RegImm.imm v) = RegMemImm.imm v
+
+unfoldable pub lock : DecodeM Lock
+lock = do consume PrefixField.lock; pure (if (← head).lock then Lock.locked else Lock.unlocked)
+
+unfoldable pub rmwDest : {sz : Size} → DecodeM (RmwDest sz)
+rmwDest = do
+  if (← isRegister)
+      then do pure (RmwDest.reg (← rmReg))
+      else do pure (RmwDest.mem (← lock) (← mem))
+
+unfoldable pub rmOperands : {sz : Size} (right : DecodeM (RegImm sz)) → DecodeM (TwoOperands sz)
+rmOperands right = do
+  if (← isRegister)
+      then do pure (TwoOperands.reg (← rmReg) (asSource (← right)))
+      else do pure (TwoOperands.mem (← mem) (← right))
+
+unfoldable pub inPlace : {sz : Size} → TwoOperands sz → DecodeM (RmwOperands sz)
+inPlace (TwoOperands.reg dst src) = pure (RmwOperands.reg dst src)
+inPlace (TwoOperands.mem dst src) = do pure (RmwOperands.mem (← lock) dst src)
+
+unfoldable pub rmwOperands : {sz : Size} (right : DecodeM (RegImm sz)) → DecodeM (RmwOperands sz)
+rmwOperands right = do inPlace (← rmOperands right)
+
+-- The operand bytes are read and dropped.
+unfoldable pub ignoringOperand : {α : Type 0} (x : α) → DecodeM α
+ignoringOperand x = do skipOperand; pure x
+
+unfoldable pub condOf : (code : Nat) → Cond
+condOf code =
+    List.getD [ overflow, noOverflow, below, aboveOrEqual, equal, notEqual, belowOrEqual, above,
+        negative, nonNegative, parityEven, parityOdd, less, greaterOrEqual, lessOrEqual ]
+      code greater
+
+unfoldable pub cond : DecodeM Cond
+cond = do pure (condOf (Bits.field (← head).opcode 0 4))
+
+-- ## The two bits of APX: a new destination (ND) and no flags (NF)
+
+unfoldable pub apxBit : (f : PrefixField) (on : Bool) → DecodeM Bool
+apxBit f on = do
+  if on
+      then do require (← has Feature.apxNciNddNf); consume f; pure true
+      else pure false
+
+unfoldable pub nd : DecodeM Bool
+nd = do apxBit PrefixField.nd (← head).nd
+
+-- The top bit of the mask field.
+unfoldable pub nf : DecodeM Bool
+nf = do apxBit PrefixField.aaa ((← head).aaa == 4 # 3)
+
+unfoldable pub flagEffect : DecodeM FlagEffect
+flagEffect = do pure (if (← nf) then FlagEffect.keep else FlagEffect.set)
+
+unfoldable pub ndd : {α : Type 0} {sz : Size} (same : DecodeM α) → DecodeM (Ndd α (RegMem sz))
+ndd same = do
+  if (← nd)
+      then do pure (Ndd.into (← vvvvGpr) (← rm))
+      else do pure (Ndd.inPlace (← same))
+
+unfoldable pub gprDest : DecodeM (Ndd Gpr Gpr)
+gprDest = do
+  if (← nd)
+      then do pure (Ndd.into (← vvvvGpr) (← regGpr))
+      else do pure (Ndd.inPlace (← regGpr))
+
+unfoldable pub nddOperands :
+    {sz : Size} (operands : TwoOperands sz) → DecodeM (Ndd (RmwOperands sz) (TwoOperands sz))
+nddOperands operands = do
+  if (← nd)
+      then do pure (Ndd.into (← vvvvGpr) operands)
+      else do pure (Ndd.inPlace (← inPlace operands))
+
+-- ## Vector operands
+
+unfoldable pub vec : (number : DecodeM Nat) → DecodeM VReg
+vec number = do pure (Bits.ofNat 5 (← number))
+
+-- REX2 does not reach the upper vector registers.
+unfoldable pub vecReg : DecodeM VReg
+vecReg = vec do pure ((← regNumber) % (if (← head).rex2 then 16 else 32))
+
+unfoldable pub vvvvVec : DecodeM VReg
+vvvvVec = vec vvvvNumber
+
+-- A register named by the high half of an immediate byte (/is4).
+unfoldable pub is4 : DecodeM VReg
+is4 = vec do reachable (Bits.field (← imm8) 4 4)
+
+-- EVEX.X is the fifth bit, not the B4 of APX. APX 3.1.2.3.3.
+unfoldable pub vecRm : DecodeM VReg
+vecRm = vec (
+    registerOnly
+      do h ← head; pure ((← rmNumber) % 16 + (if h.encoding == Encoding.evex then 2 * h.x else 0)))
+
+unfoldable pub vecMem : DecodeM VecMem
+vecMem = regOrMem (do pure (VecMem.reg (← vecRm))) VecMem.mem
+
+unfoldable pub threeBits : (lo : Nat) → DecodeM (Bits 3)
+threeBits lo = do pure (Bits.slice (← modrm) lo 3)
+
+unfoldable pub mmxReg : DecodeM MReg
+mmxReg = do pure (record { number = (← threeBits 3) })
+
+unfoldable pub mmxRm : DecodeM MReg
+mmxRm = do require (← isRegister); pure (record { number = (← threeBits 0) })
+
+unfoldable pub mmxMem : DecodeM MmxMem
+mmxMem = regOrMem (do pure (MmxMem.reg (record { number = (← threeBits 0) }))) MmxMem.mem
+
+-- In VEX some AMD processors ignore the fourth bit. AMD erratum 1332.
+unfoldable pub belowEight : (number : DecodeM Nat) → DecodeM (Bits 3)
+belowEight number = do
+  n ← number
+  require (n <ᵇ 8 || ((← head).encoding == Encoding.vex && (← amd)))
+  mayRejectUnless Choice.highMaskIgnored (n <ᵇ 8)
+  pure (Bits.ofNat 3 n)
+
+-- With APX the fifth bit is invalid or ignored. APX 3.1.2.3.3.
+unfoldable pub maskOrTileReg : DecodeM (Bits 3)
+maskOrTileReg = do
+  n ← regNumber
+  low ← belowEight (pure (if Dialect-apx (← dialect) then n % 16 else n))
+  mayRejectUnless Choice.apxMaskIgnored (n <ᵇ 16)
+  pure low
+
+unfoldable pub maskReg : DecodeM KReg
+maskReg = do pure (record { number = (← maskOrTileReg) })
+
+unfoldable pub vvvvMask : DecodeM KReg
+vvvvMask = do pure (record { number = (← belowEight vvvvNumber) })
+
+unfoldable pub maskRm : DecodeM KReg
+maskRm = do pure (record { number = (← belowEight (registerOnly do pure (rmOf (← modrm)))) })
+
+-- A field of zero means no mask.
+unfoldable pub maskField : DecodeM (Option Writemask)
+maskField = do
+  consume PrefixField.aaa
+  let masks : List (Nat × Writemask) =
+      [ (1, k1), (2, k2), (3, k3), (4, k4), (5, k5), (6, k6), (7, k7) ]
+  pure (List.lookup (Bits.toNat (← head).aaa) masks)
+
+unfoldable pub mergeMask : DecodeM (Option Writemask)
+mergeMask = do require (! (← head).z); maskField
+
+-- Zeroing needs a mask register.
+unfoldable pub masking : DecodeM Masking
+masking = do
+  if (← head).z
+      then do consume PrefixField.z; pure (Masking.zero (← orInvalid (← maskField)))
+      else do pure (Option.getD (Option.map Masking.merge (← maskField)) Masking.none)
+
+unfoldable pub memOrBroadcast : {α : Type 0} (whole lane : Address → α) → DecodeM α
+memOrBroadcast whole lane = do
+  d ← state
+  if d.head.evexB && Option.isSome (broadcastBytes d.tuple)
+      then do consume PrefixField.evexB; pure (lane (← mem))
+      else do pure (whole (← mem))
+
+unfoldable pub vecSource : DecodeM VecSource
+vecSource = do
+  if (← isRegister)
+      then do pure (VecSource.reg (← vecRm))
+      else memOrBroadcast VecSource.mem VecSource.broadcast
+
+unfoldable pub embedded : (meaning : RoundMode → Rounding) → DecodeM Rounding
+embedded meaning = do
+  if (← hasEmbeddedRounding)
+      then do consume PrefixField.evexB; pure (meaning (RoundMode-ofBits (← head).ll))
+      else pure Rounding.mxcsr
+
+-- EVEX.b may select embedded rounding ({er}).
+unfoldable pub er : DecodeM Rounding
+er = embedded Rounding.static
+
+-- EVEX.b may suppress all exceptions ({sae}).
+unfoldable pub sae : DecodeM Rounding
+sae = embedded λ _. Rounding.sae
+
+-- For a conversion of 32-bit integers to doubles, which is exact: the mode is ignored.
+unfoldable pub ignoredEr : DecodeM Rounding
+ignoredEr = embedded λ _. Rounding.mxcsr
+
+unfoldable pub noEr : DecodeM Rounding
+noEr = pure Rounding.mxcsr
+
+-- The mode in an immediate byte; bit 2 defers to MXCSR.
+unfoldable pub modeIn : (b : Byte) → Option RoundMode
+modeIn b = if Bits.bit b 2 then none else some (RoundMode-ofBits (Bits.slice b 0 2))
+
+unfoldable pub floatSource : (rounding : DecodeM Rounding) → DecodeM FloatSource
+floatSource rounding = do
+  if (← isRegister)
+      then do pure (FloatSource.reg (← rounding) (← vecRm))
+      else memOrBroadcast FloatSource.mem FloatSource.broadcast
+
+unfoldable pub floatScalar : (rounding : DecodeM Rounding) → DecodeM FloatScalar
+floatScalar rounding = regOrMem (do pure (FloatScalar.reg (← rounding) (← vecRm))) FloatScalar.mem
+
+unfoldable pub encoding : DecodeM Encoding
+encoding = do pure (← head).encoding
+
+unfoldable pub byEncoding : {α : Type 0} (legacy vex evex : DecodeM α) → DecodeM α
+byEncoding legacy vex evex = do
+  elim (← head).encoding [ Encoding.legacy ↦ legacy | Encoding.vex ↦ vex | Encoding.evex ↦ evex ]
+
+unfoldable pub form : {α : Type 0} (mask : DecodeM α) → DecodeM (VecForm α)
+form mask =
+    byEncoding (pure VecForm.legacy) (do pure (VecForm.vex (← vexLength)))
+      do pure (VecForm.evex (← length) (← mask))
+
+unfoldable pub unary : {α : Type 0} (last : DecodeM α) → DecodeM (Unary α)
+unary last =
+    byEncoding (do pure (Unary.legacy (← vecReg) (← vecMem)))
+      (do pure (Unary.vex (← vexLength) (← vecReg) (← vecMem)))
+      do pure (Unary.evex (← length) (← masking) (← vecReg) (← last))
+
+unfoldable pub packed : {α : Type 0} (last : DecodeM α) → DecodeM (Packed α)
+packed last =
+    byEncoding (do pure (Packed.legacy (← vecReg) (← vecMem)))
+      (do pure (Packed.vex (← vexLength) (← vecReg) (← vvvvVec) (← vecMem)))
+      do pure (Packed.evex (← length) (← masking) (← vecReg) (← vvvvVec) (← last))
+
+unfoldable pub unmasked : DecodeM Unmasked
+unmasked =
+    byEncoding (do pure (Unmasked.legacy (← vecReg) (← vecMem)))
+      (do pure (Unmasked.vex (← vexLength) (← vecReg) (← vvvvVec) (← vecMem)))
+      do pure (Unmasked.evex (← length) (← vecReg) (← vvvvVec) (← vecMem))
+
+unfoldable pub scalarSource : (rounding : DecodeM Rounding) → DecodeM ScalarSource
+scalarSource rounding =
+    byEncoding (do pure (ScalarSource.legacy (← vecMem))) (do pure (ScalarSource.vex (← vecMem)))
+      do pure (ScalarSource.evex (← floatScalar rounding))
+
+unfoldable pub scalar : {α : Type 0} (last : DecodeM α) → DecodeM (Scalar α)
+scalar last =
+    byEncoding (do pure (Scalar.legacy (← vecReg) (← vecMem)))
+      (do pure (Scalar.vex (← vecReg) (← vvvvVec) (← vecMem)))
+      do pure (Scalar.evex (← masking) (← vecReg) (← vvvvVec) (← last))
+
+unfoldable pub vecDest : DecodeM VecDest
+vecDest = do
+  if (← isRegister)
+      then do pure (VecDest.reg (← form masking) (← vecRm) (← vecReg))
+      else do pure (VecDest.mem (← form mergeMask) (← mem) (← vecReg))
+
+unfoldable pub maskOperands : {α : Type 0} (last : DecodeM α) → DecodeM (MaskOperands α)
+maskOperands last = do
+  pure (record {
+    length = (← length);
+    mask = (← mergeMask);
+    dst = (← maskReg);
+    left = (← vvvvVec);
+    right = (← last);
+  })
+
+unfoldable pub merged :
+    {α β : Type 0} (mask : DecodeM α) (dst : DecodeM VReg) (src : DecodeM β) → DecodeM (Merged α β)
+merged mask dst src =
+    byEncoding (do pure (Merged.legacy (← dst) (← src)))
+      (do pure (Merged.vex (← dst) (← vvvvVec) (← src)))
+      do pure (Merged.evex (← mask) (← dst) (← vvvvVec) (← src))
+
+unfoldable pub mergeInto : {β : Type 0} (src : DecodeM β) → DecodeM (Merged Unit β)
+mergeInto src = merged (pure tt) vecReg src
+
+unfoldable pub isMmx : DecodeM Bool
+isMmx = do
+  pure ((← head).encoding == Encoding.legacy && Head.mandatory (← head) == MandatoryPrefix.np)
+
+unfoldable pub orMmx : {α : Type 0} (operands : DecodeM α) → DecodeM (OrMmx α)
+orMmx operands = do
+  if (← isMmx)
+      then do pure (OrMmx.mmx (← mmxReg) (← mmxMem))
+      else do pure (OrMmx.vec (← operands))

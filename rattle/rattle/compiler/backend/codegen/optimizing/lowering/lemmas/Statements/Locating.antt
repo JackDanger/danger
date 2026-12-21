@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code for a place gives in a call.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mid.specs.Graph use Code, plain
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Inst, Operand as Word
+from Rattle.mir.specs.Meaning use place_of, project, ty_of
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
+from Rattle.mir.types use rvalue-Projection as Projection
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+use Rattle.o3_rules.specs.Lemmas.Builtins.Memory
+from Rattle.o3_rules.specs.Lemmas.Values.Accesses use Aborts, FindsPlace
+from Rattle.o3_rules.specs.Lemmas.Values.Accessing use finds_past_pause
+from Rattle.o3_rules.specs.Lemmas.Values.Computing use constant_word, word_of_operand
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use has_word
+from Rattle.o3_rules.specs.Lemmas.Values.Places use root_is_read
+from Rattle.o3_tracking.specs.Activation use Public
+from Rattle.o3_tracking.specs.Admitting use is_closed, place_is_closed
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, this
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf
+from Rattle.o3_tracking.specs.Places use Found, IsAddressOf, IsWholeWord, Locates, root_pointer
+from Rattle.o3_tracking.specs.Statements use DoesStatement, ground_at
+from Rattle.o3_tracking.specs.Within use Taken
+from Rattle.to_mid.specs.Internal.Code use Instructions, Writes
+from Rattle.to_mid.specs.Internal.Moves use Allows, world_at
+from Rattle.to_mid.specs.Internal.Places use
+    Describes, HasWord, HasWords, IsFoundAt, Trusts, pausing
+from Rattle.to_mid.specs.Internal.Statements use Achieves, Fits, IsReady, register_of, scope_of
+from Rattle.to_mid.specs.Lemmas.Building.Sequencing use conclude, writing, ◌▸◌
+from Rattle.to_mid.specs.Lemmas.Statements.Admitted use Admitted, has_register
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, value-Piece as Piece
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use root_ty
+from RattleDenotation.Expressions use read
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use modulo
+from RattleLanguage.Proofs.Value use to_bits-lt
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use concrete_type
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleLemmas.Memory use Permission
+from native.Bool use ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option as prelude-Option, some, some as Some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The words of a place
+
+whole_word : (word n : ℕ) (value : Value)
+    → IsNumberOf n value
+    → (n < 2 ^ 64 → word ≡ n)
+    → IsWholeWord word value
+whole_word _ _ (ptr _) is_number is_all = omega only (is_number, is_all (omega only is_number))
+whole_word _ n (int ty it) is_number is_all = λ is_wide.
+    let same : n ≡ modulo it (2 ^ 64) = is_number ∙ ap (λ bits. modulo it (2 ^ bits)) is_wide in
+    is_all (rw same (to_bits-lt Mir.u64 it)) ∙ same
+whole_word _ _ _ _ _ = tt
+
+unless_no_word : (word : ℕ) (value : Value)
+    → (has_word value ≡ true → IsWholeWord word value)
+    → IsWholeWord word value
+unless_no_word _ (ptr _) holds = holds refl
+unless_no_word _ (int _ _) holds = holds refl
+unless_no_word _ _ _ = tt
+
+root_type : (place : Mir.Place) (projections : List Projection)
+    → root_ty (project place projections) ≡ root_ty place
+root_type _ [] = refl
+root_type place (Projection.Unaligned ∷ rest) = root_type (Mir.unaligned place) rest
+root_type _ (_ ∷ rest) = root_type _ rest
+
+root_is_closed : (is_open : ℕ → Bool) (place : Mir.Place)
+    → place_is_closed is_open place ≡ true
+    → is_closed is_open (root_pointer place) ≡ true
+root_is_closed _ (Mir.deref _ _) closed = closed
+root_is_closed is_open (Mir.field_of place _ _) closed = root_is_closed is_open place closed
+root_is_closed is_open (Mir.element_of place _) closed =
+    root_is_closed is_open place (grind_qf only closed)
+root_is_closed is_open (Mir.further place _) closed =
+    root_is_closed is_open place (grind_qf only closed)
+root_is_closed is_open (Mir.unaligned place) closed = root_is_closed is_open place closed
+
+-- MIR's leave to access these bytes is Mid's.
+pub allowed_at :
+    (can : Permission → Bool) (graph : Graph) (it : Run) (now : MirState) (pieces : List Piece)
+    (bytes : Bytes) (start address size : ℕ)
+    → Memory.Allows can (ground_at it now) start size
+    → address ≡ start % 2 ^ 64
+    → Allows can (world_at graph (ground_at it now) pieces bytes).memory address size
+      × ((i : ℕ) → i < size → address + i ≡ start + i)
+allowed_at _ _ _ _ _ _ start address size allows is_at =
+    let same : (i : ℕ) → i < size → address + i ≡ start + i =
+      λ i inside. omega only (is_at, (allows i inside).1) in
+    ((by_test (ltb 0 size)
+          (λ some_bytes.
+            let inside : size - 1 < size = grind_qf only some_bytes in
+            omega only (inside, is_at, (allows (size - 1) inside).1))
+          λ no_bytes. grind_qf only (no_bytes, is_at),
+        λ i inside. rw (same i inside) (allows i inside).0),
+      same)
+
+mod _ {pass : Lowering} {it : Run} {graph : Graph} (fits : Fits it graph pass) where
+  pub trusts : Trusts pass.layouts.now it.context
+  trusts = (is_for_x86 it, fits.is_sound)
+
+  -- A type with a shape has a layout.
+  pub never_aborts : (scope : Scope) (from : Code) (place : Place) (root : ShapeId)
+      → (answers_of pass.layouts.now).shape place.ty ≡ Some root
+      → Aborts it scope from (place_of place)
+  never_aborts _ _ place root has_root _ _ _ _ _ lacks _ =
+      let (own, is_own, stands) = fits.is_sound.shape place.ty root has_root in
+      let (_, has_layout, _) = fits.is_sound.layout root own stands in
+      let is_concrete =
+        ap (λ target. concrete_type target it.context.environment (ty_of place.ty))
+          (sym (is_for_x86 it))
+        ∙ (rw (root_type _ place.projections) at lacks.is_concrete) in
+      let same = some-injective own lacks.own (sym is_own ∙ is_concrete) in
+      absurd (cc only (has_layout, lacks.has_none, same))
+
+  mod _ {scope : Scope} {known : Known} {now : MirState}
+      (settled : IsSettled it scope known now) where
+    is_public :
+        (source : Mir.Operand) (pointer : Pointer) (later : MirState) (regs : Regs) (bytes : Bytes)
+        → is_closed it.plan.is_open source ≡ true
+        → read it.context known.locals source ≡ some (ptr pointer)
+        → Shows it known later regs bytes
+        → Public (this it) later pointer.provenance
+    is_public (Mir.copy local) pointer later regs bytes closed found shows =
+        let (_, _, _, shown) =
+          word_of_operand it settled (Mir.copy local) (Word.Reg (register_of local)) (ptr pointer)
+            (local, refl, has_register fits local (grind_qf only closed)) found refl in
+        (shown later regs bytes shows).1
+    is_public (Mir.constant ty bits) pointer later _ _ _ found _ =
+        subst⁻¹ (Public (this it) later)
+          (constant_word it.context ty bits (ptr pointer) (is_for_x86 it) found refl).is_plain tt
+
+    pub place_is_public :
+        (place : Mir.Place) (found : Found) (later : MirState) (regs : Regs) (bytes : Bytes)
+        → place_is_closed it.plan.is_open place ≡ true
+        → Locates it.context known.locals place found
+        → Shows it known later regs bytes
+        → Public (this it) later found.0.provenance
+    place_is_public place found later regs bytes closed locates shows =
+        let (root, is_read, same) = root_is_read it.context known.locals place found locates in
+        subst⁻¹ (Public (this it) later) same (
+          is_public (root_pointer place) root later regs bytes
+            (root_is_closed it.plan.is_open place closed) is_read shows)
+
+    mod _ {regs : Regs} {bytes : Bytes} (shows : Shows it known now regs bytes) where
+      has_word_for : (source : Mir.Operand)
+          → is_closed it.plan.is_open source ≡ true
+          → HasWord it.context known.locals regs source
+      has_word_for (Mir.copy local) closed word value is_word found =
+          unless_no_word _ value λ has_one.
+            let (n, is_it, _, shown) =
+              word_of_operand it settled (Mir.copy local) word value
+                (local, is_word, has_register fits local (grind_qf only closed)) found has_one in
+            whole_word _ is_it.number value is_it.is_number
+              λ small. (shown now regs bytes shows).0 ∙ is_it.is_all small
+      has_word_for (Mir.constant ty bits) _ word value is_word found =
+          unless_no_word _ value λ has_one.
+            whole_word _ bits value
+              (constant_word it.context ty bits value (is_for_x86 it) found has_one).is_number
+              λ small. ap (operand regs) (is_word small)
+
+      pub has_words : (place : Mir.Place)
+          → place_is_closed it.plan.is_open place ≡ true
+          → HasWords it.context known.locals regs place
+      has_words (Mir.deref source _) closed = has_word_for source closed
+      has_words (Mir.field_of place _ _) closed = has_words place closed
+      has_words (Mir.element_of place source) closed =
+          (has_words place (grind_qf only closed), has_word_for source (grind_qf only closed))
+      has_words (Mir.further place source) closed =
+          (has_words place (grind_qf only closed), has_word_for source (grind_qf only closed))
+      has_words (Mir.unaligned place) closed = has_words place closed
+
+      pub is_found :
+          (place : Mir.Place) (found : Found) (address : ℕ) (shape : prelude-Option ShapeId)
+          → place_is_closed it.plan.is_open place ≡ true
+          → Locates it.context known.locals place found
+          → IsFoundAt pass.layouts.now place address shape regs
+          → IsAddressOf address found.0 × Describes pass.layouts.now it.context shape found.1
+      is_found place found _ _ closed locates is_at =
+          is_at.out it.context known.locals found trusts (has_words place closed) locates
+
+-- ## The pause before the code for a place
+
+abbrev pub Pauses : (from to : Code) → Type 0
+Pauses from to = (from ≡ to) ⊎ (from ≡ (plain Inst.Nop ∷ to.0, to.1))
+
+pub pauses : (is_needed : Bool) (graph : Graph) (from to : Code)
+    → Instructions (pausing is_needed) graph from to
+    → Pauses from to
+pauses true _ _ _ same = inr same
+pauses false _ _ _ same = inl same
+
+-- The code that finds the address makes no call, so MIR can go first.
+pub finds_root :
+    {pass : Lowering} {it : Run} {graph : Graph} (scope : Scope) (taken : Taken) {from to : Code}
+    (place : Mir.Place) (Needs : Found → Type 0)
+    → Fits it graph pass
+    → place_is_closed it.plan.is_open place ≡ true
+    → Pauses from to
+    → FindsPlace it scope from place taken to Needs λ _ _ _ _ _. Unit
+finds_root _ _ place _ fits closed paused _ _ _ found settled locates _ =
+    finds_past_pause _ paused λ later regs bytes shows.
+      (place_is_public fits settled place found later regs bytes closed locates shows, tt)
+
+pub after_pause :
+    (old new : Lowering) (paused : Builder) (is_needed : Bool) (statement : Mir.Statement)
+    → IsReady old
+    → Writes old.out paused (Instructions (pausing is_needed))
+    → let start = record old { out = paused } in
+      (IsReady start
+        → Achieves start new λ it graph middle to.
+          (from : Code) → Pauses from middle → Admitted start statement it graph from to)
+      → Achieves old new (Admitted old statement)
+after_pause old _ paused is_needed statement ready written rest =
+    let first = writing ready written in
+    let same : scope_of (record old { out = paused }) ≡ scope_of old =
+      ap (λ depth. record (scope_of old) { depth = depth }) written.keeps.1 in
+    conclude _ (first ▸ rest first.keeps.is_ready)
+      λ it graph from to _ (middle, (is_written, _), does) targets admits quiet.
+        subst (λ scope. DoesStatement it scope targets statement from to) same
+          (does from (pauses is_needed graph from middle is_written) targets admits quiet)

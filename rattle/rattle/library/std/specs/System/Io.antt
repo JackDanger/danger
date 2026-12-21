@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reads and writes, as they appear among a program's system calls. The modules are about streams.
+
+pub mod Streams
+pub mod Memory
+pub mod Seeking
+pub mod Copying
+pub mod Buffers
+pub mod Ending
+pub mod Errors
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+pub from RattleDenotation.Platform use Exchange
+pub from RattleDescriptions.Io.Sessions use all_calls
+from RattleDescriptions.Io.Sessions use Log, OfLastStep, OwnStep
+from RattleGenerated.Prelude use Err, Ok, Option, Result, Some
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all, any
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], foldr, map, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- For `always io`: the last call went through no `File`, and the function's own calls now meet the claim. So on
+-- `main` the claim is of all the program's calls (`Lemmas/Claims`).
+abbrev pub Own {κ} : (Claim : List Exchange → Type κ) → Log → Type κ
+Own Claim = OfLastStep (OwnStep Claim)
+
+-- A transfer's arguments are its file and its size. An empty call isn't a transfer, since it gives 0
+-- before the end of the file.
+abbrev pub is_transfer : (name : String) (file : ℕ) → Exchange → Bool
+is_transfer name file call =
+    is_named name call.request.name
+    && elim call.request.arguments as (λ _. Bool) [ [ own, suc _ ] ↦ eqb own file | _ ↦ false ]
+
+-- How many bytes it moved. A negative result is an error.
+abbrev pub count_of : Exchange → ℕ
+count_of call = elim call.result [ pos count ↦ count | _ ↦ 0 ]
+
+abbrev pub bytes_read : Exchange → List ℕ
+bytes_read call = take (count_of call) (get_or call.received 0 [])
+
+abbrev pub bytes_written : Exchange → List ℕ
+bytes_written call = take (count_of call) (get_or call.request.sent 0 [])
+
+-- The arguments of `readv` and `writev` are a file, a count of buffers and each one's size. Any of
+-- them may be 0.
+abbrev pub is_vectored : (name : String) (file : ℕ) → Exchange → Bool
+is_vectored name file call =
+    is_named name call.request.name
+    && elim call.request.arguments as (λ _. Bool) [ own ∷ _ ↦ eqb own file | [] ↦ false ]
+
+-- Only for such a call does a result of 0 mean the end of the file.
+abbrev pub asks_for_bytes : (file : ℕ) → Exchange → Bool
+asks_for_bytes file call =
+    is_transfer "read" file call
+    || (is_vectored "readv" file call && any (ltb 0) (drop 2 call.request.arguments))
+
+abbrev pub joined : (buffers : List (List ℕ)) → List ℕ
+joined [] = []
+joined (first ∷ rest) = first ++ joined rest
+
+abbrev pub bytes_scattered : Exchange → List ℕ
+bytes_scattered call = take (count_of call) (joined call.received)
+
+abbrev pub bytes_gathered : Exchange → List ℕ
+bytes_gathered call = take (count_of call) (joined call.request.sent)
+
+abbrev pub input_of : (file : ℕ) → Exchange → List ℕ
+input_of file call =
+    cond (is_transfer "read" file call) (bytes_read call)
+      (cond (is_vectored "readv" file call) (bytes_scattered call) [])
+
+abbrev pub output_of : (file : ℕ) → Exchange → List ℕ
+output_of file call =
+    cond (is_transfer "write" file call) (bytes_written call)
+      (cond (is_vectored "writev" file call) (bytes_gathered call) [])
+
+-- This and `bytes_out` count only `read`, `readv`, `write` and `writev` on that number. They miss
+-- calls like `pwrite64`, and don't notice if the number is closed and opened again. So a claim should use
+-- `Transfers`, or else rule out every other call itself.
+abbrev pub bytes_in : (file : ℕ) → List Exchange → List ℕ
+bytes_in file calls = joined (map (input_of file) calls)
+
+-- It doesn't show an empty write, though on some sockets that sends a message.
+abbrev pub bytes_out : (file : ℕ) → List Exchange → List ℕ
+bytes_out file calls = joined (map (output_of file) calls)
+
+abbrev pub is_counted : (input output : ℕ) → Exchange → Bool
+is_counted input output call =
+    (is_transfer "read" input call || is_vectored "readv" input call)
+    || (is_transfer "write" output call || is_vectored "writev" output call)
+
+-- The calls read just these bytes from one descriptor, wrote just those to another, and did nothing else.
+-- Like any claim, it doesn't see a call that is still waiting for its reply.
+pub record Transfers (input output : ℕ) (calls : List Exchange) (read written : List ℕ)
+    : Type 0 where
+  pub nothing_else : all (is_counted input output) calls ≡ true
+  pub reads : bytes_in input calls ≡ read
+  pub writes : bytes_out output calls ≡ written
+
+-- ---- One call
+
+-- A count, or minus an error's number.
+abbrev pub IsAnswer : ℤ → Type 0
+IsAnswer (pos _) = Unit {0}
+IsAnswer (negsuc n) = n < 4095
+
+abbrev pub decode : {A : Type 0} (on_count on_error : ℕ → A) → ℤ → A
+decode on_count _ (pos count) = on_count count
+decode _ on_error (negsuc n) = on_error (suc n)
+
+abbrev pub error_number : (code : Option ℤ) → ℕ
+error_number (Some (pos code)) = code
+error_number _ = 0
+
+abbrev pub described : {A E : Type 0} → Result A E → (number : E → ℕ) → Result A ℕ
+described (Ok value) _ = Ok value
+described (Err error) number = Err (number error)
+
+abbrev pub StartsWith : (buffer : List ℕ) → Exchange → Type 0
+StartsWith buffer call = take (count_of call) buffer ≡ bytes_read call
+
+pub record Reads (file size : ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ "read"
+  pub arguments : call.request.arguments ≡ [ file, size ]
+  pub not_empty : 0 < size
+  pub at_most : count_of call ≤ size
+  pub has_bytes : length (bytes_read call) ≡ count_of call
+
+pub record Writes (file : ℕ) (bytes : List ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ "write"
+  pub arguments : call.request.arguments ≡ [ file, length bytes ]
+  pub not_empty : 0 < length bytes
+  pub sent : call.request.sent ≡ [ bytes ]
+  pub at_most : count_of call ≤ length bytes
+
+-- Each call since `before` was a write of all that was then left of the bytes.
+pub data WritesOn (file : ℕ) (bytes : List ℕ) (before : List Exchange)
+    : (after : List Exchange) (left : List ℕ) → Type 0 where
+  no_write_yet : WritesOn file bytes before before bytes
+  one_more_write : (middle after : List Exchange) (left : List ℕ)
+      → WritesOn file bytes before middle left
+      → (it : Writes file left middle after)
+      → WritesOn file bytes before after (drop (count_of it.call) left)
+
+-- The last of those writes took nothing. The error is its number, or 0 if it didn't fail.
+abbrev pub GivesUp :
+    (file : ℕ) (bytes : List ℕ) (before after : List Exchange) (error : ℕ) → Type 0
+GivesUp file bytes before after error =
+    (middle : List Exchange) × (left : List ℕ) × WritesOn file bytes before middle left
+    × (it : Writes file left middle after)
+    × (count_of it.call ≡ 0)
+    × (error ≡ decode (λ _. 0) (λ number. number) it.call.result)
+
+-- A call's options, such as an offset, come between its count of buffers and their sizes.
+pub record Scatters (named : String) (file : ℕ) (options sizes : List ℕ)
+    (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ named
+  pub arguments : call.request.arguments ≡ file ∷ length sizes ∷ options ++ sizes
+  pub at_most : count_of call ≤ foldr ◌+◌ 0 sizes
+  pub has_bytes : length (bytes_scattered call) ≡ count_of call
+
+pub record Gathers (named : String) (file : ℕ) (options : List ℕ) (buffers : List (List ℕ))
+    (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ named
+  pub arguments : call.request.arguments ≡ file ∷ length buffers ∷ options ++ map length buffers
+  pub sent : call.request.sent ≡ buffers
+  pub at_most : count_of call ≤ length (joined buffers)
+
+abbrev pub ReadsList : (file : ℕ) (sizes : List ℕ) (before after : List Exchange) → Type 0
+ReadsList file = Scatters "readv" file []
+
+abbrev pub WritesList : (file : ℕ) (buffers : List (List ℕ)) (before after : List Exchange) → Type 0
+WritesList file = Gathers "writev" file []
+
+abbrev pub WritesWith :
+    (file offset flags : ℕ) (buffers : List (List ℕ)) (before after : List Exchange) → Type 0
+WritesWith file offset flags =
+    let is_plain = eqb offset 0xffff_ffff_ffff_ffff && eqb flags 0 in
+    Gathers (cond is_plain "writev" "pwritev2") file (cond is_plain [] [ offset, 0, flags ])

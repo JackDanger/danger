@@ -1,0 +1,239 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `let` statements.
+
+ghost { from Rattle.typeck.specs.Forms use Continues, HasLet, HasMatched };
+ghost {
+  from Rattle.typeck.specs.Ids use Grows, HasAnyTy, HasExpr, HasOperand, HasStatement, HasTy
+};
+ghost { from RattleLemmas.Options use IfSome };
+
+use super::{Let, Matched, OpenBlock, Source};
+use crate::checker::Checker;
+use crate::checker::patterns::has_ref;
+use crate::checker::slices::Operand;
+use crate::checker::steps::{Rest, Step};
+use crate::{Error, Expr, ExprKind, PatternKind, Statement};
+use syntax::Block;
+use types::{Head, Ty};
+
+impl<'src> Checker<'src> {
+    pub(super) fn annotated_let(
+        &mut self,
+        pattern: syntax::Pattern<'src>,
+        annotation: Option<syntax::Type<'src>>,
+        fallback: Option<Block<'src>>,
+    ) -> Let<'src>
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result.written }
+    {
+        let written = match annotation {
+            Some(ty) => Some(self.resolve_type(ty)),
+            None => None,
+        };
+        Let {
+            pattern,
+            written,
+            fallback,
+        }
+    }
+
+    pub(super) fn let_without_value(&mut self, source: Let<'src>) -> Statement
+        requires { HasAnyTy self.old.cx source.written }
+        ensures { Grows self.old.cx self.new.cx × HasStatement self.new.cx result }
+    {
+        self.has_bare_let = true;
+        let ty = match source.written {
+            Some(ty) => ty,
+            None => self.fresh(),
+        };
+        let otherwise = match source.fallback {
+            Some(block) => Some(self.reject(self.at(block.span()), Error::ElseWithoutValue)),
+            None => None,
+        };
+        let subject = Matched {
+            value: None,
+            ty,
+            is_unsized: false,
+        };
+        self.end_let(source, subject, otherwise)
+    }
+
+    #[inline]
+    pub(super) fn let_value(
+        &mut self,
+        begun: OpenBlock<'src>,
+        source: Let<'src>,
+        initial: Source<'src>,
+    ) -> Step
+        requires { HasLet self.old.cx begun source }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        match (source.written, source.pattern.kind()) {
+            // A `ref` has to borrow the place itself, and not a coerced copy.
+            (Some(ty), _) if has_ref(source.pattern) => self.expr(
+                initial,
+                None,
+                Rest::LetPlace(begun, source, ty),
+            ),
+            (Some(ty), _) => {
+                let is_reborrowed = self.discards_reborrow(source.pattern, ty);
+                let rest = if is_reborrowed || self.owns_dyn(ty) {
+                    Rest::LetBox(begun, source, ty)
+                } else {
+                    Rest::LetAnnotated(begun, source, ty)
+                };
+                self.coerced(initial, ty, rest)
+            }
+            (None, syntax::PatternKind::Slice(_) | syntax::PatternKind::Or(_)) => self.scrutinee(
+                initial,
+                Rest::LetInferred(begun, source),
+            ),
+            (None, _) => self.expr(initial, None, Rest::LetInferred(begun, source)),
+        }
+    }
+
+    pub(crate) fn let_after_place(
+        &mut self,
+        begun: OpenBlock<'src>,
+        source: Let<'src>,
+        ty: Ty,
+        place: Expr,
+    ) -> Step
+        requires {
+            HasLet self.old.cx begun source × HasTy self.old.cx ty × HasExpr self.old.cx place
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        self.expect(self.cx.span(place), self.cx.ty(place), ty);
+        self.let_after_value(begun, source, ty, Operand::sized(place))
+    }
+
+    /// A shared reference is reborrowed unless its annotation names every lifetime.
+    fn discards_reborrow(&mut self, pattern: syntax::Pattern<'src>, ty: Ty) -> bool
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if !matches!(pattern.kind(), syntax::PatternKind::Wildcard)
+            || self.cx.head(ty) != Head::Reference(types::Access::Shared)
+        {
+            return false;
+        }
+        let mut elided = 0;
+        self.cx.bind_elided(ty, &mut elided);
+        elided > 0
+    }
+
+    /// A `Box<dyn ..>` or a shared reference is coerced even to its own type, so `let _: Box<dyn T> = b`
+    /// moves `b`, and `let _: &T = r` reads `r`.
+    pub(crate) fn let_after_box(
+        &mut self,
+        begun: OpenBlock<'src>,
+        source: Let<'src>,
+        ty: Ty,
+        boxed: Expr,
+    ) -> Step
+        requires {
+            HasLet self.old.cx begun source × HasTy self.old.cx ty × HasExpr self.old.cx boxed
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let mut value = boxed;
+        if self.cx.kind(boxed).is_place() {
+            value = self.cx.add(ExprKind::Value(boxed), ty, self.cx.span(boxed));
+        }
+        self.let_after_value(begun, source, ty, Operand::sized(value))
+    }
+
+    pub(crate) fn let_after_inferred(
+        &mut self,
+        begun: OpenBlock<'src>,
+        source: Let<'src>,
+        initial: Operand,
+    ) -> Step
+        requires { HasLet self.old.cx begun source × HasOperand self.old.cx initial }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let mut value = initial;
+        if self.cx.is_too_large(self.cx.ty(initial.expr)) {
+            value.expr = self.reject(self.cx.span(initial.expr), Error::TypeTooLarge);
+        }
+        self.let_after_value(begun, source, self.cx.ty(value.expr), value)
+    }
+
+    /// `ty` is the type that the pattern matches.
+    pub(crate) fn let_after_value(
+        &mut self,
+        begun: OpenBlock<'src>,
+        source: Let<'src>,
+        ty: Ty,
+        value: Operand,
+    ) -> Step
+        requires {
+            HasLet self.old.cx begun source × HasTy self.old.cx ty × HasOperand self.old.cx value
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let subject = Matched {
+            value: Some(value.expr),
+            ty,
+            is_unsized: value.is_unsized,
+        };
+        if let Some(fallback) = source.fallback {
+            let rest = Rest::LetElse {
+                block: begun,
+                source,
+                subject,
+                was_unreachable: self.is_unreachable,
+            };
+            return self.coerced_block(fallback, self.cx.never(), rest);
+        }
+        let statement = self.end_let(source, subject, None);
+        self.after_statement(begun, statement)
+    }
+
+    pub(crate) fn let_after_else(
+        &mut self,
+        begun: OpenBlock<'src>,
+        source: Let<'src>,
+        subject: Matched,
+        was_unreachable: bool,
+        otherwise: Expr,
+    ) -> Step
+        requires {
+            HasLet self.old.cx begun source
+            × HasMatched self.old.cx subject
+            × HasExpr self.old.cx otherwise
+        }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        self.is_unreachable = was_unreachable;
+        let statement = self.end_let(source, subject, Some(otherwise));
+        self.after_statement(begun, statement)
+    }
+
+    fn end_let(&mut self, source: Let<'src>, subject: Matched, otherwise: Option<Expr>) -> Statement
+        requires {
+            HasAnyTy self.old.cx source.written
+            × HasMatched self.old.cx subject
+            × IfSome otherwise (HasExpr self.old.cx)
+        }
+        ensures { Grows self.old.cx self.new.cx × HasStatement self.new.cx result }
+    {
+        let pattern = self.bind_scrutinee(source.pattern, subject.ty, subject.is_unsized);
+        if let Some(annotated) = source.written
+            && !matches!(
+                self.cx.pattern_kind(pattern),
+                PatternKind::Binding(_, None, None)
+            )
+        {
+            self.annotate_variables(pattern, annotated);
+        }
+        Statement::Let {
+            pattern,
+            written: source.written,
+            value: subject.value,
+            otherwise,
+        }
+    }
+}

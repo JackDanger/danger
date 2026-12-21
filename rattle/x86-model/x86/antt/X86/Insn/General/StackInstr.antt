@@ -1,0 +1,155 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Pushes, pops and stack frames.
+use X86.Base.Address.{Loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{
+  Size, Size16To32-size, Size16Up, Size16Up-bits, Size16Up-bytes, Size16Up-size, bits as Size-bits,
+  bytes as Size-bytes,
+}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  loadsReorder, narrowPopCarries, narrowStackCarries, partOrderFree, popaSkipsSlot,
+}
+use X86.Init.{
+  List, Nat, [], addBits, eqBits, eqNat, id, mulNat, none, some, subBits, subNat, true, !◌,
+  if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-plus, RegMemImm-read, locateMem, readGpr, requireAligned, writeGpr, writeMem, writeReg,
+}
+use X86.Sem.Access.{copyFrom, load, locate, store}
+use X86.Sem.Order.{loadAhead, orLoad}
+use X86.Sem.Physical.{MoveSource}
+use X86.Sem.Physical.MoveSource.{memory, value}
+use X86.Sem.Registers.{gpr, setGpr}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBool, modifyRegs, par, parAllUnder, persist, pure, regs, scratch, shows, void, when,
+  withRegs, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{moveStack, popValue, pushValue, pushWords, stackBits, stackOffset, stackWord}
+use X86.State.Regs.{Gpr, Regs, eqGpr}
+use X86.State.Regs.Gpr.{rax, rbp, rbx, rcx, rdi, rdx, rsi, rsp}
+use X86.State.Regs.Seg.{ss}
+use X86.State.Translation.{AccessKind}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Syntax.General.{StackInstr}
+use X86.Syntax.General.StackInstr.{enter, leave, pop, pop2, popa, push, push2, pusha}
+use X86.Syntax.Operand.{AddrOrigin, Address, RegMem}
+
+-- The stack pointer plus `delta`. On a 16-bit stack the sum carries into the upper bits under
+-- `carry`. SDM 3B 25.31.1.
+unfoldable pub movedStack : (carry : Choice) (delta : Bits 64) → Sem (Bits 64)
+movedStack carry delta = do
+  old ← gpr rsp
+  let wrapped = Bits.splice old 0 (Bits.zext 16 (old + delta))
+  let loose = stackBits (← regs) == 16 && wrapped != old + delta
+  carries ← if loose then shows carry else pure true
+  pure (if carries then old + delta else wrapped)
+
+-- A memory operand is addressed with RSP already incremented.
+unfoldable pub popInto : (size : Size) → RegMem size → Sem Unit
+popInto size (RegMem.reg r) = do writeReg r (← popValue (Size-bits size))
+popInto size (RegMem.mem a) = do
+  base ← movedStack narrowPopCarries (Bits.ofNat 64 (Size-bytes size))
+  v ← popValue (Size-bits size)
+  r ← regs
+  withRegs (record r { gpr = Table.set r.gpr rsp base }) (writeMem size a v)
+
+-- Two 64-bit slots at `delta` from an aligned stack pointer, the lower one first.
+unfoldable pub stackPair : (delta : Bits 64) (kind : AccessKind) → Sem (Loc × Loc)
+stackPair delta kind = do
+  let a : Address = record {
+    seg = ss;
+    origin = AddrOrigin.regs (some rsp) none;
+    disp = delta;
+    addressSize = Size16Up.b64;
+  }
+  requireAligned a 16
+  par (locateMem a 8 kind) (locateMem (Address-plus a 8) 8 kind)
+
+-- In the order they are pushed.
+unfoldable pub savedGprs : List Gpr
+savedGprs = [ rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi ]
+
+-- The change from popping `word`, which survives a fault on a later slot. SDM 3A 7.5. The saved
+-- stack pointer is ignored. It cannot fault under `popaSkipsSlot`, and need not on a 16-bit stack.
+unfoldable pub popSlot : (size : Size) (word : Sem (Bits 64)) → Gpr → Sem (Regs → Regs)
+popSlot size word rsp = do
+  skips ← if stackBits (← regs) == 16 then anyBool else shows popaSkipsSlot
+  when (! skips) (void word)
+  pure id
+popSlot size word g = scratch do
+  writeGpr size g (Bits.zext (Size-bits size) (← word))
+  v ← gpr g
+  let change : Regs → Regs = λ r. record r { gpr = Table.set r.gpr g v }
+  persist change
+  pure change
+
+-- The distance from the stack pointer to the frame pointer.
+unfoldable pub frameDistance : Sem (Bits 64)
+frameDistance = do pure ((← gpr rbp) - (← gpr rsp))
+
+-- The `i`-th frame pointer saved in the caller's frame. It is not loaded early from where
+-- ENTER's own pushes, at most 32, may fall.
+unfoldable pub outerFrame : (size : Size) (i : Nat) → Sem (MoveSource (Size-bits size))
+outerFrame size i = do
+  let below = Bits.ofNat 64 (i * Size-bytes size) - (← frameDistance)
+  loc ← locate ss (← stackOffset (BitVec.neg below)) (Size-bytes size) read
+  if Bits.field (below - 1 # 64) 0 (stackBits (← regs)) <ᵇ 33 * Size-bytes size
+      then pure (memory loc)
+      else copyFrom (Size-bits size) loc
+
+-- Push the sources and reserve `space` bytes, whose lowest slot must be writable.
+unfoldable pub pushFrame :
+    (size : Size) (sources : List (Sem (MoveSource (Size-bits size)))) (space : Bits 64) → Sem Unit
+pushFrame size sources space = do
+  last ← stackOffset (BitVec.neg (Bits.ofNat 64 (List.length sources * Size-bytes size) + space))
+  pushWords sources (void (locate ss last (Size-bytes size) write))
+  moveStack (BitVec.neg space)
+
+unfoldable pub run : StackInstr → Sem Unit
+run (push _ src) = do pushValue (← RegMemImm-read src)
+run (pop size dst) = popInto (Size16Up-size size) dst
+run (push2 first second) = do
+  (low, high) ← stackPair (BitVec.neg (16 # 64)) write
+  void (par (store high (← gpr first)) (store low (← gpr second)))
+  moveStack (BitVec.neg (16 # 64))
+run (pop2 first second) = do
+  (low, high) ← stackPair (0 # 64) read
+  (top, next) ← par (load 64 low) (load 64 high)
+  setGpr first top
+  setGpr second next
+  moveStack (16 # 64)
+run (pusha size) =
+    pushWords (List.map (λ g. do pure (value (← readGpr (Size16To32-size size) g))) savedGprs)
+      (pure tt)
+run (popa size) = do
+  let word : Nat → Sem (Bits 64) =
+      λ i. stackWord (Size16To32-size size) (i * Size-bytes (Size16To32-size size))
+  early ← loadAhead loadsReorder word (List.range (List.length savedGprs))
+  let slots =
+      List.map (λ x. popSlot (Size16To32-size size) (orLoad word x.0) x.1)
+        (List.zip early (List.reverse savedGprs))
+  Sem.forM modifyRegs (← parAllUnder partOrderFree slots)
+  moveStack (Bits.ofNat 64 (List.length savedGprs * Size-bytes (Size16To32-size size)))
+run (enter size frameSize level) = do
+  let depth = Bits.field level 0 5
+  caller ← readGpr (Size16Up-size size) rbp
+  top ← movedStack narrowStackCarries (BitVec.neg (Bits.ofNat 64 (Size16Up-bytes size)))
+  let frame = Bits.zext (Size16Up-bits size) top
+  early ← loadAhead loadsReorder (outerFrame (Size16Up-size size)) (List.range' 1 (depth - 1))
+  let outer = List.map (orLoad (outerFrame (Size16Up-size size))) early
+  let own = if depth == 0 then [] else [ pure (value frame) ]
+  pushFrame (Size16Up-size size) (pure (value caller) ∷ outer ++ own) (Bits.zext 64 frameSize)
+  writeGpr (Size16Up-size size) rbp frame
+run (leave size) = do
+  moveStack (← frameDistance)
+  writeGpr (Size16Up-size size) rbp (← popValue (Size16Up-bits size))

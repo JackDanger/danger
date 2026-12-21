@@ -1,0 +1,528 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Allocating and freeing a block on the stack.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Lemmas.Running use Goal, use_memory
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, stored
+from Rattle.x64_refinement.specs.Convention use bytes_from, padded
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    holds_moves, holds_of_represents, scalar_size, word_bytes-stored
+from RattleDenotation.Context use Context, concrete, has_type, performs, type_layout
+from RattleDenotation.Denotation use Flow, or_fault, run_action, write
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsWellFormed, is_real, lies_on
+from RattleFunction.Frames use storage_frame
+from RattleFunction.Operations use touched_after
+from RattleFunction.Proofs.Blocks use by_equality, by_test, free_is_possible
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, Slots, or_else, own_view, with_slot, with_slot_elsewhere, with_slot_here
+from RattleFunction.Proofs.Moves use
+    frame_after_allocation, frame_after_free, from_done, mapped_done, may_follow_slot
+from RattleLanguage.Bytes use Range, end_of, overlap, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Body, Local, Ty, local_types, with_storage
+from RattleLanguage.Value use BlockId, Pointer, Value, ptr, uninit, unit
+from RattleMachine.Thread use Computation
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Block, Memory, deallocate, is_stack, new_block, pointer_into, stack
+from RattleMemory.Result use done
+from RattleMini.Code use Code
+from RattleMini.Commands use command_code
+from RattleMini.Control use begin_storage, round_up, storage_at
+from RattleMini.Frames use Home
+from RattleMini.Objects use alignment, size
+from RattleMini.Words use Word, below, binary, number, remainder, store, subtract
+from RattleMiniProof.Activation.Changes use
+    arguments_top, frame_is_writable, home_address, home_facts, is_ordered, still_has_value,
+    with_value
+from RattleMiniProof.Activation.Trees use along, assuming, at_root, regrouped, unless_fault
+from RattleMiniProof.Control.Claims use IsAt, body_tree, statement_tree
+from RattleMiniProof.Control.Inside use Inside, ending, pointer_of
+from RattleMiniProof.Control.Running use run_command
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, AgreeOutside, At, Described, Heap, IsFrame, PublicIn, Ready, Scope, frame_pointer,
+    is_temporary, rights_in, the_frame, the_start
+from RattleMiniProof.Machine.Meaning use CanCompute, CanRun, Frame, Rights, after, value
+from RattleMiniProof.Machine.Placed use past
+from RattleMiniProof.Objects.Layouts use alignment_found, size_found
+from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from native.Nat use
+    add-mul-mod_self_right, div-add-mod', dvd_of_mod-eq-zero, mod-lt, mod-mod_of_dvd, mul-mod_left,
+    zero-mod
+from std.Bool use false, true, ◌&&◌
+from std.List use ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Where the block goes
+
+rounds_up : (n step : ℕ) → 0 < step → n ≤ round_up n step
+rounds_up n step is_positive =
+    omega only
+      (is_positive, div-add-mod' (n + (step - 1)) step, mod-lt (n + (step - 1)) is_positive)
+
+below_is_aligned : (pointer count align : ℕ)
+    → pointer % 16 ≡ 0
+    → 16 % align ≡ 0
+    → count * align ≤ pointer
+    → (pointer - count * align) % align ≡ 0
+below_is_aligned pointer count align is_aligned divides fits =
+    let whole : pointer - count * align + count * align ≡ pointer = omega only fits in
+    sym (add-mul-mod_self_right (pointer - count * align) count align)
+    ∙ ap (λ n. n % align) whole
+    ∙ sym (mod-mod_of_dvd align pointer (dvd_of_mod-eq-zero align divides))
+    ∙ ap (λ n. n % align) is_aligned
+    ∙ zero-mod align
+
+rounded_down : (n align : ℕ) → (n - n % align) % align ≡ 0
+rounded_down n align =
+    let same : n - n % align ≡ n / align * align = omega only (div-add-mod' n align) in
+    ap (λ it. it % align) same ∙ mul-mod_left (n / align) align
+
+record IsPlace (frame : Frame) (top bytes align depth : ℕ) (word : Word) : Type 0 where
+  address : ℕ
+  is_aligned : address % align ≡ 0
+  is_inside : (frame.pointer ≤ address + depth) × (address + bytes + top ≤ frame.pointer)
+  is_deeper : top ≤ depth
+  can_compute : (rights : Rights) (memory : ℕ → ℕ) → CanCompute frame rights memory word
+  has_value : (memory : ℕ → ℕ) → value frame memory word ≡ address
+
+mod _ (frame : Frame) (top bytes align : ℕ) (is_positive : 0 < align)
+    (is_aligned : frame.pointer % 16 ≡ 0) (is_low : frame.pointer < 2 ^ 47) where
+  fixed_place :
+      16 % align ≡ 0
+      → round_up (top + bytes) align ≤ frame.pointer
+      → IsPlace frame top bytes align
+          (round_up (top + bytes) align)
+          (below (round_up (top + bytes) align))
+  unfolding CanCompute value
+  fixed_place divides fits =
+      let enough = rounds_up (top + bytes) align is_positive in
+      record {
+        address = frame.pointer - round_up (top + bytes) align;
+        is_aligned = below_is_aligned frame.pointer _ align is_aligned divides fits;
+        is_inside = omega only (enough, fits);
+        is_deeper = omega only enough;
+        can_compute = λ _ _. fits;
+        has_value = λ _. refl;
+      }
+
+  computed_place :
+      top + bytes + align ≤ frame.pointer
+      → IsPlace frame top bytes align (top + bytes + align) (
+          binary subtract
+            (below (top + bytes))
+            (binary remainder (below (top + bytes)) (number align)))
+  unfolding CanCompute value
+  computed_place fits =
+      let highest = frame.pointer - (top + bytes) in
+      let is_word : align % 2 ^ 64 ≡ align = omega only (fits, is_low) in
+      let is_less = mod-lt highest is_positive in
+      record {
+        address = highest - highest % align;
+        is_aligned = rounded_down highest align;
+        is_inside = omega only (fits, is_less);
+        is_deeper = omega;
+        can_compute =
+            λ _ _. (omega only fits, (omega only fits, tt, omega only (is_word, is_positive)), tt);
+        has_value = λ _. rw is_word (omega only (fits, is_less, is_low));
+      }
+
+  place_for : (context : Context)
+      → (storage_at context top bytes align).0 ≤ frame.pointer
+      → IsPlace frame top bytes align
+          (storage_at context top bytes align).0
+          (storage_at context top bytes align).1
+  unfolding storage_at
+  place_for _ =
+      by_test (eqb (16 % align) 0) (λ holds. rw holds (fixed_place (grind_qf only holds)))
+        λ fails. rw fails computed_place
+
+-- ## Slots
+
+in_slots : (blocks : Slots) (id other : BlockId) (new part : Block)
+    → with_slot blocks id (some new) other ≡ some part
+    → (new ≡ part) ⊎ (blocks other ≡ some part)
+in_slots blocks id other new part found =
+    by_equality other id
+      (λ same. inl (
+        cc only
+          (found, ap (with_slot blocks id (some new)) same, with_slot_here blocks id (some new))))
+      λ differs. inr (sym (with_slot_elsewhere blocks id (some new) other differs) ∙ found)
+
+without_slot : (blocks : Slots) (id : BlockId) (slot : Option Block)
+    → blocks id ≡ none
+    → with_slot (with_slot blocks id slot) id none ≡ blocks
+without_slot blocks id slot is_new = fun_ext λ other.
+    by_equality other id
+      (λ same.
+        ap (with_slot (with_slot blocks id slot) id none) same
+        ∙ with_slot_here (with_slot blocks id slot) id none
+        ∙ sym (ap blocks same ∙ is_new))
+      λ differs.
+        with_slot_elsewhere (with_slot blocks id slot) id none other differs
+        ∙ with_slot_elsewhere blocks id slot other differs
+
+no_slot : (slot other : Option Block) → none ≡ or_else slot other → slot ≡ none
+no_slot none _ _ = refl
+no_slot (some _) _ same = sym same
+
+is_on : (low high address size : ℕ)
+    → (low ≤ address) × (address + size ≤ high)
+    → lies_on (range low (high - low)) (range address size) ≡ true
+is_on low high address size inside = grind_qf only inside
+
+are_apart : (a b : Range) → end_of b ≤ a.start → overlap a b ≡ false
+are_apart a b ordered = grind_qf only ordered
+
+-- The same bytes, in another scope.
+rescoped :
+    {linked : Linked} {this : Activation linked} {old : Scope this} {locals : Locals}
+    {memory : Memory} {bytes : ℕ → ℕ} (new : Scope this) (later : Memory)
+    → IsFrame this old locals memory bytes
+    → Grows this.host.setting memory later
+    → InFrame (the_start this) (Described this) new.blocks later bytes
+    → IsFrame this new locals later bytes
+rescoped {this} {bytes} _ _ frame grows in_frame = record {
+  is_laid_out = record {
+    in_frame = in_frame;
+    has_return_address = frame.is_laid_out.has_return_address;
+    saves_rbp = frame.is_laid_out.saves_rbp;
+    has_image = frame.is_laid_out.has_image;
+    has_result_address = frame.is_laid_out.has_result_address;
+  };
+  has_values = λ local found is_set.
+      still_has_value this bytes (frame.has_values local found is_set) grows λ _ _ _. refl;
+}
+
+mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.host))
+    (scope : Scope this) (rest : Flow → Computation) (locals : Locals) (h : Heap) (pc : ℕ)
+    (s : Core) where
+  allocates : (ty : Ty) (layout : Layout) (address depth : ℕ) (next : Pointer → Computation)
+      → type_layout this.context ty ≡ some layout
+      → address % layout.align ≡ 0
+      → (frame_pointer this ≤ address + depth)
+        × (address + layout.size + scope.top ≤ frame_pointer this)
+      → (scope.top ≤ depth) × (depth ≤ this.plan.limit)
+      → IsFrame this scope locals h.memory s.bytes
+      → ((it : Inside this scope ty) (later : Heap)
+          → (it.inner.top ≡ depth) × (it.address ≡ address)
+          → PublicIn this later.memory (pointer_into it.id it.address).provenance
+          → IsFrame this it.inner locals later.memory s.bytes
+          → At this goal it.inner.frames (next (pointer_into it.id it.address)) later pc s)
+      → At this goal scope.frames
+          (node (op (inl (on_memory (allocate_stack layout.size layout.align))) next))
+          h pc s
+  allocates ty layout address depth next has_layout is_aligned is_inside is_deeper frame then =
+      assuming λ well_formed _.
+        let order = is_ordered this in
+        let new = new_block stack (range address layout.size) λ _. uninit in
+        let inside : (this.host.setting.stack.start + 4112 ≤ address)
+            × (address + layout.size ≤ arguments_top this)
+            × (address < 2 ^ 47) =
+          omega only (is_inside, is_deeper, order.has_reserve, order.has_frame, order.has_return,
+            order.has_plan, order.is_low) in
+        let made = λ (skipped : ℕ).
+          frame_after_allocation frame.is_laid_out.in_frame well_formed address layout.size
+            layout.align skipped (omega only inside) is_aligned order.is_inside
+            (is_on _ (arguments_top this) address layout.size (omega only inside))
+            λ id part is_block.
+              are_apart part.addresses (range address layout.size)
+                (omega only (is_inside, scope.has_blocks id part is_block)) in
+        at_root _ (
+          use_memory (allocate_stack layout.size layout.align) next this.site.callers refl address
+            (grind_qf only (inside, order.is_inside))
+            (λ skipped fails. cc only (fails, (made skipped).2))
+            λ skipped answer memory gives.
+              let (id, later, is_done, is_fresh, changes, grows, in_frame) = made skipped in
+              let is_result =
+                from_done (pointer_into id address, later) (answer, memory) (sym is_done ∙ gives) in
+              let touched =
+                touched_after (plain_access (allocate_stack layout.size layout.align) answer)
+                  h.touched in
+              let inner : Scope this = record {
+                top = depth;
+                blocks = with_slot scope.blocks id (some new);
+                frames = storage_frame layout.size layout.align ∷ scope.frames;
+                has_top = (omega only (is_deeper, scope.has_top), is_deeper.1);
+                has_blocks = λ other part found.
+                    elim (in_slots scope.blocks id other new part found) [
+                      | inl same ↦ rw (← same) (omega only (is_inside, scope.has_top))
+                      | inr is_old ↦ omega only (scope.has_blocks other part is_old, is_deeper)
+                    ];
+              } in
+              let is_real_block : is_real new ≡ true = grind_qf only inside in
+              (subst
+                (λ (it : Pointer × Memory).
+                  At this goal inner.frames (next it.0)
+                    (record { memory = it.1; touched = touched }) pc s)
+                is_result
+                (then
+                  (record {
+                    id = id;
+                    address = address;
+                    layout = layout;
+                    has_layout = has_layout;
+                    block = new;
+                    has_addresses = refl;
+                    inner = inner;
+                    has_frames = refl;
+                    has_blocks = refl;
+                    is_new = no_slot _ _ (
+                        ap (own_view this.host.setting) (sym is_fresh)
+                        ∙ frame.is_laid_out.in_frame.blocks id);
+                  })
+                  (record { memory = later; touched = touched }) (refl, refl)
+                  (rw changes.here is_real_block)
+                  (rescoped inner later frame grows in_frame))).from)
+
+-- The code writes the pointer to its home.
+sets_pointer :
+    {linked : Linked} (this : Activation linked) (scope : Scope this) (locals : Locals)
+    (memory : Memory) (bytes new : ℕ → ℕ) (target : Local) (ty : Ty) (home : Home)
+    (pointer : Pointer) {some_bytes : ℕ → ℕ}
+    → IsWellFormed this.host.setting memory some_bytes
+    → IsFrame this scope locals memory bytes
+    → this.plan.home target ≡ some home
+    → get_elem? (local_types this.f) target ≡ some ty
+    → has_type this.context (ptr pointer) ty ≡ true
+    → home.size ≡ 8
+    → pointer.address < 2 ^ 64
+    → PublicIn this memory pointer.provenance
+    → AgreeOutside this new (stored 8 (home_address this home) pointer.address bytes)
+    → IsFrame this scope (update locals target (ptr pointer)) memory new
+sets_pointer this scope _ memory bytes new target ty home pointer well_formed frame is_home listed
+      is_typed is_word is_small is_public same =
+    let order = is_ordered this in
+    let facts = home_facts this target home is_home in
+    let start = home_address this home in
+    let is_for_x86 = ap (λ it. it.target) this.same_declarations ∙ this.host.is_for_x86 in
+    let sized =
+      scalar_size this.context.declarations is_for_x86 (Described this) memory (ptr pointer) _
+        refl in
+    with_value frame well_formed target (ptr pointer) new
+      (record {
+        type = ty;
+        home = home;
+        has_type_listed = listed;
+        is_home = is_home;
+        is_typed = is_typed;
+        holds =
+            holds_moves (bytes_from start new)
+              (holds_of_represents this.context.declarations is_for_x86 (Described this) memory
+                pointer.address (ptr pointer) (is_small, refl, is_public))
+              λ i inside.
+                same (start + i) (
+                  grind_qf only
+                    (facts.is_inside, order.has_frame, order.has_plan, order.has_reserve))
+                ∙ word_bytes-stored 8 start pointer.address i bytes (omega only (inside, sized));
+      })
+      λ address.
+        by_test (is_temporary this address)
+          (λ is. inr (inr (inl (
+              grind_qf only
+                (is, order.has_reserve, order.has_frame, order.has_plan, scope.has_top)))))
+          λ is_not.
+            let cases : ((address < start) ⊎ (start + 8 ≤ address))
+                ⊎ ((start ≤ address) × (address < start + padded home.size)) =
+              omega only is_word in
+            elim cases [
+              | inl outside ↦ inl (
+                  same address is_not
+                  ∙ (stored_writes 8 start pointer.address bytes).keeps address outside)
+              | inr inside ↦ inr (inl inside)
+            ]
+
+mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.host))
+    (scope : Scope this) (rest : Flow → Computation) (locals : Locals) (h : Heap) (pc : ℕ)
+    (s : Core) where
+  pub storage_begins : (pointer : Local) (ty : Ty) (body : Body) (code : Code) (depth : ℕ)
+      → begin_storage this.host.places this.context this.plan this.site.result_type pointer ty
+          scope.top
+        ≡ some (code, depth)
+      → IsAt this code pc
+      → Ready this scope locals h.memory s
+      → ((it : Inside this scope ty) (changed : Locals) (later : Heap) (t : Core)
+          → it.inner.top ≡ depth
+          → Ready this it.inner changed later.memory t
+          → At this goal it.inner.frames
+              (body_tree this body changed >>= ending this it rest)
+              later
+              (past code pc)
+              t)
+      → At this goal scope.frames
+          (statement_tree this (with_storage pointer ty body) locals >>= rest)
+          h pc s
+  unfolding begin_storage CanRun after value CanCompute
+  storage_begins pointer ty body code depth is_code is_at ready then =
+      let declarations = this.context.declarations in
+      let order = is_ordered this in
+      let (home, is_home, found₁) = bind_found (this.plan.home pointer) _ is_code in
+      let (own, is_own, found₂) = bind_found (concrete this.context ty) _ found₁ in
+      let (bytes, has_bytes, found₃) = bind_found (size declarations own) _ found₂ in
+      let (align, has_align, found₄) = bind_found (alignment declarations own) _ found₃ in
+      let at = storage_at this.context scope.top bytes align in
+      let command = store Bits64 (below home.depth) at.1 in
+      let (passes, same) =
+        only_if_found (leb at.0 this.plan.limit && ltb 0 align)
+          (command_code this.host.places command, at.0) found₄ in
+      let is_depth : at.0 ≡ depth = λ i. (same i).1 in
+      let is_command : command_code this.host.places command ≡ code = λ i. (same i).0 in
+      let (layout, has_layout, is_size) = size_found declarations own bytes has_bytes in
+      let (other, has_other, is_align) = alignment_found declarations own align has_align in
+      let same_align : layout.align ≡ align =
+        ap (λ (it : Layout). it.align) (some-injective _ _ (sym has_layout ∙ has_other))
+        ∙ is_align in
+      let fits : (at.0 ≤ this.plan.limit) × (0 < align) = grind_qf only passes in
+      let place =
+        place_for (the_frame this) scope.top bytes align fits.1
+          (omega only (this.is_entry.is_call.passes.is_aligned, order.has_frame, order.has_return,
+            order.has_plan))
+          (omega only order.is_low) this.context
+          (omega only (fits, order.has_frame, order.has_plan)) in
+      let facts = home_facts this pointer home is_home in
+      let next : Value → Computation = λ made.
+        (or_fault (write this.context (local_types this.f) locals pointer made) >>= λ inner.
+        body_tree this body inner >>= λ (flow : Flow).
+        run_action (Expressions.end_storage this.context ty made) >>= λ _. pure flow)
+        >>= rest in
+      let is_action : Expressions.begin_storage this.context ty
+          ≡ performs (on_memory (allocate_stack layout.size layout.align)) λ it. some (ptr it) =
+        rw (is_own, has_layout) in
+      regrouped _ _ rest (
+        along (ap (λ action. run_action action >>= next) is_action ∙ node-bind _ next) (
+          allocates this goal scope rest locals h pc s ty layout place.address at.0 _
+            (ap (λ found. bind found (layout_of declarations)) is_own ∙ has_layout)
+            (rw same_align place.is_aligned) (rw is_size place.is_inside) (place.is_deeper, fits.0)
+            ready.frame
+            λ it later (has_top, has_address) is_public frame.
+              along (pure-bind (pointer_of this it) _) (
+                regrouped _ _ rest (
+                  unless_fault _ λ changed is_written.
+                    let (kind, listed, is_set) =
+                      bind_found (get_elem? (local_types this.f) pointer)
+                        (λ kind.
+                          only_if (has_type this.context (pointer_of this it) kind)
+                            (update locals pointer (pointer_of this it)))
+                        is_written in
+                    let (is_typed, is_changed) =
+                      only_if_found (has_type this.context (pointer_of this it) kind)
+                        (update locals pointer (pointer_of this it)) is_set in
+                    let (own_kind, _, own_listed, is_concrete, _, _, _, _) =
+                      this.is_planned.is_home pointer home is_home in
+                    let same_kind : own_kind ≡ kind =
+                      some-injective _ _ (sym own_listed ∙ listed) in
+                    let is_for_x86 =
+                      ap (λ it. it.target) this.same_declarations ∙ this.host.is_for_x86 in
+                    let is_word : home.size ≡ 8 =
+                      sym (
+                        size_of_value declarations (pointer_of this it) home.type home.size
+                          (is_of_type this.context _ kind home.type (rw (← same_kind) is_concrete)
+                            is_typed)
+                          facts.has_size)
+                      ∙ scalar_size declarations is_for_x86 (Described this) later.memory
+                          (pointer_of this it) _ refl in
+                    regrouped (body_tree this body changed)
+                      (λ (flow : Flow).
+                        run_action (Expressions.end_storage this.context ty (pointer_of this it))
+                        >>= λ _. pure flow)
+                      rest
+                      (assuming λ well_formed _. record {
+                        from =
+                            run_command command frame.is_laid_out
+                              (subst⁻¹ (λ it. IsAt this it pc) is_command is_at) ready.registers
+                              frame.is_laid_out.has_image (omega only facts.is_inside,
+                                place.can_compute (rights_in this later) s.bytes,
+                                frame_is_writable frame.is_laid_out well_formed later refl _ 8
+                                  (omega only (facts.is_inside, order.has_frame, order.has_plan))
+                                  (inl (omega only (facts.is_inside, is_word)))
+                                  λ _ low high.
+                                    inl (inl (omega only (facts.is_inside, is_word, low, high))))
+                              λ t registers agrees.
+                                rw is_command
+                                  (then it changed later t (has_top ∙ is_depth) (record {
+                                    registers = registers;
+                                    frame = rw (← is_changed) (
+                                        sets_pointer this it.inner locals later.memory s.bytes
+                                          t.bytes pointer kind home (pointer_into it.id it.address)
+                                          well_formed frame is_home listed is_typed is_word
+                                          (omega only (has_address, place.is_inside, order.is_low))
+                                          is_public
+                                          (rw (has_address, ← place.has_value s.bytes) agrees));
+                                  })).from;
+                      })))))
+
+  pub storage_is_freed : (ty : Ty) (it : Inside this scope ty) (flow : Flow)
+      → Ready this it.inner locals h.memory s
+      → ((later : Heap)
+          → Ready this scope locals later.memory s
+          → At this goal scope.frames (rest flow) later pc s)
+      → At this goal it.inner.frames (ending this it rest flow) h pc s
+  storage_is_freed ty it flow ready then =
+      let order = is_ordered this in
+      let pointer = pointer_into it.id it.address in
+      let in_frame = ready.frame.is_laid_out.in_frame in
+      let is_slot : it.inner.blocks it.id ≡ some it.block =
+        (λ i. it.has_blocks i it.id) ∙ with_slot_here scope.blocks it.id (some it.block) in
+      let place = rw it.has_addresses at (it.inner.has_blocks it.id it.block is_slot) in
+      let inside : (this.host.setting.stack.start ≤ it.address)
+          × (it.address + it.layout.size ≤ end_of this.host.setting.stack) =
+        omega only (place, it.inner.has_top, order.has_reserve, order.has_frame, order.has_return,
+          order.is_inside, order.has_plan) in
+      let last : Value → Computation = λ _. pure flow >>= rest in
+      let next : Unit {0} → Computation = λ _. pure unit >>= last in
+      let is_action : Expressions.end_storage this.context ty (ptr pointer)
+          ≡ performs (on_memory (free_stack pointer it.layout.size)) λ _. some unit =
+        rw it.has_layout in
+      along
+        (bind_assoc _ _ rest
+          ∙ ap (λ action. run_action action >>= last) is_action
+          ∙ node-bind _ last)
+        (rw it.has_frames (
+          at_root _ (
+            use_memory (free_stack pointer it.layout.size) next this.site.callers refl tt
+              (may_follow_slot in_frame it.id it.block is_slot it.address it.layout.size,
+                grind_qf only inside)
+              (λ _. free_is_possible h.memory pointer it.layout.size)
+              λ _ answer memory gives.
+                let (_, frees, is_result) =
+                  mapped_done (deallocate h.memory pointer it.layout.size is_stack) _ _ gives in
+                let (freed, grows) =
+                  frame_after_free in_frame it.id it.block is_slot it.address it.layout.size memory
+                    (frees ∙ ap (λ (both : Unit {0} × Memory). done both.1) is_result) in
+                let is_outer : with_slot it.inner.blocks it.id none ≡ scope.blocks =
+                  ap (λ blocks. with_slot blocks it.id none) it.has_blocks
+                  ∙ without_slot scope.blocks it.id (some it.block) it.is_new in
+                (along (pure-bind unit last ∙ pure-bind flow rest) (
+                  then
+                    (record {
+                      memory = memory;
+                      touched =
+                          touched_after (plain_access (free_stack pointer it.layout.size) answer)
+                            h.touched;
+                    })
+                    (record {
+                      registers = ready.registers;
+                      frame = rescoped scope memory ready.frame grows (
+                          subst
+                            (λ blocks.
+                              InFrame (the_start this) (Described this) blocks memory s.bytes)
+                            is_outer freed);
+                    }))).from)))

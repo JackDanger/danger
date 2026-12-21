@@ -1,0 +1,598 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An item's terms mean what MIR's do.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.codegen.specs.Lemmas.Lists use map_both
+from Rattle.mir.specs.Items use method_of
+from Rattle.mir.specs.Meaning use generic_arg_of, term_of, ty_of
+from Rattle.mir.specs.Types.Items.ItemMethod use Method
+from Rattle.mir.specs.Types.TyTerm use Term
+from Rattle.mir.types use rvalue-GenericArg as GenericArg, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Terms.Meaning use
+    Graph, Head, Mean, Meant, Reads, Scope, as_value, called, callee_in, closed, combined, counted,
+    known, meanings, meant, method_by, names_item, nothing, scalars, scope_at, value_in, valued
+from Rattle.specializer.specs.Internal.Terms.Reading use AreMethods, MeansOwn, Picks, PicksKnown
+from Rattle.specializer.specs.Internal.Terms.Steps use
+    Grows, HasMore, IsNode, IsOwnType, IsPicked, IsPickedType, Steps
+from Rattle.specializer.specs.Internal.Terms.Table use IsGraph, IsTable, graph_of, value_of
+from Rattle.specializer.specs.Lemmas.Terms.Growing use head_at, still_mean
+from Rattle.specializer.specs.Lemmas.Terms.Interning use value_as_built
+from Rattle.specializer.specs.Lemmas.Terms.Lists use
+    at_below, by_cases, in_at, in_parts, is_below, mapped_at, mapped_from, none_beyond, or_is,
+    take_next
+from Rattle.specializer.specs.Lemmas.Terms.Meanings use
+    as_valued, closed_holds, meant_by_parameter, meant_by_values, value_holds_in, value_inside,
+    value_means
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use terms-Kind as Kind
+from RattleLanguage.Options use all, bind, traverse, ◌>>=◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, a_const, add_terms, array_of, as_const, concrete_term,
+    concrete_type, fits_usize, lookup, part_of, simd_of
+from RattleLemmas.Proofs.Tests use ltb_of_lt
+from RattleSpecializer.Meaning use Each
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length, length-map, take
+from std.Bool use cond, false, or-true, true, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub fits_word : (declarations : Declarations) (number : ℕ)
+    → declarations.target ≡ x86_64
+    → number < 2 ^ 64
+    → fits_usize declarations.target number ≡ true
+fits_word _ number is small =
+    ap (λ target. fits_usize target number) is
+    ∙ ap (λ test. ltb number 0x100000000 || test) (ltb_of_lt number (2 ^ 64) small)
+    ∙ or-true (ltb number 0x100000000)
+
+valued_same : (a b : Option Concrete) → valued a ≡ valued b → a ≡ b
+valued_same a b p = sym (as_valued a) ∙ ap (λ it. it >>= as_value) p ∙ as_valued b
+
+pub terms_next :
+    (declarations : Declarations) (depth : ℕ) (done : List Mir.Term) (term : Mir.Term)
+    (earlier : Environment)
+    → let values = add_terms declarations.target (part_of declarations depth) done earlier in
+      add_terms declarations.target (part_of declarations depth) (done ++ [ term ]) earlier
+      ≡ values ++ [ concrete_term declarations.target (part_of declarations depth) values term ]
+terms_next _ _ [] _ _ = refl
+terms_next declarations depth (first ∷ rest) term earlier =
+    terms_next declarations depth rest term
+      (earlier ++ [ concrete_term declarations.target (part_of declarations depth) earlier first ])
+
+pub mean_next :
+    {scope : Scope} {graph : Graph} {terms : List ℕ} {meanings : List (Option Meant)} (term : ℕ)
+    {meaning : Option Meant}
+    → Mean scope graph terms meanings
+    → term < length graph
+    → meant scope graph term ≡ meaning
+    → Mean scope graph (terms ++ [ term ]) (meanings ++ [ meaning ])
+mean_next {scope} {graph} {terms} term it inside means = record {
+  are_in = λ other is_in. elim (in_parts terms [ term ] other is_in) [
+    | inl earlier ↦ it.are_in other earlier
+    | inr (inl same) ↦ rw same inside
+    | inr (inr never) ↦ absurd never
+  ];
+  each = map_both (meant scope graph) terms [ term ] ∙ rw (it.each, means);
+}
+
+scalar_type :
+    (declarations : Declarations) (environment : Environment) (own : List ℕ) (ty : Ty) (term : ℕ)
+    → IsPickedType own ty term
+    → ((index : ℕ) × (ty ≡ Ty.Term index) × IsPicked own index term)
+      ⊎ ((get_elem? scalars term ≡ some (ty_of ty))
+          × (concrete_type declarations.target [] (ty_of ty)
+              ≡ concrete_type declarations.target environment (ty_of ty)))
+scalar_type _ _ _ (Ty.Term index) _ there = inl (index, refl, there)
+scalar_type _ _ _ _ _ there = inr (there, refl)
+
+pub is_picked : (own : List ℕ) (index : ℕ) → IsPicked own index (get_or own index nothing)
+is_picked [] _ = inr (omega, refl)
+is_picked (_ ∷ _) zero = inl refl
+is_picked (_ ∷ rest) (suc index) = elim (is_picked rest index) [
+  | inl there ↦ inl there
+  | inr (beyond, is) ↦ inr (omega only beyond, is)
+]
+
+pub own_is_picked :
+    (own : List ℕ) (ty : Ty) (term : ℕ) → IsOwnType own ty term → IsPickedType own ty term
+own_is_picked _ (Ty.Term _) _ there = inl there
+own_is_picked _ _ _ there = there
+
+pub picked_is_own : (own : List ℕ) (ty : Ty) (term : ℕ)
+    → IsPickedType own ty term
+    → ¬ (term ≡ nothing)
+    → IsOwnType own ty term
+picked_is_own _ (Ty.Term _) _ (inl there) _ = there
+picked_is_own _ (Ty.Term _) _ (inr (_, is)) other = absurd (other is)
+picked_is_own _ _ _ there _ = there
+
+mod _ {scope : Scope} {graph : Graph} {own : List ℕ} (environment : Environment)
+    (it : Mean scope graph own (map valued environment)) where
+  pub own_means : (index term : ℕ)
+      → get_elem? own index ≡ some term
+      → (term < length graph) × (meant scope graph term ≡ valued (lookup environment index))
+  own_means index term there =
+      let (value, place, same) = mapped_from valued environment index (
+        ap (λ all. get_elem? all index) (sym it.each)
+        ∙ mapped_at (meant scope graph) own index there) in
+      (it.are_in term (in_at own index there), sym same ∙ rw place)
+
+  mod _ (is_graph : IsGraph graph) where
+    -- MIR finds no value for a term that the item doesn't have.
+    pick_means : (index term : ℕ)
+        → IsPicked own index term
+        → (term < length graph) × (meant scope graph term ≡ valued (lookup environment index))
+    pick_means index term (inl there) = own_means index term there
+    pick_means index _ (inr (beyond, is)) =
+        let missing = none_beyond environment index (
+          omega only (beyond, ap length it.each, length-map own (meant scope graph),
+            length-map environment valued)) in
+        rw (is, missing) (is_below graph nothing is_graph.has_nothing,
+            meant_by_values scope graph nothing _ is_graph is_graph.has_nothing
+              λ never. cc only never)
+
+    pick_value : (index term : ℕ)
+        → IsPicked own index term
+        → value_in scope graph term ≡ lookup environment index
+    pick_value index term there =
+        ap (λ found. found >>= as_value) (pick_means index term there).1 ∙ as_valued _
+
+    picked_values : (indices picked : List ℕ)
+        → Picks own indices picked
+        → traverse (value_in scope graph) picked ≡ traverse (lookup environment) indices
+    picked_values [] [] _ = refl
+    picked_values (index ∷ rest) (term ∷ later) (first, others) =
+        rw (pick_value index term first, picked_values rest later others)
+    picked_values _ _ never = absurd never
+
+    pub picked_mean : (indices picked : List ℕ)
+        → Picks own indices picked
+        → Mean scope graph picked (map (λ index. valued (lookup environment index)) indices)
+    picked_mean [] [] _ = record { are_in = λ _ never. absurd never; each = refl }
+    picked_mean (index ∷ rest) (term ∷ later) (first, others) =
+        let more = picked_mean rest later others in
+        let (inside, means) = pick_means index term first in
+        record {
+          are_in = λ other is_in. elim is_in [
+            | inl same ↦ rw same inside
+            | inr further ↦ more.are_in other further
+          ];
+          each = λ i. means i ∷ more.each i;
+        }
+    picked_mean _ _ never = absurd never
+
+    known_values : (declarations : Declarations) (arguments : List GenericArg) (picked : List ℕ)
+        → PicksKnown own arguments picked
+        → traverse (value_in scope graph) picked
+          ≡ traverse (known declarations environment) (map generic_arg_of arguments)
+    known_values _ [] [] _ = refl
+    known_values declarations (GenericArg.Known index ∷ rest) (term ∷ later) (first, others) =
+        rw (pick_value index term first, known_values declarations rest later others)
+    known_values _ (GenericArg.FromTable _ ∷ _) (_ ∷ _) never = absurd never.0
+    known_values _ (GenericArg.TablePart _ _ ∷ _) (_ ∷ _) never = absurd never.0
+    known_values _ _ _ never = absurd never
+
+    both_values : (indices front back : List ℕ) (later : Option (List Concrete))
+        → Picks own indices front
+        → traverse (value_in scope graph) back ≡ later
+        → traverse (value_in scope graph) (front ++ back)
+          ≡ bind
+              (traverse (lookup environment) indices)
+              λ first. bind later λ rest. some (first ++ rest)
+    both_values [] [] back later _ p =
+        p ∙ elim later as (λ found. found ≡ bind found λ rest. some rest) [
+          | some _ ↦ refl
+          | none ↦ refl
+        ]
+    both_values (index ∷ rest) (term ∷ more) back later (first, others) p =
+        rw (pick_value index term first, both_values rest more back later others p)
+          (elim (by_cases (lookup environment index)) [
+            | inl missing ↦ rw missing
+            | inr (_, has) ↦ elim (by_cases (traverse (lookup environment) rest)) [
+              | inl missing ↦ rw (has, missing)
+              | inr (_, have) ↦ elim (by_cases later) [
+                | inl missing ↦ rw (has, have, missing)
+                | inr (_, last) ↦ rw (has, have, last)
+              ]
+            ]
+          ])
+    both_values _ _ _ _ never _ = absurd never
+
+mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declarations terms) where
+  pub scalar_means : (scope : Scope) (term : ℕ) (ty : Mir.Ty)
+      → get_elem? scalars term ≡ some ty
+      → (term < length (graph_of terms))
+        × (meant scope (graph_of terms) term ≡ valued (concrete_type declarations.target [] ty))
+  scalar_means scope term ty there =
+      let head = table.is_graph.has_scalars term (is_below scalars term there) in
+      (is_below (graph_of terms) term head,
+        value_as_built table.is_graph term _ head scope refl
+          ∙ ap (λ found. valued (found >>= concrete_type x86_64 [])) there
+          ∙ ap (λ target. valued (concrete_type target [] ty)) (sym table.lists.is_for_x86))
+
+  mod _ {scope : Scope} {own : List ℕ} (environment : Environment)
+      (it : Mean scope (graph_of terms) own (map valued environment)) where
+    pub picked_type_means : (ty : Ty) (term : ℕ)
+        → IsPickedType own ty term
+        → (term < length (graph_of terms))
+          × (meant scope (graph_of terms) term
+              ≡ valued (concrete_type declarations.target environment (ty_of ty)))
+    picked_type_means ty term is = elim (scalar_type declarations environment own ty term is) [
+      | inl (index, same, there) ↦
+          rw same (pick_means environment it table.is_graph index term there)
+      | inr (there, same) ↦
+          let (inside, means) = scalar_means scope term (ty_of ty) there in
+          (inside, means ∙ ap valued same)
+    ]
+
+    pub own_type_means : (ty : Ty) (term : ℕ)
+        → IsOwnType own ty term
+        → (term < length (graph_of terms))
+          × (meant scope (graph_of terms) term
+              ≡ valued (concrete_type declarations.target environment (ty_of ty)))
+    own_type_means ty term is = picked_type_means ty term (own_is_picked own ty term is)
+
+    pub picked_types_mean : (types : List Ty) (fields : List ℕ)
+        → Each (IsPickedType own) types fields
+        → Mean scope (graph_of terms) fields (
+            map (λ ty. valued (concrete_type declarations.target environment ty)) (map ty_of types))
+    picked_types_mean [] [] _ = record { are_in = λ _ never. absurd never; each = refl }
+    picked_types_mean (ty ∷ rest) (term ∷ later) (first, others) =
+        let more = picked_types_mean rest later others in
+        let (inside, means) = picked_type_means ty term first in
+        record {
+          are_in = λ other is_in. elim is_in [
+            | inl same ↦ rw same inside
+            | inr further ↦ more.are_in other further
+          ];
+          each = λ i. means i ∷ more.each i;
+        }
+    picked_types_mean _ _ never = absurd never
+
+  mod _ {term payload : ℕ} {kind : Kind} {arguments : List ℕ}
+      (node : IsNode terms term kind payload arguments) where
+    pub node_inside : term < length (graph_of terms)
+    node_inside = is_below (graph_of terms) term (head_at terms term node.is_there)
+
+    abbrev head_for : (id : ℕ) → Head
+    head_for id = record {
+      kind = kind;
+      payload = payload;
+      item = id;
+      arguments = [];
+      is_open = false;
+    }
+
+    pub node_means : (depth : ℕ) (values : List Concrete) (id : ℕ)
+        → ¬ (kind ≡ Kind.Parameter)
+        → cond (names_item kind) (get_or terms.items payload 0) 0 ≡ id
+        → let scope = scope_at declarations depth values in
+          meant scope (graph_of terms) term
+          ≡ traverse (value_in scope (graph_of terms)) arguments >>= combined scope (head_for id)
+    node_means depth values _ other names =
+        meant_by_values _ (graph_of terms) term _ table.is_graph (head_at terms term node.is_there)
+          (λ never. other (sym node.has_kind ∙ never))
+        ∙ rw (node.has_arguments, node.has_kind, node.has_payload, names)
+
+  abbrev Means : (term : ℕ) → Mir.Term → Type 0
+  Means term written = MeansOwn declarations terms term λ depth environment.
+      valued (concrete_term declarations.target (part_of declarations depth) environment written)
+
+  abbrev Made : (term : ℕ) → Kind → (payload : ℕ) (first more : List ℕ) → Type 0
+  Made term kind payload first more =
+      (front : List ℕ) × (back : List ℕ) × Picks terms.own first front
+      × Picks terms.own more back
+      × IsNode terms term kind payload (front ++ back)
+
+  made_means :
+      (term : ℕ) (kind : Kind) (payload id : ℕ) (first more : List ℕ)
+      (meaning : ℕ → Environment → Option Meant)
+      → Made term kind payload first more
+      → ¬ (kind ≡ Kind.Parameter)
+      → cond (names_item kind) (get_or terms.items payload 0) 0 ≡ id
+      → ((depth : ℕ) (values : List Concrete) (environment : Environment)
+          → bind
+              (bind
+                (traverse (lookup environment) first)
+                λ front. bind (traverse (lookup environment) more) λ back. some (front ++ back))
+              (combined (scope_at declarations depth values) (record {
+                kind = kind;
+                payload = payload;
+                item = id;
+                arguments = [];
+                is_open = false;
+              }))
+            ≡ meaning depth environment)
+      → MeansOwn declarations terms term meaning
+  made_means _ _ _ id first more _ (front, back, picks, picks_more, node) other names means =
+      λ depth values environment it. (node_inside node,
+        node_means node depth values id other names
+          ∙ (rw (
+              both_values environment it table.is_graph first front back _ picks
+                (picked_values environment it table.is_graph more back picks_more)))
+          ∙ means depth values environment)
+
+  pub named_means : (term item id : ℕ) (indices : List ℕ)
+      → get_elem? terms.items item ≡ some id
+      → Made term Kind.Named item [] indices
+      → Means term (Mir.named_term id indices)
+  named_means term item id indices names made =
+      made_means term Kind.Named item id [] indices _ made (λ never. cc only never)
+        (or_is terms.items item 0 names)
+        λ _ _ environment. elim (by_cases (traverse (lookup environment) indices)) [
+          | inl missing ↦ rw missing
+          | inr (_, there) ↦ rw there
+        ]
+
+  pub impl_means : (term item id : ℕ) (indices : List ℕ)
+      → get_elem? terms.items item ≡ some id
+      → Made term Kind.Impl item [] indices
+      → Means term (Mir.impl_term id indices)
+  impl_means term item id indices names made =
+      made_means term Kind.Impl item id [] indices _ made (λ never. cc only never)
+        (or_is terms.items item 0 names)
+        λ _ _ environment. elim (by_cases (traverse (lookup environment) indices)) [
+          | inl missing ↦ rw missing
+          | inr (_, there) ↦ rw there
+        ]
+
+  pub part_means : (term witness index : ℕ)
+      → Made term Kind.Part index [ witness ] []
+      → Means term (Mir.part_term witness index)
+  part_means term witness index made =
+      made_means term Kind.Part index 0 [ witness ] [] _ made (λ never. cc only never) refl
+        λ _ _ environment. elim (by_cases (lookup environment witness)) [
+          | inl missing ↦ rw missing
+          | inr (_, there) ↦ rw there
+        ]
+
+  pub apply_means : (term witness : ℕ) (indices : List ℕ)
+      → Made term Kind.Apply 0 [ witness ] indices
+      → Means term (Mir.apply_term witness indices)
+  apply_means term witness indices made =
+      made_means term Kind.Apply 0 0 [ witness ] indices _ made (λ never. cc only never) refl
+        λ _ _ environment. elim (by_cases (traverse (lookup environment) indices)) [
+          | inl missing ↦ elim (by_cases (lookup environment witness)) [
+            | inl neither_one ↦ rw (missing, neither_one)
+            | inr (_, there) ↦ rw (missing, there)
+          ]
+          | inr (_, more) ↦ elim (by_cases (lookup environment witness)) [
+            | inl missing ↦ rw (more, missing)
+            | inr (_, there) ↦ rw (more, there)
+          ]
+        ]
+
+  counted_is : (make : Concrete → ℕ → Concrete) (first second : Option Concrete)
+      → bind
+          (bind
+            (bind first λ a. bind (bind second λ b. some [ b ]) λ rest. some (a ∷ rest))
+            λ front. some (front ++ []))
+          (λ values. valued (counted make values))
+        ≡ valued (bind first λ ty. bind (bind second as_const) λ n. some (make ty n))
+  counted_is _ none _ = refl
+  counted_is _ (some _) none = refl
+  counted_is _ (some _) (some _) = refl
+
+  pub array_means : (term element count : ℕ)
+      → Made term Kind.Array 0 [ element, count ] []
+      → Means term (Mir.array_term element count)
+  array_means term element count made =
+      made_means term Kind.Array 0 0 [ element, count ] [] _ made (λ never. cc only never) refl
+        λ _ _ environment.
+          counted_is array_of (lookup environment element) (lookup environment count)
+
+  pub simd_means : (term lane count : ℕ)
+      → Made term Kind.Simd 0 [ lane, count ] []
+      → Means term (Mir.simd_term lane count)
+  simd_means term lane count made =
+      made_means term Kind.Simd 0 0 [ lane, count ] [] _ made (λ never. cc only never) refl
+        λ _ _ environment. counted_is simd_of (lookup environment lane) (lookup environment count)
+
+  pub type_means :
+      (term : ℕ) (ty : Ty) → IsPickedType terms.own ty term → Means term (Mir.type_term (ty_of ty))
+  type_means term ty is _ _ environment it = picked_type_means environment it ty term is
+
+  picked_type_value : {scope : Scope} (environment : Environment) (ty : Ty) (term : ℕ)
+      → Mean scope (graph_of terms) terms.own (map valued environment)
+      → IsPickedType terms.own ty term
+      → value_in scope (graph_of terms) term
+        ≡ concrete_type declarations.target environment (ty_of ty)
+  picked_type_value environment ty term it is =
+      ap (λ found. found >>= as_value) (picked_type_means environment it ty term is).1 ∙ as_valued _
+
+  pub uninit_means : (term inner : ℕ) (ty : Ty)
+      → IsPickedType terms.own ty inner
+      → IsNode terms term Kind.MaybeUninit 0 [ inner ]
+      → Means term (Mir.type_term (Mir.maybe_uninit (ty_of ty)))
+  uninit_means _ inner ty is node = λ depth values environment it. (node_inside node,
+      node_means node depth values 0 (λ never. cc only never) refl
+        ∙ rw (picked_type_value environment ty inner it is)
+            (elim (by_cases (concrete_type declarations.target environment (ty_of ty))) [
+              | inl missing ↦ rw missing
+              | inr (_, there) ↦ rw there
+            ]))
+
+  abbrev Counted : (term : ℕ) → Kind → Ty → (count : ℕ) → Type 0
+  Counted term kind ty count =
+      (first : ℕ) × (second : ℕ) × IsPickedType terms.own ty first
+      × (value_of terms second ≡ some (a_const count))
+      × IsNode terms term kind 0 [ first, second ]
+
+  pub fixed_array_means : (term : ℕ) (ty : Ty) (count : ℕ)
+      → Counted term Kind.Array ty count
+      → Means term (Mir.type_term (Mir.array (ty_of ty) count))
+  fixed_array_means _ ty _ (first, second, is, has, node) = λ depth values environment it.
+      (node_inside node,
+        node_means node depth values 0 (λ never. cc only never) refl
+          ∙ rw (picked_type_value environment ty first it is,
+                value_holds_in (scope_at declarations depth values) (graph_of terms) second has)
+              (elim (by_cases (concrete_type declarations.target environment (ty_of ty))) [
+                | inl missing ↦ rw missing
+                | inr (_, there) ↦ rw there
+              ]))
+
+  pub fixed_simd_means : (term : ℕ) (ty : Ty) (count : ℕ)
+      → Counted term Kind.Simd ty count
+      → Means term (Mir.type_term (Mir.simd (ty_of ty) count))
+  fixed_simd_means _ ty _ (first, second, is, has, node) = λ depth values environment it.
+      (node_inside node,
+        node_means node depth values 0 (λ never. cc only never) refl
+          ∙ rw (picked_type_value environment ty first it is,
+                value_holds_in (scope_at declarations depth values) (graph_of terms) second has)
+              (elim (by_cases (concrete_type declarations.target environment (ty_of ty))) [
+                | inl missing ↦ rw missing
+                | inr (_, there) ↦ rw there
+              ]))
+
+  pub const_means : (term number : ℕ)
+      → number < 2 ^ 64
+      → value_of terms term ≡ some (a_const number)
+      → Means term (Mir.const_term number)
+  const_means term number small has = λ _ _ _ _. (value_inside closed (graph_of terms) term has,
+      closed_holds _ (graph_of terms) term (value_means _ has)
+        ∙ rw (fits_word declarations number table.lists.is_for_x86 small))
+
+  abbrev Known : (term : ℕ) → Kind → (payload : ℕ) → List ℕ → List GenericArg → Type 0
+  Known term kind payload first more =
+      (front : List ℕ) × (back : List ℕ) × Picks terms.own first front
+      × PicksKnown terms.own more back
+      × IsNode terms term kind payload (front ++ back)
+
+  pub function_term_means : (term item id : ℕ) (arguments : List GenericArg)
+      → get_elem? terms.items item ≡ some id
+      → Known term Kind.Function item [] arguments
+      → MeansOwn declarations terms term λ _ environment.
+        called (callee_in declarations environment (Mir.function id (map generic_arg_of arguments)))
+  function_term_means _ item id arguments names (front, back, picks, more, node) =
+      λ depth values environment it. (node_inside node,
+        node_means node depth values id (λ never. cc only never) (or_is terms.items item 0 names)
+          ∙ rw
+              (both_values environment it table.is_graph [] front back _ picks
+                (known_values environment it table.is_graph declarations arguments back more))
+              (elim (by_cases
+                (traverse (known declarations environment) (map generic_arg_of arguments))) [
+                  | inl missing ↦ rw missing
+                  | inr (_, there) ↦ rw there
+                ]))
+
+  pub method_term_means : (term witness trait index : ℕ) (arguments : List GenericArg)
+      → Known term Kind.Method index [ witness ] arguments
+      → MeansOwn declarations terms term λ _ environment. called (
+          callee_in declarations environment
+            (Mir.method (Mir.known witness) trait index (map generic_arg_of arguments)))
+  method_term_means _ witness _ _ arguments (front, back, picks, more, node) =
+      λ depth values environment it. (node_inside node,
+        node_means node depth values 0 (λ never. cc only never) refl
+          ∙ rw
+              (both_values environment it table.is_graph [ witness ] front back _ picks
+                (known_values environment it table.is_graph declarations arguments back more))
+              (elim (by_cases (lookup environment witness)) [
+                | inl missing ↦ rw missing
+                | inr (_, first) ↦
+                    elim (by_cases
+                      (traverse (known declarations environment) (map generic_arg_of arguments))) [
+                        | inl missing ↦ rw (first, missing)
+                        | inr (_, there) ↦ rw (first, there)
+                      ]
+              ]))
+
+  pub method_entry_means :
+      (depth : ℕ) (values : List Concrete) (environment : Environment) (methods : List Method)
+      (pushed : List ℕ)
+      → Mean
+          (scope_at declarations depth values)
+          (graph_of terms)
+          terms.own
+          (map valued environment)
+      → AreMethods terms methods pushed
+      → Mean
+          (scope_at declarations depth values)
+          (graph_of terms)
+          pushed
+          (map (λ entry. called (method_by declarations environment entry)) (map method_of methods))
+  method_entry_means _ _ _ [] [] _ _ = record { are_in = λ _ never. absurd never; each = refl }
+  method_entry_means depth values environment (method ∷ rest) (term ∷ later) it
+        ((item, picked, names, picks, node), others) =
+      let more = method_entry_means depth values environment rest later it others in
+      let means : meant (scope_at declarations depth values) (graph_of terms) term
+          ≡ called (method_by declarations environment (method_of method)) =
+        node_means node depth values method.function (λ never. cc only never)
+          (or_is terms.items item 0 names)
+        ∙ rw (picked_values environment it table.is_graph method.arguments picked picks)
+            (elim (by_cases (traverse (lookup environment) method.arguments)) [
+              | inl missing ↦ rw missing
+              | inr (_, there) ↦ rw there
+            ]) in
+      record {
+        are_in = λ other is_in. elim is_in [
+          | inl same ↦ rw same (node_inside node)
+          | inr further ↦ more.are_in other further
+        ];
+        each = λ i. means i ∷ more.each i;
+      }
+  method_entry_means _ _ _ _ _ _ never = absurd never
+
+-- The invariant of the loops that read an item.
+pub record Reading (old new : Terms) (P : Declarations → Type 0) : Type 0 where
+  pub steps : Steps old new P
+  pub aside : new.aside ≡ old.aside
+  pub output : new.output ≡ old.output
+  pub pending : new.pending ≡ old.pending
+  pub meter : new.meter ≡ old.meter
+  pub more : HasMore old new
+
+mod _ (graph : Graph) (own : List ℕ) where
+  abbrev pub HasParameters : (count : ℕ) → Declarations → Type 0
+  HasParameters count declarations =
+      (depth : ℕ) (arguments : List Concrete)
+      → count ≤ length arguments
+      → Mean (scope_at declarations depth arguments) graph own
+          (map valued (map some (take count arguments)))
+
+  abbrev pub HasTerms : (count : ℕ) (done : List Term) → Declarations → Type 0
+  HasTerms count done declarations =
+      Reads declarations graph (record { parameter_count = count; terms = map term_of done }) own
+
+mod _ {declarations : Declarations} {old new : Terms} (grows : Grows old new)
+    (table : IsTable declarations new) (term : ℕ) (same : new.own ≡ old.own) where
+  pub next_parameter : (count : ℕ) {arguments : List ℕ}
+      → HasParameters (graph_of old) old.own count declarations
+      → IsNode new term Kind.Parameter count arguments
+      → HasParameters (graph_of new) (new.own ++ [ term ]) (count + 1) declarations
+  next_parameter count it node depth values enough =
+      let (value, there) = at_below values count (omega only enough) in
+      let head = head_at new term node.is_there in
+      rw (same, take_next values count there, map_both some (take count values) [ value ],
+          map_both valued (map some (take count values)) [ some value ])
+        (mean_next term (still_mean grows.graph (it depth values (omega only enough)))
+          (is_below (graph_of new) term head)
+          (meant_by_parameter _ (graph_of new) term _ table.is_graph head node.has_kind
+            ∙ rw (node.has_payload, there)))
+
+  pub next_term : (count : ℕ) (done : List Term) (written : Term)
+      → HasTerms (graph_of old) old.own count done declarations
+      → MeansOwn declarations new term (λ depth environment. valued (
+          concrete_term declarations.target
+            (part_of declarations depth)
+            environment
+            (term_of written)))
+      → HasTerms (graph_of new) (new.own ++ [ term ]) count (done ++ [ written ]) declarations
+  next_term count done written it means depth values long =
+      let environment =
+        add_terms declarations.target (part_of declarations depth) (map term_of done)
+          (map some values) in
+      let earlier : Mean (scope_at declarations depth values) (graph_of new) new.own
+          (map valued environment) =
+        rw same (still_mean grows.graph (it depth values long)) in
+      let (inside, is) = means depth values environment earlier in
+      rw (map_both term_of done [ written ],
+          terms_next declarations depth (map term_of done) (term_of written) (map some values),
+          map_both valued environment [ _ ])
+        (mean_next term earlier inside is)

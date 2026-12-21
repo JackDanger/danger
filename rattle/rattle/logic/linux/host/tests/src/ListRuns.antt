@@ -1,0 +1,122 @@
+-- Programs that call `writev` and `readv`, and what the rule's premises keep them from.
+
+from Prim.Native.Nat use suc, ℕ
+from Prim.Native.String use String
+from RattleDenotation.Platform use Event, SystemRequest, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use all_code, link
+from RattleGuarantees.Guarantee use main_call
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    Body, Function, Intrinsic, Local, Operand, Ty, assign, constant, copy, deref, element_of,
+    intrinsic, isize, raw_pointer, return, skip, store, u32, u8, usize, with_storage, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use linux_calls
+from RattleMachine.Machine use Outcome, faulted, returned
+from RattleMachineTests.Build use fn, usual_limits
+from RattleMachineTests.Run use ending_from, first_memory
+from RattleMachineTests.Script use no_scripts
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev six_words : Ty
+six_words = Ty.array raw_pointer 6
+
+abbrev storing : (list : Local) (index : ℕ) (words : List Operand) (rest : Body) → Body
+storing _ _ [] rest = rest
+storing list index (first ∷ later) rest =
+    store (element_of (deref (copy list) six_words) (constant usize index)) first
+    ⨾ storing list (suc index) later rest
+
+abbrev pub word : ℕ → Operand
+word = constant raw_pointer
+
+abbrev Words : Type 0
+Words = (list a b : Operand) → List Operand
+
+-- fn main() -> u8 { let (mut a, mut b) = (97, 98); let list = WORDS; NAME(1, &list, COUNT, ..OPTIONS); 0 }
+abbrev main : (name : String) (count : ℕ) (options : List Operand) → Words → Function
+main name count options words =
+    fn [] (Ty.int u8) [ raw_pointer, raw_pointer, raw_pointer, isize ] λ list a b answer.
+      with_storage a (Ty.int u8) (
+        with_storage b (Ty.int u8) (
+          with_storage list six_words (
+            store (deref (copy a) (Ty.int u8)) (constant (Ty.int u8) 97)
+            ⨾ store (deref (copy b) (Ty.int u8)) (constant (Ty.int u8) 98)
+            ⨾ storing list 0 (words (copy list) (copy a) (copy b)) (
+                assign answer (
+                  intrinsic (Intrinsic.system_call name)
+                    (constant (Ty.int u32) 1 ∷ copy list ∷ constant usize count ∷ options))
+                ⨾ skip))
+          ⨾ skip)
+        ⨾ skip)
+      ⨾ return (constant (Ty.int u8) 0)
+      ⨾ skip
+
+abbrev ending :
+    (name : String) (count : ℕ) (options : List Operand) → Words → Option (Outcome × List Event)
+ending name count options words =
+    let program : Program =
+      link x86_64 usual_limits linux_calls
+        [ record (all_code []) { functions = [ (0, main name count options words) ] } ] in
+    ending_from program (no_scripts program) (main_call 0) []
+      (first_memory program (no_scripts program))
+
+abbrev pub first_request : Outcome → List Event → Option SystemRequest
+first_request (returned _) (requested _ it ∷ _) = some it
+first_request _ _ = none
+
+-- Its first request, if it returns.
+abbrev request_of :
+    (name : String) (count : ℕ) (options : List Operand) → Words → Option SystemRequest
+request_of name count options words =
+    bind (ending name count options words) λ it. first_request it.0 it.1
+
+abbrev three : Words
+three _ a b = [ a, word 1, word 0, word 0, b, word 1 ]
+
+writes_three :
+    request_of "writev" 3 [] three
+    ≡ some
+        (record { name = "writev"; arguments = [ 1, 3, 1, 0, 1 ]; sent = [ [ 97 ], [], [ 98 ] ] })
+unfolding call_table
+writes_three = refl
+
+reads_into_two :
+    request_of "readv" 2 [] (λ _ a b. [ a, word 1, b, word 1 ])
+    ≡ some (record { name = "readv"; arguments = [ 1, 2, 1, 1 ]; sent = [] })
+unfolding call_table
+reads_into_two = refl
+
+writes_at_an_offset :
+    request_of "pwritev" 3 [ constant usize 7 ] three
+    ≡ some (record {
+      name = "pwritev";
+      arguments = [ 1, 3, 7, 1, 0, 1 ];
+      sent = [ [ 97 ], [], [ 98 ] ];
+    })
+unfolding call_table
+writes_at_an_offset = refl
+
+abbrev with_upper_word : ℕ → List Operand
+with_upper_word upper = [ constant usize 7, constant usize upper, constant (Ty.int u32) 8 ]
+
+reads_with_flags :
+    request_of "preadv2" 3 (with_upper_word 0) three
+    ≡ some (record { name = "preadv2"; arguments = [ 1, 3, 7, 0, 8, 1, 0, 1 ]; sent = [] })
+unfolding call_table
+reads_with_flags = refl
+
+an_upper_word_faults : ending "preadv2" 3 (with_upper_word 1) three ≡ some (faulted, [])
+unfolding call_table
+an_upper_word_faults = refl
+
+an_unowned_item_faults : ending "writev" 4 [] three ≡ some (faulted, [])
+unfolding call_table
+an_unowned_item_faults = refl
+
+filling_the_list_faults : ending "readv" 1 [] (λ list _ _. [ list, word 1 ]) ≡ some (faulted, [])
+unfolding call_table
+filling_the_list_faults = refl

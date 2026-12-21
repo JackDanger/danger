@@ -1,0 +1,204 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An array of one value: each copy is written as the first is, further on.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use stored
+from Rattle.layout.specs.Shape use multiples
+from Rattle.x64_backend.specs.Rows use AreWritten, repeated
+from Rattle.x64_backend.specs.Statics use IsRow, as_written
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, Shapes
+from Rattle.x64_refinement.specs.Internal.Statics use
+    Holder, Reference, WritesConstant, WritesEach, WritesFields, WritesTable, Written,
+    nothing_written, write_number, write_reference
+from RattleLanguage.Syntax use
+    Constant, Constants, Ty, aggregate_constant, function_constant, next_constant, no_constants,
+    repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLemmas.Proofs.Lists.Appending use get_or-append_from
+from native.Bool use ltb
+from native.List use get_elem?, get_or, get_or-append, length, length-append
+from native.Nat use mul-le-mul_right, suc-mul, zero-mul
+from std.Bool use cond
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub length-repeated : (count : ℕ) (bytes : List ℕ) → length (repeated count bytes) ≡ count * length bytes
+unfolding repeated
+length-repeated zero bytes = sym (zero-mul (length bytes))
+length-repeated (suc count) bytes =
+    omega only (length-append (repeated count bytes) bytes, length-repeated count bytes,
+      suc-mul count (length bytes))
+
+pub one_more_fits : (done count : ℕ) (bytes : List ℕ)
+    → done < count
+    → length (repeated done bytes) + length bytes ≤ count * length bytes
+one_more_fits done count bytes fewer =
+    omega only (length-repeated done bytes, suc-mul done (length bytes),
+      mul-le-mul_right {m = suc done} {n = count} (length bytes) (omega only fewer))
+
+mod _ (front : List ℕ) where
+  abbrev after_front : (ℕ → ℕ) → ℕ → ℕ
+  after_front bytes i = cond (ltb i (length front)) (get_or front i 0) (bytes (i - length front))
+
+  abbrev moved : Reference → Reference
+  moved it = record it { offset = length front + it.offset }
+
+  -- What is written, when it follows these bytes.
+  abbrev behind : Written → Written
+  behind it = record { bytes = after_front it.bytes; references = map moved it.references }
+
+  stored_behind : (size p q n : ℕ) (bytes : ℕ → ℕ) (i : ℕ)
+      → q ≡ length front + p
+      → stored size q n (after_front bytes) i ≡ after_front (stored size p n bytes) i
+  unfolding stored
+  stored_behind zero _ _ _ _ _ _ = refl
+  stored_behind (suc size) p q n bytes i at =
+      grind_qf only (at, stored_behind size (p + 1) (q + 1) (n / 256) bytes i (omega only at))
+
+  number_behind : (size p q : ℕ) (number : Option ℕ) (before : Written)
+      → q ≡ length front + p
+      → write_number q size number (behind before) ≡ behind (write_number p size number before)
+  number_behind _ _ _ none _ _ = refl
+  number_behind size p q (some n) before at =
+      ap (λ (it : ℕ → ℕ). record (behind before) { bytes = it })
+        (fun_ext λ i. stored_behind size p q n before.bytes i at)
+
+  reference_behind : (p q : ℕ) (target : _) (addend : ℕ) (before after : Written)
+      → q ≡ length front + p
+      → write_reference p target addend before ≡ after
+      → write_reference q target addend (behind before) ≡ behind after
+  reference_behind _ _ target addend before _ at wrote =
+      ap (λ offset. write_reference offset target addend (behind before)) at ∙ ap behind wrote
+
+  each_behind : (Each : (offset : ℕ) (before after : Written) → Type 0)
+      → ((p q : ℕ) (before after : Written)
+          → q ≡ length front + p
+          → Each p before after
+          → Each q (behind before) (behind after))
+      → (count : ℕ) (offsets : ℕ → Option ℕ) (p q : ℕ) (before after : Written)
+      → q ≡ length front + p
+      → WritesEach Each count offsets p before after
+      → WritesEach Each count offsets q (behind before) (behind after)
+  each_behind _ _ zero _ _ _ _ _ _ same = ap behind same
+  each_behind Each one (suc count) offsets p q before after at
+        (inner, middle, has_inner, first, rest) =
+      (inner, behind middle, has_inner, one (p + inner) (q + inner) before middle (omega only at) first,
+        each_behind Each one count (λ index. offsets (suc index)) p q middle after at rest)
+
+  mod _ (shapes : Shapes) (holder : Holder) where
+    table_behind : (request : _) (p q : ℕ) (before after : Written)
+        → q ≡ length front + p
+        → WritesTable holder request p before after
+        → WritesTable holder request q (behind before) (behind after)
+    table_behind _ p q before after at (addend, slot, wrote) =
+        (addend, slot, reference_behind p q _ addend before after at wrote)
+
+    mutual
+      writes_behind : (it : Constant) (p q : ℕ) (before after : Written)
+          → q ≡ length front + p
+          → WritesConstant shapes holder it p before after
+          → WritesConstant shapes holder it q (behind before) (behind after)
+      writes_behind (scalar_constant _ _) _ _ _ _ _ (inl (is_zero, same)) =
+          inl (is_zero, ap behind same)
+      writes_behind (scalar_constant _ bits) p q before _ at (inr (shape, has_shape, wrote)) =
+          inr (shape, has_shape, number_behind _ p q (some bits) before at ∙ ap behind wrote)
+      writes_behind (aggregate_constant _ _ fields) p q before _ at
+            (shape, untagged, has_shape, inside, tag) =
+          (shape, behind untagged, has_shape, fields_behind fields _ p q before untagged at inside,
+            number_behind _ (p + (shapes.tag shape).start) _ _ untagged (omega only at)
+              ∙ ap behind tag)
+      writes_behind (repeat_constant _ _ _) _ _ _ _ _ (inl (is_zero, same)) =
+          inl (is_zero, ap behind same)
+      writes_behind (repeat_constant _ count element) p q before _ at
+            (inr (shape, untagged, has_shape, inside, tag)) =
+          inr (shape, behind untagged, has_shape,
+            each_behind (WritesConstant shapes holder element) (writes_behind element) count _ p q
+              before untagged at inside,
+            number_behind _ (p + (shapes.tag shape).start) _ _ untagged (omega only at)
+              ∙ ap behind tag)
+      writes_behind (static_constant _ addend) p q before after at wrote =
+          reference_behind p q _ addend before after at wrote
+      writes_behind (function_constant _ []) p q before after at wrote =
+          reference_behind p q _ 8 before after at wrote
+      writes_behind (function_constant _ (_ ∷ _)) p q before after at wrote =
+          table_behind _ p q before after at wrote
+      writes_behind (table_constant _) p q before after at wrote =
+          table_behind _ p q before after at wrote
+
+      fields_behind : (fields : Constants) (offsets : ℕ → Option ℕ) (p q : ℕ) (before after : Written)
+          → q ≡ length front + p
+          → WritesFields shapes holder fields offsets p before after
+          → WritesFields shapes holder fields offsets q (behind before) (behind after)
+      fields_behind no_constants _ _ _ _ _ _ same = ap behind same
+      fields_behind (next_constant first rest) offsets p q before after at
+            (inner, middle, has_inner, one, others) =
+          (inner, behind middle, has_inner,
+            writes_behind first (p + inner) (q + inner) before middle (omega only at) one,
+            fields_behind rest (λ index. offsets (suc index)) p q middle after at others)
+
+  appended_at : (more : List ℕ) (i : ℕ)
+      → after_front (λ j. get_or more j 0) i ≡ get_or (front ++ more) i 0
+  appended_at more i =
+      let cases : (i < length front) ⊎ (length front ≤ i) = omega only in
+      elim cases [
+        | inl inside ↦ grind_qf only (inside, get_or-append front more 0 i inside)
+        | inr past ↦ grind_qf only (past, get_or-append_from front more _ i 0 refl past)
+      ]
+
+  appended : (more : List ℕ) → behind (as_written more []) ≡ as_written (front ++ more) []
+  appended more =
+      ap (λ (it : ℕ → ℕ). record nothing_written { bytes = it }) (fun_ext (appended_at more))
+
+mod _ {shapes : Shapes} {holder : Holder} {element : Constant} {bytes : List ℕ}
+    (one : AreWritten shapes holder element bytes []) where
+  writes_copy : (done offset : ℕ)
+      → offset ≡ done * length bytes
+      → WritesConstant shapes holder element offset
+          (as_written (repeated done bytes) [])
+          (as_written (repeated (suc done) bytes) [])
+  unfolding repeated
+  writes_copy done offset at =
+      let front = repeated done bytes in
+      let before = appended front [] ∙ ap (λ it. as_written it []) (append-nil front) in
+      subst (λ it. WritesConstant shapes holder element offset (as_written front []) it)
+        (appended front bytes) (
+        subst
+          (λ it. WritesConstant shapes holder element offset it (behind front (as_written bytes [])))
+          before
+          (writes_behind front shapes holder element 0 offset nothing_written (as_written bytes [])
+            (omega only (at, length-repeated done bytes)) one.writes))
+
+  writes_copies : (count done total start : ℕ) (offsets : ℕ → Option ℕ)
+      → (done + count ≡ total) × (start ≡ done * length bytes)
+      → ((index : ℕ) → offsets index ≡ get_elem? (multiples (length bytes) start count) index)
+      → WritesEach (WritesConstant shapes holder element) count offsets 0
+          (as_written (repeated done bytes) [])
+          (as_written (repeated total bytes) [])
+  writes_copies zero done total _ _ so_far _ =
+      ap (λ n. as_written (repeated n bytes) []) {x = done} {y = total} (omega only so_far.0)
+  writes_copies (suc count) done total start offsets so_far are_these = (start,
+      as_written (repeated (suc done) bytes) [], are_these 0,
+      writes_copy done (0 + start) (omega only so_far.1),
+      writes_copies count (suc done) total (start + length bytes) (λ index. offsets (suc index))
+        (omega only (so_far, suc-mul done (length bytes))) λ index. are_these (suc index))
+
+  pub row_is_written : {ty : Ty} {shape : ShapeId} {stride count : ℕ}
+      → shapes.shape ty ≡ some shape
+      → IsRow shapes shape stride count
+      → length bytes ≡ stride
+      → AreWritten shapes holder (repeat_constant ty count element) (repeated count bytes) []
+  unfolding repeated
+  row_is_written {shape = shape} {count = count} has_shape row is_stride = record {
+    writes =
+        let after = as_written (repeated count bytes) [] in
+        let tag = shapes.tag shape in
+        inr (shape, after, has_shape,
+          writes_copies count 0 count 0 (shapes.offset shape 0)
+            (omega only (zero-mul (length bytes)))
+            λ index. row.offsets index
+              ∙ ap (λ n. get_elem? (multiples n 0 count) index) (sym is_stride),
+          ap (λ number. write_number (0 + tag.start) tag.size number after) row.has_no_tag);
+  }

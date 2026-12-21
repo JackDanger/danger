@@ -1,0 +1,214 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From what a worker promises to what a job has made.
+
+from Prim.Native.Nat use ℕ
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as WrittenFunction
+from Rattle.mir_optimizer.specs.Lemmas.Lists use found_at
+from Rattle.mir_optimizer.specs.Lemmas.TermTables.Terms use one_callee
+from Rattle.mir_optimizer.specs.Steps.Resolving use Resolves
+from Rattle.mir_optimizer.specs.Terms use IsInstance, IsSameTerm, Known, Learns
+from Rattle.mir_optimizer.specs.Types.AdviceEarlier use Earlier
+from Rattle.mir_optimizer.specs.Types.WavesJobs use Jobs
+from Rattle.mir_optimizer.specs.Waves.Jobs use
+    AreFinished, Improves, IsJob, IsNamed, NameInstances, NamesInstance, RunsAsSource, StandsFor,
+    Works, World, callee_for, offered
+from Rattle.mir_optimizer.specs.Waves.Working use AreOffered, Derives, Optimizes, nothing
+from Rattle.mir_optimizer.types use finished-Finished as Finished, waves-jobs-Job as Job
+from Rattle.resume.specs.Running use RunsAs
+from Rattle.rewrite.specs.Internal.Rewrite use Item
+from Rattle.std_lemmas.specs.Maps use get
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use Function, FunctionId
+from RattleLanguage.Types use Environment
+from RattleLanguage.Value use Callee
+from RattleLemmas.Results use IfOk
+from RattleMirOptimizer.Copying use CopiesAt, Host, Starts
+from RattleMirOptimizer.Inlined use Functions, origin, plain_callee, with_functions
+from RattleMirOptimizer.Optimized use Derived, after_copying, from_alike, from_constant, or_else
+from RattleOwnership.References use RefValue as Borrowed
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use cond, true
+from std.List use List, []
+use std.Option as maybe
+from std.Option use Option, none, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub if_ok : {A E : Type 0} {Holds Wanted : A → Type 0} (found : Result A E)
+    → IfOk found Holds
+    → ((it : A) → Holds it → Wanted it)
+    → IfOk found Wanted
+if_ok (Err _) _ _ = tt
+if_ok (Ok it) holds implies = implies it holds
+
+by_id :
+    (own id : ℕ) (f g : Function) → cond (eqb own id) (some f) none ≡ some g → (own ≡ id) × (f ≡ g)
+by_id _ _ _ _ found = grind_qf only found
+
+mod _ (jobs : Jobs) (finished : List (Option (Borrowed Finished))) where
+  abbrev function_in :
+      FunctionId → Option (Option Job) → Option (Option (Borrowed Finished)) → maybe.Option Function
+  function_in id (Some (Some job)) (Some (Some it)) =
+      cond (eqb job.id id) (some (function_of it.now.function)) none
+  function_in _ _ _ = none
+
+  abbrev function_at : FunctionId → (node : Option ℕ) → maybe.Option Function
+  function_at _ None = none
+  function_at id (Some node) = function_in id (get_elem? jobs.jobs node) (get_elem? finished node)
+
+  pub are_offered : (w : World)
+      → AreFinished w jobs finished
+      → AreOffered (offered jobs finished) w.source w.instances
+  are_offered w derived = record {
+    functions = λ id. function_at id (get eqb jobs.nodes.now id);
+    has_offers = λ id _ (_, job, _, named, is_finished, same).
+        let own : eqb job.id id ≡ true = grind_qf only named.has_id in
+        rw (named.is_found, named.is_job, is_finished, own, same) refl;
+    are_derived = λ id f. by_node id f (get eqb jobs.nodes.now id);
+  }
+    where
+      by_job :
+          (id node : ℕ) (f : Function) (job : Option (Option Job))
+          (it : Option (Option (Borrowed Finished)))
+          → get_elem? jobs.jobs node ≡ job
+          → get_elem? finished node ≡ it
+          → function_in id job it ≡ some f
+          → Derived w.source w.instances (callee_for w id) f
+      by_job id node f (Some (Some job)) (Some (Some it)) is_job is_finished found =
+          let same : (job.id ≡ id) × (function_of it.now.function ≡ f) =
+            by_id job.id id _ f found in
+          rw (← same.0, ← same.1) (derived node job it is_job is_finished)
+      by_job _ _ _ _ _ _ _ never = absurd (cc only never)
+
+      by_node : (id : ℕ) (f : Function) (node : Option ℕ)
+          → function_at id node ≡ some f
+          → Derived w.source w.instances (callee_for w id) f
+      by_node _ _ None never = absurd (cc only never)
+      by_node id f (Some node) found = by_job id node f _ _ refl refl found
+
+abbrev host_in : World → Functions → Environment → Host
+host_in w functions values = record {
+  program = with_functions w.source functions;
+  instances = w.instances;
+  terms = values;
+  types = [];
+}
+
+-- A function that runs as the source's may be copied in its place.
+copied_from : (w : World) (callee : Callee) (written new : Function) {old : Function}
+    → w.source.functions callee.id ≡ some written
+    → RunsAs old written
+    → CopiesAt w.source w.instances old callee.generic_args new []
+    → Derived w.source w.instances callee new
+copied_from w callee written new {old} is_source runs copies =
+    let same : old ≡ record written { body = old.body } =
+      λ i. record (runs.header i) { body = old.body } in
+    from_alike callee written new old.body is_source
+      (λ context locals. (runs.bodies locals).at context _)
+      (subst (λ f. CopiesAt w.source w.instances f callee.generic_args new []) same copies)
+
+pub improves :
+    (earlier : Earlier) (before after : Known) (old new : WrittenFunction) (term : ℕ)
+    (calls : List (ℕ × ℕ))
+    → Optimizes
+        (offered earlier.jobs.now earlier.finished.now)
+        before after
+        (function_of old)
+        term
+        (function_of new)
+        calls
+    → NameInstances earlier.jobs.now after calls (length calls)
+    → Works earlier before after λ w c. Improves w c term old new
+improves earlier _ _ _ _ _ calls optimizes named w values has fits =
+    let offers = are_offered earlier.jobs.now earlier.finished.now w has.are_finished in
+    let within = λ (functions : Functions).
+      optimizes (host_in w functions values) fits has.is_closed λ index call found callee.
+        named index call (index_in_bounds calls index _ (found_at calls index found)) found w _
+          callee has.has_jobs fits in
+    ((within w.source.functions).0,
+      record {
+        from_source = λ id written is_term is_source runs.
+            let (first, copies, derives) = (within w.source.functions).1 _ is_term in
+            derives.derives w.source w.instances _ offers
+              (copied_from w (callee_for w id) written first is_source runs copies);
+        from_constant = λ id reader terms body is_term is_source has_terms resolved is_old.
+            let arguments = (callee_for w id).generic_args in
+            let (first, copies, derives) = (within λ _. none).1 _ is_term in
+            let copied = rw is_old at copies in
+            let same = some-injective _ terms (sym copied.old_starts.has_terms ∙ has_terms) in
+            let starts : Starts w.source.declarations reader arguments terms = record {
+              has_terms = has_terms;
+              has_layouts = rw (← same) copied.old_starts.has_layouts;
+            } in
+            derives.derives w.source w.instances _ offers (
+              from_constant (callee_for w id) reader first terms body is_source starts resolved
+                copied);
+        again = λ id is_term stands.
+            let (_, copies, derives) =
+              (within λ other. or_else (offers.functions other) none).1 (plain_callee id) is_term in
+            derives.derives w.source w.instances _ offers (
+              after_copying offers.functions (λ _. none) stands offers.are_derived
+                (λ _ _ never. absurd (cc only never)) copies);
+      })
+
+pub names_instance :
+    (jobs : Jobs) (terms : Known) (id : FunctionId) (term : ℕ) {node : ℕ} {job : Job}
+    → IsNamed jobs id node job
+    → job.is_instance ≡ true
+    → IsSameTerm terms term jobs.terms.now job.instance
+    → NamesInstance jobs terms (id, term)
+names_instance _ _ _ term {node} {job} named is_instance same w c callee has fits is_term =
+    let own = has.each node job named.is_job in
+    rw (← named.has_id) (
+      is_origin (w.instances job.id) (own.is_instance ∙ is_instance)
+      ∙ ap some (
+          one_callee c term (callee_for w job.id) callee
+            (same c _ fits has.has_terms ∙ own.has_term) is_term))
+  where
+    is_origin : (it : maybe.Option Callee) → is_some it ≡ true → it ≡ some (origin it job.id)
+    is_origin (some _) _ = refl
+    is_origin none never = absurd (cc only never)
+
+pub first_stands :
+    (earlier : Earlier) (before after : Known) (node term : ℕ) (job : Job)
+    (start new : WrittenFunction)
+    → IsJob earlier.jobs.now node job
+    → Works earlier before after (λ w c. Improves w c term start new)
+    → RunsAsSource earlier.jobs.now job start
+    → Works earlier before after
+        λ w c. IsInstance c term (callee_for w job.id) → StandsFor w job.id new
+first_stands _ _ _ node _ job _ _ is_job improves (source, found, runs) w values has fits =
+    let (fits, improved) = improves w values has fits in
+    (fits,
+      λ is_term.
+        improved.from_source job.id _ is_term
+          ((has.has_jobs.each node job is_job).has_source source found) runs)
+
+pub resolved_stands :
+    (earlier : Earlier) (before between after : Known) (node term : ℕ) (job : Job) (source : Item)
+    (resolved new : WrittenFunction)
+    → IsJob earlier.jobs.now node job
+    → get_elem? earlier.jobs.now.sources job.source ≡ Some source
+    → Learns before between (λ c. (callee : Callee)
+        → IsInstance c term callee
+        → Resolves earlier.jobs.now.statics c
+            (function_of source.item)
+            callee.generic_args
+            (function_of resolved))
+    → Works earlier between after (λ w c. Improves w c term resolved new)
+    → Works earlier before after
+        λ w c. IsInstance c term (callee_for w job.id) → StandsFor w job.id new
+resolved_stands _ _ _ _ node _ job source _ _ is_job found resolves improves w values has fits =
+    let (fits, improved) = improves w values has fits in
+    let (fits, resolved) = resolves _ fits in
+    (fits,
+      λ is_term.
+        let it = resolved _ is_term in
+        improved.from_constant job.id _ _ it.body is_term
+          ((has.has_jobs.each node job is_job).has_source source found) it.has_terms.0
+          (it.among w.source.statics has.has_jobs.has_statics) it.is_new)

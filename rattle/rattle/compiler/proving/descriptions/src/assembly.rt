@@ -1,0 +1,468 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! States what the code of each `asm fn` has to do, in the words of `logic/assembly`.
+//!
+//! ```text
+//! asm fn f(x: u8, out: &mut [u64]) -> bool requires { P } ensures { Q } for "x86-64-v3" { B }
+//!
+//! f-body = B
+//! f = (this-call : ThisCall) (x : ℕ) (out : MutValue (List ℕ)) → AreValid arguments → P
+//!   → Implements f-body arguments (some boolean) λ result left. Q, where out.new is left.0
+//! f-claims = f-body.Claims
+//! ```
+//!
+//! For each struct that is borrowed, the prover defines a `kind` and a `view` first. The stub's proof checks
+//! the kind against its layout, and that the clauses, at those views, are the contract's.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+use crate::clauses::Clauses;
+use crate::terms::{call, generated, lambdas, list, name_of, record, signature_of};
+use crate::{Error, Written};
+use antt::{Location, Module, Signature, Term};
+use base::{ItemId, ItemPath};
+use types::{
+    Access, DataRef, FloatTy, FunctionRef, Head, HeadRef, IntTy, LangItem, Scalar, TypeRef,
+};
+
+#[derive(Drop)]
+pub struct AsmFunction {
+    pub id: ItemId,
+    /// Of its goal.
+    pub name: String,
+    pub location: Location,
+    pub has_requires: bool,
+    pub has_ensures: bool,
+    /// Whether the processor that it names has AVX-512.
+    pub has_avx512: bool,
+}
+
+pub fn assembly_library(krate: &str) -> ItemPath {
+    let own = ItemPath::root("Rattle").child(krate).child("crate");
+    own.child("assembly")
+}
+
+/// Like `app-Ray-kind`.
+pub fn struct_part(ty: DataRef<'_>, part: &str) -> String {
+    format!("{}-{}-{part}", ty.item().krate(), name_of(ty.item().get()))
+}
+
+/// `name` is the function's in antt.
+pub fn state_assembly<'a>(
+    written: Written<'a>,
+    function: FunctionRef<'a>,
+    name: String,
+    goals: &mut Module,
+) -> Result<AsmFunction, Error>
+    panics_only_if { AnttMayPanic }
+{
+    let clauses = Clauses::new(written, function)?;
+    clauses.allow_only(&["requires", "ensures", "for"])?;
+    if !written.is_total() || !written.item.generics().parameters().is_empty() {
+        return Err(Error::NoPlace);
+    }
+    let (_, body) = clauses.texts("for").pop().ok_or(Error::NoPlace)?;
+
+    let at = Some(written.location());
+    let stated = Stated {
+        clauses: &clauses,
+        library: assembly_library(written.item.krate()),
+        name: name.clone(),
+    };
+    goals.define(&format!("{name}-body"), word("Body"), body, at);
+    stated.define_goal(goals)?;
+
+    let claims = Term::project(stated.cite("body"), "Claims");
+    goals.define(&format!("{name}-claims"), Term::Universe(0), claims, at);
+    stated.define_routine(goals)?;
+    stated.define_views(goals)?;
+
+    Ok(AsmFunction {
+        id: written.item.id(),
+        name,
+        location: written.location(),
+        has_requires: clauses.has(&["requires"]),
+        has_ensures: clauses.has(&["ensures"]),
+        has_avx512: clauses.processor() == "\"x86-64-v4+vbmi2+vnni+vpopcntdq\"",
+    })
+}
+
+#[derive(Drop)]
+struct Stated<'c, 'a> {
+    clauses: &'c Clauses<'a>,
+    library: ItemPath,
+    name: String,
+}
+
+impl<'c, 'a> Stated<'c, 'a> {
+    fn cite(&self, part: &str) -> Term {
+        Term::global(&self.library, &format!("{}-{part}", self.name))
+    }
+
+    /// These take the function's levels. Its machine code doesn't.
+    fn define_goal(&self, goals: &mut Module) -> Result<(), Error> {
+        let written = self.clauses.written;
+        goals.set_signature(signature_of(written.item));
+        self.define_clause("requires", goals)?;
+        self.define_clause("ensures", goals)?;
+
+        let at = Some(written.location());
+        goals.define(&self.name, Term::UniverseOfBody, self.goal()?, at);
+        goals.set_signature(Signature::plain());
+        Ok(())
+    }
+
+    fn define_clause(&self, kind: &str, goals: &mut Module) -> Result<(), Error> {
+        let clauses = self.clauses;
+        let (mut sort, mut claim) = (Term::UniverseOfBody, clauses.all_of(kind));
+        if kind == "ensures" {
+            let result = word("Result").apply(result_kind(clauses.result_type)?);
+            sort = Term::pi("result", result, sort);
+            claim = Term::lambda("result", claim);
+        }
+
+        goals.define(
+            &format!("{}-{kind}", self.name),
+            self.for_all_calls(sort, true)?,
+            Term::lambda("this-call", lambdas(&clauses.parameters, claim)),
+            Some(clauses.written.location()),
+        );
+        Ok(())
+    }
+
+    /// What the function's stub and a program's theorem know of it.
+    fn define_routine(&self, goals: &mut Module) -> Result<(), Error> {
+        let (name, at) = (self.name.as_str(), Some(self.clauses.written.location()));
+        let mut shapes = Vec::new();
+        for ty in &self.clauses.parameter_types {
+            shapes.push(Parameter::new(*ty).shape(&self.library)?);
+        }
+
+        let ty = of_std("List", "List").apply(of_shapes("Shape"));
+        goals.define(&format!("{name}-shapes"), ty, list(shapes), at);
+
+        let ty = of_std("Option", "Option").apply(word("Kind"));
+        let result = result_kind(self.clauses.result_type)?;
+        goals.define(&format!("{name}-result"), ty, result, at);
+
+        let ty = cite("RattleRoutines", "Tree", "Routine");
+        let routine = call(
+            of_shapes("routine_of"),
+            vec![self.cite("shapes"), self.cite("body")],
+        );
+        goals.define(&format!("{name}-routine"), ty, routine, at);
+        Ok(())
+    }
+
+    fn define_views(&self, goals: &mut Module) -> Result<(), Error> {
+        let mut views = record(Vec::new());
+        for ty in self.clauses.parameter_types.iter().rev() {
+            views = Term::pair(Parameter::new(*ty).whole()?.view(&self.library), views);
+        }
+
+        let ty = of_views("Views").apply(self.cite("shapes"));
+        let at = Some(self.clauses.written.location());
+        goals.define(&format!("{}-views", self.name), ty, views, at);
+        Ok(())
+    }
+
+    /// Binds `this-call` and then the parameters.
+    fn for_all_calls(&self, mut claim: Term, is_clause: bool) -> Result<Term, Error> {
+        let clauses = self.clauses;
+        for (name, ty) in clauses
+            .parameters
+            .iter()
+            .rev()
+            .zip(clauses.parameter_types.iter().rev())
+        {
+            let value = Parameter::new(*ty).value_type(&self.library, is_clause)?;
+            claim = Term::pi(name, value, claim);
+        }
+        Ok(Term::pi("this-call", logic("ThisCall"), claim))
+    }
+
+    fn goal(&self) -> Result<Term, Error> {
+        let (mut before, mut after) = (vec![Term::Local(0)], vec![Term::Local(0)]);
+        let mut changed: usize = 0;
+        for ty in &self.clauses.parameter_types {
+            let (parameter, variable) = (Parameter::new(*ty), before.len());
+            before.push(parameter.shown(&self.library, Term::Local(variable))?);
+
+            let mut last = Term::Local(variable);
+            if let Some(Access::Unique) = parameter.access {
+                let old = Term::project(last, "old");
+                last = record(vec![("old", old), ("new", left_at(changed))]);
+                changed = changed.saturating_add(1);
+            }
+            after.push(parameter.shown(&self.library, last)?);
+        }
+        after.push(Term::Innermost(1));
+
+        let implements = call(
+            word("Implements"),
+            vec![
+                self.cite("body"),
+                self.arguments()?,
+                result_kind(self.clauses.result_type)?,
+                lambdas(&["result", "left"], call(self.cite("ensures"), after)),
+            ],
+        );
+        let if_required = Term::pi("_", call(self.cite("requires"), before), implements);
+        let are_valid = word("AreValid").apply(self.arguments()?);
+        self.for_all_calls(Term::pi("_", are_valid, if_required), false)
+    }
+
+    fn arguments(&self) -> Result<Term, Error> {
+        let mut all = Vec::new();
+        for ty in &self.clauses.parameter_types {
+            let variable = Term::Local(all.len().saturating_add(1));
+            all.push(Parameter::new(*ty).argument(&self.library, variable)?);
+        }
+        Ok(list(all))
+    }
+}
+
+/// The last value of a `&mut`, where the innermost variable has them all.
+fn left_at(index: usize) -> Term {
+    let mut rest = Term::Innermost(0);
+    for _ in 0..index {
+        rest = Term::project(rest, "1");
+    }
+    Term::project(rest, "0")
+}
+
+#[derive(Clone, Copy)]
+struct Parameter<'a> {
+    /// `None` if it is passed by value.
+    access: Option<Access>,
+    is_slice: bool,
+    /// The value's type, or that of what it refers to, or of a slice's elements.
+    inner: TypeRef<'a>,
+}
+
+impl<'a> Parameter<'a> {
+    fn new(ty: TypeRef<'a>) -> Self {
+        let (access, is_slice) = match &ty.head_ref() {
+            HeadRef::Plain(Head::Reference(access)) => (Some(*access), false),
+            HeadRef::Named(data) => match data.item().lang() {
+                Some(LangItem::RefSlice) => (Some(Access::Shared), true),
+                Some(LangItem::MutSlice) => (Some(Access::Unique), true),
+                _ => (None, false),
+            },
+            _ => (None, false),
+        };
+
+        let inner = match ty.children().next() {
+            Some(child) if access.is_some() => child,
+            _ => ty,
+        };
+        Parameter {
+            access,
+            is_slice,
+            inner,
+        }
+    }
+
+    fn kind(self, library: &ItemPath) -> Result<Term, Error> {
+        AsmType::new(self.inner)?.kind(library)
+    }
+
+    /// A slice counts as an array.
+    fn whole(self) -> Result<AsmType<'a>, Error> {
+        let mut whole = AsmType::new(self.inner)?;
+        if self.is_slice {
+            whole.lengths.push(0);
+        }
+        Ok(whole)
+    }
+
+    fn shape(self, library: &ItemPath) -> Result<Term, Error> {
+        let form = of_shapes(&format!("{}_shape", self.form()?));
+        Ok(form.apply(self.kind(library)?))
+    }
+
+    /// What a clause sees of these numbers.
+    fn shown(self, library: &ItemPath, value: Term) -> Result<Term, Error> {
+        let whole = self.whole()?;
+        if whole.as_struct().is_none() {
+            return Ok(value);
+        }
+        let parts = vec![self.shape(library)?, whole.view(library), value];
+        Ok(call(of_views("shown"), parts))
+    }
+
+    fn value_type(self, library: &ItemPath, is_clause: bool) -> Result<Term, Error> {
+        let inner = AsmType::new(self.inner)?;
+        let mut value = match inner.as_struct() {
+            Some(it) if is_clause => inner.lists_of(generated(it.item(), &["contracts"], "Value")),
+            _ => word("Value").apply(inner.kind(library)?),
+        };
+        if self.is_slice {
+            value = of_std("List", "List").apply(value);
+        }
+        match self.access {
+            None => Ok(value),
+            Some(Access::Shared) => Ok(logic("RefValue").apply(value)),
+            Some(Access::Unique) => Ok(logic("MutValue").apply(value)),
+            Some(_) => Err(Error::NoPlace),
+        }
+    }
+
+    fn form(self) -> Result<&'static str, Error> {
+        match (self.access, self.is_slice) {
+            (None, _) if matches!(self.inner.head(), Head::Scalar(_)) => Ok("value"),
+            (Some(Access::Shared), false) => Ok("shared"),
+            (Some(Access::Shared), true) => Ok("shared_slice"),
+            (Some(Access::Unique), false) => Ok("unique"),
+            (Some(Access::Unique), true) => Ok("unique_slice"),
+            _ => Err(Error::NoPlace),
+        }
+    }
+
+    fn argument(self, library: &ItemPath, variable: Term) -> Result<Term, Error> {
+        let (form, value) = match self.access {
+            None => ("by_value", variable),
+            Some(Access::Shared) => (self.form()?, Term::project(variable, "now")),
+            Some(_) => (self.form()?, Term::project(variable, "old")),
+        };
+        Ok(word(form).apply(self.kind(library)?).apply(value))
+    }
+}
+
+fn result_kind(ty: TypeRef<'_>) -> Result<Term, Error> {
+    match ty.head() {
+        Head::Scalar(Scalar::Unit) => Ok(of_std("Option", "none")),
+        head => Ok(of_std("Option", "some").apply(scalar_kind(head)?)),
+    }
+}
+
+/// A scalar or a struct, inside any number of arrays. A `Simd` counts as an array.
+#[derive(Drop)]
+pub struct AsmType<'a> {
+    pub element: TypeRef<'a>,
+    /// The innermost comes first.
+    pub lengths: Vec<u64>,
+    /// 1 if there is no `Simd`.
+    pub lanes: u64,
+}
+
+impl<'a> AsmType<'a> {
+    pub fn new(whole: TypeRef<'a>) -> Result<Self, Error> {
+        let (mut element, mut lengths, mut lanes) = (whole, Vec::new(), 1);
+        while matches!(element.head(), Head::Array) || is_simd(element) {
+            let mut parts = element.children();
+            let inner = parts.next().ok_or(Error::NoPlace)?;
+            let Head::Number(length) = parts.next().ok_or(Error::NoPlace)?.head() else {
+                return Err(Error::NotDescribedYet);
+            };
+
+            if is_simd(element) {
+                if !matches!(inner.head(), Head::Scalar(_)) {
+                    return Err(Error::NoPlace);
+                }
+                lanes = length;
+            }
+            lengths.push(length);
+            element = inner;
+        }
+
+        lengths.reverse();
+        Ok(AsmType {
+            element,
+            lengths,
+            lanes,
+        })
+    }
+
+    /// Of what a parameter is, or borrows.
+    pub fn of_parameter(ty: TypeRef<'a>) -> Result<Self, Error> {
+        Parameter::new(ty).whole()
+    }
+
+    pub fn as_struct(&self) -> Option<DataRef<'a>> {
+        match self.element.head_ref() {
+            HeadRef::Named(it) => Some(it),
+            _ => None,
+        }
+    }
+
+    pub fn kind(&self, library: &ItemPath) -> Result<Term, Error> {
+        let mut kind = match self.as_struct() {
+            Some(it) => Term::global(library, &struct_part(it, "kind")),
+            None => scalar_kind(self.element.head())?,
+        };
+        for length in &self.lengths {
+            kind = word("array").apply(kind).apply(Term::Number(*length));
+        }
+        Ok(kind)
+    }
+
+    pub fn view(&self, library: &ItemPath) -> Term {
+        let Some(it) = self.as_struct() else {
+            return of_views("as_it_is");
+        };
+        let mut view = Term::global(library, &struct_part(it, "view"));
+        for _length in &self.lengths {
+            view = of_views("of_array").apply(view);
+        }
+        view
+    }
+
+    fn lists_of(&self, mut element: Term) -> Term {
+        for _length in &self.lengths {
+            element = of_std("List", "List").apply(element);
+        }
+        element
+    }
+}
+
+fn is_simd(ty: TypeRef<'_>) -> bool {
+    matches!(ty.head_ref(), HeadRef::Named(it) if matches!(it.item().lang(), Some(LangItem::Simd)))
+}
+
+fn scalar_kind(head: Head) -> Result<Term, Error> {
+    match head {
+        Head::Scalar(Scalar::Bool) => Ok(word("boolean")),
+        Head::Scalar(Scalar::Float(FloatTy::Binary32)) => Ok(word("float32")),
+        Head::Scalar(Scalar::Float(FloatTy::Binary64)) => Ok(word("float64")),
+        Head::Scalar(Scalar::Int(it)) if it.is_signed() => Ok(word("signed").apply(size(it)?)),
+        Head::Scalar(Scalar::Int(it)) => Ok(word("unsigned").apply(size(it)?)),
+        _ => Err(Error::NoPlace),
+    }
+}
+
+fn size(ty: IntTy) -> Result<Term, Error> {
+    let name = match ty {
+        IntTy::U8 | IntTy::I8 => "size8",
+        IntTy::U16 | IntTy::I16 => "size16",
+        IntTy::U32 | IntTy::I32 => "size32",
+        IntTy::U64 | IntTy::I64 | IntTy::Usize | IntTy::Isize => "size64",
+        IntTy::U128 | IntTy::I128 => return Err(Error::NoPlace),
+    };
+    Ok(cite("RattleAssembly", "State", name))
+}
+
+fn word(name: &str) -> Term {
+    cite("RattleAssembly", "Body", name)
+}
+
+fn of_shapes(name: &str) -> Term {
+    cite("RattleSwapping", "Shapes", name)
+}
+
+fn of_views(name: &str) -> Term {
+    cite("RattleSwapping", "Views", name)
+}
+
+fn logic(name: &str) -> Term {
+    cite("RattleGlue", "Logic", name)
+}
+
+fn of_std(module: &str, name: &str) -> Term {
+    cite("std", module, name)
+}
+
+fn cite(library: &str, module: &str, name: &str) -> Term {
+    Term::global(&ItemPath::root(library).child(module), name)
+}

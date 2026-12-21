@@ -1,0 +1,198 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A packed body follows the one that the listing spells.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.specializer_passes.specs.Lemmas.Packing.State use InStep, moved, new_side, old_side
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Swept use keeps_to_both
+use Rattle.specializer_passes.specs.Packing as New
+from Rattle.specializer_passes.specs.Packing use Packing
+from Rattle.specializer_rules.specs.Following use Follows, run
+from Rattle.specializer_rules.specs.Lemmas.Control use by_append, by_ending
+from Rattle.specializer_rules.specs.Source use closes
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use Flow, and_then, exiting, normally, returning
+from RattleDenotation.Expressions use Locals
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Body, skip
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_pure
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, KnowsValue, Relation, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use push
+from RattleMirOptimizer.Proofs.Refinement.Relation use Setting
+from RattleMirOptimizer.Sleeping use body_keeps_to
+from RattleSpecializer.Code use Instruction, Op, blank
+use RattleSpecializer.Meaning as Old
+from RattleSpecializer.Meaning use AreAmong, Ready, Target, at
+from native.List use get_elem?, get_or-eq_default
+from std.Bool use Bool, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Packing) where
+  pub over_is_no_set : (here : ℕ) → New.IsOver it here → ¬ ((at it.old here).op ≡ Op.set)
+  over_is_no_set _ (inl closer) sets = false≢true (ap closes (sym sets) ∙ closer)
+  over_is_no_set here (inr past) sets =
+      let none_there : at it.old here ≡ blank = get_or-eq_default it.old.listing blank past in
+      cc only (sets, ap (λ (i : Instruction). i.op) none_there)
+
+  -- Control may go from anywhere up to `limit` to `resume`, with these values.
+  pub record Lands (there : Ready) (resume limit : ℕ) : Type 0 where
+    pub bound : ℕ
+    pub is_before : bound ≤ resume
+    pub below : (value : ℕ) → there value ≡ true → value < limit → value < bound
+    pub lasts :
+        (value : ℕ) → value < bound → resume ≤ it.homes.last value → limit ≤ it.homes.last value
+
+  pub lands_later : (there : Ready) (resume limit : ℕ) → limit ≤ resume → Lands there resume limit
+  lands_later _ resume _ later = record {
+    bound = resume;
+    is_before = omega;
+    below = λ _ _ p. omega (p, later);
+    lasts = λ _ _ p. omega (p, later);
+  }
+
+  pub landed : {here resume limit : ℕ} {ready there : Ready} {now : Secrets} {l m : Locals}
+      → Lands there resume limit
+      → here ≤ limit
+      → AreAmong there ready
+      → ¬ ((at it.old here).op ≡ Op.set)
+      → InStep it here ready now l m
+      → InStep it resume there now l m
+  landed {resume} lands inside among other =
+      moved it resume lands.bound lands.is_before among other
+        (λ value p q. lands.below value p (omega (q, inside)))
+        λ value p q. omega (inside, lands.lasts value p q)
+
+  pub gone_on : {here : ℕ} {ready : Ready} {now : Secrets} {l m : Locals} (there : ℕ)
+      → here ≤ there
+      → ¬ ((at it.old here).op ≡ Op.set)
+      → InStep it here ready now l m
+      → InStep it there ready now l m
+  gone_on {here} {ready} there later = landed (lands_later ready there here later) omega λ _ p. p
+
+  -- The blocks and loops around a body, and where an exit from each lands.
+  pub record Scope : Type 0 where
+    pub around : List Target
+    pub resume : (depth : ℕ) → ℕ
+
+  abbrev pub inside : Scope → Target → (resume : ℕ) → Scope
+  inside scope target resume = record {
+    around = target ∷ scope.around;
+    resume = push resume scope.resume;
+  }
+
+  abbrev pub targets_of : Scope → List ℕ
+  targets_of scope = map (λ (target : Target). target.0) scope.around
+
+  pub record CanLeave (scope : Scope) (limit : ℕ) : Type 0 where
+    pub each : (depth : ℕ) (target : Target)
+        → get_elem? scope.around depth ≡ some target
+        → Lands target.1 (scope.resume depth) limit
+
+  pub can_leave_earlier : {scope : Scope} {limit : ℕ} (earlier : ℕ)
+      → earlier ≤ limit
+      → CanLeave scope limit
+      → CanLeave scope earlier
+  can_leave_earlier _ before can = record {
+    each = λ depth target found.
+        let lands = can.each depth target found in
+        record {
+          bound = lands.bound;
+          is_before = lands.is_before;
+          below = λ value p q. lands.below value p (omega (q, before));
+          lasts = λ value p q. omega (before, lands.lasts value p q);
+        };
+  }
+
+  pub can_leave_inside : {scope : Scope} {limit : ℕ} (target : Target) (resume : ℕ)
+      → Lands target.1 resume limit
+      → CanLeave scope limit
+      → CanLeave (inside scope target resume) limit
+  can_leave_inside {scope} {limit} target resume lands can = record { each = by_depth }
+    where
+      by_depth : (depth : ℕ) (own : Target)
+          → get_elem? (target ∷ scope.around) depth ≡ some own
+          → Lands own.1 (push resume scope.resume depth) limit
+      by_depth zero own found =
+          subst (λ (t : Target). Lands t.1 resume limit) (some-injective target own found) lands
+      by_depth (suc depth) own found = can.each depth own found
+
+  pub data Ends (scope : Scope) (to : ℕ) (after : Ready) (now : Secrets)
+      : (new old : Flow) → Type 0 where
+    both_go_on : {l m : Locals}
+        → InStep it to after now l m
+        → Ends scope to after now (normally l) (normally m)
+    both_leave : {l m : Locals} (depth : ℕ) (target : Target)
+        → get_elem? scope.around depth ≡ some target
+        → InStep it (scope.resume depth) target.1 now l m
+        → Ends scope to after now (exiting depth l) (exiting depth m)
+    both_return : (value : Value)
+        → KnowsValue now.known value
+        → Ends scope to after now (returning value) (returning value)
+
+  pub ends_later : (scope : Scope) (to later : ℕ) (after : Ready)
+      → to ≤ later
+      → ¬ ((at it.old to).op ≡ Op.set)
+      → (now : Secrets) (x y : Flow) → Ends scope to after now x y
+      → Ends scope later after now x y
+  ends_later _ _ later _ order other _ _ _ (both_go_on h) = both_go_on (gone_on later order other h)
+  ends_later _ _ _ _ _ _ _ _ _ (both_leave depth target found h) = both_leave depth target found h
+  ends_later _ _ _ _ _ _ _ _ _ (both_return value known) = both_return value known
+
+  abbrev pub Runs :
+      Setting → Relation Locals Locals → (new old : Body) → Relation Flow Flow → Type 1
+  Runs setting = Follows setting (new_side it) (old_side it)
+
+  pub record Packed (scope : Scope) (before : Ready) (from to : ℕ) (new old : Body) (after : Ready)
+      : Type 1 where
+    pub follows :
+        (setting : Setting) → Runs setting (InStep it from before) new old (Ends scope to after)
+    pub keeps_to : (may : Bool) → body_keeps_to may old ≡ true → body_keeps_to may new ≡ true
+
+  pub nothing_left : {scope : Scope} {before after : Ready} {here : ℕ}
+      → New.IsOver it here
+      → AreAmong after before
+      → Packed scope before here here skip skip after
+  nothing_left {after} {here} over among = record {
+    follows = λ setting. by_ending setting _ _ _ _ λ _ _ _ h.
+        both_go_on
+          (landed (lands_later after here here omega) omega among (over_is_no_set here over) h);
+    keeps_to = λ _ p. p;
+  }
+
+  mod _ {scope : Scope} {middle after : Ready} {next to : ℕ} {a b : Body}
+      (rest : Packed scope middle next to a b after) where
+    abbrev pub GoesOn : Setting → Secrets → (x y : Flow) → Type 1
+    GoesOn setting now x y =
+        Hides setting (Ends scope to after) now (and_then (run (new_side it) a) x)
+          (and_then (run (old_side it) b) y)
+
+    pub go_on : (setting : Setting) (now : Secrets) (x y : Flow)
+        → Ends scope next middle now x y
+        → GoesOn setting now x y
+    go_on setting now _ _ (both_go_on {l} {m} h) = (rest.follows setting).runs now l m h
+    go_on _ _ _ _ (both_leave depth target found h) =
+        hides_pure _ _ (both_leave depth target found h)
+    go_on _ _ _ _ (both_return value known) = hides_pure _ _ (both_return value known)
+
+    pub both_keep_to : (first old : Body)
+        → ((may : Bool) → body_keeps_to may old ≡ true → body_keeps_to may first ≡ true)
+        → (may : Bool) → body_keeps_to may (append old b) ≡ true
+        → body_keeps_to may (append first a) ≡ true
+    both_keep_to first old keeps may p =
+        let split = keeps_to_both may old b in
+        let one = keeps may (grind_qf only (split, p)) in
+        let two = rest.keeps_to may (grind_qf only (split, p)) in
+        grind_qf only (keeps_to_both may first a, one, two)
+
+    pub in_turn : {before : Ready} {from : ℕ} {first old : Body}
+        → Packed scope before from next first old middle
+        → Packed scope before from to (append first a) (append old b) after
+    in_turn {first} {old} start = record {
+      follows = λ setting. by_append setting _ _ _ _ a b (start.follows setting) (go_on setting);
+      keeps_to = both_keep_to first old start.keeps_to;
+    }

@@ -1,0 +1,384 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Moves of the lanes a mask selects. A gather loads, and a scatter stores, one lane at each of
+-- several addresses; a fault keeps the lanes already done.
+use X86.Arith.Lanes.{setLanes}
+use X86.Arith.Shuffle.{laneSign}
+use X86.Base.Address.{Loc, overlap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up, bits as Size-bits, bytes as Size-bytes}
+use X86.Base.Size.Size.{b8}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  accessesReorder, evexGatherCutsResult, gatherClearsLowerMask, gatherClearsUnused, gatherCutsMask,
+  gatherDefersFault, gatherElementTears, gatherTidiesMask, gatherTidiesUsedMask,
+  idleGatherCutsResult, laterFaultFirst, laterLanesTried, loadsReorder, maskedLaneFault,
+  maskedMadeWhole, maskedStoreRestarts, maskedTriedWhole, maskmovAlignmentChecked, maskmovChecksAll,
+  maskmovHalvesChecked, maskmovUpperFirst, opmaskTidied, partialStoreOnFault,
+  scatterOverlapReorders, storesReorder, unselectedLaneTranslated, vexGatherCutsResult,
+}
+use X86.Config.Quirk.Quirk.{maskedLoadWatchedWhole, maskmovInHalves, maskmovWatchedWhole}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, divNat, eqList, eqNat, false, inl, inr, max, modNat,
+  mulNat, none, some, subNat, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌,
+  ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌||◌, ◌∷◌, ◌⊎◌,
+}
+use X86.Insn.ReadWrite.{
+  Address-inReg, Address-plus, effectiveAddress, linearStart, locateMem, overhang,
+}
+use X86.Insn.Simd.VecMemory.{
+  laneBase, lanePiece, lanePieces, locateLane, readMask, storeChecked, storeLanes, succeeds,
+  tryWhole, unwrapped, withoutAlignmentCheck, writeMask,
+}
+use X86.Insn.Simd.VecOperand.{keepLowBits, readVec, setVec, writeVec}
+use X86.Machine.Memory.{StoreKind}
+use X86.Machine.Memory.StoreKind.{nonTemporal, plain}
+use X86.Machine.Prog
+use X86.Sem.Access.{atomicUnless, checksAlignment, linearAligned, loadAs}
+use X86.Sem.Breakpoint.{watchRange}
+use X86.Sem.Fault.{alignmentFault}
+use X86.Sem.Interleave.{Prog-parAll, Prog-reorder, Prog-shuffle}
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, Piece}
+use X86.Sem.Progress.{commitProgress, restart, setResumeFlag, suspendInstruction}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBool, anyBoolIf, anyUpTo, attempt, cpu, detach, lift, parAll, pure, quirk, quirkIf,
+  raiseIf, regs, shows, showsIf, startRegs, unlessShown, usually, void, when, whenShown,
+  whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Interrupt.{Exception}
+use X86.State.Regs.{Gpr, KReg, Seg, VReg}
+use X86.State.Translation.{AccessKind, eqAccessKind}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.List
+use X86.Std.Option
+use X86.Std.Sum
+use X86.Syntax.Operand.{AddrOrigin, Address, Scale-shift, Vsib}
+use X86.Syntax.VecShape.{Shape, Shape-bits, Shape-lanes}
+
+-- The lanes still to do: the sign bits of a vector register, or a mask register.
+pub data LaneMask : Type 0 where
+  signBits : (v : VReg) → LaneMask
+  opmask : (k : KReg) → LaneMask
+
+unfoldable pub LaneMask-select : (lane : Size) (lanes : List Nat) → LaneMask → Sem (List Nat)
+LaneMask-select lane lanes (signBits v) = do
+  pure (List.filter (laneSign (Size-bits lane) (← readVec 512 v)) lanes)
+LaneMask-select lane lanes (opmask k) = do pure (List.filter (Bits.bit (← readMask k)) lanes)
+
+-- Select exactly the given lanes.
+unfoldable pub LaneMask-assign : (lane : Size) (lanes : List Nat) → LaneMask → Sem Unit
+LaneMask-assign lane lanes (signBits v) =
+    setVec v (setLanes (0 # 512) (List.map (λ i. (i, Bits.allOnes (Size-bits lane))) lanes))
+LaneMask-assign lane lanes (opmask k) =
+    writeMask k (Bits.ofFlags 64 (List.map (λ i. (i, true)) lanes))
+
+-- Deselect the given lanes and change nothing else.
+unfoldable pub LaneMask-clear : (lane : Size) (lanes : List Nat) → LaneMask → Sem Unit
+LaneMask-clear lane lanes (signBits v) = do
+  setVec v (setLanes (← readVec 512 v) (List.map (λ i. (i, 0 # Size-bits lane)) lanes))
+LaneMask-clear lane lanes (opmask k) = do
+  writeMask k ((← readMask k) &&& ~~~ Bits.ofFlags 64 (List.map (λ i. (i, true)) lanes))
+
+-- An unselected lane, or its first byte, may still be translated, and may fault.
+unfoldable pub probeLane : (lane : Size) (a : Address) (kind : AccessKind) (i : Nat) → Sem Unit
+probeLane lane a kind i = do
+  whenShown unselectedLaneTranslated do
+    let firstByte = lanePiece b8 a kind (i * Size-bytes lane)
+    elim (← attempt (if (← anyBool) then firstByte else lanePiece lane a kind i)) [
+      | inl e ↦ do raiseIf (← shows maskedLaneFault) e
+      | inr _ ↦ pure tt
+    ]
+
+-- A VEX masked move may be tried whole, without alignment checking. An operand that is found
+-- does not wrap, and all of it may match breakpoints.
+unfoldable pub trySignMasked : (shape : Shape) (a : Address) (kind : AccessKind) → Sem Address
+trySignMasked shape a kind = do
+  let loads = kind == read
+  let apart = laneBase (usually maskedMadeWhole true) a
+  if ! (← shows (if loads then maskedTriedWhole else maskedMadeWhole)) then apart else do
+    let watched = if loads then quirk maskedLoadWatchedWhole else shows maskedMadeWhole
+    if (← withoutAlignmentCheck (tryWhole watched (Shape-bits shape) a kind))
+        then unwrapped a
+        else apart
+
+-- The selected lanes of a VEX masked move.
+unfoldable pub maskedLanes :
+    (shape : Shape) (mask : VReg) (a : Address) (kind : AccessKind) → Sem (List Nat)
+maskedLanes shape mask a kind = do
+  lanes ← LaneMask-select shape.lane (Shape-lanes shape) (signBits mask)
+  Sem.forM (probeLane shape.lane a kind)
+      (List.filter (λ i. ! List.contains lanes i) (Shape-lanes shape))
+  pure lanes
+
+-- A store masked by sign bits. It may write lane 0 and then all lanes, at once or after fetching
+-- the instruction again. RF prevents a second restart.
+unfoldable pub storeSignMasked :
+    {n : Nat} (lane : Size) (a : Address) (lanes : List Nat) (x : Bits n) → Sem Unit
+storeSignMasked {n} lane a lanes x = do
+  tried ← showsIf maskedStoreRestarts (n == 128 && List.contains lanes 0)
+  early ← if tried then succeeds (lanePieces lane a write lanes) else pure false
+  when early (storeChecked plain lane a x [ 0 ])
+  if (← anyBoolIf (early && ! (← startRegs).systemFlags.rf))
+      then do setResumeFlag; restart
+      else storeLanes lane a lanes x
+
+-- A store of some lanes that checks the others too: always (`id`) or `whenShown`.
+unfoldable pub storeCheckingAll :
+    {n : Nat} (howOften : Sem Unit → Sem Unit) (kind : StoreKind) (lane : Size) (a : Address)
+    (lanes : List Nat) (x : Bits n)
+    → Sem Unit
+storeCheckingAll {n} howOften kind lane a lanes x = do
+  let all = List.range (n / Size-bits lane)
+  let part : List Nat → Sem Unit = λ group. do
+    howOften (void (lanePieces lane a write group))
+    storeChecked kind lane a x (List.filter (List.contains lanes) group)
+  howOften (void (linearAligned a.seg (← effectiveAddress a) (n / 8) write))
+  if (← shows partialStoreOnFault)
+      then do
+        unlessShown laterFaultFirst (howOften (void (lanePieces lane a write all)))
+        Sem.forM (λ i. part [ i ]) (← lift (Prog-shuffle accessesReorder all))
+      else part all
+
+-- Unselected bytes may fault. SDM 2 and APM 4 MASKMOVDQU, APM 5 MASKMOVQ.
+unfoldable pub streamSelectedBytes :
+    {n : Nat} (seg : Seg) (addressSize : Size16Up) (x mask : Bits n) → Sem Unit
+streamSelectedBytes {n} seg addressSize x mask = do
+  let a = Address-inReg seg Gpr.rdi addressSize
+  let selected = List.filter (laneSign 8 mask) (List.range (n / 8))
+  whenShownIf maskmovAlignmentChecked
+      (checksAlignment (← regs) && Bits.toNat (← linearStart a) % (n / 8) != 0) alignmentFault
+  whenShownIf maskmovUpperFirst (n == 128) (void (locateMem (Address-plus a 8) 8 write))
+  whenShown maskmovHalvesChecked
+      (Sem.forM (λ i. void (locateMem (Address-plus a (8 * i)) 8 write)) (List.range (n / 64)))
+  let watched = quirk maskmovWatchedWhole
+  Sem.forM (λ i. do watchRange watched (← linearStart (Address-plus a (8 * i))) 8 write)
+      (List.range (n / 64))
+  if (← quirkIf maskmovInHalves ((← overhang a (n / 8)) != 0))
+      then do
+        void (parAll (
+              List.map
+                (λ i. do
+                  half ← unwrapped (Address-plus a (8 * i))
+                  storeCheckingAll (whenShown maskmovChecksAll) nonTemporal b8 half
+                      (List.filter (λ j. List.contains selected (8 * i + j)) (List.range 8))
+                      (Bits.lane x 64 i))
+                (List.range (n / 64))))
+      else storeCheckingAll (whenShown maskmovChecksAll) nonTemporal b8 a selected x
+
+unfoldable pub elementCount : (shape : Shape) (indexSize : Size) → Nat
+elementCount shape indexSize = Shape-bits shape / max (Size-bits shape.lane) (Size-bits indexSize)
+
+unfoldable pub elementOffset : (indexSize : Size) (a : Vsib) (i : Nat) → Sem (Bits 64)
+elementOffset indexSize a i = do
+  let index =
+      Bits.sext 64 (Bits.lane (← readVec 512 a.index) (Size-bits indexSize) i)
+      <<< Scale-shift a.scale
+  effectiveAddress (record {
+    seg = a.seg;
+    origin = AddrOrigin.regs a.base none;
+    disp = a.disp + index;
+    addressSize = a.addressSize;
+  })
+
+-- Try `f` on every lane, in any order under `d`.
+unfoldable pub attemptAll : {α : Type 0} (d : Choice) (f : Nat → Sem α) (lanes : List Nat)
+    → Sem (List (Nat × (Exception ⊎ α)))
+attemptAll d f lanes = do
+  trees ← Sem.mapM (λ i. detach (f i)) lanes
+  pure (List.zip lanes (← lift (Prog-parAll d (List.map Prog.attempt trees))))
+
+unfoldable pub firstFault : {α : Type 0} → List (Nat × (Exception ⊎ α)) → Option Exception
+firstFault [] = none
+firstFault ((_, inl e) ∷ _) = some e
+firstFault ((_, inr _) ∷ rest) = firstFault rest
+
+unfoldable pub untilFault :
+    {α : Type 0} (f : Nat → Sem α) → List Nat → Sem (List (Nat × (Exception ⊎ α)))
+untilFault f [] = pure []
+untilFault f (i ∷ rest) = do
+  elim (← attempt (f i)) [
+    | inl e ↦ pure [ (i, inl e) ]
+    | inr x ↦ do pure ((i, inr x) ∷ (← untilFault f rest))
+  ]
+
+-- Lanes above a fault may be tried.
+unfoldable pub attemptLanes : {α : Type 0} (d : Choice) (f : Nat → Sem α) (lanes : List Nat)
+    → Sem (List (Nat × (Exception ⊎ α)))
+attemptLanes d f lanes = do
+  if ! (← shows laterLanesTried) then untilFault f lanes else do
+    let k = List.length lanes - (← anyUpTo (List.length lanes))
+    low ← attemptAll d f (List.take k lanes)
+    if Option.isSome (firstFault low)
+        then pure low
+        else do pure (low ++ (← attemptAll d f (List.drop k lanes)))
+
+-- The lanes that `find` locates before its first fault may be loaded in any order.
+unfoldable pub attemptLoads :
+    {α : Type 0} (find : Nat → Sem Loc) (f : Nat → Sem α) (lanes : List Nat)
+    → Sem (List (Nat × (Exception ⊎ α)))
+attemptLoads find f lanes = do
+  found ← if (← shows loadsReorder) then untilFault find lanes else pure []
+  let k = List.length (List.takeWhile (λ x. Sum.isRight x.1) found)
+  low ← attemptAll loadsReorder f (List.take k lanes)
+  if Option.isSome (firstFault low)
+      then pure low
+      else do pure (low ++ (← attemptLanes loadsReorder f (List.drop k lanes)))
+
+-- Lanes below the first fault complete; lanes above it may.
+unfoldable pub completed :
+    {α : Type 0} (faulted : Bool) → List (Nat × (Exception ⊎ α)) → Sem (List (Nat × α))
+completed _ [] = pure []
+completed _ ((_, inl _) ∷ rest) = completed true rest
+completed faulted ((i, inr a) ∷ rest) = do
+  keep ← if faulted then shows laterFaultFirst else pure true
+  others ← completed faulted rest
+  pure (if keep then (i, a) ∷ others else others)
+
+-- Rewrite the mask to select exactly those of `lanes` that it selects now.
+unfoldable pub LaneMask-tidy : (mask : LaneMask) (lane : Size) (lanes : List Nat) → Sem Unit
+LaneMask-tidy mask lane lanes = do LaneMask-assign lane (← LaneMask-select lane lanes mask) mask
+
+unfoldable pub LaneMask-tidied : LaneMask → Choice
+LaneMask-tidied (signBits _) = gatherTidiesMask
+LaneMask-tidied (opmask _) = opmaskTidied
+
+-- Record progress in the mask. After some progress a fault may wait for the next attempt.
+unfoldable pub finishLanes :
+    (shape : Shape) (mask : LaneMask) (lanes finished : List Nat) → Option Exception → Sem Unit
+finishLanes shape mask lanes finished none = LaneMask-assign shape.lane [] mask
+finishLanes shape mask lanes finished (some e) = do
+  LaneMask-clear shape.lane finished mask
+  let pending = List.headD (List.filter (λ i. ! List.contains finished i) lanes) 0
+  whenShown gatherClearsLowerMask (LaneMask-clear shape.lane (List.range pending) mask)
+  whenShown (LaneMask-tidied mask) (LaneMask-tidy mask shape.lane (Shape-lanes shape))
+  whenShown gatherTidiesUsedMask (LaneMask-tidy mask shape.lane lanes)
+  commitProgress
+  raiseIf (List.isEmpty finished || ! (← shows gatherDefersFault)) e
+  suspendInstruction
+
+-- How many low bits of a gather's destination or vector mask are not cleared.
+unfoldable pub keptBits :
+    (shape : Shape) (indexSize : Size) (faulted : Bool) (cuts : Choice) → Sem Nat
+keptBits shape indexSize faulted cuts = do
+  if ! faulted || (← showsIf gatherClearsUnused faulted)
+      then pure (elementCount shape indexSize * Size-bits shape.lane)
+      else do pure (if (← shows cuts) then Shape-bits shape else 512)
+
+unfoldable pub LaneMask-cutsResult : (progress : Bool) → LaneMask → Choice
+LaneMask-cutsResult progress (signBits _) =
+    if progress then vexGatherCutsResult else idleGatherCutsResult
+LaneMask-cutsResult progress (opmask _) =
+    if progress then evexGatherCutsResult else idleGatherCutsResult
+
+unfoldable pub LaneMask-keepLow : (bits : Nat) → LaneMask → Sem Unit
+LaneMask-keepLow bits (signBits v) = keepLowBits bits v
+LaneMask-keepLow bits (opmask _) = pure tt
+
+-- After a fault, the destination and the mask may keep different widths.
+unfoldable pub gatherLanes :
+    (shape : Shape) (indexSize : Size) (dst : VReg) (src : Vsib) (mask : LaneMask) → Sem Unit
+gatherLanes shape indexSize dst src mask = do
+  lanes ← LaneMask-select shape.lane (List.range (elementCount shape indexSize)) mask
+  atomicity ← atomicUnless gatherElementTears
+  let find : Nat → Sem Loc =
+      λ i. do locateLane shape.lane src.seg (← elementOffset indexSize src i) read
+  results ← attemptLoads find (λ i. do loadAs atomicity (Size-bits shape.lane) (← find i)) lanes
+  finished ← completed false results
+  let cuts = LaneMask-cutsResult (! List.isEmpty finished) mask
+  let anyKept = keptBits shape indexSize (Option.isSome (firstFault results))
+  writeVec shape.encoding dst (setLanes (← readVec (← anyKept cuts) dst) finished)
+  LaneMask-keepLow (← anyKept gatherCutsMask) mask
+  finishLanes shape mask lanes (List.map (λ x. x.0) finished) (firstFault results)
+
+-- A store of a scatter, with the offsets its lane covers in the segment.
+pub record Scattered : Type 0 where
+  pub offsets : List Nat
+  pub piece : Piece
+
+unfoldable pub locateScattered : (lane indexSize : Size) (a : Vsib) (i : Nat) → Sem Scattered
+locateScattered lane indexSize a i = do
+  offset ← elementOffset indexSize a i
+  loc ← locateLane lane a.seg offset write
+  pure (record {
+    offsets = List.range' (Bits.toNat offset) (Size-bytes lane);
+    piece = record { offset = i * Size-bytes lane; loc = loc };
+  })
+
+-- A lane that later lanes overwrite may be skipped.
+unfoldable pub skipOverwritten : List Scattered → Sem (List Scattered)
+skipOverwritten [] = pure []
+skipOverwritten (s ∷ rest) = do
+  later ← skipOverwritten rest
+  let covered = List.all s.offsets (List.contains (List.flatMap (λ x. x.offsets) later))
+  skip ← showsIf accessesReorder covered
+  pure (if skip then later else s ∷ later)
+
+unfoldable pub Scattered-split : (atomicity : Atomicity) (s : Scattered) → Sem (List Scattered)
+Scattered-split atomicity s = do
+  pure (
+      List.map (λ p. record s { piece = p })
+        (← lift (Physical.split (← cpu) atomicity true s.piece)))
+
+unfoldable pub storeScattered : {n : Nat} (x : Bits n) (lanes : List Scattered) → Sem Unit
+storeScattered x lanes = do
+  atomicity ← atomicUnless gatherElementTears
+  let stores = List.flatten (← Sem.mapM (Scattered-split atomicity) (← skipOverwritten lanes))
+  disjointPass ← shows storesReorder
+  overlappingPass ← shows scatterOverlapReorders
+  ordered ← lift (
+      Prog-reorder
+        (λ later earlier.
+          if overlap later.offsets earlier.offsets then overlappingPass else disjointPass)
+        stores)
+  lift (Physical.storePieces plain x (List.map (λ y. y.piece) ordered))
+
+-- Whether no two lanes, starting at these offsets, overlap.
+unfoldable pub apart : (lane : Size) → List (Bits 64) → Bool
+apart lane [] = true
+apart lane (a ∷ rest) =
+    let covered : Bits 64 → List Nat = λ b. List.range' (Bits.toNat b) (Size-bytes lane) in
+    ! overlap (covered a) (List.flatMap covered rest) && apart lane rest
+
+-- The lanes in `done` that overlap no lower lane still to be stored. `waiting` holds the offsets
+-- of those met so far.
+unfoldable pub settled :
+    (lane : Size) (done : List Nat) (waiting : List (Bits 64)) → List (Nat × Bits 64) → List Nat
+settled lane done waiting [] = []
+settled lane done waiting ((i, a) ∷ rest) =
+    elim (List.contains done i && List.all waiting λ b. apart lane [ a, b ]) [
+      | true ↦ i ∷ settled lane done waiting rest
+      | false ↦ settled lane done (a ∷ waiting) rest
+    ]
+
+-- A lane stored above a fault is stored again if a lower lane will overwrite it.
+unfoldable pub countedLanes :
+    (lane : Size) (done : List Nat) (lanes : List (Nat × Bits 64)) → Sem (List Nat)
+countedLanes lane done lanes = do
+  let kept = settled lane done [] lanes
+  pure (if (← showsIf scatterOverlapReorders (kept != done)) then done else kept)
+
+-- Every lane is located first, or under `partialStoreOnFault` just before its store.
+unfoldable pub scatterLanes :
+    (shape : Shape) (indexSize : Size) (dst : Vsib) (src : VReg) (mask : KReg) → Sem Unit
+scatterLanes shape indexSize dst src mask = do
+  lanes ← LaneMask-select shape.lane (List.range (elementCount shape indexSize)) (opmask mask)
+  x ← readVec 512 src
+  late ← shows partialStoreOnFault
+  offsets ← Sem.mapM (elementOffset indexSize dst) lanes
+  let stores = if apart shape.lane offsets then storesReorder else scatterOverlapReorders
+  results ←
+      attemptLanes (if late then stores else accessesReorder)
+        (λ i. do
+          s ← locateScattered shape.lane indexSize dst i
+          when late (storeScattered x [ s ])
+          pure s)
+        lanes
+  let stored = List.filterMap (λ r. Option.map (λ s. (r.0, s)) (Sum.getRight? r.1)) results
+  finished ← if late then pure stored else completed false results
+  when (! late) (storeScattered x (List.map (λ y. y.1) finished))
+  counted ← countedLanes shape.lane (List.map (λ y. y.0) finished) (List.zip lanes offsets)
+  finishLanes shape (opmask mask) lanes counted (firstFault results)

@@ -1,0 +1,575 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Related vector operations do the same, unless the old one faults.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type, type_layout
+from RattleDenotation.Denotation use choose_nans, or_fault, run_action, run_actions
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleDenotation.Vectors use
+    Plan, Vector, as_index, as_vector, becomes_bytes, build, for_lanes, is_active, lane_of,
+    lane_pointer, loads, plan_for, read_lane, read_lane_as, read_numbers, read_vector, shuffled,
+    stores
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    IntTy, Mask, Operand, Rvalue, Ty, VectorOp, copy, from_array, generic, shuffle, shuffle_by, u32,
+    unit, works_on_lanes
+from RattleLanguage.Types use Concrete, Declarations, Environment, array_of, scalar, simd_of
+from RattleLanguage.Value use Value, Values, aggregate, to_values
+from RattleMirOptimizer.Matching use Pairs, next_pair, no_pairs
+from RattleMirOptimizer.Proofs.Copying.Agreement use refines_unless
+from RattleMirOptimizer.Proofs.Copying.Guarded use source_is, target_is
+from RattleMirOptimizer.Proofs.Refinement use
+    drop_choice, refines_bind, refines_fault, refines_pure, refines_refl
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Same, Setting
+from RattleMirOptimizer.Proofs.Renaming use
+    Kept, kept_bind, kept_found, kept_then, mapped, unchanged, was_faulty, with_two
+from RattleMirOptimizer.Vectors use
+    SameMask, SameVector, same_all_ones_if, same_each_lane, same_first_lanes, same_fold,
+    same_from_array, same_gather, same_get_lane, same_lane_indices, same_masked_load,
+    same_masked_store, same_reinterpret, same_scatter, same_select, same_set_bits, same_set_lane,
+    same_sha256_rounds, same_sha256_schedule, same_shuffle, same_shuffle_by, same_swizzle,
+    same_to_array, same_to_bitmask, same_to_bools, same_top_bits, same_true_lanes
+from RattleTrees.Node use choose, fault, ω
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What `each_lane` does in one lane.
+abbrev pub lane_action : Context → Locals → Rvalue → (count lane : ℕ) → Option Action
+lane_action context locals e count lane =
+    cond (works_on_lanes e) (evaluate context (λ local. bind (locals local) (lane_of count lane)) e)
+      none
+
+-- A `vector` statement, given its destination's type and what follows.
+abbrev pub run_vector : {A : Type 0}
+    → Context
+    → Locals
+    → (destination : Option Ty) → VectorOp
+    → (Value → Code A)
+    → Code A
+run_vector context locals destination operation finish = do
+  nans ← choose_nans (bind (becomes_bytes operation) (read context locals))
+  plan ← or_fault (bind destination λ ty. plan_for context locals ty nans operation)
+  lanes ← run_actions plan.lanes
+  finish (plan.result lanes)
+
+abbrev pub context_with : Declarations → Environment → Context
+context_with declarations terms = record { declarations = declarations; environment = terms }
+
+-- What makes two vector statements alike. The facts about types are trivial within one context.
+pub record VectorsAlike (declarations : Declarations) (old_terms new_terms : Environment)
+    (old new : Locals) (was is : Option Ty) (R : Operand → Operand → Type 0)
+    (Lanes : Rvalue → Rvalue → Type 0) : Type 0 where
+  pub reads : (a b : Operand)
+      → R a b
+      → Kept
+          (read (context_with declarations old_terms) old a)
+          (read (context_with declarations new_terms) new b)
+  pub lanes : (e f : Rvalue) (count lane : ℕ)
+      → Lanes e f
+      → Kept
+          (lane_action (context_with declarations old_terms) old e count lane)
+          (lane_action (context_with declarations new_terms) new f count lane)
+  pub destination : (ty : Ty)
+      → was ≡ some ty
+      → (own : Ty) × (is ≡ some own)
+        × (concrete (context_with declarations old_terms) ty
+            ≡ concrete (context_with declarations new_terms) own)
+  pub built_lanes : (ty lane : Ty) (count : ℕ)
+      → was ≡ some ty
+      → concrete (context_with declarations old_terms) ty ≡ some (simd_of (scalar lane) count)
+      → concrete (context_with declarations old_terms) lane
+        ≡ concrete (context_with declarations new_terms) lane
+  pub read_lanes : (a : Operand) (it : Vector)
+      → bind (read (context_with declarations old_terms) old a) as_vector ≡ some it
+      → concrete (context_with declarations old_terms) it.lane_type
+        ≡ concrete (context_with declarations new_terms) it.lane_type
+
+abbrev SamePlan : (old new : Option Plan) → Type 0
+SamePlan none _ = Unit
+SamePlan (some _) none = ⊥
+SamePlan (some p) (some q) = Pairs Kept p.lanes q.lanes × (p.result ≡ q.result)
+
+kept_lanes : (count : ℕ) (f g : ℕ → Option Action)
+    → ((lane : ℕ) → Kept (f lane) (g lane))
+    → Pairs Kept (for_lanes count f) (for_lanes count g)
+kept_lanes zero _ _ _ = no_pairs
+kept_lanes (suc count) _ _ each = next_pair (each 0) (kept_lanes count _ _ λ lane. each (suc lane))
+
+each_itself : (lanes : List (Option Action)) → Pairs Kept lanes lanes
+each_itself [] = no_pairs
+each_itself (_ ∷ rest) = next_pair (unchanged refl) (each_itself rest)
+
+same_plan : {old new : Option Plan} → Kept old new → SamePlan old new
+same_plan {old = none} _ = tt
+same_plan {old = some p} h =
+    subst (SamePlan (some p)) (sym (kept_found h refl)) (each_itself p.lanes, refl)
+
+plan_after : {A : Type 0} {old new : Option A} (f g : A → Option Plan)
+    → Kept old new
+    → ((a : A) → old ≡ some a → SamePlan (f a) (g a))
+    → SamePlan (bind old f) (bind new g)
+plan_after {old = none} _ _ _ _ = tt
+plan_after {A} {old = some a} f g h next =
+    subst (λ (it : Option A). SamePlan (f a) (bind it g)) (sym (kept_found h refl)) (next a refl)
+
+kept_given : {A B : Type 0} {old new : Option A} (f g : A → Option B)
+    → Kept old new
+    → ((a : A) → old ≡ some a → Kept (f a) (g a))
+    → Kept (bind old f) (bind new g)
+kept_given {old = none} _ _ _ _ = was_faulty refl
+kept_given {A} {old = some a} f g h next =
+    subst (λ (it : Option A). Kept (f a) (bind it g)) (sym (kept_found h refl)) (next a refl)
+
+mod _ {setting : Setting} where
+  lanes_refine : {olds news : List (Option Action)}
+      → Pairs Kept olds news
+      → Refines setting Same (run_actions news) (run_actions olds)
+  lanes_refine no_pairs = refines_refl _
+  lanes_refine (next_pair first rest) = refines_unless (mapped run_action first) λ value.
+      refines_bind (lanes_refine rest)
+        λ values others p. refines_pure (value ∷ values) (value ∷ others) (ap (λ it. value ∷ it) p)
+
+  -- Each lane gives the value of an item, or faults.
+  lanes_give :
+      {B : Type 0} (value_of : B → Option Value) (items : List B) (f : ℕ → Option Action)
+      {news : List (Option Action)}
+      → Pairs Kept (for_lanes (length items) f) news
+      → ((lane : ℕ) (it : B)
+          → get_elem? items lane ≡ some it
+          → Kept (f lane) (bind (value_of it) gives))
+      → Refines setting
+          (λ new old. (new ≡ old) × (traverse value_of items ≡ some old))
+          (run_actions news)
+          (run_actions (for_lanes (length items) f))
+  lanes_give _ [] _ no_pairs _ = refines_pure [] [] (refl, refl)
+  lanes_give value_of (it ∷ rest) f (next_pair {b} {news} first others) each =
+      by_first (lanes_give value_of rest (λ lane. f (suc lane)) others λ lane. each (suc lane))
+        (f 0) refl
+    where
+      olds : List (Option Action)
+      olds = for_lanes (length rest) λ lane. f (suc lane)
+
+      then : List (Option Action) → Value → Code (List Value)
+      then lanes value = run_actions lanes >>= λ values. pure (value ∷ values)
+
+      by_first :
+          Refines setting
+            (λ new old. (new ≡ old) × (traverse value_of rest ≡ some old))
+            (run_actions news)
+            (run_actions olds)
+          → (found : Option Action) → f 0 ≡ found
+          → Refines setting
+              (λ new old. (new ≡ old) × (traverse value_of (it ∷ rest) ≡ some old))
+              (run_action b >>= then news)
+              (run_action (f 0) >>= then olds)
+      by_first _ none p =
+          source_is (ap (λ a. run_action a >>= then olds) p ∙ fault-bind (then olds)) refines_fault
+      by_first later (some _) p =
+          let (value, has_value, is) =
+            bind_found (value_of it) gives (kept_found (each 0 it refl) p) in
+          let given = λ (lanes : List (Option Action)) (a : Option Action) (q : a ≡ gives value).
+            ap (λ own. run_action own >>= then lanes) q ∙ pure-bind value (then lanes) in
+          target_is (given news b (kept_found first p ∙ sym is)) (
+            source_is (given olds (f 0) (p ∙ sym is)) (
+              refines_bind later λ values more (same, found).
+                refines_pure (value ∷ values) (value ∷ more) (ap (λ all. value ∷ all) same,
+                  λ i. bind (has_value i) λ a. bind (found i) λ all. some (a ∷ all))))
+
+  plans_refine :
+      {A B : Type 0} {Q : A → B → Type 0} (finish' : Value → Code A) (finish : Value → Code B)
+      (old new : Option Plan)
+      → SamePlan old new
+      → ((plan : Plan) (values : List Value)
+          → new ≡ some plan
+          → Refines setting Q (finish' (plan.result values)) (finish (plan.result values)))
+      → Refines setting Q
+          (or_fault new >>= λ plan. run_actions plan.lanes >>= λ it. finish' (plan.result it))
+          (or_fault old >>= λ plan. run_actions plan.lanes >>= λ it. finish (plan.result it))
+  plans_refine _ _ none _ _ _ = source_is (fault-bind _) refines_fault
+  plans_refine _ _ (some _) none never _ = absurd never
+  plans_refine finish' finish (some p) (some q) (lanes, result) next = target_is (pure-bind q _) (
+      source_is (pure-bind p _) (
+        refines_bind (lanes_refine lanes)
+          λ values _ same. source_is (λ i. finish (result i (sym same i))) (next q values refl)))
+
+mod _ {declarations : Declarations} {old_terms new_terms : Environment} {old new : Locals}
+    {was is : Option Ty} {R : Operand → Operand → Type 0} {Lanes : Rvalue → Rvalue → Type 0}
+    (alike : VectorsAlike declarations old_terms new_terms old new was is R Lanes) (ty own : Ty)
+    (declared : was ≡ some ty)
+    (same : concrete (context_with declarations old_terms) ty
+      ≡ concrete (context_with declarations new_terms) own)
+    (nans : ℕ) where
+  abbrev before : Context
+  before = context_with declarations old_terms
+
+  abbrev after : Context
+  after = context_with declarations new_terms
+
+  abbrev SameLane : Ty → Type 0
+  SameLane lane = concrete before lane ≡ concrete after lane
+
+  kept_vector : {a b : Operand}
+      → R a b
+      → Kept (read_vector before old ty nans a) (read_vector after new own nans b)
+  kept_vector r = kept_then as_vector (alike.reads _ _ r)
+
+  kept_lane : {a b : Operand}
+      → R a b
+      → (count lane : ℕ)
+      → Kept (read_lane before old ty nans a count lane) (read_lane after new own nans b count lane)
+  kept_lane r count lane = kept_then (lane_of count lane) (alike.reads _ _ r)
+
+  kept_lane_as : (it : Ty)
+      → SameLane it
+      → {a b : Operand} → R a b
+      → (count lane : ℕ)
+      → Kept
+          (read_lane_as before old ty nans it a count lane)
+          (read_lane_as after new own nans it b count lane)
+  kept_lane_as _ p r count lane = kept_bind (kept_lane r count lane) λ value.
+      unchanged λ i. only_if (has_type (with_two declarations (p i) none) value (generic 0)) value
+
+  kept_active : {m n : Mask}
+      → SameMask R m n
+      → (count lane : ℕ)
+      → Kept (is_active before old ty nans m count lane) (is_active after new own nans n count lane)
+  kept_active (same_true_lanes r) count lane = kept_then _ (kept_lane r count lane)
+  kept_active (same_top_bits r) count lane = kept_then _ (kept_lane r count lane)
+  kept_active (same_set_bits r) _ _ = kept_then _ (alike.reads _ _ r)
+  kept_active (same_first_lanes r) _ _ = kept_then _ (kept_then _ (alike.reads _ _ r))
+
+  kept_address : (is_scattered : Bool) {a b : Operand}
+      → R a b
+      → (count lane size : ℕ)
+      → Kept
+          (lane_pointer before old ty nans is_scattered a count lane size)
+          (lane_pointer after new own nans is_scattered b count lane size)
+  kept_address true r count lane _ = kept_then _ (kept_lane r count lane)
+  kept_address false r _ _ _ = kept_then _ (kept_then _ (alike.reads _ _ r))
+
+  kept_layout : (it : Ty) → SameLane it → Kept (type_layout before it) (type_layout after it)
+  kept_layout _ p = kept_then _ (unchanged p)
+
+  kept_numbers : (it : IntTy) {a b : Operand}
+      → R a b
+      → Kept (read_numbers before old ty nans it a) (read_numbers after new own nans it b)
+  kept_numbers _ r = kept_then _ (kept_vector r)
+
+  built : (f g : (lane_type : Ty) (count lane : ℕ) → Option Action)
+      → ((it : Ty) (count lane : ℕ) → SameLane it → Kept (f it count lane) (g it count lane))
+      → SamePlan (build before old ty nans f) (build after new own nans g)
+  built f g each = plan_after _ _ (unchanged same) (elim [
+    | simd_of (scalar it) count ↦ λ p.
+        (kept_lanes count _ _ λ lane. each it count lane (alike.built_lanes ty it count declared p),
+          refl)
+    | _ ↦ λ _. tt
+  ])
+
+  shuffles : {a b a' b' : Operand} (f g : (count lane : ℕ) → Option ℕ)
+      → R a b
+      → R a' b'
+      → ((count lane : ℕ) → Kept (f count lane) (g count lane))
+      → SamePlan (shuffled before old ty nans a a' f) (shuffled after new own nans b b' g)
+  shuffles _ _ r s index = built _ _ λ _ count lane _.
+      kept_bind (kept_vector r) λ _. kept_bind (kept_vector s) λ _. kept_then _ (index count lane)
+
+  both_load : (is_scattered : Bool) {m n : Mask} {a b a' b' : Operand}
+      → SameMask R m n
+      → R a b
+      → R a' b'
+      → SamePlan
+          (loads before old ty nans is_scattered m a a')
+          (loads after new own nans is_scattered n b b')
+  both_load is_scattered mask r s = built _ _ λ it count lane p.
+      kept_bind (kept_active mask count lane) λ _. kept_bind (kept_lane_as it p s count lane) λ _.
+        kept_bind (kept_layout it p)
+          λ layout. kept_then _ (kept_address is_scattered r count lane layout.size)
+
+  both_store : (is_scattered : Bool) {m n : Mask} {a b a' b' : Operand}
+      → SameMask R m n
+      → R a b
+      → R a' b'
+      → SamePlan
+          (stores before old ty nans is_scattered m a a')
+          (stores after new own nans is_scattered n b b')
+  both_store is_scattered {a'} mask r s = plan_after _ _ (kept_vector s) λ it found.
+      plan_after _ _ (kept_layout it.lane_type (alike.read_lanes a' it found)) λ layout _.
+        (kept_lanes (length it.values) _ _ λ lane.
+            kept_bind (kept_active mask (length it.values) lane)
+              λ _. kept_then _ (kept_address is_scattered r (length it.values) lane layout.size),
+          refl)
+
+  plans_alike : {from to : VectorOp}
+      → SameVector R Lanes from to
+      → SamePlan (plan_for before old ty nans from) (plan_for after new own nans to)
+  plans_alike (same_each_lane {e} {f} h) = built _ _ λ _ count lane _. alike.lanes e f count lane h
+  plans_alike (same_all_ones_if {e} {f} h) =
+      built _ _ λ _ count lane _. kept_then _ (alike.lanes e f count lane h)
+  plans_alike same_lane_indices = built _ _ λ _ _ _ _. unchanged refl
+  plans_alike (same_select mask r s) = built _ _ λ it count lane p.
+      kept_bind (kept_active mask count lane) λ _.
+        kept_bind (kept_lane_as it p r count lane) λ _. kept_then _ (kept_lane_as it p s count lane)
+  plans_alike (same_fold r s) =
+      same_plan (kept_bind (kept_vector s) λ _. kept_then _ (alike.reads _ _ r))
+  plans_alike (same_get_lane r s) =
+      same_plan (kept_bind (kept_vector r) λ _. kept_then _ (kept_then _ (alike.reads _ _ s)))
+  plans_alike (same_set_lane r s t) = built _ _ λ it count lane p.
+      kept_bind (kept_then _ (alike.reads _ _ s))
+        λ _. kept_bind (kept_lane_as it p r count lane) λ _. kept_then _ (alike.reads _ _ t)
+  plans_alike (same_shuffle r s) = shuffles _ _ r s λ _ _. unchanged refl
+  plans_alike (same_shuffle_by r s t) =
+      shuffles _ _ r s λ count lane. kept_then _ (kept_lane t count lane)
+  plans_alike (same_swizzle r s) = built _ _ λ _ count lane _.
+      kept_bind (kept_vector r) λ _. kept_then _ (kept_then _ (kept_lane s count lane))
+  plans_alike (same_to_bools mask) =
+      built _ _ λ _ count lane _. kept_then _ (kept_active mask count lane)
+  plans_alike (same_to_bitmask r) = same_plan (kept_then _ (kept_then _ (kept_vector r)))
+  plans_alike (same_from_array r) = same_plan (kept_then _ (alike.reads _ _ r))
+  plans_alike (same_to_array r) = same_plan (kept_then _ (alike.reads _ _ r))
+  plans_alike (same_reinterpret {a} r) = same_plan (
+      kept_given _ _ (kept_vector r) λ it found.
+        kept_bind (kept_then _ (kept_then _ (unchanged (alike.read_lanes a it found)))) λ _.
+          kept_bind (kept_then _ (unchanged same))
+            λ _. kept_then _ (kept_then _ (kept_then _ (alike.reads _ _ r))))
+  plans_alike (same_masked_load mask r s) = both_load false mask r s
+  plans_alike (same_gather mask r s) = both_load true mask r s
+  plans_alike (same_masked_store mask r s) = both_store false mask r s
+  plans_alike (same_scatter mask r s) = both_store true mask r s
+  plans_alike (same_sha256_rounds r s) = same_plan (
+      kept_bind (kept_then _ (kept_numbers u32 r))
+        λ _. kept_then _ (kept_then _ (kept_numbers u32 s)))
+  plans_alike (same_sha256_schedule r) = same_plan (kept_then _ (kept_then _ (kept_numbers u32 r)))
+
+mod _ {declarations : Declarations} {old_terms new_terms : Environment} {old new : Locals}
+    {was is : Option Ty} {R : Operand → Operand → Type 0} {Lanes : Rvalue → Rvalue → Type 0}
+    (alike : VectorsAlike declarations old_terms new_terms old new was is R Lanes) where
+  abbrev earlier : Context
+  earlier = context_with declarations old_terms
+
+  abbrev later : Context
+  later = context_with declarations new_terms
+
+  for_destination : (from to : VectorOp) (nans : ℕ)
+      → ((ty own : Ty)
+          → was ≡ some ty
+          → concrete earlier ty ≡ concrete later own
+          → SamePlan (plan_for earlier old ty nans from) (plan_for later new own nans to))
+      → SamePlan
+          (bind was λ ty. plan_for earlier old ty nans from)
+          (bind is λ ty. plan_for later new ty nans to)
+  for_destination from to nans each = by_type was refl
+    where
+      by_type : (found : Option Ty)
+          → was ≡ found
+          → SamePlan
+              (bind found λ ty. plan_for earlier old ty nans from)
+              (bind is λ ty. plan_for later new ty nans to)
+      by_type none _ = tt
+      by_type (some ty) p =
+          let (own, declared, typed) = alike.destination ty p in
+          subst
+            (λ (it : Option Ty).
+              SamePlan (plan_for earlier old ty nans from)
+                (bind it λ u. plan_for later new u nans to))
+            (sym declared) (each ty own p typed)
+
+  mod _ {setting : Setting} {A B : Type 0} {Q : A → B → Type 0} (finish' : Value → Code A)
+      (finish : Value → Code B) where
+    -- The vector has the array's elements.
+    pub array_refines : {a b : Operand}
+        → R a b
+        → ((lane : Concrete) (count variant : ℕ) (values : Values)
+            → read later new b ≡ some (aggregate (array_of lane count) variant values)
+            → let value = aggregate (simd_of lane count) 0 values in
+              Refines setting Q (finish' value) (finish value))
+        → Refines setting Q
+            (run_vector later new is (from_array b) finish')
+            (run_vector earlier old was (from_array a) finish)
+    array_refines {a} {b} r next = refines_unless (unchanged refl) λ nans.
+        plans_refine finish' finish _ _
+          (for_destination (from_array a) (from_array b) nans
+            λ ty own p typed. plans_alike alike ty own p typed nans (same_from_array r))
+          λ plan values made.
+            let (ty, _, planned) = bind_found is _ made in
+            let (value, found, is_plan) = bind_found (read later new b) _ planned in
+            by_value value found plan values is_plan
+      where
+        by_value : (value : Value)
+            → read later new b ≡ some value
+            → (plan : Plan) (values : List Value)
+            → plan_for later (λ _. some value) unit 0 (from_array (copy 0)) ≡ some plan
+            → Refines setting Q (finish' (plan.result values)) (finish (plan.result values))
+        by_value (aggregate (array_of lane count) variant fields) found plan values same =
+            subst
+              (λ (it : Plan).
+                Refines setting Q (finish' (it.result values)) (finish (it.result values)))
+              (some-injective _ plan same) (next lane count variant fields found)
+        by_value _ _ plan _ never = absurd (none-ne-some plan never)
+
+    -- The vector has the values of the items.
+    pub built_refines :
+        {from to : VectorOp} {C : Type 0} (value_of : C → Option Value) (items : List C) (ty : Ty)
+        (own : Concrete) (action : (lane_type : Ty) (count lane : ℕ) → Option Action)
+        → SameVector R Lanes from to
+        → bind (becomes_bytes from) (read earlier old) ≡ bind (becomes_bytes to) (read later new)
+        → ((nans : ℕ) → plan_for earlier old ty nans from ≡ build earlier old ty nans action)
+        → (was ≡ some ty) × (concrete earlier ty ≡ some (simd_of own (length items)))
+        → ((lane_type : Ty) (lane : ℕ) (it : C)
+            → own ≡ scalar lane_type
+            → get_elem? items lane ≡ some it
+            → Kept (action lane_type (length items) lane) (bind (value_of it) gives))
+        → ((lane_type : Ty) (values : List Value)
+            → traverse value_of items ≡ some values
+            → let value =
+                aggregate (simd_of (scalar lane_type) (length items)) 0 (to_values values) in
+              Refines setting Q (finish' value) (finish value))
+        → Refines setting Q
+            (run_vector later new is to finish')
+            (run_vector earlier old was from finish)
+    built_refines {from} {to} value_of items ty own action same bytes built (declared, typed) each
+          next =
+        refines_unless (unchanged (ap choose_nans bytes)) λ nans.
+          let planned =
+            ap (λ it. bind it λ u. plan_for earlier old u nans from) declared ∙ built nans in
+          source_is (ap (λ it. or_fault it >>= running finish) planned) (
+            by_lane nans own refl _ (
+              subst (λ it. SamePlan it (bind is λ u. plan_for later new u nans to)) planned
+                (for_destination from to nans λ u v p q. plans_alike alike u v p q nans same)))
+      where
+        running : {D : Type 0} → (Value → Code D) → Plan → Code D
+        running after plan = run_actions plan.lanes >>= λ it. after (plan.result it)
+
+        plan_of : Ty → Plan
+        plan_of it = record {
+          lanes = for_lanes (length items) (action it (length items));
+          result = λ values. aggregate (simd_of (scalar it) (length items)) 0 (to_values values);
+        }
+
+        by_plan : (it : Ty)
+            → own ≡ scalar it
+            → (other : Option Plan) → SamePlan (some (plan_of it)) other
+            → Refines setting Q
+                (or_fault other >>= running finish')
+                (or_fault (some (plan_of it)) >>= running finish)
+        by_plan _ _ none never = absurd never
+        by_plan it is_scalar (some q) (lanes, result) = target_is (pure-bind q _) (
+            source_is (pure-bind (plan_of it) _) (
+              refines_bind
+                (lanes_give value_of items _ lanes λ lane item. each it lane item is_scalar)
+                λ _ values (alike_values, found).
+                  target_is (λ i. finish' (sym result i (alike_values i))) (next it values found)))
+
+        by_lane : (nans : ℕ) (lane : Concrete)
+            → own ≡ lane
+            → (other : Option Plan) → SamePlan (build earlier old ty nans action) other
+            → Refines setting Q
+                (or_fault other >>= running finish')
+                (or_fault (build earlier old ty nans action) >>= running finish)
+        by_lane nans (scalar it) p other h =
+            let is_plan : build earlier old ty nans action ≡ some (plan_of it) = rw (typed, p) in
+            source_is (ap (λ found. or_fault found >>= running finish) is_plan)
+              (by_plan it p other (subst (λ found. SamePlan found other) is_plan h))
+        by_lane nans _ p _ _ =
+            let no_plan : build earlier old ty nans action ≡ none = rw (typed, p) in
+            source_is
+              (ap (λ found. or_fault found >>= running finish) no_plan
+                ∙ fault-bind (running finish))
+              refines_fault
+
+    pub shuffle_refines : {a b a' b' : Operand} (indices : Operand) (numbers : List ℕ)
+        → R a b
+        → R a' b'
+        → ((count lane : ℕ)
+            → Kept
+                (bind (bind (read earlier old indices) (lane_of count lane)) as_index)
+                (cond (eqb (length numbers) count) (get_elem? numbers lane) none))
+        → ((value : Value) → Refines setting Q (finish' value) (finish value))
+        → Refines setting Q
+            (run_vector later new is (shuffle b b' numbers) finish')
+            (run_vector earlier old was (shuffle_by a a' indices) finish)
+    shuffle_refines {a} {b} {a'} {b'} indices numbers r s known next =
+        refines_unless (unchanged refl) λ nans.
+          plans_refine finish' finish _ _
+            (for_destination (shuffle_by a a' indices) (shuffle b b' numbers) nans
+              λ ty own p typed. shuffles alike ty own p typed nans _ _ r s known)
+            λ plan values _. next (plan.result values)
+
+-- Both choose bits for the same NaNs, or the old operation has no plan.
+same_bytes :
+    {R : Operand → Operand → Type 0} {Lanes : Rvalue → Rvalue → Type 0} {from to : VectorOp}
+    (before after : Context) (old new : Locals)
+    → ((a b : Operand) → R a b → Kept (read before old a) (read after new b))
+    → SameVector R Lanes from to
+    → (bind (becomes_bytes from) (read before old) ≡ bind (becomes_bytes to) (read after new))
+      ⊎ ((ty : Ty) (nans : ℕ) → plan_for before old ty nans from ≡ none)
+same_bytes before _ old _ reads (same_reinterpret r) = elim (reads _ _ r) [
+  | was_faulty p ↦ inr λ ty nans. rw p
+  | unchanged p ↦ inl p
+]
+same_bytes before _ old _ reads (same_masked_store _ _ r) = elim (reads _ _ r) [
+  | was_faulty p ↦ inr λ ty nans. rw p
+  | unchanged p ↦ inl p
+]
+same_bytes before _ old _ reads (same_scatter _ _ r) = elim (reads _ _ r) [
+  | was_faulty p ↦ inr λ ty nans. rw p
+  | unchanged p ↦ inl p
+]
+same_bytes _ _ _ _ _ _ = inl refl
+
+pub vectors_refine :
+    {setting : Setting} {A B : Type 0} {Q : A → B → Type 0} {declarations : Declarations}
+    {old_terms new_terms : Environment} {old new : Locals} {was is : Option Ty}
+    {R : Operand → Operand → Type 0} {Lanes : Rvalue → Rvalue → Type 0} {from to : VectorOp}
+    (finish' : Value → Code A) (finish : Value → Code B)
+    → VectorsAlike declarations old_terms new_terms old new was is R Lanes
+    → SameVector R Lanes from to
+    → ((value : Value) → Refines setting Q (finish' value) (finish value))
+    → Refines setting Q
+        (run_vector (context_with declarations new_terms) new is to finish')
+        (run_vector (context_with declarations old_terms) old was from finish)
+vectors_refine {setting} {A} {B} {Q} {declarations} {old_terms} {new_terms} {old} {new} {was} {is}
+      {from} {to} finish' finish alike same next =
+    elim (same_bytes before after old new alike.reads same) [
+      | inl p ↦ refines_unless (unchanged (ap choose_nans p)) λ nans.
+          plans_refine finish' finish _ _
+            (for_destination alike from to nans
+              λ ty own p typed. plans_alike alike ty own p typed nans same)
+            λ plan values _. next (plan.result values)
+      | inr never ↦
+          any_nans _ _
+            λ nans. (λ i. or_fault (no_plan never nans was i) >>= running) ∙ fault-bind running
+    ]
+  where
+    before : Context
+    before = context_with declarations old_terms
+
+    after : Context
+    after = context_with declarations new_terms
+
+    running : Plan → Code B
+    running plan = run_actions plan.lanes >>= λ it. finish (plan.result it)
+
+    no_plan :
+        ((ty : Ty) (nans : ℕ) → plan_for before old ty nans from ≡ none)
+        → (nans : ℕ) (found : Option Ty)
+        → bind found (λ ty. plan_for before old ty nans from) ≡ none
+    no_plan _ _ none = refl
+    no_plan never nans (some ty) = never ty nans
+
+    any_nans : {t : Code A} (test : Bool) (k : ℕ → Code B)
+        → ((nans : ℕ) → k nans ≡ node fault)
+        → Refines setting Q t (cond test (node (choose ω pure)) (pure 0) >>= k)
+    any_nans true k faults =
+        source_is (node-bind (choose ω pure) k)
+          (drop_choice ω _ 0 (source_is (pure-bind 0 k ∙ faults 0) refines_fault))
+    any_nans false k faults = source_is (pure-bind 0 k ∙ faults 0) refines_fault

@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it takes to hand a promise to a new thread.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.alloc.specs.Heap use allocation
+from Rattle.std.specs.Concurrency.Notice use Promise
+from Rattle.std.specs.Concurrency.Spawning use MayOwe, MayRunDetached, child_thread, last_debts
+from RattleAssertions.Shares use whole
+from RattleDescriptions.Calls use Asked, ThisCall, panic
+from RattleDescriptions.Locking use MayWaitFor, Owes, paying
+from RattleDescriptions.Mode use Effects
+from RattleDescriptions.Rows use OneRowEach, Rows
+from RattleGenerated.Logic.Specs use BoundRule
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Atom use has_obligations
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula use Formula, Row, fatom, fown, fpoints, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fobservation
+from RattleOwnership.Model use Model
+from RattleOwnership.Name use Name, concrete_of
+from RattleOwnership.Needs use Home
+from RattleOwnership.Source use SourceType
+from RattleOwnership.Values use raw_pointer_type, unit_type
+from RattleSpecs.Accounts use Account, Thread, account_of
+from RattleSpecs.Tables use AreCovered
+from RattleSpecs.Thread use fthread
+from RattleSpecs.Threads use fwound_up
+from RattleTriples.Obligations use Obligation
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift
+from std.Option use Option
+from std.Path use ◌≡◌
+
+abbrev pub RuleFor {𝓁} : (Work Argument : Type 0) → Type (𝓁 + 1)
+RuleFor Work Argument =
+    BoundRule (ThisCall → Work → Argument → Type 𝓁) (ThisCall → Work → Argument → Effects {𝓁})
+      (ThisCall → Work → Argument → Unit {0} → Account → Type 𝓁)
+
+pub record MayHandOver (promise : Promise) (account : Account) : Type 0 where
+  pub may_move : promise.may_move ≡ true
+  pub is_its_own : Owes account promise.debt (paying promise.debt account).owes
+
+-- What the new thread knows as it starts. Its promise is a new debt of the same level.
+pub record WasHanded (old new : Promise) (account : Account) : Type 0 where
+  pub is_owed : new.debt.is_owed ≡ true
+  pub has_level : new.debt.level ≡ old.debt.level
+  pub is_its_own : Owes account new.debt (paying new.debt account).owes
+  pub stays : new.may_move ≡ false
+  pub may_wait : (level : ℕ) → level < old.debt.level → MayWaitFor level account
+
+mod _ {𝓁} {Work : Type 0} (rule : RuleFor {𝓁} Work Promise) (work : Work) where
+  pub record Keeps (call : ThisCall) (promise : Promise) (account : Account) : Type 𝓁 where
+    pub requires : rule.requires account call work promise
+    pub ends : rule.total_if account call work promise
+    pub pays : (after : Account)
+        → rule.ensures account call work promise tt after
+        → paying promise.debt account ≡ after
+
+  pub record WillKeep (old : Promise) : Type 𝓁 where
+    pub has_rule : rule.is_given ≡ true
+    pub keeps : (call : ThisCall) (new : Promise) (account : Account)
+        → WasHanded old new account
+        → Keeps call new account
+
+  abbrev pub MayPanic : (old : Promise) → Type 𝓁
+  MayPanic old =
+      (call : ThisCall) × (new : Promise) × (account : Account) × WasHanded old new account
+          × rule.allows call work new panic
+
+-- ---- The new thread's entry, which is private
+
+pub record Errand : Type 0 where
+  pub address : Pointer
+  pub work : Value
+  pub work_model : Model
+  pub argument : Value
+  pub argument_model : Model
+
+pub record Debtor : Type 0 where
+  pub id : ℕ
+  pub home : Home
+  pub debt : Obligation
+  pub farewell : Option Obligation
+
+abbrev pub debtor_with : Asked → Debtor → (debts : List Obligation) → Thread
+debtor_with asked it debts =
+    child_thread it.id it.home debts it.farewell asked.needs.alive.exit_level
+
+abbrev pub its_call_at : Asked → Ends → ThisCall
+its_call_at asked π = record { ends = π; lock_limit = asked.lock_limit; alive =
+    asked.ambient.alive; depth = asked.ambient.depth }
+
+mod _ {𝓁} (F A : SourceType {𝓁}) (rule : RuleFor {𝓁} F.Value A.Value) (asked : Asked) where
+  abbrev pub WillPay : Errand → Debtor → Ends → Type 𝓁
+  WillPay job it π =
+      let call = its_call_at asked π in
+      let before = account_of (debtor_with asked it [ it.debt ]) in
+      let work = F.decode π job.work_model in
+      let argument = A.decode π job.argument_model in
+      rule.requires before call work argument
+      × rule.total_if before call work argument
+      × AreCovered (rule.allows call work argument) asked.wanted.may
+      × ((after : Account) → rule.ensures before call work argument tt after
+      → account_of (debtor_with asked it []) ≡ after)
+
+  abbrev pub MayRunOwing : ⦃D : Declarations⦄ → Debtor → Type 0
+  MayRunOwing it =
+      (rule.is_given ≡ true) × (asked.wanted.is_total ≡ true)
+          × asked.lock_limit ≤ it.debt.futex.level × MayOwe asked it.farewell × MayRunDetached {𝓁} asked
+
+  mod _ ⦃D : Declarations⦄ (J : Name {𝓁}) where
+    abbrev pub ferrand : Errand → Debtor → Formula {𝓁}
+    ferrand job it =
+        fpoints (concrete_of J) whole job.address
+            (aggregate (concrete_of J) 0 (to_values [ job.work, job.argument ]))
+        ⋆ allocation J job.address 1
+        ⋆ fown F.name job.work_model job.work
+        ⋆ fown A.name job.argument_model job.argument
+        ⋆ fobservation (WillPay job it)
+
+    abbrev pub owing_row : Row {𝓁}
+    owing_row = record {
+      Ghost = Errand × (it : Debtor) × Lift {0, 𝓁} (MayRunOwing it);
+      claim = λ z. record { thread = z.1.id; fold = asked.needs.fold };
+      parameters = [ raw_pointer_type ];
+      result = unit_type;
+      pre = λ z arguments.
+          fgiven ([ ptr z.0.address ] ≡ arguments) (fthread (debtor_with asked z.1 [ z.1.debt ])
+              ⋆ ferrand z.0 z.1);
+      post = λ z _. fwound_up z.1.id z.1.home
+          ⋆ fatom (has_obligations z.1.id (last_debts z.1.farewell));
+    }
+
+abbrev pub runs_owing {𝓁} : ⦃D : Declarations⦄ (J : Name {𝓁}) (F A : SourceType {𝓁}) → RuleFor {𝓁} F.Value A.Value
+    → Rows {𝓁}
+runs_owing J F A rule asked = OneRowEach (Unit {𝓁}) λ _. owing_row F A rule asked J

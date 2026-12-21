@@ -1,0 +1,221 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The list that other threads free to.
+
+use super::Page;
+use super::word::{self, FULL, ONE, UNCOUNTED};
+use crate::segment;
+use crate::size::SEGMENT;
+use crate::stack::{self, Block, PENDING};
+use core::operations;
+
+/// How often a counted free is tried, while other threads change the word.
+const TRIES: usize = 4;
+
+/// This is `stack::push` for blocks that link from the first to the last, plus the case of a full page. It gives
+/// the word that it replaced. It calls no function, because a contract can't cover a caller that another thread
+/// may be spinning on.
+#[inline]
+pub unsafe fn free_remote(page: *mut Page, first: *mut Block, last: *mut Block) -> usize
+    ghost p: { specs.Page }
+    ghost more: { ℕ }
+    requires* { specs.fact (page ≡ specs.page_at p) }
+    requires* { specs.known p }
+    requires* { specs.chain p more first last }
+{
+    unsafe {
+        let offset = operations::addr(first) % SEGMENT;
+        let start = operations::addr(first) - offset;
+        let link = &raw mut (*last).next;
+        *link = operations::with_addr(last, PENDING);
+        let below = operations::swap(&raw mut (*page).thread_free, offset / 4 + UNCOUNTED);
+        if below != FULL {
+            operations::atomic_store(
+                link,
+                operations::with_addr(first, start + below % ONE / 4 * 16),
+            );
+        } else {
+            operations::atomic_store(link, operations::swap((*page).delayed_top, last));
+            operations::atomic_store(&raw mut (*page).delayed, last);
+        }
+        below
+    }
+}
+
+/// For a page that had no heap. This is what `word::out` then gives, or 0 if it may have lost the count.
+#[inline]
+pub unsafe fn free_counted(
+    page: *mut Page,
+    first: *mut Block,
+    last: *mut Block,
+    count: usize,
+) -> usize
+    ghost p: { specs.Page }
+    ghost more: { ℕ }
+    requires* { specs.fact ((page ≡ specs.page_at p) × (count ≡ more + 1)) }
+    requires* { specs.known p }
+    requires* { specs.chain p more first last }
+{
+    unsafe {
+        let top = &raw mut (*page).thread_free;
+        let offset = operations::addr(first) % SEGMENT;
+        let start = operations::addr(first) - offset;
+        let mut seen = operations::atomic_load(top);
+        let mut tries = TRIES;
+        while tries > 0 && seen != FULL {
+            (*last).next = operations::with_addr(first, start + word::offset(seen));
+            let new = word::pushed(seen, offset, count);
+            let found = operations::compare_exchange(top, seen, new);
+            if found == seen {
+                return word::out(new);
+            }
+            seen = found;
+            tries -= 1;
+        }
+        free_remote(page, first, last);
+        0
+    }
+}
+
+/// What `word::out` gives now.
+#[inline]
+pub unsafe fn out(page: *mut Page) -> usize
+    ghost p: { specs.Page }
+    ghost n: { ℕ }
+    requires* { specs.fact ((page ≡ specs.page_at p) × specs.IsPage p) }
+    requires* { specs.words p }
+    requires* { specs.life_share p n }
+    ensures* { specs.life_share p n }
+{
+    unsafe { word::out(operations::atomic_load(&raw const (*page).thread_free)) }
+}
+
+/// Before its heap gives it up. This is what `word::out` then gives.
+pub unsafe fn count_out(page: *mut Page) -> usize
+    ghost p: { specs.Page }
+    ghost bin: { ℕ }
+    requires* { specs.fact (page ≡ specs.page_at p) }
+    requires* { specs.words p }
+    requires* { specs.page_in p bin }
+    ensures* { specs.left_page p bin }
+{
+    unsafe {
+        let used = (*page).used;
+        let old = operations::fetch_add(&raw mut (*page).thread_free, word::more(used));
+        word::out_with(old, used)
+    }
+}
+
+/// Before a heap gets it.
+pub unsafe fn count_in(page: *mut Page)
+    ghost p: { specs.Page }
+    ghost bin: { ℕ }
+    requires* { specs.fact (page ≡ specs.page_at p) }
+    requires* { specs.words p }
+    requires* { specs.left_page p bin }
+    ensures* { specs.page_in p bin }
+{
+    unsafe { operations::fetch_add(&raw mut (*page).thread_free, word::less((*page).used)) };
+}
+
+/// Takes back what other threads freed, and refills `free` if it is empty.
+pub unsafe fn collect(page: *mut Page)
+    ghost p: { specs.Page }
+    requires* { specs.fact (page ≡ specs.page_at p) }
+    requires* { specs.words p }
+    requires* { specs.not_full p }
+    requires* { specs.some_blocks p }
+    ensures* { specs.not_full p }
+    ensures* { specs.some_blocks p }
+{
+    unsafe {
+        let top = &raw mut (*page).thread_free;
+        let seen = operations::atomic_load(top);
+        if seen != 0 {
+            let taken = operations::swap(top, 0);
+            if word::has_all(taken, (*page).used) {
+                // All of its blocks are back, so their links aren't read.
+                (*page).free = 0 as *mut Block;
+                (*page).local_free = 0 as *mut Block;
+                (*page).used = 0;
+                (*page).capacity = 0;
+                (*page).is_new = false;
+                return;
+            }
+            free_down_to(page, taken, operations::addr(segment::of(page as *mut u8)));
+        }
+
+        if operations::addr((*page).free) == 0 {
+            (*page).free = (*page).local_free;
+            (*page).local_free = 0 as *mut Block;
+        }
+    }
+}
+
+unsafe fn free_down_to(page: *mut Page, taken: usize, end: usize)
+    ghost p: { specs.Page }
+    requires* { specs.fact (page ≡ specs.page_at p) }
+    requires* { specs.pile (specs.freed_block p) end (specs.first_in p.segment taken) }
+    requires* { specs.some_blocks p }
+    ensures* { specs.some_blocks p }
+{
+    unsafe {
+        let segment = segment::of(page as *mut u8);
+        let mut block = operations::with_addr(
+            segment,
+            operations::addr(segment) + word::offset(taken),
+        ) as *mut Block;
+        while operations::addr(block) != end {
+            let next = stack::next(block);
+            (*block).next = (*page).local_free;
+            (*page).local_free = block;
+            (*page).used -= 1;
+            block = next;
+        }
+    }
+}
+
+/// This fails if another thread has just freed a block.
+pub unsafe fn mark_full(page: *mut Page, delayed: *mut *mut Block) -> bool
+    ghost p: { specs.Page }
+    ghost guest: { specs.Guest }
+    requires* { specs.fact (specs.IsPage p × (page ≡ specs.page_at p) × (delayed ≡ specs.delayed_top guest)) }
+    requires* { specs.words p }
+    requires* { specs.may_be_full p guest false }
+    requires* { specs.some_blocks p }
+    ensures* { specs.may_be_full p guest result }
+    ensures* { specs.some_blocks p }
+{
+    unsafe {
+        (*page).delayed_top = delayed;
+        (*page).delayed = operations::with_addr(0 as *mut Block, PENDING);
+        let is_full = operations::compare_exchange(&raw mut (*page).thread_free, 0, FULL) == 0;
+        (*page).is_full = is_full;
+        is_full
+    }
+}
+
+/// This waits for a delayed free that is under way.
+pub unsafe fn unmark_full(page: *mut Page)
+    ghost p: { specs.Page }
+    ghost guest: { specs.Guest }
+    requires* { specs.fact (page ≡ specs.page_at p) }
+    requires* { specs.words p }
+    requires* { specs.may_be_full p guest true }
+    requires* { specs.some_blocks p }
+    ensures* { specs.may_be_full p guest false }
+    ensures* { specs.some_blocks p }
+{
+    unsafe {
+        let taken = operations::swap(&raw mut (*page).thread_free, 0);
+        if taken != FULL {
+            free_down_to(
+                page,
+                taken,
+                operations::addr(stack::wait_for(&raw mut (*page).delayed)),
+            );
+        }
+        (*page).is_full = false;
+    }
+}

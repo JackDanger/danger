@@ -1,0 +1,123 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a proof by hand, or a call that takes a ghost variable, asks of the state.
+mod ByHand {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleChecker.Lowering {𝓁} use may_be_by_hand
+from RattleChecker.Places {𝓁} use
+    Spot, accessed, binding_of, changing, forgetting, is_alive, is_bound, is_free, is_writable,
+    setting
+from RattleChecker.Rules {𝓁} use
+    Rule, access_rule, and_then, is_a_variable's, isn't_ghost, may_drop, rule
+from RattleChecker.Rules.Cases {𝓁} use same_exact
+from RattleChecker.Rules.Flags {𝓁} use for_each_flag, may_test_flag
+from RattleChecker.Rules.Keyed use entries
+from RattleChecker.Steps {𝓁} use Binding, Case, DropCall, State, Variable, Where, a_case, binding
+from RattleChecker.Tables {𝓁} use
+    HandInfo, Region, Slot, Starring, Tables, a_flag, applied_to, callee, entered_region,
+    ghost_slot, has_a_local, if_debts, info, is_flag, returned_ghost, same_kind
+from RattleChecker.Tests use Test, always, find, for_every, is, isn't, passes, ◌&◌
+from RattleTyping.Loans {𝓁} use Loans, clean, has_key, loans_fit, moved_out
+from std.Bool use cond, not, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+mod _ (P : Tables) where
+  abbrev pub may_hand_over : State → List Region → Slot → Test
+  may_hand_over s regions it =
+      let b = binding_of s.variables it.variable in
+      is (is_bound s.variables it.variable)
+      & is (cond b.is_in_memory it.is_in_memory (not it.is_in_memory))
+      & same_kind b.kind (applied_to regions it.scheme)
+      & is_alive P s (entered_region P (applied_to regions it.scheme))
+      & for_every (λ (c : Case). cond it.is_full is_free is_writable c.loans) b.cases
+
+  abbrev pub has_ghost : State → Option Starring → Test
+  has_ghost _ none = always
+  has_ghost s (some it) =
+      may_hand_over s [] (ghost_slot it.variable it.on_return) & isn't (info P it.on_return).has_mir
+
+  abbrev pub has_debts : State → Test
+  has_debts s = has_ghost s (if_debts P.starring)
+
+  -- It can be taken out and put back.
+  abbrev pub may_read_ghost : State → Option Starring → Test
+  may_read_ghost _ none = always
+  may_read_ghost s (some it) =
+      has_ghost s (some it)
+      & for_every (λ (c : Case). is (loans_fit clean c.loans) & same_exact clean c.loans)
+          (binding_of s.variables it.variable).cases
+
+  abbrev pub may_read_account : State → Test
+  may_read_account s = may_read_ghost s (if_debts P.starring)
+
+  -- For a call at a place, with the states before the step and after its access.
+  abbrev pub keeps_account : Where → (before after : State) → Test
+  keeps_account w before after =
+      may_read_account before & isn't_ghost P w.variable (if_debts P.starring) & has_debts after
+
+  abbrev pub inputs_rule : List Region → List Slot → State → Rule
+  inputs_rule _ [] s = rule always s
+  inputs_rule regions (it ∷ rest) s =
+      and_then (rule (may_hand_over s regions it) (forgetting it.variable s))
+        (inputs_rule regions rest)
+
+  abbrev pub slot_binding : List Region → Slot → Binding
+  slot_binding regions it =
+      binding (applied_to regions it.scheme) it.is_in_memory
+        [ a_case [] (cond it.is_full clean moved_out) ]
+
+  abbrev pub outputs_rule : List Region → List Slot → State → Rule
+  outputs_rule _ [] s = rule always s
+  outputs_rule regions (it ∷ rest) s = and_then (outputs_rule regions rest s) λ now.
+      rule (isn't (is_flag P it.variable)) (setting it.variable (slot_binding regions it) now)
+
+  abbrev pub lending_rule : (ghost : Variable) (type returned : ℕ) → Test → State → Rule
+  lending_rule ghost type returned test s =
+      let it = ghost_slot ghost type in
+      rule
+        (may_hand_over s [] it
+          & isn't (info P type).has_mir
+          & isn't (is_flag P ghost)
+          & isn't (info P returned).has_mir
+          & test)
+        (setting ghost (slot_binding [] (ghost_slot ghost returned)) (forgetting ghost s))
+
+  abbrev pub ghost_drop_rule : (ghost : Variable) → Where → DropCall → (left : Loans) → State → Rule
+  ghost_drop_rule ghost w it left s =
+      let f = callee P it.callee in
+      let access = changing is_free left in
+      let after = accessed access w (forgetting ghost s) in
+      let test = λ (t : Spot). may_drop P after it t & for_every (is_alive P after) it.regions in
+      let may = (access_rule P access w test (forgetting ghost s)).test in
+      rule (lending_rule ghost f.ghost (returned_ghost f) may s).test
+        (setting ghost (slot_binding [] (ghost_slot ghost (returned_ghost f))) after)
+
+  abbrev pub owner_of_flag : (local : ℕ) → Variable
+  owner_of_flag x = elim (find P.locals x) [ a_flag its ↦ its | _ ↦ 0 ]
+
+  abbrev pub is_assigned : State → (local : ℕ) → Test
+  is_assigned s x =
+      is (passes (is_a_variable's P s x) || passes (may_test_flag P (owner_of_flag x) x s))
+
+  abbrev pub are_flags_kept : (kept : List ℕ) → Case → Test
+  are_flags_kept kept = for_each_flag λ flag. is (has_key kept flag)
+
+  abbrev pub is_kept : (kept : List ℕ) → Variable × Binding → Test
+  is_kept kept y =
+      is (not (has_a_local P y.1.is_in_memory y.1.kind.type) || has_key kept y.0)
+      & for_every (are_flags_kept kept) y.1.cases
+
+  abbrev pub hand_rule : HandInfo → List Region → State → Rule
+  hand_rule it regions s =
+      let taken = inputs_rule regions it.inputs s in
+      let given = outputs_rule regions it.outputs taken.after in
+      rule
+        (for_every (is_alive P s) regions
+          & taken.test
+          & for_every (is_assigned taken.after) it.kept
+          & for_every (is_kept it.kept) (entries taken.after.variables)
+          & given.test
+          & is (may_be_by_hand it.code))
+        (record s { variables = given.after.variables })

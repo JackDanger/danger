@@ -1,0 +1,276 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each way out of a body is safe, if it is safe where it stops.
+mod Exits {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleChecker.Async.Lowering {𝓁} use task_code
+from RattleChecker.Async.Rules {𝓁} use task_rule
+from RattleChecker.Checking {𝓁} use
+    Exit, Fate, Way, all_meet, asks, check, exits, falls, goes_on, going_past, is_wrong, left_from,
+    may_leave_opening, meets_fate, opened, opens, out_of_arm, out_of_block, returns, stops,
+    with_fate, without_openings
+from RattleChecker.Goals {𝓁} use
+    Arrives, Cut, JumpGoals, KeepsPolling, Models, ReturnGoals, TaskGoals, WithAwait, outer_sizes,
+    size_again
+from RattleChecker.Invariant {𝓁} use
+    Always, Around, Holds, Safe, World, ahead, context_of, with_address
+from RattleChecker.Lowering {𝓁} use code, opening_code, operand_of
+from RattleChecker.Meaning {𝓁} use Laws, Scene, When
+from RattleChecker.Proofs.Invariant.Retyping {𝓁} use safe_arriving
+from RattleChecker.Proofs.Tests {𝓁} use never_both
+from RattleChecker.Steps {𝓁} use
+    Argument, Jump, Label, Opening, State, Steps, TaskStep, is_await, new_resident, tables_inside
+from RattleChecker.Tests use Passes, Table, find, for_every
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Pointer, Value
+from RattleOwnership.Builtin {𝓁} use HasBuiltins
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleSep.Statements.Control {𝓁} use
+    Focus, Stack, about, advance_by, before_body, before_join, from_settled, in_block, in_function,
+    in_loop, to_exit, to_go_on, to_return
+from RattleSep.Statements.Symbolic use Assigned, operand_in
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use second
+from RattleTyping.Context {𝓁} use Context, Derivation, Typing
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use refl, transport, ◌≡◌
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
+  pub onward : {X : Typing} {Γ : Context} {A : Assigned} (focus : Focus) (stack : Stack)
+      → ((n : ℕ) → Derivation X Γ (A, ahead n focus stack))
+      → (n : ℕ) → Derivation X Γ (A, advance_by n (about focus stack))
+  onward focus stack next zero = record {
+    it = λ ended. record { it = from_settled focus stack ((next 31).it ended).it };
+  }
+  onward focus stack next (suc n) = next n
+
+  -- What a body is inside of.
+  pub record Outside : Type (𝓁 + 2) where
+    pub around : Around
+    pub stack : Stack
+    pub sizes : List ℕ
+
+  abbrev pub before_code : Mir.Body → Outside → Outside
+  before_code rest it = record it { stack = before_body rest it.stack }
+
+  abbrev pub focus_of : Way → (returned : Value) → Focus
+  focus_of (falls _) _ = to_go_on
+  focus_of (exits depth _) _ = to_exit depth
+  focus_of _ r = to_return r
+
+  abbrev pub has_storage : Stack → Bool
+  has_storage in_function = false
+  has_storage (before_body _ s) = has_storage s
+  has_storage (in_block s) = has_storage s
+  has_storage (in_loop _ s) = has_storage s
+  has_storage (before_join _ s) = has_storage s
+  has_storage _ = true
+
+  -- No variable is on the stack at an `await`.
+  abbrev pub MayAsk : Outside → TaskStep → Type 0
+  MayAsk it step = is_await step ≡ true → (has_storage it.stack ≡ false) × ([] ≡ it.around.storages)
+
+  mod _ {Z : Scene} (laws : Laws Z) (cuts : Table Cut) where
+    abbrev pub Carries : Way → Assigned → (returned : Value) → Type 0
+    Carries (returns a) A r = operand_in A (operand_of a) ≡ some (Z.typing.frame.result, r)
+    Carries _ _ _ = Unit {0}
+
+    -- On the way to a loop's head, the measure is known as a plain number.
+    abbrev pub Lands : Jump → (sizes : List ℕ) (size : ℕ) → Ends → Models → Type 𝓁
+    Lands jump sizes size π all =
+        JumpGoals Z.claims cuts jump sizes π all
+        × When jump.is_to_head
+            (size_again (find cuts jump.label) (outer_sizes jump.loops sizes) all ≡ size)
+
+    abbrev pub WayGoals : Way → (sizes : List ℕ) (size : ℕ) → Ends → Models → Type 𝓁
+    WayGoals (falls jump) sizes size = Lands jump sizes size
+    WayGoals (exits _ jump) sizes size = Lands jump sizes size
+    WayGoals (returns a) _ _ = ReturnGoals Z.claims a
+    WayGoals _ _ _ = λ _ _. Unit {𝓁}
+
+    abbrev pub LeavesSafely : Outside → Way → State → Type (𝓁 + 2)
+    LeavesSafely it way s =
+        (size : ℕ) (r : Value) (W : World)
+        → Holds laws s it.around W
+        → Carries way W.assigned r
+        → Always W (WayGoals way it.sizes size)
+        → (n : ℕ)
+        → Derivation Z.typing (context_of Z s it.around W [])
+            (W.assigned, ahead n (focus_of way r) it.stack)
+
+    abbrev pub TaskIsSound : TaskStep → State → Type (𝓁 + 2)
+    TaskIsSound step s =
+        (outside : Outside) (Next : List ℕ → Ends → Models → Type 𝓁) (rest : Mir.Body)
+        → let it = task_rule Z.tables step s in
+          MayAsk outside step
+          → Passes it.test
+          → WithAwait step (λ a. KeepsPolling Z.claims cuts a Next) (Unit {𝓁})
+          → ((p : Pointer) (n : ℕ)
+              → Safe laws it.after (with_address (new_resident step) p outside.around)
+                  (Next outside.sizes) (ahead n to_go_on (before_body rest outside.stack)))
+          → (n : ℕ)
+          → Safe laws s outside.around
+              (λ π all. TaskGoals Z.claims cuts step outside.sizes π all Next)
+              (ahead n to_go_on (before_body (task_code Z.tables step rest) outside.stack))
+
+    abbrev pub AllLeaveSafely : Outside → List Exit → Type (𝓁 + 2)
+    AllLeaveSafely _ [] = Unit {𝓁 + 2}
+    AllLeaveSafely it (e ∷ rest) = LeavesSafely it e.0 e.1 × AllLeaveSafely it rest
+
+    pub record OpeningIsSound (it : Opening) (body : Steps) : Type (𝓁 + 2) where
+      pub proof : (s : State) (original rest : Mir.Body) (outside : Outside)
+          → let P = tables_inside Z.tables it in
+            let inside =
+              opened Z.tables it s (check P (λ label. (find cuts label).measured) body) in
+            Passes inside.test
+            → AllLeaveSafely (before_code rest outside) (left_from it inside.exits)
+            → (n : ℕ)
+            → Safe laws s outside.around ((find cuts it.start).Known outside.sizes) (
+                ahead n to_go_on
+                  (before_body (opening_code it (code P body original) rest) outside.stack))
+
+    abbrev pub ExitIsSafe : Outside → Way → State → Type (𝓁 + 2)
+    ExitIsSafe it (asks step s) _ = MayAsk it step × TaskIsSound step s
+    ExitIsSafe _ (opens it body) _ = OpeningIsSound it body
+    ExitIsSafe it way s = LeavesSafely it way s
+
+    abbrev pub AreSafe : Outside → List Exit → Type (𝓁 + 2)
+    AreSafe _ [] = Unit {𝓁 + 2}
+    AreSafe it (e ∷ rest) = ExitIsSafe it e.0 e.1 × AreSafe it rest
+
+    abbrev pub OpeningsAreSound : List Exit → Type (𝓁 + 2)
+    OpeningsAreSound [] = Unit {𝓁 + 2}
+    OpeningsAreSound ((opens it body, _) ∷ rest) = OpeningIsSound it body × OpeningsAreSound rest
+    OpeningsAreSound (_ ∷ rest) = OpeningsAreSound rest
+
+    pub with_openings : (it : Outside) (all : List Exit)
+        → OpeningsAreSound all
+        → AreSafe it (without_openings all)
+        → AreSafe it all
+    with_openings _ [] _ _ = tt
+    with_openings it ((opens _ _, _) ∷ rest) each h = (each.0, with_openings it rest each.1 h)
+    with_openings it (_ ∷ rest) each h = (h.0, with_openings it rest each h.1)
+
+    pub all_leave_safely : (outside : Outside) (it : Opening) (all : List Exit)
+        → Passes (for_every (may_leave_opening Z.tables it) all)
+        → AreSafe outside (left_from it all)
+        → AllLeaveSafely outside (left_from it all)
+    all_leave_safely _ _ [] _ _ = tt
+    all_leave_safely _ _ ((asks _ _, _) ∷ _) test _ = never_both refl test.0.0
+    all_leave_safely _ _ ((opens _ _, _) ∷ _) test _ = never_both refl test.0.0
+    all_leave_safely outside it (_ ∷ rest) test h =
+        (h.0, all_leave_safely outside it rest test.1 h.1)
+
+    pub each_list : (it : Outside) (first second : List Exit)
+        → AreSafe it (first ++ second)
+        → AreSafe it first × AreSafe it second
+    each_list it [] second h = (tt, h)
+    each_list it (_ ∷ rest) second h =
+        let later = each_list it rest second h.1 in ((h.0, later.0), later.1)
+
+    abbrev pub FateIsSafe : Outside → State → Fate → Type (𝓁 + 2)
+    FateIsSafe it s (goes_on way) = ExitIsSafe it way s
+    FateIsSafe _ _ _ = Unit {𝓁 + 2}
+
+    one_fate : (it : Outside) (s : State) (later : List Exit) (fate : Fate)
+        → AreSafe it (with_fate s later fate)
+        → FateIsSafe it s fate × AreSafe it later
+    one_fate it s later (stops _) h = (tt, h)
+    one_fate it s later (goes_on _) h = h
+    one_fate it s later is_wrong h = (tt, h)
+
+    pub later_are_safe : (it : Outside) (fate : Way → Fate) (all later : List Exit)
+        → AreSafe it (going_past fate all later)
+        → AreSafe it later
+    later_are_safe it fate [] later h = h
+    later_are_safe it fate (e ∷ rest) later h =
+        later_are_safe it fate rest later
+          (one_fate it e.1 (going_past fate rest later) (fate e.0) h).1
+
+    abbrev pub Passage :
+        (inner outer : Outside) → (Way → Fate) → (is_to_head : Bool) → Label → State → Type (𝓁 + 2)
+    Passage inner outer fate is_to_head label stated =
+        (way : Way) (s : State)
+        → Passes (meets_fate is_to_head label stated s (fate way))
+        → FateIsSafe outer s (fate way)
+        → ExitIsSafe inner way s
+
+    pub all_are_safe :
+        (inner outer : Outside) (fate : Way → Fate) (is_to_head : Bool) (label : Label)
+        (stated : State) (all later : List Exit)
+        → Passage inner outer fate is_to_head label stated
+        → Passes (all_meet fate is_to_head label stated all)
+        → AreSafe outer (going_past fate all later)
+        → AreSafe inner all
+    all_are_safe _ _ _ _ _ _ [] _ _ _ _ = tt
+    all_are_safe inner outer fate is_to_head label stated (e ∷ rest) later passage test h =
+        let parts = one_fate outer e.1 (going_past fate rest later) (fate e.0) h in
+        (passage e.0 e.1 test.0 parts.0,
+          all_are_safe inner outer fate is_to_head label stated rest later passage test.1 parts.1)
+
+    -- ---- Joins
+
+    mod _ (outer : Outside) (rest : Mir.Body) where
+      pub exit_past_code : (depth : ℕ) (jump : Jump) (s : State)
+          → ExitIsSafe outer (exits depth jump) s
+          → ExitIsSafe (before_code rest outer) (exits depth jump) s
+      exit_past_code zero jump s h size r W holds carries goal =
+          onward (to_exit 0) outer.stack (h size r W holds carries goal)
+      exit_past_code (suc depth) jump s h size r W holds carries goal =
+          onward (to_exit (suc depth)) outer.stack (h size r W holds carries goal)
+
+      pub return_past_code : (a : Argument) (s : State)
+          → ExitIsSafe outer (returns a) s
+          → ExitIsSafe (before_code rest outer) (returns a) s
+      return_past_code a s h size r W holds carries goal =
+          onward (to_return r) outer.stack (h size r W holds carries goal)
+
+      mod _ (label : Label) (stated : State)
+          (next : (n : ℕ)
+            → Safe laws stated outer.around
+                ((find cuts label).Known outer.sizes)
+                (ahead n to_go_on (before_body rest outer.stack))) where
+        stops_safely : (jump : Jump) (s : State)
+            → Passes (meets_fate false label stated s (stops jump))
+            → ExitIsSafe (before_code rest outer) (falls jump) s
+        stops_safely jump s ((is_its, (no_loops, is_forward)), weakens) _ _ W holds _ goal n =
+            safe_arriving laws s outer.around stated ((find cuts label).Known outer.sizes)
+              (ahead n to_go_on (before_body rest outer.stack)) weakens (next n) W holds
+              λ π facts.
+                transport
+                  (λ i.
+                    Arrives Z.claims cuts (is_forward i) (is_its i)
+                      (outer_sizes (no_loops i) outer.sizes) π (W.models π))
+                  (goal π facts).0
+
+        pub through_arm : Passage (before_code rest outer) outer out_of_arm false label stated
+        through_arm (falls jump) s test _ = stops_safely jump s test
+        through_arm (exits depth jump) s _ h = exit_past_code depth jump s h
+        through_arm (asks _ _) _ _ h = h
+        through_arm (opens _ _) _ _ h = h
+        through_arm (returns a) s _ h = return_past_code a s h
+
+        pub through_block :
+            Passage
+              (record outer { stack = in_block (before_body rest outer.stack) })
+              outer out_of_block false label stated
+        through_block (falls jump) s test _ = λ size r W holds carries goal.
+            onward to_go_on (before_body rest outer.stack)
+              (stops_safely jump s test size r W holds tt goal)
+        through_block (exits zero jump) s test _ = λ size r W holds carries goal.
+            onward to_go_on (before_body rest outer.stack)
+              (stops_safely jump s test size r W holds tt goal)
+        through_block (exits (suc depth) jump) s _ h = λ size r W holds carries goal.
+            onward (to_exit depth) (before_body rest outer.stack)
+              (exit_past_code depth jump s h size r W holds carries goal)
+        through_block (asks _ _) _ _ h = h
+        through_block (opens _ _) _ _ h = h
+        through_block (returns a) s _ h = λ size r W holds carries goal.
+            onward (to_return r) (before_body rest outer.stack)
+              (return_past_code a s h size r W holds carries goal)

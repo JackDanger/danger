@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A typed body: what type checking hands to the borrow checker, the proof generator and lowering.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.body.specs.Types use Access, Arguments, Table, Ty, Variance, Witness
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use BinaryOp, FunctionId, StaticId, TraitId, UnaryOp
+from native.List use get_elem?
+from std.Bool use Bool
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+
+-- Parameters, `let`s and temporaries are numbered from zero, with the parameters first.
+abbrev pub Variable : Type 0
+Variable = ℕ
+
+-- Each step has the type of the place that it leads to.
+pub data Place : Type 0 where
+  variable : Variable → Place
+  deref : Place → Ty → Place
+  field : Place → (index : ℕ) → Ty → Place
+  payload : Place → (variant index : ℕ) → Ty → Place  -- a field of a packed type
+  element : Place → (index : Variable) → Ty → Place  -- of an array or a slice
+
+-- An operand's variable lives in a local, as does a statement's destination.
+pub data Operand : Type 0 where
+  copy move : Variable → Operand
+  constant : Ty → (bits : ℕ) → Operand
+
+pub data Callee : Type 0 where
+  function : FunctionId → Arguments → Callee
+  -- These arguments are the method's own.
+  method : Witness → TraitId → (index : ℕ) → Arguments → Callee
+  -- Through the first argument's table, or a part of it, such as a supertrait's. That argument is a
+  -- `RefDyn`, a `MutDyn`, or a `BoxDyn`, which the call frees.
+  dyn_method : (in_part : Option ℕ) → TraitId → (index : ℕ) → Arguments → Callee
+  indirect : Variable → Callee
+
+pub data Rvalue : Type 0 where
+  operand : Operand → Rvalue
+  read take : Place → Rvalue  -- a copy, and a move
+  borrow : Access → Place → Rvalue  -- an `owning` borrow is a move
+  address : Place → Rvalue  -- `&raw`
+  variant_of : Place → Rvalue
+  const_value : Ty → Rvalue
+  borrow_static thread_local : StaticId → Rvalue  -- each a `&'static T`
+  unary : UnaryOp → Operand → Rvalue
+  binary : BinaryOp → (left right : Operand) → Rvalue
+  -- These give a value of the destination's type.
+  cast : Operand → Rvalue  -- between scalars, or among raw pointers and `usize`
+  construct : (variant : ℕ) (fields : List Operand) → Rvalue
+  repeat : Operand → (length : Ty) → Rvalue  -- `[value; length]`
+  to_slice : Operand → (length : Ty) → Rvalue
+  reborrow : Place → Rvalue  -- a slice's or a `dyn`'s two words, as `&*` and `&mut *` give them
+  -- A library's `Table<T, dyn ..>`, from which it builds a pointer such as `Box<dyn ..>`.
+  to_table : Witness → (markers : List Witness) → Rvalue
+  to_pointer : Callee → Rvalue
+
+-- A step of the source that does nothing at run time.
+pub data Note : Type 0 where
+  prove : (clause : ℕ) → Note
+  mention : Place → Note  -- `let _ = place`
+  ascribe : Place → Variance → Ty → Note  -- a type as its author wrote it
+  requires : Place → Witness → Note  -- a bound on its type, as a copy needs
+  ends : Variable → Note  -- no reference to it may be used after this, even by a drop
+  freeze : Variable → Place → Note  -- a guard can't change the place while the variable is in use
+  -- A shared loan while the variable is in use, before a two-phase `&mut` as in `v.push(v.len())`.
+  reserves : Variable → Place → Note
+  might_exit : (depth : ℕ) → Note  -- what a later arm may assume, however patterns are compiled
+  finds : Variable → Note  -- it is in a coroutine's frame, and is about to be used
+
+-- Where a statement came from, for errors and for the names of goals.
+pub record Site : Type 0 where
+  pub start : ℕ
+  pub length : ℕ
+  pub name : String  -- a label, or the variable that it tests or that its value goes to
+
+mutual
+  pub data Statement : Type 0 where
+    assign : (destination : Variable) → Rvalue → Statement
+    call : (destination : Variable) → Callee → List Operand → Statement
+    write : Place → Operand → Statement  -- doesn't drop the old value
+    -- Drops the old value first. The place is always full: it is borrowed, or inside one that is full.
+    replace : Place → Operand → Witness → Statement
+    -- Takes apart a value of a packed type, so that each field can be moved or dropped on its own.
+    unpack : Place → (variant : ℕ) → Statement
+    drop : Place → Witness → Statement  -- does nothing if the place is flagged and empty
+    scope : List Variable → Body → Statement  -- the variables start empty, and end with the body
+    -- Control flow is MIR's. A scope doesn't count towards an `exit`'s depth.
+    branch : (condition : Operand) (on_true on_false : Body) → Statement
+    switch : Place → Arms → Statement  -- on an enum's variant, or an integer in a local
+    block loop : Body → Statement
+    exit : (depth : ℕ) → Statement
+    return : Operand → Statement
+    abort unreachable : Statement
+    -- Polls `future` until it is ready, and finishes it. Only the `kept` variables outlast it, and dropping the coroutine
+    -- meanwhile runs `on_cancel`. States count from 1, and only lowering uses the local `polled`.
+    await : (destination future polled : Variable)
+        → Witness
+        → (state : ℕ) (kept : List Variable) (on_cancel : Body) → Statement
+    note : Note → Statement
+
+  -- A point is a statement's number, counting in the order that they are written.
+  pub data Body : Type 0 where
+    skip : Body
+    seq : Site → Statement → Body → Body
+
+  pub data Arms : Type 0 where
+    arm : (keys : List ℕ) → Body → Arms → Arms
+    otherwise : Body → Arms
+
+pub data Home : Type 0 where
+  in_local : Home  -- it has no address
+  on_stack : Home
+  in_frame : Home  -- in a coroutine, across an `await`
+
+pub record Declaration : Type 0 where
+  pub site : Site  -- a temporary's name is empty
+  pub ty : Ty
+  pub is_mutable : Bool
+  pub is_pinned : Bool
+  pub home : Home
+
+pub record Function : Type 0 where
+  pub table : Table
+  pub parameter_count : ℕ
+  pub result : Ty
+  pub variables : List Declaration
+  pub flagged : List Place  -- what may be full or empty where it is dropped
+  pub must_move : List Place  -- what isn't `Copy` and is never dropped
+  pub body : Body
+
+-- An `async` body. The function's parameters are the captures, and its result is the output.
+pub record Coroutine : Type 0 where
+  pub function : Function
+  pub frame : Ty
+  pub poll : Ty  -- `Poll<Output>`
+  pub fields : List Variable  -- the parameters, and then all else that is kept and not shared
+  -- Variables that take turns in one field, with a type that has room for each. If the first is a
+  -- parameter, the others have its type or that of a field of it. They use its field, so the slot needs
+  -- no room.
+  pub shared : List (Ty × List Variable)
+  pub is_linear : Bool  -- if so it can't be dropped, and no `on_cancel` is used
+  pub on_cancel : Body  -- drops the parameters, if it is never polled
+
+abbrev pub type_of : Function → Place → Option Ty
+type_of f (variable x) = bind (get_elem? f.variables x) λ declaration. some declaration.ty
+type_of _ (deref _ ty) = some ty
+type_of _ (field _ _ ty) = some ty
+type_of _ (payload _ _ _ ty) = some ty
+type_of _ (element _ _ ty) = some ty
+
+abbrev pub root_of : Place → Variable
+root_of (variable x) = x
+root_of (deref base _) = root_of base
+root_of (field base _ _) = root_of base
+root_of (payload base _ _ _) = root_of base
+root_of (element base _ _) = root_of base
+
+abbrev pub operand_type : Function → Operand → Option Ty
+operand_type f (copy x) = type_of f (variable x)
+operand_type f (move x) = type_of f (variable x)
+operand_type _ (constant ty _) = some ty
+
+abbrev pub home_of : Function → Variable → Option Home
+home_of f x = bind (get_elem? f.variables x) λ declaration. some declaration.home
+
+-- Every statement, in the order of their points.
+abbrev mutual
+  pub statements : Body → List Statement
+  statements skip = []
+  statements (seq _ first rest) = first ∷ inside first ++ statements rest
+
+  pub inside : Statement → List Statement
+  inside (scope _ body) = statements body
+  inside (branch _ on_true on_false) = statements on_true ++ statements on_false
+  inside (switch _ arms) = in_arms arms
+  inside (block body) = statements body
+  inside (loop body) = statements body
+  inside (await _ _ _ _ _ _ on_cancel) = statements on_cancel
+  inside _ = []
+
+  pub in_arms : Arms → List Statement
+  in_arms (otherwise body) = statements body
+  in_arms (arm _ body rest) = statements body ++ in_arms rest

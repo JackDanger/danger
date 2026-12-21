@@ -1,0 +1,385 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Binary floating point. An operation unpacks its operands, computes the exact rational result,
+-- and rounds it once. SDM 1 4.8 and 4.9.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareInt, compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, DecidableEq, Int, List, Nat, [], addNat, divNat, eqBool, eqNat, false, modNat, mulNat, none,
+  ofDiscrete, some, subBits, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+  ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{FloatException, FloatException-isEarly, Mxcsr, RoundMode, eqFloatException}
+use X86.Std.Int
+use X86.Std.List
+use X86.Std.Nat
+
+-- Widths of the exponent and fraction fields.
+pub record FloatFormat : Type 0 where
+  pub exponent : Nat
+  pub fraction : Nat
+
+abbrev pub FloatFormat-width : (t : FloatFormat) → Nat
+FloatFormat-width t = 1 + t.exponent + t.fraction
+
+-- A result with the exceptions that computing it raised.
+pub record FloatResult (n : Nat) : Type 0 where
+  pub value : Bits n
+  pub raised : List FloatException
+
+-- A finite magnitude is a number of units; the unit is the smallest subnormal.
+pub data FloatValue : Type 0 where
+  finite : (negative : Bool) (units : Nat) → FloatValue
+  infinity : (negative : Bool) → FloatValue
+  nan : (signaling : Bool) → FloatValue
+
+instance abbrev pub eqFloatValue : DecidableEq FloatValue
+eqFloatValue = ofDiscrete (hlevel Nat.discreteNat)
+
+-- The exact result of an operation on operands that are not NaN. A ratio counts units.
+pub data ExactResult : Type 0 where
+  ratio : (negative : Bool) (numerator denominator : Nat) → ExactResult
+  infinite : (negative : Bool) → ExactResult
+  dividedByZero : (negative : Bool) → ExactResult
+  invalid : ExactResult
+
+pub data FloatOrder : Type 0 where
+  less equal greater unordered : FloatOrder
+
+instance abbrev pub eqFloatOrder : DecidableEq FloatOrder
+eqFloatOrder = ofDiscrete hlevel
+
+abbrev pub half : FloatFormat
+half = record { exponent = 5; fraction = 10 }
+
+abbrev pub bfloat16 : FloatFormat
+bfloat16 = record { exponent = 8; fraction = 7 }
+
+abbrev pub single : FloatFormat
+single = record { exponent = 8; fraction = 23 }
+
+abbrev pub double : FloatFormat
+double = record { exponent = 11; fraction = 52 }
+
+unfoldable pub raisedIf : (b : Bool) (e : FloatException) → List FloatException
+raisedIf b e = if b then [ e ] else []
+
+-- The number one, in units.
+unfoldable pub one : (t : FloatFormat) → Nat
+one t = 2 ^ (2 ^ (t.exponent - 1) - 2 + t.fraction)
+
+unfoldable pub smallestNormal : (t : FloatFormat) → Nat
+smallestNormal t = 2 ^ t.fraction
+
+-- The encoding of infinity without its sign.
+unfoldable pub infinityCode : (t : FloatFormat) → Nat
+infinityCode t = (2 ^ t.exponent - 1) * 2 ^ t.fraction
+
+unfoldable pub pack : (t : FloatFormat) (negative : Bool) (code : Nat) → Bits (FloatFormat-width t)
+pack t negative code =
+    Bits.setBit (Bits.ofNat (FloatFormat-width t) code) (FloatFormat-width t - 1) negative
+
+unfoldable pub isInfinity : (t : FloatFormat) (x : Bits (FloatFormat-width t)) → Bool
+isInfinity t x = Bits.field x 0 (FloatFormat-width t - 1) == infinityCode t
+
+unfoldable pub quiet :
+    (t : FloatFormat) (x : Bits (FloatFormat-width t)) → Bits (FloatFormat-width t)
+quiet t x = Bits.setBit x (t.fraction - 1) true
+
+-- The result of a masked invalid operation.
+unfoldable pub defaultNan : (t : FloatFormat) → Bits (FloatFormat-width t)
+defaultNan t = quiet t (pack t true (infinityCode t))
+
+unfoldable pub unpack : (t : FloatFormat) (c : Mxcsr) (x : Bits (FloatFormat-width t)) → FloatValue
+unpack t c x =
+    let e = Bits.field x t.fraction t.exponent in
+    let m = Bits.field x 0 t.fraction in
+    if e == 0 then finite (Bits.msb x) (if c.denormalsAreZero then 0 else m)
+    else if e + 1 != 2 ^ t.exponent then finite (Bits.msb x) ((smallestNormal t + m) * 2 ^ (e - 1))
+    else if m == 0 then infinity (Bits.msb x)
+    else nan (! Bits.bit x (t.fraction - 1))
+
+unfoldable pub subnormal : (t : FloatFormat) → FloatValue → Bool
+subnormal t (finite _ units) = units != 0 && units <ᵇ smallestNormal t
+subnormal t _ = false
+
+-- `x`, or zero if it is a denormal that is read as zero.
+unfoldable pub asRead :
+    (t : FloatFormat) (c : Mxcsr) (x : Bits (FloatFormat-width t)) → Bits (FloatFormat-width t)
+asRead t c x =
+    if c.denormalsAreZero && Bits.field x t.fraction t.exponent == 0
+    then pack t (Bits.msb x) 0
+    else x
+
+unfoldable pub isNan : FloatValue → Bool
+isNan (nan _) = true
+isNan _ = false
+
+unfoldable pub isSignaling : FloatValue → Bool
+isSignaling (nan signaling) = signaling
+isSignaling _ = false
+
+-- The mode rounds every inexact magnitude of this sign up.
+unfoldable pub away : (negative : Bool) → RoundMode → Bool
+away negative RoundMode.down = negative
+away negative RoundMode.up = ! negative
+away negative _ = false
+
+-- `a / b` rounded to a whole number.
+unfoldable pub roundDiv : (mode : RoundMode) (negative : Bool) (a b : Nat) → Nat
+roundDiv mode negative a b =
+    let twice = 2 * (a % b) in
+    let up : Bool = elim mode as (λ _. Bool) [
+      | RoundMode.nearest ↦ b <ᵇ twice || (b == twice && a / b % 2 == 1)
+      | _ ↦ away negative mode && twice != 0
+    ] in
+    if up then a / b + 1 else a / b
+
+-- How many low bits of `a / b` do not fit in the significand.
+unfoldable pub excess : (t : FloatFormat) (a b : Nat) → Nat
+excess t a b = Nat.log2 (a / b) - t.fraction
+
+-- `a / b` would be exact if the exponent were unbounded.
+unfoldable pub fitsSignificand : (t : FloatFormat) (a b : Nat) → Bool
+fitsSignificand t a b =
+    let scaled = a * 2 ^ (Nat.log2 b + t.fraction + 1) in scaled % (b * 2 ^ excess t scaled b) == 0
+
+unfoldable pub overflowCode : (t : FloatFormat) (negative : Bool) → RoundMode → Nat
+overflowCode t negative RoundMode.nearest = infinityCode t
+overflowCode t negative mode = if away negative mode then infinityCode t else infinityCode t - 1
+
+-- Round `a / b` units. Tininess is detected after rounding.
+unfoldable pub round :
+    (t : FloatFormat) (c : Mxcsr) (negative : Bool) (a b : Nat) → FloatResult (FloatFormat-width t)
+round t c negative a b =
+    let shift = excess t a b in
+    let code = shift * smallestNormal t + roundDiv c.mode negative a (b * 2 ^ shift) in
+    let lost = a % (b * 2 ^ shift) != 0 in
+    let tiny = a != 0 && roundDiv c.mode negative (2 * a) b <ᵇ 2 * smallestNormal t in
+    if infinityCode t ≤ᵇ code
+    then record {
+      value = pack t negative (overflowCode t negative c.mode);
+      raised =
+          FloatException.overflow
+          ∷ raisedIf (lost || Table.get c.masked FloatException.overflow) FloatException.inexact;
+    }
+    else if tiny && ! Table.get c.masked FloatException.underflow
+    then record {
+      value = pack t negative code;
+      raised = FloatException.underflow ∷ raisedIf (! fitsSignificand t a b) FloatException.inexact;
+    }
+    else if tiny && c.flushToZero
+    then record {
+      value = pack t negative 0;
+      raised = [ FloatException.underflow, FloatException.inexact ];
+    }
+    else record {
+      value = pack t negative code;
+      raised =
+          raisedIf (tiny && lost) FloatException.underflow ++ raisedIf lost FloatException.inexact;
+    }
+
+unfoldable pub negate : FloatValue → FloatValue
+negate (finite s u) = finite (! s) u
+negate (infinity s) = infinity (! s)
+negate (nan q) = nan q
+
+-- The mode decides only the sign of a zero sum.
+unfoldable pub add : (mode : RoundMode) → FloatValue → FloatValue → ExactResult
+add mode (finite s u) (finite s' v) =
+    if s == s' then ratio s (u + v) 1
+    else if u == v then ratio (away true mode) 0 1
+    else if v <ᵇ u then ratio s (u - v) 1
+    else ratio s' (v - u) 1
+add mode (infinity s) (infinity s') = if s == s' then infinite s else invalid
+add mode (infinity s) (finite _ _) = infinite s
+add mode (finite _ _) (infinity s) = infinite s
+add mode _ _ = invalid
+
+unfoldable pub sub : (mode : RoundMode) (a b : FloatValue) → ExactResult
+sub mode a b = add mode a (negate b)
+
+unfoldable pub mul : (t : FloatFormat) → FloatValue → FloatValue → ExactResult
+mul t (finite s u) (finite s' v) = ratio (s != s') (u * v) (one t)
+mul t (infinity s) (infinity s') = infinite (s != s')
+mul t (infinity s) (finite s' u) = if u == 0 then invalid else infinite (s != s')
+mul t (finite s' u) (infinity s) = if u == 0 then invalid else infinite (s != s')
+mul t _ _ = invalid
+
+unfoldable pub div : (t : FloatFormat) → FloatValue → FloatValue → ExactResult
+div t (finite s u) (finite s' v) =
+    if v != 0 then ratio (s != s') (u * one t) v
+    else if u != 0 then dividedByZero (s != s')
+    else invalid
+div t (infinity s) (finite s' _) = infinite (s != s')
+div t (finite s _) (infinity s') = ratio (s != s') 0 1
+div t _ _ = invalid
+
+-- Multiply by `a / b`.
+unfoldable pub scale : (a b : Nat) → ExactResult → ExactResult
+scale a b (ratio s u v) = ratio s (u * a) (v * b)
+scale a b e = e
+
+-- The same number in the units of another format.
+unfoldable pub inUnitsOf : (source target : FloatFormat) → ExactResult → ExactResult
+inUnitsOf source target = scale (one target) (one source)
+
+unfoldable pub exactly : FloatValue → ExactResult
+exactly (finite s u) = ratio s u 1
+exactly (infinity s) = infinite s
+exactly (nan _) = invalid
+
+-- `a * b + c`.
+unfoldable pub mulAdd : (t : FloatFormat) (mode : RoundMode) (a b c : FloatValue) → ExactResult
+mulAdd t mode a b c = match (mul t a b) c
+  where
+    match : ExactResult → FloatValue → ExactResult
+    match (ratio s u v) (finite s' w) = scale 1 v (add mode (finite s u) (finite s' (w * v)))
+    match (ratio _ _ _) _ = exactly c
+    match (infinite s) _ = add mode (infinity s) c
+    match e _ = e
+
+-- An irrational root is replaced by a ratio that no rounding can tell from it.
+unfoldable pub sqrt : (t : FloatFormat) → FloatValue → ExactResult
+sqrt t (finite s u) =
+    let root = Nat.sqrt (4 * u * one t) in
+    if s && u != 0
+    then invalid
+    else ratio s (if root * root == 4 * u * one t then 2 * root else 2 * root + 1) 4
+sqrt t (infinity false) = infinite false
+sqrt t _ = invalid
+
+-- The exponent of `u` units, as a number.
+unfoldable pub logB : (t : FloatFormat) (u : Nat) → ExactResult
+logB t u =
+    sub RoundMode.nearest (finite false (Nat.log2 u * one t))
+      (finite false (Nat.log2 (one t) * one t))
+
+-- The multiple of `step` units that the mode rounds to.
+unfoldable pub roundToMultiple : (mode : RoundMode) (step : Nat) → FloatValue → FloatValue
+roundToMultiple mode step (finite s u) = finite s (roundDiv mode s u step * step)
+roundToMultiple mode step v = v
+
+-- By the sign of `a - b`, which is invalid for equal infinities.
+unfoldable pub compare : (a b : FloatValue) → FloatOrder
+compare a b = if isNan a || isNan b then unordered else elim (sub RoundMode.nearest a b) [
+  | ratio s u _ ↦ if u == 0 then equal else if s then less else greater
+  | infinite s ↦ if s then less else greater
+  | _ ↦ equal
+]
+
+-- Encode a result. Invalid and zero-divide hide the exceptions of operands. SDM 1 4.9.2.
+unfoldable pub finish : (t : FloatFormat) (c : Mxcsr) (operands : List FloatException)
+    → ExactResult
+    → FloatResult (FloatFormat-width t)
+finish t c operands (ratio s a b) =
+    let r = round t c s a b in record { value = r.value; raised = operands ++ r.raised }
+finish t c operands (infinite s) = record { value = pack t s (infinityCode t); raised = operands }
+finish t c operands (dividedByZero s) = record {
+  value = pack t s (infinityCode t);
+  raised = [ FloatException.zeroDivide ];
+}
+finish t c operands invalid = record { value = defaultNan t; raised = [ FloatException.invalid ] }
+
+-- An SSE or AVX operation: the first NaN operand wins, and otherwise `result` is rounded.
+unfoldable pub operate :
+    (t : FloatFormat) (c : Mxcsr) (operands : List (Bits (FloatFormat-width t)))
+    (result : ExactResult)
+    → FloatResult (FloatFormat-width t)
+operate t c operands result =
+    let values = List.map (unpack t c) operands in
+    elim (List.find? (λ x. isNan (unpack t c x)) operands) [
+      | some x ↦ record {
+        value = quiet t x;
+        raised = raisedIf (List.any values isSignaling) FloatException.invalid;
+      }
+      | none ↦ finish t c (raisedIf (List.any values (subnormal t)) FloatException.denormal) result
+    ]
+
+unfoldable pub unary :
+    (t : FloatFormat) (c : Mxcsr) (op : FloatValue → ExactResult) (x : Bits (FloatFormat-width t))
+    → FloatResult (FloatFormat-width t)
+unary t c op x = operate t c [ x ] (op (unpack t c x))
+
+unfoldable pub binary :
+    (t : FloatFormat) (c : Mxcsr) (op : FloatValue → FloatValue → ExactResult)
+    (x y : Bits (FloatFormat-width t))
+    → FloatResult (FloatFormat-width t)
+binary t c op x y = operate t c [ x, y ] (op (unpack t c x) (unpack t c y))
+
+unfoldable pub ternary :
+    (t : FloatFormat) (c : Mxcsr) (op : FloatValue → FloatValue → FloatValue → ExactResult)
+    (x y z : Bits (FloatFormat-width t))
+    → FloatResult (FloatFormat-width t)
+ternary t c op x y z = operate t c [ x, y, z ] (op (unpack t c x) (unpack t c y) (unpack t c z))
+
+-- `x * y + z` in single precision, to nearest, with denormal inputs and results taken as zero.
+unfoldable pub flushedMulAdd : (x y z : Bits 32) → Bits 32
+flushedMulAdd x y z = (ternary single Mxcsr.flushing (mulAdd single RoundMode.nearest) x y z).value
+
+-- A NaN keeps its sign and the high bits of its fraction.
+unfoldable pub convert :
+    (source target : FloatFormat) (c : Mxcsr) (x : Bits (FloatFormat-width source))
+    → FloatResult (FloatFormat-width target)
+convert source target c x =
+    let v = unpack source c x in
+    let payload = Bits.field x 0 source.fraction * smallestNormal target / smallestNormal source in
+    if isNan v
+    then record {
+      value = quiet target (pack target (Bits.msb x) (infinityCode target + payload));
+      raised = raisedIf (isSignaling v) FloatException.invalid;
+    }
+    else finish target c (raisedIf (subnormal source v) FloatException.denormal)
+        (inUnitsOf source target (exactly v))
+
+unfoldable pub ofInt : (t : FloatFormat) (c : Mxcsr) (v : Int) → FloatResult (FloatFormat-width t)
+ofInt t c v = round t c (v <ᵇ Int.ofNat 0) (Int.natAbs v * one t) 1
+
+-- Round to a whole number from `-below` to `above`; anything else gives `indefinite`.
+unfoldable pub toInteger :
+    {n : Nat} (t : FloatFormat) (mode : RoundMode) (below above : Nat) (indefinite : Bits n)
+    → FloatValue
+    → FloatResult n
+toInteger {n} t mode below above indefinite (finite s u) =
+    let whole = roundDiv mode s u (one t) in
+    if (if s then below else above) <ᵇ whole
+    then record { value = indefinite; raised = [ FloatException.invalid ] }
+    else record {
+      value = if s then 0 # n - Bits.ofNat n whole else Bits.ofNat n whole;
+      raised = raisedIf (u % one t != 0) FloatException.inexact;
+    }
+toInteger t mode below above indefinite _ = record {
+  value = indefinite;
+  raised = [ FloatException.invalid ];
+}
+
+unfoldable pub toSigned :
+    (t : FloatFormat) (c : Mxcsr) (n : Nat) (x : Bits (FloatFormat-width t)) → FloatResult n
+toSigned t c n x =
+    toInteger t c.mode (2 ^ (n - 1)) (2 ^ (n - 1) - 1) (Bits.ofNat n (2 ^ (n - 1))) (unpack t c x)
+
+unfoldable pub toUnsigned :
+    (t : FloatFormat) (c : Mxcsr) (n : Nat) (x : Bits (FloatFormat-width t)) → FloatResult n
+toUnsigned t c n x = toInteger t c.mode 0 (2 ^ n - 1) (Bits.allOnes n) (unpack t c x)
+
+-- The result `second`, but with the operand exceptions of `first`.
+unfoldable pub FloatResult-after : {w : Nat} (second first : FloatResult w) → FloatResult w
+FloatResult-after second first = record {
+  value = second.value;
+  raised =
+      List.filter FloatException-isEarly first.raised
+      ++ List.filter (λ x. ! FloatException-isEarly x) second.raised;
+}
+
+unfoldable pub FloatResult-resize : {n : Nat} (m : Nat) (r : FloatResult n) → FloatResult m
+FloatResult-resize m r = record { value = Bits.zext m r.value; raised = r.raised }
+
+unfoldable pub FloatResult-without :
+    {n : Nat} (r : FloatResult n) (ignored : List FloatException) → FloatResult n
+FloatResult-without r ignored = record r {
+  raised = List.filter (λ e. ! List.contains ignored e) r.raised;
+}

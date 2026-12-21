@@ -1,0 +1,273 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where a byte comes from, and the bytes of memory that a load may read.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use result
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use address, base_of, index_of, operand
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use Addr, BinOp, Inst, LaneOp, Operand, Reg-Type as Reg, VectorOp
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Reading use Known-Tells, def_Live
+from Rattle.simplify.specs.Lemmas.Walking.Words.Flagged.Bits use
+    add_byte, and_byte_low, each_lane, or_byte_low, spread_high, spread_low, xor_byte_low
+from Rattle.simplify.specs.Lemmas.Walking.Words.Flagged.Tracing use byte_at, lanes_writer
+from Rattle.simplify.specs.Lemmas.Walking.Words.Gathered use
+    allowed_all, base_spoken, index_spoken, load-Cell, load_value, same_spot
+from Rattle.simplify.specs.Lemmas.Walking.Words.Gathered.Bytes use writer_word
+from Rattle.simplify.specs.Rules.Flagging use
+    Bytewise, HeldAt, LiesAt, NumberIs, SameAs, SameByte, Spreads, StepOf
+from Rattle.simplify.specs.Rules.Gathering use Cell, Copies, Standing, byte_of
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Table use Tells
+from Rattle.simplify.specs.Walk.Told use Speaks, WalkOk, no_reg, out_of, values_of
+from Rattle.simplify.specs.Walk.Told.Units use Moved
+from Rattle.simplify.specs.Walk.Values use DefIs, KnownIs
+from Rattle.simplify.types use
+    values-known-Known as Known, walk-bytes-Byte as Byte, walk-bytes-masks-places-Step as Step,
+    walk-state-Walk as Walk
+from Rattle.walk_rules.specs.Lemmas.Addresses use Near, W, address_is, sum_of
+from Rattle.walk_rules.specs.Lemmas.Gives use Makes-Bin
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use Exact, known, mask_of, the_word
+from Rattle.walk_rules.specs.Words use at
+from Rattle.walk_theory.specs.Facts use Holds, loaded, value_of, within
+from Rattle.walk_theory.specs.Leaves use Under
+from Rattle.walk_theory.specs.Lemmas.Octets use byte, power_256
+from Rattle.wide_run.specs.Run use AreBytes, Floats, Mem, load, perm_of
+from RattleLemmas.Memory use allowed, can_read, load_bytes
+from RattleLemmas.Proofs.Tests use true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bits, bytes, of_ℤ, w64, w8
+from RattleLemmas.Words use truncate
+from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub SameAs-then : (w : Walk) (a b c : Byte) → SameAs w a b → SameAs w b c → SameAs w a c
+SameAs-then w a b c p q = (q.0,
+    λ fs sc told h.
+      let x = p.1 fs sc told h in
+      let y = q.1 fs sc told x.0 in
+      (y.0, λ area ρ ρ' ε m under. x.1 area ρ ρ' ε m under ∙ y.1 area ρ ρ' ε m under))
+
+pub SameAs-copies : (w : Walk) (a b : Byte) → Copies (out_of w) (values_of w) a b → SameAs w a b
+SameAs-copies w a b p = (p.0, λ fs sc told h. p.1 fs sc told.knows h)
+
+spread_byte : (op : VectorOp)
+    → Spreads op
+    → (φ : Floats) (p q i : ℕ) → i < 8
+    → byte (result φ (LaneOp.Vector op) Width.W8 p q) i ≡ byte q 0
+spread_byte op is φ p q i below = elim is [
+  | inl low ↦ rw low (spread_low φ p q i below)
+  | inr high ↦ rw high (spread_high φ p q i below)
+]
+
+pub SameAs-spread : (w : Walk) (b : Byte) (op : VectorOp) (dst : Reg) (x y : Operand)
+    → WalkOk w
+    → Standing (out_of w) b
+    → DefIs (Inst.Lanes (LaneOp.Vector op) Width.W8 dst x y) (out_of w) (values_of w) b.word
+    → Spreads op
+    → SameAs w b (byte_at y 0)
+SameAs-spread w b op dst x y ok st e spread =
+    let live = def_Live _ _ _ b.word ok.readable st.0 e in
+    ((live.1.0, omega),
+      λ fs sc told h.
+        let l = lanes_writer fs sc _ _ b.word _ Width.W8 dst x y told.knows h e in
+        (l.0.1,
+          λ area ρ ρ' ε m under.
+            ap (λ (z : ℕ). byte z b.nth) (l.1 area ρ ρ' ε m under)
+            ∙ spread_byte op spread m.space.floats _ _ b.nth st.1))
+
+pub SameAs-moved : (w : Walk) (x r : Reg) (nth : ℕ)
+    → nth < 8
+    → Moved w x r
+    → SameAs w (byte_at (Operand.Reg x) nth) (byte_at (Operand.Reg r) nth)
+SameAs-moved w x r nth small moved = ((moved.0, small),
+    λ fs sc told h. (moved.1 fs sc told h,
+      λ area ρ ρ' ε m under.
+        ap (λ (z : ℕ). byte z nth) (sym (moved.2 fs sc told h area ρ ρ' ε m under))))
+
+pub number_is : (w : Walk) (b : Byte) (k : Known)
+    → KnownIs k (values_of w) b.word
+    → Exact (k_of k)
+    → NumberIs w b (Option.some (bit_and (k.lo / 2 ^ (8 * b.nth)) 255))
+number_is w b k is exact fs sc told h area ρ ρ' ε m under =
+    let meets = Known-Tells fs sc _ _ b.word k told.knows h is area ρ ρ' ε m under in
+    ap (λ (z : ℕ). byte z b.nth) (the_word (k_of k) exact meets)
+    ∙ rw (power_256 b.nth) (sym (bit_and-two-pow-sub-one 8 (k.lo / 2 ^ (8 * b.nth))))
+
+-- ---- bytes in memory
+pub held_lies : (w : Walk) (e : Byte) (u : Width) (addr start : Addr) (k : ℕ)
+    → HeldAt w e u addr
+    → addr.base ≡ start.base
+    → addr.index ≡ start.index
+    → Near (of_ℤ w64 addr.disp + e.nth) (of_ℤ w64 start.disp + k)
+    → LiesAt w e start k
+held_lies w e u addr start k held sb si near = λ fs sc told.
+    let version = w.version.nth in
+    let o = e.word in
+    let below = held.0 in
+    let (i, lt, key, val, dom) = held.2 in
+    let said : Speaks sc (loaded version o u addr) = rw (key, val) at (told.spoken i lt dom).0 in
+    let hb = base_spoken sc addr.base λ r n. (said r n).1.0 in
+    let hi = index_spoken sc addr.index λ r n. (said r n).1.1.0 in
+    ((rw (← sb) hb, (rw (← si) hi, tt)),
+      λ area ρ ρ' ε m under.
+        let tail : Under fs area ρ ρ' ε m = (under.0, under.1.1) in
+        let fact : Holds area ρ ρ' ε m (loaded version o u addr) =
+          rw (key, val) at (told.rows i lt dom area ρ ρ' ε m tail) in
+        let bound : Tells fs (within o (known 0 (mask_of (width u)) 0)) =
+          rw (key, val) at (told.loads i lt dom) in
+        let meets = bound area ρ ρ' ε m tail in
+        let small : operand ρ' o < 2 ^ bits (width u) =
+          omega (meets.1, two-pow-pos (bits (width u))) in
+        let whole_word : truncate (width u) (operand ρ' o) ≡ operand ρ' o = mod-eq_of_lt small in
+        let same_m : m ≡ ε version = under.1.0 in
+        let are : AreBytes (ε version).at = rw (← same_m) under.0.1.0 in
+        let A = address area ρ' addr in
+        let n = bytes (width u) in
+        let top : A + n < W = fact.0 in
+        let cell =
+          load-Cell (ε version) A n (operand ρ' o) e.nth are top (rw whole_word at fact.1) below in
+        let x = base_of area ρ' addr.base + index_of area ρ' addr.index in
+        let a_is : A ≡ (x + of_ℤ w64 addr.disp) % W = address_is area ρ' addr in
+        let sum : sum_of area ρ' start ≡ x + of_ℤ w64 start.disp = rw (← sb, ← si) in
+        let s_is : address area ρ' start ≡ (x + of_ℤ w64 start.disp) % W =
+          address_is area ρ' start ∙ ap (λ (v : ℕ). v % W) sum in
+        let within : (x + of_ℤ w64 addr.disp) % W + e.nth < W = rw (← a_is) omega in
+        let place : (address area ρ' start + k) % W ≡ A + e.nth =
+          rw (s_is, a_is)
+            (same_spot x (of_ℤ w64 addr.disp) (of_ℤ w64 start.disp) e.nth k near within) in
+        (byte_of ρ' e, rw (same_m, place) cell, refl))
+
+pub one_place : (w : Walk) (a b : Byte) (u : Width) (start : Addr)
+    → LiesAt w a start b.nth
+    → HeldAt w b u start
+    → SameByte w a b
+one_place w a b u start lies held fs sc told pre area ρ ρ' ε m under =
+    let p = (lies fs sc told).1 area ρ ρ' ε m under in
+    let q =
+      (held_lies w b u start start b.nth held refl refl refl fs sc told).1 area ρ ρ' ε m under in
+    sym p.2 ∙ sym p.1.holds ∙ q.1.holds ∙ q.2
+
+-- ---- two bytes, by their sources
+pub by_sources :
+    (w : Walk) (a b x y : Byte) → SameAs w a x → SameAs w b y → SameByte w x y → SameByte w a b
+by_sources w a b x y p q same fs sc told pre area ρ ρ' ε m under =
+    let tail : Under fs area ρ ρ' ε m = (under.0, under.1.1) in
+    let l = p.1 fs sc told pre.0 in
+    let r = q.1 fs sc told pre.1 in
+    l.1 area ρ ρ' ε m tail
+    ∙ same fs sc told (l.0, r.0) area ρ ρ' ε m under
+    ∙ sym (r.1 area ρ ρ' ε m tail)
+
+pub one_byte : (w : Walk) (x y : Byte) → x.word ≡ y.word → x.nth ≡ y.nth → SameByte w x y
+one_byte w x y word nth fs sc told pre area ρ ρ' ε m under = rw (word, nth) refl
+
+pub one_number : (w : Walk) (x y : Byte) (n k : ℕ)
+    → NumberIs w x (Option.some n)
+    → NumberIs w y (Option.some k)
+    → n ≡ k
+    → SameByte w x y
+one_number w x y n k p q same fs sc told pre area ρ ρ' ε m under =
+    let tail : Under fs area ρ ρ' ε m = (under.0, under.1.1) in
+    p fs sc told pre.0 area ρ ρ' ε m tail ∙ same ∙ sym (q fs sc told pre.1 area ρ ρ' ε m tail)
+
+-- ---- an operation with a number
+low_step : (op : BinOp)
+    → Bytewise op
+    → (s : Size) (x n : ℕ)
+    → byte (at s op x n) 0 ≡ truncate w8 (bin op w8 (byte x 0) (bit_and n 255))
+low_step op is s x n = elim is [
+  | inl add ↦ rw add (add_byte s x n)
+  | inr more ↦ elim more [
+    | inl and ↦ rw and (and_byte_low s x n)
+    | inr last ↦ elim last [
+      | inl or ↦ rw or (or_byte_low s x n)
+      | inr xor ↦ rw xor (xor_byte_low s x n)
+    ]
+  ]
+]
+
+pub step_word : (w : Walk) (b : Byte) (op : BinOp) (s : Size) (dst : Reg) (x : Operand) (n : ℕ)
+    → WalkOk w
+    → Standing (out_of w) b
+    → DefIs (Inst.Bin op s dst x (Operand.Imm n)) (out_of w) (values_of w) b.word
+    → b.nth ≡ 0
+    → Bytewise op
+    → StepOf w b (Option.some (record { op = op; of = byte_at x 0; by = bit_and n 255 }))
+step_word w b op s dst x n ok st e first is =
+    let live = def_Live _ _ _ b.word ok.readable st.0 e in
+    ((live.0, omega),
+      λ fs sc told h.
+        let ww =
+          writer_word fs sc _ _ b.word _ dst.id _ told.knows h e tt (Makes-Bin op s dst x _) in
+        (ww.0.0,
+          λ area ρ ρ' ε m under.
+            ap₂ byte (ww.1 area ρ ρ' ε m under) first ∙ low_step op is s (operand ρ' x) n))
+
+pub step_lanes : (w : Walk) (b z : Byte) (op : BinOp) (dst : Reg) (x y : Operand) (n : ℕ)
+    → WalkOk w
+    → Standing (out_of w) b
+    → DefIs (Inst.Lanes (LaneOp.Each op) Width.W8 dst x y) (out_of w) (values_of w) b.word
+    → SameAs w (byte_at y b.nth) z
+    → NumberIs w z (Option.some n)
+    → StepOf w b (Option.some (record { op = op; of = byte_at x b.nth; by = n }))
+step_lanes w b z op dst x y n ok st e same number =
+    let live = def_Live _ _ _ b.word ok.readable st.0 e in
+    ((live.0, st.1),
+      λ fs sc told h.
+        let l = lanes_writer fs sc _ _ b.word _ Width.W8 dst x y told.knows h e in
+        let by = same.1 fs sc told l.0.1 in
+        (l.0.0,
+          λ area ρ ρ' ε m under.
+            ap (λ (u : ℕ). byte u b.nth) (l.1 area ρ ρ' ε m under)
+            ∙ each_lane m.space.floats op _ _ b.nth st.1
+            ∙ ap (λ (u : ℕ). truncate w8 (bin op w8 (byte (operand ρ' x) b.nth) u))
+                (by.1 area ρ ρ' ε m under ∙ number fs sc told by.0 area ρ ρ' ε m under)))
+
+pub one_step : (w : Walk) (a b : Byte) (x y : Step)
+    → StepOf w a (Option.some x)
+    → StepOf w b (Option.some y)
+    → x.op ≡ y.op
+    → x.by ≡ y.by
+    → SameByte w x.of y.of
+    → SameByte w a b
+one_step w a b x y p q op by same fs sc told pre area ρ ρ' ε m under =
+    let tail : Under fs area ρ ρ' ε m = (under.0, under.1.1) in
+    let l = p.1 fs sc told pre.0 in
+    let r = q.1 fs sc told pre.1 in
+    let of = same fs sc told (l.0, r.0) area ρ ρ' ε m under in
+    l.1 area ρ ρ' ε m tail ∙ rw (op, by, of) (sym (r.1 area ρ ρ' ε m tail))
+
+-- ---- a load of bytes that may be read
+cells_read : (m : Mem) (first n : ℕ)
+    → first < W
+    → ((k : ℕ) → k < n → (x : ℕ) × Cell m ((first + k) % W) x)
+    → (first + n < W) × (load m n first ≡ some (load_bytes m.at n first))
+unfolding load
+cells_read m first n low cells =
+    let plain : (k : ℕ) → k < n → (first + k) % W ≡ first + k =
+      λ k l. mod-eq_of_lt (below k omega) in
+    let reads : Passes (allowed can_read (perm_of m) n first) =
+      allowed_all can_read (perm_of m) n first λ i l. rw (plain i l) at (cells i l).1.reads in
+    (below n omega, rw (true_of_Passes (allowed can_read (perm_of m) n first) reads) refl)
+  where
+    below : (j : ℕ) → j ≤ n → first + j < W
+    below zero l = omega
+    below (suc j) l =
+        let before = below j omega in
+        let top = (cells j omega).1.room in
+        let plain : (first + j) % W ≡ first + j = mod-eq_of_lt before in omega
+
+pub load_gives : (area : ℕ) (ρ : ℕ → ℕ) (m : Mem) (u : Width) (start : Addr)
+    → ((k : ℕ) → k < bytes (width u) → (x : ℕ) × Cell m ((address area ρ start + k) % W) x)
+    → (v : ℕ) × (value_of area ρ m (Inst.Load u no_reg start) ≡ some v)
+load_gives area ρ m u start cells =
+    let first = address area ρ start in
+    let low : first < W = rw (address_is area ρ start) (mod-lt _ omega) in
+    let got = cells_read m first (bytes (width u)) low cells in
+    (_, load_value area ρ m u no_reg start _ got.0 got.1)

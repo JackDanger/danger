@@ -1,0 +1,461 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- On the machine, `main`'s thread follows a path of its tree. So what a clause says of every path
+-- holds of every run.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    Builtin, Call, Invocation, Op, abort, await_reply, on_memory, on_world, system_call
+from RattleDenotation.Platform use Event, OpenCall
+from RattleDenotation.Program use Program, enter
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.MemoryOp use MemoryOp, free_thread_local
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Fairness use mover
+from RattleMachine.Machine use
+    MayEnd, Outcome, State, Step, StepBy, Steps, calls_platform, cleans_up, ending, exhausts,
+    first_step, halted, halts, has_returned, misuses_platform, moves, no_steps, performs, returned,
+    running, schedules, spawn_fails, spawns, start, stopped, violates
+from RattleMachine.Proofs.Fairness use EndlessRun, as_run
+from RattleMachine.Thread use
+    Caller, Computation, Thread, ThreadStep, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use World
+from RattleMemory.Memory use Block, BlockKind, Memory, pointer_into, thread_local
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleMemory.ThreadLocals use cleanup
+from RattleSep.Conclusion use KeepsGoing, Moves
+from RattleSep.Proofs.Predicates use IfAny, Yields, bind_yields, followed_by, node_yields
+from RattleSep.Proofs.Solution use interp_calls-bind, interp_calls-node, root-interp_calls
+from RattleSep.Triple.Predicates use HasPathTo, MayReturn, here, solution, through
+from RattleSpecs.Termination use
+    HasChild, HasPathToDo, IsFree, IsTerminating, MayPerform, PathsEnd, Root, every_child, further,
+    interp_calls, interp_root, now
+from RattleTrees.Proofs.Tree use bind-pure, root-bind, root-node, trigger-bind
+from RattleTrees.Tree use
+    Node, Tree, fault, map_children, node, op, pure, ret, root, trigger, ◌>>=◌, ◌⊕◌
+from native.Bool use eqb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev resume : List Caller → Value → Computation
+resume [] value = pure value
+resume (caller ∷ rest) value = caller value >>= resume rest
+
+abbrev requests_left : Node (Op ⊕ Call) Value Computation → ℕ
+requests_left (op (inl (system_call _ _)) _) = 1
+requests_left _ = 0
+
+one_at_most : (n : Node (Op ⊕ Call) Value Computation) → requests_left n < 2
+one_at_most (op (inl (system_call _ _)) _) = omega
+one_at_most _ = omega
+
+-- This falls at a return and at a system call's request, which leave the thread where it is in its tree.
+abbrev depth : Thread → ℕ
+depth (at_node n callers) = length callers + length callers + requests_left n
+
+record Covers (whole part : Root Value) : Type 0 where
+  children : (child : Root Value) → HasChild part child → HasChild whole child
+  paths : (v : Value) → HasPathTo v part → HasPathTo v whole
+  does : (o : Builtin) → HasPathToDo o part → IsFree o ⊎ HasPathToDo o whole
+
+covers_same : {whole part : Root Value} → whole ≡ part → Covers whole part
+covers_same {whole} e =
+    subst (Covers whole) e
+      (record { children = λ _ has. has; paths = λ _ path. path; does = λ _ path. inr path })
+
+covers_its_reply :
+    (name : String) (operands : List Value) (call : OpenCall) (next : ℤ → Tree Op Value)
+    → Covers (op (system_call name operands) next) (op (on_world (await_reply call)) next)
+covers_its_reply name operands call next = record {
+  children = λ _ has. has;
+  paths = λ _. elim [ through _ child has later ↦ through _ child has later ];
+  does = does;
+}
+  where
+    does : (o : Builtin)
+        → HasPathToDo o (op (on_world (await_reply call)) next)
+        → IsFree o ⊎ HasPathToDo o (op (system_call name operands) next)
+    does _ (now _) = inl tt
+    does _ (further _ child has later) = inr (further _ child has later)
+
+cleanup_is_free : (id : BlockId) (found : Option Block) (o : MemoryOp)
+    → bind found (cleanup 0 id) ≡ some o
+    → IsFree (on_memory o)
+cleanup_is_free _ none o never = absurd (none-ne-some o never)
+cleanup_is_free id (some block) o chosen = by_kind block.kind chosen
+  where
+    freeing : MemoryOp
+    freeing = free_thread_local (pointer_into id block.addresses.start) block.addresses.size
+
+    if_live : (b : Bool) → only_if b freeing ≡ some o → IsFree (on_memory o)
+    if_live true e = subst (λ it. IsFree (on_memory it)) (some-injective freeing o e) tt
+    if_live false never = absurd (none-ne-some o never)
+
+    by_kind : (kind : BlockKind)
+        → cleanup 0 id (record block { kind = kind }) ≡ some o
+        → IsFree (on_memory o)
+    by_kind (thread_local _ owner) = if_live (eqb owner 0 && block.live)
+    by_kind _ = λ never. absurd (none-ne-some o never)
+
+abbrev pub main_thread : List Thread → Thread
+main_thread [] = at_node fault []
+main_thread (first ∷ _) = first
+
+mod _ (program : Program) where
+  abbrev closed : Node (Op ⊕ Call) Value Computation → Root Value
+  closed n = map_children (interp_calls program) (interp_root program n)
+
+  -- What is left of the thread's tree.
+  abbrev rest_of : Thread → Root Value
+  rest_of (at_node n callers) = closed (followed_by n (resume callers))
+
+  rest_is : (t : Computation) (callers : List Caller)
+      → root (interp_calls program (t >>= resume callers)) ≡ rest_of (at_node (root t) callers)
+  rest_is t callers = root-interp_calls program _ ∙ ap closed (root-bind t (resume callers))
+
+  outermost : (n : Node (Op ⊕ Call) Value Computation)
+      → root (interp_calls program (node n)) ≡ rest_of (at_node n [])
+  outermost n =
+      ap (λ t. root (interp_calls program t)) (sym (bind-pure (node n)))
+      ∙ rest_is (node n) []
+      ∙ ap (λ m. rest_of (at_node m [])) (root-node n)
+
+  data Moved (before after : Thread) : Type 0 where
+    descended : HasChild (rest_of before) (rest_of after) → Moved before after
+    unwound :
+        Covers (rest_of before) (rest_of after) → depth after < depth before → Moved before after
+    cleaned :
+        has_returned before ≡ true
+        → ((v : Value) → HasPathTo v (rest_of after) → HasPathTo v (rest_of before))
+        → ((o : Builtin) → HasPathToDo o (rest_of after) → IsFree o)
+        → Moved before after
+
+  by_itself : {before after : Thread} → ThreadStep program before after → Moved before after
+  by_itself (chooses arity next callers choice) = descended (choice, rest_is (next choice) callers)
+  by_itself (reserves _ next callers) = descended (tt, rest_is (next tt) callers)
+  by_itself (calls invocation next callers) =
+      descended ((0, omega), rest_is (enter program invocation) (next ∷ callers))
+  by_itself (returns value caller callers) =
+      let few = one_at_most (root (caller value)) in
+      unwound (covers_same (ap closed (root-bind (caller value) (resume callers)))) omega
+
+  has_value : (value : Value) → HasPathTo value (rest_of (at_node (ret value) []))
+  has_value value = subst (λ n. HasPathTo value (closed n)) (sym (root-node (ret value))) here
+
+  keeps_value : (operation : (Op ⊕ Call).Operation) (value v : Value)
+      → HasPathTo v (rest_of (at_node (op operation λ _. pure value) []))
+      → HasPathTo v (rest_of (at_node (ret value) []))
+  keeps_value operation value v path =
+      let Q = λ (x : Value). HasPathTo x (rest_of (at_node (ret value) [])) in
+      let last : Yields false (interp_calls program (pure value)) Q =
+        subst (λ t. Yields false t Q) (sym (interp_calls-node program (ret value)))
+          (node_yields (ret value) (has_value value)) in
+      let first = trigger {E = Op ⊕ Call} operation in
+      (bind_yields (interp_calls program first) (λ _. interp_calls program (pure value))
+          (record { results = λ _ _. last; terminating = λ e. absurd cc })).results
+        v
+        (subst (HasPathTo v)
+          (sym (outermost (op operation λ _. pure value))
+            ∙ ap root (
+                ap (interp_calls program) (sym (trigger-bind operation λ _. pure value))
+                ∙ interp_calls-bind program first λ _. pure value))
+          path)
+
+  only_frees : (operation : MemoryOp) (value : Value)
+      → IsFree (on_memory operation)
+      → (o : Builtin)
+      → HasPathToDo o (rest_of (at_node (op (inl (on_memory operation)) λ _. pure value) []))
+      → IsFree o
+  only_frees _ _ is_free _ (now _) = is_free
+  only_frees _ value _ o (further _ child (_, e) path) =
+      let last =
+        sym e
+        ∙ rest_is (pure value) []
+        ∙ ap (λ n. rest_of (at_node n [])) (root-node (ret value))
+        ∙ ap closed (root-node (ret value)) in
+      elim (subst (HasPathToDo o) last path) [ further _ _ never _ ↦ absurd never ]
+
+  abbrev Leaves : (Goes : Thread → Type 0) (Ends : Outcome → Type 0) → State → Type 0
+  Leaves Goes Ends (running threads _) = Goes (main_thread threads)
+  Leaves Goes Ends (halted how _) = Ends how
+
+  abbrev ReturnedBy : Thread → Outcome → Type 0
+  ReturnedBy main how = (v : Value) → how ≡ returned v → HasPathTo v (rest_of main)
+
+  main_ends : (thread : Thread) (how : Outcome) → ending 0 thread ≡ some how → ReturnedBy thread how
+  main_ends (at_node (ret value) []) how e v f =
+      let same : value ≡ v = cc in
+      subst (λ x. HasPathTo x (rest_of (at_node (ret value) []))) same (has_value value)
+  main_ends (at_node (op (inl (abort _)) _) _) how e v f = absurd cc
+  main_ends _ how e v f = absurd cc
+
+  other_ends : (id : ℕ) (thread : Thread) (how : Outcome) (v : Value)
+      → ending (suc id) thread ≡ some how
+      → ¬ (how ≡ returned v)
+  other_ends id (at_node (ret value) []) how v e f =
+      let differ : false ≡ eqb (suc id) 0 = grind in
+      let clash = ap (λ b. cond b (some (returned value)) none) differ ∙ e in cc
+  other_ends id (at_node (op (inl (abort _)) _) _) how v e f = cc
+  other_ends id _ how v e f = cc
+
+  own_step : {others : List Thread} {w : World} {first thread : Thread} {after : State}
+      → StepBy program (first ∷ others) w 0 thread after
+      → first ≡ thread
+      → Leaves (Moved thread) (ReturnedBy thread) after
+  own_step (moves step) _ = by_itself step
+  own_step (halts thread how e) _ = main_ends thread how e
+  own_step (performs _ next callers _ answer _ _) _ =
+      descended (answer, rest_is (next answer) callers)
+  own_step (violates _ _ _ _ _) _ = λ v e. absurd cc
+  own_step (exhausts _ _) _ = λ v e. absurd cc
+  own_step {others} (calls_platform name operands next callers _ call later _) _ =
+      let asking : Thread = at_node (op (inl (system_call name operands)) next) callers in
+      let waiting : Thread = at_node (op (inl (on_world (await_reply call))) next) callers in
+      elim call.row.exits
+        as (λ stops.
+          Leaves (Moved asking) (ReturnedBy asking)
+            (cond stops (halted stopped later.trace) (running (waiting ∷ others) later))) [
+              | true ↦ λ v e. absurd (cc only e)
+              | false ↦ unwound (covers_its_reply name operands call _) omega
+            ]
+  own_step (misuses_platform _ _ _ _ _ _) _ = λ v e. absurd (cc only e)
+  own_step {w} (cleans_up value id o chosen) _ =
+      cleaned refl (keeps_value (inl (on_memory o)) value)
+        (only_frees o value (cleanup_is_free id (get_elem? w.memory id) o chosen))
+  own_step (spawns _ next callers) _ = descended (true, rest_is (next true) callers)
+  own_step (spawn_fails _ next callers) _ = descended (false, rest_is (next false) callers)
+
+  other_step : {others : List Thread} {w : World} {id : ℕ} {first thread : Thread} {after : State}
+      → StepBy program (first ∷ others) w (suc id) thread after
+      → Leaves (λ main. first ≡ main) (ReturnedBy first) after
+  other_step {id} (halts thread how e) = λ v f. absurd (other_ends id thread how v e f)
+  other_step (violates _ _ _ _ _) = λ v e. absurd cc
+  other_step (exhausts _ _) = λ v e. absurd cc
+  other_step {others} {id} {first} (calls_platform _ _ next callers _ call later _) =
+      let waiting : Thread = at_node (op (inl (on_world (await_reply call))) next) callers in
+      elim call.row.exits
+        as (λ stops.
+          Leaves (λ main. first ≡ main) (ReturnedBy first)
+            (cond stops (halted stopped later.trace)
+              (running (first ∷ set others id waiting) later))) [
+                | true ↦ λ v e. absurd (cc only e)
+                | false ↦ refl
+              ]
+  other_step (misuses_platform _ _ _ _ _ _) = λ v e. absurd (cc only e)
+  other_step _ = refl
+
+  -- ---- Results
+
+  mod _ (v : Value) where
+    abbrev CanReturn : State → Type 0
+    CanReturn = Leaves (λ main. HasPathTo v (rest_of main)) λ how. how ≡ returned v
+
+    could_before : {before after : Thread}
+        → Moved before after
+        → HasPathTo v (rest_of after)
+        → HasPathTo v (rest_of before)
+    could_before (descended is_child) = through _ _ is_child
+    could_before (unwound covers _) = covers.paths v
+    could_before (cleaned _ back _) = back v
+
+    step_back : (main : Thread) (Goes : Thread → Type 0) (after : State)
+        → Leaves Goes (ReturnedBy main) after
+        → ((next : Thread) → Goes next → HasPathTo v (rest_of next) → HasPathTo v (rest_of main))
+        → CanReturn after
+        → HasPathTo v (rest_of main)
+    step_back main Goes (running threads _) went back = back _ went
+    step_back main Goes (halted how _) ended back = ended v
+
+    could_return : (threads : List Thread) (w : World) (me : ℕ) (thread : Thread) (after : State)
+        → get_elem? threads me ≡ some thread
+        → StepBy program threads w me thread after
+        → CanReturn after
+        → CanReturn (running threads w)
+    could_return [] w me thread after found step later = absurd cc
+    could_return (first ∷ _) w zero thread after found step later =
+        let same : first ≡ thread = cc in
+        subst (λ t. HasPathTo v (rest_of t)) (sym same)
+          (step_back thread (Moved thread) after (own_step step same) (λ _. could_before) later)
+    could_return (first ∷ _) w (suc _) thread after found step later =
+        step_back first (λ main. first ≡ main) after (other_step step)
+          (λ _ e. subst (λ t. HasPathTo v (rest_of t)) (sym e)) later
+
+    one_back : {a b : State} → Step program a b → CanReturn b → CanReturn a
+    one_back {b} (schedules threads w me thread found _ step) =
+        could_return threads w me thread b found step
+    one_back _ = λ later. later
+
+    all_back : (a b : State) → Steps program a b → CanReturn b → CanReturn a
+    all_back _ _ (no_steps _) later = later
+    all_back _ _ (first_step {b} {c} step rest) later = one_back step (all_back b c rest later)
+
+    from_start : (main : Invocation) (loaded : Result Memory) (first : State)
+        → start main loaded ≡ some first
+        → CanReturn first
+        → MayReturn (solution program main) v
+    from_start main loaded first e can =
+        at_start loaded (subst (λ o. IfAny o CanReturn × ¬ (o ≡ none)) (sym e) (can, λ f. cc))
+      where
+        at_start : (r : Result Memory)
+            → IfAny (start main r) CanReturn × ¬ (start main r ≡ none)
+            → MayReturn (solution program main) v
+        at_start (done _) h = subst (HasPathTo v) (sym (outermost (op (inr main) pure))) h.0
+        at_start undefined (h, _) = absurd cc
+        at_start impossible h = absurd (h.1 refl)
+
+  pub result_is_in_tree : (main : Invocation) (v : Value) (trace : List Event)
+      → MayEnd program main (returned v) trace
+      → MayReturn (solution program main) v
+  result_is_in_tree main v trace (first, starts, steps) =
+      from_start v main _ first starts.1 (all_back v first _ steps refl)
+
+  -- ---- Operations
+
+  mod _ (o : Builtin) where
+    abbrev CanDo : State → Type 0
+    CanDo = Leaves (λ main. IsFree o ⊎ HasPathToDo o (rest_of main)) λ _. ⊥
+
+    could_do : {before after : Thread}
+        → Moved before after
+        → IsFree o ⊎ HasPathToDo o (rest_of after)
+        → IsFree o ⊎ HasPathToDo o (rest_of before)
+    could_do _ (inl is_free) = inl is_free
+    could_do (descended is_child) (inr path) = inr (further _ _ is_child path)
+    could_do (unwound covers _) (inr path) = covers.does o path
+    could_do (cleaned _ _ frees) (inr path) = inl (frees o path)
+
+    done_by : (threads : List Thread) (w : World) (me : ℕ) (thread : Thread) (after : State)
+        → get_elem? threads me ≡ some thread
+        → StepBy program threads w me thread after
+        → CanDo after
+        → CanDo (running threads w)
+    done_by _ _ _ _ (halted _ _) _ _ never = absurd never
+    done_by [] _ _ thread _ found _ _ = absurd (none-ne-some thread found)
+    done_by (first ∷ _) _ zero thread (running _ _) found step later =
+        let same = some-injective first thread found in
+        subst (λ t. IsFree o ⊎ HasPathToDo o (rest_of t)) (sym same)
+          (could_do (own_step step same) later)
+    done_by (first ∷ _) _ (suc _) _ (running _ _) _ step later =
+        subst (λ t. IsFree o ⊎ HasPathToDo o (rest_of t)) (sym (other_step step)) later
+
+    done_one_back : {a b : State} → Step program a b → CanDo b → CanDo a
+    done_one_back {b} (schedules threads w me thread found _ step) =
+        done_by threads w me thread b found step
+    done_one_back _ = λ later. later
+
+    done_all_back : {a b : State} → Steps program a b → CanDo b → CanDo a
+    done_all_back (no_steps _) later = later
+    done_all_back (first_step step rest) later = done_one_back step (done_all_back rest later)
+
+    -- What `main`'s thread is about to do is in its tree.
+    pub operation_is_in_tree :
+        (main : Invocation) (w v : World) (threads : List Thread) (next : Op.Answer o → Computation)
+        (callers : List Caller)
+        → Steps program (running [ new_thread main ] w) (running threads v)
+        → main_thread threads ≡ at_node (op (inl o) next) callers
+        → IsFree o ⊎ MayPerform (solution program main) o
+    operation_is_in_tree main _ _ _ _ _ steps is =
+        subst (λ n. IsFree o ⊎ HasPathToDo o n) (sym (outermost (op (inr main) pure)))
+          (done_all_back steps (inr (subst (λ t. HasPathToDo o (rest_of t)) (sym is) (now _))))
+
+  -- ---- Termination
+
+  mod _ (run : EndlessRun program) where
+    abbrev main_at : ℕ → Thread
+    main_at k = main_thread (run.threads k)
+
+    -- This assumes that `main`'s system calls are answered.
+    abbrev pub SchedulesMain : Type 0
+    SchedulesMain = KeepsGoing (as_run run) 0
+
+    abbrev pub MainReturns : Type 0
+    MainReturns = (k : ℕ) × (has_returned (main_thread (run.threads k)) ≡ true)
+
+    own_or_not :
+        (threads : List Thread) (w : World) (me : ℕ) (thread : Thread) (later : List Thread)
+        (after : World)
+        → get_elem? threads me ≡ some thread
+        → StepBy program threads w me thread (running later after)
+        → Moved (main_thread threads) (main_thread later)
+          ⊎ (¬ (me ≡ 0) × (main_thread threads ≡ main_thread later))
+    own_or_not [] w me thread later after found step = absurd cc
+    own_or_not (first ∷ _) w zero thread later after found step =
+        let same : first ≡ thread = cc in
+        inl (subst (λ t. Moved t (main_thread later)) (sym same) (own_step step same))
+    own_or_not (first ∷ _) w (suc _) thread later after found step =
+        inr (λ e. omega, other_step step)
+
+    moved_or_not :
+        {threads later : List Thread} {w after : World}
+        (step : Step program (running threads w) (running later after))
+        → Moved (main_thread threads) (main_thread later)
+          ⊎ (((thread : Thread) → ¬ (mover step ≡ some (0, thread)))
+              × (main_thread threads ≡ main_thread later))
+    moved_or_not (schedules _ _ me thread found _ step) =
+        elim (own_or_not _ _ me thread _ _ found step) [
+          | inl moved ↦ inl moved
+          | inr idle ↦
+              inr
+                (λ _ e. idle.0 (
+                    ap {B = ℕ}
+                      (λ (it : Option (ℕ × Thread)). elim it [ some who ↦ who.0 | none ↦ 0 ]) e),
+                  idle.1)
+        ]
+    moved_or_not _ = inr (λ _ e. cc only e, refl)
+
+    next_move : (delay k j : ℕ)
+        → delay + k ≡ j
+        → Moves (as_run run) 0 j
+        → (i : ℕ) × Moved (main_at k) (main_at i)
+    next_move zero k j e turn = elim (moved_or_not (run.step k)) [
+      | inl moved ↦ (suc k, moved)
+      | inr idle ↦
+          let now : j ≡ k = omega only e in
+          let it = subst (Moves (as_run run) 0) now turn in absurd (idle.0 it.0 it.1)
+    ]
+    next_move (suc delay) k j e turn = elim (moved_or_not (run.step k)) [
+      | inl moved ↦ (suc k, moved)
+      | inr idle ↦
+          let later = next_move delay (suc k) j (omega only e) turn in
+          (later.0, subst (λ t. Moved t (main_at later.0)) (sym idle.1) later.1)
+    ]
+
+    mod _ (fair : SchedulesMain) where
+      abbrev ReturnsFrom : Root Value → Type 0
+      ReturnsFrom n = (k : ℕ) → n ≡ rest_of (main_at k) → MainReturns
+
+      after_unwinding : (n : Root Value)
+          → ((child : Root Value) → HasChild n child → ReturnsFrom child)
+          → (frames k : ℕ) → depth (main_at k) < frames
+          → ((child : Root Value) → HasChild (rest_of (main_at k)) child → HasChild n child)
+          → MainReturns
+      after_unwinding n below zero k deep e = absurd omega
+      after_unwinding n below (suc frames) k deep e =
+          let (j, late, turn) = fair k in
+          let next = next_move (j - k) k j (omega only late) turn in
+          elim next.1 as (λ _. MainReturns) [
+            | descended is_child ↦ below _ (e (rest_of (main_at next.0)) is_child) next.0 refl
+            | unwound covers less ↦
+                after_unwinding n below frames next.0 omega
+                  λ child has. e child (covers.children child has)
+            | cleaned over _ _ ↦ (k, over)
+          ]
+
+      returns_from : (n : Root Value) → PathsEnd n → ReturnsFrom n
+      returns_from _ (every_child n _ each) k e =
+          after_unwinding n (λ child is_child. returns_from child (each child is_child))
+            (suc (depth (main_at k))) k omega (covers_same e).children
+
+      -- `main` can't keep taking turns without returning.
+      pub main_gets_there : (main : Invocation)
+          → IsTerminating (solution program main)
+          → main_thread (run.threads 0) ≡ new_thread main
+          → MainReturns
+      main_gets_there main ends starts =
+          returns_from _ ends 0 (outermost (op (inr main) pure) ∙ ap rest_of (sym starts))

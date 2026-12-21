@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words that a loop keeps in the frame, and how they outlast the code for a lane.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong, stored_writes
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, set_bytes
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use Rax, Rbp, Rdx, Register
+from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord
+from Rattle.x64_refinement.specs.Internal.Frame use below
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Advances, Aim, At, Heap, HoldsIn, Shared, assuming, frame_base, go
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable, with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Control.Scopes use
+    can_deepen, holding, pinned_byte, pinning, watching, with_hold, with_pins, with_watch,
+    without_hold, without_pins, without_watch
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsInRoom, IsScratch, Kept, Ready, Scope, bounds, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, can_write_private, effective-below
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use ReadsAs, reads_at
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from std.Bool use true
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst⁻¹, ◌≡◌
+
+abbrev pub in_pair : Core → ℕ
+in_pair s = s.register Rax + 2 ^ 64 * s.register Rdx
+
+mod _ {linked : Linked} (this : Activation linked) where
+  -- The value's bytes are the first of `rdx:rax`.
+  abbrev pub InRegisters : Shared → Core → Value → Type 0
+  InRegisters shared s value = HoldsIn this shared value (word_bytes (in_pair s))
+
+  abbrev pub word_at_depth : (depth : ℕ) (bytes : ℕ → ℕ) → ℕ
+  word_at_depth depth = load 8 (frame_base this - depth)
+
+mod _ {linked : Linked} {this : Activation linked} (scope : Scope this) where
+  -- The word is there as long as the scope lasts.
+  abbrev pub HasWord : (depth word : ℕ) → Type 0
+  HasWord depth word =
+      (locals : Locals) (h : Heap) (s : Core) (rsp : ℕ)
+      → Ready scope rsp locals h.shared (kept s)
+      → IsWellFormed this.host.setting h.shared.memory s.bytes
+      → ReadsAs this h s (below Rbp depth) word
+
+  -- A statement may use the word at this depth.
+  abbrev pub IsFree : (depth : ℕ) → Type 0
+  IsFree depth = (scope.depth + 8 ≤ depth) × (depth ≤ this.plan.greatest_depth)
+
+  -- The address is in the part of the frame from the scope's depth to this one.
+  abbrev pub IsPast : (depth address : ℕ) → Type 0
+  IsPast depth address =
+      (frame_base this ≤ address + depth) × (address + scope.depth < frame_base this)
+
+  -- The scope in which that part and the rooms keep these bytes.
+  abbrev pub guarded : (depth : ℕ) → Shared → (bytes : ℕ → ℕ) → Scope this
+  guarded depth shared bytes =
+      holding (watching (pinning scope depth scope.bottom bytes) shared) bytes
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals} {rsp : ℕ}
+    (h : Heap) (s : Core) (ready : Ready scope rsp locals h.shared (kept s)) (depth : ℕ)
+    (has_room : depth ≤ this.plan.greatest_depth) where
+  pub effective-depth :
+      (effective (below Rbp depth) s ≡ frame_base this - depth) × (depth ≤ frame_base this)
+  effective-depth =
+      let is_inside : depth ≤ frame_base this = omega only (has_room, scope.places.is_ordered) in
+      (omega only (ready.has_rbp,
+          effective-below Rbp depth s (omega only (is_inside, ready.has_rbp, bounds this))),
+        is_inside)
+
+  pub reads_free :
+      IsWellFormed this.host.setting h.shared.memory s.bytes
+      → scope.depth + 8 ≤ depth
+      → ReadsAs this h s (below Rbp depth) (word_at_depth this depth s.bytes)
+  reads_free well_formed is_past =
+      reads_at this h s _ (frame_base this - depth) _ effective-depth.0
+        (can_read_private this h _ 8 λ a low high.
+          is_unreachable ready.frame well_formed a
+            (inr (inr (omega only (low, high, is_past, has_room, effective-depth.1)))))
+        refl
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} {rsp : ℕ}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  pub run_store_free : (depth : ℕ) (r : Register)
+      → StoreWord (below Rbp depth) r at from to
+      → IsFree scope depth
+      → (let t = set_bytes 8 (frame_base this - depth) (s.register r) s in
+          Ready scope rsp locals h.shared (kept t) → At aim tree h to t)
+      → At aim tree h from s
+  run_store_free depth r code is_free rest = assuming λ well_formed _.
+      let slot = frame_base this - depth in
+      let (is_slot, is_inside) = effective-depth h s ready depth is_free.1 in
+      let is_scratch : (a : ℕ) → (slot ≤ a) × (a < slot + 8) → IsScratch scope a =
+        λ a inside. inr (omega only (inside, is_inside, is_free)) in
+      go code tt
+        (can_write_private this h _ 8 λ a low high.
+          is_unreachable ready.frame well_formed a
+            (inr (is_scratch a (omega only (low, high, is_slot)))))
+        refl
+        (subst⁻¹ (λ a. At aim tree h to (set_bytes 8 a (s.register r) s)) is_slot
+          (rest (record {
+            frame = with_scratch ready.frame well_formed _ λ a.
+                by_test (in_range (range slot 8) a)
+                  (λ inside. inr (is_scratch a (grind_qf only inside)))
+                  λ outside.
+                    inl (
+                      (stored_writes 8 slot (s.register r) s.bytes).keeps a
+                        (grind_qf only outside));
+            has_rsp = ready.has_rsp;
+            has_rbp = ready.has_rbp;
+            keeps_others = ready.keeps_others;
+          })))
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} (depth : ℕ)
+    (has_room : (scope.depth ≤ depth) × (depth ≤ this.plan.greatest_depth)) where
+  mod _ {locals : Locals} {old : Shared} {first : Kept}
+      (before : Ready scope scope.bottom locals old first) where
+    first_pinned : IsFrame (pinning scope depth scope.bottom first.bytes) locals old first.bytes
+    first_pinned =
+        with_pins before.frame depth scope.bottom
+          (can_deepen before.frame.is_scope depth has_room.0 has_room.1)
+
+    still_pinned : {others : Locals} {shared : Shared} {bytes : ℕ → ℕ}
+        → IsFrame (guarded scope depth old first.bytes) others shared bytes
+        → IsFrame (pinning scope depth scope.bottom first.bytes) others shared bytes
+          × Advances this old shared
+    still_pinned inner = without_watch first_pinned (without_hold (with_watch first_pinned) inner)
+
+    pub guards : Ready (guarded scope depth old first.bytes) scope.bottom locals old first
+    guards = record {
+      frame = with_hold (with_watch first_pinned);
+      has_rsp = before.has_rsp;
+      has_rbp = before.has_rbp;
+      keeps_others = before.keeps_others;
+    }
+
+    pub record HasGuarded (others : Locals) (shared : Shared) (k : Kept) : Type 0 where
+      pub ready : Ready scope scope.bottom others shared k
+      pub advances : Advances this old shared
+      pub keeps : (address : ℕ) → IsPast scope depth address → k.bytes address ≡ first.bytes address
+      pub keeps_rooms :
+          this.lends ≡ true
+          → (address : ℕ) → IsInRoom this scope.places address
+          → k.bytes address ≡ first.bytes address
+
+    pub has_guarded : {others : Locals} {shared : Shared} {k : Kept}
+        → Ready (guarded scope depth old first.bytes) scope.bottom others shared k
+        → HasGuarded others shared k
+    has_guarded inner =
+        let can = can_deepen before.frame.is_scope depth has_room.0 has_room.1 in
+        let (pinned, advances) = still_pinned inner.frame in
+        record {
+          ready = record {
+            frame = without_pins before.frame.is_scope depth scope.bottom first.bytes can pinned;
+            has_rsp = inner.has_rsp;
+            has_rbp = inner.has_rbp;
+            keeps_others = inner.keeps_others;
+          };
+          advances = advances;
+          keeps = λ address is_past.
+              (pinned_byte before.frame.is_scope depth scope.bottom first.bytes pinned address
+                (grind_qf only is_past)).0;
+          keeps_rooms = λ lends. inner.frame.keeps_rooms lends first.bytes refl;
+        }
+
+    pub guarded_word : (own : ℕ)
+        → (scope.depth + 8 ≤ own) × (own ≤ depth)
+        → HasWord (guarded scope depth old first.bytes) own (word_at_depth this own first.bytes)
+    guarded_word own is_inside others h s rsp inner well_formed =
+        let slot = frame_base this - own in
+        let (is_slot, is_low) = effective-depth h s inner own (omega only (is_inside, has_room)) in
+        let (pinned, _) = still_pinned inner.frame in
+        let each = λ (a : ℕ) (inside : (slot ≤ a) × (a < slot + 8)).
+          pinned_byte before.frame.is_scope depth scope.bottom first.bytes pinned a
+            (grind_qf only (inside, is_inside, is_low)) in
+        reads_at this h s _ slot _ is_slot
+          (can_read_private this h _ 8
+            λ a low high. is_unreachable pinned well_formed a (inl (each a (low, high)).1))
+          (load_cong 8 slot slot _ _
+            λ i is_early. ap (◌% 256) (each (slot + i) (omega only is_early)).0)

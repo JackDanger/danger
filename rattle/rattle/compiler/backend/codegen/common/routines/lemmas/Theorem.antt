@@ -1,0 +1,325 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An `asm fn`'s instructions implement its tree.
+
+from Prim use cc, grind_qf, omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Running use Goal, state_of, the_processor
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use none_taken
+from Rattle.x64_refinement.specs.Host use Host, StartsCall, runner_of
+from Rattle.x64_refinement.specs.Instructions use Rsp
+from Rattle.x64_routines.specs.Lemmas.Arguments use AreOf, IsChosen, all_pass, are_of, stack_words
+from Rattle.x64_routines.specs.Lemmas.Numbers use Same, can_choose
+from Rattle.x64_routines.specs.Lemmas.Places use
+    DescribedAt, Goes, IsRead, choosing, goes_wrong, is_itself, run_reading, run_writing, spans,
+    when_well_formed, world
+from Rattle.x64_routines.specs.Lemmas.Running use
+    Called, Invariant, Ready, first_core, goal_from, has_room, is_free, is_within, looping,
+    not_both, run_round, running, site_of, the_signature, top_of, unless_none
+from Rattle.x64_routines.specs.Obeys use Obeys
+from RattleAssembly.Calls use Entry, registers_at
+use RattleAssembly.State as Regs
+from RattleDenotation.Operations use Call, Invocation, Op, for_frame, reserve
+use RattleDenotation.Program
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Function use CallSite, ImplementsOwn, IsExit, Simulation
+from RattleFunction.Proofs.Blocks use by_test
+use RattleFunction.Simulation as Simulations
+from RattleFunction.Simulation use Reaches, State, assumes, by_step
+from RattleInstances.Thread use reserves
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use all, any, bind, is_some, only_if
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleLemmas.Proofs.Tests use or_of_right
+from RattleMachine.Thread use Computation, at_node
+from RattleRoutines.Tree use
+    Piece, Place, Routine, entry_of, extent, floats_in, from_entry, has_stack, on_pieces,
+    or_overflow, passes, pieces_of, places_in, tree_of, word_count
+from RattleTables.Table use descriptor, function_item
+from RattleTrees.Node use Node, choose, fault, op, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, root
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+are_apart : (bottom top : ℕ) (places : List Place)
+    → bottom < top
+    → ((address : ℕ) → IsRead places address → ¬ ((bottom ≤ address) × address < top))
+    → all
+        (λ (it : Place).
+          eqb (extent it) 0
+          || leb (it.start.address + extent it) bottom
+          || leb top it.start.address)
+        places
+      ≡ true
+are_apart _ _ [] _ _ = refl
+are_apart bottom top (it ∷ rest) has_bytes never = λ i.
+    is_apart it.start.address (extent it)
+      (λ address inside. never address (ap (λ b. b || any (spans address) rest) inside)) i
+    && are_apart bottom top rest has_bytes
+        (λ address later. never address (or_of_right (spans address it) _ later)) i
+  where
+    is_apart : (start size : ℕ)
+        → ((address : ℕ)
+            → in_range (range start size) address ≡ true
+            → ¬ ((bottom ≤ address) × address < top))
+        → eqb size 0 || leb (start + size) bottom || leb top start ≡ true
+    is_apart start size outside =
+        by_test (eqb size 0 || leb (start + size) bottom || leb top start) (λ holds. holds)
+          λ fails.
+            let overlaps : 0 < size × bottom < start + size × start < top = grind_qf only fails in
+            absurd (
+              outside (start + (bottom - start))
+                (is_within (range start size) _ (omega only overlaps))
+                (omega only (overlaps, has_bytes)))
+
+suits_stack : (rsp top : ℕ) {are_passed are_clear : Bool}
+    → are_passed ≡ true
+    → are_clear ≡ true
+    → (rsp % 16 ≡ 8) × (1024 ≤ rsp) × top < 2 ^ 63
+    → are_passed && (eqb (rsp % 16) 8 && leb 1024 rsp && ltb top (2 ^ 63) && are_clear) ≡ true
+suits_stack _ _ passed clear holds = grind_qf only (passed, clear, holds)
+
+mod _ {linked : Linked} {host : Host linked} (this : Called host) (routine : Routine) {first : ℕ}
+    (obeys : Obeys host.chip host.setting.image first routine.code)
+    (is_at : host.chip.program_counter this.start.cpu.registers ≡ first) where
+  abbrev goal : Goal (runner_of host)
+  goal = goal_from this routine.code obeys this.start
+
+  abbrev GoesOn : Computation → Type 0
+  GoesOn tree =
+      Goes host (site_of this) this.start goal this.start.cpu tree this.start.memory
+        this.start.touched
+
+  run_entry : (pieces : List Piece) (entry : Entry)
+      → IsWellFormed host.setting this.start.memory this.start.cpu.bytes
+      → AreOf this.arguments pieces
+      → floats_in pieces ≤ 8
+      → obeys.Before routine.code (registers_at entry) this.start.cpu.registers
+      → Same entry.memory this.start.cpu.bytes
+      → GoesOn (from_entry routine.code pieces this.result entry)
+  run_entry pieces entry was_valid are few before same =
+      let site = site_of this in
+      let cpu = this.start.cpu in
+      let given = this.is_entry.is_call in
+      let rsp = (first_core this).register Rsp in
+      let places = places_in pieces in
+      let chosen : IsChosen entry (first_core this) = record {
+        general = obeys.general _ _ cpu.registers before;
+        vector = obeys.vector _ _ cpu.registers before;
+        memory = same;
+        are_words = host.follows.are_words cpu.registers;
+      } in
+      let has_top : top_of this ≡ rsp + 8 + 8 * (word_count pieces 0 - 6) =
+        ap (λ n. rsp + 8 + 8 * n)
+          (stack_words host.setting host.is_linked.is_for_x86 this.arguments pieces none_taken 0 0
+            are (refl, refl, refl) (omega only few)) in
+      let is_low = (is_free this was_valid (top_of this - 1) (omega only)).1 in
+      let (are_passed, are_public) =
+        all_pass host.setting host.is_linked.is_for_x86 (DescribedAt host site this.start)
+          this.start.memory (the_signature this) (first_core this)
+          (is_private host.setting this.start.memory) entry chosen this.arguments pieces none_taken
+          0 0 are (refl, refl, refl) (omega only (few, has_top, is_low))
+          given.passes.has_arguments in
+      let top = entry.general Regs.rsp + 8 + 8 * (word_count pieces 0 - 6) in
+      run_reading host site this.start goal cpu entry.memory _ this.start.memory places
+        this.start.touched same given.in_sync are_public
+        λ some_touched _ has_read.
+          run_writing host site this.start goal cpu entry.memory _ places this.start.memory
+            some_touched same (is_itself host.setting this.start.memory) are_public
+            (λ id block address found has. inl (given.in_sync id block address found has))
+            λ memory touched alike agree are_more has_written.
+              let ready : Ready this = record {
+                pieces = pieces;
+                entry = entry;
+                memory = memory;
+                touched = touched;
+                was_valid = was_valid;
+                chosen = chosen;
+                alike = alike;
+                agree = agree;
+                are_public = are_public;
+                are_passed = are_passed;
+                has_top = has_top;
+                has_written = has_written;
+                has_read = λ address is_read.
+                    ((has_read address is_read).0, are_more _ (has_read address is_read).1);
+              } in
+              let now = running routine.code (registers_at entry) entry.memory in
+              let suits : passes entry pieces 0 0 && has_stack entry pieces ≡ true =
+                suits_stack (entry.general Regs.rsp) top are_passed
+                  (are_apart (entry.general Regs.rsp - 1024) top places (omega only)
+                    λ address is_read inside.
+                      not_both host.setting this.start.memory address
+                        (is_free this was_valid address
+                          (omega only (inside, has_top, chosen.general Rsp))).0
+                        (has_read address is_read).0)
+                  (omega only (given.passes.is_aligned, has_room this, has_top, is_low,
+                    chosen.general Rsp)) in
+              subst⁻¹
+                (λ b.
+                  Goes host site this.start goal cpu
+                    (or_overflow b (looping this routine.code obeys ready now)) memory touched)
+                suits
+                (run_round this routine.code obeys this.start ready cpu (registers_at entry)
+                  entry.memory routine.code (before, same, λ _. inl refl))
+
+  run_tree : GoesOn (tree_of routine this.arguments this.result)
+  run_tree =
+      let site = site_of this in
+      let start = this.start in
+      let wrong = goes_wrong host site start goal start.cpu start.memory start.touched in
+      when_well_formed host site start goal start.cpu _ start.memory start.touched λ was_valid.
+        unless_none (λ found. GoesOn (on_pieces routine.code this.result found))
+          (pieces_of routine.parameters this.arguments) wrong
+          λ pieces found.
+            let from = λ (a b c : ℕ). from_entry routine.code pieces this.result (entry_of a b c) in
+            let Given = λ (holds : Bool). GoesOn (
+              cond holds (node (choose ω λ a. node (choose ω λ b. node (choose ω (from a b)))))
+                (node fault)) in
+            by_test (leb (floats_in pieces) 8)
+              (λ few.
+                subst⁻¹ Given few
+                  let (general, vector, are_small, before) =
+                      obeys.begins start.cpu.registers is_at in
+                    let (a, b, c, same_general, same_vector, same_mask, same) =
+                      can_choose general vector start.cpu.bytes are_small was_valid.has_bytes in
+                    let picks = λ (next : ℕ → Computation) (n : ℕ).
+                      choosing host site start goal start.cpu next n start.memory start.touched in
+                    picks (λ x. node (choose ω λ y. node (choose ω (from x y)))) a
+                      (picks (λ y. node (choose ω (from a y))) b
+                        (picks (from a b) c (
+                          run_entry pieces (entry_of a b c) was_valid
+                            (are_of routine.parameters this.arguments pieces found)
+                            (grind_qf only few)
+                            (before (entry_of a b c) same_general same_vector same_mask) same))))
+              λ many. subst⁻¹ Given many wrong
+
+  simulates :
+      host.setting.program.functions this.id ≡ none
+      → host.setting.program.foreign this.id ≡ tree_of routine
+      → Simulation
+          (the_processor (runner_of host))
+          host.setting this.start
+          (IsExit (the_processor (runner_of host)) host.setting (site_of this) this.start)
+  simulates is_absent has_tree = record {
+    Invariant = Invariant this routine.code obeys;
+    at_start = Invariant.at_first;
+    is_kept = is_kept;
+  }
+    where
+      is_kept : (now : State (the_processor (runner_of host)))
+          → Invariant this routine.code obeys now
+          → Reaches
+              (the_processor (runner_of host))
+              host.setting
+              (goal_from this routine.code obeys now).Holds
+              now
+      is_kept _ Invariant.at_first =
+          let tree = tree_of routine this.arguments this.result in
+          let reserved : Node (Op ⊕ Call) Value Computation =
+            op (inl (reserve for_frame)) λ _. tree in
+          let enters : Program.enter host.setting.program
+                (Invocation.call (site_of this).callee this.arguments this.result)
+              ≡ node reserved =
+            ap
+              (λ found.
+                Program.tree_for host.setting.program found
+                  (Invocation.call (site_of this).callee this.arguments this.result))
+              is_absent
+            ∙ λ i. node (op (inl (reserve for_frame)) λ _. has_tree i this.arguments this.result) in
+          subst⁻¹
+            (λ thread.
+              Reaches (the_processor (runner_of host)) host.setting goal.Holds
+                (record this.start { thread = thread }))
+            (this.is_entry.has_entered
+              ∙ ap (λ it. at_node it this.callers) (ap root enters ∙ root-node reserved))
+            (by_step (reserves for_frame (λ _. tree) this.callers)
+              (run_tree.reaches (suc this.start.steps) this.start.instructions (omega only)))
+      is_kept _ (Invariant.at_round ready now cpu steps instructions tracks) =
+          let origin =
+            state_of
+              (world host (site_of this) this.start (looping this routine.code obeys ready now)
+                ready.memory ready.touched)
+              cpu.registers cpu.bytes steps instructions in
+          (run_round this routine.code obeys origin ready cpu now.registers now.memory now.rest
+              tracks).reaches
+            steps instructions (omega only)
+
+abbrev site_with : CallSite → FunctionId → (way : ℕ) → List Concrete → CallSite
+site_with site id way generic_args = record site {
+  callee = record { id = id; generic_args = generic_args };
+  way = way;
+}
+
+abbrev Simulates : {linked : Linked} (host : Host linked)
+    → State (the_processor (runner_of host))
+    → CallSite
+    → Type 1
+Simulates host start site =
+    StartsCall host site start
+    → Simulation (the_processor (runner_of host)) host.setting start
+        (IsExit (the_processor (runner_of host)) host.setting site start)
+
+-- With no thunk and no table, it can only be called directly, with no generic arguments.
+pub routine_implements :
+    {linked : Linked} (host : Host linked) (id : FunctionId) (routine : Routine)
+    → host.setting.program.functions id ≡ none
+    → host.setting.program.foreign id ≡ tree_of routine
+    → ¬ (host.linking.has_thunk id ≡ true)
+    → host.linking.executable.needs (function_item id) ≡ none
+    → Obeys host.chip host.setting.image (linked.address (Symbol.Function id)) routine.code
+    → ImplementsOwn (the_processor (runner_of host)) host.setting id
+routine_implements {linked} host id routine is_absent has_tree no_thunk no_needs obeys site start
+      is_callee has_way =
+    subst⁻¹ (λ own. Simulates host start (site_with site own site.way site.callee.generic_args))
+      is_callee (by_way site.way site.callee.generic_args has_way)
+  where
+    by_way : (way : ℕ) (generic_args : List Concrete)
+        → way < 2
+        → Simulates host start (site_with site id way generic_args)
+    by_way zero [] _ entered =
+        simulates {linked = linked} {host = host}
+          (record {
+            id = id;
+            arguments = site.arguments;
+            result = site.result_type;
+            callers = site.callers;
+            start = start;
+            is_entry = entered;
+          })
+          routine obeys (some-injective _ _ (sym entered.is_call.is_at ∙ host.is_linked.entry _))
+          is_absent has_tree
+    by_way zero (first ∷ rest) _ entered = record {
+      Invariant = λ now. now ≡ start;
+      at_start = refl;
+      is_kept = λ now same. assumes λ valid.
+          let callee = (site_with site id 0 (first ∷ rest)).callee in
+          let tables =
+            host.has_table_runtime.data_agree.are_tables start.tables
+              (subst (Simulations.IsValid (the_processor (runner_of host)) host.setting) same
+                valid).1 in
+          let is_table =
+            entered.is_call.passes.has_descriptor
+              (λ f found. absurd (none-ne-some f (sym is_absent ∙ found))) (omega only) in
+          absurd (
+            cc only (
+              ap is_some (sym no_needs)
+              ∙ (tables.tables _ (descriptor callee) is_table).2.has_needs (omega only)));
+    }
+    by_way (suc zero) _ _ entered = absurd (
+        by_test (host.linking.has_thunk id) no_thunk λ lacks. none-ne-some _ (
+          ap (λ b. bind (only_if b (Symbol.Thunk id)) λ symbol. some (linked.address symbol))
+            (sym lacks)
+          ∙ sym (host.is_linked.entry _)
+          ∙ entered.is_call.is_at))
+    by_way (suc (suc _)) _ never _ = absurd (omega only never)

@@ -1,0 +1,238 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- How instructions reach memory. `locate` checks segments, alignment and paging, and returns
+-- physical addresses; `load`, `store` and `lockedRmw` cannot fault. An instruction that makes its
+-- checks first therefore faults before it writes anything.
+use X86.Base.Address.{Loc, PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Size.{Size32Up}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  accessesReorder, baseChecked32, baseChecked64, basedWrapFaults, endBeforeAlignment,
+  endFaultsFirst, offsetCheckedBeforeBase, partialStoreOnFault, vectorAlignmentChecked,
+  wideAlignmentChecked,
+}
+use X86.Init.{
+  Bool, List, Nat, [], divNat, eqNat, false, id, inl, inr, modNat, none, some, !◌, if◌then◌else◌,
+  ◌!=◌, ◌%◌, ◌&&◌, ◌++◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Memory.{Fence, RmwKind, StoreKind}
+use X86.Machine.Memory.StoreKind.{plain}
+use X86.Machine.Prog.{Unmodelled}
+use X86.Machine.Request.{Req}
+use X86.Sem.BusLock.{detectsBusLocks, noteBusLock}
+use X86.Sem.Fault.{alignmentFault}
+use X86.Sem.Physical
+use X86.Sem.Physical.{Atomicity, DataMove, MoveOrder, MoveSource}
+use X86.Sem.Physical.Atomicity.{bytewise, ordinary}
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyOf, ask, attempt, cpu, lift, maybe, par, parAll, pure, raise, raiseIf, regs, shows,
+  startRegs, stuck, void, when, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Mode.{Regs-addressWidth, Regs-in64BitMode, Regs-inUserMode}
+use X86.State.Regs.{Regs, Seg, eqSeg}
+use X86.State.Regs.Seg.{cs, fs, gs}
+use X86.State.Translation.{Access, Access-isShadow, AccessKind, Privilege, TlbOp, eqAccessKind}
+use X86.State.Translation.AccessKind.{execute, read, write}
+use X86.Std.List
+
+unfoldable pub programAccess : (kind : AccessKind) → Sem Access
+programAccess kind = do
+  r ← regs
+  pure (record {
+    kind = kind;
+    privilege = if Regs-inUserMode r then Privilege.user else Privilege.supervisor r.systemFlags.ac;
+    width = Regs-addressWidth r;
+  })
+
+-- ## Paging for a linear address that segmentation has accepted
+
+abbrev pub translateLinear : (la : Bits 64) (kind : AccessKind) → Sem PAddr
+translateLinear la kind = do lift (Physical.translate la (← programAccess kind))
+
+abbrev pub locatePages : (la : Bits 64) (size : Nat) (kind : AccessKind) → Sem Loc
+locatePages la size kind = do lift (Physical.locate la size (← programAccess kind))
+
+abbrev pub loadLinear : (atomicity : Atomicity) (la : Bits 64) (n : Nat) → Sem (Bits n)
+loadLinear atomicity la n = do
+  lift (Physical.loadLinear (← cpu) atomicity (← programAccess read) la n)
+
+abbrev pub storeLinear :
+    {n : Nat} (atomicity : Atomicity) (kind : StoreKind) (la : Bits 64) (v : Bits n) → Sem Unit
+storeLinear atomicity kind la v = do
+  lift (Physical.storeLinear (← cpu) atomicity kind (← programAccess write) la v)
+
+-- ## Segments and alignment
+
+unfoldable pub checkLass : (s : Seg) (la : Bits 64) (size : Nat) (kind : AccessKind) → Sem Unit
+checkLass s la size kind = do
+  acc ← programAccess kind
+  raiseIf (Segmentation.lassViolation (← regs) acc la size) (Segmentation.fault s)
+
+unfoldable pub baseCheck : Size32Up → Choice
+baseCheck Size32Up.b64 = baseChecked64
+baseCheck Size32Up.b32 = baseChecked32
+
+-- FS and GS may also check their base and the offset on their own.
+unfoldable pub linearAddress :
+    (s : Seg) (offset : Bits 64) (size : Nat) (kind : AccessKind) → Sem (Bits 64)
+linearAddress s offset size kind = do
+  r ← regs
+  la ← lift (Segmentation.linear r s offset size kind)
+  let based = s == fs || s == gs
+  let base = Segmentation.longModeBase r s
+  let refused : Sem Unit = raise (Segmentation.fault s)
+  whenShownIf offsetCheckedBeforeBase (based && ! Segmentation.canonicalRange r offset size) refused
+  whenShownIf (baseCheck (Regs-addressWidth r)) (based && ! Segmentation.canonicalBase r base)
+      refused
+  whenShownIf basedWrapFaults (based && Segmentation.wrapsUp base offset size && Bits.msb la)
+      refused
+  when (kind != execute) (checkLass s la size kind)
+  pure la
+
+-- An access in state `r` that names no segment, such as to a system table; `refused` raises
+-- the fault for a bad address. SDM 3A 4.4 does not say whether the address loses its tag, nor does
+-- APM 2 5.10.2 for shadow stacks.
+unfoldable pub locateLinear :
+    (r : Regs) (la : Bits 64) (size : Nat) (acc : Access) (refused : Sem Unit) → Sem Loc
+locateLinear r la size acc refused = do
+  let doubtful = Segmentation.tagged r la && (Access-isShadow acc || ! r.efer.uaie)
+  a ← if doubtful then anyOf la [ Segmentation.untag r la ] else pure la
+  when (Segmentation.tagged r (Segmentation.lastByte la size)) (maybe refused)
+  when (! Segmentation.canonicalRange r a size || Segmentation.lassViolation r acc a size) refused
+  lift (Physical.locate a size acc)
+
+unfoldable pub checksAlignment : (r : Regs) → Bool
+checksAlignment r = r.cr0.am && r.systemFlags.ac && Regs-inUserMode r
+
+-- User code may ask for misaligned accesses to fault; for vectors the check is optional.
+-- SDM 3A 7.15, vector 17.
+unfoldable pub checkAlignment : (la : Bits 64) (size : Nat) → Sem Unit
+checkAlignment la size = do
+  let aligned16 = Bits.toNat la % 16 == 0
+  when (checksAlignment (← regs) && Bits.toNat la % size != 0) (
+      if size ≤ᵇ 8
+      then alignmentFault
+      else whenShown (if aligned16 then wideAlignmentChecked else vectorAlignmentChecked)
+          alignmentFault)
+
+-- As `linearAddress`, with the check of alignment. If only the end of the operand is out of range,
+-- its start may fault first. SDM 3A 7.9.
+unfoldable pub linearAligned :
+    (s : Seg) (offset : Bits 64) (size : Nat) (kind : AccessKind) → Sem (Bits 64)
+linearAligned s offset size kind = do
+  elim (← attempt (linearAddress s offset size kind)) [
+    | inr la ↦ do checkAlignment la size; pure la
+    | inl e ↦ do
+      start ← linearAddress s offset 1 kind
+      r ← regs
+      let misaligned =
+          checksAlignment r && Regs-in64BitMode r && size ≤ᵇ 8 && Bits.toNat start % size != 0
+      whenShown (if misaligned then endBeforeAlignment else endFaultsFirst) (raise e)
+      checkAlignment start size
+      void (translateLinear start kind)
+      raise e
+  ]
+
+unfoldable pub locate : (s : Seg) (offset : Bits 64) (size : Nat) (kind : AccessKind) → Sem Loc
+locate s offset size kind = do locatePages (← linearAligned s offset size kind) size kind
+
+-- ## Loads and stores
+
+unfoldable pub loadAs : (atomicity : Atomicity) (n : Nat) (loc : Loc) → Sem (Bits n)
+loadAs atomicity n loc = do lift (Physical.load (← cpu) atomicity n loc)
+
+unfoldable pub load : (n : Nat) (loc : Loc) → Sem (Bits n)
+load n loc = loadAs ordinary n loc
+
+-- A load of no bytes, which later loads do not pass.
+unfoldable pub orderLoads : Sem Unit
+orderLoads = void (load 8 [])
+
+unfoldable pub storeAs :
+    {n : Nat} (atomicity : Atomicity) (kind : StoreKind) (loc : Loc) (v : Bits n) → Sem Unit
+storeAs atomicity kind loc v = do lift (Physical.store (← cpu) atomicity kind loc v)
+
+unfoldable pub store : {n : Nat} (loc : Loc) (v : Bits n) → Sem Unit
+store loc v = storeAs ordinary plain loc v
+
+-- An ordinary access, or single bytes under `d`.
+unfoldable pub atomicUnless : (d : Choice) → Sem Atomicity
+atomicUnless d = do pure (if (← shows d) then bytewise else ordinary)
+
+unfoldable pub transfer :
+    {n : Nat} (atomicity : Atomicity) (kind : StoreKind) (order : MoveOrder)
+    (ms : List (DataMove n))
+    → Sem Unit
+transfer atomicity kind order ms = do lift (Physical.transfer (← cpu) atomicity kind order ms)
+
+-- Make the moves and run `guard`, one after another if `inOrder`. Otherwise every check comes
+-- first, so that a fault stores nothing, except under `partialStoreOnFault`.
+unfoldable pub storeFrame :
+    {n : Nat} (inOrder : Bool) (moves : List (Sem (DataMove n))) (guard : Sem Unit) → Sem Unit
+storeFrame inOrder moves guard = do
+  let made = List.map (λ m. do transfer ordinary plain MoveOrder.inOrder [ (← m) ]) moves
+  if inOrder then Sem.forM id (made ++ [ guard ]) else do
+    if (← shows partialStoreOnFault) then void (parAll (made ++ [ guard ])) else do
+      found ← par guard (parAll moves)
+      transfer ordinary plain
+          (if (← shows accessesReorder) then MoveOrder.free else MoveOrder.inOrder) found.1
+
+unfoldable pub loadAt :
+    (atomicity : Atomicity) (s : Seg) (offset : Bits 64) (n : Nat) → Sem (Bits n)
+loadAt atomicity s offset n = do loadLinear atomicity (← linearAligned s offset (n / 8) read) n
+
+-- Locate and store. A wide store may fault part of the way through.
+unfoldable pub storeAt :
+    {n : Nat} (atomicity : Atomicity) (kind : StoreKind) (s : Seg) (offset : Bits 64) (v : Bits n)
+    → Sem Unit
+storeAt {n} atomicity kind s offset v = do
+  storeLinear atomicity kind (← linearAligned s offset (n / 8) write) v
+
+-- The atomic read-modify-write of an instruction with the LOCK prefix. Returns the old value.
+unfoldable pub lockedRmw : {n : Nat} (loc : Loc) (f : Bits n → Bits n) → Sem (Bits n)
+lockedRmw loc f = do
+  when (← detectsBusLocks) (noteBusLock (List.headD loc 0) (List.length loc))
+  lift (Physical.rmw RmwKind.lock loc f)
+
+-- An atomic update of a system structure, which need not wait for older stores.
+unfoldable pub implicitRmw : {n : Nat} (loc : Loc) (f : Bits n → Bits n) → Sem (Bits n)
+implicitRmw loc f = lift (Physical.rmw RmwKind.implicit loc f)
+
+unfoldable pub fence : (f : Fence) → Sem Unit
+fence f = ask (Req.fence f)
+
+unfoldable pub discardPrefetch : Sem Unit
+discardPrefetch = do fence Fence.discardPrefetch; ask (Req.changeTlb TlbOp.dropFailedWalks)
+
+-- Drain stores and drop fetched code. In a kernel, a write through CR8 has then arrived.
+unfoldable pub serialize : Sem Unit
+serialize = do
+  fence Fence.drain
+  discardPrefetch
+  when (! Regs-inUserMode (← startRegs))
+      (ask (Req.writeApic λ a. record a { priorityMoved = false }))
+
+unfoldable pub locateCode : (offset : Bits 64) → Sem PAddr
+locateCode offset = do
+  la ← linearAddress cs offset 1 execute
+  checkLass cs la 1 execute
+  translateLinear la execute
+
+unfoldable pub fetchCode : (loc : Loc) → Sem (List Byte)
+fetchCode loc = do
+  elim (← ask (Req.fetch loc)) [ some bytes ↦ pure bytes | none ↦ stuck Unmodelled.staleCode ]
+
+unfoldable pub checkFetch : (offset : Bits 64) → Sem Unit
+checkFetch offset = do void (fetchCode [ (← locateCode offset) ])
+
+-- A value to copy, which may be loaded before its slot is translated.
+unfoldable pub copyFrom : (n : Nat) (loc : Loc) → Sem (MoveSource n)
+copyFrom n loc = do
+  if (← shows accessesReorder)
+      then do pure (MoveSource.value (← load n loc))
+      else pure (MoveSource.memory loc)

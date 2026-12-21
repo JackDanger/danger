@@ -1,0 +1,86 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Common faults and checks. Privilege level 0 is the kernel and 3 is user code.
+use X86.Base.Bits.{Bits}
+use X86.Config.Config.{CpuModel-canonical, CpuModel-has}
+use X86.Config.Feature.{hypervisor}
+use X86.Init.{
+  Bool, Option, eqBits, false, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌==◌,
+}
+use X86.Machine.Prog.Unmodelled.{system}
+use X86.Sem.Sem.{Sem, cpu, maybe, pure, raise, raiseIf, regs, stuck, when, ◌>>=◌, ◌>>◌}
+use X86.State.Interrupt.{ErrorCode-zero}
+use X86.State.Interrupt.Exception.{
+  alignmentCheck, deviceNotAvailable, generalProtection, invalidOpcode, xfd,
+}
+use X86.State.Mode.{Regs-in8086Mode}
+use X86.State.Segment.{ring0}
+
+abbrev pub ud : {α : Type 0} → Sem α
+ud = raise invalidOpcode
+
+abbrev pub udIf : (b : Bool) → Sem Unit
+udIf b = raiseIf b invalidOpcode
+
+abbrev pub nmIf : (disabled : Bool) → Sem Unit
+nmIf disabled = raiseIf disabled deviceNotAvailable
+
+abbrev pub alignmentFault : {α : Type 0} → Sem α
+alignmentFault = raise (alignmentCheck false)
+
+abbrev pub gp : {α : Type 0} → Sem α
+gp = raise (generalProtection ErrorCode-zero)
+
+unfoldable pub gpIf : (violated : Bool) → Sem Unit
+gpIf violated = raiseIf violated (generalProtection ErrorCode-zero)
+
+-- For values the manuals neither clearly allow nor clearly refuse.
+unfoldable pub mayGpIf : (doubtful : Bool) → Sem Unit
+mayGpIf doubtful = when doubtful (maybe gp)
+
+unfoldable pub requireCpl0 : Sem Unit
+requireCpl0 = do gpIf ((← regs).cpl != ring0)
+
+unfoldable pub requireTsc : Sem Unit
+requireTsc = do when (← regs).cr4.tsd requireCpl0
+
+abbrev pub stuckIf : (b : Bool) → Sem Unit
+stuckIf b = when b (stuck system)
+
+unfoldable pub stuckUnless : (b : Bool) → Sem Unit
+stuckUnless b = stuckIf (! b)
+
+unfoldable pub udIn8086Mode : Sem Unit
+udIn8086Mode = do udIf (Regs-in8086Mode (← regs))
+
+-- Under a hypervisor outside the model, user code may fault on privilege before #UD.
+unfoldable pub mayRequireCpl0 : Sem Unit
+mayRequireCpl0 = do when (CpuModel-has (← cpu) hypervisor) (maybe requireCpl0)
+
+unfoldable pub udWithoutVm : Sem Unit
+udWithoutVm = do mayRequireCpl0; ud
+
+-- A hypervisor may pass on the exit of an instruction that it hides.
+unfoldable pub udUnlessHidden : Sem Unit
+udUnlessHidden = do if CpuModel-has (← cpu) hypervisor then maybe udWithoutVm else ud
+
+-- Under a hypervisor the real EFER.SVME is set, so a kernel need not fault where SVM is off.
+-- What it does instead is not modelled.
+unfoldable pub checkHiddenSvm : Sem Unit
+checkHiddenSvm = do
+  r ← regs
+  when (CpuModel-has (← cpu) hypervisor && r.cpl == ring0 && ! r.efer.svme) (maybe (stuck system))
+
+unfoldable pub orStuck : {α : Type 0} → Option α → Sem α
+orStuck (some a) = pure a
+orStuck none = stuck system
+
+unfoldable pub requireCanonical : (v : Bits 64) → Sem (Bits 64)
+requireCanonical v = do gpIf (! CpuModel-canonical (← cpu) v); pure v
+
+-- Fault if XFD disables one of the state components `needed`. SDM 1 13.14.
+unfoldable pub checkXfd : (needed : Bits 64) → Sem Unit
+checkXfd needed = do
+  let disabled = needed &&& (← regs).xfd
+  raiseIf (disabled != 0 # 64) (xfd disabled)

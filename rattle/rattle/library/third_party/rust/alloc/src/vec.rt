@@ -1,0 +1,833 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! A growable array. A contract sees it as the list of its elements.
+
+pub(crate) mod block;
+mod bounds;
+mod buffer;
+mod copying;
+mod drain;
+mod editing;
+mod extending;
+mod fallible;
+pub(crate) mod gap;
+mod growing;
+mod into_iter;
+mod raw_parts;
+pub(crate) mod removing;
+mod replacing;
+mod shifting;
+mod slots;
+mod unproved;
+mod literal;
+mod zeroed;
+
+pub use copying::extend_from_own;
+pub use drain::Drain;
+pub use into_iter::IntoIter;
+pub use replacing::{ExtractIf, Splice, Splicing};
+pub use literal::Literal;
+pub use zeroed::Zeroable;
+use buffer::{
+    allocate_in, dangling_address, deallocate_in, doubled, grow_to, make_room, reallocate_at,
+};
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::marker::Owns;
+use core::ops::{DerefSlice, DerefSliceMut};
+use core::ptr::NonNull;
+use core::slice;
+use crate::alloc::{AllocError, Allocator, Global, allocate, out_of_memory};
+use crate::intrinsics;
+
+/// Its elements are in a block of `A`'s. A method without `try_` aborts if `A` refuses to grow it.
+#[repr(C)]
+pub struct Vec<T, A: Allocator = Global> {
+    header: Header<T>,
+    alloc: A,
+}
+
+/// It comes first and its layout doesn't depend on `A`, so a cast reaches its fields with no lookup.
+struct Header<T> {
+    buffer: NonNull<T>,
+    capacity: usize,
+    len: usize,
+}
+
+impl<T> Copy for Header<T> {}
+
+impl<T> Clone for Header<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+unsafe impl<T, A: Allocator> Owns for Vec<T, A> {
+    ghost Value = { List T };
+    ghost decode = { specs.vec.decode_list T-decode };
+    ghost agrees = { true };
+    ghost facts = { λ items. 2 * length items < specs.vec.address_space target × specs.vec.All {0} items T-facts };
+    ghost definition = { specs.vec.definition Self-mir A-Allocator.heap A-Allocator.Extra T-name A-name };
+}
+
+unsafe impl<T: Send, A: Allocator + Send> Send for Vec<T, A> {}
+
+unsafe impl<T: Sync, A: Allocator + Sync> Sync for Vec<T, A> {}
+
+// ---- The buffer. Only this section, `raw_parts`, `shifting` and `slots` reach a field.
+
+impl<T> Vec<T> {
+    #[inline]
+    pub const fn new() -> Vec<T>
+        ensures { result ≡ [] }
+    {
+        let address = dangling_address::<T>();
+        let buffer = unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, address)) };
+        Vec {
+            header: Header {
+                buffer,
+                capacity: 0,
+                len: 0,
+            },
+            alloc: Global,
+        }
+    }
+
+    #[inline]
+    pub const fn with_capacity(capacity: usize) -> Vec<T>
+        ensures { result ≡ [] }
+    {
+        Vec {
+            header: Header {
+                buffer: allocate(capacity),
+                capacity,
+                len: 0,
+            },
+            alloc: Global,
+        }
+    }
+
+    pub unsafe fn from_parts(buffer: NonNull<T>, len: usize, capacity: usize) -> Vec<T>
+        ghost models: { List specs.Model }
+        requires { length models ≡ len }
+        requires* { specs.vec.contents T-name buffer capacity models }
+        ensures* { specs.fact (result-model ≡ specs.vec.listed models) }
+    {
+        Vec {
+            header: Header {
+                buffer,
+                capacity,
+                len,
+            },
+            alloc: Global,
+        }
+    }
+
+    /// Its buffer, length and capacity. It is unsafe since the elements may be linear.
+    #[inline]
+    pub unsafe fn into_parts(self) -> (NonNull<T>, usize, usize)
+        ensures* { specs.vec.parts T-name result-mir self-model }
+    {
+        let buffer = self.header.buffer;
+        let capacity = self.header.capacity;
+        let len = self.header.len;
+        intrinsics::forget(self);
+
+        intrinsics::size_of::<T>();
+        (buffer, len, capacity)
+    }
+}
+
+impl<T, A: Allocator> Vec<T, A> {
+    #[inline]
+    pub fn new_in(alloc: A) -> Vec<T, A>
+        ensures { result ≡ [] }
+    {
+        Vec::with_capacity_in(0, alloc)
+    }
+
+    pub fn with_capacity_in(capacity: usize, alloc: A) -> Vec<T, A>
+        ensures { result ≡ [] }
+    {
+        match allocate_in(&alloc, capacity) {
+            Ok(buffer) => Vec {
+                header: Header {
+                    buffer,
+                    capacity,
+                    len: 0,
+                },
+                alloc,
+            },
+            Err(_) => out_of_memory(),
+        }
+    }
+
+    #[inline]
+    pub fn allocator(&self) -> &A {
+        &self.alloc
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize
+        ensures holds { length self.now ≤ result }
+        ensures fits { 2 * result < 2 ^ usize_bits }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        let header = self as *const Vec<T, A> as *const Header<T>;
+        unsafe { (*header).capacity }
+    }
+
+    #[inline]
+    pub fn as_slice<'a>(&'a self) -> &'a [T]
+    where
+        A: 'a,
+        ensures { result.now ≡ self.now }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        self.deref()
+    }
+
+    #[cfg(panic = "abort")]
+    #[inline]
+    pub fn push(&mut self, value: T)
+        ensures { self.new ≡ self.old ++ [ value ] }
+        spec {
+            λ run. limited_to
+                (λ this-call _ _.
+                    specs.vec.allocating_or_aborting (A-Allocator.allocate-allows this-call) (A-Allocator.deallocate-allows this-call)
+                        (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call))
+                this-clauses run
+        }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        unsafe {
+            let len = (*header).len;
+            if len == (*header).capacity {
+                let capacity = doubled(len, intrinsics::size_of::<T>());
+                (*header).buffer = grow_to(&raw mut self.alloc, (*header).buffer, len, capacity);
+                (*header).capacity = capacity;
+            }
+            intrinsics::store(slot((*header).buffer, len), value);
+            (*header).len = len + 1;
+        }
+    }
+
+    #[cfg(panic = "unwind")]
+    #[unwinds]
+    #[inline]
+    pub fn push(&mut self, value: T)
+        ensures { self.new ≡ self.old ++ [ value ] }
+        spec {
+            λ run. limited_to
+                (λ this-call _ _.
+                    specs.vec.allocating_or_aborting (A-Allocator.allocate-allows this-call) (A-Allocator.deallocate-allows this-call)
+                        (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call))
+                this-clauses run
+        }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        unsafe {
+            let len = (*header).len;
+            let next = len + 1;
+            if len == (*header).capacity {
+                let capacity = doubled(len, intrinsics::size_of::<T>());
+                let buffer = grow_to(&raw mut self.alloc, (*header).buffer, len, capacity);
+                (*header).buffer = buffer;
+                (*header).capacity = capacity;
+            }
+            intrinsics::store(slot((*header).buffer, len), value);
+            (*header).len = next;
+        }
+    }
+
+    /// Gives the value back if it is full, so it never allocates.
+    #[inline]
+    pub fn push_within_capacity(&mut self, value: T) -> Result<(), T>
+        ensures {
+            ((result ≡ Ok tt) × (self.new ≡ self.old ++ [ value ]))
+            ⊎ ((result ≡ Err value) × (self.new ≡ self.old))
+        }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        unsafe {
+            let len = (*header).len;
+            if len == (*header).capacity {
+                return Err(value);
+            }
+
+            intrinsics::store(slot((*header).buffer, len), value);
+            (*header).len = len + 1;
+        }
+        Ok(())
+    }
+
+    /// The loop leaves the header alone, so it can become a plain copy.
+    fn clone_into_spare(&mut self, other: &[T], count: usize)
+    where
+        T: Clone,
+        requires { count ≡ length other.now }
+        ensures { specs.clone.Appends T-Clone.is_clone self.old other.now self.new }
+        total_if {
+            (specs.vec.All other.now λ x. T-Clone.clone-total_if this-call (record { now = x }))
+            × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+        }
+        panics_only_if {
+            (specs.vec.Any other.now λ x. T-Clone.clone-allows this-call (record { now = x }) panic)
+            ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                (A-Allocator.deallocate-allows this-call)
+                (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+        }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        unsafe {
+            make_room(header, &raw mut self.alloc, count);
+            let len = (*header).len;
+            let buffer = (*header).buffer;
+            let mut index = 0;
+            while index != count {
+                let element = clone_at(other, index);
+                intrinsics::store(slot(buffer, len + index), element);
+                index += 1;
+            }
+            (*header).len = len + count;
+        }
+    }
+
+    #[inline]
+    pub unsafe fn remove_last(&mut self) -> T
+        requires { 0 < length self.old }
+        ensures { self.old ≡ self.new ++ [ result ] }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        unsafe {
+            (*header).len -= 1;
+            intrinsics::load(slot((*header).buffer, (*header).len))
+        }
+    }
+
+    #[inline]
+    fn replace(&mut self, index: usize, value: T) -> T
+        requires { index < length self.old }
+        ensures value { specs.vec.HasAt self.old index result }
+        ensures writes { self.new ≡ specs.vec.set self.old index value }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. absurd cause } }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        unsafe {
+            let place = slot((*header).buffer, index);
+            let old = intrinsics::load(place);
+            intrinsics::store(place, value);
+            old
+        }
+    }
+
+    #[inline]
+    fn set_capacity(&mut self, capacity: usize) -> Result<(), AllocError>
+        requires { length self.old ≤ capacity }
+        ensures keeps { self.new ≡ self.old }
+        ensures fits { result ≡ Ok tt → 2 * capacity < 2 ^ usize_bits }
+        spec {
+            λ run. limited_to
+                (λ this-call _ _.
+                    specs.vec.allocating (A-Allocator.allocate-allows this-call) (A-Allocator.deallocate-allows this-call)
+                        (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call))
+                this-clauses run
+        }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        unsafe {
+            match reallocate_at(
+                &raw mut self.alloc,
+                (*header).buffer,
+                (*header).capacity,
+                capacity,
+            ) {
+                Ok(buffer) => (*header).buffer = buffer,
+                Err(error) => return Err(error),
+            }
+            (*header).capacity = capacity;
+        }
+        Ok(())
+    }
+
+    /// Frees an empty vector, even if its elements can't be dropped.
+    pub fn destroy_empty(self)
+    where
+        A: Drop,
+        requires { length self ≡ 0 }
+    {
+        let header = self.header;
+        let alloc = unsafe { intrinsics::load(&raw const self.alloc) };
+        intrinsics::forget(self);
+        unsafe { deallocate_in(&alloc, header.buffer, header.capacity) };
+    }
+}
+
+/// These two check no bound. As members of `Vec`, they would hide a trait's methods of these names.
+#[inline]
+pub fn at<'a, T, A: Allocator>(whole: &'a Vec<T, A>, index: usize) -> &'a T
+where
+    A: 'a,
+    requires { index < length whole.now }
+    ensures { specs.vec.HasAt whole.now index result.now }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let header = whole as *const Vec<T, A> as *const Header<T>;
+    unsafe { &*slot((*header).buffer, index) }
+}
+
+#[inline]
+pub fn at_mut<'a, T, A: Allocator>(whole: &'a mut Vec<T, A>, index: usize) -> &'a mut T
+where
+    A: 'a,
+    requires { index < length whole.old }
+    ensures value { specs.vec.HasAt whole.old index result.old }
+    ensures writes_back { whole.new ≡ specs.vec.set whole.old index result.new }
+{
+    let header = whole as *mut Vec<T, A> as *mut Header<T>;
+    unsafe { &mut *slot((*header).buffer, index) }
+}
+
+impl<#[may_dangle] T, A: Allocator> Vec<T, A> {
+    /// Drops all but the first `len` elements, from front to back.
+    pub fn truncate(&mut self, len: usize)
+    where
+        T: Drop,
+        ensures keeps { self.new ≡ take len self.old }
+        ensures drops { specs.vec.AllFrom len self.old T-Drop.dropped }
+        total_if { specs.vec.All self.old (T-Drop.drop-total_if this-call) }
+        panics_only_if { specs.vec.Any self.old (λ value. T-Drop.drop-allows this-call value panic) }
+        spec defaults {
+            record { ends = λ bounds _ x _. (bounds.1.0).0 x; panics = λ cause. inr (inl (inl (cause.1, cause.3))) }
+        }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        let is_plain = T::drops_nothing();
+        // A vector's drop then needs no look at the length.
+        if is_plain & (len == 0) {
+            unsafe { (*header).len = len };
+            return;
+        }
+        let end = unsafe { (*header).len };
+        if end <= len {
+            return;
+        }
+        unsafe { (*header).len = len };
+        if is_plain {
+            return;
+        }
+
+        let buffer = unsafe { (*header).buffer };
+        let mut index = len;
+        while index != end {
+            unsafe { intrinsics::drop_in_place(slot(buffer, index)) };
+            index += 1;
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+        total_if { ⊤ }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+        spec defaults { record { ends = λ _. tt; panics = λ cause. cause.1 } }
+    {
+        let header = self as *const Vec<T, A> as *const Header<T>;
+        unsafe { (*header).len }
+    }
+
+    #[inline]
+    pub fn as_mut_slice<'a>(&'a mut self) -> &'a mut [T]
+    where
+        A: 'a,
+        ensures before { result.old ≡ self.old }
+        ensures after { self.new ≡ result.new }
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        self.deref_mut()
+    }
+}
+
+impl<T, A: Allocator> DerefSlice for Vec<T, A> {
+    type Elem = T;
+
+    ghost has_elements = { λ own elements. elements ≡ own };
+
+    #[inline]
+    fn deref(&self) -> &[T]
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        let header = self as *const Vec<T, A> as *const Header<T>;
+        unsafe { slice::from_raw_parts(intrinsics::retype((*header).buffer), (*header).len) }
+    }
+}
+
+unsafe impl<#[may_dangle] T, A: Allocator> DerefSliceMut for Vec<T, A> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T]
+        spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+    {
+        let header = self as *mut Vec<T, A> as *mut Header<T>;
+        unsafe { slice::from_raw_parts_mut(intrinsics::retype((*header).buffer), (*header).len) }
+    }
+}
+
+unsafe impl<#[may_dangle] T: Drop, A: Allocator + Drop> Drop for Vec<T, A> {
+    ghost dropped = { λ elements. specs.vec.All elements T-Drop.dropped };
+
+    fn drop(&mut self)
+        total_if {
+            specs.vec.All self (T-Drop.drop-total_if this-call)
+            × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+            × ((alloc : A) → A-Drop.drop-total_if this-call alloc)
+        }
+        panics_only_if {
+            specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic)
+            ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                (A-Allocator.deallocate-allows this-call)
+                (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+            ⊎ ((alloc : A) × A-Drop.drop-allows this-call alloc panic)
+        }
+        spec defaults {
+            record {
+                ends = λ bounds. (λ _ x _. (bounds.0).0 x, bounds.1.0, (bounds.1.1.0).0);
+                panics = λ cause. elim cause [
+                    | inl it ↦ inl (inl (it.1, it.3))
+                    | inr more ↦ elim more [ inl it ↦ inr (inl it) | inr it ↦ inr (inr (inl (inl it))) ]
+                ];
+            }
+        }
+    {
+        self.truncate(0);
+        let header = self.header;
+        unsafe {
+            let moved = intrinsics::load(&raw const self.alloc);
+            deallocate_in(&moved, header.buffer, header.capacity);
+            intrinsics::store(&raw mut self.alloc, moved);
+        }
+    }
+}
+
+#[inline]
+unsafe fn slot<#[may_dangle] T>(buffer: NonNull<T>, index: usize) -> *mut T
+    requires* { specs.fact (specs.IsAddressable (specs.element T-name buffer index)) }
+    ensures* { specs.fact (result ≡ specs.element T-name buffer index) }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    let start: *const T = unsafe { intrinsics::retype(buffer) };
+    intrinsics::with_addr(
+        start,
+        intrinsics::addr(start) + index * intrinsics::size_of::<T>(),
+    )
+}
+
+// ---- Cloning, converting and comparing
+
+#[inline]
+fn clone_at<T: Clone>(elements: &[T], index: usize) -> T
+    requires { index < length elements.now }
+    ensures { (original : T) × specs.vec.HasAt elements.now index original × T-Clone.is_clone original result }
+    total_if { specs.vec.All elements.now λ x. T-Clone.clone-total_if this-call (record { now = x }) }
+    panics_only_if { specs.vec.Any elements.now λ x. T-Clone.clone-allows this-call (record { now = x }) panic }
+{
+    T::clone(&elements[index])
+}
+
+impl<T: Clone, A: Allocator + Copy> Clone for Vec<T, A> {
+    ghost is_clone = { specs.clone.AreClones T-Clone.is_clone };
+    ghost exact = { specs.clone.if_each T-Clone.is_clone T-Clone.exact };
+
+    fn clone(&self) -> Vec<T, A>
+        total_if {
+            (specs.vec.All self.now λ x. T-Clone.clone-total_if this-call (record { now = x }))
+            × specs.vec.Always (A-Allocator.allocate-total_if this-call) (A-Allocator.deallocate-total_if this-call)
+                (A-Allocator.allocate_zeroed-total_if this-call) (A-Allocator.reallocate-total_if this-call)
+        }
+        panics_only_if {
+            (specs.vec.Any self.now λ x. T-Clone.clone-allows this-call (record { now = x }) panic)
+            ⊎ specs.vec.Sometimes (A-Allocator.allocate-allows this-call)
+                (A-Allocator.deallocate-allows this-call)
+                (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call)
+        }
+        spec defaults {
+            record {
+                ends = λ bounds. (λ _ x _. (bounds.0).0 (record { now = x }), bounds.1.0);
+                panics = λ cause. elim cause [
+                    | inl it ↦ inl (inl (record { now = it.1 }, it.3))
+                    | inr it ↦ inr (inl it)
+                ];
+            }
+        }
+    {
+        let mut copy = Vec::with_capacity_in(self.len(), *self.allocator());
+        copy.extend_from_slice(self.deref());
+        copy
+    }
+}
+
+impl<T> Default for Vec<T> {
+    ghost is_default = { λ it. it ≡ [] };
+
+    fn default() -> Vec<T> {
+        Vec::new()
+    }
+}
+
+impl<'a, T: Clone> From<&'a [T]> for Vec<T> {
+    ghost from_gives = { λ elements copy. specs.clone.AreClones T-Clone.is_clone elements.now copy };
+
+    fn from(elements: &'a [T]) -> Vec<T> {
+        let mut copy = Vec::new();
+        copy.extend_from_slice(elements);
+        copy
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for Vec<T> {
+    ghost from_gives = { λ array elements. elements ≡ array };
+
+    fn from(array: [T; N]) -> Vec<T> {
+        from_array(array)
+    }
+}
+
+impl<'a, T: Clone> From<&'a mut [T]> for Vec<T> {
+    ghost from_gives = {
+        λ elements copy. specs.clone.AreClones T-Clone.is_clone elements.old copy × (elements.new ≡ elements.old)
+    };
+
+    fn from(elements: &'a mut [T]) -> Vec<T> {
+        Vec::<T>::from(&*elements)
+    }
+}
+
+impl<'a, T: Clone, const N: usize> From<&'a [T; N]> for Vec<T> {
+    ghost from_gives = { λ elements copy. specs.clone.AreClones T-Clone.is_clone elements.now copy };
+
+    fn from(elements: &'a [T; N]) -> Vec<T> {
+        Vec::<T>::from(elements.as_slice())
+    }
+}
+
+impl<'a, T: Clone, const N: usize> From<&'a mut [T; N]> for Vec<T> {
+    ghost from_gives = {
+        λ elements copy. specs.clone.AreClones T-Clone.is_clone elements.old copy × (elements.new ≡ elements.old)
+    };
+
+    fn from(elements: &'a mut [T; N]) -> Vec<T> {
+        Vec::<T>::from(elements.as_slice())
+    }
+}
+
+impl<T> AsSlice<T> for Vec<T> {
+    ghost as_ref_gives = { λ it items. items ≡ it };
+
+    fn as_ref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> AsMutSlice<T> for Vec<T> {
+    fn as_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl From<&str> for Vec<u8> {
+    ghost from_gives = { λ text bytes. bytes ≡ text.now };
+
+    fn from(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len());
+        Vec::extend_from_bytes(&mut bytes, text.as_bytes());
+        bytes
+    }
+}
+
+/// It gives the vector back if its length isn't `N`.
+impl<T: Drop, const N: usize> TryFrom<Vec<T>> for [T; N] {
+    type Error = Vec<T>;
+
+    ghost try_from_gives = {
+        λ elements result. elim result [
+          | Ok array ↦ (array ≡ elements) × (length array ≡ N)
+          | Err same ↦ (same ≡ elements) × (length elements ≢ N)
+        ]
+    };
+
+    fn try_from(elements: Vec<T>) -> Result<[T; N], Vec<T>> {
+        if elements.len() != N {
+            return Err(elements);
+        }
+        let mut slots = elements.into_slots();
+        let array = core::slot::take_array(slice::chunk_at_mut(slots.deref_mut(), 0));
+        slots.set_slot_count(0);
+        Ok(array)
+    }
+}
+
+impl<T: PartialEq, A: Allocator> PartialEq for Vec<T, A> {
+    fn eq(&self, other: &Self) -> bool {
+        self.deref() == other.deref()
+    }
+}
+
+impl<T: Eq, A: Allocator> Eq for Vec<T, A> {}
+
+impl<T: PartialOrd, A: Allocator> PartialOrd for Vec<T, A> {
+    fn partial_cmp(&self, other: &Vec<T, A>) -> Option<Ordering> {
+        self.deref().partial_cmp(&other.deref())
+    }
+}
+
+impl<T: Ord, A: Allocator> Ord for Vec<T, A> {
+    fn cmp(&self, other: &Vec<T, A>) -> Ordering {
+        self.deref().cmp(&other.deref())
+    }
+}
+
+impl<T: Hash, A: Allocator> Hash for Vec<T, A> {
+    ghost hash = { specs.hash.slice T-Hash.is_byte T-Hash.hash };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.deref().hash(state);
+    }
+}
+
+// ---- Iterating and collecting
+
+impl<T, A: Allocator> IntoIterator for Vec<T, A> {
+    type Item = T;
+    type IntoIter = IntoIter<T, A>;
+
+    ghost into_iter_gives = { λ it made. made ≡ it };
+    ghost sized = { specs.remaining.as_itself length };
+
+    #[inline]
+    fn into_iter(self) -> IntoIter<T, A> {
+        IntoIter::new(self)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a Vec<T> {
+    type Item = &'a T;
+    type IntoIter = slice::Iter<'a, T>;
+
+    ghost into_iter_gives = { λ it made. made ≡ it.now };
+    ghost sized = { specs.remaining.as_shared };
+
+    #[inline]
+    fn into_iter(self) -> slice::Iter<'a, T> {
+        self.deref().iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut Vec<T> {
+    type Item = &'a mut T;
+    type IntoIter = slice::IterMut<'a, T>;
+
+    ghost into_iter_gives = { specs.iter.LendsAll };
+
+    #[inline]
+    fn into_iter(self) -> slice::IterMut<'a, T> {
+        self.deref_mut().iter_mut()
+    }
+}
+
+impl<T: Drop, A: Allocator> Extend<T> for Vec<T, A> {
+    ghost extend_one_gives = { λ before item after. after ≡ before ++ [ item ] };
+
+    #[inline]
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        Vec::extend(self, items);
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut Vec<T, A>, item: T) {
+        collection.push(item);
+    }
+
+    #[inline]
+    fn make_room(collection: &mut Vec<T, A>, more: usize) {
+        collection.reserve(more);
+    }
+}
+
+impl<T> FromIterator<T> for Vec<T> {
+    ghost start_gives = { λ it. it ≡ Some [] };
+    ghost collect_one_gives = { specs.iter.Pushes };
+
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> Vec<T>
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = Self::new();
+        collected.extend(items);
+        collected
+    }
+
+    fn start_collecting() -> Option<Vec<T>> {
+        Some(Vec::new())
+    }
+
+    #[inline]
+    fn collect_one(collected: &mut Vec<T>, item: T, more: usize) -> bool {
+        if more != 0 {
+            collected.reserve(more.saturating_add(1));
+        }
+        collected.push(item);
+        true
+    }
+}
+
+// ---- The macro
+
+/// `vec![value; len]`
+pub fn from_elem<T: Clone + Drop>(value: T, len: usize) -> Vec<T>
+    ensures elements {
+        specs.clone.AreClones (specs.clone.or_itself T-Clone.is_clone) (specs.vec.replicate len value) result
+    }
+    ensures len { length result ≡ len }
+{
+    editing::filled(Vec::with_capacity(len), len, value)
+}
+
+/// `vec![a, b, c]`
+pub fn from_array<T, const N: usize>(array: [T; N]) -> Vec<T>
+    ensures { result ≡ array }
+{
+    let buffer = allocate::<T>(N);
+    unsafe {
+        intrinsics::store(intrinsics::retype(buffer), array);
+        Vec::from_parts(buffer, N, N)
+    }
+}
+
+core::lang::rust::loose_beyond_equality!([, A: Allocator] Vec<T, A>, |it| &it.as_slice());

@@ -1,0 +1,479 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A body that implements a point refines what the source does from there.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, after_block, and_then, exiting, normally, or_fault, reserving, returned_value, returning,
+    run_action, run_body, run_function, run_statement
+from RattleDenotation.Expressions use Locals, end_storage
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Syntax use
+    Body, Function, Local, Statement, Ty, block, exit, local_types, loop, skip, with_storage, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Control use
+    Implements, IsBranch, Point, Rearranges, adds_block, allocates, branches, copies, drops_block,
+    drops_branch, ends, falls, is_cond, is_switch, joins, jumps, loops, moves_on, nowhere, push,
+    start_of, takes_first, top_of
+from RattleMirOptimizer.Proofs.Control.Assuming use
+    Among, Assuming, Or, assuming_after, assuming_at, assuming_bind, assuming_more,
+    assuming_nothing, by_assumption, by_coinduction, outright
+from RattleMirOptimizer.Proofs.Control.Points use
+    Arrival, IsWithin, Lands, afterwards, arrival, asking, asking-bind, at_within, bind_by,
+    each_pushed, ending_returns, first_alone, go_on, meaning, meaning-start_of, meaning-top_of,
+    or_again, reaches, returns, run_append, run_loop, run_one, same_point, starts_within,
+    stops_outside, storages_of, straight_goes_on, takes_branch
+from RattleMirOptimizer.Proofs.Refinement use
+    drop_reserve, refines_after, refines_fault, refines_pure, refines_refl
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Same, Setting
+from RattleTrees.Proofs.Tree use bind-pure, bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use fault, node, pure, step, ◌>>=◌
+from native.List use get_elem?
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+lands_outside : (n : ℕ) (next : Point) (exits : ℕ → Point)
+    → IsWithin n (start_of n skip next exits)
+    → (flow : Flow) → Lands (λ it. storages_of it ≤ n) (arrival next exits flow)
+lands_outside _ _ _ within (normally _) = within.1.0.0
+lands_outside _ _ _ within (exiting depth _) = (within.1.1 depth).0
+lands_outside _ _ _ _ (returning _) = tt
+
+branch_is_early : {it : Statement} {arms : List Body} {rebuild : (ℕ → Body) → Statement}
+    → IsBranch it arms rebuild
+    → (new : ℕ → Body) → late_method (rebuild new) ≡ none
+branch_is_early (is_cond _ _ _) _ = refl
+branch_is_early (is_switch _ _) _ = refl
+
+mod _ (setting : Setting) (context : Context) (types : List Ty) where
+  -- What follows the new body refines the source, from wherever the new body leads.
+  record Continues {A : Type 0} (Q : A → Arrival → Type 0) (X : Code A → Code Arrival → Type 0)
+      (n : ℕ) (fall : Point) (blocks : ℕ → Point) (k : Flow → Code A) : Type 1 where
+    at_fall : storages_of fall ≤ n
+    at_blocks : (depth : ℕ) → storages_of (blocks depth) ≤ n
+    from : (flow : Flow)
+        → Lands (IsWithin n) (arrival fall blocks flow)
+        → Assuming setting Q X (k flow) (afterwards context types n fall blocks flow)
+
+  abbrev IsSound : (n : ℕ) (fall : Point) (blocks : ℕ → Point) → Point → Body → Type 1
+  IsSound n fall blocks point new =
+      (A : Type 0) (Q : A → Arrival → Type 0) (X : Code A → Code Arrival → Type 0)
+      (k : Flow → Code A)
+      → Continues Q X n fall blocks k
+      → IsWithin n point
+      → (locals : Locals)
+      → Assuming setting Q X (run_body context types new locals >>= k)
+          (meaning context types n point locals)
+
+  after_asking : (it : Statement) (locals : Locals) {B : Type 0} (t : Code B)
+      → asking context types it locals t
+        ≡ (asking context types it locals (pure (tt {0})) >>= λ _. t)
+  after_asking it locals t = sym (
+      asking-bind context types it locals (pure (tt {0})) (λ _. t)
+      ∙ ap (asking context types it locals) (pure-bind _ _))
+
+  mod _ {A : Type 0} {Q : A → Arrival → Type 0} {X : Code A → Code Arrival → Type 0} where
+    in_target : (it : Statement) (locals : Locals) (k : Flow → Code A) {s : Code Arrival}
+        → late_method it ≡ none
+        → Assuming setting Q X (run_statement context types it locals >>= k) s
+        → Assuming setting Q X (run_body context types (it ⨾ skip) locals >>= k) s
+    in_target it locals k early =
+        assuming_at
+          (run_one context types it locals k ∙ λ i.
+            reserving (is_some (early i)) for_tables (run_statement context types it locals >>= k))
+          refl
+
+    in_source :
+        (n : ℕ) (it : Statement) (next : Point) (exits : ℕ → Point) (locals : Locals) {t : Code A}
+        → Assuming setting Q X t
+            (run_statement context types it locals >>= afterwards context types n next exits)
+        → Assuming setting Q X t
+            (meaning context types n (start_of n (it ⨾ skip) next exits) locals)
+    in_source n it next exits locals {t} inner =
+        let s = run_statement context types it locals >>= afterwards context types n next exits in
+        assuming_at (sym (pure-bind (tt {0}) λ _. t))
+          (meaning-start_of context types n (it ⨾ skip) next exits locals
+            ∙ run_one context types it locals _
+            ∙ after_asking it locals s)
+          (assuming_bind
+            (drop_reserve (is_some (late_method it)) for_tables refl (refines_refl (pure (tt {0}))))
+            (λ _. t) (λ _. s) λ _ _ _. inner)
+
+    in_both :
+        (n : ℕ) (it : Statement) (next : Point) (exits : ℕ → Point) (locals : Locals)
+        (k : Flow → Code A)
+        → Assuming setting Q X
+            (run_statement context types it locals >>= k)
+            (run_statement context types it locals >>= afterwards context types n next exits)
+        → Assuming setting Q X
+            (run_body context types (it ⨾ skip) locals >>= k)
+            (meaning context types n (start_of n (it ⨾ skip) next exits) locals)
+    in_both n it next exits locals k inner =
+        let t = run_statement context types it locals >>= k in
+        let s = run_statement context types it locals >>= afterwards context types n next exits in
+        assuming_at (run_one context types it locals k ∙ after_asking it locals t)
+          (meaning-start_of context types n (it ⨾ skip) next exits locals
+            ∙ run_one context types it locals _
+            ∙ after_asking it locals s)
+          (assuming_bind (refines_refl (asking context types it locals (pure (tt {0})))) (λ _. t)
+            (λ _. s) λ _ _ _. inner)
+
+    if_faults : {t : Code A} {s : Code Flow} (k : Flow → Code Arrival)
+        → s ≡ node fault
+        → Assuming setting Q X t (s >>= k)
+    if_faults k faults =
+        assuming_at refl (ap (λ it. it >>= k) faults ∙ fault-bind k) (outright refines_fault)
+
+  mod _ (n : ℕ) (fall : Point) (blocks : ℕ → Point) where
+    sound_join : (from between : Point) (first second : Body)
+        → (storages_of fall ≤ n
+            → ((depth : ℕ) → storages_of (blocks depth) ≤ n)
+            → storages_of between ≤ n)
+        → IsSound n between blocks from first
+        → IsSound n fall blocks between second
+        → IsSound n fall blocks from (append first second)
+    sound_join _ between first second outside before after A Q X k outer within locals =
+        assuming_at
+          (ap (λ t. t >>= k) (run_append context types first second locals) ∙ bind_assoc _ _ k) refl
+          (before A Q X (λ flow. and_then (run_body context types second) flow >>= k)
+            (record {
+              at_fall = outside outer.at_fall outer.at_blocks;
+              at_blocks = outer.at_blocks;
+              from = by_flow;
+            })
+            within locals)
+      where
+        by_flow : (flow : Flow)
+            → Lands (IsWithin n) (arrival between blocks flow)
+            → Assuming setting Q X
+                (and_then (run_body context types second) flow >>= k)
+                (afterwards context types n between blocks flow)
+        by_flow (normally later) lands = after A Q X k outer lands later
+        by_flow (exiting depth later) lands =
+            assuming_at (pure-bind _ k) refl (outer.from (exiting depth later) lands)
+        by_flow (returning value) lands =
+            assuming_at (pure-bind _ k) refl (outer.from (returning value) lands)
+
+    sound_block : (from : Point) (new : Body)
+        → IsSound n fall (push fall blocks) from new
+        → IsSound n fall blocks from (block new ⨾ skip)
+    sound_block _ new inner A Q X k outer within locals = in_target (block new) locals k refl (
+        assuming_at (bind_by _ _ k (λ flow. k (after_block flow)) λ _. pure-bind _ k) refl (
+          inner A Q X (λ flow. k (after_block flow))
+            (record {
+              at_fall = outer.at_fall;
+              at_blocks =
+                  each_pushed (λ it. storages_of it ≤ n) fall blocks outer.at_fall outer.at_blocks;
+              from = by_flow;
+            })
+            within locals))
+      where
+        by_flow : (flow : Flow)
+            → Lands (IsWithin n) (arrival fall (push fall blocks) flow)
+            → Assuming setting Q X
+                (k (after_block flow))
+                (afterwards context types n fall (push fall blocks) flow)
+        by_flow (normally later) = outer.from (normally later)
+        by_flow (exiting zero later) = outer.from (normally later)
+        by_flow (exiting (suc depth) later) = outer.from (exiting depth later)
+        by_flow (returning value) = outer.from (returning value)
+
+    mod _ (next : Point) (exits : ℕ → Point) where
+      sound_unblock : (old new : Body)
+          → IsSound n fall blocks (start_of n old next (push next exits)) new
+          → IsSound n fall blocks (start_of n (block old ⨾ skip) next exits) new
+      sound_unblock old _ inner A Q X k outer within locals =
+          in_source n (block old) next exits locals (
+            assuming_at refl
+              (bind_by _ _ _ _ by_flow
+                ∙ sym (meaning-start_of context types n old next (push next exits) locals))
+              (inner A Q X k outer
+                (within.0, (within.1.0, each_pushed (IsWithin n) next exits within.1.0 within.1.1))
+                locals))
+        where
+          by_flow : (flow : Flow)
+              → (pure (after_block flow) >>= afterwards context types n next exits)
+                ≡ afterwards context types n next (push next exits) flow
+          by_flow (exiting zero _) = pure-bind _ _
+          by_flow _ = pure-bind _ _
+
+      sound_loop : (old new : Body)
+          → IsSound n
+              (top_of n old next exits)
+              (push (top_of n old next exits) blocks)
+              (start_of n old (top_of n old next exits) (push (top_of n old next exits) exits))
+              new
+          → IsSound n fall blocks (start_of n (loop old ⨾ skip) next exits) (loop new ⨾ skip)
+      sound_loop old new inner A Q X k outer within locals =
+          in_target (loop new) locals k refl
+            (in_source n (loop old) next exits locals (by_coinduction t s iteration locals))
+        where
+          top : Point
+          top = top_of n old next exits
+
+          t : Locals → Code A
+          t locals = run_statement context types (loop new) locals >>= k
+
+          s : Locals → Code Arrival
+          s locals =
+              run_statement context types (loop old) locals
+              >>= afterwards context types n next exits
+
+          at_top : (locals : Locals) → meaning context types n top locals ≡ step (s locals)
+          at_top locals =
+              meaning-top_of context types n old next exits locals
+              ∙ ap step (
+                  meaning-start_of context types n (loop old ⨾ skip) next exits locals
+                  ∙ run_one context types (loop old) locals _)
+
+          in_old : (flow : Flow)
+              → or_again s (afterwards context types n next exits) flow
+                ≡ afterwards context types n top (push top exits) flow
+          in_old (normally later) = sym (at_top later)
+          in_old (exiting zero later) = sym (at_top later)
+          in_old _ = refl
+
+          in_new : (flow : Flow)
+              → Lands (IsWithin n) (arrival top (push top blocks) flow)
+              → Assuming setting Q
+                  (Or (Among t s) X)
+                  (or_again t k flow)
+                  (afterwards context types n top (push top blocks) flow)
+          in_new (normally later) _ =
+              assuming_at refl (at_top later)
+                (by_assumption (t later) (s later) (inl (later, refl, refl)))
+          in_new (exiting zero later) _ =
+              assuming_at refl (at_top later)
+                (by_assumption (t later) (s later) (inl (later, refl, refl)))
+          in_new (exiting (suc depth) later) lands =
+              assuming_more _ (outer.from (exiting depth later) lands)
+          in_new (returning value) lands = assuming_more _ (outer.from (returning value) lands)
+
+          iteration :
+              (locals : Locals) → Assuming setting Q (Or (Among t s) X) (t locals) (s locals)
+          iteration locals =
+              assuming_at (run_loop context types new locals k)
+                (run_loop context types old locals _
+                  ∙ (λ i. run_body context types old locals >>= λ flow. in_old flow i)
+                  ∙ sym (meaning-start_of context types n old top (push top exits) locals))
+                (inner A Q (Or (Among t s) X) (or_again t k)
+                  (record {
+                    at_fall = within.0;
+                    at_blocks =
+                        each_pushed (λ it. storages_of it ≤ n) top blocks within.0 outer.at_blocks;
+                    from = in_new;
+                  })
+                  (within.0, (within, each_pushed (IsWithin n) top exits within within.1.1)) locals)
+
+      sound_storage : (pointer : Local) (ty : Ty) (old new : Body)
+          → IsSound (suc n) fall blocks (start_of (suc n) old next exits) new
+          → IsSound n fall blocks
+              (start_of n (with_storage pointer ty old ⨾ skip) next exits)
+              (with_storage pointer ty new ⨾ skip)
+      sound_storage pointer ty old new inner A Q X k outer within locals =
+          in_target (with_storage pointer ty new) locals k refl (
+            in_source n (with_storage pointer ty old) next exits locals (
+              assuming_after _ _ _ _ _ λ address.
+                assuming_after _ _ _ _ _
+                  λ start. freeing (run_action (end_storage context ty address)) start))
+        where
+          Alike : Flow → Arrival → Type 0
+          Alike flow it =
+              (arrival fall blocks flow ≡ it) × Lands (IsWithin n) (arrival fall blocks flow)
+
+          outside : (flow : Flow) → Lands (λ it. storages_of it ≤ n) (arrival fall blocks flow)
+          outside (normally _) = outer.at_fall
+          outside (exiting depth _) = outer.at_blocks depth
+          outside (returning _) = tt
+
+          stays_nested : (flow : Flow)
+              → Lands (IsWithin (suc n)) (arrival fall blocks flow)
+              → Lands (IsWithin n) (arrival fall blocks flow)
+          stays_nested (normally _) lands = (outer.at_fall, lands.1)
+          stays_nested (exiting depth _) lands = (outer.at_blocks depth, lands.1)
+          stays_nested (returning _) _ = tt
+
+          deeper : (count : ℕ) → count ≤ n → count ≤ suc n
+          deeper count few = omega only few
+
+          inside : (start : Locals)
+              → Refines setting Alike
+                  (run_body context types new start)
+                  (run_body context types old start >>= λ flow. pure (arrival next exits flow))
+          inside start = assuming_nothing (
+              assuming_at (sym (bind-pure _))
+                (sym (
+                  meaning-start_of context types (suc n) old next exits start ∙ λ i.
+                  run_body context types old start >>= λ flow.
+                  stops_outside context types n (arrival next exits flow)
+                    (lands_outside n next exits within flow) i))
+                (inner Flow Alike (λ _ _. ⊥) pure
+                  (record {
+                    at_fall = deeper _ outer.at_fall;
+                    at_blocks = λ depth. deeper _ (outer.at_blocks depth);
+                    from = λ flow lands.
+                        assuming_at refl
+                          (stops_outside context types n (arrival fall blocks flow) (outside flow))
+                          (outright (
+                            refines_pure flow (arrival fall blocks flow)
+                              (refl, stays_nested flow lands)));
+                  })
+                  (omega only within.0, ((deeper _ within.1.0.0, within.1.0.1),
+                    λ depth. (deeper _ (within.1.1 depth).0, (within.1.1 depth).1)))
+                  start))
+
+          freeing : (free : Code Value) (start : Locals)
+              → Assuming setting Q X
+                  (run_body context types new start >>= (λ flow. free >>= λ _. pure flow) >>= k)
+                  (run_body context types old start
+                    >>= (λ flow. free >>= λ _. pure flow)
+                    >>= afterwards context types n next exits)
+          freeing free start =
+              assuming_at
+                (bind_by _ _ k (λ flow. free >>= λ _. k flow)
+                  λ flow. bind_by free _ k _ λ _. pure-bind flow k)
+                (bind_by _ _ _ (λ flow. free >>= λ _. afterwards context types n next exits flow)
+                    (λ flow. bind_by free _ _ _ λ _. pure-bind flow _)
+                  ∙ sym (
+                      bind_by _ (λ flow. pure (arrival next exits flow))
+                        (λ it. free >>= λ _. go_on context types n it) _ λ _. pure-bind _ _))
+                (assuming_bind (inside start) _ _ λ flow it alike.
+                  assuming_bind (refines_refl free) _ _ λ _ _ _.
+                    subst (λ a. Assuming setting Q X (k flow) (go_on context types n a)) alike.0
+                      (outer.from flow alike.1))
+
+  sound : {n : ℕ} {fall from : Point} {blocks : ℕ → Point} {new : Body}
+      → Implements n fall blocks from new
+      → IsSound n fall blocks from new
+  sound falls = λ _ _ _ k outer within locals.
+      assuming_at (pure-bind _ k) refl (outer.from (normally locals) within)
+  sound (jumps depth) = λ _ _ _ k outer within locals.
+      in_target (exit depth) locals k refl
+        (assuming_at (pure-bind _ k) refl (outer.from (exiting depth locals) within))
+  sound (joins {n} {fall} {from} {blocks} between first second before after) =
+      sound_join n fall blocks from between first second (starts_within after) (sound before)
+        (sound after)
+  sound (adds_block {n} {fall} {from} {blocks} {new} inner) =
+      sound_block n fall blocks from new (sound inner)
+  sound (moves_on {n} {next} {exits} {old} is later) = λ A Q X k outer within locals.
+      assuming_at refl
+        (meaning-start_of context types n old next exits locals
+          ∙ same_point context types is locals)
+        (sound later A Q X k outer (at_within is within) locals)
+  sound (takes_first {exits} {first} is later) = λ A Q X k outer within locals.
+      assuming_at refl (first_alone context types first is locals)
+        (sound later A Q X k outer (within.0, (at_within is within, within.1.1)) locals)
+  sound (copies {n} {next} {exits} it straight) = λ A Q X k outer within locals.
+      in_both n it next exits locals k (
+        assuming_bind (straight_goes_on context types setting locals it straight) _ _
+          λ _ _ (same, (later, is)).
+            assuming_at (ap k (sym is))
+              (ap (afterwards context types n next exits) (sym (is ∙ same)))
+              (outer.from (normally later) within.1.0))
+  sound (ends {n} {next} {exits} it last) = λ A Q X k outer _ locals.
+      in_both n it next exits locals k (
+        assuming_bind (ending_returns context types setting locals it last) _ _
+          λ _ _ (same, (value, is)).
+            assuming_at (ap k (sym is))
+              (ap (afterwards context types n next exits) (sym (is ∙ same)))
+              (outer.from (returning value) tt))
+  sound (drops_block {n} {fall} {next} {blocks} {exits} {old} {new} inner) =
+      sound_unblock n fall blocks next exits old new (sound inner)
+  sound (branches {n} {next} {exits} {it} {arms = bodies} {rebuild} is new arms) =
+      λ A Q X k outer within locals.
+        let each = λ (i : ℕ) (old : Body) (found : get_elem? bodies i ≡ some old).
+          sound (arms i old found) A Q X k outer within locals in
+        in_target (rebuild new) locals k (branch_is_early is new) (
+          in_source n it next exits locals (elim (takes_branch context types is locals) [
+            | inl faults ↦ if_faults _ faults
+            | inr (i, old, found, runs, others) ↦
+                assuming_at (ap (λ t. t >>= k) (others new))
+                  (ap (λ t. t >>= afterwards context types n next exits) runs
+                    ∙ sym (meaning-start_of context types n old next exits locals))
+                  (each i old found)
+          ]))
+  sound (drops_branch {n} {next} {exits} {it} {arms = bodies} is arms) =
+      λ A Q X k outer within locals.
+        let each = λ (i : ℕ) (old : Body) (found : get_elem? bodies i ≡ some old).
+          sound (arms i old found) A Q X k outer within locals in
+        in_source n it next exits locals (elim (takes_branch context types is locals) [
+          | inl faults ↦ if_faults _ faults
+          | inr (i, old, found, runs, _) ↦
+              assuming_at refl
+                (ap (λ t. t >>= afterwards context types n next exits) runs
+                  ∙ sym (meaning-start_of context types n old next exits locals))
+                (each i old found)
+        ])
+  sound (loops {n} {fall} {next} {blocks} {exits} {old} {new} inner) =
+      sound_loop n fall blocks next exits old new (sound inner)
+  sound (allocates {n} {fall} {next} {blocks} {exits} {old} {new} pointer ty inner) =
+      sound_storage n fall blocks next exits pointer ty old new (sound inner)
+
+  pub rearranged_body : (new old : Body)
+      → Rearranges new old
+      → (result : Ty) (locals : Locals)
+      → Refines setting Same
+          (run_body context types new locals >>= λ flow.
+            or_fault (returned_value context result flow))
+          (run_body context types old locals >>= λ flow.
+            or_fault (returned_value context result flow))
+  rearranged_body new old implements result locals = assuming_nothing (
+      assuming_at (sym (by_arrival new)) (sym (by_arrival old)) (
+        assuming_bind (assuming_nothing whole) finish finish λ a _ same.
+          outright
+            (subst (λ it. Refines setting Same (finish a) (finish it)) same (refines_refl _))))
+    where
+      leave : Flow → Code Arrival
+      leave = afterwards context types 0 nowhere λ _. nowhere
+
+      finish : Arrival → Code Value
+      finish (reaches _ _) = node fault
+      finish (returns value) = or_fault (returned_value context result (returning value))
+
+      by_flow :
+          (flow : Flow) → (leave flow >>= finish) ≡ or_fault (returned_value context result flow)
+      by_flow (returning _) = pure-bind _ _
+      by_flow _ = pure-bind _ _
+
+      by_arrival : (body : Body)
+          → (run_body context types body locals >>= leave >>= finish) ≡ (
+              run_body context types body locals >>= λ flow.
+              or_fault (returned_value context result flow))
+      by_arrival _ = bind_by _ leave finish _ by_flow
+
+      outermost : 0 ≤ 0
+      outermost = omega only (refl {a = storages_of nowhere})
+
+      whole :
+          Assuming setting Same
+            (λ _ _. ⊥)
+            (run_body context types new locals >>= leave)
+            (run_body context types old locals >>= leave)
+      whole =
+          assuming_at refl
+            (sym (meaning-start_of context types 0 old nowhere (λ _. nowhere) locals))
+            (sound implements Arrival Same _ leave
+              (record {
+                at_fall = outermost;
+                at_blocks = λ _. outermost;
+                from = λ _ _. outright (refines_refl _);
+              })
+              (outermost, ((outermost, tt), λ _. (outermost, tt))) locals)
+
+pub control_refines : (setting : Setting) (context : Context) (old : Function) (new : Body)
+    → Rearranges new old.body
+    → (arguments : List Value)
+    → Refines setting Same
+        (run_function context (record old { body = new }) arguments)
+        (run_function context old arguments)
+control_refines setting context old new implements arguments =
+    refines_after
+      (or_fault (only_if (have_types context arguments old.parameters) (get_elem? arguments)))
+      (rearranged_body setting context (local_types old) new old.body implements old.result)

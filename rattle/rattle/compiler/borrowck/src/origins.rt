@@ -1,0 +1,303 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Origins, which are the lifetimes of one body, and the flows between them.
+
+ghost { from Rattle.borrowck.specs.Ids.Rows use IsBelow };
+ghost {
+  from Rattle.borrowck.specs.Ids.Tables use
+    Grows, HasFlow, HasOrigin, IsHolder, IsReached, KeepsOrigins
+};
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::ids::{FlowId, LocalId, OriginId, StepId, key};
+use crate::range::IdRange;
+use crate::tables::Tables;
+use base::Id;
+
+#[derive(Clone, Copy)]
+pub enum Holder {
+    /// `'static`, a lifetime of the signature, or all the lifetimes in a type parameter.
+    Caller,
+    /// The origin is in this local's type.
+    Local {
+        local: LocalId,
+        is_covariant: bool,
+        is_used_by_drop: bool,
+    },
+    /// It is a lifetime within one statement, such as a callee's.
+    Statement,
+    /// It stands for any lifetime, while a `for<..>` is being shown.
+    Placeholder,
+}
+
+#[derive(Clone, Copy)]
+pub struct Origin {
+    holder: Holder,
+    last_out: Option<FlowId>,
+    last_in: Option<FlowId>,
+    /// The last search that came here.
+    visitor: u32,
+    /// The step of the flow by which it came.
+    found_at: StepId,
+}
+
+/// `from` outlives `to`, so `to` holds all of its loans.
+#[derive(Clone, Copy)]
+pub struct Flow {
+    pub from: OriginId,
+    pub to: OriginId,
+    pub step: StepId,
+    /// A variable's written type holds at every step.
+    pub is_everywhere: bool,
+    pub earlier_out: Option<FlowId>,
+    earlier_in: Option<FlowId>,
+}
+
+pub fn static_origin() -> OriginId
+    ensures { result ≡ 0 }
+{
+    Id::new(0)
+}
+
+impl Origin {
+    #[inline]
+    pub fn new(holder: Holder) -> Self
+        ensures holder { result.holder ≡ holder }
+        ensures flows { IsBelow result.last_out 0 × IsBelow result.last_in 0 }
+        ensures step { result.found_at ≡ 0 }
+    {
+        Origin {
+            holder,
+            last_out: None,
+            last_in: None,
+            visitor: 0,
+            found_at: Id::new(0),
+        }
+    }
+}
+
+impl Tables {
+    #[inline]
+    pub fn holder(&self, origin: OriginId) -> Holder
+        requires { HasOrigin self.now origin }
+        ensures { IsHolder self.now result }
+    {
+        self.origin(origin).holder
+    }
+
+    #[inline]
+    pub fn last_flow_from(&self, origin: OriginId) -> Option<FlowId>
+        requires { HasOrigin self.now origin }
+        ensures { IfSome result (HasFlow self.now) }
+    {
+        self.origin(origin).last_out
+    }
+
+    #[inline]
+    pub fn add_origin(&mut self, holder: Holder) -> OriginId
+        requires { IsHolder self.old holder }
+        ensures grows { Grows self.old self.new }
+        ensures valid { HasOrigin self.new result }
+        ensures one { self.new.origins ≡ self.old.origins + 1 }
+        ensures regions { self.new.regions ≡ self.old.regions }
+        ensures arguments { self.new.arguments ≡ self.old.arguments }
+    {
+        self.push_origin(Origin::new(holder))
+    }
+
+    #[inline]
+    pub fn add_origins(&mut self, count: u32, holder: Holder) -> IdRange<key::Origin>
+        requires { IsHolder self.old holder }
+        ensures grows { Grows self.old self.new }
+        ensures valid { result.end ≤ self.new.origins }
+    {
+        let start = self.next_origin();
+        for _ in 0..count {
+            self.add_origin(holder);
+        }
+        self.origins_since(start)
+    }
+
+    #[inline(always)]
+    pub fn add_flow(&mut self, from: OriginId, to: OriginId, step: StepId)
+        requires from { HasOrigin self.old from }
+        requires to { HasOrigin self.old to }
+        requires step { IsReached self.old step }
+        ensures { Grows self.old self.new }
+    {
+        if from == to || from == static_origin() {
+            return;
+        }
+
+        let last = Some(self.push_flow(Flow {
+            from,
+            to,
+            step,
+            is_everywhere: false,
+            earlier_out: self.origin(from).last_out,
+            earlier_in: self.origin(to).last_in,
+        }));
+        let source = Origin {
+            last_out: last,
+            ..self.origin(from)
+        };
+        self.set_origin(from, source);
+        let target = Origin {
+            last_in: last,
+            ..self.origin(to)
+        };
+        self.set_origin(to, target);
+    }
+
+    /// Makes one of the caller's origins an inferred one.
+    pub fn release(&mut self, id: OriginId)
+        requires { HasOrigin self.old id }
+        ensures { Grows self.old self.new }
+    {
+        let origin = self.origin(id);
+        self.set_origin(
+            id,
+            Origin {
+                holder: Holder::Statement,
+                ..origin
+            },
+        );
+    }
+
+    /// Makes the flows from `first` on hold at every step.
+    pub fn hold_everywhere(&mut self, first: FlowId)
+        ensures { Grows self.old self.new }
+    {
+        let mut index = first.index();
+        while index < self.next_flow().index() {
+            let flow = self.flow(Id::new(index));
+            self.set_flow(
+                Id::new(index),
+                Flow {
+                    is_everywhere: true,
+                    ..flow
+                },
+            );
+            index += 1;
+        }
+    }
+
+    /// Whether a flow from `first` on ends at `'static`.
+    pub fn reaches_static(&self, first: FlowId) -> bool {
+        let mut index = first.index();
+        while index < self.next_flow().index() {
+            if self.flow(Id::new(index)).to == static_origin() {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    pub fn has_placeholder(&self) -> bool {
+        for index in 0..self.next_origin().index() {
+            if matches!(self.holder(Id::new(index)), Holder::Placeholder) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // A search yields each origin once. Its user says which ones to go on from.
+
+    #[inline]
+    pub fn start_search(&mut self, origin: OriginId)
+        requires { HasOrigin self.old origin }
+        ensures { KeepsOrigins self.old self.new }
+    {
+        let search = self.search();
+        if search < u32::MAX {
+            self.set_search(search + 1);
+        } else {
+            self.restart_count();
+        }
+        self.clear_pending();
+        self.visit(origin, Id::new(0));
+    }
+
+    #[cold]
+    fn restart_count(&mut self)
+        ensures { KeepsOrigins self.old self.new }
+    {
+        let mut index = 0;
+        while index < self.next_origin().index() {
+            let origin = self.origin(Id::new(index));
+            self.set_origin(
+                Id::new(index),
+                Origin {
+                    visitor: 0,
+                    ..origin
+                },
+            );
+            index += 1;
+        }
+        self.set_search(1);
+    }
+
+    #[inline]
+    pub fn next_found(&mut self) -> Option<OriginId>
+        ensures grows { KeepsOrigins self.old self.new }
+        ensures valid { IfSome result (HasOrigin self.new) }
+    {
+        let found = self.pop_pending()?;
+        self.set_found(found);
+        Some(found)
+    }
+
+    #[inline]
+    pub fn search_forward(&mut self)
+        ensures { KeepsOrigins self.old self.new }
+    {
+        let mut next = self.last_flow_from(self.found());
+        while let Some(id) = next {
+            let flow = self.flow(id);
+            self.visit(flow.to, flow.step);
+            next = flow.earlier_out;
+        }
+    }
+
+    #[inline]
+    pub fn search_backward(&mut self)
+        ensures { KeepsOrigins self.old self.new }
+    {
+        let mut next = self.origin(self.found()).last_in;
+        while let Some(id) = next {
+            let flow = self.flow(id);
+            self.visit(flow.from, flow.step);
+            next = flow.earlier_in;
+        }
+    }
+
+    /// A step at which the origin just found flows into another that this search has found.
+    pub fn step_into_found(&self) -> StepId
+        ensures { IsReached self.now result }
+    {
+        self.origin(self.found()).found_at
+    }
+
+    #[inline]
+    fn visit(&mut self, id: OriginId, found_at: StepId)
+        requires id { HasOrigin self.old id }
+        requires step { IsReached self.old found_at }
+        ensures { KeepsOrigins self.old self.new }
+    {
+        let (visitor, origin) = (self.search(), self.origin(id));
+        if origin.visitor != visitor {
+            self.set_origin(
+                id,
+                Origin {
+                    visitor,
+                    found_at,
+                    ..origin
+                },
+            );
+            self.push_pending(id);
+        }
+    }
+}

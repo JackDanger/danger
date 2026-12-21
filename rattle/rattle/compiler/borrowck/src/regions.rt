@@ -1,0 +1,721 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The lifetimes in a type, as a flat list, and how two such lists relate.
+//!
+//! Type checking has shown that two types are equal but for their lifetimes. So to relate them is to
+//! zip their lists.
+
+pub mod compounds;
+mod noting;
+pub mod open;
+pub mod renaming;
+pub mod shapes;
+pub mod terms;
+pub mod unheld;
+
+ghost { from Rattle.borrowck.specs.Faults use IsRefused };
+ghost { from Rattle.borrowck.specs.Ids.Rows use len };
+ghost {
+  from Rattle.borrowck.specs.Ids.Tables use
+    Grows, HasArgument, HasOrigin, HasRegion, IsInstance, IsRegion
+};
+ghost { from Rattle.borrowck.specs.Internal.Known.Roles use ArePlain, EndsBefore };
+ghost { from Rattle.borrowck.specs.Internal.Known.Scopes use Covers, Fits, Serves, Supplies };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Types use Reads };
+ghost { from Rattle.known.specs.Scopes use CanRead };
+ghost { from Rattle.types.specs.Arity use HasChild };
+ghost { from Rattle.types.specs.Table use Has, node_at };
+ghost { from RattleLemmas.Options use IfSome, OnNone };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from native.List use get_elem? as slice_get };
+
+use crate::Error;
+use crate::context::{Home, Scope};
+use crate::families::Families;
+use crate::families::members::Limit;
+use crate::families::openings::Openings;
+use crate::families::projections::decide_projections;
+use crate::ids::{ArgumentId, EvidenceId, OriginId, RegionId, key};
+use crate::origins::Holder;
+use crate::range::IdRange;
+use crate::regions::compounds::plain_regions;
+use crate::regions::shapes::Shape;
+use crate::regions::terms::{Task, Term};
+use crate::regions::unheld::Unheld;
+use crate::signature::Assumptions;
+use crate::tables::Tables;
+use crate::witnesses::kept::Kept;
+use crate::witnesses::lasting::Lasting;
+use crate::witnesses::stored::Stored;
+use crate::witnesses::unconditional::Holding;
+use std::collections::HashMap;
+use base::ItemIndex;
+use types::{Head, Lifetime, Table, Ty, Variance};
+
+/// One position in a type. A type parameter has one too, for the lifetimes that it hides.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    Origin(OriginId),
+    /// Under a `for<..>` that hasn't been opened.
+    Bound { depth: u32, index: u32 },
+    /// An associated type whose value isn't known, and which is generic or under a `for<..>`. The next
+    /// `count` regions are its arguments'.
+    Applied { family: OriginId, count: u32 },
+}
+
+/// An entry's own lifetimes, and then its parts' regions.
+pub type Regions = IdRange<key::Region>;
+
+#[derive(Clone, Copy)]
+pub enum Argument {
+    Type(Regions),
+    Witness(EvidenceId),
+    /// The value that a bound gives to the associated type with this index.
+    Fixed(u32, Regions),
+    /// The same for a generic one, by its position among the bindings.
+    FixedAt(u32, u32),
+    /// The same for one with type arguments, which the body's table has in this entry.
+    FixedAtTypes(u32, u32, Ty),
+    /// The same for a witness.
+    FixedWitness(u32, EvidenceId),
+    /// Any of those, inside the supertrait with this index.
+    FixedIn(u32, ArgumentId),
+    /// One of the function's own witnesses: its bound, and an origin that identifies it.
+    Assumed(Ty, OriginId),
+}
+
+/// What an item's generic parameters stand for at one use.
+#[derive(Clone, Copy)]
+pub struct Instance {
+    pub lifetimes: Regions,
+    pub arguments: IdRange<key::Argument>,
+    /// Whether the item is the function that is being checked.
+    pub is_own: bool,
+    /// Whether the item is an impl whose parts are being read. They are checked where it is written.
+    pub is_checked: bool,
+    /// Whether the item is an impl whose header is being read for a use.
+    pub is_header: bool,
+    /// Which reading of a witness that the item stores this is for, or 0.
+    pub reading: u32,
+    /// The origins of an open `for<..>`, and how many closed ones have been entered since.
+    pub binder: IdRange<key::Origin>,
+    pub depth: u32,
+}
+
+impl Instance {
+    ghost { from Rattle.borrowck.specs.Internal.Known.Scopes use under };
+
+    #[inline]
+    pub fn new(lifetimes: Regions, arguments: IdRange<key::Argument>) -> Self
+        ensures {
+            (result.lifetimes ≡ lifetimes)
+            × (result.arguments ≡ arguments)
+            × (result.binder.end ≡ 0)
+            × (result.depth ≡ 0)
+            × (result.is_own ≡ false)
+        }
+    {
+        Instance {
+            lifetimes,
+            arguments,
+            is_own: false,
+            is_checked: false,
+            is_header: false,
+            reading: 0,
+            binder: IdRange::empty(),
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    pub fn none() -> Self
+        ensures {
+            (result.lifetimes.end ≡ 0)
+            × (result.arguments.end ≡ 0)
+            × (result.binder.end ≡ 0)
+            × (result.depth ≡ 0)
+            × (result.is_own ≡ false)
+        }
+    {
+        Instance::new(IdRange::empty(), IdRange::empty())
+    }
+
+    /// The same, for what is inside a type with this head.
+    #[inline]
+    pub fn under(&self, head: Head) -> Self
+        requires { self.now.depth + 1 < 2 ^ 32 }
+        ensures { result ≡ under self.now head }
+    {
+        let depth = match head {
+            Head::Function { .. } | Head::Bound { .. } => self.depth + 1,
+            _ => self.depth,
+        };
+        Instance { depth, ..*self }
+    }
+}
+
+/// Whether `require_well_formed` may leave out the flows that follow from others, and whether it has.
+#[derive(Clone, Copy)]
+pub enum Shortcuts {
+    Forbidden,
+    Allowed,
+    Taken,
+}
+
+#[derive(Drop)]
+pub struct Relations {
+    pub tables: Tables,
+    pub assumptions: Assumptions,
+    pub families: Families,
+    pub unheld: Unheld,
+    /// What `projection` has built, by the family and its arguments' start and length. Without it,
+    /// each reading of a nested type would copy every level again. It is cleared with the tables.
+    pub projections: HashMap<(OriginId, u32, u32), Regions>,
+
+    /// The origins by which variables hold what a hidden type may borrow.
+    pub hidden: Vec<u32>,
+
+    /// How many of the body's witnesses are being read, each inside the last.
+    pub witness_depth: u32,
+    /// Those that are remembered only until the outermost has been read, each with its first origin.
+    pub shared_witnesses: Vec<(Ty, OriginId)>,
+    pub kept: Kept,
+    pub stored: Stored,
+    pub holding: Holding,
+    pub lasting: Lasting,
+    /// Whether each trait that was asked about may promise something. It holds until the items change.
+    pub promising: ItemIndex,
+
+    /// References in the header that is being read, each with how many regions behind it were noted.
+    pub noted_references: Vec<(RegionId, u32)>,
+
+    pub is_step_in_use: bool,
+    /// While it is, a part of a witness doesn't count as named by the body.
+    pub is_reading_promises: bool,
+    pub openings: Openings,
+    /// How many lifetimes `signature/returned.rt` is choosing. They count as the function's last.
+    pub open_count: u32,
+    pub shortcuts: Shortcuts,
+    /// Those of the function or the impl that is being checked, for all of its bodies.
+    pub limits: Vec<Limit>,
+}
+
+impl Relations {
+    // Building lists
+
+    /// The regions of a type in an item's table, with a new origin for each inferred lifetime.
+    #[inline(always)]
+    pub fn regions_of(
+        &mut self,
+        scope: &Scope<'_>,
+        home: Home<'_>,
+        ty: Ty,
+        instance: &Instance,
+    ) -> Regions
+        requires serves { Serves scope.now self.old.tables }
+        requires ids { IsInstance self.old.tables instance.now }
+        requires reads { CanRead scope.now home ty }
+        requires fits { Fits instance.now home ty }
+        requires supplies { Supplies self.old.tables instance.now home ty }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+    {
+        let term = Term {
+            home,
+            ty,
+            instance: *instance,
+        };
+        match self.quick_regions(scope, &term) {
+            Some(regions) => regions,
+            None => self.projected_regions(scope, &term),
+        }
+    }
+
+    #[cold]
+    fn projected_regions(&mut self, scope: &Scope<'_>, term: &Term<'_>) -> Regions
+        requires { Reads scope.now self.old.tables term.now }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+    {
+        self.run(scope, Task::Regions(*term)).regions()
+    }
+
+    /// The regions of a type that needs no witness.
+    #[inline(always)]
+    pub fn quick_regions(&mut self, scope: &Scope<'_>, term: &Term<'_>) -> Option<Regions>
+        requires { Reads scope.now self.old.tables term.now }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { IfSome result λ it. it.end ≤ self.new.tables.regions }
+        ensures kept { OnNone result (self.new.tables ≡ self.old.tables) }
+    {
+        match self.leaf_regions(scope, term) {
+            Some(regions) => Some(regions),
+            None => plain_regions(self, scope, term),
+        }
+    }
+
+    /// The regions of a type that has no parts to read.
+    #[inline(always)]
+    pub fn leaf_regions(&self, scope: &Scope<'_>, term: &Term<'_>) -> Option<Regions>
+        requires { Reads scope.now self.now.tables term.now }
+        ensures { IfSome result λ it. it.end ≤ self.now.tables.regions }
+    {
+        match scope.head(term.home, term.ty) {
+            Head::Scalar(_) | Head::Impl(_) | Head::BuiltIn(_) | Head::DynTable => Some(
+                IdRange::empty(),
+            ),
+            Head::Parameter(index) => Some(self.argument_regions(
+                term.instance.arguments.at(index),
+            )),
+            _ if is_bare(term.home.table, term.ty) => Some(IdRange::empty()),
+            _ => None,
+        }
+    }
+
+    // Under an opened `for<..>` and in an impl's header, the bounds that a type implies go in `opened`.
+
+    /// Equates the free lifetimes of a type with those of an opened copy.
+    pub fn equate_free(&mut self, closed: Regions, opened: Regions)
+        requires closed { closed.end ≤ self.old.tables.regions }
+        requires opened { opened.end ≤ self.old.tables.regions }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures real { (len closed ≡ len opened) ⊎ IsRefused self.new.tables }
+    {
+        if closed.len() != opened.len() {
+            return self.tables.refuse();
+        }
+        let (mut lefts, mut rights) = (closed, opened);
+        while let (Some(left), Some(right)) = (lefts.pop_front(), rights.pop_front()) {
+            if matches!(self.tables.region(left), Region::Origin(_)) {
+                self.relate(left, right, Variance::Invariant);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn argument_regions(&self, argument: ArgumentId) -> Regions
+        requires { HasArgument self.now.tables argument }
+        ensures { result.end ≤ self.now.tables.regions }
+    {
+        match self.tables.argument(argument) {
+            Argument::Type(regions) | Argument::Fixed(_, regions) => regions,
+            _ => IdRange::empty(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn lifetimes(&mut self, lifetimes: &[Lifetime], instance: &Instance) -> Regions
+        requires ids { IsInstance self.old.tables instance.now }
+        requires covers { All (Covers instance.now) lifetimes.now }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+        ensures len { len result ≡ length lifetimes.now }
+    {
+        let start = self.tables.next_region();
+        for lifetime in lifetimes {
+            let region = self.region_of(*lifetime, instance);
+            self.tables.push_region(region);
+        }
+        self.tables.regions_since(start)
+    }
+
+    #[inline]
+    pub fn region_of(&mut self, lifetime: Lifetime, instance: &Instance) -> Region
+        requires ids { IsInstance self.old.tables instance.now }
+        requires covers { Covers instance.now lifetime }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { IsRegion self.new.tables result }
+        ensures regions { self.new.tables.regions ≡ self.old.tables.regions }
+    {
+        match lifetime {
+            Lifetime::Static => Region::Origin(self.tables.static_origin()),
+            Lifetime::Declared(index) => match self.tables.region(instance.lifetimes.at(index)) {
+                Region::Bound { depth, index } => Region::Bound {
+                    depth: self.deeper(depth, instance.depth),
+                    index,
+                },
+                free => free,
+            },
+            Lifetime::HigherRanked { depth, index } if depth < instance.depth => {
+                Region::Bound { depth, index }
+            }
+            Lifetime::HigherRanked { depth, index }
+                if depth == instance.depth && !instance.binder.is_empty() => {
+                Region::Origin(self.bound_origin(instance.binder, index))
+            }
+            // In a witness for a `for<..>` bound, that bound's lifetimes are inferred.
+            Lifetime::HigherRanked { .. } | Lifetime::Inferred => {
+                Region::Origin(self.tables.add_origin(Holder::Statement))
+            }
+            Lifetime::InferredTogether(key) => match self.tables.open_origin(!key) {
+                Some(origin) => Region::Origin(origin),
+                None => Region::Origin(self.tied_origin(key)),
+            },
+        }
+    }
+
+    /// Each binder that is entered takes memory, which runs out long before the depth overflows.
+    #[inline]
+    fn deeper(&mut self, depth: u32, entered: u32) -> u32
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures regions { self.new.tables.regions ≡ self.old.tables.regions }
+    {
+        if let Some(sum) = depth.checked_add(entered) {
+            return sum;
+        }
+        self.tables.refuse();
+        depth
+    }
+
+    #[inline]
+    fn bound_origin(&mut self, binder: IdRange<key::Origin>, index: u32) -> OriginId
+        requires { binder.end ≤ self.old.tables.origins }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { HasOrigin self.new.tables result }
+        ensures regions { self.new.tables.regions ≡ self.old.tables.regions }
+    {
+        if index < binder.len() {
+            return binder.at(index);
+        }
+        self.report(Error::NotGeneralEnough);
+        self.tables.refuse();
+        self.tables.add_origin(Holder::Statement)
+    }
+
+    #[inline]
+    pub fn single(&mut self, origin: OriginId) -> Regions
+        requires { HasOrigin self.old.tables origin }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+        ensures len { len result ≡ 1 }
+    {
+        let first = self.tables.push_region(Region::Origin(origin));
+        self.tables.regions_since(first)
+    }
+
+    #[cold]
+    fn tied_origin(&mut self, key: u32) -> OriginId
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { HasOrigin self.new.tables result }
+        ensures regions { self.new.tables.regions ≡ self.old.tables.regions }
+    {
+        self.kept.note_tied(self.tables.next_origin());
+        let mut index: u32 = 0;
+        while let Some((known, origin)) = self.tables.tied(index) {
+            if known == key {
+                return origin;
+            }
+            index += 1;
+        }
+        let origin = self.tables.add_origin(Holder::Statement);
+        self.is_step_in_use = true;
+        self.tables.push_tied((key, origin));
+        origin
+    }
+
+    #[inline]
+    pub fn concat(&mut self, front: Regions, back: Regions) -> Regions
+        requires front { front.end ≤ self.old.tables.regions }
+        requires back { back.end ≤ self.old.tables.regions }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+        ensures len { len result ≡ len front + len back }
+    {
+        if back.is_empty() {
+            return front;
+        } else if front.is_empty() {
+            return back;
+        } else if front.end() == back.start() {
+            return IdRange::new(front.start(), back.end());
+        }
+
+        let is_last = front.end() == self.tables.next_region();
+        let start = if is_last {
+            front.start()
+        } else {
+            self.copy(front)
+        };
+        self.copy(back);
+        self.tables.regions_since(start)
+    }
+
+    #[inline]
+    fn copy(&mut self, original: Regions) -> RegionId
+        requires { original.end ≤ self.old.tables.regions }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures start { result ≡ self.old.tables.regions }
+        ensures len { self.new.tables.regions ≡ self.old.tables.regions + len original }
+    {
+        let (start, mut rest) = (self.tables.next_region(), original);
+        self.unheld.note_copy(original, start);
+        while let Some(id) = rest.pop_front() {
+            let region = self.tables.region(id);
+            self.tables.push_region(region);
+        }
+        start
+    }
+
+    /// Room for a list of arguments, since finding one may add other lists.
+    #[inline]
+    pub fn reserve_arguments(&mut self, count: usize) -> IdRange<key::Argument>
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.arguments }
+        ensures end { result.end ≡ self.new.tables.arguments }
+        ensures start { result.start ≡ self.old.tables.arguments }
+        ensures len { result.end ≡ result.start + count }
+        ensures plain { ArePlain self.new.tables.rows result.start result.end }
+        ensures last { EndsBefore self.old.tables.rows result.start }
+    {
+        let start = self.tables.next_argument();
+        for added in 0..count {
+            self.tables.push_argument(Argument::Type(IdRange::empty()));
+        }
+        self.tables.arguments_since(start)
+    }
+
+    /// Position 0 is a reference's own origin, or a `dyn`'s.
+    #[inline]
+    pub fn origin_at(&mut self, regions: Regions, position: u32) -> OriginId
+        requires { regions.end ≤ self.old.tables.regions }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { HasOrigin self.new.tables result }
+        ensures real { (position < len regions) ⊎ IsRefused self.new.tables }
+    {
+        if position < regions.len()
+            && let Region::Origin(origin) = self.tables.region(regions.at(position))
+        {
+            return origin;
+        }
+        self.tables.refuse();
+        self.tables.static_origin()
+    }
+
+    // No premise says how long a list is, so lengths are tested where two lists meet.
+
+    /// Splits `count` regions off the front of a list that came from elsewhere.
+    #[inline]
+    pub fn cut(&mut self, rest: &mut Regions, count: u32) -> Regions
+        requires { rest.old.end ≤ self.old.tables.regions }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures rest { rest.new.end ≡ rest.old.end }
+        ensures valid { result.end ≤ self.new.tables.regions }
+        ensures len { len result ≡ count }
+        ensures real {
+            ((result.start ≡ rest.old.start) × (rest.new.start ≡ result.end))
+            ⊎ IsRefused self.new.tables
+        }
+    {
+        if count <= rest.len() {
+            rest.split_front(count)
+        } else {
+            self.refuse_list(count)
+        }
+    }
+
+    /// A list that came from elsewhere, for a type of this shape. It has to be filled in.
+    #[inline]
+    pub fn fitted(&mut self, shape: Shape, regions: Regions) -> Regions
+        requires { regions.end ≤ self.old.tables.regions }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+        ensures len { len result ≡ len shape.positions }
+        ensures real { (result ≡ regions) ⊎ IsRefused self.new.tables }
+    {
+        if regions.len() == shape.len() {
+            regions
+        } else {
+            self.refuse_list(shape.len())
+        }
+    }
+
+    /// Refuses the program, and gives a list with which the check can run to its end.
+    #[cold]
+    pub fn refuse_list(&mut self, count: u32) -> Regions
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures refused { IsRefused self.new.tables }
+        ensures valid { result.end ≤ self.new.tables.regions }
+        ensures len { len result ≡ count }
+    {
+        let start = self.tables.next_region();
+        for added in 0..count {
+            let forever = self.tables.static_origin();
+            self.tables.push_region(Region::Origin(forever));
+        }
+        let list = self.tables.regions_since(start);
+        self.tables.refuse();
+        list
+    }
+
+    // Relating them
+
+    #[inline(always)]
+    pub fn flow(&mut self, from: OriginId, to: OriginId)
+        requires from { HasOrigin self.old.tables from }
+        requires to { HasOrigin self.old.tables to }
+        ensures { Grows self.old.tables self.new.tables }
+    {
+        let step = self.tables.step();
+        self.is_step_in_use = true;
+        self.tables.add_flow(from, to, step);
+    }
+
+    #[inline]
+    pub fn relate(&mut self, from: RegionId, to: RegionId, variance: Variance)
+        requires from { HasRegion self.old.tables from }
+        requires to { HasRegion self.old.tables to }
+        ensures { Grows self.old.tables self.new.tables }
+    {
+        match (self.tables.region(from), self.tables.region(to)) {
+            (Region::Origin(source), Region::Origin(target)) => {
+                if variance != Variance::Contravariant {
+                    self.flow(source, target);
+                }
+                if variance != Variance::Covariant {
+                    self.flow(target, source);
+                }
+            }
+            (source, target) => {
+                if source != target {
+                    self.report(Error::NotGeneralEnough);
+                }
+            }
+        }
+    }
+
+    pub fn are_same(&self, left: Regions, right: Regions) -> bool
+        requires { (left.end ≤ self.now.tables.regions) × (right.end ≤ self.now.tables.regions) }
+    {
+        if left.len() != right.len() {
+            return false;
+        }
+        for index in 0..left.len() {
+            if self.tables.region(left.at(index)) != self.tables.region(right.at(index)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn equate(&mut self, left: Regions, right: Regions)
+        requires left { left.end ≤ self.old.tables.regions }
+        requires right { right.end ≤ self.old.tables.regions }
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures real { (len left ≡ len right) ⊎ IsRefused self.new.tables }
+    {
+        if left.len() != right.len() {
+            return self.tables.refuse();
+        }
+        let (mut lefts, mut rights) = (left, right);
+        while let (Some(from), Some(to)) = (lefts.pop_front(), rights.pop_front()) {
+            self.relate(from, to, Variance::Invariant);
+        }
+    }
+
+    pub fn outlive(&mut self, mut longer: Regions, shorter: OriginId)
+        requires longer { longer.end ≤ self.old.tables.regions }
+        requires shorter { HasOrigin self.old.tables shorter }
+        ensures { Grows self.old.tables self.new.tables }
+    {
+        while !longer.is_empty() {
+            if let Some(origin) = self.pop_held(&mut longer) {
+                self.flow(origin, shorter);
+            }
+        }
+    }
+
+    /// Ends a `for<..>`. Each placeholder has to be unrelated to every origin that came before, except
+    /// that `'static` outlives it, and for what is assumed.
+    pub fn close(&mut self, placeholders: IdRange<key::Origin>)
+        requires { placeholders.end ≤ self.old.tables.origins }
+        ensures { Grows self.old.tables self.new.tables }
+    {
+        let mut rest = placeholders;
+        while let Some(placeholder) = rest.pop_front() {
+            decide_projections(self, placeholders.start());
+            self.tables.start_search(placeholder);
+            while let Some(origin) = self.tables.next_found() {
+                if origin == placeholder || self.is_inside(origin, placeholders) {
+                    self.tables.search_forward();
+                } else if placeholders.offset_of(origin).is_none()
+                    && !self.is_known(placeholder, origin)
+                {
+                    return self.report(Error::NotGeneralEnough);
+                }
+            }
+            if !self.require_static_before(placeholder, placeholders) {
+                return self.report(Error::NotGeneralEnough);
+            }
+        }
+    }
+
+    /// It fails if that is asked of another placeholder. Only this search checks two of those, since it
+    /// stops at a type that is assumed to outlive this one, as `T::Item<'a>` does `'r` in `&'r T::Item<'a>`.
+    fn require_static_before(
+        &mut self,
+        placeholder: OriginId,
+        placeholders: IdRange<key::Origin>,
+    ) -> bool
+        requires placeholder { HasOrigin self.old.tables placeholder }
+        requires placeholders { placeholders.end ≤ self.old.tables.origins }
+        ensures { Grows self.old.tables self.new.tables }
+    {
+        self.tables.start_search(placeholder);
+        while let Some(origin) = self.tables.next_found() {
+            let is_inferred = self.is_inside(origin, placeholders)
+                && !self.assumptions.states(origin, placeholder);
+            if origin == placeholder || is_inferred {
+                self.tables.search_backward();
+            } else if !self.is_known(origin, placeholder) {
+                if placeholders.offset_of(origin).is_some() {
+                    return false;
+                }
+                let forever = self.tables.static_origin();
+                self.flow(origin, forever);
+            }
+        }
+        true
+    }
+
+    pub fn is_inside(&self, origin: OriginId, placeholders: IdRange<key::Origin>) -> bool
+        requires origin { HasOrigin self.now.tables origin }
+        requires placeholders { placeholders.end ≤ self.now.tables.origins }
+    {
+        origin.index() >= placeholders.end().index()
+            && !matches!(self.tables.holder(origin), Holder::Caller)
+    }
+
+    #[cold]
+    pub fn report(&mut self, error: Error)
+        ensures grows { Grows self.old.tables self.new.tables }
+        ensures regions { self.new.tables.regions ≡ self.old.tables.regions }
+    {
+        self.is_step_in_use = true;
+        self.tables.push_error(error);
+    }
+}
+
+#[inline]
+pub fn first_part(table: &Table, ty: Ty) -> Ty
+    requires has { Has table.now ty }
+    requires child { HasChild table.now ty }
+    ensures value { slice_get (node_at table.now ty).children 0 ≡ Some result }
+    ensures has { Has table.now result }
+{
+    table.children_at(ty)[0]
+}
+
+#[inline]
+pub fn nth<T: Copy>(items: &[T], index: usize) -> T
+    requires { index < length items.now }
+    ensures { slice_get items.now index ≡ Some result }
+{
+    items[index]
+}
+
+#[inline(always)]
+fn is_bare(table: &Table, ty: Ty) -> bool
+    requires { Has table.now ty }
+{
+    table.children_at(ty).is_empty() && table.lifetimes_at(ty).is_empty()
+}

@@ -1,0 +1,529 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The abstract domain: an unsigned range `lo ..= hi`, and a mask of bits known to be 0.
+
+ghost { from Rattle.machine.specs.Sizes use size, width };
+ghost { from Rattle.mid.specs.Ops use bin as bin_of, compare as compareOf, div as div_of };
+ghost { from Rattle.mid.types use BinOp, Cond };
+ghost { from Rattle.simplify.specs.Walk.Known use Ordered, Says, Shifts, k_of, other_of, truth_of };
+ghost { from Rattle.walk_rules.specs.Lemmas.Signs use sx };
+ghost { from Rattle.walk_rules.specs.Lemmas.Transfer.Bits use shl };
+ghost { from Rattle.walk_rules.specs.Lemmas.Transfer.Clear use flip };
+ghost {
+  from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use
+    Exact, Fits, Sound₁, Sound₂, Within as Within_, known, mask_of
+};
+ghost { from Rattle.walk_rules.specs.Lemmas.Transfer.Sums use LowZeros };
+ghost {
+  from Rattle.walk_rules.specs.Lemmas.Transfer.Tests use
+    Given, GivenLow, NotNegative, Outcome, ReadsAs
+};
+ghost { from Rattle.walk_rules.specs.Words use at, one };
+ghost { from Rattle.walk_theory.specs.Facts use Meets };
+ghost { from RattleLemmas.Options use IfSome as Every };
+ghost { from RattleLemmas.Tests use Passes as T };
+ghost { from RattleLemmas.Widths use Width as W, bits };
+ghost { from RattleLemmas.Words use truncate as cut };
+
+use crate::values::eval;
+use machine::{Size, Width};
+use mid::{BinOp, Cond, DivOp, UnOp};
+use support::word;
+
+#[derive(Clone, Copy)]
+pub struct Known {
+    pub lo: u64,
+    pub hi: u64,
+    pub zeros: u64,
+}
+
+pub const ANY: Known = Known {
+    lo: 0,
+    hi: u64::MAX,
+    zeros: 0,
+};
+
+pub fn exactly(bits: u64) -> Known
+    ensures { k_of result ≡ known bits bits (flip bits) }
+{
+    Known {
+        lo: bits,
+        hi: bits,
+        zeros: !bits,
+    }
+}
+
+/// Tightens each part by the others. If no word satisfies them all, the code is unreachable and
+/// any result will do.
+fn normalized(lo: u64, hi: u64, zeros: u64) -> Known
+    ensures {
+        Within_ (known lo hi zeros) (k_of result)
+        × (result.hi ≤ hi)
+        × Ordered (k_of result)
+        × (result.zeros < 2 ^ 64)
+    }
+{
+    let top = u64::min(hi, !zeros);
+    if lo >= top {
+        return exactly(top);
+    }
+    Known {
+        lo,
+        hi: top,
+        zeros: zeros | !word::ones_to(top),
+    }
+}
+
+pub fn range(lo: u64, hi: u64) -> Known
+    ensures {
+        Within_ (known lo hi 0) (k_of result)
+        × (result.hi ≤ hi)
+        × Ordered (k_of result)
+        × (result.zeros < 2 ^ 64)
+    }
+{
+    normalized(lo, hi, 0)
+}
+
+pub fn of_width(w: Width) -> Known
+    ensures {
+        Within_ (known 0 (mask_of (width w)) 0) (k_of result)
+        × Fits (width w) (k_of result)
+        × Ordered (k_of result)
+        × (result.zeros < 2 ^ 64)
+    }
+{
+    range(0, word::mask(w))
+}
+
+impl Known {
+    pub fn is_exact(self) -> bool
+        ensures {
+            (T result → Exact (k_of self)) × (Exact (k_of self) → T result) × (self.lo < 2 ^ 64)
+        }
+    {
+        self.lo == self.hi
+    }
+
+    pub fn fits(self, w: Width) -> bool
+        ensures { T result → Fits (width w) (k_of self) }
+    {
+        self.hi <= word::mask(w)
+    }
+
+    pub fn join(self, b: Known) -> Known
+        requires { Ordered (k_of self) × Ordered (k_of b) }
+        ensures {
+            Within_ (k_of self) (k_of result) × Within_ (k_of b) (k_of result) × Ordered (k_of result)
+        }
+    {
+        Known {
+            lo: u64::min(self.lo, b.lo),
+            hi: u64::max(self.hi, b.hi),
+            zeros: self.zeros & b.zeros,
+        }
+    }
+
+    pub fn meet(self, b: Known) -> Known
+        ensures {
+            ((x : ℕ) → Meets (k_of self) x → Meets (k_of b) x → Meets (k_of result) x)
+            × Ordered (k_of result)
+        }
+    {
+        normalized(
+            u64::max(self.lo, b.lo),
+            u64::min(self.hi, b.hi),
+            self.zeros | b.zeros,
+        )
+    }
+
+    /// True only if `self` implies `outer`.
+    pub fn within(self, outer: Known) -> bool
+        ensures { T result → Within_ (k_of self) (k_of outer) }
+    {
+        outer.lo <= self.lo && self.hi <= outer.hi && outer.zeros & !self.zeros == 0
+    }
+
+    /// The mask of the trailing bits known to be 0.
+    pub fn low_zeros(self) -> u64
+        ensures { LowZeros (k_of self) result × (result < 2 ^ 64) }
+    {
+        self.zeros & !word::add(self.zeros, 1)
+    }
+
+    fn below(self, b: Known) -> Truth
+        ensures { (w : W) → Says result (Outcome Cond.Ult w (k_of self) (k_of b)) }
+    {
+        if self.hi < b.lo {
+            Truth::Holds
+        } else if self.lo >= b.hi {
+            Truth::Fails
+        } else {
+            Truth::Unknown
+        }
+    }
+
+    fn equal(self, b: Known) -> Truth
+        ensures { (w : W) → Says result (Outcome Cond.Eq w (k_of self) (k_of b)) }
+    {
+        let apart = self.hi < b.lo || b.hi < self.lo || (b.is_exact() && b.lo & self.zeros != 0);
+        if apart { Truth::Fails } else { Truth::Unknown }
+    }
+
+    fn unequal(self, b: Known) -> Known
+        requires { Ordered (k_of self) × Ordered (k_of b) }
+        ensures {
+            ((w : W) → Given Cond.Ne w (k_of self) (k_of b) (k_of result)) × Ordered (k_of result)
+        }
+    {
+        if !b.is_exact() || self.is_exact() {
+            self
+        } else if self.lo == b.lo {
+            normalized(self.lo + 1, self.hi, self.zeros)
+        } else if self.hi == b.lo {
+            normalized(self.lo, self.hi - 1, self.zeros)
+        } else {
+            self
+        }
+    }
+}
+
+/// What is known of the low w bits.
+pub fn low(w: Width, k: Known) -> Known
+    requires { Ordered (k_of k) }
+    ensures {
+        Sound₁ (cut (width w)) (k_of k) (k_of result)
+        × Fits (width w) (k_of result)
+        × Ordered (k_of result)
+        × (result.zeros < 2 ^ 64)
+    }
+{
+    let mask = word::mask(w);
+    if k.hi <= mask {
+        k
+    } else if k.lo & !mask == k.hi & !mask {
+        normalized(k.lo & mask, k.hi & mask, k.zeros | !mask)
+    } else {
+        normalized(0, mask, k.zeros | !mask)
+    }
+}
+
+fn sum(mask: u64, a: Known, b: Known) -> Known
+    requires { Ordered (k_of a) × Ordered (k_of b) × (a.hi ≤ mask) × (b.hi ≤ mask) }
+    ensures {
+        ((w : W) → mask ≡ mask_of w → Sound₂ (bin_of BinOp.Add w) (k_of a) (k_of b) (k_of result))
+        × Ordered (k_of result)
+    }
+{
+    let zeros = a.low_zeros() & b.low_zeros();
+    if a.hi <= mask - b.hi {
+        return normalized(a.lo + b.lo, a.hi + b.hi, zeros);
+    }
+    if a.lo > mask - b.lo {
+        return normalized(a.lo - (mask - b.lo) - 1, a.hi - (mask - b.hi) - 1, zeros);
+    }
+    normalized(0, mask, zeros)
+}
+
+fn difference(mask: u64, a: Known, b: Known) -> Known
+    requires { Ordered (k_of a) × Ordered (k_of b) × (a.hi ≤ mask) × (b.hi ≤ mask) }
+    ensures {
+        ((w : W) → mask ≡ mask_of w → Sound₂ (bin_of BinOp.Sub w) (k_of a) (k_of b) (k_of result))
+        × Ordered (k_of result)
+    }
+{
+    let zeros = a.low_zeros() & b.low_zeros();
+    if a.lo >= b.hi {
+        normalized(a.lo - b.hi, a.hi - b.lo, zeros)
+    } else {
+        normalized(0, mask, zeros)
+    }
+}
+
+fn product(mask: u64, a: Known, b: Known) -> Known
+    requires { Ordered (k_of a) × Ordered (k_of b) × (a.hi ≤ mask) × (b.hi ≤ mask) }
+    ensures {
+        ((w : W) → mask ≡ mask_of w → Sound₂ (bin_of BinOp.Mul w) (k_of a) (k_of b) (k_of result))
+        × Ordered (k_of result)
+    }
+{
+    let count = u64::count_ones(a.low_zeros()) + u64::count_ones(b.low_zeros());
+    let zeros = if count >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << count) - 1
+    };
+    if word::mul_high(a.hi, b.hi) == 0 && a.hi * b.hi <= mask {
+        return normalized(a.lo * b.lo, a.hi * b.hi, zeros);
+    }
+    normalized(0, mask, zeros)
+}
+
+fn shifted_left(mask: u64, a: Known, count: u32) -> Known
+    requires { (count < 64) × Ordered (k_of a) }
+    ensures {
+        ((w : W)
+          → mask ≡ mask_of w
+          → bits w ≤ 64
+          → Fits w (k_of a)
+          → count < bits w
+          → Sound₁ (shl w count) (k_of a) (k_of result))
+        × Ordered (k_of result)
+    }
+{
+    let zeros = (a.zeros << count) | ((1u64 << count) - 1);
+    if a.hi <= mask >> count {
+        normalized(a.lo << count, a.hi << count, zeros)
+    } else {
+        normalized(0, mask, zeros)
+    }
+}
+
+fn shifted(op: BinOp, w: Width, a: Known, b: Known) -> Known
+    requires { Ordered (k_of a) × Ordered (k_of b) }
+    ensures {
+        (Shifts op
+          → Fits (width w) (k_of a)
+          → Fits (width w) (k_of b)
+          → Sound₂ (bin_of op (width w)) (k_of a) (k_of b) (k_of result))
+        × Ordered (k_of result)
+    }
+{
+    let mask = word::mask(w);
+    let logical = op == BinOp::Shr;
+    if b.is_exact() {
+        let count = (b.lo % word::bits(w) as u64) as u32;
+        if op == BinOp::Shl {
+            return shifted_left(mask, a, count);
+        }
+        if logical {
+            return normalized(a.lo >> count, a.hi >> count, a.zeros >> count);
+        }
+    }
+    if op == BinOp::Shl && b.hi < word::bits(w) as u64 && a.hi <= mask >> b.hi {
+        return range(a.lo << b.lo, a.hi << b.hi);
+    }
+    if logical {
+        range(0, a.hi)
+    } else {
+        range(0, mask)
+    }
+}
+
+pub fn bin(op: BinOp, s: Size, lhs: Known, rhs: Known) -> Known
+    requires { Ordered (k_of lhs) × Ordered (k_of rhs) }
+    ensures { Sound₂ (at s op) (k_of lhs) (k_of rhs) (k_of result) × Ordered (k_of result) }
+{
+    let w = word::width_of(s);
+    let mask = word::mask(w);
+    let a = low(w, lhs);
+    let b = low(w, rhs);
+    if a.is_exact() && b.is_exact() {
+        return exactly(eval::bin(op, s, a.lo, b.lo));
+    }
+    if op == BinOp::Sar && a.hi <= greatest_signed(w) {
+        return shifted(BinOp::Shr, w, a, b);
+    }
+    match op {
+        BinOp::Add => sum(mask, a, b),
+        BinOp::Sub => difference(mask, a, b),
+        BinOp::Mul => product(mask, a, b),
+        BinOp::MulHigh => range(eval::bin(op, s, a.lo, b.lo), eval::bin(op, s, a.hi, b.hi)),
+        BinOp::And => normalized(0, u64::min(a.hi, b.hi), a.zeros | b.zeros),
+        BinOp::Or => normalized(u64::max(a.lo, b.lo), mask, a.zeros & b.zeros),
+        BinOp::Xor => normalized(0, mask, a.zeros & b.zeros),
+        BinOp::Shl | BinOp::Shr | BinOp::Sar | BinOp::Rol => shifted(op, w, a, b),
+        BinOp::Deposit => normalized(0, b.hi, b.zeros),
+        BinOp::Extract => normalized(0, u64::min(a.hi, b.hi), 0),
+        BinOp::MulHighSigned if a.hi <= mask / 2 && b.hi <= mask / 2 => range(
+            eval::bin(BinOp::MulHigh, s, a.lo, b.lo),
+            eval::bin(BinOp::MulHigh, s, a.hi, b.hi),
+        ),
+        BinOp::MulHighSigned | BinOp::ClmulLow | BinOp::ClmulHigh => of_width(w),
+    }
+}
+
+pub fn div(op: DivOp, s: Size, lhs: Known, rhs: Known) -> Known
+    requires { Ordered (k_of lhs) × Ordered (k_of rhs) }
+    ensures {
+        ((x y : ℕ)
+          → Meets (k_of lhs) x
+          → Meets (k_of rhs) y
+          → Every (div_of op (size s) (cut (size s) x) (cut (size s) y)) (Meets (k_of result)))
+        × Ordered (k_of result)
+    }
+{
+    let w = word::width_of(s);
+    let a = low(w, lhs);
+    let b = low(w, rhs);
+    match op {
+        DivOp::Div => range(a.lo / u64::max(b.hi, 1), a.hi / u64::max(b.lo, 1)),
+        DivOp::Rem => range(0, u64::min(a.hi, u64::max(b.hi, 1) - 1)),
+        DivOp::SignedDiv | DivOp::SignedRem => of_width(w),
+    }
+}
+
+pub fn un(op: UnOp, s: Size, src: Known) -> Known
+    requires { Ordered (k_of src) }
+    ensures { Sound₁ (one s op) (k_of src) (k_of result) × Ordered (k_of result) }
+{
+    let w = word::width_of(s);
+    let a = low(w, src);
+    if a.is_exact() {
+        return exactly(eval::un(op, s, a.lo));
+    }
+    match op {
+        UnOp::Not => range(word::mask(w) - a.hi, word::mask(w) - a.lo),
+        UnOp::LeadingZeros => range(eval::un(op, s, a.hi), eval::un(op, s, a.lo)),
+        UnOp::TrailingZeros => range(0, word::bits(w) as u64 - if a.lo > 0 { 1 } else { 0 }),
+        UnOp::CountOnes => range(0, u64::count_ones(!a.zeros) as u64),
+        UnOp::Reciprocal | UnOp::SwapBytes => range(0, word::mask(w)),
+        UnOp::Prefetch => a,
+    }
+}
+
+pub fn sign_extended(from: Width, to: Size, src: Known) -> Known
+    requires { Ordered (k_of src) }
+    ensures {
+        (bits (width from) ≤ bits (size to)
+          → Sound₁ (sx (width from) (size to)) (k_of src) (k_of result))
+        × Ordered (k_of result)
+    }
+{
+    let a = low(from, src);
+    if a.is_exact() {
+        return exactly(word::low(word::width_of(to), word::sign_extend(from, a.lo)));
+    }
+    if a.hi <= greatest_signed(from) {
+        return a;
+    }
+    of_width(word::width_of(to))
+}
+
+#[derive(Drop, PartialEq, Eq)]
+pub enum Truth {
+    Holds,
+    Fails,
+    Unknown,
+}
+
+pub fn truth_of(holds: bool) -> Truth
+    ensures { result ≡ truth_of holds }
+{
+    if holds { Truth::Holds } else { Truth::Fails }
+}
+
+impl Truth {
+    pub fn opposite(self) -> Truth
+        ensures { result ≡ other_of self }
+    {
+        match self {
+            Truth::Holds => Truth::Fails,
+            Truth::Fails => Truth::Holds,
+            Truth::Unknown => Truth::Unknown,
+        }
+    }
+}
+
+#[inline(always)]
+pub fn compare(cond: Cond, w: Width, lhs: Known, rhs: Known) -> Truth
+    requires { Ordered (k_of lhs) × Ordered (k_of rhs) }
+    ensures {
+        Says result (λ t. (x y : ℕ)
+          → Meets (k_of lhs) x
+          → Meets (k_of rhs) y
+          → compareOf cond (width w) (cut (width w) x) (cut (width w) y) ≡ t)
+    }
+{
+    let a = low(w, lhs);
+    let b = low(w, rhs);
+    if a.is_exact() && b.is_exact() {
+        return truth_of(eval::compare(cond, w, a.lo, b.lo));
+    }
+    match cond {
+        Cond::Eq => a.equal(b),
+        Cond::Ne => a.equal(b).opposite(),
+        Cond::Ult => a.below(b),
+        Cond::Uge => a.below(b).opposite(),
+        Cond::Ugt => b.below(a),
+        Cond::Ule => b.below(a).opposite(),
+        Cond::Slt | Cond::Sle | Cond::Sgt | Cond::Sge => Truth::Unknown,
+    }
+}
+
+/// The greatest number of the width that is not negative.
+fn greatest_signed(w: Width) -> u64
+    ensures { result ≡ mask_of (width w) / 2 }
+{
+    word::mask(w) >> 1
+}
+
+/// Whether the low bits, read as a signed number, are not negative.
+pub fn is_not_negative(w: Width, k: Known) -> bool
+    requires { Ordered (k_of k) }
+    ensures { T result → NotNegative (width w) (k_of k) }
+{
+    low(w, k).hi <= greatest_signed(w)
+}
+
+/// The condition without its sign, where neither side may be negative.
+#[inline(always)]
+pub fn unsigned_if_positive(cond: Cond, w: Width, a: Known, b: Known) -> Cond
+    requires { Ordered (k_of a) × Ordered (k_of b) }
+    ensures { ReadsAs cond result (width w) (k_of a) (k_of b) }
+{
+    if low(w, a).hi > greatest_signed(w) || low(w, b).hi > greatest_signed(w) {
+        return cond;
+    }
+    match cond {
+        Cond::Slt => Cond::Ult,
+        Cond::Sle => Cond::Ule,
+        Cond::Sgt => Cond::Ugt,
+        Cond::Sge => Cond::Uge,
+        Cond::Eq | Cond::Ne | Cond::Ult | Cond::Ule | Cond::Ugt | Cond::Uge => cond,
+    }
+}
+
+/// Refines `a`, which fits the width, given that the signed condition holds of `a` and `b`: what is
+/// no less than a number that is not negative is not negative either.
+pub fn refine_signed(cond: Cond, w: Width, a: Known, b: Known) -> Known
+    requires { Ordered (k_of a) × Ordered (k_of b) }
+    ensures {
+        (Fits (width w) (k_of a) → GivenLow cond (width w) (k_of a) (k_of b) (k_of result))
+        × Ordered (k_of result)
+    }
+{
+    let most = greatest_signed(w);
+    let k = low(w, b);
+    match cond {
+        Cond::Sge if k.hi <= most => a.meet(range(k.lo, most)),
+        Cond::Sgt if k.hi < most => a.meet(range(k.lo + 1, most)),
+        _ => a,
+    }
+}
+
+/// Refines `a` given that the unsigned condition holds of `a` and `b`.
+pub fn refine(cond: Cond, a: Known, b: Known) -> Known
+    requires { Ordered (k_of a) × Ordered (k_of b) }
+    ensures { ((w : W) → Given cond w (k_of a) (k_of b) (k_of result)) × Ordered (k_of result) }
+{
+    match cond {
+        Cond::Eq => a.meet(b),
+        Cond::Ne => a.unequal(b),
+        Cond::Ult => if b.hi == 0 {
+            a
+        } else {
+            a.meet(range(0, b.hi - 1))
+        },
+        Cond::Ule => a.meet(range(0, b.hi)),
+        Cond::Ugt => if b.lo == u64::MAX {
+            a
+        } else {
+            a.meet(range(b.lo + 1, u64::MAX))
+        },
+        Cond::Uge => a.meet(range(b.lo, u64::MAX)),
+        Cond::Slt | Cond::Sle | Cond::Sgt | Cond::Sge => a,
+    }
+}

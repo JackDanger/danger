@@ -1,0 +1,372 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Uses again what a run has loaded, stored or tested on its only way to an operation.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.flat.specs.Deciding use Betters, IsReady };
+ghost {
+  from Rattle.flat.specs.Passes.Recalling use
+    IsBefore, IsDecided, as_load, decided, is_renamed, may_forward, spares_memory
+};
+ghost {
+  from Rattle.flat.specs.Recalling use
+    AreAimed, HasAimed, IsBranch, IsRenaming, IsTwin, MaySettle, Repeats, renamed_by
+};
+ghost { from Rattle.flat.specs.View use program_of };
+ghost { from Rattle.flat.types use builder-Builder as Builder };
+ghost { from Rattle.flat_ir.specs.Program use is_jump_to };
+ghost { from Rattle.flat_ir.types use Kind };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+mod bounds;
+mod merge;
+
+use super::is_same;
+use super::prune::{Pruner, falls_through};
+use crate::builder::Builder;
+use crate::table::Table;
+use flat_ir::*;
+use limits::{MAX_RECALLED_STEPS, MAX_RECALLED_WITHOUT_LOOP};
+use merge::Merger;
+
+/// More than one jump goes to the label.
+const MANY: u32 = NONE - 1;
+
+#[derive(Drop)]
+pub struct Recaller {
+    /// The earlier value that stands for each load, or the value itself.
+    twins: Table<Value>,
+    /// The only jump to each label.
+    jumps: Table<u32>,
+    pruner: Pruner,
+    merger: Merger,
+}
+
+impl Recaller {
+    pub fn new() -> Recaller {
+        Recaller {
+            twins: Table::new(),
+            jumps: Table::new(),
+            pruner: Pruner::new(),
+            merger: Merger::new(),
+        }
+    }
+
+    pub fn recall<level l>(&mut self, b: &mut Builder)
+    where
+        l >= 1,
+        logic l
+        requires { IsReady b.old }
+        ensures { Betters b.old b.new }
+    {
+        if repays(b) {
+            self.use_again(b);
+        }
+        self.merger.run(b);
+    }
+
+    fn use_again<level l>(&mut self, b: &mut Builder)
+    where
+        l >= 1,
+        logic l
+        requires { IsReady b.old }
+        ensures { Betters b.old b.new }
+    {
+        self.rename(b);
+        if self.settle(b) {
+            self.pruner.run(b);
+        }
+    }
+
+    fn rename<level l>(&mut self, b: &mut Builder)
+    where
+        l >= 1,
+        logic l
+        requires { IsReady b.old }
+        ensures betters { Betters b.old b.new }
+        ensures only { AreAimed (program_of b.new) self.new.jumps (length b.new.ops) }
+    {
+        self.twins.clear();
+        self.jumps.fill(b.targets.len(), NONE);
+        for position in 0..b.position() {
+            self.step(b, position);
+        }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, b: &mut Builder, position: u32)
+        requires {
+            (position < length b.old.ops)
+            × (first : Builder) × IsRenaming first b.old self.old.twins self.old.jumps position
+        }
+        ensures {
+            (first : Builder)
+            → IsRenaming first b.old self.old.twins self.old.jumps position
+            → IsRenaming first b.new self.new.twins self.new.jumps (position + 1)
+        }
+    {
+        let op = renamed(&self.twins, b.op(position));
+        b.ops.put(position, op);
+        let twin = twin_of(b, &self.twins, &self.jumps, op, position);
+        self.twins.push(twin);
+        aim(&mut self.jumps, op, position);
+    }
+
+    /// Says whether a branch went.
+    fn settle<level l>(&self, b: &mut Builder) -> bool
+    where
+        l >= 1,
+        logic l
+        requires { IsReady b.old × AreAimed (program_of b.old) self.now.jumps (length b.old.ops) }
+        ensures { Betters b.old b.new }
+    {
+        let mut has_settled = false;
+        for position in 0..b.position() {
+            has_settled |= settle_one(b, &self.jumps, position);
+        }
+        has_settled
+    }
+}
+
+/// A loop does, and so may a small function, which may call itself.
+fn repays(b: &Builder) -> bool {
+    b.latest_loop != 0 || b.ops.len() <= MAX_RECALLED_WITHOUT_LOOP
+}
+
+#[inline(always)]
+fn renamed(twins: &Table<Value>, op: Op) -> Op
+    requires { is_renamed op.kind ≡ true → (op.a < length twins.now) × (op.b < length twins.now) }
+    ensures { result ≡ renamed_by twins.now op }
+{
+    if !is_renamed(op.kind) {
+        return op;
+    }
+    Op {
+        a: twins.item(op.a),
+        b: twins.item(op.b),
+        ..op
+    }
+}
+
+#[inline(always)]
+fn is_renamed(kind: Kind) -> bool
+    ensures { result ≡ is_renamed kind }
+{
+    matches!(
+        kind,
+        Kind::Load
+            | Kind::Store
+            | Kind::Address
+            | Kind::Alu
+            | Kind::Multiply
+            | Kind::Shift
+            | Kind::Compare
+            | Kind::Branch
+            | Kind::Extend
+            | Kind::Set
+            | Kind::Outgoing
+    )
+}
+
+#[inline(always)]
+fn aim(jumps: &mut Table<u32>, op: Op, position: u32)
+    requires { is_jump_to op.c op ≡ true → op.c < length jumps.old }
+    ensures aims { HasAimed jumps.old jumps.new op position }
+    ensures size { length jumps.new ≡ length jumps.old }
+{
+    if matches!(op.kind, Kind::Jump | Kind::Branch) {
+        let is_first = jumps.item(op.c) == NONE;
+        jumps.put(op.c, if is_first { position } else { MANY });
+    }
+}
+
+/// Where every run to this position comes from.
+#[inline(always)]
+fn before(b: &Builder, jumps: &Table<u32>, at: u32) -> Option<u32>
+    requires {
+        (0 < at)
+        × (at < length b.now.ops)
+        × (at < 2 ^ 31)
+        × AreAimed (program_of b.now) jumps.now at
+    }
+    ensures { IfSome result λ from. (from < at) × IsBefore (program_of b.now) from at }
+{
+    let op = b.op(at);
+    match op.kind {
+        Kind::Loop => None,
+        Kind::Label => {
+            let jump = jumps.item(op.c);
+            if jump >= at || falls_through(b.op(at - 1)) {
+                return None;
+            }
+            Some(jump)
+        }
+        _ => Some(at - 1),
+    }
+}
+
+#[inline(always)]
+fn twin_of(b: &Builder, twins: &Table<Value>, jumps: &Table<u32>, op: Op, position: u32) -> Value
+    requires {
+        (position < length b.now.ops)
+        × (position < 2 ^ 31)
+        × AreAimed (program_of b.now) jumps.now position
+        × (length twins.now ≡ position)
+    }
+    ensures { IsTwin (program_of b.now) twins.now op position result }
+{
+    if matches!(op.kind, Kind::Load)
+        && let Some(from) = look_for_load(b, jumps, op, position)
+    {
+        let first = b.op(from);
+        return if matches!(first.kind, Kind::Store) {
+            first.c
+        } else {
+            twins.item(from)
+        };
+    }
+    position
+}
+
+/// An earlier load that gave the same, or the store that put it there.
+fn look_for_load(b: &Builder, jumps: &Table<u32>, load: Op, position: u32) -> Option<Value>
+    requires {
+        (position < length b.now.ops)
+        × (position < 2 ^ 31)
+        × AreAimed (program_of b.now) jumps.now position
+        × (load.kind ≡ Kind.Load)
+    }
+    ensures { IfSome result (Repeats (program_of b.now) load position) }
+{
+    let (mut at, floor) = (position, load.a.max(load.b));
+    'way: for _ in 0..MAX_RECALLED_STEPS {
+        if at <= floor {
+            return None;
+        }
+        let from = before(b, jumps, at)?;
+        let op = b.op(from);
+        if is_same(op, load) {
+            return Some(from);
+        } else if !spares_memory(op.kind) {
+            return if is_same(as_load(op), load) && may_forward(b, op) {
+                Some(from)
+            } else {
+                None
+            };
+        }
+        at = from;
+    }
+    None
+}
+
+/// The load that reads what a store writes.
+#[inline(always)]
+fn as_load(store: Op) -> Op
+    ensures { result ≡ as_load store }
+{
+    Op {
+        kind: Kind::Load,
+        class: store.width,
+        c: 0,
+        ..store
+    }
+}
+
+/// Whether a load would give the very word that was stored. All of its bytes have to be known, and
+/// it mustn't be a hidden object's address that goes into another.
+fn may_forward(b: &Builder, store: Op) -> bool
+    ensures { IsTrue result → may_forward (program_of b.now) store ≡ true }
+{
+    if !matches!(store.kind, Kind::Store) || store.c >= b.position() || store.a >= b.position() {
+        return false;
+    }
+    let (word, came_in) = (b.op(store.c), matches!(b.op(store.a).kind, Kind::Incoming));
+    word.class == store.width
+        && store.width <= 8
+        && match word.kind {
+            Kind::Address => came_in,
+            Kind::Alu => came_in || word.width != 8 || (word.x != ADD && word.x != SUB),
+            _ => false,
+        }
+}
+
+#[inline(always)]
+fn spares_memory(kind: Kind) -> bool
+    ensures { result ≡ spares_memory kind }
+{
+    !matches!(
+        kind,
+        Kind::Store
+            | Kind::Atomic
+            | Kind::Copy
+            | Kind::Barrier
+            | Kind::Call
+            | Kind::Return
+            | Kind::Frame
+    )
+}
+
+#[inline(always)]
+fn settle_one(b: &mut Builder, jumps: &Table<u32>, position: u32) -> bool
+    requires {
+        IsReady b.old
+        × AreAimed (program_of b.old) jumps.now (length b.old.ops)
+        × (position < length b.old.ops)
+    }
+    ensures settles { MaySettle b.old b.new }
+    ensures only { AreAimed (program_of b.new) jumps.now (length b.new.ops) }
+    ensures size { length b.new.ops ≡ length b.old.ops }
+{
+    let op = b.op(position);
+    if !bounds::is_branch(op.kind) {
+        return false;
+    }
+    let Some(holds) = decided(b, jumps, position) else {
+        return false;
+    };
+    b.ops.put(position, settled(op, holds));
+    true
+}
+
+#[inline(always)]
+fn settled(op: Op, holds: bool) -> Op
+    ensures { result ≡ decided op holds }
+{
+    if holds {
+        marker(Kind::Jump, op.c, 0)
+    } else {
+        marker(Kind::Nothing, 0, 0)
+    }
+}
+
+fn decided(b: &Builder, jumps: &Table<u32>, position: u32) -> Option<bool>
+    requires { IsBranch b.now position × AreAimed (program_of b.now) jumps.now (length b.now.ops) }
+    ensures { IfSome result (IsDecided (program_of b.now) position) }
+{
+    if let Some(holds) = bounds::by_form(b, position) {
+        return Some(holds);
+    }
+    let (mut at, floor) = (position, b.op(position).a);
+    'way: for _ in 0..MAX_RECALLED_STEPS {
+        if at <= floor {
+            return None;
+        }
+        let from = before(b, jumps, at)?;
+        if let Some(holds) = bounds::by_test(b, from, is_taken(from, at), position) {
+            return Some(holds);
+        }
+        at = from;
+    }
+    None
+}
+
+/// Whether a branch there jumps to get here.
+#[inline(always)]
+fn is_taken(from: u32, at: u32) -> bool
+    requires { from < at }
+    ensures { result ≡ not (eqb at (suc from)) }
+{
+    at - 1 != from
+}

@@ -1,0 +1,450 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for an operator or a cast on floats computes its result.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core
+from Rattle.x64_refinement.specs.Instructions use Rax, Rcx, Register
+from Rattle.x64_refinement.specs.Internal.Codegen use IsScalar, as_scalar, has_sign
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, Scalar, a_float, an_int, repr_of_scalar, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    ChangeFormat, ConvertToFloat, FloatOperator, FloatUnary
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use ConvertScalar
+from Rattle.x64_refinement.specs.Lemmas.Activation use Activation, Aim, At, Heap, PublicIn
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCasts use
+    HasWholePart, run_change_format, run_convert_to_float, run_convert_to_int,
+    whole_part_of_truncated, whole_part_of_whole
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatOperators use
+    run_binary_on_floats, run_sign_from, run_unary_on_float
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern, to_bits-rounded
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use
+    IsFloatOperand, float_operand, float_type, int_is_no_float, represents_result, seen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithValue, as_word
+from Rattle.x64_refinement.specs.Lemmas.Values use IsWordSized, Represents, scalar_of
+from RattleIeee.Bits use of_bits, to_bits
+use RattleIeee.Compare
+from RattleIeee.Convert use of_int, rounded, to_signed, whole
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, inf, is_nan, is_sign_negative, nan, with_sign
+from RattleIntegers.Integer use modulo, ℤ
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Floats use
+    FloatTy, as_float, as_float_type, common_type, float_result, float_value
+from RattleLanguage.Operators use
+    binary_value, cast_value, exact, float_binary, float_unary, rounded_value, truncated_value,
+    unary_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, Ty, UnaryOp, any_nan, copy_sign, i128, neg, strict, u128
+from RattleLanguage.Value use Value, eqb_Format, fits, float, int, maybe_nan, width
+from RattleLists.Cases use guarded
+from RattleMachine.Thread use Computation
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- `rounded_value`, without the case that it refuses.
+abbrev pub rounds_to : Mode → Ty → Value → Option Value
+rounds_to mode to (int _ n) =
+    bind (as_float_type to) λ ty. float_result mode ty (of_int ty.format n)
+rounds_to mode to a =
+    bind (as_float_type to)
+      λ ty. bind (as_float a) λ it. float_result mode ty (rounded ty.format it.1)
+
+pub rounds_to_of_rounded : (mode : Mode) (to : Ty) (a result : Value)
+    → rounded_value mode to a ≡ some result
+    → rounds_to mode to a ≡ some result
+rounds_to_of_rounded any_nan (Ty.maybe_nan _) _ _ casts = absurd (cc only casts)
+rounds_to_of_rounded _ _ (int _ _) _ casts = casts
+rounds_to_of_rounded _ _ _ _ casts = casts
+
+-- One of the casts that keep or round a number gives this result.
+abbrev pub Converts : (to : Ty) (a result : Value) → Type 0
+Converts to a result =
+    (cast_value to a ≡ some result) ⊎ ((mode : Mode) × (rounds_to mode to a ≡ some result))
+
+pub is_scalar_as : (repr : Repr) (kind : Scalar) → repr ≡ scalar_repr kind → IsScalar repr
+is_scalar_as _ _ same = subst⁻¹ IsScalar same refl
+
+pub sized_type : (ty : IntTy)
+    → IsScalar (repr_of_scalar (Ty.int ty))
+    → IsWordSized ty × (repr_of_scalar (Ty.int ty) ≡ scalar_repr (an_int ty))
+sized_type u128 is_scalar = absurd (cc only is_scalar)
+sized_type i128 is_scalar = absurd (cc only is_scalar)
+sized_type _ _ = (tt, refl)
+
+-- ## What MIR does with a float
+
+mod _ {format : Format} where
+  pub unary_value-float : (operator : UnaryOp) (a : Value)
+      → scalar_of a ≡ some (a_float format)
+      → unary_value operator a ≡ bind (as_float a) λ it. float_unary operator it.0 it.1
+  unary_value-float neg (float _ _) _ = refl
+  unary_value-float neg (maybe_nan _ _) _ = refl
+  unary_value-float _ (float _ _) _ = refl
+  unary_value-float _ (maybe_nan _ _) _ = refl
+  unary_value-float _ (int ty n) has_kind = absurd (int_is_no_float ty n format has_kind)
+  unary_value-float _ _ has_kind = absurd (cc only has_kind)
+
+abbrev pub on_floats : BinaryOp → (left right : FloatTy × Float) → Option Value
+on_floats copy_sign left right =
+    some (float_value left.0 (with_sign (is_sign_negative right.1) left.1))
+on_floats operator left right =
+    bind (common_type left.0 right.0) λ ty. float_binary operator ty left.1 right.1
+
+-- Both operands are floats, and one that gives its sign has one.
+abbrev pub OnFloats : BinaryOp → (a b result : Value) → Type 0
+OnFloats operator a b result =
+    (bind (as_float a) (λ left. bind (as_float b) (on_floats operator left)) ≡ some result)
+    × ((other : Format) → operator ≡ copy_sign → ¬ (b ≡ maybe_nan other none))
+
+pub binary_value-float : {format : Format} (operator : BinaryOp) (a b result : Value)
+    → scalar_of a ≡ some (a_float format)
+    → binary_value operator a b ≡ some result
+    → OnFloats operator a b result
+binary_value-float copy_sign (float own _) (float other _) _ _ gives =
+    (ap some (only_if_found (eqb_Format own other) _ gives).1,
+      λ _ _ is_unsigned. cc only is_unsigned)
+binary_value-float copy_sign (float own _) (maybe_nan other _) _ _ gives = absurd (
+    cc only
+      (bind_found (common_type (float_type own false) (float_type other true)) (λ _. none) gives).2)
+binary_value-float copy_sign (maybe_nan own _) (float other _) _ _ gives =
+    (ap some (only_if_found (eqb_Format own other) _ gives).1,
+      λ _ _ is_unsigned. cc only is_unsigned)
+binary_value-float copy_sign (maybe_nan own _) (maybe_nan other _) _ _ gives = absurd (
+    cc only
+      (bind_found (common_type (float_type own true) (float_type other true)) (λ _. none) gives).2)
+binary_value-float _ (float _ _) _ _ _ gives =
+    (gives, λ _ copies is_unsigned. cc only (copies, is_unsigned))
+binary_value-float _ (maybe_nan _ _) _ _ _ gives =
+    (gives, λ _ copies is_unsigned. cc only (copies, is_unsigned))
+binary_value-float {format} _ (int ty n) _ _ has_kind _ =
+    absurd (int_is_no_float ty n format has_kind)
+binary_value-float _ _ _ _ has_kind _ = absurd (cc only has_kind)
+
+pub kind_of_float : (b : Value) (it : FloatTy × Float)
+    → as_float b ≡ some it
+    → (format : Format) × (scalar_of b ≡ some (a_float format))
+kind_of_float (float format _) _ _ = (format, refl)
+kind_of_float (maybe_nan format _) _ _ = (format, refl)
+kind_of_float _ _ is_float = absurd (cc only is_float)
+
+pub same_format : (a b : Format) → eqb_Format a b ≡ true → b ≡ a
+same_format binary32 binary32 _ = refl
+same_format binary64 binary64 _ = refl
+same_format _ _ same = absurd (cc only same)
+
+-- What all three kinds of cast do with a float.
+abbrev FromFloat : (to : Ty) → Float → (result : Value) → Type 0
+FromFloat (Ty.int ty) x result =
+    IsWordSized ty → (n : ℤ) × HasWholePart x n × (exact ty n ≡ some result)
+FromFloat (Ty.float format) x result =
+    (mode : Mode) × (float_result mode (float_type format false) (rounded format x) ≡ some result)
+FromFloat (Ty.maybe_nan format) x result =
+    (mode : Mode) × (float_result mode (float_type format true) (rounded format x) ≡ some result)
+FromFloat _ _ _ = ⊥
+
+exactly_rounded : (format : Format) (forgets : Bool) (x : Float) (result : Value)
+    → cond
+        (Compare.eq (rounded format x) x)
+        (float_result strict (float_type format forgets) x)
+        none
+      ≡ some result
+    → float_result strict (float_type format forgets) (rounded format x) ≡ some result
+exactly_rounded format forgets x result casts =
+    let (is_exact, gives) = guarded _ _ _ casts in
+    let (same_kind, same_bits) = to_bits-rounded format x is_exact in
+    ap (λ b. from_parts b (to_bits format (rounded format x))) same_kind
+    ∙ ap (from_parts (is_nan x)) same_bits
+    ∙ gives
+  where
+    from_parts : (is_a_nan : Bool) (bits : ℕ) → Option Value
+    from_parts b bits =
+        only_if (forgets || not b)
+          (cond forgets (maybe_nan format (only_if (not b) bits)) (float format bits))
+
+-- The three casts, of a value that is known to be a float.
+abbrev pub CastsFloat : (to : Ty) → Option (FloatTy × Float) → (result : Value) → Type 0
+CastsFloat (Ty.int ty) found result =
+    (bind found (λ it. cond (whole it.0.format it.1) (exact ty (to_signed 64 it.1)) none)
+      ≡ some result)
+    ⊎ (bind found (λ it. cond (is_nan it.1) none (exact ty (to_signed (width ty + 1) it.1)))
+        ≡ some result)
+CastsFloat to found result =
+    (bind (as_float_type to) (λ ty.
+        bind found
+          λ it. cond (Compare.eq (rounded ty.format it.1) it.1) (float_result strict ty it.1) none)
+      ≡ some result)
+    ⊎ ((mode : Mode) × (bind (as_float_type to)
+            (λ ty. bind found λ it. float_result mode ty (rounded ty.format it.1))
+          ≡ some result))
+
+pub casts_float : {format : Format} (a : Value) (to : Ty) (result : Value)
+    → scalar_of a ≡ some (a_float format)
+    → Converts to a result ⊎ (truncated_value to a ≡ some result)
+    → CastsFloat to (as_float a) result
+casts_float (float _ _) (Ty.int _) _ _ (inl (inr (_, gives))) = absurd (cc only gives)
+casts_float (float _ _) (Ty.int _) _ _ (inr gives) = inr gives
+casts_float (float _ _) _ _ _ (inl (inl gives)) = inl gives
+casts_float (float _ _) _ _ _ (inl (inr gives)) = inr gives
+casts_float (float _ _) _ _ _ (inr gives) = absurd (cc only gives)
+casts_float (maybe_nan _ _) (Ty.int _) _ _ (inl (inr (_, gives))) = absurd (cc only gives)
+casts_float (maybe_nan _ _) (Ty.int _) _ _ (inr gives) = inr gives
+casts_float (maybe_nan _ _) _ _ _ (inl (inl gives)) = inl gives
+casts_float (maybe_nan _ _) _ _ _ (inl (inr gives)) = inr gives
+casts_float (maybe_nan _ _) _ _ _ (inr gives) = absurd (cc only gives)
+casts_float {format} (int ty n) _ _ has_kind _ = absurd (int_is_no_float ty n format has_kind)
+casts_float _ _ _ has_kind _ = absurd (cc only has_kind)
+
+from_float : (to : Ty) (own : FloatTy) (x : Float) (result : Value)
+    → CastsFloat to (some (own, x)) result
+    → FromFloat to x result
+from_float (Ty.int ty) own x result = elim [
+  | inl casts ↦
+      let (is_whole, gives) = guarded _ _ _ casts in
+      λ _. (to_signed 64 x, whole_part_of_whole own.format x is_whole, gives)
+  | inr casts ↦
+      (elim (is_nan x)
+          as (λ b.
+            is_nan x ≡ b
+            → cond b none (exact ty (to_signed (width ty + 1) x)) ≡ some result
+            → FromFloat (Ty.int ty) x result) [
+              | true ↦ λ _ gives. absurd (cc only gives)
+              | false ↦ λ is_number gives is_sized.
+                  let n = to_signed (width ty + 1) x in
+                  (n,
+                    whole_part_of_truncated ty x is_sized is_number
+                      (only_if_found (fits ty n) (int ty n) gives).0,
+                    gives)
+            ])
+        refl casts
+]
+from_float (Ty.float format) _ x result = elim [
+  | inl casts ↦ (strict, exactly_rounded format false x result casts)
+  | inr casts ↦ casts
+]
+from_float (Ty.maybe_nan format) _ x result = elim [
+  | inl casts ↦ (strict, exactly_rounded format true x result casts)
+  | inr casts ↦ casts
+]
+from_float _ _ _ _ = elim [ inl casts ↦ cc only casts | inr casts ↦ cc only casts.1 ]
+
+pub from_int : (to : Ty) (format : Format) (old : IntTy) (n : ℤ) (result : Value)
+    → repr_of_scalar to ≡ scalar_repr (a_float format)
+    → Converts to (int old n) result
+    → (mode : Mode) × (forgets : Bool) × (float_result mode
+          (float_type format forgets)
+          (of_int format n)
+        ≡ some result)
+from_int to format old n result has_repr converts = by_type to has_repr converts
+  where
+    Rounds : Format → Type 0
+    Rounds f =
+        (mode : Mode) × (forgets : Bool) × (float_result mode (float_type f forgets) (of_int f n)
+          ≡ some result)
+
+    by_type : (ty : Ty)
+        → repr_of_scalar ty ≡ scalar_repr (a_float format)
+        → Converts ty (int old n) result
+        → Rounds format
+    by_type (Ty.float own) is_float casts =
+        let same : own ≡ format = cc only is_float in
+        subst Rounds same (elim casts [
+          | inl gives ↦ (strict, false, (guarded _ _ _ gives).1)
+          | inr gives ↦ (gives.0, false, gives.1)
+        ])
+    by_type (Ty.maybe_nan own) is_float casts =
+        let same : own ≡ format = cc only is_float in
+        subst Rounds same (elim casts [
+          | inl gives ↦ (strict, true, (guarded _ _ _ gives).1)
+          | inr gives ↦ (gives.0, true, gives.1)
+        ])
+    by_type (Ty.int ty) is_float _ =
+        absurd (cc only (is_float, (sized_type ty (is_scalar_as _ _ is_float)).1))
+    by_type _ is_float _ = absurd (cc only is_float)
+
+-- ## The code
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (a result : Value)
+    (is_a : Represents (PublicIn this h.shared) (s.register Rax) a) where
+  pub run_float_unary : (operator : UnaryOp) (format : Format)
+      → FloatUnary format operator at from to
+      → scalar_of a ≡ some (a_float format)
+      → unary_value operator a ≡ some result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_float_unary operator format code has_kind gives rest =
+      let (forgets, left) = float_operand _ _ a format is_a has_kind in
+      run_unary_on_float at to format result rest left.is_small forgets operator code (
+        subst
+          (λ (found : Option (FloatTy × Float)).
+            bind found (λ it. float_unary operator it.0 it.1) ≡ some result)
+          left.reads_as (sym (unary_value-float operator a has_kind) ∙ gives))
+
+  pub run_float_operator : (operator : BinaryOp) (format : Format) (b : Value) (right : Scalar)
+      → FloatOperator format right operator at from to
+      → scalar_of a ≡ some (a_float format)
+      → scalar_of b ≡ some right
+      → Represents (PublicIn this h.shared) (s.register Rcx) b
+      → binary_value operator a b ≡ some result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_float_operator operator format b right code has_kind has_right is_b gives rest =
+      let (on_both, has_sign) = binary_value-float operator a b result has_kind gives in
+      let (forgets, left) = float_operand _ _ a format is_a has_kind in
+      let first : FloatTy × Float =
+        (float_type format forgets, seen forgets (of_bits format (s.register Rax))) in
+      let on_right =
+        subst
+          (λ (found : Option (FloatTy × Float)).
+            bind found (λ it. bind (as_float b) (on_floats operator it)) ≡ some result)
+          left.reads_as on_both in
+      let (second, is_float, _) = bind_found (as_float b) (on_floats operator first) on_right in
+      let (other, has_other) = kind_of_float b second is_float in
+      let (also_forgets, operand) = float_operand _ _ b other is_b has_other in
+      let same : right ≡ a_float other = cc only (has_right, has_other) in
+      by_operator operator other forgets also_forgets left.is_small operand (has_sign other)
+        (subst (λ kind. FloatOperator format kind operator at from to) same code)
+        (subst
+          (λ (found : Option (FloatTy × Float)).
+            bind found (on_floats operator first) ≡ some result)
+          operand.reads_as on_right)
+    where
+      read_from : Register → Format → Bool → FloatTy × Float
+      read_from r f forgets = (float_type f forgets, seen forgets (of_bits f (s.register r)))
+
+      in_common : (o : BinaryOp) (other : Format) (c d : Bool)
+          → IsPattern format (s.register Rax)
+          → IsPattern other (s.register Rcx)
+          → FloatOperator format (a_float format) o at from to
+          → bind
+              (common_type (float_type format c) (float_type other d))
+              (λ ty. float_binary o ty (read_from Rax format c).1 (read_from Rcx other d).1)
+            ≡ some result
+          → At aim tree h from s
+      in_common o other c d has_left is_small own computes =
+          let (ty, is_common, on_same) = bind_found _ _ computes in
+          let (are_equal, is_ty) =
+            only_if_found (eqb_Format format other) (float_type format (c || d)) is_common in
+          let same = same_format format other are_equal in
+          run_binary_on_floats at to format result rest has_left (c || d) c d o own
+            (subst (λ f. IsPattern f (s.register Rcx)) same is_small)
+            (subst
+              (λ f.
+                float_binary o (float_type format (c || d)) (read_from Rax format c).1
+                  (read_from Rcx f d).1
+                ≡ some result)
+              same
+              (subst⁻¹
+                (λ it.
+                  float_binary o it (read_from Rax format c).1 (read_from Rcx other d).1
+                  ≡ some result)
+                is_ty on_same))
+
+      by_operator : (o : BinaryOp) (other : Format) (c d : Bool)
+          → IsPattern format (s.register Rax)
+          → IsFloatOperand (s.register Rcx) b other d
+          → (o ≡ copy_sign → ¬ (b ≡ maybe_nan other none))
+          → FloatOperator format (a_float other) o at from to
+          → on_floats o (read_from Rax format c) (read_from Rcx other d) ≡ some result
+          → At aim tree h from s
+      by_operator copy_sign other c d has_left operand has_sign own computes =
+          elim operand.has_sign [
+            | inl is_unsigned ↦ absurd (has_sign refl is_unsigned)
+            | inr same ↦
+                run_sign_from at to format result rest has_left other c own operand.is_small (
+                  subst
+                    (λ y.
+                      on_floats copy_sign (read_from Rax format c) (float_type other d, y)
+                      ≡ some result)
+                    same computes)
+          ]
+      by_operator o other c d has_left operand _ own computes =
+          in_common o other c d has_left operand.is_small own computes
+
+  pub run_from_float : (format : Format) (ty : Ty) (new : Scalar)
+      → ConvertScalar (a_float format) new at from to
+      → scalar_of a ≡ some (a_float format)
+      → repr_of_scalar ty ≡ scalar_repr new
+      → Converts ty a result ⊎ (truncated_value ty a ≡ some result)
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_from_float format ty new code has_kind has_repr converts rest =
+      let (forgets, source) = float_operand _ _ a format is_a has_kind in
+      by_type ty forgets (is_scalar_as _ new has_repr) source.is_small
+        (subst⁻¹ (λ repr. ConvertScalar (a_float format) (as_scalar repr) at from to) has_repr code)
+        (from_float ty _ _ result (
+          subst (λ found. CastsFloat ty found result) source.reads_as
+            (casts_float a ty result has_kind converts)))
+    where
+      is_number :
+          (forgets : Bool) (x : Float) (n : ℤ) → HasWholePart (seen forgets x) n → HasWholePart x n
+      is_number true (nan _ _ _) _ has = absurd (cc only has.is_number)
+      is_number _ _ _ has = has
+
+      rounds_alike :
+          (forgets : Bool) (x : Float) (f : Format) → rounded f x ≡ rounded f (seen forgets x)
+      rounds_alike true (inf _) _ = refl
+      rounds_alike _ _ _ = refl
+
+      to_format : (f : Format) (c forgets : Bool)
+          → IsPattern format (s.register Rax)
+          → ChangeFormat format f at from to
+          → (mode : Mode) × (float_result mode
+                (float_type f c)
+                (rounded f (seen forgets (of_bits format (s.register Rax))))
+              ≡ some result)
+          → At aim tree h from s
+      to_format f c forgets is_small own (mode, gives) =
+          run_change_format at to format f own is_small λ word has.
+            as_word s word result
+              (represents_result _ f word _ mode c result has
+                (ap (float_result mode (float_type f c)) (rounds_alike forgets _ f) ∙ gives))
+              rest
+
+      by_type : (target : Ty) (forgets : Bool)
+          → IsScalar (repr_of_scalar target)
+          → IsPattern format (s.register Rax)
+          → ConvertScalar (a_float format) (as_scalar (repr_of_scalar target)) at from to
+          → FromFloat target (seen forgets (of_bits format (s.register Rax))) result
+          → At aim tree h from s
+      by_type (Ty.int target) forgets is_scalar is_small written truncates =
+          let (is_sized, is_int) = sized_type target is_scalar in
+          let own =
+            subst (λ repr. ConvertScalar (a_float format) (as_scalar repr) at from to) is_int
+              written in
+          let (n, has, gives) = truncates is_sized in
+          let (in_range, is_result) = only_if_found (fits target n) (int target n) gives in
+          run_convert_to_int at to format target n own is_small (is_number forgets _ n has) is_sized
+            in_range
+            (as_word s _ result
+              (subst (Represents (PublicIn this h.shared) (modulo n (2 ^ 64))) is_result
+                (in_range, refl, is_sized))
+              rest)
+      by_type (Ty.float f) forgets _ is_small own gives =
+          to_format f false forgets is_small own gives
+      by_type (Ty.maybe_nan f) forgets _ is_small own gives =
+          to_format f true forgets is_small own gives
+      by_type _ _ _ _ _ gives = absurd gives
+
+  pub run_to_float : (old : IntTy) (n : ℤ) (ty : Ty) (format : Format)
+      → ConvertToFloat old format at from to
+      → a ≡ int old n
+      → repr_of_scalar ty ≡ scalar_repr (a_float format)
+      → Converts ty a result
+      → WithValue aim tree h to s result
+      → At aim tree h from s
+  run_to_float old n ty format code is_int has_repr converts rest =
+      let (in_range, has_word, is_sized) =
+        subst (Represents (PublicIn this h.shared) (s.register Rax)) is_int is_a in
+      let (mode, forgets, gives) =
+        from_int ty format old n result has_repr
+          (subst (λ it. Converts ty it result) is_int converts) in
+      run_convert_to_float at to format old n code is_sized in_range has_word λ word has.
+        as_word s word result (represents_result _ format word _ mode forgets result has gives) rest

@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the entries of a table say of input that starts with the number x.
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.common.specs.Codes use Canonical, lengths_of
+from Rattle.format.specs.Bytes use little_endian
+from Rattle.format.specs.Deflate use copy_back, fixed_distances, fixed_lengths
+from Rattle.format.specs.Parser use ◌==◌
+from Rattle.format.specs.Tables use
+    distance_bases, distance_extras, length_base, length_bases, length_extra, length_extras
+from Rattle.inflate.types use
+    table-Step as Step, table-Table as Table, tables-Run as Run, tables-Tables as Tables
+from Rattle.lemmas.specs.Chained.Bits use pick
+from Rattle.lemmas.specs.Chained.Deflate use Decoded
+from Rattle.lemmas.specs.Chained.Huffman use words
+from Rattle.lemmas.specs.HuffmanLaws use Code as IsCode
+from Rattle.lemmas.specs.Look use At
+from Rattle.lemmas.specs.Num use ahead, num
+from Rattle.lemmas.specs.Steps use coded
+from native.Bool use leb
+from native.List use get_elem?, get_or, length, take
+from std.Bool use ◌||◌
+from std.List use List, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- one entry
+
+abbrev pub number : Step → ℕ → ℕ
+number step x = step.base + bit_and (x / 2 ^ step.before) step.low
+
+abbrev pub literals : (low count : ℕ) → Step
+literals low count = record { low = low; base = 128; before = 63; count = count; run = 0 }
+
+-- the output after a step
+abbrev pub stepped : Step → (distance : ℕ) (out : List ℕ) → List ℕ
+stepped step distance out =
+    copy_back step.run distance (out ++ take step.count (little_endian 2 step.low))
+
+mod _ (bases extras : List ℕ) where
+  -- The step reads the number of symbol k.
+  pub record Counts (k : ℕ) (step : Step) (total : ℕ) : Type 0 where
+    pub base : step.base ≡ get_or bases k 0
+    pub mask : step.low ≡ 2 ^ get_or extras k 0 - 1
+    pub all : total ≡ step.before + get_or extras k 0
+
+  -- The symbols that stand for numbers start at `first`.
+  pub record Number (ls : List ℕ) (first x : ℕ) (step : Step) (total : ℕ) : Type 0 where
+    pub known : step.count < length bases
+    pub at : At ls (first + step.count) step.before x
+    pub counts : Counts step.count step total
+
+  abbrev pub Numbered : (ls : List ℕ) (first x : ℕ) → Step → ℕ → Type 0
+  Numbered ls first x step total =
+      (total ≡ 128) ⊎ (128 < total × Number ls first x step (total - 128))
+
+abbrev pub FindsNumber : (ls bases extras : List ℕ) (x : ℕ) → Option (Step × ℕ) → Type 0
+FindsNumber ls bases extras x (some found) = Number bases extras ls 0 x found.0 found.1
+FindsNumber ls bases extras x none = (v n : ℕ) → At ls v n x → length bases ≤ v
+
+mod _ (ls ds : List ℕ) where
+  abbrev pub from : (input : List ℕ) (at : ℕ) (out : List ℕ) → Decoded
+  from input at out = coded (words ls) (words ds) (ahead input at) out
+
+  -- literals, or a match that doesn't overlap itself
+  pub record Whole (x : ℕ) (step : Step) (total : ℕ) : Type 0 where
+    pub bits : 1 ≤ total × total ≤ 25
+    pub shape :
+        (step ≡ literals step.low step.count) × 1 ≤ step.count × step.count ≤ 2
+        ⊎ (step.count ≡ 0)
+          × 1 ≤ step.run
+          × step.run ≤ 32
+          × step.run ≤ step.base
+          × step.before ≤ total
+          × (step.low ≡ 2 ^ (total - step.before) - 1)
+    pub goes : (input : List ℕ) (at : ℕ) (out : List ℕ)
+        → num input at ≡ x
+        → from input at out
+          ≡ pick
+              (leb (at + total) (length input * 8))
+              (pick
+                (step.run == 0 || leb (number step x) (length out))
+                (from input (at + total) (stepped step (number step x) out))
+                none)
+              none
+
+  abbrev pub Entry : ℕ → Step → ℕ → Type 0
+  Entry x step total = Numbered length_bases length_extras ls 257 x step total ⊎ Whole x step total
+
+-- ---- a table
+
+abbrev pub step_at : List Step → (bits x : ℕ) → Step
+step_at steps bits x = get_or steps (x % 2 ^ bits) (literals 0 0)
+
+abbrev pub total_at : List ℕ → (bits x : ℕ) → ℕ
+total_at totals bits x = get_or totals (x % 2 ^ bits) 0
+
+abbrev pub Sound : (ℕ → Step → ℕ → Type 0) → (bits : ℕ) → List Step → List ℕ → Type 0
+Sound P bits steps totals = (x : ℕ) → P x (step_at steps bits x) (total_at totals bits x)
+
+abbrev pub Indexed : (bits : ℕ) → List Step → List ℕ → Type 0
+Indexed bits steps totals = bits ≤ 12 × 2 ^ bits ≤ length steps × 2 ^ bits ≤ length totals
+
+abbrev pub HasRoom : Table → ℕ → Type 0
+HasRoom t bits = Indexed bits t.steps t.totals
+
+abbrev pub SameCode : (old new : Table) → Type 0
+SameCode old new =
+    (new.code ≡ old.code)
+    × (length new.steps ≡ length old.steps)
+    × (length new.totals ≡ length old.totals)
+
+abbrev pub SameEntries : (old new : Table) → Type 0
+SameEntries old new =
+    (x : ℕ)
+    → (step_at new.steps new.bits x ≡ step_at old.steps old.bits x)
+      × (total_at new.totals new.bits x ≡ total_at old.totals old.bits x)
+
+pub record Filled (P : ℕ → Step → ℕ → Type 0) (t : Table) : Type 0 where
+  pub canonical : Canonical t.code
+  pub room : HasRoom t t.bits
+  pub sound : Sound P t.bits t.steps t.totals
+
+abbrev pub HasNumbers : Table → (bases extras : List ℕ) → Type 0
+HasNumbers t bases extras = Filled (Numbered bases extras (lengths_of t.code) 0) t
+
+abbrev pub HasEntries : Table → (ds : List ℕ) → Type 0
+HasEntries t ds = Filled (Entry (lengths_of t.code) ds) t
+
+-- ---- a block's tables
+
+-- The word is the code of a length's symbol, and its extra bits.
+pub record IsRun (ls : List ℕ) (run : Run) : Type 0 where
+  pub code : IsCode ls
+  pub k : ℕ
+  pub n : ℕ
+  pub known : k ≤ 28
+  pub at : At ls (257 + k) n run.word
+  pub bits : run.bits ≡ n + length_extra k
+  pub fits : run.word < 2 ^ run.bits
+  pub bytes : run.bytes ≡ length_base k + run.word / 2 ^ n
+  pub short : run.bytes ≤ 32
+
+abbrev pub AreRuns : (ls : List ℕ) → List Run → (count : ℕ) → Type 0
+AreRuns ls runs count =
+    count ≤ 32 × ((i : ℕ) (run : Run) → i < count → get_elem? runs i ≡ some run → IsRun ls run)
+
+pub record Ready (t : Tables) : Type 0 where
+  pub main : HasEntries t.main (lengths_of t.back.code)
+  pub back : HasNumbers t.back distance_bases distance_extras
+
+abbrev pub ReadyFor : Tables → (ls ds : List ℕ) → Type 0
+ReadyFor t ls ds = Ready t × (lengths_of t.main.code ≡ ls) × (lengths_of t.back.code ≡ ds)
+
+pub record Kept (t : Tables) : Type 0 where
+  pub least : 9 ≤ t.most
+  pub main : HasRoom t.main t.most
+  pub back : HasRoom t.back (t.most - 2)
+
+abbrev pub IsFixed : Tables → Type 0
+IsFixed t = ReadyFor t fixed_lengths fixed_distances
+
+abbrev pub BothKept : (fixed own : Option Tables) → Type 0
+BothKept fixed own =
+    ((t : Tables) → fixed ≡ some t → IsFixed t) × ((t : Tables) → own ≡ some t → Kept t)

@@ -1,0 +1,429 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A laid-out type's recipe, and its fields as MIR finds them.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleLanguage.Layout use
+    arrange, arranged_shape as rules_shape, capped_layout, extent_of, is_supported, layout_of,
+    layout_within, shape_of
+from RattleLanguage.Layout.Rules use
+    Case, Extent, Plan, Slot, at_offsets, best_plan, capped, case_of, cases_from, offset_in,
+    overlaid_plan, place_fields, place_in_order, round_up, with_payloads_after, with_tag_in_front
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Field, Shape, tags_differ
+from RattleLanguage.Options use bind, is_some, only_if, pair_up, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Usable.Inputs use capped_extents
+from RattleLanguage.Syntax use Repr, Ty, TypeDefinition, TypeId, c_payloads, overlaid, rust
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, GenericArgs, a_const, concrete_type, from_args,
+    instance_of, instantiate, no_args, variants_of
+from RattleLanguage.Value use width
+from RattleTableRuntime.Discriminants use HasRecipeAt
+from RattleTableRuntime.Language use recipe_of_type
+from RattleTableRuntime.Meaning use Caller, in_cache
+from RattleTableRuntime.Proofs.Shapes.Arrangements use map_at, offsets_by
+from RattleTableRuntime.Proofs.Shapes.Definitions use from_map_at, layout_by_shape, type_if_any
+from RattleTableRuntime.Proofs.Shapes.Drafts use Words, with_words
+from RattleTableRuntime.Proofs.Shapes.Fills use field_of_shape
+from RattleTableRuntime.Proofs.Shapes.Headers use
+    a_fixed_type, an_own_type, built_from, in_image, is_built, is_generic, no_type, sort_of
+from RattleTableRuntime.Proofs.Shapes.Members use extents
+from RattleTableRuntime.Proofs.Shapes.Numbers use Yields, yields
+from RattleTableRuntime.Proofs.Steps.Recipes use
+    TypeAt, address_part, address_part_is, moved_word, recipe_at, recipe_fits, type_header_at
+from RattleTableRuntime.Protocol use IsCache
+from RattleTables.Encoding use IsConstantAt, past
+from RattleTables.Format use first_address, maybe_uninit_head
+from RattleTables.Metadata use is_scalar_type
+from RattleTables.Prepared use IsLaidOut
+from RattleTables.Proofs.Lists use
+    element_at, inspect, is_inside, traverse_at, traverse_first, traverse_length
+from RattleTables.Recipe use is_constant
+from RattleTables.Requests use field_in
+from RattleTables.Stored use Tables
+from RattleTables.Table use Table, type_item, value_table, word_at
+from RattleTables.View use View
+from RattleUsable.Proofs.Deeper use is_found_deeper
+from native.List use get_elem?, length, length-map
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub record IsNamed (caller : Caller) (recipe : ℕ) (ty : Concrete) : Type 0 where
+  pub id : TypeId
+  pub arguments : GenericArgs
+  pub at : TypeAt caller.is_linked id recipe
+  pub has_recipe : caller.executable.recipe_address (type_item id) ≡ some recipe
+  pub right_count : length (from_args arguments) ≡ at.definition.generics.parameter_count
+  pub is_instance : ty ≡ instance_of id arguments
+
+mod _ (caller : Caller) where
+  -- A built-in type's head stands in for its recipe.
+  pub record Origin (view : View) (table : ℕ) (ty : Concrete) : Type 0 where
+    pub recipe : ℕ
+    pub is_at : HasRecipeAt view table recipe
+    pub if_built :
+        recipe < first_address
+        → 0 < recipe
+          × recipe ≤ maybe_uninit_head
+          × (inner : Concrete) × (count : ℕ) × (ty ≡ built_from recipe inner count)
+    pub if_named : first_address ≤ recipe → IsNamed caller recipe ty
+
+  abbrev value_in_table : Table → Concrete
+  value_in_table (value_table value) = value
+  value_in_table _ = a_const 0
+
+  pub origin_of : {tables : Tables} {table : ℕ} {ty : Concrete}
+      → IsCache caller.is_linked tables
+      → IsLaidOut caller.executable tables.view table ty
+      → is_scalar_type ty ≡ false
+      → Origin tables.view table ty
+  origin_of {tables} {table} {ty} is_cache (represents, it) composite =
+      elim (sort_of caller is_cache table ty represents) [
+        | no_type _ _ lacks _ ↦ absurd (none-ne-some it.layout (sym lacks ∙ it.has_layout))
+        | a_fixed_type _ fixed own is_at ↦
+            by_place (in_image caller is_cache _ _ own.head) (value_table ty) is_at fixed composite
+        | an_own_type own ↦
+            let is_at : 0 < address_part own.n
+                → HasRecipeAt tables.view table (address_part own.n) =
+              λ positive. (own.n,
+                moved_word caller.is_linked is_cache {a = word_at table 0} (omega only)
+                  own.has_word,
+                inl (omega only (positive, address_part_is own.n), sym (address_part_is own.n))) in
+            elim own.form [
+              | is_built inner count among same ↦ record {
+                recipe = address_part own.n;
+                is_at = is_at among.0;
+                if_built = λ _. (among.0, among.1, inner, count, same);
+                if_named = λ high. absurd (omega only (high, among));
+              }
+              | is_generic id arguments at high has_recipe _ right_count same ↦ record {
+                recipe = address_part own.n;
+                is_at = is_at (omega only high);
+                if_built = λ low. absurd (omega only (low, high));
+                if_named = λ _. record {
+                  id = id;
+                  arguments = arguments;
+                  at = at;
+                  has_recipe = has_recipe;
+                  right_count = right_count;
+                  is_instance = same;
+                };
+              }
+            ]
+      ]
+    where
+      by_place :
+          tables.view.word table ≡ some 0
+          → (own : Table) → IsConstantAt caller.executable table own
+          → is_constant (value_in_table own) ≡ true
+          → is_scalar_type (value_in_table own) ≡ false
+          → Origin tables.view table (value_in_table own)
+      by_place has_head _
+            (IsConstantAt.is_plain_type id recipe position has_recipe no_arguments has_position
+              same)
+            _ _ =
+          let at : TypeAt caller.is_linked id recipe =
+            recipe_at caller.is_linked (type_item id) recipe has_recipe in
+          let plain =
+            some-injective 0 _ (sym no_arguments ∙ (type_header_at caller.is_linked at).1) in
+          let (other, has_other, _, piece) =
+            caller.is_linked.has_table id recipe has_recipe (at.counts ∙ sym plain) in
+          let alike = some-injective position other (sym has_position ∙ has_other) in
+          record {
+            recipe = recipe;
+            if_built =
+                λ low. absurd (omega only (low, recipe_fits caller.is_linked _ _ has_recipe));
+            is_at = (0, has_head,
+                inr (refl, _,
+                  moved_word caller.is_linked is_cache {a = word_at (past recipe other) 1}
+                    (omega only (same, alike)) (in_image caller is_cache _ _ piece.2),
+                  omega only (same, alike)));
+            if_named = λ _. record {
+              id = id;
+              arguments = no_args;
+              at = at;
+              has_recipe = has_recipe;
+              right_count = plain;
+              is_instance = refl;
+            };
+          }
+      by_place _ _ (IsConstantAt.is_scalar _ _ _ _) _ wrong = absurd (cc only wrong)
+      by_place _ _ _ wrong _ = absurd (cc only wrong)
+
+  pub recipe_of_type_spec : {tables : Tables} {words : Words} {room : ℕ} (table recipe : ℕ)
+      → 0 < room
+      → HasRecipeAt tables.view table recipe
+      → Yields caller (with_words tables words) room recipe_of_type [ table ] recipe
+  recipe_of_type_spec {tables} table _ deep (head, has_head, place) = yields caller deep λ _ done.
+      let unmoved : word_at table 0 ≡ table = omega only in
+      let has_word = ap tables.view.word unmoved ∙ has_head in
+      elim place [
+        | inl (positive, same) ↦ (refl, (_, in_cache has_word,
+            (λ empty. absurd (omega only (empty, positive)),
+            λ _. (_, in_cache has_word, done _ (address_part_is head ∙ same)))))
+        | inr (empty, _, has_back, sum) ↦ (refl, (_, in_cache has_word,
+            (λ _. (_, in_cache has_back, (omega only sum, done _ (omega only sum))),
+            λ other. absurd (other empty))))
+      ]
+
+placed_count : (order : List ℕ) (start : ℕ) (extents : List Extent)
+    → length (place_in_order order start extents) ≡ length extents
+placed_count [] start extents = in_turn start extents
+  where
+    in_turn : (from : ℕ) (rest : List Extent) → length (place_fields from rest) ≡ length rest
+    in_turn _ [] = refl
+    in_turn from (first ∷ rest) = λ j. suc (in_turn (round_up from first.align + first.size) rest j)
+placed_count (next ∷ others) start extents =
+    in_turn (λ number. offset_in extents number start (next ∷ others)) extents
+  where
+    in_turn : (offset : ℕ → ℕ) (rest : List Extent) → length (at_offsets offset rest) ≡ length rest
+    in_turn _ [] = refl
+    in_turn offset (_ ∷ rest) = λ j. suc (in_turn (λ number. offset (suc number)) rest j)
+
+all_paired : {A B C : Type 0} (f : A → B → C) (left : List A) (right : List B)
+    → length (pair_up f left right) ≡ min (length left) (length right)
+all_paired f (_ ∷ left) (_ ∷ right) = omega only (all_paired f left right)
+all_paired _ _ _ = omega
+
+abbrev with_offset : ℕ → Layout → Field
+with_offset offset layout = record { offset = offset; layout = layout }
+
+planned_counts : (repr : Repr) (plan : Plan) (first : ℕ) (layouts : List (List Layout))
+    → map length (
+        pair_up
+          (pair_up with_offset)
+          (map (offsets_by plan) (cases_from repr first (map (map extent_of) layouts)))
+          layouts)
+      ≡ map length layouts
+planned_counts _ _ _ [] = refl
+planned_counts repr plan first (own ∷ rest) =
+    let case = case_of repr first (map extent_of own) in
+    let same : length (pair_up with_offset (offsets_by plan case) own) ≡ length own =
+      omega only (all_paired with_offset (offsets_by plan case) own, length-map own extent_of,
+        length-map (place_in_order case.order (plan.start case) case.extents)
+          λ (field : Slot). field.offset,
+        placed_count case.order (plan.start case) case.extents) in
+    λ j. same j ∷ planned_counts repr plan (first + 1) rest j
+
+-- The plan that the rules choose for these cases, as `arrangement_of` does.
+abbrev rules_plan : Repr → List Case → Plan
+rules_plan repr cases = elim repr.form [
+  | rust ↦ elim repr.tag [
+    | some ty ↦ with_tag_in_front x86_64 cases (width ty / 8)
+    | none ↦ best_plan x86_64 cases
+  ]
+  | c_payloads ↦ elim repr.tag [
+    | some ty ↦ with_payloads_after x86_64 cases (width ty / 8)
+    | none ↦ with_payloads_after x86_64 cases 4
+  ]
+  | overlaid ↦ overlaid_plan x86_64 cases
+]
+
+capped_counts : (pack : Option ℕ) (layouts : List (List Layout))
+    → map length (map (map (capped_layout pack)) layouts) ≡ map length layouts
+capped_counts _ [] = refl
+capped_counts pack (own ∷ rest) =
+    λ j. length-map own (capped_layout pack) j ∷ capped_counts pack rest j
+
+-- Packing and the form keep the number of fields in each variant.
+shape_counts : (repr : Repr) (layouts : List (List Layout))
+    → map length (rules_shape x86_64 repr layouts).variants ≡ map length layouts
+shape_counts repr layouts =
+    let placed = map (map (capped_layout repr.pack)) layouts in
+    let plan =
+      rules_plan repr
+        (cases_from repr 0 (map (map (capped repr.pack)) (map (map extent_of) layouts))) in
+    ap
+      (λ extents.
+        map length (
+          pair_up (pair_up with_offset) (map (offsets_by plan) (cases_from repr 0 extents)) placed))
+      (capped_extents repr.pack layouts)
+    ∙ planned_counts repr plan 0 placed
+    ∙ capped_counts repr.pack layouts
+
+traversed_counts :
+    {A B : Type 0} (f : A → Option B) (lists : List (List A)) (results : List (List B))
+    → traverse (traverse f) lists ≡ some results
+    → map length results ≡ map length lists
+traversed_counts _ [] results found = ap (map length) (sym (some-injective [] results found))
+traversed_counts f (first ∷ rest) results found =
+    let (own, others, has_own, has_others, same) =
+      traverse_first (traverse f) first rest results found in
+    ap (map length) same ∙ λ j.
+    traverse_length f first own has_own j ∷ traversed_counts f rest others has_others j
+
+as_long : {A B : Type 0} (left : List (List A)) (right : List (List B))
+    → map length left ≡ map length right
+    → (v : ℕ) (own : List A) → get_elem? left v ≡ some own
+    → (other : List B) × (get_elem? right v ≡ some other) × (length other ≡ length own)
+as_long left right same v _ found =
+    from_map_at length right v
+      (ap (λ (list : List ℕ). get_elem? list v) (sym same) ∙ map_at length left v found)
+
+mod _ (declarations : Declarations) (id : TypeId) (arguments : GenericArgs) (it : TypeDefinition)
+    (is_declared : declarations.types id ≡ some it) where
+  abbrev ty : Concrete
+  ty = instance_of id arguments
+
+  pub record HasShape : Type 0 where
+    pub shape : Shape
+    pub types : List (List Concrete)
+    pub environment : Environment
+    pub has_shape : shape_of declarations (instance_of id arguments) ≡ some shape
+    pub has_types : variants_of declarations (instance_of id arguments) ≡ some types
+    pub has_environment :
+        instantiate declarations it.generics (from_args arguments) ≡ some environment
+    pub are_types :
+        traverse (traverse (concrete_type declarations.target environment)) it.variants ≡ some types
+    pub layouts : List (List Layout)
+    pub are_layouts :
+        traverse (traverse (layout_within declarations declarations.limits.max_type_depth)) types
+        ≡ some layouts
+    pub same_counts : map length shape.variants ≡ map length it.variants
+
+  pub has_own_shape :
+      declarations.target ≡ x86_64
+      → (layout : Layout) → layout_of declarations (instance_of id arguments) ≡ some layout
+      → HasShape
+  has_own_shape on_x86_64 layout has_layout = elim (inspect (shape_of declarations ty)) [
+    | inl lacks ↦ absurd (
+        none-ne-some layout (
+          sym (
+            layout_by_shape declarations id arguments it is_declared
+              declarations.limits.max_type_depth none lacks)
+          ∙ has_layout))
+    | inr (shape, has_shape) ↦
+        let within = layout_within declarations declarations.limits.max_type_depth in
+        let by_types : Repr → List (List Concrete) → Option Shape =
+          λ repr types. bind (traverse (traverse within) types) (arrange declarations repr types) in
+        let types_in : TypeDefinition → Environment → Option (List (List Concrete)) =
+          λ own environment.
+            traverse (traverse (concrete_type declarations.target environment)) own.variants in
+        let (types, has_types, by_layouts) =
+          bind_found (variants_of declarations ty) (by_types it.repr) (
+            ap
+              (λ (found : Option TypeDefinition).
+                bind found λ own. bind (variants_of declarations ty) (by_types own.repr))
+              (sym is_declared)
+            ∙ has_shape) in
+        let (layouts, are_layouts, arranged) =
+          bind_found (traverse (traverse within) types) (arrange declarations it.repr types)
+            by_layouts in
+        let (environment, has_environment, are_types) =
+          bind_found (instantiate declarations it.generics (from_args arguments)) (types_in it) (
+            ap
+              (λ (found : Option TypeDefinition). bind found λ own.
+                bind (instantiate declarations own.generics (from_args arguments)) (types_in own))
+              (sym is_declared)
+            ∙ has_types) in
+        let own = rules_shape declarations.target it.repr layouts in
+        record {
+          shape = shape;
+          types = types;
+          environment = environment;
+          has_shape = has_shape;
+          has_types = has_types;
+          has_environment = has_environment;
+          are_types = are_types;
+          layouts = layouts;
+          are_layouts = are_layouts;
+          same_counts =
+              ap (λ (one : Shape). map length one.variants)
+                (sym (
+                    if_kept
+                      (tags_differ own.tags && is_supported declarations.target it.repr types own)
+                      own shape arranged)
+                  ∙ λ j. rules_shape (on_x86_64 j) it.repr layouts)
+              ∙ shape_counts it.repr layouts
+              ∙ traversed_counts within types layouts are_layouts
+              ∙ traversed_counts (concrete_type declarations.target environment) it.variants types
+                  are_types;
+        }
+  ]
+    where
+      if_kept : (b : Bool) (own shape : Shape) → only_if b own ≡ some shape → own ≡ shape
+      if_kept true own shape same = some-injective own shape same
+      if_kept false _ shape same = absurd (none-ne-some shape same)
+
+  mod _ (known : HasShape) (variant index : ℕ) where
+    abbrev field_from : Option Field → Option (List (List Concrete)) → Option (ℕ × Concrete)
+    field_from found types = bind found λ field.
+        bind (bind types λ variants. get_elem? variants variant)
+          λ own. bind (get_elem? own index) λ one. some (field.offset, one)
+
+    by_shape :
+        field_in declarations ty variant index
+        ≡ field_from (field_of_shape known.shape variant index) (some known.types)
+    by_shape j =
+        bind (known.has_shape j)
+          λ shape. field_from (field_of_shape shape variant index) (known.has_types j)
+
+    pub undeclared :
+        ((fields : List Ty) → get_elem? it.variants variant ≡ some fields → length fields ≤ index)
+        → field_in declarations (instance_of id arguments) variant index ≡ none
+    undeclared beyond = elim (inspect (field_of_shape known.shape variant index)) [
+      | inl lacks ↦ by_shape ∙ λ j. field_from (lacks j) (some known.types)
+      | inr (field, found) ↦
+          let (own, has_own, has_field) =
+            bind_found (get_elem? known.shape.variants variant) (λ list. get_elem? list index)
+              found in
+          let (fields, has_fields, same) =
+            as_long known.shape.variants it.variants known.same_counts variant own has_own in
+          absurd (omega only (beyond fields has_fields, same, is_inside own index has_field))
+    ]
+
+    pub record IsField (declared : Ty) : Type 0 where
+      pub field : Field
+      pub own : Concrete
+      pub in_shape : field_of_shape known.shape variant index ≡ some field
+      pub has_type : type_if_any declarations id arguments it declared ≡ some own
+      pub has_layout : is_some (layout_of declarations own) ≡ true
+      pub is_found :
+          field_in declarations (instance_of id arguments) variant index ≡ some (field.offset, own)
+
+    pub is_field : (fields : List Ty) (declared : Ty)
+        → get_elem? it.variants variant ≡ some fields
+        → get_elem? fields index ≡ some declared
+        → IsField declared
+    is_field fields declared has_fields has_declared =
+        let typed = concrete_type declarations.target known.environment in
+        let (list, has_list, same) =
+          as_long it.variants known.shape.variants (sym known.same_counts) variant fields
+            has_fields in
+        let (field, has_field) =
+          element_at list index (omega only (same, is_inside fields index has_declared)) in
+        let (types, are_types, has_types) =
+          traverse_at (traverse typed) it.variants known.types known.are_types variant has_fields in
+        let (own, is_typed, has_own) =
+          traverse_at typed fields types are_types index has_declared in
+        let in_shape : field_of_shape known.shape variant index ≡ some field =
+          ap (λ (found : Option (List Field)). bind found λ one. get_elem? one index) has_list
+          ∙ has_field in
+        let within = layout_within declarations declarations.limits.max_type_depth in
+        let (layouts, are_layouts, _) =
+          traverse_at (traverse within) known.types known.layouts known.are_layouts variant
+            has_types in
+        let (layout, has_layout, _) = traverse_at within types layouts are_layouts index has_own in
+        record {
+          field = field;
+          own = own;
+          has_layout = ap is_some (is_found_deeper declarations _ own layout has_layout);
+          in_shape = in_shape;
+          has_type =
+              ap
+                (λ (found : Option Environment).
+                  bind found λ given. concrete_type declarations.target given declared)
+                known.has_environment
+              ∙ is_typed;
+          is_found =
+              by_shape
+              ∙ ap (λ found. field_from found (some known.types)) in_shape
+              ∙ rw (has_types, has_own);
+        }

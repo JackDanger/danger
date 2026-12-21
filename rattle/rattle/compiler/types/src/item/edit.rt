@@ -1,0 +1,318 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Changes that keep an item's types. Each leaves an item of another kind as it is.
+
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTraits, NamesATrait, ParametersName };
+ghost { from Rattle.types.specs.Fits use HasOutlives, IsVersion };
+ghost { from Rattle.types.specs.Formats.Items.ItemHeader use format as format_of_Header };
+ghost {
+  from Rattle.types.specs.Internal.Stored use read_named, renamed, widened, with_one_more, with_path
+};
+ghost { from Rattle.types.specs.Closure.Mentions use sort_of };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use super::Header;
+use super::fits::fits;
+use crate::{
+    Contents, Draft, DropUse, Implementation, Initializer, Item, ItemKind, Lifetime, Outlives,
+    Owner, ProofView, Variance,
+};
+use base::{ItemId, Name};
+use encoding::Encode;
+use std::sync::Arc;
+
+impl Item {
+    /// Finishes a draft of this item.
+    pub fn edited(&self, draft: Draft) -> Item
+        requires { IsVersion self.now draft.header }
+        ensures version { IsVersion self.now result }
+        ensures traits { (items : _) → HasItsTraits items self.now → HasItsTraits items result }
+    {
+        draft.finish()
+    }
+
+    /// An exact copy, but for its id. It goes through the encoding, as a clone's contract says less.
+    pub(crate) fn with_id(&self, id: ItemId) -> Option<Item>
+        ensures { result ≡ Some (renamed self.now id) }
+    {
+        if self.id().to_bits() == id.to_bits() {
+            return Some(self.clone());
+        }
+        let bytes = encoding::to_bytes(&self.shared.header);
+        let mut header: super::Header = encoding::from_bytes(bytes.as_slice()).ok()?;
+        header.path.set_id(id);
+        Some(Draft { header }.finish())
+    }
+
+    /// The same, but for these further type parameters.
+    pub(crate) fn widened(&self, extra: u8) -> Option<Item>
+        ensures { result ≡ Some (widened self.now extra) }
+    {
+        let bytes = encoding::to_bytes(&self.shared.header);
+        let header: super::Header = encoding::from_bytes(bytes.as_slice()).ok()?;
+        let mut draft = Draft { header };
+        for _ in 0..extra {
+            draft.push_unnamed();
+        }
+        Some(draft.finish())
+    }
+
+    /// A library's file keeps the paths together, so this has an empty one.
+    pub(crate) fn to_unnamed_bytes(&self) -> Vec<u8> {
+        let Draft { mut header, .. } = self.draft();
+        header.path.set_text(Name::new(""));
+        encoding::to_payload(&header)
+    }
+
+    pub(crate) fn from_unnamed_bytes(path: &[u8], rest: &[u8]) -> Option<Item>
+        ensures { result ≡ read_named format_of_Header path.now rest.now }
+    {
+        with_path(path, encoding::from_payload(rest).ok()?)
+    }
+
+    /// A copy with one more parameter.
+    pub fn with_witness(&self, bound: crate::Ty) -> Item
+        requires { Has self.now.table bound }
+        ensures same {
+            (result.path.id ≡ self.now.path.id) × (sort_of result.kind ≡ sort_of self.now.kind)
+        }
+        ensures traits {
+            (items : _)
+            → HasItsTraits items self.now
+            → NamesATrait items self.now.table (Some bound)
+            → HasItsTraits items result
+        }
+    {
+        let mut draft = self.draft();
+        draft.push_witness(bound);
+        draft.finish()
+    }
+
+    /// Whether neither has changed since one was cloned from the other.
+    #[inline]
+    pub(crate) fn is_clone_of(&self, other: &Item) -> bool
+        ensures { IsTrue result → self.now ≡ other.now }
+    {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    pub fn draft(&self) -> Draft
+        ensures { IsVersion self.now result.header }
+    {
+        Draft::clone(&self.shared)
+    }
+
+    pub fn set_members(&mut self, members: Vec<ItemId>) {
+        let own = Arc::make_mut(&mut self.shared);
+        own.set_members(members);
+    }
+
+    pub fn set_implementation(&mut self, implementation: Implementation) {
+        let own = Arc::make_mut(&mut self.shared);
+        own.set_implementation(implementation);
+    }
+
+    pub fn add_marker(&mut self, marker: ItemId, conditions: Vec<(u32, ItemId)>) {
+        let own = Arc::make_mut(&mut self.shared);
+        own.add_marker(marker, conditions);
+    }
+
+    pub fn set_footprint(&mut self, footprint: crate::Footprint) {
+        let own = Arc::make_mut(&mut self.shared);
+        own.set_footprint(footprint);
+    }
+
+    pub fn set_variances(&mut self, variances: Vec<Variance>) {
+        let own = Arc::make_mut(&mut self.shared);
+        own.set_variances(variances);
+    }
+}
+
+fn with_path(path: &[u8], mut header: Header) -> Option<Item>
+    ensures { result ≡ with_path path.now header }
+{
+    let Ok(text) = std::str::from_utf8(path) else {
+        return None;
+    };
+    if !fits(&header.table, &header.generics, &header.kind) {
+        return None;
+    }
+    header.path.set_text(Name::new(text));
+    Some(Draft { header }.finish())
+}
+
+impl Draft {
+    pub fn set_constant(&mut self, owner: Owner, initializer: Initializer)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        self.header.constant = Some((owner, initializer));
+    }
+
+    pub fn set_stage(&mut self, stage: u64)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        self.header.stage = stage;
+    }
+
+    pub fn set_defines(&mut self, linked: Option<ItemId>)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        self.header.defines = linked;
+    }
+
+    fn push_witness(&mut self, bound: crate::Ty)
+        requires { Has self.old.header.table bound }
+        ensures same {
+            (self.new.header.path ≡ self.old.header.path)
+            × (self.new.header.table ≡ self.old.header.table)
+            × (self.new.header.kind ≡ self.old.header.kind)
+        }
+        ensures names {
+            (items : _)
+            → ParametersName items self.old.header.table self.old.header.generics.parameters
+            → NamesATrait items self.old.header.table (Some bound)
+            → ParametersName items self.old.header.table self.new.header.generics.parameters
+        }
+    {
+        self.header
+            .generics
+            .parameters
+            .push(crate::Parameter::Witness(bound));
+    }
+
+    fn push_unnamed(&mut self)
+        ensures { self.new.header ≡ with_one_more self.old.header }
+    {
+        let parameter = crate::Parameter::Type(Name::new(""));
+        self.header.generics.parameters.push(parameter);
+    }
+
+    pub fn finish(self) -> Item
+        ensures { result ≡ self.header }
+    {
+        Item {
+            shared: Arc::new(self),
+        }
+    }
+
+    pub fn set_outlives(&mut self, outlives: Vec<Outlives>)
+        requires { HasOutlives self.old.header.table outlives }
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        self.header.generics.outlives = crate::List::from_vec(outlives);
+    }
+
+    pub fn set_members(&mut self, members: Vec<ItemId>)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Impl(it) = &mut self.header.kind {
+            it.set_members(members);
+        }
+    }
+
+    pub fn set_implementation(&mut self, implementation: Implementation)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Function(it) = &mut self.header.kind {
+            it.set_implementation(implementation);
+        }
+    }
+
+    pub fn add_default_only(&mut self, trait_id: ItemId)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.add_default_only(trait_id);
+        }
+    }
+
+    pub fn add_marker(&mut self, marker: ItemId, conditions: Vec<(u32, ItemId)>)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.add_marker(marker, conditions);
+        }
+    }
+
+    pub fn set_promised(&mut self, promised: Lifetime)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.set_promised(promised);
+        }
+    }
+
+    pub fn set_footprint(&mut self, footprint: crate::Footprint)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.set_footprint(footprint);
+        }
+    }
+
+    pub fn set_variances(&mut self, variances: Vec<Variance>)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.set_variances(variances);
+        }
+    }
+
+    pub fn set_drop(&mut self, is_written: bool, uses: Vec<DropUse>)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.set_drop(is_written, uses);
+        }
+    }
+
+    pub fn set_contents(&mut self, contents: Contents)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.set_contents(contents);
+        }
+    }
+
+    pub fn keep_invariants(&mut self)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.keep_invariants();
+        }
+    }
+
+    pub fn take_given(&mut self)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.take_given();
+        }
+    }
+
+    pub fn set_proof_view(&mut self, view: ProofView)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.set_proof_view(view);
+        }
+    }
+
+    pub fn set_ghost_parameters(&mut self, parameters: Vec<crate::GhostParameter>)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.set_ghost_parameters(parameters);
+        }
+    }
+
+    pub fn note_destructor(&mut self)
+        ensures { IsVersion self.old.header self.new.header }
+    {
+        if let ItemKind::Type(it) = &mut self.header.kind {
+            it.note_destructor();
+        }
+    }
+}

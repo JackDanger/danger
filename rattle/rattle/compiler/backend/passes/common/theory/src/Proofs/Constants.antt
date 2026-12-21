@@ -1,0 +1,499 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A read of a fixed value can give way to the value.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from RattleDenotation.Constants use Held, by_static, by_table, constant_in, constant_of
+from RattleDenotation.Context use
+    Action, Context, as_pointer, concrete, has_type, have_types, performs, usize_value, with_layout
+from RattleDenotation.Denotation use
+    Flow, and_then, can_start, finish_with, load_constant, normally, or_fault, returned_value,
+    returning, run_action, run_body
+from RattleDenotation.Expressions use Locals, evaluate, load_from, scalar_value, update
+from RattleDenotation.Operations use abort, on_memory
+from RattleIntegers.Integer use difference, pos
+from RattleLanguage.Bytes use number_bytes
+from RattleLanguage.Layout use Layout, layout_of
+use RattleLanguage.MemoryOp as Memory
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, find_static
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use
+    Body, Function, Impl, ImplConstant, Local, Static, StaticId, TermIndex, TraitId, Ty, assign,
+    bool, const_parameter, constant, copy, deref, forwarded, in_static, int, isize, load,
+    local_types, raw_pointer, return, skip, type_overflow, u64, usize, ◌⨾◌
+from RattleLanguage.Target use address_space, unsigned_word, word_bytes, x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, a_const, as_const, concrete_type, from_args, lookup,
+    same_type, to_args, witness_of
+from RattleLanguage.Value use Pointer, Value, fits, ptr, width
+from RattleMirOptimizer.Constants use
+    Fetches, IsConstant, IsListed, IsResolved, as_number, as_scalar, by_loading, is_plain
+from RattleMirOptimizer.Copying use Starts
+from RattleMirOptimizer.Proofs.Copying.Calls use after_prologue, after_prologue-starts
+from RattleMirOptimizer.Proofs.Locals.Numbers use int_constant, word_of
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost, at_most_none, at_most_refl
+from RattleMirOptimizer.Proofs.Locals.Simplify use update_same
+from RattleMirOptimizer.Proofs.Locals.Simulation use
+    Fits, finish_with-fits, refines_action, refines_at, refines_write
+from RattleMirOptimizer.Proofs.Refinement use
+    drop_expected, expect_answer, refines_after, refines_bind, refines_pure, refines_refl
+from RattleMirOptimizer.Proofs.Refinement.Expected use Expected, IsFixed, context_for
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Same, Setting
+from RattleTables.Table use IsIn
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind, trigger-bind
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.List use get_elem?
+from std.Bool use cond, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+position_in : {A : Type 0} (a : A) (list : List A)
+    → IsIn a list
+    → (position : ℕ) × (get_elem? list position ≡ some a)
+position_in _ [] never = absurd never
+position_in _ (_ ∷ _) (inl here) = (0, ap some (sym here))
+position_in a (_ ∷ rest) (inr later) = let (i, p) = position_in a rest later in (suc i, p)
+
+-- ## Where a witness keeps a constant
+
+from_args-to_args : (values : List Concrete) → from_args (to_args values) ≡ values
+from_args-to_args [] = refl
+from_args-to_args (first ∷ rest) = λ i. first ∷ from_args-to_args rest i
+
+constant_in-to_args :
+    (declarations : Declarations) (values : List Concrete) (parameter trait index : ℕ)
+    → constant_in declarations (to_args values) parameter trait index
+      ≡ bind (get_elem? values parameter) λ it. constant_of declarations it trait index
+constant_in-to_args _ [] _ _ _ = refl
+constant_in-to_args _ (_ ∷ _) zero _ _ = refl
+constant_in-to_args declarations (_ ∷ rest) (suc parameter) trait index =
+    constant_in-to_args declarations rest parameter trait index
+
+mod _ (declarations : Declarations) (id : ℕ) (values : List Concrete) (impl : Impl)
+    (trait index : ℕ) (declared : declarations.impls id ≡ some impl)
+    (same : impl.trait ≡ trait) where
+  abbrev found : Option Held
+  found = constant_of declarations (witness_of id (to_args values)) trait index
+
+  abbrev held_by : ImplConstant → Option Held
+  held_by (in_static own) = some (by_static own)
+  held_by (forwarded parameter other which) =
+      constant_in declarations (to_args values) parameter other which
+  held_by (const_parameter parameter) =
+      bind (bind (get_elem? (from_args (to_args values)) parameter) as_const) λ n. some (by_table n)
+
+  by_entry :
+      (entry : ImplConstant) → get_elem? impl.constants index ≡ some entry → found ≡ held_by entry
+  by_entry _ p =
+      (λ i.
+        bind (declared i)
+          λ it. bind (cond (eqb it.trait trait) (get_elem? it.constants index) none) held_by)
+      ∙ λ i. bind (cond ((eqb-eq-true_iff impl.trait trait).1 same i) (p i) none) held_by
+
+  pub is_in_static : (own : ℕ)
+      → get_elem? impl.constants index ≡ some (in_static own)
+      → found ≡ some (by_static own)
+  is_in_static _ p = by_entry _ p
+
+  pub is_number : (parameter n : ℕ)
+      → get_elem? impl.constants index ≡ some (const_parameter parameter)
+      → get_elem? values parameter ≡ some (a_const n)
+      → found ≡ some (by_table n)
+  is_number parameter _ p value =
+      by_entry _ p
+      ∙ ap (λ it. bind (bind it as_const) λ n. some (by_table n))
+          (ap (λ it. get_elem? it parameter) (from_args-to_args values) ∙ value)
+
+  pub is_forwarded : (parameter other which : ℕ)
+      → get_elem? impl.constants index ≡ some (forwarded parameter other which)
+      → found ≡ bind (get_elem? values parameter) λ it. constant_of declarations it other which
+  is_forwarded parameter other which p =
+      by_entry _ p ∙ constant_in-to_args declarations values parameter other which
+
+pub number_fits : (c : Context) (n : ℕ)
+    → c.declarations.target ≡ x86_64
+    → n < 2 ^ 64
+    → scalar_value c usize n ≡ some (usize_value c n)
+number_fits c n is_x86 small =
+    let ty = word_of c in
+    let is_word : ty ≡ u64 = ap unsigned_word is_x86 in
+    let is_small : fits ty (pos n) ≡ true =
+      rw is_word ((fits_iff u64 (pos n)).1 (omega, omega only small)) in
+    int_constant c usize ty refl n (rw is_word small)
+    ∙ ap (λ it. some (Value.int ty (cond it (pos n) (difference n (2 ^ width ty))))) is_small
+
+abbrev pub returning_only : Ty → (bits : ℕ) → Function
+returning_only ty bits = record {
+  generics = record { parameter_count = 0; terms = [] };
+  parameters = [];
+  result = ty;
+  variables = [];
+  body = return (constant ty bits) ⨾ skip;
+}
+
+pub starts_closed : (declarations : Declarations) (ty : Ty) (bits : ℕ)
+    → is_plain ty ≡ true
+    → Starts declarations (returning_only ty bits) [] []
+starts_closed declarations ty bits is = record { has_terms = refl; has_layouts = by_type ty is }
+  where
+    by_type : (own : Ty)
+        → is_plain own ≡ true
+        → can_start (context_for declarations []) (returning_only own bits) ≡ true
+    by_type bool _ = refl
+    by_type (int _) _ = refl
+    by_type usize _ = refl
+    by_type isize _ = refl
+    by_type (Ty.float _) _ = refl
+    by_type (Ty.maybe_nan _) _ = refl
+    by_type raw_pointer _ = refl
+    by_type _ never = absurd (false≢true never)
+
+mod _ (setting : Setting) (declarations : Declarations) (statics : List Static)
+    (expects : (o : MemoryOp) (answer : MemoryAnswer o)
+      → setting.Expects o answer
+      → Expected declarations statics o answer)
+    (terms : Environment) where
+  abbrev context : Context
+  context = context_for declarations terms
+
+  -- ## Statics
+
+  record Plain (ty : Ty) : Type 0 where
+    own : Concrete
+    layout : Layout
+    is_closed : (any : Environment) → concrete_type declarations.target any ty ≡ some own
+    is_laid_out : layout_of declarations own ≡ some layout
+    same_value : (bits : ℕ)
+        → scalar_value (context_for declarations []) ty bits ≡ scalar_value context ty bits
+
+  plain : (ty : Ty) → is_plain ty ≡ true → Plain ty
+  plain bool _ = record {
+    own = _;
+    layout = _;
+    is_closed = λ _. refl;
+    is_laid_out = refl;
+    same_value = λ _. refl;
+  }
+  plain (int _) _ = record {
+    own = _;
+    layout = _;
+    is_closed = λ _. refl;
+    is_laid_out = refl;
+    same_value = λ _. refl;
+  }
+  plain usize _ = record {
+    own = _;
+    layout = _;
+    is_closed = λ _. refl;
+    is_laid_out = refl;
+    same_value = λ _. refl;
+  }
+  plain isize _ = record {
+    own = _;
+    layout = _;
+    is_closed = λ _. refl;
+    is_laid_out = refl;
+    same_value = λ _. refl;
+  }
+  plain (Ty.float _) _ = record {
+    own = _;
+    layout = _;
+    is_closed = λ _. refl;
+    is_laid_out = refl;
+    same_value = λ _. refl;
+  }
+  plain (Ty.maybe_nan _) _ = record {
+    own = _;
+    layout = _;
+    is_closed = λ _. refl;
+    is_laid_out = refl;
+    same_value = λ _. refl;
+  }
+  plain raw_pointer _ = record {
+    own = _;
+    layout = _;
+    is_closed = λ _. refl;
+    is_laid_out = refl;
+    same_value = λ _. refl;
+  }
+  plain _ never = absurd (false≢true never)
+
+  loads_constant : (pointer : Pointer) (id : StaticId) (ty : Ty) (bits : ℕ)
+      → Expected declarations statics (find_static id) pointer
+      → IsConstant statics id ty bits
+      → Refines setting Same
+          (or_fault (scalar_value context ty bits))
+          (run_action (load_from context ty pointer))
+  loads_constant pointer _ ty bits points it =
+      let form = plain ty it.holds.plain in
+      let (position, is_listed) = position_in it.item statics it.is_listed in
+      let layout = form.layout in
+      let o = Memory.load pointer layout.size layout.align in
+      let laid_out = λ (any : Environment).
+        ap (λ own. bind own (layout_of declarations)) (form.is_closed any) ∙ form.is_laid_out in
+      let evaluated : load_from context ty pointer ≡ performs (on_memory o) layout.decode = λ i.
+        bind (laid_out terms i) λ (found : Layout).
+          performs (on_memory (Memory.load pointer found.size found.align)) found.decode in
+      let fixed : IsFixed declarations it.item layout = record {
+        read_only = it.holds.read_only;
+        terms = [];
+        has_terms = rw it.holds.no_terms;
+        has_layout =
+            ap (λ own. bind (concrete (context_for declarations []) own) (layout_of declarations))
+              it.holds.has_type
+            ∙ laid_out [];
+        ty = ty;
+        bits = bits;
+        is_scalar = it.holds.initial;
+      } in
+      refines_at refl (ap run_action evaluated) (
+        drop_expected (on_memory o) refl λ bytes expected.
+          refines_at refl
+            (ap or_fault (
+              (expects o bytes expected position it.item layout
+                  (points position it.item is_listed it.has_id).0 is_listed).0
+                fixed refl
+              ∙ form.same_value bits))
+            (refines_refl _))
+
+  fits_a_local : (pointer : Pointer) (id : StaticId)
+      → Expected declarations statics (find_static id) pointer
+      → IsListed statics id
+      → has_type context (ptr pointer) raw_pointer ≡ true
+  fits_a_local pointer _ points (item, is_in, has_id) =
+      let (position, is_listed) = position_in item statics is_in in
+      let space = address_space declarations.target in
+      let fits : leb 0 pointer.address && ltb pointer.address space ≡ true =
+        grind_qf only (points position item is_listed has_id).1 in
+      ap
+        (λ test. is_some (
+          only_if test (
+            number_bytes declarations.target.endianness (word_bytes declarations.target)
+              pointer.address pointer.provenance)))
+        fits
+
+  abbrev loading : Pointer → Layout → Option Action
+  loading at layout = performs (on_memory (Memory.load at layout.size layout.align)) layout.decode
+
+  -- A load through a place only differs where the type has no layout.
+  loads_alike : (l : Locals) (x : Local) (pointer : Pointer) (ty : Ty)
+      → l x ≡ some (ptr pointer)
+      → AtMost (load_from context ty pointer) (evaluate context l (load (deref (copy x) ty)))
+  loads_alike l x pointer ty is_pointer =
+      subst
+        (λ (found : Option Value). AtMost (load_from context ty pointer) (
+          bind (bind found as_pointer)
+            λ at. bind (concrete context ty) λ own. with_layout context own (loading at)))
+        (sym is_pointer) (by_type (concrete context ty))
+    where
+      by_layout : (found : Option Layout)
+          → AtMost (bind found (loading pointer)) (elim found as (λ _. Option Action) [
+            | some layout ↦ loading pointer layout
+            | none ↦ performs (abort type_overflow) absurd
+          ])
+      by_layout none = at_most_none
+      by_layout (some _) = at_most_refl
+
+      by_type : (found : Option Concrete)
+          → AtMost
+              (bind (bind found (layout_of declarations)) (loading pointer))
+              (bind found λ own. with_layout context own (loading pointer))
+      by_type none = at_most_none
+      by_type (some own) = by_layout (layout_of declarations own)
+
+  -- ## A function that returns a trait's constant
+
+  mod _ (types : List Ty) (x : Local) where
+    abbrev then_return : Flow → Code Flow
+    then_return = and_then (run_body context types (return (copy x) ⨾ skip))
+
+    abbrev ending : Locals → Value → Code Flow
+    ending l value = finish_with context types l x value >>= then_return
+
+    returns_written : (l : Locals) (value : Value)
+        → (pure (normally (update l x value)) >>= then_return) ≡ pure (returning value)
+    returns_written l value =
+        pure-bind _ then_return
+        ∙ (λ i.
+            or_fault (bind (update_same l x value i) λ it. some (returning it))
+            >>= and_then (run_body context types skip))
+        ∙ pure-bind _ _
+
+    drop_ending : (l : Locals) (value : Value) {t : Code Flow}
+        → (Fits context types x value → t ≡ pure (returning value))
+        → Refines setting Same t (ending l value)
+    drop_ending l value same =
+        refines_write context types l x value
+          (λ it. or_fault (bind it λ changed. some (normally changed)) >>= then_return)
+          (fault-bind then_return)
+          λ fit. refines_at (same fit) (returns_written l value) (refines_refl _)
+
+    returns_found : (found : Option Value)
+        → (or_fault (bind found λ it. some (returning it))
+            >>= and_then (run_body context types skip))
+          ≡ (or_fault found >>= λ it. pure (returning it))
+    returns_found none = fault-bind _ ∙ sym (fault-bind _)
+    returns_found (some _) = pure-bind _ _ ∙ sym (pure-bind _ _)
+
+    returns_constant : (l : Locals) (ty : Ty) (bits : ℕ) {s : Code Value}
+        → Refines setting Same (or_fault (scalar_value context ty bits)) s
+        → Refines setting Same
+            (run_body context types (return (constant ty bits) ⨾ skip) l)
+            (s >>= ending l)
+    returns_constant l ty bits first =
+        refines_at (returns_found (scalar_value context ty bits)) refl (
+          refines_bind first
+            λ _ value same. drop_ending l value λ _. ap (λ it. pure (returning it)) same)
+
+    fetching_refines : {own : Ty} {held : Held} {body : Body}
+        → Fetches statics context types x own held body
+        → (l : Locals)
+        → Refines setting Same
+            (run_body context types body l)
+            (load_constant context own held >>= ending l)
+    fetching_refines (as_number n fits) l =
+        returns_constant l usize n (refines_at (ap or_fault fits) refl (refines_refl _))
+    fetching_refines {own} (as_scalar id ty bits it same) l = returns_constant l ty bits (
+        refines_at refl (trigger-bind _ _) (
+          drop_expected (on_memory (find_static id)) refl λ pointer expected.
+            refines_at refl
+              (λ i. run_action (
+                bind (bind (same i) (layout_of declarations)) λ (found : Layout).
+                  performs (on_memory (Memory.load pointer found.size found.align)) found.decode))
+              (loads_constant pointer id ty bits (expects (find_static id) pointer expected) it)))
+    fetching_refines {own} (by_loading id holder listed is_pointer) l =
+        let rest = assign x (load (deref (copy holder) own)) ⨾ return (copy x) ⨾ skip in
+        refines_at (bind_assoc _ _ _) (bind_assoc _ _ _) (
+          refines_bind
+            {Q = λ (value : Value) (pointer : Pointer).
+              (value ≡ ptr pointer) × Expected declarations statics (find_static id) pointer}
+            (expect_answer (inl (on_memory (find_static id))) λ pointer expected.
+              refines_pure _ pointer (refl, expects (find_static id) pointer expected))
+            λ _ pointer (same, points).
+              let m = update l holder (ptr pointer) in
+              let fit : Fits context types holder (ptr pointer) = record {
+                ty = raw_pointer;
+                found = is_pointer;
+                typed = fits_a_local pointer id points listed;
+              } in
+              refines_at
+                ((λ i.
+                    finish_with context types l holder (same i)
+                    >>= and_then (run_body context types rest))
+                  ∙ (λ i.
+                      finish_with-fits context types l holder (ptr pointer) fit i
+                      >>= and_then (run_body context types rest))
+                  ∙ pure-bind _ _
+                  ∙ bind_assoc _ _ _)
+                refl
+                (refines_action
+                  (loads_alike m holder pointer own (update_same l holder (ptr pointer)))
+                  λ value. drop_ending l value λ fits.
+                    (λ i. finish_with-fits context types m x value fits i >>= then_return)
+                    ∙ returns_written m value))
+
+    reads_held :
+        (witness : TermIndex) (trait : TraitId) (index : ℕ) (own : Ty) (held : Held) (l : Locals)
+        → get_elem? types x ≡ some own
+        → (found : Option Concrete)
+        → bind found (λ it. constant_of declarations it trait index) ≡ some held
+        → ((or_fault found >>= λ it. or_fault (constant_of declarations it trait index) >>= λ place.
+              or_fault (get_elem? types x) >>= λ ty.
+              load_constant context ty place >>= finish_with context types l x)
+            >>= then_return)
+          ≡ (load_constant context own held >>= ending l)
+    reads_held _ _ _ _ _ _ _ none never = absurd (cc only never)
+    reads_held _ trait index own held l has_type (some it) is_held =
+        let finish = finish_with context types l x in
+        let typed = λ (place : Held).
+          or_fault (get_elem? types x) >>= λ ty. load_constant context ty place >>= finish in
+        ap (λ (first : Code Flow). first >>= then_return)
+          (pure-bind it _
+            ∙ (λ i. or_fault (is_held i) >>= typed)
+            ∙ pure-bind held typed
+            ∙ (λ i. or_fault (has_type i) >>= λ ty. load_constant context ty held >>= finish)
+            ∙ pure-bind own _)
+        ∙ bind_assoc _ _ _
+
+  resolved_body : {f : Function} {body : Body}
+      → IsResolved statics context f body
+      → (l : Locals)
+      → Refines setting Same
+          (run_body context (local_types f) body l)
+          (run_body context (local_types f) f.body l)
+  resolved_body {f} it l =
+      refines_at refl
+        ((λ i. run_body context (local_types f) (it.only_reads i) l)
+          ∙ reads_held (local_types f) it.x it.witness it.trait it.index it.own it.held l
+              it.has_type (lookup terms it.witness) it.is_held)
+        (fetching_refines (local_types f) it.x it.fetches l)
+
+  pub resolving_refines : {f : Function} {body : Body} {arguments : List Concrete}
+      → Starts declarations f arguments terms
+      → IsResolved statics context f body
+      → (values : List Value) (result : Concrete)
+      → Refines setting Same
+          (after_prologue declarations (record f { body = body }) arguments values result)
+          (after_prologue declarations f arguments values result)
+  resolving_refines {f} {body} {arguments} starts it values result =
+      let too : Starts declarations (record f { body = body }) arguments terms = record {
+        has_terms = starts.has_terms;
+        has_layouts = starts.has_layouts;
+      } in
+      refines_at (after_prologue-starts too values result)
+        (after_prologue-starts starts values result)
+        (refines_after _ λ _. refines_after _ λ l. refines_bind (resolved_body it l) λ _ flow same.
+          refines_at (ap (λ own. or_fault (returned_value context f.result own)) same) refl
+            (refines_refl _))
+
+  -- The value, with nothing generic around it.
+  pub closed_refines : {f : Function} {arguments : List Concrete} (ty : Ty) (bits : ℕ)
+      → is_plain ty ≡ true
+      → Starts declarations f arguments terms
+      → f.parameters ≡ []
+      → concrete context f.result ≡ concrete context ty
+      → IsResolved statics context f (return (constant ty bits) ⨾ skip)
+      → (values : List Value) (result : Concrete)
+      → Refines setting Same
+          (after_prologue declarations (returning_only ty bits) [] values result)
+          (after_prologue declarations f arguments values result)
+  closed_refines {f} {arguments} ty bits is_plain starts no_parameters same it values result =
+      let form = plain ty is_plain in
+      let resolved = record f { body = return (constant ty bits) ⨾ skip } in
+      let too : Starts declarations resolved arguments terms = record {
+        has_terms = starts.has_terms;
+        has_layouts = starts.has_layouts;
+      } in
+      let own : concrete (context_for declarations []) ty ≡ concrete context f.result =
+        form.is_closed [] ∙ sym (form.is_closed terms) ∙ sym same in
+      refines_at
+        (after_prologue-starts (starts_closed declarations ty bits is_plain) values result
+          ∙ (λ i. or_fault (bind (own i) λ found. only_if (same_type found result) tt) >>= λ _.
+              or_fault (only_if (no_values values i) (get_elem? values)) >>= λ (l : Locals).
+              (or_fault (bind (form.same_value bits i) λ value. some (returning value))
+                >>= and_then λ later. pure (normally later))
+              >>= λ flow. or_fault (same_ending own flow i))
+          ∙ sym (after_prologue-starts too values result))
+        refl (resolving_refines starts it values result)
+    where
+      no_values : (given : List Value)
+          → have_types (context_for declarations []) given []
+            ≡ have_types context given f.parameters
+      no_values [] = rw no_parameters
+      no_values (_ ∷ _) = rw no_parameters
+
+      same_ending :
+          concrete (context_for declarations []) ty ≡ concrete context f.result
+          → (flow : Flow)
+          → returned_value (context_for declarations []) ty flow
+            ≡ returned_value context f.result flow
+      same_ending own (returning value) i =
+          only_if
+            (is_some (bind (bind (own i) (layout_of declarations)) λ layout. layout.encode 0 value))
+            value
+      same_ending _ _ _ = none

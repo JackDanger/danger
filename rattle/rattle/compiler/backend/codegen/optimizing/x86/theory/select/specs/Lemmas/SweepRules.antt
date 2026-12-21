@@ -1,0 +1,702 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What flags.rt knows, line by line: after which lines the flags say something of the registers,
+-- and which comparisons then change nothing that is read.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.mid.types use BinOp
+from Rattle.selected.specs.Lemmas.Compare use order
+from Rattle.wide_low.specs.Graph use either, jcc, jmp, ret, table, trap
+from Rattle.wide_low.specs.Lemmas.Spreads use stores-flags, stores-only
+from Rattle.wide_low.specs.Meaning use core, from_core
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Run use Mem
+from Rattle.wide_x64_low.specs.Low use LowEnd, LowInst, Regs
+from Rattle.x64.specs.Bitwise use shift_flags, shift_val
+from Rattle.x64.specs.Flags use Flags, holds
+from Rattle.x64.specs.Meaning use alu, exec_op, meaning as row, unary
+from Rattle.x64.specs.Places use Dst, Src, imm_val, imm_width, put as put_of, rm, to_rm
+from Rattle.x64.specs.State use Core, address
+from Rattle.x64.specs.Values use alu_flags, alu_val, keeping_carry, logic_flags
+from Rattle.x64.types use AluOp, BitOp, Cond, Imm, Op-Type as Op, Rm, ShiftOp, UnaryOp
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Alu use Pairs, adds, exec_Alu, subs
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Ints use exec_Shift, exec_alu_imm
+from Rattle.x64_select_theory.specs.Lemmas.Rules.OneBit use bit_carry
+from Rattle.x64_select_theory.specs.Lemmas.Sweep.Agreeing use Agree-refl
+from Rattle.x64_select_theory.specs.Swept use
+    Agree, Answered, Below, Covers, Follows, Goes, Hands, Known, Leaves, Reads, Replaces, Says,
+    Tests, Walk, added, compared, constant, copied, done, held, in_reg, nothing, raised, same,
+    subtracted, tested, unknown
+use Rattle.x64_theory.specs.Lemmas.Alu as Laws
+from Rattle.x64_theory.specs.Lemmas.Alu use
+    add_is, alu_flags_cut, alu_flags_is, alu_result, alu_val-lt, and_flags, logic_flags_is,
+    or_flags, sub_is, xor_flags, xor_same
+from Rattle.x64_theory.specs.Lemmas.Shifts use shift_lt, shift_sf, shift_zf
+from RattleLanguage.Bits use bit_at
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Instructions use
+    gives, lane_addresses, perform, read, reading1, to_counted, to_gpr, to_mask, to_mem, to_spread,
+    to_vec, to_whole, write
+from RattleLemmas.Memory use allowed, can_write, store_bytes
+from RattleLemmas.Processor use set_flags, set_gpr, set_mem
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use
+    Passes-leb, Passes-ltb, false_unless_Passes, le_of_Passes-leb, lt_of_Passes-ltb, true_of_Passes
+from RattleLemmas.Tests use Passes, differ
+from RattleLemmas.Widths use Width as W, Width as the-Width, bits, of_bool, w16, w32, w8
+from RattleLemmas.Words use low_part, sign_bit, wrapping_add, wrapping_sub
+from native.Bits use two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.Nat use add-mod_right, mod-eq_of_lt, mod-lt
+from std.Bool use Bool, false, not, true, true≢false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what nothing is known of
+pub Follows-nothing : (k : Known) (i : LowInst) → Follows k i unknown
+Follows-nothing k Inst.Nop = λ t s. tt
+Follows-nothing k (Inst.Op op) = λ t m c s e. tt
+Follows-nothing k (Inst.Move d s) = λ t u. tt
+Follows-nothing k (Inst.Call g) = refl
+Follows-nothing k (Inst.Havoc d) = λ t v u. tt
+Follows-nothing k (Inst.Address d at) = λ t v u. tt
+
+-- the registers that a fact is about
+abbrev pub Names : Known → ℕ → Type 0
+Names unknown r = ⊥
+Names (compared w a (in_reg b)) r = (r ≡ a) ⊎ (r ≡ b)
+Names (compared w a (constant n)) r = r ≡ a
+Names (tested w x wholly written) r = r ≡ x
+Names (copied a b) r = (r ≡ a) ⊎ (r ≡ b)
+Names (subtracted w x a b) r = (r ≡ x) ⊎ ((r ≡ a) ⊎ (r ≡ b))
+Names (added w x a b) r = (r ≡ x) ⊎ ((r ≡ a) ⊎ (r ≡ b))
+Names (held x) r = r ≡ x
+Names (raised x z) r = (r ≡ x) ⊎ (r ≡ z)
+
+Tests-stay : (w : Width) (x : ℕ) (wholly written : Bool) (t t' : Regs)
+    → t'.flags ≡ t.flags
+    → t'.gpr x ≡ t.gpr x
+    → Tests w x wholly written t
+    → Tests w x wholly written t'
+Tests-stay w x wholly written t t' f e s =
+    (rw (f, e) s.0, rw (f, e) s.1, λ h. rw (f, e) (s.2 h), λ h q. rw e (s.3 h q))
+
+-- flags that stay and registers that stay keep what they say
+pub Says-stays : (k : Known) (t t' : Regs)
+    → t'.flags ≡ t.flags
+    → ((r : ℕ) → Names k r → t'.gpr r ≡ t.gpr r)
+    → Says k t
+    → Says k t'
+Says-stays unknown t t' f g s = tt
+Says-stays (compared w a (in_reg b)) t t' f g s = rw (f, g a (inl refl), g b (inr refl)) s
+Says-stays (compared w a (constant n)) t t' f g s = rw (f, g a refl) s
+Says-stays (tested w x wholly written) t t' f g s =
+    Tests-stay w x wholly written t t' f (g x refl) s
+Says-stays (copied a b) t t' f g s = rw (g a (inl refl), g b (inr refl)) s
+Says-stays (subtracted w x a b) t t' f g s = (Tests-stay w x false true t t' f (g x (inl refl)) s.0,
+    rw (f, g a (inr (inl refl)), g b (inr (inr refl))) s.1)
+Says-stays (added w x a b) t t' f g s = (Tests-stay w x false true t t' f (g x (inl refl)) s.0,
+    rw (f, g x (inl refl), g a (inr (inl refl)), g b (inr (inr refl))) s.1)
+Says-stays (held x) t t' f g s = rw (f, g x refl) s
+Says-stays (raised x z) t t' f g s = (rw (f, g x (inl refl)) s.0, rw (g z (inr refl)) s.1)
+
+-- flags agree that are the same
+pub Agree-same : (n : Reads) (f g : Flags) → f ≡ g → Agree n f g
+Agree-same n f g e = rw e (Agree-refl n g)
+
+-- ---- a comparison of two registers
+pub Follows-Cmp : (k : Known) (w : Width) (a b : Reg)
+    → Follows k (Inst.Op (Op.Alu AluOp.Cmp w a (Rm.Reg b))) (compared w a.n (in_reg b.n))
+unfolding row perform
+Follows-Cmp k w a b t m c s e = rw (← some-injective _ _ e) refl
+
+pub Answered-Cmp : (w : Width) (a b : Reg) (n : Reads)
+    → Answered (compared w a.n (in_reg b.n)) (Op.Alu AluOp.Cmp w a (Rm.Reg b)) n
+unfolding row perform
+Answered-Cmp w a b n t m c fit s e =
+    rw (← some-injective _ _ e) (refl, (refl, refl, refl), refl, Agree-same n _ _ (sym s))
+
+-- ---- a comparison with a constant
+pub Follows-Cmp_imm : (k : Known) (w : Width) (i : Imm) (a : Reg)
+    → width w ≡ imm_width i
+    → Follows k (Inst.Op (Op.AluImm AluOp.Cmp (Rm.Reg a) i)) (compared w a.n (constant (imm_val i)))
+unfolding row perform
+Follows-Cmp_imm k w i a q t m c s e = rw (← some-injective _ _ e, q) refl
+
+pub Answered-Cmp_imm : (w : Width) (i : Imm) (a : Reg) (n : Reads)
+    → width w ≡ imm_width i
+    → Answered (compared w a.n (constant (imm_val i))) (Op.AluImm AluOp.Cmp (Rm.Reg a) i) n
+unfolding row perform
+Answered-Cmp_imm w i a n q t m c fit s e =
+    rw (← some-injective _ _ e)
+      (refl, (refl, refl, refl), refl, Agree-same n _ _ (rw (← q) (sym s)))
+
+-- ---- a register tested with itself
+abbrev Tested : Width → ℕ → ℕ → Flags
+Tested w a b = alu_flags AluOp.And 0 (width w) a b
+
+test_flags : (w : Width) (x : ℕ) → Tested w x x ≡ logic_flags (width w) x
+test_flags w = Laws.test_flags (width w)
+
+pub Follows-test : (k : Known) (w : Width) (r : Reg)
+    → Follows k (Inst.Op (Op.Test w (Rm.Reg r) r)) (tested w r.n true false)
+unfolding row perform
+Follows-test k w r t m c s e =
+    rw (← some-injective _ _ e, test_flags w (low_part (width w) (t.gpr r.n)))
+      (refl, refl, λ h. refl, λ h. absurd h)
+
+-- all that is read of what a register tested with itself would set is what the flags say
+tested-Agree : (n : Reads) (w : Width) (r : ℕ) (wholly written : Bool) (t : Regs)
+    → Says (tested w r wholly written) t
+    → (Passes n.carry ⊎ Passes n.rest → Passes wholly)
+    → Agree n (logic_flags (width w) (low_part (width w) (t.gpr r))) t.flags
+tested-Agree n w r wholly written t s h = (λ x. rw (s.2 (h (inl x))), λ x. sym s.0, λ x. sym s.1,
+    λ x. rw (s.2 (h (inr x))), λ x. rw (s.2 (h (inr x))))
+
+pub Answered-test : (w : Width) (r : Reg) (wholly written : Bool) (n : Reads)
+    → (Passes n.carry ⊎ Passes n.rest → Passes wholly)
+    → Answered (tested w r.n wholly written) (Op.Test w (Rm.Reg r) r) n
+unfolding row perform
+Answered-test w r wholly written n h t m c fit s e =
+    rw (← some-injective _ _ e, test_flags w (low_part (width w) (t.gpr r.n)))
+      (refl, (refl, refl, refl), refl, tested-Agree n w r.n wholly written t s h)
+
+-- at 64 bits, of a register that a 32-bit line wrote: ZF alone
+abbrev pub ZeroAlone : Reads → Type 0
+ZeroAlone n = (n.carry ≡ false) × (n.sign ≡ false) × (n.rest ≡ false)
+
+wide_Agree : (n : Reads) (r : ℕ) (wholly : Bool) (t : Regs)
+    → Says (tested Width.W32 r wholly true) t
+    → ZeroAlone n
+    → Agree n (logic_flags (width Width.W64) (t.gpr r)) t.flags
+wide_Agree n r wholly t s h =
+    let small : t.gpr r % 2 ^ 32 ≡ t.gpr r = mod-eq_of_lt (s.3 tt refl) in
+    (λ x. absurd (rw h.0 at x),
+      λ x. rw (s.0, small, logic_flags_is w32 _ (s.3 tt refl),
+        logic_flags_is (width Width.W64) (t.gpr r) omega),
+      λ x. absurd (rw h.1 at x), λ x. absurd (rw h.2 at x), λ x. absurd (rw h.2 at x))
+
+pub Answered-test_wide : (r : Reg) (wholly : Bool) (n : Reads)
+    → ZeroAlone n
+    → Answered (tested Width.W32 r.n wholly true) (Op.Test Width.W64 (Rm.Reg r) r) n
+unfolding row perform
+Answered-test_wide r wholly n h t m c fit s e =
+    rw (← some-injective _ _ e, test_flags Width.W64 (t.gpr r.n))
+      (refl, (refl, refl, refl), refl, wide_Agree n r.n wholly t s h)
+
+-- ---- a result in a register, which ZF and SF speak of
+-- what a line of that width can give, at once below the register's size
+abbrev Small : Width → ℕ → Type 0
+Small Width.W8 r = r < 2 ^ 8
+Small Width.W16 r = r < 2 ^ 16
+Small Width.W32 r = r < 2 ^ 32
+Small Width.W64 r = Unit {0}
+
+put_low : (w : Width) (a r : ℕ) → Small w r → low_part (width w) (put_of (width w) a r) ≡ r
+put_low Width.W8 a r h = omega
+put_low Width.W16 a r h = omega
+put_low Width.W32 a r h = mod-eq_of_lt h
+put_low Width.W64 a r h = refl
+
+abbrev is32 : Width → Type 0
+is32 Width.W8 = ⊥
+is32 Width.W16 = ⊥
+is32 Width.W32 = Unit {0}
+is32 Width.W64 = ⊥
+
+put_32 : (w : Width) (a r : ℕ) → Small w r → w ≡ Width.W32 → put_of (width w) a r < 2 ^ 32
+put_32 Width.W8 a r h = λ e. absurd (subst is32 (sym e) tt)
+put_32 Width.W16 a r h = λ e. absurd (subst is32 (sym e) tt)
+put_32 Width.W32 a r h = λ e. h
+put_32 Width.W64 a r h = λ e. absurd (subst is32 (sym e) tt)
+
+-- what ZF and SF say of a word r, and all of it where r came from a line that clears CF and OF
+abbrev Sets : Width → Flags → ℕ → Bool → Type 0
+Sets w f r wholly =
+    (f.zf ≡ (logic_flags (width w) r).zf)
+    × (f.sf ≡ (logic_flags (width w) r).sf)
+    × (Passes wholly → f ≡ logic_flags (width w) r)
+
+-- a line that leaves the flags f and puts r in the register d
+pub result_Says : (w : Width) (t : Regs) (d a r : ℕ) (f : Flags) (wholly : Bool) (c : Core)
+    → Sets w f r wholly
+    → Small w r
+    → c.flags ≡ f
+    → c.gpr d ≡ put_of (width w) a r
+    → Says (tested w d wholly true) (from_core t c)
+result_Says w t d a r f wholly c s h ef eg =
+    let low_is : low_part (width w) (c.gpr d) ≡ r = rw eg (put_low w a r h) in
+    (rw (ef, low_is) s.0, rw (ef, low_is) s.1, λ x. rw (ef, low_is) (s.2 x),
+      λ x e. rw eg (put_32 w a r h e))
+
+-- ---- the operations of flags.rt that leave a result
+abbrev pub wholly_of : AluOp → Bool
+wholly_of AluOp.Add = false
+wholly_of AluOp.Or = true
+wholly_of AluOp.And = true
+wholly_of AluOp.Sub = false
+wholly_of AluOp.Xor = true
+wholly_of AluOp.Cmp = false
+wholly_of AluOp.Adc = false
+wholly_of AluOp.Sbb = false
+
+alu_wholly : (op : AluOp) (w : W) (a b : ℕ)
+    → Passes (wholly_of op)
+    → alu_flags op 0 w a b ≡ logic_flags w (alu_val op 0 w a b)
+alu_wholly AluOp.Or w a b h = or_flags 0 w a b
+alu_wholly AluOp.And w a b h = and_flags 0 w a b
+alu_wholly AluOp.Xor w a b h = xor_flags 0 w a b
+alu_wholly _ w a b h = absurd h
+
+alu_Sets : (op : AluOp) (w : Width) (a b : ℕ)
+    → Sets w (alu_flags op 0 (width w) a b) (alu_val op 0 (width w) a b) (wholly_of op)
+alu_Sets op w a b =
+    let e = alu_result op false (width w) a b in
+    let l = sym (logic_flags_is (width w) _ (alu_val-lt op 0 (width w) a b)) in
+    (ap (λ (f : Flags). f.zf) e ∙ ap (λ (f : Flags). f.zf) l,
+      ap (λ (f : Flags). f.sf) e ∙ ap (λ (f : Flags). f.sf) l, alu_wholly op (width w) a b)
+
+alu_Small : (op : AluOp) (w : Width) (a b : ℕ)
+    → Small w (alu_val op 0 (width w) (low_part (width w) a) (low_part (width w) b))
+alu_Small op Width.W8 a b = alu_val-lt op 0 w8 _ _
+alu_Small op Width.W16 a b = alu_val-lt op 0 w16 _ _
+alu_Small op Width.W32 a b = alu_val-lt op 0 w32 _ _
+alu_Small op Width.W64 a b = tt
+
+-- the core after a line that sets d and the flags
+abbrev wrote : Core → ℕ → ℕ → Flags → Core
+wrote c d v f = set_gpr (set_flags c f) d v
+
+wrote-Says : (w : Width) (t : Regs) (m : Mem) (d a r : ℕ) (f : Flags) (wholly : Bool) (c : Core)
+    → Sets w f r wholly
+    → Small w r
+    → some (wrote (core t m) d (put_of (width w) a r) f) ≡ some c
+    → Says (tested w d wholly true) (from_core t c)
+wrote-Says w t m d a r f wholly c s h e =
+    let same : wrote (core t m) d (put_of (width w) a r) f ≡ c = some-injective _ _ e in
+    result_Says w t d a r f wholly c s h (rw (← same) refl) (rw (← same) (update_same t.gpr d _))
+
+-- the line add, or, and, sub or xor d, p
+pub Follows-Alu : {b : BinOp} {a : AluOp} (k : Known)
+    → Pairs b a
+    → (w : Width) (d : Reg) (p : Rm)
+    → Follows k (Inst.Op (Op.Alu a w d p)) (tested w d.n (wholly_of a) true)
+unfolding row perform
+Follows-Alu {b} {a} k pairs w d p t m c s e = by (read (core t m) (rm (width w) p)) refl
+  where
+    by : (o : Option ℕ)
+        → read (core t m) (rm (width w) p) ≡ o
+        → Says (tested w d.n (wholly_of a) true) (from_core t c)
+    by none q = absurd (none-ne-some _ (rw q at e))
+    by (some n) q =
+        wrote-Says w t m d.n (t.gpr d.n) _ _ (wholly_of a) c (alu_Sets a w _ _)
+          (alu_Small a w (t.gpr d.n) n) (sym (exec_Alu pairs w d p (core t m) n q) ∙ e)
+
+pub Follows-alu_imm : {b : BinOp} {a : AluOp} (k : Known)
+    → Pairs b a
+    → (w : Width) (i : Imm) (d : Reg) → width w ≡ imm_width i
+    → Follows k (Inst.Op (Op.AluImm a (Rm.Reg d) i)) (tested w d.n (wholly_of a) true)
+Follows-alu_imm {b} {a} k pairs w i d q t m c s e =
+    wrote-Says w t m d.n (t.gpr d.n) _ _ (wholly_of a) c (alu_Sets a w _ _)
+      (alu_Small a w (t.gpr d.n) (imm_val i)) (rw q (sym (exec_alu_imm pairs d i (core t m)) ∙ e))
+
+-- neg is sub from 0
+neg_Small : (w : Width) (a : ℕ) → Small w (alu_val AluOp.Sub 0 (width w) 0 (low_part (width w) a))
+neg_Small Width.W8 a = alu_val-lt AluOp.Sub 0 w8 0 (a % 2 ^ 8)
+neg_Small Width.W16 a = alu_val-lt AluOp.Sub 0 w16 0 (a % 2 ^ 16)
+neg_Small Width.W32 a = alu_val-lt AluOp.Sub 0 w32 0 (a % 2 ^ 32)
+neg_Small Width.W64 a = tt
+
+exec_neg : (w : Width) (d : Reg) (c : Core)
+    → exec_op (Op.Unary UnaryOp.Neg w (Rm.Reg d)) c
+      ≡ some (
+          wrote c d.n
+            (put_of
+              (width w)
+              (c.gpr d.n)
+              (alu_val AluOp.Sub 0 (width w) 0 (low_part (width w) (c.gpr d.n))))
+            (alu_flags AluOp.Sub 0 (width w) 0 (low_part (width w) (c.gpr d.n))))
+unfolding row perform
+exec_neg w d c = refl
+
+pub Follows-neg : (k : Known) (w : Width) (d : Reg)
+    → Follows k (Inst.Op (Op.Unary UnaryOp.Neg w (Rm.Reg d))) (tested w d.n false true)
+Follows-neg k w d t m c s e =
+    wrote-Says w t m d.n (t.gpr d.n) _ _ false c (alu_Sets AluOp.Sub w _ _)
+      (neg_Small w (t.gpr d.n)) (sym (exec_neg w d (core t m)) ∙ e)
+
+-- ---- a copy, and a sum or a difference in it
+pub Follows-copy : (k : Known) (a b : Reg)
+    → b.n ≢ a.n
+    → Follows k (Inst.Move (Loc.Gpr a) (Loc.Gpr b)) (copied a.n b.n)
+Follows-copy k a b ne t s = update_same t.gpr a.n _ ∙ sym (update_other t.gpr a.n _ b.n ne)
+
+sub_is_Cmp : (w : the-Width) (a b : ℕ) → alu_flags AluOp.Sub 0 w a b ≡ alu_flags AluOp.Cmp 0 w a b
+unfolding alu_flags
+sub_is_Cmp w a b = refl
+
+pub Follows-sub : (w : Width) (d a b : Reg)
+    → a.n ≢ d.n
+    → b.n ≢ d.n
+    → Follows
+        (copied d.n a.n)
+        (Inst.Op (Op.Alu AluOp.Sub w d (Rm.Reg b)))
+        (subtracted w d.n a.n b.n)
+Follows-sub w d a b na nb t m c s e =
+    let same = some-injective _ _ (sym (exec_Alu subs w d (Rm.Reg b) (core t m) _ refl) ∙ e) in
+    (Follows-Alu unknown subs w d (Rm.Reg b) t m c tt e,
+      rw (← same, update_other t.gpr d.n _ a.n na, update_other t.gpr d.n _ b.n nb, ← s)
+        (sub_is_Cmp _ _ _))
+
+-- a sum carries just where it wraps below an operand
+carry_below : (p a b : ℕ) → a < p → b < p → leb p (a + b) ≡ ltb ((a + b) % p) b
+carry_below p a b x y = by (order (a + b) p)
+  where
+    by : (a + b < p) ⊎ (p ≤ a + b) → leb p (a + b) ≡ ltb ((a + b) % p) b
+    by (inl l) = rw (mod-eq_of_lt l,
+        false_unless_Passes (leb p (a + b)) λ u. omega (le_of_Passes-leb p (a + b) u),
+        false_unless_Passes (ltb (a + b) b) λ u. omega (lt_of_Passes-ltb (a + b) b u))
+    by (inr l) =
+        let k = a + b - p in
+        let split : a + b ≡ k + p = omega in
+        let less : k < p = omega in
+        let wrapped : (a + b) % p ≡ k =
+          ap (λ (n : ℕ). n % p) split ∙ add-mod_right k p ∙ mod-eq_of_lt less in
+        rw (wrapped, true_of_Passes (leb p (a + b)) (Passes-leb p (a + b) l),
+          true_of_Passes (ltb k b) (Passes-ltb k b omega))
+
+add_carry : (w : W) (a b : ℕ)
+    → a < 2 ^ bits w
+    → b < 2 ^ bits w
+    → (alu_flags AluOp.Add 0 w a b).cf ≡ some (leb (2 ^ bits w) (a + b))
+add_carry w a b p q = rw (alu_flags_is AluOp.Add false w a b p q)
+
+Cmp-carry : (w : W) (a b : ℕ)
+    → b < 2 ^ bits w
+    → some (ltb (a % 2 ^ bits w) b) ≡ (alu_flags AluOp.Cmp 0 w (a % 2 ^ bits w) b).cf
+Cmp-carry w a b q = rw (alu_flags_is AluOp.Cmp false w _ b (mod-lt a (two-pow-pos (bits w))) q)
+
+low_fits : (w : Width) (x : ℕ) → x < 2 ^ 64 → low_part (width w) x < 2 ^ bits (width w)
+low_fits Width.W8 x h = omega
+low_fits Width.W16 x h = omega
+low_fits Width.W32 x h = omega
+low_fits Width.W64 x h = h
+
+-- the word that a sum left, at its width
+sum_low : (w : Width) (x y : ℕ)
+    → low_part (width w) (
+        put_of
+          (width w)
+          x
+          (alu_val AluOp.Add 0 (width w) (low_part (width w) x) (low_part (width w) y)))
+      ≡ (low_part (width w) x + low_part (width w) y) % 2 ^ bits (width w)
+sum_low w x y = put_low w x _ (alu_Small AluOp.Add w x y) ∙ add_is (width w) _ _
+
+pub Follows-add : (w : Width) (d a b : Reg)
+    → a.n ≢ d.n
+    → b.n ≢ d.n
+    → Follows (copied d.n a.n) (Inst.Op (Op.Alu AluOp.Add w d (Rm.Reg b))) (added w d.n a.n b.n)
+Follows-add w d a b na nb t m c s e =
+    let same = some-injective _ _ (sym (exec_Alu adds w d (Rm.Reg b) (core t m) _ refl) ∙ e) in
+    let x = low_part (width w) (t.gpr d.n) in
+    let y = low_part (width w) (t.gpr b.n) in
+    let p = 2 ^ bits (width w) in
+    let turned : x + y ≡ y + x = omega in
+    (Follows-Alu unknown adds w d (Rm.Reg b) t m c tt e,
+      rw (← same, update_same t.gpr d.n _, update_other t.gpr d.n _ a.n na,
+          update_other t.gpr d.n _ b.n nb, ← s, sum_low w (t.gpr d.n) (t.gpr b.n))
+        λ u v.
+          let fx = low_fits w _ u in
+          let fy = low_fits w _ v in
+          rw (add_carry (width w) x y fx fy)
+            (rw turned (ap some (carry_below p y x fy fx) ∙ Cmp-carry (width w) (y + x) x fx),
+              ap some (carry_below p x y fx fy) ∙ Cmp-carry (width w) (x + y) y fy))
+
+abbrev pub CarryAlone : Reads → Type 0
+CarryAlone n = (n.zero ≡ false) × (n.sign ≡ false) × (n.rest ≡ false)
+
+pub carry_Agree : (n : Reads) (w : Width) (r a : ℕ) (t : Regs)
+    → CarryAlone n
+    → Below w r a t
+    → Agree n
+        (alu_flags AluOp.Cmp 0
+          (width w)
+          (low_part (width w) (t.gpr r))
+          (low_part (width w) (t.gpr a)))
+        t.flags
+carry_Agree n w r a t h below = (λ x. sym below, λ x. absurd (rw h.0 at x),
+    λ x. absurd (rw h.1 at x), λ x. absurd (rw h.2 at x), λ x. absurd (rw h.2 at x))
+
+pub Replaces-self : (op : Op) (n : Reads) → Replaces op op n
+Replaces-self op n t m c e = (c.flags, e, Agree-refl n c.flags)
+
+-- ---- a register set to 0, where no flag is read
+pub zero_by_xor :
+    (d : Reg) → Replaces (Op.Const d 0) (Op.Alu AluOp.Xor Width.W32 d (Rm.Reg d)) nothing
+unfolding row perform
+zero_by_xor d t m c e = (alu_flags AluOp.Xor 0 w32 (t.gpr d.n % 2 ^ 32) (t.gpr d.n % 2 ^ 32),
+    rw (← some-injective _ _ e, xor_same w32 (t.gpr d.n % 2 ^ 32)), (λ h. absurd h, λ h. absurd h,
+    λ h. absurd h, λ h. absurd h, λ h. absurd h))
+
+-- ---- a shift of a count that is not 0, which writes ZF and SF
+abbrev pub wide_of : Size → Width
+wide_of Size.S32 = Width.W32
+wide_of Size.S64 = Width.W64
+
+abbrev Shifts : ShiftOp → Type 0
+Shifts ShiftOp.Rol = ⊥
+Shifts ShiftOp.Shl = Unit {0}
+Shifts ShiftOp.Shr = Unit {0}
+Shifts ShiftOp.Sar = Unit {0}
+
+shift_Sets : (o : ShiftOp) (s : Size) (a k : ℕ) (f : Flags)
+    → Shifts o
+    → Sets
+        (wide_of s)
+        (shift_flags o (width (wide_of s)) a (suc k) f)
+        (shift_val o (width (wide_of s)) a (suc k))
+        false
+shift_Sets o s a k f h =
+    let w = width (wide_of s) in
+    let ne : o ≢ ShiftOp.Rol = λ e. subst Shifts e h in
+    rw (logic_flags_is w _ (shift_lt o w a (suc k)))
+      (shift_zf o w a k f ne, shift_sf o w a k f ne, λ x. absurd x)
+
+shift_small : (o : ShiftOp) (s : Size) (a c : ℕ)
+    → Shifts o
+    → Small (wide_of s) a
+    → Small (wide_of s) (shift_val o (size s) a c)
+shift_small o Size.S64 a c h f = tt
+shift_small o Size.S32 a c h f = shift_lt o w32 a c
+
+pub Follows-Shift : (k : Known) (o : ShiftOp) (s : Size) (d : Reg) (n : ℕ)
+    → Shifts o
+    → 0 < n % bits (size s)
+    → Follows k (Inst.Op (Op.Shift o s (Rm.Reg d) n)) (tested (wide_of s) d.n false true)
+Follows-Shift k o Size.S32 d n h z t m c u e = by (n % 32) refl
+  where
+    x : ℕ
+    x = low_part w32 (t.gpr d.n)
+
+    by : (q : ℕ) → n % 32 ≡ q → Says (tested Width.W32 d.n false true) (from_core t c)
+    by zero q = absurd omega
+    by (suc j) q =
+        wrote-Says Width.W32 t m d.n (t.gpr d.n) _ _ false c (shift_Sets o Size.S32 x j t.flags h)
+          (shift_small o Size.S32 x (suc j) h omega)
+          (sym (rw q at (exec_Shift o Size.S32 d n (core t m))) ∙ e)
+Follows-Shift k o Size.S64 d n h z t m c u e = by (n % 64) refl
+  where
+    x : ℕ
+    x = t.gpr d.n
+
+    by : (q : ℕ) → n % 64 ≡ q → Says (tested Width.W64 d.n false true) (from_core t c)
+    by zero q = absurd omega
+    by (suc j) q =
+        wrote-Says Width.W64 t m d.n (t.gpr d.n) _ _ false c (shift_Sets o Size.S64 x j t.flags h)
+          tt (sym (rw q at (exec_Shift o Size.S64 d n (core t m))) ∙ e)
+
+-- ---- a function that the sweep leaves as it is
+pub Walk-kept : (n : Reads) (ls : List LowInst) → Walk n unknown ls ls unknown
+Walk-kept n [] = done
+Walk-kept n (i ∷ ls) = same i (Follows-nothing unknown i) (Walk-kept n ls)
+
+pub Covers-refl : (n : Reads) → Covers n n
+Covers-refl n = (λ h. h, λ h. h, λ h. h, λ h. h)
+
+pub Covers-nothing : (n : Reads) → Covers n nothing
+Covers-nothing n = (λ h. absurd h, λ h. absurd h, λ h. absurd h, λ h. absurd h)
+
+pub Hands-nothing : (e : LowEnd) (n : Reads) → Hands e n nothing
+Hands-nothing (jmp l) n = Covers-nothing n
+Hands-nothing (jcc c a b) n = Covers-nothing n
+Hands-nothing (either c d a b) n = Covers-nothing n
+Hands-nothing (table i b t ls) n = tt
+Hands-nothing ret n = tt
+Hands-nothing trap n = tt
+
+pub Leaves-nothing : (e : LowEnd) (x : ℕ) → Goes e x → Leaves e unknown unknown
+Leaves-nothing (jmp l) x g = λ t s. tt
+Leaves-nothing (jcc c a b) x g = λ t s. tt
+Leaves-nothing (either c d a b) x g = λ t s. tt
+Leaves-nothing (table i b t ls) x g = refl
+Leaves-nothing ret x g = tt
+Leaves-nothing trap x g = tt
+
+-- ---- an addition of 1 or of -1 as inc or dec, which leave CF
+after_write : (g : ℕ → ℕ) (c₀ c : Core) (F G : Flags) (d : Dst) (v : ℕ)
+    → write g (set_flags c₀ F) d v ≡ some c
+    → (c.flags ≡ F) × (write g (set_flags c₀ G) d v ≡ some (set_flags c G))
+after_write g c₀ c F G (to_gpr r) v e = rw (← some-injective _ _ e) (refl, refl)
+after_write g c₀ c F G (to_vec x) v e = rw (← some-injective _ _ e) (refl, refl)
+after_write g c₀ c F G (to_whole x) v e = rw (← some-injective _ _ e) (refl, refl)
+after_write g c₀ c F G (to_mask k) v e = rw (← some-injective _ _ e) (refl, refl)
+after_write g c₀ c F G (to_spread s) v e =
+    let c₁ = set_flags c₀ F in
+    (ap (λ (x : Core). x.flags) (stores-only s.size (lane_addresses g c₁ s) v c₁ c e),
+      stores-flags s.size (lane_addresses g c₁ s) v c₁ c G e)
+after_write g c₀ c F G (to_counted a r) v e =
+    stored (allowed can_write c₀.perm (g r) (address g a)) e
+  where
+    stored : (b : Bool)
+        → only_if b (set_mem (set_flags c₀ F) (store_bytes c₀.mem (g r) (address g a) v)) ≡ some c
+        → (c.flags ≡ F)
+          × (only_if b (set_mem (set_flags c₀ G) (store_bytes c₀.mem (g r) (address g a) v))
+              ≡ some (set_flags c G))
+    stored true q = rw (← some-injective _ _ q) (refl, refl)
+    stored false q = absurd (none-ne-some _ q)
+after_write g c₀ c F G (to_mem a n) v e = stored (allowed can_write c₀.perm n (address g a)) e
+  where
+    stored : (b : Bool)
+        → only_if b (set_mem (set_flags c₀ F) (store_bytes c₀.mem n (address g a) v)) ≡ some c
+        → (c.flags ≡ F)
+          × (only_if b (set_mem (set_flags c₀ G) (store_bytes c₀.mem n (address g a) v))
+              ≡ some (set_flags c G))
+    stored true q = rw (← some-injective _ _ q) (refl, refl)
+    stored false q = absurd (none-ne-some _ q)
+
+bound : {A B : Type 0} (o : Option A) (f : A → Option B) (b : B)
+    → o >>= f ≡ some b
+    → (a : A) × (o ≡ some a) × (f a ≡ some b)
+bound none f b e = absurd (none-ne-some _ e)
+bound (some a) f b e = (a, refl, e)
+
+-- two rows that read a place and write it, and differ in the flags alone
+same_row :
+    (P : Src) (d : Dst) (x : ℕ → ℕ) (F G : ℕ → Flags) (k k' : ℕ → Flags → Option (List ℕ × Flags))
+    (c₀ c : Core)
+    → ((a : ℕ) → k a c₀.flags ≡ gives (x a) (F a))
+    → ((a : ℕ) → k' a c₀.flags ≡ gives (x a) (G a))
+    → perform (reading1 P [ d ] k) c₀ ≡ some c
+    → (a : ℕ) × (c.flags ≡ F a) × (perform (reading1 P [ d ] k') c₀ ≡ some (set_flags c (G a)))
+unfolding perform
+same_row P d x F G k k' c₀ c hk hk' e = by (read c₀ P) refl
+  where
+    by : (o : Option ℕ)
+        → read c₀ P ≡ o
+        → (a : ℕ) × (c.flags ≡ F a) × (perform (reading1 P [ d ] k') c₀ ≡ some (set_flags c (G a)))
+    by none q = absurd (none-ne-some _ (rw q at e))
+    by (some a) q =
+        let e₁ : (write c₀.gpr (set_flags c₀ (F a)) d (x a) >>= λ z. some z) ≡ some c =
+          rw (q, hk a) at e in
+        let B = bound (write c₀.gpr (set_flags c₀ (F a)) d (x a)) (λ z. some z) c e₁ in
+        let W = after_write c₀.gpr c₀ c (F a) (G a) d (x a) (B.1 ∙ B.2) in
+        (a, W.0, rw (q, hk' a, W.1) refl)
+
+pub inc_replaces : (dst : Rm) (imm : Imm) (u : Width) (n : Reads)
+    → width u ≡ imm_width imm
+    → low_part (imm_width imm) (imm_val imm) ≡ 1
+    → n.carry ≡ false
+    → Replaces (Op.AluImm AluOp.Add dst imm) (Op.Unary UnaryOp.Inc u dst) n
+unfolding row
+inc_replaces dst imm u n ew el carry t m c e =
+    let c₀ = core t m in
+    let W = imm_width imm in
+    let F : ℕ → Flags = λ a. alu_flags AluOp.Add 0 W (low_part W a) 1 in
+    let G : ℕ → Flags = λ a. keeping_carry c₀.flags (F a) in
+    let r =
+      same_row (rm W dst) (to_rm W dst) (λ a. put_of W a (alu_val AluOp.Add 0 W (low_part W a) 1)) F
+        G (λ a. alu AluOp.Add W a (imm_val imm)) (unary UnaryOp.Inc W) c₀ c (λ a. rw el refl)
+        (λ a. refl) e in
+    let agree : Agree n (F r.0) (G r.0) =
+      (λ h. absurd (rw carry at h), λ h. refl, λ h. refl, λ h. refl, λ h. refl) in
+    (G r.0, rw ew r.2, subst (λ (f : Flags). Agree n f (G r.0)) (sym r.1) agree)
+
+-- the top bit of the largest word is set, and that of 1 is not
+abbrev pub Ends : W → Type 0
+Ends w = (sign_bit w (2 ^ bits w - 1) ≡ true) × (sign_bit w 1 ≡ false)
+
+turned_over :
+    (x p q y z : Bool) → p ≡ true → q ≡ false → y ≡ z → (not (differ x p) && y) ≡ (differ x q && z)
+turned_over true true false y z e f g = g
+turned_over false true false y z e f g = refl
+turned_over x false q y z e f g = absurd (true≢false (sym e))
+turned_over x true true y z e f g = absurd (true≢false f)
+
+one_fits : (w : W) → 1 < 2 ^ bits w
+one_fits w8 = omega
+one_fits _ = omega
+
+pub dec_replaces : (dst : Rm) (imm : Imm) (u : Width) (n : Reads)
+    → width u ≡ imm_width imm
+    → low_part (imm_width imm) (imm_val imm) ≡ 2 ^ bits (imm_width imm) - 1
+    → Ends (imm_width imm)
+    → n.carry ≡ false
+    → Replaces (Op.AluImm AluOp.Add dst imm) (Op.Unary UnaryOp.Dec u dst) n
+unfolding row
+dec_replaces dst imm u n ew el ends carry t m c e =
+    let c₀ = core t m in
+    let W = imm_width imm in
+    let N = 2 ^ bits W in
+    let pos : 0 < N = two-pow-pos (bits W) in
+    let same : (a : ℕ) → wrapping_add W a (N - 1) ≡ wrapping_sub W a 1 =
+      λ a. let q : a + (N - 1) ≡ a + N - 1 = omega in ap (λ (z : ℕ). z % N) q in
+    let one : 1 < N = one_fits W in
+    let top : N - 1 < N = omega in
+    let F : ℕ → Flags = λ a. alu_flags AluOp.Add 0 W (low_part W a) (N - 1) in
+    let G : ℕ → Flags = λ a. keeping_carry c₀.flags (alu_flags AluOp.Sub 0 W (low_part W a) 1) in
+    let r =
+      same_row (rm W dst) (to_rm W dst) (λ a. put_of W a (wrapping_sub W (low_part W a) 1)) F G
+        (λ a. alu AluOp.Add W a (imm_val imm)) (unary UnaryOp.Dec W) c₀ c
+        (λ a. rw (el, add_is, same (low_part W a)) refl) (λ a. rw (sub_is W (low_part W a) 1 one))
+        e in
+    let a = low_part W r.0 % N in
+    let v = same a in
+    let agree : Agree n (F r.0) (G r.0) =
+      rw (alu_flags_cut AluOp.Add false W, alu_flags_cut AluOp.Sub false W, mod-eq_of_lt top,
+          mod-eq_of_lt one)
+        (λ h. absurd (rw carry at h), λ h. rw v refl, λ h. rw v refl,
+          λ h. ap some (
+            turned_over (sign_bit W a) _ _ _ _ ends.0 ends.1
+              (ap (differ (sign_bit W a)) (ap (sign_bit W) v))),
+          λ h. rw v refl) in
+    (G r.0, rw ew r.2, subst (λ (f : Flags). Agree n f (G r.0)) (sym r.1) agree)
+
+-- ---- CF as a word, and a bt that asks for it again
+bit_low : (s : Size) (x : ℕ) → bit_at (low_part (size s) x) (0 % bits (size s)) ≡ bit_at x 0
+bit_low Size.S32 x =
+    let e : low_part (size Size.S32) x / 2 ^ 0 % 2 ≡ x / 2 ^ 0 % 2 = omega in
+    ap (λ (n : ℕ). eqb n 1) e
+bit_low Size.S64 x =
+    let e : low_part (size Size.S64) x / 2 ^ 0 % 2 ≡ x / 2 ^ 0 % 2 = omega in
+    ap (λ (n : ℕ). eqb n 1) e
+
+set_low : (a : ℕ) (v : Bool) → bit_at (put_of w8 a (of_bool v)) 0 ≡ v
+set_low a true = let e : (a - a % 2 ^ 8 + 1) / 2 ^ 0 % 2 ≡ 1 = omega in rw e refl
+set_low a false = let e : (a - a % 2 ^ 8 + 0) / 2 ^ 0 % 2 ≡ 0 = omega in rw e refl
+
+set_exec : (g : Reg) (k c : Core) (x : Option Bool)
+    → k.flags.cf ≡ x
+    → exec_op (Op.Set Cond.B (Rm.Reg g)) k ≡ some c
+    → (v : Bool) × (c.flags.cf ≡ some v) × (c.gpr g.n ≡ put_of w8 (k.gpr g.n) (of_bool v))
+unfolding row perform holds
+set_exec g k c none q e = absurd (none-ne-some c (rw q at e))
+set_exec g k c (some v) q e =
+    let s = some-injective _ _ (rw q at e) in (v, rw (← s) refl, rw (← s) (update_same _ _ _))
+
+pub Follows-setb : (k : Known) (r : Reg) → Follows k (Inst.Op (Op.Set Cond.B (Rm.Reg r))) (held r.n)
+Follows-setb k r t m c s e =
+    let x = set_exec r (core t m) c t.flags.cf refl e in rw (x.1, x.2, set_low (t.gpr r.n) x.0) refl
+
+pub Follows-zero :
+    (r z : Reg) → r.n ≢ z.n → Follows (held r.n) (Inst.Op (Op.Const z 0)) (raised r.n z.n)
+unfolding row perform
+Follows-zero r z ne t m c s e =
+    let same = some-injective _ _ e in
+    rw (← same) (rw (update_other t.gpr z.n _ r.n λ q. ne q) s, update_same t.gpr z.n _ ∙ omega)
+
+pub Answered-raised : (r z : Reg) (s : Size) (n : Reads)
+    → CarryAlone n
+    → Answered (raised r.n z.n) (Op.Bit BitOp.Test s r z) n
+unfolding row perform
+Answered-raised r z s n alone t m c fit says e =
+    let same = some-injective _ _ e in
+    let low-bit : bit_at (low_part (size s) (t.gpr r.n)) (t.gpr z.n % bits (size s))
+        ≡ bit_at (t.gpr r.n) 0 =
+      rw says.1 (bit_low s (t.gpr r.n)) in
+    rw (← same) (refl, (refl, refl, refl), refl,
+      (λ x. bit_carry s _ _ ∙ ap some low-bit ∙ sym says.0, λ x. absurd (rw alone.0 at x),
+      λ x. absurd (rw alone.1 at x), λ x. absurd (rw alone.2 at x), λ x. absurd (rw alone.2 at x)))

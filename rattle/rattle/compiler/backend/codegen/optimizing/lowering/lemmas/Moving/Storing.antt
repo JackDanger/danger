@@ -1,0 +1,744 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps by which a value is written to memory.
+
+from Prim.Native.Nat use max, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Encodes use by_cases
+from Rattle.ids.types use Run
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, effect, operand
+from Rattle.mid.types use Addr, Base, Index, Inst, Operand as Word
+from Rattle.o3_rules.specs.Lemmas.Values.Bytes use byte_of_load, byte_of_two
+from Rattle.to_mid.specs.Internal.Code use Instructions, Writes
+from Rattle.to_mid.specs.Internal.Gathering use
+    CopiesApart, CopiesMemory, CopiesWhen, IsChecked, StoresWord, WritesAll, WritesPieces,
+    WritesSome, WritesTo, WritesWords, in_registers
+from Rattle.to_mid.specs.Internal.Moves use
+    Advanced, Advances, CanCopy, CanWrite, IsKnown, IsLongOf, IsReadable, Matches, Moves, Nowhere,
+    Reads, ReadsLong, Reserves, Spares, Spills, Stores, StoresApart, StoresWhole, byte_of,
+    is_in_area, mentions, nothing, padded, piece_of, pieces_from, start_of, with_bytes
+from Rattle.to_mid.specs.Internal.Temporaries use
+    ComputesWhen, IsStart, World, address_at, count, is_earlier, is_earlier_address
+use Rattle.to_mid.specs.Internal.Words
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use still_earlier
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use
+    always_in, computes_nothing, then_when, when_less
+from Rattle.to_mid.specs.Lemmas.Building.Writing use no_code, start_of_start
+from Rattle.to_mid.specs.Lemmas.Moving.Bulk.Counters use is_allowed
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use
+    InScratch, Keeps, advances_then, computes_then, computing_advances, kept_word,
+    moves_by_computing, moves_in_scratch, moves_less, moves_nothing, moves_once, moves_then
+from Rattle.to_mid.specs.Lemmas.Moving.Values use
+    IsSame, address_is_word, all_pieces, allows_part, byte_of_more, byte_of_slice, kept_address,
+    kept_value, or_else, piece_in_run, same_address, slice_is_checked, sliced, still_known
+from Rattle.to_mid.types use
+    builder-Builder as Builder, operator-long-Long as Long, value-Piece as Piece,
+    value-Source as Source, value-Value as Value
+from Rattle.wide_run.specs.Run use AreBytes, Bytes, load, store
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleLemmas.Memory use can_read, can_write
+from RattleLemmas.Proofs.Memory use store_bytes-lt, store_bytes_inside, store_bytes_outside
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from native.Nat use add-zero
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub starts_earlier : {old new : Builder} {whole : List Piece}
+    → Advances old new
+    → IsStart new.pieces whole
+    → IsStart old.pieces whole
+starts_earlier {old} advances = start_of_start old.pieces advances.pieces.0 advances.pieces.1
+
+-- ## Nothing yet
+
+pub writes_none :
+    (builder : Builder) (to : Addr) (size : ℕ) (Needs : World → Regs → Type 0)
+    (Gives : World → Regs → Regs → Bytes → Type 0)
+    → ((world : World) (regs last : Regs)
+        → Needs world regs
+        → Gives world regs last world.memory.at)
+    → WritesTo builder builder to size Needs Gives
+writes_none builder _ _ Needs Gives gives = (refl,
+    moves_less nothing _ Needs Gives (moves_by_computing (computes_nothing builder) nothing _)
+      λ world regs _ needs. (λ _ _ _. tt, λ _ same. same, λ _ may. may,
+        λ last _ _ given. rw given.0 (gives world regs last needs)))
+
+-- A byte that code which takes no scratch may not write.
+pub unwritten :
+    {old new : Builder} {base area : ℕ} {writes : ℕ → Bool} {May : ℕ → Type 0} {regs last : Regs}
+    {bytes later : Bytes}
+    → Spares old new base area writes May regs bytes last later
+    → new.depth ≡ old.depth
+    → (it : ℕ) → ¬ (May it)
+    → later it ≡ bytes it
+unwritten spares depth it not_here = elim (spares.memory it) [
+  | inl same ↦ same
+  | inr (inl scratch) ↦ absurd (omega only (scratch, depth))
+  | inr (inr may) ↦ absurd (not_here may)
+]
+
+-- ## A value in registers, part by part
+
+mod _ (to : Addr) (value : Value) where
+  abbrev CanStore : World → Regs → Type 0
+  CanStore world regs =
+      IsReadable world regs value × CanWrite world (address_at world regs to) value.size
+
+  -- These bytes of the value are written, and no others.
+  abbrev WritesPart : (old new : Builder) (offset size : ℕ) → Type 0
+  WritesPart old new offset size =
+      (new.depth ≡ old.depth)
+      × Moves old new nothing
+          (λ world regs it. in_range (range (address_at world regs to + offset) size) it ≡ true)
+          CanStore
+          λ world regs _ bytes.
+            (i n : ℕ)
+            → i < size
+            → byte_of world regs value (offset + i) ≡ some n
+            → bytes (address_at world regs to + offset + i) ≡ n
+
+  has_no_start : (world : World) (regs : Regs) (from : ℕ)
+      → in_registers value ≡ true
+      → ¬ (start_of world regs value ≡ some from)
+  has_no_start world regs from = by_source value
+    where
+      by_source : (it : Value) → in_registers it ≡ true → ¬ (start_of world regs it ≡ some from)
+      by_source record { source = Source.Memory _; .. } never = absurd (cc only never)
+      by_source record { source = Source.Bits _; .. } _ = none-ne-some from
+      by_source record { source = Source.Pieces _; .. } _ = none-ne-some from
+
+  slice_in_registers : (world : World) (regs : Regs) (offset size : ℕ)
+      → in_registers value ≡ true
+      → IsReadable world regs value
+      → IsReadable world regs (sliced value offset size)
+  slice_in_registers world regs offset size = by_source value
+    where
+      by_source : (it : Value)
+          → in_registers it ≡ true
+          → IsReadable world regs it
+          → IsReadable world regs (sliced it offset size)
+      by_source record { source = Source.Memory _; .. } never _ = absurd (cc only never)
+      by_source record { source = Source.Bits _; .. } _ readable = readable
+      by_source record { source = Source.Pieces _; .. } _ readable = readable
+
+  mod _ (old : Builder) (known : IsKnown old value)
+      (earlier : is_earlier_address (count old) to ≡ true)
+      (inside : in_registers value ≡ true) where
+    mod _ (world : World) (regs last : Regs) (bytes : Bytes)
+        (whole : IsStart old.pieces world.pieces)
+        (keeps : (register : ℕ) → register < count old → last register ≡ regs register) where
+      same_value : AreBytes bytes → IsSame value world regs (with_bytes world bytes) last
+      same_value are_bytes =
+          kept_value old value world regs last bytes known whole keeps (λ _. are_bytes)
+            λ from _ start _. absurd (has_no_start world regs from inside start)
+
+      same_place : address_at world last to ≡ address_at world regs to
+      same_place = kept_address (count old) world.area regs last to earlier keeps
+
+    mod _ (world : World) (regs last : Regs) (whole : IsStart old.pieces world.pieces)
+        (keeps : (register : ℕ) → register < count old → last register ≡ regs register) where
+      in_place : (size : ℕ) → IsSame (record value { size = size }) world regs world last
+      in_place size =
+          kept_value old (record value { size = size }) world regs last world.memory.at known whole
+            keeps (λ same. same) λ _ _ _ _. refl
+
+      same_readable : IsReadable world regs value → IsReadable world last value
+      same_readable = (in_place value.size).readable
+
+      same_bytes : (i : ℕ) → byte_of world last value i ≡ byte_of world regs value i
+      same_bytes i = (in_place (suc i)).bytes i omega
+
+    writes_more :
+        {middle new : Builder} {Earlier : World → Regs → ℕ → Type 0}
+        (IsDone : World → Regs → ℕ → Type 0) (offset size : ℕ)
+        → WritesSome old middle to value Earlier
+        → WritesPart middle new offset size
+        → (size ≡ 0) ⊎ (offset + size ≤ value.size)
+        → ((world : World) (regs : Regs) (i : ℕ)
+            → IsStart new.pieces world.pieces
+            → i < value.size
+            → IsDone world regs i
+            → Earlier world regs i ⊎ ((offset ≤ i) × (i < offset + size)))
+        → WritesSome old new to value IsDone
+    writes_more _ offset size (depth, first) (again, second) fits covered = (again ∙ depth,
+        moves_then _ first second λ world regs later bytes whole needs spares given.
+          let listed = starts_earlier (advances_then first.advances second.advances) whole in
+          let keeps : (register : ℕ) → register < count old → later register ≡ regs register =
+            λ register below. spares.registers register (inl below) refl in
+          let same = same_value world regs later bytes listed keeps spares.are_bytes in
+          let place = same_place world regs later bytes listed keeps in
+          record {
+            needs = (same.readable needs.0, rw place needs.1);
+            may = λ _ may. grind_qf only (may, place, fits);
+            gives = λ last new spared written i n below done found.
+                by_cases (leb offset i && ltb i (offset + size))
+                  (λ here.
+                    let at : offset + (i - offset) ≡ i = grind_qf only here in
+                    let it =
+                      written (i - offset) n (grind_qf only here)
+                        (rw at (same.bytes i below ∙ found)) in
+                    let address : address_at world later to + offset + (i - offset)
+                        ≡ address_at world regs to + i =
+                      omega only (at, place) in
+                    rw address at it)
+                  λ apart.
+                    unwritten spared again _ (λ may. grind_qf only (may, place, apart))
+                    ∙ given i n below
+                        (elim (covered world regs i whole below done) [
+                          | inl before ↦ before
+                          | inr here ↦ absurd (grind_qf only (here, apart))
+                        ])
+                        found;
+          })
+
+    -- The code finds the part's address, and then writes there.
+    part_is_written :
+        {middle new : Builder} {FirstNeeds Computed SecondNeeds : World → Regs → Type 0}
+        {Second : World → Regs → Regs → Bytes → Type 0} (at : Addr) (offset size : ℕ)
+        → ComputesWhen old middle FirstNeeds (λ world regs.
+          Computed world regs
+          × (address_at world regs at ≡ (address_at world regs to + offset) % 2 ^ 64))
+        → WritesTo middle new at size SecondNeeds Second
+        → (size ≡ 0) ⊎ (offset + size ≤ value.size)
+        → ((world : World) (regs : Regs)
+            → IsReadable world regs (sliced value offset size)
+            → FirstNeeds world regs
+              × (Computed world regs
+                  → CanWrite world (address_at world regs at) size
+                  → SecondNeeds world regs
+                    × ((last : Regs) (bytes : Bytes) (i n : ℕ)
+                        → Second world regs last bytes
+                        → i < size
+                        → byte_of world regs (sliced value offset size) i ≡ some n
+                        → bytes (address_at world regs at + i) ≡ n)))
+        → WritesPart old new offset size
+    part_is_written {middle} at offset size computes (depth, second) fits serves =
+        let advances = computing_advances computes in
+        (depth ∙ advances.1,
+          computes_then _ _ _ computes second
+            (λ world regs last whole needs kept.
+              (serves world last
+                (still_readable world regs last (starts_earlier advances.0 whole) needs kept)).0)
+            λ world regs last whole needs kept (holds, address).
+              let listed = starts_earlier (advances_then advances.0 second.advances) whole in
+              let keeps : (register : ℕ) → register < count old → last register ≡ regs register =
+                λ register below. kept register (inl below) in
+              let place = same_place world regs last world.memory.at listed keeps in
+              let start = address_at world regs to in
+              let is_there : (size ≡ 0) ⊎ (address_at world last at ≡ start + offset) =
+                omega only (fits, address, place, needs.1.0) in
+              let may_write : CanWrite world (address_at world last at) size = elim fits [
+                | inl empty ↦ (omega only (empty, address_is_word world.area last at),
+                    λ _ below. absurd (omega only (empty, below)))
+                | inr within ↦
+                    let there : address_at world last at ≡ start + offset =
+                      omega only (within, address, place, needs.1.0) in
+                    rw there (allows_part can_write world.memory start _ offset size needs.1 within)
+              ] in
+              let served =
+                (serves world last (still_readable world regs last listed needs kept)).1 holds
+                  may_write in
+              record {
+                needs = served.0;
+                may = λ _ may. grind_qf only (may, is_there);
+                gives = λ final new _ written i n below found.
+                    let within : offset + i < value.size = omega only (fits, below) in
+                    let there : address_at world last at + i ≡ start + offset + i =
+                      omega only (is_there, below) in
+                    rw there at (
+                      served.1 final new i n written below (
+                        byte_of_slice world last value offset size i
+                        ∙ same_bytes world regs last listed keeps (offset + i)
+                        ∙ found));
+              })
+      where
+        still_readable : (world : World) (regs last : Regs)
+            → IsStart old.pieces world.pieces
+            → CanStore world regs
+            → Keeps old middle regs last
+            → IsReadable world last (sliced value offset size)
+        still_readable world regs last listed needs kept =
+            slice_in_registers world last offset size inside (
+              same_readable world regs last listed (λ register below. kept register (inl below))
+                needs.0)
+
+    pub starts_writing : (IsDone : World → Regs → ℕ → Type 0)
+        → ((world : World) (regs : Regs) (i : ℕ) → ¬ (IsDone world regs i))
+        → WritesSome old old to value IsDone
+    starts_writing _ not_yet =
+        writes_none old to value.size _ _
+          λ world regs _ _ i _ _ done _. absurd (not_yet world regs i done)
+
+  mod _ (old : Builder) (checked : IsChecked old value)
+      (earlier : is_earlier_address (count old) to ≡ true) (inside : in_registers value ≡ true)
+      {middle found new : Builder} where
+    -- One turn of `write_by_words`.
+    pub writes_word : {read : Builder} (done : ℕ) (width : Width) (word : Word) (at : Addr)
+        → WritesWords old middle to value done
+        → done + Words.bytes_in width ≤ value.size
+        → Reads middle read (sliced value done (Words.bytes_in width)) word
+        → Advanced read found to done at
+        → StoresWord found new width at word
+        → WritesWords old new to value (done + Words.bytes_in width)
+    writes_word done width word at first fits reads advanced stores =
+        let size = Words.bytes_in width in
+        let slice = sliced value done size in
+        let advances = first.1.advances in
+        writes_more old checked.0 earlier inside _ done size first
+          (part_is_written middle (still_known value advances checked.0)
+            (still_earlier _ _ to advances.registers earlier) inside at done size
+            (then_when (λ world regs. IsReadable world regs slice) _ reads (always_in _ advanced.1)
+              (λ _ _ readable. (readable, λ _. tt)) λ _ _ is_read address. (is_read, address))
+            stores (inr fits)
+            λ world regs readable. (readable,
+              λ is_read may. (may,
+                λ _ _ i n stored below byte. rw stored (
+                  store_bytes_inside world.memory.at size _ _ i below
+                  ∙ (is_read readable (word_is_small width)).matches.each i n below byte))))
+          (inr fits) λ _ _ _ _ _ below. omega only below
+      where
+        word_is_small : (it : Width) → Words.bytes_in it ≤ 8
+        word_is_small Width.W8 = omega
+        word_is_small _ = omega
+
+    -- One turn of `write_pieces`.
+    pub writes_piece : (run : Run) (done : ℕ) (piece : Piece) (offset size : ℕ) (at : Addr)
+        → value.source ≡ Source.Pieces run
+        → done < run.len
+        → get_elem? middle.pieces (run.first + done) ≡ some piece
+        → piece.offset + piece.size < 2 ^ 32
+        → offset ≡ max value.start piece.offset - value.start
+        → size ≡ min (value.start + value.size) (piece.offset + piece.size)
+            - max value.start piece.offset
+        → WritesPieces old middle to value done
+        → Advanced middle found to offset at
+        → is_earlier_address (count found) at ≡ true
+        → WritesAll found new at (sliced value offset size)
+        → WritesPieces old new to value (suc done)
+    writes_piece run done piece offset size at source within listed small has_offset has_size first
+          advanced is_found writes =
+        let advances = first.1.advances in
+        let known = still_known value advances checked.0 in
+        let address = always_in _ advanced.1 in
+        let further = (computing_advances address).0 in
+        let fits : (size ≡ 0) ⊎ (offset + size ≤ value.size) = omega only (has_offset, has_size) in
+        let second =
+          writes
+            (slice_is_checked found value offset size
+              (omega only (has_offset, has_size, small, checked.1))
+              (still_known value further known))
+            is_found inside in
+        writes_more old checked.0 earlier inside _ offset size first
+          (part_is_written middle known (still_earlier _ _ to advances.registers earlier) inside at
+            offset size (when_less _ _ address (λ _ _ _. tt) λ _ _ there. (tt, there)) second fits
+            λ _ _ readable.
+              (tt, λ _ may. ((readable, may), λ _ _ i n written below. written i n below tt)))
+          fits
+          λ world regs i whole below is_done.
+            let next : get_elem? (pieces_from world.pieces value) done ≡ some (piece_of piece) =
+              rw source (
+                piece_in_run middle.pieces world.pieces run done piece
+                  (starts_earlier (advances_then further second.1.advances) whole) within listed) in
+            let more =
+              byte_of_more (pieces_from world.pieces value) done (piece_of piece) regs
+                (value.start + i) next in
+            either_piece _ (in_range (range piece.offset piece.size) (value.start + i)) _
+              (rw more at is_done) λ covered. grind_qf only (covered, below, has_offset, has_size)
+      where
+        either_piece : {Here : Type 0} (before : Option ℕ) (covered : Bool) (byte : ℕ)
+            → is_some (or_else before (cond covered (some byte) none)) ≡ true
+            → (covered ≡ true → Here)
+            → (is_some before ≡ true) ⊎ Here
+        either_piece (some _) _ _ _ _ = inl refl
+        either_piece none true _ _ here = inr (here refl)
+        either_piece none false _ never _ = absurd (cc only never)
+
+  pub words_are_written : {old new : Builder} (done : ℕ)
+      → value.size ≤ done
+      → WritesWords old new to value done
+      → WritesSome old new to value λ _ _ _. Unit
+  words_are_written _ all (depth, moves) = (depth,
+      moves_less nothing _ _ _ moves λ _ _ _ needs.
+        (needs, λ _ same. same, λ _ may. may, λ _ _ _ written i n below _. written i n below omega))
+
+  pub pieces_are_written : {old new : Builder} (run : Run)
+      → value.source ≡ Source.Pieces run
+      → WritesPieces old new to value run.len
+      → WritesSome old new to value λ _ _ _. Unit
+  pieces_are_written run source (depth, moves) = (depth,
+      moves_less nothing _ _ _ moves λ world regs _ needs. (needs, λ _ same. same, λ _ may. may,
+        λ _ _ _ written i n below _ found.
+          written i n below
+            (rw (source, all_pieces world.pieces run) (ap is_some (rw source at found))) found))
+
+  pub stores_registers :
+      {old new : Builder} → WritesSome old new to value (λ _ _ _. Unit) → Stores old new to value
+  stores_registers (depth, moves) = (depth,
+      moves_less nothing _ _ _ moves λ _ _ _ needs. ((needs.0, needs.1), λ _ same. same,
+        λ _ may. may, λ _ _ _ written. record { each = λ i n below. written i n below tt }))
+
+-- ## A value in memory
+
+pub copies_in_place :
+    (out : Builder) (to from : Addr) (size : ℕ) → to ≡ from → CopiesMemory out out to from size
+copies_in_place out _ _ _ same = rw same (refl,
+    moves_less nothing _ _ _ (moves_nothing nothing Nowhere (λ _ _. Unit) (no_code out)) λ _ _ _ _.
+      (tt, λ _ kept. kept, λ _ never. absurd never, λ _ _ _ (_, stays) _ _. rw stays refl))
+
+pub copies_memory :
+    {old new : Builder} {MayOverlap : Type 0} (to from : Addr) (size : ℕ) (apart : Bool)
+    → (MayOverlap → apart ≡ false)
+    → new.depth ≡ old.depth
+    → Writes old new (Instructions [ Inst.Copy to from size apart ])
+    → CopiesWhen old new MayOverlap to from size
+unfolding effect load store
+copies_memory to from size apart is_apart depth written = (depth,
+    moves_once (Inst.Copy to from size apart) nothing _ _ _ written (λ _. refl)
+      λ world regs are_bytes (can_load, may_write, sides).
+        let source = address_at world regs from in
+        let target = address_at world regs to in
+        let may : ltb (source + size) (2 ^ 64)
+              && ltb (target + size) (2 ^ 64)
+              && (not apart || leb (target + size) source || leb (source + size) target)
+            ≡ true =
+          elim sides [
+            | inl may_overlap ↦ grind_qf only (can_load.0.0, may_write.0, is_apart may_overlap)
+            | inr disjoint ↦ grind_qf only (can_load.0.0, may_write.0, disjoint)
+          ] in
+        rw (may, is_allowed can_read world.memory source size can_load.0,
+            is_allowed can_write world.memory target size may_write)
+          (record {
+            registers = λ _ _ _. refl;
+            memory = λ it.
+                by_cases (in_range (range target size) it) (λ here. inr (inr here))
+                  λ outside.
+                    inl (
+                      store_bytes_outside world.memory.at size target _ it (grind_qf only outside));
+            are_bytes = store_bytes-lt world.memory.at size target _ are_bytes;
+          },
+            λ i below.
+              store_bytes_inside world.memory.at size target _ i below
+              ∙ byte_of_load size source i world.memory.at are_bytes below))
+
+mod _ (old : Builder) (from : Addr) (start size : ℕ)
+    (known : is_earlier_address (count old) from ≡ true) where
+  abbrev in_memory : Value
+  in_memory = record { source = Source.Memory from; start = start; size = size }
+
+  found_at : (found : Builder) (world : World) (regs last : Regs) (at : Addr)
+      → IsReadable world regs in_memory
+      → Keeps old found regs last
+      → address_at world last at ≡ (address_at world last from + start) % 2 ^ 64
+      → address_at world last at ≡ address_at world regs from + start
+  found_at _ world regs last _ readable kept address = omega only (readable.0.0, address,
+      kept_address (count old) world.area regs last from known
+        λ register below. kept register (inl below))
+
+  pub stores_memory : {found new : Builder} (to at : Addr)
+      → is_earlier_address (count old) to ≡ true
+      → Advanced old found from start at
+      → CopiesMemory found new to at size
+      → Stores old new to in_memory
+  stores_memory {found} to at earlier advanced (depth, copies) =
+      let address = always_in _ advanced.1 in
+      (depth ∙ (computing_advances address).1,
+        computes_then _ _ _ address copies (λ _ _ _ _ _ _. tt)
+          λ world regs last _ (readable, may_write, sides) kept there.
+            let source = found_at found world regs last at readable kept there in
+            let target =
+              kept_address (count old) world.area regs last to earlier
+                λ register below. kept register (inl below) in
+            record {
+              needs = rw (source, target, advanced.0) (readable, may_write, sides);
+              may = λ _ may. rw target at may;
+              gives = λ _ _ _ copied. record {
+                each = λ i n below byte.
+                    rw (source, target) at (copied i below) ∙ some-injective _ n byte;
+              };
+            })
+
+  pub stores_apart : {found new : Builder} (to at : Addr)
+      → is_earlier_address (count old) to ≡ true
+      → Advanced old found from start at
+      → CopiesApart found new to at size
+      → StoresApart old new to in_memory
+  stores_apart {found} to at earlier advanced (depth, copies) =
+      let address = always_in _ advanced.1 in
+      (depth ∙ (computing_advances address).1,
+        computes_then _ _ _ address copies (λ _ _ _ _ _ _. tt)
+          λ world regs last _ (readable, may_write, apart) kept there.
+            let source = found_at found world regs last at readable kept there in
+            let target =
+              kept_address (count old) world.area regs last to earlier
+                λ register below. kept register (inl below) in
+            record {
+              needs = rw (source, target) (readable, may_write, inr (apart _ refl));
+              may = λ _ may. rw target at may;
+              gives = λ _ _ _ copied. record {
+                each = λ i n below byte.
+                    rw (source, target) at (copied i below) ∙ some-injective _ n byte;
+              };
+            })
+
+  pub spills_memory : {new : Builder} (at : Addr)
+      → Advanced old new from start at
+      → is_earlier_address (count new) at ≡ true
+      → Spills old new in_memory at
+  spills_memory {new} at advanced earlier =
+      let address = always_in _ advanced.1 in
+      (earlier,
+        moves_less nothing _ _ _ (moves_by_computing address nothing Nowhere)
+          λ world regs _ readable. (λ _ _ _. tt, λ _ same. same, λ _ may. may,
+            λ last _ _ (same, kept, there).
+              let source = found_at new world regs last at readable kept there in
+              rw (source, same)
+                (inl refl, record { each = λ _ n _ byte. some-injective _ n byte })))
+
+-- ## Temporaries
+
+pub names_no_register : (at : Addr) (register : ℕ)
+    → is_in_area at ≡ true
+    → at.index ≡ Index.None
+    → mentions at register ≡ false
+names_no_register record { base = Base.Area; .. } _ _ plain = rw plain refl
+names_no_register record { base = Base.Reg _; .. } _ never _ = absurd (cc only never)
+
+area_is_earlier : (next : ℕ) (at : Addr)
+    → is_in_area at ≡ true
+    → at.index ≡ Index.None
+    → is_earlier_address next at ≡ true
+area_is_earlier _ record { base = Base.Area; .. } _ plain = rw plain refl
+area_is_earlier _ record { base = Base.Reg _; .. } never _ = absurd (cc only never)
+
+needs_no_copy : (world : World) (regs : Regs) (value : Value) (to : Addr)
+    → in_registers value ≡ true
+    → CanCopy world regs value to
+needs_no_copy _ _ record { source = Source.Memory _; .. } _ never = absurd (cc only never)
+needs_no_copy _ _ record { source = Source.Bits _; .. } _ _ = tt
+needs_no_copy _ _ record { source = Source.Pieces _; .. } _ _ = tt
+
+pub not_in_memory : (value : Value)
+    → ((at : Addr) → ¬ (value.source ≡ Source.Memory at))
+    → in_registers value ≡ true
+not_in_memory record { source = Source.Memory at; .. } other = absurd (other at refl)
+not_in_memory record { source = Source.Bits _; .. } _ = refl
+not_in_memory record { source = Source.Pieces _; .. } _ = refl
+
+pub stores_anywhere : {old new : Builder} (to : Addr) (value : Value)
+    → in_registers value ≡ true
+    → Stores old new to value
+    → StoresApart old new to value
+stores_anywhere to value inside (depth, moves) = (depth,
+    moves_less nothing _ _ _ moves λ world regs _ (readable, may_write, _). ((readable, may_write,
+        needs_no_copy world regs value to inside),
+      λ _ same. same, λ _ may. may, λ _ _ _ matches. matches))
+
+pub spills_registers : {old reserved new : Builder} (value : Value) (at : Addr)
+    → in_registers value ≡ true
+    → Reserves old reserved (max value.size 1) at
+    → Stores reserved new at value
+    → Spills old new value at
+spills_registers {old} {new = new} value at inside ((in_area, plain), reserves) (depth, stores) =
+    (area_is_earlier (count new) at in_area plain,
+      moves_in_scratch (
+        moves_then _
+          (moves_less nothing (InScratch old new) (λ world regs. IsReadable world regs value) _
+            reserves λ _ _ _ _. (tt, λ _ same. same, λ _ never. absurd never, λ _ _ _ given. given))
+          stores
+          λ world regs _ _ _ readable _ ((same_regs, same_bytes), taken, _).
+            let scratch = taken omega in
+            let start = address_at world regs at in
+            rw (same_regs, same_bytes)
+              (record {
+                needs = (readable,
+                    rw (← add-zero start) (
+                      allows_part can_write world.memory start _ 0 value.size scratch.can_write
+                        omega),
+                    needs_no_copy world regs value at inside);
+                may = λ _ may. grind_qf only (may, scratch.is_above, scratch.is_below, depth);
+                gives = λ last _ _ matches.
+                    let place = same_address world.area regs last at λ register uses.
+                      absurd (cc only (uses, names_no_register at register in_area plain)) in
+                    rw place
+                      (inr (omega only (scratch.is_above, scratch.is_below),
+                          record {
+                            is_above = scratch.is_above;
+                            is_below = omega only (scratch.is_below, depth);
+                            is_aligned = scratch.is_aligned;
+                            can_write = rw (← add-zero start) (
+                                allows_part can_write world.memory start _ 0 _ scratch.can_write
+                                  omega);
+                          }),
+                        matches);
+              })))
+
+-- ## Whole words
+
+mod _ (value : Value) (to next : Addr) (both : Long) {old read found : Builder}
+    (known : IsKnown old value) (earlier : is_earlier_address (count old) to ≡ true)
+    (reads : ReadsLong old read value both) (advanced : Advanced read found to 8 next) where
+  abbrev Found : World → Regs → Type 0
+  Found world regs =
+      (IsReadable world regs value
+        → value.size ≤ 16
+        → IsLongOf world regs value (operand regs both.low) (operand regs both.high))
+      × (address_at world regs next ≡ (address_at world regs to + 8) % 2 ^ 64)
+
+  finds : ComputesWhen old found (λ world regs. IsReadable world regs value) Found
+  finds =
+      then_when _ _ reads (always_in _ advanced.1) (λ _ _ readable. (readable, λ _. tt))
+        λ _ _ is_read address. (is_read, address)
+
+  abbrev Stored : World → Regs → Regs → Bytes → Type 0
+  Stored world regs _ new_bytes =
+      let at = address_at world regs to in
+      (i : ℕ)
+      → i < value.size
+      → new_bytes (at + i) ≡ word_bytes (operand regs both.low + 2 ^ 64 * operand regs both.high) i
+
+  abbrev WritesBoth : Builder → Type 0
+  WritesBoth new =
+      WritesTo found new to (padded value.size)
+        (λ world regs.
+          CanWrite world (address_at world regs to) (padded value.size)
+          × (operand regs both.low < 2 ^ 64)
+          × (address_at world regs next ≡ (address_at world regs to + 8) % 2 ^ 64))
+        Stored
+
+  whole_words : {new : Builder}
+      → value.size ≤ 16
+      → WritesBoth new
+      → (new.depth ≡ old.depth)
+        × Moves old new nothing
+            (λ world regs it.
+              in_range (range (address_at world regs to) (padded value.size)) it ≡ true)
+            (λ world regs.
+              IsReadable world regs value
+              × CanWrite world (address_at world regs to) (padded value.size))
+            λ world regs _ new_bytes.
+              Matches world regs value λ i. new_bytes (address_at world regs to + i)
+  whole_words small (depth, writes) =
+      let advances = computing_advances finds in
+      let same =
+        λ (world : World) (regs last : Regs) (whole : IsStart old.pieces world.pieces)
+            (kept : Keeps old found regs last).
+          kept_value old value world regs last world.memory.at known whole
+            (λ register below. kept register (inl below)) (λ it. it) λ _ _ _ _. refl in
+      (depth ∙ advances.1,
+        computes_then _ _ _ finds writes
+          (λ world regs last whole needs kept.
+            (same world regs last (starts_earlier advances.0 whole) kept).readable needs.0)
+          λ world regs last whole needs kept (is_read, address).
+            let listed = starts_earlier advances.0 (starts_earlier writes.advances whole) in
+            let alike = same world regs last listed kept in
+            let long = is_read (alike.readable needs.0) small in
+            let place =
+              kept_address (count old) world.area regs last to earlier
+                λ register below. kept register (inl below) in
+            record {
+              needs = (rw place needs.1, long.are_words.0, address);
+              may = λ _ may. rw place at may;
+              gives = λ _ _ _ stored. record {
+                each = λ i n inside byte.
+                    rw place at (stored i inside)
+                    ∙ long.matches.each i n inside (alike.bytes i inside ∙ byte);
+              };
+            })
+
+  pub stores_one_word : {new : Builder}
+      → value.size ≤ 8
+      → StoresWord found new Width.W64 to both.low
+      → StoresWhole old new to value
+  stores_one_word short (depth, stores) (some_bytes, small) =
+      let room : padded value.size ≡ 8 = omega in
+      whole_words small (depth,
+        moves_less nothing _ _ _ stores λ world regs _ (may, fits, _). (rw room at may,
+          λ _ same. same, λ _ inside. rw room inside,
+          λ _ _ _ stored i below.
+            rw stored (store_bytes_inside world.memory.at 8 _ _ i omega)
+            ∙ sym ((byte_of_two _ (operand regs both.high) i fits).0 omega)))
+
+  pub stores_two_words : {first new : Builder}
+      → 8 < value.size
+      → (is_earlier_address (count found) next ≡ true) × (is_earlier (count found) both.high ≡ true)
+      → StoresWord found first Width.W64 to both.low
+      → StoresWord first new Width.W64 next both.high
+      → StoresWhole old new to value
+  stores_two_words long (has_next, has_high) (depth, low) (level, high) (_, small) =
+      let room : padded value.size ≡ 16 = omega in
+      whole_words small (level ∙ depth,
+        moves_then _
+          (moves_less nothing _ _ _ low λ world regs _ (may, _, _).
+            let at = address_at world regs to in
+            (rw (← add-zero at) (allows_part can_write world.memory at _ 0 8 may omega),
+              λ _ same. same, λ _ inside. grind_qf only (inside, room), λ _ _ _ stored. stored))
+          high
+          λ world regs later bytes _ (may, fits, address) spares stored.
+            let at = address_at world regs to in
+            let kept = λ (register : ℕ) (below : register < count found).
+              spares.registers register (inl below) refl in
+            let place : address_at world later next ≡ at + 8 =
+              kept_address (count found) world.area regs later next has_next kept
+              ∙ omega only (address, may.0, room) in
+            let word = kept_word (count found) regs later both.high has_high kept in
+            record {
+              needs = rw place (allows_part can_write world.memory at _ 8 8 may omega);
+              may = λ _ inside. grind_qf only (rw place at inside, room);
+              gives = λ _ _ _ again i below.
+                  let two = λ (k : ℕ). byte_of_two _ (operand regs both.high) k fits in
+                  let upper = operand regs both.high in
+                  rw (again, place, word)
+                    (by_cases (ltb i 8)
+                      (λ is_low.
+                        let under : i < 8 = grind_qf only is_low in
+                        store_bytes_outside bytes 8 (at + 8) upper (at + i) (inl omega)
+                        ∙ ap (λ (it : Bytes). it (at + i)) stored
+                        ∙ store_bytes_inside world.memory.at 8 at _ i under
+                        ∙ sym ((two i).0 under))
+                      λ is_high.
+                        let same : 8 + (i - 8) ≡ i = grind_qf only is_high in
+                        let there : at + 8 + (i - 8) ≡ at + i = omega in
+                        rw there at (store_bytes_inside bytes 8 (at + 8) upper (i - 8) omega)
+                        ∙ sym (rw same at (two (i - 8)).1));
+            })
+
+pub spills_whole_words : {old reserved new : Builder} (value : Value) (at : Addr)
+    → (0 < value.size) × (value.size ≤ 16)
+    → Reserves old reserved (max value.size 1) at
+    → StoresWhole reserved new at value
+    → Spills old new value at
+spills_whole_words {old} {new = new} value at small ((in_area, plain), reserves) whole =
+    let (depth, stores) = whole small in
+    let size : max value.size 1 ≡ value.size = omega only small in
+    (area_is_earlier (count new) at in_area plain,
+      moves_in_scratch (
+        moves_then _
+          (moves_less nothing (InScratch old new) (λ world regs. IsReadable world regs value) _
+            reserves λ _ _ _ _. (tt, λ _ same. same, λ _ never. absurd never, λ _ _ _ given. given))
+          stores
+          λ world regs _ _ _ readable _ ((same_regs, same_bytes), taken, _).
+            let scratch = rw size at (taken omega) in
+            rw (same_regs, same_bytes)
+              (record {
+                needs = (readable, scratch.can_write);
+                may = λ _ may. grind_qf only (may, scratch.is_above, scratch.is_below, depth);
+                gives = λ last _ _ matches.
+                    let place = same_address world.area regs last at λ register uses.
+                      absurd (cc only (uses, names_no_register at register in_area plain)) in
+                    rw place
+                      (inr (omega only (scratch.is_above, scratch.is_below, small),
+                          record {
+                            is_above = scratch.is_above;
+                            is_below = omega only (scratch.is_below, depth);
+                            is_aligned = scratch.is_aligned;
+                            can_write = scratch.can_write;
+                          }),
+                        matches);
+              })))

@@ -1,0 +1,748 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Plain loads and stores, the cache, and stores reaching memory.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Platform use Event
+from RattleFunction.Agreement use Encodes, has_byte
+from RattleFunction.Cache use Purpose, no_updates
+from RattleFunction.Operations use is_readable
+from RattleFunction.Processor use Access, Processor, atomic, in_cache, reads, updates, writes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use HoldsTables, TablesGrow, is_cache_word
+from RattleLanguage.Options use all, any, is_some
+from RattleLanguage.Value use BlockId, Provenance
+from RattleMachine.History use History
+from RattleMachine.World use Sleeper
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, IsLocked, IsWithin, Patch, Permits, Store, after_action, assigned,
+    loads, locks, no_patch, patched, seen_by, stores, through, written_by
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Proofs.Foresight use IsFirstDue, Retags, Tag, Tags, keeps_tags
+from RattleThreads.Proofs.Landing.Laws use
+    Lands, calm_sees_flat, lands_acted, lands_landed, lands_leaked, lands_reshaped
+from RattleThreads.Proofs.Protocol use Reserve
+from RattleThreads.Proofs.Sharing.Aside use aside_along
+from RattleThreads.Proofs.Sharing.Blocks use block_at, encodes_grows
+from RattleThreads.Proofs.Sharing.Effect use
+    Effect, held_write_is_taken, holds_write, is_untouched, others_stay
+from RattleThreads.Proofs.Sharing.Invariant use
+    Core, Global, HasBytes, Present, Settled, Shared, ghost_of, global_of, ledger_of, shared_with,
+    writes_to
+from RattleThreads.Proofs.Sharing.Rights use
+    MayLoad, MayStore, cache_is_unreadable, either_true, from_outside, load_is_calm,
+    load_is_not_aside, loader_is_alone, may_store, stored_is_inside, storer_holds, storer_may_load,
+    to_held, to_private
+from RattleThreads.Proofs.Sharing.Space use
+    both_true, byte_is_mapped, is_outside, locals_are_off_stack, locals_owner, stack_owner
+from RattleThreads.Proofs.Sharing.Sync use assigned_cases, same_settled
+from RattleThreads.Proofs.SharingLaws use
+    Local, ReadsAlone, RetagsFor, Whole, cache_of, rights_of, with_local
+from RattleThreads.Runs use is_buffered
+from RattleTrees.Tree use step
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Buffers
+
+mod _ {A : Type 0} (test : A → Bool) where
+  any_joined : (front back : List A) → any test (front ++ back) ≡ any test front || any test back
+  any_joined [] _ = refl
+  any_joined (_ ∷ rest) back = grind_qf only (any_joined rest back)
+
+  all_joined : (front back : List A) → all test (front ++ back) ≡ all test front && all test back
+  all_joined [] _ = refl
+  all_joined (_ ∷ rest) back = grind_qf only (all_joined rest back)
+
+pub patched_cases : (patch : Patch) (address : ℕ)
+    → ((n : ℕ) × (patch address ≡ some n) × ((old : ℕ → ℕ) → patched patch old address ≡ n))
+      ⊎ ((patch address ≡ none) × ((old : ℕ → ℕ) → patched patch old address ≡ old address))
+patched_cases patch address = go (patch address) refl
+  where
+    go : (found : Option ℕ)
+        → patch address ≡ found
+        → ((n : ℕ) × (patch address ≡ some n) × ((old : ℕ → ℕ) → patched patch old address ≡ n))
+          ⊎ ((patch address ≡ none) × ((old : ℕ → ℕ) → patched patch old address ≡ old address))
+    go (some n) found = inl (n, found, λ _. rw found)
+    go none missing = inr (missing, λ _. rw missing)
+
+abbrev stores_byte : (address : ℕ) → Store → Bool
+stores_byte address it = ltb (patched it.patch (λ _. 0) address) 256
+
+abbrev stores_at : (address : ℕ) → Store → Bool
+stores_at address it = is_some (it.patch address)
+
+through_is_byte : (buffer : List Store) (ram : ℕ → ℕ) (address : ℕ)
+    → ram address < 256
+    → all (stores_byte address) buffer ≡ true
+    → through buffer ram address < 256
+through_is_byte [] _ _ small _ = small
+through_is_byte (oldest ∷ rest) ram address small each =
+    through_is_byte rest (patched oldest.patch ram) address (grind_qf only (small, each))
+      (both_true (stores_byte address oldest) _ each).1
+
+pub seen_is_byte : (real : Buffered)
+    → HasBytes real
+    → (id : ThreadId) (address : ℕ) → seen_by real id address < 256
+seen_is_byte real small id address =
+    through_is_byte (real.buffers id) real.ram address (small.in_ram address)
+      (small.in_buffers id address)
+
+mod _ (real : Buffered) (id : ThreadId) where
+  rebuffered_bytes : (ram : ℕ → ℕ) (buffer : List Store)
+      → HasBytes real
+      → ((address : ℕ) → ram address < 256 × (all (stores_byte address) buffer ≡ true))
+      → HasBytes (record { ram = ram; buffers = assigned real.buffers id buffer })
+  rebuffered_bytes _ buffer small each = record {
+    in_ram = λ address. (each address).0;
+    in_buffers = λ other address. elim (assigned_cases real.buffers id buffer other) [
+      | inl (_, same) ↦ ap (all (stores_byte address)) same ∙ (each address).1
+      | inr (_, same) ↦ ap (all (stores_byte address)) same ∙ small.in_buffers other address
+    ];
+  }
+
+  rebuffered_at : (buffer : List Store) (other : ThreadId) (address : ℕ)
+      → any (stores_at address) (assigned real.buffers id buffer other) ≡ true
+      → (is_buffered real other address ≡ true)
+        ⊎ ((other ≡ id) × (any (stores_at address) buffer ≡ true))
+  rebuffered_at buffer other address waiting = elim (assigned_cases real.buffers id buffer other) [
+    | inl (is_me, same) ↦ inr (is_me, sym (ap (any (stores_at address)) same) ∙ waiting)
+    | inr (_, same) ↦ inl (sym (ap (any (stores_at address)) same) ∙ waiting)
+  ]
+
+  pub action_keeps_bytes : (action : Action)
+      → CanAct real id action
+      → HasBytes real
+      → HasBytes (after_action real id action)
+  action_keeps_bytes (loads _) _ small = small
+  action_keeps_bytes (stores it) can small =
+      rebuffered_bytes real.ram (real.buffers id ++ [ it ]) small λ address. (small.in_ram address,
+        all_joined (stores_byte address) (real.buffers id) [ it ]
+          ∙ grind_qf only (small.in_buffers id address,
+              can.writes_bytes address (patched it.patch (λ _. 0) address)))
+  action_keeps_bytes (locks _ new) can small = record {
+    in_ram = λ address.
+        grind_qf only
+          (small.in_ram address, can.writes_bytes address (patched new real.ram address));
+    in_buffers = small.in_buffers;
+  }
+
+  pub buffered_after : (action : Action) (other : ThreadId) (address : ℕ)
+      → is_buffered (after_action real id action) other address ≡ true
+      → (is_buffered real other address ≡ true)
+        ⊎ ((other ≡ id) × (is_some (written_by action address) ≡ true) × ¬ (IsLocked action))
+  buffered_after (loads _) _ _ waiting = inl waiting
+  buffered_after (locks _ _) _ _ waiting = inl waiting
+  buffered_after (stores it) other address waiting =
+      elim (rebuffered_at (real.buffers id ++ [ it ]) other address waiting) [
+        | inl old ↦ inl old
+        | inr (same, found) ↦
+            elim (either_true (is_buffered real id address) _
+              (sym (any_joined (stores_at address) (real.buffers id) [ it ]) ∙ found)) [
+                | inl old ↦ inl (ap (λ thread. is_buffered real thread address) same ∙ old)
+                | inr new ↦ inr (same, grind_qf only new, λ never. never)
+              ]
+      ]
+
+mod _ {processor : Processor} (build : Build processor) where
+  pub core_rebuffered : (g : Global processor) (history : History) (real : Buffered) (tags : Tags)
+      → Core build g
+      → Lands real tags (record (ledger_of build g) { history = history })
+      → HasBytes real
+      → ((id : ThreadId) (address : ℕ)
+          → is_buffered real id address ≡ true
+          → (is_buffered g.real id address ≡ true)
+            ⊎ ((block : BlockId) × (has_byte address (block_at g.memory block) ≡ true)
+                × ((block_at g.memory block).writable ≡ true)))
+      → Core build (record g { history = history; real = real; tags = tags })
+  core_rebuffered _ _ _ _ core holds small sources = record {
+    space = core.space;
+    landing = holds;
+    encodes = core.encodes;
+    has_bytes = core.has_bytes;
+    has_image = core.has_image;
+    has_cache = core.has_cache;
+    aside = core.aside;
+    buffered = λ id address waiting. elim (sources id address waiting) [
+      | inl old ↦ core.buffered id address old
+      | inr new ↦ inl new
+    ];
+    real_bytes = small;
+    held_writable = core.held_writable;
+    unborn = core.unborn;
+  }
+
+  present_rebuffered :
+      (g : Global processor) (real : Buffered) (tags : Tags) {id : ThreadId} {own : Local processor}
+      → Present build g id own
+      → Present build (record g { real = real; tags = tags }) id own
+  present_rebuffered g real tags it = record {
+    settled = same_settled build g (record g { real = real; tags = tags }) it.settled;
+    has_held = it.has_held;
+    well_formed = it.well_formed;
+    holds_tables = it.holds_tables;
+    others_update = it.others_update;
+    becomes = it.becomes;
+    shorter = it.shorter;
+    flags = it.flags;
+    statics = it.statics;
+    contents = it.contents;
+    claimed = it.claimed;
+    touched_visible = it.touched_visible;
+  }
+
+  mod _ (whole : Whole processor) (shared : Shared build whole) where
+    pub shared_ignores : (sleepers : List Sleeper) (trace : List Event)
+        → Shared build (record whole { world.sleepers = sleepers; world.trace = trace })
+    shared_ignores _ _ = record {
+      ghost = shared.ghost;
+      core = shared.core;
+      present = shared.present;
+    }
+
+    pub shared_has_image : (id : ThreadId) (address n : ℕ)
+        → build.host.image.bytes address ≡ some n
+        → (build.host.is_loaded address ≡ true)
+          × n < 256
+          × (seen_by whole.real id address ≡ n)
+          × ReadsAlone build whole id address
+    shared_has_image id address n found =
+        let g = global_of whole shared.ghost in
+        let mine : MayLoad build g id address = from_outside (rw found) in
+        (shared.core.space.laid_out.image_is_loaded address (ap is_some found),
+          omega (shared.core.has_image address n found, shared.core.has_bytes address),
+          calm_sees_flat g.real g.tags (ledger_of build g) shared.core.landing id address
+              (load_is_calm build g shared.core address id mine)
+            ∙ shared.core.has_image address n found,
+          loader_is_alone build whole shared id address mine)
+
+    pub shared_on_idle_action : (id : ThreadId) (action : Action) (tags : Tags)
+        → IsWithin (written_by action) (λ _. false)
+        → CanAct whole.real id action
+        → RetagsFor build whole id action tags
+        → Shared build (record whole { real = after_action whole.real id action; tags = tags })
+    shared_on_idle_action id action tags is_idle can retags =
+        let g = global_of whole shared.ghost in
+        let real = after_action whole.real id action in
+        record {
+          ghost = shared.ghost;
+          core =
+              core_rebuffered g g.history real tags shared.core
+                (lands_reshaped real tags
+                  (record (ledger_of build g) { flat = patched (written_by action) g.flat })
+                  (lands_acted g.real g.tags (ledger_of build g) shared.core.landing id action _
+                    tags can retags
+                    λ address is_written. absurd (false≢true (is_idle address is_written)))
+                  (ledger_of build g)
+                  (record {
+                    history = refl;
+                    flat = λ address. grind_qf only (is_idle address);
+                    held = λ _ _ found. found;
+                    means = λ _ _ it. it;
+                    one_place = λ address a b. shared.core.space.disjoint a b address;
+                    gained = λ _ _ has. inl has;
+                    lost = λ _ _ has. inl has;
+                  }))
+                (action_keeps_bytes whole.real id action can shared.core.real_bytes)
+                λ other address waiting.
+                  elim (buffered_after whole.real id action other address waiting) [
+                    | inl old ↦ inl old
+                    | inr (_, is_written, _) ↦ absurd (false≢true (is_idle address is_written))
+                  ];
+          present =
+              λ other own found. present_rebuffered g real tags (shared.present other own found);
+        }
+
+    shared_shrunk : (id : ThreadId) (ram : ℕ → ℕ) (buffer : List Store) (tags : Tags)
+        → let real : Buffered = record {
+          ram = ram;
+          buffers = assigned whole.real.buffers id buffer;
+        } in
+          Lands real tags (ledger_of build (global_of whole shared.ghost))
+          → ((address : ℕ) → ram address < 256 × (all (stores_byte address) buffer ≡ true))
+          → ((address : ℕ)
+              → any (stores_at address) buffer ≡ true
+              → is_buffered whole.real id address ≡ true)
+          → Shared build (record whole { real = real; tags = tags })
+    shared_shrunk id ram buffer tags holds small fewer =
+        let g = global_of whole shared.ghost in
+        let real : Buffered = record {
+          ram = ram;
+          buffers = assigned whole.real.buffers id buffer;
+        } in
+        record {
+          ghost = shared.ghost;
+          core =
+              core_rebuffered g g.history real tags shared.core holds
+                (rebuffered_bytes whole.real id ram buffer shared.core.real_bytes small)
+                λ other address waiting.
+                  elim (rebuffered_at whole.real id buffer other address waiting) [
+                    | inl old ↦ inl old
+                    | inr (same, found) ↦ inl (
+                        ap (λ thread. is_buffered whole.real thread address) same
+                        ∙ fewer address found)
+                  ];
+          present =
+              λ other own found. present_rebuffered g real tags (shared.present other own found);
+        }
+
+    pub shared_on_landing :
+        (id : ThreadId) (oldest : Store) (rest : List Store) (first : Tag) (others : List Tag)
+        → whole.real.buffers id ≡ oldest ∷ rest
+        → whole.tags id ≡ first ∷ others
+        → IsFirstDue whole.tags first
+        → Shared build (record whole {
+          real = record {
+            ram = patched oldest.patch whole.real.ram;
+            buffers = assigned whole.real.buffers id rest;
+          };
+          tags = assigned whole.tags id others;
+        })
+    shared_on_landing id oldest rest first others has_buffer has_tags is_due =
+        shared_shrunk id (patched oldest.patch whole.real.ram) rest (assigned whole.tags id others)
+          (lands_landed whole.real whole.tags (ledger_of build (global_of whole shared.ghost))
+            shared.core.landing id oldest rest first others has_buffer has_tags is_due)
+          (λ address. grind_qf only (shared.core.real_bytes.in_ram address,
+            sym (ap (all (stores_byte address)) has_buffer)
+              ∙ shared.core.real_bytes.in_buffers id address))
+          λ address found. ap (any (stores_at address)) has_buffer ∙ grind_qf only found
+
+    pub shared_on_leak :
+        (id : ThreadId) (older : List Store) (patch : Patch) (newer : List Store) (stays : Bool)
+        → whole.real.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
+        → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
+        → Shared build (record whole {
+          real = record {
+            ram = patched patch whole.real.ram;
+            buffers = assigned whole.real.buffers id (
+                older ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer);
+          };
+        })
+    shared_on_leak id older patch newer stays has_buffer is_apart =
+        let before : List Store = record { patch = patch; is_unordered = true } ∷ newer in
+        let after : List Store =
+          record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer in
+        shared_shrunk id (patched patch whole.real.ram) (older ++ after) whole.tags
+          (lands_leaked whole.real whole.tags (ledger_of build (global_of whole shared.ghost))
+            shared.core.landing id older patch newer stays has_buffer is_apart)
+          (λ address. grind_qf only (shared.core.real_bytes.in_ram address,
+            all_joined (stores_byte address) older after,
+            sym (
+                ap (all (stores_byte address)) has_buffer
+                ∙ all_joined (stores_byte address) older before)
+              ∙ shared.core.real_bytes.in_buffers id address))
+          λ address found.
+            ap (any (stores_at address)) has_buffer
+            ∙ any_joined (stores_at address) older before
+            ∙ grind_qf only (sym (any_joined (stores_at address) older after) ∙ found)
+
+  -- ## An action on bytes that the thread has to itself, or a locked one on the cache
+
+  abbrev pub acted :
+      Global processor → ThreadId → Action → Tags → processor.Tables → Global processor
+  acted g id action tags tables = record g {
+    real = after_action g.real id action;
+    tags = tags;
+    tables = tables;
+    flat = patched (written_by action) g.flat;
+  }
+
+  mod _ (g : Global processor) (core : Core build g) (id : ThreadId) (action : Action) (tags : Tags)
+      (tables : processor.Tables)
+      (updated : (tables ≡ g.tables)
+        ⊎ ((purpose : Purpose) × (cache_of build).Update purpose g.tables tables))
+      (allowed : (address : ℕ)
+        → is_some (written_by action address) ≡ true
+        → MayStore build g id address
+          ⊎ ((in_cache build.host.image address ≡ true) × IsLocked action)) where
+    described : (it : Provenance)
+        → (cache_of build).Describes g.tables it
+        → (cache_of build).Describes tables it
+    described it before = elim updated [
+      | inl same ↦ subst (λ new. (cache_of build).Describes new it) (sym same) before
+      | inr (purpose, step) ↦
+          (cache_of build).stays_described purpose g.tables tables it step before
+    ]
+
+    written_cases : (address : ℕ)
+        → (patched (written_by action) g.flat address ≡ g.flat address)
+          ⊎ MayStore build g id address
+          ⊎ (in_cache build.host.image address ≡ true)
+    written_cases address = elim (patched_cases (written_by action) address) [
+      | inr (_, same) ↦ inl (same g.flat)
+      | inl (_, found, _) ↦ elim (allowed address (ap is_some found)) [
+        | inl mine ↦ inr (inl mine)
+        | inr (cached, _) ↦ inr (inr cached)
+      ]
+    ]
+
+    cache_is_outside :
+        (address : ℕ) → in_cache build.host.image address ≡ true → is_outside build address ≡ true
+    cache_is_outside _ cached = grind_qf only cached
+
+    in_block_cases : (block : BlockId) (address : ℕ)
+        → has_byte address (block_at g.memory block) ≡ true
+        → (patched (written_by action) g.flat address ≡ g.flat address)
+          ⊎ (writes_to (g.held id) block address ≡ true)
+    in_block_cases block address has = elim (written_cases address) [
+      | inl same ↦ inl same
+      | inr (inl mine) ↦ inr (storer_holds build g core address block has id mine)
+      | inr (inr cached) ↦
+          absurd (false≢true (sym (byte_is_mapped core.space block address has).1 ∙ cached))
+    ]
+
+    pub core_acted : (stamp : ℕ)
+        → CanAct g.real id action
+        → Retags g.tags id stamp
+            (length (g.real.buffers id))
+            (length ((after_action g.real id action).buffers id))
+            tags
+        → ((address : ℕ)
+            → in_cache build.host.image address ≡ true
+            → patched (written_by action) g.flat address ≡ (cache_of build).bytes tables address)
+        → Core build (acted g id action tags tables)
+    core_acted stamp can retags has_cache = record {
+      space = core.space;
+      landing =
+          lands_reshaped (after_action g.real id action) tags
+            (record (ledger_of build g) { flat = patched (written_by action) g.flat })
+            (lands_acted g.real g.tags (ledger_of build g) core.landing id action stamp tags can
+              retags
+              λ address is_written. elim (allowed address is_written) [
+                | inl mine ↦
+                    (load_is_calm build g core address id
+                        (storer_may_load build g core address id mine),
+                      λ block has.
+                        holds_write build g id block address
+                          (storer_holds build g core address block has id mine))
+                | inr (cached, _) ↦
+                    (load_is_calm build g core address id
+                        (from_outside (cache_is_outside address cached)),
+                      λ block has. absurd (false≢true
+                          (sym (byte_is_mapped core.space block address has).1 ∙ cached)))
+              ])
+            (ledger_of build (acted g id action tags tables))
+            (record {
+              history = refl;
+              flat = λ _. refl;
+              held = λ _ _ found. found;
+              means = encodes_grows g.memory g.memory described λ _ real. real;
+              one_place = λ address a b. core.space.disjoint a b address;
+              gained = λ _ _ has. inl has;
+              lost = λ _ _ has. inl has;
+            });
+      encodes = λ block address has. elim (in_block_cases block address has) [
+        | inr wrote ↦ inl (id, wrote)
+        | inl same ↦ elim (core.encodes block address has) [
+          | inl dirty ↦ inl dirty
+          | inr clean ↦ inr (
+              subst
+                (Encodes ((cache_of build).Describes tables) g.memory
+                  ((block_at g.memory block).contents address))
+                (sym same) (encodes_grows g.memory g.memory described (λ _ real. real) _ _ clean))
+        ]
+      ];
+      has_bytes = λ address. elim (patched_cases (written_by action) address) [
+        | inl (n, found, is_n) ↦ omega (is_n g.flat, can.writes_bytes address n found)
+        | inr (_, same) ↦ omega (same g.flat, core.has_bytes address)
+      ];
+      has_image = λ address n found. elim (written_cases address) [
+        | inl same ↦ same ∙ core.has_image address n found
+        | inr (inl mine) ↦ absurd (stored_is_inside build g core address id mine (rw found))
+        | inr (inr cached) ↦
+            absurd
+              (none-ne-some n (sym (core.space.laid_out.cache_is_loaded address cached).1 ∙ found))
+      ];
+      has_cache = has_cache;
+      aside = aside_along build _ core.space.regions core.aside λ address aside.
+          elim (written_cases address) [
+            | inl same ↦ same
+            | inr (inl mine) ↦ absurd (
+                load_is_not_aside build g core address id
+                  (storer_may_load build g core address id mine) aside)
+            | inr (inr cached) ↦ absurd (
+                load_is_not_aside build g core address id
+                  (from_outside (cache_is_outside address cached)) aside)
+          ];
+      buffered = λ other address waiting.
+          elim (buffered_after g.real id action other address waiting) [
+            | inl old ↦ core.buffered other address old
+            | inr (same, is_written, unlocked) ↦ elim (allowed address is_written) [
+              | inl (to_private it) ↦
+                  inr (it.region, ap g.chart.regions same ∙ it.has_region, inl it.on_stack)
+              | inl (to_held block has wrote) ↦
+                  inl (block, has, core.held_writable id block address wrote)
+              | inr (_, locked) ↦ absurd (unlocked locked)
+            ]
+          ];
+      real_bytes = action_keeps_bytes g.real id action can core.real_bytes;
+      held_writable = core.held_writable;
+      unborn = core.unborn;
+    }
+
+    pub action_effect : (region : Region)
+        → g.chart.regions id ≡ some region
+        → Core build (acted g id action tags tables)
+        → Effect build id region g (acted g id action tags tables)
+    action_effect _ has_region after = record {
+      has_region = has_region;
+      others = λ _ _ _. (refl, refl, refl);
+      grows = omega;
+      blocks = λ _. is_untouched refl;
+      misses = λ _ _ _ _ _ missed. missed;
+      in_blocks = λ block address has. elim (in_block_cases block address has) [
+        | inl same ↦ inl (has, refl, same)
+        | inr wrote ↦ inr (core.held_writable id block address wrote,
+            held_write_is_taken build (acted g id action tags tables) id block address after.landing
+              wrote)
+      ];
+      elsewhere = λ address. elim (written_cases address) [
+        | inl same ↦ inl same
+        | inr (inl (to_held block has _)) ↦ inr (inl (block, has))
+        | inr (inl (to_private it)) ↦ inr (
+            inr λ _ owned.
+              grind_qf only
+                (owned, stack_owner core.space id it.region address it.has_region it.on_stack))
+        | inr (inr cached) ↦ inr (
+            inr λ _ owned.
+              grind_qf only
+                (owned, core.space.regions.has_image address (cache_is_outside address cached)))
+      ];
+      tables = updated;
+    }
+
+    pub settled_acted : {region : Region} {spare : Option Reserve}
+        → Settled build g id region spare
+        → Settled build (acted g id action tags tables) id region spare
+    settled_acted {region} settled = record {
+      has_region = settled.has_region;
+      has_spare = settled.has_spare;
+      locals_live = settled.locals_live;
+      locals_zero = λ address among. elim (written_cases address) [
+        | inl same ↦ elim (settled.locals_zero address among) [
+          | inl found ↦ inl found
+          | inr is_zero ↦ inr (same ∙ is_zero)
+        ]
+        | inr (inl (to_held block has _)) ↦ inl (block, has)
+        | inr (inl (to_private it)) ↦ absurd (
+            grind_qf only (it.has_region, it.on_stack, settled.has_region,
+              locals_are_off_stack core.space id region address settled.has_region among))
+        | inr (inr cached) ↦ absurd (
+            grind_qf only (core.space.regions.has_image address (cache_is_outside address cached),
+              locals_owner core.space id region address settled.has_region among))
+      ];
+    }
+
+    pub present_acted : (own : Local processor) (bytes : ℕ → ℕ) (seen : processor.Tables)
+        → Present build g id own
+        → Core build (acted g id action tags tables)
+        → ((address : ℕ) → (bytes address ≡ g.flat address) ⊎ (bytes address ≡ own.bytes address))
+        → HoldsTables processor
+            (setting_of build own.region)
+            seen
+            (patched (written_by action) bytes)
+        → TablesGrow processor (setting_of build own.region) seen tables
+        → Present build
+            (acted g id action tags tables)
+            id
+            (record own { bytes = patched (written_by action) bytes; tables = seen })
+    present_acted own bytes _ it after each holds_tables others_update =
+        let patch = written_by action in
+        let cases : (address : ℕ)
+            → (patched patch bytes address ≡ patched patch g.flat address)
+              ⊎ ((patched patch bytes address ≡ own.bytes address)
+                  × (patched patch g.flat address ≡ g.flat address)) =
+          λ address. grind_qf only (each address) in
+        let stays_equal : (address : ℕ)
+            → own.bytes address ≡ g.flat address
+            → patched patch bytes address ≡ patched patch g.flat address =
+          λ address equal. elim (cases address) [
+            | inl same ↦ same
+            | inr (mine, theirs) ↦ mine ∙ equal ∙ sym theirs
+          ] in
+        record {
+          settled = settled_acted it.settled;
+          has_held = it.has_held;
+          well_formed = record {
+            has_bytes = λ address.
+                omega (cases address, after.has_bytes address, it.well_formed.has_bytes address);
+            has_image = λ address n found. omega (cases address, after.has_image address n found,
+                it.well_formed.has_image address n found);
+            is_mapped = it.well_formed.is_mapped;
+            cache_is_apart = it.well_formed.cache_is_apart;
+            image_is_apart = it.well_formed.image_is_apart;
+            has_statics = it.well_formed.has_statics;
+            are_disjoint = it.well_formed.are_disjoint;
+            owns_stack = it.well_formed.owns_stack;
+          };
+          holds_tables = holds_tables;
+          others_update = others_update;
+          becomes = record {
+            same_addresses = it.becomes.same_addresses;
+            same_stack_blocks = it.becomes.same_stack_blocks;
+            same_private_bytes = λ address kept private.
+                sym
+                  (stays_equal address (sym (it.becomes.same_private_bytes address kept private)));
+          };
+          shorter = it.shorter;
+          flags = it.flags;
+          statics = it.statics;
+          contents = λ block address has real. elim (it.contents block address has real) [
+            | inl stale ↦ inl stale
+            | inr current ↦ inr (current.0, stays_equal address current.1)
+          ];
+          claimed = it.claimed;
+          touched_visible = it.touched_visible;
+        }
+
+  -- The cache is never written through the store buffer.
+  cache_action : (real : Buffered) (id : ThreadId) (access : Access) (action : Action)
+      → is_cache_word build.host.image access ≡ true
+      → Permits (atomic access) action
+      → ((after_action real id action).buffers id ≡ real.buffers id)
+        × ((address : ℕ)
+            → is_some (written_by action address) ≡ true
+            → (in_cache build.host.image address ≡ true) × IsLocked action)
+  cache_action _ _ (reads _) (loads _) _ _ = (refl, λ _ never. absurd (false≢true never))
+  cache_action _ _ (updates _) (locks _ _) is_word permits = (refl,
+      λ address is_written. (grind_qf only (is_word, sym (permits.1 address) ∙ is_written), tt))
+  cache_action _ _ (writes _) _ never _ = absurd (false≢true never)
+  cache_action _ _ _ _ _ never = absurd never
+
+  mod _ (whole : Whole processor) (id : ThreadId) (own : Local processor)
+      (shared : Shared build whole) (found : whole.locals id ≡ some own) where
+    abbrev g : Global processor
+    g = global_of whole shared.ghost
+
+    pub shared_on_action : (action : Action) (tags : Tags)
+        → Permits (rights_of build id own) action
+        → CanAct whole.real id action
+        → RetagsFor build whole id action tags
+        → Shared build (
+            with_local build
+              (record whole { real = after_action whole.real id action; tags = tags })
+              id
+              (record own { bytes = patched (written_by action) own.bytes }))
+    shared_on_action action tags permits can retags =
+        let present = shared.present id own found in
+        let mine : (address : ℕ)
+            → is_some (written_by action address) ≡ true
+            → MayStore build g id address =
+          λ address is_written.
+            may_store build g shared.core id own present address (permits.1 address is_written) in
+        let allowed : (address : ℕ)
+            → is_some (written_by action address) ≡ true
+            → MayStore build g id address
+              ⊎ ((in_cache build.host.image address ≡ true) × IsLocked action) =
+          λ address is_written. inl (mine address is_written) in
+        let keeps_cache : (old : ℕ → ℕ) (address : ℕ)
+            → in_cache build.host.image address ≡ true
+            → patched (written_by action) old address ≡ old address =
+          λ old address cached. elim (patched_cases (written_by action) address) [
+            | inr (_, same) ↦ same old
+            | inl (_, is_n, _) ↦ absurd (
+                stored_is_inside build g shared.core address id (mine address (ap is_some is_n))
+                  (grind_qf only cached))
+          ] in
+        let core =
+          core_acted g shared.core id action tags g.tables (inl refl) allowed _ can retags
+            λ address cached.
+              keeps_cache g.flat address cached ∙ shared.core.has_cache address cached in
+        shared_with build (record whole { real = after_action whole.real id action; tags = tags })
+          (ghost_of (acted g id action tags g.tables)) id _ core
+          (others_stay build shared.core.space
+            (action_effect g shared.core id action tags g.tables (inl refl) allowed own.region
+              present.settled.has_region core)
+            whole.locals λ other theirs _. shared.present other theirs)
+          (present_acted g shared.core id action tags g.tables (inl refl) allowed own own.bytes
+            own.tables present core (λ _. inr refl)
+            (λ address cached.
+              keeps_cache own.bytes address cached ∙ present.holds_tables address cached)
+            present.others_update)
+
+    pub shared_sees_cache : (address : ℕ)
+        → in_cache build.host.image address ≡ true
+        → (seen_by whole.real id address ≡ (cache_of build).bytes whole.tables address)
+          × (cache_of build).bytes whole.tables address < 256
+          × (build.host.image.bytes address ≡ none)
+          × (build.host.is_loaded address && build.host.is_loaded_writable address ≡ true)
+          × (is_readable (setting_of build own.region) own.memory own.touched address ≡ false)
+    shared_sees_cache address cached =
+        let core = shared.core in
+        let present = shared.present id own found in
+        let outside : is_outside build address ≡ true = grind_qf only cached in
+        let loaded = core.space.laid_out.cache_is_loaded address cached in
+        (calm_sees_flat g.real g.tags (ledger_of build g) core.landing id address
+              (load_is_calm build g core address id (from_outside outside))
+            ∙ core.has_cache address cached,
+          omega (core.has_bytes address, core.has_cache address cached), loaded.1,
+          ap₂ ◌&&◌ (core.space.laid_out.writable_is_loaded address loaded.0) loaded.0,
+          cache_is_unreadable build g core id own present address cached)
+
+    pub shared_on_cache_word :
+        (access : Access) (action : Action) (purpose : Purpose) (next : processor.Tables)
+        → is_cache_word build.host.image access ≡ true
+        → Permits (atomic access) action
+        → CanAct whole.real id action
+        → (next ≡ whole.tables) ⊎ (cache_of build).Update purpose whole.tables next
+        → let bytes = patched (written_by action) λ address.
+          cond
+            (in_cache build.host.image address)
+            ((cache_of build).bytes whole.tables address)
+            (own.bytes address) in
+          HoldsTables processor (setting_of build own.region) next bytes
+          → Shared build (
+              with_local build
+                (record whole { real = after_action whole.real id action; tables = next })
+                id
+                (record own { bytes = bytes; tables = next }))
+    shared_on_cache_word access action purpose next is_word permits can step holds_tables =
+        let present = shared.present id own found in
+        let bytes : ℕ → ℕ = λ address.
+          cond (in_cache build.host.image address) ((cache_of build).bytes whole.tables address)
+            (own.bytes address) in
+        let is_flat : (address : ℕ)
+            → in_cache build.host.image address ≡ true
+            → bytes address ≡ g.flat address =
+          λ address cached.
+            ap (λ test. cond test ((cache_of build).bytes whole.tables address) (own.bytes address))
+              cached
+            ∙ sym (shared.core.has_cache address cached) in
+        let facts = cache_action whole.real id access action is_word permits in
+        let allowed : (address : ℕ)
+            → is_some (written_by action address) ≡ true
+            → MayStore build g id address
+              ⊎ ((in_cache build.host.image address ≡ true) × IsLocked action) =
+          λ address is_written. inr (facts.1 address is_written) in
+        let updated : (next ≡ g.tables)
+            ⊎ ((by : Purpose) × (cache_of build).Update by g.tables next) =
+          elim step [ inl same ↦ inl same | inr changed ↦ inr (purpose, changed) ] in
+        let core =
+          core_acted g shared.core id action g.tags next updated allowed 0 can
+            (keeps_tags (ap length facts.0))
+            λ address cached.
+              ap (λ n. patched (written_by action) (λ _. n) address) (sym (is_flat address cached))
+              ∙ holds_tables address cached in
+        shared_with build (record whole { real = after_action whole.real id action; tables = next })
+          (ghost_of (acted g id action g.tags next)) id _ core
+          (others_stay build shared.core.space
+            (action_effect g shared.core id action g.tags next updated allowed own.region
+              present.settled.has_region core)
+            whole.locals λ other theirs _. shared.present other theirs)
+          (present_acted g shared.core id action g.tags next updated allowed own bytes next present
+            core
+            (λ address.
+              by_test (in_cache build.host.image address) (λ cached. inl (is_flat address cached))
+                λ elsewhere. inr (
+                  ap
+                    (λ test.
+                      cond test ((cache_of build).bytes whole.tables address) (own.bytes address))
+                    elsewhere))
+            holds_tables no_updates)

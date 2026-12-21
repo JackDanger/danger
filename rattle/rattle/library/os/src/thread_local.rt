@@ -1,0 +1,293 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Thread locals that are dropped when their thread ends.
+//!
+//! `#[thread_local(uses(A, B))]` says that this one's destructor uses A and B, so it is dropped before them.
+//! The syntax is provisional, and the order is otherwise unspecified.
+//!
+//! A function that uses A can be called only where A is alive. Its callers prove that, and A's destructor finds
+//! alive all that A `uses`. Unproved code aborts if it uses one whose destructor has started. One that it first
+//! uses after its turn is never dropped. One whose drop does nothing keeps its value until its thread ends, which
+//! only unproved code can see.
+//!
+//! Dropping is best effort: any of them may be skipped, so no proof can count on one running. Today one is
+//! added to its thread's list on first use, and a new thread walks that list after its closure. The main
+//! thread's are skipped, as are those of a thread that outlives it.
+
+use core::cell::UnsafeCell;
+use core::marker::{Owns, Unconditional};
+use core::mem;
+use crate::intrinsics;
+
+/// The type of a `#[thread_local]`, which starts out empty. `access::thread_local!` declares one with
+/// an initializer and a safe accessor.
+#[lang = "local"]
+pub struct ThreadLocal<T>(UnsafeCell<Slot<T>>);
+
+unsafe impl<T> Owns for ThreadLocal<T> {
+    ghost Value = { Unit };
+
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.local.definition Self-mir T-name };
+}
+
+struct Slot<T> {
+    node: Node,
+    state: u32,
+
+    /// The cell hides `T`'s niches, so all zeros are `None` whatever `T` is.
+    value: Stored<T>,
+
+    /// Where the value is, while it is lent, and otherwise null.
+    lent: *mut T,
+}
+
+type Stored<T> = Option<UnsafeCell<Option<T>>>;
+
+const UNUSED: u32 = 0;
+
+const IN_USE: u32 = 1;
+
+const DESTROYED: u32 = 2;
+
+const LENT: u32 = 3;
+
+/// One more than the highest stage that a thread local `uses`, or 1 if it uses none. The compiler works this
+/// out, so the argument has to be written `&raw const NAME`.
+#[intrinsic = "stage"]
+pub fn stage<T>(local: *const ThreadLocal<T>) -> u64;
+
+/// Swaps the value for another. It aborts if the destructor has started, which proved code rules out. A value that
+/// has been lent stays, and then this gives its argument back.
+///
+/// `destructor` is `destroy::<T>`. The caller names it, as only a function that knows `T` can bound its calls.
+/// `library/access` has that function's proof.
+///
+/// The last argument is `stage(&raw const NAME)`, and the highest stage is dropped first. Only the first
+/// call's counts.
+pub unsafe fn replace<T: 'static>(
+    local: *const ThreadLocal<T>,
+    value: Option<T>,
+    destructor: unsafe fn(*const ThreadLocal<T>),
+    stage: u64,
+) -> Option<T>
+    spec rows { specs.local.replaces T-name }
+{
+    let new = UnsafeCell::new(value);
+    unsafe {
+        let slot = &raw const (*local).0 as *mut Slot<T>;
+        let state = (*slot).state;
+        if state > IN_USE {
+            if state == DESTROYED {
+                abort();
+            }
+            return content(Some(new));
+        }
+
+        let place = &raw mut (*slot).value;
+        let old = intrinsics::load(place);
+        intrinsics::store(place, Some(new));
+        if state == UNUSED {
+            (*slot).state = IN_USE;
+            register(
+                &raw mut (*slot).node,
+                intrinsics::retype(destructor),
+                local as *const u8,
+                stage,
+            );
+        }
+        content(old)
+    }
+}
+
+pub unsafe fn destroy<T: Drop + 'static>(local: *const ThreadLocal<T>)
+    spec rows {
+        specs.local.destroys T-name λ call.
+          ((value : T) → T-Drop.drop-total_if call value)
+          × ¬ ((value : T) × T-Drop.drop-allows call value panic)
+    }
+{
+    if !mem::needs_drop::<T>() {
+        return;
+    }
+    unsafe {
+        let slot = &raw const (*local).0 as *mut Slot<T>;
+        if (*slot).state == DESTROYED {
+            return;
+        }
+        (*slot).state = DESTROYED;
+        (*slot).lent = 0 as *mut T;
+
+        let place = &raw mut (*slot).value;
+        let last = intrinsics::load(place);
+        intrinsics::store(place, None);
+        drop_if_any(content(last))
+    }
+}
+
+fn content<T>(stored: Stored<T>) -> Option<T> {
+    match stored {
+        Some(cell) => cell.into_inner(),
+        None => None,
+    }
+}
+
+fn drop_if_any<T: Drop + 'static>(_last: Option<T>)
+    total_if { (value : T) → T-Drop.drop-total_if this-call value }
+    panics_only_if { (value : T) × T-Drop.drop-allows this-call value panic }
+{}
+
+// ---- Lending
+
+/// This thread's value of a `ThreadLocal`, which stays where it is until its destructor starts.
+pub struct Lent<T>(*mut T);
+
+unsafe impl<T> Owns for Lent<T> {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.lending.definition Self-mir T-name };
+}
+
+impl<T> Lent<T> {
+    /// The value mustn't have been dropped. A proof gets that for free, since no destructor runs partial code.
+    #[inline]
+    #[partial]
+    #[never_panics]
+    pub unsafe fn with<R, F: FnOnce(&T) -> R + Unconditional>(self, borrower: F) -> R {
+        let Lent(value) = self;
+        apply(unsafe { intrinsics::retype(value) }, borrower)
+    }
+}
+
+#[inline]
+#[partial]
+#[never_panics]
+fn apply<T, R, F: FnOnce(&T) -> R + Unconditional>(value: &T, borrower: F) -> R {
+    borrower(value)
+}
+
+/// After the first `replace`, this fixes the content for good, even if that is `None`. It fails before then,
+/// and once the destructor has started. The error says whether it has.
+#[inline]
+pub unsafe fn lend<T: 'static>(local: *const ThreadLocal<T>) -> Result<Lent<T>, bool>
+    spec rows { specs.local.lends T-name }
+{
+    unsafe {
+        let slot = &raw const (*local).0 as *mut Slot<T>;
+        let value = (*slot).lent;
+        if intrinsics::addr(value) == 0 {
+            return start_lending(local);
+        }
+        Ok(Lent(value))
+    }
+}
+
+#[inline(never)]
+unsafe fn start_lending<T: 'static>(local: *const ThreadLocal<T>) -> Result<Lent<T>, bool>
+    spec rows { specs.local.lends T-name }
+{
+    unsafe {
+        let slot = &raw const (*local).0 as *mut Slot<T>;
+        let state = (*slot).state;
+        if state != IN_USE {
+            return Err(state == DESTROYED);
+        }
+        (*slot).state = LENT;
+
+        match inside::<T>(intrinsics::retype(&raw mut (*slot).value)) {
+            Some(found) => {
+                let value: *mut T = intrinsics::retype(found);
+                (*slot).lent = value;
+                Ok(Lent(value))
+            }
+            None => Err(false),
+        }
+    }
+}
+
+fn inside<T>(stored: &mut Stored<T>) -> Option<&T> {
+    match stored {
+        Some(cell) => cell.get_mut().as_ref(),
+        None => None,
+    }
+}
+
+// ---- The thread's list, which has the highest stage first
+
+struct Node {
+    next: *mut Node,
+    destructor: *const u8,
+    local: *const u8,
+    stage: u64,
+}
+
+struct Registered(UnsafeCell<*mut Node>);
+
+unsafe impl Owns for Registered {
+    ghost Value = { Unit };
+
+    ghost decode = { λ _ _. tt };
+
+    ghost definition = { specs.local.list_definition Self-mir };
+}
+
+#[thread_local]
+static REGISTERED: Registered;
+
+unsafe fn register(node: *mut Node, destructor: *const u8, local: *const u8, stage: u64)
+    spec rows { specs.local.registers }
+{
+    unsafe {
+        let mut link = &raw const REGISTERED.0 as *mut *mut Node;
+        loop {
+            let next = intrinsics::load(link);
+            if intrinsics::addr(next) != 0 && (*next).stage > stage {
+                link = &raw mut (*next).next;
+                continue;
+            }
+
+            intrinsics::store(
+                node,
+                Node {
+                    next,
+                    destructor,
+                    local,
+                    stage,
+                },
+            );
+            intrinsics::store(link, node);
+            return;
+        }
+    }
+}
+
+/// A destructor may add to the list. That ends, since each node is added only once.
+///
+/// The stages never rise, so one that unproved code first uses too late is skipped.
+///
+/// This is for the code that ends a thread, which can call no contract afterward.
+#[lang = "destroy_locals"]
+pub unsafe fn destroy_all()
+    spec rows { specs.local.destroys_all }
+{
+    let mut lowest: u64 = 0xffff_ffff_ffff_ffff;
+    unsafe {
+        loop {
+            let head = &raw const REGISTERED.0 as *mut *mut Node;
+            let node = intrinsics::load(head);
+            if intrinsics::addr(node) == 0 {
+                return;
+            }
+            let Node { next, destructor, local, stage } = intrinsics::load(node);
+            intrinsics::store(head, next);
+            if stage > lowest {
+                continue;
+            }
+            lowest = stage;
+
+            let destructor: unsafe fn(*const u8) = intrinsics::retype(destructor);
+            destructor(local);
+        }
+    }
+}

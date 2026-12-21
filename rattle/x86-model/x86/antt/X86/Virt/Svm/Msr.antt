@@ -1,0 +1,108 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The MSRs that act differently once SVM is on. APM 2 15.23, 15.29.8.2 and 15.29.10.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel-has, CpuModel-reports}
+use X86.Config.Feature.{avic, lbrVirt, tscAdjust, tscRatio, x2avic}
+use X86.Init.{
+  Bool, Nat, addBits, eqBits, eqNat, mulBits, none, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌*◌, ◌+◌,
+  ◌<<<◌, ◌==◌, ◌>>>◌,
+}
+use X86.Insn.System.Privileged.{SystemAccess, SystemAccess-direct}
+use X86.Machine.Memory.{Fence}
+use X86.Msr.AmdMsr
+use X86.Msr.DebugMsr
+use X86.Msr.Icr
+use X86.Msr.Msr
+use X86.Msr.PlatformMsr
+use X86.Msr.TscMsr
+use X86.Msr.TscMsr.{TscMsr}
+use X86.Sem.Access.{fence}
+use X86.Sem.Fault.{gpIf, mayGpIf, stuckUnless}
+use X86.Sem.Sem.{Sem, anyBits, cpu, modifyRegs, pure, regs, showsIf, unlessShown, when, ◌>>=◌, ◌>>◌}
+use X86.State.Apic.{ApicSignal, Destination}
+use X86.State.Debug.{DebugCtl-toBits}
+use X86.State.SvmState.{SvmGuest}
+use X86.Std.Option
+use X86.Virt.Svm.AvicAccess.{SvmGuest-isVirtualMsr, SvmGuest-readApicMsr, SvmGuest-writeApicMsr}
+use X86.Virt.Svm.Branch.{
+  Regs-forgetBranches, Virt-branchNumber, Virt-readBranch, Virt-recordsSurely,
+}
+
+unfoldable pub Virt-isDoorbell : (index : Bits 32) → Sem Bool
+Virt-isDoorbell index = do pure (Bits.toNat index == AmdMsr.doorbell && CpuModel-has (← cpu) avic)
+
+-- The manual defines 8 bits, but tables name processors by 12, which x2AVIC needs.
+unfoldable pub Virt-ringDoorbell : (v : Bits 64) → Sem Unit
+Virt-ringDoorbell v = do
+  gpIf (v >>> 32 != 0 # 64)
+  mayGpIf (v >>> 8 != 0 # 64 && ! CpuModel-has (← cpu) x2avic)
+  stuckUnless (v >>> 12 == 0 # 64)
+  unlessShown Choice.apicWriteKeepsBuffer (fence Fence.drain)
+  Icr.post ApicSignal.doorbell (Destination.one (Bits.slice v 0 32))
+
+-- The records exist where VMRUN can swap them.
+unfoldable pub Virt-readBranchMsr : (index : Bits 32) (k : Nat) → Sem (Bits 64)
+Virt-readBranchMsr index k = do
+  Msr.checkPresent (Msr.ofIndex index)
+  mayGpIf (! CpuModel-reports (← cpu) lbrVirt)
+  Virt-readBranch k
+
+-- The doorbell and the branch records.
+unfoldable pub Virt-svmMsrs : SystemAccess
+Virt-svmMsrs = record SystemAccess-direct {
+  readMsr = λ index. do
+    gpIf (← Virt-isDoorbell index)
+    if index == DebugMsr.debugCtlIndex && (← Virt-recordsSurely)
+        then do pure (DebugCtl-toBits (← regs).debug.debugCtl)
+        else Option.getD (Option.map (Virt-readBranchMsr index) (Virt-branchNumber index))
+            (SystemAccess-direct.readMsr index);
+  writeMsr = λ index v. do
+    when (Option.isSome (Virt-branchNumber index)) (modifyRegs Regs-forgetBranches)
+    if (← Virt-isDoorbell index) then Virt-ringDoorbell v else SystemAccess-direct.writeMsr index v;
+}
+
+-- The ratio 1, with 32 bits of fraction. APM 2 15.30.5.
+unfoldable pub Virt-unscaled : Bits 64
+Virt-unscaled = 1 # 64 <<< 32
+
+-- The product, with its 32 bits of fraction.
+unfoldable pub Virt-scaledBy : (ratio v : Bits 64) → Bits 128
+Virt-scaledBy ratio v = Bits.zext 128 v * Bits.zext 128 ratio
+
+unfoldable pub Virt-tscRatio : Sem (Bits 64)
+Virt-tscRatio = do
+  held ← if CpuModel-has (← cpu) tscRatio then PlatformMsr.setting AmdMsr.tscRatio else pure none
+  pure (Option.getD held Virt-unscaled)
+
+-- A guest usually sees TSC_ADJUST scaled as an unsigned number, with halves rounded up.
+unfoldable pub Virt-readInGuest : (index : Bits 32) → Sem (Bits 64)
+Virt-readInGuest index = do
+  v ← Virt-svmMsrs.readMsr index
+  if index != TscMsr.index TscMsr.tscAdjust then pure v else do
+    ratio ← Virt-tscRatio
+    if (← showsIf Choice.scaledAdjustFree (ratio != Virt-unscaled))
+        then anyBits 64
+        else pure (Bits.slice (Virt-scaledBy ratio v + 1 # 128 <<< 31) 32 64)
+
+-- A write to a scaled counter is not modelled where it moves TSC_ADJUST.
+unfoldable pub Virt-writeInGuest : (index : Bits 32) (v : Bits 64) → Sem Unit
+Virt-writeInGuest index v = do
+  when (index == TscMsr.index TscMsr.tsc && CpuModel-has (← cpu) tscAdjust)
+      do stuckUnless ((← Virt-tscRatio) == Virt-unscaled)
+  Virt-svmMsrs.writeMsr index v
+
+unfoldable pub SvmGuest-msrs : (g : SvmGuest) → SystemAccess
+SvmGuest-msrs g = record Virt-svmMsrs {
+  readMsr = λ index.
+      if SvmGuest-isVirtualMsr g index
+      then SvmGuest-readApicMsr g index
+      else Virt-readInGuest index;
+  writeMsr = λ index v.
+      if SvmGuest-isVirtualMsr g index
+      then SvmGuest-writeApicMsr g index v
+      else Virt-writeInGuest index v;
+}

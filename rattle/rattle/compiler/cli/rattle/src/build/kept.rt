@@ -1,0 +1,344 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What an incremental build leaves of a crate for the next one.
+
+use super::crates::{Crate, Interfaces};
+use super::jobs::{self, Below, Job};
+use super::sources::{Finding, Seen, Sources};
+use super::specialized::{Export, Specialized};
+use crate::config;
+use backend::Generator;
+use cli::arguments::Arguments;
+use cli::disk;
+use cli::header::Kind;
+use driver::{Scratches, Session};
+use engine::Mode;
+use limits::CompilationConfig;
+use link_versions::Versions;
+use mir_library::StoredBodies;
+use object::Object;
+use pool::Pool;
+use std::ops::Range;
+use std::sync::Arc;
+
+/// An error leaves no object, so that the next build reports it again.
+#[derive(Drop)]
+pub struct Kept {
+    origin: Origin,
+    /// A built crate has none.
+    pub sources: Sources,
+    /// They are made only if some crate wants them.
+    pub interfaces: Option<Interfaces>,
+    /// A crate that this process compiles has none.
+    pub versions: Versions,
+    pub object: Option<Arc<Object>>,
+    pub specialized: Option<Specialized>,
+}
+
+#[derive(Drop)]
+enum Origin {
+    Source(Box<Session>),
+    Built(BuiltFiles),
+}
+
+/// One step for one crate, which any thread can take.
+#[derive(Drop)]
+pub struct Turn<'a> {
+    pub listed: &'a Crate<'a>,
+    pub kept: Kept,
+    pub step: Step,
+}
+
+#[derive(Drop)]
+pub enum Step {
+    Interfaces(Below),
+    /// In a dev build, a source only gets as far as its MIR.
+    Object,
+    /// It comes with what every crate below exports.
+    Specialize(Vec<Export>),
+}
+
+impl<'a> Job for Turn<'a> {
+    type Output = (&'a Crate<'a>, Kept, Result<(), String>);
+
+    #[never_panics]
+    #[unconfined]
+    fn run(self, pool: &Pool) -> Self::Output {
+        let Turn {
+            listed,
+            mut kept,
+            step,
+        } = self;
+        let outcome = match step {
+            Step::Interfaces(below) => kept.update_interfaces(listed, &below, pool),
+            Step::Object => kept.compile(pool),
+            Step::Specialize(below) => kept.specialize(listed.name, below, pool),
+        };
+        (listed, kept, outcome)
+    }
+}
+
+impl Kept {
+    #[never_panics]
+    pub fn new(listed: &Crate<'_>, arguments: &Arguments<'_>, scratches: Scratches) -> Self {
+        let (limits, effort) = (arguments.limits, arguments.effort());
+        let origin = match listed.built() {
+            Some(stem) => Origin::Built(BuiltFiles {
+                stem: String::from(stem),
+                limits,
+                stamps: Vec::new(),
+                is_unread: true,
+            }),
+            None => {
+                let mut session = jobs::new_session(Mode::Incremental, listed, limits, effort);
+                session.share_scratches(scratches);
+                Origin::Source(session)
+            }
+        };
+        Kept {
+            origin,
+            sources: Sources::new(),
+            interfaces: None,
+            versions: Versions::none(),
+            object: None,
+            specialized: match config::of(arguments).generator() {
+                Generator::Quick(policy) => Some(Specialized::new(policy, arguments)),
+                _ => None,
+            },
+        }
+    }
+
+    /// Says whether a fresh build may have less code, which the next one then makes.
+    #[never_panics]
+    pub fn forget_object_if_patched(&mut self) -> bool {
+        if let Some(specialized) = &mut self.specialized
+            && specialized.drop_if_patched()
+        {
+            self.object = None;
+            return true;
+        }
+        false
+    }
+
+    #[never_panics]
+    #[unconfined]
+    pub fn look_for_changes(&mut self, listed: &Crate<'_>, pool: &Pool) -> bool {
+        match &mut self.origin {
+            Origin::Source(session) => self.sources.refresh(session, listed, pool),
+            Origin::Built(files) => files.have_changed(),
+        }
+    }
+
+    #[never_panics]
+    #[unconfined]
+    pub fn look_at_files(&self, range: Range<usize>, root: &str) -> Vec<(usize, Finding)> {
+        match &self.origin {
+            Origin::Source(session) => self.sources.look_at(range, session, root),
+            Origin::Built(files) if files.stamps_now() != files.stamps => vec![(0, Finding::Moved)],
+            Origin::Built(_) => Vec::new(),
+        }
+    }
+
+    /// How many files and folders a look covers. A built crate's files count as one.
+    #[never_panics]
+    pub fn watched(&self) -> usize {
+        self.sources.count().max(1)
+    }
+
+    #[never_panics]
+    pub fn note(&mut self, position: usize, finding: Finding) {
+        match &mut self.origin {
+            Origin::Source(_) => self.sources.note(position, finding),
+            Origin::Built(files) => files.is_unread = true,
+        }
+    }
+
+    /// Whether its interfaces and its object are up to date, as far as that shows without reading a file.
+    #[never_panics]
+    #[unconfined]
+    pub fn is_current(&mut self, below: &[&Interfaces]) -> bool {
+        let is_unchanged = match &mut self.origin {
+            Origin::Source(session) => {
+                !self.sources.has_suspects()
+                    && jobs::has_below(session, below)
+                    && !session.is_edited()
+            }
+            Origin::Built(files) => !files.is_unread,
+        };
+        is_unchanged && self.object.is_some()
+    }
+
+    /// It keeps a source's object only if that is up to date.
+    #[never_panics]
+    #[unconfined]
+    fn update_interfaces(
+        &mut self,
+        listed: &Crate<'_>,
+        below: &Below,
+        pool: &Pool,
+    ) -> Result<(), String> {
+        let object = self.object.take();
+        if !self.is_edited(listed, below, pool)? && object.is_some() {
+            self.object = object;
+            return Ok(());
+        }
+
+        if listed.is_wanted {
+            self.interfaces = Some(self.export(pool)?);
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn is_edited(
+        &mut self,
+        listed: &Crate<'_>,
+        below: &Below,
+        pool: &Pool,
+    ) -> Result<bool, String> {
+        match &mut self.origin {
+            Origin::Source(session) => {
+                self.sources.refresh(session, listed, pool);
+                self.sources.outcome()?;
+
+                jobs::import(session, below);
+                if !session.is_edited() || session.keeps_outputs(pool) {
+                    return Ok(false);
+                }
+                let outcome = jobs::load_asked(session, listed, pool);
+                self.sources.forget_if_moved(session);
+                // This build uses what was just read.
+                session.take_news();
+                outcome.map(|()| true)
+            }
+            Origin::Built(files) => Ok(files.take_change()),
+        }
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn export(&mut self, pool: &Pool) -> Result<Interfaces, String> {
+        match &mut self.origin {
+            Origin::Source(session) => jobs::export(session, pool),
+            Origin::Built(files) => Interfaces::open(&files.stem),
+        }
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn compile(&mut self, pool: &Pool) -> Result<(), String> {
+        let (mut versions, object) = match (&mut self.origin, &mut self.specialized) {
+            (Origin::Source(session), None) => (Versions::none(), object_of(session, pool)?),
+            (Origin::Source(session), Some(specialized)) => {
+                self.object = take_bodies(session, specialized, pool)?;
+                return Ok(());
+            }
+            (Origin::Built(files), None) => files.read_object("rto", pool)?,
+            (Origin::Built(files), Some(specialized)) => {
+                let (exported, export) = files.read_export()?;
+                specialized.set_stored(export);
+                let (mut versions, object) = files.read_object("rts", pool)?;
+                versions.add_dependency(&exported);
+                (versions, object)
+            }
+        };
+
+        if let Some(interfaces) = &self.interfaces {
+            interfaces.add_to(&mut versions);
+        }
+        self.versions = versions;
+        self.object = Some(Arc::new(object));
+        Ok(())
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn specialize(&mut self, name: &str, below: Vec<Export>, pool: &Pool) -> Result<(), String> {
+        let Some(specialized) = &mut self.specialized else {
+            return Ok(());
+        };
+
+        specialized.specialize(name, below, pool)?;
+        self.object = specialized.object();
+        Ok(())
+    }
+}
+
+/// Gives the last object, if the crate's own MIR is as it was.
+#[never_panics]
+fn take_bodies(
+    session: &mut Session,
+    specialized: &mut Specialized,
+    pool: &Pool,
+) -> Result<Option<Arc<Object>>, String> {
+    let outcome = session.bodies_again(&mut specialized.by_batch, pool);
+    specialized.take_edit(jobs::worded(session, outcome)?);
+    Ok(specialized.object())
+}
+
+#[never_panics]
+fn object_of(session: &mut Session, pool: &Pool) -> Result<Object, String> {
+    let outcome = session.object(pool);
+    jobs::worded(session, outcome)
+}
+
+#[derive(Drop)]
+struct BuiltFiles {
+    /// Their path, without their extension.
+    stem: String,
+    /// The limits that they have to have been built with.
+    limits: CompilationConfig,
+    stamps: Vec<Option<Seen>>,
+    /// Whether they have changed since a build last got as far as this crate.
+    is_unread: bool,
+}
+
+impl BuiltFiles {
+    #[never_panics]
+    #[unconfined]
+    fn stamps_now(&self) -> Vec<Option<Seen>> {
+        let mut stamps = Vec::new();
+        for extension in ["rti", "rtc", "rto", "rts", "rtg"] {
+            stamps.push(self.stamp(extension));
+        }
+        stamps
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn have_changed(&mut self) -> bool {
+        let stamps = self.stamps_now();
+        let have_changed = stamps != self.stamps;
+
+        self.stamps = stamps;
+        self.is_unread |= have_changed;
+        have_changed
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn take_change(&mut self) -> bool {
+        self.have_changed();
+        std::mem::replace(&mut self.is_unread, false)
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn read_object(&self, extension: &str, pool: &Pool) -> Result<(Versions, Object), String> {
+        disk::read_object(&format!("{}.{extension}", self.stem), self.limits, pool)
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn read_export(&self) -> Result<(Versions, StoredBodies), String> {
+        disk::read_with_limits(&format!("{}.rtg", self.stem), Kind::Bodies, self.limits)
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn stamp(&self, extension: &str) -> Option<Seen> {
+        Seen::at(&format!("{}.{extension}", self.stem))
+    }
+}

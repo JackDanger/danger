@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When a load or a test that a run has made still holds.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌
+from Rattle.flat_ir.specs.Meaning use State, test
+from Rattle.flat_ir.specs.Program use
+    Placement, Program, SameHeader, is_jump_to, kind_at, nothing, op_at
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_stages.specs.Building use IsSound, falls_through
+from native.Bool use eqb, leb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Neither memory nor a hidden object changes, and no other thread gets a turn.
+abbrev pub spares_memory : Kind → Bool
+spares_memory Kind.Store = false
+spares_memory Kind.Atomic = false
+spares_memory Kind.Copy = false
+spares_memory Kind.Barrier = false
+spares_memory Kind.Call = false
+spares_memory Kind.Return = false
+spares_memory Kind.Frame = false
+spares_memory _ = true
+
+abbrev pub is_renamed : Kind → Bool
+is_renamed Kind.Load = true
+is_renamed Kind.Store = true
+is_renamed Kind.Address = true
+is_renamed Kind.Alu = true
+is_renamed Kind.Multiply = true
+is_renamed Kind.Shift = true
+is_renamed Kind.Compare = true
+is_renamed Kind.Branch = true
+is_renamed Kind.Extend = true
+is_renamed Kind.Set = true
+is_renamed Kind.Outgoing = true
+is_renamed _ = false
+
+abbrev pub renamed : (twin : ℕ → ℕ) → Op → Op
+renamed twin op = cond (is_renamed op.kind) (record op { a = twin op.a; b = twin op.b }) op
+
+abbrev pub as_load : Op → Op
+as_load store = record store { kind = Kind.Load; class = store.width; c = 0 }
+
+abbrev pub is_incoming : Kind → Bool
+is_incoming Kind.Incoming = true
+is_incoming _ = false
+
+-- A number, which points into no hidden object, or goes where no hidden object is.
+abbrev pub is_number : Op → (came_in : Bool) → Bool
+is_number word came_in = elim word.kind [
+  | Kind.Address ↦ came_in
+  | Kind.Alu ↦ came_in || not (eqb word.width 8 && (eqb word.x 0 || eqb word.x 5))
+  | _ ↦ false
+]
+
+abbrev pub decided : Op → (holds : Bool) → Op
+decided op holds = cond holds (record nothing { kind = Kind.Jump; c = op.c }) nothing
+
+mod _ (program : Program) where
+  -- A run that steps to `at` comes from `from`.
+  pub data IsBefore (from at : ℕ) : Type 0 where
+    falls :
+        at ≡ suc from
+        → ¬ (kind_at program at ≡ Kind.Label) × ¬ (kind_at program at ≡ Kind.Loop)
+        → IsBefore from at
+    lands :
+        (kind_at program at ≡ Kind.Label) × (from < at)
+        → falls_through (op_at program (at - 1)) ≡ false
+        → ((other : ℕ)
+            → other < at
+            → is_jump_to (op_at program at).c (op_at program other) ≡ true
+            → other ≡ from)
+        → IsBefore from at
+
+  -- The only way to a position, over operations that pass.
+  pub data Leads (passes : Kind → Bool) (start : ℕ) : (at : ℕ) → Type 0 where
+    here : Leads passes start start
+    onward : {from at : ℕ}
+        → Leads passes start from
+        → IsBefore from at
+        → passes (kind_at program from) ≡ true
+        → Leads passes start at
+
+  -- ## Loads
+
+  abbrev pub IsSameLoad : (twin : ℕ → ℕ) (first second : ℕ) → Type 0
+  IsSameLoad twin first second =
+      (kind_at program first ≡ Kind.Load)
+      × (renamed twin (op_at program first) ≡ renamed twin (op_at program second))
+
+  pub record IsLoadedAgain (twin : ℕ → ℕ) (position : ℕ) : Type 0 where
+    pub from : ℕ
+    pub at : ℕ
+    pub is_before : IsBefore from at
+    pub leads : Leads spares_memory at position
+    pub is_same : IsSameLoad twin from position
+    pub is_twin : twin position ≡ twin from
+
+  abbrev pub may_forward : (store : Op) → Bool
+  may_forward store =
+      let word = op_at program store.c in
+      elim store.kind [
+        | Kind.Store ↦
+            eqb word.class store.width
+            && leb store.width 8
+            && is_number word (is_incoming (kind_at program store.a))
+        | _ ↦ false
+      ]
+
+  pub record IsStoredBefore (twin : ℕ → ℕ) (position : ℕ) : Type 0 where
+    pub from : ℕ
+    pub at : ℕ
+    pub is_before : IsBefore from at
+    pub leads : Leads spares_memory at position
+    pub forwards : may_forward (renamed twin (op_at program from)) ≡ true
+    pub is_same :
+        as_load (renamed twin (op_at program from)) ≡ renamed twin (op_at program position)
+    pub is_twin : twin position ≡ (op_at program from).c
+
+  abbrev pub IsKnown : (twin : ℕ → ℕ) (position : ℕ) → Type 0
+  IsKnown twin position = IsLoadedAgain twin position ⊎ IsStoredBefore twin position
+
+  -- ## Tests
+
+  abbrev pub Gives : Placement → State → (position : ℕ) (holds : Bool) → Type 0
+  Gives placement now position holds =
+      test program placement now (op_at program position) ≡ some holds
+
+  abbrev pub Forces : (Placement → State → Type 0) → (position : ℕ) (holds : Bool) → Type 0
+  Forces Known position holds =
+      (placement : Placement) (symbol : ℕ → ℕ) (now : State) (found : Bool)
+      → IsSound program placement symbol now
+      → Known placement now
+      → Gives placement now position found
+      → found ≡ holds
+
+  pub data IsDecided (position : ℕ) (holds : Bool) : Type 0 where
+    by_itself : Forces (λ _ _. Unit {0}) position holds → IsDecided position holds
+    by_test : (from at : ℕ)
+        → IsBefore from at
+        → Leads (λ _. true) at position
+        → kind_at program from ≡ Kind.Branch
+        → Forces
+            (λ placement now. Gives placement now from (not (eqb at (suc from))))
+            position holds
+        → IsDecided position holds
+
+pub record Renames (old new : Program) : Type 0 where
+  pub twin : ℕ → ℕ
+  pub header : SameHeader old new
+  pub same_size : (length new.ops ≡ length old.ops) × (new.is_float ≡ old.is_float)
+  pub ops : (position : ℕ) → op_at new position ≡ renamed twin (op_at old position)
+  pub why : (position : ℕ) → (twin position ≡ position) ⊎ IsKnown old twin position
+
+pub record Settles (old new : Program) : Type 0 where
+  pub header : SameHeader old new
+  pub same_size : (length new.ops ≡ length old.ops) × (new.is_float ≡ old.is_float)
+  pub ops : (position : ℕ)
+      → (op_at new position ≡ op_at old position)
+        ⊎ (holds : Bool) × (kind_at old position ≡ Kind.Branch)
+          × (op_at new position ≡ decided (op_at old position) holds)
+          × IsDecided old position holds

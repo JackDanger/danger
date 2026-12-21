@@ -1,0 +1,174 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The timer and the other local sources of interrupts. SDM 3A 13.5, APM 2 16.4.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{deadlineWriteInterrupts, lastCountFree, pinsLoseMask}
+use X86.Config.Config.{CpuModel, CpuModel-apicId, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Quirk.{CpuModel-hasQuirk}
+use X86.Config.Quirk.Quirk.{amdApic}
+use X86.Init.{
+  Bool, List, [], addBits, eqBits, some, subBits, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌,
+  ◌+◌, ◌-◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.ApicRules.{Apic-admitTimer, Countdown-hasDeadline}
+use X86.Machine.Request.{Req}
+use X86.Msr.Icr
+use X86.Msr.Masks.{anyWithin, bitsBelow}
+use X86.Sem.Fault.{mayGpIf, stuckUnless}
+use X86.Sem.Registers.{writeApic}
+use X86.Sem.Sem.{
+  Sem, anyBool, anyBoolIf, anyOf, anyUpTo, ask, cpu, maybe, pure, quirk, showsIf, when, whenShown,
+  whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Apic.{
+  Apic, ApicError, ApicSignal, Countdown, DeliveryMode, DeliveryMode-of, Destination, LvtEntry,
+  LvtEntry-ofBits, LvtEntry-toBits, LvtSource, eqDeliveryMode, eqLvtSource, legalVector,
+}
+use X86.State.Apic.Countdown.{counting, deadline}
+use X86.State.Apic.DeliveryMode.{extInt, fixed, init, nmi, smi}
+use X86.State.Apic.LvtSource.{counters, error, extended, lint0, lint1}
+use X86.Std.List
+use X86.Std.Option
+
+-- Every entry has a vector, a status bit (12) and a mask (16).
+unfoldable pub basicBits : Bits 64
+basicBits = 0x110FF # 64
+
+unfoldable pub modeBits : Bits 64
+modeBits = 0x700 # 64
+
+-- Polarity (13), a second status bit (14) and trigger (15).
+unfoldable pub pinBits : Bits 64
+pinBits = 0xE000 # 64
+
+-- Writing an illegal vector may be an error, even if the source is masked.
+unfoldable pub checkVector : (v : Bits 64) → Sem Unit
+checkVector v =
+    when (DeliveryMode-of v == fixed && ! legalVector (Bits.slice v 0 8))
+      (maybe (Icr.report ApicError.receivedIllegal))
+
+unfoldable pub setCountdown : (f : Countdown → Countdown) → Sem Unit
+setCountdown f = writeApic λ a. record a { timer.countdown = f a.timer.countdown }
+
+-- Entering or leaving deadline mode disarms the timer.
+unfoldable pub changeMode : (periodic toDeadline : Bool) → Countdown → Countdown
+changeMode periodic toDeadline (counting _ initial current) =
+    if toDeadline then deadline (0 # 64) else counting periodic initial current
+changeMode periodic toDeadline (deadline time) =
+    if toDeadline then deadline time else counting periodic (0 # 32) (0 # 32)
+
+-- An interrupt on its way may take the new vector, and is then lost if that is illegal. The vector
+-- acts first, then the mask, then the mode.
+unfoldable pub writeTimer : (v : Bits 64) → Sem Unit
+writeTimer v = do
+  let entry = LvtEntry-ofBits v
+  let periodic = Bits.bit v 17
+  let tscDeadline = Bits.bit v 18
+  stuckUnless (entry.mode == fixed && ! (periodic && tscDeadline))
+  follows ← anyBool
+  writeApic λ a.
+      let alarm = Option.map (λ old. if follows then entry.vector else old) a.timerPending in
+      record a { timer.vector = entry.vector; timerPending = Option.filter legalVector alarm }
+  writeApic λ a. record a { timer.masked = entry.masked || ! a.enabled }
+  setCountdown (changeMode periodic tscDeadline)
+  checkVector v
+
+-- Bit 12 reports whether an interrupt is on its way.
+unfoldable pub timerBits : (a : Apic) (periodic isDeadline : Bool) → Bits 64
+timerBits a periodic isDeadline =
+    Bits.zext 64 a.timer.vector
+    ||| Bits.ofFlags 64 [
+      (12, Option.isSome a.timerPending),
+      (16, a.timer.masked),
+      (17, periodic),
+      (18, isDeadline),
+    ]
+
+unfoldable pub startCount : (n : Bits 32) → Countdown → Countdown
+startCount n (counting periodic _ _) = counting periodic n n
+startCount n c = c
+
+unfoldable pub setDeadline : (time : Bits 64) → Countdown → Countdown
+setDeadline time (deadline _) = deadline time
+setDeadline time c = c
+
+-- The timer may raise an extra interrupt, which leaves the deadline set, or be due early.
+unfoldable pub writeDeadline : (time : Bits 64) → Sem Unit
+writeDeadline time = do
+  let t = (← ask Req.readApic).timer
+  let armed = Countdown-hasDeadline (setDeadline time t.countdown)
+  whenShownIf deadlineWriteInterrupts (armed && ! t.masked && legalVector t.vector) do
+    writeApic λ a. record (Apic-admitTimer a) { timerPending = some t.vector }
+    Icr.post ApicSignal.timer (Destination.one (CpuModel-apicId (← cpu)))
+  early ←
+      if (← showsIf deadlineWriteInterrupts armed) then anyUpTo (Bits.toNat time - 1) else pure 0
+  writeApic λ a. record a { timerEarly = Bits.ofNat 64 early }
+  setCountdown (setDeadline (time - Bits.ofNat 64 early))
+
+-- A count in its last step wraps to the largest value.
+unfoldable pub underflow : Countdown → Countdown
+underflow (counting periodic initial current) =
+    counting periodic initial (if current == 1 # 32 then Bits.allOnes 32 else current)
+underflow c = c
+
+unfoldable pub writeDivider : (v : Bits 4) → Sem Unit
+writeDivider v = do
+  writeApic λ a. record a { divider = v }
+  whenShown lastCountFree (setCountdown underflow)
+
+-- A count may be seen at zero before it reloads. On AMD the initial value may read as one more,
+-- against APM 2 16.4.1.
+unfoldable pub readCount : (periodic : Bool) (initial current : Bits 32) → Sem (Bits 64)
+readCount periodic initial current = do
+  idle ← anyBoolIf (periodic && current == initial)
+  over ← anyBoolIf ((← quirk amdApic) && current == initial && current != 0 # 32)
+  if (← showsIf lastCountFree (current == 1 # 32))
+      then do anyOf (Bits.setBit (← anyWithin (bitsBelow 32)) 31 true) [ 0 # 64, 2 # 64 ]
+      else pure (if idle then 0 # 64 else Bits.zext 64 (current + Bits.ofBool 32 over))
+
+-- Deadline mode may leave any initial count behind, so a zero count reads as anything.
+unfoldable pub readInitial : Countdown → Sem (Bits 64)
+readInitial (counting _ initial _) = do
+  if initial == 0 # 32 && CpuModel-has (← cpu) Feature.tscDeadline
+      then anyWithin (bitsBelow 32)
+      else pure (Bits.zext 64 initial)
+readInitial (deadline _) = anyWithin (bitsBelow 32)
+
+-- The bits a source sets by itself. The counters mask themselves.
+unfoldable pub statusBits : (s : LvtSource) → Bits 64
+statusBits s = Bits.ofFlags 64 [ (12, true), (14, s == lint0 || s == lint1), (16, s == counters) ]
+
+-- When the mask was lost is not tracked.
+unfoldable pub losesMask : (s : LvtSource) → Sem Bool
+losesMask s = showsIf pinsLoseMask (s == lint0 || s == lint1)
+
+unfoldable pub read : (a : Apic) (s : LvtSource) → Sem (Bits 64)
+read a s = do
+  let entry = Table.get a.lvt s
+  lost ← losesMask s
+  let seen = record entry { masked = entry.masked && ! lost }
+  pure (LvtEntry-toBits seen ||| (← anyWithin (statusBits s)))
+
+unfoldable pub maskIf : (off : Bool) (e : LvtEntry) → LvtEntry
+maskIf off e = record e { masked = e.masked || off }
+
+unfoldable pub extraModes : (c : CpuModel) → LvtSource → List DeliveryMode
+extraModes c lint0 = if CpuModel-hasQuirk c amdApic then [ extInt ] else [ init, extInt ]
+extraModes c lint1 = if CpuModel-hasQuirk c amdApic then [ extInt ] else [ init, extInt ]
+extraModes c (extended _) = [ extInt ]
+extraModes c _ = []
+
+-- An illegal vector for errors is not modelled.
+unfoldable pub write : (v : Bits 64) (s : LvtSource) → Sem Unit
+write v s = do
+  let entry = maskIf (! (← ask Req.readApic).enabled) (LvtEntry-ofBits v)
+  let defined = List.contains (fixed ∷ smi ∷ nmi ∷ extraModes (← cpu) s) entry.mode
+  mayGpIf (! defined)
+  stuckUnless ((entry.masked && ! (← losesMask s)) || (defined && entry.mode != smi))
+  stuckUnless (entry.masked || s != error || entry.mode != fixed || legalVector entry.vector)
+  writeApic λ a. record a { lvt = Table.set a.lvt s entry }
+  checkVector v

@@ -1,0 +1,120 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a `Focus` stands for, and what it owns. No public contract cites these.
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Atom use is_atom_alive, is_following
+from RattleOwnership.Builtin use fmut, freadable, freferent
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula use
+    Definition, Formula, fatom, fborrow, fdead, flender, fshared, fwand, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Formula.Forms use ffalse, fplace
+from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
+from RattleOwnership.Model use Model, left_of, number, number_of, pair, right_of
+from RattleOwnership.Name use Name
+from RattleOwnership.References use MutValue, RefValue, decode_mut, mut, mut_name, mut_now
+from RattleOwnership.Tokens use entire
+from RattleOwnership.Values use first_value, pointer_of, values_in
+from RattleTypes.Builtin.Mutable use only_part
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Focus (T K V : Type 0) : Type 0 where
+  -- Its `old` has the entry's last value.
+  pub whole : MutValue T
+  pub key : K
+  pub value : MutValue V
+
+mod _ {T K V : Type 0} where
+  abbrev pub with_value : Focus T K V → V → Focus T K V
+  with_value it now = record it { value = record { old = now; new = it.value.new } }
+
+  abbrev pub Focuses {ℓ} : (finds : MutValue T → Option (RefValue K × MutValue V) → Type ℓ) (whole : MutValue T)
+      → Result (Focus T K V) (MutValue T) → Type ℓ
+  Focuses finds whole (Ok it) =
+      finds (record { old = whole.old; new = it.whole.old }) (some (record { now = it.key }, it.value))
+      × (it.whole.new ≡ whole.new)
+  Focuses finds whole (Err back) = finds (record { old = whole.old; new = back.old }) none × (back.new ≡ whole.new)
+
+-- ---- Its model: the ghost names of the whole and of its reborrow, and then the models of the key and of the `&mut`.
+
+abbrev pub focused : (γ ε : ℕ) (key value : Model) → Model
+focused γ ε key value = pair (number γ) (pair (number ε) (pair key value))
+
+abbrev pub whole_name : Model → ℕ
+whole_name m = number_of (left_of m)
+
+abbrev pub lent_name : Model → ℕ
+lent_name m = whole_name (right_of m)
+
+abbrev pub key_in : Model → Model
+key_in m = left_of (right_of (right_of m))
+
+abbrev pub value_in : Model → Model
+value_in m = let it = right_of (right_of (right_of m)) in mut (mut_name it) (mut_now it)
+
+abbrev pub decode : {T K V : Type 0} → (Ends → Model → T) → (Ends → Model → K) → (Ends → Model → V)
+    → Ends → Model → Focus T K V
+decode decode_whole decode_key decode_value π m = record {
+  whole = record { old = decode_whole π (π (lent_name m)); new = decode_whole π (π (whole_name m)) };
+  key = decode_key π (key_in m);
+  value = decode_mut decode_value π (value_in m);
+}
+
+-- ---- What it owns
+
+pub record Words : Type 0 where
+  pub whole : Pointer
+  pub key : Pointer
+  pub value : Pointer
+
+abbrev pub as_focus : Concrete → Words → Value
+as_focus c w = aggregate c 0 (to_values [ ptr w.whole, ptr w.key, ptr w.value ])
+
+-- The entry is borrowed for a lifetime of its own, which it can end, since it has the whole of that atom.
+pub record Hidden (κ : Lifetime) (γ ε : ℕ) : Type 0 where
+  pub words : Words
+  pub atom : ℕ
+  pub outer : Lifetime
+  pub outlives : κ ⊑ outer
+  pub is_later : γ < ε
+
+mod _ {𝓁} where
+  abbrev pub unshared : Name {𝓁} → Lifetime → Definition {𝓁}
+  unshared K κ = record {
+    owned = λ m v. fborrow κ (fplace K m (pointer_of (first_value (values_in v))));
+    lent = λ _ _ _. ffalse;
+    pinned = none;
+  }
+
+  -- The whole's borrow comes back once the atom ends.
+  abbrev pub fwaiting : Name {𝓁} → (atom : ℕ) (outer : Lifetime) (γ : ℕ) → Pointer → Formula {𝓁}
+  fwaiting T a ρ γ p = fwand (fdead (a ∷ ρ)) (fborrow ρ (freferent T γ p))
+
+  abbrev pub fwhole : {κ : Lifetime} {γ ε : ℕ} → Name {𝓁} → Hidden κ γ ε → Formula {𝓁}
+  fwhole {γ} {ε} T it =
+      fatom (is_following γ [ ε ] (only_part {𝓁}))
+      ⋆ flender 0 (it.atom ∷ it.outer) (fwaiting T it.atom it.outer γ it.words.whole)
+
+  abbrev pub fparts : {γ ε : ℕ} (T K V : Name {𝓁}) (κ : Lifetime) (key value : Model) → Hidden κ γ ε → Formula {𝓁}
+  fparts T K V κ key value it =
+      fwhole T it
+      ⋆ fatom (is_atom_alive it.atom entire)
+      ⋆ fborrow (it.atom ∷ κ) (fplace K key it.words.key)
+      ⋆ fmut (it.atom ∷ κ) V value it.words.value
+
+  abbrev pub definition : Concrete → (T K V : Name {𝓁}) → Lifetime → Definition {𝓁}
+  definition c T K V κ = record {
+    owned = λ m v. fsome ((it : Hidden κ (whole_name m) (lent_name m)) × (as_focus c it.words ≡ v)) λ z.
+        fparts T K V κ (key_in m) (value_in m) z.0;
+    lent = λ α m p. fsome Words λ w.
+        freadable c α p (as_focus c w)
+        ⋆ fshared K (meet α κ) (key_in m) w.key
+        ⋆ fshared V (meet α κ) (mut_now (value_in m)) w.value;
+    pinned = none;
+  }

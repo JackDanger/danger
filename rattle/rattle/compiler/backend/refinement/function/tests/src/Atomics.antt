@@ -1,0 +1,345 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The smallest use of each other operation that synchronizes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from RattleDenotation.Operations use
+    atomic, atomic_load, compare_exchange, fence, for_frame, on_memory, on_world
+from RattleFunction.Agreement use Encodes, IsPublic, IsWellFormed, is_private
+from RattleFunction.Function use Implements
+from RattleFunction.Operations use IsShared, finds_exposed, is_atomic, is_fence, number, resumed
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use when_done
+from RattleFunction.Proofs.Frame use
+    Grows, callers_stay_private, frame_after_others, is_spill, no_slots
+from RattleFunction.Proofs.Moves use
+    frame_after_store, from_done, mapped_done, public_is_shared, store_keeps_private
+from RattleFunction.Simulation use Reaches, State, after_step, by_finding
+from RattleFunctionTests.Goes use
+    Activation, FromTop, Goal, Goes, HasTree, IsLinked, IsPlacedAt, Keeps, WithinCalls, at_top,
+    bind_done, entered, implements, reads_number, reserving
+from RattleFunctionTests.Rules use
+    after_store, after_sync, atomically, checks_stack, finishes, given_well_formed, is_undefined,
+    loaded_encodes, opens, runs, stays_shared
+from RattleFunctionTests.Slots use frame_after_spill
+from RattleFunctionTests.Toy use
+    Instruction, PointsToCode, Represents, advance, constant, digit, exchange, exchange_if, execute,
+    go_to, integer, nothing, one, put, r0, r1, r2, read_memory, read_word, reference, return, sp,
+    take_stack, toy, write_word
+from RattleFunctionTests.Trees use does, has_reserved, if_some, takes_one, when_some
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, digits, in_range, range, read_digits
+from RattleLanguage.MemoryOp use find_exposed
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Syntax use acquire_release, seq_cst, u32
+from RattleLanguage.Value use Pointer, Value, int, no_provenance, ptr, unit
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, require, undefined, ◌>>=◌, ◌>>◌
+from RattleTrees.Node use fault
+from RattleTrees.Tree use node, pure
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev acquire : Value → Computation
+acquire (ptr pointer) =
+    does (on_world (atomic acquire_release atomic_load pointer 4))
+      λ old. if_some (read_digits 4 old) λ n. pure (number u32 n)
+acquire _ = node fault
+
+abbrev acquire_code : List Instruction
+acquire_code = [ read_memory 4 r0 r0, return ]
+
+abbrev full_fence : List Value → Computation
+full_fence _ = reserving for_frame (does (on_world fence) λ _. pure unit)
+
+abbrev fence_code : List Instruction
+fence_code = [ take_stack, exchange 1 sp r2, return ]
+
+-- Replaces a 0 with a 1.
+abbrev claim : Value → Computation
+claim (ptr pointer) =
+    does (on_world (atomic seq_cst (compare_exchange 0 (digits 1 no_provenance)) pointer 4))
+      λ _. pure unit
+claim _ = node fault
+
+abbrev claim_code : List Instruction
+claim_code = [ constant r1 0, constant r2 1, exchange_if 4 r0 r1 r2, return ]
+
+abbrev from_address : Value → Computation
+from_address (int _ (pos address)) =
+    does (on_memory (find_exposed address)) λ pointer. pure (ptr pointer)
+from_address _ = node fault
+
+-- What a compare-exchange leaves, given the number that it found.
+abbrev left_by_claim : Option ℕ → (old : Bytes) → Bytes
+left_by_claim found old = elim (bind found λ n. only_if (eqb n 0) (digits 1 no_provenance)) [
+  | some bytes ↦ bytes
+  | none ↦ old
+]
+
+same_comparison :
+    {A : Type 0} (found : Option ℕ) (old : Bytes) (word : ℕ) (rest : Bytes → Result A) (a : A)
+    → ((n : ℕ) → found ≡ some n → word ≡ n)
+    → (require (is_some found) >> rest (left_by_claim found old)) ≡ done a
+    → rest (cond (eqb word 0) (digits 1 no_provenance) old) ≡ done a
+same_comparison none _ _ _ _ _ never = absurd (when_done (λ _. ⊥) undefined never tt)
+same_comparison (some zero) old _ rest _ same went =
+    ap (λ word. rest (cond (eqb word 0) (digits 1 no_provenance) old)) (same 0 refl) ∙ went
+same_comparison (some (suc n)) old word rest _ same went =
+    let differs : eqb (suc n) 0 ≡ false = grind_qf only (same (suc n) refl) in
+    ap (λ test. rest (cond test (digits 1 no_provenance) old))
+      (ap (λ own. eqb own 0) (same (suc n) refl) ∙ differs)
+    ∙ (rw differs at went)
+
+mod _ {setting : Setting} where
+  acquires : (it : Activation acquire_code setting 0 (takes_one acquire)) → FromTop it
+  acquires it _ _ second third memory _ _ (one (reference pointer is_public)) keeps = opens (
+      given_well_formed λ well_formed. record {
+        out = λ origin m n a b.
+            let Describes = PointsToCode setting.image in
+            let is_shared = public_is_shared Describes memory pointer is_public.1 in
+            let returning : ℕ → Computation = λ found. pure (number u32 found) in
+            atomically acquire_code setting (is_atomic is_shared refl false) keeps.agree
+              λ middle seen becomes agree still_well_formed thread unchanged went.
+                let (old, is_loaded, same) =
+                  mapped_done {B = Thread × Memory} (load_bytes middle pointer 4 4)
+                    (λ old.
+                      (resumed (if_some (read_digits 4 old) returning) it.site.callers, middle))
+                    (thread, unchanged) went in
+                let kept =
+                  frame_after_others keeps Describes (callers_stay_private keeps well_formed)
+                    becomes (λ _ _ _. refl) agree in
+                let also_kept = subst (λ own. Keeps it no_slots own seen) (λ i. (same i).1) kept in
+                let also_well_formed =
+                  subst (λ own. IsWellFormed setting own seen) (λ i. (same i).1)
+                    still_well_formed in
+                let grown : Grows setting memory middle = record {
+                  keeps = becomes.same_addresses;
+                } in
+                (refl, also_kept.agree,
+                  λ after bytes later agree_later _.
+                    let cpu =
+                      record (execute acquire_code (at_top it pointer.address second third seen)) {
+                        bytes = bytes;
+                      } in
+                    (subst (λ own. Goes it 1 1 1 own it.start.frames after [] cpu) (λ i. (same i).0)
+                        (when_some (read_digits 4 old) returning λ found is_number. opens (
+                          runs tt (
+                            finishes (read_word seen pointer.address 4)
+                              (frame_after_others also_kept Describes
+                                (callers_stay_private also_kept also_well_formed) later
+                                (λ _ _ _. refl) agree_later)
+                              (λ _. refl)
+                              (subst⁻¹ (Represents (Encodes Describes after) (number u32 found))
+                                (reads_number Describes middle 4 found old
+                                  (λ i. seen (pointer.address + i))
+                                  (loaded_encodes Describes middle seen pointer 4 4 old agree
+                                    (stays_shared grown pointer is_shared) is_loaded)
+                                  is_number)
+                                (integer (pos found)))
+                              (refl, refl))))).out
+                      origin (suc m) (suc n) (omega only a) (omega only b));
+      })
+  acquires _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+  fences : (it : Activation fence_code setting 0 full_fence) → FromTop it
+  fences it _ first second third _ _ _ _ keeps = opens (
+      checks_stack (refl, refl, refl, refl)
+        λ has_room. has_reserved (opens (
+            given_well_formed λ well_formed. record {
+              out = λ origin m n a b.
+                  let Describes = PointsToCode setting.image in
+                  let place = (entered it).sp - 1 in
+                  let is_free : (memory : Memory) (bytes some_bytes : ℕ → ℕ)
+                      → Keeps it no_slots memory bytes
+                      → IsWellFormed setting memory some_bytes
+                      → is_private setting memory place ≡ true =
+                    λ _ _ _ kept holds.
+                      is_spill kept holds place (omega only has_room)
+                        (grind_qf only (has_room, it.is_entry.is_call.passes.1.1))
+                        λ _ part never. absurd (none-ne-some part never) in
+                  atomically fence_code setting
+                    (is_fence {address = place} (is_free _ _ _ keeps well_formed)) keeps.agree
+                    λ middle seen becomes agree still_well_formed thread unchanged went.
+                      let same =
+                        from_done {A = Thread × Memory}
+                          (resumed (pure unit) it.site.callers, middle) (thread, unchanged) went in
+                      let kept =
+                        frame_after_others keeps Describes (callers_stay_private keeps well_formed)
+                          becomes (λ _ _ _. refl) agree in
+                      let also_kept =
+                        subst (λ own. Keeps it no_slots own (write_word seen place 1 third))
+                          (λ i. (same i).1)
+                          (frame_after_spill kept place (write_word seen place 1 third)
+                            (inl (omega only has_room)) (is_free _ _ _ kept still_well_formed)
+                            λ other differs.
+                              let outside : in_range (range place 1) other ≡ false =
+                                grind_qf only differs in
+                              ap (λ test. cond test (digit third (other - place)) (seen other))
+                                outside) in
+                      let also_well_formed =
+                        subst (λ own. IsWellFormed setting own seen) (λ i. (same i).1)
+                          still_well_formed in
+                      (refl, also_kept.agree,
+                        λ after bytes later agree_later _.
+                          let cpu =
+                            record (execute fence_code
+                              (put sp place (advance (at_top it first second third seen)))) {
+                                bytes = bytes;
+                              } in
+                          (subst (λ own. Goes it 1 1 1 own it.start.frames after [] cpu)
+                              (λ i. (same i).0)
+                              (opens (
+                                runs tt (
+                                  finishes first
+                                    (frame_after_others also_kept Describes
+                                      (callers_stay_private also_kept also_well_formed) later
+                                      (λ _ _ _. refl) agree_later)
+                                    (λ _. refl) nothing (refl, refl))))).out
+                            origin (suc m) (suc n) (omega only a) (omega only b));
+            })))
+
+  -- One that fails writes back what it found.
+  pub after_claim :
+      {code : List Instruction} {body : List Value → Computation}
+      (it : Activation code setting 0 body) (succeeds : Bool) (word : ℕ) (pointer : Pointer)
+      (old : Bytes) (memory stored : Memory) (bytes : ℕ → ℕ)
+      → Keeps it no_slots memory bytes
+      → IsWellFormed setting memory bytes
+      → IsShared memory pointer
+      → load_bytes memory pointer 4 4 ≡ done old
+      → store_bytes memory pointer 4 4 (cond succeeds (digits word no_provenance) old) ≡ done stored
+      → Keeps it no_slots stored (cond succeeds (write_word bytes pointer.address 4 word) bytes)
+        × Grows setting memory stored
+  after_claim it true word pointer _ _ stored _ keeps well_formed is_shared _ went =
+      let facts = after_store it keeps well_formed pointer 4 4 word stored is_shared omega went in
+      (facts.0, facts.1)
+  after_claim _ false _ pointer old memory stored bytes keeps well_formed is_shared is_loaded went =
+      let facts =
+        frame_after_store keeps well_formed pointer 4 4 old stored bytes is_shared omega went
+          (λ other is_in.
+            let back : pointer.address + (other - pointer.address) ≡ other = grind_qf only is_in in
+            subst
+              (λ own.
+                Encodes (PointsToCode setting.image) memory (old (other - pointer.address))
+                  (bytes own))
+              back
+              (loaded_encodes (PointsToCode setting.image) memory bytes pointer 4 4 old keeps.agree
+                is_shared is_loaded (other - pointer.address) (grind_qf only is_in)))
+          λ _ _. refl in
+      (facts.0, facts.1)
+
+  claims : (it : Activation claim_code setting 0 (takes_one claim)) → FromTop it
+  claims it _ _ _ _ memory _ _ (one (reference pointer is_public)) keeps = opens (
+      runs tt (
+        runs tt (
+          given_well_formed λ well_formed. record {
+            out = λ origin m n a b.
+                let Describes = PointsToCode setting.image in
+                let is_shared = public_is_shared Describes memory pointer is_public.1 in
+                atomically claim_code setting (is_atomic is_shared refl false) keeps.agree
+                  λ middle seen becomes agree still_well_formed thread stored went.
+                    let grown : Grows setting memory middle = record {
+                      keeps = becomes.same_addresses;
+                    } in
+                    let still_shared = stays_shared grown pointer is_shared in
+                    let finished : Memory → Thread × Memory =
+                      λ own. (resumed (pure unit) it.site.callers, own) in
+                    let storing : Bytes → Result (Thread × Memory) =
+                      λ new. store_bytes middle pointer 4 4 new >>= λ own. done (finished own) in
+                    let (old, is_loaded, then) =
+                      bind_done (load_bytes middle pointer 4 4)
+                        (λ old.
+                          require (is_some (read_digits 4 old))
+                          >> storing (left_by_claim (read_digits 4 old) old))
+                        (thread, stored) went in
+                    let succeeds = eqb (read_word seen pointer.address 4) 0 in
+                    let new : Bytes = cond succeeds (digits 1 no_provenance) old in
+                    let (own, is_own_stored, same) =
+                      mapped_done (store_bytes middle pointer 4 4 new) finished (thread, stored)
+                        (same_comparison (read_digits 4 old) old (read_word seen pointer.address 4)
+                          storing (thread, stored)
+                          (λ found.
+                            reads_number Describes middle 4 found old
+                              (λ i. seen (pointer.address + i))
+                              (loaded_encodes Describes middle seen pointer 4 4 old agree
+                                still_shared is_loaded))
+                          then) in
+                    let is_stored : store_bytes middle pointer 4 4 new ≡ done stored =
+                      is_own_stored ∙ λ i. done (same i).1 in
+                    let kept =
+                      frame_after_others keeps Describes (callers_stay_private keeps well_formed)
+                        becomes (λ _ _ _. refl) agree in
+                    let also_kept =
+                      (after_claim it succeeds 1 pointer old middle stored seen kept
+                        still_well_formed still_shared is_loaded is_stored).0 in
+                    (refl, also_kept.agree,
+                      λ after bytes later agree_later _.
+                        let cpu =
+                          record (execute claim_code
+                            (go_to 2 (at_top it pointer.address 0 1 seen))) { bytes = bytes } in
+                        (subst (λ resuming. Goes it 1 1 1 resuming it.start.frames after [] cpu)
+                            (λ i. (same i).0)
+                            (opens (
+                              runs tt (
+                                finishes pointer.address
+                                  (frame_after_others also_kept Describes
+                                    (λ other above was_private.
+                                      store_keeps_private setting middle pointer 4 4 new stored
+                                        (omega only a) is_stored other
+                                      ∙ callers_stay_private kept still_well_formed other above
+                                          was_private)
+                                    later (λ _ _ _. refl) agree_later)
+                                  (λ _. refl) nothing (refl, refl))))).out
+                          origin (suc m) (suc n) (omega only a) (omega only b));
+          })))
+  claims _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+  casts : (it : Activation [ return ] setting 0 (takes_one from_address)) → FromTop it
+  casts it _ _ second third _ _ _ (one (integer (pos address))) keeps = opens (
+      given_well_formed λ well_formed. record {
+        out = λ origin m n a b. by_finding finds_exposed keeps.agree λ _ provenance synced.
+            let Describes = PointsToCode setting.image in
+            let found : Pointer = record { address = address; provenance = provenance } in
+            let thread = resumed (pure (ptr found)) it.site.callers in
+            after_sync [ return ] setting
+              (λ (later : State (toy [ return ])).
+                IsPublic Describes later.memory provenance
+                → Reaches (toy [ return ]) setting (Goal it (WithinCalls it 1) origin)
+                    (after_step (toy [ return ]) setting later thread later.memory))
+              synced
+              λ after bytes becomes agree _ is_public.
+                let rest : Goes it 1 1 0 thread it.start.frames after []
+                    (at_top it address second third bytes) =
+                  opens (
+                    runs tt (
+                      finishes address
+                        (frame_after_others keeps Describes (callers_stay_private keeps well_formed)
+                          becomes (λ _ _ _. refl) agree)
+                        (λ _. refl) (reference found (refl, is_public)) (refl, refl))) in
+                rest.out origin (suc m) n (omega only a) b;
+      })
+  casts _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+mod _ {setting : Setting} (is_linked : IsLinked setting) (is_placed : IsPlacedAt setting 0 0) where
+  pub an_atomic_load :
+      HasTree setting 0 (takes_one acquire) → Implements (toy acquire_code) setting 0
+  an_atomic_load has_tree = implements (takes_one acquire) is_linked is_placed has_tree acquires
+
+  pub a_fence : HasTree setting 0 full_fence → Implements (toy fence_code) setting 0
+  a_fence has_tree = implements full_fence is_linked is_placed has_tree fences
+
+  pub a_compare_exchange :
+      HasTree setting 0 (takes_one claim) → Implements (toy claim_code) setting 0
+  a_compare_exchange has_tree = implements (takes_one claim) is_linked is_placed has_tree claims
+
+  pub a_cast_from_an_address :
+      HasTree setting 0 (takes_one from_address) → Implements (toy [ return ]) setting 0
+  a_cast_from_an_address has_tree =
+      implements (takes_one from_address) is_linked is_placed has_tree casts

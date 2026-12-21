@@ -1,0 +1,778 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks that a body uses promoted storage only in ways that locals can follow.
+//!
+//! A field of an enum may be used only where a switch has tested for its variant, since in memory
+//! the variants share their bytes. An arm that such a test rules out isn't checked.
+//!
+//! An error is a part whose storage has to stay in memory.
+
+ghost { from Rattle.mir.specs.Bodies use body_of, statement_of };
+ghost { from Rattle.mir.specs.Meaning use operand_of, place_of, ty_of };
+ghost {
+  from Rattle.mir_optimizer.specs.Promote.Checking use
+    AccessIsSafe, AreKept, AreLasting, AreOfParts, IsSafeAndReads, IsTested, and_test, is_field,
+    tag_in, tests_of
+};
+ghost {
+  from Rattle.mir_optimizer.specs.Promote.CheckingSteps use
+    CanCheck, CanGoOn, CanResume, CanSwitch, Checked, CheckedAfter, CheckedFrom, EndsIn,
+    LaterChecked, OtherArmsChecked, checking, scope_around
+};
+ghost { from Rattle.mir_optimizer.specs.Promote.Keeping use keeping };
+ghost {
+  from Rattle.mir_optimizer.specs.Promote.Plans use AccessNames, Has, HasLocal, part_used, plan_of
+};
+ghost {
+  from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, Lists, NamesOnly, PlaceNames
+};
+ghost { from Rattle.mir_optimizer.specs.Traversal.Taming use IsTame, IsTameStatement };
+ghost { from Rattle.mir_optimizer.specs.Traversal.Walking use Everywhere, HoldsBodies };
+ghost { from Rattle.stack.specs.Machine use lifted, or_error };
+ghost { from RattleLanguage.Options use all };
+ghost { use RattleLanguage.Syntax };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfErr, IfOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattlePlans.Checks use Checks, IsKept, IsLeftSafe, IsWithin, is_jump };
+ghost {
+  from RattlePlans.Plan use
+    CanRead, IsReachable, IsRootType, IsSeen, NamesRoots, Reads, StartsAtRoot, Writes
+};
+ghost { from std.Option use none, some };
+
+use super::plan::{Access, Part, PartId, Plan};
+use super::scope::{Scope, enter, leave_if};
+use super::tested::{Test, after_begin, extend, has_test, lasting, with_test};
+use super::variants::{all_variants, arm_for, filter, found_before, sole_test};
+use crate::passes::common::is_same_type;
+use crate::reads::add_mentions;
+use crate::table::Table;
+use crate::walk::holds_bodies;
+use mir::{Arm, Body, List, Local, Operand, Place, Projection, Rvalue, Statement, Ty};
+use stack::{Machine, Step};
+
+/// A local that has just been given a part's variant.
+#[derive(Clone, Copy)]
+pub struct Tag {
+    pub local: Local,
+    pub part: PartId,
+}
+
+/// What is left of a body, with what the statements before it have shown.
+#[derive(Drop)]
+pub struct Rest<'b> {
+    pub body: Body<'b>,
+    pub known: Table<Test>,
+    pub previous: Option<Tag>,
+}
+
+/// A statement whose bodies are being checked, with the tests before it and the statements after it.
+#[derive(Drop)]
+pub struct Around<'b> {
+    pub statement: Statement<'b>,
+    pub tag: Option<Tag>,
+    pub known: Table<Test>,
+    pub later: Body<'b>,
+}
+
+/// The arms that are left, the variants that lead to them, and the variants of checked arms that may go
+/// on past the switch.
+#[derive(Drop)]
+pub struct Switch<'b> {
+    pub tested: Option<PartId>,
+    pub arms: List<'b, Arm<'b>>,
+    pub last: Body<'b>,
+    pub left: Table<u32>,
+    pub going_on: Table<u32>,
+}
+
+/// A statement that waits while one of its bodies is checked, named after that body.
+#[derive(Drop)]
+pub enum Frame<'b> {
+    /// The statement's last body.
+    Inner(Around<'b>),
+    /// With whether its pointer entered the scope.
+    Storage(Around<'b>, bool),
+    /// With the other branch.
+    OnTrue(Around<'b>, Body<'b>),
+    /// With the variants that lead to it.
+    Arm(Around<'b>, Switch<'b>, Table<u32>),
+    LastArm(Around<'b>, Switch<'b>),
+}
+
+/// Gives whether control may reach the body's end. `scope` has the promoted pointers around it.
+pub fn check_body<'b>(
+    plan: &Plan,
+    body: Body<'b>,
+    scope: Scope,
+    tests: Table<Test>,
+) -> Result<bool, PartId>
+    requires tests { AreOfParts plan.now tests }
+    requires names { Everywhere (NamesOnly (HasLocal plan.now)) (body_of body) }
+    requires tame { (depth : ℕ) × IsTame depth (body_of body) }
+    ensures checks {
+        IfOk result λ goes_on.
+          Checks (plan_of plan.now) scope (tests_of tests) none (body_of body) goes_on
+    }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let mut checker = Checker {
+        plan,
+        scope,
+        locals: Table::new(),
+    };
+    let task: Rest<'b> = whole(body, tests);
+    stack::run(&mut checker, task)
+}
+
+#[derive(Drop)]
+struct Checker<'a> {
+    plan: &'a Plan,
+    scope: Scope,
+    /// Scratch space.
+    locals: Table<Local>,
+}
+
+pub type Next<'b> = Step<Rest<'b>, Frame<'b>, Result<bool, PartId>>;
+
+impl<'a, 'b> Machine<Rest<'b>> for Checker<'a> {
+    type Frame = Frame<'b>;
+
+    type Value = Result<bool, PartId>;
+
+    ghost contract = { lifted (keeping (λ it. it.plan.now) (λ it. it.scope) checking) };
+
+    fn start(&mut self, task: Rest<'b>) -> Next<'b> {
+        Step::or_error(check_leaves(self.plan, task, &mut self.scope, &mut self.locals))
+    }
+
+    fn resume(&mut self, frame: Frame<'b>, value: Result<bool, PartId>) -> Next<'b> {
+        match value {
+            Ok(goes_on) => after_body(self.plan, frame, goes_on, &mut self.scope),
+            Err(part) => Step::Done(Err(part)),
+        }
+    }
+}
+
+#[inline]
+pub fn whole<'b>(body: Body<'b>, known: Table<Test>) -> Rest<'b>
+    ensures { result ≡ record { body = body; known = known; previous = None } }
+{
+    Rest {
+        body,
+        known,
+        previous: None,
+    }
+}
+
+/// Checks as far as the first statement that holds bodies.
+fn check_leaves<'b>(
+    plan: &Plan,
+    mut rest: Rest<'b>,
+    scope: &mut Scope,
+    locals: &mut Table<Local>,
+) -> Result<Next<'b>, PartId>
+    requires { CanCheck plan.now rest }
+    ensures {
+        EndsIn plan.now scope.old
+          (Checked plan.now scope.old rest)
+          scope.new
+          (or_error result)
+    }
+{
+    while let Some(statement) = rest.body.next() {
+        let tag = check_accesses(plan, &statement, scope, &rest.known, locals)?;
+        if ends_body(&statement) {
+            return Ok(Step::Done(Ok(false)));
+        }
+        if holds_bodies(&statement) {
+            let around = Around {
+                statement,
+                tag,
+                known: rest.known,
+                later: rest.body,
+            };
+            return Ok(check_inside(plan, around, rest.previous, scope));
+        }
+        rest.known = lasting(plan, &rest.known, None, &statement);
+        rest.previous = tag;
+    }
+    Ok(Step::Done(Ok(true)))
+}
+
+pub fn check_inside<'b>(
+    plan: &Plan,
+    around: Around<'b>,
+    previous: Option<Tag>,
+    scope: &mut Scope,
+) -> Next<'b>
+    requires around { CanGoOn plan.now around }
+    requires previous { IfSome previous λ tag. Has plan.now tag.part }
+    requires tame { (depth : ℕ) × IsTameStatement depth (statement_of around.statement) }
+    requires kind { HoldsBodies (statement_of around.statement) }
+    ensures {
+        EndsIn plan.now scope.old
+          (CheckedFrom plan.now scope.old around previous)
+          scope.new result
+    }
+{
+    match &around.statement {
+        Statement::Block(body) => {
+            let inner = whole(body.clone(), with_test(&around.known, None));
+            Step::Call(inner, Frame::Inner(around))
+        }
+        Statement::Loop(body) => {
+            let known = lasting(plan, &around.known, None, &around.statement);
+            Step::Call(whole(body.clone(), known), Frame::Inner(around))
+        }
+        Statement::WithStorage(pointer, _, body) => {
+            let inner = whole(body.clone(), after_begin(plan, *pointer, &around.known));
+            let has_entered = enter(plan, *pointer, scope);
+            Step::Call(inner, Frame::Storage(around, has_entered))
+        }
+        Statement::Cond(_, on_true, on_false) => {
+            let first = whole(on_true.clone(), with_test(&around.known, None));
+            let second = on_false.clone();
+            Step::Call(first, Frame::OnTrue(around, second))
+        }
+        Statement::Switch(source, arms, otherwise) => {
+            let tested = tested_part(plan, previous, *source);
+            if let Some(found) = found_before(plan, tested, &around.known) {
+                let arm = arm_for(arms.clone(), otherwise.clone(), found);
+                let inner = whole(arm, with_test(&around.known, None));
+                return Step::Call(inner, Frame::Inner(around));
+            }
+            let switch = Switch {
+                tested,
+                arms: arms.clone(),
+                last: otherwise.clone(),
+                left: all_variants(plan, tested),
+                going_on: Table::new(),
+            };
+            check_next_arm(plan, around, switch)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn check_next_arm<'b>(plan: &Plan, around: Around<'b>, mut switch: Switch<'b>) -> Next<'b>
+    requires around { CanGoOn plan.now around }
+    requires switch { CanSwitch plan.now switch }
+    ensures {
+        (scope : _)
+        → EndsIn plan.now scope
+            (OtherArmsChecked plan.now scope around switch)
+            scope result
+    }
+{
+    let Some(arm) = switch.arms.next() else {
+        let known = with_test(&around.known, sole_test(switch.tested, &switch.left));
+        return Step::Call(
+            whole(switch.last.clone(), known),
+            Frame::LastArm(around, switch),
+        );
+    };
+    let taken = filter(&switch.left, &arm.keys, true);
+    switch.left = filter(&switch.left, &arm.keys, false);
+    let known = with_test(&around.known, sole_test(switch.tested, &taken));
+    Step::Call(whole(arm.body, known), Frame::Arm(around, switch, taken))
+}
+
+pub fn after_body<'b>(plan: &Plan, frame: Frame<'b>, goes_on: bool, scope: &mut Scope) -> Next<'b>
+    requires { CanResume plan.now frame }
+    ensures {
+        EndsIn plan.now
+          (scope_around frame scope.old)
+          (CheckedAfter plan.now scope.old frame goes_on)
+          scope.new result
+    }
+{
+    match frame {
+        Frame::Inner(around) => go_on(plan, around, None),
+        Frame::Storage(around, has_entered) => {
+            leave_if(has_entered, scope);
+            go_on(plan, around, None)
+        }
+        Frame::OnTrue(around, on_false) => {
+            let second = whole(on_false, with_test(&around.known, None));
+            Step::Call(second, Frame::Inner(around))
+        }
+        Frame::Arm(around, mut switch, taken) => {
+            extend_if(goes_on, &mut switch.going_on, &taken);
+            check_next_arm(plan, around, switch)
+        }
+        Frame::LastArm(around, mut switch) => {
+            extend_if(goes_on, &mut switch.going_on, &switch.left);
+            go_on(plan, around, sole_test(switch.tested, &switch.going_on))
+        }
+    }
+}
+
+/// `passed` is a test that has passed if control gets past the statement.
+fn go_on<'b>(plan: &Plan, around: Around<'b>, passed: Option<Test>) -> Next<'b>
+    requires around { CanGoOn plan.now around }
+    requires passed { IfSome passed λ test. Has plan.now test.part }
+    ensures {
+        (scope : _)
+        → EndsIn plan.now scope (LaterChecked plan.now scope around passed) scope result
+    }
+{
+    Step::Tail(Rest {
+        known: lasting_past(plan, &around, passed),
+        previous: around.tag,
+        body: around.later,
+    })
+}
+
+/// The end of a body needs no tests, and looking for them would walk the statement again.
+fn lasting_past(plan: &Plan, around: &Around<'_>, passed: Option<Test>) -> Table<Test>
+    requires around { CanGoOn plan.now around.now }
+    requires passed { IfSome passed λ test. Has plan.now test.part }
+    ensures {
+        AreLasting plan.now
+          (and_test around.now.known passed)
+          (statement_of around.now.statement)
+          result
+    }
+{
+    if around.later.is_empty() {
+        return Table::new();
+    }
+    lasting(plan, &around.known, passed, &around.statement)
+}
+
+#[inline]
+fn extend_if(wanted: bool, table: &mut Table<u32>, more: &Table<u32>)
+    ensures { table.new ≡ cond wanted (table.old ++ more.now) table.old }
+{
+    if wanted {
+        extend(table, more);
+    }
+}
+
+pub fn check_accesses(
+    plan: &Plan,
+    statement: &Statement<'_>,
+    scope: &Scope,
+    tests: &Table<Test>,
+    locals: &mut Table<Local>,
+) -> Result<Option<Tag>, PartId>
+    requires { NamesOnly (HasLocal plan.now) (statement_of statement.now) }
+    ensures checks {
+        IfOk result λ tag.
+          IsSafeAndReads
+            (plan_of plan.now)
+            scope.now
+            (tests_of tests.now)
+            (statement_of statement.now)
+            tag
+    }
+    ensures tag { IfOk result λ it. IfSome it λ tag. Has plan.now tag.part }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    check_types(plan, statement)?;
+    match plan.access(statement) {
+        Some(access) => check_access(plan, access, scope, tests),
+        None => {
+            if is_staying(plan, statement, scope, tests)? {
+                return Ok(None);
+            }
+            locals.truncate(0);
+            add_mentions(statement, locals);
+            check_all_kept(plan, locals)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Whether it reads or writes within an array that stays in promoted storage.
+fn is_staying(
+    plan: &Plan,
+    statement: &Statement<'_>,
+    scope: &Scope,
+    tests: &Table<Test>,
+) -> Result<bool, PartId>
+    requires { NamesOnly (HasLocal plan.now) (statement_of statement.now) }
+    ensures checks {
+        IfOk result λ it.
+          IsTrue it
+          → IsLeftSafe
+              (plan_of plan.now)
+              scope.now
+              (tests_of tests.now)
+              (statement_of statement.now)
+    }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    match statement {
+        Statement::Assign(target, Rvalue::Load(place)) => is_within(
+            plan,
+            place,
+            Operand::Copy(*target),
+            scope,
+            tests,
+        ),
+        Statement::Assign(target, Rvalue::VariantAt(place)) => is_within(
+            plan,
+            place,
+            Operand::Copy(*target),
+            scope,
+            tests,
+        ),
+        Statement::Store(place, source) => is_within(plan, place, *source, scope, tests),
+        _ => Ok(false),
+    }
+}
+
+fn is_within(
+    plan: &Plan,
+    place: &Place<'_>,
+    other: Operand,
+    scope: &Scope,
+    tests: &Table<Test>,
+) -> Result<bool, PartId>
+    requires place { PlaceNames (HasLocal plan.now) (place_of place.now) }
+    requires other { IsAllowed (HasLocal plan.now) (operand_of other) }
+    ensures checks {
+        IfOk result λ it.
+          IsTrue it
+          → IsKept (plan_of plan.now) (operand_of other)
+            × IsWithin (plan_of plan.now) scope.now (tests_of tests.now) (place_of place.now)
+    }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let Some(id) = plan.staying_at(place) else {
+        return Ok(false);
+    };
+    if !plan.part(id).stays {
+        return Ok(false);
+    }
+    check_start(plan, place)?;
+    check_path(plan, id, scope, tests)?;
+    check_kept(plan, other)?;
+    Ok(true)
+}
+
+/// Promoted storage is named only at its own type, but where it begins or is cleared.
+fn check_types(plan: &Plan, statement: &Statement<'_>) -> Result<(), PartId>
+    requires { NamesOnly (HasLocal plan.now) (statement_of statement.now) }
+    ensures checks { IfOk result λ _. NamesRoots (plan_of plan.now) (statement_of statement.now) }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    match statement {
+        Statement::Assign(_, Rvalue::Load(place)) => check_read(plan, place),
+        Statement::Assign(_, Rvalue::VariantAt(place)) => check_read(plan, place),
+        Statement::Store(place, source) => check_write(plan, place, *source),
+        Statement::WithStorage(pointer, ty, _) => check_declared(plan, *pointer, *ty),
+        _ => Ok(()),
+    }
+}
+
+fn check_read(plan: &Plan, place: &Place<'_>) -> Result<(), PartId>
+    requires { PlaceNames (HasLocal plan.now) (place_of place.now) }
+    ensures checks { IfOk result λ _. Reads (plan_of plan.now) (place_of place.now) }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    check_start(plan, place)?;
+    let Some(id) = plan.part_at(place) else {
+        return Ok(());
+    };
+    if plan.part(id).view.is_seen & !are_fields(place.projections.clone()) {
+        return Err(id);
+    }
+    Ok(())
+}
+
+fn are_fields(mut steps: List<'_, Projection>) -> bool
+    ensures { IsTrue result → all is_field steps ≡ true }
+{
+    while let Some(step) = steps.next() {
+        let Projection::Field(..) = step else {
+            return false;
+        };
+    }
+    true
+}
+
+fn check_write(plan: &Plan, place: &Place<'_>, source: Operand) -> Result<(), PartId>
+    requires { PlaceNames (HasLocal plan.now) (place_of place.now) }
+    ensures checks {
+        IfOk result
+          λ _. NamesRoots (plan_of plan.now) (Syntax.store (place_of place.now) (operand_of source))
+    }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let Some(id) = plan.part_at(place) else {
+        return Ok(());
+    };
+    if plan.is_cleared(source, id) {
+        check_clearing(plan, place, source, id)
+    } else {
+        check_start(plan, place)
+    }
+}
+
+fn check_clearing(plan: &Plan, place: &Place<'_>, source: Operand, id: PartId) -> Result<(), PartId>
+    requires { Has plan.now id }
+    ensures checks {
+        IfOk result λ _. Writes (plan_of plan.now) (place_of place.now) (operand_of source) id true
+    }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let Operand::Copy(_pointer) = place.pointer else {
+        return Err(id);
+    };
+    let Operand::Constant(ty, bits) = source else {
+        return Err(id);
+    };
+    let is_whole = (place.projections.len() == 0) & (bits == 0);
+    if is_whole & is_same_type(ty, place.ty) & is_cover(plan, id, ty) {
+        Ok(())
+    } else {
+        Err(id)
+    }
+}
+
+fn check_declared(plan: &Plan, pointer: Local, ty: Ty) -> Result<(), PartId>
+    requires { HasLocal plan.now pointer }
+    ensures checks {
+        IfOk result
+          λ _. NamesRoots (plan_of plan.now) (Syntax.with_storage pointer (ty_of ty) Syntax.skip)
+    }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let Some(id) = plan.root(pointer) else {
+        return Ok(());
+    };
+    if is_same_type(ty, plan.part(id).ty) {
+        return Ok(());
+    }
+    if is_cover(plan, id, ty) {
+        return Ok(());
+    }
+    Err(id)
+}
+
+fn is_cover(plan: &Plan, id: PartId, ty: Ty) -> bool
+    requires { Has plan.now id }
+    ensures { IsTrue result → (plan_of plan.now).cover id ≡ some (ty_of ty) }
+{
+    match plan.part(id).cover {
+        Some(cover) => is_same_type(cover, ty),
+        None => false,
+    }
+}
+
+fn check_start(plan: &Plan, place: &Place<'_>) -> Result<(), PartId>
+    requires { PlaceNames (HasLocal plan.now) (place_of place.now) }
+    ensures checks { IfOk result λ _. StartsAtRoot (plan_of plan.now) (place_of place.now) }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let Operand::Copy(pointer) = place.pointer else {
+        return Ok(());
+    };
+    check_type(plan, pointer, place.ty)?;
+    Ok(())
+}
+
+#[inline]
+fn check_type(plan: &Plan, pointer: Local, ty: Ty) -> Result<(), PartId>
+    requires { HasLocal plan.now pointer }
+    ensures checks { IfOk result λ _. IsRootType (plan_of plan.now) pointer (ty_of ty) }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let Some(id) = plan.root(pointer) else {
+        return Ok(());
+    };
+    if !is_same_type(ty, plan.part(id).ty) {
+        return Err(id);
+    }
+    Ok(())
+}
+
+fn check_access(
+    plan: &Plan,
+    access: Access,
+    scope: &Scope,
+    tests: &Table<Test>,
+) -> Result<Option<Tag>, PartId>
+    requires part { Has plan.now (part_used access) }
+    requires names { AccessNames (HasLocal plan.now) access }
+    ensures checks {
+        IfOk result λ tag.
+          AccessIsSafe (plan_of plan.now) scope.now (tests_of tests.now) access
+          × (tag ≡ tag_in access)
+    }
+    ensures tag { IfOk result λ it. IfSome it λ tag. Has plan.now tag.part }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    match access {
+        Access::Load(target, id) => {
+            check_kept(plan, Operand::Copy(target))?;
+            check_reading(plan, id, scope, tests)?;
+            let Part { view, holds, .. } = plan.part(id);
+            if (view.is_seen & !view.needs_bytes) | holds {
+                return Err(id);
+            }
+            Ok(None)
+        }
+        Access::ReadVariant(target, id) => {
+            check_kept(plan, Operand::Copy(target))?;
+            check_reading(plan, id, scope, tests)?;
+            if !plan.part(id).is_enum {
+                return Err(id);
+            }
+            Ok(Some(Tag {
+                local: target,
+                part: id,
+            }))
+        }
+        Access::Store(id, source) => {
+            check_kept(plan, source)?;
+            check_path(plan, id, scope, tests)?;
+            Ok(None)
+        }
+        Access::Clear(id) => {
+            check_path(plan, id, scope, tests)?;
+            if plan.part(id).holds {
+                return Err(id);
+            }
+            Ok(None)
+        }
+        Access::Begin(id) => {
+            if scope.has(plan.part(id).index) {
+                return Err(id);
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn check_reading(plan: &Plan, id: PartId, scope: &Scope, tests: &Table<Test>) -> Result<(), PartId>
+    requires { Has plan.now id }
+    ensures checks { IfOk result λ _. CanRead (plan_of plan.now) scope.now (tests_of tests.now) id }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    if plan.part(id).view.is_seen {
+        return check_seen(plan, id, scope, tests);
+    }
+    check_path(plan, id, scope, tests)
+}
+
+fn check_seen(plan: &Plan, id: PartId, scope: &Scope, tests: &Table<Test>) -> Result<(), PartId>
+    requires { Has plan.now id }
+    ensures checks { IfOk result λ _. IsSeen (plan_of plan.now) scope.now (tests_of tests.now) id }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let mut inner = id;
+    'parents: loop {
+        let part = plan.part(inner);
+        if part.view.is_viewed {
+            check_path(plan, inner, scope, tests)?;
+            return Ok(());
+        }
+        if part.parent >= inner {
+            return Err(inner);
+        }
+        if !is_active(plan, part, tests) {
+            return Err(inner);
+        }
+        inner = part.parent;
+    }
+}
+
+/// Whether the field's parent is known to have the field's variant.
+fn is_active(plan: &Plan, part: Part, tests: &Table<Test>) -> bool
+    requires { Has plan.now part.parent }
+    ensures {
+        IsTrue result
+        → 1 < (plan_of plan.now).variants part.parent
+        → tests_of tests.now part.parent part.variant ≡ true
+    }
+{
+    let is_struct = plan.variant_count(part.parent) <= 1;
+    is_struct | has_test(tests, part.parent, part.variant)
+}
+
+fn check_path(plan: &Plan, id: PartId, scope: &Scope, tests: &Table<Test>) -> Result<(), PartId>
+    requires { Has plan.now id }
+    ensures checks {
+        IfOk result λ _. IsReachable (plan_of plan.now) scope.now (tests_of tests.now) id
+    }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let mut inner = id;
+    'parents: loop {
+        let part = plan.part(inner);
+        if part.parent >= inner {
+            if !scope.has(part.index) {
+                return Err(inner);
+            }
+            return Ok(());
+        }
+        if plan.part(part.parent).view.is_viewed | !is_active(plan, part, tests) {
+            return Err(inner);
+        }
+        inner = part.parent;
+    }
+}
+
+fn check_all_kept(plan: &Plan, locals: &Table<Local>) -> Result<(), PartId>
+    requires { Lists (HasLocal plan.now) locals.now }
+    ensures checks { IfOk result λ _. AreKept plan.now locals.now }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let count = locals.len();
+    for index in 0..count {
+        check_kept(plan, Operand::Copy(locals.item(index)))?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_kept(plan: &Plan, operand: Operand) -> Result<(), PartId>
+    requires { IsAllowed (HasLocal plan.now) (operand_of operand) }
+    ensures checks { IfOk result λ _. IsKept (plan_of plan.now) (operand_of operand) }
+    ensures refuses { IfErr result (Has plan.now) }
+{
+    let Operand::Copy(local) = operand else {
+        return Ok(());
+    };
+    match plan.root(local) {
+        Some(id) => Err(id),
+        None => Ok(()),
+    }
+}
+
+fn tested_part(plan: &Plan, previous: Option<Tag>, source: Operand) -> Option<PartId>
+    requires { IfSome previous λ tag. Has plan.now tag.part }
+    ensures tested { IfSome result (IsTested plan.now previous source) }
+    ensures inside { IfSome result (Has plan.now) }
+{
+    let tag = previous?;
+    let Operand::Copy(local) = source else {
+        return None;
+    };
+    if local != tag.local {
+        return None;
+    }
+    if plan.variant_count(tag.part) == 0 {
+        return None;
+    }
+    Some(tag.part)
+}
+
+#[inline]
+pub fn ends_body(statement: &Statement<'_>) -> bool
+    ensures { is_jump (statement_of statement.now) ≡ result }
+{
+    match statement {
+        Statement::Exit(_) => true,
+        Statement::Return(_) => true,
+        Statement::Abort(_) => true,
+        Statement::Unreachable => true,
+        _ => false,
+    }
+}

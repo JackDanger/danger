@@ -1,0 +1,454 @@
+-- A world with state: descriptor 0 holds given bytes, and descriptor 1 collects what is written.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from Rattle.linux.specs.Claim use MeetsClaim, source_of
+from Rattle.linux.specs.Executable use IsHost, MayReply, is_at_most_sigpipe, outside
+from Rattle.linux.specs.Lemmas.AnyWorld use
+    DoesItsPart, EventuallyPromises, IsPassive, grants_freely, in_any_world, seen
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Ask use with_reply
+from Rattle.linux.specs.Observe use
+    LinuxEvent, add_event, block_call, name_of, request_of, sizes_stack, takes_list, waits_after
+from Rattle.linux.specs.Settings use launched
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, advance, advance_steps, elf_with, host, host_exists, launch, loaded, main_thread,
+    no_subscription, plain_host
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use WhenLoaded, when_loaded
+from RattleBehavior.Behavior use exited
+from RattleBehavior.Budget use RuntimeConfig
+from RattleBehaviorTests.OneCall use never_hangs
+from RattleDenotation.Platform use Event, Exchange, replied, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use is_named
+from RattleGuarantees.Guarantee use Claim
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use FunctionId, i64
+from RattleLanguage.Value use from_bits
+from RattleLinux.Proofs use call_table
+from X86.Base.Bits use ofNat, toNat
+use X86.Base.Lts
+from X86.Init use eqNat, ◌==◌
+from X86.Isa use x86Isa
+from X86.Proofs.Basics use and_left, and_right, by_cases, eq_of_beq
+from X86.Std.List use eqList
+from X86User.Abi.Elf use File
+from X86User.Abi.Sysno use Sysno
+from X86User.Correct use Start
+use X86User.Exec.Interp
+from X86User.Linux.Execve.Loaded use Launch
+from X86User.Linux.Host use Host, boot
+from X86User.Linux.Interface use
+    Arg, Notice, Request, Request-Reply, SyscallReply, eqKernelChoice, eqRequest, interface, syscall
+from X86User.Linux.Kernel use linux
+from X86User.Linux.State use State
+use X86User.Machine.Closed
+from X86User.Machine.Closed use Closed, Label, ofMachine, ofWorld, sync
+from X86User.Machine.Interface use U64, notice, random, reply, request, tsc
+from X86User.Machine.Properties use Defined, Reachable, Run
+from X86User.Machine.Step use Step, StepLabel
+from X86User.Machine.UserConfig use UserConfig
+use X86User.Machine.World
+from X86User.Machine.World use World
+from X86User.Proofs.Interp use userInterpreterExact
+from X86User.Proofs.Load use load_loaded
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.HLevel use ⊥_prop
+from std.List use IsPrefix, List, [], append-nil, append_assoc, foldl, map, ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_elim, ∥∥₁_map
+use std.Option
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A claim like `cat`'s
+
+abbrev moved : (name : String) (descriptor : ℕ) (buffers : List (List ℕ)) → Exchange → List ℕ
+moved name descriptor buffers call = elim call.result [
+  | pos count ↦
+      cond (is_named name call.request.name && eqb (get_or call.request.arguments 0 0) descriptor)
+        (take count (get_or buffers 0 [])) []
+  | _ ↦ []
+]
+
+abbrev bytes_read : Exchange → List ℕ
+bytes_read call = moved "read" 0 call.received call
+
+abbrev bytes_written : Exchange → List ℕ
+bytes_written call = moved "write" 1 call.request.sent call
+
+abbrev all_of : (bytes : Exchange → List ℕ) → List Event → List ℕ
+all_of _ [] = []
+all_of bytes (replied _ call ∷ rest) = bytes call ++ all_of bytes rest
+all_of bytes (_ ∷ rest) = all_of bytes rest
+
+abbrev copying : Claim {0, 0} → Claim {0, 0}
+copying claim = record claim {
+  always = λ trace. IsPrefix (all_of bytes_written trace) (all_of bytes_read trace);
+}
+
+-- ## The world
+
+record Streams : Type 0 where
+  unread : List ℕ
+  output : List ℕ
+
+abbrev in_event : (bytes : Exchange → List ℕ) → LinuxEvent → List ℕ
+in_event bytes (reply _ (syscall call args _) answer) =
+    cond (sizes_stack call args) [] (bytes (with_reply answer (request_of call args)))
+in_event _ _ = []
+
+abbrev Flows : (before : Streams) → LinuxEvent → (after : Streams) → Type 0
+Flows before event after =
+    (in_event bytes_read event ++ after.unread ≡ before.unread)
+    × (before.output ++ in_event bytes_written event ≡ after.output)
+
+-- Any call may be short or fail. Other descriptors give anything.
+abbrev pipes : (input : List ℕ) (will_reply : Bool) → World interface Streams
+pipes input will_reply = record {
+  Initial = λ _ state. (state.unread ≡ input) × (state.output ≡ []);
+  input = λ state _. state;
+  describes = λ _ _ _. true;
+  Replies = λ before thread asked answer after.
+      MayReply asked answer × Flows before (reply thread asked answer) after;
+  willReply = λ _ _ _. will_reply;
+  Samples = λ before _ _ _ after. before ≡ after;
+  Moves = λ _ _ _ _. ⊥;
+  willMove = λ _ _. false;
+}
+
+abbrev Piped : Type 0
+Piped = Closed interface State Streams
+
+mod _ (input : List ℕ) where
+  is_passive : (will_reply : Bool) {config : UserConfig} {how : Launch} {start : Piped}
+      → start.trace ≡ []
+      → IsPassive (pipes input will_reply) config how start
+  is_passive will_reply {config} {how} {start} is_new = record {
+    only_allowed_acts = λ _ _ _ _ _ never. absurd never;
+    raises_only_sigpipe = λ _ _ _ _ _ replies. replies.0;
+    grants_no_late_thread = λ now _ _ asked answer reached _.
+        grants_freely {world = pipes input will_reply} {host = config} {start = start} how is_new
+          (λ _ _ _ _ _ never. absurd never) now asked answer reached;
+  }
+
+  -- If they promised replies, this would need a lemma that the model's kernel accepts one of them.
+  does_its_part : (now : Piped) → DoesItsPart (pipes input false) now
+  does_its_part now = record {
+    describes = λ _ _ _. refl;
+    keeps_promises = record {
+      replies = λ _ _ _ _ _ _ _ _ never. absurd (false≢true never);
+      samples = λ _ _ _. elim [
+        | tsc ↦ λ _ _. (0, now.world, refl)
+        | random ↦ λ _ _. (none, now.world, refl)
+      ];
+      acts = λ _ _ never. absurd (false≢true never);
+    };
+  }
+
+  promises :
+      {host : UserConfig} {start : Piped} (run : Run x86Isa host linux (pipes input true) start)
+      → EventuallyPromises (pipes input true) host start never_hangs run
+  promises _ = (0, λ _ _ _ _ _ _. refl)
+
+-- ## Its state follows the trace
+
+all_of-append : (bytes : Exchange → List ℕ) (trace more : List Event)
+    → all_of bytes (trace ++ more) ≡ all_of bytes trace ++ all_of bytes more
+all_of-append _ [] _ = refl
+all_of-append bytes (replied _ _ ∷ rest) more = rw (all_of-append bytes rest more, append_assoc)
+all_of-append bytes (_ ∷ rest) more = all_of-append bytes rest more
+
+abbrev with_result : Sysno → (result : ℤ) → Exchange
+with_result call result = record { request = request_of call []; received = []; result = result }
+
+-- A call that the model answers itself moves no bytes.
+record IsOfBuffers (bytes : Exchange → List ℕ) : Type 0 where
+  none_moved : (call : Sysno) (result : ℤ) → bytes (with_result call result) ≡ []
+  none_by_blocking : (set : U64) → bytes (block_call set) ≡ []
+
+moves_nothing : (name : String) (descriptor : ℕ) (call : Sysno) (result : ℤ)
+    → moved name descriptor [] (with_result call result) ≡ []
+moves_nothing _ _ _ (pos zero) = grind_qf
+moves_nothing _ _ _ (pos (suc _)) = grind_qf
+moves_nothing _ _ _ _ = refl
+
+instance reads_buffers : IsOfBuffers bytes_read
+reads_buffers = record { none_moved = moves_nothing "read" 0; none_by_blocking = λ _. refl }
+
+instance writes_buffers : IsOfBuffers bytes_written
+writes_buffers = record {
+  none_moved = λ call result.
+      let none_sent : (request_of call []).sent ≡ [] =
+        by_cases (takes_list (Option.get_or (name_of call []) "")) (λ it. rw it) λ it. rw it in
+      ap (λ sent. moved "write" 1 sent (with_result call result)) none_sent
+      ∙ moves_nothing "write" 1 call result;
+  none_by_blocking = λ _. refl;
+}
+
+adds_reply :
+    (bytes : Exchange → List ℕ) (trace : List Event) (is_hidden was_asked : Bool) (thread : ℕ)
+    (it : Exchange)
+    → let asked = requested thread it.request in
+      all_of bytes
+        (cond is_hidden trace (cond was_asked trace (trace ++ [ asked ]) ++ [ replied thread it ]))
+      ≡ all_of bytes trace ++ cond is_hidden [] (bytes it)
+adds_reply _ _ true _ _ _ = simp append-nil
+adds_reply _ _ false true _ _ = simp (all_of-append, append-nil)
+adds_reply _ _ false false _ _ = simp (all_of-append, append-nil)
+
+adds :
+    (bytes : Exchange → List ℕ) ⦃plain : IsOfBuffers bytes⦄ (trace : List Event)
+    (event : LinuxEvent)
+    → all_of bytes (add_event trace event) ≡ all_of bytes trace ++ in_event bytes event
+adds bytes trace (request thread (syscall call args is_cut)) =
+    by_cases (sizes_stack call args || is_cut && foldl (waits_after thread) false trace)
+      (λ it. simp (it, append-nil)) λ it. simp (it, all_of-append)
+adds bytes trace (reply thread (syscall call args _) answer) =
+    adds_reply bytes trace (sizes_stack call args) (foldl (waits_after thread) false trace) thread
+      (with_reply answer (request_of call args))
+adds bytes ⦃plain⦄ trace (notice _ (Notice.answered call result)) =
+    let nothing = plain.none_moved call (from_bits i64 (toNat result)) in
+    by_cases (is_some (name_of call []))
+      (λ it. rw (it, all_of-append) (ap (λ own. all_of bytes trace ++ (own ++ [])) nothing))
+      λ it. simp (it, append-nil)
+adds bytes ⦃plain⦄ trace (notice _ (Notice.sigprocmask _ set)) =
+    all_of-append bytes trace _
+    ∙ ap (λ own. all_of bytes trace ++ (own ++ [])) (plain.none_by_blocking set)
+adds _ _ _ = sym (append-nil _)
+
+with_event :
+    (bytes : Exchange → List ℕ) ⦃plain : IsOfBuffers bytes⦄ (trace : List Event)
+    (events : List LinuxEvent) (last : LinuxEvent)
+    → all_of bytes (foldl add_event trace (events ++ [ last ]))
+      ≡ all_of bytes (foldl add_event trace events) ++ in_event bytes last
+with_event bytes trace [] last = adds bytes trace last
+with_event bytes trace (first ∷ rest) last = with_event bytes (add_event trace first) rest last
+
+mod _ (input : List ℕ) (will_reply : Bool) where
+  abbrev Accounts : Piped → Type 0
+  Accounts now =
+      (all_of bytes_read (seen launch now).trace ++ now.world.unread ≡ input)
+      × (now.world.output ≡ all_of bytes_written (seen launch now).trace)
+
+  flows : {before after : Streams} {task : Option ℕ} {event : LinuxEvent}
+      → World.Step (pipes input will_reply) before (task, some event) after
+      → Flows before event after
+  flows (World.Step.reply replies) = replies.1
+  flows (World.Step.sample same) = rw same (refl, append-nil _)
+  flows (World.Step.act never) = absurd never
+  flows _ = (refl, append-nil _)
+
+  step_accounts : {host : UserConfig} {before after : Piped} {label : Label}
+      → Closed.Step x86Isa host linux (pipes input will_reply) before label after
+      → Accounts before
+      → Accounts after
+  step_accounts (ofMachine _) so_far = so_far
+  step_accounts (ofWorld _ (World.Step.internal never)) _ = absurd never
+  step_accounts {before} (sync {e = event} _ heard) so_far =
+      let flow = flows heard in
+      (rw (with_event bytes_read [] before.trace event, append_assoc, flow.0) so_far.0,
+        rw (with_event bytes_written [] before.trace event) (cc only (flow.1, so_far.1)))
+
+  accounts : {host : Host} {file : File} {launch : Launch} {start now : Piped}
+      → Start host (pipes input will_reply) file launch start
+      → Reachable x86Isa host.config linux (pipes input will_reply) start now
+      → Accounts now
+  accounts starts Lts.Reachable.start = rw starts.trace starts.world
+  accounts starts (Lts.Reachable.step earlier step) = step_accounts step (accounts starts earlier)
+
+-- ## What the theorem gives
+
+mod _ {config : RuntimeConfig} {program : Program} {main : FunctionId} (claim : Claim {0, 0})
+    {file : File} (meets : MeetsClaim config program main (λ _. copying claim) file)
+    (input : List ℕ) {host : Host} {launch : Launch}
+    (is_host : IsHost
+      (launched launch meets.locals_size (source_of config program main))
+      host launch)
+    {start : Piped} where
+  is_defined :
+      Start host (pipes input false) file launch start
+      → Defined x86Isa host.config linux (pipes input false) start
+  is_defined starts =
+      (in_any_world meets host launch start (is_passive input false starts.trace) is_host
+          starts).is_defined
+        λ now _. does_its_part input now
+
+  outputs_a_prefix : (will_reply : Bool) (now : Piped)
+      → Start host (pipes input will_reply) file launch start
+      → Reachable x86Isa host.config linux (pipes input will_reply) start now
+      → ∥ IsPrefix now.world.output input ∥₁
+  outputs_a_prefix will_reply now starts reached =
+      let runs =
+        in_any_world meets host launch start (is_passive input will_reply starts.trace) is_host
+          starts in
+      let (was_read, was_written) = accounts input will_reply starts reached in
+      ∥∥₁_map (runs.keeps now reached).always λ held. (held.0 ++ now.world.unread,
+        cc only
+          (held.1, was_read, was_written, append_assoc now.world.output held.0 now.world.unread))
+
+-- ## Real runs
+
+-- A read takes all that it can, and so does a write.
+abbrev in_full : Streams → (asked : Request) → Option (Request-Reply asked)
+in_full state (syscall _ [ _, Arg.output size, _ ] _) =
+    let bytes = map (ofNat 8) (take size state.unread) in
+    some (record { result = ofNat 64 (length bytes); outputs = [ bytes ]; signal = none })
+in_full _ (syscall _ [ _, Arg.input bytes, _ ] _) =
+    some (record { result = ofNat 64 (length bytes); outputs = []; signal = none })
+in_full _ _ = none
+
+abbrev after_event : Streams → LinuxEvent → Streams
+after_event before (reply thread asked answer) =
+    let it : LinuxEvent = reply thread asked answer in
+    record {
+      unread = drop (length (in_event bytes_read it)) before.unread;
+      output = before.output ++ in_event bytes_written it;
+    }
+after_event before _ = before
+
+abbrev is_heard : Streams → LinuxEvent → Bool
+is_heard _ (notice _ _) = true
+is_heard _ (request _ _) = true
+is_heard before (reply thread (syscall call args is_cut) answer) =
+    let it : LinuxEvent = reply thread (syscall call args is_cut) answer in
+    is_at_most_sigpipe answer.signal
+    && in_event bytes_read it ++ (after_event before it).unread == before.unread
+is_heard _ _ = false
+
+hears : (input : List ℕ) (will_reply : Bool) (before : Streams) (event : LinuxEvent)
+    → is_heard before event ≡ true
+    → World.Step (pipes input will_reply) before (none, some event) (after_event before event)
+hears _ _ _ (notice _ _) _ = World.Step.notice
+hears _ _ _ (request _ _) _ = World.Step.request
+hears _ _ _ (reply _ (syscall _ _ _) answer) heard =
+    World.Step.reply (and_left (is_at_most_sigpipe answer.signal) _ heard,
+      (eq_of_beq _ _ (and_right (is_at_most_sigpipe answer.signal) _ heard), refl))
+hears _ _ _ _ never = absurd (false≢true never)
+
+abbrev Outcome : Type 0
+Outcome = Option (StepLabel interface × Machine)
+
+-- `advance` takes the steps that the world doesn't see.
+abbrev in_kernel : Piped → Interp.UserMachineAction host.lastCore interface State
+in_kernel now =
+    Interp.kernel main_thread (record {
+      choice = λ _. none;
+      number = 0;
+      reply = in_full now.world;
+      pieces = none;
+      junk = [];
+    })
+
+abbrev with_outcome : Piped → Outcome → Piped
+with_outcome now (some ((_, some event), machine)) =
+    cond (is_heard now.world event)
+      (record {
+        machine = machine;
+        world = after_event now.world event;
+        trace = now.trace ++ [ event ];
+      })
+      now
+with_outcome now _ = record now { machine = (advance main_thread now.machine).1 }
+
+proceed : Piped → Piped
+unfolding call_table
+proceed now = with_outcome now (Interp.next x86Isa host linux now.machine (in_kernel now))
+
+abbrev later : Piped → ℕ → Piped
+later now zero = now
+later now (suc n) = proceed (later now n)
+
+mod _ (input : List ℕ) (first : Machine) where
+  abbrev piped : Piped
+  piped = record { machine = first; world = record { unread = input; output = [] }; trace = [] }
+
+  mod _ (will_reply : Bool) where
+    starts : (file : File)
+        → loaded file ≡ some first
+        → Start plain_host (pipes input will_reply) file launch piped
+    starts file found = record {
+      machine = load_loaded (boot plain_host) file launch _ first found;
+      world = (refl, refl);
+      trace = refl;
+    }
+
+    abbrev IsReached : Piped → Type 0
+    IsReached = Reachable x86Isa host linux (pipes input will_reply) piped
+
+    one_more : (now : Piped) (result : Outcome)
+        → ((label : StepLabel interface) (after : Machine)
+            → result ≡ some (label, after)
+            → Step x86Isa host linux now.machine label after)
+        → IsReached now
+        → IsReached (with_outcome now result)
+    one_more now (some ((_, some event), _)) steps reached =
+        by_cases (is_heard now.world event)
+          (λ heard. rw heard (
+            Lts.Reachable.step reached
+              (sync (steps _ _ refl) (hears input will_reply now.world event heard))))
+          λ unheard. rw unheard reached
+    one_more now _ _ reached =
+        Lts.Reachable.step reached (ofMachine (advance_steps main_thread now.machine))
+
+    is_reached : (time : ℕ) → IsReached (later piped time)
+    unfolding proceed
+    is_reached zero = Lts.Reachable.start
+    is_reached (suc time) =
+        let now = later piped time in
+        one_more now _
+          (λ label after found.
+            (userInterpreterExact interface eqRequest eqKernelChoice State x86Isa host linux
+                now.machine after label).1
+              (in_kernel now, tt, found))
+          (is_reached time)
+
+-- write(1, rsp + skip, read(0, rsp, 2)); exit_group(1)
+abbrev copier : (skip : ℕ) → File
+copier skip = elf_with [ 0x48, 0x89, 0xe6, 0xb2, 2, 0x0f, 0x05, 0x48, 0x83, 0xc6, skip, 0x89, 0xc2,
+    0xb0, 1, 0xbf, 1, 0, 0, 0, 0x0f, 0x05, 0xb0, 231, 0x0f, 0x05 ]
+
+abbrev last_of : Machine → Piped
+last_of first = later (piped [ 7, 8, 9 ] first) 600
+
+abbrev Leaves : (output : List ℕ) → Machine → Type 0
+Leaves output first =
+    ((last_of first).world ≡ record { unread = [ 9 ]; output = output })
+    × ((seen launch (last_of first)).status ≡ exited 1)
+
+it_copies : WhenLoaded (loaded (copier 0)) (Leaves [ 7, 8 ])
+unfolding x86_user-specs-Proofs-Unfold-all advance proceed
+it_copies = (refl, refl)
+
+it_skips : WhenLoaded (loaded (copier 1)) (Leaves [ 8, 0 ])
+unfolding x86_user-specs-Proofs-Unfold-all advance proceed
+it_skips = (refl, refl)
+
+skipping_is_refused :
+    (config : RuntimeConfig) (program : Program) (main : FunctionId) (claim : Claim {0, 0})
+    → config.uses_avx512 ≡ false
+    → ¬ (MeetsClaim config program main (λ _. copying claim) (copier 1))
+skipping_is_refused _ _ _ claim is_plain meets =
+    let (first, found, leaves) = when_loaded (loaded (copier 1)) (Leaves [ 8, 0 ]) it_skips in
+    ∥∥₁_elim
+      (subst (λ (it : Streams). ∥ IsPrefix it.output [ 7, 8, 9 ] ∥₁) leaves.0
+        (outputs_a_prefix claim meets [ 7, 8, 9 ] (host_exists is_plain) true (last_of first)
+          (starts _ first true (copier 1) found) (is_reached _ first true 600)))
+      ⊥_prop λ it. grind_qf only it.1
+
+-- `outside` has no such limit. It lets a read give a byte that these pipes don't hold.
+makes_up_input : (after : Streams)
+    → let asked =
+        syscall Sysno.read [ Arg.value (ofNat 64 0), Arg.output 1, Arg.value (ofNat 64 1) ] false in
+      let answer : SyscallReply = record {
+        result = ofNat 64 1;
+        outputs = [ [ ofNat 8 8 ] ];
+        signal = none;
+      } in
+      (outside never_hangs).Replies no_subscription 0 asked answer no_subscription
+      × ¬ ((pipes [ 7 ] true).Replies (record { unread = [ 7 ]; output = [] }) 0 asked answer after)
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+makes_up_input after = ((refl, refl, tt),
+    λ replies. let clash : 8 ∷ after.unread ≡ [ 7 ] = replies.1.0 in grind_qf only clash)

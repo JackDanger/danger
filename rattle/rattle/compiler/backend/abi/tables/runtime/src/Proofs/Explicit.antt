@@ -1,0 +1,375 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading and writing the tag of an enum with explicit discriminants.
+
+from Prim.Native.Nat use bit_and, max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Shapes use Shape, index_of_tag, is_number, tag_of_variant, variant_of_tag
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use IntTy, TypeId
+from RattleLanguage.Types use Concrete, array_of, maybe_uninit_of, scalar, simd_of
+from RattleTableRuntime.Discriminants use HasDiscriminant, HasRecipeAt
+from RattleTableRuntime.Language use Statement, count_to, find_variant, guess_variant, if_else, ◌⨾◌
+from RattleTableRuntime.Layouts use find_variant_procedure, guess_variant_procedure
+from RattleTableRuntime.Meaning use Caller, Memory, Postcondition, Runs, in_cache
+from RattleTableRuntime.Proofs.Rules use counts, enter
+from RattleTableRuntime.Proofs.Shapes.Arrangements use fixed_tag_size
+from RattleTableRuntime.Proofs.Shapes.Definitions use tags_of_variants
+from RattleTableRuntime.Proofs.Shapes.Drafts use Words, with_words
+from RattleTableRuntime.Proofs.Shapes.Numbers use mask_of_spec
+from RattleTableRuntime.Proofs.Shapes.Offsets use but_first
+from RattleTableRuntime.Proofs.Shapes.Origins use has_own_shape, origin_of, recipe_of_type_spec
+from RattleTableRuntime.Proofs.Shapes.Rows use
+    HasNumberAt, discriminant_spec, has_header, has_variant, is_index, is_own_word, repr_flags
+from RattleTableRuntime.Proofs.Shapes.Tagging use is_count
+from RattleTableRuntime.Proofs.Shapes.Variants use masked_is
+from RattleTableRuntime.Proofs.Steps.Decoding use moved_unit
+from RattleTableRuntime.Proofs.Steps.Recipes use TypeAt
+from RattleTableRuntime.Protocol use IsCache
+from RattleTableRuntime.Runtime use Calls, Tries
+from RattleTables.Encoding use past
+from RattleTables.Executable use Executable, number_at
+from RattleTables.Format use array_head, first_address, signed_flag, simd_head, type_header
+from RattleTables.Metadata use
+    HasDiscriminants, IsWidth, definition_of, discriminant_word, extended, has_flag, is_scalar_type
+from RattleTables.Proofs.Lists use element_at
+from RattleTables.Queries use IsExplicit
+from RattleTables.Stored use Tables
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt
+from native.List use length, length-map
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (executable : Executable) where
+  joined : (size address low rest : ℕ)
+      → number_at executable 2 address ≡ some low
+      → number_at executable size (address + 1 + 1) ≡ some rest
+      → number_at executable (suc (suc size)) address ≡ some (low + 2 ^ 16 * rest)
+  joined size address low rest =
+      by_bytes (executable.byte address) (executable.byte (address + 1))
+        (number_at executable size (address + 1 + 1))
+    where
+      before : Option ℕ → Option ℕ → Option ℕ
+      before first later = bind first λ byte. bind later λ high. some (byte + 256 * high)
+
+      by_bytes : (a b later : Option ℕ)
+          → before a (before b (some 0)) ≡ some low
+          → later ≡ some rest
+          → before a (before b later) ≡ some (low + 2 ^ 16 * rest)
+      by_bytes (some _) (some _) (some _) one other = grind_qf only (one, other)
+      by_bytes _ _ _ one other = absurd (cc only (one, other))
+
+  whole_number : (at n : ℕ)
+      → HasNumberAt executable at n
+      → (address : ℕ) → address ≡ at
+      → number_at executable 8 address ≡ some n
+  whole_number at n units address same =
+      let sum : n % 2 ^ 16
+            + 2 ^ 16
+              * (n / 2 ^ 16 % 2 ^ 16 + 2 ^ 16 * (n / 2 ^ 32 % 2 ^ 16 + 2 ^ 16 * (n / 2 ^ 48)))
+          ≡ n =
+        omega only in
+      joined 6 address _ _ (moved_unit executable {a = past at 0} (omega only same) units.0) (
+        joined 4 (address + 1 + 1) _ _
+          (moved_unit executable {a = past at 1} (omega only same) units.1)
+          (joined 2 (address + 1 + 1 + 1 + 1) _ _
+            (moved_unit executable {a = past at 2} (omega only same) units.2)
+            (moved_unit executable {a = past at 3} (omega only same) units.3)))
+      ∙ λ j. some (sum j)
+
+tagged_inside : (n variant : ℕ) (tags : List (Option ℕ)) (first : ℕ)
+    → index_of_tag n first tags none ≡ some variant
+    → variant < first + length tags
+tagged_inside _ variant [] _ found = absurd (none-ne-some variant found)
+tagged_inside n variant (own ∷ rest) first found =
+    let later = tagged_inside n variant rest (first + 1) in
+    elim (is_number n own)
+        as (λ b.
+          cond b (some first) (index_of_tag n (first + 1) rest none) ≡ some variant
+          → variant < first + length (own ∷ rest)) [
+            | true ↦ λ same. omega only (some-injective first variant same)
+            | false ↦ λ further. omega only (later further)
+          ]
+      found
+
+abbrev loop_body : Statement → Statement
+loop_body (count_to _ _ (if_else _ body _) ⨾ _) = body
+loop_body other = other
+
+-- One try of `guess_variant`, once it has picked a variant.
+abbrev probing : Statement
+probing = but_first (loop_body (but_first (but_first (but_first (but_first
+      (but_first guess_variant_procedure.body))))))
+
+mod _ (caller : Caller) {tables : Tables} (is_cache : IsCache caller.is_linked tables) (table : ℕ)
+    (ty : Concrete) (shape : Shape)
+    (explicit : IsExplicit caller.executable tables.view table ty shape) where
+  record IsTagged : Type 0 where
+    id : TypeId
+    recipe : ℕ
+    at : TypeAt caller.is_linked id recipe
+    is_at : HasRecipeAt tables.view table recipe
+    has_tags : HasDiscriminants at.definition.repr shape (has_flag explicit.0.1.info signed_flag)
+    counts :
+        (length shape.variants ≡ length at.definition.variants)
+        × (length shape.tags ≡ length at.definition.variants)
+
+  is_tagged : IsTagged
+  is_tagged =
+      let it = explicit.0.1 in
+      let named : is_some
+            (definition_of caller.executable.program.declarations tables.view.word table ty)
+          ≡ true =
+        grind_qf only (it.explicit_is_named explicit.1) in
+      let origin = origin_of caller is_cache explicit.0 (is_composite ty named) in
+      elim (dec_lt origin.recipe first_address) [
+        | yes low ↦
+            let built = origin.if_built low in
+            absurd (
+              never_built (eqb origin.recipe array_head) (eqb origin.recipe simd_head) built.2
+                built.3
+                (ap
+                    (λ one. is_some (
+                      definition_of caller.executable.program.declarations tables.view.word table
+                        one))
+                    (sym built.4)
+                  ∙ named))
+        | no high ↦
+            let own = origin.if_named (omega only high) in
+            let has_shape =
+              ap (shape_of caller.executable.program.declarations) (sym own.is_instance)
+              ∙ explicit.2 in
+            let known =
+              has_own_shape caller.executable.program.declarations own.id own.arguments
+                own.at.definition own.at.is_declared caller.is_linked.is_placed.is_x86_64 it.layout
+                (ap (layout_of caller.executable.program.declarations) (sym own.is_instance)
+                  ∙ it.has_layout) in
+            record {
+              id = own.id;
+              recipe = origin.recipe;
+              at = own.at;
+              is_at = origin.is_at;
+              has_tags =
+                  (it.members own.at.definition shape
+                      (ap
+                          (definition_of caller.executable.program.declarations tables.view.word
+                            table)
+                          own.is_instance
+                        ∙ own.at.is_declared)
+                      explicit.2).if_explicit
+                    explicit.1;
+              counts =
+                  (ap (λ (one : Shape). length one.variants)
+                        (some-injective shape known.shape (sym has_shape ∙ known.has_shape))
+                      ∙ sym (length-map known.shape.variants length)
+                      ∙ ap length known.same_counts
+                      ∙ length-map own.at.definition.variants length,
+                    tags_of_variants caller.executable.program.declarations own.id own.arguments
+                      own.at.definition own.at.is_declared shape has_shape);
+            }
+      ]
+    where
+      is_composite : (one : Concrete)
+          → is_some
+              (definition_of caller.executable.program.declarations tables.view.word table one)
+            ≡ true
+          → is_scalar_type one ≡ false
+      is_composite (scalar _) wrong = absurd (cc only wrong)
+      is_composite _ _ = refl
+
+      never_built : (a b : Bool) (inner : Concrete) (count : ℕ)
+          → ¬ (
+              is_some (
+                definition_of caller.executable.program.declarations tables.view.word table (
+                  cond a
+                    (array_of inner count)
+                    (cond b (simd_of inner count) (maybe_uninit_of inner))))
+              ≡ true)
+      never_built true _ _ _ wrong = cc only wrong
+      never_built false true _ _ wrong = cc only wrong
+      never_built false false _ _ wrong = cc only wrong
+
+  pub finds_discriminant : (variant : ℕ)
+      → variant < length shape.variants
+      → (recipe n : ℕ) × HasRecipeAt tables.view table recipe
+        × HasDiscriminant caller.executable recipe variant n
+        × ((tag : ℕ) → tag_of_variant shape variant ≡ some tag → n % 256 ^ shape.tag.size ≡ tag)
+  finds_discriminant variant within =
+      let it = is_tagged in
+      let inside : variant < length it.at.definition.variants = omega only (within, it.counts) in
+      let (fields, has_fields) = element_at it.at.definition.variants variant inside in
+      let row = has_variant caller it.at variant fields has_fields in
+      (it.recipe, discriminant_word it.at.definition.repr variant, it.is_at,
+        record {
+          flags = repr_flags caller it.at;
+          has_flags = (has_header caller it.at).flags;
+          if_implicit = λ implicit. is_index caller it.at implicit variant inside;
+          if_explicit = λ given. (row.position, length fields,
+              moved_unit caller.executable {a = past it.recipe (variant + type_header)} (omega only)
+                row.has_position,
+              moved_unit caller.executable {a = past (past it.recipe row.position) 1} (omega only)
+                row.has_count,
+              whole_number caller.executable _ _ (row.number (grind_qf only given)) _ (omega only));
+        },
+        it.has_tags.encodes variant)
+
+  guess_variant_spec : {room : ℕ} (memory : Memory) (mask tag : ℕ)
+      → 2 < room
+      → (Then : Postcondition)
+      → ((index : ℕ)
+          → (index < length is_tagged.at.definition.variants
+              → bit_and (discriminant_word is_tagged.at.definition.repr index) mask ≡ tag)
+          → Then index memory)
+      → 0 < length is_tagged.at.definition.variants
+      → Calls caller room guess_variant [ is_tagged.recipe, mask, tag ] memory Then
+  guess_variant_spec {room} memory mask tag deep Then done any =
+      let it = is_tagged in
+      let header = has_header caller it.at in
+      let count = length it.at.definition.variants in
+      let own = λ (index : ℕ). bit_and (discriminant_word it.at.definition.repr index) mask in
+      enter caller (omega only deep) (refl,
+        λ _ _ _ _ unused counter. (discriminant_spec caller it.at 0 any (omega only deep)).next (_,
+          header.variants, (omega only,
+          counts 18 (λ _. (low high : ℕ) × ℕ × ℕ × high ≤ count)
+            (λ _ state. ([ it.recipe, mask, tag, own 0, state.0, state.1, state.2, state.3,
+                counter ],
+              memory))
+            (0, count, max tag (own 0) - own 0, unused, omega only) (λ _ _ _ limit. limit)
+            (λ turn state _ Again again.
+              (λ is_open.
+                  let probes : (i : ℕ)
+                      → i < state.1
+                      → Runs caller (Calls caller (room - 1)) (Tries caller (room - 1)) Then probing
+                          Again [ it.recipe, mask, tag, own 0, state.0, state.1, i, state.3, turn ]
+                          memory =
+                    λ i less.
+                      let inside : i < count = omega only (less, state.4) in
+                      let fits : i + 1 < 2 ^ 64 = omega only (inside, header.are_few.0) in
+                      let later = again (i + 1, state.1, state.1, own i, state.4) in
+                      let earlier = again (state.0, i, i, own i, omega only inside) in
+                      (discriminant_spec caller it.at i inside (omega only deep)).next
+                        (λ same. done i λ _. same,
+                          λ _. (λ _. (λ _. (λ _. (fits, later), λ _. earlier), λ _. (fits, later)),
+                            λ _. (λ _. (λ _. earlier, λ _. (fits, later)), λ _. earlier))) in
+                  (λ _. (omega only (is_open, state.4, header.are_few.0), (omega only,
+                      probes _ (omega only is_open))),
+                    λ less. probes _ less),
+                λ _. again state))
+            λ _. (_, header.variants, done count λ wrong. absurd (omega only wrong)))))
+
+  pub find_variant_spec : {room : ℕ} (words : Words) (tag variant : ℕ)
+      → 3 < room
+      → tag < 256 ^ shape.tag.size
+      → variant_of_tag shape tag ≡ some variant
+      → (Then : Postcondition) → Then variant (record { tables = tables; scratch_word = words })
+      → Calls caller room find_variant
+          [ table, tag ]
+          (record { tables = tables; scratch_word = words })
+          Then
+  find_variant_spec {room} words tag variant deep fits found Then done =
+      let it = is_tagged in
+      let repr = it.at.definition.repr in
+      let header = has_header caller it.at in
+      let own = explicit.0.1 in
+      let size = (own.tag shape explicit.2).size in
+      let count = 256 ^ (own.info / 256 % 256) in
+      let same_count : count ≡ 256 ^ shape.tag.size = λ j. 256 ^ size.0 j in
+      let numbers : (count % 2 ≡ 0) × count ≤ 2 ^ 64 × tag < count =
+        omega only (same_count, fits, is_count _ size.1, it.has_tags.is_in_front.1) in
+      let inside : variant < length it.at.definition.variants = omega only (it.counts.1,
+        tagged_inside tag variant shape.tags 0
+          (ap (index_of_tag tag 0 shape.tags) (sym it.has_tags.is_in_front.0) ∙ found)) in
+      let by_repr =
+        λ (b : Bool) (test : is_some repr.tag ≡ b) (other : ℕ)
+            (at_most : other < length it.at.definition.variants).
+          subst
+            (λ c.
+              cond c (eqb (discriminant_word repr other % 256 ^ shape.tag.size) tag) (
+                eqb (discriminant_word repr other)
+                  (extended (has_flag own.info signed_flag) shape.tag.size tag))
+              ≡ eqb other variant)
+            test (it.has_tags.decodes tag variant other found (omega only (at_most, it.counts))) in
+      enter caller (omega only deep) (refl,
+        λ _ _ any_index any_n.
+          let search : (wanted mask : ℕ)
+              → ((other : ℕ)
+                  → other < length it.at.definition.variants
+                  → eqb (bit_and (discriminant_word repr other) mask) wanted ≡ eqb other variant)
+              → Runs caller (Calls caller (room - 1)) (Tries caller (room - 1)) Then
+                  (but_first (but_first (but_first find_variant_procedure.body))) (λ _ _. ⊥)
+                  [ table, wanted, it.recipe, mask, any_index, any_n ] (with_words tables words) =
+            λ wanted mask tells.
+              guess_variant_spec _ mask wanted (omega only deep) _
+                (λ guess is_match. (_, header.variants,
+                  (λ less.
+                    let is_own : guess ≡ variant =
+                      grind_qf only (is_match less, tells guess less) in
+                    subst⁻¹ (λ n. Then n (with_words tables words)) is_own done,
+                  λ _.
+                    counts (length it.at.definition.variants) (λ i. ℕ × i ≤ variant)
+                      (λ _ state. ([ table, wanted, it.recipe, mask, guess, state.0 ],
+                        with_words tables words))
+                      (any_n, omega only) (λ _ _ _ limit. (_, header.variants, limit))
+                      (λ i state within _ again.
+                        (discriminant_spec caller it.at i within (omega only deep)).next
+                          (λ same.
+                              let is_own : i ≡ variant = grind_qf only (same, tells i within) in
+                              subst⁻¹ (λ n. Then n (with_words tables words)) is_own done,
+                            λ other. again (discriminant_word repr i,
+                              grind_qf only (other, state.1, tells i within))))
+                      λ state. absurd (omega only (state.1, inside)))))
+                (omega only inside) in
+          (recipe_of_type_spec caller table it.recipe (omega only deep) it.is_at).next (_,
+            in_cache own.words.1, (omega only, (omega only,
+            (mask_of_spec caller (omega only deep) (subst⁻¹ IsWidth size.0 size.1)).next (_,
+              header.tag_size,
+              (λ free.
+                let whole =
+                  λ (wanted : ℕ)
+                      (same : wanted ≡ extended (has_flag own.info signed_flag) shape.tag.size tag).
+                    search wanted (2 ^ 64 - 1) λ other at_most.
+                      ap₂ eqb
+                        (bit_and-two-pow-sub-one 64 _
+                          ∙ mod-eq_of_lt
+                              (is_own_word caller it.at other (omega only (at_most, inside))).0)
+                        same
+                      ∙ by_repr false (has_no_size repr.tag free) other at_most in
+                let rule =
+                  by_sign (has_flag own.info signed_flag) (own.info / 2 ^ 28 % 2) count
+                    (256 ^ shape.tag.size) (grind_qf only) same_count numbers in
+                (_, in_cache own.words.1, (omega only, (omega only,
+                  (λ signed. (omega only,
+                    (λ negative.
+                      (omega only numbers, (omega only numbers, whole _ (rule.1 signed negative))),
+                    λ positive. whole _ (rule.2 positive))),
+                  λ unsigned. whole _ (rule.0 unsigned))))),
+              λ given. search tag (count - 1) λ other at_most.
+                ap (λ n. eqb n tag)
+                  (ap (λ n. bit_and (discriminant_word repr other) (n - 1)) same_count
+                    ∙ masked_is _ _ size.1)
+                ∙ by_repr true (has_a_size repr.tag given) other at_most))))))
+    where
+      has_no_size : (given : Option IntTy) → fixed_tag_size given ≡ 0 → is_some given ≡ false
+      has_no_size none _ = refl
+      has_no_size (some IntTy.u8) empty = absurd (omega only empty)
+      has_no_size (some _) empty = absurd (omega only empty)
+
+      has_a_size : (given : Option IntTy) → ¬ (fixed_tag_size given ≡ 0) → is_some given ≡ true
+      has_a_size none wrong = absurd (wrong refl)
+      has_a_size (some _) _ = refl
+
+      by_sign : (signed : Bool) (bit count real : ℕ)
+          → signed ≡ ltb 0 bit
+          → count ≡ real
+          → (count % 2 ≡ 0) × count ≤ 2 ^ 64 × tag < count
+          → let wide : ℕ = cond (signed && leb (real / 2) tag) (tag + 2 ^ 64 - real) tag in
+            (bit ≡ 0 → tag ≡ wide)
+            × (¬ (bit ≡ 0) → (count - 1) / 2 < tag → 0xFFFFFFFFFFFFFFFF - (count - 1 - tag) ≡ wide)
+            × (tag ≤ (count - 1) / 2 → tag ≡ wide)
+      by_sign _ _ _ _ is_signed same numbers = grind_qf only (is_signed, same, numbers)

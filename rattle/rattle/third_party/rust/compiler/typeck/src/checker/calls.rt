@@ -1,0 +1,788 @@
+// Modified by Anthropic, 2026-12-21
+// Modified by Jack Danger for Danger, 2026
+
+//! Paths and calls.
+
+mod arguments;
+mod function_names;
+mod function_values;
+mod queries;
+
+ghost { from Rattle.typeck.specs.Forms use Continues, HasSite, argument_count };
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Grows, HasAnyTy, HasExpr, HasFunction, HasId, HasItem, HasTy, HasTys, Makes, NamesTrait
+};
+ghost { from Rattle.types.specs.Closure.Closed use parameters_at };
+ghost { from Rattle.types.specs.Known use AreEnough };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+
+use super::Checker;
+use super::derefs::Derefs;
+use super::methods::dyn_form;
+use super::slices::Unsized;
+use super::steps::{Rest, Step, done};
+use crate::context::Context;
+use crate::tree::Filling;
+use crate::{Callee, Error, Expr, ExprKind, Run};
+use base::{ItemId, SmallVec, Span};
+use resolve::Value;
+use syntax::List;
+use types::location::is_location;
+use types::{Access, Form, Head, Item, ItemKind, LangItem, Parameter, Scalar, Signature, Ty};
+
+pub(super) type Arguments<'src> = List<'src, syntax::Expr<'src>>;
+
+/// A call, apart from its callee.
+#[derive(Clone, Copy)]
+pub(super) struct Site<'src> {
+    pub(super) span: Span,
+    pub(super) arguments: Arguments<'src>,
+    pub(super) expected: Option<Ty>,
+    /// The function's lifetimes and arguments, if its path names a lifetime.
+    pub(super) written: Option<Ty>,
+    /// Whether a guess might have led to another method.
+    pub(super) is_in_doubt: bool,
+    /// How many of the last arguments are the function's const parameters, by
+    /// `#[rustc_legacy_const_generics]`. They aren't values of the call.
+    pub(super) legacy: usize,
+}
+
+impl<'src> Site<'src> {
+    #[inline]
+    pub(super) fn new(span: Span, arguments: Arguments<'src>, expected: Option<Ty>) -> Self
+        ensures { (result.expected ≡ expected) × (result.written ≡ None) }
+    {
+        Site {
+            span,
+            arguments,
+            expected,
+            written: None,
+            is_in_doubt: false,
+            legacy: 0,
+        }
+    }
+
+    #[inline]
+    fn argument_count(&self) -> usize
+        ensures { result ≡ argument_count self.now }
+    {
+        self.arguments.len().saturating_sub(self.legacy)
+    }
+
+    #[inline]
+    fn argument(&self, index: usize) -> syntax::Expr<'src>
+        requires { index < argument_count self.now }
+    {
+        self.arguments.element(index)
+    }
+}
+
+/// A call, some of whose arguments have been checked.
+#[derive(Clone, Copy)]
+pub(super) struct OpenCall {
+    callee: Callee,
+    result: Ty,
+    /// The index of the next argument to check.
+    next: usize,
+    /// The type that each written argument is passed as.
+    parameters: Run,
+    operands: Filling,
+}
+
+impl<'src> Checker<'src> {
+    pub(super) fn path(&mut self, span: Span, path: syntax::Path<'src>) -> Expr
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if let Some(variable) = self.find_variable(path) {
+            let ty = self.cx.declaration(variable).ty;
+            return self.cx.add(ExprKind::Variable(variable), ty, span);
+        }
+
+        let value = match self.cx.open_origin(path) {
+            Some(origin) => self.value_in_any_form(path, origin),
+            None => self.resolve_value(path),
+        };
+        match value {
+            Some(Value::Item(id, arguments)) => self.item(span, id, arguments.as_slice()),
+            Some(Value::Constructor(ty, variant)) if self.has_form(ty, variant, Form::Unit) =>
+                self.construct_as_written(span, ty, variant, &[]),
+            Some(Value::Constructor(ty, variant)) if self.has_form(ty, variant, Form::Tuple) =>
+                self.constructor_as_closure(span, ty, variant),
+            Some(Value::Constructor(..)) => self.reject(span, Error::WrongConstructor),
+            Some(Value::ConstParameter(it)) => {
+                let Head::Parameter(index) = self.cx.head(it) else {
+                    return self.reject(span, Error::Internal);
+                };
+                let generics = self.cx.item(self.cx.own_id()).generics();
+                let ty = self.scalar(generics.const_type(index as usize));
+                self.cx.add(ExprKind::ConstParameter(it), ty, span)
+            }
+            None => self.stand_in(span),
+        }
+    }
+
+    #[inline]
+    pub(super) fn expected_path(
+        &mut self,
+        span: Span,
+        path: syntax::Path<'src>,
+        expected: Option<Ty>,
+    ) -> Expr
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let found = self.path(span, path);
+        let value = self.path_as_value(found, expected);
+        self.without_location(value).unwrap_or(value)
+    }
+
+    pub(super) fn item(&mut self, span: Span, id: ItemId, arguments: &[Ty]) -> Expr
+        requires {
+            HasTys self.old.cx arguments.now
+            × HasId self.old.cx id
+            × (parameters_at self.old.cx.items id ≤ length arguments.now)
+        }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let item = self.cx.item(id);
+        self.follow_sole_bound(item, arguments);
+        let (kind, declared) = match item.kind() {
+            _ if let Some(ty) = item.constant_ty() => {
+                (ExprKind::Const(id, self.cx.add_types(arguments)), ty)
+            }
+            ItemKind::Function(it) => return self.function_pointer(span, item, it, arguments),
+            ItemKind::Static(ty) => {
+                let is_raw_operand = self.is_raw_operand;
+                self.is_raw_operand = false;
+                if item.is_mutable_static() && !is_raw_operand {
+                    self.require_unsafe(span);
+                }
+                (ExprKind::Static(id), *ty)
+            }
+            // Safe code could use the constant, and keep it beyond the thread.
+            ItemKind::ThreadLocal(_) if self.is_constant => {
+                return self.reject(span, Error::ThreadLocalInConstant);
+            }
+            // A proof knows only its own crate's thread locals.
+            ItemKind::ThreadLocal(_) if !self.is_in_this_crate(item) => {
+                return self.reject(span, Error::ForeignThreadLocal);
+            }
+            ItemKind::ThreadLocal(ty) => {
+                // The borrow checker has no lifetime for a thread.
+                self.require_unsafe(span);
+                (ExprKind::ThreadLocal(id), *ty)
+            }
+            _ => return self.reject(span, Error::WrongConstructor),
+        };
+
+        self.require_bounds(span, item, arguments);
+        let ty = self.instantiate(span, item, declared, arguments);
+        let expr = self.cx.add(kind, ty, span);
+        if matches!(kind, ExprKind::Const(..)) {
+            self.cx.keep_constant(expr);
+        }
+        expr
+    }
+
+    fn inherited_lifetimes(&self, owner: types::Owner) -> u32 {
+        let (types::Owner::Impl(id) | types::Owner::Trait(id, _) | types::Owner::Final(id)) = owner
+        else {
+            return 0;
+        };
+        match self.cx.items().find(id) {
+            Some(item) => item.generics().lifetime_count(),
+            None => 0,
+        }
+    }
+
+    /// The pointer is generic in the function's own lifetimes.
+    fn function_pointer(
+        &mut self,
+        span: Span,
+        function: &Item,
+        signature: &Signature,
+        arguments: &[Ty],
+    ) -> Expr
+        requires {
+            HasItem self.old.cx function.now
+            × Has function.now.table signature.now.ty
+            × HasTys self.old.cx arguments.now
+            × HasFunction self.old.cx function.now.path.id
+            × AreEnough function.now arguments.now
+        }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        self.refuse_naming(span, function);
+        let id = function.id();
+        let written = self.cx.instance_as_written(id, arguments);
+        self.cx.require_bounds(function, arguments);
+
+        let first_own = self.inherited_lifetimes(signature.owner());
+        let whole = self
+            .cx
+            .generalize(function, first_own, signature.ty(), arguments);
+        let ty = self.written_signature(function, whole);
+        self.cx.defer(span);
+
+        // A `T::Item<'a>` would lose its bound lifetime if another type were unified with it first.
+        if function.table().mentions_family_at(signature.ty()) {
+            self.solve();
+        }
+
+        let types = self.add_instance(function, arguments);
+        let pointer = self.cx.add(ExprKind::Function(id, types), ty, span);
+        self.cx.set_written_instance(pointer, written);
+        if signature.is_extern_c() {
+            return self.extern_pointer(span, pointer);
+        }
+        self.through_closure(pointer).unwrap_or(pointer)
+    }
+
+    /// Adds a function's result and then its parameters, at these arguments. A receiver has been made to
+    /// fit already.
+    pub(super) fn add_signature(
+        &mut self,
+        span: Span,
+        function: &Item,
+        declared: Ty,
+        arguments: &[Ty],
+        receiver: Option<Expr>,
+        signature: &mut SmallVec<Ty>,
+    )
+        requires {
+            HasItem self.old.cx function.now
+            × Has function.now.table declared
+            × HasTys self.old.cx arguments.now
+            × IfSome receiver (HasExpr self.old.cx)
+            × HasTys self.old.cx signature.old
+            × AreEnough function.now arguments.now
+        }
+        ensures { Grows self.old.cx self.new.cx × HasTys self.new.cx signature.new }
+    {
+        let table = function.table();
+        let parts = table.children_at(declared);
+        for &part in parts {
+            // Elaboration passes that.
+            if !signature.is_empty()
+                && signature.len() == parts.len().saturating_sub(1)
+                && is_location(table.head_at(part))
+            {
+                continue;
+            }
+            let ty = match receiver {
+                Some(expr) if signature.len() == 1 => self.cx.ty(expr),
+                _ => self.cx.instantiate(function, part, arguments),
+            };
+            signature.push(ty);
+        }
+        self.cx.defer(span);
+
+        if !arguments.is_empty() {
+            for &ty in signature.as_slice() {
+                self.require_well_formed(span, ty);
+            }
+        }
+        if is_unsafe(table.head_at(declared)) {
+            self.require_unsafe(span);
+        }
+    }
+
+    pub(super) fn may_widen_to(&self, sized: Ty, wide: Ty) -> bool
+        requires { HasTy self.now.cx sized × HasTy self.now.cx wide }
+    {
+        match (self.cx.head(sized), self.cx.head(wide)) {
+            (Head::Named(id), Head::Named(form)) => dyn_form(self.cx.items(), id) == Some(form),
+            (Head::Reference(_), _) => matches!(
+                self.lang_of(wide),
+                Some(LangItem::RefDyn | LangItem::MutDyn)
+            ),
+            _ => false,
+        }
+    }
+
+    /// As in `Box::new`. Only then is it the argument that becomes the `dyn` which is expected.
+    fn wraps_argument(&self, signature: &[Ty], expected: Option<Ty>) -> bool
+        requires { HasTys self.now.cx signature.now × HasAnyTy self.now.cx expected }
+    {
+        if signature.len() != 2
+            || !matches!(expected, Some(it) if self.may_widen_to(signature[0], it))
+        {
+            return false;
+        }
+        let held = self.cx.children(signature[0]);
+        !held.is_empty() && self.cx.resolve(held[0]) == self.cx.resolve(signature[1])
+    }
+
+    pub(super) fn call(&mut self, callee: syntax::Expr<'src>, site: Site<'src>) -> Step
+        requires { HasSite self.old.cx site }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let Site {
+            span,
+            arguments,
+            expected,
+            ..
+        } = site;
+        let path = match callee.kind() {
+            syntax::ExprKind::Path(path) if self.find_variable(path).is_none() => path,
+            _ => return self.maybe_unsized(callee, None, Unsized::Any, Rest::Callee(site)),
+        };
+
+        if let Some(origin) = self.cx.open_origin(path)
+            && let Some(step) = self.call_through_origin(site, path, origin)
+        {
+            return step;
+        }
+
+        match self.resolve_value(path) {
+            Some(Value::Item(id, types)) => {
+                let (site, types) = self.legacy_constants(site, path, id, types);
+                match self.call_item(site, id, types.as_slice(), None) {
+                    Some(step) => step,
+                    None => self.expr(callee, None, Rest::Callee(site)),
+                }
+            }
+            Some(Value::Constructor(ty, variant)) => self.tuple_literal(
+                span,
+                path,
+                (ty, variant),
+                arguments,
+                expected,
+            ),
+            Some(Value::ConstParameter(_)) => self.expr(callee, None, Rest::Callee(site)),
+            None => done(self.stand_in(span)),
+        }
+    }
+
+    /// A call with no turbofish passes a `#[rustc_legacy_const_generics]` function's const parameters
+    /// as its last arguments, in the dialect. Those become the turbofish, and the call keeps the rest.
+    fn legacy_constants(
+        &mut self,
+        site: Site<'src>,
+        path: syntax::Path<'src>,
+        id: ItemId,
+        types: SmallVec<Ty>,
+    ) -> (Site<'src>, SmallVec<Ty>)
+        requires { HasSite self.old.cx site × HasId self.old.cx id × HasTys self.old.cx types }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × HasSite self.new.cx result.0
+            × HasTys self.new.cx result.1
+            × (length result.1 ≡ length types)
+        }
+    {
+        let segments = path.segments();
+        let Some(last) = segments.len().checked_sub(1).and_then(|it| segments.get(it)) else {
+            return (site, types);
+        };
+        if !self.cx.settings().legacy_const_generics
+            || !matches!(last.arguments(), syntax::SegmentArguments::None)
+        {
+            return (site, types);
+        }
+        let function = self.cx.item(id);
+        let ItemKind::Function(signature) = function.kind() else {
+            return (site, types);
+        };
+        if !signature.has_legacy_const_generics() {
+            return (site, types);
+        }
+        let generics = function.generics();
+        let mut constants = Vec::new();
+        for index in generics.inherited() as usize..generics.parameters().len() {
+            if matches!(generics.parameters()[index], Parameter::Const(_)) {
+                constants.push((index, generics.const_type(index)));
+            }
+        }
+        let declared = function
+            .table()
+            .children_at(signature.ty())
+            .len()
+            .saturating_sub(1);
+        if site.argument_count() != declared.saturating_add(constants.len()) {
+            return (site, types);
+        }
+
+        let mut numbers = Vec::new();
+        for (position, &(index, ty)) in constants.iter().enumerate() {
+            let Some(argument) = site.arguments.get(declared.saturating_add(position)) else {
+                return (site, types);
+            };
+            numbers.push((index, self.legacy_constant(argument, ty)));
+        }
+        let mut given = SmallVec::new();
+        for (index, &ty) in types.as_slice().iter().enumerate() {
+            let mut chosen = ty;
+            for &(at, number) in numbers.as_slice() {
+                if at == index {
+                    chosen = number;
+                }
+            }
+            given.push(chosen);
+        }
+        (
+            Site {
+                legacy: constants.len(),
+                ..site
+            },
+            given,
+        )
+    }
+
+    /// The value of a const parameter that is passed as an argument, which can't name a variable.
+    fn legacy_constant(&mut self, value: syntax::Expr<'src>, ty: Scalar) -> Ty
+        ensures { Makes self.old.cx self.new.cx result }
+    {
+        if self.names_variable(value) {
+            self.report(self.at(value.span()), Error::LegacyArgumentNotConstant);
+            return self.error_type();
+        }
+        match self.cx.resolve_constant(value, ty) {
+            Ok(number) => number,
+            Err((span, error)) => {
+                self.report(self.at(span), Error::Unresolved(error));
+                self.error_type()
+            }
+        }
+    }
+
+    fn names_variable(&self, value: syntax::Expr<'src>) -> bool {
+        match value.kind() {
+            syntax::ExprKind::Path(path) => self.find_variable(path).is_some(),
+            syntax::ExprKind::Deref(operand)
+            | syntax::ExprKind::Unary { operand, .. }
+            | syntax::ExprKind::Cast { operand, .. }
+            | syntax::ExprKind::Field { operand, .. } => self.names_variable(operand),
+            syntax::ExprKind::Binary { left, right, .. }
+            | syntax::ExprKind::Index {
+                operand: left,
+                index: right,
+            } => self.names_variable(left) || self.names_variable(right),
+            syntax::ExprKind::Call { arguments, .. }
+            | syntax::ExprKind::Tuple(arguments)
+            | syntax::ExprKind::Array(arguments) => {
+                for index in 0..arguments.len() {
+                    if self.names_variable(arguments.element(index)) {
+                        return true;
+                    }
+                }
+                false
+            }
+            syntax::ExprKind::MethodCall {
+                receiver,
+                arguments,
+                ..
+            } => {
+                if self.names_variable(receiver) {
+                    return true;
+                }
+                for index in 0..arguments.len() {
+                    if self.names_variable(arguments.element(index)) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// It is `None` unless the item is a function. `first` is the first argument, if that is checked already.
+    #[inline]
+    pub(super) fn call_item(
+        &mut self,
+        site: Site<'src>,
+        id: ItemId,
+        types: &[Ty],
+        first: Option<Expr>,
+    ) -> Option<Step>
+        requires {
+            HasSite self.old.cx site
+            × HasId self.old.cx id
+            × HasTys self.old.cx types.now
+            × (parameters_at self.old.cx.items id ≤ length types.now)
+            × IfSome first (HasExpr self.old.cx)
+        }
+        ensures {
+            Grows self.old.cx self.new.cx × IfSome result (Continues self.old.cx self.new.cx)
+        }
+    {
+        let function = self.cx.item(id);
+        let (ItemKind::Function(declared), None) = (function.kind(), function.constant()) else {
+            return None;
+        };
+        self.refuse_naming(site.span, function);
+        let written = self.cx.instance_as_written(id, types);
+        self.follow_sole_bound(function, types);
+        let mut signature = SmallVec::new();
+        self.cx.require_bounds(function, types);
+        self.add_signature(
+            site.span,
+            function,
+            declared.ty(),
+            types,
+            None,
+            &mut signature,
+        );
+        if site.argument_count() == 1 && self.wraps_argument(signature.as_slice(), site.expected) {
+            self.foresee_dyn(site.argument(0), site.expected);
+        }
+        let target = Callee::Item(id, self.cx.add_types(types));
+        Some(self.apply_from(
+            Site { written, ..site },
+            target,
+            signature.as_slice(),
+            None,
+            first,
+        ))
+    }
+
+    /// Calls a pointer or a closure, or a reference to one.
+    pub(super) fn call_value(&mut self, site: Site<'src>, value: Expr) -> Step
+        requires { HasSite self.old.cx site × HasExpr self.old.cx value }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        if let Some(name) = self.function_in(value) {
+            return self.call_by_name(site, name);
+        }
+
+        let (span, count, mut callee) = (site.span, site.arguments.len(), value);
+        let (mut derefs, mut is_lent) = (Derefs::new(), false);
+        loop {
+            let ty = self.cx.ty(callee);
+            let found = match self.head(ty) {
+                Head::Function { .. } => return self.call_pointer(site, callee),
+                _ if let Some(signature) = self.cx.only_argument(LangItem::ExternFn, ty) => Some((
+                    Callee::Pointer(callee),
+                    signature,
+                )),
+                _ if let Some(signature) = self.cx.as_closure(ty) => Some((
+                    Callee::Value(callee),
+                    signature,
+                )),
+                // Only what a box holds can tell which trait a call uses.
+                Head::Named(id) if is_box(&self.cx, id) => None,
+                Head::Named(_) | Head::Parameter(_) | Head::Part(_) =>
+                    match self.signature_by_bound(span, ty, count) {
+                        Some(signature) => Some((Callee::Value(callee), signature)),
+                        None => None,
+                    },
+                _ => None,
+            };
+            if let Some((target, signature)) = found {
+                return self.apply_type(site, target, signature, None);
+            }
+
+            if let Some(next) = self.next_deref(&mut derefs, callee) {
+                callee = next;
+            } else if !is_lent
+                && let Some(object) = self.lent_dyn(callee)
+            {
+                callee = object;
+                is_lent = true;
+            } else {
+                break;
+            }
+        }
+
+        let ty = self.cx.ty(callee);
+        done(self.reject_type(self.cx.span(callee), ty, Error::NotCallable(ty)))
+    }
+
+    fn call_pointer(&mut self, site: Site<'src>, pointer: Expr) -> Step
+        requires { HasSite self.old.cx site × HasExpr self.old.cx pointer }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let (span, ty) = (site.span, self.cx.ty(pointer));
+        if is_unsafe(self.cx.head(ty)) {
+            self.require_unsafe(span);
+        }
+        let signature = self.cx.pointer_parts(ty);
+        self.apply(site, Callee::Pointer(pointer), signature.as_slice(), None)
+    }
+
+    /// `*owner`, if that is a `dyn`.
+    fn lent_dyn(&mut self, owner: Expr) -> Option<Expr>
+        requires { HasExpr self.old.cx owner }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let place = self.unsized_target(owner)?;
+        self.dyn_of(self.cx.ty(place))?;
+        Some(place)
+    }
+
+    fn call_by_name(&mut self, site: Site<'src>, name: Expr) -> Step
+        requires { HasSite self.old.cx site × HasExpr self.old.cx name }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let ExprKind::Function(id, instance) = self.cx.kind(name) else {
+            return done(self.reject(site.span, Error::Internal));
+        };
+        let (whole, _) = self.called_type(site.span, id, instance);
+        let ty = self.written_signature(self.cx.item(id), whole);
+        let written = self.cx.written_instance(name);
+        self.apply_type(
+            Site { written, ..site },
+            Callee::Item(id, instance),
+            ty,
+            None,
+        )
+    }
+
+    /// The signature of a type that implements an `Fn` trait, or of a pointer to a `dyn` that does.
+    pub(super) fn signature_by_bound(&mut self, span: Span, ty: Ty, count: usize) -> Option<Ty>
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        for kind in [LangItem::Fn, LangItem::FnMut] {
+            if let Some(signature) = self.signature_as(span, kind, ty, count) {
+                return Some(signature);
+            }
+        }
+        if self.dyn_of(ty).is_some() {
+            self.signature_as(span, LangItem::DynFnOnce, ty, count)
+        } else {
+            self.signature_as(span, LangItem::FnOnce, ty, count)
+        }
+    }
+
+    fn signature_as(&mut self, span: Span, kind: LangItem, ty: Ty, count: usize) -> Option<Ty>
+        requires { HasTy self.old.cx ty × NamesTrait kind }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        let trait_id = self.cx.lang(kind)?;
+
+        let mut parameters = SmallVec::new();
+        for _ in 0..count {
+            parameters.push(self.fresh());
+        }
+        let tuple = self.tuple_type(parameters.as_slice());
+
+        let witness = match self.dyn_of(ty) {
+            Some(object) => {
+                let bound = self.cx.dyn_bound(object, trait_id)?;
+                self.expect(span, tuple, self.cx.child(bound, 1));
+                bound
+            }
+            None => self.require_trait(span, self.candidate(kind, ty)?, &[ty, tuple]),
+        };
+
+        let result = self.output_of(span, trait_id, witness);
+        self.solve();
+        Some(self.function_of(0, parameters.as_slice(), result))
+    }
+
+    pub(super) fn function_of(&mut self, binds: u32, parameters: &[Ty], output: Ty) -> Ty
+        requires { HasTys self.old.cx parameters.now × HasTy self.old.cx output }
+        ensures { Makes self.old.cx self.new.cx result }
+    {
+        let mut parts = SmallVec::from_slice(&[output]);
+        parts.extend_from_slice(parameters);
+        self.cx.make(
+            Head::Function {
+                binds,
+                is_unsafe: false,
+            },
+            &[],
+            parts.as_slice(),
+        )
+    }
+
+    pub(super) fn is_in_this_crate(&self, item: &Item) -> bool {
+        self.cx.item(self.cx.own_id()).krate() == item.krate()
+    }
+
+    /// What an owning reference points to.
+    pub(super) fn owned_by(&self, ty: Ty) -> Option<Ty>
+        requires { HasTy self.now.cx ty }
+        ensures { HasAnyTy self.now.cx result }
+    {
+        match self.cx.as_reference(ty)? {
+            (Access::Owning | Access::OwningPinned, pointee) => Some(pointee),
+            _ => None,
+        }
+    }
+
+    /// Learns from the expected type early, so that the operands can be coerced. No coercion changes a
+    /// type's arguments and keeps its head, except for a reference's.
+    pub(super) fn anticipate(&mut self, found: Ty, expected: Option<Ty>)
+        requires { HasTy self.old.cx found × HasAnyTy self.old.cx expected }
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        let Some(wanted) = expected else {
+            return;
+        };
+        let head = self.cx.head(found);
+        if matches!(head, Head::Named(_) | Head::Tuple | Head::Array)
+            && head == self.cx.head(wanted)
+            && self.cx.may_unify(found, wanted)
+        {
+            self.cx.unify(found, wanted);
+        }
+    }
+
+    /// The expected type decides a parameter that the result shares, before any argument does.
+    /// A receiver doesn't count, so the parameters start at `first`.
+    pub(super) fn pass_to_parameters(
+        &mut self,
+        signature: &[Ty],
+        first: usize,
+        output: Ty,
+        wanted: Ty,
+    )
+        requires {
+            HasTys self.old.cx signature.now × HasTy self.old.cx output × HasTy self.old.cx wanted
+        }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if let Some(parameters) = signature.get(first..)
+            && self.cx.has_unknown(output)
+            && !matches!(self.head(wanted), Head::Unknown(_))
+            && self.is_decided_by_parameters(parameters, output)
+            && self.cx.may_unify(output, wanted)
+        {
+            self.cx.unify(output, wanted);
+        }
+    }
+
+    /// Whether each unknown in a type is also in a parameter's.
+    fn is_decided_by_parameters(&self, parameters: &[Ty], ty: Ty) -> bool
+        requires { HasTys self.now.cx parameters.now × HasTy self.now.cx ty }
+    {
+        !self.cx.any_part(
+            &[ty],
+            |part: Ty|
+                requires { HasTys self.now.cx parameters.now × HasTy self.now.cx part }
+            {
+                let head = self.cx.head(part);
+                matches!(head, Head::Unknown(_))
+                    && !self.cx.any_part(parameters, |it| self.cx.head(it) == head)
+            },
+        )
+    }
+
+    pub(super) fn require_unsafe(&mut self, span: Span)
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        if !self.is_unsafe {
+            self.report(span, Error::NeedsUnsafe);
+        }
+    }
+}
+
+pub(super) fn is_unsafe(head: Head) -> bool {
+    matches!(
+        head,
+        Head::Function {
+            is_unsafe: true,
+            ..
+        }
+    )
+}
+
+fn is_box(cx: &Context, id: ItemId) -> bool {
+    let form = dyn_form(cx.items(), id);
+    form.is_some() && form == cx.lang(LangItem::BoxDyn)
+}

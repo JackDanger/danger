@@ -1,0 +1,150 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Source types and signatures.
+
+pub mod Ranged
+pub mod RangedStructureLowering
+pub mod Function
+pub mod FunctionCoroutine
+from Prim.Native.Nat use ℕ, ◌-◌
+from Prim.Native.String use String
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use FunctionId, ImplId, TraitId, TypeId
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, not, ◌||◌
+from std.List use List
+from std.Option use Option, none
+
+-- An index into one item's table, which has its generic parameters and then its terms.
+abbrev pub Ty : Type 0
+Ty = ℕ
+
+-- The same, for an entry that shows that a bound holds.
+abbrev pub Witness : Type 0
+Witness = ℕ
+
+pub data Lifetime : Type 0 where
+  static : Lifetime
+  declared : (index : ℕ) → Lifetime  -- a lifetime parameter, written or elided
+  higher_ranked : (depth index : ℕ) → Lifetime  -- by a `for<..>`, counting from 0 for the innermost
+  inferred : Lifetime  -- left to the borrow checker, afresh at each use of the type
+  inferred_together : ℕ → Lifetime  -- the same, but shared within that use, as when an alias repeats a `'_`
+
+pub data Access : Type 0 where
+  shared unique pinned : Access  -- `&`, `&mut` and `&pin mut`
+  -- These own the value but not its memory. Nothing may be moved out of a pinned one.
+  owning owning_pinned : Access
+
+pub record Arguments : Type 0 where
+  pub lifetimes : List Lifetime
+  pub terms : List Ty  -- types, consts and witnesses
+
+-- `for<..> arguments[0]: Trait<..>`
+pub record Bound : Type 0 where
+  pub binds : ℕ
+  pub trait : TraitId
+  pub lifetimes : List Lifetime
+  pub arguments : List Ty
+  pub bindings : List (ℕ × Ty)  -- associated types, as in `Output = u8`
+
+pub data Term : Type 0 where
+  scalar : Mir.Ty → Term
+  reference : Lifetime → Access → Ty → Term
+  pointer : (is_mutable : Bool) → Ty → Term
+  function_type : (binds : ℕ) (parameters : List Ty) (result : Ty) → Term
+  array : (element length : Ty) → Term
+  maybe_uninit : Ty → Term
+  -- A struct or an enum. So are tuples, `!`, closures, coroutines, `&[T]` and `&dyn T`.
+  named : TypeId → Arguments → Term
+  -- Only an argument of a library struct such as `RefDyn`. It names bounds, with `Drop` first and
+  -- markers last, and has no size.
+  dyn : List Bound → Lifetime → Term  -- the bounds leave out `Self`
+  -- MIR's terms for const arguments, witnesses and associated types.
+  number : ℕ → Term
+  impl : ImplId → Arguments → Term
+  part : Witness → (index : ℕ) → Term
+  -- A generic associated type's family, which is this part of the witness, at these arguments.
+  apply : (outer : Witness) (index : ℕ) → Arguments → Term
+  -- One table with these as its parts, for a `dyn` that has `Drop` or several traits.
+  dyn_table : ImplId → (self : Ty) → List Witness → Term
+  -- Witnesses of `Copy`, `Send`, `Sync` and `Unpin`, which have no table at run time.
+  impl_marker : ImplId → Arguments → Term  -- a type's own crate derives these impls
+  marker_part : Witness → (index : ℕ) → Term  -- it has a part's number, and that part is `()` in MIR
+  built_in_marker : TraitId → Ty → (parts : List Witness) → Term
+
+pub data Parameter : Type 0 where
+  type_parameter const_parameter : (name : String) → Parameter
+  witness_parameter marker_parameter : Bound → Parameter
+
+pub data Outlives : Type 0 where
+  lifetime_outlives : (longer shorter : Lifetime) → Outlives
+  type_outlives : Ty → Lifetime → Outlives
+
+pub record Table : Type 0 where
+  pub lifetimes : List String
+  pub parameters : List Parameter
+  pub outlives : List Outlives
+  pub terms : List Term  -- each erases to a term that mentions only earlier entries
+  pub in_mir : ℕ  -- how many of them MIR has. It needs none for a scalar local or a pointee
+
+abbrev pub term_at : Table → Ty → Option Term
+term_at table ty =
+    let count = length table.parameters in
+    cond (ltb ty count) none (get_elem? table.terms (ty - count))
+
+pub record Signature : Type 0 where
+  pub name : String
+  pub table : Table
+  pub parameters : List Ty
+  pub result : Ty
+
+pub record Field : Type 0 where
+  pub name : String
+  pub ty : Ty
+  pub is_pinned : Bool
+
+pub record Variant : Type 0 where
+  pub name : String
+  pub fields : List Field
+
+pub data Variance : Type 0 where
+  covariant contravariant invariant : Variance
+
+-- What dropping a value does with one of its type's arguments.
+pub data DropUse : Type 0 where
+  ignores_it drops_it uses_it : DropUse
+
+pub data ProofView : Type 0 where
+  by_fields with_invariant user_defined : ProofView
+
+pub record Definition : Type 0 where
+  pub table : Table
+  pub variances : List Variance  -- of the lifetimes, and then the other parameters
+  pub drop_uses : List DropUse  -- likewise
+  pub variants : List Variant
+  pub has_written_drop : Bool
+  pub proof_view : ProofView
+  pub body : Option FunctionId  -- of a closure or a coroutine
+
+-- Dropping such a value isn't just dropping its fields.
+abbrev pub is_dropped_whole : Definition → Bool
+is_dropped_whole it = not (eqb (length it.variants) 1) || it.has_written_drop
+
+pub record Trait : Type 0 where
+  pub table : Table  -- its parameters are `Self`, the trait's others, and the witness
+  pub parts : List Parameter  -- `Self`, associated types, and witnesses of supertraits and of their bounds
+
+pub record Impl : Type 0 where
+  pub table : Table
+  pub implements : Bound  -- with every associated type fixed
+
+-- All that a body knows of other items.
+pub record Items : Type 0 where
+  pub types : TypeId → Option Definition
+  pub traits : TraitId → Option Trait
+  pub impls : ImplId → Option Impl
+  pub functions : FunctionId → Option Signature
+  -- A method's generic parameters are its trait's, and then its own.
+  pub methods : TraitId → (index : ℕ) → Option Signature

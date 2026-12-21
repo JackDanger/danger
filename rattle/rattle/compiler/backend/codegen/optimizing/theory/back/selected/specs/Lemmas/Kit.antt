@@ -1,0 +1,294 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the rules of selection share: lines that run one after another, the registers that must
+-- stay, and how the two sides stand after a line that sets one register.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class
+from Rattle.mid.specs.Graph use Graph as MidGraph
+from Rattle.mid.specs.Meaning use Regs as Words
+from Rattle.selected.specs.Chip use Chip
+from Rattle.selected.specs.Lemmas.Fit use both-fit, get-Fit, op-Fit, put-Fit
+from Rattle.selected.specs.Lemmas.Real use sp_low
+from Rattle.selected.specs.Selected use Choice, Fit, Holds, Live, Runs, Stands
+from Rattle.wide_low.specs.Graph use Graph
+from Rattle.wide_low.specs.Meaning use Regs, core, from_core, get, holds_bits
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use AreBytes, Mem, refill
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use Core
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use eq_of_Passes-eqb
+from RattleLemmas.Tests use Passes
+from native.Bits use two-pow-pos
+from native.Decide use ℕ_discrete
+from native.List use length
+from native.Nat use mod-lt
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- lines one after another
+on_op :
+    {X : Type 0} (o : Option X) (A B : X → Type 0)
+    → ((c : X) → o ≡ some c → A c → B c)
+    → elim o as (λ (x : Option X). Type 0) [ none ↦ ⊥ | some c ↦ A c ]
+    → elim o as (λ (x : Option X). Type 0) [ none ↦ ⊥ | some c ↦ B c ]
+on_op none A B f r = r
+on_op (some c) A B f r = f c refl r
+
+mod _ {O C : Type 0} {τ : Target O C} where
+  pub Runs-append : (a b : List (Inst O)) (t : Regs τ) (m : Mem) (P : Regs τ → Mem → Type 0)
+      → Runs a t m (λ t' m'. Runs b t' m' P)
+      → Runs (a ++ b) t m P
+  unfolding Runs
+  Runs-append [] b t m P r = r
+  Runs-append (Inst.Nop ∷ ls) b t m P r = Runs-append ls b t m P r
+  Runs-append (Inst.Op op ∷ ls) b t m P r =
+      on_op (perform (τ.meaning op) (core t m))
+        (λ c. Runs ls (from_core t c) (refill m c.mem m.world) λ t' m'. Runs b t' m' P)
+        (λ c. Runs (ls ++ b) (from_core t c) (refill m c.mem m.world) P)
+        (λ c e. Runs-append ls b _ _ P) r
+  Runs-append (Inst.Move d s ∷ ls) b t m P r = (r.0, Runs-append ls b _ m P r.1)
+  Runs-append (Inst.Call g ∷ ls) b t m P r = absurd r
+  Runs-append (Inst.Havoc d ∷ ls) b t m P r = λ z. Runs-append ls b _ m P (r z)
+  Runs-append (Inst.Address d at ∷ ls) b t m P r = Runs-append ls b _ m P r
+
+  pub Runs-map : (a : List (Inst O)) (t : Regs τ) (m : Mem) (P Q : Regs τ → Mem → Type 0)
+      → ((t' : Regs τ) (m' : Mem) → P t' m' → Q t' m')
+      → Runs a t m P
+      → Runs a t m Q
+  unfolding Runs
+  Runs-map [] t m P Q f r = f t m r
+  Runs-map (Inst.Nop ∷ ls) t m P Q f r = Runs-map ls t m P Q f r
+  Runs-map (Inst.Op op ∷ ls) t m P Q f r =
+      on_op (perform (τ.meaning op) (core t m))
+        (λ c. Runs ls (from_core t c) (refill m c.mem m.world) P)
+        (λ c. Runs ls (from_core t c) (refill m c.mem m.world) Q) (λ c e. Runs-map ls _ _ P Q f) r
+  Runs-map (Inst.Move d s ∷ ls) t m P Q f r = (r.0, Runs-map ls _ m P Q f r.1)
+  Runs-map (Inst.Call g ∷ ls) t m P Q f r = absurd r
+  Runs-map (Inst.Havoc d ∷ ls) t m P Q f r = λ z. Runs-map ls _ m P Q f (r z)
+  Runs-map (Inst.Address d at ∷ ls) t m P Q f r = Runs-map ls _ m P Q f r
+
+  -- an operation that does not fault, and the lines after it
+  pub runs-op :
+      (op : O) (ls : List (Inst O)) (t : Regs τ) (m : Mem) (P : Regs τ → Mem → Type 0)
+      (c : Core τ.isa)
+      → perform (τ.meaning op) (core t m) ≡ some c
+      → Runs ls (from_core t c) (refill m c.mem m.world) P
+      → Runs (Inst.Op op ∷ ls) t m P
+  unfolding Runs
+  runs-op op ls t m P c e r =
+      subst
+        (λ (o : Option (Core τ.isa)). elim o as (λ (x : Option (Core τ.isa)). Type 0) [
+          | none ↦ ⊥
+          | some d ↦ Runs ls (from_core t d) (refill m d.mem m.world) P
+        ])
+        (sym e) r
+
+mod _ {O C : Type 0} {τ : Target O C} (χ : Chip τ) where
+  -- what lines leave fits
+  pub Runs-Fit : (code : List (Inst O)) (t : Regs τ) (m : Mem) (P : Regs τ → Mem → Type 0)
+      → Fit t
+      → AreBytes m.at
+      → Runs code t m P
+      → Runs code t m λ t' m'. P t' m' × Fit t' × AreBytes m'.at
+  unfolding Runs
+  Runs-Fit [] t m P f b r = (r, f, b)
+  Runs-Fit (Inst.Nop ∷ ls) t m P f b r = Runs-Fit ls t m P f b r
+  Runs-Fit (Inst.Op op ∷ ls) t m P f b r =
+      on_op (perform (τ.meaning op) (core t m))
+        (λ c. Runs ls (from_core t c) (refill m c.mem m.world) P)
+        (λ c.
+          Runs ls (from_core t c) (refill m c.mem m.world)
+            λ t' m'. P t' m' × Fit t' × AreBytes m'.at)
+        (λ c e. let k = op-Fit χ op t m c f b e in Runs-Fit ls _ _ P k.0 k.1) r
+  Runs-Fit (Inst.Move d s ∷ ls) t m P f b r = (r.0,
+      Runs-Fit ls _ m P
+        (both-fit f d (get t s) _
+          (rw (eq_of_Passes-eqb (holds_bits d) (holds_bits s) r.0) (get-Fit f s)))
+        b r.1)
+  Runs-Fit (Inst.Call g ∷ ls) t m P f b r = absurd r
+  Runs-Fit (Inst.Havoc d ∷ ls) t m P f b r =
+      λ z. Runs-Fit ls _ m P (both-fit f d _ (z 1) (mod-lt _ (two-pow-pos (holds_bits d)))) b (r z)
+  Runs-Fit (Inst.Address d at ∷ ls) t m P f b r =
+      Runs-Fit ls _ m P (put-Fit f (Loc.Gpr d) _ (mod-lt _ (two-pow-pos 64))) b r
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} (κ : Choice χ) where
+  -- the vector register x holds r
+  abbrev pub Houses : Class → ℕ → ℕ → Type 0
+  Houses Class.Int x r = ⊥
+  Houses Class.Float x r = x ≡ τ.first + r
+  Houses Class.Low x r = x ≡ τ.first + r
+  Houses Class.High x r = (x ≡ τ.first + (r - 1)) × (κ.class (r - 1) ≡ Class.Low)
+
+  -- it is a virtual register, at r's number or the one before
+  pub Houses-within : (c : Class) (x r : ℕ) → Houses c x r → (τ.first ≤ x) × (x ≤ τ.first + r)
+  Houses-within Class.Int x r h = absurd h
+  Houses-within Class.Float x r h = (omega, omega)
+  Houses-within Class.Low x r h = (omega, omega)
+  Houses-within Class.High x r h = (omega h.0, omega h.0)
+
+-- ---- the registers that must stay: those of the live registers but d, the kept ones and the stack
+-- pointer
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} (κ : Choice χ) (after : Live) (d : ℕ) where
+  abbrev pub StaysGeneral : ℕ → Type 0
+  StaysGeneral g =
+      ((r : ℕ) × (g ≡ τ.first + r) × Passes (after r) × (r ≢ d) × (κ.class r ≡ Class.Int))
+      ⊎ ((i : ℕ) × (i < length τ.saved) × (g ≡ κ.kept i))
+      ⊎ (g ≡ τ.isa.sp)
+
+  abbrev pub StaysVector : ℕ → Type 0
+  StaysVector x = (r : ℕ) × Passes (after r) × (r ≢ d) × Houses κ (κ.class r) x r
+
+  -- t' has in those registers what t has
+  pub record Keeps (t t' : Regs τ) : Type 0 where
+    pub general : (g : ℕ) → StaysGeneral g → t'.gpr g ≡ t.gpr g
+    pub vector : (x : ℕ) → StaysVector x → t'.vec x ≡ t.vec x
+
+  pub Keeps-here : (t : Regs τ) → Keeps t t
+  Keeps-here t = record { general = λ g s. refl; vector = λ x s. refl }
+
+  pub Keeps-then : {t u v : Regs τ} → Keeps t u → Keeps u v → Keeps t v
+  Keeps-then a b = record {
+    general = λ g s. b.general g s ∙ a.general g s;
+    vector = λ x s. b.vector x s ∙ a.vector x s;
+  }
+
+update_self : (ρ : Words) (d : ℕ) → update ρ d (ρ d) ≡ ρ
+update_self ρ d = fun_ext λ q. by q (ℕ_discrete q d)
+  where
+    by : (q : ℕ) → Dec (q ≡ d) → update ρ d (ρ d) q ≡ ρ q
+    by q (yes e) = subst (λ (x : ℕ). update ρ d (ρ d) x ≡ ρ x) (sym e) (update_same ρ d (ρ d))
+    by q (no h) = update_other ρ d (ρ d) q h
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} where
+  -- what stays for more live registers stays for fewer, where e is not live after
+  pub Keeps-fewer : (κ : Choice χ) {live after : Live} {d e : ℕ} {t t' : Regs τ}
+      → ((r : ℕ) → Passes (after r) → Passes (live r))
+      → ¬ (Passes (after e))
+      → Keeps κ live e t t'
+      → Keeps κ after d t t'
+  Keeps-fewer κ {live} {after} {d} {e} {t} {t'} more dead k = record {
+    general = at;
+    vector = λ x s.
+        k.vector x (s.0, more s.0 s.1, λ c. dead (subst (λ (q : ℕ). Passes (after q)) c s.1), s.3);
+  }
+    where
+      at : (g : ℕ) → StaysGeneral κ after d g → t'.gpr g ≡ t.gpr g
+      at g (inl s) =
+          k.general g (
+            inl
+              (s.0, s.1, more s.0 s.2, λ c. dead (subst (λ (q : ℕ). Passes (after q)) c s.2), s.4))
+      at g (inr s) = k.general g (inr s)
+
+  -- ---- registers that code may write: what is apart from all that must stay
+  -- The kept registers lie above Mid's and below the new ones.
+  pub record Tidy (κ : Choice χ) : Type 0 where
+    pub above : (i : ℕ) → i < length τ.saved → τ.first + κ.regs ≤ κ.kept i
+    pub below : (i : ℕ) → i < length τ.saved → κ.kept i < κ.fresh
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} (κ : Choice χ) (tidy : Tidy κ) (after : Live)
+    (d : ℕ) where
+  -- d's own register
+  pub free_own : d < κ.regs → ¬ (StaysGeneral κ after d (τ.first + d))
+  free_own l (inl s) = s.3 omega
+  free_own l (inr (inl s)) = let a = tidy.above s.0 s.1 in omega
+  free_own l (inr (inr s)) = omega (sp_low τ)
+
+  -- one of the processor's registers, but for the stack pointer
+  pub free_real : (g : ℕ) → g < τ.first → g ≢ τ.isa.sp → ¬ (StaysGeneral κ after d g)
+  free_real g l n (inl s) = omega
+  free_real g l n (inr (inl s)) = let a = tidy.above s.0 s.1 in omega
+  free_real g l n (inr (inr s)) = n s
+
+  -- a new one, where all that is live is Mid's
+  pub free_new : (g : ℕ)
+      → κ.fresh ≤ g
+      → ((r : ℕ) → Passes (after r) → r < κ.regs)
+      → τ.first + κ.regs ≤ κ.fresh
+      → ¬ (StaysGeneral κ after d g)
+  free_new g l b f (inl s) = let a = b s.0 s.2 in omega
+  free_new g l b f (inr (inl s)) = let a = tidy.below s.0 s.1 in omega
+  free_new g l b f (inr (inr s)) = omega (sp_low τ)
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} (π : ℕ → Places) (G : MidGraph) (L : Graph τ)
+    (κ : Choice χ) where
+  -- a live register other than d holds what it held
+  pub stays : {after : Live} {d : ℕ} {t t' : Regs τ}
+      → Keeps κ after d t t'
+      → (r x : ℕ) → Passes (after r)
+      → r ≢ d
+      → (c : Class) → κ.class r ≡ c
+      → Holds π G L κ c t r x
+      → Holds π G L κ c t' r x
+  stays keeps r x a h Class.Int e o = keeps.general (τ.first + r) (inl (r, refl, a, h, e)) ∙ o
+  stays keeps r x a h Class.Float e o =
+      ap (λ (n : ℕ). n % 2 ^ 64) (keeps.vector (τ.first + r) (r, a, h, rw e refl)) ∙ o
+  stays keeps r x a h Class.Low e o =
+      ap (λ (n : ℕ). n % 2 ^ 64) (keeps.vector (τ.first + r) (r, a, h, rw e refl)) ∙ o
+  stays keeps r x a h Class.High e o = λ l.
+      ap (λ (n : ℕ). n / 2 ^ 64) (keeps.vector (τ.first + (r - 1)) (r, a, h, rw e (refl, l))) ∙ o l
+
+  -- after a line that sets d to v
+  pub settled :
+      {live after : Live} {ρ : Words} {area : ℕ} {m m' : Mem} {t t' : Regs τ} {first : ℕ → ℕ}
+      (d v : ℕ)
+      → Stands π G L κ live ρ area m t first
+      → Fit t'
+      → AreBytes m'.at
+      → Keeps κ after d t t'
+      → ((r : ℕ) → Passes (after r) → r ≢ d → Passes (live r))
+      → (Passes (after d) → Holds π G L κ (κ.class d) t' d v)
+      → Stands π G L κ after (update ρ d v) area m' t' first
+  settled {live} {after} {ρ} {area} {m} {m'} {t} {t'} {first} d v st fit bytes keeps more own =
+      record {
+        values = λ r a. by r a (ℕ_discrete r d);
+        kept = λ i h. keeps.general (κ.kept i) (inr (inl (i, h, refl))) ∙ st.kept i h;
+        stack = rw (keeps.general τ.isa.sp (inr (inr refl))) st.stack;
+        fit = fit;
+        bytes = bytes;
+      }
+    where
+      by :
+          (r : ℕ) → Passes (after r) → Dec (r ≡ d) → Holds π G L κ (κ.class r) t' r (update ρ d v r)
+      by r a (yes e) =
+          subst (λ (q : ℕ). Holds π G L κ (κ.class q) t' q (update ρ d v q)) (sym e)
+            (rw (update_same ρ d v) (own (subst (λ (q : ℕ). Passes (after q)) e a)))
+      by r a (no h) =
+          rw (update_other ρ d v r h)
+            (stays keeps r (ρ r) a h (κ.class r) refl (st.values r (more r a h)))
+
+  -- the code wrote d, with the word that Mid's has
+  pub renewed :
+      {live after : Live} {ρ : Words} {area : ℕ} {m m' : Mem} {t t' : Regs τ} {first : ℕ → ℕ}
+      (d : ℕ)
+      → Stands π G L κ live ρ area m t first
+      → Fit t'
+      → AreBytes m'.at
+      → Keeps κ after d t t'
+      → ((r : ℕ) → Passes (after r) → r ≢ d → Passes (live r))
+      → Holds π G L κ (κ.class d) t' d (ρ d)
+      → Stands π G L κ after ρ area m' t' first
+  renewed {live} {after} {ρ} {area} {m} {m'} {t} {t'} {first} d st fit bytes keeps more own =
+      subst (λ (x : Words). Stands π G L κ after x area m' t' first) (update_self ρ d)
+        (settled d (ρ d) st fit bytes keeps more λ a. own)
+
+  -- after lines that leave Mid's registers as they are. d is a register that is not live after.
+  pub stood :
+      {live after : Live} {ρ : Words} {area : ℕ} {m m' : Mem} {t t' : Regs τ} {first : ℕ → ℕ}
+      (d : ℕ)
+      → Stands π G L κ live ρ area m t first
+      → Fit t'
+      → AreBytes m'.at
+      → Keeps κ after d t t'
+      → ¬ (Passes (after d))
+      → ((r : ℕ) → Passes (after r) → Passes (live r))
+      → Stands π G L κ after ρ area m' t' first
+  stood {live} {after} {ρ} {area} {m} {m'} {t} {t'} {first} d st fit bytes keeps dead more =
+      subst (λ (x : Words). Stands π G L κ after x area m' t' first) (update_self ρ d)
+        (settled d (ρ d) st fit bytes keeps (λ r a h. more r a) λ a. absurd (dead a))

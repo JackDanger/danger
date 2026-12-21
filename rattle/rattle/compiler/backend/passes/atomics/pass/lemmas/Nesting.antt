@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of a rewrite of nested bodies.
+
+from Prim.Native.Nat use ◌+◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body as Packed, arms_with, body_of
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.one_thread.specs.Pass use statement_is_alone
+from Rattle.plain_atomics.specs.Lemmas.Covering use covers_left, covers_right
+from Rattle.plain_atomics.specs.Lemmas.Pieces use append-append, types
+from Rattle.plain_atomics.specs.Nesting use
+    AreFit, Closes, Entered, Fills, Frames, InnerIsFit, IsFit, IsNextArm, IsReady, Leads, Place,
+    Steps, arms_left, arms_steps, before_arms, body_steps, inner_steps, place_of, statement_steps
+from Rattle.plain_atomics.specs.Rewriting use Between, Extends, IsPlain
+from Rattle.plain_atomics.specs.Surveyed use Covers, StatementHasUpdate
+from Rattle.plain_atomics.types use
+    bodies-Inner as Inner, bodies-Rewrite as Rewrite, bodies-Switch as Switch,
+    rewrite-Variables as Variables
+from RattleDenotation.Coroutine use append
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Statement, skip, ◌⨾◌
+from RattleMirOptimizer.Proofs.Bodies use append-skip
+from RattleOneThread.Plain use
+    PlainArms, PlainStatement, in_arm, in_otherwise, keeping, no_statements
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub at : Frames → (written left : Body) → Place
+at frames written left = record { frames = frames; written = written; left = left }
+
+pub one_more_arm : (written : List Arm) (last : Arm) (later : Arms)
+    → before_arms (written ++ [ last ]) later
+      ≡ before_arms written (Mir.arm last.keys (body_of last.body) later)
+one_more_arm [] _ _ = refl
+one_more_arm (first ∷ rest) last later =
+    ap (Mir.arm first.keys (body_of first.body)) (one_more_arm rest last later)
+
+pub all_arms : (written : List Arm) (last : Packed)
+    → before_arms written (Mir.otherwise (body_of last)) ≡ arms_with body_of written last
+all_arms [] _ = refl
+all_arms (first ∷ rest) last = ap (Mir.arm first.keys (body_of first.body)) (all_arms rest last)
+
+pub next_arm_steps : (it : Switch) (body : Packed) (inner : Inner)
+    → IsNextArm it body inner
+    → arms_steps (arms_left it) ≡ body_steps (body_of body) + inner_steps inner
+next_arm_steps _ _ (Inner.Arm _ _) is = ap (λ it. arms_steps (arms_left it)) is
+next_arm_steps _ _ (Inner.Otherwise _ _) is = omega only (ap (λ it. arms_steps (arms_left it)) is)
+next_arm_steps _ _ _ never = absurd never
+
+mod _ (new : Variables) where
+  pub after_entering : {old now : Rewrite} {body : Packed} {inner : Inner} {first : Place}
+      → Entered old body inner now
+      → Steps new first (at (((inner, old.out), old.walk.rest) ∷ old.walk.open) skip (body_of body))
+      → Steps new first (place_of now)
+  after_entering {first} it =
+      subst (Steps new first) (sym λ i. at (it.frames i) (it.written i) (body_of (it.left i)))
+
+  abbrev pub StatementIsFit : Statement → Type 0
+  StatementIsFit it =
+      (statement_is_alone it ≡ true) × Covers new.types.now λ ty. StatementHasUpdate ty it
+
+  first_is_fit : (first : Statement) (rest : Body) → IsFit new (first ⨾ rest) → StatementIsFit first
+  first_is_fit _ _ (alone, covered) = (grind_qf only alone, covers_left covered)
+
+  rest_is_fit : (first : Statement) (rest : Body) → IsFit new (first ⨾ rest) → IsFit new rest
+  rest_is_fit _ _ (alone, covered) = (grind_qf only alone, covers_right covered)
+
+  pub next_arm_is_fit : (it : Switch) (body : Packed) (inner : Inner)
+      → IsNextArm it body inner
+      → AreFit new (arms_left it)
+      → IsFit new (body_of body) × InnerIsFit new inner
+  next_arm_is_fit _ _ (Inner.Arm _ _) is fit =
+      let (alone, covered) = subst (λ it. AreFit new (arms_left it)) is fit in
+      ((grind_qf only alone, covers_left covered), (grind_qf only alone, covers_right covered))
+  next_arm_is_fit _ _ (Inner.Otherwise _ _) is fit =
+      (subst (λ it. AreFit new (arms_left it)) is fit, tt)
+  next_arm_is_fit _ _ _ never _ = absurd never
+
+  abbrev pub FillsArms : List Mir.Ty → (Goal : Statement → Type 0) → Switch → Type 0
+  FillsArms base Goal it =
+      (others : Arms)
+      → PlainArms new.first (types new base) (arms_left it) others
+      → Goal (Mir.switch (operand_of it.test) (before_arms it.written others))
+
+  pub next_arm_fills :
+      (it : Switch) (body : Packed) (inner : Inner) (base : List Mir.Ty) (Goal : Statement → Type 0)
+      (written : Body)
+      → IsNextArm it body inner
+      → FillsArms base Goal it
+      → Between new base (body_of body) written
+      → Fills new base inner written Goal
+  next_arm_fills _ _ (Inner.Arm _ keys) base Goal written is fills plain = λ others later.
+      subst (FillsArms base Goal) is fills (Mir.arm keys written others) (in_arm plain later)
+  next_arm_fills _ _ (Inner.Otherwise _ _) base Goal written is fills plain =
+      subst (FillsArms base Goal) is fills (Mir.otherwise written) (in_otherwise plain)
+  next_arm_fills _ _ _ _ _ _ never _ _ = absurd never
+
+  pub ends :
+      (whole written : Body) → Leads new whole (at [] written skip) → IsPlain new whole written
+  ends whole written it = record {
+    under = λ base count.
+        subst (Between new base whole) (append-skip written)
+          (it.given base skip count no_statements);
+  }
+
+  pub extends : (frames : Frames) (written later left : Body) (first : Statement)
+      → IsReady new (at frames written (first ⨾ left))
+      → Extends new first written later
+      → Steps new (at frames written (first ⨾ left)) (at frames later left)
+  extends frames written _ left first ready it = record {
+    ready = (rest_is_fit first left ready.0, ready.1);
+    leads = λ whole old. record {
+      given = λ base rest count plain.
+          subst (Closes new base whole frames)
+            (sym (append-append written it.piece rest) ∙ ap (λ w. append w rest) (sym it.appends))
+            (old.given base _ count (it.under base left rest count plain));
+    };
+    fewer = omega;
+  }
+
+  mod _ (frames : Frames) (outer left : Packed) (inner : Inner) where
+    pub enters : (first : Statement) (body : Body)
+        → IsReady new (at frames (body_of outer) (first ⨾ body_of left))
+        → (StatementIsFit first → IsFit new body × InnerIsFit new inner)
+        → body_steps body + inner_steps inner ≤ statement_steps first
+        → ((base : List Mir.Ty) (Goal : Statement → Type 0) (written : Body)
+            → ((it : Statement) → PlainStatement new.first (types new base) first it → Goal it)
+            → Between new base body written
+            → Fills new base inner written Goal)
+        → Steps new
+            (at frames (body_of outer) (first ⨾ body_of left))
+            (at (((inner, outer), left) ∷ frames) skip body)
+    enters first _ ready fit steps fills = record {
+      ready =
+          let inside = fit (first_is_fit first (body_of left) ready.0) in
+          (inside.0, (inside.1, rest_is_fit first (body_of left) ready.0, ready.1));
+      leads = λ whole old. record {
+        given = λ base written count plain.
+            fills base _ written
+              (λ it here rest later. old.given base (it ⨾ rest) count (keeping here later)) plain;
+      };
+      fewer = omega only steps;
+    }
+
+    filled : (whole written : Body) (base : List Mir.Ty)
+        → native.List.length base ≡ new.first
+        → Leads new whole (at (((inner, outer), left) ∷ frames) written skip)
+        → Closes new base whole (((inner, outer), left) ∷ frames) written
+    filled whole written base count old =
+        subst (Closes new base whole (((inner, outer), left) ∷ frames)) (append-skip written)
+          (old.given base skip count no_statements)
+
+    pub closes : (written later : Body) (it : Statement)
+        → IsReady new (at (((inner, outer), left) ∷ frames) written skip)
+        → later ≡ append (body_of outer) (it ⨾ skip)
+        → ((base : List Mir.Ty) (Goal : Statement → Type 0)
+            → Fills new base inner written Goal
+            → Goal it)
+        → Steps new
+            (at (((inner, outer), left) ∷ frames) written skip)
+            (at frames later (body_of left))
+    closes written _ it ready appends fills = record {
+      ready = (ready.1.1, ready.1.2);
+      leads = λ whole old. record {
+        given = λ base rest count plain.
+            subst (Closes new base whole frames)
+              (sym (append-append (body_of outer) (it ⨾ skip) rest)
+                ∙ ap (λ w. append w rest) (sym appends))
+              (fills base _ (filled whole written base count old) rest plain);
+      };
+      fewer = omega;
+    }
+
+    pub moves_on : (written body : Body) (next : Inner)
+        → IsReady new (at (((inner, outer), left) ∷ frames) written skip)
+        → IsFit new body × InnerIsFit new next
+        → body_steps body + inner_steps next ≤ inner_steps inner
+        → ((base : List Mir.Ty) (Goal : Statement → Type 0) (later : Body)
+            → Fills new base inner written Goal
+            → Between new base body later
+            → Fills new base next later Goal)
+        → Steps new
+            (at (((inner, outer), left) ∷ frames) written skip)
+            (at (((next, outer), left) ∷ frames) skip body)
+    moves_on written _ _ ready fit steps fills = record {
+      ready = (fit.0, (fit.1, ready.1.1, ready.1.2));
+      leads = λ whole old. record {
+        given = λ base later count plain.
+            fills base _ later (filled whole written base count old) plain;
+      };
+      fewer = omega only steps;
+    }

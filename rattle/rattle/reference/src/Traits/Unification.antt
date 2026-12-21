@@ -1,0 +1,83 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unknown types, and how they are solved.
+
+from Rattle.limits.specs.TheConstants use MAX_IDS
+use RattleLanguage.Syntax as Mir
+from RattleReference.Prelude use
+    Action, Bool, List, Option, [], false, for_each, get, is_some, length, modify, no_fuel, none,
+    not, only_if, pure, require, some, suc, true, when, zero, zip, ℕ, if◌then◌else◌, ◌&&◌, ◌+◌,
+    ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Traits.Environments use Fact
+from RattleReference.Tries use Trie, at, change, empty
+from RattleReference.Types use
+    Bound, Head, Range, Ty, any_float, any_integer, any_type, fold, has_head, head, leaf, mentions,
+    of_scalar, of_unknown, parts, same, shape
+
+pub record Inference : Type 0 where
+  pub unknowns : ℕ
+  pub solved : Trie Ty
+  pub pending : List Bound
+  pub selected : List Fact  -- so that a chain of iterators doesn't take exponential time
+
+abbrev pub no_inference : Inference
+no_inference = record { unknowns = 0; solved = empty; pending = []; selected = [] }
+
+abbrev pub Infer : Type 0 → Type 0
+Infer = Action Inference
+
+abbrev pub fresh : Range → Infer Ty
+fresh range = do
+  state ← get
+  modify λ it. record it { unknowns = it.unknowns + 1 }
+  pure (leaf (of_unknown state.unknowns range))
+
+abbrev pub has_unknown : Ty → Bool
+has_unknown = mentions (elim [ of_unknown _ _ ↦ true | _ ↦ false ])
+
+abbrev fill_in : Trie Ty → (rounds : ℕ) → Ty → Ty
+fill_in _ zero = λ τ. τ
+fill_in solved (suc rounds) = fold λ top below. elim top [
+  | of_unknown number range ↦ elim (at solved number) [
+    | τ ∷ _ ↦ fill_in solved rounds τ
+    | [] ↦ leaf (of_unknown number range)
+  ]
+  | other ↦ shape other below
+]
+
+abbrev pub resolve : Ty → Infer Ty
+resolve τ = do state ← get; pure (fill_in state.solved state.unknowns τ)
+
+abbrev pub is_in_range : Range → Head → Bool
+is_in_range any_type _ = true
+is_in_range any_integer (of_unknown _ any_integer) = true
+is_in_range any_integer (of_scalar (Mir.int _)) = true
+is_in_range any_integer (of_scalar Mir.usize) = true
+is_in_range any_integer (of_scalar Mir.isize) = true
+is_in_range any_float (of_unknown _ any_float) = true
+is_in_range any_float (of_scalar (Mir.float _)) = true
+is_in_range any_float (of_scalar (Mir.maybe_nan _)) = true
+is_in_range _ _ = false
+
+-- The unknown's number, if it may stand for that type.
+abbrev solvable : (unknown τ : Ty) → Option ℕ
+solvable (leaf (of_unknown number range)) τ =
+    let is_it = λ (top : Head). has_head top (leaf (of_unknown number range)) in
+    only_if (is_in_range range (head τ) && not (mentions is_it τ)) number
+solvable _ _ = none
+
+abbrev unify_within : (fuel : ℕ) → Ty → Ty → Infer Unit
+unify_within zero _ _ = no_fuel
+unify_within (suc fuel) left right = do
+  σ ← resolve left
+  τ ← resolve right
+  when (not (same σ τ)) (elim (solvable σ τ) [
+    | some number ↦ modify λ it. record it { solved = change (τ ∷◌) it.solved number }
+    | none ↦ if is_some (solvable τ σ) then unify_within fuel τ σ else do
+      require (has_head (head σ) τ && length (parts σ) == length (parts τ)) "mismatched types"
+      for_each (zip (parts σ) (parts τ)) λ (a, b). unify_within fuel a b
+  ])
+
+abbrev pub unify : Ty → Ty → Infer Unit
+unify = unify_within MAX_IDS

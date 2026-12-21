@@ -1,0 +1,152 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of each register in a list of reads holds of what the line or the end reads.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use End, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Shape use Below, addr_regs, end_regs, line_reads, operand_regs
+from Rattle.mid.types use Addr, Base, Index, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from Rattle.mid_func.specs.Filled use Fills
+from Rattle.mid_func.types use regs-Regs as Regs
+from Rattle.simplify_theory.specs.Uses use All, OfReg, end_inputs, line_inputs, of_addr, of_test
+from native.List use get_or, length, take
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use subst
+
+pub of_map : (P Q : ℕ → Type 0) → ((r : ℕ) → P r → Q r) → (a : Operand) → OfReg P a → OfReg Q a
+of_map P Q k (Operand.Reg r) h = k r.id h
+of_map P Q k (Operand.Imm n) h = tt
+
+pub all-below : (n : ℕ) (xs : List ℕ) → Below n xs → All (λ r. r < n) xs
+all-below n [] h = tt
+all-below n (x ∷ xs) h = (h.0, all-below n xs h.1)
+
+pub below_more : (n n' : ℕ) (xs : List ℕ) → n ≤ n' → Below n xs → Below n' xs
+below_more n n' [] l h = tt
+below_more n n' (x ∷ xs) l h = (omega h.0, below_more n n' xs l h.1)
+
+abbrev pub listed_at : Regs → ℕ → ℕ
+listed_at out k = (get_or out.regs k (record { id = 0 })).id
+
+below_at : (n : ℕ) (rs : List Reg) (len k : ℕ)
+    → Below n (map (λ (r : Reg). r.id) (take len rs))
+    → k < len
+    → len ≤ length rs
+    → (get_or rs k (record { id = 0 })).id < n
+below_at n rs zero k h l fits = absurd omega
+below_at n [] (suc len) k h l fits = absurd omega
+below_at n (x ∷ rs) (suc len) zero h l fits = h.0
+below_at n (x ∷ rs) (suc len) (suc k) h l fits = below_at n rs len k h.1 omega omega
+
+pub Listed-Below : (n : ℕ) (out : Regs) (xs : List ℕ) (k : ℕ)
+    → Fills out xs
+    → Below n xs
+    → k < out.len
+    → listed_at out k < n
+Listed-Below n out xs k fills h l =
+    below_at n out.regs out.len k (rw fills.1 h) l (omega (fills.0.0, fills.0.1))
+
+mod _ (P : ℕ → Type 0) where
+  All-taken : (rs : List Reg) (len : ℕ)
+      → ((k : ℕ) → k < len → P (get_or rs k (record { id = 0 })).id)
+      → All P (map (λ (r : Reg). r.id) (take len rs))
+  All-taken rs zero h = tt
+  All-taken [] (suc len) h = tt
+  All-taken (x ∷ rs) (suc len) h = (h 0 omega, All-taken rs len λ k l. h (suc k) omega)
+
+  pub all_listed : (out : Regs) (xs : List ℕ)
+      → Fills out xs
+      → ((k : ℕ) → k < out.len → P (listed_at out k))
+      → All P xs
+  all_listed out xs fills h = subst (All P) fills.1 (All-taken out.regs out.len h)
+
+  pub All-append : (xs ys : List ℕ) → All P (xs ++ ys) → All P xs × All P ys
+  All-append [] ys h = (tt, h)
+  All-append (x ∷ xs) ys h = let r = All-append xs ys h.1 in ((h.0, r.0), r.1)
+
+  pub Operand-read : (a : Operand) → All P (operand_regs a) → OfReg P a
+  Operand-read (Operand.Reg r) h = h.0
+  Operand-read (Operand.Imm v) h = tt
+
+  addr_parts : (b : Base) (x : Index) (disp : _) (rest : List Operand)
+      → All P (addr_regs (record { base = b; index = x; disp = disp }))
+      → All (OfReg P) rest
+      → All (OfReg P) (of_addr (record { base = b; index = x; disp = disp }) rest)
+  addr_parts (Base.Reg r) Index.None disp rest h k = (h.0, (tt, k))
+  addr_parts (Base.Reg r) (Index.Scaled y s) disp rest h k = (h.0, (h.1.0, k))
+  addr_parts Base.Area Index.None disp rest h k = (tt, (tt, k))
+  addr_parts Base.Area (Index.Scaled y s) disp rest h k = (tt, (h.0, k))
+
+  addr_read : (a : Addr) (rest : List Operand)
+      → All P (addr_regs a)
+      → All (OfReg P) rest
+      → All (OfReg P) (of_addr a rest)
+  addr_read a rest h k = addr_parts a.base a.index a.disp rest h k
+
+  test_read : (t : Test) (rest : List Operand)
+      → All P (end_regs (branch t 0 0))
+      → All (OfReg P) rest
+      → All (OfReg P) (of_test t rest)
+  test_read (Test.Int c w a b) rest h k =
+      let (x, y) = All-append (operand_regs a) (operand_regs b) h in
+      (Operand-read a x, (Operand-read b y, k))
+  test_read (Test.Float c f a b) rest h k = (h.0, (h.1.0, k))
+
+  args_read : (g : ℕ) (results : List ℕ) (args : List Operand)
+      → All P (line_reads (call g args results))
+      → All (OfReg P) args
+  args_read g results [] h = tt
+  args_read g results (a ∷ rest) h =
+      let (x, y) = All-append (operand_regs a) (line_reads (call g rest results)) h in
+      (Operand-read a x, args_read g results rest y)
+
+  pub Line-read : (x : Line) → All P (line_reads x) → All (OfReg P) (line_inputs x)
+  Line-read (plain Inst.Nop) h = tt
+  Line-read (plain (Inst.Move d a)) h = (Operand-read a h, tt)
+  Line-read (plain (Inst.Bin o s d a b)) h =
+      let (x, y) = All-append (operand_regs a) (operand_regs b) h in
+      (Operand-read a x, (Operand-read b y, tt))
+  Line-read (plain (Inst.Div o s d a b)) h =
+      let (x, y) = All-append (operand_regs a) (operand_regs b) h in
+      (Operand-read a x, (Operand-read b y, tt))
+  Line-read (plain (Inst.Un o s d a)) h = (h.0, tt)
+  Line-read (plain (Inst.Zext w d a)) h = (h.0, tt)
+  Line-read (plain (Inst.Sext w s d a)) h = (h.0, tt)
+  Line-read (plain (Inst.AssumeFits w d a)) h = (h.0, tt)
+  Line-read (plain (Inst.AssumeIs d a w)) h = (h.0, tt)
+  Line-read (plain (Inst.Set t d)) h = test_read t [] h tt
+  Line-read (plain (Inst.Select t d a b)) h =
+      let (x, y) = All-append (end_regs (branch t 0 0)) (operand_regs a ++ operand_regs b) h in
+      let (p, q) = All-append (operand_regs a) (operand_regs b) y in
+      test_read t [ a, b ] x (Operand-read a p, (Operand-read b q, tt))
+  Line-read (plain (Inst.Lea d a)) h = addr_read a [] h tt
+  Line-read (plain (Inst.Load w d a)) h = addr_read a [] h tt
+  Line-read (plain (Inst.Store w a v)) h =
+      let (x, y) = All-append (addr_regs a) (operand_regs v) h in
+      addr_read a [ v ] x (Operand-read v y, tt)
+  Line-read (plain (Inst.Copy d a m apart)) h =
+      let (x, y) = All-append (addr_regs d) (addr_regs a) h in
+      addr_read d (of_addr a []) x (addr_read a [] y tt)
+  Line-read (plain (Inst.Bulk d a x most)) h = (h.0, (h.1.0, (h.1.1.0, tt)))
+  Line-read (plain (Inst.FloatBin o f d a b)) h = (h.0, (h.1.0, tt))
+  Line-read (plain (Inst.Lanes o s d a b)) h =
+      let (x, y) = All-append (operand_regs a) (operand_regs b) h in
+      (Operand-read a x, (Operand-read b y, tt))
+  Line-read (plain (Inst.Address d at)) h = tt
+  Line-read (plain (Inst.FloatNeg f d a)) h = (h.0, tt)
+  Line-read (plain (Inst.IntToFloat f s d a)) h = (h.0, tt)
+  Line-read (plain (Inst.FloatToInt f s d a)) h = (h.0, tt)
+  Line-read (plain (Inst.Three f d a s c₃)) h = (h.0, (h.1.0, (h.1.1.0, tt)))
+  Line-read (plain (Inst.Block f hi d a s c₃)) h =
+      (h.0, (h.1.0, (h.1.1.0, (h.1.1.1.0, (h.1.1.1.1.0, (h.1.1.1.1.1.0, tt))))))
+  Line-read (plain (Inst.FloatToFloat f d a)) h = (h.0, tt)
+  Line-read (plain (Inst.Havoc d)) h = tt
+  Line-read (plain (Inst.Call g args results)) h = tt
+  Line-read (call g args results) h = args_read g results args h
+
+  pub End-read : (e : End) → All P (end_regs e) → All (OfReg P) (end_inputs e)
+  End-read (jump l) h = tt
+  End-read (branch t a b) h = test_read t [] h tt
+  End-read (switch r cases o) h = (h.0, tt)
+  End-read (return vs) h = args_read 0 [] vs h
+  End-read stuck h = tt

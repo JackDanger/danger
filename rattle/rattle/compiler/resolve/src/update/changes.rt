@@ -1,0 +1,438 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which bodies an edit to the headers can affect.
+//!
+//! A body records only the names that it looks up. It reaches every other item through those, or
+//! through a lang item. So an item counts as changed when anything that it mentions has, and a type
+//! or a trait when one of its impls has.
+
+ghost { from Rattle.types.specs.Table use Has };
+
+use crate::Definitions;
+use crate::definitions::crowded::{impl_around, members_key};
+use crate::definitions::index::{Ids, or_empty, push};
+use crate::names::{Binding, Names, Namespace};
+use crate::terms::trait_of;
+use crate::update::dependents::Dependents;
+use crate::update::moved::Moved;
+use base::{ItemId, KeyFilter};
+use std::collections::{HashMap, HashSet};
+use types::{Head, Item, ItemKind, Owner};
+use walk::Distinct;
+
+#[derive(Drop)]
+pub struct Changes {
+    is_everything: bool,
+    /// Only plain functions have come, gone or changed their headers.
+    pub(crate) is_of_functions: bool,
+    /// The edit has added items to a file, and left the others as they were.
+    pub(crate) only_adds: bool,
+    keys: HashSet<ItemId>,
+    moved: Moved,
+    /// An interface that has none of these modules and items stays the same. `None` says nothing.
+    showing: Option<HashSet<ItemId>>,
+    pub(crate) impls: Vec<Item>,
+    pub(crate) old_impls: Vec<Item>,
+    /// Impls that are of a trait in each version that has them.
+    of_traits: HashSet<ItemId>,
+}
+
+impl Changes {
+    pub fn between(old: &Definitions, new: &Definitions) -> Changes {
+        let mut changes = Changes::to(new);
+        changes.showing = None;
+        changes.is_everything = !old.names().has_same_fallbacks(new.names())
+            || !old.settings.is_same(&new.settings)
+            || old.is_unconfined() != new.is_unconfined()
+            || old.forms.all() != new.forms.all()
+            || old.contested_traits != new.contested_traits
+            || may_move_glob_traits(old, new)
+            || may_move_glob_traits(new, old)
+            || old.outer_variables != new.outer_variables
+            || old.places.is_empty() != new.places.is_empty();
+        let shared = old.count_shared_with(new);
+        changes.add_names(old, new, shared);
+        changes.add_names(new, old, shared);
+
+        let mut pending = old.changed_macros(new);
+        if !new.places.is_empty() {
+            changes.push_moved(old, new, &mut pending);
+        }
+        changes.push_different(old, new, shared, &mut pending);
+        changes.push_different(new, old, shared, &mut pending);
+        changes.spread(new, pending);
+        changes
+    }
+
+    /// `reads` is what a body looked up. An item with no written body reads just itself.
+    pub fn touches(&self, reads: &[ItemId]) -> bool {
+        self.is_everything
+            || reads.iter().any(|key| self.keys.contains(key))
+            || self.moved.touches(reads)
+    }
+
+    /// Whether it may touch any reads that were given to [`Definitions::note_reads`].
+    pub fn may_touch_noted(&self, definitions: &Definitions) -> bool {
+        let noted = definitions.index().asked();
+        self.is_everything || has_noted(&self.keys, noted) || self.moved.may_touch(noted)
+    }
+
+    /// The same, for sorted reads.
+    pub fn touches_sorted(&self, reads: &[ItemId]) -> bool {
+        if self.is_everything || !self.moved.is_empty() || self.keys.len() > reads.len() / 8 {
+            return self.touches(reads);
+        }
+        self.keys.iter().any(|key| reads.binary_search(key).is_ok())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.is_everything && self.keys.is_empty()
+    }
+
+    pub fn is_of_functions(&self) -> bool {
+        self.is_of_functions
+    }
+
+    pub fn only_adds(&self) -> bool {
+        self.only_adds
+    }
+
+    /// If so, the keys are all the ids that have come, gone or changed.
+    pub fn is_listed(&self) -> bool {
+        !self.is_everything
+    }
+
+    /// The impls that an update in place defined, for the trait solver's index.
+    pub fn impls(&self) -> &[Item] {
+        &self.impls
+    }
+
+    /// Those that it took out.
+    pub fn old_impls(&self) -> &[Item] {
+        &self.old_impls
+    }
+
+    pub fn none() -> Changes {
+        Changes {
+            is_everything: false,
+            is_of_functions: false,
+            only_adds: false,
+            keys: HashSet::new(),
+            moved: Moved::new(&KeyFilter::none()),
+            showing: Some(HashSet::new()),
+            impls: Vec::new(),
+            old_impls: Vec::new(),
+            of_traits: HashSet::new(),
+        }
+    }
+
+    pub(crate) fn to(definitions: &Definitions) -> Changes {
+        let mut changes = Changes::none();
+        changes.moved = Moved::new(definitions.index().asked());
+        changes
+    }
+
+    pub fn add(&mut self, key: ItemId) {
+        self.keys.insert(key);
+    }
+
+    /// Adds the child of this name of each key.
+    pub fn add_children(&mut self, name: &str) {
+        add_children(&mut self.keys, name);
+        self.moved.add_children(name);
+    }
+
+    /// Whether any of the crate's own items may have to be checked again.
+    pub fn reaches_own(&self, definitions: &Definitions) -> bool {
+        self.is_everything
+            || has_own(&self.keys, definitions)
+            || self.moved.reaches_own(definitions)
+    }
+
+    pub(crate) fn reaches_headers(&self, definitions: &Definitions) -> bool {
+        self.reaches_own(definitions)
+            || has_header_read(&self.keys, definitions)
+            || self.moved.reaches_headers(definitions)
+    }
+
+    pub fn keys(&self) -> &HashSet<ItemId> {
+        &self.keys
+    }
+
+    pub(crate) fn showing(&self) -> Option<&HashSet<ItemId>> {
+        self.showing.as_ref()
+    }
+
+    pub(crate) fn add_item(&mut self, item: &Item) {
+        self.add(item.id());
+        if matches!(impl_around(item), Some(owner) if !self.of_traits.contains(&owner)) {
+            self.add(members_key(item.name()));
+        }
+    }
+
+    /// A search by name doesn't find the members of a trait's impl. Call this before adding them.
+    pub(crate) fn note_if_of_trait(&mut self, version: Option<&Item>, other: Option<&Item>) {
+        if let Some(item) = version
+            && is_of_trait(item)
+            && other.is_none_or(is_of_trait)
+        {
+            self.of_traits.insert(item.id());
+        }
+    }
+
+    /// Says that an interface with this module or item in it may change.
+    pub(crate) fn show_with(&mut self, id: ItemId) {
+        if let Some(showing) = &mut self.showing {
+            showing.insert(id);
+        }
+    }
+
+    /// Adds the items that are now on the other side of a macro's definition.
+    fn push_moved(&mut self, old: &Definitions, new: &Definitions, pending: &mut Vec<ItemId>) {
+        let (before, after) = (old.names().macro_order(), new.names().macro_order());
+        self.is_everything |= before.macros != after.macros;
+        for (id, place) in new.places.iter() {
+            if let Some(earlier) = old.places.get(id)
+                && old.names().rank(&before, *earlier) != new.names().rank(&after, *place)
+            {
+                pending.push(*id);
+            }
+        }
+    }
+
+    /// Adds the names of `these` that mean something else in `those`. Both have the first libraries.
+    fn add_names(&mut self, these: &Definitions, those: &Definitions, shared: usize) {
+        let names = these.names();
+        let importers = glob_importers(names);
+        for binding in names.all_from(shared) {
+            let name = binding.name.as_str();
+            if matches!(those.names().get(binding.parent, name, binding.namespace), Some(other) if *other == *binding)
+                || name == "_"
+            {
+                continue;
+            }
+
+            self.is_everything |= names.is_prelude(binding.parent)
+                || (binding.namespace == Namespace::Macros
+                    && names.is_extern_crate(binding.parent));
+            self.add(binding.key());
+            for &importer in or_empty(importers.get(&binding.parent)) {
+                self.add(importer.child(name));
+            }
+        }
+
+        // A trait that comes into scope or leaves it affects the whole module.
+        for &(module, trait_id) in these.named_traits() {
+            if !those.named_traits().contains(&(module, trait_id)) {
+                self.is_everything |= names.is_prelude(module);
+                self.add(traits_key(module));
+            }
+        }
+    }
+
+    /// For a name that no glob or prelude passes on.
+    pub(crate) fn add_name(&mut self, module: ItemId, name: &str, moves_trait: bool) {
+        self.add(module.child(name));
+        if moves_trait {
+            self.add(traits_key(module));
+        }
+    }
+
+    fn push_different(
+        &mut self,
+        these: &Definitions,
+        those: &Definitions,
+        shared: usize,
+        pending: &mut Vec<ItemId>,
+    ) {
+        for item in these.items().all_from(shared) {
+            if !matches!(those.items().find(item.id()), Some(other) if is_same(item, other)) {
+                if let Some(owner) = impl_around(item) {
+                    self.note_if_of_trait(these.items().find(owner), those.items().find(owner));
+                }
+                self.push_item(item, pending);
+            }
+        }
+    }
+
+    /// For an item that has come, gone or changed. `pending` gets what to [`Self::spread`] from.
+    pub(crate) fn push_item(&mut self, item: &Item, pending: &mut Vec<ItemId>) {
+        self.add_item(item);
+        pending.push(item.id());
+        pending.extend(impl_with_family(item));
+        self.is_everything |= item.lang().is_some() || item.is_linked();
+        if self.moved.note(item) {
+            return;
+        }
+        push_trait_arguments(item, pending);
+        match (item.kind(), subject_of_impl(item)) {
+            (_, Some(subject)) => pending.push(subject),
+            (ItemKind::Impl(_), None) => self.is_everything = true,
+            (ItemKind::Function(signature), None)
+                if signature.owner().enclosing_trait().is_some() => {
+                self.add(ItemId::root(item.name()))
+            }
+            _ if matches!(item.constant(), Some((Owner::Trait(..), _))) => {
+                self.add(ItemId::root(item.name()))
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn spread(&mut self, definitions: &Definitions, pending: Vec<ItemId>) {
+        if pending.is_empty() && self.moved.is_empty() {
+            return;
+        }
+        self.spread_to(definitions, pending, Dependents::new(definitions));
+    }
+
+    pub(super) fn spread_to(
+        &mut self,
+        definitions: &Definitions,
+        pending: Vec<ItemId>,
+        mut dependents: Dependents,
+    ) {
+        match dependents.reach(definitions, pending, Some(&mut self.moved)) {
+            Some(reached) => self.keys.extend(reached),
+            None => self.is_everything = true,
+        }
+        if !self.is_everything {
+            self.is_everything = !self.moved.spread(definitions, &mut dependents);
+        }
+    }
+}
+
+pub(super) fn add_children(keys: &mut HashSet<ItemId>, name: &str) {
+    let children: Vec<ItemId> = keys.iter().map(|id| id.child(name)).collect();
+    keys.extend(children);
+}
+
+pub(super) fn has_header_read(keys: &HashSet<ItemId>, definitions: &Definitions) -> bool {
+    keys.iter().any(|id| definitions.header_reads.may_have(*id))
+}
+
+pub(super) fn has_noted(keys: &HashSet<ItemId>, noted: &KeyFilter) -> bool {
+    keys.iter().any(|id| noted.may_have(*id))
+}
+
+pub(super) fn has_own(keys: &HashSet<ItemId>, definitions: &Definitions) -> bool {
+    keys.iter().any(|id| definitions.is_local(*id))
+}
+
+/// For each module or enum, the modules that globs could bring its names into.
+fn glob_importers(names: &Names) -> HashMap<ItemId, Ids> {
+    let mut importers = HashMap::new();
+    for &(module, _, _) in names.globs() {
+        let mut globs = Distinct::new(Vec::new());
+        names.push_globs_into(module, &mut globs);
+        for &(_, from) in globs.as_slice() {
+            push(&mut importers, from, module);
+        }
+    }
+    importers
+}
+
+/// This name stands for the traits that are in scope in a module.
+pub(crate) const TRAITS: &str = "use";
+
+fn traits_key(module: ItemId) -> ItemId {
+    module.child(TRAITS)
+}
+
+fn is_of_trait(item: &Item) -> bool {
+    matches!(item.kind(), ItemKind::Impl(it) if it.implements().is_some())
+}
+
+/// An impl is found through its type if that is named, and otherwise through its trait.
+pub(crate) fn subject_of_impl(item: &Item) -> Option<ItemId> {
+    let ItemKind::Impl(it) = item.kind() else {
+        return None;
+    };
+    match item.own_table().head_at(it.self_ty()) {
+        Head::Named(id) => Some(id),
+        _ => trait_of(item.own_table().head_at(it.implements()?)),
+    }
+}
+
+/// The impl that gives a generic associated type by this hidden one. Headers mention only that.
+pub(crate) fn impl_with_family(hidden: &Item) -> Option<ItemId> {
+    let ItemKind::Impl(it) = hidden.kind() else {
+        return None;
+    };
+    let table = hidden.own_table();
+    let arguments = table.children_at(it.implements()?);
+    for index in 0..arguments.len() {
+        if let Head::Impl(outer) = table.head_at(arguments[index])
+            && outer.child(hidden.name()) == hidden.id()
+        {
+            return Some(outer);
+        }
+    }
+    None
+}
+
+/// It is also found through its trait's named arguments, as `2.0 * vector` finds `Mul<Vector>`.
+pub(crate) fn push_trait_arguments(item: &Item, ids: &mut Vec<ItemId>) {
+    let ItemKind::Impl(it) = item.kind() else {
+        return;
+    };
+    let Some(bound) = it.implements() else {
+        return;
+    };
+    for &argument in item.own_table().children_at(bound) {
+        push_named_behind(item.own_table(), argument, ids);
+    }
+}
+
+fn push_named_behind(table: &types::Table, ty: types::Ty, ids: &mut Vec<ItemId>)
+    requires { Has table.now ty }
+{
+    let mut behind = ty;
+    while let (Head::Reference(_), &[pointee]) = (table.head_at(behind), table.children_at(behind))
+    {
+        behind = pointee;
+    }
+    if let Head::Named(id) = table.head_at(behind) {
+        ids.push(id);
+    }
+}
+
+/// An inherent impl's members are looked up one at a time, so its list of them doesn't count.
+pub(crate) fn is_same(a: &Item, b: &Item) -> bool {
+    match (a.kind(), b.kind()) {
+        (ItemKind::Impl(x), ItemKind::Impl(y))
+            if x.implements().is_none() && y.implements().is_none() => {
+            a.path() == b.path()
+                && x.self_ty() == y.self_ty()
+                && x.unsized_trait() == y.unsized_trait()
+                && a.own_table() == b.own_table()
+                && a.generics() == b.generics()
+        }
+        _ => *a == *b,
+    }
+}
+
+/// Whether a binding that only one has could bring or hide a trait that is found on demand.
+fn may_move_glob_traits(these: &Definitions, those: &Definitions) -> bool {
+    if these.glob_traits.is_empty() {
+        return false;
+    }
+    for binding in these.names().all() {
+        if these.glob_traits.may_have_name(binding.name.as_str()) && !has_binding(those, binding) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_binding(definitions: &Definitions, binding: &Binding) -> bool {
+    let (names, name) = (definitions.names(), binding.name.as_str());
+    if !definitions.glob_traits.may_have_name(name) {
+        return false;
+    }
+    if name == "_" {
+        return names.added().contains(binding);
+    }
+    matches!(names.get(binding.parent, name, binding.namespace), Some(other) if *other == *binding)
+}

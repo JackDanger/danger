@@ -1,0 +1,553 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Propagation: using what earlier statements put in locals to simplify later ones.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Action, Context, concrete, type_layout
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Expressions use Locals, evaluate, needed_align
+from RattleLanguage.Layout use has_overlaid_fields
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, Function, Local, Mode, Operand, Place, Rvalue, Statement, Ty,
+    TypeDefinition, TypeId, VectorOp, abort, add, addr, address_of, assign, binary, block, bool,
+    constant, construct, copy, default_repr, deref, each_lane, element_of, exit, extract, field_of,
+    from_array, further, int, intrinsic, isize, label, lane_indices, load, local_types, loop, mul,
+    operand, return, shuffle, shuffle_by, skip, store, strict, switch, u32, u8, unaligned, unit,
+    unreachable, usize, variant_at, variant_of, vector, with_addr, with_storage, wrapping, ◌⨾◌
+from RattleLanguage.Types use Concrete, GenericArgs, array_of, instance_of, simd_of, variants_of
+from RattleLanguage.Value use bool, int, unit
+from RattleMirOptimizer.Operands use
+    DefinitionBy, EachBy, IsCond, IsSwitch, PlaceBy, RvalueBy, arm_for, have_layouts, is_among,
+    with_body
+from RattleMirOptimizer.Vectors use SameVector
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub IsOrFaults : (common body : Body) → Type 0
+IsOrFaults common body = (body ≡ common) ⊎ (body ≡ (unreachable ⨾ skip))
+
+-- What may be known of a local's value.
+pub data Fact : Type 0 where
+  equals : Operand → Fact
+  points_to : Place → Fact
+  has_variant : ℕ → Fact
+  has_count : ℕ → Fact  -- of fields
+  has_field : (variant index : ℕ) → Operand → Fact
+  -- The three steps of `addr(pointer) + count * size_of(ty)`.
+  is_address : (pointer : Operand) → Fact
+  is_scaled : (count : Operand) → Ty → (wraps : Bool) → Fact
+  is_further : (pointer count : Operand) → Ty → (wraps : Bool) → Fact
+  has_numbers : List ℕ → Fact  -- as its fields or lanes
+  has_lanes : List Operand → Fact  -- which are constants
+
+abbrev pub Facts : Type 0
+Facts = List (Local × Fact)
+
+pub record Knows (facts : Facts) (x : Local) (fact : Fact) : Type 0 where
+  pub position : ℕ
+  pub found : get_elem? facts position ≡ some (x, fact)
+
+pub record Implies (more fewer : Facts) : Type 0 where
+  pub has : (x : Local) (fact : Fact) → Knows fewer x fact → Knows more x fact
+
+mod _ (x : Local) where
+  abbrev pub operand_ignores : Operand → Bool
+  operand_ignores (copy y) = not (eqb y x)
+  operand_ignores _ = true
+
+  abbrev pub place_ignores : Place → Bool
+  place_ignores (deref a _) = operand_ignores a
+  place_ignores (field_of place _ _) = place_ignores place
+  place_ignores (element_of place a) = place_ignores place && operand_ignores a
+  place_ignores (further place a) = place_ignores place && operand_ignores a
+  place_ignores (unaligned place) = place_ignores place
+
+  abbrev pub ignores : Fact → Bool
+  ignores (equals a) = operand_ignores a
+  ignores (points_to place) = place_ignores place
+  ignores (has_variant _) = true
+  ignores (has_count _) = true
+  ignores (has_field _ _ a) = operand_ignores a
+  ignores (is_address pointer) = operand_ignores pointer
+  ignores (is_scaled count _ _) = operand_ignores count
+  ignores (is_further pointer count _ _) = operand_ignores pointer && operand_ignores count
+  ignores (has_numbers _) = true
+  ignores (has_lanes _) = true
+
+abbrev pub type_of_element : Concrete → Option Concrete
+type_of_element (array_of element _) = some element
+type_of_element (simd_of lane _) = some lane
+type_of_element _ = none
+
+mod _ (context : Context) where
+  abbrev pub type_of_field : (variant index : ℕ) → Concrete → Option Concrete
+  type_of_field variant index ty =
+      bind (variants_of context.declarations ty)
+        λ variants. bind (get_elem? variants variant) λ types. get_elem? types index
+
+  abbrev pub type_of_place : Place → Option Concrete
+  type_of_place (deref _ ty) = concrete context ty
+  type_of_place (field_of place variant index) =
+      bind (type_of_place place) (type_of_field variant index)
+  type_of_place (element_of place _) = bind (type_of_place place) type_of_element
+  type_of_place (further place _) = type_of_place place
+  type_of_place (unaligned place) = type_of_place place
+
+pub record IsPlaceOf (context : Context) (place : Place) (ty : Ty) : Type 0 where
+  pub is_aligned : needed_align place ≡ λ align. align
+  pub has_type :
+      (own : Concrete) → type_of_place context place ≡ some own → concrete context ty ≡ some own
+
+-- It has one variant, with a field, and asks nothing of its layout.
+pub record IsPlainStruct (it : TypeDefinition) : Type 0 where
+  pub first : Ty
+  pub others : List Ty
+  pub has_field : it.variants ≡ [ first ∷ others ]
+  pub is_plain : it.repr ≡ default_repr
+
+-- So a pointer to an `outer` is also one to its first field, an `inner`.
+pub record StartsWith (context : Context) (outer inner : Ty) : Type 0 where
+  pub id : TypeId
+  pub arguments : GenericArgs
+  pub definition : TypeDefinition
+  pub is_named : concrete context outer ≡ some (instance_of id arguments)
+  pub is_defined : context.declarations.types id ≡ some definition
+  pub is_struct : IsPlainStruct definition
+  pub has_layout : is_some (type_layout context outer) ≡ true
+  pub has_type : (own : Concrete)
+      → bind
+          (variants_of context.declarations (instance_of id arguments))
+          (λ variants. bind (get_elem? variants 0) λ fields. get_elem? fields 0)
+        ≡ some own
+      → concrete context inner ≡ some own
+
+pub record IsArray (context : Context) (array element : Ty) (count : ℕ) : Type 0 where
+  pub own : Concrete
+  pub of_element : concrete context element ≡ some own
+  pub of_array : concrete context array ≡ some (array_of own count)
+
+pub record IsVector (context : Context) (vector lane : Ty) (count : ℕ) : Type 0 where
+  pub own : Concrete
+  pub of_lane : concrete context lane ≡ some own
+  pub of_vector : concrete context vector ≡ some (simd_of own count)
+
+pub record HasSize (context : Context) (ty : Ty) (size : ℕ) : Type 0 where
+  pub layout : Layout
+  pub of_type : type_layout context ty ≡ some layout
+  pub of_layout : layout.size ≡ size
+
+-- Whatever the locals hold, the expression faults or gives the operand's value.
+pub record FoldsTo (context : Context) (e : Rvalue) (a : Operand) : Type 0 where
+  pub always : (locals : Locals) (action : Action)
+      → evaluate context locals e ≡ some action
+      → evaluate context locals (operand a) ≡ some action
+
+-- The place once its index `i` has these bits. Past the end there is no element, so any may stand
+-- for it.
+pub data Picks (context : Context) (i : Local) (bits : ℕ) : Place → Place → Type 0 where
+  at_element : (base : Place) (index count : ℕ)
+      → ((own : Concrete)
+          → type_of_place context base ≡ some own
+          → (element : Concrete) × (own ≡ array_of element count))
+      → (bits ≡ index) ⊎ (count ≤ bits)
+      → Picks context i bits (element_of base (copy i)) (field_of base 0 index)
+  past_field : {p q : Place} (variant index : ℕ)
+      → Picks context i bits p q
+      → Picks context i bits (field_of p variant index) (field_of q variant index)
+
+-- How a step of a pointer computes its bytes and its address.
+abbrev pub step_mode : (wraps : Bool) → Mode
+step_mode wraps = cond wraps wrapping strict
+
+mod _ (context : Context) (facts : Facts) where
+  -- What is known of an expression's value.
+  pub data Yields : Rvalue → Fact → Type 0 where
+    yields_equal : (a : Operand) → Yields (operand a) (equals a)
+    yields_pointer : (place : Place) → Yields (address_of place) (points_to place)
+    yields_variant : (ty : Ty) (variant : ℕ) (fields : List Operand)
+        → ((own : Concrete) → concrete context ty ≡ some own → has_overlaid_fields context.declarations own ≡ false)
+        → Yields (construct ty variant fields) (has_variant variant)
+    yields_count : (ty : Ty) (variant : ℕ) (fields : List Operand)
+        → ((own : Concrete) → concrete context ty ≡ some own → has_overlaid_fields context.declarations own ≡ false)
+        → Yields (construct ty variant fields) (has_count (length fields))
+    yields_field : (ty : Ty) (variant index : ℕ) (fields : List Operand) (a : Operand)
+        → ((own : Concrete) → concrete context ty ≡ some own → has_overlaid_fields context.declarations own ≡ false)
+        → get_elem? fields index ≡ some a
+        → Yields (construct ty variant fields) (has_field variant index a)
+    yields_address : (pointer : Operand) (others : List Operand)
+        → Yields (intrinsic addr (pointer ∷ others)) (is_address pointer)
+    yields_scaled : (count : Operand) (ty : Ty) (size : ℕ) (wraps : Bool)
+        → HasSize context ty size
+        → Yields
+            (binary (mul (step_mode wraps)) usize count (constant usize size))
+            (is_scaled count ty wraps)
+    yields_further : (start bytes : Local) (pointer count : Operand) (ty : Ty) (wraps : Bool)
+        → Knows facts start (is_address pointer)
+        → Knows facts bytes (is_scaled count ty wraps)
+        → Yields
+            (binary (add (step_mode wraps)) usize (copy start) (copy bytes))
+            (is_further pointer count ty wraps)
+    yields_bytes_further : (start : Local) (pointer bytes : Operand)
+        → Knows facts start (is_address pointer)
+        → Yields
+            (binary (add strict) usize (copy start) bytes)
+            (is_further pointer bytes (int u8) false)
+
+  -- A place behind the address of another starts from that other place.
+  pub data Composed : Place → Place → Type 0 where
+    from_address : (x : Local) (ty : Ty) (base : Place)
+        → Knows facts x (points_to base)
+        → IsPlaceOf context base ty
+        → Composed (deref (copy x) ty) base
+    from_pointer : (a : Operand) (ty : Ty) → Composed (deref a ty) (deref a ty)
+    first_field_of : {q : Place} (a : Operand) (ty outer : Ty)
+        → StartsWith context outer ty
+        → Composed (deref a outer) q
+        → Composed (deref a ty) (field_of q 0 0)
+    first_element_of : {q : Place} (a : Operand) (ty outer : Ty) (count : ℕ)
+        → IsArray context outer ty (suc count)
+        → is_some (type_layout context outer) ≡ true
+        → Composed (deref a outer) q
+        → Composed (deref a ty) (field_of q 0 0)
+    then_field : {p q : Place} (variant index : ℕ)
+        → Composed p q
+        → Composed (field_of p variant index) (field_of q variant index)
+    then_element :
+        {p q : Place} (a : Operand) → Composed p q → Composed (element_of p a) (element_of q a)
+    then_known_element : {p q : Place} (index : ℕ)
+        → Composed p q
+        → Composed (element_of p (constant usize index)) (field_of q 0 index)
+    -- Every index picks the same place, as in an array of one element.
+    then_picked : {p q r : Place} (i : Local)
+        → Composed p q
+        → ((bits : ℕ) → Picks context i bits q r)
+        → Composed p r
+    then_further : {p q : Place} (a : Operand) → Composed p q → Composed (further p a) (further q a)
+    then_unaligned : {p q : Place} → Composed p q → Composed (unaligned p) (unaligned q)
+
+  pub data Simplifies : Rvalue → Rvalue → Type 0 where
+    stays : (e : Rvalue) → Simplifies e e
+    folded : (e : Rvalue) (a : Operand) → FoldsTo context e a → Simplifies e (operand a)
+    known_field : (x : Local) (variant index : ℕ) (a : Operand)
+        → Knows facts x (has_field variant index a)
+        → Simplifies (extract (copy x) variant index) (operand a)
+    known_variant : (x : Local) (variant : ℕ)
+        → Knows facts x (has_variant variant)
+        → variant < 2 ^ 32
+        → Simplifies (variant_of (copy x)) (operand (constant (int u32) variant))
+    composed_load : {p q : Place} → Composed p q → Simplifies (load p) (load q)
+    composed_address : {p q : Place} → Composed p q → Simplifies (address_of p) (address_of q)
+    composed_variant : {p q : Place} → Composed p q → Simplifies (variant_at p) (variant_at q)
+    counted_address :
+        {q : Place} (address : Local) (pointer count : Operand) (ty : Ty) (wraps : Bool)
+        → Knows facts address (is_further pointer count ty wraps)
+        → Composed (further (deref pointer ty) count) q
+        → Simplifies (intrinsic with_addr [ pointer, copy address ]) (address_of q)
+    -- This is no rule of `Composed`, because `further` may wrap and the strict sum can't.
+    counted_element :
+        {q : Place} {array element step : Ty} {total step_size size : ℕ} (address : Local)
+        (pointer : Operand) (count first more : ℕ)
+        → Knows facts address (is_further pointer (constant usize count) step false)
+        → Composed (deref pointer element) (field_of q 0 first)
+        → IsPlaceOf context q array
+        → IsArray context array element total
+        → HasSize context step step_size
+        → HasSize context element size
+        → count * step_size ≡ more * size
+        → first + more < total
+        → Simplifies
+            (intrinsic with_addr [ pointer, copy address ])
+            (address_of (field_of q 0 (first + more)))
+
+-- The facts after `x` is assigned: those that don't mention it, and what is `New` about it.
+pub record Assigned (x : Local) (New : Fact → Type 0) (before after : Facts) : Type 0 where
+  pub each : (y : Local) (fact : Fact)
+      → Knows after y fact
+      → (ignores x fact ≡ true) × (((y ≢ x) × Knows before y fact) ⊎ ((y ≡ x) × New fact))
+
+-- The local holds this variant, with what these operands read now as its fields.
+pub record IsBuilt (facts : Facts) (x : Local) (variant : ℕ) (fields : List Operand) : Type 0 where
+  pub of_variant : Knows facts x (has_variant variant)
+  pub of_count : Knows facts x (has_count (length fields))
+  pub each : (index : ℕ) (a : Operand)
+      → get_elem? fields index ≡ some a
+      → Knows facts x (has_field variant index a)
+
+abbrev pub NothingNew : Fact → Type 0
+NothingNew _ = ⊥
+
+-- An operand of the old function, which has these locals, and what may stand for it.
+pub data Replaced (types : List Ty) (facts : Facts) : Operand → Operand → Type 0 where
+  by_itself : (a : Operand) → is_among types a ≡ true → Replaced types facts a a
+  by_fact : (x : Local) (a : Operand)
+      → x < length types
+      → Knows facts x (equals a)
+      → Replaced types facts (copy x) a
+  by_unit :
+      (x : Local) → get_elem? types x ≡ some unit → Replaced types facts (copy x) (constant unit 0)
+
+abbrev pub can_branch_on : Ty → Bool
+can_branch_on bool = true
+can_branch_on (int _) = true
+can_branch_on usize = true
+can_branch_on isize = true
+can_branch_on _ = false
+
+abbrev pub is_whole : Ty → Bool
+is_whole (int _) = true
+is_whole usize = true
+is_whole isize = true
+is_whole _ = false
+
+-- A constant that no integer type reads as negative.
+pub data IsNumber : Operand → ℕ → Type 0 where
+  small : (ty : Ty) (bits : ℕ) → is_whole ty ≡ true → bits < 128 → IsNumber (constant ty bits) bits
+
+abbrev pub HasIndices : Facts → Local → List ℕ → Type 0
+HasIndices facts x numbers =
+    Knows facts x (has_numbers numbers)
+    ⊎ ((lanes : List Operand) × Knows facts x (has_lanes lanes) × EachBy IsNumber lanes numbers)
+
+mod _ (facts : Facts) (lane : ℕ) where
+  -- The constant that an operand is in this lane.
+  pub data InLane : Operand → Operand → Type 0 where
+    in_every_lane : (ty : Ty) (bits : ℕ) → InLane (constant ty bits) (constant ty bits)
+    in_known_lane : (x : Local) (lanes : List Operand) (a : Operand)
+        → Knows facts x (has_lanes lanes)
+        → get_elem? lanes lane ≡ some a
+        → InLane (copy x) a
+
+  abbrev pub FoldsInLane : Context → (locals : List Ty) → Rvalue → Operand → Type 0
+  FoldsInLane context locals e a =
+      (f : Rvalue) × RvalueBy
+        (λ old new. (it : Operand) × Replaced locals facts old it × InLane it new) e f
+      × FoldsTo context f a
+
+-- The operation gives these constants, in lanes of this type.
+abbrev pub GivesLanes :
+    Context → (locals : List Ty) → Facts → (lane_type : Ty) → VectorOp → List Operand → Type 0
+GivesLanes _ _ _ ty lane_indices lanes =
+    (lane : ℕ) (a : Operand) → get_elem? lanes lane ≡ some a → (lane < 128) × (a ≡ constant ty lane)
+GivesLanes context locals facts _ (each_lane e) lanes =
+    (lane : ℕ) (a : Operand)
+    → get_elem? lanes lane ≡ some a
+    → FoldsInLane facts lane context locals e a
+GivesLanes _ _ _ _ _ _ = ⊥
+
+-- The facts in the arm that is taken when the operand has these bits.
+pub data InArm (types : List Ty) (bits : ℕ) (facts : Facts) : Operand → Facts → Type 0 where
+  without_key : (a : Operand) → InArm types bits facts a facts
+  with_key : (x : Local) (ty : Ty)
+      → get_elem? types x ≡ some ty
+      → can_branch_on ty ≡ true
+      → InArm types bits facts (copy x) ((x, equals (constant ty bits)) ∷ facts)
+
+-- The facts at some point, or `none` if control never gets there.
+abbrev pub Ending : Type 0
+Ending = Option Facts
+
+abbrev pub Covers : (more fewer : Ending) → Type 0
+Covers none _ = Unit
+Covers (some more) (some fewer) = Implies more fewer
+Covers (some _) none = ⊥
+
+-- The new function has the old one's locals, and then more.
+mod _ (context : Context) (old_types new_types : List Ty) where
+  -- `exits` has the facts that each enclosing block or loop expects, from the innermost.
+  pub data Propagated
+      : (exits : List Ending) (before : Facts) (old new : Body) → Ending → Type 0 where
+    nothing_left :
+        {exits : List Ending} {facts : Facts} → Propagated exits facts skip skip (some facts)
+    in_turn : {exits : List Ending} {facts middle : Facts} {a a' b b' : Body} {after : Ending}
+        → Propagated exits facts a a' (some middle)
+        → Propagated exits middle b b' after
+        → Propagated exits facts (append a b) (append a' b') after
+    cut_short : {exits : List Ending} {facts : Facts} {a a' : Body} (b : Body)
+        → Propagated exits facts a a' none
+        → Propagated exits facts (append a b) a' none
+    forgetting : {exits : List Ending} {facts fewer : Facts} {old new : Body} {more after : Ending}
+        → Implies facts fewer
+        → Propagated exits fewer old new more
+        → Covers more after
+        → Propagated exits facts old new after
+    of_assign : {exits : List Ending} {facts after : Facts} {e f g : Rvalue} (x : Local)
+        → RvalueBy (Replaced old_types facts) e f
+        → Simplifies context facts f g
+        → Assigned x (Yields context facts g) facts after
+        → Propagated exits facts (assign x e ⨾ skip) (assign x g ⨾ skip) (some after)
+    -- Later statements can then read `fresh`, which nothing else changes.
+    through_fresh :
+        {exits : List Ending} {facts middle after : Facts} {e f g : Rvalue} (x fresh : Local)
+        → RvalueBy (Replaced old_types facts) e f
+        → Simplifies context facts f g
+        → length old_types ≤ fresh
+        → get_elem? old_types x ≡ get_elem? new_types fresh
+        → Assigned fresh (Yields context facts g) facts middle
+        → Assigned x (Yields context middle (operand (copy fresh))) middle after
+        → Propagated exits facts
+            (assign x e ⨾ skip)
+            (assign fresh g ⨾ assign x (operand (copy fresh)) ⨾ skip)
+            (some after)
+    of_no_change : {exits : List Ending} {facts : Facts} {e f : Rvalue} (x : Local)
+        → RvalueBy (Replaced old_types facts) e f
+        → Simplifies context facts f (operand (copy x))
+        → Propagated exits facts (assign x e ⨾ skip) skip (some facts)
+    of_definition :
+        {exits : List Ending} {facts after : Facts} {old new : Local → Statement} (x : Local)
+        → DefinitionBy (Replaced old_types facts) old new
+        → Assigned x NothingNew facts after
+        → Propagated exits facts (old x ⨾ skip) (new x ⨾ skip) (some after)
+    of_known_lanes :
+        {exits : List Ending} {facts after : Facts} {a : Operand} (x array : Local) (variant : ℕ)
+        (fields : List Operand) (numbers : List ℕ)
+        → Replaced old_types facts a (copy array)
+        → IsBuilt facts array variant fields
+        → EachBy IsNumber fields numbers
+        → Assigned x (λ fact. fact ≡ has_numbers numbers) facts after
+        → Propagated exits facts
+            (vector x (from_array a) ⨾ skip)
+            (vector x (from_array (copy array)) ⨾ skip)
+            (some after)
+    of_folded_lanes :
+        {exits : List Ending} {facts after : Facts} {old new : VectorOp} (x : Local) (ty lane : Ty)
+        (lanes : List Operand)
+        → SameVector (Replaced old_types facts) (RvalueBy (Replaced old_types facts)) old new
+        → get_elem? old_types x ≡ some ty
+        → IsVector context ty lane (length lanes)
+        → GivesLanes context old_types facts lane old lanes
+        → Assigned x (λ fact. fact ≡ has_lanes lanes) facts after
+        → Propagated exits facts (vector x old ⨾ skip) (vector x new ⨾ skip) (some after)
+    of_known_shuffle :
+        {exits : List Ending} {facts after : Facts} {a a' b b' c : Operand} (x indices : Local)
+        (numbers : List ℕ)
+        → Replaced old_types facts a a'
+        → Replaced old_types facts b b'
+        → Replaced old_types facts c (copy indices)
+        → HasIndices facts indices numbers
+        → Assigned x NothingNew facts after
+        → Propagated exits facts
+            (vector x (shuffle_by a b c) ⨾ skip)
+            (vector x (shuffle a' b' numbers) ⨾ skip)
+            (some after)
+    of_store : {exits : List Ending} {facts : Facts} {p q r : Place} {a b : Operand}
+        → PlaceBy (Replaced old_types facts) p q
+        → Composed context facts q r
+        → Replaced old_types facts a b
+        → Propagated exits facts (store p a ⨾ skip) (store r b ⨾ skip) (some facts)
+    -- The value is built again right before its store, so that a backend can build it in place.
+    of_rebuilt_store :
+        {exits : List Ending} {facts : Facts} {p q r : Place} {a : Operand} (x : Local) (ty : Ty)
+        (variant : ℕ) (fields : List Operand)
+        → PlaceBy (Replaced old_types facts) p q
+        → Composed context facts q r
+        → Replaced old_types facts a (copy x)
+        → get_elem? new_types x ≡ some ty
+        → IsBuilt facts x variant fields
+        → Propagated exits facts
+            (store p a ⨾ skip)
+            (assign x (construct ty variant fields) ⨾ store r (copy x) ⨾ skip)
+            (some facts)
+    of_storage :
+        {exits : List Ending} {facts inside : Facts} {old new : Body} {after : Ending} (x : Local)
+        (ty : Ty)
+        → Assigned x NothingNew facts inside
+        → Propagated exits inside old new after
+        → Propagated exits facts (with_storage x ty old ⨾ skip) (with_storage x ty new ⨾ skip) after
+    of_cond :
+        {exits : List Ending} {facts if_true if_false : Facts} {a b : Operand}
+        {t t' f f' new : Body} {after : Ending}
+        → Replaced old_types facts a b
+        → InArm new_types 1 facts b if_true
+        → InArm new_types 0 facts b if_false
+        → Propagated exits if_true t t' after
+        → Propagated exits if_false f f' after
+        → IsCond b t' f' new
+        → Propagated exits facts (Statement.cond a t f ⨾ skip) new after
+    of_known_cond :
+        {exits : List Ending} {facts : Facts} {a : Operand} {t f new : Body} {after : Ending}
+        (ty : Ty) (bits : ℕ)
+        → Replaced old_types facts a (constant ty bits)
+        → Propagated exits facts (cond (eqb bits 1) t f) new after
+        → Propagated exits facts (Statement.cond a t f ⨾ skip) new after
+    of_switch :
+        {exits : List Ending} {facts : Facts} {a b : Operand} {old arms : Arms} {new : Body}
+        {after : Ending} (inside : (bits : ℕ) → Facts)
+        → Replaced old_types facts a b
+        → ((bits : ℕ) → InArm new_types bits facts b (inside bits))
+        → ((bits : ℕ) → Propagated exits (inside bits) (arm_for old bits) (arm_for arms bits) after)
+        → IsSwitch b arms new
+        → Propagated exits facts (switch a old ⨾ skip) new after
+    of_known_switch :
+        {exits : List Ending} {facts : Facts} {a : Operand} {new : Body} {after : Ending}
+        (arms : Arms) (ty : Ty) (bits : ℕ)
+        → Replaced old_types facts a (constant ty bits)
+        → Propagated exits facts (arm_for arms bits) new after
+        → Propagated exits facts (switch a arms ⨾ skip) new after
+    -- A switch goes if the arms that can be reached are the same.
+    of_common_arm :
+        {exits : List Ending} {facts : Facts} {a : Operand} {arms : Arms} {common new : Body}
+        {after : Ending}
+        → ((bits : ℕ) → IsOrFaults common (arm_for arms bits))
+        → Propagated exits facts common new after
+        → Propagated exits facts (switch a arms ⨾ skip) new after
+    -- A load at an index becomes a load for each index.
+    of_pick :
+        {exits : List Ending} {facts : Facts} {p : Place} {b : Operand} {arms : Arms} {new : Body}
+        {after : Ending} (x i : Local) (picked : (bits : ℕ) → Place)
+        → get_elem? old_types i ≡ some usize
+        → Replaced old_types facts (copy i) b
+        → ((bits : ℕ) → Picks context i bits p (picked bits))
+        → ((bits : ℕ)
+            → Propagated exits facts
+                (assign x (load (picked bits)) ⨾ skip)
+                (arm_for arms bits)
+                after)
+        → IsSwitch b arms new
+        → Propagated exits facts (assign x (load p) ⨾ skip) new after
+    of_block : {exits : List Ending} {facts : Facts} {old new : Body} {after : Ending}
+        → Propagated (after ∷ exits) facts old new after
+        → Propagated exits facts (block old ⨾ skip) (block new ⨾ skip) after
+    of_loop : {exits : List Ending} {facts : Facts} {old new : Body}
+        → Propagated (some facts ∷ exits) facts old new (some facts)
+        → Propagated exits facts (loop old ⨾ skip) (loop new ⨾ skip) none
+    -- One turn of a loop is written out. An exit to the loop's top is an exit from the block.
+    of_turn :
+        {exits : List Ending} {facts middle : Facts} {old rest first later : Body} {after : Ending}
+        → Propagated exits facts (block old ⨾ skip) first (some middle)
+        → Propagated exits middle (loop old ⨾ rest) later after
+        → Propagated exits facts (loop old ⨾ rest) (append first later) after
+    of_last_turn : {exits : List Ending} {facts : Facts} {old first : Body} (rest : Body)
+        → Propagated exits facts (block old ⨾ skip) first none
+        → Propagated exits facts (loop old ⨾ rest) first none
+    of_exit : {exits : List Ending} {facts : Facts} (depth : ℕ)
+        → ((wanted : Ending) → get_elem? exits depth ≡ some wanted → Covers (some facts) wanted)
+        → Propagated exits facts (exit depth ⨾ skip) (exit depth ⨾ skip) none
+    of_return : {exits : List Ending} {facts : Facts} {a b : Operand}
+        → Replaced old_types facts a b
+        → Propagated exits facts (return a ⨾ skip) (return b ⨾ skip) none
+    of_label : {exits : List Ending} {facts : Facts} (number : ℕ)
+        → Propagated exits facts (label number ⨾ skip) skip (some facts)
+    of_abort : {exits : List Ending} {facts : Facts} (kind : AbortKind)
+        → Propagated exits facts (abort kind ⨾ skip) (abort kind ⨾ skip) none
+    of_unreachable : {exits : List Ending} {facts : Facts}
+        → Propagated exits facts (unreachable ⨾ skip) (unreachable ⨾ skip) none
+
+-- The pass may turn `f` into `with_body f more body`.
+pub record IsPropagation (context : Context) (f : Function) (more : List Ty) (body : Body)
+    : Type 0 where
+  pub has_layouts : have_layouts context more ≡ true
+  pub ending : Ending
+  pub of_body :
+      Propagated context
+        (local_types f)
+        (local_types (with_body f more body))
+        [] [] f.body body ending

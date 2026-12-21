@@ -1,0 +1,108 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a block owns.
+--
+-- A segment can be unmapped once all shares of it are back. Page j has one part in 2 ^ (j + 1). Block i
+-- has one part in 2 ^ (i + 1) of that, and as much of its page's life.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌
+from Rattle.core.specs.Unsafe.Memory use bytes_at
+from Rattle.heap.specs.Basics use cell, has_pointer, has_size, room_for, share, token, word
+from Rattle.heap.specs.Layout use IsBlock, Page, Segment, block_at, field, room_in, segment_field
+from Rattle.heap.specs.Stack use stack
+use Rattle.heap.types as types
+from RattleAssertions.Shares use whole
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, ptr
+from RattleMemory.Memory use pointer_into
+from RattleOwnership.Formula use Formula, falive, fas_free, fown, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Marking use sendable
+from RattleOwnership.Model use nil, number, pair
+from RattleOwnership.Name use Name
+from RattleOwnership.Values use raw_pointer_type
+from RattleTriples.Locations use offset_by
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- `Leases.antt` says what it owns.
+abbrev pub Lease {𝓁} : Name {𝓁}
+Lease = types.stack-Block-name
+
+-- The right to free the block at p, with just this size and alignment, on any thread.
+abbrev pub may_free {𝓁} : Pointer → (size align : ℕ) → Formula {𝓁}
+may_free p size align =
+    fas_free sendable Lease (fown Lease (pair (number size) (number align)) (ptr p))
+
+-- A heap's stack of delayed frees, and the number of a pass to it.
+pub record Guest : Type 0 where
+  pub block : ℕ
+  pub address : ℕ
+  pub atom : ℕ
+  pub passes : ℕ
+  pub number : ℕ
+
+abbrev pub delayed_top : Guest → Pointer
+delayed_top g = pointer_into g.block g.address
+
+-- With the field that has its stack's address.
+abbrev pub MaybeGuest : Type 0
+MaybeGuest = Option (Guest × Pointer)
+
+mod _ ⦃D : Declarations⦄ where
+  -- It lets a thread read the shift and use the atomic words.
+  abbrev pub segment_share {𝓁} : Segment → ℕ → Formula {𝓁}
+  segment_share s n = falive (token s.atom n) ⋆ has_size (share n) (segment_field s 2) s.page_shift
+
+  abbrev pub reserved : Page → ℕ
+  reserved P = room_in P.segment P.index / P.block_size
+
+  -- The owner keeps half of the last two fields apart.
+  abbrev pub life_share {𝓁} : Page → ℕ → Formula {𝓁}
+  life_share P n =
+      falive (token P.life n)
+      ⋆ has_size (share (suc n)) (field P 11) (reserved P)
+      ⋆ has_size (share (suc n)) (field P 12) P.bin
+
+  abbrev pub page_share {𝓁} : Page → ℕ → Formula {𝓁}
+  page_share P n =
+      has_pointer (share n) (field P 9) (block_at P 0)
+      ⋆ has_size (share n) (field P 10) P.block_size
+      ⋆ life_share P n
+      ⋆ segment_share P.segment (n + (1 + P.index))
+
+  -- It goes wherever block i does.
+  abbrev pub permit {𝓁} : Page → ℕ → Formula {𝓁}
+  permit P i = fgiven (IsBlock P i) (page_share P (suc i))
+
+  abbrev pub whole_block {𝓁} : Page → ℕ → Formula {𝓁}
+  whole_block P i = permit P i ⋆ bytes_at (block_at P i) P.block_size
+
+  abbrev pub free_list {𝓁} : Page → List ℕ → Pointer → Formula {𝓁}
+  free_list P [] p = ftruth (p.address ≡ 0)
+  free_list P (i ∷ rest) p = fsome ((p ≡ block_at P i) × Pointer) λ z.
+      permit P i
+      ⋆ has_pointer whole p z.1
+      ⋆ bytes_at (offset_by p word) (P.block_size - word)
+      ⋆ free_list P rest z.1
+
+  -- A delayed block is still leased, at the size of its link.
+  abbrev pub delayed_block {𝓁} : Pointer → Formula {𝓁}
+  delayed_block p = may_free p word 1
+
+  abbrev pub pass {𝓁} : Guest → Formula {𝓁}
+  pass g =
+      stack delayed_block [ g.atom ] (delayed_top g)
+      ⋆ falive (token g.atom (suc g.number))
+      ⋆ cell g.passes g.number whole nil
+
+  abbrev pub maybe_pass {𝓁} : MaybeGuest → Formula {𝓁}
+  maybe_pass none = ftrue
+  maybe_pass (some z) = pass z.0 ⋆ room_for raw_pointer_type z.1
+
+  -- All of a block but its link.
+  abbrev pub freed_block {𝓁} : Page → Pointer → Formula {𝓁}
+  freed_block P p =
+      fsome ((i : ℕ) × (p ≡ block_at P i))
+        λ z. permit P z.0 ⋆ bytes_at (offset_by p word) (P.block_size - word)

@@ -1,0 +1,189 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/long/wide.rt` emits.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Assembler use ForEach, Fragment, Given, Is, Nothing, When, ◌▹◌
+from Rattle.x64_refinement.specs.Instructions use
+    Adc, Add, Address, AluOp, And, Bits64, Bits8, Mem, Mov, NotEqual, Rax, Rbp, Rcx, Rdi, Rdx, Reg,
+    Sbb, Set, ShiftImm, Store, Sub, Width
+from Rattle.x64_refinement.specs.Internal.Call use WordOf
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    Extend, IsScalar, LoadScalar, Never, Spill, Using, Write, ZeroExtendTo, as_scalar, has_sign,
+    is_narrow, is_scalar, operand_repr, scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, Scalar, below, deeper, is_long, is_signed_long, plus, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Long use
+    ExactLong, LongFunnel, OnWords, StoreLong, StorePair, WidenOperand, WrapLongAndTest,
+    exact_depth, exact_words, four_words, nth_word, widened
+from Rattle.x64_refinement.specs.Internal.Number.Float use Mask, SetBit
+from Rattle.x64_refinement.specs.Internal.Number.Integer use
+    AddExactly, CarrylessProduct, ExactProduct, Funnel, SignOf, WrapAndTest, bits_in, rightward
+from Rattle.x64_refinement.specs.Internal.Place use InField, WriteVariant
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Local, Operand, WideOp, add, carryless_mul, mul, overflowing_add,
+    overflowing_mul, overflowing_sub, strict, sub, widening_carryless_mul, widening_mul
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub gives_two : Intrinsic → Bool
+gives_two (Intrinsic.wide _ _) = true
+gives_two Intrinsic.funnel_shl = true
+gives_two Intrinsic.funnel_shr = true
+gives_two _ = false
+
+abbrev pub overflows : WideOp → Bool
+overflows widening_mul = false
+overflows widening_carryless_mul = false
+overflows _ = true
+
+-- How the low word and the others take an operand after the second.
+abbrev pub low_adder : WideOp → AluOp
+low_adder overflowing_sub = Sub
+low_adder _ = Add
+
+abbrev pub high_adder : WideOp → AluOp
+high_adder overflowing_sub = Sbb
+high_adder _ = Adc
+
+abbrev pub arithmetic_of : WideOp → BinaryOp
+arithmetic_of overflowing_add = add strict
+arithmetic_of overflowing_sub = sub strict
+arithmetic_of overflowing_mul = mul strict
+arithmetic_of widening_mul = mul strict
+arithmetic_of widening_carryless_mul = carryless_mul
+
+abbrev pub CombineTwo : WideOp → Scalar → Fragment
+CombineTwo overflowing_add kind =
+    SignOf Rdx Rax (has_sign kind) ▹ AddExactly Add Adc (has_sign kind)
+CombineTwo overflowing_sub kind =
+    SignOf Rdx Rax (has_sign kind) ▹ AddExactly Sub Sbb (has_sign kind)
+CombineTwo overflowing_mul kind = ExactProduct (has_sign kind)
+CombineTwo widening_mul kind = ExactProduct (has_sign kind)
+CombineTwo widening_carryless_mul kind =
+    ZeroExtendTo (scalar_width kind) ▹ Mask And Rcx (2 ^ bits_in kind - 1) ▹ CarrylessProduct
+
+abbrev pub HighHalf : Scalar → Fragment
+HighHalf kind =
+    When (is_narrow (scalar_width kind))
+      (Is (Mov Rdx (Reg Rax)) ▹ Is (ShiftImm (rightward (has_sign kind)) Rdx (bits_in kind)))
+
+-- Leaves the second result in the low bits of `rdx`.
+abbrev pub SecondResult : (tests : Bool) → Scalar → Fragment
+SecondResult true kind = WrapAndTest kind ▹ Is (Set NotEqual Rdx)
+SecondResult false kind = HighHalf kind
+
+abbrev pub second_width : (tests : Bool) → Scalar → Width
+second_width tests kind = cond tests Bits8 (scalar_width kind)
+
+abbrev pub CopyWord : Width → (to from : Address) (index : ℕ) → Fragment
+CopyWord w to from index =
+    Is (Mov Rax (Mem (nth_word from index))) ▹ Is (Store w (nth_word to index) Rax)
+
+abbrev pub depth_past : (depth : ℕ) → List Operand → ℕ
+depth_past depth [] = depth
+depth_past depth (_ ∷ rest) = depth_past (widened depth) rest
+
+mod _ (plan : Plan) where
+  abbrev pub FillField : Local → (index : ℕ) (from : Address) → Width → (words : ℕ) → Fragment
+  FillField local index from w words =
+      InField plan Rdi local 0 index λ to. ForEach words (CopyWord w to from)
+
+  abbrev pub AddMore : WideOp → Scalar → List Operand → Fragment
+  AddMore _ _ [] = Nothing
+  AddMore operator kind (first ∷ rest) =
+      LoadScalar plan Rcx first
+      ▹ AddExactly (low_adder operator) (high_adder operator) (has_sign kind)
+      ▹ AddMore operator kind rest
+
+  abbrev pub FillFromPair : (depth : ℕ) → Local → (first second : Width) → Fragment
+  FillFromPair depth local first second =
+      let pair = below Rbp (deeper depth 16 8) in
+      Using plan (deeper depth 16 8) Nothing
+      ▹ StorePair pair
+      ▹ FillField local 0 pair first 1
+      ▹ FillField local 1 (plus pair 8) second 1
+
+  abbrev pub WordWide :
+      (depth : ℕ) → Local → WideOp → Scalar → (left right : Operand) → List Operand → Fragment
+  WordWide depth local operator kind left right more =
+      LoadScalar plan Rax left
+      ▹ LoadScalar plan Rcx right
+      ▹ CombineTwo operator kind
+      ▹ AddMore operator kind more
+      ▹ SecondResult (overflows operator) kind
+      ▹ FillFromPair depth local (scalar_width kind) (second_width (overflows operator) kind)
+
+  abbrev pub AddMoreWords : (depth : ℕ) → WideOp → (exact : Address) → List Operand → Fragment
+  AddMoreWords _ _ _ [] = Nothing
+  AddMoreWords depth operator exact (first ∷ rest) =
+      WidenOperand plan depth first
+      ▹ OnWords (low_adder operator) (high_adder operator) exact (four_words depth) 4
+      ▹ AddMoreWords (widened depth) operator exact rest
+
+  abbrev pub FillSecond :
+      (tests : Bool) (depth : ℕ) → Local → (exact : Address) (signed : Bool) → Fragment
+  FillSecond true depth local exact signed =
+      WrapLongAndTest exact signed
+      ▹ SetBit NotEqual
+      ▹ Spill plan depth Rax
+      ▹ FillField local 1 (below Rbp (deeper depth 8 8)) Bits8 1
+  FillSecond false _ local exact _ = FillField local 1 (plus exact 16) Bits64 2
+
+  abbrev pub LongWide : (depth : ℕ)
+      → Local
+      → WideOp
+      → (signed : Bool) (left right : Operand) → List Operand
+      → Fragment
+  LongWide depth local operator signed left right more =
+      let exact = exact_words plan depth (arithmetic_of operator) in
+      let later = exact_depth depth (arithmetic_of operator) in
+      ExactLong plan depth (arithmetic_of operator) left right
+      ▹ AddMoreWords later operator exact more
+      ▹ FillField local 0 exact Bits64 2
+      ▹ FillSecond (overflows operator) (depth_past later more) local exact signed
+
+  abbrev pub WideFields :
+      (depth : ℕ) → Local → WideOp → (left right : Operand) → List Operand → Fragment
+  WideFields depth local operator left right more =
+      let repr = operand_repr plan left in
+      cond (is_long plan.shapes repr)
+        (LongWide depth local operator (is_signed_long plan.shapes repr) left right more)
+        (Given (IsScalar repr) (WordWide depth local operator (as_scalar repr) left right more))
+
+  abbrev pub WideCode : (depth : ℕ) → Local → WideOp → List Operand → Fragment
+  WideCode depth local operator (left ∷ right ∷ more) =
+      WideFields depth local operator left right more ▹ WriteVariant plan local 0
+  WideCode _ _ _ _ = Never
+
+  abbrev pub FunnelPairs : (depth : ℕ) (to_the_left : Bool) (high low : Operand) → Fragment
+  FunnelPairs depth to_the_left high low =
+      WidenOperand plan depth low
+      ▹ Write plan (plus (four_words depth) 16) high
+      ▹ LongFunnel plan (widened depth) to_the_left (four_words depth)
+
+  abbrev pub FunnelAs : Repr → (depth : ℕ) (to_the_left : Bool) (high low : Operand) → Fragment
+  FunnelAs (scalar_repr kind) _ to_the_left high low =
+      LoadScalar plan Rdx high ▹ LoadScalar plan Rax low ▹ Funnel to_the_left kind ▹ Extend kind
+  FunnelAs repr depth to_the_left high low =
+      Given (is_long plan.shapes repr ≡ true) (FunnelPairs depth to_the_left high low)
+
+  -- Leaves the result in `rdx:rax`.
+  abbrev pub FunnelValue : (depth : ℕ) (to_the_left : Bool) → List Operand → Fragment
+  FunnelValue depth to_the_left (high ∷ low ∷ amount ∷ _) =
+      let repr = operand_repr plan amount in
+      Given (is_scalar repr || is_long plan.shapes repr ≡ true) (WordOf plan Rcx amount 0)
+      ▹ FunnelAs (operand_repr plan high) depth to_the_left high low
+  FunnelValue _ _ _ = Never
+
+  abbrev pub FunnelShift : (depth : ℕ) → Local → (to_the_left : Bool) → List Operand → Fragment
+  FunnelShift depth local to_the_left operands =
+      FunnelValue depth to_the_left operands ▹ StoreLong plan local
+
+  abbrev pub TwoWordCode : (depth : ℕ) → Local → Intrinsic → List Operand → Fragment
+  TwoWordCode depth local (Intrinsic.wide operator _) = WideCode depth local operator
+  TwoWordCode depth local Intrinsic.funnel_shl = FunnelShift depth local true
+  TwoWordCode depth local Intrinsic.funnel_shr = FunnelShift depth local false
+  TwoWordCode _ _ _ = λ _. Never

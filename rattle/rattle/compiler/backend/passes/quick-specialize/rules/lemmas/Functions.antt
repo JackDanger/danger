@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From bodies to functions.
+
+from Rattle.specializer_rules.specs.Following use Follows
+from RattleDenotation.Context use Context, concrete, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, check_result, or_fault, returned_value, returning, run_body, run_function
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use Function, Ty, local_types
+from RattleLanguage.Types use Concrete, Declarations, Environment, same_type
+from RattleLanguage.Value use Value, to_values
+from RattleMirOptimizer.Copying use Starts
+from RattleMirOptimizer.Proofs.Copying.Calls use after_prologue, after_prologue-starts
+from RattleMirOptimizer.Proofs.Hiding.Calls use Replaces, after_check, source_is, target_is
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_at, hides_bind, hides_fault, hides_pure
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Hides, Known, KnowsValue, KnowsValues, SameKnown, Secrets, no_secrets
+from RattleMirOptimizer.Proofs.Promote.Accesses use source_gets
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Setting
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- `code` is what the old body does, up to what it returns.
+pub code_replaces :
+    (setting : Setting) (declarations : Declarations) (new old : Function)
+    (arguments : List Concrete) (new_terms old_terms : Environment)
+    → Starts declarations new [] new_terms
+    → Starts declarations old arguments old_terms
+    → let here : Context = record { declarations = declarations; environment = new_terms } in
+      let there : Context = record { declarations = declarations; environment = old_terms } in
+      map (concrete here) new.parameters ≡ map (concrete there) old.parameters
+      → concrete here new.result ≡ concrete there old.result
+      → (values : List Value) (result : Concrete)
+      → (have_types there values old.parameters ≡ true
+          → (known : Known) → KnowsValues known (to_values values)
+          → (code : Code Flow) × ((code >>= λ flow. or_fault (returned_value there old.result flow))
+              ≡ (run_body there (local_types old) old.body (get_elem? values) >>= λ flow.
+                  or_fault (returned_value there old.result flow)))
+            × Hides setting
+                (λ now u v. (value : Value)
+                  → v ≡ returning value
+                  → has_type there value old.result ≡ true
+                  → (u ≡ returning value) × KnowsValue now.known value)
+                (no_secrets known)
+                (run_body here (local_types new) new.body (get_elem? values))
+                code)
+      → Replaces setting values
+          (after_prologue declarations new [] values result)
+          (after_prologue declarations old arguments values result)
+code_replaces setting declarations new old _ new_terms old_terms new_starts old_starts
+      same_parameters same_result values result follows =
+    target_is
+      (after_prologue-starts new_starts values result ∙ λ i.
+        or_fault (bind (same_result i) λ own. only_if (same_type own result) tt) >>= λ _.
+        run_function here new values)
+      (source_is (after_prologue-starts old_starts values result)
+        (after_check (check_result there old result) (record { from = started })))
+  where
+    here : Context
+    here = record { declarations = declarations; environment = new_terms }
+
+    there : Context
+    there = record { declarations = declarations; environment = old_terms }
+
+    typed_alike : (a b : Ty)
+        → concrete here a ≡ concrete there b
+        → (value : Value) → has_type here value a ≡ has_type there value b
+    typed_alike _ _ same value =
+        λ i. is_some (bind (bind (same i) (layout_of declarations)) λ it. it.encode 0 value)
+
+    all_typed_alike : (those : List Value) (news olds : List Ty)
+        → map (concrete here) news ≡ map (concrete there) olds
+        → have_types here those news ≡ have_types there those olds
+    all_typed_alike [] [] [] _ = refl
+    all_typed_alike (_ ∷ _) [] [] _ = refl
+    all_typed_alike [] (_ ∷ _) (_ ∷ _) _ = refl
+    all_typed_alike (value ∷ rest) (a ∷ news) (b ∷ olds) same =
+        λ i. typed_alike a b cc value i && all_typed_alike rest news olds cc i
+    all_typed_alike _ _ _ same = cc
+
+    running : Context → Function → Locals → Code Value
+    running context f locals = run_body context (local_types f) f.body locals >>= λ flow.
+        or_fault (returned_value context f.result flow)
+
+    returned : (now : Secrets) (u v : Flow)
+        → ((value : Value)
+            → v ≡ returning value
+            → has_type there value old.result ≡ true
+            → (u ≡ returning value) × KnowsValue now.known value)
+        → Hides setting SameKnown now
+            (or_fault (returned_value here new.result u))
+            (or_fault (returned_value there old.result v))
+    returned now u (returning value) ends = by_test (has_type there value old.result) refl
+      where
+        by_test : (b : Bool)
+            → has_type there value old.result ≡ b
+            → Hides setting SameKnown now
+                (or_fault (returned_value here new.result u))
+                (or_fault (only_if b value))
+        by_test false _ = hides_fault
+        by_test true typed =
+            let (same, known) = ends value refl typed in
+            hides_at
+              (ap (λ flow. or_fault (returned_value here new.result flow)) same
+                ∙ ap (λ b. or_fault (only_if b value))
+                    (typed_alike new.result old.result same_result value ∙ typed))
+              refl (hides_pure value value (refl, known))
+    returned _ _ _ _ = hides_fault
+
+    started : (known : Known)
+        → KnowsValues known (to_values values)
+        → Hides setting SameKnown
+            (no_secrets known)
+            (run_function here new values)
+            (run_function there old values)
+    started known knows =
+        source_gets (only_if (have_types there values old.parameters) (get_elem? values))
+          (running there old)
+          λ _ found.
+            let (typed, same) =
+              only_if_found (have_types there values old.parameters) (get_elem? values) found in
+            let (_, is, hides) = follows typed known knows in
+            hides_at
+              (ap (λ b. or_fault (only_if b (get_elem? values)) >>= running here new)
+                  (all_typed_alike values new.parameters old.parameters same_parameters ∙ typed)
+                ∙ pure-bind (get_elem? values) (running here new))
+              (ap (running there old) (sym same) ∙ sym is) (hides_bind hides returned)
+
+pub body_replaces :
+    (setting : Setting) (declarations : Declarations) (new old : Function)
+    (arguments : List Concrete) (new_terms old_terms : Environment)
+    → Starts declarations new [] new_terms
+    → Starts declarations old arguments old_terms
+    → let here : Context = record { declarations = declarations; environment = new_terms } in
+      let there : Context = record { declarations = declarations; environment = old_terms } in
+      map (concrete here) new.parameters ≡ map (concrete there) old.parameters
+      → concrete here new.result ≡ concrete there old.result
+      → (values : List Value) (result : Concrete)
+      → (have_types there values old.parameters ≡ true
+          → Follows setting
+              (record { context = here; types = local_types new })
+              (record { context = there; types = local_types old })
+              (λ now l m.
+                (now ≡ no_secrets now.known)
+                × KnowsValues now.known (to_values values)
+                × (l ≡ get_elem? values)
+                × (m ≡ get_elem? values))
+              new.body old.body
+              λ now u v. (value : Value)
+                → v ≡ returning value
+                → has_type there value old.result ≡ true
+                → (u ≡ returning value) × KnowsValue now.known value)
+      → Replaces setting values
+          (after_prologue declarations new [] values result)
+          (after_prologue declarations old arguments values result)
+body_replaces setting declarations new old arguments new_terms old_terms new_starts old_starts
+      same_parameters same_result values result follows =
+    code_replaces setting declarations new old arguments new_terms old_terms new_starts old_starts
+      same_parameters same_result values result
+      λ typed known knows.
+        (_, refl, (follows typed).runs (no_secrets known) _ _ (refl, knows, refl, refl))

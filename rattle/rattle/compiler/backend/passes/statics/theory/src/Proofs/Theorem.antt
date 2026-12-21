@@ -1,0 +1,234 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The theorem.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    Flow, aborting, check_result, denotation, goes_on, or_fault, returned_value, run_body,
+    run_function
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Program use Program, enter, tree_for
+from RattleDenotation.Tables use builds_tables
+from RattleInstances.Declaring use declaring
+from RattleInstances.Program use Instances, with_instances
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use Body, Function, Local, StaticId, Ty, local_types, type_overflow
+from RattleLanguage.Types use Concrete, Environment, instantiate
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds, HasNoIds
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleMirOptimizer.Proofs.BlockIds.Foreign use tame_ignores_ids
+from RattleMirOptimizer.Proofs.Copying.Guarded use target_is
+from RattleMirOptimizer.Proofs.Declaring use MayStandIn
+from RattleMirOptimizer.Proofs.Hiding.Confined use calls_are_confined, enters_hiding
+from RattleMirOptimizer.Proofs.Hiding.Relation use ProgramHides
+from RattleMirOptimizer.Proofs.Locals.Simulation use refines_at
+from RattleMirOptimizer.Proofs.Needs use NeedsNoMore
+from RattleMirOptimizer.Proofs.Programs.Hidden use told_is_explained, told_is_needed, told_is_safe
+from RattleMirOptimizer.Proofs.Programs.Theorem use source_of, telling_all
+from RattleMirOptimizer.Proofs.Programs.Untouched use told_stands_in
+from RattleMirOptimizer.Proofs.Refinement use
+    enters_refining, refines_after, refines_bind, refines_fault, refines_refl
+from RattleMirOptimizer.Proofs.Refinement.Expected use context_for
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, EntersRefining, Refines, Same
+from RattleStaticReads.Folded use FoldingComposes, Folds, IsFolded, IsFoldedFrom, Known, nothing
+from RattleStaticReads.Proofs.Bodies use folding_refines, setting_of, whole
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_map
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+past_arguments : (context : Context) (values : List Value) (types : List Ty)
+    → have_types context values types ≡ true
+    → (x : ℕ) → ¬ (x < length types)
+    → get_elem? values x ≡ none
+past_arguments _ [] _ _ _ _ = refl
+past_arguments _ (_ ∷ _) [] never _ _ = absurd (false≢true never)
+past_arguments _ (_ ∷ _) (_ ∷ _) _ zero past = absurd (past omega)
+past_arguments context (_ ∷ values) (_ ∷ types) typed (suc x) past =
+    past_arguments context values types (grind_qf only typed) x λ below. past omega
+
+mod _ (source : Program) (starts : StaticId → ℕ) (old : Function) (body : Body) (steady : Known)
+    (no_parameter : (x : Local) → x < length old.parameters → steady x ≡ none)
+    (folds : Folds
+      (record { statics = source.statics; generics = old.generics; steady = steady })
+      nothing old.body body)
+    (generic_args : List Concrete) (values : List Value) (result : Concrete) where
+  abbrev new : Function
+  new = record old { body = body }
+
+  abbrev after_tables : Function → Context → Code Value
+  after_tables f context =
+      cond (goes_on context f values result)
+        (or_fault (check_result context f result) >>= λ _. run_function context f values)
+        (aborting type_overflow)
+
+  starts_unset : (context : Context)
+      → have_types context values old.parameters ≡ true
+      → (x : Local) (id : StaticId) → steady x ≡ some id
+      → get_elem? values x ≡ none
+  starts_unset context typed x id p =
+      past_arguments context values old.parameters typed x
+        λ below. none-ne-some id (sym (no_parameter x below) ∙ p)
+
+  by_types : (terms : Environment) (typed : Bool)
+      → instantiate source.declarations old.generics generic_args ≡ some terms
+      → let context = context_for source.declarations terms in
+        let rest = λ (f : Function) (locals : Locals).
+          run_body context (local_types f) f.body locals >>= λ (flow : Flow).
+          or_fault (returned_value context f.result flow) in
+        have_types context values old.parameters ≡ typed
+        → Refines
+            (setting_of source starts)
+            Same
+            (or_fault (only_if typed (get_elem? values)) >>= rest new)
+            (or_fault (only_if typed (get_elem? values)) >>= rest old)
+  by_types _ false _ _ = refines_at refl (fault-bind _) refines_fault
+  by_types terms true has_terms typed =
+      let context = context_for source.declarations terms in
+      refines_at (pure-bind _ _) (pure-bind _ _) (
+        refines_bind
+          (folding_refines source starts old.generics generic_args terms has_terms steady folds
+            (local_types old) (get_elem? values) (starts_unset context typed))
+          λ _ flow same.
+            refines_at (ap (λ it. or_fault (returned_value context old.result it)) same) refl
+              (refines_refl _))
+
+  by_start : (terms : Environment) (goes : Bool)
+      → instantiate source.declarations old.generics generic_args ≡ some terms
+      → let context = context_for source.declarations terms in
+        let checked = λ (f : Function).
+          or_fault (check_result context f result) >>= λ _. run_function context f values in
+        Refines
+          (setting_of source starts)
+          Same
+          (cond goes (checked new) (aborting type_overflow))
+          (cond goes (checked old) (aborting type_overflow))
+  by_start _ false _ = refines_refl _
+  by_start terms true has_terms = refines_after _ λ _. by_types terms _ has_terms refl
+
+  by_terms : (found : Option Environment)
+      → instantiate source.declarations old.generics generic_args ≡ found
+      → let context = or_fault (bind found λ it. some (context_for source.declarations it)) in
+        Refines
+          (setting_of source starts)
+          Same
+          (context >>= after_tables new)
+          (context >>= after_tables old)
+  by_terms none _ = refines_at refl (fault-bind _) refines_fault
+  by_terms (some terms) has_terms =
+      let context = context_for source.declarations terms in
+      refines_at (pure-bind context _) (pure-bind context _)
+        (by_start terms (goes_on context old values result) has_terms)
+
+  body_enters :
+      EntersRefining
+        (setting_of source starts)
+        (denotation source.declarations new generic_args values result)
+        (denotation source.declarations old generic_args values result)
+  body_enters =
+      enters_refining (builds_tables new) (builds_tables old)
+        (by_terms (instantiate source.declarations old.generics generic_args) refl)
+
+function_refines : (source : Program) (starts : StaticId → ℕ) (old new : Function)
+    → IsFoldedFrom source.statics old new
+    → (generic_args : List Concrete) (values : List Value) (result : Concrete)
+    → EntersRefining
+        (setting_of source starts)
+        (denotation source.declarations new generic_args values result)
+        (denotation source.declarations old generic_args values result)
+function_refines source starts old _ it generic_args values result =
+    subst
+      (λ f.
+        EntersRefining (setting_of source starts)
+          (denotation source.declarations f generic_args values result)
+          (denotation source.declarations old generic_args values result))
+      it.same_rest
+      (body_enters source starts old it.body it.steady it.no_parameter it.folds generic_args values
+        result)
+
+call_refines : {source : Program} {functions : Functions}
+    → IsFolded source functions
+    → (starts : StaticId → ℕ) (it : Invocation)
+    → EntersRefining
+        (setting_of source starts)
+        (enter (with_functions source functions) it)
+        (enter source it)
+call_refines {source} it starts (call callee values result) = elim (it.each callee.id) [
+  | inl same ↦
+      inl (target_is (λ i. tree_for source (same i) (call callee values result)) (refines_refl _))
+  | inr (old, new, was, is, folded) ↦
+      let own = call callee values result in
+      coe 1 0
+        (i.
+          EntersRefining (setting_of source starts) (tree_for source (is i) own)
+            (tree_for source (was i) own))
+        (function_refines source starts old new folded callee.generic_args values result)
+]
+
+program_hides : {source : Program} {functions : Functions}
+    → IsFolded source functions
+    → (starts : StaticId → ℕ)
+    → ProgramHides (setting_of source starts) (with_functions source functions)
+program_hides {source} it starts = record {
+  same_calls = elim [
+    | call callee values result ↦ inr (refl,
+        let own = call callee values result in
+          let confined = calls_are_confined source (tame_ignores_ids source it.is_tame) in
+          enters_hiding own own confined (λ _ _ never. absurd never) (confined own)
+            (call_refines it starts own))
+  ];
+  replaced_calls = λ _ _ never. absurd never;
+}
+
+pub folding_composes : FoldingComposes
+folding_composes config source functions main it no_ids ignore_ids safe =
+    (told_is_safe (whole source) telling_all functions config it.is_tame ignore_ids
+        (program_hides it) main no_ids safe,
+      λ _ _ allowed. ∥∥₁_map allowed (
+        told_is_explained (whole source) telling_all functions config it.is_tame ignore_ids
+          (program_hides it) main no_ids safe))
+
+pub folding_needs_no_more :
+    (config : RuntimeConfig) (source : Program) (functions : Functions) (main : Invocation)
+    → IsFolded source functions
+    → HasNoIds main
+    → CallsIgnoreIds source.system_calls
+    → NeedsNoMore
+        (source_of (with_functions source functions) main config)
+        (source_of source main config)
+folding_needs_no_more config source functions main it no_ids ignore_ids =
+    told_is_needed (whole source) telling_all functions config it.is_tame ignore_ids
+      (program_hides it) main no_ids
+
+-- It keeps any instances that the program declares.
+pub folding_stands_in :
+    (config : RuntimeConfig) (source : Program) (functions : Functions) (declared : Instances)
+    (main : Invocation)
+    → IsFolded source functions
+    → HasNoIds main
+    → CallsIgnoreIds source.system_calls
+    → MayStandIn
+        (declaring (source_of (with_functions source functions) main config) declared)
+        (declaring (source_of source main config) declared)
+folding_stands_in config source functions declared main it no_ids ignore_ids =
+    told_stands_in
+      (record {
+        source = with_instances source declared;
+        leeway = (whole source).leeway;
+        begins = none;
+      })
+      telling_all (record { functions = functions; instance = declared }) config main it.is_tame
+      ignore_ids no_ids (program_hides it)
+      λ _ _ _ how is_declared. elim how [
+        | inl same ↦ inr (same, is_declared)
+        | inr never ↦ absurd never
+      ]

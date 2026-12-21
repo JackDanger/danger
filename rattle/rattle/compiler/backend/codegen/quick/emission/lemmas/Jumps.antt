@@ -1,0 +1,491 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Labels and jumps.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.flat_emission.specs.Internal use
+    Acts, Call, Holds, IsAtLine, IsOpen, Midway, StepsFrom, frame, function, landing, line_of
+from Rattle.flat_emission.specs.Lemmas.Labels use
+    IsLanding, ahead_is_forward, is_landing, is_unmarked, leads_by_jump
+from Rattle.flat_emission.specs.Lemmas.Lines use
+    AreAt, back_is_at, front_is_at, head_is_at, next_line_is, own_are_at, processor, tail_is_at
+from Rattle.flat_emission.specs.Lemmas.Onward use
+    Passes, acts_alone, ends_in, forgets_incoming, leads_on, leads_to_target, moves_on, passes_to,
+    shows_passed
+from Rattle.flat_emission.specs.Lemmas.Processor use Leads
+from Rattle.flat_emission.specs.Lemmas.Seeing use
+    Matches, leads_by_lines, matches_shown, seen, sees, shows_matched, still_matches, still_open
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    branch_step, jump_step, label_step, loop_step, unreachable_step
+from Rattle.flat_ir.specs.Lemmas.Positions use is_inside, target_is_bound
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, jumping, only, onward, perform, step, takes_outgoing, test
+from Rattle.flat_ir.specs.Program use op_at, target
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Selected use
+    EndsWith, Settles, Tests, condition_of, is_straight, mark
+from Rattle.flat_machine.specs.Internal.Shows use Shows, Waiting, settled
+from Rattle.flat_machine.specs.Lines use Line, branch, entry, here, jump
+from Rattle.flat_machine.specs.Live use goes_on, jumps
+from Rattle.o3_interface.specs.Emitted use HoldsNext, Runs
+use Rattle.o3_interface.specs.Frame as Stack
+from Rattle.o3_interface.specs.Held use Held
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64.specs.State use Core
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.List use get_elem?, length, length-append
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Call) (now : State) where
+  abbrev op : Op
+  op = op_at it.setup.program now.position
+
+  abbrev before : Waiting
+  before = it.selected.waiting now.position
+
+  abbrev lines : List Line
+  lines = it.selected.own now.position
+
+  abbrev after : Waiting
+  after = it.selected.waiting (suc now.position)
+
+  abbrev pub goes_to : State → Move
+  goes_to = only it.setup.program it.setup.placement now
+
+  abbrev pub following : State
+  following = onward it.setup.program it.setup.placement now
+
+  abbrev pub quiet : State
+  quiet = record now { incoming = λ _. none }
+
+  -- ## Labels
+
+  pub record Binding : Type 0 where
+    pub later : State
+    pub steps : (symbol : ℕ → ℕ)
+        → step it.setup.program it.setup.placement now symbol op ≡ some (goes_to later)
+    pub is_alone : takes_outgoing op ≡ false
+    pub falls : goes_on op ≡ true
+    pub is_next : (later.position ≡ suc now.position) × (later.sent ≡ now.sent)
+    pub passes : (core : Core)
+        → Shows it.setup settled core quiet
+        → now.outgoing ≡ []
+        → Passes it.setup core quiet later
+
+  pub binding : (op.kind ≡ Kind.Label) ⊎ (op.kind ≡ Kind.Loop) → Binding
+  binding (inl kind) = record {
+    later = following;
+    steps = λ symbol. label_step _ _ now symbol op kind;
+    is_alone = rw kind refl;
+    falls = rw kind refl;
+    is_next = (refl, refl);
+    passes = λ _ shows empty.
+        passes_to it.setup following shows (cc only kind)
+          (leads_on it.setup now.position (rw kind refl) (rw kind refl) (cc only kind)) (inl omega)
+          shows.has_thread_pointer (rw empty refl);
+  }
+  binding (inr kind) = record {
+    later = record following {
+      values = λ index. cond (ltb index now.position) (now.values index) none;
+    };
+    steps = λ symbol. loop_step _ _ now symbol op kind;
+    is_alone = rw kind refl;
+    falls = rw kind refl;
+    is_next = (refl, refl);
+    passes = λ _ shows empty. record {
+      leads = leads_on it.setup now.position (rw kind refl) (rw kind refl) (cc only kind);
+      goes_on = shows.goes_on;
+      base = refl;
+      thread_pointer = shows.has_thread_pointer;
+      variables = refl;
+      incoming = λ _. refl;
+      outgoing = empty;
+      values = λ _ _ found. grind_qf only found;
+      are_later = λ _ beyond. inl (grind_qf only beyond);
+    };
+  }
+
+  -- After a jump to the label, or after the lines before it.
+  pub after_landing : (rank : ℕ) (held : Held) (bytes : Bytes) (cpu : Cpu Registers)
+      → (op.kind ≡ Kind.Label) ⊎ (op.kind ≡ Kind.Loop)
+      → (it.selected.is_reached (suc now.position) ≡ true) × (after ≡ settled) × (now.sent ≡ none)
+      → IsAtLine it (line_of it (suc now.position)) settled now cpu
+      → Stack.Shows (frame it) bytes cpu
+      → 2 * (length it.setup.program.ops - now.position) + 40 ≤ rank
+      → Acts it (Midway it) rank now held bytes cpu
+  after_landing rank held bytes cpu kind (reached, waits, unsent) is_at shows ranked =
+      let bound = binding kind in
+      let memory = seen it held bytes in
+      let inside = is_inside it.setup.program now.position (grind_qf only kind) in
+      elim (acts_alone it.setup.program it.setup.placement now memory _ is_at.shows.goes_on
+        bound.is_alone (bound.steps _)) [
+          | inl halts ↦ rw halts tt
+          | inr done ↦
+              rw (done.acts, ← some-injective _ _ done.is_found)
+                λ _ _ _ _.
+                  let quietly = forgets_incoming it.setup is_at.shows in
+                  Runs.arrives (
+                    moves_on it now.position inside (Midway it) rank 0 (λ _. bound.later) (λ _. 0)
+                      bytes is_at.core cpu (omega only ranked)
+                      (bound.is_next.0, bound.is_next.1 ∙ unsent) (reached, waits)
+                      (is_at.is_open, matches_shown it is_at.is_shown shows)
+                      (shows_passed it.setup quietly (bound.passes _ quietly done.sends_nothing))
+                      is_at.is_shown)
+        ]
+
+  pub at_label :
+      (op.kind ≡ Kind.Label) ⊎ (op.kind ≡ Kind.Loop)
+      → EndsWith it.setup lines [ here op.c ] (Settles it.setup now.position false before)
+      → after ≡ settled
+      → StepsFrom it now
+  at_label kind (first, has_lines, settles) waits rank held bytes cpu avoids start =
+      let bound = binding kind in
+      let memory = seen it held bytes in
+      let core = start.is_at.core in
+      let opened = start.is_at.is_open in
+      let matches = matches_shown it start.is_at.is_shown start.shows in
+      let ends = ends_in it now.position start.is_inside first (here op.c) has_lines in
+      let is_empty = (it.behaves.each _ (here op.c) ends.is_at tt).1 in
+      elim (acts_alone it.setup.program it.setup.placement now memory _ start.is_at.shows.goes_on
+        bound.is_alone (bound.steps _)) [
+          | inl halts ↦ rw halts tt
+          | inr done ↦
+              rw (done.acts, ← some-injective _ _ done.is_found)
+                λ readable writable within grants.
+                  (leads_by_lines it {count = 0} now memory core settles ends.first_are_at
+                      (ap is_some start.has_not_sent) start.is_at.shows
+                      (sees it opened held bytes readable writable avoids within grants matches)
+                      done.sends_nothing
+                      λ new (shows, keeps). record {
+                        out = λ count last _ shown. Runs.arrives (
+                            moves_on it now.position start.is_inside (Midway it) rank count
+                              (λ _. bound.later) (λ _. 0) bytes new last
+                              (omega only start.is_ranked)
+                              (bound.is_next.0, bound.is_next.1 ∙ start.has_not_sent)
+                              (it.selected.falls now.position start.is_reached bound.falls
+                                  λ table. grind_qf only (table.0, kind),
+                                waits)
+                              (still_open it opened held bytes avoids _ new memory keeps,
+                                still_matches it opened held bytes avoids _ new memory keeps
+                                  matches)
+                              (shows_passed it.setup shows
+                                (bound.passes new shows done.sends_nothing))
+                              (rw (← ends.is_last, is_empty) shown));
+                      }).out
+                    0 cpu omega start.is_at.is_shown
+        ]
+
+  -- ## Jumps
+
+  abbrev pub IsAhead : (line label : ℕ) → Type 0
+  IsAhead line label = (later : ℕ) × (line < later) × (get_elem? it.lines later ≡ some (here label))
+
+  abbrev pub at_target : (to : ℕ) → State
+  at_target to = record following { position = to }
+
+  pub passes_target : (to : ℕ) (core : Core)
+      → now.outgoing ≡ []
+      → jumps op ≡ true
+      → target it.setup.program now.position op.c ≡ some to
+      → IsLanding it now.position to
+      → Shows it.setup settled core quiet
+      → Passes it.setup core quiet (at_target to)
+  passes_target to _ empty is_jump found there shows =
+      passes_to it.setup (at_target to) shows (grind_qf only is_jump)
+        (leads_to_target it.setup now.position to is_jump found)
+        (elim there.direction [
+          | inl (forward, _) ↦ inl forward
+          | inr (_, at_loop) ↦ inr (op.c, at_loop)
+        ])
+        shows.has_thread_pointer (rw empty refl)
+
+  mod _ (rank : ℕ) (bytes : Bytes) (readable writable : ℕ → Bool) where
+    abbrev pub LeadsTo : State → (count address : ℕ) → Core → Type 0
+    LeadsTo later =
+        Leads (processor it) readable writable
+          (HoldsNext (frame it) (function it) (Holds it (Midway it)) rank (λ _. later) bytes)
+
+    -- From the label's address.
+    pub lands : (to line count : ℕ) (core : Core)
+        → (now.position < length it.setup.program.ops)
+          × (count ≡ 0 → 2 * (length it.setup.program.ops - now.position) + 40 ≤ rank)
+        → (now.sent ≡ none) × (now.outgoing ≡ [])
+        → jumps op ≡ true
+        → target it.setup.program now.position op.c ≡ some to
+        → IsLanding it now.position to
+        → IsOpen it core × Matches it bytes core
+        → Shows it.setup settled core quiet
+        → (0 < count) ⊎ (suc line ≡ line_of it (suc now.position)) × IsAhead line op.c
+        → LeadsTo (at_target to) count (it.behaves.label op.c) core
+    lands to line count core (inside, ranked) (unsent, empty) is_jump found there (opened, matches)
+          shows why =
+        record {
+          out = λ more cpu grows shown.
+              let new_rank = 2 * (length it.setup.program.ops - to) + 40 in
+              let falls : (0 < more) ⊎ (new_rank < rank) = elim why [
+                | inl ran ↦ inl (omega only (ran, grows))
+                | inr (is_last, (later, ahead, is_here)) ↦
+                    let forward =
+                      ahead_is_forward it now.position to line later inside there is_last ahead
+                        is_here in
+                    omega only (forward, inside, ranked, grows)
+              ] in
+              let direction = there.direction in
+              let passes = passes_target to core empty is_jump found there shows in
+              Runs.arrives (λ _. 0, new_rank, falls, (shows_matched it shown matches,
+                inl (omega,
+                  landing (grind_qf only direction) (there.is_reached.0, there.is_reached.1, unsent)
+                    record {
+                      core = core;
+                      is_shown = rw (← there.address) shown;
+                      is_open = opened;
+                      shows = shows_passed it.setup shows passes;
+                    })));
+        }
+
+  at_last : {A B C : Type 0} → B → A ⊎ C → A ⊎ B × C
+  at_last _ (inl first) = inl first
+  at_last last (inr ahead) = inr (last, ahead)
+
+  abbrev EndsAhead : (line : ℕ) → Type 0
+  EndsAhead line = (suc line ≡ line_of it (suc now.position)) × IsAhead line op.c
+
+  at_some :
+      {A B : Type 0} → (B → (line : ℕ) × EndsAhead line) → A ⊎ B → (line : ℕ) × (A ⊎ EndsAhead line)
+  at_some _ (inl first) = (0, inl first)
+  at_some found (inr ahead) = let (line, is) = found ahead in (line, inr is)
+
+  pub jump_found : (own : Move)
+      → jumping it.setup.program it.setup.placement now op.c ≡ some own
+      → (to : ℕ) × (target it.setup.program now.position op.c ≡ some to)
+        × (own ≡ goes_to (at_target to))
+  jump_found own found =
+      let (to, is_target, same) = bind_found _ _ found in
+      (to, is_target, sym (some-injective _ own same))
+
+  pub at_jump :
+      op.kind ≡ Kind.Jump
+      → EndsWith it.setup lines [ jump op.c ] (Settles it.setup now.position false before)
+      → StepsFrom it now
+  at_jump kind (first, has_lines, settles) rank held bytes cpu avoids start =
+      let memory = seen it held bytes in
+      let core = start.is_at.core in
+      let opened = start.is_at.is_open in
+      let matches = matches_shown it start.is_at.is_shown start.shows in
+      let ends = ends_in it now.position start.is_inside first (jump op.c) has_lines in
+      let is_jump : jumps op ≡ true = rw kind refl in
+      elim (acts_alone it.setup.program it.setup.placement now memory
+        (jumping it.setup.program it.setup.placement now op.c) start.is_at.shows.goes_on
+        (rw kind refl) (jump_step _ _ now _ op kind)) [
+          | inl halts ↦ rw halts tt
+          | inr done ↦
+              let (to, found, own) = jump_found done.own done.is_found in
+              let there = is_landing it now.position to start.is_reached is_jump found in
+              rw (done.acts, own)
+                λ readable writable within grants.
+                  (leads_by_lines it {count = 0} now memory core settles ends.first_are_at
+                      (ap is_some start.has_not_sent) start.is_at.shows
+                      (sees it opened held bytes readable writable avoids within grants matches)
+                      done.sends_nothing
+                      λ new (shows, keeps).
+                        leads_by_jump it (IsAhead _) (jump op.c) op.c _ _ (it.behaves.label op.c)
+                          (it.behaves.each _ (jump op.c) ends.is_at there.is_bound) shows.fits refl
+                          (inl refl)
+                          λ count _ why.
+                            lands rank bytes readable writable to _ count new
+                              (start.is_inside, λ _. start.is_ranked)
+                              (start.has_not_sent, done.sends_nothing) is_jump found there
+                              (still_open it opened held bytes avoids _ new memory keeps,
+                                still_matches it opened held bytes avoids _ new memory keeps
+                                  matches)
+                              shows (at_last ends.is_last why)).out
+                    0 cpu omega start.is_at.is_shown
+        ]
+
+  pub branch_goes : (to : ℕ)
+      → target it.setup.program now.position op.c ≡ some to
+      → (taken : Bool) (own : Move)
+      → cond taken (jumping it.setup.program it.setup.placement now op.c) (some (goes_to following))
+        ≡ some own
+      → own ≡ goes_to (cond taken (at_target to) following)
+  branch_goes _ found true own chosen = sym (some-injective _ own (rw found at chosen))
+  branch_goes _ _ false own chosen = sym (some-injective _ own chosen)
+
+  pub falls_through :
+      op.kind ≡ Kind.Branch
+      → (core : Core) → Shows it.setup settled core quiet
+      → now.outgoing ≡ []
+      → Passes it.setup core quiet following
+  falls_through kind _ shows empty =
+      passes_to it.setup following shows (cc only kind)
+        (leads_on it.setup now.position (rw kind refl) (rw kind refl) (cc only kind)) (inl omega)
+        shows.has_thread_pointer (rw empty refl)
+
+  has_no_entry : (first last : List Line) (label : ℕ)
+      → all is_straight first ≡ true
+      → ¬ IsIn (entry label) last
+      → ¬ IsIn (entry label) (first ++ last)
+  has_no_entry [] _ _ _ none_last found = none_last found
+  has_no_entry (line ∷ _) _ _ straight _ (inl same) =
+      let is_first : is_straight line ≡ true = grind_qf only straight in
+      cc only (rw (← same) at is_first)
+  has_no_entry (_ ∷ rest) last label straight none_last (inr later) =
+      has_no_entry rest last label (grind_qf only straight) none_last later
+
+  -- The branch is the last line that has code.
+  record Branches (first : List Line) : Type 0 where
+    first_are_at : AreAt it (line_of it now.position) first
+    is_at :
+        get_elem? it.lines (line_of it now.position + length first)
+        ≡ some (branch (condition_of op.x) op.c)
+    is_last :
+        it.behaves.address (suc (line_of it now.position + length first))
+        ≡ it.behaves.address (line_of it (suc now.position))
+    is_ahead : IsAhead (line_of it now.position + length first) op.c → (line : ℕ) × EndsAhead line
+    is_reached : it.selected.is_reached (suc now.position) ≡ true
+
+  by_branch : (first : List Line)
+      → op.kind ≡ Kind.Branch
+      → Tests it.setup now.position false before first op
+      → after ≡ settled
+      → (now.position < length it.setup.program.ops
+          → it.selected.is_reached now.position ≡ true
+          → Branches first)
+      → StepsFrom it now
+  by_branch first kind tests waits branches rank held bytes cpu avoids start =
+      let memory = seen it held bytes in
+      let core = start.is_at.core in
+      let opened = start.is_at.is_open in
+      let matches = matches_shown it start.is_at.is_shown start.shows in
+      let line = branch (condition_of op.x) op.c in
+      let ends = branches start.is_inside start.is_reached in
+      let is_jump : jumps op ≡ true = rw kind refl in
+      let (to, found) = it.setup.is_shaped.jumps_land op.c now.position (grind_qf only kind) in
+      let there = is_landing it now.position to start.is_reached is_jump found in
+      elim (acts_alone it.setup.program it.setup.placement now memory _ start.is_at.shows.goes_on
+        (rw kind refl) (branch_step _ _ now _ op kind)) [
+          | inl halts ↦ rw halts tt
+          | inr done ↦
+              let (taken, tested, chosen) =
+                bind_found (test it.setup.program it.setup.placement now op) _ done.is_found in
+              let acts =
+                done.acts ∙ ap (λ own. perform own memory) (branch_goes to found taken _ chosen) in
+              rw acts λ readable writable within grants.
+                (leads_by_lines it {count = 0} now memory core tests ends.first_are_at
+                    (ap is_some start.has_not_sent) start.is_at.shows
+                    (sees it opened held bytes readable writable avoids within grants matches)
+                    (_, _, acts)
+                    λ new (flags, shows, keeps).
+                      let still : IsOpen it new × Matches it bytes new =
+                        (still_open it opened held bytes avoids _ new memory keeps,
+                          still_matches it opened held bytes avoids _ new memory keeps matches) in
+                      let next =
+                        it.behaves.address (suc (line_of it now.position + length first)) in
+                      leads_by_jump it (IsAhead _) line op.c _ next
+                        (cond taken (it.behaves.label op.c) next)
+                        (it.behaves.each _ line ends.is_at there.is_bound) shows.fits
+                        (rw (flags, tested) refl) grind_qf
+                        λ count _ why.
+                          elim taken
+                            as (λ b.
+                              LeadsTo rank bytes readable writable (cond b (at_target to) following)
+                                count (cond b (it.behaves.label op.c) next) new) [
+                                  | true ↦
+                                      let (last, how) = at_some ends.is_ahead why in
+                                      lands rank bytes readable writable to last count new
+                                        (start.is_inside, λ _. start.is_ranked)
+                                        (start.has_not_sent, done.sends_nothing) is_jump found there
+                                        still shows how
+                                  | false ↦ record {
+                                    out = λ more last _ shown. Runs.arrives (
+                                        moves_on it now.position start.is_inside (Midway it) rank
+                                          more (λ _. following) (λ _. 0) bytes new last
+                                          (omega only start.is_ranked) (refl, start.has_not_sent)
+                                          (ends.is_reached, waits) still
+                                          (shows_passed it.setup shows
+                                            (falls_through kind new shows done.sends_nothing))
+                                          (rw (← ends.is_last) shown));
+                                  }
+                                ]).out
+                  0 cpu omega start.is_at.is_shown
+        ]
+
+  pub at_branch :
+      op.kind ≡ Kind.Branch
+      → EndsWith it.setup lines
+          [ branch (condition_of op.x) op.c ]
+          (λ first. Tests it.setup now.position false before first op)
+      → after ≡ settled
+      → StepsFrom it now
+  at_branch kind (first, has_lines, tests) waits =
+      by_branch first kind tests waits λ inside reached.
+        let ends = ends_in it now.position inside first _ has_lines in
+        record {
+          first_are_at = ends.first_are_at;
+          is_at = ends.is_at;
+          is_last = ap it.behaves.address ends.is_last;
+          is_ahead = λ ahead. (_, (ends.is_last, ahead));
+          is_reached = it.selected.falls now.position reached (rw kind refl) λ (_, label, entered).
+              has_no_entry first _ label tests.are_straight (grind_qf only)
+                (rw has_lines at entered);
+        }
+
+  pub at_mark :
+      op.kind ≡ Kind.Branch
+      → EndsWith it.setup lines
+          [ branch (condition_of op.x) op.c, here (mark it.setup now.position) ]
+          (λ first. Tests it.setup now.position false before first op)
+      → after ≡ settled
+      → StepsFrom it now
+  at_mark kind (first, has_lines, tests) waits = by_branch first kind tests waits λ inside reached.
+      let test = branch (condition_of op.x) op.c in
+      let label = here (mark it.setup now.position) in
+      let line = line_of it now.position + length first in
+      let listed =
+        subst (AreAt it (line_of it now.position)) has_lines (own_are_at it now.position inside) in
+      let last = back_is_at it _ first [ test, label ] listed in
+      let marked = head_is_at it (suc line) label [] (tail_is_at it line test [ label ] last) in
+      let ends : suc (suc line) ≡ line_of it (suc now.position) =
+        omega only (next_line_is it now.position, ap length has_lines,
+          length-append first [ test, label ]) in
+      let (to, found) = it.setup.is_shaped.jumps_land op.c now.position (grind_qf only kind) in
+      let bound = target_is_bound it.setup.program now.position op.c to found in
+      record {
+        first_are_at = front_is_at it _ first [ test, label ] listed;
+        is_at = head_is_at it line test [ label ] last;
+        is_last = rw (← ends) (sym (it.behaves.each _ label marked tt).1);
+        is_ahead = λ (later, ahead, is_here).
+            let other : ¬ (later ≡ suc line) = λ same.
+              let named : op.c ≡ mark it.setup now.position =
+                cc only (rw same at is_here, marked) in
+              omega only (named, is_unmarked it.setup to op.c (grind_qf only bound)) in
+            (suc line, (ends, (later, omega only (ahead, other), is_here)));
+        is_reached = it.selected.falls now.position reached (rw kind refl) λ (_, own, entered).
+            has_no_entry first _ own tests.are_straight (grind_qf only) (rw has_lines at entered);
+      }
+
+  pub acts_stuck :
+      op.kind ≡ Kind.Unreachable
+      → now.gives_up ≡ false
+      → (rank : ℕ) (held : Held) (bytes : Bytes) (cpu : Cpu Registers)
+      → Acts it (Midway it) rank now held bytes cpu
+  acts_stuck kind goes_on rank held bytes cpu =
+      elim (acts_alone it.setup.program it.setup.placement now (seen it held bytes) none goes_on
+        (rw kind refl) (unreachable_step _ _ now _ op kind)) [
+          | inl halts ↦ rw halts tt
+          | inr done ↦ absurd (cc only done.is_found)
+        ]
+
+  pub at_unreachable : op.kind ≡ Kind.Unreachable → StepsFrom it now
+  at_unreachable kind rank held bytes cpu _ start =
+      acts_stuck kind start.is_at.shows.goes_on rank held bytes cpu

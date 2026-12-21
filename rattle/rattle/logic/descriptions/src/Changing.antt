@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for a function whose spec binds its thread's account, such as one that returns a lock's
+-- guard or a thread's handle, or takes one.
+
+mod Changing {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleDescriptions.Callable {𝓁} use Callable, Regions, call_at, clauses_at, on_models, row_at
+from RattleDescriptions.Calls use Floor, ThisCall, Wanted
+from RattleDescriptions.Clauses {𝓁} use Arguments, Clauses, farguments, fensures*, fleft, frequires*
+from RattleDescriptions.Function {𝓁} use
+    Constraint, FunctionContract, Offer, bounds_at, callee_at, method_has, permissions_if
+from RattleDescriptions.Mode {𝓁} use
+    Effects, IfSettling, SettlesInDebt, needs_to_change, ranked_as, settling_floor
+from RattleDescriptions.Rows {𝓁} use IsInReach
+from RattleDescriptions.Spec {𝓁} use
+    SpecifiedFunction, SpecifiedInstance, contract_from, written_change_at
+from RattleDescriptions.Use {𝓁} use Reach, Use, offered
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee, from_values
+from RattleOwnership.Builtin {𝓁} use spread
+from RattleOwnership.Formula {𝓁} use Row, fown, ftrue, ◌⋆◌
+from RattleOwnership.Formula.Binders use fobservation, fsome
+from RattleOwnership.Model use Model
+from RattleSpecs.Accounts use Account, account_of
+from RattleSpecs.Bounds {𝓁} use provided
+from RattleSpecs.Exports.OneTriple {𝓁} use one_triple_each
+from RattleSpecs.Forms.Header {𝓁, 𝓁} use allowed
+from RattleSpecs.Forms.Needs use AllFrom, Offers
+from RattleSpecs.Markers {𝓁} use Markers
+from RattleSpecs.Owing {𝓁, 𝓁} use Changing, changing_spec
+from std.Bool use Bool, false, true
+from std.List use []
+from std.Path use ◌≡◌
+
+-- These take the place of a callable's plain clauses.
+pub record Change (Ghost : Type 𝓁) : Type (𝓁 + 1) where
+  pub Requires : Ghost → (before : Account) → ThisCall → Model → Type 𝓁
+  pub Ensures :
+      Ghost → (before : Account) → ThisCall → (arguments result : Model) (after : Account) → Type 𝓁
+  pub IsTotal : Ghost → (before : Account) → ThisCall → Model → Type 𝓁
+  pub Allows : Ghost → ThisCall → Model → Effects
+  -- Its partial triple may be called in debt.
+  pub ServesInDebt : Ghost → Type 0
+
+mod _ (c : Callable) (change : Change c.Ghost) where
+  -- What a call asks of a thread that has this account.
+  abbrev pub entered_with : Account → Callable
+  entered_with before = record c {
+    stated = λ x. record (c.stated x) {
+      Requires = change.Requires x before;
+      Ensures = λ _ _ _. Unit {𝓁};
+      IsTotal = change.IsTotal x before;
+      Allows = change.Allows x;
+    };
+  }
+
+  mod _ (wanted : Wanted) (floor : Floor) where
+    abbrev pub clauses_from : (settles : Bool) → c.Ghost → (before : Account) → Clauses
+    clauses_from settles x before =
+        clauses_at ((entered_with before).stated x) wanted (settling_floor settles floor)
+
+    -- The caller names its account, and the callee picks the next.
+    abbrev pub changing_at : (settles : Bool) → Changing
+    changing_at settles = record {
+      contract = record {
+        parameters = c.parameters;
+        result = c.result;
+        Ghost = Arguments c.Ghost × Account;
+        arguments = λ (a, _). from_values (spread (c.stated a.ghost).parameters a.values);
+        fold = λ _. (needs_to_change settles wanted floor).fold;
+        during = λ (a, before). (clauses_from settles a.ghost before).during;
+        Suits = λ (a, before) t.
+            Offers (needs_to_change settles wanted floor) t
+            × SettlesInDebt settles t.owes
+            × (account_of t ≡ before)
+            × IfSettling settles (change.ServesInDebt a.ghost);
+        pre = λ (a, before).
+            farguments c.receiver (c.stated a.ghost).parameters a.models a.values
+            ⋆ fobservation ((clauses_from settles a.ghost before).Requires a.models)
+            ⋆ frequires* a c.starred;
+        post = λ _ _. ftrue;
+      };
+      Outcome = Account;
+      after = λ _ new _. new;
+      post = λ (a, before) new v. fsome Model λ m.
+          let it = c.stated a.ghost in
+          let this = call_at wanted (settling_floor settles floor) in
+          fleft c.receiver it.parameters a.values (fown it.result m v)
+          ⋆ fobservation (λ π. change.Ensures a.ghost before (this π) a.models m new)
+          ⋆ fensures* a c.starred m v;
+    }
+
+  abbrev pub LeavesAlone : c.Ghost → Account → ThisCall → (arguments : Model) → Type 𝓁
+  LeavesAlone x before this m =
+      change.Requires x before this m
+      × ((result : Model) (after : Account)
+          → change.Ensures x before this m result after
+          → before ≡ after)
+
+  -- Where it leaves the account alone, it is called like any other function.
+  abbrev pub unchanging : Callable
+  unchanging = record c {
+    stated = λ x. record (c.stated x) {
+      Requires = λ this m. (before : Account) → before.owes ≡ [] → LeavesAlone x before this m;
+      Ensures = λ this m result. (it : Account) × change.Ensures x it this m result it;
+      IsTotal = λ this m.
+          (before : Account)
+          → AllFrom this.lock_limit before.owes
+          → LeavesAlone x before this m × change.IsTotal x before this m;
+      Allows = change.Allows x;
+    };
+  }
+
+-- A bound whose method may have a triple on the account, in place of its plain ones. In debt, only its total triple
+-- serves.
+abbrev pub method_changes :
+    (witness : Concrete) (trait index : ℕ) (c : Callable) (is_given : Bool) → Change c.Ghost → Constraint
+method_changes witness trait index c is_given change =
+    method_has witness trait index c is_given
+      λ wanted own. changing_spec (changing_at c change wanted own false)
+
+pub record ChangingContract : Type (𝓁 + 2) where
+  pub function : FunctionContract
+  pub change :
+      (D : Declarations) (g : function.Generics) → Change (function.at_generics D g).callable.Ghost
+
+mod _ (f : ChangingContract) (D : Declarations) (markers : Markers) where
+  abbrev pub with_premises : f.function.Generics → Wanted → (witnesses : Floor) → Row → Row
+  with_premises g wanted witnesses row =
+      let constraints = (f.function.at_generics D g).constraints in
+      allowed (permissions_if f.function.is_confined)
+        (provided (bounds_at ⦃D = D⦄ markers wanted.is_total witnesses constraints) row)
+
+  pub data HasChanges (IsEnough : Wanted → (witnesses own : Floor) → Type 0)
+      : Callee → Row → Type (𝓁 + 1) where
+    -- A caller that settles wants the partial triple. The row for a total one only asks for more.
+    to_change : (g : f.function.Generics) (wanted : Wanted) (witnesses own : Floor) (settles : Bool)
+        → IsEnough (ranked_as settles wanted) witnesses own
+        → HasChanges IsEnough (callee_at f.function D g) (
+            with_premises g wanted witnesses (
+              changing_spec (
+                changing_at
+                  (f.function.at_generics D g).callable
+                  (f.change D g)
+                  wanted own settles)))
+    to_leave_alone : (g : f.function.Generics) (wanted : Wanted) (witnesses own : Floor)
+        → IsEnough wanted witnesses own
+        → HasChanges IsEnough (callee_at f.function D g) (
+            with_premises g wanted witnesses
+              (row_at (unchanging (f.function.at_generics D g).callable (f.change D g)) wanted own))
+
+unfoldable pub changing_offer : ChangingContract → Reach → Offer
+changing_offer f reach D markers rank =
+    one_triple_each (HasChanges f D markers (IsInReach reach rank))
+
+abbrev pub calls_changing : Reach → ChangingContract → Use
+calls_changing reach f = offered reach f.function.id 2 (changing_offer f reach)
+
+-- ---- Reading them off a spec
+
+abbrev pub change_from_spec : (it : SpecifiedInstance) → Change (Regions × it.Ghost)
+change_from_spec it =
+    let rule = λ (g : Regions × it.Ghost). written_change_at it.Ghost (it.conjuncts g.0) g.1 in
+    record {
+      Requires = λ g before this.
+          on_models (it.parameters g.0) (Type 𝓁) ((rule g).requires before this) this.ends;
+      Ensures = λ g before this m r.
+          let T = it.result g.0 in
+          on_models (it.parameters g.0) (T.Value → Account → Type 𝓁) ((rule g).ensures before this)
+            this.ends m (T.decode this.ends r);
+      IsTotal = λ g before this.
+          on_models (it.parameters g.0) (Type 𝓁) ((rule g).total_if before this) this.ends;
+      Allows = λ g this. on_models (it.parameters g.0) Effects ((rule g).allows this) this.ends;
+      ServesInDebt = λ g. (rule g).serves_in_debt ≡ true;
+    }
+
+abbrev pub changes_from : SpecifiedFunction → ChangingContract
+changes_from f = record {
+  function = contract_from f;
+  change = λ D g. change_from_spec (f.at_generics D g);
+}

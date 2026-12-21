@@ -1,0 +1,340 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The registers that a VMCB holds. APM 2 15.5, 15.23, 15.25.4 and 15.37.
+use X86.Base.Address.{PAddr, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Config.Choice.Choice.{oddVmcb, svmEffectsFree, svmReportsFree}
+use X86.Config.Config.{CpuModel, CpuModel-asReported, CpuModel-has, CpuModel-signExtend}
+use X86.Config.Feature.{cetSs, lbrStack, specCtrlVirt}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqBits, eqNat, false, mulNat, none, subNat, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.System.DebugReg
+use X86.Insn.System.DebugReg.{DebugReg}
+use X86.Machine.Request.{PlatformReq}
+use X86.Msr.DebugMsr
+use X86.Msr.Masks.{disturb, high32}
+use X86.Msr.MsrRule.{specCtrl}
+use X86.Msr.PlatformMsr
+use X86.Msr.SyscallMsr
+use X86.Msr.SyscallMsr.{SyscallMsr}
+use X86.Msr.SyscallMsr.SyscallMsr.{
+  cstar, fmask, kernelGsBase, lstar, star, sysenterCs, sysenterEip, sysenterEsp,
+}
+use X86.Sem.Breakpoint.{resetDue}
+use X86.Sem.Fault.{stuckIf, stuckUnless}
+use X86.Sem.PageRoot.{badPdptes, pdptes}
+use X86.Sem.SegmentLoad.{dropSegment, setSegment}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyOf, askPlatform, cpu, maybe, modifyRegs, pure, regs, showsIf, startRegs, unlessShown,
+  when, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{clearUpperRsp}
+use X86.State.Cet.{CetControl-ofBits, CetControl-toBits}
+use X86.State.Control.{
+  Cr0-ofBits, Cr0-toBits, Cr0-unused, Cr3-ofBits, Cr3-toBits, Cr4-ofBits, Cr4-toBits, Efer-known,
+  Efer-toBits, Flags-ofBits, SystemFlags-ofBits,
+}
+use X86.State.Debug.{DebugCtl-ofBits, DebugCtl-toBits, Dr6-toBits, Dr7-ofBits, Dr7-toBits}
+use X86.State.Descriptor
+use X86.State.Mode.{Regs-in64BitMode, Regs-inV86Mode}
+use X86.State.Paging.{Paging}
+use X86.State.Regs
+use X86.State.Regs.{InterruptShadow, Regs, Seg, eqGpr}
+use X86.State.Regs.Gpr.{rax, rsp}
+use X86.State.Segment
+use X86.State.Segment.{CodeSize, Selector-isNull, SystemSegment-empty, eqCodeSize, ring0, ring3}
+use X86.State.SvmState.{SvmGuest, Vmcb}
+use X86.State.Virt.VirtMode.{svmGuest}
+use X86.State.Vmcb
+use X86.Std.List
+use X86.Virt.Common.{Virt-orAny, Virt-setMode, Virt-setVirt}
+use X86.Virt.Rights.{Segment-usable, Virt-system}
+use X86.Virt.Svm.Branch.{Virt-branchRecord, Virt-readBranch}
+use X86.Virt.Svm.Slot.{
+  Vmcb-Slot, Vmcb-codeAttributes, Vmcb-dataSlots, Vmcb-descriptor, Vmcb-heldRights, Vmcb-loadLike,
+  Vmcb-namesSystem, Vmcb-pack, Vmcb-readData, Vmcb-readSegment, Vmcb-readSystem, Vmcb-readTable,
+  Vmcb-savedSegment, Vmcb-savedTable, Vmcb-segmentSlots, Vmcb-storeSlots, Vmcb-tableSlots,
+  Vmcb-unobserved, Vmcb-words,
+}
+
+unfoldable pub Vmcb-slotsIf : (b : Bool) (xs : List Vmcb-Slot) → List Vmcb-Slot
+Vmcb-slotsIf b xs = if b then xs else []
+
+unfoldable pub Vmcb-speculation : Sem (List Vmcb-Slot)
+Vmcb-speculation = do
+  if ! CpuModel-has (← cpu) specCtrlVirt then pure [] else do
+    pure (Vmcb-words [ (Vmcb.Save-specCtrl, (← Virt-orAny (← PlatformMsr.setting specCtrl))) ])
+
+unfoldable pub Vmcb-branchFields : List Nat
+Vmcb-branchFields = List.map (λ x. Vmcb.Save-brFrom + 8 * x) (List.range 4)
+
+unfoldable pub Vmcb-branchSlots : (v : Vmcb) → Sem (List Vmcb-Slot)
+Vmcb-branchSlots v = do
+  if ! Vmcb.swapsBranches v then pure [] else do
+    records ← Sem.mapM Virt-readBranch (List.range 4)
+    pure (Vmcb-words (
+          (Vmcb.Save-debugCtl, DebugCtl-toBits (← regs).debug.debugCtl)
+          ∷ List.zip Vmcb-branchFields records))
+
+-- The registers that VMRUN and #VMEXIT exchange under the controls `v`.
+unfoldable pub Vmcb-exchanged : (v : Vmcb) → Sem (List Vmcb-Slot)
+Vmcb-exchanged v = do
+  r ← regs
+  pure (
+      Vmcb-segmentSlots Vmcb.Save-cs (Virt-system r.cs) (Vmcb-codeAttributes r)
+      ++ List.flatMap Vmcb-dataSlots
+          [ (Vmcb.Save-es, r.es), (Vmcb.Save-ss, r.ss), (Vmcb.Save-ds, r.ds) ]
+      ++ Vmcb-tableSlots Vmcb.Save-gdtr r.gdtr
+      ++ Vmcb-tableSlots Vmcb.Save-idtr r.idtr
+      ++ record { offset = Vmcb.Save-cpl; bytes = 1; value = Bits.zext 64 r.cpl }
+        ∷ Vmcb-words [
+          (Vmcb.Save-efer, Efer-toBits r.efer),
+          (Vmcb.Save-cr0, Cr0-toBits r.cr0),
+          (Vmcb.Save-cr2, r.cr2),
+          (Vmcb.Save-cr3, Cr3-toBits r.cr3),
+          (Vmcb.Save-cr4, Cr4-toBits r.cr4),
+          (Vmcb.Save-dr6, Dr6-toBits r.debug.dr6),
+          (Vmcb.Save-dr7, Dr7-toBits r.debug.dr7),
+          (Vmcb.Save-rflags, Regs.rflags r),
+          (Vmcb.Save-rip, r.rip),
+          (Vmcb.Save-rsp, Table.get r.gpr rsp),
+          (Vmcb.Save-rax, Table.get r.gpr rax),
+        ]
+      ++ Vmcb-slotsIf (CpuModel-has (← cpu) cetSs) (
+          Vmcb-words [
+            (Vmcb.Save-sCet, CetControl-toBits r.cet.kernel),
+            (Vmcb.Save-ssp, r.ssp),
+            (Vmcb.Save-isstAddr, r.cet.isstAddr),
+          ])
+      ++ Vmcb-slotsIf (Vmcb.nests v) (Vmcb-words [ (Vmcb.Save-pat, r.pat) ])
+      ++ (← Vmcb-branchSlots v)
+      ++ (← Vmcb-speculation))
+
+-- The places of the stack of branch records. Older processors may keep samples of branches in any
+-- later word but SPEC_CTRL. Neither is modelled, so an exit scrambles them.
+unfoldable pub Vmcb-branchStackSlots : (c : CpuModel) → List Vmcb-Slot
+Vmcb-branchStackSlots c =
+    let places : Nat → Nat → List Vmcb-Slot =
+      λ first count. Vmcb-words (List.map (λ x. (first + 8 * x, 0 # 64)) (List.range count)) in
+    let later = places Vmcb.Save-debugExtnCtl ((pageBytes - Vmcb.Save-debugExtnCtl) / 8) in
+    if CpuModel-has c lbrStack
+    then places Vmcb.Save-debugExtnCtl 1 ++ places Vmcb.Save-branchStack 33
+    else List.filter (λ x. x.offset != Vmcb.Save-specCtrl) later
+
+-- A record whose seven top bits are equal usually stays whole.
+unfoldable pub Vmcb-loadedBranch : (x : Bits 64) → Sem (Bits 64)
+Vmcb-loadedBranch x = do
+  let plain = Bits.field x 57 7 == 0 || Bits.field x 57 7 == 127
+  if plain && ! (← showsIf svmReportsFree plain) then pure x else Virt-branchRecord x
+
+unfoldable pub Vmcb-restoreBranches : (s : Vmcb) → Sem Unit
+Vmcb-restoreBranches s = do
+  records ← Sem.mapM (λ field. Vmcb-loadedBranch (Vmcb.word s field)) Vmcb-branchFields
+  Virt-setVirt λ v. record v { branches = records }
+
+unfoldable pub Vmcb-restoreCet : (s : Vmcb) (c : CpuModel) (r : Regs) → Regs
+Vmcb-restoreCet s c r = record r {
+  ssp = CpuModel-signExtend c (Vmcb.word s Vmcb.Save-ssp);
+  cet.kernel = CetControl-ofBits (Vmcb.word s Vmcb.Save-sCet);
+  cet.isstAddr = CpuModel-signExtend c (Vmcb.word s Vmcb.Save-isstAddr);
+}
+
+-- Load from `s` what both directions load under the controls `v`.
+unfoldable pub Vmcb-restore : (v s : Vmcb) (c : CpuModel) (old : Regs) → Regs
+Vmcb-restore v s c old =
+    let r = if CpuModel-has c cetSs then Vmcb-restoreCet s c old else old in
+    let branches =
+      if Vmcb.swapsBranches v
+      then DebugCtl-ofBits (Vmcb.word s Vmcb.Save-debugCtl)
+      else r.debug.debugCtl in
+    record (resetDue false r) {
+      es = Vmcb-readData s c Vmcb.Save-es;
+      cs = Vmcb-readSegment s c Vmcb.Save-cs;
+      ss = Vmcb-readData s c Vmcb.Save-ss;
+      ds = Vmcb-readData s c Vmcb.Save-ds;
+      gdtr = Vmcb-readTable s c Vmcb.Save-gdtr;
+      idtr = Vmcb-readTable s c Vmcb.Save-idtr;
+      cr0 = record (Cr0-ofBits (Vmcb.word s Vmcb.Save-cr0)) {
+        spare = Vmcb.word s Vmcb.Save-cr0 &&& Cr0-unused;
+      };
+      efer = Efer-known (Vmcb.word s Vmcb.Save-efer);
+      cr3 = Cr3-ofBits (Vmcb.word s Vmcb.Save-cr3);
+      cr4 = Cr4-ofBits (Vmcb.word s Vmcb.Save-cr4);
+      pat = if Vmcb.nests v then Vmcb.word s Vmcb.Save-pat else r.pat;
+      flags = Flags-ofBits (Vmcb.word s Vmcb.Save-rflags);
+      systemFlags = SystemFlags-ofBits (Vmcb.word s Vmcb.Save-rflags);
+      rip = Vmcb.word s Vmcb.Save-rip;
+      cpl = Bits.slice s (8 * Vmcb.Save-cpl) 2;
+      gpr =
+          Table.set (Table.set r.gpr rsp (Vmcb.word s Vmcb.Save-rsp)) rax
+            (Vmcb.word s Vmcb.Save-rax);
+      debug = record r.debug { debugCtl = branches };
+      interruptShadow = InterruptShadow.none;
+      delivering = none;
+      monitored = [];
+    }
+
+-- LMA follows LME and PG, and VM counts only where it can.
+unfoldable pub Vmcb-guestRegs : (v : Vmcb) (c : CpuModel) (r : Regs) → Regs
+Vmcb-guestRegs v c r =
+    let s = Vmcb-restore v v c r in
+    let long = s.efer.lme && s.cr0.pg in
+    let control = record (Dr7-ofBits (Vmcb.word v Vmcb.Save-dr7)) { rtm = false } in
+    let vm = s.systemFlags.vm && s.cr0.pe && ! long in
+    record s {
+      efer.lma = long;
+      systemFlags.vm = vm;
+      cr2 = Vmcb.word v Vmcb.Save-cr2;
+      cpl = if ! s.cr0.pe then ring0 else if vm then ring3 else s.cpl;
+      debug =
+          DebugReg.assign c (Vmcb.word v Vmcb.Save-dr6) (record s.debug { dr7 = control })
+            DebugReg.dr6;
+      interruptShadow =
+          if Bits.bit (Vmcb.word v Vmcb.interruptShadow) 0
+          then InterruptShadow.sti
+          else InterruptShadow.none;
+    }
+
+-- Bit 11 of DR6 may stay set while bus locks do not trap, as after MOV.
+unfoldable pub Vmcb-trimDr6 : (r : Regs) → Sem Regs
+Vmcb-trimDr6 r =
+    if r.debug.dr6.noBusLock || r.debug.debugCtl.bld
+    then pure r
+    else anyOf r [ record r { debug.dr6.noBusLock = true } ]
+
+-- The upper half of RSP is usually cleared if the guest's code and stack have 32 bits, even if
+-- the stack is absent. With 16-bit code it may be.
+unfoldable pub Vmcb-trimStack : Sem Unit
+Vmcb-trimStack = do
+  r ← regs
+  when (! Regs-in64BitMode r && Bits.bit (Vmcb-heldRights r.ss) 14) do
+    if Segment.codeSize r.cs == CodeSize.code32
+        then unlessShown svmEffectsFree clearUpperRsp
+        else maybe clearUpperRsp
+
+-- The register may lack some of the bits that were loaded.
+unfoldable pub Vmcb-trimDebugCtl : Sem Unit
+Vmcb-trimDebugCtl = do
+  let x = DebugCtl-toBits (← regs).debug.debugCtl
+  kept ← disturb (x &&& ~~~ (DebugMsr.debugCtlRule (CpuModel-asReported (← cpu))).writable) x
+  modifyRegs λ r. record r { debug.debugCtl = DebugCtl-ofBits kept }
+
+unfoldable pub Vmcb-trimCr0 : Sem Unit
+Vmcb-trimCr0 = do
+  let spare = (← regs).cr0.spare
+  kept ← disturb spare spare
+  modifyRegs λ r. record r { cr0.spare = kept }
+
+-- VMRUN and VMLOAD can load attributes that no instruction would. A return to an outer level may
+-- keep or drop such a segment by its level and type alone.
+unfoldable pub Vmcb-afterReturn : (seg : Seg) → Sem Unit
+Vmcb-afterReturn seg = do
+  let old = Regs.segment (← startRegs) seg
+  let x = Vmcb-heldRights old
+  r ← regs
+  when
+      (! (Segment.readable old && Bits.bit x 4)
+        && Bits.ult (← startRegs).cpl r.cpl
+        && ! Regs-inV86Mode r)
+      do
+        if Bits.ule r.cpl (Bits.slice x 5 2) || Bits.field x 2 2 == 3
+            then maybe (setSegment seg old)
+            else when (Segment-usable old && Selector-isNull (Regs.segment r seg).selector)
+                (maybe (dropSegment seg))
+
+unfoldable pub Vmcb-hasBadPdpte : (r : Paging) → Sem Bool
+Vmcb-hasBadPdpte r = do pure (! List.isEmpty (← badPdptes r (← pdptes r)))
+
+unfoldable pub Vmcb-restoreSpeculation : (s : Vmcb) → Sem Unit
+Vmcb-restoreSpeculation s = do
+  when (CpuModel-has (← cpu) specCtrlVirt)
+      (askPlatform (PlatformReq.writeMsr (Bits.ofNat 32 specCtrl) (Vmcb.word s Vmcb.Save-specCtrl)))
+
+-- The MSRs that VMLOAD and VMSAVE move, in the order of the block.
+unfoldable pub Vmcb-syscallMsrs : List (SyscallMsr × Nat)
+Vmcb-syscallMsrs =
+    List.zipIdx [ star, lstar, cstar, fmask, kernelGsBase, sysenterCs, sysenterEsp, sysenterEip ]
+
+unfoldable pub Vmcb-vmsaveSlots : (r : Regs) → List Vmcb-Slot
+Vmcb-vmsaveSlots r =
+    List.flatMap Vmcb-dataSlots [ (Vmcb.Save-fs, r.fs), (Vmcb.Save-gs, r.gs) ]
+    ++ Vmcb-segmentSlots Vmcb.Save-ldtr r.ldtr (Vmcb-pack r.ldtr.accessRights)
+    ++ Vmcb-segmentSlots Vmcb.Save-tr r.tr.toSystemSegment (Vmcb-pack r.tr.accessRights)
+    ++ Vmcb-words
+        (List.map (λ x. (Vmcb.Save-star + 8 * x.1, SyscallMsr.read r x.0)) Vmcb-syscallMsrs)
+
+unfoldable pub Vmcb-execVmsave : (a : PAddr) → Sem Unit
+Vmcb-execVmsave a = do
+  r ← regs
+  Vmcb-storeSlots a
+      (← Sem.mapM Vmcb-unobserved (
+        Vmcb-vmsaveSlots (record r {
+          fs = (← Vmcb-savedSegment Seg.fs);
+          gs = (← Vmcb-savedSegment Seg.gs);
+          ldtr = (← Vmcb-savedTable r.ldtr);
+        })))
+
+-- The part of a value that the register holds.
+unfoldable pub Vmcb-held : (c : CpuModel) (x : Bits 64) → SyscallMsr → Bits 64
+Vmcb-held c x lstar = CpuModel-signExtend c x
+Vmcb-held c x cstar = CpuModel-signExtend c x
+Vmcb-held c x kernelGsBase = CpuModel-signExtend c x
+Vmcb-held c x star = x
+Vmcb-held c x _ = x &&& ~~~ high32
+
+-- A segment that VMLOAD takes has a type that its register cannot hold.
+unfoldable pub Vmcb-mistyped : (v : Vmcb) → Bool
+Vmcb-mistyped v =
+    let table = Vmcb-descriptor v Vmcb.Save-ldtr in
+    let task = Vmcb-descriptor v Vmcb.Save-tr in
+    Vmcb-namesSystem v Vmcb.Save-fs
+    || Vmcb-namesSystem v Vmcb.Save-gs
+    || (Descriptor.present table && Descriptor.type table != Descriptor.localTable)
+    || (Descriptor.present task && Descriptor.type task ||| 10 # 5 != Descriptor.busyTask)
+
+-- Types that expand down are not modelled in LDTR and TR.
+unfoldable pub Vmcb-execVmload : (a : PAddr) → Sem Unit
+Vmcb-execVmload a = do
+  v ← Vmcb-loadLike a (Vmcb-vmsaveSlots (← regs))
+  c ← cpu
+  stuckIf (← showsIf oddVmcb (Vmcb-mistyped v))
+  stuckUnless (
+      List.all [ Vmcb.Save-ldtr, Vmcb.Save-tr ] λ x.
+        ! Descriptor.present (Vmcb-descriptor v x)
+        || Bits.field (Descriptor.type (Vmcb-descriptor v x)) 2 2 != 1)
+  let table = Vmcb-readSystem v c Vmcb.Save-ldtr
+  modifyRegs λ r. record r {
+    fs = Vmcb-readData v c Vmcb.Save-fs;
+    gs = Vmcb-readData v c Vmcb.Save-gs;
+    ldtr =
+        if Descriptor.present (Vmcb-descriptor v Vmcb.Save-ldtr)
+        then table
+        else SystemSegment-empty table.selector;
+    tr = record {
+      toSystemSegment = Vmcb-readSystem v c Vmcb.Save-tr;
+      size = Descriptor.systemSize (Vmcb-descriptor v Vmcb.Save-tr);
+    };
+  }
+  Sem.forM (λ x. SyscallMsr.write x.0 (Vmcb-held c (Vmcb.word v (Vmcb.Save-star + 8 * x.1)) x.0))
+      Vmcb-syscallMsrs
+
+unfoldable pub SvmGuest-setGuest : (g : SvmGuest) → Sem Unit
+SvmGuest-setGuest g = Virt-setMode (svmGuest g)
+
+unfoldable pub SvmGuest-change : (f : SvmGuest → SvmGuest) (r : Regs) → Regs
+SvmGuest-change f r = elim r.virt.mode [
+  | svmGuest x ↦ record r { virt.mode = svmGuest (f x) }
+  | _ ↦ r
+]
+
+unfoldable pub SvmGuest-setControls : (f : Vmcb → Vmcb) → Sem Unit
+SvmGuest-setControls f = modifyRegs (SvmGuest-change λ x. record x { vmcb = f x.vmcb })
+
+unfoldable pub SvmGuest-page : (g : SvmGuest) (field : Nat) → Bits 64
+SvmGuest-page g field = Vmcb.word g.vmcb field &&& ~~~ 0xFFF # 64

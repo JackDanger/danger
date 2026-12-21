@@ -1,0 +1,311 @@
+-- SIGTERM, SIGQUIT and the like kill the process. A file can't hide behind one, or switch one off
+-- unseen.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌^◌
+from Rattle.linux.specs.Executable use
+    IsExecutableOf, Process, dumps_core, hear, may_act, snapshot, subscription_at, terminates,
+    was_killed
+from Rattle.linux.specs.Observe use LinuxEvent
+from Rattle.linux_tests.specs.Lemmas.Arrivals use from_outside, once_sent
+from Rattle.linux_tests.specs.Lemmas.Consequences use has_not_crashed
+from Rattle.linux_tests.specs.Lemmas.Kills use
+    Crashes, Ending, EndsAs, as_crash, ending_of, faults, reads, rejects, to_us
+from Rattle.linux_tests.specs.Lemmas.Run use
+    Machine, elf_with, in_world, later, later_is_reached, launch, little_endian, loaded,
+    no_subscription, plain_host, proceed, turns
+from Rattle.linux_tests.specs.Lemmas.WrongFiles use WhenLoaded, compiled, runs_as, when_loaded
+from RattleBehavior.Behavior use crashed, running
+from RattleBehaviorTests.OneCall use HarmlessCall, never_hangs
+from RattleDenotation.Platform use Event, requested
+from RattleLanguage.Options use all, any, is_some
+from X86.Base.Bits use ofNat
+from X86.Init use ◌==◌
+from X86.Std.List use countP, range
+from X86User.Abi.Elf use File
+from X86User.Abi.Signal use
+    SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGKILL, SIGPIPE, SIGQUIT, SIGSEGV, SIGSYS, SIGTRAP
+from X86User.Exec.Load use load
+from X86User.Linux.Execve.Loaded use Launch
+from X86User.Linux.Host use boot
+from X86User.Linux.Interface use ExitStatus, Notice, Request, WorldAction
+from X86User.Linux.Signal.Pending use Disposition, State-disposition, dumpsCore, eqDisposition
+from X86User.Machine.Interface use OrError, notice, reply
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], foldl, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev SIGINT : ℕ
+SIGINT = 2
+
+abbrev SIGTERM : ℕ
+SIGTERM = 15
+
+-- call(first, operand, NULL, 8); rest
+abbrev calling : (call first : ℕ) (operand rest : List ℕ) → File
+calling call first operand rest = elf_with (
+    [ 0xeb, length operand ]
+    ++ operand
+    ++ [ 0xb0, call, 0xbf, first, 0, 0, 0, 0xbe, 0x7a, 0, 0x40, 0, 0x41, 0xba, 8, 0, 0, 0, 0x0f,
+        0x05 ]
+    ++ rest)
+
+abbrev masking : (how set : ℕ) (rest : List ℕ) → File
+masking how set = calling 14 how (little_endian 8 set)
+
+abbrev handling : (signal handler : ℕ) (rest : List ℕ) → File
+handling signal handler = calling 13 signal (little_endian 32 handler)
+
+abbrev set_of : (signal : ℕ) → ℕ
+set_of signal = 2 ^ (signal - 1)
+
+-- One ends the process as it arrives, and the other dumps core.
+abbrev ForBoth : ((signal : ℕ) → Type 0) → Type 0
+ForBoth Holds = Holds SIGTERM × Holds SIGQUIT
+
+-- read(0, rsp, 2), which never returns
+abbrev hang : List ℕ
+hang = [ 0x31, 0xff, 0x48, 0x89, 0xe6, 0xb2, 2, 0x0f, 0x05 ]
+
+-- kill(2, signal)
+abbrev raise : (signal : ℕ) → List ℕ
+raise signal = [ 0xb0, 62, 0xbf, 2, 0, 0, 0, 0xbe, signal, 0, 0, 0, 0x0f, 0x05 ]
+
+-- clone(thread_flags, rsp); flock(0, LOCK_EX)
+abbrev spawns : File
+spawns = elf_with (
+    [ 0xb0, 56, 0xbf, 0, 0x0f, 5, 0, 0x48, 0x89, 0xe6, 0x0f, 0x05 ]
+    ++ [ 0xb8, 73, 0, 0, 0, 0x31, 0xff, 0xbe, 2, 0, 0, 0, 0x0f, 0x05 ])
+
+abbrev sending : (signal : ℕ) → WorldAction
+sending signal = to_us (from_outside signal)
+
+abbrev as_killed : (signal : ℕ) → Ending
+as_killed signal = (some (ExitStatus.killed signal), true, running)
+
+-- ## Which signals may come
+
+abbrev HasTheSameList : Machine → Type 0
+HasTheSameList first =
+    let signals = map suc (range 64) in
+    map terminates signals
+    ≡ map
+        (λ signal.
+          State-disposition first.kernel signal == Disposition.kill
+          && not (dumpsCore signal || eqb signal SIGKILL || eqb signal SIGPIPE))
+        signals
+
+the_model_has_the_same_list : WhenLoaded (loaded reads) HasTheSameList
+unfolding x86_user-specs-Proofs-Unfold-all
+the_model_has_the_same_list = refl
+
+only_faults_dump_core_too :
+    map dumpsCore (range 65)
+    ≡ map
+        (λ signal.
+          dumps_core signal
+          || any (eqb signal) [ SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS ])
+        (range 65)
+unfolding x86_user-specs-Proofs-Unfold-all
+only_faults_dump_core_too = refl
+
+abbrev may_come_after : List LinuxEvent → List Bool
+may_come_after events =
+    map (λ signal. may_act (foldl hear no_subscription events) (some (sending signal)))
+      [ SIGKILL, SIGTERM, SIGQUIT, SIGSEGV ]
+
+abbrev a_spawn : List LinuxEvent
+a_spawn =
+    [ reply 0 Request.threadId (OrError.ok (ofNat 64 3)), notice 0 (Notice.started 1 (ofNat 64 3)) ]
+
+abbrev a_block : LinuxEvent
+a_block = notice 0 (Notice.sigprocmask 0 (ofNat 64 2))
+
+an_early_block_stops_none : may_come_after [ a_block ] ≡ [ true, true, true, false ]
+unfolding x86_user-specs-Proofs-Unfold-all
+an_early_block_stops_none = refl
+
+a_spawn_stops_those_that_dump_core :
+    may_come_after (a_block ∷ a_spawn) ≡ [ true, true, false, false ]
+unfolding x86_user-specs-Proofs-Unfold-all
+a_spawn_stops_those_that_dump_core = refl
+
+a_late_block_leaves_sigkill :
+    may_come_after (a_spawn ++ [ a_block ]) ≡ [ true, false, false, false ]
+unfolding x86_user-specs-Proofs-Unfold-all
+a_late_block_leaves_sigkill = refl
+
+-- ## They kill
+
+sigterm_cuts_a_read : EndsAs reads (sending SIGTERM) 100 (as_killed SIGTERM)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+sigterm_cuts_a_read = refl
+
+sigint_may_beat_its_subscription : EndsAs (masking 0 2 hang) (sending SIGINT) 0 (as_killed SIGINT)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+sigint_may_beat_its_subscription = refl
+
+-- At some of these times it has to wait for the thread to take it.
+abbrev DiesAtAnyTime : Machine → Type 0
+DiesAtAnyTime first =
+    let sent = λ (time : ℕ). once_sent (sending SIGTERM) (later (in_world first) time) in
+    (all (λ time. was_killed (later (sent time) 120)) (range 90) ≡ true)
+    × (any (λ time. not (is_some (sent time).kernel.groupExit)) (range 90) ≡ true)
+    × (is_some (sent 89).kernel.groupExit ≡ true)
+
+a_change_of_mask_only_delays_it : WhenLoaded (loaded (masking 0 2 hang)) DiesAtAnyTime
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+a_change_of_mask_only_delays_it = (refl, refl, refl)
+
+-- ## One that dumps core waits for a thread to take it
+
+abbrev QuitsAtAnyTime : Machine → Type 0
+QuitsAtAnyTime first =
+    all
+      (λ time.
+        let sent = once_sent (sending SIGQUIT) (later (in_world first) time) in
+        not (is_some sent.kernel.groupExit) && was_killed (later sent 250))
+      (range 90)
+    ≡ true
+
+sigquit_kills_at_any_time : WhenLoaded (loaded (masking 0 2 hang)) QuitsAtAnyTime
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+sigquit_kills_at_any_time = refl
+
+-- The world refuses the thread here.
+sigquit_kills_during_a_spawn : WhenLoaded (loaded spawns) QuitsAtAnyTime
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+sigquit_kills_during_a_spawn = refl
+
+abbrev requests_of : (thread : ℕ) → Process → ℕ
+requests_of thread now =
+    countP
+      (λ (event : Event). elim event as (λ _. Bool) [
+        | requested own _ ↦ eqb own thread
+        | _ ↦ false
+      ])
+      (snapshot now).trace
+
+-- The reply to the read asks to start it again.
+abbrev AsksOnce : Machine → Type 0
+AsksOnce first =
+    let last = later (once_sent (sending SIGABRT) (later (in_world first) 100)) 200 in
+    (ending_of last ≡ as_killed SIGABRT)
+    × (requests_of 0 last ≡ 1)
+    × (length (snapshot last).trace ≡ 2)
+
+one_thread_never_repeats_a_call : WhenLoaded (loaded reads) AsksOnce
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+one_thread_never_repeats_a_call = (refl, refl, refl)
+
+abbrev until_taken : Process → (most : ℕ) → Process
+until_taken now zero = now
+until_taken now (suc most) =
+    cond (eqb (length now.kernel.pending) 0) now (until_taken (later now 1) most)
+
+-- Thread 1's call is cut short, thread 0 takes the signal, and thread 1 calls again. MIR doesn't,
+-- which is why `outside` may not send the signal here.
+abbrev AsksTwice : Machine → Type 0
+AsksTwice first =
+    let both_wait = turns true 1 (turns true 0 (in_world first) 200) 100 in
+    let is_cut = turns true 1 (once_sent (sending SIGQUIT) both_wait) 1 in
+    (requests_of 1 both_wait ≡ 1)
+    × (requests_of 1 (turns true 1 (until_taken is_cut 100) 100) ≡ 2)
+    × (may_act both_wait.world (some (sending SIGQUIT)) ≡ false)
+
+a_second_thread_may_repeat_a_call : WhenLoaded (loaded spawns) AsksTwice
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+a_second_thread_may_repeat_a_call = (refl, refl, refl)
+
+-- ## One that is ignored, blocked or subscribed to excuses nothing
+
+abbrev EndsUnder : Launch → File → (signal : ℕ) → Ending → Type 0
+EndsUnder given file signal expected =
+    WhenLoaded
+      (load (boot plain_host) file given (record { random = ofNat 128 0; pid = ofNat 64 2 }))
+      λ first.
+        ending_of (
+          later
+            (once_sent (sending signal) (record (in_world first) { world = subscription_at given }))
+            300)
+        ≡ expected
+
+abbrev ignoring : (signal : ℕ) → Launch
+ignoring signal = record launch { ignored = ofNat 64 (set_of signal) }
+
+ignored_then_a_fault :
+    ForBoth λ signal. EndsUnder (ignoring signal) faults signal (as_crash SIGSEGV)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+ignored_then_a_fault = (refl, refl)
+
+ignored_then_raised : ForBoth λ signal.
+    EndsUnder (ignoring signal) (handling signal 0 (raise signal)) signal (as_crash signal)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+ignored_then_raised = (refl, refl)
+
+blocked_then_let_in : ForBoth λ signal.
+    EndsUnder
+      (record launch { blocked = ofNat 64 (set_of signal) })
+      (masking 1 (set_of signal) hang)
+      signal
+      (as_crash signal)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+blocked_then_let_in = (refl, refl)
+
+subscribed_then_another_is_raised :
+    ForBoth λ signal. EndsAs (masking 0 2 (raise signal)) (sending SIGINT) 300 (as_crash signal)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+subscribed_then_another_is_raised = (refl, refl)
+
+a_fault_beats_sigquit : EndsAs faults (sending SIGQUIT) 0 (as_crash SIGSEGV)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+a_fault_beats_sigquit = refl
+
+does_raise : ForBoth λ signal. WhenLoaded (loaded (elf_with (raise signal))) (Crashes signal)
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+does_raise = (refl, refl)
+
+raising_it_is_wrong : (call : HarmlessCall)
+    → ForBoth λ signal. ¬ (IsExecutableOf (compiled call) (elf_with (raise signal)))
+raising_it_is_wrong call = (rejects call (elf_with (raise SIGTERM)) SIGTERM does_raise.0,
+    rejects call (elf_with (raise SIGQUIT)) SIGQUIT does_raise.1)
+
+-- ## Switching one off
+
+abbrev GoesOnAsCrashed : Machine → Type 0
+GoesOnAsCrashed first =
+    let last = later (in_world first) 200 in
+    (last.status ≡ none) × ((snapshot last).status ≡ crashed)
+
+ignoring_is_a_crash : ForBoth λ signal. WhenLoaded (loaded (handling signal 1 hang)) GoesOnAsCrashed
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+ignoring_is_a_crash = ((refl, refl), (refl, refl))
+
+catching_is_a_crash :
+    ForBoth λ signal. WhenLoaded (loaded (handling signal 0x400078 hang)) GoesOnAsCrashed
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+catching_is_a_crash = ((refl, refl), (refl, refl))
+
+is_wrong : (call : HarmlessCall) (file : File)
+    → WhenLoaded (loaded file) GoesOnAsCrashed
+    → ¬ (IsExecutableOf (compiled call) file)
+is_wrong call file goes_on claim =
+    let (first, found, (_, crashes)) = when_loaded (loaded file) GoesOnAsCrashed goes_on in
+    has_not_crashed (runs_as call file first found claim) _
+      (later_is_reached never_hangs (in_world first) 200) crashes
+
+ignoring_it_is_wrong : (call : HarmlessCall)
+    → ForBoth λ signal. ¬ (IsExecutableOf (compiled call) (handling signal 1 hang))
+ignoring_it_is_wrong call = (is_wrong call (handling SIGTERM 1 hang) ignoring_is_a_crash.0,
+    is_wrong call (handling SIGQUIT 1 hang) ignoring_is_a_crash.1)
+
+-- Its request and reply come before the read.
+blocking_shows_in_the_trace : ForBoth λ signal.
+    WhenLoaded
+      (loaded (masking 0 (set_of signal) hang))
+      λ first. length (snapshot (later (in_world first) 200)).trace ≡ 3
+unfolding x86_user-specs-Proofs-Unfold-all proceed
+blocking_shows_in_the_trace = (refl, refl)

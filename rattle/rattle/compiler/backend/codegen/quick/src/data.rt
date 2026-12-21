@@ -1,0 +1,501 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Values of any type, as words. Both readers are built on this.
+
+mod chains;
+mod counting;
+pub mod doubles;
+pub mod halves;
+pub mod listing;
+pub mod memory;
+pub mod parts;
+pub mod several;
+pub mod vectors;
+
+ghost {
+  from Rattle.flat.specs.Internal.Data use
+    Declares, Gets, IsCleared, Makes, SameLists, Sets, word_at
+};
+ghost { from Rattle.flat.specs.Internal.Existing use ValueExists };
+ghost { from Rattle.flat.specs.Internal.Fine use AreFine, IsIdle };
+ghost { from Rattle.flat.specs.Internal.Flow use HasFlow, KeepsFlow, finished };
+ghost {
+  from Rattle.flat.specs.Internal.Holding use
+    DatumExists, HomeExists, IsBacked, ScalarExists, StaysListed, StaysListedWith, WordExists,
+    YieldsExisting, as_scalar
+};
+ghost {
+  from Rattle.flat.specs.Internal.Types use
+    CanTest, Checks, FindsType, HasWidth, IsCompound, IsType, is_float, is_kept, is_scalar,
+    is_signed, kept_type, shows_lanes
+};
+ghost { from Rattle.flat.specs.Open use IsSmall };
+ghost { from Rattle.flat.specs.View use program_of };
+ghost { from Rattle.flat.types use data-Form as Form };
+ghost { from Rattle.flat_ir.specs.Program use IsShaped, lasting };
+ghost { from Rattle.x64_refinement.specs.Convention use padded };
+ghost { from Rattle.layout.specs.Internal.Functions use answers_of };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.Bool use eqb };
+
+use crate::builder::Builder;
+use crate::fold::address;
+use crate::table::Table;
+use flat_ir::*;
+use layout::{Layouts, ShapeId};
+use limits::{MAX_FLAT_VALUE_BYTES, MAX_FLAT_PROMOTED_BYTES};
+use mir::{Format, IntTy, Ty};
+use x64_backend::Passing;
+
+/// A larger value is kept in memory.
+const LARGEST_SPLIT: u32 = 64;
+
+/// Where a function works on vectors, one of this size is words too, and so is an array that it
+/// may be read as.
+const LARGEST_VECTOR: u32 = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Bool,
+    Unsigned,
+    Signed,
+    Float,
+    Words,
+    Memory,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Type {
+    pub form: Form,
+    pub size: u32,
+}
+
+pub const EMPTY: Type = Type {
+    form: Form::Words,
+    size: 0,
+};
+
+pub const WORD: Type = Type {
+    form: Form::Unsigned,
+    size: 8,
+};
+
+pub const FLAG: Type = Type {
+    form: Form::Bool,
+    size: 1,
+};
+
+pub const ORDERING: Type = Type {
+    form: Form::Signed,
+    size: 1,
+};
+
+impl Type {
+    #[inline(always)]
+    #[total]
+    pub fn is_scalar(self) -> bool
+        ensures { result ≡ is_scalar self.form }
+    {
+        (self.form as u8) < Form::Words as u8
+    }
+
+    /// Whether it can be an address.
+    #[inline(always)]
+    #[total]
+    pub fn is_word(self) -> bool
+        ensures {
+            IsTrue result
+            → IsTrue (is_scalar self.form) × (self.size ≡ 8) × (is_float self.form ≡ false)
+        }
+    {
+        self.is_scalar() && self.size == 8 && self.form != Form::Float
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn is_byte(self) -> bool
+        ensures { IsTrue result → (self.form ≡ Form.Unsigned) × (self.size ≡ 1) }
+    {
+        self.form == Form::Unsigned && self.size == 1
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn is_float(self) -> bool
+        ensures { result ≡ is_float self.form }
+    {
+        matches!(self.form, Form::Float)
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn is_signed(self) -> bool
+        ensures { result ≡ is_signed self.form }
+    {
+        matches!(self.form, Form::Signed)
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn width(self) -> u8
+        requires { HasWidth self }
+        ensures { result ≡ min self.size 8 }
+    {
+        self.size as u8
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn in_words(self) -> Type
+        ensures { result ≡ record self { form = Form.Words } }
+    {
+        Type {
+            form: Form::Words,
+            ..self
+        }
+    }
+
+    #[inline(always)]
+    #[total]
+    pub fn at(self, at: u32) -> Datum
+        ensures { result ≡ record { ty = self; at = at } }
+    {
+        Datum { ty: self, at }
+    }
+}
+
+/// A scalar is `at` a value, and words are at that index of `words`. Memory is at that address, and
+/// whoever holds it has to know that nothing writes there. `NONE` means that it is uninitialized.
+///
+/// As a variable, it has the first of the builder's variables or else an address.
+#[derive(Clone, Copy)]
+pub struct Datum {
+    pub ty: Type,
+    pub at: u32,
+}
+
+#[derive(Drop)]
+pub struct Lowerer {
+    pub b: Builder,
+    pub words: Table<Value>,
+    /// For the next `construct`, in order of their offsets.
+    fields: Table<(u32, Datum)>,
+    /// For the next call, or from `receive_parameters`.
+    pub arguments: Table<(Datum, Passing)>,
+    pub outgoing: Table<Op>,
+
+    pub result: Type,
+    pub result_address: Value,
+    /// Where `room` puts the next one: in the innermost room that is open, or in a scope.
+    pub inner: Object,
+    pub is_supported: bool,
+    /// Also storage that might have moved into variables gets padding.
+    pub pads_all: bool,
+    /// Whether the function works on vectors.
+    pub has_lanes: bool,
+}
+
+impl Lowerer {
+    pub fn new() -> Lowerer {
+        Lowerer {
+            b: Builder::new(),
+            words: Table::new(),
+            fields: Table::new(),
+            arguments: Table::new(),
+            outgoing: Table::new(),
+            result: EMPTY,
+            result_address: ANY,
+            inner: LASTING,
+            is_supported: true,
+            pads_all: false,
+            has_lanes: false,
+        }
+    }
+
+    pub fn clear(&mut self)
+        ensures meaning { IsCleared self.new }
+        ensures exists { IsBacked self.new × (self.new.arguments ≡ []) }
+        ensures flows { HasFlow self.new.b finished }
+    {
+        self.b.clear();
+        self.words.clear();
+        self.fields.clear();
+        self.arguments.clear();
+        self.result_address = ANY;
+        self.inner = LASTING;
+        self.is_supported = true;
+    }
+
+    /// Padded storage stays in memory.
+    pub fn pads(&self, size: u32) -> bool {
+        self.pads_all || size > MAX_FLAT_PROMOTED_BYTES
+    }
+
+    pub fn decline(&mut self) -> Value
+        ensures declines { self.new ≡ record self.old { is_supported = false } }
+        ensures any { result ≡ 0 }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        self.is_supported = false;
+        ANY
+    }
+
+    /// Whether the function has been read, and its numbers don't wrap.
+    pub fn has_succeeded(&self) -> bool
+        ensures shaped {
+            AreFine self.now.b × IsIdle self.now.b × HasFlow self.now.b finished
+            → IsTrue result
+            → IsShaped (program_of self.now.b) × IsSmall self.now.b
+        }
+        ensures supported {
+            IsTrue result → (self.now.is_supported ≡ true) × (length self.now.words + 1 < 2 ^ 32)
+        }
+    {
+        if !self.is_supported || self.words.len() == NONE {
+            return false;
+        }
+        self.b.is_small()
+    }
+
+    /// The value itself, which has to be a scalar.
+    #[inline(always)]
+    pub fn scalar(&mut self, value: Datum) -> Datum
+        requires { IsBacked self.old × DatumExists self.old (as_scalar value) }
+        ensures meaning {
+            Checks self.old self.new ((result ≡ value) × IsTrue (is_scalar value.ty.form))
+        }
+        ensures exists { StaysListed self.old self.new × ScalarExists self.new result }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        if value.ty.is_scalar() {
+            value
+        } else {
+            WORD.at(self.decline())
+        }
+    }
+
+    /// The value itself, which has to be a number that keys can be compared with.
+    #[inline(always)]
+    pub fn tested(&mut self, value: Datum) -> Datum
+        requires { IsBacked self.old × DatumExists self.old value }
+        ensures meaning { Checks self.old self.new ((result ≡ value) × CanTest value.ty) }
+        ensures exists { YieldsExisting self.old self.new result }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        let is_word = value.ty.is_scalar() && value.ty.form != Form::Float;
+        self.is_supported &= is_word || value.ty == vectors::TWO_WORDS;
+        value
+    }
+
+    #[inline(always)]
+    pub fn scalar_type(&mut self, ty: Ty) -> Type
+        ensures form { result ≡ kept_type ty }
+        ensures keeps {
+            self.new ≡ record self.old { is_supported = self.old.is_supported && is_kept ty }
+        }
+        ensures exists { IsType result }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        let (form, size) = match ty {
+            Ty::Bool => (Form::Bool, 1),
+            Ty::Int(IntTy::U8) => (Form::Unsigned, 1),
+            Ty::Int(IntTy::U16) => (Form::Unsigned, 2),
+            Ty::Int(IntTy::U32) => (Form::Unsigned, 4),
+            Ty::Int(IntTy::U64) | Ty::Usize | Ty::RawPointer | Ty::NonNull => (Form::Unsigned, 8),
+            Ty::Int(IntTy::I8) => (Form::Signed, 1),
+            Ty::Int(IntTy::I16) => (Form::Signed, 2),
+            Ty::Int(IntTy::I32) => (Form::Signed, 4),
+            Ty::Int(IntTy::I64) | Ty::Isize => (Form::Signed, 8),
+            Ty::Int(IntTy::U128 | IntTy::I128) => (Form::Words, 16),
+            Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => (Form::Float, 4),
+            Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => (Form::Float, 8),
+            _ => {
+                self.is_supported &= matches!(ty, Ty::Unit);
+                return EMPTY;
+            }
+        };
+        Type { form, size }
+    }
+
+    pub fn shaped_type<level l>(&mut self, layouts: &Layouts<'_>, shape: Option<ShapeId>) -> Type
+    where
+        l >= 1,
+        logic l
+        ensures meaning { FindsType layouts.now self.old self.new shape result }
+        ensures exists { IsType result }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        if let Some(shape) = shape {
+            let size = layouts.layout(shape).size();
+            if let layout::Kind::Scalar(scalar) = layouts.kind(shape) {
+                return self.scalar_type(scalar);
+            } else if size <= MAX_FLAT_VALUE_BYTES {
+                let form = if size as u32 <= LARGEST_SPLIT
+                    || self.has_lanes && is_long_vector(layouts, shape, size)
+                {
+                    Form::Words
+                } else {
+                    Form::Memory
+                };
+                return Type {
+                    form,
+                    size: size as u32,
+                };
+            }
+        }
+        self.decline();
+        EMPTY
+    }
+
+    /// Some bytes that later rooms are inside of, unless they last.
+    #[inline(always)]
+    pub fn room<level l>(&mut self, size: u32) -> Value
+    where
+        l >= 1,
+        logic l
+        requires { IsBacked self.old × (size + 7 < 2 ^ 32) }
+        ensures makes { Makes self.old self.new self.old.inner size result }
+        ensures lists { SameLists self.old self.new }
+        ensures exists { StaysListedWith self.old self.new result }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        self.room_in(self.inner, size)
+    }
+
+    fn room_in<level l>(&mut self, outer: Object, size: u32) -> Value
+    where
+        l >= 1,
+        logic l
+        requires {
+            IsBacked self.old × ((outer ≡ lasting) ⊎ (outer ≡ self.old.inner)) × (size + 7 < 2 ^ 32)
+        }
+        ensures makes { Makes self.old self.new outer size result }
+        ensures lists { SameLists self.old self.new }
+        ensures exists { StaysListedWith self.old self.new result }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        let scope = std::mem::replace(&mut self.b.scope, outer);
+        let start = self.b.object(padded(size), 8);
+        let made = std::mem::replace(&mut self.b.scope, scope);
+        if outer != LASTING {
+            self.inner = made;
+        }
+        start
+    }
+
+    pub fn variable<level l>(&mut self, ty: Type) -> Datum
+    where
+        l >= 1,
+        logic l
+        requires { IsBacked self.old × IsType ty }
+        ensures declares { Declares self.old self.new ty result }
+        ensures lists { SameLists self.old self.new }
+        ensures exists { StaysListed self.old self.new × HomeExists self.new result }
+        ensures typed { result.ty ≡ ty }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        if ty.form == Form::Memory {
+            return ty.at(self.room_in(LASTING, ty.size));
+        }
+        let first = self.b.variables.len();
+        for _turn in 0..ty.size.div_ceil(8) {
+            self.b.variable(ty.form == Form::Float);
+        }
+        ty.at(first)
+    }
+
+    /// Memory isn't copied.
+    #[inline(always)]
+    pub fn get<level l>(&mut self, variable: Datum) -> Datum
+    where
+        l >= 1,
+        logic l
+        requires { IsBacked self.old × HomeExists self.old variable }
+        ensures meaning { Gets self.old self.new variable result }
+        ensures exists { YieldsExisting self.old self.new result }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        let (ty, first) = (variable.ty, self.words.len());
+        if ty.is_scalar() {
+            return ty.at(self.b.get(variable.at));
+        } else if ty.form == Form::Memory {
+            return variable;
+        }
+        for index in 0..ty.size.div_ceil(8) {
+            let word = self.b.get(self.b.variables.after(variable.at, index));
+            self.words.push(word);
+        }
+        ty.at(first)
+    }
+
+    #[inline(always)]
+    pub fn set<level l>(&mut self, variable: Datum, value: Datum)
+    where
+        l >= 1,
+        logic l
+        requires { IsBacked self.old × HomeExists self.old variable × DatumExists self.old value }
+        ensures sets { Sets self.old self.new variable value }
+        ensures lists { SameLists self.old self.new }
+        ensures exists { StaysListed self.old self.new }
+        ensures flows { KeepsFlow self.old.b self.new.b }
+    {
+        if variable.ty != value.ty {
+            self.is_supported = false;
+            return;
+        } else if variable.ty.is_scalar() {
+            return self.b.set(variable.at, value.at, false);
+        } else if variable.ty.form == Form::Memory {
+            let to = address::address(&self.b, variable.at);
+            return memory::store(self, to, value);
+        }
+        for index in 0..variable.ty.size.div_ceil(8) {
+            let word = self.word(value, index);
+            self.b
+                .set(self.b.variables.after(variable.at, index), word, false);
+        }
+    }
+
+    #[inline(always)]
+    pub fn word(&self, whole: Datum, index: u32) -> Value
+        requires { IsBacked self.now × WordExists self.now whole index }
+        ensures meaning { result ≡ word_at self.now whole index }
+        ensures exists { ValueExists self.now.b result }
+    {
+        if whole.at == NONE {
+            ANY
+        } else {
+            self.words.later(whole.at, index)
+        }
+    }
+}
+
+fn is_long_vector(layouts: &Layouts<'_>, shape: ShapeId, size: u64) -> bool
+    ensures { result ≡ (eqb size 128 && shows_lanes ((answers_of layouts.now).kind shape)) }
+{
+    size == LARGEST_VECTOR as u64
+        && match layouts.kind(shape) {
+            layout::Kind::Simd(_) => true,
+            layout::Kind::Array(count) => count >= 16,
+            _ => false,
+        }
+}
+
+/// Whether it may be a scalar's shape.
+pub fn names_scalar(layouts: &Layouts<'_>, shape: Option<ShapeId>) -> bool
+    ensures { result ≡ false → IsCompound layouts.now shape }
+{
+    match shape {
+        Some(shape) => matches!(layouts.kind(shape), layout::Kind::Scalar(_)),
+        None => true,
+    }
+}
+
+#[inline(always)]
+#[total]
+pub fn padded(size: u32) -> u32
+    requires { size + 7 < 2 ^ 32 }
+    ensures { result ≡ padded size }
+{
+    (size + 7) & !7
+}

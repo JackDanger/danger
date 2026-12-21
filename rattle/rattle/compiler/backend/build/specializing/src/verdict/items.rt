@@ -1,0 +1,582 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The checks that look items up by their ids.
+
+ghost { from Rattle.specialized.specs.Internal.Verdict use IsPlain, always_stays };
+ghost { from Rattle.specializing.specs.Internal.Kinds use is_impl, is_type };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::copy;
+use crate::share::{Entry, Share, Version};
+use apply::by_id::{ById, find};
+use base::{ItemId, Name};
+use codegen::scopes::{self, Mention};
+use codegen::{BuildError, Named, Unit, have_values, pointed, returns_status};
+use mir::{Declaration, List, PackedDeclaration, PackedFunction, Term};
+use object::declaration_of_copy;
+use recipes::Reference;
+use std::collections::HashSet;
+
+#[derive(Drop)]
+pub(crate) struct Items<'a, 'c> {
+    pub(crate) crates: &'a [Unit],
+    pub(crate) functions: ById<'a, PackedFunction>,
+    pub(crate) declarations: ById<'a, PackedDeclaration>,
+    pub(crate) changed: ById<'c, PackedFunction>,
+    pub(crate) kept: HashSet<u64>,
+    /// Code that is kept may share its assumptions with code that isn't.
+    pub(crate) compiled: HashSet<u64>,
+}
+
+impl<'a, 'c> Items<'a, 'c> {
+    ghost { from Rattle.apply.specs.Internal.Lookup use lookup };
+    ghost {
+      from Rattle.codegen.specs.Internal.Index use
+        Every, ReturnsStatus, declarations_of, functions_of
+    };
+    ghost { from Rattle.mir.specs.Items use function_of };
+    ghost { from Rattle.mir.specs.Meaning use term_of };
+    ghost { from Rattle.specialized.specs.Internal.Verdict use versions_of };
+    ghost {
+      from Rattle.specializing.specs.Internal.Checks use
+        AreKept, HasHead, HasPacked, HasPlainMain, HasSameDeclaration, HasSameFunction, IsMet,
+        IsThere, IsUnused, KeepsDeclaration, KeepsFunction, Selects, SuitsCopy, SuitsKept,
+        SuitsPacked, SuitsScopes, SuitsShare, SuitsVersion, keeps
+    };
+    ghost { from Rattle.specializing.specs.Internal.Kinds use AreAmong };
+    ghost { from RattleLemmas.Results use IfOk };
+    ghost { from RattleLemmas.Options use IfSome };
+    ghost { from std.List use map };
+    ghost { from RattlePruning.Names use in_function };
+    ghost { from std.Option use none, some };
+
+    pub(crate) fn check_main(&self, main: ItemId) -> Result<(), BuildError>
+        ensures {
+            IfOk result λ _.
+              (keeps self.now main ≡ true)
+              × (it : _) × (lookup self.now.functions main ≡ some it)
+              × ReturnsStatus it
+        }
+    {
+        let Some(function) = find(&self.functions, main) else {
+            return Err(BuildError::NoMain);
+        };
+        if !self.keeps(main) || !returns_status(&function.get()) {
+            return Err(BuildError::NoMain);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_shares(&self, shares: &[Share]) -> Result<(), BuildError>
+        ensures { IfOk result λ _. Every (SuitsShare self.now) shares.now }
+    {
+        for share in shares {
+            self.check_share(share)?;
+        }
+        Ok(())
+    }
+
+    fn check_share(&self, share: &Share) -> Result<(), BuildError>
+        ensures { IfOk result λ _. SuitsShare self.now share.now }
+    {
+        self.check_sources(share.sources())?;
+        self.check_declared(share.declarations())?;
+        self.check_versions(share.versions())?;
+        Ok(())
+    }
+
+    fn check_sources(&self, sources: &[Entry]) -> Result<(), BuildError>
+        ensures { IfOk result λ _. Every (HasSameFunction self.now) sources.now }
+    {
+        for entry in sources {
+            self.check_source(entry)?;
+        }
+        Ok(())
+    }
+
+    fn check_source(&self, entry: &Entry) -> Result<(), BuildError>
+        ensures { IfOk result λ _. HasSameFunction self.now entry.now }
+    {
+        match find(&self.functions, entry.0) {
+            Some(own) if own.is_same(&entry.1) => Ok(()),
+            _ => Err(BuildError::StaleRewrite(entry.0)),
+        }
+    }
+
+    fn check_declared(&self, all: &[Named<PackedDeclaration>]) -> Result<(), BuildError>
+        ensures { IfOk result λ _. Every (HasSameDeclaration self.now) all.now }
+    {
+        for named in all {
+            self.check_declaration(named)?;
+        }
+        Ok(())
+    }
+
+    fn check_declaration(&self, named: &Named<PackedDeclaration>) -> Result<(), BuildError>
+        ensures { IfOk result λ _. HasSameDeclaration self.now named.now }
+    {
+        match find(&self.declarations, named.id()) {
+            Some(own) if own.is_same(named.item()) => Ok(()),
+            _ => Err(BuildError::StaleDeclaration(name_in(self.crates, named.id()))),
+        }
+    }
+
+    fn check_versions(&self, versions: &[Version]) -> Result<(), BuildError>
+        ensures { IfOk result λ _. Every (SuitsVersion self.now) versions.now }
+    {
+        for version in versions {
+            self.check_version(version)?;
+        }
+        Ok(())
+    }
+
+    fn check_version(&self, version: &Version) -> Result<(), BuildError>
+        ensures { IfOk result λ _. SuitsVersion self.now version.now }
+    {
+        let shown = version.shown();
+        self.check_is_new(shown.id(), version.description())?;
+        let Some(_origin) = find(&self.functions, version.origin()) else {
+            return Err(BuildError::Missing(version.origin()));
+        };
+        self.check_kept_version(shown, version.is_direct())?;
+        Ok(())
+    }
+
+    fn check_kept_version(
+        &self,
+        shown: &Named<PackedFunction>,
+        is_direct: bool,
+    ) -> Result<(), BuildError>
+        ensures {
+            IfOk result
+              λ _. keeps self.now shown.now.id ≡ true → SuitsKept self.now shown.now is_direct
+        }
+    {
+        let (id, function) = (shown.id(), shown.item());
+        if !self.keeps(id) {
+            return Ok(());
+        }
+        if let Some(_) = find(&self.declarations, id) {
+            return Err(BuildError::SameId(id));
+        }
+        self.check_names(function)?;
+        if is_direct {
+            return Ok(());
+        }
+        self.check_packed(function)?;
+        Ok(())
+    }
+
+    pub(crate) fn check_copies(&self, copies: &[Named<PackedFunction>]) -> Result<(), BuildError>
+        ensures { IfOk result λ _. Every (SuitsCopy self.now) copies.now }
+    {
+        for copy in copies {
+            self.check_copy(copy)?;
+        }
+        Ok(())
+    }
+
+    fn check_copy(&self, copy: &Named<PackedFunction>) -> Result<(), BuildError>
+        ensures { IfOk result λ _. SuitsCopy self.now copy.now }
+    {
+        self.check_packed(copy.item())?;
+        self.check_unused(declaration_of_copy(copy.id()))?;
+        Ok(())
+    }
+
+    fn check_unused(&self, id: ItemId) -> Result<(), BuildError>
+        ensures { IfOk result λ _. IsUnused self.now id }
+    {
+        let None = find(&self.functions, id) else {
+            return Err(BuildError::SameId(id));
+        };
+        let None = find(&self.changed, id) else {
+            return Err(BuildError::SameId(id));
+        };
+        let None = find(&self.declarations, id) else {
+            return Err(BuildError::SameId(id));
+        };
+        Ok(())
+    }
+
+    pub(crate) fn check_scopes(&self, all: &[Named<PackedFunction>]) -> Result<(), BuildError>
+        ensures { IfOk result λ _. Every (SuitsScopes self.now) all.now }
+    {
+        for it in all {
+            self.check_scopes_of(it)?;
+        }
+        Ok(())
+    }
+
+    fn check_scopes_of(&self, it: &Named<PackedFunction>) -> Result<(), BuildError>
+        ensures { IfOk result λ _. SuitsScopes self.now it.now }
+    {
+        let id = it.id();
+        let all = scopes::mentions(&it.item().get());
+        for index in 0..all.len() {
+            self.check_room(id, index)?;
+            self.check_mention(all[index])?;
+        }
+        Ok(())
+    }
+
+    fn check_room(&self, id: ItemId, index: usize) -> Result<(), BuildError>
+        ensures { IfOk result λ _. IsUnused self.now (id + 1 + index) }
+    {
+        let Some(next) = scopes::after(id, index) else {
+            return Err(BuildError::SameId(id));
+        };
+        self.check_unused(next)?;
+        Ok(())
+    }
+
+    fn check_mention(&self, it: Mention) -> Result<(), BuildError>
+        ensures { IfOk result λ _. IsMet self.now it }
+    {
+        let Some(named) = it else { return Ok(()) };
+        match named {
+            Reference::Named(id) => match find(&self.declarations, id) {
+                Some(own) if is_type(own) && self.keeps(id) => Ok(()),
+                _ => Err(BuildError::Missing(id)),
+            },
+            Reference::Impl(id) => match find(&self.declarations, id) {
+                Some(own) if is_impl(own) && self.keeps(id) => Ok(()),
+                _ => Err(BuildError::Missing(id)),
+            },
+            Reference::Function(id) => {
+                if !self.keeps(id) {
+                    return Err(BuildError::Missing(id));
+                }
+                self.check_function(id)?;
+                Ok(())
+            }
+            Reference::Thunk(id) | Reference::Descriptor(id) | Reference::Static(id) => Err(
+                BuildError::Missing(id),
+            ),
+        }
+    }
+
+    /// Its thunk makes the copies' descriptors.
+    pub(crate) fn check_entry(
+        &self,
+        main: ItemId,
+        copies: &[Named<PackedFunction>],
+    ) -> Result<(), BuildError>
+        ensures { IfOk result λ _. ¬ (copies.now ≡ []) → HasPlainMain self.now main }
+    {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        if let Some(version) = find(&self.changed, main) {
+            check_plain(version)?;
+            return Ok(());
+        }
+        let Some(function) = find(&self.functions, main) else {
+            return Err(BuildError::NoMain);
+        };
+        check_plain(function)?;
+        Ok(())
+    }
+
+    fn check_packed(&self, function: &PackedFunction) -> Result<(), BuildError>
+        ensures { IfOk result λ _. SuitsPacked self.now function.now }
+    {
+        self.check_heads(function.get().generics.terms)?;
+        let mut ids = Vec::new();
+        pointed::add_body(function.get().body, &mut ids);
+        self.check_functions(ids.as_slice())?;
+        Ok(())
+    }
+
+    fn check_is_new(
+        &self,
+        id: ItemId,
+        description: &Option<PackedFunction>,
+    ) -> Result<(), BuildError>
+        ensures { IfOk result λ _. IfSome description.now λ _. lookup self.now.functions id ≡ none }
+    {
+        let Some(_) = description else {
+            return Ok(());
+        };
+        match find(&self.functions, id) {
+            Some(_) => Err(BuildError::SameId(id)),
+            None => Ok(()),
+        }
+    }
+
+    fn check_heads<'b>(&self, mut terms: List<'b, Term<'b>>) -> Result<(), BuildError>
+        ensures { IfOk result λ _. Every (HasHead self.now) (map term_of terms) }
+    {
+        while let Some(term) = terms.next() {
+            self.check_head(&term)?;
+        }
+        Ok(())
+    }
+
+    fn check_head(&self, term: &Term<'_>) -> Result<(), BuildError>
+        ensures { IfOk result λ _. HasHead self.now (term_of term.now) }
+    {
+        match term {
+            Term::Named(id, _) => match find(&self.declarations, *id) {
+                Some(it) if is_type(it) => Ok(()),
+                _ => Err(BuildError::Missing(*id)),
+            },
+            Term::Impl(id, _) => match find(&self.declarations, *id) {
+                Some(it) if is_impl(it) => Ok(()),
+                _ => Err(BuildError::Missing(*id)),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    fn check_functions(&self, ids: &[ItemId]) -> Result<(), BuildError>
+        ensures { IfOk result λ _. Every (IsThere self.now) ids.now }
+    {
+        for id in ids {
+            self.check_function(*id)?;
+        }
+        Ok(())
+    }
+
+    fn check_function(&self, id: ItemId) -> Result<(), BuildError>
+        ensures { IfOk result λ _. IsThere self.now id }
+    {
+        if let Some(_) = find(&self.functions, id) {
+            return Ok(());
+        }
+        if let Some(_) = find(&self.changed, id) {
+            return Ok(());
+        }
+        Err(BuildError::Missing(id))
+    }
+
+    pub(crate) fn packed_versions(&self, shares: &[Share]) -> Vec<Named<PackedFunction>>
+        ensures { HasPacked self.now (versions_of shares.now) result }
+    {
+        let mut packed = Vec::new();
+        for share in shares {
+            self.add_packed(share.versions(), &mut packed);
+        }
+        packed
+    }
+
+    fn add_packed(&self, versions: &[Version], out: &mut Vec<Named<PackedFunction>>)
+        ensures keeps { AreAmong out.old out.new }
+        ensures adds { HasPacked self.now versions.now out.new }
+    {
+        for version in versions {
+            self.add_if_packed(version, out);
+        }
+    }
+
+    fn add_if_packed(&self, version: &Version, out: &mut Vec<Named<PackedFunction>>)
+        ensures keeps { AreAmong out.old out.new }
+        ensures adds { HasPacked self.now [ version.now ] out.new }
+    {
+        let shown = version.shown();
+        if self.keeps(shown.id()) & !version.is_direct() {
+            out.push(copy::function(shown));
+        }
+    }
+
+    pub(crate) fn unchanged_functions(
+        &self,
+        crates: &[Unit],
+        out: &mut Vec<Named<PackedFunction>>,
+    ) -> Result<(), BuildError>
+        ensures {
+            IfOk result λ _.
+              Selects (KeepsFunction self.now) (functions_of crates.now) out.old out.new
+        }
+    {
+        for unit in crates {
+            self.add_functions(unit.functions(), out)?;
+        }
+        Ok(())
+    }
+
+    fn add_functions(
+        &self,
+        all: &[Named<PackedFunction>],
+        out: &mut Vec<Named<PackedFunction>>,
+    ) -> Result<(), BuildError>
+        ensures {
+            IfOk result λ _. Selects (KeepsFunction self.now) all.now out.old out.new
+        }
+    {
+        for named in all {
+            self.add_function(named, out)?;
+        }
+        Ok(())
+    }
+
+    fn add_function(
+        &self,
+        named: &Named<PackedFunction>,
+        out: &mut Vec<Named<PackedFunction>>,
+    ) -> Result<(), BuildError>
+        ensures {
+            IfOk result
+              λ _. Selects (KeepsFunction self.now) [ named.now ] out.old out.new
+        }
+    {
+        let id = named.id();
+        if !self.keeps(id) {
+            return Ok(());
+        }
+        if let Some(_) = find(&self.changed, id) {
+            return Ok(());
+        }
+        self.check_names(named.item())?;
+        out.push(copy::function(named));
+        Ok(())
+    }
+
+    pub(crate) fn kept_declarations(
+        &self,
+        crates: &[Unit],
+        out: &mut Vec<Named<PackedDeclaration>>,
+    ) -> Result<(), BuildError>
+        ensures {
+            IfOk result λ _.
+              Selects
+                (KeepsDeclaration self.now)
+                (declarations_of crates.now)
+                out.old out.new
+        }
+    {
+        for unit in crates {
+            self.add_declarations(unit.declarations(), out)?;
+        }
+        Ok(())
+    }
+
+    fn add_declarations(
+        &self,
+        all: &[Named<PackedDeclaration>],
+        out: &mut Vec<Named<PackedDeclaration>>,
+    ) -> Result<(), BuildError>
+        ensures {
+            IfOk result λ _. Selects (KeepsDeclaration self.now) all.now out.old out.new
+        }
+    {
+        for named in all {
+            self.add_declaration(named, out)?;
+        }
+        Ok(())
+    }
+
+    fn add_declaration(
+        &self,
+        named: &Named<PackedDeclaration>,
+        out: &mut Vec<Named<PackedDeclaration>>,
+    ) -> Result<(), BuildError>
+        ensures {
+            IfOk result
+              λ _. Selects (KeepsDeclaration self.now) [ named.now ] out.old out.new
+        }
+    {
+        let id = named.id();
+        if !self.keeps(id) && !always_stays(named.item()) {
+            if self.compiled.contains(&id.to_bits()) {
+                out.push(copy::declaration(named));
+            }
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        pruning::add_declaration(named.item().get(), &mut names);
+        self.check_named_by(id, names.as_slice())?;
+        out.push(copy::declaration(named));
+        Ok(())
+    }
+
+    /// A function with the declaration's id is looked into in its place.
+    fn check_named_by(&self, declaration: ItemId, ids: &[ItemId]) -> Result<(), BuildError>
+        ensures { IfOk result λ _. AreKept self.now ids.now }
+    {
+        match self.check_kept(ids) {
+            Err(_) if find(&self.functions, declaration).is_some() => {
+                Err(BuildError::SameId(declaration))
+            }
+            checked => checked,
+        }
+    }
+
+    /// An instance isn't made once an item has taken its id.
+    pub(crate) fn why_missing(&self, id: ItemId) -> BuildError {
+        if find(&self.functions, id).is_some() || find(&self.declarations, id).is_some() {
+            return BuildError::SameId(id);
+        }
+        BuildError::Missing(id)
+    }
+
+    fn check_names(&self, function: &PackedFunction) -> Result<(), BuildError>
+        ensures { IfOk result λ _. AreKept self.now (in_function (function_of function.now)) }
+    {
+        let mut names = Vec::new();
+        pruning::add_function(function.get(), &mut names);
+        self.check_kept(names.as_slice())?;
+        Ok(())
+    }
+
+    pub(crate) fn check_kept(&self, ids: &[ItemId]) -> Result<(), BuildError>
+        ensures { IfOk result λ _. AreKept self.now ids.now }
+    {
+        for id in ids {
+            if !self.keeps(*id) {
+                return Err(BuildError::Missing(*id));
+            }
+        }
+        Ok(())
+    }
+
+    fn keeps(&self, id: ItemId) -> bool
+        ensures { result ≡ keeps self.now id }
+    {
+        self.kept.contains(&id.to_bits())
+    }
+}
+
+fn check_plain(main: &PackedFunction) -> Result<(), BuildError>
+    ensures { IfOk result λ _. IsPlain main.now }
+{
+    let header = main.get();
+    if !returns_status(&header) {
+        return Err(BuildError::NoMain);
+    }
+    if !have_values(&header.generics) {
+        return Err(BuildError::NoMain);
+    }
+    Ok(())
+}
+
+fn is_type(declaration: &PackedDeclaration) -> bool
+    ensures { result ≡ is_type declaration.now }
+{
+    matches!(declaration.get(), Declaration::Type(_))
+}
+
+fn is_impl(declaration: &PackedDeclaration) -> bool
+    ensures { result ≡ is_impl declaration.now }
+{
+    matches!(declaration.get(), Declaration::Impl(_))
+}
+
+pub(crate) fn always_stays(declaration: &PackedDeclaration) -> bool
+    ensures { result ≡ always_stays declaration.now }
+{
+    !is_type(declaration) && !is_impl(declaration)
+}
+
+/// For an error. A part may declare what no crate does, and then the id stands for the name.
+fn name_in(crates: &[Unit], id: ItemId) -> Name {
+    'crates: for unit in crates {
+        'declarations: for named in unit.declarations() {
+            if named.id().to_bits() == id.to_bits() {
+                return named.name().clone();
+            }
+        }
+    }
+    Name::new(&format!("{:016x}", id.to_bits()))
+}

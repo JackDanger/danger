@@ -1,0 +1,188 @@
+-- Any atomic operation on a cell, in terms of the first two cells' messages.
+
+from Prim.Native.Nat use ℕ
+from RattleBehaviorTests.Cells use
+    Cell, Places, all_holding, first_cell, first_world, four_bytes, held_in, holds_at_first,
+    loads_cell, pointer_of, second_cell, stores_cell, with_cell
+from RattleBehaviorTests.Sketches use
+    NeverRaces, Scene, after_write, atomic_on, location_of, messages_of, recorded, records,
+    still_never_races, world_of
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, atomic
+from RattleDenotation.Platform use Event
+from RattleLanguage.Bytes use Bytes, digits, overwrite, range, read_number
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use no_provenance
+from RattleMachine.History use
+    History, Message, View, empty_history, insert_message, learn, message_at_age, messages_at,
+    set_messages
+from RattleMachine.Machine use is_asleep
+from RattleMachine.World use
+    World, atomic_answer, may_write, needs_a_number, perform, reads, written
+from RattleMemory.Memory use Memory, ThreadId, store_bytes
+from RattleMemory.Result use Result, done, require, ◌>>=◌, ◌>>◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub first_message : Message
+first_message = record {
+  access = 0;
+  bytes = four_bytes (digits 0 no_provenance);
+  view = λ _. false;
+  is_update = false;
+}
+
+mod _ (places : Places) where
+  -- Nobody is asleep.
+  abbrev pub calm : Scene places → List Event → World
+  calm scene trace = record (world_of places scene) { sleepers = []; trace = trace }
+
+  pub data Has (firsts seconds : List Message) (trace : List Event) : World → Type 0 where
+    has : (scene : Scene places)
+        → messages_of places scene.contents scene.history first_cell ≡ firsts
+        → messages_of places scene.contents scene.history second_cell ≡ seconds
+        → Has firsts seconds trace (calm scene trace)
+
+  pub has_at_first :
+      Has [ first_message ] [ first_message ] [] (first_world places (digits 0 no_provenance))
+  has_at_first =
+      let zeros = digits 0 no_provenance in
+      has
+        (record {
+          contents = all_holding places zeros;
+          history = empty_history;
+          sleeper = none;
+          trace = [];
+          never_races = λ _ _ _. refl;
+        })
+        (λ i. [ record first_message { bytes = holds_at_first places zeros first_cell i } ])
+        λ i. [ record first_message { bytes = holds_at_first places zeros second_cell i } ]
+
+  pub all_are_awake : {firsts seconds : List Message} {trace : List Event} {world : World}
+      → Has firsts seconds trace world
+      → ((id : ThreadId) → is_asleep world id ≡ false) × (trace ≡ world.trace)
+  all_are_awake (has _ _ _) = (λ _. refl, refl)
+
+  pub still_calm : (acquires : Bool) (me : ThreadId) (view : View) (history : History)
+      → NeverRaces places history.accesses
+      → NeverRaces places (cond acquires (learn me view history) history).accesses
+  still_calm true _ _ _ holds = holds
+  still_calm false _ _ _ holds = holds
+
+  mod _ (me : ThreadId) (o : AtomicOp) (cell : Cell) (age : ℕ) (scene : Scene places) where
+    abbrev pub acquired : (found : Message) → History
+    acquired found = cond (reads o) (learn me found.view scene.history) scene.history
+
+    abbrev pub having_accessed : (found : Message) (writes : Bool) → Scene places
+    having_accessed found writes = record scene {
+      history = recorded places me (atomic_on places cell writes) (acquired found);
+      never_races =
+          still_never_races places (acquired found).accesses cell writes
+            (still_calm (reads o) me found.view scene.history scene.never_races);
+    }
+
+    abbrev pub new_message : (found : Message) → Bytes → Message
+    new_message found bytes = record {
+      access = length scene.history.accesses;
+      bytes = four_bytes bytes;
+      view = (having_accessed found true).history.views me;
+      is_update = reads o;
+    }
+
+    abbrev pub left_in_cell : Bytes → Bytes
+    left_in_cell bytes =
+        overwrite (range (places.address cell) 4)
+          (cond (eqb age 0) bytes (held_in places scene.contents cell)) (scene.contents cell)
+
+    abbrev pub having_written : (found : Message) → Bytes → List Message → Scene places
+    having_written found bytes messages = record scene {
+      contents = with_cell scene.contents cell (left_in_cell bytes);
+      history =
+          set_messages (location_of places cell) messages (having_accessed found true).history;
+      never_races = (having_accessed found true).never_races;
+    }
+
+    pub messages_after :
+        (found : Message) (bytes : Bytes) (newest : Message) (older : List Message) (other : Cell)
+        → let after = having_written found bytes (newest ∷ older) in
+          messages_of places after.contents after.history other
+          ≡ with_cell (messages_of places scene.contents scene.history) cell (newest ∷ older) other
+    messages_after found bytes newest older other =
+        let same : (acquires : Bool)
+            → messages_of places scene.contents
+                (cond acquires (learn me found.view scene.history) scene.history)
+              ≡ messages_of places scene.contents scene.history =
+          elim [ true ↦ refl | false ↦ refl ] in
+        after_write places me scene.contents (acquired found) (left_in_cell bytes) newest older cell
+          other
+        ∙ ap (λ old. with_cell old cell (newest ∷ older) other) (same (reads o))
+
+    abbrev pub once_found :
+        List Event → List Message → (found : Message) → Option Bytes → Result (Bytes × World)
+    once_found trace messages found new = elim new [
+      | none ↦ done (found.bytes, calm (having_accessed found false) trace)
+      | some bytes ↦ insert_message found age messages >>= λ _.
+          insert_message (new_message found bytes) age messages >>= λ inserted.
+          done (found.bytes, calm (having_written found bytes inserted) trace)
+    ]
+
+    abbrev pub on_messages : List Event → List Message → Result (AtomicAnswer o × World)
+    on_messages trace messages =
+        (message_at_age (scene.history.views me) age messages >>= λ found.
+        require (not (needs_a_number o) || is_some (read_number little_endian 4 found.bytes))
+        >> once_found trace messages found (written little_endian o 4 found.bytes))
+        >>= λ result. done (atomic_answer o result.0, result.1)
+
+    -- It can't be misaligned, out of bounds or a race.
+    pub performs_on_cell : (trace : List Event) (messages : List Message)
+        → messages_of places scene.contents scene.history cell ≡ messages
+        → perform x86_64 me
+            (atomic acquire_release o (pointer_of places cell) 4)
+            age
+            (calm scene trace)
+          ≡ on_messages trace messages
+    performs_on_cell trace _ same =
+        let world = calm scene trace in
+        let recording = λ (found : Message) (writes : Bool).
+          records places me cell writes (acquired found)
+            (still_calm (reads o) me found.view scene.history scene.never_races) in
+        let is_writable : (current : Bytes) (writes : Bool)
+            → (memory : Memory) × (cond writes
+                  (store_bytes world.memory (pointer_of places cell) 4 4 current)
+                  (done world.memory)
+                ≡ done memory) =
+          λ current. elim [
+            | true ↦ (_, stores_cell places scene.contents cell current)
+            | false ↦ (_, refl)
+          ] in
+        let simplified : perform x86_64 me (atomic acquire_release o (pointer_of places cell) 4) age
+              world
+            ≡ on_messages trace (messages_of places scene.contents scene.history cell) =
+          λ i.
+            (loads_cell places scene.contents cell 4 (places.is_aligned cell) i >>= λ current.
+            let messages = messages_at (location_of places cell) current scene.history in
+            message_at_age (scene.history.views me) age messages >>= λ found.
+            require (not (needs_a_number o) || is_some (read_number little_endian 4 found.bytes))
+            >> ((is_writable current (may_write o)).1 i >>= λ _.
+                elim (written little_endian o 4 found.bytes) as (λ _. Result (Bytes × World)) [
+                  | none ↦ recording found false i >>= λ history.
+                      done (found.bytes, record world { history = history })
+                  | some bytes ↦ insert_message found age messages >>= λ _.
+                      recording found true i >>= λ history.
+                      insert_message (record (new_message found bytes) { view = history.views me })
+                        age messages
+                      >>= λ inserted.
+                          stores_cell places scene.contents cell (cond (eqb age 0) bytes current) i
+                          >>= λ memory. done (found.bytes,
+                              record world {
+                                memory = memory;
+                                history = set_messages (location_of places cell) inserted history;
+                              })
+                ]))
+            >>= λ result. done (atomic_answer o result.0, result.1) in
+        simplified ∙ ap (on_messages trace) same

@@ -1,0 +1,406 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The sweep's liveness may have more than needs a home, so it is cut down.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Scan use Plan, plan_of
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Kept use
+    nothing_after, start_of_value, value_is_float, value_needs, variable_is_float, variable_needs
+from Rattle.flat.specs.Lemmas.Writing.Allocating.Turns use first_is_any
+from Rattle.flat.specs.Swept use IsSwept, count, life_at, life_of, start_of, swept
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.types use builder-Builder as Builder
+from Rattle.flat_ir.specs.Lemmas.Positions use loop_fields, target_is_bound
+from Rattle.flat_ir.specs.Program use
+    IsOperand, IsShaped, Program, gives_value, is_loop, is_static, is_target, kind_at, nothing,
+    op_at, third
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Live use
+    AreUnset, IsLaterBy, IsLiveness, Item, defines, is_float, jumps, uses, value, variable
+from RattleLemmas.Proofs.Tests use or_of_left
+from RattleLists.Cases use below_or_beyond, either_true, test_of
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (b : Builder) (origin : Sweeper) (shaped : IsShaped (swept b origin))
+    (is_swept : IsSwept b origin) where
+  abbrev program : Program
+  program = swept b origin
+
+  abbrev plan : Plan
+  plan = plan_of b origin
+
+  abbrev pub start : Item → ℕ
+  start it = start_of b origin (life_of b origin it)
+
+  abbrev pub end : Item → ℕ
+  end it = (life_at b origin (life_of b origin it)).end
+
+  abbrev pub is_computed : Item → Bool
+  is_computed (value index) = gives_value (kind_at program index)
+  is_computed (variable _) = true
+
+  abbrev pub is_loop_at : (position : ℕ) → Bool
+  is_loop_at position = is_loop (op_at program position).c (op_at program position)
+
+  -- Only a loop needs a variable where its life starts. Elsewhere no run has set it by then.
+  abbrev has_begun : (position : ℕ) → Item → Bool
+  has_begun position it = ltb (start it) position || is_loop_at position
+
+  -- Nothing jumps to the start, so every variable that is placed may count as live there.
+  abbrev is_at_start : (position : ℕ) → Item → Bool
+  is_at_start _ (value _) = false
+  is_at_start position (variable number) =
+      eqb position 0 && ltb (start (variable number)) (count b origin)
+
+  pub is_live : (position : ℕ) → Item → Bool
+  is_live position it =
+      is_at_start position it
+      || is_swept.is_live position it
+        && ltb position (count b origin)
+        && is_computed it
+        && has_begun position it
+
+  pub record IsNeeded (position : ℕ) (it : Item) : Type 0 where
+    pub was_live : is_swept.is_live position it ≡ true
+    pub is_inside : position < count b origin
+    pub computed : is_computed it ≡ true
+    pub begun : (start it < position) ⊎ (is_loop_at position ≡ true)
+
+  live_cases : (position : ℕ) (it : Item)
+      → is_live position it ≡ true
+      → (is_at_start position it ≡ true) ⊎ IsNeeded position it
+  unfolding is_live
+  live_cases position it live = elim (either_true _ _ live) [
+    | inl first ↦ inl first
+    | inr later ↦ inr (record {
+      was_live = grind_qf only later;
+      is_inside = grind_qf only later;
+      computed = grind_qf only later;
+      begun = grind_qf only later;
+    })
+  ]
+
+  pub is_needed :
+      (position : ℕ) (it : Item) → 0 < position → is_live position it ≡ true → IsNeeded position it
+  is_needed position it later live = elim (live_cases position it live) [
+    | inl first ↦ absurd (not_first it first)
+    | inr needed ↦ needed
+  ]
+    where
+      not_first : (it : Item) → ¬ (is_at_start position it ≡ true)
+      not_first (value _) never = cc
+      not_first (variable _) first = grind_qf only (later, first)
+
+  stays_live : (position : ℕ) (it : Item) → IsNeeded position it → is_live position it ≡ true
+  unfolding is_live
+  stays_live position it needed =
+      grind_qf only (needed.was_live, needed.is_inside, needed.computed, needed.begun)
+
+  pub live_at_start :
+      (number : ℕ) → start (variable number) < count b origin → is_live 0 (variable number) ≡ true
+  unfolding is_live
+  live_at_start number early = grind_qf only early
+
+  -- ## Positions
+
+  pub is_inside : (test : Op → Bool) (position : ℕ)
+      → test nothing ≡ false
+      → test (op_at program position) ≡ true
+      → position < count b origin
+  is_inside test position fails passes = elim (below_or_beyond position (count b origin)) [
+    | inl inside ↦ inside
+    | inr after ↦ absurd (cc (ap test (nothing_after b origin position after)))
+  ]
+
+  pub is_later : (test : Op → Bool) (position : ℕ)
+      → test (record nothing { kind = Kind.Constant; class = 0 }) ≡ false
+      → test (op_at program position) ≡ true
+      → 0 < position
+  is_later test position fails passes = elim (below_or_beyond 0 position) [
+    | inl later ↦ later
+    | inr first ↦
+        let zero : position ≡ 0 = omega only first in
+        absurd (cc (rw zero at passes, ap test (first_is_any b origin shaped is_swept)))
+  ]
+
+  pub value_is_inside : (index : ℕ) → is_computed (value index) ≡ true → index < count b origin
+  value_is_inside index = is_inside (λ op. gives_value op.kind) index refl
+
+  pub written_is_inside :
+      (position : ℕ) (it : Item) → defines program position it ≡ true → position < count b origin
+  written_is_inside position (value index) writes = value_is_inside position (grind_qf only writes)
+  written_is_inside position (variable number) writes =
+      is_inside (λ op. elim op.kind [ Kind.Set ↦ eqb op.c number | _ ↦ false ]) position refl writes
+
+  pub written_is_later :
+      (position : ℕ) (it : Item) → defines program position it ≡ true → 0 < position
+  written_is_later position (value index) writes =
+      is_later (λ op. gives_value op.kind) position refl (grind_qf only writes)
+  written_is_later position (variable number) writes =
+      is_later (λ op. elim op.kind [ Kind.Set ↦ eqb op.c number | _ ↦ false ]) position refl writes
+
+  pub written_is_computed :
+      (position : ℕ) (it : Item) → defines program position it ≡ true → is_computed it ≡ true
+  written_is_computed position (value index) writes =
+      let same : index ≡ position = grind_qf only writes in rw same (grind_qf only writes)
+  written_is_computed _ (variable _) _ = refl
+
+  has_started :
+      (position : ℕ) (it : Item) → defines program position it ≡ true → start it ≤ position
+  has_started position it writes = elim (is_swept.lasts.covers_writes position it writes) [
+    | inl (started, _) ↦ started
+    | inr (same, _, _) ↦ omega only (ap (start_of b origin) same,
+        start_of_value b origin position (written_is_inside position it writes))
+  ]
+
+  pub used_value : (position index : ℕ)
+      → uses program position (value index) ≡ true
+      → (index < position) × (is_computed (value index) ≡ true) × (position < count b origin)
+  used_value position index used =
+      let names = λ (op : Op). eqb op.a index || eqb op.b index || eqb (third op) index in
+      let moving : is_static (kind_at program index) ≡ false = grind_qf only used in
+      let named : names (op_at program position) ≡ true = grind_qf only used in
+      let other : ¬ (0 ≡ index) = λ same. cc (rw (← same) at moving,
+        ap (λ (op : Op). is_static op.kind) (first_is_any b origin shaped is_swept)) in
+      let (first, second, last) =
+        shaped.operands_come_first position (is_later names position (grind_qf only other) named) in
+      let op = op_at program position in
+      let which : (op.a ≡ index) ⊎ (op.b ≡ index) ⊎ (third op ≡ index) = grind_qf only named in
+      let operand : IsOperand program position index = elim which [
+        | inl same ↦ subst (IsOperand program position) same first
+        | inr (inl same) ↦ subst (IsOperand program position) same second
+        | inr (inr same) ↦ subst (IsOperand program position) same last
+      ] in
+      (operand.0,
+        elim operand.1 [
+          | inl gives ↦ gives
+          | inr (inl constant) ↦ absurd (cc (ap is_static constant))
+          | inr (inr frame) ↦ absurd (cc (ap is_static frame))
+        ],
+        is_inside names position (grind_qf only other) named)
+
+  read_is_inside : (position number : ℕ)
+      → uses program position (variable number) ≡ true
+      → position < count b origin
+  read_is_inside position number =
+      is_inside (λ op. elim op.kind [ Kind.Get ↦ eqb op.c number | _ ↦ false ]) position refl
+
+  -- ## It is still a liveness
+
+  is_unset : (position number : ℕ) → Bool
+  is_unset position number =
+      is_swept.lasts.is_liveness.is_unset position number
+      || is_swept.is_live position (variable number) && not (has_begun position (variable number))
+
+  still_later : (position : ℕ) (it : Item)
+      → IsLaterBy program is_swept.lasts.is_liveness.is_unset position it
+      → IsLaterBy program is_unset position it
+  unfolding is_unset
+  still_later _ (value _) later = later
+  still_later _ (variable _) unset = or_of_left _ _ unset
+
+  live_or_later : (position : ℕ) (it : Item)
+      → position < count b origin
+      → is_computed it ≡ true
+      → (is_swept.is_live position it ≡ true)
+        ⊎ IsLaterBy program is_swept.lasts.is_liveness.is_unset position it
+      → (is_live position it ≡ true) ⊎ IsLaterBy program is_unset position it
+  unfolding is_unset
+  live_or_later position it _ _ (inr later) = inr (still_later position it later)
+  live_or_later position (value index) inside computed (inl live) = inl (
+      stays_live position (value index) (record {
+        was_live = live;
+        is_inside = inside;
+        computed = computed;
+        begun = inl (
+            omega only (is_swept.lasts.is_liveness.are_earlier position index live,
+              has_started index (value index) (grind_qf only computed)));
+      }))
+  live_or_later position (variable number) inside _ (inl live) =
+      elim (test_of (has_begun position (variable number))) [
+        | inl begun ↦ inl (
+            stays_live position (variable number) (record {
+              was_live = live;
+              is_inside = inside;
+              computed = refl;
+              begun = grind_qf only begun;
+            }))
+        | inr waits ↦ inr (grind_qf only (live, waits))
+      ]
+
+  unset_cases : (position number : ℕ)
+      → is_unset position number ≡ true
+      → (is_swept.lasts.is_liveness.is_unset position number ≡ true)
+        ⊎ ((is_swept.is_live position (variable number) ≡ true)
+            × (position ≤ start (variable number))
+            × (is_loop_at position ≡ false))
+  unfolding is_unset
+  unset_cases position number unset = elim (either_true _ _ unset) [
+    | inl was ↦ inl was
+    | inr waits ↦ inr (grind_qf only waits, grind_qf only waits, grind_qf only waits)
+  ]
+
+  are_unset : AreUnset program is_unset
+  are_unset =
+      let old = is_swept.lasts.is_liveness in
+      record {
+        falls = λ position number goes unset. elim (unset_cases _ number unset) [
+          | inl was ↦
+              let (before, kept) = old.are_unset.falls position number goes was in
+              (still_later position (variable number) before, kept)
+          | inr (live, early, _) ↦
+              let unwritten : ¬ (defines program position (variable number) ≡ true) =
+                λ writes. omega only (has_started position (variable number) writes, early) in
+              (elim (old.falls position (variable number) goes live) [
+                | inl writes ↦ absurd (unwritten writes)
+                | inr (inl was) ↦
+                    absurd (omega only ((is_swept.lasts.covers position _ was).0, early))
+                | inr (inr before) ↦ still_later position (variable number) before
+              ],
+                grind_qf only unwritten)
+        ];
+        follows = λ position to number jump found unset. elim (unset_cases to number unset) [
+          | inl was ↦
+              still_later position (variable number)
+                (old.are_unset.follows position to number jump found was)
+          | inr (live, early, no_loop) ↦
+              let forward : position < to = elim (below_or_beyond position to) [
+                | inl is ↦ is
+                | inr back ↦
+                    let loops : is_loop (op_at program position).c (op_at program to) ≡ true =
+                      grind_qf only (back, target_is_bound program position _ to found) in
+                    let label =
+                      (loop_fields (op_at program position).c (op_at program to) loops).1 in
+                    absurd (cc (rw (← label) at loops))
+              ] in
+              elim (old.follows position to (variable number) jump found live) [
+                | inl was ↦
+                    absurd (omega only ((is_swept.lasts.covers position _ was).0, early, forward))
+                | inr before ↦ still_later position (variable number) before
+              ]
+        ];
+      }
+
+  pub is_liveness : IsLiveness program is_live
+  is_liveness =
+      let old = is_swept.lasts.is_liveness in
+      record {
+        is_unset = is_unset;
+        are_unset = are_unset;
+        has_uses = λ position it used.
+            elim it
+                as (λ one.
+                  uses program position one ≡ true
+                  → (is_live position one ≡ true) ⊎ IsLaterBy program is_unset position one) [
+                    | value index ↦ λ used.
+                        let (_, computed, inside) = used_value position index used in
+                        live_or_later position (value index) inside computed
+                          (old.has_uses position _ used)
+                    | variable number ↦ λ used.
+                        live_or_later position (variable number)
+                          (read_is_inside position number used) refl (old.has_uses position _ used)
+                  ]
+              used;
+        are_earlier = λ position index live. elim (live_cases position (value index) live) [
+          | inl never ↦ absurd cc
+          | inr needed ↦ old.are_earlier position index needed.was_live
+        ];
+        falls = λ position it goes live.
+            let needed = is_needed (suc position) it (omega only) live in
+            elim (old.falls position it goes needed.was_live) [
+              | inl writes ↦ inl writes
+              | inr was ↦
+                  inr (live_or_later position it (omega only needed.is_inside) needed.computed was)
+            ];
+        follows = λ position to it jump found live.
+            let label = (op_at program position).c in
+            let later =
+              is_later (is_target position label to) to (grind_qf only)
+                (target_is_bound program position label to found) in
+            let needed = is_needed to it later live in
+            live_or_later position it (is_inside jumps position refl jump) needed.computed
+              (old.follows position to it jump found needed.was_live);
+      }
+
+  -- ## What occurs needs a home
+
+  variable_is_needed : (life : ℕ)
+      → count b origin ≤ life
+      → start_of b origin life < count b origin
+      → plan.needs_home life ≡ true
+  variable_is_needed life above early =
+      let whole : count b origin + (life - count b origin) ≡ life = omega only above in
+      (rw whole at (variable_needs b origin (life - count b origin))) ∙ grind_qf only early
+
+  pub needs_home : (it : Item)
+      → is_computed it ≡ true
+      → start it < count b origin
+      → ((index : ℕ) → it ≡ value index → index < end it)
+      → plan.needs_home (life_of b origin it) ≡ true
+  needs_home (variable number) _ early _ = variable_is_needed _ (omega only) early
+  needs_home (value index) computed early lasts = elim (is_swept.shares_variables index) [
+    | inl alone ↦
+        let own : life_of b origin (value index) ≡ index = rw alone in
+        rw own (
+          grind_qf only (value_needs b origin index (value_is_inside index computed), computed,
+            alone, rw own at (lasts index refl)))
+    | inr (above, _) ↦
+        let inside = value_is_inside index computed in
+        let shared : life_of b origin (value index) ≡ (life_at b origin index).shared =
+          grind_qf only (above, inside) in
+        variable_is_needed _ (rw shared above) early
+  ]
+
+  pub same_side : (it : Item)
+      → is_computed it ≡ true
+      → plan.is_float (life_of b origin it) ≡ is_float program it
+  same_side (variable number) _ = variable_is_float b origin number
+  same_side (value index) computed = elim (is_swept.shares_variables index) [
+    | inl alone ↦
+        let own : life_of b origin (value index) ≡ index = rw alone in
+        rw own (value_is_float b origin index (value_is_inside index computed))
+    | inr (above, same) ↦
+        let inside = value_is_inside index computed in
+        let life = (life_at b origin index).shared in
+        let shared : life_of b origin (value index) ≡ life = grind_qf only (above, inside) in
+        let whole : count b origin + (life - count b origin) ≡ life = omega only above in
+        rw shared ((rw whole at (variable_is_float b origin (life - count b origin))) ∙ sym same)
+  ]
+
+  abbrev pub IsHoused : Item → Type 0
+  IsHoused it = (is_computed it ≡ true) × (plan.needs_home (life_of b origin it) ≡ true)
+
+  pub needed_is_housed : (position : ℕ) (it : Item) → IsNeeded position it → IsHoused it
+  needed_is_housed position it needed =
+      let (started, lasts) = is_swept.lasts.covers position it needed.was_live in
+      (needed.computed,
+        needs_home it needed.computed (omega only (started, needed.is_inside)) λ index same.
+          omega only (lasts,
+            is_swept.lasts.is_liveness.are_earlier position index (rw same at needed.was_live)))
+
+  pub live_is_housed : (position : ℕ) (it : Item) → is_live position it ≡ true → IsHoused it
+  live_is_housed position it live = elim (live_cases position it live) [
+    | inl first ↦ at_start it first
+    | inr needed ↦ needed_is_housed position it needed
+  ]
+    where
+      at_start : (it : Item) → is_at_start position it ≡ true → IsHoused it
+      at_start (value _) never = absurd cc
+      at_start (variable number) first =
+          (refl, needs_home (variable number) refl (grind_qf only first) λ _ never. absurd cc)
+
+  pub used_is_housed : (position : ℕ) (it : Item) → uses program position it ≡ true → IsHoused it
+  used_is_housed position (value index) used =
+      elim (is_liveness.has_uses position (value index) used) [
+        | inl live ↦ live_is_housed position (value index) live
+        | inr later ↦ absurd (omega only (later, (used_value position index used).0))
+      ]
+  used_is_housed position (variable number) used = (refl,
+      needs_home (variable number) refl
+        (omega only
+          (is_swept.lasts.covers_reads position number used, read_is_inside position number used))
+        λ _ never. absurd cc)

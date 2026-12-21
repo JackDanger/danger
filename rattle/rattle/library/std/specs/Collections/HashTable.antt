@@ -1,0 +1,186 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When a hash table's bytes lead to a slot. No client needs these definitions.
+pub mod Headed
+pub mod Window
+pub mod Slots
+pub mod Layout
+pub mod Lent
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.std.specs.Collections.HashTable.Window use byte, has_lane, is_marked, size_for, tag
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, []
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Path use ◌≡◌
+
+-- One with no memory has no bytes.
+pub record Table : Type 0 where
+  pub mask : ℕ
+  pub len : ℕ
+  pub capacity : ℕ
+  pub bytes : List ℕ
+
+pub record Windows : Type 0 where
+  pub bytes : List ℕ
+  pub mask : ℕ
+
+pub record Probe : Type 0 where
+  pub home : ℕ
+  pub salt : ℕ
+  pub steps : ℕ
+  pub mask : ℕ
+
+pub record Cursor : Type 0 where
+  pub start : ℕ
+  pub used : ℕ
+
+-- ---- Sizes
+
+abbrev pub no_table : Table
+no_table = record { mask = 0; len = 0; capacity = 0; bytes = [] }
+
+abbrev pub HasBlock : Table → Type 0
+HasBlock table = length table.bytes ≡ size_for table.mask
+
+abbrev pub slot_count : Table → ℕ
+slot_count table = cond (eqb table.mask 0) table.capacity (table.mask + 1)
+
+abbrev pub room_in : (slots : ℕ) → ℕ
+room_in slots = cond (leb slots 16) slots (slots - slots / 8)
+
+pub record IsPower (n : ℕ) : Type 0 where
+  pub exponent : ℕ
+  pub is : n ≡ 2 ^ exponent
+
+pub record IsTable (table : Table) : Type 0 where
+  pub is_sized :
+      (HasBlock table × 0 < slot_count table) ⊎ ((length table.bytes ≡ 0) × (slot_count table ≡ 0))
+  pub is_whole : (table.mask ≡ 0) ⊎ (table.mask ≡ 31) ⊎ ((table.mask + 1) % 64 ≡ 0)
+  pub is_power : 0 < slot_count table → IsPower (slot_count table)
+  pub is_small : table.mask ≡ 0 → table.capacity ≤ 16
+  pub counts : table.len ≤ table.capacity × table.capacity ≤ slot_count table
+  pub ends : (at : ℕ)
+      → slot_count table ≤ at
+      → at < table.mask + 16
+      → byte table.bytes at ≡ cond (eqb table.mask 0) 0 1
+
+-- ---- Slots
+
+abbrev pub is_used : Table → (slot : ℕ) → Bool
+is_used table slot = ltb slot (slot_count table) && ltb 0 (byte table.bytes slot)
+
+abbrev pub IsBlank : Table → Type 0
+IsBlank table = (slot : ℕ) → is_used table slot ≡ false
+
+abbrev pub IsUnused : Table → Type 0
+IsUnused table = (table.len ≡ 0) × IsBlank table
+
+pub record HasEmpty (table : Table) : Type 0 where
+  pub slot : ℕ
+  pub inside : slot < slot_count table
+  pub is_empty : byte table.bytes slot ≡ 0
+
+abbrev pub IsPending : Table → (slot : ℕ) → Type 0
+IsPending table slot = byte table.bytes slot ≡ 1
+
+-- ---- Probes
+
+abbrev pub windows : Table → Windows
+windows table = record { bytes = table.bytes; mask = table.mask }
+
+abbrev pub HasHome : Windows → (home : ℕ) → Type 0
+HasHome it home =
+    (length it.bytes ≡ size_for it.mask) × (0 < it.mask → (it.mask + 1) % 32 ≡ 0) × home ≤ it.mask
+
+abbrev pub mixed : ℕ → ℕ
+mixed word = bit_xor word (word / 2 ^ 32) * 1327217885 % 2 ^ 64 / 2 ^ 32
+
+-- It leaves out the bits that pick the hash's home.
+abbrev pub salt_of : (mask hash : ℕ) → ℕ
+salt_of mask hash = mixed (hash - hash % (mask + 1))
+
+unfoldable pub next_home : (mask salt home : ℕ) → ℕ
+next_home mask salt home = ((home + salt + 1) * 1327217885 + salt) % (mask + 1)
+
+unfoldable pub home_after : (mask hash steps : ℕ) → ℕ
+home_after mask hash zero = hash % (mask + 1)
+home_after mask hash (suc steps) = next_home mask (salt_of mask hash) (home_after mask hash steps)
+
+abbrev pub HasMarks : List ℕ → (mask hash steps : ℕ) → Type 0
+HasMarks bytes mask hash steps =
+    (i : ℕ) → i < steps → is_marked bytes mask (home_after mask hash i) ≡ true
+
+pub record Reaches (table : Table) (hash slot : ℕ) : Type 0 where
+  pub steps : ℕ
+  pub lane : ℕ
+  pub is_near : steps ≤ table.mask × lane < 16
+  pub is_at : slot ≡ home_after table.mask hash steps + lane
+  pub has_tag : byte table.bytes slot ≡ tag hash lane
+  pub passes : HasMarks table.bytes table.mask hash steps
+
+pub record HasVacancy (bytes : List ℕ) (mask : ℕ) : Type 0 where
+  pub is_power : IsPower (mask + 1)
+  pub home : ℕ
+  pub lane : ℕ
+  pub inside : HasHome (record { bytes = bytes; mask = mask }) home × lane < 16
+  pub is_empty : byte bytes (home + lane) ≡ 0
+
+pub record IsVacancy (bytes : List ℕ) (mask hash home lane : ℕ) : Type 0 where
+  pub steps : ℕ
+  pub is_near : steps ≤ mask × lane < 16 × home ≤ mask
+  pub is_at : home ≡ home_after mask hash steps
+  pub passes : HasMarks bytes mask hash steps
+  pub is_empty : byte bytes (home + lane) ≡ 0
+  pub is_first : (other : ℕ) → other < 16 → byte bytes (home + other) ≡ 0 → lane ≤ other
+
+pub record IsProbe (mask hash : ℕ) (probe : Probe) : Type 0 where
+  pub same_mask : probe.mask ≡ mask
+  pub inside : probe.home ≤ mask
+  pub home : probe.home ≡ home_after mask hash probe.steps
+  pub salt : probe.salt ≡ salt_of mask hash
+
+-- ---- Changes
+
+abbrev pub KeepsOthers : (old : Table) (slot : ℕ) (new : Table) → Type 0
+KeepsOthers old slot new =
+    (hash other : ℕ) → other ≢ slot → Reaches old hash other → Reaches new hash other
+
+pub record Toggles (slot : ℕ) (is_now : Bool) (old new : Table) : Type 0 where
+  pub inside : slot < slot_count old
+  pub as_many : slot_count new ≡ slot_count old
+  pub uses : (i : ℕ) → is_used new i ≡ cond (eqb i slot) is_now (is_used old i)
+  pub pending : (i : ℕ) → i ≢ slot → i < slot_count old → IsPending old i → IsPending new i
+  pub others : KeepsOthers old slot new
+
+abbrev pub SameCounts : (old new : Table) → Type 0
+SameCounts old new = (new.len ≡ old.len) × (new.capacity ≡ old.capacity)
+
+-- A pending key takes a slot where a search finds it.
+pub record Settles (hash from to : ℕ) (old new : Table) : Type 0 where
+  pub between : Table
+  pub leaves : Toggles from false old between
+  pub was_empty : is_used between to ≡ false
+  pub takes : Toggles to true between new
+  pub finds : Reaches new hash to
+
+-- ---- Cursors
+
+unfoldable pub is_ahead : Table → Cursor → (slot : ℕ) → Bool
+is_ahead table cursor slot =
+    cond (ltb slot (cursor.start + 64))
+      (leb cursor.start slot && has_lane cursor.used (slot - cursor.start)) (is_used table slot)
+
+abbrev pub AllAhead : Table → Cursor → (test : ℕ → Bool) → Type 0
+AllAhead table cursor test = (slot : ℕ) → is_ahead table cursor slot ≡ true → test slot ≡ true
+
+abbrev pub distance : Cursor → ℕ
+distance cursor = (2 ^ 64 - cursor.start) * 2 ^ 64 + cursor.used
+
+pub record Steps (table : Table) (old : Cursor) (slot : ℕ) (new : Cursor) : Type 0 where
+  pub was_ahead : is_ahead table old slot ≡ true
+  pub is_first : (i : ℕ) → i < slot → is_ahead table old i ≡ false
+  pub passes : (i : ℕ) → is_ahead table new i ≡ cond (eqb i slot) false (is_ahead table old i)
+  pub ends : distance new < distance old

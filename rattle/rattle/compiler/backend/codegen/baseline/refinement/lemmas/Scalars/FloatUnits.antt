@@ -1,0 +1,458 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A positive float is a whole number of its format's smallest value, and each step of a long
+-- division is exact on those numbers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    half_pattern, infinity_pattern, sign_pattern
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatGrid use
+    add_values, by_order, round_of_value, sub_values
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use down_is_positive, sign-of_bits
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use IsResult
+from RattleFloats.Grid use grid
+from RattleFloats.Ieee use finite
+from RattleFloats.Support.Scale use
+    grid_scale, normal_of_rounded, overflow, round_same, round_under, round_val
+use RattleIeee.Arithmetic
+from RattleIeee.Arithmetic use mul
+from RattleIeee.Bits use
+    hid, of_bits, of_fields, of_fields as X-of_fields, ones, ones as X-ones, quiet, top,
+    top as X-top
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonicalize, down, down as X-down, fin, inf,
+    is_sign_negative, low, nan, prec, up, up as X-up
+from RattleIeee.Round use odd, round
+from RattleIntegers.Integer use negsuc
+from RattleLemmas.Tests use Passes
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits
+from RattleSep.Proofs.Ieee.Exact use HasValue, odd_sign, round_exact
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from native.Bits use two-pow-pos
+from native.Bool use eqb, leb
+from native.Nat use
+    add-mul-mod_self_right, div-add-mod', eq_of_mul-eq-mul_right, le_of_mul-le-mul_right,
+    lt_of_mul-lt-mul_right, mod-eq_of_lt, mod-lt, mul-lt-mul_of_pos_right, pow-add
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers with few digits
+
+pub record IsShort (limit n : ℕ) : Type 0 where
+  pub digits : ℕ
+  pub zeros : ℕ
+  pub is_small : digits < limit
+  pub is : n ≡ digits * 2 ^ zeros
+
+short : {limit : ℕ} (n digits zeros : ℕ) → digits < limit → n ≡ digits * 2 ^ zeros → IsShort limit n
+short _ digits zeros is_small is = record {
+  digits = digits;
+  zeros = zeros;
+  is_small = is_small;
+  is = is;
+}
+
+pub power_of_sum : (k i j : ℕ) → k ≡ i + j → 2 ^ k ≡ 2 ^ i * 2 ^ j
+power_of_sum _ i j same = ap (λ n. 2 ^ n) same ∙ pow-add 2 i j
+
+pub shifted_is_short : {limit n : ℕ} (k : ℕ) → IsShort limit n → IsShort limit (n * 2 ^ k)
+shifted_is_short {n} k it =
+    short (n * 2 ^ k) it.digits (it.zeros + k) it.is_small
+      (omega only (ap (λ m. m * 2 ^ k) it.is, ap (λ m. it.digits * m) (pow-add 2 it.zeros k)))
+
+-- The difference of two multiples of a step.
+in_steps : (rest p q step : ℕ)
+    → 0 < step
+    → rest + q * step ≡ p * step
+    → (r : ℕ) × (rest ≡ r * step) × (r ≤ p)
+in_steps rest p q step is_positive parts =
+    let at_most : q ≤ p = le_of_mul-le-mul_right (omega only parts) is_positive in
+    let same : p ≡ p - q + q = omega only at_most in
+    (p - q, by_count (p - q) same, omega only at_most)
+  where
+    by_count : (r : ℕ) → p ≡ r + q → rest ≡ r * step
+    by_count r same = omega only (parts, ap (λ m. m * step) same)
+
+-- Sterbenz's lemma.
+difference_is_short : {limit : ℕ} (rest b : ℕ)
+    → IsShort limit (rest + b)
+    → IsShort limit b
+    → rest < b
+    → IsShort limit rest
+difference_is_short rest b large small is_near =
+    by_order small.zeros large.zeros
+      (λ at_most.
+        let more = large.zeros - small.zeros in
+        let splits = power_of_sum large.zeros more small.zeros (omega only at_most) in
+        let (r, is_rest, _) =
+          in_steps rest (large.digits * 2 ^ more) small.digits (2 ^ small.zeros)
+            (two-pow-pos small.zeros)
+            (omega only (large.is, small.is, ap (λ m. large.digits * m) splits)) in
+        let is_less : r < small.digits =
+          lt_of_mul-lt-mul_right (2 ^ small.zeros) (omega only (is_rest, small.is, is_near)) in
+        short rest r small.zeros (omega only (is_less, small.is_small)) is_rest)
+      λ is_less.
+        let more = small.zeros - large.zeros in
+        let splits = power_of_sum small.zeros more large.zeros (omega only is_less) in
+        let (r, is_rest, at_most) =
+          in_steps rest large.digits (small.digits * 2 ^ more) (2 ^ large.zeros)
+            (two-pow-pos large.zeros)
+            (omega only (large.is, small.is, ap (λ m. small.digits * m) splits)) in
+        short rest r large.zeros (omega only (at_most, large.is_small)) is_rest
+
+pub is_remainder : (a b q r : ℕ) → a ≡ r + q * b → r < b → a % b ≡ r
+is_remainder _ b q r parts is_less =
+    ap (λ n. n % b) parts ∙ add-mul-mod_self_right r q b ∙ mod-eq_of_lt is_less
+
+pub scaled_remainder : (a b c : ℕ) → 0 < b → 0 < c → a * c % (b * c) ≡ a % b * c
+scaled_remainder a b c has_b has_c = by_parts (a / b) (a % b) (div-add-mod' a b) (mod-lt a has_b)
+  where
+    by_parts : (q r : ℕ) → q * b + r ≡ a → r < b → a * c % (b * c) ≡ r * c
+    by_parts q r parts is_less =
+        is_remainder (a * c) (b * c) q (r * c) (omega only (ap (λ n. n * c) parts))
+          (mul-lt-mul_of_pos_right is_less has_c)
+
+-- ## What a pattern measures
+
+abbrev pub field_units : (hidden exponent fraction : ℕ) → ℕ
+field_units _ zero fraction = fraction
+field_units hidden (suc exponent) fraction = (hidden + fraction) * 2 ^ exponent
+
+next_fraction : (hidden exponent fraction : ℕ)
+    → field_units hidden exponent fraction < field_units hidden exponent (fraction + 1)
+next_fraction _ zero _ = omega
+next_fraction _ (suc exponent) _ = omega (two-pow-pos exponent)
+
+pub carries :
+    (hidden exponent : ℕ) → field_units hidden exponent hidden ≡ field_units hidden (suc exponent) 0
+carries _ zero = omega
+carries hidden (suc exponent) =
+    omega (ap (λ n. hidden * n) (power_of_sum (suc exponent) exponent 1 omega))
+
+unfoldable pub units_of : Format → (word : ℕ) → ℕ
+units_of f word = field_units (hid f) (word / hid f) (word % hid f)
+
+next_fields : (f : Format) (word : ℕ)
+    → (word % hid f + 1 < hid f
+        → (suc word / hid f ≡ word / hid f) × (suc word % hid f ≡ word % hid f + 1))
+      × (hid f ≤ word % hid f + 1
+          → (suc word / hid f ≡ suc (word / hid f))
+            × (suc word % hid f ≡ 0)
+            × (word % hid f + 1 ≡ hid f))
+next_fields binary32 _ = (λ _a. grind_qf, λ _a. grind_qf)
+next_fields binary64 _ = (λ _a. grind_qf, λ _a. grind_qf)
+
+next_is_larger : (f : Format) (word : ℕ) → units_of f word < units_of f (suc word)
+unfolding units_of
+next_is_larger f word =
+    let hidden = hid f in
+    let same : field_units hidden (suc word / hidden) (suc word % hidden)
+        ≡ field_units hidden (word / hidden) (word % hidden + 1) =
+      by_order hidden (word % hidden + 1)
+        (λ is_last.
+          let fields = (next_fields f word).1 is_last in
+          let starts : field_units hidden (suc word / hidden) (suc word % hidden)
+              ≡ field_units hidden (suc (word / hidden)) 0 =
+            λ i. field_units hidden (fields.0 i) (fields.1 i) in
+          starts
+          ∙ sym (ap (field_units hidden (word / hidden)) fields.2 ∙ carries hidden (word / hidden)))
+        λ has_room.
+          let fields = (next_fields f word).0 has_room in
+          λ i. field_units hidden (fields.0 i) (fields.1 i) in
+    omega only (same, next_fraction hidden (word / hidden) (word % hidden))
+
+-- Without their signs, floats are ordered as their bits are.
+pub units_grow : (f : Format) (a b : ℕ) → a < b → units_of f a < units_of f b
+units_grow _ _ zero is_less = absurd (omega only is_less)
+units_grow f a (suc b) is_less =
+    by_order b a
+      (λ at_most.
+        let same : a ≡ b = omega only (is_less, at_most) in
+        omega only (ap (units_of f) same, next_is_larger f b))
+      λ is_earlier. omega only (units_grow f a b is_earlier, next_is_larger f b)
+
+pub units_keep_order : (f : Format) (a b : ℕ) → a ≤ b → units_of f a ≤ units_of f b
+units_keep_order f a b at_most =
+    by_order b a
+      (λ at_least.
+        let same : a ≡ b = omega only (at_most, at_least) in omega only (ap (units_of f) same))
+      λ is_less. omega only (units_grow f a b is_less)
+
+abbrev pub infinity : Format → ℕ
+infinity f = infinity_pattern f
+
+pub record Limits (f : Format) : Type 0 where
+  pub at_infinity : units_of f (infinity f) ≡ overflow f
+  pub has_digits : (2 ^ prec f ≡ 2 * hid f) × (2 * hid f < overflow f)
+  pub is_unsigned :
+      (infinity f < sign_pattern f) × (half_pattern f < infinity f) × (sign_pattern f ≤ 2 ^ 63)
+
+pub limits : (f : Format) → Limits f
+unfolding units_of
+limits binary32 = record { at_infinity = refl; has_digits = omega; is_unsigned = omega }
+limits binary64 = record { at_infinity = refl; has_digits = omega; is_unsigned = omega }
+
+pub units_are_short : (f : Format) (word : ℕ) → IsShort (2 ^ prec f) (units_of f word)
+unfolding units_of
+units_are_short f word =
+    by_fields (word / hid f) (word % hid f) (mod-lt word (two-pow-pos (prec f - 1)))
+  where
+    by_fields : (exponent fraction : ℕ)
+        → fraction < hid f
+        → IsShort (2 ^ prec f) (field_units (hid f) exponent fraction)
+    by_fields zero fraction is_small =
+        short fraction fraction 0 (omega only (is_small, (limits f).has_digits.0))
+          (omega only is_small)
+    by_fields (suc exponent) fraction is_small =
+        short _ (hid f + fraction) exponent (omega only (is_small, (limits f).has_digits.0)) refl
+
+finite_fields : (f : Format) (word : ℕ)
+    → word < infinity f
+    → (leb (X-top f) word ≡ false)
+      × (word % X-top f ≡ word)
+      × (eqb (word / hid f) (X-ones f) ≡ false)
+finite_fields binary32 _ is_finite = grind_qf only is_finite
+finite_fields binary64 _ is_finite = grind_qf only is_finite
+
+value_of_fields : (f : Format) (exponent fraction : ℕ)
+    → eqb exponent (X-ones f) ≡ false
+    → HasValue
+        (X-of_fields f false exponent fraction)
+        false
+        (field_units (hid f) exponent fraction)
+        (2 ^ low f)
+unfolding X-of_fields
+value_of_fields f zero fraction _ =
+    let same : fraction * 2 ^ 0 ≡ fraction = omega in
+    subst (λ n. HasValue (odd (prec f) false fraction 0 (low f)) false n (2 ^ low f)) same
+      (odd_sign (prec f) false fraction 0 (low f))
+value_of_fields f (suc exponent) fraction is_finite =
+    rw is_finite (odd_sign (prec f) false (hid f + fraction) exponent (low f))
+
+pattern_value : (f : Format) (word : ℕ)
+    → word < infinity f
+    → HasValue (of_bits f word) false (units_of f word) (2 ^ low f)
+unfolding of_bits units_of
+pattern_value f word is_finite =
+    let (is_positive, same, has_exponent) = finite_fields f word is_finite in
+    let reads : of_bits f word ≡ X-of_fields f false (word / hid f) (word % hid f) =
+      λ i. X-of_fields f (is_positive i) (same i / hid f) (word % hid f) in
+    subst⁻¹ (λ x. HasValue x false (units_of f word) (2 ^ low f)) reads
+      (value_of_fields f (word / hid f) (word % hid f) has_exponent)
+
+-- The float is `n / c`, and has no sign.
+abbrev pub Measures : (c : ℕ) → Float → (n : ℕ) → Type 0
+Measures c (fin sign m e) n = (sign ≡ false) × (m * up e * c ≡ n * down e)
+Measures _ _ _ = ⊥
+
+Measures_of_HasValue : (c n : ℕ) (x : Float) → HasValue x false n c → Measures c x n
+Measures_of_HasValue _ _ (fin _ _ e) has = (has.0, has.1)
+Measures_of_HasValue _ _ _ never = never
+
+pub pattern_measures : (f : Format) (word : ℕ)
+    → word < infinity f
+    → Measures (2 ^ low f) (of_bits f word) (units_of f word)
+pattern_measures f word is_finite =
+    Measures_of_HasValue (2 ^ low f) (units_of f word) (of_bits f word)
+      (pattern_value f word is_finite)
+
+pub rounds_to_pattern : (f : Format) (word : ℕ)
+    → word < infinity f
+    → round f false (units_of f word) (2 ^ low f) ≡ of_bits f word
+rounds_to_pattern f word is_finite =
+    round_of_value f (2 ^ low f) (two-pow-pos (low f)) (of_bits f word) (units_of f word)
+      (of_bits-fits f word) (pattern_value f word is_finite)
+
+-- ## Results
+
+mod _ (c n : ℕ) where
+  measures_once : (other : ℕ) (x : Float) → Measures c x other → Measures c x n → other ≡ n
+  measures_once other (fin _ _ e) first second =
+      eq_of_mul-eq-mul_right (down e) (down_is_positive e) other n (sym first.1 ∙ second.1)
+  measures_once _ _ never _ = absurd never
+
+  measures_canonical : (x : Float) → Measures c (canonicalize x) n ≡ Measures c x n
+  measures_canonical (inf _) = refl
+  measures_canonical _ = refl
+
+  pub measures_same :
+      (x y : Float) → canonicalize x ≡ canonicalize y → Measures c x n → Measures c y n
+  measures_same x y same =
+      subst (λ (A : Type 0). A)
+        (sym (measures_canonical x) ∙ ap (λ it. Measures c it n) same ∙ measures_canonical y)
+
+  has_no_sign : (x : Float) → Measures c x n → is_sign_negative x ≡ false
+  has_no_sign (fin _ _ _) has = has.0
+  has_no_sign _ never = absurd never
+
+  is_not_special : (b sign is_quiet : Bool) (payload : ℕ)
+      → ¬ (Measures c (cond b (inf sign) (nan sign is_quiet payload)) n)
+  is_not_special true _ _ _ never = never
+  is_not_special false _ _ _ never = never
+
+  is_finite_float : (x : Float) → Measures c x n → Passes (finite x)
+  is_finite_float (fin _ _ _) _ = tt
+  is_finite_float _ never = absurd never
+
+special_fields : (f : Format) (word : ℕ)
+    → infinity f ≤ word
+    → leb (sign_pattern f) word ≡ false
+    → word % top f / hid f ≡ ones f
+special_fields binary32 _ is_large is_positive = grind_qf only (is_large, is_positive)
+special_fields binary64 _ is_large is_positive = grind_qf only (is_large, is_positive)
+
+all_ones_is_special : (f : Format) (sign : Bool) (fraction : ℕ)
+    → of_fields f sign (ones f) fraction
+      ≡ cond (eqb fraction 0) (inf sign) (nan sign (leb (quiet f) fraction) (fraction % quiet f))
+all_ones_is_special binary32 _ _ = refl
+all_ones_is_special binary64 _ _ = refl
+
+pub special_pattern : (f : Format) (word : ℕ)
+    → infinity f ≤ word
+    → leb (sign_pattern f) word ≡ false
+    → (sign : Bool) × (is_quiet : Bool) × (payload : ℕ) × (of_bits f word
+        ≡ cond (eqb (word % hid f) 0) (inf sign) (nan sign is_quiet payload))
+special_pattern f word is_large is_positive =
+    let format = f in
+    let sign = leb (top format) word in
+    (sign, leb (quiet format) (word % hid format), word % hid format % quiet format,
+      ap (λ exponent. of_fields format sign exponent (word % hid format))
+          (special_fields f word is_large is_positive)
+        ∙ all_ones_is_special f sign (word % hid format))
+
+-- The word is a positive float of this many units.
+pub record HasUnits (f : Format) (word n : ℕ) : Type 0 where
+  pub is_finite : word < infinity f
+  pub is : units_of f word ≡ n
+
+mod _ (f : Format) where
+  abbrev scale : ℕ
+  scale = 2 ^ low f
+
+  has_units : (word n : ℕ) → Measures scale (of_bits f word) n → HasUnits f word n
+  has_units word n measures =
+      let x = of_bits f word in
+      by_order (infinity f) word
+        (λ is_large.
+          let (sign, is_quiet, payload, is_special) =
+            special_pattern f word is_large
+              (sym (sign-of_bits f word) ∙ has_no_sign scale n x measures) in
+          absurd (
+            is_not_special scale n (eqb (word % hid f) 0) sign is_quiet payload
+              (subst (λ it. Measures scale it n) is_special measures)))
+        λ is_finite. record {
+          is_finite = is_finite;
+          is =
+              measures_once scale n (units_of f word) x (pattern_measures f word is_finite)
+                measures;
+        }
+
+  pub is_below_overflow : {word n : ℕ} → HasUnits f word n → n < overflow f
+  is_below_overflow {word} has =
+      omega only (has.is, units_grow f word (infinity f) has.is_finite, (limits f).at_infinity)
+
+  pub is_short : {word n : ℕ} → HasUnits f word n → IsShort (2 ^ prec f) n
+  is_short {word} has = subst (IsShort (2 ^ prec f)) has.is (units_are_short f word)
+
+  value_in_units : {word n : ℕ} → HasUnits f word n → HasValue (of_bits f word) false n scale
+  value_in_units {word} has =
+      subst (λ it. HasValue (of_bits f word) false it scale) has.is
+        (pattern_value f word has.is_finite)
+
+  rounds_exactly :
+      (n : ℕ) → IsShort (2 ^ prec f) n → n < overflow f → Measures scale (round f false n scale) n
+  rounds_exactly n it is_small = Measures_of_HasValue scale n (round f false n scale) (
+      round_exact f false n scale it.digits it.zeros (two-pow-pos (low f)) it.is_small
+        (omega only (it.is, is_small)) (ap (λ m. m * scale) it.is))
+
+  exact_result : (word n : ℕ) (x : Float)
+      → IsResult f word x
+      → x ≡ round f false n scale
+      → IsShort (2 ^ prec f) n
+      → n < overflow f
+      → HasUnits f word n
+  exact_result word n _ result same it is_small = has_units word n (
+      measures_same scale n (round f false n scale) (of_bits f word)
+        (sym (result.is ∙ ap canonicalize same)) (rounds_exactly n it is_small))
+
+  pub subtracts : (a b word rest n : ℕ)
+      → HasUnits f a (rest + n)
+      → HasUnits f b n
+      → rest < n
+      → IsResult f word (Arithmetic.sub f (of_bits f a) (of_bits f b))
+      → HasUnits f word rest
+  subtracts a b word rest n has_a has_b is_near result =
+      exact_result word rest _ result
+        (sub_values f scale (two-pow-pos (low f)) (of_bits f a) (of_bits f b) rest n
+          (value_in_units has_a) (value_in_units has_b))
+        (difference_is_short rest n (is_short has_a) (is_short has_b) is_near)
+        (omega only (is_below_overflow has_a))
+
+  times_half : (x : Float) (n : ℕ)
+      → HasValue x false (2 * n) scale
+      → mul f x (fin false 1 (negsuc 0)) ≡ round f false n scale
+  unfolding mul
+  times_half (fin false m e) n has =
+      round_same f false (m * X-up e * 1) (X-down e * 2) n scale (omega only (down_pos e))
+        (two-pow-pos (low f)) (omega only has.1)
+  times_half (fin true _ _) _ has = absurd (cc only has.0)
+  times_half _ _ never = absurd never
+
+  -- A double that rounds to a finite number is in range.
+  double_is_small : (n other : ℕ)
+      → IsShort (2 ^ prec f) n
+      → n < overflow f
+      → Measures scale (round f false (n * 2 ^ 1) scale) other
+      → n * 2 ^ 1 < overflow f
+  double_is_small n other it is_small measures =
+      by_order n (hid f) (λ is_tiny. omega only (is_tiny, (limits f).has_digits.1))
+        λ is_normal.
+          let x = round f false n scale in
+          let is_exact = rounds_exactly n it is_small in
+          let on_grid : grid f n scale ≡ n =
+            measures_once scale n (grid f n scale) x
+              (Measures_of_HasValue scale (grid f n scale) x
+                (round_val f n scale (round_under f n scale (is_finite_float scale n x is_exact))))
+              is_exact in
+          let scales =
+            grid_scale f n scale 1 (two-pow-pos (low f))
+              (normal_of_rounded f n scale (subst⁻¹ (λ m. hid f < m) on_grid is_normal)) in
+          subst (λ m. m < overflow f) (scales ∙ ap (λ m. m * 2 ^ 1) on_grid)
+            (round_under f (n * 2 ^ 1) scale
+              (is_finite_float scale other (round f false (n * 2 ^ 1) scale) measures))
+
+  mod _ (a word n : ℕ) (has_a : HasUnits f a n)
+      (result : IsResult f word (Arithmetic.add f (of_bits f a) (of_bits f a))) where
+    adds : Arithmetic.add f (of_bits f a) (of_bits f a) ≡ round f false (n * 2 ^ 1) scale
+    adds =
+        let x = of_bits f a in
+        let same : n + n ≡ n * 2 ^ 1 = omega only (two-pow-pos 0) in
+        add_values f scale (two-pow-pos (low f)) x x false n n (value_in_units has_a)
+          (value_in_units has_a)
+        ∙ ap (λ m. round f false m scale) same
+
+    pub doubles_in_range : n * 2 ^ 1 < overflow f → HasUnits f word (n * 2 ^ 1)
+    doubles_in_range =
+        exact_result word (n * 2 ^ 1) _ result adds (shifted_is_short 1 (is_short has_a))
+
+    pub doubles_if_finite : word < infinity f → HasUnits f word (n * 2 ^ 1)
+    doubles_if_finite is_finite = doubles_in_range (
+        double_is_small n (units_of f word) (is_short has_a) (is_below_overflow has_a) (
+          measures_same scale (units_of f word) (of_bits f word) (round f false (n * 2 ^ 1) scale)
+            (result.is ∙ ap canonicalize adds) (pattern_measures f word is_finite)))
+
+is_half : (f : Format) → of_bits f (half_pattern f) ≡ fin false 1 (negsuc 0)
+is_half binary32 = refl
+is_half binary64 = refl
+
+pub halves_exactly : (f : Format) (a word n : ℕ)
+    → HasUnits f a (2 * n)
+    → IsShort (2 ^ prec f) n
+    → IsResult f word (Arithmetic.mul f (of_bits f a) (of_bits f (half_pattern f)))
+    → HasUnits f word n
+halves_exactly f a word n has_a it result =
+    exact_result f word n _ result
+      (ap (Arithmetic.mul f (of_bits f a)) (is_half f)
+        ∙ times_half f (of_bits f a) n (value_in_units f has_a))
+      it (omega only (is_below_overflow f has_a))

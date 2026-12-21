@@ -1,0 +1,115 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the examples' spills and stack slots keep `InFrame`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleFunction.Agreement use Encodes, block_is, has_byte, is_own, is_private, is_real
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use PointsInto, any_at, load_reads, store_writes
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, Slots, Start, own_found, same_place, slot_found, with_slot
+from RattleFunction.Proofs.Moves use loaded_byte, replace_slot
+from RattleLanguage.Bytes use Bytes, from_offset, overwrite, range
+from RattleLanguage.Options use only_if
+from RattleLanguage.Value use BlockId, Provenance, uninit
+from RattleMemory.Memory use Block, Memory, load_bytes, pointer_into, store_bytes
+from RattleMemory.Result use done
+from native.List use get_elem?, set
+from std.Bool use cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Type 0} {slots : Slots}
+    {memory : Memory} {bytes : ℕ → ℕ} (frame : InFrame start Describes slots memory bytes) where
+  pub slot_has_byte : (id : BlockId) (part : Block) (address : ℕ)
+      → slots id ≡ some part
+      → has_byte address part ≡ true
+      → block_is (has_byte address) memory id ≡ true
+  slot_has_byte id part address is_slot has =
+      let (block, found, _, erased) =
+        own_found setting memory id part (slot_found frame id part is_slot) in
+      rw found ((same_place setting (is_real block) block part erased).1 address ∙ has)
+
+  -- The code writes to one private byte, which is in its frame or lent to it.
+  pub frame_after_spill : (spilled : ℕ) (new_bytes : ℕ → ℕ)
+      → (spilled < start.top) ⊎ (start.is_lent spilled ≡ true)
+      → is_private setting memory spilled ≡ true
+      → ((address : ℕ) → ¬ (address ≡ spilled) → new_bytes address ≡ bytes address)
+      → InFrame start Describes slots memory new_bytes
+  frame_after_spill spilled new_bytes is_its_own is_free outside = record {
+    agree = λ id block address found has.
+        subst (Encodes Describes memory (block.contents address))
+          (sym (
+            outside address λ same.
+              grind_qf only
+                (any_at (has_byte spilled) memory id block found
+                    (ap (λ it. has_byte it block) (sym same) ∙ has),
+                  is_free)))
+          (frame.agree id block address found has);
+    grows = frame.grows;
+    blocks = frame.blocks;
+    are_new = frame.are_new;
+    keeps_callers = λ address above was_private.
+        outside address (λ same. elim is_its_own [
+          | inl below ↦ grind_qf only (same, above, below)
+          | inr is_lent ↦ grind_qf only (ap start.is_lent same ∙ is_lent, was_private)
+        ])
+        ∙ frame.keeps_callers address above was_private;
+  }
+
+  -- A slot in the shadow keeps its contents, whatever others do.
+  mod _ (id : BlockId) (part : Block) (is_slot : slots id ≡ some part) (address size : ℕ)
+      (is_hidden : is_real part ≡ false) (is_positive : 0 < size) (align : ℕ) where
+    hidden_block : (other : BlockId) (block : Block)
+        → PointsInto memory (pointer_into id address) size (other, block)
+        → (id ≡ other) × (part ≡ block) × (part.live && is_own setting part ≡ true)
+    hidden_block other block points =
+        let same_id = some-injective id other points.0 in
+        let (own, found, is_live, erased) =
+          own_found setting memory id part (slot_found frame id part is_slot) in
+        let not_real : is_real own ≡ false =
+          ap (λ it. is_real (record part { addresses = it }))
+            (same_place setting (is_real own) own part erased).0
+          ∙ is_hidden in
+        let same : part ≡ own =
+          sym erased
+          ∙ ap (λ it. cond it (record own { contents = λ _. uninit; exposed = false }) own)
+              not_real in
+        (same_id,
+          same ∙ some-injective own block (sym found ∙ ap (get_elem? memory) same_id ∙ points.1),
+          ap (λ (it : Block). it.live && is_own setting it) same ∙ is_live)
+
+    pub hidden_load : (loaded : Bytes)
+        → load_bytes memory (pointer_into id address) size align ≡ done loaded
+        → (i : ℕ) → i < size
+        → part.contents (address + i) ≡ loaded i
+    hidden_load loaded went i inside =
+        let (other, block, points, same) =
+          load_reads memory (pointer_into id address) size align loaded is_positive went in
+        (λ j. ((hidden_block other block points).1 j).contents (address + i))
+        ∙ sym (loaded_byte size (from_offset address block.contents) i inside)
+        ∙ λ j. same j i
+
+    pub frame_after_hidden_store : (new : Bytes) (after : Memory)
+        → store_bytes memory (pointer_into id address) size align new ≡ done after
+        → InFrame start Describes
+            (with_slot slots id (
+              some (record part { contents = overwrite (range address size) new part.contents })))
+            after bytes
+          × Grows setting memory after
+    frame_after_hidden_store new after went =
+        let (other, old, points, same) =
+          store_writes memory (pointer_into id address) size align new after is_positive went in
+        let (same_id, same_block, is_live) = hidden_block other old points in
+        let changed : Block → Block =
+          λ it. record it { contents = overwrite (range address size) new it.contents } in
+        replace_slot frame id part is_slot address size part (changed part) after (some (changed part))
+          (ap (get_elem? memory) same_id ∙ points.1 ∙ ap some (sym same_block))
+          ((λ i. set memory (same_id i) (changed (same_block i))) ∙ same) refl refl
+          (grind_qf only is_hidden)
+          (λ i. only_if (is_live i) (
+            cond (is_hidden i) (record part { contents = λ _. uninit; exposed = false })
+              (changed part)))
+          λ it is_it i. (some-injective it (changed part) (sym is_it) i).addresses

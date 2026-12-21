@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code for a statement does.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_tracking.specs.Activation use Goes
+from Rattle.o3_tracking.specs.Known use Known, Scope, lending
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, IsLater, Reader, Shows, types
+from Rattle.o3_tracking.specs.Shared.Loans use Loans
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use
+    Flow, exiting, normally, reserving, returning, run_body, run_statement
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Call, Op, for_tables
+from RattleDenotation.Tables use late_method
+from RattleFunction.Operations use resumed
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use Body, Statement
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Tree use Tree, ◌>>=◌
+from native.List use get_or, length
+from std.Bool use false, true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub target_at : (targets : List ℕ) (depth : ℕ) → ℕ
+target_at targets depth = get_or targets (length targets - 1 - depth) 0
+
+mod _ (it : Reader) where
+  abbrev pub IsAt : it.Code → Facts it → it.call.mid.S → Bytes → Type 0
+  IsAt code Holds s bytes = (regs : it.Regs) × it.Is code regs s × Holds regs bytes
+
+  -- With this left of the function's tree, and the code here, the two get to a point.
+  pub record At (points : Points it.call.mid) (tree : Computation) (now : MirState) (code : it.Code)
+      (Holds : Facts it) : Type 1 where
+    pub goes :
+        now.thread ≡ resumed tree it.call.site.callers
+        → Goes it.call points false false now (IsAt code Holds)
+
+  abbrev pub Computes : MirState → (from to : it.Code) (Before After : Facts it) → Type 0
+  Computes now from to Before After =
+      ((from ≡ to) × ((regs : it.Regs) (bytes : Bytes) → Before regs bytes → After regs bytes))
+      ⊎ it.Steps now from to Before After
+
+  mod _ (targets : List ℕ) (next : it.Code) (known : Known) where
+    -- Where the code is as control leaves a statement.
+    abbrev pub Leaves : Flow → it.Code → Type 0
+    Leaves (normally locals) code = (known.locals ≡ locals) × (code ≡ next)
+    Leaves (exiting depth locals) code =
+        (known.locals ≡ locals) × (depth < length targets) × it.Exits (target_at targets depth) code
+    Leaves (returning _) _ = Unit
+
+  -- MIR goes on to fault if the result has another type.
+  abbrev pub Left : Flow → Known → MirState → it.Code → Facts it
+  Left (returning value) _ now code = λ regs bytes.
+      has_type it.context value it.call.function.result ≡ true → it.Gives now code value regs bytes
+  Left _ known now _ = Shows it known now
+
+  -- It starts at the statement's reserve, so that its code may still build a table.
+  abbrev pub run_reserved : Statement → Locals → Tree (Op ⊕ Call) Flow
+  run_reserved statement locals =
+      reserving (is_some (late_method statement)) for_tables
+        (run_statement it.context (types it) statement locals)
+
+  -- `left flow` has the loans as control leaves in that way.
+  mod _ (scope : Scope) (targets : List ℕ) (left : Flow → Loans) where
+    abbrev pub ContinuesWith :
+        Points it.call.mid
+        → (rest : Flow → Computation) (first : Known) (start : MirState) (next : it.Code) → Type 1
+    ContinuesWith points rest first start next =
+        (flow : Flow) (code : it.Code) (known : Known) (now : MirState)
+        → IsLater it first start known now
+        → it.IsSettled (lending scope (left flow)) known now
+        → Leaves targets next known flow code
+        → At points (rest flow) now code (Left flow known now code)
+
+    pub record Passes (run : Locals → Tree (Op ⊕ Call) Flow) (from to : it.Code) : Type 1 where
+      pub runs :
+          (points : Points it.call.mid) (rest : Flow → Computation) (known : Known) (now : MirState)
+          → it.IsSettled scope known now
+          → ContinuesWith points rest known now to
+          → At points (run known.locals >>= rest) now from (Shows it known now)
+
+  -- The same, for code that leaves the loans as they are.
+  mod _ (scope : Scope) (targets : List ℕ) where
+    abbrev pub Continues :
+        Points it.call.mid
+        → (rest : Flow → Computation) (first : Known) (start : MirState) (next : it.Code) → Type 1
+    Continues = ContinuesWith scope targets λ _. scope.loans
+
+    abbrev pub Does : (run : Locals → Tree (Op ⊕ Call) Flow) (from to : it.Code) → Type 1
+    Does = Passes scope targets λ _. scope.loans
+
+    abbrev pub DoesStatement : Statement → (from to : it.Code) → Type 1
+    DoesStatement statement = Does (run_reserved statement)
+
+    abbrev pub DoesBody : Body → (from to : it.Code) → Type 1
+    DoesBody body = Does (run_body it.context (types it) body)
+
+-- At the end, at an exit to each target, and at a return.
+abbrev pub leaving : (after : Loans) (exits : List Loans) → Flow → Loans
+leaving after _ (normally _) = after
+leaving _ exits (exiting depth _) = get_or exits (length exits - 1 - depth) []
+leaving _ _ (returning _) = []
+
+-- The code changes nothing that is known.
+abbrev pub Idles : (it : Reader) → Scope → (from to : it.Code) → Type 0
+Idles it scope from to =
+    (known : Known) (now : MirState)
+    → it.IsSettled scope known now
+    → Computes it now from to (Shows it known now) (Shows it known now)

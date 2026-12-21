@@ -1,0 +1,134 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where Linux puts the stack on which a process starts.
+--
+-- The lemmas on lengths are adapted from the model's `Proofs/Load.antt`.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Settings use largest_stack
+use X86.Base.Bits
+from X86.Base.Bits use Byte, toNat
+from X86.Init use ◌∈◌
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Abi.Elf use File, Segment, Segment-contains
+from X86User.Abi.Limits use taskSize
+from X86User.Linux.Execve.Loaded use
+    Launch, Launch-aboveRsp, Launch-argRoom, Launch-argsFit, Launch-stackPages, Launch-strings,
+    Launch-valid, ProcessImage, ProcessImage-MappedAs, ProcessImage-Valid, ProcessImage-rsp,
+    loadable
+use X86User.Linux.Execve.Stack
+from X86User.Linux.Interface use Auxv
+use X86User.Linux.Settings
+from X86User.Linux.State use Boot
+from X86User.Machine.Interface use U64
+from X86User.Proofs.Basics use length_append, ofNat_toNat
+from X86User.Proofs.Load use Launch-aboveRsp_lt
+from native.Nat use add-zero
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+length_of_pointers : (start : ℕ) (strings : List (List Byte))
+    → List.length (Stack.pointers start strings) ≡ List.length strings + 1
+unfolding Stack.pointers
+length_of_pointers _ [] = refl
+length_of_pointers start (first ∷ rest) =
+    omega (length_of_pointers (start + List.length first + 1) rest)
+
+length_of_words :
+    (words : List U64) → List.length (List.flatMap Bits.toBytes words) ≡ 8 * List.length words
+unfolding Bits.toBytes
+length_of_words [] = refl
+length_of_words (_ ∷ rest) = omega (length_of_words rest)
+
+block_has_pointers : (start : ℕ) (args env : List (List Byte)) (auxv : Auxv)
+    → 8 * List.length (args ++ env) ≤ List.length (Stack.argBlock start args env auxv)
+unfolding Stack.argBlock
+block_has_pointers _ _ _ _ = rw length_of_words (simp (length_append, length_of_pointers) omega)
+
+mod _ {image : ProcessImage} {boot : Boot} {file : File} {launch : Launch}
+    (valid : ProcessImage-Valid image boot file launch) where
+  -- The argument count is stored at the stack pointer.
+  pub pointer_is_below_top : ProcessImage-rsp image < image.stackTop
+  unfolding ProcessImage-rsp Stack.argBlock Bits.toBytes
+  pointer_is_below_top = grind_qf only (
+      rw (add-zero (ProcessImage-rsp image), ofNat_toNat) at
+        (valid.argBlock.1.holdsArgBlock.1 0 omega))
+
+  is_valid : Launch-valid launch ≡ true
+  unfolding loadable
+  is_valid = grind_qf only valid.loads
+
+  little_is_above : Launch-aboveRsp launch < 2 ^ 23
+  unfolding Launch-argRoom BitVec.toNat BitVec.ofNat
+  little_is_above = grind_qf only (Launch-aboveRsp_lt launch is_valid)
+
+  pub pointer_is_high : 4096 ≤ ProcessImage-rsp image
+  unfolding taskSize
+  pointer_is_high = omega only (valid.stackHigh, valid.stackAbove, little_is_above)
+
+  -- No page but the stack's is mapped from here up.
+  abbrev floor : ℕ
+  floor = image.stackTop - (Launch-stackPages launch boot.settings + boot.guard) * 4096
+
+  pub floor_is_below : floor < ProcessImage-rsp image
+  unfolding Launch-valid Launch-stackPages Settings.valid BitVec.toNat BitVec.ofNat
+  floor_is_below =
+      grind_qf only (is_valid, little_is_above, valid.settings, valid.stackAbove, pointer_is_high)
+
+  pub floor_is_high : 4096 ≤ floor
+  unfolding Launch-stackPages Settings.valid Settings.stackRoom taskSize BitVec.toNat BitVec.ofNat
+  floor_is_high = grind_qf only (valid.settings, valid.stackHigh)
+
+  pub size_fits :
+      min (toNat launch.stackLimit) largest_stack / 4096
+      ≤ Launch-stackPages launch boot.settings + boot.guard
+  unfolding Launch-stackPages Settings.stackRoom Settings.usual taskSize
+  size_fits = grind_qf
+
+  pub segment_is_below_floor : (segment : Segment) (offset : ℕ)
+      → segment ∈ image.program.elf.segments
+      → Segment-contains segment offset ≡ true
+      → image.program.base + offset < floor
+  segment_is_below_floor segment offset listed inside =
+      let placed = valid.segments segment offset listed inside in
+      omega only
+        (valid.stackRoom ((image.program.base + offset) / 4096) (rw placed.1) (omega only placed.3))
+
+  pub pointer_is_aligned : ProcessImage-rsp image % 16 ≡ 0
+  unfolding ProcessImage-rsp
+  pointer_is_aligned = valid.argBlock.1.aligned
+
+  -- The path is the last of the strings.
+  pub top_is_near_strings :
+      image.stackTop ≤ valid.argBlock.0.stringsAddr + Launch-strings launch + 9216
+  unfolding Launch-valid Launch-argsFit Launch-aboveRsp Stack.loaderAuxKeys ProcessImage-rsp
+  top_is_near_strings =
+      let is_short : List.length launch.auxv < 28 = grind_qf only is_valid in
+      omega only (is_short, valid.stackAbove, valid.argBlock.1.argBlockFirst,
+        valid.argBlock.1.stringsLast,
+        block_has_pointers valid.argBlock.0.stringsAddr launch.args launch.env image.auxv)
+
+  pub starts_below_pointer : image.stackLow * 4096 ≤ ProcessImage-rsp image
+  starts_below_pointer = omega only valid.stackSize.1
+
+  pub is_mapped : (address : ℕ)
+      → ProcessImage-rsp image ≤ address × address < image.stackTop
+      → ProcessImage-MappedAs image address true image.program.elf.executableStack
+  is_mapped address inside =
+      valid.stack address (omega only (inside, starts_below_pointer)) inside.1
+
+  pub top_is_low : image.stackTop + 4096 ≤ 2 ^ 47
+  top_is_low =
+      let last = is_mapped (image.stackTop - 1) (omega only pointer_is_below_top) in
+      omega only (valid.low ((image.stackTop - 1) / 4096) (rw last.1), valid.stackSize.0,
+        pointer_is_below_top)
+
+  pub segment_is_below : (segment : Segment) (offset : ℕ)
+      → segment ∈ image.program.elf.segments
+      → Segment-contains segment offset ≡ true
+      → image.program.base + offset < ProcessImage-rsp image
+  segment_is_below segment offset listed inside =
+      omega only ((valid.segments segment offset listed inside).3, starts_below_pointer)

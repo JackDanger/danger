@@ -1,0 +1,109 @@
+-- ===-- X86ISelLowering.cpp - X86 DAG Lowering Implementation -------------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- What the code writes that works on all the floats of a vector at once.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Data use Goes, Holds, KeepsLists, Lowers, NoVariable, Runs
+from Rattle.flat.specs.Internal.Operating.Long use on, spread
+from Rattle.flat.specs.Internal.Operating.Sides use IsReadable
+from Rattle.flat.specs.Internal.Operating.Slow use Sees, View
+from Rattle.flat.specs.Internal.Operating.Vectors use IsLong, IsVector
+from Rattle.flat.types use
+    data-Form as Form, data-Lowerer as Lowerer, lanes-floats-Way as Way, lanes-sides-Side as Side,
+    lanes-tasks-Each as Each, lanes-tasks-Recipe as Recipe
+from Rattle.flat_ir.specs.Operators use is_width, lane_of
+from Rattle.flat_rules.specs.Reading.Moving use nothing
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Rounding as Rounding, operator-UnaryOp as UnaryOp
+from Rattle.o3_lanes.specs.Lanes use in_number
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.Logic use ◌⊎◌
+from std.Option use Option as prelude-Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev of : (code : ℕ) (left_is_first right_is_first : Bool) → prelude-Option Way
+of code left right = Some (record { code = code; left_is_first = left; right_is_first = right })
+
+abbrev pub way_for : Each → prelude-Option Way
+way_for (Each.Computes Recipe.Copies) = of 255 true true
+way_for (Each.Computes (Recipe.Binary (BinaryOp.Add _))) = of 37 true false
+way_for (Each.Computes (Recipe.Binary (BinaryOp.Sub _))) = of 38 true false
+way_for (Each.Computes (Recipe.Binary (BinaryOp.Mul _))) = of 39 true false
+way_for (Each.Computes (Recipe.Binary (BinaryOp.Div _))) = of 40 true false
+way_for (Each.Computes (Recipe.Unary (UnaryOp.Sqrt _))) = of 47 true true
+way_for (Each.Computes (Recipe.Unary UnaryOp.Neg)) = of 254 true true
+way_for (Each.Computes (Recipe.Unary (UnaryOp.Abs _))) = of 253 true true
+way_for (Each.Computes (Recipe.Unary (UnaryOp.ToWhole _ Rounding.TowardZero))) = of 55 true true
+way_for (Each.Computes (Recipe.Unary (UnaryOp.ToWhole _ Rounding.TowardNegative))) = of 56 true true
+way_for (Each.Computes (Recipe.Unary (UnaryOp.ToWhole _ Rounding.TowardPositive))) = of 57 true true
+way_for (Each.Computes (Recipe.Unary (UnaryOp.ToWhole _ Rounding.TiesAway))) = of 252 true true
+way_for (Each.Tests (Recipe.Binary BinaryOp.Eq)) = of 43 true false
+way_for (Each.Tests (Recipe.Binary BinaryOp.Ne)) = of 46 true false
+way_for (Each.Tests (Recipe.Binary BinaryOp.Lt)) = of 44 true false
+way_for (Each.Tests (Recipe.Binary BinaryOp.Le)) = of 45 true false
+way_for (Each.Tests (Recipe.Binary BinaryOp.Gt)) = of 44 false true
+way_for (Each.Tests (Recipe.Binary BinaryOp.Ge)) = of 45 false true
+way_for _ = None
+
+abbrev pub signs : (width : ℕ) → ℕ
+signs width = cond (eqb width 4) 0x8000_0000_8000_0000 0x8000_0000_0000_0000
+
+abbrev pub halves : (width : ℕ) → ℕ
+halves width = cond (eqb width 4) 0x3EFF_FFFF_3EFF_FFFF 0x3FDF_FFFF_FFFF_FFFF
+
+abbrev pub nearly_half : (width x : ℕ) → ℕ
+nearly_half width x = on 15 width (on 13 width x (spread 8 (signs width))) (spread 8 (halves width))
+
+abbrev pub rounded_away : (width x : ℕ) → ℕ
+rounded_away width x = let moved = on 37 width x (nearly_half width x) in on 55 width moved moved
+
+abbrev pub made_by : (code width x y : ℕ) → ℕ
+made_by code width x y = cond (eqb code 255) x (
+    cond (eqb code 254) (on 0 width x (spread 8 (signs width))) (
+      cond (eqb code 253) (on 13 width x (spread 8 (2 ^ 64 - 1 - signs width)))
+        (cond (eqb code 252) (rounded_away width x) (on code width x y))))
+
+abbrev pub IsWide : Side → Type 0
+IsWide side = ((side.lane.size ≡ 4) × (side.count ≡ 4)) ⊎ ((side.lane.size ≡ 8) × (side.count ≡ 2))
+
+abbrev pub IsSixteen : Side → Type 0
+IsSixteen side =
+    IsWide side
+    ⊎ (((side.lane.size ≡ 1) × (side.count ≡ 16)) ⊎ ((side.lane.size ≡ 2) × (side.count ≡ 8)))
+
+abbrev pub Fills : (side made : Side) → Type 0
+Fills side made =
+    (side.lane.form ≡ Form.Float)
+    × IsWide made
+    × ((side.count ≡ made.count) ⊎ (side.count ≡ 0))
+    × (side.lane.size ≡ made.lane.size)
+
+abbrev pub IsWay : Each → (made a b : Side) → Way → Type 0
+IsWay each made a b way = Fills a made × Fills b made × (way_for each ≡ Some way)
+
+-- The number has the lanes that the view sees.
+abbrev pub HasSeen : Side → View → (n : ℕ) → Type 0
+HasSeen side view n =
+    (index : ℕ)
+    → index < 16 / side.lane.size
+    → in_number (lane_of side.lane.size) n index ≡ view.bits index
+
+abbrev pub TakesWhole : (old new : Lowerer) → Side → (result : ℕ) → Type 1
+TakesWhole old new side result = Lowers old new (
+    IsReadable old side × (IsSixteen side ⊎ ((side.count ≡ 0) × (is_width side.lane.size ≡ true)))
+    → KeepsLists old new
+      × IsVector new result
+      × Runs old new NoVariable λ it known now.
+        (view : View)
+        → ((index : ℕ) → index < 16 / side.lane.size → Sees side view index)
+        → (n : ℕ) × (n < 2 ^ 128 × HasSeen side view n)
+          × Goes old new it known now nothing (Holds it now old side.value view.address view.image)
+              (IsLong it now result n))

@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A copy of at most 16 bytes.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, Runner, World, label_is_low, may_read, run, run_branch, same_address
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, byte_count, effective, load, set_bytes, set_flags, set_register, stored
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Bits16, Bits32, Bits64, Bits8, Load, Rdi, Rdx, Register, Ret, Rsi, Store, Width
+from Rattle.x64_refinement.specs.Internal.Frame use below
+from Rattle.x64_refinement.specs.Internal.Memory.Routines use BothEnds, FewBytes
+from Rattle.x64_refinement.specs.Lemmas.Invariant use kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-below
+from Rattle.x64_refinement.specs.Lemmas.Reprs use byte_count-range
+from Rattle.x64_refinement.specs.Lemmas.Routines.Bytes use Written, nothing_written, written_more
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from RattleFunction.Operations use is_writable
+from RattleLanguage.Bytes use range
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use true
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub record CanLoad {image : Linked} {runner : Runner image} (w : World runner) (source size : ℕ)
+    : Type 0 where
+  pub can_read : (a : ℕ) → source ≤ a → a < source + size → may_read w a ≡ true
+  pub is_low : 0 < size → IsUserAddress (source + size)
+
+pub run_load :
+    {at : Placement} {runner : Runner at.image} {goal : Goal runner} {w : World runner}
+    {source size from to : ℕ} {r : Register} {width : Width} {out_of : Address} (start : ℕ)
+    (s : Core)
+    → Is (Load r width out_of) at from to
+    → CanLoad w source size
+    → start + byte_count width ≤ size
+    → effective out_of s ≡ source + start
+    → From goal w to (set_register r (load (byte_count width) (source + start) s.bytes) s)
+    → From goal w from s
+run_load {goal} {w} {to} {r} {width} start s code can_load fits is_source rest =
+    let more = byte_count width in
+    let is_low = can_load.is_low (omega only (fits, byte_count-range width)) in
+    run code tt
+      (subst⁻¹ (λ a. AllPass (may_read w) (range a more)) is_source
+        (record {
+          each =
+              λ a after before. can_load.can_read a (omega only after) (omega only (before, fits));
+          is_low = omega only (is_low, fits);
+        }))
+      refl (subst⁻¹ (λ a. From goal w to (set_register r (load more a s.bytes) s)) is_source rest)
+
+mod _ (at : Placement) {runner : Runner at.image} (goal : Goal runner) (w : World runner)
+    (first : Core) (target source size : ℕ) (can_load : CanLoad w source size)
+    (can_store : ((a : ℕ)
+        → target ≤ a
+        → a < target + size
+        → is_writable runner.setting w.memory w.touched a ≡ true)
+      × (0 < size → IsUserAddress (target + size)))
+    (returns : (t : Core) (from to : ℕ)
+      → Is Ret at from to
+      → kept t ≡ record (kept first) { bytes = t.bytes }
+      → Written target 0 size (λ i. first.bytes (source + i) % 256) first.bytes t.bytes
+      → From goal w from t) where
+  abbrev HasPlaces : Type 0
+  HasPlaces =
+      (first.register Rdi ≡ target) × (first.register Rsi ≡ source) × (first.register Rdx ≡ size)
+
+  run_store : (width : Width) {r : Register} {into : Address} {from to : ℕ} (start : ℕ) (s : Core)
+      → Is (Store width into r) at from to
+      → start + byte_count width ≤ size
+      → effective into s ≡ target + start
+      → From goal w to (set_bytes (byte_count width) (target + start) (s.register r) s)
+      → From goal w from s
+  run_store width {r} {to} _ s code fits is_target rest =
+      let more = byte_count width in
+      let is_low = can_store.1 (omega only (fits, byte_count-range width)) in
+      run code tt
+        (subst⁻¹ (λ a. AllPass (is_writable runner.setting w.memory w.touched) (range a more))
+          is_target
+          (record {
+            each = λ a after before. can_store.0 a (omega only after) (omega only (before, fits));
+            is_low = omega only (is_low, fits);
+          }))
+        refl (subst⁻¹ (λ a. From goal w to (set_bytes more a (s.register r) s)) is_target rest)
+
+  is_last : (r : Register) (more base : ℕ) (s : Core)
+      → (more ≤ size) × IsUserAddress (base + size)
+      → s.register r ≡ base + size
+      → effective (below r more) s ≡ base + (size - more)
+  is_last r more _ s fits is_end =
+      effective-below r more s (omega only (fits, is_end)) ∙ omega only (fits, is_end)
+
+  mod _ (width : Width) (fits : (byte_count width ≤ size) × (0 < size)) {r : Register} {from to : ℕ}
+      (s : Core) where
+    load_last :
+        Is (Load r width (below Rsi (byte_count width))) at from to
+        → s.register Rsi ≡ source + size
+        → From goal w to (
+            set_register r (load (byte_count width) (source + (size - byte_count width)) s.bytes) s)
+        → From goal w from s
+    load_last code is_end =
+        run_load (size - byte_count width) s code can_load (omega only fits)
+          (is_last Rsi _ source s (fits.0, can_load.is_low fits.1) is_end)
+
+    store_last :
+        Is (Store width (below Rdi (byte_count width)) r) at from to
+        → s.register Rdi ≡ target + size
+        → From goal w to
+            (set_bytes (byte_count width) (target + (size - byte_count width)) (s.register r) s)
+        → From goal w from s
+    store_last code is_end =
+        run_store width (size - byte_count width) s code (omega only fits)
+          (is_last Rdi _ target s (fits.0, can_store.1 fits.1) is_end)
+
+  is_wanted : (more start i : ℕ)
+      → i < more
+      → word_bytes (load more (source + start) first.bytes) i
+        ≡ first.bytes (source + (start + i)) % 256
+  is_wanted more start i is_within =
+      word_bytes-load more (source + start) i first.bytes is_within
+      ∙ ap (λ a. first.bytes a % 256) {x = source + start + i} {y = source + (start + i)}
+          (omega only)
+
+  -- Either it copies everything, or it changes only the flags.
+  run_both_ends : (width : Width) (from to : ℕ)
+      → BothEnds width at from to
+      → HasPlaces
+      → size ≤ 2 * byte_count width
+      → ((flags : Flags) → size < byte_count width → From goal w to (set_flags flags first))
+      → (flags : Flags) → From goal w from (set_flags flags first)
+  run_both_ends width _ _ code places few otherwise _ =
+      let more = byte_count width in
+      let last = size - more in
+      let loads = code.code.rest in
+      let stores = loads.rest.rest.rest in
+      let ending = stores.rest.rest.rest in
+      run code.code.first.first tt tt refl (
+        run_branch code.code.first.rest (label_is_low at code.label) refl
+          (λ is_short. same_address (ending.rest.0 ∙ sym ending.rest.1) (
+            otherwise _
+              (omega only ((ltb-eq-true_iff (first.register Rdx) more).0 is_short, places))))
+          λ does_fit.
+            let fits : (more ≤ size) × (0 < size) =
+              omega only ((ltb-eq-false_iff (first.register Rdx) more).0 does_fit, places,
+                byte_count-range width) in
+            let are_low : IsUserAddress (target + size) × IsUserAddress (source + size) =
+              (can_store.1 fits.1, can_load.is_low fits.1) in
+            let front =
+              written_more
+                (nothing_written target 0 0 (λ i. first.bytes (source + i) % 256) first.bytes
+                  (omega only))
+                0 more _ 0 more (omega only) (is_wanted more 0) in
+            run_load 0 _ loads.first can_load (omega only fits) (omega only (places, are_low)) (
+              run loads.rest.first tt tt refl (
+                load_last width fits _ loads.rest.rest.first (omega only (places, are_low)) (
+                  run_store width 0 _ stores.first (omega only fits) (omega only (places, are_low))
+                    (run stores.rest.first tt tt refl (
+                      store_last width fits _ stores.rest.rest.first (omega only (places, are_low))
+                        (returns _ _ _ ending.first refl (
+                          written_more front last more _ 0 size (omega only (fits, few))
+                            (is_wanted more last)))))))))
+
+  pub run_few_bytes : (from to : ℕ)
+      → FewBytes at from to
+      → HasPlaces
+      → ((flags : Flags) → From goal w to (set_flags flags first))
+      → From goal w from first
+  run_few_bytes _ _ code places otherwise =
+      let wide = code.code.rest in
+      let narrow = wide.rest.rest in
+      let ending = narrow.rest.rest in
+      run code.code.first.first tt tt refl (
+        run_branch code.code.first.rest (label_is_low at code.label) refl
+          (λ _. same_address (ending.rest.0 ∙ sym ending.rest.1) (otherwise _))
+          λ is_few.
+            run_both_ends Bits64 _ _ wide.first places (grind_qf only (is_few, places))
+              (λ flags eight.
+                run_both_ends Bits32 _ _ wide.rest.first places (omega only eight)
+                  (λ flags four.
+                    run_both_ends Bits16 _ _ narrow.first places (omega only four)
+                      (λ flags two.
+                        run_both_ends Bits8 _ _ narrow.rest.first places (omega only two)
+                          (λ _ none.
+                            returns _ _ _ ending.first refl
+                              (nothing_written _ _ _ _ _ (omega only none)))
+                          flags)
+                      flags)
+                  flags)
+              _)

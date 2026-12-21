@@ -1,0 +1,552 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Encoding and decoding a value, field by field.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use Holds, type_of, type_size
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at, tag_bytes, tag_for, variant_with
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrangement use
+    field_has_layout, fields_do_not_overlap, leaf_or_composite, tag_is_clear, tag_is_inside,
+    tag_is_unique
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use
+    HasDigits, StandFor, digits_of_load, digits_of_read, digits_stand, word_bytes-shift
+from Rattle.x64_refinement.specs.Lemmas.Places.Leaves use
+    EncodesAs, IsLeaf, from_some, leaf_encodes, leaf_ignores_nans, unit_leaf
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use
+    IsComposite, Keeps, Parts, bind_keeps, keeps_itself, size_of_layout, with_number
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout, value_size
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use
+    Bytes, Range, digits, end_of, from_offset, in_range, is_inside, overlap, overwrite, range,
+    read_digits
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Shapes use Field, decode_fields, encode_fields, field_range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Bytes use overwrite_inside, overwrite_outside
+from RattleLanguage.Proofs.Layout use layout_sound
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Usable.Checks use are_apart
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use
+    Provenance, Value, Values, aggregate, from_values, has_nan, have_nan, next_value, no_provenance,
+    no_values, to_values, uninit
+from RattleMemory.Memory use Memory
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub variant_in : Value → ℕ
+variant_in (aggregate _ variant _) = variant
+variant_in _ = 0
+
+abbrev pub values_in : Value → Values
+values_in (aggregate _ _ values) = values
+values_in _ = no_values
+
+pub from_values-to_values : (list : List Value) → from_values (to_values list) ≡ list
+from_values-to_values [] = refl
+from_values-to_values (first ∷ rest) = ap (λ it. first ∷ it) (from_values-to_values rest)
+
+first_encoded :
+    (nans : ℕ) (field : Field) (fields : List Field) (value : Value) (values : Values)
+    (bytes : Bytes)
+    → encode_fields nans (field ∷ fields) (next_value value values) ≡ some bytes
+    → (first : Bytes) × (rest : Bytes) × (field.layout.encode (nans / 256 ^ field.offset) value
+        ≡ some first)
+      × (encode_fields nans fields values ≡ some rest)
+      × (some (overwrite (field_range field) first rest) ≡ some bytes)
+first_encoded nans field fields value values _ encodes =
+    let (first, is_first, more) =
+      bind_found (field.layout.encode (nans / 256 ^ field.offset) value) _ encodes in
+    let (rest, is_rest, gives) = bind_found (encode_fields nans fields values) _ more in
+    (first, rest, is_first, is_rest, gives)
+
+-- A field's bytes are in the whole's, unless an earlier field covers them.
+encoded_at :
+    (nans : ℕ) (fields : List Field) (values : Values) (bytes : Bytes) (index : ℕ) (value : Value)
+    → encode_fields nans fields values ≡ some bytes
+    → get_elem? (from_values values) index ≡ some value
+    → (field : Field) × (own : Bytes) × (get_elem? fields index ≡ some field)
+      × (field.layout.encode (nans / 256 ^ field.offset) value ≡ some own)
+      × ((i : ℕ)
+          → i < field.layout.size
+          → ((j : ℕ) (other : Field)
+              → j < index
+              → get_elem? fields j ≡ some other
+              → in_range (field_range other) (field.offset + i) ≡ false)
+          → bytes (field.offset + i) ≡ own i)
+encoded_at _ _ no_values _ _ _ _ found = absurd (cc only found)
+encoded_at _ [] (next_value _ _) _ _ _ encodes _ = absurd (cc only encodes)
+encoded_at nans (field ∷ fields) (next_value value values) bytes zero _ encodes found =
+    let (first, rest, is_first, _, gives) =
+      first_encoded nans field fields value values bytes encodes in
+    (field, first, refl,
+      from_some (λ it. field.layout.encode (nans / 256 ^ field.offset) it ≡ some first) found
+        is_first,
+      λ i is_early _.
+        from_some (λ (it : Bytes). it (field.offset + i) ≡ first i) gives
+          (overwrite_inside (field_range field) first rest i is_early))
+encoded_at nans (earlier ∷ fields) (next_value other values) bytes (suc index) value encodes found =
+    let (first, rest, _, is_rest, gives) =
+      first_encoded nans earlier fields other values bytes encodes in
+    let (field, own, has_field, has_own, is_part) =
+      encoded_at nans fields values rest index value is_rest found in
+    (field, own, has_field, has_own,
+      λ i is_early is_clear.
+        from_some (λ (it : Bytes). it (field.offset + i) ≡ own i) gives
+          (overwrite_outside (field_range earlier) first rest (field.offset + i)
+              (is_clear 0 earlier (omega only) refl)
+            ∙ is_part i is_early λ j it is_before. is_clear (suc j) it (omega only is_before)))
+
+leaf_has_no_fields : (layout : Layout) (nans : ℕ) (ty : Concrete) (variant : ℕ) (values : Values)
+    → IsLeaf layout
+    → layout.encode nans (aggregate ty variant values) ≡ none
+leaf_has_no_fields _ _ _ _ _ unit_leaf = refl
+leaf_has_no_fields _ _ _ _ _ _ = refl
+
+-- One field of an encoded value.
+pub record EncodedField (declarations : Declarations) (ty : Concrete) (variant index : ℕ)
+    (whole : Bytes) (value : Value) : Type 0 where
+  pub offset : ℕ
+  pub type : Concrete
+  pub layout : Layout
+  pub nans : ℕ
+  pub bytes : Bytes
+  pub is_at : field_at declarations ty variant index ≡ some (offset, type)
+  pub has_layout : layout_of declarations type ≡ some layout
+  pub encodes : layout.encode nans value ≡ some bytes
+  pub is_part : (i : ℕ) → i < layout.size → whole (offset + i) ≡ bytes i
+
+-- As `EncodesAs`, with the bits of each NaN taken from a guess at the bytes.
+abbrev pub EncodesLike :
+    (Describes : Provenance → Type 0) → Memory → Layout → Value → (guess actual : ℕ → ℕ) → Type 0
+EncodesLike Describes memory layout value guess actual =
+    (nans : ℕ)
+    → HasDigits layout.size nans guess
+    → (bytes : Bytes) × (layout.encode nans value ≡ some bytes)
+      × ((i : ℕ) → i < layout.size → Encodes Describes memory (bytes i) (actual i))
+
+mod _ (Describes : Provenance → Type 0) (memory : Memory) (guess actual : ℕ → ℕ) where
+  abbrev pub AllEncode : List Field → Values → Type 0
+  AllEncode [] no_values = Unit
+  AllEncode (field ∷ fields) (next_value value values) =
+      EncodesLike Describes memory field.layout value (λ i. guess (field.offset + i))
+        (λ i. actual (field.offset + i))
+      × AllEncode fields values
+  AllEncode _ _ = ⊥
+
+  pub each_encodes : (fields : List Field) (values : Values) (nans : ℕ) (bytes : Bytes)
+      → encode_fields nans fields values ≡ some bytes
+      → ((index : ℕ) (field : Field) (value : Value)
+          → get_elem? fields index ≡ some field
+          → get_elem? (from_values values) index ≡ some value
+          → (others : ℕ) (own : Bytes) → field.layout.encode others value ≡ some own
+          → EncodesLike Describes memory field.layout value
+              (λ i. guess (field.offset + i))
+              λ i. actual (field.offset + i))
+      → AllEncode fields values
+  each_encodes [] no_values _ _ _ _ = tt
+  each_encodes (field ∷ fields) (next_value value values) nans bytes encodes each =
+      let (first, rest, is_first, is_rest, _) =
+        first_encoded nans field fields value values bytes encodes in
+      (each 0 field value refl refl _ first is_first,
+        each_encodes fields values nans rest is_rest λ index. each (suc index))
+  each_encodes _ _ _ _ encodes _ = cc only encodes
+
+  overwrite_stands : (part : Range) (new old : Bytes)
+      → ((i : ℕ) → i < part.size → Encodes Describes memory (new i) (actual (part.start + i)))
+      → ((i : ℕ) → Encodes Describes memory (old i) (actual i))
+      → (i : ℕ) → Encodes Describes memory (overwrite part new old i) (actual i)
+  overwrite_stands part new old inside outside i =
+      by_test (in_range part i)
+        (λ is_in.
+          let is_early : i - part.start < part.size = grind_qf only is_in in
+          let same : part.start + (i - part.start) ≡ i = grind_qf only is_in in
+          subst (λ j. Encodes Describes memory (overwrite part new old j) (actual j)) same
+            (subst⁻¹ (λ it. Encodes Describes memory it (actual (part.start + (i - part.start))))
+              (overwrite_inside part new old (i - part.start) is_early) (inside _ is_early)))
+        λ is_out.
+          subst⁻¹ (λ it. Encodes Describes memory it (actual i))
+            (overwrite_outside part new old i is_out) (outside i)
+
+  all_encode : (size nans : ℕ)
+      → HasDigits size nans guess
+      → (fields : List Field) (values : Values) → AllEncode fields values
+      → ((index : ℕ) (field : Field)
+          → get_elem? fields index ≡ some field
+          → field.offset + field.layout.size ≤ size)
+      → (bytes : Bytes) × (encode_fields nans fields values ≡ some bytes)
+        × ((i : ℕ) → Encodes Describes memory (bytes i) (actual i))
+  all_encode _ _ _ [] no_values _ _ = (λ _. uninit, refl, λ _. tt)
+  all_encode size nans has_digits (field ∷ fields) (next_value _ values) each are_inside =
+      let (first, is_first, stands) = each.0 (nans / 256 ^ field.offset) λ i is_early.
+        word_bytes-shift nans field.offset i
+        ∙ has_digits (field.offset + i) (omega only (is_early, are_inside 0 field refl)) in
+      let (rest, is_rest, others) =
+        all_encode size nans has_digits fields values each.1 λ index. are_inside (suc index) in
+      (overwrite (field_range field) first rest, rw (is_first, is_rest),
+        overwrite_stands (field_range field) first rest stands others)
+  all_encode _ _ _ _ _ each _ = absurd each
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) where
+  -- Each field has the layout of some type, and ends by `size`.
+  abbrev AreLaidOut : (size : ℕ) → List Field → Type 0
+  AreLaidOut size fields =
+      (index : ℕ) (field : Field)
+      → get_elem? fields index ≡ some field
+      → (own : Concrete) × (layout_of declarations own ≡ some field.layout)
+        × (field.offset + field.layout.size ≤ size)
+
+  parts_are_laid_out :
+      {ty : Concrete} {layout : Layout} {value : Value} (parts : Parts declarations ty layout value)
+      → layout_of declarations ty ≡ some layout
+      → AreLaidOut layout.size parts.fields
+  parts_are_laid_out {ty} {layout} parts has_layout index field has_field =
+      let (own, is_at, has_own) = parts.has_field index field has_field in
+      (own, has_own,
+        omega only
+          ((field_has_layout declarations is_for_x86 ty own parts.variant index field.offset
+              (ap is_some has_layout) is_at).1,
+            size_of_layout declarations own field.layout has_own,
+            size_of_layout declarations ty layout has_layout))
+
+  pub composite_of_aggregate :
+      (ty : Concrete) (layout : Layout) (nans : ℕ) (own : Concrete) (variant : ℕ) (values : Values)
+      (bytes : Bytes)
+      → layout_of declarations ty ≡ some layout
+      → layout.encode nans (aggregate own variant values) ≡ some bytes
+      → IsComposite declarations ty layout
+  composite_of_aggregate ty layout nans own variant values _ has_layout encodes =
+      elim (leaf_or_composite declarations is_for_x86 ty layout has_layout) [
+        | inl leaf ↦
+            absurd (cc only (sym encodes ∙ leaf_has_no_fields layout nans own variant values leaf))
+        | inr it ↦ it
+      ]
+
+  pub encoded_field :
+      (ty : Concrete) (layout : Layout) (nans variant : ℕ) (values : Values) (bytes : Bytes)
+      → layout_of declarations ty ≡ some layout
+      → layout.encode nans (aggregate ty variant values) ≡ some bytes
+      → (index : ℕ) (value : Value) → get_elem? (from_values values) index ≡ some value
+      → EncodedField declarations ty variant index bytes value
+  encoded_field ty layout nans variant values bytes has_layout encodes index value is_value =
+      let (parts, untagged, encodes_all) =
+        (composite_of_aggregate ty layout nans ty variant values bytes has_layout encodes).encoded
+          nans _ bytes encodes in
+      let (field, own, has_field, has_own, is_part) =
+        encoded_at nans parts.fields parts.values untagged index value encodes_all
+          (ap (λ it. get_elem? (from_values (values_in it)) index) parts.is_value ∙ is_value) in
+      let (type, is_at, is_laid_out) = parts.has_field index field has_field in
+      let has_size = size_of_layout declarations type field.layout is_laid_out in
+      subst (λ it. EncodedField declarations ty it index bytes value) (ap variant_in parts.is_value)
+        (record {
+          offset = field.offset;
+          type = type;
+          layout = field.layout;
+          nans = nans / 256 ^ field.offset;
+          bytes = own;
+          is_at = is_at;
+          has_layout = is_laid_out;
+          encodes = has_own;
+          is_part = λ i is_early.
+              from_some (λ (it : Bytes). it (field.offset + i) ≡ own i)
+                (sym (parts.encodes nans untagged encodes_all) ∙ encodes)
+                (outside_tag untagged (field.offset + i) (tag_for declarations ty parts.variant)
+                    (λ n has_tag.
+                      is_outside (range field.offset (type_size declarations type)) _ _
+                        (omega only (is_early, has_size))
+                        (inl (
+                          tag_is_clear declarations is_for_x86 ty parts.variant index n
+                            (field.offset, type) has_tag is_at)))
+                  ∙ is_part i is_early λ j other is_before has_other.
+                    let (other_type, other_is_at, other_layout) =
+                      parts.has_field j other has_other in
+                    subst (λ size. in_range (range other.offset size) (field.offset + i) ≡ false)
+                      (size_of_layout declarations other_type other.layout other_layout)
+                      (is_outside (range field.offset (type_size declarations type))
+                        (range other.offset (type_size declarations other_type)) _
+                        (omega only (is_early, has_size))
+                        (inr (
+                          fields_do_not_overlap declarations is_for_x86 ty parts.variant j index
+                            (other.offset, other_type) (field.offset, type) is_before other_is_at
+                            is_at))));
+        })
+    where
+      is_outside : (a b : Range) (i : ℕ)
+          → (a.start ≤ i) × (i < end_of a)
+          → (overlap a b ≡ false) ⊎ (overlap b a ≡ false)
+          → in_range b i ≡ false
+      is_outside _ _ _ is_in are_apart = grind_qf only (is_in, are_apart)
+
+      outside_tag : (old : Bytes) (i : ℕ) (found : Option ℕ)
+          → ((n : ℕ) → found ≡ some n → in_range (tag_bytes declarations ty) i ≡ false)
+          → with_number (tag_bytes declarations ty) old found i ≡ old i
+      outside_tag _ _ none _ = refl
+      outside_tag old i (some n) is_out =
+          overwrite_outside (tag_bytes declarations ty) (digits n no_provenance) old i
+            (is_out n refl)
+
+  nans_of_parts : (value : Value) (ty : Concrete) (layout : Layout) (nans others : ℕ)
+      → layout_of declarations ty ≡ some layout
+      → has_nan value ≡ false
+      → ((fields : List Field)
+          → AreLaidOut layout.size fields
+          → Keeps
+              (encode_fields nans fields (values_in value))
+              (encode_fields others fields (values_in value)))
+      → Keeps (layout.encode nans value) (layout.encode others value)
+  nans_of_parts value ty layout nans others has_layout has_none inner = record {
+    keeps = λ bytes encodes. elim (leaf_or_composite declarations is_for_x86 ty layout has_layout) [
+      | inl leaf ↦ leaf_ignores_nans layout others nans value leaf has_none ∙ encodes
+      | inr it ↦
+          let (parts, untagged, encodes_all) = it.encoded nans value bytes encodes in
+          let same =
+            subst⁻¹
+              (λ own.
+                Keeps (encode_fields nans parts.fields (values_in own))
+                  (encode_fields others parts.fields (values_in own)))
+              parts.is_value (inner parts.fields (parts_are_laid_out parts has_layout)) in
+          parts.encodes others untagged (same.keeps untagged encodes_all)
+          ∙ sym (parts.encodes nans untagged encodes_all)
+          ∙ encodes
+    ];
+  }
+
+  no_values_keep : (nans others : ℕ) (fields : List Field)
+      → Keeps (encode_fields nans fields no_values) (encode_fields others fields no_values)
+  no_values_keep _ _ [] = keeps_itself
+  no_values_keep _ _ (_ ∷ _) = keeps_itself
+
+  mutual
+    pub ignores_nans : (value : Value) (ty : Concrete) (layout : Layout) (nans others : ℕ)
+        → layout_of declarations ty ≡ some layout
+        → has_nan value ≡ false
+        → Keeps (layout.encode nans value) (layout.encode others value)
+    ignores_nans (aggregate own variant values) ty layout nans others has_layout has_none =
+        nans_of_parts (aggregate own variant values) ty layout nans others has_layout has_none
+          (fields_ignore_nans values layout.size nans others has_none)
+    ignores_nans value ty layout nans others has_layout has_none =
+        nans_of_parts value ty layout nans others has_layout has_none
+          λ fields _. no_values_keep nans others fields
+
+    fields_ignore_nans : (values : Values) (size nans others : ℕ)
+        → have_nan values ≡ false
+        → (fields : List Field) → AreLaidOut size fields
+        → Keeps (encode_fields nans fields values) (encode_fields others fields values)
+    fields_ignore_nans no_values _ nans others _ fields _ = no_values_keep nans others fields
+    fields_ignore_nans (next_value _ _) _ _ _ _ [] _ = keeps_itself
+    fields_ignore_nans (next_value value values) size nans others have_none (field ∷ fields)
+          are_laid_out =
+        let (own, has_own, _) = are_laid_out 0 field refl in
+        bind_keeps _ _
+          (ignores_nans value own field.layout (nans / 256 ^ field.offset)
+            (others / 256 ^ field.offset) has_own (grind_qf only have_none))
+          λ _.
+            bind_keeps _ _
+              (fields_ignore_nans values size nans others (grind_qf only have_none) fields
+                λ index. are_laid_out (suc index))
+              λ _. keeps_itself
+
+  mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+    pub parts_encode : (ty : Concrete) (layout : Layout) (value : Value) (guess actual : ℕ → ℕ)
+        → layout_of declarations ty ≡ some layout
+        → (parts : Parts declarations ty layout value)
+        → AllEncode Describes memory guess actual parts.fields parts.values
+        → ((n : ℕ)
+            → tag_for declarations ty parts.variant ≡ some n
+            → HasDigits
+                (tag_bytes declarations ty).size
+                n
+                λ i. actual ((tag_bytes declarations ty).start + i))
+        → EncodesLike Describes memory layout value guess actual
+    parts_encode ty layout _ guess actual has_layout parts each has_tag nans has_digits =
+        let (untagged, encodes, stand) =
+          all_encode Describes memory guess actual layout.size nans has_digits parts.fields
+            parts.values each
+            λ index field has_field.
+              (parts_are_laid_out parts has_layout index field has_field).2 in
+        (_, parts.encodes nans untagged encodes,
+          λ i _. with_tag untagged stand (tag_for declarations ty parts.variant) has_tag i)
+      where
+        with_tag : (old : Bytes)
+            → ((i : ℕ) → Encodes Describes memory (old i) (actual i))
+            → (found : Option ℕ)
+            → ((n : ℕ)
+                → found ≡ some n
+                → HasDigits
+                    (tag_bytes declarations ty).size
+                    n
+                    λ i. actual ((tag_bytes declarations ty).start + i))
+            → (i : ℕ)
+            → Encodes Describes memory
+                (with_number (tag_bytes declarations ty) old found i)
+                (actual i)
+        with_tag _ stand none _ = stand
+        with_tag old stand (some n) has_number =
+            let part = tag_bytes declarations ty in
+            overwrite_stands Describes memory guess actual part (digits n no_provenance) old
+              (digits_stand Describes memory part.size n no_provenance
+                (λ i. actual (part.start + i)) (has_number n refl) tt)
+              stand
+
+    -- The fields that some bytes decode to encode as the same bytes.
+    abbrev FieldsComeBack : Values → Type 0
+    FieldsComeBack values =
+        (size : ℕ) (bytes : Bytes) (actual : ℕ → ℕ)
+        → StandFor Describes memory size bytes actual
+        → (fields : List Field) → AreLaidOut size fields
+        → decode_fields fields bytes ≡ some values
+        → AllEncode Describes memory actual actual fields values
+
+    abbrev pub ComesBack : Value → Type 0
+    ComesBack value =
+        (ty : Concrete) (layout : Layout) (bytes : Bytes) (actual : ℕ → ℕ)
+        → layout_of declarations ty ≡ some layout
+        → layout.decode bytes ≡ some value
+        → StandFor Describes memory layout.size bytes actual
+        → EncodesAs Describes memory layout value actual
+
+    comes_back_by_fields : (value : Value) → FieldsComeBack (values_in value) → ComesBack value
+    comes_back_by_fields value inner ty layout bytes actual has_layout decodes stand =
+        elim (leaf_or_composite declarations is_for_x86 ty layout has_layout) [
+          | inl leaf ↦ leaf_encodes Describes memory layout bytes value actual leaf decodes stand
+          | inr it ↦
+              let part = tag_bytes declarations ty in
+              let (parts, decodes_all, found) =
+                it.decoded bytes value
+                  (λ n is_read.
+                    (digits_of_read Describes memory layout.size n bytes actual is_read stand).0)
+                  decodes in
+              let (n, reads_it, is_variant) =
+                bind_found (read_digits part.size (from_offset part.start bytes))
+                  (variant_with declarations ty) found in
+              let is_inside = tag_is_inside declarations is_for_x86 ty (ap is_some has_layout) in
+              parts_encode ty layout value actual actual has_layout parts
+                (subst⁻¹ (λ own. FieldsComeBack (values_in own)) parts.is_value inner layout.size
+                  bytes actual stand parts.fields (parts_are_laid_out parts has_layout) decodes_all)
+                λ own has_tag.
+                  subst (λ m. HasDigits part.size m λ i. actual (part.start + i))
+                    (tag_is_unique declarations is_for_x86 ty parts.variant n own is_variant
+                      has_tag)
+                    (digits_of_read Describes memory part.size n (from_offset part.start bytes)
+                      (λ i. actual (part.start + i)) reads_it
+                      λ i is_early. stand (part.start + i) (
+                        omega only (is_early, is_inside,
+                          size_of_layout declarations ty layout has_layout))).1
+        ]
+
+    first_decoded : (field : Field) (fields : List Field) (bytes : Bytes) (values : Values)
+        → decode_fields (field ∷ fields) bytes ≡ some values
+        → (first : Value) × (rest : Values) × (field.layout.decode (from_offset field.offset bytes)
+            ≡ some first)
+          × (decode_fields fields bytes ≡ some rest)
+          × (next_value first rest ≡ values)
+    first_decoded field fields bytes _ decodes =
+        let (first, is_first, more) =
+          bind_found (field.layout.decode (from_offset field.offset bytes)) _ decodes in
+        let (rest, is_rest, gives) = bind_found (decode_fields fields bytes) _ more in
+        (first, rest, is_first, is_rest, from_some (λ it. next_value first rest ≡ it) gives refl)
+
+    no_values_come_back : FieldsComeBack no_values
+    no_values_come_back _ _ _ _ [] _ _ = tt
+    no_values_come_back _ bytes _ _ (field ∷ fields) _ decodes =
+        cc only (ap from_values (first_decoded field fields bytes no_values decodes).4)
+
+    next_comes_back : (value : Value) (values : Values)
+        → ComesBack value
+        → FieldsComeBack values
+        → FieldsComeBack (next_value value values)
+    next_comes_back _ _ _ _ _ _ _ _ [] _ decodes =
+        cc only (from_some (λ it. from_values no_values ≡ from_values it) decodes refl)
+    next_comes_back value values first_does others_do size bytes actual stand (field ∷ fields)
+          are_laid_out decodes =
+        let (first, rest, is_first, is_rest, same) =
+          first_decoded field fields bytes (next_value value values) decodes in
+        let (own, has_own, is_inside) = are_laid_out 0 field refl in
+        (first_does own field.layout (from_offset field.offset bytes)
+            (λ i. actual (field.offset + i)) has_own
+            (is_first ∙ ap (λ it. get_elem? (from_values it) 0) same)
+            λ i is_early. stand (field.offset + i) (omega only (is_early, is_inside)),
+          others_do size bytes actual stand fields (λ index. are_laid_out (suc index))
+            (is_rest
+              ∙ ap {A = Values} {B = Option Values}
+                  (elim [ next_value _ later ↦ some later | no_values ↦ none ]) same))
+
+    mutual
+      pub decoded_encodes : (value : Value) → ComesBack value
+      decoded_encodes (aggregate ty variant values) =
+          comes_back_by_fields (aggregate ty variant values) (decoded_fields_encode values)
+      decoded_encodes value = comes_back_by_fields value no_values_come_back
+
+      decoded_fields_encode : (values : Values) → FieldsComeBack values
+      decoded_fields_encode no_values = no_values_come_back
+      decoded_fields_encode (next_value value others) =
+          next_comes_back value others (decoded_encodes value) (decoded_fields_encode others)
+
+    pub holds_of_encodes : (ty : Concrete) (layout : Layout) (value : Value) (actual : ℕ → ℕ)
+        → layout_of declarations ty ≡ some layout
+        → ((i : ℕ) → i < layout.size → actual i < 256)
+        → EncodesAs Describes memory layout value actual
+        → Holds declarations (Encodes Describes memory) value actual
+          × (value_size declarations value ≡ layout.size)
+    holds_of_encodes ty layout value actual has_layout are_bytes encodes_as =
+        let nans = load layout.size 0 actual in
+        let (bytes, encodes, stand) =
+          encodes_as nans (digits_of_load layout.size actual are_bytes) in
+        let (own, has_own, has_size, same, _) =
+          own_layout declarations ty layout nans value bytes has_layout encodes in
+        (record {
+          layout = own;
+          nans = nans;
+          bytes = bytes;
+          has_layout = has_own;
+          encodes = same nans ∙ encodes;
+          each = λ i is_early. stand i (omega only (is_early, has_size));
+        },
+          size_of_layout declarations (type_of value) own has_own ∙ has_size)
+
+    pub held_encodes : (ty : Concrete) (layout : Layout) (value : Value) (actual : ℕ → ℕ)
+        → layout_of declarations ty ≡ some layout
+        → ((i : ℕ) → actual i < 256)
+        → Holds declarations (Encodes Describes memory) value actual
+        → (nans : ℕ) (bytes : Bytes) → layout.encode nans value ≡ some bytes
+        → EncodesAs Describes memory layout value actual
+    held_encodes ty layout value actual has_layout are_bytes holds nans bytes is_typed =
+        let (own, has_own, has_size, same, _) =
+          own_layout declarations ty layout nans value bytes has_layout is_typed in
+        let is_own = sym holds.has_layout ∙ has_own in
+        let encodes =
+          sym (same holds.nans)
+          ∙ from_some (λ (it : Layout). it.encode holds.nans value ≡ some holds.bytes) is_own
+              holds.encodes in
+        let same_size =
+          from_some (λ (it : Layout). holds.layout.size ≡ it.size) is_own refl ∙ has_size in
+        decoded_encodes value ty layout holds.bytes actual has_layout
+          ((layout_sound declarations ty layout has_layout).round_trip value holds.nans holds.bytes
+            holds.bytes encodes λ _ _. refl).0
+          λ i is_early. (holds.each i (omega only (is_early, same_size)), are_bytes i)
+
+    -- A guess will do if it is right about a value with a NaN.
+    pub encodes_like : (ty : Concrete) (layout : Layout) (value : Value) (guess actual : ℕ → ℕ)
+        → layout_of declarations ty ≡ some layout
+        → ((i : ℕ) → actual i < 256)
+        → EncodesAs Describes memory layout value actual
+        → (has_nan value ≡ true → (i : ℕ) → i < layout.size → actual i ≡ guess i)
+        → EncodesLike Describes memory layout value guess actual
+    encodes_like ty layout value _ actual has_layout are_bytes encodes_as is_right nans has_digits =
+        by_test (has_nan value)
+          (λ has_some.
+            encodes_as nans λ i inside. has_digits i inside ∙ sym (is_right has_some i inside))
+          λ has_none.
+            let own = load layout.size 0 actual in
+            let (bytes, encodes, stand) =
+              encodes_as own (digits_of_load layout.size actual λ i _. are_bytes i) in
+            (bytes, (ignores_nans value ty layout own nans has_layout has_none).keeps bytes encodes,
+              stand)

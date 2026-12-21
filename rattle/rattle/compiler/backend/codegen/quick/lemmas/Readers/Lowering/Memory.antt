@@ -1,0 +1,367 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes under a pointer: their parts, and the rooms that hold them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Data use
+    Extends, IsFree, IsMade, IsRoom, IsRoomIn, IsUnder, MayPut, made_of, mark_for, mark_of_object
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Running use has_op
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Spelling use stands_for_uninit
+from Rattle.flat.specs.Open use IsEnd, IsStart
+from Rattle.flat.types use builder-Builder as Builder, data-Lowerer as Lowerer
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Program use
+    Encloses, address_of, directly, further, lasting, op_at, shared
+from Rattle.flat_ir.specs.Words use pointing
+from Rattle.flat_rules.specs.Holding use Stands
+from Rattle.flat_rules.specs.Lemmas.Pointing use target_of-pointing
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use IsReady
+from Rattle.flat_rules.specs.Lemmas.Reading.Objects use
+    aside_is_clear, clear_may_put, inner_is_small, inside_first, inside_is_shared, outer_is_earlier
+from Rattle.flat_rules.specs.Lemmas.Shadow use hidden_is_high, object_is_word
+from Rattle.flat_rules.specs.Lemmas.Words use number_in-pointing
+from Rattle.flat_rules.specs.Reading.Data use IsReached, Regs
+from Rattle.flat_rules.specs.Reading.Known use
+    Begins, IsAside, IsInside, IsKept, IsLasting, Run, base, start_of, this
+from Rattle.flat_rules.specs.Reading.Moving use IsNew, IsWithin, Made, mark_at
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.o3_tracking.specs.Activation as Shared
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use padded
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use from_offset, range
+from RattleLanguage.Value use uninit
+from RattleLists.Cases use by_test
+from native.Bool use eqb, ltb
+from native.List use length
+from native.Nat use add-zero, zero-add
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Run) (now : MirState) (regs : Regs) (bytes : Bytes) (mark : Option ℕ) where
+  reached_part : (object address total offset size : ℕ)
+      → offset + size ≤ total
+      → IsReached it.program it.placement regs.state.base object address total
+      → IsReached it.program it.placement regs.state.base object (address + offset) size
+  reached_part _ _ _ _ _ inside reached = record {
+    room = reached.room;
+    exists = reached.exists;
+    is_hidden = reached.is_hidden;
+    is_inside = omega only (inside, reached.is_inside);
+  }
+
+  pub put_part : (address total offset size : ℕ)
+      → offset + size ≤ total
+      → MayPut it now mark address total regs bytes
+      → MayPut it now mark (address + offset) size regs bytes
+  put_part address _ offset _ inside (inl (is_real, each)) =
+      inl (λ some_bytes. omega only (inside, is_real (omega only (inside, some_bytes))),
+        λ i below.
+          let same : address + offset + i ≡ address + (offset + i) = omega only in
+          rw same (each (offset + i) (omega only (inside, below))))
+  put_part address total offset size inside (inr (object, marked, reached)) =
+      inr (object, marked, reached_part object address total offset size inside reached)
+
+  pub under_part : (address total offset size : ℕ) (image : Mir.Bytes)
+      → offset + size ≤ total
+      → IsUnder it now mark address total image regs bytes
+      → IsUnder it now mark (address + offset) size (from_offset offset image) regs bytes
+  under_part address _ offset _ _ inside (inl (may, shared)) =
+      let same : (i : ℕ) → address + offset + i ≡ address + (offset + i) = λ _. omega only in
+      inl (λ i below. rw (same i) (may (offset + i) (omega only (inside, below))),
+        record {
+          is_real =
+              λ some_bytes. omega only (inside, shared.is_real (omega only (inside, some_bytes)));
+          spells = λ i below. rw (same i) (shared.spells (offset + i) (omega only (inside, below)));
+        })
+  under_part address total offset size _ inside (inr (object, marked, hidden)) = inr (object,
+      marked,
+      record {
+        reaches = reached_part object address total offset size inside hidden.reaches;
+        spells = λ i below.
+            let start = address_of it.placement regs.state.base object in
+            let same : address + offset - start + i ≡ address - start + (offset + i) =
+              omega only hidden.reaches.is_inside.0 in
+            rw same (hidden.spells (offset + i) (omega only (inside, below)));
+      })
+
+  mod _ (address size : ℕ) (image : Mir.Bytes) (i : ℕ) (inside : i < size) where
+    shared_byte : (other : Option ℕ)
+        → address + i < 2 ^ 47
+        → IsUnder it now other address size image regs bytes
+        → Shared.Stands (this it) now (image i) (bytes (address + i))
+    shared_byte _ _ (inl (_, shared)) = shared.spells i inside
+    shared_byte _ is_low (inr (object, _, hidden)) = absurd (
+        omega only (is_low, hidden.reaches.is_inside.0,
+          hidden_is_high it.placement regs.state.base object hidden.reaches.is_hidden))
+
+    hidden_byte : (other : Option ℕ) (object : ℕ)
+        → ((own : ℕ) → other ≡ some own → own ≡ object)
+        → 2 ^ 63 ≤ address
+        → IsUnder it now other address size image regs bytes
+        → Stands (this it) regs.hiding now (image i) (
+            regs.state.hidden object (address - address_of it.placement regs.state.base object + i))
+    hidden_byte _ _ _ is_high (inl (_, shared)) =
+        absurd (omega only (is_high, shared.is_real (omega only inside)))
+    hidden_byte _ _ same _ (inr (own, marked, hidden)) =
+        rw (← same own marked) (hidden.spells i inside)
+
+  -- The marks of one pointer.
+  abbrev pub Agree : (other : Option ℕ) → Type 0
+  Agree other = (object own : ℕ) → mark ≡ some object → other ≡ some own → own ≡ object
+
+  abbrev pub IsInPart : (other : Option ℕ) (address size : ℕ) → Mir.Bytes → (i : ℕ) → Type 0
+  IsInPart other address size image i =
+      (offset : ℕ) × (length : ℕ) × ((offset ≤ i) × (i < offset + length))
+      × IsUnder it now other (address + offset) length (from_offset offset image) regs bytes
+
+  pub under_parts : (other : Option ℕ) (address size : ℕ) (image : Mir.Bytes)
+      → Agree other
+      → MayPut it now mark address size regs bytes
+      → ((i : ℕ) → i < size → (image i ≡ uninit) ⊎ IsInPart other address size image i)
+      → IsUnder it now mark address size image regs bytes
+  under_parts other address _ image _ (inl (is_real, may)) each =
+      inl (λ i inside. (grind_qf only (may i inside).0, (may i inside).1),
+        record {
+          is_real = is_real;
+          spells = λ i inside. elim (each i inside) [
+            | inl unset ↦ rw unset tt
+            | inr (offset, length, within, part) ↦
+                let (back, place) : (offset + (i - offset) ≡ i)
+                    × (address + offset + (i - offset) ≡ address + i) =
+                  omega only within in
+                rw (back, place) at
+                  (shared_byte (address + offset) length (from_offset offset image) (i - offset)
+                    (omega only within) other (omega only (place, (may i inside).1)) part)
+          ];
+        })
+  under_parts other address _ image agree (inr (object, marked, reached)) each = inr (object,
+      marked,
+      record {
+        reaches = reached;
+        spells = λ i inside. elim (each i inside) [
+          | inl unset ↦ stands_for_uninit (this it) regs.hiding now _ unset
+          | inr (offset, length, within, part) ↦
+              let start = address_of it.placement regs.state.base object in
+              let (back, place) : (offset + (i - offset) ≡ i)
+                  × (address + offset - start + (i - offset) ≡ address - start + i) =
+                omega only (within, reached.is_inside.0) in
+              rw (back, place) at
+                (hidden_byte (address + offset) length (from_offset offset image) (i - offset)
+                  (omega only within) other object (λ own. agree object own marked)
+                  (omega only (reached.is_inside.0,
+                    hidden_is_high it.placement regs.state.base object reached.is_hidden))
+                  part)
+        ];
+      })
+
+  pub agrees : Agree mark
+  agrees object own marked also = some-injective own object (sym also ∙ marked)
+
+  pub under_uninit : (address size : ℕ) (image : Mir.Bytes)
+      → MayPut it now mark address size regs bytes
+      → ((i : ℕ) → i < size → image i ≡ uninit)
+      → IsUnder it now mark address size image regs bytes
+  under_uninit address size image may unset =
+      under_parts mark address size image agrees may λ i inside. inl (unset i inside)
+
+  whole_part : (other : Option ℕ) (address size : ℕ) (image : Mir.Bytes)
+      → IsUnder it now other address size image regs bytes
+      → IsUnder it now other (address + 0) size (from_offset 0 image) regs bytes
+  whole_part other address size image under =
+      let same : from_offset 0 image ≡ image = λ k i. image (zero-add i k) in
+      rw (same, add-zero address) under
+
+  pub under_again : (other : Option ℕ) (address size : ℕ) (image : Mir.Bytes)
+      → Agree other
+      → MayPut it now mark address size regs bytes
+      → IsUnder it now other address size image regs bytes
+      → IsUnder it now mark address size image regs bytes
+  under_again other address size image agree may under =
+      under_parts other address size image agree may
+        λ i inside. inr (0, size, omega only inside, whole_part other address size image under)
+
+  pub under_more : (address total done size : ℕ) (image : Mir.Bytes)
+      → done + size ≤ total
+      → MayPut it now mark address total regs bytes
+      → IsUnder it now mark address done image regs bytes
+      → IsUnder it now mark (address + done) size (from_offset done image) regs bytes
+      → IsUnder it now mark address (done + size) image regs bytes
+  under_more address total done size image inside may early late =
+      under_parts mark address (done + size) image agrees
+        (rw (add-zero address) at (put_part address total 0 (done + size) (omega only inside) may))
+        λ i below.
+          by_test (ltb i done)
+            (λ is_early.
+              inr (0, done, grind_qf only is_early, whole_part mark address done image early))
+            λ is_late. inr (done, size, grind_qf only (is_late, below), late)
+
+mod _ (it : Run) {made : Made} {known : Known} {now : MirState} (ready : IsReady it made known now)
+    (regs : Regs) (bytes : Bytes) (has_base : regs.state.base ≡ base it) where
+  reached_fits : (object address size : ℕ)
+      → IsReached it.program it.placement regs.state.base object address size
+      → address + size < 2 ^ 64
+  reached_fits object _ _ reached = omega only (rw has_base at reached.is_inside.1,
+      (object_is_word it.is_running object reached.room reached.exists ready.well_formed).1)
+
+  pub put_fits : (mark : Option ℕ) (address size : ℕ)
+      → 0 < size
+      → MayPut it now mark address size regs bytes
+      → address + size < 2 ^ 64
+  put_fits _ _ _ some_bytes (inl (is_real, _)) = omega only (is_real some_bytes)
+  put_fits _ address size _ (inr (object, _, reached)) = reached_fits object address size reached
+
+  pub under_fits : (mark : Option ℕ) (address size : ℕ) (image : Mir.Bytes)
+      → 0 < size
+      → IsUnder it now mark address size image regs bytes
+      → address + size < 2 ^ 64
+  under_fits _ _ _ _ some_bytes (inl (_, shared)) = omega only (shared.is_real some_bytes)
+  under_fits _ address size _ _ (inr (object, _, hidden)) =
+      reached_fits object address size hidden.reaches
+
+pub room_lasts : (it : Run) {b : Builder} {pointer object size : ℕ}
+    → IsEnd b it.program
+    → IsRoom b pointer object size
+    → IsLasting it object
+room_lasts _ {object = object} ends room = (_, ends.objects object _ room.room, refl)
+
+mod _ (it : Run) {b : Builder} {outer pointer object size : ℕ} (ends : IsEnd b it.program)
+    (room : IsRoomIn outer b pointer object size) where
+  pub room_has : (part : Mir.Range)
+      → (start_of it object ≤ part.start)
+        × (part.start + part.size ≤ start_of it object + padded size)
+      → IsInside it part object
+  room_has _ inside = (_, ends.objects object _ room.room, inside.0, inside.1)
+
+  pub room_object : (op_at it.program pointer).c ≡ object
+  room_object =
+      rw (op_found it.program pointer _ (has_op pointer _ ends room.op λ never. cc only never))
+
+  pub aside_is_free : {made : Made} {known : Known} {now : MirState} (regs : Regs) (bytes : Bytes)
+      → IsReady it made known now × IsAside it object
+      → regs.state.base ≡ base it
+      → IsFree it now pointer
+          (mark_of_object it now object)
+          (start_of it object)
+          (padded size)
+          regs bytes
+  aside_is_free {now} regs bytes (ready, aside) has_base =
+      let same =
+        op_found it.program pointer _ (has_op pointer _ ends room.op λ never. cc only never) in
+      let later : eqb pointer 0 ≡ false =
+        by_test (eqb pointer 0)
+          (λ first.
+            let is_first : pointer ≡ 0 = grind_qf only first in
+            absurd (
+              cc only
+                (rw (is_first, op_found it.program 0 _ it.is_shaped.starts_with_any) at same)))
+          λ other. other in
+      let start = start_of it object in
+      let mark = mark_of_object it now object in
+      let fits =
+        (object_is_word it.is_running object _ (ends.objects object _ room.room)
+          ready.well_formed).1 in
+      let whole : ((start + 0) % 2 ^ 64 ≡ start) × (start % 256 ^ 8 ≡ start) = omega only fits in
+      ((pointing mark start, rw (later, same, has_base, whole.0),
+          number_in-pointing 8 start mark ∙ ap some whole.1,
+          λ _ marked. target_of-pointing mark start ∙ marked),
+        clear_may_put it ready.well_formed ready.is_settled object start (padded size) regs bytes
+          (aside_is_clear it ready.well_formed ready.is_settled object aside)
+          (room_has (range start (padded size)) (omega only, omega only)) has_base)
+
+pub room_is_free :
+    (it : Run) {b : Builder} {pointer object size : ℕ} (ends : IsEnd b it.program)
+    (room : IsRoom b pointer object size) {made : Made} {known : Known} {now : MirState}
+    (regs : Regs) (bytes : Bytes)
+    → IsReady it made known now
+    → regs.state.base ≡ base it
+    → IsFree it now pointer
+        (mark_of_object it now object)
+        (start_of it object)
+        (padded size)
+        regs bytes
+room_is_free it ends room regs bytes ready =
+    aside_is_free it ends room regs bytes (ready, inl (room_lasts it ends room))
+
+-- ## A room that has just been made
+
+mod _ (it : Run) (old new : Lowerer) (object : ℕ) where
+  abbrev pub WasMade : Type 0
+  WasMade =
+      (IsLasting it object × (new.inner ≡ lasting))
+      ⊎ ((Begins it (mark_at (made_of old))
+            × ¬ (old.inner ≡ lasting)
+            × Encloses it.program.objects old.inner object)
+          × ((object ≡ new.inner) ⊎ Encloses it.program.objects object new.inner))
+
+  pub was_made : {pointer size : ℕ}
+      → IsStart old.b.objects new.b.objects × IsStart new.b.objects it.program.objects
+      → IsMade old new pointer object size
+      → WasMade
+  was_made (first, last) made =
+      let found = last object _ made.is_room.room in
+      elim made.is_open [
+        | inl (was, is) ↦ inl ((_, found, was), is)
+        | inr (is_open, around) ↦
+            inr ((λ other room there. last other room (first other room there), is_open,
+                directly found),
+              elim around [ inl same ↦ inl same | inr inside ↦ inr (inside_first last inside) ])
+      ]
+
+  pub made_is_new : (bound : ℕ)
+      → (length old.b.objects ≤ object) × (object < bound)
+      → WasMade
+      → IsNew it (made_of old) bound object
+  made_is_new _ range (inl (lasts, _)) = (range, inl lasts)
+  made_is_new _ range (inr (inside, _)) = (range, inr (inr inside))
+
+  pub made_is_kept : {scope : Scope}
+      → IsWithin it (made_of old) scope
+      → object < length new.b.objects
+      → WasMade
+      → IsKept it (mark_for new) object
+  made_is_kept _ early (inl (lasts, is)) = rw is (record { is_early = early; how = inl lasts })
+  made_is_kept within _ (inr ((begins, differs, inside), around)) =
+      let shares = inside_is_shared it _ object (within.roots.1 begins) (differs, inside) in
+      let small = inner_is_small it shared object shares in
+      let order : (object ≤ new.inner) × (new.inner < 2 ^ 31) = elim around [
+        | inl same ↦ omega only (same, small)
+        | inr inward ↦ omega only (inner_is_small it object new.inner inward,
+            outer_is_earlier it object new.inner inward (omega only small))
+      ] in
+      let is_open : ltb new.inner shared ≡ true = grind_qf only order in
+      rw is_open (record { is_early = omega only order; how = inr (shares, λ _. inr around) })
+
+  pub still_kept : {scope : Scope}
+      → IsWithin it (made_of old) scope
+      → object < length new.b.objects
+      → WasMade
+      → IsKept it (mark_at (made_of new)) object
+  still_kept _ early (inl (lasts, _)) = record { is_early = early; how = inl lasts }
+  still_kept within early (inr ((begins, differs, inside), around)) = record {
+    is_early = early;
+    how =
+        inr
+          (inside_is_shared it _ object (within.roots.1 begins) (differs, inside), λ _. inr around);
+  }
+
+pub still_was_made : (it : Run) (old new : Lowerer) (object : ℕ) {last : Lowerer}
+    → Extends new last × IsStart last.b.objects it.program.objects
+    → WasMade it old new object
+    → WasMade it old last object
+still_was_made _ _ _ _ (extends, _) (inl (lasts, is)) = elim extends.inner [
+  | inl same ↦ inl (lasts, same ∙ is)
+  | inr (never, _) ↦ absurd (never is)
+]
+still_was_made _ _ _ _ (extends, starts) (inr (inside, around)) = inr (inside,
+    elim extends.inner [
+      | inl same ↦ rw same around
+      | inr (_, inward) ↦ inr (elim around [
+        | inl is ↦ rw is (inside_first starts inward)
+        | inr outer ↦ further outer (inside_first starts inward)
+      ])
+    ])

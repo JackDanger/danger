@@ -1,0 +1,436 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each step does to the cells, and how a run ends.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Passes.Tracing use
+    Answers, At, Cells, Computes, Does, Finishes, Holds, IsFloatConstant, IsReached, IsWord, Run,
+    Text, bits_of, end_of, float_of, gives_word, held, held_below
+from Rattle.flat.types use
+    improve-decide-orders-Cell as Cell, improve-decide-orders-Effect as Effect,
+    improve-decide-orders-End as End, improve-decide-orders-Order as Order
+from Rattle.flat_ir.specs.Lemmas.Equations use
+    branch_step, computing_step, constant_step, jump_step, label_step, move_of_step, nothing_step,
+    only_computes, set_step, to_float_result
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, changed, computed, giving, goes, has_class, jumping, move, next, onward, step
+from Rattle.flat_ir.specs.Program use gives_value, is_jump_to, is_label, op_at, target
+from Rattle.flat_ir.specs.Words use Word, ends_at, plain
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Knowing use is_set_of
+from Rattle.flat_rules.specs.Lemmas.Moving use slides_then
+from Rattle.flat_rules.specs.Lemmas.Pointing use short_ends
+from Rattle.flat_stages.specs.Building use stays, steps
+from Rattle.flat_sweeping.specs.Lemmas.Targets use lands_ahead
+from RattleFunction.Proofs.Blocks use by_test
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev after : (is_set : Bool) → Cell → (earlier : Option ℕ) → Option ℕ
+after is_set cell earlier = elim cell [
+  | Cell.Word bits ↦ cond is_set (some bits) earlier
+  | _ ↦ earlier
+]
+
+mod _ (text : Text) (variable : ℕ) where
+  unfolding held_below
+
+  none_held : (bound : ℕ) → held_below text (λ _. Cell.Empty) variable bound ≡ none
+  none_held zero = refl
+  none_held (suc bound) = none_held bound
+
+  mod _ (cells : Cells) (count : ℕ) where
+    held_before : (cell : Cell) (bound : ℕ)
+        → bound ≤ count
+        → held_below text (changed cells count cell) variable bound
+          ≡ held_below text cells variable bound
+    held_before _ zero _ = refl
+    held_before cell (suc bound) early =
+        let other : eqb bound count ≡ false = grind_qf only early in
+        rw (other, held_before cell bound (omega only early))
+
+    mod _ (rest : (index : ℕ) → count ≤ index → cells index ≡ Cell.Empty) where
+      pub held_beyond : (bound : ℕ)
+          → count ≤ bound
+          → held_below text cells variable bound ≡ held_below text cells variable count
+      held_beyond zero late = let same : count ≡ 0 = omega only late in rw same
+      held_beyond (suc bound) late =
+          by_test (eqb (suc bound) count)
+            (λ here. let same : count ≡ suc bound = grind_qf only here in rw same)
+            λ later.
+              let still : count ≤ bound = grind_qf only (late, later) in
+              rw (rest bound still) (held_beyond bound still)
+
+      held_after : (cell : Cell) (bound : ℕ)
+          → count < bound
+          → held_below text (changed cells count cell) variable bound
+            ≡ after
+                (is_set_of variable (text.op (text.start + count)))
+                cell
+                (held_below text cells variable count)
+      held_after _ zero never = absurd (omega only never)
+      held_after cell (suc bound) late =
+          by_test (eqb bound count)
+            (λ here.
+              let same : bound ≡ count = grind_qf only here in
+              let again : eqb count count ≡ true = grind_qf only in
+              rw (same, again, held_before cell count (omega only)))
+            λ later.
+              let still : count < bound = grind_qf only (late, later) in
+              rw (later, rest bound (omega only still)) (held_after cell bound still)
+
+      held_now : (cell : Cell)
+          → count < text.len
+          → held text (changed cells count cell) variable
+            ≡ after
+                (is_set_of variable (text.op (text.start + count)))
+                cell
+                (held text cells variable)
+      held_now cell inside =
+          held_after cell text.len inside
+          ∙ ap (after _ cell) (sym (held_beyond text.len (omega only inside)))
+
+mod _ (text : Text) (order : Order) (count : ℕ) (cells : Cells) (inside : count < text.len) where
+  abbrev here : Op
+  here = text.op (text.start + count)
+
+  mod _ (run : Run text order) (now : State) (at : At text run count cells now) where
+    is_here : op_at run.program now.position ≡ here
+    is_here =
+        ap (op_at run.program) at.position
+        ∙ run.is_shown.ops (text.start + count) (omega only inside)
+
+    moves : (own : Move)
+        → step run.program run.placement now run.symbol here ≡ some own
+        → move run.program run.placement now run.symbol ≡ own
+    moves own is_step =
+        move_of_step run.program run.placement now run.symbol own
+          (omega only (at.position, inside, run.is_shown.fits)) (at.holds.flags.0 ∙ run.starts.1)
+          (rw (at.holds.flags.4, run.starts.2))
+          (ap (step run.program run.placement now run.symbol) is_here ∙ is_step)
+
+    -- The step has left this cell, and has changed nothing else that counts.
+    record Leaves (cell : Cell) (later : State) : Type 0 where
+      others : later ≡ record now {
+        position = suc now.position;
+        values = later.values;
+        variables = later.variables;
+        incoming = later.incoming;
+      }
+      values : (index : ℕ) → ¬ (index ≡ now.position) → later.values index ≡ now.values index
+      word : (bits : ℕ)
+          → cell ≡ Cell.Word bits
+          → (here.kind ≡ Kind.Set)
+            ⊎ (gives_value here.kind ≡ true) × (later.values now.position ≡ some (plain bits))
+      float : cell ≡ Cell.Float → later.values now.position ≡ some (float_of text here)
+      variables : (variable : ℕ)
+          → later.variables variable ≡ elim (after (is_set_of variable here) cell none) [
+            | some bits ↦ plain bits
+            | none ↦ now.variables variable
+          ]
+      incoming :
+          ((key : ℕ) → later.incoming key ≡ none)
+          ⊎ (later.incoming ≡ now.incoming) × ¬ (here.kind ≡ Kind.Branch)
+
+    variable_after : (is_set : Bool) (cell : Cell) (earlier : Option ℕ) (first own : Word)
+        → own ≡ elim earlier [ some bits ↦ plain bits | none ↦ first ]
+        → (elim (after is_set cell none) [ some bits ↦ plain bits | none ↦ own ])
+          ≡ elim (after is_set cell earlier) [ some bits ↦ plain bits | none ↦ first ]
+    variable_after true (Cell.Word _) _ _ _ _ = refl
+    variable_after false (Cell.Word _) _ _ _ same = same
+    variable_after _ Cell.Empty _ _ _ same = same
+    variable_after _ Cell.Float _ _ _ same = same
+
+    advances : (cell : Cell) (later : State)
+        → Leaves cell later
+        → At text run (suc count) (changed cells count cell) later
+    advances cell later it = record {
+      position = ap (λ (s : State). s.position) it.others ∙ omega only at.position;
+      holds = record {
+        flags = rw it.others at.holds.flags;
+        outside = λ index out.
+            it.values index (omega only (out, at.position, inside)) ∙ at.holds.outside index out;
+        words = λ index bits found.
+            by_test (eqb index count)
+              (λ same.
+                let is_here : index ≡ count = grind_qf only same in
+                rw (is_here, ← at.position)
+                  (rw at.position (rw at.position at (it.word bits (rw same at found)))))
+              λ other.
+                rw (it.values (text.start + index) (grind_qf only (other, at.position)))
+                  (at.holds.words index bits (rw other at found));
+        floats = λ index found.
+            by_test (eqb index count)
+              (λ same.
+                let is_here : index ≡ count = grind_qf only same in
+                rw is_here (rw at.position at (it.float (rw same at found))))
+              λ other.
+                it.values (text.start + index) (grind_qf only (other, at.position))
+                ∙ at.holds.floats index (rw other at found);
+        variables = λ variable.
+            rw (held_now text variable cells count at.rest cell inside)
+              (it.variables variable ∙ variable_after _ cell _ _ _ (at.holds.variables variable));
+      };
+      rest = λ index late.
+          let other : eqb index count ≡ false = grind_qf only late in
+          rw other (at.rest index (omega only late));
+      is_cleared = λ _ starts key. elim it.incoming [
+        | inl none_came ↦ none_came key
+        | inr kept ↦
+            by_test (eqb count 0)
+              (λ first.
+                let same : text.start + count ≡ text.start = grind_qf only first in
+                absurd (kept.1 (rw same starts)))
+              λ later_on. rw kept.0 (at.is_cleared (grind_qf only later_on) starts key)
+      ];
+    }
+
+    leaves_nothing : (later : State)
+        → (later ≡ next run.program run.placement now) × ¬ (here.kind ≡ Kind.Branch)
+          ⊎ (later ≡ onward run.program run.placement now)
+        → Leaves Cell.Empty later
+    leaves_nothing _ (inl (same, other)) = rw same (record {
+      others = refl;
+      values = λ _ _. refl;
+      word = λ _ never. absurd (cc only never);
+      float = λ never. absurd (cc only never);
+      variables = λ _. refl;
+      incoming = inr (refl, other);
+    })
+    leaves_nothing _ (inr same) = rw same (record {
+      others = refl;
+      values = λ _ _. refl;
+      word = λ _ never. absurd (cc only never);
+      float = λ never. absurd (cc only never);
+      variables = λ _. refl;
+      incoming = inl λ _. refl;
+    })
+
+    abbrev given : Word → State
+    given = giving run.program run.placement now (onward run.program run.placement now)
+
+    stores : (it : Word)
+        → only_computes here.kind ≡ true
+        → computed run.program run.placement now run.symbol here ≡ some it
+        → has_class run.program run.placement now here it ≡ true
+        → move run.program run.placement now run.symbol ≡ goes λ _. given it
+    stores _ computes result class =
+        moves _ (
+          computing_step run.program run.placement now run.symbol here computes
+          ∙ rw (result, class))
+
+    elsewhere : (it : Word) (index : ℕ)
+        → ¬ (index ≡ now.position)
+        → (given it).values index ≡ now.values index
+    elsewhere _ index other =
+        let apart : eqb index now.position ≡ false = grind_qf only other in rw apart
+
+    right_here : (it : Word) → (given it).values now.position ≡ some it
+    right_here _ = let same : eqb now.position now.position ≡ true = grind_qf only in rw same
+
+  pub passes :
+      (here.kind ≡ Kind.Nothing) ⊎ (here.kind ≡ Kind.Constant) ⊎ (here.kind ≡ Kind.Label)
+      → Does text order count cells (Effect.Gives Cell.Empty)
+  passes (inl kind) run now at = (_,
+      moves run now at _ (nothing_step run.program run.placement now run.symbol here kind),
+      advances run now at _ _
+        (leaves_nothing run now at _ (inl (refl, λ never. cc only (kind, never)))))
+  passes (inr (inl kind)) run now at = (_,
+      moves run now at _ (constant_step run.program run.placement now run.symbol here kind),
+      advances run now at _ _
+        (leaves_nothing run now at _ (inl (refl, λ never. cc only (kind, never)))))
+  passes (inr (inr kind)) run now at = (_,
+      moves run now at _ (label_step run.program run.placement now run.symbol here kind),
+      advances run now at _ _ (leaves_nothing run now at _ (inr refl)))
+
+  pub falls :
+      here.kind ≡ Kind.Branch
+      → Answers text order count cells here false
+      → Does text order count cells (Effect.Gives Cell.Empty)
+  falls kind answers run now at = (onward run.program run.placement now,
+      moves run now at _
+        (branch_step run.program run.placement now run.symbol here kind ∙ rw (answers run now at)),
+      advances run now at _ _ (leaves_nothing run now at _ (inr refl)))
+
+  leaps : (run : Run text order) (now : State)
+      → At text run count cells now
+      → is_jump_to here.c here ≡ true
+      → step run.program run.placement now run.symbol here
+        ≡ jumping run.program run.placement now here.c
+      → some (move run.program run.placement now run.symbol)
+        ≡ jumping run.program run.placement now here.c
+  leaps run now at is_jump is_step =
+      let (_, lands) =
+        run.is_shaped.jumps_land here.c now.position (rw (is_here run now at) is_jump) in
+      rw lands (ap some (moves run now at _ (is_step ∙ rw lands)))
+
+  pub jumps : here.kind ≡ Kind.Jump → Does text order count cells (Effect.Jumps here.c)
+  jumps kind =
+      let is_jump : is_jump_to here.c here ≡ true = rw kind (grind_qf only) in
+      (is_jump,
+        λ run now at.
+          leaps run now at is_jump (jump_step run.program run.placement now run.symbol here kind))
+
+  pub branches :
+      here.kind ≡ Kind.Branch
+      → Answers text order count cells here true
+      → Does text order count cells (Effect.Jumps here.c)
+  branches kind answers =
+      let is_jump : is_jump_to here.c here ≡ true = rw kind (grind_qf only) in
+      (is_jump,
+        λ run now at. leaps run now at is_jump (
+          branch_step run.program run.placement now run.symbol here kind ∙ rw (answers run now at)))
+
+  pub sets : (bits : ℕ)
+      → (here.kind ≡ Kind.Set) × (text.is_float here.c ≡ false) × (0 < here.a)
+      → IsWord text order count cells here.a bits
+      → Does text order count cells (Effect.Gives (Cell.Word bits))
+  sets bits (kind, side, positive) is_word run now at =
+      let later = record (onward run.program run.placement now) {
+        variables = changed now.variables here.c (plain bits);
+      } in
+      let other : eqb here.a 0 ≡ false = grind_qf only positive in
+      (later,
+        moves run now at _ (
+          set_step run.program run.placement now run.symbol here kind
+          ∙ rw (run.is_shown.floats, side, (is_word run now at).0, (is_word run now at).1, other)),
+        advances run now at _ later (record {
+          others = refl;
+          values = λ _ _. refl;
+          word = λ _ _. inl kind;
+          float = λ never. absurd (cc only never);
+          variables = λ variable.
+              by_test (eqb variable here.c)
+                (λ same.
+                  let turned : eqb here.c variable ≡ true = grind_qf only same in
+                  rw (kind, same, turned))
+                λ apart.
+                  let turned : eqb here.c variable ≡ false = grind_qf only apart in
+                  rw (kind, apart, turned);
+          incoming = inl λ _. refl;
+        }))
+
+  pub gives : (bits : ℕ)
+      → gives_word here.kind ≡ true
+      → (here.class ≤ 8) × (bits < 256 ^ here.class)
+      → Computes text order count cells here bits
+      → Does text order count cells (Effect.Gives (Cell.Word bits))
+  gives bits kind (class, small) result run now at =
+      let ends = short_ends here.class bits none small in
+      (given run now at (plain bits),
+        stores run now at _ (grind_qf only kind) (result run now at)
+          (rw ends (grind_qf only (kind, class))),
+        advances run now at _ _ (record {
+          others = refl;
+          values = elsewhere run now at _;
+          word = λ own same.
+              let is_own : bits ≡ own = cc only same in
+              inr (grind_qf only kind, rw (← is_own) (right_here run now at _));
+          float = λ never. absurd (cc only never);
+          variables = λ variable.
+              let other : is_set_of variable here ≡ false = grind_qf only kind in rw other;
+          incoming = inl λ _. refl;
+        }))
+
+  pub makes_float :
+      IsFloatConstant text here
+      → IsWord text order count cells here.a (bits_of (text.op here.a))
+      → Does text order count cells (Effect.Gives Cell.Float)
+  makes_float it is_word run now at =
+      let later : eqb here.a 0 ≡ false = grind_qf only it.source.0 in
+      (given run now at (float_of text here),
+        stores run now at _ (rw it.kind.0)
+          (to_float_result run.program run.placement now run.symbol here it.kind.0
+            ∙ rw (it.kind.2, (is_word run now at).0, (is_word run now at).1, later))
+          (rw (it.kind.0, it.kind.1)),
+        advances run now at _ _ (record {
+          others = refl;
+          values = elsewhere run now at _;
+          word = λ _ never. absurd (cc only never);
+          float = λ _. right_here run now at _;
+          variables = λ _. refl;
+          incoming = inl λ _. refl;
+        }))
+
+  -- ## Runs
+
+  mod _ (reached : IsReached text order count cells) where
+    pub goes_on : (cell : Cell)
+        → Does text order count cells (Effect.Gives cell)
+        → IsReached text order (suc count) (changed cells count cell)
+    goes_on _ does run =
+        let (now, slides, at) = reached run in
+        let (later, is_move, still) = does run now at in
+        (later, slides_then _ _ _ slides (steps is_move stays), still)
+
+    landed : (run : Run text order) (now : State) (to : ℕ)
+        → Holds text run cells now
+        → Holds text run cells (record (onward run.program run.placement now) { position = to })
+    landed _ _ _ holds = record {
+      flags = holds.flags;
+      outside = holds.outside;
+      words = holds.words;
+      floats = holds.floats;
+      variables = holds.variables;
+    }
+
+    pub hops : (label landing : ℕ)
+        → Does text order count cells (Effect.Jumps label)
+        → (count < landing) × (landing < text.len)
+        → is_label label (text.op (text.start + landing)) ≡ true
+        → IsReached text order landing cells
+    hops label landing (_, does) (ahead, within) is_it run =
+        let (now, slides, at) = reached run in
+        let to = text.start + landing in
+        let lands : target run.program now.position label ≡ some to =
+          lands_ahead run.program run.is_shaped now.position label to
+            (omega only (at.position, ahead))
+            (rw (run.is_shown.ops to (omega only within)) is_it) in
+        (record (onward run.program run.placement now) { position = to },
+          slides_then _ _ _ slides
+            (steps (some-injective _ _ (rw lands at (does run now at))) stays),
+          record {
+            position = refl;
+            holds = landed run now to at.holds;
+            rest = λ index late. at.rest index (omega only (late, ahead));
+            is_cleared = λ _ _ _. refl;
+          })
+
+    pub leaves : (label : ℕ)
+        → Does text order count cells (Effect.Jumps label)
+        → Finishes text order cells (End.Leaves label)
+    leaves label (is_jump, does) run =
+        let (now, slides, at) = reached run in
+        let (to, lands) =
+          run.is_shaped.jumps_land label now.position (rw (is_here run now at) is_jump) in
+        (record (onward run.program run.placement now) { position = to },
+          slides_then _ _ _ slides
+            (steps (some-injective _ _ (rw lands at (does run now at))) stays),
+          landed run now to at.holds, λ _ _. refl, (text.start + count, omega only inside, is_jump,
+          rw at.position at lands))
+
+mod _ (text : Text) (order : Order) where
+  pub begins : IsReached text order 0 λ _. Cell.Empty
+  begins run = (run.first, stays,
+      record {
+        position = omega only run.starts.0;
+        holds = record {
+          flags = (refl, refl, refl, refl, refl, refl);
+          outside = λ _ _. refl;
+          words = λ _ _ never. absurd (cc only never);
+          floats = λ _ never. absurd (cc only never);
+          variables = λ variable. rw (none_held text variable text.len);
+        };
+        rest = λ _ _. refl;
+        is_cleared = λ never. absurd (omega only never);
+      })
+
+  pub falls_out :
+      (cells : Cells) → IsReached text order text.len cells → Finishes text order cells End.Falls
+  falls_out _ reached run =
+      let (now, slides, at) = reached run in
+      (now, slides, at.holds, at.is_cleared run.is_shown.fits.1, at.position)

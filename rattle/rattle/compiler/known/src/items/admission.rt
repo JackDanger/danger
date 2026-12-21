@@ -1,0 +1,497 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The one test of what is borrow checked and then lowered.
+
+ghost { from Rattle.body.specs.Admission use IsTyped };
+ghost { from Rattle.body.specs.Internal.Testing use AreStructured };
+ghost { from Rattle.body.specs.Ranges use HasFrame, IsInRange };
+ghost { from Rattle.body.specs.Structure use IsPlanned, IsStructured };
+ghost {
+  from Rattle.known.specs.Admissible use AreAdmissible, CanBeLowered, IsAdmissibleItem, IsGoodView
+};
+ghost { from Rattle.known.specs.Admitting use IsAdmitted };
+ghost { from Rattle.known.specs.Bodies use bodies_of };
+ghost {
+  from Rattle.known.specs.Handles use
+    AreOn, IsOn, SeesLibrary, awaits_in, function_in, functions_in, may_await
+};
+ghost { from Rattle.known.specs.Passing use Passed as Passed_ };
+ghost { from Rattle.known.specs.World use IsSound };
+ghost { from Rattle.types.specs.Internal.Library use MarksLibrary };
+ghost { from Rattle.types.specs.Internal.LocalIndex use IsIndexOf };
+ghost { from Rattle.types.specs.Internal.Marks use marks_of };
+ghost { from Rattle.types.specs.Items use lang_id };
+ghost { from Rattle.types.specs.Checks.Locals use MayComeFirst };
+ghost { from Rattle.types.specs.Layout.Lookup use item_at };
+ghost { from Rattle.types.specs.Closure.Mentions use methods_of };
+ghost { from Rattle.types.specs.Checks.Reachable use HasLibrary, IsGood, has_passed };
+ghost { from Rattle.types.specs.Checks.Tested use StayMarked, is_marked };
+ghost { from Rattle.types.specs.Views use real_count, world_of };
+ghost { from RattleLemmas.Options use IfSome, IsSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.List use map };
+
+use super::handles::{Body, Coroutine, Declared, Function, InView, Source};
+use super::{Admitted, Listing, Marks, admit, are_in_range};
+use base::ItemId;
+use body::{Ranged, RangedCoroutine, is_planned};
+use types::{Item, ItemKind, Items, LocalIndex, Tested, View, may_come_first, real_count};
+
+#[derive(Drop)]
+pub struct Admission<'a> {
+    /// For the borrow checker.
+    pub checked: Admitted<'a>,
+    pub view: InView<'a>,
+    /// In the order of the sources.
+    pub bodies: Vec<(ItemId, Body<'a>)>,
+}
+
+/// `marks` is where the handles find what was tested, and `listing` how they find `local`'s items.
+/// `None` if an earlier pass is at fault.
+pub fn admit_all<'a, 't: 'a>(
+    tested: &mut Tested<'t>,
+    marks: &'a mut Marks,
+    listing: &'a mut Listing,
+    local: &'a [Item],
+    sources: &[(ItemId, Source<'a>)],
+) -> Option<Admission<'a>>
+    requires { All (λ it. IsInRange (function_in it.1)) sources.now }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures checked {
+        IfSome result λ it.
+          Passed_ it.checked
+          × (it.checked.items.now ≡ tested.old.items.now)
+          × (it.checked.local.now ≡ local.now)
+    }
+    ensures view {
+        IfSome result
+          λ it. (it.view.items.now ≡ tested.old.items.now) × (it.view.local.now ≡ local.now)
+    }
+    ensures count { IfSome result λ it. length it.bodies ≡ length sources.now }
+    ensures bodies {
+        IfSome result λ it. AreOn tested.old.items.now local.now sources.now it.bodies
+    }
+    ensures accepts {
+        (good : _) → AreAdmissible tested.old.items.now good local.now sources.now → IsSome result
+    }
+    ensures admissible {
+        IfSome result λ _.
+          AreAdmissible tested.old.items.now
+            (has_passed tested.old.items.now (marks_of tested.new))
+            local.now sources.now
+    }
+{
+    if !reach_library(tested, local) {
+        return None;
+    }
+    let checked = admit(
+        tested,
+        listing,
+        local,
+        &functions_of(sources),
+        &awaits_in(sources),
+    )?;
+    *marks = tested.marks();
+    let index = checked.index();
+    let view = in_view(tested.items(), marks, local, index)?;
+
+    let bodies = handles_on(view, tested.view(local).indexed(index), &checked, sources)?;
+    Some(Admission {
+        checked,
+        view,
+        bodies,
+    })
+}
+
+/// Like [`admit_all`], for bodies that no proof comes with.
+pub fn admit_unproved<'a, 't: 'a>(
+    tested: &mut Tested<'t>,
+    marks: &'a mut Marks,
+    listing: &'a mut Listing,
+    local: &'a [Item],
+    sources: &[(ItemId, Source<'a>)],
+) -> Option<Admission<'a>>
+    ensures { IfSome result λ it. length it.bodies ≡ length sources.now }
+{
+    if are_in_range(&functions_of(sources)) {
+        admit_all(tested, marks, listing, local, sources)
+    } else {
+        None
+    }
+}
+
+/// For an item of the crate, or of a dependency.
+pub fn admit_item<'a, 't: 'a>(
+    tested: &mut Tested<'t>,
+    marks: &'a mut Marks,
+    id: ItemId,
+) -> Option<Declared<'a>>
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures found {
+        IfSome result λ it.
+          (it.items.now ≡ tested.old.items.now)
+          × (it.local.now ≡ [])
+          × (world_of tested.old.items.now [] id ≡ Some it.item.now)
+    }
+    ensures accepts { (good : _) → IsAdmissibleItem tested.old.items.now good id → IsSome result }
+    ensures admissible {
+        IfSome result λ _.
+          IsAdmissibleItem tested.old.items.now
+            (has_passed tested.old.items.now (marks_of tested.new))
+            id
+    }
+{
+    let methods = methods_of(tested.items().find(id)?);
+    if !tested.reach(id) || !see_all(tested, methods) {
+        return None;
+    }
+    let view = view_of_crate(tested, marks)?;
+    let item = view.erasable(id)?;
+    if view.are_erasable(methods) {
+        Some(view.declared(item))
+    } else {
+        None
+    }
+}
+
+fn methods_of(item: &Item) -> &[ItemId]
+    ensures { result.now ≡ methods_of item.now.kind }
+{
+    match item.kind() {
+        ItemKind::Trait(it) => it.methods(),
+        _ => &[],
+    }
+}
+
+fn see_all(tested: &mut Tested<'_>, ids: &[ItemId]) -> bool
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures seen {
+        IsTrue result
+        → All (λ id. IsTrue (is_marked tested.old.items.now (marks_of tested.new) id)) ids.now
+    }
+    ensures complete {
+        (good : _)
+        → IsGood tested.old.items.now good
+        → All (λ id. IsTrue (good id)) ids.now
+        → IsTrue result
+    }
+{
+    for &id in ids {
+        if !tested.reach(id) {
+            return false;
+        }
+    }
+    true
+}
+
+/// For what lowering makes from the library alone.
+pub fn view_of_crate<'a, 't: 'a>(
+    tested: &mut Tested<'t>,
+    marks: &'a mut Marks,
+) -> Option<InView<'a>>
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures view {
+        IfSome result λ it.
+          (it.items.now ≡ tested.old.items.now)
+          × (it.local.now ≡ [])
+          × (it.marks.now.value ≡ marks_of tested.new)
+    }
+    ensures accepts { (good : _) → IsGoodView tested.old.items.now good [] → IsSome result }
+    ensures good {
+        IfSome result λ _.
+          IsGoodView tested.old.items.now (has_passed tested.old.items.now (marks_of tested.new)) []
+    }
+{
+    view_by(tested, marks, &[], LocalIndex::none())
+}
+
+/// With items that functions add.
+pub fn view_with<'a, 't: 'a>(
+    tested: &mut Tested<'t>,
+    marks: &'a mut Marks,
+    listing: &'a mut Listing,
+    local: &'a [Item],
+) -> Option<InView<'a>>
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures view {
+        IfSome result λ it.
+          (it.items.now ≡ tested.old.items.now)
+          × (it.local.now ≡ local.now)
+          × (it.marks.now.value ≡ marks_of tested.new)
+    }
+    ensures accepts { (good : _) → IsGoodView tested.old.items.now good local.now → IsSome result }
+    ensures good {
+        IfSome result λ _.
+          IsGoodView tested.old.items.now
+            (has_passed tested.old.items.now (marks_of tested.new))
+            local.now
+    }
+{
+    let (index, _) = listing.fill(local);
+    view_by(tested, marks, local, index)
+}
+
+fn view_by<'a, 't: 'a>(
+    tested: &mut Tested<'t>,
+    marks: &'a mut Marks,
+    local: &'a [Item],
+    index: LocalIndex<'a>,
+) -> Option<InView<'a>>
+    requires { IsIndexOf index local.now }
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures view {
+        IfSome result λ it.
+          (it.items.now ≡ tested.old.items.now)
+          × (it.local.now ≡ local.now)
+          × (it.marks.now.value ≡ marks_of tested.new)
+    }
+    ensures accepts { (good : _) → IsGoodView tested.old.items.now good local.now → IsSome result }
+    ensures good {
+        IfSome result λ _.
+          IsGoodView tested.old.items.now
+            (has_passed tested.old.items.now (marks_of tested.new))
+            local.now
+    }
+{
+    if !reach_library(tested, local) || !super::reaching::is_sound(tested, local) {
+        return None;
+    }
+    *marks = tested.marks();
+    in_view(tested.items(), marks, local, index)
+}
+
+fn functions_of<'a>(sources: &[(ItemId, Source<'a>)]) -> Vec<(ItemId, &'a body::Function)>
+    ensures { functions_in sources.now ≡ map (λ it. (it.0, it.1.now)) result }
+{
+    let mut functions = Vec::with_capacity(sources.len());
+    for &(id, source) in sources {
+        functions.push((id, function_in(source)));
+    }
+    functions
+}
+
+fn function_in<'a>(source: Source<'a>) -> &'a body::Function
+    ensures { result.now ≡ function_in source }
+{
+    match source {
+        Source::Function(it) => it,
+        Source::Coroutine(it) => it.function(),
+    }
+}
+
+fn awaits_in(sources: &[(ItemId, Source<'_>)]) -> Vec<bool>
+    ensures { result ≡ awaits_in sources.now }
+{
+    let mut awaits = Vec::with_capacity(sources.len());
+    for &(_, source) in sources {
+        awaits.push(may_await(source));
+    }
+    awaits
+}
+
+fn may_await(source: Source<'_>) -> bool
+    ensures { result ≡ may_await source }
+{
+    matches!(source, Source::Coroutine(_))
+}
+
+/// `fast` finds the same items, and recalls those that were tested last.
+fn handles_on<'a>(
+    view: InView<'a>,
+    fast: View<'_>,
+    checked: &Admitted<'a>,
+    sources: &[(ItemId, Source<'a>)],
+) -> Option<Vec<(ItemId, Body<'a>)>>
+    requires fast { (fast.items.now ≡ view.items.now) × (fast.local.now ≡ view.local.now) }
+    requires same { bodies_of checked.now.bodies ≡ functions_in sources.now }
+    requires admitted {
+        IsAdmitted view.items.now view.marks.now.value view.local.now checked.now.inherited
+          checked.now.bodies
+    }
+    requires structured {
+        AreStructured
+          (world_of view.items.now view.local.now)
+          (lang_id view.items.now)
+          checked.now.bodies
+          (awaits_in sources.now)
+    }
+    ensures count { IfSome result λ it. length it ≡ length sources.now }
+    ensures on {
+        IfSome result λ it. AreOn view.items.now view.local.now sources.now it
+    }
+    ensures exactly {
+        IsSome result
+        ↔ All (λ it. CanBeLowered view.items.now view.local.now it.1) sources.now
+    }
+{
+    let mut bodies = Vec::with_capacity(sources.len());
+    for index in 0..sources.len() {
+        let (id, source) = sources[index];
+        bodies.push((id, handle_on(view, fast, checked.body(index).1, source)?));
+    }
+    Some(bodies)
+}
+
+fn handle_on<'a>(
+    view: InView<'a>,
+    fast: View<'_>,
+    ranged: Ranged<'a>,
+    source: Source<'a>,
+) -> Option<Body<'a>>
+    requires fast { (fast.items.now ≡ view.items.now) × (fast.local.now ≡ view.local.now) }
+    requires same { ranged.function.now ≡ function_in source }
+    requires typed {
+        IsTyped view.items.now view.marks.now.value view.local.now ranged.function.now
+    }
+    requires structured {
+        IsStructured
+          (world_of view.items.now view.local.now)
+          (lang_id view.items.now)
+          ranged.function.now
+          (may_await source)
+    }
+    ensures on { IfSome result (IsOn view.items.now view.local.now source) }
+    ensures exactly {
+        IsSome result ↔ CanBeLowered view.items.now view.local.now source
+    }
+{
+    match source {
+        Source::Function(_) => Some(Body::Function(function_on(view, ranged))),
+        Source::Coroutine(it) => Some(Body::Coroutine(coroutine_on(view, fast, ranged, it)?)),
+    }
+}
+
+fn function_on<'a>(view: InView<'a>, body: Ranged<'a>) -> Function<'a>
+    requires typed {
+        IsTyped view.items.now view.marks.now.value view.local.now body.function.now
+    }
+    requires structured {
+        IsStructured
+          (world_of view.items.now view.local.now)
+          (lang_id view.items.now)
+          body.function.now false
+    }
+    ensures {
+        (result.items.now ≡ view.items.now)
+        × (result.local.now ≡ view.local.now)
+        × (result.body.function.now ≡ body.function.now)
+    }
+{
+    Function {
+        items: view.items,
+        marks: view.marks,
+        local: view.local,
+        index: view.index,
+        body,
+    }
+}
+
+fn coroutine_on<'a>(
+    view: InView<'a>,
+    fast: View<'_>,
+    ranged: Ranged<'a>,
+    it: &'a body::Coroutine,
+) -> Option<Coroutine<'a>>
+    requires fast { (fast.items.now ≡ view.items.now) × (fast.local.now ≡ view.local.now) }
+    requires same { ranged.function.now ≡ it.now.function }
+    requires typed {
+        IsTyped view.items.now view.marks.now.value view.local.now ranged.function.now
+    }
+    requires structured {
+        IsStructured
+          (world_of view.items.now view.local.now)
+          (lang_id view.items.now)
+          ranged.function.now true
+    }
+    ensures value {
+        IfSome result λ made.
+          (made.items.now ≡ view.items.now)
+          × (made.local.now ≡ view.local.now)
+          × (made.body.coroutine.now ≡ it.now)
+    }
+    ensures exactly {
+        IsSome result
+        ↔ HasFrame it.now
+          × IsPlanned
+              (world_of view.items.now view.local.now)
+              (lang_id view.items.now)
+              it.now
+    }
+{
+    let body = RangedCoroutine::over(ranged, it)?;
+    if !is_planned(fast, it, ranged) {
+        return None;
+    }
+    Some(Coroutine {
+        items: view.items,
+        marks: view.marks,
+        local: view.local,
+        index: view.index,
+        body,
+    })
+}
+
+fn in_view<'a>(
+    items: &'a Items,
+    marks: &'a Marks,
+    local: &'a [Item],
+    index: LocalIndex<'a>,
+) -> Option<InView<'a>>
+    requires indexed { IsIndexOf index local.now }
+    requires sound { IsSound items.now marks.now.value local.now }
+    requires library { SeesLibrary items.now marks.now.value local.now }
+    ensures value {
+        IfSome result
+          λ it. (it.items.now ≡ items.now) × (it.marks.now ≡ marks.now) × (it.local.now ≡ local.now)
+    }
+    ensures exactly {
+        IsSome result
+        ↔ All (MayComeFirst items.now) (take (real_count local.now) local.now)
+          × All (λ it. item_at items.now it.path.id ≡ None) (drop (real_count local.now) local.now)
+    }
+{
+    if may_come_first(items, local) && are_fresh(items, &local[real_count(local)..]) {
+        Some(InView {
+            items,
+            marks,
+            local,
+            index,
+        })
+    } else {
+        None
+    }
+}
+
+fn are_fresh(items: &Items, added: &[Item]) -> bool
+    ensures { IsTrue result ↔ All (λ it. item_at items.now it.path.id ≡ None) added.now }
+{
+    for item in added {
+        if items.find(item.id()).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+fn reach_library(tested: &mut Tested<'_>, local: &[Item]) -> bool
+    ensures items { tested.new.items.now ≡ tested.old.items.now }
+    ensures kept { StayMarked tested.old.items.now (marks_of tested.old) (marks_of tested.new) }
+    ensures seen {
+        IsTrue result → SeesLibrary tested.old.items.now (marks_of tested.new) local.now
+    }
+    ensures marked { IsTrue result → MarksLibrary tested.old.items.now (marks_of tested.new) }
+    ensures complete {
+        (good : _)
+        → IsGood tested.old.items.now good
+        → HasLibrary tested.old.items.now good
+        → IsTrue result
+    }
+{
+    tested.reach_library()
+}

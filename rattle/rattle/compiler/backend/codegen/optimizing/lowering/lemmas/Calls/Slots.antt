@@ -1,0 +1,297 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Values in their own general registers are passed, returned and received as they are.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Operand as Word
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Calls.Handing use has_image
+from Rattle.o3_rules.specs.Lemmas.Calls.Passings use passed_as_its_type
+from Rattle.o3_rules.specs.Lemmas.Calls.Places use places_of-append
+from Rattle.o3_rules.specs.Lemmas.Values.Bytes use byte_of_two
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use image_of_typed
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use is_read, typed_size
+from Rattle.o3_tracking.specs.Activation use Activation
+from Rattle.o3_tracking.specs.Admitting use is_closed
+from Rattle.o3_tracking.specs.Arguments use
+    ArePassedIn, IsPassedIn, places_for, places_of, result_places
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, size_in, this, types
+use Rattle.o3_tracking.specs.Operands as Tracked
+from Rattle.o3_tracking.specs.Words use AreDirect, Every, Has, IsResult, Sent
+from Rattle.to_mid.specs.Internal.Calls use in_so_many, in_words
+from Rattle.to_mid.specs.Internal.Calls.Plain use HasSlot, HaveSlots
+from Rattle.to_mid.specs.Internal.Statements use
+    Fits, IsReady, operand_type, second_word, types_of, word_for, words_for, words_in
+from Rattle.to_mid.specs.Internal.Words.Kinds use covers_slot
+from Rattle.to_mid.specs.Internal.Words.Pairs use pair_byte
+from Rattle.to_mid.specs.Lemmas.Building.Lists use both
+from Rattle.to_mid.specs.Lemmas.Calls.Passing use has_room, slot_is_direct, words_return
+from Rattle.to_mid.specs.Lemmas.Values.Slots use is_in_pair, same_type
+from Rattle.to_mid.types use function-Lowering as Lowering
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Taken, after_argument, after_arguments, by_address, direct_passing, direct_returning,
+    in_word, none_taken, type_of, word_bytes
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Expressions use read
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value
+from native.Bool use ltb
+from native.List use length, take
+from std.Bool use true
+from std.List use List, [], append-nil, map, map-append, ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Up to two words
+
+pub byte_of_pair :
+    (low high i : ℕ) → low < 2 ^ 64 → word_bytes (low + 2 ^ 64 * high) i ≡ pair_byte low high i
+byte_of_pair low high i small =
+    by_test (ltb i 8) (λ early. rw early ((byte_of_two low high i small).0 (grind_qf only early)))
+      λ late.
+        let whole : i ≡ 8 + (i - 8) = grind_qf only late in
+        rw late
+          (ap (word_bytes (low + 2 ^ 64 * high)) whole ∙ (byte_of_two low high (i - 8) small).1)
+
+pub in_registers : (count : ℕ) → ¬ (in_so_many count ≡ by_address)
+in_registers zero never = cc only never
+in_registers (suc zero) never = cc only never
+in_registers (suc (suc _)) never = cc only never
+
+pub room_in_words : (count size : ℕ) (passing : Passing)
+    → in_so_many count ≡ passing
+    → (¬ (passing ≡ by_address) → size ≤ 8 * length (places_for passing none_taken))
+    → size ≤ 8 * length (places_for (in_so_many count) none_taken)
+room_in_words count _ _ same room = rw same (room λ lent. in_registers count (same ∙ lent))
+
+mod _ {A : Type 0} (first second : A) where
+  pub as_many_results : (count : ℕ)
+      → length (take count [ first, second ]) ≡ length (result_places (in_so_many count))
+  as_many_results zero = refl
+  as_many_results (suc zero) = refl
+  as_many_results (suc (suc zero)) = refl
+  as_many_results (suc (suc (suc _))) = refl
+
+  places_of_some : (count : ℕ) (taken : Taken)
+      → (places_of (in_words (take count [ first, second ])) taken
+          ≡ places_for (in_so_many count) taken)
+        × (after_arguments (in_words (take count [ first, second ])) taken
+            ≡ after_argument (in_so_many count) taken)
+  places_of_some zero _ = (refl, refl)
+  places_of_some (suc zero) _ = (refl, refl)
+  places_of_some (suc (suc zero)) _ = (refl, refl)
+  places_of_some (suc (suc (suc _))) _ = (refl, refl)
+
+-- The words serve as an argument, and as a result.
+abbrev pub IsGiven : Activation → MirState → Bytes → Value → Passing → List ℕ → Type 0
+IsGiven call now bytes value passing words =
+    IsPassedIn call now bytes passing value words
+    × ((address : ℕ)
+        → IsResult call now bytes (Sent (result_places passing) words) Every passing address value)
+
+mod _ (call : Activation) (now : MirState) (bytes : Bytes) (value : Value) (regs : Regs)
+    (low high : Word) (size : ℕ)
+    (has : (actual : ℕ → ℕ)
+      → ((i : ℕ) → i < size → actual i ≡ pair_byte (operand regs low) (operand regs high) i)
+      → Has call now bytes value actual)
+    (small : 0 < size → operand regs low < 2 ^ 64) where
+  two_words : Has call now bytes value (word_bytes (operand regs low + 2 ^ 64 * operand regs high))
+  two_words = has _ λ i inside. byte_of_pair _ _ i (small (omega only inside))
+
+  some_words : (count : ℕ)
+      → size ≤ 8 * length (places_for (in_so_many count) none_taken)
+      → IsGiven call now bytes value
+          (in_so_many count)
+          (map (operand regs) (take count [ low, high ]))
+  some_words zero fits = (refl, λ _ _. has _ λ _ inside. absurd (omega only (inside, fits)))
+  some_words (suc zero) fits =
+      let it =
+        has (word_bytes (operand regs low))
+          λ i inside. let early : ltb i 8 ≡ true = grind_qf only (inside, fits) in rw early in
+      (it, λ _. (_, refl, it))
+  some_words (suc (suc zero)) _ = (two_words, λ _. (_, refl, (_, refl, two_words)))
+  some_words (suc (suc (suc _))) _ = (two_words, λ _. (_, refl, (_, refl, two_words)))
+
+-- ## Operands
+
+both_read : {A B : Type 0} (f : A → Option B) (first : A) (rest : List A) (all_read : List B)
+    → traverse f (first ∷ rest) ≡ some all_read
+    → (value : B) × (values : List B) × (all_read ≡ value ∷ values)
+      × (f first ≡ some value)
+      × (traverse f rest ≡ some values)
+both_read f first rest _ found =
+    let (value, is_first, more) = bind_found (f first) _ found in
+    let (values, are_rest, same) = bind_found (traverse f rest) _ more in
+    (value, values, cc only same, is_first, are_rest)
+
+mod _ {pass : Lowering} {it : Run} {graph : Graph} (fits : Fits it graph pass) where
+  abbrev pub passing_of : Value → Passing
+  passing_of value = direct_passing it.context.declarations (type_of value)
+
+  abbrev pub returning_of : Value → Passing
+  returning_of value = direct_returning it.context.declarations (type_of value)
+
+  pub slot_passing : (ty : Mir.Ty) (value : Value)
+      → covers_slot pass.layouts.now ty ≡ true
+      → has_type it.context value ty ≡ true
+      → let passing = in_so_many (words_in pass.layouts.now ty) in
+        (passing ≡ passing_of value)
+        × (size_in it.context (some ty) ≤ 8 * length (places_for passing none_taken))
+  slot_passing ty value covered is_typed =
+      let (_, _, _, has_layout, _) = image_of_typed it.context value ty is_typed in
+      let (own, is_concrete, _) =
+        bind_found (concrete it.context ty) (layout_of it.context.declarations) has_layout in
+      let same =
+        slot_is_direct it.context (is_for_x86 it) pass.layouts.now fits.is_sound ty own covered
+          is_concrete
+        ∙ sym (passed_as_its_type it.context value ty own is_typed is_concrete).direct in
+      (same,
+        rw (← typed_size it.context ty value is_typed) (
+          room_in_words (words_in pass.layouts.now ty) _ _ same
+            (has_room it.context (is_for_x86 it) (type_of value))))
+
+  abbrev count_of : Operand → ℕ
+  count_of source = words_in pass.layouts.now (operand_type (types_of pass) (operand_of source))
+
+  abbrev words_of : Operand → List Word
+  words_of source =
+      take (count_of source) [ word_for source, second_word (length (types_of pass)) source ]
+
+  mod _ {scope : Scope} {known : Known} {now : MirState}
+      (settled : IsSettled it scope known now) where
+    mod _ (source : Operand) (value : Value) (has_slot : HasSlot pass source)
+        (closed : is_closed it.plan.is_open (operand_of source) ≡ true)
+        (found : read it.context known.locals (operand_of source) ≡ some value) where
+      is_typed : has_type it.context value (operand_type (types_of pass) (operand_of source)) ≡ true
+      is_typed =
+          rw (same_type fits (operand_of source) closed)
+            (is_read (operand_of source) value (is_for_x86 it) settled found).is_typed
+
+      pub operand_passing : in_so_many (count_of source) ≡ passing_of value
+      operand_passing = (slot_passing _ value has_slot.0 is_typed).0
+
+      in_own_words :
+          IsReady pass
+          → (regs : Regs) (bytes : Bytes) → Shows it known now regs bytes
+          → IsGiven
+              (this it)
+              now bytes value
+              (passing_of value)
+              (map (operand regs) (words_of source))
+      in_own_words ready regs bytes shows =
+          let pair =
+            is_in_pair fits source value ready settled shows closed found has_slot.0 has_slot.1 in
+          let own = is_read (operand_of source) value (is_for_x86 it) settled found in
+          let size =
+            typed_size it.context (Tracked.operand_type (types it) (operand_of source)) value
+              own.is_typed in
+          rw (← operand_passing) (
+            some_words (this it) now bytes value regs (word_for source) _ _
+              (λ actual same. has_image it now bytes value _ actual own.is_image λ i inside.
+                let within = subst (λ total. i < total) size inside in
+                rw (same i within) (pair.each i within))
+              pair.are_words.0 (count_of source)
+              (rw (← same_type fits (operand_of source) closed)
+                (slot_passing _ value has_slot.0 is_typed).1))
+
+      pub slot_is_given :
+          IsReady pass
+          → (regs : Regs) (bytes : Bytes) → Shows it known now regs bytes
+          → IsGiven
+              (this it)
+              now bytes value
+              (passing_of value)
+              (map (operand regs) (words_for pass.layouts.now (types_of pass) [ source ]))
+      slot_is_given ready regs bytes shows =
+          rw (append-nil (words_of source)) (in_own_words ready regs bytes shows)
+
+      pub slot_returns : returning_of value ≡ passing_of value
+      slot_returns =
+          sym (words_return it.context.declarations (type_of value) _ operand_passing)
+          ∙ operand_passing
+
+      pub as_many_words :
+          length (words_for pass.layouts.now (types_of pass) [ source ])
+          ≡ length (result_places (passing_of value))
+      as_many_words =
+          rw (append-nil (words_of source), ← operand_passing)
+            (as_many_results (word_for source) _ (count_of source))
+
+    abbrev pub AreRead : List Operand → List Value → Type 0
+    AreRead sources values =
+        HaveSlots pass sources
+        × (all (is_closed it.plan.is_open) (map operand_of sources) ≡ true)
+        × (traverse (read it.context known.locals) (map operand_of sources) ≡ some values)
+
+    pub slots_are_passed :
+        IsReady pass
+        → (regs : Regs) (bytes : Bytes) → Shows it known now regs bytes
+        → (sources : List Operand) (values : List Value) → AreRead sources values
+        → ArePassedIn
+            (this it)
+            now bytes
+            (map passing_of values)
+            values
+            (map (operand regs) (words_for pass.layouts.now (types_of pass) sources))
+    slots_are_passed _ _ _ _ [] values (_, _, found) =
+        let empty : values ≡ [] = cc only found in rw empty refl
+    slots_are_passed ready regs bytes shows (source ∷ rest) all_read (slots, closed, found) =
+        let (value, values, same, first, others) =
+          both_read (read it.context known.locals) (operand_of source) (map operand_of rest)
+            all_read found in
+        let (own, later) = both closed in
+        let more = words_for pass.layouts.now (types_of pass) rest in
+        rw same (map (operand regs) (words_of source), map (operand regs) more,
+          map-append (operand regs) (words_of source) more,
+          (in_own_words source value slots.0 own first ready regs bytes shows).0,
+          slots_are_passed ready regs bytes shows rest values (slots.1, later, others))
+
+    pub places_of_slots : (sources : List Operand) (values : List Value) (taken : Taken)
+        → AreRead sources values
+        → places_of (in_words (words_for pass.layouts.now (types_of pass) sources)) taken
+          ≡ places_of (map passing_of values) taken
+    places_of_slots [] values _ (_, _, found) = let empty : values ≡ [] = cc only found in rw empty
+    places_of_slots (source ∷ rest) all_read taken (slots, closed, found) =
+        let (value, values, same, first, others) =
+          both_read (read it.context known.locals) (operand_of source) (map operand_of rest)
+            all_read found in
+        let (own, later) = both closed in
+        let more = words_for pass.layouts.now (types_of pass) rest in
+        let passing = operand_passing source value slots.0 own first in
+        let (places, after) =
+          places_of_some (word_for source) (second_word (length (types_of pass)) source)
+            (count_of source) taken in
+        rw same (
+          ap (λ passings. places_of passings taken)
+            (map-append (λ _. in_word) (words_of source) more)
+          ∙ places_of-append (in_words (words_of source)) (in_words more) taken
+          ∙ ap₂ (λ start next. start ++ places_of (in_words more) next) places after
+          ∙ rw passing (
+              ap (places_for (passing_of value) taken ++◌) (
+                places_of_slots rest values (after_argument (passing_of value) taken)
+                  (slots.1, later, others))))
+
+    pub slots_are_direct : (sources : List Operand) (values : List Value)
+        → AreRead sources values
+        → AreDirect (map passing_of values)
+    slots_are_direct [] values (_, _, found) =
+        let empty : values ≡ [] = cc only found in rw empty tt
+    slots_are_direct (source ∷ rest) all_read (slots, closed, found) =
+        let (value, values, same, first, others) =
+          both_read (read it.context known.locals) (operand_of source) (map operand_of rest)
+            all_read found in
+        let (own, later) = both closed in
+        let passing = operand_passing source value slots.0 own first in
+        rw same (rw (← passing) (in_registers (count_of source)),
+          slots_are_direct rest values (slots.1, later, others))

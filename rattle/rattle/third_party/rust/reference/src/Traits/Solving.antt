@@ -1,0 +1,229 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- Which candidate meets a goal, and what an associated type is. The rule is `choose`.
+
+from RattleReference.Names.Items use Generics, Items, an_alias, held_fuel, item, no_item
+from RattleReference.Names.Queries use auto_traits, bound_behind, is_among, member, trait_of
+from RattleReference.Prelude use
+    Bool, List, Option, Result, [], all, any, attempt, distinct, done, false, filter, filter_map,
+    find, for_each, get, get_or, invalid, is_empty, is_some, length, lift, map, modify, no_fuel,
+    none, not, only_if, position, pure, require, skip, some, spells, starting_from, suc, take, true,
+    try_flat_map, try_map, undecided, unwrap_or, when, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌+◌, ◌<◌,
+    ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Traits.Candidates use
+    Candidate, candidates, demand, normalize, normalize_bound, postpone
+from RattleReference.Traits.Environments use
+    Fact, ParamEnv, Witness, about, as_facts, built_in, by_impl, declared_of, given, requirements,
+    subject, with_supertraits
+from RattleReference.Traits.Rivals use check_rivals, reopened
+from RattleReference.Traits.Unification use
+    Infer, Inference, has_unknown, no_inference, resolve, unify
+from RattleReference.Types use
+    Bound, Ty, closure_ty, coroutine_ty, equation, fold, function_ty, has_head, is_unknown, leaf,
+    mentions, node, of_dyn, of_hole, of_projection, of_trait, of_unknown, parts, same, shape,
+    substitute, unit
+
+abbrev take_pending : Infer (List Bound)
+take_pending = do state ← get; modify λ it. record it { pending = [] }; pure state.pending
+
+-- Gives what the action would do, and leaves no trace.
+abbrev probe : {A : Type 0} → Infer A → Infer (Option (A × Inference))
+probe action = do attempt (starting_from (← get) action)
+
+abbrev blank_unknowns : Ty → Ty
+blank_unknowns =
+    fold λ top below. elim top [ of_unknown _ _ ↦ leaf of_hole | other ↦ shape other below ]
+
+abbrev trait_goal : Items → Bound → Bound
+trait_goal items (equation projection _) = bound_behind items projection
+trait_goal _ goal = goal
+
+-- One goal. Those `above` are waiting for it, and `recur` is `solve_pending` with less fuel.
+mod _ (env : ParamEnv) (above : List Bound) (recur : (above : List Bound) → Infer Unit) where
+  -- Solves only the goals that the action demands.
+  abbrev solve_nested : {A : Type 0} (waiting : List Bound) → Infer A → Infer A
+  solve_nested waiting action = do
+    others ← take_pending
+    result ← action
+    recur waiting
+    modify λ it. record it { pending = others ++ it.pending }
+    pure result
+
+  abbrev normalize_facts : List Fact → Infer (List Fact)
+  normalize_facts facts = try_map facts λ fact. do
+    bound ← solve_nested above (normalize_bound env fact.bound)
+    pure (record fact { bound = (← resolve bound) })
+
+  abbrev declared_for : (goal : Bound) → Infer (List Fact)
+  declared_for goal = do
+    let is_relevant = λ (it : Fact). has_head (of_trait (trait_of env.items it.bound).id) goal
+    normalize_facts (filter is_relevant (← declared_of env.items (subject goal)))
+
+  -- What follows from each candidate that may hold. There is no verdict if an impl's bounds can each
+  -- hold, but disagree about an unknown.
+  abbrev winnow : Bound → List Candidate → Infer (List (Witness × Inference))
+  winnow goal rank = try_flat_map rank λ candidate. do
+    let waiting : List Bound = blank_unknowns goal ∷ above
+    let one_by_one = candidate >> take_pending >>= λ needs. for_each needs λ need. do
+      require (is_some (← probe (solve_nested waiting (postpone need)))) "a bound doesn't hold"
+    elim (← probe (solve_nested waiting candidate)) [
+      | some outcome ↦ pure [ outcome ]
+      | none ↦ do
+        when (has_unknown goal)
+            do when (is_some (← probe one_by_one)) (undecided "an impl's bounds fail only together")
+        pure []
+    ]
+
+  abbrev answers : Bound → List Candidate → Infer (List Bound)
+  answers goal rank = do
+    solved ← try_map (← winnow goal rank) λ (_, after). starting_from after (resolve goal)
+    pure (distinct same (map (λ it. it.0) solved))
+
+  -- The first rank with a candidate that may hold decides. If it has several, the goal has to wait.
+  abbrev choose : Bound → List (List Candidate) → Infer (Option Witness)
+  choose _ [] = invalid "a bound doesn't hold"
+  choose goal (rank ∷ lower) = winnow goal rank >>= elim [
+    | [] ↦ choose goal lower
+    | [ (why, after) ] ↦ modify (λ _. after) >> pure (some why)
+    | _ ↦ pure none
+  ]
+
+  abbrev select_anew : Bound → Infer (Option Witness)
+  select_anew goal = do
+    declared ← declared_for goal
+    when (env.looks_for_rivals && has_unknown goal) (check_rivals env goal (answers goal) declared)
+    chosen ← choose goal (candidates env goal declared)
+    solved ← resolve goal
+    for_each (filter_map (λ it. it) [ chosen ]) λ why.
+        modify λ it. record it { selected = record { bound = solved; witness = why } ∷ it.selected }
+    pure chosen
+
+  -- A goal waits while its `Self` may be any type. One that needs itself holds only if the cycle
+  -- is all of auto traits.
+  abbrev select : Bound → Infer (Option Witness)
+  select bound = do
+    goal ← resolve bound
+    let is_auto = λ (it : Bound). is_among auto_traits (trait_of env.items it)
+    let cycle = position (same (blank_unknowns goal)) above
+    if is_unknown (subject goal) then pure none else elim cycle [
+      | some start ↦
+          if all is_auto (take (start + 1) above) then pure (some built_in)
+          else if has_unknown goal then pure none
+          else undecided "a bound needs itself"
+      | none ↦ get >>= λ state. elim (find (λ (it : Fact). same it.bound goal) state.selected) [
+        | some it ↦ pure (some it.witness)
+        | none ↦ select_anew goal
+      ]
+    ]
+
+  -- A projection that is only assumed is a type of its own.
+  abbrev value_by : Witness → (projection : Ty) → Infer Ty
+  value_by (by_impl id arguments) (node (of_projection declared) _) =
+      elim (unwrap_or (member env.items id (item env.items declared).name) no_item).kind [
+        | an_alias (some τ) ↦ normalize env (substitute arguments τ)
+        | _ ↦ invalid "an impl lacks a member"
+      ]
+  value_by built_in projection = pure (elim (subject projection) [
+    | function_ty _ _ result ↦ result
+    | closure_ty _ _ result _ ↦ result
+    | coroutine_ty _ output _ ↦ output
+    | _ ↦ projection
+  ])
+  value_by _ projection = pure projection
+
+  -- An assumed equation comes first.
+  abbrev project : Witness → (projection : Ty) → Infer Ty
+  project why projection = do
+    let facts = env.assumptions ++ (← declared_for (bound_behind env.items projection))
+    let assumed : List Ty =
+        filter_map
+          (λ fact. elim fact.bound [
+            | equation left value ↦ only_if (same left projection) value
+            | _ ↦ none
+          ])
+          facts
+    elim (distinct same assumed) [
+      | [] ↦ value_by why projection
+      | [ value ] ↦ normalize env value
+      | _ ↦ undecided "an associated type is given twice"
+    ]
+
+  -- Replaces a goal with what it needs, or gives it back if it has to wait.
+  abbrev try_goal : Bound → Infer (List Bound)
+  try_goal goal = do
+    let bound = trait_goal env.items goal
+    let is_open = any has_unknown (skip 1 (parts bound)) && not (is_empty env.assumptions)
+    when (env.looks_for_rivals && is_open) (probe (reopened bound >>= select) >> done)
+    elim (← select bound) [
+      | none ↦ pure [ goal ]
+      | some why ↦ elim goal [
+        | equation projection value ↦ do unify value (← resolve projection >>= project why); pure []
+        | _ ↦ pure []
+      ]
+    ]
+
+mod _ (env : ParamEnv) where
+  abbrev solve_within : (depth : ℕ) (above : List Bound) → Infer Unit
+  solve_within zero _ = no_fuel
+  solve_within (suc depth) above = do
+    goals ← take_pending
+    stuck ← try_flat_map goals (try_goal env above (solve_within depth))
+    modify λ it. record it { pending = stuck ++ it.pending }
+    when (length stuck < length goals) (solve_within depth above)
+
+  -- Works on the pending goals until each that is left has to wait.
+  abbrev pub solve_pending : Infer Unit
+  solve_pending = solve_within (held_fuel env.items) []
+
+  abbrev pub may_hold : Bound → Infer Bool
+  may_hold bound = do pure (is_some (← probe (take_pending >> demand env bound >> solve_pending)))
+
+  abbrev normalize_assumptions : List Fact → Infer (List Fact)
+  normalize_assumptions = normalize_facts env [] (solve_within (held_fuel env.items))
+
+  abbrev pub assumed_of : Ty → Infer (List Bound)
+  assumed_of τ = do
+    declared ← declared_of env.items τ >>= normalize_assumptions
+    pure (distinct same (map (λ it. it.bound) (about τ env.assumptions ++ declared)))
+
+  -- The rest are for types with no unknowns.
+
+  abbrev decide : {A : Type 0} → Infer A → Result A
+  decide action = do
+    (result, state) ← starting_from no_inference action
+    if is_empty state.pending then pure result else undecided "a bound stays undecided"
+
+  abbrev pub normalize_fully : Ty → Result Ty
+  normalize_fully τ =
+      if mentions (elim [ of_projection _ ↦ true | of_dyn ↦ true | _ ↦ false ]) τ
+      then decide do result ← normalize env τ; solve_pending; resolve result
+      else pure τ
+
+  abbrev pub holds : Bound → Result Bool
+  holds bound = do pure (is_some (← attempt (decide (demand env bound >> solve_pending))))
+
+  abbrev pub witness : Bound → Result Witness
+  witness bound = decide do
+    elim (← select env [] (solve_within (held_fuel env.items)) (← lift (normalize_fully bound))) [
+      | some (by_impl id arguments) ↦ do pure (by_impl id (← try_map arguments resolve))
+      | some other ↦ pure other
+      | none ↦ undecided "a bound stays undecided"
+    ]
+
+abbrev assuming : Items → List Fact → ParamEnv
+assuming items facts = record {
+  items = items;
+  assumptions = facts;
+  looks_for_rivals = false;
+  is_known_valid = false;
+  closures = [];
+}
+
+-- A trait's members may also assume its requirements.
+abbrev pub param_env : Items → Generics → Result ParamEnv
+param_env items generics = do
+  let is_in_trait = any (λ it. spells "Self" it.name) generics.parameters
+  let required = if is_in_trait then requirements items (get_or generics.bounds 0 unit) else []
+  facts ← with_supertraits items (held_fuel items) (as_facts given generics.bounds ++ required)
+  let as_written = assuming items facts
+  pure (assuming items (← decide as_written (normalize_assumptions as_written facts)))

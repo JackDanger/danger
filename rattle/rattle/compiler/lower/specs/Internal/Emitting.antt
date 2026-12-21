@@ -1,0 +1,289 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What an emitter's methods write.
+
+from Prim.Native.Nat use ℕ
+from Rattle.base.specs.Text use Text
+from Rattle.body.specs.Erasure use erase, erase_arguments, is_marker, term_index
+from Rattle.body.specs.Intrinsics use expand
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use in_order, single, ◌+++◌
+use Rattle.body.specs.Meaning as body
+from Rattle.body.specs.Moves use empties, fills, is_payload, is_within, same_place
+from Rattle.body.specs.Storage use is_body, stored
+use Rattle.body.specs.Syntax
+from Rattle.body.types use
+    function-Node as Node, handle-Body, place-Place as Place, statement-Operand as Operand,
+    statement-Statement as Statement
+from Rattle.lower.specs.BuiltIn use never_id, tuple_id
+from Rattle.lower.specs.Internal.Erasures.Erasing use HasEntry, HasType
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, number, place, seen, tables, typed
+from Rattle.lower.specs.Known use Known
+from Rattle.lower.specs.Lang use intrinsic_named, unused_id
+from Rattle.lower.specs.Order use function_uses, is_scalar
+from Rattle.lower.specs.Refusals use Explains, LacksDrop, Needs
+from Rattle.lower.specs.Terms use children, head
+from Rattle.lower.types use
+    context-Error as Error, emitter-Emitter as Emitter, emitter-Work as Work,
+    emitter-calls-Target as Target, emitter-flags-Reach as Reach,
+    emitter-places-Location as Location
+from Rattle.mir.specs.Bodies use Body, append, body_of
+from Rattle.mir.specs.Meaning use generic_arg_of, operand_of, option_of, project, ty_of
+from Rattle.mir.types use
+    rvalue-GenericArg as GenericArg, rvalue-Operand as Written-Operand,
+    rvalue-Projection as Projection, ty-Ty as mir-Ty
+from Rattle.types.specs.Layout.Storage use Table
+from Rattle.types.types use head-Head as Head, lang-LangItem as LangItem, table-Ty as Ty
+from RattleGenerated.Prelude use Result
+from RattleLanguage.Options use bind, without
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Options use MatchOption
+from RattleLemmas.Quantifiers use All, Contains
+from RattleLemmas.Results use MatchResult
+from RattleLemmas.Tests use IsTrue
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as prelude-Option, get_or, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- All is as it was, but for the body being written and the buffers.
+pub record Keeps (old new : Emitter) : Type 0 where
+  pub items : new.items.now ≡ old.items.now
+  pub local_items : new.local_items.all.now ≡ old.local_items.all.now
+  pub function : new.function.function.now ≡ old.function.function.now
+  pub erasure : new.erasure.now ≡ old.erasure.now
+  pub first_variable : new.first_variable ≡ old.first_variable
+  pub temporaries : new.temporaries ≡ old.temporaries
+  pub frame : new.frame ≡ old.frame
+  pub flags : new.work.flags ≡ old.work.flags
+
+-- A contract with a premise also ensures one of these three with none, since most premises follow
+-- only from a scene.
+abbrev pub Stays : (old new : Emitter) → Type 0
+Stays old new = Keeps old new × (body_of new.work.out ≡ body_of old.work.out)
+
+abbrev pub OnlyNames : (old new : Emitter) → Type 0
+OnlyNames old new =
+    Keeps old new × (new.work.out ≡ old.work.out) × (new.work.operands ≡ old.work.operands)
+
+abbrev pub Appends : (old new : Emitter) → Mir.Body → Type 0
+Appends old new more = body_of new.work.out ≡ append (body_of old.work.out) more
+
+-- For a method that can't fail.
+abbrev pub Writes : (old new : Emitter) → (Scene → Option Mir.Body) → Type 0
+Writes old new spec =
+    Keeps old new
+    × ((s : Scene) → Fits s old → (more : Mir.Body) × (spec s ≡ some more) × Appends old new more)
+
+abbrev pub Refuses : {A : Type 0} → Emitter → (Scene → Option A) → Error → Type 0
+Refuses old spec error =
+    (s : Scene) → Fits s old → Explains s.known s.function (seen s) (spec s ≡ none) error
+
+abbrev pub Emits :
+    (old new : Emitter) → Result (Unit {0}) Error → (Scene → Option Mir.Body) → Type 0
+Emits old new result spec = MatchResult result (λ _. Writes old new spec) (Refuses old spec)
+
+-- For a method that gives a body of its own.
+abbrev pub Gives : (old new : Emitter) → Result Body Error → (Scene → Option Mir.Body) → Type 0
+Gives old new result spec =
+    MatchResult result
+      (λ body.
+        Keeps old new
+        × (body_of new.work.out ≡ body_of old.work.out)
+        × ((s : Scene) → Fits s old → spec s ≡ some (body_of body)))
+      (Refuses old spec)
+
+abbrev pub location_of : Emitter → Location → Lower.Location
+location_of _ (Location.Variable local) = Lower.in_variable local
+location_of _ (Location.Field local variant index) = Lower.in_field local variant index
+location_of it (Location.Memory pointer ty) =
+    Lower.in_memory (project (Mir.deref (Mir.copy pointer) (ty_of ty)) it.work.projections)
+
+-- `spec` has the statements that were written, and where they lead.
+abbrev pub Finds :
+    (old new : Emitter) → Location → (Scene → Option (Mir.Body × Lower.Location)) → Type 0
+Finds old new found spec =
+    Keeps old new
+    × ((s : Scene)
+        → Fits s old
+        → (more : Mir.Body) × (spec s ≡ some (more, location_of new found)) × Appends old new more)
+
+abbrev pub AddsField : (old new : Emitter) → Location → (variant index : ℕ) → Type 0
+AddsField old new (Location.Memory _ _) variant index =
+    new.work.projections ≡ old.work.projections ++ [ Projection.Field variant index ]
+AddsField old new _ _ _ = new.work.projections ≡ old.work.projections
+
+abbrev pub reference_to : Target → List GenericArg → Mir.FunctionRef
+reference_to (Target.Function id) arguments = Mir.function id (map generic_arg_of arguments)
+reference_to (Target.Method witness trait index) arguments =
+    Mir.method (generic_arg_of witness) trait index (map generic_arg_of arguments)
+reference_to (Target.Indirect pointer) _ = Mir.indirect (Mir.copy pointer)
+
+-- The target, with the gathered arguments. Nothing is written, and the operands stay.
+abbrev pub Names : (old new : Emitter) → Target → (Scene → Mir.FunctionRef) → Type 0
+Names old new target spec =
+    Keeps old new
+    × (new.work.out ≡ old.work.out)
+    × (new.work.operands ≡ old.work.operands)
+    × ((s : Scene) → Fits s old → reference_to target new.work.arguments ≡ spec s)
+
+-- The function mentions these types where lowering reads them.
+abbrev pub Uses : Emitter → List Ty → Type 0
+Uses it =
+    let f = it.function.function.now in
+    All λ ty. Contains (function_uses f) ty ⊎ (is_scalar f.table ty ≡ true)
+
+abbrev pub is_lang_type : Known → Table → Ty → LangItem → Bool
+is_lang_type known table ty item = elim (head table ty) [
+  | Head.Named id ↦ elim (known.lang item) [ Some its ↦ eqb its id | None ↦ false ]
+  | _ ↦ false
+]
+
+-- The id of the named term that the spec's table has for the type, as `plain_term_of` gives it.
+abbrev pub type_id_of : Table → Ty → Option ℕ
+type_id_of table ty = elim (head table ty) [
+  | Head.Named id ↦ Some id
+  | Head.Never ↦ Some never_id
+  | Head.Tuple ↦ Some (tuple_id (length (children table ty)))
+  | _ ↦ None
+]
+
+abbrev pub packs_named : Known → Option ℕ → Bool
+packs_named known (Some id) = known.is_packed id
+packs_named _ None = false
+
+abbrev pub is_packed_type : Known → Table → Ty → Bool
+is_packed_type known table ty = packs_named known (type_id_of table ty)
+
+-- A constant's type was looked up.
+abbrev pub IsKnown : Emitter → Operand → Type 0
+IsKnown it (Operand.Constant ty _) = (its : mir-Ty) × HasEntry it.erasure.now ty (HasType its)
+IsKnown _ _ = Unit
+
+abbrev pub IsTypeOf : Scene → Operand → mir-Ty → Type 0
+IsTypeOf s operand result =
+    (ty : ℕ) × (Syntax.operand_type (typed s) (body.operand_of (number s) (tables s) operand)
+      ≡ some ty)
+    × (ty_of result ≡ erase (lang s) (typed s).table ty)
+
+-- What was written, with a switch on the key, is the switch on the place.
+abbrev pub FindsKey : (old new : Emitter) → Place → (key : ℕ) → Type 0
+FindsKey old new at key =
+    Keeps old new
+    × ((s : Scene)
+        → Fits s old
+        → (more : Mir.Body) × Appends old new more
+          × ((arms : Mir.Arms)
+              → Lower.switch_on (lang s) (typed s) s.convention (place s at) arms
+                ≡ some (more +++ single (Mir.switch (Mir.copy key) arms))))
+
+abbrev pub reached : Reach → Syntax.Place → Syntax.Place → Bool
+reached Reach.Exactly at = same_place at
+reached Reach.WithParts at = is_within (same_place at)
+reached (Reach.FieldsOf variant) at = is_within (is_payload at variant)
+
+mod _ (s : Scene) where
+  abbrev set_where : (bits : ℕ) → (Syntax.Place → Bool) → Option Mir.Body
+  set_where bits test =
+      Lower.set_flags (lang s) (typed s) s.convention bits
+        (Lower.flags (lang s) (typed s) s.convention test)
+
+  abbrev pub flags_before : Syntax.Statement → Option Mir.Body
+  flags_before it = cond (Lower.is_owning_borrow it) (set_where 0 (empties it)) (some Mir.skip)
+
+  abbrev pub flags_after : Syntax.Statement → Option Mir.Body
+  flags_after it =
+      in_order [ cond (Lower.is_owning_borrow it) (some Mir.skip) (set_where 0 (empties it)),
+        set_where 1 (fills it) ]
+
+  abbrev pub lower_call : (to : ℕ) → Syntax.Callee → List Syntax.Operand → Option Mir.Body
+  lower_call to callee operands =
+      in_order
+        [ Lower.lower_call (lang s) (typed s) s.convention to callee
+            (map (Lower.lower_operand (lang s) (typed s) s.convention) operands),
+          some (Lower.free_receiver (lang s) (typed s) s.convention callee operands) ]
+
+  abbrev pub expansion : (to : ℕ) (name : Text) → List Ty → List Mir.Operand → Option Mir.Body
+  expansion to name types operands =
+      let table = (typed s).table in
+      bind (option_of (intrinsic_named name)) λ it.
+        expand (lang s).drop (Lower.cursor_local (lang s) (typed s) s.convention) to it
+          (map (λ ty. (erase (lang s) table ty, term_index (lang s) table ty))
+            (without (is_marker (lang s) table) (map (number s) types)))
+          operands
+
+abbrev pub ArePlainLocals : Scene → List Syntax.Variable → Type 0
+ArePlainLocals s xs =
+    All (λ x. Syntax.home_of (typed s) x ≡ some Syntax.in_local) xs
+    × (Lower.flags_of (lang s) (typed s) s.convention xs ≡ [])
+
+abbrev pub AddsArguments : (old new : Emitter) → List Ty → Type 0
+AddsArguments old new types =
+    Keeps old new
+    × (new.work.out ≡ old.work.out)
+    × (new.work.operands ≡ old.work.operands)
+    × ((s : Scene)
+        → Fits s old
+        → map generic_arg_of new.work.arguments
+          ≡ map generic_arg_of old.work.arguments
+            ++ map Mir.known (
+                erase_arguments (lang s) (typed s).table
+                  (record { lifetimes = []; terms = map (number s) types })))
+
+abbrev pub erased_arguments : Scene → List Ty → List Mir.GenericArg
+erased_arguments s types =
+    Lower.known (lang s) (typed s) s.convention
+      (record { lifetimes = []; terms = map (number s) types })
+
+-- The same, in place of those that were there.
+abbrev pub SetsArguments : (old new : Emitter) → List Ty → Type 0
+SetsArguments old new types =
+    OnlyNames old new
+    × ((s : Scene) → Fits s old → map generic_arg_of new.work.arguments ≡ erased_arguments s types)
+
+pub record OnlyNotes (old new : Work) : Type 0 where
+  pub out : new.out ≡ old.out
+  pub flags : new.flags ≡ old.flags
+  pub operands : new.operands ≡ old.operands
+  pub arguments : new.arguments ≡ old.arguments
+
+abbrev pub call_of_lang : Scene → (to : ℕ) → LangItem → List Mir.Operand → Mir.Body
+call_of_lang s to item operands =
+    let id = get_or (s.known.lang item) (unused_id s.function.table) in
+    single (Mir.call to (Mir.function id []) operands)
+
+abbrev pub Expands :
+    (old new : Emitter) → prelude-Option (Unit {0}) → (to : ℕ) (name : Text) → List Ty → Type 0
+Expands old new result to name types =
+    let spec = λ (s : Scene). expansion s to name types (map operand_of old.work.operands) in
+    MatchOption result
+      ((s : Scene) → Fits s old → (spec s ≡ none) ⊎ LacksDrop s.known s.function name)
+      λ _. Writes old new spec
+
+pub record KeepsBuffers (old new : Emitter) : Type 0 where
+  pub projections : new.work.projections ≡ old.work.projections
+  pub operands : new.work.operands ≡ old.work.operands
+  pub arguments : new.work.arguments ≡ old.work.arguments
+
+abbrev pub IsNested : Emitter → handle-Body → Type 0
+IsNested it body = IsTrue (is_body (stored it.function.function.now.tables) body.field-0)
+
+abbrev pub IsAtPoint : Emitter → Statement → Type 0
+IsAtPoint it statement =
+    (point : ℕ) × (node : Node) × (get_elem? it.function.function.now.tables.nodes point
+      ≡ Some node)
+    × (node.statement ≡ statement)
+
+-- The caller lowers something that names this item.
+abbrev pub MayName : Emitter → LangItem → Type 0
+MayName it item = (s : Scene) → Fits s it → Needs s.known s.function item
+
+-- A typed body has no constant of more than 64 bits.
+abbrev pub IsNarrow : Written-Operand → Type 0
+IsNarrow (Written-Operand.WideConstant _ _) = ⊥
+IsNarrow _ = Unit

@@ -1,0 +1,318 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The addresses of places.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked
+from RattleDenotation.Context use
+    Action, Context, as_number, as_pointer, as_usize, concrete, gives, with_layout
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use offset_by, with_field, with_place
+from RattleDenotation.Intrinsics use as_word, moved_by
+from RattleIntegers.Integer use modulo, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Layout.Shapes use Field, Shape
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits_iff
+from RattleLanguage.Syntax use
+    IntTy, Operand, Place, deref, element_of, field_of, further, u64, unaligned
+from RattleLanguage.Target use address_space, unsigned_word, x86_64
+from RattleLanguage.Types use Concrete, array_of, simd_of, variants_of
+from RattleLanguage.Value use Pointer, Value, eqb_IntTy, int, ptr, unsigned_of
+from RattleMini.Objects use Object, object
+from RattleMini.Operands use place, read_word
+from RattleMini.Words use Word
+from RattleMiniProof.Activation.Assigning use View, scene_in
+from RattleMiniProof.Encodings.Shapes use field_at
+from RattleMiniProof.Invariant use Activation, PublicIn
+from RattleMiniProof.Machine.Scene use Is
+from RattleMiniProof.Objects.Addresses use
+    advance_found, element_found, field_found, plus_points, points_of_is, whole_has_layout
+from RattleMiniProof.Objects.Claims use Points
+from RattleMiniProof.Operands.Reading use read_word_is
+from RattleTrees.Node use ret
+from native.List use get_elem?
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub on_x86 :
+    {linked : Linked} (this : Activation linked) → this.context.declarations.target ≡ x86_64
+on_x86 this = (λ i. (this.same_declarations i).target) ∙ this.host.is_for_x86
+
+pub by_option : {A Goal : Type 0} (option : Option A)
+    → (option ≡ none → Goal)
+    → ((a : A) → option ≡ some a → Goal)
+    → Goal
+by_option none missing _ = missing refl
+by_option (some a) _ found = found a refl
+
+pub pointer_value :
+    (value : Value) (pointer : Pointer) → as_pointer value ≡ some pointer → value ≡ ptr pointer
+pointer_value (ptr own) pointer found = ap ptr (some-injective own pointer found)
+pointer_value _ _ never = absurd (cc only never)
+
+pub number_value :
+    (ty : IntTy) (value : Value) (n : ℕ) → as_number ty value ≡ some n → value ≡ int ty (pos n)
+number_value ty (int own (pos m)) n found =
+    let (same_type, same) = only_if_found (eqb_IntTy own ty) m found in
+    λ i. int (eq_of_eqb_IntTy own ty same_type i) (pos (same i))
+number_value _ _ _ never = absurd (cc only never)
+
+word_value : (context : Context) (value : Value) (n : ℤ)
+    → as_word context value ≡ some n
+    → (ty : IntTy) × (value ≡ int ty n)
+word_value context (int ty m) n found = (ty,
+    ap (int ty)
+      (only_if_found (eqb_IntTy (unsigned_of ty) (unsigned_word context.declarations.target)) m
+        found).1)
+word_value _ _ _ never = absurd (cc only never)
+
+regroup : {A B C : Type 0} (a : Option A) (f : A → Option B) (g : B → Option C)
+    → bind (bind a f) g ≡ bind a λ x. bind (f x) g
+regroup none _ _ = refl
+regroup (some _) _ _ = refl
+
+nested :
+    {A B C D E F : Type 0} (a : Option A) (b : A → Option B) (c : Option C) (d : C → Option D)
+    (make : B → D → E) (k : E → Option F)
+    → (bind a λ x. bind (b x) λ y. bind c λ z. bind (d z) λ w. k (make y w))
+      ≡ bind (bind a λ x. bind (b x) λ y. bind c λ z. bind (d z) λ w. some (make y w)) k
+nested none _ _ _ _ _ = refl
+nested (some x) b none d make k = sym (regroup (b x) (λ _. none) k)
+nested (some x) b (some z) d make k = sym (
+    regroup (b x) (λ y. bind (d z) λ w. some (make y w)) k ∙ λ i.
+    bind (b x) λ y. regroup (d z) (λ w. some (make y w)) k i)
+
+mod _ {linked : Linked} {this : Activation linked} (view : View this) where
+  mod _ (operand : Operand) (word : Word) (value : Value)
+      (is_word : read_word this.context this.plan this.host.places operand ≡ some word)
+      (is_value : Mir.read this.context view.locals operand ≡ some value) where
+    pub pointer_is : (pointer : Pointer)
+        → value ≡ ptr pointer
+        → Is (scene_in view) word pointer.address
+          × PublicIn this view.h.memory pointer.provenance
+          × pointer.address < 2 ^ 64
+    pointer_is pointer same =
+        let (is, usable) =
+          read_word_is view operand word (ptr pointer) (pos pointer.address) is_word
+            (is_value ∙ ap some same) refl in
+        let whole : pointer.address % 2 ^ 64 ≡ pointer.address = omega only usable.1 in
+        (subst (Is (scene_in view) word) whole is, usable.0, usable.1)
+
+    pub usize_is :
+        (n : ℕ) → as_usize this.context value ≡ some n → Is (scene_in view) word n × n < 2 ^ 64
+    usize_is n found =
+        let same =
+          number_value u64 value n (
+            subst (λ target. as_number (unsigned_word target) value ≡ some n) (on_x86 this)
+              found) in
+        let (is, usable) =
+          read_word_is view operand word (int u64 (pos n)) (pos n) is_word (is_value ∙ ap some same)
+            refl in
+        let is_small : n < 2 ^ 64 = omega only ((fits_iff u64 (pos n)).0 usable).1 in
+        let whole : n % 2 ^ 64 ≡ n = omega only is_small in
+        (subst (Is (scene_in view) word) whole is, is_small)
+
+  abbrev pub Next : Type 0
+  Next = Pointer → Concrete → Option Action
+
+  abbrev pub Located : Object → (result : Next → Option Action) → Type 0
+  Located it result =
+      ((next : Next) → result next ≡ none)
+      ⊎ ((pointer : Pointer) × ((next : Next) → result next ≡ next pointer it.type)
+          × Points (scene_in view) it.address pointer.address
+          × PublicIn this view.h.memory pointer.provenance)
+
+  same_result : (it : Object) (result other : Next → Option Action)
+      → ((next : Next) → result next ≡ other next)
+      → Located it other
+      → Located it result
+  same_result it _ _ same = subst⁻¹ (Located it) λ i next. same next i
+
+  -- A part of a place that is found.
+  within : (whole part : Object) (result : Next → Option Action) (inner : Next → Next)
+      → Located whole result
+      → ((pointer : Pointer)
+          → Points (scene_in view) whole.address pointer.address
+          → PublicIn this view.h.memory pointer.provenance
+          → Located part λ next. inner next pointer whole.type)
+      → Located part λ next. result (inner next)
+  within _ _ _ inner (inl faults) _ = inl λ next. faults (inner next)
+  within _ part _ inner (inr (pointer, same, points, is_public)) more =
+      same_result part _ _ (λ next. same (inner next)) (more pointer points is_public)
+
+  at_field :
+      (ty : Concrete) (part : Object) (variant index : ℕ) (pointer : Pointer) (layout : Layout)
+      → layout_of this.context.declarations ty ≡ some layout
+      → PublicIn this view.h.memory pointer.provenance
+      → ((other : ℕ × Concrete)
+          → field_at this.context.declarations ty variant index ≡ some other
+          → (part.type ≡ other.1)
+            × Points (scene_in view) part.address (offset_by pointer other.0).address)
+      → Located part λ next. with_field this.context view.locals variant index next pointer ty
+  at_field ty part variant index pointer layout has_layout is_public found =
+      let then = λ (next : Next) (it : ℕ × Concrete). next (offset_by pointer it.0) it.1 in
+      let same : (next : Next)
+          → with_field this.context view.locals variant index next pointer ty
+            ≡ bind (field_at this.context.declarations ty variant index) (then next) =
+        λ next. rw has_layout (
+          nested (shape_of this.context.declarations ty)
+            (λ (shape : Shape).
+              bind (get_elem? shape.variants variant) λ fields. get_elem? fields index)
+            (variants_of this.context.declarations ty)
+            (λ variants. bind (get_elem? variants variant) λ types. get_elem? types index)
+            (λ (field : Field) own. (field.offset, own)) (then next)) in
+      by_option (field_at this.context.declarations ty variant index)
+        (λ missing. inl λ next. same next ∙ ap (λ it. bind it (then next)) missing)
+        λ other is_other.
+          let (is_type, points) = found other is_other in
+          inr (offset_by pointer other.0,
+            λ next.
+              same next
+              ∙ ap (λ it. bind it (then next)) is_other
+              ∙ ap (next (offset_by pointer other.0)) (sym is_type),
+            points, is_public)
+
+  -- MIR reads an operand before it goes on.
+  reading :
+      {A : Type 0} (operand : Operand) (pick : Value → Option A) (then : Next → A → Option Action)
+      (it : Object)
+      → ((value : Value) (a : A)
+          → Mir.read this.context view.locals operand ≡ some value
+          → pick value ≡ some a
+          → Located it λ next. then next a)
+      → Located it λ next. bind (bind (Mir.read this.context view.locals operand) pick) (then next)
+  reading operand pick then it found =
+      let read = bind (Mir.read this.context view.locals operand) pick in
+      by_option read (λ missing. inl λ next. ap (λ option. bind option (then next)) missing)
+        λ a is_a.
+          let (value, is_value, is_as) =
+            bind_found (Mir.read this.context view.locals operand) pick is_a in
+          subst⁻¹ (λ option. Located it λ next. bind option (then next)) is_a
+            (found value a is_value is_as)
+
+  pub located : (name : Place) (it : Object)
+      → place this.context this.plan this.host.places name ≡ some it
+      → Located it (with_place this.context view.locals name)
+  unfolding place
+  located (deref source ty) it found =
+      let (word, is_word, more) =
+        bind_found (read_word this.context this.plan this.host.places source) _ found in
+      let (own, is_own, same) = bind_found (concrete this.context ty) _ more in
+      subst (λ it. Located it (with_place this.context view.locals (deref source ty)))
+        (some-injective (object word own) it same)
+        (reading source as_pointer (λ next pointer. bind (concrete this.context ty) (next pointer))
+          (object word own)
+          λ value pointer is_value is_pointer.
+            let (is, is_public, is_low) =
+              pointer_is source word value is_word is_value pointer
+                (pointer_value value pointer is_pointer) in
+            inr (pointer, λ next. ap (λ option. bind option (next pointer)) is_own,
+              points_of_is (scene_in view) word pointer.address is_low is, is_public))
+  located (field_of name variant index) it found =
+      let (whole, is_whole, is_part) =
+        bind_found (place this.context this.plan this.host.places name) _ found in
+      let (layout, has_layout) =
+        whole_has_layout this.context.declarations (on_x86 this) whole it variant index is_part in
+      within whole it (with_place this.context view.locals name)
+        (with_field this.context view.locals variant index) (located name whole is_whole)
+        λ pointer points is_public.
+          at_field whole.type it variant index pointer layout has_layout is_public λ other is_other.
+            let (is_address, is_type) =
+              field_found this.context.declarations (on_x86 this) whole it variant index other
+                is_part is_other in
+            (is_type,
+              rw is_address
+                (plus_points (scene_in view) whole.address pointer.address other.0 points))
+  located (element_of name source) it found =
+      let (whole, is_whole, more) =
+        bind_found (place this.context this.plan this.host.places name) _ found in
+      let (word, is_word, is_part) =
+        bind_found (read_word this.context this.plan this.host.places source) _ more in
+      let (layout, count, has_layout, is_array, each) =
+        element_found this.context.declarations (on_x86 this) whole it word is_part in
+      let inner : ℕ → Next → Next = λ index next pointer. elim [
+        | array_of element n ↦
+            with_field this.context view.locals 0 index next pointer (array_of element n)
+        | simd_of lane n ↦ with_field this.context view.locals 0 index next pointer (simd_of lane n)
+        | _ ↦ none
+      ] in
+      reading source (as_usize this.context)
+        (λ next index. with_place this.context view.locals name (inner index next)) it
+        λ value index is_value is_index.
+          within whole it (with_place this.context view.locals name) (inner index)
+            (located name whole is_whole)
+            λ pointer points is_public.
+              let field =
+                at_field whole.type it 0 index pointer layout has_layout is_public λ other is_other.
+                  each (scene_in view) pointer.address index other is_other points
+                    (usize_is source word value is_word is_value index is_index).0 in
+              elim is_array [
+                | inl same ↦ rw same (rw same at field)
+                | inr same ↦ rw same (rw same at field)
+              ]
+  located (further name source) it found =
+      let (whole, is_whole, more) =
+        bind_found (place this.context this.plan this.host.places name) _ found in
+      let (word, is_word, is_part) =
+        bind_found (read_word this.context this.plan this.host.places source) _ more in
+      let (layout, has_layout, is_type, moves) =
+        advance_found this.context.declarations (on_x86 this) whole it word is_part in
+      let inner : ℤ → Next → Next = λ count next pointer ty.
+        with_layout this.context ty
+          λ own. next (moved_by this.context pointer (count *ℤ pos own.size)) ty in
+      reading source (as_word this.context)
+        (λ next count. with_place this.context view.locals name (inner count next)) it
+        λ value count is_value is_count.
+          within whole it (with_place this.context view.locals name) (inner count)
+            (located name whole is_whole)
+            λ pointer points is_public.
+              let (ty, same) = word_value this.context value count is_count in
+              let total = pos pointer.address +ℤ count *ℤ pos layout.size in
+              let moved =
+                moves (scene_in view) pointer.address count points
+                  (read_word_is view source word (int ty count) count is_word
+                    (is_value ∙ ap some same) refl).0 in
+              inr (moved_by this.context pointer (count *ℤ pos layout.size),
+                λ next. rw (has_layout, is_type),
+                subst⁻¹
+                  (λ target.
+                    Points (scene_in view) it.address (modulo total (address_space target)))
+                  (on_x86 this)
+                  (points_of_is (scene_in view) it.address _ (modulo-lt (2 ^ 64) omega total)
+                    moved),
+                is_public)
+  located (unaligned name) it found = located name it found
+
+  -- The place is still there, after MIR has moved.
+  pub still_points : (name : Place) (it : Object) (pointer : Pointer)
+      → place this.context this.plan this.host.places name ≡ some it
+      → ((next : Next) → with_place this.context view.locals name next ≡ next pointer it.type)
+      → Points (scene_in view) it.address pointer.address
+  still_points name it pointer found finds =
+      let probe : Next = λ p _. gives (ptr p) in
+      elim (located name it found) [
+        | inl faults ↦ absurd (none-ne-some _ (sym (faults probe) ∙ finds probe))
+        | inr (other, same, points, _) ↦
+            let address : Option Action → ℕ = elim [ some (ret (ptr p)) ↦ p.address | _ ↦ 0 ] in
+            subst (Points (scene_in view) it.address) (ap address (sym (same probe) ∙ finds probe))
+              points
+      ]
+
+pub place_found :
+    {linked : Linked} {this : Activation linked} (view : View this) (name : Place) (it : Object)
+    (next : Pointer → Concrete → Option Action)
+    → place this.context this.plan this.host.places name ≡ some it
+    → (with_place this.context view.locals name next ≡ none)
+      ⊎ ((pointer : Pointer) × (with_place this.context view.locals name next
+            ≡ next pointer it.type)
+          × Points (scene_in view) it.address pointer.address
+          × PublicIn this view.h.memory pointer.provenance)
+place_found view name it next found = elim (located view name it found) [
+  | inl faults ↦ inl (faults next)
+  | inr (pointer, same, points, is_public) ↦ inr (pointer, same next, points, is_public)
+]

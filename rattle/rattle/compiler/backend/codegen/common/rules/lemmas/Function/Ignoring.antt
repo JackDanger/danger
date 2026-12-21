@@ -1,0 +1,259 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a statement doesn't depend on.
+
+from Prim.Native.Nat use ℕ
+from Rattle.mid.specs.Graph use Code
+from Rattle.o3_rules.specs.Lemmas.Following use as_tree, at_fault
+from Rattle.o3_tracking.specs.Admitting use
+    argument_is_closed, is_closed, name_is_closed, place_is_closed, rvalue_is_closed
+from Rattle.o3_tracking.specs.Known use Run, Scope, types
+from Rattle.o3_tracking.specs.Reading.Statements use leaving
+from Rattle.o3_tracking.specs.Shared.Loans use Loans
+from Rattle.o3_tracking.specs.Shared.Spots use ends_path, unset
+from Rattle.o3_tracking.specs.Statements use Passes, run_reserved
+from RattleDenotation.Context use Action, Context
+from RattleDenotation.Denotation use
+    Flow, and_then, exiting, finish_with, normally, or_fault, returning, run_body, run_statement
+from RattleDenotation.Expressions use
+    Locals, callee_too_deep, evaluate, part_too_deep, read, read_callee, read_generic, read_pointee,
+    update, with_place
+from RattleDenotation.Operations use abort
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use all, bind, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Local, Operand, Place, Rvalue, Statement, Ty, skip, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both _ _ holds = grind_qf only holds
+
+-- ## A local that it doesn't read
+
+mod _ (context : Context) (is_open : Local → Bool) (target : Local)
+    (is_left_out : is_open target ≡ true) (locals : Locals) where
+  abbrev other : Locals
+  other = unset locals target
+
+  same_read : (source : Operand)
+      → is_closed is_open source ≡ true
+      → read context locals source ≡ read context other source
+  same_read (Mir.copy local) closed =
+      by_test (eqb local target)
+        (λ test.
+          let same : local ≡ target = grind_qf only test in
+          absurd (grind_qf only (rw same at closed, is_left_out)))
+        λ differs. rw differs refl
+  same_read (Mir.constant _ _) _ = refl
+
+  same_reads : (sources : List Operand)
+      → all (is_closed is_open) sources ≡ true
+      → traverse (read context locals) sources ≡ traverse (read context other) sources
+  same_reads [] _ = refl
+  same_reads (first ∷ rest) closed =
+      let (here, later) = both _ _ closed in rw (same_read first here, same_reads rest later) refl
+
+  same_generic : (source : GenericArg)
+      → argument_is_closed is_open source ≡ true
+      → (read_generic context locals source ≡ read_generic context other source)
+        × (part_too_deep context locals source ≡ part_too_deep context other source)
+  same_generic (Mir.known _) _ = (refl, refl)
+  same_generic (Mir.from_table pointer) closed = rw (same_read pointer closed) (refl, refl)
+  same_generic (Mir.table_part pointer _) closed = rw (same_read pointer closed) (refl, refl)
+
+  same_callee : (name : FunctionRef)
+      → name_is_closed is_open name ≡ true
+      → (read_callee context locals name ≡ read_callee context other name)
+        × (callee_too_deep context locals name ≡ callee_too_deep context other name)
+        × (read_pointee context locals name ≡ read_pointee context other name)
+  same_callee (Mir.function _ _) _ = (refl, refl, refl)
+  same_callee (Mir.method witness _ _ _) closed =
+      let (found, deep) = same_generic witness (both _ _ closed).0 in
+      rw (found, deep) (refl, refl, refl)
+  same_callee (Mir.indirect pointer) closed = rw (same_read pointer closed) (refl, refl, refl)
+  same_callee (Mir.indirect_c pointer) closed = rw (same_read pointer closed) (refl, refl, refl)
+
+  same_place : (place : Place) (next : Pointer → Concrete → Option Action)
+      → place_is_closed is_open place ≡ true
+      → with_place context locals place next ≡ with_place context other place next
+  same_place (Mir.deref pointer _) _ closed = rw (same_read pointer closed) refl
+  same_place (Mir.field_of place _ _) _ closed = same_place place _ closed
+  same_place (Mir.element_of place index) _ closed =
+      let (here, there) = both _ _ closed in
+      rw (same_read index there) (ap (bind _) (fun_ext λ _. same_place place _ here))
+  same_place (Mir.further place count) _ closed =
+      let (here, there) = both _ _ closed in
+      rw (same_read count there) (ap (bind _) (fun_ext λ _. same_place place _ here))
+  same_place (Mir.unaligned place) next closed = same_place place next closed
+
+  same_action : (rvalue : Rvalue)
+      → rvalue_is_closed is_open rvalue ≡ true
+      → evaluate context locals rvalue ≡ evaluate context other rvalue
+  same_action (Mir.operand source) closed = rw (same_read source closed) refl
+  same_action (Mir.unary _ _ source) closed = rw (same_read source closed) refl
+  same_action (Mir.binary _ _ left right) closed =
+      let (a, b) = both _ _ closed in rw (same_read left a, same_read right b) refl
+  same_action (Mir.mul_add _ _ left right addend) closed =
+      let a : is_closed is_open left ≡ true = grind_qf only closed in
+      let b : is_closed is_open right ≡ true = grind_qf only closed in
+      let c : is_closed is_open addend ≡ true = grind_qf only closed in
+      rw (same_read left a, same_read right b, same_read addend c) refl
+  same_action (Mir.cast _ _ source) closed = rw (same_read source closed) refl
+  same_action (Mir.truncating_cast _ _ source) closed = rw (same_read source closed) refl
+  same_action (Mir.saturating_cast _ _ source) closed = rw (same_read source closed) refl
+  same_action (Mir.bit_cast _ _ source) closed = rw (same_read source closed) refl
+  same_action (Mir.rounding_cast _ _ _ source) closed = rw (same_read source closed) refl
+  same_action (Mir.choose_bits _ source) closed = rw (same_read source closed) refl
+  same_action (Mir.construct _ _ fields) closed = rw (same_reads fields closed) refl
+  same_action (Mir.extract source _ _) closed = rw (same_read source closed) refl
+  same_action (Mir.variant_of source) closed = rw (same_read source closed) refl
+  same_action (Mir.load place) closed = same_place place _ closed
+  same_action (Mir.address_of place) closed = same_place place _ closed
+  same_action (Mir.variant_at place) closed = same_place place _ closed
+  same_action (Mir.size_from source) closed =
+      let (found, deep) = same_generic source closed in rw (found, deep) refl
+  same_action (Mir.align_from source) closed =
+      let (found, deep) = same_generic source closed in rw (found, deep) refl
+  same_action (Mir.is_same left right) closed =
+      let (a, b) = both _ _ closed in
+      let (found, deep) = same_generic left a in
+      let (also, deeper) = same_generic right b in rw (found, deep, also, deeper) refl
+  same_action (Mir.function_pointer name) closed =
+      let (_, deep, found) = same_callee name closed in rw (found, deep) refl
+  same_action (Mir.intrinsic _ sources) closed = rw (same_reads sources closed) refl
+  same_action _ _ = refl
+
+  mod _ (written : List Ty) where
+    same_finish :
+        finish_with context written locals target ≡ finish_with context written other target
+    same_finish = fun_ext λ value.
+        let same : update locals target value ≡ update other target value =
+          fun_ext
+            λ local. by_test (eqb local target) (λ test. rw test refl) λ differs. rw differs refl in
+        rw same refl
+
+    pub assigns_alike : (rvalue : Rvalue)
+        → rvalue_is_closed is_open rvalue ≡ true
+        → run_statement context written (Mir.assign target rvalue) locals
+          ≡ run_statement context written (Mir.assign target rvalue) other
+    assigns_alike rvalue closed = rw (same_action rvalue closed, same_finish) refl
+
+    pub calls_alike : (name : FunctionRef) (arguments : List Operand)
+        → name_is_closed is_open name && all (is_closed is_open) arguments ≡ true
+        → run_statement context written (Mir.call target name arguments) locals
+          ≡ run_statement context written (Mir.call target name arguments) other
+    calls_alike name arguments closed =
+        let (named, given) = both _ _ closed in
+        let (found, deep, _) = same_callee name named in
+        rw (found, deep, same_reads arguments given, same_finish) refl
+
+-- ## The code after it
+
+abbrev but_normally : (rest : Flow → Computation) → Flow → Computation
+but_normally _ (normally _) = node fault
+but_normally rest flow = rest flow
+
+same_rest : (it : Run) (statement : Statement) (locals : Locals) (rest : Flow → Computation)
+    → ends_path statement ≡ true
+    → (run_reserved it statement locals >>= rest)
+      ≡ (run_reserved it statement locals >>= but_normally rest)
+same_rest _ (Mir.exit depth) locals rest _ =
+    pure-bind (exiting depth locals) rest
+    ∙ sym (pure-bind (exiting depth locals) (but_normally rest))
+same_rest it (Mir.return source) locals rest _ = returns (read it.context locals source)
+  where
+    returns : (found : Option Value)
+        → (or_fault (bind found λ value. some (returning value)) >>= rest)
+          ≡ (or_fault (bind found λ value. some (returning value)) >>= but_normally rest)
+    returns none = fault-bind rest ∙ sym (fault-bind (but_normally rest))
+    returns (some value) =
+        pure-bind (returning value) rest ∙ sym (pure-bind (returning value) (but_normally rest))
+same_rest _ (Mir.abort kind) _ rest _ =
+    node-bind (op (inl (abort kind)) absurd) rest
+    ∙ ap (λ next. node (op (inl (abort kind)) next)) (fun_ext λ never. absurd never)
+    ∙ sym (node-bind (op (inl (abort kind)) absurd) (but_normally rest))
+same_rest _ Mir.unreachable _ rest _ = fault-bind rest ∙ sym (fault-bind (but_normally rest))
+same_rest _ _ _ _ never = absurd (false≢true never)
+
+-- Control doesn't reach it, so any loans hold there.
+pub never_falls :
+    {it : Run} {scope : Scope} {targets : List ℕ} {from to : Code} (statement : Statement)
+    (before after : Loans) (exits : List Loans)
+    → ends_path statement ≡ true
+    → Passes it scope targets (leaving before exits) (run_reserved it statement) from to
+    → Passes it scope targets (leaving after exits) (run_reserved it statement) from to
+never_falls {it} statement _ _ _ ends passes = record {
+  runs = λ points rest known now settled continues.
+      as_tree (same_rest it statement known.locals rest ends) (
+        passes.runs points (but_normally rest) known now settled (elim [
+          | normally _ ↦ λ _ _ _ _ _ _. at_fault
+          | exiting depth locals ↦ continues (exiting depth locals)
+          | returning value ↦ continues (returning value)
+        ]));
+}
+
+same_after : (it : Run) (last : Statement) (rest : Flow → Computation)
+    → ends_path last ≡ true
+    → (flow : Flow)
+    → (and_then (run_body it.context (types it) (last ⨾ skip)) flow >>= rest)
+      ≡ (and_then (run_body it.context (types it) (last ⨾ skip)) flow >>= but_normally rest)
+same_after it last rest ends (normally locals) =
+    let onward = λ (next : Flow → Computation) (flow : Flow).
+      and_then (run_body it.context (types it) skip) flow >>= next in
+    let alike : (flow : Flow)
+        → but_normally (onward rest) flow ≡ but_normally (onward (but_normally rest)) flow =
+      elim [
+        | normally _ ↦ refl
+        | exiting depth own ↦
+            pure-bind (exiting depth own) rest
+            ∙ sym (pure-bind (exiting depth own) (but_normally rest))
+        | returning value ↦
+            pure-bind (returning value) rest ∙ sym (pure-bind (returning value) (but_normally rest))
+      ] in
+    bind_assoc _ _ rest
+    ∙ same_rest it last locals (onward rest) ends
+    ∙ ap (λ next. run_reserved it last locals >>= next) (fun_ext alike)
+    ∙ sym (same_rest it last locals (onward (but_normally rest)) ends)
+    ∙ sym (bind_assoc _ _ (but_normally rest))
+same_after _ _ rest _ (exiting depth own) =
+    pure-bind (exiting depth own) rest ∙ sym (pure-bind (exiting depth own) (but_normally rest))
+same_after _ _ rest _ (returning value) =
+    pure-bind (returning value) rest ∙ sym (pure-bind (returning value) (but_normally rest))
+
+pub pair_never_falls :
+    {it : Run} {scope : Scope} {from to : Code} (first last : Statement) (before after : Loans)
+    → ends_path last ≡ true
+    → Passes it scope []
+        (leaving before [])
+        (run_body it.context (types it) (first ⨾ last ⨾ skip))
+        from to
+    → Passes it scope []
+        (leaving after [])
+        (run_body it.context (types it) (first ⨾ last ⨾ skip))
+        from to
+pair_never_falls {it} first last _ _ ends passes = record {
+  runs = λ points rest known now settled continues.
+      as_tree
+        (bind_assoc _ _ rest
+          ∙ ap (λ next. run_reserved it first known.locals >>= next)
+              (fun_ext (same_after it last rest ends))
+          ∙ sym (bind_assoc _ _ (but_normally rest)))
+        (passes.runs points (but_normally rest) known now settled (elim [
+          | normally _ ↦ λ _ _ _ _ _ _. at_fault
+          | exiting depth locals ↦ continues (exiting depth locals)
+          | returning value ↦ continues (returning value)
+        ]));
+}

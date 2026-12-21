@@ -1,0 +1,211 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The statements that have no body.
+
+from RattleDenotation.Context use concrete
+from RattleDenotation.Denotation use
+    Flow, choose_nans, exiting, finish_with, normally, returning, run_statement, write
+from RattleDenotation.Expressions use Locals, read, update
+from RattleDenotation.Operations use call
+from RattleDenotation.Vectors use becomes_bytes
+from RattleLanguage.Options use bind, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Local, Operand, Statement, Ty, VectorOp, block, loop, switch, type_overflow, with_storage,
+    with_witness
+from RattleLanguage.Types use Environment
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattlePruning.Names use in_operand, in_statement, in_type, in_vector
+from RattlePruning.Proofs.Alike use Alike
+from RattlePruning.Proofs.Code.Actions use
+    alike_action, alike_actions, alike_constant, alike_nans, alike_rvalue, alike_transfer
+from RattlePruning.Proofs.Code.Contexts use same_has_type
+from RattlePruning.Proofs.Code.Intrinsics use transfers_agree
+from RattlePruning.Proofs.Code.Operands use
+    all_reads_agree, callees_agree, generics_agree, reads_agree, same_callee_too_deep,
+    same_part_too_deep, update_is_live
+from RattlePruning.Proofs.Code.Places use stores_agree
+from RattlePruning.Proofs.Code.Rvalues use rvalues_agree
+from RattlePruning.Proofs.Code.Trees use
+    alike_abort, alike_at, alike_bind, alike_cond, alike_fault, alike_or_fault, alike_pure,
+    alike_trigger
+from RattlePruning.Proofs.Code.Types use constants_agree
+from RattlePruning.Proofs.Code.Vectors use plans_agree
+from RattlePruning.Proofs.Live use
+    Agree, Anything, Chosen, Every, LiveLocals, LiveNames, LiveTerms, LiveValue, Scene, new_context,
+    old_context
+from RattlePruning.Proofs.Options use
+    Holds, agree_bind, agree_only_if, agree_some, every_gathered, every_head, every_left,
+    every_right, every_tail, holds_at, whatever
+from RattlePruning.Selections use by_statement
+from RattleTables.Table use gather
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, false, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use Option
+from std.Path use ap, refl, ◌≡◌
+
+abbrev pub LiveFlow : Scene → Flow → Type 0
+LiveFlow scene (normally locals) = LiveLocals scene locals
+LiveFlow scene (exiting _ locals) = LiveLocals scene locals
+LiveFlow scene (returning value) = LiveValue scene value
+
+abbrev pub has_body : Statement → Bool
+has_body (with_storage _ _ _) = true
+has_body (with_witness _ _ _ _ _) = true
+has_body (Statement.cond _ _ _) = true
+has_body (switch _ _) = true
+has_body (block _) = true
+has_body (loop _) = true
+has_body _ = false
+
+mod _ (scene : Scene) (terms : Environment) (live_terms : LiveTerms scene terms) (types : List Ty)
+    (live_types : LiveNames scene (gather in_type types)) (locals : Locals)
+    (live_locals : LiveLocals scene locals) where
+  pub local_type :
+      (local : Local) → Holds (λ ty. LiveNames scene (in_type ty)) (get_elem? types local)
+  local_type local = holds_at types local (every_gathered in_type types live_types)
+
+  pub writes_agree : (local : Local) (value : Value)
+      → LiveValue scene value
+      → Agree
+          (LiveLocals scene)
+          (write (new_context scene terms) types locals local value)
+          (write (old_context scene terms) types locals local value)
+  writes_agree local value live = agree_bind _ _ _ _ (local_type local) λ ty names.
+      agree_only_if _ _ (update locals local value)
+        (same_has_type scene terms live_terms value ty names)
+        (update_is_live scene locals local value live_locals live)
+
+  reads : (source : Operand)
+      → LiveNames scene (in_operand source)
+      → Agree
+          (LiveValue scene)
+          (read (new_context scene terms) locals source)
+          (read (old_context scene terms) locals source)
+  reads = reads_agree scene terms live_terms locals live_locals
+
+  all_reads : (sources : List Operand)
+      → LiveNames scene (gather in_operand sources)
+      → Agree
+          (Every (LiveValue scene))
+          (traverse (read (new_context scene terms) locals) sources)
+          (traverse (read (old_context scene terms) locals) sources)
+  all_reads = all_reads_agree scene terms live_terms locals live_locals
+
+  nans_for : (new old : Option Value)
+      → new ≡ old
+      → Alike scene Anything (choose_nans new) (choose_nans old)
+  nans_for _ old same = alike_at (ap choose_nans same) refl (alike_nans scene old)
+
+  same_bytes_source : (operation : VectorOp)
+      → LiveNames scene (in_vector operation)
+      → bind (becomes_bytes operation) (read (new_context scene terms) locals)
+        ≡ bind (becomes_bytes operation) (read (old_context scene terms) locals)
+  same_bytes_source (Mir.reinterpret source) names = (reads source names).same
+  same_bytes_source (Mir.masked_store _ pointer source) names =
+      (reads source (
+        every_head (every_tail
+          (every_gathered in_operand [ pointer, source ] (every_right _ _ names))))).same
+  same_bytes_source (Mir.scatter _ pointer source) names =
+      (reads source (
+        every_head (every_tail
+          (every_gathered in_operand [ pointer, source ] (every_right _ _ names))))).same
+  same_bytes_source _ _ = refl
+
+  goes_on : {A : Type 0} {P : A → Type 0} (t s : Code A)
+      → Alike scene P t s
+      → Alike scene
+          (LiveFlow scene)
+          (t >>= λ _. pure (normally locals))
+          (s >>= λ _. pure (normally locals))
+  goes_on t s it = alike_bind t s _ _ it λ _ _. alike_pure (normally locals) live_locals
+
+  pub alike_finish : (local : Local) (value : Value)
+      → LiveValue scene value
+      → Alike scene
+          (LiveFlow scene)
+          (finish_with (new_context scene terms) types locals local value)
+          (finish_with (old_context scene terms) types locals local value)
+  alike_finish local value live = alike_or_fault _ _ (
+      agree_bind _ _ _ _ (writes_agree local value live)
+        λ changed it. agree_some (normally changed) it)
+
+  pub alike_simple : (statement : Statement)
+      → has_body statement ≡ false
+      → Chosen scene (by_statement statement)
+      → LiveNames scene (in_statement statement)
+      → Alike scene
+          (LiveFlow scene)
+          (run_statement (new_context scene terms) types statement locals)
+          (run_statement (old_context scene terms) types statement locals)
+  alike_simple (Mir.assign local rvalue) _ chosen names =
+      alike_bind _ _ _ _
+        (alike_rvalue scene rvalue _ _
+          (rvalues_agree scene terms live_terms locals live_locals rvalue chosen names))
+        (alike_finish local)
+  alike_simple (Mir.store place source) _ _ names =
+      alike_bind _ _ _ _ (nans_for _ _ (reads source (every_right _ _ names)).same) λ nans _.
+        goes_on _ _ (
+          alike_action scene _ _ (
+            stores_agree scene terms live_terms locals live_locals place source nans
+              (every_left _ _ names) (every_right _ _ names)))
+  alike_simple (Mir.vector local operation) _ chosen names =
+      alike_bind _ _ _ _ (nans_for _ _ (same_bytes_source operation names)) λ nans _.
+        alike_bind _ _ _ _
+          (alike_or_fault _ _ (
+            agree_bind _ _ _ _ (local_type local) λ ty typed.
+              plans_agree scene terms live_terms locals live_locals ty nans typed operation chosen
+                names))
+          λ plan live.
+            alike_bind _ _ _ _ (alike_actions scene plan.lanes live.0)
+              λ lanes all. alike_finish local (plan.result lanes) (live.1 lanes all)
+  alike_simple (Mir.bulk local operation sources) _ _ names =
+      alike_bind _ _ _ _
+        (alike_or_fault _ _ (
+          agree_bind _ _ _ _ (all_reads sources names)
+            λ values. transfers_agree scene terms live_terms operation values))
+        λ transfer live.
+          alike_bind _ _ _ _ (alike_transfer scene transfer live) (alike_finish local)
+  alike_simple (Mir.call local name arguments) _ chosen names =
+      alike_bind _ _ _ _
+        (alike_cond _ _ _ _ _ _
+          (same_callee_too_deep scene terms live_terms locals live_locals name chosen
+            (every_left _ _ names))
+          (alike_abort type_overflow)
+          (alike_or_fault _ _ (
+            callees_agree scene terms live_terms locals live_locals name chosen
+              (every_left _ _ names))))
+        λ callee live.
+          alike_bind _ _ _ _ (alike_or_fault _ _ (all_reads arguments (every_right _ _ names)))
+            λ values all.
+              alike_bind _ _ _ _
+                (alike_or_fault _ _
+                  (whatever (bind (get_elem? types local) (concrete (old_context scene terms)))))
+                λ result _.
+                  alike_bind _ _ _ _ (alike_trigger (inr (call callee values result)) (live, all))
+                    (alike_finish local)
+  alike_simple (Mir.read_constant local source trait index) _ _ names =
+      alike_bind _ _ _ _
+        (alike_cond _ _ _ _ _ _
+          (same_part_too_deep scene terms live_terms locals live_locals source names)
+          (alike_abort type_overflow)
+          (alike_or_fault _ _
+            (generics_agree scene terms live_terms locals live_locals source names)))
+        λ witness live.
+          alike_bind _ _ _ _ (alike_or_fault _ _ (constants_agree scene witness trait index live))
+            λ held shown. alike_bind _ _ _ _ (alike_or_fault _ _ (local_type local)) λ ty typed.
+              alike_bind _ _ _ _ (alike_constant scene terms ty held shown live_terms typed)
+                (alike_finish local)
+  alike_simple (Mir.exit depth) _ _ _ = alike_pure (exiting depth locals) live_locals
+  alike_simple (Mir.return source) _ _ names =
+      alike_or_fault _ _
+        (agree_bind _ _ _ _ (reads source names) λ value it. agree_some (returning value) it)
+  alike_simple (Mir.label _) _ _ _ = alike_pure (normally locals) live_locals
+  alike_simple (Mir.abort kind) _ _ _ = alike_abort kind
+  alike_simple Mir.unreachable _ _ _ = alike_fault
+  alike_simple _ never _ _ = absurd (true≢false never)

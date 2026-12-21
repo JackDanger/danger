@@ -1,0 +1,178 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an adapter yields, from what its source does. These are lemmas, which a reviewer can skip.
+from Prim.Native.Nat use suc
+from Rattle.core.specs.Traits.Iterator use
+    Answers, Chaining, Chains, Counting, Drains, Fuses, IfPresent, Inspects, Lifted, Limits,
+    Mapping, Peeking, Peeks, Runs, Seeks, Skips, Steps, TakesWhile, Testing, Yields, YieldsFirstBy,
+    begins, listed, turns
+from Rattle.core.specs.Lemmas.Traits.Iterator use ActsAs, yields_one_more
+from native.List use drop, drop_left, drop_of_length-le, length-map, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub kept : {A : Type 0} → (A → Bool) → List A → List A
+kept _ [] = []
+kept test (x ∷ xs) = cond (test x) (x ∷ kept test xs) (kept test xs)
+
+abbrev pub while_passing : {A : Type 0} → (A → Bool) → List A → List A
+while_passing _ [] = []
+while_passing test (x ∷ xs) = cond (test x) (x ∷ while_passing test xs) []
+
+mod _ {ℓ} {S A : Type 0} (steps : Steps {ℓ} S A) where
+  pub then_more : (before : S) (xs : List A) (next : S) (ys : List A)
+      → Yields steps before xs next
+      → Drains steps next ys
+      → Drains steps before (xs ++ ys)
+  then_more _ [] _ ys same drains = subst (λ it. Drains steps it ys) (sym same.lower) drains
+  then_more _ (_ ∷ xs) next ys (second, step, others) drains = (second, step, then_more second xs next ys others drains)
+
+  pub drains_inspect : {F : Type 0} (post : F → A → Unit {0} → F → Type ℓ) (before : Mapping S F) (xs : List A)
+      → Drains (Inspects steps post) before xs
+      → Drains steps before.source xs
+  drains_inspect _ _ [] (after, ends) = (after.source, ends.0)
+  drains_inspect post _ (_ ∷ xs) (next, step, others) = (next.source, step.0, drains_inspect post next xs others)
+
+  pub drains_fuse : (before : S) (xs : List A) → Drains (Fuses steps) (some before) xs → Drains steps before xs
+  drains_fuse _ [] (_, (after, ends, _)) = (after, ends)
+  drains_fuse _ (_ ∷ xs) (_, (next, step, is), others) =
+      (next, step, drains_fuse next xs (subst (λ it. Drains (Fuses steps) it xs) is others))
+
+  pub drains_peekable : (before : Peeking S A) (xs : List A)
+      → before.peeked ≡ none
+      → Drains (Peeks steps) before xs
+      → Drains steps before.source xs
+  drains_peekable _ [] unpeeked (_, (inl peeked, _)) = absurd (grind only (unpeeked, peeked.0))
+  drains_peekable _ [] _ (after, (inr ends, _)) = (after.source, ends.1)
+  drains_peekable _ (_ ∷ _) unpeeked (_, (inl peeked, _), _) = absurd (grind only (unpeeked, peeked.0))
+  drains_peekable _ (_ ∷ xs) _ (next, (inr step, unpeeked), others) =
+      (next.source, step.1, drains_peekable next xs unpeeked others)
+
+  mod _ {F : Type 0} (post : F → A → Bool → F → Type ℓ) (Holds : F → Type 0) (test : A → Bool)
+      (acts : ActsAs post Holds test) where
+    passed_over : (source : S) (function : F)
+        → Holds function
+        → {rest : S} {f : F} {nothing : Unit {0}}
+        → Runs steps (Answers post false) source function tt rest f nothing
+        → Holds f × (xs : List A) × Yields steps source xs rest × ((ys : List A) → kept test (xs ++ ys) ≡ kept test ys)
+    passed_over _ _ holds begins = (holds, [], record { lower = refl }, λ _. refl)
+    passed_over source function holds (turns rest f _ x after g _ runs step turned) =
+        let (still, xs, yields, skipped) = passed_over source function holds runs in
+        let (keeps, fails) = acts f x false g still turned in
+        (keeps, xs ++ [ x ], yields_one_more steps source xs yields step,
+          λ ys. grind only (skipped (x ∷ ys), fails, append_assoc xs [ x ] ys))
+
+    pub drains_filter : (before : Mapping S F) (ys : List A)
+        → Holds before.function
+        → Drains (Seeks steps post true) before ys
+        → (xs : List A) × Drains steps before.source xs × (ys ≡ kept test xs)
+    drains_filter before [] holds (after, (rest, f, _, runs, how)) =
+        let (_, xs, yields, skipped) = passed_over before.source before.function holds runs in
+        elim how [
+          | inl ended ↦
+              (xs ++ [], then_more _ xs rest [] yields (after.source, ended.0), sym (skipped []))
+          | inr found ↦ absurd (grind only found.2.0)
+        ]
+    drains_filter before (y ∷ ys) holds (next, (rest, f, _, runs, how), others) =
+        let (still, xs, yields, skipped) = passed_over before.source before.function holds runs in
+        elim how [
+          | inl ended ↦ absurd (grind only ended.1.lower.0)
+          | inr found ↦
+              let (x, step, (is, called)) = found in
+              let (keeps, passes) = acts f x true next.function still called in
+              let (later, drains, filtered) = drains_filter next ys keeps others in
+              (xs ++ x ∷ later, then_more _ xs rest (x ∷ later) yields (next.source, step, drains),
+                grind only (skipped (x ∷ later), passes, filtered, is))
+        ]
+
+-- ---- Of a source whose value is the list of what it has left, as `view` shows each item
+
+mod _ {ℓ} {A B : Type 0} (view : A → B) where
+  abbrev items : Steps {ℓ} (List B) A
+  items = Lifted {ℓ} (YieldsFirstBy view)
+
+  yielded : (before : List B) (xs : List A) (after : List B)
+      → Yields items before xs after
+      → before ≡ map view xs ++ after
+  yielded _ [] _ same = same.lower
+  yielded _ (x ∷ xs) after (next, step, others) = step.lower ∙ ap (λ it. view x ∷ it) (yielded next xs after others)
+
+  pub drains_take : (before : Counting (List B)) (xs : List A)
+      → Drains (Limits items) before xs
+      → map view xs ≡ take before.count before.source
+  drains_take before [] (_, inl spent) = sym (ap (λ count. take count before.source) spent.0)
+  drains_take before [] (_, inr ends) = grind only ends.0.lower.0
+  drains_take _ (_ ∷ _) (_, inl spent, _) = absurd (grind only spent.1)
+  drains_take before (x ∷ xs) (next, inr step, others) =
+      let counted : suc next.count ≡ before.count = omega only step.1 in
+      ap (λ it. view x ∷ it) (drains_take next xs others) ∙ λ i. take (counted i) (sym step.0.lower i)
+
+  pub drains_skip : (before : Counting (List B)) (xs : List A)
+      → Drains (Skips items) before xs
+      → map view xs ≡ drop before.count before.source
+  drains_skip before [] (_, ((passed, (rest, yields, ends), few), _)) =
+      let seen = map view passed in
+      let all : before.source ≡ seen =
+        yielded _ passed rest yields ∙ ap (λ it. seen ++ it) ends.lower.0 ∙ append-nil seen in
+      sym (ap (drop before.count) all ∙ drop_of_length-le seen (omega only (few, length-map passed view)))
+  drains_skip before (x ∷ xs) (next, ((passed, (rest, yields, step), counted), spent), others) =
+      let seen = map view passed in
+      let parts : before.source ≡ seen ++ view x ∷ next.source =
+        yielded _ passed rest yields ∙ ap (λ it. seen ++ it) step.lower in
+      let as_many = sym (length-map passed view ∙ counted) in
+      ap (λ it. view x ∷ it) (drains_skip next xs others ∙ ap (λ count. drop count next.source) spent)
+      ∙ sym ((λ i. drop (as_many i) (parts i)) ∙ drop_left seen (view x ∷ next.source))
+
+  abbrev left_in : Option (List B) → List B
+  left_in (some rest) = rest
+  left_in none = []
+
+  fused : (before : Option (List B)) (it : Option A) (after : Option (List B))
+      → Fuses items before it after
+      → left_in before ≡ map view (listed it) ++ left_in after × (it ≡ none → left_in after ≡ [])
+  fused none _ _ step = grind only step.lower
+  fused (some _) none _ step = grind only (step.1.lower, step.2)
+  fused (some _) (some _) _ step = grind only (step.1.lower, step.2)
+
+  present : (before : Option (List B)) (it : Option A) (after : Option (List B))
+      → IfPresent items before it after
+      → left_in before ≡ map view (listed it) ++ left_in after × (it ≡ none → left_in after ≡ [])
+  present none _ _ step = grind only step.lower
+  present (some _) none _ step = grind only (step.1.lower, step.2)
+  present (some _) (some _) _ step = grind only (step.1.lower, step.2)
+
+  chained : (before : Chaining (List B) (List B)) (xs : List A)
+      → Drains (Chains items items) before xs
+      → map view xs ≡ left_in before.first ++ left_in before.second
+  chained _ [] (_, inl first) = absurd (first.0 refl)
+  chained before [] (after, inr second) =
+      grind only (fused before.first none after.first second.0, present before.second none after.second second.1)
+  chained before (x ∷ xs) (next, inl first, others) =
+      grind only (chained next xs others, fused before.first (some x) next.first first.1, first.2)
+  chained before (x ∷ xs) (next, inr second, others) =
+      grind only (chained next xs others, fused before.first none next.first second.0,
+        present before.second (some x) next.second second.1)
+
+  pub drains_chain : (first second : List B) (xs : List A)
+      → Drains (Chains items items) (record { first = some first; second = some second }) xs
+      → map view xs ≡ first ++ second
+  drains_chain _ _ xs = chained _ xs
+
+  pub drains_take_while : {F : Type 0} (post : F → A → Bool → F → Type ℓ) (Holds : F → Type 0) (test : B → Bool)
+      → ActsAs post Holds (λ x. test (view x))
+      → (before : Testing (List B) F) (xs : List A)
+      → Holds before.function
+      → before.is_done ≡ false
+      → Drains (TakesWhile items post) before xs
+      → map view xs ≡ while_passing test before.source
+  drains_take_while _ _ _ _ _ [] _ going (_, inl done) = absurd (grind only (going, done.0))
+  drains_take_while _ _ test _ _ [] _ _ (_, inr (_, inl ends)) = sym (ap (while_passing test) ends.0.lower.0)
+  drains_take_while _ _ _ acts before [] holds _ (after, inr (_, inr (x, step, called, _))) =
+      grind only (step.lower, (acts before.function x false after.function holds called).1)
+  drains_take_while post Holds test acts before (x ∷ xs) holds _ (next, (_, step, called, going), others) =
+      let (keeps, passes) = acts before.function x true next.function holds called in
+      grind only (step.lower, passes, drains_take_while post Holds test acts next xs keeps going others)

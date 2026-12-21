@@ -1,0 +1,685 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An assignment whose code computes a word and moves it to the local's register.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.layout.specs.Soundness use HasKind
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.machine.types use Float
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Inst, Operand as Word
+from Rattle.mir.specs.Meaning use binary_op_of, operand_of, ty_of, unary_op_of
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-UnaryOp as UnaryOp,
+    rvalue-Operand as Operand, ty-Ty as Ty
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Builtins.Dividing use finds_by_dividing
+from Rattle.o3_rules.specs.Lemmas.Floats.Operators use
+    copying_sign, dividing, multiplying_and_adding, operating_turned
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+use Rattle.o3_rules.specs.Lemmas.Values.Computing as Rules
+from Rattle.o3_rules.specs.Lemmas.Values.Computing use IsShown, evaluation_rule, reads_word
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use
+    Evaluates, IsWordOf, ReadsAs, evaluates_binary, evaluates_cast, evaluates_mul_add,
+    evaluates_rounding, evaluates_saturation, evaluates_truncation, evaluates_unary
+from Rattle.o3_rules.specs.Lemmas.Values.Giving use IsOneAction
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use is_read
+from Rattle.o3_rules.specs.Lemmas.Within use finds_seeing, finds_then, same_operand
+from Rattle.o3_tracking.specs.Admitting use is_closed, rvalue_is_closed
+use Rattle.o3_tracking.specs.Floats as OnFloats
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope
+from Rattle.o3_tracking.specs.Numbers use IsResult
+from Rattle.o3_words.types use Int
+from Rattle.to_mid.specs.Internal.Assigning use
+    Calculates, Declines, IsShort, LowersCast, Measures, SetsWord
+from Rattle.to_mid.specs.Internal.Builtins.Acting use Acts, Deed, DividesByCall, is_wide, taken_by
+from Rattle.to_mid.specs.Internal.Code use Instructions
+from Rattle.to_mid.specs.Internal.Moves use Nowhere, nothing
+from Rattle.to_mid.specs.Internal.Statements use
+    Fits, LowersStatement, Setting, cast_in, operand_type, register_of, scope_of, setting, types_of,
+    word_for
+from Rattle.to_mid.specs.Internal.Temporaries use count
+from Rattle.to_mid.specs.Internal.Words.Scalars use
+    IsKindOf, apply, as_number, can_apply, can_be_float, can_be_int, can_operate, covers_binary,
+    covers_unary, is_long, kind_of, operate, to_float, to_int
+from Rattle.to_mid.specs.Lemmas.Building.Acting use
+    acts_by_declining, acts_by_moving, acts_by_writing, acts_so, is_early, is_fresh, names_callee,
+    still_there, ◌▸▸◌
+from Rattle.to_mid.specs.Lemmas.Building.Hosting use acts_achieve, shows_past
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use always, when_of_in
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use moves_by_computing
+from Rattle.to_mid.specs.Lemmas.Statements.Admitted use is_word_for, lowers_plainly, word_home
+from Rattle.to_mid.specs.Lemmas.Values.Slots use same_type
+from Rattle.to_mid.specs.Lemmas.Values.Words.Scalars use
+    CastsIn, IsOfKind, IsTypeOf, applying, casting_to_float, casting_to_int, conversion, float_word,
+    kind_of_value, operating, resolved, type_of_kind
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, scalar-Scalar as Scalar
+from Rattle.wide_run.specs.Run use Floats
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Remainder use is_narrow
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatRemainder use left_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern
+from RattleDenotation.Context use concrete, gives, has_type, usize_value, with_layout
+from RattleDenotation.Expressions use evaluate, read
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use Layout, extent_of
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use concrete_type, scalar
+from RattleLanguage.Value use Value, to_bits
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option as prelude-Option, none as None, some, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub either_way :
+    {A B : Type 0} (test : Bool) → (test ≡ true → A) → (test ≡ false → B) → ((test ≡ true) × A) ⊎ B
+either_way true covered _ = inl (refl, covered refl)
+either_way false _ declined = inr (declined refl)
+
+pub not_long :
+    (kind : Scalar) → ((signed : Bool) → ¬ (kind ≡ Scalar.Long signed)) → is_long kind ≡ false
+not_long (Scalar.Long signed) never = absurd (never signed refl)
+not_long _ _ = refl
+
+abbrev pub Calculated :
+    Builder → Word → (needs : Floats → Regs → Bool) (value : Floats → Regs → ℕ) → Deed
+Calculated old word needs value it _ from to =
+    Rules.Calculates it (taken_by old) from to word (needs it.call.scene.floats)
+      (value it.call.scene.floats)
+
+pub acts_by_calculating :
+    {old new : Builder} (word : Word) (needs : Floats → Regs → Bool) (value : Floats → Regs → ℕ)
+    → Calculates old new word needs value ⊎ Declines old new
+    → Acts old new (Calculated old word needs value)
+acts_by_calculating _ _ _ (inl gives) =
+    acts_so _ (acts_by_moving (moves_by_computing (when_of_in _ _ gives) nothing Nowhere))
+      λ _ _ _ _ hosts moved known now tree needed. finds_seeing λ _ _ settled sees.
+        moved known now tree _ _
+          (λ regs bytes shows _ last keeps _.
+            needed last bytes (shows_past regs last hosts sees.well_formed settled keeps shows))
+          λ _ _ _ _ _ _ _ gave. gave.2
+acts_by_calculating {old} _ _ _ (inr (reason, declined)) =
+    rw declined (acts_by_declining old reason _)
+
+are_patterns : (f : Float) (x y : ℕ)
+    → OnFloats.is_clean f x && OnFloats.is_clean f y ≡ true
+    → IsPattern (OnFloats.format_for f) x × IsPattern (OnFloats.format_for f) y
+are_patterns Float.F32 _ _ clean = grind_qf only clean
+are_patterns Float.F64 _ _ clean = grind_qf only clean
+
+picks_routine : (f : Float) → eqb (is_wide f) 0 ≡ is_narrow (OnFloats.format_for f)
+picks_routine Float.F32 = refl
+picks_routine Float.F64 = refl
+
+acts_by_dividing : {old new : Builder} (f : Float) (left right word : Word)
+    → DividesByCall old new f left right word
+    → Acts old new (
+        Calculated old word
+          (λ _ regs.
+            OnFloats.is_clean f (operand regs left) && OnFloats.is_clean f (operand regs right))
+          λ _ regs. left_word (OnFloats.format_for f) (operand regs left) (operand regs right))
+acts_by_dividing {old} f left right word divides =
+    let middle = divides.middle in
+    let line = divides.calls in
+    let format = OnFloats.format_for f in
+    let moving = acts_by_moving (moves_by_computing (always _ divides.moves) nothing Nowhere) in
+    let calling = acts_by_writing line.calls in
+    let grows = moving.advances.registers in
+    let had_left = is_early old left divides.are_early.0 in
+    let had_right = is_early old right divides.are_early.1 in
+    let has_left = is_early middle left (still_there left _ _ grows divides.are_early.0) in
+    let has_right = is_early middle right (still_there right _ _ grows divides.are_early.1) in
+    let has_first = is_early middle divides.first divides.are_there.0 in
+    let has_second = is_early middle divides.second divides.are_there.1 in
+    let Ready = λ (regs : Regs).
+      ((operand regs divides.first ≡ operand regs left)
+        × (operand regs divides.second ≡ operand regs right))
+      × (IsPattern format (operand regs left) × IsPattern format (operand regs right)) in
+    acts_so _ (moving ▸▸ calling)
+      λ it _ _ to hosts (_, moves, ((number, row, is_line), _)) known now tree needed.
+        let callee = names_callee hosts number ∙ row in
+        let register = line.register.id in
+        finds_then {First = λ _ _ regs _. Ready regs} (λ _ _ _. Unit) (grows, moving.advances.depth,
+            omega only (hosts.has_depth, hosts.has_area, calling.advances.depth))
+          (moves known now tree (λ _ _. Unit) (λ regs _. Ready regs) (λ _ _ _ _ _ _ _. tt)
+            λ regs bytes last _ shows _ spares gave.
+              let kept =
+                λ (own : ℕ) (below : own < count old). spares.registers own (inl below) refl in
+              (gave.2,
+                rw (same_operand (taken_by old) regs last left kept had_left,
+                    same_operand (taken_by old) regs last right kept had_right)
+                  (are_patterns f _ _ (needed regs bytes shows))))
+          (λ _ _ _. tt) (λ _ _ _ _ _ _ _ _ _. tt)
+          (λ _ _ _ regs _ _ last _ leaves ready.
+            let same =
+              λ (own : Word). same_operand (taken_by middle) regs last own leaves.registers in
+            rw (same divides.first has_first, same divides.second has_second, same left has_left,
+                same right has_right)
+              ready)
+          λ _ _ _ _.
+            rw (is_line, line.is_result)
+              (finds_by_dividing format number divides.first divides.second (is_wide f) register to
+                _ _ (rw callee (refl, refl, refl))
+                (is_fresh hosts middle register (omega only (line.is_next, grows)))
+                (picks_routine f)
+                λ regs _ (_, (same, patterns)). (rw (same.0, same.1) patterns,
+                  λ _.
+                    let found =
+                      left_word format (operand regs divides.first) (operand regs divides.second) in
+                    let kept = λ (own : Word).
+                      same_operand (taken_by middle) regs (update regs register found) own
+                        λ other below.
+                          update_other regs register found other
+                            (omega only (below, line.is_next)) in
+                    rw (kept left has_left, kept right has_right, ← same.0, ← same.1)
+                      (update_same regs register found)))
+
+mod _ (old new : Lowering) (local : ℕ) (word : Word) where
+  pub word_keeps : SetsWord old new local word → setting new ≡ setting old
+  word_keeps (inl (emits, _)) = emits.0
+  word_keeps (inr (same, _)) = same
+
+  pub acts_by_setting :
+      SetsWord old new local word
+      → Acts old.out new.out λ _ graph from to.
+        Instructions [ Inst.Move (register_of local) word ] graph from to
+        × IsShort old local
+        × Unit {1}
+  acts_by_setting (inl (emits, short)) =
+      acts_so _ (acts_by_writing emits.1) λ _ _ _ _ _ (moves, _). (moves, short, tt)
+  acts_by_setting (inr (_, (reason, is_declined))) =
+      rw is_declined (acts_by_declining old.out reason _)
+
+mod _ (old middle new : Lowering) (local : ℕ) (word : Word) (same : setting middle ≡ setting old)
+    (sets : SetsWord middle new local word) where
+  calculated : (rvalue : Mir.Rvalue) (needs : Floats → Regs → Bool) (value : Floats → Regs → ℕ)
+      → Acts old.out middle.out (Calculated old.out word needs value)
+      → IsOneAction rvalue
+      → ((it : Run) (graph : Graph) (known : Known) (now : MirState)
+          → Fits it graph old
+          → rvalue_is_closed it.plan.is_open rvalue ≡ true
+          → IsSettled it (scope_of old) known now
+          → Evaluates it.context known.locals
+              (IsShown it known)
+              (needs it.call.scene.floats)
+              (value it.call.scene.floats)
+              rvalue)
+      → LowersStatement old new (Mir.assign local rvalue)
+  calculated rvalue needs value first is_plain evaluates =
+      lowers_plainly old new (Mir.assign local rvalue) λ ready may_write.
+        let kept = word_keeps middle new local word sets ∙ same in
+        let second = acts_by_setting middle new local word sets in
+        (kept,
+          acts_achieve old new _ ready kept (first ▸▸ second)
+            λ it graph from to fits _ hosts (between, calculates, (moves, is_short_home, _)) targets
+                admits _.
+              let closed = admits.is_closed in
+              let (home, is_home, is_short) = is_short_home in
+              let homes = ap (λ (own : Setting). own.fixed.homes) same in
+              let short : IsShort old local = (home, rw (← homes) is_home, is_short) in
+              evaluation_rule it (scope_of old) targets (taken_by old.out) from to local rvalue
+                local word _ _
+                (omega only
+                  (hosts.has_depth, hosts.has_area, first.advances.depth, second.advances.depth))
+                (may_write local refl) is_plain (word_home fits local short (grind_qf only closed))
+                (λ known now. evaluates it graph known now fits (grind_qf only closed))
+                (rw (← moves) calculates))
+
+  pub evaluated : (rvalue : Mir.Rvalue) (needs : Floats → Regs → Bool) (value : Floats → Regs → ℕ)
+      → Calculates old.out middle.out word needs value ⊎ Declines old.out middle.out
+      → IsOneAction rvalue
+      → ((it : Run) (graph : Graph) (known : Known) (now : MirState)
+          → Fits it graph old
+          → rvalue_is_closed it.plan.is_open rvalue ≡ true
+          → IsSettled it (scope_of old) known now
+          → Evaluates it.context known.locals
+              (IsShown it known)
+              (needs it.call.scene.floats)
+              (value it.call.scene.floats)
+              rvalue)
+      → LowersStatement old new (Mir.assign local rvalue)
+  evaluated rvalue needs value gives =
+      calculated rvalue needs value (acts_by_calculating word needs value gives)
+
+  pub declined : (rvalue : Mir.Rvalue)
+      → Declines old.out middle.out
+      → LowersStatement old new (Mir.assign local rvalue)
+  declined rvalue (reason, is_declined) =
+      lowers_plainly old new (Mir.assign local rvalue) λ ready _.
+        let kept = word_keeps middle new local word sets ∙ same in
+        let first : Acts old.out middle.out λ _ _ _ _. ⊥ × Unit {1} =
+          rw is_declined (acts_by_declining old.out reason _) in
+        (kept,
+          acts_achieve old new _ ready kept (first ▸▸ acts_by_setting middle new local word sets)
+            λ _ _ _ _ _ _ _ (_, (never, _), _). absurd never)
+
+-- ## Kinds
+
+mod _ {pass : Lowering} {it : Run} {graph : Graph} (fits : Fits it graph pass) where
+  pub is_scalar_type : (ty : Ty) (kind : Scalar)
+      → IsKindOf pass.layouts.now ty kind
+      → (own : Mir.Ty) × (concrete it.context (ty_of ty) ≡ some (scalar own)) × IsTypeOf kind own
+  is_scalar_type ty kind (inl is_kind) = resolved it.context (is_for_x86 it) ty kind is_kind
+  is_scalar_type ty kind (inr (shape, has_shape, is_kind)) =
+      let (found, is_concrete, describes) = fits.is_sound.shape ty shape has_shape in
+      let by_kind : (answer : Kind)
+          → HasKind found answer
+          → elim answer as (λ _. prelude-Option Scalar) [ Kind.Scalar own ↦ kind_of own | _ ↦ None ]
+            ≡ Some kind
+          → (own : Mir.Ty) × (found ≡ scalar own) × IsTypeOf kind own =
+        elim [
+          | Kind.Scalar own ↦ λ has is_it. (ty_of own, has, type_of_kind own kind is_it)
+          | _ ↦ λ _ never. absurd (cc only never)
+        ] in
+      let (own, is_scalar, is_type) =
+        by_kind _ (fits.is_sound.kind shape found describes) is_kind in
+      (own,
+        ap (λ target. concrete_type target it.context.environment (ty_of ty)) (is_for_x86 it)
+          ∙ is_concrete
+          ∙ ap some is_scalar,
+        is_type)
+
+  pub has_kind : (ty : Ty) (kind : Scalar) (value : Value)
+      → IsKindOf pass.layouts.now ty kind
+      → has_type it.context value (ty_of ty) ≡ true
+      → IsOfKind kind value
+  has_kind ty kind value is_kind =
+      let (own, is_scalar, is_type) = is_scalar_type ty kind is_kind in
+      kind_of_value it.context (is_for_x86 it) (ty_of ty) own kind value is_scalar is_type
+
+  mod _ {scope : Scope} {known : Known} {now : MirState}
+      (settled : IsSettled it scope known now) where
+    pub reads : (source : Operand)
+        → is_closed it.plan.is_open (operand_of source) ≡ true
+        → ReadsAs it.context known.locals (IsShown it known) (operand_of source) (word_for source)
+    reads source closed =
+        reads_word it settled (operand_of source) (word_for source) (is_word_for fits source closed)
+
+    pub typed_operand : (source : Mir.Operand) (value : Value)
+        → is_closed it.plan.is_open source ≡ true
+        → read it.context known.locals source ≡ some value
+        → has_type it.context value (operand_type (types_of pass) source) ≡ true
+    typed_operand source value closed found =
+        rw (same_type fits source closed)
+          (is_read source value (is_for_x86 it) settled found).is_typed
+
+    pub operand_kind : (source : Operand) (ty : Ty) (kind : Scalar) (value : Value)
+        → is_closed it.plan.is_open (operand_of source) ≡ true
+        → operand_type (types_of pass) (operand_of source) ≡ ty_of ty
+        → IsKindOf pass.layouts.now ty kind
+        → read it.context known.locals (operand_of source) ≡ some value
+        → IsOfKind kind value
+    operand_kind source ty kind value closed is_type is_kind found =
+        has_kind ty kind value is_kind
+          (rw (← is_type) (typed_operand (operand_of source) value closed found))
+
+-- ## Casts by mode
+
+pub cast_is_one : (mode : Mode) (from to : Mir.Ty) (source : Mir.Operand)
+    → IsOneAction (cast_in mode from to source)
+cast_is_one Mode.Strict _ _ _ = tt
+cast_is_one _ _ _ _ = tt
+
+pub cast_is_closed : (is_open : ℕ → Bool) (mode : Mode) (from to : Mir.Ty) (source : Mir.Operand)
+    → rvalue_is_closed is_open (cast_in mode from to source) ≡ true
+    → is_closed is_open source ≡ true
+cast_is_closed _ Mode.Strict _ _ _ closed = closed
+cast_is_closed _ _ _ _ _ closed = closed
+
+evaluates_in :
+    (mode : Mode) (it : Run) (known : Known) (from to own : Mir.Ty) (source : Mir.Operand)
+    (word : Word) (needs : ℕ → Bool) (value : ℕ → ℕ)
+    → concrete it.context to ≡ some (scalar own)
+    → ReadsAs it.context known.locals (IsShown it known) source word
+    → ((a : Value) (x : ℕ)
+        → has_type it.context a from ≡ true
+        → IsWordOf x a
+        → IsResult (needs x) (value x) (conversion mode own a))
+    → Evaluates it.context known.locals
+        (IsShown it known)
+        (λ regs. needs (operand regs word))
+        (λ regs. value (operand regs word))
+        (cast_in mode from to source)
+evaluates_in Mode.Wrapping it known from to own source word needs value is_scalar has_word =
+    evaluates_truncation it.context known.locals (IsShown it known) source word has_word needs value
+      from to own is_scalar
+evaluates_in Mode.Saturating it known from to own source word needs value is_scalar has_word =
+    evaluates_saturation it.context known.locals (IsShown it known) source word has_word needs value
+      from to own is_scalar
+evaluates_in _ it known from to own source word needs value is_scalar has_word =
+    evaluates_cast it.context known.locals (IsShown it known) source word has_word needs value from
+      to own is_scalar
+
+-- ## Each expression
+
+mod _ (old new : Lowering) (out : Builder) (local : ℕ) (word : Word)
+    (sets : SetsWord (record old { out = out }) new local word) where
+  abbrev middle : Lowering
+  middle = record old { out = out }
+
+  abbrev at : Operand → Regs → ℕ
+  at source regs = operand regs (word_for source)
+
+  pub applies : (operator : UnaryOp) (ty : Ty) (kind : Scalar) (source : Operand)
+      → IsKindOf old.layouts.now ty kind
+      → is_long kind ≡ false
+      → ((covers_unary kind operator ≡ true)
+          × Calculates old.out out word
+              (λ floats regs. can_apply floats kind operator (operand regs (word_for source)))
+              λ floats regs. apply floats kind operator (operand regs (word_for source)))
+        ⊎ Declines old.out out
+      → LowersStatement old new
+          (Mir.assign local (Mir.unary (unary_op_of operator) (ty_of ty) (operand_of source)))
+  applies operator ty kind source is_kind is_short (inl (covered, gives)) =
+      evaluated old middle new local word refl sets _
+        (λ floats regs. can_apply floats kind operator (at source regs))
+        (λ floats regs. apply floats kind operator (at source regs)) (inl gives) tt
+        λ it _ known _ fits closed settled.
+          evaluates_unary it.context known.locals (IsShown it known) (operand_of source)
+            (word_for source) (reads fits settled source closed)
+            (can_apply it.call.scene.floats kind operator)
+            (apply it.call.scene.floats kind operator) (unary_op_of operator) (ty_of ty)
+            λ a x is_typed.
+              applying it.call.scene.floats kind operator a x is_short
+                (λ _ is_int. rw is_int at covered) (has_kind fits ty kind a is_kind is_typed)
+  applies _ _ _ _ _ _ (inr declines) = declined old middle new local word refl sets _ declines
+
+  pub operates : (operator : BinaryOp) (ty : Ty) (kind : Scalar) (left right : Operand)
+      → IsKindOf old.layouts.now ty kind
+      → is_long kind ≡ false
+      → ((covers_binary kind operator ≡ true)
+          × Calculates old.out out word
+              (λ floats regs.
+                can_operate floats kind operator
+                  (operand regs (word_for left))
+                  (operand regs (word_for right)))
+              λ floats regs.
+                operate floats kind operator
+                  (operand regs (word_for left))
+                  (operand regs (word_for right)))
+        ⊎ Declines old.out out
+      → LowersStatement old new (
+          Mir.assign local
+            (Mir.binary (binary_op_of operator) (ty_of ty) (operand_of left) (operand_of right)))
+  operates operator ty kind left right is_kind is_short (inl (covered, gives)) =
+      evaluated old middle new local word refl sets _
+        (λ floats regs. can_operate floats kind operator (at left regs) (at right regs))
+        (λ floats regs. operate floats kind operator (at left regs) (at right regs)) (inl gives) tt
+        λ it _ known _ fits closed settled.
+          let floats = it.call.scene.floats in
+          evaluates_binary it.context known.locals (IsShown it known) (binary_op_of operator)
+            (ty_of ty) (operand_of left) (operand_of right) (word_for left) (word_for right)
+            (can_operate floats kind operator) (operate floats kind operator)
+            (reads fits settled left (grind_qf only closed))
+            (reads fits settled right (grind_qf only closed))
+            λ a b x y is_typed _.
+              operating floats kind operator a b x y is_short covered
+                (has_kind fits ty kind a is_kind is_typed)
+  operates _ _ _ _ _ _ _ (inr declines) = declined old middle new local word refl sets _ declines
+
+  -- The same, where the code takes the right operand first.
+  pub operates_turned : (operator : BinaryOp) (ty : Ty) (format : Float) (left right : Operand)
+      → IsKindOf old.layouts.now ty (Scalar.Float format)
+      → OnFloats.commutes operator ≡ true
+      → ((covers_binary (Scalar.Float format) operator ≡ true)
+          × Calculates old.out out word
+              (λ floats regs.
+                can_operate floats
+                  (Scalar.Float format)
+                  operator
+                  (operand regs (word_for right))
+                  (operand regs (word_for left)))
+              λ floats regs.
+                operate floats
+                  (Scalar.Float format)
+                  operator
+                  (operand regs (word_for right))
+                  (operand regs (word_for left)))
+        ⊎ Declines old.out out
+      → LowersStatement old new (
+          Mir.assign local
+            (Mir.binary (binary_op_of operator) (ty_of ty) (operand_of left) (operand_of right)))
+  operates_turned operator ty format left right is_kind turns (inl (_, gives)) =
+      let kind = Scalar.Float format in
+      evaluated old middle new local word refl sets _
+        (λ floats regs. can_operate floats kind operator (at right regs) (at left regs))
+        (λ floats regs. operate floats kind operator (at right regs) (at left regs)) (inl gives) tt
+        λ it _ known _ fits closed settled.
+          let floats = it.call.scene.floats in
+          evaluates_binary it.context known.locals (IsShown it known) (binary_op_of operator)
+            (ty_of ty) (operand_of left) (operand_of right) (word_for left) (word_for right)
+            (λ x y. can_operate floats kind operator y x) (λ x y. operate floats kind operator y x)
+            (reads fits settled left (grind_qf only closed))
+            (reads fits settled right (grind_qf only closed))
+            λ a b x y is_typed _ first second.
+              operating_turned floats format operator x y a b turns
+                (has_kind fits ty kind a is_kind is_typed) (float_word x a first)
+                (float_word y b second)
+  operates_turned _ _ _ _ _ _ _ (inr declines) =
+      declined old middle new local word refl sets _ declines
+
+  pub divides_floats : (mode : Mir.Mode) (ty : Ty) (f : Float) (left right : Operand)
+      → IsKindOf old.layouts.now ty (Scalar.Float f)
+      → DividesByCall old.out out f (word_for left) (word_for right) word
+      → LowersStatement old new (
+          Mir.assign local
+            (Mir.binary (Mir.BinaryOp.rem mode) (ty_of ty) (operand_of left) (operand_of right)))
+  divides_floats mode ty f left right is_kind divides =
+      calculated old middle new local word refl sets _ _ _
+        (acts_by_dividing f (word_for left) (word_for right) word divides) tt
+        λ it _ known _ fits closed settled.
+          evaluates_binary it.context known.locals (IsShown it known) (Mir.BinaryOp.rem mode)
+            (ty_of ty) (operand_of left) (operand_of right) (word_for left) (word_for right)
+            (λ x y. OnFloats.is_clean f x && OnFloats.is_clean f y)
+            (left_word (OnFloats.format_for f)) (reads fits settled left (grind_qf only closed))
+            (reads fits settled right (grind_qf only closed))
+            λ a b x y is_typed _ is_first is_second.
+              dividing f mode x y a b (has_kind fits ty (Scalar.Float f) a is_kind is_typed)
+                (float_word x a is_first) (float_word y b is_second)
+
+  pub copies_sign : (ty left_type right_type : Ty) (f sign_format : Float) (left right : Operand)
+      → (operand_type (types_of old) (operand_of left) ≡ ty_of left_type)
+        × IsKindOf old.layouts.now left_type (Scalar.Float f)
+      → (operand_type (types_of old) (operand_of right) ≡ ty_of right_type)
+        × IsKindOf old.layouts.now right_type (Scalar.Float sign_format)
+      → Calculates old.out out word
+          (λ _ _. true)
+          (λ _ regs.
+            OnFloats.copy_sign f
+              (operand regs (word_for left))
+              sign_format
+              (operand regs (word_for right)))
+      → LowersStatement old new (
+          Mir.assign local
+            (Mir.binary Mir.copy_sign (ty_of ty) (operand_of left) (operand_of right)))
+  copies_sign ty left_type right_type f sign_format left right first second gives =
+      evaluated old middle new local word refl sets _ (λ _ _. true)
+        (λ _ regs. OnFloats.copy_sign f (at left regs) sign_format (at right regs)) (inl gives) tt
+        λ it _ known _ fits closed settled.
+          let is_left : is_closed it.plan.is_open (operand_of left) ≡ true = grind_qf only closed in
+          let is_right : is_closed it.plan.is_open (operand_of right) ≡ true =
+            grind_qf only closed in
+          evaluates_binary it.context known.locals (IsShown it known) Mir.copy_sign (ty_of ty)
+            (operand_of left) (operand_of right) (word_for left) (word_for right) (λ _ _. true)
+            (λ x y. OnFloats.copy_sign f x sign_format y) (reads fits settled left is_left)
+            (reads fits settled right is_right)
+            λ a b x y _ found is_first is_second.
+              copying_sign f sign_format x y a b
+                (operand_kind fits settled left left_type (Scalar.Float f) a is_left first.0 first.1
+                  found.0)
+                (operand_kind fits settled right right_type (Scalar.Float sign_format) b is_right
+                  second.0 second.1 found.1)
+                (float_word x a is_first) (float_word y b is_second)
+
+  pub multiplies_and_adds : (mode : Mir.Mode) (ty : Ty) (f : Float) (a b c : Operand)
+      → IsKindOf old.layouts.now ty (Scalar.Float f)
+      → Calculates old.out out word
+          (λ _ regs. OnFloats.is_clean f (operand regs (word_for c)))
+          (λ floats regs.
+            OnFloats.mul_add floats f
+              (operand regs (word_for a))
+              (operand regs (word_for b))
+              (operand regs (word_for c)))
+      → LowersStatement old new (
+          Mir.assign local
+            (Mir.mul_add mode (ty_of ty) (operand_of a) (operand_of b) (operand_of c)))
+  multiplies_and_adds mode ty f a b c is_kind gives =
+      evaluated old middle new local word refl sets _ (λ _ regs. OnFloats.is_clean f (at c regs))
+        (λ floats regs. OnFloats.mul_add floats f (at a regs) (at b regs) (at c regs)) (inl gives)
+        tt
+        λ it _ known _ fits closed settled.
+          let floats = it.call.scene.floats in
+          evaluates_mul_add it.context known.locals (IsShown it known) mode (ty_of ty)
+            (operand_of a) (operand_of b) (operand_of c) (word_for a) (word_for b) (word_for c)
+            (λ _ _ z. OnFloats.is_clean f z) (OnFloats.mul_add floats f)
+            (reads fits settled a (grind_qf only closed),
+              reads fits settled b (grind_qf only closed),
+              reads fits settled c (grind_qf only closed))
+            λ first second third x y z is_typed words.
+              multiplying_and_adding floats f mode x y z first second third
+                (has_kind fits ty (Scalar.Float f) first is_kind is_typed)
+                (float_word x first words.0, float_word y second words.1,
+                  float_word z third words.2)
+
+  mod _ (mode : Mode) (from to : Ty) (source_kind target_kind : Scalar) (source : Operand)
+      (is_from : IsKindOf old.layouts.now from source_kind)
+      (is_to : IsKindOf old.layouts.now to target_kind) where
+    converts : (needs : Floats → ℕ → Bool) (value : Floats → ℕ → ℕ)
+        → Calculates old.out out word
+            (λ floats regs. needs floats (operand regs (word_for source)))
+            (λ floats regs. value floats (operand regs (word_for source)))
+        → ((floats : Floats) (own : Mir.Ty) (a : Value) (x : ℕ)
+            → IsTypeOf target_kind own
+            → IsOfKind source_kind a
+            → IsWordOf x a
+            → CastsIn mode (IsResult (needs floats x) (value floats x)) own a)
+        → LowersCast old new local mode (ty_of from) (ty_of to) (operand_of source)
+    converts needs value gives casts =
+        let Result = λ (it : Run) (x : ℕ).
+          IsResult (needs it.call.scene.floats x) (value it.call.scene.floats x) in
+        let each : (it : Run) (graph : Graph) (fits : Fits it graph old) (a : Value) (x : ℕ)
+            → has_type it.context a (ty_of from) ≡ true
+            → IsWordOf x a
+            → CastsIn mode (Result it x) (is_scalar_type fits to target_kind is_to).0 a =
+          λ it _ fits a x is_typed.
+            let (own, _, is_type) = is_scalar_type fits to target_kind is_to in
+            casts it.call.scene.floats own a x is_type
+              (has_kind fits from source_kind a is_from is_typed) in
+        let can = λ (floats : Floats) (regs : Regs). needs floats (at source regs) in
+        let result = λ (floats : Floats) (regs : Regs). value floats (at source regs) in
+        let first = ty_of from in
+        let last = ty_of to in
+        let read_from = operand_of source in
+        (evaluated old middle new local word refl sets (cast_in mode first last read_from) can
+            result (inl gives) (cast_is_one mode first last read_from)
+            λ it graph known _ fits closed settled.
+              let (own, is_scalar, _) = is_scalar_type fits to target_kind is_to in
+              evaluates_in mode it known (ty_of from) (ty_of to) own read_from (word_for source)
+                (needs it.call.scene.floats) (value it.call.scene.floats) is_scalar
+                (reads fits settled source
+                  (cast_is_closed it.plan.is_open mode first last read_from closed))
+                λ a x is_typed is_word. (each it graph fits a x is_typed is_word).0,
+          λ is_strict rounding.
+            evaluated old middle new local word refl sets _ can result (inl gives) tt
+              λ it graph known _ fits closed settled.
+                let (own, is_scalar, _) = is_scalar_type fits to target_kind is_to in
+                evaluates_rounding it.context known.locals (IsShown it known) read_from
+                  (word_for source) (reads fits settled source closed) (needs it.call.scene.floats)
+                  (value it.call.scene.floats) (ty_of from) (ty_of to) own is_scalar rounding
+                  λ a x is_typed is_word.
+                    (each it graph fits a x is_typed is_word).1 is_strict rounding)
+
+  pub casts_to_int : (mode : Mode) (from to : Ty) (kind : Scalar) (int : Int) (source : Operand)
+      → ¬ (mode ≡ Mode.AnyNan)
+      → IsKindOf old.layouts.now from kind × IsKindOf old.layouts.now to (Scalar.Int int)
+      → is_long kind ≡ false
+      → Calculates old.out out word
+          (λ floats regs. can_be_int floats mode kind int (operand regs (word_for source)))
+          (λ floats regs. to_int floats mode kind int (operand regs (word_for source)))
+      → LowersCast old new local mode (ty_of from) (ty_of to) (operand_of source)
+  casts_to_int mode from to kind int source is_mode kinds is_short gives =
+      converts mode from to kind (Scalar.Int int) source kinds.0 kinds.1
+        (λ floats. can_be_int floats mode kind int) (λ floats. to_int floats mode kind int) gives
+        λ floats own a x. casting_to_int floats mode kind int own a x is_mode is_short
+
+  pub casts_to_float : (mode : Mode) (from to : Ty) (kind : Scalar) (f : Float) (source : Operand)
+      → IsKindOf old.layouts.now from kind × IsKindOf old.layouts.now to (Scalar.Float f)
+      → is_long kind ≡ false
+      → Calculates old.out out word
+          (λ floats regs. can_be_float floats (as_number kind) f (operand regs (word_for source)))
+          (λ floats regs. to_float floats (as_number kind) f (operand regs (word_for source)))
+      → LowersCast old new local mode (ty_of from) (ty_of to) (operand_of source)
+  casts_to_float mode from to kind f source kinds is_short gives =
+      converts mode from to kind (Scalar.Float f) source kinds.0 kinds.1
+        (λ floats. can_be_float floats (as_number kind) f)
+        (λ floats. to_float floats (as_number kind) f) gives
+        λ floats own a x. casting_to_float floats mode kind f own a x is_short
+
+-- ## Sizes and alignments
+
+small_bits : (n : ℕ) → n < 2 ^ 64 → to_bits Mir.u64 (pos n) ≡ n
+small_bits n is_small = grind_qf only is_small
+
+gives_number :
+    (builder : Builder) (n : ℕ) → Calculates builder builder (Word.Imm n) (λ _ _. true) λ _ _. n
+gives_number _ _ _ agrees = (agrees, λ runs _. (runs, refl))
+
+mod _ (old middle new : Lowering) (local : ℕ) (ty : Ty) (size align : ℕ)
+    (measures : Measures old middle ty size align) where
+  measuring : (rvalue : Mir.Rvalue) (measure : Layout → ℕ) (of_extent : Extent → ℕ) (n : ℕ)
+      → n < 2 ^ 64
+      → SetsWord middle new local (Word.Imm n)
+      → IsOneAction rvalue
+      → ((it : Run) (known : Known)
+          → evaluate it.context known.locals rvalue
+            ≡ bind (concrete it.context (ty_of ty)) λ own.
+              with_layout it.context own λ layout. gives (usize_value it.context (measure layout)))
+      → ((layout : Layout) → of_extent (extent_of layout) ≡ measure layout)
+      → ((found : Extent) → (size ≡ found.size) × (align ≡ found.align) → n ≡ of_extent found)
+      → LowersStatement old new (Mir.assign local rvalue)
+  measuring rvalue measure of_extent n is_small sets is_plain is_measure agrees is_it =
+      elim measures [
+        | inl (same, declines) ↦ declined old middle new local _ same sets rvalue declines
+        | inr (same, shape, has_shape, has_size, has_align) ↦
+            evaluated old middle new local _ (ap setting same) sets rvalue (λ _ _. true) (λ _ _. n)
+              (inl (rw same (gives_number old.out n))) is_plain
+              λ it _ known _ fits _ _.
+                let (concrete_ty, is_concrete, describes) =
+                  fits.is_sound.shape ty shape has_shape in
+                let (layout, has_layout, extent) =
+                  fits.is_sound.layout shape concrete_ty describes in
+                let number =
+                  is_it _ (has_size, has_align) ∙ ap of_extent (sym extent) ∙ agrees layout in
+                let on_x86 =
+                  ap (λ target. concrete_type target it.context.environment (ty_of ty))
+                    (is_for_x86 it)
+                  ∙ is_concrete in
+                rw (is_measure it known, on_x86, has_layout, ← number, is_for_x86 it) (n,
+                    sym (small_bits n is_small),
+                    record { is_plain = refl; each = λ _ _. (refl, refl) })
+      ]
+
+  pub measures_size :
+      size < 2 ^ 64
+      → SetsWord middle new local (Word.Imm size)
+      → LowersStatement old new (Mir.assign local (Mir.size_of (ty_of ty)))
+  measures_size is_small sets =
+      measuring _ (λ layout. layout.size) (λ extent. extent.size) size is_small sets tt
+        (λ _ _. refl) (λ _. refl) λ _ found. found.0
+
+  pub measures_align :
+      align < 2 ^ 64
+      → SetsWord middle new local (Word.Imm align)
+      → LowersStatement old new (Mir.assign local (Mir.align_of (ty_of ty)))
+  measures_align is_small sets =
+      measuring _ (λ layout. layout.align) (λ extent. extent.align) align is_small sets tt
+        (λ _ _. refl) (λ _. refl) λ _ found. found.1

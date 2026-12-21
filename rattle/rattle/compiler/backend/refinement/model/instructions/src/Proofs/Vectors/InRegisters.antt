@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Instructions whose operands are all registers. Each rule gives the operands as words of the core,
+-- and leaves only an equation to prove.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌, ◌≤◌
+from RattleLemmas.Processor use Core, set_gpr, set_vec, set_whole
+from RattleX86Execution.Environment use Environment, Post, Wp
+from RattleX86Execution.Proofs.Representation use Represents_of_eq
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-if, Wp-quirk, Wp-setGpr
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Instructions.Operands use IsRegister
+from RattleX86Instructions.Proofs.Registers use Represents-with_gpr
+from RattleX86Instructions.Proofs.Vectors.Operands use
+    Wp-writeLanes_destination, toNat-register_bits_source
+from RattleX86Instructions.Proofs.Vectors.Operations use Wp-Operands-run
+from RattleX86Instructions.Proofs.Vectors.Registers use Wp-readVec, Wp-writeLanes, Wp-writeVec_128
+from RattleX86Instructions.Proofs.Vectors.Shapes use
+    IsRegisterSource-vector_source, IsVectorDestination-vector_destination, as_encoded_of_same_high,
+    max_bits_at_most, read-vector_source, write-vector_destination
+from RattleX86Instructions.Vectors use
+    IsVector, as_encoded, max_bits, register_bits, set_vector, unmasked_operands, vector_word
+from RattleX86Words.Proofs.Sizes use lanes_fill
+from RattleX86Words.Proofs.Words use eq-ofNat, zext_self
+from X86.Arith.Crypto.Sha use ShaOp-apply
+from X86.Arith.Packed use signBits
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Base.Size use Size, bits as Size-bits
+use X86.Insn.Simd.Crypto
+from X86.Insn.Simd.Crypto use readShaSource
+from X86.Insn.Simd.VecOperand use
+    Operands-run, VecFn, readSource, readUnaligned, readVec, writeLanes
+from X86.Sem.Registers use setGpr
+use X86.Sem.Sem
+from X86.State.Regs use Gpr, Regs, VReg
+from X86.Syntax.Operand use Encoding, Length, VecMem, VecSource
+use X86.Syntax.Simd
+from X86.Syntax.Simd use ShaOp
+from X86.Syntax.VecShape use Length-bits, Shape, Shape-whole, VecMem-source, xmm0
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} (encoding : Encoding)
+    (represents : Represents view env core pc regs memory) where
+  register_bits-eq-vector_word : (length : Length) {n : ℕ} {register : VReg}
+      → Length-bits length ≤ max_bits encoding
+      → IsVector n register
+      → register_bits regs (Length-bits length) register ≡ vector_word length core n
+  register_bits-eq-vector_word length {n} at_most is_vector = eq-ofNat _ _ (
+      toNat-register_bits_source represents (omega (max_bits_at_most encoding))
+        (IsRegisterSource-vector_source length is_vector) (read-vector_source length core n))
+
+  Wp-vector_word :
+      (length : Length) {n : ℕ} {register : VReg} {Then : Post (Bits (Length-bits length))}
+      → Length-bits length ≤ max_bits encoding
+      → IsVector n register
+      → Then (vector_word length core n) regs memory
+      → Wp env (readVec (Length-bits length) register) regs memory Then
+  Wp-vector_word length at_most is_vector rest =
+      Wp-readVec (rw (register_bits-eq-vector_word length at_most is_vector) rest)
+
+  mod _ {n value : ℕ} {target : VReg} {after : Core view.isa} where
+    pub Wp-set_vector : (length : Length) (size : Size)
+        → IsVector n target
+        → Length-bits length ≤ max_bits encoding
+        → (word : Bits (Length-bits length)) → toNat word ≡ value
+        → set_vector length core n value ≡ after
+        → Wp env
+            (writeLanes (Shape-whole encoding length size) target word)
+            regs memory
+            λ _. Represents view env (as_encoded encoding core after) pc
+    Wp-set_vector length size is_target at_most word is_value is_after =
+        Wp-writeLanes_destination encoding length size represents
+          (IsVectorDestination-vector_destination length is_target) (lanes_fill length size) at_most
+          word is_value (write-vector_destination length core n value ∙ ap some is_after)
+          λ _ written. written
+
+    -- The right operand may have another length.
+    pub Wp-Operands-run_mixed :
+        (length right_length : Length) (size : Size) (reshape : Shape → Shape) (f : VecFn) {a b : ℕ}
+        {left right : VReg}
+        → reshape (Shape-whole encoding length size) ≡ Shape-whole encoding right_length size
+        → Length-bits length ≤ max_bits encoding
+        → Length-bits right_length ≤ max_bits encoding
+        → IsVector n target
+        → IsVector a left
+        → IsVector b right
+        → let bits = Length-bits length in
+          toNat (
+              f bits
+                (vector_word length core n)
+                (vector_word length core a)
+                (zext bits (vector_word right_length core b)))
+            ≡ value
+          → set_vector length core n value ≡ after
+          → Wp env
+              (Operands-run
+                (unmasked_operands encoding length size target left (VecSource.reg right))
+                reshape f)
+              regs memory
+              λ _. Represents view env (as_encoded encoding core after) pc
+    unfolding readSource
+    Wp-Operands-run_mixed length right_length size reshape f reshaped at_most right_at_most
+          is_target is_left is_right is_value is_after =
+        Wp-Operands-run _ reshape f reshaped (
+          Wp-vector_word right_length right_at_most is_right (
+            rw (register_bits-eq-vector_word length at_most is_target,
+                register_bits-eq-vector_word length at_most is_left)
+              (Wp-set_vector length size is_target at_most _ is_value is_after)))
+
+    pub Wp-Operands-run_registers :
+        (length : Length) (size : Size) (reshape : Shape → Shape) (f : VecFn) {a b : ℕ}
+        {left right : VReg}
+        → reshape (Shape-whole encoding length size) ≡ Shape-whole encoding length size
+        → Length-bits length ≤ max_bits encoding
+        → IsVector n target
+        → IsVector a left
+        → IsVector b right
+        → let word = vector_word length core in
+          toNat (f (Length-bits length) (word n) (word a) (word b)) ≡ value
+          → set_vector length core n value ≡ after
+          → Wp env
+              (Operands-run
+                (unmasked_operands encoding length size target left (VecSource.reg right))
+                reshape f)
+              regs memory
+              λ _. Represents view env (as_encoded encoding core after) pc
+    Wp-Operands-run_registers length size reshape f {b} reshaped at_most is_target is_left is_right
+          is_value =
+        Wp-Operands-run_mixed length length size reshape f reshaped at_most at_most is_target
+          is_left is_right (rw (zext_self (vector_word length core b)) is_value)
+
+    pub Wp_extract :
+        (length : Length) (size : Size) {bits : ℕ} (part : Bits (Length-bits length) → Bits bits)
+        {a : ℕ} {source : VReg}
+        → Length-bits length ≤ max_bits encoding
+        → Size-bits size * (bits / Size-bits size) ≡ bits
+        → bits ≤ max_bits encoding
+        → IsVector n target
+        → IsVector a source
+        → toNat (part (vector_word length core a)) ≡ value
+        → set_whole core n value ≡ after
+        → Wp env
+            (Sem.◌>>=◌
+              (readVec (Length-bits length) source)
+              λ word. writeLanes (Shape-whole encoding length size) target (part word))
+            regs memory
+            λ _. Represents view env (as_encoded encoding core after) pc
+    Wp_extract length size _ at_most fills part_at_most is_target is_source is_value is_after =
+        Wp-bind (
+          Wp-vector_word length at_most is_source (
+            Wp-writeLanes represents is_target encoding length size _ fills part_at_most is_value
+              λ _ written. rw is_after at written))
+
+  -- `movmskps`, `movmskpd` and `pmovmskb`.
+  pub Wp-signBits :
+      (length : Length) (size : Size) {a n value : ℕ} {source : VReg} {target : Gpr}
+      {after : Core view.isa}
+      → Length-bits length ≤ max_bits encoding
+      → IsRegister n target
+      → IsVector a source
+      → toNat (signBits (Size-bits size) (vector_word length core a)) ≡ value
+      → set_gpr core n value ≡ after
+      → Wp env
+          (Sem.◌>>=◌
+            (readVec (Length-bits length) source)
+            λ word. setGpr target (signBits (Size-bits size) word))
+          regs memory
+          λ _. Represents view env (as_encoded encoding core after) pc
+  Wp-signBits length _ {after} at_most is_target is_source is_value is_after =
+      let same = is_after ∙ as_encoded_of_same_high encoding core after (rw (← is_after)) in
+      Wp-bind (
+        Wp-vector_word length at_most is_source (
+          Wp-setGpr _ _
+            (Represents_of_eq same (Represents-with_gpr represents is_target _ is_value))))
+
+Wp-readShaSource :
+    {env : Environment} {regs : Regs} {memory : Contents} {source : VReg} {Then : Post (Bits 128)}
+    → Then (register_bits regs 128 source) regs memory
+    → Wp env (readShaSource (VecMem.reg source)) regs memory Then
+unfolding readShaSource readUnaligned readSource VecMem-source
+Wp-readShaSource rest =
+    Wp-bind (Wp-quirk _ λ test. Wp-if test (λ _. Wp-readVec rest) λ _. Wp-readVec rest)
+
+-- Each SHA instruction also reads `xmm0`.
+pub Wp-sha :
+    {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} (operation : ShaOp) {n a value : ℕ} {target source : VReg}
+    {after : Core view.isa}
+    → Represents view env core pc regs memory
+    → IsVector n target
+    → IsVector a source
+    → let word = vector_word Length.v128 core in
+      toNat (ShaOp-apply (word n) (word a) (word 0) operation) ≡ value
+      → set_vec core n value ≡ after
+      → Wp env
+          (Crypto.run (Simd.Crypto.sha operation target (VecMem.reg source)))
+          regs memory
+          λ _. Represents view env (as_encoded Encoding.legacy core after) pc
+unfolding Crypto.run xmm0
+Wp-sha {core} _ represents is_target is_source is_value is_after =
+    let is_first : IsVector 0 xmm0 = record { exists = omega; same = refl } in
+    let is_word = λ (i : ℕ) (register : VReg).
+      register_bits-eq-vector_word Encoding.legacy represents Length.v128 {n = i}
+        {register = register} omega in
+    Wp-bind (Wp-readVec (Wp-bind (Wp-readShaSource (Wp-bind (Wp-readVec (
+      Wp-writeVec_128 Encoding.legacy represents is_target _
+        (rw (is_word _ _ is_target, is_word _ _ is_source, is_word _ _ is_first) is_value)
+        λ _. Represents_of_eq (ap (as_encoded Encoding.legacy core) is_after)))))))

@@ -1,0 +1,106 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rounding halves away from zero, which x86 has no instruction for.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core, bit
+from Rattle.x64_refinement.specs.Instructions use And, FloatOp, Or, Rax, Rcx, TowardZero
+from Rattle.x64_refinement.specs.Internal.Number.Float use RoundFloat, almost_half, sign_pattern
+from Rattle.x64_refinement.specs.Lemmas.Activation use Activation, Aim, At, Heap, go
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use
+    joined_sign, only_sign, run_arithmetic, run_mask
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatHalves use nearly_half, truncating_rounds_away
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use IsPattern, sign-of_bits
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use IsResult, operation-same
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithWord
+use RattleIeee.Arithmetic
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use
+    Format, binary32, binary64, is_sign_negative, is_sign_negative as X-is_sign_negative
+from RattleMachine.Thread use Computation
+from RattleSep.Proofs.Ieee.Bits use of_bits-fits
+from native.Bool use leb
+from std.Bool use Bool, true
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+half_pattern : (f : Format) (sign : Bool)
+    → of_bits f (bit sign * sign_pattern f + almost_half f) ≡ nearly_half f sign
+half_pattern binary32 true = refl
+half_pattern binary64 true = refl
+half_pattern _ _ = refl
+
+half_is_pattern : (format : Format) (sign : Bool)
+    → IsPattern format (bit sign * sign_pattern format + almost_half format)
+      × (almost_half format < sign_pattern format)
+      × (sign_pattern format < 2 ^ 64)
+half_is_pattern binary32 true = omega
+half_is_pattern binary64 true = omega
+half_is_pattern _ _ = omega
+
+abbrev RoundsAway : (word : ℕ) → Format → Type 0
+RoundsAway word format =
+    let half = bit (leb (sign_pattern format) word) * sign_pattern format + almost_half format in
+    Arithmetic.to_whole Arithmetic.toward_zero format
+      (Arithmetic.add format (of_bits format word) (of_bits format half))
+    ≡ Arithmetic.to_whole Arithmetic.ties_away format (of_bits format word)
+
+rounds_away : (word : ℕ) (format : Format) → RoundsAway word format
+rounds_away word f =
+    let format = f in
+    let x = of_bits f word in
+    let half = nearly_half f (X-is_sign_negative x) in
+    let has_sign = sym (sign-of_bits format word) in
+    ap (Arithmetic.to_whole Arithmetic.toward_zero format) (
+      ap (Arithmetic.add format (of_bits format word)) (
+        half_pattern f (leb (sign_pattern format) word) ∙ ap (λ sign. nearly_half f sign) has_sign))
+    ∙ truncating_rounds_away f x (of_bits-fits f word)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (format : Format) where
+  pub run_ties_away :
+      RoundFloat format Arithmetic.ties_away at from to
+      → IsPattern format (s.register Rax)
+      → ((word : ℕ)
+          → IsResult format word
+              (Arithmetic.to_whole Arithmetic.ties_away format (of_bits format (s.register Rax)))
+          → WithWord aim tree h to s word)
+      → At aim tree h from s
+  run_ties_away code is_small rest =
+      let word = s.register Rax in
+      let n = sign_pattern format in
+      let (is_half, is_below_sign, is_word) = half_is_pattern format (leb n word) in
+      let half = bit (leb n word) * n + almost_half format in
+      let has_half : bit_or (bit_and word n) (almost_half format) ≡ half =
+        ap (λ sign. bit_or sign (almost_half format)) (only_sign format word is_small)
+        ∙ joined_sign format (bit (leb n word)) (almost_half format) is_below_sign in
+      let total = Arithmetic.add format (of_bits format word) (of_bits format half) in
+      let adding = code.rest.rest.rest in
+      go code.first tt tt refl (
+        run_mask at code.rest.middle And Rcx n code.rest.first is_word (λ _ _. tt)
+          λ _.
+            run_mask at code.rest.rest.middle Or Rcx (almost_half format) code.rest.rest.first
+              (omega only (is_below_sign, is_word)) (λ _ _. tt)
+              λ _.
+                run_arithmetic at adding.middle format FloatOp.Add Rcx adding.first is_small
+                  (subst⁻¹ (IsPattern format) has_half is_half)
+                  λ added has t keeps is_added.
+                    let has_total =
+                      subst⁻¹ (λ w. IsResult format w total) is_added
+                        (subst
+                          (λ w.
+                            IsResult format added
+                              (Arithmetic.add format (of_bits format word) (of_bits format w)))
+                          has_half has) in
+                    let x = of_bits format (t.register Rax) in
+                    run_arithmetic at to format (FloatOp.Round TowardZero) Rax adding.rest
+                      has_total.is_small has_total.is_small
+                      λ result truncates u still_keeps.
+                        rest result
+                          (subst (IsResult format result)
+                            (operation-same (FloatOp.Round TowardZero) format x total x total
+                                has_total.is has_total.is
+                              ∙ rounds_away word format)
+                            truncates)
+                          u (still_keeps ∙ keeps))

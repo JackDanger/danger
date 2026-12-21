@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions of `fold/bytes.rt` find among the operations so far.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Adding use Has, IsBits, access, extracted, ideal, the_float, the_word
+from Rattle.flat.specs.Open use Adds, HasLabel, Jumps
+from Rattle.flat.specs.Passes.Picking use left_of, right_of
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use builder-Builder as Builder, fold-Address as Address
+from Rattle.flat_ir.specs.Meaning use is_float_value, test, value, word
+from Rattle.flat_ir.specs.Operators use is_wide, is_width, widened
+from Rattle.flat_ir.specs.Program use Program, op_at
+from Rattle.flat_ir.specs.Words use digit, low_part, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_stages.specs.Building use Reading, Yields, result_of
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLemmas.Widths use of_bool
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option as Maybe, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Serves : Builder → (given wanted : Reading) → Type 0
+Serves b = Yields (program_of b) (program_of b)
+
+abbrev pub low_bytes_of : (index width : ℕ) → Reading
+low_bytes_of index width program placement _ now =
+    word program placement now index >>= λ it. some (low_part width it unknown)
+
+pub record HasLowBytes (b : Builder) (value width result : ℕ) : Type 0 where
+  pub has : Has b result
+  pub bytes : Serves b (the_word result) (low_bytes_of value width)
+  pub float : Serves b (the_float result) (the_float value)
+
+-- What a `Store` of this width takes from the value.
+abbrev pub stored : (index width : ℕ) → Reading
+stored index width program placement _ now =
+    only_if (cond (is_float_value program placement index) (is_wide width) (is_width width)) tt
+    >>= λ _. value program placement now index >>= λ it. some (low_part width it unknown)
+
+abbrev pub IsSource : Builder → (value width source : ℕ) → Type 0
+IsSource b value width source = Has b source × Serves b (stored source width) (stored value width)
+
+pub record Stores (old new : Builder) (to : Address) (width value : ℕ) : Type 0 where
+  pub source : ℕ
+  pub is_source : IsSource old value width source
+  pub appends :
+      ((source ≡ 0) × (new ≡ old))
+      ⊎ (new ≡ record old { ops = old.ops ++ [ access to Kind.Store width 8 source ] })
+
+abbrev pub StoresVector : (old new : Builder) (to : Address) (value : ℕ) → Type 0
+StoresVector old new to value =
+    ((value ≡ 0) × (new ≡ old))
+    ⊎ (new ≡ record old { ops = old.ops ++ [ access to Kind.Store 16 8 value ] })
+
+pub record IsInside (b : Builder) (word start width inner other : ℕ) : Type 0 where
+  pub has : Has b inner
+  pub serves : (is_signed : Bool)
+      → Serves b (extracted inner other width is_signed) (extracted word start width is_signed)
+
+abbrev pub MovesDown : Op → Type 0
+MovesDown op =
+    (op.kind ≡ Kind.Shift)
+    × ((op.x ≡ 5) × (op.width ≡ 8) × (op.b ≡ 0))
+    × ((op.d % 8 ≡ 0) × (op.d < 64))
+
+mod _ (program : Program) (value width : ℕ) where
+  -- The value's low bytes are those of the source from `start` on.
+  pub data ComesFrom : (source start : ℕ) → Type 0 where
+    at_first : ComesFrom value 0
+    by_extend : {at start : ℕ}
+        → ComesFrom at start
+        → ((op_at program at).kind ≡ Kind.Extend) × (start + width ≤ (op_at program at).width)
+        → ComesFrom (op_at program at).a start
+    by_shift : {at start : ℕ}
+        → ComesFrom at start
+        → MovesDown (op_at program at) × (start + width + (op_at program at).d / 8 ≤ 8)
+        → ComesFrom (op_at program at).a (start + (op_at program at).d / 8)
+
+abbrev pub AreBothFrom : Program → (word start width part source : ℕ) → Type 0
+AreBothFrom program word start width part source =
+    ComesFrom program word start source 0 × ComesFrom program part width source start
+
+abbrev pub IsWideAlready : Op → (width : ℕ) (is_signed : Bool) → Type 0
+IsWideAlready source width is_signed =
+    (source.class + of_bool is_signed ≤ width)
+    ⊎ ((source.kind ≡ Kind.Extend) × (source.width ≡ width) × (source.x ≡ of_bool is_signed))
+    ⊎ (width ≡ 8)
+    ⊎ (width ≤ 8 → is_width width ≡ false)
+
+-- The bytes above the part don't matter.
+abbrev pub IsTop : (word start width : ℕ) (is_top : Bool) → Type 0
+IsTop word start width is_top = (is_top ≡ true) ⊎ (word ≡ 0) ⊎ (start + width ≡ 8)
+
+abbrev pub AreAround : (start width : ℕ) (is_top : Bool) (kept : ℕ) → Type 0
+AreAround start width is_top kept =
+    start + width ≤ 8
+    → (i : ℕ) → i < 8
+    → digit kept i ≡ cond (ltb i start || not is_top && leb (start + width) i) 255 0
+
+-- What the operation would give if it came next.
+abbrev pub answer : Op → Reading
+answer op = elim op.kind [ Kind.Constant ↦ λ _ _ _ _. some (plain op.c) | _ ↦ result_of op ]
+
+pub record Tests (b : Builder) (condition width left right : ℕ) (result : Op) : Type 0 where
+  pub kind :
+      ((result.kind ≡ Kind.Constant) × (result.d ≡ 0))
+      ⊎ ((result.kind ≡ Kind.Compare) × Has b result.a × Has b result.b)
+  pub class : result.class ≡ 1
+  pub answers :
+      Serves b (answer result) (result_of (ideal Kind.Compare width condition left right 0))
+
+mod _ (old new : Builder) (condition width left right label : ℕ) where
+  pub data Branches : Type 0 where
+    is_unreached : old.is_reached ≡ false → new ≡ old → Branches
+    may_branch : (test : Op)
+        → old.is_reached ≡ true
+        → Tests old condition width left right test × (test.kind ≡ Kind.Compare)
+        → Adds old new (record test { kind = Kind.Branch; c = label }) (HasLabel old new label)
+        → new.is_reached ≡ true
+        → Branches
+    always_jumps : (test : Op)
+        → old.is_reached ≡ true
+        → Tests old condition width left right test × (test.kind ≡ Kind.Constant)
+        → ¬ (test.c ≡ 0) × (test.c < 2 ^ 32)
+        → Jumps old new label
+        → Branches
+    never_jumps : (test : Op)
+        → old.is_reached ≡ true
+        → Tests old condition width left right test × (test.kind ≡ Kind.Constant) × (test.c ≡ 0)
+        → new ≡ old
+        → Branches
+
+-- Of an unsigned test of a number up to `most` against this one.
+abbrev pub IsOnlyAnswer : (condition most number : ℕ) → Bool → Type 0
+IsOnlyAnswer condition most number answer =
+    ((condition ≡ 2) ⊎ (condition ≡ 5)) × (most < number) × (answer ≡ true)
+    ⊎ ((condition ≡ 3) ⊎ (condition ≡ 4)) × (most < number) × (answer ≡ false)
+    ⊎ (condition ≡ 6) × (most ≤ number) × (answer ≡ true)
+    ⊎ (condition ≡ 7) × (most ≤ number) × (answer ≡ false)
+    ⊎ (condition ≡ 2) × (number ≡ 0) × (answer ≡ false)
+    ⊎ (condition ≡ 3) × (number ≡ 0) × (answer ≡ true)
+
+abbrev pub IsShort : (known : Maybe ℕ) (width number : ℕ) → Type 0
+IsShort known width number =
+    (bits : ℕ) × (known ≡ Some bits)
+    × (is_width width ≡ true → widened number % 256 ^ width ≡ bits % 256 ^ width)
+
+-- The last picks what the first does, by making the comparison.
+abbrev pub MakesTest : (select compare : Op) (known : Maybe ℕ) → Op → Type 0
+MakesTest select compare known own =
+    (own ≡ record select { width = compare.width; x = own.x; c = own.c; d = own.d })
+    × ((16 ≤ own.x) × (own.x < 96) × (compare.width ≡ 1 → own.x < 32))
+    × ((own.x % 16 ≡ compare.x % 16) × (own.c < 2 ^ 32) × (own.d < 2 ^ 32))
+    × ((own.c ≡ compare.a) ⊎ (own.c ≡ compare.b))
+    × (left_of own ≡ compare.a)
+    × ((own.x / 16 ≡ 1) × IsShort known compare.width own.d
+        ⊎ ¬ (own.x / 16 ≡ 1) × (right_of own ≡ compare.b))
+
+-- It adds a number to a word.
+abbrev pub IsMoved : Op → Type 0
+IsMoved op = (op.kind ≡ Kind.Address) × (op.b ≡ 0)
+
+-- The value itself, or what was added to a number that it takes away again.
+abbrev pub IsAdded : Program → (value part : ℕ) → Type 0
+IsAdded program value part =
+    let rest = op_at program value in
+    let sum = op_at program rest.a in
+    (part ≡ value)
+    ⊎ ((rest.kind ≡ Kind.Alu) × (rest.x ≡ 5) × (rest.width ≡ 8))
+      × ((sum.kind ≡ Kind.Alu) × (sum.x ≡ 0) × (sum.width ≡ 8))
+      × (sum.a ≡ rest.b)
+      × (part ≡ sum.b)
+
+abbrev pub IsMovedFrom : Builder → (value base bytes : ℕ) → Type 0
+IsMovedFrom b value base bytes =
+    let op = op_at (program_of b) value in
+    (base ≡ value) × (bytes ≡ 0) ⊎ IsMoved op × (base ≡ op.a) × (bytes ≡ widened op.d)
+
+-- It subtracts one place from another, and the same word leads to both.
+pub record IsDistance (b : Builder) (value number : ℕ) : Type 0 where
+  pub op : Op
+  pub is_op : op ≡ op_at (program_of b) value
+  pub subtracts : (op.kind ≡ Kind.Alu) × (op.x ≡ 5) × (op.width ≡ 8)
+  pub base : ℕ
+  pub end : ℕ
+  pub start : ℕ
+  pub places : IsMovedFrom b op.a base end × IsMovedFrom b op.b base start
+  pub is_number : (number < 2 ^ 64) × ((number + start) % 2 ^ 64 ≡ end % 2 ^ 64)
+
+abbrev pub KeepsByte : Builder → Op → Type 0
+KeepsByte b op = (op.kind ≡ Kind.Alu) × (op.x ≡ 4) × IsBits b op.b 255
+
+abbrev pub moved_back : (bits : ℕ) → Op → ℕ
+moved_back bits op = (bits + (2 ^ 64 - widened op.d)) % 2 ^ 64
+
+pub data IsPlainKey (b : Builder) (word width bits : ℕ) : ℕ × ℕ × ℕ → Type 0 where
+  as_asked : IsPlainKey b word width bits (word, width, bits)
+  unmoved : (op : Op)
+      → (op ≡ op_at (program_of b) word) × IsMoved op
+      → IsPlainKey b word width bits (op.a, width, moved_back bits op)
+  unwrapped : (op inner : Op)
+      → (op ≡ op_at (program_of b) word) × KeepsByte b op × (bits ≤ 255)
+      → (inner ≡ op_at (program_of b) op.a) × IsMoved inner
+      → IsPlainKey b word width bits (inner.a, 1, moved_back bits inner % 256)

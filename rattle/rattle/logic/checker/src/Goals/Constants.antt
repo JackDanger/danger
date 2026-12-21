@@ -1,0 +1,232 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A static's or a constant's value, as goals see it.
+--
+-- A generated proof gives only a reader, which follows the type. The value is read from the MIR.
+mod Constants {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from RattleChecker.Operators {𝓁} use is_a_char
+from RattleDescriptions.Linking.Constant {𝓁} use is_plain_scalar, scalar_with, witnesses_of
+from RattleGenerated.Statics.Integers {𝓁} use integer_model
+from RattleGuarantees.Index use Index, find
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use repeat
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, next_constant, no_constants,
+    repeat_constant, scalar_constant, static_constant
+from RattleLanguage.Target use PointerSize, Target, x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Model use Model, listed, nil, number, pair
+from RattleOwnership.References use scalar_model, variant
+from RattleOwnership.Source {𝓁} use SourceType
+from RattleOwnership.Values use integer_of, or_else
+from RattleStatements.Linking.Finding {𝓁} use keyed
+from native.Bool use eqb, ltb
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record ConstantReader : Type 0 where
+  pub accepts : Constant → Bool
+  pub read : Constant → Model
+
+-- For a type that the static has no value of.
+abbrev pub no_reader : ConstantReader
+no_reader = record { accepts = λ _. false; read = λ _. nil }
+
+abbrev pub scalar_reader : ConstantReader
+scalar_reader = record {
+  accepts = elim [ scalar_constant ty bits ↦ is_plain_scalar ty bits | _ ↦ false ];
+  read = elim [ scalar_constant ty bits ↦ scalar_model (scalar_with x86_64 ty bits) | _ ↦ nil ];
+}
+
+abbrev pub char_reader : ConstantReader
+char_reader = record scalar_reader {
+  accepts = λ k. scalar_reader.accepts k && is_a_char (scalar_reader.read k);
+}
+
+-- For a struct of one integer, which has to pass this test.
+abbrev pub integer_reader : (allows : ℤ → Bool) → ConstantReader
+integer_reader allows = record {
+  accepts = elim [
+    | aggregate_constant _ _ (next_constant (scalar_constant ty bits) _) ↦
+        is_plain_scalar ty bits && allows (integer_of (scalar_with x86_64 ty bits))
+    | _ ↦ false
+  ];
+  read = elim [
+    | aggregate_constant _ _ (next_constant (scalar_constant ty bits) _) ↦
+        integer_model (integer_of (scalar_with x86_64 ty bits))
+    | _ ↦ nil
+  ];
+}
+
+abbrev pub accept_fields : List ConstantReader → Constants → Bool
+accept_fields [] no_constants = true
+accept_fields (r ∷ others) (next_constant k ks) = r.accepts k && accept_fields others ks
+accept_fields _ _ = false
+
+abbrev pub read_fields : List ConstantReader → Constants → List Model
+read_fields (r ∷ others) (next_constant k ks) = r.read k ∷ read_fields others ks
+read_fields _ _ = []
+
+abbrev mutual
+  pub leaf_count : Constant → ℕ
+  leaf_count (aggregate_constant _ _ (next_constant k ks)) = leaf_count k + leaves_in ks
+  leaf_count (repeat_constant _ count k) = count * leaf_count k
+  leaf_count _ = 1
+
+  pub leaves_in : Constants → ℕ
+  leaves_in no_constants = 0
+  leaves_in (next_constant k ks) = leaf_count k + leaves_in ks
+
+-- A short list computes, and a long one stays `replicate`.
+abbrev pub copies_of : (is_short : Bool) (count : ℕ) → Model → List Model
+copies_of true = repeat
+copies_of false = replicate
+
+-- A repeat is short if it has fewer than `many` leaves.
+abbrev pub array_reader : (many : ℕ) → ConstantReader → (count : ℕ) → ConstantReader
+array_reader many r count = record {
+  accepts = elim [
+    | aggregate_constant _ zero ks ↦ accept_fields (repeat count r) ks
+    | repeat_constant _ n k ↦ eqb n count && r.accepts k
+    | _ ↦ false
+  ];
+  read = elim [
+    | aggregate_constant _ _ ks ↦ listed (read_fields (repeat count r) ks)
+    | repeat_constant _ _ k ↦ listed (copies_of (ltb (count * leaf_count k) many) count (r.read k))
+    | _ ↦ nil
+  ];
+}
+
+abbrev pub readers_at : List (List ConstantReader) → ℕ → List ConstantReader
+readers_at [] _ = []
+readers_at (fields ∷ _) zero = fields
+readers_at (_ ∷ others) (suc n) = readers_at others n
+
+abbrev pub data_reader : (variants : List (List ConstantReader)) → ConstantReader
+data_reader variants = record {
+  accepts = elim [
+    | aggregate_constant _ n ks ↦
+        ltb n (length variants) && accept_fields (readers_at variants n) ks
+    | _ ↦ false
+  ];
+  read = elim [
+    | aggregate_constant _ n ks ↦ variant n (read_fields (readers_at variants n) ks)
+    | _ ↦ nil
+  ];
+}
+
+abbrev pub tested_reader : (Model → Bool) → ConstantReader → ConstantReader
+tested_reader test r = record r { accepts = λ k. test (r.read k) && r.accepts k }
+
+abbrev pub same_model : Model → Model → Bool
+same_model (number a) (number b) = eqb a b
+same_model (pair a b) (pair c d) = same_model a c && same_model b d
+same_model _ _ = false
+
+abbrev pub is_listed : List Model → Model → Bool
+is_listed [] _ = false
+is_listed (one ∷ others) m = cond (same_model one m) true (is_listed others m)
+
+abbrev pub hash_of : Model → ℕ
+hash_of (number n) = suc n
+hash_of (pair a b) = (hash_of a ^ 3 + hash_of b * 0x9E3779B97F4A7C15) % 0x1FFFFFFFFFFFFFFF
+
+abbrev pub put_first : Option Model → List Model → List Model
+put_first (some m) all = m ∷ all
+put_first none all = all
+
+abbrev pub is_indexed : Index Model → List Model → Model → Bool
+is_indexed index all m = is_listed (put_first (find index (hash_of m)) all) m
+
+-- It first tries the one with the same hash, so a table of strings isn't scanned for each of them.
+abbrev pub is_among : List Model → Model → Bool
+is_among all = is_indexed (keyed hash_of all) all
+
+-- A reference is read as the static that it points to. Each has a reader of its own.
+pub data Targets : Type 0 where
+  one_target : Static → ConstantReader → Targets
+  targets_from : (least_high : StaticId) (low high : Targets) → Targets
+
+abbrev pub at_target : {A : Type 0} → StaticId → A → (Static → ConstantReader → A) → Targets → A
+at_target id a f (one_target s r) = cond (eqb s.id id) (f s r) a
+at_target id a f (targets_from least low high) =
+    cond (ltb id least) (at_target id a f low) (at_target id a f high)
+
+abbrev pub reference_reader : Targets → ConstantReader
+reference_reader targets = record {
+  accepts = elim [
+    | static_constant id zero ↦ at_target id false (λ s r. r.accepts s.initial) targets
+    | _ ↦ false
+  ];
+  read = elim [
+    | static_constant id _ ↦ at_target id nil (λ s r. r.read s.initial) targets
+    | _ ↦ nil
+  ];
+}
+
+abbrev pub as_slice : {A : Type 0} → A → (StaticId → (count : ℕ) → A) → Constant → A
+as_slice _ f
+      (aggregate_constant _ _ (
+        next_constant
+          (static_constant id zero)
+          (next_constant (scalar_constant Ty.usize count) _))) =
+    f id count
+as_slice a _ _ = a
+
+-- Each target is an array, and its reader is that of the elements.
+abbrev pub slice_reader : (many : ℕ) → Targets → ConstantReader
+slice_reader many targets = record {
+  accepts =
+      as_slice false λ id count.
+        at_target id false (λ s r. (array_reader many r count).accepts s.initial) targets;
+  read =
+      as_slice nil
+        λ id count. at_target id nil (λ s r. (array_reader many r count).read s.initial) targets;
+}
+
+abbrev pub constant_count : Constants → ℕ
+constant_count no_constants = 0
+constant_count (next_constant _ ks) = suc (constant_count ks)
+
+abbrev pub element_count : Constant → ℕ
+element_count (aggregate_constant _ _ ks) = constant_count ks
+element_count (repeat_constant _ count _) = count
+element_count _ = 0
+
+abbrev pub static_model : Static → ConstantReader → Model
+static_model s r = r.read s.initial
+
+abbrev pub on_target : Target → Declarations
+on_target target = record {
+  target = target;
+  limits = record { max_type_depth = 0 };
+  types = λ _. none;
+  impls = λ _. none;
+  any_trait = 0;
+  thread_locals = λ _. none;
+}
+
+-- What a static's term stands for, if that is the same on every target.
+abbrev pub named_in : Static → (term : ℕ) → Concrete
+named_in s term = or_else (scalar Ty.unit) (witnesses_of (on_target x86_64) s term)
+
+abbrev pub resized : Target → PointerSize → Target
+resized target size = record target { pointer_size = size }
+
+abbrev pub decode_on : (T : Declarations → SourceType) (D : Declarations) (target : Target)
+    → Ends
+    → Model
+    → (T (record D { target = target })).Value
+decode_on T D target = (T (record D { target = target })).decode
+
+-- Goals know only the target, and a constant's value depends on nothing else.
+abbrev pub static_value : (T : Declarations → SourceType) (target : Target)
+    → Static
+    → ConstantReader
+    → (T (on_target target)).Value
+static_value T target s r = (T (on_target target)).decode (λ _. nil) (static_model s r)

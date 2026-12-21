@@ -1,0 +1,757 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Laws for a struct or an enum in memory, whatever its fields' types are. Its bytes split into the
+-- fields' and a remainder, and rejoin with any valid fields, even if the tag is in one of them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use
+    Bytes, Range, end_of, from_offset, in_range, read_number, read_provenance
+from RattleLanguage.Floats use float_size, forget_nan
+from RattleLanguage.Layout use
+    Layout, arrange, arranged_shape, capped_layout, composite_layout, extent_of,
+    has_overlaid_fields, if_small, is_supported, is_vector, layout_of, layout_within, scalar_layout,
+    shape_by
+from RattleLanguage.Layout.Rules use
+    Case, Extent, Slot, at_offsets, capped, case_of, cases_from, offset_in, place_fields,
+    place_in_order, round_up
+from RattleLanguage.Layout.Scalars use
+    Niche, if_outside, in_niche, maybe_uninit_layout, niche, no_niche, pointer_layout, restricted
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, decode_aggregate, decode_fields, field_niche,
+    index_of_tag, is_number, overlaid_layout, tag_of_variant, tags_differ, variant_of_tag
+from RattleLanguage.Options use any, bind, only_if, pair_up, traverse
+from RattleLanguage.Proofs.Bytes use Agree, same_number
+from RattleLanguage.Proofs.Layout use
+    Avoids, Covered, GoodShape, OfFields, any_found, both_true, covered_outside, field_avoids,
+    no_such_tag, number_found, range_found, read_at_zero, shape_is_good, still_outside
+from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Checks use
+    holds_the_niche, holds_the_tags, is_recognized, is_usable, niches_of, same_range
+from RattleLanguage.Proofs.Usable.Inputs use capped_extents
+from RattleLanguage.Proofs.Usable.Layouts use GivesProper, instance_is_usable, is_proper_within
+from RattleLanguage.Syntax use
+    Repr, Ty, TypeDefinition, TypeId, bool, int, non_null, raw_pointer, unit
+from RattleLanguage.Target use PointerSize, bits32, bits64, max_type_size, word_bytes, x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, instance_of, maybe_uninit_of, scalar, simd_of,
+    variants_of
+from RattleLanguage.Value use
+    Provenance, Value, Values, aggregate, any_bytes, bool, from_bits, int, next_value, ptr, unit,
+    width
+pub from RattleOwnership.Values use pack_of
+from RattleOwnership.Values use variant_in
+from RattleSep.Places.Agreement use Below, bind_below, same_list, same_origin, traverse_below
+from RattleSep.Places.Plans use form_plan
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A number names a variant that has it as its tag, or else the untagged one.
+tag_found : (n first variant : ℕ) (tags : List (Option ℕ)) (otherwise : Option ℕ)
+    → index_of_tag n first tags otherwise ≡ some variant
+    → (otherwise ≡ some variant)
+      ⊎ ((k : ℕ) × (first + k ≡ variant) × (get_elem? tags k ≡ some (some n)))
+tag_found _ _ _ [] _ found = inl found
+tag_found n first variant (tag ∷ rest) otherwise found =
+    let later = tag_found n (first + 1) variant rest otherwise in
+    (elim (is_number n tag)
+        as (λ b.
+          is_number n tag ≡ b
+          → cond b (some first) (index_of_tag n (first + 1) rest otherwise) ≡ some variant
+          → (otherwise ≡ some variant)
+            ⊎ ((k : ℕ) × (first + k ≡ variant) × (get_elem? (tag ∷ rest) k ≡ some (some n)))) [
+              | true ↦ λ is_it here.
+                  let same : first ≡ variant = some-injective first variant here in
+                  inr (0, omega only same,
+                    ap {B = Option (Option ℕ)} some (number_found x86_64 n tag is_it))
+              | false ↦ λ _ there. elim (later there) [
+                | inl it ↦ inl it
+                | inr it ↦ inr (suc it.0, omega only it.1, it.2)
+              ]
+            ])
+      refl found
+
+-- ---- A shape has one field for each layout
+
+abbrev pub layouts_in : List Field → List Layout
+layouts_in = map λ (field : Field). field.layout
+
+abbrev in_slots : List Slot → List Layout → List Field
+in_slots slots =
+    pair_up (λ offset layout. record { offset = offset; layout = layout })
+      (map (λ (slot : Slot). slot.offset) slots)
+
+kept_in_turn : (layouts : List Layout) (start : ℕ)
+    → layouts_in (in_slots (place_fields start (map extent_of layouts)) layouts) ≡ layouts
+kept_in_turn [] _ = refl
+kept_in_turn (layout ∷ rest) start =
+    λ j. layout ∷ kept_in_turn rest (round_up start layout.align + layout.size) j
+
+kept_anywhere : (layouts : List Layout) (offset : ℕ → ℕ)
+    → layouts_in (in_slots (at_offsets offset (map extent_of layouts)) layouts) ≡ layouts
+kept_anywhere [] _ = refl
+kept_anywhere (layout ∷ rest) offset =
+    λ j. layout ∷ kept_anywhere rest (λ number. offset (suc number)) j
+
+kept : (order : List ℕ) (start : ℕ) (layouts : List Layout)
+    → layouts_in (in_slots (place_in_order order start (map extent_of layouts)) layouts) ≡ layouts
+kept [] start layouts = kept_in_turn layouts start
+kept (first ∷ rest) start layouts =
+    kept_anywhere layouts λ number. offset_in (map extent_of layouts) number start (first ∷ rest)
+
+pub all_kept : (repr : Repr) (start : Case → ℕ) (index : ℕ) (variants : List (List Layout))
+    → map layouts_in (
+        pair_up
+          (pair_up {C = Field} λ offset layout. record { offset = offset; layout = layout })
+          (map
+            (λ (case : Case).
+              map
+                (λ (slot : Slot). slot.offset)
+                (place_in_order case.order (start case) case.extents))
+            (cases_from repr index (map (map extent_of) variants)))
+          variants)
+      ≡ variants
+all_kept _ _ _ [] = refl
+all_kept repr start index (layouts ∷ rest) =
+    let case = case_of repr index (map extent_of layouts) in
+    λ j. kept case.order (start case) layouts j ∷ all_kept repr start (index + 1) rest j
+
+-- The rules place the fields' capped extents, and the shape keeps their capped layouts.
+pub arranged_kept : (repr : Repr) (start : Case → ℕ) (variants : List (List Layout))
+    → map layouts_in (
+        pair_up
+          (pair_up {C = Field} λ offset layout. record { offset = offset; layout = layout })
+          (map
+            (λ (case : Case).
+              map
+                (λ (slot : Slot). slot.offset)
+                (place_in_order case.order (start case) case.extents))
+            (cases_from repr 0 (map (map (capped repr.pack)) (map (map extent_of) variants))))
+          (map (map (capped_layout repr.pack)) variants))
+      ≡ map (map (capped_layout repr.pack)) variants
+arranged_kept repr start variants =
+    let laid = map (map (capped_layout repr.pack)) variants in
+    subst
+      (λ (extents : List (List Extent)).
+        map layouts_in (
+          pair_up
+            (pair_up {C = Field} λ offset layout. record { offset = offset; layout = layout })
+            (map
+              (λ (case : Case).
+                map
+                  (λ (slot : Slot). slot.offset)
+                  (place_in_order case.order (start case) case.extents))
+              (cases_from repr 0 extents))
+            laid)
+        ≡ laid)
+      (sym (capped_extents repr.pack variants)) (all_kept repr start 0 laid)
+
+uncapped_layouts : (layouts : List Layout) → map (capped_layout none) layouts ≡ layouts
+uncapped_layouts [] = refl
+uncapped_layouts (layout ∷ rest) = λ j. layout ∷ uncapped_layouts rest j
+
+pub uncapped : (variants : List (List Layout)) → map (map (capped_layout none)) variants ≡ variants
+uncapped [] = refl
+uncapped (layouts ∷ rest) = λ j. uncapped_layouts layouts j ∷ uncapped rest j
+
+fields_of :
+    (P : Layout → Type 0) (fields : List Field) → All P (layouts_in fields) → OfFields P fields
+fields_of _ [] _ = tt
+fields_of P (_ ∷ rest) each = (each.0, fields_of P rest each.1)
+
+pub of_layouts_in : (P : Layout → Type 0) (variants : List (List Field))
+    → All (All P) (map layouts_in variants)
+    → All (OfFields P) variants
+of_layouts_in _ [] _ = tt
+of_layouts_in P (fields ∷ rest) each = (fields_of P fields each.0, of_layouts_in P rest each.1)
+
+mod _ ⦃D : Declarations⦄ where
+  pub record Lawful (layout : Layout) : Type 0 where
+    pub is_local : (a b : Bytes) → Agree layout.size a b → layout.decode a ≡ layout.decode b
+    pub avoids_niche : (bytes : Bytes) (value : Value)
+        → layout.decode bytes ≡ some value
+        → Avoids D.target layout.niche bytes
+    pub niche_inside : end_of layout.niche.bytes ≤ layout.size
+
+  word_size : (size : PointerSize)
+      → let bytes = word_bytes (record D.target { pointer_size = size }) in
+        (0 < bytes) × (1 ≤ 256 ^ bytes)
+  word_size bits32 = omega
+  word_size bits64 = omega
+
+  pointer_lawful : (lowest : ℕ) → lowest ≤ 1 → Lawful (pointer_layout D.target lowest)
+  pointer_lawful lowest low =
+      let size = word_bytes D.target in
+      let not_empty = (word_size D.target.pointer_size).0 in
+      let finish = λ (origin : Provenance) (address : ℕ).
+        only_if (leb lowest address) (ptr (record { address = address; provenance = origin })) in
+      record {
+        is_local = λ a b agree j.
+            bind (same_number D.target.endianness size a b agree j)
+              (finish (same_origin size a b not_empty agree j));
+        avoids_niche = λ bytes value valid.
+            let (address, is_read, rest) =
+              bind_found (read_number D.target.endianness size bytes)
+                (finish (read_provenance size bytes)) valid in
+            let (high_enough, _) =
+              only_if_found (leb lowest address)
+                (ptr (record { address = address; provenance = read_provenance size bytes }))
+                rest in
+            (address, read_at_zero D.target size bytes ∙ is_read,
+              grind_qf only (high_enough, low, (word_size D.target.pointer_size).1));
+        niche_inside = omega;
+      }
+
+  abbrev pub LawfulIfAny : Option Layout → Type 0
+  LawfulIfAny (some layout) = Lawful layout
+  LawfulIfAny none = Unit
+
+  scalar_lawful : (ty : Ty) → LawfulIfAny (scalar_layout D.target ty)
+  scalar_lawful unit = record {
+    is_local = λ _ _ _. refl;
+    avoids_niche = λ _ _ _. (0, refl, refl);
+    niche_inside = omega;
+  }
+  scalar_lawful bool =
+      let finish = λ (n : ℕ). only_if (ltb n 2) (Value.bool (eqb n 1)) in
+      record {
+        is_local = λ a b agree j. bind (same_number D.target.endianness 1 a b agree j) finish;
+        avoids_niche = λ bytes value valid.
+            let (n, is_read, rest) =
+              bind_found (read_number D.target.endianness 1 bytes) finish valid in
+            (n, read_at_zero D.target 1 bytes ∙ is_read,
+              grind_qf only (only_if_found (ltb n 2) (Value.bool (eqb n 1)) rest).0);
+        niche_inside = omega;
+      }
+  scalar_lawful (int ty) = record {
+    is_local = λ a b agree j.
+        bind (same_number D.target.endianness (width ty / 8) a b agree j)
+          λ bits. some (int ty (from_bits ty bits));
+    avoids_niche = λ _ _ _. (0, refl, refl);
+    niche_inside = omega;
+  }
+  scalar_lawful (Ty.float format) = record {
+    is_local = λ a b agree j.
+        bind (same_number D.target.endianness (float_size format) a b agree j)
+          λ bits. some (Value.float format bits);
+    avoids_niche = λ _ _ _. (0, refl, refl);
+    niche_inside = omega;
+  }
+  scalar_lawful (Ty.maybe_nan format) = record {
+    is_local = λ a b agree j.
+        bind (same_number D.target.endianness (float_size format) a b agree j)
+          λ bits. some (forget_nan format bits);
+    avoids_niche = λ _ _ _. (0, refl, refl);
+    niche_inside = omega;
+  }
+  scalar_lawful raw_pointer = pointer_lawful 0 omega
+  scalar_lawful non_null = pointer_lawful 1 omega
+  scalar_lawful _ = tt
+
+  pub same_fields : (fields : List Field) (a b : Bytes)
+      → OfFields Lawful fields
+      → ((i : ℕ) → Covered D.target fields i → a i ≡ b i)
+      → decode_fields fields a ≡ decode_fields fields b
+  same_fields [] _ _ _ _ = refl
+  same_fields (field ∷ fields) a b (lawful, rest) agree =
+      let head =
+        lawful.is_local (from_offset field.offset a) (from_offset field.offset b)
+          λ i inside. agree (field.offset + i) (inl (grind_qf only inside)) in
+      let tail = same_fields fields a b rest λ i later. agree i (inr later) in
+      λ j. bind (head j) λ value. bind (tail j) λ others. some (next_value value others)
+
+  abbrev pub AllAvoided : List Field → Bytes → Type 0
+  AllAvoided fields bytes = All (λ gap. Avoids D.target gap bytes) (map field_niche fields)
+
+  pub fields_avoid : (fields : List Field) (bytes : Bytes) (found : Values)
+      → OfFields Lawful fields
+      → decode_fields fields bytes ≡ some found
+      → AllAvoided fields bytes
+  fields_avoid [] _ _ _ _ = tt
+  fields_avoid (field ∷ fields) bytes found (lawful, rest) valid =
+      let (value, head, more) =
+        bind_found (field.layout.decode (from_offset field.offset bytes))
+          (λ v. bind (decode_fields fields bytes) λ vs. some (next_value v vs)) valid in
+      let (others, tail, _) =
+        bind_found (decode_fields fields bytes) (λ vs. some (next_value value vs)) more in
+      (field_avoids D.target field bytes
+          (lawful.avoids_niche (from_offset field.offset bytes) value head),
+        fields_avoid fields bytes others rest tail)
+
+  abbrev number_at : Bytes → Range → Option ℕ
+  number_at bytes r = read_number D.target.endianness r.size (from_offset r.start bytes)
+
+  mod _ (ty : Concrete) (shape : Shape) (good : GoodShape D.target shape)
+      (lawful : All (OfFields Lawful) shape.variants) where
+    -- Reading the variant looks only at the tag's bytes.
+    pub same_variant : (a b : Bytes)
+        → ((i : ℕ) → in_range shape.tag i ≡ true → a i ≡ b i)
+        → variant_in shape a ≡ variant_in shape b
+    same_variant a b agree = λ j.
+        bind
+          (same_number D.target.endianness shape.tag.size (from_offset shape.tag.start a)
+            (from_offset shape.tag.start b)
+            (λ i inside. agree (shape.tag.start + i) (grind_qf only inside)) j)
+          (variant_of_tag shape)
+
+    -- The untagged variant is known from the niche that holds the tags, and nothing else.
+    pub reads_untagged : (host : Niche) (bytes : Bytes)
+        → holds_the_tags shape host ≡ true
+        → Avoids D.target host bytes
+        → variant_in shape bytes ≡ shape.untagged
+    reads_untagged host bytes has_tags (n, is_read, outside) =
+        let (at_tag, all_inside) =
+          both_true D.target (same_range host.bytes shape.tag) _ has_tags in
+        ap (λ o. bind o (variant_of_tag shape))
+          (ap (number_at bytes) (sym (range_found D.target host.bytes shape.tag at_tag)) ∙ is_read)
+        ∙ no_such_tag D.target host n 0 shape.tags shape.untagged outside all_inside
+
+    pub record Parts (bytes : Bytes) (value : Value) : Type 0 where
+      pub variant : ℕ
+      pub fields : List Field
+      pub contents : Values
+      pub has_variant : variant_in shape bytes ≡ some variant
+      pub are_fields : get_elem? shape.variants variant ≡ some fields
+      pub have_contents : decode_fields fields bytes ≡ some contents
+      pub is_value : aggregate ty variant contents ≡ value
+
+    abbrev after_variant : Bytes → ℕ → List Field → Option Value
+    after_variant bytes variant fields =
+        bind (decode_fields fields bytes) λ contents. some (aggregate ty variant contents)
+
+    pub split : (bytes : Bytes) (value : Value)
+        → decode_aggregate D.target ty shape bytes ≡ some value
+        → Parts bytes value
+    split bytes value valid =
+        let (variant, has_variant, rest) =
+          bind_found (variant_in shape bytes)
+            (λ k. bind (get_elem? shape.variants k) (after_variant bytes k)) valid in
+        let (fields, are_fields, more) =
+          bind_found (get_elem? shape.variants variant) (after_variant bytes variant) rest in
+        let (contents, have_contents, same) =
+          bind_found (decode_fields fields bytes) (λ vs. some (aggregate ty variant vs)) more in
+        record {
+          variant = variant;
+          fields = fields;
+          contents = contents;
+          has_variant = has_variant;
+          are_fields = are_fields;
+          have_contents = have_contents;
+          is_value = some-injective (aggregate ty variant contents) value same;
+        }
+
+    mod _ (variant : ℕ) (fields : List Field)
+        (are_fields : get_elem? shape.variants variant ≡ some fields) where
+      recognized : (tag : Option ℕ)
+          → tag_of_variant shape variant ≡ tag
+          → is_recognized shape variant fields tag ≡ true
+      recognized _ same =
+          subst (λ it. is_recognized shape variant fields it ≡ true) same
+            (good.variant variant fields are_fields).recognized
+
+      -- The tag is in the remainder, or it is exactly one field's niche. A struct's is `no_niche`.
+      pub data TagPlace (bytes : Bytes) : Type 0 where
+        own_bytes :
+            shape.tag ≡ shape.niche.bytes
+            → ((i : ℕ) → Covered D.target fields i → in_range shape.tag i ≡ false)
+            → Avoids D.target shape.niche bytes
+            → TagPlace bytes
+        in_a_field :
+            shape.untagged ≡ some variant
+            → any (holds_the_tags shape) (niches_of fields) ≡ true
+            → any (holds_the_niche shape) (niches_of fields) ≡ true
+            → TagPlace bytes
+
+      when_untagged : (bytes : Bytes) (tag : Option ℕ)
+          → is_recognized shape variant fields tag ≡ true
+          → shape.untagged ≡ some variant
+          → is_number variant shape.untagged ≡ true
+          → TagPlace bytes
+      when_untagged _ (some _) known _ is_it = absurd (grind_qf only (known, is_it))
+      when_untagged _ none known same is_it =
+          in_a_field same (grind_qf only (known, is_it)) (grind_qf only (known, is_it))
+
+      pub untagged_hosts :
+          shape.untagged ≡ some variant
+          → (any (holds_the_tags shape) (niches_of fields) ≡ true)
+            × (any (holds_the_niche shape) (niches_of fields) ≡ true)
+      untagged_hosts same =
+          let is_it : is_number variant shape.untagged ≡ true = rw same grind_qf in
+          (elim (tag_of_variant shape variant)
+              as (λ tag.
+                is_recognized shape variant fields tag ≡ true
+                → (any (holds_the_tags shape) (niches_of fields) ≡ true)
+                  × (any (holds_the_niche shape) (niches_of fields) ≡ true)) [
+                    | some _ ↦ λ known. absurd (grind_qf only (known, is_it))
+                    | none ↦ λ known. (grind_qf only (known, is_it), grind_qf only (known, is_it))
+                  ])
+            (recognized _ refl)
+
+      pub tag_place : (bytes : Bytes) → variant_in shape bytes ≡ some variant → TagPlace bytes
+      tag_place bytes reads =
+          let (n, is_read, names) =
+            bind_found (number_at bytes shape.tag) (variant_of_tag shape) reads in
+          elim (tag_found n 0 variant shape.tags shape.untagged names) [
+            | inl same ↦
+                when_untagged bytes (tag_of_variant shape variant) (recognized _ refl) same
+                  (rw same grind_qf)
+            | inr (k, index, has_tag) ↦
+                let same : variant ≡ k = omega only index in
+                let known = recognized (some n) (
+                  ap (λ (o : Option (Option ℕ)). bind o λ tag. tag)
+                    (ap (get_elem? shape.tags) same ∙ has_tag)) in
+                own_bytes (range_found D.target shape.tag shape.niche.bytes (grind_qf only known))
+                  (λ i. covered_outside D.target shape.tag fields i (grind_qf only known)) (n,
+                    ap (number_at bytes) (
+                        sym
+                          (range_found D.target shape.tag shape.niche.bytes (grind_qf only known)))
+                      ∙ is_read,
+                    grind_qf only known)
+          ]
+
+      pub avoided : (test : Niche → Bool) (bytes : Bytes) (contents : Values)
+          → decode_fields fields bytes ≡ some contents
+          → any test (niches_of fields) ≡ true
+          → (gap : Niche) × Avoids D.target gap bytes × (test gap ≡ true)
+      avoided test bytes contents valid =
+          any_found D.target (λ gap. Avoids D.target gap bytes) test (niches_of fields) ((0, refl,
+                refl),
+              fields_avoid fields bytes contents
+                (all_at _ shape.variants variant fields lawful are_fields) valid)
+
+      -- Any valid fields, with the remainder as it was, make the same variant.
+      pub rejoin : (before after : Bytes) (contents : Values)
+          → variant_in shape before ≡ some variant
+          → ((i : ℕ) → i < shape.size → ¬ Covered D.target fields i → after i ≡ before i)
+          → decode_fields fields after ≡ some contents
+          → decode_aggregate D.target ty shape after ≡ some (aggregate ty variant contents)
+      rejoin before after contents was remainder valid =
+          let still : variant_in shape after ≡ some variant = elim (tag_place before was) [
+            | own_bytes _ apart _ ↦
+                same_variant after before (λ i in_tag.
+                  remainder i (grind_qf only (in_tag, good.tag_inside))
+                    λ covered. false≢true (sym (apart i covered) ∙ in_tag))
+                ∙ was
+            | in_a_field same has_tags _ ↦
+                let (host, avoids, holds) =
+                  avoided (holds_the_tags shape) after contents valid has_tags in
+                reads_untagged host after holds avoids ∙ same
+          ] in
+          ap (λ o. bind o λ k. bind (get_elem? shape.variants k) (after_variant after k)) still
+          ∙ ap (λ o. bind o (after_variant after variant)) are_fields
+          ∙ ap (λ o. bind o λ vs. some (aggregate ty variant vs)) valid
+
+      stays_out : (bytes : Bytes) (contents : Values)
+          → decode_fields fields bytes ≡ some contents
+          → TagPlace bytes
+          → Avoids D.target shape.niche bytes
+      stays_out _ _ _ (own_bytes _ _ avoids) = avoids
+      stays_out bytes contents valid (in_a_field _ _ has_niche) =
+          let (gap, (m, is_read, outside), holds) =
+            avoided (holds_the_niche shape) bytes contents valid has_niche in
+          let (at_niche, within) =
+            both_true D.target (same_range gap.bytes shape.niche.bytes) _ holds in
+          let same = range_found D.target gap.bytes shape.niche.bytes at_niche in
+          (m, ap (number_at bytes) (sym same) ∙ is_read,
+            still_outside D.target shape.niche.numbers gap.numbers m
+              (m + 256 ^ shape.niche.bytes.size) within
+              (subst (λ r. in_niche (niche r gap.numbers) m ≡ false) same outside))
+
+    pub aggregate_lawful :
+        end_of shape.niche.bytes ≤ shape.size → Lawful (aggregate_layout D.target ty shape)
+    aggregate_lawful inside = record {
+      is_local = λ a b agree j.
+          bind (same_variant a b (λ i in_tag. agree i (grind_qf only (in_tag, good.tag_inside))) j)
+            λ k. same_rest a b agree k (get_elem? shape.variants k) refl j;
+      avoids_niche = λ bytes value valid.
+          let it = split bytes value valid in
+          stays_out it.variant it.fields it.are_fields bytes it.contents it.have_contents
+            (tag_place it.variant it.fields it.are_fields bytes it.has_variant);
+      niche_inside = inside;
+    }
+      where
+        same_rest : (a b : Bytes)
+            → Agree shape.size a b
+            → (k : ℕ) (found : Option (List Field)) → get_elem? shape.variants k ≡ found
+            → bind found (after_variant a k) ≡ bind found (after_variant b k)
+        same_rest _ _ _ _ none _ = refl
+        same_rest a b agree k (some fields) are_fields =
+            ap (λ o. bind o λ vs. some (aggregate ty k vs))
+              (same_fields fields a b (all_at _ shape.variants k fields lawful are_fields)
+                λ i covered. agree i ((good.variant k fields are_fields).inside i covered))
+
+  -- A union's layout is a `maybe_uninit` of its aggregate, whose bytes are its value.
+  either_lawful : (ty : Concrete) (shape : Shape) (overlays : Bool)
+      → Lawful (aggregate_layout D.target ty shape)
+      → Lawful
+          (cond overlays (overlaid_layout D.target ty shape) (aggregate_layout D.target ty shape))
+  either_lawful _ _ false lawful = lawful
+  either_lawful ty shape true _ = record {
+    is_local = λ a b agree j.
+        some (any_bytes ty (same_list (aggregate_layout D.target ty shape).size a b agree j));
+    avoids_niche = λ _ _ _. (0, refl, refl);
+    niche_inside = omega;
+  }
+
+  lawful_after : {A : Type 0} (first : Option A) (next : A → Option Layout)
+      → ((a : A) → first ≡ some a → LawfulIfAny (next a))
+      → LawfulIfAny (bind first next)
+  lawful_after (some a) _ lawful = lawful a refl
+  lawful_after none _ _ = tt
+
+  -- A struct's or an enum's shape has its declared fields' layouts, but for any packing. `usable`
+  -- says that they are aligned.
+  pub record IsShape (field_layout : Concrete → Option Layout) (ty : Concrete) (shape : Shape)
+      : Type 0 where
+    pub types : List (List Concrete)
+    pub are_types : variants_of D ty ≡ some types
+    pub layouts : List (List Layout)
+    pub are_layouts : traverse (traverse field_layout) types ≡ some layouts
+    pub kept :
+        map (map (capped_layout (pack_of ty))) layouts
+        ≡ map (map λ (field : Field). field.layout) shape.variants
+    pub usable : is_usable shape ≡ true
+
+  pub is_shape :
+      (field_layout : Concrete → Option Layout) (proper : GivesProper field_layout) (id : TypeId)
+      (arguments : GenericArgs) (shape : Shape)
+      → shape_by D field_layout (instance_of id arguments) ≡ some shape
+      → IsShape field_layout (instance_of id arguments) shape
+  is_shape field_layout proper id arguments shape found =
+      let declared = variants_of D (instance_of id arguments) in
+      let finish = λ (repr : Repr) (types : List (List Concrete)).
+        bind (traverse (traverse field_layout) types) (arrange D repr types) in
+      let (definition, defined, rest) =
+        bind_found (D.types id) (λ d. bind declared (finish d.repr)) found in
+      let repr = definition.repr in
+      let (types, are_types, more) = bind_found declared (finish repr) rest in
+      let (variants, laid_out, chosen) =
+        bind_found (traverse (traverse field_layout) types) (arrange D repr types) more in
+      let own = arranged_shape D.target repr variants in
+      let cases = cases_from repr 0 (map (map (capped repr.pack)) (map (map extent_of) variants)) in
+      let plan = form_plan D.target cases 0 repr.form repr.tag in
+      let packed : pack_of (instance_of id arguments) ≡ repr.pack =
+        ap
+          (λ (o : Option TypeDefinition). elim o as (λ _. Option ℕ) [
+            | some d ↦ d.repr.pack
+            | none ↦ none
+          ])
+          defined in
+      let (_, same) =
+        only_if_found (tags_differ own.tags && is_supported D.target repr types own) own chosen in
+      subst (IsShape field_layout (instance_of id arguments)) same (record {
+        types = types;
+        are_types = are_types;
+        layouts = variants;
+        are_layouts = laid_out;
+        kept =
+            ap (λ pack. map (map (capped_layout pack)) variants) packed
+            ∙ sym (arranged_kept repr plan.start variants);
+        usable =
+            ap is_usable same ∙ instance_is_usable D field_layout proper id arguments shape found;
+      })
+
+  pub small_shape : (field_layout : Concrete → Option Layout) (ty : Concrete) (shape : Shape)
+      → bind (shape_by D field_layout ty) (if_small D) ≡ some shape
+      → shape_by D field_layout ty ≡ some shape
+  small_shape field_layout ty shape found =
+      let (own, has, small) = bind_found (shape_by D field_layout ty) (if_small D) found in
+      has
+      ∙ ap {B = Option Shape} some
+          (only_if_found (leb own.size (max_type_size D.target)) own small).1
+
+  array_niche : (layout : Layout) (count : ℕ)
+      → Lawful layout
+      → end_of (array_shape layout count).niche.bytes ≤ count * layout.size
+  array_niche _ zero _ = omega
+  array_niche layout (suc count) lawful =
+      omega only (lawful.niche_inside, native.Nat.suc-mul count layout.size)
+
+  mod _ (field_layout : Concrete → Option Layout) (proper : GivesProper field_layout)
+      (each : (ty : Concrete) (layout : Layout)
+        → field_layout ty ≡ some layout
+        → Lawful layout) where
+    abbrev pub Inside : Shape → Type 0
+    Inside shape = end_of shape.niche.bytes ≤ shape.size
+
+    pub niche_is_inside :
+        (ty : Concrete) (shape : Shape) → shape_by D field_layout ty ≡ some shape → Inside shape
+    niche_is_inside (array_of element count) shape found =
+        let (layout, has, same) =
+          bind_found (field_layout element) (λ l. some (array_shape l count)) found in
+        subst Inside (some-injective (array_shape layout count) shape same)
+          (array_niche layout count (each element layout has))
+    niche_is_inside (simd_of lane count) shape found =
+        let aligned = λ (l : Layout). record (array_shape l count) { align = count * l.size } in
+        let (layout, checked, same) =
+          bind_found (bind (only_if (is_vector lane count) lane) field_layout)
+            (λ l. some (aligned l)) found in
+        let (element, _, has) =
+          bind_found (only_if (is_vector lane count) lane) field_layout checked in
+        subst Inside (some-injective (aligned layout) shape same)
+          (array_niche layout count (each element layout has))
+    niche_is_inside (instance_of id arguments) shape found =
+        let usable = (is_shape field_layout proper id arguments shape found).usable in
+        grind_qf only usable
+    niche_is_inside _ shape found = absurd (none-ne-some shape found)
+
+    composite_lawful : (ty : Concrete) → LawfulIfAny (composite_layout D field_layout ty)
+    composite_lawful ty =
+        lawful_after (bind (shape_by D field_layout ty) (if_small D))
+          (λ shape.
+            some
+              (cond (has_overlaid_fields D ty) (overlaid_layout D.target ty shape)
+                (aggregate_layout D.target ty shape)))
+          λ shape found.
+            let has = small_shape field_layout ty shape found in
+            let (good, lawful) =
+              shape_is_good Lawful D field_layout each
+                (λ _ _ it. record {
+                  is_local = it.is_local;
+                  avoids_niche = it.avoids_niche;
+                  niche_inside = it.niche_inside;
+                })
+                proper ty shape has in
+            either_lawful ty shape (has_overlaid_fields D ty)
+              (aggregate_lawful ty shape good lawful (niche_is_inside ty shape has))
+
+  with_niche_hidden : (hides : Bool) (layout : Layout)
+      → Lawful layout
+      → Lawful (record layout { niche = cond hides no_niche layout.niche })
+  with_niche_hidden false _ lawful = lawful
+  with_niche_hidden true _ lawful = record {
+    is_local = lawful.is_local;
+    avoids_niche = λ _ _ _. (0, refl, refl);
+    niche_inside = omega;
+  }
+
+  with_valid_range : (valid : Option (ℕ × ℕ)) (plain : Layout)
+      → Lawful plain
+      → Lawful (restricted D.target valid plain)
+  with_valid_range none _ lawful = lawful
+  with_valid_range (some bounds) plain lawful =
+      let gap = (restricted D.target (some bounds) plain).niche in
+      let keep = λ (bytes : Bytes) (n : ℕ). only_if (not (in_niche gap n)) bytes in
+      record {
+        is_local = λ a b agree.
+            let either : (o : Option ℕ)
+                → bind (bind o (keep a)) plain.decode ≡ bind (bind o (keep b)) plain.decode =
+              elim [
+                | none ↦ refl
+                | some n ↦
+                    elim (not (in_niche gap n))
+                      as (λ c. bind (only_if c a) plain.decode ≡ bind (only_if c b) plain.decode) [
+                        | true ↦ lawful.is_local a b agree
+                        | false ↦ refl
+                      ]
+              ] in
+            ap (λ o. bind (bind o (keep a)) plain.decode)
+              (same_number D.target.endianness plain.size (from_offset 0 a) (from_offset 0 b)
+                λ i below. agree (0 + i) omega)
+            ∙ either (number_at b gap.bytes);
+        avoids_niche = λ bytes value decodes.
+            let (_, checked, _) = bind_found (if_outside D.target gap bytes) plain.decode decodes in
+            let (n, is_read, passed) =
+              bind_found (number_at bytes gap.bytes) (keep bytes) checked in
+            (n, is_read, grind_qf only (only_if_found (not (in_niche gap n)) bytes passed).0);
+        niche_inside = omega;
+      }
+
+  pub lawful_within : (depth : ℕ) (ty : Concrete) → LawfulIfAny (layout_within D depth ty)
+  lawful_within zero _ = tt
+  lawful_within (suc _) (scalar ty) = scalar_lawful ty
+  lawful_within (suc depth) (maybe_uninit_of ty) =
+      lawful_after (layout_within D depth ty) (λ inner. some (maybe_uninit_layout ty inner))
+        λ inner found. record {
+          is_local = λ a b agree j. some (any_bytes ty (same_list inner.size a b agree j));
+          avoids_niche = λ _ _ _. (0, refl, refl);
+          niche_inside = omega;
+        }
+  lawful_within (suc depth) (array_of element count) =
+      composite_lawful (layout_within D depth) (is_proper_within D depth)
+        (λ field _ has. subst LawfulIfAny has (lawful_within depth field)) (array_of element count)
+  lawful_within (suc depth) (simd_of element count) =
+      composite_lawful (layout_within D depth) (is_proper_within D depth)
+        (λ field _ has. subst LawfulIfAny has (lawful_within depth field)) (simd_of element count)
+  lawful_within (suc depth) (instance_of id arguments) =
+      let plain = composite_layout D (layout_within D depth) (instance_of id arguments) in
+      let lawful =
+        composite_lawful (layout_within D depth) (is_proper_within D depth)
+          (λ field _ has. subst LawfulIfAny has (lawful_within depth field))
+          (instance_of id arguments) in
+      lawful_after (D.types id) _ λ definition _.
+        let narrowed = λ (l : Layout). restricted D.target definition.repr.valid l in
+        lawful_after (bind plain λ l. some (narrowed l)) _ λ layout has.
+          with_niche_hidden definition.hides_niche layout (
+            subst LawfulIfAny has (
+              lawful_after plain (λ l. some (narrowed l))
+                λ l is_plain.
+                  with_valid_range definition.repr.valid l (subst LawfulIfAny is_plain lawful)))
+  lawful_within _ _ = tt
+
+  pub layout_lawful :
+      (ty : Concrete) (layout : Layout) → layout_of D ty ≡ some layout → Lawful layout
+  layout_lawful ty _ found =
+      subst LawfulIfAny found (lawful_within (suc D.limits.max_type_depth) ty)
+
+  shape_below : (f g : Concrete → Option Layout)
+      → ((ty : Concrete) → Below (f ty) (g ty))
+      → (ty : Concrete) → Below (shape_by D f ty) (shape_by D g ty)
+  shape_below f g each (array_of element _) =
+      bind_below (f element) (g element) _ _ (each element) λ _ _ found. found
+  shape_below f g each (simd_of lane count) =
+      let it = only_if (is_vector lane count) lane in
+      bind_below (bind it f) (bind it g) _ _ (bind_below it it f g (λ _ found. found) each)
+        λ _ _ found. found
+  shape_below f g each (instance_of id arguments) =
+      let declared = variants_of D (instance_of id arguments) in
+      bind_below (D.types id) (D.types id) _ _ (λ _ found. found)
+        λ _.
+          bind_below declared declared _ _ (λ _ found. found)
+            λ types.
+              bind_below (traverse (traverse f) types) (traverse (traverse g) types) _ _
+                (traverse_below (traverse f) (traverse g) (traverse_below f g each) types)
+                λ _ _ found. found
+  shape_below _ _ _ _ = λ _ found. found
+
+  composite_below : (f g : Concrete → Option Layout)
+      → ((ty : Concrete) → Below (f ty) (g ty))
+      → (ty : Concrete) → Below (composite_layout D f ty) (composite_layout D g ty)
+  composite_below f g each ty =
+      bind_below (bind (shape_by D f ty) (if_small D)) (bind (shape_by D g ty) (if_small D)) _ _
+        (bind_below (shape_by D f ty) (shape_by D g ty) _ _ (shape_below f g each ty)
+          λ _ _ found. found)
+        λ _ _ found. found
+
+  pub deeper : (depth : ℕ) (ty : Concrete)
+      → Below (layout_within D depth ty) (layout_within D (suc depth) ty)
+  deeper zero _ = λ layout found. absurd (none-ne-some layout found)
+  deeper (suc depth) (maybe_uninit_of ty) =
+      bind_below (layout_within D depth ty) (layout_within D (suc depth) ty) _ _ (deeper depth ty)
+        λ _ _ found. found
+  deeper (suc depth) (array_of element count) =
+      composite_below (layout_within D depth) (layout_within D (suc depth))
+        (λ field. deeper depth field) (array_of element count)
+  deeper (suc depth) (simd_of element count) =
+      composite_below (layout_within D depth) (layout_within D (suc depth))
+        (λ field. deeper depth field) (simd_of element count)
+  deeper (suc depth) (instance_of id arguments) =
+      let less = composite_layout D (layout_within D depth) (instance_of id arguments) in
+      let more = composite_layout D (layout_within D (suc depth)) (instance_of id arguments) in
+      bind_below (D.types id) (D.types id) _ _ (λ _ found. found)
+        λ definition.
+          let narrowed : Layout → Option Layout =
+            λ l. some (restricted D.target definition.repr.valid l) in
+          bind_below (bind less narrowed) (bind more narrowed) _ _
+            (bind_below less more narrowed narrowed
+              (composite_below (layout_within D depth) (layout_within D (suc depth))
+                (λ field. deeper depth field) (instance_of id arguments))
+              λ _ _ found. found)
+            λ _ _ found. found
+  deeper _ _ = λ _ found. found

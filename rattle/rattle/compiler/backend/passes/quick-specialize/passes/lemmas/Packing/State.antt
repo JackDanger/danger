@@ -1,0 +1,616 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the packed function's locals stand for the listing's.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_passes.specs.Lemmas.Packing.Places use
+    FindAlike, elements_alike, fields_alike, furthers_alike, pointers_alike
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+use Rattle.specializer_passes.specs.Packing as New
+from Rattle.specializer_passes.specs.Packing use
+    AreHomes, IsSetNext, IsShared, MayShare, Packing, gives_value, new_context, no_home
+from Rattle.specializer_rules.specs.Following use Side
+from RattleDenotation.Context use gives
+from RattleDenotation.Expressions use Locals, read, update, with_place
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, Operand, Place
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleMirOptimizer.Copying use local_type
+from RattleMirOptimizer.Proofs.Copying.Agreement use update-other, update-same
+from RattleMirOptimizer.Proofs.Hiding.Confined use KnowsLocals
+from RattleMirOptimizer.Proofs.Hiding.Known use value_within
+from RattleMirOptimizer.Proofs.Hiding.Relation use IsWithin, Known, KnowsValue, Secrets, knowing
+from RattleMirOptimizer.Proofs.Locals.Operands use Next
+from RattleSpecializer.Code use Instruction, Op, is_address, reads_a, reads_b, slice
+use RattleSpecializer.Meaning as Old
+from RattleSpecializer.Meaning use
+    AreAmong, CanRun, Frame, HasType, Ready, also, at, local_of, operands_of, variable
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use cond, false, false≢true, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (it : Frame) where
+  pub local_is_own : (a b : ℕ) → local_of it a ≡ local_of it b → a ≡ b
+  local_is_own a b same = grind_qf only same
+
+  pub local_is_no_variable : (position number : ℕ)
+      → number < it.variable_count
+      → ¬ (local_of it position ≡ variable it number)
+  local_is_no_variable position number within same = grind_qf only (within, same)
+
+  pub set_next : (variables : List ℕ) (value number : ℕ) (op : Op)
+      → MayShare it variables value number op
+      → ¬ (op ≡ Op.get)
+      → IsSetNext it value number
+  set_next _ _ _ Op.get _ other = absurd (other refl)
+  set_next _ _ _ Op.parameter never _ = absurd never
+  set_next _ _ _ Op.storage never _ = absurd never
+  set_next _ _ _ Op.call may _ = may.0
+  set_next _ _ _ Op.other may _ = may.0
+  set_next _ _ _ _ may _ = may
+
+pub record IsPacking (it : Packing) : Type 0 where
+  pub homes : AreHomes it.old it.variables it.homes
+  pub variables : (number : ℕ)
+      → number < it.old.variable_count
+      → (term : ℕ) × (get_elem? it.variables number ≡ some term)
+        × HasType it.old (variable it.old number) term
+        × (local_type (new_context it) it.types (variable it.old number)
+            ≡ it.old.reading.value term)
+  pub is_closed : it.old.reading.is_open ≡ false
+  pub are_few : length it.types ≤ no_home
+
+mod _ (it : Packing) where
+  abbrev pub new_side : Side
+  new_side = record { context = new_context it; types = it.types }
+
+  abbrev pub old_side : Side
+  old_side = record { context = it.old.context; types = it.old.types }
+
+  abbrev pub IsOperandOf : (position value : ℕ) → Type 0
+  IsOperandOf position value = IsIn value (operands_of it.old (at it.old position))
+
+  -- What is ready, and what its places start from.
+  pub data Reached (ready : Ready) : (value : ℕ) → Type 0 where
+    is_ready : {value : ℕ} → ready value ≡ true → Reached ready value
+    through : {address value : ℕ}
+        → Reached ready address
+        → it.homes.folds address ≡ true
+        → IsOperandOf address value
+        → value < 2 ^ 31
+        → Reached ready value
+
+  -- The new side has set the variable one step early.
+  abbrev pub IsEarly : (here number : ℕ) → Type 0
+  IsEarly here number =
+      (value : ℕ) × (here ≡ suc value)
+      × IsSetNext it.old value number
+      × (it.homes.home value ≡ variable it.old number)
+
+  -- Only the old side has computed this address.
+  pub record HasAddress (address : ℕ) (m : Locals) : Type 0 where
+    pub place : Place
+    pub steps : Old.Steps it.old (at it.old address) place
+    pub pointer : Pointer
+    pub holds : m (local_of it.old address) ≡ some (ptr pointer)
+    pub ty : Concrete
+    pub has_type : it.old.reading.value (at it.old address).ty ≡ some ty
+    pub arrives : (next : Next) → with_place it.old.context m place next ≡ next pointer ty
+
+  pub record AreInOrder (ready : Ready) : Type 0 where
+    pub each : (address value : ℕ)
+        → Reached ready address
+        → it.homes.folds address ≡ true
+        → IsOperandOf address value
+        → value < 2 ^ 31
+        → value < address
+
+  pub record InStep (here : ℕ) (ready : Ready) (now : Secrets) (l m : Locals) : Type 0 where
+    pub earlier : (value : ℕ) → Reached ready value → value < here
+    pub order : AreInOrder ready
+    pub values : (value : ℕ)
+        → Reached ready value
+        → here ≤ it.homes.last value
+        → it.homes.folds value ≡ false
+        → l (it.homes.home value) ≡ m (local_of it.old value)
+    pub variables : (number : ℕ)
+        → number < it.old.variable_count
+        → ¬ (IsEarly here number)
+        → l (variable it.old number) ≡ m (variable it.old number)
+    pub addresses : (address : ℕ)
+        → Reached ready address
+        → it.homes.folds address ≡ true
+        → (at it.old address).folds ≡ false
+        → HasAddress address m
+    pub unset : (value : ℕ)
+        → gives_value (at it.old value).op ≡ false
+        → it.old.parameter_count ≤ value
+        → m (local_of it.old value) ≡ none
+    pub beyond : l no_home ≡ none
+    pub knows : KnowsLocals now.known m
+
+  pub reached_among : {fewer more : Ready} {value : ℕ}
+      → AreAmong fewer more
+      → Reached fewer value
+      → Reached more value
+  reached_among {value} among (is_ready p) = is_ready (among value p)
+  reached_among among (through address folds operand small) =
+      through (reached_among among address) folds operand small
+
+  pub stays_below : {ready : Ready} (bound : ℕ)
+      → AreInOrder ready
+      → ((value : ℕ) → ready value ≡ true → value < bound)
+      → {value : ℕ} → Reached ready value
+      → value < bound
+  stays_below _ _ below (is_ready {value} p) = below value p
+  stays_below bound order below (through {address} {value} from folds operand small) =
+      omega (stays_below bound order below from, order.each address value from folds operand small)
+
+  reached_before : {ready : Ready} {here value : ℕ}
+      → CanRun it.old ready here
+      → Reached (also here ready) value
+      → (value ≡ here) ⊎ Reached ready value
+  reached_before {ready} {here} _ (is_ready {value} p) =
+      by_cases (ready value) (λ was. inr (is_ready was)) λ not. inl (grind_qf only (p, not))
+  reached_before can (through {value} from folds operand small) = elim (reached_before can from) [
+    | inl same ↦ inr (is_ready (can value (subst (λ n. IsOperandOf n value) same operand) small))
+    | inr earlier ↦ inr (through earlier folds operand small)
+  ]
+
+  pub is_not_early : (here number : ℕ) → ¬ ((at it.old here).op ≡ Op.set) → ¬ (IsEarly here number)
+  is_not_early _ _ other (_, next, sets, _) = other (ap (λ n. (at it.old n).op) next ∙ sets.0)
+
+  pub widened : {here : ℕ} {ready : Ready} {now : Secrets} {l m : Locals} (more : Known)
+      → IsWithin now.known more
+      → InStep here ready now l m
+      → InStep here ready (knowing now more) l m
+  widened {now} more within h = record {
+    earlier = h.earlier;
+    order = h.order;
+    values = h.values;
+    variables = h.variables;
+    addresses = h.addresses;
+    unset = h.unset;
+    beyond = h.beyond;
+    knows = λ x value found. value_within now.known more within value (h.knows x value found);
+  }
+
+  -- Control goes elsewhere.
+  pub moved : {here : ℕ} {ready fewer : Ready} {now : Secrets} {l m : Locals} (there bound : ℕ)
+      → bound ≤ there
+      → AreAmong fewer ready
+      → ¬ ((at it.old here).op ≡ Op.set)
+      → ((value : ℕ) → fewer value ≡ true → value < here → value < bound)
+      → ((value : ℕ) → value < bound → there ≤ it.homes.last value → here ≤ it.homes.last value)
+      → InStep here ready now l m
+      → InStep there fewer now l m
+  moved {here} {fewer} _ bound before among other below lasts h =
+      let order : AreInOrder fewer = record {
+        each = λ address value from. h.order.each address value (reached_among among from);
+      } in
+      let earlier = λ (value : ℕ) (from : Reached fewer value).
+        stays_below bound order (λ own p. below own p (h.earlier own (is_ready (among own p))))
+          from in
+      record {
+        earlier = λ value from. omega (before, earlier value from);
+        order = order;
+        values = λ value from needed.
+            h.values value (reached_among among from) (lasts value (earlier value from) needed);
+        variables = λ number within _. h.variables number within (is_not_early here number other);
+        addresses = λ address from. h.addresses address (reached_among among from);
+        unset = h.unset;
+        beyond = h.beyond;
+        knows = h.knows;
+      }
+
+pub steps_by_address :
+    {it : Frame} {i : Instruction} {place : Place} → Old.Steps it i place → is_address i.op ≡ true
+steps_by_address (Old.to_field p _) = ap is_address p
+steps_by_address (Old.to_element p _ _) = ap is_address p
+steps_by_address (Old.to_further p _ _) = ap is_address p
+
+mod _ (it : Frame) (i : Instruction) where
+  listed : (op : Op)
+      → reads_a op ≡ true
+      → elim op [
+        | Op.construct ↦ slice it.store.lists i.a i.b
+        | Op.call ↦ slice it.store.lists i.a i.b
+        | Op.other ↦ slice it.store.lists i.a i.b
+        | own ↦ cond (reads_a own) [ i.a ] [] ++ cond (reads_b own) [ i.b ] []
+      ]
+        ≡ i.a ∷ cond (reads_b op) [ i.b ] []
+  listed Op.construct never = absurd (false≢true never)
+  listed Op.call never = absurd (false≢true never)
+  listed Op.other never = absurd (false≢true never)
+  listed op reads = λ j. cond (reads j) [ i.a ] [] ++ cond (reads_b op) [ i.b ] []
+
+  also_reads_a : (op : Op) → reads_b op ≡ true → reads_a op ≡ true
+  also_reads_a Op.store _ = refl
+  also_reads_a _ reads = grind_qf only reads
+
+  pub first_is_read : reads_a i.op ≡ true → IsIn i.a (operands_of it i)
+  first_is_read reads = subst (IsIn i.a) (sym (listed i.op reads)) (inl refl)
+
+  pub second_is_read : reads_b i.op ≡ true → IsIn i.b (operands_of it i)
+  second_is_read reads =
+      subst (IsIn i.b)
+        (sym (listed i.op (also_reads_a i.op reads) ∙ λ j. i.a ∷ cond (reads j) [ i.b ] []))
+        (inr (inl refl))
+
+-- ## One instruction further
+
+mod _ (it : Packing) (is : IsPacking it) where
+  mod _ {ready : Ready} (order : AreInOrder it ready) (m later : Locals) (bound : ℕ)
+      (same : (value : ℕ)
+        → value < bound
+        → later (local_of it.old value) ≡ m (local_of it.old value)) where
+    abbrev Stays : Place → Type 0
+    Stays place = FindAlike it.old.context it.old.context.environment later m place place
+
+    abbrev IsBelow : ℕ → Type 0
+    IsBelow value = value < 2 ^ 31 → Reached it ready value × value < bound
+
+    same_read : {value : ℕ} {a : Operand}
+        → Old.IsOperand it.old value a
+        → IsBelow value
+        → read it.old.context later a ≡ read it.old.context m a
+    same_read {value} (Old.of_position small _) below = same value (below small).1
+    same_read (Old.of_constant _ _ _ _) _ = refl
+
+    mutual
+      same_target : {value term : ℕ} {place : Place}
+          → Old.PointsTo it.old value term place
+          → IsBelow value
+          → Stays place
+      same_target (Old.by_pointer {pointer} {ty} given _) below =
+          pointers_alike _ _ later m pointer pointer ty ty (same_read given below) refl
+      same_target (Old.by_folding {value} small folds step _) below =
+          let (from, less) = below small in
+          let folded = is.homes.lives.folds value (steps_by_address step) folds in
+          same_step step λ own read little. (through from folded read little,
+            omega (less, order.each value own from folded read little))
+
+      pub same_step : {i : Instruction} {place : Place}
+          → Old.Steps it.old i place
+          → ((value : ℕ) → IsIn value (operands_of it.old i) → IsBelow value)
+          → Stays place
+      same_step (Old.to_field {step} p points) below =
+          fields_alike _ _ later m
+            (same_target points (below step.a (first_is_read it.old step (ap reads_a p)))) _ _
+      same_step (Old.to_element {step} {index} p points second) below =
+          elements_alike _ _ later m
+            (same_target points (below step.a (first_is_read it.old step (ap reads_a p)))) index
+            index (same_read second (below step.b (second_is_read it.old step (ap reads_b p))))
+      same_step (Old.to_further {step} {count} p points second) below =
+          furthers_alike _ _ later m
+            (same_target points (below step.a (first_is_read it.old step (ap reads_a p)))) count
+            count (same_read second (below step.b (second_is_read it.old step (ap reads_b p))))
+
+  mod _ {here : ℕ} {ready : Ready} {now : Secrets} {l m : Locals} (h : InStep it here ready now l m)
+      (can : CanRun it.old ready here) (inside : it.old.parameter_count ≤ here) where
+    abbrev home : ℕ → Local
+    home = it.homes.home
+
+    abbrev local : ℕ → Local
+    local = local_of it.old
+
+    abbrev Spares : Locals → Type 0
+    Spares later = (value : ℕ) → value < here → later (local value) ≡ m (local value)
+
+    still_has_address : (later : Locals)
+        → Spares later
+        → (address : ℕ) → Reached it ready address
+        → it.homes.folds address ≡ true
+        → HasAddress it address m
+        → HasAddress it address later
+    still_has_address later spares address from folds has = record {
+      place = has.place;
+      steps = has.steps;
+      pointer = has.pointer;
+      holds = spares address (h.earlier address from) ∙ has.holds;
+      ty = has.ty;
+      has_type = has.has_type;
+      arrives = λ next.
+          (λ i.
+            (same_step h.order m later here spares has.steps λ value read small.
+                let next_one = through from folds read small in
+                (next_one, h.earlier value next_one)).same
+              i next)
+          ∙ has.arrives next;
+    }
+
+    pub address_stays : (later : Locals) {place : Place}
+        → Spares later
+        → Old.Steps it.old (at it.old here) place
+        → with_place it.old.context later place ≡ with_place it.old.context m place
+    address_stays later spares step =
+        (same_step h.order m later here spares step λ value read small.
+          let from = is_ready (can value read small) in (from, h.earlier value from)).same
+
+    record Advances (l' m' : Locals) : Type 0 where
+      spares : Spares m'
+      others : (value : ℕ)
+          → value < here
+          → suc here ≤ it.homes.last value
+          → it.homes.folds value ≡ false
+          → l' (home value) ≡ l (home value)
+      own : it.homes.folds here ≡ false → l' (home here) ≡ m' (local here)
+      address : it.homes.folds here ≡ true → (at it.old here).folds ≡ false → HasAddress it here m'
+      variables : (number : ℕ)
+          → number < it.old.variable_count
+          → ¬ (IsEarly it (suc here) number)
+          → l' (variable it.old number) ≡ m' (variable it.old number)
+      unset : (value : ℕ)
+          → gives_value (at it.old value).op ≡ false
+          → it.old.parameter_count ≤ value
+          → m' (local value) ≡ m (local value)
+      beyond : l' no_home ≡ l no_home
+      knows : KnowsLocals now.known m'
+
+    advanced : {l' m' : Locals} → Advances l' m' → InStep it (suc here) (also here ready) now l' m'
+    advanced {l'} {m'} step = record {
+      earlier = λ value from. elim (reached_before it can from) [
+        | inl same ↦ omega same
+        | inr before ↦ omega (h.earlier value before)
+      ];
+      order = record {
+        each = λ address value from folds read small. elim (reached_before it can from) [
+          | inl same ↦
+              let given = can value (subst (λ n. IsOperandOf it n value) same read) small in
+              omega (same, h.earlier value (is_ready given))
+          | inr before ↦ h.order.each address value before folds read small
+        ];
+      };
+      values = λ value from needed plain. elim (reached_before it can from) [
+        | inl same ↦
+            subst (λ n. l' (home n) ≡ m' (local n)) (sym same)
+              (step.own (ap it.homes.folds (sym same) ∙ plain))
+        | inr before ↦
+            let less = h.earlier value before in
+            step.others value less needed plain
+            ∙ h.values value before (omega needed) plain
+            ∙ sym (step.spares value less)
+      ];
+      variables = step.variables;
+      addresses = λ address from folds plain. elim (reached_before it can from) [
+        | inl same ↦
+            subst (λ n. HasAddress it n m') (sym same)
+              (step.address (ap it.homes.folds (sym same) ∙ folds)
+                (ap (λ n. (at it.old n).folds) (sym same) ∙ plain))
+        | inr before ↦
+            still_has_address m' step.spares address before folds
+              (h.addresses address before folds plain)
+      ];
+      unset = λ value idle later. step.unset value idle later ∙ h.unset value idle later;
+      beyond = step.beyond ∙ h.beyond;
+      knows = step.knows;
+    }
+
+    knows_more : (x : Local) (value : Value)
+        → KnowsValue now.known value
+        → KnowsLocals now.known (update m x value)
+    knows_more x value known y found is_found =
+        by_cases (eqb y x)
+          (λ same.
+            let is_it : value ≡ found = some-injective value found (rw same at is_found) in
+            subst (KnowsValue now.known) is_it known)
+          λ other. h.knows y found (rw other at is_found)
+
+    mod _ (value : Value) (gives : gives_value (at it.old here).op ≡ true) where
+      abbrev m' : Locals
+      m' = update m (local here) value
+
+      spares_others : Spares m'
+      spares_others other less =
+          update-other m (local here) (local other) value
+            λ same. omega (less, local_is_own it.old other here same)
+
+      leaves_unset : (other : ℕ)
+          → gives_value (at it.old other).op ≡ false
+          → it.old.parameter_count ≤ other
+          → m' (local other) ≡ m (local other)
+      leaves_unset other idle _ = update-other m (local here) (local other) value λ same.
+          true≢false (
+            sym gives
+            ∙ ap (λ n. gives_value (at it.old n).op) (sym (local_is_own it.old other here same))
+            ∙ idle)
+
+      same_variables : (number : ℕ)
+          → number < it.old.variable_count
+          → l (variable it.old number) ≡ m' (variable it.old number)
+      same_variables number within =
+          h.variables number within
+            (is_not_early it here number λ p. false≢true (ap gives_value (sym p) ∙ gives))
+          ∙ sym (
+              update-other m (local here) (variable it.old number) value
+                λ same. local_is_no_variable it.old here number within (sym same))
+
+      -- The new side has the value already, or spells the address out where it is used.
+      pub old_writes :
+          KnowsValue now.known value
+          → (it.homes.folds here ≡ false → l (home here) ≡ some value)
+          → (it.homes.folds here ≡ true → HasAddress it here m')
+          → InStep it (suc here) (also here ready) now l m'
+      old_writes known holds address = advanced (record {
+        spares = spares_others;
+        others = λ _ _ _ _. refl;
+        own = λ plain. holds plain ∙ sym (update-same m (local here) (local here) value refl);
+        address = λ folds _. address folds;
+        variables = λ number within _. same_variables number within;
+        unset = leaves_unset;
+        beyond = refl;
+        knows = knows_more (local here) value known;
+      })
+
+      mod _ (housed : ¬ (home here ≡ no_home))
+          (no_copy : (at it.old here).op ≡ Op.get
+            → ¬ (home here ≡ variable it.old (at it.old here).c)) where
+        is_early :
+            (shared : IsShared it.old it.variables it.homes here) → IsSetNext it.old here shared.0
+        is_early (number, _, is_home, shares) =
+            set_next it.old it.variables here number (at it.old here).op shares.may λ get.
+              let same : (at it.old here).c ≡ number =
+                subst (MayShare it.old it.variables here number) get shares.may in
+              no_copy get (is_home ∙ ap (variable it.old) (sym same))
+
+        is_free :
+            (other : ℕ) → other < here → suc here ≤ it.homes.last other → ¬ (home other ≡ home here)
+        is_free other less needed same = elim (is.homes.each here) [
+          | inl nowhere ↦ housed nowhere
+          | inr (inr own) ↦ omega (needed, own.after_others other same less)
+          | inr (inl shared) ↦ elim (is.homes.each other) [
+            | inl nowhere ↦ housed (sym same ∙ nowhere)
+            | inr (inr own) ↦ own.no_variable shared.0 shared.1 (same ∙ shared.2)
+            | inr (inl (number, _, is_home, shares)) ↦
+                let alike : shared.0 ≡ number = omega (shared.2, is_home, same) in
+                let sets = is_early shared in
+                elim (shares.until_set (suc here) (omega less) sets.0 (sets.1 ∙ alike)) [
+                  | inl over ↦ omega (over, needed)
+                  | inr (next, _) ↦ omega (less, next)
+                ]
+          ]
+        ]
+
+        no_variable : (number : ℕ)
+            → number < it.old.variable_count
+            → ¬ (IsEarly it (suc here) number)
+            → ¬ (variable it.old number ≡ home here)
+        no_variable number within late same = elim (is.homes.each here) [
+          | inl nowhere ↦ housed nowhere
+          | inr (inr own) ↦ own.no_variable number within (sym same)
+          | inr (inl shared) ↦
+              let alike : shared.0 ≡ number = omega (shared.2, same) in
+              late (here, refl, subst (IsSetNext it.old here) alike (is_early shared), sym same)
+        ]
+
+        pub both_write :
+            KnowsValue now.known value
+            → it.homes.folds here ≡ false
+            → InStep it (suc here) (also here ready) now (update l (home here) value) m'
+        both_write known plain = advanced (record {
+          spares = spares_others;
+          others = λ other less needed _.
+              update-other l (home here) (home other) value (is_free other less needed);
+          own = λ _.
+              update-same l (home here) (home here) value refl
+              ∙ sym (update-same m (local here) (local here) value refl);
+          address = λ folds _. absurd (true≢false (sym folds ∙ plain));
+          variables = λ number within late.
+              update-other l (home here) (variable it.old number) value
+                (no_variable number within late)
+              ∙ same_variables number within;
+          unset = leaves_unset;
+          beyond = update-other l (home here) no_home value λ same. housed (sym same);
+          knows = knows_more (local here) value known;
+        })
+
+    -- Neither side writes.
+    pub both_pass :
+        ¬ ((at it.old here).op ≡ Op.set)
+        → (it.homes.folds here ≡ false → l (home here) ≡ m (local here))
+        → (it.homes.folds here ≡ true → (at it.old here).folds ≡ true)
+        → InStep it (suc here) (also here ready) now l m
+    both_pass other own folded = advanced (record {
+      spares = λ _ _. refl;
+      others = λ _ _ _ _. refl;
+      own = own;
+      address = λ folds plain. absurd (true≢false (sym (folded folds) ∙ plain));
+      variables = λ number within _. h.variables number within (is_not_early it here number other);
+      unset = λ _ _ _. refl;
+      beyond = refl;
+      knows = h.knows;
+    })
+
+    pub both_unset :
+        gives_value (at it.old here).op ≡ false
+        → home here ≡ no_home
+        → l (home here) ≡ m (local here)
+    both_unset idle nowhere = ap l nowhere ∙ h.beyond ∙ sym (h.unset here idle inside)
+
+    mod _ (value : Value) (sets : (at it.old here).op ≡ Op.set)
+        (within : (at it.old here).c < it.old.variable_count) (nowhere : home here ≡ no_home)
+        (known : KnowsValue now.known value) where
+      abbrev x : Local
+      x = variable it.old (at it.old here).c
+
+      spares_values : (other : ℕ) → update m x value (local other) ≡ m (local other)
+      spares_values other =
+          update-other m x (local other) value (local_is_no_variable it.old other _ within)
+
+      set_in : (l' : Locals)
+          → l' x ≡ some value
+          → ((y : Local) → ¬ (y ≡ x) → l' y ≡ l y)
+          → ((other : ℕ)
+              → other < here
+              → suc here ≤ it.homes.last other
+              → it.homes.folds other ≡ false
+              → l' (home other) ≡ l (home other))
+          → l' no_home ≡ l no_home
+          → InStep it (suc here) (also here ready) now l' (update m x value)
+      set_in l' holds rest others beyond = advanced (record {
+        spares = λ other _. spares_values other;
+        others = others;
+        own = λ _.
+            ap l' nowhere
+            ∙ beyond
+            ∙ ap l (sym nowhere)
+            ∙ both_unset (ap gives_value sets) nowhere
+            ∙ sym (spares_values here);
+        address = λ folds _.
+            absurd (false≢true (ap is_address (sym sets) ∙ is.homes.lives.is_address here folds));
+        variables = λ number inside _.
+            by_cases (eqb number (at it.old here).c)
+              (λ same.
+                let is_x : variable it.old number ≡ x = grind_qf only same in
+                ap l' is_x ∙ holds ∙ sym (update-same m x (variable it.old number) value is_x))
+              λ other.
+                let differs : ¬ (variable it.old number ≡ x) = grind_qf only other in
+                rest (variable it.old number) differs
+                ∙ h.variables number inside (λ (before, next, early, _).
+                  differs
+                    (ap (variable it.old) (sym early.1 ∙ ap (λ n. (at it.old n).c) (sym next))))
+                ∙ sym (update-other m x (variable it.old number) value differs);
+        unset = λ other _ _. spares_values other;
+        beyond = beyond;
+        knows = knows_more x value known;
+      })
+
+      pub old_sets :
+          l x ≡ some value → InStep it (suc here) (also here ready) now l (update m x value)
+      old_sets holds = set_in l holds (λ _ _. refl) (λ _ _ _ _. refl) refl
+
+      pub both_set :
+          ¬ (x ≡ no_home)
+          → ((other : ℕ)
+              → other < here
+              → (at it.old here).a ≡ other
+              → other < 2 ^ 31
+              → it.homes.folds other ≡ false
+              → ¬ (home other ≡ x))
+          → InStep it (suc here) (also here ready) now (update l x value) (update m x value)
+      both_set real moves =
+          set_in (update l x value) (update-same l x x value refl) (λ y. update-other l x y value)
+            (λ other less needed plain. update-other l x (home other) value λ same.
+              elim (is.homes.each other) [
+                | inl none_at_all ↦ real (sym same ∙ none_at_all)
+                | inr (inr own) ↦ own.no_variable _ within same
+                | inr (inl (number, _, is_home, shares)) ↦
+                    let alike : (at it.old here).c ≡ number = omega (is_home, same) in
+                    elim (shares.until_set here less sets alike) [
+                      | inl over ↦ omega (over, needed)
+                      | inr (next, no_get) ↦
+                          let (_, _, source, small) =
+                            set_next it.old it.variables other number (at it.old other).op
+                              shares.may no_get in
+                          moves other less (ap (λ n. (at it.old n).a) next ∙ source) small plain
+                            same
+                    ]
+              ])
+            (update-other l x no_home value λ same. real (sym same))

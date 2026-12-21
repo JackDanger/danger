@@ -1,0 +1,138 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `ssa::check` checks of a function before a walk, whatever found its tree and its roles.
+-- `order` is the blocks in the order of the walk, `parent` the tree, and `join r` is where the join
+-- register r is moved to its holder. A register is written once, above all that read it; a join
+-- register is read only by the moves that start its block and written only by the moves that end a
+-- block.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.mid.specs.Graph use Code, Graph, Line, plain
+from Rattle.mid.types use Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Uses use end_inputs, line_inputs
+from Rattle.walk_theory.specs.Walked use Above, Leads, Tree, writes, ◌∈◌
+from native.List use get_elem?
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub skeleton : (ℕ → Option ℕ) → Tree
+skeleton parent = record { parent = parent; facts = λ b. []; entry = λ b. []; names = λ b. [] }
+
+-- a line of a block
+abbrev pub LineAt : Graph → ℕ → ℕ → Line → Type 0
+LineAt G b i x = (c : Code) × (get_elem? G.blocks b ≡ some c) × (get_elem? c.0 i ≡ some x)
+
+-- the register that an operand reads
+abbrev pub Names : Operand → ℕ → Type 0
+Names (Operand.Reg r) n = r.id ≡ n
+Names (Operand.Imm v) n = ⊥
+
+mod _ (G : Graph) (join : ℕ → Option (ℕ × ℕ)) where
+  -- a move that starts block b: from its join register to that register's holder
+  abbrev pub StartsFrom : ℕ → Line → ℕ → Type 0
+  StartsFrom b x r =
+      (d s : Reg) × (x ≡ plain (Inst.Move d (Operand.Reg s)))
+      × (s.id ≡ r)
+      × (join r ≡ some (b, d.id))
+
+  abbrev pub Starts : ℕ → Line → Type 0
+  Starts b x = (r : ℕ) × StartsFrom b x r
+
+  -- a move that ends a block: to a join register
+  abbrev pub Ends : Line → ℕ → Type 0
+  Ends x r =
+      (d : Reg) × (s : Operand) × (x ≡ plain (Inst.Move d s))
+      × (d.id ≡ r)
+      × ((a : ℕ × ℕ) × (join r ≡ some a))
+
+  -- r is written by the line i of block b, or is a parameter, which block 0 has before its first
+  -- line. Only the blocks of the walk count: no other is ever read.
+  pub data WrittenAt (order : List ℕ) (r : ℕ) : ℕ → Option ℕ → Type 0 where
+    param : r ∈ G.params → WrittenAt order r 0 none
+    line : {b i : ℕ} {x : Line}
+        → b ∈ order
+        → LineAt G b i x
+        → r ∈ writes x
+        → WrittenAt order r b (some i)
+
+  pub record Formed (order : List ℕ) (parent : ℕ → Option ℕ) : Type 0 where
+    pub first : get_elem? order 0 ≡ some 0
+    -- every block of the walk stands under block 0, after its parent
+    pub rooted : (i b : ℕ) → get_elem? order i ≡ some b → Above (skeleton parent) 0 b
+    pub parents : (i b p : ℕ)
+        → get_elem? order i ≡ some b
+        → parent b ≡ some p
+        → (j : ℕ) × (j < i) × (get_elem? order j ≡ some p)
+    -- an edge goes to a block of the walk other than 0, from below its parent, forward in the walk
+    -- or to a block above
+    pub edges : (i b l : ℕ) (c : Code)
+        → get_elem? order i ≡ some b
+        → get_elem? G.blocks b ≡ some c
+        → Leads (skeleton parent) b c.1 l
+        → ¬ (l ≡ 0)
+          × ((j : ℕ) × (get_elem? order j ≡ some l) × ((i < j) ⊎ Above (skeleton parent) l b))
+          × ((p : ℕ) → parent l ≡ some p → Above (skeleton parent) p b)
+    -- every edge to the block of a join has written it
+    pub feeds : (b l r h i : ℕ) (c : Code) (x : Line)
+        → b ∈ order
+        → get_elem? G.blocks b ≡ some c
+        → Leads (skeleton parent) b c.1 l
+        → join r ≡ some (l, h)
+        → LineAt G l i x
+        → StartsFrom l x r
+        → (k : ℕ) × (y : Line) × LineAt G b k y × Ends y r
+    -- a register that is not a join register is written once
+    pub once : (r b b' : ℕ) (i i' : Option ℕ)
+        → join r ≡ none
+        → WrittenAt order r b i
+        → WrittenAt order r b' i'
+        → (b ≡ b') × (i ≡ i')
+    -- a join register is written only by the moves that end a block
+    pub join-writes : (b i r : ℕ) (x : Line) (a : ℕ × ℕ)
+        → b ∈ order
+        → LineAt G b i x
+        → r ∈ writes x
+        → join r ≡ some a
+        → Ends x r
+    -- no join register is moved to itself
+    pub no_self : (b i : ℕ) (d s : Reg) (a : ℕ × ℕ)
+        → b ∈ order
+        → LineAt G b i (plain (Inst.Move d (Operand.Reg s)))
+        → join s.id ≡ some a
+        → ¬ (s.id ≡ d.id)
+    -- a block starts with its start moves and ends with its end moves, with Nop anywhere
+    pub starts_first : (b i k : ℕ) (x y : Line)
+        → b ∈ order
+        → i < k
+        → LineAt G b i x
+        → LineAt G b k y
+        → Starts b y
+        → Starts b x ⊎ (x ≡ plain Inst.Nop)
+    pub ends_last : (b i k r : ℕ) (x y : Line)
+        → b ∈ order
+        → i < k
+        → LineAt G b i x
+        → LineAt G b k y
+        → Ends x r
+        → ((n : ℕ) × Ends y n) ⊎ (y ≡ plain Inst.Nop)
+    -- a line reads what is written before it, above it or earlier in its block; a move that starts
+    -- a block reads its join register
+    pub reads : (b i r : ℕ) (x : Line) (o : Operand)
+        → b ∈ order
+        → LineAt G b i x
+        → ¬ Starts b x
+        → o ∈ line_inputs x
+        → Names o r
+        → (join r ≡ none)
+          × ((a : ℕ) × (j : Option ℕ) × WrittenAt order r a j
+              × Above (skeleton parent) a b
+              × (a ≡ b → (k : ℕ) → j ≡ some k → k < i))
+    pub end_reads : (b r : ℕ) (c : Code) (o : Operand)
+        → b ∈ order
+        → get_elem? G.blocks b ≡ some c
+        → o ∈ end_inputs c.1
+        → Names o r
+        → (join r ≡ none)
+          × ((a : ℕ) × (j : Option ℕ) × WrittenAt order r a j × Above (skeleton parent) a b)

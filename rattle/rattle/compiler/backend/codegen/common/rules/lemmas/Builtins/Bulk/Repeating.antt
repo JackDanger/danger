@@ -1,0 +1,271 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An array that has one value in every element.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Images.Building use image_of_fields, in_field, in_tag, is_padding
+from Rattle.o3_rules.specs.Lemmas.Values.Aggregates use operand_size
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use found_or, is_read, typed_size
+from Rattle.o3_rules.specs.Lemmas.Values.Putting use IsDue, Puts, puts_less, putting_rule
+from Rattle.o3_tracking.specs.Activation use Stands
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Known, Run, Scope, size_in, size_of, this, types
+from Rattle.o3_tracking.specs.Operands use AreCovered, image_of, operand_type
+from Rattle.o3_tracking.specs.Statements use DoesStatement
+from Rattle.x64_refinement.specs.Convention use type_of, type_size
+from Rattle.x64_refinement.specs.Internal.Shapes use tag_for
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrays use element_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Choosing use repeated_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use IsWellTyped, field_fits
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use bind_cases
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use HasLayout, size_of_layout, the_value
+from Rattle.x64_refinement.specs.Lemmas.Places.Walks use is_well_typed
+from Rattle.x64_refinement.specs.Lemmas.Places.Wholes use has_same_type
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Action, Context, concrete, gives
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, if_small, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, array_shape, tag_of_variant
+from RattleLanguage.Options use bind, is_some, repeat, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Intrinsic, Local, Operand, Ty, assign, copy, intrinsic
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, array_of
+from RattleLanguage.Value use Value, aggregate, to_values, uninit
+from native.List use length
+from native.Nat use mul-div_cancel_left
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+length-repeat : (count : ℕ) (value : Value) → length (repeat count value) ≡ count
+length-repeat zero _ = refl
+length-repeat (suc count) value = ap suc (length-repeat count value)
+
+mod _ (declarations : Declarations) (on_x86 : declarations.target ≡ x86_64) (element : Concrete)
+    (value : Value) where
+  abbrev pub repeated : (count : ℕ) → Value
+  repeated count = aggregate (array_of element count) 0 (to_values (repeat count value))
+
+  has_layout : (count : ℕ)
+      → IsWellTyped declarations (repeated count)
+      → HasLayout declarations (array_of element count)
+  has_layout count is_typed =
+      let encoding = λ (layout : Layout). layout.encode 0 (repeated count) in
+      let found = layout_of declarations (array_of element count) in
+      let (_, encoded) = the_value (bind found encoding) is_typed in
+      ap is_some (bind_found found encoding encoded).1
+
+  is_array : (count : ℕ)
+      → HasLayout declarations (array_of element count)
+      → (size : ℕ) × (type_size declarations (array_of element count) ≡ count * size)
+        × (tag_for declarations (array_of element count) 0 ≡ none)
+  unfolding tag_for
+  is_array count is_laid_out =
+      let ty = array_of element count in
+      let (layout, is_layout) = the_value (layout_of declarations ty) is_laid_out in
+      let (shape, is_small, is_aggregate) =
+        bind_found (bind (shape_of declarations ty) (if_small declarations)) _ is_layout in
+      let (found, has_shape, passes) =
+        bind_found (shape_of declarations ty) (if_small declarations) is_small in
+      let (inner, _, is_found) =
+        bind_found (layout_within declarations declarations.limits.max_type_depth element) _
+          has_shape in
+      let is_shape : array_shape inner count ≡ found = cc only is_found in
+      let is_built : aggregate_layout declarations.target ty shape ≡ layout =
+        cc only is_aggregate in
+      (inner.size,
+        size_of_layout declarations ty layout is_layout
+          ∙ ap (λ (it : Layout). it.size) (sym is_built)
+          ∙ ap (λ (it : Shape). it.size) (sym (is_shape ∙ (only_if_found _ found passes).1)),
+        ap (λ it. bind it λ own. tag_of_variant own 0) (has_shape ∙ sym is_found))
+
+  pub record HasElements (count : ℕ) : Type 0 where
+    pub total : value_size declarations (repeated count) ≡ count * value_size declarations value
+    pub element_size : 0 < count → value_size declarations value ≡ type_size declarations element
+    pub is_other : 0 < count → ¬ (type_of value ≡ array_of element count)
+
+  pub has_elements : (count : ℕ) → IsWellTyped declarations (repeated count) → HasElements count
+  has_elements zero is_typed = record {
+    total = omega only (is_array 0 (has_layout 0 is_typed)).1;
+    element_size = λ never. absurd (omega only never);
+    is_other = λ never. absurd (omega only never);
+  }
+  has_elements (suc more) is_typed =
+      let ty = array_of element (suc more) in
+      let (size, has_total, _) = is_array (suc more) (has_layout (suc more) is_typed) in
+      let (position, own, is_field, has_size, is_other) =
+        field_fits declarations on_x86 ty 0 (repeat (suc more) value) is_typed 0 value refl in
+      let (is_element, _, has_stride) =
+        element_at declarations on_x86 ty element own (suc more) 0 position
+          (has_layout (suc more) is_typed) (inl refl) is_field in
+      let is_sized = has_size ∙ ap (type_size declarations) is_element in
+      let is_count : max (suc more) 1 ≡ suc more = omega only in
+      let divides : type_size declarations ty / max (suc more) 1 ≡ size =
+        rw (has_total, is_count) (mul-div_cancel_left size (omega only)) in
+      record {
+        total = has_total ∙ ap (suc more *◌) (sym (is_sized ∙ sym has_stride ∙ divides));
+        element_size = λ _. is_sized;
+        is_other = λ _. is_other;
+      }
+
+  pub repeated_image : (count : ℕ) (image : Bytes)
+      → IsWellTyped declarations (repeated count)
+      → IsImage declarations value image
+      → (whole : Bytes) × IsImage declarations (repeated count) whole
+        × ((offset : ℕ)
+            → (whole offset ≡ uninit)
+              ⊎ ((index : ℕ) × (i : ℕ) × (index < count × i < value_size declarations value)
+                  × (offset ≡ index * value_size declarations value + i)
+                  × (whole offset ≡ image i)))
+  repeated_image count image is_typed is_image =
+      let ty = array_of element count in
+      let (whole, is_whole, parts) =
+        image_of_fields declarations ty 0 (repeat count value) (λ _. image) on_x86 is_typed
+          λ index own found.
+            subst (λ it. IsImage declarations it image)
+              (sym (repeated_at count index value own found).1) is_image in
+      (whole, is_whole,
+        λ offset. elim (parts offset) [
+          | is_padding is_uninit ↦ inl is_uninit
+          | in_field index start i own is_early is_field place same ↦
+              let inside : index < count = omega only (is_early, length-repeat count value) in
+              let sized = (has_elements count is_typed).element_size (omega only inside) in
+              let (is_element, is_at, _) =
+                element_at declarations on_x86 ty element own count index start
+                  (has_layout count is_typed) (inl refl) is_field in
+              inr (index, i, (inside, rw (sized, ← is_element) place.0),
+                rw (sized, ← is_at) place.1, same)
+          | in_tag _ _ has_tag _ _ ↦
+              absurd (cc only (has_tag, (is_array count (has_layout count is_typed)).2))
+        ])
+
+mod _ (context : Context) (locals : Locals) (ty : Ty) (source : Operand) where
+  abbrev pub IsRepeated : Value → Type 0
+  IsRepeated whole =
+      (element : Concrete) × (value : Value) × (count : ℕ) × (read context locals source
+        ≡ some value)
+      × (whole ≡ aggregate (array_of element count) 0 (to_values (repeat count value)))
+
+  abbrev pub GivesRepeated : Option Action → Type 0
+  GivesRepeated action =
+      (action ≡ none) ⊎ ((whole : Value) × (action ≡ gives whole) × IsRepeated whole)
+
+  unless_none : {A : Type 0} (option : Option A) (next : A → Option Action)
+      → ((a : A) → option ≡ some a → GivesRepeated (next a))
+      → GivesRepeated (bind option next)
+  unless_none = bind_cases GivesRepeated (inl refl)
+
+  pub repeats : (rest : List Operand)
+      → GivesRepeated (evaluate context locals (intrinsic (Intrinsic.repeat ty) (source ∷ rest)))
+  repeats rest = unless_none (traverse (read context locals) (source ∷ rest)) _ λ values found.
+      let (value, is_read, more) = bind_found (read context locals source) _ found in
+      let (later, _, joins) = bind_found (traverse (read context locals) rest) _ more in
+      subst (λ all. GivesRepeated (intrinsic_action context (Intrinsic.repeat ty) all))
+        (some-injective (value ∷ later) values joins) (by_values value is_read later)
+    where
+      by_values : (value : Value)
+          → read context locals source ≡ some value
+          → (later : List Value)
+          → GivesRepeated (intrinsic_action context (Intrinsic.repeat ty) (value ∷ later))
+      by_values value is_read [] = unless_none (concrete context ty) _ (elim [
+        | array_of element count ↦ λ _.
+            unless_none (layout_of context.declarations element) _ λ layout _.
+              unless_none (layout.encode 0 value) _
+                λ _ _. inr (_, refl, (element, value, count, is_read, refl))
+        | _ ↦ λ _. inl refl
+      ])
+      by_values _ _ (_ ∷ _) = inl refl
+
+mod _ (it : Run) (known : Known) (now : MirState) (source : Operand) (count : ℕ) where
+  abbrev pub IsElementByte : (offset found : ℕ) → Type 0
+  IsElementByte offset found =
+      (index i : ℕ)
+      → index < count × i < operand_size it source
+      → offset ≡ index * operand_size it source + i
+      → Stands (this it) now (image_of it.context known source i) found
+
+mod _ (it : Run) (scope : Scope) (target : Local) (ty : Ty) (source : Operand) where
+  pub record IsFilled (known : Known) (whole : Value) (image : Bytes) : Type 0 where
+    pub has_size : value_size it.context.declarations whole ≡ size_of it target
+    pub value : Value
+    pub count : ℕ
+    pub is_read : read it.context known.locals source ≡ some value
+    pub differs : 0 < count → ¬ (source ≡ copy target)
+    pub has_total : size_of it target ≡ count * operand_size it source
+    pub stands : (now : MirState) (offset found : ℕ)
+        → IsElementByte it known now source count offset found
+        → Stands (this it) now (image offset) found
+
+  pub repeats_whole : (known : Known) (now : MirState) (whole : Value)
+      → IsRepeated it.context known.locals ty source whole
+      → IsDue it scope target known now whole
+      → (image : Bytes) × IsImage it.context.declarations whole image × IsFilled known whole image
+  repeats_whole known _ whole (element, value, count, is_value, is_whole) due =
+      let declarations = it.context.declarations in
+      let own = is_read source value (is_for_x86 it) due.is_settled is_value in
+      let is_typed = rw is_whole at due.is_typed in
+      let well_typed = is_well_typed it.context _ due.ty is_typed in
+      let elements = has_elements declarations (is_for_x86 it) element value count well_typed in
+      let size = typed_size it.context (operand_type (types it) source) value own.is_typed in
+      let (image, is_image, parts) =
+        repeated_image declarations (is_for_x86 it) element value count _ well_typed own.is_image in
+      (image, rw is_whole is_image,
+        record {
+          has_size =
+              typed_size it.context due.ty whole due.is_typed
+              ∙ ap (size_in it.context) (sym due.exists);
+          value = value;
+          count = count;
+          is_read = is_value;
+          differs = λ has_some is_target. elements.is_other has_some (
+              has_same_type it.context due.ty (array_of element count) 0 _ is_typed value
+                (rw (is_target, found_or (types it) target due.ty due.exists) at own.is_typed));
+          has_total =
+              ap (size_in it.context) due.exists
+              ∙ sym (typed_size it.context due.ty _ is_typed)
+              ∙ elements.total
+              ∙ ap (count *◌) size;
+          stands = λ _ offset _ stands. elim (parts offset) [
+            | inl is_uninit ↦ rw is_uninit tt
+            | inr (index, i, inside, is_at, same) ↦
+                rw same (stands index i (rw size at inside) (rw size at is_at))
+          ];
+        })
+
+pub repeat_rule :
+    (it : Run) {scope : Scope} {targets : List ℕ} {from to : Code} (target : Local) (ty : Ty)
+    (source : Operand) (rest : List Operand)
+    → scope.owned target ≡ none
+    → it.plan.is_open target ≡ false
+    → AreCovered it
+    → ((known : Known) (now : MirState) (whole value : Value) (count : ℕ)
+        → IsDue it scope target known now whole
+        → read it.context known.locals source ≡ some value
+        → (0 < count → ¬ (source ≡ copy target))
+        → size_of it target ≡ count * operand_size it source
+        → Puts it scope target known now from to (IsElementByte it known now source count))
+    → DoesStatement it scope targets
+        (assign target (intrinsic (Intrinsic.repeat ty) (source ∷ rest)))
+        from to
+repeat_rule it {scope} target ty source rest is_free closed are_covered puts =
+    putting_rule it scope target
+      (λ locals. evaluate it.context locals (intrinsic (Intrinsic.repeat ty) (source ∷ rest)))
+      (λ known. IsRepeated it.context known.locals ty source) is_free closed are_covered
+      (λ known. repeats it.context known.locals ty source rest)
+      λ known now whole repeated due.
+        let (image, is_image, made) =
+          repeats_whole it scope target ty source known now whole repeated due in
+        (tt, image, is_image,
+          puts_less it scope target _ _
+            (puts known now whole made.value made.count due made.is_read made.differs
+              made.has_total)
+            λ offset found _. made.stands now offset found)

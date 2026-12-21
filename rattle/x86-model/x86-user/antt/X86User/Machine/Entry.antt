@@ -1,0 +1,99 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What entering and leaving the kernel keeps, sets and loses.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Init.{
+  Bool, [], addNat, divNat, eqBits, eqNat, false, mulNat, subNat, true, !◌, ~~~◌, ◌#◌, ◌&&&◌, ◌&&◌,
+  ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌,
+}
+use X86.State.Control.{Flags-ofBits, SystemFlags-ofBits}
+use X86.State.Mode.{Regs-withTracker}
+use X86.State.Regs
+use X86.State.Regs.{HiddenRegs, HiddenRegs-initial, Regs, UserRegs}
+use X86.State.Regs.Gpr.{r11, rcx}
+use X86.State.Segment
+use X86.State.Segment.{Segment, Selector-plus, Selector-toBits, ring0}
+use X86.State.Translation.{Access, Privilege, eqPrivilege}
+use X86.Std.List
+use X86User.Machine.UserConfig.{idtBase, isGdtBase}
+
+unfoldable pub inBreakpointGate : (la : Bits 64) → Bool
+inBreakpointGate la = Bits.toNat la / 16 == idtBase / 16 + 3
+
+-- INT3 and INT 3 read gate 3. In a space that does not grant it, they arrive as a page fault.
+unfoldable pub readsBreakpointGate : (la : Bits 64) (acc : Access) → Bool
+readsBreakpointGate la acc = acc.privilege == Privilege.implicit && inBreakpointGate la
+
+unfoldable pub atUserCodeEntry : (la : Bits 64) → Bool
+atUserCodeEntry la = isGdtBase (Bits.toNat la - 8 * 6)
+
+-- IRET to 64-bit user code reads descriptor 6, and arrives in the same way.
+unfoldable pub readsUserCodeEntry : (la : Bits 64) (acc : Access) → Bool
+readsUserCodeEntry la acc = acc.privilege == Privilege.implicit && atUserCodeEntry la
+
+-- The data segments are unusable, with zero selectors, which entering the kernel keeps.
+unfoldable pub nullDataSegments : (u : UserRegs) → Bool
+nullDataSegments u =
+    List.all [ u.ds, u.es, u.fs, u.gs ]
+      λ s. Selector-toBits s.selector == 0 # 16 && ! (Segment.readable s || Segment.isCode s)
+
+-- No trap, delivery or interrupt shadow is pending.
+abbrev pub NothingPending : (x : HiddenRegs) → Type 0
+NothingPending x =
+    x ≡ record HiddenRegs-initial { xrstorInfo = x.xrstorInfo; monitored = x.monitored }
+
+-- SYSCALL left the return address in RCX. Its switch to the kernel is undone.
+unfoldable pub syscallContext : (saved r : Regs) → UserRegs
+syscallContext saved r = record r.user {
+  rip = Table.get r.gpr rcx;
+  flags = saved.flags;
+  cs = saved.cs;
+  ss = saved.ss;
+  ssp = saved.ssp;
+  systemFlags = record saved.systemFlags { rf = false };
+}
+
+-- What SYSCALL leaves. The tracker of branches may change.
+pub record SyscallEntry (saved r : Regs) : Type 0 where
+  pub system :
+      r.system ≡ (Regs-withTracker (record saved { cpl = ring0 }) r.cet.kernel.tracker).system
+  pub hidden : NothingPending r.hidden × (r.xrstorInfo ≡ saved.xrstorInfo)
+  pub entry : r.rip ≡ r.lstar
+  pub code : r.cs ≡ Segment.flatCode64 (record r.star.kernel { rpl = ring0 }) ring0
+  pub stack : r.ss ≡ Segment.flatData (Selector-plus r.star.kernel (1 # 13)) ring0
+  pub «data» : nullDataSegments r.user ≡ true
+  -- R11 holds the flags of user code, with RF clear.
+  pub kept : Table.get r.gpr r11 ≡ Regs.rflags (record saved { user = syscallContext saved r })
+  pub flags : r.flags ≡ Flags-ofBits (Table.get r.gpr r11 &&& ~~~ r.fmask)
+  pub systemFlags : r.systemFlags ≡ SystemFlags-ofBits (Table.get r.gpr r11 &&& ~~~ r.fmask)
+
+unfoldable pub clobberSegment : (s : Segment) (v : Bits 128) → Segment
+clobberSegment s v = record s {
+  base = Bits.slice v 0 64;
+  limit = Bits.slice v 64 32;
+  dpl = Bits.slice v 96 2;
+  spareBits = Bits.slice v 112 16;
+}
+
+-- After a stay in the kernel RF may be set, and the record of the last x87 instruction is lost. So
+-- is what 64-bit user code cannot see: SSP and the hidden parts of SS and the data segments, but
+-- for the bases of FS and GS.
+unfoldable pub clobber : (u : UserRegs) (v : Bits 896) → UserRegs
+clobber u v = record u {
+  x87 = record u.x87 {
+    lastIp = Bits.slice v 0 64;
+    lastData = Bits.slice v 64 64;
+    lastOpcode = Bits.slice v 192 11;
+    lastCs = Bits.slice v 208 16;
+    lastDs = Bits.slice v 224 16;
+  };
+  ssp = Bits.slice v 128 64;
+  ss = clobberSegment u.ss (Bits.slice v 256 128);
+  ds = clobberSegment u.ds (Bits.slice v 384 128);
+  es = clobberSegment u.es (Bits.slice v 512 128);
+  fs = record (clobberSegment u.fs (Bits.slice v 640 128)) { base = u.fs.base };
+  gs = record (clobberSegment u.gs (Bits.slice v 768 128)) { base = u.gs.base };
+  systemFlags.rf = u.systemFlags.rf || Bits.bit v 240;
+}

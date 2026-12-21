@@ -1,0 +1,420 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How much text is left when a step nests, under the steps' own names.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌≤◌
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
+from Rattle.syntax.specs.AnttText use antt_len
+from Rattle.syntax.specs.Hints use hints_len
+from Rattle.syntax.specs.Input use braced_len, front, group_len, size
+use Rattle.syntax.specs.Internal.Steps as S
+from Rattle.syntax.specs.Internal.Steps use Mark, Nested, State
+from Rattle.syntax.specs.ItemText use item_len
+from Rattle.syntax.specs.Lemmas.Progress use advance_shortens, token_shortens
+from Rattle.syntax.specs.Lookahead use
+    Test, at, at_list_end, holds, next_token, non, token_len, ◌and◌, ◌or◌
+from Rattle.syntax.specs.Tokens use word_end
+from Rattle.syntax.types use
+    Bang, Comma, OpenBlock, OpenBrace, Pound, Semicolon, form-Form as Form,
+    token-TokenKind as TokenKind
+from RattleLanguage.Options use is_some
+from RattleLemmas.Tests use if◌then◌else◌
+from native.List use length
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Option use Option, get_or, none as None
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Deeper : Type 0
+Deeper = Nested → State → State
+
+abbrev pub IsSameWithin : (after : ℕ) (one other : State) → Type 0
+IsSameWithin after one other = (one ≡ other) × (size one.rest ≤ after)
+
+-- With at most `before` bytes left, the two steps do the same, and leave at most `after` bytes.
+abbrev pub Alike : (before after : ℕ) (one other : State → State) → Type 0
+Alike before after one other =
+    (state : State) → size state.rest ≤ before → IsSameWithin after (one state) (other state)
+
+pub same_choice : (after : ℕ) (test : Bool) (one other first second : State)
+    → IsSameWithin after one other
+    → IsSameWithin after first second
+    → IsSameWithin after (if test then one else first) (if test then other else second)
+same_choice after true one other first second left right = left
+same_choice after false one other first second left right = right
+
+pub alike_sequence : (before middle after : ℕ) (one other first second : State → State)
+    → Alike before middle one other
+    → Alike middle after first second
+    → Alike before after (λ state. first (one state)) λ state. second (other state)
+alike_sequence before middle after one other first second earlier later state within =
+    let start = earlier state within in
+    let end = later (one state) start.1 in (end.0 ∙ ap second start.0, end.1)
+
+pub alike_repeat : (len : ℕ) (one other : Deeper) (stop : Test) (rule : S.Rule)
+    → Alike len len (rule one) (rule other)
+    → (limit : ℕ) → Alike len len (S.repeat limit stop rule one) (S.repeat limit stop rule other)
+unfolding S.repeat S.failed size
+alike_repeat len one other stop rule once zero state within = (refl, omega)
+alike_repeat len one other stop rule once (suc limit) state within =
+    let others = S.repeat limit stop rule in
+    same_choice len (stop state.rest) state state (others one (rule one state))
+      (others other (rule other state)) (refl, within)
+      (alike_sequence len len len (rule one) (rule other) (others one) (others other) once
+        (alike_repeat len one other stop rule once limit) state within)
+
+-- Two ways to nest, which are alike on short texts.
+pub record Depths : Type 0 where
+  pub one : Deeper
+  pub other : Deeper
+  pub short : ℕ
+  pub agree : (which : Nested) → Alike short short (one which) (other which)
+
+abbrev pub AlikeIn : Depths → (before after : ℕ) → S.Rule → Type 0
+AlikeIn cx before after rule = Alike before after (rule cx.one) (rule cx.other)
+
+-- How a rule starts.
+pub data Start : Type 0 where
+  -- It reads a byte or fails, and nests only after that.
+  reads : Start
+  -- It may read nothing, and nests only after it reads.
+  waits : Start
+  -- Like `reads`, but it may leave that to a nested `block_like`.
+  defers : Start
+  -- It may nest at once.
+  nests : Start
+
+abbrev pub Starts : Start → Depths → S.Rule → Type 0
+Starts reads cx rule = AlikeIn cx (suc cx.short) cx.short rule
+Starts waits cx rule = AlikeIn cx (suc cx.short) (suc cx.short) rule
+Starts defers cx rule =
+    AlikeIn cx (suc cx.short) cx.short (S.nested Nested.block_like)
+    → AlikeIn cx (suc cx.short) cx.short rule
+Starts nests cx rule = Unit {0}
+
+pub record Tame (start : Start) (rule : S.Rule) : Type 0 where
+  pub on_short : (cx : Depths) → AlikeIn cx cx.short cx.short rule
+  pub on_longer : (cx : Depths) → Starts start cx rule
+
+pub nested : (which : Nested) → Tame nests (S.nested which)
+nested which = record { on_short = λ cx. cx.agree which; on_longer = λ cx. tt }
+
+pub nested_block : Tame defers (S.nested Nested.block_like)
+nested_block = record { on_short = λ cx. cx.agree Nested.block_like; on_longer = λ cx block. block }
+
+-- Steps that don't nest
+
+waiting : (step : State → State)
+    → ((state : State) → size (step state).rest ≤ size state.rest)
+    → Tame waits λ deeper. step
+waiting step shorter = record {
+  on_short = λ cx state within. (refl, omega (shorter state));
+  on_longer = λ cx state within. (refl, omega (shorter state));
+}
+
+reading : (step : State → State)
+    → ((state : State) → size (step state).rest ≤ size state.rest - 1)
+    → Tame reads λ deeper. step
+reading step shorter = record {
+  on_short = λ cx state within. (refl, omega (shorter state));
+  on_longer = λ cx state within. (refl, omega (shorter state));
+}
+
+abbrev unused : Deeper
+unused which state = state
+
+pub nothing : Tame waits S.nothing
+nothing = waiting (λ state. state) λ state. omega
+
+pub report : Tame waits S.report
+report = waiting (S.report unused) λ state. omega
+
+pub fail : Tame reads S.fail
+unfolding S.failed size
+fail = reading S.failed λ state. omega
+
+pub skip : Tame reads S.skip
+unfolding S.skip
+skip = reading (S.skip unused) λ state. token_shortens state.rest
+
+pub skip_byte : Tame reads S.skip_byte
+unfolding S.skip_byte
+skip_byte = reading (S.skip_byte unused) λ state. advance_shortens 1 state.rest
+
+pub skip_group : Tame waits S.skip_group
+unfolding S.skip_group
+skip_group = waiting (S.skip_group unused) λ state.
+    let group = if at OpenBrace state.rest then braced_len state.rest else None in
+    omega (advance_shortens (get_or group (token_len state.rest)) state.rest)
+
+pub keep : Tame reads S.keep
+unfolding S.keep S.keep_bytes
+keep = reading (S.keep unused) λ state. token_shortens state.rest
+
+keeping : (len : State → ℕ) → Tame waits λ deeper state. S.keep_bytes (len state) deeper state
+unfolding S.keep_bytes
+keeping len =
+    waiting (λ state. S.keep_bytes (len state) unused state)
+      λ state. omega (advance_shortens (len state) state.rest)
+
+pub keep_word : Tame waits S.keep_word
+unfolding S.keep_word
+keep_word = keeping λ state. word_end (front state.rest) 0
+
+pub absent : Tame waits S.absent
+unfolding S.absent
+absent = waiting (S.absent unused) λ state. omega
+
+pub close : (start : Mark) (form : Form) → Tame waits (S.close start form)
+unfolding S.close
+close start form = waiting (S.close start form unused) λ state. omega
+
+-- Sequence and choice
+
+abbrev pub followed : Start → Start → Start
+followed waits later = later
+followed first later = first
+
+followed_starts : (first later : Start) (cx : Depths) (one other : S.Rule)
+    → Starts first cx one
+    → Starts later cx other
+    → AlikeIn cx cx.short cx.short other
+    → Starts (followed first later) cx λ deeper state. other deeper (one deeper state)
+followed_starts first later cx one other = by_start first later
+  where
+    joined : (middle after : ℕ)
+        → AlikeIn cx (suc cx.short) middle one
+        → AlikeIn cx middle after other
+        → AlikeIn cx (suc cx.short) after λ deeper state. other deeper (one deeper state)
+    joined middle after =
+        alike_sequence (suc cx.short) middle after (one cx.one) (one cx.other) (other cx.one)
+          (other cx.other)
+
+    by_start : (earlier next : Start)
+        → Starts earlier cx one
+        → Starts next cx other
+        → AlikeIn cx cx.short cx.short other
+        → Starts (followed earlier next) cx λ deeper state. other deeper (one deeper state)
+    by_start reads _ left right short = joined cx.short cx.short left short
+    by_start defers _ left right short = λ block. joined cx.short cx.short (left block) short
+    by_start nests _ left right short = tt
+    by_start waits reads left right short = joined (suc cx.short) cx.short left right
+    by_start waits waits left right short = joined (suc cx.short) (suc cx.short) left right
+    by_start waits defers left right short =
+        λ block. joined (suc cx.short) cx.short left (right block)
+    by_start waits nests left right short = tt
+
+infixr 20 ◌>>◌
+pub ◌>>◌ : {first later : Start} {one other : S.Rule}
+    → Tame first one
+    → Tame later other
+    → Tame (followed first later) λ deeper state. other deeper (one deeper state)
+◌>>◌ {first} {later} {one} {other} left right = record {
+  on_short = λ cx.
+      alike_sequence cx.short cx.short cx.short (one cx.one) (one cx.other) (other cx.one)
+        (other cx.other) (left.on_short cx) (right.on_short cx);
+  on_longer = λ cx.
+      followed_starts first later cx one other (left.on_longer cx) (right.on_longer cx)
+        (right.on_short cx);
+}
+
+abbrev pub either : Start → Start → Start
+either reads other = other
+either waits reads = waits
+either waits waits = waits
+either defers reads = defers
+either defers defers = defers
+either _ _ = nests
+
+abbrev pub choice : Test → S.Rule → S.Rule → S.Rule
+choice test one other deeper state =
+    if test state.rest then one deeper state else other deeper state
+
+mod _ (cx : Depths) (test : Test) (one other : S.Rule) where
+  alike_choice : (before after : ℕ)
+      → AlikeIn cx before after one
+      → AlikeIn cx before after other
+      → AlikeIn cx before after (choice test one other)
+  alike_choice before after left right state within =
+      same_choice after (test state.rest) (one cx.one state) (one cx.other state)
+        (other cx.one state) (other cx.other state) (left state within) (right state within)
+
+  also_waits : (rule : S.Rule) → Starts reads cx rule → Starts waits cx rule
+  also_waits rule read state within = ((read state within).0, omega (read state within).1)
+
+  either_starts : (first second : Start)
+      → Starts first cx one
+      → Starts second cx other
+      → Starts (either first second) cx (choice test one other)
+  either_starts reads reads left right = alike_choice (suc cx.short) cx.short left right
+  either_starts reads waits left right =
+      alike_choice (suc cx.short) (suc cx.short) (also_waits one left) right
+  either_starts reads defers left right =
+      λ block. alike_choice (suc cx.short) cx.short left (right block)
+  either_starts waits reads left right =
+      alike_choice (suc cx.short) (suc cx.short) left (also_waits other right)
+  either_starts waits waits left right = alike_choice (suc cx.short) (suc cx.short) left right
+  either_starts defers reads left right =
+      λ block. alike_choice (suc cx.short) cx.short (left block) right
+  either_starts defers defers left right =
+      λ block. alike_choice (suc cx.short) cx.short (left block) (right block)
+  either_starts _ _ left right = tt
+
+pub record Branch (test : Test) (start : Start) (rule : S.Rule) : Type 0 where
+  pub taken : Tame start rule
+
+infix 10 ◌⇒◌
+pub ◌⇒◌ : {start : Start} {rule : S.Rule} (test : Test) → Tame start rule → Branch test start rule
+◌⇒◌ test taken = record { taken = taken }
+
+infixr 5 ◌∣◌
+pub ◌∣◌ : {test : Test} {first second : Start} {one other : S.Rule}
+    → Branch test first one
+    → Tame second other
+    → Tame (either first second) (choice test one other)
+◌∣◌ {test} {first} {second} {one} {other} left right = record {
+  on_short = λ cx.
+      alike_choice cx test one other cx.short cx.short (left.taken.on_short cx) (right.on_short cx);
+  on_longer = λ cx.
+      either_starts cx test one other first second (left.taken.on_longer cx) (right.on_longer cx);
+}
+
+-- A rule that the state chooses.
+chosen : {A : Type 0} (start : Start) (pick : State → A) (rule : A → S.Rule)
+    → ((it : A) → Tame start (rule it))
+    → Tame start λ deeper state. rule (pick state) deeper state
+chosen {A} start pick rule each = record {
+  on_short = λ cx state. (each (pick state)).on_short cx state;
+  on_longer = λ cx. by_start cx start λ it. (each it).on_longer cx;
+}
+  where
+    by_start : (cx : Depths) (how : Start)
+        → ((it : A) → Starts how cx (rule it))
+        → Starts how cx λ deeper state. rule (pick state) deeper state
+    by_start cx reads all = λ state. all (pick state) state
+    by_start cx waits all = λ state. all (pick state) state
+    by_start cx defers all = λ block state. all (pick state) block state
+    by_start cx nests all = tt
+
+pub with_next : {start : Start} {rule : TokenKind → S.Rule}
+    → ((kind : TokenKind) → Tame start (rule kind))
+    → Tame start (S.with_next rule)
+with_next {start} {rule} = chosen start (λ state. next_token state.rest) rule
+
+pub marked : {start : Start} {rule : Mark → S.Rule}
+    → ((mark : Mark) → Tame start (rule mark))
+    → Tame start (S.marked rule)
+marked {start} {rule} = chosen start (λ state. length state.stack) rule
+
+pub recover : {first second : Start} {one : S.Rule} {other : ℕ → S.Rule}
+    → Tame first one
+    → ((unread : ℕ) → Tame second (other unread))
+    → Tame nests (S.recover one other)
+recover {one = one} {other = other} tried otherwise = record {
+  on_short = λ cx state within.
+      let end = one cx.one state in
+      let back = S.back_to state end in
+      let first = tried.on_short cx state within in
+      let same =
+        same_choice cx.short (end.has_failed && not state.has_failed) (other end.unread cx.one back)
+          (other end.unread cx.other back) end end ((otherwise end.unread).on_short cx back within)
+          (refl, first.1) in
+      (same.0
+          ∙ ap
+              (λ (it : State).
+                if it.has_failed && not state.has_failed
+                then other it.unread cx.other (S.back_to state it)
+                else it)
+              first.0,
+        same.1);
+  on_longer = λ cx. tt;
+}
+
+pub until :
+    {start : Start} {rule : S.Rule} (stop : Test) → Tame start rule → Tame nests (S.until stop rule)
+until {rule = rule} stop once = record {
+  on_short =
+      λ cx. alike_repeat cx.short cx.one cx.other stop rule (once.on_short cx) MAX_FILE_BYTES;
+  on_longer = λ cx. tt;
+}
+
+-- Steps made of those
+
+pub after : {start : Start} {rule : S.Rule} (kind : TokenKind)
+    → Tame start rule
+    → Branch (at kind) reads (S.after kind rule).1
+after kind rule = at kind ⇒ skip >> rule
+
+pub skip_hints : (is_closure : Bool) → Tame waits (S.skip_hints is_closure)
+unfolding S.skip_hints
+skip_hints is_closure =
+    waiting (S.skip_hints is_closure unused)
+      λ state. omega (advance_shortens (hints_len is_closure state.rest) state.rest)
+
+pub hints : Tame waits S.hints
+hints = at Pound ⇒ skip_hints false ∣ nothing
+
+pub eat : (kind : TokenKind) → Tame waits (S.eat kind)
+eat kind = after kind nothing ∣ nothing
+
+pub expect : (kind : TokenKind) → Tame reads (S.expect kind)
+unfolding S.expect
+expect kind = after kind nothing ∣ fail
+
+pub token : (kind : TokenKind) → Tame reads (S.token kind)
+unfolding S.token
+token kind = at kind ⇒ keep ∣ fail
+
+pub optional_token : (kind : TokenKind) → Tame waits (S.optional_token kind)
+unfolding S.optional_token
+optional_token kind = at kind ⇒ keep ∣ absent
+
+pub optional : {start : Start} {rule : S.Rule} (kind : TokenKind)
+    → Tame start rule
+    → Tame waits (S.optional kind rule)
+optional kind rule = after kind rule ∣ absent
+
+braced : (len : Option ℕ) → Tame waits (S.braced len)
+unfolding S.braced
+braced len =
+    (at OpenBrace or at OpenBlock) and holds (is_some len) ⇒ keeping (λ _. get_or len 0) ∣ fail
+
+pub braced_code : Tame waits S.braced_code
+braced_code = chosen waits (λ state. braced_len state.rest) S.braced braced
+
+pub braced_antt : Tame waits S.braced_antt
+braced_antt = chosen waits (λ state. antt_len (front state.rest)) S.braced braced
+
+pub group : Tame waits S.group
+unfolding S.group
+group =
+    (λ text. is_some (group_len text)) ⇒ keeping (λ state. get_or (group_len state.rest) 0) ∣ fail
+
+pub item_text : Tame waits S.item_text
+unfolding S.item_text
+item_text =
+    (λ text. is_some (item_len text)) ⇒ keeping (λ state. get_or (item_len state.rest) 0) ∣ fail
+
+pub node : {start : Start} {rule : S.Rule} (form : Form)
+    → Tame start rule
+    → Tame (followed start waits) (S.node form rule)
+node form rule = marked λ start. rule >> close start form
+
+pub item_group : Tame waits S.item_group
+unfolding S.item_group
+item_group = at OpenBrace ⇒ group ∣ group >> expect Semicolon
+
+pub macro_call : (start : Mark) (form : Form) → Branch (at Bang) reads (S.macro_call start form).1
+macro_call start form = after Bang (group >> close start form)
+
+pub while :
+    {start : Start} {rule : S.Rule} (test : Test) → Tame start rule → Tame nests (S.while test rule)
+while test rule = until (non test) rule
+
+pub comma : (closer : TokenKind) → Tame waits (S.comma closer)
+unfolding S.comma
+comma closer = after Comma nothing ∣ at closer ⇒ nothing ∣ fail
+
+pub separated : {start : Start} {rule : S.Rule}
+    → Tame start rule
+    → (closer : TokenKind) → Tame nests (S.separated rule closer)
+separated rule closer = until (at_list_end closer) (rule >> comma closer)

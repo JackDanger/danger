@@ -1,0 +1,81 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes a codegen interface's file.
+
+ghost { from Rattle.encoding.specs.File use read_file };
+ghost { from Rattle.mir.specs.Formats.PackedPackedDeclaration use format as format_of_Declaration };
+ghost { from Rattle.mir.specs.Formats.PackedPackedFunction use format as format_of_Function };
+ghost { from Rattle.mir_library.specs.Layouts use Gives, Keeps, Lists, format as format_of_File };
+ghost { from RattleLemmas.Options use IsSomeAnd };
+
+use super::File;
+use super::shelf::{Directory, HALF};
+use codegen::{Named, Unit};
+use encoding::{Encode, Keys, SharedBytes, Splicer, Words};
+
+const IDS_PER_BUCKET: usize = 2;
+
+/// Splicing halves the file and takes time, so it is for one that many builds read.
+pub fn to_bytes(unit: &Unit, splices: bool) -> Vec<u8>
+    ensures {
+        IsSomeAnd (read_file format_of_File result) λ read.
+          length read.1.1 < 2 ^ 32
+          → Lists format_of_Function unit.now.functions read.0 read.1.1
+            × Lists format_of_Declaration unit.now.declarations read.1.0 read.1.1
+    }
+{
+    let mut out = if splices {
+        let mut texts = texts_of(unit.functions());
+        texts.append(&mut texts_of(unit.declarations()));
+        Splicer::for_texts(&texts)
+    } else {
+        Splicer::new()
+    };
+    let functions = add_all(unit.functions(), splices, &mut out);
+    let declarations = add_all(unit.declarations(), splices, &mut out);
+    let bytes = SharedBytes::from_vec(out.into_bytes());
+    encoding::to_bytes::<File>(&(functions, (declarations, bytes)))
+}
+
+fn texts_of<T: Encode>(items: &[Named<T>]) -> Vec<Vec<u8>> {
+    let mut texts = Vec::with_capacity(items.len());
+    for item in items {
+        let mut whole = encoding::to_payload(item);
+        texts.push(whole.split_off(whole.len().min(8)));
+    }
+    texts
+}
+
+fn add_all<T: Encode>(items: &[Named<T>], splices: bool, out: &mut Splicer) -> Directory
+    ensures keeps { Keeps out.old.bytes out.new.bytes }
+    ensures lists {
+        length out.new.bytes < 2 ^ 32 → Lists T-Encode.format items.now result out.new.bytes
+    }
+{
+    let (mut ids, mut extents) = (Vec::new(), Vec::new());
+    for item in items {
+        ids.push(item.id().to_bits());
+        extents.push(add(item, splices, out));
+    }
+    (Keys::columns(&ids, IDS_PER_BUCKET), Words::of(&extents))
+}
+
+/// Gives where its pieces start and end.
+fn add<T: Encode>(item: &Named<T>, splices: bool, out: &mut Splicer) -> u64
+    ensures keeps { Keeps out.old.bytes out.new.bytes }
+    ensures gives {
+        item.now.id < 2 ^ 64
+        → length out.new.bytes < 2 ^ 32
+        → Gives T-Encode.format item.now.id result out.new.bytes (Some item.now)
+    }
+{
+    let (start, whole) = (out.len() as u64, encoding::to_payload(item));
+    let (_id, text) = whole.as_slice().split_at(8);
+    if splices {
+        out.add(text);
+    } else {
+        out.add_plain(text);
+    }
+    (out.len() as u64).wrapping_mul(HALF).wrapping_add(start)
+}

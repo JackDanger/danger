@@ -1,0 +1,798 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Has the generator prove each function that it can, from the author's answers.
+
+pub(crate) mod answers;
+pub(crate) mod by_hand;
+pub mod inferred;
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.body.specs.Ranges use IsInRange };
+ghost { from Rattle.borrowck.specs.Ids.Rows use StartBelow };
+ghost { from Rattle.known.specs.Handles use function_in };
+ghost { from RattleLemmas.Quantifiers use All };
+
+mod attempts;
+mod confined;
+mod heaviest;
+mod libraries;
+mod marks;
+pub(crate) mod order;
+pub(crate) mod parametric;
+mod refused;
+pub(crate) mod skeletons;
+pub(crate) mod tactics;
+mod trimming;
+mod upcasts;
+
+use crate::Crate;
+use crate::closures::inferring::BodyLevels;
+use crate::error::{Error, from_borrowck};
+use crate::generated::answers::Answers;
+use crate::headers::Headers;
+use crate::hiding::Hiding;
+use crate::select::Selected;
+use crate::theorem::words::Words;
+use antt::{File, LargeModule, Location, Mentions, Module, Project, Term};
+use attempts::{Attempted, Gates, Generator, Outcome};
+use base::{ItemId, Name, Span};
+use body::{Function, Ranged};
+use borrowck::Solution;
+pub use confined::explain_confined;
+use elaborate::{Elaborated, TypedBody};
+use goals::{Callee, Offer, Plan, Planned};
+use known::{Listing, Marks, admit_all};
+use libraries::Libraries;
+use limits::PROVED_ITEMS_PER_THREAD;
+use parallel::cuts;
+use pool::Pool;
+use proof_terms::{Admitted, Contracts, Proof, Shared, Unread, Unsupported, Written};
+use std::collections::{BTreeMap, BTreeSet};
+use trimming::Trimming;
+use types::{ClosedItems, FunctionRef, Items, Tested};
+use upcasts::prove_upcasts;
+
+/// What the author still has to write for a function.
+#[derive(Drop)]
+enum Owed {
+    /// With the goals, as text.
+    Answers(String),
+    /// By the compiler, whose fault stopped the generator.
+    Mending(Location, &'static str),
+    /// A change to the source, with the message that asks for it.
+    Edit(Location, &'static str),
+    /// With what stopped the generator.
+    WholeProof(Location, &'static str),
+}
+
+#[derive(Drop)]
+pub struct Debt {
+    name: Name,
+    /// A whole proof is named after this.
+    goal: Name,
+    location: Location,
+    /// For each statement that has no rule.
+    advice: Vec<(Location, String)>,
+    owed: Owed,
+    /// Whether its proof may fail though the generator is right.
+    is_lenient: bool,
+    /// Whether it is a closure's method that needs more of lifetimes than its contract gives.
+    lacks_bound: bool,
+    /// See [`Proof::doubt`].
+    doubt: Option<&'static str>,
+    /// See [`crate::generated::parametric::missing_for`].
+    lemmas: Vec<String>,
+}
+
+pub struct Generated {
+    pub given: Module,
+    pub needs: LargeModule,
+    /// With what `needs` mentions.
+    pub mentions: Option<Mentions>,
+    /// Any other function's is the author's own.
+    pub theorems: BTreeMap<String, Term>,
+    pub debts: Vec<Debt>,
+}
+
+impl Drop for Generated {
+    #[partial]
+    fn drop(&mut self)
+        total_if { ⊤ }
+        panics_only_if { AnttMayPanic };
+}
+
+/// A function's bodies, each with its borrows. A closure's comes before its maker's.
+#[derive(Drop)]
+pub struct SolvedItem<'a> {
+    pub item: &'a Elaborated,
+    pub bodies: Vec<(&'a (ItemId, TypedBody), Solution)>,
+    /// The same bodies, in the item's order.
+    pub ranged: Vec<Ranged<'a>>,
+}
+
+/// One goal that the generator is to prove.
+#[derive(Drop)]
+pub struct Wanted<'a> {
+    function: Planned,
+    callee: Callee<'a>,
+    goal: String,
+    location: Option<Location>,
+}
+
+/// By the body that has them.
+pub type AllWanted<'a> = BTreeMap<ItemId, Vec<Wanted<'a>>>;
+
+impl Wanted<'_> {
+    #[never_panics]
+    fn is_among(&self, names: &[String]) -> bool {
+        let name = self.function.name();
+        names.iter().any(|it| it.as_str() == name)
+    }
+}
+
+/// It skips each goal that has a proof among `by_hand`. One that is in scope but isn't selected gets
+/// its goals, and needs no answers. In a trial, it gets only what the files' words lead to.
+pub fn generate<'a>(
+    source: &'a Crate<'_>,
+    solved: &'a [SolvedItem<'a>],
+    leveled: &'a [BodyLevels],
+    plan: &'a Plan<'a>,
+    selected: &Selected<'a, 'a>,
+    wanted: &'a AllWanted<'a>,
+    early: Vec<Option<Attempted<'a>>>,
+    trial: Option<&Words>,
+    by_hand: &BTreeSet<String>,
+    headers: &Headers,
+    declared: &'a [String],
+    mentioned: &'a [String],
+    closures: &'a Contracts,
+    invariants: &[File],
+    mentions: Option<Mentions>,
+    answers: &mut Answers,
+    hiding: &mut Hiding,
+    project: &mut Project,
+    pool: &Pool,
+) -> Generated
+    panics_only_if { AnttMayPanic }
+{
+    let mut out = Libraries::new(plan.krate(), invariants, mentions, project);
+    crate::generated::parametric::state_goals(plan, headers, &mut out.given, &mut out.needs);
+    crate::theorem::sizes::state_goals(plan, headers, &mut out.given);
+    out.flush(plan.krate(), hiding, pool);
+
+    answers.read_marks(source);
+    answers.refused.add_files(invariants);
+    let proved = not_by_hand(plan, selected, by_hand, headers);
+    let trimming = trial.map(|words| Trimming::new(plan.krate(), words));
+    let generator = Generator {
+        source,
+        plan,
+        wanted,
+        declared,
+        mentioned,
+    };
+    let items = with_levels(solved, leveled);
+    let (theorems, debts) = prove_all(
+        generator, closures, &items, early, &proved, trimming, &mut out, answers, hiding, project,
+        pool,
+    );
+
+    let (given, needs, mentions) = out.finish(project, pool);
+    Generated {
+        given,
+        needs,
+        mentions,
+        theorems,
+        debts,
+    }
+}
+
+/// The pool attempts a round of items, whose proofs are then added in order. A round's proofs are all in
+/// memory at once.
+fn prove_all<'a>(
+    generator: Generator<'a, '_>,
+    closures: &Contracts,
+    items: &[(&'a SolvedItem<'a>, &'a BodyLevels)],
+    mut early: Vec<Option<Attempted<'a>>>,
+    proved: &BTreeMap<ItemId, Vec<Wanted<'_>>>,
+    mut trimming: Option<Trimming<'_>>,
+    out: &mut Libraries,
+    answers: &mut Answers,
+    hiding: &mut Hiding,
+    project: &mut Project,
+    pool: &Pool,
+) -> (BTreeMap<String, Term>, Vec<Debt>)
+    panics_only_if { AnttMayPanic }
+{
+    let (plan, mut theorems, mut debts) = (generator.plan, BTreeMap::new(), Vec::new());
+    let (gates, mut shared) = (Gates::new(plan.closed()), Shared::new());
+
+    for round in cuts(items.len(), round_size(pool)) {
+        let done = std::mem::replace(&mut early, Vec::new());
+        let attempted = generator.attempt_all(round.within(items), done, closures, &gates, pool);
+        for Attempted { item, outcomes } in attempted {
+            prove_upcasts(
+                plan,
+                item,
+                generator.wanted,
+                &mut out.needs,
+                &mut theorems,
+                &mut debts,
+            );
+            for outcome in outcomes {
+                let (goal, is_proved) = (outcome.goal, proved.contains_key(&outcome.body));
+                let mut stated = Module::new();
+                let (proof, debt) = answer(plan, outcome, is_proved, &mut stated, answers);
+                if let Some(debt) = debt {
+                    debts.push(debt);
+                }
+                let Ok(proof) = proof else {
+                    continue;
+                };
+
+                let stated = stated.take_definitions();
+                if let Some(trimming) = &mut trimming {
+                    trimming.add(plan, goal, stated, proof, is_proved, out, &mut theorems);
+                    continue;
+                }
+                for it in stated {
+                    out.needs.add(it);
+                }
+                let (given, needs) = (&mut out.given, &mut out.needs);
+                add_proof(plan, goal, proof, given, needs, &mut shared, &mut theorems);
+            }
+        }
+        parallel::drop_all(pool, shared.take_repeats());
+        out.flush(plan.krate(), hiding, pool);
+        out.send(project, pool);
+    }
+    (theorems, debts)
+}
+
+#[never_panics]
+fn round_size(pool: &Pool) -> usize {
+    pool.threads().saturating_mul(PROVED_ITEMS_PER_THREAD)
+}
+
+#[never_panics]
+fn with_levels<'a>(
+    solved: &'a [SolvedItem<'a>],
+    leveled: &'a [BodyLevels],
+) -> Vec<(&'a SolvedItem<'a>, &'a BodyLevels)> {
+    let mut items = Vec::new();
+    for it in solved.iter().zip(leveled.iter()) {
+        items.push(it);
+    }
+    items
+}
+
+#[never_panics]
+fn add_proof(
+    plan: &Plan<'_>,
+    goal: &Wanted<'_>,
+    proof: Proof,
+    given: &mut Module,
+    needs: &mut Module,
+    shared: &mut Shared,
+    theorems: &mut BTreeMap<String, Term>,
+) {
+    let (function, location) = (&goal.function, goal.location);
+    if goal.callee.function.get().is_async() {
+        for (method, theorem) in proof.of_future(plan, function) {
+            theorems.insert(method, theorem);
+        }
+    }
+    theorems.insert(
+        goal.goal.clone(),
+        proof.add_to(
+            plan,
+            function,
+            given,
+            needs,
+            shared,
+            location,
+            location.map(|it| generators_part(it)),
+            location.map(|it| invariants_part(it)),
+        ),
+    );
+}
+
+/// A body that the author wrote comes with a debt.
+#[never_panics]
+fn answer(
+    plan: &Plan<'_>,
+    outcome: Outcome<'_>,
+    is_proved: bool,
+    needs: &mut Module,
+    answers: &mut Answers,
+) -> (Result<Proof, Unsupported>, Option<Debt>) {
+    let Outcome {
+        goal,
+        mut proof,
+        authored,
+        is_lenient,
+        lacks_bound,
+        ..
+    } = outcome;
+    let Some(start) = goal.location else {
+        return (proof, None);
+    };
+    match &mut proof {
+        Ok(proof) => answers.fill(plan, &goal.function, start, is_proved, proof, needs),
+        Err(_) => answers.refused.add(goal.function.name(), start),
+    }
+    let Some((file, advice)) = authored else {
+        return (proof, None);
+    };
+
+    let debt = Debt {
+        name: Name::new(goal.function.name()),
+        goal: Name::new(goal.goal.as_str()),
+        location: start,
+        advice,
+        owed: owed(&proof, start, file),
+        is_lenient,
+        lacks_bound,
+        doubt: proof.as_ref().ok().and_then(|it| it.doubt),
+        lemmas: crate::generated::parametric::missing_for(plan, &goal.function),
+    };
+    (proof, Some(debt))
+}
+
+#[never_panics]
+pub fn not_by_hand<'a>(
+    plan: &Plan<'_>,
+    selected: &Selected<'_, 'a>,
+    by_hand: &BTreeSet<String>,
+    headers: &Headers,
+) -> BTreeMap<ItemId, Vec<Wanted<'a>>> {
+    let mut wanted = BTreeMap::new();
+    for it in &selected.functions {
+        let (function, callee) = (it.function, it.callee);
+        if plan.is_table_reader(function.id()) {
+            continue;
+        }
+
+        let written = plan.written_as(function.id());
+        let location = headers.locations.get(&written).copied();
+        let mut goals = vec![Wanted {
+            function: function.clone(),
+            callee,
+            goal: function.goal_name(it.first_offer),
+            location,
+        }];
+        if callee.has_second_contract() {
+            goals.push(Wanted {
+                function: function.for_second_proof(),
+                callee,
+                goal: function.goal_name(Offer::Io),
+                location: location.map(|own| second_location(own)),
+            });
+        }
+
+        goals.retain(|it| !by_hand.contains(&format!("{}-by_hand", it.goal)));
+        wanted.insert(written, goals);
+    }
+    wanted
+}
+
+#[never_panics]
+fn goals_of<'s, 'a>(wanted: &'s BTreeMap<ItemId, Vec<Wanted<'a>>>, id: ItemId) -> &'s [Wanted<'a>] {
+    match wanted.get(&id) {
+        Some(goals) => goals.as_slice(),
+        None => &[],
+    }
+}
+
+/// Tests bodies against the items that their proofs are about.
+#[derive(Drop)]
+struct Gate<'t> {
+    items: ClosedItems<'t>,
+    tested: Tested<'t>,
+    ghost are_same: { tested.items.now ≡ items.items.now },
+}
+
+impl<'t> Gate<'t> {
+    #[never_panics]
+    fn new(items: ClosedItems<'t>) -> Self {
+        Gate {
+            items,
+            tested: Tested::new(items.get()),
+        }
+    }
+
+    #[never_panics]
+    fn marks(&self) -> Marks {
+        self.tested.marks()
+    }
+
+    #[never_panics]
+    fn admit<'a>(
+        &mut self,
+        marks: &'a mut Marks,
+        listing: &'a mut Listing,
+        function: FunctionRef<'a>,
+        body: &'a TypedBody,
+    ) -> Option<Admitted<'a>>
+    where
+        't: 'a,
+    {
+        let items = self.items;
+        let sources = [(function.id(), source_of(body))];
+        let admission = admit_all(&mut self.tested, marks, listing, &[], &sources)?;
+        Some(Admitted::new(items, function, admission.bodies[0].1))
+    }
+}
+
+#[never_panics]
+fn source_of(body: &TypedBody) -> known::Source<'_>
+    ensures { IsInRange (function_in result) }
+{
+    let function = body.function();
+    match body.coroutine() {
+        None => known::Source::Function(function),
+        Some(it) => known::Source::Coroutine(it),
+    }
+}
+
+/// `items` are those that the bodies were checked against, before the proofs change any.
+#[never_panics]
+pub fn solve_all<'a>(
+    items: &Items,
+    functions: &'a [Elaborated],
+    pool: &Pool,
+) -> Result<Vec<SolvedItem<'a>>, Vec<Error>> {
+    let tasks = parallel::tasks(pool, functions, SOLVED_IN_A_TASK);
+    let mut all = Vec::new();
+    for solved in pool.map(&tasks, |task| solve_each(items, *task)) {
+        all.append(&mut solved?);
+    }
+    Ok(all)
+}
+
+/// A task tests for itself the items that its functions reach, so it shouldn't be too short.
+const SOLVED_IN_A_TASK: usize = 128;
+
+#[never_panics]
+fn solve_each<'a>(
+    items: &Items,
+    functions: &'a [Elaborated],
+) -> Result<Vec<SolvedItem<'a>>, Vec<Error>> {
+    let (tested, mut all) = (&mut Tested::new(items), Vec::new());
+    for item in functions {
+        all.push(solve(tested, item)?);
+    }
+    Ok(all)
+}
+
+#[never_panics]
+fn solve<'a>(tested: &mut Tested<'_>, item: &'a Elaborated) -> Result<SolvedItem<'a>, Vec<Error>> {
+    let bodies = item.bodies();
+    let functions = functions_of(bodies);
+    match borrowck::solve_item(tested, item.items(), &functions) {
+        Ok(solutions) => Ok(SolvedItem {
+            item,
+            bodies: beside(bodies, solutions),
+            ranged: ranged(&functions),
+        }),
+        Err(errors) => Err(from_borrowck(&errors)),
+    }
+}
+
+#[never_panics]
+fn functions_of(bodies: &[(ItemId, TypedBody)]) -> Vec<(ItemId, &Function)>
+    ensures { length result ≡ length bodies.now }
+{
+    let mut functions = Vec::new();
+    for (id, body) in bodies {
+        functions.push((*id, body.function()));
+    }
+    functions
+}
+
+#[never_panics]
+fn ranged<'a>(functions: &[(ItemId, &'a Function)]) -> Vec<Ranged<'a>>
+    requires { All (λ it. IsInRange it.1.now) functions.now }
+{
+    let mut all = Vec::new();
+    for &(_, function) in functions {
+        all.push(Ranged::proved(function));
+    }
+    all
+}
+
+#[never_panics]
+fn beside(
+    bodies: &[(ItemId, TypedBody)],
+    solutions: Vec<(usize, Solution)>,
+) -> Vec<(&(ItemId, TypedBody), Solution)>
+    requires { StartBelow solutions (length bodies.now) }
+{
+    let mut all = Vec::new();
+    for (position, solution) in solutions {
+        all.push((&bodies[position], solution));
+    }
+    all
+}
+
+#[never_panics]
+fn written<'a>(
+    item: &'a Elaborated,
+    source: &'a Crate<'_>,
+    id: ItemId,
+    location: Option<&Location>,
+    has_given: bool,
+    declared: &'a [String],
+    closures: &'a Contracts,
+    unread: Option<Unread<'a>>,
+) -> Option<Written<'a>> {
+    let start = *location?;
+    let file_number = source.file_of_body(id, start);
+    let file = source.file(file_number)?;
+    Some(Written {
+        file: file.source(),
+        file_number,
+        start,
+        lines: file.lines(),
+        macros: file.macros(),
+        claims: item.clauses(),
+        has_given,
+        declared,
+        closures,
+        unread,
+    })
+}
+
+/// `start` is where the function is.
+#[never_panics]
+fn owed(proof: &Result<Proof, Unsupported>, start: Location, file: u32) -> Owed {
+    let refusal = match proof {
+        Ok(it) => return Owed::Answers(it.goals.clone()),
+        Err(it) => it,
+    };
+
+    let statement = statement_at(refusal.2, start, file);
+    if refusal.is_flaw() {
+        Owed::Mending(statement, refusal.1)
+    } else if refusal.needs_an_edit() {
+        Owed::Edit(statement, refusal.1)
+    } else {
+        Owed::WholeProof(statement, refusal.1)
+    }
+}
+
+/// One that nobody wrote has a span at 0, and is reported where its function starts.
+#[never_panics]
+fn statement_at(span: Option<Span>, start: Location, file: u32) -> Location {
+    match span {
+        Some(span) if span.start() > 0 => Location::new(file, span),
+        _ => start,
+    }
+}
+
+/// Whether the generator has no proof of the function that starts there.
+#[never_panics]
+pub fn is_refused(debts: &[Debt], function: Location) -> bool {
+    for debt in debts {
+        if debt.location == function && !matches!(debt.owed, Owed::Answers(_)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Turns antt's report of something that the author hasn't written into what they have to write.
+#[never_panics]
+pub fn explain(errors: Vec<Error>, debts: &[Debt]) -> Vec<Error> {
+    let (mut explained, mut told) = (Vec::new(), Vec::new());
+    for error in blame_generator(errors, debts, &mut told) {
+        // Derived methods may share a location, and their goals are answered for them.
+        let owing = debts.iter().find(|debt| is_unpaid(debt, &error)
+            && !matches!(debt.owed, Owed::Answers(_)));
+        let Some(debt) = owing.or(debts.iter().find(|debt| is_unpaid(debt, &error))) else {
+            explained.push(error);
+            continue;
+        };
+
+        if !told.contains(&debt.name) {
+            told.push(debt.name.clone());
+            // No proof by hand helps where the source has to change.
+            if !matches!(debt.owed, Owed::Edit(..)) {
+                for (statement, text) in &debt.advice {
+                    explained.push(Error::NoRule(*statement, text.clone()));
+                }
+            }
+            if !debt.advice.is_empty() && matches!(debt.owed, Owed::WholeProof(..)) {
+                continue;
+            }
+            explained.push(match &debt.owed {
+                Owed::Answers(goals) => Error::Unanswered(
+                    debt.location,
+                    debt.name.clone(),
+                    goals.clone(),
+                ),
+                Owed::Mending(statement, what) => Error::GeneratorBug(
+                    *statement,
+                    debt.goal.clone(),
+                    String::from(*what),
+                ),
+                Owed::Edit(statement, what) => Error::NoRule(*statement, String::from(*what)),
+                Owed::WholeProof(statement, what) => Error::Unsupported(
+                    *statement,
+                    debt.goal.clone(),
+                    *what,
+                ),
+            });
+        }
+    }
+    explained
+}
+
+/// A second proof's locations start a byte later, so that antt's reports tell the two apart.
+#[never_panics]
+pub fn second_location(function: Location) -> Location {
+    Location::new(
+        function.file(),
+        Span::new(function.span().start().saturating_add(1), 0),
+    )
+}
+
+/// A function's own location is empty, and that of its generated definitions is one byte long.
+#[never_panics]
+pub fn generators_part(function: Location) -> Location {
+    Location::new(function.file(), Span::new(function.span().start(), 1))
+}
+
+/// That of its checks of generic invariants, or of a thread local's type, is two.
+#[never_panics]
+pub fn invariants_part(function: Location) -> Location {
+    Location::new(function.file(), Span::new(function.span().start(), 2))
+}
+
+const LONGEST_PART: u32 = 3;
+
+/// That of an upcast to a trait whose clauses mention `self` is the longest.
+#[never_panics]
+fn upcasts_part(function: Location) -> Location {
+    Location::new(
+        function.file(),
+        Span::new(function.span().start(), LONGEST_PART),
+    )
+}
+
+#[never_panics]
+fn blame_upcast(error: Error, debts: &[Debt]) -> Error {
+    for debt in debts {
+        if rejection_at(upcasts_part(debt.location), &error).is_some() {
+            let text =
+                "no proof can be generated yet for an upcast to a trait with a clause that reads `self`";
+            return Error::NoRule(debt.location, String::from(text));
+        }
+    }
+    error
+}
+
+/// Makes one error of each function's rejected definitions, and adds the function to `told`. They are left
+/// out while something that the author states is rejected, since that may be their cause.
+#[never_panics]
+fn blame_generator(errors: Vec<Error>, debts: &[Debt], told: &mut Vec<Name>) -> Vec<Error> {
+    let is_misstated = errors.iter().any(|error| {
+        debts
+            .iter()
+            .any(|debt| rejection_at(debt.location, error).is_some())
+    });
+    let mut kept = Vec::new();
+    for error in blame_invariants(errors, debts, told) {
+        let Some((debt, reason)) = find_generators_fault(debts, &error) else {
+            kept.push(blame_upcast(error, debts));
+            continue;
+        };
+
+        if !is_misstated && !told.contains(&debt.name) {
+            told.push(debt.name.clone());
+            kept.push(if debt.is_lenient {
+                let what = "a closure or a future that outlives a borrow in its type";
+                Error::Unsupported(debt.location, debt.goal.clone(), what)
+            } else if debt.lacks_bound {
+                let what =
+                    "a closure whose captures can be dropped or cloned only at some lifetimes";
+                Error::Unsupported(debt.location, debt.goal.clone(), what)
+            } else if let Some(what) = limit_in(reason).or(debt.doubt) {
+                Error::Unsupported(debt.location, debt.goal.clone(), what)
+            } else {
+                Error::GeneratorBug(debt.location, debt.goal.clone(), String::from(reason))
+            });
+        }
+    }
+    kept
+}
+
+/// What is unsupported, if antt gave up on a proof and found nothing wrong with it.
+#[never_panics]
+fn limit_in(reason: &str) -> Option<&'static str> {
+    if reason.contains("step limit") || reason.contains("outgrew the memory limit") {
+        Some(
+            "a function whose proof exceeds antt's step or memory limit; split it into smaller ones",
+        )
+    } else if reason.contains("deep recursion") {
+        Some(
+            "a function whose proof nests too deeply for antt, as with a constant index of many millions",
+        )
+    } else {
+        None
+    }
+}
+
+/// The function whose generated definitions an error is in, and why they were rejected. A closure's
+/// methods share a location, and one that lacks a bound is the likely cause.
+#[never_panics]
+fn find_generators_fault<'d, 'e>(
+    debts: &'d [Debt],
+    error: &'e Error,
+) -> Option<(&'d Debt, &'e str)> {
+    let mut first = None;
+    for debt in debts {
+        if let Some(reason) = rejection_at(generators_part(debt.location), error) {
+            if debt.lacks_bound {
+                return Some((debt, reason));
+            }
+            first = first.or(Some((debt, reason)));
+        }
+    }
+    first
+}
+
+/// The same for each function that meets a limit which only antt can see.
+#[never_panics]
+fn blame_invariants(errors: Vec<Error>, debts: &[Debt], told: &mut Vec<Name>) -> Vec<Error> {
+    let mut kept = Vec::new();
+    for error in errors {
+        let is_its = |debt: &Debt| rejection_at(invariants_part(debt.location), &error).is_some();
+        let Some(debt) = debts.iter().find(|debt| is_its(debt)) else {
+            kept.push(error);
+            continue;
+        };
+
+        if !told.contains(&debt.name) {
+            told.push(debt.name.clone());
+            kept.push(if debt.lemmas.is_empty() {
+                Error::Unsupported(debt.location, debt.goal.clone(), parametric::SUCH_A_TYPE)
+            } else {
+                // It is left for `parametric::explain_uses`.
+                error
+            });
+        }
+    }
+    kept
+}
+
+/// The first line of antt's message.
+#[never_panics]
+pub fn rejection_at<'a>(wanted: Location, error: &'a Error) -> Option<&'a str> {
+    match error {
+        Error::Antt(antt::Error::Rejected { location, message }) if *location == wanted => message
+            .lines()
+            .next(),
+        Error::Antt(antt::Error::Undefined { location, message })
+            if *location == wanted && !is_the_authors(message) => message.lines().next(),
+        _ => None,
+    }
+}
+
+#[never_panics]
+fn is_the_authors(missing: &str) -> bool {
+    missing.contains(".crate.proofs") || missing.contains(".crate.invariants")
+}
+
+#[never_panics]
+fn is_unpaid(debt: &Debt, error: &Error) -> bool {
+    let Error::Antt(antt::Error::Undefined { location, message }) = error else {
+        return false;
+    };
+    // Derived methods may share a location.
+    is_the_authors(message)
+        && !matches!(&debt.owed, Owed::Answers(goals) if goals.is_empty())
+        && location.file() == debt.location.file()
+        && location.span().start() == debt.location.span().start()
+}

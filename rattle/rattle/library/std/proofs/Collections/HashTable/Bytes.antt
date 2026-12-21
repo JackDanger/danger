@@ -1,0 +1,342 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A table's bytes, and the masks of their lanes.
+mod Bytes {𝓁} where
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Simd use test_bit-bitmask
+from Rattle.core.specs.Numbers.Simd use bitmask, bools
+from Rattle.std.specs.Collections.HashTable.Window use
+    AreLanes, IsFirst, IsRest, OnlyMarks, byte, has_lane, is_marked, tag
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos
+from RattleLanguage.Bits use count_places
+from RattleOwnership.Slice.Masks use select_lanes
+from native.Bits use
+    bit_and-two-pow-sub-one, eq_of_test_bit-eq, test_bit, test_bit-bit_and, test_bit-bit_or,
+    test_bit-bit_xor, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-suc, test_bit-two-pow,
+    test_bit-two-pow-sub-one, test_bit-zero, test_bit_def, test_bit_of_lt-two-pow, zero-test_bit
+from native.Bool use eqb, leb, ltb
+from native.List use
+    drop, get_elem?, get_or, get_or-append, get_or-append_right, get_or-drop, get_or-replicate,
+    get_or-set-ne, get_or-set_same, get_or-take, length, length-append, length-replicate,
+    length-set, length-take_of_le, replicate, set, take
+from native.Nat use one-mul
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], zip_with, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bytes
+
+pub byte_of_chunk : (bytes : List ℕ) (start width lane : ℕ)
+    → lane < width
+    → byte (take width (drop start bytes)) lane ≡ byte bytes (start + lane)
+unfolding byte
+byte_of_chunk bytes start width lane low =
+    get_or-take width (drop start bytes) lane 0 low ∙ get_or-drop start bytes lane 0
+
+pub byte_of_copies :
+    (count value lane : ℕ) → lane < count → byte (replicate count value) lane ≡ value
+unfolding byte
+byte_of_copies count value _ low = get_or-replicate value 0 count low
+
+pub byte_found :
+    (bytes : List ℕ) (at value : ℕ) → get_elem? bytes at ≡ some value → byte bytes at ≡ value
+unfolding byte
+byte_found [] _ _ e = absurd (grind only e)
+byte_found (_ ∷ _) zero _ e = grind only e
+byte_found (_ ∷ rest) (suc at) value e = byte_found rest at value e
+
+pub byte_of_filled : (old after : List ℕ) (start count value at : ℕ)
+    → start ≤ length old × at < start + count
+    → byte (take start old ++ replicate count value ++ after) at
+      ≡ cond (ltb at start) (byte old at) value
+unfolding byte
+byte_of_filled old after start count value at (inside, low) =
+    let front = take start old in
+    let copies = replicate count value in
+    let goal : get_or (front ++ copies ++ after) at 0
+        ≡ cond (ltb at start) (get_or old at 0) value =
+      grind only (low, length-take_of_le start old inside, length-replicate count value,
+        length-append front copies, get_or-append (front ++ copies) after 0 at,
+        get_or-append front copies 0 at, get_or-take start old at 0,
+        get_or-append_right front copies 0 at,
+        get_or-replicate value 0 {i = at - length front} count) in
+    goal
+
+-- ---- Tags
+
+abbrev pub counts_tags : List ℕ → (start : ℕ) → Bool
+counts_tags [] _ = true
+counts_tags (own ∷ rest) start = eqb own (2 + start % 254) && counts_tags rest (suc start)
+
+counted : (tags : List ℕ) (start at : ℕ)
+    → counts_tags tags start ≡ true
+    → at < length tags
+    → get_or tags at 0 ≡ 2 + (start + at) % 254
+counted [] _ _ _ low = absurd (grind only low)
+counted (_ ∷ _) _ zero all _ = grind only all
+counted (_ ∷ rest) start (suc at) all low =
+    grind only (counted rest (suc start) at (grind only all) (grind only low))
+
+pub is_tag : (tags : List ℕ) (hash lane : ℕ)
+    → (counts_tags tags 0 ≡ true) × (length tags ≡ 271)
+    → hash < 2 ^ 64 × lane < 16
+    → byte tags (hash / 2 ^ 56 + lane) ≡ tag hash lane
+unfolding byte tag
+is_tag tags hash lane (all, count) (fits, low) =
+    let at = hash / 2 ^ 56 + lane in
+    let from_zero : 0 + at ≡ at = omega only in
+    counted tags 0 at all (omega only (count, fits, low)) ∙ ap (λ n. 2 + n % 254) from_zero
+
+-- ---- Marks
+
+is_odd : (n : ℕ) → not (eqb (bit_and n 1) 0) ≡ eqb (n % 2) 1
+is_odd n = grind only (bit_and-two-pow-sub-one 1 n)
+
+pub reads_mark : (bytes : List ℕ) (mask home value : ℕ)
+    → get_elem? bytes (mask + 16 + 8 + home / 8) ≡ some value
+    → not (eqb (bit_and (value / 2 ^ (home % 8)) 1) 0) ≡ is_marked bytes mask home
+unfolding byte is_marked
+reads_mark bytes _ home value e =
+    is_odd (value / 2 ^ (home % 8))
+    ∙ sym (
+        ap (λ n. test_bit n (home % 8)) (byte_found bytes _ value e)
+        ∙ test_bit_def value (home % 8))
+
+abbrev with_bit : (value bit : ℕ) → ℕ
+with_bit value bit = bit_or value (1 * 2 ^ bit % 2 ^ 8)
+
+has_bits : (value bit i : ℕ)
+    → test_bit (with_bit value bit) i ≡ (test_bit value i || (ltb i 8 && eqb i bit))
+has_bits value bit i = grind only (test_bit-bit_or value (1 * 2 ^ bit % 2 ^ 8) i,
+    test_bit-mod-two-pow 8 (1 * 2 ^ bit) i, ap (λ n. test_bit n i) (one-mul (2 ^ bit)),
+    test_bit-two-pow bit i)
+
+pub writes_mark : (old : List ℕ) (mask home value : ℕ) {new : List ℕ}
+    → let at = mask + 16 + 8 + home / 8 in
+      at < length old × (get_elem? old at ≡ some value)
+      → new ≡ set old at (with_bit value (home % 8))
+      → (is_marked new mask home ≡ true) × OnlyMarks mask old new
+unfolding byte is_marked
+writes_mark old mask home value {new} (inside, found) e =
+    let at = mask + 16 + 8 + home / 8 in
+    let marked = with_bit value (home % 8) in
+    let was : get_or old at 0 ≡ value = byte_found old at value found in
+    let each : (i : ℕ) → get_or new i 0 ≡ cond (eqb i at) marked (get_or old i 0) =
+      λ _. grind only (e, inside, get_or-set_same, get_or-set-ne) in
+    let is_set : test_bit (get_or new at 0) (home % 8) ≡ true =
+      grind only (each at, has_bits value (home % 8) (home % 8)) in
+    let bytes : (i : ℕ) → i < mask + 16 → get_or new i 0 ≡ get_or old i 0 =
+      λ i low. grind only (each i, low) in
+    let bits : (i k : ℕ) → test_bit (get_or old i 0) k ≡ true → test_bit (get_or new i 0) k ≡ true =
+      λ i k had. grind only (each i, was, had, has_bits value (home % 8) k) in
+    (is_set,
+      record {
+        same_length = grind only (e, length-set);
+        bytes = bytes;
+        marks = λ other. bits (mask + 16 + 8 + other / 8) (other % 8);
+      })
+
+pub writes_count : (old count : List ℕ) (mask : ℕ) {new : List ℕ}
+    → (length count ≡ 8) × (length new ≡ length old) × mask + 16 ≤ length old
+    → new ≡ take (mask + 16) old ++ count ++ drop (mask + 16 + 8) old
+    → OnlyMarks mask old new
+unfolding byte is_marked
+writes_count old count mask {new} (width, same_length, inside) e =
+    let front = take (mask + 16) old in
+    let back = drop (mask + 16 + 8) old in
+    let ends = length-take_of_le (mask + 16) old inside in
+    let both = length-append front count in
+    let before : (i : ℕ) → i < mask + 16 → get_or new i 0 ≡ get_or old i 0 = λ i low. grind only (e,
+      low, ends, both, get_or-append (front ++ count) back 0 i, get_or-append front count 0 i,
+      get_or-take (mask + 16) old i 0) in
+    let after : (i : ℕ) → mask + 16 + 8 ≤ i → get_or new i 0 ≡ get_or old i 0 = λ i high.
+      grind only (e, high, ends, both, width, get_or-append_right (front ++ count) back 0 i,
+        get_or-drop (mask + 16 + 8) old (i - length (front ++ count)) 0) in
+    record {
+      same_length = same_length;
+      bytes = before;
+      marks = λ home had.
+          ap (λ n. test_bit n (home % 8)) (after (mask + 16 + 8 + home / 8) (omega only)) ∙ had;
+    }
+
+pub marks_twice : {mask : ℕ} {old between new : List ℕ}
+    → OnlyMarks mask old between
+    → OnlyMarks mask between new
+    → OnlyMarks mask old new
+marks_twice one other = record {
+  same_length = other.same_length ∙ one.same_length;
+  bytes = λ at low. other.bytes at low ∙ one.bytes at low;
+  marks = λ home had. other.marks home (one.marks home had);
+}
+
+-- ---- Masks
+
+sign_of_lane : (bit : Bool) → ltb_ℤ (cond bit (negsuc 0) (pos 0)) (pos 0) ≡ bit
+sign_of_lane true = refl
+sign_of_lane false = refl
+
+abbrev pub compared : (wanted window : List ℕ) → List Bool
+compared wanted window = bools (zip_with (λ x y. cond (eqb x y) (negsuc 0) (pos 0)) wanted window)
+
+compares : (wanted window : List ℕ) (lane : ℕ)
+    → length wanted ≡ length window
+    → get_or (compared wanted window) lane false
+      ≡ (ltb lane (length wanted) && eqb (byte window lane) (byte wanted lane))
+unfolding byte zip_with
+compares [] _ _ _ = grind
+compares (_ ∷ _) [] _ as_long = absurd (grind only as_long)
+compares (x ∷ _) (y ∷ _) zero _ = grind only (sign_of_lane (eqb x y))
+compares (_ ∷ wanted) (_ ∷ window) (suc lane) as_long =
+    grind only (compares wanted window lane (grind only as_long))
+
+pub equal_lanes : (wanted window : List ℕ)
+    → length wanted ≡ length window
+    → AreLanes
+        (length wanted)
+        (λ lane. eqb (byte window lane) (byte wanted lane))
+        (bitmask (compared wanted window))
+unfolding has_lane
+equal_lanes wanted window as_long lane =
+    test_bit-bitmask (compared wanted window) lane ∙ compares wanted window lane as_long
+
+abbrev upward : (start count : ℕ) → List ℕ
+upward _ zero = []
+upward start (suc count) = start ∷ upward (suc start) count
+
+mod _ (lane value : ℕ) where
+  -- The first `count` bytes are numbered from `start`, and the one whose number is `lane` is replaced.
+  abbrev pub blended : (start count : ℕ) → List ℕ → List ℕ
+  blended start count bytes =
+      select_lanes (compared (upward start count) (replicate count lane)) (replicate count value)
+        (take count bytes)
+      ++ drop count bytes
+
+  first_blended : (start own : ℕ)
+      → cond (ltb_ℤ (cond (eqb start lane) (negsuc 0) (pos 0)) (pos 0)) value own
+        ≡ cond (eqb start lane) value own
+  first_blended start own = ap (λ bit. cond bit value own) (sign_of_lane (eqb start lane))
+
+  picks_none : (start count : ℕ) (bytes : List ℕ) → lane < start → blended start count bytes ≡ bytes
+  unfolding replicate select_lanes zip_with
+  picks_none _ zero _ _ = refl
+  picks_none _ (suc _) [] _ = refl
+  picks_none start (suc count) (own ∷ rest) low =
+      let kept : cond (eqb start lane) value own ≡ own = grind only low in
+      let others = picks_none (suc start) count rest (omega only low) in
+      λ i. (first_blended start own ∙ kept) i ∷ others i
+
+  pub picks_lane : (start count at : ℕ) (bytes : List ℕ)
+      → (lane ≡ start + at) × at < count
+      → blended start count bytes ≡ set bytes at value
+  unfolding replicate select_lanes zip_with
+  picks_lane _ zero _ _ (_, low) = absurd (omega only low)
+  picks_lane _ (suc _) _ [] _ = refl
+  picks_lane start (suc count) zero (own ∷ rest) (is, _) =
+      let replaced : cond (eqb start lane) value own ≡ value = grind only is in
+      let others = picks_none (suc start) count rest (omega only is) in
+      λ i. (first_blended start own ∙ replaced) i ∷ others i
+  picks_lane start (suc count) (suc at) (own ∷ rest) (is, low) =
+      let kept : cond (eqb start lane) value own ≡ own = grind only is in
+      let others = picks_lane (suc start) count at rest (omega only is, omega only low) in
+      λ i. (first_blended start own ∙ kept) i ∷ others i
+
+pub no_lanes : (lane : ℕ) → has_lane 0 lane ≡ false
+unfolding has_lane
+no_lanes = zero-test_bit
+
+pub lane_below : (lanes lane : ℕ) → lanes < 2 ^ 64 → has_lane lanes lane ≡ true → lane < 64
+unfolding has_lane
+lane_below lanes lane fits e = grind only (e, test_bit_of_lt-two-pow 64 lanes lane fits)
+
+pub flipped : (width lanes lane : ℕ)
+    → has_lane (bit_xor lanes (2 ^ width - 1)) lane
+      ≡ not (beq (has_lane lanes lane) (ltb lane width))
+unfolding has_lane
+flipped width lanes lane =
+    test_bit-bit_xor lanes (2 ^ width - 1) lane
+    ∙ ap (λ bit. not (beq (test_bit lanes lane) bit)) (test_bit-two-pow-sub-one width lane)
+
+pub joined : (low high lane : ℕ)
+    → has_lane (bit_or low (high * 2 ^ 32 % 2 ^ 64)) lane
+      ≡ (has_lane low lane || (ltb lane 64 && (leb 32 lane && has_lane high (lane - 32))))
+unfolding has_lane
+joined low high lane =
+    test_bit-bit_or low (high * 2 ^ 32 % 2 ^ 64) lane
+    ∙ ap (λ bit. test_bit low lane || bit)
+        (test_bit-mod-two-pow 64 (high * 2 ^ 32) lane
+          ∙ ap (λ bit. ltb lane 64 && bit) (test_bit-mul-two-pow 32 high lane))
+
+-- ---- The first lane
+
+abbrev pub low_zeros : (word bits : ℕ) → ℕ
+low_zeros word bits = count_places bits λ place. eqb (word % 2 ^ (place + 1)) 0
+
+clear_below : (word bits i : ℕ) → word % 2 ^ bits ≡ 0 → i < bits → test_bit word i ≡ false
+clear_below word bits i e low =
+    grind only (test_bit-mod-two-pow bits word i, e, zero-test_bit i, low)
+
+all_clear : (word bits : ℕ) → ((i : ℕ) → i < bits → test_bit word i ≡ false) → word % 2 ^ bits ≡ 0
+all_clear word bits each =
+    eq_of_test_bit-eq _ _
+      λ i. grind only (test_bit-mod-two-pow bits word i, each i, zero-test_bit i)
+
+count_so_far : (word bits : ℕ)
+    → (word % 2 ^ bits ≡ 0 → low_zeros word bits ≡ bits)
+      × (0 < word % 2 ^ bits
+          → low_zeros word bits < bits × (test_bit word (low_zeros word bits) ≡ true))
+count_so_far _ zero = (λ _. refl, λ any. absurd (omega only any))
+count_so_far word (suc bits) =
+    let before = count_so_far word bits in
+    let next : word % 2 ^ suc bits ≡ word % 2 ^ (bits + 1) =
+      ap (λ n. word % 2 ^ n) let e : suc bits ≡ bits + 1 = omega in e in
+    let fewer = λ (e : word % 2 ^ (bits + 1) ≡ 0).
+      all_clear word bits λ i low. clear_below word (bits + 1) i e (omega only low) in
+    let more = λ (e : word % 2 ^ bits ≡ 0) (clear : test_bit word bits ≡ false).
+      all_clear word (bits + 1) λ i low. grind only (clear_below word bits i e, clear, low) in
+    (λ e. grind only (e, next, fewer, before.0),
+      λ any. grind only (any, next, more, before.0, before.1))
+
+clear_so_far : (word bits i : ℕ) → i < low_zeros word bits → test_bit word i ≡ false
+clear_so_far _ zero _ low = absurd (omega only low)
+clear_so_far word (suc bits) i low =
+    grind only
+      (low, clear_so_far word bits i, clear_below word (bits + 1) i, count_so_far word bits)
+
+-- Subtracting one borrows from the lowest bit that is set, and from no other.
+borrows : (word first i : ℕ)
+    → test_bit word first ≡ true
+    → ((k : ℕ) → k < first → test_bit word k ≡ false)
+    → (test_bit word i && test_bit (word - 1) i) ≡ cond (eqb i first) false (test_bit word i)
+borrows word zero zero is_set _ = grind only (is_set, test_bit-zero word, test_bit-zero (word - 1))
+borrows word zero (suc i) is_set _ =
+    let same : (word - 1) / 2 ≡ word / 2 = grind only (is_set, test_bit-zero word) in
+    grind only (same, test_bit-suc word i, test_bit-suc (word - 1) i)
+borrows _ (suc _) zero _ before = grind only (before 0 omega)
+borrows word (suc first) (suc i) is_set before =
+    let less : (word - 1) / 2 ≡ word / 2 - 1 = grind only (before 0 omega, test_bit-zero word) in
+    let rest =
+      borrows (word / 2) first i (sym (test_bit-suc word first) ∙ is_set)
+        λ k low. sym (test_bit-suc word k) ∙ before (suc k) (omega only low) in
+    grind only (less, rest, test_bit-suc word i, test_bit-suc (word - 1) i)
+
+pub is_first : (lanes : ℕ) → 0 < lanes → lanes < 2 ^ 64 → IsFirst lanes (low_zeros lanes 64)
+unfolding has_lane
+is_first lanes any fits = record {
+  has = ((count_so_far lanes 64).1 (omega only (any, fits))).1;
+  least = λ lane has. no_later (low_zeros lanes 64) lane has (clear_so_far lanes 64 lane);
+}
+  where
+    no_later : (first lane : ℕ)
+        → test_bit lanes lane ≡ true
+        → (lane < first → test_bit lanes lane ≡ false)
+        → first ≤ lane
+    no_later _ _ has before = grind only (has, before)
+
+pub is_rest : (lanes : ℕ) → IsRest lanes (bit_and lanes (lanes - 1))
+unfolding has_lane
+is_rest lanes first it lane =
+    test_bit-bit_and lanes (lanes - 1) lane
+    ∙ borrows lanes first lane it.has λ k low. grind only (low, it.least k)

@@ -1,0 +1,114 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the linker made, as far as tables go.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Denotation use with_terms
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap
+from RattleLanguage.Options use bind, only_if, ◌>>=◌
+from RattleLanguage.Syntax use FunctionId, StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use Callee
+from RattleTables.Format use first_address
+from RattleTables.Requests use Needs
+from RattleTables.Table use Item, Table, descriptor, function_item, globals, scope_item, scope_table
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use false, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Executable : Type 0 where
+  pub program : Program
+  pub needs : Item → Option Needs
+  pub recipe_address : Item → Option ℕ
+  pub globals_address : Item → Option ℕ
+  pub code_address : FunctionId → Option ℕ  -- where a call through a descriptor enters it
+  pub descriptor_address : FunctionId → Option ℕ  -- a plain function's, just after its code word
+  -- The tables that aren't in the cache.
+  pub constant_at : (address : ℕ) → Option Table
+  pub static_address : StaticId → Option ℕ
+  pub overflow_address : ℕ
+  pub built_in_address : ℕ
+  -- The functions that a call of this instance may run in its place.
+  pub copies : Callee → List FunctionId
+  pub cache : Range
+  pub shortcut_words : Range  -- where the globals are
+  pub byte : (address : ℕ) → Option ℕ  -- its constants
+
+mod _ (executable : Executable) where
+  abbrev pub number_at : (size address : ℕ) → Option ℕ
+  number_at zero _ = some 0
+  number_at (suc size) address =
+      bind (executable.byte address)
+        λ low. bind (number_at size (address + 1)) λ high. some (low + 256 * high)
+
+  abbrev pub item_of : Table → Option Item
+  item_of (descriptor callee) =
+      only_if (ltb 0 (length callee.generic_args)) (function_item callee.id)
+  item_of (globals item) = some item
+  item_of (scope_table id _ _) = some (scope_item id)
+  item_of _ = none
+
+  abbrev pub needs_of : Table → Option Needs
+  needs_of table = bind (item_of table) executable.needs
+
+  -- A scope is in the item that its code is in.
+  abbrev pub IsNested : Table → Type 0
+  IsNested (scope_table id _ enclosing) =
+      (bind (executable.needs (scope_item id)) (λ it. it.within) ≡ item_of enclosing)
+      × IsNested enclosing
+  IsNested (globals (scope_item _)) = ⊥
+  IsNested _ = Unit
+
+  -- The generic arguments and terms of the code that runs with this table.
+  abbrev pub environment_of : Table → Option Environment
+  environment_of (descriptor callee) =
+      bind (needs_of (descriptor callee))
+        λ it. instantiate executable.program.declarations it.generics callee.generic_args
+  environment_of (globals item) =
+      bind (executable.needs item) λ it. instantiate executable.program.declarations it.generics []
+  environment_of (scope_table id witness enclosing) = do
+    it ← executable.needs (scope_item id)
+    outer ← environment_of enclosing
+    some
+        (with_terms (record { declarations = executable.program.declarations; environment = outer })
+          witness it.generics.terms).environment
+  environment_of _ = none
+
+  abbrev pub code_for : Callee → (choice : ℕ) → Option FunctionId
+  code_for callee choice = get_elem? (callee.id ∷ executable.copies callee) choice
+
+  pub record IsCodeFor (callee : Callee) (code : ℕ) : Type 0 where
+    pub choice : ℕ
+    pub id : FunctionId
+    pub is_chosen : code_for callee choice ≡ some id
+    pub is_at : executable.code_address id ≡ some code
+
+  -- A word that other threads may be filling. It is zero until it is filled. The cache's first word
+  -- counts the bytes that are used, so it isn't one.
+  abbrev pub IsSharedWord : (address : ℕ) → Type 0
+  IsSharedWord address =
+      (address % 8 ≡ 0)
+      × ((executable.cache.start < address × address + 8 ≤ end_of executable.cache)
+          ⊎ (executable.shortcut_words.start ≤ address
+              × address + 8 ≤ end_of executable.shortcut_words))
+
+  pub record IsPlaced : Type 0 where
+    pub is_x86_64 : executable.program.declarations.target ≡ x86_64
+    pub cache_fits : first_address ≤ executable.cache.start × end_of executable.cache < 2 ^ 47
+    pub words_fit :
+        first_address ≤ executable.shortcut_words.start × end_of executable.shortcut_words < 2 ^ 47
+    pub bytes_fit : (address n : ℕ)
+        → executable.byte address ≡ some n
+        → first_address ≤ address
+          × address < 2 ^ 47
+          × n < 256
+          × (in_range executable.cache address || in_range executable.shortcut_words address
+              ≡ false)
+    pub are_apart : overlap executable.cache executable.shortcut_words ≡ false

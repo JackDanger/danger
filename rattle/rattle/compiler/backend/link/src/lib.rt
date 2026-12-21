@@ -1,0 +1,116 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The linker. It joins objects into a static, position-independent ELF executable.
+//!
+//! Only adding up the items' sizes is serial. An executable of 2 GiB or more is laid out a second
+//! time, with stubs for the references that may not reach.
+//!
+//! After an edit, a [`Relinker`] can patch the executable instead. It is only tested.
+
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+ghost { from Rattle.link.specs.Internal.Layout use IsLayoutOf };
+ghost { from Rattle.link.specs.Link use CanLink, definitions_of, image_size };
+ghost { from Rattle.link.specs.Loading use FitsIn, IsStaticPie, WhenLoaded };
+ghost { from Rattle.link.specs.Memory use HasProgram };
+ghost { from Rattle.link.specs.Stubs use as_linked };
+ghost { from RattleLemmas.Results use IfOk, IsOk };
+
+mod align;
+mod contents;
+mod elf;
+mod layout;
+mod locals;
+mod parts;
+mod reach;
+mod recent;
+mod references;
+mod relink;
+mod section;
+mod stubs;
+
+use base::Name;
+use layout::Layout;
+pub use locals::thread_locals;
+pub use object::Rope;
+use object::{Object, Runtime, Symbol};
+use parts::Parts;
+use pool::Pool;
+pub use relink::{Patch, Relinker, Update, share, unshare};
+
+#[derive(Debug, Drop)]
+pub enum Error {
+    /// This item is defined twice.
+    Duplicate(Name),
+    /// These two items have the same symbol.
+    Collision(Name, Name),
+    /// No object defines this import.
+    Undefined(Name),
+    /// This import is defined with another interface.
+    Stale(Name),
+    /// This item refers to a symbol that its object doesn't declare, or that the runtime lacks.
+    UnknownTarget(Name, Symbol),
+    /// This item's alignment isn't a power of two.
+    BadAlignment(Name),
+    /// This item's contents don't suit its symbol, or one of its pointers is out of range.
+    Malformed(Name),
+    /// No object defines `Runtime::Start`.
+    NoStart,
+    /// The executable might take more than `MAX_IMAGE_BYTES` of memory, counting the room to align it.
+    TooLarge,
+    /// The executable might take more than `MAX_OFFSET` bytes, and this code can't have stubs.
+    TooFar(Name),
+    /// The items' names take `MAX_NAME_BYTES` bytes or more in the symbol table.
+    NamesTooLong,
+}
+
+/// Makes an executable that starts at `Runtime::Start`.
+#[partial]
+pub fn link(objects: &[Object], pool: &Pool) -> Result<Rope, Error>
+    ensures succeeds { IsOk result ↔ CanLink (as_linked objects.now) }
+    ensures format { IfOk result IsStaticPie }
+    ensures size { IfOk result (FitsIn (image_size (as_linked objects.now))) }
+    ensures loads { IfOk result (λ file. WhenLoaded file (HasProgram (as_linked objects.now))) }
+{
+    let layout = Layout::new_in(objects, pool)?;
+    if reach::is_small(&layout) {
+        return write(objects, &layout, pool);
+    }
+
+    let larger = stubs::added(objects, pool);
+    write(&larger, &Layout::new_in(&larger, pool)?, pool)
+}
+
+#[partial]
+fn write(objects: &[Object], layout: &Layout<'_>, pool: &Pool) -> Result<Rope, Error>
+    requires { IsLayoutOf layout.now (definitions_of objects.now) }
+    ensures succeeds { IsOk result ↔ CanLink objects.now }
+    ensures format { IfOk result IsStaticPie }
+    ensures size { IfOk result (FitsIn (image_size objects.now)) }
+    ensures loads { IfOk result (λ file. WhenLoaded file (HasProgram objects.now)) }
+{
+    if !layout.defines(Symbol::Runtime(Runtime::Start)) {
+        return Err(Error::NoStart);
+    }
+    let Parts {
+        pointers,
+        rodata,
+        text,
+        variables,
+    } = Parts::new(objects, layout, pool)?;
+    reach::check(objects, layout)?;
+
+    let body = elf::join_sections(
+        layout.sizes(),
+        contents::joined(pointers),
+        contents::joined(rodata),
+        contents::joined(text),
+        contents::joined(variables),
+    );
+    let symbols = elf::SymbolTable::new(layout, pool)?;
+    let entry = layout.address(Symbol::Runtime(Runtime::Start));
+    Ok(elf::write(layout.sizes(), entry, body, symbols, pool))
+}

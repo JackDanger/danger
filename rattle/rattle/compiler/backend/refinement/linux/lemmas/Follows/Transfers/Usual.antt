@@ -1,0 +1,281 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The requests that the model's kernel makes as it passes a call to the world.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.linux.specs.Lemmas.Follows.Scene use Setup
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Ask use sent_args
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Unseen use IsSturdy
+from RattleX86Words.Proofs.Words use word_arithmetic as words
+from X86.Base.Bits use Byte
+from X86.Base.Prelude use compareNat
+from X86.Init use eqNat, if◌then◌else◌
+from X86.Proofs.Basics use and_left, by_cases, by_option
+use X86.Std.Option
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Choose use choose
+from X86User.Linux.Descriptors use atRequest, onReply, orRefusal
+from X86User.Linux.External.Marshal use
+    Locking-drains, Marshalled, Signature-ask, askInterrupted, askOr, askUninterruptibly,
+    drainFirst, drainThenSend, lastReply, replyWhenKilled, scatter, sendAndReceive, unmarshal,
+    wellFormedReply
+from X86User.Linux.External.Signature use Signature
+from X86User.Linux.Interface use
+    Chance, KernelChoice, Notice, Request, Request-Reply, SyscallReply, interface
+from X86User.Linux.Monad use
+    M, anyBits, askEvenIfDying, askWorld, awaitReply, chance, drain, forM, havoc, modifyState,
+    notify, storeEach, void, when
+from X86User.Linux.State use State, eqFdState
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use admitIf, get, getModifyState, request, store
+use X86User.Machine.KernelProg
+from X86User.Machine.KernelProg use KernelReq, KernelReq-Ans, ask, ret
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub own_request : Sysno → List Marshalled → (is_cut : Bool) → Request
+own_request call args = Request.syscall call (sent_args args)
+
+pub data IsSilent : KernelReq interface State → Type 0 where
+  chooses : {choice : KernelChoice} → IsSilent (KernelReq.choose choice)
+  modifies : {f : State → State} → IsSilent (KernelReq.getModify f)
+  stores : {start : U64} {bytes : List Byte} → IsSilent (KernelReq.store start bytes)
+  drains : IsSilent KernelReq.drain
+  notifies : IsSilent (KernelReq.notify (Notice.ending none))
+  is_abandoned :
+      {admit : Request-Reply Request.abandon → State → Option State} {is_over : State → Bool}
+      → IsSilent (KernelReq.receive Request.abandon admit is_over)
+
+pub passes_silent : (f : State → State) {it : KernelReq interface State}
+    → IsSilent it
+    → (next : KernelReq-Ans it → M SyscallReply)
+    → ask it (λ answer. atRequest f (next answer)) ≡ atRequest f (ask it next)
+unfolding atRequest
+passes_silent _ chooses _ = refl
+passes_silent _ _ _ = refl
+
+pub serves_silent : (f : SyscallReply → State → Option State) {it : KernelReq interface State}
+    → IsSilent it
+    → (next : KernelReq-Ans it → M SyscallReply)
+    → ask it (λ answer. KernelProg.interpret (onReply f) (next answer))
+      ≡ KernelProg.interpret (onReply f) (ask it next)
+unfolding KernelProg.interpret onReply request KernelProg.bind
+serves_silent _ chooses _ = refl
+serves_silent _ _ _ = refl
+
+pub sends_as_is : (program : M SyscallReply) → atRequest (λ kernel. kernel) program ≡ program
+unfolding atRequest
+sends_as_is (ask (KernelReq.send _ _) _) = refl
+sends_as_is (ask it next) = λ i. ask it λ answer. sends_as_is (next answer) i
+sends_as_is _ = refl
+
+-- The first request to the world is the call. A later one only cuts it short, or abandons it.
+pub data Turn : Type 0 where
+  mute : Turn
+  unsent : Turn
+  resending : Turn
+
+mod _ (call : Sysno) (allowed : U64 → Bool) (args : List Marshalled) where
+  abbrev pub AdmitsWellFormed : (SyscallReply → State → Option State) → Type 0
+  AdmitsWellFormed admit =
+      (reply : SyscallReply) (old new : State)
+      → admit reply old ≡ some new
+      → wellFormedReply allowed args reply ≡ true
+
+  did_fit : (fits : SyscallReply → Bool) (reply : SyscallReply) (old new : State)
+      → admitIf fits reply old ≡ some new
+      → fits reply ≡ true
+  unfolding admitIf
+  did_fit fits reply _ new same =
+      by_cases (fits reply) (λ it. it) λ never. absurd (none-ne-some new (rw never at same))
+
+  abbrev pub MaySend : Turn → Request → Type 0
+  MaySend mute _ = ⊥
+  MaySend unsent it = (is_cut : Bool) × (own_request call args is_cut ≡ it)
+  MaySend resending it = (own_request call args true ≡ it) ⊎ (Request.abandon ≡ it)
+
+  pub data IsUsual {A : Type 0} : (turn : Turn) → M A → Type 0 where
+    returns : {turn : Turn} {value : A} → IsUsual turn (ret value)
+    works : {turn : Turn} {it : KernelReq interface State} {next : KernelReq-Ans it → M A}
+        → IsSilent it
+        → ((answer : KernelReq-Ans it) → IsUsual turn (next answer))
+        → IsUsual turn (ask it next)
+    hears :
+        {turn : Turn} {is_cut : Bool} {admit : SyscallReply → State → Option State}
+        {is_over : State → Bool} {next : Option SyscallReply → M A}
+        → AdmitsWellFormed admit
+        → ((found : Option SyscallReply) → IsUsual turn (next found))
+        → IsUsual turn (ask (KernelReq.receive (own_request call args is_cut) admit is_over) next)
+    sends : {turn : Turn} {it : Request} {next : Unit {0} → M A}
+        → MaySend turn it
+        → IsUsual resending (next tt)
+        → IsUsual turn (ask (KernelReq.send it λ kernel. kernel) next)
+
+  pub hears_as_is : {turn : Turn} {program : M SyscallReply}
+      → IsUsual turn program
+      → KernelProg.interpret (onReply λ _ kernel. some kernel) program ≡ program
+  unfolding KernelProg.interpret onReply orRefusal request KernelProg.bind
+  hears_as_is returns = refl
+  hears_as_is (works {it} {next} is_silent rest) =
+      sym (serves_silent (λ _ kernel. some kernel) is_silent next) ∙ λ i.
+      ask it λ answer. hears_as_is (rest answer) i
+  hears_as_is (hears {is_cut} {admit} {is_over} _ rest) =
+      let as_is : (found : Option State) → Option.bind found (λ kernel. some kernel) ≡ found =
+        elim [ none ↦ refl | some _ ↦ refl ] in
+      λ i.
+        ask
+          (KernelReq.receive (own_request call args is_cut)
+            (λ reply kernel. as_is (admit reply kernel) i) is_over)
+          λ found. hears_as_is (rest found) i
+  hears_as_is (sends {it} _ rest) =
+      λ i. ask (KernelReq.send it λ kernel. kernel) λ _. hears_as_is rest i
+
+  still_usual : (f : SyscallReply → State → Option State) {turn : Turn} {program : M SyscallReply}
+      → IsUsual turn program
+      → IsUsual turn (KernelProg.interpret (onReply f) program)
+  unfolding KernelProg.interpret onReply request KernelProg.bind
+  still_usual _ returns = returns
+  still_usual f (works {next} is_silent rest) =
+      subst (IsUsual _) (serves_silent f is_silent next)
+        (works is_silent λ answer. still_usual f (rest answer))
+  still_usual f (hears {admit} admits rest) =
+      hears
+        (λ reply old new same.
+          by_option (admit reply old) (λ barred. absurd (none-ne-some new (rw barred at same)))
+            (admits reply old))
+        λ found. still_usual f (rest found)
+  still_usual f (sends it rest) = sends it (still_usual f rest)
+
+  pub usual_is_sturdy : (setup : Setup) (slot : ℕ) → IsSturdy setup slot (IsUsual unsent)
+  usual_is_sturdy _ _ = record { at_reply = λ f _ _. still_usual f }
+
+  in_turn : {A B : Type 0} {turn : Turn} {first : M A} {rest : A → M B}
+      → IsUsual mute first
+      → ((it : A) → IsUsual turn (rest it))
+      → IsUsual turn (KernelProg.bind first rest)
+  unfolding KernelProg.bind
+  in_turn returns each = each _
+  in_turn (works it next) each = works it λ answer. in_turn (next answer) each
+  in_turn (hears it next) each = hears it λ found. in_turn (next found) each
+  in_turn (sends never _) _ = absurd never
+
+  once_sent : {A B : Type 0} {first : M A} {rest : A → M B}
+      → IsUsual resending first
+      → ((it : A) → IsUsual resending (rest it))
+      → IsUsual resending (KernelProg.bind first rest)
+  unfolding KernelProg.bind
+  once_sent returns each = each _
+  once_sent (works it next) each = works it λ answer. once_sent (next answer) each
+  once_sent (hears it next) each = hears it λ found. once_sent (next found) each
+  once_sent (sends it next) each = sends it (once_sent next each)
+
+  for_each : {A : Type 0} (f : A → M (Unit {0}))
+      → ((it : A) → IsUsual mute (f it))
+      → (items : List A) → IsUsual mute (forM f items)
+  unfolding forM
+  for_each _ _ [] = returns
+  for_each f each (first ∷ rest) = in_turn (each first) λ _. for_each f each rest
+
+  mod _ {turn : Turn} where
+    either : {A : Type 0} (test : Bool) {yes no : M A}
+        → IsUsual turn yes
+        → IsUsual turn no
+        → IsUsual turn (if test then yes else no)
+    either true it _ = it
+    either false _ it = it
+
+    perhaps :
+        (test : Bool) {body : M (Unit {0})} → IsUsual turn body → IsUsual turn (when test body)
+    unfolding when
+    perhaps test it = either test it returns
+
+    mod _ where
+      unfolding request get getModifyState modifyState store choose chance anyBits notify drain
+          admitIf scatter havoc storeEach KernelProg.bind
+
+      looks : IsUsual turn get × ((f : State → State) → IsUsual turn (getModifyState f))
+      looks = (works modifies λ _. returns, λ _. works modifies λ _. returns)
+
+      changes : (f : State → State) → IsUsual turn (modifyState f)
+      changes _ = works modifies λ _. returns
+
+      picks : (what : Chance) → IsUsual turn (chance what)
+      picks _ = works chooses λ _. returns
+
+      tells : IsUsual turn (notify (Notice.ending none))
+      tells = works notifies λ _. returns
+
+      waits : IsUsual turn drain
+      waits = works drains λ _. returns
+
+      scatters : (buffers : List Buffer) (bytes : List Byte) → IsUsual turn (scatter bytes buffers)
+      scatters [] _ = returns
+      scatters (_ ∷ rest) _ = works stores λ _. scatters rest _
+
+      havocs : (size : ℕ) (start : U64) → IsUsual turn (havoc start size)
+      havocs zero _ = returns
+      havocs (suc size) start = works chooses λ _. works stores λ _. havocs size start
+
+      may_hear : (is_cut : Bool) (fits : SyscallReply → Bool)
+          → ((reply : SyscallReply) → fits reply ≡ true → wellFormedReply allowed args reply ≡ true)
+          → IsUsual turn (awaitReply (own_request call args is_cut) fits λ _. true)
+      may_hear _ fits each =
+          hears (λ reply old new same. each reply (did_fit fits reply old new same)) λ _. returns
+
+  copies : {turn : Turn} (otherwise : M SyscallReply)
+      → IsUsual turn otherwise
+      → (found : Option SyscallReply) → IsUsual turn (unmarshal args otherwise found)
+  unfolding unmarshal
+  copies _ it none = it
+  copies _ _ (some _) = in_turn (for_each _ (λ _. scatters _ _) _) λ _. returns
+
+  asks_or : {turn : Turn} (is_cut : Bool) (is_over : State → Bool) (otherwise : M SyscallReply)
+      → MaySend turn (own_request call args is_cut)
+      → IsUsual resending otherwise
+      → IsUsual turn (askOr call allowed args is_cut is_over otherwise)
+  unfolding request askWorld admitIf KernelProg.bind
+  asks_or _ _ otherwise may it =
+      sends may (hears (did_fit (wellFormedReply allowed args)) (copies otherwise it))
+
+  gives_up : IsUsual resending (askEvenIfDying Request.abandon)
+  unfolding request void askWorld KernelProg.bind
+  gives_up = sends (inr refl) (works is_abandoned λ _. returns)
+
+  killed : IsUsual resending (replyWhenKilled args)
+  unfolding replyWhenKilled
+  killed = in_turn looks.0 λ _.
+      once_sent (perhaps _ gives_up) λ _.
+        in_turn (picks _) λ _. in_turn (perhaps _ (for_each _ (λ _. havocs _ _) _)) λ _. returns
+
+  interrupted : {turn : Turn} (slot : ℕ)
+      → MaySend turn (own_request call args true)
+      → IsUsual turn (askInterrupted slot call allowed args)
+  unfolding askInterrupted lastReply
+  interrupted _ may = in_turn (changes _) λ _. asks_or _ _ _ may (
+      in_turn tells λ _.
+        in_turn (may_hear _ _ λ _ it. it)
+          (copies _ (in_turn (picks _) λ _. in_turn (perhaps _ (changes _)) λ _. killed)))
+
+  mod _ (slot : ℕ) (row : Signature) where
+    exchanges : IsUsual unsent (sendAndReceive slot (record row { call = call }) allowed args)
+    unfolding sendAndReceive askUninterruptibly
+    exchanges = either _ (asks_or _ _ _ (_, refl) killed) (
+        in_turn (looks.1 _) λ _.
+          either _ (interrupted slot (true, refl))
+            (asks_or _ _ _ (_, refl) (interrupted slot (inl refl))))
+
+    pub asking_is_usual : (words : List U64)
+        → IsUsual unsent (Signature-ask (record row { call = call }) slot words allowed args)
+    unfolding Signature-ask drainThenSend drainFirst
+    asking_is_usual words =
+        by_cases (Locking-drains words row.locks)
+          (λ at_last. rw at_last (
+            in_turn looks.0 λ _. either _ exchanges (
+              in_turn (may_hear _ _ λ reply. and_left (wellFormedReply allowed args reply) _)
+                (copies _ (in_turn waits λ _. exchanges)))))
+          λ at_once. rw at_once exchanges

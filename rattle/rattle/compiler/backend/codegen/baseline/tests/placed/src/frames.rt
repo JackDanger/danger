@@ -1,0 +1,135 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use base::ItemId;
+use layout::{ItemMap, Layouts};
+use limits::CompilationConfig;
+use mir::{
+    BodyBuf, Entry, Function, FunctionRef, Generics, IntTy, Intrinsic, List, Local, Operand, Place,
+    Rvalue, Statement, Term, TermBuf, Ty,
+};
+use x64_backend::{Scratch, Signatures};
+
+const SIZE: u32 = 1 << 16;
+
+const ARRAY: Ty = Ty::Term(0);
+
+const POINTER: Local = 0;
+
+/// The prologue's third instruction ends with the frame's size, in one byte or in four.
+fn arrays_in_frame(code: &[u8]) -> Option<u32> {
+    let (&[mode, a, b, c, d], _) = code.get(12..)?.split_first_chunk::<5>()?;
+    if mode >> 6 == 1 {
+        return Some(0);
+    }
+    Some(i32::from_le_bytes([a, b, c, d]).unsigned_abs() / SIZE)
+}
+
+fn lay_out<'a>(generics: &Generics<'_>, mut items: &'a ItemMap) -> Option<Layouts<'a>> {
+    Layouts::new(generics, &mut items).ok()
+}
+
+fn arrays_with<'a>(
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+) -> Option<u32> {
+    let (id, mut scratch) = (ItemId::root("f"), Scratch::new());
+    match x64_backend::compile(id, function, layouts, signatures, true, &mut scratch) {
+        Ok(compiled) => arrays_in_frame(compiled.code.bytes()),
+        Err(_) => None,
+    }
+}
+
+fn arrays_in<'a>(
+    function: &'a Function<'a>,
+    items: &'a ItemMap,
+    signatures: &'a Signatures<'a>,
+) -> Option<u32> {
+    let layouts = lay_out(&function.generics, items)?;
+    arrays_with(function, &layouts, signatures)
+}
+
+/// For a function that takes a pointer, has three arrays as variables and returns another.
+fn arrays_for(body: &BodyBuf, signatures: &Signatures<'_>) -> Option<u32> {
+    let mut terms = TermBuf::new();
+    terms.push(&Term::FixedArray(Ty::Int(IntTy::U8), SIZE as u64));
+    let function = Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: terms.as_list(),
+        },
+        parameters: List::new(&[Ty::RawPointer]),
+        result: ARRAY,
+        variables: List::new(&[ARRAY, ARRAY, ARRAY]),
+        entry: Entry::Start,
+        body: body.as_body(),
+    };
+    let items = ItemMap::new(CompilationConfig::default());
+    arrays_in(&function, &items, signatures)
+}
+
+fn fill(body: &mut BodyBuf, local: Local) {
+    let operands = [Operand::Constant(Ty::Int(IntTy::U8), 7)];
+    let rvalue = Rvalue::Intrinsic(Intrinsic::Repeat(ARRAY), List::new(&operands));
+    body.push(&Statement::Assign(local, rvalue));
+}
+
+fn call(body: &mut BodyBuf, local: Local) {
+    let callee = FunctionRef::Function(ItemId::root("g"), List::empty());
+    body.push(&Statement::Call(local, callee, List::empty()));
+}
+
+fn store(body: &mut BodyBuf, local: Local) {
+    let place = Place {
+        pointer: Operand::Copy(POINTER),
+        ty: ARRAY,
+        projections: List::empty(),
+    };
+    body.push(&Statement::Store(place, Operand::Copy(local)));
+}
+
+fn give(body: &mut BodyBuf, local: Local) {
+    body.push(&Statement::Return(Operand::Copy(local)));
+}
+
+#[test]
+fn a_value_is_built_where_it_is_stored() {
+    let mut body = BodyBuf::new();
+    fill(&mut body, 2);
+    store(&mut body, 2);
+    fill(&mut body, 3);
+    give(&mut body, 3);
+    assert!(arrays_for(&body, &Signatures::new()) == Some(0));
+}
+
+#[test]
+fn the_first_variable_stays_with_the_caller() {
+    let mut body = BodyBuf::new();
+    call(&mut body, 1);
+    fill(&mut body, 2);
+    store(&mut body, 2);
+    give(&mut body, 1);
+    assert!(arrays_for(&body, &Signatures::new()) == Some(0));
+}
+
+#[test]
+fn calls_share_a_temporary() {
+    let mut body = BodyBuf::new();
+    call(&mut body, 2);
+    store(&mut body, 2);
+    call(&mut body, 3);
+    store(&mut body, 3);
+    call(&mut body, 1);
+    give(&mut body, 1);
+    assert!(arrays_for(&body, &Signatures::new()) == Some(1));
+}
+
+#[test]
+fn a_value_with_two_uses_has_a_home() {
+    let mut body = BodyBuf::new();
+    fill(&mut body, 2);
+    store(&mut body, 2);
+    give(&mut body, 2);
+    assert!(arrays_for(&body, &Signatures::new()) == Some(1));
+}

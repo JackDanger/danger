@@ -1,0 +1,774 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The long division in `float_remainder` computes a float's remainder.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Label, Placement, RefersToLabel, label_address
+from Rattle.assembler.specs.Follows use AllPass, Allows
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, Runner, World, assume_words, forget_instruction, label_is_low, may_read, rights_of,
+    run, run_any, run_branch, run_jump, same_address
+from Rattle.assembler.specs.Machine use
+    Core, HasFloat, bit, compared, float_in, float_operation, float_part, format_of, is_known, load,
+    set_flags, set_register, set_xmm, source_access, source_word, test
+from Rattle.x64_refinement.specs.Instructions use
+    Above, AboveOrEqual, Below, BelowOrEqual, Condition, Equal, FloatOp, Jump, R8, Rax, Rcx, Rdi,
+    Rdx, Reg, Register, Ret, Rsi, Rsp, Source, Xmm, Xmm0, Xmm1
+from Rattle.x64_refinement.specs.Internal.Codegen use JumpWhen, small
+from Rattle.x64_refinement.specs.Internal.Number.Float use
+    ApplyFloat, Doubling, FloatRemainder, Halving, LongDivision, UnlessInvalid, half_pattern,
+    infinity_pattern, nan_pattern, precision_of, sign_pattern
+from Rattle.x64_refinement.specs.Lemmas.Activation use Activation, Aim, At, Heap
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Kept, kept
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use joined_sign, only_sign, without_sign
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatGrid use by_order
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatRoundTrip use twice
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatTheory use
+    FitsFormat, IsPattern, down_is_positive, of_bits-signed_pattern, operation_fits, round_fits,
+    signed_pattern, to_bits-of_bits, with_sign-round
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatUnits use
+    HasUnits, Measures, doubles_if_finite, doubles_in_range, halves_exactly, infinity,
+    is_below_overflow, is_remainder, limits, measures_same, pattern_measures, rounds_to_pattern,
+    scaled_remainder, shifted_is_short, special_pattern, subtracts, units_are_short, units_grow,
+    units_keep_order, units_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use
+    IsResult, by_seen, float_in-pattern, format_of-precision_of, result_in_xmm, seen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Results use WithWord
+from Rattle.x64_refinement.specs.Lemmas.Thunks.Launching use has_left
+from RattleFloats.Support.Scale use round_same
+from RattleFunction.Proofs.Blocks use by_test
+use RattleIeee.Arithmetic
+from RattleIeee.Bits use hid, of_bits, to_bits
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, canonical_nan, canonicalize, down, fin, inf, is_nan,
+    low as X-low, nan, up, with_sign
+from RattleIeee.Round use round
+from RattleMachine.Thread use Computation
+from native.Bits use bit_or_comm, two-pow-pos
+from native.Bool use eqb, leb
+from native.Nat use mod-eq_of_lt, mul-pos
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The result
+
+-- For patterns without signs. The result takes the sign of the left operand.
+record IsRemainder (format : Format) (a b word : ℕ) : Type 0 where
+  is_unsigned : word < sign_pattern format
+  is : (s t : Bool)
+      → canonicalize (with_sign s (of_bits format word))
+        ≡ canonicalize (
+            Arithmetic.rem format (with_sign s (of_bits format a)) (with_sign t (of_bits format b)))
+  is_quiet : is_nan (of_bits format word) ≡ true → word ≡ nan_pattern format
+
+is_invalid : (format : Format) (a b : ℕ)
+    → ((s t : Bool)
+        → Arithmetic.rem format (with_sign s (of_bits format a)) (with_sign t (of_bits format b))
+          ≡ canonical_nan)
+    → IsRemainder format a b (nan_pattern format)
+is_invalid binary32 _ _ gives_nan = record {
+  is_unsigned = omega only;
+  is = λ s t. ap canonicalize (sym (gives_nan s t));
+  is_quiet = λ _. refl;
+}
+is_invalid binary64 _ _ gives_nan = record {
+  is_unsigned = omega only;
+  is = λ s t. ap canonicalize (sym (gives_nan s t));
+  is_quiet = λ _. refl;
+}
+
+mod _ (format : Format) (s t : Bool) where
+  of_special : (b sign is_quiet : Bool) (payload : ℕ) (y : Float)
+      → Arithmetic.rem format (with_sign s (cond b (inf sign) (nan sign is_quiet payload))) y
+        ≡ canonical_nan
+  of_special true _ _ _ _ = refl
+  of_special false _ _ _ _ = refl
+
+  by_nan : (x : Float) (b sign is_quiet : Bool) (payload : ℕ)
+      → b ≡ false
+      → Arithmetic.rem format x (with_sign t (cond b (inf sign) (nan sign is_quiet payload)))
+        ≡ canonical_nan
+  by_nan (inf _) _ _ _ _ _ = refl
+  by_nan _ true _ _ _ is_false = absurd (cc only is_false)
+  by_nan _ false _ _ _ _ = refl
+
+by_zero : (format : Format) (x : Float) (t : Bool)
+    → Arithmetic.rem format x (with_sign t (of_bits format 0)) ≡ canonical_nan
+by_zero binary32 (inf _) _ = refl
+by_zero binary64 (inf _) _ = refl
+by_zero _ _ _ = refl
+
+has_payload : (f : Format) (word : ℕ)
+    → (infinity f < word) × (word < sign_pattern f)
+    → eqb (word % hid f) 0 ≡ false
+has_payload binary32 _ is_between = grind_qf only is_between
+has_payload binary64 _ is_between = grind_qf only is_between
+
+is_infinity : (format : Format) → of_bits format (infinity_pattern format) ≡ inf false
+is_infinity binary32 = refl
+is_infinity binary64 = refl
+
+by_infinity : (format : Format) (c n : ℕ) (s t : Bool) (x : Float)
+    → Measures c x n
+    → with_sign s x ≡ Arithmetic.rem format (with_sign s x) (inf t)
+by_infinity _ _ _ _ _ (fin _ _ _) _ = refl
+by_infinity _ _ _ _ _ _ never = absurd never
+
+is_measured : (c n : ℕ) (x : Float) → Measures c x n → ¬ (is_nan x ≡ true)
+is_measured _ _ (fin _ _ _) _ never = cc only never
+is_measured _ _ _ never _ = never
+
+has_digits : (n k product : ℕ) → n * k ≡ product → 0 < product → (eqb n 0 ≡ false) × (0 < n)
+has_digits zero _ _ same is_positive = absurd (omega only (same, is_positive))
+has_digits (suc _) _ _ _ _ = grind_qf
+
+exact_remainder : (f : Format) (c a b : ℕ) (s t : Bool) (x y : Float)
+    → 0 < c
+    → 0 < b
+    → Measures c x a
+    → Measures c y b
+    → Arithmetic.rem f (with_sign s x) (with_sign t y) ≡ round f s (a % b) c
+exact_remainder f c a b s _ (fin _ m e) (fin _ n d) has_c has_b (_, is_a) (_, is_b) =
+    let left = m * up e * down d in
+    let right = n * up d * down e in
+    let common = down e * down d in
+    let has_common : 0 < common = mul-pos (down_is_positive e) (down_is_positive d) in
+    let is_left : left * c ≡ a * common = omega only (ap (λ k. k * down d) is_a) in
+    let is_right : right * c ≡ b * common = omega only (ap (λ k. k * down e) is_b) in
+    let is_nonzero =
+      (has_digits n (up d * c) (b * down d) (omega only is_b)
+        (mul-pos has_b (down_is_positive d))).0 in
+    let scales : left * c % (right * c) ≡ a * common % (b * common) = λ i. is_left i % is_right i in
+    ap (λ is_zero. cond is_zero canonical_nan (round f s (left % right) common)) is_nonzero
+    ∙ (round_same f s (left % right) common (a % b) c has_common has_c (
+        sym (
+          scaled_remainder left right c
+            (has_digits right c (b * common) is_right (mul-pos has_b has_common)).1 has_c)
+        ∙ scales
+        ∙ scaled_remainder a b common has_b has_common))
+exact_remainder _ _ _ _ _ _ (fin _ _ _) _ _ _ _ never = absurd never
+exact_remainder _ _ _ _ _ _ _ _ _ _ never _ = absurd never
+
+mod _ (f : Format) (a b : ℕ) (is_finite : a < infinity f) where
+  is_own_remainder : b ≡ infinity f → IsRemainder f a b a
+  is_own_remainder is_infinite =
+      let format = f in
+      record {
+        is_unsigned = omega only (is_finite, (limits f).is_unsigned);
+        is = λ s t. ap canonicalize (
+            by_infinity format (2 ^ X-low f) (units_of f a) s t (of_bits format a)
+              (pattern_measures f a is_finite)
+            ∙ ap (λ y. Arithmetic.rem format (with_sign s (of_bits format a)) (with_sign t y))
+                (sym (ap (of_bits format) is_infinite ∙ is_infinity format)));
+        is_quiet = λ never. absurd (is_measured _ _ _ (pattern_measures f a is_finite) never);
+      }
+
+  is_exact_remainder : (word : ℕ)
+      → b < infinity f
+      → 0 < units_of f b
+      → HasUnits f word (units_of f a % units_of f b)
+      → IsRemainder f a b word
+  is_exact_remainder word has_b is_positive has =
+      let format = f in
+      let c = 2 ^ X-low f in
+      record {
+        is_unsigned = omega only (has.is_finite, (limits f).is_unsigned);
+        is = λ s t. ap canonicalize (
+            ap (with_sign s) (sym (rounds_to_pattern f word has.is_finite))
+            ∙ with_sign-round (units_of f word) c format false s
+            ∙ ap (λ n. round format s n c) has.is
+            ∙ sym (
+                exact_remainder f c (units_of f a) (units_of f b) s t (of_bits format a)
+                  (of_bits format b) (two-pow-pos (X-low f)) is_positive
+                  (pattern_measures f a is_finite) (pattern_measures f b has_b)));
+        is_quiet =
+            λ never. absurd (is_measured _ _ _ (pattern_measures f word has.is_finite) never);
+      }
+
+-- ## The loops
+
+-- What the division leaves alone. `r8` is the sign, and `rcx` the divisor.
+abbrev untouched : Core → Kept × ℕ × ℕ
+untouched s = (kept s, s.register R8, s.register Rcx)
+
+has_divisor : (s t : Core) → untouched t ≡ untouched s → t.register Rcx ≡ s.register Rcx
+has_divisor _ _ = ap λ (it : Kept × ℕ × ℕ). it.2
+
+is_a_pattern : (f : Format) (word : ℕ) → word ≤ infinity f → IsPattern f word
+is_a_pattern f _ at_most = omega only (at_most, (limits f).is_unsigned)
+
+pattern_of : (f : Format) {word n : ℕ} → HasUnits f word n → IsPattern f word
+pattern_of f {word} has = is_a_pattern f word (omega only has.is_finite)
+
+same_units : (f : Format) (a b : ℕ) → units_of f a ≡ units_of f b → a ≡ b
+same_units f a b same =
+    by_order a b
+      (λ at_most.
+        by_order b a (λ at_least. omega only (at_most, at_least))
+          λ is_less. absurd (omega only (same, units_grow f a b is_less)))
+      λ is_more. absurd (omega only (same, units_grow f b a is_more))
+
+mod _ (at : Placement) {runner : Runner at.image} {goal : Goal runner} {w : World runner} {from : ℕ}
+    (to : ℕ) {s : Core} where
+  run_apply : (format : Format) (o : FloatOp) (left right : Register)
+      → ApplyFloat format o left right at from to
+      → IsPattern format (s.register left)
+      → IsPattern format (s.register right)
+      → ((word : ℕ) (xmm : Xmm → ℕ)
+          → IsResult format word (
+              float_operation o format
+                (of_bits format (s.register left))
+                (of_bits format (s.register right)))
+          → From goal w to (set_register left word (record s { xmm = xmm })))
+      → From goal w from s
+  run_apply format o left right code has_left has_right rest =
+      let p = precision_of format in
+      let x = of_bits format (s.register left) in
+      let y = of_bits format (s.register right) in
+      let same : float_operation o (format_of p) (float_in p (s.register left))
+            (float_in p (s.register right))
+          ≡ float_operation o format x y =
+        λ i.
+          float_operation o (format_of-precision_of format i)
+            (float_in-pattern format (s.register left) has_left i)
+            (float_in-pattern format (s.register right) has_right i) in
+      run code.first tt tt refl (
+        run code.rest.first tt tt refl (
+          run_any code.rest.rest.first tt tt λ result has. assume_words λ words.
+            run code.rest.rest.rest tt tt refl (
+              rest (float_part p result)
+                (set_xmm Xmm0 result
+                  (set_xmm Xmm1 (s.register right) (set_xmm Xmm0 (s.register left) s))).xmm
+                (result_in_xmm format result (float_operation o format x y) (words.xmm Xmm0)
+                  (operation_fits o format x y) (subst (HasFloat p result) same has)))))
+
+  run_to_label : (label : Label)
+      → RefersToLabel Jump label at from to
+      → From goal w (label_address at label) s
+      → From goal w from s
+  run_to_label label code rest = run_jump code (label_is_low at label) (forget_instruction rest)
+
+  pub run_jump_when : (left : Register) (c : Condition) (right : Source) (label : Label)
+      → JumpWhen left c right label at from to
+      → Allows (rights_of w) (source_access right s)
+      → is_known c (compared (s.register left) (source_word right s)) ≡ true
+      → (test c (compared (s.register left) (source_word right s)) ≡ true
+          → From goal w
+              (label_address at label)
+              (set_flags (compared (s.register left) (source_word right s)) s))
+      → (test c (compared (s.register left) (source_word right s)) ≡ false
+          → From goal w to (set_flags (compared (s.register left) (source_word right s)) s))
+      → From goal w from s
+  run_jump_when _ c _ label code can_read known taken not_taken =
+      run code.first tt can_read refl
+        (run_branch code.rest (label_is_low at label) known taken not_taken)
+
+mod _ (at : Placement) {runner : Runner at.image} (goal : Goal runner) (w : World runner)
+    (from to : ℕ) (f : Format) (start : Core) (dividend : ℕ) where
+  abbrev divisor : ℕ
+  divisor = units_of f (start.register Rcx)
+
+  -- `rdi` is the divisor times `2 ^ k`, and `rsi` is what is left, which is below `limit`.
+  record Dividing (k limit : ℕ) (s : Core) : Type 0 where
+    count : ℕ
+    left : ℕ
+    keeps : untouched s ≡ untouched start
+    has_half : s.register Rdx ≡ half_pattern f
+    has_multiple : HasUnits f (s.register Rdi) (divisor * 2 ^ k)
+    has_left : HasUnits f (s.register Rsi) left
+    adds_up : (dividend ≡ left + count * divisor) × (left < limit)
+
+  mod _ (halve subtract finished : Label)
+      (code : Halving f halve subtract finished at from to) where
+    run_subtract : (k : ℕ) (s : Core)
+        → Dividing k (2 * (divisor * 2 ^ k)) s
+        → ((t : Core) → Dividing k (divisor * 2 ^ k) t → From goal w (label_address at halve) t)
+        → From goal w (label_address at subtract) s
+    run_subtract k s state rest =
+        let tail = code.rest.rest.rest in
+        let n = divisor * 2 ^ k in
+        same_address (tail.first.0 ∙ sym tail.first.1) (
+          run_jump_when at _ Rsi Below (Reg Rdi) halve tail.rest.first tt refl
+            (λ is_less. rest _ (record {
+              count = state.count;
+              left = state.left;
+              keeps = state.keeps;
+              has_half = state.has_half;
+              has_multiple = state.has_multiple;
+              has_left = state.has_left;
+              adds_up = (state.adds_up.0,
+                  omega only (state.has_left.is, state.has_multiple.is,
+                    units_grow f (s.register Rsi) (s.register Rdi) (grind_qf only is_less)));
+            }))
+            λ not_less.
+              let splits : state.left ≡ state.left - n + n = omega only (state.has_left.is,
+                state.has_multiple.is,
+                units_keep_order f (s.register Rdi) (s.register Rsi) (grind_qf only not_less)) in
+              run_apply at _ f FloatOp.Sub Rsi Rdi tail.rest.rest.first
+                (pattern_of f state.has_left) (pattern_of f state.has_multiple)
+                λ word _ result. run_to_label at _ halve tail.rest.rest.rest (
+                  rest _ (record {
+                    count = state.count + 2 ^ k;
+                    left = state.left - n;
+                    keeps = state.keeps;
+                    has_half = state.has_half;
+                    has_multiple = state.has_multiple;
+                    has_left =
+                        subtracts f (s.register Rsi) (s.register Rdi) word (state.left - n) n
+                          (subst (HasUnits f (s.register Rsi)) splits state.has_left)
+                          state.has_multiple (omega only state.adds_up.1) result;
+                    adds_up = omega only (state.adds_up, splits);
+                  })))
+
+    run_halving :
+        ((t : Core)
+          → untouched t ≡ untouched start
+          → HasUnits f (t.register Rsi) (dividend % divisor)
+          → From goal w (label_address at finished) t)
+        → (k : ℕ) (s : Core) → Dividing k (divisor * 2 ^ k) s
+        → From goal w (label_address at halve) s
+    run_halving rest zero s state = same_address (code.first.0 ∙ sym code.first.1) (
+        run_jump_when at _ Rdi Equal (Reg Rcx) finished code.rest.first tt refl
+          (λ _. rest _ state.keeps (
+            subst⁻¹ (HasUnits f (s.register Rsi))
+              (is_remainder dividend divisor state.count state.left state.adds_up.0
+                (omega only state.adds_up.1))
+              state.has_left))
+          λ differs. absurd (
+            grind_qf only (differs, has_divisor start s state.keeps,
+              same_units f (s.register Rdi) (start.register Rcx)
+                (omega only state.has_multiple.is))))
+    run_halving rest (suc k) s state = same_address (code.first.0 ∙ sym code.first.1) (
+        run_jump_when at _ Rdi Equal (Reg Rcx) finished code.rest.first tt refl
+          (λ is_equal.
+            let same : s.register Rdi ≡ start.register Rcx =
+              grind_qf only (is_equal, has_divisor start s state.keeps) in
+            rest _ state.keeps (
+              subst⁻¹ (HasUnits f (s.register Rsi))
+                (is_remainder dividend divisor state.count state.left state.adds_up.0
+                  (omega only (state.adds_up.1, state.has_multiple.is, ap (units_of f) same)))
+                state.has_left))
+          λ _.
+            run_apply at _ f FloatOp.Mul Rdi Rdx code.rest.rest.first
+              (pattern_of f state.has_multiple)
+              (is_a_pattern f (s.register Rdx)
+                (omega only (state.has_half, (limits f).is_unsigned)))
+              λ word _ result. same_address code.rest.rest.rest.first.1 (
+                run_subtract k _
+                  (record {
+                    count = state.count;
+                    left = state.left;
+                    keeps = state.keeps;
+                    has_half = state.has_half;
+                    has_left = state.has_left;
+                    has_multiple =
+                        halves_exactly f (s.register Rdi) word (divisor * 2 ^ k)
+                          (subst (HasUnits f (s.register Rdi)) (twice divisor k) state.has_multiple)
+                          (shifted_is_short k (units_are_short f (start.register Rcx)))
+                          (subst
+                            (λ bits.
+                              IsResult f word
+                                (Arithmetic.mul f (of_bits f (s.register Rdi)) (of_bits f bits)))
+                            state.has_half result);
+                    adds_up = (state.adds_up.0,
+                        subst (λ limit. state.left < limit) (twice divisor k) state.adds_up.1);
+                  })
+                  (run_halving rest k)))
+
+  run_doubling : (label : Label)
+      → Doubling f label at from to
+      → 0 < divisor
+      → ((k : ℕ) (t : Core)
+          → untouched t ≡ untouched start
+          → HasUnits f (t.register Rdi) (divisor * 2 ^ k)
+          → HasUnits f (t.register Rsi) dividend
+          → dividend < 2 * (divisor * 2 ^ k)
+          → From goal w to t)
+      → (fuel k : ℕ) (s : Core) → untouched s ≡ untouched start
+      → HasUnits f (s.register Rax) (divisor * 2 ^ k)
+      → HasUnits f (s.register Rsi) dividend
+      → dividend - divisor * 2 ^ k < fuel
+      → From goal w from s
+  run_doubling _ _ _ _ zero _ _ _ _ _ has_fuel = absurd (omega only has_fuel)
+  run_doubling label code is_positive rest (suc fuel) k s keeps has_multiple has_dividend has_fuel =
+      let n = divisor * 2 ^ k in
+      same_address code.first.0 (
+        run code.rest.first tt tt refl (
+          run_apply at _ f FloatOp.Add Rax Rax code.rest.rest.first (pattern_of f has_multiple)
+            (pattern_of f has_multiple)
+            λ word _ result.
+              run_jump_when at to Rax BelowOrEqual (Reg Rsi) label code.rest.rest.rest tt refl
+                (λ is_taken.
+                  let at_most : word ≤ s.register Rsi = grind_qf only is_taken in
+                  let doubled =
+                    doubles_if_finite f (s.register Rax) word n has_multiple result
+                      (omega only (at_most, has_dividend.is_finite)) in
+                  same_address (sym code.first.1) (
+                    run_doubling label code is_positive rest fuel (suc k) _ keeps
+                      (record {
+                        is_finite = doubled.is_finite;
+                        is = omega only (doubled.is, twice divisor k);
+                      })
+                      has_dividend
+                      (omega only (has_fuel, twice divisor k, doubled.is, has_dividend.is,
+                        units_keep_order f word (s.register Rsi) at_most,
+                        mul-pos is_positive (two-pow-pos k)))))
+                λ is_larger. rest k _ keeps has_multiple has_dividend (
+                  by_order (2 * n) dividend
+                    (λ at_most.
+                      let doubled =
+                        doubles_in_range f (s.register Rax) word n has_multiple result
+                          (omega only (at_most, is_below_overflow f has_dividend)) in
+                      omega only (doubled.is, has_dividend.is,
+                        units_grow f (s.register Rsi) word (grind_qf only is_larger)))
+                    λ is_less. is_less)))
+
+mod _ (at : Placement) {runner : Runner at.image} {goal : Goal runner} {w : World runner} {from : ℕ}
+    (to : ℕ) {s : Core} (f : Format) (double halve subtract finished : Label)
+    (code : LongDivision f double halve subtract finished at from to)
+    (is_finite : s.register Rax < infinity f)
+    (rest : (t : Core)
+      → untouched t ≡ untouched s
+      → IsRemainder f (s.register Rax) (s.register Rcx) (t.register Rsi)
+      → From goal w (label_address at finished) t) where
+  divides_by_finite : 0 < s.register Rcx → s.register Rcx < infinity f → From goal w from s
+  divides_by_finite is_nonzero has_b =
+      let a = units_of f (s.register Rax) in
+      let is_positive : 0 < units_of f (s.register Rcx) =
+        omega only (units_grow f 0 (s.register Rcx) is_nonzero) in
+      let tail = code.rest.rest.rest in
+      run code.first tt tt refl (
+        run code.rest.first tt tt refl (
+          run_doubling at goal w _ _ f s a double code.rest.rest.first is_positive
+            (λ k t keeps has_multiple has_left is_near. run tail.first tt tt refl (
+              run_to_label at _ subtract tail.rest.first (
+                run_subtract at goal w _ to f s a halve subtract finished tail.rest.rest k _
+                  (record {
+                    count = 0;
+                    left = a;
+                    keeps = keeps;
+                    has_half = refl;
+                    has_multiple = has_multiple;
+                    has_left = has_left;
+                    adds_up = omega only is_near;
+                  })
+                  (run_halving at goal w _ to f s a halve subtract finished tail.rest.rest
+                    (λ u still_keeps has. rest u still_keeps (
+                      is_exact_remainder f (s.register Rax) (s.register Rcx) is_finite
+                        (u.register Rsi) has_b is_positive has))
+                    k))))
+            (suc a) 0 _ refl (record { is_finite = has_b; is = omega only is_positive })
+            (record { is_finite = is_finite; is = refl }) (omega only is_positive)))
+
+  divides_by_infinity : s.register Rcx ≡ infinity f → From goal w from s
+  divides_by_infinity is_infinite =
+      let format = f in
+      let doubling = code.rest.rest.first in
+      let tail = code.rest.rest.rest in
+      let halving = tail.rest.rest in
+      let subtracting = halving.rest.rest.rest in
+      run code.first tt tt refl (
+        run code.rest.first tt tt refl (
+          same_address doubling.first.0 (
+            run doubling.rest.first tt tt refl
+              let has_pattern = is_a_pattern f (s.register Rcx) (omega only is_infinite) in
+                run_apply at _ format FloatOp.Add Rax Rax doubling.rest.rest.first has_pattern
+                  has_pattern
+                  λ word _ result.
+                    run_jump_when at _ Rax BelowOrEqual (Reg Rsi) double doubling.rest.rest.rest tt
+                      refl
+                      (λ at_most. absurd (
+                        measures_same (2 ^ X-low f) (units_of f word) (of_bits format word)
+                          (inf false)
+                          (result.is
+                            ∙ ap (λ x. canonicalize (Arithmetic.add format x x))
+                                (ap (of_bits format) is_infinite ∙ is_infinity format))
+                          (pattern_measures f word (grind_qf only (at_most, is_finite)))))
+                      λ _. run tail.first tt tt refl (
+                        run_to_label at _ subtract tail.rest.first (
+                          same_address (subtracting.first.0 ∙ sym subtracting.first.1) (
+                            run_jump_when at _ Rsi Below (Reg Rdi) halve subtracting.rest.first tt
+                              refl
+                              (λ _. same_address (halving.first.0 ∙ sym halving.first.1) (
+                                run_jump_when at _ Rdi Equal (Reg Rcx) finished halving.rest.first
+                                  tt refl
+                                  (λ _. rest _ refl (
+                                    is_own_remainder f (s.register Rax) (s.register Rcx) is_finite
+                                      is_infinite))
+                                  λ differs. absurd (grind_qf only differs)))
+                              λ not_less.
+                                absurd (grind_qf only (not_less, is_finite, is_infinite))))))))
+
+-- ## The whole
+
+splits_sign : (format : Format) (word : ℕ)
+    → IsPattern format word
+    → (signed_pattern format (leb (sign_pattern format) word) (word % sign_pattern format) ≡ word)
+      × (word % sign_pattern format < sign_pattern format)
+splits_sign binary32 _ is_small = grind_qf only is_small
+splits_sign binary64 _ is_small = grind_qf only is_small
+
+-- The masks take a float apart.
+magnitude_of : (format : Format) (word : ℕ)
+    → IsPattern format word
+    → let low = bit_and word (sign_pattern format - 1) in
+      (with_sign (leb (sign_pattern format) word) (of_bits format low) ≡ of_bits format word)
+      × (low < sign_pattern format)
+magnitude_of format word is_small =
+    let sign = leb (sign_pattern format) word in
+    let (joins, is_unsigned) = splits_sign format word is_small in
+    subst⁻¹
+      (λ low.
+        (with_sign sign (of_bits format low) ≡ of_bits format word) × (low < sign_pattern format))
+      (without_sign format word)
+      (sym (of_bits-signed_pattern format sign (word % sign_pattern format)).1
+          ∙ ap (of_bits format) joins,
+        is_unsigned)
+
+abbrev remainder_of : Format → (x y : ℕ) → Float
+remainder_of format x y = Arithmetic.rem format (of_bits format x) (of_bits format y)
+
+abbrev pub IsLeft : Format → (x y word : ℕ) → Type 0
+IsLeft format x y word = IsResult format word (remainder_of format x y)
+
+-- The bits that the code leaves.
+pub left_word : Format → (x y : ℕ) → ℕ
+left_word format x y =
+    cond (is_nan (remainder_of format x y))
+      (bit_or (nan_pattern format) (bit_and x (sign_pattern format)))
+      (to_bits format (remainder_of format x y))
+
+is_canonical : (x : Float) → is_nan x ≡ true → canonicalize x ≡ canonical_nan
+is_canonical (nan _ _ _) _ = refl
+is_canonical _ never = absurd (cc only never)
+
+is_itself : (x : Float) → is_nan x ≡ false → canonicalize x ≡ x
+is_itself (nan _ _ _) never = absurd (cc only never)
+is_itself _ _ = refl
+
+stays_nan : (s : Bool) (x : Float)
+    → (is_nan (canonicalize x) ≡ is_nan x) × (is_nan (with_sign s x) ≡ is_nan x)
+stays_nan _ (nan _ _ _) = (refl, refl)
+stays_nan _ (inf _) = (refl, refl)
+stays_nan _ (fin _ _ _) = (refl, refl)
+
+remainder_fits : (format : Format) (x y : Float)
+    → FitsFormat format x
+    → is_nan (Arithmetic.rem format x y) ≡ false
+    → FitsFormat format (Arithmetic.rem format x y)
+remainder_fits _ (fin _ _ _) (inf _) fits _ = fits
+remainder_fits format (fin _ _ _) (fin _ n _) _ is_number =
+    by_test (eqb n 0) (λ is_zero. absurd (cc only (rw is_zero at is_number)))
+      λ other. rw other (round_fits _ _ _ format)
+remainder_fits _ _ _ _ never = absurd (cc only never)
+
+signed_nan : (format : Format) (sign : Bool)
+    → IsResult format (bit_or (nan_pattern format) (bit sign * sign_pattern format)) canonical_nan
+signed_nan binary32 true = record { is_small = omega only; is = refl }
+signed_nan binary32 false = record { is_small = omega only; is = refl }
+signed_nan binary64 true = record { is_small = omega only; is = refl }
+signed_nan binary64 false = record { is_small = omega only; is = refl }
+
+pub left_is_left :
+    (format : Format) (x y : ℕ) → IsPattern format x → IsLeft format x y (left_word format x y)
+unfolding left_word
+left_is_left format x y has_x =
+    let it = remainder_of format x y in
+    by_test (is_nan it)
+      (λ is_so.
+        let own = signed_nan format (leb (sign_pattern format) x) in
+        rw (is_so, only_sign format x has_x)
+          (record { is_small = own.is_small; is = own.is ∙ sym (is_canonical it is_so) }))
+      λ is_not.
+        let back = to_bits-of_bits format x has_x in
+        let fits =
+          remainder_fits format (of_bits format x) (of_bits format y)
+            (record {
+              is_small = subst⁻¹ (IsPattern format) back has_x;
+              reads_back = ap (of_bits format) back;
+            })
+            is_not in
+        rw is_not (record { is_small = fits.is_small; is = ap canonicalize fits.reads_back })
+
+is_that_word : (format : Format) (x y word : ℕ)
+    → IsLeft format x y word
+    → (is_nan (of_bits format word) ≡ true
+        → word ≡ bit_or (nan_pattern format) (bit_and x (sign_pattern format)))
+    → word ≡ left_word format x y
+unfolding left_word
+is_that_word format x y word has if_nan =
+    let it = remainder_of format x y in
+    let own = of_bits format word in
+    let alike : is_nan own ≡ is_nan it =
+      sym (stays_nan false own).0 ∙ ap is_nan has.is ∙ (stays_nan false it).0 in
+    by_test (is_nan it) (λ is_so. rw is_so (if_nan (alike ∙ is_so)))
+      λ is_not. rw is_not (
+        sym (to_bits-of_bits format word has.is_small)
+        ∙ ap (to_bits format) (sym (is_itself own (alike ∙ is_not)) ∙ has.is ∙ is_itself it is_not))
+
+with_its_sign : (format : Format) (x y word : ℕ)
+    → IsPattern format x
+    → IsPattern format y
+    → IsRemainder format
+        (bit_and x (sign_pattern format - 1))
+        (bit_and y (sign_pattern format - 1))
+        word
+    → bit_or word (bit_and x (sign_pattern format)) ≡ left_word format x y
+with_its_sign format x y word has_x has_y it =
+    let sign = leb (sign_pattern format) x in
+    let (is_small, has_float) = of_bits-signed_pattern format sign word in
+    let joins : bit_or word (bit_and x (sign_pattern format)) ≡ signed_pattern format sign word =
+      ap (bit_or word) (only_sign format x has_x)
+      ∙ bit_or_comm word (bit sign * sign_pattern format)
+      ∙ joined_sign format (bit sign) word it.is_unsigned
+      ∙ ap (λ low. bit sign * sign_pattern format + low) (sym (mod-eq_of_lt it.is_unsigned)) in
+    is_that_word format x y _
+      (subst⁻¹ (IsLeft format x y) joins (record {
+        is_small = is_small;
+        is =
+            ap canonicalize has_float
+            ∙ it.is sign (leb (sign_pattern format) y)
+            ∙ ap₂ (λ left right. canonicalize (Arithmetic.rem format left right))
+                (magnitude_of format x has_x).0 (magnitude_of format y has_y).0;
+      }))
+      λ is_so.
+        ap (λ low. bit_or low (bit_and x (sign_pattern format)))
+          (it.is_quiet (
+            sym (stays_nan sign (of_bits format word)).1
+            ∙ ap is_nan (sym has_float ∙ ap (of_bits format) (sym joins))
+            ∙ is_so))
+
+mod _ (at : Placement) {runner : Runner at.image} {goal : Goal runner} {w : World runner} {from : ℕ}
+    (middle to : ℕ) {s : Core} (f : Format) where
+  run_unsigned : (double halve subtract finished : Label) (a b : ℕ)
+      → s.register Rax ≡ a
+      → s.register Rcx ≡ b
+      → UnlessInvalid f finished at from middle
+      → LongDivision f double halve subtract finished at middle to
+      → (a < sign_pattern f) × (b < sign_pattern f)
+      → ((t : Core)
+          → untouched t ≡ untouched s
+          → IsRemainder f (s.register Rax) (s.register Rcx) (t.register Rsi)
+          → From goal w (label_address at finished) t)
+      → From goal w from s
+  run_unsigned double halve subtract finished _ _ is_a is_b checks code are_unsigned rest =
+      let format = f in
+      let x = s.register Rax in
+      let y = s.register Rcx in
+      run checks.first tt tt refl (
+        run checks.rest.first tt tt refl (
+          run_jump_when at _ Rax AboveOrEqual (Reg Rdx) finished checks.rest.rest.first tt refl
+            (λ is_large. rest _ refl (
+              is_invalid format x y λ p q.
+                let (sign, is_quiet, payload, is_special) =
+                  special_pattern f x (grind_qf only is_large)
+                    (grind_qf only (is_a, are_unsigned)) in
+                ap (λ it. Arithmetic.rem format (with_sign p it) (with_sign q (of_bits format y)))
+                  is_special
+                ∙ of_special format p q (eqb (x % hid format) 0) sign is_quiet payload
+                    (with_sign q (of_bits format y))))
+            λ is_finite.
+              run_jump_when at _ Rcx Above (Reg Rdx) finished checks.rest.rest.rest.first tt refl
+                (λ is_large. rest _ refl (
+                  is_invalid format x y λ p q.
+                    let (sign, is_quiet, payload, is_special) =
+                      special_pattern f y (grind_qf only is_large)
+                        (grind_qf only (is_b, are_unsigned)) in
+                    ap
+                      (λ it.
+                        Arithmetic.rem format (with_sign p (of_bits format x)) (with_sign q it))
+                      is_special
+                    ∙ by_nan format p q (with_sign p (of_bits format x)) (eqb (y % hid format) 0)
+                        sign is_quiet payload
+                        (has_payload f y (grind_qf only (is_large, is_b, are_unsigned)))))
+                λ is_number.
+                  run_jump_when at middle Rcx Equal (small 0) finished checks.rest.rest.rest.rest tt
+                    refl
+                    (λ is_zero. rest _ refl (
+                      is_invalid format x y λ p q.
+                        let same : y ≡ 0 = grind_qf only is_zero in
+                        ap
+                          (λ it.
+                            Arithmetic.rem format (with_sign p (of_bits format x))
+                              (with_sign q (of_bits format it)))
+                          same
+                        ∙ by_zero format (with_sign p (of_bits format x)) q))
+                    λ is_nonzero.
+                      by_order (infinity f) y
+                        (λ at_least.
+                          divides_by_infinity at to f double halve subtract finished code
+                            (grind_qf only is_finite) (λ t keeps. rest t keeps)
+                            (grind_qf only (at_least, is_number)))
+                        λ has_b.
+                          divides_by_finite at to f double halve subtract finished code
+                            (grind_qf only is_finite) (λ t keeps. rest t keeps)
+                            (grind_qf only is_nonzero) has_b))
+
+mod _ (at : Placement) {runner : Runner at.image} {goal : Goal runner} {w : World runner} {from : ℕ}
+    (to : ℕ) {s : Core} where
+  abbrev Divides : Format → Type 0
+  Divides format =
+      FloatRemainder format at from to
+      → IsPattern format (s.register Rax)
+      → IsPattern format (s.register Rcx)
+      → ((t : Core)
+          → kept t ≡ kept s
+          → t.register Rax ≡ left_word format (s.register Rax) (s.register Rcx)
+          → From goal w to t)
+      → From goal w from s
+
+  pub divides : (format : Format) → Divides format
+  divides = λ f labeled has_x has_y rest.
+      let format = f in
+      let sign = sign_pattern format in
+      let x = s.register Rax in
+      let y = s.register Rcx in
+      let code = labeled.code.code.code.code in
+      let masks = code.first.rest in
+      let ending = code.rest.rest.rest in
+      run code.first.first tt tt refl (
+        run masks.first tt tt refl (
+          run masks.rest.first tt tt refl (
+            run masks.rest.rest.first tt tt refl (
+              run masks.rest.rest.rest.first tt tt refl (
+                run masks.rest.rest.rest.rest tt tt refl (
+                  run_unsigned at code.rest.middle code.rest.rest.middle f labeled.label
+                    labeled.code.code.label labeled.code.label labeled.code.code.code.label
+                    (bit_and x (sign - 1)) (bit_and y (sign - 1)) refl refl code.rest.first
+                    code.rest.rest.first
+                    ((magnitude_of format x has_x).1, (magnitude_of format y has_y).1)
+                    λ t keeps is_right. same_address (ending.first.0 ∙ sym ending.first.1) (
+                      run ending.rest.first tt tt refl (
+                        run ending.rest.rest tt tt refl (
+                          rest _ (ap (λ (it : Kept × ℕ × ℕ). it.0) keeps) (
+                            ap (λ (it : Kept × ℕ × ℕ). bit_or (t.register Rsi) it.1) keeps
+                            ∙ with_its_sign format x y (t.register Rsi) has_x has_y
+                                is_right))))))))))
+
+pub run_remainder :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (format : Format)
+    → FloatRemainder format at from to
+    → IsPattern format (s.register Rax)
+    → IsPattern format (s.register Rcx)
+    → ((word : ℕ)
+        → IsLeft format (s.register Rax) (s.register Rcx) word
+        → WithWord aim tree h to s word)
+    → At aim tree h from s
+run_remainder at to format code has_x has_y rest = record {
+  from =
+      divides at to format code has_x has_y
+        λ t keeps has. (rest _ (left_is_left format _ _ has_x) t keeps has).from;
+}
+
+pub rem-seen : (format : Format) (a b : Bool) (x y : Float)
+    → Arithmetic.rem format (seen a x) (seen b y) ≡ Arithmetic.rem format x y
+rem-seen format = by_seen (Arithmetic.rem format) forgets
+  where
+    forgets : (x y : Float)
+        → (Arithmetic.rem format (canonicalize x) y ≡ Arithmetic.rem format x y)
+          × (Arithmetic.rem format x (canonicalize y) ≡ Arithmetic.rem format x y)
+    forgets (inf _) _ = (refl, refl)
+    forgets _ (inf _) = (refl, refl)
+    forgets _ _ = (refl, refl)

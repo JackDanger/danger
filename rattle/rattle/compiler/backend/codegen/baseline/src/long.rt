@@ -1,0 +1,746 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! 128-bit integers. Elsewhere they are just 16 bytes. Here they are computed in `rdx:rax`, or in
+//! temporaries of four words where a result has to be exact.
+
+ghost { from Rattle.assembler.specs.Assembler use ForEach, When };
+ghost { from Rattle.assembler.specs.Labels use IsMade };
+ghost { use Rattle.assembler.specs.Machine };
+ghost { from Rattle.assembler.types use instruction-AluOp as AluOp };
+ghost { from Rattle.layout.specs.Errors use to_maybe };
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, mode_of, operand_of, ty_of, unary_op_of };
+ghost { from Rattle.x64_backend.specs.Bounds use CanAdd, height };
+ghost { from Rattle.x64_backend.specs.Emits use Adds, Agrees, Emits, EmitsUsing };
+ghost { from Rattle.x64_backend.specs.Meaning use repr_from };
+ghost { from Rattle.x64_refinement.specs.Internal.Assign use AnyBinary, is_long_type };
+ghost { from Rattle.x64_refinement.specs.Internal.Codegen use small };
+ghost { use Rattle.x64_refinement.specs.Internal.Frame };
+ghost { from Rattle.x64_refinement.specs.Internal.Frame use Plan };
+ghost { use Rattle.x64_refinement.specs.Internal.Long as spec };
+ghost { from RattleLanguage.Options use is_some };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+
+pub mod bits;
+mod comparison;
+mod division;
+pub mod values;
+pub mod wide;
+
+use crate::codegen::Codegen;
+use crate::frame::{Repr, plus};
+use crate::long::bits::{long_deposit, long_extract, long_funnel, reverse_pair};
+use crate::number::integer::move_by_mask;
+use crate::refusal::Refusal;
+use assembler::Condition::*;
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::Source::{Imm, Mem, Reg};
+use assembler::{Address, AluOp, BitsOp, Label, Register, RelativeOp, Source};
+use mir::{BinaryOp, Local, Mode, Operand, Ty, UnaryOp};
+use values::word_at;
+
+/// A 128-bit integer type.
+#[derive(Clone, Copy)]
+pub struct Long {
+    pub signed: bool,
+}
+
+impl<'a> Codegen<'a> {
+    pub fn as_long(&self, repr: Repr) -> Option<Long>
+        ensures {
+            (plan : Plan)
+            → Agrees plan self.now
+            → (is_some (to_maybe result) ≡ Frame.is_long plan.shapes (repr_from repr))
+              × IfSome result
+                  λ long. long.signed ≡ Frame.is_signed_long plan.shapes (repr_from repr)
+        }
+    {
+        if !values::is_long(self, repr) {
+            return None;
+        }
+        Some(Long {
+            signed: values::is_signed(self, repr),
+        })
+    }
+
+    pub fn is_long(&self, ty: Ty) -> bool
+        ensures { (plan : Plan) → Agrees plan self.now → result ≡ is_long_type plan (ty_of ty) }
+    {
+        values::is_long(self, self.repr(ty))
+    }
+
+    /// Jumps if `rdx:rax` has these bits.
+    pub fn jump_if_long(&mut self, key: u128, label: Label)
+        requires { IsMade self.old.asm label }
+        ensures { Adds self.old self.new (spec.JumpIfLong key label) }
+    {
+        self.load_word(Rcx, word_at(key, 0));
+        self.load_word(Rsi, word_at(key, 8));
+        self.emit(Alu(AluOp::Xor, Rcx, Reg(Rax)));
+        self.emit(Alu(AluOp::Xor, Rsi, Reg(Rdx)));
+        self.emit(Alu(AluOp::Or, Rcx, Reg(Rsi)));
+        self.asm.jump(RelativeOp::JumpIf(Equal), label);
+    }
+
+    /// An operator on scalars of any size.
+    pub fn any_binary(
+        &mut self,
+        op: BinaryOp,
+        repr: Repr,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                AnyBinary plan self.old.depth
+                  (binary_op_of op)
+                  (repr_from repr)
+                  (operand_of left)
+                  (operand_of right)))
+        }
+    {
+        if let Some(long) = self.as_long(repr) {
+            self.long_binary(op, long, left, right)?;
+            return Ok(());
+        }
+
+        self.load_scalar(Rax, left)?;
+        self.binary(op, repr.expect_scalar()?, right)?;
+        Ok(())
+    }
+
+    /// Loads any integer into two registers, and says whether it is signed.
+    pub fn load_long(
+        &mut self,
+        low: Register,
+        high: Register,
+        operand: Operand,
+    ) -> Result<bool, Refusal>
+        ensures emits {
+            OnOk result
+              (Emits self.old self.new (λ plan. spec.LoadLong plan low high (operand_of operand)))
+        }
+        ensures signed {
+            IfOk result λ it. (plan : Plan)
+              → Agrees plan self.old
+              → it ≡ spec.is_signed_operand plan (operand_of operand)
+        }
+    {
+        let repr = self.operand_repr(operand)?;
+        self.word_of(low, operand, 0)?;
+
+        if let Some(long) = self.as_long(repr) {
+            self.word_of(high, operand, 8)?;
+            return Ok(long.signed);
+        }
+
+        let signed = repr.expect_scalar()?.is_signed();
+        self.sign_of(high, low, signed);
+        Ok(signed)
+    }
+
+    /// Assigns `rdx:rax` to a 128-bit local, or `rax` to a scalar.
+    pub fn store_long(&mut self, local: Local) -> Result<(), Refusal>
+        ensures { OnOk result (Emits self.old self.new (λ plan. spec.StoreLong plan local)) }
+    {
+        let home = self.local_home(local)?;
+
+        if values::is_long(self, home.repr) {
+            self.store_pair(home.address);
+        } else {
+            self.store_scalar(local)?;
+        }
+        Ok(())
+    }
+
+    pub fn store_pair(&mut self, to: Address)
+        requires { CanAdd to 8 }
+        ensures { Adds self.old self.new (spec.StorePair to) }
+    {
+        self.store(to, Rax);
+        self.store(plus(to, 8), Rdx);
+    }
+
+    pub fn load_pair(&mut self, from: Address)
+        requires { CanAdd from 8 }
+        ensures { Adds self.old self.new (spec.LoadPair from) }
+    {
+        self.emit(Mov(Rax, Mem(from)));
+        self.emit(Mov(Rdx, Mem(plus(from, 8))));
+    }
+
+    fn pair_unary(&mut self, op: UnaryOp, long: Long, operand: Operand) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.PairUnaryAs plan long.signed self.old.depth
+                  (unary_op_of op)
+                  (operand_of operand)))
+        }
+    {
+        match op {
+            UnaryOp::Not => self.invert_pair(),
+            UnaryOp::Neg => {
+                self.emit(Mov(Rcx, Imm(-1)));
+                self.negate_if(Rax, Rdx, Rcx);
+            }
+            UnaryOp::Abs(mode) => {
+                self.sign_of(Rcx, Rdx, true);
+                self.negate_if(Rax, Rdx, Rcx);
+                let exact = self.widen(false)?;
+                self.narrow_long(exact, mode, long, false);
+            }
+
+            UnaryOp::LeadingZeros => self.count_zeros(BitsOp::Lzcnt, Rdx, Rax),
+            UnaryOp::TrailingZeros => self.count_zeros(BitsOp::Tzcnt, Rax, Rdx),
+            UnaryOp::CountOnes => {
+                self.emit(Bits(BitsOp::Popcnt, Rax, Rax));
+                self.emit(Bits(BitsOp::Popcnt, Rdx, Rdx));
+                self.add_halves();
+            }
+
+            UnaryOp::SwapBytes | UnaryOp::ReverseBits => reverse_pair(self, op, operand)?,
+            _ => return Err(Refusal::IllTyped),
+        }
+        Ok(())
+    }
+
+    fn invert_pair(&mut self)
+        ensures { Adds self.old self.new spec.InvertPair }
+    {
+        self.emit(Alu(AluOp::Xor, Rax, Imm(-1)));
+        self.emit(Alu(AluOp::Xor, Rdx, Imm(-1)));
+    }
+
+    /// The second word counts only if the first is zero.
+    pub fn count_zeros(&mut self, op: BitsOp, first: Register, second: Register)
+        ensures { Adds self.old self.new (spec.CountZeros op first second) }
+    {
+        self.emit(Bits(op, first, first));
+        self.emit(Bits(op, second, second));
+
+        self.emit(Mov(Rcx, Imm(0)));
+        self.emit(Alu(AluOp::Cmp, first, Imm(64)));
+        self.emit(Cmov(NotEqual, second, Rcx));
+        self.add_halves();
+    }
+
+    fn add_halves(&mut self)
+        ensures { Adds self.old self.new (spec.AddHalves) }
+    {
+        self.emit(Alu(AluOp::Add, Rax, Reg(Rdx)));
+        self.emit(Mov(Rdx, Imm(0)));
+    }
+
+    /// `sign` is 0 or -1.
+    fn negate_if(&mut self, low: Register, high: Register, sign: Register)
+        ensures { Adds self.old self.new (spec.NegateIf low high sign) }
+    {
+        self.emit(Alu(AluOp::Xor, low, Reg(sign)));
+        self.emit(Alu(AluOp::Xor, high, Reg(sign)));
+        self.emit(Alu(AluOp::Sub, low, Reg(sign)));
+        self.emit(Alu(AluOp::Sbb, high, Reg(sign)));
+    }
+
+    pub fn long_binary(
+        &mut self,
+        op: BinaryOp,
+        long: Long,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.LongBinary plan self.old.depth
+                  (binary_op_of op)
+                  long.signed
+                  (operand_of left)
+                  (operand_of right)))
+        }
+    {
+        self.load_long(Rax, Rdx, left)?;
+        self.load_long(R8, R9, right)?;
+        self.pair_binary(op, long, left, right)?;
+        Ok(())
+    }
+
+    fn pair_binary(
+        &mut self,
+        op: BinaryOp,
+        long: Long,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.PairBinary plan self.old.depth
+                  (binary_op_of op)
+                  long.signed
+                  (operand_of left)
+                  (operand_of right)))
+        }
+    {
+        match op {
+            BinaryOp::Add(Mode::Saturating) | BinaryOp::Mul(Mode::Saturating) => {
+                saturate(self, op, long, long.signed, left, right)?
+            }
+            BinaryOp::Sub(Mode::Saturating) => saturate(self, op, long, true, left, right)?,
+            BinaryOp::CarrylessMul => carryless_pairs(self, left, right)?,
+
+            BinaryOp::Add(_) => self.on_pairs(AluOp::Add, AluOp::Adc),
+            BinaryOp::Sub(_) => self.on_pairs(AluOp::Sub, AluOp::Sbb),
+            BinaryOp::Mul(_) => self.multiply_pairs(),
+            BinaryOp::Div(mode) => self.long_quotient(mode, long),
+            BinaryOp::Rem(_) => self.long_remainder(long),
+
+            BinaryOp::BitAnd => self.on_pairs(AluOp::And, AluOp::And),
+            BinaryOp::BitOr => self.on_pairs(AluOp::Or, AluOp::Or),
+            BinaryOp::BitXor => self.on_pairs(AluOp::Xor, AluOp::Xor),
+            BinaryOp::BitNand => {
+                self.on_pairs(AluOp::And, AluOp::And);
+                self.invert_pair();
+            }
+            BinaryOp::BitDeposit => long_deposit(self, left)?,
+            BinaryOp::BitExtract => long_extract(self, left)?,
+
+            BinaryOp::Shl(_) | BinaryOp::Shr(_) | BinaryOp::RotateLeft | BinaryOp::RotateRight => {
+                self.shift_by_right(op, long)?
+            }
+            BinaryOp::Min(_)
+            | BinaryOp::Max(_)
+            | BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge
+            | BinaryOp::ThreeWay => self.long_comparison(op, long),
+            BinaryOp::Minimum(_) | BinaryOp::Maximum(_) | BinaryOp::CopySign => {
+                return Err(Refusal::IllTyped);
+            }
+        }
+        Ok(())
+    }
+
+    fn multiply_pairs(&mut self)
+        ensures { Adds self.old self.new spec.MultiplyPairs }
+    {
+        self.emit(Imul(R9, Reg(Rax)));
+        self.emit(Imul(Rdx, Reg(R8)));
+        self.emit(Alu(AluOp::Add, R9, Reg(Rdx)));
+        self.emit(Mul(R8));
+        self.emit(Alu(AluOp::Add, Rdx, Reg(R9)));
+    }
+
+    fn shift_by_right(&mut self, op: BinaryOp, long: Long) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new
+                (λ plan. spec.ShiftByRight plan self.old.depth (binary_op_of op) long.signed))
+        }
+    {
+        self.emit(Mov(Rcx, Reg(R8)));
+        self.emit(Alu(AluOp::And, Rcx, Imm(127)));
+        self.long_shift(op, long)?;
+        Ok(())
+    }
+
+    /// Applies `r9:r8` to `rdx:rax`.
+    fn on_pairs(&mut self, low: AluOp, high: AluOp)
+        ensures { Adds self.old self.new (spec.OnPairs low high) }
+    {
+        self.emit(Alu(low, Rax, Reg(R8)));
+        self.emit(Alu(high, Rdx, Reg(R9)));
+    }
+
+    /// Shifts or rotates `rdx:rax` by `rcx`, which is below 128. It keeps `r8` to `r11`.
+    pub fn long_shift(&mut self, op: BinaryOp, long: Long) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new
+                (λ plan. spec.LongShift plan self.old.depth (binary_op_of op) long.signed))
+        }
+    {
+        let both = self.widen(long.signed)?;
+
+        self.repeat_above(op, both);
+        self.clear_below(op, both);
+        long_funnel(self, goes_left(op), both)?;
+        Ok(())
+    }
+
+    fn repeat_above(&mut self, op: BinaryOp, both: Address)
+        requires { CanAdd both 24 }
+        ensures {
+            Adds self.old self.new
+              (When (not (spec.is_shr (binary_op_of op))) (spec.StorePair (Frame.plus both 16)))
+        }
+    {
+        if !matches!(op, BinaryOp::Shr(_)) {
+            self.store_pair(plus(both, 16));
+        }
+    }
+
+    fn clear_below(&mut self, op: BinaryOp, both: Address)
+        requires { CanAdd both 8 }
+        ensures {
+            Adds self.old self.new (When (spec.is_shl (binary_op_of op)) (spec.ClearPair both))
+        }
+    {
+        if let BinaryOp::Shl(_) = op {
+            self.emit(Mov(Rax, Imm(0)));
+            self.emit(Mov(Rdx, Imm(0)));
+            self.store_pair(both);
+        }
+    }
+
+    fn move_word_by(&mut self, mask: Register, deposits: bool, to: Register)
+        ensures { Adds self.old self.new (spec.MoveWordBy mask deposits to) }
+    {
+        self.emit(Mov(Rcx, Reg(mask)));
+        move_by_mask(self, deposits);
+        self.emit(Mov(to, Reg(Rax)));
+    }
+
+    /// Extends `rdx:rax` to four words, in a temporary.
+    pub fn widen(&mut self, signed: bool) -> Result<Address, Refusal>
+        ensures emits {
+            OnOk result
+              (EmitsUsing self.old self.new (λ plan. spec.Widen plan self.old.depth signed))
+        }
+        ensures depth { OnOk result (self.new.depth ≡ spec.widened self.old.depth) }
+        ensures address { IfOk result λ it. it ≡ spec.four_words self.old.depth }
+        ensures height { IfOk result λ it. height it ≡ 0 }
+    {
+        let words = self.temporary(32, 8)?;
+
+        self.store_pair(words);
+        self.sign_of(Rsi, Rdx, signed);
+        self.store(plus(words, 16), Rsi);
+        self.store(plus(words, 24), Rsi);
+        Ok(words)
+    }
+
+    pub fn widen_operand(&mut self, operand: Operand) -> Result<Address, Refusal>
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new
+                (λ plan. spec.WidenOperand plan self.old.depth (operand_of operand)))
+        }
+        ensures place {
+            IfOk result λ it. (plan : Plan)
+              → Agrees plan self.old
+              → (self.new.depth ≡ spec.widened self.old.depth)
+                × (it ≡ spec.four_words self.old.depth)
+        }
+        ensures height { IfOk result λ it. height it ≡ 0 }
+    {
+        let signed = self.load_long(Rax, Rdx, operand)?;
+        Ok(self.widen(signed)?)
+    }
+
+    fn on_word(&mut self, first: AluOp, rest: AluOp, to: Address, from: Address, word: u32)
+        requires { CanAdd to (8 * word) × CanAdd from (8 * word) }
+        ensures { Adds self.old self.new (spec.OnWord first rest to from word) }
+    {
+        self.emit(Mov(Rax, Mem(nth_word(to, word))));
+        self.emit(Alu(
+            if word == 0 { first } else { rest },
+            Rax,
+            Mem(nth_word(from, word)),
+        ));
+        self.store(nth_word(to, word), Rax);
+    }
+
+    /// Adds up the product of each pair of words. Without carries, the signs take no part.
+    fn long_product(
+        &mut self,
+        left: Address,
+        right: Address,
+        carries: bool,
+    ) -> Result<Address, Refusal>
+        requires { CanAdd left 32 × CanAdd right 32 }
+        ensures emits {
+            OnOk result (
+              EmitsUsing self.old self.new
+                (λ plan. spec.LongProduct plan self.old.depth left right carries))
+        }
+        ensures address { IfOk result λ it. it ≡ spec.four_words self.old.depth }
+        ensures depth { OnOk result (self.new.depth ≡ spec.widened (spec.widened self.old.depth)) }
+        ensures height { IfOk result λ it. height it ≡ 0 }
+    {
+        self.emit(Mov(Rax, Imm(0)));
+        self.emit(Mov(Rdx, Imm(0)));
+        let total = self.widen(false)?;
+        let part = self.widen(false)?;
+
+        add_rows(self, carries, (left, right), total, part);
+        Ok(total)
+    }
+
+    fn add_partial_product(
+        &mut self,
+        carries: bool,
+        factors: (Address, Address),
+        total: Address,
+        part: Address,
+        i: u32,
+        j: u32,
+    )
+        requires words { i + j ≤ 4 }
+        requires room {
+            CanAdd factors.0 32 × CanAdd factors.1 32 × CanAdd total 32 × CanAdd part 32
+        }
+        ensures {
+            Adds self.old self.new
+              (spec.AddPartialProduct carries factors.0 factors.1 total part i j)
+        }
+    {
+        self.emit(Mov(Rax, Mem(plus(factors.0, 8 * i))));
+        self.emit(Mov(Rcx, Mem(plus(factors.1, 8 * j))));
+        self.multiply_words(carries);
+
+        self.store_pair(part);
+        on_words(
+            self,
+            unless_carryless(carries, AluOp::Add),
+            unless_carryless(carries, AluOp::Adc),
+            plus(total, 8 * (i + j)),
+            part,
+            4 - i - j,
+        );
+    }
+
+    fn multiply_words(&mut self, carries: bool)
+        ensures { Adds self.old self.new (spec.MultiplyWords carries) }
+    {
+        if carries {
+            self.emit(Mul(Rcx));
+        } else {
+            self.carryless_product();
+        }
+    }
+
+    /// Wraps four words into `rdx:rax`, and sets the flags to equal if that kept the number.
+    pub fn wrap_long_and_test(&mut self, exact: Address, long: Long)
+        requires { CanAdd exact 24 }
+        ensures { Adds self.old self.new (spec.WrapLongAndTest exact long.signed) }
+    {
+        self.load_pair(exact);
+        self.sign_of(Rsi, Rdx, long.signed);
+        self.emit(Mov(Rdi, Reg(Rsi)));
+
+        self.emit(Alu(AluOp::Xor, Rsi, Mem(plus(exact, 16))));
+        self.emit(Alu(AluOp::Xor, Rdi, Mem(plus(exact, 24))));
+        self.emit(Alu(AluOp::Or, Rsi, Reg(Rdi)));
+    }
+
+    /// Brings four words, which may be read as signed, into a type's range.
+    pub fn narrow_long(&mut self, exact: Address, mode: Mode, long: Long, signed: bool)
+        requires { CanAdd exact 24 }
+        ensures { Adds self.old self.new (spec.NarrowLong exact (mode_of mode) long.signed signed) }
+    {
+        let Mode::Saturating = mode else {
+            return self.load_pair(exact);
+        };
+
+        // The nearer end of the range goes in `r9:r8`.
+        self.emit(Mov(Rcx, Mem(plus(exact, 24))));
+        self.sign_of(R8, Rcx, signed);
+        self.emit(Alu(AluOp::Xor, R8, Imm(-1)));
+        self.emit(Mov(R9, Reg(R8)));
+        self.mask(AluOp::Xor, R9, if long.signed { 1 << 63 } else { 0 });
+
+        self.wrap_long_and_test(exact, long);
+        self.take_pair_if(NotEqual);
+    }
+}
+
+fn add_row(
+    pass: &mut Codegen<'_>,
+    carries: bool,
+    factors: (Address, Address),
+    total: Address,
+    part: Address,
+    i: u32,
+)
+    requires words { i ≤ 4 }
+    requires room { CanAdd factors.0 32 × CanAdd factors.1 32 × CanAdd total 32 × CanAdd part 32 }
+    ensures { Adds pass.old pass.new (spec.AddRow carries factors.0 factors.1 total part i) }
+{
+    for j in 0..u32::min(factor_words(carries), 4 - i) {
+        pass.add_partial_product(carries, factors, total, part, i, j);
+    }
+}
+
+fn add_rows(
+    pass: &mut Codegen<'_>,
+    carries: bool,
+    factors: (Address, Address),
+    total: Address,
+    part: Address,
+)
+    requires { CanAdd factors.0 32 × CanAdd factors.1 32 × CanAdd total 32 × CanAdd part 32 }
+    ensures {
+        Adds pass.old pass.new
+          (ForEach (spec.factor_words carries) (spec.AddRow carries factors.0 factors.1 total part))
+    }
+{
+    for i in 0..factor_words(carries) {
+        add_row(pass, carries, factors, total, part, i);
+    }
+}
+
+pub fn on_words(
+    pass: &mut Codegen<'_>,
+    first: AluOp,
+    rest: AluOp,
+    to: Address,
+    from: Address,
+    count: u32,
+)
+    requires { CanAdd to (8 * count) × CanAdd from (8 * count) }
+    ensures { Adds pass.old pass.new (spec.OnWords first rest to from count) }
+{
+    for word in 0..count {
+        pass.on_word(first, rest, to, from, word);
+    }
+}
+
+/// A sum, a difference or either kind of product, in four words.
+pub fn exact_long(
+    pass: &mut Codegen<'_>,
+    op: BinaryOp,
+    left: Operand,
+    right: Operand,
+) -> Result<Address, Refusal>
+    ensures emits {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.ExactLong plan pass.old.depth
+              (binary_op_of op)
+              (operand_of left)
+              (operand_of right)))
+    }
+    ensures address {
+        IfOk result λ it. (plan : Plan)
+          → Agrees plan pass.old
+          → it ≡ spec.exact_words plan pass.old.depth (binary_op_of op)
+    }
+    ensures depth {
+        OnOk result (
+          (plan : Plan)
+          → Agrees plan pass.old
+          → pass.new.depth ≡ spec.exact_depth pass.old.depth (binary_op_of op))
+    }
+    ensures height { IfOk result λ it. height it ≡ 0 }
+{
+    let first = pass.widen_operand(left)?;
+    let second = pass.widen_operand(right)?;
+    Ok(combine_words(pass, op, first, second)?)
+}
+
+fn combine_words(
+    pass: &mut Codegen<'_>,
+    op: BinaryOp,
+    left: Address,
+    right: Address,
+) -> Result<Address, Refusal>
+    requires { (height left ≡ 0) × (height right ≡ 0) }
+    ensures emits {
+        OnOk result (
+          EmitsUsing pass.old pass.new
+            (λ plan. spec.Combine plan pass.old.depth (binary_op_of op) left right))
+    }
+    ensures address { IfOk result λ it. it ≡ spec.combined pass.old.depth (binary_op_of op) left }
+    ensures depth {
+        OnOk result (pass.new.depth ≡ spec.combined_depth pass.old.depth (binary_op_of op))
+    }
+    ensures height { IfOk result λ it. height it ≡ 0 }
+{
+    match op {
+        BinaryOp::Add(_) => on_words(pass, AluOp::Add, AluOp::Adc, left, right, 4),
+        BinaryOp::Sub(_) => on_words(pass, AluOp::Sub, AluOp::Sbb, left, right, 4),
+        BinaryOp::Mul(_) => return Ok(pass.long_product(left, right, true)?),
+        _ => return Ok(pass.long_product(left, right, false)?),
+    }
+    Ok(left)
+}
+
+fn saturate(
+    pass: &mut Codegen<'_>,
+    op: BinaryOp,
+    long: Long,
+    signed: bool,
+    left: Operand,
+    right: Operand,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new (λ plan.
+            spec.Saturate plan pass.old.depth
+              (binary_op_of op)
+              long.signed signed
+              (operand_of left)
+              (operand_of right)))
+    }
+{
+    let exact = exact_long(pass, op, left, right)?;
+    pass.narrow_long(exact, Mode::Saturating, long, signed);
+    Ok(())
+}
+
+fn carryless_pairs(pass: &mut Codegen<'_>, left: Operand, right: Operand) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          EmitsUsing pass.old pass.new
+            (λ plan. spec.CarrylessPairs plan pass.old.depth (operand_of left) (operand_of right)))
+    }
+{
+    let exact = exact_long(pass, BinaryOp::CarrylessMul, left, right)?;
+    pass.load_pair(exact);
+    Ok(())
+}
+
+fn rebased(mut address: Address, base: Register) -> Address
+    ensures { result ≡ record address { base = base } }
+{
+    address.base = base;
+    address
+}
+
+fn goes_left(op: BinaryOp) -> bool
+    ensures { result ≡ spec.goes_left (binary_op_of op) }
+{
+    matches!(op, BinaryOp::Shl(_) | BinaryOp::RotateLeft)
+}
+
+fn bit(is_set: bool) -> Source
+    ensures { result ≡ small (Machine.bit is_set) }
+{
+    if is_set { Imm(1) } else { Imm(0) }
+}
+
+fn unless_carryless(carries: bool, op: AluOp) -> AluOp
+    ensures { result ≡ cond carries op AluOp.Xor }
+{
+    if carries { op } else { AluOp::Xor }
+}
+
+fn factor_words(carries: bool) -> u32
+    ensures { result ≡ spec.factor_words carries }
+{
+    if carries { 4 } else { 2 }
+}
+
+pub fn nth_word(words: Address, index: u32) -> Address
+    requires { CanAdd words (8 * index) }
+    ensures { result ≡ spec.nth_word words index }
+{
+    plus(words, index * 8)
+}

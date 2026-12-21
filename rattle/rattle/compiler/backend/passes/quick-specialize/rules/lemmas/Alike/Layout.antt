@@ -1,0 +1,309 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The locals of a function that a listing is to spell.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.specializer_rules.specs.Building use IsLaid
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, is_some
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Body, Function, Local, Term, Ty, skip
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
+from RattleLists.Cases use both_true
+from RattleLists.Elements use at_back, at_front, is_below, or_is
+from RattleSpecializer.Code use Op, Reading, Store, blank, indices, is_address
+from RattleSpecializer.Leaves use parts
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use
+    Frame, HasType, IsListingOf, IsType, Spells, Written, also, at, frame_of, is_simple, local_of,
+    variable
+from RattleSpecializer.Proofs.Spans use at_index
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length, length-map
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub long_indices : (start count : ℕ) → length (indices start count) ≡ count
+long_indices _ zero = refl
+long_indices start (suc count) = ap suc (long_indices (suc start) count)
+
+each_index : (test : Ty → Bool) (f : ℕ → Ty)
+    → ((i : ℕ) → test (f i) ≡ true)
+    → (count start : ℕ) → all test (map f (indices start count)) ≡ true
+each_index _ _ _ zero _ = refl
+each_index test f each (suc count) start =
+    rw (each start) (each_index test f each count (suc start))
+
+all_of_both : (test : Ty → Bool) (front back : List Ty)
+    → all test front ≡ true
+    → all test back ≡ true
+    → all test (front ++ back) ≡ true
+all_of_both _ [] _ _ later = later
+all_of_both test (first ∷ rest) back early later =
+    let (p, q) = both_true (test first) (all test rest) early in
+    rw p (all_of_both test rest back q later)
+
+-- The terms that pass the test can be written as types.
+abbrev pub Writes : Reading → Context → (wanted : ℕ → Bool) → Type 0
+Writes reading context wanted =
+    (term : ℕ) (own : Concrete)
+    → wanted term ≡ true
+    → reading.value term ≡ some own
+    → (ty : Ty) × (is_simple ty ≡ true) × (concrete context ty ≡ some own)
+
+mod _ (store : Store) (reading : Reading) (written : Written) (declarations : Declarations)
+    (terms : List Term) (environment : Environment) (wanted : ℕ → Bool)
+    (writes : Writes reading
+      (record { declarations = declarations; environment = environment })
+      wanted) where
+  abbrev pub context : Context
+  context = record { declarations = declarations; environment = environment }
+
+  abbrev pub IsWritten : (term : ℕ) → Ty → Type 0
+  IsWritten term ty =
+      (own : Concrete) × (want : wanted term ≡ true) × (value : reading.value term ≡ some own) × (ty
+        ≡ (writes term own want value).0)
+
+  pub record IsNamed (term : ℕ) (ty : Ty) : Type 0 where
+    pub is_laid : is_some (type_layout context ty) ≡ true
+    pub is_simple : is_simple ty ≡ true
+    pub names : (own : Concrete)
+        → wanted term ≡ true
+        → reading.value term ≡ some own
+        → is_some (layout_of declarations own) ≡ true
+        → (concrete context ty ≡ some own) × IsWritten term ty
+
+  pub naming : (term : ℕ) → (ty : Ty) × IsNamed term ty
+  naming term = by_value (wanted term) refl (reading.value term) refl
+    where
+      by_layout : (own : Concrete) (test : Bool)
+          → wanted term ≡ true
+          → reading.value term ≡ some own
+          → is_some (layout_of declarations own) ≡ test
+          → (ty : Ty) × IsNamed term ty
+      by_layout own true is value laid =
+          let (ty, simple, found) = writes term own is value in
+          (ty,
+            record {
+              is_laid = rw found laid;
+              is_simple = simple;
+              names = λ _ _ also _. (found ∙ sym value ∙ also, (own, is, value, refl));
+            })
+      by_layout own false _ value missing = (Ty.unit,
+          record {
+            is_laid = refl;
+            is_simple = refl;
+            names = λ other _ also laid. absurd (false≢true (
+                  sym missing
+                  ∙ ap (λ it. is_some (layout_of declarations it))
+                      (some-injective own other (sym value ∙ also))
+                  ∙ laid));
+          })
+
+      by_value : (test : Bool)
+          → wanted term ≡ test
+          → (found : Option Concrete) → reading.value term ≡ found
+          → (ty : Ty) × IsNamed term ty
+      by_value false is _ _ = (Ty.unit,
+          record {
+            is_laid = refl;
+            is_simple = refl;
+            names = λ _ never. absurd (false≢true (sym is ∙ never));
+          })
+      by_value true _ none value = (Ty.unit,
+          record {
+            is_laid = refl;
+            is_simple = refl;
+            names = λ own _ never. absurd (none-ne-some own (sym value ∙ never));
+          })
+      by_value true is (some own) value = by_layout own _ is value refl
+
+  abbrev pub count : ℕ
+  count = written.parameter_count
+
+  abbrev pub row_type : (position : ℕ) → Ty
+  row_type position =
+      let row = get_or written.listing position blank in
+      cond (is_address row.op) Ty.raw_pointer (naming row.ty).0
+
+  abbrev pub type_at : Local → Ty
+  type_at x = cond (ltb x count) (row_type x) (
+      cond (ltb x (count + length written.variables))
+        (naming (get_or written.variables (x - count) 0)).0
+        (row_type (x - length written.variables)))
+
+  abbrev pub function_for : Body → Function
+  function_for body = record {
+    generics = record { parameter_count = 0; terms = terms };
+    parameters = map type_at (indices 0 count);
+    result = (naming written.result).0;
+    variables = map type_at (indices count (length written.variables + length written.listing));
+    body = body;
+  }
+
+  abbrev pub laid_frame : Frame
+  laid_frame = frame_of store reading written declarations (function_for skip) environment
+
+  has_type_at : (x : Local)
+      → x < count + (length written.variables + length written.listing)
+      → get_elem? laid_frame.types x ≡ some (type_at x)
+  has_type_at x inside =
+      let front = map type_at (indices 0 count) in
+      let long : length front ≡ count =
+        length-map (indices 0 count) type_at ∙ long_indices 0 count in
+      let which : (x < count) ⊎ (count ≤ x) = omega only in
+      elim which [
+        | inl early ↦
+            at_front front _ x (omega only (early, long))
+            ∙ at_index type_at 0 count x early
+            ∙ ap (λ it. some (type_at it)) let e : 0 + x ≡ x = omega only in e
+        | inr late ↦
+            let is : x ≡ length front + (x - count) = omega only (late, long) in
+            let back : count + (x - count) ≡ x = omega only late in
+            ap (get_elem? laid_frame.types) is
+            ∙ at_back front _ (x - count)
+            ∙ at_index type_at count _ (x - count) (omega only (inside, late))
+            ∙ ap (λ it. some (type_at it)) back
+      ]
+
+  row_is_typed : (position : ℕ)
+      → position < length written.listing
+      → get_elem? laid_frame.types (local_of laid_frame position) ≡ some (row_type position)
+  row_is_typed position inside = by_test (ltb position count) refl
+    where
+      by_test : (test : Bool)
+          → ltb position count ≡ test
+          → get_elem? laid_frame.types (cond test position (length written.variables + position))
+            ≡ some (row_type position)
+      by_test true early = has_type_at position (omega only inside) ∙ rw early refl
+      by_test false late =
+          let x = length written.variables + position in
+          let a : ltb x count ≡ false = grind_qf only late in
+          let b : ltb x (count + length written.variables) ≡ false = grind_qf only late in
+          let c : x - length written.variables ≡ position = omega only in
+          has_type_at x (omega only inside) ∙ rw (a, b, c) refl
+
+  named_type : (term : ℕ)
+      → wanted term ≡ true
+      → IsLaid laid_frame term
+      → IsType laid_frame term (naming term).0
+  named_type term is (own, value, laid) =
+      let named = (naming term).1 in
+      (own, value, (named.names own is value laid).0, named.is_simple, laid)
+
+  pub address_is_raw : (position : ℕ)
+      → position < length written.listing
+      → is_address (at laid_frame position).op ≡ true
+      → get_elem? laid_frame.types (local_of laid_frame position) ≡ some Ty.raw_pointer
+  address_is_raw position inside is = row_is_typed position inside ∙ rw is refl
+
+  pub value_is_typed : (position : ℕ)
+      → position < length written.listing
+      → is_address (at laid_frame position).op ≡ false
+      → wanted (at laid_frame position).ty ≡ true
+      → IsLaid laid_frame (at laid_frame position).ty
+      → HasType laid_frame (local_of laid_frame position) (at laid_frame position).ty
+  value_is_typed position inside is want laid =
+      (_, row_is_typed position inside ∙ rw is refl, named_type _ want laid)
+
+  pub variable_is_typed : (number term : ℕ)
+      → get_elem? written.variables number ≡ some term
+      → wanted term ≡ true
+      → IsLaid laid_frame term
+      → HasType laid_frame (variable laid_frame number) term
+  variable_is_typed number term found want laid =
+      let inside = is_below written.variables number found in
+      let x = count + number in
+      let a : ltb x count ≡ false = grind_qf only in
+      let b : ltb x (count + length written.variables) ≡ true = grind_qf only inside in
+      let c : x - count ≡ number = omega only in
+      (_,
+        has_type_at x (omega only inside)
+          ∙ rw (a, b, c, or_is written.variables number 0 found) refl,
+        named_type term want laid)
+
+  abbrev is_laid : Ty → Bool
+  is_laid ty = is_some (type_layout context ty)
+
+  pub each_passes : (test : Ty → Bool)
+      → test Ty.raw_pointer ≡ true
+      → ((term : ℕ) → test (naming term).0 ≡ true)
+      → (x : Local) → test (type_at x) ≡ true
+  each_passes test raw named x = either (ltb x count) _ _ (of_row x) (
+      either (ltb x (count + length written.variables)) _ _
+        (named (get_or written.variables (x - count) 0)) (of_row (x - length written.variables)))
+    where
+      either :
+          (which : Bool) (a b : Ty) → test a ≡ true → test b ≡ true → test (cond which a b) ≡ true
+      either true _ _ p _ = p
+      either false _ _ _ q = q
+
+      of_row : (position : ℕ) → test (row_type position) ≡ true
+      of_row position =
+          let row = get_or written.listing position blank in
+          either (is_address row.op) Ty.raw_pointer (naming row.ty).0 raw (named row.ty)
+
+  each_is_laid : (x : Local) → is_laid (type_at x) ≡ true
+  each_is_laid = each_passes is_laid refl λ term. (naming term).1.is_laid
+
+  -- What `IsListingOf` asks of the parameters, variables and result.
+  pub record IsHeaded : Type 0 where
+    pub parameters : (index : ℕ)
+        → index < written.parameter_count
+        → let row = at laid_frame index in
+          (index < length written.listing)
+          × (row.folds ≡ false)
+          × (row.op ≡ Op.parameter)
+          × (wanted row.ty ≡ true)
+          × IsLaid laid_frame row.ty
+    pub variables : (number term : ℕ)
+        → get_elem? written.variables number ≡ some term
+        → (wanted term ≡ true) × IsLaid laid_frame term
+    pub result : (wanted written.result ≡ true) × IsLaid laid_frame written.result
+    pub has_terms :
+        instantiate declarations (record { parameter_count = 0; terms = terms }) []
+        ≡ some environment
+    pub exist : all is_some environment ≡ true
+
+  pub listing_for : (body : Body)
+      → IsHeaded
+      → Spells laid_frame []
+          (λ value. ltb value written.parameter_count)
+          written.parameter_count
+          (length written.listing)
+          body
+          (λ _. false)
+      → (it : IsListingOf store reading written declarations (function_for body)) × (it.terms
+          ≡ environment)
+  listing_for body headed spells =
+      (record {
+        terms = environment;
+        starts = record {
+          has_terms = headed.has_terms;
+          has_layouts =
+              rw (headed.exist, (naming written.result).1.is_laid)
+                (all_of_both is_laid (function_for body).parameters (function_for body).variables
+                  (each_index is_laid type_at each_is_laid count 0)
+                  (each_index is_laid type_at each_is_laid
+                    (length written.variables + length written.listing) count));
+        };
+        has_parameters = length-map (indices 0 count) type_at ∙ long_indices 0 count;
+        parts =
+            (λ index below.
+                let (inside, kept, is, want, laid) = headed.parameters index below in
+                let own : local_of laid_frame index ≡ index = grind_qf only below in
+                (kept,
+                  subst (λ x. HasType laid_frame x (at laid_frame index).ty) own
+                    (value_is_typed index inside (ap is_address is) want laid),
+                  is),
+              λ number term found.
+                let (want, laid) = headed.variables number term found in
+                variable_is_typed number term found want laid,
+              named_type _ headed.result.0 headed.result.1, spells);
+      },
+        refl)

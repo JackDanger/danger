@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the registers and the frame hold while a statement runs.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleTableAssembly.Assembly use Offset, Register, handler, r11, rax, rsp, temporary
+from RattleTableAssembly.Compile use
+    Stride, by_entries, by_slots, by_words, exponent_below, frame_bytes, max_variables, offset_of,
+    power_of_two
+from RattleTableAssembly.Machine use
+    Activation, IsFrame, Points, Registers, Stack, bottom, changed, scratch_at
+from RattleTableRuntime.Language use
+    Expression, entry, fixed, literal, operation, past, plus, target, times, variable
+from RattleTableRuntime.Meaning use Fitting, Variables, value_of
+from RattleTableRuntime.Scratch use scratch_words
+from RattleTables.Table use slot_at, word_at
+from native.Bits use bit_laws
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub changed-same : (old : ℕ → ℕ) (at n other : ℕ) → other ≡ at → changed old at n other ≡ n
+unfolding changed
+changed-same old at n other same = grind_qf
+
+pub changed-other :
+    (old : ℕ → ℕ) (at n other : ℕ) → ¬ (other ≡ at) → changed old at n other ≡ old other
+unfolding changed
+changed-other old at n other differs = grind_qf
+
+mod _ (it : Activation) (frame : ℕ) where
+  abbrev pub HasValues : Registers → List ℕ → Type 0
+  HasValues now [] = (now rsp ≡ frame) × (now r11 ≡ scratch_at it) × (now handler ≡ it.handler)
+  HasValues now (n ∷ rest) = (now (temporary (length rest)) ≡ n) × HasValues now rest
+
+  -- The temporaries have these values, deepest first.
+  pub record Has (now : Registers) (values : List ℕ) : Type 0 where
+    pub each : HasValues now values
+
+  abbrev pub IsFree : Register → (depth : ℕ) → Type 0
+  IsFree name depth = (name ≡ rax) ⊎ temporary depth ≤ name
+
+  pub values_kept : (now : Registers) (name n : ℕ) (values : List ℕ)
+      → IsFree name (length values)
+      → HasValues now values
+      → HasValues (changed now name n) values
+  values_kept now name n [] free has = (changed-other now name n rsp (omega only free) ∙ has.0,
+      changed-other now name n r11 (omega only free) ∙ has.1,
+      changed-other now name n handler (omega only free) ∙ has.2)
+  values_kept now name n (_ ∷ rest) free has =
+      (changed-other now name n (temporary (length rest)) (omega only free) ∙ has.0,
+        values_kept now name n rest (omega only free) has.1)
+
+  pub values_base : (now : Registers) (values : List ℕ) → HasValues now values → HasValues now []
+  values_base _ [] has = has
+  values_base now (_ ∷ rest) has = values_base now rest has.1
+
+  -- The frame has this many variables.
+  pub record HasFrame (count : ℕ) (variables : Variables) (scratch_word : ℕ → ℕ) (stack : Stack)
+      : Type 0 where
+    pub has_variable : (number address : ℕ)
+        → number < count
+        → address + 8 * (number + 1) ≡ frame
+        → stack address ≡ value_of number variables
+    pub has_scratch : (index : ℕ)
+        → index < scratch_words
+        → stack (word_at (scratch_at it) index) ≡ scratch_word index
+    pub fits : bottom it + frame_bytes ≤ frame × IsFrame it frame × count ≤ max_variables
+
+mod _ {it : Activation} {frame : ℕ} {now : Registers} {values : List ℕ} where
+  pub keeping :
+      Has it frame now values
+      → (name n : ℕ) → IsFree it frame name (length values)
+      → Has it frame (changed now name n) values
+  keeping has name n free = record { each = values_kept it frame now name n values free has.each }
+
+  pub pushing :
+      Has it frame now values
+      → (n : ℕ) → Has it frame (changed now (temporary (length values)) n) (n ∷ values)
+  pushing has n = record {
+    each = (changed-same _ _ _ _ refl, (keeping has (temporary (length values)) n omega).each);
+  }
+
+  pub popping : {n : ℕ} → Has it frame now (n ∷ values) → Has it frame now values
+  popping has = record { each = has.each.1 }
+
+  pub clearing : Has it frame now values → Has it frame now []
+  clearing has = record { each = values_base it frame now values has.each }
+
+  pub replacing : {old n m : ℕ}
+      → Has it frame now (old ∷ values)
+      → n ≡ m
+      → Has it frame (changed now (temporary (length values)) n) (m ∷ values)
+  replacing {old} {n} has same =
+      let pushed = pushing (popping has) n in
+      record { each = (pushed.each.0 ∙ same, pushed.each.1) }
+
+pub lowering : (it : Activation) (frame : ℕ) (now : Registers) (values : List ℕ) (bytes : ℕ)
+    → HasValues it frame now values
+    → HasValues it (frame - bytes) (changed now rsp (now rsp - bytes)) values
+lowering it frame now [] bytes has = (changed-same _ _ _ _ refl ∙ ap (λ n. n - bytes) has.0,
+    changed-other _ _ _ _ (omega only) ∙ has.1, changed-other _ _ _ _ (omega only) ∙ has.2)
+lowering it frame now (_ ∷ rest) bytes has =
+    (changed-other _ _ _ _ (omega only) ∙ has.0, lowering it frame now rest bytes has.1)
+
+-- An expression's value fits a word, unless it is a sum or a product.
+abbrev pub IsSmall : Expression → ℕ → Type 0
+IsSmall (operation plus _ _) _ = Unit
+IsSmall (operation times _ _) _ = Unit
+IsSmall (past _ _) _ = Unit
+IsSmall _ n = n < 2 ^ 64
+
+pub fitting : (expression : Expression) (Then : ℕ → Type 0) (n : ℕ)
+    → Fitting expression Then n
+    → IsSmall expression n
+    → n < 2 ^ 64 × Then n
+fitting (operation plus _ _) _ _ holds _ = holds
+fitting (operation times _ _) _ _ holds _ = holds
+fitting (past _ _) _ _ holds _ = holds
+fitting _ _ _ holds small = (small, holds)
+
+is_exponent : (limit n bits : ℕ) → exponent_below limit n ≡ some bits → n ≡ 2 ^ bits
+is_exponent zero n bits found = cc
+is_exponent (suc limit) n bits found =
+    either (eqb n (2 ^ limit)) refl (is_exponent limit n bits) found
+  where
+    either : (test : Bool)
+        → eqb n (2 ^ limit) ≡ test
+        → (exponent_below limit n ≡ some bits → n ≡ 2 ^ bits)
+        → cond test (some limit) (exponent_below limit n) ≡ some bits
+        → n ≡ 2 ^ bits
+    either false _ lower holds = lower holds
+    either true is_power _ holds =
+        let same : limit ≡ bits = cc only holds in
+        let power : n ≡ 2 ^ limit = grind_qf only is_power in power ∙ ap (2 ^◌) same
+
+pub is_power_of_two : (limit : ℕ) (expression : Expression) (bits : ℕ)
+    → power_of_two limit expression ≡ some bits
+    → expression ≡ literal (2 ^ bits)
+unfolding power_of_two
+is_power_of_two limit (literal n) bits found = ap literal (is_exponent limit n bits found)
+is_power_of_two _ _ bits found = absurd (none-ne-some bits found)
+
+abbrev pub stepped : Stride → (base index : ℕ) → ℕ
+stepped by_words = word_at
+stepped by_slots = slot_at
+stepped by_entries = λ base index. base + 2 * index
+
+-- Only a slot's address is a difference, which stops at zero.
+abbrev pub IsAboveZero : Stride → (address : ℕ) → Type 0
+IsAboveZero by_slots address = 0 < address
+IsAboveZero _ _ = Unit
+
+pub above_zero : (stride : Stride) (address : ℕ) → 0 < address → IsAboveZero stride address
+above_zero by_slots _ positive = positive
+above_zero _ _ _ = tt
+
+pub offset_points : (stride : Stride) (base index : ℕ)
+    → IsAboveZero stride (stepped stride base index)
+    → Points base (offset_of stride index) (stepped stride base index)
+offset_points by_slots base index positive = omega
+offset_points _ _ _ _ = refl
+
+pub still_points : {a b : ℕ} (offset : Offset) (address : ℕ)
+    → a ≡ b
+    → Points b offset address
+    → Points a offset address
+still_points offset address same = subst⁻¹ (λ n. Points n offset address) same
+
+pub both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true a b = grind_qf
+
+pub bit_and_fits : (a b : ℕ) → a < 2 ^ 64 → bit_and a b < 2 ^ 64
+bit_and_fits a b fits = grind bit_laws
+
+pub quotient_fits : (a b : ℕ) → a < 2 ^ 64 → a / b < 2 ^ 64
+quotient_fits a b fits = grind
+
+pub remainder_fits : (a b : ℕ) → a < 2 ^ 64 → a % b < 2 ^ 64
+remainder_fits a b fits = grind
+
+-- It names only the first `count` variables.
+abbrev pub is_scoped : (count : ℕ) → Expression → Bool
+is_scoped count (variable number) = ltb number count
+is_scoped count (operation _ left right) = is_scoped count left && is_scoped count right
+is_scoped count (fixed _ base index) = is_scoped count base && is_scoped count index
+is_scoped count (entry base index) = is_scoped count base && is_scoped count index
+is_scoped count (target base index) = is_scoped count base && is_scoped count index
+is_scoped count (past base index) = is_scoped count base && is_scoped count index
+is_scoped _ _ = true

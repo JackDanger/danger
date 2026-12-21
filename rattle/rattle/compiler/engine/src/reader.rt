@@ -1,0 +1,160 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+ghost { from Rattle.engine.specs.Build use MatchesCleanBuild };
+ghost { from Rattle.engine.specs.Inputs use AreInputs };
+ghost { from Rattle.engine.specs.Internal.Provided use IsProvided, MayAsk };
+ghost { from Rattle.engine.specs.Internal.Store use HasSlotsOf, build_of, reads_of };
+ghost { from Rattle.engine.specs.Reader use Extends, Reading, available };
+ghost { from Rattle.engine.specs.Table use Has, ◌⊆◌ };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfErr, IfOk };
+
+use crate::entries::Entries;
+use crate::memo::ReadLog;
+use crate::rules::Rules;
+use crate::store::Store;
+use std::marker::Model;
+
+/// How a running query reads other results.
+#[keyed_by(Rules)]
+pub struct Reader<'a, R: Rules + 'a> {
+    store: &'a Entries<R::Key, R::Value>,
+    log: ReadLog,
+
+    /// The prefetched keys that aren't built.
+    wanted: Vec<R::Key>,
+    ghost invariant: {
+        record {
+          clean : MatchesCleanBuild R-Rules.can_set R-Rules.computes (build_of store.now);
+          slots : HasSlotsOf store.now log;
+          provided : IsProvided R-Rules.presumes R-Rules.names store.now;
+          wanted : All (MayAsk R-Rules.presumes store.now) wanted;
+        }
+    },
+}
+
+impl<'a, R: Rules> Model for Reader<'a, R> {
+    ghost Value = { Reading R-Key R-Value };
+
+    ghost Reader = {
+        λ store log wanted. record { store = store.now; reads = reads_of store.now log }
+    };
+}
+
+impl<'a, R: Rules + 'a> Drop for Reader<'a, R> {
+    ghost dropped = { λ reader. Lift (reader.reads ⊆ (available reader).results) };
+
+    fn drop(&mut self);
+}
+
+impl<'a, R: Rules + 'a> Reader<'a, R> {
+    /// The key's value, if it is built. Follow each call with `?`.
+    pub fn get(&mut self, key: R::Key) -> Result<&'a R::Value, Pending<R::Key>>
+        ensures reader { Extends self.old self.new }
+        ensures read { IfOk result (λ value. Has self.new.reads key value.now) }
+        ensures built { IfOk result (λ value. Has (available self.old).results key value.now) }
+        ensures named {
+            IfOk result (λ value. AreInputs (available self.old).inputs (R-Rules.names key value.now))
+        }
+        ensures pending { IfErr result (λ pending. pending ≡ key) }
+        ensures clean { MatchesCleanBuild R-Rules.can_set R-Rules.computes (available self.old) }
+    {
+        let store = self.store;
+        let Some(slot) = store.find(key) else {
+            return Err(Pending { key });
+        };
+        let Some(memo) = store.current(slot) else {
+            return Err(Pending { key });
+        };
+
+        self.log.push(slot);
+        Ok(memo.value.contents())
+    }
+
+    /// Like `get`, but it records nothing, so a query can share the reader with other code.
+    ///
+    /// The query must then `get` each key that it peeked at, in the same order. Nothing checks that,
+    /// beyond the value having to meet `computes`.
+    pub fn peek(&self, key: R::Key) -> Option<&'a R::Value>
+        ensures built { IfSome result (λ value. Has (available self.now).results key value.now) }
+        ensures clean { MatchesCleanBuild R-Rules.can_set R-Rules.computes (available self.now) }
+    {
+        let store = self.store;
+        store.get(key)
+    }
+
+    /// Says that the query is about to read this key. If the query then returns `Pending`, all such
+    /// keys are built in parallel, and not one for each restart.
+    pub fn prefetch(&mut self, key: R::Key)
+        requires { AreInputs (available self.old).inputs (R-Rules.presumes key) }
+        ensures { self.new ≡ self.old }
+    {
+        self.log.note_prefetch();
+        if !self.store.has_result(key) {
+            self.wanted.push(key);
+        }
+    }
+
+    pub(crate) fn new(store: &'a Store<R>) -> Self
+        ensures { result.store ≡ store.now }
+        panics_only_if { ⊥ }
+    {
+        let store = store.entries();
+        Reader {
+            store,
+            log: ReadLog::new(store.mode()),
+            wanted: Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_log(self) -> ReadLog
+        ensures reads { self.reads ≡ reads_of self.store result }
+        ensures slots { HasSlotsOf self.store result }
+        panics_only_if { (it : _) × R-Key-Drop.drop-allows this-call it panic }
+    {
+        let Reader {
+            store: _,
+            log,
+            wanted: _,
+        } = self;
+        log
+    }
+
+    pub(crate) fn into_wanted(self) -> Vec<R::Key>
+        ensures { All (MayAsk R-Rules.presumes self.store) result }
+        panics_only_if { ⊥ }
+    {
+        let Reader {
+            store: _,
+            log: _,
+            wanted,
+        } = self;
+        wanted
+    }
+}
+
+/// `get` was asked for a key that isn't built yet.
+///
+/// It has no `Drop`, so a query can't ignore it. A miss in `peek` has no such check.
+pub struct Pending<K> {
+    key: K,
+}
+
+impl<K> Model for Pending<K> {
+    ghost Value = { K };
+
+    ghost Pending = {
+        λ key. key
+    };
+}
+
+impl<K> Pending<K> {
+    pub(crate) fn into_key(self) -> K
+        ensures { result ≡ self }
+    {
+        let Pending { key } = self;
+        key
+    }
+}

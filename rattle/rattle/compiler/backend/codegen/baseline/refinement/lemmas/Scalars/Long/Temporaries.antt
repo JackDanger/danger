@@ -1,0 +1,583 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Numbers of four words, in the frame's temporaries.
+
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, When, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Bytes use Writes, stored_writes
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit, load, set_register, wrap
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Mov, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx, Register, Rsi, Xor
+from Rattle.x64_refinement.specs.Internal.Codegen use small
+from Rattle.x64_refinement.specs.Internal.Frame use an_int, deeper
+from Rattle.x64_refinement.specs.Internal.Long use
+    LoadPair, LongFunnel, LongShift, NarrowLong, StorePair, Widen, four_words, goes_left, is_shl,
+    is_shr, widened
+from Rattle.x64_refinement.specs.Internal.Number.Integer use Funnel
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, assuming, at_address, frame_base, go
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatCode use run_mask
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use
+    HasPair, HasSlots, Place, Room, Stores, deeper_bound, load_stored, moved_up, of_pairs, pair_at,
+    pair_loads, pair_writes, part_of, room_of, run_load, run_load_pair, run_on_slot, run_store,
+    run_store_pair, same_bytes, same_rbp, spills_of, still_has, still_pair, then_spills,
+    then_stores, with_pair, writes_more
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use
+    Changes, HasWords, InPair, Spills, WithPair, long_in_pair, run_sign_of
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use fits-wrap
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Shuffles use funneled, run_funnel
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Digits use word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use
+    EndsAt, both_equal, clamped, fill, filled, halves, is_negative, long, long_bound, long_fits,
+    same_halves, word, wrapped_halves
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Shifts use
+    left_by_right, rotated_by_window, word_of_window
+from RattleDenotation.Expressions use Locals
+from RattleIntegers.Integer use floor_div, modulo, negsuc, pos, ℤ, ◌*ℤ◌
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Bits use rotated_right
+use RattleLanguage.Operators
+from RattleLanguage.Operators use clamp, int_result
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use
+    BinaryOp, Mode, any_nan, rotate_left, saturating, shl, shr, strict, u64, wrapping
+from RattleLanguage.Value use Provenance, Value, fits, int, max_value, min_value
+from RattleMachine.Thread use Computation
+from native.Bool use eqb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- The temporary that was taken at this depth has the number's low four words.
+pub record IsWidened {linked : Linked} (this : Activation linked) (depth : ℕ) (n : ℤ)
+    (bytes : ℕ → ℕ) : Type 0 where
+  pub has_room : widened depth ≤ this.plan.greatest_depth
+  pub each : (i : ℕ) → i < 4 → load 8 (frame_base this - widened depth + 8 * i) bytes ≡ word n i
+
+-- A number whose low 128 bits are the result.
+abbrev pub shifted : BinaryOp → ℤ → (amount : ℕ) → ℤ
+shifted (shl _) n amount = n *ℤ pos (2 ^ amount)
+shifted (shr _) n amount = floor_div n (2 ^ amount)
+shifted rotate_left n amount = pos (rotated_right 128 (modulo n (2 ^ 128)) ((128 - amount) % 128))
+shifted _ n amount = pos (rotated_right 128 (modulo n (2 ^ 128)) amount)
+
+abbrev pub start_of : {linked : Linked} (this : Activation linked) (depth : ℕ) → ℕ
+start_of this depth = frame_base this - widened depth
+
+is_word : (n : ℤ) (index : ℕ) → word n index < 2 ^ 64
+is_word = word-lt (2 ^ 64) (omega only)
+
+pub gives_long :
+    (Public : Provenance → Type 0) (low high : ℕ) (signed : Bool) (n : ℤ) (result : Value)
+    → some (int (long signed) n) ≡ some result
+    → fits (long signed) n ≡ true
+    → HasWords low high n
+    → InPair Public low high result
+gives_long Public low high signed n _ same does_fit has_words =
+    subst (InPair Public low high) {x = int (long signed) n} (cc only same)
+      (long_in_pair Public low high signed n does_fit has_words)
+
+clamped_words : (signed read_signed : Bool) (exact : ℤ)
+    → EndsAt read_signed 3 exact
+    → (signed ≡ true → read_signed ≡ false → word exact 3 < 2 ^ 63)
+    → let filling = fill signed (word exact 1) in
+      let differs =
+        not (eqb (bit_or (bit_xor filling (word exact 2)) (bit_xor filling (word exact 3))) 0) in
+      let low = bit_xor (fill read_signed (word exact 3)) (2 ^ 64 - 1) in
+      (fits (long signed) (clamp (long signed) exact) ≡ true)
+      × HasWords
+          (cond differs low (word exact 0))
+          (cond differs (bit_xor low (cond signed (2 ^ 63) 0)) (word exact 1))
+          (clamp (long signed) exact)
+clamped_words signed read_signed exact ends is_small =
+    rw (both_equal, ← long_fits signed read_signed exact ends is_small,
+        clamped (long signed) read_signed 3 exact ends)
+      (by_fit (fits (long signed) exact) (is_negative read_signed (word exact 3)) refl)
+  where
+    bound_fits : (it negative : Bool)
+        → fits (long it) (cond negative (min_value (long it)) (max_value (long it))) ≡ true
+    bound_fits true true = refl
+    bound_fits true false = refl
+    bound_fits false true = refl
+    bound_fits false false = refl
+
+    by_fit : (does_fit negative : Bool)
+        → fits (long signed) exact ≡ does_fit
+        → let low = bit_xor (cond negative (2 ^ 64 - 1) 0) (2 ^ 64 - 1) in
+          let it =
+            cond does_fit exact
+              (cond negative (min_value (long signed)) (max_value (long signed))) in
+          (fits (long signed) it ≡ true)
+          × HasWords
+              (cond (not does_fit) low (word exact 0))
+              (cond (not does_fit) (bit_xor low (cond signed (2 ^ 63) 0)) (word exact 1))
+              it
+    by_fit true _ test = (test, (refl, refl))
+    by_fit false negative _ =
+        let bound = long_bound signed negative in
+        (bound_fits signed negative, (sym bound.0, sym bound.1))
+
+-- ## Shifts
+
+-- The four words that the result is a window on.
+abbrev laid_out : BinaryOp → ℤ → ℤ
+laid_out (shl _) n = n *ℤ pos (2 ^ 128)
+laid_out (shr _) n = n
+laid_out _ n = pos (modulo n (2 ^ 128) * 2 ^ 128 + modulo n (2 ^ 128))
+
+raised_words : (n : ℤ)
+    → let it = n *ℤ pos (2 ^ 128) in
+      (0 ≡ word it 0) × (0 ≡ word it 1) × (word n 0 ≡ word it 2) × (word n 1 ≡ word it 3)
+raised_words (pos _) = omega only
+raised_words (negsuc m) =
+    let same : negsuc m *ℤ pos (2 ^ 128) ≡ negsuc (m * 2 ^ 128 + (2 ^ 128 - 1)) =
+      eq_of_parts _ _ (omega only integers) in
+    rw same (omega only)
+
+doubled_words : (n : ℤ)
+    → let it = pos (modulo n (2 ^ 128) * 2 ^ 128 + modulo n (2 ^ 128)) in
+      (word n 0 ≡ word it 0)
+      × (word n 1 ≡ word it 1)
+      × (word n 0 ≡ word it 2)
+      × (word n 1 ≡ word it 3)
+doubled_words n = omega only (halves n, modulo-lt (2 ^ 128) (omega only) n)
+
+laid_out_words : (operator : BinaryOp) (n : ℤ)
+    → let it = laid_out operator n in
+      (cond (is_shl operator) 0 (word n 0) ≡ word it 0)
+      × (cond (is_shl operator) 0 (word n 1) ≡ word it 1)
+      × (cond (not (is_shr operator)) (word n 0) (word n 2) ≡ word it 2)
+      × (cond (not (is_shr operator)) (word n 1) (word n 3) ≡ word it 3)
+laid_out_words (shl _) n = raised_words n
+laid_out_words (shr _) _ = (refl, refl, refl, refl)
+laid_out_words _ n = doubled_words n
+
+abbrev pub window : (to_the_left : Bool) → ℤ → (amount : ℕ) → ℤ
+window to_the_left n amount = floor_div n (2 ^ cond to_the_left (128 - amount) amount)
+
+abbrev SameWords : ℤ → ℤ → Type 0
+SameWords a b = (word a 0 ≡ word b 0) × (word a 1 ≡ word b 1)
+
+rotated_words : (x amount : ℕ)
+    → x < 2 ^ 128
+    → amount ≤ 128
+    → SameWords (pos ((x * 2 ^ 128 + x) / 2 ^ amount)) (pos (rotated_right 128 x amount))
+rotated_words x amount is_small is_short =
+    same_halves (pos ((x * 2 ^ 128 + x) / 2 ^ amount)) (pos (rotated_right 128 x amount))
+      (rw (rotated_by_window 128 x amount is_small is_short) (omega only))
+
+whole_turn : (x amount : ℕ)
+    → x < 2 ^ 128
+    → amount < 128
+    → rotated_right 128 x (128 - amount) ≡ rotated_right 128 x ((128 - amount) % 128)
+whole_turn x zero is_small _ =
+    rotated_by_window 128 x 128 is_small (omega only)
+    ∙ omega only is_small
+    ∙ sym (rotated_by_window 128 x 0 is_small (omega only))
+whole_turn x (suc _) _ is_short = ap (rotated_right 128 x) (omega only is_short)
+
+is_window : (operator : BinaryOp) (n : ℤ) (amount : ℕ)
+    → amount < 128
+    → SameWords
+        (window (goes_left operator) (laid_out operator n) amount)
+        (shifted operator n amount)
+is_window (shl _) n amount is_short =
+    let whole : 128 ≡ amount + (128 - amount) = omega only is_short in
+    let same =
+      ap (λ it. floor_div (n *ℤ pos (2 ^ it)) (2 ^ (128 - amount))) whole
+      ∙ left_by_right n amount (128 - amount) in
+    (ap (λ it. word it 0) same, ap (λ it. word it 1) same)
+is_window (shr _) _ _ _ = (refl, refl)
+is_window rotate_left n amount is_short =
+    let is_small = modulo-lt (2 ^ 128) (omega only) n in
+    let (low, high) = rotated_words _ (128 - amount) is_small (omega only) in
+    let same = whole_turn _ amount is_small is_short in
+    (low ∙ ap (λ it. word (pos it) 0) same, high ∙ ap (λ it. word (pos it) 1) same)
+is_window _ n amount is_short =
+    rotated_words _ amount (modulo-lt (2 ^ 128) (omega only) n) (omega only is_short)
+
+-- The words below the window.
+abbrev skipped : (to_the_left : Bool) (amount : ℕ) → ℕ
+skipped to_the_left amount = cond to_the_left (1 - amount / 64) (amount / 64)
+
+skipped_by_bits : (to_the_left : Bool) (amount : ℕ)
+    → amount < 128
+    → (bit_xor (amount / 2 ^ (6 % 64)) (bit to_the_left) ≡ skipped to_the_left amount)
+      × (skipped to_the_left amount ≤ 1)
+skipped_by_bits to_the_left amount is_short =
+    by_half to_the_left (amount / 64) (omega only is_short)
+  where
+    by_half : (it : Bool) (half : ℕ)
+        → half < 2
+        → (bit_xor half (bit it) ≡ cond it (1 - half) half) × (cond it (1 - half) half ≤ 1)
+    by_half true zero _ = (refl, omega only)
+    by_half false zero _ = (refl, omega only)
+    by_half true (suc zero) _ = (refl, omega only)
+    by_half false (suc zero) _ = (refl, omega only)
+    by_half _ (suc (suc _)) never = absurd (omega only never)
+
+funneled_word : (to_the_left : Bool) (n : ℤ) (amount index : ℕ)
+    → amount < 128
+    → let first = skipped to_the_left amount + index in
+      funneled to_the_left 64 (word n (suc first)) (word n first) (amount % 64)
+      ≡ word (window to_the_left n amount) index
+funneled_word to_the_left n amount index is_short =
+    let first = skipped to_the_left amount + index in
+    let part = cond to_the_left (64 - amount % 64) (amount % 64) in
+    let parts : (it : Bool)
+        → (cond it (64 - amount % 64) (amount % 64) ≤ 64)
+          × (64 * skipped it amount + cond it (64 - amount % 64) (amount % 64)
+              ≡ cond it (128 - amount) amount) =
+      elim [ true ↦ omega only is_short | false ↦ omega only is_short ] in
+    ap (λ it. (word n (suc first) * 2 ^ 64 + it) / 2 ^ part % 2 ^ 64)
+      (mod-eq_of_lt (is_word n first))
+    ∙ sym (word_of_window n (skipped to_the_left amount) part index (parts to_the_left).0)
+    ∙ ap (λ it. word (floor_div n (2 ^ it)) index) (parts to_the_left).1
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {base : Register} {value : ℕ} {address : Address}
+    {start size : ℕ} (place : Place this h base value address start size)
+    (has_base : s.register base ≡ value) (has_pair : 16 ≤ size) where
+  run_store_when : (stores : Bool) {low high : ℕ}
+      → When stores (StorePair address) at from to
+      → HasPair start low high s.bytes
+      → ((bytes : ℕ → ℕ)
+          → Writes start 16 s.bytes bytes
+          → HasPair start
+              (cond stores (s.register Rax) low)
+              (cond stores (s.register Rdx) high)
+              bytes
+          → At aim tree h to (record s { bytes = bytes }))
+      → At aim tree h from s
+  run_store_when false code has rest =
+      at_address code (rest s.bytes (record { keeps = λ _ _. refl }) has)
+  run_store_when true code _ rest = assuming λ _ words.
+      run_store_pair place has_base has_pair code (
+        rest _ (pair_writes start _ _ s.bytes)
+          (pair_loads start _ _ s.bytes (words.register Rax, words.register Rdx)))
+
+  run_funnel_pair : (to_the_left : Bool) {low high : ℕ}
+      → (LoadPair address ▹ Funnel to_the_left (an_int u64)) at from to
+      → (set_register Rax low s).register base ≡ s.register base
+      → HasPair start low high s.bytes
+      → ((t : Core)
+          → Changes [ Rax, Rcx, Rdx ] s t
+          → t.register Rax ≡ funneled to_the_left 64 high low (s.register Rcx % 64)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_funnel_pair to_the_left code same has rest =
+      run_load_pair place has_base has_pair _ _ code.first same has (
+        run_funnel at to to_the_left u64 code.rest tt (omega only) λ t changes is_funneled.
+          assuming λ _ words.
+            rest t
+              (record {
+                keeps = changes.keeps;
+                others = λ r is_other. changes.others r is_other ∙ grind_qf only is_other;
+              })
+              (sym (mod-eq_of_lt (words.register Rax)) ∙ is_funneled))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} (depth : ℕ) (room : Room this h depth)
+    (has_rbp : s.register Rbp ≡ frame_base this) where
+  pub run_widen_in : (signed : Bool) (n : ℤ)
+      → Widen this.plan depth signed at from to
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → EndsAt signed 1 n
+      → ((t : Core)
+          → Stores (start_of this depth) 32 [ Rsi ] s t
+          → HasSlots (start_of this depth) 4 (word n) t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_widen_in signed n code has_words ends rest =
+      let start = start_of this depth in
+      let place = room.place (widened depth) 32 (deeper_bound depth 32, code.first.fact) in
+      let low = with_pair start (s.register Rax) (s.register Rdx) s.bytes in
+      let filling = fill signed (s.register Rdx) in
+      let fills : (index : ℕ) → filling ≡ word n (2 + index) =
+        λ index. ap (fill signed) has_words.1 ∙ sym (filled signed 1 n ends index) in
+      let is_small : filling < 2 ^ 64 = omega only (fills 0, is_word n (2 + 0)) in
+      let upper = pair_writes (start + 16) filling filling low in
+      at_address code.first.code (
+        run_store_pair place has_rbp (omega only) code.rest.first (
+          run_sign_of at _ Rsi Rdx signed code.rest.rest.first λ flags.
+            run_store (part_of place 16 (start + 16) 8 (omega only)) has_rbp
+              code.rest.rest.rest.first (omega only)
+              (run_store (part_of place 24 (start + 16 + 8) 8 (omega only)) has_rbp
+                code.rest.rest.rest.rest (omega only)
+                (rest _
+                  (record {
+                    keeps = refl;
+                    others = λ r is_other. grind_qf only is_other;
+                    writes =
+                        writes_more start 32 (pair_writes start _ _ s.bytes) upper (omega only);
+                  })
+                  (of_pairs (word n)
+                    (still_pair upper (omega only) (
+                      pair_loads start _ _ s.bytes
+                        (omega only (has_words, is_word n 0, is_word n 1))))
+                    (pair_loads (start + 16) filling filling low (is_small, is_small))
+                    (has_words.0, has_words.1, fills 0, fills 1))))))
+
+  run_clear_when : (clears : Bool) {low high : ℕ}
+      → When clears
+          (Is (Mov Rax (small 0)) ▹ Is (Mov Rdx (small 0)) ▹ StorePair (four_words depth))
+          at from to
+      → widened depth ≤ this.plan.greatest_depth
+      → HasPair (start_of this depth) low high s.bytes
+      → ((t : Core)
+          → Stores (start_of this depth) 16 [ Rax, Rdx ] s t
+          → HasPair (start_of this depth) (cond clears 0 low) (cond clears 0 high) t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_clear_when false code _ has rest = at_address code (
+      rest s
+        (record { keeps = refl; others = λ _ _. refl; writes = record { keeps = λ _ _. refl } })
+        has)
+  run_clear_when true code has_room _ rest = go code.first tt tt refl (
+      go code.rest.first tt tt refl (
+        run_store_pair (room.place (widened depth) 32 (deeper_bound depth 32, has_room)) has_rbp
+          (omega only) code.rest.rest
+          (rest _
+            (record {
+              keeps = refl;
+              others = λ r is_other. grind_qf only is_other;
+              writes = pair_writes _ 0 0 s.bytes;
+            })
+            (pair_loads _ 0 0 s.bytes (omega only)))))
+
+  pub run_long_funnel : (to_the_left : Bool) (n : ℤ)
+      → LongFunnel this.plan (widened depth) to_the_left (four_words depth) at from to
+      → HasSlots (start_of this depth) 4 (word n) s.bytes
+      → s.register Rcx < 128
+      → ((t : Core)
+          → Spills this depth [ Rax, Rcx, Rdx, Rsi, Rdi ] s t
+          → HasWords (t.register Rax) (t.register Rdx) (window to_the_left n (s.register Rcx))
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_long_funnel to_the_left n code has is_short rest =
+      let amount = s.register Rcx in
+      let start = start_of this depth in
+      let (is_skipped, is_few) = skipped_by_bits to_the_left amount is_short in
+      let count = skipped to_the_left amount in
+      let spill = code.rest.rest.rest.rest.rest in
+      let first = spill.rest in
+      let second = first.rest.rest.rest.rest in
+      let down = deeper (widened depth) 8 8 in
+      let depths : (depth + 32 ≤ widened depth)
+          × (widened depth + 8 ≤ down)
+          × (down ≤ this.plan.greatest_depth) =
+        (deeper_bound depth 32, deeper_bound (widened depth) 8, spill.first.fact) in
+      let saved = room.place down 8 (omega only depths) in
+      let three =
+        moved_up (room.place (widened depth) 32 (omega only depths)) Rsi (8 * count) 24
+          (omega only (is_few, room.is_inside)) in
+      let writes = stored_writes 8 (frame_base this - down) amount s.bytes in
+      let still = still_has writes (omega only (depths, room.is_inside)) has in
+      let base = wrap (
+        wrap (bit_xor (amount / 2 ^ (6 % 64)) (bit to_the_left) * 2 ^ (3 % 64))
+        + s.register Rbp
+        + 0) in
+      let has_base : base ≡ frame_base this + 8 * count =
+        omega only (is_skipped, is_few, has_rbp, room.is_inside) in
+      go code.first tt tt refl (
+        go code.rest.first tt tt refl (
+          go code.rest.rest.first tt tt refl (
+            go code.rest.rest.rest.first tt tt refl (
+              go code.rest.rest.rest.rest.first tt tt refl (
+                run_store saved has_rbp spill.first.code (omega only) (
+                  run_funnel_pair at _ (part_of three 8 (start + 8 * (count + 1)) 16 (omega only))
+                    has_base (omega only) to_the_left
+                    (record { middle = _; first = first.first; rest = first.rest.first }) refl
+                    (pair_at still (count + 1) _ (omega only is_few))
+                    λ t changes is_high.
+                      let same = same_bytes changes in
+                      go first.rest.rest.first tt tt refl (
+                        run_load saved (changes.others Rbp refl ∙ has_rbp) amount
+                          first.rest.rest.rest.first (omega only)
+                          (ap (load 8 (frame_base this - down)) same
+                            ∙ load_stored _ amount s.bytes (omega only is_short))
+                          (run_funnel_pair at _ three (changes.others Rsi refl ∙ has_base)
+                            (omega only) to_the_left
+                            (record { middle = _; first = second.first; rest = second.rest.first })
+                            refl
+                            (subst⁻¹ (HasPair _ _ _) same
+                              (pair_at still (count + 0) _ (omega only is_few)))
+                            λ u again is_low. go second.rest.rest tt tt refl (
+                              rest _
+                                (spills_of this depth
+                                  (record {
+                                    keeps =
+                                        again.keeps
+                                        ∙ changes.keeps
+                                        ∙ ap (λ bytes. record (kept s) { bytes = bytes })
+                                            (sym (same_bytes again ∙ same));
+                                    others = λ r is_other.
+                                        grind_qf only (is_other, changes.others r, again.others r);
+                                    writes =
+                                        subst⁻¹ (Writes (frame_base this - down) 8 s.bytes)
+                                          (same_bytes again ∙ same) writes;
+                                  })
+                                  (omega only (depths, room.is_inside)))
+                                (is_low ∙ funneled_word to_the_left n amount 0 is_short,
+                                  again.others Rdi refl
+                                    ∙ is_high
+                                    ∙ funneled_word to_the_left n amount 1 is_short))))))))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (depth : ℕ)
+    (is_deep : scope.depth ≤ depth) where
+  pub run_widen : (signed : Bool) (n : ℤ)
+      → Widen this.plan depth signed at from to
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → EndsAt signed 1 n
+      → ((t : Core)
+          → Spills this depth [ Rsi ] s t
+          → IsWidened this depth n t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_widen signed n code has_words ends rest = assuming λ well_formed _.
+      let room = room_of ready well_formed depth is_deep in
+      run_widen_in at to depth room ready.has_rbp signed n code has_words ends λ t stores has.
+        rest t
+          (spills_of this depth stores
+            (omega only (room.is_inside, code.first.fact, deeper_bound depth 32)))
+          (record { has_room = code.first.fact; each = has.each })
+
+  pub run_load_widened : (n : ℤ)
+      → LoadPair (four_words depth) at from to
+      → IsWidened this depth n s.bytes
+      → At aim tree h to (set_register Rdx (word n 1) (set_register Rax (word n 0) s))
+      → At aim tree h from s
+  run_load_widened n code is_widened rest = assuming λ well_formed _.
+      let room = room_of ready well_formed depth is_deep in
+      let has : HasSlots (start_of this depth) 4 (word n) s.bytes = record {
+        each = is_widened.each;
+      } in
+      run_load_pair (room.place (widened depth) 32 (deeper_bound depth 32, is_widened.has_room))
+        ready.has_rbp (omega only) _ _ code refl (pair_at has 0 _ (omega only)) rest
+
+  pub run_narrow_long : (mode : Mode) (signed read_signed : Bool) (exact : ℤ) (result : Value)
+      → NarrowLong (four_words depth) mode signed read_signed at from to
+      → IsWidened this depth exact s.bytes
+      → EndsAt read_signed 3 exact
+      → (signed ≡ true → read_signed ≡ false → word exact 3 < 2 ^ 63)
+      → int_result mode (long signed) exact ≡ some result
+      → WithPair scope locals h aim tree to result
+      → At aim tree h from s
+  run_narrow_long any_nan _ _ _ _ _ _ _ _ gives _ = absurd (cc only gives)
+  run_narrow_long wrapping signed _ exact _ code is_widened _ _ gives rest =
+      let wrapped = Operators.wrap (long signed) exact in
+      let same = wrapped_halves signed exact in
+      run_load_widened exact code is_widened (
+        rest _ ready (
+          gives_long _ _ _ signed wrapped _ gives (fits-wrap (long signed) exact)
+            (sym same.0, sym same.1)))
+  run_narrow_long strict signed _ exact result code is_widened _ _ gives rest =
+      let by_fit : (does_fit : Bool)
+          → fits (long signed) exact ≡ does_fit
+          → only_if does_fit (int (long signed) exact) ≡ some result
+          → InPair (PublicIn this h.shared) (word exact 0) (word exact 1) result =
+        elim [
+          | true ↦ λ test same. gives_long _ _ _ signed exact result same test (refl, refl)
+          | false ↦ λ _ never. absurd (cc only never)
+        ] in
+      run_load_widened exact code is_widened (rest _ ready (by_fit _ refl gives))
+  run_narrow_long saturating signed read_signed exact _ code is_widened ends is_small gives rest =
+      assuming λ well_formed _.
+        let room = room_of ready well_formed depth is_deep in
+        let start = start_of this depth in
+        let place = room.place (widened depth) 32 (deeper_bound depth 32, is_widened.has_room) in
+        let has : HasSlots start 4 (word exact) s.bytes = record { each = is_widened.each } in
+        let third = part_of place 16 (start + 16) 8 (omega only) in
+        let fourth = part_of place 24 (start + 24) 8 (omega only) in
+        let masks = code.rest.rest.rest.rest in
+        let tests = masks.rest.first in
+        let (does_fit, has_words) = clamped_words signed read_signed exact ends is_small in
+        let mask_is_word : (it : Bool) → cond it (2 ^ 63) 0 < 2 ^ 64 = elim [
+          | true ↦ omega only
+          | false ↦ omega only
+        ] in
+        run_load fourth ready.has_rbp (word exact 3) code.first (omega only)
+          (has.each 3 (omega only))
+          (run_sign_of at _ R8 Rcx read_signed code.rest.first λ _.
+            go code.rest.rest.first tt tt refl (
+              go code.rest.rest.rest.first tt tt refl (
+                run_mask at _ Xor R9 _ masks.first (mask_is_word signed) (λ _ _. tt)
+                  λ _.
+                    run_load_pair place ready.has_rbp (omega only) _ _ tests.first refl
+                      (pair_at has 0 _ (omega only))
+                      (run_sign_of at _ Rsi Rdx signed tests.rest.first λ _.
+                        go tests.rest.rest.first tt tt refl (
+                          run_on_slot third ready.has_rbp (word exact 2) tests.rest.rest.rest.first
+                            (omega only) (has.each 2 (omega only)) tt
+                            (run_on_slot fourth ready.has_rbp (word exact 3)
+                              tests.rest.rest.rest.rest.first (omega only) (has.each 3 (omega only))
+                              tt
+                              (go tests.rest.rest.rest.rest.rest tt tt refl (
+                                go masks.rest.rest.first refl tt refl (
+                                  go masks.rest.rest.rest refl tt refl (
+                                    rest _ ready (
+                                      gives_long _ _ _ signed _ _ gives does_fit
+                                        has_words)))))))))))
+
+  pub run_long_shift : (operator : BinaryOp) (signed : Bool) (n : ℤ)
+      → LongShift this.plan depth operator signed at from to
+      → HasWords (s.register Rax) (s.register Rdx) n
+      → EndsAt signed 1 n
+      → s.register Rcx < 128
+      → ((t : Core)
+          → Spills this depth [ Rax, Rcx, Rdx, Rsi, Rdi ] s t
+          → HasWords (t.register Rax) (t.register Rdx) (shifted operator n (s.register Rcx))
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_long_shift operator signed n code has_words ends is_short rest = assuming λ well_formed _.
+      let room = room_of ready well_formed depth is_deep in
+      let start = start_of this depth in
+      let has_room = code.first.first.fact in
+      let place = room.place (widened depth) 32 (deeper_bound depth 32, has_room) in
+      let all : List Register = [ Rax, Rcx, Rdx, Rsi, Rdi ] in
+      run_widen_in at _ depth room ready.has_rbp signed n code.first has_words ends λ t widens has.
+        let has_rbp = same_rbp widens ∙ ready.has_rbp in
+        run_store_when at _ (part_of place 16 (start + 16) 16 (omega only)) has_rbp (omega only)
+          (not (is_shr operator)) code.rest.first (pair_at has 2 _ (omega only))
+          λ bytes doubles upper.
+            let u = record t { bytes = bytes } in
+            run_clear_when at _ {s = u} depth room has_rbp (is_shl operator) code.rest.rest.first
+              has_room (still_pair doubles (omega only) (pair_at has 0 _ (omega only)))
+              λ v clears lower.
+                let stores =
+                  then_stores start 32 [ Rax, Rdx, Rsi ]
+                    (then_stores {second = []} {u = u} start 32 [ Rsi ] widens
+                      (record { keeps = refl; others = λ _ _. refl; writes = doubles }) (omega only)
+                      λ _ is_other. (is_other, refl))
+                    clears (omega only) λ _ is_other. grind_qf only is_other in
+                let words = laid_out_words operator n in
+                let has_amount = stores.others Rcx refl in
+                run_long_funnel at to depth room (same_rbp clears ∙ has_rbp) (goes_left operator)
+                  (laid_out operator n) code.rest.rest.rest
+                  (of_pairs _ lower (still_pair clears.writes (omega only) upper) (words.0, words.1,
+                    ap (λ it. cond (not (is_shr operator)) it (word n 2))
+                        (widens.others Rax refl ∙ has_words.0)
+                      ∙ words.2,
+                    ap (λ it. cond (not (is_shr operator)) it (word n 3))
+                        (widens.others Rdx refl ∙ has_words.1)
+                      ∙ words.3))
+                  (omega only (has_amount, is_short))
+                  λ last spills (low, high).
+                    let same = is_window operator n (s.register Rcx) is_short in
+                    let at_amount = λ (index : ℕ).
+                      ap (λ it. word (window (goes_left operator) (laid_out operator n) it) index)
+                        has_amount in
+                    rest last
+                      (then_spills this depth all
+                        (spills_of this depth stores
+                          (omega only (room.is_inside, has_room, deeper_bound depth 32)))
+                        spills λ _ is_other. grind_qf only is_other)
+                      (low ∙ at_amount 0 ∙ same.0, high ∙ at_amount 1 ∙ same.1)

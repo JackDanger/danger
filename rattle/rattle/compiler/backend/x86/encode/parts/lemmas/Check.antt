@@ -1,0 +1,325 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A form is proved by running the decoder's lines on its parts.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.machine.types use Float, FloatUn, Size, Width
+from Rattle.parts.specs.Lay use lay, lay_operands, lay_tail
+from Rattle.parts.specs.Lemmas.Head use head_ok, opcode_fits
+from Rattle.parts.specs.Lemmas.View use Known, Knows, valid, view, view_bytes
+from Rattle.parts.specs.Spells use Real
+from Rattle.parts.types use Operands, Parts
+from Rattle.x64.specs.Needs use Has
+from Rattle.x64.specs.Operand use byte
+from Rattle.x64.types use
+    AluOp, BitOp, BitsOp, Coding, Cond, FloatOp, Narrow, ShiftOp, SyncOp, ThreeOp, UnaryOp, WideOp,
+    vector-FloatLaneOp as FloatLaneOp, vector-LaneOp as LaneOp, vector-Mix as Mix,
+    vector-PackedOp as PackedOp, vector-Whole as Whole
+from RattleLists.Cases use both_true, both_true as and_right, by_test
+from RattleX86Decoding.Decoding use Decodes
+from RattleX86Decoding.Proofs.Simulation use decodes_as_simulated, simulate
+from RattleX86Decoding.Readers use Outcome, everywhere, provided
+from X86.Config.Config use CpuModel
+from X86.Config.Feature use Feature
+from X86.Init use decide, of_decide
+from X86.Proofs.Encode.Feed use Parser-feed
+from X86.Std.List use any, range'
+from X86.Syntax.Instr use Instr
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- what was read, and what should be
+abbrev pub Claim : Type 0
+Claim = Outcome Instr × Outcome Instr
+
+pub record Holds (x : Claim) : Type 0 where
+  pub out : x.0 ≡ x.1
+
+abbrev pub holds : {x : Claim} → x.0 ≡ x.1 → Holds x
+holds e = record { out = e }
+
+abbrev pub is_missing : Operands → Bool
+is_missing Operands.Missing = true
+is_missing _ = false
+
+unfoldable pub claim : CpuModel → Bool → List Feature → Known → Parts → Instr → Claim
+claim c apx fs K p j = elim (is_missing p.operands) [
+  | true ↦ (Outcome.unknown, Outcome.unknown)
+  | false ↦
+      let o = provided (opcode_fits p.operands p.opcode) λ _. simulate (view c apx fs K p) in
+      (o, everywhere j o)
+]
+
+there : (ops : Operands) → Real ops → is_missing ops ≡ false
+there Operands.Missing h = absurd h
+there ops h = refl
+
+length-map : (l : List ℕ) → length (map byte l) ≡ length l
+length-map [] = refl
+length-map (x ∷ l) = ap suc (length-map l)
+
+passes : (test : Bool) (outcome : Outcome Instr) (j : Instr)
+    → (provided test λ _. outcome) ≡ everywhere j (provided test λ _. outcome)
+    → (test ≡ true) × (outcome ≡ everywhere j outcome)
+passes true _ _ same = (refl, same)
+passes false _ _ same = absurd cc
+
+pub checked : (c : CpuModel) (fs : List Feature) (K : Known) (p : Parts) (j : Instr)
+    → ((apx : Bool) → Holds (claim c apx fs K p j))
+    → Real p.operands
+    → Knows K p
+    → Has c fs
+    → length (lay p []) ≤ 15
+    → Decodes c (map byte (lay p [])) j
+unfolding claim
+checked c fs K p j h real k has len = record {
+  out = λ apx.
+      let V = view c apx fs K p in
+      let x =
+        passes (opcode_fits p.operands p.opcode) (simulate V) j
+          (rw (there p.operands real) at (h apx)).out in
+      decodes_as_simulated V (valid c apx fs K p real k has) _ j (rw length-map len)
+        (head_ok c apx p.prefix p.force_rex p.rex_w p.operands p.opcode
+            (lay_operands p.operands (lay_tail p.tail [])) real x.0
+          ∙ ap (λ rest. some (V.head, rest)) (sym (view_bytes c apx fs K p)))
+        x.1;
+}
+
+-- ---- many claims at once
+
+infixr 5 ◌&◌
+abbrev pub ◌&◌ : Claim → Claim → Claim
+x & y = (Outcome.either x.0 y.0, Outcome.either x.1 y.1)
+
+left : (x y : Claim) → Holds (x & y) → Holds x
+left x y h = holds (cc h.out)
+
+right : (x y : Claim) → Holds (x & y) → Holds y
+right x y h = holds (cc h.out)
+
+abbrev pub over : {A : Type 0} → List A → (A → Claim) → Claim
+over [] f = (Outcome.unknown, Outcome.unknown)
+over (x ∷ l) f = f x & over l f
+
+pub record Listed (A : Type 0) : Type 0 where
+  pub all : List A
+  pub same : Discrete A
+  pub has : (a : A) → any all (λ x. decide (same x a)) ≡ true
+
+among : {A : Type 0} (f : A → Claim) (a : A) (t : A → Bool)
+    → ((x : A) → t x ≡ true → x ≡ a)
+    → (l : List A) → any l t ≡ true
+    → Holds (over l f)
+    → Holds (f a)
+among f a t s [] e h = cc
+among f a t s (x ∷ l) e h =
+    by_test (t x) (λ y. subst (λ z. Holds (f z)) (s x y) (left _ _ h))
+      λ n. among f a t s l (rw n at e) (right _ _ h)
+
+abbrev pub each : {A : Type 0} ⦃l : Listed A⦄ → (A → Claim) → Claim
+each ⦃l⦄ f = over l.all f
+
+pub all1 : {A : Type 0} ⦃l : Listed A⦄ (f : A → Claim) → Holds (each f) → (a : A) → Holds (f a)
+all1 ⦃l⦄ f h a = among f a _ (λ x. of_decide (l.same x a)) l.all (l.has a) h
+
+pub all2 : {A B : Type 0} ⦃l : Listed A⦄ ⦃m : Listed B⦄ (f : A → B → Claim)
+    → Holds (each ⦃l = l⦄ λ a. each ⦃l = m⦄ (f a))
+    → (a : A) (b : B) → Holds (f a b)
+all2 ⦃l⦄ ⦃m⦄ f h a = all1 ⦃l = m⦄ (f a) (all1 ⦃l = l⦄ (λ x. each ⦃l = m⦄ (f x)) h a)
+
+pub all3 : {A B D : Type 0} ⦃l : Listed A⦄ ⦃m : Listed B⦄ ⦃n : Listed D⦄ (f : A → B → D → Claim)
+    → Holds (each ⦃l = l⦄ λ a. each ⦃l = m⦄ λ b. each ⦃l = n⦄ (f a b))
+    → (a : A) (b : B) (d : D) → Holds (f a b d)
+all3 ⦃l⦄ ⦃m⦄ ⦃n⦄ f h a b =
+    all1 ⦃l = n⦄ (f a b) (all2 ⦃l = l⦄ ⦃m = m⦄ (λ x y. each ⦃l = n⦄ (f x y)) h a b)
+
+from : (f : ℕ → Claim) (n s k : ℕ) → Holds (over (range' s n) f) → k < n → Holds (f (s + k))
+from f zero s k h lt = absurd omega
+from f (suc n) s zero h lt = subst (λ z. Holds (f z)) omega (left _ _ h)
+from f (suc n) s (suc k) h lt =
+    subst (λ z. Holds (f z)) omega (from f n (suc s) k (right _ _ h) omega)
+
+pub below : (n : ℕ) (f : ℕ → Claim) → Holds (over (range' 0 n) f) → (k : ℕ) → k < n → Holds (f k)
+below n f h k lt = subst (λ z. Holds (f z)) omega (from f n 0 k h lt)
+
+instance abbrev pub bools : Listed Bool
+bools = record { all = [ true, false ]; same = hlevel; has = elim [ true ↦ refl | false ↦ refl ] }
+
+instance abbrev pub widths : Listed Width
+widths = record {
+  all = [ Width.W8, Width.W16, Width.W32, Width.W64 ];
+  same = hlevel;
+  has = elim [ Width.W8 ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub sizes : Listed Size
+sizes = record {
+  all = [ Size.S32, Size.S64 ];
+  same = hlevel;
+  has = elim [ Size.S32 ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub floats : Listed Float
+floats = record {
+  all = [ Float.F32, Float.F64 ];
+  same = hlevel;
+  has = elim [ Float.F32 ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub mixes : Listed Mix
+mixes = record {
+  all = [ Mix.Singles, Mix.Doubles, Mix.Tops ];
+  same = hlevel;
+  has = elim [ Mix.Singles ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub float_uns : Listed FloatUn
+float_uns = record {
+  all = [ FloatUn.Sqrt, FloatUn.Trunc, FloatUn.Floor, FloatUn.Ceil, FloatUn.Round,
+      FloatUn.RoundEven ];
+  same = hlevel;
+  has = elim [ FloatUn.Sqrt ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub narrows : Listed Narrow
+narrows = record {
+  all = [ Narrow.N8, Narrow.N16 ];
+  same = hlevel;
+  has = elim [ Narrow.N8 ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub conds : Listed Cond
+conds = record {
+  all = [ Cond.O, Cond.No, Cond.B, Cond.Ae, Cond.E, Cond.Ne, Cond.Be, Cond.A, Cond.S, Cond.Ns,
+      Cond.P, Cond.Np, Cond.L, Cond.Ge, Cond.Le, Cond.G ];
+  same = hlevel;
+  has = elim [ Cond.O ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub alu_ops : Listed AluOp
+alu_ops = record {
+  all = [ AluOp.Add, AluOp.Or, AluOp.And, AluOp.Sub, AluOp.Xor, AluOp.Cmp, AluOp.Adc, AluOp.Sbb ];
+  same = hlevel;
+  has = elim [ AluOp.Add ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub unary_ops : Listed UnaryOp
+unary_ops = record {
+  all = [ UnaryOp.Not, UnaryOp.Neg, UnaryOp.Swap, UnaryOp.Inc, UnaryOp.Dec ];
+  same = hlevel;
+  has = elim [ UnaryOp.Not ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub shift_ops : Listed ShiftOp
+shift_ops = record {
+  all = [ ShiftOp.Rol, ShiftOp.Shl, ShiftOp.Shr, ShiftOp.Sar ];
+  same = hlevel;
+  has = elim [ ShiftOp.Rol ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub bit_ops : Listed BitOp
+bit_ops = record {
+  all = [ BitOp.Test, BitOp.Set, BitOp.Flip ];
+  same = hlevel;
+  has = elim [ BitOp.Test ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub wide_ops : Listed WideOp
+wide_ops = record {
+  all = [ WideOp.Mul, WideOp.Div, WideOp.Idiv, WideOp.Imul ];
+  same = hlevel;
+  has = elim [ WideOp.Mul ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub sync_ops : Listed SyncOp
+sync_ops = record {
+  all = [ SyncOp.Load, SyncOp.Swap, SyncOp.Add, SyncOp.CompareSwap ];
+  same = hlevel;
+  has = elim [ SyncOp.Load ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub bits_ops : Listed BitsOp
+bits_ops = record {
+  all = [ BitsOp.Popcnt, BitsOp.Lzcnt, BitsOp.Tzcnt, BitsOp.Blsi, BitsOp.Blsr ];
+  same = hlevel;
+  has = elim [ BitsOp.Popcnt ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub three_ops : Listed ThreeOp
+three_ops = record {
+  all = [ ThreeOp.Andn, ThreeOp.Pdep, ThreeOp.Pext, ThreeOp.Shlx, ThreeOp.Shrx, ThreeOp.Sarx ];
+  same = hlevel;
+  has = elim [ ThreeOp.Andn ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub float_ops : Listed FloatOp
+float_ops = record {
+  all = [ FloatOp.Add, FloatOp.Mul, FloatOp.Sub, FloatOp.Div, FloatOp.Of FloatUn.Sqrt,
+      FloatOp.Of FloatUn.Trunc, FloatOp.Of FloatUn.Floor, FloatOp.Of FloatUn.Ceil,
+      FloatOp.Of FloatUn.Round, FloatOp.Of FloatUn.RoundEven ];
+  same = hlevel;
+  has = elim [ FloatOp.Of FloatUn.Sqrt ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub codings : Listed Coding
+codings = record {
+  all = [ Coding.Plain, Coding.Vex ];
+  same = hlevel;
+  has = elim [ Coding.Plain ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub lane_ops : Listed LaneOp
+lane_ops = record {
+  all = [ LaneOp.Add, LaneOp.Sub, LaneOp.Mul, LaneOp.Eq, LaneOp.Gt, LaneOp.MinSigned,
+      LaneOp.MaxSigned, LaneOp.MinUnsigned, LaneOp.MaxUnsigned, LaneOp.UnpackLow, LaneOp.UnpackHigh,
+      LaneOp.AddClamped, LaneOp.SubClamped, LaneOp.AddClampedSigned, LaneOp.SubClampedSigned,
+      LaneOp.Magnitude, LaneOp.Extend ];
+  same = hlevel;
+  has = elim [ LaneOp.Add ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub float_lane_ops : Listed FloatLaneOp
+float_lane_ops = record {
+  all = [ FloatLaneOp.Add, FloatLaneOp.Mul, FloatLaneOp.Sub, FloatLaneOp.Div, FloatLaneOp.Eq,
+      FloatLaneOp.Lt, FloatLaneOp.Le, FloatLaneOp.Ne, FloatLaneOp.Of FloatUn.Sqrt,
+      FloatLaneOp.Of FloatUn.Trunc, FloatLaneOp.Of FloatUn.Floor, FloatLaneOp.Of FloatUn.Ceil,
+      FloatLaneOp.Of FloatUn.Round, FloatLaneOp.Of FloatUn.RoundEven, FloatLaneOp.Min,
+      FloatLaneOp.Max ];
+  same = hlevel;
+  has = elim [ FloatLaneOp.Of FloatUn.Sqrt ↦ refl | _ ↦ refl ];
+}
+
+instance abbrev pub packed_ops : Listed PackedOp
+packed_ops = record {
+  all = [ PackedOp.Andps, PackedOp.Andnps, PackedOp.Orps, PackedOp.Xorps, PackedOp.Packsswb,
+      PackedOp.Packssdw, PackedOp.Packuswb, PackedOp.Packusdw, PackedOp.Pshufb, PackedOp.Pmulhuw,
+      PackedOp.Pmuludq, PackedOp.Pmaddwd, PackedOp.Psadbw, PackedOp.Cvtdq2ps, PackedOp.Pmulhw,
+      PackedOp.Cvttps2dq, PackedOp.Cvtps2pd, PackedOp.Cvtpd2ps, PackedOp.Cvtdq2pd,
+      PackedOp.Cvttpd2dq, PackedOp.Pmaddubsw, PackedOp.Pmuldq ];
+  same = hlevel;
+  has = elim [ PackedOp.Andps ↦ refl | _ ↦ refl ];
+}
+
+pub wholes : (f : Whole → Claim)
+    → Holds (each λ o. each λ w. f (Whole.Lanes o w))
+    → Holds (each λ o. each λ t. f (Whole.Floats o t))
+    → Holds (each λ o. f (Whole.Packed o))
+    → ((n : ℕ) → Holds (f (Whole.Align n)))
+    → Holds (each λ o. each λ w. f (Whole.ShiftBy o w) & f (Whole.ShiftAll o w))
+    → Holds (each λ w. f (Whole.Spread w))
+    → ((n : ℕ) → Holds (f (Whole.Clmul n)))
+    → (by : Whole) → Holds (f by)
+wholes f a b c d e g h (Whole.Lanes o w) = all2 (λ x y. f (Whole.Lanes x y)) a o w
+wholes f a b c d e g h (Whole.Floats o t) = all2 (λ x y. f (Whole.Floats x y)) b o t
+wholes f a b c d e g h (Whole.Packed o) = all1 (λ x. f (Whole.Packed x)) c o
+wholes f a b c d e g h (Whole.Align n) = d n
+wholes f a b c d e g h (Whole.ShiftBy o w) =
+    left _ _ (all2 (λ x y. f (Whole.ShiftBy x y) & f (Whole.ShiftAll x y)) e o w)
+wholes f a b c d e g h (Whole.ShiftAll o w) =
+    right _ _ (all2 (λ x y. f (Whole.ShiftBy x y) & f (Whole.ShiftAll x y)) e o w)
+wholes f a b c d e g h (Whole.Spread w) = all1 (λ x. f (Whole.Spread x)) g w
+wholes f a b c d e g h (Whole.Clmul n) = h n

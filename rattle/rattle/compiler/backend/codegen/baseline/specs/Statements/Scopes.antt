@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means to compile a statement, whose code depends on the scopes around it.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Assembler use Appends, ForEach, Fragment, Is, Label, Nothing, ◌▹◌
+from Rattle.assembler.types use
+    instruction-Address as Address, instruction-Instruction as Instruction,
+    instruction-Register as Register, instruction-Source as Source
+from Rattle.x64_backend.specs.Emits use Agrees, HasRoom
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_backend.types use scopes-Target as Target, statement-storage-Placing as Placing
+from Rattle.x64_refinement.specs.Internal.Codegen use StoreScalar
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, below
+use Rattle.x64_refinement.specs.Internal.Nesting as Spec
+from Rattle.x64_refinement.specs.Internal.Nesting use
+    BeginStorage, ExitTarget, Nesting, RestoreRsp, ResumeHere, past, past_body, past_statement,
+    saved_depth, with_placing
+from Rattle.x64_refinement.specs.Internal.Statement use
+    ArmsCode, BodyCode, CoroutineCode, StatementCode, SwitchCode, function_nesting
+from Rattle.x64_refinement.specs.Internal.Statement.Keys use JumpOnVariant
+from RattleDenotation.Coroutine use inside_arms
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Function, Local, Place, Statement
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use List, [], map, reverse, ◌∷◌
+use std.Option as Maybe
+from std.Option use Option, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub target_from : Target → ExitTarget
+target_from target = record { label = target.label; allocations = target.allocations }
+
+abbrev pub placing_from : Placing → Spec.Placing
+placing_from (Placing.InFixedPart size align) = Spec.in_fixed_part size align
+placing_from (Placing.BelowRsp term) = Spec.below_rsp term
+
+abbrev pub RestoreFrom : (saved : Option Address) → Fragment
+RestoreFrom (Some saved) = Is (Instruction.Mov Register.Rsp (Source.Mem saved))
+RestoreFrom _ = Nothing
+
+abbrev pub flatten : Option (Option Label) → Maybe.Option Label
+flatten (Some (Some label)) = Maybe.some label
+flatten _ = Maybe.none
+
+abbrev pub point_at : List (Option Label) → (number : ℕ) → Maybe.Option Label
+point_at points number = flatten (get_elem? points number)
+
+-- The default never matters, since each point that the pass reads is there.
+abbrev pub or_zero : Maybe.Option Label → Label
+or_zero (Maybe.some label) = label
+or_zero Maybe.none = 0
+
+pub record HasPoints (points : List (Option Label)) (count : ℕ) : Type 0 where
+  pub labels : List Label
+  pub are_all : points ≡ map Some labels
+  pub has_count : length labels ≡ count
+
+abbrev pub Scopes : Type 0
+Scopes = List Target × List Address
+
+pub record AreScopes (scopes : Scopes) (nesting : Nesting) : Type 0 where
+  pub targets : reverse (map target_from scopes.0) ≡ nesting.targets
+  pub allocations : scopes.1 ≡ map (below Register.Rbp) nesting.allocations
+
+mod _ (plan : Plan) where
+  -- The pass is at this depth, with these points to come.
+  pub record IsIn (nesting : Nesting) (pass : Codegen) : Type 0 where
+    pub agrees : Agrees plan pass
+    pub depth : pass.depth ≡ nesting.depth
+    pub resume_points :
+        (number : ℕ) → point_at pass.resume_points number ≡ nesting.resume_points number
+
+  pub record Moves (before after : Nesting) (old new : Codegen) (fragment : Fragment) : Type 0 where
+    pub arrives : IsIn before old → IsIn after new
+    pub keeps : IsIn before old → new.id ≡ old.id
+    pub appends :
+        IsIn before old → HasRoom plan new → HasRoom plan old × Appends old.asm new.asm fragment
+
+abbrev pub StorageCode : Plan → Nesting → (pointer : Local) → Placing → Body → Fragment
+StorageCode plan nesting pointer placing body =
+    BeginStorage plan nesting.depth (placing_from placing)
+    ▹ StoreScalar plan pointer
+    ▹ BodyCode plan (with_placing (placing_from placing) nesting) body
+    ▹ RestoreRsp (saved_depth nesting.depth (placing_from placing))
+
+mod _ (scopes : Scopes) (old new : Codegen) where
+  abbrev pub Compiles : (after : Nesting → Nesting) → (Plan → Nesting → Fragment) → Type 0
+  Compiles after fragment =
+      (plan : Plan) (nesting : Nesting)
+      → AreScopes scopes nesting
+      → Moves plan nesting (after nesting) old new (fragment plan nesting)
+
+  pub record CompilesStatement (statement : Statement) : Type 0 where
+    pub moves :
+        Compiles (past_statement statement) λ plan nesting. StatementCode plan nesting statement
+
+  pub record CompilesBody (body : Body) : Type 0 where
+    pub moves : Compiles (past_body body) λ plan nesting. BodyCode plan nesting body
+
+  pub record CompilesArms (default done : Label) (arms : Arms) (labels : List Label) : Type 0 where
+    pub moves :
+        Compiles
+          (past λ number. inside_arms number arms)
+          λ plan nesting. ArmsCode plan nesting default done arms labels
+
+  pub record CompilesKeyed (rvalue : Mir.Rvalue) (arms : Arms) : Type 0 where
+    pub moves : Compiles (past λ number. inside_arms number arms) λ plan nesting.
+        SwitchCode
+          (JumpOnVariant plan rvalue)
+          arms
+          λ default done. ArmsCode plan nesting default done arms
+
+  pub record CompilesStorage (pointer : Local) (placing : Placing) (body : Body) : Type 0 where
+    pub moves :
+        Compiles (past_body body) λ plan nesting. StorageCode plan nesting pointer placing body
+
+mod _ (old new : Codegen) where
+  pub record ResumesAt (number : ℕ) : Type 0 where
+    pub moves : (plan : Plan) (nesting : Nesting)
+        → Moves plan nesting
+            (past_statement (Mir.label number) nesting)
+            old new
+            (ResumeHere (nesting.resume_points number))
+
+  pub record BindsPoints (count : ℕ) : Type 0 where
+    pub moves : (plan : Plan) (nesting : Nesting)
+        → Moves plan nesting
+            (record nesting {
+              resume_points =
+                  λ number. cond (ltb number count) Maybe.none (nesting.resume_points number);
+            })
+            old new
+            (ForEach count λ number. ResumeHere (nesting.resume_points number))
+
+  pub record CompilesCoroutine (tag : Place) (local : Local) (count : ℕ) (body : Body)
+      : Type 0 where
+    pub labels : ℕ → Label
+    pub moves : (plan : Plan) (f : Function)
+        → (after : Nesting) × Moves plan (function_nesting plan) after old new (
+            CoroutineCode plan
+              (record {
+                function = record f { body = body };
+                tag = tag;
+                tag_local = local;
+                label_count = count;
+              })
+              labels)

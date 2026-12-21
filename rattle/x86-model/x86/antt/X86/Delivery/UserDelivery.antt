@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Receiving user interrupts. A notification moves the posted vectors from the descriptor to the
+-- processor, and delivery hands the highest one to the handler. SDM 3A 9.4.2 and 9.5.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size32Up}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Delivery.Delivery
+use X86.Init.{
+  List, Option, [], addBits, eqBits, eqOption, false, none, some, subBits, true, if◌then◌else◌,
+  ~~~◌, ◌#◌, ◌&&&◌, ◌+◌, ◌-◌, ◌==◌, ◌|||◌, ◌∷◌,
+}
+use X86.Machine.Guest.GuestNotice.{GuestNotice}
+use X86.Machine.Prog.{Stop}
+use X86.Machine.Request.{Req}
+use X86.Sem.Access.{implicitRmw, locateLinear}
+use X86.Sem.Breakpoint.{watchingAccesses}
+use X86.Sem.ControlFlow.{addSsp, setTracker, storeShadow}
+use X86.Sem.Physical.{MoveSource}
+use X86.Sem.Progress.{unlessTrapped}
+use X86.Sem.Registers.{setGpr, setSystemFlags, setUintr, writeEoi}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, anyBool, ask, beforeFault, commit, maybe, modifyRegs, notifyHost, par, persist, pure, raise,
+  regs, stop, void, when, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{fillSlots, jump, moveStack, stackSlot}
+use X86.State.Apic.{VectorSet-highest}
+use X86.State.Cet.{Tracker}
+use X86.State.Interrupt.{ErrorCode-zero, ErrorIndex, Exception, Interrupt}
+use X86.State.Mode.{Regs-shadowActive}
+use X86.State.Regs
+use X86.State.Regs.{ExceptionClass, InterruptShadow, Regs}
+use X86.State.Regs.Gpr.{rsp}
+use X86.State.Translation.{AccessKind, Privilege}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Nat
+
+-- Breakpoints watch the accesses. FRED may report a fault as nested; SDM 3A 8.3 is silent.
+unfoldable pub asEvent : (m : Sem Unit) → Sem Unit
+asEvent m = beforeFault (watchingAccesses Choice.debugTrapsInexact m) do
+  when (← regs).cr4.fred (maybe (persist λ r. record r { delivering = some ExceptionClass.benign }))
+
+unfoldable pub updateOwn : (offset : Bits 64) (f : Bits 64 → Bits 64) → Sem (Bits 64)
+updateOwn offset f = do
+  r ← regs
+  loc ←
+      locateLinear r (r.uintr.upidAddr + offset) 8
+        (record { kind = AccessKind.write; privilege = Privilege.implicit; width = Size32Up.b64 })
+        (raise (Exception.generalProtection (record { index = ErrorIndex.none; external = true })))
+  implicitRmw loc f
+
+-- Clear the mark that a notification is on its way, then take the posted vectors.
+unfoldable pub collect : Sem Unit
+collect = do
+  void (updateOwn (0 # 64) λ x. Bits.setBit x 0 false)
+  posted ← updateOwn (8 # 64) λ _. 0 # 64
+  setUintr λ u. record u { uirr = u.uirr ||| posted }
+
+unfoldable pub stopAgain : Option Stop → Sem Unit
+stopAgain (some s) = do commit; stop s
+stopAgain none = pure tt
+
+-- A processor that had stopped stops again, as SDM 3A 9.5.2 says of HLT.
+unfoldable pub process : (stopped : Option Stop) → Sem Unit
+process stopped = do
+  notifyHost (GuestNotice.delivering (Interrupt.external (← regs).uintr.uinv) (← regs).rip)
+  asEvent collect
+  unlessTrapped anyBool (stopAgain stopped)
+
+-- The notification is normally in service at the APIC, and is ended there. SDM 3A 9.5.1 does not
+-- cover spurious interrupts or those of an external controller, which never enter service. They are
+-- delivered as usual, or processed with or without ending another interrupt.
+unfoldable pub notify : (stopped : Option Stop) → Sem Unit
+notify stopped = do
+  let vector = (← regs).uintr.uinv
+  if VectorSet-highest (← ask Req.readApic).isr == some vector
+      then do writeEoi; process stopped
+      else do
+        if (← anyBool)
+            then Delivery.run (Interrupt.external vector)
+            else do maybe writeEoi; process stopped
+
+-- The top of the handler's frame, aligned down to 16.
+unfoldable pub frameTop : (r : Regs) → Bits 64
+frameTop r =
+    let adjust = r.uintr.stackAdjust in
+    (if Bits.bit adjust 0 then adjust else Table.get r.gpr rsp - adjust) &&& ~~~ 15 # 64
+
+-- A tagged stack pointer may be refused.
+unfoldable pub enter : Sem Unit
+enter = do
+  r ← regs
+  let vector = Nat.log2 (Bits.toNat r.uintr.uirr)
+  let words : List (Bits 64) = [ Table.get r.gpr rsp, Regs.rflags r, r.rip, Bits.ofNat 64 vector ]
+  jump r.uintr.handler
+  when (Segmentation.tagged r (frameTop r - 8 # 64))
+      (maybe (raise (Exception.stackFault ErrorCode-zero)))
+  setGpr rsp (frameTop r)
+  void (
+      par
+        (fillSlots false (stackSlot 64) (List.map (λ w. pure (MoveSource.value w)) words) (pure tt))
+        (when (Regs-shadowActive r) (storeShadow (r.ssp - 8 # 64) r.rip)))
+  moveStack (BitVec.neg (32 # 64))
+  when (Regs-shadowActive r) (addSsp (BitVec.neg (8 # 64)))
+  setTracker Tracker.waiting
+  setUintr λ u. record u { uirr = Bits.setBit u.uirr vector false; uif = false }
+  setSystemFlags λ f. record f { tf = false; rf = false }
+  modifyRegs λ s. record s { interruptShadow = InterruptShadow.none }
+
+unfoldable pub run : Sem Unit
+run = do notifyHost GuestNotice.userInterrupt; asEvent enter

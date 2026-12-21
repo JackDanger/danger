@@ -1,0 +1,258 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the flags' sweep says of a Low function, block by block.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.types use Signatures
+from Rattle.low_func.specs.Named use CallFits
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Reg as XReg, Size, Width
+from Rattle.mid_flow.specs.Flow use first_at, len_at
+from Rattle.mid_flow.types use graph-Graph as FlowGraph
+from Rattle.std_lemmas.specs.Tagged use tag_of
+from Rattle.wide_low.specs.Graph use end_of
+from Rattle.wide_low.specs.Meaning use core, from_core, put
+from Rattle.wide_low.specs.TheConstants use BLOCKS, INSTS
+from Rattle.wide_low.types use Inst, Loc, Term
+from Rattle.wide_run.specs.Run use Mem as RunMem
+from Rattle.wide_x64_low.specs.Low use
+    Block as LowBlock, Func, LowEnd, LowInst, LowTerm, Regs, graph
+from Rattle.x64.specs.Meaning use exec_op
+from Rattle.x64.specs.Places use imm_val, imm_width
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Tags.Op use the_type as op-type
+from Rattle.x64.types use AluOp, BitOp, Imm, Op-Type as Op, Rm
+from Rattle.x64_select.types use
+    flags-FlagState as FlagState, flags-Scratch as FlagsScratch, flags-Side as FlagSide,
+    flags-Source as Source, reads-Reads as FlagReads
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Choose use apart
+from Rattle.x64_select_theory.specs.Swept use
+    Follows, Goes, Known, Reads, Says as FlagsSay, Side, Swept, Walk, added, compared, constant,
+    copied, end_reads, held, in_reg, nothing, op_reads, raised, reads, subtracted, tested, these,
+    unknown
+from RattleLemmas.Tests use Passes, is_one_of
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, Option as Option', none, some
+from std.Path use ◌≡◌
+
+abbrev pub side_in : FlagSide → Side
+side_in (FlagSide.Reg r) = in_reg r.n
+side_in (FlagSide.Constant n) = constant n
+
+abbrev pub known_of : FlagState → Known
+known_of FlagState.Nothing = unknown
+known_of (FlagState.Compared w a b) = compared w a.n (side_in b)
+known_of (FlagState.Tested w r wholly written) = tested w r.n wholly written
+known_of (FlagState.Copied a b) = copied a.n b.n
+known_of (FlagState.Subtracted w r a b) = subtracted w r.n a.n b.n
+known_of (FlagState.Added w r a b) = added w r.n a.n b.n
+known_of (FlagState.Held r) = held r.n
+known_of (FlagState.Raised r z) = raised r.n z.n
+
+abbrev pub reads_of : FlagReads → Reads
+reads_of r = these r.carry r.zero r.sign r.rest
+
+-- the second is said wherever the first is
+abbrev pub Weaker : Known → Known → Type 0
+Weaker k k' = (t : Regs) → FlagsSay k t → FlagsSay k' t
+
+abbrev pub FollowsIf : Known → LowInst → Option' FlagState → Type 0
+FollowsIf k i Option'.none = Unit {0}
+FollowsIf k i (Option'.some s) = Follows k i (known_of s)
+
+-- r took a sum, of which the side is a part
+abbrev pub Carries : Known → Width → XReg → FlagSide → Type 0
+Carries k w r part =
+    (a b c : XReg) × (k ≡ added w r.n a.n b.n) × (part ≡ FlagSide.Reg c) × ((c ≡ a) ⊎ (c ≡ b))
+
+-- the operation reads the bit that CF is said to hold, with a register that is said to hold 0
+abbrev pub AsksAgain : Known → Op → Type 0
+AsksAgain k op =
+    (r : XReg) × (z : XReg) × (s : Size) × (k ≡ raised r.n z.n) × (op ≡ Op.Bit BitOp.Test s r z)
+
+abbrev pub Unsaid : Known → XReg → Type 0
+Unsaid k r = (t : Regs) (v : ℕ) → FlagsSay k t → FlagsSay k (put t (Loc.Gpr r) v)
+
+abbrev pub SetBy : Op → Known → Type 0
+SetBy op k =
+    (t : Regs) (m : RunMem) (c : Core) → exec_op op (core t m) ≡ some c → FlagsSay k (from_core t c)
+
+abbrev pub KeepsFlags : Op → Type 0
+KeepsFlags op =
+    (t : Regs) (m : RunMem) (c : Core) → exec_op op (core t m) ≡ some c → c.flags ≡ t.flags
+
+abbrev pub no_block : LowBlock
+no_block = record {
+  insts = record { first = 0; len = 0 };
+  term = Term.Jmp (record { id = 0 });
+  depth = 0;
+}
+
+-- the block's rows from first on, and the block's end
+abbrev pub rows_from : Func → ℕ → ℕ → List LowInst
+rows_from f b first = rows f.insts (record {
+  first = first;
+  len = (get_or f.blocks b no_block).insts.first + (get_or f.blocks b no_block).insts.len - first;
+})
+
+abbrev pub end_at : Func → ℕ → LowEnd
+end_at f b = end_of f (get_or f.blocks b no_block).term
+
+-- f' is f with other rows
+abbrev pub with_insts : Func → List LowInst → Func
+with_insts f l = record {
+  id = f.id;
+  blocks = f.blocks;
+  nblocks = f.nblocks;
+  insts = l;
+  ninsts = f.ninsts;
+  cases = f.cases;
+  ncases = f.ncases;
+  nregs = f.nregs;
+  nxmms = f.nxmms;
+  outgoing = f.outgoing;
+  area = f.area;
+  full = f.full;
+}
+
+abbrev pub IsTable : LowTerm → Type 0
+IsTable (Term.Jmp l) = ⊥
+IsTable (Term.Jcc c a b) = ⊥
+IsTable (Term.JccEither c d a b) = ⊥
+IsTable (Term.Table i b t cases) = Unit {0}
+IsTable Term.Ret = ⊥
+IsTable Term.Trap = ⊥
+
+-- the walk of one block, from what is known at its start
+pub record BlockSwept (f f' : Func) (b : ℕ) (k left : Known) : Type 0 where
+  pub final : Known
+  pub walk :
+      Walk
+        (end_reads (end_at f b))
+        k
+        (rows_from f b (get_or f.blocks b no_block).insts.first)
+        (rows_from f' b (get_or f.blocks b no_block).insts.first)
+        final
+  pub says : (t : Regs) → FlagsSay final t → FlagsSay left t
+  pub table : IsTable (get_or f.blocks b no_block).term → left ≡ unknown
+  pub others : f' ≡ with_insts f f'.insts
+  pub outside : (r : ℕ)
+      → (r < (get_or f.blocks b no_block).insts.first)
+        ⊎ ((get_or f.blocks b no_block).insts.first + (get_or f.blocks b no_block).insts.len ≤ r)
+      → get_or f'.insts r Inst.Nop ≡ get_or f.insts r Inst.Nop
+
+-- a line that leaves the flags as they were
+abbrev pub FlagsStay : LowInst → Type 0
+FlagsStay Inst.Nop = Unit {0}
+FlagsStay (Inst.Op op) = KeepsFlags op
+FlagsStay (Inst.Move d s) = Unit {0}
+FlagsStay (Inst.Call g) = ⊥
+FlagsStay (Inst.Havoc d) = Unit {0}
+FlagsStay (Inst.Address d at) = Unit {0}
+
+-- What reads::writes_flags says of what a line reads of the flags before it. reads::before has arms
+-- of its own for Alu, AluTo, AluImm, Unary, Shift and ShiftCl.
+abbrev pub ReadsByCase {𝓁 ≥ 1} : Op → Type 0
+ReadsByCase op = Passes (is_one_of [ 8, 9, 10, 12, 13, 14 ] (tag_of (op-type {𝓁}) op))
+
+abbrev pub Chooses {𝓁 ≥ 1} : Op → Type 0
+Chooses op = Passes (is_one_of [ 19, 20 ] (tag_of (op-type {𝓁}) op))
+
+abbrev pub FlagsRead {𝓁 ≥ 1} : Op → Bool → Type 0
+FlagsRead op true = ((n : Reads) → op_reads op n ≡ nothing) ⊎ (ReadsByCase {𝓁}) op
+FlagsRead op false = ((n : Reads) → op_reads op n ≡ n) ⊎ (Chooses {𝓁}) op
+
+-- a block's rows lie in the table
+abbrev pub BlockIn : Func → ℕ → Type 0
+BlockIn f b =
+    (b < BLOCKS)
+    × ((get_or f.blocks b no_block).insts.first + (get_or f.blocks b no_block).insts.len ≤ INSTS)
+
+-- every call of a block has a signature that regs::writes can read
+abbrev pub RowsFit : Func → Signatures → ℕ → Type 0
+RowsFit f sigs b =
+    (r : ℕ)
+    → (get_or f.blocks b no_block).insts.first ≤ r
+    → r < (get_or f.blocks b no_block).insts.first + (get_or f.blocks b no_block).insts.len
+    → CallFits sigs (get_or f.insts r Inst.Nop)
+
+-- the one block that goes to a block, as flags::sole_source reads it from the graph
+abbrev pub sole_of : FlowGraph → ℕ → Option ℕ
+sole_of g x =
+    cond (eqb (len_at g x) 1) (some (get_or g.sources (first_at g x) (record { id = 0 })).id) none
+
+abbrev pub source_of : Source → Option ℕ
+source_of (Source.Sole b) = some b
+source_of Source.Many = none
+
+-- a block that has a sole source has this one
+abbrev pub Leads : FlowGraph → ℕ → ℕ → Type 0
+Leads g x b = (sole_of g x ≡ none) ⊎ (sole_of g x ≡ some b)
+
+-- what a block may start from: nothing, or what its sole source left, where that came first
+abbrev pub KnownFrom : FlowGraph → List FlagState → ℕ → ℕ → Known → Type 0
+KnownFrom g left x i k =
+    (k ≡ unknown)
+    ⊎ ((x ≢ 0)
+        × (s : ℕ) × (sole_of g x ≡ some s)
+        × (s < BLOCKS)
+        × (get_or g.rank s 0 < i)
+        × (k ≡ known_of (get_or left s FlagState.Nothing)))
+
+-- what flags::all_clear checks of a function
+pub record Clear (f : Func) (g : FlowGraph) (sigs : Signatures) (n : ℕ) : Type 0 where
+  pub fits : (b : ℕ)
+      → b < n
+      → (get_or f.blocks b no_block).insts.first + (get_or f.blocks b no_block).insts.len ≤ f.ninsts
+  pub apart : (a b : ℕ)
+      → a < b
+      → b < n
+      → (get_or f.blocks a no_block).insts.first + (get_or f.blocks a no_block).insts.len
+        ≤ (get_or f.blocks b no_block).insts.first
+  pub starts : (b : ℕ)
+      → b < n
+      → reads (rows_from f b (get_or f.blocks b no_block).insts.first) (end_at f b) ≡ nothing
+  pub goes : (b x : ℕ) → b < n → Goes (end_at f b) x → Leads g x b
+  pub calls : (b : ℕ) → b < n → RowsFit f sigs b
+
+abbrev pub SweptOr : Func → Func → Type 0
+SweptOr f f' = (graph f' ≡ graph f) ⊎ Swept (graph f) (graph f')
+
+abbrev pub FlagsSized : FlagsScratch → Type 0
+FlagsSized s = length s.left ≡ BLOCKS
+
+-- the general registers in a list of Low's locations
+abbrev pub gprs_of : List Loc → List ℕ
+gprs_of [] = []
+gprs_of (Loc.Gpr r ∷ ls) = r.n ∷ gprs_of ls
+gprs_of (Loc.Xmm x ∷ ls) = gprs_of ls
+gprs_of (Loc.In k ∷ ls) = gprs_of ls
+gprs_of (Loc.Out k ∷ ls) = gprs_of ls
+
+-- the flags' state after a comparison
+abbrev pub compared_state : Width → Rm → FlagSide → FlagState
+compared_state w (Rm.Reg a) b = FlagState.Compared w a b
+compared_state w (Rm.Mem m) b = FlagState.Nothing
+
+-- the comparison that a state of the flags names
+abbrev pub IsCompare : Op → Width → XReg → FlagSide → Type 0
+IsCompare op w a (FlagSide.Reg b) =
+    (op ≡ Op.Alu AluOp.Cmp w a (Rm.Reg b)) ⊎ (op ≡ Op.AluTo AluOp.Cmp w (Rm.Reg a) b)
+IsCompare op w a (FlagSide.Constant n) =
+    (i : Imm) × (op ≡ Op.AluImm AluOp.Cmp (Rm.Reg a) i) × (imm_val i ≡ n) × (width w ≡ imm_width i)
+
+-- an operation that the state calls compared or tested is the comparison or the test that it says
+abbrev pub StateShape : Op → FlagState → Type 0
+StateShape op FlagState.Nothing = Unit {0}
+StateShape op (FlagState.Compared w a b) = IsCompare op w a b
+StateShape op (FlagState.Tested w r wholly written) = Passes written ⊎ (op ≡ Op.Test w (Rm.Reg r) r)
+StateShape op (FlagState.Copied a b) = Unit {0}
+StateShape op (FlagState.Subtracted w r a b) = Unit {0}
+StateShape op (FlagState.Added w r a b) = Unit {0}
+StateShape op (FlagState.Held r) = Unit {0}
+StateShape op (FlagState.Raised r z) = Unit {0}

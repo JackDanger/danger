@@ -1,0 +1,270 @@
+// Modified by Anthropic, 2026-12-21
+// Modified by Jack Danger for Danger, 2026
+
+//! Places the fields of a struct, or of one variant of an enum.
+
+ghost { from Rattle.layout.specs.Internal.Composite use field_extents };
+ghost {
+  from Rattle.layout.specs.Internal.Variants use
+    EndsBy, as_slot, cap_all, case_with, considering, field_types, first_align_in, lacks_values,
+    niche_in, niches_of_pair
+};
+ghost { from Rattle.mir.specs.Meaning use option_of };
+ghost { from Rattle.layout.specs.Shape use as_extent, niche_of };
+ghost { use RattleIntegers.Integer };
+ghost {
+  from RattleLanguage.Layout.Rules use
+    Extent, best_niche, capped, fields_end, in_memory, largest, place_in_order, round_up,
+    takes_no_room
+};
+ghost { from RattleLanguage.Options use all, any };
+ghost { from RattleLemmas.Options use MatchOption };
+ghost { from RattleLemmas.Tests use IsTrue, MatchBool };
+ghost { from RattleUsable.Conditions use Each, IsProper, is_order };
+ghost { from native.List use get_or };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use crate::layout::{Layout, NO_NICHE, Niche};
+use crate::variant::Field;
+use base::{Id, IdVec};
+
+#[inline]
+pub(crate) fn round_up(number: u64, align: u64) -> Option<u64>
+    requires { 0 < align }
+    ensures {
+        MatchOption result
+          (2 ^ 64 ≤ round_up number align)
+          (λ rounded. rounded ≡ round_up number align)
+    }
+{
+    let excess = number % align;
+    if excess == 0 {
+        return Some(number);
+    }
+    number.checked_add(align - excess)
+}
+
+#[inline]
+fn takes_no_room(layout: Layout) -> bool
+    ensures { result ≡ takes_no_room (as_extent layout) }
+{
+    layout.size == 0 && layout.align == 1
+}
+
+/// The field at a position in memory. With an empty order, fields lie by number.
+#[inline]
+fn field_at(order: &[u32], position: u32) -> Id<Field>
+    ensures { result ≡ get_or order.now position position }
+{
+    if (position as usize) < order.len() {
+        return Id::new(order[position as usize]);
+    }
+    Id::new(position)
+}
+
+/// Lowers each field's alignment to the packing, as `repr(packed)` does, before they are placed.
+#[inline]
+pub(crate) fn cap(fields: &mut IdVec<Field, Field>, pack: Option<u64>)
+    ensures extents {
+        field_extents fields.new ≡ cap_all (option_of pack) (field_extents fields.old)
+    }
+    ensures types { field_types fields.new ≡ field_types fields.old }
+{
+    match pack {
+        Some(most) => cap_each(fields, most),
+        None => {}
+    }
+}
+
+fn cap_each(fields: &mut IdVec<Field, Field>, most: u64)
+    ensures extents {
+        field_extents fields.new ≡ map (capped (some most)) (field_extents fields.old)
+    }
+    ensures types { field_types fields.new ≡ field_types fields.old }
+{
+    let count = fields.len();
+    for index in 0..count {
+        let field = *fields.at(Id::new(index));
+        *fields.at_mut(Id::new(index)) = Field {
+            layout: lowered(field.layout, most),
+            ..field
+        };
+    }
+}
+
+#[inline]
+fn lowered(layout: Layout, most: u64) -> Layout
+    ensures { as_extent result ≡ capped (some most) (as_extent layout) }
+{
+    Layout {
+        align: layout.align.min(most.max(1)),
+        ..layout
+    }
+}
+
+/// Sets each field's offset, and says whether they fit in 64 bits.
+pub(crate) fn place(fields: &mut IdVec<Field, Field>, order: &[u32], start: u64) -> bool
+    requires order { is_order (length fields.old) order.now ≡ true }
+    requires proper { Each IsProper (field_extents fields.old) }
+    ensures extents { field_extents fields.new ≡ field_extents fields.old }
+    ensures types { field_types fields.new ≡ field_types fields.old }
+    ensures slots {
+        let slots = place_in_order order.now start (field_extents fields.old) in
+        MatchBool result (map as_slot fields.new ≡ slots) (2 ^ 64 ≤ fields_end slots)
+    }
+    ensures fits { IsTrue result → fields_end (map as_slot fields.new) < 2 ^ 64 }
+{
+    let mut end = start;
+    let count = fields.len();
+    for position in 0..count {
+        let number = field_at(order, position);
+        let field = *fields.at(number);
+        let Some((offset, next)) = span_after(end, field.layout) else {
+            return false;
+        };
+
+        *fields.at_mut(number) = Field { offset, ..field };
+        end = next;
+    }
+    true
+}
+
+/// Where a field starts and ends, if the one before it ends here.
+#[inline]
+fn span_after(end: u64, layout: Layout) -> Option<(u64, u64)>
+    requires { 0 < layout.align }
+    ensures {
+        let offset = round_up end layout.align in
+        MatchOption result
+          (2 ^ 64 ≤ offset + layout.size)
+          (λ span. (span.0 ≡ offset) × (span.1 ≡ offset + layout.size) × (span.1 < 2 ^ 64))
+    }
+{
+    let offset = round_up(end, layout.align)?;
+    let next = offset.checked_add(layout.size)?;
+    Some((offset, next))
+}
+
+/// The alignment of the first field in memory that takes any room, or else 32.
+pub(crate) fn first_align(fields: &IdVec<Field, Field>, order: &[u32]) -> u64
+    requires { is_order (length fields.now) order.now ≡ true }
+    ensures {
+        result ≡ first_align_in (in_memory
+            (case_with 0 (Integer.pos 0) order.now 1 (field_extents fields.now)))
+    }
+{
+    let count = fields.len();
+    for position in 0..count {
+        let number = field_at(order, position);
+        let field = *fields.at(number);
+        if !takes_no_room(field.layout) {
+            return field.layout.align;
+        }
+    }
+    32
+}
+
+#[inline]
+pub(crate) fn fields_end(fields: &[Field]) -> u64
+    requires { fields_end (map as_slot fields.now) < 2 ^ 64 }
+    ensures { result ≡ fields_end (map as_slot fields.now) }
+{
+    let mut end: u64 = 0;
+    for field in fields {
+        end = end.max(field.offset + field.layout.size);
+    }
+    end
+}
+
+#[inline]
+pub(crate) fn largest_align(fields: &[Field]) -> u64
+    ensures { result ≡ largest (λ (extent : Extent). extent.align) (field_extents fields.now) }
+{
+    let mut align: u64 = 0;
+    for field in fields {
+        align = align.max(field.layout.align);
+    }
+    align
+}
+
+#[inline]
+pub(crate) fn any_lacks_values(fields: &[Field]) -> bool
+    ensures { result ≡ any lacks_values (field_extents fields.now) }
+{
+    for field in fields {
+        if !field.layout.inhabited {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn all_take_no_room(fields: &[Field]) -> bool
+    ensures { result ≡ all takes_no_room (field_extents fields.now) }
+{
+    for field in fields {
+        if !takes_no_room(field.layout) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The largest niche. Of equals it is the first in memory, unless the last has more room before it
+/// than the first has after it.
+#[inline]
+pub(crate) fn best_niche(size: u64, fields: &[Field]) -> Niche
+    requires proper { Each IsProper (field_extents fields.now) }
+    requires fits { fields_end (map as_slot fields.now) ≤ size }
+    ensures { niche_of result ≡ best_niche size (map niche_in fields.now) }
+{
+    let mut ends = (NO_NICHE, NO_NICHE);
+    for field in fields {
+        let gap = moved_niche(field);
+        ends = consider(size, ends, gap);
+    }
+
+    let (first, last) = ends;
+    let room_after = size - first.offset - first.size;
+    if first.offset > 0 && room_after < last.offset {
+        last
+    } else {
+        first
+    }
+}
+
+#[inline]
+fn moved_niche(field: &Field) -> Niche
+    requires { field.now.offset + field.now.layout.niche.offset < 2 ^ 64 }
+    ensures { niche_of result ≡ niche_in field.now }
+{
+    let inner = field.layout.niche;
+    Niche {
+        offset: field.offset + inner.offset,
+        ..inner
+    }
+}
+
+/// Updates the first and the last in memory of the largest niches so far.
+#[inline]
+fn consider(size: u64, ends: (Niche, Niche), gap: Niche) -> (Niche, Niche)
+    requires ends { EndsBy size ends.0 × EndsBy size ends.1 }
+    requires gap { EndsBy size gap }
+    ensures value { niches_of_pair result ≡ considering size (niches_of_pair ends) (niche_of gap) }
+    ensures ends { EndsBy size result.0 × EndsBy size result.1 }
+{
+    let (first, last) = ends;
+    if gap.count > first.count {
+        return (gap, gap);
+    }
+    if gap.count < first.count || gap.count == 0 {
+        return ends;
+    }
+
+    let is_after_first = size - gap.offset < size - first.offset;
+    (
+        if is_after_first { first } else { gap },
+        if gap.offset < last.offset { last } else { gap },
+    )
+}

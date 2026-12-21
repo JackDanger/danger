@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's or a method's signature and clauses, as the source has them.
+
+mod Callable {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDescriptions.Calls use
+    Floor, Receiver, ThisCall, Wanted, alive_for, depth_for, in_place, needs_for
+from RattleDescriptions.Clauses {𝓁} use Clauses, Starred, header_for
+from RattleDescriptions.Mode {𝓁} use Effects
+from RattleLanguage.Types use Concrete
+from RattleOwnership.Builtin {𝓁} use concretes
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula {𝓁} use Row, ◌⋆◌
+from RattleOwnership.Lifetime use Lifetime, meet, ◌⊑◌
+from RattleOwnership.Model use Model, left_of, right_of
+from RattleOwnership.Name {𝓁} use Name, args, concrete_of, nothing
+from RattleOwnership.References use reference
+from RattleOwnership.Source {𝓁} use SourceType
+from RattleSpecs.Forms.Header {𝓁, 𝓁} use Header, contract_at
+from RattleSpecs.Forms.Picking {𝓁, 𝓁} use row_of
+from RattleSpecs.Tables use AreCovered
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Each lifetime parameter, by its position.
+abbrev pub Regions : Type 0
+Regions = ℕ → Lifetime
+
+-- A function of one value of each type.
+abbrev pub Over {ℓ} : List SourceType → Type ℓ → Type ℓ
+Over [] A = A
+Over (T ∷ rest) A = T.Value → Over rest A
+
+abbrev pub on_models {ℓ} : (types : List SourceType) (A : Type ℓ) → Over types A → Ends → Model → A
+on_models [] _ f _ _ = f
+on_models (T ∷ rest) A f π m = on_models rest A (f (T.decode π (left_of m))) π (right_of m)
+
+pub record Written (parameters : List SourceType) (result : SourceType) : Type (𝓁 + 1) where
+  pub requires : ThisCall → Over parameters (Type 𝓁)
+  pub ensures : ThisCall → Over parameters (result.Value → Type 𝓁)
+  -- It is total if this holds, and does an operation only if that does.
+  pub total_if : ThisCall → Over parameters (Type 𝓁)
+  pub allows : ThisCall → Over parameters Effects
+
+-- The same, over models.
+pub record Stated : Type (𝓁 + 1) where
+  pub parameters : Name
+  pub result : Name
+  pub lifetimes : List Lifetime
+  -- In each pair, the second outlives the first.
+  pub outlives : List (Lifetime × Lifetime)
+  pub Requires : ThisCall → Model → Type 𝓁
+  pub Ensures : ThisCall → (arguments result : Model) → Type 𝓁
+  pub IsTotal : ThisCall → Model → Type 𝓁
+  pub Allows : ThisCall → Model → Effects
+
+-- A signature with its clauses. A function, a method and a function pointer each have one.
+pub record Callable : Type (𝓁 + 1) where
+  pub receiver : Receiver
+  pub parameters : List Concrete
+  pub result : Concrete
+  pub Ghost : Type 𝓁
+  pub stated : Ghost → Stated
+  pub starred : Option (Starred Ghost)
+
+abbrev pub names_of : List SourceType → Name
+names_of [] = nothing
+names_of (T ∷ rest) = args T.name (names_of rest)
+
+abbrev pub passed_as : Receiver → List Concrete → List Concrete
+passed_as (in_place _) (_ ∷ rest) = reference ∷ rest
+passed_as _ types = types
+
+abbrev pub first_regions : (count : ℕ) → Regions → List Lifetime
+first_regions zero _ = []
+first_regions (suc count) κ = κ 0 ∷ first_regions count λ i. κ (suc i)
+
+-- The compiler writes each function and method with this. A bound between lifetimes, written or
+-- implied, is in `outlives`.
+abbrev pub callable :
+    Receiver
+    → (lifetime_count : ℕ) (outlives : Regions → List (Lifetime × Lifetime))
+      (parameters : Regions → List SourceType) (result : Regions → SourceType) (Ghost : Type 𝓁)
+    → ((κ : Regions) → Ghost → Written (parameters κ) (result κ))
+    → Callable
+callable receiver lifetime_count outlives parameters result Ghost written = record {
+  receiver = receiver;
+  parameters = passed_as receiver (concretes (names_of (parameters λ _. [])));
+  result = concrete_of (result λ _. []).name;
+  Ghost = Regions × Ghost;
+  stated = λ g.
+      let types = parameters g.0 in
+      let T = result g.0 in
+      let it = written g.0 g.1 in
+      record {
+        parameters = names_of types;
+        result = T.name;
+        lifetimes = first_regions lifetime_count g.0;
+        outlives = outlives g.0;
+        Requires = λ this. on_models types (Type 𝓁) (it.requires this) this.ends;
+        Ensures = λ this m r.
+            on_models types (T.Value → Type 𝓁) (it.ensures this) this.ends m (T.decode this.ends r);
+        IsTotal = λ this. on_models types (Type 𝓁) (it.total_if this) this.ends;
+        Allows = λ this. on_models types Effects (it.allows this) this.ends;
+      };
+  starred = none;
+}
+
+abbrev pub and_starred : {Ghost : Type 𝓁} → Option (Starred Ghost) → Starred Ghost → Starred Ghost
+and_starred none more = more
+and_starred (some it) more = record {
+  pre = λ a. it.pre a ⋆ more.pre a;
+  post = λ a m v. it.post a m v ⋆ more.post a m v;
+}
+
+abbrev pub with_starred : (c : Callable) → Starred c.Ghost → Callable
+with_starred c starred = record c { starred = some (and_starred c.starred starred) }
+
+-- ---- Its triples
+
+abbrev pub AllOutlive : List (Lifetime × Lifetime) → Type 0
+AllOutlive [] = Unit {0}
+AllOutlive (one ∷ rest) = one.0 ⊑ one.1 × AllOutlive rest
+
+abbrev pub meet_all : List Lifetime → Lifetime → Lifetime
+meet_all [] last = last
+meet_all (κ ∷ rest) last = meet κ (meet_all rest last)
+
+abbrev pub call_at : Wanted → Floor → Ends → ThisCall
+call_at wanted floor π = record {
+  ends = π;
+  lock_limit = suc floor.level;
+  alive = alive_for wanted.is_total floor;
+  depth = depth_for wanted.is_total floor;
+}
+
+-- A total caller has to show `total_if`, and one that forbids an operation has to refute `allows` of it.
+abbrev pub clauses_at : Stated → Wanted → Floor → Clauses
+clauses_at it wanted floor =
+    let needs = needs_for wanted floor in
+    let this = call_at wanted floor in
+    record {
+      parameters = it.parameters;
+      result = it.result;
+      during = meet_all it.lifetimes floor.during;
+      needs = λ _. needs;
+      Requires = λ m π.
+          it.Requires (this π) m
+          × (wanted.is_total ≡ true → it.IsTotal (this π) m)
+          × AreCovered (it.Allows (this π) m) wanted.may
+          × AllOutlive it.outlives;
+      Ensures = λ m r π. it.Ensures (this π) m r;
+    }
+
+abbrev pub header_at : Callable → Wanted → Floor → Header
+header_at c wanted floor =
+    header_for c.receiver c.parameters c.result c.Ghost (λ g. clauses_at (c.stated g) wanted floor)
+      c.starred
+
+abbrev pub row_at : Callable → Wanted → Floor → Row
+row_at c wanted floor = row_of (contract_at (header_at c wanted floor) 0)

@@ -1,0 +1,298 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A whole program's build in one process. It checks no proof, so it gives no verdict.
+//!
+//! Each crate is parsed and resolved once, and its interfaces reach its dependents in memory. Only
+//! those have to be made in order.
+
+mod crates;
+mod executable;
+mod fresh;
+mod incremental;
+mod jobs;
+mod kept;
+mod round;
+mod schedule;
+mod sources;
+mod specialized;
+mod stamp;
+mod whole;
+
+use crate::{bodies, config};
+use backend::Generator;
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::exports::Export;
+use cli::{disk, messages, steps, stored};
+use crates::Crate;
+use jobs::Compiled;
+use limits::CRATES_PER_OPENING_THREAD;
+use link_versions::Versions;
+use mir_library::Bodies;
+use object::Object;
+use objects::{Afterward, Policy, Shelved};
+use pool::{Pool, Started};
+use schedule::{STEPS_PER_CRATE, Schedule};
+
+/// A build that defines this many symbols gives its memory back side by side, however short its source is.
+const DEFINITIONS_OF_A_BRIEF_BUILD: usize = 1024;
+
+/// The pool may grow to `most_threads`.
+#[never_panics]
+#[unconfined]
+pub fn build(
+    arguments: &Arguments<'_>,
+    pool: &Pool,
+    started: &Started,
+    most_threads: usize,
+) -> Result<(), String> {
+    let listed = crates::parse(&arguments.inputs, arguments)?;
+    if arguments.is_incremental {
+        return incremental::run(arguments, &listed, pool);
+    }
+    lend_together(arguments, &listed, pool, started, most_threads)
+}
+
+/// The borrow checker can only shorten a parameter's inner lifetime, so this is a function.
+#[never_panics]
+#[unconfined]
+fn lend_together(
+    arguments: &Arguments<'_>,
+    listed: &[Crate<'_>],
+    pool: &Pool,
+    started: &Started,
+    most_threads: usize,
+) -> Result<(), String> {
+    build_listed(arguments, &*listed, pool, &*started, most_threads)
+}
+
+#[never_panics]
+#[unconfined]
+fn build_listed<'a>(
+    arguments: &Arguments<'_>,
+    listed: &'a [Crate<'a>],
+    pool: &Pool,
+    started: &'a Started,
+    most_threads: usize,
+) -> Result<(), String> {
+    let schedule = Schedule::new(arguments.limits, arguments.effort(), arguments.level());
+    let mut build = Build::new();
+    if pool.threads() == 1 {
+        build.add_in_turn(schedule, listed, pool)?;
+    } else {
+        build.add_at_once(schedule, listed, pool, started, most_threads)?;
+    }
+    steps::check_versions(&build.versions)?;
+
+    match config::of(arguments).generator() {
+        Generator::Baseline => link(arguments, joined(&build.own), build, pool)?,
+        Generator::Quick(policy) => {
+            let own = specialize(arguments, &build, policy, pool)?;
+            link(arguments, own, build, pool)?;
+        }
+        Generator::Optimizing => {
+            // This compiles the built crates too, so the size of the source doesn't tell its work.
+            pool.grow(most_threads, started);
+            pool.set_brief(false);
+            whole::write_executable(arguments, &build.bodies, pool)?;
+        }
+    }
+    note_unproved()
+}
+
+/// The sources share their copies.
+#[never_panics]
+#[unconfined]
+fn specialize(
+    arguments: &Arguments<'_>,
+    build: &Build,
+    policy: Policy,
+    pool: &Pool,
+) -> Result<Object, String> {
+    let (name, limits) = (arguments.crate_name, arguments.limits);
+    let (own, below) = build.shelve_and_read(pool)?;
+    let (imported, afterward) = (stored::imported_items(&build.objects), Afterward::Exits);
+    match objects::compile_shelved(name, imported, own, &below, policy, limits, afterward, pool) {
+        Ok(compiled) => bodies::noted(compiled, arguments.wants_notes()),
+        Err(error) => Err(format!("error: {}", messages::build_error(&error, "main"))),
+    }
+}
+
+/// Links the sources' code with that of the built crates.
+#[never_panics]
+#[unconfined]
+fn link(
+    arguments: &Arguments<'_>,
+    own: Object,
+    mut build: Build,
+    pool: &Pool,
+) -> Result<(), String> {
+    // A short source may have made much code of the built crates' generic functions.
+    if count_definitions(&own) >= DEFINITIONS_OF_A_BRIEF_BUILD {
+        pool.set_brief(false);
+    }
+
+    let mut objects = std::mem::replace(&mut build.objects, Vec::new());
+    objects.push(stored::Input::Loaded(own));
+
+    parallel::leave(pool, std::mem::replace(&mut build.bodies, Vec::new()));
+    parallel::leave(pool, std::mem::replace(&mut build.exports, Vec::new()));
+    parallel::leave(pool, vec![build]);
+    steps::link_inputs(arguments, objects, pool)
+}
+
+#[never_panics]
+fn count_definitions(object: &Object) -> usize {
+    let mut count = 0usize;
+    for batch in object.batches() {
+        count = count.saturating_add(batch.definitions().len());
+    }
+    count
+}
+
+/// The sources don't import each other's items.
+#[never_panics]
+fn joined(objects: &[Object]) -> Object {
+    let (mut batches, mut imports) = (Vec::new(), Vec::new());
+    for object in objects {
+        batches.append(&mut object.batches().to_vec());
+        imports.append(&mut object.imports().to_vec());
+    }
+    Object::from_batches(batches, imports)
+}
+
+#[never_panics]
+#[unconfined]
+fn note_unproved() -> Result<(), String> {
+    disk::note("this build checks no proof, so no theorem covers it")
+}
+
+#[derive(Drop)]
+struct Build {
+    /// Those of the crates that are already built, and those of the sources.
+    objects: Vec<stored::Input>,
+    own: Vec<Object>,
+    /// Those of the crates that are already built.
+    versions: Vec<Versions>,
+    /// The MIR of the sources in a dev build, and of every crate at O3.
+    bodies: Vec<Bodies>,
+    /// The ids that each of those has or names.
+    wanted: Vec<Vec<ItemId>>,
+    /// In a dev build, what the built crates export.
+    exports: Vec<Export>,
+}
+
+/// What two threads make at once.
+#[derive(Drop)]
+enum Prepared<'a> {
+    Own(Shelved<'a>),
+    Below(Result<Bodies, String>),
+}
+
+impl Build {
+    #[never_panics]
+    #[unconfined]
+    fn prepare(&self, is_own: bool, pool: &Pool) -> Prepared<'_> {
+        if is_own {
+            return Prepared::Own(Shelved::new(&self.bodies, pool));
+        }
+        Prepared::Below(bodies::read_wanted(&self.bodies, &self.wanted, &self.exports, pool))
+    }
+
+    #[never_panics]
+    #[unconfined]
+    fn shelve_and_read(&self, pool: &Pool) -> Result<(Shelved<'_>, Vec<Bodies>), String> {
+        let (mut own, mut below) = (Shelved::new(&[], pool), Vec::new());
+        for prepared in pool.map(&[true, false], |is_own| self.prepare(*is_own, pool)) {
+            match prepared {
+                Prepared::Own(shelved) => own = shelved,
+                Prepared::Below(read) => below.push(read?),
+            }
+        }
+        Ok((own, below))
+    }
+
+    #[never_panics]
+    fn new() -> Self {
+        Build {
+            objects: Vec::new(),
+            own: Vec::new(),
+            versions: Vec::new(),
+            bodies: Vec::new(),
+            wanted: Vec::new(),
+            exports: Vec::new(),
+        }
+    }
+
+    /// One thread finishes each crate before the next. What follows reuses the memory, which costs
+    /// less than fresh pages.
+    #[never_panics]
+    #[unconfined]
+    fn add_in_turn<'a>(
+        &mut self,
+        mut schedule: Schedule<'a>,
+        listed: &'a [Crate<'a>],
+        pool: &Pool,
+    ) -> Result<(), String> {
+        for it in listed {
+            schedule.add(it);
+            schedule = pool.work_off(schedule, STEPS_PER_CRATE);
+            self.keep_all(schedule.take_finished()?)?;
+        }
+        Ok(())
+    }
+
+    /// The pool grows as the crates are opened, which tells how much work there is.
+    #[never_panics]
+    #[unconfined]
+    fn add_at_once<'a>(
+        &mut self,
+        mut schedule: Schedule<'a>,
+        listed: &'a [Crate<'a>],
+        pool: &Pool,
+        started: &'a Started,
+        most_threads: usize,
+    ) -> Result<(), String> {
+        let steps = listed.len().saturating_mul(STEPS_PER_CRATE);
+        let opening = most_threads.min(listed.len() / CRATES_PER_OPENING_THREAD);
+        pool.grow(opening, started);
+
+        schedule.let_grow(started, pool.threads(), most_threads);
+        for it in listed {
+            schedule.add(it);
+        }
+        schedule = pool.work_off(schedule, steps);
+        self.keep_all(schedule.take_finished()?)?;
+        schedule.leave(pool);
+        Ok(())
+    }
+
+    #[never_panics]
+    fn keep_all(&mut self, outcomes: Vec<Result<Compiled, String>>) -> Result<(), String> {
+        for outcome in outcomes {
+            self.keep(outcome?);
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn keep(&mut self, compiled: Compiled) {
+        match compiled {
+            Compiled::Code(object) => self.own.push(object),
+            Compiled::ToOptimize(bodies, wanted) => {
+                self.bodies.push(bodies);
+                self.wanted.push(wanted);
+            }
+            Compiled::Built(versions, object, export) => {
+                self.versions.push(versions);
+                self.objects.push(object);
+                self.exports.extend(export);
+            }
+            Compiled::BuiltBodies(versions, bodies) => {
+                self.versions.push(versions);
+                self.bodies.push(bodies);
+            }
+        }
+    }
+}

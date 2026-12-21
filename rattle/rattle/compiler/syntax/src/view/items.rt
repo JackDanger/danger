@@ -1,0 +1,965 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Views of items.
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES };
+ghost { from Rattle.syntax.specs.Ast use Sort };
+ghost { from Rattle.syntax.specs.Internal.Cursor use input_of };
+ghost { from Rattle.syntax.specs.Internal.Subtree use Plays, can_play, tree_at };
+ghost { from Rattle.syntax.specs.Internal.Tree use Role, Shape, ast_in };
+ghost { from std.Option use map as option_map };
+
+mod declarations;
+mod handle;
+mod kept;
+
+use crate::form::Form;
+use crate::token::TokenKind;
+use crate::view::expressions::{Block, Expr, FieldValue, LiteralToken};
+use crate::view::imports::Import;
+use crate::view::signatures::{Clause, Generic, Parameter, Predicate};
+use crate::view::patterns::Pattern;
+use crate::view::types::{Bound, Path, Type};
+use crate::view::{HasRole, Ident, List, Subtree, Term, View};
+use base::Span;
+pub use handle::ItemHandle;
+pub use kept::{ItemIn, KeptItem};
+
+#[derive(Clone, Copy)]
+pub enum ItemKind<'a> {
+    Function(Function<'a>),
+    Struct(Struct<'a>),
+    Enum(Enum<'a>),
+    Trait(Trait<'a>),
+    Impl(Impl<'a>),
+    TypeAlias {
+        name: Ident<'a>,
+        generics: List<'a, Generic<'a>>,
+        bounds: List<'a, Bound<'a>>,
+        predicates: List<'a, Predicate<'a>>,
+        ty: Option<Type<'a>>,
+        later_predicates: List<'a, Predicate<'a>>,
+    },
+    Const {
+        name: Ident<'a>,
+        ty: Type<'a>,
+        value: Option<Expr<'a>>,
+    },
+    Static {
+        is_mutable: bool,
+        name: Ident<'a>,
+        ty: Type<'a>,
+        value: Option<Expr<'a>>,
+    },
+    /// `shared name: T level N = value;`
+    Shared {
+        name: Ident<'a>,
+        ty: Type<'a>,
+        level: Option<Expr<'a>>,
+        value: Option<Expr<'a>>,
+    },
+    /// `aux name: T = value;`, state that only the model runs.
+    Aux {
+        name: Ident<'a>,
+        ty: Type<'a>,
+        value: Option<Expr<'a>>,
+    },
+    /// `param name: T = value;`
+    Param {
+        name: Ident<'a>,
+        ty: Type<'a>,
+        value: Option<Expr<'a>>,
+    },
+    /// `variant name;`
+    VariantFlag { name: Ident<'a> },
+    /// `invariant name: holds;`
+    Invariant { name: Ident<'a>, holds: Expr<'a> },
+    /// `transition name: holds;`
+    Transition { name: Ident<'a>, holds: Expr<'a> },
+    /// `proc name[i in range] words mailbox<M, reply R>(disciplines) clauses { body }`
+    Proc {
+        name: Ident<'a>,
+        index: Option<Ident<'a>>,
+        range: Option<Expr<'a>>,
+        words: List<'a, Ident<'a>>,
+        message: Option<Type<'a>>,
+        reply: Option<Type<'a>>,
+        disciplines: List<'a, Ident<'a>>,
+        clauses: List<'a, Clause<'a>>,
+        body: BodyText<'a>,
+    },
+    /// `property name for i in range: words holds leads_to target;`
+    Property {
+        name: Ident<'a>,
+        bound: Option<Ident<'a>>,
+        range: Option<Expr<'a>>,
+        words: List<'a, Ident<'a>>,
+        holds: Expr<'a>,
+        target: Option<Expr<'a>>,
+    },
+    /// `fair strength name[index].label;`
+    Fair {
+        strength: Ident<'a>,
+        name: Ident<'a>,
+        index: Option<Expr<'a>>,
+        label: Option<Ident<'a>>,
+    },
+    /// `refines name { field: value, .. }`
+    Refines {
+        name: Ident<'a>,
+        bindings: List<'a, FieldValue<'a>>,
+    },
+    /// `model name { param = value; constraint condition; }`
+    Model {
+        name: Option<Ident<'a>>,
+        values: List<'a, FieldValue<'a>>,
+        constraints: List<'a, Expr<'a>>,
+    },
+    /// `machine name[i in range] words mailbox<M> { members }`
+    Machine {
+        name: Ident<'a>,
+        index: Option<Ident<'a>>,
+        range: Option<Expr<'a>>,
+        words: List<'a, Ident<'a>>,
+        message: Option<Type<'a>>,
+        reply: Option<Type<'a>>,
+        disciplines: List<'a, Ident<'a>>,
+        members: List<'a, Member<'a>>,
+    },
+    /// `var name: T = value;` in a machine
+    StateVar {
+        name: Ident<'a>,
+        ty: Type<'a>,
+        value: Option<Expr<'a>>,
+    },
+    /// `start hot state name { members }`
+    State {
+        words: List<'a, Ident<'a>>,
+        name: Ident<'a>,
+        members: List<'a, Member<'a>>,
+    },
+    /// `entry { body }`
+    Entry { body: BodyText<'a> },
+    /// `on pattern from sender if guard clauses => { body }`
+    Handler {
+        pattern: Pattern<'a>,
+        sender: Option<Ident<'a>>,
+        guard: Option<Expr<'a>>,
+        clauses: List<'a, Clause<'a>>,
+        body: BodyText<'a>,
+    },
+    /// `defer pattern;`
+    Defer { pattern: Pattern<'a> },
+    /// `else after delay => { body }`
+    Timeout {
+        delay: Option<Expr<'a>>,
+        body: BodyText<'a>,
+    },
+    /// `spec name { members }`
+    Spec {
+        name: Ident<'a>,
+        members: List<'a, Member<'a>>,
+    },
+    /// `fair strong action name(i in range) when guard { body }`
+    Action {
+        words: List<'a, Ident<'a>>,
+        name: Ident<'a>,
+        bindings: List<'a, FieldValue<'a>>,
+        guard: Option<Expr<'a>>,
+        body: BodyText<'a>,
+    },
+    /// `monitor name observes T { members }`
+    Monitor {
+        name: Ident<'a>,
+        observes: Type<'a>,
+        members: List<'a, Member<'a>>,
+    },
+    /// `pattern from sender if guard => { body }`, in a `receive`
+    ReceiveArm {
+        pattern: Pattern<'a>,
+        sender: Option<Ident<'a>>,
+        guard: Option<Expr<'a>>,
+        body: Block<'a>,
+    },
+    /// `else after delay => { body }`, in a `receive`
+    ReceiveTimeout {
+        delay: Option<Expr<'a>>,
+        body: Block<'a>,
+    },
+    /// `expect [variants] model name => verdict property;`
+    Expect {
+        variants: List<'a, Ident<'a>>,
+        model: Option<Ident<'a>>,
+        verdict: Ident<'a>,
+        property: Option<Ident<'a>>,
+    },
+    /// `mod name;` has no items here.
+    Module {
+        name: Ident<'a>,
+        items: Option<List<'a, Item<'a>>>,
+    },
+    /// `extern "C" { .. }`. A later pass checks the ABI, which may be any quoted literal here.
+    Extern {
+        abi: LiteralToken<'a>,
+        items: List<'a, Item<'a>>,
+    },
+    ExternCrate {
+        name: Ident<'a>,
+        alias: Option<Ident<'a>>,
+    },
+    /// `ghost name: { ty } = { value };`
+    Ghost {
+        name: Ident<'a>,
+        ty: Option<Term<'a>>,
+        value: Option<Term<'a>>,
+    },
+    /// `ghost { from M use a };`
+    GhostUse(Term<'a>),
+    MacroRules {
+        name: Ident<'a>,
+        rules: BodyText<'a>,
+    },
+    Macro {
+        path: Path<'a>,
+        arguments: BodyText<'a>,
+    },
+    Use(Import<'a>),
+    /// `#![..]`
+    InnerAttribute(Attribute<'a>),
+    /// An item with a syntax error, which `File::errors` has.
+    Broken,
+}
+
+/// An item of a file, a module, a trait, an impl or an extern block. A later pass checks which may
+/// stand where.
+#[derive(Clone, Copy)]
+pub struct Item<'a> {
+    node: Subtree<'a>,
+    ghost is_sound: { can_play node (Role.of Sort.item) ≡ true },
+}
+
+impl HasRole for Item<'_> {
+    ghost role = { Role.of Sort.item };
+}
+
+impl<'a> View<'a> for Item<'a> {
+    ghost { from Rattle.syntax.specs.Views use item_of };
+
+    ghost shape = { Shape.syntax Sort.item };
+
+    ghost denotes = { item_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        Item { node }
+    }
+}
+
+impl<'a> Item<'a> {
+    ghost {
+      from Rattle.syntax.specs.Views use
+        has_modifier, ident_of, item_attributes, item_declaration, item_kind_of, item_modifiers,
+        item_visibility, many_of, visibility_of
+    };
+
+    #[inline(always)]
+    pub(super) fn node(self) -> Subtree<'a>
+        ensures { (result ≡ self.node) × Plays result (Role.of Sort.item) }
+    {
+        self.node
+    }
+
+    pub fn span(self) -> Span {
+        self.node().span()
+    }
+
+    pub fn handle(self) -> ItemHandle {
+        ItemHandle {
+            index: self.node.index,
+        }
+    }
+
+    pub fn attributes(self) -> List<'a, Attribute<'a>>
+        ensures { many_of Sort.attribute result ≡ item_attributes self }
+    {
+        if self.node().has_form(Form::Item) {
+            self.node().get(0)
+        } else {
+            List::new(self.node(), 0)
+        }
+    }
+
+    pub fn visibility(self) -> Visibility<'a>
+        ensures { visibility_of result ≡ item_visibility self }
+    {
+        if self.node().has_form(Form::Item) {
+            self.node().get(1)
+        } else {
+            Visibility::Private
+        }
+    }
+
+    pub fn is_final(self) -> bool
+        ensures { result ≡ (item_modifiers self).is_final }
+    {
+        self.has_modifier(2)
+    }
+
+    pub fn is_const(self) -> bool
+        ensures { result ≡ (item_modifiers self).is_const }
+    {
+        self.has_modifier(3)
+    }
+
+    pub fn is_async(self) -> bool
+        ensures { result ≡ (item_modifiers self).is_async }
+    {
+        self.has_modifier(4)
+    }
+
+    pub fn is_unsafe(self) -> bool
+        ensures { result ≡ (item_modifiers self).is_unsafe }
+    {
+        self.has_modifier(5)
+    }
+
+    pub fn is_safe(self) -> bool {
+        matches!(self.modifier_word(), Some(word) if word.as_str() == "safe")
+    }
+
+    pub fn is_asm(self) -> bool {
+        matches!(self.modifier_word(), Some(word) if word.as_str() == "asm")
+    }
+
+    #[inline(always)]
+    fn modifier_word(self) -> Option<Ident<'a>>
+        ensures { option_map ident_of result ≡ (item_modifiers self).word }
+    {
+        if self.node().has_form(Form::Item) {
+            self.node().get(6)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn declaration(self) -> Subtree<'a>
+        ensures meaning { ast_in (tree_at result) Sort.declaration ≡ item_declaration self }
+        ensures role { Plays result (Role.of Sort.declaration) }
+    {
+        let node = self.node();
+        if node.has_form(Form::Item) {
+            node.child(7)
+        } else {
+            node
+        }
+    }
+
+    fn has_modifier(self, index: usize) -> bool
+        requires { index < 6 }
+        ensures { result ≡ has_modifier self index }
+    {
+        self.node().has_form(Form::Item) && self.node().get(index)
+    }
+
+    #[inline(always)]
+    pub fn kind(self) -> ItemKind<'a>
+        ensures { item_declaration self ≡ item_kind_of result }
+    {
+        ItemKind::of(self.declaration())
+    }
+}
+
+/// A member of a machine or a state.
+#[derive(Clone, Copy)]
+pub struct Member<'a> {
+    node: Subtree<'a>,
+    ghost is_sound: { can_play node (Role.of Sort.declaration) ≡ true },
+}
+
+impl HasRole for Member<'_> {
+    ghost role = { Role.of Sort.declaration };
+}
+
+impl<'a> View<'a> for Member<'a> {
+    ghost { from Rattle.syntax.specs.Views use member_of };
+
+    ghost shape = { Shape.syntax Sort.declaration };
+
+    ghost denotes = { member_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        Member { node }
+    }
+}
+
+impl<'a> Member<'a> {
+    ghost { from Rattle.syntax.specs.Views use item_kind_of, member_of };
+
+    #[inline(always)]
+    fn node(self) -> Subtree<'a>
+        ensures { (result ≡ self.node) × Plays result (Role.of Sort.declaration) }
+    {
+        self.node
+    }
+
+    pub fn span(self) -> Span {
+        self.node().span()
+    }
+
+    pub fn kind(self) -> ItemKind<'a>
+        ensures { member_of self ≡ item_kind_of result }
+    {
+        ItemKind::of(self.node())
+    }
+}
+
+/// `#[name]`, `#[name = value]` or `#[name(arguments)]`.
+#[derive(Clone, Copy)]
+pub struct Attribute<'a> {
+    pub(super) span: Span,
+    is_inner: bool,
+    name: Ident<'a>,
+    value: Option<Expr<'a>>,
+    arguments: List<'a, Expr<'a>>,
+}
+
+impl<'a> Attribute<'a> {
+    pub fn is_inner(self) -> bool
+        ensures { result ≡ self.is_inner }
+    {
+        self.is_inner
+    }
+
+    pub fn name(self) -> Ident<'a>
+        ensures { result ≡ self.name }
+    {
+        self.name
+    }
+
+    pub fn value(self) -> Option<Expr<'a>>
+        ensures { result ≡ self.value }
+    {
+        self.value
+    }
+
+    pub fn arguments(self) -> List<'a, Expr<'a>>
+        ensures { result ≡ self.arguments }
+    {
+        self.arguments
+    }
+}
+
+impl HasRole for Attribute<'_> {
+    ghost role = { Role.of Sort.attribute };
+}
+
+impl<'a> View<'a> for Attribute<'a> {
+    ghost { from Rattle.syntax.specs.Views use attribute_of };
+
+    ghost shape = { Shape.syntax Sort.attribute };
+
+    ghost denotes = { attribute_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        Attribute {
+            span: node.span(),
+            is_inner: node.get(0),
+            name: node.get(1),
+            value: node.get(2),
+            arguments: node.get(3),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Visibility<'a> {
+    Private,
+    /// `pub(crate)`
+    Restricted(Path<'a>),
+    Public,
+}
+
+impl HasRole for Visibility<'_> {
+    ghost role = { Role.of Sort.visibility };
+}
+
+impl<'a> View<'a> for Visibility<'a> {
+    ghost { from Rattle.syntax.specs.Views use visibility_of };
+
+    ghost shape = { Shape.syntax Sort.visibility };
+
+    ghost denotes = { visibility_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        match node.form() {
+            Form::Absent => Visibility::Private,
+            Form::Restricted => Visibility::Restricted(node.get(1)),
+            _ => Visibility::Public,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Function<'a> {
+    abi: Option<LiteralToken<'a>>,
+    name: Ident<'a>,
+    generics: List<'a, Generic<'a>>,
+    parameters: List<'a, Parameter<'a>>,
+    result: Option<Type<'a>>,
+    predicates: List<'a, Predicate<'a>>,
+    clauses: List<'a, Clause<'a>>,
+    body: Option<BodyText<'a>>,
+}
+
+impl<'a> Function<'a> {
+    /// What follows `extern`. A later pass checks it, and it may be any quoted literal here.
+    pub fn abi(self) -> Option<LiteralToken<'a>>
+        ensures { result ≡ self.abi }
+    {
+        self.abi
+    }
+
+    pub fn name(self) -> Ident<'a>
+        ensures { result ≡ self.name }
+    {
+        self.name
+    }
+
+    pub fn generics(self) -> List<'a, Generic<'a>>
+        ensures { result ≡ self.generics }
+    {
+        self.generics
+    }
+
+    pub fn parameters(self) -> List<'a, Parameter<'a>>
+        ensures { result ≡ self.parameters }
+    {
+        self.parameters
+    }
+
+    pub fn result(self) -> Option<Type<'a>>
+        ensures { result ≡ self.result }
+    {
+        self.result
+    }
+
+    pub fn predicates(self) -> List<'a, Predicate<'a>>
+        ensures { result ≡ self.predicates }
+    {
+        self.predicates
+    }
+
+    pub fn clauses(self) -> List<'a, Clause<'a>>
+        ensures { result ≡ self.clauses }
+    {
+        self.clauses
+    }
+
+    pub fn body(self) -> Option<BodyText<'a>>
+        ensures { result ≡ self.body }
+    {
+        self.body
+    }
+}
+
+/// A function's body with its braces, for `parse_body`.
+#[derive(Clone, Copy)]
+pub struct BodyText<'a> {
+    node: Subtree<'a>,
+    ghost is_sound: { can_play node Role.braces ≡ true },
+}
+
+impl HasRole for BodyText<'_> {
+    ghost role = { Role.braces };
+}
+
+impl<'a> View<'a> for BodyText<'a> {
+    ghost { from Rattle.syntax.specs.Views use body_text_of };
+
+    ghost shape = { Shape.input };
+
+    ghost denotes = { body_text_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        BodyText { node }
+    }
+}
+
+impl<'a> BodyText<'a> {
+    ghost { from Rattle.syntax.specs.Views use body_text_of };
+
+    #[inline(always)]
+    fn node(self) -> Subtree<'a>
+        ensures { (result ≡ self.node) × Plays result Role.braces }
+    {
+        self.node
+    }
+
+    pub fn span(self) -> Span {
+        self.node().span()
+    }
+
+    pub fn input(self) -> crate::Input<'a>
+        ensures {
+            (input_of result ≡ body_text_of self) × (length result.text.now ≤ MAX_FILE_BYTES)
+        }
+    {
+        self.node().input()
+    }
+
+    pub fn as_str(self) -> &'a str
+        ensures { length result.now ≤ MAX_FILE_BYTES }
+    {
+        self.node().text()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Struct<'a> {
+    name: Ident<'a>,
+    generics: List<'a, Generic<'a>>,
+    predicates: List<'a, Predicate<'a>>,
+    fields: Fields<'a>,
+}
+
+impl<'a> Struct<'a> {
+    pub fn name(self) -> Ident<'a>
+        ensures { result ≡ self.name }
+    {
+        self.name
+    }
+
+    pub fn generics(self) -> List<'a, Generic<'a>>
+        ensures { result ≡ self.generics }
+    {
+        self.generics
+    }
+
+    pub fn predicates(self) -> List<'a, Predicate<'a>>
+        ensures { result ≡ self.predicates }
+    {
+        self.predicates
+    }
+
+    pub fn fields(self) -> Fields<'a>
+        ensures { result ≡ self.fields }
+    {
+        self.fields
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Fields<'a> {
+    Unit,
+    Tuple(List<'a, Field<'a>>),
+    Named(List<'a, Field<'a>>),
+}
+
+impl HasRole for Fields<'_> {
+    ghost role = { Role.of Sort.fields };
+}
+
+impl<'a> View<'a> for Fields<'a> {
+    ghost { from Rattle.syntax.specs.Views use fields_of };
+
+    ghost shape = { Shape.syntax Sort.fields };
+
+    ghost denotes = { fields_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        match node.form() {
+            Form::TupleFields => Fields::Tuple(View::of(node)),
+            Form::NamedFields => Fields::Named(View::of(node)),
+            _ => Fields::Unit,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Field<'a> {
+    attributes: List<'a, Attribute<'a>>,
+    visibility: Visibility<'a>,
+    kind: FieldKind<'a>,
+}
+
+impl<'a> Field<'a> {
+    pub fn attributes(self) -> List<'a, Attribute<'a>>
+        ensures { result ≡ self.attributes }
+    {
+        self.attributes
+    }
+
+    pub fn visibility(self) -> Visibility<'a>
+        ensures { result ≡ self.visibility }
+    {
+        self.visibility
+    }
+
+    pub fn kind(self) -> FieldKind<'a>
+        ensures { result ≡ self.kind }
+    {
+        self.kind
+    }
+}
+
+impl HasRole for Field<'_> {
+    ghost role = { Role.of Sort.field_def };
+}
+
+impl<'a> View<'a> for Field<'a> {
+    ghost { from Rattle.syntax.specs.Views use field_of };
+
+    ghost shape = { Shape.syntax Sort.field_def };
+
+    ghost denotes = { field_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        let attributes = node.get(0);
+        let visibility = node.get(1);
+        let kind = match node.form() {
+            Form::GhostField => FieldKind::Ghost {
+                name: node.get(2),
+                ty: node.get(3),
+            },
+            _ => FieldKind::Real {
+                is_pinned: node.get(2),
+                name: node.get(3),
+                ty: node.get(4),
+            },
+        };
+        Field {
+            attributes,
+            visibility,
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum FieldKind<'a> {
+    Real {
+        is_pinned: bool,
+        name: Option<Ident<'a>>,
+        ty: Type<'a>,
+    },
+    Ghost { name: Ident<'a>, ty: Term<'a> },
+}
+
+#[derive(Clone, Copy)]
+pub struct Enum<'a> {
+    name: Ident<'a>,
+    generics: List<'a, Generic<'a>>,
+    predicates: List<'a, Predicate<'a>>,
+    variants: List<'a, Variant<'a>>,
+}
+
+impl<'a> Enum<'a> {
+    pub fn name(self) -> Ident<'a>
+        ensures { result ≡ self.name }
+    {
+        self.name
+    }
+
+    pub fn generics(self) -> List<'a, Generic<'a>>
+        ensures { result ≡ self.generics }
+    {
+        self.generics
+    }
+
+    pub fn predicates(self) -> List<'a, Predicate<'a>>
+        ensures { result ≡ self.predicates }
+    {
+        self.predicates
+    }
+
+    pub fn variants(self) -> List<'a, Variant<'a>>
+        ensures { result ≡ self.variants }
+    {
+        self.variants
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Variant<'a> {
+    attributes: List<'a, Attribute<'a>>,
+    name: Ident<'a>,
+    fields: Fields<'a>,
+    discriminant: Option<Expr<'a>>,
+}
+
+impl<'a> Variant<'a> {
+    pub fn attributes(self) -> List<'a, Attribute<'a>>
+        ensures { result ≡ self.attributes }
+    {
+        self.attributes
+    }
+
+    pub fn name(self) -> Ident<'a>
+        ensures { result ≡ self.name }
+    {
+        self.name
+    }
+
+    pub fn fields(self) -> Fields<'a>
+        ensures { result ≡ self.fields }
+    {
+        self.fields
+    }
+
+    pub fn discriminant(self) -> Option<Expr<'a>>
+        ensures { result ≡ self.discriminant }
+    {
+        self.discriminant
+    }
+}
+
+impl HasRole for Variant<'_> {
+    ghost role = { Role.of Sort.variant };
+}
+
+impl<'a> View<'a> for Variant<'a> {
+    ghost { from Rattle.syntax.specs.Views use variant_of };
+
+    ghost shape = { Shape.syntax Sort.variant };
+
+    ghost denotes = { variant_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        Variant {
+            attributes: node.get(0),
+            name: node.get(1),
+            fields: node.get(2),
+            discriminant: node.get(3),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Trait<'a> {
+    name: Ident<'a>,
+    generics: List<'a, Generic<'a>>,
+    supertraits: List<'a, Bound<'a>>,
+    predicates: List<'a, Predicate<'a>>,
+    members: List<'a, Item<'a>>,
+}
+
+impl<'a> Trait<'a> {
+    pub fn name(self) -> Ident<'a>
+        ensures { result ≡ self.name }
+    {
+        self.name
+    }
+
+    pub fn generics(self) -> List<'a, Generic<'a>>
+        ensures { result ≡ self.generics }
+    {
+        self.generics
+    }
+
+    pub fn supertraits(self) -> List<'a, Bound<'a>>
+        ensures { result ≡ self.supertraits }
+    {
+        self.supertraits
+    }
+
+    pub fn predicates(self) -> List<'a, Predicate<'a>>
+        ensures { result ≡ self.predicates }
+    {
+        self.predicates
+    }
+
+    pub fn members(self) -> List<'a, Item<'a>>
+        ensures { result ≡ self.members }
+    {
+        self.members
+    }
+}
+
+/// `impl Trait`, `impl !Trait` or `impl ?Trait`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Polarity {
+    Positive,
+    Negative,
+    Optional,
+}
+
+impl HasRole for Polarity {
+    ghost role = { Role.option Role.polarity };
+}
+
+impl<'a> View<'a> for Polarity {
+    ghost { from Rattle.syntax.specs.Views use polarity_of };
+
+    ghost shape = { Shape.option Shape.kind };
+
+    ghost denotes = { polarity_of };
+
+    fn of(node: Subtree<'a>) -> Self {
+        if node.has_form(Form::Absent) {
+            return Polarity::Positive;
+        }
+        match node.token() {
+            TokenKind::Bang => Polarity::Negative,
+            TokenKind::Question => Polarity::Optional,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// An inherent impl has no trait.
+#[derive(Clone, Copy)]
+pub struct Impl<'a> {
+    generics: List<'a, Generic<'a>>,
+    polarity: Polarity,
+    trait_path: Option<Path<'a>>,
+    self_type: Type<'a>,
+    name: Option<Ident<'a>>,
+    predicates: List<'a, Predicate<'a>>,
+    members: List<'a, Item<'a>>,
+}
+
+impl<'a> Impl<'a> {
+    pub fn generics(self) -> List<'a, Generic<'a>>
+        ensures { result ≡ self.generics }
+    {
+        self.generics
+    }
+
+    pub fn polarity(self) -> Polarity
+        ensures { result ≡ self.polarity }
+    {
+        self.polarity
+    }
+
+    pub fn trait_path(self) -> Option<Path<'a>>
+        ensures { result ≡ self.trait_path }
+    {
+        self.trait_path
+    }
+
+    pub fn self_type(self) -> Type<'a>
+        ensures { result ≡ self.self_type }
+    {
+        self.self_type
+    }
+
+    /// As in `impl Ord for Point as ByX`.
+    pub fn name(self) -> Option<Ident<'a>>
+        ensures { result ≡ self.name }
+    {
+        self.name
+    }
+
+    pub fn predicates(self) -> List<'a, Predicate<'a>>
+        ensures { result ≡ self.predicates }
+    {
+        self.predicates
+    }
+
+    pub fn members(self) -> List<'a, Item<'a>>
+        ensures { result ≡ self.members }
+    {
+        self.members
+    }
+}

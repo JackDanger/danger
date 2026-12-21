@@ -1,0 +1,183 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What expansion is held to. Block b of the source stays block b, and the target may have more.
+-- Each line of the source becomes code that may run through many of the target's blocks, in
+-- registers of its own. A way to expand a line is a lemma: it says where the target's code runs to.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.mid.specs.Graph use
+    Code, End, Graph, Line, branch, call, jump, plain, return, stuck, switch
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, State, effect, havoc, nothing, operand, set, state, step, write
+from Rattle.mid.types use Inst, Operand
+from Rattle.simplify_theory.specs.Blocks use mem_after, next, regs_after
+from Rattle.simplify_theory.specs.Uses use All
+from Rattle.walk_theory.specs.Walked use Wordy
+from Rattle.wide_run.specs.Run use AreBytes, Junk, Mem, go, ret, stuck as halt
+from RattleLemmas.Memory use update
+from RattleLemmas.Tests use Passes as T
+from native.List use get_elem?
+from std.Bool use Bool
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- the target runs from a state, without a call, until P holds, whatever each havoc leaves
+pub data Flows (G : Graph) (P : State → Mem → Type 0) : State → Mem → Type 0 where
+  there : {t : State} {m : Mem} → P t m → Flows G P t m
+  steps : {t : State} {m : Mem} (k : Junk → State) (m' : Mem)
+      → step G t.lines t.end t.regs t.area m ≡ go k m'
+      → ((z : Junk) → Flows G P (k z) m')
+      → Flows G P t m
+
+-- the same, with a step or more
+pub data Moves (G : Graph) (P : State → Mem → Type 0) (t : State) (m : Mem) : Type 0 where
+  steps : (k : Junk → State) (m' : Mem)
+      → step G t.lines t.end t.regs t.area m ≡ go k m'
+      → ((z : Junk) → Flows G P (k z) m')
+      → Moves G P t m
+
+pub as_flow :
+    {G : Graph} {P : State → Mem → Type 0} {t : State} {m : Mem} → Moves G P t m → Flows G P t m
+as_flow (steps k m' e next) = steps k m' e next
+
+pub then_moves : {G : Graph} {P : State → Mem → Type 0} {t : State} {m : Mem}
+    → Flows G (Moves G P) t m
+    → Moves G P t m
+then_moves (there moves) = moves
+then_moves (steps k m' e next) = steps k m' e λ z. as_flow (then_moves (next z))
+
+-- K holds where the source has run the lines, whatever each havoc leaves
+abbrev pub Turned : ℕ → Regs → Mem → List Inst → (Regs → Mem → Type 0) → Type 0
+Turned area ρ m [] K = K ρ m
+Turned area ρ m (i ∷ is) K =
+    (e : Effect)
+    → effect area ρ m i ≡ some e
+    → (z : ℕ) → Turned area (regs_after ρ z e) (mem_after m e) is K
+
+abbrev pub WordyGraph : Graph → Type 0
+WordyGraph G = (b : ℕ) (c : Code) → get_elem? G.blocks b ≡ some c → All Wordy c.0
+
+-- where the graph names only words, its registers hold only words
+abbrev pub Words : Graph → Regs → Type 0
+Words G ρ = WordyGraph G → (r : ℕ) → ρ r < 2 ^ 64
+
+-- The two sides agree on the registers of which `old` holds. The others are the target's own, or
+-- the source does not need them.
+mod _ (old : ℕ → Bool) where
+  abbrev pub Agree : Regs → Regs → Type 0
+  Agree ρ ρ' = (r : ℕ) → T (old r) → ρ r ≡ ρ' r
+
+  -- the target stands at c, with the memory m, and its old registers hold what ρ holds
+  abbrev pub Stands : Code → Regs → ℕ → Mem → State → Mem → Type 0
+  Stands c ρ area m t m' =
+      (t.lines ≡ c.0) × (t.end ≡ c.1) × (t.area ≡ area) × Agree ρ t.regs × (m' ≡ m)
+
+  -- where the target stands after a line of the source with that effect
+  abbrev pub After : Code → Regs → ℕ → Mem → Effect → State → Mem → Type 0
+  After c ρ area m nothing t m' = Stands c ρ area m t m'
+  After c ρ area m (set d v) t m' = Stands c (update ρ d v) area m t m'
+  After c ρ area m (havoc d) t m' = (v : ℕ) × (v < 2 ^ 64) × Stands c (update ρ d v) area m t m'
+  After c ρ area m (write w) t m' = Stands c ρ area w t m'
+
+  mod _ (G G' : Graph) where
+    -- the target's code from c runs to c', doing what the line does
+    abbrev pub Becomes : Inst → Code → Code → Type 0
+    Becomes i c c' =
+        (area : ℕ) (ρ ρ' : Regs) (m : Mem) (e : Effect)
+        → Agree ρ ρ'
+        → AreBytes m.at
+        → effect area ρ m i ≡ some e
+        → Flows G' (After c' ρ area m e) (state c ρ' area) m
+
+    -- a call keeps the words that it passes
+    abbrev pub Passes : List Operand → Type 0
+    Passes args = (ρ ρ' : Regs) → Agree ρ ρ' → map (operand ρ') args ≡ map (operand ρ) args
+
+    -- the target's code from c goes to where the end goes
+    abbrev pub Jumps : End → Code → Type 0
+    Jumps e c =
+        (area : ℕ) (ρ ρ' : Regs) (m : Mem) (l : ℕ) (b b' : Code)
+        → Agree ρ ρ'
+        → next e ρ ≡ some l
+        → get_elem? G.blocks l ≡ some b
+        → get_elem? G'.blocks l ≡ some b'
+        → Moves G' (Stands b' ρ area m) (state c ρ' area) m
+
+    -- The target waits at t with the memory n, and the source runs on alone, without a call, until
+    -- it starts a block to which the target's code runs.
+    pub data Ahead (t : State) (n : Mem) : State → Mem → Type 0 where
+      halts : {s : State} {m : Mem} → step G s.lines s.end s.regs s.area m ≡ halt → Ahead t n s m
+      runs : {s : State} {m : Mem} (s' : State) (m' : Mem)
+          → step G s.lines s.end s.regs s.area m ≡ go (λ z. s') m'
+          → Ahead t n s' m'
+          → Ahead t n s m
+      lands : {s : State} {m : Mem} (l : ℕ)
+          → get_elem? G.blocks l ≡ some (s.lines, s.end)
+          → AreBytes m.at
+          → ((b' : Code)
+              → get_elem? G'.blocks l ≡ some b'
+              → Moves G' (Stands b' s.regs s.area m) t n)
+          → Ahead t n s m
+
+    -- the target's code from c goes to the block l, or to a block that the source reaches from
+    -- there
+    abbrev pub Leaps : ℕ → Code → Type 0
+    Leaps l c =
+        (area : ℕ) (ρ ρ' : Regs) (m : Mem) (b : Code)
+        → Agree ρ ρ'
+        → AreBytes m.at
+        → Words G ρ
+        → get_elem? G.blocks l ≡ some b
+        → Ahead (state c ρ' area) m (state b ρ area) m
+
+    abbrev pub Returns : List ℕ → Mem → State → Mem → Type 0
+    Returns ws m t m' = (m' ≡ m) × (step G' t.lines t.end t.regs t.area m' ≡ ret ws)
+
+    -- Where the source's end branches or switches to a block, the target goes there. Where it
+    -- jumps, the target goes there or to a block that the source reaches from there. Where it
+    -- returns, the target returns the same words. Where it is stuck, the target owes nothing.
+    abbrev pub Closes : End → Code → Type 0
+    Closes (jump l) c = Leaps l c
+    Closes (branch t a b) c = Jumps (branch t a b) c
+    Closes (switch r cases o) c = Jumps (switch r cases o) c
+    Closes (return vs) c =
+        (area : ℕ) (ρ ρ' : Regs) (m : Mem)
+        → Agree ρ ρ'
+        → Flows G' (Returns (map (operand ρ) vs) m) (state c ρ' area) m
+    Closes stuck c = Unit {0}
+
+    -- the target's code from c runs to c', doing what the lines do together
+    abbrev pub Many : List Inst → Code → Code → Type 0
+    Many is c c' =
+        (area : ℕ) (ρ ρ' : Regs) (m : Mem)
+        → Agree ρ ρ'
+        → AreBytes m.at
+        → Turned area ρ m is
+            λ ρ₁ m₁. AreBytes m₁.at × Flows G' (Stands c' ρ₁ area m₁) (state c ρ' area) m
+
+    -- a block of the source, from the target's code at c
+    pub data Walk (e : End) : List Line → Code → Type 0 where
+      ends : {c : Code} → Closes e c → Walk e [] c
+      walks : {ls : List Line} {c : Code} (i : Inst) (c' : Code)
+          → Becomes i c c'
+          → Walk e ls c'
+          → Walk e (plain i ∷ ls) c
+      passes :
+          {ls : List Line} {c : Code} (g : ℕ) (args : List Operand) (results : List ℕ) (c' : Code)
+          → c ≡ (call g args results ∷ c'.0, c'.1)
+          → Passes args
+          → Walk e ls c'
+          → Walk e (call g args results ∷ ls) c
+      several : {ls : List Line} {c : Code} (i : Inst) (is : List Inst) (c' : Code)
+          → Many (i ∷ is) c c'
+          → Walk e ls c'
+          → Walk e (plain i ∷ (map plain is ++ ls)) c
+
+pub record Expanded (G G' : Graph) : Type 0 where
+  pub old : ℕ → Bool
+  pub params : G'.params ≡ G.params
+  pub area : G'.area ≡ G.area
+  pub blocks : (l : ℕ) (b : Code)
+      → get_elem? G.blocks l ≡ some b
+      → (b' : Code) × (get_elem? G'.blocks l ≡ some b') × Walk old G G' b.1 b.0 b'

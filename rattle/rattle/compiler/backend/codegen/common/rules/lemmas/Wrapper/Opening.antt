@@ -1,0 +1,472 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the wrapper's first instruction to the body's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, When
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Lemmas.Running use
+    forget_instruction, label_is_low, run_counted, same_address
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, effective, load, push, set_flags, set_register
+from Rattle.o3_interface.specs.Instance use Suits
+from Rattle.o3_interface.specs.Names use Place, in_register, in_xmm, word_at
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Buffers use
+    AreListed, run_take_buffers, still_listed, under
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Forwarding use AreForwarded, run_forward_all
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Framing use
+    Changes, HasWord, HaveArrived, IsFramed, arguments, bottom, changes_again, changes_more,
+    frame_of, framed_after_writes, heap, no_changes, run_load, run_store, still_has, word_of,
+    word_of-arguments
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Saving use run_find_table
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Storage use
+    IsInScope, IsStoring, others_of, run_take_chains
+from Rattle.o3_rules.specs.Lemmas.Wrapper.Terms use IsOwnTable
+from Rattle.o3_tracking.specs.Shared.Wrapper use
+    AreAsked, AreEachAsked, Chain, CloseFrame, EachWord, Save, TakeStorage, Wrapper, WrapperCode,
+    borrowed, buffers_size, can_save, chain_start, descriptor_depth, has_storage, list_size
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from Rattle.x64_refinement.specs.Instructions use
+    R10, R11, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx, Ret, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, above
+from Rattle.x64_refinement.specs.Internal.TableRuntime use HasOwnRecipe
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, IsWhole, at_address, entry_core, frame_base, frame_overflows, go,
+    stack_limit, the_context
+from Rattle.x64_refinement.specs.Lemmas.Calls.Uncallable use counts_agree
+from Rattle.x64_refinement.specs.Lemmas.Invariant use arguments_top, bounds, depth_after-zero, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_check_stack
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Locals use same_word_at
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use
+    Incoming, first_frame, first_heap, frame_after_writes, incoming, is_free, read_private,
+    run_open_any_frame, stored_or_same
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use reads_at, run_load_known
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use IsRunning
+from RattleDenotation.Denotation use can_start
+from RattleFunction.Agreement use is_private
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use Frame
+from RattleFunction.Operations use IsOverflowing, resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use TermIndex, generic, local_types
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.Lists use holds_at, index_of, is_inside
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) (it : Wrapper) where
+  -- The wrapper is for this function.
+  pub record Serves : Type 0 where
+    pub has_id : it.id ≡ this.site.callee.id
+    pub whole : IsWhole this
+    pub suits :
+        Suits this.host.linking.executable this.site.callee.id this.plan.f (the_context this)
+    pub has_slots : it.has_slots ≡ ltb 0 suits.needs.slot_count
+    pub is_generic : 0 < this.plan.f.generics.parameter_count
+    pub has_recipe : it.has_slots ≡ true → HasOwnRecipe this.host.linking linked this.site.callee.id
+    pub can_save : all can_save it.saved ≡ true
+    pub has_top : arguments_top this ≡ frame_base this + 16 + 8 * it.stack_words
+    pub are_locals :
+        (term : TermIndex) → IsIn term it.buffers → IsIn (generic term) (local_types this.plan.f)
+    pub are_in_scope : (chain : Chain) (term : TermIndex)
+        → IsIn chain it.chains
+        → IsIn term chain
+        → IsInScope this it term
+    pub asks_buffers :
+        AreAsked this.host.linking.executable this.site.callee.id it.buffer_homes it.buffers
+    pub asks_chains :
+        AreEachAsked this.host.linking.executable this.site.callee.id it.chain_homes it.chains
+
+  abbrev pub storage_top : ℕ
+  storage_top = bottom this it - buffers_size (the_context this) it.buffers
+
+  abbrev AreBorrowed : (bytes : ℕ → ℕ) → Type 0
+  AreBorrowed bytes =
+      has_storage it ≡ true
+      → HasWord this it bytes (descriptor_depth it) ((entry_core this).register R10)
+        × HasWord this it bytes (descriptor_depth it + 8) ((entry_core this).register R11)
+
+  -- All is set aside, down to `end`.
+  pub record IsSetAside (tables : Tables) (bytes : ℕ → ℕ) (end : ℕ) : Type 0 where
+    pub starts : can_start (the_context this) this.plan.f ≡ true
+    pub table : ℕ
+    pub has_table : HasWord this it bytes 8 table
+    pub is_own : IsOwnTable this (heap this it tables) table
+    pub are_listed : AreListed this it bytes 0 0 it.buffers
+    pub has_top : has_storage it ≡ true → HasWord this it bytes 16 storage_top
+    pub has_chains : (chain : Chain)
+        → IsIn chain it.chains
+        → end ≤ chain_start (the_context this) storage_top chain
+
+  still_set_aside : {tables : Tables} {old new : ℕ → ℕ} {end : ℕ} (lower : ℕ)
+      → Changes this it 0 0 old new
+      → (list_size it ≤ frame_base this) × (lower ≤ end)
+      → IsSetAside tables old end
+      → IsSetAside tables new lower
+  still_set_aside _ changes inside old = record {
+    starts = old.starts;
+    table = old.table;
+    has_table = still_has this it changes 8 _ (omega only inside) (inr omega) old.has_table;
+    is_own = old.is_own;
+    are_listed =
+        still_listed this it it.buffers 0 0 (changes_more this it changes 0 16 omega)
+          (omega only inside) old.are_listed;
+    has_top =
+        λ has. still_has this it changes 16 _ (omega only inside) (inr omega) (old.has_top has);
+    has_chains = λ chain listed. omega only (inside, old.has_chains chain listed);
+  }
+
+  -- At the body's first instruction.
+  pub record IsEntered (back : ℕ) (tables : Tables) (s : Core) : Type 0 where
+    pub framed : IsFramed this it tables (frame_of s)
+    pub arrived : HaveArrived this it it.saved (arguments s)
+    pub has_list : s.register R10 ≡ frame_base this
+    pub set_aside : IsSetAside tables s.bytes (s.register Rsp + 8 + 8 * it.stack_words)
+    pub rsp :
+        let top = s.register Rsp + 8 + 8 * it.stack_words in
+        (stack_limit this ≤ s.register Rsp + 8)
+        × (s.register Rsp % 16 ≡ 8)
+        × (top + buffers_size (the_context this) it.buffers + list_size it ≤ frame_base this)
+    pub returns_to : load 8 (s.register Rsp) s.bytes ≡ back
+    pub are_forwarded : AreForwarded this it.stack_words (s.register Rsp + 8) s.bytes
+
+  with_result_address : (own_words : Incoming)
+      → all can_save it.saved ≡ true
+      → HaveArrived this it it.saved own_words
+      → HaveArrived this it it.saved (record own_words { r11 = (entry_core this).register R11 })
+  with_result_address own_words can arrived place listed =
+      let (index, found) = index_of it.saved place listed in
+      by_place place (holds_at can_save it.saved can index found) (arrived place listed)
+    where
+      by_place : (own : Place)
+          → can_save own ≡ true
+          → word_of own_words own ≡ word_at (entry_core this) own
+          → word_of (record own_words { r11 = (entry_core this).register R11 }) own
+            ≡ word_at (entry_core this) own
+      by_place (in_register R11) _ _ = refl
+      by_place (in_register Rdi) _ same = same
+      by_place (in_register Rsi) _ same = same
+      by_place (in_register Rdx) _ same = same
+      by_place (in_register Rcx) _ same = same
+      by_place (in_register R8) _ same = same
+      by_place (in_register R9) _ same = same
+      by_place (in_xmm _) _ same = same
+      by_place _ never _ = absurd (false≢true never)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    {h : Heap} where
+  -- All that this needs of the frame is that the caller's registers are where they were put.
+  pub run_close_frame : (from to : ℕ) (s : Core)
+      → CloseFrame at from to
+      → ((a : ℕ)
+          → (frame_base this ≤ a) × (a < frame_base this + 8)
+          → is_private this.host.setting h.shared.memory a ≡ true)
+      → s.register Rbp ≡ frame_base this
+      → (kept s).others ≡ (kept (entry_core this)).others
+      → load 8 (frame_base this) s.bytes ≡ (entry_core this).register Rbp
+      → ((rsp rbp : ℕ)
+          → let t = set_register Rbp rbp (set_register Rsp rsp s) in
+            map t.register (Rsp ∷ callee_saved)
+              ≡ map (entry_core this).register (Rsp ∷ callee_saved)
+            → At aim tree h to t)
+      → At aim tree h from s
+  run_close_frame _ _ s code is_hidden rbp others saved rest =
+      let entry = entry_core this in
+      let limits = rbp & bounds this in
+      let lifted = set_register Rsp (effective (above Rbp 8) s) s in
+      let is_back : effective (above Rbp 8) s ≡ entry.register Rsp = omega only limits in
+      go code.first tt tt refl (
+        run_load_known lifted (entry.register Rbp) code.rest
+          (reads_at this h lifted _ (frame_base this) _ (omega only limits)
+            (read_private this h _ 8 is_hidden) saved)
+          (rest _ _ λ i. [ is_back i, get_or (others i) 0 0, entry.register Rbp,
+            get_or (others i) 1 0, get_or (others i) 2 0, get_or (others i) 3 0,
+            get_or (others i) 4 0 ]))
+
+mod _ (at : Placement) {this : Activation at.image} {it : Wrapper} {aim : Aim this}
+    {tree : Computation} (serves : Serves this it) (same_frames : aim.frames ≡ this.start.frames)
+    (from to : ℕ) (code : WrapperCode it at from to)
+    (enters : (back middle end : ℕ) (tables : Tables) (s : Core)
+      → CloseFrame at back middle × Is Ret at middle end
+      → IsEntered this it back tables s
+      → At aim tree (heap this it tables) to s) where
+  is_running : IsRunning this aim.frames
+  is_running =
+      (0, ap (λ (frames : List Frame). get_elem? frames 0) (same_frames ∙ this.is_entry.has_frame))
+
+  -- From the stack words on.
+  calls : (tables : Tables) (s : Core) (used : ℕ)
+      → IsFramed this it tables (frame_of s)
+      → HaveArrived this it it.saved (arguments s)
+      → IsSetAside this it tables s.bytes (bottom this it - used)
+      → let buffers = buffers_size (the_context this) it.buffers in
+        (s.register Rsp ≡ under (bottom this it) used) × (used ≤ bottom this it) × (buffers ≤ used)
+        → At aim tree (heap this it tables) code.code.rest.rest.rest.rest.rest.middle s
+  calls tables s used framed arrived set_aside lowered =
+      let forwarding = code.code.rest.rest.rest.rest.rest.rest in
+      let calling = forwarding.rest.rest in
+      let ends = calling.rest.rest.rest.rest in
+      let back = calling.middle in
+      run_forward_all at serves.has_top _ _ used s forwarding.first (lowered.0, lowered.1) framed
+        (frame_overflows refl)
+        λ t rsp same now changes forwarded.
+          let u = set_register R10 (t.register Rbp) t in
+          let last = push back u in
+          let limits = rsp & lowered & framed.has_list & serves.has_top & bounds this in
+          let address = t.register Rsp - 8 in
+          let writes = stored_or_same 8 address back t.bytes in
+          let pushed : Changes this it 0 0 t.bytes last.bytes = record {
+            keeps = λ a above _. omega only (writes a, above, limits);
+          } in
+          go forwarding.rest.first tt tt refl (record {
+            from =
+                run_counted {s = u} calling.first.1
+                  (subst⁻¹ IsUserAddress calling.first.2 (label_is_low at _), omega only limits)
+                  (record {
+                    each = λ a high low. rw (is_free this a (omega only (high, low, limits)));
+                    is_low = omega only limits;
+                  })
+                  λ _ _. same_address (sym calling.first.2) (
+                    forget_instruction {goal = aim.goal}
+                      (at_address (ends.0 ∙ sym ends.1) (
+                        enters back _ _ tables last (calling.rest.first, calling.rest.rest.first)
+                          (record {
+                            framed =
+                                framed_after_writes this it now last.bytes address (address + 8)
+                                  (omega only limits) writes;
+                            arrived = subst⁻¹ (HaveArrived this it it.saved) same arrived;
+                            has_list = now.rbp;
+                            set_aside =
+                                still_set_aside this it _ (changes_again this it changes pushed)
+                                  (omega only limits) set_aside;
+                            rsp = omega only limits;
+                            returns_to = omega only (load-stored 8 address back t.bytes,
+                                (calling.first.1).has_text.in_user_space, (calling.first.1).ends);
+                            are_forwarded = λ index inside.
+                                let same_place : address + 8 + 8 * index
+                                    ≡ t.register Rsp + 8 * index =
+                                  omega only limits in
+                                ap (λ a. load 8 a last.bytes) same_place
+                                ∙ same_word_at this _ t.bytes last.bytes
+                                    (λ a within. omega only (writes a, within, limits))
+                                ∙ forwarded index inside;
+                          }))).from);
+          })
+
+  mod _ (has : has_storage it ≡ true) (origin : Core) (table : ℕ)
+      (arrived : HaveArrived this it it.saved (arguments origin))
+      (are_borrowed : AreBorrowed this it origin.bytes) where
+    gives_back : {tables : Tables} {s : Core}
+        → IsStoring this it origin table (storage_top this it) tables s
+        → HasWord this it s.bytes (descriptor_depth it) ((entry_core this).register R10)
+          × HasWord this it s.bytes (descriptor_depth it + 8) ((entry_core this).register R11)
+          × HaveArrived this it it.saved
+              (record (others_of s) { r11 = (entry_core this).register R11 })
+    gives_back storing =
+        let inside = storing.framed.has_list in
+        (still_has this it storing.changes _ _ (omega only inside) (inr (omega only))
+            (are_borrowed has).0,
+          still_has this it storing.changes _ _ (omega only inside) (inr (omega only))
+            (are_borrowed has).1,
+          subst⁻¹
+            (λ (others : Incoming).
+              HaveArrived this it it.saved (record others { r11 = (entry_core this).register R11 }))
+            storing.same (with_result_address this it (arguments origin) serves.can_save arrived))
+
+  -- From the buffers on.
+  sets_aside : (tables : Tables) (s : Core)
+      → can_start (the_context this) this.plan.f ≡ true
+      → IsFramed this it tables (frame_of s)
+      → HaveArrived this it it.saved (arguments s)
+      → IsOwnTable this (heap this it tables) (s.register Rax)
+      → HasWord this it s.bytes 8 (s.register Rax)
+      → AreBorrowed this it s.bytes
+      → s.register Rsp ≡ bottom this it
+      → At aim tree (heap this it tables) code.code.rest.rest.rest.middle s
+  sets_aside tables s starts framed arrived is_own has_table are_borrowed rsp =
+      let taking = code.code.rest.rest.rest.rest in
+      let buffers = buffers_size (the_context this) it.buffers in
+      let top = storage_top this it in
+      let table = s.register Rax in
+      let inside = framed.has_list in
+      run_take_buffers at serves.is_generic starts (frame_overflows refl) it.buffer_homes it.buffers
+        0 0 _ _ s taking.first serves.asks_buffers serves.are_locals (omega only) (omega only)
+        framed is_own (omega only (rsp, bounds this))
+        λ t sizes now same lowered changes are_listed.
+          let still_arrived = subst⁻¹ (HaveArrived this it it.saved) same arrived in
+          let still_table =
+            still_has this it changes 8 _ (omega only inside) (inl omega) has_table in
+          by_test (has_storage it)
+            (λ has.
+              let storing =
+                subst (λ b. When b (TakeStorage it) at taking.middle taking.rest.middle) has
+                  taking.rest.first in
+              run_check_stack at _ {s = t} (bottom this it) buffers storing.first
+                (ap (λ all. get_or all 4 0) now.others, omega only (bounds this),
+                  omega only (sizes, bounds this), lowered)
+                (λ _. frame_overflows refl)
+                λ flags has_room.
+                  let is_top : t.register Rsp ≡ top = omega only (lowered, has_room, bounds this) in
+                  run_store (set_flags flags t) now 16 (omega only) Rsp storing.rest.first omega
+                    λ bytes stored more has_top.
+                      let origin = record (set_flags flags t) { bytes = bytes } in
+                      let still_borrowed : AreBorrowed this it bytes = λ _.
+                        (still_has this it more _ _ (omega only inside) (inr (omega only)) (
+                            still_has this it changes _ _ (omega only inside) (inr (omega only))
+                              (are_borrowed has).0),
+                          still_has this it more _ _ (omega only inside) (inr (omega only)) (
+                            still_has this it changes _ _ (omega only inside) (inr (omega only))
+                              (are_borrowed has).1)) in
+                      let origin_table =
+                        still_has this it more 8 _ (omega only inside) (inl omega) still_table in
+                      run_take_chains at it origin table top serves.is_generic starts origin_table
+                        (has_top ∙ is_top) (omega only) (λ _. frame_overflows refl) it.chain_homes
+                        it.chains _ _ tables origin storing.rest.rest.first serves.asks_chains
+                        serves.are_in_scope
+                        (record {
+                          framed = stored;
+                          changes = no_changes this it;
+                          same = refl;
+                          is_own = is_own;
+                          has_room = omega only (is_top, has_room);
+                        })
+                        λ later u done lower each.
+                          let (_, result_word, back) =
+                            gives_back has origin table still_arrived still_borrowed done in
+                          let limits = lower & done.has_room & has_room & bounds this in
+                          let used = bottom this it - u.register Rsp in
+                          run_load u done.framed _ (omega only) R11 _ storing.rest.rest.rest
+                            result_word
+                            (calls later (set_register R11 ((entry_core this).register R11) u) used
+                              done.framed back
+                              (still_set_aside this it _ done.changes (omega only (inside, limits))
+                                (record {
+                                  starts = starts;
+                                  table = table;
+                                  has_table = origin_table;
+                                  is_own = done.is_own;
+                                  are_listed =
+                                      still_listed this it it.buffers 0 0
+                                        (changes_more this it more 0 16 omega) (omega only inside)
+                                        are_listed;
+                                  has_top = λ _. has_top ∙ is_top;
+                                  has_chains = each;
+                                }))
+                              (omega only limits)))
+            λ has_none.
+              at_address
+                (subst (λ b. When b (TakeStorage it) at taking.middle taking.rest.middle) has_none
+                  taking.rest.first)
+                (calls tables t buffers now still_arrived
+                  (record {
+                    starts = starts;
+                    table = table;
+                    has_table = still_table;
+                    is_own = is_own;
+                    are_listed = are_listed;
+                    has_top = λ has. absurd (cc only (has, has_none));
+                    has_chains = λ chain listed.
+                        let (index, found) = index_of it.chains chain listed in
+                        absurd (grind_qf only (has_none, is_inside it.chains index found));
+                  })
+                  (lowered, omega only sizes, omega only))
+
+  mod _
+      (may_abort : can_start (the_context this) this.plan.f ≡ false
+        → IsOverflowing (resumed tree this.site.callers)) where
+    -- From the table on.
+    finds : (s : Core)
+        → IsFramed this it this.start.tables (frame_of s)
+        → (s.register Rsp ≡ bottom this it) × (incoming s ≡ incoming (entry_core this))
+        → AreBorrowed this it s.bytes
+        → At aim tree (first_heap this) code.code.rest.middle s
+    finds s framed same are_borrowed =
+        let finding = code.code.rest.rest in
+        let inside = framed.has_list in
+        let agree =
+          counts_agree this.host.setting.program this.site.callee this.plan.f
+            serves.whole.has_function serves.whole.has_context in
+        run_find_table at aim tree serves.whole serves.suits serves.is_generic serves.has_id
+          serves.can_save is_running may_abort s framed same.0
+          (ap this.start.tables.view.table_at (ap (λ (own : Incoming). own.r10) same.1)
+            ∙ this.is_entry.is_call.passes.has_descriptor agree
+                (omega only (serves.is_generic, agree this.plan.f serves.whole.has_function)))
+          (λ place listed.
+            let (index, found) = index_of it.saved place listed in
+            ap (λ (own : Incoming). word_of (record own { r10 = 0 }) place) same.1
+            ∙ word_of-arguments (entry_core this) place
+                (holds_at can_save it.saved serves.can_save index found))
+          _ _ finding.first serves.has_slots serves.has_recipe
+          λ tables t starts is_own now rsp arrived changes.
+            run_store t now 8 (omega only) Rax finding.rest.first omega
+              λ bytes stored more has_table.
+                sets_aside tables (record t { bytes = bytes }) starts stored arrived is_own
+                  has_table
+                  (λ has.
+                    (still_has this it more _ _ (omega only inside) (inr (omega only)) (
+                        still_has this it changes _ _ (omega only inside) (inl (omega only))
+                          (are_borrowed has).0),
+                      still_has this it more _ _ (omega only inside) (inr (omega only)) (
+                        still_has this it changes _ _ (omega only inside) (inl (omega only))
+                          (are_borrowed has).1)))
+                  rsp
+
+    abbrev list_plan : Plan
+    list_plan = record this.plan {
+      f.parameters = [];
+      f.variables = [];
+      spare = [];
+      greatest_depth = descriptor_depth it + 8 + 8 * length it.saved;
+    }
+
+    pub run_wrapper : At aim tree (first_heap this) from (entry_core this)
+    run_wrapper =
+        let opening = code.code in
+        run_open_any_frame at {this = this} {aim = aim} {tree = tree} list_plan opening.middle
+          (record {
+            fact = (omega only (depth_after-zero list_plan), omega only opening.first.fact);
+            code = opening.first.code;
+          })
+          λ s opened.
+            let limits = bounds this & opened.has_registers & opened.fits_stack in
+            let framed : IsFramed this it this.start.tables (frame_of s) = record {
+              has_list = (opened.fits_stack.2, opening.first.fact);
+              rbp = opened.has_registers.1;
+              others = opened.keeps_others;
+              updates = no_updates;
+              in_frame = frame_after_writes (first_frame this) s.bytes λ a. elim (opened.writes a) [
+                | inl same ↦ inl same
+                | inr inside ↦ inr (is_free this a (omega only (inside, limits)),
+                    inl (omega only (inside, limits)))
+              ];
+              saves_rbp = opened.saves_rbp;
+              keeps_above = λ a above. omega only (opened.writes a, above);
+            } in
+            let rsp : s.register Rsp ≡ bottom this it = omega only limits in
+            let Saving = λ (b : Bool).
+              When b (EachWord Save (descriptor_depth it) (borrowed it)) at opening.middle
+                opening.rest.middle in
+            by_test (has_storage it)
+              (λ has.
+                let saving = subst Saving has opening.rest.first in
+                run_store s framed _ (omega only) R10 saving.first (omega only) λ bytes now _ first.
+                  run_store (record s { bytes = bytes }) now _ (omega only) R11 saving.rest.first
+                    (omega only)
+                    λ last later more second. at_address saving.rest.rest (
+                      finds (record s { bytes = last }) later (rsp, opened.keeps_incoming)
+                        λ _.
+                          (still_has this it more _ _ (omega only framed.has_list)
+                                (inl (omega only)) first
+                              ∙ ap (λ (own : Incoming). own.r10) opened.keeps_incoming,
+                            second ∙ ap (λ (own : Incoming). own.r11) opened.keeps_incoming)))
+              λ has_none. at_address (subst Saving has_none opening.rest.first) (
+                finds s framed (rsp, opened.keeps_incoming) λ has. absurd (cc only (has, has_none)))

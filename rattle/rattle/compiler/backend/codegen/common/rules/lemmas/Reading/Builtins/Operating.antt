@@ -1,0 +1,220 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Values in words, and code that does what an action does.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Machine use bit_count, byte_count
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use as_tree, at_fault, is_now, knowing, learning
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use finds_less
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use still_stands
+from Rattle.o3_tracking.specs.Activation use Describes, Public, setting
+from Rattle.o3_tracking.specs.Known use Known
+pub from Rattle.o3_tracking.specs.Reading.Builtins.Operating use
+    AreEarly, AreExactlyIn, AreInputs, IsExactlyIn, IsIn, IsInput, Operates
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, Reader, Shows, Taken
+from Rattle.o3_tracking.specs.Reading.Within use Finds
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Instructions use Bits64, Width
+from Rattle.x64_refinement.specs.Internal.Codegen use has_sign, is_narrow, scalar_width
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    IsWordSized, Represents, extend, holds_of_represents, holds_unit, holds_weaken, int_is_scalar,
+    represents_of_holds, scalar_of, scalar_size
+from RattleDenotation.Context use Action, gives, performs
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, Call, Op
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Proofs.Frame use Grows
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use IntTy, i128, u128
+from RattleLanguage.Value use Pointer, Value, fits, has_nan, int, is_signed, ptr, unit
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleTables.View use Extends
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use Tree, ◌>>=◌
+from native.Nat use pow-le-pow_right
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- ## Values in words
+
+stays_unsigned : (kind : Scalar) (word : ℕ)
+    → has_sign kind ≡ false
+    → word < 256 ^ byte_count (scalar_width kind)
+    → (extend kind word ≡ word) × word < 2 ^ 64
+stays_unsigned kind word is_unsigned = rw is_unsigned (at_width (scalar_width kind))
+  where
+    at_width : (w : Width)
+        → word < 256 ^ byte_count w
+        → (cond (is_narrow w) (word % 2 ^ bit_count w) word ≡ word) × word < 2 ^ 64
+    at_width Bits64 is_small = (refl, is_small)
+    at_width _ is_small = omega
+
+unsigned_fits : (ty : IntTy) (n : ℕ) → IsWordSized ty → fits ty (pos n) ≡ true → n < 2 ^ 64
+unsigned_fits u128 _ never _ = absurd never
+unsigned_fits i128 _ never _ = absurd never
+unsigned_fits ty n _ is_in_range = omega ((fits_iff ty (pos n)).0 is_in_range).1
+
+mod _ (it : Reader) (now : MirState) (word : ℕ) where
+  pub is_in : (value : Value) → Represents (Public it.call now) word value → IsIn it now word value
+  is_in =
+      holds_of_represents _ it.call.scene.host.is_linked.is_for_x86 (Describes it.call now)
+        now.memory word
+
+  pub unit_is_in : IsIn it now word unit
+  unit_is_in =
+      holds_unit _ it.call.scene.host.is_linked.is_for_x86 (Describes it.call now) now.memory _
+
+  -- An unsigned value needs no extension.
+  pub unsigned_in : (value : Value) (kind : Scalar)
+      → scalar_of value ≡ some kind
+      → has_sign kind ≡ false
+      → IsExactlyIn it now word value
+      → Represents (Public it.call now) word value
+  unsigned_in value kind has_kind is_unsigned is_exact =
+      let program = (setting it.call).program.declarations in
+      let is_for_x86 = it.call.scene.host.is_linked.is_for_x86 in
+      let size =
+        scalar_size program is_for_x86 (Describes it.call now) now.memory value kind has_kind in
+      let (same, is_word) = stays_unsigned kind word is_unsigned (rw size at is_exact.1) in
+      subst (λ n. Represents (Public it.call now) n value) same
+        (represents_of_holds program is_for_x86 (Describes it.call now) now.memory word value kind
+          has_kind is_word is_exact.0)
+
+  pub pointer_in : (pointer : Pointer)
+      → IsExactlyIn it now word (ptr pointer)
+      → Represents (Public it.call now) word (ptr pointer)
+  pointer_in pointer = unsigned_in (ptr pointer) _ refl refl
+
+  pub is_exact : (value : Value) (kind : Scalar)
+      → scalar_of value ≡ some kind
+      → byte_count (scalar_width kind) ≡ 8
+      → IsInput it now word value
+      → IsExactlyIn it now word value
+  is_exact value kind has_kind is_wide input =
+      let size =
+        scalar_size (setting it.call).program.declarations it.call.scene.host.is_linked.is_for_x86
+          (Describes it.call now) now.memory value kind has_kind
+        ∙ is_wide in
+      (input.0, subst⁻¹ (λ count. word < 256 ^ count) size (input.2 (omega only size)))
+
+  pub is_input :
+      (value : Value) → it.IsWhole word → IsExactlyIn it now word value → IsInput it now word value
+  is_input _ whole exact = (exact.0, whole,
+      λ short. omega only (exact.1, pow-le-pow_right {n = 256} (omega only) {j = 8} short))
+
+  pub pointer_input : (pointer : Pointer)
+      → IsInput it now word (ptr pointer)
+      → Represents (Public it.call now) word (ptr pointer)
+  pointer_input pointer input = pointer_in pointer (is_exact (ptr pointer) _ refl refl input)
+
+  pub number_in : (ty : IntTy) (n : ℕ)
+      → IsWordSized ty
+      → is_signed ty ≡ false
+      → IsExactlyIn it now word (int ty (pos n))
+      → (word ≡ n) × word < 2 ^ 64
+  number_in ty n is_sized is_unsigned is_exact =
+      let represents =
+        unsigned_in (int ty (pos n)) _ (int_is_scalar ty (pos n) is_sized) is_unsigned is_exact in
+      let is_small = unsigned_fits ty n is_sized represents.0 in omega only (represents.1, is_small)
+
+  pub still_in : (later : MirState) (value : Value)
+      → Grows (setting it.call) now.memory later.memory
+      → Extends now.tables.view later.tables.view
+      → IsIn it now word value
+      → IsIn it later word value
+  still_in later _ memory tables = holds_weaken (still_stands it.call now later memory tables)
+
+-- ## Actions
+
+mod _ {it : Reader} {taken : Taken} {from to : it.Code} {known : Known} {now : MirState}
+    {Given : Facts it} {result : it.Word} where
+  pub faults : Operates it taken from to known now (run_action none) Given result
+  faults = record { finds = λ next _ _ _ _ _ _ _ _ _. as_tree (fault-bind next) at_fault }
+
+  pub unless_none : {A : Type 0} (option : Option A) (action : A → Option Action)
+      → ((a : A)
+          → option ≡ some a
+          → Operates it taken from to known now (run_action (action a)) Given result)
+      → Operates it taken from to known now (run_action (bind option action)) Given result
+  unless_none none _ _ = faults
+  unless_none (some a) _ rest = rest a refl
+
+  pub when_allowed : (test : Bool) (action : Option Action)
+      → (test ≡ true → Operates it taken from to known now (run_action action) Given result)
+      → Operates it taken from to known now (run_action (cond test action none)) Given result
+  when_allowed false _ _ = faults
+  when_allowed true _ rest = rest refl
+
+  pub given_more : {action : Tree (Op ⊕ Call) Value} {Less : Facts it}
+      → ((regs : it.Regs) (bytes : Bytes)
+          → Shows it known now regs bytes
+          → Given regs bytes
+          → Less regs bytes)
+      → Operates it taken from to known now action Less result
+      → Operates it taken from to known now action Given result
+  given_more implies operates = record {
+    finds = λ next hidden points scope Extra fits lasts settled given.
+        operates.finds next hidden points scope Extra fits lasts settled
+          λ regs bytes shows. implies regs bytes shows.0 (given regs bytes shows);
+  }
+
+  -- A test of MIR's state that Mid's state decides may be used before Mid moves.
+  pub learning_of : {action : Tree (Op ⊕ Call) Value} (test : Bool)
+      → ((regs : it.Regs) (bytes : Bytes)
+          → Shows it known now regs bytes
+          → Given regs bytes
+          → test ≡ true)
+      → (test ≡ true → Operates it taken from to known now action Given result)
+      → Operates it taken from to known now action Given result
+  learning_of test shown operates = record {
+    finds = λ next hidden points scope Extra fits lasts settled given rest.
+        learning test (λ regs bytes shows. shown regs bytes shows.0 (given regs bytes shows))
+          λ holds.
+            (operates holds).finds next hidden points scope Extra fits lasts settled given rest;
+  }
+
+  -- MIR has the value at once, and the code computes it.
+  pub giving_found : (value : Value)
+      → has_nan value ≡ false
+      → ((tree : Computation)
+          → Finds it taken from to known now tree Given {Answer = Unit {0}}
+              (λ _. tree)
+              (λ _ _. Unit)
+              λ _ later regs _.
+                IsIn it later (it.operand regs result) value × it.operand regs result < 2 ^ 64)
+      → Operates it taken from to known now (run_action (gives value)) Given result
+  giving_found value has_no_nan finds = record {
+    finds = λ next _.
+        finds_less (finds (run_action (gives value) >>= next)) (λ _ _ _ given. given)
+          λ _ _ _ _. (value, pure-bind value next, has_no_nan, λ _ _ _ has. has);
+  }
+
+-- There is no code.
+pub finds_at_once :
+    {it : Reader} {taken : Taken} {code : it.Code} {known : Known} {now : MirState}
+    {tree : Computation} {Given : Facts it}
+    → Finds it taken code code known now tree Given {Answer = Unit {0}}
+        (λ _. tree)
+        (λ _ later. later ≡ now)
+        λ _ _. Given
+finds_at_once {now} _ _ _ _ _ settled given rest =
+    knowing _ (λ regs bytes shows. (shows, given regs bytes shows))
+      (rest tt now is_now settled refl)
+
+-- Where MIR stands once it is about to perform an operation.
+pub at_operation :
+    (o : Builtin) (result : BuiltinAnswer o → Option Value) (next : Value → Computation)
+    (callers : List Caller)
+    → resumed (run_action (performs o result) >>= next) callers
+      ≡ at_builtin o (λ answer. or_fault (result answer) >>= next) callers
+at_operation o result next callers =
+    ap (λ tree. resumed tree callers) (node-bind _ next)
+    ∙ ap (λ top. at_node top callers) (root-node _)

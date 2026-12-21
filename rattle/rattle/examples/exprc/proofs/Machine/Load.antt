@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Once Linux has loaded the file, the thread is at its code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.exprc.crate.proofs.Lists use get_of_list
+from Rattle.exprc.crate.proofs.Machine.Memory use found_inside
+from Rattle.exprc.specs.Elf use Fits, Parses, image
+from Rattle.exprc.specs.Machine use Code, HasFile, IsAt, Process, Registers, Setting, layout
+from Rattle.exprc.specs.Process use Passes, Ready, as_bytes, file, writes_succeed
+from Rattle.exprc.types use elf-BASE, elf-HEADERS, elf-STACK_TOP
+from RattleLemmas.Memory use Permission, can_read
+from RattleX86Thread.Proofs.Loading use Grants, starts_ready
+use X86.Base.Bits
+from X86.Base.Prelude use ltb_iff
+from X86.Init use [], false, inl, inr, refl, some, true, ◌#◌, ◌++◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌⊎◌
+use X86.Std.BitVec
+use X86.Std.List
+from X86.Std.Nat use eq_of_beq
+use X86User.Abi.Elf
+from X86User.Abi.Elf use File, File-get, Segment
+from X86User.Abi.Sysno use Sysno
+from X86User.Correct use Start
+from X86User.Linux.Execve.Loaded use Launch, Launch-valid, loadable
+from X86User.Linux.Host use Host
+from X86User.Proofs.Basics use between_iff
+from native.Bool use ltb
+from native.List use length
+from std.Bool use cond
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- The two segments
+
+abbrev code_segment : (size : ℕ) → Segment
+code_segment size = record {
+  addr = elf-BASE;
+  memSize = size;
+  offset = 0;
+  fileSize = size;
+  readable = true;
+  writable = false;
+  executable = true;
+}
+
+abbrev stack_segment : (size : ℕ) → Segment
+stack_segment size = record {
+  addr = elf-STACK_TOP - size;
+  memSize = size;
+  offset = 0;
+  fileSize = 0;
+  readable = true;
+  writable = true;
+  executable = false;
+}
+
+contains : (segment : Segment) (address : ℕ)
+    → segment.addr ≤ address
+    → address < segment.addr + segment.memSize
+    → Elf.Segment-contains segment address ≡ true
+unfolding Elf.Segment-contains Elf.Segment-pageStart Elf.Segment-pageEnd
+contains segment address above below =
+    (between_iff (Elf.Segment-pageStart segment) address (Elf.Segment-pageEnd segment)).1 omega
+
+mod _ (size stack : ℕ) where
+  segment_of : (address : ℕ) → Segment
+  segment_of address =
+      cond (ltb address (elf-BASE + size)) (code_segment size) (stack_segment stack)
+
+  in_code_or_stack : (address : ℕ)
+      → Fits size stack
+      → can_read (layout size address) ≡ true
+      → ((elf-BASE ≤ address × address < elf-BASE + size)
+          × (layout size address ≡ Permission.executable)
+          × (segment_of address ≡ code_segment size))
+        ⊎ ((elf-STACK_TOP - 8 * size ≤ address × address < elf-STACK_TOP)
+            × (layout size address ≡ Permission.writable)
+            × (segment_of address ≡ stack_segment stack))
+  unfolding layout segment_of
+  in_code_or_stack address fits used = grind_qf
+
+  is_granted :
+      Fits size stack
+      → (address : ℕ) → can_read (layout size address) ≡ true
+      → (64 ≤ address × address < 2 ^ 47 - 64)
+        × (segment_of address ∈ (image size stack).segments)
+        × Grants (segment_of address) address (layout size address)
+  unfolding image
+  is_granted fits address used = elim (in_code_or_stack address fits used) [
+    | inl (inside, permission, segment) ↦
+        rw (permission, segment) (omega only (fits, inside), ◌∈◌.head,
+            record {
+              contains = contains _ address inside.0 inside.1;
+              readable = refl;
+              writable = λ never. never;
+              executable = λ _. refl;
+            })
+    | inr (inside, permission, segment) ↦
+        rw (permission, segment) (omega only (fits, inside), ◌∈◌.tail ◌∈◌.head,
+            record {
+              contains = contains _ address (omega only (fits, inside)) (omega only (fits, inside));
+              readable = refl;
+              writable = λ _. refl;
+              executable = λ never. never;
+            })
+  ]
+
+  code_byte : (source : File) (index : ℕ)
+      → index < size
+      → Elf.Segment-byte (segment_of (elf-BASE + index)) source (elf-BASE + index)
+        ≡ File-get source index
+  unfolding segment_of Elf.Segment-byte
+  code_byte source index inside =
+      let in_code : segment_of (elf-BASE + index) ≡ code_segment size = grind_qf only inside in
+      rw in_code (grind_qf (eq_of_beq size 0, (ltb_iff size size).0))
+
+getD-as_bytes : (code : Code) (index byte : ℕ)
+    → List.get? code index ≡ some byte
+    → Bits.toNat (List.getD (as_bytes code) index (0 # 8)) ≡ byte % 256
+getD-as_bytes [] _ _ found = absurd cc
+getD-as_bytes (first ∷ _) zero byte found =
+    let same : first ≡ byte = cc in rw (same, BitVec.toNat_ofNat)
+getD-as_bytes (_ ∷ rest) (suc index) byte found = getD-as_bytes rest index byte found
+
+has_file : (whole : Code) (stack : ℕ)
+    → HasFile
+        (λ address.
+          Bits.toNat
+            (Elf.Segment-byte (segment_of (length whole) stack address) (file whole) address))
+        whole
+unfolding file
+has_file whole stack index byte found =
+    rw (code_byte _ stack _ index (found_inside whole index byte found), get_of_list)
+      (getD-as_bytes whole index byte found)
+
+-- ---- The start
+
+pub loads : (whole : Code) (stack : ℕ) (launch : Launch)
+    → Parses whole stack
+    → Launch-valid launch ≡ true
+    → loadable (file whole) launch ≡ true
+unfolding loadable image
+loads _ _ _ parses valid = rw parses valid
+
+pub starts_at_code :
+    (head code : Code) (stack : ℕ) {host : Host} {launch : Launch} {start : Process}
+    → length head ≡ elf-HEADERS
+    → Fits (length (head ++ code)) stack
+    → Parses (head ++ code) stack
+    → Ready host launch
+    → Start host writes_succeed (file (head ++ code)) launch start
+    → (x : Setting) × (registers : Registers) × IsAt x start code registers [] []
+      × (x.file ≡ head ++ code)
+      × (x.setup.config ≡ host.config)
+unfolding image
+starts_at_code head code stack sized fits parses ready started =
+    let size = length (head ++ code) in
+    let (setup, user, is_ready, config, laid_out, filter, inherits, rip) =
+      starts_ready (image size stack) (layout size) (segment_of size stack) started parses refl refl
+        (is_granted size stack fits) in
+    (record {
+      setup = setup;
+      file = head ++ code;
+      fits = omega only fits;
+      laid_out = laid_out;
+      may_write = subst (λ it. Passes it Sysno.write) (sym filter) ready.may_write;
+      may_exit = subst (λ it. Passes it Sysno.exit_group) (sym filter) ready.may_exit;
+      has_output = inherits 1 ready.output_open omega;
+    },
+      user.gpr,
+      record {
+        user = user;
+        memory = _;
+        is_ready = is_ready;
+        earlier = head;
+        ends_file = refl;
+        rip = rip ∙ ap (λ n. Bits.ofNat 64 (elf-BASE + n)) (sym sized);
+        gpr = refl;
+        has_file = has_file (head ++ code) stack;
+        has_stack = tt;
+        stack_fits = omega;
+        traced = started.trace;
+      },
+      refl, config)

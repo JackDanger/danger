@@ -1,0 +1,431 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Writing one part after another.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.body.specs.Erasure use LangItems
+from Rattle.body.specs.Lemmas.Bodies use joined
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use Convention, in_order
+from Rattle.body.specs.Moves use empties, fills
+use Rattle.body.specs.Syntax
+from Rattle.lower.specs.Internal.Emitting use
+    Appends, ArePlainLocals, Emits, Finds, Gives, Keeps, MayName, OnlyNames, Refuses, Stays, Writes,
+    location_of
+from Rattle.lower.specs.Internal.Scene use
+    Fits, HasFrame, IsErasureOf, LinksFlags, Scene, lang, seen, tables, typed
+pub from Rattle.lower.specs.Internal.Walking use followed_by
+from Rattle.lower.specs.Known use Known, known_of
+from Rattle.lower.specs.Lemmas.Machines use explains_more
+from Rattle.lower.types use
+    context-Error as Error, emitter-Emitter as Emitter, emitter-Work as Work,
+    emitter-places-Location as Location
+from Rattle.mir.specs.Bodies use Body, append, body_of
+from Rattle.types.types use lang-LangItem as LangItem
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Proofs.Lists.Maps use map-take_next
+from RattleLemmas.Proofs.Quantifiers use All-head, All-tail
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Results use IfErr, IsErrAnd
+from native.List use get_elem?, get_or, length, take, take_of_length-le
+from std.Bool use Bool, cond, false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none as None, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- At the exit of a `?`.
+pub by_residual : {T E : Type 0} (result : Result T E) (error : E) (Holds : E → Type 0)
+    → IsErrAnd result (λ it. it ≡ error)
+    → Holds error
+    → IfErr result Holds
+by_residual (Ok _) _ _ _ _ = tt
+by_residual (Err _) _ Holds same holds = subst Holds (sym same) holds
+
+-- The same, for a method that writes.
+pub by_refusal :
+    (old new : Emitter) (spec : Scene → Option Mir.Body) (result : Result (Unit {0}) Error)
+    (error : Error)
+    → IsErrAnd result (λ it. it ≡ error)
+    → Refuses old spec error
+    → Emits old new result spec
+by_refusal _ _ _ (Ok _) _ never _ = absurd never
+by_refusal old _ spec (Err _) _ same refuses = subst (Refuses old spec) (sym same) refuses
+
+pub append_assoc : (a b c : Mir.Body) → append (append a b) c ≡ append a (append b c)
+append_assoc Mir.skip _ _ = refl
+append_assoc (Mir.seq first rest) b c = ap (Mir.seq first) (append_assoc rest b c)
+
+pub append_skip : (a : Mir.Body) → append a Mir.skip ≡ a
+append_skip Mir.skip = refl
+append_skip (Mir.seq first rest) = ap (Mir.seq first) (append_skip rest)
+
+pub followed_by_assoc :
+    (a b c : Option Mir.Body) → followed_by (followed_by a b) c ≡ followed_by a (followed_by b c)
+followed_by_assoc none _ _ = refl
+followed_by_assoc (some _) none _ = refl
+followed_by_assoc (some _) (some _) none = refl
+followed_by_assoc (some a) (some b) (some c) = ap some (append_assoc a b c)
+
+pub skip_first : (rest : Option Mir.Body) → followed_by (some Mir.skip) rest ≡ rest
+skip_first none = refl
+skip_first (some _) = refl
+
+pub in_order_one : (only : Option Mir.Body) → in_order [ only ] ≡ only
+in_order_one none = refl
+in_order_one (some it) = ap some (append_skip it)
+
+pub in_order-append : (first rest : List (Option Mir.Body))
+    → in_order (first ++ rest) ≡ followed_by (in_order first) (in_order rest)
+in_order-append [] rest = sym (skip_first (in_order rest))
+in_order-append (first ∷ others) rest =
+    ap (followed_by first) (in_order-append others rest)
+    ∙ sym (followed_by_assoc first (in_order others) (in_order rest))
+
+pub kept_fits : {old new : Emitter} → Keeps old new → (s : Scene) → Fits s old → Fits s new
+kept_fits keeps s fits = record {
+  known = ap₂ known_of keeps.items keeps.local_items ∙ fits.known;
+  erasure = subst₂ (IsErasureOf s) (sym keeps.function) (sym keeps.erasure) fits.erasure;
+  covers = fits.covers;
+  first_variable = keeps.first_variable ∙ fits.first_variable;
+  temporaries = keeps.temporaries ∙ fits.temporaries;
+  frame = subst (HasFrame s) (sym keeps.frame) fits.frame;
+  flags = subst (LinksFlags (tables s)) (sym keeps.flags) fits.flags;
+  flags_no_element = fits.flags_no_element;
+}
+
+pub keeps_back : {a b : Emitter} → Keeps a b → Keeps b a
+keeps_back keeps = record {
+  items = sym keeps.items;
+  local_items = sym keeps.local_items;
+  function = sym keeps.function;
+  erasure = sym keeps.erasure;
+  first_variable = sym keeps.first_variable;
+  temporaries = sym keeps.temporaries;
+  frame = sym keeps.frame;
+  flags = sym keeps.flags;
+}
+
+pub keeps_then : {a b c : Emitter} → Keeps a b → Keeps b c → Keeps a c
+keeps_then first second = record {
+  items = second.items ∙ first.items;
+  local_items = second.local_items ∙ first.local_items;
+  function = second.function ∙ first.function;
+  erasure = second.erasure ∙ first.erasure;
+  first_variable = second.first_variable ∙ first.first_variable;
+  temporaries = second.temporaries ∙ first.temporaries;
+  frame = second.frame ∙ first.frame;
+  flags = second.flags ∙ first.flags;
+}
+
+pub keeps_itself : (it : Emitter) → Keeps it it
+keeps_itself _ = record {
+  items = refl;
+  local_items = refl;
+  function = refl;
+  erasure = refl;
+  first_variable = refl;
+  temporaries = refl;
+  frame = refl;
+  flags = refl;
+}
+
+pub appends_then : {a b c : Emitter} (first rest : Mir.Body)
+    → Keeps a b
+    → Keeps b c
+    → Appends a b first
+    → Appends b c rest
+    → Appends a c (append first rest)
+appends_then {a} first rest _ _ before after =
+    after ∙ ap (λ it. append it rest) before ∙ append_assoc (body_of a.work.out) first rest
+
+-- For code that changes only the body and the buffers.
+pub keeps_work :
+    (it : Emitter) (work : Work) → work.flags ≡ it.work.flags → Keeps it (record it { work = work })
+keeps_work _ _ flags = record {
+  items = refl;
+  local_items = refl;
+  function = refl;
+  erasure = refl;
+  first_variable = refl;
+  temporaries = refl;
+  frame = refl;
+  flags = flags;
+}
+
+pub names_stay : {old new : Emitter} → OnlyNames old new → Stays old new
+names_stay (keeps, out, _) = (keeps, ap body_of out)
+
+pub stays_then : {a b c : Emitter} → Stays a b → Stays b c → Stays a c
+stays_then first second = (keeps_then first.0 second.0, second.1 ∙ first.1)
+
+-- What was added is what the spec gives.
+pub pushes : {old new : Emitter} {spec : Scene → Option Mir.Body} (more : Mir.Body)
+    → Keeps old new
+    → Appends old new more
+    → ((s : Scene) → Fits s old → spec s ≡ some more)
+    → Writes old new spec
+pushes more keeps adds gives = (keeps, λ s fits. (more, gives s fits, adds))
+
+pub stays_writes : {old new : Emitter} → Stays old new → Writes old new λ _. some Mir.skip
+stays_writes stays = pushes Mir.skip stays.0 (stays.1 ∙ sym (append_skip _)) λ _ _. refl
+
+pub writes_nothing : (it : Emitter) → Writes it it λ _. some Mir.skip
+writes_nothing it = stays_writes (keeps_itself it, refl)
+
+pub writes_as : {old new : Emitter} {was spec : Scene → Option Mir.Body}
+    → ((s : Scene) → Fits s old → spec s ≡ was s)
+    → Writes old new was
+    → Writes old new spec
+writes_as same writes = (writes.0,
+    λ s fits. let (more, is_more, adds) = writes.1 s fits in (more, same s fits ∙ is_more, adds))
+
+-- The same, for a proof of the equation by a tactic, which has to know both sides.
+pub writes_so : {old new : Emitter} {was spec : Scene → Option Mir.Body}
+    → Writes old new was
+    → ((s : Scene) → Fits s old → spec s ≡ was s)
+    → Writes old new spec
+writes_so {was} writes same = writes_as {was = was} same writes
+
+pub writes_both : {a b c : Emitter} {first rest : Scene → Option Mir.Body}
+    → Writes a b first
+    → Writes b c rest
+    → Writes a c λ s. followed_by (first s) (rest s)
+writes_both before after = (keeps_then before.0 after.0,
+    λ s fits.
+      let (own, is_own, adds_own) = before.1 s fits in
+      let (more, is_more, adds_more) = after.1 s (kept_fits before.0 s fits) in
+      (append own more, ap₂ followed_by is_own is_more,
+        appends_then own more before.0 after.0 adds_own adds_more))
+
+pub writes_two : {a b c : Emitter} {first second : Scene → Option Mir.Body}
+    → Writes a b first
+    → Writes b c second
+    → Writes a c λ s. in_order [ first s, second s ]
+writes_two {first} {second} before after =
+    writes_both {first = first} before (writes_as {was = second} (λ _ _. in_order_one _) after)
+
+pub writes_later : {a b c : Emitter} {spec : Scene → Option Mir.Body}
+    → Stays a b
+    → Writes b c spec
+    → Writes a c spec
+writes_later {spec} stays writes =
+    writes_as (λ s _. sym (skip_first (spec s)))
+      (writes_both {rest = spec} (stays_writes stays) writes)
+
+pub writes_sooner : {a b c : Emitter} {spec : Scene → Option Mir.Body}
+    → Writes a b spec
+    → Stays b c
+    → Writes a c spec
+writes_sooner {spec} writes stays =
+    writes_as (λ s _. sym (in_order_one (spec s)))
+      (writes_both {first = spec} writes (stays_writes stays))
+
+-- The step and the end of a loop that writes a part for each item.
+mod _ {A : Type 0} (each : Scene → A → Option Mir.Body) (items : List A) (index : ℕ) where
+  pub writes_next : {a b c : Emitter} (default : A)
+      → index < length items
+      → Writes a b (λ s. in_order (map (each s) (take index items)))
+      → Writes b c (λ s. each s (get_or items index default))
+      → Writes a c λ s. in_order (map (each s) (take (index + 1) items))
+  writes_next default inside before after =
+      writes_as
+        (λ s _.
+          ap in_order (map-take_next (each s) items index default inside)
+          ∙ in_order-append (map (each s) (take index items))
+              [ each s (get_or items index default) ]
+          ∙ ap (followed_by _) (in_order_one _))
+        (writes_both {first = λ s. in_order (map (each s) (take index items))}
+          {rest = λ s. each s (get_or items index default)} before after)
+
+  pub writes_all : {a b : Emitter}
+      → length items ≤ index
+      → Writes a b (λ s. in_order (map (each s) (take index items)))
+      → Writes a b λ s. in_order (map (each s) items)
+  writes_all {a} {b} done =
+      subst (λ it. Writes a b λ s. in_order (map (each s) it))
+        (take_of_length-le items {i = index} done)
+
+pub refuses_more :
+    {A B : Type 0} (it : Emitter) (part : Scene → Option A) (whole : Scene → Option B)
+    (error : Error)
+    → ((s : Scene) → Fits s it → part s ≡ none → whole s ≡ none)
+    → Refuses it part error
+    → Refuses it whole error
+refuses_more _ _ _ error spoils refuses s fits =
+    explains_more s.known s.function (seen s) error (spoils s fits) (refuses s fits)
+
+pub refuses_sooner : {A : Type 0} {a b : Emitter} (spec : Scene → Option A) (error : Error)
+    → Keeps a b
+    → Refuses b spec error
+    → Refuses a spec error
+refuses_sooner _ _ keeps refuses s fits = refuses s (kept_fits keeps s fits)
+
+pub fails_first :
+    {A B : Type 0} {first : Option A} (rest : A → Option B) → first ≡ none → bind first rest ≡ none
+fails_first rest = ap λ it. bind it rest
+
+pub fails_later :
+    (first : Option Mir.Body) {rest : Option Mir.Body} → rest ≡ none → followed_by first rest ≡ none
+fails_later none _ = refl
+fails_later (some it) fails = ap (followed_by (some it)) fails
+
+-- An item that is missing explains the error, whatever the spec gives.
+pub refuses_missing : {A : Type 0} (it : Emitter) (spec : Scene → Option A) (item : LangItem)
+    → MayName it item
+    → (known_of it.items.now it.local_items.all.now).lang item ≡ None
+    → Refuses it spec (Error.MissingLangItem item)
+refuses_missing _ _ item may missing s fits =
+    inl (subst (λ (known : Known). known.lang item ≡ None) fits.known missing, may s fits)
+
+pub emits_as :
+    (old new : Emitter) (was spec : Scene → Option Mir.Body) (result : Result (Unit {0}) Error)
+    → ((s : Scene) → Fits s old → spec s ≡ was s)
+    → Emits old new result was
+    → Emits old new result spec
+emits_as _ _ was _ (Ok _) same = writes_as {was = was} same
+emits_as old _ was spec (Err error) same =
+    refuses_more old was spec error λ s fits fails. same s fits ∙ fails
+
+-- The place is found, and then used.
+pub at_place :
+    {a b c : Emitter} (place : Scene → Syntax.Place) (found : Location)
+    (act : Scene → Lower.Location → Option Mir.Body)
+    → Finds a b found (λ s. Lower.locate (lang s) (typed s) s.convention (place s))
+    → Writes b c (λ s. act s (location_of b found))
+    → Writes a c λ s. Lower.with_place (lang s) (typed s) s.convention (place s) (act s)
+at_place {b} _ found act finds writes = (keeps_then finds.0 writes.0,
+    λ s fits.
+      let (own, is_own, adds_own) = finds.1 s fits in
+      let (more, is_more, adds_more) = writes.1 s (kept_fits finds.0 s fits) in
+      (append own more,
+        ap (λ it. bind it λ (before, at). bind (act s at) λ after. some (append before after))
+            is_own
+          ∙ ap (followed_by (some own)) is_more,
+        appends_then own more finds.0 writes.0 adds_own adds_more))
+
+-- `open` leads to `b`, and `close` from `c`.
+pub gives_by_nesting : {a b c d : Emitter} {spec : Scene → Option Mir.Body} (inner : Body)
+    → Keeps a b
+    → body_of b.work.out ≡ Mir.skip
+    → Writes b c spec
+    → Keeps c d
+    → inner ≡ c.work.out
+    → d.work.out ≡ a.work.out
+    → Gives a d (Ok inner) spec
+gives_by_nesting inner opens is_empty writes closes is_inner is_outer =
+    (keeps_then opens (keeps_then writes.0 closes), ap body_of is_outer,
+      λ s fits.
+        let (more, is_more, adds) = writes.1 s (kept_fits opens s fits) in
+        is_more ∙ ap some (sym (ap body_of is_inner ∙ adds ∙ ap (λ it. append it more) is_empty)))
+
+-- A nested body was given, and `more` is made of it.
+pub pushes_given :
+    {a b c : Emitter} {spec whole : Scene → Option Mir.Body} (inner : Body) (more : Mir.Body)
+    → Gives a b (Ok inner) spec
+    → Keeps b c
+    → Appends b c more
+    → ((s : Scene) → Fits s a → spec s ≡ some (body_of inner) → whole s ≡ some more)
+    → Writes a c whole
+pushes_given _ more (keeps, stays, gives) pushed adds makes =
+    pushes more (keeps_then keeps pushed) (adds ∙ ap (λ it. append it more) stays)
+      λ s fits. makes s fits (gives s fits)
+
+-- The last part can be written in two.
+last_in_two : (parts : List (Option Mir.Body)) (next first rest : Option Mir.Body)
+    → in_order (parts ++ [ next, in_order [ first, rest ] ])
+      ≡ in_order [ in_order (parts ++ [ next, first ]), rest ]
+last_in_two parts next first rest =
+    in_order-append parts _
+    ∙ ap (λ it. followed_by (in_order parts) (followed_by next it)) (in_order_one _)
+    ∙ ap (followed_by (in_order parts)) (sym (followed_by_assoc next first (in_order [ rest ])))
+    ∙ sym (followed_by_assoc (in_order parts) (followed_by next first) (in_order [ rest ]))
+    ∙ ap (λ it. followed_by it (in_order [ rest ]))
+        (sym (
+          in_order-append parts _
+          ∙ ap (λ it. followed_by (in_order parts) (followed_by next it)) (in_order_one first)))
+
+pub lower_joined :
+    (lang : LangItems) (f : Syntax.Function) (convention : Convention) (first rest : Syntax.Body)
+    → Lower.lower_body lang f convention (joined first rest)
+      ≡ in_order
+          [ Lower.lower_body lang f convention first, Lower.lower_body lang f convention rest ]
+lower_joined lang f convention Syntax.skip rest =
+    sym (skip_first _ ∙ in_order_one (Lower.lower_body lang f convention rest))
+lower_joined lang f convention (Syntax.seq _ first others) rest =
+    let own = Lower.lower_statement lang f convention first in
+    let set = λ (bits : ℕ) (test : Syntax.Place → Bool).
+      Lower.set_flags lang f convention bits (Lower.flags lang f convention test) in
+    let clear = set 0 (empties first) in
+    let parts = cond (Lower.is_owning_borrow first) [ clear, own ] [ own, clear ] in
+    ap (λ last. in_order (parts ++ [ set 1 (fills first), last ]))
+      (lower_joined lang f convention others rest)
+    ∙ last_in_two parts (set 1 (fills first)) (Lower.lower_body lang f convention others)
+        (Lower.lower_body lang f convention rest)
+
+mod _ (lang : LangItems) (f : Syntax.Function) (convention : Convention) where
+  abbrev IsInLocal : Syntax.Variable → Type 0
+  IsInLocal x = Syntax.home_of f x ≡ some Syntax.in_local
+
+  pub no_flags : (flag : ℕ) (places : List Syntax.Place)
+      → Lower.flags_from lang f convention flag places (λ _. false) ≡ []
+  no_flags _ [] = refl
+  no_flags flag (_ ∷ rest) = no_flags (flag + 1) rest
+
+  enters_local : (x : Syntax.Variable) (body : Mir.Body)
+      → IsInLocal x
+      → Lower.enter lang f convention x body ≡ some body
+  enters_local x body is_local =
+      let (declared, found, home) =
+        bind_found (get_elem? f.variables x) (λ it. some it.home) is_local in
+      rw (found, some-injective declared.home Syntax.in_local home)
+
+  enters_locals : (xs : List Syntax.Variable) (body : Mir.Body)
+      → All IsInLocal xs
+      → Lower.enter_all lang f convention xs body ≡ some body
+  enters_locals [] _ _ = refl
+  enters_locals (x ∷ rest) body locals =
+      ap (λ it. bind it (Lower.enter lang f convention x))
+        (enters_locals rest body (All-tail IsInLocal x rest locals))
+      ∙ enters_local x body (All-head IsInLocal x rest locals)
+
+  enters_as_is : (xs : List Syntax.Variable) (body : Option Mir.Body)
+      → All IsInLocal xs
+      → bind body (Lower.enter_all lang f convention xs) ≡ body
+  enters_as_is _ none _ = refl
+  enters_as_is xs (some body) locals = enters_locals xs body locals
+
+  plain_scope_alone : (xs : List Syntax.Variable) (inner : Syntax.Body)
+      → All IsInLocal xs
+      → Lower.flags_of lang f convention xs ≡ []
+      → Lower.lower_statement lang f convention (Syntax.scope xs inner)
+        ≡ Lower.lower_body lang f convention inner
+  plain_scope_alone xs inner locals unflagged =
+      let body = Lower.lower_body lang f convention inner in
+      enters_as_is xs _ locals
+      ∙ ap (λ flags. in_order [ Lower.set_flags lang f convention 0 flags, body ]) unflagged
+      ∙ skip_first _
+      ∙ in_order_one body
+
+-- A scope of plain locals is lowered as what it contains.
+pub plain_scope :
+    (s : Scene) (site : Syntax.Site) (xs : List Syntax.Variable) (inner rest : Syntax.Body)
+    → ArePlainLocals s xs
+    → Lower.lower_body
+        (lang s)
+        (typed s)
+        s.convention
+        (Syntax.seq site (Syntax.scope xs inner) rest)
+      ≡ Lower.lower_body (lang s) (typed s) s.convention (joined inner rest)
+plain_scope s _ xs inner rest plain =
+    let unchanged = no_flags (lang s) (typed s) s.convention _ (typed s).flagged in
+    let set = Lower.set_flags (lang s) (typed s) s.convention in
+    let lowered = Lower.lower_body (lang s) (typed s) s.convention in
+    ap₂ (λ own flags. in_order [ own, set 0 flags, set 1 flags, lowered rest ])
+      (plain_scope_alone (lang s) (typed s) s.convention xs inner plain.0 plain.1) unchanged
+    ∙ ap (followed_by (lowered inner)) (skip_first _ ∙ skip_first _)
+    ∙ sym (lower_joined (lang s) (typed s) s.convention inner rest)

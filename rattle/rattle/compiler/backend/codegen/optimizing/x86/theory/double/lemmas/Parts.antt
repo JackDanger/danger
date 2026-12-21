@@ -1,0 +1,179 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the steps of a walk share: small facts of registers, and how a new number or a whole
+-- operation leaves the relation.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.alloc_theory.specs.Allocated use sent
+from Rattle.alloc_theory.specs.Lemmas.Locs use first, rest
+from Rattle.alloc_theory.specs.Names use All
+from Rattle.wide_low.specs.Meaning use State, from_core, get, holds_bits, word_in
+from Rattle.wide_low.types use Loc
+from Rattle.wide_run.specs.Places use Where, gpr, stack, vec
+from Rattle.wide_run.specs.Run use Act, AreBytes, Junk, Mem as Memory, call, go, refill, ret, stuck
+from Rattle.wide_x64_low.specs.Low use Regs, x64
+from Rattle.x64.specs.State use isa
+from Rattle.x64_double_theory.specs.Doubled.Lines use Plain
+from Rattle.x64_double_theory.specs.Doubled.Views use View, set_after, set_before, with_table
+from Rattle.x64_double_theory.specs.Lemmas.Holds use
+    Rel, Small, Tied, grown-vecs, keep_vecs, on_vec, rel-after, rel-before
+from Rattle.x64_double_theory.specs.Lemmas.Numbers use Env, Valid, ValueIs
+from Rattle.x64_double_theory.specs.Lemmas.Numbers.Growing use Extends, forgot-valid
+from Rattle.x64_double_theory.specs.Lemmas.Pairing use After
+from Rattle.x64_double_theory.specs.Lemmas.Values.Wide use Parts
+from Rattle.x64_double_theory.specs.Table use Table, forgot, unknown
+from Rattle.x64_halves.types use Value
+from RattleLemmas.Memory use load_bytes, update
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Processor use Core, IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes-lt, update-lt
+from native.Bits use two-pow-pos
+from native.Bool use eqb
+from native.List use get_elem?
+from native.Nat use mod-lt
+from std.Bool use cond
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌≡◌
+
+pub map_same :
+    {A : Type 0} (f g : A → ℕ) (xs : List A) → All (λ x. f x ≡ g x) xs → map f xs ≡ map g xs
+map_same f g [] h = refl
+map_same f g (x ∷ xs) h = ap₂ ◌∷◌ (first h) (map_same f g xs (rest h))
+
+pub same_sent : (ρ ρ' : Regs) (p : Where)
+    → get ρ (sent p) ≡ get ρ' (sent p)
+    → word_in ρ ρ.outs p ≡ word_in ρ' ρ'.outs p
+same_sent ρ ρ' (gpr r) e = e
+same_sent ρ ρ' (vec x) e = ap (λ a. a % 2 ^ 64) e
+same_sent ρ ρ' (stack k) e = e
+
+pub Every-element : (A : ℕ → Type 0) (xs : List ℕ) (k : ℕ) → All A xs → IfSome (get_elem? xs k) A
+Every-element A [] k h = tt
+Every-element A (x ∷ xs) zero h = first h
+Every-element A (x ∷ xs) (suc k) h = Every-element A xs k (rest h)
+
+-- two general registers take new numbers and the flags any others
+pub small-two : (ρ : Regs) (x y u v : ℕ)
+    → u < 2 ^ 64
+    → v < 2 ^ 64
+    → (f : _) → Small ρ
+    → Small (record {
+      gpr = update (update ρ.gpr x u) y v;
+      vec = ρ.vec;
+      high = ρ.high;
+      mask = ρ.mask;
+      flags = f;
+      ins = ρ.ins;
+      outs = ρ.outs;
+    })
+small-two ρ x y u v a b f s (Loc.Gpr q) =
+    update-lt _ y v _ (update-lt ρ.gpr x u _ (λ i. s (Loc.Gpr (record { n = i }))) a) b q.n
+small-two ρ x y u v a b f s (Loc.Xmm q) = s (Loc.Xmm q)
+small-two ρ x y u v a b f s (Loc.In q) = s (Loc.In q)
+small-two ρ x y u v a b f s (Loc.Out q) = s (Loc.Out q)
+
+abbrev pub tag : Act (State x64) → ℕ
+tag stuck = 0
+tag (go k m) = 1
+tag (call g ws k) = 2
+tag (ret rs) = 3
+
+abbrev pub no_junk : Junk
+no_junk n = 0
+
+pub loaded-fits : (b : ℕ → ℕ) → AreBytes b → (a : ℕ) → load_bytes b 16 a < 2 ^ 128
+loaded-fits b h a = load_bytes-lt b h 16 a
+
+-- the junk of a havoc that makes this number
+abbrev pub junk_of : ℕ → Junk
+junk_of n i = cond (eqb i 1) (n / 2 ^ 128) n
+
+-- the function before has a new number of a half in the register d
+pub half-rel :
+    {σ : View} {t : Table} {E E' : Env} {ρ ρ' : Regs} {m : Memory} (k : Extends E E') (v : Value)
+    (d n : ℕ)
+    → Rel E σ ρ ρ' m
+    → Valid E' t ρ'.gpr m
+    → ValueIs E' v n
+    → n < 2 ^ 128
+    → Rel E' (set_before (with_table σ t) d v) (on_vec ρ d n 0) ρ' m
+half-rel {E = E} {E' = E'} k v d n = rel-before E E' k v d n 0
+
+pub after-long : {σ : View} {t : Table} {E E' : Env} {ρ ρ' : Regs} {m : Memory}
+    → Extends E E'
+    → (l u : Value) (d R lo hi : ℕ) → Parts R lo hi
+    → Rel E σ ρ ρ' m
+    → Valid E' t ρ'.gpr m
+    → ValueIs E' l lo
+    → ValueIs E' u hi
+    → Rel E' (set_after (with_table σ t) d l u) ρ (on_vec ρ' d (R % 2 ^ 128) (R / 2 ^ 128)) m
+after-long {E = E} {E' = E'} k l u d R lo hi p r a q s =
+    rel-after E E' k l u d _ _ r a (subst (ValueIs E' l) (sym p.low) q)
+      (subst (ValueIs E' u) (sym p.high) s) (mod-lt _ (two-pow-pos 128))
+
+-- the function after has a new number of a half in the register d
+pub half-after :
+    {σ : View} {t : Table} {E E' : Env} {ρ ρ' : Regs} {m : Memory} (k : Extends E E') (l : Value)
+    (d n : ℕ)
+    → Rel E σ ρ ρ' m
+    → Valid E' t ρ'.gpr m
+    → ValueIs E' l n
+    → n < 2 ^ 128
+    → Rel E' (set_after (with_table σ t) d l unknown) ρ (on_vec ρ' d n 0) m
+half-after {E = E} {E' = E'} k l d n r a p f = rel-after E E' k l unknown d n 0 r a p (tt, tt) f
+
+pub small_of :
+    (ρ : Regs) (c : Core isa) → IsWellFormed {I = isa} c → Small ρ → Small (from_core ρ c)
+small_of ρ c k s (Loc.Gpr q) = k.0 q.n
+small_of ρ c k s (Loc.Xmm q) = k.1 q.n
+small_of ρ c k s (Loc.In q) = s (Loc.In q)
+small_of ρ c k s (Loc.Out q) = s (Loc.Out q)
+
+pub op-rel :
+    {σ τ : View} {E : Env} {m : Memory} (ρ ρ' : Regs) (c c' : Core isa)
+    (A : After E τ ρ'.gpr m c c')
+    → IsWellFormed {I = isa} c
+    → IsWellFormed {I = isa} c'
+    → Rel E σ ρ ρ' m
+    → Rel A.env
+        (with_table τ (forgot τ.table))
+        (from_core ρ c)
+        (from_core ρ' c')
+        (refill m c.mem m.world)
+op-rel {τ = τ} {m = m} ρ ρ' c c' A k k' r = record {
+  vecs = keep_vecs (forgot τ.table) A.vecs;
+  valid = forgot-valid A.env τ.table ρ'.gpr _ m _ A.valid;
+  tied = record { gpr = A.level.gpr; flags = A.level.flags; ins = r.tied.ins; outs = r.tied.outs };
+  small = small_of ρ c k r.small;
+  small' = small_of ρ' c' k' r.small';
+  bytes = k.2;
+}
+
+-- the table has a new row, and the names stand
+pub rel-grown : {σ : View} {t : Table} {ρ ρ' : Regs} {m : Memory} (E E' : Env)
+    → Extends E E'
+    → Rel E σ ρ ρ' m
+    → Valid E' t ρ'.gpr m
+    → Rel E' (with_table σ t) ρ ρ' m
+rel-grown {σ = σ} {t = t} E E' h r a =
+    let g = grown-vecs E E' h σ t _ _ _ _ r.vecs in
+    record {
+      vecs = record { before = g.before; above = g.above; low = g.low; high = g.high };
+      valid = a;
+      tied = r.tied;
+      small = r.small;
+      small' = r.small';
+      bytes = r.bytes;
+    }
+
+pub plain-same : (ρ ρ' : Regs) (a : Loc) → Plain a → Tied ρ ρ' → get ρ a ≡ get ρ' a
+plain-same ρ ρ' (Loc.Gpr q) p t = ap (λ (f : ℕ → ℕ). f q.n) t.gpr
+plain-same ρ ρ' (Loc.Xmm q) p t = absurd p
+plain-same ρ ρ' (Loc.In q) p t = ap (λ (f : ℕ → ℕ). f q) t.ins
+plain-same ρ ρ' (Loc.Out q) p t = ap (λ (f : ℕ → ℕ). f q) t.outs
+
+pub plain-bits : (a : Loc) → Plain a → holds_bits a ≡ 64
+plain-bits (Loc.Gpr q) p = refl
+plain-bits (Loc.Xmm q) p = absurd p
+plain-bits (Loc.In q) p = refl
+plain-bits (Loc.Out q) p = refl

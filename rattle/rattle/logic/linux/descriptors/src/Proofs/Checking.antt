@@ -1,0 +1,217 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Showing by computation that a trace is or isn't a run of the table, for examples.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleDenotation.Platform use Event, Exchange, SystemRequest, is_refusal, replied, requested
+from RattleIntegers.Integer use negsuc
+from RattleLinuxDescriptors.Proofs.Steps use
+    bit, either_way, is_close, of_each_thread, one_fewer, times_in
+from RattleLinuxDescriptors.Table use
+    Descriptors, IsRunFrom, Progress, Runs, Table, acted_on, acts, idle, ignores, is_close_of,
+    may_remove, replies, requests, steps, stops, under_way, with_call, with_live
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Runs
+
+abbrev next_reply : (thread : ℕ) → SystemRequest → List Event → Exchange
+next_reply _ request [] = record { request = request; received = []; result = negsuc 0 }
+next_reply thread request (replied own call ∷ rest) =
+    cond (eqb own thread) call (next_reply thread request rest)
+next_reply thread request (_ ∷ rest) = next_reply thread request rest
+
+own_call : (now : Table) (thread : ℕ) (it : Progress) → (with_call now thread it).calls thread ≡ it
+own_call _ thread _ = let same : eqb thread thread ≡ true = grind_qf only tt in rw same
+
+mod _ (thread : ℕ) (later : Table → List Event) where
+  abbrev after_acting : Exchange → (left : List ℕ) → Table → List Event
+  after_acting _ [] now = later now
+  after_acting call (n ∷ left) now =
+      cond (may_remove call.request n || not (now.live n))
+        (after_acting call left (
+          with_call (with_live now n (not (is_close_of call.request n))) thread
+            (under_way call left)))
+        []
+
+  acts_on_all : (call : Exchange)
+      → ((now : Table) → now.calls thread ≡ under_way call [] → Runs now (later now))
+      → (left : List ℕ) (now : Table) → now.calls thread ≡ under_way call left
+      → Runs now (after_acting call left now)
+  acts_on_all _ each [] now was = each now was
+  acts_on_all call each (n ∷ left) now was =
+      either_way (may_remove call.request n || not (now.live n))
+        (λ may. rw may (
+          steps (acts thread n call [] left was (grind_qf only may))
+            (acts_on_all call each left _ (own_call now thread _))))
+        λ barred. rw barred stops
+
+abbrev after_replying : (thread : ℕ) (later : Table → List Event) → Progress → Table → List Event
+after_replying _ _ idle _ = []
+after_replying thread later (under_way call left) now =
+    after_acting thread (λ next. replied thread call ∷ later (with_call next thread idle)) call left
+      now
+
+-- As much of the trace as can happen if a `close` acts at its request, and other calls at their replies.
+abbrev pub replayed : List Event → Table → List Event
+replayed (requested thread request ∷ rest) now =
+    let call = next_reply thread request rest in
+    let next = with_call now thread (under_way call (acted_on call)) in
+    requested thread call.request
+    ∷ cond (is_close request) (after_acting thread (replayed rest) call (acted_on call) next)
+        (replayed rest next)
+replayed (replied thread _ ∷ rest) now =
+    after_replying thread (replayed rest) (now.calls thread) now
+replayed _ _ = []
+
+replays : (trace : List Event) (now : Table) → Runs now (replayed trace now)
+replays (requested thread request ∷ rest) now =
+    let call = next_reply thread request rest in
+    steps (requests thread call) (
+      either_way (is_close request)
+        (λ it. rw it (
+          acts_on_all thread (replayed rest) call (λ next _. replays rest next) _ _
+            (own_call now thread _)))
+        λ it. rw it (replays rest _))
+replays (replied thread _ ∷ rest) now = from (replays rest) (now.calls thread) refl
+  where
+    from :
+        ((next : Table) → Runs next (replayed rest next))
+        → (it : Progress) → now.calls thread ≡ it
+        → Runs now (after_replying thread (replayed rest) it now)
+    from _ idle _ = stops
+    from later (under_way call left) was =
+        acts_on_all thread
+          (λ next. replied thread call ∷ replayed rest (with_call next thread idle)) call
+          (λ _ is_done. steps (replies thread call is_done) (later _)) left now was
+replays _ _ = stops
+
+abbrev pub IsReplayed : Descriptors → List Event → Type 0
+IsReplayed inherited trace = replayed trace (record { live = inherited; calls = λ _. idle }) ≡ trace
+
+pub by_checking : (inherited : Descriptors) (trace : List Event)
+    → IsReplayed inherited trace
+    → IsRunFrom inherited trace
+by_checking inherited trace same = subst (IsRunFrom inherited) same (replays trace _)
+
+-- ---- Traces that aren't runs
+
+neither : (a b : Bool) → a || b ≡ false → a ≡ false
+neither _ _ = grind_qf
+
+mod _ (n : ℕ) where
+  -- Whether the calls keep the number unique, up to the first two that overlap.
+  abbrev pub is_unique_in_turn : (in_call was_live : Bool) → List Event → Bool
+  is_unique_in_turn in_call was_live (requested _ _ ∷ rest) =
+      in_call || is_unique_in_turn true was_live rest
+  is_unique_in_turn _ was_live (replied _ call ∷ rest) =
+      let times = times_in n (acted_on call) in
+      (may_remove call.request n || leb (bit was_live + times) 1)
+      && is_unique_in_turn false (cond (eqb times 0) was_live (not (is_close_of call.request n)))
+          rest
+  is_unique_in_turn _ _ _ = true
+
+  abbrev Fits : (in_call was_live is_live : Bool) (caller thread : ℕ) → Progress → Type 0
+  Fits in_call was_live is_live _ _ idle = in_call ≡ false → is_live ≡ was_live
+  Fits in_call was_live is_live caller thread (under_way call left) =
+      let times = times_in n (acted_on call) in
+      (in_call ≡ true)
+      × (caller ≡ thread)
+      × times_in n left ≤ times
+      × (may_remove call.request n ≡ false → bit was_live + times ≤ 1 + times_in n left)
+      × (is_live ≡ cond (eqb times (times_in n left)) was_live (not (is_close_of call.request n)))
+
+  abbrev IsAlone : (in_call was_live : Bool) (caller : ℕ) → Table → Type 0
+  IsAlone in_call was_live caller now =
+      (thread : ℕ) → Fits in_call was_live (now.live n) caller thread (now.calls thread)
+
+  mod _ {in_call was_live : Bool} {caller : ℕ} (now : Table)
+      (alone : IsAlone in_call was_live caller now) where
+    fits : (thread : ℕ) {it : Progress}
+        → now.calls thread ≡ it
+        → Fits in_call was_live (now.live n) caller thread it
+    fits thread was = subst (Fits in_call was_live (now.live n) caller thread) was (alone thread)
+
+    is_idle : (thread : ℕ) → in_call && eqb caller thread ≡ false → now.calls thread ≡ idle
+    is_idle thread differs = from (now.calls thread) (alone thread)
+      where
+        from : (it : Progress) → Fits in_call was_live (now.live n) caller thread it → it ≡ idle
+        from idle _ = refl
+        from (under_way _ _) it = absurd (grind_qf only (differs, it.0, it.1))
+
+    still_alone : (calling before is_live : Bool) (thread : ℕ) (it : Progress)
+        → (in_call ≡ true → caller ≡ thread)
+        → Fits calling before is_live thread thread idle
+        → Fits calling before is_live thread thread it
+        → (other : ℕ)
+        → Fits calling before is_live thread other ((with_call now thread it).calls other)
+    still_alone calling before is_live thread it is_own if_idle own =
+        of_each_thread (Fits calling before is_live thread) now thread it own
+          λ other differs. rw (is_idle other (grind_qf only (is_own, differs))) if_idle
+
+  in_turn : {now : Table} {trace : List Event}
+      → Runs now trace
+      → (in_call was_live : Bool) (caller : ℕ) → IsAlone in_call was_live caller now
+      → is_unique_in_turn in_call was_live trace ≡ true
+  in_turn stops _ _ _ _ = refl
+  in_turn (steps (requests _ _) _) true _ _ _ = refl
+  in_turn {now} (steps (requests thread call) run) false was_live _ alone =
+      let same = fits now alone thread (is_idle now alone thread refl) refl in
+      in_turn run true was_live thread (
+        still_alone now alone true was_live (now.live n) thread (under_way call (acted_on call))
+          (grind_qf only tt) (λ _. same) (grind_qf only same))
+  in_turn {now} (steps {next} (acts thread own call before after was unused) run) in_call was_live _
+        alone =
+      let old = fits now alone thread was in
+      let new =
+        sums (may_remove call.request) (is_close_of call.request) _
+          (neither (is_close_of call.request n) _) old.2 old.3 old.4 unused
+          (one_fewer n own before after) in
+      in_turn run in_call was_live thread (
+        still_alone now alone in_call was_live (next.live n) thread
+          (under_way call (before ++ after)) (λ _. old.1) (grind_qf only old.0)
+          (old.0, refl, new.0, new.1, new.2))
+    where
+      sums : {was_left left : ℕ} (removes closes : ℕ → Bool) (times : ℕ)
+          → (removes n ≡ false → closes n ≡ false)
+          → was_left ≤ times
+          → (removes n ≡ false → bit was_live + times ≤ 1 + was_left)
+          → now.live n ≡ cond (eqb times was_left) was_live (not (closes n))
+          → (removes own ≡ false → now.live own ≡ false)
+          → was_left ≡ bit (eqb own n) + left
+          → left ≤ times
+            × (removes n ≡ false → bit was_live + times ≤ 1 + left)
+            × (cond (eqb own n) (not (closes own)) (now.live n)
+                ≡ cond (eqb times left) was_live (not (closes n)))
+      sums _ _ _ = grind_qf only tt
+  in_turn {now} (steps (replies thread call was) run) _ was_live _ alone =
+      let old = fits now alone thread was in
+      let is_live =
+        cond (eqb (times_in n (acted_on call)) 0) was_live (not (is_close_of call.request n)) in
+      let later = in_turn run false is_live thread (
+        still_alone now alone false is_live (now.live n) thread idle (λ _. old.1) (λ _. old.4)
+          λ _. old.4) in
+      rw later (passes (may_remove call.request n) _ old.3)
+    where
+      passes : (removes : Bool) (times : ℕ)
+          → (removes ≡ false → times ≤ 1)
+          → (removes || leb times 1) && true ≡ true
+      passes _ _ = grind_qf only tt
+  in_turn (steps {rest} (ignores event is_refused) _) in_call was_live _ _ =
+      gives_up event is_refused
+    where
+      gives_up : (it : Event)
+          → is_refusal it ≡ true
+          → is_unique_in_turn in_call was_live (it ∷ rest) ≡ true
+      gives_up (requested _ _) never = absurd (false≢true never)
+      gives_up (replied _ _) never = absurd (false≢true never)
+      gives_up _ _ = refl
+
+  pub by_refuting : (inherited : Descriptors) (trace : List Event)
+      → is_unique_in_turn false (inherited n) trace ≡ false
+      → ¬ (IsRunFrom inherited trace)
+  by_refuting inherited _ fails run =
+      false≢true (sym fails ∙ in_turn run false (inherited n) 0 λ _ _. refl)

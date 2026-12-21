@@ -1,0 +1,256 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The equations of the first block can hold where a call starts.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.alloc_theory.specs.Allocated use Entered, Met, virtual
+from Rattle.alloc_theory.specs.Lemmas.Calls use
+    SameOn, receive-unnamed, receive_inside, receive_outside
+from Rattle.alloc_theory.specs.Lemmas.Knows use Holds, Numbers, constant
+from Rattle.alloc_theory.specs.Lemmas.Locs use
+    Held, first, held, held-put, none_of, parts, same_Loc, unnamed, upper, upper-above, ◌&◌
+from Rattle.alloc_theory.specs.Names use All, reg, same_loc, set, vreg
+from Rattle.equation.types use Equation, Val
+from Rattle.wide_low.specs.Meaning use
+    Regs, any_flags, any_masks, any_regs, get, holds_bits, put, put_both, receive, receive_all
+from Rattle.wide_low.specs.Target use Target, below
+from Rattle.wide_low.types use Loc
+from Rattle.wide_run.specs.Places use Where, gpr, stack, vec
+from Rattle.wide_run.specs.Run use AreWords, Junk
+from RattleIeee.Float use binary64
+from RattleLemmas.Proofs.Tests use
+    Passes-not, both_pass, both_pass as and_r, false_unless_Passes, le_of_Passes-leb,
+    lt_of_Passes-ltb, lt_of_numerals, not_both_pass, true_of_Passes
+from RattleLemmas.Proofs.Words use replace_low-lt
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use width_of
+from native.Bits use two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.Nat use
+    add-mul-div_left, add-mul-mod_self_left, div-eq_of_lt, lt_trans, mod-eq_of_lt, mod-lt, mod-mod,
+    zero-add
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-ne-none
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- the stack pointer and the saved registers are the processor's own
+all-below : (n : ℕ) (rs : List ℕ) → Passes (below n rs) → All (λ r. Passes (not (leb n r))) rs
+all-below n [] t = none_of _
+all-below n (r ∷ rs) t =
+    Passes-not (leb n r) (λ u.
+      absurd (omega (le_of_Passes-leb n r u, lt_of_Passes-ltb r n ((both_pass (ltb r n) _ t).0))))
+    & all-below n rs ((and_r (ltb r n) _ t).1)
+
+pub real : {O C : Type 0} (τ : Target O C)
+    → All (λ r. Passes (not (virtual τ (reg r)))) (τ.isa.sp ∷ τ.saved)
+real τ = all-below τ.first _ τ.real
+
+-- ---- each location's number fits it
+abbrev Small : {O C : Type 0} {τ : Target O C} → Regs τ → Type 0
+Small ρ = (x : Loc) → get ρ x < 2 ^ holds_bits x
+
+Small-put : {O C : Type 0} {τ : Target O C} (ρ : Regs τ) (d : Loc) (v u : ℕ)
+    → Small ρ
+    → v < 2 ^ holds_bits d
+    → Small (put_both ρ d v u)
+unfolding set
+Small-put ρ d v u h k x =
+    subst (λ (p : Held). p.0 < 2 ^ holds_bits x) (sym (held-put ρ d v u x)) (go (same_loc x d) refl)
+  where
+    go : (b : Bool)
+        → same_loc x d ≡ b
+        → (cond b (parts v (upper d u)) (held ρ x)).0 < 2 ^ holds_bits x
+    go true e = rw (same_Loc x d (rw e tt)) k
+    go false e = h x
+
+Small-one : {O C : Type 0} {τ : Target O C} (ρ : Regs τ) (p : Where) (w : ℕ)
+    → Small ρ
+    → w < 2 ^ 64
+    → Small (receive ρ p w)
+Small-one ρ (gpr r) w h k = Small-put ρ (reg r) w 0 h k
+Small-one ρ (vec x) w h k =
+    Small-put ρ (vreg x) _ (ρ.high x) h
+      (replace_low-lt (width_of binary64) (ρ.vec x) w (h (vreg x)) k)
+Small-one ρ (stack n) w h k = Small-put ρ (Loc.In n) w 0 h k
+
+Small-all : {O C : Type 0} {τ : Target O C} (ρ : Regs τ) (ps : List Where) (ws : List ℕ)
+    → Small ρ
+    → AreWords ws
+    → Small (receive_all ρ ps ws)
+Small-all ρ [] ws h k = h
+Small-all ρ (p ∷ ps) [] h k = Small-all (receive ρ p 0) ps [] (Small-one ρ p 0 h omega) k
+Small-all ρ (p ∷ ps) (w ∷ ws) h k =
+    Small-all (receive ρ p w) ps ws (Small-one ρ p w h (k 0)) λ i. k (suc i)
+
+Small-any : {O C : Type 0} (τ : Target O C) (z : Junk) → Small (any_regs τ z)
+Small-any τ z = elim [
+  | Loc.Gpr r ↦ omega
+  | Loc.Xmm r ↦ mod-lt _ (two-pow-pos 128)
+  | Loc.In k ↦ omega
+  | Loc.Out k ↦ omega
+]
+
+-- ---- junk that gives each register x from `from` on what v x says, and is z elsewhere
+abbrev joined : Held → ℕ
+joined p = p.0 % 2 ^ 128 + 2 ^ 128 * p.1
+
+split-joined :
+    (p : Held) → parts (joined p % 2 ^ 128) (joined p / 2 ^ 128) ≡ parts (p.0 % 2 ^ 128) p.1
+split-joined p =
+    ap₂ parts (add-mul-mod_self_left (p.0 % 2 ^ 128) (2 ^ 128) p.1 ∙ mod-mod p.0 (2 ^ 128)) (
+      add-mul-div_left (p.0 % 2 ^ 128) p.1 (two-pow-pos 128)
+      ∙ ap (λ n. n + p.1) (div-eq_of_lt (mod-lt p.0 (two-pow-pos 128)))
+      ∙ zero-add p.1)
+
+abbrev chosen : ℕ → Numbers → Junk → Junk
+chosen from v z n =
+    cond (eqb (n % 4) 0 && leb from (n / 4)) (v (reg (n / 4))).0
+      (cond (eqb (n % 4) 1 && leb from (n / 4)) (joined (v (vreg (n / 4)))) (z n))
+
+-- as much as the location takes
+abbrev fitted : Loc → Held → Held
+fitted x p = parts (p.0 % 2 ^ holds_bits x) (upper x p.1)
+
+held-chosen : {O C : Type 0} (τ : Target O C) (v : Numbers) (z : Junk) (x : Loc)
+    → held (any_regs τ (chosen τ.first v z)) x
+      ≡ cond (virtual τ x) (fitted x (v x)) (held (any_regs τ z) x)
+held-chosen τ v z (Loc.Gpr r) =
+    let kind : 4 * r.n % 4 ≡ 0 = omega in
+    let nth : 4 * r.n / 4 ≡ r.n = omega in
+    let dealt : chosen τ.first v z (4 * r.n)
+        ≡ cond (leb τ.first r.n) (v (Loc.Gpr r)).0 (z (4 * r.n)) =
+      rw (kind, nth) in
+    ap (λ n. parts (n % 2 ^ 64) 0) dealt
+    ∙ elim (leb τ.first r.n)
+        as (λ b.
+          parts (cond b (v (Loc.Gpr r)).0 (z (4 * r.n)) % 2 ^ 64) 0
+          ≡ cond b (fitted (Loc.Gpr r) (v (Loc.Gpr r))) (held (any_regs τ z) (Loc.Gpr r))) [
+            | true ↦ refl
+            | false ↦ refl
+          ]
+held-chosen τ v z (Loc.Xmm r) =
+    let kind : (4 * r.n + 1) % 4 ≡ 1 = omega in
+    let nth : (4 * r.n + 1) / 4 ≡ r.n = omega in
+    let cut : ℕ → Held = λ n. parts (n % 2 ^ 128) (n / 2 ^ 128) in
+    let dealt : chosen τ.first v z (4 * r.n + 1)
+        ≡ cond (leb τ.first r.n) (joined (v (Loc.Xmm r))) (z (4 * r.n + 1)) =
+      rw (kind, nth) in
+    ap cut dealt
+    ∙ elim (leb τ.first r.n)
+        as (λ b.
+          cut (cond b (joined (v (Loc.Xmm r))) (z (4 * r.n + 1)))
+          ≡ cond b (fitted (Loc.Xmm r) (v (Loc.Xmm r))) (held (any_regs τ z) (Loc.Xmm r))) [
+            | true ↦ split-joined (v (Loc.Xmm r))
+            | false ↦ refl
+          ]
+held-chosen τ v z (Loc.In k) =
+    let kind : (8 * k + 2) % 4 ≡ 2 = omega in ap (λ n. parts n 0) (rw kind)
+held-chosen τ v z (Loc.Out k) =
+    let kind : (8 * k + 6) % 4 ≡ 2 = omega in ap (λ n. parts n 0) (rw kind)
+
+unnamed-chosen : {O C : Type 0} (τ : Target O C) (v : Numbers) (z : Junk)
+    → unnamed (any_regs τ (chosen τ.first v z)) ≡ unnamed (any_regs τ z)
+unnamed-chosen τ v z =
+    let flags : any_flags τ (chosen τ.first v z) ≡ any_flags τ z =
+      ap τ.any_flags (fun_ext λ k. let kind : (4 * k + 3) % 4 ≡ 3 = omega in rw kind) in
+    let masks : any_masks (chosen τ.first v z) ≡ any_masks z =
+      fun_ext λ k. let kind : (8 * k + 2) % 4 ≡ 2 = omega in rw kind in
+    λ i. (flags i, masks i)
+
+abbrev value : Numbers → Option Val → Held
+value g none = parts 0 0
+value g (some (Val.Entry l)) = g l
+value g (some (Val.Local n)) = parts 0 0
+value g (some (Val.Const c)) = constant c
+
+mod _ {O C : Type 0} (τ : Target O C) (ps : List Where) (eqs : List Equation) (h : Entered τ ps eqs)
+    (top : ℕ) (ws : List ℕ) (z' : Junk) where
+  abbrev pub start : Junk → Regs τ
+  start z = receive_all (put (any_regs τ z) (reg τ.isa.sp) (top % 2 ^ 64)) ps ws
+
+  abbrev picked : Numbers
+  picked x = value (held (start z')) (h.pick x)
+
+  abbrev stacked : Junk → Loc → Held
+  stacked z x = cond (same_loc x (reg τ.isa.sp)) (parts (top % 2 ^ 64) 0) (held (any_regs τ z) x)
+
+  held-stacked :
+      (z : Junk) (x : Loc) → held (put (any_regs τ z) (reg τ.isa.sp) (top % 2 ^ 64)) x ≡ stacked z x
+  unfolding set
+  held-stacked z x = held-put (any_regs τ z) (reg τ.isa.sp) (top % 2 ^ 64) 0 x
+
+  real_same : SameOn (λ x. not (virtual τ x)) (start (chosen τ.first picked z')) (start z')
+  real_same =
+      receive_inside (λ x. not (virtual τ x)) _ _ ps ws h.real
+        λ x t.
+          held-stacked (chosen τ.first picked z') x
+          ∙ ap (cond (same_loc x (reg τ.isa.sp)) (parts (top % 2 ^ 64) 0)) (
+              held-chosen τ picked z' x
+              ∙ ap (λ b. cond b (fitted x (picked x)) (held (any_regs τ z') x))
+                  (false_unless_Passes (virtual τ x) (not_both_pass (virtual τ x) t)))
+          ∙ sym (held-stacked z' x)
+
+  virtual-picked : (x : Loc)
+      → Passes (virtual τ x)
+      → held (start (chosen τ.first picked z')) x ≡ fitted x (picked x)
+  virtual-picked x t =
+      receive_outside (λ y. not (virtual τ y)) _ ps ws h.real x
+        (λ u. not_both_pass (virtual τ x) u t)
+      ∙ held-stacked (chosen τ.first picked z') x
+      ∙ ap (λ b. cond b (parts (top % 2 ^ 64) 0) (held (any_regs τ (chosen τ.first picked z')) x))
+          (false_unless_Passes (same_loc x (reg τ.isa.sp)) λ e.
+            not_both_pass _ (first (real τ))
+              (subst (λ y. Passes (virtual τ y)) (same_Loc x (reg τ.isa.sp) e) t))
+      ∙ held-chosen τ picked z' x
+      ∙ ap (λ b. cond b (fitted x (picked x)) (held (any_regs τ z') x))
+          (true_of_Passes (virtual τ x) t)
+
+  -- a location holds what is picked for it
+  holds_picked : (x : Loc) (a : Val)
+      → h.pick x ≡ some a
+      → fitted x (value (held (start z')) (some a)) ≡ value (held (start z')) (some a)
+      → held (start (chosen τ.first picked z')) x ≡ value (held (start z')) (some a)
+  holds_picked x a e fits = go (virtual τ x) refl
+    where
+      go : (b : Bool)
+          → virtual τ x ≡ b
+          → held (start (chosen τ.first picked z')) x ≡ value (held (start z')) (some a)
+      go true v =
+          virtual-picked x (rw v tt) ∙ ap (λ o. fitted x (value (held (start z')) o)) e ∙ fits
+      go false v = elim (h.fixed x (rw v tt)) [
+        | inl p ↦ real_same x (rw v tt) ∙ ap (value (held (start z'))) (sym p ∙ e)
+        | inr p ↦ absurd (some-ne-none a (sym e ∙ p))
+      ]
+
+  Met-Holds :
+      AreWords ws
+      → (e : Equation) → Met h.pick e
+      → Holds (held (start (chosen τ.first picked z'))) (held (start z')) e
+  Met-Holds words (Equation.Same x l) m =
+      let small : get (start z') l < 2 ^ holds_bits x = rw m.1 (
+        Small-all _ ps ws (Small-put (any_regs τ z') (reg τ.isa.sp) _ 0 (Small-any τ z') omega)
+          words l) in
+      holds_picked x (Val.Entry l) m.0
+        (ap₂ parts (mod-eq_of_lt small) (upper-above (start z') x l m.1))
+  Met-Holds words (Equation.BeforeIs x c) m =
+      let word : c % 2 ^ 64 % 2 ^ 64 ≡ c % 2 ^ 64 = mod-mod c (2 ^ 64) in
+      holds_picked x (Val.Const c) m (elim x as (λ y. fitted y (constant c) ≡ constant c) [
+        | Loc.Gpr r ↦ ap (λ n. parts n 0) word
+        | Loc.Xmm r ↦
+            ap (λ n. parts n 0)
+              (mod-eq_of_lt (lt_trans (mod-lt c (two-pow-pos 64)) (lt_of_numerals tt)))
+        | Loc.In k ↦ ap (λ n. parts n 0) word
+        | Loc.Out k ↦ ap (λ n. parts n 0) word
+      ])
+  Met-Holds words (Equation.AfterIs l c) m = absurd m
+
+  pub enters :
+      AreWords ws
+      → (z : Junk) × All (Holds (held (start z)) (held (start z'))) eqs
+        × (unnamed (start z) ≡ unnamed (start z'))
+        × SameOn (λ x. not (virtual τ x)) (start z) (start z')
+  enters words = (chosen τ.first picked z', λ e m. Met-Holds words e (h.met e m),
+      receive-unnamed _ ps ws ∙ unnamed-chosen τ picked z' ∙ sym (receive-unnamed _ ps ws),
+      real_same)

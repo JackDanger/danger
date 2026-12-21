@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The terms that an `Erasure` has made, and how it finds them again.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Rattle.body.specs.Erasure use intern
+from Rattle.lower.specs.Terms use scalar_of
+from Rattle.lower.types use erasure-Erasure as Erasure, erasure-Known as Known
+from Rattle.mir.specs.Meaning use term_of
+from Rattle.types.specs.Internal.Fingerprint use fingerprint
+from Rattle.types.types use head-Access as Access, head-Head as Head, head-Scalar as Scalar
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Lists use last?, slice
+from RattleLemmas.Quantifiers use All, AllPairs
+from RattleLemmas.Tests use IsTrue
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub plain_type : (form : Head) → Mir.Ty
+plain_type (Head.Scalar it) = scalar_of it
+plain_type (Head.Reference _) = Mir.non_null
+plain_type (Head.Pointer _) = Mir.raw_pointer
+plain_type _ = Mir.unit
+
+-- What `scalar_for` answers for.
+abbrev pub is_plain : Head → Bool
+is_plain (Head.Scalar _) = true
+is_plain (Head.Reference _) = true
+is_plain (Head.Pointer _) = true
+is_plain _ = false
+
+abbrev pub term_for : (form : Head) (arguments : List ℕ) → Mir.Term
+term_for (Head.Number n) _ = Mir.const_term n
+term_for Head.Array arguments = Mir.array_term (get_or arguments 0 0) (get_or arguments 1 0)
+term_for Head.Tuple arguments = Mir.simd_term (get_or arguments 0 0) (get_or arguments 1 0)
+term_for Head.MaybeUninit arguments =
+    Mir.type_term (Mir.maybe_uninit (Mir.generic (get_or arguments 0 0)))
+term_for (Head.Part index) arguments = Mir.part_term (get_or arguments 0 0) index
+term_for (Head.Apply _) (family ∷ own) = Mir.apply_term family own
+term_for (Head.Named id) arguments = Mir.named_term id arguments
+term_for (Head.Impl id) arguments = Mir.impl_term id arguments
+term_for form _ = Mir.type_term (plain_type form)
+
+-- On these `term_for` is injective.
+abbrev pub IsForm : Head → (arguments : List ℕ) → Type 0
+IsForm (Head.Number _) arguments = arguments ≡ []
+IsForm (Head.Scalar Scalar.Char) _ = ⊥
+IsForm (Head.Scalar _) arguments = arguments ≡ []
+IsForm (Head.Reference Access.Shared) arguments = arguments ≡ []
+IsForm (Head.Pointer false) arguments = arguments ≡ []
+IsForm Head.Array arguments = length arguments ≡ 2
+IsForm Head.Tuple arguments = length arguments ≡ 2
+IsForm Head.MaybeUninit arguments = length arguments ≡ 1
+IsForm (Head.Part _) arguments = length arguments ≡ 1
+IsForm (Head.Apply zero) (_ ∷ _) = Unit
+IsForm (Head.Named _) _ = Unit
+IsForm (Head.Impl _) _ = Unit
+IsForm _ _ = ⊥
+
+abbrev pub ends_of : (arguments : List ℕ) → ℕ
+ends_of arguments = elim (last? arguments) [
+  | Some last ↦ get_or arguments 0 0 * 0x4000_0000 + last
+  | None ↦ 0
+]
+
+unfoldable pub chain_for : (count : ℕ) (form : Head) (arguments : List ℕ) → ℕ
+chain_for count form arguments =
+    let key = ends_of arguments + fingerprint form * 0x1_0000 in
+    bit_and ((key * 0xf386_cf2d_b513_89a1) % 2 ^ 64 / 0x1_0000_0000) (count - 1)
+
+mod _ (it : Erasure) where
+  abbrev pub arguments_of : Known → List ℕ
+  arguments_of known = slice it.arguments known.start known.end
+
+  abbrev pub made : List Mir.Term
+  made = map (λ (known : Known). term_for known.form (arguments_of known)) it.known
+
+  abbrev pub leads_to : (fuel : ℕ) (next : Option ℕ) (position : ℕ) → Bool
+  leads_to zero _ _ = false
+  leads_to (suc _) None _ = false
+  leads_to (suc fuel) (Some next) position = eqb next position || elim (get_elem? it.known next) [
+    | Some known ↦ leads_to fuel known.earlier position
+    | None ↦ false
+  ]
+
+  abbrev pub EndBy : ℕ → Type 0
+  EndBy limit = All (λ (known : Known). known.end ≤ limit) it.known
+
+  pub record IsIndexed : Type 0 where
+    pub are_forms : All (λ (known : Known). IsForm known.form (arguments_of known)) it.known
+    pub are_inside : EndBy (length it.arguments)
+    pub are_distinct : AllPairs (λ a b. a ≢ b) made
+    pub are_chained : (position : ℕ) (known : Known)
+        → get_elem? it.known position ≡ Some known
+        → IsTrue (
+            leads_to
+              (length it.known)
+              (get_or it.chains (chain_for (length it.chains) known.form (arguments_of known)) None)
+              position)
+
+-- What only `start` sets.
+pub record KeepsSetup (old new : Erasure) : Type 0 where
+  pub parameter_count : new.parameter_count ≡ old.parameter_count
+  pub parameters : new.parameters ≡ old.parameters
+  pub first_sealed : new.first_sealed ≡ old.first_sealed
+  pub non_null : new.non_null ≡ old.non_null
+  pub table : new.table ≡ old.table
+
+pub record KeepsEntries (old new : Erasure) : Type 0 where
+  pub setup : KeepsSetup old new
+  pub entries : new.entries ≡ old.entries
+
+-- `step` has the position of the result, and all the terms that are now made.
+pub record HasMade (old new : Erasure) (step : ℕ × List Mir.Term) (result : ℕ) : Type 0 where
+  pub is_indexed : IsIndexed new
+  pub keeps : KeepsEntries old new
+  pub writes :
+      old.first_sealed ≡ None → map term_of old.terms ≡ made old → map term_of new.terms ≡ made new
+  pub number : result ≡ old.parameter_count + step.0
+  pub makes : made new ≡ step.1
+
+abbrev pub HasInterned : (old new : Erasure) (term : Mir.Term) (result : ℕ) → Type 0
+HasInterned old new term = HasMade old new (intern term (made old))
+
+-- What `intern` does, for the arguments from `start` on.
+abbrev pub Interns : (old new : Erasure) (form : Head) (start result : ℕ) → Type 0
+Interns old new form start result =
+    let arguments = drop start old.arguments in
+    IsForm form arguments
+    → EndBy old start
+    → IsIndexed old
+    → HasInterned old new (term_for form arguments) result
+
+-- What `make_term` does.
+abbrev pub InternsNew : (old new : Erasure) (form : Head) (arguments : List ℕ) (result : ℕ) → Type 0
+InternsNew old new form arguments result =
+    IsForm form arguments → IsIndexed old → HasInterned old new (term_for form arguments) result
+
+-- The family, and then the family at its arguments if it has any.
+abbrev pub applied :
+    (parameter_count : ℕ) (family : Mir.Term) (own : List ℕ) (before : List Mir.Term)
+    → ℕ × List Mir.Term
+applied parameter_count family own before =
+    let first = intern family before in
+    elim own [
+      | [] ↦ first
+      | arguments ↦ intern (Mir.apply_term (parameter_count + first.0) arguments) first.1
+    ]

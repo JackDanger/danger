@@ -1,0 +1,202 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that finds a place in a type whose layout is in a table.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Running use set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register, wrap
+from Rattle.x64_refinement.specs.Convention use type_size
+from Rattle.x64_refinement.specs.Instructions use R8, Rcx, Register
+from Rattle.x64_refinement.specs.Internal.Place use Skip, Steps, has_field, path_of
+from Rattle.x64_refinement.specs.Internal.Shapes use IsArrayOf
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, PublicIn, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Offsets use moved_address
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Places.Further use count_word, scaled-to_word
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use element_at, field_has_layout
+from Rattle.x64_refinement.specs.Lemmas.Places.Locating use Locates, root_ty
+from Rattle.x64_refinement.specs.Lemmas.Places.Offsets use TakesSum, run_add_values
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use HasLayout
+from Rattle.x64_refinement.specs.Lemmas.Places.Paths use
+    as_field_in, has_element, no_steps, one_more_step
+from Rattle.x64_refinement.specs.Lemmas.Places.Projections use IsBase, base_is_apart, index_word
+from Rattle.x64_refinement.specs.Lemmas.Tables.Slots use run_load_type
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, size_of_layout
+from RattleDenotation.Context use concrete
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleIntegers.Integer use pos, ◌*ℤ◌
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Operand, Place, TermIndex, deref, element_of, field_of, generic, unaligned
+from RattleLanguage.Types use Concrete, lookup
+from RattleLanguage.Value use Pointer, Value, ptr
+from RattleMachine.Thread use Computation
+from RattleTables.Proofs.Lists use value_in
+use RattleTables.Requests
+from RattleTables.Requests use FieldPath
+from std.Bool use false, true
+from std.List use []
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) (h : Heap) (start : Core) (base : Register)
+    (root : Concrete) where
+  -- The base register has all of the place's address but its path's offset.
+  pub record IsShortOf (place : Place) (found : Pointer × Concrete) (s : Core) : Type 0 where
+    pub is_kept : kept s ≡ kept start
+    pub offset : ℕ
+    pub is_at : wrap (s.register base + offset) ≡ wrap found.0.address
+    pub is_public : PublicIn this h.shared found.0.provenance
+    pub unless_field : has_field place ≡ false → offset ≡ 0
+    pub has_path :
+        HasLayout (the_declarations this) found.1
+        → Requests.along (the_declarations this) (path_of place) root ≡ some (offset, found.1)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (tree : Computation) (h : Heap)
+    (from : ℕ) (s : Core) {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) (base : Register) (is_base : IsBase base)
+    (term : TermIndex) (root : Concrete) (has_root : lookup this.environment term ≡ some root) where
+  run_skip :
+      (pc to : ℕ) (t : Core) (path : FieldPath) (last : ℕ × Concrete) (layout : Layout)
+      (source : Operand) (value : Value)
+      → Skip this.plan base term path source at pc to
+      → kept t ≡ kept s
+      → Requests.along (the_declarations this) path root ≡ some last
+      → layout_of (the_declarations this) last.1 ≡ some layout
+      → Expressions.read (the_context this) locals source ≡ some value
+      → ((word : ℕ)
+          → Represents (PublicIn this h.shared) word value
+          → TakesSum at aim tree h to t base (word * layout.size))
+      → At aim tree h pc t
+  run_skip _ to t path last layout source value code is_kept found has_layout has_value rest =
+      let now = subst⁻¹ (Ready scope rsp locals h.shared) is_kept ready in
+      run_load_type at code.middle {s = t} now R8 term path root last code.first has_root found
+        λ table it.
+          run_load_scalar at code.rest.middle {s = set_register R8 table t} now Rcx source value
+            code.rest.first has_value
+            λ word represents.
+              run_add_values at to t base is_base table word last.1 layout code.rest.rest it
+                has_layout (rest word represents)
+
+  pub run_steps : (to : ℕ) (place : Place) (found : Pointer × Concrete)
+      → Steps this.plan base term place at from to
+      → root_ty place ≡ generic term
+      → Locates (the_context this) locals place found
+      → ((t : Core) → IsShortOf this h s base root place found t → At aim tree h to t)
+      → At aim tree h from s
+  run_steps to (deref source _) found code is_root (has_pointer, is_concrete) rest =
+      let same =
+        some-injective root found.1
+          (sym has_root ∙ sym (ap (concrete (the_context this)) is_root) ∙ is_concrete) in
+      run_load_scalar at to ready base source (ptr found.0) code has_pointer
+        λ word (_, is_address, is_public). rest (set_register base word s) (record {
+          is_kept = (base_is_apart base is_base).from_frame word s;
+          offset = 0;
+          is_at = omega only (set_register-same base word s, is_address);
+          is_public = is_public;
+          unless_field = λ _. refl;
+          has_path = λ exists.
+              ap (Requests.along (the_declarations this) []) same
+              ∙ no_steps (the_declarations this) found.1 exists;
+        })
+  run_steps to (field_of place variant index) found code is_root (outer, locates, field) rest =
+      run_steps to place outer code is_root locates λ t it. rest t (record {
+        is_kept = it.is_kept;
+        offset = it.offset + field.offset;
+        is_at = omega only (it.is_at, ap (λ (p : Pointer). p.address) field.has_pointer);
+        is_public =
+            subst⁻¹ (λ (p : Pointer). PublicIn this h.shared p.provenance) field.has_pointer
+              it.is_public;
+        unless_field = λ (never : true ≡ false). absurd (cc only never);
+        has_path =
+            one_more_step (the_declarations this) (path_of place) root (it.offset, outer.1)
+              (field.offset, found.1) variant index (it.has_path field.has_layout)
+              (as_field_in (the_declarations this) this.host.is_linked.is_for_x86 outer.1 variant
+                index (field.offset, found.1) field.has_layout field.is_at);
+      })
+  run_steps to (element_of place source) found code is_root
+        (outer, index, element, count, locates, has_index, is_array, field) rest =
+      let declarations = the_declarations this in
+      let is_for_x86 = this.host.is_linked.is_for_x86 in
+      let (is_element, has_offset, _) =
+        element_at declarations is_for_x86 outer.1 element found.1 count index field.offset
+          field.has_layout is_array field.is_at in
+      let exists =
+        (field_has_layout declarations is_for_x86 outer.1 found.1 0 index field.offset
+          field.has_layout field.is_at).0 in
+      let (layout, has_layout) = value_in (layout_of declarations found.1) exists in
+      let (value, has_value, converts) =
+        bind_found (Expressions.read (the_context this) locals source) _ has_index in
+      run_steps code.middle place outer code.first is_root locates λ t it.
+        let has_path =
+          one_more_step declarations (path_of place) root (it.offset, outer.1) (0, found.1) 0 0
+            (it.has_path field.has_layout) (field.has_layout,
+              has_element declarations outer.1 found.1 count 0 0
+                (subst⁻¹ (λ own. IsArrayOf outer.1 own count) is_element is_array) exists
+                (omega only))
+            exists
+          ∙ ap (λ (n : ℕ). some (n, found.1)) {x = it.offset + 0} {y = it.offset} (omega only) in
+        run_skip code.middle to t _ (it.offset, found.1) layout source value code.rest it.is_kept
+          has_path has_layout has_value
+          λ word represents u is_kept has_base.
+            let is_offset : field.offset ≡ word * layout.size = has_offset ∙ λ i.
+            sym (index_word (PublicIn this h.shared) _ word index value represents converts) i
+            * (ap (type_size declarations) (sym is_element)
+                  ∙ size_of_layout declarations found.1 layout has_layout)
+                i in
+            rest u (record {
+              is_kept = is_kept ∙ it.is_kept;
+              offset = it.offset;
+              is_at = omega only (it.is_at, has_base, is_offset,
+                  ap (λ (p : Pointer). p.address) field.has_pointer);
+              is_public =
+                  subst⁻¹ (λ (p : Pointer). PublicIn this h.shared p.provenance) field.has_pointer
+                    it.is_public;
+              unless_field = it.unless_field;
+              has_path = λ _. has_path;
+            })
+  run_steps to (Place.further place source) found code is_root
+        (outer, count, layout, locates, has_count, has_layout, has_pointer, has_type) rest =
+      let (value, has_value, converts) =
+        bind_found (Expressions.read (the_context this) locals source) _ has_count in
+      run_steps code.middle place outer code.first is_root locates λ t it.
+        let has_path = it.has_path (ap is_some has_layout) in
+        run_skip code.middle to t _ (it.offset, outer.1) layout source value code.rest it.is_kept
+          has_path has_layout has_value
+          λ word represents u is_kept has_base.
+            let is_scaled =
+              ap (λ n. wrap (n * layout.size))
+                (count_word (the_context this) (PublicIn this h.shared) word count value represents
+                  converts)
+              ∙ scaled-to_word count layout.size in
+            rest u (record {
+              is_kept = is_kept ∙ it.is_kept;
+              offset = it.offset;
+              is_at = omega only (it.is_at, has_base, is_scaled,
+                  ap (λ (p : Pointer). p.address) has_pointer,
+                  moved_address (the_context this) this.host.is_linked.is_for_x86 outer.0
+                    (count *ℤ pos layout.size));
+              is_public =
+                  subst⁻¹ (λ (p : Pointer). PublicIn this h.shared p.provenance) has_pointer
+                    it.is_public;
+              unless_field = it.unless_field;
+              has_path =
+                  λ _. has_path ∙ ap (λ (own : Concrete). some (it.offset, own)) (sym has_type);
+            })
+  run_steps to (unaligned place) found code is_root locates rest =
+      run_steps to place found code is_root locates λ t it. rest t (record {
+        is_kept = it.is_kept;
+        offset = it.offset;
+        is_at = it.is_at;
+        is_public = it.is_public;
+        unless_field = it.unless_field;
+        has_path = it.has_path;
+      })

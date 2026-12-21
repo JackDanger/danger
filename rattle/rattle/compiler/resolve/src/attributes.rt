@@ -1,0 +1,650 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Reading attributes. Each `cfg`, and those with no meaning, were erased by `expansion`.
+
+use crate::collect::Kind;
+use crate::collect::options::is_option;
+use crate::error::Outcome;
+use crate::resolver::{declares_form, refuse_form};
+use crate::{Error, Feature, ForeignError};
+use base::{Name, Span};
+use syntax::escapes::{Escapes, unescape};
+use syntax::{
+    Attribute, Clause, Enum, Expr, ExprKind, Fields, Function, GenericKind, Item, ItemKind, List,
+    Literal, Path,
+};
+use types::{Inline, LangItem};
+
+pub(crate) type Attributes<'s> = List<'s, Attribute<'s>>;
+
+fn check_known(attribute: Attribute<'_>) -> Outcome<()> {
+    match attribute.name().as_str() {
+        "derive"
+        | "derive_where"
+        | "keyed_by"
+        | "inline"
+        | "intrinsic"
+        | "lang"
+        | "linear"
+        | "link_name"
+        | "macro_derive"
+        | "macro_export"
+        | "macro_use"
+        | "repr"
+        | "rust_name"
+        | "rust_path"
+        | "rustc_legacy_const_generics"
+        | "system_call"
+        | "target_feature"
+        | "unsafe" => Ok(()),
+        "uses" if !attribute.arguments().is_empty() => Ok(()),
+        "export_name" | "no_mangle" => Err((
+            attribute.name().span(),
+            Error::Foreign(ForeignError::ExportWithoutExtern),
+        )),
+        "thread_local" => {
+            used_locals(attribute)?;
+            Ok(())
+        }
+        "default" | "default_in_dyn" | "derived" | "long_tuples" | "never_zero" | "union" => Ok(()),
+        "dialect" => Err((attribute.name().span(), Error::OnlyInModule)),
+        "tactic" => Err((attribute.name().span(), Error::TacticAttribute)),
+        // Nothing reads `must_use` yet.
+        "cold" | "must_use" if attribute.arguments().is_empty() => Ok(()),
+        "non_exhaustive" | "test" if is_bare(attribute) => Ok(()),
+        "cold" | "must_use" | "non_exhaustive" | "test" | "uses" => Err((
+            attribute.name().span(),
+            Error::MalformedAttribute,
+        )),
+        "ignore" | "should_panic" => Ok(()),
+        _ if attribute.changes_contracts() || declares_form(attribute) => Ok(()),
+        _ => Err((
+            attribute.name().span(),
+            if is_option(attribute) {
+                Error::OnlyOnCrate
+            } else {
+                Error::UnknownAttribute
+            },
+        )),
+    }
+}
+
+pub(crate) fn is_unknown(attribute: Attribute<'_>) -> bool {
+    matches!(check_known(attribute), Err((_, Error::UnknownAttribute)))
+}
+
+fn is_bare(attribute: Attribute<'_>) -> bool {
+    attribute.value().is_none() && attribute.arguments().is_empty()
+}
+
+/// A mark that nothing reads would silently claim nothing.
+fn check_mark(attribute: Attribute<'_>, fits: bool) -> Outcome<()> {
+    let name = attribute.name();
+    if !fits {
+        return Err((name.span(), Error::MisplacedAttribute));
+    }
+    if !is_bare(attribute) {
+        return Err((name.span(), Error::MalformedAttribute));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_marks_agree(attributes: Attributes<'_>) -> Outcome<()> {
+    match find(attributes, "partial") {
+        Some(mark) if find(attributes, "total").is_some() => Err((
+            mark.name().span(),
+            Error::TotalAndPartial,
+        )),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn check_on_crate(attribute: Attribute<'_>, is_rs: bool) -> Outcome<()> {
+    match attribute.name().as_str() {
+        "total" if is_for_derives(attribute) => Ok(()),
+        "never_panics" | "total" => check_mark(attribute, true),
+        "no_std" if is_rs && is_bare(attribute) => Ok(()),
+        _ => refuse_inner(attribute),
+    }
+}
+
+/// `#![total(derives)]` leaves out the functions whose bodies are written.
+fn is_for_derives(attribute: Attribute<'_>) -> bool {
+    let arguments = attribute.arguments();
+    attribute.value().is_none() && arguments.len() == 1 && is_word(arguments.element(0), "derives")
+}
+
+/// A `#![..]` that its module has no use for. This gives the most exact reason.
+pub(crate) fn refuse_inner(attribute: Attribute<'_>) -> Outcome<()> {
+    check_on_module(attribute)?;
+    Err((attribute.name().span(), Error::MisplacedAttribute))
+}
+
+pub(crate) fn check_on_module(attribute: Attribute<'_>) -> Outcome<()> {
+    refuse_form(attribute)?;
+    check_on_item(attribute, Kind::Other, false)
+}
+
+/// A type's mark is for the impls that it derives.
+pub(crate) fn check_on_item(attribute: Attribute<'_>, kind: Kind, derives: bool) -> Outcome<()> {
+    let fits = match attribute.name().as_str() {
+        "derive" | "derive_where" | "keyed_by" | "repr" | "uses" => kind == Kind::Type,
+        "cold"
+        | "inline"
+        | "intrinsic"
+        | "linear"
+        | "rustc_legacy_const_generics"
+        | "system_call"
+        | "target_feature"
+        | "unsafe" => kind == Kind::Function,
+        "non_exhaustive" => kind == Kind::Type,
+        "ignore" | "should_panic" | "test" => kind == Kind::Function,
+        "must_use" => matches!(kind, Kind::Function | Kind::Type | Kind::Trait),
+        "default_in_dyn" => kind == Kind::Trait,
+        "derived" | "long_tuples" => return check_mark(attribute, kind == Kind::Impl),
+        "default" | "link_name" | "rust_name" | "rust_path" => false,
+        "track_caller" | "unwinds" => return check_mark(attribute, kind == Kind::Function),
+        "never_panics" | "partial" | "total" | "unconfined" => {
+            return check_mark(attribute, kind == Kind::Function || derives);
+        }
+        "never_zero" | "union" => return check_mark(attribute, kind == Kind::Type),
+        "global_allocator" => return check_mark(attribute, kind == Kind::Static),
+        "thread_local" => kind == Kind::Static,
+        _ => true,
+    };
+    if fits {
+        check_known(attribute)
+    } else {
+        Err((attribute.name().span(), Error::MisplacedAttribute))
+    }
+}
+
+pub(crate) fn check_on_parameter(attributes: Attributes<'_>) -> Outcome<()> {
+    for index in 0..attributes.len() {
+        if !matches!(attributes.element(index).name().as_str(), "may_dangle") {
+            return refuse(attributes.element(index));
+        }
+    }
+    Ok(())
+}
+
+/// The variant that is marked `#[default]`. Its others are `#[non_exhaustive]` and helpers.
+pub(crate) fn default_variant(written: Enum<'_>) -> Outcome<Option<usize>> {
+    let mut found = None;
+    for index in 0..written.variants().len() {
+        let variant = written.variants().element(index);
+        let attributes = variant.attributes();
+        for position in 0..attributes.len() {
+            let attribute = attributes.element(position);
+            if is_unknown(attribute) {
+                continue;
+            }
+            if attribute.name().as_str() == "non_exhaustive" {
+                check_known(attribute)?;
+                continue;
+            }
+            if attribute.name().as_str() != "default" {
+                refuse(attribute)?;
+            }
+            if !is_bare(attribute) {
+                return Err((attribute.name().span(), Error::MalformedAttribute));
+            }
+            if found.is_some() || !matches!(variant.fields(), Fields::Unit) {
+                return Err((attribute.name().span(), Error::DefaultVariant));
+            }
+            found = Some(index);
+        }
+    }
+    Ok(found)
+}
+
+/// A field takes only helpers, which are checked with its type.
+pub(crate) fn check_absent(attributes: Attributes<'_>) -> Outcome<()> {
+    for index in 0..attributes.len() {
+        if !is_unknown(attributes.element(index)) {
+            return refuse(attributes.element(index));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn refuse(attribute: Attribute<'_>) -> Outcome<()> {
+    check_known(attribute)?;
+    Err((attribute.name().span(), Error::MisplacedAttribute))
+}
+
+pub(crate) fn find<'s>(attributes: Attributes<'s>, name: &str) -> Option<Attribute<'s>> {
+    for index in 0..attributes.len() {
+        if attributes.element(index).name().as_str() == name {
+            return Some(attributes.element(index));
+        }
+    }
+    None
+}
+
+/// The same, for one that can't be repeated.
+pub(crate) fn find_only<'s>(
+    attributes: Attributes<'s>,
+    name: &str,
+) -> Outcome<Option<Attribute<'s>>> {
+    let mut found = None;
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        if attribute.name().as_str() == name {
+            if found.is_some() {
+                return Err((attribute.name().span(), Error::RepeatedAttribute));
+            }
+            found = Some(attribute);
+        }
+    }
+    Ok(found)
+}
+
+/// The text of `#[name = "text"]`.
+pub(crate) fn string<'s>(attributes: Attributes<'s>, name: &str) -> Outcome<Option<&'s str>> {
+    let Some(attribute) = find(attributes, name) else {
+        return Ok(None);
+    };
+    if let Some(value) = attribute.value()
+        && let Some(text) = string_in(value)
+    {
+        return Ok(Some(text));
+    }
+    Err((attribute.name().span(), Error::MalformedAttribute))
+}
+
+pub(crate) fn string_in(value: Expr<'_>) -> Option<&str> {
+    if let ExprKind::Literal(token) = value.kind()
+        && let Ok(Literal::String(text)) = token.value()
+    {
+        return Some(text);
+    }
+    None
+}
+
+fn check_has_no_value(attribute: Attribute<'_>) -> Outcome<()> {
+    match attribute.value() {
+        Some(_) => Err((attribute.name().span(), Error::MalformedAttribute)),
+        None => Ok(()),
+    }
+}
+
+/// The paths in each `#[name(..)]`.
+pub(crate) fn paths<'s>(attributes: Attributes<'s>, name: &str) -> Outcome<Vec<Path<'s>>> {
+    let mut paths = Vec::new();
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        if attribute.name().as_str() != name {
+            continue;
+        }
+
+        check_has_no_value(attribute)?;
+        for position in 0..attribute.arguments().len() {
+            match attribute.arguments().element(position).kind() {
+                ExprKind::Path(path) => paths.push(path),
+                _ => return Err((attribute.name().span(), Error::MalformedAttribute)),
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// What the `repr`s say.
+#[derive(Drop)]
+pub(crate) struct Reprs<'s> {
+    pub(crate) words: Vec<Path<'s>>,
+    /// The largest `align(..)`, and where it is.
+    pub(crate) align: Option<(u32, Span)>,
+    /// The smallest `packed` or `packed(..)`, which alone means 1, and where it is.
+    pub(crate) pack: Option<(u32, Span)>,
+}
+
+pub(crate) fn reprs<'s>(attributes: Attributes<'s>) -> Outcome<Reprs<'s>> {
+    let (mut words, mut align, mut pack) = (Vec::new(), None, None);
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        if attribute.name().as_str() != "repr" {
+            continue;
+        }
+
+        check_has_no_value(attribute)?;
+        for position in 0..attribute.arguments().len() {
+            let argument = attribute.arguments().element(position);
+            let packing = match argument.kind() {
+                ExprKind::Path(_) if is_word(argument, "packed") => Some(1),
+                ExprKind::Call { callee, arguments } if is_word(callee, "packed") => {
+                    let Some(bytes) = alignment_in(arguments) else {
+                        return Err((argument.span(), Error::BadAlignment));
+                    };
+                    Some(bytes)
+                }
+                _ => None,
+            };
+            if let Some(bytes) = packing {
+                if !matches!(pack, Some((least, _)) if least <= bytes) {
+                    pack = Some((bytes, argument.span()));
+                }
+                continue;
+            }
+            match argument.kind() {
+                ExprKind::Path(path) => words.push(path),
+                ExprKind::Call { callee, arguments } if is_word(callee, "align") => {
+                    let Some(bytes) = alignment_in(arguments) else {
+                        return Err((argument.span(), Error::BadAlignment));
+                    };
+                    if !matches!(align, Some((largest, _)) if largest >= bytes) {
+                        align = Some((bytes, argument.span()));
+                    }
+                }
+                _ => return Err((attribute.name().span(), Error::Unsupported(Feature::Repr))),
+            }
+        }
+    }
+    Ok(Reprs { words, align, pack })
+}
+
+fn alignment_in(arguments: List<'_, Expr<'_>>) -> Option<u32> {
+    if arguments.len() == 1
+        && let ExprKind::Literal(token) = arguments.element(0).kind()
+        && let Ok(Literal::Integer { value, suffix: "" }) = token.value()
+        && value <= limits::MAX_WRITTEN_ALIGN
+        && value.is_power_of_two()
+    {
+        return u32::try_from(value).ok();
+    }
+    None
+}
+
+/// The path in `#[unsafe(defines(..))]`.
+pub(crate) fn defined_path(item: syntax::Item<'_>) -> Option<Path<'_>> {
+    let outer = find(item.attributes(), "unsafe")?.arguments();
+    if outer.len() == 1
+        && let ExprKind::Call { callee, arguments } = outer.element(0).kind()
+        && is_word(callee, "defines")
+        && arguments.len() == 1
+        && let ExprKind::Path(path) = arguments.element(0).kind()
+    {
+        return Some(path);
+    }
+    None
+}
+
+/// The paths in `#[thread_local(uses(..))]`. That syntax is provisional.
+pub(crate) fn used_locals(attribute: Attribute<'_>) -> Outcome<Vec<Path<'_>>> {
+    let malformed = (attribute.name().span(), Error::MalformedAttribute);
+    if attribute.value().is_some() {
+        return Err(malformed);
+    }
+
+    let mut paths = Vec::new();
+    for index in 0..attribute.arguments().len() {
+        let ExprKind::Call { callee, arguments } = attribute.arguments().element(index).kind()
+        else {
+            return Err(malformed);
+        };
+        if !is_word(callee, "uses") {
+            return Err(malformed);
+        }
+
+        for position in 0..arguments.len() {
+            match arguments.element(position).kind() {
+                ExprKind::Path(path) => paths.push(path),
+                _ => return Err(malformed),
+            }
+        }
+    }
+    Ok(paths)
+}
+
+pub(crate) fn is_word(expr: Expr<'_>, word: &str) -> bool {
+    if let ExprKind::Path(path) = expr.kind()
+        && let Some(name) = path.as_ident()
+    {
+        return name.as_str() == word;
+    }
+    false
+}
+
+pub(crate) fn lang(item: syntax::Item<'_>) -> Outcome<Option<LangItem>> {
+    match string(item.attributes(), "lang")? {
+        Some(name) => Ok(Some(LangItem::named(name).ok_or((item.span(), Error::UnknownLangItem))?)),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn inline(attributes: Attributes<'_>) -> Outcome<Inline> {
+    if find(attributes, "inline").is_none() {
+        return Ok(Inline::Unmarked);
+    }
+    let Some(path) = paths(attributes, "inline")?.pop() else {
+        return Ok(Inline::Hint);
+    };
+
+    match path.segments().element(0).name().as_str() {
+        "always" => Ok(Inline::Always),
+        "never" => Ok(Inline::Never),
+        _ => Err((path.span(), Error::MalformedAttribute)),
+    }
+}
+
+pub(crate) fn is_cold(attributes: Attributes<'_>) -> bool {
+    find(attributes, "cold").is_some()
+}
+
+/// What each `#[target_feature(enable = "a,b")]` names beyond the baseline, in order and once each,
+/// joined by commas; empty when it names only baseline features. The names are all x86-64's or all
+/// AArch64's.
+pub(crate) fn target_features(attributes: Attributes<'_>) -> Outcome<Option<Name>> {
+    let (mut joined, mut found) = (String::new(), false);
+    let (mut is_x86, mut is_aarch64) = (true, true);
+    for index in 0..attributes.len() {
+        let attribute = attributes.element(index);
+        if attribute.name().as_str() != "target_feature" {
+            continue;
+        }
+        found = true;
+        let malformed = (attribute.name().span(), Error::MalformedAttribute);
+        if attribute.value().is_some() || attribute.arguments().is_empty() {
+            return Err(malformed);
+        }
+        for position in 0..attribute.arguments().len() {
+            let ExprKind::Assign {
+                op: None,
+                place,
+                value,
+            } = attribute.arguments().element(position).kind()
+            else {
+                return Err(malformed);
+            };
+            let Some(text) = string_in(value).filter(|_| is_word(place, "enable")) else {
+                return Err(malformed);
+            };
+            for feature in text.split(',') {
+                is_x86 = is_x86 && is_x86_feature(feature);
+                is_aarch64 = is_aarch64 && is_aarch64_feature(feature);
+                if !is_x86 && !is_aarch64 {
+                    return Err((value.span(), Error::UnknownTargetFeature));
+                }
+                if is_baseline(feature) || joined.split(',').any(|it| it == feature) {
+                    continue;
+                }
+                if !joined.is_empty() {
+                    joined.push(',');
+                }
+                joined.push_str(feature);
+            }
+        }
+    }
+    Ok(if found { Some(Name::new(&joined)) } else { None })
+}
+
+/// The features that every processor of the target has, as rustc's x86_64 and aarch64 Linux targets
+/// enable them, so a function may always use them.
+fn is_baseline(name: &str) -> bool {
+    matches!(name, "fxsr" | "sse" | "sse2" | "neon" | "fp")
+}
+
+/// The names that Rust gives x86-64's features, as `std::is_x86_feature_detected!` knows them.
+fn is_x86_feature(name: &str) -> bool {
+    matches!(
+        name,
+        "abm" | "adx" | "aes" | "avx" | "avx2" | "avx512bitalg" | "avx512bw" | "avx512cd"
+            | "avx512dq" | "avx512f" | "avx512ifma" | "avx512vbmi" | "avx512vbmi2" | "avx512vl"
+            | "avx512vnni" | "avx512vpopcntdq" | "bmi1" | "bmi2" | "cmpxchg16b" | "f16c" | "fma"
+            | "fxsr" | "gfni" | "lzcnt" | "movbe" | "pclmulqdq" | "popcnt" | "rdrand" | "rdseed"
+            | "sha" | "sse" | "sse2" | "sse3" | "sse4.1" | "sse4.2" | "sse4a" | "ssse3" | "tbm"
+            | "vaes" | "vpclmulqdq" | "xsave"
+    )
+}
+
+/// The names that Rust gives AArch64's features, those that `tools/mir-llvm` knows.
+fn is_aarch64_feature(name: &str) -> bool {
+    matches!(
+        name,
+        "aes" | "bf16" | "bti" | "crc" | "dotprod" | "dpb" | "dpb2" | "f32mm" | "f64mm" | "fcma"
+            | "fhm" | "flagm" | "fp" | "fp16" | "frintts" | "i8mm" | "jsconv" | "lse" | "lse2"
+            | "mte" | "neon" | "paca" | "pacg" | "pmuv3" | "rcpc" | "rcpc2" | "rcpc3" | "rdm"
+            | "sb" | "sha2" | "sha3" | "sm4" | "ssbs" | "sve" | "sve2" | "sve2-aes"
+            | "sve2-bitperm" | "sve2-sha3" | "sve2-sm4"
+    )
+}
+
+/// The positions of the arguments that `#[rustc_legacy_const_generics(N, ..)]` names, in order.
+pub(crate) fn legacy_const_generics(attributes: Attributes<'_>) -> Outcome<Option<Vec<u64>>> {
+    let Some(attribute) = find_only(attributes, "rustc_legacy_const_generics")? else {
+        return Ok(None);
+    };
+    let malformed = (attribute.name().span(), Error::MalformedAttribute);
+    if attribute.value().is_some() || attribute.arguments().is_empty() {
+        return Err(malformed);
+    }
+    let mut positions = Vec::new();
+    for index in 0..attribute.arguments().len() {
+        let Some(position) = integer_in(attribute.arguments().element(index)) else {
+            return Err(malformed);
+        };
+        positions.push(position);
+    }
+    Ok(Some(positions))
+}
+
+/// What a test has to do to pass.
+#[derive(Drop)]
+pub enum Expectation {
+    Returns,
+    /// With a message that has these bytes.
+    Panics(Vec<u8>),
+    Ignored,
+}
+
+/// It gives `None` for an item that isn't a test.
+pub fn test_expectation(item: Item<'_>) -> Result<Option<Expectation>, (Span, Error)> {
+    let attributes = item.attributes();
+    let Some(test) = find_only(attributes, "test")? else {
+        return Ok(None);
+    };
+    let function = match item.kind() {
+        ItemKind::Function(it) if is_plain(it) && !item.is_async() && !item.is_unsafe() => it,
+        _ => return Err((test.name().span(), Error::TestSignature)),
+    };
+
+    let expected = match find_only(attributes, "should_panic")? {
+        Some(it) if function.result().is_some() => {
+            return Err((it.name().span(), Error::PanicWithResult));
+        }
+        Some(it) => Expectation::Panics(expected_message(it).ok_or((
+            it.name().span(),
+            Error::MalformedAttribute,
+        ))?),
+        None => Expectation::Returns,
+    };
+    Ok(Some(if find(attributes, "ignore").is_some() {
+        Expectation::Ignored
+    } else {
+        expected
+    }))
+}
+
+/// Whether a call of it needs no argument, no bound, and no proof but of its `io` clauses.
+fn is_plain(function: Function<'_>) -> bool {
+    for index in 0..function.generics().len() {
+        if !matches!(
+            function.generics().element(index).kind(),
+            GenericKind::Lifetime { .. }
+        ) {
+            return false;
+        }
+    }
+    for index in 0..function.clauses().len() {
+        let clause = function.clauses().element(index);
+        if matches!(clause.keyword().as_str(), "ghost" | "requires" | "spec") && !is_io(clause) {
+            return false;
+        }
+    }
+    function.parameters().is_empty()
+        && function.predicates().is_empty()
+        && function.body().is_some()
+}
+
+fn is_io(clause: Clause<'_>) -> bool {
+    !clause.has_star()
+        && matches!(clause.keyword().as_str(), "requires" | "always" | "ensures")
+        && matches!(clause.name(), Some(name) if name.as_str() == "io")
+}
+
+pub(crate) fn has_io_clause(item: Item<'_>) -> bool {
+    let ItemKind::Function(function) = item.kind() else {
+        return false;
+    };
+    for index in 0..function.clauses().len() {
+        if is_io(function.clauses().element(index)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// For `#[should_panic]`, `#[should_panic = "text"]` or `#[should_panic(expected = "text")]`.
+fn expected_message(attribute: Attribute<'_>) -> Option<Vec<u8>> {
+    let arguments = attribute.arguments();
+    let literal = match (attribute.value(), arguments.len()) {
+        (None, 0) => return Some(Vec::new()),
+        (Some(value), 0) => value,
+        (None, 1) => match arguments.get(0)?.kind() {
+            ExprKind::Assign {
+                op: None,
+                place,
+                value,
+            } if is_word(place, "expected") => value,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    unescape(string_in(literal)?.as_bytes(), Escapes::Characters)
+}
+
+pub(crate) fn is_non_exhaustive(attributes: Attributes<'_>) -> bool {
+    find(attributes, "non_exhaustive").is_some()
+}
+
+pub(crate) fn integer_in(value: Expr<'_>) -> Option<u64> {
+    if let ExprKind::Literal(token) = value.kind()
+        && let Ok(Literal::Integer { value, suffix }) = token.value()
+        && !matches!(suffix, "f32" | "f64")
+    {
+        return u64::try_from(value).ok();
+    }
+    None
+}
+
+pub(crate) fn check_ghost_use(item: Item<'_>) -> Outcome<()> {
+    if item.attributes().len() > 0 {
+        return Err((item.span(), Error::MisplacedAttribute));
+    }
+    if !matches!(item.visibility(), syntax::Visibility::Private) {
+        return Err((item.span(), Error::InvalidVisibility));
+    }
+    Ok(())
+}

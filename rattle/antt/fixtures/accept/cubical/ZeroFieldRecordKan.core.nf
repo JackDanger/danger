@@ -1,0 +1,1 @@
+λ A x. record {}

@@ -1,0 +1,827 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Structs and enums.
+
+mod forms;
+mod repr;
+
+ghost { from Rattle.resolve.specs.Scopes use Declares, IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Terms use HasSubjects, IsOneOf };
+ghost {
+  from Rattle.types.specs.Closure.Closed use
+    BoundsName, HasFields, HasItsTraits, HasTraits, KeepsTraits, ParametersName
+};
+ghost { from Rattle.types.specs.Fits use FitsGenerics, HasVariants };
+ghost { from Rattle.types.specs.Ranges use Grows, HasAll, HasIndexed };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::attributes::{
+    Attributes, check_absent, default_variant, find, is_non_exhaustive, paths,
+};
+use crate::collect::{Declared, visibility};
+use crate::error::{Outcome, at};
+use crate::headers::{finish, scope_of, stage_of};
+use crate::scope::{Bounds, Scope};
+use crate::terms::{intern, intern_bound};
+use crate::{Definitions, Error, Feature, ImplError};
+use base::{ItemId, Name, checked};
+use forms::check_forms;
+use repr::{
+    align_of, check_repr, check_transparent, fixes_layout, has_c_payloads, keeps_order, pack_of,
+    tag_of,
+};
+use syntax::{Bound, FieldKind, Fields, ItemKind as Written};
+use types::proved::Inference;
+use types::{
+    Definition, DropUse, Field, Form, Generics, Head, IntTy, Interner, Item, ItemKind, LangItem,
+    Origin, ProofView, Scalar, Ty, Variance, Variant, Visibility,
+};
+
+/// The type with its parameters and no variants, which is enough to mention it.
+pub(crate) fn type_outline<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    source: WrittenType<'a>,
+) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits definitions.now.items) }
+{
+    outline(definitions, types, entry, source, false)
+}
+
+/// The same with all of its bounds, which may mention types that come after it.
+pub(crate) fn type_with_bounds<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    source: WrittenType<'a>,
+) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits definitions.now.items) }
+{
+    outline(definitions, types, entry, source, true)
+}
+
+fn outline<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    source: WrittenType<'a>,
+    has_bounds: bool,
+) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits definitions.now.items) }
+{
+    let uses = paths(entry.item.attributes(), "uses")?;
+    let stage = stage_of(&mut scope_of(definitions, entry), &uses)?;
+    let item = outline_without_stage(definitions, types, entry, source, has_bounds)?;
+    Ok(with_stage(item, !uses.is_empty(), stage))
+}
+
+fn outline_without_stage<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    source: WrittenType<'a>,
+    has_bounds: bool,
+) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits definitions.now.items) }
+{
+    let mut scope = scope_of(definitions, entry);
+    let keys = keys_of(&mut scope, entry)?;
+    let written = declare_generics(&mut scope, types, entry, source, &keys)?;
+    let (mut table, generics) = scope.export(types);
+    let mut it = definition(&mut scope, entry, ProofView::Plain, Vec::new())?;
+    // Its derived impls assume these, and come before its fields.
+    if has_bounds || scope.may_name_family(types) {
+        scope.enter_type(types, entry.path.id());
+        it.set_bounds(other_bounds(&mut scope, types, &written, &keys, &mut table)?);
+    }
+    finish_type(definitions.items(), entry, table, generics, it)
+}
+
+fn with_stage(item: Item, has_stage: bool, stage: u64) -> Item
+    ensures keeps { result.path.id ≡ item.path.id }
+    ensures names { (items : _) → HasItsTraits items item → HasItsTraits items result }
+{
+    if !has_stage {
+        return item;
+    }
+    let mut draft = item.draft();
+    draft.set_stage(stage);
+    item.edited(draft)
+}
+
+pub(crate) fn type_with_fields<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    source: WrittenType<'a>,
+    item: &Item,
+) -> Outcome<Item>
+    requires given { IsOneOf definitions.now.items item.now }
+    requires traits { HasTraits definitions.now.items }
+    ensures { IfOk result (HasItsTraits definitions.now.items) }
+{
+    let mut scope = scope_of(definitions, entry);
+    let keys = keys_of(&mut scope, entry)?;
+    let written = declare_generics(&mut scope, types, entry, source, &keys)?;
+    scope.enter(types, item);
+    scope.declare_values(true);
+
+    let (table, generics) = scope.export(types);
+    let mut builder = Variants {
+        scope,
+        table,
+        meaning: ProofView::Plain,
+        variants: Vec::new(),
+    };
+    let tag = tag_of(entry)?;
+    let discriminants = builder.push_all(types, source, entry, tag)?;
+
+    builder.mark_default(marked_default(definitions, entry)?);
+
+    check_repr(
+        entry,
+        tag.is_none() && !discriminants.is_empty(),
+        &builder.variants,
+    )?;
+
+    let (table, mut it) = with_bounds(builder, types, entry, &written, &keys)?;
+    it.set_discriminants(tag, discriminants);
+    let whole = finish_type(definitions.items(), entry, table, generics, it)?;
+    Ok(with_stage(whole, item.stage() != 0, item.stage()))
+}
+
+fn with_bounds<'a>(
+    builder: Variants<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: &Bounds<'a>,
+    keys: &[ItemId],
+) -> Outcome<(Interner, Definition)>
+    requires ready { IsReady builder.scope types.old }
+    requires written { HasSubjects types.old.table written.now }
+    requires variants { HasVariants builder.table.table builder.variants }
+    ensures grows { IfOk result (λ it. Grows builder.table.table it.0.table) }
+    ensures traits { IfOk result (λ it. KeepsTraits builder.table.table it.0.table) }
+    ensures variants { IfOk result (λ it. HasVariants it.0.table it.1.variants) }
+    ensures bounds {
+        IfOk result (λ it.
+          HasAll it.0.table it.1.bounds
+          × BoundsName (items_of builder.scope) it.0.table it.1.bounds)
+    }
+{
+    let Variants {
+        mut scope,
+        mut table,
+        meaning,
+        variants,
+        ..
+    } = builder;
+    scope.export_goals(types, &mut table);
+    let others = other_bounds(&mut scope, types, written, keys, &mut table)?;
+    let mut it = definition(&mut scope, entry, meaning, variants)?;
+    let has_ghosts = has_ghost_fields(entry.item);
+    add_default_only(&mut scope, written, keys, has_ghosts, &mut it)?;
+    it.set_bounds(others);
+    Ok((table, it))
+}
+
+pub(super) fn finish_type(
+    items: &types::Items,
+    entry: &Declared<'_>,
+    table: Interner,
+    generics: Generics,
+    definition: Definition,
+) -> Outcome<Item>
+    requires generics { FitsGenerics table.table generics }
+    requires variants { HasVariants table.table definition.variants }
+    requires bounds { HasAll table.table definition.bounds }
+    requires discriminants { HasIndexed table.table definition.discriminants }
+    requires parameters { ParametersName items.now table.table generics.parameters }
+    requires names { BoundsName items.now table.table definition.bounds }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits items.now) }
+{
+    check_transparent(entry, items, table.table(), definition.variants())?;
+    finish(items, entry, table, generics, ItemKind::Type(definition))
+}
+
+fn may_gain_variants(entry: &Declared<'_>) -> bool {
+    matches!(entry.item.kind(), Written::Enum(_)) && is_non_exhaustive(entry.item.attributes())
+}
+
+/// The traits in `#[keyed_by(..)]`, whose impls the type's contents depend on. One that has no named impls
+/// is allowed if the type takes its witness anyway, so that ghost fields can cite it.
+fn keys_of<'a>(scope: &mut Scope<'a>, entry: &Declared<'a>) -> Outcome<Vec<ItemId>>
+    ensures { Stays scope.old scope.new }
+{
+    let mut keys = Vec::new();
+    for &path in &paths(entry.item.attributes(), "keyed_by")? {
+        let item = scope.trait_named(path)?;
+        if !item.takes_named_impls()
+            && !at(path.span(), scope.definitions().shapes_types(item.id()))?
+        {
+            return Err((path.span(), Error::Impl(ImplError::UnnamableImpl)));
+        }
+        keys.push(item.id());
+    }
+    Ok(keys)
+}
+
+/// A type holds an impl if it both has the bound and is keyed by it. With only one, it needs the default.
+/// The ghost fields of a type that holds one may cite its members.
+fn add_default_only<'a>(
+    scope: &mut Scope<'a>,
+    written: &Bounds<'a>,
+    keys: &[ItemId],
+    has_ghosts: bool,
+    definition: &mut Definition,
+) -> Outcome<()>
+    ensures keeps { Stays scope.old scope.new }
+    ensures types {
+        (definition.new.variants ≡ definition.old.variants)
+        × (definition.new.bounds ≡ definition.old.bounds)
+    }
+{
+    let bounded = possible_keys(scope, written)?;
+    for &id in bounded.iter().chain(keys) {
+        if !(bounded.contains(&id) && keys.contains(&id))
+            && scope.definitions().only_chooses_code(id)
+        {
+            definition.add_default_only(id);
+        }
+    }
+
+    let is_keyed = bounded.iter().any(|id| keys.contains(id))
+        || any_is_unnamable(scope.definitions().items(), keys);
+    if has_ghosts && is_keyed {
+        definition.keep_invariants();
+    }
+    Ok(())
+}
+
+fn any_is_unnamable(items: &types::Items, traits: &[ItemId]) -> bool {
+    for &id in traits {
+        if matches!(items.find(id), Some(item) if !item.takes_named_impls()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn has_ghost_fields(item: syntax::Item<'_>) -> bool {
+    match item.kind() {
+        Written::Struct(it) => has_a_ghost(it.fields()),
+        Written::Enum(it) => {
+            let variants = it.variants();
+            for index in 0..variants.len() {
+                if has_a_ghost(variants.element(index).fields()) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn has_a_ghost(fields: Fields<'_>) -> bool {
+    if let Fields::Tuple(list) | Fields::Named(list) = fields {
+        for index in 0..list.len() {
+            if let FieldKind::Ghost { .. } = list.element(index).kind() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The traits of these bounds that may have named impls.
+pub(crate) fn possible_keys<'a>(scope: &mut Scope<'a>, written: &Bounds<'a>) -> Outcome<Vec<ItemId>>
+    ensures { Stays scope.old scope.new }
+{
+    let mut traits = Vec::new();
+    for &(_, bound) in written.as_slice() {
+        if let Bound::Trait { path, .. } = bound {
+            let item = scope.trait_named(path)?;
+            if item.takes_named_impls() {
+                traits.push(item.id());
+            }
+        }
+    }
+    Ok(traits)
+}
+
+/// A trait's bounds may use an alias with a bound of that trait. The alias skips it, and assumes what its type needs.
+pub(crate) fn assume_for_layout<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: &Bounds<'a>,
+    keys: &[ItemId],
+    skips_unfinished: bool,
+) -> Outcome<()>
+    requires ready { IsReady scope.old types.old }
+    requires written { HasSubjects types.old.table written.now }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    let mut kept = Bounds::new();
+    for &(subject, bound) in written.as_slice() {
+        if !(skips_unfinished && is_unfinished(scope, bound)) && is_assumed(scope, bound, keys)? {
+            kept.push((subject, bound));
+        }
+    }
+    scope.assume_all(types, kept)
+}
+
+fn is_unfinished<'a>(scope: &mut Scope<'a>, bound: Bound<'a>) -> bool
+    ensures { Stays scope.old scope.new }
+{
+    let Bound::Trait { path, .. } = bound else {
+        return false;
+    };
+    matches!(scope.trait_named(path), Ok(it) if scope.definitions().check_finished(it.id()).is_err())
+}
+
+/// A type takes a witness for each of its keys, for a trait with an associated type, which a field could
+/// have, and for an `unsafe trait` with ghost members, on which its ownership may depend.
+pub(super) fn is_assumed<'a>(
+    scope: &mut Scope<'a>,
+    bound: Bound<'a>,
+    keys: &[ItemId],
+) -> Outcome<bool>
+    ensures { Stays scope.old scope.new }
+{
+    let Bound::Trait {
+        is_optional: false,
+        path,
+        ..
+    } = bound
+    else {
+        return Ok(true);
+    };
+    let id = scope.trait_named(path)?.id();
+    Ok(keys.contains(&id) || at(path.span(), scope.definitions().shapes_types(id))?)
+}
+
+/// A body that names the type has to meet these too.
+fn other_bounds<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: &Bounds<'a>,
+    keys: &[ItemId],
+    table: &mut Interner,
+) -> Outcome<Vec<Ty>>
+    requires ready { IsReady scope.old types.old }
+    requires written { HasSubjects types.old.table written.now }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures grows { Grows table.old.table table.new.table }
+    ensures has { IfOk result (λ it. HasAll table.new.table it) }
+    ensures traits { KeepsTraits table.old.table table.new.table }
+    ensures names { IfOk result (λ it. BoundsName (items_of scope.old) table.new.table it) }
+{
+    let mut others = Vec::new();
+    for &(subject, bound) in written.as_slice() {
+        if !is_assumed(scope, bound, keys)?
+            && let Bound::Trait {
+                lifetimes,
+                path,
+                ..
+            } = bound
+        {
+            let ty = scope.trait_bound(types, subject, path, Some(lifetimes))?;
+            others.push(intern_bound(types, ty, table));
+        }
+    }
+    Ok(others)
+}
+
+fn declare_generics<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    source: WrittenType<'a>,
+    keys: &[ItemId],
+) -> Outcome<Bounds<'a>>
+    requires { IsReady scope.old types.old }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (HasSubjects types.new.table) }
+{
+    let (generics, predicates) = match source {
+        WrittenType::Struct(it) => (it.generics(), it.predicates()),
+        WrittenType::Enum(it) => (it.generics(), it.predicates()),
+    };
+
+    let bounds = scope.declare(types, generics, Some(predicates))?;
+    if scope.definitions().bounded.types.contains(&entry.path.id()) {
+        assume_as_impl(scope, types, entry.item.span(), &bounds)?;
+    } else {
+        assume_for_layout(scope, types, &bounds, keys, false)?;
+    }
+    scope.finish_defaults(types, generics)?;
+    Ok(bounds)
+}
+
+/// A field such as `Peekable<Lexer<R>>` holds an impl, and so the witnesses of that impl's bounds.
+fn assume_as_impl<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    span: base::Span,
+    written: &Bounds<'a>,
+) -> Outcome<()>
+    requires ready { IsReady scope.old types.old }
+    requires written { HasSubjects types.old.table written.now }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    let later = scope.assume_most(types, Bounds::from_slice(written.as_slice()))?;
+    scope.assume_after_drops(types, span, later)?;
+    at(span, scope.assume_drops(types))?;
+    scope.assume_unconditional(types);
+    scope.assume_clones(types);
+    Ok(())
+}
+
+/// The variances and drop uses are inferred later.
+fn definition<'a>(
+    scope: &mut Scope<'a>,
+    entry: &Declared<'a>,
+    meaning: ProofView,
+    variants: Vec<Variant>,
+) -> Outcome<Definition>
+    ensures keeps { Stays scope.old scope.new }
+    ensures is {
+        IfOk result (λ it.
+          (it.variants ≡ variants) × (length it.bounds ≡ 0) × (length it.discriminants ≡ 0))
+    }
+{
+    let dyn_form = check_forms(scope, entry)?;
+
+    let count = scope.generic_count();
+    let is_enum = matches!(entry.item.kind(), Written::Enum(_));
+    let (has_repr, align) = (fixes_layout(entry)?, align_of(entry)?);
+    let is_transparent = repr::transparent(entry)?.is_some();
+    let (pack, has_c_payloads) = (pack_of(entry)?, has_c_payloads(entry)?);
+    let definition = Definition::new(
+        Origin::Written,
+        meaning,
+        is_enum,
+        false,
+        dyn_form,
+        vec![Variance::Invariant; count],
+        vec![DropUse::Ignores; count],
+        variants,
+    );
+    Ok(
+        definition
+            .with_repr(has_repr, is_transparent)
+            .with_align(align)
+            .with_packing(pack, is_union(entry), has_c_payloads)
+            .with_non_exhaustive(may_gain_variants(entry))
+            .with_never_zero(find(entry.item.attributes(), "never_zero").is_some()),
+    )
+}
+
+fn marked_default(definitions: &Definitions, entry: &Declared<'_>) -> Outcome<Option<usize>> {
+    let Written::Enum(written) = entry.item.kind() else {
+        return Ok(None);
+    };
+    let marked = default_variant(written)?;
+    if marked.is_some() && !derives_default(definitions, entry.path.id()) {
+        return Err((written.name().span(), Error::DefaultVariant));
+    }
+    Ok(marked)
+}
+
+fn derives_default(definitions: &Definitions, id: ItemId) -> bool {
+    let items = definitions.items();
+    let Some(default) = items.lang(LangItem::Default) else {
+        return false;
+    };
+    let impls = definitions.impls(Some(default), Head::Named(id));
+    impls
+        .as_slice()
+        .iter()
+        .any(|&it| is_derived(items.find(it)))
+}
+
+fn is_derived(found: Option<&Item>) -> bool {
+    matches!(found, Some(item) if matches!(item.kind(), ItemKind::Impl(it) if it.origin() == Origin::Derived))
+}
+
+#[derive(Drop)]
+struct Variants<'a> {
+    scope: Scope<'a>,
+
+    table: Interner,
+    meaning: ProofView,
+    variants: Vec<Variant>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WrittenType<'s> {
+    Struct(syntax::Struct<'s>),
+    Enum(syntax::Enum<'s>),
+}
+
+impl<'s> WrittenType<'s> {
+    /// A foreign type is neither.
+    pub(crate) fn of(item: syntax::Item<'s>) -> Option<Self> {
+        match item.kind() {
+            Written::Struct(it) => Some(WrittenType::Struct(it)),
+            Written::Enum(it) => Some(WrittenType::Enum(it)),
+            _ => None,
+        }
+    }
+}
+
+impl<'a> Variants<'a> {
+    /// Gives the written discriminants.
+    fn push_all(
+        &mut self,
+        types: &mut Inference,
+        source: WrittenType<'a>,
+        entry: &Declared<'a>,
+        tag: Option<IntTy>,
+    ) -> Outcome<Vec<(u32, Ty)>>
+        requires ready { IsReady self.old.scope types.old }
+        requires variants { HasVariants self.old.table.table self.old.variants }
+        ensures keeps { Declares self.old.scope self.new.scope types.old types.new }
+        ensures variants { HasVariants self.new.table.table self.new.variants }
+        ensures grows { Grows self.old.table.table self.new.table.table }
+        ensures has { IfOk result (λ it. HasIndexed self.new.table.table it) }
+        ensures traits { KeepsTraits self.old.table.table self.new.table.table }
+    {
+        let variants = match source {
+            WrittenType::Struct(it) => {
+                let is_union = is_union(entry);
+                if is_union {
+                    check_union_fields(it)?;
+                    check_union_repr(entry)?;
+                }
+                self.push(
+                    types,
+                    it.name().as_str(),
+                    it.fields(),
+                    entry.item.attributes(),
+                    false,
+                )?;
+                if is_union {
+                    self.split_union();
+                }
+                return Ok(Vec::new());
+            }
+            WrittenType::Enum(it) => it.variants(),
+        };
+
+        let mut discriminants = Vec::new();
+        for index in 0..variants.len() {
+            let variant = variants.element(index);
+            self.push_discriminant(
+                types,
+                variant.discriminant(),
+                tag,
+                index,
+                &mut discriminants,
+            )?;
+            self.push(
+                types,
+                variant.name().as_str(),
+                variant.fields(),
+                variant.attributes(),
+                true,
+            )?;
+        }
+        Ok(discriminants)
+    }
+
+    fn push_discriminant(
+        &mut self,
+        types: &mut Inference,
+        written: Option<syntax::Expr<'a>>,
+        tag: Option<IntTy>,
+        index: usize,
+        all: &mut Vec<(u32, Ty)>,
+    ) -> Outcome<()>
+        requires ready { IsReady self.old.scope types.old }
+        requires has { HasIndexed self.old.table.table all.old }
+        ensures keeps { Declares self.old.scope self.new.scope types.old types.new }
+        ensures variants { self.new.variants ≡ self.old.variants }
+        ensures grows { Grows self.old.table.table self.new.table.table }
+        ensures has { HasIndexed self.new.table.table all.new }
+        ensures traits { KeepsTraits self.old.table.table self.new.table.table }
+    {
+        let Some(value) = written else {
+            return Ok(());
+        };
+        let number = self
+            .scope
+            .discriminant(types, value, Scalar::Int(tag.unwrap_or(IntTy::Isize)))?;
+        all.push((
+            checked::to_u32(index),
+            intern(types, number, &mut self.table),
+        ));
+        Ok(())
+    }
+
+    fn push(
+        &mut self,
+        types: &mut Inference,
+        name: &str,
+        written: Fields<'a>,
+        attributes: Attributes<'a>,
+        is_in_enum: bool,
+    ) -> Outcome<()>
+        requires ready { IsReady self.old.scope types.old }
+        requires variants { HasVariants self.old.table.table self.old.variants }
+        ensures keeps { Declares self.old.scope self.new.scope types.old types.new }
+        ensures variants { HasVariants self.new.table.table self.new.variants }
+        ensures grows { Grows self.old.table.table self.new.table.table }
+        ensures traits { KeepsTraits self.old.table.table self.new.table.table }
+    {
+        let complete_in = self.complete_in(attributes);
+        let (form, list) = match written {
+            Fields::Unit => {
+                self.variants.push(Variant::new(
+                    Name::new(name),
+                    Form::Unit,
+                    Vec::new(),
+                    false,
+                ).with_complete_in(complete_in));
+                return Ok(());
+            }
+            Fields::Tuple(list) => (Form::Tuple, list),
+            Fields::Named(list) => (Form::Braces, list),
+        };
+
+        // Except under `repr(C)`, the public fields go first, and so do their types in the table.
+        let is_in_order = keeps_order(attributes);
+        let mut fields: Vec<Field> = Vec::new();
+        for wants_public in [true, false] {
+            let mut position = 0u32;
+            for index in 0..list.len() {
+                check_absent(list.element(index).attributes())?;
+                let FieldKind::Real {
+                    is_pinned,
+                    name,
+                    ty: written,
+                } = list.element(index).kind()
+                else {
+                    self.meaning = ProofView::Modeled;
+                    continue;
+                };
+
+                let visibility = self
+                    .visibility(list.element(index).visibility(), is_in_enum)
+                    .ok_or((written.span(), Error::InvalidVisibility))?;
+                if (is_in_order | (visibility == Visibility::Public)) == wants_public {
+                    let name = field_name(name, position, written.span(), &fields)?;
+                    let ty = self.field_type(types, written)?;
+                    push_field(
+                        Field::new(name, position, visibility, is_pinned, ty),
+                        &mut fields,
+                    );
+                }
+                position = checked::to_u32(position as usize + 1);
+            }
+        }
+
+        self.variants.push(Variant::new(Name::new(name), form, fields, false).with_complete_in(
+            complete_in,
+        ));
+        Ok(())
+    }
+
+    /// A union's variants are its fields, each alone, so that MIR lays them all at offset 0.
+    fn split_union(&mut self)
+        requires { HasVariants self.old.table.table self.old.variants }
+        ensures keeps { Stays self.old.scope self.new.scope }
+        ensures variants { HasVariants self.new.table.table self.new.variants }
+        ensures traits { self.new.table ≡ self.old.table }
+    {
+        let Some(whole) = self.variants.pop() else {
+            return;
+        };
+        for field in whole.fields() {
+            self.variants.push(
+                Variant::new(Name::new(whole.name()), Form::Braces, vec![field.clone()], false)
+                    .with_complete_in(whole.complete_in()),
+            );
+        }
+    }
+
+    fn complete_in(&self, attributes: Attributes<'_>) -> Visibility {
+        if is_non_exhaustive(attributes) {
+            Visibility::Within(self.scope.definitions().names().root())
+        } else {
+            Visibility::Public
+        }
+    }
+
+    fn field_type(&mut self, types: &mut Inference, written: syntax::Type<'a>) -> Outcome<Ty>
+        requires { IsReady self.old.scope types.old }
+        ensures keeps { Declares self.old.scope self.new.scope types.old types.new }
+        ensures has { IfOk result (Has self.new.table.table) }
+        ensures grows { Grows self.old.table.table self.new.table.table }
+        ensures variants { self.new.variants ≡ self.old.variants }
+        ensures traits { KeepsTraits self.old.table.table self.new.table.table }
+    {
+        let ty = self.scope.declared_type(types, written)?;
+        Ok(intern(types, ty, &mut self.table))
+    }
+
+    fn mark_default(&mut self, marked: Option<usize>)
+        requires { HasVariants self.old.table.table self.old.variants }
+        ensures keeps { Stays self.old.scope self.new.scope }
+        ensures variants { HasVariants self.new.table.table self.new.variants }
+        ensures grows { Grows self.old.table.table self.new.table.table }
+        ensures traits { self.new.table ≡ self.old.table }
+    {
+        if let Some(index) = marked
+            && index < self.variants.len()
+        {
+            self.variants[index].mark_default();
+        }
+    }
+
+    fn visibility(&self, written: syntax::Visibility<'_>, is_in_enum: bool) -> Option<Visibility> {
+        match written {
+            syntax::Visibility::Private if is_in_enum => Some(Visibility::Public),
+            _ if is_in_enum => None,
+            _ => visibility(
+                self.scope.definitions().names(),
+                self.scope.module(),
+                written,
+            )
+            .ok(),
+        }
+    }
+}
+
+/// Whether the item was written as a `union`, which a `.rs` file reads as a struct with this mark.
+pub(crate) fn is_union(entry: &Declared<'_>) -> bool {
+    matches!(entry.item.kind(), Written::Struct(_)) && find(entry.item.attributes(), "union").is_some()
+}
+
+/// As in Rust, a union has named fields, and at least one.
+fn check_union_fields(written: syntax::Struct<'_>) -> Outcome<()> {
+    let list = match written.fields() {
+        Fields::Named(list) => list,
+        Fields::Unit | Fields::Tuple(_) => {
+            return Err((written.name().span(), Error::UnionWithoutBraces));
+        }
+    };
+    for index in 0..list.len() {
+        if let FieldKind::Real { .. } = list.element(index).kind() {
+            return Ok(());
+        }
+    }
+    Err((written.name().span(), Error::EmptyUnion))
+}
+
+/// Rust has no `repr(transparent)` union yet, and a union's any bytes are a value, so none is never zero.
+fn check_union_repr(entry: &Declared<'_>) -> Outcome<()> {
+    if let Some(span) = repr::transparent(entry)? {
+        return Err((span, Error::Unsupported(Feature::Repr)));
+    }
+    if let Some(mark) = find(entry.item.attributes(), "never_zero") {
+        return Err((mark.name().span(), Error::MisplacedAttribute));
+    }
+    Ok(())
+}
+
+fn field_name(
+    written: Option<syntax::Ident<'_>>,
+    position: u32,
+    ty: base::Span,
+    earlier: &[Field],
+) -> Outcome<Name> {
+    let (name, span) = match written {
+        Some(name) => (Name::new(name.as_str()), name.span()),
+        None => (Name::new(&format!("{position}")), ty),
+    };
+    if earlier.iter().any(|field| field.name() == name.as_str()) {
+        return Err((span, Error::DuplicateName));
+    }
+    Ok(name)
+}
+
+fn push_field(field: Field, fields: &mut Vec<Field>)
+    ensures {
+        (table : _)
+        → HasFields table fields.old
+        → Has table field.ty
+        → HasFields table fields.new
+    }
+{
+    fields.push(field);
+}

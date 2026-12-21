@@ -1,0 +1,249 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- A segment is a window on memory with a type and a privilege level. A program names one by a
+-- selector, an index into a table of descriptors; loading a segment register copies the descriptor.
+-- SDM 3A 3.4, APM 2 4.5 to 4.8.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Size.{Size16To32}
+use X86.Init.{
+  Bool, DecidableEq, Nat, addBits, addNat, eqBits, false, ofDiscrete, true, !◌, if◌then◌else◌, ◌#◌,
+  ◌&&◌, ◌+++◌, ◌+◌, ◌==◌, ◌^◌, ◌|||◌, ◌||◌,
+}
+
+-- The privilege level of the kernel.
+abbrev pub ring0 : Bits 2
+ring0 = 0 # 2
+
+-- The privilege level of user code.
+abbrev pub ring3 : Bits 2
+ring3 = 3 # 2
+
+-- ## Selectors
+
+pub record Selector : Type 0 where
+  pub index : Bits 13
+  -- Indexes the local table rather than the global one.
+  pub isLocal : Bool
+  -- The requested privilege level.
+  pub rpl : Bits 2
+
+unfoldable pub Selector-toBits : (s : Selector) → Bits 16
+Selector-toBits s = s.index +++ Bits.ofBool 1 s.isLocal +++ s.rpl
+
+unfoldable pub Selector-ofBits : (x : Bits 16) → Selector
+Selector-ofBits x = record {
+  index = Bits.slice x 3 13;
+  isLocal = Bits.bit x 2;
+  rpl = Bits.slice x 0 2;
+}
+
+unfoldable pub Selector-null : (rpl : Bits 2) → Selector
+Selector-null rpl = record { index = 0 # 13; isLocal = false; rpl = rpl }
+
+unfoldable pub Selector-isNull : (s : Selector) → Bool
+Selector-isNull s = s.index == 0 # 13 && ! s.isLocal
+
+-- The selector `k` entries further on.
+unfoldable pub Selector-plus : (s : Selector) (k : Bits 13) → Selector
+Selector-plus s k = record s { index = s.index + k }
+
+-- Code at level `cpl` may use a descriptor of level `dpl` through `s`.
+unfoldable pub visibleAt : (cpl : Bits 2) (s : Selector) (dpl : Bits 2) → Bool
+visibleAt cpl s dpl = Bits.ule s.rpl dpl && Bits.ule cpl dpl
+
+-- ## Segments
+
+-- `reserved` has both the 32-bit and the 64-bit flag set.
+pub data CodeSize : Type 0 where
+  code16 code32 code64 reserved : CodeSize
+
+instance abbrev pub eqCodeSize : DecidableEq CodeSize
+eqCodeSize = ofDiscrete hlevel
+
+pub data SegmentKind : Type 0 where
+  -- Loaded from a null selector.
+  unusable : SegmentKind
+  -- Conforming code runs at its caller's privilege level.
+  codeSegment : (size : CodeSize) (readable conforming : Bool) → SegmentKind
+  -- `big` selects 32-bit rather than 16-bit stack offsets.
+  dataSegment : (big writable expandsDown : Bool) → SegmentKind
+
+pub record Segment : Type 0 where
+  pub selector : Selector
+  pub base : Bits 64
+  pub limit : Bits 32
+  pub kind : SegmentKind
+  -- The privilege level of the descriptor.
+  pub dpl : Bits 2
+  -- Bits 40 to 55 of the descriptor, less those that the fields above hold. All 16 if a host
+  -- loaded an unusable or system segment. A host can read them back.
+  pub spareBits : Bits 16
+
+-- The bit A of `spareBits`. AVL, L and G follow.
+unfoldable pub accessedBit : Bits 16
+accessedBit = 0x0001 # 16
+
+unfoldable pub availableBit : Bits 16
+availableBit = 0x1000 # 16
+
+unfoldable pub longBit : Bits 16
+longBit = 0x2000 # 16
+
+unfoldable pub granularBit : Bits 16
+granularBit = 0x8000 # 16
+
+unfoldable pub null : (rpl : Bits 2) → Segment
+null rpl = record {
+  selector = Selector-null rpl;
+  base = 0 # 64;
+  limit = 0 # 32;
+  kind = unusable;
+  dpl = rpl;
+  spareBits = 0 # 16;
+}
+
+-- Starts at address 0 and has the largest limit.
+unfoldable pub flat : (kind : SegmentKind) (s : Selector) (dpl : Bits 2) → Segment
+flat kind s dpl = record {
+  selector = s;
+  base = 0 # 64;
+  limit = Bits.allOnes 32;
+  kind = kind;
+  dpl = dpl;
+  spareBits = accessedBit ||| granularBit;
+}
+
+unfoldable pub flatCode64 : (s : Selector) (dpl : Bits 2) → Segment
+flatCode64 s dpl = flat (codeSegment code64 true false) s dpl
+
+unfoldable pub flatCode32 : (s : Selector) (dpl : Bits 2) → Segment
+flatCode32 s dpl = flat (codeSegment code32 true false) s dpl
+
+unfoldable pub flatData : (s : Selector) (dpl : Bits 2) → Segment
+flatData s dpl = flat (dataSegment true true false) s dpl
+
+-- 64 KB of writable data, as after a reset.
+unfoldable pub initial : (s : Selector) (base : Bits 64) → Segment
+initial s base = record {
+  selector = s;
+  base = base;
+  limit = 0xFFFF # 32;
+  kind = dataSegment false true false;
+  dpl = ring0;
+  spareBits = accessedBit;
+}
+
+-- Every segment in virtual-8086 mode.
+unfoldable pub v86 : (s : Selector) → Segment
+v86 s = record (initial s (Bits.zext 64 (Selector-toBits s +++ 0 # 4))) { dpl = ring3 }
+
+unfoldable pub isCode : (s : Segment) → Bool
+isCode s = elim s.kind [ codeSegment _ _ _ ↦ true | _ ↦ false ]
+
+-- In the 8086 modes CS may hold a data segment, whose width then gives the size.
+unfoldable pub codeSize : (s : Segment) → CodeSize
+codeSize s = elim s.kind [
+  | codeSegment size _ _ ↦ size
+  | dataSegment big _ _ ↦ if big then code32 else code16
+  | unusable ↦ code16
+]
+
+unfoldable pub conforming : (s : Segment) → Bool
+conforming s = elim s.kind [ codeSegment _ _ b ↦ b | _ ↦ false ]
+
+unfoldable pub readable : (s : Segment) → Bool
+readable s = elim s.kind [ unusable ↦ false | codeSegment _ b _ ↦ b | dataSegment _ _ _ ↦ true ]
+
+unfoldable pub writable : (s : Segment) → Bool
+writable s = elim s.kind [ dataSegment _ b _ ↦ b | _ ↦ false ]
+
+unfoldable pub big : (s : Segment) → Bool
+big s = elim s.kind [
+  | dataSegment b _ _ ↦ b
+  | codeSegment size _ _ ↦ size == code32 || size == reserved
+  | unusable ↦ false
+]
+
+unfoldable pub usableAt : (d : Segment) (cpl : Bits 2) → Bool
+usableAt d cpl = conforming d || visibleAt cpl d.selector d.dpl
+
+-- Whether the segment can run at level `cpl`.
+unfoldable pub runsAt : (d : Segment) (cpl : Bits 2) → Bool
+runsAt d cpl = if conforming d then Bits.ule d.dpl cpl else d.dpl == cpl
+
+-- The offsets from `first` to `last` are inside the segment.
+unfoldable pub contains : (s : Segment) (first last : Nat) → Bool
+contains s first last = elim s.kind [
+  | dataSegment big _ true ↦ Bits.toNat s.limit <ᵇ first && last <ᵇ (if big then 2 ^ 32 else 2 ^ 16)
+  | _ ↦ last ≤ᵇ Bits.toNat s.limit
+]
+
+-- ## System tables and entry points
+
+-- A table in memory that the processor reads for itself; `limit` is its last offset.
+pub record SystemTable : Type 0 where
+  pub base : Bits 64
+  pub limit : Bits 32
+
+-- A system table whose base and limit software loads directly. SDM 3A 2.4, APM 2 4.6.
+pub record TableRegister : Type 0 where
+  pub base : Bits 64
+  pub limit : Bits 16
+
+unfoldable pub TableRegister-table : (t : TableRegister) → SystemTable
+TableRegister-table t = record { base = t.base; limit = Bits.zext 32 t.limit }
+
+-- A system table that was itself named by a selector.
+pub record SystemSegment : Type 0 where
+  pub selector : Selector
+  pub table : SystemTable
+  -- Bits 40 to 55 of the descriptor as loaded, before LTR marks it busy. A host can read them.
+  pub accessRights : Bits 16
+
+unfoldable pub SystemSegment-present : (s : SystemSegment) → Bool
+SystemSegment-present s = Bits.bit s.accessRights 7
+
+-- A host may have left a code or read-only data segment here.
+unfoldable pub SystemSegment-readOnly : (s : SystemSegment) → Bool
+SystemSegment-readOnly s =
+    Bits.bit s.accessRights 4 && (Bits.bit s.accessRights 3 || ! Bits.bit s.accessRights 1)
+
+-- Loaded from a null selector.
+unfoldable pub SystemSegment-empty : (s : Selector) → SystemSegment
+SystemSegment-empty s = record {
+  selector = s;
+  table = record { base = 0 # 64; limit = 0 # 32 };
+  accessRights = 0 # 16;
+}
+
+-- A task-state segment. Outside long mode its slots have this size.
+pub record Tss : Type 0 where
+  pub toSystemSegment : SystemSegment
+  pub open toSystemSegment use *
+  pub size : Size16To32
+
+-- The selectors SYSCALL and SYSRET start from, and the entry point outside long mode.
+pub record Star : Type 0 where
+  pub user : Selector
+  pub kernel : Selector
+  pub legacyEntry : Bits 32
+
+unfoldable pub Star-toBits : (s : Star) → Bits 64
+Star-toBits s = Selector-toBits s.user +++ Selector-toBits s.kernel +++ s.legacyEntry
+
+unfoldable pub Star-ofBits : (x : Bits 64) → Star
+Star-ofBits x = record {
+  user = Selector-ofBits (Bits.slice x 48 16);
+  kernel = Selector-ofBits (Bits.slice x 32 16);
+  legacyEntry = Bits.slice x 0 32;
+}
+
+-- Where SYSENTER enters the kernel.
+pub record Sysenter : Type 0 where
+  pub cs : Selector
+  pub rsp : Bits 64
+  pub rip : Bits 64
+  -- Unused bits above the selector.
+  pub spare : Bits 16

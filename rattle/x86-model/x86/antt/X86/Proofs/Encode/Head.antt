@@ -1,0 +1,630 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Prefixes and opcodes, written and read.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Decode.Head
+use X86.Decode.Head.{
+  Dialect, Dialect-apx, Dialect-is64Bit, Head, MandatoryPrefix, MandatoryPrefix-ofBits,
+  MandatoryPrefix-rep, eqMandatoryPrefix, inverted, maxLength, vectorMaps,
+}
+use X86.Decode.Parser
+use X86.Encode.Prefixes.{
+  addressPrefixes, bit3, bit4, byte, byteIf, escape, escapeValid, evexEscape, flag, headBytes,
+  headValid, legacyEscape, legacyPrefixes, noEvexFields, notRxb, ppBits, segPrefix, vexEscape,
+  vvvvByte, wrxb,
+}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqBits, eqNat, false, inl, inr, modNat, mulNat, none,
+  refl, some, subNat, suc, true, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+  ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌,
+}
+use X86.Proofs.Basics.{by_cases, by_option, eq_of_beq}
+use X86.Proofs.Encode.Feed.{Parser-feed, bit_eq, bits, field_byte, inverted_eq, none_ne}
+use X86.State.Mode
+use X86.State.Regs.{Seg, eqSeg}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{Encoding, Rep, eqEncoding, eqRep}
+use std.List.{append_assoc}
+use std.Path.{ap, sym, ◌∙◌}
+
+-- What holds of every head that is read or written.
+pub record Tidy (h : Head) : Type 0 where
+  pub r : (h.r % 8 ≡ 0) × (h.r < 32)
+  pub x : (h.x ≡ 0) ⊎ (h.x ≡ 8)
+  pub b : (h.b % 8 ≡ 0) × (h.b < 32)
+  pub x4 : (h.x4 ≡ 0) ⊎ (h.x4 ≡ 16)
+  pub vvvv : h.vvvv < 16
+  pub v4 : (h.v4 ≡ 0) ⊎ (h.v4 ≡ 16)
+  pub map : h.map < 8
+  pub rex2 : h.rex2 ≡ true → (h.rex ≡ true) × (h.encoding ≡ Encoding.legacy)
+  pub legacy :
+      h.encoding ≡ Encoding.legacy
+      → (h.pp ≡ MandatoryPrefix.np)
+        × ((h.map < 4)
+            × ((h.rex ≡ false → (h.w ≡ false) × ((h.r ≡ 0) × ((h.x ≡ 0) × (h.b ≡ 0))))
+                × (h.rex2 ≡ false → (h.r < 16) × ((h.b < 16) × (h.x4 ≡ 0)))))
+  pub vex : h.encoding ≡ Encoding.vex → h.map ≢ 4
+  pub map4 :
+      h.map ≡ 4
+      → (h.rex ≡ true)
+        × ((h.prefix66 ≡ (h.pp == MandatoryPrefix.p66)) × (h.rep ≡ MandatoryPrefix-rep h.pp))
+  pub vector :
+      h.encoding ≢ Encoding.legacy
+      → h.map ≢ 4
+      → (h.rex ≡ false) × ((h.prefix66 ≡ false) × (h.rep ≡ Rep.none))
+
+-- The byte is read as an opcode.
+unfoldable pub startsOpcode : (not64 : Bool) (e : Encoding) (map c : Nat) → Bool
+startsOpcode not64 e map c =
+    if e != Encoding.legacy then map != 0
+    else if map == 0
+    then (! List.contains
+        [ 0xF0, 0xF2, 0xF3, 0x66, 0x67, 0x64, 0x65, 0x26, 0x2E, 0x36, 0x3E, 0xC4, 0xC5, 0x62, 0x0F ]
+        c)
+      && (not64 || c / 16 != 4 && c != 0xD5)
+    else map != 1 || c != 0x38 && c != 0x3A
+
+abbrev pub afterByte : (d : Dialect) (h : Head) (n : Nat) (bs : List Byte) (c : Byte)
+    → Option Head
+    → Option (Head × List Byte)
+afterByte d h n bs c (some h') = Parser-feed (Head.parse d n h') bs
+afterByte d h n bs c none = Parser-feed (Head.opcodeFrom d h c) bs
+
+pub parse_cons : (d : Dialect) (h : Head) (n : Nat) (bs : List Byte) (c : Byte)
+    → Parser-feed (Head.parse d (suc n) h) (c ∷ bs) ≡ afterByte d h n bs c (Head.withPrefix d h c)
+unfolding Head.parse Parser-feed Parser.bind Parser.byte
+parse_cons d h n bs c = by_option (Head.withPrefix d h c) (λ e. rw e) λ a e. rw e
+
+pub parse_more : (d : Dialect) (h : Head) (n : Nat) (bs : List Byte) (x : Head × List Byte)
+    → Parser-feed (Head.parse d n h) bs ≡ some x
+    → Parser-feed (Head.parse d (suc n) h) bs ≡ some x
+unfolding Head.parse Parser-feed Parser.bind Parser.byte
+parse_more d h zero bs x e = none_ne e
+parse_more d h (suc n) [] x e = none_ne e
+parse_more d h (suc n) (c ∷ bs) x e =
+    by_option (Head.withPrefix d h c) (λ w. rw w (rw w at e))
+      λ h' w. rw w (parse_more d h' n bs x (rw w at e))
+
+pub parse_byteIf :
+    (d : Dialect) (h h' : Head) (n : Nat) (bs : List Byte) (x : Head × List Byte) (b : Bool)
+    (c : Byte)
+    → (b ≡ true → Head.withPrefix d h c ≡ some h')
+    → (b ≡ false → h' ≡ h)
+    → Parser-feed (Head.parse d n h') bs ≡ some x
+    → Parser-feed (Head.parse d (suc n) h) (byteIf b c ++ bs) ≡ some x
+unfolding byteIf
+parse_byteIf d h h' n bs x false c on off e = parse_more d h n bs x (rw (← off refl) e)
+parse_byteIf d h h' n bs x true c on off e =
+    parse_cons d h n bs c ∙ (ap (afterByte d h n bs c) (on refl) ∙ e)
+
+unfoldable pub prefixesOf : (h : Head) → Head
+prefixesOf h = record Head.empty { seg = h.seg; prefix3E = h.prefix3E; prefix67 = h.prefix67 }
+
+prefixes : Unit {0}
+unfolding bits prefixesOf Head.empty Head.withPrefix Head.withRex
+prefixes = tt
+
+pub with3E : (d : Dialect)
+    → Head.withPrefix d Head.empty (0x3E # 8)
+      ≡ some (record Head.empty {
+        seg = if d.allSegments || ! Dialect-is64Bit d then some Seg.ds else none;
+        prefix3E = true;
+      })
+unfolding prefixes
+with3E d = grind_qf
+
+pub withSeg : (d : Dialect) (s : Seg)
+    → s ≢ Seg.ds
+    → ((Dialect-is64Bit d && ! d.allSegments) ≡ true → (s ≡ Seg.fs) ⊎ (s ≡ Seg.gs))
+    → Head.withPrefix d Head.empty (segPrefix s) ≡ some (record Head.empty { seg = some s })
+unfolding prefixes segPrefix
+withSeg d s ds v = grind_qf
+
+pub parse_address : (d : Dialect) (h : Head) (n : Nat) (bs : List Byte) (x : Head × List Byte)
+    → headValid d h ≡ true
+    → (h.prefix3E ≡ true
+        → h.seg ≡ (if d.allSegments || ! Dialect-is64Bit d then some Seg.ds else none))
+    → (h.prefix3E ≡ false → h.seg ≢ some Seg.ds)
+    → Parser-feed (Head.parse d n (prefixesOf h)) bs ≡ some x
+    → Parser-feed (Head.parse d (suc (suc n)) Head.empty) (addressPrefixes h ++ bs) ≡ some x
+unfolding prefixes addressPrefixes byteIf
+parse_address d h n bs x v on off e = rw append_assoc (
+    go h.prefix3E h.seg refl refl
+      (parse_byteIf d _ (prefixesOf h) n bs x h.prefix67 (0x67 # 8) grind_qf (λ p. rw p) e))
+  where
+    go : (p : Bool) (s : Option Seg)
+        → h.prefix3E ≡ p
+        → h.seg ≡ s
+        → Parser-feed
+            (Head.parse d (suc n) (record Head.empty { seg = s; prefix3E = p }))
+            (byteIf h.prefix67 (0x67 # 8) ++ bs)
+          ≡ some x
+        → Parser-feed (Head.parse d (suc (suc n)) Head.empty) (
+            (if p then [ 0x3E # 8 ] else List.ofOption (Option.map segPrefix s))
+            ++ (byteIf h.prefix67 (0x67 # 8) ++ bs))
+          ≡ some x
+    go true s a b =
+        parse_byteIf d _ _ (suc n) _ x true (0x3E # 8) (λ _. with3E d ∙ rw (← on a, b))
+          λ no. absurd cc
+    go false none a b = parse_more d _ (suc n) _ x
+    go false (some s) a b =
+        parse_byteIf d _ _ (suc n) _ x true (segPrefix s)
+          (λ _. withSeg d s (λ q. off a cc) unfold headValid in grind_qf) λ no. absurd cc
+
+pub slice_byte : (n lo len : Nat) (x : Bits len)
+    → n % 256 / 2 ^ lo % 2 ^ len ≡ Bits.toNat x
+    → Bits.slice (byte n) lo len ≡ x
+unfolding Bits.field
+slice_byte n lo len x e = BitVec.ext _ _ (field_byte n lo len ∙ e)
+
+pub pp_byte : (n : Nat) (p : MandatoryPrefix)
+    → n % 4 ≡ ppBits p
+    → MandatoryPrefix-ofBits (Bits.slice (byte n) 0 2) ≡ p
+unfolding bits MandatoryPrefix-ofBits ppBits
+pp_byte n p e = ap MandatoryPrefix-ofBits (slice_byte n 0 2 (ppBits p # 2) omega) ∙ grind_qf
+
+pub ll_byte :
+    (n : Nat) (l : Bits 2) → n / 4 % 2 ≡ Bits.toNat l → Bits.zext 2 (Bits.slice (byte n) 2 1) ≡ l
+unfolding bits
+ll_byte n l e = BitVec.ext _ _ omega
+
+pub bit_byte : (n i : Nat) (b : Bool) → n % 256 / 2 ^ i % 2 ≡ flag b → Bits.bit (byte n) i ≡ b
+unfolding flag byte BitVec.toNat BitVec.ofNat
+bit_byte n i true e = bit_eq (byte n) i ∙ ap (◌== 1) e
+bit_byte n i false e = bit_eq (byte n) i ∙ ap (◌== 1) e
+
+pub flag_lt : (b : Bool) → flag b < 2
+unfolding flag
+flag_lt true = omega
+flag_lt false = omega
+
+pub pp_lt : (p : MandatoryPrefix) → ppBits p < 4
+unfolding ppBits
+pp_lt p = grind_qf
+
+pub inverted_byte : (n lo len : Nat) → inverted (byte n) lo len ≡ (255 - n % 256) / 2 ^ lo % 2 ^ len
+unfolding bits
+inverted_byte n lo len = inverted_eq (byte n) lo len
+
+pub hasVex_of_64 : (d : Dialect) → Dialect-is64Bit d ≡ true → Mode.hasVex d.mode ≡ true
+unfolding Dialect-is64Bit Mode.is64Bit Mode.hasVex
+hasVex_of_64 d e = grind_qf
+
+pub long_of_apx : (d : Dialect) → Dialect-apx d ≡ true → Dialect-is64Bit d ≡ true
+unfolding Dialect-apx
+long_of_apx d e = grind_qf
+
+pub Head-ext' : (h h' : Head)
+    → (h.lock ≡ h'.lock)
+      × ((h.prefix66 ≡ h'.prefix66)
+          × ((h.prefix67 ≡ h'.prefix67)
+              × ((h.prefix3E ≡ h'.prefix3E)
+                  × ((h.rep ≡ h'.rep)
+                      × ((h.seg ≡ h'.seg)
+                          × ((h.encoding ≡ h'.encoding)
+                              × ((h.rex ≡ h'.rex)
+                                  × ((h.rex2 ≡ h'.rex2)
+                                      × ((h.w ≡ h'.w)
+                                          × ((h.r ≡ h'.r)
+                                              × ((h.x ≡ h'.x)
+                                                  × ((h.b ≡ h'.b)
+                                                      × ((h.x4 ≡ h'.x4)
+                                                          × ((h.vvvv ≡ h'.vvvv)
+                                                            × ((h.v4 ≡ h'.v4)
+                                                            × ((h.pp ≡ h'.pp)
+                                                            × ((h.ll ≡ h'.ll)
+                                                            × ((h.aaa ≡ h'.aaa)
+                                                            × ((h.z ≡ h'.z)
+                                                            × ((h.evexB ≡ h'.evexB)
+                                                            × ((h.nd ≡ h'.nd)
+                                                            × ((h.map ≡ h'.map)
+                                                            × ((h.opcode ≡ h'.opcode)
+                                                            × (h.modrm
+                                                            ≡ h'.modrm))))))))))))))))))))))))
+    → h ≡ h'
+Head-ext' h h' e = grind_qf
+
+parsing : Unit {0}
+unfolding BitVec.toNat BitVec.ofNat Parser-feed Parser.bind Parser.byte Parser.require prefixesOf
+    Head.empty Head.opcodeFrom Head.withPayload
+parsing = tt
+
+-- These bytes are prefixes in no mode.
+parse_last : (d : Dialect) (h : Head) (n : Nat) (bs : List Byte) (c : Nat)
+    → List.contains [ 0xC4, 0xC5, 0x62, 0xD5, 0x0F ] c ≡ true
+    → Parser-feed (Head.parse d (suc n) h) (c # 8 ∷ bs)
+      ≡ Parser-feed (Head.opcodeFrom d h (c # 8)) bs
+unfolding bits Head.withPrefix
+parse_last d h n bs c e =
+    let none_eq : Head.withPrefix d h (c # 8) ≡ none = grind_qf in
+    parse_cons d h n bs (c # 8) ∙ ap (afterByte d h n bs (c # 8)) none_eq
+
+abbrev isVector : (d : Dialect) (p : Byte) → Bool
+isVector d p = Dialect-is64Bit d || (Mode.hasVex d.mode && Bits.field p 6 2 == 3)
+
+vvvv_reads : (h : Head) (top middle : Nat)
+    → h.vvvv < 16
+    → top < 2
+    → middle < 2
+    → let q = vvvvByte h top middle in
+      (inverted q 7 1 + top ≡ 1)
+      × (inverted q 3 4 ≡ h.vvvv)
+      × (inverted q 2 1 + middle ≡ 1)
+      × (h.vvvv < 8 → Bits.field q 6 2 ≡ 2 * top + 1)
+      × (Bits.bit q 2 ≡ (middle == 1))
+      × (MandatoryPrefix-ofBits (Bits.slice q 0 2) ≡ h.pp)
+      × (top ≡ flag h.w → Bits.bit q 7 ≡ h.w)
+      × (middle ≡ Bits.toNat h.ll → Bits.zext 2 (Bits.slice q 2 1) ≡ h.ll)
+unfolding bits vvvvByte
+vvvv_reads h top middle v lt lm =
+    let pp = pp_lt h.pp in
+    (omega, omega, omega, λ low. omega, grind_qf, pp_byte _ _ omega, λ is. bit_byte _ 7 _ omega,
+      λ is. ll_byte _ _ omega)
+
+valid_parts : (d : Dialect) (h : Head)
+    → headValid d h ≡ true
+    → (escapeValid d h ≡ true) × (Dialect-is64Bit d ≡ false → (h.r + h.x + h.b ≡ 0) × (h.vvvv < 8))
+unfolding headValid
+valid_parts d h v = grind_qf
+
+abbrev NoEvex : Head → Type 0
+NoEvex h = (h.v4 ≡ 0) × (h.aaa ≡ 0 # 3) × (h.z ≡ false) × (h.evexB ≡ false) × (h.nd ≡ false)
+
+noEvex : (h : Head) → noEvexFields h ≡ true → NoEvex h
+unfolding noEvexFields
+noEvex h e = grind_qf (BitVec.ext h.aaa (0 # 3))
+
+module _ (d : Dialect) (h : Head) (t : Tidy h) (v : headValid d h ≡ true)
+    (e : h.encoding ≡ Encoding.vex) (m : h.map ≢ 0) where
+  vex_facts :
+      NoEvex h
+      × (Mode.hasVex d.mode ≡ true)
+      × (Bits.toNat h.ll < 2)
+      × ((h.r < 16) × (h.b < 16) × (h.x4 ≡ 0))
+      × (List.contains vectorMaps h.map ≡ true)
+      × ((h.lock ≡ false)
+          × (h.rex2 ≡ false)
+          × (h.rex ≡ false)
+          × (h.prefix66 ≡ false)
+          × (h.rep ≡ Rep.none))
+  unfolding escapeValid vectorMaps
+  vex_facts = grind_qf ((valid_parts d h v).0, noEvex h)
+
+  vex3_reads :
+      let p = byte (notRxb h + h.map) in
+      (Bits.field p 0 5 ≡ h.map)
+      × (8 * inverted p 7 1 ≡ h.r)
+      × (8 * inverted p 6 1 ≡ h.x)
+      × (8 * inverted p 5 1 ≡ h.b)
+      × (h.r + h.x ≡ 0 → Bits.field p 6 2 ≡ 3)
+  unfolding bits notRxb bit3
+  vex3_reads = grind_qf vex_facts.3
+
+pub parse_vex : (d : Dialect) (h : Head) (bs : List Byte)
+    → Tidy h
+    → headValid d h ≡ true
+    → h.encoding ≡ Encoding.vex
+    → h.map ≢ 0
+    → h.modrm ≡ none
+    → Parser-feed (Head.parse d 1 (prefixesOf h)) (vexEscape h ++ h.opcode ∷ bs) ≡ some (h, bs)
+unfolding parsing vexEscape Head.vector Head.vexOrEvex Head.vex2 Head.vex3 bit3
+parse_vex d h bs t v e m m' =
+    let k = vex_facts d h t v e m in
+    let short = (valid_parts d h v).1 in
+    by_cases (h.map == 1 && ! h.w && h.x == 0 && h.b == 0)
+      (λ c.
+        let q = vvvv_reads h (1 - bit3 h.r) _ t.vvvv omega k.2 in
+        let ok : isVector d (vvvvByte h (1 - bit3 h.r) (Bits.toNat h.ll)) ≡ true = grind_qf in
+        simp (vexEscape, c) (parse_last d _ 0 _ 0xC5 refl ∙ rw ok grind_qf))
+      λ c.
+        let p = vex3_reads d h t v e m in
+        let q = vvvv_reads h (flag h.w) _ t.vvvv (flag_lt h.w) k.2 in
+        let ok : isVector d (byte (notRxb h + h.map)) ≡ true = grind_qf in
+        simp (vexEscape, c) (parse_last d _ 0 _ 0xC4 refl ∙ rw (ok, p.0, k.4) grind_qf)
+
+pub evex_first : (a : Nat)
+    → a < 2
+    → (b : Nat) → b < 2
+    → (c : Nat) → c < 2
+    → (e : Nat) → e < 2
+    → (f : Nat) → f < 2
+    → (m : Nat) → m < 8
+    → let p = byte (128 * (1 - a) + 64 * (1 - b) + 32 * (1 - c) + 16 * (1 - e) + 8 * f + m) in
+      (inverted p 7 1 ≡ a)
+      × ((inverted p 6 1 ≡ b)
+          × ((inverted p 5 1 ≡ c) × ((inverted p 4 1 ≡ e) × (Bits.field p 3 1 ≡ f))))
+unfolding bits
+evex_first a la b lb c lc e le f lf m lm = omega
+
+abbrev evexP : Head → Byte
+evexP h = byte (notRxb h + 16 * (1 - bit4 h.r) + 8 * bit4 h.b + h.map)
+
+abbrev evexZ : Head → Byte
+evexZ h = byte (
+    128 * flag h.z
+    + 32 * Bits.toNat h.ll
+    + 16 * flag (h.evexB || h.nd)
+    + 8 * (1 - bit4 h.v4)
+    + Bits.toNat h.aaa)
+
+module _ (h : Head) (t : Tidy h) where
+  evexP_reads :
+      let p = evexP h in
+      (Bits.field p 0 3 ≡ h.map)
+      × (8 * inverted p 7 1 + 16 * inverted p 4 1 ≡ h.r)
+      × (8 * inverted p 6 1 ≡ h.x)
+      × (8 * inverted p 5 1 + 16 * Bits.field p 3 1 ≡ h.b)
+      × (h.r + h.x ≡ 0 → Bits.field p 6 2 ≡ 3)
+      × (h.b < 16 → Bits.field p 0 4 ≡ h.map)
+  unfolding bits notRxb bit3 bit4
+  evexP_reads = grind_qf
+
+  evexZ_reads :
+      let z = evexZ h in
+      (Bits.bit z 7 ≡ h.z)
+      × (Bits.bit z 4 ≡ (h.evexB || h.nd))
+      × (Bits.slice z 5 2 ≡ h.ll)
+      × (Bits.slice z 0 3 ≡ h.aaa)
+      × (16 * inverted z 3 1 ≡ h.v4)
+  unfolding bits bit4
+  evexZ_reads =
+      let a = flag_lt h.z in
+      let b = flag_lt (h.evexB || h.nd) in
+      let c = BitVec.toNat_lt h.ll in
+      let d = BitVec.toNat_lt h.aaa in
+      (bit_byte _ 7 _ omega, bit_byte _ 4 _ omega, slice_byte _ 5 2 _ omega,
+        slice_byte _ 0 3 _ omega, grind_qf)
+
+pub parse_evex : (d : Dialect) (h : Head) (bs : List Byte)
+    → Tidy h
+    → headValid d h ≡ true
+    → h.encoding ≡ Encoding.evex
+    → h.map ≢ 0
+    → h.modrm ≡ none
+    → Parser-feed (Head.parse d 1 (prefixesOf h)) (evexEscape h ++ h.opcode ∷ bs) ≡ some (h, bs)
+unfolding parsing evexEscape escapeValid vectorMaps Head.vector Head.vexOrEvex Head.evex
+    Head.asLegacy bit4
+parse_evex d h bs t v e m m' =
+    let (valid, short) = valid_parts d h v in
+    let p = evexP_reads h t in
+    let q = vvvv_reads h (flag h.w) (1 - bit4 h.x4) t.vvvv (flag_lt h.w) omega in
+    let z = evexZ_reads h t in
+    let ok : isVector d (evexP h) ≡ true = grind_qf in
+    let maps : (Dialect-apx d
+          || (CpuModel-has d.cpu Feature.avx512f
+              && List.contains vectorMaps (Bits.field (evexP h) 0 4)))
+        ≡ true =
+      grind_qf in
+    let low : (Dialect-apx d || Bits.bit (vvvvByte h (flag h.w) (1 - bit4 h.x4)) 2) ≡ true =
+      grind_qf in
+    parse_last d _ 0 _ 0x62 refl
+    ∙ rw (ok, maps, low, p.0, p.2, q.1, q.5, q.6 refl, z.0, z.1, z.2, z.3, z.4)
+        (by_cases (h.map == 4) (λ is. rw is grind_qf) λ is. rw is grind_qf)
+
+unfoldable pub legacyOf : (h : Head) → Head
+legacyOf h = record (prefixesOf h) { lock = h.lock; prefix66 = h.prefix66; rep = h.rep }
+
+pub parse_legacyPrefixes :
+    (d : Dialect) (h : Head) (n : Nat) (bs : List Byte) (x : Head × List Byte)
+    → Parser-feed (Head.parse d n (legacyOf h)) bs ≡ some x
+    → Parser-feed (Head.parse d (suc (suc (suc (suc n)))) (prefixesOf h)) (legacyPrefixes h ++ bs)
+      ≡ some x
+unfolding prefixes legacyOf legacyPrefixes
+parse_legacyPrefixes d h n bs x e =
+    let first = record (prefixesOf h) { lock = h.lock } in
+    let sized = record (legacyOf h) { rep = Rep.none } in
+    let repeated = record (legacyOf h) { rep = if h.rep == Rep.rep then Rep.rep else Rep.none } in
+    simp append_assoc (
+      parse_byteIf d _ first _ _ x _ _ grind_qf grind_qf (
+        parse_byteIf d _ sized _ _ x _ _ grind_qf grind_qf (
+          parse_byteIf d _ repeated _ _ x _ _ grind_qf grind_qf
+            (parse_byteIf d _ (legacyOf h) _ _ x _ _ grind_qf grind_qf e))))
+
+pub notPrefix : (d : Dialect) (h : Head) (c : Byte)
+    → startsOpcode (! Dialect-is64Bit d) Encoding.legacy 0 (Bits.toNat c) ≡ true
+    → (Head.withPrefix d h c ≡ none)
+      × (Head.opcodeFrom d h c ≡ Parser.pure (record h { opcode = c }))
+unfolding bits startsOpcode Head.withPrefix Head.opcodeFrom
+notPrefix d h c s = (grind_qf (BitVec.toNat_lt c), grind_qf (long_of_apx d))
+
+pub parse_escape : (d : Dialect) (h : Head) (bs : List Byte)
+    → h.map < 4
+    → startsOpcode (! Dialect-is64Bit d) Encoding.legacy h.map (Bits.toNat h.opcode) ≡ true
+    → Parser-feed (Head.parse d 1 (record h { map = 0; opcode = 0 # 8 })) (
+        List.getD [ [], [ 0x0F # 8 ], [ 0x0F # 8, 0x38 # 8 ] ] h.map [ 0x0F # 8, 0x3A # 8 ]
+        ++ h.opcode ∷ bs)
+      ≡ some (h, bs)
+unfolding parsing Head.escape startsOpcode
+parse_escape d h bs m s = go h.map m s
+  where
+    go : (k : Nat)
+        → k < 4
+        → startsOpcode (! Dialect-is64Bit d) Encoding.legacy k (Bits.toNat h.opcode) ≡ true
+        → Parser-feed (Head.parse d 1 (record h { map = 0; opcode = 0 # 8 })) (
+            List.getD [ [], [ 0x0F # 8 ], [ 0x0F # 8, 0x38 # 8 ] ] k [ 0x0F # 8, 0x3A # 8 ]
+            ++ h.opcode ∷ bs)
+          ≡ some (record h { map = k }, bs)
+    go zero _ o =
+        let start = record h { map = 0; opcode = 0 # 8 } in
+        let (a, b) = notPrefix d start h.opcode o in
+        parse_cons d start 0 bs h.opcode
+        ∙ (ap (afterByte d start 0 bs h.opcode) a ∙ ap (λ p. Parser-feed p bs) b)
+    go (suc zero) _ o = parse_last d _ 0 _ 0x0F refl ∙ grind_qf
+    go (suc (suc (suc (suc k)))) lt _ = absurd omega
+    go _ _ _ = parse_last d _ 0 _ 0x0F refl
+
+pub rex2_byte : (m : Nat)
+    → m < 2
+    → (a : Nat) → a < 2
+    → (b : Nat) → b < 2
+    → (c : Nat) → c < 2
+    → (w : Bool) (e : Nat) → e < 2
+    → (f : Nat) → f < 2
+    → (g : Nat) → g < 2
+    → let p = byte (128 * m + 64 * a + 32 * b + 16 * c + (8 * flag w + 4 * e + 2 * f + g)) in
+      (Bits.field p 7 1 ≡ m)
+      × ((Bits.field p 6 1 ≡ a)
+          × ((Bits.field p 5 1 ≡ b)
+              × ((Bits.field p 4 1 ≡ c)
+                  × ((Bits.field p 2 1 ≡ e)
+                      × ((Bits.field p 1 1 ≡ f) × ((Bits.field p 0 1 ≡ g) × (Bits.bit p 3 ≡ w)))))))
+unfolding bits flag
+rex2_byte m lm a la b lb c lc w e le f lf g lg = grind_qf
+
+module _ (d : Dialect) (h : Head) (t : Tidy h) (v : headValid d h ≡ true)
+    (e : h.encoding ≡ Encoding.legacy) (m : h.modrm ≡ none) where
+  legacy_facts :
+      NoEvex h
+      × (h.vvvv ≡ 0)
+      × (h.ll ≡ 0 # 2)
+      × (h.rex ≡ true → Dialect-is64Bit d ≡ true)
+      × (h.rex2 ≡ true → (Dialect-apx d ≡ true) × (h.map < 2) × (Head.allowsRex2 h ≡ true))
+  unfolding escapeValid
+  legacy_facts = grind_qf ((valid_parts d h v).0, noEvex h, BitVec.ext h.ll (0 # 2))
+
+  rex2_same :
+      h.rex2 ≡ true
+      → let p = byte (128 * h.map + 64 * bit4 h.r + 32 * bit4 h.x4 + 16 * bit4 h.b + wrxb h) in
+        let low = Head.withRex (legacyOf h) p in
+        record low {
+          rex = true;
+          rex2 = true;
+          map = Bits.field p 7 1;
+          r = low.r + 16 * Bits.field p 6 1;
+          x4 = 16 * Bits.field p 5 1;
+          b = low.b + 16 * Bits.field p 4 1;
+          opcode = h.opcode;
+        }
+        ≡ h
+  unfolding legacyOf prefixesOf Head.empty Head.withRex wrxb bit3 bit4
+  rex2_same c =
+      let lt : (n : Nat) → n % 2 < 2 = λ n. omega in
+      let k =
+        rex2_byte h.map (legacy_facts.4 c).1 _ (lt (h.r / 16)) _ (lt (h.x4 / 16)) _ (lt (h.b / 16))
+          h.w _ (lt (h.r / 8)) _ (lt (h.x / 8)) _ (lt (h.b / 8)) in
+      grind_qf legacy_facts
+
+  rex_same :
+      h.rex2 ≡ false
+      → h.rex ≡ true
+      → Head.withPrefix d (legacyOf h) (byte (0x40 + wrxb h))
+        ≡ some (record h { map = 0; opcode = 0 # 8 })
+  unfolding prefixes legacyOf wrxb bit3 flag
+  rex_same c rex =
+      let four : Bits.field (byte (0x40 + wrxb h)) 4 4 ≡ 4 = omega (flag_lt h.w) in
+      rw (four, legacy_facts.3 rex) (grind_qf legacy_facts)
+
+  plain_same : h.rex2 ≡ false → h.rex ≡ false → record h { map = 0; opcode = 0 # 8 } ≡ legacyOf h
+  unfolding legacyOf prefixesOf Head.empty
+  plain_same c rex = grind_qf legacy_facts
+
+pub parse_legacy : (d : Dialect) (h : Head) (bs : List Byte)
+    → Tidy h
+    → headValid d h ≡ true
+    → h.encoding ≡ Encoding.legacy
+    → startsOpcode (! Dialect-is64Bit d) Encoding.legacy h.map (Bits.toNat h.opcode) ≡ true
+    → h.modrm ≡ none
+    → Parser-feed (Head.parse d 2 (legacyOf h)) (legacyEscape h ++ h.opcode ∷ bs) ≡ some (h, bs)
+unfolding parsing legacyEscape legacyOf Head.rex2From
+parse_legacy d h bs t v e o m' =
+    by_cases h.rex2
+      (λ c.
+        let k = (legacy_facts d h t v e m').4 c in
+        simp (legacyEscape, c)
+          (parse_last d _ 1 _ 0xD5 refl ∙ rw (k.0, rex2_same d h t v e m' c, k.2)))
+      λ c.
+        simp (legacyEscape, c, append_assoc)
+          (parse_byteIf d _ _ 1 _ _ h.rex _ (rex_same d h t v e m' c) (plain_same d h t v e m' c)
+            (parse_escape d h bs (t.legacy e).1.0 o))
+
+pub parse_le : (d : Dialect) (h : Head) (n : Nat) (bs : List Byte) (x : Head × List Byte) (m : Nat)
+    → n ≤ m
+    → Parser-feed (Head.parse d n h) bs ≡ some x
+    → Parser-feed (Head.parse d m h) bs ≡ some x
+parse_le d h n bs x zero le e = let is : n ≡ 0 = omega in rw is at e
+parse_le d h n bs x (suc m) le e =
+    by_cases (n == suc m) (λ is. rw (eq_of_beq n (suc m) is) at e)
+      λ is. parse_more d h m bs x (parse_le d h n bs x m grind_qf e)
+
+pub parse_headBytes : (d : Dialect) (h : Head) (bs : List Byte)
+    → Tidy h
+    → headValid d h ≡ true
+    → startsOpcode (! Dialect-is64Bit d) h.encoding h.map (Bits.toNat h.opcode) ≡ true
+    → (h.prefix3E ≡ true
+        → h.seg ≡ (if d.allSegments || ! Dialect-is64Bit d then some Seg.ds else none))
+    → (h.prefix3E ≡ false → h.seg ≢ some Seg.ds)
+    → h.modrm ≡ none
+    → Parser-feed (Head.parse d maxLength Head.empty) (headBytes h ++ bs) ≡ some (h, bs)
+unfolding maxLength headBytes escape startsOpcode
+parse_headBytes d h bs t v o on off m =
+    simp append_assoc (parse_address d h 13 _ _ v on off (go h.encoding refl))
+  where
+    go : (k : Encoding)
+        → h.encoding ≡ k
+        → Parser-feed (Head.parse d 13 (prefixesOf h)) (escape h ++ h.opcode ∷ bs) ≡ some (h, bs)
+    go Encoding.legacy e =
+        simp (escape, e, append_assoc)
+          (parse_legacyPrefixes d h 9 _ _
+            (parse_le d _ 2 _ _ 9 omega (parse_legacy d h bs t v e (rw e at o) m)))
+    go Encoding.vex e =
+        simp (escape, e) (parse_le d _ 1 _ _ 13 omega (parse_vex d h bs t v e grind_qf m))
+    go Encoding.evex e =
+        simp (escape, e) (parse_le d _ 1 _ _ 13 omega (parse_evex d h bs t v e grind_qf m))
+
+pub parse_vectorByte : (d : Dialect) (h : Head) (bs : List Byte) (c m : Byte)
+    → Dialect-is64Bit d ≡ false
+    → (c ≡ 0xC4 # 8) ⊎ ((c ≡ 0xC5 # 8) ⊎ (c ≡ 0x62 # 8))
+    → Bits.field m 6 2 ≢ 3
+    → Parser-feed (Head.parse d 1 h) (c ∷ m ∷ bs)
+      ≡ some (record h { opcode = c; modrm = some m }, bs)
+unfolding parsing Head.vector
+parse_vectorByte d h bs c m short o f =
+    let no : isVector d m ≡ false = grind_qf in
+    let memory : (Bits.field m 6 2 == 3) ≡ false = grind_qf in
+    elim o [
+      | inl e ↦ rw e (parse_last d h 0 _ 0xC4 refl ∙ rw (no, memory))
+      | inr (inl e) ↦ rw e (parse_last d h 0 _ 0xC5 refl ∙ rw (no, memory))
+      | inr (inr e) ↦ rw e (parse_last d h 0 _ 0x62 refl ∙ rw (no, memory))
+    ]
+
+-- LES, LDS and BOUND: the head includes the ModRM byte.
+pub parse_les : (d : Dialect) (h : Head) (bs : List Byte) (m : Byte)
+    → Tidy h
+    → headValid d h ≡ true
+    → Dialect-is64Bit d ≡ false
+    → h.encoding ≡ Encoding.legacy
+    → h.map ≡ 0
+    → (h.opcode ≡ 0xC4 # 8) ⊎ ((h.opcode ≡ 0xC5 # 8) ⊎ (h.opcode ≡ 0x62 # 8))
+    → (h.prefix3E ≡ true
+        → h.seg ≡ (if d.allSegments || ! Dialect-is64Bit d then some Seg.ds else none))
+    → (h.prefix3E ≡ false → h.seg ≢ some Seg.ds)
+    → Bits.field m 6 2 ≢ 3
+    → Parser-feed (Head.parse d maxLength Head.empty) (headBytes h ++ m ∷ bs)
+      ≡ some (record h { modrm = some m }, bs)
+unfolding maxLength headBytes escape legacyEscape byteIf headValid escapeValid noEvexFields
+    Head.allowsRex2 Head.opcodeKey legacyOf prefixesOf
+parse_les d h bs m t v short e map o on off f =
+    let g = record h { modrm = none } in
+    let t' : Tidy g = assumption t in
+    let v' : headValid d g ≡ true = v in
+    let k = legacy_facts d g t' v' e refl in
+    let rex : h.rex ≡ false = grind_qf k.3 in
+    let rex2 : h.rex2 ≡ false = grind_qf t.rex2 in
+    let same : record (legacyOf h) { opcode = h.opcode; modrm = some m }
+        ≡ record h { map = 0; modrm = some m } =
+      ap (λ (j : Head). record j { opcode = h.opcode; modrm = some m })
+        (sym (plain_same d g t' v' e refl rex2 rex)) in
+    simp append_assoc (
+      parse_address d h 13 _ _ v on off (
+        simp (escape, e, legacyEscape, rex2, rex, map, append_assoc)
+          (parse_legacyPrefixes d h 9 _ _ (
+            parse_le d _ 1 _ _ 9 omega (
+              parse_vectorByte d (legacyOf h) bs h.opcode m short o f
+              ∙ (λ i. some (same i, bs))
+              ∙ rw (e, rex, rex2))))))

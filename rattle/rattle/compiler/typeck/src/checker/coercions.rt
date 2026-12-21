@@ -1,0 +1,552 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Coercions and automatic dereferences.
+
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Column, Grows, HasAnyTy, HasCallee, HasExpr, HasRun, HasTrait, HasTy, HasTys, NamesData
+};
+ghost { from RattleLemmas.Options use IfSome };
+
+use super::Checker;
+use super::derefs::Derefs;
+use crate::{Callee, Error, Expr, ExprKind, Run};
+use base::{ItemId, SmallVec, Span};
+use types::{Access, Head, LangItem, Lifetime, Ty};
+
+impl Checker<'_> {
+    pub(super) fn coerce(&mut self, expr: Expr, to: Ty) -> Expr
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let coerced = self.convert(expr, to);
+        if coerced != expr {
+            self.cx.add_coercion(coerced, expr);
+        }
+        coerced
+    }
+
+    fn convert(&mut self, expr: Expr, to: Ty) -> Expr
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        if from == to && !matches!(self.cx.head(to), Head::Reference(_) | Head::Named(_)) {
+            return expr;
+        }
+
+        // Only a coercion to a pointer or a named type depends on what it starts from.
+        let found = match self.cx.head(to) {
+            Head::Unknown(_) | Head::Scalar(_) | Head::Array | Head::Tuple => self.head_so_far(
+                from,
+            ),
+            _ => self.head(from),
+        };
+        if found == Head::Never && self.cx.head(to) != Head::Never {
+            self.cx.keep_diverging(to);
+            return self.cx.add(ExprKind::NeverToAny(expr), to, span);
+        }
+
+        if let Some(pointer) = self.to_function(expr, to) {
+            return pointer;
+        }
+        if let Some(pinned) = self.to_pin_ref(expr, to) {
+            return pinned;
+        }
+        let plain = self.without_pin(expr);
+        if let Some(thin) = self.convert_pointer(plain, to) {
+            return thin;
+        }
+        if let Some(wide) = self.widen(plain, to) {
+            return wide;
+        }
+        if self.cx.unify(from, to) {
+            expr
+        } else {
+            self.reject(
+                span,
+                Error::MismatchedTypes {
+                    expected: to,
+                    found: from,
+                },
+            )
+        }
+    }
+
+    /// The coercions among references and raw pointers.
+    #[inline]
+    fn convert_pointer(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        if let Some((true, pointee)) = self.cx.as_pointer(from)
+            && let Some((false, target)) = self.cx.as_pointer(to)
+        {
+            self.expect(span, pointee, target);
+            return Some(self.cx.add(ExprKind::Cast(expr), to, span));
+        }
+
+        let (has, pointee) = self.cx.as_reference(from)?;
+        if let Some((needs, target)) = self.as_reference(to)
+            && can_reborrow(has, needs)
+        {
+            return Some(self.reborrow(expr, pointee, needs, to, target));
+        }
+
+        let (is_mutable, target) = self.cx.as_pointer(to)?;
+        if is_mutable && has != Access::Unique {
+            return None;
+        }
+        let place = self.pointee(expr, pointee);
+        self.expect(span, pointee, target);
+        Some(self.cx.add(ExprKind::Address(place), to, span))
+    }
+
+    /// It first solves whatever may reveal the type.
+    #[inline]
+    pub(super) fn as_reference(&mut self, ty: Ty) -> Option<(Access, Ty)>
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (λ it. HasTy self.new.cx it.1) }
+    {
+        self.head(ty);
+        self.cx.as_reference(ty)
+    }
+
+    /// `*expr`, for a reference or a raw pointer to a `ty`.
+    pub(super) fn pointee(&mut self, expr: Expr, ty: Ty) -> Expr
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx ty }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        self.cx.add(ExprKind::Deref(expr), ty, self.cx.span(expr))
+    }
+
+    /// One automatic dereference, which never goes through a raw pointer.
+    pub(super) fn autoderef(&mut self, expr: Expr) -> Option<Expr>
+        requires { HasExpr self.old.cx expr }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (ty, span) = (self.cx.ty(expr), self.cx.span(expr));
+        if let Some((_, pointee)) = self.as_reference(ty) {
+            return Some(self.pointee(expr, pointee));
+        }
+        if let Some(pointee) = self.as_shared_pin(ty) {
+            let reference = self.without_pin(expr);
+            return Some(self.pointee(reference, pointee));
+        }
+        match self.cx.head(ty) {
+            Head::Named(_) | Head::Parameter(_) | Head::Part(_) => {
+                let trait_id = self.deref_trait(span, LangItem::Deref, ty)?;
+                let target = self.require_output(span, trait_id, &[ty]);
+                Some(self.cx.add(ExprKind::OverloadedDeref(expr), target, span))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn borrow(&mut self, access: Access, place: Expr) -> Expr
+        requires { HasExpr self.old.cx place }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        self.borrow_at(self.cx.span(place), access, place)
+    }
+
+    pub(super) fn borrow_at(&mut self, span: Span, access: Access, place: Expr) -> Expr
+        requires { HasExpr self.old.cx place }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let ty = self.cx.reference(access, self.cx.ty(place));
+        let borrow = self.cx.add(ExprKind::Borrow(access, place), ty, span);
+        if access == Access::Shared && self.may_promote(place) {
+            self.cx.keep_constant(borrow);
+        }
+        borrow
+    }
+
+    /// From a reference to a `pointee`, into `to`, which is one to a `target`.
+    fn reborrow(&mut self, reference: Expr, pointee: Ty, access: Access, to: Ty, target: Ty) -> Expr
+        requires {
+            HasExpr self.old.cx reference
+            × HasTy self.old.cx pointee
+            × HasTy self.old.cx to
+            × HasTy self.old.cx target
+        }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let span = self.cx.span(reference);
+
+        // Only a unique reference in a place needs a reborrow to stay usable.
+        let ty = self.cx.ty(reference);
+        if (access == Access::Shared || !self.cx.kind(reference).is_place())
+            && self.cx.may_unify(ty, to)
+        {
+            self.expect(span, ty, to);
+            return reference;
+        }
+
+        let mut place = self.pointee(reference, pointee);
+        let mut derefs = Derefs::new();
+        loop {
+            if self.cx.may_unify(self.cx.ty(place), target) {
+                self.expect(span, self.cx.ty(place), target);
+                return self.borrow(access, place);
+            }
+            let Some(next) = self.next_deref(&mut derefs, place) else {
+                break;
+            };
+            place = next;
+        }
+        self.reject(
+            span,
+            Error::MismatchedTypes {
+                expected: to,
+                found: self.cx.ty(reference),
+            },
+        )
+    }
+
+    /// The coercions to a slice or a `dyn` pointer, which are all library structs.
+    fn widen(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        let Some(wanted) = self.lang_of(to) else {
+            return self.widen_by_trait(expr, to);
+        };
+
+        if let Some(narrower) = self.upcast(expr, to) {
+            return Some(narrower);
+        }
+        if let Some((found, element)) = self.cx.as_wide(from)
+            && let Some((kind, target)) = self.cx.as_wide(to)
+            && lends(found, kind)
+        {
+            self.expect(span, element, target);
+            if kind == LangItem::PinDyn {
+                return Some(self.repin(expr, to));
+            }
+            return Some(self.cx.add(ExprKind::Reborrow(expr), to, span));
+        }
+
+        match wanted {
+            LangItem::RefSlice | LangItem::RefStr | LangItem::RefDyn => self.widen_reference(
+                expr,
+                Access::Shared,
+                wanted,
+                to,
+            ),
+            LangItem::MutSlice | LangItem::MutDyn => self.widen_reference(
+                expr,
+                Access::Unique,
+                wanted,
+                to,
+            ),
+            LangItem::PinDyn => self.widen_reference(expr, Access::Pinned, wanted, to),
+            LangItem::BoxDyn | LangItem::PinBoxDyn
+                if matches!(self.cx.head(from), Head::Named(_))
+                    && self.cx.head(from) != self.cx.head(to) => self.from_sized(expr, to),
+            _ => None,
+        }
+    }
+
+    /// Passes a `&pin mut dyn`. One in a place is reborrowed, so that it stays usable.
+    pub(crate) fn repin(&mut self, pointer: Expr, to: Ty) -> Expr
+        requires { HasExpr self.old.cx pointer × HasTy self.old.cx to }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        if !self.cx.kind(pointer).is_place() {
+            return pointer;
+        }
+        let span = self.cx.span(pointer);
+        self.cx.add(ExprKind::Reborrow(pointer), to, span)
+    }
+
+    /// The coercions of `widen`, to a struct that is no lang item.
+    fn widen_by_trait(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let from = self.cx.ty(expr);
+        let (found, wanted) = (self.cx.head(from), self.cx.head(to));
+        if !matches!(wanted, Head::Named(_)) {
+            return None;
+        } else if found == wanted {
+            return self.upcast_counted(expr, to);
+        }
+
+        if let Some((_, pointee)) = self.cx.as_reference(from) {
+            let place = self.pointee(expr, pointee);
+            if self.is_tail_reference(to, pointee) {
+                let thin = self.borrow(Access::Shared, place);
+                return self.from_sized(thin, to);
+            }
+            self.lend_contents(place, Access::Shared, to)
+        } else if !matches!(found, Head::Named(_)) {
+            None
+        } else if self.owns_dyn(to) {
+            self.from_sized(expr, to)
+        } else {
+            self.from_array(expr, to)
+        }
+    }
+
+    /// The `dyn` that is a struct's first argument.
+    pub(crate) fn dyn_argument(&self, ty: Ty) -> Option<Ty>
+        requires { HasTy self.now.cx ty }
+        ensures { HasAnyTy self.now.cx result }
+    {
+        match (self.cx.head(ty), self.cx.children(ty).first()) {
+            (Head::Named(_), Some(&first)) if self.cx.head(first) == Head::Dyn => Some(first),
+            _ => None,
+        }
+    }
+
+    /// As `&Mutex<dyn Trait>` is for a `Mutex<T>`.
+    fn is_tail_reference(&mut self, reference: Ty, pointee: Ty) -> bool
+        requires { HasTy self.old.cx reference × HasTy self.old.cx pointee }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if !self.owns_dyn(reference) {
+            return false;
+        }
+        match (self.cx.head(reference), self.head(pointee)) {
+            (Head::Named(form), Head::Named(id)) => {
+                self.cx.scope().tail_reference_of(id) == Some(form)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether it is a pointer to a `dyn`, other than a reference.
+    pub(super) fn owns_dyn(&self, ty: Ty) -> bool
+        requires { HasTy self.now.cx ty }
+    {
+        self.dyn_argument(ty).is_some()
+            && !matches!(
+                self.lang_of(ty),
+                Some(LangItem::RefDyn | LangItem::MutDyn | LangItem::PinDyn)
+            )
+            && self.candidate(LangItem::FromSized, ty).is_some()
+    }
+
+    /// `FromArray::from_array(expr)`, if its type's first argument is an array.
+    fn from_array(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (from, span) = (self.cx.ty(expr), self.cx.span(expr));
+        let first = *self.cx.children(from).first()?;
+        let trait_id = self.candidate(LangItem::FromArray, to)?;
+        self.head(first);
+        let (element, _) = self.cx.as_array(first)?;
+        let wanted = *self.cx.children(to).first()?;
+
+        self.expect(span, element, wanted);
+        let (callee, _) = self.trait_method(span, trait_id, &[to, from])?;
+        self.solve();
+        let operands = self.cx.add_exprs(&[expr]);
+        Some(self.cx.add(ExprKind::Call(callee, operands), to, span))
+    }
+
+    fn widen_reference(
+        &mut self,
+        reference: Expr,
+        access: Access,
+        wanted: LangItem,
+        to: Ty,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx reference × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let span = self.cx.span(reference);
+        let (has, pointee) = self.cx.as_reference(self.cx.ty(reference))?;
+        if !can_reborrow(has, access) {
+            return None;
+        }
+
+        let place = self.pointee(reference, pointee);
+        if matches!(
+            wanted,
+            LangItem::RefDyn | LangItem::MutDyn | LangItem::PinDyn
+        ) {
+            // Lending its `dyn` does the same, and saves writing an impl for the pointer.
+            if self.leads_to_binder(pointee) && self.is_same_closure(pointee, to) {
+                let lent = self.lend(span, place, access)?;
+                if let Some(narrower) = self.upcast(lent, to) {
+                    return Some(narrower);
+                }
+                self.expect(span, self.cx.ty(lent), to);
+                return Some(self.cx.add(ExprKind::Reborrow(lent), to, span));
+            }
+            let thin = self.borrow(access, place);
+            return self.from_sized(thin, to);
+        }
+
+        self.head(pointee);
+        let ((element, length), target) = match (self.cx.as_array(pointee), self.cx.as_slice(to)) {
+            (Some(array), Some((_, target))) => (array, target),
+            _ => return self.lend_contents(place, access, to),
+        };
+        self.expect(span, element, target);
+        let thin = self.borrow(access, place);
+        Some(self.cx.add(ExprKind::ToSlice(thin, length), to, span))
+    }
+
+    /// Dereferences a place until it is unsized, and borrows that.
+    fn lend_contents(&mut self, mut place: Expr, access: Access, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx place × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let span = self.cx.span(place);
+        let mut derefs = Derefs::new();
+        loop {
+            if let Some(contents) = self.unsized_target(place) {
+                let lent = self.lend(span, contents, access)?;
+                return if self.cx.unify(self.cx.ty(lent), to) {
+                    Some(lent)
+                } else {
+                    None
+                };
+            }
+            place = self.next_deref(&mut derefs, place)?;
+            if self.cx.head(self.cx.ty(place)) == Head::Error {
+                return Some(place);
+            }
+        }
+    }
+
+    /// A slice or a `dyn` reference.
+    pub(super) fn wide_type(&mut self, kind: LangItem, argument: Ty) -> Option<Ty>
+        requires { HasTy self.old.cx argument × NamesData kind }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        Some(
+            self.cx.make(
+                Head::Named(self.cx.lang(kind)?),
+                &[Lifetime::Inferred],
+                &[argument],
+            ),
+        )
+    }
+
+    /// `FromSized::from_sized(expr, table)`, which makes every kind of `dyn` pointer.
+    fn from_sized(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+        requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let span = self.cx.span(expr);
+        let trait_id = self.cx.lang(LangItem::FromSized)?;
+        let (callee, signature) = self.trait_method(span, trait_id, &[to, self.cx.ty(expr)])?;
+        self.solve();
+
+        let table_ty = self.cx.type_at(signature.as_slice(), 2);
+        let (value, object) = (self.cx.child(table_ty, 0), self.cx.child(table_ty, 1));
+        if self.cx.head(object) != Head::Dyn {
+            return Some(self.reject_type(
+                span,
+                object,
+                Error::MismatchedTypes {
+                    expected: to,
+                    found: self.cx.ty(expr),
+                },
+            ));
+        }
+
+        let witnesses = self.dyn_witnesses(span, value, object);
+        let table = self.cx.add(ExprKind::Table(witnesses), table_ty, span);
+        let operands = self.cx.add_exprs(&[expr, table]);
+        Some(self.cx.add(ExprKind::Call(callee, operands), to, span))
+    }
+
+    /// A trait's first method and its signature, given `Self` and the trait's other arguments.
+    /// It gives `None` if the library's trait has no such method.
+    pub(super) fn trait_method(
+        &mut self,
+        span: Span,
+        trait_id: ItemId,
+        given: &[Ty],
+    ) -> Option<(Callee, SmallVec<Ty>)>
+        requires { HasTrait self.old.cx trait_id × HasTys self.old.cx given.now }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfSome result (λ it. HasCallee self.new.cx it.0 × HasTys self.new.cx it.1)
+        }
+    {
+        let methods = self.cx.trait_of(trait_id).methods();
+        if methods.is_empty() {
+            return None;
+        }
+        let method = methods[0];
+        let (item, declared) = self.cx.signature(method);
+        let arguments = self.cx.fresh_arguments(item);
+        if given.len() > arguments.len() {
+            return None;
+        }
+
+        for index in 0..given.len() {
+            self.expect(span, given[index], arguments.as_slice()[index]);
+        }
+        let mut signature = SmallVec::new();
+        self.require_bounds(span, item, arguments.as_slice());
+        self.add_signature(
+            span,
+            item,
+            declared.ty(),
+            arguments.as_slice(),
+            None,
+            &mut signature,
+        );
+        Some((
+            Callee::Item(method, self.cx.add_types(arguments.as_slice())),
+            signature,
+        ))
+    }
+
+    fn dyn_witnesses(&mut self, span: Span, ty: Ty, object: Ty) -> Run
+        requires { HasTy self.old.cx ty × HasTy self.old.cx object }
+        ensures { Grows self.old.cx self.new.cx × HasRun self.new.cx Column.types result }
+    {
+        let bounds = SmallVec::from_slice(self.cx.children(object));
+        let mut witnesses = SmallVec::new();
+        for &without_self in bounds.as_slice() {
+            let lifetimes = SmallVec::from_slice(self.cx.lifetimes(without_self));
+            let mut parts = SmallVec::from_slice(&[ty]);
+            let (head, children) = self.cx.node(without_self);
+            parts.extend_from_slice(children);
+
+            let bound = self.cx.make(head.with_self(true), lifetimes.as_slice(), parts.as_slice());
+            witnesses.push(self.require(span, bound));
+        }
+        self.cx.add_types(witnesses.as_slice())
+    }
+}
+
+fn can_reborrow(has: Access, needs: Access) -> bool {
+    needs == Access::Shared || (has == needs && matches!(needs, Access::Unique | Access::Pinned))
+}
+
+/// The kind of reference that a slice or a `dyn` pointer lends.
+pub(super) fn lent_as(owner: LangItem, access: Access) -> Option<LangItem>
+    ensures { IfSome result NamesData }
+{
+    use LangItem::{BoxDyn, MutDyn, MutSlice, PinDyn, RefDyn, RefSlice};
+
+    match (owner, access) {
+        (RefSlice | MutSlice, Access::Shared) => Some(RefSlice),
+        (MutSlice, Access::Unique) => Some(MutSlice),
+        (RefDyn | MutDyn | PinDyn | BoxDyn, Access::Shared) => Some(RefDyn),
+        (MutDyn | BoxDyn, Access::Unique) => Some(MutDyn),
+        (PinDyn, Access::Pinned) => Some(PinDyn),
+        _ => None,
+    }
+}
+
+/// Whether one coerces to the other. A box has to be borrowed first.
+fn lends(found: LangItem, wanted: LangItem) -> bool {
+    found != LangItem::BoxDyn
+        && (lent_as(found, Access::Shared) == Some(wanted)
+            || lent_as(found, Access::Unique) == Some(wanted)
+            || lent_as(found, Access::Pinned) == Some(wanted))
+}

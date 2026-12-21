@@ -1,0 +1,113 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A loop of Mid over the numbers below a count, in which MIR doesn't move.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Width
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, State, finish, meaning, operand, state, step
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use Cond, Operand, Test-Type as Test
+from Rattle.o3_interface.specs.Held use memory_of
+from Rattle.o3_interface.specs.Lowered use Leads, leads_later, leads_now
+from Rattle.o3_tracking.specs.Statements use Facts, Ground, IsAtIn, StepsOn, jump_to
+from Rattle.wide_run.specs.Run use Bytes
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+pub record Loop (graph : Mid.Graph) : Type 0 where
+  pub index : Operand
+  pub count : Operand
+  pub start : ℕ
+  pub body : ℕ
+  pub done : ℕ
+  pub first : Code  -- of the body
+  pub after : Code
+  pub tests :
+      get_elem? graph.blocks start
+      ≡ some ([], Mid.branch (Test.Int Cond.Ult Width.W64 index count) body done)
+  pub has_body : get_elem? graph.blocks body ≡ some first
+  pub has_end : get_elem? graph.blocks done ≡ some after
+
+mod _ (graph : Mid.Graph) (ground : Ground) where
+  abbrev pub LeadsTo : (Goal : State → Bytes → Type 0) → Code → Regs → Bytes → Type 0
+  LeadsTo Goal code regs =
+      Leads ground.space (meaning graph) ground.held Goal (state code regs ground.base)
+
+  mod _ (loop : Loop graph) (total : ℕ) (Before : (turn : ℕ) → Facts) (After : Facts) where
+    -- The body goes round again, or leaves early.
+    abbrev pub Turned : (turn : ℕ) → State → Bytes → Type 0
+    Turned turn s bytes =
+        IsAtIn ground.base (jump_to loop.start) (Before (suc turn)) s bytes
+        ⊎ IsAtIn ground.base (jump_to loop.done) After s bytes
+
+    mod _ (is_word : total < 2 ^ 64)
+        (counts : (turn : ℕ) (regs : Regs) (bytes : Bytes)
+          → Before turn regs bytes
+          → (operand regs loop.index ≡ turn) × (operand regs loop.count ≡ total))
+        (turns : (turn : ℕ) (regs : Regs) (bytes : Bytes)
+          → turn < total
+          → Before turn regs bytes
+          → LeadsTo (Turned turn) loop.first regs bytes)
+        (ends : (regs : Regs) (bytes : Bytes) → Before total regs bytes → After regs bytes) where
+      abbrev Goal : State → Bytes → Type 0
+      Goal = IsAtIn ground.base loop.after After
+
+      jumps : (label : ℕ) (code : Code) (regs : Regs) (bytes : Bytes)
+          → get_elem? graph.blocks label ≡ some code
+          → LeadsTo Goal code regs bytes
+          → LeadsTo Goal (jump_to label) regs bytes
+      unfolding step finish
+      jumps _ code regs bytes found rest =
+          leads_later (λ _. state code regs ground.base) (memory_of ground.space ground.held bytes)
+            (rw found) λ _. rest
+
+      abbrev head : Code
+      head =
+          ([], Mid.branch (Test.Int Cond.Ult Width.W64 loop.index loop.count) loop.body loop.done)
+
+      past_body : (turn : ℕ) {s : State} {bytes : Bytes}
+          → ((regs : Regs) (new : Bytes) → Before (suc turn) regs new → LeadsTo Goal head regs new)
+          → Leads ground.space (meaning graph) ground.held (Turned turn) s bytes
+          → Leads ground.space (meaning graph) ground.held Goal s bytes
+      past_body _ {bytes} again (leads_now (inl (regs, is_at, before))) =
+          rw is_at (jumps loop.start head regs bytes loop.tests (again regs bytes before))
+      past_body _ {bytes} _ (leads_now (inr (regs, is_at, after))) =
+          rw is_at
+            (jumps loop.done loop.after regs bytes loop.has_end (leads_now (regs, refl, after)))
+      past_body turn again (leads_later next after went rest) =
+          leads_later next after went λ junk. past_body turn again (rest junk)
+
+      from_head : (left turn : ℕ) (regs : Regs) (bytes : Bytes)
+          → turn + left ≡ total
+          → Before turn regs bytes
+          → LeadsTo Goal head regs bytes
+      unfolding step finish compare
+      from_head zero turn regs bytes is_left before =
+          let has = counts turn regs bytes before in
+          let is_last : turn ≡ total = omega only is_left in
+          let tested : ltb (turn % 2 ^ 64) (total % 2 ^ 64) ≡ false = grind_qf only is_last in
+          leads_later (λ _. state loop.after regs ground.base)
+            (memory_of ground.space ground.held bytes) (rw (has.0, has.1, tested, loop.has_end))
+            λ _. leads_now (regs, refl, ends regs bytes (rw is_last at before))
+      from_head (suc left) turn regs bytes is_left before =
+          let has = counts turn regs bytes before in
+          let tested : ltb (turn % 2 ^ 64) (total % 2 ^ 64) ≡ true =
+            grind_qf only (is_left, is_word) in
+          leads_later (λ _. state loop.first regs ground.base)
+            (memory_of ground.space ground.held bytes) (rw (has.0, has.1, tested, loop.has_body))
+            λ _.
+              past_body turn
+                (λ new_regs new. from_head left (suc turn) new_regs new (omega only is_left))
+                (turns turn regs bytes (omega only is_left) before)
+
+      pub counted : StepsOn graph ground (jump_to loop.start) loop.after (Before 0) After
+      unfolding step finish
+      counted regs bytes before = rw loop.tests λ _. from_head total 0 regs bytes omega before

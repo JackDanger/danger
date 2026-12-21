@@ -1,0 +1,508 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on one float.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.machine.specs.Sizes use format, format as the-format, size
+from Rattle.machine.types use Float, FloatUn, Reg, Size, Vreg
+use Rattle.x64.specs.Floats
+from Rattle.x64.specs.Floats use
+    arith, compare_flags, fused, fused_fn, in_lanes, lane_fn, of_int, precision, sse, to_format,
+    to_int, wide
+from Rattle.x64.specs.Instr use on_float, op_instr
+from Rattle.x64.specs.Meaning use exec_op, meaning
+from Rattle.x64.specs.Operand use addr, encoding, gpr_mem, lanes, lowest, merged, sb, scalar, vreg
+from Rattle.x64.specs.Places use Src, rm, xm
+from Rattle.x64.specs.State use Core, isa
+use Rattle.x64.specs.Syntax as S
+from Rattle.x64.types use Coding, FloatOp, Op-Type as Op, Rm, Xm
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_theory.specs.Lemmas.Floats use
+    compare_flags_is, float_lane_is, fused_at, fused_is, lane_at, of_int_is, to_format_at,
+    to_format_is, to_int_at, to_int_is, word_lt
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLemmas.Instructions use gives, perform, read, to_gpr, to_vec, vec
+from RattleLemmas.Processor use set_vec
+from RattleLemmas.Proofs.Instructions.Running use move_ran, reading2_ran, reading3_ran
+from RattleLemmas.Widths use w32, w64, width_of
+from RattleLemmas.Words use low_part, replace_low, truncate
+from RattleLists.Cases use same_some
+from RattleX86Execution.Environment use CanFault, Environment, Wp
+from RattleX86Execution.Proofs.Representation use
+    Represents-with_flags, Represents_gpr_fits, Represents_of_eq
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure, Wp-setFlags, Wp_weaken
+from RattleX86Execution.Representation use Represents
+from RattleX86Execution.User use IsEnabled
+from RattleX86Floats.Formats use default_controls
+from RattleX86Floats.Proofs.Comparisons use FloatOrder-flags-compared
+from RattleX86Floats.Proofs.Conversions use toNat-converted_fromInt
+from RattleX86Instructions.Operands use IsAddress
+from RattleX86Instructions.Proofs.Addresses use
+    Represents-IsAddress, Represents-load_fits, Wp-readMem
+from RattleX86Instructions.Proofs.Registers use IsRegister-ofNumber, Wp-readGpr
+from RattleX86Instructions.Proofs.Vectors.Floats use
+    Wp-Operands-runLowest, Wp-compareLowest, Wp-convertInteger, Wp-convertToGpr, Wp_convert_scalar
+from RattleX86Instructions.Proofs.Vectors.Registers use Wp-readVec_low
+from RattleX86Instructions.Proofs.Vectors.Shapes use as_encoded_of_same_high
+from RattleX86Instructions.Vectors use IsVector, ReadsValue, as_encoded, unmasked_operands
+from RattleX86Words.Proofs.Words use zext_self
+from X86.Arith.Convert use Conversion-apply, Conversion-reporting
+from X86.Arith.FloatArith use LaneFn, Precision-control
+from X86.Arith.Ieee use FloatResult-resize
+from X86.Arith.Scalar use Sign-toInt
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Size as Z
+from X86.Base.Size use Size32Up-embed, bytes
+from X86.Init use eqNat
+use X86.Insn.Instr
+from X86.Insn.ReadWrite use GprMem-read
+from X86.Insn.Simd.FloatEnv use Operands-runLowest, Scalar-run
+use X86.Insn.Simd.SimdConvert
+from X86.Insn.Simd.SimdConvert use Merged-convert, convertInteger
+use X86.Insn.Simd.SimdFloat as Insn
+use X86.Insn.Simd.SimdMath
+from X86.Insn.Simd.VecMemory use activeAmong, activeLanes, checkElementRange
+from X86.Insn.Simd.VecOperand use readScalar
+from X86.Sem.Sem use Sem
+from X86.State.Mxcsr use Mxcsr
+from X86.State.Regs use Regs, VReg
+from X86.Std.BitVec use toNat_lt, toNat_ofNat
+from X86.Syntax.LaneSize use Conversion-source, Conversion-target, Precision-lane
+use X86.Syntax.Operand as O
+from X86.Syntax.VecShape use
+    FloatScalar-rounding, FloatScalar-source, Merged-dst, Merged-encoding, Merged-left, Merged-src,
+    Operands, Scalar-operands, Scalar-rounding, ScalarSource-rounding, ScalarSource-shape,
+    ScalarSource-source, Shape-lanes, Shape-whole, VecMem-source
+from std.List use [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Row : Coding → Op → Type 1
+Row k op =
+    (E : Environment)
+    → IsEnabled E.start (encoding k)
+    → (c : Core) (pc : ℕ) (r : Regs) (m : Contents) (d : Core) → Represents view E c pc r m
+    → CanFault E m
+    → exec_op op c ≡ some d
+    → Wp E (Instr.exec (op_instr k op)) r m
+        λ _ r' m'. Represents view E (as_encoded (encoding k) c d) pc r' m'
+
+abbrev pub RealXm : Xm → Type 0
+RealXm (Xm.Xmm x) = x.n < 16
+RealXm (Xm.Mem a) = IsAddress isa a (addr a)
+
+abbrev pub RealRm : Rm → Type 0
+RealRm (Rm.Reg g) = g.n < 16
+RealRm (Rm.Mem a) = IsAddress isa a (addr a)
+
+-- SSE's first source is its destination.
+abbrev pub Tied : Coding → Vreg → Vreg → Type 0
+Tied Coding.Plain d x = d.n ≡ x.n
+Tied _ d x = Unit {0}
+
+pub tv : (x : Vreg) → x.n < 16 → IsVector x.n (vreg x)
+tv x h = record { exists = omega; same = refl }
+
+shapes : Unit {0}
+unfolding Scalar-operands ScalarSource-shape ScalarSource-source VecMem-source FloatScalar-source
+    Scalar-rounding ScalarSource-rounding FloatScalar-rounding
+shapes = tt
+
+scalar_ops : (k : Coding) (s : Z.Size) (d x : Vreg) (p : Xm)
+    → Tied k d x
+    → Scalar-operands FloatScalar-source s (scalar k d x p)
+      ≡ unmasked_operands (encoding k) O.Length.v128 s (vreg d) (vreg x) (lanes p)
+unfolding shapes
+scalar_ops Coding.Plain s d x (Xm.Xmm y) t = rw t
+scalar_ops Coding.Plain s d x (Xm.Mem a) t = rw t
+scalar_ops _ s d x (Xm.Xmm y) t = refl
+scalar_ops _ s d x (Xm.Mem a) t = refl
+
+scalar_round :
+    (k : Coding) (d x : Vreg) (p : Xm) → Scalar-rounding (scalar k d x p) ≡ O.Rounding.mxcsr
+unfolding shapes
+scalar_round Coding.Plain d x p = refl
+scalar_round Coding.Vex d x p = refl
+
+lowest_shape : (k : Coding) (s : Z.Size) (p : Xm)
+    → ScalarSource-shape s (lowest k p) ≡ Shape-whole (encoding k) O.Length.v128 s
+unfolding shapes
+lowest_shape Coding.Plain s p = refl
+lowest_shape _ s p = refl
+
+lowest_round : (k : Coding) (p : Xm) → ScalarSource-rounding (lowest k p) ≡ O.Rounding.mxcsr
+unfolding shapes
+lowest_round Coding.Plain p = refl
+lowest_round Coding.Vex p = refl
+
+lowest_source : (k : Coding) (p : Xm) → ScalarSource-source (lowest k p) ≡ lanes p
+unfolding shapes
+lowest_source Coding.Plain (Xm.Xmm y) = refl
+lowest_source Coding.Vex (Xm.Xmm y) = refl
+lowest_source _ _ = refl
+
+merged_is : (k : Coding) (s : Z.Size) (v : S.Conversion) (d x : Vreg) (p : Rm)
+    → Tied k d x
+    → Merged-convert s v (merged k d x p)
+      ≡ convertInteger s v (encoding k) O.Rounding.mxcsr (vreg d) (vreg x) (gpr_mem p)
+unfolding Merged-convert Merged-encoding Merged-dst Merged-left Merged-src
+merged_is Coding.Plain s v d x p t = rw t
+merged_is _ s v d x p t = refl
+
+mod _ {E : Environment} {c : Core} {pc : ℕ} {r : Regs} {m : Contents} where
+  reads_float : (e : O.Encoding) (f : Format) (p : Xm) {b : ℕ}
+      → Represents view E c pc r m
+      → CanFault E m
+      → RealXm p
+      → read c (xm f p) ≡ some b
+      → ReadsValue E r m
+          (readScalar (Shape-whole e O.Length.v128 (Precision-lane (precision f))) (lanes p))
+          (truncate (width_of f) b)
+  unfolding readScalar checkElementRange activeLanes activeAmong Shape-lanes bytes
+  reads_float e binary32 (Xm.Xmm x) h fr t z =
+      Wp-readVec_low h (tv x t) omega λ u y. (y ∙ ap (truncate w32) (same_some z), refl, refl)
+  reads_float e binary32 (Xm.Mem a) {b} h fr t z = Wp-bind (
+      Wp-pure _ (
+        Wp-bind (
+          Wp-pure tt (
+            Wp-readMem Z.Size.b32 h fr (Represents-IsAddress h t) refl z
+              (toNat_ofNat 32 b, refl, refl)))))
+  reads_float e binary64 (Xm.Xmm x) h fr t z =
+      Wp-readVec_low h (tv x t) omega λ u y. (y ∙ ap (truncate w64) (same_some z), refl, refl)
+  reads_float e binary64 (Xm.Mem a) {b} h fr t z = Wp-bind (
+      Wp-pure _ (
+        Wp-bind (
+          Wp-pure tt (
+            Wp-readMem Z.Size.b64 h fr (Represents-IsAddress h t) refl z
+              (toNat_ofNat 64 b, refl, refl)))))
+
+  reads_lowest : (k : Coding) (f : Format) (p : Xm) {b : ℕ}
+      → Represents view E c pc r m
+      → CanFault E m
+      → RealXm p
+      → read c (xm f p) ≡ some b
+      → ReadsValue E r m
+          (readScalar
+            (Shape-whole (encoding k) O.Length.v128 (Precision-lane (precision f)))
+            (ScalarSource-source (lowest k p)))
+          (truncate (width_of f) b)
+  reads_lowest k f p h fr t z = rw (lowest_source k p) (reads_float (encoding k) f p h fr t z)
+
+  reads_int : (s : Size) (p : Rm) {b : ℕ}
+      → Represents view E c pc r m
+      → CanFault E m
+      → RealRm p
+      → read c (rm (size s) p) ≡ some b
+      → ReadsValue E r m (GprMem-read (sb s) (gpr_mem p)) (low_part (size s) b)
+  unfolding GprMem-read bytes
+  reads_int Size.S32 (Rm.Reg g) {b} h fr t z =
+      Wp-readGpr Z.Size.b32 h (IsRegister-ofNumber t) (same_some z) (toNat_ofNat 32 b, refl, refl)
+  reads_int Size.S64 (Rm.Reg g) {b} h fr t z =
+      Wp-readGpr Z.Size.b64 h (IsRegister-ofNumber t) (same_some z)
+        (omega (toNat_ofNat 64 b, Represents_gpr_fits h g.n t, same_some z), refl, refl)
+  reads_int Size.S32 (Rm.Mem a) {b} h fr t z =
+      Wp-readMem Z.Size.b32 h fr (Represents-IsAddress h t) refl z (toNat_ofNat 32 b, refl, refl)
+  reads_int Size.S64 (Rm.Mem a) {b} h fr t z =
+      Wp-readMem Z.Size.b64 h fr (Represents-IsAddress h t) refl z
+        (omega (toNat_ofNat 64 b, Represents-load_fits h 8 _ z), refl, refl)
+
+  lowest_lane :
+      (k : Coding) (f : Format) (upper : Operands → VReg) (F : LaneFn (precision f))
+      (g : ℕ → ℕ → ℕ → ℕ) (d x z : Vreg) (p : Xm) {b : ℕ}
+      → ((M : Mxcsr) (o u w : Bits (wide f))
+          → toNat (F (default_controls M) o u w).value ≡ g (toNat o) (toNat u) (toNat w))
+      → Represents view E c pc r m
+      → CanFault E m
+      → IsEnabled E.start (encoding k)
+      → d.n < 16
+      → x.n < 16
+      → RealXm p
+      → Tied k d x
+      → let s = Precision-lane (precision f) in
+        let w = width_of f in
+        IsVector z.n
+          (upper (unmasked_operands (encoding k) O.Length.v128 s (vreg d) (vreg x) (lanes p)))
+        → read c (xm f p) ≡ some b
+        → Wp E
+            (Operands-runLowest
+              (Scalar-operands FloatScalar-source s (scalar k d x p))
+              (Scalar-rounding (scalar k d x p))
+              upper
+              (precision f)
+              F)
+            r m
+            λ _ r' m'.
+              Represents view E
+                (as_encoded (encoding k) c (
+                  set_vec c d.n (
+                    replace_low w
+                      (c.vec z.n)
+                      (g (truncate w (c.vec d.n)) (truncate w (c.vec x.n)) (truncate w b)))))
+                pc r' m'
+  lowest_lane k binary32 upper F g d x z p v h fr on td tx tp tie tz e =
+      rw (scalar_ops k Z.Size.b32 d x p tie, scalar_round k d x p)
+        (Wp-Operands-runLowest (encoding k) (sse binary32) upper F (lanes p) _ _ h fr (tv d td)
+          (tv x tx) tz (reads_float (encoding k) binary32 p h fr tp e)
+          λ M o u w a b y. v M o u w ∙ rw (a, b, y))
+  lowest_lane k binary64 upper F g d x z p v h fr on td tx tp tie tz e =
+      rw (scalar_ops k Z.Size.b64 d x p tie, scalar_round k d x p)
+        (Wp-Operands-runLowest (encoding k) (sse binary64) upper F (lanes p) _ _ h fr (tv d td)
+          (tv x tx) tz (reads_float (encoding k) binary64 p h fr tp e)
+          λ M o u w a b y. v M o u w ∙ rw (a, b, y))
+
+pub ends :
+    {E : Environment} {pc : ℕ} {r : Regs} {m : Contents} {t : Sem Unit} {d d' : Core}
+    (e : O.Encoding) (c : Core)
+    → some d ≡ some d'
+    → Wp E t r m (λ _ r' m'. Represents view E (as_encoded e c d) pc r' m')
+    → Wp E t r m λ _ r' m'. Represents view E (as_encoded e c d') pc r' m'
+ends e c z h = Wp_weaken h λ _ r' m' g. Represents_of_eq (ap (as_encoded e c) (same_some z)) g
+
+scalar_inv : {P : Type 0} (f : Format) (d x : Vreg) (p : Src) (k : ℕ → ℕ → ℕ) (c : Core) {d' : Core}
+    → perform (Floats.scalar f d x p k) c ≡ some d'
+    → ((b : ℕ)
+        → read c p ≡ some b
+        → let a = c.vec x.n in
+          some (set_vec c d.n (replace_low (width_of f) a (k (truncate (width_of f) a) b)))
+            ≡ some d'
+          → P)
+    → P
+scalar_inv f d x p k c z g =
+    reading2_ran (vec x.n) p [ to_vec d.n ]
+      (λ a b y. gives (replace_low (width_of f) a (k (truncate (width_of f) a) b)) y) c z
+      λ a b ea eb ez. g b eb (rw (← same_some ea) at ez)
+
+on_float_is :
+    {E : Environment} {r : Regs} {m : Contents} {Q : Unit → Regs → Contents → Type 0} (o : FloatOp)
+    (t : Float) (v : O.Scalar O.FloatScalar)
+    → o ≢ FloatOp.Of FloatUn.Round
+    → Wp E (Scalar-run v (precision (format t)) (lane_fn (in_lanes o) (precision (format t)))) r m Q
+    → Wp E (Instr.exec (on_float o t v)) r m Q
+unfolding Instr.exec Insn.run SimdMath.run SimdMath.FloatUnaryOp-asMasked
+on_float_is (FloatOp.Of FloatUn.Round) t v n h = absurd (n refl)
+on_float_is (FloatOp.Of FloatUn.Sqrt) Float.F32 v n h = h
+on_float_is (FloatOp.Of FloatUn.Sqrt) Float.F64 v n h = h
+on_float_is (FloatOp.Of _) Float.F32 v n h = Wp-bind (Wp-pure _ h)
+on_float_is (FloatOp.Of _) Float.F64 v n h = Wp-bind (Wp-pure _ h)
+on_float_is _ Float.F32 v n h = h
+on_float_is _ Float.F64 v n h = h
+
+pub float_arith : (k : Coding) (o : FloatOp) (t : Float) (d x : Vreg) (p : Xm)
+    → o ≢ FloatOp.Of FloatUn.Round
+    → d.n < 16
+    → x.n < 16
+    → RealXm p
+    → Tied k d x
+    → Row k (Op.FloatArith o t d x p)
+unfolding meaning Scalar-run
+float_arith k o t d x p n td tx tp tie E on c pc r m d' h fr z =
+    let f = format t in
+    scalar_inv f d x (xm f p) (λ a b. arith o f a (truncate (width_of f) b)) c z
+      λ b eb ez. on_float_is o t _ n (
+        ends (encoding k) c ez (
+          lowest_lane k f _ _ (λ _. arith o f) d x x p
+            (λ M y u w.
+              lane_at f M (in_lanes o) y u w
+              ∙ sym (float_lane_is (in_lanes o) f _ _ (word_lt f u) (word_lt f w)))
+            h fr on td tx tp tie (tv x tx) eb))
+
+pub fma : (k : Coding) (t : Float) (d x : Vreg) (p : Xm)
+    → d.n < 16
+    → x.n < 16
+    → RealXm p
+    → Tied k d x
+    → Row k (Op.Fma t d x p)
+unfolding meaning Instr.exec Insn.run
+fma k Float.F32 d x p td tx tp tie E on c pc r m d' h fr z =
+    reading3_ran (vec d.n) (vec x.n) (xm binary32 p) [ to_vec d.n ]
+      (λ a b u y.
+        gives
+          (replace_low w32 a (fused binary32 (truncate w32 b) (truncate w32 u) (truncate w32 a))) y)
+      c z
+      λ a b u ea eb eu ez. ends (encoding k) c (rw (← same_some ea, ← same_some eb) at ez) (
+        lowest_lane k binary32 _ _ (λ y u w. fused binary32 u w y) d x d p
+          (λ M y u w.
+            fused_at binary32 M y u w
+            ∙ sym (fused_is binary32 _ _ _ (toNat_lt u) (toNat_lt w) (toNat_lt y)))
+          h fr on td tx tp tie (tv d td) eu)
+fma k Float.F64 d x p td tx tp tie E on c pc r m d' h fr z =
+    reading3_ran (vec d.n) (vec x.n) (xm binary64 p) [ to_vec d.n ]
+      (λ a b u y.
+        gives
+          (replace_low w64 a (fused binary64 (truncate w64 b) (truncate w64 u) (truncate w64 a))) y)
+      c z
+      λ a b u ea eb eu ez. ends (encoding k) c (rw (← same_some ea, ← same_some eb) at ez) (
+        lowest_lane k binary64 _ _ (λ y u w. fused binary64 u w y) d x d p
+          (λ M y u w.
+            fused_at binary64 M y u w
+            ∙ sym (fused_is binary64 _ _ _ (toNat_lt u) (toNat_lt w) (toNat_lt y)))
+          h fr on td tx tp tie (tv d td) eu)
+
+pub ucomis :
+    (k : Coding) (t : Float) (x : Vreg) (p : Xm) → x.n < 16 → RealXm p → Row k (Op.Ucomis t x p)
+unfolding meaning Instr.exec Insn.run
+ucomis k Float.F32 x p tx tp E on c pc r m d' h fr z =
+    reading2_ran (vec x.n) (xm binary32 p) []
+      (λ a b y. some ([], compare_flags binary32 (truncate w32 a) (truncate w32 b))) c z
+      λ a b ea eb ez. ends (encoding k) c (rw (← same_some ea) at ez) (
+        Wp-bind (
+          Wp-compareLowest (encoding k) (sse binary32) _ (lowest k p) _ (lowest_shape k _ p)
+            (lowest_round k p) h (tv x tx) (reads_lowest k binary32 p h fr tp eb)
+            λ M u w r' m' eu ew g. Wp-setFlags _ (
+              Represents_of_eq (as_encoded_of_same_high (encoding k) c _ refl) (
+                rw (FloatOrder-flags-compared binary32 M u w r'.flags, ← eu, ← ew,
+                    compare_flags_is binary32 (toNat u) (toNat w) (toNat_lt u) (toNat_lt w))
+                  (Represents-with_flags g refl
+                    (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl }))))))
+ucomis k Float.F64 x p tx tp E on c pc r m d' h fr z =
+    reading2_ran (vec x.n) (xm binary64 p) []
+      (λ a b y. some ([], compare_flags binary64 (truncate w64 a) (truncate w64 b))) c z
+      λ a b ea eb ez. ends (encoding k) c (rw (← same_some ea) at ez) (
+        Wp-bind (
+          Wp-compareLowest (encoding k) (sse binary64) _ (lowest k p) _ (lowest_shape k _ p)
+            (lowest_round k p) h (tv x tx) (reads_lowest k binary64 p h fr tp eb)
+            λ M u w r' m' eu ew g. Wp-setFlags _ (
+              Represents_of_eq (as_encoded_of_same_high (encoding k) c _ refl) (
+                rw (FloatOrder-flags-compared binary64 M u w r'.flags, ← eu, ← ew,
+                    compare_flags_is binary64 (toNat u) (toNat w) (toNat_lt u) (toNat_lt w))
+                  (Represents-with_flags g refl
+                    (record { cf = refl; pf = refl; zf = refl; sf = refl; of = refl }))))))
+
+conversions : Unit {0}
+unfolding meaning Instr.exec Conversion-source Conversion-target Conversion-reporting
+    Conversion-apply FloatResult-resize Size32Up-embed Sign-toInt Precision-control
+conversions = tt
+
+pub int_to_float : (k : Coding) (t : Float) (s : Size) (d x : Vreg) (p : Rm)
+    → d.n < 16
+    → x.n < 16
+    → RealRm p
+    → Tied k d x
+    → Row k (Op.IntToFloat t s d x p)
+unfolding conversions SimdConvert.run Insn.run
+int_to_float k Float.F32 Size.S32 d x p td tx tp tie E on c pc r m d' h fr z =
+    let v = S.Conversion.fromInt S.Sign.signed Z.Size16Up.b32 S.IeeePrecision.single in
+    scalar_inv binary32 d x (rm w32 p) (λ a b. of_int binary32 w32 (low_part w32 b)) c z
+      λ b eb ez. ends (encoding k) c ez (
+        rw (merged_is k Z.Size.b32 v d x p tie) (
+          Wp-convertInteger (encoding k) v (gpr_mem p) _ _ refl refl h (tv d td) (tv x tx)
+            (reads_int Size.S32 p h fr tp eb)
+            λ M w e.
+              toNat-converted_fromInt M (the-format Float.F32) Z.Size16Up.b32 w32 w
+              ∙ sym (of_int_is binary32 w32 _ (toNat_lt w))
+              ∙ ap (of_int binary32 w32) e))
+int_to_float k Float.F32 Size.S64 d x p td tx tp tie E on c pc r m d' h fr z =
+    let v = S.Conversion.fromInt S.Sign.signed Z.Size16Up.b64 S.IeeePrecision.single in
+    scalar_inv binary32 d x (rm w64 p) (λ a b. of_int binary32 w64 (low_part w64 b)) c z
+      λ b eb ez. ends (encoding k) c ez (
+        rw (merged_is k Z.Size.b64 v d x p tie) (
+          Wp-convertInteger (encoding k) v (gpr_mem p) _ _ refl refl h (tv d td) (tv x tx)
+            (reads_int Size.S64 p h fr tp eb)
+            λ M w e.
+              toNat-converted_fromInt M (the-format Float.F32) Z.Size16Up.b64 w64 w
+              ∙ sym (of_int_is binary32 w64 _ (toNat_lt w))
+              ∙ ap (of_int binary32 w64) e))
+int_to_float k Float.F64 Size.S32 d x p td tx tp tie E on c pc r m d' h fr z =
+    let v = S.Conversion.fromInt S.Sign.signed Z.Size16Up.b32 S.IeeePrecision.double in
+    scalar_inv binary64 d x (rm w32 p) (λ a b. of_int binary64 w32 (low_part w32 b)) c z
+      λ b eb ez. ends (encoding k) c ez (
+        rw (merged_is k Z.Size.b32 v d x p tie) (
+          Wp-convertInteger (encoding k) v (gpr_mem p) _ _ refl refl h (tv d td) (tv x tx)
+            (reads_int Size.S32 p h fr tp eb)
+            λ M w e.
+              toNat-converted_fromInt M (the-format Float.F64) Z.Size16Up.b32 w32 w
+              ∙ sym (of_int_is binary64 w32 _ (toNat_lt w))
+              ∙ ap (of_int binary64 w32) e))
+int_to_float k Float.F64 Size.S64 d x p td tx tp tie E on c pc r m d' h fr z =
+    let v = S.Conversion.fromInt S.Sign.signed Z.Size16Up.b64 S.IeeePrecision.double in
+    scalar_inv binary64 d x (rm w64 p) (λ a b. of_int binary64 w64 (low_part w64 b)) c z
+      λ b eb ez. ends (encoding k) c ez (
+        rw (merged_is k Z.Size.b64 v d x p tie) (
+          Wp-convertInteger (encoding k) v (gpr_mem p) _ _ refl refl h (tv d td) (tv x tx)
+            (reads_int Size.S64 p h fr tp eb)
+            λ M w e.
+              toNat-converted_fromInt M (the-format Float.F64) Z.Size16Up.b64 w64 w
+              ∙ sym (of_int_is binary64 w64 _ (toNat_lt w))
+              ∙ ap (of_int binary64 w64) e))
+
+pub float_to_int : (k : Coding) (t : Float) (s : Size) (d : Reg) (p : Xm)
+    → d.n < 16
+    → RealXm p
+    → Row k (Op.FloatToInt t s d p)
+unfolding conversions SimdConvert.run Insn.run
+float_to_int k Float.F32 Size.S32 d p td tp E on c pc r m d' h fr z =
+    move_ran (xm binary32 p) (to_gpr d.n) (λ a. to_int binary32 w32 (truncate w32 a)) c z
+      λ a ea ez. ends (encoding k) c ez (
+        Wp_weaken
+          (Wp-convertToGpr (encoding k) _ (lowest k p) _ _ (lowest_shape k _ p) (lowest_round k p)
+            refl refl h (IsRegister-ofNumber td) (reads_lowest k binary32 p h fr tp ea)
+            λ M w e.
+              to_int_at binary32 M w32 w
+              ∙ sym (to_int_is binary32 w32 _ (toNat_lt w))
+              ∙ ap (to_int binary32 w32) e)
+          λ _ r' m'. Represents_of_eq (as_encoded_of_same_high (encoding k) c _ refl))
+float_to_int k Float.F32 Size.S64 d p td tp E on c pc r m d' h fr z =
+    move_ran (xm binary32 p) (to_gpr d.n) (λ a. to_int binary32 w64 (truncate w32 a)) c z
+      λ a ea ez. ends (encoding k) c ez (
+        Wp_weaken
+          (Wp-convertToGpr (encoding k) _ (lowest k p) _ _ (lowest_shape k _ p) (lowest_round k p)
+            refl refl h (IsRegister-ofNumber td) (reads_lowest k binary32 p h fr tp ea)
+            λ M w e.
+              to_int_at binary32 M w64 w
+              ∙ sym (to_int_is binary32 w64 _ (toNat_lt w))
+              ∙ ap (to_int binary32 w64) e)
+          λ _ r' m'. Represents_of_eq (as_encoded_of_same_high (encoding k) c _ refl))
+float_to_int k Float.F64 Size.S32 d p td tp E on c pc r m d' h fr z =
+    move_ran (xm binary64 p) (to_gpr d.n) (λ a. to_int binary64 w32 (truncate w64 a)) c z
+      λ a ea ez. ends (encoding k) c ez (
+        Wp_weaken
+          (Wp-convertToGpr (encoding k) _ (lowest k p) _ _ (lowest_shape k _ p) (lowest_round k p)
+            refl refl h (IsRegister-ofNumber td) (reads_lowest k binary64 p h fr tp ea)
+            λ M w e.
+              to_int_at binary64 M w32 w
+              ∙ sym (to_int_is binary64 w32 _ (toNat_lt w))
+              ∙ ap (to_int binary64 w32) e)
+          λ _ r' m'. Represents_of_eq (as_encoded_of_same_high (encoding k) c _ refl))
+float_to_int k Float.F64 Size.S64 d p td tp E on c pc r m d' h fr z =
+    move_ran (xm binary64 p) (to_gpr d.n) (λ a. to_int binary64 w64 (truncate w64 a)) c z
+      λ a ea ez. ends (encoding k) c ez (
+        Wp_weaken
+          (Wp-convertToGpr (encoding k) _ (lowest k p) _ _ (lowest_shape k _ p) (lowest_round k p)
+            refl refl h (IsRegister-ofNumber td) (reads_lowest k binary64 p h fr tp ea)
+            λ M w e.
+              to_int_at binary64 M w64 w
+              ∙ sym (to_int_is binary64 w64 _ (toNat_lt w))
+              ∙ ap (to_int binary64 w64) e)
+          λ _ r' m'. Represents_of_eq (as_encoded_of_same_high (encoding k) c _ refl))
+
+pub float_to_float : (k : Coding) (t : Float) (d x : Vreg) (p : Xm)
+    → d.n < 16
+    → x.n < 16
+    → RealXm p
+    → Tied k d x
+    → Row k (Op.FloatToFloat t d x p)
+unfolding conversions
+float_to_float k Float.F32 d x p td tx tp tie E on c pc r m d' h fr z =
+    scalar_inv binary32 d x (xm binary64 p) (λ a b. to_format binary32 (truncate w64 b)) c z
+      λ b eb ez. ends (encoding k) c ez (
+        Wp_convert_scalar (encoding k) S.IeeePrecision.double S.IeeePrecision.single _ (lanes p) _ _
+          (scalar_ops k _ d x p tie) (scalar_round k d x p) refl h fr (tv d td) (tv x tx)
+          (reads_float (encoding k) binary64 p h fr tp eb)
+          λ M w e.
+            ap toNat (zext_self _)
+            ∙ to_format_at binary32 M w
+            ∙ sym (to_format_is binary32 _ (toNat_lt w))
+            ∙ ap (to_format binary32) e)
+float_to_float k Float.F64 d x p td tx tp tie E on c pc r m d' h fr z =
+    scalar_inv binary64 d x (xm binary32 p) (λ a b. to_format binary64 (truncate w32 b)) c z
+      λ b eb ez. ends (encoding k) c ez (
+        Wp_convert_scalar (encoding k) S.IeeePrecision.single S.IeeePrecision.double _ (lanes p) _ _
+          (scalar_ops k _ d x p tie) (scalar_round k d x p) refl h fr (tv d td) (tv x tx)
+          (reads_float (encoding k) binary32 p h fr tp eb)
+          λ M w e.
+            ap toNat (zext_self _)
+            ∙ to_format_at binary64 M w
+            ∙ sym (to_format_is binary64 _ (toNat_lt w))
+            ∙ ap (to_format binary64) e)

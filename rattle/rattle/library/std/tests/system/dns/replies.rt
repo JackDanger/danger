@@ -1,0 +1,73 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a made-up name server says.
+
+const IPV4: u8 = 1;
+const ALIAS: u8 = 5;
+const IPV6: u8 = 28;
+
+const LONG_ADDRESS: [u8; 16] = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+/// A pointer to the question's name.
+const ASKED: [u8; 2] = [0xc0, 12];
+
+fn record(name: &[u8], kind: u8, data: &[u8]) -> Vec<u8> {
+    [name, &[0, kind, 0, 1, 0, 0, 0, 60, 0, data.len() as u8], data].concat()
+}
+
+fn message(question: &[u8], flags: [u8; 2], records: &[Vec<u8>]) -> Vec<u8> {
+    let mut bytes = question.to_vec();
+    (bytes[2], bytes[3], bytes[7]) = (flags[0], flags[1], records.len() as u8);
+    for record in records {
+        bytes.extend_from_slice(record);
+    }
+    bytes
+}
+
+/// The first label chooses what the server does.
+pub fn replies(question: &[u8], is_stream: bool) -> Vec<Vec<u8>> {
+    let (label, kind) = (&question[13..13 + question[12] as usize], question[question.len() - 3]);
+    let address: &[u8] = if kind == IPV4 { &[10, 0, 0, 1] } else { &LONG_ADDRESS };
+    let found = message(question, [0x81, 0x80], &[record(&ASKED, kind, address)]);
+    let after_question = [0xc0, question.len() as u8];
+    let domain = &question[13 + label.len()..];
+    let (is_alone, is_in_first_domain) = (domain[0] == 0, domain.starts_with(b"\x01a"));
+    match label {
+        b"both" => vec![found],
+        b"four" if kind == IPV6 => vec![message(question, [0x81, 0x80], &[])],
+        b"four" => vec![found],
+        b"short" if question.len() < 30 => vec![message(question, [0x81, 0x83], &[])],
+        b"short" => vec![found],
+        b"alias" => {
+            let alias = record(&ASKED, ALIAS, b"\x01X\x00");
+            let records = [alias, record(b"\x01y\x00", kind, address), record(b"\x01x\x00", kind, address)];
+            vec![message(question, [0x81, 0x80], &records)]
+        }
+        b"mixed" => {
+            let records = [record(&ASKED, IPV4, &[10, 0, 0, 2]), record(&ASKED, IPV6, &[1; 16])];
+            vec![message(question, [0x81, 0x80], &records)]
+        }
+        b"half" if kind == IPV6 => Vec::new(),
+        b"half" => vec![found],
+        b"long" if is_stream => vec![found],
+        b"long" => vec![message(question, [0x83, 0x80], &[])],
+        b"forged" => {
+            let mut other_id = found.clone();
+            other_id[0] ^= 1;
+            let mut other_name = found.clone();
+            other_name[13] = b'x';
+            vec![other_id, other_name, question.to_vec(), Vec::new(), message(question, [0x81, 0x83], &[])]
+        }
+        b"loop" => vec![message(question, [0x81, 0x80], &[record(&after_question, kind, address)])],
+        b"cut" => vec![found[..found.len() - 1].to_vec()],
+        b"failing" => vec![message(question, [0x81, 0x82], &[])],
+        b"silent" => Vec::new(),
+        b"fails-first" if is_in_first_domain => vec![message(question, [0x81, 0x82], &[])],
+        b"refused-first" if is_in_first_domain => vec![message(question, [0x81, 0x85], &[])],
+        b"lost-first" | b"alone" if is_in_first_domain => Vec::new(),
+        b"fails-first" | b"refused-first" | b"lost-first" if !is_alone => vec![found],
+        b"alone" if is_alone => vec![found],
+        _ => vec![message(question, [0x81, 0x83], &[])],
+    }
+}

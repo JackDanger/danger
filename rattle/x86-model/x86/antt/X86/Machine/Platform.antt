@@ -1,0 +1,102 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- State outside processors and memory: model-specific registers (MSRs), which processors may share,
+-- a clock per processor, and interrupt messages and TLB shootdowns on their way. Port input and
+-- output are left open for devices.
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{invlpgbPassesIssuer, invlpgbPassesTarget, startupUnordered}
+use X86.Config.Config.{Config, CpuModel-apicId, MsrScope}
+use X86.Config.Profile
+use X86.Init.{
+  Bool, DecidableEq, Fin, List, Nat, Option, addNat, eqBits, eqFin, false, none, ofDiscrete, some,
+  !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌||◌,
+}
+use X86.State.Apic.{ApicMessage, ApicSignal, ApicSignal-boots, Destination-includes, eqApicSignal}
+use X86.State.Translation.{TlbFlush}
+use X86.Std.Fin
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+
+-- The unit that holds a copy of a model-specific register.
+pub data MsrOwner (n : Nat) : Type 0 where
+  processor : (i : Fin n) → MsrOwner n
+  core : (k : Nat) → MsrOwner n
+  socket : (k : Nat) → MsrOwner n
+
+instance abbrev pub eqMsrOwner : {n : Nat} → DecidableEq (MsrOwner n)
+eqMsrOwner = ofDiscrete (hlevel (Fin.discreteFin, Nat.discreteNat))
+
+pub record PendingShootdown (n : Nat) : Type 0 where
+  pub issuer : Fin n
+  pub target : Fin n
+  pub request : TlbFlush
+  -- Only stale pages are left to drop.
+  pub expired : Bool
+
+-- What lets the shootdown pass the buffered stores of processor `i`.
+unfoldable pub PendingShootdown-passing : {n : Nat} (x : PendingShootdown n) (i : Fin n) → Choice
+PendingShootdown-passing x i = if i == x.issuer then invlpgbPassesIssuer else invlpgbPassesTarget
+
+pub record Platform (n : Nat) : Type 0 where
+  pub msr : Table (MsrOwner n) (Table (Bits 32) (Bits 64))
+  pub time : Table (Fin n) Nat
+  -- Signals on their way, with their targets, oldest first.
+  pub inFlight : List (Fin n × ApicSignal)
+  pub shootdowns : List (PendingShootdown n)
+
+unfoldable pub owner : {n : Nat} (cfg : Config n) (i : Fin n) → MsrScope → MsrOwner n
+owner cfg i MsrScope.processor = processor i
+owner cfg i MsrScope.core = core (cfg.topology.core i)
+owner cfg i MsrScope.socket = socket (cfg.topology.socket (cfg.topology.core i))
+
+unfoldable pub getMsr :
+    {n : Nat} (cfg : Config n) (s : Platform n) (i : Fin n) (index : Bits 32) → Option (Bits 64)
+getMsr cfg s i index =
+    Option.map (λ scope. Table.get (Table.get s.msr (owner cfg i scope)) index) (cfg.msrScope index)
+
+unfoldable pub setMsr :
+    {n : Nat} (cfg : Config n) (s : Platform n) (i : Fin n) (index : Bits 32) (v : Bits 64)
+    → Platform n
+setMsr cfg s i index v = elim (cfg.msrScope index) [
+  | some scope ↦
+      let h = owner cfg i scope in
+      record s { msr = Table.set s.msr h (Table.set (Table.get s.msr h) index v) }
+  | none ↦ s
+]
+
+unfoldable pub targets : {n : Nat} (cfg : Config n) (m : ApicMessage) → List (Fin n × ApicSignal)
+targets {n} cfg m =
+    List.map (λ i. (i, m.signal))
+      (List.filter (λ i. Destination-includes (CpuModel-apicId (cfg.cpu i)) m.dest)
+        (List.finRange n))
+
+unfoldable pub post : {n : Nat} (s : Platform n) (signals : List (Fin n × ApicSignal)) → Platform n
+post s signals = record s { inFlight = s.inFlight ++ signals }
+
+-- Whether `m` may reach processor `i` ahead of the signals sent `before` it. INIT may always
+-- pass a startup signal.
+unfoldable pub mayArrive :
+    {n : Nat} (cfg : Config n) (before : List (Fin n × ApicSignal)) (i : Fin n) (m : ApicSignal)
+    → Bool
+mayArrive cfg before i m =
+    Profile.allows cfg.profile startupUnordered
+    || ! ApicSignal-boots m
+    || List.all before λ x. x.0 != i || (m == ApicSignal.init && ApicSignal-boots x.1)
+
+unfoldable pub startShootdown : {n : Nat} (s : Platform n) (i : Fin n) (f : TlbFlush) → Platform n
+startShootdown {n} s i f = record s {
+  shootdowns =
+      s.shootdowns
+      ++ List.map (λ j. record { issuer = i; target = j; request = f; expired = false })
+          (List.finRange n);
+}
+
+unfoldable pub shootdownPending : {n : Nat} (s : Platform n) (i : Fin n) → Bool
+shootdownPending s i = List.any s.shootdowns λ x. x.issuer == i
+
+unfoldable pub tick : {n : Nat} (s : Platform n) (i : Fin n) → Platform n
+tick s i = record s { time = Table.set s.time i (Table.get s.time i + 1) }

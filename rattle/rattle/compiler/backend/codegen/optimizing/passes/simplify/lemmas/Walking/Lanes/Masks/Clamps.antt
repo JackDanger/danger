@@ -1,0 +1,664 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Sums and differences held to the range of their width, and magnitudes, from the lines that make
+-- them.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, min, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.lanes_theory.specs.Lane use lane, per, result
+from Rattle.lanes_theory.specs.Lemmas.Bits use
+    Each-and, Each-or, Each-xor, blend, is_false, is_true, lane_and, lane_and_not, lane_or,
+    lane_xor, negative, not_is_xor
+from Rattle.lanes_theory.specs.Lemmas.Each use lane-Each, lane_test, word_lanewise
+from Rattle.lanes_theory.specs.Lemmas.Moving use lane-zero
+from Rattle.lanes_theory.specs.Lemmas.Signed.Clamping use
+    lane-AddClamped, lane-AddClampedSigned, lane-Magnitude, lane-SubClamped, lane-SubClampedSigned
+from Rattle.lanes_theory.specs.Lemmas.Signed.Wraps use
+    add_lane, differ, difference_of, gap, msb_and, msb_xor, subtract_lane, sum_of
+from Rattle.lanes_theory.specs.Lemmas.Words use lane-cut, lane-lt, lane_splat, lanes_decide
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Lanes use on_lanes
+from Rattle.mid.specs.Meaning use operand
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp, Cond, LaneOp, Operand, VectorOp
+from Rattle.simplify.specs.Lemmas.Walking.Lanes.Masks.Extremes use lane_top, top_fits
+from Rattle.simplify.specs.Walk.Told use Live, out_of
+from Rattle.simplify.specs.Walk.Told.Clamps use
+    Beside, BlendOf, Blended, Complement, IsEnd, Made, MadeAt, Offered, XorOf
+from Rattle.simplify.specs.Walk.Told.Units use Defined, IsWord, SameIf, SameWord, top_bit
+from Rattle.simplify.types use
+    walk-lanes-Line as Line, walk-lanes-choosing-clamped-Blend as Blend, walk-state-Walk as Walk
+from Rattle.wide_run.specs.Run use Floats
+from RattleIntegers.Integer use negsuc
+from RattleLemmas.Lanes use ones_if
+from RattleLemmas.Proofs.Tests use Passes-leb, Passes-ltb, Passes-not-leb, Passes-not-ltb
+from RattleLemmas.Proofs.Widths use to_ℤ-negsuc, to_ℤ-pos, two-pow-bits
+from RattleLemmas.Proofs.Words use truncate-lt
+from RattleLemmas.Widths use Width as W, bits, sign_place, to_ℤ, w64
+from RattleLemmas.Words use sign_bit, truncate
+from native.Bits use bit_xor-lt-two-pow, bit_xor_comm, two-pow-pos
+from native.Bool use leb, ltb
+from native.Decide use dec_lt
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+either_lt : (t : Bool) (x y n : ℕ) → x < n → y < n → cond t x y < n
+either_lt true x y n h k = h
+either_lt false x y n h k = k
+
+pub choose_lane : (φ : Floats) (c : Cond) (w : Width) (a b i : ℕ)
+    → i < per w
+    → lane w (result φ (LaneOp.Choose c) w a b) i
+      ≡ cond (compare c (width w) (lane w a i) (lane w b i)) (lane w a i) (lane w b i)
+unfolding on_lanes
+choose_lane φ c w a b i h =
+    word_lanewise w (λ x y. cond (compare c (width w) x y) x y) a b i h
+    ∙ mod-eq_of_lt (
+        either_lt (compare c (width w) (lane w a i) (lane w b i)) _ _ _ (lane-lt w a i)
+          (lane-lt w b i))
+
+-- ---- the lanes of a word with each bit flipped
+lane_ones : (u : Width) (i : ℕ) → i < per u → lane u (2 ^ 64 - 1) i ≡ 2 ^ bits (width u) - 1
+lane_ones Width.W8 i h = lane_splat Width.W8 255 i h
+lane_ones Width.W16 i h = lane_splat Width.W16 65535 i h
+lane_ones Width.W32 i h = lane_splat Width.W32 4294967295 i h
+lane_ones Width.W64 i h = lane_splat Width.W64 18446744073709551615 i h
+
+pub lane_not : (u : Width) (c i : ℕ)
+    → c < 2 ^ 64
+    → i < per u
+    → lane u (2 ^ 64 - 1 - c) i ≡ 2 ^ bits (width u) - 1 - lane u c i
+lane_not u c i small h =
+    ap (λ (n : ℕ). lane u n i) (not_is_xor 64 c small)
+    ∙ lane_xor u c (2 ^ 64 - 1) i
+    ∙ ap (bit_xor (lane u c i)) (lane_ones u i h)
+    ∙ sym (not_is_xor (bits (width u)) (lane u c i) (lane-lt u c i))
+
+lane_flipped : (u : Width) (a n i : ℕ)
+    → n ≡ 2 ^ 64 - 1 - truncate w64 a
+    → i < per u
+    → lane u n i ≡ 2 ^ bits (width u) - 1 - lane u a i
+lane_flipped u a n i is h = rw is (
+    lane_not u (truncate w64 a) i (truncate-lt w64 a) h
+    ∙ ap (λ (v : ℕ). 2 ^ bits (width u) - 1 - v) (lane-cut u a i h))
+
+-- ---- a + min(b, !a)
+sum_to_top : (w : W) (x y : ℕ)
+    → x < 2 ^ bits w
+    → y < 2 ^ bits w
+    → truncate w (bin BinOp.Add w x (cond (ltb y (2 ^ bits w - 1 - x)) y (2 ^ bits w - 1 - x)))
+      ≡ min (x + y) (2 ^ bits w - 1)
+unfolding bin
+sum_to_top w x y hx hy =
+    let n = 2 ^ bits w - 1 - x in
+    elim (dec_lt y n) [
+      | yes l ↦
+          let fits : x + y < 2 ^ bits w = omega in
+          rw (is_true (ltb y n) (Passes-ltb y n l), mod-eq_of_lt fits, mod-eq_of_lt fits) omega
+      | no g ↦
+          let fits : x + n < 2 ^ bits w = omega in
+          rw (is_false (ltb y n) (Passes-not-ltb y n omega), mod-eq_of_lt fits, mod-eq_of_lt fits)
+            omega
+    ]
+
+sum_to_top_back : (w : W) (x y : ℕ)
+    → x < 2 ^ bits w
+    → y < 2 ^ bits w
+    → truncate w (bin BinOp.Add w x (cond (ltb (2 ^ bits w - 1 - x) y) (2 ^ bits w - 1 - x) y))
+      ≡ min (x + y) (2 ^ bits w - 1)
+unfolding bin
+sum_to_top_back w x y hx hy =
+    let n = 2 ^ bits w - 1 - x in
+    elim (dec_lt n y) [
+      | yes l ↦
+          let fits : x + n < 2 ^ bits w = omega in
+          rw (is_true (ltb n y) (Passes-ltb n y l), mod-eq_of_lt fits, mod-eq_of_lt fits) omega
+      | no g ↦
+          let fits : x + y < 2 ^ bits w = omega in
+          rw (is_false (ltb n y) (Passes-not-ltb n y omega), mod-eq_of_lt fits, mod-eq_of_lt fits)
+            omega
+    ]
+
+pub add_least : (φ : Floats) (u : Width) (a y n : ℕ)
+    → n ≡ 2 ^ 64 - 1 - truncate w64 a
+    → result φ (LaneOp.Each BinOp.Add) u a (result φ (LaneOp.Choose Cond.Ult) u y n)
+      ≡ result φ (LaneOp.Vector VectorOp.AddClamped) u a y
+unfolding compare
+add_least φ u a y n is = lanes_decide u _ _ (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+    lane-Each φ BinOp.Add u a (result φ (LaneOp.Choose Cond.Ult) u y n) i h
+    ∙ rw (choose_lane φ Cond.Ult u y n i h, lane_flipped u a n i is h)
+        (sum_to_top (width u) (lane u a i) (lane u y i) (lane-lt u a i) (lane-lt u y i))
+    ∙ sym (lane-AddClamped φ u a y i h)
+
+pub add_least_back : (φ : Floats) (u : Width) (a y n : ℕ)
+    → n ≡ 2 ^ 64 - 1 - truncate w64 a
+    → result φ (LaneOp.Each BinOp.Add) u a (result φ (LaneOp.Choose Cond.Ult) u n y)
+      ≡ result φ (LaneOp.Vector VectorOp.AddClamped) u a y
+unfolding compare
+add_least_back φ u a y n is = lanes_decide u _ _ (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+    lane-Each φ BinOp.Add u a (result φ (LaneOp.Choose Cond.Ult) u n y) i h
+    ∙ rw (choose_lane φ Cond.Ult u n y i h, lane_flipped u a n i is h)
+        (sum_to_top_back (width u) (lane u a i) (lane u y i) (lane-lt u a i) (lane-lt u y i))
+    ∙ sym (lane-AddClamped φ u a y i h)
+
+-- ---- max(a, b) - b
+most_less : (w : W) (x y : ℕ)
+    → x < 2 ^ bits w
+    → y < 2 ^ bits w
+    → truncate w (bin BinOp.Sub w (cond (ltb y x) x y) y) ≡ x - y
+unfolding bin
+most_less w x y hx hy = elim (dec_lt y x) [
+  | yes l ↦
+      rw (is_true (ltb y x) (Passes-ltb y x l), gap (2 ^ bits w) x y omega hx) (mod-eq_of_lt omega)
+  | no g ↦
+      let none : y - y ≡ x - y = omega in
+      rw (is_false (ltb y x) (Passes-not-ltb y x omega), gap (2 ^ bits w) y y omega hy, none)
+        (mod-eq_of_lt omega)
+]
+
+most_less_back : (w : W) (x y : ℕ)
+    → x < 2 ^ bits w
+    → y < 2 ^ bits w
+    → truncate w (bin BinOp.Sub w (cond (ltb x y) y x) y) ≡ x - y
+unfolding bin
+most_less_back w x y hx hy = elim (dec_lt x y) [
+  | yes l ↦
+      let none : y - y ≡ x - y = omega in
+      rw (is_true (ltb x y) (Passes-ltb x y l), gap (2 ^ bits w) y y omega hy, none)
+        (mod-eq_of_lt omega)
+  | no g ↦
+      rw (is_false (ltb x y) (Passes-not-ltb x y omega), gap (2 ^ bits w) x y omega hx)
+        (mod-eq_of_lt omega)
+]
+
+pub sub_most : (φ : Floats) (u : Width) (a b : ℕ)
+    → result φ (LaneOp.Each BinOp.Sub) u (result φ (LaneOp.Choose Cond.Ugt) u a b) b
+      ≡ result φ (LaneOp.Vector VectorOp.SubClamped) u a b
+unfolding compare
+sub_most φ u a b = lanes_decide u _ _ (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+    lane-Each φ BinOp.Sub u (result φ (LaneOp.Choose Cond.Ugt) u a b) b i h
+    ∙ rw (choose_lane φ Cond.Ugt u a b i h)
+        (most_less (width u) (lane u a i) (lane u b i) (lane-lt u a i) (lane-lt u b i))
+    ∙ sym (lane-SubClamped φ u a b i h)
+
+pub sub_most_back : (φ : Floats) (u : Width) (a b : ℕ)
+    → result φ (LaneOp.Each BinOp.Sub) u (result φ (LaneOp.Choose Cond.Ugt) u b a) b
+      ≡ result φ (LaneOp.Vector VectorOp.SubClamped) u a b
+unfolding compare
+sub_most_back φ u a b = lanes_decide u _ _ (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+    lane-Each φ BinOp.Sub u (result φ (LaneOp.Choose Cond.Ugt) u b a) b i h
+    ∙ rw (choose_lane φ Cond.Ugt u b a i h)
+        (most_less_back (width u) (lane u a i) (lane u b i) (lane-lt u a i) (lane-lt u b i))
+    ∙ sym (lane-SubClamped φ u a b i h)
+
+-- ---- max(0 - a, a)
+negated_zero : (w : W) → truncate w (bin BinOp.Sub w 0 0) ≡ 0
+unfolding bin
+negated_zero w =
+    let some_bits = two-pow-pos (bits w) in
+    rw (gap (2 ^ bits w) 0 0 omega some_bits) (mod-eq_of_lt some_bits)
+
+cond_same : (t : Bool) (x : ℕ) → cond t x x ≡ x
+cond_same true x = refl
+cond_same false x = refl
+
+negated :
+    (w : W) (x : ℕ) → 0 < x → x < 2 ^ bits w → truncate w (bin BinOp.Sub w 0 x) ≡ 2 ^ bits w - x
+unfolding bin
+negated w x l h =
+    let fits : 2 ^ bits w - x < 2 ^ bits w = omega in
+    let same : 0 + 2 ^ bits w - x ≡ 2 ^ bits w - x = omega in
+    rw (same, mod-eq_of_lt fits, mod-eq_of_lt fits) refl
+
+magnitude_lane : (w : W) (x : ℕ)
+    → x < 2 ^ bits w
+    → cond
+        (compare Cond.Sgt w (truncate w (bin BinOp.Sub w 0 x)) x)
+        (truncate w (bin BinOp.Sub w 0 x))
+        x
+      ≡ cond (sign_bit w x) (2 ^ bits w - x) x
+unfolding compare
+magnitude_lane w x h =
+    let double = two-pow-bits w in
+    let H = 2 ^ sign_place w in
+    let some_top = two-pow-pos (sign_place w) in
+    elim (dec_lt x H) [
+      | yes low ↦
+          let plain = is_false (leb H x) (Passes-not-leb H x low) in
+          elim (dec_lt 0 x) [
+            | yes positive ↦
+                let above : 2 ^ bits w - x ≡ 2 ^ bits w - suc (x - 1) = omega in
+                rw (negated w x positive h, plain, above, to_ℤ-negsuc w (x - 1) omega,
+                    to_ℤ-pos w x low)
+                  refl
+            | no none ↦
+                let zero : x ≡ 0 = omega in
+                let same : truncate w (bin BinOp.Sub w 0 0) ≡ 0 = negated_zero w in
+                rw (plain, zero, same, to_ℤ-pos w 0 some_top) refl
+          ]
+      | no high ↦
+          let top = is_true (leb H x) (Passes-leb H x omega) in
+          let positive : 0 < x = omega in
+          let back : x ≡ 2 ^ bits w - suc (2 ^ bits w - x - 1) = omega in
+          let signed : to_ℤ w x ≡ negsuc (2 ^ bits w - x - 1) =
+            ap (to_ℤ w) back ∙ to_ℤ-negsuc w (2 ^ bits w - x - 1) omega in
+          elim (dec_lt H x) [
+            | yes above ↦
+                rw (negated w x positive h, top, signed, to_ℤ-pos w (2 ^ bits w - x) omega) refl
+            | no at_top ↦
+                let same : 2 ^ bits w - x ≡ x = omega in
+                rw (negated w x positive h, top, same) (cond_same _ x)
+          ]
+    ]
+
+pub choose_negated : (φ : Floats) (u : Width) (a m : ℕ)
+    → m ≡ result φ (LaneOp.Each BinOp.Sub) u 0 a
+    → result φ (LaneOp.Choose Cond.Sgt) u m a ≡ result φ (LaneOp.Vector VectorOp.Magnitude) u a a
+choose_negated φ u a m is = lanes_decide u _ _ (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+    let x = lane u a i in
+    let n : lane u m i ≡ truncate (width u) (bin BinOp.Sub (width u) 0 x) =
+      rw is (lane-Each φ BinOp.Sub u 0 a i h ∙ rw (lane-zero u i) refl) in
+    choose_lane φ Cond.Sgt u m a i h
+    ∙ rw n (magnitude_lane (width u) x (lane-lt u a i))
+    ∙ sym (lane-Magnitude φ u a a i h)
+
+-- ---- a blend by the sign of each lane
+pub sign_mask : (φ : Floats) (u : Width) (a m i : ℕ)
+    → m ≡ result φ (LaneOp.Test Cond.Sgt) u 0 a
+    → i < per u
+    → lane u m i ≡ ones_if (width u) (sign_bit (width u) (lane u a i))
+sign_mask φ u a m i is h = rw is (
+    lane_test φ Cond.Sgt u 0 a i h
+    ∙ ap (ones_if (width u)) (rw (lane-zero u i) (negative u (lane u a i) (lane-lt u a i))))
+
+pub blend_word : (φ : Floats) (u v₁ v₂ v₃ : Width) (a x y m i : ℕ)
+    → m ≡ result φ (LaneOp.Test Cond.Sgt) u 0 a
+    → i < per u
+    → lane u
+        (result φ
+          (LaneOp.Each BinOp.Or)
+          v₁
+          (result φ (LaneOp.Each BinOp.And) v₂ m x)
+          (result φ (LaneOp.Vector VectorOp.AndNot) v₃ m y))
+        i
+      ≡ cond (sign_bit (width u) (lane u a i)) (lane u x i) (lane u y i)
+blend_word φ u v₁ v₂ v₃ a x y m i is h =
+    let t = sign_bit (width u) (lane u a i) in
+    let kept = result φ (LaneOp.Each BinOp.And) v₂ m x in
+    let rest = result φ (LaneOp.Vector VectorOp.AndNot) v₃ m y in
+    let mask : lane u m i ≡ ones_if (width u) t = sign_mask φ u a m i is h in
+    let left : lane u kept i ≡ bit_and (ones_if (width u) t) (lane u x i) =
+      ap (λ (n : ℕ). lane u n i) (Each-and φ v₂ m x)
+      ∙ lane_and u (truncate w64 m) (truncate w64 x) i
+      ∙ ap₂ bit_and (lane-cut u m i h ∙ mask) (lane-cut u x i h) in
+    let right : lane u rest i
+        ≡ bit_and (2 ^ bits (width u) - 1 - ones_if (width u) t) (lane u y i) =
+      lane_and_not φ u v₃ m y i h
+      ∙ ap (λ (n : ℕ). bit_and (2 ^ bits (width u) - 1 - n) (lane u y i)) mask in
+    ap (λ (n : ℕ). lane u n i) (Each-or φ v₁ kept rest)
+    ∙ lane_or u (truncate w64 kept) (truncate w64 rest) i
+    ∙ ap₂ bit_or (lane-cut u kept i h ∙ left) (lane-cut u rest i h ∙ right)
+    ∙ blend (width u) t _ _ (lane-lt u x i) (lane-lt u y i)
+
+-- ---- the rules
+pub same_then : (w : Walk) (l m n : Line) → SameWord w l m → SameWord w m n → SameWord w l n
+same_then w l m n p q = record {
+  left = q.left;
+  right = q.right;
+  scope = λ fs sc told pre. q.scope fs sc told (p.scope fs sc told pre);
+  word = λ fs sc told pre area ρ ρ' ε μ under.
+      p.word fs sc told pre area ρ ρ' ε μ under
+      ∙ q.word fs sc told (p.scope fs sc told pre) area ρ ρ' ε μ under;
+}
+
+pub offered : (w : Walk) (l : Line) (op : VectorOp) (u : Width) (a b : Operand) (r : Option Line)
+    → Offered op u a b r
+    → SameWord w l (record { op = LaneOp.Vector op; w = u; lhs = a; rhs = b })
+    → SameIf w l r
+offered w l op u a b Option.none o s = tt
+offered w l op u a b (Option.some n) o s = rw o s
+
+-- an exclusive or with all ones flips each bit
+pub complement_of : (w : Walk) (x a : Operand) (l : Line)
+    → Made w (LaneOp.Each BinOp.Xor) x (Option.some l)
+    → l.lhs ≡ a
+    → IsWord w l.rhs (2 ^ 64 - 1)
+    → Complement w x a
+complement_of w x a l made same ones fs sc told pre area ρ ρ' ε m under =
+    let e = rw made.0 at (made.1.2 fs sc told pre area ρ ρ' ε m under) in
+    let o = ones fs sc told (made.1.1.1 fs sc told pre) area ρ ρ' ε m under in
+    e
+    ∙ rw (o, same)
+        (Each-xor m.space.floats l.w (operand ρ' a) (2 ^ 64 - 1)
+          ∙ sym (not_is_xor 64 (truncate w64 (operand ρ' a)) (truncate-lt w64 _)))
+
+pub xor_of : (w : Walk) (x a b : Operand) (l : Line)
+    → Made w (LaneOp.Each BinOp.Xor) x (Option.some l)
+    → ((l.lhs ≡ a) × (l.rhs ≡ b)) ⊎ ((l.lhs ≡ b) × (l.rhs ≡ a))
+    → XorOf w x a b
+xor_of w x a b l made (inl e) fs sc told pre area ρ ρ' ε m under =
+    let φ = m.space.floats in
+    let word = rw (made.0, e.0, e.1) at (made.1.2 fs sc told pre area ρ ρ' ε m under) in
+    word
+    ∙ Each-xor φ l.w (operand ρ' a) (operand ρ' b)
+    ∙ sym (Each-xor φ Width.W64 (operand ρ' a) (operand ρ' b))
+xor_of w x a b l made (inr e) fs sc told pre area ρ ρ' ε m under =
+    let φ = m.space.floats in
+    let word = rw (made.0, e.0, e.1) at (made.1.2 fs sc told pre area ρ ρ' ε m under) in
+    word
+    ∙ Each-xor φ l.w (operand ρ' b) (operand ρ' a)
+    ∙ bit_xor_comm (truncate w64 (operand ρ' b)) (truncate w64 (operand ρ' a))
+    ∙ sym (Each-xor φ Width.W64 (operand ρ' a) (operand ρ' b))
+
+-- a + min(b, !a), and a + min(!a, b)
+pub sum_right : (w : Walk) (l least : Line)
+    → l.op ≡ LaneOp.Each BinOp.Add
+    → Live (out_of w) l.lhs
+    → MadeAt w (LaneOp.Choose Cond.Ult) l.w l.rhs (Option.some least)
+    → Complement w least.rhs l.lhs
+    → SameWord w l
+        (record { op = LaneOp.Vector VectorOp.AddClamped; w = l.w; lhs = l.lhs; rhs = least.lhs })
+sum_right w l least add live made flipped = record {
+  left = live;
+  right = made.2.0.0;
+  scope = λ fs sc told pre. (pre.0, made.2.0.1 fs sc told pre.1);
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let e = rw (made.1, made.0) at (made.2.2 fs sc told pre.1 area ρ ρ' ε m under) in
+      let n = flipped fs sc told (made.2.1.1 fs sc told pre.1) area ρ ρ' ε m under in
+      ap some (
+        rw (add, e)
+          (add_least m.space.floats l.w (operand ρ' l.lhs) (operand ρ' least.lhs)
+            (operand ρ' least.rhs) n));
+}
+
+pub sum_left : (w : Walk) (l least : Line)
+    → l.op ≡ LaneOp.Each BinOp.Add
+    → Live (out_of w) l.lhs
+    → MadeAt w (LaneOp.Choose Cond.Ult) l.w l.rhs (Option.some least)
+    → Complement w least.lhs l.lhs
+    → SameWord w l
+        (record { op = LaneOp.Vector VectorOp.AddClamped; w = l.w; lhs = l.lhs; rhs = least.rhs })
+sum_left w l least add live made flipped = record {
+  left = live;
+  right = made.2.1.0;
+  scope = λ fs sc told pre. (pre.0, made.2.1.1 fs sc told pre.1);
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let e = rw (made.1, made.0) at (made.2.2 fs sc told pre.1 area ρ ρ' ε m under) in
+      let n = flipped fs sc told (made.2.0.1 fs sc told pre.1) area ρ ρ' ε m under in
+      ap some (
+        rw (add, e)
+          (add_least_back m.space.floats l.w (operand ρ' l.lhs) (operand ρ' least.rhs)
+            (operand ρ' least.lhs) n));
+}
+
+-- max(a, b) - b
+pub clamped_difference : (w : Walk) (l most : Line) (a : Operand)
+    → l.op ≡ LaneOp.Each BinOp.Sub
+    → Live (out_of w) l.rhs
+    → MadeAt w (LaneOp.Choose Cond.Ugt) l.w l.lhs (Option.some most)
+    → Beside most l.rhs (Option.some a)
+    → SameWord w l
+        (record { op = LaneOp.Vector VectorOp.SubClamped; w = l.w; lhs = a; rhs = l.rhs })
+clamped_difference w l most a sub live made (inl first) = record {
+  left = rw (← first.1) made.2.1.0;
+  right = live;
+  scope = λ fs sc told pre. (rw (← first.1) (made.2.1.1 fs sc told pre.0), pre.1);
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let e =
+        rw (made.1, made.0, first.0, first.1) at (made.2.2 fs sc told pre.0 area ρ ρ' ε m under) in
+      ap some (rw (sub, e) (sub_most_back m.space.floats l.w (operand ρ' a) (operand ρ' l.rhs)));
+}
+clamped_difference w l most a sub live made (inr second) = record {
+  left = rw (← second.1) made.2.0.0;
+  right = live;
+  scope = λ fs sc told pre. (rw (← second.1) (made.2.0.1 fs sc told pre.0), pre.1);
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let e =
+        rw (made.1, made.0, second.0, second.1) at
+          (made.2.2 fs sc told pre.0 area ρ ρ' ε m under) in
+      ap some (rw (sub, e) (sub_most m.space.floats l.w (operand ρ' a) (operand ρ' l.rhs)));
+}
+
+-- max(0 - a, a)
+pub magnitude_of : (w : Walk) (l negated_line : Line)
+    → l.op ≡ LaneOp.Choose Cond.Sgt
+    → Live (out_of w) l.rhs
+    → MadeAt w (LaneOp.Each BinOp.Sub) l.w l.lhs (Option.some negated_line)
+    → IsWord w negated_line.lhs 0
+    → negated_line.rhs ≡ l.rhs
+    → SameWord w l
+        (record { op = LaneOp.Vector VectorOp.Magnitude; w = l.w; lhs = l.rhs; rhs = l.rhs })
+magnitude_of w l n choose live made zero same = record {
+  left = live;
+  right = live;
+  scope = λ fs sc told pre. (pre.1, pre.1);
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let e = rw (made.1, made.0, same) at (made.2.2 fs sc told pre.0 area ρ ρ' ε m under) in
+      let z = zero fs sc told (made.2.0.1 fs sc told pre.0) area ρ ρ' ε m under in
+      ap some (
+        rw choose
+          (choose_negated m.space.floats l.w (operand ρ' l.rhs) (operand ρ' l.lhs) (rw z at e)));
+}
+
+-- ---- a blend, and the sums that a blend by their signs holds to the signed range
+pub blend_found : (w : Walk) (l kept rest test : Line)
+    → Made w (LaneOp.Each BinOp.And) l.lhs (Option.some kept)
+    → Made w (LaneOp.Vector VectorOp.AndNot) l.rhs (Option.some rest)
+    → Made w (LaneOp.Test Cond.Sgt) kept.lhs (Option.some test)
+    → kept.lhs ≡ rest.lhs
+    → IsWord w test.lhs 0
+    → BlendOf w l
+        (Option.some (record { w = test.w; on = test.rhs; kept = kept.rhs; rest = rest.rhs }))
+blend_found w l kept rest test k r t same zero = ((t.1.1.0,
+      λ fs sc told pre. t.1.1.1 fs sc told (k.1.0.1 fs sc told pre)),
+    k.1.1, r.1.1,
+    λ fs sc told pre area ρ ρ' ε m under i h.
+      let φ = m.space.floats in
+      let mask_has = k.1.0.1 fs sc told pre.0 in
+      let left = rw k.0 at (k.1.2 fs sc told pre.0 area ρ ρ' ε m under) in
+      let right = rw (r.0, ← same) at (r.1.2 fs sc told pre.1 area ρ ρ' ε m under) in
+      let z = zero fs sc told (t.1.0.1 fs sc told mask_has) area ρ ρ' ε m under in
+      let mask = rw (t.0, z) at (t.1.2 fs sc told mask_has area ρ ρ' ε m under) in
+      rw (left, right)
+        (blend_word φ test.w l.w kept.w rest.w (operand ρ' test.rhs) (operand ρ' kept.rhs)
+          (operand ρ' rest.rhs) (operand ρ' kept.lhs) i mask h))
+
+pub end_of : (w : Walk) (u : Width) (e a : Operand) (l : Line) (b : Blend)
+    → Made w (LaneOp.Each BinOp.Or) e (Option.some l)
+    → BlendOf w l (Option.some b)
+    → b.w ≡ u
+    → b.on ≡ a
+    → IsWord w b.kept (top_bit u)
+    → IsWord w b.rest (2 ^ 64 - 1 - top_bit u)
+    → IsEnd w u e a
+end_of w u e a l b made blended width_is on_is kept rest fs sc told pre area ρ ρ' ε m under i h =
+    let left = made.1.0.1 fs sc told pre in
+    let right = made.1.1.1 fs sc told pre in
+    let double = two-pow-bits (width u) in
+    let top_small : top_bit u < 2 ^ 64 = top_fits u in
+    let word = rw made.0 at (made.1.2 fs sc told pre area ρ ρ' ε m under) in
+    let each =
+      rw (width_is, on_is) at
+        (blended.3 fs sc told (left, right) area ρ ρ' ε m under i (rw width_is h)) in
+    let k = kept fs sc told (blended.1.1 fs sc told left) area ρ ρ' ε m under in
+    let r = rest fs sc told (blended.2.1 fs sc told right) area ρ ρ' ε m under in
+    let rest_lane : lane u (2 ^ 64 - 1 - top_bit u) i ≡ 2 ^ sign_place (width u) - 1 =
+      lane_not u (top_bit u) i top_small h ∙ rw (lane_top u i h) omega in
+    ap (λ (n : ℕ). lane u n i) word ∙ rw (k, r, lane_top u i h, rest_lane) at each
+
+on_lane : (φ : Floats) (u v : Width) (p q r s i : ℕ)
+    → i < per u
+    → lane u
+        (result φ
+          (LaneOp.Each BinOp.And)
+          v
+          (result φ (LaneOp.Each BinOp.Xor) Width.W64 p q)
+          (result φ (LaneOp.Each BinOp.Xor) Width.W64 r s))
+        i
+      ≡ bit_and (bit_xor (lane u p i) (lane u q i)) (bit_xor (lane u r i) (lane u s i))
+on_lane φ u v p q r s i h =
+    let L = result φ (LaneOp.Each BinOp.Xor) Width.W64 p q in
+    let R = result φ (LaneOp.Each BinOp.Xor) Width.W64 r s in
+    let lane_of : (a b : ℕ)
+        → lane u (result φ (LaneOp.Each BinOp.Xor) Width.W64 a b) i
+          ≡ bit_xor (lane u a i) (lane u b i) =
+      λ a b.
+        ap (λ (n : ℕ). lane u n i) (Each-xor φ Width.W64 a b)
+        ∙ lane_xor u (truncate w64 a) (truncate w64 b) i
+        ∙ ap₂ bit_xor (lane-cut u a i h) (lane-cut u b i h) in
+    ap (λ (n : ℕ). lane u n i) (Each-and φ v L R)
+    ∙ lane_and u (truncate w64 L) (truncate w64 R) i
+    ∙ ap₂ bit_and (lane-cut u L i h ∙ lane_of p q) (lane-cut u R i h ∙ lane_of r s)
+
+top_of : (φ : Floats) (u v : Width) (p q r s i : ℕ)
+    → i < per u
+    → sign_bit (width u) (
+        lane u
+          (result φ
+            (LaneOp.Each BinOp.And)
+            v
+            (result φ (LaneOp.Each BinOp.Xor) Width.W64 p q)
+            (result φ (LaneOp.Each BinOp.Xor) Width.W64 r s))
+          i)
+      ≡ differ (sign_bit (width u) (lane u p i)) (sign_bit (width u) (lane u q i))
+        && differ (sign_bit (width u) (lane u r i)) (sign_bit (width u) (lane u s i))
+top_of φ u v p q r s i h =
+    let w = width u in
+    let small : (a : ℕ) → lane u a i < 2 ^ bits w = λ a. lane-lt u a i in
+    ap (sign_bit w) (on_lane φ u v p q r s i h)
+    ∙ msb_and w _ _ (bit_xor-lt-two-pow (bits w) _ _ (small p) (small q))
+        (bit_xor-lt-two-pow (bits w) _ _ (small r) (small s))
+    ∙ rw (msb_xor w _ _ (small p) (small q), msb_xor w _ _ (small r) (small s)) refl
+
+pub add_signed : (φ : Floats) (u v : Width) (word on kept rest a b : ℕ)
+    → word < 2 ^ 64
+    → Blended u word on kept rest
+    → rest ≡ result φ (LaneOp.Each BinOp.Add) u a b
+    → on ≡ result φ
+        (LaneOp.Each BinOp.And)
+        v
+        (result φ (LaneOp.Each BinOp.Xor) Width.W64 a rest)
+        (result φ (LaneOp.Each BinOp.Xor) Width.W64 b rest)
+    → ((i : ℕ)
+        → i < per u
+        → lane u kept i
+          ≡ cond
+              (sign_bit (width u) (lane u a i))
+              (2 ^ sign_place (width u))
+              (2 ^ sign_place (width u) - 1))
+    → word ≡ result φ (LaneOp.Vector VectorOp.AddClampedSigned) u a b
+add_signed φ u v word on kept rest a b small blended is_rest is_on ends =
+    lanes_decide u _ _ small (truncate-lt w64 _) λ i h.
+      let s : lane u rest i ≡ sum_of (width u) (lane u a i) (lane u b i) =
+        rw is_rest (lane-Each φ BinOp.Add u a b i h) in
+      let top =
+        ap (λ (n : ℕ). sign_bit (width u) (lane u n i)) is_on ∙ top_of φ u v a rest b rest i h in
+      blended i h
+      ∙ rw (top, ends i h, s) (add_lane u (lane u a i) (lane u b i) (lane-lt u a i) (lane-lt u b i))
+      ∙ sym (lane-AddClampedSigned φ u a b i h)
+
+pub sub_signed : (φ : Floats) (u v : Width) (word on kept rest a b : ℕ)
+    → word < 2 ^ 64
+    → Blended u word on kept rest
+    → rest ≡ result φ (LaneOp.Each BinOp.Sub) u a b
+    → on ≡ result φ
+        (LaneOp.Each BinOp.And)
+        v
+        (result φ (LaneOp.Each BinOp.Xor) Width.W64 a b)
+        (result φ (LaneOp.Each BinOp.Xor) Width.W64 a rest)
+    → ((i : ℕ)
+        → i < per u
+        → lane u kept i
+          ≡ cond
+              (sign_bit (width u) (lane u a i))
+              (2 ^ sign_place (width u))
+              (2 ^ sign_place (width u) - 1))
+    → word ≡ result φ (LaneOp.Vector VectorOp.SubClampedSigned) u a b
+sub_signed φ u v word on kept rest a b small blended is_rest is_on ends =
+    lanes_decide u _ _ small (truncate-lt w64 _) λ i h.
+      let s : lane u rest i ≡ difference_of (width u) (lane u a i) (lane u b i) =
+        rw is_rest (lane-Each φ BinOp.Sub u a b i h) in
+      let top =
+        ap (λ (n : ℕ). sign_bit (width u) (lane u n i)) is_on ∙ top_of φ u v a b a rest i h in
+      blended i h
+      ∙ rw (top, ends i h, s)
+          (subtract_lane u (lane u a i) (lane u b i) (lane-lt u a i) (lane-lt u b i))
+      ∙ sym (lane-SubClampedSigned φ u a b i h)
+
+-- the parts of a sum that the blend holds to the range
+pub record Held (w : Walk) (l wrapped wrong : Line) (b : Blend) : Type 0 where
+  pub or : l.op ≡ LaneOp.Each BinOp.Or
+  pub blended : BlendOf w l (Option.some b)
+  pub sum : Defined w b.rest (Option.some wrapped)
+  pub flags : Made w (LaneOp.Each BinOp.And) b.on (Option.some wrong)
+  pub width : wrapped.w ≡ b.w
+  pub ends : IsEnd w b.w b.kept wrapped.lhs
+
+pub signed_sum : (w : Walk) (l wrapped wrong : Line) (b : Blend)
+    → Held w l wrapped wrong b
+    → wrapped.op ≡ LaneOp.Each BinOp.Add
+    → XorOf w wrong.lhs wrapped.lhs b.rest
+    → XorOf w wrong.rhs wrapped.rhs b.rest
+    → SameWord w l (record {
+      op = LaneOp.Vector VectorOp.AddClampedSigned;
+      w = b.w;
+      lhs = wrapped.lhs;
+      rhs = wrapped.rhs;
+    })
+signed_sum w l wrapped wrong b H add first second = record {
+  left = H.sum.0.0;
+  right = H.sum.1.0;
+  scope = λ fs sc told pre. (H.sum.0.1 fs sc told (H.blended.2.1 fs sc told pre.1),
+      H.sum.1.1 fs sc told (H.blended.2.1 fs sc told pre.1));
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let φ = m.space.floats in
+      let rest_has = H.blended.2.1 fs sc told pre.1 in
+      let on_has = H.blended.0.1 fs sc told pre.0 in
+      let kept_has = H.blended.1.1 fs sc told pre.0 in
+      let sum = rw (add, H.width) at (H.sum.2 fs sc told rest_has area ρ ρ' ε m under) in
+      let flags = rw H.flags.0 at (H.flags.1.2 fs sc told on_has area ρ ρ' ε m under) in
+      let one = first fs sc told (H.flags.1.0.1 fs sc told on_has) area ρ ρ' ε m under in
+      let two = second fs sc told (H.flags.1.1.1 fs sc told on_has) area ρ ρ' ε m under in
+      ap some (
+        rw H.or (
+          add_signed φ b.w wrong.w _ (operand ρ' b.on) (operand ρ' b.kept) (operand ρ' b.rest)
+            (operand ρ' wrapped.lhs) (operand ρ' wrapped.rhs) (truncate-lt w64 _)
+            (H.blended.3 fs sc told pre area ρ ρ' ε m under) sum (rw (one, two) at flags)
+            (H.ends fs sc told kept_has area ρ ρ' ε m under)));
+}
+
+pub signed_difference : (w : Walk) (l wrapped wrong : Line) (b : Blend)
+    → Held w l wrapped wrong b
+    → wrapped.op ≡ LaneOp.Each BinOp.Sub
+    → XorOf w wrong.lhs wrapped.lhs wrapped.rhs
+    → XorOf w wrong.rhs wrapped.lhs b.rest
+    → SameWord w l (record {
+      op = LaneOp.Vector VectorOp.SubClampedSigned;
+      w = b.w;
+      lhs = wrapped.lhs;
+      rhs = wrapped.rhs;
+    })
+signed_difference w l wrapped wrong b H sub first second = record {
+  left = H.sum.0.0;
+  right = H.sum.1.0;
+  scope = λ fs sc told pre. (H.sum.0.1 fs sc told (H.blended.2.1 fs sc told pre.1),
+      H.sum.1.1 fs sc told (H.blended.2.1 fs sc told pre.1));
+  word = λ fs sc told pre area ρ ρ' ε m under.
+      let φ = m.space.floats in
+      let rest_has = H.blended.2.1 fs sc told pre.1 in
+      let on_has = H.blended.0.1 fs sc told pre.0 in
+      let kept_has = H.blended.1.1 fs sc told pre.0 in
+      let sum = rw (sub, H.width) at (H.sum.2 fs sc told rest_has area ρ ρ' ε m under) in
+      let flags = rw H.flags.0 at (H.flags.1.2 fs sc told on_has area ρ ρ' ε m under) in
+      let one = first fs sc told (H.flags.1.0.1 fs sc told on_has) area ρ ρ' ε m under in
+      let two = second fs sc told (H.flags.1.1.1 fs sc told on_has) area ρ ρ' ε m under in
+      ap some (
+        rw H.or (
+          sub_signed φ b.w wrong.w _ (operand ρ' b.on) (operand ρ' b.kept) (operand ρ' b.rest)
+            (operand ρ' wrapped.lhs) (operand ρ' wrapped.rhs) (truncate-lt w64 _)
+            (H.blended.3 fs sc told pre area ρ ρ' ε m under) sum (rw (one, two) at flags)
+            (H.ends fs sc told kept_has area ρ ρ' ε m under)));
+}

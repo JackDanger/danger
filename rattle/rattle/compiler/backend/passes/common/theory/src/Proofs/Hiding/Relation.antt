@@ -1,0 +1,444 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Refinement, where the source also loads and stores stack blocks that the target leaves unused.
+--
+-- Those blocks are private. Both trees allocate and end them, and may load or store the same bytes
+-- of them in one step, but no other operation names them.
+-- This has every rule of `Matches`, and keeps track of which blocks the code may name, and of what
+-- the thread has just stored.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Operations use
+    AtomicOp, Builtin, BuiltinAnswer, Call, Invocation, Op, Request, abort, atomic, atomic_store,
+    await_reply, call, compare_exchange, on_memory, on_world, plain, remap_pages, reserve, spawn,
+    swap, system_call, update, update_if, wait
+from RattleDenotation.Platform use Buffer
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Bytes use
+    Bytes, Range, byte_provenance, from_offset, in_range, is_inside, overwrite, range
+from RattleLanguage.MemoryOp use
+    MemoryOp, allocate_stack, expose, free_stack, free_thread_local, load, store, unmap_pages
+from RattleLanguage.Syntax use AbortKind
+from RattleLanguage.Value use
+    BlockId, Byte, Pointer, Provenance, Value, Values, aggregate, any_bytes, next_value, no_values,
+    ptr, to_block, to_values, uninit
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.Proofs.BlockIds.Renumbering use
+    Reply, bytes_reply, pointer_reply, reply, value_reply
+from RattleMirOptimizer.Proofs.Refinement.Relation use
+    BuildsFirst, Code, IsDoomed, Root, Setting, WillAbort, callee_of, is_optional, meets
+from RattleTrees.Node use Arity, Choice, choose, fault, op, ret, ◌⊕◌
+from RattleTrees.Tree use root, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The blocks that code may name
+
+-- A plain store, by address.
+pub record Stored : Type 0 where
+  pub provenance : Provenance
+  pub part : Range
+  pub contents : ℕ → Byte
+
+pub record Known : Type 0 where
+  pub has : BlockId → Bool
+  pub bound : ℕ
+  pub is_below : (id : BlockId) → has id ≡ true → id < bound
+  pub stored : Option Stored  -- the thread's last, if no other thread can have seen it
+
+abbrev pub recalling : Option Stored → Known → Known
+recalling stored known = record known { stored = stored }
+
+abbrev pub IsWithin : (fewer more : Known) → Type 0
+IsWithin fewer more = (id : BlockId) → fewer.has id ≡ true → more.has id ≡ true
+
+mod _ (known : Known) where
+  abbrev pub KnowsProvenance : Provenance → Type 0
+  KnowsProvenance (to_block id) = known.has id ≡ true
+  KnowsProvenance _ = Unit
+
+  abbrev pub KnowsPointer : Pointer → Type 0
+  KnowsPointer pointer = KnowsProvenance pointer.provenance
+
+  abbrev pub KnowsBytes : Bytes → Type 0
+  KnowsBytes bytes = (i : ℕ) → KnowsProvenance (byte_provenance (bytes i))
+
+  abbrev pub KnowsList : List Byte → Type 0
+  KnowsList [] = Unit
+  KnowsList (first ∷ rest) = KnowsProvenance (byte_provenance first) × KnowsList rest
+
+  abbrev mutual
+    pub KnowsValue : Value → Type 0
+    KnowsValue (ptr pointer) = KnowsPointer pointer
+    KnowsValue (any_bytes _ bytes) = KnowsList bytes
+    KnowsValue (aggregate _ _ fields) = KnowsValues fields
+    KnowsValue _ = Unit
+
+    pub KnowsValues : Values → Type 0
+    KnowsValues no_values = Unit
+    KnowsValues (next_value first rest) = KnowsValue first × KnowsValues rest
+
+  abbrev pub AreNamed : List Buffer → Type 0
+  AreNamed [] = Unit
+  AreNamed (first ∷ rest) = KnowsPointer first.start × AreNamed rest
+
+  abbrev pub KnowsCall : Invocation → Type 0
+  KnowsCall (call _ arguments _) = KnowsValues (to_values arguments)
+
+  abbrev pub KnowsReply : Reply → Type 0
+  KnowsReply (bytes_reply bytes) = KnowsBytes bytes
+  KnowsReply (pointer_reply pointer) = KnowsPointer pointer
+  KnowsReply (value_reply value) = KnowsValue value
+  KnowsReply _ = Unit
+
+mod _ (known : Known) where
+  abbrev pub KnowsChange : (Bytes → Bytes) → Type 0
+  KnowsChange change =
+      (more : Known) (old : Bytes)
+      → IsWithin known more
+      → KnowsBytes more old
+      → KnowsBytes more (change old)
+
+  abbrev pub KnowsAtomic : AtomicOp → Type 0
+  KnowsAtomic (atomic_store new) = KnowsBytes known new
+  KnowsAtomic (swap new) = KnowsBytes known new
+  KnowsAtomic (compare_exchange _ new) = KnowsBytes known new
+  KnowsAtomic (update change) = KnowsChange change
+  KnowsAtomic (update_if _ change) = KnowsChange change
+  KnowsAtomic _ = Unit
+
+  abbrev pub KnowsMemoryOp : MemoryOp → Type 0
+  KnowsMemoryOp (load pointer _ _) = KnowsPointer known pointer
+  KnowsMemoryOp (store pointer _ _ bytes) = KnowsPointer known pointer × KnowsBytes known bytes
+  KnowsMemoryOp (free_stack pointer _) = KnowsPointer known pointer
+  KnowsMemoryOp (free_thread_local pointer _) = KnowsPointer known pointer
+  KnowsMemoryOp (unmap_pages pointer _) = KnowsPointer known pointer
+  KnowsMemoryOp (expose pointer) = KnowsPointer known pointer
+  KnowsMemoryOp _ = Unit
+
+  abbrev pub KnowsRequest : Request → Type 0
+  KnowsRequest (plain o) = KnowsMemoryOp o
+  KnowsRequest (remap_pages pointer _ _) = KnowsPointer known pointer
+  KnowsRequest (atomic _ o pointer _) = KnowsAtomic o × KnowsPointer known pointer
+  KnowsRequest (wait pointer _ _) = KnowsPointer known pointer
+  KnowsRequest (await_reply it) = AreNamed known it.filled
+  KnowsRequest _ = Unit
+
+  abbrev pub KnowsOperation : (Op ⊕ Call).Operation → Type 0
+  KnowsOperation (inl (on_world request)) = KnowsRequest request
+  KnowsOperation (inl (spawn invocation _)) = KnowsCall known invocation
+  KnowsOperation (inl (system_call _ operands)) = KnowsValues known (to_values operands)
+  KnowsOperation (inl _) = Unit
+  KnowsOperation (inr invocation) = KnowsCall known invocation
+
+-- ## The source's private blocks
+
+-- What one holds in each tree, by address.
+pub record Held : Type 0 where
+  pub source : ℕ → Byte
+  pub target : ℕ → Byte
+
+abbrev pub fresh : Held
+fresh = record { source = λ _. uninit; target = λ _. uninit }
+
+abbrev pub source_writes : Range → Bytes → Held → Held
+source_writes part bytes held = record held { source = overwrite part bytes held.source }
+
+abbrev pub both_write : Range → Bytes → Held → Held
+both_write part bytes held = record {
+  source = overwrite part bytes held.source;
+  target = overwrite part bytes held.target;
+}
+
+abbrev pub Agrees : Range → (a b : ℕ → Byte) → Type 0
+Agrees part a b = (address : ℕ) → in_range part address ≡ true → a address ≡ b address
+
+abbrev pub Private : Type 0
+Private = BlockId → Option Held
+
+abbrev pub holding : BlockId → Held → Private → Private
+holding id contents own other = cond (eqb other id) (some contents) (own other)
+
+abbrev pub read_private : (ℕ → Byte) → (address size : ℕ) → Bytes
+read_private contents address size =
+    overwrite (range 0 size) (from_offset address contents) λ _. uninit
+
+pub record Secrets : Type 0 where
+  pub known : Known
+  pub own : Private
+
+-- More blocks may be named after an answer, but never a private one.
+pub record Grows (now : Secrets) (more : Known) : Type 0 where
+  pub keeps : IsWithin now.known more
+  pub hides : (id : BlockId) → more.has id ≡ true → now.own id ≡ none
+
+abbrev pub knowing : Secrets → Known → Secrets
+knowing now more = record now { known = more }
+
+abbrev pub ends_storage : MemoryOp → Bool
+ends_storage (free_stack _ _) = true
+ends_storage _ = false
+
+-- ## The last store
+
+abbrev pub stored_by : Pointer → (size : ℕ) → Bytes → Stored
+stored_by pointer size bytes = record {
+  provenance = pointer.provenance;
+  part = range pointer.address size;
+  contents = overwrite (range pointer.address size) bytes λ _. uninit;
+}
+
+-- `none` if the operation writes no bytes and shows nothing to other threads.
+abbrev pub replacement : (Op ⊕ Call).Operation → Option (Option Stored)
+replacement (inl (on_world (plain (store pointer size _ bytes)))) =
+    cond (eqb size 0) none (some (some (stored_by pointer size bytes)))
+replacement (inl (on_world (plain _))) = none
+replacement (inl (reserve _)) = none
+replacement _ = some none
+
+abbrev pub replaced : Option (Option Stored) → (old : Option Stored) → Option Stored
+replaced (some new) _ = new
+replaced none old = old
+
+abbrev pub stored_after : (Op ⊕ Call).Operation → Secrets → Option Stored
+stored_after o now = replaced (replacement o) now.known.stored
+
+abbrev pub Carries : Option Stored → Known → Type 0
+Carries stored more = (it : Stored) → stored ≡ some it → more.stored ≡ some it
+
+-- A load of these bytes would find `contents`.
+abbrev pub Recalls : Option Stored → Pointer → (size : ℕ) (contents : ℕ → Byte) → Type 0
+Recalls stored pointer size contents =
+    (size ≡ 0)
+    ⊎ ((it : Stored) × (stored ≡ some it)
+        × (pointer.provenance ≡ it.provenance)
+        × (is_inside (range pointer.address size) it.part ≡ true)
+        × (contents ≡ it.contents))
+
+abbrev pub Relation : Type 0 → Type 0 → Type 1
+Relation A B = Secrets → A → B → Type 0
+
+pub data Keeps (setting : Setting) {A B : Type 0} (Results : Relation A B)
+    (Next : Relation (Code A) (Code B)) : Secrets → Root A → Root B → Type 0 where
+  source_faults : (now : Secrets) (target : Root A) → Keeps setting Results Next now target fault
+  both_return : (now : Secrets) (a : A) (b : B)
+      → Results now a b
+      → Keeps setting Results Next now (ret a) (ret b)
+  both_act :
+      (now : Secrets) (o : (Op ⊕ Call).Operation) (target : (Op ⊕ Call).Answer o → Code A)
+      (source : (Op ⊕ Call).Answer o → Code B)
+      → KnowsOperation now.known o
+      → ((more : Known) (answer : (Op ⊕ Call).Answer o)
+          → Grows now more
+          → KnowsReply more (reply o answer)
+          → Carries (stored_after o now) more
+          → meets setting.Expects o answer
+          → Next (knowing now more) (target answer) (source answer))
+      → Keeps setting Results Next now (op o target) (op o source)
+  both_choose :
+      (now : Secrets) (fewer more : Arity) (target : Choice fewer → Code A)
+      (source : Choice more → Code B) (pick : Choice fewer → Choice more)
+      → ((choice : Choice fewer) → Next now (target choice) (source (pick choice)))
+      → Keeps setting Results Next now (choose fewer target) (choose more source)
+  both_call :
+      (now : Secrets) (new old : Invocation) (target : Value → Code A) (source : Value → Code B)
+      → setting.leeway.Replaces new old
+      → KnowsCall now.known new × KnowsCall now.known old
+      → ((more : Known) (value : Value)
+          → Grows now more
+          → KnowsValue more value
+          → Next (knowing now more) (target value) (source value))
+      → Keeps setting Results Next now (op (inr new) target) (op (inr old) source)
+  repeats_for_call :
+      (now : Secrets) (arity : Arity) (target : Choice arity → Code A) (old : Invocation)
+      (source : Value → Code B)
+      → ((choice : Choice arity) → Next now (target choice) (setting.enters old >>= source))
+      → Keeps setting Results Next now (choose arity target) (op (inr old) source)
+  both_abort :
+      (now : Secrets) (arity : Arity) (target : Choice arity → Code A) (kind : AbortKind)
+      (source : ⊥ → Code B)
+      → ((choice : Choice arity) → WillAbort kind (root (target choice)))
+      → Keeps setting Results Next now (choose arity target) (op (inl (abort kind)) source)
+  source_chooses :
+      (now : Secrets) (target : Root A) (arity : Arity) (source : Choice arity → Code B)
+      (choice : Choice arity)
+      → Keeps setting Results Next now target (root (source choice))
+      → Keeps setting Results Next now target (choose arity source)
+  source_acts : (now : Secrets) (target : Root A) (o : Builtin) (source : BuiltinAnswer o → Code B)
+      → is_optional o ≡ true
+      → KnowsOperation now.known (inl o)
+      → ((more : Known) (answer : BuiltinAnswer o)
+          → Grows now more
+          → KnowsReply more (reply (inl o) answer)
+          → Carries now.known.stored more
+          → meets setting.Expects (inl o) answer
+          → Keeps setting Results Next (knowing now more) target (root (source answer)))
+      → Keeps setting Results Next now target (op (inl o) source)
+  source_calls :
+      (now : Secrets) (target : Root A) (invocation : Invocation) (source : Value → Code B)
+      → Keeps setting Results Next now target (root (setting.enters invocation >>= source))
+      → Keeps setting Results Next now target (op (inr invocation) source)
+  source_takes :
+      (now : Secrets) (target : Root A) (invocation : Invocation) (body : Code Value)
+      (source : Value → Code B)
+      → setting.Offers invocation body
+      → Keeps setting Results Next now target (root (body >>= source))
+      → Keeps setting Results Next now target (op (inr invocation) source)
+  source_frees :
+      (now : Secrets) (target : Root A) (pointer : Pointer) (size : ℕ) (source : Unit {0} → Code B)
+      → Keeps setting Results Next now fault (root (source tt))
+      → Keeps setting Results Next now target
+          (op (inl (on_memory (free_stack pointer size))) source)
+  source_reloads :
+      (now : Secrets) (target : Root A) (pointer : Pointer) (size align : ℕ) (contents : ℕ → Byte)
+      (source : Bytes → Code B)
+      → Recalls now.known.stored pointer size contents
+      → (setting.Expects (load pointer size align) (read_private contents pointer.address size)
+          → Keeps setting Results Next now target
+              (root (source (read_private contents pointer.address size))))
+      → Keeps setting Results Next now target
+          (op (inl (on_memory (load pointer size align))) source)
+  source_stores_nothing :
+      (now : Secrets) (target : Root A) (pointer : Pointer) (align : ℕ) (bytes : Bytes)
+      (source : Unit {0} → Code B)
+      → Keeps setting Results Next now target (root (source tt))
+      → Keeps setting Results Next now target
+          (op (inl (on_memory (store pointer 0 align bytes))) source)
+  -- The rest are about private blocks.
+  both_hide :
+      (now : Secrets) (size align : ℕ) (target : Pointer → Code A) (source : Pointer → Code B)
+      → ((id : BlockId) (address : ℕ)
+          → now.known.has id ≡ false
+          → now.own id ≡ none
+          → setting.Expects (allocate_stack size align) (pointer_into id address)
+          → Next
+              (record now { own = holding id fresh now.own })
+              (target (pointer_into id address))
+              (source (pointer_into id address)))
+      → Keeps setting Results Next now
+          (op (inl (on_memory (allocate_stack size align))) target)
+          (op (inl (on_memory (allocate_stack size align))) source)
+  both_free :
+      (now : Secrets) (pointer : Pointer) (size : ℕ) (target : Unit {0} → Code A)
+      (source : Unit {0} → Code B)
+      → Next now (target tt) (source tt)
+      → Keeps setting Results Next now
+          (op (inl (on_memory (free_stack pointer size))) target)
+          (op (inl (on_memory (free_stack pointer size))) source)
+  source_loads :
+      (now : Secrets) (target : Root A) (id : BlockId) (held : Held) (address size align : ℕ)
+      (source : Bytes → Code B)
+      → now.own id ≡ some held
+      → (setting.Expects
+            (load (pointer_into id address) size align)
+            (read_private held.source address size)
+          → Keeps setting Results Next now target
+              (root (source (read_private held.source address size))))
+      → Keeps setting Results Next now target
+          (op (inl (on_memory (load (pointer_into id address) size align))) source)
+  source_stores :
+      (now : Secrets) (target : Root A) (id : BlockId) (held : Held) (address size align : ℕ)
+      (bytes : Bytes) (source : Unit {0} → Code B)
+      → now.own id ≡ some held
+      → Keeps setting Results Next
+          (record now { own = holding id (source_writes (range address size) bytes held) now.own })
+          target
+          (root (source tt))
+      → Keeps setting Results Next now target
+          (op (inl (on_memory (store (pointer_into id address) size align bytes))) source)
+  both_load :
+      (now : Secrets) (id : BlockId) (held : Held) (address size align : ℕ)
+      (target : Bytes → Code A) (source : Bytes → Code B)
+      → now.own id ≡ some held
+      → Agrees (range address size) held.source held.target
+      → (setting.Expects
+            (load (pointer_into id address) size align)
+            (read_private held.source address size)
+          → Next now
+              (target (read_private held.source address size))
+              (source (read_private held.source address size)))
+      → Keeps setting Results Next now
+          (op (inl (on_memory (load (pointer_into id address) size align))) target)
+          (op (inl (on_memory (load (pointer_into id address) size align))) source)
+  both_store :
+      (now : Secrets) (id : BlockId) (held : Held) (address size align : ℕ) (bytes : Bytes)
+      (target : Unit {0} → Code A) (source : Unit {0} → Code B)
+      → now.own id ≡ some held
+      → KnowsBytes now.known bytes
+      → Next
+          (record now { own = holding id (both_write (range address size) bytes held) now.own })
+          (target tt)
+          (source tt)
+      → Keeps setting Results Next now
+          (op (inl (on_memory (store (pointer_into id address) size align bytes))) target)
+          (op (inl (on_memory (store (pointer_into id address) size align bytes))) source)
+
+-- For proofs that don't look at the last store.
+mod _ {setting : Setting} {A B : Type 0} {Results : Relation A B}
+    {Next : Relation (Code A) (Code B)} (now : Secrets) where
+  pub both_perform :
+      (o : (Op ⊕ Call).Operation) (target : (Op ⊕ Call).Answer o → Code A)
+      (source : (Op ⊕ Call).Answer o → Code B)
+      → KnowsOperation now.known o
+      → ((more : Known) (answer : (Op ⊕ Call).Answer o)
+          → Grows now more
+          → KnowsReply more (reply o answer)
+          → Next (knowing now more) (target answer) (source answer))
+      → Keeps setting Results Next now (op o target) (op o source)
+  both_perform o target source knows next =
+      both_act now o target source knows
+        λ more answer grows replied _ _. next more answer grows replied
+
+  pub source_performs : (target : Root A) (o : Builtin) (source : BuiltinAnswer o → Code B)
+      → is_optional o ≡ true
+      → KnowsOperation now.known (inl o)
+      → ((more : Known) (answer : BuiltinAnswer o)
+          → Grows now more
+          → KnowsReply more (reply (inl o) answer)
+          → Keeps setting Results Next (knowing now more) target (root (source answer)))
+      → Keeps setting Results Next now target (op (inl o) source)
+  source_performs target o source optional knows next =
+      source_acts now target o source optional knows
+        λ more answer grows replied _ _. next more answer grows replied
+
+pub record Hides (setting : Setting) {A B : Type 0} (Results : Relation A B) (now : Secrets)
+    (target : Code A) (source : Code B) : Type 1 where
+  pub Related : Relation (Code A) (Code B)
+  pub start : Related now target source
+  pub keeps : (later : Secrets) (t : Code A) (s : Code B)
+      → Related later t s
+      → Keeps setting Results Related later (root t) (root s)
+
+abbrev pub SameKnown : Relation Value Value
+SameKnown now a b = (a ≡ b) × KnowsValue now.known a
+
+abbrev pub no_secrets : Known → Secrets
+no_secrets known = record { known = known; own = λ _. none }
+
+-- A function starts with no private blocks.
+abbrev pub HidesFrom : Setting → (new old : Invocation) (target source : Code Value) → Type 1
+HidesFrom setting new old target source =
+    (known : Known)
+    → KnowsCall known new × KnowsCall known old
+    → Hides setting SameKnown (no_secrets known) target source
+
+abbrev pub EntersHiding : Setting → (new old : Invocation) (target source : Code Value) → Type 1
+EntersHiding setting new old target source =
+    HidesFrom setting new old target source
+    ⊎ ((it : BuildsFirst target source) × HidesFrom setting new old it.rest it.own)
+
+abbrev pub CallHides : Setting → (target : Program) (new old : Invocation) → Type 1
+CallHides setting target new old =
+    IsDoomed (root (setting.enters old))
+    ⊎ (setting.leeway.Stands (callee_of new) (callee_of old)
+        × EntersHiding setting new old (enter target new) (setting.enters old))
+
+pub record ProgramHides (setting : Setting) (target : Program) : Type 1 where
+  pub same_calls : (invocation : Invocation) → CallHides setting target invocation invocation
+  pub replaced_calls :
+      (new old : Invocation) → setting.leeway.Replaces new old → CallHides setting target new old

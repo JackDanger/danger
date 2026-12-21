@@ -1,0 +1,390 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a type's recipe says of its definition alone.
+//!
+//! This refuses a `repr` that the runtime can't follow, since the runtime doesn't check it again.
+
+ghost { from Rattle.mir.specs.Items use type_definition_of };
+ghost { from Rattle.mir.specs.Meaning use option_of };
+ghost { from Rattle.recipes.specs.Numbers use digits };
+ghost {
+  from Rattle.recipes.specs.Repr use
+    AddsMember, AreListed, Differ, IsAbsent, IsDescribed, IsRange, IsVariant, NotesTag, digits_if,
+    given_size, in_order, is_index, size_if_int, size_if_one, size_if_only, tag_in, widest
+};
+ghost { from RattleLanguage.Options use all };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from RattleTables.Metadata use IsWidth };
+ghost { from RattleTables.Recipe use is_enum };
+ghost { from RattleUsable.Conditions use is_order };
+ghost { from native.Bool use all_below };
+ghost { from native.List use get_or };
+
+use crate::Error;
+use crate::numbers::{is_width, log2, low_bytes, push_number, unpack, word_at, words_of};
+use limits::{MAX_FIELDS, MAX_VARIANTS};
+use mir::{Element, IntTy, List, Ty, TypeDefinition};
+
+/// Each number is a unit.
+#[derive(Drop)]
+pub struct Description {
+    /// The header's, from its count of variants to its flags.
+    pub header: Vec<u64>,
+    /// The valid range's, if it has one.
+    pub valid: Vec<u64>,
+    pub variants: Vec<Vec<u64>>,
+    pub fields: Vec<Ty>,
+    pub is_enum: bool,
+}
+
+pub fn describe(definition: &TypeDefinition<'_>, require_plain: bool) -> Result<Description, Error>
+    ensures { IfOk result (IsDescribed (type_definition_of definition.now) require_plain) }
+{
+    let count = definition.variants.len();
+    if count > MAX_VARIANTS as usize {
+        return Err(Error::TooManyMembers);
+    }
+    let repr_ok = if require_plain {
+        layout::is_plain(&definition.repr)
+    } else {
+        layout::is_shaped(&definition.repr, count as u32)
+    };
+    if !layout::is_supported(&definition.repr) || !repr_ok {
+        return Err(Error::UnsupportedRepr);
+    }
+    let Some(exponent) = log2(definition.repr.align) else {
+        return Err(Error::UnsupportedRepr);
+    };
+
+    let size = tag_size(definition.repr.tag);
+    let words = words_of(definition.repr.discriminants.copy());
+    check_tags(&words, count, size)?;
+
+    let is_explicit = !are_indexes(&words, count);
+    let members = list_members(definition, &words, is_explicit)?;
+    let Members { variants, fields } = members;
+    if fields.len() > MAX_FIELDS as usize {
+        return Err(Error::TooManyMembers);
+    }
+
+    let valid = range_units(
+        definition.repr.valid,
+        only_integer(definition.variants.copy()),
+    )?;
+    let flags = flags_for(definition.hides_niche, is_explicit);
+    Ok(Description {
+        header: five(count as u64, fields.len() as u64, size, exponent, flags),
+        valid,
+        variants,
+        fields,
+        is_enum: has_tag_words(definition),
+    })
+}
+
+pub(crate) fn has_tag_words(definition: &TypeDefinition<'_>) -> bool
+    ensures { result ≡ is_enum (type_definition_of definition.now) }
+{
+    match definition.repr.tag {
+        Some(_) => true,
+        None => definition.variants.len() != 1,
+    }
+}
+
+pub(crate) fn five(a: u64, b: u64, c: u64, d: u64, e: u64) -> Vec<u64>
+    ensures { result ≡ [ a, b, c, d, e ] }
+{
+    vec![a, b, c, d, e]
+}
+
+fn flags_for(hides_niche: bool, is_explicit: bool) -> u64
+    ensures { result ≡ cond hides_niche 1 0 + cond is_explicit 2 0 }
+{
+    match (hides_niche, is_explicit) {
+        (false, false) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (true, true) => 3,
+    }
+}
+
+// ## Discriminants
+
+/// Zero if the `repr` gives none.
+pub(crate) fn tag_size(tag: Option<IntTy>) -> u64
+    ensures { result ≡ given_size tag }
+{
+    match tag {
+        Some(ty) => ty.width() as u64 / 8,
+        None => 0,
+    }
+}
+
+pub(crate) fn are_indexes(words: &Vec<u64>, count: usize) -> bool
+    ensures { result ≡ all_below count (is_index words.now) }
+{
+    let mut all = true;
+    for variant in 0..count {
+        all = still_indexes(all, words, variant);
+    }
+    all
+}
+
+#[inline]
+fn still_indexes(all: bool, words: &Vec<u64>, variant: usize) -> bool
+    ensures { result ≡ (all && is_index words.now variant) }
+{
+    all && word_at(words, variant) == variant as u64
+}
+
+fn check_tags(words: &Vec<u64>, count: usize, given: u64) -> Result<(), Error>
+    ensures differ { OnOk result (Differ words.now (widest given) count) }
+    ensures width { OnOk result (IsWidth (widest given)) }
+{
+    let size = if given == 0 { 8 } else { given };
+    if !is_width(size) {
+        return Err(Error::UnsupportedRepr);
+    }
+    check_differ(words, count, size)
+}
+
+fn check_differ(words: &Vec<u64>, count: usize, size: u64) -> Result<(), Error>
+    requires { IsWidth size }
+    ensures { OnOk result (Differ words.now size count) }
+{
+    let mut greatest = 0;
+    for variant in 0..count {
+        greatest = note_tag(words, size, variant, greatest)?;
+    }
+    Ok(())
+}
+
+/// Gives the greatest tag so far. Tags that only rise need no search.
+fn note_tag(words: &Vec<u64>, size: u64, variant: usize, greatest: u64) -> Result<u64, Error>
+    requires { IsWidth size }
+    ensures { IfOk result (NotesTag words.now size variant greatest) }
+{
+    let tag = tag_at(words, size, variant);
+    if tag > greatest {
+        return Ok(tag);
+    }
+
+    check_absent(words, size, variant, tag)?;
+    Ok(greatest)
+}
+
+fn check_absent(words: &Vec<u64>, size: u64, count: usize, tag: u64) -> Result<(), Error>
+    requires { IsWidth size }
+    ensures { OnOk result (IsAbsent words.now size count tag) }
+{
+    for variant in 0..count {
+        if tag_at(words, size, variant) == tag {
+            return Err(Error::RepeatedDiscriminant);
+        }
+    }
+    Ok(())
+}
+
+fn tag_at(words: &Vec<u64>, size: u64, variant: usize) -> u64
+    requires { IsWidth size }
+    ensures { result ≡ tag_in words.now size variant }
+{
+    low_bytes(word_at(words, variant), size)
+}
+
+// ## Variants
+
+#[derive(Drop)]
+pub(crate) struct Members {
+    variants: Vec<Vec<u64>>,
+    fields: Vec<Ty>,
+}
+
+fn list_members(
+    definition: &TypeDefinition<'_>,
+    words: &Vec<u64>,
+    is_explicit: bool,
+) -> Result<Members, Error>
+    ensures {
+        IfOk result (
+          AreListed
+            (type_definition_of definition.now)
+            words.now is_explicit
+            (length definition.now.variants))
+    }
+{
+    let variants = unpack(definition.variants.copy());
+    let orders = unpack(definition.repr.orders.copy());
+
+    let mut members = Members {
+        variants: Vec::new(),
+        fields: Vec::new(),
+    };
+    for variant in 0..variants.len() {
+        members = add_member(members, &variants, &orders, variant, words, is_explicit)?;
+    }
+    Ok(members)
+}
+
+fn add_member<'a>(
+    members: Members,
+    variants: &Vec<List<'a, Ty>>,
+    orders: &Vec<List<'a, u32>>,
+    variant: usize,
+    words: &Vec<u64>,
+    is_explicit: bool,
+) -> Result<Members, Error>
+    requires { variant < length variants.now }
+    ensures {
+        IfOk result (
+          AddsMember members
+            (get_or variants.now variant [])
+            (get_or orders.now variant [])
+            (get_or words.now variant variant)
+            is_explicit)
+    }
+{
+    let (types, order) = (unpack(variants[variant].copy()), order_at(orders, variant));
+    let word = word_at(words, variant);
+    let units = variant_units(members.fields.len(), types.len(), &order, word, is_explicit)?;
+    Ok(with_member(members, units, types))
+}
+
+/// A variant that isn't listed has its fields in the usual order.
+fn order_at(orders: &Vec<List<'_, u32>>, variant: usize) -> Vec<u32>
+    ensures { result ≡ get_or orders.now variant [] }
+{
+    if variant < orders.len() {
+        unpack(orders[variant].copy())
+    } else {
+        Vec::new()
+    }
+}
+
+fn with_member(members: Members, units: Vec<u64>, mut types: Vec<Ty>) -> Members
+    ensures variants { result.variants ≡ members.variants ++ [ units ] }
+    ensures fields { result.fields ≡ members.fields ++ types }
+{
+    let Members {
+        mut variants,
+        mut fields,
+    } = members;
+    variants.push(units);
+    fields.append(&mut types);
+    Members { variants, fields }
+}
+
+fn variant_units(
+    first: usize,
+    count: usize,
+    order: &Vec<u32>,
+    word: u64,
+    is_explicit: bool,
+) -> Result<Vec<u64>, Error>
+    ensures { IfOk result λ it. IsVariant first count order.now word is_explicit it }
+{
+    check_order(count, order)?;
+
+    let mut units = two(first, count);
+    push_order(&mut units, order, count);
+    push_if(&mut units, word, is_explicit);
+    Ok(units)
+}
+
+fn check_order(count: usize, order: &Vec<u32>) -> Result<(), Error>
+    ensures { OnOk result (is_order count order.now ≡ true) }
+{
+    if count > MAX_FIELDS as usize {
+        return Err(Error::TooManyMembers);
+    }
+    if !layout::is_order(count as u32, order.as_slice()) {
+        return Err(Error::BadOrder);
+    }
+    Ok(())
+}
+
+fn two(first: usize, count: usize) -> Vec<u64>
+    ensures { result ≡ [ first, count ] }
+{
+    vec![first as u64, count as u64]
+}
+
+fn push_order(units: &mut Vec<u64>, order: &Vec<u32>, count: usize)
+    ensures { units.new ≡ units.old ++ in_order order.now count }
+{
+    for position in 0..count {
+        units.push(number_in(order, position));
+    }
+}
+
+fn number_in(order: &Vec<u32>, position: usize) -> u64
+    ensures { result ≡ get_or order.now position position }
+{
+    if position < order.len() {
+        order[position] as u64
+    } else {
+        position as u64
+    }
+}
+
+fn push_if(units: &mut Vec<u64>, word: u64, is_explicit: bool)
+    ensures { units.new ≡ units.old ++ digits_if is_explicit word }
+{
+    if is_explicit {
+        push_number(units, word);
+    }
+}
+
+// ## The valid range
+
+fn range_units(valid: Option<(u64, u64)>, size: u64) -> Result<Vec<u64>, Error>
+    ensures { IfOk result λ it. IsRange size it (option_of valid) }
+{
+    let Some(ends) = valid else {
+        return Ok(Vec::new());
+    };
+    if size == 0 {
+        return Err(Error::MisplacedRange);
+    }
+    Ok(with_ends(size, ends.0, ends.1))
+}
+
+fn with_ends(size: u64, first: u64, last: u64) -> Vec<u64>
+    ensures units { result ≡ size ∷ digits first ++ digits last }
+    ensures fit { first < 2 ^ 64 × last < 2 ^ 64 }
+{
+    let mut units = vec![size];
+    push_number(&mut units, first);
+    push_number(&mut units, last);
+    units
+}
+
+/// The size of a struct's only field, if that is an integer, and otherwise 0.
+fn only_integer<'a>(mut variants: List<'a, List<'a, Ty>>) -> u64
+    ensures { result ≡ size_if_only variants }
+{
+    if variants.len() != 1 {
+        return 0;
+    }
+    only_field(variants.next().unwrap())
+}
+
+fn only_field(mut fields: List<'_, Ty>) -> u64
+    ensures { result ≡ size_if_one fields }
+{
+    if fields.len() != 1 {
+        return 0;
+    }
+    size_if_integer(fields.next().unwrap())
+}
+
+fn size_if_integer(ty: Ty) -> u64
+    ensures { result ≡ size_if_int ty }
+{
+    match ty {
+        Ty::Int(integer) => integer.width() as u64 / 8,
+        Ty::Usize | Ty::Isize => 8,
+        _ => 0,
+    }
+}

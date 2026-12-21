@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules that hold of VEX and EVEX alike, on up to 512 bits, for an `asm fn`'s floats.
+
+from Prim.Native.Nat use max, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Instructions use Source, read
+from RattleLemmas.Processor use Core, set_mask, set_whole
+from RattleX86Execution.Environment use CanFault, Environment, Post, Wp
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Execution.User use IsEnabled
+from RattleX86Floats.Formats use default_controls
+from RattleX86Instructions.Proofs.Vectors.FloatFlags use
+    Wp-ReadsValue, Wp-computeFrom, Wp-computeLanes
+from RattleX86Instructions.Proofs.Vectors.Floats use IsOrdinary
+from RattleX86Instructions.Proofs.Vectors.Masks use Wp-writeMask
+from RattleX86Instructions.Proofs.Vectors.Operands use Wp-readSource
+from RattleX86Instructions.Proofs.Vectors.Registers use
+    Wp-readVec, Wp-readVec_wide, Wp-writeLanes_writable
+from RattleX86Instructions.Proofs.Vectors.Wide use Wp-readSource_wide, toNat-register_bits_wide
+from RattleX86Instructions.Vectors use
+    IsAccessSize, IsMask, IsVector, IsVectorSource, ReadsValue, all_bits, as_encoded, max_bits,
+    set_results, unmasked_operands, writable_bits
+from RattleX86Words.Proofs.Lanes use setLanes_all
+from RattleX86Words.Proofs.Sizes use lanes_fill
+from X86.Arith.Convert use Conversion-apply, Conversion-count, Conversion-reporting
+from X86.Arith.FloatArith use LaneFn
+from X86.Arith.FloatCompare use FloatPredicate-bit, Precision-format
+from X86.Arith.Ieee use FloatFormat-width
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, lane, ofLanes, ofNat, toNat
+from X86.Base.Size use Size, bits as Size-bits
+from X86.Insn.Simd.FloatEnv use Operands-runEachLane, Operands-runLanes
+from X86.Insn.Simd.SimdConvert use Conversion-lanesFrom, Unary-convert
+from X86.Insn.Simd.SimdFloat use compareToMask
+from X86.Insn.Simd.VecMemory use activeAmong, activeLanes
+from X86.Insn.Simd.VecOperand use readSource, readVec
+from X86.Sem.Sem use Sem
+from X86.State.Mxcsr use Mxcsr
+from X86.State.Regs use KReg, Regs, VReg
+from X86.Std.List use range
+from X86.Syntax.LaneSize use Conversion-source, Conversion-target, Precision-lane
+from X86.Syntax.Operand use Encoding, FloatSource, Length, Rounding, Unary, VecSource
+from X86.Syntax.Simd use Conversion, FloatPredicate, Precision
+from X86.Syntax.VecShape use
+    FloatSource-rounding, FloatSource-source, Length-bits, Shape-lanes, Shape-whole, Unary-operands,
+    Unary-rounding, merging
+from native.Bool use eqb
+from std.Bool use false
+from std.Option use none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub widest : Encoding → ℕ
+widest Encoding.evex = 512
+widest encoding = max_bits encoding
+
+pub is_writable :
+    {bits : ℕ} (encoding : Encoding) → bits ≤ widest encoding → bits ≤ writable_bits encoding
+is_writable Encoding.vex _at_most = omega
+is_writable _ at_most = at_most
+
+mod _ {view : View} {env : Environment} {core : Core view.isa} {pc : ℕ} {regs : Regs}
+    {memory : Contents} where
+  pub Wp-readVec_any :
+      {n bits : ℕ} {register : VReg} {Then : Post (Bits bits)} (encoding : Encoding)
+      → IsEnabled env.start encoding
+      → Represents view env core pc regs memory
+      → IsVector n register
+      → bits ≤ widest encoding
+      → ((word : Bits bits) → toNat word ≡ all_bits core n % 2 ^ bits → Then word regs memory)
+      → Wp env (readVec bits register) regs memory Then
+  Wp-readVec_any {bits} Encoding.evex is_enabled represents is_vector at_most rest =
+      Wp-readVec (rest _ (toNat-register_bits_wide represents is_enabled is_vector bits at_most))
+  Wp-readVec_any _ _ represents is_vector _at_most rest =
+      Wp-readVec_wide represents is_vector omega rest
+
+  pub Wp-readSource_any :
+      {bits value : ℕ} {source : Source view.isa} {operand : VecSource} {Then : Post (Bits bits)}
+      (encoding : Encoding) (length : Length) (size : Size)
+      → Represents view env core pc regs memory
+      → CanFault env memory
+      → IsEnabled env.start encoding
+      → 0 < bits
+      → bits ≤ widest encoding
+      → IsAccessSize bits
+      → IsVectorSource view.isa encoding bits source operand
+      → read core source ≡ some value
+      → ((word : Bits bits) → toNat word ≡ value → Then word regs memory)
+      → Wp env (readSource (Shape-whole encoding length size) bits operand) regs memory Then
+  Wp-readSource_any Encoding.evex length size represents can_fault is_enabled has_bits _ is_size =
+      Wp-readSource_wide represents is_enabled length size can_fault has_bits is_size
+  Wp-readSource_any encoding length size represents can_fault _ has_bits at_most _ =
+      Wp-readSource encoding length size represents can_fault has_bits at_most
+
+  pub Wp-Operands-runLanes_any :
+      {n a : ℕ} {target left : VReg} (encoding : Encoding) (length : Length) (precision : Precision)
+      (f : LaneFn precision) (right : VecSource) (operand result : ℕ)
+      → IsOrdinary precision
+      → IsEnabled env.start encoding
+      → Represents view env core pc regs memory
+      → CanFault env memory
+      → IsVector n target
+      → IsVector a left
+      → Length-bits length ≤ widest encoding
+      → let bits = Length-bits length in
+        let width = FloatFormat-width (Precision-format precision) in
+        let operands =
+          unmasked_operands encoding length (Precision-lane precision) target left right in
+        ReadsValue env regs memory (readSource operands.shape bits right) operand
+        → ((mxcsr : Mxcsr) (old x y : Bits bits)
+            → toNat old ≡ all_bits core n % 2 ^ bits
+            → toNat x ≡ all_bits core a % 2 ^ bits
+            → toNat y ≡ operand
+            → let each = λ (i : ℕ).
+              f (default_controls mxcsr) (lane old width i) (lane x width i) (lane y width i) in
+              toNat (ofLanes bits width λ i. (each i).value) ≡ result)
+        → Wp env
+            (Operands-runLanes operands Rounding.mxcsr precision f)
+            regs memory
+            λ _. Represents view env (as_encoded encoding core (set_whole core n result)) pc
+  unfolding Operands-runEachLane activeLanes activeAmong Shape-lanes
+  Wp-Operands-runLanes_any encoding length precision f _ _ _ ordinary is_enabled represents
+        can_fault is_target is_left at_most reads computes =
+      let size = Precision-lane precision in
+      let all_lanes =
+        setLanes_all {n = Length-bits length} (FloatFormat-width (Precision-format precision))
+          (rw ordinary.fills_lane (lanes_fill length size)) in
+      rw (ordinary.by_lane _ f, ordinary.same_rounding)
+        (Wp-bind (
+          Wp-readVec_any encoding is_enabled represents is_target at_most λ old is_old. Wp-bind (
+            Wp-readVec_any encoding is_enabled represents is_left at_most λ x is_x. Wp-bind (
+              Wp-pure _ (
+                Wp-bind (
+                  Wp-computeFrom represents can_fault ordinary.not_half reads
+                    λ mxcsr y _ is_y flagged.
+                      Wp-writeLanes_writable flagged is_target encoding length size _
+                        (lanes_fill length size) (is_writable encoding at_most)
+                        (rw (← ordinary.fills_lane, ordinary.same_controls (default_controls mxcsr))
+                          (ap toNat (all_lanes _ x) ∙ computes mxcsr old x y is_old is_x is_y))
+                        λ _ written. written))))))
+
+  pub Wp-Unary-convert_any :
+      {n : ℕ} {target : VReg} (encoding : Encoding) (length : Length) (conversion : Conversion)
+      (operands : Unary FloatSource) (source : VecSource) (operand result : ℕ)
+      → let from = Size-bits (Conversion-source conversion) in
+        let to = Size-bits (Conversion-target conversion) in
+        let count = Length-bits length / max from to in
+        Unary-operands FloatSource-source (Conversion-target conversion) operands
+          ≡ unmasked_operands encoding length (Conversion-target conversion) target target source
+        → Unary-rounding FloatSource-rounding operands ≡ Rounding.mxcsr
+        → Conversion-reporting Rounding.mxcsr conversion ≡ Rounding.mxcsr
+        → eqb to 16 ≡ false
+        → count * to / to ≡ count
+        → count * to ≤ writable_bits encoding
+        → Represents view env core pc regs memory
+        → CanFault env memory
+        → IsVector n target
+        → ReadsValue env regs memory
+            (readSource
+              (Shape-whole encoding length (Conversion-source conversion))
+              (count * from)
+              source)
+            operand
+        → ((mxcsr : Mxcsr) (word : Bits (count * from))
+            → toNat word ≡ operand
+            → let each = λ (i : ℕ).
+              Conversion-apply (default_controls mxcsr) to (lane word from i) conversion in
+              toNat (ofLanes (count * to) to λ i. (each i).value) ≡ result)
+        → Wp env
+            (Unary-convert operands conversion)
+            regs memory
+            λ _. Represents view env (as_encoded encoding core (set_whole core n result)) pc
+  unfolding Unary-convert Conversion-lanesFrom Conversion-count activeAmong
+  Wp-Unary-convert_any encoding length conversion _ _ _ _ is_unmasked has_rounding reports not_half
+        divides at_most represents can_fault is_target reads computes =
+      let to = Size-bits (Conversion-target conversion) in
+      let bits = Conversion-count conversion (Length-bits length) * to in
+      let fills : to * (bits / to) ≡ bits = rw divides omega in
+      let all_lanes = rw divides at (setLanes_all to fills) in
+      rw (is_unmasked, has_rounding, reports)
+        (Wp-bind (
+          Wp-pure _ (
+            Wp-bind (
+              Wp-computeFrom represents can_fault not_half reads λ mxcsr word _ is_word flagged.
+                Wp-writeLanes_writable flagged is_target encoding length _ _ fills at_most
+                  (ap toNat (all_lanes _ _) ∙ computes mxcsr word is_word) λ _ written. written))))
+
+  pub Wp-compareToMask :
+      {n a : ℕ} {target : KReg} {left : VReg} (precision : Precision) (predicate : FloatPredicate)
+      (right : Sem (Bits 512)) (operand result : ℕ)
+      → IsOrdinary precision
+      → IsEnabled env.start Encoding.evex
+      → Represents view env core pc regs memory
+      → IsMask n target
+      → IsVector a left
+      → ReadsValue env regs memory right operand
+      → ((mxcsr : Mxcsr) (x y : Bits 512)
+          → toNat x ≡ all_bits core a % 2 ^ 512
+          → toNat y ≡ operand
+          → let format = Precision-format precision in
+            let width = FloatFormat-width format in
+            toNat (
+              set_results (ofNat 64 0) (range (512 / width)) λ i.
+                FloatPredicate-bit predicate format
+                  (default_controls mxcsr)
+                  (lane x width i)
+                  (lane y width i))
+            ≡ result % 2 ^ 64)
+      → Wp env
+          (compareToMask predicate precision Rounding.mxcsr none target left right)
+          regs memory
+          λ _. Represents view env (set_mask core n result) pc
+  unfolding compareToMask activeAmong merging
+  Wp-compareToMask _ _ _ _ result ordinary is_enabled represents is_target is_left reads computes =
+      rw ordinary.same_rounding (
+        Wp-bind (
+          Wp-readVec_any Encoding.evex is_enabled represents is_left omega λ x is_x. Wp-bind (
+            Wp-ReadsValue reads λ y is_y. Wp-bind (
+              Wp-pure _ (
+                Wp-bind (
+                  Wp-computeLanes _ _ _ represents refl λ _ flagged.
+                    Wp-writeMask flagged is_target _ result
+                      (rw (ordinary.same_controls (default_controls regs.mxcsr))
+                        (computes regs.mxcsr x y is_x is_y))
+                      λ _ written. written))))))

@@ -1,0 +1,164 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- How a platform MSR treats reads and writes. A bit that a rule does not mention is optional:
+-- changing it may fault, be ignored or succeed.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, divNat, eqBits, mulNat, ofDiscrete, subNat, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^^^◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Request.{PlatformReq}
+use X86.Msr.Masks.{bitsAt, bitsBelow, disturb, everyBit}
+use X86.Sem.Fault.{gp, gpIf, mayGpIf, stuckUnless}
+use X86.Sem.Sem.{Sem, askPlatform, maybe, pure, showsIf, ◌>>=◌, ◌>>◌}
+use X86.Std.List
+use X86.Std.Option
+
+pub data MsrAccess : Type 0 where
+  readWrite readOnly writeOnly : MsrAccess
+  -- Clearing a bit always succeeds.
+  clearable : MsrAccess
+  -- Read-only once bit 0 is set.
+  lockable : MsrAccess
+  -- A write may fault, since firmware may lock the register.
+  guarded : MsrAccess
+  -- Any access may fault, for reasons that are not modelled.
+  uncertain : MsrAccess
+
+instance abbrev pub eqMsrAccess : DecidableEq MsrAccess
+eqMsrAccess = ofDiscrete hlevel
+
+pub record MsrRule : Type 0 where
+  pub access : MsrAccess
+  -- Bits that accept any value.
+  pub writable : Bits 64
+  -- Bits that read as anything, unless in `alwaysClear`. A write takes their old value as zero.
+  pub volatile : Bits 64
+  -- Bits that fault if set.
+  pub reserved : Bits 64
+  -- Bits whose change is not modelled.
+  pub unmodelled : Bits 64
+
+-- Both ends are included.
+pub record MsrRange : Type 0 where
+  pub first : Nat
+  pub last : Nat
+
+unfoldable pub MsrRange-one : (index : Nat) → MsrRange
+MsrRange-one index = record { first = index; last = index }
+
+-- Register `k` of each group of `size` registers.
+unfoldable pub MsrRange-each : (x : MsrRange) (size k : Nat) → List MsrRange
+MsrRange-each x size k =
+    List.map (λ i. MsrRange-one (x.first + size * i + k))
+      (List.range ((x.last + 1 - x.first) / size))
+
+unfoldable pub MsrRange-contains : (x : MsrRange) (index : Nat) → Bool
+MsrRange-contains x index = x.first ≤ᵇ index && index ≤ᵇ x.last
+
+abbrev pub MsrTable : Type 0
+MsrTable = List (MsrRule × List MsrRange)
+
+-- Both vendors have these, with different bits.
+unfoldable pub specCtrl : Nat
+specCtrl = 0x48
+
+unfoldable pub predCmd : Nat
+predCmd = 0x49
+
+-- Bits outside `defined` are reserved.
+unfoldable pub control : (writable defined : Bits 64) → MsrRule
+control writable defined = record {
+  access = readWrite;
+  writable = writable;
+  volatile = 0 # 64;
+  reserved = ~~~ defined;
+  unmodelled = 0 # 64;
+}
+
+unfoldable pub constant : MsrRule
+constant = record (control everyBit everyBit) { access = readOnly }
+
+-- Reads as anything. A write faults or is ignored.
+unfoldable pub status : MsrRule
+status = record constant { volatile = everyBit }
+
+unfoldable pub command : (writable defined : Bits 64) → MsrRule
+command writable defined = record (control writable defined) {
+  access = writeOnly;
+  volatile = everyBit;
+}
+
+-- A counter or hint, which hardware may change.
+unfoldable pub gauge : (writable : Bits 64) → MsrRule
+gauge writable = record (control writable everyBit) { volatile = everyBit }
+
+-- Hardware may change only the writable bits.
+unfoldable pub enables : (writable : Bits 64) → MsrRule
+enables writable = record (gauge writable) { access = clearable; volatile = writable }
+
+-- No effect on execution while the `active` bits are clear.
+unfoldable pub inertUnless : (active : Bits 64) → MsrRule
+inertUnless active = record (gauge (0 # 64)) { access = uncertain; unmodelled = active }
+
+unfoldable pub inert : MsrRule
+inert = inertUnless (0 # 64)
+
+-- Bits other than the `known` ones may have effects.
+unfoldable pub partlyKnown : (writable known : Bits 64) → MsrRule
+partlyKnown writable known = record (control writable everyBit) {
+  unmodelled = ~~~ (writable ||| known);
+}
+
+-- What a counter counts. Some processors reserve pin control (19) and any thread (21).
+unfoldable pub eventSelect : MsrRule
+eventSelect = gauge (bitsBelow 32 &&& ~~~ bitsAt [ 19, 21 ])
+
+unfoldable pub accepting : (rule : MsrRule) (bits : Bits 64) → MsrRule
+accepting rule bits = record rule { writable = rule.writable ||| bits }
+
+-- Bits that no modelled write sets.
+unfoldable pub alwaysClear : (rule : MsrRule) → Bits 64
+alwaysClear rule = rule.reserved ||| (rule.volatile &&& rule.unmodelled)
+
+-- The value, without the faults of a read. If the platform holds none, only the bits that are
+-- always clear are known.
+unfoldable pub observe : (rule : MsrRule) (held : Option (Bits 64)) → Sem (Bits 64)
+observe rule held = do
+  let unsettled = if Option.isSome held then rule.volatile else everyBit
+  pure ((← disturb unsettled (Option.getD held (0 # 64))) &&& ~~~ alwaysClear rule)
+
+unfoldable pub read : (rule : MsrRule) (held : Option (Bits 64)) → Sem (Bits 64)
+read rule held = do
+  gpIf (rule.access == writeOnly)
+  mayGpIf (rule.access == uncertain)
+  observe rule held
+
+-- Faults if the register cannot hold `v`.
+unfoldable pub admit : (rule : MsrRule) (v : Bits 64) → Sem Unit
+admit rule v = do gpIf (v &&& rule.reserved != 0 # 64); mayGpIf (! Bits.subsetOf v rule.writable)
+
+-- The value kept when `v` is written over `old`.
+unfoldable pub accept : (rule : MsrRule) (old v : Bits 64) → Sem (Bits 64)
+accept rule old v = do
+  let changed = v ^^^ (old &&& ~~~ rule.volatile)
+  let tried = if rule.access == clearable then changed &&& v else changed
+  let doubtful = tried &&& ~~~ rule.writable
+  let checked = ! (← showsIf Choice.commandBitsUnchecked (rule.access == writeOnly))
+  gpIf ((v &&& rule.reserved != 0 # 64 && checked) || (rule.access == lockable && Bits.bit old 0))
+  stuckUnless (changed &&& rule.unmodelled == 0 # 64)
+  mayGpIf (doubtful != 0 # 64 || List.contains [ guarded, uncertain ] rule.access)
+  disturb doubtful v
+
+-- If the platform holds no value, the old one is unknown, so where bits are unmodelled even
+-- writing the value just read may get stuck.
+unfoldable pub write :
+    (rule : MsrRule) (index : Bits 32) (held : Option (Bits 64)) (v : Bits 64) → Sem Unit
+write rule index held v =
+    if rule.access == readOnly
+    then maybe gp
+    else do askPlatform (PlatformReq.writeMsr index (← accept rule (← observe rule held) v))

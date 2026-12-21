@@ -1,0 +1,550 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mid's operations on floats, worked out in a new register.
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.bits_theory.specs.Lemmas.FloatWords use convert-lt, from_int_lt
+from Rattle.ids.types use Class
+from Rattle.lanes_theory.specs.Lane use result
+from Rattle.lanes_theory.specs.Lemmas.Lowest use lowest_word
+from Rattle.machine.specs.Sizes use format, size, width
+from Rattle.machine.types use Float, Reg as XReg, Size, Vreg, Width
+from Rattle.mid.specs.Floats use arith as float_arith, three, to_int
+from Rattle.mid.specs.Graph use Graph as MidGraph, Line
+from Rattle.mid.specs.Lemmas.Floats use arith_word, fused-word
+from Rattle.mid.specs.Meaning use Regs as Words, effect, set
+from Rattle.mid.types use
+    Addr, FloatOp as FloatOp', Inst as MidInst, LaneOp, Operand, Reg-Type as Reg, ThreeOp
+from Rattle.selected.specs.Lemmas.Facts use past-floats
+from Rattle.selected.specs.Lemmas.Kit use
+    Keeps, Keeps-here, Keeps-then, Runs-append, Runs-map, StaysGeneral, StaysVector, Tidy, runs-op
+from Rattle.selected.specs.Lemmas.Lines use Gives, Value, sets
+from Rattle.selected.specs.Lemmas.Memory use Load-Gives, load_gave, loaded_at
+from Rattle.selected.specs.Lemmas.Registers use
+    Lone, Only-Keeps, Only-wrote, Runs-none, free_own_x, held, held_x, mov_x, mov_x_lem,
+    only_x_Keeps, only_x_wrote
+from Rattle.selected.specs.Selected use Becomes, Holds, Live, Moment, Runs
+from Rattle.wide_low.specs.Meaning use core, from_core
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use Floats, Mem, load
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst, Regs
+use Rattle.x64.specs.State as X
+from Rattle.x64.types use Op-Type as Op, Rm, Xm
+from Rattle.x64_select_theory.specs.At use Choice, Past
+from Rattle.x64_select_theory.specs.Choices use choices, sse
+from Rattle.x64_select_theory.specs.Lemmas.Addresses use AddrLive, spell, spell-address
+from Rattle.x64_select_theory.specs.Lemmas.At use vreg, vxmm
+from Rattle.x64_select_theory.specs.Lemmas.Choices use arith_is, fused_is, to_int_is
+from Rattle.x64_select_theory.specs.Lemmas.Loads use read-load
+from Rattle.x64_select_theory.specs.Lemmas.Operands use lands_here
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Alu use cut-lt, low-cut
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Choose use exec_Const
+from Rattle.x64_select_theory.specs.Lemmas.Rules.FloatKit use
+    WorkedX, clear_code, cleared, exec_Float_load, exec_arith, exec_convert, exec_from_int,
+    exec_from_xmm, exec_fused, exec_to_int, exec_to_xmm, exec_xorps, fits_guard, lands_x, load_fits,
+    low_of_low, low_of_other, merge_low, neg_bits, take_of, xorps, zero-fits
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Floats use Avoids, SuppliesX, supplies_x_stay
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Options use only_if
+from RattleLemmas.Floats use convert, from_int, negated, other_format
+from RattleLemmas.Instructions use mem, read
+from RattleLemmas.Processor use set_flags, set_gpr, set_vec
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use lt_of_Passes-ltb
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use Width as W, bits, bytes, w32, w64, width_of
+from RattleLemmas.Words use replace_low, truncate
+from native.Bits use bit_xor_comm, two-pow-pos
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+mod Operations (π : ℕ → Places) (G : MidGraph) (L : Graph) (κ : Choice) where
+from Rattle.x64_select_theory.specs.Lemmas.Rules.Floats.Sources π G L κ use SourceX, low_x
+
+-- ---- Mid's operation on two floats, worked out in a new register
+abbrev pub bin_value : FloatOp' → Float → Reg → Reg → Value
+bin_value op f a b area ρ m =
+    float_arith m.space.floats op (format f) (ρ a.id) (truncate (width_of (format f)) (ρ b.id))
+
+Bin-Gives : (op : FloatOp') (f : Float) (d a b : Reg)
+    → Gives (MidInst.FloatBin op f d a b) d.id (bin_value op f a b)
+unfolding effect
+Bin-Gives op f d a b area ρ m e q = by (ltb (ρ a.id) (2 ^ bits (width_of (format f)))) q
+  where
+    by : (c : Bool)
+        → only_if c (set d.id (bin_value op f a b area ρ m)) ≡ some e
+        → e ≡ set d.id (bin_value op f a b area ρ m)
+    by true k = sym (some-injective _ _ k)
+    by false k = absurd (none-ne-some _ k)
+
+bin_worked :
+    (after : Live) (op : FloatOp') (f : Float) (d a b : Reg) (acc : Vreg) (p : Xm) (area : ℕ)
+    (ρ : Words) (t : Regs) (m : Mem)
+    → m.space.floats ≡ choices
+    → t.vec (32 + a.id) % 2 ^ 64 ≡ ρ a.id
+    → ρ a.id < 2 ^ bits (width_of (format f))
+    → SuppliesX t m f p (ρ b.id)
+    → WorkedX π G L κ after d.id acc.n t
+        (Op.FloatArith (sse op) f acc (vxmm a) p)
+        (bin_value op f a b area ρ m)
+        t m
+bin_worked after op f d a b acc p area ρ t m is held fits second =
+    let W = width_of (format f) in
+    let h = vxmm a in
+    let first_is : t.vec h.n % 2 ^ bits W ≡ ρ a.id =
+      rw (← low_of_low f (t.vec (32 + a.id)), held) (mod-eq_of_lt fits) in
+    let v = float_arith m.space.floats op (format f) (ρ a.id) (truncate W (ρ b.id)) in
+    let v_fits : v < 2 ^ bits W = (arith_word m.space.floats op (format f) _ _).1 in
+    (Keeps-here κ after d.id t, t.flags, replace_low W (t.vec h.n) v,
+      merge_low f _ v (rw held fits) v_fits,
+      exec_arith (sse op) f acc h p (core t m) second.0 second.1
+        ∙ rw (first_is, second.2, is,
+              arith_is op (format f) (ρ a.id) (truncate W (ρ b.id)) fits
+                (mod-lt (ρ b.id) (two-pow-pos (bits W))))
+            refl)
+
+pub Float-bin :
+    (past : List Line) (live after : Live) (tidy : Tidy κ) (c : Class) (op : FloatOp') (f : Float)
+    (d a b : Reg) (acc : Vreg) (p : Xm)
+    → d.id < κ.regs
+    → κ.class d.id ≡ c
+    → Lone c
+    → κ.class a.id ≡ Class.Float
+    → Passes (live a.id)
+    → SourceX past live f p b
+    → ¬ (StaysVector κ after d.id acc.n)
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.FloatBin op f d a b)
+        (Inst.Op (Op.FloatArith (sse op) f acc (vxmm a) p) ∷ take_of c d acc)
+        after
+unfolding effect
+Float-bin past live after tidy c op f d a b acc p l cd one ca la sb free more =
+    lands_x π G L κ past live after tidy c (MidInst.FloatBin op f d a b) (bin_value op f a b) d acc
+      [] (Op.FloatArith (sse op) f acc (vxmm a) p) l cd one free (Bin-Gives op f d a b) more
+      λ area ρ m t first q st e.
+        let fits : ρ a.id < 2 ^ bits (width_of (format f)) = lt_of_Passes-ltb _ _ (
+          fits_guard (ltb (ρ a.id) (2 ^ bits (width_of (format f))))
+            (set d.id (bin_value op f a b area ρ m)) (set d.id (bin_value op f a b area ρ m)) e) in
+        Runs-none t m _ (refl,
+          bin_worked after op f d a b acc p area ρ t m (past-floats q) (held_x π G L κ a st la ca)
+            fits (sb area ρ m t first q st))
+
+-- ---- the same, where the first operand may have bits above the float
+abbrev lowest_value : FloatOp' → Width → Reg → Reg → Value
+lowest_value op w a b area ρ m = result m.space.floats (LaneOp.Lowest op) w (ρ a.id) (ρ b.id)
+
+lowest_is : (φ : Floats) (op : FloatOp') (w : Width) (x a b : ℕ)
+    → x % 2 ^ 64 ≡ a
+    → replace_low w32 x (float_arith φ op binary32 (x % 2 ^ 32) (b % 2 ^ 32)) % 2 ^ 64
+      ≡ result φ (LaneOp.Lowest op) w a b
+lowest_is φ op w x a b held =
+    let first : a % 2 ^ 32 ≡ x % 2 ^ 32 = omega only held in
+    let fits = (arith_word φ op binary32 (x % 2 ^ 32) (b % 2 ^ 32)).1 in
+    rw (lowest_word φ op w a b, first) (omega only (held, fits))
+
+pub Float-lowest :
+    (past : List Line) (live after : Live) (tidy : Tidy κ) (c : Class) (op : FloatOp') (w : Width)
+    (d a b : Reg) (acc : Vreg) (p : Xm)
+    → d.id < κ.regs
+    → κ.class d.id ≡ c
+    → Lone c
+    → κ.class a.id ≡ Class.Float
+    → Passes (live a.id)
+    → SourceX past live Float.F32 p b
+    → ¬ (StaysVector κ after d.id acc.n)
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.Lanes (LaneOp.Lowest op) w d (Operand.Reg a) (Operand.Reg b))
+        (Inst.Op (Op.FloatArith (sse op) Float.F32 acc (vxmm a) p) ∷ take_of c d acc)
+        after
+unfolding effect
+Float-lowest past live after tidy c op w d a b acc p l cd one ca la sb free more =
+    lands_x π G L κ past live after tidy c
+      (MidInst.Lanes (LaneOp.Lowest op) w d (Operand.Reg a) (Operand.Reg b)) (lowest_value op w a b)
+      d acc [] (Op.FloatArith (sse op) Float.F32 acc (vxmm a) p) l cd one free
+      (λ area ρ m e q. sym (some-injective _ _ q)) more
+      λ area ρ m t first q st e.
+        let second = sb area ρ m t first q st in
+        let x = t.vec (32 + a.id) in
+        let v = float_arith m.space.floats op binary32 (x % 2 ^ 32) (ρ b.id % 2 ^ 32) in
+        Runs-none t m _ (refl, (Keeps-here κ after d.id t, t.flags, replace_low w32 x v,
+          lowest_is m.space.floats op w x (ρ a.id) (ρ b.id) (held_x π G L κ a st la ca),
+          exec_arith (sse op) Float.F32 acc (vxmm a) p (core t m) second.0 second.1
+            ∙ rw (second.2, past-floats q,
+                  arith_is op binary32 (x % 2 ^ 32) (ρ b.id % 2 ^ 32) omega omega)
+                refl))
+
+-- ---- Mid's fused operation, worked out in a new register that starts as the addend
+abbrev pub fused_value : Float → Reg → Reg → Reg → Value
+fused_value f a b c area ρ m = three m.space.floats (ThreeOp.Fma f) (ρ a.id) (ρ b.id) (ρ c.id)
+
+Fused-Gives : (f : Float) (d a b c : Reg)
+    → Gives (MidInst.Three (ThreeOp.Fma f) d a b c) d.id (fused_value f a b c)
+unfolding effect
+Fused-Gives f d a b c area ρ m e q = by (ltb (ρ c.id) (2 ^ bits (width_of (format f)))) q
+  where
+    by : (k : Bool)
+        → only_if k (set d.id (fused_value f a b c area ρ m)) ≡ some e
+        → e ≡ set d.id (fused_value f a b c area ρ m)
+    by true k = sym (some-injective _ _ k)
+    by false k = absurd (none-ne-some _ k)
+
+fused_worked :
+    (after : Live) (f : Float) (d a b c : Reg) (acc h : Vreg) (p : Xm) (area : ℕ) (ρ : Words)
+    (t t₁ : Regs) (m₁ : Mem)
+    → m₁.space.floats ≡ choices
+    → t₁.vec acc.n ≡ t.vec (32 + c.id)
+    → t.vec (32 + c.id) % 2 ^ 64 ≡ ρ c.id
+    → ρ c.id < 2 ^ bits (width_of (format f))
+    → t₁.vec h.n % 2 ^ bits (width_of (format f)) ≡ truncate (width_of (format f)) (ρ a.id)
+    → SuppliesX t₁ m₁ f p (ρ b.id)
+    → Keeps κ after d.id t t₁
+    → WorkedX π G L κ after d.id acc.n t (Op.Fma f acc h p) (fused_value f a b c area ρ m₁) t₁ m₁
+unfolding three
+fused_worked after f d a b c acc h p area ρ t t₁ m₁ is e held fits first second k =
+    let W = width_of (format f) in
+    let added : t₁.vec acc.n % 2 ^ bits W ≡ truncate W (ρ c.id) =
+      rw (e, ← low_of_low f (t.vec (32 + c.id)), held) refl in
+    let v = fused_value f a b c area ρ m₁ in
+    let v_fits : v < 2 ^ bits W = (fused-word m₁.space.floats (format f) _ _ _).1 in
+    (k, t₁.flags, replace_low W (t₁.vec acc.n) v, merge_low f _ v (rw (e, held) fits) v_fits,
+      exec_fused f acc h p (core t₁ m₁) second.0 second.1
+        ∙ rw (first, second.2, added, is,
+              fused_is (format f) (truncate W (ρ a.id)) (truncate W (ρ b.id)) (truncate W (ρ c.id))
+                (mod-lt (ρ a.id) (two-pow-pos (bits W))) (mod-lt (ρ b.id) (two-pow-pos (bits W)))
+                (mod-lt (ρ c.id) (two-pow-pos (bits W))))
+            refl)
+
+pub Float-fused :
+    (past : List Line) (live after : Live) (tidy : Tidy κ) (k : Class) (f : Float) (d a b c : Reg)
+    (acc : Vreg) (p : Xm)
+    → d.id < κ.regs
+    → κ.class d.id ≡ k
+    → Lone k
+    → κ.class a.id ≡ Class.Float
+    → Passes (live a.id)
+    → κ.class c.id ≡ Class.Float
+    → Passes (live c.id)
+    → SourceX past live f p b
+    → ¬ (StaysVector κ after d.id acc.n)
+    → Avoids p acc.n
+    → (vxmm a).n ≢ acc.n
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.Three (ThreeOp.Fma f) d a b c)
+        (mov_x acc (vxmm c) ++ (Inst.Op (Op.Fma f acc (vxmm a) p) ∷ take_of k d acc))
+        after
+unfolding effect
+Float-fused past live after tidy k f d a b c acc p l cd one ca la cc lc sb free nb na more =
+    lands_x π G L κ past live after tidy k (MidInst.Three (ThreeOp.Fma f) d a b c)
+      (fused_value f a b c) d acc (mov_x acc (vxmm c)) (Op.Fma f acc (vxmm a) p) l cd one free
+      (Fused-Gives f d a b c) more
+      λ area ρ m t first q st e.
+        let fits : ρ c.id < 2 ^ bits (width_of (format f)) = lt_of_Passes-ltb _ _ (
+          fits_guard (ltb (ρ c.id) (2 ^ bits (width_of (format f))))
+            (set d.id (fused_value f a b c area ρ m)) (set d.id (fused_value f a b c area ρ m))
+            e) in
+        Runs-map (mov_x acc (vxmm c)) t m _ _
+          (λ t₁ m₁ x. (x.0,
+            rw (← x.0) (
+              fused_worked after f d a b c acc (vxmm a) p area ρ t t₁ m₁ (rw x.0 (past-floats q))
+                x.1 (held_x π G L κ c st lc cc) fits
+                (rw (x.2.vector (vxmm a).n na) (low_x f a st la ca))
+                (rw x.0 (supplies_x_stay f p m _ x.2 nb (sb area ρ m t first q st)))
+                (only_x_Keeps κ after d.id acc.n free x.2))))
+          (mov_x_lem acc (vxmm c) t m)
+
+-- the same where the word is worked out in d's own register
+pub lands_x_here :
+    (past : List Line) (live after : Live) (i : MidInst) (f : Value) (d : Reg) (pre : List LowInst)
+    (op : Op)
+    → κ.class d.id ≡ Class.Float
+    → Gives i d.id f
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Moment π G L κ past live (λ area ρ m t first.
+      effect area ρ m i ≡ some (set d.id (f area ρ m))
+      → Runs pre t m
+          λ t₁ m₁. (m₁ ≡ m) × WorkedX π G L κ after d.id (32 + d.id) t op (f area ρ m) t₁ m₁)
+    → Becomes π G L κ past live i (pre ++ [ Inst.Op op ]) after
+unfolding Runs
+lands_x_here past live after i f d pre op c gives more work =
+    sets π G L κ past live after i f (pre ++ [ Inst.Op op ]) d.id gives more
+      λ area ρ m t first p st q.
+        let v = f area ρ m in
+        let goal : Regs → Mem → Type 0 = λ t' m'.
+          (m' ≡ m)
+          × Keeps κ after d.id t t'
+          × (Passes (after d.id) → Holds π G L κ (κ.class d.id) t' d.id v) in
+        Runs-append pre [ Inst.Op op ] t m goal (
+          Runs-map pre t m _ _
+            (λ t₁ m₁ x. runs-op op [] t₁ m₁ goal _ x.1.4 (x.0,
+              Keeps-then κ after d.id x.1.0 (
+                only_x_Keeps κ after d.id (32 + d.id) (free_own_x κ after d.id c)
+                  (only_x_wrote t₁ m₁ (32 + d.id) x.1.2 x.1.1)),
+              λ here. rw c (rw (update_same t₁.vec (32 + d.id) x.1.2) x.1.3)))
+            (work area ρ m t first p st q))
+
+-- ---- Mid's other operations on floats
+pub float_to_int :
+    (past : List Line) (live after : Live) (tidy : Tidy κ) (f : Float) (s : Size) (d a : Reg)
+    → d.id < κ.regs
+    → κ.class d.id ≡ Class.Int
+    → κ.class a.id ≡ Class.Float
+    → Passes (live a.id)
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.FloatToInt f s d a)
+        [ Inst.Op (Op.FloatToInt f s (vreg d) (Xm.Xmm (vxmm a))) ]
+        after
+unfolding effect
+float_to_int past live after tidy f s d a l c ca la more =
+    lands_here π G L κ past live after tidy (MidInst.FloatToInt f s d a)
+      (λ area ρ m.
+        to_int m.space.floats (format f) (size s) (truncate (width_of (format f)) (ρ a.id)))
+      d [] (Op.FloatToInt f s (vreg d) (Xm.Xmm (vxmm a))) l c
+      (λ area ρ m e q. sym (some-injective _ _ q)) more
+      λ area ρ m t first q st e. Runs-none t m _ (refl, (Keeps-here κ after d.id t, t.flags,
+        exec_to_int f s (vreg d) (Xm.Xmm (vxmm a)) (core t m) (t.vec (32 + a.id)) refl
+          ∙ rw (low_x f a st la ca, past-floats q,
+                to_int_is (format f) (size s) _ (cut-lt (width_of (format f)) (ρ a.id)))
+              refl))
+
+-- the low half of a word that a vector register has too
+pub float_bits : (past : List Line) (live after : Live) (tidy : Tidy κ) (d a b : Reg)
+    → d.id < κ.regs
+    → κ.class d.id ≡ Class.Int
+    → κ.class b.id ≡ Class.Float
+    → Passes (live b.id)
+    → ((area : ℕ) (ρ : Words) (m : Mem) → Past area past ρ m → ρ a.id ≡ ρ b.id)
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.Zext Width.W32 d a)
+        [ Inst.Op (Op.FromXmm Size.S32 (vreg d) (vxmm b)) ]
+        after
+unfolding effect
+float_bits past live after tidy d a b l c cb lb same more =
+    lands_here π G L κ past live after tidy (MidInst.Zext Width.W32 d a)
+      (λ area ρ m. truncate w32 (ρ a.id)) d [] (Op.FromXmm Size.S32 (vreg d) (vxmm b)) l c
+      (λ area ρ m e q. sym (some-injective _ _ q)) more
+      λ area ρ m t first q st e. Runs-none t m _ (refl, (Keeps-here κ after d.id t, t.flags,
+        exec_from_xmm Size.S32 (vreg d) (vxmm b) (core t m)
+          ∙ rw (low_x Float.F32 b st lb cb, same area ρ m q) refl))
+
+-- a word in memory, from Mid's load
+pub float_load : (past : List Line) (live after : Live) (w : Width) (f : Float) (d : Reg) (a : Addr)
+    → width w ≡ width_of (format f)
+    → κ.class d.id ≡ Class.Float
+    → AddrLive κ live a L.outgoing
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.Load w d a)
+        [ Inst.Op (Op.FloatLoad f (vxmm d) (spell L.outgoing a)) ]
+        after
+unfolding Runs
+float_load past live after w f d a wide c h more =
+    lands_x_here past live after (MidInst.Load w d a) (loaded_at w a) d []
+      (Op.FloatLoad f (vxmm d) (spell L.outgoing a)) c (Load-Gives w d a) more
+      λ area ρ m t first p st q.
+        let v = loaded_at w a area ρ m in
+        let e : load m (bytes (width w)) (X.address t.gpr (spell L.outgoing a)) ≡ some v =
+          rw (spell-address π G L κ a st h) (load_gave w d a area ρ m q) in
+        let e' : read (core t m) (mem (spell L.outgoing a) (bytes (width_of (format f)))) ≡ some v =
+          rw (← wide) (read-load t m (spell L.outgoing a) (bytes (width w)) ∙ e) in
+        let e₂ : load m (bytes (width_of (format f))) (X.address t.gpr (spell L.outgoing a))
+            ≡ some v =
+          rw (← wide) e in
+        (refl, (Keeps-here κ after d.id t, t.flags, v, mod-eq_of_lt (load_fits f m _ v st.bytes e₂),
+          exec_Float_load f (vxmm d) (spell L.outgoing a) (core t m) v e'))
+
+-- ---- the sign of a float, flipped by a word with only that bit
+abbrev pub sign_bit : Float → ℕ
+sign_bit f = 2 ^ (bits (width_of (format f)) - 1)
+
+abbrev neg_value : Float → Reg → Value
+neg_value f a area ρ m = negated (format f) (ρ a.id)
+
+neg_Gives : (f : Float) (d a : Reg) → Gives (MidInst.FloatNeg f d a) d.id (neg_value f a)
+unfolding effect
+neg_Gives f d a area ρ m e q = by (ltb (ρ a.id) (2 ^ bits (width_of (format f)))) q
+  where
+    by : (c : Bool)
+        → only_if c (set d.id (neg_value f a area ρ m)) ≡ some e
+        → e ≡ set d.id (neg_value f a area ρ m)
+    by true k = sym (some-injective _ _ k)
+    by false k = absurd (none-ne-some _ k)
+
+abbrev sign_code : Float → XReg → Vreg → List LowInst
+sign_code f g sign = [ Inst.Op (Op.Const g (sign_bit f)), Inst.Op (Op.ToXmm Size.S64 sign g) ]
+
+neg_run :
+    (after : Live) (f : Float) (d a : Reg) (g : XReg) (sign : Vreg) (area : ℕ) (ρ : Words) (m : Mem)
+    (t : Regs)
+    → sign.n ≢ 32 + a.id
+    → ¬ (StaysGeneral κ after d.id g.n)
+    → ¬ (StaysVector κ after d.id sign.n)
+    → t.vec (32 + a.id) % 2 ^ 64 ≡ ρ a.id
+    → ρ a.id < 2 ^ bits (width_of (format f))
+    → t.vec (32 + a.id) < 2 ^ 128
+    → Runs (sign_code f g sign) t m λ t₁ m₁.
+      (m₁ ≡ m)
+      × WorkedX π G L κ after d.id sign.n t (xorps sign (vxmm a)) (neg_value f a area ρ m) t₁ m₁
+unfolding Runs
+neg_run after f d a g sign area ρ m t na freeg frees h fits small =
+    let T₀ = sign_bit f in
+    let goal : Regs → Mem → Type 0 = λ t₁ m₁.
+      (m₁ ≡ m)
+      × WorkedX π G L κ after d.id sign.n t (xorps sign (vxmm a)) (neg_value f a area ρ m) t₁ m₁ in
+    let c₁ = set_gpr (set_flags (core t m) t.flags) g.n (T₀ % 2 ^ 64) in
+    let t₁ = from_core t c₁ in
+    let c₂ = set_vec (set_flags (core t₁ m) t₁.flags) sign.n (t₁.gpr g.n) in
+    let t₂ = from_core t₁ c₂ in
+    let k₁ = Only-Keeps κ after d.id g.n freeg (Only-wrote t m g.n (T₀ % 2 ^ 64) t.flags) in
+    let k₂ =
+      only_x_Keeps κ after d.id sign.n frees (only_x_wrote t₁ m sign.n (t₁.gpr g.n) t₁.flags) in
+    runs-op (Op.Const g T₀) [ Inst.Op (Op.ToXmm Size.S64 sign g) ] t m goal c₁
+      (exec_Const π G L κ g T₀ (core t m))
+      (runs-op (Op.ToXmm Size.S64 sign g) [] t₁ m goal c₂ (exec_to_xmm Size.S64 sign g (core t₁ m))
+        (refl, (Keeps-then κ after d.id k₁ k₂, t₂.flags,
+          bit_xor (t₂.vec sign.n) (t₂.vec (32 + a.id)),
+          rw (update_other t₁.vec sign.n _ (32 + a.id) λ q. na (sym q),
+              update_same t₁.vec sign.n (t₁.gpr g.n), update_same t.gpr g.n (T₀ % 2 ^ 64),
+              bit_xor_comm (T₀ % 2 ^ 64) (t.vec (32 + a.id)))
+            (neg_bits f _ _ h fits),
+          exec_xorps sign (vxmm a) (core t₂ m)
+            (rw (update_same t₁.vec sign.n (t₁.gpr g.n), update_same t.gpr g.n (T₀ % 2 ^ 64)) omega)
+            (rw (update_other t₁.vec sign.n _ (32 + a.id) λ q. na (sym q)) small))))
+
+pub float_neg_lem :
+    (past : List Line) (live after : Live) (tidy : Tidy κ) (c : Class) (f : Float) (d a : Reg)
+    (g : XReg) (sign : Vreg)
+    → d.id < κ.regs
+    → κ.class d.id ≡ c
+    → Lone c
+    → κ.class a.id ≡ Class.Float
+    → Passes (live a.id)
+    → ¬ (StaysGeneral κ after d.id g.n)
+    → ¬ (StaysVector κ after d.id sign.n)
+    → sign.n ≢ 32 + a.id
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.FloatNeg f d a)
+        (sign_code f g sign ++ (Inst.Op (xorps sign (vxmm a)) ∷ take_of c d sign))
+        after
+unfolding effect
+float_neg_lem past live after tidy c f d a g sign l cd one ca la freeg frees na more =
+    lands_x π G L κ past live after tidy c (MidInst.FloatNeg f d a) (neg_value f a) d sign
+      (sign_code f g sign) (xorps sign (vxmm a)) l cd one frees (neg_Gives f d a) more
+      λ area ρ m t first q st e.
+        let fits : ρ a.id < 2 ^ bits (width_of (format f)) = lt_of_Passes-ltb _ _ (
+          fits_guard (ltb (ρ a.id) (2 ^ bits (width_of (format f))))
+            (set d.id (neg_value f a area ρ m)) (set d.id (neg_value f a area ρ m)) e) in
+        neg_run after f d a g sign area ρ m t na freeg frees (held_x π G L κ a st la ca) fits
+          (st.fit.vector (32 + a.id))
+
+-- ---- a conversion into a cleared register, so that what lies above its result is known
+pub Float-from_Int :
+    (past : List Line) (live after : Live) (tidy : Tidy κ) (k : Class) (f : Float) (s : Size)
+    (d a : Reg) (c : Vreg)
+    → d.id < κ.regs
+    → κ.class d.id ≡ k
+    → Lone k
+    → κ.class a.id ≡ Class.Int
+    → Passes (live a.id)
+    → ¬ (StaysVector κ after d.id c.n)
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.IntToFloat f s d a)
+        (clear_code c ++ (Inst.Op (Op.IntToFloat f s c c (Rm.Reg (vreg a))) ∷ take_of k d c))
+        after
+unfolding effect
+Float-from_Int past live after tidy k f s d a c l cd one ca la free more =
+    lands_x π G L κ past live after tidy k (MidInst.IntToFloat f s d a)
+      (λ area ρ m. from_int (format f) (size s) (truncate (size s) (ρ a.id))) d c (clear_code c)
+      (Op.IntToFloat f s c c (Rm.Reg (vreg a))) l cd one free
+      (λ area ρ m e q. sym (some-injective _ _ q)) more
+      λ area ρ m t first q st e.
+        Runs-map (clear_code c) t m _ _
+          (λ t₁ m₁ x.
+            let v = from_int (format f) (size s) (truncate (size s) (ρ a.id)) in
+            let word : t₁.gpr (32 + a.id) ≡ ρ a.id =
+              x.2.general (32 + a.id) ∙ held π G L κ a st la ca in
+            let fit : t₁.gpr (32 + a.id) < 2 ^ 64 =
+              rw (x.2.general (32 + a.id)) (st.fit.general (32 + a.id)) in
+            (x.0, (only_x_Keeps κ after d.id c.n free x.2, t₁.flags,
+              replace_low (width_of (format f)) (t₁.vec c.n) v,
+              merge_low f _ v (rw x.1 (zero-fits f)) (from_int_lt f (size s) _),
+              exec_from_int f s c (Rm.Reg (vreg a)) (core t₁ m₁) (t₁.gpr (32 + a.id)) refl fit
+                ∙ rw (low-cut s (t₁.gpr (32 + a.id)) fit, word) refl)))
+          (cleared c t m)
+
+pub Float-convert :
+    (past : List Line) (live after : Live) (tidy : Tidy κ) (k : Class) (f : Float) (d a : Reg)
+    (c : Vreg)
+    → d.id < κ.regs
+    → κ.class d.id ≡ k
+    → Lone k
+    → κ.class a.id ≡ Class.Float
+    → Passes (live a.id)
+    → ¬ (StaysVector κ after d.id c.n)
+    → c.n ≢ 32 + a.id
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.FloatToFloat f d a)
+        (clear_code c ++ (Inst.Op (Op.FloatToFloat f c c (Xm.Xmm (vxmm a))) ∷ take_of k d c))
+        after
+unfolding effect
+Float-convert past live after tidy k f d a c l cd one ca la free na more =
+    lands_x π G L κ past live after tidy k (MidInst.FloatToFloat f d a)
+      (λ area ρ m. convert (format f) (truncate (width_of (other_format (format f))) (ρ a.id))) d c
+      (clear_code c) (Op.FloatToFloat f c c (Xm.Xmm (vxmm a))) l cd one free
+      (λ area ρ m e q. sym (some-injective _ _ q)) more
+      λ area ρ m t first q st e.
+        Runs-map (clear_code c) t m _ _
+          (λ t₁ m₁ x.
+            let v = convert (format f) (truncate (width_of (other_format (format f))) (ρ a.id)) in
+            let same_word : t₁.vec (32 + a.id) ≡ t.vec (32 + a.id) =
+              x.2.vector (32 + a.id) λ y. na (sym y) in
+            let low_is : t₁.vec (32 + a.id) % 2 ^ bits (width_of (other_format (format f)))
+                ≡ truncate (width_of (other_format (format f))) (ρ a.id) =
+              rw (same_word, ← held_x π G L κ a st la ca) (sym (low_of_other f _)) in
+            (x.0, (only_x_Keeps κ after d.id c.n free x.2, t₁.flags,
+              replace_low (width_of (format f)) (t₁.vec c.n) v,
+              merge_low f _ v (rw x.1 (zero-fits f)) (convert-lt (format f) _),
+              exec_convert f c c (Xm.Xmm (vxmm a)) (core t₁ m₁) (t₁.vec (32 + a.id)) refl
+                ∙ rw low_is refl)))
+          (cleared c t m)
+
+-- a double fills the word, whatever the first operand has
+pub Float-widen :
+    (past : List Line) (live after : Live) (tidy : Tidy κ) (k : Class) (d a : Reg) (c : Vreg)
+    → d.id < κ.regs
+    → κ.class d.id ≡ k
+    → Lone k
+    → κ.class a.id ≡ Class.Float
+    → Passes (live a.id)
+    → ¬ (StaysVector κ after d.id c.n)
+    → ((r : ℕ) → Passes (after r) → r ≢ d.id → Passes (live r))
+    → Becomes π G L κ past live
+        (MidInst.FloatToFloat Float.F64 d a)
+        (Inst.Op (Op.FloatToFloat Float.F64 c (vxmm a) (Xm.Xmm (vxmm a))) ∷ take_of k d c)
+        after
+unfolding effect
+Float-widen past live after tidy k d a c l cd one ca la free more =
+    lands_x π G L κ past live after tidy k (MidInst.FloatToFloat Float.F64 d a)
+      (λ area ρ m. convert binary64 (truncate w32 (ρ a.id))) d c []
+      (Op.FloatToFloat Float.F64 c (vxmm a) (Xm.Xmm (vxmm a))) l cd one free
+      (λ area ρ m e q. sym (some-injective _ _ q)) more
+      λ area ρ m t first q st e.
+        let x = t.vec (32 + a.id) in
+        let v = convert binary64 (truncate w32 (ρ a.id)) in
+        let low_is : x % 2 ^ 32 ≡ ρ a.id % 2 ^ 32 = omega only (held_x π G L κ a st la ca) in
+        let fits : v < 2 ^ 64 = convert-lt binary64 _ in
+        Runs-none t m _ (refl, (Keeps-here κ after d.id t, t.flags, replace_low w64 x v,
+          omega only fits,
+          exec_convert Float.F64 c (vxmm a) (Xm.Xmm (vxmm a)) (core t m) x refl ∙ rw low_is refl))

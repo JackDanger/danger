@@ -1,0 +1,232 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- If a program starts without a fault at one placement, its statics have their types at every one.
+-- The type checker can't say this, since it ignores sizes and ranges of valid numbers.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.codegen.specs.Closed use HasTypedValue
+from Rattle.codegen.specs.Lemmas.Closed.Checker use all_offsets_fit, offsets_fit
+from Rattle.codegen.specs.Lemmas.Closed.Lists use passes
+from Rattle.codegen.specs.Lemmas.Closed.Moving use
+    AllMove, Moves, inside, moved, next_move, no_moves, still_encodes, unmoved
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Expressions use pointer_to, scalar_value
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use all, bind, is_some, repeat, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, aggregate_constant, function_constant, next_constant, no_constants,
+    repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Environment, instantiate, lookup
+from RattleLanguage.Value use Callee, Value, Values, to_function, to_table, to_values, uninit
+from RattleLists.Cases use is_there
+from RattleMachine.Statics use
+    Placement, add_static, add_statics, initial_memory, position_of, value_of_constant,
+    values_of_constants
+from RattleMemory.Memory use Memory, pointer_into
+from RattleMemory.Result use Result, done, ◌>>=◌
+from RattleTables.Table use IsIn
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub is_done : {A : Type 0} → Result A → Bool
+is_done (done _) = true
+is_done _ = false
+
+both_done : {A B : Type 0} (first : Result A) (next : A → Result B)
+    → is_done (first >>= next) ≡ true
+    → (a : A) × (is_done first ≡ true) × (is_done (next a) ≡ true)
+both_done (done a) _ holds = (a, refl, holds)
+both_done _ _ never = absurd (false≢true never)
+
+-- Where the first is something, the second is something related.
+abbrev Leads : {A : Type 0} → (A → A → Type 0) → Option A → Option A → Type 0
+Leads _ none _ = Unit
+Leads _ (some _) none = ⊥
+Leads R (some old) (some new) = R old new
+
+leads_bind :
+    {A B : Type 0} (R : A → A → Type 0) (S : B → B → Type 0) (old new : Option A)
+    (f g : A → Option B)
+    → Leads R old new
+    → ((a b : A) → R a b → Leads S (f a) (g b))
+    → Leads S (bind old f) (bind new g)
+leads_bind _ _ none _ _ _ _ _ = tt
+leads_bind _ _ (some _) none _ _ never _ = absurd never
+leads_bind _ _ (some a) (some b) _ _ related next = next a b related
+
+leads_found : {A : Type 0} (R : A → A → Type 0) (old : A) (found : Option A)
+    → Leads R (some old) found
+    → (new : A) × (found ≡ some new) × R old new
+leads_found _ _ (some new) related = (new, refl, related)
+leads_found _ _ none never = absurd never
+
+leads_after : {A B : Type 0} (S : B → B → Type 0) (first : Option A) (f g : A → Option B)
+    → ((a : A) → Leads S (f a) (g a))
+    → Leads S (bind first f) (bind first g)
+leads_after _ none _ _ _ = tt
+leads_after _ (some a) _ _ next = next a
+
+mod _ (program : Program) (is_wide : address_space program.declarations.target ≡ 2 ^ 64)
+    (old new : Placement program.declarations.target)
+    (is_low : (id : ℕ) → (0 < new.of_static id) × (new.of_static id < 2 ^ 47)) (item : ℕ)
+    (context : Context) where
+  abbrev Moved : Value → Value → Type 0
+  Moved = Moves program.declarations.target
+
+  abbrev AllMoved : Values → Values → Type 0
+  AllMoved = AllMove program.declarations.target
+
+  abbrev value_at : Placement program.declarations.target → Constant → Option Value
+  value_at placement = value_of_constant program placement item context
+
+  abbrev values_at : Placement program.declarations.target → Constants → Option Values
+  values_at placement = values_of_constants program placement item context
+
+  stays : (value : Option Value) → Leads Moved value value
+  stays none = tt
+  stays (some value) = unmoved value
+
+  copies_move : {a b : Value} (count : ℕ)
+      → Moved a b
+      → AllMoved (to_values (repeat count a)) (to_values (repeat count b))
+  copies_move zero _ = no_moves
+  copies_move (suc count) moves = next_move moves (copies_move count moves)
+
+  mutual
+    constant_moves : (it : Constant)
+        → offsets_fit program.declarations.target it ≡ true
+        → Leads Moved (value_at old it) (value_at new it)
+    constant_moves (scalar_constant ty bits) _ = stays (scalar_value context ty bits)
+    constant_moves (aggregate_constant ty variant fields) fit =
+        leads_after Moved (concrete context ty) _ _ λ own.
+          leads_bind AllMoved Moved (values_at old fields) (values_at new fields)
+            (λ it. some (Value.aggregate own variant it))
+            (λ it. some (Value.aggregate own variant it)) (constants_move fields fit)
+            λ a b moves. inside own variant a b moves
+    constant_moves (repeat_constant ty count element) fit =
+        leads_after Moved (concrete context ty) _ _ λ own.
+          let array =
+            λ (it : Value). Option.some (Value.aggregate own 0 (to_values (repeat count it))) in
+          leads_bind Moved Moved (value_at old element) (value_at new element) array array
+            (constant_moves element fit) λ _ _ moves. inside own 0 _ _ (copies_move count moves)
+    constant_moves (function_constant id indices) _ =
+        let callee : List Concrete → Callee =
+          λ arguments. record { id = id; generic_args = arguments } in
+        let pointer =
+          λ (placement : Placement program.declarations.target) (arguments : List Concrete).
+            Option.some (
+              pointer_to (λ origin. to_function origin (callee arguments))
+                (placement.of_function item (callee arguments)).0) in
+        leads_after Moved (traverse (lookup context.environment) indices) (pointer old)
+          (pointer new)
+          λ arguments.
+            moved _ _ (grind_qf only (is_wide, (new.of_function item (callee arguments)).1))
+    constant_moves (table_constant index) _ =
+        let pointer = λ (placement : Placement program.declarations.target) (witness : Concrete).
+          Option.some
+            (pointer_to (λ origin. to_table origin witness) (placement.of_table item witness).0) in
+        leads_after Moved (lookup context.environment index) (pointer old) (pointer new)
+          λ witness. moved _ _ (grind_qf only (is_wide, (new.of_table item witness).1))
+    constant_moves (static_constant id offset) fit =
+        let pointer = λ (placement : Placement program.declarations.target) (position : ℕ).
+          Option.some (Value.ptr (pointer_into position (placement.of_static id + offset))) in
+        leads_after Moved (position_of id program.statics) (pointer old) (pointer new)
+          λ _. moved _ _ (grind_qf only (is_wide, fit, is_low id))
+
+    constants_move : (fields : Constants)
+        → all_offsets_fit program.declarations.target fields ≡ true
+        → Leads AllMoved (values_at old fields) (values_at new fields)
+    constants_move no_constants _ = no_moves
+    constants_move (next_constant first rest) fit =
+        leads_bind Moved AllMoved (value_at old first) (value_at new first) _ _
+          (constant_moves first (grind_qf only fit))
+          λ a b one.
+            leads_bind AllMoved AllMoved (values_at old rest) (values_at new rest)
+              (λ it. some (Values.next_value a it)) (λ it. some (Values.next_value b it))
+              (constants_move rest (grind_qf only fit)) λ _ _ others. next_move one others
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  abbrev context_in : Environment → Context
+  context_in environment = record { declarations = program.declarations; environment = environment }
+
+  mod _ (contents : Static → Context → Layout → Option Bytes) where
+    abbrev has_contents : Static → Bool
+    has_contents item = is_some (
+        bind
+          (instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) [])
+          λ environment.
+            bind (type_layout (context_in environment) item.type)
+              (contents item (context_in environment)))
+
+    one_has_contents : (item : Static) (memory : Memory)
+        → is_done (add_static program placement contents item memory) ≡ true
+        → has_contents item ≡ true
+    one_has_contents _ _ is_added = grind_qf only is_added
+
+    all_have_contents : (items : List Static) (memory : Memory)
+        → is_done (add_statics program placement contents items memory) ≡ true
+        → all has_contents items ≡ true
+    all_have_contents [] _ _ = refl
+    all_have_contents (item ∷ rest) memory are_added =
+        let (larger, first, others) =
+          both_done (add_static program placement contents item memory)
+            (add_statics program placement contents rest) are_added in
+        λ i. one_has_contents item memory first i && all_have_contents rest larger others i
+
+  abbrev encoded : Static → Context → Layout → Option Bytes
+  encoded item context layout =
+      bind (value_of_constant program placement item.id context item.initial)
+        (layout.encode (placement.of_nans item.id))
+
+  pub statics_are_typed :
+      address_space program.declarations.target ≡ 2 ^ 64
+      → is_done (initial_memory program placement) ≡ true
+      → (item : Static) (environment : Environment) → IsIn item program.statics
+      → offsets_fit program.declarations.target item.initial ≡ true
+      → instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+        ≡ some environment
+      → HasTypedValue program item (context_in environment)
+  statics_are_typed is_wide starts item environment is_in fit has_environment other is_low =
+      let context = context_in environment in
+      let (_, _, are_added) =
+        both_done (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics [])
+          (λ _. add_statics program placement encoded program.statics []) starts in
+      let has =
+        passes item (has_contents encoded) program.statics
+          (all_have_contents encoded program.statics [] are_added) is_in in
+      let (_, has_bytes) = is_there (bind (type_layout context item.type) (encoded item context)) (
+        subst
+          (λ it.
+            is_some (
+              bind it λ own.
+                bind (type_layout (context_in own) item.type) (encoded item (context_in own)))
+            ≡ true)
+          has_environment has) in
+      let (layout, has_layout, is_encoded) =
+        bind_found (type_layout context item.type) (encoded item context) has_bytes in
+      let (ty, _, is_layout) =
+        bind_found (concrete context item.type) (layout_of program.declarations) has_layout in
+      let (old, is_old, encodes) =
+        bind_found (value_of_constant program placement item.id context item.initial)
+          (layout.encode (placement.of_nans item.id)) is_encoded in
+      let (new, is_new, moves) =
+        leads_found (Moves program.declarations.target) old
+          (value_of_constant program other item.id context item.initial)
+          (subst
+            (λ it.
+              Leads (Moves program.declarations.target) it
+                (value_of_constant program other item.id context item.initial))
+            is_old
+            (constant_moves program is_wide placement other is_low item.id context item.initial
+              fit)) in
+      (new, is_new,
+        ap (λ it. is_some (bind it λ (own : Layout). own.encode 0 new)) has_layout
+          ∙ still_encodes program.declarations ty layout _ 0 old new is_layout moves
+              (ap is_some encodes))

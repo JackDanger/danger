@@ -1,0 +1,346 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a tree gives on every path that doesn't fault or lack room, and what it leaves in memory.
+
+from Rattle.body.specs.Lowering use single, ◌+++◌, ◌≔◌
+from Rattle.lower.specs.Lemmas.Folding.Ending use IsSilent, Next, Settles, Watch, by_step
+from Rattle.lower.specs.Statics use OnlyGives, faults, gives, overflows, reserves
+from RattleDenotation.Context use Action, Context, has_type, with_layout
+from RattleDenotation.Denotation use
+    Flow, aborting, and_then, finish_with, normally, or_fault, reserving, run_action, run_body,
+    run_rvalue, run_statement, write
+from RattleDenotation.Expressions use Locals, evaluate, update
+from RattleDenotation.Operations use Call, Invocation, Op, Room, abort, for_tables, on_world, plain
+from RattleDenotation.Program use enter
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use MemoryAnswer
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Body, Local, Rvalue, Statement, Ty, assign, skip, type_overflow, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleLists.Cases use same_some
+from RattleMachine.Thread use Caller, Computation, at_node, new_thread
+from RattleMemory.Memory use Memory, MemoryChoice, perform_memory
+from RattleMemory.Result use done
+from RattleTrees.Node use Arity, Choice, Node, choose, fault, graft, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind-pure, bind_assoc, fault-bind, pure-bind, root-bind, root-node
+from RattleTrees.Tree use Tree, node, pure, root, trigger, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Run : Type 0 → Type 0
+Run = Tree (Op ⊕ Call)
+
+abbrev pub Claim : Type 0 → Type 1
+Claim A = A → Memory → Type 0
+
+run_body-append : (context : Context) (types : List Ty) (first second : Body) (locals : Locals)
+    → run_body context types (first +++ second) locals
+      ≡ (run_body context types first locals >>= and_then (run_body context types second))
+run_body-append context types skip second locals =
+    sym (pure-bind (normally locals) (and_then (run_body context types second)))
+run_body-append context types (statement ⨾ rest) second locals =
+    let start =
+      reserving (is_some (late_method statement)) for_tables
+        (run_statement context types statement locals) in
+    ap (λ next. start >>= next)
+      (fun_ext (by_cases λ it. run_body-append context types rest second it))
+    ∙ sym (bind_assoc start _ _)
+  where
+    by_cases :
+        ((it : Locals)
+          → run_body context types (rest +++ second) it
+            ≡ (run_body context types rest it >>= and_then (run_body context types second)))
+        → (flow : Flow)
+        → and_then (run_body context types (rest +++ second)) flow ≡ (
+            and_then (run_body context types rest) flow
+            >>= and_then (run_body context types second))
+    by_cases later (normally it) = later it
+    by_cases _ flow = sym (pure-bind flow (and_then (run_body context types second)))
+
+mod _ (watch : Watch) where
+  pub record Gives {A : Type 0} (tree : Run A) (memory : Memory) (Post : Claim A) : Type 0 where
+    pub then : (next : A → Computation) (callers : List Caller)
+        → ((a : A) (later : Memory)
+            → Post a later
+            → Settles watch (at_node (root (next a)) callers) later)
+        → Settles watch (at_node (root (tree >>= next)) callers) memory
+
+  mod _ {A : Type 0} {memory : Memory} {Post : Claim A} where
+    by_root : (n : Node (Op ⊕ Call) A (Run A))
+        → ((next : A → Computation) (callers : List Caller)
+            → ((a : A) (later : Memory)
+                → Post a later
+                → Settles watch (at_node (root (next a)) callers) later)
+            → Next watch (at_node (graft (λ a. root (next a)) (λ u. u >>= next) n) callers) memory)
+        → Gives (node n) memory Post
+    by_root n steps = record {
+      then = λ next callers rest.
+          let at = graft (λ a. root (next a)) λ u. u >>= next in
+          subst⁻¹ (λ it. Settles watch (at_node it callers) memory)
+            (root-bind (node n) next ∙ ap at (root-node n))
+            (by_step watch _ memory (steps next callers rest));
+    }
+
+    pub at_once : (a : A) → Post a memory → Gives (pure a) memory Post
+    at_once a post = record {
+      then = λ next callers rest.
+          subst⁻¹ (λ it. Settles watch (at_node (root it) callers) memory) (pure-bind a next)
+            (rest a memory post);
+    }
+
+    pub faulting : Gives (node fault) memory Post
+    faulting = by_root fault λ _ _ _. tt
+
+    pub overflowing : Gives (aborting type_overflow) memory Post
+    overflowing = by_root _ λ _ _ _. tt
+
+    pub with_room : (needed : Bool) (room : Room) {tree : Run A}
+        → Gives tree memory Post
+        → Gives (reserving needed room tree) memory Post
+    with_room true _ it = by_root _ λ next callers rest. it.then next callers rest
+    with_room false _ it = it
+
+    pub choosing : (arity : Arity) (next : Choice arity → Run A)
+        → ((choice : Choice arity) → Gives (next choice) memory Post)
+        → Gives (node (choose arity next)) memory Post
+    choosing _ _ each = by_root _ λ next callers rest choice. (each choice).then next callers rest
+
+    pub if_found : (found : Option A)
+        → ((a : A) → found ≡ some a → Post a memory)
+        → Gives (or_fault found) memory Post
+    if_found (some a) post = at_once a (post a refl)
+    if_found none _ = faulting
+
+    pub unless_too_deep : (test : Bool) {tree : Run A}
+        → Gives tree memory Post
+        → Gives (cond test (aborting type_overflow) tree) memory Post
+    unless_too_deep true _ = overflowing
+    unless_too_deep false it = it
+
+    pub weaker : {tree : Run A} {Was : Claim A}
+        → Gives tree memory Was
+        → ((a : A) (later : Memory) → Was a later → Post a later)
+        → Gives tree memory Post
+    weaker it more = record {
+      then =
+          λ next callers rest. it.then next callers λ a later was. rest a later (more a later was);
+    }
+
+    pub in_turn : {B : Type 0} {first : Run B} {second : B → Run A}
+        → Gives first memory (λ b later. Gives (second b) later Post)
+        → Gives (first >>= second) memory Post
+    in_turn {first} {second} it = record {
+      then = λ next callers rest.
+          subst⁻¹ (λ tree. Settles watch (at_node (root tree) callers) memory)
+            (bind_assoc first second next)
+            (it.then (λ b. second b >>= next) callers λ b later its. its.then next callers rest);
+    }
+
+    pub after_found : {B : Type 0} (found : Option B) {second : B → Run A}
+        → ((b : B) → found ≡ some b → Gives (second b) memory Post)
+        → Gives (or_fault found >>= second) memory Post
+    after_found (some b) {second} rest =
+        subst⁻¹ (λ tree. Gives tree memory Post) (pure-bind b second) (rest b refl)
+    after_found none {second} _ =
+        subst⁻¹ (λ tree. Gives tree memory Post) (fault-bind second) faulting
+
+  -- ## Calls
+
+  returns_to :
+      {value : Value} {tree : Computation} (caller : Caller) (callers : List Caller)
+      (memory : Memory)
+      → OnlyGives value tree
+      → Settles watch (at_node (root (caller value)) callers) memory
+      → Settles watch (at_node (root tree) (caller ∷ callers)) memory
+  returns_to caller callers memory (gives is) rest = rw is (by_step watch _ memory rest)
+  returns_to caller callers memory (faults is) _ = rw is (by_step watch _ memory tt)
+  returns_to caller callers memory (overflows _ is) _ = rw is (by_step watch _ memory tt)
+  returns_to caller callers memory (reserves _ _ is later) rest =
+      rw is (by_step watch _ memory (returns_to caller callers memory later rest))
+
+  pub calling : (invocation : Invocation) {value : Value} {memory : Memory} {Post : Claim Value}
+      → OnlyGives value (enter watch.program invocation)
+      → Post value memory
+      → Gives (trigger {E = Op ⊕ Call} (inr invocation)) memory Post
+  calling invocation {value} {memory} only post = by_root _ λ next callers rest.
+      returns_to _ callers memory only ((at_once value post).then next callers rest)
+
+  pub as_main : (invocation : Invocation) (memory : Memory)
+      → Gives (enter watch.program invocation) memory (λ value _. watch.Returns value)
+      → Settles watch (new_thread invocation) memory
+  as_main invocation memory it = by_step watch _ memory (
+      subst (λ tree. Settles watch (at_node (root tree) [ pure ]) memory)
+        (bind-pure (enter watch.program invocation))
+        (it.then pure [ pure ] λ value later post.
+          let is_back = root-node {E = Op ⊕ Call} (ret value) in
+          rw is_back (by_step watch _ later (rw is_back (by_step watch _ later post)))))
+
+  -- ## Expressions
+
+  abbrev pub Does : Option Action → Memory → Claim Value → Type 0
+  Does none _ _ = Unit
+  Does (some (ret value)) memory Post = Post value memory
+  Does (some fault) _ _ = Unit
+  Does (some (choose arity next)) memory Post =
+      (choice : Choice arity) (value : Value) → next choice ≡ some value → Post value memory
+  Does (some (op (inl (abort type_overflow)) _)) _ _ = Unit
+  Does (some (op (inl (on_world (plain o))) result)) memory Post =
+      IsSilent o
+      × ((choice : MemoryChoice o) (answer : MemoryAnswer o) (later : Memory)
+          → perform_memory watch.program.declarations.target o choice memory ≡ done (answer, later)
+          → watch.Kept later × ((value : Value) → result answer ≡ some value → Post value later))
+  Does _ _ _ = ⊥
+
+  pub record Acts (action : Option Action) (memory : Memory) (Post : Claim Value) : Type 0 where
+    pub does : Does action memory Post
+
+  mod _ {memory : Memory} {Post : Claim Value} where
+    pub acting : (action : Option Action) → Does action memory Post → Acts action memory Post
+    acting _ does = record { does = does }
+
+    by_node :
+        (action : Option Action) → Does action memory Post → Gives (run_action action) memory Post
+    by_node none _ = faulting
+    by_node (some (ret value)) post = at_once value post
+    by_node (some fault) _ = faulting
+    by_node (some (choose _ result)) each =
+        by_root _ λ next callers rest choice.
+          (if_found (result choice) (each choice)).then next callers rest
+    by_node (some (op (inl (abort type_overflow)) _)) _ = by_root _ λ _ _ _. tt
+    by_node (some (op (inl (on_world (plain _))) result)) (is_silent, each) =
+        by_root _ λ next callers rest. (is_silent,
+          λ choice answer later is.
+            let (kept, post) = each choice answer later is in
+            (kept, (if_found (result answer) post).then next callers rest))
+    by_node _ never = absurd never
+
+    pub by_action :
+        {action : Option Action} → Acts action memory Post → Gives (run_action action) memory Post
+    by_action {action} acts = by_node action acts.does
+
+    pub acts_on : {A : Type 0} (found : Option A) (next : A → Option Action)
+        → ((a : A) → found ≡ some a → Acts (next a) memory Post)
+        → Acts (bind found next) memory Post
+    acts_on (some a) _ rest = rest a refl
+    acts_on none _ _ = acting none tt
+
+    pub acts_with_layout : (context : Context) (ty : Concrete) (next : Layout → Option Action)
+        → ((layout : Layout)
+            → layout_of context.declarations ty ≡ some layout
+            → Acts (next layout) memory Post)
+        → Acts (with_layout context ty next) memory Post
+    acts_with_layout context ty next = by_layout (layout_of context.declarations ty)
+      where
+        by_layout : (found : Option Layout)
+            → ((layout : Layout) → found ≡ some layout → Acts (next layout) memory Post)
+            → Acts
+                (elim found [
+                  | some layout ↦ next layout
+                  | none ↦ some (op (inl (abort type_overflow)) absurd)
+                ])
+                memory Post
+        by_layout (some layout) rest = rest layout refl
+        by_layout none _ = acting _ tt
+
+  -- ## Bodies
+
+  abbrev pub Normally : Claim Locals → Claim Flow
+  Normally Post (normally locals) memory = Post locals memory
+  Normally _ _ _ = ⊥
+
+  mod _ (context : Context) (types : List Ty) where
+    pub record Runs (body : Body) (locals : Locals) (memory : Memory) (Post : Claim Flow)
+        : Type 0 where
+      pub gives : Gives (run_body context types body locals) memory Post
+
+    abbrev pub Fits : Local → Value → Type 0
+    Fits target value =
+        (ty : Ty) × (get_elem? types target ≡ some ty) × (has_type context value ty ≡ true)
+
+    abbrev pub IsPlain : Rvalue → Type 0
+    IsPlain value =
+        (action : Option Action)
+        → run_rvalue context.declarations.target value action ≡ run_action action
+
+    -- Only a flow that goes on normally reaches the body.
+    abbrev pub Before : Body → Claim Flow → Claim Flow
+    Before body Post (normally locals) memory = Runs body locals memory Post
+    Before _ Post flow memory = Post flow memory
+
+    pub finishes :
+        (locals : Locals) (target : Local) (value : Value) {memory : Memory} {Post : Claim Flow}
+        → (Fits target value → Post (normally (update locals target value)) memory)
+        → Gives (finish_with context types locals target value) memory Post
+    finishes locals target value {memory} {Post} post = if_found _ λ flow is.
+        let (changed, is_written, same) =
+          bind_found (write context types locals target value) _ is in
+        let (ty, has, fits) = bind_found (get_elem? types target) _ is_written in
+        let (typed, updated) = only_if_found _ _ fits in
+        subst (λ it. Post it memory) (ap normally updated ∙ same_some same) (post (ty, has, typed))
+
+    mod _ {locals : Locals} {memory : Memory} {Post : Claim Flow} where
+      pub runs_nothing : Post (normally locals) memory → Runs skip locals memory Post
+      runs_nothing post = record { gives = at_once _ post }
+
+      pub runs_less : {body : Body} {Was : Claim Flow}
+          → Runs body locals memory Was
+          → ((flow : Flow) (later : Memory) → Was flow later → Post flow later)
+          → Runs body locals memory Post
+      runs_less it more = record { gives = weaker it.gives more }
+
+      pub runs_one : (statement : Statement)
+          → Gives (run_statement context types statement locals) memory Post
+          → Runs (single statement) locals memory Post
+      runs_one _ it = record { gives = in_turn (with_room _ _ (weaker it last)) }
+        where
+          last : (flow : Flow) (later : Memory)
+              → Post flow later
+              → Gives (and_then (run_body context types skip) flow) later Post
+          last (normally _) _ post = at_once _ post
+          last _ _ post = at_once _ post
+
+      pub runs_on : {first second : Body}
+          → Runs first locals memory (Before second Post)
+          → Runs (first +++ second) locals memory Post
+      runs_on {first} {second} it = record {
+        gives =
+            subst⁻¹ (λ tree. Gives tree memory Post)
+              (run_body-append context types first second locals)
+              (in_turn (weaker it.gives goes_on));
+      }
+        where
+          goes_on : (flow : Flow) (later : Memory)
+              → Before second Post flow later
+              → Gives (and_then (run_body context types second) flow) later Post
+          goes_on (normally _) _ rest = rest.gives
+          goes_on _ _ post = at_once _ post
+
+      pub runs_both : {first second : Body} {Between : Claim Locals}
+          → Runs first locals memory (Normally Between)
+          → ((next : Locals) (later : Memory) → Between next later → Runs second next later Post)
+          → Runs (first +++ second) locals memory Post
+      runs_both {second} {Between} it rest = runs_on (record { gives = weaker it.gives goes_on })
+        where
+          goes_on : (flow : Flow) (later : Memory)
+              → Normally Between flow later
+              → Before second Post flow later
+          goes_on (normally next) later between = rest next later between
+          goes_on _ _ never = absurd never
+
+      pub assigns : (target : Local) (value : Rvalue)
+          → IsPlain value
+          → Acts (evaluate context locals value) memory (λ result later.
+            Fits target result → Post (normally (update locals target result)) later)
+          → Runs (target ≔ value) locals memory Post
+      assigns target value is_plain acts = runs_one (assign target value) (
+          subst⁻¹ (λ tree. Gives (tree >>= finish_with context types locals target) memory Post)
+            (is_plain _)
+            (in_turn (weaker (by_action acts) λ result _ post. finishes locals target result post)))

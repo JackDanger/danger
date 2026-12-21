@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the compiler and the runtime use.
+
+from Prim.Native.Nat use max, ℕ, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, ℤ
+from RattleLanguage.Layout use arrange, arranged_shape, can_restrict, extent_of, layout_within
+from RattleLanguage.Layout.Rules use Case, Extent, arrangement_of, capped, cases_from, discriminants
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Usable.Arrangements use accepted_on, chosen_plan_fits
+from RattleLanguage.Proofs.Usable.Cases use are_cases
+from RattleLanguage.Proofs.Usable.Inputs use capped_are_proper
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Syntax use Repr
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleUsable.Conditions use
+    Each, HasDistinctTags, IsPacking, IsPowerOfTwo, IsProper, Suits, are_distinct, is_plain_repr,
+    is_shaped_for, is_supported_repr, is_valid_repr
+from RattleUsable.Proofs.Arrangements use is_accepted, suited_plan_tells
+from RattleUsable.Proofs.Repr use
+    align_is_power, plain_is_shaped, plain_packing, suits_by_test, tag_is_narrow, tags_by_test
+from native.List use length
+from std.Bool use true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub layout_is_proper : (declarations : Declarations)
+    → declarations.target ≡ x86_64
+    → (depth : ℕ) (ty : Concrete) (layout : Layout)
+    → layout_within declarations depth ty ≡ some layout
+    → IsProper (extent_of layout) × (layout.size ≤ max_type_size x86_64)
+layout_is_proper declarations _ = is_proper_within declarations
+
+pub valid_repr_suits : (repr : Repr) (variants : List (List Extent))
+    → is_valid_repr repr (map length variants) ≡ true
+    → Suits repr variants
+valid_repr_suits = suits_by_test
+
+-- The main theorem: MIR's checks pass. `Suits` is of the extents that the rules place, which a
+-- packing caps.
+pub arrange_succeeds : (repr : Repr) (types : List (List Concrete)) (variants : List (List Layout))
+    → map length types ≡ map length (map (map extent_of) variants)
+    → Each (Each IsProper) (map (map extent_of) variants)
+    → Suits repr (map (map (capped repr.pack)) (map (map extent_of) variants))
+    → is_supported_repr repr ≡ true
+    → is_shaped_for repr (length types) ≡ true
+    → let shape = arranged_shape x86_64 repr variants in
+      (declarations : Declarations)
+      → declarations.target ≡ x86_64
+      → arrange declarations repr types variants
+        ≡ only_if (can_restrict types shape.size repr.valid) shape
+arrange_succeeds repr types variants counts proper suits supported shaped _ on_x86_64 =
+    ap (accepted_on repr variants types) on_x86_64
+    ∙ is_accepted repr variants types counts proper suits supported shaped
+
+-- The extents that the rules place, which a packing caps.
+abbrev placed_in : Repr → List (List Extent) → List (List Extent)
+placed_in repr variants = map (map (capped repr.pack)) variants
+
+placed_are_proper : (repr : Repr) (variants : List (List Extent))
+    → Each (Each IsProper) variants
+    → Suits repr (placed_in repr variants)
+    → Each (Each IsProper) (placed_in repr variants)
+placed_are_proper repr variants proper suits =
+    capped_are_proper repr.pack variants suits.packing proper
+
+pub arrangement_is_proper : (repr : Repr) (variants : List (List Extent))
+    → Each (Each IsProper) variants
+    → Suits repr (placed_in repr variants)
+    → IsProper (arrangement_of x86_64 repr variants).extent
+arrangement_is_proper repr variants proper suits =
+    let placed = placed_in repr variants in
+    let are = are_cases repr placed (placed_are_proper repr variants proper suits) suits.align in
+    let fits =
+      chosen_plan_fits x86_64 repr placed are λ ty given. (suits.given_tag ty given).0 in
+    record {
+      align = fits.align;
+      niche = fits.niche (suited_plan_tells repr placed are suits).narrow;
+    }
+
+-- So a type is too large if any of its variants is.
+pub case_fits : (repr : Repr) (variants : List (List Extent))
+    → Each (Each IsProper) variants
+    → is_supported_repr repr ≡ true
+    → IsPacking repr.pack
+    → Each
+        (λ (case : Case). case.size ≤ (arrangement_of x86_64 repr variants).extent.size)
+        (cases_from repr 0 (placed_in repr variants))
+case_fits repr variants proper supported packing case member =
+    let placed = placed_in repr variants in
+    let are =
+      are_cases repr placed (capped_are_proper repr.pack variants packing proper)
+        (align_is_power repr supported) in
+    ((chosen_plan_fits x86_64 repr placed are (tag_is_narrow repr supported)).each case
+      member).size
+
+pub distinct_tags : (cases : List Case) (size : ℕ)
+    → are_distinct (map (λ (n : ℤ). modulo n (256 ^ size)) (discriminants x86_64 cases)) ≡ true
+    → HasDistinctTags cases size
+distinct_tags cases size = tags_by_test size cases
+
+-- ---- Types that are neither packed nor laid out by another form, as the runtime's
+
+uncapped : (extents : List Extent) → map (capped none) extents ≡ extents
+uncapped [] = refl
+uncapped (extent ∷ others) = λ i. extent ∷ uncapped others i
+
+uncapped_all : (variants : List (List Extent)) → map (map (capped none)) variants ≡ variants
+uncapped_all [] = refl
+uncapped_all (extents ∷ rest) = λ i. uncapped extents i ∷ uncapped_all rest i
+
+plain_suits : (repr : Repr) (variants : List (List Extent))
+    → is_plain_repr repr ≡ true
+    → Suits repr variants
+    → Suits repr (placed_in repr variants)
+plain_suits repr variants plain suits =
+    subst (λ (pack : Option ℕ). Suits repr (map (map (capped pack)) variants))
+      (sym (plain_packing repr plain))
+      (subst (Suits repr) (sym (uncapped_all variants)) suits)
+
+pub plain_arrange_succeeds :
+    (repr : Repr) (types : List (List Concrete)) (variants : List (List Layout))
+    → map length types ≡ map length (map (map extent_of) variants)
+    → Each (Each IsProper) (map (map extent_of) variants)
+    → Suits repr (map (map extent_of) variants)
+    → (is_supported_repr repr && is_plain_repr repr) ≡ true
+    → let shape = arranged_shape x86_64 repr variants in
+      (declarations : Declarations)
+      → declarations.target ≡ x86_64
+      → arrange declarations repr types variants
+        ≡ only_if (can_restrict types shape.size repr.valid) shape
+plain_arrange_succeeds repr types variants counts proper suits checked =
+    let plain : is_plain_repr repr ≡ true = grind_qf only checked in
+    arrange_succeeds repr types variants counts proper
+      (plain_suits repr (map (map extent_of) variants) plain suits) (grind_qf only checked)
+      (plain_is_shaped repr plain (length types))
+
+pub plain_arrangement_is_proper : (repr : Repr) (variants : List (List Extent))
+    → Each (Each IsProper) variants
+    → Suits repr variants
+    → is_plain_repr repr ≡ true
+    → IsProper (arrangement_of x86_64 repr variants).extent
+plain_arrangement_is_proper repr variants proper suits plain =
+    arrangement_is_proper repr variants proper (plain_suits repr variants plain suits)

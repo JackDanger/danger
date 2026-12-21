@@ -1,0 +1,446 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each atomic operation does to a semaphore's word.
+mod Steps {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Threads.Atomic use before
+from Rattle.os.crate.proofs.Lock.Promising {𝓁} use due_twice, if_leveled, promising
+from Rattle.os.crate.proofs.Lock.WordSteps {𝓁} use counting_on
+from Rattle.os.crate.proofs.Semaphore.NumberOps {𝓁} use exchanged
+from Rattle.os.crate.proofs.Semaphore.Numbers {𝓁} use OnFinding
+from Rattle.os.crate.proofs.Semaphore.Roll {𝓁} use
+    Lighter, Unheard, Without, as_bound, awaiting, awaiting_all, awaiting_nobody, departing,
+    enrolling, first_unheard, hold_in, no_first, reweighing
+from Rattle.os.specs.Lock.Promising use fdue, fpromised
+from Rattle.os.specs.Lock.Whole use Hold
+from Rattle.os.specs.Lock.Word use futex_of
+from Rattle.os.specs.Lock.WordAtRest use fkey, share_at, terms_for
+from Rattle.os.specs.Semaphore.Count {𝓁} use
+    Count, Demand, Entry, Roll, are_awaited, demand_model, fbound, fcounting, fdemander, fentered,
+    first_of, fmarked, froll, fwatched, hold_debt, the_mark, total_of, watched_model
+from Rattle.os.specs.Semaphore.Numbers {𝓁} use Writes
+from Rattle.os.specs.Semaphore.Rows {𝓁} use
+    Lightens, Load, MayStopAt, fbarged_in, fto_leave, fto_lighten
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, seen, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use ◌or◌
+from RattleAssertions.Quantifiers use exists, given, truth
+from RattleOwnership.Atom {𝓁} use has_promise, is_due
+from RattleOwnership.Formula {𝓁} use Formula, fatom, ftrue, ◌⋆◌
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Model use Model, left_of, number, number_of, pair, right_of
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stored.Meaning {𝓁} use is_below
+from RattleOwnership.Stored.World {𝓁} use ◌⇛◌
+from RattleOwnership.Tokens use Token
+from RattleSep.Ghost {𝓁} use agree, reset
+from RattleSep.Obtaining use learn
+from RattleSep.Operations.Ledger {𝓁} use announce_wake
+from RattleSep.Script {𝓁} use ◌▸◌
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    alone, along, applied, assoc', first, forget, itself, mono, same, second, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left, on_right
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give, picking
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, cases, entailed, exact, finish, from, have, update, ◌>>=◌, ◌>>◌
+from RattleTriples.Fold use Fold
+from RattleTriples.Milestones {𝓁} use credit, heard
+from RattleTriples.Obligations use News, Obligation
+from RattleTypes.Rules.Borrows {𝓁} use ghost
+from RattleTypes.Rules.Loans {𝓁} use on_ledger
+from native.Bool use eqb
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev watched_in : Model → Option Hold
+watched_in (number _) = none
+watched_in (pair a b) = some (hold_in (pair a b))
+
+abbrev demand_in : Model → Option Demand
+demand_in (number _) = none
+demand_in (pair a b) = some (record {
+  is_waiting = eqb (number_of (left_of a)) 1;
+  ticket = number_of (right_of a);
+  count = number_of (left_of b);
+  watched = watched_in (right_of b);
+})
+
+flag_back : (b : Bool) → eqb (cond b 1 0) 1 ≡ b
+flag_back true = refl
+flag_back false = refl
+
+watched_back : (h : Option Hold) → watched_in (watched_model h) ≡ h
+watched_back none = refl
+watched_back (some _) = refl
+
+demand_back : (d : Option Demand) → demand_in (demand_model d) ≡ d
+demand_back none = refl
+demand_back (some d) =
+    λ i. some (record d { is_waiting = flag_back d.is_waiting i; watched = watched_back d.watched i })
+
+abbrev pub a_demand : (is_waiting : Bool) (ticket count : ℕ) → Option Hold → Demand
+a_demand b ticket count h = record { is_waiting = b; ticket = ticket; count = count; watched = h }
+
+-- What a waiting demander learns when it finds t.
+pub record Sighting (w : Count) (news : News) (before : ℕ) (was : Option Hold) (t : ℕ) : Type 0 where
+  pub count : ℕ
+  pub watched : Option Hold
+  pub is_marked : t ≡ count + the_mark
+  pub has_fallen : (count < before) ⊎ ((count ≡ before) × (watched ≡ was))
+  pub if_nobody : watched ≡ none → w.lost ≡ count
+  pub unheard : Unheard w news watched
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ (w : Count) (Kept : ℕ → Formula) where
+  abbrev demander : Option Demand → Assertion
+  demander d = mean (fdemander w d)
+
+  abbrev Handling : (t : ℕ) (next : Option ℕ) (P Q : Assertion) → Type (𝓁 + 1)
+  Handling = OnFinding w.word.pointer w.word.start (fcounting w Kept)
+
+  abbrev kept : ℕ → Assertion
+  kept n = mean (Kept n)
+
+  abbrev pub beside_demand : Option Demand → Roll → (t : ℕ) → Writes → Assertion
+  beside_demand d roll t writes =
+      mean (fmarked w d roll t writes ⋆ froll w (are_awaited d) roll 0 ⋆ Kept (total_of roll + w.lost))
+
+  pub as_demander : (d : Option Demand) (t access : ℕ) (older : Writes)
+      → mean (fcounting w Kept t access older) ∗ demander d
+        ⊢ exists λ (z : (roll : Roll) × total_of roll + w.lost < the_mark).
+          (demander d ∗ demander d) ∗ beside_demand d z.0 t ((t, access) ∷ older)
+  as_demander d t access older = by do
+    from [ "word", "mine" ]
+    z ← obtain "word" itself
+    e ← learn [ "word", "mine" ] (mono (first _) itself ⨾ agree _ _ _ _ _ _)
+    have [ "word" ] [ "theirs", "word" ] (
+        along (λ x. demander x ∗ beside_demand x z.0 t ((t, access) ∷ older))
+          (sym (demand_back z.1) ∙ ap demand_in e ∙ demand_back d))
+    exact [ "theirs", "mine", "word" ] (choosing _ (z.0, z.2) (assoc' _ _ _))
+
+  -- ---- Entering
+
+  mod _ (fold : Fold) (me : ℕ) (O : List Obligation) (κ : Lifetime) (τ : Token) (k : Load)
+      (Q : Formula) (i : ℕ) where
+    abbrev pub outside : Assertion
+    outside = mean (fbarged_in w Kept fold me O κ τ k Q false)
+
+    abbrev pub inside : Assertion
+    inside = mean (fbarged_in w Kept fold me O κ τ k Q true)
+
+    going_in : (roll : Roll)
+        → total_of roll + w.lost ≤ k.most
+        → mean (froll w false roll 0) ∗ kept (total_of roll + w.lost) ∗ credit i ∗ outside
+          ⇛ exists λ (z : (more : Roll) × (total_of more ≡ total_of roll + suc k.extra)).
+            (mean (froll w false z.0 0) ∗ kept (total_of z.0 + w.lost)) ∗ inside
+    going_in roll has_room = by do
+      begin [ "roll", "kept", "credit", "debts", "way" ]
+      update [ "debts" ] [ "debts" ] (promising w.word.level me O λ _. futex_of w.word (suc i) 0)
+      promised ← obtain "debts" itself
+      have [ "debts" ] [ "debts", "promise" ] itself
+      have [ "promise", "credit" ] [ "bound" ] (as_bound w (promised, i))
+      update [ "roll", "bound" ] [ "roll" ] (enrolling w ((promised, i), k.extra) roll 0)
+      (more, weighs) ← obtain "roll" itself
+      have [ "roll" ] [ "roll", "entered" ] itself
+      let n = total_of roll + w.lost
+      let is : n + suc k.extra ≡ total_of more + w.lost = omega only weighs
+      have [ "way", "kept" ] [ "kept", "mine" ]
+          (mono (picking _ (n, has_room)) itself ⨾ applied _ ⨾ mono (along kept is) itself)
+      finish [ "roll", "kept", "debts", "entered", "mine" ] (
+          choosing _ (more, weighs) (assoc' _ _ _ ⨾ mono itself (choosing _ (promised, i) itself)))
+
+    barging_in : (t : ℕ) → t ≤ k.most → Handling t (some (t + suc k.extra)) (credit i ∗ outside) inside
+    barging_in t has_room old new older = by do
+      begin [ "word", "mine", "_" ]
+      (roll, d, _) ← obtain "word" itself
+      have [ "word" ] [ "demander", "word" ] itself
+      is_idle ← learn [ "word" ] (
+          first _
+          ⨾ elim d as (λ x. mean (fmarked w x roll t ((t, old) ∷ older)) ⊢ truth (x ≡ none)) [
+              | none ↦ forget ⨾ give refl
+              | some _ ↦ for_each λ h. absurd (omega only (h.0, has_room, k.is_small))
+            ])
+      have [ "demander", "word" ] [ "demander", "is", "roll", "kept" ]
+          (along (λ x. demander x ∗ beside_demand x roll t ((t, old) ∷ older)) is_idle)
+      is ← obtain "is" itself
+      update [ "roll", "kept", "mine" ] [ "in" ] (going_in roll (omega only (is, has_room)))
+      (more, weighs) ← obtain "in" itself
+      have [ "in" ] [ "word", "in" ] itself
+      have [] [ "is" ] (
+          give (omega only (is, weighs)) ⨾ same (truth (t + suc k.extra ≡ total_of more + w.lost)))
+      have [ "demander", "is", "word" ] [ "word" ] itself
+      finish [ "word", "in" ]
+          (mono (choosing _ (more, none, omega only (is, weighs, has_room, k.is_small)) itself) itself)
+
+    pub barges_in : (seen : ℕ)
+        → seen ≤ k.most
+        → (t : ℕ)
+        → Handling t (exchanged seen (seen + suc k.extra) t) (credit i ∗ outside)
+            (mean (fbarged_in w Kept fold me O κ τ k Q (eqb t seen)))
+    barges_in n has_room t =
+        (elim (eqb t n)
+            as (λ b.
+              eqb t n ≡ b
+              → Handling t (cond b (some (n + suc k.extra)) none) (credit i ∗ outside)
+                  (mean (fbarged_in w Kept fold me O κ τ k Q b))) [
+                | false ↦ λ _. second _
+                | true ↦ λ e.
+                    let is : t ≡ n = grind only e in
+                    subst (λ x. Handling t (some (x + suc k.extra)) (credit i ∗ outside) inside) is
+                      (barging_in t (omega only (is, has_room)))
+              ])
+          refl
+
+    pub unmarks_and_enters : (d : Demand)
+        → d.count ≤ k.most
+        → (d.is_waiting ≡ true → MayStopAt w.word.level d.count)
+        → (t : ℕ)
+        → Handling t (some ((t + (the_mark + suc k.extra)) % 4294967296))
+            (demander (some d) ∗ credit i ∗ outside)
+            (inside ∗ demander none ∗ mean (fkey w.key (share_at d.ticket)))
+    unmarks_and_enters d has_room is_drained t old _ older = by do
+      begin [ "word", "mine", "_" ]
+      have [ "mine" ] [ "demander", "mine" ] itself
+      have [ "word", "demander" ] [ "word" ] (as_demander (some d) t old older)
+      (roll, _) ← obtain "word" itself
+      have [ "word" ] [ "both", "mark", "roll", "kept" ] itself
+      (is, is_bounded) ← obtain "mark" itself
+      have [ "mark" ] [ "key" ] (first _)
+      update [ "both" ] [ "theirs", "demander" ] (reset _ _ _ _ (demand_model none))
+      have [ "roll" ] [ "roll" ] (
+          awaiting_nobody w d.is_waiting roll 0 λ e. elim (is_drained e) [
+            | inl is_none ↦ inl (omega only (is_none, is_bounded))
+            | inr is_free ↦ inr is_free
+          ])
+      update [ "roll", "kept", "mine" ] [ "in" ] (going_in roll (omega only (is_bounded, has_room)))
+      (more, weighs) ← obtain "in" itself
+      have [ "in" ] [ "word", "in" ] itself
+      let n = total_of more + w.lost
+      let is_small : n < the_mark = omega only (weighs, is_bounded, has_room, k.is_small)
+      have [] [ "is" ] (
+          give (omega only (is, weighs, is_small))
+          ⨾ same (truth ((t + (the_mark + suc k.extra)) % 4294967296 ≡ n)))
+      have [ "theirs", "is", "word" ] [ "word" ] itself
+      finish [ "word", "in", "demander", "key" ] (mono (choosing _ (more, none, is_small) itself) itself)
+
+  -- ---- Demanding
+
+  awaiting_if : (b : Bool) (roll : Roll) → mean (froll w false roll 0) ⇛ mean (froll w b roll 0)
+  awaiting_if false _ = entailed itself
+  awaiting_if true roll = awaiting_all w roll 0
+
+  -- It watches whoever is first.
+  marking : (b : Bool) (ticket t u access : ℕ) (older : Writes) (roll : Roll)
+      → (t ≡ total_of roll + w.lost) × t < the_mark × (u ≡ t + the_mark)
+      → let d = a_demand b ticket t (first_of roll) in
+        demander (some d)
+          ∗ mean (fkey w.key (share_at ticket))
+          ∗ mean (froll w b roll 0)
+          ∗ kept (total_of roll + w.lost)
+        ⊢ mean (fcounting w Kept u access older)
+  marking b ticket t _ _ _ roll (is, is_small, is_marked) =
+      choosing _ (roll, some (a_demand b ticket t (first_of roll)), omega only (is, is_small)) (
+        mono itself (
+          mono
+            (alone
+              ⨾ mono itself (give refl ⨾ on_left _)
+              ⨾ give (omega only (is, is_marked), omega only is))
+            itself))
+
+  pub marks_it : (must_wait : ℕ → Bool) (ticket t : ℕ)
+      → Handling t (some ((t + the_mark) % 4294967296))
+          (demander none ∗ mean (fkey w.key (share_at ticket)))
+          (exists λ h. demander (some (a_demand (must_wait t) ticket t h)))
+  marks_it must_wait ticket t old new older = by do
+    begin [ "word", "mine", "_" ]
+    have [ "mine" ] [ "demander", "key" ] itself
+    have [ "word", "demander" ] [ "word" ] (as_demander none t old older)
+    (roll, is_small) ← obtain "word" itself
+    have [ "word" ] [ "both", "is", "roll", "kept" ] itself
+    is ← obtain "is" itself
+    update [ "roll" ] [ "roll" ] (awaiting_if (must_wait t) roll)
+    update [ "both" ] [ "theirs", "demander" ]
+        (reset _ _ _ _ (demand_model (some (a_demand (must_wait t) ticket t (first_of roll)))))
+    have [ "theirs", "key", "roll", "kept" ] [ "word" ] (
+        marking (must_wait t) ticket t ((t + the_mark) % 4294967296) new ((t, old) ∷ older) roll
+          (is, omega only (is, is_small), omega only (is, is_small)))
+    finish [ "word", "demander" ] (mono itself (choosing _ (first_of roll) itself))
+
+  pub looks_again : (news : News) (ticket count : ℕ) (watched : Option Hold) (t : ℕ)
+      → Handling t (some ((t + 0) % 4294967296))
+          (heard news ∗ demander (some (a_demand true ticket count watched)))
+          (exists λ (z : Sighting w news count watched t).
+            demander (some (a_demand true ticket z.count z.watched)))
+  looks_again news ticket count watched t old new older = by do
+    begin [ "word", "mine", "_" ]
+    have [ "mine" ] [ "news", "demander" ] itself
+    have [ "word", "demander" ] [ "word" ]
+        (as_demander (some (a_demand true ticket count watched)) t old older)
+    (roll, is_small) ← obtain "word" itself
+    have [ "word" ] [ "both", "mark", "roll", "kept" ] itself
+    (is, is_bounded) ← obtain "mark" itself
+    have [ "mark" ] [ "key", "watching" ] itself
+    let n = total_of roll + w.lost
+    has_fallen ← learn {fact = (n < count) ⊎ ((n ≡ count) × (first_of roll ≡ watched))} [ "watching" ] (
+        either
+          (for_each λ stands. give (elim (ℕ_discrete n count) [
+            | yes e ↦ inr (e, sym stands)
+            | no differs ↦ inl (omega only (differs, is_bounded))
+          ]))
+          (for_each λ z. forget ⨾ give (inl (omega only ((z.3).0, is)))))
+    update [ "news", "roll" ] [ "roll" ] (first_unheard w news roll 0)
+    unheard ← obtain "roll" itself
+    update [ "both" ] [ "theirs", "demander" ]
+        (reset _ _ _ _ (demand_model (some (a_demand true ticket n (first_of roll)))))
+    have [ "theirs", "key", "roll", "kept" ] [ "word" ] (
+        marking true ticket n ((t + 0) % 4294967296) new ((t, old) ∷ older) roll
+          (refl, is_small, omega only (is, is_small)))
+    let it : Sighting w news count watched t = record {
+      count = n;
+      watched = first_of roll;
+      is_marked = is;
+      has_fallen = has_fallen;
+      if_nobody = λ e. omega only (no_first roll e);
+      unheard = unheard;
+    }
+    finish [ "word", "demander" ] (mono itself (choosing _ it itself))
+
+  -- ---- Leaving
+
+  -- A holder that finds the mark has to wake the demander. Any other can withdraw its promise.
+  abbrev pub after_leaving : Hold → (t : ℕ) → Assertion
+  after_leaving h t =
+      given (t < the_mark) (mean (fpromised w.word.level (hold_debt w h) false))
+      or given (the_mark ≤ t) (exists λ V. seen V ∗ mean (fdue w.word.level (hold_debt w h) V))
+
+  mod _ (e : Entry) (negated : ℕ) (negates : negated + suc e.1 ≡ 4294967296) (t : ℕ) where
+    abbrev lighter : ℕ
+    lighter = (t + negated) % 4294967296
+
+    still_marked : (old new : ℕ) (older : Writes) (roll : Roll) (z : Without e roll)
+        → total_of roll + w.lost < the_mark
+        → (d : Option Demand)
+        → mean (fmarked w d roll t ((t, old) ∷ older))
+            ∗ mean (fbound w e.0 (are_awaited d))
+            ∗ seen (eqb new)
+          ⇛ mean (fmarked w d z.others lighter ((lighter, new) ∷ (t, old) ∷ older))
+            ∗ after_leaving e.0 t
+    still_marked _ _ _ _ z is_small none = by do
+      begin [ "is", "bound", "_" ]
+      is ← obtain "is" itself
+      finish [ "is", "bound" ] (
+          mono (give (omega only (is, z.weighs, negates, is_small)))
+            (first _ ⨾ give (omega only (is, is_small)) ⨾ on_left _))
+    still_marked old new older _ z is_small (some d) = by do
+      begin [ "mark", "bound", "seen" ]
+      (is, is_bounded) ← obtain "mark" itself
+      have [ "mark" ] [ "key", "watching" ] itself
+      let o = hold_debt w e.0
+      update [ "bound" ] [ "due" ] (
+          awaiting w e.0 d.is_waiting
+          ▸ if_leveled w.word.level (fatom (has_promise o true)) (fatom (is_due o (eqb new)))
+              (ghost _ (on_ledger (announce_wake o (eqb new)))))
+      have [ "due" ] [ "due", "copy" ] (due_twice w.word.level o (eqb new))
+      let now : lighter ≡ (total_of z.others + w.lost) + the_mark =
+          omega only (is, z.weighs, negates, is_small)
+      let is_below : lighter < d.count + the_mark = omega only (now, z.weighs, is_bounded)
+      let watching = mean (fwatched w d (first_of z.others) ((lighter, new) ∷ (t, old) ∷ older))
+      have [ "watching", "copy" ] [ "watching" ] (
+          (by do
+            from [ "watching", "due" ]
+            cases "watching" itself do
+              stands ← obtain "watching" itself
+              elim z.begins [
+                | inl was_first ↦
+                    exact [ "due" ] (
+                      choosing _ (e.0, new, was_first ∙ sym stands, (is_below, inl refl)) itself
+                      ⨾ on_right _)
+                | inr still ↦ exact [] (give (stands ∙ still) ⨾ on_left _)
+              ]
+            y ← obtain "watching" itself
+            exact [ "watching" ]
+                (choosing _ (y.0, y.1, y.2, (is_below, inr y.3)) itself ⨾ on_right _))
+          ⨾ same watching)
+      finish [ "key", "watching", "seen", "due" ] (
+          assoc' _ _ _
+          ⨾ mono (give (now, omega only (z.weighs, is_bounded)))
+              (choosing _ (eqb new) itself ⨾ give (omega only is) ⨾ on_right _))
+
+    pub leaves_it :
+        Handling t (some ((t + negated) % 4294967296))
+          (mean (fentered w e ⋆ fto_leave Kept e.1))
+          (after_leaving e.0 t)
+    leaves_it old new older = by do
+      begin [ "word", "mine", "seen" ]
+      have [ "mine" ] [ "line", "way" ] itself
+      k ← obtain "line" itself
+      (roll, d, is_small) ← obtain "word" itself
+      have [ "word" ] [ "demander", "mark", "roll", "kept" ] itself
+      have [ "roll", "line" ] [ "roll" ] (departing w (are_awaited d) e k roll 0 omega)
+      z ← obtain "roll" itself
+      have [ "roll" ] [ "roll", "bound" ] itself
+      update [ "mark", "bound", "seen" ] [ "mark", "after" ]
+          (still_marked old new older roll z is_small d)
+      let n = total_of z.others + w.lost
+      let was : total_of roll + w.lost ≡ n + suc e.1 = omega only z.weighs
+      have [ "way", "kept" ] [ "kept" ]
+          (mono (picking _ (n, omega only (was, is_small))) (along kept was) ⨾ applied _)
+      have [ "demander", "mark", "roll", "kept" ] [ "word" ] itself
+      finish [ "word", "after" ]
+          (mono (choosing _ (z.others, d, omega only (was, is_small)) itself) itself)
+
+  -- ---- Staying, with less weight. Whoever the demander watches is still first.
+
+  mod _ (e : Entry) (less negated : ℕ) (lightens : Lightens e.1 less negated) (t : ℕ) where
+    abbrev lessened : ℕ
+    lessened = (t + negated) % 4294967296
+
+    marked_as_before : (old new : ℕ) (older : Writes) (roll : Roll) (z : Lighter e less roll)
+        → total_of roll + w.lost < the_mark
+        → (d : Option Demand)
+        → mean (fmarked w d roll t ((t, old) ∷ older))
+          ⊢ mean (fmarked w d z.now lessened ((lessened, new) ∷ (t, old) ∷ older))
+    marked_as_before _ _ _ _ z is_small none =
+        for_each λ is. give (omega only (is, z.weighs, lightens.0, lightens.1, is_small))
+    marked_as_before _ _ _ _ z is_small (some d) = for_each λ (is, is_bounded).
+        let now : lessened ≡ (total_of z.now + w.lost) + the_mark =
+          omega only (is, z.weighs, lightens.0, lightens.1, is_small) in
+        let is_below : lessened < d.count + the_mark =
+          omega only (now, z.weighs, lightens.0, is_bounded) in
+        mono itself (
+          either (for_each λ stands. give (stands ∙ z.begins) ⨾ on_left _)
+            (for_each λ y. choosing _ (y.0, y.1, y.2, (is_below, inr y.3)) itself ⨾ on_right _))
+        ⨾ give (now, omega only (z.weighs, lightens.0, is_bounded))
+
+    pub lightens_it : (Q : Formula)
+        → Handling t
+            (some ((t + negated) % 4294967296))
+            (mean (fentered w e ⋆ fto_lighten Kept e.1 less Q))
+            (mean (fentered w (e.0, less) ⋆ Q))
+    lightens_it _ old new older = by do
+      begin [ "word", "mine", "_" ]
+      have [ "mine" ] [ "line", "way" ] itself
+      k ← obtain "line" itself
+      (roll, d, is_small) ← obtain "word" itself
+      have [ "word" ] [ "demander", "mark", "roll", "kept" ] itself
+      update [ "roll", "line" ] [ "roll" ] (reweighing w (are_awaited d) e less k roll 0 omega)
+      z ← obtain "roll" itself
+      have [ "roll" ] [ "roll", "entered" ] itself
+      have [ "mark" ] [ "mark" ] (marked_as_before old new older roll z is_small d)
+      let n = (total_of roll + w.lost) - suc e.1
+      let was : total_of roll + w.lost ≡ n + suc e.1 = omega only z.was_in
+      let is : n + suc less ≡ total_of z.now + w.lost = omega only (z.was_in, z.weighs)
+      have [ "way", "kept" ] [ "kept", "mine" ] (
+          mono (picking _ (n, omega only (was, is_small))) (along kept was)
+          ⨾ applied _
+          ⨾ mono (along kept is) itself)
+      have [ "demander", "mark", "roll", "kept" ] [ "word" ] itself
+      finish [ "word", "entered", "mine" ]
+          (mono (choosing _ (z.now, d, omega only (z.weighs, lightens.0, is_small)) itself) itself)

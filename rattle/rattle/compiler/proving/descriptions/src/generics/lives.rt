@@ -1,0 +1,759 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! How long a function's bounds hold, and what `T: 'a` lets it assume.
+//!
+//! A type variable has a lifetime, which the caller picks. `T: 'a`, written or implied, says that this outlives
+//! `'a`, and a bound holds while all of its types live. A lifetime that nothing would mention is left out, which
+//! is the same as picking the call's.
+//!
+//! A generic method's own bound has a lifetime of its own in place of its type's. It holds only for the call, unless
+//! the method's signature says that its type outlives something. So does a bound that may dangle in a `drop`. One on
+//! a method's own `'static` types holds forever. `lives/families.rt` has those on a generic associated type.
+
+mod families;
+mod provisos;
+mod static_self;
+mod type_bounds;
+
+ghost { from Rattle.descriptions.specs.Internal.Binders use Grows };
+
+use super::by_lifetimes::lifetimes_taken;
+use super::picked::is_generic_method;
+use super::{Assumed, Binder, Generics};
+use crate::Error;
+use crate::futures::is_of_future;
+use crate::outlives::is_relied_on;
+use crate::terms::{call, list, variable, word};
+use crate::values::{Arguments, Node, Region, Value};
+use antt::Term;
+use base::checked;
+use types::{
+    FunctionRef, HeadRef, ItemRef, KindRef, Lifetime, OwnerRef, ParameterRef, TraitRef, TypeRef,
+};
+use walk::Preorder;
+
+/// In each, the second outlives the first.
+pub type Pairs = Vec<(Region, Region)>;
+
+#[derive(Drop)]
+pub(super) struct Lives<'a> {
+    /// Each associated type that a bound leaves open, with that bound's witness.
+    pub(super) owners: Vec<(String, Value<'a>)>,
+    /// Each bound that has a lifetime of its own: its `Self`, its witness and that lifetime.
+    pub(super) of_witnesses: Vec<(Value<'a>, Value<'a>, Region)>,
+    /// In a `drop`, the witnesses of the bounds that may dangle.
+    dangling: Vec<Value<'a>>,
+    /// The witnesses of a method's own bounds that name one of its trait's arguments, and of their parts.
+    pub(super) varying: Vec<Value<'a>>,
+    /// The bounds that can hold for longer than the call.
+    bounds: Vec<Assumed<'a>>,
+    /// The same, for those that mention a generic associated type or are for all lifetimes.
+    with_families: Vec<Assumed<'a>>,
+    pub(super) variables: Vec<(String, Region)>,
+    /// The associated types that take lifetimes, and have one.
+    families: Vec<(String, Region)>,
+    /// What those bounds' traits give.
+    related: Pairs,
+    /// A higher-ranked bound's witness, one of its lifetimes, and a type that outlives that.
+    ranked: Vec<(Value<'a>, Region, Value<'a>)>,
+    /// For each generic associated type, the types that its `where` says to outlive one of its lifetimes.
+    provisos: Vec<Vec<(Region, Value<'a>)>>,
+}
+
+impl<'a> Lives<'a> {
+    pub(super) fn new() -> Self {
+        Lives {
+            owners: Vec::new(),
+            of_witnesses: Vec::new(),
+            dangling: Vec::new(),
+            varying: Vec::new(),
+            bounds: Vec::new(),
+            with_families: Vec::new(),
+            variables: Vec::new(),
+            families: Vec::new(),
+            related: Vec::new(),
+            ranked: Vec::new(),
+            provisos: Vec::new(),
+        }
+    }
+
+    /// Says whether a witness, which is within this parameter, is for a bound that may dangle.
+    pub(super) fn note_dangling(
+        &mut self,
+        item: types::ItemRef<'a>,
+        parameter: usize,
+        witness: &Value<'a>,
+    ) -> bool {
+        if !item.bound_may_dangle(checked::to_u32(parameter)) {
+            return false;
+        }
+        self.dangling.push(witness.clone());
+        true
+    }
+
+    fn may_dangle(&self, witness: &Value<'a>) -> bool {
+        for other in &self.dangling {
+            if other.is(witness) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has(&self, variable: &String) -> bool {
+        self.variables.iter().any(|it| it.0 == *variable)
+    }
+
+    fn bound_of(&self, witness: &Value<'a>) -> Option<&Assumed<'a>> {
+        with_witness(&self.bounds, witness)
+    }
+}
+
+/// The first of these that has this witness.
+fn with_witness<'b, 'a>(bounds: &'b [Assumed<'a>], witness: &Value<'a>) -> Option<&'b Assumed<'a>> {
+    for it in bounds {
+        if it.witness.is(witness) {
+            return Some(it);
+        }
+    }
+    None
+}
+
+/// What some types are made of, apart from their witnesses.
+#[derive(Drop)]
+pub(super) struct Components {
+    regions: Vec<Region>,
+    variables: Vec<String>,
+    /// Whether they have another kind of variable, such as a generic associated type.
+    pub(super) has_others: bool,
+    others: Vec<String>,
+    /// The lifetimes that those are given.
+    given: Vec<Region>,
+}
+
+/// Those of the opaque type that has this generic method, whose own bounds may be on that type.
+pub(super) fn of_hidden_owner(item: ItemRef<'_>) -> Result<Option<Vec<String>>, Error> {
+    if let KindRef::Function(it) = item.kind()
+        && let OwnerRef::Impl(owner) = it.owner()
+        && is_of_future(item)
+        && is_generic_method(item)
+    {
+        let generics = Generics::with_lives(owner.item(), &[], Vec::new())?;
+        return Ok(Some(generics.values.lives.clone()));
+    }
+    Ok(None)
+}
+
+fn add_pair(pairs: &mut Pairs, shorter: &Region, longer: Region) {
+    if *shorter != longer && !pairs.iter().any(|it| it.0 == *shorter && it.1 == longer) {
+        pairs.push((shorter.clone(), longer));
+    }
+}
+
+pub fn meet(mut regions: Vec<Region>) -> Term {
+    let mut term = regions.pop().unwrap_or(Region::Static).describe();
+    while let Some(earlier) = regions.pop() {
+        term = call(word("shorter_of"), vec![earlier.describe(), term]);
+    }
+    term
+}
+
+/// A method's arguments are its trait's, its witness and its own lifetimes.
+fn inside<'a>(bound: &Assumed<'a>, method: Option<FunctionRef<'a>>) -> Arguments<'a> {
+    let mut at = bound.at.clone();
+    at.values.push(bound.witness.clone());
+    if let Some(it) = method {
+        let (mut picked, mut late) = (0usize, 0usize);
+        for index in at.regions.len()..it.item().generics().lifetimes().len() {
+            if it.is_picked_with_bounds(Lifetime::Declared(checked::to_u32(index))) {
+                at.regions.push(Region::Picked(picked));
+                picked = picked.saturating_add(1);
+            } else {
+                at.regions.push(Region::OfCall(late));
+                late = late.saturating_add(1);
+            }
+        }
+    }
+    at
+}
+
+impl<'a> Generics<'a> {
+    pub(super) fn components(&self, regions: &[Region], types: &[Value<'a>]) -> Components {
+        let mut found = Components {
+            regions: regions.to_vec(),
+            variables: Vec::new(),
+            has_others: false,
+            others: Vec::new(),
+            given: Vec::new(),
+        };
+        for root in types {
+            let mut walk = Preorder::new(root);
+            while let Some(ty) = walk.next() {
+                match ty.as_added() {
+                    Node::Type(name) if self.is_plain_type(name) => {
+                        found.variables.push(name.clone())
+                    }
+                    Node::Type(name) | Node::Family(name, _) => {
+                        found.has_others = true;
+                        found.others.push(name.clone());
+                    }
+                    Node::Given(inner, arguments) => {
+                        found.given.extend_from_slice(&arguments.regions);
+                        walk.push(inner);
+                    }
+                    Node::Built(HeadRef::Impl(_), _) => {}
+                    Node::Built(_, arguments) => {
+                        found.regions.extend_from_slice(&arguments.regions);
+                        walk.enter_refs(&arguments.values);
+                    }
+                    Node::Pointer(_, _, arguments) => walk.enter_refs(&arguments.values),
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
+    fn components_of(&self, ty: &Value<'a>) -> Components {
+        self.components(&[], &[ty.clone()])
+    }
+
+    fn is_plain_type(&self, name: &String) -> bool {
+        self.binders
+            .iter()
+            .any(|it| it.0 == *name && matches!(it.1, Binder::Type { .. }))
+    }
+
+    /// An opaque type may hold them, so it has the same as its function.
+    pub(super) fn bind_lives(&mut self, function: FunctionRef<'a>) -> Result<(), Error> {
+        self.add_lives(function)?;
+        let mut names = self.names_of_lives();
+        for name in &names {
+            self.add_where(word("where_lasts").apply(variable(&format!("{name}-region"))));
+        }
+
+        for (name, binder) in &self.binders {
+            if let Binder::Life = binder {
+                names.push(name.clone());
+            }
+        }
+        self.set_lives(names);
+        self.is_header = true;
+        Ok(())
+    }
+
+    pub(super) fn set_lives(&mut self, names: Vec<String>)
+        ensures { Grows self.old self.new }
+    {
+        self.values.lives = names;
+    }
+
+    pub(super) fn names_of_lives(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (_, life) in &self.lives.variables {
+            if let Region::Named(name) = life {
+                names.push(name.clone());
+            }
+        }
+        names
+    }
+
+    /// For each bound and each generic member in a header, in order.
+    pub(super) fn said_of_bounds(&mut self) -> Result<Vec<(Term, Term)>, Error> {
+        let (mut each, mut said) = (Vec::new(), Vec::new());
+        for (index, (_, binder)) in self.binders.iter().enumerate() {
+            match binder {
+                _ if self.passed_over.contains(&index) => {}
+                Binder::Bound { assumed, .. } => each.push(assumed.clone()),
+                Binder::ForAnyPicked(witness, _) => {
+                    let bound = with_witness(&each, witness).ok_or(Error::NoPlace)?.clone();
+                    each.push(bound);
+                }
+                _ => {}
+            }
+        }
+
+        for bound in &each {
+            said.push((self.implied_in(bound)?, self.also_said(bound)?));
+        }
+        Ok(said)
+    }
+
+    /// The `'a` of the first of these that is of this type, unless each call picks it.
+    fn first_outlived(
+        &mut self,
+        subject: &Value<'a>,
+        known: &[(TypeRef<'a>, Lifetime)],
+    ) -> Result<Option<Region>, Error>
+        ensures { Grows self.old self.new }
+    {
+        for (ty, lifetime) in known {
+            let region = self.own.region(*lifetime)?;
+            if !matches!(region, Region::OfCall(_))
+                && self.values.evaluate(*ty, &self.own)?.is(subject)
+            {
+                return Ok(Some(region));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the header gives that all of a bound's types outlive the lifetime that it writes of the first.
+    fn lasts_by_its_types(
+        &mut self,
+        witness: &Value<'a>,
+        written: &Option<Region>,
+    ) -> Result<bool, Error>
+        ensures { Grows self.old self.new }
+    {
+        let (item, general) = (self.item, self.lives_of_bound(witness));
+        let (Some(region), Some(lives)) = (written, &general) else {
+            return Ok(false);
+        };
+        let (mut shorter, mut known) = (Lifetime::Static, Vec::new());
+        for (_, lifetime) in item.lasting_types() {
+            if self.own.region(lifetime)? == *region {
+                shorter = lifetime;
+            }
+        }
+
+        for longer in item.lifetimes_outliving(shorter) {
+            known.push(self.own.region(longer)?);
+        }
+        for ty in item.types_outliving(shorter) {
+            let value = self.values.evaluate(ty, &self.own)?;
+            known.append(&mut self.lives_in(&self.components_of(&value), true));
+        }
+        for life in lives {
+            if !known.contains(life) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// What else the header says of a bound's type, which its methods have to allow for.
+    pub(super) fn also_said(&mut self, bound: &Assumed<'a>) -> Result<Term, Error>
+        ensures { Grows self.old self.new }
+    {
+        let mut also = self.methods_left_out(bound);
+        if bound.is_by_lifetimes {
+            also.append(&mut self.said_by_provisos(bound));
+            if let Some(all) = self.lives_with_families(&bound.witness) {
+                also.push(lasting_for(all));
+            }
+            return Ok(list(also));
+        }
+
+        let subject = bound.at.values.first().ok_or(Error::NoPlace)?;
+        let escaping = self.first_outlived(subject, &self.item.escaping_types())?;
+        let mut written = match escaping {
+            Some(region) => Some(region),
+            None => self.first_outlived(subject, &self.item.lasting_types())?,
+        };
+        let is_own = self.is_own_bound(&bound.witness);
+        if written.is_some() && is_own && self.item.has_brief_bounds() {
+            written = None;
+        }
+        if self.lasts_by_its_types(&bound.witness, &written)? {
+            written = None;
+        }
+        if live_forever(&self.components(&bound.at.regions, &bound.at.values))
+            && self.item.lets_fixed_bound_last(is_own)
+            || self.is_declared_static(bound)
+        {
+            written = Some(Region::Static);
+        }
+        if self.is_on_static(&bound.witness, &bound.at) {
+            written = Some(Region::Static);
+        }
+        if let Some(span) = self.span_of(subject, &bound.witness, written) {
+            also.push(span);
+        }
+        Ok(list(also))
+    }
+
+    fn is_own_bound(&self, witness: &Value<'a>) -> bool {
+        for (_, binder) in self.binders.iter().skip(self.inherited) {
+            if matches!(binder, Binder::Bound { assumed, .. } if assumed.witness.is(witness)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_of_a_method(&self) -> bool {
+        matches!(self.item.kind(), KindRef::Function(it) if it.is_method())
+    }
+
+    /// Its bounds are all bound by now.
+    fn add_lives(&mut self, function: FunctionRef<'a>) -> Result<(), Error> {
+        let is_method = matches!(self.item.kind(), KindRef::Function(it) if it.is_method());
+        let end = if is_method {
+            self.inherited
+        } else {
+            self.binders.len()
+        };
+        let (mut bounds, mut with_families) = (Vec::new(), Vec::new());
+        for (index, (_, binder)) in self.binders.iter().enumerate() {
+            if let Binder::Bound { assumed, .. } = binder
+                && index < end
+                && !self.passed_over.contains(&index)
+                && !self.lives.may_dangle(&assumed.witness)
+            {
+                if assumed.is_by_lifetimes || self.components(&[], &assumed.at.values).has_others {
+                    with_families.push(assumed.clone());
+                } else {
+                    bounds.push(assumed.clone());
+                }
+            }
+        }
+        self.lives.bounds = bounds.clone();
+        if !self
+            .binders
+            .iter()
+            .any(|it| matches!(it.1, Binder::Type { .. }))
+        {
+            return Ok(());
+        }
+        self.lives.with_families = with_families;
+
+        let (mut known, mut of_traits, mut lent) = (Vec::new(), Vec::new(), Vec::new());
+        for it in function.outliving_in_call() {
+            known.push((
+                self.own.region(it.lifetime)?,
+                self.values.evaluate(it.ty, &self.own)?,
+            ));
+        }
+        for (ty, lifetime) in function.outliving_in_witness() {
+            known.push((
+                self.own.region(lifetime)?,
+                self.values.evaluate(ty, &self.own)?,
+            ));
+        }
+        self.add_ranked(&mut lent)?;
+        lent.append(&mut self.types_in_provisos());
+        for bound in &bounds {
+            self.add_mentions(bound, &mut of_traits, &mut lent)?;
+            // An opaque type outlasts the call, so it can't pick the call's lifetime for a variable.
+            if function.item().hiding_function().is_some() {
+                lent.extend_from_slice(&bound.at.values);
+            }
+        }
+
+        let mut forever = Vec::new();
+        known.extend_from_slice(&of_traits);
+        for (shorter, ty) in &known {
+            lent.push(ty.clone());
+            if *shorter == Region::Static {
+                forever.push(ty.clone());
+            }
+        }
+        let (mentioned, forever) = (self.components(&[], &lent), self.components(&[], &forever));
+        let mut mentioned = mentioned.variables.clone();
+        if function.item().hiding_function().is_some() {
+            for (name, _) in &self.binders {
+                mentioned.push(name.clone());
+            }
+        }
+        self.name_lives(function, end, &mentioned, &forever.variables);
+        self.add_lives_of_families();
+
+        for (shorter, ty) in &of_traits {
+            for longer in self.lives_in(&self.components_of(ty), false) {
+                if !matches!(shorter, Region::OfBound(_)) {
+                    self.lives.related.push((shorter.clone(), longer));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_ranked(&mut self, lent: &mut Vec<Value<'a>>) -> Result<(), Error> {
+        for (index, parameter) in self.item.parameters().iter().enumerate() {
+            let witness = self.own.values.get(index).cloned().ok_or(Error::NoPlace)?;
+            if let ParameterRef::Witness(bound) = parameter {
+                let implied = if self.lives.bound_of(&witness).is_some() {
+                    bound.outliving()
+                } else if lifetimes_taken(*bound).is_empty()
+                    && !(self.is_of_a_method() && self.is_own_bound(&witness))
+                {
+                    bound.outliving_by_families()
+                } else {
+                    continue;
+                };
+                for (ty, lifetime) in implied {
+                    let value = self.values.evaluate(ty, &self.own)?;
+                    lent.push(value.clone());
+                    self.lives
+                        .ranked
+                        .push((witness.clone(), self.own.region(lifetime)?, value));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What a bound's trait says to outlive a lifetime, and the types that its methods assume to.
+    fn add_mentions(
+        &mut self,
+        bound: &Assumed<'a>,
+        known: &mut Vec<(Region, Value<'a>)>,
+        lent: &mut Vec<Value<'a>>,
+    ) -> Result<(), Error> {
+        let at = inside(bound, None);
+        for (ty, lifetime) in bound.of.item().outliving_types() {
+            known.push((at.region(lifetime)?, self.values.evaluate(ty, &at)?));
+        }
+        if is_relied_on(bound.of) {
+            lent.push(at.values.first().cloned().ok_or(Error::NoPlace)?);
+        }
+
+        for method in bound.of.methods() {
+            for it in method.outliving_in_call() {
+                lent.push(self.values.evaluate(it.ty, &inside(bound, Some(method)))?);
+            }
+        }
+        Ok(())
+    }
+
+    fn may_be_dead(&self, variable: &String) -> bool {
+        for (name, witness) in &self.lives.owners {
+            if *name == *variable {
+                return self.lives.may_dangle(witness) || self.item.may_be_dead(u32::MAX);
+            }
+        }
+        for (index, value) in self.own.values.iter().enumerate() {
+            if matches!(value.as_added(), Node::Type(name) if *name == *variable) {
+                return self.item.may_be_dead(checked::to_u32(index));
+            }
+        }
+        self.item.may_be_dead(u32::MAX)
+    }
+
+    /// That a variable's type outlives its lifetime, or else the call.
+    pub(super) fn token_of(&self, variable: &String) -> Term {
+        let ty = crate::terms::variable(&format!("{variable}-type"));
+        for (name, life) in &self.lives.variables {
+            if *name == *variable {
+                return call(word("living_for"), vec![ty, life.describe()]);
+            }
+        }
+        if let Some(life) = &self.life_of_family(variable) {
+            return call(word("living_for"), vec![ty, life.describe()]);
+        }
+        for (subject, _, life) in &self.lives.of_witnesses {
+            if matches!(subject.as_added(), Node::Type(name) if *name == *variable)
+                && self.is_outliving_parameter(subject)
+            {
+                return call(word("living_for"), vec![ty, life.describe()]);
+            }
+        }
+        if self.is_static_parameter(variable) {
+            return call(word("living_for"), vec![ty, Region::Static.describe()]);
+        }
+        word("being_live").apply(ty)
+    }
+
+    fn is_forever(&self, ty: &Value<'a>) -> bool {
+        matches!(ty.as_added(), Node::Type(name) if self.is_static_parameter(name))
+    }
+
+    /// Whether a bound is on such a parameter, and each other argument is one too, or has no variable and no lifetime.
+    /// One that names its trait's arguments isn't, whatever an impl puts there.
+    pub(super) fn is_on_static(&self, witness: &Value<'a>, at: &Arguments<'a>) -> bool {
+        if self.lives.varying.iter().any(|it| it.is(witness)) {
+            return false;
+        }
+        let mut rest = Vec::new();
+        for ty in &at.values {
+            if !self.is_forever(ty) {
+                rest.push(ty.clone());
+            }
+        }
+        matches!(at.values.first(), Some(it) if self.is_forever(it))
+            && live_forever(&self.components(&at.regions, &rest))
+    }
+
+    /// One of a generic method's own, which its trait declares `'static`.
+    fn is_static_parameter(&self, variable: &String) -> bool {
+        let KindRef::Function(method) = self.item.kind() else {
+            return false;
+        };
+        for (index, own) in self.own.values.iter().enumerate() {
+            if method.has_static_parameter(checked::to_u32(index))
+                && matches!(own.as_added(), Node::Type(name) if *name == *variable)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn with_tokens(&self, dangling: &[String], mut header: Term) -> Term {
+        let mut tokens = Vec::new();
+        for (index, (name, binder)) in self.binders.iter().enumerate() {
+            match binder {
+                _ if self.passed_over.contains(&index) || dangling.contains(name) => {}
+                Binder::Type { .. } => tokens.push(self.token_of(name)),
+                Binder::ByLifetimes(count) => tokens.push(call(
+                    word("at_any_lifetimes"),
+                    vec![Term::Number(*count as u64), self.token_of(name)],
+                )),
+                _ => {}
+            }
+        }
+        while let Some(token) = tokens.pop() {
+            header = call(word("where_met"), vec![token, header]);
+        }
+        header
+    }
+
+    /// A variable comes after those that it is an associated type of.
+    fn name_lives(
+        &mut self,
+        function: FunctionRef<'a>,
+        end: usize,
+        mentioned: &[String],
+        forever: &[String],
+    ) {
+        let (mut bounded, mut names) = (Vec::new(), Vec::new());
+        for bound in &self.lives.bounds {
+            for name in &self.components(&[], &bound.at.values).variables {
+                bounded.push(name.clone());
+            }
+        }
+        for (index, (name, binder)) in self.binders.iter().enumerate() {
+            if matches!(binder, Binder::Type { .. })
+                && (bounded.contains(name)
+                    || index < end && (function.id() != self.item.id() || !self.may_be_dead(name)))
+            {
+                names.push(name.clone());
+            }
+        }
+
+        for name in names {
+            let outer = self.outlived_by_associated(&name);
+            let life = if forever.contains(&name) || matches!(&outer, Some(all) if all.is_empty()) {
+                Region::Static
+            } else if mentioned.contains(&name) || matches!(&outer, Some(all) if all.len() == 1) {
+                Region::Named(format!("{name}-lives"))
+            } else {
+                continue;
+            };
+
+            if let Some(all) = &outer
+                && let [shorter] = all.as_slice()
+                && life != Region::Static
+            {
+                self.lives.related.push((shorter.clone(), life.clone()));
+            }
+            self.lives.variables.push((name, life));
+        }
+    }
+
+    /// An associated type outlives whatever its trait's arguments do. This gives their lifetimes.
+    fn outlived_by_associated(&self, variable: &String) -> Option<Vec<Region>> {
+        for (name, witness) in &self.lives.owners {
+            if *name == *variable {
+                return self.lives_of_bound(witness);
+            }
+        }
+        None
+    }
+
+    /// A bound holds while all of these last. There are none if one of its variables has no lifetime.
+    fn lives_of_bound(&self, witness: &Value<'a>) -> Option<Vec<Region>> {
+        let at = &self.lives.bound_of(witness)?.at;
+        let found = self.components(&at.regions, &at.values);
+        if found.variables.is_empty() || found.variables.iter().any(|it| !self.lives.has(it)) {
+            return None;
+        }
+        Some(self.lives_in(&found, true))
+    }
+
+    /// Its variables' lifetimes, after those of the header's that it has if they are wanted.
+    fn lives_in(&self, found: &Components, with_regions: bool) -> Vec<Region> {
+        let mut all = Vec::new();
+        for region in &self.own.regions {
+            if with_regions
+                && matches!(region, Region::Named(_))
+                && found.regions.contains(region)
+            {
+                all.push(region.clone());
+            }
+        }
+        for (variable, life) in &self.lives.variables {
+            if found.variables.contains(variable) && *life != Region::Static {
+                all.push(life.clone());
+            }
+        }
+        all
+    }
+
+    /// For a bound that doesn't last. It is `'static` in a trait's description, where a `dyn` replaces it.
+    fn lifetime_of_self(&self, witness: &Value<'a>) -> Region {
+        for (_, other, region) in &self.lives.of_witnesses {
+            if other.is(witness) {
+                return region.clone();
+            }
+        }
+        Region::Static
+    }
+
+    /// Of a bound's `Self`.
+    pub(super) fn life_of(&self, subject: &Value<'a>, witness: &Value<'a>) -> Term {
+        match self.lives.bound_of(witness) {
+            Some(_) => meet(self.lives_in(&self.components_of(subject), true)),
+            None => self.lifetime_of_self(witness).describe(),
+        }
+    }
+
+    /// How long a bound's methods hold, if for longer than the call. `written` is the `'a` of a `Self: 'a`.
+    fn span_of(
+        &self,
+        subject: &Value<'a>,
+        witness: &Value<'a>,
+        written: Option<Region>,
+    ) -> Option<Term> {
+        let general = self.lives_of_bound(witness);
+        let of_self = self.lives_in(&self.components_of(subject), true);
+        let is_of_self = matches!(&general, Some(all) if *all == of_self);
+
+        // A `dyn Fn(T) + 'a` may outlive `T`, so a written `F: 'a` counts unless `T` outlives `'a` too.
+        let all = match &written {
+            Some(Region::Static) if !is_of_self => Vec::new(),
+            Some(region) if !is_of_self => vec![region.clone()],
+            _ if self.is_outliving_parameter(subject) => vec![self.lifetime_of_self(witness)],
+            _ => general.or(self.lives_with_families(witness))?,
+        };
+        Some(lasting_for(all))
+    }
+}
+
+/// The logic's `Also`.
+fn lasting_for(all: Vec<Region>) -> Term {
+    if all.is_empty() {
+        word("is_static")
+    } else {
+        word("outlives_region").apply(meet(all))
+    }
+}
+
+fn live_forever(types: &Components) -> bool {
+    for region in &types.regions {
+        if !matches!(
+            region,
+            Region::Static | Region::OfBound(_) | Region::OfCode(..)
+        ) {
+            return false;
+        }
+    }
+    types.variables.is_empty() && !types.has_others
+}
+
+/// Whether a bound on this trait mentions its `Self`'s lifetime.
+pub(super) fn mentions_its_life(of: TraitRef<'_>) -> bool {
+    of.lends() || is_relied_on(of)
+}

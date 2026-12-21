@@ -1,0 +1,471 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Readers of general-purpose operands, built from the rules.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Size.{
+  Size, Size16To32, Size16Up, Size16Up-bits as Size-Size16Up-bits,
+  Size16Up-size as Size-Size16Up-size, Size32Down, bits as Size-bits,
+}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{DecodeM, PrefixField}
+use X86.Decode.Field as DecField
+use X86.Decode.GeneralField as DecGeneralField
+use X86.Decode.SimdField as DecSimdField
+use X86.Decode.SystemField as DecSystemField
+use X86.Encode.Field as EncField
+use X86.Encode.GeneralField as EncGeneralField
+use X86.Encode.Operands.{Operands, join as Operands-join}
+use X86.Encode.SimdField as EncSimdField
+use X86.Encode.SystemField as EncSystemField
+use X86.Init.{Nat, [], eqBits, eqNat, id, modNat, none, refl, true, ◌%◌, ◌&&◌, ◌==◌, ◌∷◌, ◌≡◌}
+use X86.Proofs.Basics.{eq_of_beq}
+use X86.Proofs.Encode.PutsAddress.{Puts-mem, Puts-skipOperand_at, Puts-skipOperand_memory}
+use X86.Proofs.Encode.PutsConstant.{
+  Puts-imm, Puts-offset, Puts-signedImm8, Puts-unsigned, size_bytes,
+}
+use X86.Proofs.Encode.PutsOperand.{
+  Puts-reg, Puts-regGpr, Puts-rmBits, Puts-rmGpr, Puts-rmReg, Puts-skipOperand_register,
+  Puts-vectorGpr, Puts-vvvvGpr,
+}
+use X86.Proofs.Encode.PutsPrefix.{
+  Puts-addressSize, Puts-cond, Puts-consume, Puts-dataSeg, Puts-lock, Puts-nd_off, Puts-nd_on,
+  Puts-nf_off, Puts-nf_on, Puts-opSize, Puts-opSizeOrByte, Twin-opSize,
+}
+use X86.Proofs.Encode.PutsRule.{
+  Puts-next, Puts-one, Puts-over, Puts-still, Steps-done, Steps-doneIf, Steps-ifMem, Steps-ifReg,
+  Steps-peek, Steps-to, Twin-next, Twin-one, Twins-done, Twins-ifMem, Twins-ifReg, fit, fitMem,
+  fitReg, rules,
+}
+use X86.Proofs.Encode.Reads.{Puts, Puts-bind, Puts-impossible, Puts-last, Puts-map, Twin, Twin-same}
+use X86.Proofs.Encode.Slots.{
+  Slot, Slots, apart, immSlots, inRmSlots, memSlots, regSlots, rmSlots, seq, sizeSlots, wellFormed,
+}
+use X86.State.Regs.{Gpr}
+use X86.State.X87.{StackPos}
+use X86.Syntax.General.{Arithmetic, BitOps, CfcmovOperands, FarPointer, FlagEffect, Move, RegMem16}
+use X86.Syntax.Operand.{
+  AddrOrigin, Address, Cond, GprMem, Ndd, Reg, RegImm, RegMem, RegMemImm, RmwDest, RmwOperands,
+  TwoOperands,
+}
+use X86.Syntax.X87Instr.{X87Layout}
+use std.Path.{ap}
+
+pub Puts-opSize16or32 :
+    {s : Size16To32} → Puts sizeSlots DecField.opSize16or32 s (EncField.opSize16or32 s)
+unfolding rules DecField.opSize16or32 EncField.opSize16or32 EncField.opSize
+Puts-opSize16or32 {s = Size16To32.b16} = Puts-map _ (Puts-opSize {s = Size16Up.b16})
+Puts-opSize16or32 {s = Size16To32.b32} = Puts-map _ (Puts-opSize {s = Size16Up.b32})
+
+pub Puts-x87Layout :
+    {s : X87Layout} → Puts sizeSlots DecSystemField.x87Layout s (EncSystemField.x87Layout s)
+unfolding rules DecSystemField.x87Layout EncSystemField.x87Layout
+Puts-x87Layout {s = X87Layout.b16} = Puts-map _ Puts-opSize
+Puts-x87Layout {s = X87Layout.b32} = Puts-map _ Puts-opSize
+
+pub Puts-portSize : {s : Size32Down}
+    → Puts
+        [ Slot.size, Slot.w, Slot.low, Slot.low2 ]
+        DecGeneralField.portSize s
+        (EncGeneralField.portSize s)
+unfolding rules DecGeneralField.portSize EncGeneralField.portSize
+Puts-portSize {s = Size32Down.b8} = Puts-map _ Puts-opSizeOrByte
+Puts-portSize {s = Size32Down.b16} = Puts-map _ Puts-opSizeOrByte
+Puts-portSize {s = Size32Down.b32} = Puts-map _ Puts-opSizeOrByte
+
+pub Puts-moffs :
+    {a : Address} → Puts (Slot.addr ∷ Slot.seg ∷ immSlots) DecodeM.moffs a (EncField.moffs a)
+unfolding rules DecodeM.moffs EncField.moffs
+Puts-moffs {a} = go a.origin
+  where
+    go : (x : AddrOrigin)
+        → let b = record a { origin = x } in
+          Puts (Slot.addr ∷ Slot.seg ∷ immSlots) DecodeM.moffs b (EncField.moffs b)
+    go (AddrOrigin.regs none none) =
+        Steps-to
+          (Puts-next _ Puts-addressSize (
+            Puts-next _ Puts-dataSeg
+              (Puts-next _ (Puts-offset (Size-Size16Up-bits a.addressSize) grind_qf) Steps-done)))
+          refl
+    go _ = Puts-impossible refl
+
+pub Puts-narrowed :
+    {α : Type 0} {n : Nat} (bits : Nat) (v : Bits n) (g : Bits n → α)
+    (k : bits % 8 == 0 && bits ≤ᵇ 0x40 ≡ true)
+    → Puts immSlots
+        (DecodeM.◌>>=◌ (DecField.unsigned bits) λ x. DecodeM.pure (g (Bits.zext n x)))
+        (g v)
+        (EncField.narrowed bits v)
+unfolding rules EncField.narrowed
+Puts-narrowed bits v g k =
+    Steps-to (Puts-next _ (Puts-unsigned k) (Steps-doneIf λ e. ap g (eq_of_beq _ v e))) refl
+
+pub Puts-ignoringOperand_register :
+    {α : Type 0} {x : α} → Puts inRmSlots (DecField.ignoringOperand x) x EncField.anyRegister
+unfolding rules DecField.ignoringOperand
+Puts-ignoringOperand_register {x} = Puts-map _ Puts-skipOperand_register
+
+pub Puts-ignoringOperand_at : {α : Type 0} {x : α} (y : AddrOrigin)
+    → Puts memSlots (DecField.ignoringOperand x) x (EncField.memoryAt y)
+unfolding rules DecField.ignoringOperand
+Puts-ignoringOperand_at {x} y = Puts-map _ (Puts-skipOperand_at y)
+
+pub Puts-ignoringOperand_memory :
+    {α : Type 0} {x : α} → Puts memSlots (DecField.ignoringOperand x) x EncField.anyMemory
+unfolding rules DecField.ignoringOperand
+Puts-ignoringOperand_memory {x} = Puts-map _ Puts-skipOperand_memory
+
+pub Puts-rm :
+    {sz : Size} {x : RegMem sz} → Puts rmSlots (DecField.rm {sz = sz}) x (EncField.rm {sz = sz} x)
+unfolding rules DecField.rm EncField.rm
+Puts-rm {x = RegMem.reg _} = Steps-ifReg _ (Puts-one (Puts-map RegMem.reg Puts-rmReg)) refl
+Puts-rm {sz} {x = RegMem.mem _} = Steps-ifMem _ (Puts-one (Puts-map RegMem.mem Puts-mem)) refl
+
+pub Puts-rmSource : {sz : Size} {x : RegMemImm sz}
+    → Puts rmSlots (DecField.rmSource {sz = sz}) x (EncField.rmSource {sz = sz} x)
+unfolding rules DecField.rmSource EncField.rmSource
+Puts-rmSource {x = RegMemImm.reg _} =
+    Steps-ifReg _ (Puts-one (Puts-map RegMemImm.reg Puts-rmReg)) refl
+Puts-rmSource {sz} {x = RegMemImm.mem _} =
+    Steps-ifMem _ (Puts-one (Puts-map RegMemImm.mem Puts-mem)) refl
+Puts-rmSource {x = RegMemImm.imm _} = Puts-impossible refl
+
+pub Puts-regMem16 :
+    {x : RegMem16} → Puts (Slot.size ∷ Slot.w ∷ rmSlots) DecField.regMem16 x (EncField.regMem16 x)
+unfolding rules DecField.regMem16 EncField.regMem16
+Puts-regMem16 {x = RegMem16.reg size _} =
+    Steps-ifReg _ (Puts-next _ Puts-opSize (Puts-next _ Puts-rmGpr Steps-done)) refl
+Puts-regMem16 {x = RegMem16.mem _} = Steps-ifMem _ (Puts-one (Puts-map RegMem16.mem Puts-mem)) refl
+
+pub Twin-regMem16 :
+    (x : RegMem16) → Twin (Slot.size ∷ Slot.w ∷ rmSlots) DecField.regMem16 (EncField.regMem16 x)
+unfolding rules DecField.regMem16 EncField.regMem16
+Twin-regMem16 (RegMem16.reg size _) =
+    Twins-ifReg _
+      (Twin-next _ (Twin-opSize size) size
+        λ x1. Puts-still _ Puts-rmGpr refl λ x2. Twins-done (RegMem16.reg x1 x2))
+      refl
+Twin-regMem16 (RegMem16.mem _) =
+    Twins-ifMem _ (Twin-one (Twin-same (Puts-map RegMem16.mem Puts-mem) refl)) refl
+
+pub Puts-gprMem : {x : GprMem} → Puts rmSlots DecField.gprMem x (EncField.gprMem x)
+unfolding rules DecField.gprMem EncField.gprMem
+Puts-gprMem {x = GprMem.reg _} = Steps-ifReg _ (Puts-one Puts-vectorGpr) refl
+Puts-gprMem {x = GprMem.mem _} =
+    Steps-ifMem DecField.vectorGpr (Puts-one (Puts-map GprMem.mem Puts-mem)) refl
+Puts-gprMem {x = GprMem.anyRsp} = Steps-ifReg _ (Puts-one Puts-vectorGpr) refl
+
+pub Puts-regSource : {sz : Size} {x : RegImm sz}
+    → Puts regSlots (DecField.regSource {sz = sz}) x (EncField.regSource {sz = sz} x)
+unfolding rules DecField.regSource EncField.regSource
+Puts-regSource {x = RegImm.reg _} = Puts-map RegImm.reg Puts-reg
+Puts-regSource {x = RegImm.imm _} = Puts-impossible refl
+
+pub Puts-immSource :
+    {sz : Size} {m : DecodeM (Bits (Size-bits sz))} (w : Bits (Size-bits sz) → Operands)
+    (last : (a : Bits (Size-bits sz)) → Puts immSlots m a (w a)) {x : RegImm sz}
+    → Puts immSlots (DecField.immSource {sz = sz} m) x (EncField.immSource {sz = sz} w x)
+unfolding rules DecField.immSource EncField.immSource
+Puts-immSource _ _ {x = RegImm.reg _} = Puts-impossible refl
+Puts-immSource _ last {x = RegImm.imm v} = Puts-map RegImm.imm (last v)
+
+pub Puts-fullImm : {sz : Size} {x : RegImm sz}
+    → Puts immSlots (DecField.fullImm {sz = sz}) x (EncField.fullImm {sz = sz} x)
+unfolding rules DecField.fullImm EncField.fullImm
+Puts-fullImm {sz} = Puts-immSource (EncField.imm sz) λ _. Puts-imm sz
+
+pub Puts-byteImm : {sz : Size} {x : RegImm sz}
+    → Puts immSlots (DecField.byteImm {sz = sz}) x (EncField.byteImm {sz = sz} x)
+unfolding rules DecField.byteImm EncField.byteImm
+Puts-byteImm {sz} = Puts-immSource (EncField.signedImm8 sz) λ _. Puts-signedImm8 sz
+
+pub Puts-bitIndex : {sz : Size} {x : RegImm sz}
+    → Puts immSlots (DecGeneralField.bitIndex {sz = sz}) x (EncGeneralField.bitIndex {sz = sz} x)
+unfolding rules DecGeneralField.bitIndex EncGeneralField.bitIndex DecField.imm8
+Puts-bitIndex {sz} =
+    Puts-immSource (EncField.narrowed 8)
+      λ x1. Puts-narrowed 8 x1 (id {A = Bits (Size-bits sz)}) refl
+
+pub Puts-rowInImm :
+    {x : RegImm Size.b32} → Puts immSlots DecSimdField.rowInImm x (EncSimdField.rowInImm x)
+unfolding rules DecSimdField.rowInImm EncSimdField.rowInImm DecField.imm8
+Puts-rowInImm =
+    Puts-immSource (EncField.narrowed 8)
+      λ x1. Puts-narrowed 8 x1 (id {A = Bits (Size-bits Size.b32)}) refl
+
+pub Puts-rmwDest : {sz : Size} {x : RmwDest sz}
+    → Puts (Slot.lock ∷ rmSlots) (DecField.rmwDest {sz = sz}) x (EncField.rmwDest {sz = sz} x)
+unfolding rules DecField.rmwDest EncField.rmwDest
+Puts-rmwDest {x = RmwDest.reg _} = Steps-ifReg _ (Puts-one (Puts-map RmwDest.reg Puts-rmReg)) refl
+Puts-rmwDest {sz} {x = RmwDest.mem lock _} =
+    Steps-ifMem _ (Puts-next _ Puts-lock (Puts-next _ Puts-mem Steps-done)) refl
+
+pub Puts-rmOperands :
+    {sz : Size} {T : Slots} {m : DecodeM (RegImm sz)} (w : RegImm sz → Operands)
+    (last : (a : RegImm sz) → Puts T m a (w a))
+    (k₁ : fitReg [ inRmSlots, T ] (seq rmSlots T) ≡ true)
+    (k₂ : fitMem [ memSlots, T ] (seq rmSlots T) ≡ true) (k₃ : wellFormed (seq rmSlots T) ≡ true)
+    {x : TwoOperands sz}
+    → Puts (seq rmSlots T) (DecField.rmOperands {sz = sz} m) x (EncField.rmOperands {sz = sz} w x)
+unfolding rules DecField.rmOperands EncField.rmOperands DecField.asSource
+Puts-rmOperands {sz} {m} _ last k₁ _ _ {x = TwoOperands.reg left (RegMemImm.reg r)} =
+    Steps-ifReg _ (Puts-next _ Puts-rmReg (Puts-next _ (last (RegImm.reg r)) Steps-done)) k₁
+Puts-rmOperands _ _ _ _ k₃ {x = TwoOperands.reg _ (RegMemImm.mem _)} = Puts-impossible k₃
+Puts-rmOperands {sz} {m} _ last k₁ _ _ {x = TwoOperands.reg left (RegMemImm.imm v)} =
+    Steps-ifReg _ (Puts-next _ Puts-rmReg (Puts-next _ (last (RegImm.imm v)) Steps-done)) k₁
+Puts-rmOperands {sz} {m} _ last _ k₂ _ {x = TwoOperands.mem left1 right} =
+    Steps-ifMem _ (Puts-next _ Puts-mem (Puts-next _ (last right) Steps-done)) k₂
+
+pub Puts-inPlace : {sz : Size} {x : RmwOperands sz}
+    → Puts
+        [ Slot.lock ]
+        (DecField.inPlace {sz = sz} (EncField.unlocked {sz = sz} x))
+        x
+        (EncField.inPlace {sz = sz} x)
+unfolding rules DecField.inPlace EncField.unlocked EncField.inPlace
+Puts-inPlace {x = RmwOperands.reg _ _} = Steps-to Steps-done refl
+Puts-inPlace {x = RmwOperands.mem _ dst src} = Puts-map _ Puts-lock
+
+pub Puts-rmwOperands :
+    {sz : Size} {T : Slots} {m : DecodeM (RegImm sz)} (w : RegImm sz → Operands)
+    {x : RmwOperands sz} (last : (a : RegImm sz) → Puts T m a (w a))
+    (k₁ : fitReg [ inRmSlots, T ] (seq rmSlots T) ≡ true)
+    (k₂ : fitMem [ memSlots, T ] (seq rmSlots T) ≡ true) (k₃ : wellFormed (seq rmSlots T) ≡ true)
+    (k₄ : apart (seq rmSlots T) [ Slot.lock ] ≡ true)
+    → Puts
+        (seq (seq rmSlots T) [ Slot.lock ])
+        (DecField.rmwOperands {sz = sz} m)
+        x
+        (EncField.rmwOperands {sz = sz} w x)
+unfolding rules DecField.rmwOperands EncField.rmwOperands
+Puts-rmwOperands {sz} w last k₁ k₂ k₃ k₄ =
+    Puts-bind _ (Puts-rmOperands w last k₁ k₂ k₃) (Puts-last Puts-inPlace) k₄
+
+pub Puts-nddOperands : {sz : Size} {x : Ndd (RmwOperands sz) (TwoOperands sz)}
+    → Puts
+        [ Slot.nd, Slot.vvvv, Slot.lock ]
+        (DecField.nddOperands {sz = sz} (EncField.sources {sz = sz} x))
+        x
+        (EncField.nddOperands {sz = sz} x)
+unfolding rules DecField.nddOperands EncField.sources EncField.nddOperands
+Puts-nddOperands {sz} {x = Ndd.inPlace operands} =
+    Steps-to (Puts-over _ Puts-nd_off (Puts-one (Puts-map Ndd.inPlace Puts-inPlace))) refl
+Puts-nddOperands {sz} {x = Ndd.into dst operands1} =
+    Steps-to (Puts-next _ Puts-nd_on (Puts-next _ Puts-vvvvGpr Steps-done)) refl
+
+pub Puts-flagEffect :
+    {e : FlagEffect} → Puts [ Slot.mask ] DecField.flagEffect e (EncField.flagEffect e)
+unfolding rules DecField.flagEffect EncField.flagEffect
+Puts-flagEffect {e = FlagEffect.set} = Puts-map _ Puts-nf_off
+Puts-flagEffect {e = FlagEffect.keep} = Puts-map _ Puts-nf_on
+
+pub Puts-ndd :
+    {α : Type 0} {sz : Size} {T : Slots} {m : DecodeM α} (w : α → Operands)
+    (last : (a : α) → Puts T m a (w a))
+    (k₁ : fit none [ [ Slot.nd ], T ] (Slot.nd ∷ Slot.vvvv ∷ T) ≡ true)
+    (k₂ : fit none [ [ Slot.nd ], [ Slot.vvvv ], rmSlots ] (Slot.nd ∷ Slot.vvvv ∷ T) ≡ true)
+    {x : Ndd α (RegMem sz)}
+    → Puts (Slot.nd ∷ Slot.vvvv ∷ T) (DecField.ndd {sz = sz} m) x (EncField.ndd {sz = sz} w x)
+unfolding rules DecField.ndd EncField.ndd
+Puts-ndd {sz} {m} _ last k₁ _ {x = Ndd.inPlace operands} =
+    Steps-to (Puts-over _ Puts-nd_off (Puts-one (Puts-map Ndd.inPlace (last operands)))) k₁
+Puts-ndd {sz} {m} _ _ _ k₂ {x = Ndd.into dst _} =
+    Steps-to (Puts-next _ Puts-nd_on (Puts-next _ Puts-vvvvGpr (Puts-next _ Puts-rm Steps-done))) k₂
+
+pub Puts-gprDest : {x : Ndd Gpr Gpr}
+    → Puts (Slot.nd ∷ Slot.vvvv ∷ regSlots) DecField.gprDest x (EncField.gprDest x)
+unfolding rules DecField.gprDest EncField.gprDest
+Puts-gprDest {x = Ndd.inPlace _} =
+    Steps-to (Puts-over _ Puts-nd_off (Puts-one (Puts-map Ndd.inPlace Puts-regGpr))) refl
+Puts-gprDest {x = Ndd.into dst _} =
+    Steps-to
+      (Puts-next _ Puts-nd_on (Puts-next _ Puts-vvvvGpr (Puts-next _ Puts-regGpr Steps-done))) refl
+
+pub Puts-orReg :
+    {α : Type 0} {o : Operands} {m : DecodeM α} (g : Address → α) {a : α} (h : Puts inRmSlots m a o)
+    → Puts inRmSlots (DecodeM.regOrMem m g) a o
+unfolding rules
+Puts-orReg g h = Steps-ifReg _ (Puts-one h) refl
+
+pub Puts-orMem : {α : Type 0} (m : DecodeM α) (g : Address → α) (a : Address)
+    → Puts memSlots (DecodeM.regOrMem m g) (g a) (EncField.mem a)
+unfolding rules
+Puts-orMem m g _ = Steps-ifMem m (Puts-one (Puts-map g Puts-mem)) refl
+
+pub Puts-movbeStore_reg : {s : Size16Up} {dst src : Gpr}
+    → Puts
+        (Slot.reg ∷ inRmSlots)
+        (DecGeneralField.movbeStore s)
+        (Move.movbeLoad s dst (RegMem.reg (Reg.low src)))
+        (Operands-join [ EncField.regGpr src, EncField.rmGpr dst ])
+unfolding rules DecGeneralField.movbeStore
+Puts-movbeStore_reg {s} {src} =
+    Steps-to (Puts-next _ Puts-regGpr (Puts-one (Puts-last (Puts-orReg _ (Puts-map _ Puts-rmGpr)))))
+      refl
+
+pub Puts-movbeStore_mem : {s : Size16Up} {dst : Address} {src : Gpr}
+    → Puts
+        (Slot.reg ∷ memSlots)
+        (DecGeneralField.movbeStore s)
+        (Move.movbeStore s dst src)
+        (Operands-join [ EncField.regGpr src, EncField.mem dst ])
+unfolding rules DecGeneralField.movbeStore
+Puts-movbeStore_mem {s} {dst} {src} =
+    Steps-to (Puts-next _ Puts-regGpr (Puts-one (Puts-last (Puts-orMem _ _ dst)))) refl
+
+pub Puts-promotedMove_load :
+    {c : Cond} {s : Size16Up} {dst : Gpr} {src : RegMem (Size-Size16Up-size s)}
+    → Puts
+        (Slot.reg ∷ Slot.nd ∷ Slot.mask ∷ rmSlots)
+        (DecGeneralField.promotedMove c s)
+        (Move.cfcmovcc c s (CfcmovOperands.toReg dst src))
+        (Operands-join [ EncField.regGpr dst, EncField.rm {sz = Size-Size16Up-size s} src ])
+unfolding rules DecGeneralField.promotedMove
+Puts-promotedMove_load {c} {s} {dst} =
+    Steps-to
+      (Puts-next _ Puts-regGpr
+        (Puts-over _ Puts-nd_off (Puts-over _ Puts-nf_off (Puts-next _ Puts-rm Steps-done))))
+      refl
+
+pub Puts-promotedMove_copy : {c : Cond} {s : Size16Up} {dst other : Gpr}
+    → Puts
+        (Slot.reg ∷ Slot.nd ∷ Slot.mask ∷ inRmSlots)
+        (DecGeneralField.promotedMove c s)
+        (Move.cfcmovcc c s (CfcmovOperands.toReg dst (RegMem.reg (Reg.low other))))
+        (Operands-join [ EncField.regGpr other, EncField.nf, EncField.rmGpr dst ])
+unfolding rules DecGeneralField.promotedMove
+Puts-promotedMove_copy {c} {s} {other} =
+    Steps-to
+      (Puts-next _ Puts-regGpr (
+        Puts-over _ Puts-nd_off
+          (Puts-next _ Puts-nf_on (Puts-next _ (Puts-orReg _ (Puts-map _ Puts-rmGpr)) Steps-done))))
+      refl
+
+pub Puts-promotedMove_store : {c : Cond} {s : Size16Up} {other : Gpr} {a : Address}
+    → Puts
+        (Slot.reg ∷ Slot.nd ∷ Slot.mask ∷ memSlots)
+        (DecGeneralField.promotedMove c s)
+        (Move.cfcmovcc c s (CfcmovOperands.toMem a other))
+        (Operands-join [ EncField.regGpr other, EncField.nf, EncField.mem a ])
+unfolding rules DecGeneralField.promotedMove
+Puts-promotedMove_store {c} {s} {other} {a} =
+    Steps-to
+      (Puts-next _ Puts-regGpr (
+        Puts-over _ Puts-nd_off
+          (Puts-next _ Puts-nf_on (Puts-next _ (Puts-orMem _ _ a) Steps-done))))
+      refl
+
+pub Puts-promotedMove_into :
+    {c : Cond} {s : Size16Up} {dst other : Gpr} {src : RegMem (Size-Size16Up-size s)}
+    → Puts
+        (Slot.reg ∷ Slot.nd ∷ Slot.mask ∷ Slot.vvvv ∷ rmSlots)
+        (DecGeneralField.promotedMove c s)
+        (Move.cmovcc c s (Ndd.into dst other) src)
+        (Operands-join [ EncField.regGpr other, EncField.nd, EncField.vvvvGpr dst,
+          EncField.rm {sz = Size-Size16Up-size s} src ])
+unfolding rules DecGeneralField.promotedMove
+Puts-promotedMove_into {c} {s} {dst} {other} =
+    Steps-to
+      (Puts-next _ Puts-regGpr (
+        Puts-next _ Puts-nd_on
+          (Puts-over _ Puts-nf_off (Puts-next _ Puts-vvvvGpr (Puts-next _ Puts-rm Steps-done)))))
+      refl
+
+pub Puts-promotedMove_select :
+    {c : Cond} {s : Size16Up} {dst other : Gpr} {src : RegMem (Size-Size16Up-size s)}
+    → Puts
+        (Slot.reg ∷ Slot.nd ∷ Slot.mask ∷ Slot.vvvv ∷ rmSlots)
+        (DecGeneralField.promotedMove c s)
+        (Move.cfcmovcc c s (CfcmovOperands.select dst other src))
+        (Operands-join [ EncField.regGpr other, EncField.nd, EncField.nf, EncField.vvvvGpr dst,
+          EncField.rm {sz = Size-Size16Up-size s} src ])
+unfolding rules DecGeneralField.promotedMove
+Puts-promotedMove_select {c} {s} {dst} {other} =
+    Steps-to
+      (Puts-next _ Puts-regGpr (
+        Puts-next _ Puts-nd_on
+          (Puts-next _ Puts-nf_on (Puts-next _ Puts-vvvvGpr (Puts-next _ Puts-rm Steps-done)))))
+      refl
+
+pub Puts-multiplyBy_plain :
+    {o : Operands} {s : Size16Up} {dst : Gpr} (m : (sz : Size) → DecodeM (Bits (Size-bits sz)))
+    {src : RegMem (Size-Size16Up-size s)} {v : Bits (Size-Size16Up-bits s)} {e : FlagEffect}
+    (h : Puts immSlots (m (Size-Size16Up-size s)) v o)
+    → Puts
+        (Slot.nd ∷ Slot.reg ∷ Slot.imm ∷ Slot.mask ∷ rmSlots)
+        (DecGeneralField.multiplyBy m s)
+        (Arithmetic.imulImm s dst src v e)
+        (Operands-join [ EncField.regGpr dst, EncField.rm {sz = Size-Size16Up-size s} src, o,
+          EncField.flagEffect e ])
+unfolding rules DecGeneralField.multiplyBy
+Puts-multiplyBy_plain {s} {dst} m {src} {v} h =
+    Steps-to
+      (Puts-over _ Puts-nd_off (
+        Puts-next _ Puts-regGpr
+          (Puts-next _ Puts-rm (Puts-next _ h (Puts-next _ Puts-flagEffect Steps-done)))))
+      refl
+
+pub Puts-multiplyBy_zu :
+    {o : Operands} {dst : Gpr} (m : (sz : Size) → DecodeM (Bits (Size-bits sz)))
+    {src : RegMem Size.b16} {v : Bits 16} {e : FlagEffect} (h : Puts immSlots (m Size.b16) v o)
+    → Puts
+        (Slot.nd ∷ Slot.reg ∷ Slot.imm ∷ Slot.mask ∷ rmSlots)
+        (DecGeneralField.multiplyBy m Size16Up.b16)
+        (Arithmetic.imulzu dst src v e)
+        (Operands-join [ EncField.nd, EncField.regGpr dst, EncField.rm {sz = Size.b16} src, o,
+          EncField.flagEffect e ])
+unfolding rules DecGeneralField.multiplyBy
+Puts-multiplyBy_zu {dst} m {src} {v} h =
+    Steps-to
+      (Puts-next _ Puts-nd_on (
+        Puts-next _ Puts-regGpr
+          (Puts-next _ Puts-rm (Puts-next _ h (Puts-next _ Puts-flagEffect Steps-done)))))
+      refl
+
+pub Puts-setOrSetzu_set : {c : Cond} {x : RegMem Size.b8}
+    → Puts
+        (Slot.nd ∷ Slot.low ∷ Slot.low16 ∷ rmSlots)
+        DecGeneralField.setOrSetzu
+        (BitOps.setcc c x)
+        (Operands-join [ EncField.cond c, EncField.rm {sz = Size.b8} x ])
+unfolding rules DecGeneralField.setOrSetzu
+Puts-setOrSetzu_set {c} =
+    Steps-to
+      (Puts-over _ Puts-nd_off
+        (Steps-peek _ λ _. Puts-next _ Puts-cond (Puts-next _ Puts-rm Steps-done)))
+      refl
+
+pub Puts-setOrSetzu_zu : {c : Cond} {dst : Gpr}
+    → Puts
+        (Slot.nd ∷ Slot.low ∷ Slot.low16 ∷ inRmSlots)
+        DecGeneralField.setOrSetzu
+        (BitOps.setzucc c dst)
+        (Operands-join [ EncField.nd, EncField.cond c, EncField.rmGpr dst ])
+unfolding rules DecGeneralField.setOrSetzu
+Puts-setOrSetzu_zu {c} =
+    Puts-bind _ Puts-nd_on
+      (Steps-ifReg _ (Puts-next _ Puts-cond (Puts-next _ Puts-rmGpr Steps-done)) refl) refl
+
+pub Puts-exchanged : {sz : Size} {x : RegMem sz}
+    → Puts rmSlots (DecGeneralField.exchanged {sz = sz}) x (EncGeneralField.exchanged {sz = sz} x)
+unfolding rules DecGeneralField.exchanged EncGeneralField.exchanged EncField.rm DecField.rm
+Puts-exchanged {sz} {x = RegMem.reg _} =
+    Steps-ifReg _ (Puts-one (Puts-orReg RegMem.mem (Puts-map RegMem.reg Puts-rmReg))) refl
+Puts-exchanged {sz} {x = RegMem.mem a} =
+    Steps-ifMem (DecField.rm {sz = sz})
+      (Puts-over _ (Puts-consume PrefixField.lock) (Puts-one (Puts-orMem _ RegMem.mem a))) refl
+
+pub Puts-farConstant : {sz : Size} {x : FarPointer sz}
+    → Puts immSlots (DecGeneralField.farConstant sz) x (EncGeneralField.farConstant {sz = sz} x)
+unfolding rules DecGeneralField.farConstant EncGeneralField.farConstant
+Puts-farConstant {sz} {x = FarPointer.imm _ offset} =
+    Steps-to
+      (Puts-next _ (Puts-unsigned (size_bytes sz)) (Puts-next _ (Puts-unsigned refl) Steps-done))
+      refl
+Puts-farConstant {x = FarPointer.mem _} = Puts-impossible refl
+
+pub Puts-stackPos :
+    {i : StackPos} → Puts inRmSlots DecSystemField.stackPos i (EncSystemField.stackPos i)
+unfolding rules DecSystemField.stackPos EncSystemField.stackPos
+Puts-stackPos = Puts-map _ Puts-rmBits

@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `syscall` does to the registers. Adapted from `SystemCall` in `compiler/backend/refinement/x86`.
+
+from RattleX86Execution.Proofs.Addresses use start_of_IsFlat
+from RattleX86Execution.Proofs.User use IsUserState-in64BitMode
+from RattleX86Execution.User use IsFlat
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Thread.Proofs.Rules.Attempts use IsStarting, IsStarting-user
+from RattleX86Thread.Thread use IsPlain
+from RattleX86Words.Proofs.Bits use bit-and, bit-or, bit-setBit, bit-zero
+from RattleX86Words.Proofs.Words use toNat-add-ofNat
+from X86.Base.Address use Loc
+use X86.Base.Bits
+use X86.Base.Table
+from X86.Config.Quirk use CpuModel-hasQuirk, Quirk
+from X86.Init use [], false, refl, true, if◌then◌else◌, ~~~◌, ◌#◌, ◌&&&◌, ◌>>>◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.Instr use dispatch, exec
+from X86.Insn.System.FarInstr use run
+from X86.Insn.System.KernelEntry use checkFastTarget, execSyscall, syscallLongMode
+from X86.Machine.Prog use Prog, bind
+from X86.Sem.Access use linearAddress
+from X86.Sem.Breakpoint use dropHeldHits
+from X86.Sem.ControlFlow use setSsp, setTracker
+from X86.Sem.Fault use gpIf
+from X86.Sem.Registers use setGpr, setMonitored, setRflags
+from X86.Sem.SegmentLoad use noteFarTransfer, selectCode, setCode, setSegment, widenFrom
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.Sem.Sem use ◌>>=◌
+from X86.Sem.ShadowFrame use enterShadowFast
+from X86.Sem.Stack use checkTarget, stackBits
+from X86.State.Cet use CetControl-ofBits, Tracker
+from X86.State.Control use
+    Cr4-linearBits, Flags-ofBits, Flags-toBits, SystemFlags-ofBits, SystemFlags-toBits
+from X86.State.Debug use PendingBreakpoint-hits
+from X86.State.Mode use
+    Regs-cetControl, Regs-inUserMode, Regs-shadowActive, Regs-shadowEnabled, Regs-tracking,
+    Regs-trapDue, Regs-withTracker
+use X86.State.Regs
+from X86.State.Regs use Gpr, HiddenRegs-initial, InterruptShadow, Regs, eqGpr, rflags
+from X86.State.Segment use Selector-plus, flat, flatCode64, flatData, ring0
+use X86.Std.BitVec
+from X86.Syntax.General use FarInstr
+from X86.Syntax.Instr use Instr
+from X86User.Machine.Entry use SyscallEntry, nullDataSegments, syscallContext
+from X86User.Machine.Interface use U64
+from X86User.Machine.UserConfig use UserConfig
+from native.Bits use zero-bit_and
+from std.Bool use and-false
+from std.Path use ◌∙◌
+
+masked_trap_flag : (regs : Regs) (mask : U64)
+    → regs.systemFlags.tf ≡ false
+    → (SystemFlags-ofBits (rflags regs &&& mask)).tf ≡ false
+unfolding SystemFlags-ofBits rflags Flags-toBits SystemFlags-toBits Bits.ofFlags
+masked_trap_flag _ _ is_clear = simp (bit-and, bit-or, bit-setBit, bit-zero, is_clear)
+
+add-zero : (word : U64) → BitVec.add word (0 # 64) ≡ word
+add-zero word = BitVec.ext _ _ (omega only (toNat-add-ofNat word 0, BitVec.toNat_lt word))
+
+abbrev in_kernel_code : Regs → (monitored : Loc) → Regs
+in_kernel_code regs monitored = record regs {
+  cs = record (flatCode64 regs.star.kernel ring0) { selector.rpl = ring0 };
+  cpl = ring0;
+  monitored = monitored;
+}
+
+-- The last three arguments depend on the processor and how it is set up.
+abbrev entered : Regs → (monitored : Loc) (shadow_stack : U64) → Tracker → Regs
+entered regs monitored shadow_stack tracker = record (in_kernel_code regs monitored) {
+  rip = regs.lstar;
+  gpr = Table.set (Table.set regs.gpr Gpr.rcx regs.rip) Gpr.r11 (rflags regs);
+  ss = flatData (Selector-plus regs.star.kernel (1 # 13)) ring0;
+  flags = Flags-ofBits (rflags regs &&& ~~~ regs.fmask);
+  systemFlags = SystemFlags-ofBits (rflags regs &&& ~~~ regs.fmask);
+  ssp = shadow_stack;
+  cet.kernel.tracker = tracker;
+}
+
+mod _ (context : Sem.Env) where
+  unfolding ◌>>=◌ bind Sem.pure Sem.regs Sem.modifyRegs Sem.when Sem.quirk Sem.cpu
+
+  sets_tracker : (regs : Regs)
+      → Regs-inUserMode regs ≡ false
+      → (tracker : Tracker) × (setTracker Tracker.waiting context regs
+          ≡ Prog.ret (tt, record regs { cet.kernel.tracker = tracker }))
+  unfolding setTracker Regs-withTracker Regs-cetControl
+  sets_tracker regs in_kernel =
+      (if Regs-tracking regs then Tracker.waiting else regs.cet.kernel.tracker,
+        grind_qf only in_kernel)
+
+  mod _ {config : UserConfig} {regs : Regs} (starting : IsStarting config regs) where
+    entry_is_canonical : Segmentation.canonical regs regs.lstar ≡ true
+    unfolding Segmentation.canonical Cr4-linearBits Bits.field Bits.slice Bits.zext BitVec.setWidth
+        ◌>>>◌ ~~~◌ BitVec.toNat BitVec.ofNat
+    entry_is_canonical = grind_qf only (starting.system.lstar, BitVec.toNat_lt regs.lstar)
+
+    takes_long_mode :
+        dispatch (Instr.far FarInstr.syscall) context regs ≡ syscallLongMode context regs
+    unfolding dispatch ExecUnit.Instr-unit ExecUnit.enter exec run execSyscall dropHeldHits
+    takes_long_mode =
+        let no_trap : Regs-trapDue regs ≡ false =
+          unfold Regs-trapDue HiddenRegs-initial PendingBreakpoint-hits ◌&&&◌ BitVec.toNat
+            BitVec.ofNat in
+          rw (starting.hidden, zero-bit_and) in
+        grind_qf only (starting.system.syscall, starting.system.longMode, no_trap)
+
+    checks_target : checkFastTarget regs.lstar context regs ≡ Prog.ret (tt, regs)
+    unfolding checkFastTarget checkTarget Sem.void Sem.lift linearAddress Segmentation.linear
+        Segmentation.flat Segmentation.checked Segmentation.canonicalRange
+    checks_target =
+        let is_user = IsStarting-user starting in
+        let passes : checkTarget regs.lstar context regs ≡ Prog.ret (tt, regs) =
+          simp (is_user.is_long_mode, start_of_IsFlat is_user IsFlat.cs, add-zero,
+            entry_is_canonical) in
+        grind_qf only passes
+
+    sets_code :
+        (monitored : Loc) × (setCode (flatCode64 regs.star.kernel ring0) ring0 context regs
+          ≡ Prog.ret (tt, in_kernel_code regs monitored))
+    unfolding setCode selectCode widenFrom noteFarTransfer setMonitored
+    sets_code =
+        (if CpuModel-hasQuirk context.cpu Quirk.farTransferEndsMonitor then [] else regs.monitored,
+          grind_qf only (IsUserState-in64BitMode (IsStarting-user starting)))
+
+    sets_shadow_stack : (now : Regs)
+        → (shadow_stack : U64) × (enterShadowFast regs context now
+            ≡ Prog.ret (tt, record now { ssp = shadow_stack }))
+    unfolding enterShadowFast Regs-shadowActive setSsp
+    sets_shadow_stack now =
+        let was_off : Regs-shadowEnabled regs ≡ false =
+          unfold Regs-shadowEnabled Regs-cetControl CetControl-ofBits in
+          rw
+            ((IsStarting-user starting).in_user_mode, starting.system.noCet, bit-zero, and-false) in
+        (if Regs-shadowActive now then 0 # 64 else now.ssp, grind_qf only was_off)
+
+    enters_kernel :
+        (monitored : Loc) × (shadow_stack : U64) × (tracker : Tracker) × (dispatch
+            (Instr.far FarInstr.syscall)
+            context regs
+          ≡ Prog.ret (tt, entered regs monitored shadow_stack tracker))
+    unfolding syscallLongMode Sem.showsIf gpIf Sem.raiseIf stackBits setGpr setSegment
+        Regs.setSegment setRflags
+    enters_kernel =
+        let (monitored, code) = sets_code in
+        let (shadow_stack, shadow) = sets_shadow_stack (in_kernel_code regs monitored) in
+        let (tracker, tracks) =
+          sets_tracker (entered regs monitored shadow_stack regs.cet.kernel.tracker)
+            unfold Regs-inUserMode BitVec.toNat BitVec.ofNat in refl in
+        (monitored, shadow_stack, tracker,
+          takes_long_mode
+            ∙ rw (IsUserState-in64BitMode (IsStarting-user starting), checks_target,
+                  entry_is_canonical, code, shadow)
+                tracks)
+
+-- What the kernel is given.
+pub record IsCall (start : Regs) (next : U64) (last : Regs) : Type 0 where
+  pub no_single_step : last.systemFlags.tf ≡ false
+  pub in_kernel : Regs-inUserMode last ≡ false
+  pub is_modeled : SyscallEntry start last
+  pub is_plain : IsPlain (syscallContext start last)
+  pub rip : (syscallContext start last).rip ≡ next
+  pub flags : U64
+  pub gpr :
+      (syscallContext start last).gpr ≡ Table.set (Table.set start.gpr Gpr.rcx next) Gpr.r11 flags
+
+pub calls : (context : Sem.Env) {config : UserConfig} {start : Regs} (next : U64)
+    → IsStarting config start
+    → (last : Regs) × IsCall start next last
+      × (dispatch (Instr.far FarInstr.syscall) context (after_fetch start next)
+          ≡ Prog.ret (tt, last))
+unfolding syscallContext HiddenRegs-initial Regs-withTracker Regs-cetControl Regs-inUserMode
+    flatCode64 flat nullDataSegments rflags Table.get Table.set BitVec.toNat BitVec.ofNat
+calls context {start} next starting =
+    let fetched = after_fetch start next in
+    let (monitored, shadow_stack, tracker, runs) = enters_kernel context {regs = fetched} (record {
+      user = assumption only starting.user;
+      system = starting.system;
+      hidden = λ i. record (starting.hidden i) { interruptShadow = InterruptShadow.none };
+    }) in
+    (entered fetched monitored shadow_stack tracker,
+      record {
+        no_single_step = masked_trap_flag fetched (~~~ start.fmask) starting.user.no_single_step;
+        in_kernel = refl;
+        is_modeled = record {
+          system = refl;
+          hidden =
+              (λ i. record (starting.hidden i) {
+                interruptShadow = InterruptShadow.none;
+                monitored = monitored;
+              },
+                refl);
+          entry = refl;
+          code = refl;
+          stack = refl;
+          «data» = starting.user.null_segments;
+          kept = refl;
+          flags = refl;
+          systemFlags = refl;
+        };
+        is_plain = assumption only starting.user;
+        rip = refl;
+        flags = rflags fetched;
+        gpr = refl;
+      },
+      runs)

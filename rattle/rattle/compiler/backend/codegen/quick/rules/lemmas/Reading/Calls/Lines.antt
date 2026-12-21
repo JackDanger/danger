@@ -1,0 +1,554 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operations around a call make a line.
+
+from Prim.Native.Nat use max, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Equations use atomic_step, incoming_result, incoming_step
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Meaning use
+    State, about_to_send, after_call, calls, giving, is_as, next, number, onward, returns,
+    stack_words, value, word, word_for
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use
+    atomic_call, callee_of, is_among, jump, key_of, op_at, parameter_keys, result_keys
+from Rattle.flat_ir.specs.Words use Word, low_part, number_in, plain, settled, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Knowing use IsInformed
+from Rattle.flat_rules.specs.Lemmas.Exit use settled_number
+from Rattle.flat_rules.specs.Lemmas.Knowing use still_informed
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use falling, here_after, is_at, symbol
+from Rattle.flat_rules.specs.Lemmas.Reading.Operations use is_given, right_sides, still_quiet
+from Rattle.flat_rules.specs.Lemmas.Sound use same_value, still_sound
+use Rattle.flat_rules.specs.Lemmas.Stepping
+from Rattle.flat_rules.specs.Lemmas.Steps use
+    arrived, at_call, at_outgoing, at_return, by_sending, called_back, number_came, runs, steps_then
+from Rattle.flat_rules.specs.Reading.Data use Regs
+from Rattle.flat_rules.specs.Reading.Known use IsHere, Run, base, operand
+from Rattle.flat_rules.specs.Reading.Lines use
+    AreAll, AreAt, AreComputed, AreResults, AreWords, IsLine, OnlyGains, SendsOut, Settles, TakesIn,
+    action_of, atomic_result, leaving, number_of, or_unknown, stack_of, words_of
+from Rattle.flat_rules.specs.Running use Steps, move_at
+from Rattle.flat_stages.specs.Building use IsSound, falls_through
+from Rattle.o3_interface.specs.Held use Held
+from Rattle.o3_interface.specs.Names use is_jump
+from Rattle.o3_tracking.specs.Reading.Calling use IsReply
+from Rattle.wide_run.specs.Run use Bytes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+is_found : (found : Option Word) → is_some found ≡ true → found ≡ some (or_unknown found)
+is_found (some _) _ = refl
+is_found none never = absurd (cc only never)
+
+abbrev AreReplies : List Op → (results : List ℕ) → Type 0
+AreReplies [] _ = Unit
+AreReplies (first ∷ rest) results =
+    (is_some (word_for result_keys results (key_of first)) ≡ true) × AreReplies rest results
+
+value_of : (found : Option ℕ) → is_some found ≡ true → (n : ℕ) × (found ≡ some n)
+value_of (some n) _ = (n, refl)
+value_of none never = absurd (cc only never)
+
+is_found_among : (keys results : List ℕ) (key : ℕ)
+    → is_among keys key ≡ true
+    → length results ≡ length keys
+    → is_some (word_for keys results key) ≡ true
+is_found_among [] _ _ never _ = cc
+is_found_among (_ ∷ _) [] _ _ never = absurd (omega only never)
+is_found_among (first ∷ rest) (_ ∷ others) key among count =
+    by_test (eqb first key) (λ same. grind_qf only same)
+      λ differs.
+        let later : is_among rest key ≡ true = grind_qf only (among, differs) in
+        grind_qf only (differs, is_found_among rest others key later (omega only count))
+
+result_is_found : (key : ℕ) (results : List ℕ)
+    → is_among result_keys key ≡ true
+    → length results ≡ 8
+    → is_some (word_for result_keys results key) ≡ true
+result_is_found key results = is_found_among result_keys results key
+
+all_replied : (incoming : List Op) (results : List ℕ)
+    → AreResults incoming
+    → length results ≡ 8
+    → AreReplies incoming results
+all_replied [] _ _ _ = tt
+all_replied (first ∷ rest) results (_, (key, more)) count =
+    (result_is_found (key_of first) results key count, all_replied rest results more count)
+
+results_come_in : (incoming : List Op) → AreResults incoming → AreAll Kind.Incoming incoming
+results_come_in [] _ = tt
+results_come_in (_ ∷ rest) (kind, (_, more)) = (kind, results_come_in rest more)
+
+mod _ (it : Run) where
+  pub whole_is_settled : (regs : Regs) (index : ℕ)
+      → operand it regs index < 2 ^ 64
+      → let found = value it.program it.placement regs.state index in
+        (is_some found ≡ true)
+        × ((fill : ℕ) → settled 8 (or_unknown found) fill ≡ operand it regs index)
+  whole_is_settled regs index is_whole =
+      by_number (number it.program it.placement regs.state 8 index) refl
+    where
+      by_number : (found : Option ℕ)
+          → number it.program it.placement regs.state 8 index ≡ found
+          → let own = value it.program it.placement regs.state index in
+            (is_some own ≡ true)
+            × ((fill : ℕ) → settled 8 (or_unknown own) fill ≡ operand it regs index)
+      by_number none missing = absurd (omega only (rw missing at is_whole))
+      by_number (some n) found =
+          let (own, has_word, has_number) =
+            bind_found (word it.program it.placement regs.state index) (number_in 8) found in
+          let (_, _, has_value) =
+            bind_found (only_if (is_as it.program it.placement false index) tt)
+              (λ _. value it.program it.placement regs.state index) has_word in
+          (ap is_some has_value,
+            λ fill.
+              ap (λ it. settled 8 (or_unknown it) fill) has_value
+              ∙ settled_number 8 n fill own has_number
+              ∙ sym (rw found))
+
+  pub plain_number : (now : State) (index n : ℕ)
+      → is_as it.program it.placement false index ≡ true
+      → value it.program it.placement now index ≡ some (low_part 8 (plain n) unknown)
+      → n < 2 ^ 64
+      → number it.program it.placement now 8 index ≡ some n
+  plain_number = number_came it.program it.placement
+
+  stack_after : (now : State) (outgoing : List Op) (earlier : List (ℕ × Word))
+      → stack_words (leaving it now outgoing earlier)
+        ≡ max (stack_of outgoing) (stack_words earlier)
+  stack_after _ [] _ = omega only
+  stack_after now (first ∷ rest) earlier = omega only (
+      stack_after now rest
+        ((key_of first, or_unknown (value it.program it.placement now first.a)) ∷ earlier))
+
+  -- Since `start`, only words have gone out.
+  record IsSending (start : State) (at : ℕ) (sent : List (ℕ × Word)) (now : State) : Type 0 where
+    position : now.position ≡ at
+    outgoing : now.outgoing ≡ sent
+    is_first : (now.sent ≡ none) × (now.gives_up ≡ false)
+    same : Stepping.AreSame start now × (now.hidden ≡ start.hidden)
+    is_sound : IsSound it.program it.placement (symbol it) now
+    is_informed : IsInformed it.program it.placement now
+
+  starts_sending :
+      {position : ℕ} {now : State} → IsHere it position now → IsSending now position [] now
+  starts_sending here = record {
+    position = here.position;
+    outgoing = here.is_quiet.has_nothing.0;
+    is_first = (here.is_quiet.has_nothing.1, here.is_quiet.goes_on);
+    same = (record { base = refl; values = refl; variables = refl }, refl);
+    is_sound = here.is_sound;
+    is_informed = here.is_informed;
+  }
+
+  mod _ {start now : State} {position : ℕ} {earlier : List (ℕ × Word)}
+      (sending : IsSending start position earlier now) (op : Op)
+      (found : get_elem? it.program.ops position ≡ some op) where
+    is_op : op_at it.program now.position ≡ op
+    is_op = op_found it.program now.position op (rw sending.position found)
+
+    passing : (later : State)
+        → (Stepping.only_passes op.kind ≡ true) × (falls_through op ≡ true)
+        → later.position ≡ suc now.position
+        → Stepping.AreSame now later
+        → IsSound it.program it.placement (symbol it) later
+          × IsInformed it.program it.placement later
+    passing later passes is_next same =
+        let changes : Stepping.Changes it.program it.placement (symbol it) now later =
+          Stepping.passes (rw is_op passes) is_next same in
+        (still_sound it.program it.placement (symbol it) it.is_shaped now sending.is_sound later
+            changes,
+          still_informed it.program it.placement (symbol it) it.is_shaped now sending.is_sound
+            sending.is_informed later changes (inr (is_next, rw is_op passes.1)))
+
+  mod _ {held : Held} {Next : State → Bytes → Type 0} {bytes : Bytes} (regs : Regs) where
+    sends : (outgoing : List Op) (position : ℕ) (earlier : List (ℕ × Word)) (now : State)
+        → IsSending regs.state position earlier now
+        → AreAt it.program position outgoing × AreAll Kind.Outgoing outgoing
+        → AreComputed it outgoing regs
+        → ((last : State)
+            → IsSending regs.state
+                (position + length outgoing)
+                (leaving it regs.state outgoing earlier)
+                last
+            → Steps it.call.frame it.program it.placement held Next last bytes)
+        → Steps it.call.frame it.program it.placement held Next now bytes
+    sends [] position _ now sending _ _ rest =
+        rest now (subst (λ at. IsSending regs.state at _ now) {x = position} (omega only) sending)
+    sends (first ∷ others) position earlier now sending ((found, later_at), (kind, kinds))
+          (computed, more) rest =
+        let word = or_unknown (value it.program it.placement regs.state first.a) in
+        let has_word : value it.program it.placement now first.a ≡ some word =
+          same_value it.program it.placement (symbol it) regs.state now first.a sending.same.0.base
+            (ap (λ (values : ℕ → Option Word). values first.a) sending.same.0.values)
+          ∙ is_found _ computed in
+        let later = record (onward it.program it.placement now) {
+          outgoing = (key_of first, word) ∷ now.outgoing;
+        } in
+        let (sound, informed) =
+          passing sending first found later (rw kind (refl, refl)) refl
+            (record { base = refl; values = refl; variables = refl }) in
+        at_outgoing it.is_running first
+          (record { has_op = rw sending.position found; may_run = rw kind (grind_qf only) }) word
+          kind (rw kind at (right_sides it position first found)) has_word
+          (runs it.is_running (
+            sends others (suc position) _ later
+              (record {
+                position = ap suc sending.position;
+                outgoing = ap (λ rest. (key_of first, word) ∷ rest) sending.outgoing;
+                is_first = sending.is_first;
+                same =
+                    (record {
+                      base = sending.same.0.base;
+                      values = sending.same.0.values;
+                      variables = sending.same.0.variables;
+                    },
+                      sending.same.1);
+                is_sound = sound;
+                is_informed = informed;
+              })
+              (later_at, kinds) more
+              λ last has.
+                rest last
+                  let same : position + suc (length others) ≡ suc position + length others =
+                      omega only in
+                    rw same has))
+
+  -- ## Words come in
+
+  gains_then : {from to : ℕ} {a b c : State}
+      → from ≤ to
+      → OnlyGains it from a b
+      → OnlyGains it to b c
+      → OnlyGains it from a c
+  gains_then onward first second = record {
+    values =
+        λ index below. second.values index (omega only (below, onward)) ∙ first.values index below;
+    variables = second.variables ∙ first.variables;
+    hidden = second.hidden ∙ first.hidden;
+  }
+
+  abbrev HasTaken : (results : List ℕ) (position : ℕ) → List Op → (old new : State) → Type 0
+  HasTaken results position incoming old new =
+      IsHere it (position + length incoming) new
+      × OnlyGains it position old new
+      × TakesIn it position incoming results new
+
+  mod _ {held : Held} {bytes : Bytes} (results : List ℕ) where
+    takes : (incoming : List Op) (position : ℕ) (now : State)
+        → IsHere it position now
+        → now.incoming ≡ word_for result_keys results
+        → AreAt it.program position incoming × AreAll Kind.Incoming incoming
+        → AreReplies incoming results
+        → HasTaken results position incoming now now
+          ⊎ Steps it.call.frame it.program it.placement held
+              (λ later new. (new ≡ bytes) × HasTaken results position incoming now later)
+              now bytes
+    takes [] position now here _ _ _ =
+        inl (subst (λ at. IsHere it at now) {x = position} (omega only) here,
+          record { values = λ _ _. refl; variables = refl; hidden = refl }, tt)
+    takes (first ∷ others) position now here has_words ((found, later_at), (kind, kinds))
+          (replied, more) =
+        let (bits, has_bits) = value_of _ replied in
+        let own = low_part 8 (plain bits) unknown in
+        let later = giving it.program it.placement now (next it.program it.placement now) own in
+        let gains : OnlyGains it position now later = record {
+          values = λ index below.
+              let differs : eqb index now.position ≡ false = grind_qf only (below, here.position) in
+              rw differs;
+          variables = refl;
+          hidden = refl;
+        } in
+        let has_first : value it.program it.placement later position ≡ some own =
+          is_given it first found now later own here.position (rw kind) refl in
+        let extended : (last : State)
+            → HasTaken results (suc position) others later last
+            → HasTaken results position (first ∷ others) now last =
+          λ last (there, further, taken).
+            (subst (λ at. IsHere it at last) {x = suc position + length others} (omega only) there,
+              gains_then (omega only) gains further,
+              ((bits, has_bits,
+                same_value it.program it.placement (symbol it) later last position
+                    (there.base ∙ sym here.base) (further.values position (omega only))
+                  ∙ has_first),
+              taken)) in
+        inr (
+          steps_then it.is_running
+            (λ _ _ (same_bytes, same, there).
+              rw (same_bytes, same)
+                (elim (takes others (suc position) later there has_words (later_at, kinds) more) [
+                  | inl taken ↦ arrived it.is_running (refl, extended later taken)
+                  | inr steps ↦ runs it.is_running (
+                      steps_then it.is_running
+                        (λ last _ (kept, taken). arrived it.is_running (kept, extended last taken))
+                        steps)
+                ]))
+            (falling it here
+              {Next = λ state new. (new ≡ bytes) × (state ≡ later) × IsHere it (suc position) later}
+              first later found
+              (incoming_step it.program it.placement now (symbol it) first kind
+                ∙ rw (incoming_result it.program it.placement now (symbol it) first kind,
+                    rw kind at (right_sides it position first found), has_words, has_bits))
+              (refl, rw kind, refl) (still_quiet it later here (refl, refl, refl))
+              λ there. (refl, refl, there)))
+
+  -- ## Calls
+
+  pub call_row : (call : Op) (stack : ℕ)
+      → call.c < 2 ^ 32
+      → it.call.scene.names.callee (number_of call stack) ≡ jump (action_of it.program call) stack
+  call_row call stack short =
+      let by_parts : (number kind rest : ℕ)
+          → (number % 4 ≡ kind) × (number / 4 ≡ rest)
+          → it.call.scene.names.callee number ≡ callee_of it.program kind rest =
+        λ _ _ _ (has_kind, has_rest). rw (it.is_running.has_names, has_kind, has_rest) in
+      by_test (eqb call.x 1)
+        (λ is_code.
+          let other : eqb call.x 2 ≡ false = grind_qf only is_code in
+          let parts : (2 * stack % 2 ≡ 0) × (2 * stack / 2 ≡ stack) = omega only in
+          rw (is_code, other) (by_parts _ 2 (2 * stack) (omega only) ∙ rw (parts.0, parts.1) refl))
+        λ is_not.
+          by_test (eqb call.x 2)
+            (λ has_descriptor.
+              let parts : ((1 + 2 * stack) % 2 ≡ 1) × ((1 + 2 * stack) / 2 ≡ stack) = omega only in
+              rw (is_not, has_descriptor)
+                (by_parts _ 2 (1 + 2 * stack) (omega only) ∙ rw (parts.0, parts.1) refl))
+            λ is_direct.
+              let rest = call.c + 2 ^ 32 * stack in
+              let parts : (rest % 2 ^ 32 ≡ call.c) × (rest / 2 ^ 32 ≡ stack) = omega only short in
+              rw (is_not, is_direct) (by_parts _ 1 rest (omega only) ∙ rw (parts.0, parts.1) refl)
+
+  pub jumps : (call : Op) → is_jump (action_of it.program call) ≡ true
+  jumps call = grind_qf only
+
+  pub is_short : (call : Op) (position : ℕ)
+      → get_elem? it.program.ops position ≡ some call
+      → call.kind ≡ Kind.Call
+      → call.c < 2 ^ 32
+  is_short call position found kind =
+      let same = op_found it.program position call found in
+      let later : 0 < position =
+        by_test (eqb position 0)
+          (λ is_first.
+            let zero : position ≡ 0 = grind_qf only is_first in
+            absurd (cc only (kind, rw zero at found, it.is_shaped.starts_with_any)))
+          λ is_not. grind_qf only is_not in
+      grind_qf only (rw same at (it.is_shaped.are_valid position later))
+
+  pub starts_no_loop : (from : ℕ) (outgoing : List Op) (call : Op)
+      → AreAt it.program from outgoing × AreAll Kind.Outgoing outgoing
+      → (get_elem? it.program.ops (from + length outgoing) ≡ some call) × (call.kind ≡ Kind.Call)
+      → ¬ ((op_at it.program from).kind ≡ Kind.Loop)
+  starts_no_loop from [] call _ (found, kind) loops =
+      let same : from + 0 ≡ from = omega only in
+      cc only (kind, rw (op_found it.program from call (rw same at found)) at loops)
+  starts_no_loop from (first ∷ _) _ ((found, _), (kind, _)) _ loops =
+      cc only (kind, rw (op_found it.program from first found) at loops)
+
+  pub call_is_line : (from : ℕ) (outgoing : List Op) (call : Op) (incoming : List Op)
+      → let at = from + length outgoing in
+        AreAt it.program from outgoing × AreAll Kind.Outgoing outgoing
+        → (get_elem? it.program.ops at ≡ some call)
+          × (call.kind ≡ Kind.Call)
+          × (eqb call.x 3 ≡ false)
+        → AreAt it.program (suc at) incoming × AreResults incoming
+        → IsLine it from
+            (suc at + length incoming)
+            (number_of call (stack_of outgoing))
+            (SendsOut it outgoing (parameter_keys (stack_of outgoing)))
+            (TakesIn it (suc at) incoming)
+            (AreComputed it outgoing)
+  call_is_line from outgoing call incoming go_out (found, kind, comes_back) (come_in, are_results) =
+      record {
+        goes = λ _ regs bytes here computed.
+            sends regs outgoing from [] regs.state (starts_sending here) go_out computed
+              λ last sending.
+                let stack : stack_words last.outgoing ≡ stack_of outgoing =
+                  rw sending.outgoing (omega only (stack_after regs.state outgoing [])) in
+                let row =
+                  call_row call (stack_of outgoing)
+                    (is_short call (from + length outgoing) found kind) in
+                at_call it.is_running call
+                  (record { has_op = rw sending.position found; may_run = rw kind (grind_qf only) })
+                  sending.is_first.0 kind
+                  λ may are_plain junk ready is_next. (refl,
+                    record {
+                      words = _;
+                      next = called_back it.program it.placement last call;
+                      is_next = rw stack at is_next;
+                      sends =
+                          (rw (stack, sending.outgoing) at are_plain, junk, rw sending.outgoing);
+                      may_call = λ _. rw comes_back at may;
+                      comes_back = λ results _ _ reply.
+                          let back = called_back it.program it.placement last call results in
+                          let is_after : back.position ≡ suc last.position = rw comes_back in
+                          let (sound, informed) =
+                            passing sending call found back (rw (kind, comes_back) (refl, refl))
+                              is_after (record { base = refl; values = refl; variables = refl }) in
+                          let there : IsHere it (suc (from + length outgoing)) back = record {
+                            position = is_after ∙ ap suc sending.position;
+                            base = sending.same.0.base ∙ here.base;
+                            is_quiet = record { goes_on = refl; has_nothing = (refl, refl) };
+                            is_sound = sound;
+                            is_informed = informed;
+                          } in
+                          let gains : OnlyGains it from regs.state back = record {
+                            values = λ index _.
+                                ap (λ (values : ℕ → Option Word). values index)
+                                  sending.same.0.values;
+                            variables = sending.same.0.variables;
+                            hidden = sending.same.1;
+                          } in
+                          let count : length results ≡ 8 =
+                            reply.1 (rw row (jumps call)) ∙ rw row refl in
+                          elim (takes results incoming _ back there refl
+                            (come_in, results_come_in incoming are_results)
+                            (all_replied incoming results are_results count)) [
+                              | inl (arrives, further, taken) ↦
+                                  inl (arrives, gains_then (omega only) gains further, taken)
+                              | inr steps ↦ inr (
+                                  steps_then it.is_running
+                                    (λ _ _ (kept, (arrives, further, taken)).
+                                      arrived it.is_running (kept, (arrives,
+                                        gains_then (omega only) gains further, taken)))
+                                    steps)
+                            ];
+                    });
+      }
+
+  pub atomic_is_line : (from : ℕ) (op : Op)
+      → (get_elem? it.program.ops from ≡ some op) × (op.kind ≡ Kind.Atomic)
+      → is_width op.width && leb op.x 4 && eqb op.class 8 ≡ true
+      → IsLine it from
+          (suc from)
+          (atomic_call op.x op.width)
+          (λ regs. Settles it (words_of it regs [ op.a, op.b, op.c ]))
+          (λ results now.
+            value it.program it.placement now from ≡ some (atomic_result it op results))
+          (AreWords it [ op.a, op.b, op.c ])
+  atomic_is_line from op (found, kind) is_valid = record {
+    goes = λ _ regs bytes here (pointer, (first, (second, _))).
+        let now = regs.state in
+        let back = λ (flag : Bool) (results : List ℕ).
+          record (giving it.program it.placement now (after_call it.program it.placement now)
+            (atomic_result it op results)) { gives_up = flag } in
+        let parts : ((3 + 4 * (op.x + 8 * op.width)) % 4 ≡ 3) × (op.x + 8 * op.width) % 8 < 5 =
+          grind_qf only is_valid in
+        let in_line : is_jump (it.call.scene.names.callee (atomic_call op.x op.width)).action
+            ≡ false =
+          rw (it.is_running.has_names, parts.0) in
+        by_sending it.is_running op (is_at it here op found) here.is_quiet.has_nothing.1
+          (words_of it regs [ op.a, op.b, op.c ])
+          (λ flag words. calls (atomic_call op.x op.width) words (back flag))
+          (λ junk numbers.
+            atomic_step it.program it.placement
+              (about_to_send it.program it.placement now junk numbers) _ op kind
+            ∙ rw (is_valid, is_found _ pointer, is_found _ first, is_found _ second))
+          (atomic_step it.program it.placement now _ op kind
+            ∙ rw (is_valid, is_found _ pointer, is_found _ first, is_found _ second))
+          λ are_plain junk ready is_next. (refl,
+            record {
+              words = _;
+              next = back false;
+              is_next = is_next;
+              sends = (are_plain, junk, refl);
+              may_call = λ never. absurd (cc only (never, in_line));
+              comes_back = λ results _ _ _.
+                  let later = back false results in
+                  let same : op_at it.program now.position ≡ op =
+                    op_found it.program now.position op (rw here.position found) in
+                  let class : op.class ≡ 8 = grind_qf only is_valid in
+                  inl
+                    (here_after it here later
+                        (Stepping.gives refl (record {
+                          word = atomic_result it op results;
+                          is_inside =
+                              rw here.position (index_in_bounds it.program.ops from op found);
+                          gives_value = rw (same, kind);
+                          base = refl;
+                          values = refl;
+                          variables = refl;
+                          is_computed = λ pure. absurd (grind_qf only (rw (same, kind) at pure));
+                          has_class = rw (same, kind, class);
+                        }))
+                        (refl, rw (same, kind)) refl
+                        (record { goes_on = refl; has_nothing = (refl, refl) }),
+                      record {
+                        values = λ index below.
+                            let differs : eqb index now.position ≡ false =
+                              grind_qf only (below, here.position) in
+                            rw differs;
+                        variables = refl;
+                        hidden = refl;
+                      },
+                      is_given it op found now later _ here.position (rw kind) refl);
+            });
+  }
+
+  pub line_less :
+      {from to number : ℕ} {Needs : Regs → Type 0} {Sends : Regs → List ℕ → Type 0}
+      {Got : List ℕ → State → Type 0} (More : Regs → Type 0) (Less : Regs → List ℕ → Type 0)
+      (Fewer : List ℕ → State → Type 0)
+      → ((regs : Regs) → More regs → Needs regs)
+      → ((regs : Regs) (words : List ℕ) → More regs → Sends regs words → Less regs words)
+      → ((results : List ℕ) (now : State)
+          → IsReply (it.call.scene.names.callee number) results
+          → Got results now
+          → Fewer results now)
+      → IsLine it from to number Sends Got Needs
+      → IsLine it from to number Less Fewer More
+  line_less _ _ _ needs sends gets line = record {
+    goes = λ held regs bytes here more.
+        steps_then it.is_running
+          (λ _ _ (same, poised). arrived it.is_running (same,
+            record {
+              words = poised.words;
+              next = poised.next;
+              is_next = poised.is_next;
+              sends = sends regs poised.words more poised.sends;
+              may_call = poised.may_call;
+              comes_back = λ results later new reply.
+                  elim (poised.comes_back results later new reply) [
+                    | inl (there, gains, got) ↦ inl (there, gains, gets results _ reply got)
+                    | inr steps ↦ inr (
+                        steps_then it.is_running
+                          (λ last _ (kept, (there, gains, got)).
+                            arrived it.is_running
+                              (kept, (there, gains, gets results last reply got)))
+                          steps)
+                  ];
+            }))
+          (line.goes held regs bytes here (needs regs more));
+  }
+
+  -- ## Returns
+
+  pub returns_words :
+      {held : Held} {Next : State → Bytes → Type 0} {bytes : Bytes} (from : ℕ) (outgoing : List Op)
+      (return : Op) (regs : Regs)
+      → AreAt it.program from outgoing × AreAll Kind.Outgoing outgoing
+      → (get_elem? it.program.ops (from + length outgoing) ≡ some return)
+        × (return.kind ≡ Kind.Return)
+      → IsHere it from regs.state
+      → AreComputed it outgoing regs
+      → ((words : List ℕ) (ready : State)
+          → SendsOut it outgoing result_keys regs words
+          → move_at it.call.frame it.program it.placement ready ≡ returns words
+          → Next ready bytes)
+      → Steps it.call.frame it.program it.placement held Next regs.state bytes
+  returns_words from outgoing return regs go_out (found, kind) here computed rest =
+      sends regs outgoing from [] regs.state (starts_sending here) go_out computed λ last sending.
+        at_return it.is_running return
+          (record { has_op = rw sending.position found; may_run = rw kind (grind_qf only) })
+          sending.is_first.0 kind
+          λ are_plain junk ready is_next.
+            rest _ ready (rw sending.outgoing at are_plain, junk, rw sending.outgoing) is_next

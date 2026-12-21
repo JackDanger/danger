@@ -1,0 +1,364 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code in front of a shared function's body, which sets aside what only tables can measure.
+--
+--   … storage | buffers | saved words, descriptor, buffers' addresses, storage's top, table | rbp
+--
+-- It keeps a frame pointer as the one-pass backend does, and passes that in `r10`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use
+    Binds, ForEach, Fragment, Given, Is, Nothing, RefersToLabel, RefersToSymbol, When, WithLabel,
+    ◌▹◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.o3_interface.specs.Boundary use entry_words
+from Rattle.o3_interface.specs.Frame use core, top
+from Rattle.o3_interface.specs.Instance use IsAsked, IsInstance, IsRequired
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_interface.specs.Names use Place, in_register, in_xmm, is_register, on_stack, word_at
+from Rattle.o3_tracking.specs.Activation use Activation, Agrees, Ends, IsLaidOut, setting, the_start
+from Rattle.o3_tracking.specs.Words use Every, IsResult, Sent
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use AreWords, Bytes, ret
+from Rattle.x64_refinement.specs.Convention use Signature, padded
+from Rattle.x64_refinement.specs.Instructions use
+    Add, Address, Alu, And, Below, Bits8, Call, Cmov, Cmp, Double, Equal, FromXmm, Imm, Imul,
+    JumpIf, Lea, Less, Load, LoadAddress, Mem, Mov, R10, R11, R15, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx,
+    Reg, Register, Ret, Rsi, Rsp, Shift, Shl, Shr, Sub, ToXmm
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CheckStack, JumpWhen, LowerStack, StoreWord, info_in, size_in, small
+from Rattle.x64_refinement.specs.Internal.Frame use above, below, deeper, minus
+from Rattle.x64_refinement.specs.Internal.Generic use CallRoutine, UnlessFilled, starting
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Context use Context, has_type, type_layout
+from RattleDenotation.Denotation use can_start
+from RattleFunction.Function use routine_of
+from RattleFunction.Proofs.Frame use no_slots
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use FunctionId, TermIndex, generic
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use at_node
+from RattleTables.Executable use Executable
+from RattleTables.Requests use Home, field_request, in_argument, in_slot, term_request
+from RattleTables.Table use IsIn
+use RattleTrees.Node
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The types of storage that nest, from the innermost.
+abbrev pub Chain : Type 0
+Chain = List TermIndex
+
+pub record Wrapper : Type 0 where
+  pub id : FunctionId
+  pub has_slots : Bool
+  pub saved : List Place  -- the registers that bring arguments
+  pub stack_words : ℕ
+  pub buffers : List TermIndex
+  pub chains : List Chain
+  -- Where the function's table has their types' tables.
+  pub buffer_homes : List Home
+  pub chain_homes : List (List Home)
+
+-- A type that is required is laid out already, so its own table will do.
+abbrev pub AsksLayout : Executable → FunctionId → Home → TermIndex → Type 0
+AsksLayout executable id home term =
+    (IsRequired executable id term × IsAsked executable id home (term_request term))
+    ⊎ IsAsked executable id home (field_request term [])
+
+mod _ (executable : Executable) (id : FunctionId) where
+  abbrev pub AreAsked : List Home → List TermIndex → Type 0
+  AreAsked [] [] = Unit
+  AreAsked (home ∷ homes) (term ∷ terms) = AsksLayout executable id home term × AreAsked homes terms
+  AreAsked _ _ = ⊥
+
+  abbrev pub AreEachAsked : List (List Home) → List Chain → Type 0
+  AreEachAsked [] [] = Unit
+  AreEachAsked (homes ∷ others) (chain ∷ rest) = AreAsked homes chain × AreEachAsked others rest
+  AreEachAsked _ _ = ⊥
+
+-- The registers that may bring arguments, but for `r10`.
+abbrev pub can_save : Place → Bool
+can_save (in_register Rdi) = true
+can_save (in_register Rsi) = true
+can_save (in_register Rdx) = true
+can_save (in_register Rcx) = true
+can_save (in_register R8) = true
+can_save (in_register R9) = true
+can_save (in_register R11) = true
+can_save (in_xmm _) = true
+can_save _ = false
+
+abbrev pub IsPassedOn : (saved : List Place) → Place → Type 0
+IsPassedOn _ (on_stack _) = Unit
+IsPassedOn saved place = (place ≡ in_register R10) ⊎ IsIn place saved
+
+-- ## The list of words below `rbp`
+
+abbrev pub table_depth : ℕ
+table_depth = 8
+
+abbrev pub storage_depth : ℕ
+storage_depth = 16
+
+abbrev pub buffer_depth : (position : ℕ) → ℕ
+buffer_depth position = 24 + 8 * position
+
+mod _ (it : Wrapper) where
+  abbrev pub descriptor_depth : ℕ
+  descriptor_depth = buffer_depth (length it.buffers)
+
+  abbrev pub saved_depth : ℕ
+  saved_depth = descriptor_depth + 16
+
+  abbrev pub list_size : ℕ
+  list_size = deeper (descriptor_depth + 8 + 8 * length it.saved) 0 16
+
+  abbrev pub has_storage : Bool
+  has_storage = ltb 0 (length it.chains)
+
+-- ## The code
+
+abbrev pub home_in : (table : Register) → Home → Address
+home_in table (in_argument index) = above table (24 + 8 * index)
+home_in table (in_slot index) = below table (16 + 8 * index)
+
+abbrev pub Save : (depth : ℕ) → Place → Fragment
+Save depth (in_register r) = StoreWord (below Rbp depth) r
+Save depth (in_xmm x) = Is (FromXmm Double Rax x) ▹ StoreWord (below Rbp depth) Rax
+Save _ (on_stack _) = Nothing
+
+abbrev pub Restore : (depth : ℕ) → Place → Fragment
+Restore depth (in_register r) = Is (Mov r (Mem (below Rbp depth)))
+Restore depth (in_xmm x) = Is (Mov R10 (Mem (below Rbp depth))) ▹ Is (ToXmm x R10)
+Restore _ (on_stack _) = Nothing
+
+-- Each place has the word after the last one's.
+abbrev pub EachWord : (ℕ → Place → Fragment) → (depth : ℕ) → List Place → Fragment
+EachWord _ _ [] = Nothing
+EachWord each depth (first ∷ rest) = each depth first ▹ EachWord each (depth + 8) rest
+
+abbrev pub CloseFrame : Fragment
+CloseFrame = Is (Lea Rsp (above Rbp 8)) ▹ Is (Mov Rbp (Mem (above Rbp 0)))
+
+abbrev pub MakeRoom : (words : ℕ) → Fragment
+MakeRoom words = When (ltb 0 words) (Is (Alu Sub Rsp (small (8 * words))))
+
+mod _ (it : Wrapper) where
+  abbrev pub OpenList : Fragment
+  OpenList = Given (list_size it ≤ 2 ^ 31) (
+      StoreWord (below Rsp 8) Rbp
+      ▹ Is (Lea Rbp (below Rsp 8))
+      ▹ Is (Lea Rax (below Rbp (list_size it)))
+      ▹ LowerStack Rax)
+
+  abbrev pub FillSlots : Fragment
+  FillSlots = UnlessFilled Rax (below R10 16) (
+      EachWord Save (saved_depth it) it.saved
+      ▹ RefersToSymbol (LoadAddress Rdi) (Symbol.Recipe it.id)
+      ▹ Is (Mov Rsi (Reg R10))
+      ▹ CallRoutine starting
+      ▹ EachWord Restore (saved_depth it) it.saved
+      ▹ Is (Mov R10 (Reg Rax)))
+
+  abbrev pub FindTable : Fragment
+  FindTable = When it.has_slots FillSlots ▹ Is (Mov Rax (Reg R10))
+
+  -- Two sizes could wrap around, so each buffer has a check, and `rsp` moves only after it.
+  abbrev pub TakeBuffer : (position : ℕ) → Home → Fragment
+  TakeBuffer position home =
+      Is (Mov R10 (Mem (home_in Rax home)))
+      ▹ Is (Mov R10 (Mem (size_in R10)))
+      ▹ Is (Imul R10 (Imm (minus 1)))
+      ▹ Is (Alu Add R10 (Reg Rsp))
+      ▹ Is (Alu And R10 (Imm (minus 8)))
+      ▹ LowerStack R10
+      ▹ StoreWord (below Rbp (buffer_depth position)) Rsp
+
+  abbrev pub TakeBuffers : (position : ℕ) → List Home → Fragment
+  TakeBuffers _ [] = Nothing
+  TakeBuffers position (home ∷ rest) = TakeBuffer position home ▹ TakeBuffers (position + 1) rest
+
+  -- Lowers `r11` to where the storage starts. A type with no layout takes no room.
+  abbrev pub Lower : Home → Fragment
+  Lower home = WithLabel λ finished.
+      Is (Mov Rax (Mem (below Rbp table_depth)))
+      ▹ Is (Mov Rax (Mem (home_in Rax home)))
+      ▹ Is (Mov R10 (Mem (info_in Rax)))
+      ▹ JumpWhen R10 Equal (small 0) finished
+      ▹ Is (Alu Sub R11 (Mem (size_in Rax)))
+      ▹ Is (Mov R10 (Reg Rcx))
+      ▹ Is (Load Rcx Bits8 (info_in Rax))
+      ▹ Is (Shift Shr R11)
+      ▹ Is (Shift Shl R11)
+      ▹ Is (Mov Rcx (Reg R10))
+      ▹ Is (Alu Cmp R11 (Reg R15))
+      ▹ RefersToSymbol (JumpIf Less) (Symbol.Runtime Runtime.Overflow)
+      ▹ Binds finished
+
+  abbrev pub LowerAll : List Home → Fragment
+  LowerAll [] = Nothing
+  LowerAll (home ∷ outer) = LowerAll outer ▹ Lower home
+
+  abbrev pub TakeChain : List Home → Fragment
+  TakeChain chain =
+      Is (Mov R11 (Mem (below Rbp storage_depth)))
+      ▹ LowerAll chain
+      ▹ Is (Alu Cmp R11 (Reg Rsp))
+      ▹ Is (Cmov Below Rsp R11)
+
+  abbrev pub TakeChains : List (List Home) → Fragment
+  TakeChains [] = Nothing
+  TakeChains (chain ∷ rest) = TakeChain chain ▹ TakeChains rest
+
+  abbrev pub TakeStorage : Fragment
+  TakeStorage =
+      CheckStack
+      ▹ StoreWord (below Rbp storage_depth) Rsp
+      ▹ TakeChains it.chain_homes
+      ▹ Restore (descriptor_depth it + 8) (in_register R11)
+
+  abbrev pub Forward : (index : ℕ) → Fragment
+  Forward index =
+      Is (Mov Rax (Mem (above Rbp (16 + 8 * index)))) ▹ StoreWord (above Rsp (8 * index)) Rax
+
+  abbrev pub ForwardAll : Fragment
+  ForwardAll = Given (it.stack_words < 256) (
+      MakeRoom it.stack_words
+      ▹ Is (Alu And Rsp (Imm (minus 16)))
+      ▹ CheckStack
+      ▹ ForEach it.stack_words Forward)
+
+  abbrev pub borrowed : List Place
+  borrowed = [ in_register R10, in_register R11 ]
+
+  abbrev pub Padding : Fragment
+  Padding _ _ _ = Unit
+
+  -- The body follows this.
+  abbrev pub WrapperCode : Fragment
+  WrapperCode = WithLabel λ body.
+      OpenList
+      ▹ When (has_storage it) (EachWord Save (descriptor_depth it) borrowed)
+      ▹ FindTable
+      ▹ StoreWord (below Rbp table_depth) Rax
+      ▹ TakeBuffers 0 it.buffer_homes
+      ▹ When (has_storage it) TakeStorage
+      ▹ ForwardAll
+      ▹ Is (Mov R10 (Reg Rbp))
+      ▹ RefersToLabel Call body
+      ▹ CloseFrame
+      ▹ Is Ret
+      ▹ Padding
+      ▹ Binds body
+
+-- ## Where things are
+
+mod _ (context : Context) where
+  abbrev pub term_size : TermIndex → ℕ
+  term_size term = elim (type_layout context (generic term)) [
+    | some layout ↦ layout.size
+    | none ↦ 0
+  ]
+
+  abbrev pub buffer_size : TermIndex → ℕ
+  buffer_size term = padded (term_size term)
+
+  abbrev pub buffers_size : List TermIndex → ℕ
+  buffers_size [] = 0
+  buffers_size (term ∷ rest) = buffer_size term + buffers_size rest
+
+  -- The first buffer ends at `end`, and each next one where the last starts.
+  abbrev pub buffer_starts : (end : ℕ) → List TermIndex → List ℕ
+  buffer_starts _ [] = []
+  buffer_starts end (term ∷ rest) =
+      (end - buffer_size term) ∷ buffer_starts (end - buffer_size term) rest
+
+  abbrev pub lowered : (end : ℕ) → TermIndex → ℕ
+  lowered end term = elim (type_layout context (generic term)) [
+    | some layout ↦ (end - layout.size) / layout.align * layout.align
+    | none ↦ end
+  ]
+
+  -- Where the innermost storage starts.
+  abbrev pub chain_start : (end : ℕ) → Chain → ℕ
+  chain_start end [] = end
+  chain_start end (term ∷ outer) = lowered (chain_start end outer) term
+
+-- ## What the body finds
+
+mod _ (this : Activation) (it : Wrapper) (context : Context) where
+  abbrev entry : Core
+  entry = core_of this.scene.host.chip this.start.cpu
+
+  abbrev pub list : ℕ
+  list = entry.register Rsp - 8
+
+  abbrev pub result_address : ℕ
+  result_address = entry.register R11
+
+  abbrev pub signature : Signature
+  signature =
+      signature_in this.scene.host.linking (setting this) (routine_of this.site) this.site.arguments
+
+  abbrev pub buffers_top : ℕ
+  buffers_top = list - list_size it
+
+  abbrev pub storage_top : ℕ
+  storage_top = buffers_top - buffers_size context it.buffers
+
+  -- The list, the caller's `rbp` and the return address.
+  abbrev pub kept_of : Bytes → (address : ℕ) → Option ℕ
+  kept_of bytes address =
+      only_if (in_range (range buffers_top (list_size it + 16)) address) (bytes address)
+
+  pub record HasWrapped (now : MirState) (bytes : Bytes) : Type 1 where
+    pub same_memory : now.memory ≡ this.start.memory
+    pub same_frames : now.frames ≡ this.start.frames
+    pub can_start : can_start context this.function ≡ true
+    pub is_laid_out : IsLaidOut this no_slots now
+    pub agrees : Agrees this now bytes
+    -- The arguments are as the call passed them.
+    pub same_words : (place : Place)
+        → IsIn place this.scene.names.parameters
+        → word_at (core this.scene this.frame.start) place
+          ≡ cond (is_register R10 place) list (word_at entry place)
+    pub keeps_above : (address : ℕ)
+        → ((the_start this).top ≤ address) × (address < end_of (setting this).stack)
+        → bytes address ≡ this.start.cpu.bytes address
+    pub are_words : AreWords (entry_words this.frame)
+    pub is_instance :
+        IsInstance this.scene.host.linking.executable now.tables.view
+          (load 8 (list - table_depth) bytes)
+          this.site.callee.id this.function context
+    pub has_buffers : (position start : ℕ)
+        → get_elem? (buffer_starts context buffers_top it.buffers) position ≡ some start
+        → load 8 (list - buffer_depth position) bytes ≡ start
+    pub has_storage_top : has_storage it ≡ true → load 8 (list - storage_depth) bytes ≡ storage_top
+    pub has_room : top this.frame + buffers_size context it.buffers + list_size it ≤ list
+    pub has_chains : (chain : Chain)
+        → IsIn chain it.chains
+        → top this.frame ≤ chain_start context storage_top chain
+    -- The wrapper's other half.
+    pub returns :
+        (points : Points this.mid) (mir : Bool) (later : MirState) (last : Bytes) (words : List ℕ)
+        (result : Value)
+        → later.thread ≡ at_node (Node.ret result) this.site.callers
+        → later.frames ≡ this.start.frames
+        → IsLaidOut this no_slots later
+        → Agrees this later last
+        → ((address n : ℕ) → kept_of bytes address ≡ some n → last address ≡ n)
+        → length words ≡ length this.scene.names.results
+        → IsResult this later last
+            (Sent this.scene.names.results words)
+            Every signature.result result_address result
+        → has_type context result this.function.result ≡ true
+        → Ends this points mir later last (ret words)

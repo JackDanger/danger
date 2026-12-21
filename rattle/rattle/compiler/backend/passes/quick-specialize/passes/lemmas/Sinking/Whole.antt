@@ -1,0 +1,455 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Every part of a listing, by induction on what it spells.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.specializer_passes.specs.Lemmas.Order use arms_begin, arms_end
+from Rattle.specializer_passes.specs.Lemmas.Sinking.Idling use
+    both, goes_past, idles, jumps_from, never_leads
+from Rattle.specializer_passes.specs.Lemmas.Sinking.Respelling use
+    Sinking, act_again, closes_again, leaving_again, may_change, new, operand_again, ready_again,
+    same_as, same_row
+from Rattle.specializer_passes.specs.Lemmas.Sinking.Sunk use
+    IdlesFrom, Keeps, LeadsOn, ends_later, in_block, in_cond, in_loop, in_storage, in_switch,
+    in_turn, itself, returns_early
+from Rattle.specializer_passes.specs.Sinking use
+    Becomes, IsDropped, IsLastSet, ReturnsFor, Waits, returns_here, returns_next, stays, was_exit
+from Rattle.specializer_rules.specs.Lemmas.Alike.Inverting use acts_by
+from Rattle.specializer_rules.specs.Lemmas.Control use by_ending
+from RattleLanguage.Options use find, is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Operand, Statement, skip, ◌⨾◌
+from RattleMirOptimizer.Operands use arm_for
+from RattleMirOptimizer.Proofs.Refinement.Relation use Setting
+from RattleMirOptimizer.Sleeping use arms_keep_to, body_keeps_to
+from RattleSpecializer.Code use Instruction, Op, blank, is_address
+from RattleSpecializer.Meaning use
+    CanRun, Closes, Frame, IsOperand, Ready, Says, Spells, SpellsArms, Target, aborts, acts,
+    allocates, also, at, encloses, ends, exits, faults, goes_on, last_arm, leaves, next_arm,
+    operands_of, repeats, returns, skips, switches, tests, variable
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_or-eq_default, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+mod _ (s : Sinking) where
+  abbrev waits : (position : ℕ) → Type 0
+  waits = Waits s.old.listing s.sinks.tails s.rows
+
+  abbrev pub IsEnd : (position : ℕ) → Type 0
+  IsEnd position = ¬ ((at s.old position).op ≡ Op.exit)
+
+  pub record Sunk (around : List Target) (before : Ready) (from to : ℕ) (old : Body) (after : Ready)
+      : Type 1 where
+    pub body : Body
+    pub spells : Spells (new s) around before from to body after
+    pub follows : (setting : Setting) → Keeps s setting around to body old
+    pub keeps_to : (may : Bool) → body_keeps_to may old ≡ true → body_keeps_to may body ≡ true
+
+  record SunkOne (around : List Target) (before : Ready) (here next : ℕ) (old : Statement)
+      (after : Ready) : Type 1 where
+    pub statement : Statement
+    pub says : Says (new s) around before here next statement after
+    pub follows : (setting : Setting) → Keeps s setting around next (statement ⨾ skip) (old ⨾ skip)
+    pub keeps_to : (may : Bool)
+        → body_keeps_to may (old ⨾ skip) ≡ true
+        → body_keeps_to may (statement ⨾ skip) ≡ true
+
+  record SunkArms (start : ℕ) (around : List Target) (before : Ready) (first count here end : ℕ)
+      (old : Arms) (after : Ready) : Type 1 where
+    pub arms : Arms
+    pub spells : SpellsArms (new s) start around before first count here end arms after
+    pub follows : (setting : Setting) (bits : ℕ)
+        → Keeps s setting around (suc end) (arm_for arms bits) (arm_for old bits)
+    pub keeps_to : (may : Bool) → arms_keep_to may old ≡ true → arms_keep_to may arms ≡ true
+
+  -- An exit has become a return, and what follows it is never run.
+  record Replaced (around : List Target) (before : Ready) (from to : ℕ) (a : Operand) (old : Body)
+      (after : Ready) : Type 1 where
+    pub dead : Body
+    pub spells : Spells (new s) around before from to (Mir.return a ⨾ dead) after
+    pub keeps_to : (may : Bool) → body_keeps_to may old ≡ true → body_keeps_to may dead ≡ true
+
+  is_inside : (here : ℕ) (op : Op)
+      → (at s.old here).op ≡ op
+      → ¬ (op ≡ Op.nothing)
+      → here < length s.old.listing
+  is_inside here _ is other =
+      let late : ¬ (length s.old.listing ≤ here) = λ past.
+        other (
+          sym is ∙ ap (λ (it : Instruction). it.op) (get_or-eq_default s.old.listing blank past)) in
+      omega only late
+
+  calm_after :
+      (here : ℕ) (op : Op) → (at s.old here).op ≡ op → ¬ (op ≡ Op.set) → ¬ (waits (suc here))
+  calm_after _ _ is other dropped = other (sym is ∙ dropped.0)
+
+  ends_at : {op : Op} {start end : ℕ} → Closes s.old op start end → ¬ (op ≡ Op.exit) → IsEnd end
+  ends_at closed other is = other (sym closed.0 ∙ is)
+
+  idle_stays : (from : ℕ)
+      → ((at s.old from).op ≡ Op.nothing)
+        ⊎ ((is_address (at s.old from).op ≡ true) × ((at s.old from).folds ≡ true))
+      → may_change (at s.old from).op ≡ false
+  idle_stays _ (inl is) = ap may_change is
+  idle_stays from (inr idle) = by_op (at s.old from).op idle.0
+    where
+      by_op : (op : Op) → is_address op ≡ true → may_change op ≡ false
+      by_op Op.set never = absurd (grind_qf only never)
+      by_op Op.exit never = absurd (grind_qf only never)
+      by_op _ _ = refl
+
+  set_alone : {around : List Target} {here next : ℕ} {before after : Ready} {first : Statement}
+      → Says s.old around before here next first after
+      → (at s.old here).op ≡ Op.set
+      → (next ≡ suc here)
+        × (after ≡ also here before)
+        × (a : Operand) × (first ≡ Mir.assign (variable s.old (at s.old here).c) (Mir.operand a))
+        × IsOperand s.old (at s.old here).a a
+  set_alone {here = here} (acts act) is =
+      let (a, same, _, given) = acts_by s.old here Op.set is act in (refl, refl, a, same, given)
+  set_alone (leaves (exits other _ _)) is = absurd (cc only (other, is))
+  set_alone (leaves (returns other _)) is = absurd (cc only (other, is))
+  set_alone (leaves (aborts other)) is = absurd (cc only (other, is))
+  set_alone (leaves (faults other)) is = absurd (cc only (other, is))
+  set_alone (allocates other _ _ _ _) is = absurd (cc only (other, is))
+  set_alone (encloses other _ _) is = absurd (cc only (other, is))
+  set_alone (repeats other _ _ _) is = absurd (cc only (other, is))
+  set_alone (tests other _ _ _ _ _) is = absurd (cc only (other.0, is))
+  set_alone (switches other _ _) is = absurd (cc only (other.0, is))
+
+  exit_alone : {around : List Target} {here next : ℕ} {before after : Ready} {first : Statement}
+      → Says s.old around before here next first after
+      → (at s.old here).op ≡ Op.exit
+      → next ≡ suc here
+  exit_alone (acts _) _ = refl
+  exit_alone (leaves _) _ = refl
+  exit_alone (allocates other _ _ _ _) is = absurd (cc only (other, is))
+  exit_alone (encloses other _ _) is = absurd (cc only (other, is))
+  exit_alone (repeats other _ _ _) is = absurd (cc only (other, is))
+  exit_alone (tests other _ _ _ _ _) is = absurd (cc only (other.0, is))
+  exit_alone (switches other _ _) is = absurd (cc only (other.0, is))
+
+  calm_next : {around : List Target} {here next : ℕ} {before after : Ready} {first : Statement}
+      → Says s.old around before here next first after
+      → at (new s) here ≡ at s.old here
+      → ¬ (waits next)
+  calm_next (acts _) same dropped =
+      cc only (ap (λ (it : Instruction). it.op) same, dropped.0, dropped.1)
+  calm_next (leaves _) same dropped =
+      cc only (ap (λ (it : Instruction). it.op) same, dropped.0, dropped.1)
+  calm_next (allocates _ _ _ _ closed) _ dropped = cc only (closed.0, dropped.0)
+  calm_next (encloses _ _ closed) _ dropped = cc only (closed.0, dropped.0)
+  calm_next (repeats _ _ _ closed) _ dropped = cc only (closed.0, dropped.0)
+  calm_next (tests _ _ _ _ _ closed) _ dropped = cc only (closed.0, dropped.0)
+  calm_next (switches _ _ arms) _ dropped = cc only ((arms_end s.old arms).0, dropped.0)
+
+  reads_one : (it : Frame) (row : Instruction) (op : Op)
+      → row.op ≡ op
+      → operands_of it (record row { op = op }) ≡ [ row.a ]
+      → operands_of it row ≡ [ row.a ]
+  reads_one it row _ is = subst (λ op. operands_of it (record row { op = op }) ≡ [ row.a ]) (sym is)
+
+  -- A return reads what the `Set` read.
+  can_return : {before more : Ready} {here position : ℕ}
+      → (at s.old here).op ≡ Op.set
+      → ReturnsFor s.old.listing s.sinks.tails s.rows here position
+      → ((value : ℕ) → before value ≡ true → more value ≡ true)
+      → CanRun s.old before here
+      → CanRun (new s) more position
+  can_return {here = here} {position} is it wider can value listed below =
+      let reads : operands_of s.old (at s.old here) ≡ operands_of (new s) (at (new s) position) =
+        reads_one s.old (at s.old here) _ is refl
+        ∙ ap (λ own. [ own ]) (sym it.1)
+        ∙ sym (reads_one (new s) (at (new s) position) _ it.0 refl) in
+      wider value (can value (subst (IsIn value) (sym reads) listed) below)
+
+  passing : {op : Op} {start end : ℕ} (setting : Setting)
+      → Closes s.old op start end
+      → Rattle.specializer_passes.specs.Sinking.is_passed op ≡ true
+      → LeadsOn s setting end (suc end)
+  passing {end = end} _ closed passed number is =
+      goes_past s.old s.sinks.tails _ closed.0 passed (s.sinks.are_tails.leads end number is)
+
+  -- An arm ends at the next `Case`, or with its switch.
+  joining : {start middle end : ℕ} (setting : Setting)
+      → Closes s.old Op.case start middle
+      → Closes s.old Op.end_switch start end
+      → LeadsOn s setting middle (suc end)
+  joining {middle = middle} {end} _ case closed number is =
+      sym (s.sinks.are_tails.lands end (inr closed.0))
+      ∙ ap s.sinks.tails.after (closed.1 ∙ sym case.1)
+      ∙ jumps_from s.old s.sinks.tails _ case.0
+          (refl, λ never. cc only never, λ never. cc only never)
+          (s.sinks.are_tails.leads middle number is)
+
+  idling :
+      {around : List Target} {before after : Ready} {from to : ℕ} {body : Body} (setting : Setting)
+      → Spells s.old around before from to body after
+      → IdlesFrom s setting around from to body
+  idling setting spells number value =
+      idles s.old s.sinks.tails setting value s.sinks.are_tails spells number
+
+  either : {around : List Target} {to : ℕ} {a b c d : Body} (setting : Setting) (test : Bool)
+      → Keeps s setting around to a c
+      → Keeps s setting around to b d
+      → Keeps s setting around to (cond test a b) (cond test c d)
+  either _ true first _ = first
+  either _ false _ second = second
+
+  abbrev ReturnsAt : (position : ℕ) → Operand → Type 0
+  ReturnsAt position a =
+      ((at (new s) position).op ≡ Op.return)
+      × IsOperand (new s) (at (new s) position).a a
+      × ((at (new s) position).folds ≡ false)
+
+  by_row :
+      {around : List Target} {here next to : ℕ} {before middle after : Ready} {first : Statement}
+      {rest : Body}
+      → Becomes s.old.listing s.sinks.tails s.rows here
+      → (at s.old here).folds ≡ false
+      → CanRun s.old before here
+      → Says s.old around before here next first middle
+      → Spells s.old around middle next to rest after
+      → IsEnd to
+      → ¬ (waits here)
+      → (at (new s) here ≡ at s.old here → SunkOne around before here next first middle)
+      → (¬ (waits next) → Sunk around middle next to rest after)
+      → ((at s.old next).op ≡ Op.exit
+          → (a : Operand) → ReturnsAt next a
+          → CanRun (new s) middle next
+          → Replaced around middle next to a rest after)
+      → Sunk around before here to (first ⨾ rest) after
+  by_row {before = before} (stays same) plain can first rest end _ alike onward _ =
+      let one = alike same in
+      let later = onward (calm_next first same) in
+      record {
+        body = one.statement ⨾ later.body;
+        spells = goes_on (rw same plain) (ready_again s same before can) one.says later.spells;
+        follows = λ setting.
+            in_turn s setting (one.follows setting) (later.follows setting) (idling setting rest);
+        keeps_to = λ may p. grind_qf only (one.keeps_to may, later.keeps_to may, p);
+      }
+  by_row {around} {here} {to = to} {middle = middle} {after} {rest = old} (returns_here last it) _
+        can first rest end _ _ onward _ =
+      let (single, _, a, is_set, given) = set_alone first last.0 in
+      let later = onward (rw single λ dropped. cc only (it.0, dropped.1)) in
+      record {
+        body = Mir.return a ⨾ later.body;
+        spells =
+            goes_on it.2 (can_return last.0 it (λ _ p. p) can)
+              (leaves (returns it.0 (rw it.1 (operand_again s _ a given))))
+              (subst (λ n. Spells (new s) around middle n to later.body after) single later.spells);
+        follows = λ setting. rw is_set (
+            returns_early s setting a later.body old (rw single last.1, last.2)
+              (idling setting rest));
+        keeps_to = λ may p. grind_qf only (later.keeps_to may, p);
+      }
+  by_row {around} {here} {to = to} {before} {after = after} {rest = old}
+        (returns_next last gone (is_exit, it)) _ can first rest end _ _ _ replaced =
+      let (single, ready, a, is_set, given) = set_alone first last.0 in
+      let later =
+        replaced (rw single is_exit) a (rw single (it.0, rw it.1 (operand_again s _ a given), it.2))
+          (rw (single, ready) (can_return last.0 it (λ _ p. grind_qf only p) can)) in
+      record {
+        body = Mir.return a ⨾ later.dead;
+        spells =
+            skips (inl gone.0)
+              (rw s.sinks.same_length (is_inside here _ last.0 λ never. cc only never))
+              (λ value listed. absurd (
+                subst
+                  (λ op. IsIn value (operands_of (new s) (record (at (new s) here) { op = op })))
+                  gone.0 listed))
+              (subst₂ (λ now n. Spells (new s) around now n to (Mir.return a ⨾ later.dead) after)
+                ready single later.spells);
+        follows = λ setting.
+            subst (λ it. Keeps s setting around to (Mir.return a ⨾ later.dead) (it ⨾ old))
+              (sym is_set)
+              (returns_early s setting a later.dead old
+                (ap s.sinks.tails.from single ∙ last.1, last.2) (idling setting rest));
+        keeps_to = λ may p. grind_qf only (later.keeps_to may, p);
+      }
+  by_row (was_exit waiting _ _) _ _ _ _ _ calm _ _ _ = absurd (calm waiting)
+
+  mutual
+    pub sunk_body : {around : List Target} {before after : Ready} {from to : ℕ} {body : Body}
+        → Spells s.old around before from to body after
+        → IsEnd to
+        → ¬ (waits from)
+        → Sunk around before from to body after
+    sunk_body (ends among) _ _ = record {
+      body = skip;
+      spells = ends among;
+      follows = λ setting. by_ending setting _ _ _ _ λ _ _ _ (same, knows). rw same (both knows);
+      keeps_to = λ _ p. p;
+    }
+    sunk_body (skips {before = before} {from = from} idle inside can rest) end _ =
+        let fixed = idle_stays from idle in
+        let same = same_row s from fixed in
+        let later = sunk_body rest end λ dropped. grind_qf only (ap may_change dropped.0, fixed) in
+        record {
+          body = later.body;
+          spells =
+              skips (rw same idle) (rw s.sinks.same_length inside) (ready_again s same before can)
+                later.spells;
+          follows = later.follows;
+          keeps_to = later.keeps_to;
+        }
+    sunk_body (goes_on {from = from} plain can first rest) end calm =
+        by_row (s.sinks.rows from) plain can first rest end calm (sunk_statement first)
+          (sunk_body rest end) (replaced rest end)
+
+    replaced : {around : List Target} {before after : Ready} {from to : ℕ} {body : Body}
+        → Spells s.old around before from to body after
+        → IsEnd to
+        → (at s.old from).op ≡ Op.exit
+        → (a : Operand) → ReturnsAt from a
+        → CanRun (new s) before from
+        → Replaced around before from to a body after
+    replaced (ends _) end is _ _ _ = absurd (end is)
+    replaced (skips {from = from} idle _ _ _) _ is _ _ _ =
+        absurd (grind_qf only (ap may_change is, idle_stays from idle))
+    replaced (goes_on {around} {middle = middle} {after} {from} {to = to} _ _ first rest) end is _
+          it can =
+        let single = exit_alone first is in
+        let later = sunk_body rest end (rw single (calm_after from _ is λ never. cc only never)) in
+        record {
+          dead = later.body;
+          spells =
+              goes_on it.2 can (leaves (returns it.0 it.1)) (
+                subst (λ n. Spells (new s) around middle n to later.body after) single
+                  later.spells);
+          keeps_to = λ may p. grind_qf only (later.keeps_to may, p);
+        }
+
+    sunk_statement :
+        {around : List Target} {here next : ℕ} {before after : Ready} {first : Statement}
+        → Says s.old around before here next first after
+        → at (new s) here ≡ at s.old here
+        → SunkOne around before here next first after
+    sunk_statement (acts {around} {here = here} {first} act) same = record {
+      statement = first;
+      says = acts (act_again s same act);
+      follows = λ setting. itself s setting around (suc here) first;
+      keeps_to = λ _ p. p;
+    }
+    sunk_statement (leaves {around} {here = here} {last} it) same = record {
+      statement = last;
+      says = leaves (leaving_again s same it);
+      follows = λ setting. itself s setting around (suc here) last;
+      keeps_to = λ _ p. p;
+    }
+    sunk_statement (allocates {here = here} {end} {ty} is typed has body closed) same =
+        let inner =
+          sunk_body body (ends_at closed λ never. cc only never)
+            (calm_after here _ is λ never. cc only never) in
+        record {
+          statement = Mir.with_storage _ ty inner.body;
+          says =
+              allocates (rw same is) (rw same typed) (rw same has) inner.spells
+                (closes_again s _ here end refl closed);
+          follows = λ setting.
+              in_storage s setting _ ty
+                (ends_later s setting (passing setting closed refl) (inner.follows setting));
+          keeps_to = λ may p. grind_qf only (inner.keeps_to may, p);
+        }
+    sunk_statement (encloses {here = here} {end} is body closed) same =
+        let inner =
+          sunk_body body (ends_at closed λ never. cc only never)
+            (calm_after here _ is λ never. cc only never) in
+        record {
+          statement = Mir.block inner.body;
+          says = encloses (rw same is) inner.spells (closes_again s _ here end refl closed);
+          follows = λ setting.
+              in_block s setting (passing setting closed refl)
+                (ap s.sinks.tails.after (sym closed.1) ∙ s.sinks.are_tails.lands end (inl closed.0))
+                (inner.follows setting);
+          keeps_to = λ may p. grind_qf only (inner.keeps_to may, p);
+        }
+    sunk_statement (repeats {here = here} {end} is ready body closed) same =
+        let inner =
+          sunk_body body (ends_at closed λ never. cc only never)
+            (calm_after here _ is λ never. cc only never) in
+        record {
+          statement = Mir.loop inner.body;
+          says = repeats (rw same is) ready inner.spells (closes_again s _ here end refl closed);
+          follows = λ setting.
+              in_loop s setting
+                (λ number p.
+                  never_leads s.old s.sinks.tails _ closed.0 refl
+                    (s.sinks.are_tails.leads end number p))
+                (ap s.sinks.tails.after (sym closed.1) ∙ s.sinks.are_tails.repeats end closed.0)
+                (inner.follows setting);
+          keeps_to = λ may p. grind_qf only (inner.keeps_to may, p);
+        }
+    sunk_statement (tests {here = here} {middle} {end} {a} kind given cases first second closed)
+          same =
+        let one =
+          sunk_body first (ends_at cases.1 λ never. cc only never)
+            (calm_after (suc here) _ cases.0.0 λ never. cc only never) in
+        let two =
+          sunk_body second (ends_at closed λ never. cc only never)
+            (calm_after middle _ cases.1.0 λ never. cc only never) in
+        record {
+          statement = Statement.cond a one.body two.body;
+          says =
+              tests (rw same kind) (rw same (operand_again s _ a given))
+                (closes_again s _ here (suc here) refl cases.0,
+                  closes_again s _ here middle refl cases.1)
+                one.spells two.spells (closes_again s _ here end refl closed);
+          follows = λ setting.
+              in_cond s setting a
+                (ends_later s setting (joining setting cases.1 closed) (one.follows setting))
+                (ends_later s setting (passing setting closed refl) (two.follows setting));
+          keeps_to = λ may p. grind_qf only (one.keeps_to may, two.keeps_to may, p);
+        }
+    sunk_statement (switches {a = a} {arms = old} kind given arms) same =
+        let all = sunk_arms arms in
+        record {
+          statement = Mir.switch a all.arms;
+          says = switches (rw same kind) (rw same (operand_again s _ a given)) (rw same all.spells);
+          follows = λ setting. in_switch s setting a all.arms old (all.follows setting);
+          keeps_to = λ may p. grind_qf only (all.keeps_to may, p);
+        }
+
+    sunk_arms :
+        {around : List Target} {before after : Ready} {start first count here end : ℕ} {arms : Arms}
+        → SpellsArms s.old start around before first count here end arms after
+        → SunkArms start around before first count here end arms after
+    sunk_arms (last_arm {start = start} {here = here} {end} case empty body closed) =
+        let inner =
+          sunk_body body (ends_at closed λ never. cc only never)
+            (calm_after here _ case.0 λ never. cc only never) in
+        record {
+          arms = Mir.otherwise inner.body;
+          spells =
+              last_arm (closes_again s _ start here refl case) empty inner.spells
+                (closes_again s _ start end refl closed);
+          follows = λ setting _.
+              ends_later s setting (passing setting closed refl) (inner.follows setting);
+          keeps_to = inner.keeps_to;
+        }
+    sunk_arms
+          (next_arm {around} {start = start} {here = here} {end = end} {body = old} {rest = others}
+            case listed body rest) =
+        let following = arms_begin s.old rest in
+        let inner =
+          sunk_body body (ends_at following λ never. cc only never)
+            (calm_after here _ case.0 λ never. cc only never) in
+        let later = sunk_arms rest in
+        record {
+          arms = Mir.arm _ inner.body later.arms;
+          spells =
+              next_arm (closes_again s _ start here refl case) listed inner.spells later.spells;
+          follows = λ setting bits.
+              either setting _
+                (ends_later s setting (joining setting following (arms_end s.old rest))
+                  (inner.follows setting))
+                (later.follows setting bits);
+          keeps_to = λ may p. grind_qf only (inner.keeps_to may, later.keeps_to may, p);
+        }

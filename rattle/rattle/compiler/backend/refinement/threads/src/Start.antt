@@ -1,0 +1,225 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a process starts. Before MIR runs, it claims the main stack and fills in the executable's
+-- pointers, which may need tables. From then on the stack's pages count as part of the executable.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from RattleBehavior.Behavior use overflowed
+from RattleBehavior.Budget use Resource
+from RattleFunction.Cache use Cache, Updates
+from RattleFunction.Processor use Cpu, Image, Processor, Rights, plain
+from RattleInstances.Behavior use Source, as_loaded
+from RattleInstances.Program use initial_memory
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use Range, in_range, is_inside, range
+from RattleLanguage.Options use is_some
+from RattleMachine.Statics use Placement
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleThreads.Buffers use Holds, IsPlain, lets_read, lets_write
+from RattleThreads.Build use Build, Region, source_in
+from RattleThreads.Kernel use Size, answer_at, claims_stack, ends_process, reads_size, sets_up
+from RattleThreads.Loaded use IsLoaded
+from RattleThreads.Machine use
+    Host, IsAnswer, Process, absent, code_bytes, ready, stack_above, with_bytes
+from RattleThreads.Stubs use Begins, Condition
+from std.Bool use false, true, ◌||◌
+from std.List use []
+from std.Logic use ◌⊎◌
+from std.Option use Option, get_or, none, some
+from std.Path use ◌≡◌
+
+-- No thread but the main one has started, and nothing has been asked for, sent or received.
+pub record IsNew {processor : Processor} (now : Process processor) : Type 0 where
+  pub one_task : now.task_count ≡ 1
+  pub no_others : (n : ℕ) → now.tasks (suc n) ≡ absent
+  pub no_other_stores : (n : ℕ) → now.memory.buffers (suc n) ≡ []
+  pub no_trace : now.trace ≡ []
+  pub is_running : now.ended ≡ none
+  pub asks_nothing : (resource : Resource) → now.ledger.asked resource ≡ 0
+
+abbrev pub IsPrepared :
+    {processor : Processor} (build : Build processor) (main_region : Region) (statics : Memory)
+    → Condition build
+IsPrepared {processor} build main_region statics cpu =
+    let cache = processor.cache build.source.program build.host.image in
+    (tables : processor.Tables) × Updates cache (λ _. true) cache.empty tables
+    × IsLoaded build main_region statics tables cpu.bytes
+    × Begins build 0 main_region (record { memory = statics; tables = tables }) build.source.main
+        cpu
+
+abbrev pub WritesOnly : Rights → (old new : ℕ → ℕ) → Type 0
+WritesOnly rights old new =
+    (address : ℕ)
+    → (new address ≡ old address) ⊎ ((lets_write rights address ≡ true) × (new address < 256))
+
+abbrev pub with_cache : (processor : Processor) → Cache processor.Tables → Processor
+with_cache processor cache = record processor { cache = λ _ _. cache }
+
+-- Instructions depend only on the code.
+pub record HasSameCode (processor : Processor) (old new : Image) : Type 0 where
+  pub bytes : code_bytes new ≡ code_bytes old
+  pub may_run : (rights : Rights) (cpu : Cpu processor.Registers)
+      → processor.MayRun new rights cpu
+      → processor.MayRun old rights cpu
+  pub step : (rights : Rights) (before after : Cpu processor.Registers)
+      → processor.Step old rights before after
+      → processor.Step new rights before after
+
+abbrev pub no_pages : Range
+no_pages = range 0 0
+
+mod _ {processor : Processor} (host : Host processor) where
+  abbrev pub with_pages :
+      (cache : Cache processor.Tables) → Image → (pages : Range) → Host (with_cache processor cache)
+  with_pages _ image pages = record {
+    kernel = record {
+      service_at = host.kernel.service_at;
+      Resumes = host.kernel.Resumes;
+      Forks = host.kernel.Forks;
+    };
+    image = image;
+    system_calls = host.system_calls;
+    is_loaded = λ address. host.is_loaded address || in_range pages address;
+    is_loaded_writable = λ address. host.is_loaded_writable address || in_range pages address;
+    stack_limit = host.stack_limit;
+    stack_room = no_pages;
+  }
+
+  abbrev pub AreFree : (pages : Range) (bytes : ℕ → ℕ) → Type 0
+  AreFree pages bytes =
+      (address : ℕ)
+      → in_range pages address ≡ true
+      → (host.is_loaded address ≡ false) × bytes address < 256
+
+  abbrev pub rights_with : (given : Option Range) → Rights
+  rights_with given =
+      plain (λ address. host.is_loaded address || in_range (get_or given no_pages) address)
+        λ address. host.is_loaded_writable address || in_range (get_or given no_pages) address
+
+  pub record AreWithin (given : Option Range) (rights : Rights) : Type 0 where
+    pub reads : (address : ℕ)
+        → lets_read rights address ≡ true
+        → lets_read (rights_with given) address ≡ true
+    pub writes : (address : ℕ)
+        → lets_write rights address ≡ true
+        → lets_write (rights_with given) address ≡ true
+    pub reads_enough : (address : ℕ)
+        → IsPlain rights
+        → lets_write rights address || is_some (code_bytes host.image address) ≡ true
+        → lets_read rights address ≡ true
+
+  pub record HasAnswer (size : Size) (place : ℕ) (before after : ℕ → ℕ) : Type 0 where
+    pub is_answer : IsAnswer host size place after
+    pub has_bytes : (address : ℕ) → after address < 256
+    pub keeps_rest : (address : ℕ)
+        → in_range (answer_at size place) address ≡ false
+        → after address ≡ before address
+
+  abbrev pub WithStack :
+      (Range → Cpu processor.Registers → Type 0) → Option Range → Cpu processor.Registers → Type 0
+  WithStack Then given cpu = (is_some given ≡ true) × Then (get_or given no_pages) cpu
+
+  -- It may write any of the executable's data, ask for sizes, or give up, which shows as an
+  -- overflow. It has to claim a stack, and ends by asking the kernel to set up, which empties its
+  -- store buffer. `given` is the stack, once it has one.
+  pub data Prepares (Then : Range → Cpu processor.Registers → Type 0)
+      : (given : Option Range) → Cpu processor.Registers → Type 0 where
+    prepares_more : {given : Option Range} {cpu : Cpu processor.Registers}
+        → processor.MayRun host.image (rights_with given) cpu
+        → ((after : Cpu processor.Registers)
+            → processor.Step host.image (rights_with given) cpu after
+            → Prepares Then given after)
+        → Prepares Then given cpu
+    -- The same under fewer rights, or with a locked access, as the table runtime needs.
+    prepares_within : {given : Option Range} {cpu : Cpu processor.Registers} (rights : Rights)
+        → AreWithin given rights
+        → processor.MayRun host.image rights cpu
+        → ((after : Cpu processor.Registers)
+            → processor.Step host.image rights cpu after
+            → WritesOnly rights cpu.bytes after.bytes
+            → Prepares Then given after)
+        → Prepares Then given cpu
+    asks_for_size : {given : Option Range} {cpu : Cpu processor.Registers} (size : Size) (place : ℕ)
+        → ((address : ℕ)
+            → in_range (answer_at size place) address ≡ true
+            → host.is_loaded_writable address ≡ true)
+        → host.kernel.service_at cpu.registers ≡ some (reads_size size place)
+        → ((after : Cpu processor.Registers)
+            → host.kernel.Resumes cpu.registers (pos 0) after.registers
+            → HasAnswer size place cpu.bytes after.bytes
+            → Prepares Then given after)
+        → Prepares Then given cpu
+    asks_for_stack : {cpu : Cpu processor.Registers} (probe : ℕ)
+        → host.kernel.service_at cpu.registers ≡ some (claims_stack probe)
+        → is_inside (range probe 8) host.stack_room ≡ true
+        → ((after : processor.Registers)
+            → host.kernel.Resumes cpu.registers (negsuc 13) after
+            → Prepares Then none (record cpu { registers = after }))
+        → ((bytes : ℕ → ℕ) (after : processor.Registers)
+            → AreFree (stack_above host probe) bytes
+            → host.kernel.Resumes cpu.registers (negsuc 21) after
+            → Prepares Then (some (stack_above host probe)) (record {
+              registers = after;
+              bytes = with_bytes (stack_above host probe) bytes cpu.bytes;
+            }))
+        → Prepares Then none cpu
+    gives_up : {given : Option Range} {cpu : Cpu processor.Registers}
+        → host.kernel.service_at cpu.registers ≡ some (ends_process overflowed)
+        → Prepares Then given cpu
+    has_prepared : {given : Option Range} {cpu : Cpu processor.Registers} (settings : Range)
+        → ((address : ℕ) → in_range settings address ≡ true → host.is_loaded address ≡ true)
+        → host.kernel.service_at cpu.registers ≡ some (sets_up settings)
+        → ((after : processor.Registers)
+            → host.kernel.Resumes cpu.registers (pos 0) after
+            → WithStack Then given (record cpu { registers = after })
+              ⊎ (host.kernel.service_at after ≡ some (ends_process overflowed)))
+        → Prepares Then given cpu
+
+  -- How the program is laid out, for each place where the stack may be.
+  pub record Layouts (source : Source) : Type 1 where
+    pub Place : Type 0
+    pub pages : Place → Range
+    pub cache : Place → Cache processor.Tables
+    pub build : (place : Place) → Build (with_cache processor (cache place))
+    pub main_region : Place → Region
+    pub has_source : (place : Place) → source_in (build place) ≡ source
+    pub has_host : (place : Place)
+        → (build place).host ≡ with_pages (cache place) (build place).host.image (pages place)
+    pub has_same_code : (place : Place) → HasSameCode processor host.image (build place).host.image
+
+  mod _ {source : Source} (layouts : Layouts source) where
+    -- Only now are the addresses of the statics' tables known.
+    abbrev pub IsPreparedIn : (pages : Range) → Cpu processor.Registers → Type 0
+    IsPreparedIn pages cpu =
+        (place : layouts.Place) × (layouts.pages place ≡ pages)
+        × (placement : Placement source.program.declarations.target) × (statics : Memory)
+        × (initial_memory (as_loaded source.config source.program) placement ≡ done statics)
+        × IsPrepared (layouts.build place) (layouts.main_region place) statics cpu
+
+    -- The process as the loader leaves it.
+    pub record IsStart (first : Process processor) : Type 0 where
+      pub registers : processor.Registers
+      pub is_new : IsNew first
+      pub is_ready : first.tasks 0 ≡ ready registers
+      pub no_stores : first.memory.buffers 0 ≡ []
+      pub has_no_stack : first.has_stack ≡ false
+      pub none_leaving : (address : ℕ) → first.leaving address ≡ false
+      pub has_bytes : (address : ℕ) → first.memory.ram address < 256
+      pub has_code : Holds first.memory.ram (code_bytes host.image)
+      pub code_is_fixed : (address : ℕ)
+          → is_some (code_bytes host.image address) ≡ true
+          → (host.is_loaded address ≡ true) × (host.is_loaded_writable address ≡ false)
+      pub writable_is_loaded :
+          (address : ℕ) → host.is_loaded_writable address ≡ true → host.is_loaded address ≡ true
+      pub requests_are_not_run : (rights : Rights) (cpu : Cpu processor.Registers)
+          → processor.MayRun host.image rights cpu
+          → host.kernel.service_at cpu.registers ≡ none
+      -- MIR starts from this if the process gives up.
+      pub placement : Placement source.program.declarations.target
+      pub statics : Memory
+      pub is_initial :
+          initial_memory (as_loaded source.config source.program) placement ≡ done statics
+      pub prepares :
+          Prepares IsPreparedIn none (record { registers = registers; bytes = first.memory.ram })

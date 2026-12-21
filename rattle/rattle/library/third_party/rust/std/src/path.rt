@@ -1,0 +1,474 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Paths, as Linux has them: any bytes, with `/` between names.
+//!
+//! Two paths are equal if their components are, so `a//b/.` equals `a/b`. Nothing here resolves `..`.
+
+mod boxed;
+mod buffer;
+mod components;
+mod cow;
+mod key;
+mod queries;
+mod shared;
+
+pub use boxed::BoxPath;
+pub use buffer::PathBuf;
+pub use components::{Ancestors, Component, Components, Iter, PrefixComponent};
+pub use crate::ffi::os_str::Display;
+pub use crate::fs::AsPath;
+pub use queries::absolute;
+pub use shared::{ArcPath, RcPath};
+
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::ops::DerefUnsized;
+use core::slice::words::{find_byte, rfind_byte};
+use crate::borrow::{Borrow, Cow, CowStr, IntoOwned, Like, Reference};
+use crate::boxed::Box;
+use crate::error::Error;
+use crate::ffi::{AsOsStr, IntoOsStr, RefOsStr};
+use crate::fmt::{self, Debug, Formatter};
+use crate::vec::Vec;
+use crate::rc::Rc;
+use crate::sync::Arc;
+use key::{are_equal, hash, order};
+
+pub const MAIN_SEPARATOR: char = '/';
+pub const MAIN_SEPARATOR_STR: &str = "/";
+
+#[inline]
+pub fn is_separator(character: char) -> bool {
+    character == MAIN_SEPARATOR
+}
+
+/// Like `str`, this isn't a type.
+#[ref_form(RefPath)]
+#[form_in(Arc, ArcPath)]
+#[form_in(AsRef, AsPath)]
+#[form_in(Box, BoxPath)]
+#[form_in(Cow, CowPath)]
+#[form_in(Rc, RcPath)]
+pub enum Path {}
+
+impl<'a> RefPath<'a> {
+    pub fn new<S: IntoOsStr<'a>>(text: S) -> RefPath<'a>
+        ensures { S-IntoOsStr.into_os_str_gives text result.bytes.now }
+    {
+        RefPath::of(text.into_os_str().as_bytes())
+    }
+}
+
+/// A borrowed `PathBuf`, as a `&str` is a borrowed `String`.
+#[derive(Clone, Copy)]
+pub struct RefPath<'a> {
+    pub(crate) bytes: &'a [u8],
+}
+
+impl<'a> RefPath<'a> {
+    #[inline]
+    pub(crate) fn of(bytes: &'a [u8]) -> RefPath<'a>
+        ensures { result.bytes.now ≡ bytes.now }
+    {
+        RefPath { bytes }
+    }
+
+    #[inline]
+    pub(crate) fn bytes(self) -> &'a [u8]
+        ensures { result.now ≡ self.bytes.now }
+    {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn as_os_str(self) -> RefOsStr<'a>
+        ensures { result.bytes.now ≡ self.bytes.now }
+    {
+        RefOsStr::from_bytes(self.bytes)
+    }
+
+    #[inline]
+    pub fn to_str(self) -> Option<&'a str>
+        ensures {
+            elim result [ Some text ↦ text.now ≡ self.bytes.now | None ↦ ¬ (specs.utf8.IsUtf8 self.bytes.now) ]
+        }
+    {
+        self.as_os_str().to_str()
+    }
+
+    pub fn to_string_lossy(self) -> CowStr<'a> {
+        self.as_os_str().to_string_lossy()
+    }
+
+    pub fn display(self) -> Display<'a> {
+        self.as_os_str().display()
+    }
+
+    pub fn to_path_buf(self) -> PathBuf
+        ensures { result.bytes ≡ self.bytes.now }
+    {
+        PathBuf { bytes: Vec::from(self.bytes) }
+    }
+
+    pub fn to_owned(self) -> PathBuf
+        ensures { result.bytes ≡ self.bytes.now }
+    {
+        self.to_path_buf()
+    }
+
+    #[inline]
+    pub fn has_root(self) -> bool
+        ensures { result ≡ specs.parts.has_root self.bytes.now }
+    {
+        !self.bytes.is_empty() && self.bytes[0] == b'/'
+    }
+
+    #[inline]
+    pub fn is_absolute(self) -> bool
+        ensures { result ≡ specs.parts.has_root self.bytes.now }
+    {
+        self.has_root()
+    }
+
+    #[inline]
+    pub fn is_relative(self) -> bool
+        ensures { result ≡ not (specs.parts.has_root self.bytes.now) }
+    {
+        !self.has_root()
+    }
+
+    // ---- Its parts
+
+    /// All but the last component. The root and the empty path have none.
+    pub fn parent(self) -> Option<RefPath<'a>>
+        ensures { specs.parts.IsParent self.bytes.now (elim result [ Some it ↦ Some it.bytes.now | None ↦ None ]) }
+    {
+        let mut rest = self.components();
+        if let Component::RootDir = rest.next_back()? {
+            return None;
+        }
+        Some(rest.as_path())
+    }
+
+    /// The last component, if that is a name.
+    pub fn file_name(self) -> Option<RefOsStr<'a>>
+        ensures { specs.parts.IsFileName self.bytes.now (elim result [ Some it ↦ Some it.bytes.now | None ↦ None ]) }
+    {
+        match self.components().next_back()? {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The file's name, up to its extension.
+    pub fn file_stem(self) -> Option<RefOsStr<'a>>
+        ensures { specs.parts.IsStem self.bytes.now (elim result [ Some it ↦ Some it.bytes.now | None ↦ None ]) }
+    {
+        let name = self.file_name()?;
+        match split_extension(name.as_bytes()) {
+            Some((stem, _)) => Some(RefOsStr::from_bytes(stem)),
+            None => Some(name),
+        }
+    }
+
+    /// The file's name, with every extension removed.
+    #[partial]
+    #[never_panics]
+    pub fn file_prefix(self) -> Option<RefOsStr<'a>> {
+        let mut name = self.file_name()?.as_bytes();
+        while let Some((stem, _)) = split_extension(name) {
+            name = stem;
+        }
+        Some(RefOsStr::from_bytes(name))
+    }
+
+    /// What follows the last dot of the file's name, unless that dot is its first byte.
+    pub fn extension(self) -> Option<RefOsStr<'a>>
+        ensures { specs.parts.IsExtension self.bytes.now (elim result [ Some it ↦ Some it.bytes.now | None ↦ None ]) }
+    {
+        let (_, extension) = split_extension(self.file_name()?.as_bytes())?;
+        Some(RefOsStr::from_bytes(extension))
+    }
+
+    // ---- These compare whole components.
+
+    #[partial]
+    #[never_panics]
+    pub fn strip_prefix<P: AsPath + Drop>(self, base: P) -> Result<RefPath<'a>, StripPrefixError>
+        ensures {
+            specs.parts.IsStripped self.bytes.now (P-AsPath.text base)
+                (elim result [ Ok it ↦ Some it.bytes.now | Err _ ↦ None ])
+        }
+    {
+        let (mut rest, mut wanted) = (self.iter(), base.as_ref().iter());
+        while let Some(expected) = wanted.next() {
+            if !is_same(expected, rest.next()) {
+                return Err(StripPrefixError(()));
+            }
+        }
+        Ok(rest.as_path())
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn starts_with<P: AsPath + Drop>(self, base: P) -> bool
+        ensures { result ≡ true ↔ specs.parts.StartsWith self.bytes.now (P-AsPath.text base) }
+    {
+        self.strip_prefix(base).is_ok()
+    }
+
+    #[partial]
+    #[never_panics]
+    pub fn ends_with<P: AsPath + Drop>(self, child: P) -> bool
+        ensures { result ≡ true ↔ specs.parts.EndsWith self.bytes.now (P-AsPath.text child) }
+    {
+        let (mut rest, mut wanted) = (self.iter(), child.as_ref().iter());
+        while let Some(expected) = wanted.next_back() {
+            if !is_same(expected, rest.next_back()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // ---- These edit a copy, as `PathBuf`'s methods do.
+
+    pub fn join<P: AsPath + Drop>(self, path: P) -> PathBuf
+        ensures { result.bytes ≡ specs.parts.joined self.bytes.now (P-AsPath.text path) }
+    {
+        let mut copy = self.to_path_buf();
+        copy.push(path);
+        copy
+    }
+
+    pub fn with_file_name<S: AsOsStr + Drop>(self, name: S) -> PathBuf
+        ensures {
+            (text : List ℕ) × S-AsOsStr.as_ref_gives name text
+            × specs.edits.IsRenamed self.bytes.now text result.bytes
+        }
+    {
+        let mut copy = self.to_path_buf();
+        copy.set_file_name(name);
+        copy
+    }
+
+    pub fn with_extension<S: AsOsStr + Drop>(self, extension: S) -> PathBuf
+        ensures edits {
+            (text : List ℕ) × S-AsOsStr.as_ref_gives extension text × specs.parts.Lacks 47 text
+            × (has_name : _) × specs.edits.SetsExtension self.bytes.now text has_name result.bytes
+        }
+        panics_only_if {
+            ((text : List ℕ) × S-AsOsStr.as_ref_gives extension text × ¬ (specs.parts.Lacks 47 text))
+            ⊎ S-AsOsStr.as_ref-allows this-call (record { now = extension }) panic
+            ⊎ S-Drop.drop-allows this-call extension panic
+        }
+    {
+        let mut copy = self.to_path_buf();
+        copy.set_extension(extension);
+        copy
+    }
+
+    pub fn with_added_extension<S: AsOsStr + Drop>(self, extension: S) -> PathBuf
+        ensures edits {
+            (text : List ℕ) × S-AsOsStr.as_ref_gives extension text × specs.parts.Lacks 47 text
+            × (has_name : _) × specs.edits.AddsExtension self.bytes.now text has_name result.bytes
+        }
+        panics_only_if {
+            ((text : List ℕ) × S-AsOsStr.as_ref_gives extension text × ¬ (specs.parts.Lacks 47 text))
+            ⊎ S-AsOsStr.as_ref-allows this-call (record { now = extension }) panic
+            ⊎ S-Drop.drop-allows this-call extension panic
+        }
+    {
+        let mut copy = self.to_path_buf();
+        copy.add_extension(extension);
+        copy
+    }
+}
+
+impl Debug for RefPath<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.as_os_str(), f)
+    }
+}
+
+impl<'a> IntoOsStr<'a> for RefPath<'a> {
+    ghost into_os_str_gives = { λ it bytes. bytes ≡ it.bytes.now };
+
+    #[inline]
+    fn into_os_str(self) -> RefOsStr<'a> {
+        self.as_os_str()
+    }
+}
+
+impl<'a, 'b> DerefUnsized<'a> for RefPath<'b> {
+    type Ref = RefPath<'b>;
+
+    #[inline]
+    fn deref(&'a self) -> RefPath<'b> {
+        *self
+    }
+}
+
+/// This and the next let `==` compare a path with a string.
+impl<'a> From<&'a str> for RefPath<'a> {
+    ghost from_gives = { λ text path. path.bytes.now ≡ text.now };
+
+    fn from(text: &'a str) -> RefPath<'a> {
+        RefPath::new(text)
+    }
+}
+
+impl<'a> From<RefOsStr<'a>> for RefPath<'a> {
+    ghost from_gives = { λ text path. path.bytes.now ≡ text.bytes.now };
+
+    fn from(text: RefOsStr<'a>) -> RefPath<'a> {
+        RefPath::new(text)
+    }
+}
+
+pub type CowPath<'a> = Cow<RefPath<'a>, PathBuf>;
+
+impl<'a, 'q> Like<RefPath<'q>> for RefPath<'a> {
+    ghost longer = { λ it. it };
+}
+
+impl<'q> Reference for RefPath<'q> {
+    type At<'a> = RefPath<'a> where Self: 'a;
+
+    #[inline]
+    fn shorten<'a>(self) -> RefPath<'a> where Self: 'a {
+        self
+    }
+}
+
+impl IntoOwned for RefPath<'_> {
+    type Owned = PathBuf;
+
+    ghost into_owned_gives = { λ it owned. owned.bytes ≡ it.bytes.now };
+
+    fn into_owned(self) -> PathBuf {
+        self.to_path_buf()
+    }
+}
+
+impl<'q> Borrow<RefPath<'q>> for RefPath<'_> {
+    ghost borrowed = { λ it. it };
+
+    #[inline]
+    fn borrow<'a>(&'a self) -> RefPath<'a> where RefPath<'q>: 'a {
+        *self
+    }
+}
+
+impl<'q> Borrow<RefPath<'q>> for PathBuf {
+    ghost borrowed = { λ it. record { bytes = record { now = it.bytes } } };
+
+    #[inline]
+    fn borrow<'a>(&'a self) -> RefPath<'a> where RefPath<'q>: 'a {
+        RefPath { bytes: self.bytes.as_slice() }
+    }
+}
+
+impl<'a> IntoIterator for RefPath<'a> {
+    type Item = RefOsStr<'a>;
+    type IntoIter = Iter<'a>;
+
+    ghost into_iter_gives = { λ path made. made ≡ record { rest = path.bytes.now; is_at_start = true } };
+
+    fn into_iter(self) -> Iter<'a> {
+        self.iter()
+    }
+}
+
+impl PartialEq for RefPath<'_> {
+    ghost eq = { λ x y. specs.cmp.is_eq (specs.path.order x.bytes.now y.bytes.now) };
+
+    fn eq(&self, other: &Self) -> bool {
+        are_equal(self.bytes, other.bytes)
+    }
+}
+
+impl Eq for RefPath<'_> {}
+
+impl PartialOrd for RefPath<'_> {
+    ghost partial_cmp = { λ x y. Some (specs.path.order x.bytes.now y.bytes.now) };
+
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(order(self.bytes, other.bytes))
+    }
+}
+
+impl Ord for RefPath<'_> {
+    ghost cmp = { λ x y. specs.path.order x.bytes.now y.bytes.now };
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        order(self.bytes, other.bytes)
+    }
+}
+
+impl Hash for RefPath<'_> {
+    ghost hash = { λ x. specs.path.hash x.bytes.now };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash(self.bytes, state);
+    }
+}
+
+fn is_same(expected: RefOsStr<'_>, found: Option<RefOsStr<'_>>) -> bool
+    ensures { elim found [ Some it ↦ result ≡ true ↔ (it.bytes.now ≡ expected.bytes.now) | None ↦ result ≡ false ] }
+{
+    match found {
+        Some(other) => other.bytes == expected.bytes,
+        None => false,
+    }
+}
+
+fn split_extension(name: &[u8]) -> Option<(&[u8], &[u8])>
+    ensures { specs.parts.SplitsName name.now (elim result [ Some it ↦ Some (it.0.now, it.1.now) | None ↦ None ]) }
+{
+    let (stem, extension) = split_at_last(name, b'.')?;
+    if stem.is_empty() { None } else { Some((stem, extension)) }
+}
+
+/// What is before and after the first such byte.
+pub(crate) fn split_at_first(bytes: &[u8], wanted: u8) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+          | Some it ↦ (bytes.now ≡ it.0.now ++ wanted ∷ it.1.now) × specs.parts.Lacks wanted it.0.now
+          | None ↦ specs.parts.Lacks wanted bytes.now
+        ]
+    }
+{
+    Some(split_around(bytes, find_byte(wanted, bytes)?))
+}
+
+fn split_at_last(bytes: &[u8], wanted: u8) -> Option<(&[u8], &[u8])>
+    ensures {
+        elim result [
+          | Some it ↦ (bytes.now ≡ it.0.now ++ wanted ∷ it.1.now) × specs.parts.Lacks wanted it.1.now
+          | None ↦ specs.parts.Lacks wanted bytes.now
+        ]
+    }
+{
+    Some(split_around(bytes, rfind_byte(wanted, bytes)?))
+}
+
+fn split_around(bytes: &[u8], index: usize) -> (&[u8], &[u8])
+    requires { index < length bytes.now }
+    ensures before { result.0.now ≡ take index bytes.now }
+    ensures after { result.1.now ≡ drop 1 (drop index bytes.now) }
+{
+    let (before, rest) = bytes.split_at(index);
+    (before, rest.split_at(1).1)
+}
+
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct StripPrefixError(());
+
+impl fmt::Display for StripPrefixError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.pad("prefix not found")
+    }
+}
+
+impl Error for StripPrefixError {}

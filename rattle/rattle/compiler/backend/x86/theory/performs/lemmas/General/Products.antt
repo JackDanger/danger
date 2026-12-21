@@ -1,0 +1,296 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- imul, mul, mulx, div and idiv.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.machine.specs.Sizes use size
+from Rattle.machine.types use Reg, Size
+from Rattle.parts.specs.Spells use RealRm
+from Rattle.x64.specs.Instr use op_instr
+use Rattle.x64.specs.Meaning as M
+from Rattle.x64.specs.Meaning use dividing, meaning
+use Rattle.x64.specs.Operand as O
+from Rattle.x64.specs.Operand use sb, ss
+from Rattle.x64.specs.Places use Result, rm
+from Rattle.x64.specs.State use Core
+use Rattle.x64.specs.Syntax as S
+from Rattle.x64.specs.Values use Flags, spilled, undefined
+from Rattle.x64.specs.Wide use divided, high_half, low_half, quotient, remainder, spills
+from Rattle.x64.types use Coding, Op-Type as Op, Rm, WideOp
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use
+    Acts, Sized, W-forget, W-wide, Whole, bits_of, place, sized_b, sized_s, view, whole_b, whole_s,
+    word_of
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Instructions use gives, gpr, reading3, to_gpr, write_all, write_back
+from RattleLemmas.Processor use set_flags, set_gpr
+from RattleLemmas.Proofs.Instructions.Running use reading1_ran, reading2_ran, reading3_ran
+from RattleLemmas.Proofs.Options use by_bind
+from RattleLemmas.Proofs.Tests use false_of_not
+from RattleLemmas.Widths use FitsSigned, Width, bits, of_ℤ, w32
+from RattleLemmas.Words use low_part
+from RattleLists.Cases use same_some
+from RattleX86Execution.Environment use Environment, Post, Wp
+from RattleX86Execution.Proofs.Representation use Represents-with_flags, Represents_of_some
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure, Wp-raiseIf, Wp-setFlags
+from RattleX86Execution.Representation use Represents
+from RattleX86Instructions.Operands use IsRegister
+from RattleX86Instructions.Proofs.Operands use Wp-read
+from RattleX86Instructions.Proofs.Registers use
+    IsRegister-ofNumber, IsRegister-rax, IsRegister-rdx, Wp-readGpr, Wp-writeGpr
+from RattleX86Words.Proofs.Words use ofNat_congr, zext-ofNat, zext_self
+from X86.Arith.Scalar use Sign-overflows, Sign-product
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, ofNat, slice, toNat, zext
+use X86.Base.Size as Z
+from X86.Config.ChipResult use ChipResult
+use X86.Insn.General.Arithmetic
+from X86.Insn.General.Arithmetic use lowProduct, productFlags, upperHalf
+from X86.Insn.General.FlagChange use FlagEffect-write, undefinedFlags, write as FlagChange-write
+use X86.Insn.Instr
+from X86.Insn.ReadWrite use Ndd-left, Ndd-write, readReg, writeGpr, writeGprPair, writeReg
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem
+from X86.State.Regs use Gpr, Regs
+from X86.Std.BitVec use append
+from X86.Syntax.General use Sign
+use X86.Syntax.Operand as X
+from native.Bool use eqb
+from std.Bool use Bool, not, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev Row : Op → Type 1
+Row op = Acts (meaning op) (Instr.exec (op_instr Coding.Plain op))
+
+-- A row cuts its operands first, and the machine reads them cut.
+pub cut_two : {A : Type 0} {s : Z.Size} {w : Width}
+    → Sized s w
+    → (F : (n : ℕ) → Bits n → Bits n → A) (a b : ℕ)
+    → F (Z.bits s) (ofNat (Z.bits s) a) (ofNat (Z.bits s) b)
+      ≡ F (bits w) (ofNat (bits w) (low_part w a)) (ofNat (bits w) (low_part w b))
+cut_two {A} {s} {w} z F a b =
+    ap₂ (F (Z.bits s)) (sym (word_of z a)) (sym (word_of z b))
+    ∙ ap (λ n. F n (ofNat n (low_part w a)) (ofNat n (low_part w b))) (bits_of z)
+
+upper : (s : Size) → upperHalf (ss s) ≡ X.Reg.low Gpr.rdx
+unfolding upperHalf
+upper Size.S32 = refl
+upper Size.S64 = refl
+
+factor : (s : Size) (z : ℤ)
+    → FitsSigned w32 z
+    → zext (Z.bits (ss s)) (O.word z) ≡ ofNat (Z.bits (ss s)) (of_ℤ (size s) z)
+factor Size.S64 z h = zext_self _
+factor Size.S32 (pos k) h = zext-ofNat 32 64 k omega
+factor Size.S32 (negsuc k) h = zext-ofNat 32 64 _ omega ∙ ofNat_congr 32 _ _ (omega h.fits)
+
+abbrev truncated : (n : ℕ) → Bits n → Bits n → Result
+truncated n a b =
+    gives (toNat (slice (Sign-product Sign.signed a b) 0 n))
+      (spilled (Sign-overflows Sign.signed n (Sign-product Sign.signed a b)))
+
+abbrev halves : Sign → Flags → (n : ℕ) → Bits n → Bits n → Result
+halves sign f n a b =
+    some
+      ([ toNat (slice (Sign-product sign a b) 0 n), toNat (slice (Sign-product sign a b) n n) ], f)
+
+abbrev multiplied : Sign → (n : ℕ) → Bits n → Bits n → Result
+multiplied sign n a b = halves sign (spilled (Sign-overflows sign n (Sign-product sign a b))) n a b
+
+abbrev faults : Sign → (n : ℕ) (hi lo b : Bits n) → Bool
+faults sign n hi lo b = eqb (toNat b) 0 || Sign-overflows sign n (quotient sign n (append hi lo) b)
+
+abbrev parts : Sign → (n : ℕ) (hi lo b : Bits n) → ℕ × ℕ
+parts sign n hi lo b = (toNat (zext n (quotient sign n (append hi lo) b)),
+    toNat (zext n (remainder sign n (append hi lo) b)))
+
+abbrev split : Sign → (n : ℕ) (hi lo b : Bits n) → Option (ℕ × ℕ)
+split sign n hi lo b = only_if (not (faults sign n hi lo b)) (parts sign n hi lo b)
+
+split_is : {s : Z.Size} {w : Width}
+    → Sized s w
+    → (sign : Sign) (hi lo b : ℕ)
+    → split sign (Z.bits s) (ofNat (Z.bits s) hi) (ofNat (Z.bits s) lo) (ofNat (Z.bits s) b)
+      ≡ divided sign (bits w) (low_part w hi) (low_part w lo) (low_part w b)
+unfolding divided
+split_is {s} {w} z sign hi lo b =
+    ap (λ x. split sign (Z.bits s) x (ofNat (Z.bits s) lo) (ofNat (Z.bits s) b))
+      (sym (word_of z hi))
+    ∙ cut_two z (λ n. split sign n (ofNat n (low_part w hi))) lo b
+
+mod _ {E : Environment} {c : Core} {pc : ℕ} {r : Regs} {m : Contents} where
+  W-spill : {Q : Post Unit} {n : ℕ}
+      → Represents view E c pc r m
+      → (u : ChipResult) (x y : Bits n) (b : Bool)
+      → ((r' : Regs) → Represents view E (set_flags c (spilled b)) pc r' m → Q tt r' m)
+      → Wp E (FlagChange-write (productFlags u x y b)) r m Q
+  unfolding FlagChange-write productFlags
+  W-spill h u x y b k = Wp-bind (
+      Wp-setFlags _ (
+        W-forget _ _ _ (set_flags c (spilled b)) _
+          (Represents-with_flags h refl
+            (record { cf = refl; pf = tt; zf = tt; sf = tt; of = refl }))
+          k))
+
+  W-pair : {t : Sem Unit} {Q : Post Unit} (s : Size)
+      → Represents view E c pc r m
+      → (x y : Bits (Z.bits (ss s)))
+      → ((r' : Regs)
+          → Represents view E (set_gpr (set_gpr c 0 (toNat x)) 2 (toNat y)) pc r' m
+          → Wp E t r' m Q)
+      → Wp E
+          (Sem.◌>>◌ (writeGpr (ss s) Gpr.rax x) (Sem.◌>>◌ (writeReg (upperHalf (ss s)) y) t))
+          r m Q
+  W-pair s h x y k =
+      rw (upper s)
+        unfold writeReg in
+          Wp-bind (
+            Wp-writeGpr (ss s) h IsRegister-rax x (whole_s s _ _)
+              λ _ u. Wp-bind (Wp-writeGpr (ss s) u IsRegister-rdx y (whole_s s _ _) λ _ v. k _ v))
+
+  W-truncated : {d : Core} {n : ℕ} {g : Gpr} (s : Z.Size)
+      → Whole s
+      → Represents view E c pc r m
+      → IsRegister n g
+      → (a b : Bits (Z.bits s)) → write_back c [ to_gpr n ] (truncated (Z.bits s) a b) ≡ some d
+      → Wp E
+          (Sem.◌>>=◌ (lowProduct S.FlagEffect.set a b) (writeGpr s g))
+          r m
+          λ _ r' m'. Represents view E d pc r' m'
+  unfolding lowProduct FlagEffect-write FlagChange-write
+  W-truncated s u h t a b e =
+      Wp-bind (Wp-bind (W-spill h _ _ _ _ λ r' k. Wp-pure _ (W-wide s u k t _ refl e)))
+
+rows : Unit {0}
+unfolding meaning Instr.exec Arithmetic.run FlagEffect-write FlagChange-write low_half high_half
+    spills
+rows = tt
+
+pub imul : (s : Size) (d : Reg) (p : Rm) → d.n < 16 → RealRm p → Row (Op.Imul s d p)
+unfolding rows Ndd-left Ndd-write
+imul s d p hd hp E on c pc r m e h fr x =
+    reading2_ran (gpr d.n) (rm (size s) p) [ to_gpr d.n ]
+      (λ a b f. M.imul (size s) (low_part (size s) a) (low_part (size s) b)) c x
+      λ a b y z q. Wp-bind (
+        Wp-readGpr (ss s) h (IsRegister-ofNumber hd) (same_some y) (
+          Wp-bind (
+            Wp-read h fr (place (sized_s s) p hp) z (
+              W-truncated (ss s) (whole_s s) h (IsRegister-ofNumber hd) _ _
+                (ap (write_back c [ to_gpr d.n ]) (cut_two (sized_s s) truncated a b) ∙ q)))))
+
+pub imul_imm : (s : Size) (d : Reg) (p : Rm) (k : ℤ)
+    → d.n < 16
+    → RealRm p
+    → FitsSigned w32 k
+    → Row (Op.ImulImm s d p k)
+unfolding rows
+imul_imm s d p k hd hp hk E on c pc r m e h fr x =
+    reading1_ran (rm (size s) p) [ to_gpr d.n ]
+      (λ a f. M.imul (size s) (low_part (size s) a) (of_ℤ (size s) k)) c x
+      λ a z q. Wp-bind (
+        Wp-read h fr (place (sized_s s) p hp) z (
+          W-truncated (ss s) (whole_s s) h (IsRegister-ofNumber hd) _ _ (
+            ap (write_back c [ to_gpr d.n ]) (
+              ap₂ (truncated (Z.bits (ss s))) (sym (word_of (sized_s s) a)) (factor s k hk)
+              ∙ ap (λ n. truncated n (ofNat n (low_part (size s) a)) (ofNat n (of_ℤ (size s) k)))
+                  (bits_of (sized_s s)))
+            ∙ q)))
+
+pub mulx :
+    (s : Size) (hi lo : Reg) (p : Rm) → hi.n < 16 → lo.n < 16 → RealRm p → Row (Op.Mulx s hi lo p)
+unfolding rows writeGprPair
+mulx s hi lo p hh hl hp E on c pc r m e h fr x =
+    reading2_ran (gpr 2) (rm (size s) p) [ to_gpr lo.n, to_gpr hi.n ]
+      (λ a b. M.mulx (size s) (low_part (size s) a) (low_part (size s) b)) c x
+      λ a b y z q. Wp-bind (
+        Wp-readGpr (sb s) h IsRegister-rdx (same_some y) (
+          Wp-bind (
+            Wp-read h fr (place (sized_b s) p hp) z (
+              Wp-bind (
+                Wp-writeGpr (sb s) h (IsRegister-ofNumber hl) _ (whole_b s _ _) λ _ u.
+                  W-wide (sb s) (whole_b s) u (IsRegister-ofNumber hh) _ refl (
+                    ap (write_back c [ to_gpr lo.n, to_gpr hi.n ])
+                      (cut_two (sized_b s) (halves Sign.unsigned c.flags) a b)
+                    ∙ q))))))
+
+mul : (s : Size) (p : Rm) → RealRm p → Row (Op.Wide WideOp.Mul s p)
+unfolding rows
+mul s p hp E on c pc r m e h fr x =
+    reading3_ran (gpr 0) (gpr 0) (rm (size s) p) [ to_gpr 0, to_gpr 2 ]
+      (λ a u b f. M.wide WideOp.Mul (size s) (low_part (size s) a) 0 (low_part (size s) b)) c x
+      λ a u b y _ z q. Wp-bind (
+        Wp-readGpr (ss s) h IsRegister-rax (same_some y) (
+          Wp-bind (
+            Wp-read h fr (place (sized_s s) p hp) z (
+              W-pair s h _ _ λ r₁ k. W-spill k _ _ _ _ λ r₂ j.
+                Represents_of_some
+                  (ap (write_back c [ to_gpr 0, to_gpr 2 ])
+                      (cut_two (sized_s s) (multiplied Sign.unsigned) a b)
+                    ∙ q)
+                  j))))
+
+signed_mul : (s : Size) (p : Rm) → RealRm p → Row (Op.Wide WideOp.Imul s p)
+unfolding rows
+signed_mul s p hp E on c pc r m e h fr x =
+    reading3_ran (gpr 0) (gpr 0) (rm (size s) p) [ to_gpr 0, to_gpr 2 ]
+      (λ a u b f. M.wide WideOp.Imul (size s) (low_part (size s) a) 0 (low_part (size s) b)) c x
+      λ a u b y _ z q. Wp-bind (
+        Wp-readGpr (ss s) h IsRegister-rax (same_some y) (
+          Wp-bind (
+            Wp-read h fr (place (sized_s s) p hp) z (
+              W-pair s h _ _ λ r₁ k. W-spill k _ _ _ _ λ r₂ j.
+                Represents_of_some
+                  (ap (write_back c [ to_gpr 0, to_gpr 2 ])
+                      (cut_two (sized_s s) (multiplied Sign.signed) a b)
+                    ∙ q)
+                  j))))
+
+divides : (sign : Sign) (s : Size) (p : Rm)
+    → RealRm p
+    → Acts
+        (reading3 (gpr 0) (gpr 2) (rm (size s) p) [ to_gpr 0, to_gpr 2 ] λ a u b f.
+          dividing sign (size s) (low_part (size s) a) (low_part (size s) u) (low_part (size s) b))
+        (Arithmetic.run (S.Arithmetic.div sign (ss s) (O.rm p) S.FlagEffect.set))
+unfolding Arithmetic.run FlagEffect-write FlagChange-write undefinedFlags
+divides sign s p hp E on c pc r m e h fr x =
+    let n = Z.bits (ss s) in
+    let both : ℕ × ℕ → Result = λ v. some ([ v.0, v.1 ], undefined) in
+    reading3_ran (gpr 0) (gpr 2) (rm (size s) p) [ to_gpr 0, to_gpr 2 ] _ c x λ a u b y j z q.
+      let o =
+        divided sign (bits (size s)) (low_part (size s) u) (low_part (size s) a)
+          (low_part (size s) b) in
+      by_bind (o >>= both) (λ v. write_all c.gpr [ to_gpr 0, to_gpr 2 ] v.0 (set_flags c v.1)) q
+        λ v got wrote. by_bind o both got λ t is made.
+          let ok =
+            only_if_found (not (faults sign n (ofNat n u) (ofNat n a) (ofNat n b)))
+              (parts sign n (ofNat n u) (ofNat n a) (ofNat n b))
+              (split_is (sized_s s) sign u a b ∙ is) in
+          Wp-bind (
+            rw (upper s)
+              unfold readReg in
+                Wp-readGpr (ss s) h IsRegister-rdx (same_some j) (
+                  Wp-bind (
+                    Wp-readGpr (ss s) h IsRegister-rax (same_some y) (
+                      Wp-bind (
+                        Wp-read h fr (place (sized_s s) p hp) z (
+                          Wp-bind (
+                            Wp-raiseIf _ (false_of_not _ ok.0) (
+                              rw (← (upper s)) (
+                                W-pair s h _ _ λ r₁ k. Wp-bind (
+                                  Wp-setFlags _ (
+                                    W-forget _ _ _ _ r₁ k λ r₂ i.
+                                      Represents_of_some
+                                        (ap (write_back c [ to_gpr 0, to_gpr 2 ])
+                                            (ap both ok.1 ∙ made)
+                                          ∙ wrote)
+                                        i)))))))))))
+
+pub wide : (o : WideOp) (s : Size) (p : Rm) → RealRm p → Row (Op.Wide o s p)
+unfolding meaning Instr.exec
+wide WideOp.Mul = mul
+wide WideOp.Imul = signed_mul
+wide WideOp.Div = divides Sign.unsigned
+wide WideOp.Idiv = divides Sign.signed

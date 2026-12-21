@@ -1,0 +1,300 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A memory with junk in some bytes, and the same memory without it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, IsWithin, Patch, Store, after_action, after_move, assigned, loads,
+    locks, moved_memory, moved_store, no_patch, patched, read_by, seen_by, stores, through
+from RattleThreads.Kernel use bytes_in, filled_with, in_ranges
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The bytes in which each thread may store junk.
+abbrev pub Spoiled : Type 0
+Spoiled = ThreadId → (address : ℕ) → Bool
+
+abbrev pub IsUnspoiled : Spoiled → (address : ℕ) → Type 0
+IsUnspoiled spoiled address = (id : ThreadId) → spoiled id address ≡ false
+
+abbrev pub AreAlike : Spoiled → (real clean : ℕ → ℕ) → Type 0
+AreAlike spoiled real clean =
+    (address : ℕ) → IsUnspoiled spoiled address → real address ≡ clean address
+
+abbrev pub has_address : List Store → (address : ℕ) → Bool
+has_address buffer address = any (λ (it : Store). is_some (it.patch address)) buffer
+
+mod _ (spoiled : Spoiled) (owner : ThreadId) where
+  -- A store of junk has an empty one in its place.
+  abbrev pub VeilsPatch : (real clean : Patch) → Type 0
+  VeilsPatch real clean = (clean ≡ real) ⊎ ((clean ≡ no_patch) × IsWithin real (spoiled owner))
+
+  abbrev pub VeilsStores : (real clean : List Store) → Type 0
+  VeilsStores [] [] = Unit
+  VeilsStores (first ∷ rest) (clean ∷ others) =
+      VeilsPatch first.patch clean.patch
+      × (clean.is_unordered ≡ first.is_unordered)
+      × VeilsStores rest others
+  VeilsStores _ _ = ⊥
+
+  pub patched_alike : (real clean : Patch) (old clean_old : ℕ → ℕ)
+      → VeilsPatch real clean
+      → AreAlike spoiled old clean_old
+      → AreAlike spoiled (patched real old) (patched clean clean_old)
+  patched_alike real clean old clean_old (inl same) alike =
+      λ address fine. grind_qf only (alike address fine, ap (λ (it : Patch). it address) same)
+  patched_alike real clean old clean_old (inr (empty, junk)) alike = λ address fine.
+      grind_qf only
+        (alike address fine, fine owner, junk address, ap (λ (it : Patch). it address) empty)
+
+  through_alike : (real clean : List Store) (ram clean_ram : ℕ → ℕ)
+      → VeilsStores real clean
+      → AreAlike spoiled ram clean_ram
+      → AreAlike spoiled (through real ram) (through clean clean_ram)
+  through_alike [] [] _ _ _ alike = alike
+  through_alike (first ∷ rest) (clean ∷ others) ram clean_ram veils alike =
+      through_alike rest others _ _ veils.2
+        (patched_alike first.patch clean.patch ram clean_ram veils.0 alike)
+  through_alike [] (_ ∷ _) _ _ veils _ = absurd veils
+  through_alike (_ ∷ _) [] _ _ veils _ = absurd veils
+
+  stores_length : (real clean : List Store) → VeilsStores real clean → length clean ≡ length real
+  stores_length [] [] _ = refl
+  stores_length (_ ∷ rest) (_ ∷ others) veils = ap suc (stores_length rest others veils.2)
+  stores_length [] (_ ∷ _) veils = absurd veils
+  stores_length (_ ∷ _) [] veils = absurd veils
+
+  stores_empty : (clean : List Store) → VeilsStores [] clean → clean ≡ []
+  stores_empty [] _ = refl
+  stores_empty (_ ∷ _) veils = absurd veils
+
+  pub stores_veil_themselves : (buffer : List Store) → VeilsStores buffer buffer
+  stores_veil_themselves [] = tt
+  stores_veil_themselves (_ ∷ rest) = (inl refl, refl, stores_veil_themselves rest)
+
+  pub stores_joined : (real clean newer clean_newer : List Store)
+      → VeilsStores real clean
+      → VeilsStores newer clean_newer
+      → VeilsStores (real ++ newer) (clean ++ clean_newer)
+  stores_joined [] [] _ _ _ later = later
+  stores_joined (_ ∷ rest) (_ ∷ others) newer clean_newer veils later =
+      (veils.0, veils.1, stores_joined rest others newer clean_newer veils.2 later)
+  stores_joined [] (_ ∷ _) _ _ veils _ = absurd veils
+  stores_joined (_ ∷ _) [] _ _ veils _ = absurd veils
+
+  pub veiled_within : (real clean : Patch)
+      → VeilsPatch real clean
+      → IsWithin clean λ address. is_some (real address)
+  veiled_within _ _ (inl same) =
+      λ address has. ap (λ (it : Patch). is_some (it address)) (sym same) ∙ has
+  veiled_within _ _ (inr (empty, _)) = λ address has.
+      absurd (false≢true (ap (λ (it : Patch). is_some (it address)) (sym empty) ∙ has))
+
+  pub record Split (older : List Store) (middle : Store) (newer clean : List Store) : Type 0 where
+    pub clean_older : List Store
+    pub patch : Patch
+    pub clean_newer : List Store
+    pub joins :
+        clean ≡ clean_older
+          ++ record { patch = patch; is_unordered = middle.is_unordered } ∷ clean_newer
+    pub before : VeilsStores older clean_older
+    pub here : VeilsPatch middle.patch patch
+    pub after : VeilsStores newer clean_newer
+    pub fewer :
+        (address : ℕ) → has_address clean_older address ≡ true → has_address older address ≡ true
+
+  pub stores_split : (older : List Store) (middle : Store) (newer clean : List Store)
+      → VeilsStores (older ++ middle ∷ newer) clean
+      → Split older middle newer clean
+  stores_split [] _ _ [] veils = absurd veils
+  stores_split (_ ∷ _) _ _ [] veils = absurd veils
+  stores_split [] _ _ (clean ∷ others) veils = record {
+    clean_older = [];
+    patch = clean.patch;
+    clean_newer = others;
+    joins = ap (λ flag. record clean { is_unordered = flag } ∷ others) veils.1;
+    before = tt;
+    here = veils.0;
+    after = veils.2;
+    fewer = λ _ never. never;
+  }
+  stores_split (first ∷ rest) middle newer (clean ∷ others) veils =
+      let later = stores_split rest middle newer others veils.2 in
+      record {
+        clean_older = clean ∷ later.clean_older;
+        patch = later.patch;
+        clean_newer = later.clean_newer;
+        joins = ap (λ it. clean ∷ it) later.joins;
+        before = (veils.0, veils.1, later.before);
+        here = later.here;
+        after = later.after;
+        fewer = λ address.
+            grind_qf only
+              (later.fewer address, veiled_within first.patch clean.patch veils.0 address);
+      }
+
+pub record Veils (spoiled : Spoiled) (real clean : Buffered) : Type 0 where
+  pub ram : AreAlike spoiled real.ram clean.ram
+  pub buffers : (id : ThreadId) → VeilsStores spoiled id (real.buffers id) (clean.buffers id)
+
+mod _ {spoiled : Spoiled} {real clean : Buffered} (veils : Veils spoiled real clean) where
+  pub seen_alike : (id : ThreadId) → AreAlike spoiled (seen_by real id) (seen_by clean id)
+  seen_alike id =
+      through_alike spoiled id (real.buffers id) (clean.buffers id) real.ram clean.ram
+        (veils.buffers id) veils.ram
+
+  pub veiled_length : (id : ThreadId) → length (clean.buffers id) ≡ length (real.buffers id)
+  veiled_length id =
+      stores_length spoiled id (real.buffers id) (clean.buffers id) (veils.buffers id)
+
+  pub veiled_drained : (id : ThreadId) → real.buffers id ≡ [] → clean.buffers id ≡ []
+  veiled_drained id drained =
+      stores_empty spoiled id (clean.buffers id)
+        (subst (λ it. VeilsStores spoiled id it (clean.buffers id)) drained (veils.buffers id))
+
+  pub veiled_assigned : (id : ThreadId) (buffer clean_buffer : List Store)
+      → VeilsStores spoiled id buffer clean_buffer
+      → (other : ThreadId)
+      → VeilsStores spoiled other
+          (assigned real.buffers id buffer other)
+          (assigned clean.buffers id clean_buffer other)
+  veiled_assigned id buffer clean_buffer mine other =
+      elim (eqb other id)
+          as (λ test.
+            eqb other id ≡ test
+            → VeilsStores spoiled other (cond test buffer (real.buffers other))
+                (cond test clean_buffer (clean.buffers other))) [
+                  | true ↦ λ same.
+                      subst (λ it. VeilsStores spoiled it buffer clean_buffer)
+                        (sym ((eqb-eq-true_iff other id).0 same)) mine
+                  | false ↦ λ _. veils.buffers other
+                ]
+        refl
+
+  pub veiled_store : (id : ThreadId) (new : Store) (patch : Patch)
+      → VeilsPatch spoiled id new.patch patch
+      → Veils spoiled
+          (after_action real id (stores new))
+          (after_action clean id (stores (record new { patch = patch })))
+  veiled_store id new patch here = record {
+    ram = veils.ram;
+    buffers = veiled_assigned id _ _ (
+        stores_joined spoiled id (real.buffers id) (clean.buffers id) [ new ]
+          [ record new { patch = patch } ] (veils.buffers id) (here, refl, tt));
+  }
+
+  pub veiled_action : (id : ThreadId) (action : Action)
+      → Veils spoiled (after_action real id action) (after_action clean id action)
+  veiled_action _ (loads _) = veils
+  veiled_action id (stores new) = veiled_store id new new.patch (inl refl)
+  veiled_action id (locks _ new) = record {
+    ram = patched_alike spoiled id new new real.ram clean.ram (inl refl) veils.ram;
+    buffers = veils.buffers;
+  }
+
+  pub veiled_can_act : (id : ThreadId) (action : Action)
+      → ((address : ℕ) → is_some (read_by action address) ≡ true → IsUnspoiled spoiled address)
+      → CanAct real id action
+      → CanAct clean id action
+  veiled_can_act id action fine can = record {
+    finds = λ address n found.
+        sym (seen_alike id address (fine address (ap is_some found))) ∙ can.finds address n found;
+    writes_bytes = can.writes_bytes;
+    is_drained = λ locked. veiled_drained id (can.is_drained locked);
+  }
+
+mod _ (spoiled wider : Spoiled)
+    (widens : (id : ThreadId) (address : ℕ)
+      → spoiled id address ≡ true
+      → wider id address ≡ true) where
+  stores_widen : (id : ThreadId) (real clean : List Store)
+      → VeilsStores spoiled id real clean
+      → VeilsStores wider id real clean
+  stores_widen _ [] [] _ = tt
+  stores_widen id (_ ∷ rest) (_ ∷ others) veils =
+      (elim veils.0 [
+        | inl same ↦ inl same
+        | inr (empty, junk) ↦ inr (empty, λ address has. widens id address (junk address has))
+      ],
+        veils.1, stores_widen id rest others veils.2)
+  stores_widen _ [] (_ ∷ _) veils = veils
+  stores_widen _ (_ ∷ _) [] veils = veils
+
+  pub veils_widen : {real clean : Buffered} → Veils spoiled real clean → Veils wider real clean
+  veils_widen {real} {clean} veils = record {
+    ram = λ address fine. veils.ram address λ id. grind_qf only (fine id, widens id address);
+    buffers = λ id. stores_widen id (real.buffers id) (clean.buffers id) (veils.buffers id);
+  }
+
+mod _ (spoiled : Spoiled) (old new : Range)
+    (is_clean : (address : ℕ) → in_range old address ≡ true → IsUnspoiled spoiled address) where
+  stores_move : (id : ThreadId) (real clean : List Store)
+      → VeilsStores spoiled id real clean
+      → VeilsStores spoiled id (map (moved_store old new) real) (map (moved_store old new) clean)
+  stores_move _ [] [] _ = tt
+  stores_move id (_ ∷ rest) (_ ∷ others) veils =
+      (elim veils.0 [
+        | inl same ↦ inl (ap (after_move old new none) same)
+        | inr (empty, junk) ↦
+            inr (ap (after_move old new none) empty ∙ fun_ext λ _. grind_qf only tt,
+              λ address has.
+                let source = old.start + (address - new.start) in
+                grind_qf only (has, junk address, junk source,
+                  λ (inside : in_range old source ≡ true). is_clean source inside id))
+      ],
+        veils.1, stores_move id rest others veils.2)
+  stores_move _ [] (_ ∷ _) veils = veils
+  stores_move _ (_ ∷ _) [] veils = veils
+
+  pub veils_move : {real clean : Buffered}
+      → Veils spoiled real clean
+      → Veils spoiled (moved_memory old new real) (moved_memory old new clean)
+  veils_move {real} {clean} veils = record {
+    ram = λ address fine.
+        let source = old.start + (address - new.start) in
+        grind_qf only (veils.ram address fine,
+          λ (inside : in_range old source ≡ true). veils.ram source (is_clean source inside));
+    buffers = λ id. stores_move id (real.buffers id) (clean.buffers id) (veils.buffers id);
+  }
+
+-- ## What the kernel reads depends only on its buffers
+
+mod _ (real clean : ℕ → ℕ) where
+  same_bytes_in : (start size : ℕ)
+      → ((address : ℕ) → start ≤ address → address < start + size → real address ≡ clean address)
+      → bytes_in real start size ≡ bytes_in clean start size
+  same_bytes_in _ zero _ = refl
+  same_bytes_in start (suc size) same =
+      ap₂ (λ (first : ℕ) (rest : List ℕ). first ∷ rest) (same start omega omega)
+        (same_bytes_in (suc start) size λ address low high. same address omega omega)
+
+  pub same_sent : (parts : List Range)
+      → ((address : ℕ) → in_ranges parts address ≡ true → real address ≡ clean address)
+      → map (λ (part : Range). bytes_in real part.start part.size) parts
+        ≡ map (λ (part : Range). bytes_in clean part.start part.size) parts
+  same_sent [] _ = refl
+  same_sent (part ∷ parts) same =
+      ap₂ (λ (first : List ℕ) (rest : List (List ℕ)). first ∷ rest)
+        (same_bytes_in part.start part.size
+          λ address low high. same address (grind_qf only (low, high)))
+        (same_sent parts λ address inside. same address (grind_qf only inside))
+
+pub same_filled : (parts : List Range) (received : List (List ℕ)) (real clean : ℕ → ℕ) (address : ℕ)
+    → real address ≡ clean address
+    → filled_with parts received real address ≡ filled_with parts received clean address
+same_filled [] _ _ _ _ same = same
+same_filled (_ ∷ _) [] _ _ _ same = same
+same_filled (part ∷ parts) (first ∷ rest) real clean address same =
+    let over = λ (old : ℕ → ℕ) (at : ℕ).
+      cond (in_range (range part.start (length first)) at) (get_or first (at - part.start) 0)
+        (old at) in
+    same_filled parts rest (over real) (over clean) address (ap (λ n. over (λ _. n) address) same)

@@ -1,0 +1,189 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding a value's variant.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Width
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Machine use byte_count, load
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from
+from RattleFunction.Agreement use Encodes
+from RattleLanguage.Bytes use Bytes, Range
+from RattleLanguage.Layout use Layout, layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Rules use Arrangement
+from RattleLanguage.Layout.Shapes use
+    Shape, index_of_tag, read_variant, variant_of_tag as variant_in
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, array_of, simd_of
+from RattleLanguage.Value use Provenance, Values, aggregate
+from RattleMemory.Memory use Memory
+from RattleMini.Layouts use arrangement
+from RattleMini.Objects use Object, get_variant, object, read_tag, size, width_for
+from RattleMini.Words use Word, number
+from RattleMiniProof.Encodings.Arrangement use tag_is_inside, tag_of_shape
+from RattleMiniProof.Encodings.Laws use holds_variant, variant_of_loaded
+from RattleMiniProof.Encodings.Leaves use from_some
+from RattleMiniProof.Encodings.Shapes use tag_bytes, variant_with
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value
+from RattleMiniProof.Machine.Scene use Is, Scene
+from RattleMiniProof.Objects.Addresses use is_of_points, plus_points, points_of_is
+from RattleMiniProof.Objects.Claims use Points
+from RattleMiniProof.Objects.Layouts use arrangement_found, is_type_size, size_found
+from RattleMiniProof.Objects.Runs use finds_index
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+mod Variants (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory) where
+
+width_found :
+    (n : ℕ) (w : Width) → width_for n ≡ some w → (byte_count w ≡ n) × (256 ^ n < 2 ^ 64 + 1)
+width_found n w found =
+    let has_count : byte_count w ≡ n = grind_qf only found in
+    (has_count, rw (← has_count) (is_narrow w))
+  where
+    is_narrow : (it : Width) → 256 ^ byte_count it < 2 ^ 64 + 1
+    is_narrow Width.Bits8 = omega
+    is_narrow _ = omega
+
+is_zero : (scene : Scene) → Is scene (number 0) 0
+unfolding value CanCompute
+is_zero _ = record { can_compute = tt; has_value = refl }
+
+mod _ (scene : Scene) (base : Word) (address : ℕ) (points : Points scene base address) where
+  abbrev tag_in : Range → ℕ
+  tag_in tag = load tag.size (address + tag.start) scene.bytes
+
+  abbrev CanRead : Range → Type 0
+  CanRead tag =
+      (0 < tag.size → address + tag.start < 2 ^ 64)
+      × AllIn scene.rights.may_read (address + tag.start) tag.size
+
+  reads_tag : (shape : Arrangement) (count : ℕ) (tag : Word)
+      → read_tag (record shape { tag.size = count }) base ≡ some tag
+      → CanRead (record shape.tag { size = count })
+      → Is scene tag (load count (address + shape.tag.start) scene.bytes)
+        × load count (address + shape.tag.start) scene.bytes < 2 ^ 64
+  unfolding value CanCompute load
+  reads_tag shape zero tag found _ = (from_some (λ it. Is scene it 0) found (is_zero scene), omega)
+  reads_tag shape (suc n) tag found can_read =
+      let (w, has_width, same) = bind_found (width_for (suc n)) _ found in
+      let (has_count, is_narrow) = width_found (suc n) w has_width in
+      let there =
+        is_of_points scene _ _ (can_read.0 omega)
+          (plus_points scene base address shape.tag.start points) in
+      (from_some (λ it. Is scene it (load (suc n) (address + shape.tag.start) scene.bytes)) same
+          (record {
+            can_compute = (there.can_compute, rw (there.has_value, has_count) can_read.1);
+            has_value = rw (there.has_value, has_count);
+          }),
+        omega only (is_narrow, load-lt (suc n) (address + shape.tag.start) scene.bytes))
+
+  finds_variant : (ty : Concrete) (word : Word) (variant : ℕ)
+      → get_variant declarations (object base ty) ≡ some word
+      → CanRead (tag_bytes declarations ty)
+      → variant_with declarations ty (tag_in (tag_bytes declarations ty)) ≡ some variant
+      → Is scene word variant
+  unfolding get_variant variant_with
+  finds_variant (array_of element count) word variant found _ is_variant =
+      let (_, _, same) = bind_found (size declarations (array_of element count)) _ found in
+      let (shape, has_shape, is_it) =
+        bind_found (shape_of declarations (array_of element count)) _ is_variant in
+      let (_, _, is_shape) =
+        bind_found (layout_within declarations declarations.limits.max_type_depth element) _
+          has_shape in
+      let is_first : some 0 ≡ some variant =
+        from_some
+          (λ it.
+            variant_in it (tag_in (tag_bytes declarations (array_of element count))) ≡ some variant)
+          (sym is_shape) is_it in
+      from_some (λ it. Is scene it variant) same
+        (from_some (Is scene (number 0)) is_first (is_zero scene))
+  finds_variant (simd_of lane count) word variant found _ is_variant =
+      let (_, _, same) = bind_found (size declarations (simd_of lane count)) _ found in
+      let (shape, has_shape, is_it) =
+        bind_found (shape_of declarations (simd_of lane count)) _ is_variant in
+      let (_, _, is_shape) =
+        bind_found
+          (bind (only_if (RattleLanguage.Layout.is_vector lane count) lane)
+            (layout_within declarations declarations.limits.max_type_depth))
+          _ has_shape in
+      let is_first : some 0 ≡ some variant =
+        from_some
+          (λ it.
+            variant_in it (tag_in (tag_bytes declarations (simd_of lane count))) ≡ some variant)
+          (sym is_shape) is_it in
+      from_some (λ it. Is scene it variant) same
+        (from_some (Is scene (number 0)) is_first (is_zero scene))
+  finds_variant ty word variant found can_read is_variant =
+      let (_, _, arranged) = bind_found (size declarations ty) _ found in
+      let (it, has_it, tagged) = bind_found (arrangement declarations ty) _ arranged in
+      let (tag, has_tag, looked) = bind_found (read_tag it base) _ tagged in
+      let (shape, has_shape, same_tag, same_tags, same_untagged) =
+        arrangement_found declarations ty it has_it in
+      let is_tag : tag_bytes declarations ty ≡ it.tag =
+        sym (tag_of_shape declarations is_for_x86 ty shape has_shape) ∙ same_tag in
+      let (is_read, is_word) =
+        reads_tag it it.tag.size tag has_tag (subst CanRead is_tag can_read) in
+      finds_index scene tag _ is_word is_read it.tags it.untagged word variant looked (
+        sym (λ i. index_of_tag (tag_in (is_tag i)) 0 (same_tags i) (same_untagged i))
+        ∙ sym (
+            ap (λ found. bind found λ own. variant_in own (tag_in (tag_bytes declarations ty)))
+              has_shape)
+        ∙ is_variant)
+
+pub variant_has_layout : (it : Object) (word : Word)
+    → get_variant declarations it ≡ some word
+    → (layout : Layout) × (layout_of declarations it.type ≡ some layout)
+unfolding get_variant
+variant_has_layout it _ found =
+    let (n, has_size, _) = bind_found (size declarations it.type) _ found in
+    let (layout, has_layout, _) = size_found declarations it.type n has_size in (layout, has_layout)
+
+pub variant_of_held :
+    (scene : Scene) (it : Object) (word : Word) (address whole variant : ℕ) (fields : Values)
+    → get_variant declarations it ≡ some word
+    → size declarations it.type ≡ some whole
+    → Is scene it.address address
+    → address + whole < 2 ^ 64
+    → AllIn scene.rights.may_read address whole
+    → Holds declarations
+        (Encodes Describes memory)
+        (aggregate it.type variant fields)
+        (bytes_from address scene.bytes)
+    → Is scene word variant
+variant_of_held scene it word address whole variant fields found has_size is_there is_low may_read
+      holds =
+    let is_inside = tag_is_inside declarations is_for_x86 it.type (ap is_some holds.has_layout) in
+    let is_whole = is_type_size declarations it.type whole has_size in
+    finds_variant scene it.address address
+      (points_of_is scene it.address address (omega only is_low) is_there) it.type word variant
+      found (λ _. omega only (is_inside, is_whole, is_low),
+        λ a above below. may_read a (omega only above) (omega only (below, is_inside, is_whole)))
+      (holds_variant declarations is_for_x86 Describes memory it.type variant address fields
+        scene.bytes scene.are_bytes holds)
+
+-- MIR has loaded only the tag.
+pub variant_of_tag :
+    (scene : Scene) (it : Object) (word : Word) (address variant : ℕ) (shape : Shape)
+    (loaded : Bytes)
+    → get_variant declarations it ≡ some word
+    → shape_of declarations it.type ≡ some shape
+    → read_variant shape declarations.target loaded ≡ some variant
+    → Points scene it.address address
+    → (0 < shape.tag.size → address + shape.tag.start < 2 ^ 64)
+    → AllIn scene.rights.may_read (address + shape.tag.start) shape.tag.size
+    → ((i : ℕ)
+        → i < shape.tag.size
+        → Encodes Describes memory (loaded i) (scene.bytes (address + shape.tag.start + i)))
+    → Is scene word variant
+variant_of_tag scene it word address variant shape loaded found has_shape is_variant points is_low
+      may_read stand =
+    let is_tag = tag_of_shape declarations is_for_x86 it.type shape has_shape in
+    finds_variant scene it.address address points it.type word variant found
+      (rw (← is_tag) (is_low, may_read))
+      (variant_of_loaded declarations is_for_x86 Describes memory it.type shape loaded variant
+        (address + (tag_bytes declarations it.type).start) scene.bytes has_shape is_variant
+        (rw (← is_tag) λ i inside. (stand i inside, scene.are_bytes _)))

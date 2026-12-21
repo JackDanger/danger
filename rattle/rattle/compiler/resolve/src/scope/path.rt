@@ -1,0 +1,684 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Paths and their generic arguments.
+
+mod arguments;
+pub(crate) mod forms;
+
+ghost { from Rattle.resolve.specs.Scopes use Continues, IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Steps.Written use IsImplIn, IsLeading, IsNext };
+ghost { from Rattle.resolve.specs.Terms use Adds, HasData, HasNames, IsBound, IsOneOf };
+ghost { from Rattle.syntax.specs.Views use path_segments };
+ghost { from Rattle.types.specs.Closure.Mentions use sort_of };
+ghost { from Rattle.types.specs.Ranges use HasAll };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from Rattle.types.types use closed-Sort as Sort, item-ItemKind as ItemKind };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use super::named_impl::Reading;
+use super::written::{Frame, Next, Task, call, done};
+use crate::error::{Outcome, at};
+use crate::names::{Namespace, Target, dollar_crate};
+use crate::resolver::Shape;
+use crate::scope::named_impl::holds_witness;
+use crate::scope::path::forms::is_dyn;
+use crate::scope::ty::primitive;
+use crate::scope::{Generic, ImplName, NamedArgument, Scope};
+use crate::terms::{Arguments, TraitBound, nth, under_binder};
+use crate::{Error, ImplError};
+pub(crate) use arguments::default_argument;
+pub(super) use arguments::{Applied, Owner, after_levels, next_term};
+use base::{SmallVec, Span, checked};
+use stack::Step;
+use syntax::{Path, Segment, SegmentArguments, Type, TypeKind};
+use types::proved::Inference;
+use types::{FloatTy, Head, Item, ItemKind, Items, LangItem, Lifetime, Scalar, Sort, Ty};
+
+/// What it means to write no type arguments.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Omitted {
+    Defaults,
+    Inferred,
+}
+
+/// The type that a path starts with.
+#[derive(Clone, Copy)]
+pub(crate) enum Leading<'a> {
+    Found(Ty),
+    Wanted(Task<'a>),
+}
+
+/// The segments of a path that are still to resolve.
+#[derive(Clone, Copy)]
+pub(crate) struct Rest<'a> {
+    path: Path<'a>,
+    start: usize,
+    end: usize,
+    omitted: Omitted,
+}
+
+/// `<Subject as Trait>::member`
+#[derive(Clone, Copy)]
+pub(crate) struct Qualified<'a> {
+    pub(super) subject: Type<'a>,
+    as_trait: Path<'a>,
+    whole: Path<'a>,
+    omitted: Omitted,
+}
+
+impl<'a> Scope<'a> {
+    /// Follows the first `end` segments through modules and enums. Returns what it reached, and the
+    /// index of the segment that names that.
+    pub(crate) fn walk(
+        &mut self,
+        path: Path<'a>,
+        end: usize,
+        last: Namespace,
+    ) -> Outcome<(Target, usize)>
+        requires { end ≤ length (path_segments path) }
+        ensures in_range { IfOk result λ found. found.1 < length (path_segments path) }
+        ensures keeps { Stays self.old self.new }
+    {
+        let (names, segments) = (self.definitions.names(), path.segments());
+        let first = segments.element(0).name();
+        let text = first.as_str();
+        self.note_first_name(text);
+
+        // Finding an origin takes a search, and only that of a `crate` matters here.
+        let origin = if text == "crate" {
+            first.origin()
+        } else {
+            syntax::Origin::Source
+        };
+        let namespace = if end == 1 { last } else { Namespace::Types };
+        let mut target = match dollar_crate(origin, namespace) {
+            Some(root) => root,
+            None => at(
+                first.span(),
+                names.first_after(&mut self.latest_name, self.module, text, namespace),
+            )?,
+        };
+
+        self.note_read(target.id());
+
+        for index in 1..end {
+            let Target::Module(parent) = target else {
+                return Ok((target, index - 1));
+            };
+            no_arguments(segments.element(index - 1))?;
+
+            let name = segments.element(index).name();
+            let text = name.as_str();
+            let namespace = if index + 1 == end {
+                last
+            } else {
+                Namespace::Types
+            };
+            self.note_name(parent, text);
+            target = at(
+                name.span(),
+                names.next(self.module, parent, text, namespace),
+            )?;
+            self.note_read(target.id());
+        }
+        Ok((target, end.saturating_sub(1)))
+    }
+
+    pub(crate) fn whole_path(&mut self, path: Path<'a>, namespace: Namespace) -> Outcome<Target>
+        ensures { Stays self.old self.new }
+    {
+        let end = path.segments().len();
+        match self.walk(path, end, namespace)? {
+            (target, index) if index.saturating_add(1) == end && path.qualifier().is_none() => Ok(
+                target,
+            ),
+            _ => Err((path.span(), Error::UnknownName)),
+        }
+    }
+
+    /// The type that the first `end` segments name.
+    pub(crate) fn type_path(
+        &mut self,
+        types: &mut Inference,
+        path: Path<'a>,
+        end: usize,
+        omitted: Omitted,
+    ) -> Outcome<Ty>
+        requires in_range { end ≤ length (path_segments path) }
+        requires ready { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        self.resolve(types, Task::Path(path, end, omitted))
+    }
+
+    pub(super) fn start_path(
+        &mut self,
+        types: &mut Inference,
+        path: Path<'a>,
+        end: usize,
+        omitted: Omitted,
+    ) -> Next<'a>
+        requires in_range { end ≤ length (path_segments path) }
+        requires ready { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let (leading, start) = self.leading(types, path, end, omitted)?;
+        let rest = Rest {
+            path,
+            start,
+            end,
+            omitted,
+        };
+        match leading {
+            Leading::Found(ty) if start >= end => done(ty),
+            Leading::Found(ty) => self.after_leading(types, rest, ty),
+            Leading::Wanted(task) if start >= end => Ok(Step::Tail(task)),
+            Leading::Wanted(task) => call(task, Frame::Rest(rest)),
+        }
+    }
+
+    /// Looks a lone name up at once, since most need no task. Any other type gives a task.
+    #[inline]
+    pub(super) fn look_up(
+        &mut self,
+        types: &mut Inference,
+        written: Type<'a>,
+    ) -> Outcome<Leading<'a>>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (IsLeading (items_of self.old) types.new.table) }
+    {
+        match written.kind() {
+            TypeKind::Path(path) if path.qualifier().is_none() && path.segments().len() == 1 => Ok(
+                self.leading(types, path, 1, Omitted::Defaults)?.0,
+            ),
+            _ => Ok(Leading::Wanted(Task::Type(written))),
+        }
+    }
+
+    /// Also returns how many segments it takes.
+    fn leading(
+        &mut self,
+        types: &mut Inference,
+        path: Path<'a>,
+        end: usize,
+        omitted: Omitted,
+    ) -> Outcome<(Leading<'a>, usize)>
+        requires in_range { end ≤ length (path_segments path) }
+        requires ready { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (λ it. IsLeading (items_of self.old) types.new.table it.0) }
+    {
+        let first = path.segments().element(0);
+        if let Some(qualifier) = path.qualifier() {
+            let subject = qualifier.ty();
+            let Some(as_trait) = qualifier.as_trait() else {
+                return Ok((Leading::Wanted(Task::Type(subject)), 0));
+            };
+            // A bound's own associated type has a parameter.
+            if let Ok(ty) = self.impl_type(first.name().span()) {
+                return Ok((Leading::Found(ty), 1));
+            }
+            let qualified = Qualified {
+                subject,
+                as_trait,
+                whole: path,
+                omitted,
+            };
+            return Ok((Leading::Wanted(Task::Qualified(qualified)), 1));
+        }
+
+        let name = first.name().as_str();
+        if let Some(ty) = self.local_type(types, name) {
+            no_arguments(first)?;
+            return Ok((Leading::Found(ty), 1));
+        }
+
+        let error = match self.walk(path, end, Namespace::Types) {
+            Ok((Target::Item(id), index)) => {
+                let segment = if index == 0 {
+                    first
+                } else {
+                    path.segments().element(index)
+                };
+                let item = at(segment.name().span(), self.item(id))?;
+                let next = index.saturating_add(1);
+                if next < end && item.is_named_impl() {
+                    let rest = Rest {
+                        path,
+                        start: index,
+                        end,
+                        omitted,
+                    };
+                    let task = Task::InImpl(item, rest);
+                    return Ok((Leading::Wanted(task), next.saturating_add(1)));
+                }
+                if is_plain_type(item, segment) && !self.definitions.forms.is_unsized(id) {
+                    return Ok((Leading::Found(types.leaf(Head::Named(item.id()))), next));
+                }
+                return Ok((Leading::Wanted(Task::Named(item, segment, omitted)), next));
+            }
+            Err((span, Error::AmbiguousName)) => return Err((span, Error::AmbiguousName)),
+            Ok(_) => (path.span(), Error::ExpectedType),
+            Err(error) => error,
+        };
+
+        if (name == "str" && end == 1) || (name == "Self" && self.has_unsized_self) {
+            return Err((first.name().span(), Error::Unsized));
+        } else if name == "Self" && self.awaits_self {
+            return Err((first.name().span(), Error::UnmetBound));
+        }
+        let scalar = primitive(name).ok_or(error)?;
+        no_arguments(first)?;
+        Ok((Leading::Found(types.leaf(Head::Scalar(scalar))), 1))
+    }
+
+    pub(super) fn after_leading(
+        &mut self,
+        types: &mut Inference,
+        rest: Rest<'a>,
+        ty: Ty,
+    ) -> Next<'a>
+        requires in_range { rest.start < length (path_segments rest.path) }
+        requires ready { IsReady self.old types.old }
+        requires has { Has types.old.table ty }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        // Only a parameter and `Self` can leave out the trait.
+        let segment = rest.path.segments().element(rest.start);
+        let unqualified = (rest.path.span(), Error::UnqualifiedAssociatedType);
+        let name = leading_name(rest.path).ok_or(unqualified)?;
+        if self.local_type(types, name).is_none() || rest.start.saturating_add(1) < rest.end {
+            return Err(unqualified);
+        }
+
+        let is_of_impl = self.parameter_named(name).is_none();
+        let (fact, index) = at(
+            segment.name().span(),
+            self.associated_type(types, ty, is_of_impl, segment.name().as_str()),
+        )?;
+        self.start_part(types, fact, None, index, segment, rest.omitted)
+    }
+
+    pub(super) fn after_qualified_type(
+        &mut self,
+        types: &mut Inference,
+        path: Qualified<'a>,
+        reading: Reading,
+        found: Ty,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires has { Has types.old.table found }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let (ty, name) = self.with_name(types, path.subject, reading, found)?;
+        let bound = self.open_bound(path.as_trait, None, false)?;
+        call(
+            Task::Bound(bound, under_binder(types, ty)),
+            Frame::QualifiedTrait(path, name, bound.item.id()),
+        )
+    }
+
+    pub(super) fn after_qualified_trait(
+        &mut self,
+        types: &mut Inference,
+        path: Qualified<'a>,
+        name: Option<ImplName>,
+        bound: TraitBound,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires name { IfSome name (λ it. Has types.old.table it.term) }
+        requires bound { IsBound (items_of self.old) types.old.table bound }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let fact = match self.fact_of_subject(types, path.subject, name, bound)? {
+            Some(named) => named,
+            None => at(path.as_trait.span(), self.require_checked(types, bound))?,
+        };
+        let member = path.whole.segments().element(0);
+        let (_, index) = at(
+            member.name().span(),
+            self.associated_type_among(types, &[fact], member.name().as_str()),
+        )?;
+        self.start_part(types, fact, Some(bound.ty), index, member, path.omitted)
+    }
+
+    /// `Name::member`
+    pub(super) fn type_in_impl(
+        &mut self,
+        types: &mut Inference,
+        name: ImplName,
+        member: Segment<'a>,
+        omitted: Omitted,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires name { Has types.old.table name.term }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let (text, span) = (member.name().as_str(), member.name().span());
+        let fact = at(
+            span,
+            self.fact_with_member(types, name, text, Namespace::Types),
+        )?
+        .ok_or((span, Error::UnknownMember))?;
+        let (_, index) = at(span, self.associated_type_among(types, &[fact], text))?;
+        self.start_part(types, fact, None, index, member, omitted)
+    }
+
+    /// `Self` or a type parameter.
+    #[inline(always)]
+    pub(crate) fn local_type(&self, types: &mut Inference, name: &str) -> Option<Ty>
+        requires { IsReady self.now types.old }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { HasAny types.new.table result }
+    {
+        if name == "Self" {
+            return if self.has_unsized_self {
+                None
+            } else {
+                self.self_ty
+            };
+        }
+        let index = self.parameter_named(name)?;
+        if matches!(self.parameters.as_slice()[index as usize], Generic::Type(_)) {
+            Some(types.leaf(Head::Parameter(index)))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_const_parameter(&self, name: &str) -> bool {
+        match self.parameter_named(name) {
+            Some(index) => matches!(
+                self.parameters.as_slice()[index as usize],
+                Generic::Const(..)
+            ),
+            None => false,
+        }
+    }
+
+    pub(crate) fn parameter_named(&self, name: &str) -> Option<u32>
+        ensures { IfSome result λ index. index < length self.now.parameters }
+    {
+        for index in 0..self.parameters.len() {
+            if let Generic::Type(own) | Generic::Const(own, _) = self.parameters.as_slice()[index]
+                && own == name
+            {
+                let found = checked::to_u32(index);
+                return if self.hidden_parameters.contains(&found) {
+                    None
+                } else {
+                    Some(found)
+                };
+            }
+        }
+        None
+    }
+
+    pub(crate) fn named_type(
+        &mut self,
+        types: &mut Inference,
+        item: &'a Item,
+        segment: Segment<'a>,
+        omitted: Omitted,
+    ) -> Outcome<Ty>
+        requires ready { IsReady self.old types.old }
+        requires item { IsOneOf (items_of self.old) item.now }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        if is_plain_type(item, segment) && !self.definitions.forms.is_unsized(item.id()) {
+            return Ok(types.leaf(Head::Named(item.id())));
+        }
+        self.resolve_named(types, item, segment, omitted)
+    }
+
+    pub(super) fn start_named(
+        &mut self,
+        types: &mut Inference,
+        written: &'a Item,
+        segment: Segment<'a>,
+        omitted: Omitted,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires item { IsOneOf (items_of self.old) written.now }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        if self.definitions.forms.is_unsized(written.id()) {
+            return Err((segment.name().span(), Error::Unsized));
+        }
+
+        let (item, shape) = self.in_form(written, segment)?;
+        let owner = match item.kind() {
+            ItemKind::Type(_) => Owner::Type(item),
+            ItemKind::Alias(ty) if is_dyn(item, *ty) => {
+                return Err((segment.name().span(), Error::Unsized));
+            }
+            ItemKind::Alias(ty) => {
+                self.note_stand_ins_of(item);
+                Owner::Alias(item, *ty)
+            }
+            _ if item.is_named_impl() => {
+                return Err((segment.name().span(), Error::Impl(ImplError::ImplAsType)));
+            }
+            _ => return Err((segment.name().span(), Error::ExpectedType)),
+        };
+        self.start_arguments(types, owner, segment, omitted, None, shape)
+    }
+
+    /// No value has this type. It is a `dyn` by an alias's name, or it tells a form what holds one.
+    pub(super) fn start_tailed(&mut self, types: &mut Inference, written: Type<'a>) -> Next<'a>
+        requires { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let span = written.span();
+        if let Some((alias, ty, segment)) = self.dyn_alias(written) {
+            self.note_stand_ins_of(alias);
+            let owner = Owner::Alias(alias, ty);
+            return self.start_arguments(types, owner, segment, Omitted::Defaults, None, None);
+        }
+        let Some(tailed) = self.tailed(written) else {
+            return Err((span, Error::Unsized));
+        };
+        let item = at(span, self.item(tailed.id))?;
+        let ItemKind::Type(_) = item.kind() else {
+            return Err((span, Error::ExpectedType));
+        };
+
+        let (owner, shape) = (Owner::Type(item), Some(Shape::Dyn));
+        self.start_arguments(types, owner, tailed.segment, Omitted::Defaults, None, shape)
+    }
+
+    fn expand_alias(
+        &mut self,
+        types: &mut Inference,
+        item: &Item,
+        ty: Ty,
+        span: Span,
+        named: &[NamedArgument],
+        arguments: &mut Arguments,
+    ) -> Outcome<Ty>
+        requires ready { IsReady self.old types.old }
+        requires item { IsOneOf (items_of self.old) item.now }
+        requires is_alias { item.now.kind ≡ ItemKind.Alias ty }
+        requires named { HasNames types.old.table named.now }
+        requires arguments { HasAll types.old.table arguments.old.terms }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        self.complete_arguments(types, span, item, named, arguments)?;
+        if !named.is_empty()
+            && !holds_witness(item.own_table(), ty, item.generics().written_count())
+        {
+            refuse_names(named)?;
+        }
+
+        at(span, self.tie_lifetimes(arguments))?;
+        let expanded = arguments.apply(types, item.own_table(), ty);
+        if !self.is_small_to_normalize(types, expanded) {
+            at(span, check_size(self.items(), types, expanded))?;
+        }
+        let normal = self.normalize(types, expanded);
+        at(span, self.check_normal_size(types, normal))?;
+        Ok(normal)
+    }
+
+    pub(super) fn type_with_arguments(
+        &mut self,
+        types: &mut Inference,
+        item: &Item,
+        span: Span,
+        named: &[NamedArgument],
+        arguments: &mut Arguments,
+    ) -> Outcome<Ty>
+        requires ready { IsReady self.old types.old }
+        requires item { IsOneOf (items_of self.old) item.now }
+        requires is_type { HasData (items_of self.old) item.now.path.id }
+        requires named { HasNames types.old.table named.now }
+        requires arguments { HasAll types.old.table arguments.old.terms }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        self.complete_arguments(types, span, item, named, arguments)?;
+        match item.lang() {
+            Some(LangItem::MaybeUninit) => Ok(types.make(
+                Head::MaybeUninit,
+                &[],
+                arguments.terms.as_slice(),
+            )),
+            Some(LangItem::MaybeNan) => match types.head(at(
+                span,
+                nth(arguments.terms.as_slice(), 0),
+            )?) {
+                Head::Scalar(Scalar::Float(format)) => Ok(types.leaf(Head::Scalar(Scalar::MaybeNan(
+                    format,
+                )))),
+                // Like a literal, it defaults to `f64`.
+                Head::Unknown(_) => Ok(types.leaf(Head::Scalar(Scalar::MaybeNan(
+                    FloatTy::Binary64,
+                )))),
+                _ => Err((span, Error::ExpectedFloat)),
+            },
+            _ => Ok(arguments.make(types, Head::Named(item.id()))),
+        }
+    }
+
+    /// An alias may repeat a lifetime, and its copies have to be inferred as one.
+    pub(super) fn tie_lifetimes(&mut self, arguments: &mut Arguments) -> Result<(), Error>
+        ensures keeps { Stays self.old self.new }
+        ensures terms { arguments.new.terms ≡ arguments.old.terms }
+    {
+        let written = std::mem::replace(&mut arguments.lifetimes, SmallVec::new());
+        for &lifetime in written.as_slice() {
+            if lifetime == Lifetime::Inferred {
+                arguments
+                    .lifetimes
+                    .push(Lifetime::InferredTogether(self.tied_count));
+                self.tied_count = self.tied_count.checked_add(1).ok_or(Error::TypeTooLarge)?;
+            } else {
+                arguments.lifetimes.push(lifetime);
+            }
+        }
+        Ok(())
+    }
+
+    /// In a header, the witness of a projection that remains may be as large as a search's budget.
+    pub(super) fn check_normal_size(&self, types: &mut Inference, ty: Ty) -> Result<(), Error>
+        requires { Has types.old.table ty }
+        ensures { types.new ≡ types.old }
+    {
+        if self.is_small_to_normalize(types, ty) {
+            types.find_plain(ty);
+            let most = self.items().limits().max_goal_types();
+            if matches!(types.copy_size(ty), Some(size) if size <= most) {
+                return Ok(());
+            }
+        }
+        check_size(self.items(), types, ty)
+    }
+}
+
+/// Each alias, default or projection can double a type, and later passes walk it as a tree.
+fn check_size(items: &Items, types: &Inference, ty: Ty) -> Result<(), Error>
+    requires { Has types.now.table ty }
+{
+    if types.is_too_large(ty, items.limits()) {
+        Err(Error::TypeTooLarge)
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn start_in_impl<'a>(first: &'a Item, rest: Rest<'a>) -> Next<'a>
+    requires { rest.start + 1 < length (path_segments rest.path) }
+    ensures { (items table : _) → IsImplIn items first.now → IsNext items table result }
+{
+    let segments = rest.path.segments();
+    call(
+        Task::ImplName(first, segments.element(rest.start), rest.omitted),
+        Frame::Member(
+            first.id(),
+            segments.element(rest.start.saturating_add(1)),
+            rest.omitted,
+        ),
+    )
+}
+
+#[inline]
+fn is_plain_type(item: &Item, segment: Segment<'_>) -> bool
+    ensures {
+        IsTrue result
+        → (sort_of item.now.kind ≡ Sort.Data) × (length item.now.generics.parameters ≡ 0)
+    }
+{
+    matches!(
+        (item.kind(), segment.arguments()),
+        (ItemKind::Type(_), SegmentArguments::None)
+    ) && item.generics().parameters().is_empty()
+        && item.generics().lifetimes().is_empty()
+        && item.generics().written_level_count() == 0
+}
+
+fn refuse_names(named: &[NamedArgument]) -> Outcome<()> {
+    for it in named {
+        if !it.name.is_self() {
+            return Err((it.span, Error::Impl(ImplError::UnusedImplName)));
+        }
+    }
+    Ok(())
+}
+
+/// The `T` of `T::..` or `<T>::..`.
+fn leading_name(path: Path<'_>) -> Option<&str> {
+    let Some(qualifier) = path.qualifier() else {
+        return Some(path.segments().element(0).name().as_str());
+    };
+    match qualifier.ty().kind() {
+        TypeKind::Path(inner) if qualifier.as_trait().is_none() => Some(inner.as_ident()?.as_str()),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+pub(crate) fn last_segment(path: Path<'_>) -> Segment<'_> {
+    path.segments()
+        .element(path.segments().len().saturating_sub(1))
+}
+
+pub(crate) fn no_arguments(segment: Segment<'_>) -> Outcome<()> {
+    match segment.arguments() {
+        SegmentArguments::None => Ok(()),
+        _ => Err((segment.name().span(), Error::WrongArguments)),
+    }
+}

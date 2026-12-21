@@ -1,0 +1,750 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that writes a variant's tag, in line or by the routine.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler_theory.specs.Lemmas.Words use stored-eq
+from Rattle.ids.types use Label
+from Rattle.machine.types use Width
+use Rattle.mid.specs.Graph as MidGraph
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.specs.Meaning use Regs, assign, meaning, operand
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use Addr, BinOp, Cond, Operand as Word, Test-Type as Test
+from Rattle.o3_graph.specs.Meaning use func_of
+from Rattle.o3_interface.specs.Frame use is_spill
+from Rattle.o3_interface.specs.Lowered use held_at, leads_now
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Arguments use is_declared
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Serving use either_way
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Shapes.Variants use shape_of_variant
+from Rattle.o3_rules.specs.Lemmas.Following use as_code, by_jump, by_steps
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Cache use is_running
+from Rattle.o3_rules.specs.Lemmas.Runtime.Routines use is_sent_exactly
+from Rattle.o3_rules.specs.Lemmas.Runtime.Stubs use IsTagFor, by_writing_tag, write_is_granted
+from Rattle.o3_rules.specs.Lemmas.Within use after_call, assign_other, at_call, seeing
+from Rattle.o3_tracking.specs.Known use base, this
+from Rattle.o3_tracking.specs.Reading.Reader use steady
+from Rattle.o3_tracking.specs.Shared.Delivering use Transfers
+from Rattle.o3_tracking.specs.Shared.Tags use CanBuild
+from Rattle.o3_tracking.specs.Statements use Facts, IsAtIn, StepsOn, ground_at, reader_of
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.tables.types use routine-Routine as Routine
+from Rattle.to_mid.specs.Internal.Branches use AreKept, Branches, LeavesIf
+from Rattle.to_mid.specs.Internal.Builtins.Acting use taken_by
+from Rattle.to_mid.specs.Internal.Builtins.Finding use CallsInLine
+from Rattle.to_mid.specs.Internal.Code use Binds, Nothing, Writes
+from Rattle.to_mid.specs.Internal.Moves use CanWrite, LoadsBits, LoadsWord, Spares, world_at
+from Rattle.to_mid.specs.Internal.Shared.Tables.Places use Cache, cache_in, declared
+from Rattle.to_mid.specs.Internal.Shared.Tables.Tags use
+    FindsSize, FindsTag, FindsWords, IsTagged, StoresIf, WritesTag, bits_at, size_at, tag_at,
+    words_at, written
+from Rattle.to_mid.specs.Internal.Temporaries use
+    ComputesWhen, Gives, World, address_at, count, is_earlier
+from Rattle.to_mid.specs.Internal.Words use or_zero, test, whole
+from Rattle.to_mid.specs.Lemmas.Building.Acting use
+    hosted_changes, hosted_leaves, hosted_scratch, hosts_block, hosts_part, names_callee,
+    still_there
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use steps_on, writes_advance
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use always, then_both
+from Rattle.to_mid.specs.Lemmas.Moving.Branching use
+    after_branching, after_reckoning, branches_less, forks_over, is_spared, leaves_if,
+    reckons_by_computing, reckons_less, reckons_nothing, word_is_kept
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use advances_then, computing_advances
+from Rattle.to_mid.specs.Lemmas.Moving.Tables.Tags use
+    CanReadTag, HasWords, ShowsTag, is_common, is_equal, is_placed, known_size, learning_table,
+    loading_bits, shows_tag, size_is_word, tests_equal
+from Rattle.to_mid.types use builder-Builder as Builder
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi, Rdx, Rsi
+from Rattle.x64_refinement.specs.Internal.Generic use routine_number, writing_tag
+from Rattle.x64_refinement.specs.Internal.Shapes use tag_bytes, tag_for
+from Rattle.x64_refinement.specs.Lemmas.Places.Arrangement use tag_for-shape
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-stored
+from RattleDenotation.Program use Program
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use negsuc
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLemmas.Memory use can_write, store_bytes
+from RattleLemmas.Proofs.Memory use store_bytes_inside, store_bytes_outside
+from RattleTables.Proofs.Lists use inspect
+from native.Bool use ltb
+from native.Nat use mod-mod
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## In line
+
+stores_any : {a b c d : Builder} (size tag : Word) (address : Addr) (done : Label)
+    → StoresIf a b Width.W32 size address tag done
+    → StoresIf b c Width.W64 size address tag done
+    → StoresIf c d Width.W8 size address tag done
+    → Branches a d done
+        (λ _. false)
+        (λ world regs it.
+          (is_common (operand regs size) ≡ true)
+          × (in_range (range (address_at world regs address) (operand regs size)) it ≡ true))
+        (λ world regs.
+          operand regs size < 2 ^ 64
+          × (is_common (operand regs size) ≡ true
+              → CanWrite world (address_at world regs address) (operand regs size)))
+        (λ _ regs _. is_common (operand regs size) ≡ false)
+        λ world regs _ new.
+          (is_common (operand regs size) ≡ true)
+          × (new ≡ store_bytes world.memory.at
+                (operand regs size)
+                (address_at world regs address)
+                (operand regs tag))
+stores_any size _ _ _ four eight one =
+    after_branching _ _ one
+      (after_branching
+        (λ _ regs now. (now ≡ regs) × ¬ (operand regs size ≡ 4) × ¬ (operand regs size ≡ 8)) _ eight
+        (branches_less (λ _ regs now. (now ≡ regs) × ¬ (operand regs size ≡ 4)) _ four
+          λ _ _ (small, can). record {
+            needs = (small, λ same. rw same at (can (grind_qf only same)));
+            may = λ _ (same, inside). rw same (refl, inside);
+            stays = λ _ _ stayed. stayed;
+            leaves = λ _ _ _ (same, wrote). rw same (refl, wrote);
+          })
+        λ _ _ _ (small, can) _ (is_now, differs). rw is_now (record {
+          needs = (small, λ same. rw same at (can (grind_qf only same)));
+          may = λ _ (same, inside). rw same (refl, inside);
+          stays = λ _ _ stayed. (stayed.0, differs, stayed.1);
+          leaves = λ _ _ _ (same, wrote). rw same (refl, wrote);
+        }))
+      λ _ _ _ (small, can) _ (is_now, differs, again). rw is_now (record {
+        needs = (small, λ same. rw same at (can (grind_qf only same)));
+        may = λ _ (same, inside). rw same (refl, inside);
+        stays = λ _ _ stayed. grind_qf only (differs, again, stayed.1);
+        leaves = λ _ _ _ (same, wrote). rw same (refl, wrote);
+      })
+
+is_above : (regs : Regs) (size : Word)
+    → operand regs size < 2 ^ 64
+    → Mid.test regs (Test.Int Cond.Ugt Width.W64 size (Word.Imm 8)) ≡ ltb 8 (operand regs size)
+unfolding compare
+is_above _ _ small = grind_qf only small
+
+mod _ (variant : ℕ) (world : World) (table : ℕ) where
+  abbrev pub is_other : Bool
+  is_other = test Cond.Eq Width.W64 (bits_at world (words_at world table) (negsuc 51) 2) variant
+
+  abbrev pub own_tag : ℕ
+  own_tag =
+      let words = words_at world table in
+      whole BinOp.Add
+        (whole BinOp.Sub (bits_at world words (negsuc 47) 8) (bits_at world words (negsuc 55) 2))
+        variant
+
+  abbrev pub Stores : Type 0
+  Stores = (is_common (size_at world table) ≡ true) × (is_other ≡ false)
+
+  abbrev pub Skips : Type 0
+  Skips = (size_at world table ≡ 0) ⊎ (HasWords (size_at world table) × (is_other ≡ true))
+
+  abbrev pub IsRare : Type 0
+  IsRare =
+      (8 < size_at world table)
+      ⊎ (HasWords (size_at world table)
+          × (is_other ≡ false)
+          × (is_common (size_at world table) ≡ false))
+
+  mod _ (pointer : ℕ) where
+    pub record CanTag : Type 0 where
+      pub tag : CanReadTag world table
+      pub bytes : Stores → CanWrite world (tag_at world table pointer) (size_at world table)
+
+    abbrev pub MayTag : (address : ℕ) → Type 0
+    MayTag address =
+        Stores
+        × (in_range (range (tag_at world table pointer) (size_at world table)) address ≡ true)
+
+    abbrev pub Tagged : (new : Bytes) → Type 0
+    Tagged new =
+        (Skips × (new ≡ world.memory.at))
+        ⊎ (Stores
+            × (new ≡ store_bytes world.memory.at (size_at world table) (tag_at world table pointer)
+                  own_tag))
+
+-- The routine writes these.
+abbrev is_rare : (size : ℕ) (tag : Option ℕ) → Bool
+is_rare size tag = ltb 8 size || (ltb 0 size && is_some tag && not (is_common size))
+
+written_is_within : (place : Range) (tag : Option ℕ) → written place tag ≤ place.size
+written_is_within _ (some _) = omega only
+written_is_within _ none = omega only
+
+mod _ {cache : Cache} {ty : Concrete} {world : World} {table : ℕ} (variant : ℕ)
+    (shown : ShowsTag cache ty world table)
+    (can : CanBuild (declared cache) ty variant × variant < 2 ^ 64) where
+  abbrev place : Range
+  place = tag_bytes (declared cache) ty
+
+  abbrev tag : Option ℕ
+  tag = tag_for (declared cache) ty variant
+
+  if_skipped :
+      Skips variant world table
+      → (written place tag ≡ 0) × (is_rare (size_at world table) tag ≡ false)
+  if_skipped (inl empty) =
+      (omega only (empty, shown.measures.if_plain, written_is_within place tag), rw empty)
+  if_skipped (inr (has_words, is_it)) =
+      rw ((shown.decodes has_words).skips variant can is_it) (refl, grind_qf only has_words)
+
+  if_stored :
+      Stores variant world table
+      → (tag ≡ some (own_tag variant world table % 256 ^ place.size))
+        × (is_rare (size_at world table) tag ≡ false)
+  if_stored (common, differs) =
+      ((shown.decodes (grind_qf only common)).writes variant can differs, grind_qf only common)
+
+  if_rare : IsRare variant world table → is_rare (size_at world table) tag ≡ true
+  if_rare (inl large) = grind_qf only large
+  if_rare (inr (has_words, differs, uncommon)) =
+      rw ((shown.decodes has_words).writes variant can differs)
+        (grind_qf only (has_words, uncommon))
+
+  rare_has_tag :
+      is_rare (size_at world table) tag ≡ true → 0 < place.size × (number : ℕ) × (tag ≡ some number)
+  rare_has_tag rare =
+      let has_bytes : 0 < place.size =
+        by_test (ltb 8 (size_at world table))
+          (λ large. (shown.measures.if_explicit (grind_qf only large)).0)
+          λ small. grind_qf only (rare, small, shown.measures.if_plain (grind_qf only small)) in
+      elim (inspect tag) [
+        | inl lacks ↦
+            let large : 8 < size_at world table = grind_qf only (rw lacks at rare) in
+            absurd (cc only (can.0.unless_tagged lacks, (shown.measures.if_explicit large).1))
+        | inr (number, found) ↦ (has_bytes, number, found)
+      ]
+
+stores_low : (size address n i : ℕ) (bytes : Bytes)
+    → i < size
+    → store_bytes bytes size address n (address + i) ≡ word_bytes (n % 256 ^ size) i
+stores_low size address n i bytes inside =
+    ap (λ (all : Bytes). all (address + i))
+      (stored-eq size address n (n % 256 ^ size) bytes (sym (mod-mod n (256 ^ size))))
+    ∙ word_bytes-stored size address _ i bytes inside
+
+is_own_tag : (declarations : Declarations) (ty : Concrete) (variant number : ℕ) (tag : Option ℕ)
+    → declarations.target ≡ x86_64
+    → tag_for declarations ty variant ≡ some number
+    → IsTagFor declarations ty variant tag
+    → tag ≡ some number
+is_own_tag _ _ _ _ _ _ found (inl same) = same ∙ found
+is_own_tag declarations ty variant _ _ is_for_x86 found (inr (shape, has_shape, _, lacks)) =
+    absurd
+      (cc only (found, lacks, tag_for-shape declarations is_for_x86 ty shape has_shape variant))
+
+mod _ (table pointer : Word) (variant : ℕ) (done : Label) where
+  abbrev pub Tags : (old new : Builder) (Also : World → Regs → Type 0) → Type 0
+  Tags old new Also =
+      Branches old new done (λ _. false)
+        (λ world regs. MayTag variant world (operand regs table) (operand regs pointer))
+        (λ world regs.
+          CanTag variant world (operand regs table) (operand regs pointer) × Also world regs)
+        (λ world regs _. IsRare variant world (operand regs table))
+        λ world regs _. Tagged variant world (operand regs table) (operand regs pointer)
+
+  abbrev pub AreEarly : Builder → Type 0
+  AreEarly early =
+      (is_earlier (count early) table ≡ true) × (is_earlier (count early) pointer ≡ true)
+
+  after_computing : {a b c : Builder} {Needs Then Also More : World → Regs → Type 0}
+      → AreEarly a
+      → ComputesWhen a b Needs Then
+      → Tags b c More
+      → ((world : World) (regs last : Regs)
+          → AreKept a b (λ _. false) regs last
+          → CanReadTag world (operand last table)
+          → Also world regs
+          → Needs world last × (Then world last → More world last))
+      → Tags a c Also
+  after_computing {a} {b} {More = More} there computes rest onward =
+      let table_is = λ (regs last : Regs) (kept : AreKept a b (λ _. false) regs last).
+        word_is_kept table there.0 (is_spared a a (omega only)) kept in
+      let pointer_is = λ (regs last : Regs) (kept : AreKept a b (λ _. false) regs last).
+        word_is_kept pointer there.1 (is_spared a a (omega only)) kept in
+      after_reckoning _ _ rest
+        (reckons_less _ _ (λ world _ last. More world last) (reckons_by_computing _ computes)
+          λ world regs (can, also).
+            (λ last kept _.
+                (onward world regs last kept (rw (table_is regs last kept) can.tag) also).0,
+              λ last kept.
+                (onward world regs last kept (rw (table_is regs last kept) can.tag) also).1))
+        λ _ regs now (can, _) kept more.
+          let same = table_is regs now kept in
+          let also = pointer_is regs now kept in
+          record {
+            needs = (rw (same, also) can, more);
+            may = λ _ may. rw (same, also) at may;
+            stays = λ _ _ rare. rw same at rare;
+            leaves = λ _ _ _ tagged. rw (same, also) at tagged;
+          }
+
+  unless_skipped : {a b c : Builder} {Also More : World → Regs → Type 0} (condition : Test)
+      → Writes a b (LeavesIf condition done)
+      → Tags b c More
+      → ((world : World) (regs : Regs)
+          → Also world regs
+          → (Mid.test regs condition ≡ true → Skips variant world (operand regs table))
+            × (Mid.test regs condition ≡ false → More world regs))
+      → Tags a c Also
+  unless_skipped condition leaves rest onward =
+      after_branching _ _ rest
+        (branches_less (λ _ regs now. (now ≡ regs) × (Mid.test regs condition ≡ false)) _
+          (leaves_if _ (λ _ _ _. ⊥) leaves)
+          λ world regs (_, also). record {
+            needs = tt;
+            may = λ _ never. absurd never;
+            stays = λ _ _ stayed. stayed;
+            leaves = λ _ _ _ (same, (_, holds)). inl ((onward world regs also).0 holds, same);
+          })
+        λ world regs _ (can, also) _ (is_now, fails). rw is_now (record {
+          needs = (can, (onward world regs also).1 fails);
+          may = λ _ may. may;
+          stays = λ _ _ rare. rare;
+          leaves = λ _ _ _ tagged. tagged;
+        })
+
+  mod _ (size words : Word) where
+    abbrev HasSize : World → Regs → Type 0
+    HasSize world regs = operand regs size ≡ size_at world (operand regs table)
+
+    abbrev IsPlain : World → Regs → Type 0
+    IsPlain world regs = HasSize world regs × HasWords (size_at world (operand regs table))
+
+    abbrev HasOwn : World → Regs → Type 0
+    HasOwn world regs =
+        IsPlain world regs
+        × (operand regs words ≡ words_at world (operand regs table))
+        × (is_other variant world (operand regs table) ≡ false)
+
+    stores_own : {a b c d e f g h i : Builder} (lowest first start tag : Word) (address : Addr)
+        → AreEarly a × (is_earlier (count a) size ≡ true) × (is_earlier (count a) words ≡ true)
+        → LoadsBits a b Width.W16 words (negsuc 55) lowest
+        → LoadsWord b c words (negsuc 47) first
+        → Gives c d start (λ regs. whole BinOp.Sub (operand regs first) (operand regs lowest))
+        → Gives d e tag (λ regs. whole BinOp.Add (operand regs start) variant)
+        → FindsTag e f table pointer address
+        → StoresIf f g Width.W32 size address tag done
+        → StoresIf g h Width.W64 size address tag done
+        → StoresIf h i Width.W8 size address tag done
+        → Tags a i HasOwn
+    stores_own {a} lowest first _ tag address (there, has_size, has_words) loads loads_first
+          subtracts adds finds four eight one =
+        let Can = λ (world : World) (regs : Regs).
+          CanReadTag world (operand regs table) × HasOwn world regs in
+        let Ready = λ (world : World) (regs : Regs).
+          HasOwn world regs
+          × (operand regs tag ≡ own_tag variant world (operand regs table))
+          × (address_at world regs address
+              ≡ tag_at world (operand regs table) (operand regs pointer)) in
+        let here = is_spared a a (omega only) in
+        after_computing there
+          (then_both Can (loading_bits Width.W16 words (negsuc 55) lowest loads)
+            (then_both Can (loading_bits Width.W64 words (negsuc 47) first loads_first)
+              (then_both Can (always _ subtracts)
+                (then_both Can (always _ adds) finds λ _ _ can. (tt, λ _. can.0.offset))
+                λ _ _ can. (tt, λ _. can))
+              λ _ _ can. (rw can.1.1 (can.0.words can.1.0.1).first, λ _. can))
+            λ _ _ can. (rw can.1.1 (can.0.words can.1.0.1).lowest, λ _. can))
+          (branches_less {Needs = λ world regs. _ × Ready world regs} _ _
+            (stores_any size tag address done four eight one)
+            λ world regs (can, ((plain, _, differs), is_tag, is_place)). record {
+              needs =
+                  rw (plain.0, is_place) (size_is_word world (operand regs table),
+                      λ common. can.bytes (common, differs));
+              may = λ _ may.
+                  let (common, inside) = rw (plain.0, is_place) at may in
+                  ((common, differs), inside);
+              stays = λ _ _ rare. inr (plain.1, differs, rw plain.0 at rare);
+              leaves = λ _ _ _ wrote.
+                  let (common, same) = rw (plain.0, is_place, is_tag) at wrote in
+                  inr ((common, differs), same);
+            })
+          λ world _ last kept can own.
+            let still : HasOwn world last =
+              rw (word_is_kept table there.0 here kept, word_is_kept size has_size here kept,
+                  word_is_kept words has_words here kept)
+                own in
+            ((can, still),
+              λ (is_lowest, (is_first, (less, (more, is_place)))).
+                (still, more ∙ rw (less, is_lowest, is_first, still.1), is_place))
+
+    pub tags_in_line :
+        {a b c d e f g h i j k l m n o p q : Builder} (other lowest first start tag : Word)
+        (address : Addr) (rare : Label)
+        → AreEarly a × (is_earlier (count c) size ≡ true) × (is_earlier (count f) words ≡ true)
+        → Writes a b Nothing
+        → FindsSize b c table size
+        → Writes c d (LeavesIf (is_equal size 0) done)
+        → Writes d e (LeavesIf (Test.Int Cond.Ugt Width.W64 size (Word.Imm 8)) rare)
+        → FindsWords e f table words
+        → LoadsBits f g Width.W16 words (negsuc 51) other
+        → Writes g h (LeavesIf (is_equal other variant) done)
+        → LoadsBits h i Width.W16 words (negsuc 55) lowest
+        → LoadsWord i j words (negsuc 47) first
+        → Gives j k start (λ regs. whole BinOp.Sub (operand regs first) (operand regs lowest))
+        → Gives k l tag (λ regs. whole BinOp.Add (operand regs start) variant)
+        → FindsTag l m table pointer address
+        → StoresIf m n Width.W32 size address tag done
+        → StoresIf n o Width.W64 size address tag done
+        → StoresIf o p Width.W8 size address tag done
+        → Writes p q (Binds rare)
+        → Tags a q λ _ _. Unit
+    tags_in_line {a} {b} {c} {e = e} {f} {h = h} other lowest first start tag address _
+          (there, has_size, has_words) idle measures if_empty if_large finds loads if_other
+          loads_lowest loads_first subtracts adds points four eight one binds =
+        let loading = loading_bits Width.W16 words (negsuc 51) other loads in
+        let grows : (count b ≤ count c) × (count c ≤ count e) × (count f ≤ count h) =
+          omega only ((computing_advances measures).0.registers, if_empty.grows, if_large.grows,
+            (computing_advances loading).0.registers, if_other.grows) in
+        let to_f = (computing_advances finds).0.registers in
+        let early : (later : Builder) → count a ≤ count later → AreEarly later = λ later more.
+          (still_there table _ _ more there.0, still_there pointer _ _ more there.1) in
+        let size_at_e = still_there size (count c) (count e) grows.1 has_size in
+        let Can = λ (world : World) (regs : Regs).
+          CanReadTag world (operand regs table) × HasWords (size_at world (operand regs table)) in
+        let HasOther = λ (world : World) (regs : Regs).
+          IsPlain world regs
+          × (operand regs words ≡ words_at world (operand regs table))
+          × (operand regs other ≡ bits_at world (operand regs words) (negsuc 51) 2) in
+        let if_plain : Tags e _ IsPlain =
+          after_computing (early e (omega only (idle.grows, grows)))
+            (then_both Can finds loading
+              λ _ _ can. (can.0.fields, λ is_words. rw is_words (can.0.words can.1).other))
+            (unless_skipped {Also = HasOther} (is_equal other variant) if_other
+              (stores_own lowest first start tag address
+                (early h (omega only (idle.grows, grows, to_f)),
+                  still_there size (count e) (count h) (omega only (grows, to_f)) size_at_e,
+                  still_there words (count f) (count h) grows.2 has_words)
+                loads_lowest loads_first subtracts adds points four eight one)
+              λ _ _ (plain, is_words, is_it).
+                (λ holds. inr (plain.1, rw (is_it, is_words) at holds),
+                  λ fails. (plain, is_words, rw (is_it, is_words) at fails)))
+            λ world _ last kept can plain.
+              let here = is_spared e e (omega only) in
+              let still : IsPlain world last =
+                rw (word_is_kept table (early e (omega only (idle.grows, grows))).0 here kept,
+                    word_is_kept size size_at_e here kept)
+                  plain in
+              ((can, still.1), λ (is_words, is_it). (still, is_words, is_it)) in
+        let HasBytes = λ (world : World) (regs : Regs).
+          HasSize world regs × 0 < size_at world (operand regs table) in
+        let if_any : Tags _ _ HasBytes =
+          forks_over _ _ false if_large if_plain binds λ world regs (can, (is_size, any)).
+            let tested =
+              is_above regs size (rw is_size (size_is_word world (operand regs table))) in
+            (λ fails. record {
+              needs = (can, (is_size, (any, grind_qf only (tested, fails, is_size))));
+              may = λ _ may. may;
+              stays = λ _ _ rare. rare;
+              leaves = λ _ _ _ tagged. tagged;
+            },
+              λ holds. inl (grind_qf only (tested, holds, is_size))) in
+        let measured : Tags b _ λ _ _. Unit =
+          after_computing (early b idle.grows) measures
+            (unless_skipped {Also = HasSize} (is_equal size 0) if_empty if_any λ world regs is_size.
+              let tested =
+                tests_equal regs size 0
+                  (omega only (is_size, size_is_word world (operand regs table))) in
+              (λ holds. inl (sym is_size ∙ tested.0 holds),
+                λ fails. (is_size, omega only (is_size, tested.1 fails))))
+            λ _ _ _ _ can _. (can.size, λ is_size. is_size) in
+        after_reckoning _ _ measured
+          (reckons_less _ _ (λ _ _ _. Unit) (reckons_nothing _ idle) λ _ _ _. (tt, λ _ _ _. tt))
+          λ _ _ _ (can, _) kept _.
+            let here = is_spared a a (omega only) in
+            let same = word_is_kept table there.0 here kept in
+            let also = word_is_kept pointer there.1 here kept in
+            record {
+              needs = (rw (same, also) can, tt);
+              may = λ _ may. rw (same, also) at may;
+              stays = λ _ _ rare. rw same at rare;
+              leaves = λ _ _ _ tagged. rw (same, also) at tagged;
+            }
+
+  -- ## Either way
+
+  pub writes_tag : {a b c d : Builder} (result : Word)
+      → AreEarly a
+      → variant < 2 ^ 64
+      → Tags a b (λ _ _. Unit)
+      → CallsInLine b c Routine.WriteTag [ table, pointer, Word.Imm variant ] result
+      → Writes c d (Binds done)
+      → WritesTag a d pointer table variant
+  writes_tag {a} {b} {c} {d} _ there is_word tags call binds =
+      let from_b = advances_then (writes_advance call.calls) (writes_advance binds) in
+      record {
+        advances = advances_then tags.advances from_b;
+        back = λ graph to before.
+            let (at_c, before_c, (is_jump, has_done)) = binds.back graph to before in
+            let (at_b, before_b, (number, is_row, is_line)) = call.calls.back graph at_c before_c in
+            let (from, earlier, steps) = tags.back graph at_b before_b in
+            (from, earlier,
+              λ it hosts now start ty.
+                let Goal = λ (declarations : Declarations).
+                  let place = tag_bytes declarations ty in
+                  let tag = tag_for declarations ty variant in
+                  CanBuild declarations ty variant
+                  → Transfers it (taken_by a) from to now (start + place.start) (written place tag)
+                      (λ regs bytes.
+                        IsTagged (cache_in it now.tables) pointer table start ty
+                          (world_at graph (ground_at it now) d.pieces bytes) regs)
+                      λ i found. found ≡ word_bytes (or_zero tag) i in
+                subst Goal (is_declared it) λ can. record {
+                  runs =
+                      λ points tree scope known _ First Then fits settled valid may apart ignores
+                          needs then rest.
+                        let cache = cache_in it now.tables in
+                        let place = tag_bytes (declared cache) ty in
+                        let tag = tag_for (declared cache) ty variant in
+                        let at = start + place.start in
+                        let ground = ground_at it now in
+                        let world = world_at graph ground d.pieces in
+                        let builds : CanBuild (declared cache) ty variant × variant < 2 ^ 64 =
+                          (can, is_word) in
+                        let shown : (regs : Regs) (bytes : Bytes)
+                            → First regs bytes
+                            → ShowsTag cache ty (world bytes) (operand regs table) =
+                          λ regs bytes first.
+                            shows_tag (needs regs bytes first)
+                              (shape_of_variant (declared cache) ty variant can.is_variant) in
+                        let low : (own : ℕ)
+                            → tag ≡ some own
+                            → 0 < place.size
+                            → at + place.size < 2 ^ 64 =
+                          λ _ found any.
+                            omega only
+                              (any, ((rw found at may) (place.size - 1) (omega only any)).1) in
+                        let placed : (regs : Regs) (bytes : Bytes)
+                            → First regs bytes
+                            → Stores variant (world bytes) (operand regs table)
+                            → (size_at (world bytes) (operand regs table) ≡ written place tag)
+                              × (tag_at (world bytes) (operand regs table) (operand regs pointer)
+                                  ≡ at)
+                              × (at + written place tag < 2 ^ 64) =
+                          λ regs bytes first stores.
+                            let shows = shown regs bytes first in
+                            let found = (if_stored variant shows builds stores).0 in
+                            let (is_size, any, is_place) =
+                              is_placed start shows (λ any. omega only (low _ found any))
+                                stores.0 in
+                            rw (found, (needs regs bytes first).is_at.is_address)
+                              (is_size, is_place, low _ found any) in
+                        let steps_from = λ (regs : Regs) (bytes : Bytes) (first : First regs bytes).
+                          steps ground d.pieces to regs bytes from_b.pieces
+                            (hosted_scratch hosts scope fits.0 settled valid) has_done
+                            (needs regs bytes first).are_bytes
+                            (record {
+                              tag = (shown regs bytes first).can_read;
+                              bytes = λ stores.
+                                  let (is_size, is_place, ends) = placed regs bytes first stores in
+                                  rw (is_size, is_place) (ends, λ i inside. (may i inside).0);
+                            },
+                              tt) in
+                        let is_apart : (address : ℕ)
+                            → in_range (range at (written place tag)) address ≡ true
+                            → ¬ ((base it + scope.depth ≤ address) × address < base it + a.depth) =
+                          λ address inside taken.
+                            let offset : (address - at < written place tag)
+                                × (at + (address - at) ≡ address) =
+                              grind_qf only inside in
+                            apart _ offset.0 (rw offset.1 (omega only (taken, fits))) in
+                        let Is = λ (taken : Bool).
+                          (regs : Regs) (bytes : Bytes)
+                          → First regs bytes
+                          → is_rare (size_at (world bytes) (operand regs table)) tag ≡ taken in
+                        let in_line = λ (common : Is false).
+                          let part =
+                            hosts_part hosts a b (omega only, from_b.registers, from_b.depth) in
+                          by_steps {it = it} {points = points} {now = now} {tree = tree}
+                            (subst⁻¹ (λ whole. StepsOn whole ground from to First Then)
+                              hosts.has_graph
+                              λ regs bytes first.
+                                let shows = shown regs bytes first in
+                                let within : (address : ℕ)
+                                    → MayTag variant (world bytes) (operand regs table)
+                                        (operand regs pointer) address
+                                    → in_range (range at (written place tag)) address ≡ true =
+                                  λ _ (stores, inside).
+                                    let (is_size, is_place, _) = placed regs bytes first stores in
+                                    rw (is_size, is_place) at inside in
+                                steps_on {f = meaning (MidGraph.graph (func_of graph))}
+                                  {Second = IsAtIn ground.base to Then}
+                                  (λ _ new ended. elim ended [
+                                    | inl (_, _, (_, (_, rare))) ↦ absurd (
+                                        cc only (common regs bytes first,
+                                          if_rare variant shows builds rare))
+                                    | inr (last, is_at, (spares, tagged)) ↦ leads_now (last, is_at,
+                                        then regs bytes last new first
+                                          (hosted_changes part scope fits.0 spares _ within)
+                                          (hosted_leaves part scope fits.0 spares now
+                                            λ address may_tag.
+                                              is_apart address (within address may_tag))
+                                          λ i inside. elim tagged [
+                                            | inl (skips, _) ↦ absurd (
+                                                omega only (inside,
+                                                  (if_skipped variant shows builds skips).0))
+                                            | inr (stores, same) ↦
+                                                let (is_size, is_place, _) =
+                                                  placed regs bytes first stores in
+                                                let found =
+                                                  (if_stored variant shows builds stores).0 in
+                                                rw (same, is_size, is_place, found)
+                                                  (stores_low place.size at _ i bytes
+                                                    (rw found at inside))
+                                          ])
+                                  ])
+                                  _ (steps_from regs bytes first))
+                            (rest now.steps) in
+                        let Since : Facts = λ last bytes.
+                          (regs : Regs) × First regs bytes × AreKept a b (λ _. false) regs last in
+                        let calling = λ (rare : Is true).
+                          at_call {it = it} {now = now} {Holds = Since} number
+                            [ table, pointer, Word.Imm variant ] [ call.register.id ] at_c
+                            λ last bytes (regs, first, kept) running.
+                              let tagged = needs regs bytes first in
+                              let (any, own, found) =
+                                rare_has_tag variant (shown regs bytes first) builds
+                                  (rare regs bytes first) in
+                              let here = is_spared a a (omega only) in
+                              let is_start : operand last pointer ≡ start =
+                                omega only (word_is_kept pointer there.1 here kept,
+                                  tagged.is_at.is_address, low own found any) in
+                              let same =
+                                ap (λ (program : Program). program.declarations)
+                                  it.call.scene.host.has_table_runtime.data_agree.has_program in
+                              let can_write_at : (address : ℕ)
+                                  → at ≤ address
+                                  → address < at + place.size
+                                  → can_write (held_at it.call.frame now address) ≡ true =
+                                λ address above below.
+                                  let is_at : at + (address - at) ≡ address = omega only above in
+                                  let can_write_it =
+                                    (rw found at may) (address - at) (omega only (above, below)) in
+                                  grind_qf only (rw is_at at can_write_it.0) in
+                              let in_call = is_running (steady (reader_of it) settled) in
+                              by_writing_tag (this it) points false now bytes known.slots number _ _
+                                ty (operand last table) (operand last pointer) variant
+                                (is_sent_exactly _ (Runtime.Table (routine_number writing_tag))
+                                  [ Rdi, Rsi, Rdx ] [ Rax ]
+                                  (rw (names_callee hosts number ∙ is_row) (refl, refl, refl)) _
+                                  refl)
+                                settled.is_laid_out (it.call.site.callee, in_call.0, in_call.1)
+                                (rw (word_is_kept table there.0 here kept) tagged.is_at.is_laid_out)
+                                (rw (← same) can.is_variant) (rw (← same) any)
+                                (rw (← same, is_start) can_write_at)
+                                λ steps results new _ wrote.
+                                  let final = assign last [ call.register.id ] results in
+                                  let seen : Bytes = λ address.
+                                    cond (is_spill it.call.frame address) (bytes address)
+                                      (new address) in
+                                  let is_own =
+                                    is_own_tag (declared cache) ty variant own wrote.tag
+                                      tagged.is_seen.is_for_x86 found
+                                      (rw (← same) at wrote.is_tag) in
+                                  let stored : (address : ℕ)
+                                      → is_spill it.call.frame address ≡ false
+                                      → new address ≡ store_bytes bytes place.size at own address =
+                                    λ address is_seen.
+                                      (rw (← same, is_start, is_own) at
+                                        (wrote.writes address is_seen))
+                                      ∙ ap (λ (all : Bytes). all address)
+                                          (sym (stored-eq place.size at own own bytes refl)) in
+                                  let spares : Spares a d (base it) graph.area (λ _. false)
+                                      (λ address. in_range (range at place.size) address ≡ true)
+                                      regs bytes final seen =
+                                    record {
+                                      registers = λ register outside _.
+                                          assign_other last [ call.register.id ] results register
+                                            (omega only (outside, call.is_next,
+                                                tags.advances.registers, binds.grows),
+                                              tt)
+                                          ∙ kept.each register
+                                              (omega only (outside, from_b.registers)) refl;
+                                      memory = λ address.
+                                          by_test (is_spill it.call.frame address)
+                                            (λ spilled. inl (rw spilled refl))
+                                            λ is_seen.
+                                              by_test (in_range (range at place.size) address)
+                                                (λ inside. inr (inr inside))
+                                                λ outside. inl (
+                                                  rw is_seen (
+                                                    stored address is_seen
+                                                    ∙ store_bytes_outside bytes _ at own address
+                                                        (grind_qf only outside)));
+                                      are_bytes = λ address.
+                                          by_test (is_spill it.call.frame address)
+                                            (λ spilled. rw spilled (tagged.are_bytes address))
+                                            λ is_seen. rw is_seen (wrote.are_bytes address);
+                                    } in
+                                  after_call false final new
+                                    (as_code is_jump (
+                                      by_jump done.id (hosts_block hosts done to has_done)
+                                        (rest steps)))
+                                    (ignores final seen new wrote.are_bytes
+                                      (λ _ is_seen. rw is_seen refl)
+                                      (then regs bytes final seen first
+                                        (hosted_changes hosts scope fits.0 spares _
+                                          λ _ inside. rw found inside)
+                                        (hosted_leaves hosts scope fits.0 spares now
+                                          λ address inside. is_apart address (rw found inside))
+                                        λ i early.
+                                          let inside : i < place.size = rw found at early in
+                                          let is_seen =
+                                            (write_is_granted (this it) now (at + i) (
+                                              can_write_at _ (omega only) (omega only inside))).0 in
+                                          rw (is_seen, found)
+                                            (stored _ is_seen
+                                              ∙ store_bytes_inside bytes _ at own i inside)))
+                                    running in
+                        let by_routine = λ (rare : Is true).
+                          by_steps {it = it} {points = points} {now = now} {tree = tree}
+                            (subst⁻¹ (λ whole. StepsOn whole ground from at_b First Since)
+                              hosts.has_graph
+                              λ regs bytes first.
+                                let shows = shown regs bytes first in
+                                steps_on {f = meaning (MidGraph.graph (func_of graph))}
+                                  {Second = IsAtIn ground.base at_b Since}
+                                  (λ _ _ ended. elim ended [
+                                    | inl (last, is_at, (kept, (same, _))) ↦
+                                        leads_now (last, is_at, rw same (regs, first, kept))
+                                    | inr (_, _, (_, inl (skips, _))) ↦ absurd (
+                                        cc only (rare regs bytes first,
+                                          (if_skipped variant shows builds skips).1))
+                                    | inr (_, _, (_, inr (stores, _))) ↦ absurd (
+                                        cc only (rare regs bytes first,
+                                          (if_stored variant shows builds stores).1))
+                                  ])
+                                  _ (steps_from regs bytes first))
+                            (as_code is_line (calling rare)) in
+                        record {
+                          goes = λ running. seeing (this it) settled.is_laid_out λ sees.
+                              (learning_table table ty sees.are_tables
+                                  (λ regs bytes first. (needs regs bytes first).is_at.is_laid_out.0)
+                                  λ own is_own.
+                                    let size = known_size now.tables.view own in
+                                    let is_so =
+                                      λ (taken : Bool) (same : is_rare size tag ≡ taken)
+                                          (regs : Regs) (bytes : Bytes) (first : First regs bytes).
+                                        ap (λ n. is_rare n tag)
+                                          ((shown regs bytes first).is_known
+                                            ∙ ap (known_size now.tables.view)
+                                                (is_own regs bytes first))
+                                        ∙ same in
+                                    either_way (is_rare size tag)
+                                      (λ rare. by_routine (is_so true rare))
+                                      λ common. in_line (is_so false common)).goes
+                                running;
+                        };
+                });
+      }

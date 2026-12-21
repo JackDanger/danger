@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of a statement while `pack.rt` writes its bodies.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body, body_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.types use rvalue-Operand as Operand, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Homes use AreHoused
+from Rattle.specializer.specs.Internal.Packing use
+    AreArmsTo, AreBefore, CanWriteAt, CanWriteIn, GivesLocal, Goes, IsBodyTo, IsClosedAt, IsInBody,
+    IsOneTo, IsOperandFor, IsPast, State, Stays, WritesBody, WritesCompound, mark, state_of
+from Rattle.specializer.specs.Internal.Tables use op_of
+from Rattle.specializer.specs.Internal.Terms.Steps use IsWrittenType, Writes, WritesAs
+from Rattle.specializer.specs.Internal.Terms.Table use graph_of
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.PackPacker use Packer
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, code-Instruction as Instruction, pack-nesting-Open as Open,
+    pack-nesting-Switch as Own-Switch
+use Rattle.specializer_passes.specs.Packing as New
+from Rattle.specializer_passes.specs.Packing use Packing
+from Rattle.specializer_rules.specs.Source use closes, opens
+use RattleLanguage.Syntax as Mir
+from RattleSpecializer.Code use Op
+from std.Bool use false, true
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- ## Arms
+
+abbrev pub arms_before : List Arm → Mir.Arms → Mir.Arms
+arms_before [] rest = rest
+arms_before (arm ∷ more) rest = Mir.arm arm.keys (body_of arm.body) (arms_before more rest)
+
+mod _ (store : Store) (code : Code) (row : Instruction) (own : ℕ) (targets : List ℕ) where
+  -- `from` is where the first arm's body starts.
+  abbrev pub Switch :
+      (from next : ℕ) (old new : State) (IsKind : Type 0) → (Packing → Type 0) → Type 1
+  Switch from next old new IsKind = Goes store code (mark from from) (mark next next) old new λ it.
+      IsInBody it own row (λ op. op ≡ Op.switch)
+      × IsKind
+      × AreBefore own targets
+      × (from ≡ suc (suc own))
+
+  -- The first `count` arms have been written.
+  abbrev pub HasArms : (from here count : ℕ) (old new : State) → List Arm → Type 1
+  HasArms from here count old new arms = Switch from here old new (0 < row.c) λ it.
+      (from ≤ here)
+      × ((left next : ℕ) (rest : Mir.Arms)
+          → New.WritesArms it targets (row.c + count) left here next rest
+          → New.WritesArms it targets row.c (count + left) from next (arms_before arms rest))
+
+-- ## Bodies and statements
+
+pub record Now : Type 0 where
+  pub terms : Terms
+  pub graph : Graph
+  pub p : Packer
+  pub position : ℕ
+
+abbrev pub now : Terms → Graph → Packer → (position : ℕ) → Now
+now terms graph p position = record { terms = terms; graph = graph; p = p; position = position }
+
+abbrev pub state_at : Now → State
+state_at it = state_of it.terms it.graph it.p
+
+mod _ (store : Store) where
+  abbrev pub IsHousedAt : Now → Type 0
+  IsHousedAt it = AreHoused store it.p.packing it.p.homes.values it.position
+
+  abbrev pub IsSetAt : Now → Type 1
+  IsSetAt it = CanWriteIn store it.terms it.p it.graph λ frame. frame.parameter_count ≤ it.position
+
+  pub record WroteBody (old new : Now) (body : Body) : Type 1 where
+    pub housed : IsHousedAt new
+    pub ends :
+        (end : ℕ) → IsBodyTo store old.p old.position end → IsPast store old.p end new.position
+    pub stays : Stays old.p new.p
+    pub writes :
+        WritesBody store old.terms new.terms old.graph new.graph old.p new.p old.position
+          new.position body
+
+  -- `old` is at the row that opens the statement.
+  mod _ (row : Instruction) (old : Now) where
+    pub record CanOpen : Type 1 where
+      pub set : CanWriteAt store old.terms old.p old.graph row old.position
+      pub kind : (opens (op_of row.op) ≡ true) × (closes (op_of row.op) ≡ false)
+      pub nests : (next : ℕ) × IsOneTo store old.p old.position next
+      pub housed : IsHousedAt old
+
+    pub record WroteStatement (new : Now) : Type 1 where
+      pub housed : IsHousedAt new
+      pub ends : (next : ℕ) → IsOneTo store old.p old.position next → new.position ≡ next
+      pub stays : Stays old.p new.p
+      pub writes :
+          WritesCompound store old.terms new.terms old.graph new.graph old.p new.p row old.position
+            (old.position + 1)
+            new.position
+            λ op. (opens op ≡ true) × (closes op ≡ false)
+
+    abbrev pub at_first_arm : Now
+    at_first_arm = record old { position = old.position + 1 + 1 }
+
+    abbrev pub Tests : Operand → Type 0
+    Tests test = (op_of row.op ≡ Op.switch) × IsOperandFor store old.p.homes.values row.a test
+
+    -- `start` is where the body that it waits for starts.
+    mod _ (start : Now) where
+      pub record InStorage (pointer : ℕ) (ty : Ty) : Type 1 where
+        pub kind : op_of row.op ≡ Op.storage
+        pub position : start.position ≡ old.position + 1
+        pub graph : start.graph ≡ old.graph
+        pub stays : Stays old.p start.p
+        pub middle : Terms
+        pub gives :
+            GivesLocal old.terms middle old.p.homes.values start.p.homes.values old.p.locals
+              start.p.locals old.position row.ty pointer
+        pub steps :
+            WritesAs middle start.terms row.c
+              λ d. IsWrittenType d (graph_of start.terms) start.terms.output row.c (ty_of ty)
+        pub writes : Writes middle start.terms
+
+      pub record InScope (op : Op) : Type 1 where
+        pub kind : op_of row.op ≡ op
+        pub is : start ≡ record old {
+          p.scopes = old.p.scopes ++ [ old.position ];
+          position = old.position + 1;
+        }
+
+      pub record OnTrue (test : Operand) : Type 1 where
+        pub tests : Tests test × (row.c ≡ 0)
+        pub is : start ≡ at_first_arm
+
+      pub record OnFalse (test : Operand) (on_true : Body) : Type 1 where
+        pub tests : Tests test × (row.c ≡ 0)
+        pub first : WroteBody at_first_arm start on_true
+
+      pub record InArm (it : Own-Switch) : Type 1 where
+        pub tests : Tests it.test × (0 < row.c)
+        pub keys : (it.keys.start ≡ row.c) × (it.keys.len ≡ row.b - 1) × (it.done ≤ it.keys.len)
+        pub stays : Stays old.p start.p
+        pub arms :
+            HasArms store old.p.packing row old.position
+              (reverse old.p.scopes)
+              at_first_arm.position start.position it.done
+              (state_at old)
+              (state_at start)
+              it.arms
+        pub nests : (next : ℕ)
+            → IsOneTo store old.p old.position next
+            → AreArmsTo store start.p (row.b - it.done) start.position next
+
+      abbrev pub Awaits : Open → Type 1
+      Awaits (Open.Storage pointer ty) = InStorage pointer ty
+      Awaits Open.Block = InScope Op.block
+      Awaits Open.Loop = InScope Op.loop
+      Awaits (Open.OnTrue test) = OnTrue test
+      Awaits (Open.OnFalse test on_true) = OnFalse test on_true
+      Awaits (Open.Arm it) = InArm it
+
+      pub record IsOpen (statement : Open) : Type 1 where
+        pub awaits : Awaits statement
+        pub set : IsSetAt start
+        pub closed : (end : ℕ) × IsClosedAt store start.p start.position end
+        pub housed : IsHousedAt start
+        pub outer : start.p.writer.body ≡ old.p.writer.body
+
+  -- How an open statement came by the body that it waited for.
+  pub record HasBody (p : Packer) (statement : Open) (body : Body) : Type 1 where
+    pub row : Instruction
+    pub old : Now
+    pub start : Now
+    pub terms : Terms
+    pub graph : Graph
+    pub position : ℕ
+    pub can : CanOpen row old
+    pub is_open : IsOpen row old start statement
+    pub wrote : WroteBody start (now terms graph p position) body
+    pub outer : p.writer.body ≡ old.p.writer.body
+
+abbrev pub Continues : {store : Store} {old : Packer} {statement : Open} {body : Body}
+    → HasBody store old statement body
+    → (new : Packer) → Option Open
+    → Type 1
+Continues {store} it new None =
+    WroteStatement store it.row it.old (now it.terms it.graph new it.position)
+Continues {store} it new (Some more) =
+    IsOpen store it.row it.old (now it.terms it.graph new it.position) more

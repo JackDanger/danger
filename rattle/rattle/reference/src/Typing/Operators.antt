@@ -1,0 +1,290 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Literals, operators and casts. An operator is built in on scalars, and otherwise calls a trait.
+
+from Prim.Native.String use ◌++◌ as ◌+ˢ◌
+from Rattle.body.specs.Types use shared, unique
+use Rattle.syntax.specs.Literals as Token
+from Rattle.syntax.specs.Lookahead use same_kind, spelled
+from Rattle.syntax.types use token-TokenKind as TokenKind
+from RattleIeee.Float use binary64
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, UnaryOp
+from RattleReference.Names.Bindings use primitive_types
+from RattleReference.Names.Items use a_data_type, item, lang
+from RattleReference.Names.Queries use lang_bound, member
+from RattleReference.Prelude use
+    Bool, List, Option, String, Text, [], all, attempt, expect, false, find, invalid, is_empty,
+    is_some, length, map, no_fuel, none, not, only_if, pure, require, some, spells, suc, take, text,
+    true, try_map, unwrap_or, when, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Traits use ParamEnv, fresh
+from RattleReference.Types use
+    Range, Ty, any_float, any_integer, array_ty, bool, char, fuel, head, is_unknown, leaf, node,
+    of_char, of_named, of_number, of_pointer, of_scalar, of_tuple, reference_ty, same, u8, unit,
+    usize
+from RattleReference.Typing.Literals use
+    code_point, decimal, is_float, is_integer, is_pointer, is_scalar, is_unsized, unescaped
+from RattleReference.Typing.Tree use
+    Expr, absent, adjusted, apply, assign, binary, bind, binding, block, by_value, bytes, call,
+    cast, comparison, cons, construct, construction, deref, discard, do_finally, fraction,
+    from_many, labeled, literal, local, nil, operation, present, promoted, to_many, truth, type_of,
+    unary, variant, wild
+mod Operators (env : ParamEnv) where
+from RattleReference.Typing.Coercions env use
+    adjust, as_reference, borrow, borrow_as_slice, coerce, coerced, autoderef
+from RattleReference.Typing.Rules env use
+    new_number, Checker, Rule, associated, equate, falls_back, inferred, known, known_type, needs,
+    solver, unknown
+
+abbrev number_type : Range → (default : Mir.Ty) (suffix : Text) → Rule Ty
+number_type range default [] = do
+  τ ← solver (fresh range)
+  falls_back τ (leaf (of_scalar default))
+  pure τ
+number_type _ _ suffix = do
+  pure (← expect "no such suffix" (find (λ it. spells it.0 suffix) primitive_types)).1
+
+abbrev byte_array : (written : Text) → Rule Expr
+byte_array written = do
+  let contents = unescaped 0 written
+  let τ = array_ty u8 (leaf (of_number (length contents)))
+  pure (operation τ (promoted (← new_number)) [ literal τ (bytes contents) ])
+
+abbrev pub literal_of : (is_negative : Bool) (token : Text) → Rule Expr
+literal_of is_negative token = elim (Token.literal_value token) [
+  | some (Token.bool value) ↦
+      require (not is_negative) "a `bool` has no sign" >> pure (literal bool (truth value))
+  | some (Token.byte n) ↦
+      pure (literal (leaf (of_scalar (Mir.int Mir.u8))) (fraction is_negative n 1))
+  | some (Token.integer n suffix) ↦ do
+    pure (literal (← number_type any_integer (Mir.int Mir.i32) suffix) (fraction is_negative n 1))
+  | some (Token.float digits suffix) ↦ do
+    τ ← number_type any_float (Mir.float binary64) suffix
+    require (is_float τ) "no such suffix" >> pure (literal τ (decimal is_negative digits))
+  | some (Token.char it) ↦ pure (literal char (fraction false (code_point (unescaped 0 it)) 1))
+  | some (Token.byte_string it) ↦ do pure (borrow adjusted shared (← byte_array it))
+  | some (Token.string it) ↦ do
+    let τ = leaf (of_named (lang env.items "ref_str"))
+    pure (construction τ 0 [ borrow_as_slice shared u8 (← byte_array it) ])
+  | _ ↦ invalid "an unsupported literal"
+]
+
+pub record Operator : Type 0 where
+  pub symbol : String
+  pub built_in : BinaryOp
+  pub trait : String
+  pub method : String
+
+abbrev operator : String → BinaryOp → (trait method : String) → Operator
+operator symbol op trait method = record {
+  symbol = symbol;
+  built_in = op;
+  trait = trait;
+  method = method;
+}
+
+abbrev arithmetic : List Operator
+arithmetic = [ operator "+" (Mir.add Mir.strict) "add" "add",
+    operator "-" (Mir.sub Mir.strict) "sub" "sub", operator "*" (Mir.mul Mir.strict) "mul" "mul",
+    operator "/" (Mir.div Mir.strict) "div" "div", operator "%" (Mir.rem Mir.strict) "rem" "rem",
+    operator "<<" (Mir.shl Mir.strict) "shl" "shl", operator ">>" (Mir.shr Mir.strict) "shr" "shr",
+    operator "&" Mir.bit_and "bit_and" "bitand", operator "|" Mir.bit_or "bit_or" "bitor",
+    operator "^" Mir.bit_xor "bit_xor" "bitxor" ]
+
+abbrev assignments : List Operator
+assignments =
+    map
+      (λ (it : Operator).
+        operator (it.symbol +ˢ "=") it.built_in (it.trait +ˢ "_assign") (it.method +ˢ "_assign"))
+      arithmetic
+
+abbrev comparisons : List Operator
+comparisons = [ operator "==" Mir.eq "partial_eq" "eq", operator "!=" Mir.ne "partial_eq" "ne",
+    operator "<" Mir.lt "partial_ord" "lt", operator "<=" Mir.le "partial_ord" "le",
+    operator ">" Mir.gt "partial_ord" "gt", operator ">=" Mir.ge "partial_ord" "ge" ]
+
+abbrev operator_for : TokenKind → List Operator → Option Operator
+operator_for token = find λ it. same_kind token (spelled it.symbol)
+
+-- A call of a method of one of core's traits.
+abbrev pub call_core : Ty → (trait method : String) (arguments : List Ty) → List Expr → Rule Expr
+call_core τ trait method arguments operands = do
+  it ← expect "core lacks a method" (member env.items (lang env.items trait) (text method))
+  pure (operation τ (call it.id arguments) operands)
+
+-- An operand of unknown type is taken to be a scalar.
+abbrev is_overloaded : Expr → Rule Bool
+is_overloaded value = known (type_of value) >>= λ τ. pure (not (is_scalar τ || is_unknown τ))
+
+-- Arithmetic reads a number through a `&`.
+abbrev as_number : Expr → Rule Expr
+as_number value = do
+  pure (elim (← known (type_of value)) [
+    | reference_ty shared σ ↦ if is_scalar σ then adjust σ deref value else value
+    | _ ↦ value
+  ])
+
+-- The right operand is coerced only if the trait's impls leave it one type.
+abbrev overloaded_operand : Operator → (left : Expr) → Checker → Rule (List Ty × Expr)
+overloaded_operand it left right = do
+  σ ← unknown
+  needs [ lang_bound env.items it.trait [ type_of left, σ ] ]
+  pure ([ type_of left, σ ], (← coerced σ right))
+
+-- Only a shift's amount has a type of its own.
+abbrev scalar_operand : BinaryOp → (left : Expr) → Checker → Rule Expr
+scalar_operand (Mir.shl _) _ right = inferred right >>= as_number
+scalar_operand (Mir.shr _) _ right = inferred right >>= as_number
+scalar_operand _ left right = inferred right >>= as_number >>= coerce (type_of left)
+
+abbrev calculate : Operator → (left : Expr) → Checker → Rule Expr
+calculate it left right = do
+  if not (← is_overloaded left)
+      then do
+        pure (
+            operation (type_of left) (binary it.built_in)
+              [ left, (← scalar_operand it.built_in left right) ])
+      else do
+        (types, other) ← overloaded_operand it left right
+        τ ← associated "Output" (lang_bound env.items it.trait types)
+        call_core τ it.trait it.method types [ left, other ]
+
+abbrev calculate_in_place : Operator → (left : Expr) → Checker → Rule Expr
+calculate_in_place it left right = do
+  if not (← is_overloaded left)
+      then do
+        pure (
+            operation unit (assign (some it.built_in))
+              [ left, (← scalar_operand it.built_in left right) ])
+      else do
+        (types, other) ← overloaded_operand it left right
+        call_core unit it.trait it.method types [ borrow adjusted unique left, other ]
+
+-- A slice, a `str` or a `&mut` is compared as a `&`.
+abbrev as_comparable : Expr → Rule Expr
+as_comparable value = known (type_of value) >>= λ τ. pure (elim (as_reference τ) [
+  | some (_, σ) ↦ borrow adjusted shared (adjust σ deref value)
+  | none ↦ if is_unsized τ then borrow adjusted shared value else value
+])
+
+-- References are peeled in pairs.
+abbrev peeled : (depth : ℕ) (left right : Expr) → Rule (Expr × Expr)
+peeled zero _ _ = no_fuel
+peeled (suc depth) left right = try_map [ left, right ] (λ it. known (type_of it)) >>= elim [
+  | [ reference_ty _ σ, reference_ty _ τ ] ↦
+      peeled depth (adjust σ deref left) (adjust τ deref right)
+  | _ ↦ do pure ((← as_comparable left), (← as_comparable right))
+]
+
+-- A list or a text, as a `&[T]` or a `&str`.
+abbrev as_view : Expr → Rule Expr
+as_view value = do
+  found ← autoderef value λ place. known_type place >>= λ τ. pure (elim τ [
+    | array_ty element _ ↦ some (borrow_as_slice shared element place)
+    | other ↦ only_if (is_unsized other) (borrow adjusted shared place)
+  ])
+  expect "mismatched types" found
+
+abbrev at_one_type : (left right : Expr) → Rule (List Expr)
+at_one_type left right = equate (type_of left) (type_of right) >> pure [ left, right ]
+
+-- Only `==` and `!=` take two forms of a list or a text.
+abbrev compared : Operator → (left : Expr) → Checker → Rule (List Expr)
+compared it left right = do
+  if not (← is_overloaded left) then (do pure [ left, (← coerced (type_of left) right) ]) else do
+    (first, second) ← inferred right >>= as_comparable >>= peeled fuel left
+    elim (← attempt (at_one_type first second)) [
+      | some operands ↦ pure operands
+      | none ↦ do
+        require (spells it.trait (text "partial_eq")) "mismatched types"
+        at_one_type (← as_view first) (← as_view second)
+    ]
+
+-- It becomes a call, if it needs to, in `finish_operation`.
+abbrev compare : Operator → (left : Expr) → Checker → Rule Expr
+compare it left right = do
+  operands ← compared it (← as_comparable left) right
+  pure (operation bool (comparison it.built_in it.trait it.method) operands)
+
+-- `(a, b) = e` is `{ let (x, y) = e; a = x; b = y; }`.
+abbrev assignment : (steps : ℕ) (left right : Expr) → Rule Expr
+assignment zero _ _ = no_fuel
+assignment (suc steps) (apply (node of_tuple types) (construct _ fields _) places) right = do
+  named ← try_map (from_many places) λ place. do pure {A = Expr × ℕ} (place, (← new_number))
+  let patterns = map (λ (place, x). binding (type_of place) x by_value (wild (type_of place))) named
+  each ← try_map named λ (place, x). assignment steps place (local (type_of place) x)
+  let first = bind (variant (node of_tuple types) 0 fields (to_many patterns)) right absent
+  pure (block unit (to_many (first ∷ map discard each)) absent)
+assignment _ left right = pure (operation unit (assign none) [ left, right ])
+
+abbrev pub infix_operation : TokenKind → (left : Expr) → Checker → Rule Expr
+infix_operation token left right =
+    elim (map (operator_for token) [ comparisons, arithmetic, assignments ]) [
+      | some it ∷ _ ↦ compare it left right
+      | _ ∷ some it ∷ _ ↦ do calculate it (← as_number left) right
+      | [ _, _, some it ] ↦ calculate_in_place it left right
+      | _ ↦ coerced (type_of left) right >>= assignment fuel left
+    ]
+
+abbrev prefix_by : UnaryOp → (trait : String) → Expr → Rule Expr
+prefix_by op trait value = do
+  σ ← known_type value
+  if is_scalar σ then pure (operation σ (unary op) [ value ]) else do
+    call_core (← associated "Output" (lang_bound env.items trait [ σ ])) trait trait [ σ ] [ value ]
+
+abbrev pub prefix_operation : TokenKind → Expr → Rule Expr
+prefix_operation TokenKind.Minus value = as_number value >>= prefix_by Mir.neg "neg"
+prefix_operation _ value = as_number value >>= prefix_by Mir.not "not"
+
+abbrev is_literal : Expr → Bool
+is_literal (literal _ _) = true
+is_literal (apply _ (unary _) (cons operand nil)) = is_literal operand
+is_literal (block _ _ (present last)) = is_literal last
+is_literal (labeled _ _ body) = is_literal body
+is_literal (do_finally _ body _) = is_literal body
+is_literal _ = false
+
+-- A cast types a literal. It tells inference nothing else until every fallback has been taken.
+abbrev pub begin_cast : Ty → Expr → Rule Expr
+begin_cast to value = do
+  let wanted : Ty = elim (head to) [
+    | of_pointer _ ↦ usize
+    | of_scalar _ ↦ to
+    | of_char ↦ u8
+    | _ ↦ unit
+  ]
+  _ ← attempt (when (is_literal value) (equate (type_of value) wanted))
+  pure (operation to cast [ value ])
+
+abbrev is_fieldless_enum : Ty → Bool
+is_fieldless_enum τ = elim (head τ) [
+  | of_named id ↦ elim (item env.items id).kind [
+    | a_data_type true variants ↦ all (λ it. is_empty it.fields) variants
+    | _ ↦ false
+  ]
+  | _ ↦ false
+]
+
+abbrev can_cast : (from to : Ty) → Bool
+can_cast from to =
+    all (λ τ. is_integer τ || is_float τ) [ from, to ]
+    || ((same from bool || is_fieldless_enum from) && is_integer to)
+    || (same from char && is_integer to)
+    || (same from u8 && same to char)
+    || ((is_pointer from || same from usize) && is_pointer to)
+    || (is_pointer from && same to usize)
+
+abbrev pub finish_operation : Expr → Rule Expr
+finish_operation (apply target cast (cons value nil)) = do
+  from ← known_type value
+  to ← known_type (operation target cast [ value ])
+  coercion ← attempt (coerce to value)
+  require (is_some coercion || can_cast from to) "an unsupported cast"
+  pure (operation to cast [ unwrap_or coercion value ])
+finish_operation (apply _ (comparison op trait method) operands) = do
+  types ← try_map (from_many operands) known_type
+  if all is_scalar types then pure (apply bool (binary op) operands) else do
+    needs [ lang_bound env.items trait (take 1 types) ]
+    call_core bool trait method (take 1 types) (map (borrow adjusted shared) (from_many operands))
+finish_operation other = pure other

@@ -1,0 +1,243 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operation on lanes as steps that the machine has: what the steps compute, and what the pass
+-- has written.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.expand.types use
+    composed-recipes-Recipe as Recipe, composed-steps-Line as Line, composed-steps-Lines as Lines,
+    composed-steps-Sides as Sides, composed-steps-Source as Source, composed-steps-Step as Step
+from Rattle.expand_theory.specs.Running use Begun, Goes, Lines as Wrote, PassedMany, old
+from Rattle.lanes_theory.specs.Lane use result, units
+from Rattle.lower_build.specs.Emits use Whole
+from Rattle.lower_build.specs.Written use lines_of
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Line as Row, graph, plain
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use BinOp, Cond, Func, Inst, LaneOp, Operand, Reg-Type as Reg, VectorOp
+from Rattle.walk_theory.specs.Leaves use After
+from Rattle.wide_run.specs.Run use Floats, Mem
+from RattleLemmas.Widths use sign_place
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- ---- the lines of the source
+abbrev pub inst_of : Line → Inst
+inst_of l = Inst.Lanes l.op l.w l.dst l.lhs l.rhs
+
+abbrev pub IsAt : Func → ℕ → Option Line → Type 0
+IsAt f row Option.none = Unit {0}
+IsAt f row (Option.some l) = get_or f.insts row Inst.Nop ≡ inst_of l
+
+abbrev pub Avoids : Operand → Reg → Type 0
+Avoids (Operand.Reg r) d = r.id ≡ d.id → ⊥
+Avoids (Operand.Imm c) d = Unit {0}
+
+abbrev pub IsBeside : Func → Line → ℕ → ℕ → Option Line → Type 0
+IsBeside f low row end Option.none = Unit {0}
+IsBeside f low row end (Option.some high) =
+    (row < end)
+    × (get_or f.insts row Inst.Nop ≡ inst_of high)
+    × (high.op ≡ low.op)
+    × (high.w ≡ low.w)
+    × Avoids high.lhs low.dst
+    × Avoids high.rhs low.dst
+
+abbrev pub AreAlike : Lines → Type 0
+AreAlike ls = (ls.high.op ≡ ls.low.op) × (ls.high.w ≡ ls.low.w)
+
+-- ---- which recipe an operation takes
+abbrev pub top_of_each : Width → ℕ
+top_of_each w = units w * 2 ^ sign_place (width w)
+
+-- what the test says of its operands in the other order
+abbrev pub swapped : Cond → Cond
+swapped Cond.Eq = Cond.Eq
+swapped Cond.Ne = Cond.Ne
+swapped Cond.Ult = Cond.Ugt
+swapped Cond.Ule = Cond.Uge
+swapped Cond.Ugt = Cond.Ult
+swapped Cond.Uge = Cond.Ule
+swapped Cond.Slt = Cond.Sgt
+swapped Cond.Sle = Cond.Sge
+swapped Cond.Sgt = Cond.Slt
+swapped Cond.Sge = Cond.Sle
+
+abbrev pub opposite : Cond → Cond
+opposite Cond.Eq = Cond.Ne
+opposite Cond.Ne = Cond.Eq
+opposite Cond.Ult = Cond.Uge
+opposite Cond.Ule = Cond.Ugt
+opposite Cond.Ugt = Cond.Ule
+opposite Cond.Uge = Cond.Ult
+opposite Cond.Slt = Cond.Sge
+opposite Cond.Sle = Cond.Sgt
+opposite Cond.Sgt = Cond.Sle
+opposite Cond.Sge = Cond.Slt
+
+-- the bits are the low half of each lane of twice the width
+abbrev pub AreLowHalves : Width → ℕ → Type 0
+AreLowHalves w bits =
+    ((w ≡ Width.W8) × (bits ≡ 0x00ff00ff00ff00ff)) ⊎ ((w ≡ Width.W16) × (bits ≡ 0x0000ffff0000ffff))
+
+abbrev pub Suits : Recipe → LaneOp → Width → Type 0
+Suits (Recipe.Swapped c) op w = op ≡ LaneOp.Test (swapped c)
+Suits (Recipe.Opposite c) op w = op ≡ LaneOp.Test (opposite c)
+Suits Recipe.Biased op w = op ≡ LaneOp.Test Cond.Ugt
+Suits (Recipe.Blended c) op w = op ≡ LaneOp.Choose c
+Suits Recipe.ByteProducts op w = (op ≡ LaneOp.Each BinOp.Mul) × (w ≡ Width.W8)
+Suits Recipe.WordProducts op w = (op ≡ LaneOp.Each BinOp.Mul) × (w ≡ Width.W64)
+Suits Recipe.BytesLeft op w = (op ≡ LaneOp.Vector VectorOp.Shl) × (w ≡ Width.W8)
+Suits Recipe.BytesRight op w = (op ≡ LaneOp.Vector VectorOp.Shr) × (w ≡ Width.W8)
+Suits Recipe.SignedShift op w = op ≡ LaneOp.Vector VectorOp.Sar
+Suits Recipe.ClampedSum op w = op ≡ LaneOp.Vector VectorOp.AddClamped
+Suits Recipe.ClampedDifference op w = op ≡ LaneOp.Vector VectorOp.SubClamped
+Suits Recipe.SignedSum op w = op ≡ LaneOp.Vector VectorOp.AddClampedSigned
+Suits Recipe.SignedDifference op w = op ≡ LaneOp.Vector VectorOp.SubClampedSigned
+Suits (Recipe.Narrowed bits) op w = (op ≡ LaneOp.Vector VectorOp.Narrow) × AreLowHalves w bits
+
+abbrev pub IsRecipe : LaneOp → Width → Option Recipe → Type 0
+IsRecipe op w Option.none = Unit {0}
+IsRecipe op w (Option.some r) = Suits r op w
+
+abbrev pub Narrows : Lines → ℕ → Type 0
+Narrows ls bits = AreAlike ls × Suits (Recipe.Narrowed bits) ls.low.op ls.low.w
+
+-- ---- what steps compute
+abbrev pub IsBefore : ℕ → Source → Type 0
+IsBefore n Source.Lhs = Unit {0}
+IsBefore n Source.Rhs = Unit {0}
+IsBefore n (Source.Number bits) = Unit {0}
+IsBefore n (Source.Made k) = k < n
+
+abbrev pub ReadsBefore : ℕ → Step → Type 0
+ReadsBefore n (Step.Apply op w lhs rhs) = IsBefore n lhs × IsBefore n rhs
+ReadsBefore n (Step.Hold bits) = Unit {0}
+
+-- each step, of which the first is the n-th, reads only the steps before it
+abbrev pub ReadBack : ℕ → List Step → Type 0
+ReadBack n [] = Unit {0}
+ReadBack n (s ∷ ss) = ReadsBefore n s × ReadBack (n + 1) ss
+
+abbrev pub AreOrdered : List Step → Type 0
+AreOrdered steps = (0 < length steps) × (length steps ≤ 16) × ReadBack 0 steps
+
+abbrev pub word_of : ℕ → ℕ → (ℕ → ℕ) → Source → ℕ
+word_of a b made Source.Lhs = a
+word_of a b made Source.Rhs = b
+word_of a b made (Source.Number bits) = bits
+word_of a b made (Source.Made k) = made k
+
+abbrev pub no_step : Step
+no_step = Step.Apply (LaneOp.Each BinOp.Add) Width.W8 Source.Lhs Source.Lhs
+
+abbrev pub step_word : Floats → ℕ → ℕ → (ℕ → ℕ) → Step → ℕ
+step_word φ a b made (Step.Apply op w lhs rhs) =
+    result φ op w (word_of a b made lhs) (word_of a b made rhs)
+step_word φ a b made (Step.Hold bits) = bits
+
+-- the results of the first n steps
+abbrev pub made_by : Floats → List Step → ℕ → ℕ → ℕ → ℕ → ℕ
+made_by φ steps a b zero k = 0
+made_by φ steps a b (suc n) k =
+    cond (eqb k n) (step_word φ a b (made_by φ steps a b n) (get_or steps n no_step))
+      (made_by φ steps a b n k)
+
+abbrev pub last_word : Floats → List Step → ℕ → ℕ → ℕ
+last_word φ steps a b = made_by φ steps a b (length steps) (length steps - 1)
+
+-- ---- what the pass writes
+abbrev pub Under : ℕ → Operand → Type 0
+Under n (Operand.Reg r) = r.id < n
+Under n (Operand.Imm c) = Unit {0}
+
+abbrev pub IsNew : ℕ → Operand → Type 0
+IsNew n (Operand.Reg r) = n ≤ r.id
+IsNew n (Operand.Imm c) = Unit {0}
+
+abbrev pub ReadUnder : ℕ → Lines → Type 0
+ReadUnder n ls = Under n ls.low.lhs × Under n ls.low.rhs × Under n ls.high.lhs × Under n ls.high.rhs
+
+abbrev pub in_reg : ℕ → Operand
+in_reg n = Operand.Reg (record { id = n })
+
+abbrev pub sides_of : Source → Lines → ℕ → Sides
+sides_of Source.Lhs ls first = record { low = ls.low.lhs; high = ls.high.lhs }
+sides_of Source.Rhs ls first = record { low = ls.low.rhs; high = ls.high.rhs }
+sides_of (Source.Number bits) ls first = record { low = Operand.Imm bits; high = Operand.Imm bits }
+sides_of (Source.Made k) ls first = record {
+  low = in_reg (first + 2 * k);
+  high = in_reg (first + 2 * k + 1);
+}
+
+-- The lines from o to o' write only new registers, and P holds of the registers before and after.
+abbrev pub Ran : Func → Func → (Floats → Regs → Regs → Type 0) → Type 0
+Ran o o' P =
+    (ls : List Row) × Wrote o o' ls
+    × (Whole o'
+        → (area : ℕ) (m : Mem) (ρ : Regs)
+        → After area m ls ρ λ τ. ((x : ℕ) → x < o.nregs → τ x ≡ ρ x) × P m.space.floats ρ τ)
+
+-- r is the two registers that were added
+abbrev pub AreNext : Func → Func → Sides → Type 0
+AreNext o o' r =
+    Whole o' → (r.low ≡ in_reg o.nregs) × (r.high ≡ in_reg (o.nregs + 1)) × (o'.nregs ≡ o.nregs + 2)
+
+abbrev pub RanBoth : Func → Func → LaneOp → Width → Sides → Sides → Type 0
+RanBoth o o' op w a b = Ran o o' λ φ ρ τ.
+    (τ o.nregs ≡ result φ op w (operand ρ a.low) (operand ρ b.low))
+    × (Under o.nregs a.high
+        → Under o.nregs b.high
+        → τ (o.nregs + 1) ≡ result φ op w (operand ρ a.high) (operand ρ b.high))
+
+abbrev pub MakesBoth : Func → Func → LaneOp → Width → Sides → Sides → Sides → Type 0
+MakesBoth o o' op w a b r = AreNext o o' r × RanBoth o o' op w a b
+
+abbrev pub RanHold : Func → Func → ℕ → Type 0
+RanHold o o' bits = Ran o o' λ φ ρ τ. (τ o.nregs ≡ bits) × (τ (o.nregs + 1) ≡ bits)
+
+abbrev pub Holds : Func → Func → ℕ → Sides → Type 0
+Holds o o' bits r = AreNext o o' r × RanHold o o' bits
+
+abbrev pub RanStep : Func → Func → Lines → ℕ → Step → Type 0
+RanStep o o' ls first (Step.Apply op w lhs rhs) =
+    RanBoth o o' op w (sides_of lhs ls first) (sides_of rhs ls first)
+RanStep o o' ls first (Step.Hold bits) = RanHold o o' bits
+
+abbrev pub MakesStep : Func → Func → Lines → ℕ → Step → Type 0
+MakesStep o o' ls first s = (Whole o' → o'.nregs ≡ o.nregs + 2) × RanStep o o' ls first s
+
+-- r holds F of each line's operands
+abbrev pub MakesOf : Func → Func → Lines → (Floats → ℕ → ℕ → ℕ) → Sides → Type 0
+MakesOf o o' ls F r =
+    (Whole o' → IsNew o.nregs r.high)
+    × Ran o o' λ φ ρ τ.
+      ReadUnder o.nregs ls
+      → (operand τ r.low ≡ F φ (operand ρ ls.low.lhs) (operand ρ ls.low.rhs))
+        × (operand τ r.high ≡ F φ (operand ρ ls.high.lhs) (operand ρ ls.high.rhs))
+
+abbrev pub MakesSteps : Func → Func → Lines → List Step → Sides → Type 0
+MakesSteps o o' ls steps r = MakesOf o o' ls (λ φ. last_word φ steps) r
+
+abbrev pub Makes : Func → Func → Lines → Sides → Type 0
+Makes o o' ls r = MakesOf o o' ls (λ φ. result φ ls.low.op ls.low.w) r
+
+-- the lines of f went together, in the block h
+abbrev pub Together : Func → Func → Func → ℕ → List Inst → Type 0
+Together f o o' h is =
+    Goes o o' (some h) λ w w'. (w'.here ≡ some h) × PassedMany (old f) (graph f) is w w'
+
+-- n rows from `first` on went together, or nothing was written
+abbrev pub TookLines : Func → Func → Func → ℕ → ℕ → ℕ → Type 0
+TookLines f o o' first end n =
+    ((n ≡ 0) × (o' ≡ o))
+    ⊎ ((0 < n)
+        × (first + n ≤ end)
+        × (i : Inst) × (is : List Inst) × (lines_of f first n ≡ plain i ∷ map plain is)
+        × ((h : ℕ) → (Begun o h → Begun o' h) × Together f o o' h (i ∷ is)))

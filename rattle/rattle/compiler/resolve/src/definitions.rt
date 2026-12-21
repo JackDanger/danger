@@ -1,0 +1,687 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Everything that a crate's bodies are checked against.
+
+pub(crate) mod crowded;
+pub(crate) mod crowds;
+pub(crate) mod glob_traits;
+pub(crate) mod index;
+pub(crate) mod members;
+mod named_traits;
+mod parts;
+pub(crate) mod paths;
+pub(crate) mod supertraits;
+
+ghost { from Rattle.resolve.specs.Presence use CanJoin, Gains };
+ghost { from Rattle.resolve.specs.Terms use HasImpl, HasItem, HasTrait };
+ghost { from Rattle.types.specs.Closure.Closed use HasTraits, IsClosed, sort_at };
+ghost { from Rattle.types.specs.Layout.Lookup use item_at };
+ghost { from Rattle.types.specs.Closure.Mentions use sort_of, witness_of };
+ghost { from Rattle.types.specs.Table use HasAny };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfErr, OnOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::collect::options::{CrateSettings, Edition, Main};
+use crate::constant::Computed;
+use crate::definitions::crowded::Crowded;
+use crate::definitions::crowds::Crowds;
+use crate::definitions::glob_traits::GlobTraits;
+use crate::definitions::index::{Index, Listing, filing_of};
+use crate::definitions::paths::Paths;
+use crate::macros::known::KnownMacro;
+use crate::macros::uncertain::UncertainMacros;
+use crate::names::{Names, Namespace, Position, is_loose_item};
+use crate::resolver::{Bounded, Forms, ImplNames, Inherited, OuterVariable};
+use crate::{BuildTarget, Error, Interface};
+use base::{ItemId, KeyFilter, Name, SmallVec};
+use limits::EffortConfig;
+use parallel::Shards;
+use pool::Pool;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use traits::may_overlap;
+use types::{
+    Flaw, Head, Item, ItemKind, Items, LangItem, Origin, Part, Settings, Sort, Table, Ty, View,
+    is_kinded,
+};
+
+/// The crate's items and names, and those of its dependencies. It holds no positions, and no edit
+/// to a body changes it.
+#[derive(Drop)]
+pub struct Definitions {
+    pub(crate) krate: Name,
+    pub(crate) targets: Vec<BuildTarget>,
+    /// Whether a panic may unwind through the crate's frames.
+    pub(crate) unwinds: bool,
+    /// What the root's `#![panic(..)]` says, if it has one: whether it is `unwind`.
+    pub(crate) written_panic: Option<bool>,
+    pub(crate) settings: CrateSettings,
+    pub(crate) main: Main,
+    pub(crate) loaded: Vec<Interface>,
+    /// What it has of the first of those, if it started from a [`crate::Loaded`].
+    pub(crate) inherited: Option<Arc<Inherited>>,
+    pub(crate) items: Items,
+    pub(crate) names: Names,
+    pub(crate) paths: Paths,
+    pub(crate) macros: HashMap<ItemId, Arc<KnownMacro>>,
+    pub(crate) writers: expansion::Writers,
+    pub(crate) uncertain_macros: UncertainMacros,
+    /// The sources that had a `line!` expanded while the crate resolved. Any edit of one may move it.
+    pub(crate) with_lines: HashSet<ItemId>,
+    /// Where each item is. It is empty unless one macro hides another, and then any edit resolves the crate.
+    pub(crate) places: HashMap<ItemId, Position>,
+    pub(crate) outer_variables: Vec<OuterVariable>,
+    /// Whether an item would show a private type if more could reach it, which any new header may cause.
+    pub(crate) depends_on_reach: bool,
+    pub(crate) bounded: Bounded,
+    pub(crate) index: Index,
+    pub(crate) impl_names: ImplNames,
+    pub(crate) forms: Forms,
+    homes: Shards<HashMap<ItemId, Home>>,
+    /// Each module with each trait that it names, or that a glob brings into it.
+    named_traits: HashSet<(ItemId, ItemId)>,
+    pub(crate) crowded: Crowded,
+    pub(crate) crowds: Crowds,
+    /// The same for those whose name another glob gives to something else.
+    pub(crate) contested_traits: Vec<(ItemId, ItemId)>,
+    /// Unless this is empty, the two lists of traits leave out what globs bring.
+    pub(crate) glob_traits: GlobTraits,
+    /// The traits whose bounds aren't resolved yet.
+    unfinished: HashSet<ItemId>,
+    /// The old traits of a file that is being resolved again. Other items name them, but no path can.
+    stale: HashSet<ItemId>,
+    /// Until the derives are done, a type may yet get a `Clone` or a `Drop` of its own.
+    allows_impls_for_copy: bool,
+    /// While one file's types are resolved again, they can't see what was inferred for the others.
+    hides_markers: bool,
+    /// While fields resolve, the markers that follow from them aren't known.
+    assumes_markers: bool,
+    pub(crate) computed: Computed,
+    pub(crate) header_reads: KeyFilter,
+}
+
+/// Where one of the crate's own items is.
+#[derive(Clone, Copy)]
+pub(crate) struct Home {
+    pub(crate) module: ItemId,
+    /// The trait or impl that it is a member of.
+    pub(crate) owner: Option<ItemId>,
+}
+
+impl Definitions {
+    pub fn krate(&self) -> &str {
+        self.krate.as_str()
+    }
+
+    pub fn targets(&self) -> &[BuildTarget] {
+        &self.targets
+    }
+
+    pub fn unwinds(&self) -> bool {
+        self.unwinds
+    }
+
+    pub fn writes_cleanups(&self) -> bool {
+        self.unwinds || self.settings.configuration.unwinds && self.claims_to_be_library()
+    }
+
+    pub fn items(&self) -> &Items
+        ensures { result.now ≡ self.now.items }
+    {
+        &self.items
+    }
+
+    pub fn is_local(&self, id: ItemId) -> bool {
+        self.homes.of(id).contains_key(&id)
+    }
+
+    /// Whether a dependency's item doesn't suit those that it mentions. This reads them all.
+    #[cold]
+    pub fn has_damaged_import(&self) -> bool {
+        let view = View::new(&self.items, &[]);
+        self.items
+            .all()
+            .iter()
+            .any(|item| !self.is_local(item.id()) && !is_kinded(view, item))
+    }
+
+    /// Whether the source with this index is that of a submodule which is declared.
+    pub fn has_source(&self, index: usize) -> bool {
+        self.names.is_placed(index)
+    }
+
+    pub fn has_macros(&self) -> bool {
+        !self.macros.is_empty()
+    }
+
+    pub(crate) fn settings_of(&self, module: ItemId) -> Settings {
+        self.settings.of(&self.names, module)
+    }
+
+    /// Whether one of the crate's own items is where `Drop` is implicit.
+    pub fn has_implicit_drop(&self, id: ItemId) -> bool {
+        matches!(self.home(id), Some(home) if self.settings_of(home.module).implicit_drop)
+    }
+
+    pub fn bounded(&self) -> &Bounded {
+        &self.bounded
+    }
+
+    /// Whether the crate's functions may exit and do any IO by default.
+    pub fn is_unconfined(&self) -> bool {
+        self.settings_of(self.names.root()).unconfined_by_default && self.main != Main::HasClause
+    }
+
+    /// Whether `main`'s contract would still hold if it printed.
+    pub(crate) fn main_may_print(&self) -> bool {
+        self.main == Main::Unconfined || self.main == Main::Unmarked && self.is_unconfined()
+    }
+
+    pub(crate) fn changed_macros(&self, other: &Definitions) -> Vec<ItemId> {
+        let mut ids = Vec::new();
+        for (id, rules) in self.macros.iter() {
+            if !matches!(other.macros.get(id), Some(it) if it.is_same(rules)) {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+
+    pub fn empty(krate: &str, shards: usize, limits: EffortConfig) -> Self
+        ensures { (length result.items.added ≡ 0) × (result.names.index ≡ 0) }
+    {
+        Definitions {
+            krate: Name::new(krate),
+            targets: Vec::new(),
+            unwinds: false,
+            written_panic: None,
+            settings: CrateSettings::new(Edition::Year2026),
+            main: Main::Absent,
+            loaded: Vec::new(),
+            inherited: None,
+            items: Items::with_shards(shards, limits),
+            names: Names::new(ItemId::root(krate)),
+            paths: Paths::new(),
+            macros: HashMap::new(),
+            writers: expansion::Writers::new(),
+            uncertain_macros: UncertainMacros::of(&[]),
+            with_lines: HashSet::new(),
+            places: HashMap::new(),
+            outer_variables: Vec::new(),
+            depends_on_reach: false,
+            bounded: Bounded::new(),
+            index: Index::new(shards),
+            impl_names: ImplNames::new(),
+            forms: Forms::new(),
+            homes: Shards::new(shards),
+            named_traits: HashSet::new(),
+            crowded: Crowded::new(),
+            crowds: Crowds::new(),
+            contested_traits: Vec::new(),
+            glob_traits: GlobTraits::new(),
+            unfinished: HashSet::new(),
+            stale: HashSet::new(),
+            allows_impls_for_copy: false,
+            hides_markers: false,
+            assumes_markers: false,
+            computed: Computed::new(),
+            header_reads: KeyFilter::none(),
+        }
+    }
+
+    /// Adds the libraries' impls that go with this type or trait. No edit in place takes one away.
+    pub(crate) fn push_shared_impls(&self, home: ItemId, out: &mut Vec<ItemId>) {
+        for interface in &self.loaded {
+            interface.push_impls_at(home, out);
+        }
+    }
+
+    /// Does the rest of what [`Self::define`] would for some new items.
+    pub(crate) fn note_all(&mut self, pool: &Pool, homes: &[(ItemId, Home)], listings: &[Listing])
+        ensures { self.new.items ≡ self.old.items }
+    {
+        self.homes.extend(pool, 0, &[homes]);
+        self.index.add_all(pool, &[listings]);
+        self.crowded = Crowded::new();
+        self.crowds = Crowds::new();
+    }
+
+    /// It gives the item back if its id is taken. [`Self::note_all`] has to follow.
+    pub(crate) fn add_new(&mut self, id: ItemId, item: Item) -> Result<(), Item>
+        requires given { id ≡ item.path.id }
+        requires joins { CanJoin self.old.items item }
+        ensures added { OnOk result (HasItem self.new.items id) }
+        ensures extends { Gains self.old.items self.new.items }
+        ensures taken { IfErr result (λ it. (it ≡ item) × (self.new.items ≡ self.old.items)) }
+    {
+        self.items.add_new(id, item)?;
+        Ok(())
+    }
+
+    pub(crate) fn put(&mut self, item: Item)
+        requires sort {
+            HasItem self.old.items item.path.id
+            → sort_at self.old.items item.path.id ≡ Some (sort_of item.kind)
+        }
+        requires joins { HasTraits self.old.items → CanJoin self.old.items item }
+        ensures gains { Gains self.old.items self.new.items }
+        ensures added { HasItem self.new.items item.path.id }
+    {
+        self.items.insert(item);
+    }
+
+    pub(crate) fn keep_stale(&mut self, old: &Item) {
+        self.stale.insert(old.id());
+        self.items.insert(old.clone());
+    }
+
+    /// Says whether each was defined again.
+    pub(crate) fn forget_stale(&mut self) -> bool {
+        std::mem::replace(&mut self.stale, HashSet::new()).is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_stale(&self, id: ItemId) -> bool {
+        !self.stale.is_empty() && self.stale.contains(&id)
+    }
+
+    pub(crate) fn has_own_trait(&self, id: ItemId) -> bool
+        ensures { IsTrue result → HasTrait self.now.items id }
+    {
+        self.items.has(id, Sort::Trait) && !self.is_stale(id)
+    }
+
+    pub(crate) fn has_traits(&self, pool: &Pool) -> bool
+        ensures { IsTrue result → HasTraits self.now.items }
+    {
+        self.items.have_traits_in_parallel(pool) || self.items.have_traits()
+    }
+
+    pub(crate) fn has_own(&self, id: ItemId) -> bool
+        ensures { IsTrue result → HasItem self.now.items id }
+    {
+        self.is_local(id) && self.items.find_known(id).is_some()
+    }
+
+    /// Adds one of the crate's own items, or a fuller version of it.
+    pub(crate) fn define(&mut self, item: Item, home: Home) -> Result<(), Error>
+        requires { CanJoin self.old.items item }
+        ensures added { OnOk result (HasItem self.new.items item.path.id) }
+        ensures extends { Gains self.old.items self.new.items }
+    {
+        self.check_lang(&item)?;
+        let is_new = self.is_new(&item)?;
+        self.note(&item, home, is_new);
+        self.put(item);
+        Ok(())
+    }
+
+    fn note(&mut self, item: &Item, home: Home, is_new: bool)
+        ensures { self.new.items ≡ self.old.items }
+    {
+        if is_new || self.stale.remove(&item.id()) {
+            self.index.add(item);
+        }
+        self.crowded.note(item);
+        self.crowds.note(item);
+        self.homes.of_mut(item.id()).insert(item.id(), home);
+    }
+
+    fn is_new(&self, item: &Item) -> Result<bool, Error>
+        ensures {
+            OnOk result (
+              HasItem self.now.items item.now.path.id
+              → sort_at self.now.items item.now.path.id ≡ Some (sort_of item.now.kind))
+        }
+    {
+        let Some(earlier) = self.items.find_known(item.id()) else {
+            return Ok(true);
+        };
+        if earlier.path() != item.path() {
+            return Err(Error::IdCollision);
+        }
+        if completes(earlier, item) {
+            Ok(false)
+        } else if paths::is_future(earlier) != paths::is_future(item) {
+            Err(Error::FutureNameTaken)
+        } else {
+            Err(Error::DuplicateName)
+        }
+    }
+
+    fn check_lang(&self, item: &Item) -> Result<(), Error> {
+        if let Some(lang) = item.lang()
+            && self.items.lang(lang).unwrap_or(item.id()) != item.id()
+        {
+            return Err(Error::DuplicateLangItem);
+        }
+        Ok(())
+    }
+
+    /// Makes a file that is resolved again see no more impls than it would in a clean build.
+    pub(crate) fn reopen(&mut self) {
+        self.allows_impls_for_copy = false;
+        self.hides_markers = true;
+    }
+
+    pub(crate) fn show_markers(&mut self)
+        ensures { self.new.items ≡ self.old.items }
+    {
+        self.hides_markers = false;
+    }
+
+    pub(crate) fn set_assumes_markers(&mut self, assumes_markers: bool)
+        ensures { self.new.items ≡ self.old.items }
+    {
+        self.assumes_markers = assumes_markers;
+    }
+
+    /// Its witness then lacks the rule's conditions, until the fields resolve again.
+    pub(crate) fn assumes_marker(&self, id: ItemId, marker: ItemId) -> bool {
+        self.assumes_markers && self.is_local(id) && !self.has_stated_impl(marker, id)
+    }
+
+    /// A written one, or one that a foreign type lists. One from a type's fields has a bound.
+    pub(crate) fn has_stated_impl(&self, marker: ItemId, id: ItemId) -> bool {
+        for &found in self.impls(Some(marker), Head::Named(id)).as_slice() {
+            if let Some(item) = self.items.find(found)
+                && let ItemKind::Impl(it) = item.kind()
+                && (it.origin() == Origin::Written || item.generics().parameters().is_empty())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn hides_markers(&self) -> bool {
+        self.hides_markers
+    }
+
+    pub(crate) fn allow_impls_for_copy(&mut self)
+        ensures { self.new.items ≡ self.old.items }
+    {
+        self.allows_impls_for_copy = true;
+    }
+
+    /// Whether each outline that could be resolved without a fallback has been.
+    pub(crate) fn is_last_resort(&self) -> bool {
+        self.allows_impls_for_copy
+    }
+
+    /// Whether a type with this head can fall back on the impls that every `Copy` type has.
+    pub(crate) fn may_use_impl_for_copy(&self, head: Head) -> bool {
+        self.allows_impls_for_copy || !matches!(head, Head::Named(id) if self.is_local(id))
+    }
+
+    pub(crate) fn set_computed(&mut self, computed: Option<HashMap<Head, u64>>)
+        ensures { self.new.items ≡ self.old.items }
+    {
+        self.computed.values = computed;
+    }
+
+    pub(crate) fn set_finished(&mut self, trait_id: ItemId, is_finished: bool)
+        ensures { self.new.items ≡ self.old.items }
+    {
+        if is_finished {
+            self.unfinished.remove(&trait_id);
+        } else {
+            self.unfinished.insert(trait_id);
+        }
+    }
+
+    /// The trait solver needs this after a change to the items. The error has the item at fault.
+    pub fn close(&mut self, pool: &Pool) -> Result<(), (ItemId, Error)>
+        ensures closed { OnOk result (IsClosed self.new.items) }
+        ensures same { (id : ℕ) → item_at self.new.items id ≡ item_at self.old.items id }
+    {
+        let loaded = self.loaded.clone();
+        let needs = needs_of(loaded.as_slice());
+        let Err((id, flaw)) = self.items.close_in_parallel(needs.as_slice(), pool) else {
+            return Ok(());
+        };
+        Err((
+            id,
+            match flaw {
+                _ if !self.is_local(id) => Error::DamagedInterface,
+                Flaw::Dangling => Error::DanglingMention,
+                Flaw::WrongKind(_) => Error::LangItemKind,
+                Flaw::IllKinded => Error::Internal,
+            },
+        ))
+    }
+
+    /// For the trait solver to add each impl's witnesses, before the interface is made.
+    pub fn items_mut(&mut self) -> &mut Items {
+        &mut self.items
+    }
+
+    /// Whether this crate declares the prelude.
+    pub(crate) fn is_core(&self) -> bool {
+        matches!(self.names.prelude(), Some(module) if self.names.parent(module).is_some())
+    }
+
+    pub(crate) fn is_library(&self) -> bool {
+        self.is_core() || matches!(self.krate(), "alloc" | "os" | "std")
+    }
+
+    /// Whether it has the library's rights, or a name that the compiler or the library relies on.
+    pub fn claims_to_be_library(&self) -> bool {
+        self.is_library() || matches!(self.krate(), "access" | "core" | "global" | "heap")
+    }
+
+    pub(crate) fn names(&self) -> &Names {
+        &self.names
+    }
+
+    pub(crate) fn names_mut(&mut self) -> &mut Names {
+        &mut self.names
+    }
+
+    pub(crate) fn index(&self) -> &Index {
+        &self.index
+    }
+
+    #[inline(always)]
+    pub(crate) fn home(&self, id: ItemId) -> Option<Home> {
+        self.homes.of(id).get(&id).copied()
+    }
+
+    pub(crate) fn has_owner(&self, home: &Home) -> bool
+        ensures { IsTrue result → IfSome home.now.owner (HasItem self.now.items) }
+    {
+        match home.owner {
+            Some(id) => self.items.find_known(id).is_some() && !self.is_stale(id),
+            None => true,
+        }
+    }
+
+    pub(crate) fn named_traits(&self) -> &HashSet<(ItemId, ItemId)> {
+        &self.named_traits
+    }
+
+    pub(crate) fn remove_function(&mut self, id: ItemId) {
+        if let Some((item, Some(home))) = self.remove(id)
+            && home.owner.is_none()
+        {
+            self.names
+                .unbind(home.module, item.name(), Namespace::Values);
+        }
+    }
+
+    /// Adds an item that isn't there. Only the crate's own have a home.
+    pub(crate) fn insert(&mut self, item: Item, home: Option<Home>) {
+        if let Some(home) = home {
+            self.homes.of_mut(item.id()).insert(item.id(), home);
+        }
+        self.index.add(&item);
+        self.crowded.note(&item);
+        self.crowds.note(&item);
+        self.items.insert(item);
+    }
+
+    pub(crate) fn remove(&mut self, id: ItemId) -> Option<(Item, Option<Home>)> {
+        let item = self.items.find(id)?.clone();
+        self.index.remove(&item);
+        self.items.remove(id);
+        Some((item, self.homes.of_mut(id).remove(&id)))
+    }
+
+    /// If `owner` is an inherent impl, whether another that may be for the same type has this
+    /// member.
+    pub(crate) fn is_member_elsewhere(&self, item: &Item, name: &str) -> bool {
+        let owner = item.id();
+        let ItemKind::Impl(header) = item.kind() else {
+            return false;
+        };
+        if header.implements().is_some() {
+            return false;
+        }
+
+        let (table, ty) = (item.own_table(), header.self_ty());
+        for &other in self.impls_with(table.head_at(ty), name).as_slice() {
+            if other != owner
+                && self.is_local(other.child(name))
+                && self.member(other, name).is_some()
+                && self.has_checked_versions(other) == self.has_checked_versions(owner)
+                && may_overlap(
+                    item,
+                    ty,
+                    self.items.present(other),
+                    self.items.present_impl(other).self_ty(),
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether this impl of the library's is seen only where operations are checked.
+    pub(crate) fn has_checked_versions(&self, impl_id: ItemId) -> bool {
+        self.items
+            .find(impl_id)
+            .is_some_and(|it| self.is_checked_version(it))
+    }
+
+    pub(crate) fn is_checked_version(&self, item: &Item) -> bool {
+        // So does an inherent impl in `lang::rust` for a type from outside it.
+        if is_loose_item(item)
+            && let ItemKind::Impl(it) = item.kind()
+        {
+            return !matches!(
+                item.own_table().head_at(it.self_ty()),
+                Head::Named(id) if self.items.find(id).is_some_and(|ty| is_loose_item(ty))
+            );
+        }
+        matches!(
+            item.lang(),
+            Some(LangItem::RustF64 | LangItem::RustRefSlice | LangItem::RustMutSlice)
+        )
+    }
+
+    /// A trait's impls for this head, or with `None` its inherent ones.
+    pub(crate) fn impls(&self, trait_id: Option<ItemId>, head: Head) -> SmallVec<ItemId>
+        ensures { All (HasImpl self.now.items) result }
+    {
+        let mut found = SmallVec::new();
+        for &id in self.index.candidates(trait_id, head) {
+            if self.is_impl_for(id, trait_id, head) {
+                found.push(id);
+            }
+        }
+        found
+    }
+
+    /// The inherent impls for a head that may have this member.
+    pub(crate) fn impls_with(&self, head: Head, name: &str) -> SmallVec<ItemId>
+        ensures { All (HasImpl self.now.items) result }
+    {
+        let (all, mut found) = (self.candidates_with(head, name), SmallVec::new());
+        for &id in all {
+            if self.is_impl_for(id, None, head) {
+                found.push(id);
+            }
+        }
+        found
+    }
+
+    pub(crate) fn index_members(&mut self)
+        ensures { self.new.items ≡ self.old.items }
+    {
+        self.crowded = Crowded::of(&self.items, &self.index);
+        // An incremental build has to read every trait that a call depends on.
+        if !self.index.asked().records() {
+            self.crowds = Crowds::of(&self.items, &self.index);
+        }
+    }
+
+    /// For what a body has looked up.
+    pub fn note_reads(&self, reads: &[ItemId]) {
+        for &key in reads {
+            self.index.asked().note(key);
+        }
+    }
+
+    /// An update may have left look-ups to try each impl.
+    pub fn index_members_again(&mut self) {
+        if !self.crowded.is_complete() {
+            self.index_members();
+        }
+    }
+
+    pub(crate) fn is_impl_for(&self, id: ItemId, trait_id: Option<ItemId>, head: Head) -> bool
+        ensures { IsTrue result → HasImpl self.now.items id }
+    {
+        match self.items.find_known(id) {
+            Some(item) => matches!(item.kind(), ItemKind::Impl(_))
+                && is_filed_at(item, trait_id, head),
+            None => false,
+        }
+    }
+}
+
+pub(crate) fn needs_of(interfaces: &[Interface]) -> Vec<&types::Needs> {
+    let mut needs = Vec::new();
+    for interface in interfaces {
+        needs.extend(interface.needs());
+    }
+    needs
+}
+
+pub(crate) fn is_filed_at(item: &Item, trait_id: Option<ItemId>, head: Head) -> bool {
+    match filing_of(item) {
+        Some((own_trait, own_head)) => own_trait == trait_id && own_head == head,
+        None => false,
+    }
+}
+
+fn bound_on_self(table: &Table, part: &Part) -> Option<Ty>
+    requires { HasAny table.now (witness_of part.now) }
+    ensures { HasAny table.now result }
+{
+    match *part {
+        Part::Witness(bound)
+            if table.head_at(*table.children_at(bound).first()?) == Head::Parameter(0) => Some(
+            bound,
+        ),
+        _ => None,
+    }
+}
+
+/// Only a written type and a trait are defined in two steps.
+fn completes(earlier: &Item, later: &Item) -> bool
+    ensures { IsTrue result → sort_of earlier.now.kind ≡ sort_of later.now.kind }
+{
+    match (earlier.kind(), later.kind()) {
+        (ItemKind::Type(a), ItemKind::Type(b)) => {
+            a.origin() == Origin::Written && b.origin() == Origin::Written
+        }
+        (ItemKind::Trait(_), ItemKind::Trait(_)) => true,
+        _ => false,
+    }
+}

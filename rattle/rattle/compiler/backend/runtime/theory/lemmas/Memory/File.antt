@@ -1,0 +1,336 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What Linux has loaded when the process starts.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use HasCode
+from Rattle.link.specs.Link use is_cache, is_code
+use Rattle.link.specs.Loading
+from Rattle.link.specs.Loading use HasBytes, IsStaticPie, file_of
+from Rattle.link.specs.Memory use initial_bytes, rights_of
+from Rattle.linux.specs.Executable use HasNoWritableCode
+from Rattle.linux.specs.Lemmas.Clock use Clock
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Loaded use IsLoadedAs, room_in
+use Rattle.linux.specs.Lemmas.Follows.Mapping.Stack
+use Rattle.linux.specs.Lemmas.Follows.Space as Pages
+from Rattle.object.specs.Contents use pointers_of
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use contents-Contents as Kinds, symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Environment use ram_has_bytes, ram_of, segment_is_below
+from Rattle.runtime_theory.specs.Lemmas.Memory.Items use
+    Mapped, Owns, all_entries, cache_range, final_ram, first_stack, has_item, image_of, in_an_item,
+    is_fixed, is_from_file, is_in_item, is_outside_cache, is_outside_locals, is_per_thread,
+    is_present, item_holds, linked_of, locals_range, may_be_written, not_in_other_item, place_of,
+    pointers_range, ram_has, settings_are_not_code, settings_range, text_range, which_item
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use length-replicate
+from Rattle.runtime_theory.specs.Lemmas.Memory.Loads use
+    file_is_below, is_in_some_item, writable_is_present
+from Rattle.runtime_theory.specs.Lemmas.Memory.Space use filling_keeps_bytes, settings_keep_bytes
+from Rattle.runtime_theory.specs.Lemmas.Start use Space, told_bytes
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Loaded use is_entry_in, which_call
+use Rattle.x86_processor.specs.Instruction as Processor
+from RattleFunction.Processor use Image, Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use end_of, in_range
+from RattleLemmas.Quantifiers use All
+from RattleThreads.Machine use code_bytes
+from X86.Base.Bits use toNat
+from X86.Std.List use all
+from X86User.Abi.Elf use Segment
+from X86User.Linux.State use UserPage
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+none_pass : {X : Type 0} (test : X → Bool) (xs : List X)
+    → All (λ it. test it ≡ false) xs
+    → all xs (λ it. not (test it)) ≡ true
+none_pass _ [] _ = refl
+none_pass test (first ∷ rest) fail =
+    rw (fail 0 first omega) (none_pass test rest λ k d inside. fail (suc k) d (omega only inside))
+
+pub has_no_writable_code : {bytes : List ℕ} → IsStaticPie bytes → HasNoWritableCode (file_of bytes)
+has_no_writable_code is_pie elf parses =
+    let same : is_pie.elf ≡ elf = cc only (parses, is_pie.parses) in
+    (none_pass (λ (it : Segment). it.writable && it.executable) elf.segments
+        (rw same at is_pie.no_writable_code),
+      rw same at is_pie.no_executable_stack)
+
+abbrev pub clock_of : Mapped → (returns_to : ℕ) → Clock
+clock_of mapped returns_to = record {
+  is_entry = is_entry_in mapped.process mapped.vdso.bytes;
+  returns_to = returns_to;
+}
+
+mod _ (mapped : Mapped) (space : Space) (symbol_for : Routine → Option Symbol) where
+  abbrev image : Image
+  image = image_of mapped space symbol_for
+
+  pub image_has_code : HasCode (image_of mapped space symbol_for) (linked_of mapped)
+  image_has_code _ _ found = grind_qf only found
+
+  pub image_has_bytes :
+      (address n : ℕ) → (image_of mapped space symbol_for).bytes address ≡ some n → n < 256
+  image_has_bytes address _ found = grind_qf only (found,
+      filling_keeps_bytes mapped.program.base (all_entries mapped) (ram_of mapped.process)
+        (ram_has_bytes mapped.process) address,
+      settings_keep_bytes (settings_range mapped).start space (told_bytes space) (λ _. omega)
+        address)
+
+  pub code_stays : (other : Space)
+      → code_bytes (image_of mapped other symbol_for)
+        ≡ code_bytes (image_of mapped space symbol_for)
+  code_stays _ = fun_ext λ address. grind_qf only (settings_are_not_code mapped address)
+
+  -- An executable byte belongs to some function.
+  record IsCode (address : ℕ) : Type 0 where
+    it : Definition
+    owns : Owns mapped it address
+    has_rights : rights_of it.contents ≡ Loading.executable
+    no_pointers : pointers_of it.contents ≡ []
+    is_not_cache : in_range (cache_range mapped) address ≡ false
+    is_not_local : in_range (locals_range mapped) address ≡ false
+
+  which_code : (address : ℕ) → Processor.is_code image address ≡ true → IsCode address
+  which_code address found =
+      let facts : (in_an_item mapped is_fixed address ≡ true)
+          × ((text_range mapped).start ≤ address)
+          × (address < end_of (text_range mapped)) =
+        grind_qf only (found, settings_are_not_code mapped address) in
+      let (it, owns, _) = which_item mapped is_fixed address facts.0 in
+      let separates =
+        rw (owns.is_item.is_at it) at
+          (mapped.program.has_text.separates owns.is_item.index it owns.is_item.is_index) in
+      let is_not_data : ¬ (is_code it.contents ≡ false) =
+        λ is_data. omega only (rw is_data at separates, facts, owns.is_inside) in
+      let only_code : (contents : Contents)
+          → ¬ (is_code contents ≡ false)
+          → (rights_of contents ≡ Loading.executable)
+            × (pointers_of contents ≡ [])
+            × (is_cache contents ≡ false)
+            × (is_per_thread contents ≡ false) =
+        elim [ Kinds.Code _ ↦ λ _. (refl, refl, refl, refl) | _ ↦ λ never. absurd (never refl) ] in
+      let (has_rights, no_pointers, is_other, is_shared) = only_code it.contents is_not_data in
+      record {
+        it = it;
+        owns = owns;
+        has_rights = has_rights;
+        no_pointers = no_pointers;
+        is_not_cache = is_outside_cache mapped owns is_other;
+        is_not_local = is_outside_locals mapped owns is_shared;
+      }
+
+  item_has_byte : {it : Definition} {address : ℕ}
+      → Owns mapped it address
+      → Loading.HasByte mapped.process address
+          (rights_of it.contents)
+          (get_or (initial_bytes mapped.program.offset it) (address - (place_of mapped it).start) 0)
+  item_has_byte {it} {address} owns =
+      let item = has_item mapped owns.is_item in
+      let i = address - (place_of mapped it).start in
+      subst
+        (λ at.
+          Loading.HasByte mapped.process at (rights_of it.contents)
+            (get_or (initial_bytes mapped.program.offset it) i 0))
+        (omega only owns.is_inside)
+        (item.has_bytes.byte i (omega only (owns.is_inside, item.has_size)))
+
+  code_is_fixed :
+      (address : ℕ) → Processor.is_code image address ≡ true → may_be_written mapped address ≡ false
+  code_is_fixed address found =
+      let code = which_code address found in
+      grind_qf only
+        (not_in_other_item mapped (λ it. (rights_of it).may_write) code.owns
+            (ap (λ (it : Loading.Rights). it.may_write) code.has_rights),
+          code.is_not_cache, code.is_not_local, file_is_below mapped address,
+          is_in_item mapped (λ _. true) code.owns refl)
+
+  -- The byte is in a segment that has the rights that the program needs of it.
+  record IsInFile (address : ℕ) : Type 0 where
+    rights : Loading.Rights
+    n : ℕ
+    has : Loading.HasByte mapped.process address rights n
+    may_write : may_be_written mapped address ≡ true → rights.may_write ≡ true
+    may_execute : Processor.is_code image address ≡ true → rights.may_execute ≡ true
+
+  at_offset : {start : ℕ} {rights : Loading.Rights} {bytes : List ℕ} (address : ℕ)
+      → HasBytes mapped.process start rights bytes
+      → (start ≤ address) × (address < start + length bytes)
+      → Loading.HasByte mapped.process address rights (get_or bytes (address - start) 0)
+  at_offset {start} {rights} {bytes} address has inside =
+      subst (λ at. Loading.HasByte mapped.process at rights (get_or bytes (address - start) 0))
+        (omega only inside) (has.byte (address - start) (omega only inside))
+
+  is_in_file : (address : ℕ) → is_from_file mapped address ≡ true → IsInFile address
+  is_in_file address present =
+      let runs = Processor.is_code image address in
+      let changes = in_an_item mapped (λ it. (rights_of it).may_write) address in
+      let cases : (runs ≡ true)
+          ⊎ ((runs ≡ false)
+              × ((changes ≡ true)
+                  ⊎ (in_range (cache_range mapped) address ≡ true)
+                  ⊎ (in_range (locals_range mapped) address ≡ true)
+                  ⊎ ((may_be_written mapped address ≡ false)
+                      × ((in_an_item mapped (λ _. true) address ≡ true)
+                          ⊎ (in_range (pointers_range mapped) address ≡ true))))) =
+        grind_qf only (present, file_is_below mapped address present) in
+      elim cases [
+        | inl found ↦
+            let code = which_code address found in
+            record {
+              rights = _;
+              n = _;
+              has = rw code.has_rights at (item_has_byte code.owns);
+              may_write = λ may. cc only (may, code_is_fixed address found);
+              may_execute = λ _. refl;
+            }
+        | inr (is_data, inl found) ↦
+            let (_, owns, may_write) =
+              which_item mapped (λ it. (rights_of it).may_write) address found in
+            record {
+              rights = _;
+              n = _;
+              has = item_has_byte owns;
+              may_write = λ _. may_write;
+              may_execute = λ may. cc only (may, is_data);
+            }
+        | inr (is_data, inr (inl inside)) ↦ record {
+          rights = _;
+          n = _;
+          has =
+              at_offset address mapped.program.cache_is_zeros
+                (rw length-replicate (grind_qf only inside));
+          may_write = λ _. refl;
+          may_execute = λ may. cc only (may, is_data);
+        }
+        | inr (is_data, inr (inr (inl inside))) ↦ record {
+          rights = _;
+          n = _;
+          has =
+              at_offset address mapped.program.locals_are_zeros
+                (rw length-replicate (grind_qf only inside));
+          may_write = λ _. refl;
+          may_execute = λ may. cc only (may, is_data);
+        }
+        | inr (is_data, inr (inr (inr (is_constant, inl found)))) ↦ record {
+          rights = _;
+          n = _;
+          has = item_has_byte (which_item mapped (λ _. true) address found).1;
+          may_write = λ may. cc only (may, is_constant);
+          may_execute = λ may. cc only (may, is_data);
+        }
+        | inr (is_data, inr (inr (inr (is_constant, inr inside)))) ↦ record {
+          rights = _;
+          n = _;
+          has =
+              at_offset address mapped.program.has_pointers.0
+                (grind_qf only (inside, mapped.program.has_pointers.1));
+          may_write = λ may. cc only (may, is_constant);
+          may_execute = λ may. cc only (may, is_data);
+        }
+      ]
+
+  -- The file's code and writable data have rights that the vDSO's pages lack, and lie below the stack.
+  pub is_only_given : (address : ℕ)
+      → ltb (first_stack mapped).start address || in_range mapped.vdso.bytes address ≡ true
+      → (may_be_written mapped address ≡ false)
+        × (Processor.is_code (image_of mapped space symbol_for) address ≡ false)
+  is_only_given address inside =
+      by_test (is_from_file mapped address)
+        (λ in_file.
+          let it = is_in_file address in_file in
+          let has = it.has in
+          let is_below =
+            segment_is_below mapped.is_valid has.segment has.offset has.is_listed has.contains in
+          let as_file =
+            (mapped.is_valid.segments has.segment has.offset has.is_listed has.contains).1 in
+          let as_vdso =
+            (mapped.vdso.is_mapped address (grind_qf only (inside, is_below, has.is_at))).1.1 in
+          let same = some-injective _ _ (sym (rw has.is_at at as_file) ∙ as_vdso) in
+          (grind_qf only
+              (it.may_write, has.has_rights.1, ap (λ (page : UserPage). page.writable) same),
+            grind_qf only
+              (it.may_execute, has.has_rights.2, ap (λ (page : UserPage). page.executable) same)))
+        λ elsewhere.
+          let not_code : ¬ (Processor.is_code image address ≡ true) = λ found.
+            grind_qf only
+              (elsewhere, is_in_item mapped (λ _. true) (which_code address found).owns refl) in
+          let is_not_argc : ¬ (address ≡ (first_stack mapped).start) = λ same.
+            let as_stack =
+              Stack.is_mapped mapped.is_valid address
+                (omega only (same, Stack.pointer_is_below_top mapped.is_valid)) in
+            let as_vdso = (mapped.vdso.is_mapped address (grind_qf only (inside, same))).1 in
+            false≢true (
+              ap (λ (page : UserPage). page.writable)
+                (some-injective _ _ (sym as_vdso.1 ∙ as_stack.1))) in
+          (grind_qf only (elsewhere, is_not_argc,
+              is_in_some_item mapped (λ it. (rights_of it).may_write) address),
+            grind_qf only not_code)
+
+  abbrev pub loading_of : (returns_to : ℕ) → Pages.Loading
+  loading_of returns_to = record {
+    clock = clock_of mapped returns_to;
+    image = image_of mapped space symbol_for;
+    is_loaded = is_present mapped;
+    is_writable = may_be_written mapped;
+    stack_limit = toNat mapped.launch.stackLimit;
+    stack_room = room_in mapped.process mapped.boot mapped.launch;
+  }
+
+  pub is_loaded_as : (returns_to : ℕ)
+      → returns_to + 4096 < 2 ^ 47
+      → IsLoadedAs
+          (loading_of returns_to)
+          (ram_of mapped.process)
+          mapped.process mapped.boot mapped.launch
+  is_loaded_as _ can_return = record {
+    is_loading = record {
+      writable_is_loaded = writable_is_present mapped;
+      image_is_constant = λ address found.
+          (rw (is_in_item mapped (λ _. true) (which_code address found).owns refl),
+            code_is_fixed address found);
+    };
+    has_image = λ address n found.
+        let facts : (Processor.is_code image address ≡ true) × (final_ram mapped address ≡ n) =
+          grind_qf only (found, settings_are_not_code mapped address) in
+        let code = which_code address facts.0 in
+        ram_has mapped (item_has_byte code.owns)
+        ∙ sym (rw code.no_pointers at (item_holds mapped code.owns))
+        ∙ facts.1;
+    has_place = λ address present.
+        by_test (is_from_file mapped address)
+          (λ in_file.
+            let it = is_in_file address in_file in
+            inl (it.has.segment, it.has.offset, it.has.is_listed, it.has.contains, it.has.is_at,
+              it.has.is_byte ∙ sym (ram_has mapped it.has), it.has.has_rights.0,
+              λ may. it.has.has_rights.1 ∙ it.may_write may,
+              λ may. it.has.has_rights.2 ∙ it.may_execute may))
+          λ elsewhere.
+            let not_code : ¬ (Processor.is_code image address ≡ true) = λ found.
+              grind_qf only
+                (elsewhere, is_in_item mapped (λ _. true) (which_code address found).owns refl) in
+            inr (
+              by_test (in_range mapped.vdso.bytes address)
+                (λ inside. inr (record {
+                  is_inside = (mapped.vdso.is_mapped address inside).0;
+                  is_mapped = (mapped.vdso.is_mapped address inside).1;
+                  has_byte = λ _ found. rw found;
+                  is_only_read = is_only_given address (grind_qf only inside);
+                }))
+                λ outside. inl (record {
+                  is_inside = grind_qf only (present, elsewhere, outside);
+                  has_byte = λ _ found. rw found;
+                  is_data = grind_qf only not_code;
+                }));
+    has_clock = λ address is_entry. ((mapped.vdso.is_mapped address (grind_qf only is_entry)).0,
+        which_call _ (grind_qf only is_entry), can_return);
+    has_limit = refl;
+    has_room = refl;
+    room_has_bytes = λ _ _ _ found. rw found;
+  }

@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a call needs of its words, in a row that may have more places than the callee reads.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.o3_interface.specs.Names
+from Rattle.o3_interface.specs.Names use in_register, is_trap, stack_words, word_for
+from Rattle.o3_rules.specs.Lemmas.Calls.Entries use
+    Enters, Overflows, enters_descriptor, enters_function, enters_pointer
+from Rattle.o3_rules.specs.Lemmas.Calls.Places use word_for-word_in
+from Rattle.o3_tracking.specs.Activation use Activation, Agrees, IsOwn, Sees, setting
+from Rattle.o3_tracking.specs.Reading.Invoking use
+    AreReady, Reaches, by_descriptor, by_pointer, by_symbol, result_passing, way_to
+from Rattle.o3_tracking.specs.Words use AreArguments, IsAboveCallee, Sent, is_lent, room_at, word_in
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use
+    HasDescriptor, Passing, after_arguments, by_address, none_taken, padded, type_size
+from Rattle.x64_refinement.specs.Instructions use R10, R11
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleFunction.Processor use function
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from native.List use length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+mod _ (call : Activation) (now : MirState) (bytes : Bytes) (ty : Concrete) (address size : ℕ)
+    (has_size : size ≡ type_size (setting call).program.declarations ty) where
+  pub room_is_above :
+      IsAboveCallee call now bytes (range address (padded size))
+      → IsAboveCallee call now bytes (room_at call now bytes ty address)
+  room_is_above = subst (λ own. IsAboveCallee call now bytes (range address (padded own))) has_size
+
+  pub lent_is_inside :
+      (callee : Callee) (way : ℕ) (values : List Value) (passing : Passing) (other : ℕ)
+      → (signature_in call.scene.host.linking (setting call) (function callee ty way) values).result
+        ≡ passing
+      → is_lent call now bytes (function callee ty way) values address other ≡ true
+      → (passing ≡ by_address) × (in_range (range address (padded size)) other ≡ true)
+  lent_is_inside _ _ _ by_address other same is_it = (refl,
+      subst⁻¹ (λ own. in_range (range address (padded own)) other ≡ true) has_size
+        (rw same at is_it))
+  lent_is_inside _ _ _ _ _ same is_it = absurd (false≢true (rw same at is_it))
+
+mod _ (call : Activation) {now : MirState} (sees : Sees call now) (bytes : Bytes)
+    (agrees : Agrees call now bytes) (row : Names.Callee) (words : List ℕ) (callee : Callee)
+    (ty : Concrete) (way : ℕ) (has_pointer : Bool) (pointer : ℕ)
+    (sends_pointer : has_pointer ≡ true
+      → word_in row.parameters words (in_register R10) ≡ some pointer) where
+  has_sent : has_pointer ≡ true → word_for R10 row.parameters words ≡ some pointer
+  has_sent has = word_for-word_in R10 row.parameters words ∙ sends_pointer has
+
+  enters :
+      Reaches call now row.action has_pointer pointer callee way
+      → ((choice : ℕ) × Enters call now bytes row words (function callee ty (way_to way choice))
+          × (0 < length callee.generic_args
+              → (has_pointer ≡ true) × HasDescriptor now.tables.view callee pointer))
+        ⊎ Overflows call now bytes row words
+  enters (by_symbol (is_symbol, is_direct) described) = inl (0,
+      rw is_direct (enters_function call now bytes row words callee ty is_symbol),
+      λ is_generic. ((described is_generic).0, λ _. (described is_generic).1))
+  enters (by_pointer (is_pointer, is_direct, has, is_plain) is_public) =
+      let same : callee ≡ record { id = callee.id; generic_args = [] } = rw (← is_plain) in
+      inl (0,
+        rw is_direct (
+          subst⁻¹ (λ own. Enters call now bytes row words (function own ty 0)) same
+            (enters_pointer call now bytes row words pointer callee.id ty is_pointer (has_sent has)
+              is_public)),
+        λ is_generic. absurd (omega only (is_generic, ap length is_plain)))
+  enters (by_descriptor (is_descriptor, is_indirect, has) is_public) =
+      let found =
+        enters_descriptor call now bytes row words pointer callee ty sees agrees is_descriptor
+          (has_sent has) is_public in
+      elim found [
+        | inl (choice, gets_in, described) ↦ inl (choice,
+            subst⁻¹
+              (λ own. Enters call now bytes row words (function callee ty (way_to own choice)))
+              is_indirect gets_in,
+            λ _. (has, described))
+        | inr overflows ↦ inr overflows
+      ]
+
+  is_no_trap :
+      Reaches call now row.action has_pointer pointer callee way → is_trap row.action ≡ false
+  is_no_trap (by_symbol (is_symbol, _) _) = ap is_trap is_symbol
+  is_no_trap (by_pointer is_pointer _) = ap is_trap is_pointer.0
+  is_no_trap (by_descriptor is_descriptor _) = ap is_trap is_descriptor.0
+
+  pub are_ready : (values : List Value) (address : ℕ)
+      → let routine = function callee ty way in
+        let passings =
+          (signature_in call.scene.host.linking (setting call) routine values).parameters in
+        length words ≡ length row.parameters
+        → (after_arguments passings none_taken).stack ≡ stack_words row.parameters
+        → Reaches call now row.action has_pointer pointer callee way
+        → AreArguments call now bytes (Sent row.parameters words) passings values none_taken
+        → (result_passing call routine values ≡ by_address
+            → (word_in row.parameters words (in_register R11) ≡ some address)
+              × IsAboveCallee call now bytes (room_at call now bytes ty address))
+        → ((other : ℕ)
+            → is_lent call now bytes routine values address other ≡ true
+            → IsOwn call now other)
+        → AreReady call routine values row words address now bytes
+  are_ready _ address count stack_count reaches arguments result lends = elim (enters reaches) [
+    | inl (choice, gets_in, described) ↦ record {
+      count = count;
+      is_no_trap = is_no_trap reaches;
+      is_ready = gets_in.1;
+      gets_in = inl (choice, gets_in.2,
+          record {
+            passes = record {
+              has_arguments = arguments;
+              has_descriptor = λ is_generic.
+                  let (has, is_descriptor) = described is_generic in
+                  (pointer, sends_pointer has, is_descriptor);
+              has_result_place = λ is_lent.
+                  let (found, is_above) = result is_lent in (address, found, (refl, is_above));
+            };
+            stack_count = stack_count;
+            lends_its_own = lends;
+          });
+    }
+    | inr (is_ready, overflows) ↦ record {
+      count = count;
+      is_no_trap = is_no_trap reaches;
+      is_ready = is_ready;
+      gets_in = inr overflows;
+    }
+  ]

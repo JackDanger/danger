@@ -1,0 +1,409 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What a byte of memory holds after a sequence of writes.
+use X86.Base.Address.{
+  Bytes, Bytes-loc, Contents, Contents-holds, Contents-read, Contents-write, Loc, Loc-change,
+  Loc-place, PAddr, byteAfter, newBytes, oldBytes, overlap,
+}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Table
+use X86.Config.Profile.{Policy, Policy-admits, Policy-pick, Profile}
+use X86.Config.Profile.Policy.{always, may, never}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, divNat, eqBits, eqNat, false, modNat, mulNat,
+  refl, some, suc, true, !◌, if◌then◌else◌, ◌!=◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌↔◌,
+  ◌∈◌, ◌∷◌, ◌≡◌, ◌≤◌,
+}
+use X86.Machine.Memory
+use X86.Machine.Memory.{
+  Agent, BufferEntry, BufferEntry-bytes, BufferEntry-snooped, MemEvent, Memory, Prefetched,
+  Prefetched-bytes, Prefetched-miss, RmwKind, eqAgent, forwardsWhole,
+}
+use X86.Proofs.Basics.{
+  and_left, and_right, beq_false_of_ne, beq_self, by_cases, eq_of_beq, filter_nil, flatMap_nil,
+  get_set_same, map_congr, map_congr_left, map_mem, map_same, mem_append_mono, mem_of_filter,
+  mem_of_take, mem_split, or_true, set_same,
+}
+use X86.Std.BitVec
+use X86.Std.List
+use native.Nat.{div-div-eq-div-mul, div-eq_of_lt, div-le_self, min-eq_left, mod-eq_of_lt}
+use std.Bool.{false≢true}
+use std.List.{map-map}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+pub Policy-admits_pick : (x : Policy) (wish : Bool) → Policy-admits x (Policy-pick x wish) ≡ true
+unfolding Policy-admits Policy-pick
+Policy-admits_pick never true = refl
+Policy-admits_pick never false = refl
+Policy-admits_pick may _ = refl
+Policy-admits_pick always true = refl
+Policy-admits_pick always false = refl
+
+pub Contents-get_write : (t : Contents) (bytes : Bytes) (a : PAddr)
+    → Table.get (Contents-write t bytes) a ≡ byteAfter a (Table.get t a) bytes
+unfolding Contents-write byteAfter
+Contents-get_write t [] a = refl
+Contents-get_write t (x ∷ bytes) a =
+    Contents-get_write (Table.set t x.0 x.1) bytes a
+    ∙ ap (λ b. byteAfter a b bytes) (Table.get_set t x.0 a x.1)
+
+pub Contents-get_writes : (t : Contents) (l : List Bytes) (a : PAddr)
+    → List.foldl (byteAfter a) (Table.get t a) l ≡ Table.get (List.foldl Contents-write t l) a
+Contents-get_writes t [] a = refl
+Contents-get_writes t (x ∷ l) a =
+    ap (λ b. List.foldl (byteAfter a) b l) (sym (Contents-get_write t x a))
+    ∙ Contents-get_writes (Contents-write t x) l a
+
+pub written_outside : (bytes : Bytes) (a : PAddr) (b : Byte)
+    → List.contains (Bytes-loc bytes) a ≡ false
+    → byteAfter a b bytes ≡ b
+unfolding Bytes-loc byteAfter
+written_outside [] a b h = refl
+written_outside (x ∷ bytes) a b h =
+    let other : (a == x.0) ≡ false = grind_qf in rw other (written_outside bytes a b grind_qf)
+
+module _ {π : Type 0} (m : Memory π) (i : Agent π) where
+  pub drained_empty : Memory.drained m i ≡ true → Table.get m.buffer i ≡ []
+  unfolding Memory.drained
+  drained_empty = go (Table.get m.buffer i)
+    where
+      go : (q : List BufferEntry) → List.isEmpty q ≡ true → q ≡ []
+      go [] h = refl
+      go (_ ∷ _) h = absurd (false≢true h)
+
+  pub empty_drained : Table.get m.buffer i ≡ [] → Memory.drained m i ≡ true
+  unfolding Memory.drained
+  empty_drained h = rw h
+
+  pub seenBy_eq : Memory.view m i ≡ List.foldl Contents-write m.contents (Memory.pending m i)
+  unfolding Memory.view
+  seenBy_eq =
+      Table.ext _ _ λ a. Table.get_ofFn _ a ∙ Contents-get_writes m.contents (Memory.pending m i) a
+
+  pub seenBy_drained : Memory.drained m i ≡ true → Memory.view m i ≡ m.contents
+  unfolding Memory.pending
+  seenBy_drained h = rw (seenBy_eq, drained_empty h)
+
+  pub drained_fenced : Memory.drained m i ≡ true → Memory.fenced m i ≡ false
+  unfolding Memory.fenced
+  drained_fenced h = rw (drained_empty h)
+
+  pub drained_canLoad :
+      (p : Profile) (loc : Loc) → Memory.drained m i ≡ true → Memory.canLoad p m i loc ≡ true
+  unfolding Memory.canLoad Memory.pending forwardsWhole
+  drained_canLoad p loc h = rw (drained_fenced h, drained_empty h) (or_true _)
+
+  pub drained_canUpdate : (p : Profile) (loc : Loc) (who : RmwKind)
+      → Memory.drained m i ≡ true
+      → Memory.canRmw p m i loc who ≡ true
+  unfolding Memory.canRmw
+  drained_canUpdate p loc RmwKind.lock h = h
+  drained_canUpdate p loc _ h = rw h
+
+abbrev placeFrom : {w : Nat} (loc : Loc) (v : Bits w) (k : Nat) → Bytes
+placeFrom loc v k = List.map (λ x. (x.0, Bits.lane v 8 x.1)) (List.zipIdxFrom loc k)
+
+pub Loc-place_loc : {w : Nat} (loc : Loc) (v : Bits w) → Bytes-loc (Loc-place loc v) ≡ loc
+unfolding Loc-place Bytes-loc
+Loc-place_loc loc v = go loc 0
+  where
+    go : (l : Loc) (k : Nat) → Bytes-loc (placeFrom l v k) ≡ l
+    go [] k = refl
+    go (a ∷ l) k = ap (a ∷◌) (go l (suc k))
+
+pub Loc-oldBytes_change :
+    {w : Nat} (loc : Loc) (old new : Bits w) → oldBytes (Loc-change loc old new) ≡ Loc-place loc old
+unfolding oldBytes Loc-change Loc-place
+Loc-oldBytes_change loc old new = map-map _ _ (List.zipIdx loc)
+
+pub Loc-newBytes_change :
+    {w : Nat} (loc : Loc) (old new : Bits w) → newBytes (Loc-change loc old new) ≡ Loc-place loc new
+unfolding newBytes Loc-change Loc-place
+Loc-newBytes_change loc old new = map-map _ _ (List.zipIdx loc)
+
+pow_byte : (k : Nat) → 2 ^ (8 * suc k) ≡ 2 ^ (8 * k) * 256
+pow_byte k =
+    let e : 8 * suc k ≡ suc (suc (suc (suc (suc (suc (suc (suc (8 * k)))))))) = omega in rw e omega
+
+pub Bits-toNat_lane : {w : Nat} (v : Bits w) (i : Nat)
+    → 8 * i ≤ w
+    → Bits.toNat (Bits.lane v 8 i) ≡ Bits.toNat v / 2 ^ (8 * i) % 256
+unfolding Bits.lane Bits.slice Bits.zext BitVec.setWidth BitVec.◌>>>◌
+Bits-toNat_lane {w} v i h =
+    let small : Bits.toNat v / 2 ^ (8 * i) < 2 ^ w =
+      omega (div-le_self (Bits.toNat v) (2 ^ (8 * i)), BitVec.toNat_lt v) in
+    rw (BitVec.toNat_ofNat 8, BitVec.toNat_ofNat w, min-eq_left h, mod-eq_of_lt small)
+
+abbrev value : List Byte → Nat
+value bs = List.foldr (λ b v. Bits.toNat b + 2 ^ 8 * v) 0 bs
+
+value_lt :
+    {α : Type 0} (f : α → Byte) (loc : List α) → value (List.map f loc) < 2 ^ (8 * List.length loc)
+value_lt f [] = omega
+value_lt f (a ∷ loc) = omega (value_lt f loc, BitVec.toNat_lt (f a), pow_byte (List.length loc))
+
+module _ (t : Contents) {w : Nat} (v : Bits w) where
+  abbrev upper : Nat → Nat
+  upper k = Bits.toNat v / 2 ^ (8 * k)
+
+  upper_suc : (k : Nat) → upper (suc k) ≡ upper k / 256
+  upper_suc k = rw (pow_byte k, div-div-eq-div-mul (Bits.toNat v) (2 ^ (8 * k)) 256)
+
+  value_of_holds : (loc : Loc) (k : Nat)
+      → w ≡ 8 * (k + List.length loc)
+      → Contents-holds t (placeFrom loc v k) ≡ true
+      → upper k ≡ value (List.map (Table.get t) loc)
+  unfolding Contents-holds
+  value_of_holds [] k hw h = let e : 8 * k ≡ w = omega in rw e (div-eq_of_lt (BitVec.toNat_lt v))
+  value_of_holds (a ∷ loc) k hw h = omega (upper_suc k,
+      value_of_holds loc (suc k) omega (and_right _ _ h), Bits-toNat_lane v k omega,
+      ap Bits.toNat (eq_of_beq (Table.get t a) (Bits.lane v 8 k) (and_left _ _ h)))
+
+  holds_of_value : (loc : Loc) (k : Nat)
+      → w ≡ 8 * (k + List.length loc)
+      → upper k ≡ value (List.map (Table.get t) loc)
+      → Contents-holds t (placeFrom loc v k) ≡ true
+  unfolding Contents-holds
+  holds_of_value [] k hw h = refl
+  holds_of_value (a ∷ loc) k hw h =
+      let byte = BitVec.toNat_lt (Table.get t a) in
+      let first : Table.get t a ≡ Bits.lane v 8 k =
+        BitVec.ext _ _ (omega (byte, Bits-toNat_lane v k omega)) in
+      rw (first, beq_self (Bits.lane v 8 k))
+        (holds_of_value loc (suc k) omega (omega (byte, upper_suc k)))
+
+toNat_read : (t : Contents) (loc : Loc) {w : Nat}
+    → w ≡ 8 * List.length loc
+    → Bits.toNat (Contents-read t w loc) ≡ value (List.map (Table.get t) loc)
+unfolding Contents-read Bits.ofBytes Bits.ofList
+toNat_read t loc {w} hw = rw (BitVec.toNat_ofNat w, hw) (mod-eq_of_lt (value_lt (Table.get t) loc))
+
+pub Contents-holds_place : (t : Contents) (loc : Loc) {w : Nat}
+    → w ≡ 8 * List.length loc
+    → (v : Bits w) → Contents-holds t (Loc-place loc v) ≡ true ↔ v ≡ Contents-read t w loc
+unfolding Loc-place
+Contents-holds_place t loc hw v =
+    (λ h. BitVec.ext _ _ (omega (value_of_holds t v loc 0 omega h, toNat_read t loc hw)),
+      λ h. holds_of_value t v loc 0 omega (omega (ap Bits.toNat h, toNat_read t loc hw)))
+
+place_of_value : {w : Nat} (v : Bits w) (b : Bytes) (k : Nat)
+    → w ≡ 8 * (k + List.length b)
+    → Bits.toNat v / 2 ^ (8 * k) ≡ value (List.map (λ x. x.1) b)
+    → placeFrom (Bytes-loc b) v k ≡ b
+unfolding Bytes-loc
+place_of_value v [] k hw h = refl
+place_of_value v (x ∷ b) k hw h =
+    let byte = BitVec.toNat_lt x.1 in
+    let first : Bits.lane v 8 k ≡ x.1 = BitVec.ext _ _ (omega (byte, Bits-toNat_lane v k omega)) in
+    let next = upper_suc (Table.const x.1) v k in
+    rw first (ap (x ∷◌) (place_of_value v b (suc k) omega (omega (byte, next))))
+
+pub length_loc : (b : Bytes) → List.length (Bytes-loc b) ≡ List.length b
+unfolding Bytes-loc
+length_loc [] = refl
+length_loc (x ∷ b) = ap suc (length_loc b)
+
+pub place_values : (b : Bytes)
+    → Loc-place (Bytes-loc b) (Bits.ofBytes (8 * List.length (Bytes-loc b)) (List.map (λ x. x.1) b))
+      ≡ b
+unfolding Loc-place Bits.ofBytes Bits.ofList
+place_values b =
+    let w = 8 * List.length (Bytes-loc b) in
+    let all : Bits.toNat (Bits.ofBytes w (List.map (λ x. x.1) b)) ≡ value (List.map (λ x. x.1) b) =
+      rw (BitVec.toNat_ofNat w, length_loc b) (mod-eq_of_lt (value_lt (λ x. x.1) b)) in
+    place_of_value _ b 0 (omega (length_loc b)) (omega all)
+
+-- Lean's `List.Nodup`, as a test.
+abbrev pub nodup : Loc → Bool
+nodup [] = true
+nodup (a ∷ loc) = ! List.contains loc a && nodup loc
+
+pub Contents-holds_write : (t : Contents) (bytes : Bytes)
+    → nodup (Bytes-loc bytes) ≡ true
+    → Contents-holds (Contents-write t bytes) bytes ≡ true
+unfolding Contents-holds Contents-write Bytes-loc
+Contents-holds_write t [] d = refl
+Contents-holds_write t (x ∷ bytes) d =
+    let u = Table.set t x.0 x.1 in
+    let first : Table.get (Contents-write u bytes) x.0 ≡ x.1 =
+      Contents-get_write u bytes x.0
+      ∙ written_outside bytes x.0 _ grind_qf
+      ∙ get_set_same t x.0 x.1 in
+    rw (first, beq_self x.1) (Contents-holds_write u bytes (and_right _ _ d))
+
+pub Contents-read_write_place : (t : Contents) (loc : Loc) {w : Nat}
+    → w ≡ 8 * List.length loc
+    → nodup loc ≡ true
+    → (v : Bits w) → Contents-read (Contents-write t (Loc-place loc v)) w loc ≡ v
+Contents-read_write_place t loc hw d v = sym (
+    (Contents-holds_place _ loc hw v).0
+      (Contents-holds_write t (Loc-place loc v) (rw (Loc-place_loc loc v) d)))
+
+pub Contents-read_congr : (t u : Contents) (loc : Loc) (w : Nat)
+    → ((a : PAddr) → List.contains loc a ≡ true → Table.get t a ≡ Table.get u a)
+    → Contents-read t w loc ≡ Contents-read u w loc
+unfolding Contents-read
+Contents-read_congr t u loc w h = ap (Bits.ofBytes w) (map_congr _ _ loc h)
+
+any_false : {α : Type 0} (f : α → Bool) (xs : List α)
+    → ((x : α) → x ∈ xs → f x ≡ false)
+    → List.any xs f ≡ false
+any_false f [] h = refl
+any_false f (x ∷ xs) h = rw (h x ◌∈◌.head) (any_false f xs λ y k. h y (◌∈◌.tail k))
+
+absent : (loc : Loc) (a : PAddr) → ¬ (a ∈ loc) → List.contains loc a ≡ false
+absent loc a h = any_false (λ b. a == b) loc λ b y. beq_false_of_ne a b λ same. h (rw same y)
+
+unwritten : (q : List BufferEntry) (a : PAddr) (b : Byte)
+    → ((e : BufferEntry) → e ∈ q → ¬ (a ∈ Bytes-loc (BufferEntry-bytes e)))
+    → List.foldl (byteAfter a) b (List.map BufferEntry-bytes q) ≡ b
+unwritten [] a b h = refl
+unwritten (e ∷ q) a b h =
+    unwritten q a _ (λ f k. h f (◌∈◌.tail k))
+    ∙ written_outside (BufferEntry-bytes e) a b (absent _ a (h e ◌∈◌.head))
+
+module _ {π : Type 0} ⦃eqπ : DecidableEq π⦄ (m : Memory π) (i : Agent π) where
+  -- No buffered entry of agent `i` writes this byte.
+  abbrev pub Unqueued : (a : PAddr) → Type 0
+  Unqueued a =
+      (e : BufferEntry) → e ∈ Table.get m.buffer i → ¬ (a ∈ Bytes-loc (BufferEntry-bytes e))
+
+  settled : (loc : Loc) → ((a : PAddr) → a ∈ loc → Unqueued a) → Memory.unsettled m i loc ≡ false
+  unfolding Memory.unsettled overlap
+  settled loc free = any_false _ _ λ e held.
+      let written = Bytes-loc (BufferEntry-bytes e) in
+      let apart = any_false (List.contains written) loc λ a x. absent written a (free a x e held) in
+      by_cases (BufferEntry-snooped e) (λ c. rw c) λ c. rw c apart
+
+  pub codeView_free :
+      (a : PAddr) → Unqueued a → Table.get (Memory.codeView m i) a ≡ Table.get (Memory.view m i) a
+  unfolding Memory.codeView Memory.view Memory.pending Table.get Table.ofFn
+  codeView_free a free =
+      let plain = BufferEntry-snooped in
+      let q = Table.get m.buffer i in
+      unwritten (List.filter plain q) a _ (λ e k. free e (mem_of_filter plain q k))
+      ∙ sym (unwritten q a _ free)
+
+  pub fetched_fresh : (loc : Loc)
+      → ((a : PAddr) → a ∈ loc → Memory.stale m i a ≡ [])
+      → Memory.fetched m i loc ≡ some (List.map (Table.get (Memory.view m i)) loc)
+  unfolding Memory.fetched
+  fetched_fresh loc h = rw (flatMap_nil (Memory.stale m i) loc h)
+
+  pub stale_nil : (a : PAddr)
+      → ((c : Prefetched)
+          → c ∈ Table.get m.prefetched i
+          → c.addr ≡ a
+          → c.val ≡ Table.get (Memory.view m i) a)
+      → Memory.stale m i a ≡ []
+  unfolding Memory.stale
+  stale_nil a h = filter_nil _ _ λ c held.
+      by_cases (c.addr == a)
+        (λ here. rw (here, ← h c held (eq_of_beq c.addr a here), beq_self c.val)) λ other. rw other
+
+  pub setPrefetched_self : Memory.setPrefetched m i (Table.get m.prefetched i) ≡ m
+  unfolding Memory.setPrefetched
+  setPrefetched_self = rw (set_same m.prefetched i)
+
+  -- `m'` is `m` without some copies of agent `i`.
+  abbrev pub Kept : (m' : Memory π) → Type 0
+  Kept m' =
+      (kept : List Prefetched) × ((c : Prefetched) → c ∈ kept → c ∈ Table.get m.prefetched i)
+      × (m' ≡ Memory.setPrefetched m i kept)
+
+  -- A fetch only drops copies.
+  pub fetch_kept : {p : Profile} {loc : Loc} {b : Option (List Byte)} {m' : Memory π}
+      → Memory.Serve p m i (MemEvent.fetch loc b) m'
+      → Kept m'
+  fetch_kept (Memory.Serve.fetch _) = (_, λ c. mem_of_filter _ _, refl)
+  fetch_kept (Memory.Serve.fetchEarly newer x older _ held _ _) =
+      (_, λ c k. rw held (mem_append_mono newer (λ y. ◌∈◌.tail (mem_of_filter _ older y)) k), refl)
+  fetch_kept (Memory.Serve.fetchKeeping _ _) = (_, λ c k. k, sym setPrefetched_self)
+  fetch_kept (Memory.Serve.fetchPatched _ _ _) = (_, λ c k. k, sym setPrefetched_self)
+  fetch_kept (Memory.Serve.fetchRewritten _ _ _) = (_, λ c k. k, sym setPrefetched_self)
+  fetch_kept (Memory.Serve.fetchUnsettled _ _ _) = (_, λ c k. k, sym setPrefetched_self)
+
+  -- Every copied byte in `loc` is current.
+  abbrev pub Current : (loc : Loc) → Type 0
+  Current loc =
+      (c : Prefetched)
+      → c ∈ Table.get m.prefetched i
+      → (y : PAddr × Byte) → y ∈ Prefetched-bytes c
+      → y.0 ∈ loc
+      → y.1 ≡ Table.get (Memory.view m i) y.0
+
+  current_stale : {loc : Loc} → Current loc → (a : PAddr) → a ∈ loc → Memory.stale m i a ≡ []
+  unfolding Prefetched-bytes
+  current_stale h a x =
+      stale_nil a λ c held e. rw (← e) (h c held (c.addr, c.val) ◌∈◌.head (rw e x))
+
+  fetch_current : {p : Profile} {loc : Loc} {b : Option (List Byte)} {m' : Memory π}
+      → Memory.Serve p m i (MemEvent.fetch loc b) m'
+      → Current loc
+      → ((a : PAddr) → a ∈ loc → Unqueued a)
+      → b ≡ some (List.map (Table.get (Memory.view m i)) loc)
+  unfolding Bytes-loc
+  fetch_current (Memory.Serve.fetch loc) h _ = fetched_fresh loc (current_stale h)
+  fetch_current (Memory.Serve.fetchKeeping loc _) h _ = fetched_fresh loc (current_stale h)
+  fetch_current (Memory.Serve.fetchEarly newer x older bytes held _ first) h _ = ap some (
+      map_congr_left _ _ bytes (λ y k.
+        h x (rw held (mem_split newer older)) y (mem_of_take _ _ (subst (y ∈◌) first k))
+          (map_mem (λ z. z.0) k))
+      ∙ sym (map-map _ _ bytes))
+  fetch_current (Memory.Serve.fetchPatched loc _ kept) h _ =
+      absurd (false≢true (rw (flatMap_nil (Memory.stale m i) loc (current_stale h)) at kept))
+  fetch_current (Memory.Serve.fetchRewritten loc _ kept) h _ =
+      absurd (false≢true (rw (flatMap_nil (Memory.stale m i) loc (current_stale h)) at kept))
+  fetch_current (Memory.Serve.fetchUnsettled loc _ kept) h free = absurd (false≢true
+        (rw (flatMap_nil (Memory.stale m i) loc (current_stale h), settled loc free) at kept))
+
+  pub fetch_fresh : {p : Profile} {loc : Loc} {b : Option (List Byte)} {m' : Memory π}
+      → Memory.Serve p m i (MemEvent.fetch loc b) m'
+      → Current loc
+      → ((a : PAddr) → a ∈ loc → Unqueued a)
+      → (b ≡ some (List.map (Table.get (Memory.view m i)) loc)) × Kept m'
+  fetch_fresh served h free = (fetch_current served h free, fetch_kept served)
+
+pub miss_nil : (x : Prefetched) → Prefetched-miss x [] ≡ x
+unfolding Prefetched-miss
+miss_nil x = ap (λ b. record x { missed = b }) grind_qf
+
+module _ {π : Type 0} (m : Memory π) where
+  -- The addresses whose value `bytes` change.
+  abbrev pub changedBy : (bytes : Bytes) → Loc
+  changedBy bytes = Bytes-loc (List.filter (λ y. y.1 != Table.get m.contents y.0) bytes)
+
+  pub get_missing : (bytes : Bytes) (a : Agent π)
+      → Table.get (Memory.markMissed m bytes) a
+        ≡ List.map (λ x. Prefetched-miss x (changedBy bytes)) (Table.get m.prefetched a)
+  unfolding Memory.markMissed
+  get_missing bytes a = Table.get_map m.prefetched _ a
+
+  pub land_contents : (b : Bool) (bytes : Bytes)
+      → (Memory.land m b bytes).contents ≡ Contents-write m.contents bytes
+  unfolding Memory.land Memory.overwrite
+  land_contents b bytes = refl
+
+  pub land_buffer : (b : Bool) (bytes : Bytes) → (Memory.land m b bytes).buffer ≡ m.buffer
+  unfolding Memory.land Memory.overwrite
+  land_buffer b bytes = refl
+
+  pub land_true : (bytes : Bytes) → Memory.land m true bytes ≡ Memory.overwrite m bytes
+  unfolding Memory.land Memory.overwrite
+  land_true bytes = refl
+
+  pub land_view : (b : Bool) (bytes : Bytes) (i : Agent π)
+      → Memory.view (Memory.land m b bytes) i ≡ Memory.view (Memory.overwrite m bytes) i
+  unfolding Memory.land Memory.view Memory.pending
+  land_view b bytes i = refl
+
+  -- A write that lands changes only the `missed` flags of copies.
+  pub land_prefetched : (b : Bool) (bytes : Bytes) (a : Agent π)
+      → Table.get (Memory.land m b bytes).prefetched a
+        ≡ List.map
+            (λ x. Prefetched-miss x (if b then [] else changedBy bytes))
+            (Table.get m.prefetched a)
+  unfolding Memory.land
+  land_prefetched true bytes a = sym (map_same _ _ miss_nil)
+  land_prefetched false bytes a = get_missing bytes a

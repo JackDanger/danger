@@ -1,0 +1,514 @@
+// Modified by Anthropic, 2026-12-14
+
+//! More ways to cut a slice into parts.
+//!
+//! A `last` here takes its iterator apart, since only then does a proof see the invariant.
+
+use super::iter::{chunk_count, in_chunks, without_chunks};
+use super::{MutSlice, RefSlice, empty_mut, patterns};
+use crate::iter::FusedIterator;
+use crate::marker::Model;
+use crate::mem::replace;
+use crate::ops::{Bound, Range, RangeBounds, RangeTo};
+
+/// The indices that a range picks among those of `all`.
+#[inline]
+#[track_caller]
+pub fn range<R: RangeBounds<usize> + Drop>(range: R, all: RangeTo<usize>) -> Range<usize>
+    ensures {
+        specs.bound.Picks (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) all.end
+            λ start end. (result.start ≡ start) × (result.end ≡ end)
+    }
+    panics_only_if {
+        specs.bound.Misses (R-RangeBounds.starts_at range) (R-RangeBounds.ends_at range) all.end (λ _ _. ⊤)
+        ⊎ R-RangeBounds.start_bound-allows this-call (record { now = range }) panic
+        ⊎ R-RangeBounds.end_bound-allows this-call (record { now = range }) panic
+        ⊎ R-Drop.drop-allows this-call range panic
+    }
+{
+    let (first, last) = (range.start_bound(), range.end_bound());
+    let start = match first {
+        Bound::Included(first) => *first,
+        Bound::Excluded(before) => after(*before, all.end),
+        Bound::Unbounded => 0,
+    };
+    let end = match last {
+        Bound::Included(last) => after(*last, all.end),
+        Bound::Excluded(end) => *end,
+        Bound::Unbounded => all.end,
+    };
+
+    let fitting = if start <= end && end <= all.end { Some(start..end) } else { None };
+    fitting.expect("range out of bounds")
+}
+
+#[inline]
+#[track_caller]
+fn after(index: usize, end: usize) -> usize
+    ensures { result ≡ index + 1 }
+    panics_only_if { end ≤ index }
+{
+    if index >= end {
+        crate::panicking::abort("range out of bounds");
+    }
+    index + 1
+}
+
+impl<'a, T> RefSlice<'a, T> {
+    #[inline]
+    #[track_caller]
+    pub fn chunks_exact(self, size: usize) -> ChunksExact<'a, T>
+        ensures {
+            let end = length self.now - length self.now % size in
+            0 < size
+            × (result.chunks.rest ≡ take end self.now)
+            × (result.chunks.size ≡ size)
+            × (result.remainder ≡ drop end self.now)
+        }
+        panics_only_if { size ≡ 0 }
+    {
+        check_size(size);
+        ChunksExact { items: self, end: round_down(self.len(), size), size }
+    }
+
+    pub fn strip_prefix(self, prefix: &[T]) -> Option<&'a [T]>
+    where
+        T: PartialEq,
+        ensures {
+            let len = length prefix.now in
+            specs.slice.Gets
+                (len ≤ length self.now × (specs.cmp.list_eq T-PartialEq.eq (take len self.now) prefix.now ≡ true))
+                (λ rest. rest.now ≡ drop len self.now) result
+        }
+    {
+        let (front, rest) = self.split_at_checked(prefix.len())?;
+        if front == prefix { Some(rest) } else { None }
+    }
+
+    pub fn strip_suffix(self, suffix: &[T]) -> Option<&'a [T]>
+    where
+        T: PartialEq,
+        ensures {
+            let start = length self.now - length suffix.now in
+            specs.slice.Gets
+                (length suffix.now ≤ length self.now
+                    × (specs.cmp.list_eq T-PartialEq.eq (drop start self.now) suffix.now ≡ true))
+                (λ rest. rest.now ≡ take start self.now) result
+        }
+    {
+        if self.len() < suffix.len() {
+            return None;
+        }
+        let (rest, back) = self.split_at(self.len() - suffix.len());
+        if back == suffix { Some(rest) } else { None }
+    }
+}
+
+impl<'a, T> MutSlice<'a, T> {
+    #[track_caller]
+    pub fn chunks_mut(self, size: usize) -> ChunksMut<'a, T>
+        ensures { specs.chunks.LendsAll self size result }
+        panics_only_if { size ≡ 0 }
+    {
+        check_size(size);
+        ChunksMut { len: self.len(), rest: Some(self), size }
+    }
+
+    #[track_caller]
+    pub fn chunks_exact_mut(self, size: usize) -> ChunksExactMut<'a, T>
+        ensures halves {
+            specs.slice.LendsHalves self (length self.old - length self.old % size) result.chunks.rest result.remainder
+        }
+        ensures whole { specs.chunks.LendsAll result.chunks.rest size result.chunks }
+        panics_only_if { size ≡ 0 }
+    {
+        check_size(size);
+        let len = round_down(self.len(), size);
+        let (rest, remainder) = self.split_at_mut(len);
+        ChunksExactMut { whole: WholeChunksMut { rest, size }, len, remainder }
+    }
+
+    pub fn split_at_mut_checked(self, middle: usize) -> Option<(&'a mut [T], &'a mut [T])>
+        ensures {
+            specs.slice.GetsOr (middle ≤ length self.old) (λ it. specs.slice.LendsHalves self middle it.0 it.1)
+                (specs.slice.IsKept self) result
+        }
+    {
+        if self.len() < middle {
+            return None;
+        }
+        Some(self.split_at_mut(middle))
+    }
+
+    pub fn split_first_mut(self) -> Option<(&'a mut T, &'a mut [T])>
+        ensures {
+            specs.slice.GetsOr (0 < length self.old) (λ it. specs.slice.LendsFirst self it.0 it.1)
+                (specs.slice.IsKept self) result
+        }
+    {
+        if self.len() == 0 {
+            return None;
+        }
+        Some(patterns::split_first_mut(self))
+    }
+
+    pub fn split_last_mut(self) -> Option<(&'a mut T, &'a mut [T])>
+        ensures {
+            specs.slice.GetsOr (0 < length self.old) (λ it. specs.slice.LendsLast self it.0 it.1)
+                (specs.slice.IsKept self) result
+        }
+    {
+        if self.len() == 0 {
+            return None;
+        }
+        Some(patterns::split_last_mut(self))
+    }
+}
+
+#[inline]
+pub(super) fn round_down(len: usize, size: usize) -> usize
+    ensures { result ≡ len - len % size }
+{
+    if size == 0 {
+        return 0;
+    }
+    len - len % size
+}
+
+#[inline]
+#[track_caller]
+pub(super) fn check_size(size: usize)
+    ensures { 0 < size }
+    panics_only_if { size ≡ 0 }
+{
+    if size == 0 {
+        crate::panicking::abort("the size must not be zero");
+    }
+}
+
+/// It leaves out a last chunk that is short.
+#[derive_where(Clone, Drop)]
+pub struct ChunksExact<'a, T> {
+    /// From the next chunk to the end of the remainder.
+    pub(crate) items: &'a [T],
+    /// Where the last chunk that is left ends.
+    pub(crate) end: usize,
+    pub(crate) size: usize,
+
+    ghost is_whole: { 0 < size × (end % size ≡ 0) × (end ≤ length items.now) },
+}
+
+impl<'a, T> Model for ChunksExact<'a, T> {
+    ghost Value = { specs.chunks.CuttingExactly T };
+    ghost ChunksExact = {
+        λ items end size.
+            record {
+                chunks = record { rest = take end items.now; size = size };
+                remainder = drop (length items.now - length items.now % size) items.now;
+            }
+    };
+}
+
+impl<'a, T> ChunksExact<'a, T> {
+    pub fn remainder(&self) -> &'a [T]
+        ensures { result.now ≡ self.now.remainder }
+    {
+        self.items.split_at(round_down(self.items.len(), self.size)).1
+    }
+}
+
+impl<'a, T> Iterator for ChunksExact<'a, T> {
+    type Item = &'a [T];
+
+    ghost next_gives = { specs.iter.Lifted (specs.chunks.Exactly specs.chunks.Cuts) };
+    ghost remaining = { specs.remaining.exactly specs.remaining.cutting };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a [T]> {
+        let size = self.size;
+        if self.end < size {
+            return None;
+        }
+        let (chunk, items) = self.items.split_at(size);
+        self.items = items;
+        self.end -= size;
+        Some(chunk)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.end / self.size;
+        (len, Some(len))
+    }
+
+    fn nth(&mut self, index: usize) -> Option<&'a [T]> {
+        let passed = in_chunks(self.end, self.size, index);
+        self.items = self.items.split_at(passed).1;
+        self.end -= passed;
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        self.end / self.size
+    }
+
+    fn last(self) -> Option<&'a [T]> {
+        let ChunksExact { items, end, size } = self;
+        ChunksExact { items, end, size }.next_back()
+    }
+}
+
+impl<'a, T> FusedIterator for ChunksExact<'a, T> {}
+
+impl<'a, T> DoubleEndedIterator for ChunksExact<'a, T> {
+    ghost next_back_gives = { specs.iter.Lifted (specs.chunks.Exactly specs.chunks.CutsBack) };
+    ghost remaining_back = { specs.remaining.exactly specs.remaining.cutting_back };
+
+    fn next_back(&mut self) -> Option<&'a [T]> {
+        let (end, size) = (self.end, self.size);
+        if end < size {
+            return None;
+        }
+        self.end = end - size;
+        Some(self.items.split_at(end).0.split_at(end - size).1)
+    }
+
+    fn nth_back(&mut self, index: usize) -> Option<&'a [T]> {
+        self.end = without_chunks(self.end, self.size, index);
+        self.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for ChunksExact<'a, T> {
+    ghost len_gives = { λ it. specs.chunks.Counts (length it.chunks.rest) it.chunks.size };
+
+    fn len(&self) -> usize {
+        self.end / self.size
+    }
+}
+
+pub struct ChunksMut<'a, T> {
+    rest: Option<&'a mut [T]>,
+    size: usize,
+    len: usize,
+
+    ghost is_sized: { 0 < size },
+}
+
+impl<'a, T> Model for ChunksMut<'a, T> {
+    ghost Value = { specs.chunks.CuttingMut T };
+    ghost ChunksMut = { λ rest size len. record { rest = specs.iter.or_empty rest; size = size; len = len } };
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T> Drop<m> for ChunksMut<'a, T> {
+    ghost dropped = { λ it. Lift {0, m} (it.rest.new ≡ it.rest.old) };
+
+    fn drop(&mut self);
+}
+
+impl<'a, T> Iterator for ChunksMut<'a, T> {
+    type Item = &'a mut [T];
+
+    ghost next_gives = { specs.iter.Lifted specs.chunks.CutsMut };
+    ghost remaining = { specs.remaining.lending };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a mut [T]> {
+        let all = self.rest.take()?;
+        if all.len() == 0 {
+            return None;
+        }
+
+        let (chunk, rest) = split_at_most_mut(all, self.size);
+        self.len = rest.len();
+        self.rest = Some(rest);
+        Some(chunk)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = chunk_count(self.len, self.size);
+        (len, Some(len))
+    }
+
+    fn nth(&mut self, index: usize) -> Option<&'a mut [T]> {
+        let all = self.rest.take()?;
+        let len = all.len();
+        let (_passed, rest) = all.split_at_mut(in_chunks(len, self.size, index));
+        self.len = rest.len();
+        self.rest = Some(rest);
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        let ChunksMut { rest, size, len: _ } = self;
+        chunk_count(rest.unwrap_or_default().len(), size)
+    }
+
+    fn last(self) -> Option<&'a mut [T]> {
+        let ChunksMut { rest, size, len } = self;
+        ChunksMut { rest, size, len }.next_back()
+    }
+}
+
+impl<'a, T> FusedIterator for ChunksMut<'a, T> {}
+
+impl<'a, T> DoubleEndedIterator for ChunksMut<'a, T> {
+    ghost next_back_gives = { specs.iter.Lifted specs.chunks.CutsBackMut };
+    ghost remaining_back = { specs.remaining.lending_back };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a mut [T]> {
+        let all = self.rest.take()?;
+        let len = all.len();
+        if len == 0 {
+            return None;
+        }
+
+        let (rest, chunk) = split_at_most_mut(all, round_down(len - 1, self.size));
+        self.len = rest.len();
+        self.rest = Some(rest);
+        Some(chunk)
+    }
+
+    fn nth_back(&mut self, index: usize) -> Option<&'a mut [T]> {
+        let all = self.rest.take()?;
+        let len = all.len();
+        let (rest, _passed) = all.split_at_mut(without_chunks(len, self.size, index));
+        self.len = rest.len();
+        self.rest = Some(rest);
+        self.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for ChunksMut<'a, T> {
+    ghost len_gives = { λ it. specs.chunks.Counts it.len it.size };
+
+    fn len(&self) -> usize {
+        chunk_count(self.len, self.size)
+    }
+}
+
+struct WholeChunksMut<'a, T> {
+    rest: &'a mut [T],
+    size: usize,
+
+    ghost is_whole: { 0 < size × (length rest.old % size ≡ 0) },
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T> Drop<m> for WholeChunksMut<'a, T> {
+    ghost dropped = { λ it. Lift {0, m} (specs.slice.IsKept it.rest) };
+
+    fn drop(&mut self);
+}
+
+pub struct ChunksExactMut<'a, T> {
+    whole: WholeChunksMut<'a, T>,
+    len: usize,
+    remainder: &'a mut [T],
+}
+
+impl<'a, T> Model for ChunksExactMut<'a, T> {
+    ghost Value = { specs.chunks.CuttingExactlyMut T };
+    ghost ChunksExactMut = {
+        λ whole len remainder.
+            record { chunks = record { rest = whole.rest; size = whole.size; len = len }; remainder = remainder }
+    };
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T> Drop<m> for ChunksExactMut<'a, T> {
+    ghost dropped = { λ it. Lift {0, m} (specs.slice.IsKept it.chunks.rest × specs.slice.IsKept it.remainder) };
+
+    fn drop(&mut self);
+}
+
+impl<'a, T> ChunksExactMut<'a, T> {
+    pub fn into_remainder(self) -> &'a mut [T]
+        ensures { (result ≡ self.remainder) × specs.slice.IsKept self.chunks.rest }
+    {
+        let ChunksExactMut { whole: _whole, len: _, remainder } = self;
+        remainder
+    }
+}
+
+impl<'a, T> Iterator for ChunksExactMut<'a, T> {
+    type Item = &'a mut [T];
+
+    ghost next_gives = { specs.iter.Lifted (specs.chunks.ExactlyMut specs.chunks.CutsMut) };
+    ghost remaining = { specs.remaining.exactly_lent specs.remaining.lending };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a mut [T]> {
+        let size = self.whole.size;
+        if self.whole.rest.len() < size {
+            return None;
+        }
+        let (chunk, rest) = replace(&mut self.whole.rest, empty_mut()).split_at_mut(size);
+        self.len = rest.len();
+        self.whole.rest = rest;
+        Some(chunk)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.whole.rest.len() / self.whole.size;
+        (len, Some(len))
+    }
+
+    fn nth(&mut self, index: usize) -> Option<&'a mut [T]> {
+        let passed = in_chunks(self.whole.rest.len(), self.whole.size, index);
+        let (_passed, rest) = replace(&mut self.whole.rest, empty_mut()).split_at_mut(passed);
+        self.len = rest.len();
+        self.whole.rest = rest;
+        self.next()
+    }
+
+    fn count(self) -> usize {
+        let ChunksExactMut { whole, len: _, remainder: _ } = self;
+        whole.rest.len() / whole.size
+    }
+
+    fn last(self) -> Option<&'a mut [T]> {
+        let ChunksExactMut { whole, len, remainder } = self;
+        ChunksExactMut { whole, len, remainder }.next_back()
+    }
+}
+
+impl<'a, T> FusedIterator for ChunksExactMut<'a, T> {}
+
+impl<'a, T> DoubleEndedIterator for ChunksExactMut<'a, T> {
+    ghost next_back_gives = { specs.iter.Lifted (specs.chunks.ExactlyMut specs.chunks.CutsBackMut) };
+    ghost remaining_back = { specs.remaining.exactly_lent specs.remaining.lending_back };
+
+    #[inline]
+    fn next_back(&mut self) -> Option<&'a mut [T]> {
+        let (len, size) = (self.whole.rest.len(), self.whole.size);
+        if len < size {
+            return None;
+        }
+        let (rest, chunk) = replace(&mut self.whole.rest, empty_mut()).split_at_mut(len - size);
+        self.len = rest.len();
+        self.whole.rest = rest;
+        Some(chunk)
+    }
+
+    fn nth_back(&mut self, index: usize) -> Option<&'a mut [T]> {
+        let left = without_chunks(self.whole.rest.len(), self.whole.size, index);
+        let (rest, _passed) = replace(&mut self.whole.rest, empty_mut()).split_at_mut(left);
+        self.len = rest.len();
+        self.whole.rest = rest;
+        self.next_back()
+    }
+}
+
+impl<'a, T> ExactSizeIterator for ChunksExactMut<'a, T> {
+    ghost len_gives = { λ it. specs.chunks.Counts it.chunks.len it.chunks.size };
+
+    fn len(&self) -> usize {
+        chunk_count(self.len, self.whole.size)
+    }
+}
+
+pub(super) fn split_at_most_mut<'a, T>(items: &'a mut [T], count: usize) -> (&'a mut [T], &'a mut [T])
+    ensures { specs.slice.LendsHalves items count result.0 result.1 }
+{
+    let len = items.len();
+    items.split_at_mut(if len < count { len } else { count })
+}

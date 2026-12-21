@@ -1,0 +1,370 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rules for code that has no frame: each move of the program against the instructions for it.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is
+from Rattle.assembler.specs.Follows use Shows as ShowsCore
+from Rattle.assembler.specs.Loaded use HasText, IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    CanExecute, Core, access_of, destination, effective, execute, register_number, set_flags,
+    unknown_flags, xmm_number
+from Rattle.assembler_theory.specs.Lemmas.Encodes use number-lt, xmm_number-lt
+from Rattle.assembler_theory.specs.Lemmas.Words use stored-eq
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, goes, halts, meaning, move, perform, returns, writes
+from Rattle.flat_ir.specs.Operators use x86_floats
+from Rattle.flat_ir.specs.Program use Placement, Program, names_of
+from Rattle.flat_tests.specs.Lemmas.Placements use hiding_all
+from Rattle.o3_interface.specs.Boundary use IsAtEntry, entry_words
+from Rattle.o3_interface.specs.Compiled use X86, host_of, scene_of
+from Rattle.o3_interface.specs.Emitted use
+    Emitted, HoldsNext, Performs, Runs, arrives, assumes, executes
+from Rattle.o3_interface.specs.Frame use CpuOf, Frame, Scene, Shows, core, frame_at, space
+from Rattle.o3_interface.specs.Held use Held, memory_of
+from Rattle.o3_refinement_tests.specs.Lemmas.Running use
+    From, cpu_with, image_has_bytes, may_read_return, placed, run, shows_itself
+from Rattle.o3_refinement_tests.specs.Lemmas.Words use allowed_at
+from Rattle.parts.specs.Lemmas.Rows use encodes
+from Rattle.parts.specs.Spells use bytes_of
+from Rattle.wide_run.specs.Run use Bytes, Junk, perm_of, store
+from Rattle.x64.specs.Exec use exec
+from Rattle.x64.types use Inst, Rel
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from Rattle.x64_refinement.specs.Instructions use
+    Address, Bits64, Instruction, R8, R9, Rax, Rcx, Rdi, Rdx, Register, Ret, Rsi, Rsp, Store, Xmm,
+    Xmm0
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+use Rattle.x86_processor.specs.Lemmas.Execute
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, core_of, runs_baseline, shows_its_core
+use Rattle.x86_processor.specs.Lemmas.Rows
+from RattleFunction.Processor use plain
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Memory use allowed, can_write, store_bytes
+from RattleLemmas.Processor use at
+from RattleLemmas.Widths use FitsSigned, w8
+from RattleLemmas.Words use displace
+from package.X86.Init use if◌then◌else◌
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub frameless : Placement
+frameless = hiding_all 0 false
+
+abbrev pub short_jump : (distance : ℤ) → Inst
+short_jump distance = Inst.Jmp (Rel.Short distance)
+
+pub record JumpsTo (linked : Linked) (from target : ℕ) : Type 0 where
+  pub distance : ℤ
+  pub is_near : FitsSigned w8 distance
+  pub has_text : HasText linked.text from (bytes_of (short_jump distance))
+  pub lands : displace (from + length (bytes_of (short_jump distance))) distance ≡ target
+  pub is_low : IsUserAddress target
+
+low_half : (is_wide : Bool) (whole low high : ℕ)
+    → whole % 2 ^ (if is_wide then 512 else 256)
+      ≡ (low + 2 ^ 128 * high) % 2 ^ (if is_wide then 512 else 256)
+    → whole % 2 ^ 128 % 2 ^ 64 ≡ low % 2 ^ 64
+low_half true _ _ _ same = omega
+low_half false _ _ _ same = omega
+
+low_bytes : (is_wide : Bool) (whole low high : ℕ)
+    → whole % 2 ^ (if is_wide then 512 else 256)
+      ≡ (low + 2 ^ 128 * high) % 2 ^ (if is_wide then 512 else 256)
+    → (whole % 2 ^ 128 + 2 ^ 128 * (whole / 2 ^ 128)) % 256 ^ 32 ≡ (low + 2 ^ 128 * high) % 256 ^ 32
+low_bytes true _ _ _ same = omega
+low_bytes false _ _ _ same = omega
+
+mod _ {linked : Linked} (x86 : X86 linked) (program : Program) (entry : ℕ) where
+  abbrev pub scene : Scene
+  scene = scene_of (host_of x86) (names_of program) x86_floats entry 0 (meaning program frameless)
+
+  mod _ (readable writable : ℕ → Bool) (Goal : ℕ → CpuOf scene → Type 0) where
+    from_core : {count address : ℕ} {it : Core} (cpu : CpuOf scene)
+        → ShowsCore scene.host.chip cpu.registers address it
+        → cpu.bytes ≡ it.bytes
+        → From scene readable writable Goal count address it
+        → Runs scene readable writable Goal count cpu
+    from_core {count} cpu shows has_bytes rest =
+        subst⁻¹
+          (λ bytes. Runs scene readable writable Goal count (cpu_with scene cpu.registers bytes))
+          has_bytes (rest.reaches cpu.registers shows)
+
+    -- The assembler has no short jump, so this goes by the processor's own rule.
+    run_short_jump : {count from target : ℕ} {it : Core}
+        → JumpsTo linked from target
+        → From scene readable writable Goal (suc count) target (set_flags unknown_flags it)
+        → From scene readable writable Goal count from it
+    unfolding exec
+    run_short_jump {from} {target} {it} jump rest = record {
+      reaches = λ registers shows. assumes λ sane _.
+          let cpu = cpu_with scene registers it.bytes in
+          let jumping = short_jump jump.distance in
+          let code : HasInst x86.machine x86.setting.image from jumping
+              (from + length (bytes_of jumping)) =
+            record {
+              bytes = bytes_of jumping;
+              in_image = λ i inside.
+                  let found = x86.is_linked.has_code _ _ (jump.has_text.byte i inside) in
+                  (found.0, found.1, image_has_bytes scene it.bytes sane _ _ found.0);
+              ends = (refl, jump.has_text.in_user_space);
+              encodes =
+                  ((encodes jumping jump.is_near tt).0, record { fit = jump.is_near; real = tt });
+              can_run = runs_baseline x86.machine jumping refl refl;
+              is_simple = refl;
+            } in
+          let is_low : ltb target (2 ^ 47) ≡ true = grind_qf only jump.is_low in
+          let rights = permissions x86.setting.image (plain readable writable) in
+          let (may_run, steps) =
+            Execute.executes {after = at target (record (core_of cpu) { perm = rights })}
+              (plain readable writable) code
+              (subst (λ here. Rows.Shows x86.machine view (core_of cpu) here cpu) shows.is_at
+                (shows_its_core x86.machine cpu))
+              tt (rw (jump.lands, is_low)) in
+          executes may_run λ later went.
+            let now = steps later went in
+            from_core later
+              (record {
+                is_at = now.rip;
+                register =
+                    fun_ext (λ r. now.gpr (register_number r) (number-lt r)) ∙ shows.register;
+                xmm =
+                    fun_ext (λ x.
+                      low_half x86.machine.config.xcr0.zmmHi256 _ _ _
+                        (now.vec (xmm_number x) (omega only (xmm_number-lt x))).0)
+                    ∙ shows.xmm;
+                wide =
+                    low_bytes x86.machine.config.xcr0.zmmHi256 _ _ _ (now.vec 15 omega).0
+                    ∙ shows.wide;
+                flags = x86.follows.has_unknown_flags later.registers;
+              })
+              (fun_ext now.bytes) rest;
+    }
+
+  mod _ (start : CpuOf scene) where
+    abbrev pub first : Core
+    first = core scene start
+
+    abbrev pub frame : Frame scene
+    frame = frame_at scene start (first.register Rsp)
+
+    abbrev pub moves : State → Move
+    moves now = move program frameless now (space frame).symbol
+
+    pub record IsIntact (it : Core) : Type 0 where
+      pub stack : it.register Rsp ≡ first.register Rsp
+      pub saved : map it.register callee_saved ≡ map first.register callee_saved
+      pub bytes : it.bytes ≡ first.bytes
+
+    -- A jump ends at a `Head`, where the proof starts again.
+    mod _ (Head : State → (address : ℕ) → Core → Type 0) where
+      -- The code at this address makes the move, after `rank` moves that take no instruction.
+      pub data Does : (rank : ℕ) → Move → (address : ℕ) → Core → Type 0 where
+        is_stuck : {rank address : ℕ} {it : Core} → Does rank halts address it
+        is_silent : {rank address : ℕ} {next : Junk → State} {it : Core} (junk : Junk)
+            → Does rank (moves (next junk)) address it
+            → Does (suc rank) (goes next) address it
+        computes : {rank from to : ℕ} {next : Junk → State} {it : Core} (i : Instruction)
+            → Is i (placed linked) from to
+            → CanExecute i to it × (access_of i it ≡ none)
+            → ((result : ℕ) → (execute i to result it).bytes ≡ it.bytes)
+            → ((result : ℕ)
+                → Does rank (moves (next λ _. 0)) (destination i to it) (execute i to result it))
+            → Does 0 (goes next) from it
+        stores :
+            {rank from to place bits : ℕ} {later : State} {it : Core} (address : Address)
+            (source : Register)
+            → Is (Store Bits64 address source) (placed linked) from to
+            → (place ≡ effective address it) × (bits ≡ it.register source)
+            → Does rank (moves later) to (execute (Store Bits64 address source) to 0 it)
+            → Does 0 (writes 8 place bits later) from it
+        jumps : {from target : ℕ} {next : Junk → State} {it : Core}
+            → JumpsTo linked from target
+            → Head (next λ _. 0) target (set_flags unknown_flags it)
+            → Does 0 (goes next) from it
+        leaves : {from to result second float third fourth fifth sixth seventh : ℕ} {it : Core}
+            → Is Ret (placed linked) from to
+            → IsIntact it
+            → (result ≡ it.register Rax) × (second ≡ it.register Rdx) × (float ≡ it.xmm Xmm0)
+            → (third ≡ it.register Rcx) × (fourth ≡ it.register Rsi) × (fifth ≡ it.register Rdi)
+              × (sixth ≡ it.register R8) × (seventh ≡ it.register R9)
+            → Does 0 (returns [ result, second, float, third, fourth, fifth, sixth, seventh ]) from
+                it
+
+      record Holds (rank : ℕ) (now : State) (bytes : Bytes) (cpu : CpuOf scene) : Type 0 where
+        is_entered : IsAtEntry frame
+        address : ℕ
+        seen : Core
+        does : Does rank (moves now) address seen
+        shows : ShowsCore scene.host.chip cpu.registers address seen
+        has_bytes : cpu.bytes ≡ seen.bytes
+        agrees : Shows frame bytes cpu
+
+      mod _
+          (again : (now : State) (address : ℕ) (it : Core)
+            → Head now address it
+            → (rank : ℕ) × Does rank (moves now) address it)
+          (is_entered : IsAtEntry frame) (held : Held) (bytes : Bytes) where
+        abbrev Agrees : Bytes → Core → Type 0
+        Agrees shown it = Shows frame shown (record start { bytes = it.bytes })
+
+        after_instruction :
+            {rank count address : ℕ} {readable writable : ℕ → Bool} {shown : Bytes} {it : Core}
+            (next : Junk → State)
+            → (later : ℕ) × Does later (moves (next λ _. 0)) address it
+            → Agrees shown it
+            → From scene readable writable
+                (HoldsNext frame (meaning program frameless) Holds rank next shown)
+                (suc count)
+                address it
+        after_instruction _ (later, does) agrees = record {
+          reaches = λ _ shows. arrives (λ _. 0, later, inl (omega only),
+              record {
+                is_entered = is_entered;
+                address = _;
+                seen = _;
+                does = does;
+                shows = shows;
+                has_bytes = refl;
+                agrees = agrees;
+              });
+        }
+
+        agrees_after_store : (place bits : ℕ) (address : Address) (source : Register) (it : Core)
+            → (place ≡ effective address it) × (bits ≡ it.register source)
+            → Agrees bytes it
+            → Agrees (store_bytes bytes 8 place bits) (execute (Store Bits64 address source) 0 0 it)
+        unfolding store_bytes
+        agrees_after_store _ _ address source it (same_place, same_word) agrees byte outside =
+            sym (
+              ap (λ (memory : Bytes). memory byte)
+                (stored-eq 8 (effective address it) (it.register source) _ it.bytes refl))
+            ∙ rw (same_place, same_word, agrees byte outside)
+
+        performs : {rank address : ℕ} {action : Move} {it : Core} (cpu : CpuOf scene)
+            → Does rank action address it
+            → ShowsCore scene.host.chip cpu.registers address it
+            → cpu.bytes ≡ it.bytes
+            → Agrees bytes it
+            → Performs frame
+                (meaning program frameless)
+                Holds rank held bytes cpu
+                (perform action (memory_of (space frame) held bytes))
+        unfolding store
+        performs _ is_stuck _ _ _ = tt
+        performs _ (is_silent {rank} junk does) shows has_bytes agrees = λ _ _ _ _. arrives (junk,
+            rank, inr (omega only),
+            record {
+              is_entered = is_entered;
+              address = _;
+              seen = _;
+              does = does;
+              shows = shows;
+              has_bytes = has_bytes;
+              agrees = rw has_bytes agrees;
+            })
+        performs cpu (computes {next} i code can keeps rest) shows has_bytes agrees =
+            λ readable writable _ _. from_core readable writable _ cpu shows has_bytes (
+              run scene readable writable _ i code (λ _. (can.0, rw can.1 tt))
+                λ result _. after_instruction next (_, rest result) (rw (keeps result) agrees))
+        performs cpu (stores {place} {bits} {later} {it} address source code same does) shows
+              has_bytes agrees =
+            let permission = perm_of (memory_of (space frame) held bytes) in
+            by_test (allowed can_write permission 8 place)
+              (λ may. rw may λ readable writable within _.
+                let is_writable : (byte : ℕ)
+                    → place ≤ byte
+                    → byte < place + 8
+                    → writable byte ≡ true =
+                  λ byte above below.
+                    (within byte).1
+                      (allowed_at can_write permission 8 place may byte above below) in
+                from_core readable writable _ cpu shows has_bytes (
+                  run scene readable writable _ (Store Bits64 address source) code
+                    (λ sane. (tt,
+                      rw (← same.0) (record {
+                        each = is_writable;
+                        is_low = omega only (
+                            sane.1 place
+                              (grind_qf only (is_writable place (omega only) (omega only))));
+                      })))
+                    λ _ _.
+                      after_instruction (λ _. later) (_, does)
+                        (agrees_after_store place bits address source it same agrees)))
+              λ refused. rw refused tt
+        performs cpu (jumps {next} jump head) shows has_bytes agrees = λ readable writable _ _.
+            from_core readable writable _ cpu shows has_bytes (
+              run_short_jump readable writable _ jump
+                (after_instruction next (again _ _ _ head) agrees))
+        performs cpu (leaves {it} code intact words more) shows has_bytes agrees =
+            λ readable writable grants. from_core readable writable _ cpu shows has_bytes (
+              run scene readable writable _ Ret code
+                (λ sane.
+                  rw (intact.stack, intact.bytes) (is_entered.is_called.can_return,
+                      may_read_return frame readable writable _ is_entered refl grants sane.0))
+                λ _ _. record {
+                  reaches = λ _ now.
+                      let has = λ (r : Register). ap (λ (all : Register → ℕ). all r) now.register in
+                      arrives (record {
+                        shows = agrees;
+                        is_back = record {
+                          is_at = now.is_at ∙ rw (intact.stack, intact.bytes);
+                          has_popped = has Rsp ∙ ap (◌+ 8) intact.stack;
+                          keeps_registers =
+                              ap (λ (all : Register → ℕ). map all callee_saved) now.register
+                              ∙ intact.saved;
+                        };
+                        has_results = rw (words.0, words.1, words.2, more.0, more.1, more.2, more.3,
+                            more.4, has Rax, has Rdx, has Rcx, has Rsi, has Rdi, has R8, has R9,
+                            ap (λ (all : Xmm → ℕ). all Xmm0) now.xmm);
+                      });
+                })
+
+      pub is_emitted :
+          ((now : State) (address : ℕ) (it : Core)
+            → Head now address it
+            → (rank : ℕ) × Does rank (moves now) address it)
+          → (rank : ℕ)
+          → Does rank
+              (moves
+                ((meaning program frameless).enter (first.register Rsp) (entry_words frame) λ _. 0))
+              entry first
+          → Emitted frame (meaning program frameless)
+      is_emitted again rank begins = record {
+        Holds = Holds;
+        shows = λ _ _ _ _ holds. holds.agrees;
+        opens = λ _ _ is_entered _. arrives (
+            inr
+              (record {
+                is_placed = record {
+                  is_aligned = λ never. absurd (omega only never);
+                  is_inside =
+                      omega only
+                        (is_entered.is_called.has_limit, is_entered.is_called.is_above_limit);
+                };
+                keeps_bytes = λ _ _. refl;
+              },
+                rank, λ _. 0,
+                record {
+                  is_entered = is_entered;
+                  address = entry;
+                  seen = first;
+                  does = begins;
+                  shows =
+                      subst (λ here. ShowsCore scene.host.chip start.registers here first)
+                        is_entered.is_at (shows_itself scene start);
+                  has_bytes = refl;
+                  agrees = λ _ _. refl;
+                }));
+        performs = λ _ held _ bytes cpu _ holds.
+            performs again holds.is_entered held bytes cpu holds.does holds.shows holds.has_bytes
+              (rw (← holds.has_bytes) holds.agrees);
+      }

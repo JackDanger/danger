@@ -1,0 +1,291 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the pass writes for a plan.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use find, is_some, only_if
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Rvalue, Statement, Ty, arm, assign, block, copy, extract, isize,
+    loop, non_null, operand, otherwise, raw_pointer, skip, switch, usize, variant_of, with_storage,
+    ◌⨾◌
+from RattleLanguage.Types use Concrete, scalar
+from RattleMirOptimizer.Promote.Parts use
+    Constructs, ForFields, Gathers, HasType, Initializes, IsBelow, NewLocals, Part, Scatters,
+    arm_for, field_types, new_cond, new_switch, no_part, split, stays, whole
+from RattlePlans.Plan use
+    IsFresh, IsReady, NeedsBytes, PartId, Plan, Use, begins, clears, field, loads, pieces,
+    reads_variant, stores, use_in
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## The tree of a part
+
+abbrev pub tag_of : Plan → PartId → Option Local
+tag_of plan id = only_if (ltb 1 (plan.variants id)) (plan.locals + id)
+
+abbrev pub or_no_part : (PartId → Part) → Option PartId → Part
+or_no_part tree (some id) = tree id
+or_no_part _ none = no_part
+
+abbrev pub leaf : Plan → PartId → Part
+leaf plan id = cond (plan.stays id) stays (whole (plan.locals + id))
+
+unfoldable pub tree : Plan → (depth : ℕ) → PartId → Part
+tree _ zero _ = no_part
+tree plan (suc depth) id = cond (eqb (pieces plan id) 0) (leaf plan id) (
+    split (tag_of plan id)
+      λ variant index. or_no_part (λ it. tree plan depth it) (field plan variant index id))
+
+unfoldable pub whole_type : Plan → Context → PartId → Concrete
+whole_type plan context id = elim (concrete context (plan.type id)) [
+  | some ty ↦ ty
+  | none ↦ scalar Ty.unit
+]
+
+abbrev pub below : Plan → (depth : ℕ) → PartId → (variant index : ℕ) → Part
+below plan depth id variant index = or_no_part (tree plan depth) (field plan variant index id)
+
+-- ## Fresh storage
+
+-- A load of the whole part from fresh storage gives the blank constant, or it faults.
+abbrev pub CanStart : Plan → Context → PartId → Type 0
+CanStart plan context id =
+    plan.variants id ≡ 0
+    → IsFresh plan id
+    → plan.is_blank id ≡ false
+    → plan.stays id ≡ false
+    → NeedsBytes context (plan.type id)
+
+pub record WholeStarts (frame : NewLocals) (ty : Ty) (local : Local) (code : Body) : Type 0 where
+  pub out : (own : Concrete)
+      → concrete frame.context ty ≡ some own
+      → is_some (layout_of frame.context.declarations own) ≡ true
+      → Initializes frame (whole local) own code
+
+abbrev pub has_digits : Ty → Bool
+has_digits Ty.bool = true
+has_digits usize = true
+has_digits isize = true
+has_digits raw_pointer = true
+has_digits non_null = true
+has_digits (Ty.int _) = true
+has_digits (Ty.float _) = true
+has_digits (Ty.maybe_nan _) = true
+has_digits _ = false
+
+-- ## A part, a field at a time
+
+abbrev pub FieldCode : Type 1
+FieldCode = (index : ℕ) → Concrete → (floor : Local) → Operand → Body → Type 0
+
+abbrev pub FieldsFrom :
+    FieldCode → (index : ℕ) → List Concrete → (floor : Local) → List Operand → Body → Type 0
+FieldsFrom _ _ [] _ [] code = code ≡ skip
+FieldsFrom Own index (first ∷ rest) floor (result ∷ others) code =
+    (own later : Body) × (higher : Local) × Own index first floor result own
+    × (floor ≤ higher)
+    × IsBelow result higher
+    × FieldsFrom Own (suc index) rest higher others later
+    × (code ≡ append own later)
+FieldsFrom _ _ _ _ _ _ = ⊥
+
+abbrev pub EachFrom : (ℕ → Concrete → Body → Type 0) → (index : ℕ) → List Concrete → Body → Type 0
+EachFrom _ _ [] code = code ≡ skip
+EachFrom Own index (first ∷ rest) code =
+    (own later : Body) × Own index first own
+    × EachFrom Own (suc index) rest later
+    × (code ≡ append own later)
+
+pub record Site (plan : Plan) (frame : NewLocals) (id : PartId) (depth : ℕ) : Type 0 where
+  pub ready : IsReady plan frame
+  pub exists : id < plan.size
+  pub deep : plan.size ≤ id + depth
+
+mod _ (plan : Plan) (frame : NewLocals) (id : PartId) where
+  abbrev pub types_in : (variant : ℕ) → List Concrete
+  types_in = field_types frame.context.declarations (whole_type plan frame.context id)
+
+  abbrev pub GathersField : (depth variant : ℕ) → FieldCode
+  GathersField depth variant index inner floor result own =
+      (x : Local) × (result ≡ copy x)
+      × (floor ≤ x)
+      × HasType frame x inner
+      × Gathers frame (below plan depth id variant index) inner floor x own
+
+  abbrev pub ScattersField :
+      (depth floor : ℕ) → Operand → (variant index : ℕ) → Concrete → Body → Type 0
+  ScattersField depth floor source variant index inner own =
+      (x : Local) × (later : Body) × (floor ≤ x)
+      × HasType frame x inner
+      × (own ≡ (assign x (extract source variant index) ⨾ later))
+      × Scatters frame (below plan depth id variant index) inner (suc x) (copy x) later
+
+  abbrev pub StartsField : (depth index : ℕ) → Concrete → Body → Type 0
+  StartsField depth index = Initializes frame (below plan depth id 0 index)
+
+  -- In each of these the code uses no scratch local below `floor`.
+  pub record Gathered (floor target : Local) (code : Body) : Type 0 where
+    pub out : (depth lower : ℕ)
+        → Site plan frame id depth
+        → lower ≤ floor
+        → plan.holds id ≡ false
+        → Gathers frame (tree plan depth id) (whole_type plan frame.context id) lower target code
+
+  pub record GatheredFields (variant floor count top : ℕ) (results : List Operand) (code : Body)
+      : Type 0 where
+    pub out : (depth lower : ℕ)
+        → Site plan frame id (suc depth)
+        → lower ≤ floor
+        → variant < plan.variants id
+        → plan.holds id ≡ false
+        → (next : ℕ) × (next ≤ top)
+          × ((others : List Operand) (later : Body)
+              → FieldsFrom
+                  (GathersField depth variant)
+                  count
+                  (drop count (types_in variant))
+                  next others later
+              → FieldsFrom
+                  (GathersField depth variant)
+                  0
+                  (types_in variant)
+                  lower
+                  (results ++ others)
+                  (append code later))
+
+  pub record GatheredVariant (floor target variant : ℕ) (code : Body) : Type 0 where
+    pub out : (depth lower : ℕ)
+        → Site plan frame id (suc depth)
+        → lower ≤ floor
+        → variant < plan.variants id
+        → plan.holds id ≡ false
+        → Constructs frame
+            (ForFields frame (GathersField depth variant) (types_in variant) lower)
+            (whole_type plan frame.context id)
+            variant target code
+
+  pub record Scattered (floor : Local) (source : Operand) (code : Body) : Type 0 where
+    pub out : (depth lower : ℕ)
+        → Site plan frame id depth
+        → lower ≤ floor
+        → Scatters frame (tree plan depth id) (whole_type plan frame.context id) lower source code
+
+  abbrev pub Begins : (ℕ → Concrete → Body → Type 0) → (variant count : ℕ) → Body → Type 0
+  Begins Own variant count code =
+      (later : Body)
+      → EachFrom Own count (drop count (types_in variant)) later
+      → EachFrom Own 0 (types_in variant) (append code later)
+
+  pub record ScatteredFields (floor : Local) (source : Operand) (variant count : ℕ) (code : Body)
+      : Type 0 where
+    pub out : (depth lower : ℕ)
+        → Site plan frame id (suc depth)
+        → lower ≤ floor
+        → variant < plan.variants id
+        → Begins (ScattersField depth lower source variant) variant count code
+
+  pub record Started (code : Body) : Type 0 where
+    pub out : (depth : ℕ)
+        → Site plan frame id depth
+        → Initializes frame (tree plan depth id) (whole_type plan frame.context id) code
+
+  pub record StartedFields (count : ℕ) (code : Body) : Type 0 where
+    pub out : (depth : ℕ)
+        → Site plan frame id (suc depth)
+        → 0 < plan.variants id
+        → Begins (StartsField depth) 0 count code
+
+-- ## A part of one that a single local holds
+
+pub data Opens (plan : Plan) (frame : NewLocals) (floor : Local)
+    : PartId → (target : Local) → Body → Type 0 where
+  opens_whole : (id : PartId) (target : Local)
+      → (plan.is_viewed id ≡ true) ⊎ (id ≤ plan.parent id)
+      → Opens plan frame floor id target (assign target (operand (copy (plan.locals + id))) ⨾ skip)
+  opens_field : {first : Body} (id : PartId) (value target : Local)
+      → plan.is_viewed id ≡ false
+      → plan.parent id < id
+      → floor ≤ value
+      → get_elem? frame.types value ≡ some (plan.type (plan.parent id))
+      → Opens plan frame floor (plan.parent id) value first
+      → Opens plan frame floor id target (
+          append first
+            (assign target (extract (copy value) (plan.variant id) (plan.index id)) ⨾ skip))
+
+abbrev pub OpensVariant :
+    Plan → NewLocals → (floor : Local) → PartId → (target : Local) → Body → Type 0
+OpensVariant plan frame floor id target code =
+    (value : Local) × (first : Body) × (floor ≤ value)
+    × (get_elem? frame.types value ≡ some (plan.type id))
+    × Opens plan frame floor id value first
+    × (code ≡ append first (assign target (variant_of (copy value)) ⨾ skip))
+
+-- ## Statements
+
+abbrev pub variant_code : Plan → PartId → Rvalue
+variant_code plan id =
+    let own = copy (plan.locals + id) in
+    cond (eqb (pieces plan id) 0) (variant_of own) (operand own)
+
+mod _ (plan : Plan) (frame : NewLocals) where
+  abbrev pub UseCode : Use → Body → Type 0
+  UseCode (loads target id) = λ code.
+      (plan.is_seen id ≡ false → Gathered plan frame id frame.scratch target code)
+      × (plan.is_seen id ≡ true → Opens plan frame frame.scratch id target code)
+  UseCode (reads_variant target id) = λ code.
+      (plan.is_seen id ≡ false → code ≡ (assign target (variant_code plan id) ⨾ skip))
+      × (plan.is_seen id ≡ true → OpensVariant plan frame frame.scratch id target code)
+  UseCode (stores id source) = Scattered plan frame id frame.scratch source
+  UseCode (clears id) = λ code. IsFresh plan id → Started plan frame id code
+  UseCode (begins id) = Started plan frame id
+
+  -- A store stays for an array that stays.
+  abbrev pub AccessCode : Statement → Use → Body → Type 0
+  AccessCode own (stores id source) code =
+      (first : Body) × UseCode (stores id source) first
+      × (code ≡ cond (plan.holds id) (own ⨾ first) first)
+  AccessCode _ it code = UseCode it code
+
+  abbrev pub LeafCode : Statement → Option Use → Body → Type 0
+  LeafCode own none code = code ≡ (own ⨾ skip)
+  LeafCode own (some it) code = AccessCode own it code
+
+  abbrev pub StorageCode : Local → Ty → Option PartId → (body code : Body) → Type 0
+  StorageCode pointer ty none body code = code ≡ (with_storage pointer ty body ⨾ skip)
+  StorageCode pointer ty (some id) body code =
+      (first : Body) × Started plan frame id first
+      × (code ≡ (with_storage pointer ty (append first body) ⨾ skip))
+
+  abbrev mutual
+    pub Replaced : (old new : Body) → Type 0
+    Replaced skip new = new ≡ skip
+    Replaced (first ⨾ rest) new =
+        (code later : Body) × Replaces first code × Replaced rest later × (new ≡ append code later)
+
+    pub Replaces : Statement → Body → Type 0
+    Replaces (block old) code = (new : Body) × Replaced old new × (code ≡ (block new ⨾ skip))
+    Replaces (loop old) code = (new : Body) × Replaced old new × (code ≡ (loop new ⨾ skip))
+    Replaces (with_storage pointer ty old) code =
+        (new : Body) × Replaced old new × StorageCode pointer ty (plan.root pointer) new code
+    Replaces (Statement.cond test a b) code =
+        (c d : Body) × Replaced a c × Replaced b d × (code ≡ new_cond test c d)
+    Replaces (switch test old) code =
+        (new : Arms) × ((bits : ℕ) → ArmReplaced old bits (arm_for new bits))
+        × (code ≡ new_switch test new)
+    Replaces own code = LeafCode own (use_in plan own) code
+
+    pub ArmReplaced : Arms → (bits : ℕ) → Body → Type 0
+    ArmReplaced (arm keys body rest) bits new = elim (is_some (find (eqb bits) keys)) [
+      | true ↦ Replaced body new
+      | false ↦ ArmReplaced rest bits new
+    ]
+    ArmReplaced (otherwise body) _ new = Replaced body new

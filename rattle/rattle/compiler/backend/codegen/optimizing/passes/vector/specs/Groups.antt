@@ -1,0 +1,244 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the emitter keeps, and what the lines that it writes compute.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.expand_theory.specs.Running use Lines
+from Rattle.lanes_theory.specs.Lane use lane, per, result, units
+from Rattle.lower_build.specs.Emits use Whole
+from Rattle.lower_theory.specs.Rules use Computes
+from Rattle.machine.specs.Sizes use format, width
+from Rattle.machine.types use Float, Width
+from Rattle.mid.specs.Floats use fused
+from Rattle.mid.specs.Graph use Line
+from Rattle.mid.specs.Grown use Sized
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.TheConstants use REGS
+from Rattle.mid.types use
+    Addr, BinOp, BlockOp, Both, Func, LaneOp, LaneSet, Operand, Reg-Type as Reg, VectorOp
+pub from Rattle.mid_func.specs.Lanes use half_of, twice_of
+from Rattle.simplify_theory.specs.Uses use OfReg
+from Rattle.vector.types use groups-Emitter as Emitter, groups-Group as Row
+from Rattle.vector_theory.specs.Carries use Carries, Group, Under, word_of
+pub from Rattle.vector_theory.specs.Lemmas.Carrying.Widths use at_lanes, in_turn
+from Rattle.wide_run.specs.Run use Floats, Mem
+from RattleIntegers.Integer use pos, ◌+ℤ◌
+from RattleLemmas.Lanes use lanewise3
+from RattleLemmas.Widths use FitsSigned, Width as W, bytes, w32, w64
+from RattleLemmas.Words use shift_left, shift_right, shift_right_signed, truncate
+from native.Bool use eqb
+from std.Bool use cond, true
+from std.List use List
+from std.Path use ◌≡◌
+
+abbrev pub group_of : Row → Group
+group_of g = record { first = g.first.id; step = g.step; w = g.w }
+
+abbrev pub word_in : Row → ℕ → Operand
+word_in g q = Operand.Reg record { id = word_of (group_of g) q }
+
+abbrev pub IsReg : Operand → Type 0
+IsReg a = (r : Reg) × (a ≡ Operand.Reg r)
+
+-- how many words k lanes take, and how many a group of this step has
+abbrev pub words_of : ℕ → Width → ℕ
+words_of k w = (k * bytes (width w) + 7) / 8
+
+abbrev pub count_of : ℕ → Width → ℕ → ℕ
+count_of k w step = cond (eqb step 0) 1 (words_of k w)
+
+-- the lanes fill their last word
+abbrev pub Fills : ℕ → Width → Type 0
+Fills k w = k * bytes (width w) % 8 ≡ 0
+
+abbrev pub out_of : Emitter → Func
+out_of e = e.out.old
+
+abbrev pub regs_of : Emitter → ℕ
+regs_of e = (out_of e).nregs
+
+abbrev pub Ready : Emitter → Type 0
+Ready e = Sized (out_of e) × (1 ≤ e.turns) × (e.turns ≤ 1024)
+
+-- the set of operations, and what the function that gets the lines is at the end
+abbrev pub fixed_of : Emitter → LaneSet × Func
+fixed_of e = (e.set.now, e.out.new)
+
+abbrev pub Steady : Emitter → Emitter → Type 0
+Steady e e' =
+    Ready e' × (e'.turns ≡ e.turns) × (fixed_of e' ≡ fixed_of e) × (e'.ok ≡ true → e.ok ≡ true)
+
+-- no table ran out of room, and each line has a rule
+abbrev pub Fine : Emitter → Type 0
+Fine e = Whole (out_of e) × (e.ok ≡ true)
+
+abbrev pub Sound : Row → Type 0
+Sound g = (g.first.id < REGS) × (g.step ≤ 1)
+
+-- the group's words are registers of the function
+abbrev pub Held : Emitter → Row → Type 0
+Held e g = Sound g × (Whole (out_of e) → Under e.turns (regs_of e) (group_of g))
+
+abbrev pub Shaped : Emitter → Row → Width → Type 0
+Shaped e g w = Held e g × (g.w ≡ w)
+
+-- these lines were written
+abbrev pub Added : Emitter → Emitter → List Line → Type 0
+Added e e' ls = Steady e e' × Lines (out_of e) (out_of e') ls
+
+-- the lines leave memory and the older registers, and P holds of the registers before and after
+-- them
+abbrev pub Wrote : Emitter → Emitter → (Floats → Regs → Regs → Type 0) → Type 0
+Wrote e e' P =
+    (ls : List Line) × Added e e' ls
+    × (Fine e'
+        → (area : ℕ) (ρ : Regs) (m : Mem) → Computes area (regs_of e) ls ρ m (P m.space.floats ρ))
+
+-- the group's words are new registers
+abbrev pub New : Emitter → Emitter → Row → Type 0
+New e e' g =
+    Whole (out_of e')
+    → (g.first.id ≡ regs_of e) × (regs_of e' ≡ regs_of e + count_of e.turns g.w g.step)
+
+-- the group's words came after all that e had
+abbrev pub Later : Emitter → Emitter → Row → Type 0
+Later e e' g = Whole (out_of e') → regs_of e ≤ g.first.id
+
+-- the word with the low bits of x in each lane
+abbrev pub splat_of : Width → ℕ → ℕ
+splat_of w x = truncate w64 (truncate (width w) x * units w)
+
+-- the group's one word has them, up to what lies above a word
+abbrev pub Splat : Regs → Row → ℕ → Type 0
+Splat ρ g x = truncate w64 (ρ g.first.id) ≡ splat_of g.w x
+
+-- the operation of a format
+abbrev pub op_of : Float → BlockOp
+op_of Float.F32 = BlockOp.FusedSingles
+op_of Float.F64 = BlockOp.FusedDoubles
+
+abbrev pub reg_at : Row → ℕ → Reg
+reg_at g q = record { id = word_of (group_of g) q }
+
+abbrev pub pair_at : Row → ℕ → ℕ → Both
+pair_at g low high = record { low = reg_at g low; high = reg_at g high }
+
+-- each word of d is the fused product of those words of a and b and the sum in c, lane by lane
+abbrev pub GotFused : ℕ → Floats → Regs → Regs → Float → Group → Group → Group → Group → Type 0
+GotFused k φ ρ ρ' f d a b c =
+    (q : ℕ)
+    → q * per d.w < k
+    → ρ' (word_of d q)
+      ≡ lanewise3 8 (width d.w) (fused φ (format f)) (truncate w64 (ρ (word_of a q)))
+          (truncate w64 (ρ (word_of b q))) (truncate w64 (ρ (word_of c q)))
+
+-- each word of d is the operation, at the width u, on that word of a and the number
+abbrev pub GotAt : ℕ → Floats → Regs → Regs → Group → LaneOp → Width → Group → ℕ → Type 0
+GotAt k φ ρ ρ' d op u a c =
+    (q : ℕ) → q * per d.w < k → ρ' (word_of d q) ≡ result φ op u (ρ (word_of a q)) c
+
+-- each word of d is that word of a turned by half in lanes of 32 bits, and then in lanes of 16
+abbrev pub TurnedHalves : ℕ → Floats → Regs → Regs → Group → Group → Type 0
+TurnedHalves k φ ρ ρ' d a =
+    (q : ℕ)
+    → q * per d.w < k
+    → ρ' (word_of d q)
+      ≡ result φ (LaneOp.Vector VectorOp.Rol) Width.W16
+          (result φ (LaneOp.Vector VectorOp.Rol) Width.W32 (ρ (word_of a q)) 16) 8
+
+pub data Shifts : VectorOp → (W → ℕ → ℕ → ℕ) → Type 0 where
+  up : Shifts VectorOp.Shl shift_left
+  down : Shifts VectorOp.Shr shift_right
+  signed : Shifts VectorOp.Sar shift_right_signed
+
+-- a shift in each lane, the line by a count in each lane, and the line by one count
+pub data ShiftPair : BinOp → VectorOp → VectorOp → Type 0 where
+  left : ShiftPair BinOp.Shl VectorOp.ShlBy VectorOp.Shl
+  right : ShiftPair BinOp.Shr VectorOp.ShrBy VectorOp.Shr
+  signed : ShiftPair BinOp.Sar VectorOp.SarBy VectorOp.Sar
+
+abbrev pub AtMost : ℕ → (ℕ → ℕ) → ℕ → Type 0
+AtMost k f most = (j : ℕ) → j < k → truncate w64 (f j) ≤ most
+
+-- the displacement has room for the words after the first
+abbrev pub Reachable : Addr → Type 0
+Reachable a = FitsSigned w32 (a.disp +ℤ pos 8192)
+
+-- the top lane of a word
+abbrev pub top_lane : Width → ℕ → ℕ
+top_lane w x = lane w x (per w - 1)
+
+-- x, and then f
+abbrev pub delayed : ℕ → (ℕ → ℕ) → ℕ → ℕ
+delayed x f zero = x
+delayed x f (suc j) = f j
+
+-- words 2q and 2q + 1 of d are what the two operations made, on lanes of width u, of word q of a
+-- and of b
+abbrev pub PartedBy :
+    ℕ → Floats → Regs → Regs → Width → VectorOp → VectorOp → Group → Group → Group → Type 0
+PartedBy k φ ρ ρ' u low high d a b =
+    (q : ℕ)
+    → q * per a.w < k
+    → (ρ' (word_of d (2 * q)) ≡ result φ (LaneOp.Vector low) u (ρ (word_of a q)) (ρ (word_of b q)))
+      × (ρ' (word_of d (2 * q + 1))
+          ≡ result φ (LaneOp.Vector high) u (ρ (word_of a q)) (ρ (word_of b q)))
+
+-- four groups of lanes of w, in turn: two zips of a and c and of b and e, and one of those
+abbrev pub FourLanes :
+    ℕ → Floats → Regs → Regs → Group → Width → Group → Group → Group → Group → Type 0
+FourLanes k φ ρ ρ' d w a b c e =
+    (f₀ f₁ f₂ f₃ : ℕ → ℕ)
+    → Carries k ρ a f₀
+    → Carries k ρ b f₁
+    → Carries k ρ c f₂
+    → Carries k ρ e f₃
+    → Carries (4 * k) ρ' (at_lanes d w) (in_turn (in_turn f₀ f₂) (in_turn f₁ f₃))
+
+-- lanes that may be doubled twice
+abbrev pub Narrow : Width → Type 0
+Narrow w = ¬ (w ≡ Width.W64) × ¬ (twice_of w ≡ Width.W64)
+
+abbrev pub Parted : ℕ → Floats → Regs → Regs → VectorOp → VectorOp → Group → Group → Group → Type 0
+Parted k φ ρ ρ' low high d a b = PartedBy k φ ρ ρ' a.w low high d a b
+
+-- a number, or a register of the function
+abbrev pub Older : Emitter → Operand → Type 0
+Older e a = Whole (out_of e) → OfReg (λ r. r < regs_of e) a
+
+abbrev pub below_in : Operand → Row → ℕ → Operand
+below_in before a zero = before
+below_in before a (suc q) = word_in a q
+
+abbrev pub OnBelow : ℕ → Floats → Regs → Regs → Row → LaneOp → Operand → Row → Type 0
+OnBelow k φ ρ ρ' d op before a =
+    (q : ℕ)
+    → q * per a.w < k
+    → ρ' (word_of (group_of d) q)
+      ≡ result φ op Width.W64 (operand ρ (below_in before a q)) (operand ρ (word_in a q))
+
+abbrev pub MovedUp : ℕ → Regs → Regs → Row → Operand → Row → Type 0
+MovedUp k ρ ρ' d before a =
+    (q : ℕ) → q * per a.w < k → ρ' (word_of (group_of d) q) ≡ operand ρ (below_in before a q)
+
+-- each word of d has the top lane of the word below, and above it the lanes of that word of a
+abbrev pub Slid : ℕ → Regs → Regs → Row → Operand → Row → Type 0
+Slid k ρ ρ' d before a =
+    (q i : ℕ)
+    → q * per a.w < k
+    → i < per a.w
+    → lane a.w (ρ' (word_of (group_of d) q)) i
+      ≡ delayed (top_lane a.w (operand ρ (below_in before a q)))
+          (lane a.w (ρ (word_of (group_of a) q))) i
+
+-- the two words of d are new, and are the last two of a
+abbrev pub LastWords : Emitter → Emitter → Row → Row → Type 0
+LastWords e e' a d =
+    Sound d
+    × (d.w ≡ a.w)
+    × (d.step ≡ 1)
+    × (Whole (out_of e') → (regs_of e ≤ d.first.id) × (d.first.id + 2 ≤ regs_of e'))
+    × Wrote e e' λ φ ρ ρ'.
+      (f : ℕ → ℕ)
+      → Carries e.turns ρ (group_of a) f
+      → top_lane a.w (ρ' (d.first.id + 1)) ≡ truncate (width a.w) (f (e.turns - 1))

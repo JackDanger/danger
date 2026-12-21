@@ -1,0 +1,461 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The steps that make a frame, use its slots and give its memory back.
+mod Frames {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Quantifiers use truth
+from RattleAssertions.Shares use whole
+from RattleCoroutines.Frames {𝓁} use
+    Contents, FrameCode, Initial, Kept, Slots, any_in_use, blank, captured, copied, fframe, fslot,
+    fslots, holding, in_use, initial_operand, initial_slot, new_frame, pointing, restore_all,
+    save_all, slot_address, tag_address, vacant, whole_frame, with_slot, without_copies,
+    without_copy
+from RattleCoroutines.Suspending {𝓁} use fin_state, state_value
+from RattleDenotation.Context use gives
+from RattleDenotation.Expressions use Locals, read
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Layout use has_overlaid_fields
+from RattleDenotation.Expressions use union_value
+from RattleSep.Places.Variants use pack_of
+from RattleLanguage.Syntax use Body, Ty, assign, copy, deref, field_of, u32
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of
+from RattleLanguage.Value use Pointer, Value, Values, aggregate, next_value, ptr, to_values
+from RattleOwnership.Atom {𝓁} use has_room
+from RattleOwnership.Formula {𝓁} use Formula, fatom, fwand
+from RattleOwnership.Meaning {𝓁} use mean
+from RattleOwnership.Place {𝓁} use points, remainder, room
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use
+    FieldValues, HasLayout, IsPlace, IsVariant, hides_niche, int_type, layout_for, non_null_type,
+    or_else, unit_type
+from RattleSep.Obtaining use learn
+from RattleSep.Place {𝓁} use each_field, each_type
+from RattleSep.Places.Fields {𝓁} use points_fields, rooms_room
+from RattleSep.Places.Laws {𝓁} use maybe_uninit_in, maybe_uninit_out, points_place, points_room
+from RattleSep.Places.Typing use aggregate_typed, field_has_layout, int_typed
+from RattleSep.Statements.Accesses {𝓁} use
+    blank_read, blank_typed, blank_value, loading_from, storing
+from RattleSep.Statements.Control {𝓁} use Activation, Knows, Stack, before_body, context_for
+from RattleSep.Statements.Effects {𝓁} use addressing
+from RattleSep.Statements.Operands {𝓁} use operand_reads, present, variant_known
+from RattleSep.Statements.Rules {𝓁} use receive_rule, value_rule
+from RattleSep.Statements.Steps {𝓁} use After, At, laid_out
+use RattleSep.Statements.Symbolic as Symbolic
+from RattleSep.Statements.Symbolic use
+    Assigned, Frame, field_type, field_types, is_pointer, kind_of, local_type, local_value,
+    operand_in, place_in, type_in
+from RattleSep.Typing use HaveTypes, field_values
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    alone, along, applied, assoc, assuming, comm, drop_emp, forget, itself, mono, rotate, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, by, exact, from, have, ◌>>=◌, ◌>>◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev Found : Type 0
+Found = Option ((Concrete × Pointer) × Bool)
+
+abbrev pub slot_in : Slots → ℕ → Symbolic.Typed
+slot_in slots slot = elim (get_elem? slots slot) [
+  | some (c, holding v) ↦ (c, v)
+  | some (c, _) ↦ (c, Value.unit)
+  | none ↦ (unit_type, Value.unit)
+]
+
+abbrev pub local_in : Assigned → ℕ → Symbolic.Typed
+local_in A x = or_else (unit_type, Value.unit) (local_value A x)
+
+abbrev pub field_for : Initial → Concrete
+field_for (captured _ c _) = c
+field_for (blank _ c) = maybe_uninit_of c
+
+same_slot : (c : Concrete) (old : Contents) (slot : ℕ) (slots : Slots)
+    → get_elem? slots slot ≡ some (c, old)
+    → with_slot slot old slots ≡ slots
+same_slot _ _ _ [] _ = refl
+same_slot c old zero (it ∷ rest) e = λ i. (it.0, (sym (some-injective it (c, old) e) i).1) ∷ rest
+same_slot c old (suc slot) (it ∷ rest) e = λ i. it ∷ same_slot c old slot rest e i
+
+-- What a step looks up, and what it has to find.
+pub record Check : Type 1 where
+  pub Of : Type 0
+  pub found : Of
+  pub wanted : Of
+
+abbrev pub Passes : Check → Type 0
+Passes it = ◌≡◌ {A = it.Of} it.found it.wanted
+
+abbrev pub checking : {A : Type 0} (found wanted : A) → Check
+checking {A} found wanted = record { Of = A; found = found; wanted = wanted }
+
+abbrev pub no_checks : Check
+no_checks = checking {A = Unit {0}} tt tt
+
+infixr 20 ◌also◌
+abbrev pub ◌also◌ : Check → Check → Check
+a also b = checking {A = a.Of × b.Of} (a.found, b.found) (a.wanted, b.wanted)
+
+mod _ ⦃D : Declarations⦄ (F : Frame) (code : FrameCode) (frame : Concrete) (p : Pointer) where
+  abbrev pub finds_slot : Assigned → (local : ℕ) → Concrete → (slot : ℕ) → Check
+  finds_slot A x pointer slot =
+      checking {A = Option Concrete × Bool × Found × Found} (local_type F x,
+          is_pointer (kind_of pointer), place_in F A (field_of (whole_frame code) 0 (suc slot)),
+          place_in F A (whole_frame code))
+        (some pointer, true,
+          some ((or_else unit_type (field_type F.known frame 0 (suc slot)),
+              slot_address frame p slot),
+            true),
+          some ((frame, p), true))
+
+  abbrev pub with_cursor : (slot : ℕ) → Assigned → Assigned
+  with_cursor slot A = (code.cursor, (non_null_type, ptr (slot_address frame p slot))) ∷ A
+
+  abbrev pub after_saving : List Kept → Assigned → Slots → Assigned × Slots
+  after_saving [] A slots = (A, slots)
+  after_saving (copied x slot _ ∷ more) A slots =
+      after_saving more (with_cursor slot A) (with_slot slot (holding (local_in A x).1) slots)
+  after_saving (pointing _ _ ∷ more) A slots = after_saving more A slots
+
+  abbrev pub can_save : List Kept → Assigned → Slots → Check
+  can_save [] _ _ = no_checks
+  can_save (copied x slot ty ∷ more) A slots =
+      let a = local_in A x in
+      let B = with_cursor slot A in
+      finds_slot A code.cursor non_null_type slot
+      also checking (get_elem? slots slot) (some (a.0, vacant))
+      also checking {A = Option Symbolic.Typed × Found}
+          (operand_in B (copy x), place_in F B (deref (copy code.cursor) ty))
+          (some (a.0, a.1), some ((a.0, slot_address frame p slot), true))
+      also can_save more B (with_slot slot (holding a.1) slots)
+  can_save (pointing _ _ ∷ more) A slots = can_save more A slots
+
+  abbrev pub after_restoring : Slots → List Kept → Assigned → Assigned
+  after_restoring _ [] A = A
+  after_restoring slots (copied x slot _ ∷ more) A =
+      after_restoring slots more ((x, slot_in slots slot) ∷ with_cursor slot A)
+  after_restoring slots (pointing x slot ∷ more) A =
+      after_restoring slots more ((x, (non_null_type, ptr (slot_address frame p slot))) ∷ A)
+
+  abbrev pub can_restore : Slots → List Kept → Assigned → Check
+  can_restore _ [] _ = no_checks
+  can_restore slots (copied x slot ty ∷ more) A =
+      let a = slot_in slots slot in
+      let B = with_cursor slot A in
+      finds_slot A code.cursor non_null_type slot
+      also checking (get_elem? slots slot) (some (a.0, holding a.1))
+      also checking {A = Option Concrete × Found}
+          (local_type F x, place_in F B (deref (copy code.cursor) ty))
+          (some a.0, some ((a.0, slot_address frame p slot), true))
+      also can_restore slots more ((x, a) ∷ B)
+  can_restore slots (pointing x slot ∷ more) A =
+      finds_slot A x non_null_type slot
+      also can_restore slots more ((x, (non_null_type, ptr (slot_address frame p slot))) ∷ A)
+
+mod _ ⦃D : Declarations⦄ (F : Frame) (A : Assigned) where
+  abbrev pub can_fill : List Initial → Check
+  can_fill [] = no_checks
+  can_fill (captured x c v ∷ rest) =
+      checking (operand_in A (copy x)) (some (c, v)) also can_fill rest
+  can_fill (blank ty c ∷ rest) =
+      checking (type_in F ty) (some (maybe_uninit_of c)) also can_fill rest
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  abbrev initial_values : (slots : List Initial) → FieldValues (map field_for slots)
+  initial_values [] = tt
+  initial_values (captured _ _ v ∷ rest) = (v, initial_values rest)
+  initial_values (blank _ c ∷ rest) =
+      (blank_value c (layout_for (maybe_uninit_of c)), initial_values rest)
+
+  initials_read : (F : Frame) (A : Assigned) (l : Locals)
+      → Knows A l
+      → (slots : List Initial) → Passes (can_fill F A slots)
+      → ((i : ℕ) (c : Concrete) → get_elem? (map field_for slots) i ≡ some c → HasLayout c)
+      → (values : List Value) × (traverse (read (context_for F) l) (map initial_operand slots)
+          ≡ some values)
+        × (to_values values ≡ field_values (map field_for slots) (initial_values slots))
+        × HaveTypes (map field_for slots) (initial_values slots)
+  initials_read F A l knows [] _ _ = ([], refl, refl, tt)
+  initials_read F A l knows (captured x c v ∷ rest) e sized =
+      let (values, are, equal, typed) =
+        initials_read F A l knows rest (λ i. (e i).1) λ i. sized (suc i) in
+      let reads = operand_reads F l knows (copy x) (c, v) λ i. (e i).0 in
+      (v ∷ values, λ i. bind (reads.0 i) λ w. bind (are i) λ ws. some (w ∷ ws),
+        ap (next_value v) equal, (reads.1, typed))
+  initials_read F A l knows (blank ty c ∷ rest) e sized =
+      let (values, are, equal, typed) =
+        initials_read F A l knows rest (λ i. (e i).1) λ i. sized (suc i) in
+      let h = sized 0 (maybe_uninit_of c) refl in
+      let v = blank_value c (layout_for (maybe_uninit_of c)) in
+      let reads = blank_read F l ty c (λ i. (e i).0) h in
+      (v ∷ values, λ i. bind (reads i) λ w. bind (are i) λ ws. some (w ∷ ws),
+        ap (next_value v) equal, (blank_typed c h, typed))
+
+  abbrev pub frame_at : Concrete → Pointer → Slots → Assertion
+  frame_at frame p slots = mean (fframe frame p slots)
+
+  one_slot :
+      (address : ℕ → Pointer) (c : Concrete) (old new : Contents) (all : Formula) (slot : ℕ)
+      (slots : Slots)
+      → get_elem? slots slot ≡ some (c, old)
+      → mean (fslots address slots all)
+        ⊢ mean (fslot (address slot) c old)
+          ∗ (mean (fslot (address slot) c new)
+              -∗ mean (fslots address (with_slot slot new slots) all))
+  one_slot address c old new all slot [] e = absurd (none-ne-some (c, old) e)
+  one_slot address c old new all zero (it ∷ rest) e =
+      let is = some-injective it (c, old) e in
+      mono (along (λ (a : Concrete × Contents). mean (fslot (address 0) a.0 a.1)) is) (
+        assuming _ _ _ (
+          comm _ _
+          ⨾ mono (along (λ (a : Concrete × Contents). mean (fslot (address 0) a.0 new)) (sym is))
+              itself))
+  one_slot address c old new all (suc slot) (it ∷ rest) e =
+      mono itself (one_slot (λ i. address (suc i)) c old new _ slot rest e)
+      ⨾ rotate _ _ _
+      ⨾ mono itself (assuming _ _ _ (assoc _ _ _ ⨾ mono itself (applied _)))
+
+  copy_forgotten : (p : Pointer) (c : Concrete) (it : Contents)
+      → mean (fslot p c it) ⊢ mean (fslot p c (without_copy it))
+  copy_forgotten p c (holding v) = points_room c p v
+  copy_forgotten _ _ _ = itself
+
+  copies_forgotten : (address : ℕ → Pointer) (all : Formula) (slots : Slots)
+      → mean (fslots address slots all) ⊢ mean (fslots address (without_copies slots) all)
+  copies_forgotten _ _ [] = itself
+  copies_forgotten address all (it ∷ rest) =
+      mono (copy_forgotten (address 0) it.0 it.1) (copies_forgotten (λ i. address (suc i)) _ rest)
+
+  slots_returned : (address : ℕ → Pointer) (all : Formula) (slots : Slots)
+      → any_in_use slots ≡ false
+      → mean (fslots address slots all) ⊢ mean all
+  slots_returned _ _ [] _ = itself
+  slots_returned _ _ ((_, in_use) ∷ _) e = absurd (false≢true (sym e))
+  slots_returned address all ((c, vacant) ∷ rest) e =
+      mono itself
+        (slots_returned (λ i. address (suc i)) (fwand (fatom (has_room c (address 0))) all) rest e)
+      ⨾ comm _ _
+      ⨾ applied _
+  slots_returned address all ((c, holding v) ∷ rest) e =
+      mono (points_room c (address 0) v)
+        (slots_returned (λ i. address (suc i)) (fwand (fatom (has_room c (address 0))) all) rest e)
+      ⨾ comm _ _
+      ⨾ applied _
+
+  slots_filled :
+      (address : ℕ → Pointer) (all : Formula) (padding : Assertion) (slots : List Initial)
+      → each_field
+            (λ i c. points c whole (address i))
+            (map field_for slots)
+            (initial_values slots)
+            padding
+          ∗ (each_type (λ i c. room c (address i)) (map field_for slots) padding -∗ mean all)
+        ⊢ mean (fslots address (map initial_slot slots) all)
+  slots_filled _ _ _ [] = comm _ _ ⨾ applied _
+  slots_filled address all padding (captured _ c _ ∷ rest) =
+      assoc _ _ _
+      ⨾ mono itself (
+          mono itself
+            (assuming _ _ _ (assuming _ _ _ (assoc _ _ _ ⨾ mono itself (comm _ _) ⨾ applied _)))
+          ⨾ slots_filled (λ i. address (suc i)) (fwand (fatom (has_room c (address 0))) all) padding
+              rest)
+  slots_filled address all padding (blank _ c ∷ rest) = by do
+    from [ "fields", "back" ]
+    have [ "fields" ] [ "field", "fields" ] itself
+    here ← learn [ "field" ] (points_place _ _ _ _)
+    exact [ "field", "fields", "back" ] (
+        mono (points_room _ _ _ ⨾ maybe_uninit_out c (address 0)) (
+          mono itself (
+            assuming _ _ _ (
+              assuming _ _ _ (
+                assoc _ _ _
+                ⨾ mono itself (comm _ _ ⨾ mono (maybe_uninit_in (address 0) here.has_layout) itself)
+                ⨾ applied _)))
+          ⨾ slots_filled (λ i. address (suc i)) (fwand (fatom (has_room c (address 0))) all) padding
+              rest))
+
+  mod _ (frame : Concrete) (p : Pointer) where
+    pub frame_place : (slots : Slots) → frame_at frame p slots ⊢ truth (IsPlace frame p)
+    unfolding fframe
+    frame_place _ = for_each λ here. forget ⨾ give here
+
+    pub frame_slot : (c : Concrete) (old new : Contents) (slot : ℕ) (slots : Slots)
+        → get_elem? slots slot ≡ some (c, old)
+        → frame_at frame p slots
+          ⊢ mean (fslot (slot_address frame p slot) c old)
+            ∗ (mean (fslot (slot_address frame p slot) c new)
+                -∗ frame_at frame p (with_slot slot new slots))
+    unfolding fframe
+    frame_slot c old new slot slots e = for_each λ here.
+        one_slot (slot_address frame p) c old new _ slot slots e
+        ⨾ mono itself (assuming _ _ _ (applied _ ⨾ give here))
+
+    pub forget_copies :
+        (slots : Slots) → frame_at frame p slots ⊢ frame_at frame p (without_copies slots)
+    unfolding fframe
+    forget_copies slots =
+        for_each λ here. copies_forgotten (slot_address frame p) _ slots ⨾ give here
+
+    pub frame_room : (slots : Slots)
+        → any_in_use slots ≡ false
+        → frame_at frame p slots ∗ room (int_type u32) (tag_address frame p) ⊢ room frame p
+    unfolding fframe
+    frame_room slots e =
+        mono
+          (for_each λ _.
+            slots_returned (slot_address frame p)
+              (fwand (fatom (has_room (int_type u32) (tag_address frame p)))
+                (fatom (has_room frame p)))
+              slots e)
+          itself
+        ⨾ applied _
+
+  -- Wherever the value v is put, it is a frame in state 0 with these slots.
+  abbrev pub IsNewFrame : Concrete → Slots → Value → Type (𝓁 + 1)
+  IsNewFrame frame slots v =
+      (p : Pointer)
+      → points frame whole p v ⊢ mean (fin_state (tag_address frame p) 0) ∗ frame_at frame p slots
+
+  is_new_frame : (frame : Concrete) (slots : List Initial)
+      → IsVariant frame (hides_niche frame) 0 (int_type u32 ∷ map field_for slots)
+      → pack_of frame ≡ none
+      → IsNewFrame frame (map initial_slot slots) (
+          aggregate frame 0 (
+            next_value (state_value 0) (field_values (map field_for slots) (initial_values slots))))
+  unfolding fframe
+  is_new_frame frame slots variant unpacked p = by do
+    from [ "all" ]
+    here ← learn [ "all" ] (points_place _ _ _ _)
+    have [ "all" ] [ "tag", "fields" ]
+        (points_fields whole p variant unpacked (state_value 0, initial_values slots))
+    exact [ "tag", "fields" ] (
+        mono itself (
+          alone
+          ⨾ mono itself
+              (assuming _ _ _ (drop_emp ⨾ assuming _ _ _ (comm _ _ ⨾ rooms_room p variant unpacked)))
+          ⨾ slots_filled (slot_address frame p)
+              (fwand (fatom (has_room (int_type u32) (tag_address frame p)))
+                (fatom (has_room frame p)))
+              (remainder frame whole p 0) slots
+          ⨾ give here))
+
+  -- ---- Steps. Each equation is `refl`.
+
+  mod _ {X : Activation} {Γ : Hypotheses} where
+    pub making_frame :
+        {s : Stack} {A : Assigned} {x : ℕ} (ty : Ty) (frame : Concrete) (slots : List Initial)
+        → Passes (
+            checking {A = Option Concrete × Option Concrete × Option (List Concrete)}
+              (local_type X.frame x, type_in X.frame ty, field_types X.frame.known frame 0)
+              (some frame, some frame, some (int_type u32 ∷ map field_for slots))
+            also can_fill X.frame A slots)
+        → ((v : Value)
+            → IsNewFrame frame (map initial_slot slots) v
+            → After X Γ ((x, (frame, v)) ∷ A) s)
+        → At X Γ A (assign x (new_frame ty slots)) s
+    making_frame {s} {A} {x} ty frame slots e rest =
+        laid_out {c = frame} x (λ i. (e i).0.0)
+          λ sized.
+            let variant =
+              variant_known X.frame.known frame 0 (int_type u32 ∷ map field_for slots)
+                λ i. (e i).0.2 in
+            let flat = Symbolic.known_flat X.frame.known frame 0
+              (int_type u32 ∷ map field_for slots) (λ i. (e i).0.2) in
+            let unpacked = Symbolic.known_unpacked X.frame.known frame 0
+              (int_type u32 ∷ map field_for slots) (λ i. (e i).0.2) in
+            let built =
+              λ (values : Values). aggregate frame 0 (next_value (state_value 0) values) in
+            let v = built (field_values (map field_for slots) (initial_values slots)) in
+            record {
+              it = record {
+                it = λ begun l knows.
+                    let reading = λ (now : Locals) (known : Knows A now).
+                      initials_read X.frame A now known slots (λ i. (e i).1)
+                        λ i c. field_has_layout sized variant (suc i) in
+                    (value_rule {X = X} {A = A} {s = s} {x = x} {r = new_frame ty slots} v
+                        (λ _ now known.
+                          let (values, are, equal, _) = reading now known in
+                          inl (
+                            (λ i. bind (e i).0.1 λ own.
+                              bind (bind (are i) λ ws. present (state_value 0 ∷ ws))
+                                λ all. cond (has_overlaid_fields S.declarations own)
+                                  (bind (union_value S.declarations own 0 (to_values all)) gives)
+                                  (gives (aggregate own 0 (to_values all))))
+                            ∙ ap (λ b. cond b
+                                (bind (union_value S.declarations frame 0 (next_value (state_value 0) (to_values values))) gives)
+                                (gives (built (to_values values)))) flat
+                            ∙ ap (λ ws. gives (built ws)) equal))
+                        (receive_rule frame v (λ i. (e i).0.0) refl
+                          (aggregate_typed sized variant flat (state_value 0, initial_values slots)
+                            (int_typed u32 (pos 0) refl, (reading l knows).3))
+                          (rest v (is_new_frame frame slots variant unpacked)).it)).it
+                      begun l knows;
+              };
+            }
+
+    mod _ (code : FrameCode) (frame : Concrete) (p : Pointer) (rest : Body) (s : Stack) where
+      pub saving_all : (kept : List Kept) (A : Assigned) (slots : Slots)
+          → Passes (can_save X.frame code frame p kept A slots)
+          → After X
+              (("frame", frame_at frame p (after_saving X.frame code frame p kept A slots).1) ∷ Γ)
+              (after_saving X.frame code frame p kept A slots).0
+              (before_body rest s)
+          → After X
+              (("frame", frame_at frame p slots) ∷ Γ)
+              A
+              (before_body (save_all code kept rest) s)
+      saving_all [] _ _ _ next = next
+      saving_all (pointing _ _ ∷ more) A slots e next = saving_all more A slots e next
+      saving_all (copied x slot ty ∷ more) A slots e next = do
+        let a = local_in A x
+        here ← learn [ "frame" ] (frame_place frame p slots)
+        addressing {c = or_else unit_type (field_type X.frame.known frame 0 (suc slot))}
+            {d = non_null_type} {p = slot_address frame p slot} (λ i. (e i).0) here
+        have [ "frame" ] [ "slot", "back" ]
+            (frame_slot frame p a.0 vacant (holding a.1) slot slots λ i. (e i).1.0)
+        storing {c = a.0} {p = slot_address frame p slot} {v = a.1} "slot" (λ i. (e i).1.1.0) itself
+        have [ "back", "slot" ] [ "frame" ] (applied _)
+        saving_all more (with_cursor X.frame code frame p slot A)
+            (with_slot slot (holding a.1) slots) (λ i. (e i).1.1.1) next
+
+      pub restoring_all : (slots : Slots) (kept : List Kept) (A : Assigned)
+          → Passes (can_restore X.frame code frame p slots kept A)
+          → After X
+              (("frame", frame_at frame p slots) ∷ Γ)
+              (after_restoring X.frame code frame p slots kept A)
+              (before_body rest s)
+          → After X
+              (("frame", frame_at frame p slots) ∷ Γ)
+              A
+              (before_body (restore_all code kept rest) s)
+      restoring_all _ [] _ _ next = next
+      restoring_all slots (pointing x slot ∷ more) A e next = do
+        here ← learn [ "frame" ] (frame_place frame p slots)
+        addressing {c = or_else unit_type (field_type X.frame.known frame 0 (suc slot))}
+            {d = non_null_type} {p = slot_address frame p slot} (λ i. (e i).0) here
+        restoring_all slots more ((x, (non_null_type, ptr (slot_address frame p slot))) ∷ A)
+            (λ i. (e i).1) next
+      restoring_all slots (copied x slot ty ∷ more) A e next = do
+        let a = slot_in slots slot
+        here ← learn [ "frame" ] (frame_place frame p slots)
+        addressing {c = or_else unit_type (field_type X.frame.known frame 0 (suc slot))}
+            {d = non_null_type} {p = slot_address frame p slot} (λ i. (e i).0) here
+        loading_from {c = a.0} {p = slot_address frame p slot} whole a.1 (frame_at frame p slots)
+            "frame" (λ i. (e i).1.1.0)
+            (frame_slot frame p a.0 (holding a.1) (holding a.1) slot slots (λ i. (e i).1.0)
+              ⨾ along
+                  (λ all.
+                    points a.0 whole (slot_address frame p slot) a.1
+                    ∗ (points a.0 whole (slot_address frame p slot) a.1 -∗ frame_at frame p all))
+                  (same_slot a.0 (holding a.1) slot slots λ i. (e i).1.0))
+        restoring_all slots more ((x, a) ∷ with_cursor X.frame code frame p slot A)
+            (λ i. (e i).1.1.1) next

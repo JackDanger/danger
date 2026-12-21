@@ -1,0 +1,192 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that finds a local's bytes.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Nothing, Placement, When, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Running use
+    register_number-injective, set_register-own, set_register-same, set_register-twice
+from Rattle.assembler.specs.Machine use
+    Core, Flags, carried, effective, load, register_number, set_flags, set_register, unknown_flags,
+    wrap
+from Rattle.x64_refinement.specs.Instructions use Add, Alu, Imul, Mem, Mov, Rbp, Register
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    FindLocal, LoadBuffer, LoadPooled, Never, local_address, small
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Repr, above, home, home_size, is_pooled, local_repr, no_repr, open_repr, rank
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, Heap, Shared, assuming, at_address, at_core, frame_base, go
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, Ready, Scope, bounds, kept, local_place
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_home, effective-home, local_place-as, place_is_inside
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Pools use mate, member
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Syntax use Local, TermIndex
+from RattleMachine.Thread use Computation
+from native.Bool use eqb, leb, ltb
+from native.Nat use mul_comm
+from std.Bool use true
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+keeps_rbp : (r : Register) (word : ℕ) (s : Core)
+    → ¬ (r ≡ Rbp)
+    → (set_register r word s).register Rbp ≡ s.register Rbp
+keeps_rbp r _ _ is_other =
+    by_test (eqb (register_number Rbp) (register_number r))
+      (λ same. absurd (is_other (sym (register_number-injective Rbp r same)))) λ differs. rw differs
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} {shared : Shared}
+    (frame : IsFrame scope locals shared s.bytes) (has_rbp : s.register Rbp ≡ frame_base this)
+    (can_read : (local : Local)
+      → home_size (local_repr this.plan local) ≡ 8
+      → CanRead this h (effective (home this.plan local) s) 8)
+    (r : Register) (is_other : ¬ (r ≡ Rbp)) (local : Local) (term : TermIndex)
+    (is_open : local_repr this.plan local ≡ open_repr term)
+    (rest : (flags : Flags)
+      → At aim tree h to (set_register r (local_place scope local).start (set_flags flags s))) where
+  is_start : scope.places.buffer local ≡ (local_place scope local).start
+  is_start = sym (ap (λ (it : Range). it.start) (local_place-as scope local _ is_open))
+
+  run_load_home : (other : Local) (own : TermIndex) (pc : ℕ)
+      → local_repr this.plan other ≡ open_repr own
+      → Is (Mov r (Mem (home this.plan other))) at from pc
+      → At aim tree h pc (set_register r (scope.places.word other) s)
+      → At aim tree h from s
+  run_load_home other own _ is code next = go code tt (can_read other (ap home_size is)) refl (
+      at_core
+        (ap (λ word. set_register r word s)
+          (sym (
+            ap (λ a. load 8 a s.bytes) (effective-home scope other s has_rbp)
+            ∙ frame.has_buffers other own is)))
+        next)
+
+  run_add_home : (other : Local) (own : TermIndex) (pc offset : ℕ) (flags : Flags)
+      → local_repr this.plan other ≡ open_repr own
+      → Is (Alu Add r (Mem (home this.plan other))) at pc to
+      → scope.places.word other + offset ≡ scope.places.buffer local
+      → At aim tree h pc (set_register r offset (set_flags flags s))
+  run_add_home other own _ offset flags is code is_sum =
+      let t = set_register r offset (set_flags flags s) in
+      let address = effective (home this.plan other) t in
+      let is_home : address ≡ effective (home this.plan other) s =
+        effective-home scope other t (keeps_rbp r offset s is_other ∙ has_rbp)
+        ∙ sym (effective-home scope other s has_rbp) in
+      let total = t.register r + load 8 address s.bytes + 0 in
+      let is_total : wrap total ≡ (local_place scope local).start =
+        omega only (set_register-same r offset s, is_sum, is_start, place_is_inside scope local,
+          bounds this,
+          ap (λ a. load 8 a s.bytes) (is_home ∙ effective-home scope other s has_rbp)
+            ∙ frame.has_buffers other own is) in
+      let carry = carried (leb (2 ^ 64) total) in
+      go code tt (subst⁻¹ (λ a. CanRead this h a 8) is_home (can_read other (ap home_size is))) refl
+        (at_core
+          (sym (
+            set_register-twice r offset (wrap total) (set_flags carry s)
+            ∙ ap (λ word. set_register r word (set_flags carry s)) is_total))
+          (rest carry))
+
+  run_pooled :
+      is_pooled this.plan local ≡ true
+      → LoadPooled this.plan r local at from to
+      → At aim tree h from s
+  run_pooled pooled it =
+      let count = rank this.plan local in
+      let stride = scope.places.word it.first in
+      let own = member this.plan local pooled in
+      let first = (mate this.plan own it.are_mates.0).is_shared.is_open in
+      let second = (mate this.plan own it.are_mates.1).is_shared.is_open in
+      let is_sum = scope.places.finds_pooled local it.first it.second pooled it.are_mates in
+      by_test (eqb count 0)
+        (λ is_lowest.
+          let none_below : count * stride ≡ 0 * stride =
+            ap (λ n. n * stride) (grind_qf only is_lowest) in
+          run_load_home it.second _ to second (rw is_lowest at it.code) (
+            at_core (ap (λ word. set_register r word s) (omega only (is_start, is_sum, none_below)))
+              (rest s.flags)))
+        λ is_higher.
+          let code : (Is (Mov r (Mem (home this.plan it.first)))
+                ▹ When (ltb 1 count) (Is (Imul r (small count)))
+                ▹ Is (Alu Add r (Mem (home this.plan it.second))))
+              at from to =
+            rw is_higher at it.code in
+          run_load_home it.first _ code.middle first code.first (
+            by_test (ltb 1 count)
+              (λ scales.
+                let product = wrap ((set_register r stride s).register r * count) in
+                let is_product : product ≡ count * stride =
+                  ap (λ n. wrap (n * count)) (set_register-same r stride s)
+                  ∙ omega only (mul_comm stride count, is_sum, is_start,
+                      place_is_inside scope local, bounds this) in
+                let scaling : Is (Imul r (small count)) at code.middle code.rest.middle =
+                  rw scales at code.rest.first in
+                go scaling tt tt refl (
+                  at_core
+                    (sym (
+                      set_register-twice r stride product (set_flags unknown_flags s)
+                      ∙ ap (λ word. set_register r word (set_flags unknown_flags s)) is_product))
+                    (run_add_home it.second _ _ (count * stride) unknown_flags second code.rest.rest
+                      is_sum)))
+              λ stays.
+                let just_one : count * stride ≡ 1 * stride =
+                  ap (λ n. n * stride) (grind_qf only (stays, is_higher)) in
+                at_address (rw stays at code.rest.first) (
+                  run_add_home it.second _ _ stride s.flags second code.rest.rest
+                    (omega only (is_sum, just_one))))
+
+  pub run_load_buffer : LoadBuffer this.plan r local at from to → At aim tree h from s
+  run_load_buffer code =
+      by_test (is_pooled this.plan local) (λ pooled. run_pooled pooled (rw pooled at code))
+        λ alone. run_load_home local term to is_open (rw alone at code) (
+          at_core
+            (ap (λ word. set_register r word s)
+              (sym (scope.places.finds_alone local term is_open alone ∙ is_start)))
+            (rest s.flags))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {rsp : ℕ} {locals : Locals}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  pub run_find_local : (scratch : Register) (local : Local)
+      → FindLocal this.plan scratch local at from to
+      → ¬ (scratch ≡ Rbp)
+      → ((junk : ℕ) (flags : Flags)
+          → effective (local_address this.plan scratch local) (set_register scratch junk s)
+            ≡ (local_place scope local).start
+          → At aim tree h to (set_register scratch junk (set_flags flags s)))
+      → At aim tree h from s
+  run_find_local scratch local code is_other = by_repr (local_repr this.plan local) refl code
+    where
+      by_repr : (repr : Repr)
+          → local_repr this.plan local ≡ repr
+          → (elim repr as (λ _. Fragment) [
+            | open_repr _ ↦ LoadBuffer this.plan scratch local
+            | no_repr ↦ Never
+            | _ ↦ Nothing
+          ])
+              at from to
+          → ((junk : ℕ) (flags : Flags)
+              → effective
+                  (elim repr [ open_repr _ ↦ above scratch 0 | _ ↦ home this.plan local ])
+                  (set_register scratch junk s)
+                ≡ (local_place scope local).start
+              → At aim tree h to (set_register scratch junk (set_flags flags s)))
+          → At aim tree h from s
+      by_repr (open_repr term) has_repr loads rest = assuming λ well_formed _.
+          let start = (local_place scope local).start in
+          run_load_buffer at to ready.frame ready.has_rbp (can_read_home h s ready well_formed)
+            scratch is_other local term has_repr
+            (λ flags. rest start flags (
+              omega only
+                (set_register-same scratch start s, place_is_inside scope local, bounds this)))
+            loads
+      by_repr no_repr _ never _ = absurd never
+      by_repr _ has_repr is_empty rest = at_address is_empty (
+          at_core (set_register-own scratch s) (
+            rest (s.register scratch) s.flags (
+              ap (effective (home this.plan local)) (set_register-own scratch s)
+              ∙ effective-home scope local s ready.has_rbp
+              ∙ sym (ap (λ (it : Range). it.start) (local_place-as scope local _ has_repr)))))

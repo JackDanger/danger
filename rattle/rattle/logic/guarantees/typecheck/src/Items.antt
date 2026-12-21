@@ -1,0 +1,182 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The check of each kind of item. None looks at another function's body.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleLanguage.Layout use arrange, layout_of
+from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
+from RattleLanguage.Syntax use
+    Constant, Constants, Function, FunctionId, Generics, Impl, ImplConstant, ImplId, Local, Repr,
+    Static, ThreadLocal, TraitId, TypeDefinition, TypeId, aggregate_constant, bool, const_parameter,
+    constant, forwarded, function, function_constant, function_pointer, in_static, known,
+    local_types, next_constant, no_constants, operand, repeat_constant, rust, scalar_constant,
+    static_constant, static_pointer, table_constant, table_pointer, u32, u64
+from RattleLanguage.Target use max_type_size
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use width
+from RattleTypeCheck.Bodies use body_by
+from RattleTypeCheck.Headers use Headers, Kind, Signature, Trait, a_witness
+from RattleTypeCheck.Kinds use
+    are_arguments, checked_type, has_kind, is_constant, kind_ok, terms_ok, trait_of
+from RattleTypeCheck.OpenTerms use
+    Open, Site, Terms, apply_all, array_of, count_from, holds_of, impl_named, method_arguments,
+    number, own_parameters, pairwise, same, scalar, term_at, terms_of
+from RattleTypeCheck.Reports use reports_ok
+from RattleTypeCheck.Rvalues use fields_of, instance, rvalue_has
+from RattleTypeCheck.Scalars use goes_into, on_target
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- The types of a result and parameters.
+abbrev pub types_in : Site → Signature → (generic_arguments : List Open) → Option (List Open)
+types_in site it arguments =
+    traverse (checked_type site (terms_of site it.scope.generics arguments))
+      (it.result ∷ it.parameters)
+
+mod _ (site : Site) (terms : Terms) where
+  abbrev mutual
+    pub constant_has : Constant → Open → Bool
+    constant_has (scalar_constant ty bits) wanted =
+        rvalue_has site terms (λ _. none) wanted (operand (constant ty bits))
+    constant_has (aggregate_constant ty variant fields) wanted =
+        holds_of (checked_type site terms ty) (same wanted)
+        && holds_of (fields_of site wanted variant) (constants_have fields)
+    constant_has (repeat_constant ty count element) wanted =
+        holds_of (checked_type site terms ty) (same wanted) && elim wanted [
+          | array_of each (number n) ↦ eqb n count && constant_has element each
+          | _ ↦ false
+        ]
+    constant_has (function_constant id indices) wanted =
+        rvalue_has site terms (λ _. none) wanted
+          (function_pointer (function id (map known indices)))
+    constant_has (table_constant index) wanted =
+        rvalue_has site terms (λ _. none) wanted (table_pointer index)
+    constant_has (static_constant id offset) wanted =
+        leb offset (max_type_size site.declarations.target)
+        && rvalue_has site terms (λ _. none) wanted (static_pointer id)
+
+    pub constants_have : Constants → List Open → Bool
+    constants_have no_constants [] = true
+    constants_have (next_constant first rest) (ty ∷ types) =
+        constant_has first ty && constants_have rest types
+    constants_have _ _ = false
+
+  -- An impl's method takes whatever its trait's may be given, and has the same types.
+  abbrev pub method_ok : (witness : Open) (trait : Trait) (index : ℕ) → FunctionId × List ℕ → Bool
+  method_ok witness trait index (id, indices) = is_some do
+    declared ← get_elem? trait.methods index
+    let arguments = method_arguments witness index declared
+    own ← traverse (term_at terms) indices
+    callee ← bind (site.headers.functions id) λ it. instance site it (own ++ drop 1 arguments)
+    wanted ← types_in site declared arguments
+    found ← types_in site callee.0 callee.1
+    only_if (pairwise same (take 1 found) (take 1 wanted) && pairwise goes_into found wanted) id
+
+mod _ (declarations : Declarations) (headers : Headers) where
+  -- Checks a scope's terms and kinds, and then the rest of its item.
+  abbrev pub within : Generics → List Kind → (Site → Terms → Bool) → Bool
+  within generics kinds rest =
+      let site : Site = record {
+        declarations = declarations;
+        headers = headers;
+        scope = record { generics = generics; kinds = kinds };
+      } in
+      let terms = terms_of site generics (own_parameters site) in
+      terms_ok site generics (own_parameters site)
+      && all (kind_ok site terms) kinds
+      && are_arguments site generics kinds (own_parameters site)
+      && rest site terms
+
+  abbrev pub signature_ok : Signature → Bool
+  signature_ok it =
+      within it.scope.generics it.scope.kinds
+        λ site _. is_some (types_in site it (own_parameters site))
+
+  abbrev pub foreign_ok : Signature → Bool
+  foreign_ok it = signature_ok it && eqb (length it.scope.kinds) 0
+
+  -- A body has terms of its own, so editing it needn't change the signature.
+  abbrev pub function_is_typed_by :
+      (look_up : List Open → Local → Option Open) → FunctionId → Function → Bool
+  function_is_typed_by look_up id f = holds_of (headers.functions id) λ it.
+      within it.scope.generics it.scope.kinds λ site _. is_some do
+        let terms = terms_of site f.generics (own_parameters site)
+        result ← checked_type site terms f.result
+        locals ← traverse (checked_type site terms) (local_types f)
+        declared ← types_in site it (own_parameters site)
+        only_if
+            (terms_ok site f.generics (own_parameters site)
+              && pairwise same declared (result ∷ take (length f.parameters) locals)
+              && body_by site result terms locals (look_up locals) 0 f.body)
+            id
+
+  abbrev pub function_is_typed : FunctionId → Function → Bool
+  function_is_typed = function_is_typed_by get_elem?
+
+  abbrev pub function_ok : FunctionId → Function → Bool
+  function_ok id f = function_is_typed id f && reports_ok f.body
+
+  -- A `repr` is tried with a `bool` in place of each field that isn't a scalar. That has a niche,
+  -- so it is also tried with a tag in front, which uses the discriminants, as a plain enum: a
+  -- packed struct or a union can't have a tag, and its discriminants are checked all the same.
+  abbrev pub repr_ok : Repr → (variants : List (List Open)) → Bool
+  repr_ok repr variants =
+      let stand_in : Open → Concrete = elim [
+        | scalar ty ↦ Concrete.scalar (on_target declarations.target ty)
+        | _ ↦ Concrete.scalar bool
+      ] in
+      let types = map (map stand_in) variants in
+      all
+        (λ (it : Repr). is_some (
+          bind (traverse (traverse (layout_of declarations)) types)
+            (arrange declarations it types)))
+        [ repr, record repr { tag = some u64; valid = none; pack = none; form = rust } ]
+
+  -- `variant_of` gives a variant's number as a `u32`.
+  abbrev pub type_ok : TypeId → TypeDefinition → Bool
+  type_ok id it = within it.generics (headers.type_kinds id) λ site terms.
+      leb (length it.variants) (2 ^ width u32)
+      && holds_of (traverse (traverse (checked_type site terms)) it.variants) (repr_ok it.repr)
+
+  abbrev pub trait_ok : TraitId → Trait → Bool
+  trait_ok id it = within it.generics [ a_witness id [] ] λ site terms.
+      all (kind_ok site terms) it.parts
+      && all
+          (λ (method : Signature).
+            signature_ok method
+            && elim method.scope.kinds [ a_witness own [] ∷ _ ↦ eqb own id | _ ↦ false ])
+          it.methods
+
+  abbrev pub impl_constant_ok : Site → ImplConstant → Bool
+  impl_constant_ok _ (in_static id) = headers.is_static id
+  impl_constant_ok site (const_parameter index) =
+      holds_of (get_elem? (own_parameters site) index) (is_constant site)
+  impl_constant_ok site (forwarded index trait _) =
+      holds_of (bind (get_elem? (own_parameters site) index) (trait_of site)) (eqb trait)
+
+  abbrev pub impl_ok : ImplId → Impl → Bool
+  impl_ok id it = holds_of (headers.traits it.trait) λ trait.
+      within it.generics (headers.impl_kinds id) λ site terms.
+        let witness = apply_all (impl_named id) (own_parameters site) in
+        holds_of (traverse (term_at terms) it.parts) (λ parts.
+          pairwise (has_kind site (terms_of site trait.generics [ witness ])) parts trait.parts)
+        && all (impl_constant_ok site) it.constants
+        && pairwise (method_ok site terms witness trait) (count_from 0 (length trait.methods))
+            it.methods
+
+  abbrev pub static_ok : Static → Bool
+  static_ok it =
+      within (record { parameter_count = 0; terms = it.terms }) []
+        λ site terms.
+          holds_of (checked_type site terms it.type) (constant_has site terms it.initial)
+
+  abbrev pub thread_local_ok : ThreadLocal → Bool
+  thread_local_ok it =
+      declarations.target.has_thread_locals
+      && within (record { parameter_count = 0; terms = it.terms }) []
+          λ site terms. is_some (checked_type site terms it.type)

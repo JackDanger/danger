@@ -1,0 +1,140 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How an assignment runs, and two bodies in a row.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, and_then, finish_with, normally, or_fault, reserving, run_action, run_body, run_rvalue,
+    run_statement, write
+from RattleDenotation.Expressions use Locals, evaluate, update
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Syntax use Body, Local, Rvalue, Ty, assign, skip, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+pub update-same :
+    (locals : Locals) (x y : Local) (value : Value) → y ≡ x → update locals x value y ≡ some value
+update-same _ _ _ _ e = grind_qf only e
+
+pub update-other : (locals : Locals) (x y : Local) (value : Value)
+    → (y ≡ x → ⊥)
+    → update locals x value y ≡ locals y
+update-other _ _ _ _ differs = grind_qf only differs
+
+pub both_hold : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_hold a b = grind_qf
+
+pub compared : (a b : ℕ) → (a ≡ b) ⊎ (a ≡ b → ⊥)
+compared a b = go (eqb a b) refl
+  where
+    go : (same : Bool) → eqb a b ≡ same → (a ≡ b) ⊎ (a ≡ b → ⊥)
+    go true e = inl grind_qf
+    go false e = inr grind_qf
+
+mod _ (context : Context) (types : List Ty) where
+  abbrev pub accepts : Local → Value → Bool
+  accepts x value = is_some (
+      bind (bind (bind (get_elem? types x) (concrete context)) (layout_of context.declarations))
+        λ layout. layout.encode 0 value)
+
+  pub write-accepts : (locals : Locals) (x : Local) (value : Value)
+      → write context types locals x value ≡ only_if (accepts x value) (update locals x value)
+  write-accepts locals x value = go (get_elem? types x) refl
+    where
+      go : (found : Option Ty)
+          → get_elem? types x ≡ found
+          → write context types locals x value ≡ only_if (accepts x value) (update locals x value)
+      go none e = rw e
+      go (some _) e = rw e
+
+  pub finish_with-accepts : (locals : Locals) (x : Local) (value : Value)
+      → finish_with context types locals x value
+        ≡ cond (accepts x value) (pure (normally (update locals x value))) (node fault)
+  finish_with-accepts locals x value =
+      ap finish (write-accepts locals x value) ∙ go (accepts x value)
+    where
+      finish : Option Locals → Code Flow
+      finish found = or_fault (bind found λ it. some (normally it))
+
+      go : (b : Bool)
+          → finish (only_if b (update locals x value))
+            ≡ cond b (pure (normally (update locals x value))) (node fault)
+      go true = refl
+      go false = refl
+
+  abbrev pub assigning : Locals → Local → (rest : Body) → Value → Code Flow
+  assigning locals x rest value =
+      cond (accepts x value) (run_body context types rest (update locals x value)) (node fault)
+
+  -- It asks for no table, and takes at most one step.
+  abbrev pub IsPlain : Rvalue → Type 0
+  IsPlain e =
+      (late_method (assign 0 e) ≡ none) × (run_rvalue context.declarations.target e ≡ run_action)
+
+  pub run_body-assign : (x : Local) (e : Rvalue) (rest : Body) (locals : Locals)
+      → IsPlain e
+      → run_body context types (assign x e ⨾ rest) locals
+        ≡ (run_action (evaluate context locals e) >>= assigning locals x rest)
+  run_body-assign x e rest locals (early, plain) =
+      (λ i.
+        reserving (is_some (early i)) for_tables
+          (plain i (evaluate context locals e) >>= finish_with context types locals x)
+        >>= later)
+      ∙ bind_assoc first (finish_with context types locals x) later
+      ∙ ap (λ (k : Value → Code Flow). first >>= k)
+          (fun_ext λ value.
+            ap (λ (t : Code Flow). t >>= later) (finish_with-accepts locals x value)
+            ∙ go value (accepts x value))
+    where
+      first : Code Value
+      first = run_action (evaluate context locals e)
+
+      later : Flow → Code Flow
+      later = and_then (run_body context types rest)
+
+      go : (value : Value) (b : Bool)
+          → (cond b (pure (normally (update locals x value))) (node fault) >>= later)
+            ≡ cond b (run_body context types rest (update locals x value)) (node fault)
+      go _ true = pure-bind _ later
+      go _ false = fault-bind later
+
+  pub run_body-append : (first second : Body) (locals : Locals)
+      → run_body context types (append first second) locals
+        ≡ (run_body context types first locals >>= and_then (run_body context types second))
+  run_body-append skip second locals =
+      sym (pure-bind (normally locals) (and_then (run_body context types second)))
+  run_body-append (statement ⨾ rest) second locals =
+      let first =
+        reserving (is_some (late_method statement)) for_tables
+          (run_statement context types statement locals) in
+      ap (λ (k : Flow → Code Flow). first >>= k) (fun_ext (after (run_body-append rest second)))
+      ∙ sym (bind_assoc first (and_then (run_body context types rest)) later)
+    where
+      later : Flow → Code Flow
+      later = and_then (run_body context types second)
+
+      after :
+          ((locals : Locals)
+            → run_body context types (append rest second) locals
+              ≡ (run_body context types rest locals >>= later))
+          → (flow : Flow)
+          → and_then (run_body context types (append rest second)) flow
+            ≡ (and_then (run_body context types rest) flow >>= later)
+      after same (normally locals) = same locals
+      after _ flow = sym (pure-bind flow later)

@@ -1,0 +1,464 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Every instruction that a guest runs. Faults for an invalid opcode, for privilege and for the
+-- port map of the task go before most exits. SDM 3C 28.1, 28.3 and 33.3.
+use X86.Base.Bits
+use X86.Base.Size.{Size16Up}
+use X86.Config.Choice.{Choice}
+use X86.Delivery.EventKind.{
+  Interrupt-int1, Interrupt-int3, Interrupt-into, Interrupt-syscall, Interrupt-sysenter,
+}
+use X86.Init.{Bool, Nat, [], eqBits, false, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌==◌, ◌||◌, ◌∷◌}
+use X86.Insn.ExecUnit.{requireXsave}
+use X86.Insn.General.PortInstr
+use X86.Insn.General.SegmentInstr.{RegMem16-write}
+use X86.Insn.General.StringInstr
+use X86.Insn.Instr
+use X86.Insn.StepTrap.{Instr-control}
+use X86.Insn.StepTrap.ControlKind.{farTransfer, int, int1, near, syscall, sysenter, uiret, xbegin}
+use X86.Insn.System.Confidential
+use X86.Insn.System.Confidential.{requireSmx, udUnlessCpl0}
+use X86.Insn.System.ControlReg
+use X86.Insn.System.FarInstr
+use X86.Insn.System.Privileged
+use X86.Insn.System.Privileged.{SystemAccess, SystemAccess-direct}
+use X86.Insn.System.SystemInstr
+use X86.Insn.System.SystemInstr.{checkUmip, requirePmc, requireSmsw, selectorVisible}
+use X86.Insn.System.UintrInstr.{Upid-notify, execSenduipi}
+use X86.Insn.System.VirtualMachine.{VmxOp-requireDefined}
+use X86.Insn.System.WaitInstr
+use X86.Insn.System.WaitInstr.{requireMonitor}
+use X86.Sem.Fault.{requireCpl0, requireTsc, ud, udIf, udIn8086Mode}
+use X86.Sem.Progress.{halt, unlessTrapped}
+use X86.Sem.Registers.{gpr}
+use X86.Sem.Sem.{Sem, pure, regs, shows, startRegs, when, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Cr0-toBits}
+use X86.State.Interrupt.{DebugCause}
+use X86.State.Mode.{Regs-stepsInstructions, Regs-trapDue}
+use X86.State.Regs.{Gpr}
+use X86.State.Vmcs.{enclsExiting, pconfigExiting, vmreadBitmap, vmwriteBitmap}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has, VmxControl}
+use X86.State.VmxExit
+use X86.State.VmxState.{VmxGuest}
+use X86.Syntax.General.{BitOps, CacheInstr, FarInstr, Move, PortInstr, StackInstr}
+use X86.Syntax.General.FarInstr.{
+  bound, callFar, int, int1, int3, into, iret, jmpFar, retFar, syscall, sysenter,
+}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Instr.Instr.{
+  arithmetic, bitOps, branch, cache, cet, confidential, exchange, far, flag, move, port, privileged,
+  segment, shift, stack, state, string, svm, system, tsx, uintr, vmx, wait,
+}
+use X86.Syntax.Operand.{ControlReg}
+use X86.Syntax.System.{
+  Confidential, KeyLockerOp, Privileged, RandomOp, RestoreOp, SaveOp, StateInstr, SystemInstr,
+  UintrInstr, VmxOp, WaitInstr,
+}
+use X86.Syntax.System.Confidential.{
+  encls, enclu, getsec, keyLocker, pbndkb, pconfig, pvalidate, snp, tdcall,
+}
+use X86.Syntax.System.Privileged.{
+  clac, clts, erets, eretu, hlt, hreset, invd, invlpg, invlpga, invlpgb, invpcid, lgdt, lidt, lkgs,
+  lldt, lmsw, ltr, movFromCr, movFromDr, movToCr, movToDr, rdmsr, rdmsrImm, rdmsrlist, repneWbinvd,
+  stac, swapgs, sysexit, sysret, tlbsync, wbinvd, wbnoinvd, wrmsr, wrmsrlist, wrmsrns, wrmsrnsImm,
+}
+use X86.Syntax.System.StateInstr.{
+  emms, fxrstor, fxsave, ldmxcsr, stmxcsr, vldmxcsr, vstmxcsr, vzeroall, vzeroupper, xgetbv, xrstor,
+  xsave, xsetbv,
+}
+use X86.Syntax.System.SystemInstr.{
+  cpuid, ptwrite, random, rdpid, rdpkru, rdpmc, rdpru, rdtsc, rdtscp, rsm, sgdt, sidt, sldt, smsw,
+  str, urdmsr, uwrmsr, wrpkru,
+}
+use X86.Syntax.System.VmxOp.{
+  enclv, invept, invvpid, seamcall, seamops, seamret, vmcall, vmclear, vmfunc, vmlaunch, vmptrld,
+  vmptrst, vmread, vmresume, vmwrite, vmxoff, vmxon,
+}
+use X86.Syntax.System.WaitInstr.{monitor, monitorx, mwait, mwaitx, tpause, umonitor, umwait}
+use X86.Virt.Intercept.{Virt-checksOf, Virt-withTsc}
+use X86.Virt.Supervise.{Virt-whenVmx}
+use X86.Virt.Vmx.ApicAccess.{VmxGuest-enterThroughApic, VmxGuest-throughApic}
+use X86.Virt.Vmx.ApicAccess.VmxGuest-Operation.{basic, numeric, other}
+use X86.Virt.Vmx.ControlReg.{
+  VmxGuest-changeCr0, VmxGuest-lmswReport, VmxGuest-notifyVirtually, VmxGuest-readCr, VmxGuest-seen,
+  VmxGuest-writeCr,
+}
+use X86.Virt.Vmx.Event.{VmxGuest-debugQualification, VmxGuest-mayDropNoted, VmxGuest-recallNoted}
+use X86.Virt.Vmx.Field.{VmxRoot-readField, VmxRoot-writeField}
+use X86.Virt.Vmx.Format.{VmxGuest-persistGuest}
+use X86.Virt.Vmx.GuestOps.{
+  VmxGuest-armed, VmxGuest-enterKernel, VmxGuest-execMwait, VmxGuest-execVmfunc,
+  VmxGuest-exitIfListed, VmxGuest-interceptPort, VmxGuest-interceptTrap, VmxGuest-keepingNmiBlocked,
+  VmxGuest-oneRound, VmxGuest-pause, VmxGuest-readRedirection, VmxGuest-requireLoadiwkey,
+  VmxGuest-setShadowVmcs, VmxGuest-shadowed, VmxGuest-supervisorState, VmxGuest-tdcall,
+  VmxGuest-vmFailValid,
+}
+use X86.Virt.Vmx.Msr.{
+  VmxGuest-namedMsr, VmxGuest-readListed, VmxGuest-readOrExit, VmxGuest-readUserMsr,
+  VmxGuest-requireBitmaps, VmxGuest-tsc, VmxGuest-writeListed, VmxGuest-writeOrExit,
+  VmxGuest-writeUserMsr,
+}
+use X86.Virt.Vmx.Refused.{Virt-notingReads}
+use X86.Virt.Vmx.Report.{
+  ExitReport, ExitReport-adding, ExitReport-memory, ExitReport-move, ExitReport-nothing,
+  ExitReport-numbered, ExitReport-operand, ExitReport-page, ExitReport-second, ExitReport-table,
+  ExitReport-value, ExitReport-wordDest, InfoField-operandSize, InfoField-reg1, InfoField-reg2,
+  OperandInfo-register, OperandInfo-sizeNumber, VmxGuest-exitAfter, VmxGuest-exitWith,
+  VmxGuest-needing, VmxGuest-runUnless,
+}
+use X86.Virt.Vmx.Timer.{VmxGuest-endTimeout}
+
+unfoldable pub Instr-jumps : (i : Instr) → Bool
+Instr-jumps i = elim (Instr-control i) [
+  | near _ ↦ true
+  | farTransfer ↦ true
+  | int ↦ true
+  | syscall ↦ true
+  | sysenter ↦ true
+  | int1 ↦ true
+  | uiret ↦ true
+  | xbegin ↦ true
+  | _ ↦ false
+]
+
+-- MOV DR exits before any fault.
+unfoldable pub VmxGuest-beforePrivilege : (g : VmxGuest) → Privileged → Sem Unit
+VmxGuest-beforePrivilege g (movToDr dr src) =
+    when (Vmcs-has g.vmcs VmxControl.movDrExiting)
+      (VmxGuest-exitWith VmxExit.debugReg (ExitReport-move (Bits.toNat dr) 0 src))
+VmxGuest-beforePrivilege g (movFromDr dst dr) =
+    when (Vmcs-has g.vmcs VmxControl.movDrExiting)
+      (VmxGuest-exitWith VmxExit.debugReg (ExitReport-move (Bits.toNat dr) 1 dst))
+VmxGuest-beforePrivilege g (invpcid _ _) = VmxGuest-needing g VmxControl.enableInvpcid (pure tt)
+VmxGuest-beforePrivilege g rdmsrlist = VmxGuest-needing g VmxControl.enableMsrLists (pure tt)
+VmxGuest-beforePrivilege g wrmsrlist = VmxGuest-needing g VmxControl.enableMsrLists (pure tt)
+VmxGuest-beforePrivilege g _ = pure tt
+
+-- A trap that is due ends the halt, but an exit shows that it began.
+unfoldable pub VmxGuest-haltOwingTraps : Sem Unit
+VmxGuest-haltOwingTraps = do
+  r ← regs
+  if Regs-trapDue r || Regs-stepsInstructions r then halt else unlessTrapped (pure true) halt
+
+unfoldable pub VmxGuest-access : (g : VmxGuest) → Privileged → SystemAccess
+VmxGuest-access g (movToCr cr src) = record SystemAccess-direct {
+  writeCr = VmxGuest-writeCr g (ExitReport-move (ControlReg.number cr) 0 src);
+}
+VmxGuest-access g (movFromCr dst cr) = record SystemAccess-direct {
+  readCr = VmxGuest-readCr g (ExitReport-move (ControlReg.number cr) 1 dst);
+}
+VmxGuest-access g (lmsw src) = record SystemAccess-direct {
+  changeCr0 = λ f v. VmxGuest-changeCr0 g (VmxGuest-lmswReport v src) f;
+}
+VmxGuest-access g clts = record SystemAccess-direct {
+  changeCr0 = λ f _. VmxGuest-changeCr0 g (pure (ExitReport-value (0x20 # 64))) f;
+}
+VmxGuest-access g rdmsr = record SystemAccess-direct {
+  readMsr = VmxGuest-readOrExit g VmxExit.rdmsr ExitReport-nothing;
+}
+VmxGuest-access g wrmsr = record SystemAccess-direct {
+  writeMsr = VmxGuest-writeOrExit g VmxExit.wrmsr ExitReport-nothing;
+}
+VmxGuest-access g wrmsrns = record SystemAccess-direct {
+  writeMsr = VmxGuest-writeOrExit g VmxExit.wrmsr (ExitReport-value (1 # 64));
+}
+VmxGuest-access g (rdmsrImm dst n) = record SystemAccess-direct {
+  readMsr = VmxGuest-readOrExit g VmxExit.rdmsrImm (VmxGuest-namedMsr n dst);
+}
+VmxGuest-access g (wrmsrnsImm n src) = record SystemAccess-direct {
+  writeMsr = VmxGuest-writeOrExit g VmxExit.wrmsrnsImm (VmxGuest-namedMsr n src);
+}
+VmxGuest-access g rdmsrlist = record SystemAccess-direct { readMsr = VmxGuest-readListed g }
+VmxGuest-access g wrmsrlist = record SystemAccess-direct { writeMsr = VmxGuest-writeListed g }
+VmxGuest-access g _ = SystemAccess-direct
+
+unfoldable pub VmxGuest-runPrivileged : (g : VmxGuest) (i : Privileged) → Sem Unit
+VmxGuest-runPrivileged g i =
+    let run = Privileged.execWith (VmxGuest-access g i) i in
+    let unlessOn : VmxControl → Nat → Sem ExitReport → Sem Unit =
+      λ c. VmxGuest-runUnless g run c (pure tt) in
+    elim i [
+      | erets ↦ VmxGuest-keepingNmiBlocked g run
+      | eretu ↦ VmxGuest-keepingNmiBlocked g run
+      | hlt ↦
+          VmxGuest-runUnless g VmxGuest-haltOwingTraps VmxControl.hltExiting (pure tt) VmxExit.hlt
+            (pure ExitReport-nothing)
+      | rdmsrlist ↦ do VmxGuest-requireBitmaps g VmxExit.rdmsrlist; run
+      | wrmsrlist ↦ do VmxGuest-requireBitmaps g VmxExit.wrmsrlist; run
+      | lgdt size a ↦
+          unlessOn VmxControl.tableExiting VmxExit.tableRegister (ExitReport-table 2 size a)
+      | lidt size a ↦
+          unlessOn VmxControl.tableExiting VmxExit.tableRegister (ExitReport-table 3 size a)
+      | lldt x ↦
+          unlessOn VmxControl.tableExiting VmxExit.systemSegment
+            (ExitReport-numbered 2 (ExitReport-operand x))
+      | ltr x ↦
+          unlessOn VmxControl.tableExiting VmxExit.systemSegment
+            (ExitReport-numbered 3 (ExitReport-operand x))
+      | invlpg a ↦ unlessOn VmxControl.invlpgExiting VmxExit.invlpg (ExitReport-page a)
+      | invpcid kind a ↦
+          unlessOn VmxControl.invlpgExiting VmxExit.invpcid
+            (ExitReport-second kind (ExitReport-memory a))
+      | invd ↦ VmxGuest-exitWith VmxExit.invd ExitReport-nothing
+      | wbinvd ↦ unlessOn VmxControl.wbinvdExiting VmxExit.wbinvd (pure ExitReport-nothing)
+      | wbnoinvd ↦
+          unlessOn VmxControl.wbinvdExiting VmxExit.wbinvd (pure (ExitReport-value (1 # 64)))
+      | repneWbinvd ↦
+          unlessOn VmxControl.wbinvdExiting VmxExit.wbinvd
+            do pure (ExitReport-value (Bits.ofBool 64 (← shows Choice.wbinvdHeedsRepne)))
+      | sysret _ ↦ do run; VmxGuest-mayDropNoted g
+      | sysexit _ ↦ do run; VmxGuest-mayDropNoted g
+      | swapgs ↦ run
+      | clac ↦ run
+      | stac ↦ run
+      | movToDr _ _ ↦ run
+      | movFromDr _ _ ↦ run
+      | lkgs _ ↦ run
+      | invlpga _ ↦ run
+      | invlpgb _ ↦ run
+      | tlbsync ↦ run
+      | hreset ↦ run
+      | movToCr _ _ ↦ run
+      | movFromCr _ _ ↦ run
+      | lmsw _ ↦ run
+      | clts ↦ run
+      | rdmsr ↦ run
+      | wrmsr ↦ run
+      | wrmsrns ↦ run
+      | rdmsrImm _ _ ↦ run
+      | wrmsrnsImm _ _ ↦ run
+    ]
+
+unfoldable pub VmxGuest-runSystem : (g : VmxGuest) (i : SystemInstr) → Sem Unit
+VmxGuest-runSystem g i =
+    let unlessOn = VmxGuest-runUnless g (SystemInstr.run i) in
+    let stored = unlessOn VmxControl.tableExiting in
+    let counted : Nat → Sem Unit = λ code.
+      Virt-withTsc (VmxGuest-tsc g)
+        (unlessOn VmxControl.rdtscExiting requireTsc code (pure ExitReport-nothing)) in
+    let drawn : Size16Up → Gpr → Sem ExitReport = λ size dst. pure (
+      ExitReport-adding ExitReport-nothing (
+        (InfoField-operandSize, OperandInfo-sizeNumber size)
+        ∷ OperandInfo-register InfoField-reg1 dst)) in
+    elim i as (λ _. Sem Unit) [
+      | cpuid ↦
+          VmxGuest-exitAfter (Virt-checksOf (system i)) VmxExit.cpuid (pure ExitReport-nothing)
+      | rdtsc ↦ counted VmxExit.rdtsc
+      | rdtscp ↦ VmxGuest-needing g VmxControl.enableRdtscp (counted VmxExit.rdtscp)
+      | rdpid _ ↦ VmxGuest-needing g VmxControl.enableRdtscp (SystemInstr.run i)
+      | random RandomOp.rdrand size dst ↦
+          unlessOn VmxControl.rdrandExiting (pure tt) VmxExit.rdrand (drawn size dst)
+      | random RandomOp.rdseed size dst ↦
+          unlessOn VmxControl.rdseedExiting (pure tt) VmxExit.rdseed (drawn size dst)
+      | smsw dst ↦ do
+        requireSmsw
+        RegMem16-write (VmxGuest-seen g ControlReg.cr0 (Cr0-toBits (← regs).cr0)) dst
+      | sgdt size a ↦ stored checkUmip VmxExit.tableRegister (ExitReport-table 0 size a)
+      | sidt size a ↦ stored checkUmip VmxExit.tableRegister (ExitReport-table 1 size a)
+      | sldt x ↦
+          stored selectorVisible VmxExit.systemSegment
+            (ExitReport-numbered 0 (ExitReport-wordDest x))
+      | str x ↦
+          stored selectorVisible VmxExit.systemSegment
+            (ExitReport-numbered 1 (ExitReport-wordDest x))
+      | rdpmc ↦ unlessOn VmxControl.rdpmcExiting requirePmc VmxExit.rdpmc (pure ExitReport-nothing)
+      | urdmsr dst index ↦ VmxGuest-readUserMsr g dst index
+      | uwrmsr index src ↦ VmxGuest-writeUserMsr g index src
+      | rdpkru ↦ SystemInstr.run i
+      | wrpkru ↦ SystemInstr.run i
+      | rdpru ↦ SystemInstr.run i
+      | ptwrite _ _ ↦ SystemInstr.run i
+      | rsm ↦ SystemInstr.run i
+    ]
+
+unfoldable pub VmxGuest-runFar : (g : VmxGuest) (i : FarInstr) → Sem Unit
+VmxGuest-runFar g i = elim i as (λ _. Sem Unit) [
+  | int3 ↦ do
+    VmxGuest-interceptTrap g Interrupt-int3 (pure (0 # 64))
+    VmxGuest-mayDropNoted g
+    FarInstr.run i
+  | int1 ↦ do
+    VmxGuest-recallNoted g
+    VmxGuest-interceptTrap g Interrupt-int1 (VmxGuest-debugQualification DebugCause.int1)
+    VmxGuest-persistGuest (record g { breakTrap = false; noted = 0 # 64 })
+    FarInstr.run i
+  | int vector ↦ do VmxGuest-readRedirection vector; VmxGuest-mayDropNoted g; FarInstr.run i
+  | into ↦ do
+    when (← regs).flags.of
+        do VmxGuest-interceptTrap g Interrupt-into (pure (0 # 64)); VmxGuest-mayDropNoted g
+    FarInstr.run i
+  | syscall ↦ VmxGuest-enterKernel g i Interrupt-syscall
+  | sysenter ↦ VmxGuest-enterKernel g i Interrupt-sysenter
+  | iret _ ↦ VmxGuest-keepingNmiBlocked g (FarInstr.run i)
+  | jmpFar _ _ ↦ FarInstr.run i
+  | callFar _ _ ↦ FarInstr.run i
+  | retFar _ _ ↦ FarInstr.run i
+  | bound _ _ _ ↦ FarInstr.run i
+]
+
+-- Most of these exit at any privilege level.
+unfoldable pub VmxGuest-runVmx : (g : VmxGuest) (op : VmxOp) → Sem Unit
+VmxGuest-runVmx g op =
+    let exit = VmxGuest-exitAfter (VmxOp-requireDefined op) in
+    elim op as (λ _. Sem Unit) [
+      | vmxon a ↦ exit VmxExit.vmxon (ExitReport-memory a)
+      | vmclear a ↦ exit VmxExit.vmclear (ExitReport-memory a)
+      | vmptrld a ↦ exit VmxExit.vmptrld (ExitReport-memory a)
+      | vmptrst a ↦ exit VmxExit.vmptrst (ExitReport-memory a)
+      | vmread size dst field ↦ do
+        VmxOp-requireDefined op
+        VmxGuest-shadowed g vmreadBitmap field
+            (do
+              VmxGuest-exitWith VmxExit.vmread (← ExitReport-second field (ExitReport-operand dst)))
+            λ a v. VmxRoot-readField (VmxGuest-vmFailValid g a v) v size dst field
+      | vmwrite size field src ↦ do
+        VmxOp-requireDefined op
+        VmxGuest-shadowed g vmwriteBitmap field
+            (do
+              VmxGuest-exitWith VmxExit.vmwrite
+                  (← ExitReport-second field (ExitReport-operand src)))
+            λ a v.
+              VmxRoot-writeField (VmxGuest-vmFailValid g a v) (VmxGuest-setShadowVmcs g a) v size
+                field src
+      | invept kind a ↦ exit VmxExit.invept (ExitReport-second kind (ExitReport-memory a))
+      | invvpid kind a ↦ exit VmxExit.invvpid (ExitReport-second kind (ExitReport-memory a))
+      | vmxoff ↦ exit VmxExit.vmxoff (pure ExitReport-nothing)
+      | vmlaunch ↦ exit VmxExit.vmlaunch (pure ExitReport-nothing)
+      | vmresume ↦ exit VmxExit.vmresume (pure ExitReport-nothing)
+      | vmcall ↦ VmxGuest-exitWith VmxExit.vmcall ExitReport-nothing
+      | vmfunc ↦ VmxGuest-execVmfunc g
+      | seamcall ↦ exit VmxExit.seamcall do requireCpl0; pure ExitReport-nothing
+      | enclv ↦ ud
+      | seamops ↦ ud
+      | seamret ↦ ud
+    ]
+
+unfoldable pub VmxGuest-runWait : (g : VmxGuest) (i : WaitInstr) → Sem Unit
+VmxGuest-runWait g i =
+    let unlessOn = VmxGuest-runUnless g (WaitInstr.run i) in
+    let timed : Nat → Gpr → Sem Unit = λ code control.
+      VmxGuest-needing g VmxControl.enableUserWait (
+        unlessOn VmxControl.rdtscExiting requireTsc code (
+          pure (
+            ExitReport-adding ExitReport-nothing (OperandInfo-register InfoField-reg1 control)))) in
+    elim i as (λ _. Sem Unit) [
+      | monitor _ _ ↦
+          unlessOn VmxControl.monitorExiting requireMonitor VmxExit.monitor
+            (pure ExitReport-nothing)
+      | mwait ↦
+          VmxGuest-runUnless g (VmxGuest-execMwait g) VmxControl.mwaitExiting requireMonitor
+            VmxExit.mwait VmxGuest-armed
+      | umonitor _ _ _ ↦ VmxGuest-needing g VmxControl.enableUserWait (WaitInstr.run i)
+      | tpause control ↦ timed VmxExit.tpause control
+      | umwait control ↦ timed VmxExit.umwait control
+      | monitorx _ _ ↦ WaitInstr.run i
+      | mwaitx ↦ WaitInstr.run i
+    ]
+
+unfoldable pub VmxGuest-runConfidential : (g : VmxGuest) (i : Confidential) → Sem Unit
+VmxGuest-runConfidential g i = elim i as (λ _. Sem Unit) [
+  | keyLocker (KeyLockerOp.loadiwkey first second) ↦
+      VmxGuest-runUnless g (Confidential.run i) VmxControl.loadiwkeyExiting
+        VmxGuest-requireLoadiwkey VmxExit.loadiwkey
+        (pure (
+          ExitReport-adding ExitReport-nothing
+            [ (InfoField-reg1, Bits.toNat first), (InfoField-reg2, Bits.toNat second) ]))
+  | encls ↦ do
+    udIn8086Mode
+    udUnlessCpl0
+    when (Vmcs-has g.vmcs VmxControl.enclsExits)
+        (VmxGuest-exitIfListed g enclsExiting VmxExit.encls)
+    Confidential.run i
+  | getsec ↦ VmxGuest-exitAfter requireSmx VmxExit.getsec (pure ExitReport-nothing)
+  | pconfig ↦
+      VmxGuest-needing g VmxControl.enablePconfig
+        do udUnlessCpl0; VmxGuest-exitIfListed g pconfigExiting VmxExit.pconfig; Confidential.run i
+  | pbndkb ↦ VmxGuest-needing g VmxControl.enablePbndkb (Confidential.run i)
+  | tdcall ↦ VmxGuest-tdcall
+  | enclu ↦ Confidential.run i
+  | snp _ ↦ Confidential.run i
+  | pvalidate _ _ ↦ Confidential.run i
+  | keyLocker _ ↦ Confidential.run i
+]
+
+unfoldable pub VmxGuest-interceptXsave : (g : VmxGuest) → StateInstr → Sem Unit
+VmxGuest-interceptXsave g (xsave SaveOp.xsaves _ a) = VmxGuest-supervisorState g VmxExit.xsaves a
+VmxGuest-interceptXsave g (xrstor RestoreOp.xrstors _ a) =
+    VmxGuest-supervisorState g VmxExit.xrstors a
+VmxGuest-interceptXsave g xsetbv = do
+  requireXsave
+  requireCpl0
+  VmxGuest-exitWith VmxExit.xsetbv ExitReport-nothing
+VmxGuest-interceptXsave g (ldmxcsr _) = pure tt
+VmxGuest-interceptXsave g (vldmxcsr _) = pure tt
+VmxGuest-interceptXsave g (stmxcsr _) = pure tt
+VmxGuest-interceptXsave g (vstmxcsr _) = pure tt
+VmxGuest-interceptXsave g vzeroupper = pure tt
+VmxGuest-interceptXsave g vzeroall = pure tt
+VmxGuest-interceptXsave g emms = pure tt
+VmxGuest-interceptXsave g (fxsave _ _) = pure tt
+VmxGuest-interceptXsave g (fxrstor _ _) = pure tt
+VmxGuest-interceptXsave g (xsave _ _ _) = pure tt
+VmxGuest-interceptXsave g (xrstor _ _ _) = pure tt
+VmxGuest-interceptXsave g xgetbv = pure tt
+
+-- What `i` does in a guest, apart from the APIC-access page.
+unfoldable pub VmxGuest-altered : (g : VmxGuest) (i : Instr) → Sem Unit
+VmxGuest-altered g i = elim i as (λ _. Sem Unit) [
+  | privileged k ↦ do VmxGuest-beforePrivilege g k; Privileged.require k; VmxGuest-runPrivileged g k
+  | system s ↦ VmxGuest-runSystem g s
+  | far f ↦ VmxGuest-runFar g f
+  | wait w ↦ VmxGuest-runWait g w
+  | vmx op ↦ VmxGuest-runVmx g op
+  | confidential c ↦ VmxGuest-runConfidential g c
+  | cache CacheInstr.pause ↦ VmxGuest-pause g
+  | port p ↦ do VmxGuest-interceptPort g p; VmxGuest-oneRound g (PortInstr.run p)
+  | state s ↦ do VmxGuest-interceptXsave g s; Instr.dispatch i
+  | string s ↦ VmxGuest-oneRound g (StringInstr.run s)
+  | uintr (UintrInstr.senduipi index) ↦ do
+    udIf (! (← regs).cr4.uintr)
+    execSenduipi
+        (if Vmcs-has g.vmcs VmxControl.tprShadow then VmxGuest-notifyVirtually g else Upid-notify)
+        (← gpr index)
+  | _ ↦ Instr.dispatch i
+]
+
+unfoldable pub VmxGuest-dispatch : (g : VmxGuest) (i : Instr) → Sem Unit
+VmxGuest-dispatch g i = elim i as (λ _. Sem Unit) [
+  | string _ ↦ VmxGuest-altered g i
+  | port (PortInstr.ins _ _ _) ↦ VmxGuest-altered g i
+  | port (PortInstr.outs _ _ _ _) ↦ VmxGuest-altered g i
+  | stack (StackInstr.enter _ _ _) ↦ VmxGuest-enterThroughApic g (VmxGuest-altered g i)
+  | bitOps (BitOps.crc32 _ _ _) ↦ VmxGuest-throughApic g numeric (VmxGuest-altered g i)
+  | move (Move.enqcmd _ _ _) ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | stack _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | branch _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | far _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | port _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | flag _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | segment _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | cache _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | system _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | privileged _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | wait _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | tsx _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | cet _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | uintr _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | vmx _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | svm _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | confidential _ ↦ VmxGuest-throughApic g other (VmxGuest-altered g i)
+  | move _ ↦ VmxGuest-throughApic g basic (VmxGuest-altered g i)
+  | exchange _ ↦ VmxGuest-throughApic g basic (VmxGuest-altered g i)
+  | arithmetic _ ↦ VmxGuest-throughApic g basic (VmxGuest-altered g i)
+  | shift _ ↦ VmxGuest-throughApic g basic (VmxGuest-altered g i)
+  | bitOps _ ↦ VmxGuest-throughApic g basic (VmxGuest-altered g i)
+  | _ ↦ VmxGuest-throughApic g numeric (VmxGuest-altered g i)
+]
+
+unfoldable pub VmxGuest-run : (g : VmxGuest) (i : Instr) → Sem Unit
+VmxGuest-run g i = do
+  Virt-notingReads (VmxGuest-dispatch g i)
+  let again = ! Instr-jumps i && (← regs).rip == (← startRegs).rip
+  Virt-whenVmx λ x. VmxGuest-endTimeout x again

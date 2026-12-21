@@ -1,0 +1,457 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `copy_control` does for each kind of row.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.specializer.specs.Internal.Building use
+    AddsNoLeaf, DoesIf, Exits, Forgets, IfSound, IsBlockAt, IsOpenAt, KeepsKnowledge, mark_at,
+    nothing_stored, row_of
+from Rattle.specializer.specs.Internal.Copying use
+    CanClose, CanGo, ClosesTerm, CopiesBody, CopiesFrom, CopiesInBody, CopiesReturn,
+    ForgetsAssigned, Goes, HasOp, IsControl, Job, Means, Place, Route, Source, bound_in,
+    declarations, frame_in, value_at, value_for, with_binding
+from Rattle.specializer.specs.Internal.Lists use IsRead
+from Rattle.specializer.specs.Internal.Tables use HasFlags, instruction_of, op_of
+from Rattle.specializer.specs.Lemmas.Building use state_with_row
+use Rattle.specializer.specs.Lemmas.Walk.Control.Blocks
+use Rattle.specializer.specs.Lemmas.Walk.Control.Loops
+use Rattle.specializer.specs.Lemmas.Walk.Control.Storage
+from Rattle.specializer.specs.Lemmas.Walk.Keeping use still_means
+from Rattle.specializer.specs.Lemmas.Walk.Leaving use
+    by_abort, by_exit, by_fault, exit_target, starting
+from Rattle.specializer.specs.Lemmas.Walk.Moving use marker_step
+from Rattle.specializer.specs.Lemmas.Walk.Nesting use closes_forgetting
+from Rattle.specializer.specs.Lemmas.Walk.Preparing use by_closing
+from Rattle.specializer.specs.Lemmas.Walk.Rows use is_listed, operand_is_earlier
+from Rattle.specializer.specs.Lemmas.Walk.Sources use as_computed, fetched, row_is_listed
+from Rattle.specializer.specs.Lemmas.Walk.Stepping use quiet_step
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.WalkWalker use Walker
+from Rattle.specializer.types use
+    code-Instruction as Row-Instruction, code-Op as Kind, walk-Frame as Own-Frame
+from Rattle.specializer_rules.specs.Lemmas.Alike.Inverting use goes_from
+from Rattle.specializer_rules.specs.Moves use Closed
+from Rattle.specializer_rules.specs.Source use closes
+from RattleSpecializer.Code use Instruction, Op, is_address
+from RattleSpecializer.Meaning use at, operands_of
+from RattleTables.Table use IsIn
+from native.Bool use ltb
+from native.List use length, set
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {g : Graph} (job : Job g) (source : Source job) (own : Own-Frame) (route : Route)
+    (old : Builder) (w : Walker) (from : Place) (can_go : CanGo job source own route w old from)
+    (is_row : from.position < route.to) (position : ℕ) (is_here : from.position ≡ position) where
+  abbrev mine : Instruction
+  mine = at (frame_in job source) from.position
+
+  pub is_fetched : (it : Row-Instruction)
+      → IsRead old.store.instructions (own.code + position) it
+      → HasFlags it × (instruction_of it ≡ mine)
+  is_fetched it found =
+      fetched job source own w old can_go.0.is_frame can_go.0.written from.position it
+        (is_listed job source own route old w from can_go is_row) (rw is_here found)
+
+  pub is_binding : (v : Walker) (value : ℕ)
+      → record v { values = set v.values (own.values + position) value }
+        ≡ with_binding v own from.position value
+  is_binding _ _ =
+      let plain : own.values + position ≡ own.values + from.position = omega only (is_here,
+        is_listed job source own route old w from can_go is_row, can_go.0.has_values,
+        can_go.0.written.room.1) in
+      rw plain refl
+
+  pub binds_here : {new : Builder} (v later : Walker) (value : ℕ)
+      → later ≡ record v { values = set v.values (own.values + position) value }
+      → Goes job source own route old new w
+          (with_binding v own from.position value)
+          from
+          (from.position + 1)
+      → Goes job source own route old new w later from (position + 1)
+  binds_here {new} v _ value is =
+      subst (λ (x : Walker × ℕ). Goes job source own route old new w x.0 from (x.1 + 1))
+        λ i. (sym (is ∙ is_binding v value) i, is_here i)
+
+  pub is_operand : (value : ℕ)
+      → IsIn value (operands_of (frame_in job source) mine)
+      → value_at w own value ≡ value_for w own value
+  is_operand value listed =
+      as_computed job source own w old can_go.0.is_frame can_go.0.written value can_go.0.has_values
+        λ small.
+          omega only
+            (operand_is_earlier job source own route old w from can_go is_row value listed small,
+              is_listed job source own route old w from can_go is_row)
+
+mod _ (g : Graph) (own : Own-Frame) (old : Builder) (w : Walker) (position len : ℕ)
+    (it : Row-Instruction) (found : IsRead old.store.instructions (own.code + position) it) where
+  abbrev Copies : (new : Builder) (later : Walker) (end : ℕ) → Type 1
+  Copies new later end =
+      CopiesFrom g own old new w later position len end (HasOp position IsControl)
+
+  abbrev binding : (value : ℕ) → Walker
+  binding value = record w { values = set w.values (own.values + position) value }
+
+  pub copies_by_op : {new : Builder} {later : Walker} {end : ℕ} (op : Kind)
+      → it.op ≡ op
+      → CopiesInBody g own old new w later position len end (HasOp position λ x. x ≡ op_of op)
+      → CopiesInBody g own old new w later position len end (HasOp position IsControl)
+  copies_by_op _ is copies = record {
+    at = λ job source route from (is_here, is_row, is_long) ends can_go _.
+        let (_, same) =
+          is_fetched job source own route old w from can_go (omega only (is_here, is_row)) position
+            is_here it found in
+        copies.at job source route from (is_here, is_row, is_long) ends can_go
+          (rw (← is_here, ← same, is) refl);
+  }
+
+  pub copies_return : {new : Builder} {later : Walker} (value : ℕ)
+      → (it.op ≡ Kind.Return) × (value ≡ value_at w own it.a)
+      → CopiesReturn g own old new w later value
+      → Copies new later position
+  copies_return _ (is, is_value) copies = record {
+    at = λ job source route from (is_here, inside, is_long) can_go _.
+        let is_row : from.position < route.to = omega only (is_here, inside) in
+        let (_, same) =
+          is_fetched job source own route old w from can_go is_row position is_here it found in
+        let op : (at (frame_in job source) from.position).op ≡ Op.return = rw (← same, is) refl in
+        (copies.at position len).at job source route from (is_here, inside, is_long) can_go
+          (rw (← is_here) (op,
+            is_value
+              ∙ ap (λ (x : Instruction). value_at w own x.a) same
+              ∙ is_operand job source own route old w from can_go is_row position is_here
+                  (at (frame_in job source) from.position).a (rw op (inl refl))));
+  }
+
+  pub copies_exit : (new : Builder) (target : ℕ)
+      → (it.op ≡ Kind.Exit) × (target ≡ value_at w own it.c)
+      → Exits old new target
+      → IfSound old (IsOpenAt old target) (AddsNoLeaf old new)
+        × KeepsKnowledge old new
+        × (new.is_reachable ≡ false)
+      → Copies new w position
+  copies_exit new target (is, is_target) exits (no_leaf, keeps, is_over) = record {
+    at = λ job source route from (is_here, inside, _) can_go _.
+        let is_row : from.position < route.to = omega only (is_here, inside) in
+        let (_, same) =
+          is_fetched job source own route old w from can_go is_row position is_here it found in
+        let mine = at (frame_in job source) from.position in
+        let op : mine.op ≡ Op.exit = rw (← same, is) refl in
+        let (below, is_open) = exit_target job source own route old w from can_go is_row new op in
+        let listed = is_listed job source own route old w from can_go is_row in
+        let small : ltb mine.c (2 ^ 31) ≡ true =
+          grind_qf only (below, listed, source.spelled.is_small) in
+        let there : target ≡ bound_in w own mine.c =
+          is_target
+          ∙ ap (λ (x : Instruction). value_at w own x.c) same
+          ∙ as_computed job source own w old can_go.0.is_frame can_go.0.written mine.c
+              can_go.0.has_values (λ _. omega only (below, listed))
+          ∙ rw small refl in
+        let sound = can_go.0.written.sound in
+        let (now, advances, exited, gains) = exits.at (declarations job) sound (rw there is_open) in
+        (omega only,
+          rw (← is_here) (
+            by_exit job source own route old w from can_go is_row new op is_over
+              (quiet_step (now, advances, rw there at gains) (keeps.variables, keeps.trail)
+                λ row p q. inl (no_leaf (declarations job) sound (rw there is_open) row p q))
+              (rw there at exited)));
+  }
+
+  pub copies_stop : (new : Builder)
+      → ¬ (it.op ≡ Kind.Call)
+        × ¬ (it.op ≡ Kind.Storage)
+        × ¬ (it.op ≡ Kind.Block)
+        × ¬ (it.op ≡ Kind.Loop)
+        × ¬ (it.op ≡ Kind.Switch)
+        × ¬ (it.op ≡ Kind.Exit)
+        × ¬ (it.op ≡ Kind.Return)
+      → new ≡ record old { out = old.out ++ [ it ]; is_reachable = false }
+      → Copies new w position
+  copies_stop new others stopped = record {
+    at = λ job source route from (is_here, inside, _) can_go control.
+        let is_row : from.position < route.to = omega only (is_here, inside) in
+        let (flags, same) =
+          is_fetched job source own route old w from can_go is_row position is_here it found in
+        let op = ap (λ (x : Instruction). x.op) same in
+        let is_kept =
+          λ (kind : Op) (is : (at (frame_in job source) from.position).op ≡ kind)
+              (leaves : is_address kind ≡ false).
+            ap (λ (x : Instruction). x.folds) same
+            ∙ (starting job source own route old w from can_go is_row new kind
+                (is, leaves)).0.is_kept in
+        let goes_on = (goes_from can_go.0.is_on.spells is_row).1 in
+        (omega only,
+          rw (← is_here)
+            (elim (stop_kind it.op others (rw op (rw (← is_here) at control)) (rw op goes_on)) [
+              | inl (cause, is) ↦
+                  by_abort job source own route old w from can_go is_row new it stopped
+                    (flags, is_kept (op_of (Kind.Abort cause)) (rw (← op, is) refl) refl)
+                    (rw is refl) _ (sym op ∙ ap op_of is, op)
+              | inr is ↦
+                  by_fault job source own route old w from can_go is_row new it stopped
+                    (flags, is_kept Op.unreachable (rw (← op, is) refl) refl) (rw is refl)
+                    (rw (← op, is) refl, op)
+            ]));
+  }
+    where
+      stop_kind : (op : Kind)
+          → ¬ (op ≡ Kind.Call)
+            × ¬ (op ≡ Kind.Storage)
+            × ¬ (op ≡ Kind.Block)
+            × ¬ (op ≡ Kind.Loop)
+            × ¬ (op ≡ Kind.Switch)
+            × ¬ (op ≡ Kind.Exit)
+            × ¬ (op ≡ Kind.Return)
+          → IsControl (op_of op)
+          → closes (op_of op) ≡ false
+          → ((cause : _) × (op ≡ Kind.Abort cause)) ⊎ (op ≡ Kind.Unreachable)
+      stop_kind (Kind.Abort cause) _ _ _ = inl (cause, refl)
+      stop_kind Kind.Unreachable _ _ _ = inr refl
+      stop_kind Kind.Call other _ _ = absurd (other.0 refl)
+      stop_kind Kind.Storage other _ _ = absurd (other.1 refl)
+      stop_kind Kind.Block other _ _ = absurd (other.2 refl)
+      stop_kind Kind.Loop other _ _ = absurd (other.3 refl)
+      stop_kind Kind.Switch other _ _ = absurd (other.4 refl)
+      stop_kind Kind.Exit other _ _ = absurd (other.5 refl)
+      stop_kind Kind.Return other _ _ = absurd (other.6 refl)
+      stop_kind Kind.Case _ _ never = absurd (false≢true (sym never))
+      stop_kind _ _ never _ = absurd (false≢true never)
+
+  abbrev Inside : (first final : Builder) (v later : Walker) (end : ℕ) → Type 1
+  Inside first final v later = CopiesBody g own first final v later (position + 1) len
+
+  abbrev block_row : Row-Instruction
+  block_row = row_of Kind.Block 64 4294967295 (length old.trail) 4294967295 0
+
+  abbrev with_block : Builder
+  with_block = record old { out = old.out ++ [ block_row ] }
+
+  block_is_copied : (final ended : Builder) (later : Walker) (end : ℕ)
+      → (it.op ≡ Kind.Block) × (length old.out < 2 ^ 32) × (len < 2 ^ 32)
+      → Inside with_block final (binding (length old.out)) later end
+      → DoesIf
+          (IsBlockAt final (length old.out))
+          final ended
+          (length old.out)
+          (λ scene a b. Closed scene a b (length old.out))
+      → IfSound final (IsBlockAt final (length old.out)) (AddsNoLeaf final ended)
+        × (KeepsKnowledge final ended ⊎ Forgets final ended (mark_at final (length old.out)))
+      → Copies ended later end
+  block_is_copied final ended later end (is, is_short, short) body does (no_leaf, knows) = record {
+    at = λ job source route from (is_here, inside, is_long) can_go _.
+        let is_row : from.position < route.to = omega only (is_here, inside) in
+        let (_, same) =
+          is_fetched job source own route old w from can_go is_row position is_here it found in
+        let op : (at (frame_in job source) from.position).op ≡ Op.block = rw (← same, is) refl in
+        let block = Blocks.is_block job source own route old w from can_go is_row op in
+        let state = state_with_row old block_row in
+        let step = marker_step old can_go.0.written.sound block_row (inl refl) refl λ _. refl in
+        let inner =
+          Blocks.block_route job source own route old w from can_go is_row op block with_block state
+            step is_short in
+        let place =
+          Blocks.block_place job source own route old w from can_go is_row op block with_block state
+            step is_short in
+        let (is_end, copied) =
+          (subst (λ v. Inside with_block final v later end)
+              (is_binding job source own route old w from can_go is_row position is_here w
+                (length old.out))
+              body).at
+            job source inner place (omega only (is_here, is_long, short, block.is_end), is_long)
+            (λ _. ap closes block.is_end.2)
+            (Blocks.enters job source own route old w from can_go is_row op block with_block state
+              step is_short) in
+        let went =
+          subst
+            (Goes job source own inner with_block final
+              (with_binding w own from.position (length old.out)) later place)
+            is_end copied in
+        let (can_close, mark, long) =
+          Blocks.can_close job source own route old w from can_go is_row op block with_block state
+            step is_short final later went in
+        let sound = went.placed.written.sound in
+        let (now, advances, shuts, gains) = does.at (declarations job) sound can_close in
+        (omega only (is_here, is_end, block.is_end.0),
+          subst (λ x. Goes job source own route old ended w later from (x + 1)) (sym is_end)
+            (Blocks.by_block job source own route old w from can_go is_row op block with_block state
+              step is_short final later went ended
+              (closes_forgetting final ended (length old.trail) (now, advances, gains)
+                (λ x p q. inl (no_leaf (declarations job) sound can_close x p q))
+                (subst (λ x. KeepsKnowledge final ended ⊎ Forgets final ended x) mark knows) long)
+              shuts));
+  }
+
+  pub copies_block : (opened final ended : Builder) (bound later : Walker) (block end : ℕ)
+      → (it.op ≡ Kind.Block) × (block ≡ length old.out) × (block < 2 ^ 32) × (len < 2 ^ 32)
+      → (opened ≡ with_block) × (bound ≡ binding block)
+      → Inside opened final bound later end
+      → DoesIf (IsBlockAt final block) final ended block (λ scene a b. Closed scene a b block)
+      → IfSound final (IsBlockAt final block) (AddsNoLeaf final ended)
+        × (KeepsKnowledge final ended ⊎ Forgets final ended (mark_at final block))
+      → Copies ended later end
+  copies_block _ final ended _ later _ end (is, at_end, small, short) (is_opened, is_bound) body
+        does forgets =
+      block_is_copied final ended later end (is, omega only (at_end, small), short)
+        (subst (λ (x : Builder × Walker). Inside x.0 final x.1 later end)
+          (λ i. (is_opened i, (is_bound ∙ ap binding at_end) i)) body)
+        (subst (λ x. DoesIf (IsBlockAt final x) final ended x λ scene a b. Closed scene a b x)
+          at_end does)
+        (subst
+          (λ x.
+            IfSound final (IsBlockAt final x) (AddsNoLeaf final ended)
+            × (KeepsKnowledge final ended ⊎ Forgets final ended (mark_at final x)))
+          at_end forgets)
+
+  mod _ (start final : Builder) (last : Walker) (inner end : ℕ) where
+    abbrev with_loop : Builder
+    with_loop = record start {
+      out = start.out ++ [ row_of Kind.Loop 64 0 0 4294967295 0 ];
+      stored = nothing_stored;
+    }
+
+    abbrev after_loop : (loop : ℕ) → Builder
+    after_loop loop = record final {
+      out = final.out ++ [ row_of Kind.EndLoop 16 0 0 0 loop ];
+      is_reachable = false;
+    }
+
+    loop_is_copied :
+        (it.op ≡ Kind.Loop) × (length start.out < 2 ^ 32) × (len < 2 ^ 32)
+        → ForgetsAssigned own old start position len
+        → Inside with_loop final (record (binding (length start.out)) { loops = inner }) last end
+        → Copies (after_loop (length start.out)) (record last { loops = w.loops }) end
+    loop_is_copied (is, is_short, short) forgets body = record {
+      at = λ job source route from (is_here, inside, is_long) can_go _.
+          let is_row : from.position < route.to = omega only (is_here, inside) in
+          let (_, same) =
+            is_fetched job source own route old w from can_go is_row position is_here it found in
+          let op : (at (frame_in job source) from.position).op ≡ Op.loop = rw (← same, is) refl in
+          let loop = Loops.is_loop job source own route old w from can_go is_row op in
+          let forgot = subst (λ x. ForgetsAssigned own old start x len) (sym is_here) forgets in
+          let around =
+            Loops.loop_route job source own route old w from can_go is_row op loop start len is_long
+              forgot in
+          let place =
+            Loops.loop_place job source own route old w from can_go is_row op loop start len is_long
+              forgot in
+          let (is_end, round) =
+            (subst (λ (v : Walker). Inside with_loop final (record v { loops = inner }) last end)
+                (is_binding job source own route old w from can_go is_row position is_here w
+                  (length start.out))
+                body).at
+              job source around place (omega only (is_here, is_long, short, loop.is_end), is_long)
+              (λ _. ap closes loop.is_end.2)
+              (Loops.enters job source own route old w from can_go is_row op loop start len is_long
+                forgot inner w.loops) in
+          (omega only (is_here, is_end, loop.is_end.0),
+            subst
+              (λ x.
+                Goes job source own route old (after_loop (length start.out)) w
+                  (record last { loops = w.loops }) from (x + 1))
+              (sym is_end)
+              (Loops.by_loop job source own route old w from can_go is_row op loop start len is_long
+                forgot inner w.loops final last
+                (subst
+                  (Goes job source own around with_loop final
+                    (record (with_binding w own from.position (length start.out)) { loops = inner })
+                    last place)
+                  is_end round)
+                is_short));
+    }
+
+    pub copies_loop : (opened ended : Builder) (bound : Walker) (loop : ℕ)
+        → (it.op ≡ Kind.Loop) × (loop ≡ length start.out) × (loop < 2 ^ 32) × (len < 2 ^ 32)
+        → ForgetsAssigned own old start position len
+        → (opened ≡ with_loop) × (bound ≡ binding loop)
+        → Inside opened final (record bound { loops = inner }) last end
+        → ended ≡ after_loop loop
+        → Copies ended (record last { loops = w.loops }) end
+    copies_loop _ _ _ _ (is, at_end, small, short) forgets (is_opened, is_bound) body is_ended =
+        rw (is_ended, at_end)
+          (loop_is_copied (is, omega only (at_end, small), short) forgets
+            (subst
+              (λ (x : Builder × Walker). Inside x.0 final (record x.1 { loops = inner }) last end)
+              (λ i. (is_opened i, (is_bound ∙ ap binding at_end) i)) body))
+
+  mod _ (first second final : Builder) (later : Walker) (held pointer end : ℕ)
+      (is : (it.op ≡ Kind.Storage) × (len < 2 ^ 32)) (one : ClosesTerm g own old first w it.c held)
+      (two : ClosesTerm g own first second w it.ty pointer) where
+    abbrev with_storage : Builder
+    with_storage = record second { out = second.out ++ [ row_of Kind.Storage 64 pointer 0 0 held ] }
+
+    abbrev after_storage : Builder
+    after_storage = record final {
+      out = final.out ++ [ row_of Kind.EndStorage 16 0 0 0 (length second.out) ];
+    }
+
+    storage_is_copied :
+        Inside with_storage final (binding (length second.out)) later end
+        → Copies after_storage later end
+    storage_is_copied body = record {
+      at = λ job source route from (is_here, inside, is_long) can_go _.
+          let is_row : from.position < route.to = omega only (is_here, inside) in
+          let (_, same) =
+            is_fetched job source own route old w from can_go is_row position is_here it found in
+          let mine = at (frame_in job source) from.position in
+          let op : mine.op ≡ Op.storage = rw (← same, is.0) refl in
+          let (mentions, _) = can_go.0.is_frame.listed mine (
+            row_is_listed job source _ (is_listed job source own route old w from can_go is_row)) in
+          let (typed, _, _, means_held) =
+            by_closing job source own route w from is_row can_go one in
+          let (ready, _, _, means_pointer) =
+            by_closing job source own route w from is_row typed.can_go two in
+          let can_start = ready.can_go in
+          let storage = Storage.is_storage job source own route second w from can_start is_row op in
+          let can_close : CanClose job source own it.ty × CanClose job source own it.c =
+            subst (λ (x : Instruction). CanClose job source own x.ty × CanClose job source own x.c)
+              (sym same) (mentions.ty (rw op refl), mentions.term (inr (inr op))) in
+          let means =
+            subst
+              (λ (x : Instruction).
+                Means job source second.terms pointer x.ty × Means job source second.terms held x.c)
+              same (means_pointer can_close.0,
+                still_means job source ready.terms (means_held can_close.1)) in
+          let inner =
+            Storage.storage_route job source own route second w from can_start is_row op storage
+              pointer held means in
+          let place =
+            Storage.storage_place job source own route second w from can_start is_row op storage
+              pointer held means in
+          let (is_end, copied) =
+            (subst (λ v. Inside with_storage final v later end)
+                (is_binding job source own route old w from can_go is_row position is_here w
+                  (length second.out))
+                body).at
+              job source inner place (omega only (is_here, is_long, is.1, storage.is_end), is_long)
+              (λ _. ap closes storage.is_end.2)
+              (Storage.enters job source own route second w from can_start is_row op storage pointer
+                held means) in
+          (omega only (is_here, is_end, storage.is_end.0),
+            subst (λ x. Goes job source own route old after_storage w later from (x + 1))
+              (sym is_end)
+              (typed.back (ready.back (
+                  Storage.by_storage job source own route second w from can_start is_row op storage
+                    pointer held means final later
+                    (subst
+                      (Goes job source own inner with_storage final
+                        (with_binding w own from.position (length second.out)) later place)
+                      is_end copied)))));
+    }
+
+    pub copies_storage :
+        (bound : Walker) (start : ℕ) (opener closer : Row-Instruction)
+        (pushed ended : List Row-Instruction)
+        → (opener ≡ row_of Kind.Storage 64 pointer 0 0 held)
+          × (start ≡ length second.out)
+          × (pushed ≡ second.out ++ [ opener ])
+          × (bound ≡ binding start)
+        → Inside (record second { out = pushed }) final bound later end
+        → (closer ≡ row_of Kind.EndStorage 16 0 0 0 start) × (ended ≡ final.out ++ [ closer ])
+        → Copies (record final { out = ended }) later end
+    copies_storage _ _ _ _ _ _ (is_opener, at_end, is_pushed, is_bound) body (is_closer, is_ended) =
+        rw (is_ended, is_closer, at_end)
+          (storage_is_copied (rw (is_pushed, is_opener, is_bound, at_end) at body))

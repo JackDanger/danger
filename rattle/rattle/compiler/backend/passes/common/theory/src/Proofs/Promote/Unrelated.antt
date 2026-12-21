@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Statements that have nothing to do with promoted storage.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use
+    Flow, aborting, exiting, normally, reserving, returning, run_statement
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    AbortKind, Local, Statement, Ty, assign, bulk, call, label, read_constant, store, vector
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Promote use
+    Around, IsLaidOut, Known, Promotion, are_kept, is_kept, is_unrelated
+from RattleMirOptimizer.Proofs.Hiding.Confined use
+    CallsAreConfined, Confined, KeepsArguments, refines_hides
+from RattleMirOptimizer.Proofs.Hiding.Laws use hides_bind, hides_pure, hides_weaken
+use RattleMirOptimizer.Proofs.Hiding.Relation as Hiding
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, IsWithin, KnowsValue, Relation, Secrets
+from RattleMirOptimizer.Proofs.Locals.Simulation use refines_at
+from RattleMirOptimizer.Proofs.Promote.Accesses use accepts_alike
+from RattleMirOptimizer.Proofs.Promote.Assignments use
+    accepts, both_hold, finish_with-accepts, update-same
+from RattleMirOptimizer.Proofs.Promote.Avoiding use
+    KnowsEnd, KnowsOthers, confined_abort, confined_reserve, leaf_is_confined, others_within
+from RattleMirOptimizer.Proofs.Promote.Leaves use
+    assigned, ending, is_leaf, leaf_runs, reads_of, value_alike, value_of
+from RattleMirOptimizer.Proofs.Promote.Matching use
+    Matching, is_free, kept_are_spared, kept_is_old, kept_isnt_free, matching_later,
+    matching_update, reads_alike
+from RattleMirOptimizer.Proofs.Refinement use
+    refines_after, refines_fault, refines_pure, refines_refl, refines_tables
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Setting
+from RattleTrees.Node use fault
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub data Ends (it : Promotion) (around : Around) (after : Known) (now : Secrets)
+    : Flow → Flow → Type 0 where
+  both_go_on : {new old : Locals}
+      → Matching it around.pointers after now new old
+      → Ends it around after now (normally new) (normally old)
+  both_leave : {new old : Locals} (depth : ℕ)
+      → Matching it around.pointers (get_or around.exits depth λ _ _ _. false) now new old
+      → Ends it around after now (exiting depth new) (exiting depth old)
+  same_value : (value : Value)
+      → KnowsValue now.known value
+      → Ends it around after now (returning value) (returning value)
+
+mod _ (setting : Setting) (calls : CallsAreConfined setting.enters)
+    (keeps : KeepsArguments setting) where
+  -- Both start with the same tree.
+  pub both_run :
+      {A B C : Type 0} {P : Hiding.Known → A → Type 0} {Q : Relation B C} {now : Secrets}
+      {t : Code A}
+      → Confined P now.known t
+      → (f : A → Code B) (g : A → Code C)
+      → ((later : Secrets) (a : A)
+          → P later.known a
+          → IsWithin now.known later.known
+          → later.own ≡ now.own
+          → Hides setting Q later (f a) (g a))
+      → Hides setting Q now (t >>= f) (t >>= g)
+  both_run {Q} {now} {t} confined f g next =
+      hides_bind (refines_hides now calls keeps (refines_refl t) confined)
+        λ later _ b (same, p, within, own).
+          subst (λ a. Hides setting Q later (f a) (g b)) (sym same) (next later b p within own)
+
+  pub both_abort :
+      {A B C : Type 0} {Q : Relation B C} {now : Secrets} (kind : AbortKind) (f : A → Code B)
+      (g : A → Code C)
+      → Hides setting Q now (aborting kind >>= f) (aborting kind >>= g)
+  both_abort kind f g =
+      both_run {P = λ _ _. ⊥} (confined_abort kind) f g λ _ _ never _ _. absurd never
+
+mod _ (it : Promotion) where
+  abbrev IsKept : Option Local → Type 0
+  IsKept (some x) = is_kept it x ≡ true
+  IsKept none = Unit
+
+  record IsApart (leaf : Statement) : Type 0 where
+    is_a_leaf : is_leaf leaf ≡ true
+    target : IsKept (assigned leaf)
+    reads : are_kept it (reads_of leaf) ≡ true
+
+  assigning : (leaf : Statement) (x : Local)
+      → is_leaf leaf ≡ true
+      → assigned leaf ≡ some x
+      → is_kept it x && are_kept it (reads_of leaf) ≡ true
+      → IsApart leaf
+  assigning leaf x p q both =
+      let (kept, reads) = both_hold (is_kept it x) (are_kept it (reads_of leaf)) both in
+      record { is_a_leaf = p; target = subst IsKept (sym q) kept; reads = reads }
+
+  abbrev Finish : Option Local → (new old : Locals) → Flow → Flow → Type 0
+  Finish none new old a b = (a ≡ normally new) × (b ≡ normally old)
+  Finish (some x) new old a b =
+      (value : Value) × (accepts it.frame.context it.old_types x value ≡ true)
+      × (a ≡ normally (update new x value))
+      × (b ≡ normally (update old x value))
+
+mod _ (setting : Setting) (calls : CallsAreConfined setting.enters) (keeps : KeepsArguments setting)
+    {it : Promotion} (plan : IsLaidOut it) (around : Around) {facts : Known} {now : Secrets}
+    {new old : Locals} (matching : Matching it around.pointers facts now new old) where
+  abbrev context : Context
+  context = it.frame.context
+
+  abbrev asking : List Ty → Statement → Locals → Code Flow
+  asking types s locals =
+      reserving (is_some (late_method s)) for_tables (run_statement context types s locals)
+
+  same_type : (target : Option Local)
+      → IsKept it target
+      → bind target (get_elem? it.frame.types) ≡ bind target (get_elem? it.old_types)
+  same_type none _ = refl
+  same_type (some x) kept = plan.keeps_types x (kept_is_old plan x kept)
+
+  both_finish : (target : Option Local)
+      → IsKept it target
+      → (value : Value)
+      → Refines setting
+          (Finish it target new old)
+          (ending context it.frame.types target new value)
+          (ending context it.old_types target old value)
+  both_finish none _ _ = refines_pure (normally new) (normally old) (refl, refl)
+  both_finish (some x) kept value =
+      refines_at
+        (finish_with-accepts context it.frame.types new x value ∙ λ i.
+          cond (accepts_alike plan x value kept i) (pure (normally (update new x value)))
+            (node fault))
+        (finish_with-accepts context it.old_types old x value)
+        (by_test (accepts context it.old_types x value) refl)
+    where
+      by_test : (b : Bool)
+          → accepts context it.old_types x value ≡ b
+          → Refines setting
+              (Finish it (some x) new old)
+              (cond b (pure (normally (update new x value))) (node fault))
+              (cond b (pure (normally (update old x value))) (node fault))
+      by_test false _ = refines_fault
+      by_test true typed =
+          refines_pure (normally (update new x value)) (normally (update old x value))
+            (value, typed, refl, refl)
+
+  finished : (target : Option Local) (later : Secrets) (a b : Flow)
+      → IsKept it target
+      → Finish it target new old a b
+      → KnowsEnd (is_free it) later.known b
+      → IsWithin now.known later.known
+      → later.own ≡ now.own
+      → Ends it around facts later a b
+  finished none later _ _ _ (p, q) _ within own =
+      subst₂ (Ends it around facts later) (sym p) (sym q)
+        (both_go_on (matching_later plan matching later own within))
+  finished (some x) later _ _ kept (value, typed, p, q) known within own =
+      let others : KnowsOthers (is_free it) later.known (update old x value) =
+        subst (KnowsEnd (is_free it) later.known) q known in
+      subst₂ (Ends it around facts later) (sym p) (sym q) (
+        both_go_on (
+          matching_update plan matching later x value own within kept typed
+            (others.each x value (kept_isnt_free plan x kept) (update-same old x x value refl))))
+
+  apart_hides : (leaf : Statement)
+      → IsApart it leaf
+      → Hides setting
+          (Ends it around facts)
+          now
+          (asking it.frame.types leaf new)
+          (asking it.old_types leaf old)
+  apart_hides leaf apart =
+      let same = reads_alike plan matching (reads_of leaf) apart.reads in
+      let ty = bind (assigned leaf) (get_elem? it.old_types) in
+      let plain : Refines setting (Finish it (assigned leaf) new old)
+          (run_statement context it.frame.types leaf new)
+          (run_statement context it.old_types leaf old) =
+        refines_at
+          (leaf_runs context it.frame.types leaf new apart.is_a_leaf
+            ∙ ap (λ (t : Code Value). t >>= ending context it.frame.types (assigned leaf) new)
+                (ap (λ own. value_of context own leaf new) (same_type (assigned leaf) apart.target)
+                  ∙ value_alike context new old ty leaf same))
+          (leaf_runs context it.old_types leaf old apart.is_a_leaf)
+          (refines_after (value_of context ty leaf old)
+            (both_finish (assigned leaf) apart.target)) in
+      hides_weaken
+        (λ later a b (p, known, within, own).
+          finished (assigned leaf) later a b apart.target p known within own)
+        (refines_hides {P = KnowsEnd (is_free it)} now calls keeps
+          (refines_tables _ _ (λ is. is) plain)
+          (confined_reserve (is_some (late_method leaf)) for_tables
+            (run_statement context it.old_types leaf old)
+            λ more within.
+              leaf_is_confined (is_free it) context it.old_types leaf old more apart.is_a_leaf
+                (kept_are_spared plan (reads_of leaf) apart.reads)
+                (others_within (is_free it) now.known more old within matching.known)))
+
+  pub leaf_hides : (leaf : Statement)
+      → is_unrelated it leaf ≡ true
+      → Hides setting
+          (Ends it around facts)
+          now
+          (reserving
+            (is_some (late_method leaf))
+            for_tables
+            (run_statement it.frame.context it.frame.types leaf new))
+          (reserving
+            (is_some (late_method leaf))
+            for_tables
+            (run_statement it.frame.context it.old_types leaf old))
+  leaf_hides (assign x e) p = apart_hides (assign x e) (assigning it (assign x e) x refl refl p)
+  leaf_hides (vector x o) p = apart_hides (vector x o) (assigning it (vector x o) x refl refl p)
+  leaf_hides (bulk x o s) p = apart_hides (bulk x o s) (assigning it (bulk x o s) x refl refl p)
+  leaf_hides (call x f s) p = apart_hides (call x f s) (assigning it (call x f s) x refl refl p)
+  leaf_hides (read_constant x w t i) p =
+      apart_hides (read_constant x w t i) (assigning it (read_constant x w t i) x refl refl p)
+  leaf_hides (store place a) p =
+      apart_hides (store place a) (record { is_a_leaf = refl; target = tt; reads = p })
+  leaf_hides (label _) _ = hides_pure (normally new) (normally old) (both_go_on matching)
+  leaf_hides _ wrong = absurd (false≢true wrong)

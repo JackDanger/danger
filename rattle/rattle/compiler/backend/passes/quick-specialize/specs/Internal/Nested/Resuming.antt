@@ -1,0 +1,417 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The walk as a machine: what holds where a statement waits for a body.
+
+mod Resuming {𝓁} where
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer.specs.Internal.Building use
+    AddsNoLeaf, ArmsExist, Does, Forgets, HasBits, IsNextArm, StaysWhole, held_of, nothing_stored,
+    row_of
+use Rattle.specializer.specs.Internal.Copying
+from Rattle.specializer.specs.Internal.Copying use
+    CanGo, Chooses, ClosesTerm, CopiesBody, CopiesInBody, FindsTarget, ForgetsAssigned, HasOp,
+    Inlines, IsControl, Job, Place, Route, SkipsTo, Source, frame_in, value_at
+from Rattle.specializer.specs.Internal.Lists use IsRead
+from Rattle.specializer.specs.Internal.Nested.Threading use
+    EntersArm, FindsSwitch, HasArmed, InBlocks, Threads, with_result
+from Rattle.specializer.specs.Internal.Tables use HasFlags, has_flag, op_of, tables_of
+from Rattle.specializer.specs.Internal.Terms.Steps use Leaves
+from Rattle.specializer.specs.Internal.Walking use CanCopyBody, CanCopyInBody, IsSteady
+from Rattle.specializer.specs.TheConstants use code-CLOSES as CLOSES
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.specs.Types.Walk use Walk
+from Rattle.specializer.specs.Types.WalkWalker use Walker
+from Rattle.specializer.types use
+    builder-Arms as Arms, code-Code as Code, code-Instruction as Instruction, code-Op as Kind,
+    walk-Frame as Frame, walk-Returns as Returns, walk-thread-Thread as Thread
+from Rattle.specializer.types {𝓁} use walk-Waiting as Waiting
+from Rattle.specializer_rules.specs.Building use no_index
+from Rattle.specializer_rules.specs.Moves use ArmOpened, arm_of
+from Rattle.specializer_rules.specs.Source use closes
+from Rattle.stack.specs.Machine use Contract, Goes, borrowed
+from Rattle.stack.types use step-Step as Step
+use RattleSpecializer.Meaning
+from native.List use length, set
+from std.Bool use false, true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option as Maybe, none as None, some as Some
+from std.Path use ◌≡◌
+
+pub record Spot : Type 0 where
+  pub g : Graph
+  pub own : Frame
+  pub b : Builder
+  pub w : Walker
+
+abbrev pub spot : Graph → Frame → Builder → Walker → Spot
+spot g own b w = record { g = g; own = own; b = b; w = w }
+
+abbrev pub after : (position : ℕ) → ℕ
+after position = position + 1
+
+-- ## A body
+
+pub record InSequence (g : Graph) (own : Frame) (old now : Builder) (w later : Walker)
+    (first len position : ℕ) : Type 1 where
+  pub at : (job : Job g) (source : Source job) (route : Route) (from : Place)
+      → (from.position ≡ first) × (len ≡ length (frame_in job source).listing)
+      → (route.to < length (frame_in job source).listing
+          → closes (Meaning.at (frame_in job source) route.to).op ≡ true)
+      → CanGo job source own route w old from
+      → Copying.Goes job source own route old now w later from position × (now.is_reachable ≡ true)
+
+-- Some body has been copied up to the position.
+pub record IsUnderWay (now : Spot) (position : ℕ) : Type 1 where
+  pub b : Builder
+  pub w : Walker
+  pub first : ℕ
+  pub can_copy : CanCopyBody now.g now.own b w first now.own.len
+  pub so_far : InSequence now.g now.own b now.b w now.w first now.own.len position
+  pub steady : IsSteady now.b now.w now.own now.own.len
+
+pub record CopiesRest (old : Spot) (position : ℕ) (new : Spot) (end : ℕ) : Type 1 where
+  pub same : (new.g ≡ old.g) × (new.own ≡ old.own)
+  pub steady : IsSteady new.b new.w old.own old.own.len
+  pub copies : (b : Builder) (w : Walker) (first : ℕ)
+      → InSequence old.g old.own b old.b w old.w first old.own.len position
+      → CopiesBody old.g old.own b new.b w new.w first old.own.len end
+
+abbrev pub IsRest : Builder → Frame → (end : ℕ) → Step ℕ Waiting ℕ → Type 0
+IsRest b own end (Step.Done last) =
+    (b.is_reachable ≡ false) × SkipsTo b.store own (after end) own.len last
+IsRest b _ end (Step.Tail next) = (b.is_reachable ≡ true) × (next ≡ after end)
+IsRest _ _ _ (Step.Call _ _) = ⊥
+
+-- ## A statement
+
+-- Where the walk came to the statement's row.
+pub record Start : Type 0 where
+  pub b : Builder
+  pub w : Walker
+  pub position : ℕ
+  pub it : Instruction
+
+abbrev pub start : Builder → Walker → ℕ → Instruction → Start
+start b w position it = record { b = b; w = w; position = position; it = it }
+
+pub data SkipsArms (store : Store) (own : Frame) (case : ℕ) : (count end : ℕ) → Type 0 where
+  no_arm : SkipsArms store own case 0 case
+  one_more : {count position end : ℕ}
+      → SkipsArms store own case count position
+      → SkipsTo store own (after position) own.len end
+      → SkipsArms store own case (count + 1) end
+
+-- What `control::next_arm` ensures.
+pub record OpensArm (old new : Builder) (arms more : Arms) : Type 1 where
+  pub whole : StaysWhole old new [] × ArmsExist new more
+  pub does : Does old new λ scene first second.
+      ArmOpened scene first second arms.position arms.mark arms.count (held_of arms.before)
+  pub forgets : Forgets old new arms.mark × AddsNoLeaf old new
+  pub is_opened :
+      (new.out ≡ old.out ++ [ row_of Kind.Case 80 0 0 0 arms.position ])
+      × (new.is_reachable ≡ true)
+  pub next : IsNextArm arms old more
+
+abbrev pub LeavesCallee : Frame → (old new : Builder) (w later : Walker) → Type 0
+LeavesCallee own old new w later =
+    (later ≡ record w { value_count = own.values })
+    × (((new ≡ old) × ¬ ((old.is_reachable ≡ true) × (w.returned ≡ no_index)))
+        ⊎ ((new ≡ record old {
+          out = old.out ++ [ row_of Kind.Unreachable 0 0 0 0 0 ];
+          is_reachable = false;
+        })
+            × (old.is_reachable ≡ true)
+            × (w.returned ≡ no_index)))
+
+-- The callee's body is all that is left to copy.
+pub record Enters (old : Spot) (call : Instruction) (code : Code) (returns : Returns) (now : Spot)
+    (first : ℕ) : Type 1 where
+  pub can_copy : CanCopyBody old.g now.own now.b now.w first now.own.len
+  pub inlines : (final new : Builder) (last later : Walker) (end : ℕ)
+      → CopiesBody old.g now.own now.b final now.w last first now.own.len end
+      → LeavesCallee now.own final new last later
+      → Inlines old.g old.own old.b new old.w later call code returns
+
+mod _ (g : Graph) (own : Frame) (from : Start) where
+  pub record IsAtControl : Type 1 where
+    pub can_copy :
+        CanCopyInBody g own from.b from.w from.position own.len (HasOp from.position IsControl)
+    pub inside : (from.position < own.len) × (own.len < 2 ^ 32)
+    pub found : IsRead from.b.store.instructions (own.code + from.position) from.it
+    pub goes_on : has_flag from.it CLOSES ≡ false
+    pub kind : HasFlags from.it → IsControl (op_of from.it.op)
+
+  abbrev pub CopiesControl : Builder → Walker → (end : ℕ) → Type 1
+  CopiesControl b w end =
+      CopiesInBody g own from.b b from.w w from.position own.len end (HasOp from.position IsControl)
+
+  abbrev pub binding : (value : ℕ) → Walker
+  binding value = record from.w { values = set from.w.values (own.values + from.position) value }
+
+  -- The switch is written, up to this arm.
+  pub data HasForked : Builder → Walker → Arms → (arm case : ℕ) → Type 1 where
+    opened : {b : Builder} {arms : Arms} (test : ℕ)
+        → test ≡ value_at from.w own from.it.a
+        → b ≡ record from.b {
+          out = from.b.out ++ [ row_of Kind.Switch 65 0 test from.it.b from.it.c ];
+          is_reachable = false;
+        }
+        → arms ≡ record {
+          position = length from.b.out;
+          count = 0;
+          mark = length from.b.trail;
+          before = from.b.stored;
+          after = None;
+        }
+        → HasForked b from.w arms 0 (after from.position)
+    copied : {b now new : Builder} {v later : Walker} {arms more : Arms} {arm case end : ℕ}
+        → HasForked b v arms arm case
+        → (arm < from.it.b) × OpensArm b now arms more
+        → CopiesBody g own now new v later (after case) own.len end × IsSteady new later own own.len
+        → HasForked new later more (arm + 1) end
+
+  pub record HasChosen : Type 1 where
+    pub aimed : Builder
+    pub w : Walker
+    pub target : ℕ
+    pub result : Maybe Code
+    pub code : Code
+    pub is : from.it.op ≡ Kind.Call
+    pub finds : FindsTarget g own from.b aimed from.w from.it.c target
+    pub chooses : Chooses aimed.terms g from.w w (record from.it { c = target }) result
+    pub is_some : result ≡ Some code
+
+  -- Threading this call copies the statement.
+  pub record IsThreading (old : Builder) (w : Walker) (call switch : ℕ) (code : Code) : Type 1 where
+    pub at : IsAtControl
+    pub copies : (new : Builder) (later : Walker) (end : ℕ)
+        → Threads g own old new w later call switch own.len code end
+        → CopiesControl new later end
+
+  mod _ (now : Spot) (first : ℕ) where
+    pub record InStorage (pointer : ℕ) : Type 1 where
+      pub held : ℕ
+      pub ty : ℕ
+      pub is : from.it.op ≡ Kind.Storage
+      pub closed :
+          ClosesTerm g own from.b from.b from.w from.it.c held
+          × ClosesTerm g own from.b from.b from.w from.it.ty ty
+      pub at_end : pointer ≡ length from.b.out
+      pub pushed :
+          now.b ≡ record from.b { out = from.b.out ++ [ row_of Kind.Storage 64 ty 0 0 held ] }
+      pub bound : now.w ≡ binding pointer
+      pub inside : first ≡ after from.position
+
+    pub record InBlock (block : ℕ) : Type 1 where
+      pub is : from.it.op ≡ Kind.Block
+      pub at_end : (block ≡ length from.b.out) × (block < 2 ^ 32)
+      pub pushed : now.b ≡ record from.b {
+        out = from.b.out ++ [ row_of Kind.Block 64 4294967295 (length from.b.trail) 4294967295 0 ];
+      }
+      pub bound : now.w ≡ binding block
+      pub inside : first ≡ after from.position
+
+    pub record InLoop (head outer : ℕ) : Type 1 where
+      pub before : Builder
+      pub loops : ℕ
+      pub is : from.it.op ≡ Kind.Loop
+      pub forgets : ForgetsAssigned own from.b before from.position own.len
+      pub at_end : (head ≡ length before.out) × (head < 2 ^ 32)
+      pub pushed : now.b ≡ record before {
+        out = before.out ++ [ row_of Kind.Loop 64 0 0 4294967295 0 ];
+        stored = nothing_stored;
+      }
+      pub bound : now.w ≡ record (binding head) { loops = loops }
+      pub was : outer ≡ from.w.loops
+      pub inside : first ≡ after from.position
+
+    pub record InTakenArm (left : ℕ) : Type 1 where
+      pub key : ℕ
+      pub taken : ℕ
+      pub case : ℕ
+      pub is : from.it.op ≡ Kind.Switch
+      pub bits : HasBits from.b.store (value_at from.w own from.it.a) key
+      pub takes : taken ≡ arm_of (tables_of from.b.store) from.it.c from.it.b key
+      pub skips : SkipsArms from.b.store own (after from.position) taken case
+      pub counted : taken + 1 + left ≡ from.it.b
+      pub same : (now.b ≡ from.b) × (now.w ≡ from.w)
+      pub inside : first ≡ after case
+
+    pub record InArm (more : Arms) (left : ℕ) : Type 1 where
+      pub b : Builder
+      pub arms : Arms
+      pub arm : ℕ
+      pub case : ℕ
+      pub is : from.it.op ≡ Kind.Switch
+      pub so_far : HasForked b now.w arms arm case
+      pub opens : OpensArm b now.b arms more
+      pub counted : arm + 1 + left ≡ from.it.b
+      pub inside : first ≡ after case
+
+    pub record InLastCallee : Type 1 where
+      pub chosen : HasChosen
+      pub is_last : chosen.code.returns_early ≡ false
+      pub enters :
+          Enters
+            (spot g own chosen.aimed chosen.w)
+            (record from.it { c = chosen.target })
+            chosen.code Returns.Last now first
+
+    pub record InJoinedCallee (variable done : ℕ) : Type 1 where
+      pub chosen : HasChosen
+      pub terms : Terms
+      pub switch : Maybe ℕ
+      pub varied : Builder
+      pub b : Builder
+      pub looks :
+          FindsSwitch chosen.aimed.store chosen.aimed.terms terms own from.position own.len
+            chosen.code.result switch
+      pub leaves : Leaves chosen.aimed.terms terms
+      pub added :
+          (variable ≡ length chosen.aimed.variables)
+          × (variable + 1 < 2 ^ 32)
+          × (varied ≡ with_result (record chosen.aimed { terms = terms }) chosen.code.result)
+      pub pushed :
+          (done ≡ length varied.out)
+          × (b ≡ record varied {
+            out =
+                varied.out
+                ++ [ row_of Kind.Block 64 4294967295 (length varied.trail) 4294967295 0 ];
+          })
+      pub enters :
+          Enters
+            (spot g own b chosen.w)
+            (record from.it { c = chosen.target })
+            chosen.code
+            (Returns.Joined variable done)
+            now first
+
+    pub record InThreadedCallee (it : Thread) : Type 1 where
+      pub old : Builder
+      pub w : Walker
+      pub code : Code
+      pub b : Builder
+      pub count : ℕ
+      pub call : Instruction
+      pub threading : IsThreading old w it.call it.at code
+      pub blocks :
+          InBlocks g own old w it.call it.at own.len code it.switch it.variable it.done b count
+          × (count ≡ it.switch.b)
+      pub found : IsRead b.store.instructions (own.code + it.call) call
+      pub enters :
+          Enters
+            (spot g own b w)
+            call code
+            (Returns.Threaded it.variable it.done it.switch)
+            now first
+
+    pub record InThreadedArm (it : Thread) (arm only : ℕ) : Type 1 where
+      pub old : Builder
+      pub w : Walker
+      pub code : Code
+      pub b : Builder
+      pub v : Walker
+      pub case : ℕ
+      pub threading : IsThreading old w it.call it.at code
+      pub so_far :
+          HasArmed g own old w it.call it.at own.len code it.switch it.variable it.done b v arm case
+      pub enters :
+          EntersArm g own old w it.call it.at own.len code it.switch it.variable it.done b now.b v
+            now.w arm case only
+      pub inside : first ≡ after case
+
+    abbrev pub Waits : Waiting → Type 1
+    Waits (Waiting.Storage pointer) = InStorage pointer
+    Waits (Waiting.Block block) = InBlock block
+    Waits (Waiting.Loop head outer) = InLoop head outer
+    Waits (Waiting.TakenArm left) = InTakenArm left
+    Waits (Waiting.Arm arms left) = InArm arms left
+    Waits (Waiting.LastCallee _ _) = InLastCallee
+    Waits (Waiting.JoinedCallee _ _ variable done) = InJoinedCallee variable done
+    Waits (Waiting.ThreadedCallee _ it) = InThreadedCallee it
+    Waits (Waiting.ThreadedArm it arm only) = InThreadedArm it arm only
+
+pub record Forking (now : Spot) (arms : Arms) (left case : ℕ) : Type 1 where
+  pub from : Start
+  pub arm : ℕ
+  pub at : IsAtControl now.g now.own from
+  pub is : from.it.op ≡ Kind.Switch
+  pub so_far : HasForked now.g now.own from now.b now.w arms arm case
+  pub counted : arm + left ≡ from.it.b
+
+pub record Arming (now : Spot) (it : Thread) (arm case : ℕ) : Type 1 where
+  pub from : Start
+  pub old : Builder
+  pub w : Walker
+  pub code : Code
+  pub threading : IsThreading now.g now.own from old w it.call it.at code
+  pub so_far :
+      HasArmed now.g now.own old w it.call it.at now.own.len code it.switch it.variable it.done
+        now.b now.w arm case
+  pub counted : arm ≤ it.switch.b
+
+-- ## The contract
+
+-- The frame of the statement that waits.
+abbrev pub outer : Waiting → (inner : Frame) → Frame
+outer (Waiting.LastCallee caller _) _ = caller
+outer (Waiting.JoinedCallee caller _ _ _) _ = caller
+outer (Waiting.ThreadedCallee caller _) _ = caller
+outer _ inner = inner
+
+abbrev pub placed : Waiting → Start → Start
+placed (Waiting.LastCallee _ call) from = record from { position = call }
+placed (Waiting.JoinedCallee _ call _ _) from = record from { position = call }
+placed _ from = from
+
+pub record Awaits (waiting : Waiting) (old : Spot) (position : ℕ) (now : Spot) (first : ℕ)
+    : Type 1 where
+  pub from : Start
+  pub at : IsAtControl now.g (outer waiting now.own) (placed waiting from)
+  pub waits : Waits now.g (outer waiting now.own) (placed waiting from) now first waiting
+  pub finishes : (new : Spot) (end : ℕ)
+      → let begun = placed waiting from in
+        CopiesRest (spot now.g (outer waiting now.own) begun.b begun.w) begun.position new end
+        → CopiesRest old position new end
+
+abbrev pub walking : Contract {1} Spot ℕ Waiting ℕ
+walking = record { Pre = IsUnderWay; Post = CopiesRest; Awaits = Awaits }
+
+abbrev pub spot_of : Walk → Spot
+spot_of it = spot it.g.now it.frame it.b.old it.w.old
+
+abbrev pub names_of : Walk → Builder × Walker
+names_of it = (it.b.new, it.w.new)
+
+abbrev pub borrowing : Contract {1} Walk ℕ Waiting ℕ
+borrowing = borrowed spot_of names_of walking
+
+-- The step goes on with the body of the statement that started there.
+abbrev pub Leads : Frame → Start → (now : Spot) → Step ℕ Waiting ℕ → Type 1
+Leads own from now = Goes walking (spot now.g own from.b from.w) from.position now
+
+-- The body that was waited for has been copied.
+pub record Resumed (waiting : Waiting) (now : Spot) (end : ℕ) : Type 1 where
+  pub from : Start
+  pub b : Builder
+  pub w : Walker
+  pub first : ℕ
+  pub at : IsAtControl now.g (outer waiting now.own) (placed waiting from)
+  pub waits :
+      Waits now.g
+        (outer waiting now.own)
+        (placed waiting from)
+        (spot now.g now.own b w)
+        first waiting
+  pub copies : CopiesBody now.g now.own b now.b w now.w first now.own.len end
+  pub steady : IsSteady now.b now.w now.own now.own.len
+
+abbrev pub GoesOn : Waiting → (old : Spot) (end : ℕ) (new : Spot) → Step ℕ Waiting ℕ → Type 1
+GoesOn waiting old end new step =
+    (how : Resumed waiting old end)
+    → Leads (outer waiting old.own) (placed waiting how.from) new step

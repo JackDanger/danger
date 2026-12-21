@@ -1,0 +1,97 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- When the instructions for virtual machines may run. `Virt` says what they do then.
+use X86.Base.Bits
+use X86.Config.Config.{CpuModel, CpuModel-has}
+use X86.Config.Feature
+use X86.Config.Feature.{hypervisor, sgx, svmLock}
+use X86.Init.{Bool, eqBits, eqBool, false, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌||◌}
+use X86.Machine.Prog.Unmodelled.{instruction, system}
+use X86.Msr.VmxSupport
+use X86.Msr.VmxSupport.{EptCapability-invept, EptCapability-invvpid}
+use X86.Sem.Fault.{
+  checkHiddenSvm, requireCpl0, stuckUnless, ud, udIf, udIn8086Mode, udUnlessHidden, udWithoutVm,
+}
+use X86.Sem.Sem.{Sem, cpu, maybe, regs, stuck, when, ◌>>=◌, ◌>>◌}
+use X86.State.Mode.{Regs-in64BitMode, Regs-in8086Mode}
+use X86.State.Segment.{ring0}
+use X86.State.Virt
+use X86.State.VmxControl
+use X86.Syntax.System.{SvmOp, VmxOp}
+use X86.Syntax.System.SvmOp.{skinit, stgi, vmmcall}
+use X86.Syntax.System.VmxOp.{
+  enclv, invept, invvpid, seamcall, seamops, seamret, vmcall, vmfunc, vmxon,
+}
+
+unfoldable pub VmxOp-offered : (c : CpuModel) → VmxOp → Bool
+VmxOp-offered c (invept _ _) =
+    VmxSupport.allows c.vmx VmxControl.ept
+    && Bits.bit (VmxSupport.eptVpid c.vmx) EptCapability-invept
+VmxOp-offered c (invvpid _ _) =
+    VmxSupport.allows c.vmx VmxControl.enableVpid
+    && Bits.bit (VmxSupport.eptVpid c.vmx) EptCapability-invvpid
+VmxOp-offered c seamcall = VmxSupport.allows c.vmx VmxControl.seamWidth
+VmxOp-offered c enclv = CpuModel-has c sgx
+VmxOp-offered c vmfunc = false
+VmxOp-offered c seamops = false
+VmxOp-offered c seamret = false
+VmxOp-offered c _ = true
+
+-- Holds in a guest too, except for VMCALL and VMFUNC.
+unfoldable pub VmxOp-requireDefined : (op : VmxOp) → Sem Unit
+VmxOp-requireDefined op = do
+  r ← regs
+  udIf (Regs-in8086Mode r || r.efer.lma != Regs-in64BitMode r)
+  when (! VmxOp-offered (← cpu) op) (if Virt.inGuest r.virt then udUnlessHidden else udWithoutVm)
+
+-- A call to a hypervisor below the modelled machine is not modelled.
+unfoldable pub hypercall : Sem Unit
+hypercall = do when (CpuModel-has (← cpu) hypervisor) (stuck instruction); ud
+
+unfoldable pub VmxOp-requireOutside : VmxOp → Sem Unit
+VmxOp-requireOutside (vmxon pointer) = do
+  VmxOp-requireDefined (vmxon pointer)
+  udIf (! (← regs).cr4.vmxe)
+  requireCpl0
+VmxOp-requireOutside vmcall = hypercall
+VmxOp-requireOutside vmfunc = hypercall
+VmxOp-requireOutside _ = udWithoutVm
+
+unfoldable pub VmxOp-requireInRoot : VmxOp → Sem Unit
+VmxOp-requireInRoot enclv = do
+  VmxOp-requireDefined enclv
+  when ((← regs).cpl != ring0) (maybe ud)
+  requireCpl0
+VmxOp-requireInRoot vmcall = do
+  when (CpuModel-has (← cpu) hypervisor) hypercall
+  VmxOp-requireDefined vmcall
+  requireCpl0
+VmxOp-requireInRoot vmfunc = hypercall
+VmxOp-requireInRoot op = do VmxOp-requireDefined op; requireCpl0
+
+unfoldable pub VmxOp-require : (op : VmxOp) → Sem Unit
+VmxOp-require op = do
+  if Virt.isBare (← regs).virt then VmxOp-requireOutside op else VmxOp-requireInRoot op
+
+unfoldable pub VmxOp-run : (op : VmxOp) → Sem Unit
+VmxOp-run op = do VmxOp-require op; stuck system
+
+-- Runs even if EFER.SVME is clear. APM 3 STGI and SKINIT.
+unfoldable pub SvmOp-alwaysEnabled : (c : CpuModel) → SvmOp → Bool
+SvmOp-alwaysEnabled c stgi = CpuModel-has c svmLock || CpuModel-has c Feature.skinit
+SvmOp-alwaysEnabled c skinit = CpuModel-has c svmLock || CpuModel-has c Feature.skinit
+SvmOp-alwaysEnabled c _ = false
+
+unfoldable pub SvmOp-require : SvmOp → Sem Unit
+SvmOp-require vmmcall = hypercall
+SvmOp-require op = do
+  when (! SvmOp-alwaysEnabled (← cpu) op && ! (← regs).efer.svme) do checkHiddenSvm; udWithoutVm
+  udIn8086Mode
+  requireCpl0
+
+-- STGI changes nothing while the global interrupt flag is set.
+unfoldable pub SvmOp-run : (op : SvmOp) → Sem Unit
+SvmOp-run op = do
+  SvmOp-require op
+  elim op [ stgi ↦ do stuckUnless (← regs).virt.gif | _ ↦ stuck system ]

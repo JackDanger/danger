@@ -1,0 +1,278 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The program around the cases. It runs each on many operands and hashes what they give.
+
+use crate::cases::{Case, Input, Style, TURNS};
+use crate::pools::{PERIOD, Pool, bits_in, words};
+use crate::writer::{Shape, WORD, WRAP, Writer, item};
+use base::ItemId;
+use mir::BinaryOp::{Add, Eq, Mul, Ne, Rem, RotateLeft};
+use mir::Mode::{Strict, Wrapping};
+use mir::Operand::{Constant, Copy};
+use mir::{
+    ConstantBuf, Declaration, Format, FunctionRef, Generics, IntTy, Intrinsic, List, Operand,
+    PackedDeclaration, PackedFunction, Repr, Rvalue, Statement, Static, SystemCall, Term, TermBuf,
+    Ty, TypeDefinition, UnaryOp, VariantBuf, VectorOp,
+};
+use test_programs::{Fixed, Program};
+
+const NAMES: u64 = 22;
+
+const DRIVE: u64 = 23;
+
+const REPORT: u64 = 24;
+
+const FIRST_POOL: u64 = 1000;
+
+/// A case has two ids, for its entry and for the function that takes values.
+pub const FIRST_CASE: u64 = 10_000;
+
+/// The largest result, and a word past it.
+const ROOM: Shape = Shape::Array(WORD, 9);
+
+const POINTER: Shape = Shape::Scalar(Ty::NonNull);
+
+const NUMBER: Shape = Shape::Scalar(WORD);
+
+const UNIT: Shape = Shape::Scalar(Ty::Unit);
+
+/// With no hashes to expect, it runs the leaders and prints theirs. Otherwise it prints the name of
+/// each case that gives another, and then `y`.
+pub fn program(cases: &[Case], expected: Option<&[u64]>) -> Program {
+    let mut program = Program {
+        functions: Vec::new(),
+        declarations: Vec::new(),
+    };
+    let (mut pools, mut names) = (Vec::new(), Vec::new());
+    let mut main = Writer::new(&[]);
+
+    for at in 0..cases.len() {
+        let case = &cases[at];
+        if expected.is_none() && case.leader != at {
+            continue;
+        }
+        let id = FIRST_CASE + 2 * at as u64;
+        add(&mut program, id, case.entry(id + 1));
+        if case.is_passed() {
+            add(&mut program, id + 1, case.passed());
+        }
+        let hash = run(&mut main, &mut pools, case, id);
+        let wanted = expected.map_or(0, |hashes| hashes[at]);
+        report(&mut main, &mut names, hash, wanted, &case.name());
+    }
+    if expected.is_some() {
+        report(&mut main, &mut names, Constant(WORD, 1), 0, "y");
+    }
+
+    let byte = Ty::Int(IntTy::U8);
+    let main = main.finish(Shape::Scalar(byte), Constant(byte, 0));
+    program.functions.push((Fixed::Main.id(), main));
+    add(&mut program, DRIVE, drive());
+    add(&mut program, REPORT, reporter(expected.is_some()));
+
+    program.declarations.push(wrapper());
+    program.declarations.push(table(TURNS, &[3]));
+    program.declarations.push(table(NAMES, &names));
+    for at in 0..pools.len() {
+        let (pool, ty) = pools[at];
+        let id = FIRST_POOL + at as u64;
+        program.declarations.push(table(id, &words(pool, ty)));
+    }
+    program
+}
+
+fn add(program: &mut Program, id: u64, function: PackedFunction) {
+    program.functions.push((item(id), function));
+}
+
+fn run(main: &mut Writer, pools: &mut Vec<(Pool, Ty)>, case: &Case, id: u64) -> Operand {
+    let callee = FunctionRef::Function(item(id), List::new(&[]));
+    let mut arguments = vec![main.compute(POINTER, Rvalue::FunctionPointer(callee))];
+    let (mut step, mut next_step) = (PERIOD, PERIOD);
+
+    for at in 0..3 {
+        let (pool, ty, count) = match case.inputs[at] {
+            Input::Vector(ty, count, pool) => (pool, ty, count),
+            Input::Loaded(ty, pool) => (pool, ty, 1),
+            _ => (Pool::Edges, Ty::Unit, 0),
+        };
+        let is_read = count > 0 && !(at == 1 && matches!(case.style, Style::Doubled(_)));
+        // Lanes that are only moved needn't meet each value of the other operand.
+        let least = if pool == Pool::Distinct {
+            PERIOD / 2
+        } else {
+            1
+        };
+        if is_read && at == 0 {
+            step = count.max(least);
+        } else if is_read {
+            let own = if step == 1 || step == PERIOD {
+                count
+            } else {
+                1
+            };
+            next_step = next_step.min(own.max(least));
+        }
+        let known = pools.iter().position(|it| it.0 == pool && it.1 == ty);
+        let index = known.unwrap_or(pools.len());
+        if known.is_none() {
+            pools.push((pool, ty));
+        }
+        arguments.push(main.static_pointer(FIRST_POOL + index as u64));
+        arguments.push(Constant(WORD, bits_in(ty) as u64 / 8));
+    }
+
+    let bytes = match case.result {
+        Shape::Vector(ty, count) => bits_in(ty) / 8 * count,
+        _ => 8,
+    };
+    for number in [step, next_step, (bytes + 7) / 8 + 1, case.nan_width] {
+        arguments.push(Constant(WORD, number as u64));
+    }
+    main.call(NUMBER, DRIVE, &arguments)
+}
+
+fn report(main: &mut Writer, names: &mut Vec<u64>, hash: Operand, wanted: u64, name: &str) {
+    let (start, line) = (8 * names.len() as u64, format!("{}\n", name));
+    for bytes in line.as_bytes().chunks(8) {
+        let mut word = 0u64;
+        for &byte in bytes.iter().rev() {
+            word = word << 8 | byte as u64;
+        }
+        names.push(word);
+    }
+    let arguments = [
+        hash,
+        Constant(WORD, wanted),
+        Constant(WORD, start),
+        Constant(Ty::Usize, line.len() as u64),
+    ];
+    main.call(UNIT, REPORT, &arguments);
+}
+
+/// Takes the case, each pool with the size of its lanes, the steps through the first two, the
+/// words to hash and the width of the floats.
+fn drive() -> PackedFunction {
+    let mut writer = Writer::new(&[
+        POINTER, POINTER, NUMBER, POINTER, NUMBER, POINTER, NUMBER, NUMBER, NUMBER, NUMBER, NUMBER,
+    ]);
+    let (hash, done) = (writer.local(NUMBER), writer.local(UNIT));
+    writer.set(hash, Rvalue::Operand(Constant(WORD, 0)));
+
+    let room = writer.local(POINTER);
+    writer.open();
+    let (ty, filler) = (writer.ty(ROOM), [Constant(WORD, 0x1122_3344_5566_7788); 9]);
+    let filled = writer.compute(ROOM, Rvalue::Construct(ty, 0, List::new(&filler)));
+    writer.store(Copy(room), ROOM, filled);
+
+    let first = writer.open_loop();
+    let second = writer.open_loop();
+    let tripled = writer.words(Mul(Strict), Copy(second), Constant(WORD, 3));
+    let sum = writer.words(Add(Strict), tripled, Copy(first));
+    let third = writer.words(Rem(Strict), sum, Constant(WORD, PERIOD as u64));
+
+    let mut arguments = Vec::new();
+    for (pool, lane) in [(1, Copy(first)), (3, Copy(second)), (5, third)] {
+        let bytes = writer.words(Mul(Strict), lane, Copy(pool + 1));
+        arguments.push(writer.offset(Copy(pool), bytes));
+    }
+    arguments.push(Copy(room));
+    let callee = FunctionRef::Indirect(Copy(0));
+    writer.push(Statement::Call(done, callee, List::new(&arguments)));
+
+    for (format, width) in [(Format::Binary32, 32), (Format::Binary64, 64)] {
+        let test = Rvalue::Binary(Eq, WORD, Copy(10), Constant(WORD, width as u64));
+        let applies = writer.compute(Shape::Scalar(Ty::Bool), test);
+        writer.open();
+        make_canonical(&mut writer, Copy(room), Ty::Float(format), 512 / width);
+        writer.close_if(applies);
+    }
+
+    let at = writer.open_loop();
+    let bytes = writer.words(Mul(Strict), Copy(at), Constant(WORD, 8));
+    let pointer = writer.offset(Copy(room), bytes);
+    let word = writer.load(pointer, NUMBER);
+    let turned = writer.words(RotateLeft, Copy(hash), Constant(WORD, 23));
+    let sum = writer.words(Add(Wrapping), turned, word);
+    let key = Constant(WORD, 0x9E37_79B9_7F4A_7C15);
+    writer.set(hash, Rvalue::Binary(Mul(Wrapping), WORD, sum, key));
+    writer.close_loop(at, Constant(WORD, 1), Copy(9));
+
+    writer.close_loop(second, Copy(8), Constant(WORD, PERIOD as u64));
+    writer.close_loop(first, Copy(7), Constant(WORD, PERIOD as u64));
+    writer.close_storage(room, ROOM);
+    writer.finish(NUMBER, Copy(hash))
+}
+
+fn make_canonical(writer: &mut Writer, pointer: Operand, ty: Ty, count: u32) {
+    let (array, vector) = (Shape::Array(ty, count), Shape::Vector(ty, count));
+    let loaded = writer.load(pointer, array);
+    let lanes = writer.vector(vector, VectorOp::FromArray(loaded));
+    let each = Rvalue::Unary(UnaryOp::Canonical, ty, lanes);
+    let canonical = writer.vector(vector, VectorOp::EachLane(each));
+    let elements = writer.vector(array, VectorOp::ToArray(canonical));
+    writer.store(pointer, array, elements);
+}
+
+/// Takes a hash, the one to expect, and where the name is.
+fn reporter(is_checking: bool) -> PackedFunction {
+    let mut writer = Writer::new(&[NUMBER, NUMBER, NUMBER, Shape::Scalar(Ty::Usize)]);
+    if is_checking {
+        let test = Rvalue::Binary(Ne, WORD, Copy(0), Copy(1));
+        let differs = writer.compute(Shape::Scalar(Ty::Bool), test);
+        writer.open();
+        let names = writer.static_pointer(NAMES);
+        let name = writer.offset(names, Copy(2));
+        write(&mut writer, name, Copy(3));
+        writer.close_if(differs);
+    } else {
+        let room = writer.local(POINTER);
+        writer.open();
+        writer.store(Copy(room), NUMBER, Copy(0));
+        write(&mut writer, Copy(room), Constant(Ty::Usize, 8));
+        writer.close_storage(room, NUMBER);
+    }
+    writer.finish(UNIT, Constant(Ty::Unit, 0))
+}
+
+fn write(writer: &mut Writer, start: Operand, length: Operand) {
+    let operands = [Constant(Ty::Usize, 1), start, length];
+    let call = Intrinsic::SystemCall(SystemCall::new(b"write"));
+    writer.compute(
+        Shape::Scalar(Ty::Isize),
+        Rvalue::Intrinsic(call, List::new(&operands)),
+    );
+}
+
+fn wrapper() -> (ItemId, PackedDeclaration) {
+    let mut variants = VariantBuf::new();
+    variants.push(&List::new(&[Ty::Term(0)]));
+    let definition = TypeDefinition {
+        generics: Generics {
+            parameter_count: 1,
+            terms: List::empty(),
+        },
+        variants: variants.as_list(),
+        repr: Repr::default(),
+        hides_niche: false,
+    };
+    let declaration = PackedDeclaration::new(&Declaration::Type(definition));
+    (item(WRAP), declaration)
+}
+
+fn table(id: u64, words: &[u64]) -> (ItemId, PackedDeclaration) {
+    let (mut terms, mut elements) = (TermBuf::new(), ConstantBuf::new());
+    let ty = Ty::Term(terms.push(&Term::FixedArray(WORD, words.len() as u64)));
+    for &word in words {
+        elements.push(&mir::Constant::Scalar(WORD, word as u128));
+    }
+    let own = Static {
+        id: item(id),
+        terms: terms.as_list(),
+        ty,
+        initial: mir::Constant::Aggregate(ty, 0, elements.as_constants()),
+        writable: true,
+    };
+    (own.id, PackedDeclaration::new(&Declaration::Static(own)))
+}

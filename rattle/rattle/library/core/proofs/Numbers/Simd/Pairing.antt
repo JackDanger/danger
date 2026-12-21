@@ -1,0 +1,232 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of a vector of `u64` are also those of its lanes' halves.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.crate.proofs.Numbers.Simd.Rereading use vector_layout
+from Rattle.core.specs.Numbers.Elementary.Models.Wide use half, halves_in
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, byte_number, from_offset, in_order, read_digits, read_number
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.Layout.Shapes use decode_fields, elements
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use IntTy, Ty, u32, u64
+from RattleLanguage.Target use Endianness, big_endian, little_endian
+from RattleLanguage.Types use Concrete, Declarations, scalar, simd_of
+from RattleLanguage.Value use
+    Value, Values, aggregate, from_bits, from_values, next_value, no_values
+from RattleOwnership.Model use number_of
+from RattleOwnership.References use scalar_model
+from RattleOwnership.Values use AreBytes, HasLayout, layout_for, type_size
+from RattleSep.Places.Restricted {0} use read_small
+from native.List use length
+from native.Nat use add_assoc
+from std.List use List, map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev joined : (weight : ℕ) (low high : Option ℕ) → Option ℕ
+joined weight low high = bind low λ a. bind high λ b. some (a + weight * b)
+
+joined_assoc : (weight : ℕ) (a b c : Option ℕ)
+    → joined 256 a (joined weight b c) ≡ joined (256 * weight) (joined 256 a b) c
+joined_assoc _ none _ _ = refl
+joined_assoc _ (some _) none _ = refl
+joined_assoc _ (some _) (some _) none = refl
+joined_assoc weight (some a) (some b) (some c) =
+    ap some {x = a + 256 * (b + weight * c)} {y = a + 256 * b + 256 * weight * c} grind_qf
+
+eight_digits : (b : Bytes)
+    → read_digits 8 b ≡ joined (2 ^ 32) (read_digits 4 b) (read_digits 4 (from_offset 4 b))
+eight_digits b =
+    let high = read_digits 4 (from_offset 4 b) in
+    let more = λ (i weight : ℕ) (low all : Option ℕ) (is : all ≡ joined weight low high).
+      ap (joined 256 (byte_number (b i))) is ∙ joined_assoc weight (byte_number (b i)) low high in
+    let from = λ (i count : ℕ). read_digits count (from_offset i b) in
+    more 0 (2 ^ 24) (from 1 3) _
+      (more 1 (2 ^ 16) (from 2 2) _ (more 2 256 (from 3 1) _ (more 3 1 (some 0) _ (alone high))))
+  where
+    alone : (it : Option ℕ) → it ≡ joined 1 (some 0) it
+    alone none = refl
+    alone (some n) = ap some {x = n} {y = 0 + 1 * n} omega
+
+abbrev Found : {A : Type 0} → Option A → Type 0
+Found {A} it = (a : A) × (it ≡ some a)
+
+abbrev Splits : (whole low high : Option ℕ) → Type 0
+Splits whole low high =
+    (n : ℕ) × (whole ≡ some n) × (low ≡ some (n % 2 ^ 32)) × (high ≡ some (n / 2 ^ 32))
+
+from_halves : (whole low high : Option ℕ)
+    → whole ≡ joined (2 ^ 32) low high
+    → ((n : ℕ) → low ≡ some n → n < 256 ^ 4)
+    → Found low
+    → Found high
+    → Splits whole low high
+from_halves whole low high is short (a, first) (b, second) =
+    let n = a + 2 ^ 32 * b in
+    let few = short a first in
+    (n, is ∙ ap₂ (joined (2 ^ 32)) first second,
+      first ∙ ap some {x = a} {y = n % 2 ^ 32} (omega only few),
+      second ∙ ap some {x = b} {y = n / 2 ^ 32} (omega only few))
+
+-- If either reading of eight bytes succeeds, so does the other.
+both_halves : (whole low high : Option ℕ)
+    → whole ≡ joined (2 ^ 32) low high
+    → ((n : ℕ) → low ≡ some n → n < 256 ^ 4)
+    → Found whole ⊎ (Found low × Found high)
+    → Splits whole low high
+both_halves whole low high is short (inl (_, found)) =
+    let (a, first, later) =
+      bind_found low (λ a. bind high λ b. some (a + 2 ^ 32 * b)) (sym is ∙ found) in
+    let (b, second, _) = bind_found high (λ b. some (a + 2 ^ 32 * b)) later in
+    from_halves whole low high is short (a, first) (b, second)
+both_halves whole low high is short (inr (first, second)) =
+    from_halves whole low high is short first second
+
+both_readings : (order : Endianness) (b : Bytes)
+    → AreBytes b
+    → let whole = read_number order 8 b in
+      let first = read_number order 4 b in
+      let second = read_number order 4 (from_offset 4 b) in
+      Found whole ⊎ (Found first × Found second)
+      → (n : ℕ) × (whole ≡ some n)
+        × (first ≡ some (half order n 0))
+        × (second ≡ some (half order n 1))
+both_readings little_endian b valid found =
+    both_halves _ _ _ (eight_digits b) (λ n. read_small little_endian 4 b n valid) found
+both_readings big_endian b valid found =
+    let (n, whole, low, high) =
+      both_halves (read_number big_endian 8 b) (read_number big_endian 4 (from_offset 4 b))
+        (read_number big_endian 4 b) (eight_digits (in_order big_endian 8 b))
+        (λ n. read_small big_endian 4 (from_offset 4 b) n λ i. valid (4 + i))
+        (elim found [ inl it ↦ inl it | inr (first, second) ↦ inr (second, first) ]) in
+    (n, whole, high, low)
+
+abbrev pub numbers : Values → List ℕ
+numbers values = map number_of (map scalar_model (from_values values))
+
+abbrev twice : ℕ → ℕ
+twice zero = zero
+twice (suc n) = suc (suc (twice n))
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev lanes : IntTy → (start count : ℕ) → Bytes → Option Values
+  lanes ty start count = decode_fields (elements (int_layout D.target ty) start count)
+
+  one_more : (ty : IntTy) (first : Option ℕ) (later : Option Values)
+      → Found (
+          bind
+            (bind first λ n. some (Value.int ty (from_bits ty n)))
+            λ v. bind later λ rest. some (next_value v rest))
+      → Found first × Found later
+  one_more ty first later (_, is) =
+      let (v, head, goes_on) =
+        bind_found (bind first λ n. some (Value.int ty (from_bits ty n)))
+          (λ v. bind later λ rest. some (next_value v rest)) is in
+      let (n, found, _) = bind_found first (λ n. some (Value.int ty (from_bits ty n))) head in
+      let (rest, also, _) = bind_found later (λ rest. some (next_value v rest)) goes_on in
+      ((n, found), (rest, also))
+
+  abbrev pub ArePaired : (count : ℕ) (words halves : Values) → Type 0
+  ArePaired count words halves =
+      (length (from_values words) ≡ count)
+      × (length (from_values halves) ≡ 2 * count)
+      × (numbers halves ≡ halves_in D.target.endianness (numbers words))
+
+  each_word : (bytes : Bytes)
+      → AreBytes bytes
+      → (start count : ℕ)
+      → Found (lanes u64 start count bytes) ⊎ Found (lanes u32 start (twice count) bytes)
+      → (words : Values) × (halves : Values) × (lanes u64 start count bytes ≡ some words)
+        × (lanes u32 start (twice count) bytes ≡ some halves)
+        × ArePaired count words halves
+  unfolding halves_in
+  each_word _ _ _ zero _ = (no_values, no_values, refl, refl, (refl, refl, refl))
+  each_word bytes valid start (suc count) found =
+      let order = D.target.endianness in
+      let read = λ (size at : ℕ). read_number order size (from_offset at bytes) in
+      let own = from_offset start bytes in
+      let moved : read 4 (start + 4) ≡ read_number order 4 (from_offset 4 own) =
+        λ j. read_number order 4 λ i. bytes (add_assoc start 4 i j) in
+      let next : lanes u32 (start + 4 + 4) (twice count) bytes
+          ≡ lanes u32 (start + 8) (twice count) bytes =
+        ap (λ at. lanes u32 at (twice count) bytes) (add_assoc start 4 4) in
+      let parts : (Found (read 8 start)
+            ⊎ (Found (read 4 start) × Found (read_number order 4 (from_offset 4 own))))
+          × (Found (lanes u64 (start + 8) count bytes)
+              ⊎ Found (lanes u32 (start + 8) (twice count) bytes)) =
+        elim found [
+          | inl it ↦
+              let (head, tail) =
+                one_more u64 (read 8 start) (lanes u64 (start + 8) count bytes) it in
+              (inl head, inl tail)
+          | inr it ↦
+              let (first, more) =
+                one_more u32 (read 4 start) (lanes u32 (start + 4) (suc (twice count)) bytes) it in
+              let (second, tail) =
+                one_more u32 (read 4 (start + 4)) (lanes u32 (start + 4 + 4) (twice count) bytes)
+                  more in
+              (inr (first, subst Found moved second), inr (subst Found next tail))
+        ] in
+      let (n, whole, first, second) = both_readings order own (λ i. valid (start + i)) parts.0 in
+      let (words, halves, wide, narrow, (counted, doubled, same)) =
+        each_word bytes valid (start + 8) count parts.1 in
+      let short = read_small order 8 own n (λ i. valid (start + i)) whole in
+      let value = λ (ty : IntTy) (bits : ℕ). Value.int ty (from_bits ty bits) in
+      let after = λ (ty : IntTy) (head : Option ℕ) (tail : Option Values).
+        bind (bind head λ bits. some (value ty bits))
+          λ v. bind tail λ rest. some (next_value v rest) in
+      let seen = λ (ty : IntTy) (bits : ℕ) (is : from_bits ty bits ≡ pos bits).
+        ap (λ z. number_of (scalar_model (Value.int ty z))) is in
+      let a = seen u32 (half order n 0) (grind_qf only short) in
+      let b = seen u32 (half order n 1) (grind_qf only short) in
+      let c = sym (seen u64 n (grind_qf only short)) in
+      let more = ap₂ (after u32) (moved ∙ second) (next ∙ narrow) in
+      (next_value (value u64 n) words,
+        next_value (value u32 (half order n 0)) (next_value (value u32 (half order n 1)) halves),
+        ap₂ (after u64) whole wide, ap₂ (after u32) first more, (omega only counted,
+        omega only doubled,
+        (λ j. a j ∷ b j ∷ same j) ∙ ap (λ w. halves_in order (w ∷ numbers words)) c))
+
+  abbrev pub Words : Concrete
+  Words = simd_of (scalar (Ty.int u64)) 4
+
+  abbrev pub Halves : Concrete
+  Halves = simd_of (scalar (Ty.int u32)) 8
+
+  mod _ (wide : HasLayout Words) (narrow : HasLayout Halves) where
+    pub as_large : type_size Words ≡ type_size Halves
+    as_large =
+        ap (λ (l : Layout). l.size) (vector_layout _ (int_layout D.target u64) 4 refl wide)
+        ∙ ap (λ (l : Layout). l.size)
+            (sym (vector_layout _ (int_layout D.target u32) 8 refl narrow))
+
+    pub paired : (bytes : Bytes) (v : Value)
+        → AreBytes bytes
+        → ((layout_for Words).decode bytes ≡ some v) ⊎ ((layout_for Halves).decode bytes ≡ some v)
+        → (words : Values) × (halves : Values) × ((layout_for Words).decode bytes
+            ≡ some (aggregate Words 0 words))
+          × ((layout_for Halves).decode bytes ≡ some (aggregate Halves 0 halves))
+          × ArePaired 4 words halves
+    paired bytes v valid decodes =
+        let first =
+          ap (λ (l : Layout). l.decode bytes)
+            (vector_layout _ (int_layout D.target u64) 4 refl wide) in
+        let second =
+          ap (λ (l : Layout). l.decode bytes)
+            (vector_layout _ (int_layout D.target u32) 8 refl narrow) in
+        let whole = λ (c : Concrete) (all : Values). some (aggregate c 0 all) in
+        let (words, halves, a, b, same) = each_word bytes valid 0 4 (elim decodes [
+          | inl is ↦
+              let it = bind_found (lanes u64 0 4 bytes) (whole Words) (sym first ∙ is) in
+              inl (it.0, it.1)
+          | inr is ↦
+              let it = bind_found (lanes u32 0 8 bytes) (whole Halves) (sym second ∙ is) in
+              inr (it.0, it.1)
+        ]) in
+        (words, halves, first ∙ ap (λ it. bind it (whole Words)) a,
+          second ∙ ap (λ it. bind it (whole Halves)) b, same)

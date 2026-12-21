@@ -1,0 +1,316 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pass writes items one after another, and what a rule says of an item looks at the finished list: a jump names a label that stands later. So what the
+-- pass knows at any moment is about every list that the items so far grow into. Finishing, which checks the labels, gives Laid.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use FnId, Label
+from Rattle.machine.types use Reg, Scale, Size, Width
+from Rattle.parts.specs.Spells use Encodable
+from Rattle.wide_low.specs.Graph use jmp
+from Rattle.wide_low.specs.Quiet use Lands
+from Rattle.wide_low.types use Inst
+from Rattle.wide_run.specs.Places use Places, Where
+from Rattle.wide_x64_low.specs.Low use Code, Func, Graph, LowEnd, LowInst
+from Rattle.x64.specs.Exec use imm_val
+from Rattle.x64.types use AluOp, Coding, Imm, Inst as Machine, Mem-Type as Mem, Op-Type as Op, Rm
+from Rattle.x64_asm.specs.Fine use Below
+from Rattle.x64_asm.specs.TheConstants use ITEMS, LABELS
+from Rattle.x64_asm.types use Code as Items, Item
+from Rattle.x64_layout_theory.specs.Agrees use Layout
+from Rattle.x64_layout_theory.specs.Laid use At, Begins, Each, Item_at, Opens, Spares, rax, rsp_reg
+from Rattle.x64_support.specs.Vectors use is_vector
+from RattleIntegers.Integer use pos, ℤ
+from RattleLemmas.Tests use Passes
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- no row below the count is a call
+abbrev pub NoCalls : Func → Type 0
+NoCalls f = (i : ℕ) (g : FnId) → i < f.ninsts → get_elem? f.insts i ≡ some (Inst.Call g) → ⊥
+
+-- the items written so far
+abbrev pub items_of : Items → List Item
+items_of c = take c.nitems c.items
+
+-- the labels that an item needs to stand
+abbrev pub Names : Item → ℕ → Type 0
+Names (Item.Inst i) l = ⊥
+Names (Item.Here x) l = ⊥
+Names (Item.Jmp x) l = l ≡ x.id
+Names (Item.Jcc k x) l = l ≡ x.id
+Names (Item.Call g) l = ⊥
+Names (Item.CallVia g) l = ⊥
+Names (Item.Tail g) l = ⊥
+Names (Item.AddrOf r x) l = l ≡ x.id
+Names (Item.Address r x) l = ⊥
+Names (Item.Entry t x) l = (l ≡ t.id) ⊎ (l ≡ x.id)
+
+-- Every label that an item names stands once.
+pub record Stand (items : List Item) : Type 0 where
+  pub once :
+      (l : Label) (i j : ℕ) → Item_at items i (Item.Here l) → Item_at items j (Item.Here l) → i ≡ j
+  pub named : (i l : ℕ) (x : Item)
+      → Item_at items i x
+      → Names x l
+      → (j : ℕ) × Item_at items j (Item.Here record { id = l })
+
+-- c' is c further on
+pub record Grew (c c' : Items) : Type 0 where
+  pub rows : c.nitems ≤ c'.nitems
+  pub kept : take c.nitems c'.items ≡ take c.nitems c.items
+  pub labels : c.nlabels ≤ c'.nlabels
+  pub frame : c'.frame ≡ c.frame
+  pub room : c'.full ≡ false → c.full ≡ false
+
+-- an item that names no place of its own
+abbrev pub NotHere : Item → Type 0
+NotHere (Item.Inst i) = Unit {0}
+NotHere (Item.Here x) = ⊥
+NotHere (Item.Jmp x) = Unit {0}
+NotHere (Item.Jcc k x) = Unit {0}
+NotHere (Item.Call g) = Unit {0}
+NotHere (Item.CallVia g) = Unit {0}
+NotHere (Item.Tail g) = Unit {0}
+NotHere (Item.AddrOf r x) = Unit {0}
+NotHere (Item.Address r x) = Unit {0}
+NotHere (Item.Entry t x) = Unit {0}
+
+-- c' is c further on, with no label below n among what was added, and what was added names only labels that exist
+pub record Plain (n : ℕ) (c c' : Items) : Type 0 where
+  pub grew : Grew c c'
+  pub clean :
+      c'.full ≡ false
+      → (i : ℕ) (l : Label) → c.nitems ≤ i
+      → i < c'.nitems
+      → get_elem? c'.items i ≡ some (Item.Here l)
+      → n ≤ l.id
+  pub below :
+      c'.full ≡ false
+      → (i : ℕ) (x : Item) → c.nitems ≤ i
+      → i < c'.nitems
+      → get_elem? c'.items i ≡ some x
+      → Below c'.nlabels x
+
+-- There is a row for each item, and the count is within them.
+abbrev pub Room : Items → Type 0
+Room c = (c.nitems ≤ ITEMS) × (length c.items ≡ ITEMS) × (c.nlabels ≤ LABELS)
+
+-- What a push did: the code has the item after its rows, or it is full.
+pub record Pushes (c c' : Items) (x : Item) : Type 0 where
+  pub grew : Grew c c'
+  pub placed : c'.full ≡ false → (c'.nitems ≡ suc c.nitems) × (get_elem? c'.items c.nitems ≡ some x)
+
+-- a push of each instruction in turn
+abbrev pub PushesAll : List Machine → Items → Items → Type 0
+PushesAll [] c c' = c' ≡ c
+PushesAll (x ∷ xs) c c' = (d : Items) × Pushes c d (Item.Inst x) × PushesAll xs d c'
+
+-- a push of the operation, under the coding that the code chose
+abbrev pub PushesOp : Items → Items → Op → Type 0
+PushesOp c c' o = (k : Coding) × Pushes c c' (Item.Inst (Machine.Op k o))
+
+-- that push, of an operation that names no vector register
+abbrev pub PushesPlain : Items → Items → Op → Type 0
+PushesPlain c c' o =
+    Passes (not (is_vector o)) → Pushes c c' (Item.Inst (Machine.Op Coding.Plain o))
+
+-- rsp is moved by n: by no code where n is 0, else by one instruction
+abbrev pub RspMoved : Items → Items → AluOp → ℕ → Type 0
+RspMoved c c' op n =
+    ((n ≡ 0) × (c' ≡ c))
+    ⊎ ((z : ℤ) × (imm_val (Imm.I64 z) ≡ n)
+        × Pushes c c'
+            (Item.Inst (Machine.Op Coding.Plain (Op.AluImm op (Rm.Reg rsp_reg) (Imm.I64 z)))))
+
+-- the upper halves of the vector registers are cleared, or no code does it
+abbrev pub Cleared : Items → Items → Type 0
+Cleared c c' = (c' ≡ c) ⊎ Pushes c c' (Item.Inst Machine.Vzeroupper)
+
+-- rsp comes back from a frame of n bytes: by the word at n where the function lowered it, else by moving it
+abbrev pub RspBack : Items → Items → Bool → ℕ → Type 0
+RspBack c c' false n = RspMoved c c' AluOp.Add n
+RspBack c c' true n = Pushes c c' (
+    Item.Inst
+      (Machine.Op Coding.Plain (Op.Mov Size.S64 rsp_reg (Rm.Mem (Mem.Base rsp_reg (pos n))))))
+
+-- the code that unmakes a frame of n bytes, and returns
+abbrev pub Unmakes : Items → Items → Bool → ℕ → Type 0
+Unmakes c c' lowered n =
+    (b d : Items) × Cleared c b × RspBack b d lowered n × Pushes d c' (Item.Inst Machine.Ret)
+
+-- the code that unmakes a frame of n bytes, and jumps to g
+abbrev pub Hands : Items → Items → ℕ → FnId → Type 0
+Hands c c' n g = (b d : Items) × Cleared c b × RspMoved b d AluOp.Add n × Pushes d c' (Item.Tail g)
+
+-- the four items that take the jump of a table
+abbrev pub Dispatches : Items → Items → Label → Reg → Reg → Reg → Type 0
+Dispatches c c' l i b t =
+    (d₁ d₂ d₃ : Items) × Pushes c d₁ (Item.AddrOf b l)
+    × Pushes d₁ d₂ (
+        Item.Inst
+          (Machine.Op Coding.Plain (Op.Movsxd t (Rm.Mem (Mem.Indexed b i Scale.X4 (pos 0))))))
+    × Pushes d₂ d₃ (Item.Inst (Machine.Op Coding.Plain (Op.Alu AluOp.Add Width.W64 t (Rm.Reg b))))
+    × Pushes d₃ c' (Item.Inst (Machine.JmpTo t))
+
+-- a new label: the next number, or the code is full
+pub record Labeled (c c' : Items) (l : Label) : Type 0 where
+  pub grew : Grew c c'
+  pub rows : c'.nitems ≡ c.nitems
+  pub named : c'.full ≡ false → (l.id ≡ c.nlabels) × (c'.nlabels ≡ suc c.nlabels)
+
+-- the code that lowers rsp to a multiple of 64, and keeps what it was
+pub record RspLowered (c c' : Items) : Type 0 where
+  pub d₁ : Items
+  pub d₂ : Items
+  pub d₃ : Items
+  pub mask : ℤ
+  pub copy :
+      Pushes c d₁ (Item.Inst (Machine.Op Coding.Plain (Op.Mov Size.S64 rax (Rm.Reg rsp_reg))))
+  pub round :
+      Pushes d₁ d₂
+        (Item.Inst (Machine.Op Coding.Plain (Op.AluImm AluOp.And (Rm.Reg rsp_reg) (Imm.I64 mask))))
+  pub room : RspMoved d₂ d₃ AluOp.Sub 8
+  pub keep :
+      Pushes d₃ c'
+        (Item.Inst (Machine.Op Coding.Plain (Op.Store Width.W64 (Mem.Base rsp_reg (pos 0)) rax)))
+  pub masks : imm_val (Imm.I64 mask) ≡ 2 ^ 64 - 64
+
+-- A list that the pass may finish with.
+pub record Finished (c g : Items) : Type 0 where
+  pub grew : Grew c g
+  pub room : g.full ≡ false
+  pub stand : Stand (items_of g)
+  pub encodes : (i : ℕ) (x : Machine) → get_elem? (items_of g) i ≡ some (Item.Inst x) → Encodable x
+  pub real :
+      (i : ℕ) (r : Reg) (to : ℕ) → get_elem? (items_of g) i ≡ some (Item.Address r to) → r.n < 16
+
+abbrev pub Finally : Items → (List Item → Type 0) → Type 0
+Finally c P = (g : Items) → Finished c g → P (items_of g)
+
+-- the opening code of a frame of `top` bytes
+abbrev pub Entered : Items → Items → Bool → ℕ → Type 0
+Entered c c' lowered top =
+    Plain c.nlabels c c'
+    × ((ps : List Where)
+        → Each (Spares 0) ps
+        → Finally c' λ items. (s : ℕ) × Begins items ps lowered s × Opens items ps top s c'.nitems)
+
+-- where a label stands
+abbrev pub here_in : ℕ → List Item → ℕ → Option ℕ
+here_in i [] l = none
+here_in i (x ∷ xs) l = elim x [
+  | Item.Inst y ↦ here_in (suc i) xs l
+  | Item.Here y ↦ cond (eqb y.id l) (some i) (here_in (suc i) xs l)
+  | Item.Jmp y ↦ here_in (suc i) xs l
+  | Item.Jcc k y ↦ here_in (suc i) xs l
+  | Item.Call y ↦ here_in (suc i) xs l
+  | Item.CallVia y ↦ here_in (suc i) xs l
+  | Item.Tail y ↦ here_in (suc i) xs l
+  | Item.AddrOf r y ↦ here_in (suc i) xs l
+  | Item.Address r y ↦ here_in (suc i) xs l
+  | Item.Entry y z ↦ here_in (suc i) xs l
+]
+
+-- where each of the n blocks stands
+abbrev pub homes : ℕ → List Item → ℕ → Option ℕ
+homes n items b = cond (ltb b n) (here_in 0 items b) none
+
+-- The block that follows the code being written, if any, stands at e.
+abbrev pub Follows : ℕ → List Item → Option ℕ → ℕ → Type 0
+Follows n items none e = Unit {0}
+Follows n items (some b) e = homes n items b ≡ some e
+
+-- A table as the pass writes it, at the row `row`: its label, then a row for each block that it may go to.
+-- A row names that block, or the block where a chain of empty blocks from it ends.
+pub record TableRows (L : Graph) (n : ℕ) (c : Items) (t : Label) (ls : List ℕ) (row : ℕ)
+    : Type 0 where
+  pub here : c.full ≡ false → (row < c.nitems) × (get_elem? c.items row ≡ some (Item.Here t))
+  pub rows :
+      c.full ≡ false
+      → (k b : ℕ) → get_elem? ls k ≡ some b
+      → (x : Label) × (suc row + k < c.nitems)
+        × (get_elem? c.items (suc row + k) ≡ some (Item.Entry t x))
+        × Lands L b x.id
+        × (x.id < n)
+
+-- rows of a table, after c
+pub record EntriesAt (L : Graph) (n : ℕ) (c c' : Items) (t : Label) (ls : List ℕ) : Type 0 where
+  pub rows :
+      c'.full ≡ false
+      → (k b : ℕ) → get_elem? ls k ≡ some b
+      → (x : Label) × (c.nitems + k < c'.nitems)
+        × (get_elem? c'.items (c.nitems + k) ≡ some (Item.Entry t x))
+        × Lands L b x.id
+        × (x.id < n)
+
+mod _ (π : ℕ → Places) (L : Graph) (F : Layout) (n : ℕ) where
+  abbrev pub Here : List Item → ℕ → List LowInst → LowEnd → Type 0
+  Here items = At π L items F (homes n items)
+
+  -- The lines that were written from c to c' do the instruction x, whatever follows them.
+  abbrev pub Does : Items → Items → LowInst → Type 0
+  Does c c' x = Finally c' λ items.
+      (ls : List LowInst) (e : LowEnd) → Here items c'.nitems ls e → Here items c.nitems (x ∷ ls) e
+
+  -- Lines that do the instructions xs.
+  abbrev pub Did : Items → Items → List LowInst → Type 0
+  Did c c' xs = Finally c' λ items.
+      (ls : List LowInst) (e : LowEnd)
+      → Here items c'.nitems ls e
+      → Here items c.nitems (xs ++ ls) e
+
+  -- The code from c to c' does the end e, where next follows it and the tables stand.
+  abbrev pub Leaves : Items → Items → (List Item → Type 0) → Option ℕ → LowEnd → Type 0
+  Leaves c c' tables next e =
+      Finally c' λ items. tables items → Follows n items next c'.nitems → Here items c.nitems [] e
+
+  -- The code from c to c' does a block's lines and its end.
+  abbrev pub Runs : Items → Items → (List Item → Type 0) → Option ℕ → Code → Type 0
+  Runs c c' tables next code =
+      Finally c'
+        λ items. tables items → Follows n items next c'.nitems → Here items c.nitems code.0 code.1
+
+  -- The table at the label t stands: its rows follow the label, and the kth leads to the label `to k`, from where the code goes to the kth block of ls.
+  pub record TableAt (items : List Item) (t : Label) (ls : List ℕ) : Type 0 where
+    pub row : ℕ
+    pub to : ℕ → Label
+    pub at : ℕ → ℕ
+    pub here : Item_at items row (Item.Here t)
+    pub rows :
+        (k b : ℕ) → get_elem? ls k ≡ some b → Item_at items (suc row + k) (Item.Entry t (to k))
+    pub stands : (k b : ℕ) → get_elem? ls k ≡ some b → Item_at items (at k) (Item.Here (to k))
+    pub leads : (k b : ℕ) → get_elem? ls k ≡ some b → Here items (at k) [] (jmp b)
+
+  -- The last block written, at the row `row`: what its code does waits for the block that follows it.
+  pub record Tail (c : Items) (tables : List Item → Type 0) (next : Option ℕ) (row : ℕ)
+      : Type 0 where
+    pub label : Label
+    pub small : label.id < n
+    pub code : Code
+    pub found : get_elem? L.blocks label.id ≡ some code
+    pub at : c.full ≡ false → (row < c.nitems) × (get_elem? c.items row ≡ some (Item.Here label))
+    pub clean :
+        c.full ≡ false
+        → (i : ℕ) (l : Label) → row < i
+        → i < c.nitems
+        → get_elem? c.items i ≡ some (Item.Here l)
+        → n ≤ l.id
+    pub runs :
+        Finally c
+          λ items. tables items → Follows n items next c.nitems → Here items (suc row) code.0 code.1
+
+  -- The blocks whose label stands below the row `up`. What their code does may wait for the tables.
+  pub record Written (c : Items) (tables : List Item → Type 0) (up : ℕ) : Type 0 where
+    pub block :
+        c.full ≡ false
+        → (i : ℕ) (l : Label) → i < up
+        → get_elem? c.items i ≡ some (Item.Here l)
+        → l.id < n
+        → (code : Code) × (get_elem? L.blocks l.id ≡ some code)
+          × Finally c λ items. tables items → Here items (suc i) code.0 code.1

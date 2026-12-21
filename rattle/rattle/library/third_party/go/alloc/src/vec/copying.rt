@@ -1,0 +1,141 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+// Modified by Anthropic, 2026-12-14
+
+//! Appending copies in one operation. Only O3 makes that of `extend_from_slice`'s loop.
+
+use super::Vec;
+use super::gap::replace_with;
+use crate::alloc::out_of_memory;
+use core::mem::size_of;
+use core::ops::DerefSliceMut;
+use core::slot;
+
+/// What a copy reads stays in the processor's cache.
+const MOST_BYTES: usize = 8192;
+
+/// Fewer than these are added faster one at a time.
+const DOUBLED_RUNS: usize = 8;
+const DOUBLED_VALUES: usize = 32;
+
+impl Vec<u8> {
+    #[inline]
+    pub fn extend_from_bytes(&mut self, bytes: &[u8])
+        ensures { self.new ≡ self.old ++ bytes.now }
+    {
+        self.copy_in(bytes, bytes.len());
+    }
+}
+
+impl<T: Copy> Vec<T> {
+    /// Like `extend_from_slice`, but it never calls `clone`, so generic code knows what it adds.
+    #[inline]
+    pub fn extend_from_copies(&mut self, values: &[T])
+        ensures { self.new ≡ self.old ++ values.now }
+    {
+        self.copy_in(values, values.len());
+    }
+
+    /// Adds the values over and over.
+    #[inline]
+    pub fn extend_repeating(&mut self, values: &[T], count: usize)
+        ensures { self.new ≡ self.old ++ specs.lists.repeated values.now count }
+    {
+        if count < DOUBLED_RUNS {
+            let mut left = count;
+            while left > 0 {
+                self.extend_from_copies(values);
+                left -= 1;
+            }
+            return;
+        }
+        replace_with(
+            self,
+            move |start: Vec<T>| -> Vec<T>
+                ensures { result ≡ start ++ specs.lists.repeated values.now count }
+            { extended_repeating(start, values, count) },
+        );
+    }
+
+    #[inline]
+    pub fn extend_with_copies(&mut self, value: T, count: usize)
+        ensures { self.new ≡ self.old ++ specs.vec.replicate count value }
+    {
+        if count < DOUBLED_VALUES {
+            return self.resize_with_copies(self.len() + count, value);
+        }
+        Vec::extend_repeating(self, &[value], count);
+    }
+
+    /// The same for `resize`.
+    #[inline]
+    pub fn resize_with_copies(&mut self, len: usize, value: T)
+        ensures { self.new ≡ take len self.old ++ specs.vec.replicate (len - length self.old) value }
+    {
+        self.resize(len, value);
+    }
+}
+
+/// Appends copies of its elements from `start` up to `end`. It checks no bound, so it isn't a method,
+/// which would hide a trait's.
+#[inline]
+pub fn extend_from_own<T: Copy>(items: &mut Vec<T>, start: usize, end: usize)
+    requires { start ≤ end × end ≤ length items.old }
+    ensures { items.new ≡ items.old ++ drop start (take end items.old) }
+{
+    replace_with(
+        items,
+        move |all: Vec<T>| -> Vec<T>
+            requires { end ≤ length all }
+            ensures { result ≡ all ++ take (end - start) (drop start all) }
+        {
+            if start < end {
+                extended_by_own(all, start, end - start)
+            } else {
+                all
+            }
+        },
+    );
+}
+
+/// Each copy doubles what is added.
+fn extended_repeating<T: Copy>(mut start: Vec<T>, values: &[T], count: usize) -> Vec<T>
+    ensures { result ≡ start ++ specs.lists.repeated values.now count }
+{
+    let (first, len) = (start.len(), values.len());
+    if len == 0 || count == 0 {
+        return start;
+    }
+    let Some(total) = len.checked_mul(count) else {
+        out_of_memory()
+    };
+    start.reserve(total);
+
+    let most = 1 + MOST_BYTES / len.saturating_mul(size_of::<T>()).max(1);
+    start.extend_from_copies(values);
+    let mut all = start;
+    let mut done = 1;
+    while done < count {
+        let step = done.min(count - done).min(most);
+        all = extended_by_own(all, first, step * len);
+        done += step;
+    }
+    all
+}
+
+#[inline]
+fn extended_by_own<T: Copy>(all: Vec<T>, first: usize, count: usize) -> Vec<T>
+    requires { 0 < count × first + count ≤ length all }
+    ensures { result ≡ all ++ take count (drop first all) }
+{
+    let len = all.len();
+    let mut slots = all.into_slots();
+    slots.add_slots(count);
+    let (front, room) = slots.deref_mut().split_at_mut(len);
+    slot::copy_from(
+        room,
+        slot::values(front).split_at(first).1.split_at(count).0,
+    );
+    slots.into_values()
+}

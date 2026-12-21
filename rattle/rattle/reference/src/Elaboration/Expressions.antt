@@ -1,0 +1,257 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The main rule. An expression is a place or a value. A place that is needed as a value is copied
+-- or moved, and a value that is needed as a place goes in a temporary.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+from Rattle.body.specs.Types use Access, shared, unique
+from RattleReference.Checks.Boxes use check_move_from, check_still_boxed
+from RattleReference.Elaboration.Builder use
+    Build, Steps, a_finally, all_items, apart, as_body, compute, constant, emit, end_of, move_to,
+    new_local, top_of, unreachable
+from RattleReference.Elaboration.Calls use borrow_elements, call_item, call_subslice, call_trait
+from RattleReference.Elaboration.Closures use closure_value
+from RattleReference.Elaboration.Control use run_block, run_if, run_match
+from RattleReference.Elaboration.Fields use code_place, has_trait
+from RattleReference.Elaboration.Jumps use in_block
+from RattleReference.Elaboration.Operations use operation_value
+from RattleReference.Elaboration.Places use
+    Place, Projection, Use, contents, deref_place, empties, project, reading, source_variable,
+    use_for, writes, writing
+from RattleReference.Elaboration.Temporaries use
+    Elaborator, Position, as_place, as_temporary_scope, as_value, of_base, ordinary, temporary,
+    with_operands
+from RattleReference.Elaboration.Uses use
+    borrow, copy_or_move, record_uses, use_by_value, use_place, withhold_uses
+from RattleReference.Encoding.Constants use bits_of, promoted_static
+from RattleReference.Names.Items use attribute, item, lang
+from RattleReference.Names.Queries use lang_bound
+from RattleReference.Prelude use
+    Bool, List, Option, String, [], done, false, get, internal_error, is_empty, is_some, lift,
+    nested, no_fuel, none, pure, require, some, spells, suc, true, unwrap_or, when, zero, ℕ,
+    if◌then◌else◌, ◌&&◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+from RattleReference.Traits use holds
+from RattleReference.Types use
+    Ty, bool, fuel, has_head, head, of_named, of_str, parts, pointer_ty, reference_ty, same, shape,
+    unit, usize
+from RattleReference.Typing.Literals use is_unsized
+from RattleReference.Typing.Tree use
+    Adjustment, Expr, Tree, absent, adjusted, apply, block, closure, cons, deref, do_finally, expr,
+    field, from_many, if_else, index, labeled, literal, local, loop, match, nil, operation,
+    overloaded_deref, overloaded_index, present, promoted, static, subslice, type_of, written
+
+abbrev into : Ty → ((result : Variable) → Steps) → Build Variable
+into τ steps = new_local τ >>= λ x. steps x >> pure x
+
+-- Moving what is behind a pointer doesn't move the pointer.
+abbrev of_pointer_to : Use → Use
+of_pointer_to how = if writes how then writing else reading
+
+abbrev is_box : Ty → Build Bool
+is_box τ = elim (head τ) [
+  | of_named id ↦ do
+    let it = item (← all_items) id
+    let is_slice = spells "BoxSlice" it.name && spells "alloc" (item (← all_items) it.crate).name
+    pure (is_slice || (← has_trait "deref_move" τ))
+  | _ ↦ pure false
+]
+
+-- Whether opening boxes is all the code that finding a place runs.
+abbrev is_path : Tree expr → Build Bool
+is_path (local _ _) = pure true
+is_path (apply _ how (cons base nil)) = do
+  is_built_in ← elim how [
+    | field _ ↦ pure true
+    | written deref ↦ pure true
+    | adjusted deref ↦ pure true
+    | written overloaded_deref ↦ is_box (type_of base)
+    | adjusted overloaded_deref ↦ is_box (type_of base)
+    | _ ↦ pure false
+  ]
+  if is_built_in then is_path base else pure false
+is_path _ = pure false
+
+mod _ ⦃inner : Elaborator⦄ where
+  abbrev index_place : Position → Use → Ty → (array number : Expr) → Build Place
+  index_place position how τ array number = do
+    before ← as_place position (of_pointer_to how) array
+    use_place reading before  -- so a closure captures it before the index
+    stored ← as_value ordinary number >>= temporary ordinary usize >>= code_place
+    -- The index may have changed which boxes are on the way.
+    whole ← if (← is_path array) then as_place position (of_pointer_to how) array else pure before
+    let place = project whole (Projection.index (Code.root_of stored)) τ
+    compute (pointer_ty false τ) (Code.address (← use_place reading place))  -- checks the bound
+    pure place
+
+  abbrev overloaded_place : Position → Use → Ty → (pointer : Expr) → Build Place
+  overloaded_place position how τ pointer = do
+    let σ = type_of pointer
+    let by_reference = λ (trait : String) (access : Access). do
+      self ← as_place position how pointer >>= borrow access
+      target ← call_trait (reference_ty access τ) trait [ σ ] [ self ]
+      pure (deref_place (← temporary ordinary (reference_ty access τ) target))
+    let by_move : Build Place = do
+      require (← has_trait "deref_move" σ) "a move from behind a `Deref`"
+      call_trait τ "deref_move" [ σ ] [ (← as_value position pointer) ] >>= temporary position τ
+    check_still_boxed pointer (empties how)
+    if empties how then by_move
+        else if writes how && (← has_trait "deref_mut" σ) then by_reference "deref_mut" unique
+        else by_reference "deref" shared
+
+  abbrev contents_of : Ty → (pointer : Variable) → Build Place
+  contents_of τ pointer = do pure (project (← temporary ordinary τ pointer) contents τ)
+
+  -- The elements of a `Vec`, or the text of a `String`.
+  abbrev overloaded_contents : Position → Use → Ty → (owner : Expr) → Build Place
+  overloaded_contents position how τ owner = do
+    let σ = type_of owner
+    let (trait, pointer, access) : String × String × Access =
+        if has_head of_str τ then ("deref_str", "ref_str", shared)
+        else if writes how && (← has_trait "deref_slice_mut" σ)
+        then ("deref_slice_mut", "mut_slice", unique)
+        else ("deref_slice", "ref_slice", shared)
+    let type = shape (of_named (lang (← all_items) pointer)) (parts τ)
+    self ← as_place position (use_for access) owner >>= borrow access
+    call_trait type trait [ σ ] [ self ] >>= contents_of type
+
+  abbrev subslice_place : Position → Use → (whole range : Expr) → Build Place
+  subslice_place position how whole range = do
+    let access : Access = if writes how then unique else shared
+    (τ, slice) ← as_place position (use_for access) whole >>= borrow_elements access
+    waiting ← temporary ordinary τ slice
+    call_subslice (type_of range, (← as_value ordinary range)) (τ, (← copy_or_move waiting))
+        >>= contents_of τ
+
+  abbrev overloaded_element : Position → Use → Ty → (whole key : Expr) → Build Place
+  overloaded_element position how τ whole key = do
+    let types : List Ty = [ type_of whole, type_of key ]
+    can_write ← lift (holds (← get).env (lang_bound (← all_items) "index_mut" types))
+    let (trait, access) : String × Access =
+        if writes how && can_write then ("index_mut", unique) else ("index", shared)
+    self ← as_place position (use_for access) whole >>= borrow access
+    waiting ← temporary ordinary (reference_ty access (type_of whole)) self
+    which ← as_value ordinary key
+    target ← call_trait (reference_ty access τ) trait types [ (← copy_or_move waiting), which ]
+    pure (deref_place (← temporary ordinary (reference_ty access τ) target))
+
+  abbrev adjustment_place : Position → Use → Ty → Expr → Adjustment → Option (Build Place)
+  adjustment_place position how τ pointer = elim [
+    | deref ↦ some do
+      base ← as_place position (of_pointer_to how) pointer
+      pure (
+          if is_unsized τ
+          then project base contents (type_of pointer)
+          else project base Projection.deref τ)
+    | overloaded_deref ↦
+        some
+          ((if is_unsized τ then overloaded_contents else overloaded_place) position how τ pointer)
+    | _ ↦ none
+  ]
+
+  abbrev static_place : Ty → (id : ℕ) → Build Place
+  static_place τ id = do
+    let σ = reference_ty shared τ
+    let is_own = is_some (attribute (item (← all_items) id) "thread_local")
+    let address : Code.Rvalue = if is_own then Code.thread_local id else Code.borrow_static id
+    pure (deref_place (← compute σ address >>= temporary ordinary σ))
+
+  abbrev thread_local_place : Ty → (id : ℕ) → Build Place
+  thread_local_place τ id = do
+    let σ = reference_ty unique τ
+    pure (deref_place (← compute σ (Code.thread_local id) >>= temporary ordinary σ))
+
+  abbrev kept_place : Ty → (id : ℕ) → Expr → Build Place
+  kept_place τ id value = do
+    kept ← thread_local_place τ id
+    is_ready ← thread_local_place bool (nested id 0)
+    let store =
+        λ (place : Place) (x : Variable). do emit (Code.write (← code_place place) (Code.move x))
+    fill ←
+        as_body (
+          (as_temporary_scope ordinary value >>= store kept)
+          >> (constant bool 1 >>= store is_ready))
+    emit (Code.branch (Code.move (← copy_or_move is_ready)) Code.skip fill)
+    pure kept
+
+  -- A generic item's is computed each time, and never freed.
+  abbrev leaked_place : Ty → Expr → Build Place
+  leaked_place τ value = do
+    let σ = reference_ty unique τ
+    x ← as_value ordinary value
+    start ← call_item σ (lang (← all_items) "allocate") [ τ ] [] 0 >>= temporary ordinary σ
+    emit (Code.write (← code_place (deref_place start)) (Code.move x))
+    pure (deref_place start)
+
+  abbrev promoted_place : Ty → (number : ℕ) → Expr → Build Place
+  promoted_place τ number value = get >>= λ now.
+      elim (promoted_static now.env now.owner (number, value)) [
+        | some it ↦ static_place τ it.id
+        | none ↦
+            if is_empty (item now.env.items now.owner).generics.parameters
+            then kept_place τ (nested now.owner number) value
+            else leaked_place τ value
+      ]
+
+  abbrev place_expression : Position → Use → Expr → Option (Build Place)
+  place_expression position how = elim [
+    | local τ x ↦ some (pure (source_variable x τ))
+    | apply τ (static id) _ ↦ some (static_place τ id)
+    | apply τ (promoted number) (cons value nil) ↦
+        some (if writes how then as_place position how value else promoted_place τ number value)
+    | apply τ (field number) (cons base nil) ↦
+        some
+          do pure (project (← as_place (of_base position) how base) (Projection.field 0 number) τ)
+    | apply τ index (cons array (cons number nil)) ↦
+        some (index_place (of_base position) how τ array number)
+    | apply _ subslice (cons whole (cons range nil)) ↦
+        some (subslice_place (of_base position) how whole range)
+    | apply τ overloaded_index (cons whole (cons key nil)) ↦
+        some (overloaded_element (of_base position) how τ whole key)
+    | apply τ (written step) (cons base nil) ↦ adjustment_place (of_base position) how τ base step
+    | apply τ (adjusted step) (cons base nil) ↦ adjustment_place position how τ base step
+    | _ ↦ none
+  ]
+
+  abbrev value_expression : Position → Expr → Build Variable
+  value_expression position = elim [
+    | literal τ it ↦ do constant τ (← lift (bits_of (← all_items) (literal τ it)))
+    | apply τ operation operands ↦
+        with_operands position (operation_value position τ operation (from_many operands))
+    | closure τ is_move expected patterns body ↦
+        closure_value τ is_move expected (from_many patterns) body
+    | block _ statements (present last) ↦
+        run_block (from_many statements) (as_temporary_scope position last)
+    | block τ statements absent ↦
+        run_block (from_many statements) (if same τ unit then constant unit 0 else unreachable τ)
+    | if_else τ tests on_true on_false ↦ into τ (run_if position tests on_true on_false)
+    | match τ value arms ↦ into τ (run_match position value (from_many arms))
+    | labeled τ label body ↦ into τ λ result.
+        in_block (end_of label) result (as_temporary_scope position body >>= move_to result)
+    | loop τ label body ↦ into τ λ result.
+        in_block (end_of label) result
+          (in_block (top_of label) result (as_temporary_scope ordinary body >> done))
+    | do_finally _ body cleanup ↦ do
+      ((_, last), uses) ← withhold_uses (apart (λ _. []) (as_temporary_scope ordinary cleanup))
+      (x, first) ← apart (a_finally last ∷◌) (as_temporary_scope position body)
+      emit (Code.scope [] first) >> emit (Code.scope [] last) >> record_uses uses >> pure x
+    | local _ _ ↦ internal_error "a variable is a place"
+  ]
+
+  abbrev one_level_up : Elaborator
+  one_level_up = record {
+    place = λ position how it.
+        unwrap_or (place_expression position how it)
+          (value_expression position it >>= temporary position (type_of it));
+    value = λ position it. use_by_value (type_of it) >>= λ how.
+        elim (place_expression position how it) [
+          | some place ↦
+              when (empties how) (check_move_from it (pure false)) >> place >>= copy_or_move
+          | none ↦ value_expression position it
+        ];
+  }
+
+abbrev pub elaborator : (fuel : ℕ) → Elaborator
+elaborator zero = record { value = λ _ _. no_fuel; place = λ _ _ _. no_fuel }
+elaborator (suc fuel) = one_level_up ⦃inner = elaborator fuel⦄

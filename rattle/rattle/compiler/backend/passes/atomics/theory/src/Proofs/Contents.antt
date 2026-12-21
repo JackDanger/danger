@@ -1,0 +1,375 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which bytes of memory each operation changes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleLanguage.Bytes use
+    Bytes, end_of, from_offset, in_range, is_inside, overlap, overwrite, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, any
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance, uninit
+from RattleMachine.History use Location, collide
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, access, allocate, block_id, deallocate, find_block,
+    holds_static, is_clear_of, is_pages, is_stack, is_thread_local, load_bytes, mark_exposed,
+    new_block, pages, perform_memory, pointer_into, store_bytes, thread_local, unmap, write_block
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use assume, done, require, required
+from RattleMemory.ThreadLocals use is_copy_of, own_copy
+from RattleMirOptimizer.Proofs.Lists use set_keeps_length, snoc_length
+from RattlePruning.Proofs.Machine.Results use after, after_any, after_found
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub contents_of : Option Block → Bytes
+contents_of (some block) = block.contents
+contents_of none = λ _. uninit
+
+abbrev pub contents_at : Memory → BlockId → Bytes
+contents_at memory id = contents_of (get_elem? memory id)
+
+abbrev pub seen_at : Location → (contents : Bytes) → Bytes
+seen_at at contents =
+    overwrite (range 0 at.addresses.size) (from_offset at.addresses.start contents) λ _. uninit
+
+pub record Current (memory : Memory) (at : Location) (bytes : Bytes) : Type 0 where
+  pub exists : (at.addresses.size ≡ 0) ⊎ at.block < length memory
+  pub is_seen : bytes ≡ seen_at at (contents_at memory at.block)
+
+abbrev pub location : BlockId → Pointer → (size : ℕ) → Location
+location id pointer size = record { block = id; addresses = range pointer.address size }
+
+pub by_test : {P : Type 0} (test : Bool) → (test ≡ true → P) → (test ≡ false → P) → P
+by_test true on_true _ = on_true refl
+by_test false _ on_false = on_false refl
+
+seen_same : (at : Location) (a b : Bytes)
+    → ((i : ℕ) → i < at.addresses.size → a (at.addresses.start + i) ≡ b (at.addresses.start + i))
+    → seen_at at a ≡ seen_at at b
+seen_same at a b same = fun_ext λ i.
+    by_test (in_range (range 0 at.addresses.size) i)
+      (λ inside. rw inside (same (i - 0) (grind_qf only inside))) λ outside. rw outside
+
+set_here : {A : Type 0} (list : List A) (i : ℕ) (a : A)
+    → i < length list
+    → get_elem? (set list i a) i ≡ some a
+set_here [] _ _ never = absurd (omega only never)
+set_here (_ ∷ _) zero _ _ = refl
+set_here (_ ∷ rest) (suc i) a inside = set_here rest i a (omega only inside)
+
+set_elsewhere : {A : Type 0} (list : List A) (i j : ℕ) (a : A)
+    → ¬ (j ≡ i)
+    → get_elem? (set list i a) j ≡ get_elem? list j
+set_elsewhere [] _ _ _ _ = refl
+set_elsewhere (_ ∷ _) zero zero _ other = absurd (other refl)
+set_elsewhere (_ ∷ _) zero (suc _) _ _ = refl
+set_elsewhere (_ ∷ _) (suc _) zero _ _ = refl
+set_elsewhere (_ ∷ rest) (suc i) (suc j) a other =
+    set_elsewhere rest i j a λ same. other (ap suc same)
+
+before_snoc : {A : Type 0} (list : List A) (j : ℕ) (a : A)
+    → j < length list
+    → get_elem? (list ++ [ a ]) j ≡ get_elem? list j
+before_snoc [] _ _ never = absurd (omega only never)
+before_snoc (_ ∷ _) zero _ _ = refl
+before_snoc (_ ∷ rest) (suc j) a inside = before_snoc rest j a (omega only inside)
+
+-- No byte changes.
+pub record Extends (old new : Memory) : Type 0 where
+  pub longer : length old ≤ length new
+  pub same : (id : BlockId) → id < length old → contents_at new id ≡ contents_at old id
+
+pub extends_itself : (memory : Memory) → Extends memory memory
+extends_itself _ = record { longer = omega; same = λ _ _. refl }
+
+pub still_current : {old new : Memory} {at : Location} {bytes : Bytes}
+    → Extends old new
+    → Current old at bytes
+    → Current new at bytes
+still_current {old} {new} {at} it now = elim now.exists [
+  | inl empty ↦ record {
+    exists = inl empty;
+    is_seen =
+        now.is_seen
+        ∙ seen_same at (contents_at old at.block) (contents_at new at.block)
+            λ _ never. absurd (omega only (empty, never));
+  }
+  | inr inside ↦
+      let longer = it.longer in
+      record {
+        exists = inr (omega only (inside, longer));
+        is_seen = now.is_seen ∙ ap (seen_at at) (sym (it.same at.block inside));
+      }
+]
+
+mod _ (memory : Memory) where
+  relabeled : (id : BlockId) (old new : Block)
+      → get_elem? memory id ≡ some old
+      → new.contents ≡ old.contents
+      → Extends memory (set memory id new)
+  relabeled id old new found same = record {
+    longer = let it = set_keeps_length memory id new in omega only it;
+    same = λ other inside.
+        by_test (eqb other id)
+          (λ is.
+            let here = (eqb-eq-true_iff other id).0 is in
+            subst (λ it. contents_at (set memory id new) it ≡ contents_at memory it) (sym here)
+              (ap contents_of (set_here memory id new (index_in_bounds memory id old found))
+                ∙ same
+                ∙ sym (ap contents_of found)))
+          λ is_not.
+            ap contents_of
+              (set_elsewhere memory id other new ((eqb-eq-false_iff other id).0 is_not));
+  }
+
+  abbrev Accessed : Pointer → BlockId × Block → Type 0
+  Accessed pointer found =
+      (block_id pointer ≡ some found.0) × (get_elem? memory found.0 ≡ some found.1)
+
+  accessed : (pointer : Pointer) (size : ℕ) → IfDone (access memory pointer size) (Accessed pointer)
+  accessed pointer size = after_found (Accessed pointer) (block_id pointer) _ λ id has.
+      after_found (Accessed pointer) (get_elem? memory id) _ λ block found.
+        after_any (Accessed pointer)
+          (require (block.live && is_inside (range pointer.address size) block.addresses)) _
+          λ _.
+            after_any (Accessed pointer)
+              (require (not (any (overlap (range pointer.address size)) block.holes))) _
+              λ _. (has, found)
+
+  by_size : {A : Type 0} (P : A → Type 0) (size : ℕ) (a b : RattleMemory.Result.Result A)
+      → (size ≡ 0 → IfDone a P)
+      → IfDone b P
+      → IfDone (cond (eqb size 0) a b) P
+  by_size P size a b first second =
+      by_test (eqb size 0)
+        (λ is.
+          subst (λ test. IfDone (cond test a b) P) (sym is) (first ((eqb-eq-true_iff size 0).0 is)))
+        λ is_not. subst (λ test. IfDone (cond test a b) P) (sym is_not) second
+
+  pub load_is_current : (pointer : Pointer) (size align : ℕ) (id : BlockId)
+      → block_id pointer ≡ some id
+      → IfDone (load_bytes memory pointer size align) (Current memory (location id pointer size))
+  load_is_current pointer size align id has =
+      let at = location id pointer size in
+      after_any (Current memory at) (require (eqb (pointer.address % align) 0)) _ λ _.
+        by_size (Current memory at) size (done λ _. uninit) _
+          (λ empty. record {
+            exists = inl empty;
+            is_seen = fun_ext λ i.
+                let outside : in_range (range 0 size) i ≡ false = grind_qf only empty in rw outside;
+          })
+          (after (Current memory at) (Accessed pointer) (access memory pointer size) _
+            (accessed pointer size)
+            λ found it.
+              let same = some-injective found.0 id (sym it.0 ∙ has) in
+              let there = subst (λ own. get_elem? memory own ≡ some found.1) same it.1 in
+              record {
+                exists = inr (index_in_bounds memory id found.1 there);
+                is_seen = ap (λ block. seen_at at (contents_of block)) (sym there);
+              })
+
+  pub record Stored (pointer : Pointer) (size : ℕ) (bytes : Bytes) (new : Memory) : Type 0 where
+    pub elsewhere : (at : Location) (old : Bytes)
+        → ((id : BlockId)
+            → block_id pointer ≡ some id
+            → collide at (location id pointer size) ≡ false)
+        → Current memory at old
+        → Current new at old
+    pub here : (id : BlockId)
+        → block_id pointer ≡ some id
+        → Current new (location id pointer size) (overwrite (range 0 size) bytes λ _. uninit)
+
+  written_to : (pointer : Pointer) (size : ℕ) (bytes : Bytes) (id : BlockId) (block : Block)
+      → block_id pointer ≡ some id
+      → get_elem? memory id ≡ some block
+      → Stored pointer size bytes (
+          set memory id (record block {
+            contents = overwrite (range pointer.address size) bytes block.contents;
+          }))
+  written_to pointer size bytes id block has found =
+      let changed = overwrite (range pointer.address size) bytes block.contents in
+      let new = set memory id (record block { contents = changed }) in
+      let inside = index_in_bounds memory id block found in
+      let count = set_keeps_length memory id (record block { contents = changed }) in
+      let now : contents_at new id ≡ changed = ap contents_of (set_here memory id _ inside) in
+      record {
+        elsewhere = λ at old apart it.
+            let clear = apart id has in
+            record {
+              exists = elim it.exists [
+                | inl empty ↦ inl empty
+                | inr below ↦ inr (omega only (below, count))
+              ];
+              is_seen =
+                  it.is_seen
+                  ∙ by_test (eqb at.block id)
+                      (λ is.
+                        let here = (eqb-eq-true_iff at.block id).0 is in
+                        ap (λ own. seen_at at (contents_at memory own)) here
+                        ∙ ap (λ own. seen_at at (contents_of own)) found
+                        ∙ seen_same at block.contents changed (λ i below.
+                          let outside : in_range (range pointer.address size)
+                                (at.addresses.start + i)
+                              ≡ false =
+                            grind_qf only (clear, is, below) in
+                          rw outside)
+                        ∙ sym (
+                            ap (λ own. seen_at at (contents_at new own)) here
+                            ∙ ap (seen_at at) now))
+                      λ is_not. sym (
+                        ap (λ own. seen_at at (contents_of own))
+                          (set_elsewhere memory id at.block _
+                            ((eqb-eq-false_iff at.block id).0 is_not)));
+            };
+        here = λ own has_own.
+            let same = some-injective id own (sym has ∙ has_own) in
+            subst
+              (λ it.
+                Current new (location it pointer size) (overwrite (range 0 size) bytes λ _. uninit))
+              same
+              (record {
+                exists = inr (omega only (inside, count));
+                is_seen =
+                    (fun_ext λ i.
+                      by_test (in_range (range 0 size) i)
+                        (λ within.
+                          let also : in_range (range pointer.address size)
+                                (pointer.address + (i - 0))
+                              ≡ true =
+                            grind_qf only within in
+                          rw (within, also) (ap bytes omega))
+                        λ outside. rw outside)
+                    ∙ sym (ap (seen_at (location id pointer size)) now);
+              });
+      }
+
+  pub store_is_seen : (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+      → IfDone (store_bytes memory pointer size align bytes) (Stored pointer size bytes)
+  store_is_seen pointer size align bytes =
+      let P = Stored pointer size bytes in
+      after_any P (require (eqb (pointer.address % align) 0)) _ λ _.
+        by_size P size (done memory) _
+          (λ empty. record {
+            elsewhere = λ _ _ _ it. it;
+            here = λ _ _. record {
+              exists = inl empty;
+              is_seen = fun_ext λ i.
+                  let outside : in_range (range 0 size) i ≡ false = grind_qf only empty in
+                  rw outside;
+            };
+          })
+          (after P (Accessed pointer) (access memory pointer size)
+            (write_block memory pointer size bytes) (accessed pointer size)
+            λ found it.
+              after_any P (require found.1.writable) _
+                λ _. written_to pointer size bytes found.0 found.1 it.0 it.1)
+
+  abbrev pub Grown : {A : Type 0} → A × Memory → Type 0
+  Grown it = Extends memory it.1
+
+  allocate_extends :
+      (target : Target) (new : Block) (align : ℕ) → IfDone (allocate target new align memory) Grown
+  allocate_extends target new align =
+      after_any Grown (assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)) _
+        λ _. after_any Grown (assume (ltb (end_of new.addresses) (address_space target))) _ λ _.
+          after_any Grown (assume (all (is_clear_of new.addresses) memory)) _ λ _. record {
+            longer = let it = snoc_length memory new in omega only it;
+            same = λ id inside. ap contents_of (before_snoc memory id new inside);
+          }
+
+  free_extends : (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+      → IfDone (deallocate memory pointer size may_free) (Extends memory)
+  free_extends pointer size may_free =
+      after (Extends memory) (Accessed pointer) (access memory pointer size) _
+        (accessed pointer size)
+        λ found it.
+          after_any (Extends memory)
+            (require (eqb size found.1.addresses.size && may_free found.1.kind)) _
+            λ _. relabeled found.0 found.1 _ it.1 refl
+
+  unmap_extends :
+      (pointer : Pointer) (page size : ℕ) → IfDone (unmap memory pointer page size) (Extends memory)
+  unmap_extends pointer page size =
+      after (Extends memory) (Accessed pointer) (access memory pointer size) _
+        (accessed pointer size)
+        λ found it.
+          after_any (Extends memory)
+            (require (
+              is_pages found.1.kind
+              && eqb (pointer.address % page) 0
+              && (eqb (size % page) 0
+                  || eqb (end_of (range pointer.address size)) (end_of found.1.addresses))))
+            _ λ _. relabeled found.0 found.1 _ it.1 refl
+
+  expose_extends : (found : Option BlockId) → Extends memory (mark_exposed found memory)
+  expose_extends none = extends_itself memory
+  expose_extends (some id) =
+      (elim (get_elem? memory id)
+          as (λ it.
+            get_elem? memory id ≡ it
+            → Extends memory (elim it as (λ _. Memory) [
+              | some block ↦ set memory id (record block { exposed = true })
+              | none ↦ memory
+            ])) [
+              | some block ↦ λ found. relabeled id block _ found refl
+              | none ↦ λ _. extends_itself memory
+            ])
+        refl
+
+  pub own_copy_extends : (target : Target) (me id size align address : ℕ)
+      → IfDone (own_copy target me id size align address memory) Grown
+  own_copy_extends target me id size align address =
+      elim (find_block (is_copy_of id me) 0 memory)
+        as (λ it.
+          IfDone
+            (elim it as (λ _. RattleMemory.Result.Result (Pointer × Memory)) [
+              | some found ↦ done (pointer_into found.0 found.1.addresses.start, memory)
+              | none ↦
+                  allocate target
+                    (new_block (thread_local id me) (range address size) λ _. byte 0 no_provenance)
+                    align memory
+            ])
+            Grown) [ some _ ↦ extends_itself memory | none ↦ allocate_extends target _ align ]
+
+  abbrev pub Changes : (o : MemoryOp) → MemoryAnswer o × Memory → Type 0
+  Changes (store pointer size _ bytes) it = Stored pointer size bytes it.1
+  Changes _ it = Extends memory it.1
+
+  pub memory_changes : (target : Target) (o : MemoryOp) (choice : MemoryChoice o)
+      → IfDone (perform_memory target o choice memory) (Changes o)
+  memory_changes _ (load pointer size align) _ =
+      after_any Grown (load_bytes memory pointer size align) _ λ _. extends_itself memory
+  memory_changes _ (store pointer size align bytes) _ =
+      after (Changes (store pointer size align bytes)) (Stored pointer size bytes)
+        (store_bytes memory pointer size align bytes) _ (store_is_seen pointer size align bytes)
+        λ _ it. it
+  memory_changes target (allocate_stack _ align) _ = allocate_extends target _ align
+  memory_changes _ (free_stack pointer size) _ =
+      after Grown (Extends memory) (deallocate memory pointer size is_stack) _
+        (free_extends pointer size is_stack) λ _ it. it
+  memory_changes _ (free_thread_local pointer size) _ =
+      after Grown (Extends memory) (deallocate memory pointer size is_thread_local) _
+        (free_extends pointer size is_thread_local) λ _ it. it
+  memory_changes _ (map_pages _) none = extends_itself memory
+  memory_changes target (map_pages size) (some address) =
+      let new = new_block pages (range address size) λ _. byte 0 no_provenance in
+      after Grown Grown (allocate target new target.page_size memory) _
+        (allocate_extends target new target.page_size) λ _ it. it
+  memory_changes target (unmap_pages pointer size) _ =
+      after Grown (Extends memory) (unmap memory pointer target.page_size size) _
+        (unmap_extends pointer target.page_size size) λ _ it. it
+  memory_changes _ (expose pointer) _ = expose_extends (block_id pointer)
+  memory_changes _ (find_exposed _) _ = extends_itself memory
+  memory_changes _ (find_static id) _ =
+      after_any Grown (required (find_block (holds_static id) 0 memory)) _
+        λ _. extends_itself memory

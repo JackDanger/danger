@@ -1,0 +1,267 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Linux. A call or flag that `syscall` does not cover and a bad pointer given to a call are
+-- undefined, unless a definition gives the error, as for `unassigned` numbers, `probeReadable`,
+-- `failIfFaults` and `marshalFault`. A fault on an access that is `unspecified` is undefined too,
+-- unless `pageFault` serves it.
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, Nat, [], addNat, eqBits, eqList, eqNat, max, none, some, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌,
+  ◌+◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Control.{Flags-ofBits, SystemFlags-toBits}
+use X86.State.Interrupt.{DebugCause, ErrorCode-toBits, ErrorIndex, Exception, Exception-vector}
+use X86.State.Interrupt.Exception.{
+  alignmentCheck, debug, divideError, generalProtection, invalidOpcode, simdError, stackFault,
+  x87Error, xfd,
+}
+use X86.State.Regs.{UserRegs, eqGpr}
+use X86.State.Regs.Gpr.{r10, rax, rdi, rsi, rsp}
+use X86.State.Translation.{Access, AccessKind, eqAccessKind}
+use X86.State.Translation.AccessKind.{execute, read, write}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.ElfNumbers.{USER_CS, USER_DS}
+use X86User.Abi.Errno.{EINTR, ENOSYS}
+use X86User.Abi.Sigframe
+use X86User.Abi.Signal.{
+  BUS_ADRALN, FPE_INTDIV, ILL_ILLOPN, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP, SI_KERNEL,
+  TRAP_TRACE,
+}
+use X86User.Abi.Sysno
+use X86User.Abi.Sysno.{Sysno, X32_SYSCALL_BIT}
+use X86User.Abi.Sysno.Sysno.{arch_prctl, futex, mmap, restart_syscall, rseq, rt_sigreturn}
+use X86User.Linux.Execve.Call.{Loads, execve, execveat}
+use X86User.Linux.External.Marshal.{validTimespec}
+use X86User.Linux.Fork.{retFromFork}
+use X86User.Linux.Interface.{interface}
+use X86User.Linux.Interface.Chance.{fails}
+use X86User.Linux.Mm.Allocator
+use X86User.Linux.Mm.Allocator.{Allocator, MmState-untouched}
+use X86User.Linux.Mm.FileMap
+use X86User.Linux.Mm.Freed.{MmState-lazyFree, dropLazyFree, reuseFreed}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{pageOf}
+use X86User.Linux.Mm.Pages.{
+  MmState-mustFault, MmState-pastEof, MmState-triesToGrow, State-isUserAddress,
+}
+use X86User.Linux.Mm.Stack.{MmState-mustGrowTo, MmState-stackAhead, extendStack}
+use X86User.Linux.Mm.Touch.{askToGrow, faultIn, residentSpace, touchingBuffers}
+use X86User.Linux.Monad.{
+  M, boundedChance, callNumber, chance, demand, modifyMm, negErrno, pinRead, syscallArgs, toWord,
+  u64At, unmodelled, when,
+}
+use X86User.Linux.Prctl.{archPrctl}
+use X86User.Linux.Return.{
+  clobberOnReturn, deliverSignal, exitToUser, returnLive, rseqReturn, setRestart, syscallReturn,
+}
+use X86User.Linux.Seccomp.{refuseSyscall}
+use X86User.Linux.Signal.Calls.{sigreturn}
+use X86User.Linux.Signal.Fault.{
+  breakpoint, clearResume, demandNotEmulated, floatFault, signalFault, signalPageFault, tileFault,
+}
+use X86User.Linux.Signal.Pending.{KernelTask-accepts, State-signalPending}
+use X86User.Linux.State
+use X86User.Linux.State.{Scope, Scope-alone, State, switchTo}
+use X86User.Linux.State.Restart.{again, interrupted, unknown}
+use X86User.Linux.Syscalls.{doSyscall}
+use X86User.Linux.Vdso.{runVdso}
+use X86User.Linux.WorldActions.{actionNext, actionReads, actionWrites}
+use X86User.Machine.AddressSpace
+use X86User.Machine.Entry.{
+  atUserCodeEntry, inBreakpointGate, readsBreakpointGate, readsUserCodeEntry,
+}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.Kernel.{Kernel, KernelEntry, Unpromised}
+use X86User.Machine.Kernel.Unpromised.{emulated, faults, unspecified}
+use X86User.Machine.KernelOps.{get, getModifyState, request}
+use X86User.Machine.KernelProg.{KernelReq, ◌>>=◌, ◌>>◌}
+
+-- Numbers of no call. Besides `Sysno.unimplemented`, Linux skips 337 to 423 and has none from
+-- `calls` up. Left out are those of x32, which adds `X32_SYSCALL_BIT` and has calls of its own up
+-- to 547.
+unfoldable pub unassigned : (calls number : Nat) → Bool
+unassigned calls number =
+    List.contains Sysno.unimplemented number
+    || (337 ≤ᵇ number && number <ᵇ 424)
+    || (calls ≤ᵇ number && (number <ᵇ X32_SYSCALL_BIT || X32_SYSCALL_BIT + max calls 548 ≤ᵇ number))
+
+unfoldable pub dispatch : (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) → M UserRegs
+dispatch A scope i u = elim (Sysno.decode (callNumber u)) [
+  | some rt_sigreturn ↦ sigreturn i u
+  | some arch_prctl ↦ archPrctl i u (Bits.field (Table.get u.gpr rdi) 0 32) (Table.get u.gpr rsi)
+  | some Sysno.execve ↦ execve scope i u
+  | some Sysno.execveat ↦ execveat scope i u
+  | some rseq ↦ do rseqReturn i u (← toWord (doSyscall A scope i u rseq))
+  | some call ↦ do syscallReturn i u (← toWord (doSyscall A scope i u call))
+  | none ↦ do
+    demand (unassigned (← get).boot.calls (callNumber u))
+    syscallReturn i u (negErrno ENOSYS)
+]
+
+-- Runs the interrupted call again. The time of a futex wait must still be valid.
+unfoldable pub restartSyscall :
+    (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) → M UserRegs
+restartSyscall A scope i u = do
+  elim (State.task (← getModifyState (setRestart i unknown)) i).restartBlock [
+    | unknown ↦ unmodelled
+    | interrupted ↦ syscallReturn i u (negErrno EINTR)
+    | again number args ↦ do
+      demand (args == syscallArgs u)
+      when (Bits.field number 0 32 == Sysno.number futex)
+          do demand (validTimespec (← pinRead (Table.get u.gpr r10) 16))
+      dispatch A scope i (record u { gpr = Table.set u.gpr rax number })
+  ]
+
+unfoldable pub syscall : (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) → M UserRegs
+syscall A scope i u = do
+  elim ((State.task (← get) i).seccomp (callNumber u) (syscallArgs u)) [
+    | some action ↦ refuseSyscall i u action
+    | none ↦
+        if callNumber u == Sysno.number restart_syscall
+        then restartSyscall A scope i u
+        else dispatch A scope i u
+  ]
+
+-- A fault may end with no signal and no change here, as when Linux gives up on it or maps a page
+-- past the end, but not for ever. The count is kept under `mmap`.
+unfoldable pub orRetry : (i : Nat) (u : UserRegs) (serve : M UserRegs) → M UserRegs
+orRetry i u serve = do if (← boundedChance i mmap fails) then exitToUser i u else serve
+
+-- A 64-bit IRET to user code, from a frame as Linux would make it, with no system flag but IF and
+-- RF. It serializes. This is user code, so it returns even in a dying process. The frame is read
+-- again, so its pages must not have just appeared, as zeros or on demand.
+unfoldable pub iret : (A : Allocator) (i : Nat) (u : UserRegs) → M UserRegs
+iret A i u = do
+  let sp = Table.get u.gpr rsp
+  demand
+      ((← pinRead u.rip 2) == [ 0x48 # 8, 0xCF # 8 ] && Bits.field sp 0 3 == 0 && ! A.demandPaged)
+  let word = u64At (← pinRead sp 40)
+  demand (
+      Bits.slice (word 8) 0 16 == USER_CS
+      && Bits.slice (word 32) 0 16 == USER_DS
+      && word 0 != 0 # 64
+      && List.all [ word 0, word 24 ] (State-isUserAddress (← get))
+      && Bits.subsetOf (word 16 ||| SystemFlags-toBits u.systemFlags) (0xFFFFFFFF00010ED7 # 64))
+  request (KernelReq.flushCode λ _ thread _. thread == i)
+  clobberOnReturn (record (clearResume u) {
+    rip = word 0;
+    gpr = Table.set u.gpr rsp (word 24);
+    flags = Flags-ofBits (word 16);
+  })
+
+-- Linux refuses to grow the stack, or grows it and starts the instruction again if the new page
+-- allows the access (a fetch counts as a load). A SEGV that is due may stand for a refusal
+-- (`pagingError`).
+unfoldable pub faultBelowStack :
+    (A : Allocator) (i : Nat) (u : UserRegs) (la : U64) (kind : AccessKind) (x : State) → M UserRegs
+faultBelowStack A i u la kind x = do
+  let page = pageOf la
+  let refuse = signalPageFault i u la kind x.mm
+  let due =
+      List.any x.pending
+        λ g. g.signo == SIGSEGV && ! g.processDirected && KernelTask-accepts (State.task x i) g
+  if (← chance fails) && due then deliverSignal i u else do
+    if (← chance fails) && ! MmState-mustGrowTo x.mm page then refuse
+        else if A.demandPaged then do if (← askToGrow A page) then exitToUser i u else refuse
+        else do
+          modifyMm (extendStack page)
+          if MmState-mustFault x.mm (if kind == execute then read else kind) la
+              then signalPageFault i u la kind (extendStack page x.mm)
+              else exitToUser i u
+
+-- A fault on a promised page is paging: the instruction starts again. The vDSO is not executable in
+-- the space, so a call to it arrives as a fault, as does a write to a freed page. A load that
+-- faults there may find it dropped. `runVdso` leaves any other `unspecified` fault undefined.
+unfoldable pub pageFault :
+    (A : Allocator) (i : Nat) (u : UserRegs) (la : U64) (acc : Access) → M UserRegs
+pageFault A i u la acc = do
+  x ← get
+  let page = pageOf la
+  if Option.isSome (AddressSpace.lookup (State.space x) acc.kind (Bits.toNat la))
+      then do faultIn A (record { first = page; count = 1 }); exitToUser i u
+      else if readsBreakpointGate la acc then breakpoint i u
+      else if readsUserCodeEntry la acc then iret A i u
+      else if MmState-triesToGrow x.mm page then faultBelowStack A i u la acc.kind x
+      else if MmState-mustFault x.mm acc.kind la then signalPageFault i u la acc.kind x.mm
+      else if MmState-pastEof x.mm acc.kind page
+      then orRetry i u (signalPageFault i u la acc.kind x.mm)
+      else if acc.kind == write && MmState-lazyFree x.mm page
+      then orRetry i u (do reuseFreed page; returnLive i u (← get))
+      else if acc.kind == read && Option.isSome (AddressSpace.lingering (State.space x) page)
+      then do
+        dropLazyFree page
+        faultIn A (record { first = page; count = 1 })
+        returnLive i u (← get)
+      else runVdso i u x
+
+unfoldable pub fault : (A : Allocator) (i : Nat) (u : UserRegs) (e : Exception) → M UserRegs
+fault A i u e =
+    let signal = signalFault i u (Exception-vector e) [] in
+    elim e as (λ _. M UserRegs) [
+      | Exception.pageFault la acc _ ↦ pageFault A i u la acc
+      | divideError ↦ signal SIGFPE FPE_INTDIV u.rip
+      | debug DebugCause.singleStep ↦
+          signalFault i (clearResume u) (Exception-vector e) [] SIGTRAP TRAP_TRACE u.rip
+      | invalidOpcode ↦ signal SIGILL ILL_ILLOPN u.rip
+      | xfd _ ↦ tileFault i u
+      | stackFault c ↦
+          signalFault i u (Exception-vector e) [ (Sigframe.err, ErrorCode-toBits c) ] SIGBUS
+            SI_KERNEL (0 # 64)
+      | generalProtection record { index = ErrorIndex.none; .. } ↦ do
+        demandNotEmulated u.rip
+        signalFault i (clearResume u) (Exception-vector e) [] SIGSEGV SI_KERNEL (0 # 64)
+      | alignmentCheck _ ↦ do demand u.systemFlags.ac; signal SIGBUS BUS_ADRALN (0 # 64)
+      | x87Error ↦ floatFault i u e u.x87.status.raised u.x87.control.masked
+      | simdError ↦ floatFault i u e u.mxcsr.raised u.mxcsr.masked
+      | _ ↦ unmodelled
+    ]
+
+-- Running the vDSO, writing to a freed page, growing the stack and the table reads of INT 3 and
+-- IRET are emulated. Other accesses fault if `mustFault`, or if `A` is `demandPaged` and the page
+-- is untouched.
+unfoldable pub unpromised : (A : Allocator) (x : State) (kind : AccessKind) (la : U64) → Unpromised
+unpromised A x kind la =
+    let page = pageOf la in
+    if (kind == execute && PageRange.contains x.vdso page)
+      || (kind == write && MmState-lazyFree x.mm page)
+      || (kind == read && (inBreakpointGate la || atUserCodeEntry la))
+      || MmState-triesToGrow x.mm page
+    then emulated
+    else if MmState-mustFault x.mm kind la
+        || (A.demandPaged && MmState-untouched x.mm (PageRange.of la (1 # 64)) != 0)
+    then faults
+    else unspecified
+
+unfoldable pub enter :
+    (A : Allocator) (scope : Scope) (i : Nat) (u : UserRegs) → KernelEntry → M UserRegs
+enter A scope i u KernelEntry.syscall = syscall A scope i u
+enter A scope i u (KernelEntry.fault e) = fault A i u e
+enter A scope i u KernelEntry.interrupt = exitToUser i u
+enter A scope i u KernelEntry.signal = deliverSignal i u
+enter A scope i u KernelEntry.forked = retFromFork i u
+
+-- Linux with allocator `A`, for the processes in `scope`.
+abbrev pub kernel : (A : Allocator) (scope : Scope) → Kernel interface State
+kernel A scope = record {
+  viewOf = switchTo;
+  space = residentSpace A;
+  ahead = λ x. if A.demandPaged then Table.const none else MmState-stackAhead x.mm;
+  unpromised = unpromised A;
+  -- Frames not yet used, and those of files.
+  forgets = λ x frame.
+      x.nextFrame ≤ᵇ frame
+      || Table.get x.shared frame
+      || List.any x.files λ v. PageRange.contains (FileMap.frames v) frame;
+  enter = λ i u entry. touchingBuffers A (enter A scope i u entry);
+  signalPending = State-signalPending;
+  hasTiles = λ x i. some (State.task x i).hasTiles;
+  effectOf =
+      λ x a. record { reads = actionReads a x; writes = actionWrites a x; next = actionNext a x };
+  Loads = Loads;
+}
+
+abbrev pub linux : Kernel interface State
+linux = kernel Allocator.any Scope-alone

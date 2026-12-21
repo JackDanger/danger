@@ -1,0 +1,141 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `vpblendvb`, whose mask is its destination.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Vreg
+from Rattle.x64.specs.Exec use Src
+from Rattle.x64.specs.Instr use by_tops, named
+from Rattle.x64.specs.Mixes use by_top
+from Rattle.x64.specs.Operand use Form, byte, lanes, vreg
+from Rattle.x64.specs.State use Core, isa
+from Rattle.x64.types use Xm
+from Rattle.x64_performs.specs.Lemmas.Vectors.Forms use
+    enc, fits, len, reads, takes, unmasked_ops, view
+from RattleLemmas.Instructions use gives, read, reading3
+from RattleLemmas.Lanes use lanewise3
+from RattleLemmas.Widths use w8
+from RattleLists.Cases use same_some
+from RattleX86Arithmetic.Proofs.Lanes use toNat-zipLanes3
+from RattleX86Execution.Environment use Environment
+from RattleX86Execution.Proofs.Rules use Wp-bind
+from RattleX86Execution.Representation use Represents
+from RattleX86Instructions.Proofs.Vectors.Operands use
+    Wp-readSource, Wp-writeLanes_destination, toNat-register_bits_source
+from RattleX86Instructions.Proofs.Vectors.Operations use Wp-Operands-run, ternary_ran
+from RattleX86Instructions.Proofs.Vectors.Registers use Wp-readVec_wide
+from RattleX86Instructions.Vectors use
+    IsVector, IsVectorSource, PerformsVector, all_bits, vector_destination, vector_source
+from RattleX86Words.Proofs.Lanes use lane-zext, ofLanes_congr
+from RattleX86Words.Proofs.Numbers use mod-two-pow-mod_of_le
+from RattleX86Words.Proofs.Sizes use Length-bits_bounds, lanes_fill
+from RattleX86Words.Proofs.Widths use msb-eq-sign_bit
+from RattleX86Words.Proofs.Words use field_value, toNat-mod, toNat-zext, zext_self
+from X86.Arith.Lanes use zipLanes3
+from X86.Arith.Shuffle use blendLanes, laneSign
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, lane, msb, ofNat, toNat, zext
+use X86.Base.Size as Z
+use X86.Insn.Instr
+use X86.Insn.Simd.SimdShuffle
+from X86.State.Regs use Regs
+from X86.Std.BitVec use toNat_ofNat
+use X86.Syntax.Operand as O
+from X86.Syntax.VecShape use Length-bits, SignBlend-selector, SignBlend-sources
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+names : (d : Vreg) → d.n < 16 → IsVector d.n (named d)
+names d h = record {
+  exists = omega;
+  same =
+      ap (ofNat 5)
+        (field_value (byte (d.n % 16 * 16)) 4 4 ∙ rw (toNat_ofNat 8 (d.n % 16 * 16)) (omega h));
+}
+
+abbrev pick : Bits 8 → Bits 8 → Bits 8 → Bits 8
+pick x y s = cond (msb s) y x
+
+picked : (t : Bool) (x y : Bits 8) → toNat (cond t y x) ≡ cond t (toNat y) (toNat x) % 2 ^ 8
+picked true x y = sym (toNat-mod y)
+picked false x y = sym (toNat-mod x)
+
+lane_cond : {n : ℕ} (t : Bool) (a b : Bits n) (i : ℕ)
+    → lane (cond t b a) 8 i ≡ cond t (lane b 8 i) (lane a 8 i)
+lane_cond true a b i = refl
+lane_cond false a b i = refl
+
+zipped : (n : ℕ) (s : Bits 256) (a b : Bits n)
+    → blendLanes 8 (laneSign 8 s) a b ≡ zipLanes3 8 pick a b (zext n s)
+unfolding blendLanes laneSign zipLanes3
+zipped n s a b = ofLanes_congr n 8 _ _ λ i h.
+    lane_cond (msb (lane s 8 i)) a b i
+    ∙ ap (λ (t : Bits 8). pick (lane a 8 i) (lane b 8 i) t) (sym (lane-zext n 8 i s omega))
+
+each_byte : (x y s : Bits 8) → toNat (pick x y s) ≡ by_top (toNat x) (toNat y) (toNat s) % 2 ^ 8
+each_byte x y s = picked (msb s) x y ∙ rw (msb-eq-sign_bit w8 refl s)
+
+value : (l : O.VexLength) (s : Bits 256) (a b : Bits (Length-bits (len (Form.vex l))))
+    → let n = Length-bits (len (Form.vex l)) in
+      toNat (blendLanes 8 (laneSign 8 s) a b)
+      ≡ lanewise3 (n / 8) w8 by_top (toNat a) (toNat b) (toNat (zext n s))
+value O.v128 s a b =
+    ap toNat (zipped 128 s a b)
+    ∙ toNat-zipLanes3 16 w8 8 refl refl pick by_top each_byte a b (zext 128 s)
+value O.v256 s a b =
+    ap toNat (zipped 256 s a b)
+    ∙ toNat-zipLanes3 32 w8 8 refl refl pick by_top each_byte a b (zext 256 s)
+
+read_at :
+    {E : Environment} {c : Core} {pc a : ℕ} {r : Regs} {m : Contents} (l : O.Length) (x : Vreg)
+    → Represents view E c pc r m
+    → x.n < 16
+    → read c (vector_source l x.n) ≡ some a
+    → all_bits c x.n % 2 ^ Length-bits l ≡ a
+read_at O.Length.v128 x h t e = omega (same_some e, h.vec_fits x.n omega)
+read_at _ x h t e = same_some e
+
+pub tops_row : (l : O.VexLength) (d x : Vreg) (p : Xm) {q : Src}
+    → d.n < 16
+    → x.n < 16
+    → let F = Form.vex l in
+      IsVectorSource isa (enc F) (Length-bits (len F)) q (lanes p)
+      → PerformsVector view
+          (enc F)
+          (reading3
+            (vector_source (len F) d.n)
+            (vector_source (len F) x.n)
+            q
+            [ vector_destination (len F) d.n ]
+            λ a b c f. gives (lanewise3 (Length-bits (len F) / 8) w8 by_top b c a) f)
+          (Instr.exec (by_tops F d x p))
+unfolding Instr.exec SimdShuffle.run SignBlend-sources SignBlend-selector
+tops_row l d x p {q} td tx tq =
+    let F = Form.vex l in
+    let L = len F in
+    let n = Length-bits L in
+    let short : n ≤ 256 = fits F in
+    record {
+      out = λ E on c pc r m d' h fr z.
+          ternary_ran (vector_source L d.n) (vector_source L x.n) q (vector_destination L d.n)
+            (λ i a b. lanewise3 (n / 8) w8 by_top a b i) c z
+            λ i a b ei ea eb ew. Wp-bind (
+              Wp-readVec_wide h (names d td) omega λ s es.
+                let mask : toNat (zext n s) ≡ i =
+                  toNat-zext n s
+                  ∙ ap (λ (v : ℕ). v % 2 ^ n) es
+                  ∙ mod-two-pow-mod_of_le _ 256 n short
+                  ∙ read_at L d h td ei in
+                rw (unmasked_ops F d x p λ e. cc) (
+                  Wp-Operands-run _ (λ k. k) (λ _ _. blendLanes 8 (laneSign 8 s)) refl
+                    (Wp-readSource (enc F) L Z.b64 h fr (omega (Length-bits_bounds L)) (fits F) tq
+                      eb
+                      λ y ey.
+                        let eu = toNat-register_bits_source h short (reads L x tx) ea in
+                        Wp-writeLanes_destination (enc F) L Z.b64 h (takes L d td)
+                          (lanes_fill L Z.b64) (fits F) _
+                          (rw (zext_self y) (value l s _ y ∙ rw (eu, ey, mask))) ew
+                          λ _ written. written)));
+    }

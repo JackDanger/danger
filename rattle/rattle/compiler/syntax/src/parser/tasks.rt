@@ -1,0 +1,287 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The loop that parses nested syntax.
+
+ghost { from Rattle.syntax.specs.Input use joined };
+ghost { from Rattle.syntax.specs.Internal.State use Parses, Proceeds, here, stack_len };
+ghost {
+  from Rattle.syntax.specs.Internal.Tasks use
+    budget, has_level, is_on_edge, mark_of, rule_of, start_of
+};
+ghost { from std.Option use get_or as unwrap_or };
+
+use crate::form::Form;
+use crate::parser::{
+    Mark, Parser, blocks, danger, expressions, items, patterns, primaries, signatures, types,
+};
+use crate::pending::Pending;
+use crate::token::TokenKind::{self, CloseBrace, CloseParen, Comma, Or, Semicolon};
+use std::mem::replace;
+
+/// A rule and its arguments, to run later. A `u32` is how many more elements a list may have.
+/// A `More..` task reads the separator after an element, and then the rest of the list.
+#[derive(Clone, Copy)]
+pub(crate) enum Task {
+    // Tokens and nodes
+    Expect(TokenKind),
+    OptionalToken(TokenKind),
+    Group,
+    Close(Mark, Form),
+    /// Expects the token, and then closes.
+    CloseAfter(TokenKind, Mark, Form),
+
+    // Types
+    Type,
+    AfterTypePath(Mark),
+    Path(bool),
+    AsTrait,
+    Segment(bool),
+    FurtherSegments(bool, u32),
+    GenericArgument,
+    MoreGenericArguments(u32),
+    AfterTypeArgument(Mark),
+    AfterTypeArguments(Mark),
+    ClosingAngle,
+    TupleTypeRest(Mark),
+    InputList,
+    MoreTypes(u32),
+    MoreInputs(u32),
+    ArrayTypeRest(Mark),
+    ResultType,
+    Annotation,
+    BoundList,
+    MoreBounds(u32),
+    TraitPath,
+
+    // Patterns
+    Pattern,
+    PatternRest(Mark),
+    FurtherAlternatives(u32),
+    Alternative,
+    AfterPatternPath(Mark),
+    RangePattern(Mark),
+    MorePatterns(TokenKind, u32),
+    MoreFieldPatterns(u32),
+    TuplePatternRest(Mark),
+
+    // Expressions
+    Expression,
+    Condition,
+    Binary(u8, bool),
+    Operators(Mark, u8, bool, u32),
+    CastEnd(Mark),
+    BinaryEnd(Mark, u8),
+    RangeEnd(Mark),
+    OptionalExpression(TokenKind),
+    /// A load's `until` and its condition.
+    Until(bool),
+    /// A receive arm's `from NAME`.
+    Sender,
+    ReceiveArmList,
+    MoreReceiveArms(u32),
+    /// The suffixes, and then the operators.
+    Suffixes(Mark, u8, bool, u32),
+    MethodArguments(Mark),
+    ExpressionList(TokenKind),
+    MoreExpressions(TokenKind, u32),
+    AfterValuePath(Mark, bool),
+    MoreFieldValues(u32),
+    StructBase,
+    TupleRest(Mark),
+    ArrayRest(Mark),
+    MoreClosureParameters(u32),
+    PlainParameter,
+    ClosureBody(bool),
+    ClauseList,
+
+    // Blocks
+    Block,
+    Statements(u32),
+    AfterBlockLike(Mark, TokenKind),
+    ExpressionEnd(TokenKind),
+    Semicolon(Mark),
+    StatementEnd(Mark),
+    Initializer,
+    LetElse,
+    BlockLike,
+    Finally,
+    ElseBranch,
+    ArmList,
+    MoreArms(u32),
+    ArmBody,
+
+    // Imports
+    Import,
+    MoreImports(u32),
+}
+
+impl Parser<'_> {
+    /// The tasks run in order once the caller returns. Any that are added afterwards run first.
+    #[inline(always)]
+    pub(super) fn later(&mut self, tasks: &[Task])
+        ensures { self.new ≡ record self.old { tasks = tasks.now ++ self.old.tasks } }
+    {
+        self.tasks.push_all(tasks);
+    }
+
+    /// Runs the task, and then the tasks that are added, until none is left.
+    pub(super) fn run(&mut self, first: Task)
+        requires { (mark_of first ≡ None) × (start_of first ≡ None) × (has_level first ≡ true) }
+        ensures { Parses (rule_of first) self.old self.new }
+    {
+        let buffer = replace(&mut self.spare, Pending::new());
+        let outer = replace(&mut self.tasks, buffer.emptied());
+        self.tasks.push(first);
+        while let Some(task) = self.tasks.pop() {
+            step(self, task);
+        }
+        self.spare = replace(&mut self.tasks, outer);
+    }
+}
+
+#[inline(always)]
+fn step(parser: &mut Parser<'_>, task: Task)
+    requires {
+        (unwrap_or (mark_of task) 0 ≤ stack_len parser.old)
+        × (has_level task ≡ true)
+        × (is_on_edge (joined parser.old.tokens.input) (start_of task) ≡ true)
+    }
+    ensures {
+        Proceeds
+          (unwrap_or (start_of task) (here parser.old))
+          (rule_of task)
+          (budget task)
+          parser.old parser.new
+    }
+{
+    match task {
+        Task::Expect(kind) => parser.expect(kind),
+        Task::OptionalToken(kind) => parser.optional_token(kind),
+        Task::Group => parser.group(),
+        Task::Close(start, form) => parser.close(start, form),
+        Task::CloseAfter(kind, start, form) => {
+            parser.expect(kind);
+            parser.close(start, form);
+        }
+
+        Task::Type => types::ty(parser),
+        Task::AfterTypePath(start) => types::after_type_path(parser, start),
+        Task::Path(is_type) => types::path(parser, is_type),
+        Task::AsTrait => types::as_trait(parser),
+        Task::Segment(is_type) => types::segment(parser, is_type),
+        Task::FurtherSegments(is_type, limit) => types::further_segments(parser, is_type, limit),
+        Task::GenericArgument => types::generic_argument(parser),
+        Task::MoreGenericArguments(limit) => {
+            types::angle_comma(parser);
+            types::generic_arguments(parser, limit);
+        }
+        Task::AfterTypeArgument(start) => types::after_type_argument(parser, start),
+        Task::AfterTypeArguments(start) => types::after_type_arguments(parser, start),
+        Task::ClosingAngle => types::closing_angle(parser),
+        Task::TupleTypeRest(start) => types::tuple_type_rest(parser, start),
+        Task::InputList => types::input_list(parser),
+        Task::MoreTypes(limit) => {
+            parser.comma(CloseParen);
+            types::types(parser, limit);
+        }
+        Task::MoreInputs(limit) => {
+            parser.comma(CloseParen);
+            types::inputs(parser, limit);
+        }
+        Task::ArrayTypeRest(start) => types::array_type_rest(parser, start),
+        Task::ResultType => types::result_type(parser),
+        Task::Annotation => types::annotation(parser),
+        Task::BoundList => types::bound_list(parser),
+        Task::MoreBounds(limit) => {
+            types::plus(parser);
+            types::bounds(parser, limit);
+        }
+        Task::TraitPath => types::trait_path(parser),
+
+        Task::Pattern => patterns::pattern(parser),
+        Task::PatternRest(start) => patterns::pattern_rest(parser, start),
+        Task::FurtherAlternatives(limit) => patterns::further_alternatives(parser, limit),
+        Task::Alternative => patterns::alternative(parser),
+        Task::RangePattern(start) => patterns::range_pattern(parser, start),
+        Task::AfterPatternPath(start) => patterns::after_pattern_path(parser, start),
+        Task::MorePatterns(closer, limit) => {
+            parser.comma(closer);
+            patterns::patterns(parser, closer, limit);
+        }
+        Task::MoreFieldPatterns(limit) => {
+            parser.comma(CloseBrace);
+            patterns::field_patterns(parser, limit);
+        }
+        Task::TuplePatternRest(start) => patterns::tuple_pattern_rest(parser, start),
+
+        Task::Expression => expressions::expression(parser),
+        Task::Condition => expressions::condition(parser),
+        Task::Binary(lowest, structs) => expressions::binary(parser, lowest, structs),
+        Task::Operators(start, lowest, structs, limit) => {
+            expressions::operators(parser, start, lowest, structs, limit)
+        }
+        Task::CastEnd(start) => expressions::cast_end(parser, start),
+        Task::BinaryEnd(start, level) => expressions::binary_end(parser, start, level),
+        Task::RangeEnd(start) => expressions::range_end(parser, start),
+        Task::OptionalExpression(sign) => expressions::optional_expression(parser, sign),
+        Task::Until(structs) => danger::load_until(parser, structs),
+        Task::Sender => danger::sender(parser),
+        Task::ReceiveArmList => danger::receive_arm_list(parser),
+        Task::MoreReceiveArms(limit) => danger::receive_arms(parser, limit),
+        Task::Suffixes(start, lowest, structs, limit) => {
+            expressions::suffixes(parser, start, lowest, structs, limit)
+        }
+        Task::MethodArguments(start) => expressions::method_arguments(parser, start),
+        Task::ExpressionList(closer) => expressions::expression_list(parser, closer),
+        Task::MoreExpressions(closer, limit) => {
+            parser.comma(closer);
+            expressions::expressions(parser, closer, limit);
+        }
+        Task::AfterValuePath(start, structs) => primaries::after_value_path(parser, start, structs),
+        Task::MoreFieldValues(limit) => {
+            parser.comma(CloseBrace);
+            primaries::field_values(parser, limit);
+        }
+        Task::StructBase => primaries::struct_base(parser),
+        Task::TupleRest(start) => primaries::tuple_rest(parser, start),
+        Task::ArrayRest(start) => primaries::array_rest(parser, start),
+        Task::MoreClosureParameters(limit) => {
+            parser.comma(Or);
+            primaries::closure_parameters(parser, limit);
+        }
+        Task::PlainParameter => signatures::plain_parameter(parser),
+        Task::ClosureBody(structs) => primaries::closure_body(parser, structs),
+        Task::ClauseList => signatures::clause_list(parser),
+
+        Task::Block => blocks::block(parser),
+        Task::Statements(limit) => blocks::statements(parser, limit),
+        Task::AfterBlockLike(start, separator) => {
+            blocks::after_block_like(parser, start, separator)
+        }
+        Task::ExpressionEnd(separator) => blocks::expression_end(parser, separator),
+        Task::Semicolon(start) => blocks::semicolon(parser, start),
+        Task::StatementEnd(start) => {
+            blocks::expression_end(parser, Semicolon);
+            blocks::semicolon(parser, start);
+        }
+        Task::Initializer => blocks::initializer(parser),
+        Task::LetElse => blocks::let_else(parser),
+        Task::BlockLike => blocks::block_like(parser),
+        Task::Finally => blocks::finally(parser),
+        Task::ElseBranch => blocks::else_branch(parser),
+        Task::ArmList => blocks::arm_list(parser),
+        Task::MoreArms(limit) => {
+            parser.eat(Comma);
+            blocks::arms(parser, limit);
+        }
+        Task::ArmBody => blocks::arm_body(parser),
+
+        Task::Import => items::import(parser),
+        Task::MoreImports(limit) => {
+            parser.comma(CloseBrace);
+            items::imports(parser, limit);
+        }
+    }
+}

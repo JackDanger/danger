@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bodies inside `poll` and `drop`.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌
+use Rattle.body.specs.Coroutines as plan
+from Rattle.body.specs.Lemmas.Bodies use moves_on
+from Rattle.body.specs.Lemmas.Built use all_at, built_parts
+from Rattle.body.specs.Lemmas.Nesting use contents_are_filled
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Meaning use body_at
+from Rattle.body.specs.Storage use awaits_in, is_await, is_body, stored, within
+use Rattle.body.specs.Syntax
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use
+    function-Node as Node, handle-Body as Body, handle-Variable as Variable,
+    statement-Await as Await, statement-Statement as Statement
+from Rattle.lower.specs.Internal.Emitting use IsNested, Keeps, MayName, Refuses, Uses, Writes
+from Rattle.lower.specs.Internal.Framing use AreDeclared, IsAwaited, planned
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, number, tables, typed
+from Rattle.lower.specs.Lemmas.Emitting.Plans use
+    Framed, all_declared, framed, in_plan, plan_parts, planned_function, some_frame,
+    still_has_frame, still_planned, writes_in_scene
+from Rattle.lower.specs.Lemmas.Emitting.Scenes use kept_nested
+from Rattle.lower.specs.Lemmas.Emitting.Statements use in_gathered
+from Rattle.lower.specs.Lemmas.Lists use first_or_later
+from Rattle.lower.specs.Lemmas.Machines.Functions use typed_body
+from Rattle.lower.specs.Lemmas.Sequences use
+    keeps_back, kept_fits, refuses_more, refuses_sooner, writes_as
+from Rattle.lower.specs.Order use function_uses, is_scalar, statement_uses
+from Rattle.lower.types use
+    context-Error as Error, emitter-Emitter as Emitter, emitter-frame-Frame as Frame
+from Rattle.types.types use lang-LangItem as LangItem
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Options use IsSome
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-nil, Contains-append_right, Contains-head
+from RattleLemmas.Proofs.Tests use eq_of_eqb
+from RattleLemmas.Quantifiers use All, Contains
+from RattleLemmas.Tests use IsTrue
+from RattleLists.Cases use both_true
+from RattleLists.Elements use is_below, or_is
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub lowered_in : Scene → Syntax.Coroutine → Syntax.Body → Option Mir.Body
+lowered_in s c = Lower.lower_body (lang s) c.function (plan.convention (lang s) c)
+
+mod _ (its : Await) (on_cancel : Body) where
+  abbrev IsStored : List Node → Type 0
+  IsStored nodes =
+      (point : ℕ) × (node : Node) × (get_elem? nodes point ≡ Some node)
+      × (node.statement ≡ Statement.Await its on_cancel)
+
+  await_is_stored :
+      (nodes : List Node) → Contains (awaits_in nodes) (its, on_cancel) → IsStored nodes
+  await_is_stored [] never = absurd (omega never.1)
+  await_is_stored (first ∷ rest) has = by_statement first.statement refl (await_is_stored rest)
+    where
+      further : IsStored rest → IsStored (first ∷ rest)
+      further (point, node, found, is) = (suc point, node, found, is)
+
+      by_statement : (statement : Statement)
+          → first.statement ≡ statement
+          → (Contains (awaits_in rest) (its, on_cancel) → IsStored rest)
+          → IsStored (first ∷ rest)
+      by_statement (Statement.Await other body) is later =
+          elim (first_or_later (other, body) (awaits_in rest) _ (rw is at has)) [
+            | inl same ↦ (0, first, refl, is ∙ λ i. Statement.Await (same i).0 (same i).1)
+            | inr inside ↦ further (later inside)
+          ]
+      by_statement _ is later = further (later (rw is at has))
+
+pub planned_body : {s : Scene} {it : Emitter}
+    → Fits s it
+    → (body : Body) → body ≡ it.function.function.now.body
+    → (planned s it).function.body ≡ body_at (number s) (tables s) body.field-0
+planned_body {s} fits _ whole =
+    ap (λ (f : Syntax.Function). f.body) (planned_function fits)
+    ∙ typed_body s
+    ∙ rw (whole, fits.erasure.0) refl
+
+mod _ (it : Emitter) where
+  abbrev f : Function
+  f = it.function.function.now
+
+  pub whole_is_nested : (body : Body) → body ≡ f.body → IsNested it body
+  whole_is_nested _ same = rw same (built_parts (stored f.tables) f.body f.is_built).whole
+
+  pub rest_is_nested : (body : Body)
+      → body.field-0.start ≡ f.body.field-0.end
+      → body.field-0.end ≡ length f.tables.nodes
+      → IsNested it body
+  rest_is_nested _ starts ends =
+      subst (λ extent. IsTrue (is_body (stored f.tables) extent))
+        (λ i. record { start = sym starts i; end = sym ends i })
+        (built_parts (stored f.tables) f.body f.is_built).rest
+
+  pub cancel_is_nested : (its : Await) (on_cancel : Body)
+      → Contains (awaits_in f.tables.nodes) (its, on_cancel)
+      → IsNested it on_cancel
+  cancel_is_nested its on_cancel has =
+      let (point, node, found, is) = await_is_stored its on_cancel f.tables.nodes has in
+      let (_, filled) = moves_on (λ _. 0) (stored f.tables) f.body f.is_built point node found in
+      ((contents_are_filled (stored f.tables) (is_body (stored f.tables)) (point + 1)
+          node.end.field-0 (Statement.Await its on_cancel)).0
+        (rw is at filled)).1
+
+mod _ (it : Emitter) (its : Await) (awaited : IsAwaited it its) where
+  pub uses_witness : Uses it [ its.witness ]
+  uses_witness =
+      let f = it.function.function.now in
+      let (point, node, found, is) = await_is_stored its awaited.0 f.tables.nodes awaited.1 in
+      All-cons (λ ty. Contains (function_uses f) ty ⊎ (is_scalar f.table ty ≡ true)) its.witness []
+        (inl (
+          Contains-append_right _ _ _ (
+            in_gathered (λ (node : Node). statement_uses (stored f.tables) node.statement)
+              f.tables.nodes point node _ found (rw is (Contains-head its.witness [])))))
+        (All-nil _)
+
+  pub may_name_future : MayName it LangItem.Future
+  may_name_future s fits =
+      let (point, node, found, is) =
+        await_is_stored its awaited.0 (tables s).nodes (rw fits.erasure.0 at awaited.1) in
+      (point, node, is_below _ point {a = node} found, or_is _ point node {a = node} found,
+        rw is tt)
+
+pub record IsNumbered (s : Scene) (index : ℕ) (its : Await) : Type 0 where
+  pub state : its.state ≡ index + 1
+  pub declared :
+      All
+        (λ (x : Variable). x.field-0 < length (tables s).declarations)
+        (within (tables s).variables its.kept.field-0)
+
+pub await_is_numbered : {s : Scene} {it : Emitter} {frame : Frame}
+    → Framed s it frame
+    → (index : ℕ) (its : Await) (on_cancel : Body) → index < length (awaits_in (tables s).nodes)
+    → get_or (awaits_in (tables s).nodes) index (its, on_cancel) ≡ (its, on_cancel)
+    → IsNumbered s index its
+await_is_numbered {s} framed index its on_cancel inside found =
+    let (state, declared) = both_true (eqb its.state (index + 1)) _ (
+      all_at (is_await (tables s)) (awaits_in (tables s).nodes) index (its, on_cancel)
+        (plan_parts framed).awaits
+        (get_elem?-eq-get_or _ (its, on_cancel) {n = index} inside ∙ ap Some found)) in
+    record { state = eq_of_eqb _ _ state; declared = all_declared _ _ declared }
+
+pub kept_are_declared : (it : Emitter) (its : Await)
+    → IsSome it.frame
+    → IsAwaited it its
+    → AreDeclared it (within it.function.function.now.tables.variables its.kept.field-0)
+kept_are_declared it its has (on_cancel, awaited) s fits =
+    let (index, inside, found) = rw fits.erasure.0 at awaited in
+    rw fits.erasure.0
+      (await_is_numbered (framed fits _ (some_frame it.frame has).1) index its on_cancel inside
+        found).declared
+
+mod _ {old now : Emitter} (keeps : Keeps old now) (has : IsSome old.frame) where
+  mod _ (inner : Body) (nested : (s : Scene) → Fits s old → IsNested old inner) where
+    abbrev as_planned : Scene → Option Mir.Body
+    as_planned s = lowered_in s (planned s old) (body_at (number s) (tables s) inner.field-0)
+
+    abbrev as_emitted : Scene → Option Mir.Body
+    as_emitted s =
+        Lower.lower_body (lang s) (typed s) s.convention
+          (body_at (number s) (tables s) inner.field-0)
+
+    same : (s : Scene) → Fits s now → as_planned s ≡ as_emitted s
+    same s fits =
+        let body = body_at (number s) (tables s) inner.field-0 in
+        ap (λ c. lowered_in s c body) (sym (still_planned keeps s))
+        ∙ sym
+            (in_plan fits (λ f it. Lower.lower_body (lang s) f it body) (still_has_frame keeps has))
+
+    still_nested : (s : Scene) → Fits s now → IsNested now inner
+    still_nested s fits = kept_nested keeps inner (nested s (kept_fits (keeps_back keeps) s fits))
+
+    pub writes_body : {new : Emitter}
+        → Keeps now new
+        → (IsNested now inner → Writes now new as_emitted)
+        → Writes now new as_planned
+    writes_body step writes =
+        writes_as {was = as_emitted} same
+          (writes_in_scene as_emitted step λ s fits. writes (still_nested s fits))
+
+    pub refuses_body : (error : Error)
+        → (IsNested now inner → Refuses now as_emitted error)
+        → Refuses old as_planned error
+    refuses_body error refuses = refuses_sooner as_planned error keeps (
+        refuses_more now as_emitted as_planned error (λ s fits fails. same s fits ∙ fails)
+          λ s fits. refuses (still_nested s fits) s fits)

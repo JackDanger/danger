@@ -1,0 +1,270 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Places, from their pointers on.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Meaning use operand_of, project, ty_of
+from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Projection as Projection, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Homes use IsRowAt, IsStoredAt
+from Rattle.specializer.specs.Internal.Packing use
+    Goes, GoesOnTerms, HasBase, HasPlace, IsLaid, IsOperandFor, IsStepFor, IsUnderWay, Job, Lasts,
+    Mark, State, TellsFolded, WritesPlace, packing_at, state
+from Rattle.specializer.specs.Internal.Tables use instruction_of, op_of
+from Rattle.specializer.specs.Internal.Terms.Steps use IsWrittenType, Writes, WritesAs
+from Rattle.specializer.specs.Internal.Terms.Table use graph_of
+from Rattle.specializer.specs.Lemmas.Packing.Going use so, then
+from Rattle.specializer.specs.Lemmas.Packing.Typing use is_operand, type_means, typed
+from Rattle.specializer.specs.Lemmas.Sweep.Rows use row_at
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, code-Instruction as Instruction, pack-homes-Usage as Usage
+from Rattle.specializer_passes.specs.Lemmas.Packing.State use steps_by_address
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+use Rattle.specializer_passes.specs.Packing as New
+from Rattle.specializer_passes.specs.Packing use IsRowBy, Packing, new_context
+from RattleDenotation.Context use concrete
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+use RattleSpecializer.Code as Theory
+from RattleSpecializer.Code use Op, is_address
+use RattleSpecializer.Meaning as Old
+from RattleSpecializer.Meaning use Frame, at
+from native.Bool use ltb
+from std.Bool use false, false≢true, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none as None, none-ne-some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub WritesBase :
+    (old new : List Projection) → Instruction → Operand × Ty → (here : ℕ) → Packing → Type 0
+WritesBase old new row root here it =
+    (is_some (concrete (new_context it) (ty_of root.1)) ≡ true)
+    × (old ≡ []
+        → New.PointsTo it here row.a row.c
+            (project (Mir.deref (operand_of root.0) (ty_of root.1)) new))
+
+pub project_more : (place : Mir.Place) (steps : List Projection) (step : Projection)
+    → project place (steps ++ [ step ]) ≡ project (project place steps) [ step ]
+project_more _ [] _ = refl
+project_more _ (Projection.Further _ ∷ rest) step = project_more _ rest step
+project_more _ (Projection.Unaligned ∷ rest) step = project_more _ rest step
+project_more _ (Projection.Field _ _ ∷ rest) step = project_more _ rest step
+project_more _ (Projection.Element _ ∷ rest) step = project_more _ rest step
+
+mod _ (it : Frame) where
+  base_of : {i : Theory.Instruction} {place : Mir.Place}
+      → Old.Steps it i place
+      → (base : Mir.Place) × Old.PointsTo it i.a i.c base
+  base_of (Old.to_field _ base) = (_, base)
+  base_of (Old.to_element _ base _) = (_, base)
+  base_of (Old.to_further _ base _) = (_, base)
+
+  reaches_value :
+      it.reading.is_open ≡ false
+      → (place : Mir.Place) (term : ℕ) → Old.Reaches it place term
+      → is_some (it.reading.value term) ≡ true
+  reaches_value _ _ _ (inl (_, value, _, _)) = ap is_some value
+  reaches_value closed_reading _ _ (inr (is_open, _, _)) =
+      absurd (true≢false (sym is_open ∙ closed_reading))
+
+  abbrev pub IsAddressed : ℕ → Type 0
+  IsAddressed value =
+      (place : Mir.Place) × Old.Steps it (at it value) place × Old.Reaches it place (at it value).ty
+
+  row_is_addressed : (value : ℕ) (op : Op)
+      → is_address op ≡ true
+      → (at it value).folds ≡ false
+      → IsRowBy it value op
+      → IsAddressed value
+  row_is_addressed _ Op.field _ _ (inr (_, _, (place, _, step, reaches, _))) =
+      (place, step, reaches)
+  row_is_addressed _ Op.element _ _ (inr (_, _, (place, _, step, reaches, _))) =
+      (place, step, reaches)
+  row_is_addressed _ Op.further _ _ (inr (_, _, (place, _, step, reaches, _))) =
+      (place, step, reaches)
+  row_is_addressed _ Op.field _ plain (inl folded) = absurd (true≢false (sym folded.1 ∙ plain))
+  row_is_addressed _ Op.element _ plain (inl folded) = absurd (true≢false (sym folded.1 ∙ plain))
+  row_is_addressed _ Op.further _ plain (inl folded) = absurd (true≢false (sym folded.1 ∙ plain))
+  row_is_addressed _ _ never _ _ = absurd (false≢true never)
+
+mod _ {store : Store} {code : Code} (job : Job store code) where
+  pub is_in_body : (position : ℕ)
+      → ¬ ((at job.frame position).op ≡ Op.parameter)
+      → job.frame.parameter_count ≤ position
+  is_in_body position other =
+      by_cases (ltb position job.frame.parameter_count)
+        (λ p. absurd (other (job.is_frame.rows.parameters position (grind_qf only p)).0))
+        λ p. grind_qf only p
+
+  pub address_has_place : (value : ℕ) {row : Instruction}
+      → IsRowAt job.frame value row
+      → IsAddressed job.frame value
+      → HasPlace job.frame row
+  address_has_place _ is (place, step, reaches) = (rw is.is at (base_of job.frame step),
+      λ _. rw is.is at (reaches_value job.frame job.is_closed place _ reaches))
+
+  pub plain_address : (value : ℕ)
+      → is_address (at job.frame value).op ≡ true
+      → (at job.frame value).folds ≡ false
+      → IsAddressed job.frame value
+  plain_address value address plain = row_is_addressed job.frame value _ address plain (
+      job.is_frame.rows.each value
+        (is_in_body value λ p. false≢true (ap is_address (sym p) ∙ address)))
+
+  pub folded_is_addressed : {value term : ℕ} {place : Mir.Place}
+      → Old.PointsTo job.frame value term place
+      → value < 2 ^ 31
+      → is_address (at job.frame value).op ≡ true
+      → IsAddressed job.frame value
+  folded_is_addressed (Old.by_folding {place} _ _ step reaches) _ _ = (place, step, reaches)
+  folded_is_addressed {value} (Old.by_pointer (Old.of_position _ plain) _) _ address =
+      plain_address value address plain
+  folded_is_addressed {value} (Old.by_pointer (Old.of_constant own _ found _) _) small _ =
+      let less : ltb value (2 ^ 31) ≡ true = grind_qf only small in
+      absurd (none-ne-some own (rw less at found))
+
+  pointer_is_laid : {it : State} {now : Mark} {value term : ℕ} {place : Mir.Place}
+      → IsUnderWay job it now
+      → TellsFolded it.values value false
+      → Old.PointsTo job.frame value term place
+      → IsLaid job.frame term
+  pointer_is_laid _ _ (Old.by_pointer {ty} _ laid) = (ty, laid)
+  pointer_is_laid way kept (Old.by_folding {value} small folds step _) =
+      absurd (true≢false (sym (way.lives.folds value (steps_by_address step) folds) ∙ kept small))
+
+mod _ (store : Store) (values : List Usage) (row : Instruction) where
+  no_step : (op : Op) → IsStepFor store values row op None → is_address op ≡ false
+  no_step Op.field never = absurd (cc only never)
+  no_step Op.element (_, _, never) = absurd (cc only never)
+  no_step Op.further (_, _, never) = absurd (cc only never)
+  no_step _ _ = refl
+
+  some_step : (op : Op) (step : Projection)
+      → IsStepFor store values row op (Some step)
+      → is_address op ≡ true
+  some_step Op.field _ _ = refl
+  some_step Op.element _ _ = refl
+  some_step Op.further _ _ = refl
+  some_step _ _ never = absurd (cc only never)
+
+mod _ {store : Store} {code : Code} (row : Instruction) (job : Job store code) {it : State}
+    {now : Mark} (way : IsUnderWay job it now) (final : State) (lasts : Lasts now.housed it final)
+    (here : ℕ) (early : here ≤ now.housed) where
+  stepped : (op : Op) (step : Projection) (base : Mir.Place)
+      → op_of row.op ≡ op
+      → IsStepFor store it.values row op (Some step)
+      → New.PointsTo (packing_at job final) here row.a row.c base
+      → (is_address op ≡ true)
+        × New.Steps (packing_at job final) here (instruction_of row) (project base [ step ])
+  stepped Op.field step _ own same points =
+      let is : step ≡ Projection.Field (row.b / 2 ^ 16) (row.b % 2 ^ 16) = cc only same in
+      rw is (refl, New.to_field own points)
+  stepped Op.element step _ own (index, given, same) points =
+      let is : step ≡ Projection.Element index = cc only same in
+      rw is (refl, New.to_element own points (is_operand job way final lasts here early given))
+  stepped Op.further step _ own (count, given, same) points =
+      let is : step ≡ Projection.Further count = cc only same in
+      rw is (refl, New.to_further own points (is_operand job way final lasts here early given))
+  stepped _ _ _ _ never _ = absurd (cc only never)
+
+mod _ {store : Store} {code : Code} {values : List Usage} {terms later : Terms}
+    (row : Instruction) where
+  pub base_is_pointer : (steps : List Projection) (pointer : Operand) (ty : Ty)
+      → TellsFolded values row.a false
+      → IsOperandFor store values row.a pointer
+      → WritesAs terms later row.c
+          (λ d. IsWrittenType d (graph_of later) later.output row.c (ty_of ty))
+      → Writes terms later
+      → GoesOnTerms store code values terms later
+          (λ it. HasBase it row)
+          (WritesBase steps steps row (pointer, ty))
+  base_is_pointer _ _ _ kept given writes_as writes graph locals here now =
+      so (typed row.c writes_as writes graph locals here now)
+        (λ job way (early, base).
+          (early, type_means job.frame row.c (pointer_is_laid job way kept base.1)))
+        λ job way (early, base) final lasts is.
+          let (_, (own, value, _, _, _)) = pointer_is_laid job way kept base.1 in
+          (ap is_some (is.is own value),
+            λ none_yet. rw none_yet (
+              New.by_pointer (λ small. lasts.folds row.a ∙ kept small)
+                (is_operand job way final lasts here early given) is))
+
+  pub base_is_folded : (old new : List Projection) (root : Operand × Ty) (before : Instruction)
+      → TellsFolded values row.a true
+      → IsStoredAt store code row.a before
+      → GoesOnTerms store code values terms later
+          (λ it. HasPlace it before)
+          (WritesPlace old new before root)
+      → GoesOnTerms store code values terms later
+          (λ it. HasBase it row)
+          (WritesBase old new row root)
+  base_is_folded _ new root before (small, inside, folds) stored inner graph locals here now =
+      let there =
+        λ (job : Job store code) (way : IsUnderWay job (state terms graph values locals) now).
+          row_at job.is_frame row.a (omega (inside, way.count)) stored in
+      so (inner graph locals here now)
+        (λ job way (early, base). (early,
+          address_has_place job row.a (there job way)
+            (folded_is_addressed job base.1 small (way.lives.is_address row.a folds))))
+        λ job way _ final lasts (has, found). (has,
+          λ none_yet.
+            let is = (there job way).is in
+            let address : is_address (op_of before.op) ≡ true =
+              rw is at (way.lives.is_address row.a folds) in
+            New.by_folding small (lasts.folds row.a ∙ folds) (
+              subst
+                (λ i.
+                  New.Steps (packing_at job final) here i
+                    (project (Mir.deref (operand_of root.0) (ty_of root.1)) new))
+                (sym is) (rw address at (found none_yet))))
+
+  pub place_is_base : (old new : List Projection) (root : Operand × Ty)
+      → IsStepFor store values row (op_of row.op) None
+      → GoesOnTerms store code values terms later
+          (λ it. HasBase it row)
+          (WritesBase old new row root)
+      → GoesOnTerms store code values terms later
+          (λ it. HasPlace it row)
+          (WritesPlace old new row root)
+  place_is_base _ _ _ none_here base graph locals here now =
+      so (base graph locals here now) (λ _ _ (early, has). (early, has.0))
+        λ _ _ _ _ _ (has, found). (has, rw (no_step store values row _ none_here) found)
+
+  pub place_is_step :
+      {last : Terms} (old new : List Projection) (root : Operand × Ty) (step : Projection)
+      → IsStepFor store values row (op_of row.op) (Some step)
+      → GoesOnTerms store code values terms later
+          (λ it. HasBase it row)
+          (WritesBase old new row root)
+      → (last ≡ later)
+        ⊎ ((ty : Ty) × WritesAs later last row.ty
+              (λ d. IsWrittenType d (graph_of last) last.output row.ty (ty_of ty))
+            × Writes later last)
+      → GoesOnTerms store code values terms last
+          (λ it. HasPlace it row)
+          (WritesPlace old (new ++ [ step ]) row root)
+  place_is_step {last} old new root step is_step base mention graph locals here now =
+      let first : Goes store code now now (state terms graph values locals)
+          (state later graph values locals) (λ it. (here ≤ now.housed) × HasPlace it row)
+          (WritesBase old new row root here) =
+        so (base graph locals here now) (λ _ _ (early, has). (early, has.0)) λ _ _ _ _ _ r. r in
+      let both : Goes store code now now (state terms graph values locals)
+          (state last graph values locals) (λ it. (here ≤ now.housed) × HasPlace it row)
+          (WritesBase old new row root here) =
+        elim mention [
+          | inl same ↦ rw same first
+          | inr (_, writes_as, writes) ↦
+              so
+                (then first (typed row.ty writes_as writes graph locals here now)
+                  λ _ _ (early, has) _. (early, has.1 (some_step store values row _ step is_step)))
+                (λ _ _ p. p) λ _ _ _ _ _ r. r.0
+        ] in
+      so both (λ _ _ p. p)
+        λ job way (early, _) final lasts (has, found). (has,
+          λ none_yet.
+            let (address, steps) =
+              stepped row job way final lasts here early _ step _ refl is_step (found none_yet) in
+            rw (address, project_more _ new step) steps)

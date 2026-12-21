@@ -1,0 +1,179 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What operands put in the fields of an instruction.
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{Size16To32, Size16Up}
+use X86.Decode.Head.{Dialect, Dialect-apx, Head}
+use X86.Decode.Line.{When}
+use X86.Encode.Address.{baseOf, indexOf}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, false, modNat, mulNat, none, some, true, !◌, ◌%◌,
+  ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌||◌,
+}
+use X86.State.Regs.{Gpr, Gpr-number, Seg}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{AddrOrigin, Encoding, Length, Rep, Rounding, Scale, eqEncoding}
+
+pub data RegField : Type 0 where
+  gpr : (n : Nat) → RegField
+  -- SPL, BPL, SIL and DIL need REX; AH, CH, DH and BH exclude it.
+  withRex : (n : Nat) → RegField
+  noRex : (n : Nat) → RegField
+  vec : (n : Nat) → RegField
+  -- A number written as is, with no further rule.
+  plain : (n : Nat) → RegField
+
+pub data RmField : Type 0 where
+  inOpcode : (r : RegField) → RmField
+  reg : (r : RegField) → RmField
+  mem : (origin : AddrOrigin) (disp : Bits 64) (sib : Bool) → RmField
+  vsib : (base : Option Gpr) (index : Nat) (scale : Scale) (disp : Bits 64) → RmField
+
+-- What an operand asks of the rest of the instruction.
+pub data Need : Type 0 where
+  holds : (c : When) → Need
+  fails : (c : When) → Need
+  either : (c d : When) → Need
+  encoding : (e : Encoding) → Need
+  notEncoding : (e : Encoding) → Need
+  -- The MMX form of an opcode that also has an SSE form. The MMX form has no prefix.
+  mmx notMmx : Need
+  noRounding tracked : Need
+  -- The operand cannot be written.
+  impossible : Need
+
+pub record Operands : Type 0 where
+  -- The size that prefix 66 selects.
+  pub size : Option Size16To32
+  pub addressSize : Option Size16Up
+  pub seg : Option Seg
+  pub rep : Option Rep
+  -- Added to the opcode.
+  pub low : Nat
+  pub reg : Option RegField
+  pub vvvv : Option RegField
+  pub rm : Option RmField
+  pub length : Option Length
+  pub rounding : Option Rounding
+  pub mask : Option (Bits 3)
+  pub w : Bool
+  pub lock : Bool
+  pub noTrack : Bool
+  pub zeroing : Bool
+  pub broadcast : Bool
+  pub nd : Bool
+  -- The bits of opcode and ModRM that an x87 instruction records.
+  pub recorded : Option (Bits 11)
+  pub imm : List Byte
+  pub needs : List Need
+
+unfoldable pub blank : Operands
+blank = record {
+  size = none;
+  addressSize = none;
+  seg = none;
+  rep = none;
+  low = 0;
+  reg = none;
+  vvvv = none;
+  rm = none;
+  length = none;
+  rounding = none;
+  mask = none;
+  w = false;
+  lock = false;
+  noTrack = false;
+  zeroing = false;
+  broadcast = false;
+  nd = false;
+  recorded = none;
+  imm = [];
+  needs = [];
+}
+
+-- If both set an optional field, the first wins.
+unfoldable pub merge : (a b : Operands) → Operands
+merge a b = record {
+  size = Option.or a.size b.size;
+  addressSize = Option.or a.addressSize b.addressSize;
+  seg = Option.or a.seg b.seg;
+  rep = Option.or a.rep b.rep;
+  low = a.low + b.low;
+  reg = Option.or a.reg b.reg;
+  vvvv = Option.or a.vvvv b.vvvv;
+  rm = Option.or a.rm b.rm;
+  length = Option.or a.length b.length;
+  rounding = Option.or a.rounding b.rounding;
+  mask = Option.or a.mask b.mask;
+  w = a.w || b.w;
+  lock = a.lock || b.lock;
+  noTrack = a.noTrack || b.noTrack;
+  zeroing = a.zeroing || b.zeroing;
+  broadcast = a.broadcast || b.broadcast;
+  nd = a.nd || b.nd;
+  recorded = Option.or a.recorded b.recorded;
+  imm = a.imm ++ b.imm;
+  needs = a.needs ++ b.needs;
+}
+
+unfoldable pub join : (parts : List Operands) → Operands
+join parts = List.foldr merge blank parts
+
+unfoldable pub RegField-number : RegField → Nat
+RegField-number (gpr n) = n
+RegField-number (withRex n) = n
+RegField-number (noRex n) = n
+RegField-number (vec n) = n
+RegField-number (plain n) = n
+
+unfoldable pub RegField-needsRex : RegField → Bool
+RegField-needsRex (withRex _) = true
+RegField-needsRex _ = false
+
+unfoldable pub RegField-fits : (d : Dialect) (h : Head) → RegField → Bool
+RegField-fits d h (gpr n) = n <ᵇ 16 || Dialect-apx d
+RegField-fits d h (withRex _) = h.rex
+RegField-fits d h (noRex _) = ! h.rex
+RegField-fits d h (vec n) = n <ᵇ 16 || h.encoding == Encoding.evex
+RegField-fits d h (plain _) = true
+
+unfoldable pub RmField-register : RmField → RegField
+RmField-register (inOpcode r) = r
+RmField-register (reg r) = r
+RmField-register _ = plain 0
+
+unfoldable pub RmField-isRegister : RmField → Bool
+RmField-isRegister (reg _) = true
+RmField-isRegister _ = false
+
+unfoldable pub RmField-isMemory : RmField → Bool
+RmField-isMemory (mem _ _ _) = true
+RmField-isMemory (vsib _ _ _ _) = true
+RmField-isMemory _ = false
+
+unfoldable pub RmField-base : RmField → Option Gpr
+RmField-base (mem origin _ _) = baseOf origin
+RmField-base (vsib base _ _ _) = base
+RmField-base _ = none
+
+-- The number whose upper bits are B3 and B4.
+unfoldable pub RmField-baseNumber : RmField → Nat
+RmField-baseNumber (reg (vec n)) = n % 16
+RmField-baseNumber (inOpcode r) = RegField-number r
+RmField-baseNumber (reg r) = RegField-number r
+RmField-baseNumber rm = Option.getD (Option.map Gpr-number (RmField-base rm)) 0
+
+-- The number whose upper bits are X3 and X4. X3 is the fifth bit of a vector register.
+unfoldable pub RmField-indexNumber : RmField → Nat
+RmField-indexNumber (reg (vec n)) = n / 16 * 8
+RmField-indexNumber (mem origin _ _) = Option.getD (Option.map Gpr-number (indexOf origin)) 0
+RmField-indexNumber (vsib _ index _ _) = index % 16
+RmField-indexNumber _ = 0
+
+-- EVEX keeps the fifth bit of a VSIB index where it keeps that of `vvvv`.
+unfoldable pub RmField-vectorIndex : RmField → Option RegField
+RmField-vectorIndex (vsib _ index _ _) = some (vec (index / 16 * 16))
+RmField-vectorIndex _ = none

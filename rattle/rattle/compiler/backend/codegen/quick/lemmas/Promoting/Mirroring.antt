@@ -1,0 +1,703 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of a rebuild keeps its jumps in line with the old program's.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.flat.specs.Internal.Flow use
+    Closes, Enters, Flow, HasFlow, Ignores, JumpsTo, KeepsFlow, Leaves, MayJump, Restarted, Running,
+    closing, entering, finished
+from Rattle.flat.specs.Internal.Mirrors use
+    AreAfter, AreInOrder as flat-specs-Internal-Mirrors-AreInOrder, IsAimed, IsAround, IsMirrored,
+    IsQuiet, IsRunning, IsSkipped, Mirrors, Redirects, Revives, StartsAt, Steers, binds, drops,
+    ends, has_no_loop, passes, redoes
+from Rattle.flat.specs.Internal.Shape use has_label
+from Rattle.flat.specs.Lemmas.Promoting.Flows use
+    after_since, delayed, has_begun, has_no_jump, is_finished, is_quiet, is_shut, marking,
+    marks_quiet
+from Rattle.flat.specs.View use program_of as flat-specs-View-program_of
+from Rattle.flat.types use builder-Builder as Builder
+from Rattle.flat_ir.specs.Lemmas.Positions use
+    is_inside, label_fields, loop_fields, op_found, target_is_bound
+from Rattle.flat_ir.specs.Program use
+    Binds, IsShaped, Program, is_jump_to, is_label, is_loop, is_loop_end, op_at
+from Rattle.flat_ir.types use Kind, Op
+from RattleLists.Cases use by_test, unless_true
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+end_fields :
+    (label : ℕ) (op : Op) → is_loop_end label op ≡ true → (op.kind ≡ Kind.EndLoop) × (op.c ≡ label)
+end_fields _ record { kind = Kind.EndLoop; .. } is_it = (refl, grind_qf only is_it)
+end_fields _ _ never = absurd (cc only never)
+
+jump_fields : (label : ℕ) (op : Op)
+    → is_jump_to label op ≡ true
+    → ((op.kind ≡ Kind.Jump) ⊎ (op.kind ≡ Kind.Branch)) × (op.c ≡ label)
+jump_fields _ record { kind = Kind.Jump; .. } is_it = (inl refl, grind_qf only is_it)
+jump_fields _ record { kind = Kind.Branch; .. } is_it = (inr refl, grind_qf only is_it)
+jump_fields _ _ never = absurd (cc only never)
+
+mod _ (old : Program) (shaped : IsShaped old) where
+  are_inside : (label start : ℕ) → StartsAt old label start → AreAfter old label start
+  are_inside label start starts from jump =
+      let (end, is_it) = shaped.loops_end label start starts in
+      (shaped.jumps_stay_inside label start end from is_it jump).0
+
+  lands : (label from : ℕ)
+      → is_jump_to label (op_at old from) ≡ true
+      → (to : ℕ) × (((is_label label (op_at old to) ≡ true) × (from < to)) ⊎ StartsAt old label to)
+  lands label from jump =
+      let (to, aims) = shaped.jumps_land label from jump in
+      let is_target = target_is_bound old from label to aims in
+      (to,
+        by_test (ltb from to) (λ on. inl (rw on at is_target, grind_qf only on))
+          λ back. inr (rw back at is_target))
+
+  never_aimed : {Was : ℕ → Type 0} (b : Builder) (flow : Flow) (position label : ℕ)
+      → Mirrors old b flow Was position
+      → flow.is_open label ≡ true
+      → ((from : ℕ) → is_jump_to label (op_at old from) ≡ true → position ≤ from)
+      → IsQuiet b label
+  never_aimed _ _ _ label was is_open later = elim (was.aimed label is_open) [
+    | inl quiet ↦ quiet
+    | inr (from, (early, jump), _) ↦ absurd (omega only (early, later from jump))
+  ]
+
+  mod _ (Was Is : ℕ → Type 0) (b new : Builder) (flow : Flow) (position : ℕ)
+      (was : Mirrors old b flow Was position)
+      (stay : (from : ℕ) → from < position → Was from → Is from)
+      (now : b.is_reached ≡ true → Is position) where
+    abbrev op : Op
+    op = op_at old position
+
+    runs_at_jump : (label start : ℕ)
+        → is_jump_to label op ≡ true
+        → StartsAt old label start
+        → b.is_reached ≡ true
+        → IsRunning old b flow label
+    runs_at_jump label start jump starts reached =
+        let (end, is_it) = shaped.loops_end label start starts in
+        let (after, before) = shaped.jumps_stay_inside label start end position is_it jump in
+        elim (was.around label start (end, is_it, (after, omega only before))) [
+          | inl running ↦ running
+          | inr skipped ↦ absurd (cc only (skipped.is_dead, reached))
+        ]
+
+    quiet_at_start : (label start : ℕ)
+        → flow.is_open label ≡ true
+        → AreAfter old label start × (position ≤ start)
+        → IsQuiet b label
+    quiet_at_start label _ is_open (after, late) =
+        never_aimed b flow position label was is_open
+          λ from jump. omega only (after from jump, late)
+
+    record Moves (next : Flow) : Type 0 where
+      has : HasFlow new next
+      are_used : (label : ℕ) → next.is_unused label ≡ false
+      only_closes : (label : ℕ) → next.is_open label ≡ true → flow.is_open label ≡ true
+      stay_open : (label : ℕ)
+          → flow.is_open label ≡ true
+          → ¬ Binds old position label
+          → next.is_open label ≡ true
+      closes : (label : ℕ) → is_label label op ≡ true → next.is_open label ≡ false
+      quiet : (label : ℕ)
+          → next.is_open label ≡ true
+          → IsQuiet b label
+          → IsQuiet new label ⊎ ((is_jump_to label op ≡ true) × (b.is_reached ≡ true))
+
+    still_around : (label start : ℕ)
+        → ¬ (is_loop_end label op ≡ true)
+        → IsAround old position label start
+        → IsAround old (position + 1) label start
+    still_around _ _ other (end, is_it, (after, before)) =
+        let differs : ¬ (position ≡ end) = λ same. other (rw same is_it.ends) in
+        (end, is_it, omega only (after, before, differs))
+
+    was_around : (label start : ℕ)
+        → start < position
+        → IsAround old (position + 1) label start
+        → IsAround old position label start
+    was_around _ _ early (end, is_it, (_, before)) = (end, is_it, omega only (early, before))
+
+    mod _ (next : Flow) (moves : Moves next) where
+      still_skipped : (label start : ℕ)
+          → StartsAt old label start × (start < position)
+          → new.is_reached ≡ false
+          → IsSkipped old b flow label start
+          → IsSkipped old new next label start
+      still_skipped label start (starts, early) dead skipped = record {
+        is_open =
+            moves.stay_open label skipped.is_open λ bound.
+              omega only (shaped.binds_once label start position (inr starts) bound, early);
+        is_dead = dead;
+        are_quiet = λ other is_open after.
+            let quiet = skipped.are_quiet other (moves.only_closes other is_open) after in
+            elim (moves.quiet other is_open quiet) [
+              | inl still ↦ still
+              | inr (_, reached) ↦ absurd (cc only (skipped.is_dead, reached))
+            ];
+      }
+
+      record AreLoops : Type 0 where
+        are_later : (label start : ℕ) (it : Running)
+            → IsIn it next.loops × StartsAt old it.label start
+            → (next.is_open label ≡ true) × AreAfter old label start
+            → it.start < next.since label
+        running : (it : Running)
+            → IsIn it next.loops
+            → (start : ℕ) × IsAround old (position + 1) it.label start
+        in_order : flat-specs-Internal-Mirrors-AreInOrder old next.loops
+        around : (label start : ℕ)
+            → IsAround old (position + 1) label start
+            → IsRunning old new next label ⊎ IsSkipped old new next label start
+
+      mirrors : AreLoops → Mirrors old new next Is (position + 1)
+      mirrors loops = record {
+        has = moves.has;
+        are_used = moves.are_used;
+        ahead = λ label at bound late.
+            moves.stay_open label (was.ahead label at bound (omega only late))
+              λ here. omega only (shaped.binds_once label at position bound here, late);
+        behind = λ label at is_it early.
+            by_test (eqb at position)
+              (λ equal.
+                let here : at ≡ position = grind_qf only equal in
+                moves.closes label (rw here at is_it))
+              λ differs.
+                let shut = was.behind label at is_it (grind_qf only (early, differs)) in
+                unless_true _ λ is_open. cc only (moves.only_closes label is_open, shut);
+        aimed = λ label is_open. elim (was.aimed label (moves.only_closes label is_open)) [
+          | inl quiet ↦ elim (moves.quiet label is_open quiet) [
+            | inl still ↦ inl still
+            | inr (jump, reached) ↦ inr (position, (omega only, jump), now reached)
+          ]
+          | inr (from, (early, jump), it) ↦ inr (from, (omega only early, jump), stay from early it)
+        ];
+        left_out = λ label start (starts, early) is_open.
+            let was_open = moves.only_closes label is_open in
+            let quiet : IsQuiet b label =
+              by_test (ltb start position)
+                (λ before. was.left_out label start (starts, grind_qf only before) was_open)
+                λ here.
+                  quiet_at_start label start was_open
+                    (are_inside label start starts, grind_qf only here) in
+            elim (moves.quiet label is_open quiet) [
+              | inl still ↦ still
+              | inr (jump, reached) ↦
+                  let (it, listed, same) = runs_at_jump label start jump starts reached in
+                  absurd (is_shut b flow was.has it listed (rw same was_open))
+            ];
+        are_later = loops.are_later;
+        running = loops.running;
+        in_order = loops.in_order;
+        around = loops.around;
+      }
+
+      abbrev StaysDead : Type 0
+      StaysDead =
+          (label start : ℕ)
+          → IsAround old (position + 1) label start × (start < position)
+          → IsSkipped old b flow label start
+          → new.is_reached ≡ false
+
+      same_loops :
+          (next.loops ≡ flow.loops) × (next.since ≡ flow.since)
+          → ((it : Running) → IsIn it flow.loops → ¬ (is_loop_end it.label op ≡ true))
+          → StaysDead
+          → ((label : ℕ) → StartsAt old label position → IsSkipped old new next label position)
+          → IsMirrored old Is new (position + 1)
+      same_loops (loops, since) no_end dead skips = (next,
+          mirrors (record {
+            are_later =
+                rw (loops, since)
+                  λ label start it running (is_open, after).
+                    was.are_later label start it running (moves.only_closes label is_open, after);
+            running = rw loops λ it listed.
+                let (start, around) = was.running it listed in
+                (start, still_around it.label start (no_end it listed) around);
+            in_order = rw loops was.in_order;
+            around = λ label start around.
+                by_test (ltb start position)
+                  (λ before.
+                    let early : start < position = grind_qf only before in
+                    elim (was.around label start (was_around label start early around)) [
+                      | inl running ↦ inl (rw loops running)
+                      | inr skipped ↦ inr (
+                          still_skipped label start (around.1.starts, early)
+                            (dead label start (around, early) skipped) skipped)
+                    ])
+                  λ late.
+                    let here : start ≡ position = grind_qf only (late, around.2.0) in
+                    inr (rw here (skips label (rw here at around.1.starts)));
+          }))
+
+    -- ## Steps that leave the code as it is
+
+    unmoved : new ≡ b → ¬ (op.kind ≡ Kind.Label) → Moves flow
+    unmoved same other = record {
+      has = rw same was.has;
+      are_used = was.are_used;
+      only_closes = λ _ it. it;
+      stay_open = λ _ it _. it;
+      closes = λ label is_it. absurd (other (label_fields label op is_it).0);
+      quiet = λ _ _ quiet. inl (rw same quiet);
+    }
+
+    ends_none :
+        ¬ (op.kind ≡ Kind.EndLoop)
+        → (it : Running) → IsIn it flow.loops
+        → ¬ (is_loop_end it.label op ≡ true)
+    ends_none other it _ is_it = other (end_fields it.label op is_it).0
+
+    starts_none : {next : Flow}
+        → ¬ (op.kind ≡ Kind.Loop)
+        → (label : ℕ) → StartsAt old label position
+        → IsSkipped old new next label position
+    starts_none other label is_it = absurd (other (loop_fields label op is_it).0)
+
+    after_drop : has_label op.kind ≡ false → new ≡ b → IsMirrored old Is new (position + 1)
+    after_drop plain same =
+        same_loops flow (unmoved same λ kind. cc only (rw kind at plain)) (refl, refl)
+          (ends_none λ kind. cc only (rw kind at plain)) (λ _ _ _ skipped. rw same skipped.is_dead)
+          (starts_none λ kind. cc only (rw kind at plain))
+
+    after_pass :
+        ¬ (op.kind ≡ Kind.Label) × ¬ (op.kind ≡ Kind.EndLoop)
+        → (b.is_reached ≡ false) × (new ≡ b)
+        → IsMirrored old Is new (position + 1)
+    after_pass (no_label, no_end) (dead, same) =
+        same_loops flow (unmoved same no_label) (refl, refl) (ends_none no_end)
+          (λ _ _ _ _. rw same dead)
+          λ label starts. rw same (record {
+            is_open = was.ahead label position (inr starts) (omega only);
+            is_dead = dead;
+            are_quiet =
+                λ other is_open after. quiet_at_start other position is_open (after, omega only);
+          })
+
+    after_no_loop :
+        op.kind ≡ Kind.EndLoop → ¬ IsAimed b op.c → new ≡ b → IsMirrored old Is new (position + 1)
+    after_no_loop kind unaimed same =
+        same_loops flow (unmoved same λ other. cc only (kind, other)) (refl, refl)
+          (λ it listed is_it.
+            unaimed (rw (end_fields it.label op is_it).1 (has_begun b flow was.has it listed).1))
+          (λ _ _ _ skipped. rw same skipped.is_dead) (starts_none λ other. cc only (kind, other))
+
+    -- ## Steps that add code
+
+    -- The step works as well with the label marked as unused, so it doesn't use it.
+    stays_quiet : (next : Flow) (label : ℕ)
+        → (next.is_open label ≡ true) × (next.is_unused label ≡ true)
+        → (HasFlow b (marking label flow) → HasFlow new next)
+        → IsQuiet b label
+        → IsQuiet new label
+    stays_quiet next label marked step quiet =
+        is_quiet new next (step (marks_quiet b flow was.has label quiet)) label marked
+
+    is_marked : (label : ℕ) → (marking label flow).is_unused label ≡ true
+    is_marked _ = grind_qf only
+
+    is_closed : (label : ℕ) (any : Flow) → (closing label any).is_open label ≡ false
+    is_closed _ _ = grind_qf only
+
+    never_dead : {next : Flow} (moves : Moves next) → b.is_reached ≡ true → StaysDead next moves
+    never_dead _ reached _ _ _ skipped = absurd (cc only (skipped.is_dead, reached))
+
+    after_plain :
+        ¬ (op.kind ≡ Kind.Label) × ¬ (op.kind ≡ Kind.EndLoop) × ¬ (op.kind ≡ Kind.Loop)
+        → b.is_reached ≡ true
+        → KeepsFlow b new
+        → IsMirrored old Is new (position + 1)
+    after_plain (no_label, no_end, no_loop) reached keeps =
+        let has = keeps flow was.has in
+        let moves : Moves flow = record {
+          has = has;
+          are_used = was.are_used;
+          only_closes = λ _ it. it;
+          stay_open = λ _ it _. it;
+          closes = λ label is_it. absurd (no_label (label_fields label op is_it).0);
+          quiet = λ label is_open quiet. inl (
+              stays_quiet (marking label flow) label (is_open, is_marked label)
+                (keeps (marking label flow)) quiet);
+        } in
+        same_loops flow moves (refl, refl) (ends_none no_end) (never_dead moves reached)
+          (starts_none no_loop)
+
+    after_jump :
+        is_jump_to op.c op ≡ true
+        → b.is_reached ≡ true
+        → JumpsTo b new op.c
+        → IsMirrored old Is new (position + 1)
+    after_jump jump reached jumps =
+        let kind = (jump_fields op.c op jump).0 in
+        let may : MayJump flow op.c =
+          let (to, how) = lands op.c position jump in
+          elim how [
+            | inl (is_it, later) ↦
+                inl (was.ahead op.c to (inl is_it) (omega only later), was.are_used op.c)
+            | inr starts ↦ inr (runs_at_jump op.c to jump starts reached)
+          ] in
+        let has = jumps flow may was.has in
+        let moves : Moves flow = record {
+          has = has;
+          are_used = was.are_used;
+          only_closes = λ _ it. it;
+          stay_open = λ _ it _. it;
+          closes = λ label is_it. absurd (grind_qf only (kind, (label_fields label op is_it).0));
+          quiet = λ label is_open quiet.
+              by_test (eqb op.c label)
+                (λ equal.
+                  let same : op.c ≡ label = grind_qf only equal in inr (rw (← same) jump, reached))
+                λ differs. inl (
+                  stays_quiet (marking label flow) label (is_open, is_marked label)
+                    (jumps (marking label flow) (elim may [
+                      | inl (ahead, used) ↦ inl (ahead, rw differs used)
+                      | inr running ↦ inr running
+                    ]))
+                    quiet);
+        } in
+        same_loops flow moves (refl, refl) (ends_none (grind_qf only kind))
+          (never_dead moves reached) (starts_none (grind_qf only kind))
+
+    after_bind :
+        op.kind ≡ Kind.Label
+        → Closes b new op.c × Ignores b new op.c
+        → IsMirrored old Is new (position + 1)
+    after_bind kind (closes, idly) =
+        let is_it : is_label op.c op ≡ true = rw kind (grind_qf only) in
+        let is_open = was.ahead op.c position (inl is_it) (omega only) in
+        let after : (label start : ℕ)
+            → IsAround old position label start
+            → AreAfter old op.c start =
+          λ label start (end, is_loop, (early, late)) from jump.
+            let differs : ¬ (position ≡ end) =
+              λ same. cc only (kind, (end_fields label op (rw same is_loop.ends)).0) in
+            shaped.loops_have_one_way_in label start end op.c from position is_loop jump is_it
+              (early, omega only (late, differs)) in
+        let from_inside : (it : Running) (from : ℕ)
+            → IsIn it flow.loops
+            → is_jump_to op.c (op_at (flat-specs-View-program_of b) from) ≡ true
+            → it.start < from =
+          λ it from listed jump.
+            let (start, around) = was.running it listed in
+            omega only (after_since b flow was.has op.c from is_open jump,
+              was.are_later op.c start it (listed, around.1.starts)
+                (is_open, after it.label start around)) in
+        let has = closes flow (is_open, from_inside) was.has in
+        let moves : Moves (closing op.c flow) = record {
+          has = has;
+          are_used = was.are_used;
+          only_closes = λ _ it. grind_qf only it;
+          stay_open = λ label it free.
+              let other : ¬ (label ≡ op.c) = λ same. free (inl (rw same is_it)) in
+              grind_qf only (it, other);
+          closes = λ label own. rw (← (label_fields label op own).1) (is_closed op.c flow);
+          quiet = λ label still quiet. inl (
+              stays_quiet (closing op.c (marking label flow)) label (still, is_marked label)
+                (closes (marking label flow) (is_open, from_inside)) quiet);
+        } in
+        same_loops (closing op.c flow) moves (refl, refl) (ends_none λ other. cc only (kind, other))
+          (λ label start (around, early) skipped.
+            let quiet =
+              skipped.are_quiet op.c is_open
+                (after label start (was_around label start early around)) in
+            let marked = marks_quiet b flow was.has op.c quiet in
+            rw (idly (marking op.c flow) (is_open, is_marked op.c) marked) skipped.is_dead)
+          (starts_none λ other. cc only (kind, other))
+
+    after_start :
+        op.kind ≡ Kind.Loop
+        → b.is_reached ≡ true
+        → Enters b new op.c
+        → IsMirrored old Is new (position + 1)
+    after_start kind reached enters =
+        let starts : StartsAt old op.c position = rw kind (grind_qf only) in
+        let is_open = was.ahead op.c position (inr starts) (omega only) in
+        let unaimed =
+          has_no_jump b flow was.has op.c is_open
+            (quiet_at_start op.c position is_open (are_inside op.c position starts, omega only)) in
+        let start = length b.ops in
+        let entered = entering op.c start flow in
+        let has = enters flow (is_open, unaimed) was.has in
+        let (since, has_since, waits) = delayed new entered has in
+        let next = record entered { since = since } in
+        let still_quiet : (label : ℕ)
+            → entered.is_open label ≡ true
+            → IsQuiet b label
+            → IsQuiet new label =
+          λ label still quiet.
+            stays_quiet (entering op.c start (marking label flow)) label (still, is_marked label)
+              (enters (marking label flow) (is_open, unaimed)) quiet in
+        let moves : Moves next = record {
+          has = has_since;
+          are_used = was.are_used;
+          only_closes = λ _ it. grind_qf only it;
+          stay_open = λ label it free.
+              let other : ¬ (label ≡ op.c) = λ same. free (inr (rw same starts)) in
+              grind_qf only (it, other);
+          closes = λ label own. absurd (cc only (kind, (label_fields label op own).0));
+          quiet = λ label still quiet. inl (still_quiet label still quiet);
+        } in
+        let is_here : (at : ℕ) → StartsAt old op.c at → at ≡ position =
+          λ at it. shaped.binds_once op.c at position (inr it) (inr starts) in
+        let no_end = ends_none λ other. cc only (kind, other) in
+        (next,
+          mirrors next moves (record {
+            are_later = λ label at it (listed, is_start) (still, after).
+                let was_open = moves.only_closes label still in
+                elim listed [
+                  | inl own ↦
+                      let here = is_here at (rw own at is_start) in
+                      let quiet =
+                        still_quiet label still
+                          (quiet_at_start label at was_open (after, omega only here)) in
+                      omega only
+                        ((waits label still).1 quiet, (has_begun new entered has it (inl own)).0)
+                  | inr outer ↦ omega only ((waits label still).0,
+                      was.are_later label at it (outer, is_start) (was_open, after))
+                ];
+            running = λ it. elim [
+              | inl own ↦
+                  let (end, is_it) = shaped.loops_end op.c position starts in
+                  let (first, again, early, _) = shaped.ends_once op.c end is_it.ends in
+                  (position, rw own (end, is_it, omega only (early, is_here first again.starts)))
+              | inr outer ↦
+                  let (at, around) = was.running it outer in
+                  (at, still_around it.label at (no_end it outer) around)
+            ];
+            in_order =
+                (λ it outer inner listed (is_outer, is_inner).
+                    let (at, around) = was.running it listed in
+                    omega only (around.2.0, is_here inner is_inner,
+                      shaped.binds_once it.label at outer (inr around.1.starts) (inr is_outer)),
+                  was.in_order);
+            around = λ label at around.
+                by_test (ltb at position)
+                  (λ before.
+                    let early : at < position = grind_qf only before in
+                    elim (was.around label at (was_around label at early around)) [
+                      | inl (it, listed, same) ↦ inl (it, inr listed, same)
+                      | inr skipped ↦ absurd (cc only (skipped.is_dead, reached))
+                    ])
+                  λ late.
+                    let here : at ≡ position = grind_qf only (late, around.2.0) in
+                    inl (_, inl refl, (loop_fields label op (rw here at around.1.starts)).1);
+          }))
+
+    after_end :
+        op.kind ≡ Kind.EndLoop
+        → IsAimed b op.c
+        → Leaves b new op.c × (new.is_reached ≡ b.is_reached)
+        → IsMirrored old Is new (position + 1)
+    after_end kind aimed (leaves, same_reach) = by_loops flow.loops refl
+      where
+        is_end : is_loop_end op.c op ≡ true
+        is_end = rw kind (grind_qf only)
+
+        own : (start : ℕ) × IsAround old position op.c start
+        own =
+            let (start, is_it, early, _) = shaped.ends_once op.c position is_end in
+            (start, (position, is_it, (early, omega only)))
+
+        only_end : (other : ℕ) → is_loop_end op.c (op_at old other) ≡ true → other ≡ position
+        only_end = (shaped.ends_once op.c position is_end).3
+
+        is_running : IsRunning old b flow op.c
+        is_running = elim (was.around op.c own.0 own.1) [
+          | inl running ↦ running
+          | inr skipped ↦ absurd (
+              aimed
+                (skipped.are_quiet op.c skipped.is_open (are_inside op.c own.0 own.1.1.starts)).0)
+        ]
+
+        by_loops :
+            (loops : List Running) → flow.loops ≡ loops → IsMirrored old Is new (position + 1)
+        by_loops [] none = absurd (rw none at is_running.1)
+        by_loops (top ∷ outer) listed =
+            let (before, in_order) = rw listed at was.in_order in
+            let (top_start, top_around) = was.running top (rw listed (inl refl)) in
+            let (end, is_own, _) = own.1 in
+            let is_top : top.label ≡ op.c =
+              let (it, is_in, same) = is_running in
+              elim (rw listed at is_in) [
+                | inl first ↦ rw (← first) same
+                | inr deeper ↦
+                    let (top_end, is_loop, (early, late)) = top_around in
+                    let sooner =
+                      before it own.0 top_start deeper (rw same is_own.starts, is_loop.starts) in
+                    absurd
+                      (elim (shaped.loops_nest op.c top.label own.0 end top_start top_end is_own
+                        is_loop sooner) [
+                          | inl past ↦ omega only (past, early, only_end end is_own.ends)
+                          | inr inside ↦ omega only (inside, late, only_end end is_own.ends)
+                        ])
+              ] in
+            let is_stack : flow.loops ≡ record { label = op.c; start = top.start } ∷ outer =
+              rw (← is_top) listed in
+            let next = record flow { loops = outer } in
+            let has = leaves flow top.start outer is_stack was.has in
+            let moves : Moves next = record {
+              has = has;
+              are_used = was.are_used;
+              only_closes = λ _ it. it;
+              stay_open = λ _ it _. it;
+              closes = λ label it. absurd (cc only (kind, (label_fields label op it).0));
+              quiet = λ label is_open quiet. inl (
+                  stays_quiet (record (marking label flow) { loops = outer }) label
+                    (is_open, is_marked label)
+                    (leaves (marking label flow) top.start outer is_stack) quiet);
+            } in
+            let deeper : (it : Running) → IsIn it outer → IsIn it flow.loops =
+              λ _ is_in. rw listed (inr is_in) in
+            (next,
+              mirrors next moves (record {
+                are_later = λ label at it (is_in, is_start).
+                    was.are_later label at it (deeper it is_in, is_start);
+                running = λ it is_in.
+                    let (at, around) = was.running it (deeper it is_in) in
+                    (at,
+                      still_around it.label at
+                        (λ ends_here.
+                          let same = (end_fields it.label op ends_here).1 in
+                          let starts = is_own.starts in
+                          omega only
+                            (before it own.0 own.0 is_in (rw (← same) starts, rw is_top starts)))
+                        around);
+                in_order = in_order;
+                around = λ label at around.
+                    let (other_end, is_loop, (after, late)) = around in
+                    let differs : ¬ (at ≡ position) = λ here.
+                      cc only (kind, (loop_fields label op (rw here at is_loop.starts)).0) in
+                    let early : at < position = omega only (after, differs) in
+                    elim (was.around label at (was_around label at early around)) [
+                      | inl (it, is_in, same) ↦ elim (rw listed at is_in) [
+                        | inl first ↦
+                            let is_same : label ≡ op.c = sym same ∙ rw first is_top in
+                            absurd
+                              (omega only (late, only_end other_end (rw is_same at is_loop.ends)))
+                        | inr inner ↦ inl (it, inner, same)
+                      ]
+                      | inr skipped ↦ inr (
+                          still_skipped next moves label at (is_loop.starts, early)
+                            (same_reach ∙ skipped.is_dead) skipped)
+                    ];
+              }))
+
+    after_redo :
+        ¬ (op.kind ≡ Kind.Label) × ¬ (op.kind ≡ Kind.EndLoop)
+        → b.is_reached ≡ true
+        → Redirects b new op
+        → IsMirrored old Is new (position + 1)
+    after_redo (no_label, no_end) reached redirects = by_kind op.kind refl
+      where
+        by_kind : (kind : Kind) → op.kind ≡ kind → IsMirrored old Is new (position + 1)
+        by_kind Kind.Loop is_it = after_start is_it reached (rw is_it at redirects)
+        by_kind Kind.Jump is_it =
+            after_jump (rw is_it (grind_qf only)) reached (rw is_it at redirects)
+        by_kind Kind.Branch is_it =
+            after_jump (rw is_it (grind_qf only)) reached (rw is_it at redirects)
+        by_kind _ is_it =
+            after_plain (no_label, no_end, rw is_it (cc only)) reached (rw is_it at redirects)
+
+    after_step : Steers b new op → IsMirrored old Is new (position + 1)
+    after_step (drops plain same) = after_drop plain same
+    after_step (passes others same) = after_pass others same
+    after_step (redoes others reached redirects) = after_redo others reached redirects
+    after_step (binds kind how) = after_bind kind how
+    after_step (ends kind aimed how) = after_end kind aimed how
+    after_step (has_no_loop kind unaimed same) = after_no_loop kind unaimed same
+
+  pub mirrors_next : (Was Is : ℕ → Type 0) (b new : Builder) (position : ℕ)
+      → ((from : ℕ) → from < position → Was from → Is from) × (b.is_reached ≡ true → Is position)
+      → IsMirrored old Was b position
+      → Steers b new (op_at old position)
+      → IsMirrored old Is new (position + 1)
+  mirrors_next Was Is b new position (stay, now) (flow, was) =
+      after_step Was Is b new flow position was stay now
+
+  pub revives : (Was : ℕ → Type 0) (b new : Builder) (position : ℕ)
+      → IsMirrored old Was b position
+      → Steers b new (op_at old position)
+      → Revives old Was b new position
+  revives _ _ _ _ _ (drops plain _) kind _ = absurd (cc only (rw kind at plain))
+  revives _ _ _ _ _ (passes (other, _) _) kind _ = absurd (other kind)
+  revives _ _ _ _ _ (redoes (other, _) _ _) kind _ = absurd (other kind)
+  revives _ b _ position (flow, was) (binds _ (_, idly)) kind (dead, alive) =
+      let label = (op_at old position).c in
+      let is_open = was.ahead label position (inl (rw kind (grind_qf only))) (omega only) in
+      elim (was.aimed label is_open) [
+        | inl quiet ↦
+            let marked = marks_quiet b flow was.has label quiet in
+            let same = idly (marking label flow) (is_open, grind_qf only) marked in
+            absurd (cc only (dead, rw same at alive))
+        | inr source ↦ source
+      ]
+  revives _ _ _ _ _ (ends other _ _) kind _ = absurd (cc only (kind, other))
+  revives _ _ _ _ _ (has_no_loop other _ _) kind _ = absurd (cc only (kind, other))
+
+  -- Nothing has been built that names a label.
+  pub mirrors_start : (Was : ℕ → Type 0) (b : Builder)
+      → Restarted b
+      → ((label at : ℕ) → Binds old at label → label < length b.targets)
+      → IsMirrored old Was b 1
+  mirrors_start _ b restarted exist =
+      let flow : Flow = record {
+        is_open = λ label. ltb label (length b.targets);
+        since = λ _. 0;
+        is_unused = λ _. false;
+        loops = [];
+      } in
+      let unused = record flow { is_unused = λ _. true } in
+      let quiet : (label : ℕ) → flow.is_open label ≡ true → IsQuiet b label = λ label is_open.
+        is_quiet b unused (restarted unused refl λ _ it. (grind_qf only it, refl)) label
+          (is_open, refl) in
+      let any = op_found old 0 _ shaped.starts_with_any in
+      (flow,
+        record {
+          has = restarted flow refl λ _ it. (grind_qf only it, refl);
+          are_used = λ _. refl;
+          ahead = λ label at bound _. grind_qf only (exist label at bound);
+          behind = λ label at is_it early.
+              let zero : at ≡ 0 = omega only early in absurd (cc only (rw (zero, any) at is_it));
+          aimed = λ label is_open. inl (quiet label is_open);
+          left_out = λ label _ _ is_open. quiet label is_open;
+          are_later = λ _ _ _ (never, _). absurd never;
+          running = λ _ never. absurd never;
+          in_order = tt;
+          around = λ label start (_, is_it, (early, _)).
+              let zero : start ≡ 0 = omega only early in
+              absurd (cc only (rw (zero, any) at is_it.starts));
+        })
+
+  pub mirrors_all :
+      {Was : ℕ → Type 0} (b : Builder) → IsMirrored old Was b (length old.ops) → HasFlow b finished
+  mirrors_all b (flow, was) =
+      is_finished b flow was.has (no_loops flow.loops refl) λ label at is_open aims.
+        let silent = has_no_jump b flow was.has label is_open in
+        silent
+          (never_aimed b flow _ label was is_open λ from jump.
+            let (to, how) = lands label from jump in
+            absurd (elim how [
+              | inl (is_it, _) ↦
+                  let kind = (label_fields label (op_at old to) is_it).0 in
+                  let inside = is_inside old to λ none. cc only (kind, none) in
+                  cc only (was.behind label to is_it inside, is_open)
+              | inr starts ↦
+                  let kind = (loop_fields label (op_at old to) starts).0 in
+                  let inside = is_inside old to λ none. cc only (kind, none) in
+                  silent (was.left_out label to (starts, inside) is_open) at aims
+            ]))
+          at aims
+    where
+      no_loops : (loops : List Running) → flow.loops ≡ loops → flow.loops ≡ []
+      no_loops [] none = none
+      no_loops (first ∷ _) listed =
+          let (_, (end, is_it, (_, late))) = was.running first (rw listed (inl refl)) in
+          let kind = (end_fields first.label (op_at old end) is_it.ends).0 in
+          absurd (omega only (late, is_inside old end λ none. cc only (kind, none)))

@@ -1,0 +1,113 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding the block that a pointer or a static's id names.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleDenotation.Coroutine use inside
+from RattleFunction.Proofs.Blocks use by_test, unknown_block
+from RattleLanguage.Bytes use in_range, is_inside, overlap, range
+from RattleLanguage.Options use any
+from RattleLanguage.Value use BlockId, Pointer
+from RattleMemory.Memory use Block, Memory, access, block_id, find_block, has_address
+from RattleMemory.Result use done, undefined
+from RattleThreads.Proofs.Sharing.Blocks use
+    block_at, block_cases, block_found_at, block_past, clear_of_holes
+from native.List use length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (memory : Memory) (pointer : Pointer) (size : ℕ) where
+  abbrev pub Spans : BlockId → Type 0
+  Spans block =
+      ((block_at memory block).live
+          && is_inside (range pointer.address size) (block_at memory block).addresses
+        ≡ true)
+      × (any (overlap (range pointer.address size)) (block_at memory block).holes ≡ false)
+
+  pub spans_has : (block : BlockId)
+      → Spans block
+      → (address : ℕ) → in_range (range pointer.address size) address ≡ true
+      → has_address (block_at memory block) address ≡ true
+  spans_has block spans address inside = grind_qf only (inside, spans.0,
+      clear_of_holes (block_at memory block).holes (range pointer.address size) address spans.1
+        inside)
+
+  pub access_cases :
+      ((block : BlockId) × (block_id pointer ≡ some block) × Spans block)
+      ⊎ (access memory pointer size ≡ undefined)
+  access_cases = by_id _ refl
+    where
+      by_id : (found : Option BlockId)
+          → block_id pointer ≡ found
+          → ((block : BlockId) × (block_id pointer ≡ some block) × Spans block)
+            ⊎ (access memory pointer size ≡ undefined)
+      by_id none no_block = inr (rw no_block)
+      by_id (some block) has_block = elim (block_cases memory block) [
+        | inr (missing, _, _) ↦ inr (rw (has_block, missing))
+        | inl (found, _) ↦
+            by_test
+              ((block_at memory block).live
+                && is_inside (range pointer.address size) (block_at memory block).addresses)
+              (λ within.
+                by_test (any (overlap (range pointer.address size)) (block_at memory block).holes)
+                  (λ broken. inr (rw (has_block, found, within, broken)))
+                  λ unbroken. inl (block, has_block, (within, unbroken)))
+              λ outside. inr (rw (has_block, found, outside))
+      ]
+
+  pub access_is : (block : BlockId)
+      → block_id pointer ≡ some block
+      → Spans block
+      → (access memory pointer size ≡ done (block, block_at memory block)) × block < length memory
+  access_is block has_block spans = elim (block_cases memory block) [
+    | inl (found, inside) ↦ (rw (has_block, found, spans.0, spans.1), inside)
+    | inr (_, unknown, _) ↦ absurd (false≢true (
+          sym
+            (λ i. (unknown i).live && is_inside (range pointer.address size) (unknown i).addresses)
+          ∙ spans.0))
+  ]
+
+-- The first block that passes a test, if any does.
+pub find_cases : (test : Block → Bool)
+    → test unknown_block ≡ false
+    → (memory : Memory) (first : BlockId)
+    → ((index : ℕ) × (find_block test first memory ≡ some (first + index, block_at memory index))
+        × (test (block_at memory index) ≡ true)
+        × ((earlier : ℕ) → earlier < index → test (block_at memory earlier) ≡ false))
+      ⊎ ((find_block test first memory ≡ none)
+          × ((index : ℕ) → test (block_at memory index) ≡ false))
+find_cases test fails [] _ = inr (refl, λ index. ap test (block_past [] index omega) ∙ fails)
+find_cases test fails (head ∷ rest) first =
+    let at_head = block_found_at (head ∷ rest) 0 refl in
+    let at_rest : (index : ℕ) → block_at (head ∷ rest) (suc index) ≡ block_at rest index =
+      λ index. grind_qf only (block_cases (head ∷ rest) (suc index), block_cases rest index) in
+    let picks : (passes : Bool)
+        → test head ≡ passes
+        → find_block test first (head ∷ rest)
+          ≡ cond passes (some (first, head)) (find_block test (first + 1) rest) =
+      λ _ known. ap (λ it. cond it (some (first, head)) (find_block test (first + 1) rest)) known in
+    by_test (test head)
+      (λ passes.
+        let same : first ≡ first + 0 = omega in
+        inl (0, picks true passes ∙ λ i. some (same i, sym at_head i), ap test at_head ∙ passes,
+          λ _ never. absurd (omega never)))
+      λ passed_by. elim (find_cases test fails rest (first + 1)) [
+        | inl (index, found, passes, is_first) ↦
+            let same : first + 1 + index ≡ first + suc index = omega in
+            inl (suc index,
+              picks false passed_by ∙ found ∙ λ i. some (same i, sym (at_rest index) i),
+              ap test (at_rest index) ∙ passes,
+              elim [
+                | zero ↦ λ _. ap test at_head ∙ passed_by
+                | suc earlier ↦ λ less. ap test (at_rest earlier) ∙ is_first earlier (omega less)
+              ])
+        | inr (missing, all_fail) ↦ inr (picks false passed_by ∙ missing,
+            elim [
+              | zero ↦ ap test at_head ∙ passed_by
+              | suc index ↦ ap test (at_rest index) ∙ all_fail index
+            ])
+      ]

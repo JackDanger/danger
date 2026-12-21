@@ -1,0 +1,744 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The items, the inference and the trait solver, and whatever else holds one of their types.
+//!
+//! Its invariant is that each of those is in range, and that each item they mention is there. A
+//! method that has no comment is that of `Items`, `Inference` or `Solver`.
+
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost { from Rattle.elaborate.specs.Internal.Drafting use IsWhole, open_count };
+ghost { from Rattle.elaborate.specs.Internal.Ends use ty_end };
+ghost {
+  from Rattle.elaborate.specs.Internal.Typing use
+    CanMake, Extends, Fits, HasAnyTy, HasCaptures, HasData, HasDefinition, HasDrafted, HasFunction,
+    HasGoal, HasGoals, HasHead, HasHeader, HasId, HasImpl, HasItem, HasLang, HasMembers, HasOwner,
+    HasTrait, HasTy, HasTys, InTable, Knowledge, NamesData, any_captures_terms, shared_terms
+};
+ghost { from Rattle.traits.specs.Solving use IsReady };
+ghost { from Rattle.typeck.specs.Closed use CanSolve };
+ghost { from Rattle.types.specs.Closure.Closed use Knows };
+ghost { from Rattle.types.specs.Known use AreEnough, IsIn, IsItem };
+ghost { from Rattle.types.specs.Ranges use count };
+ghost { from Rattle.types.types use head-Head as Head };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use length as vec_len };
+
+use crate::closures::captures::Captures;
+use crate::context::own::{OwnImpl, owner_of};
+use crate::draft::Draft;
+use base::{ItemId, SmallVec, Span};
+use limits::EffortConfig;
+use std::collections::HashSet;
+use std::marker::Model;
+use std::mem::replace;
+use std::sync::Arc;
+use traits::proved::Solver;
+use traits::{Mixing, Progress};
+use types::proved::Inference;
+use types::{
+    Access, Definition, Goal, Head, Impl, IntTy, Item, Items, LangItem, Level, Lifetime, Scalar,
+    Signature, Table, Trait, Ty, UnknownKind,
+};
+
+/// A closure, where it is written, and its body.
+pub(crate) type Drafted = (Arc<Captures>, Span, Draft);
+
+#[derive(Drop)]
+pub(crate) struct Known<'a> {
+    items: &'a Items,
+    solver: &'a Solver<'a>,
+    inference: Inference,
+    /// The item that is being elaborated.
+    header: &'a Item,
+    unit: Ty,
+    boolean: Ty,
+    index: Ty,
+    /// For each closure, once its body is drafted.
+    closures: Vec<Option<Arc<Captures>>>,
+    drafted: Vec<Drafted>,
+    /// Each closure and trait whose impl some body names.
+    wanted: Vec<(Arc<Captures>, LangItem)>,
+    /// The same, by the closure's type.
+    is_wanted: HashSet<(Ty, LangItem)>,
+    /// The statics of the constants that some body reads in place.
+    statics: Vec<Item>,
+    ghost invariant: {
+        let terms = count inference.table in
+          (solver.now.items.now ≡ items.now)
+          × IsIn items.now header.now
+          × Knows items.now inference.table
+          × IsReady solver.now inference
+          × (ty_end unit ≤ terms)
+          × (ty_end boolean ≤ terms)
+          × (ty_end index ≤ terms)
+          × (bound closures any_captures_terms ≤ terms)
+          × (bound drafted (λ x. shared_terms x.0) ≤ terms)
+          × (bound drafted (λ x. x.2.terms) ≤ terms)
+          × (bound drafted (λ x. open_count x.2) ≡ 0)
+          × (bound wanted (λ x. shared_terms x.0) ≤ terms)
+    },
+}
+
+impl<'a> Model for Known<'a> {
+    ghost Value = { Knowledge };
+
+    ghost Known = {
+        λ items solver inference header unit boolean index closures drafted wanted is_wanted statics. record {
+          items = items.now;
+          terms = count inference.table;
+          closures = vec_len closures;
+        }
+    };
+}
+
+impl<'a> Known<'a> {
+    /// It holds the inference until `give_back`.
+    pub fn new(
+        items: &'a Items,
+        solver: &'a traits::Solver<'a>,
+        lent: &mut types::Inference,
+        item: ItemId,
+        closure_count: usize,
+    ) -> Self
+        requires { CanSolve items.now solver.now.inner lent.old.inner × IsItem items.now item }
+        ensures {
+            (result.items ≡ items.now)
+            × (count lent.old.inner.table ≤ result.terms)
+            × (result.closures ≡ closure_count)
+        }
+    {
+        let mut inference = replace(&mut lent.inner, Inference::new());
+        Known {
+            items,
+            solver: solver.proved(),
+            header: items.known(item),
+            unit: inference.leaf(Head::Scalar(Scalar::Unit)),
+            boolean: inference.leaf(Head::Scalar(Scalar::Bool)),
+            index: inference.leaf(Head::Scalar(Scalar::Int(IntTy::Usize))),
+            inference,
+            closures: undrafted(closure_count),
+            drafted: Vec::new(),
+            wanted: Vec::new(),
+            is_wanted: HashSet::new(),
+            statics: Vec::new(),
+        }
+    }
+
+    pub fn give_back(self, lent: &mut types::Inference)
+        ensures { Knows self.items lent.new.inner.table }
+    {
+        let Known { inference, .. } = self;
+        lent.inner = inference;
+    }
+
+    pub fn limits(&self) -> &'a EffortConfig {
+        self.items.limits()
+    }
+
+    /// For a fact that should always hold, but isn't proved. The driver then refuses the item, so the
+    /// caller can go on with any value.
+    #[cold]
+    pub fn note_flaw(&self) {
+        self.inference.note_flaw();
+    }
+
+    // Items
+
+    pub fn inference(&self) -> &Inference {
+        &self.inference
+    }
+
+    pub fn items(&self) -> &'a Items {
+        self.items
+    }
+
+    pub fn header(&self) -> &'a Item
+        ensures { HasItem self.now result.now }
+    {
+        self.header
+    }
+
+    /// The impl that this function is in.
+    pub fn owner(&self) -> Option<OwnImpl<'a>>
+        ensures { IfSome result (HasOwner self.now) }
+    {
+        owner_of(self.items, self.header)
+    }
+
+    #[inline(always)]
+    pub fn lang(&self, lang: LangItem) -> Option<ItemId>
+        ensures { IfSome result (HasLang self.now lang) }
+    {
+        self.items.known_lang(lang)
+    }
+
+    pub fn find(&self, id: ItemId) -> Option<&'a Item>
+        ensures { IfSome result (λ it. HasItem self.now it.now) }
+    {
+        self.items.find_known(id)
+    }
+
+    pub fn item(&self, id: ItemId) -> &'a Item
+        requires { HasId self.now id }
+        ensures { HasItem self.now result.now × (result.now.path.id ≡ id) }
+    {
+        self.items.known(id)
+    }
+
+    pub fn literal(&self, id: ItemId) -> Option<u64>
+        requires { HasId self.now id }
+    {
+        self.item(id).literal()
+    }
+
+    pub fn definition(&self, id: ItemId) -> &'a Definition
+        requires { HasData self.now id }
+        ensures { HasDefinition self.now id result.now }
+    {
+        self.items.known_definition(id)
+    }
+
+    pub fn trait_of(&self, id: ItemId) -> &'a Trait
+        requires { HasTrait self.now id }
+        ensures { HasMembers self.now id result.now }
+    {
+        self.items.known_trait(id)
+    }
+
+    pub fn impl_of(&self, id: ItemId) -> &'a Impl
+        requires { HasImpl self.now id }
+        ensures { HasHeader self.now id result.now }
+    {
+        self.items.known_impl(id)
+    }
+
+    pub fn signature(&self, id: ItemId) -> &'a Signature
+        requires { HasFunction self.now id }
+    {
+        self.items.known_signature(id)
+    }
+
+    // Types
+
+    #[inline(always)]
+    pub fn unit(&self) -> Ty
+        ensures { HasTy self.now result }
+    {
+        self.unit
+    }
+
+    #[inline(always)]
+    pub fn boolean(&self) -> Ty
+        ensures { HasTy self.now result }
+    {
+        self.boolean
+    }
+
+    /// `usize`
+    #[inline(always)]
+    pub fn index(&self) -> Ty
+        ensures { HasTy self.now result }
+    {
+        self.index
+    }
+
+    #[inline(always)]
+    pub fn has(&self, ty: Ty) -> bool
+        ensures { IsTrue result → HasTy self.now ty }
+    {
+        self.inference.table().has(ty)
+    }
+
+    pub fn count(&self) -> u32
+        ensures { result ≡ self.now.terms }
+    {
+        self.inference.count()
+    }
+
+    #[inline(always)]
+    pub fn head(&self, ty: Ty) -> Head
+        requires { HasTy self.now ty }
+        ensures { HasHead self.now result }
+    {
+        self.inference.head(ty)
+    }
+
+    #[inline(always)]
+    pub fn children(&self, ty: Ty) -> &[Ty]
+        requires { HasTy self.now ty }
+        ensures { HasTys self.now result.now }
+    {
+        self.inference.children(ty)
+    }
+
+    /// A named type's item and arguments.
+    pub fn as_named(&self, ty: Ty) -> Option<(ItemId, SmallVec<Ty>)>
+        requires { HasTy self.now ty }
+        ensures {
+            IfSome result
+              (λ it. CanMake self.now (Head.Named it.0) (length it.1) × HasTys self.now it.1)
+        }
+    {
+        match self.inference.node(ty) {
+            (Head::Named(id), arguments) => Some((id, SmallVec::from_slice(arguments))),
+            _ => None,
+        }
+    }
+
+    // The next four read the entry itself, so they are for a type that `resolve` gave.
+
+    #[inline(always)]
+    pub fn head_at(&self, found: Ty) -> Head
+        requires { HasTy self.now found }
+        ensures { HasHead self.now result }
+    {
+        self.inference.table().head_at(found)
+    }
+
+    #[inline(always)]
+    pub fn children_at(&self, found: Ty) -> &[Ty]
+        requires { HasTy self.now found }
+        ensures { HasTys self.now result.now }
+    {
+        self.inference.table().children_at(found)
+    }
+
+    #[inline(always)]
+    pub fn lifetimes_at(&self, found: Ty) -> &[Lifetime]
+        requires { HasTy self.now found }
+    {
+        self.inference.table().lifetimes_at(found)
+    }
+
+    #[inline(always)]
+    pub fn levels_at(&self, found: Ty) -> &[Option<Level>] {
+        self.inference.table().levels(found)
+    }
+
+    #[inline(always)]
+    pub fn child(&self, ty: Ty, index: usize) -> Ty
+        requires { HasTy self.now ty }
+        ensures { HasTy self.now result }
+    {
+        self.inference.child(ty, index)
+    }
+
+    #[inline(always)]
+    pub fn pointee(&self, reference: Ty) -> Option<Ty>
+        requires { HasTy self.now reference }
+        ensures { HasAnyTy self.now result }
+    {
+        let (head, children) = self.inference.node(reference);
+        match head {
+            Head::Reference(_) => Some(children[0]),
+            _ => None,
+        }
+    }
+
+    /// Its element and its length.
+    #[inline(always)]
+    pub fn as_array(&self, ty: Ty) -> Option<(Ty, Ty)>
+        requires { HasTy self.now ty }
+        ensures { IfSome result (λ it. HasTy self.now it.0 × HasTy self.now it.1) }
+    {
+        let (head, children) = self.inference.node(ty);
+        match head {
+            Head::Array => Some((children[0], children[1])),
+            _ => None,
+        }
+    }
+
+    /// Its only argument, if it is this lang item.
+    pub fn argument_of(&self, lang: LangItem, ty: Ty) -> Option<Ty>
+        requires { NamesData lang × HasTy self.now ty }
+        ensures { HasAnyTy self.now result }
+    {
+        let (head, children) = self.inference.node(ty);
+        let Head::Named(id) = head else {
+            return None;
+        };
+        if id != self.lang(lang)? {
+            return None;
+        }
+        Some(children[0])
+    }
+
+    /// Its trait and its `Self`.
+    pub fn as_built_in(&self, witness: Ty) -> Option<(ItemId, Ty)>
+        requires { HasTy self.now witness }
+        ensures { IfSome result (λ it. HasTrait self.now it.0 × HasTy self.now it.1) }
+    {
+        let (head, children) = self.inference.node(witness);
+        match head {
+            Head::BuiltIn(trait_id) => Some((trait_id, children[0])),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn lifetimes(&self, ty: Ty) -> &[Lifetime]
+        requires { HasTy self.now ty }
+    {
+        self.inference.lifetimes(ty)
+    }
+
+    #[inline(always)]
+    pub fn levels(&self, ty: Ty) -> &[Option<Level>]
+        requires { HasTy self.now ty }
+    {
+        self.inference.levels(ty)
+    }
+
+    #[inline(always)]
+    pub fn resolve(&self, ty: Ty) -> Ty
+        requires { HasTy self.now ty }
+        ensures { HasTy self.now result }
+    {
+        self.inference.resolve(ty)
+    }
+
+    pub fn is_under_binder(&self, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        self.inference.is_under_binder(ty)
+    }
+
+    /// The body is then refused, so the caller can go on with any answer.
+    pub fn give_up(&self) {
+        self.inference.give_up();
+    }
+
+    pub fn limit_reached(&self) -> Option<limits::Limit> {
+        self.inference.limit_reached()
+    }
+
+    /// If it is, the body is refused.
+    pub fn is_too_large(&self, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        self.inference.is_too_large(ty, self.limits())
+    }
+
+    pub fn make(&mut self, head: Head, lifetimes: &[Lifetime], children: &[Ty]) -> Ty
+        requires { CanMake self.old head (length children.now) × HasTys self.old children.now }
+        ensures { Extends self.old self.new × HasTy self.new result }
+    {
+        self.inference.make(head, lifetimes, children)
+    }
+
+    pub fn make_with_levels(
+        &mut self,
+        head: Head,
+        lifetimes: &[Lifetime],
+        levels: &[Option<Level>],
+        children: &[Ty],
+    ) -> Ty
+        requires { CanMake self.old head (length children.now) × HasTys self.old children.now }
+        ensures { Extends self.old self.new × HasTy self.new result }
+    {
+        self.inference
+            .make_with_levels(head, lifetimes, levels, children)
+    }
+
+    pub fn tuple(&mut self, fields: &[Ty]) -> Ty
+        requires { HasTys self.old fields.now }
+        ensures { Extends self.old self.new × HasTy self.new result }
+    {
+        self.inference.tuple(fields)
+    }
+
+    pub fn tuple_rows(&self, ty: Ty) -> SmallVec<Ty>
+        requires { HasTy self.now ty }
+        ensures { HasTys self.now result }
+    {
+        self.inference.tuple_rows(ty)
+    }
+
+    pub fn rest_of_pointer(&self, pointer: Ty) -> Option<Ty>
+        requires { HasTy self.now pointer }
+        ensures { IfSome result (HasTy self.now) }
+    {
+        self.inference.rest_of_pointer(pointer)
+    }
+
+    pub fn rest_of_tuple(&self, ty: Ty) -> Option<Ty>
+        requires { HasTy self.now ty }
+        ensures { IfSome result (HasTy self.now) }
+    {
+        self.inference.rest_of_tuple(ty)
+    }
+
+    pub fn leaf(&mut self, head: Head) -> Ty
+        requires { CanMake self.old head 0 }
+        ensures { Extends self.old self.new × HasTy self.new result }
+    {
+        self.inference.leaf(head)
+    }
+
+    pub fn reference(&mut self, access: Access, pointee: Ty) -> Ty
+        requires { HasTy self.old pointee }
+        ensures { Extends self.old self.new × HasTy self.new result }
+    {
+        self.inference.reference(access, pointee)
+    }
+
+    pub fn raw_pointer(&mut self, is_mutable: bool, pointee: Ty) -> Ty
+        requires { HasTy self.old pointee }
+        ensures { Extends self.old self.new × HasTy self.new result }
+    {
+        self.inference.raw_pointer(is_mutable, pointee)
+    }
+
+    pub fn fresh(&mut self, kind: UnknownKind) -> Ty
+        ensures { Extends self.old self.new × HasTy self.new result }
+    {
+        self.inference.fresh(kind)
+    }
+
+    pub fn may_unify(&self, left: Ty, right: Ty) -> bool
+        requires { HasTy self.now left × HasTy self.now right }
+    {
+        self.inference.may_unify(left, right)
+    }
+
+    pub fn unify(&mut self, left: Ty, right: Ty) -> bool
+        requires { HasTy self.old left × HasTy self.old right }
+        ensures { Extends self.old self.new }
+    {
+        self.inference.unify(left, right)
+    }
+
+    pub fn instantiate(
+        &mut self,
+        item: &Item,
+        ty: Ty,
+        arguments: &[Ty],
+        goals: &mut Vec<Goal>,
+    ) -> Ty
+        requires {
+            HasItem self.old item.now
+            × InTable item.now.table ty
+            × HasTys self.old arguments.now
+            × HasGoals self.old goals.old
+            × AreEnough item.now arguments.now
+        }
+        ensures {
+            Extends self.old self.new × HasTy self.new result × HasGoals self.new goals.new
+        }
+    {
+        self.inference
+            .instantiate(item.table(), ty, arguments, goals)
+    }
+
+    /// The same, for a caller that can't show that it has all of the item's arguments.
+    pub fn instantiate_counting(
+        &mut self,
+        item: &Item,
+        ty: Ty,
+        arguments: &[Ty],
+        goals: &mut Vec<Goal>,
+    ) -> Ty
+        requires {
+            HasItem self.old item.now
+            × InTable item.now.table ty
+            × HasTys self.old arguments.now
+            × HasGoals self.old goals.old
+        }
+        ensures {
+            Extends self.old self.new × HasTy self.new result × HasGoals self.new goals.new
+        }
+    {
+        self.inference
+            .instantiate_counting(item, ty, arguments, goals)
+    }
+
+    pub fn require_bounds(&mut self, item: &Item, arguments: &[Ty], goals: &mut Vec<Goal>)
+        requires {
+            HasItem self.old item.now
+            × HasTys self.old arguments.now
+            × AreEnough item.now arguments.now
+            × HasGoals self.old goals.old
+        }
+        ensures { Extends self.old self.new × HasGoals self.new goals.new }
+    {
+        self.inference.require_bounds(item, arguments, goals);
+    }
+
+    // Traits
+
+    pub fn solve(&mut self, goal: Goal, more: &mut Vec<Goal>) -> Progress
+        requires { HasGoal self.old goal × HasGoals self.old more.old }
+        ensures { Extends self.old self.new × HasGoals self.new more.new }
+    {
+        self.solver.solve(&mut self.inference, goal, more)
+    }
+
+    pub fn witness(&mut self, trait_id: ItemId, ty: Ty) -> Option<Ty>
+        requires { HasTrait self.old trait_id × HasTy self.old ty }
+        ensures { Extends self.old self.new × HasAnyTy self.new result }
+    {
+        self.solver.witness(&mut self.inference, trait_id, ty)
+    }
+
+    pub fn library_drop(&mut self, witness: Ty) -> Option<Ty>
+        requires { HasTy self.old witness }
+        ensures { Extends self.old self.new × HasAnyTy self.new result }
+    {
+        self.solver.library_drop(&mut self.inference, witness)
+    }
+
+    pub fn dyn_bound(&mut self, object: Ty, trait_id: ItemId) -> Option<Ty>
+        requires { HasTy self.old object }
+        ensures { Extends self.old self.new }
+    {
+        self.solver.dyn_bound(&mut self.inference, object, trait_id)
+    }
+
+    pub fn has_finite_types(&mut self, witness: Ty) -> bool
+        requires { HasTy self.old witness }
+        ensures { Extends self.old self.new }
+    {
+        self.solver.has_finite_types(&mut self.inference, witness)
+    }
+
+    pub fn mixing_in(&mut self, witness: Ty) -> Option<Mixing>
+        requires { HasTy self.old witness }
+        ensures { Extends self.old self.new }
+    {
+        if !self.inference.has_named_impls() {
+            return None;
+        }
+        self.solver.mixing_in_impl(&mut self.inference, witness)
+    }
+
+    pub fn depends_on_lifetimes(&self, witness: Ty) -> bool
+        requires { HasTy self.now witness }
+    {
+        self.solver.depends_on_lifetimes(&self.inference, witness)
+    }
+
+    pub fn has_candidate(&self, trait_id: ItemId, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        self.solver.has_candidate(&self.inference, trait_id, ty)
+    }
+
+    pub fn assumes_of_compound(&self, trait_id: ItemId) -> bool {
+        self.solver.assumes_of_compound(trait_id)
+    }
+
+    pub fn is_overridden(&self, trait_id: ItemId, ty: Ty) -> bool
+        requires { HasTy self.now ty }
+    {
+        self.solver.is_overridden(&self.inference, trait_id, ty)
+    }
+
+    pub fn has_imports(&self) -> bool {
+        !self.solver.imported().is_empty()
+    }
+
+    pub fn has_named_impl(&self, witness: Ty) -> bool
+        requires { HasTy self.now witness }
+    {
+        traits::proved::named_impl_in(self.items, &self.inference, witness).is_some()
+    }
+
+    // Closures
+
+    pub fn closure_count(&self) -> usize {
+        self.closures.len()
+    }
+
+    pub fn has_closures(&self) -> bool {
+        !self.closures.is_empty()
+    }
+
+    /// It has none until its body is drafted.
+    pub fn captures(&self, closure: u32) -> Option<&Arc<Captures>>
+        ensures { IfSome result (λ it. HasCaptures self.now (it.now)) }
+    {
+        if closure as usize >= self.closures.len() {
+            return None;
+        }
+        match &self.closures[closure as usize] {
+            Some(it) => Some(it),
+            None => None,
+        }
+    }
+
+    /// A closure in a `finally` block is met once for each way out. The first counts.
+    pub fn add_closure(&mut self, index: u32, it: Arc<Captures>, span: Span, draft: Draft)
+        requires index { index < self.old.closures }
+        requires known { HasCaptures self.old (it) × Fits self.old draft × IsWhole draft }
+        ensures { Extends self.old self.new }
+    {
+        if self.closures[index as usize].is_none() {
+            self.closures[index as usize] = Some(it.clone());
+            self.drafted.push((it, span, draft));
+        }
+    }
+
+    /// The static of a constant that is read in place.
+    pub fn static_behind(&mut self, constant: ItemId) -> Option<ItemId>
+        ensures { self.new ≡ self.old }
+    {
+        if !self.items.is_read_in_place(self.items.find(constant)?) {
+            return None;
+        }
+        let id = constant.child(types::VALUE);
+        if !self.statics.iter().any(|it| it.id() == id) {
+            self.statics.push(self.items.static_behind(constant)?);
+        }
+        Some(id)
+    }
+
+    pub fn statics(&self) -> &[Item] {
+        &self.statics
+    }
+
+    pub fn take_drafted(&mut self) -> Vec<Drafted>
+        ensures { Extends self.old self.new × HasDrafted self.new result }
+    {
+        replace(&mut self.drafted, Vec::new())
+    }
+
+    /// Notes that a closure's impl of a trait has to be written.
+    pub fn want(&mut self, it: &Arc<Captures>, lang: LangItem)
+        requires { HasCaptures self.old (it.now) }
+        ensures { Extends self.old self.new }
+    {
+        if self.is_wanted.insert((it.closure, lang)) {
+            self.wanted.push((it.clone(), lang));
+        }
+    }
+
+    pub fn wanted(&self, position: usize) -> Option<(Arc<Captures>, LangItem)>
+        ensures {
+            IfSome result (λ it. HasCaptures self.now (it.0) × (position < 2 ^ usize_bits - 1))
+        }
+    {
+        let (it, lang) = self.wanted.get(position)?;
+        Some((it.clone(), *lang))
+    }
+
+    /// Even those of a long tuple.
+    pub fn tuple_fields(&self, tuple: Ty) -> SmallVec<Ty>
+        requires { HasTy self.now tuple }
+        ensures { HasTys self.now result }
+    {
+        self.inference.tuple_fields(tuple)
+    }
+}
+
+fn undrafted(count: usize) -> Vec<Option<Arc<Captures>>>
+    ensures { (bound result any_captures_terms ≡ 0) × (vec_len result ≡ count) }
+{
+    let mut closures = Vec::new();
+    for _ in 0..count {
+        closures.push(None);
+    }
+    closures
+}

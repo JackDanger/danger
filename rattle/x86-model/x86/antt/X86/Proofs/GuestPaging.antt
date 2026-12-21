@@ -1,0 +1,702 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The paging rules for guests: monotone in the profile, and equal to their interpreter.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat}
+use X86.Config.Choice.Choice.{earlyWalkFault, nestedFaultKeepsPage, spuriousPageFault}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Exec.EarlyReads.{ReadAhead-step, ReadAheadOracle}
+use X86.Exec.EarlyReads.ReadAheadOracle.{dirty, fill, guestFill, read, watch}
+use X86.Exec.GuestPaging.{
+  DirtyOracle, GuestDirtyOracle, GuestDirtyOracle-isNested, GuestFillOracle, GuestTlb-consult,
+  GuestTlb-fill, GuestTlb-resolve, GuestTlb-setDirty, GuestTlb-setNestedDirty, GuestTlb-translate,
+  GuestTlb-unwalked,
+}
+use X86.Exec.Paging.{TranslateOracle, WalkResult-page?, WalkResult-table?, guardThen}
+use X86.Exec.Paging.TranslateOracle.{cached, markRefused, nested, noWalk, placed}
+use X86.Init.{
+  Bool, List, Option, [], addNat, eqNat, false, inl, inr, modNat, none, refl, some, true,
+  if◌then◌else◌, ◌#◌, ◌++◌, ◌==◌, ◌↔◌, ◌∈◌, ◌∷◌, ◌≡◌, ◌⊎◌,
+}
+use X86.Machine.Guest.GuestPaging.{
+  GuestTlb-Fill, GuestTlb-Resolve, GuestTlb-SetDirty, GuestTlb-SetNestedDirty, GuestTlb-Translate,
+}
+use X86.Machine.Guest.GuestPaging.GuestTlb-Resolve.{
+  beyond, hit, largeApic, logFull, misplacedTable, stale, unnested, wideTable,
+}
+use X86.Machine.Guest.GuestTlb
+use X86.Machine.Guest.GuestTlb.{GuestTlb}
+use X86.Machine.Guest.GuestWalk.{
+  MemEvent-moved, MemEvent-tableAccess, NestedAccess, Translation-isPageFault,
+}
+use X86.Machine.Guest.NestedWalk
+use X86.Machine.Guest.NestedWalk.{NestedWalk}
+use X86.Machine.Memory.{MemEvent}
+use X86.Machine.Memory.MemEvent.{prefetch, walkRead, walkUpdate}
+use X86.Machine.Mmu
+use X86.Machine.Mmu.{Mmu}
+use X86.Machine.PageEntry.{PageEntry, PageLevel, eqPageLevel}
+use X86.Machine.ReadAhead
+use X86.Machine.ReadAhead.{ReadAhead}
+use X86.Machine.Tlb
+use X86.Machine.Tlb.{Tlb}
+use X86.Machine.Walk
+use X86.Machine.Walk.{Page, PhysFrame, Walk, WalkResult}
+use X86.Proofs.Basics.{
+  Always, always_bind, always_get?, always_if, always_none, always_some, and_left, and_right,
+  by_cases, by_option, get?_of_mem,
+}
+use X86.Proofs.Paging.{
+  Tlb-Fill-mono, Tlb-SetDirty-mono, Tlb-Translate-mono, Tlb-fill_iff, Tlb-mark_iff,
+  Tlb-translate_complete, Tlb-translate_sound, always_page?, always_provided, always_table?,
+  provided_true,
+}
+use X86.State.GuestSpace.{GuestUse, eqGuestUse}
+use X86.State.Paging
+use X86.State.Paging.{Paging}
+use X86.State.Translation.{Access, GuestAccess, Lookup, Lookup-linear?, Translation}
+use X86.State.Translation.Lookup.{linear}
+use X86.Std.List
+use X86.Std.Option
+use std.Path.{subst}
+
+module _ {p q : Profile} {cpu : CpuModel} {r : Paging} {g : GuestTlb} (le : Profile.Le p q) where
+  pub GuestTlb-Resolve-mono :
+      {isRam : PAddr → Bool} {site : GuestUse} {x : GuestAccess} {e : Option MemEvent}
+      {a : Translation}
+      → GuestTlb-Resolve p cpu isRam r g site x e a
+      → GuestTlb-Resolve q cpu isRam r g site x e a
+  GuestTlb-Resolve-mono (unnested h) = unnested h
+  GuestTlb-Resolve-mono (logFull w h1 h2) = logFull w h1 h2
+  GuestTlb-Resolve-mono (largeApic h) = largeApic h
+  GuestTlb-Resolve-mono (wideTable h) = wideTable h
+  GuestTlb-Resolve-mono (beyond w h1 h2) = beyond w h1 h2
+  GuestTlb-Resolve-mono (misplacedTable w tb h1 h2 h3) = misplacedTable w tb h1 h2 h3
+  GuestTlb-Resolve-mono (hit w pg h1 h2 h3) =
+      hit w pg h1 h2 (grind_qf (le nestedFaultKeepsPage true))
+  GuestTlb-Resolve-mono (GuestTlb-Resolve.fault w tb y cause h1 h2 h3) =
+      GuestTlb-Resolve.fault w tb y cause h1 h2 h3
+  GuestTlb-Resolve-mono (stale w cause h0 h1 h2) =
+      stale w cause (grind_qf (le spuriousPageFault true)) h1 h2
+
+  pub GuestTlb-Translate-mono :
+      {isRam : PAddr → Bool} {l : Lookup} {e : Option MemEvent} {a : Translation} {g' : GuestTlb}
+      → GuestTlb-Translate p cpu isRam r g l e a g'
+      → GuestTlb-Translate q cpu isRam r g l e a g'
+  GuestTlb-Translate-mono (GuestTlb-Translate.pageFault h1 h2) =
+      GuestTlb-Translate.pageFault (Tlb-Translate-mono le h1) h2
+  GuestTlb-Translate-mono (GuestTlb-Translate.nested x h1 h2 h3) =
+      GuestTlb-Translate.nested x h1 (GuestTlb-Resolve-mono h2) h3
+  GuestTlb-Translate-mono (GuestTlb-Translate.markRefused w tb y v pg a c h1 h2 h3 h4 h5 h6 h7) =
+      GuestTlb-Translate.markRefused w tb y v pg a c h1 h2 h3 h4 h5 h6 h7
+
+  pub GuestTlb-SetNestedDirty-mono : {x : GuestAccess} {m : MemEvent} {g' : GuestTlb}
+      → GuestTlb-SetNestedDirty p cpu r g x m g'
+      → GuestTlb-SetNestedDirty q cpu r g x m g'
+  GuestTlb-SetNestedDirty-mono (GuestTlb-SetNestedDirty.mark w tb pg y h1 h2 h3 h4 h5 h6 h7) =
+      GuestTlb-SetNestedDirty.mark w tb pg y h1 h2 h3 h4 h5 h6 h7
+  GuestTlb-SetNestedDirty-mono
+        (GuestTlb-SetNestedDirty.apart o w tb pg now y h0 h1 h2 h3 h4 h5 h6 h7 h8 h9) =
+      GuestTlb-SetNestedDirty.apart o w tb pg now y (le _ _ h0) h1 h2 h3 h4 h5 h6 h7 h8 h9
+
+  pub GuestTlb-Fill-mono :
+      {m : MemEvent} {g' : GuestTlb} → GuestTlb-Fill p cpu r g m g' → GuestTlb-Fill q cpu r g m g'
+  GuestTlb-Fill-mono (GuestTlb-Fill.guest h1 h2) = GuestTlb-Fill.guest (Tlb-Fill-mono le h1) h2
+  GuestTlb-Fill-mono (GuestTlb-Fill.extend w tb a y h1 h2 h3) =
+      GuestTlb-Fill.extend w tb a y h1 h2 (grind_qf (le earlyWalkFault true))
+  GuestTlb-Fill-mono (GuestTlb-Fill.setAccessed w tb a y h1 h2 h3 h4 h5) =
+      GuestTlb-Fill.setAccessed w tb a y h1 h2 h3 h4 h5
+  GuestTlb-Fill-mono (GuestTlb-Fill.tableDirty l x h1 h2 h3) =
+      GuestTlb-Fill.tableDirty l x h1 h2 (GuestTlb-SetNestedDirty-mono h3)
+
+  pub GuestTlb-SetDirty-mono : {l : Lookup} {n : Bool} {m : MemEvent} {g' : GuestTlb}
+      → GuestTlb-SetDirty p cpu r g l n m g'
+      → GuestTlb-SetDirty q cpu r g l n m g'
+  GuestTlb-SetDirty-mono (GuestTlb-SetDirty.guest h1 h2 h3) =
+      GuestTlb-SetDirty.guest (Tlb-Translate-mono le h1) h2 h3
+  GuestTlb-SetDirty-mono (GuestTlb-SetDirty.apart h1 h2) =
+      GuestTlb-SetDirty.apart (Tlb-SetDirty-mono le h1) h2
+  GuestTlb-SetDirty-mono (GuestTlb-SetDirty.nested x h1 h2) =
+      GuestTlb-SetDirty.nested x h1 (GuestTlb-SetNestedDirty-mono h2)
+
+module _ {p q : Profile} {cpu : CpuModel} {r : Paging} {u : Mmu} (le : Profile.Le p q) where
+  pub Mmu-Translate-mono :
+      {isRam : PAddr → Bool} {l : Lookup} {e : Option MemEvent} {a : Translation} {u' : Mmu}
+      → Mmu.Translate p cpu isRam r u l e a u'
+      → Mmu.Translate q cpu isRam r u l e a u'
+  Mmu-Translate-mono (Mmu.Translate.host h o) = Mmu.Translate.host (Tlb-Translate-mono le h) o
+  Mmu-Translate-mono (Mmu.Translate.guest h i) =
+      Mmu.Translate.guest (GuestTlb-Translate-mono le h) i
+
+  pub Mmu-Fill-mono : {m : MemEvent} {u' : Mmu} → Mmu.Fill p cpu r u m u' → Mmu.Fill q cpu r u m u'
+  Mmu-Fill-mono (Mmu.Fill.host h o) = Mmu.Fill.host (Tlb-Fill-mono le h) o
+  Mmu-Fill-mono (Mmu.Fill.guest h i) = Mmu.Fill.guest (GuestTlb-Fill-mono le h) i
+
+  pub Mmu-SetDirty-mono : {m : MemEvent} {l : Lookup} {n : Bool} {u' : Mmu}
+      → Mmu.SetDirty p cpu r u l n m u'
+      → Mmu.SetDirty q cpu r u l n m u'
+  Mmu-SetDirty-mono (Mmu.SetDirty.host h o) = Mmu.SetDirty.host (Tlb-SetDirty-mono le h) o
+  Mmu-SetDirty-mono (Mmu.SetDirty.guest h i) = Mmu.SetDirty.guest (GuestTlb-SetDirty-mono le h) i
+
+  pub ReadAhead-Step-mono :
+      {isRam : PAddr → Bool} {la : Bits 64} {acc : Access} {old : Option ReadAhead} {m : MemEvent}
+      {u' : Mmu} {x : ReadAhead}
+      → ReadAhead.Step p cpu isRam r la acc u old m u' x
+      → ReadAhead.Step q cpu isRam r la acc u old m u' x
+  ReadAhead-Step-mono (ReadAhead.Step.watch a level e h) = ReadAhead.Step.watch a level e h
+  ReadAhead-Step-mono (ReadAhead.Step.fill x e v h1 h2) =
+      ReadAhead.Step.fill x e v h1 (Mmu-Fill-mono h2)
+  ReadAhead-Step-mono (ReadAhead.Step.dirty x e v h1 h2) =
+      ReadAhead.Step.dirty x e v h1 (Mmu-SetDirty-mono h2)
+  ReadAhead-Step-mono (ReadAhead.Step.read x w b a values missed code h1 h2 h3) =
+      ReadAhead.Step.read x w b a values missed code h1 h2 h3
+
+module _ (w : NestedWalk) (x : GuestAccess) (site : GuestUse) where
+  refusal_of_table :
+      (tb : PhysFrame) → w.result ≡ WalkResult.table tb → NestedWalk.faultCause w x site ≡ none
+  unfolding NestedWalk.faultCause
+  refusal_of_table tb h = by_cases (List.contains w.settled site) (λ c. rw c) λ c. rw (c, h)
+
+  refusal_of_page : (pg : Page)
+      → w.result ≡ WalkResult.page pg
+      → NestedWalk.allows w x ≡ true
+      → NestedWalk.faultCause w x site ≡ none
+  unfolding NestedWalk.faultCause
+  refusal_of_page pg h a = by_cases (List.contains w.settled site) (λ c. rw c) λ c. rw (c, a, h)
+
+  serves_always : (f : WalkResult)
+      → Always
+          (λ pg. (f ≡ WalkResult.page pg) × (NestedWalk.allows (record w { result = f }) x ≡ true))
+          (NestedWalk.serves (record w { result = f }) x)
+  unfolding NestedWalk.serves
+  serves_always (WalkResult.page pg) =
+      always_if _ _ _ (λ c. always_some (refl, and_right _ _ (and_left _ _ c))) λ _. always_none
+  serves_always _ = always_none
+
+  pub GuestTlb-serves_some : (pg : Page)
+      → NestedWalk.serves w x ≡ some pg
+      → (w.result ≡ WalkResult.page pg) × (NestedWalk.faultCause w x site ≡ none)
+  GuestTlb-serves_some pg h =
+      let y = (serves_always w.result).holds pg h in (y.0, refusal_of_page pg y.0 y.1)
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (g : GuestTlb) where
+  allowed_always : (site : GuestUse) (x : GuestAccess) (w : NestedWalk) (f : WalkResult)
+      → record w { result = f } ∈ GuestTlb.lookup g r x.address
+      → NestedWalk.faultCause (record w { result = f }) x site ≡ none
+      → Always
+          (λ a. GuestTlb-Resolve p cpu isRam r g site x none a)
+          (GuestTlb-consult p isRam r site x (record w { result = f }))
+  unfolding GuestTlb-consult
+  allowed_always site x w (WalkResult.table tb) held h =
+      rw h (always_provided _ _ λ c. misplacedTable _ tb held refl grind_qf)
+  allowed_always site x w _ held h =
+      rw h (always_bind _ _ λ pg s. always_provided _ _ (hit _ pg held s))
+
+  consult_always : (site : GuestUse) (x : GuestAccess) (w : NestedWalk)
+      → w ∈ GuestTlb.lookup g r x.address
+      → Always
+          (λ a. GuestTlb-Resolve p cpu isRam r g site x none a)
+          (GuestTlb-consult p isRam r site x w)
+  unfolding GuestTlb-consult
+  consult_always site x w held =
+      by_option (NestedWalk.faultCause w x site) (allowed_always site x w w.result held)
+        λ cause refused. rw refused (always_provided _ _ λ h. stale w cause h held refused)
+
+  unwalked_always : (site : GuestUse) (x : GuestAccess) (o : Option NestedWalk)
+      → NestedWalk.root r ≡ o
+      → Always (λ a. GuestTlb-Resolve p cpu isRam r g site x none a) (GuestTlb-unwalked isRam r x o)
+  unfolding GuestTlb-unwalked
+  unwalked_always site x none off = always_some (unnested off)
+  unwalked_always site x (some root) on = always_provided _ _ λ h. beyond root on grind_qf
+
+  resolve_always : (y : PageEntry) (site : GuestUse) (x : GuestAccess) (c : TranslateOracle)
+      → Always
+          (λ z. GuestTlb-Resolve p cpu isRam r g site x z.0 z.1)
+          (GuestTlb-resolve p cpu isRam r g y site x c)
+  unfolding GuestTlb-resolve
+  resolve_always y site x noWalk =
+      always_bind _ _ λ a h. always_some ((unwalked_always site x _ refl).holds a h)
+  resolve_always y site x (cached k) =
+      always_get? _ k _
+        λ w held. always_bind _ _ λ a h. always_some ((consult_always site x w held).holds a h)
+  resolve_always y site x (TranslateOracle.fault k) = always_get? _ k _ λ w held.
+      always_table? _ _ λ tb found.
+        always_bind _ _
+          λ cause refused. always_some (GuestTlb-Resolve.fault w tb y cause held found refused)
+  resolve_always y site x (TranslateOracle.logFull k) =
+      always_get? _ k _ λ w held. always_provided _ _ (logFull w held)
+  resolve_always y site x TranslateOracle.largeApic = always_provided _ _ λ h. largeApic h
+  resolve_always y site x TranslateOracle.wideTable = always_provided _ _ λ h. wideTable h
+  resolve_always y site x _ = always_none
+
+  resolve_complete : {site : GuestUse} {x : GuestAccess} {e : Option MemEvent} {a : Translation}
+      → GuestTlb-Resolve p cpu isRam r g site x e a
+      → (y : PageEntry) × (c : TranslateOracle) × (GuestTlb-resolve p cpu isRam r g y site x c
+          ≡ some (e, a))
+  unfolding GuestTlb-resolve GuestTlb-consult GuestTlb-unwalked WalkResult-table? guardThen
+  resolve_complete (unnested h) = (0 # 64, noWalk, rw h)
+  resolve_complete (logFull w h1 h2) =
+      let k = get?_of_mem h1 in (0 # 64, TranslateOracle.logFull k.0, rw (k.1, h2))
+  resolve_complete (largeApic h) = (0 # 64, TranslateOracle.largeApic, rw h)
+  resolve_complete (wideTable h) = (0 # 64, TranslateOracle.wideTable, rw h)
+  resolve_complete (beyond root h1 h2) = (0 # 64, noWalk, rw (h1, h2))
+  resolve_complete {site} {x} (misplacedTable w tb held h2 h3) =
+      let k = get?_of_mem held in
+      (0 # 64, cached k.0, rw (k.1, refusal_of_table w x site tb h2, h2, h3))
+  resolve_complete {site} {x} (hit w pg held h2 h3) =
+      let k = get?_of_mem held in
+      let s = GuestTlb-serves_some w x site pg h2 in
+      (0 # 64, cached k.0, simp (k.1, s.1, s.0, h2, h3))
+  resolve_complete (GuestTlb-Resolve.fault w tb y cause held h2 h3) =
+      let k = get?_of_mem held in (y, TranslateOracle.fault k.0, rw (k.1, h3, h2))
+  resolve_complete (stale w cause h0 held h2) =
+      let k = get?_of_mem held in (0 # 64, cached k.0, rw (k.1, h2, h0))
+
+  pub GuestTlb-resolve_iff :
+      (site : GuestUse) (x : GuestAccess) (e : Option MemEvent) (a : Translation)
+      → GuestTlb-Resolve p cpu isRam r g site x e a ↔ (
+          (y : PageEntry) × (c : TranslateOracle) × (GuestTlb-resolve p cpu isRam r g y site x c
+            ≡ some (e, a)))
+  GuestTlb-resolve_iff site x e a =
+      (resolve_complete, λ h. (resolve_always h.0 site x h.1).holds (e, a) h.2)
+
+  placed_fault : {la : Bits 64} {acc : Access} {e e' : Option MemEvent} {t : Tlb} (a : Translation)
+      → Tlb.Translate p cpu isRam r la acc (GuestTlb.walks g r) e a t
+      → e' ∈ GuestTlb.placesOf g r (GuestTlb.nestedAccesses g cpu r (linear la acc)) e
+      → Translation-isPageFault a ≡ true
+      → GuestTlb-Translate p cpu isRam r g (linear la acc) e' a (GuestTlb.setWalks g r t)
+  unfolding Translation-isPageFault
+  placed_fault (Translation.pageFault cause) h1 h2 h3 = GuestTlb-Translate.pageFault h1 h2
+  placed_fault _ h1 h2 h3 = absurd cc
+
+  translate_always : (y : PageEntry) (l : Lookup) (c : TranslateOracle)
+      → Always
+          (λ z. GuestTlb-Translate p cpu isRam r g l z.0 z.1 z.2)
+          (GuestTlb-translate p cpu isRam r g y l c)
+  unfolding GuestTlb-translate Lookup-linear?
+  translate_always y (linear la acc) (placed c k) = always_bind _ _ λ z h. always_get? _ k _ λ m at.
+      always_provided _ _
+        (placed_fault z.1 (Tlb-translate_sound p cpu isRam r la acc _ y c z.0 z.1 z.2 h) at)
+  translate_always y l (nested j c) = always_get? _ j _ λ x needed. always_bind _ _ λ z h.
+      always_provided _ _ (GuestTlb-Translate.nested x needed ((resolve_always y _ _ c).holds z h))
+  translate_always y (linear la acc) (markRefused j k) = always_get? _ j _ λ w held.
+      always_table? _ _ λ tb found. always_get? _ k _ λ v through. always_bind _ _ λ pg reads.
+        always_bind _ _ λ cause refused. always_provided _ _ λ must.
+          GuestTlb-Translate.markRefused w tb y v pg _ cause held found must refl through reads
+            refused
+  translate_always y l c = always_none
+
+  translate_complete : {l : Lookup} {e : Option MemEvent} {a : Translation} {g' : GuestTlb}
+      → GuestTlb-Translate p cpu isRam r g l e a g'
+      → (y : PageEntry) × (c : TranslateOracle) × (GuestTlb-translate p cpu isRam r g y l c
+          ≡ some (e, a, g'))
+  unfolding GuestTlb-translate Lookup-linear? Translation-isPageFault WalkResult-table? guardThen
+  translate_complete (GuestTlb-Translate.pageFault {la} {acc} h1 h2) =
+      let c = Tlb-translate_complete p cpu isRam r la acc _ h1 in
+      let k = get?_of_mem h2 in (c.0, placed c.1 k.0, rw (c.2, k.1))
+  translate_complete (GuestTlb-Translate.nested x h1 h2 h3) =
+      let c = resolve_complete h2 in
+      let k = get?_of_mem h1 in (c.0, nested k.0 c.1, rw (k.1, c.2, h3))
+  translate_complete (GuestTlb-Translate.markRefused w tb y v pg a c h1 h2 h3 h4 h5 h6 h7) =
+      let j = get?_of_mem h1 in
+      let k = get?_of_mem h5 in (y, markRefused j.0 k.0, simp (j.1, h2, ← h4, k.1, h6, h7, h3))
+
+  pub GuestTlb-translate_iff : (l : Lookup) (e : Option MemEvent) (a : Translation) (g' : GuestTlb)
+      → GuestTlb-Translate p cpu isRam r g l e a g' ↔ (
+          (y : PageEntry) × (c : TranslateOracle) × (GuestTlb-translate p cpu isRam r g y l c
+            ≡ some (e, a, g')))
+  GuestTlb-translate_iff l e a g' =
+      (translate_complete, λ h. (translate_always h.0 l h.1).holds (e, a, g') h.2)
+
+module _ (p : Profile) (cpu : CpuModel) (r : Paging) (g : GuestTlb) where
+  dirty_always : (y : PageEntry) (x : GuestAccess) (c : DirtyOracle)
+      → Always
+          (λ z. GuestTlb-SetNestedDirty p cpu r g x z.0 z.1)
+          (GuestTlb-setNestedDirty p cpu r g y x c)
+  unfolding GuestTlb-setNestedDirty
+  dirty_always y x (DirtyOracle.mark k) = always_get? _ k _ λ w held. always_table? _ _ λ tb found.
+      always_page? _ _ λ pg leaf. always_provided _ _ λ h.
+        GuestTlb-SetNestedDirty.mark w tb pg y held found grind_qf grind_qf leaf grind_qf
+          (and_right _ _ h)
+  dirty_always y x (DirtyOracle.apart j k) = always_get? _ j _ λ old oldHeld.
+      always_page? _ _ λ pg oldFound. always_get? _ k _ λ w held. always_table? _ _ λ tb found.
+        always_page? _ _ λ now leaf. always_provided _ _ λ h.
+          GuestTlb-SetNestedDirty.apart old w tb pg now y grind_qf oldHeld oldFound grind_qf
+            grind_qf held found grind_qf (and_right _ _ h) leaf
+
+  dirty_complete : {x : GuestAccess} {m : MemEvent} {g' : GuestTlb}
+      → GuestTlb-SetNestedDirty p cpu r g x m g'
+      → (y : PageEntry) × (c : DirtyOracle) × (GuestTlb-setNestedDirty p cpu r g y x c
+          ≡ some (m, g'))
+  unfolding GuestTlb-setNestedDirty WalkResult-table? WalkResult-page? guardThen
+  dirty_complete (GuestTlb-SetNestedDirty.mark w tb pg y held h2 h3 h4 h5 h6 h7) =
+      let k = get?_of_mem held in (y, DirtyOracle.mark k.0, simp (k.1, h5, h2, h7, h3, h4, h6))
+  dirty_complete
+        (GuestTlb-SetNestedDirty.apart o w tb pg now y h0 oldHeld h2 h3 h4 held h6 h7 h8 h9) =
+      let j = get?_of_mem oldHeld in
+      let k = get?_of_mem held in
+      (y, DirtyOracle.apart j.0 k.0, simp (j.1, k.1, h2, h9, h6, h0, h3, h4, h7, h8))
+
+  pub GuestTlb-dirty_iff : (x : GuestAccess) (m : MemEvent) (g' : GuestTlb)
+      → GuestTlb-SetNestedDirty p cpu r g x m g' ↔ (
+          (y : PageEntry) × (c : DirtyOracle) × (GuestTlb-setNestedDirty p cpu r g y x c
+            ≡ some (m, g')))
+  GuestTlb-dirty_iff x m g' = (dirty_complete, λ h. (dirty_always h.0 x h.1).holds (m, g') h.2)
+
+  fill_always : (y : PageEntry) (c : GuestFillOracle)
+      → Always (λ z. GuestTlb-Fill p cpu r g z.0 z.1) (GuestTlb-fill p cpu r g y c)
+  unfolding GuestTlb-fill
+  fill_always y (GuestFillOracle.guest c k) = always_bind _ _ λ z h.
+      always_get? _ k _
+        λ m at. always_some (GuestTlb-Fill.guest ((Tlb-fill_iff p cpu r _ z.0 z.1).1 (y, c, h)) at)
+  fill_always y (GuestFillOracle.extend k a) = always_get? _ k _ λ w held.
+      always_table? _ _ λ tb found. always_provided _ _ (GuestTlb-Fill.extend w tb a y held found)
+  fill_always y (GuestFillOracle.setAccessed k a) = always_get? _ k _ λ w held.
+      always_table? _ _ λ tb found.
+        always_provided _ _
+          λ h. GuestTlb-Fill.setAccessed w tb a y held found grind_qf grind_qf grind_qf
+  fill_always y (GuestFillOracle.tableDirty l j k) = always_get? _ j _ λ x used.
+      always_bind _ _ λ z h.
+        always_provided _ _
+          λ table. GuestTlb-Fill.tableDirty l x used table ((dirty_always y x k).holds z h)
+
+  fill_complete : {m : MemEvent} {g' : GuestTlb}
+      → GuestTlb-Fill p cpu r g m g'
+      → (y : PageEntry) × (c : GuestFillOracle) × (GuestTlb-fill p cpu r g y c ≡ some (m, g'))
+  unfolding GuestTlb-fill WalkResult-table? guardThen
+  fill_complete (GuestTlb-Fill.guest h1 h2) =
+      let c = (Tlb-fill_iff p cpu r _ _ _).0 h1 in
+      let k = get?_of_mem h2 in (c.0, GuestFillOracle.guest c.1 k.0, rw (c.2, k.1))
+  fill_complete (GuestTlb-Fill.extend w tb a y held h2 h3) =
+      let k = get?_of_mem held in (y, GuestFillOracle.extend k.0 a, simp (k.1, h2, h3))
+  fill_complete (GuestTlb-Fill.setAccessed w tb a y held h2 h3 h4 h5) =
+      let k = get?_of_mem held in (y, GuestFillOracle.setAccessed k.0 a, simp (k.1, h2, h3, h4, h5))
+  fill_complete (GuestTlb-Fill.tableDirty l x h1 h2 h3) =
+      let c = dirty_complete h3 in
+      let j = get?_of_mem h1 in (c.0, GuestFillOracle.tableDirty l j.0 c.1, rw (j.1, c.2, h2))
+
+  pub GuestTlb-fill_iff : (m : MemEvent) (g' : GuestTlb)
+      → GuestTlb-Fill p cpu r g m g'
+        ↔ ((y : PageEntry) × (c : GuestFillOracle) × (GuestTlb-fill p cpu r g y c ≡ some (m, g')))
+  GuestTlb-fill_iff m g' = (fill_complete, λ h. (fill_always h.0 h.1).holds (m, g') h.2)
+
+  mark_always : (y : PageEntry) (l : Lookup) (c : GuestDirtyOracle)
+      → Always
+          (λ z. GuestTlb-SetDirty p cpu r g l (GuestDirtyOracle-isNested c) z.0 z.1)
+          (GuestTlb-setDirty p cpu r g y l c)
+  unfolding GuestDirtyOracle-isNested GuestTlb-setDirty Lookup-linear?
+  mark_always y (linear la acc) (GuestDirtyOracle.guest c k) = always_bind _ _ λ z h.
+      always_bind _ _ λ e event. always_get? _ k _ λ m at. always_provided _ _ λ passed.
+        GuestTlb-SetDirty.guest
+          (subst (λ o. Tlb.Translate p cpu (λ _. true) r la acc (GuestTlb.walks g r) o z.1 z.2)
+            event (Tlb-translate_sound p cpu (λ _. true) r la acc _ y c z.0 z.1 z.2 h))
+          at grind_qf
+  mark_always y (linear la acc) (GuestDirtyOracle.apart i j k) = always_bind _ _ λ z h.
+      always_get? _ k _ λ m at.
+        always_some
+          (GuestTlb-SetDirty.apart ((Tlb-mark_iff p cpu r la acc _ z.0 z.1).1 (y, i, j, h)) at)
+  mark_always y l (GuestDirtyOracle.nested j k) = always_get? _ j _ λ x used. record {
+    holds = λ z h. GuestTlb-SetDirty.nested x used ((dirty_always y x k).holds z h);
+  }
+  mark_always y l c = always_none
+
+  mark_complete : {l : Lookup} {n : Bool} {m : MemEvent} {g' : GuestTlb}
+      → GuestTlb-SetDirty p cpu r g l n m g'
+      → (y : PageEntry) × (c : GuestDirtyOracle) × (GuestDirtyOracle-isNested c ≡ n)
+        × (GuestTlb-setDirty p cpu r g y l c ≡ some (m, g'))
+  unfolding GuestDirtyOracle-isNested GuestTlb-setDirty Lookup-linear? guardThen
+  mark_complete (GuestTlb-SetDirty.guest {la} {acc} h1 h2 h3) =
+      let c = Tlb-translate_complete p cpu (λ _. true) r la acc _ h1 in
+      let k = get?_of_mem h2 in (c.0, GuestDirtyOracle.guest c.1 k.0, refl, rw (c.2, k.1, h3))
+  mark_complete (GuestTlb-SetDirty.apart {la} {acc} h1 h2) =
+      let c = (Tlb-mark_iff p cpu r la acc _ _ _).0 h1 in
+      let k = get?_of_mem h2 in (c.0, GuestDirtyOracle.apart c.1 c.2 k.0, refl, rw (c.3, k.1))
+  mark_complete (GuestTlb-SetDirty.nested x h1 h2) =
+      let c = dirty_complete h2 in
+      let j = get?_of_mem h1 in (c.0, GuestDirtyOracle.nested j.0 c.1, refl, rw (j.1, c.2))
+
+  pub GuestTlb-mark_iff : (l : Lookup) (n : Bool) (m : MemEvent) (g' : GuestTlb)
+      → GuestTlb-SetDirty p cpu r g l n m g' ↔ (
+          (y : PageEntry) × (c : GuestDirtyOracle) × (GuestDirtyOracle-isNested c ≡ n)
+          × (GuestTlb-setDirty p cpu r g y l c ≡ some (m, g')))
+  GuestTlb-mark_iff l n m g' =
+      (mark_complete, λ h. rw (← h.2) ((mark_always h.0 l h.1).holds (m, g') h.3))
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (la : Bits 64)
+    (acc : Access) (u : Mmu) (old : Option ReadAhead) where
+  ahead_always : (c : ReadAheadOracle)
+      → Always
+          (λ y. ReadAhead.Step p cpu isRam r la acc u old y.0 y.1 y.2)
+          (ReadAhead-step p cpu isRam r la acc u old c)
+  unfolding ReadAhead-step
+  ahead_always (watch k e) =
+      always_get? _ k _ λ x next. always_some (ReadAhead.Step.watch x.0 x.1 e next)
+  ahead_always (fill e a) = always_bind _ _ λ x watching. always_bind _ _ λ y h.
+      always_provided _ _ λ o.
+        ReadAhead.Step.fill x y.0 _ watching
+          (Mmu.Fill.host ((Tlb-fill_iff p cpu r _ y.0 y.1).1 (e, a, h)) grind_qf)
+  ahead_always (guestFill e a) = always_bind _ _ λ x watching. always_bind _ _ λ y h.
+      always_provided _ _ λ i.
+        ReadAhead.Step.fill x y.0 _ watching
+          (Mmu.Fill.guest ((fill_always p cpu r _ e a).holds y h) i)
+  ahead_always (dirty e a) = always_bind _ _ λ x watching. always_bind _ _ λ y h.
+      always_provided _ _ λ i. ReadAhead.Step.dirty x y.0 _ watching (
+        Mmu.SetDirty.guest
+          ((GuestTlb-mark_iff p cpu r _ _ true y.0 y.1).1 (e, a, and_right _ _ i, h))
+          (and_left _ _ i))
+  ahead_always (read k b values missed code) = always_bind _ _ λ x watching.
+      always_get? _ k _ λ a target.
+        always_provided _ _
+          λ h. ReadAhead.Step.read x a.0 b a.1 values missed code watching target h
+
+  ahead_complete : {m : MemEvent} {u' : Mmu} {x : ReadAhead}
+      → ReadAhead.Step p cpu isRam r la acc u old m u' x
+      → (c : ReadAheadOracle) × (ReadAhead-step p cpu isRam r la acc u old c ≡ some (m, u', x))
+  unfolding ReadAhead-step
+  ahead_complete (ReadAhead.Step.watch a level e next) =
+      let k = get?_of_mem next in (watch k.0 e, rw k.1)
+  ahead_complete (ReadAhead.Step.fill x e v watching (Mmu.Fill.host h o)) =
+      let k = (Tlb-fill_iff p cpu r _ _ _).0 h in
+      (fill k.0 k.1, rw (watching, k.2) (provided_true _ _ grind_qf))
+  ahead_complete (ReadAhead.Step.fill x e v watching (Mmu.Fill.guest h i)) =
+      let k = fill_complete p cpu r _ h in
+      (guestFill k.0 k.1, rw (watching, k.2) (provided_true _ _ i))
+  ahead_complete (ReadAhead.Step.dirty x e v watching (Mmu.SetDirty.guest h i)) =
+      let k = mark_complete p cpu r _ h in
+      (dirty k.0 k.1, rw (watching, k.3) (provided_true _ _ (rw i k.2)))
+  ahead_complete (ReadAhead.Step.read x w b a values missed code watching target h) =
+      let k = get?_of_mem target in
+      (read k.0 b values missed code, rw (watching, k.1) (provided_true _ _ h))
+
+  pub ReadAhead-step_iff : (m : MemEvent) (u' : Mmu) (x : ReadAhead)
+      → ReadAhead.Step p cpu isRam r la acc u old m u' x
+        ↔ ((c : ReadAheadOracle) × (ReadAhead-step p cpu isRam r la acc u old c ≡ some (m, u', x)))
+  ReadAhead-step_iff m u' x = (ahead_complete, λ h. (ahead_always h.0).holds (m, u', x) h.1)
+
+-- Outside guests these are the rules of `Tlb`.
+module _ {p : Profile} {cpu : CpuModel} {r : Paging} {u : Mmu} where
+  pub Mmu-Translate-bare :
+      {isRam : PAddr → Bool} {la : Bits 64} {acc : Access} {e : Option MemEvent} {a : Translation}
+      {u' : Mmu}
+      → Mmu.Translate p cpu isRam r u (linear la acc) e a u'
+      → r.inGuest ≡ false
+      → Tlb.Translate p cpu isRam r la acc u.tlb e a u'.tlb × (u'.guestTlb ≡ u.guestTlb)
+  unfolding Lookup-linear?
+  Mmu-Translate-bare (Mmu.Translate.host h _) o = (h, refl)
+  Mmu-Translate-bare (Mmu.Translate.guest _ i) o = absurd grind_qf
+
+  pub Mmu-Fill-bare : {m : MemEvent} {u' : Mmu}
+      → Mmu.Fill p cpu r u m u'
+      → r.inGuest ≡ false
+      → Tlb.Fill p cpu r u.tlb m u'.tlb × (u'.guestTlb ≡ u.guestTlb)
+  Mmu-Fill-bare (Mmu.Fill.host h _) o = (h, refl)
+  Mmu-Fill-bare (Mmu.Fill.guest _ i) o = absurd cc
+
+  pub Mmu-SetDirty-bare : {m : MemEvent} {l : Lookup} {n : Bool} {u' : Mmu}
+      → Mmu.SetDirty p cpu r u l n m u'
+      → r.inGuest ≡ false
+      → (la : Bits 64) × (acc : Access) × Tlb.SetDirty p cpu r la acc u.tlb m u'.tlb
+  Mmu-SetDirty-bare (Mmu.SetDirty.host {la} {acc} h _) o = (la, acc, h)
+  Mmu-SetDirty-bare (Mmu.SetDirty.guest _ i) o = absurd cc
+
+mem_insert :
+    {α : Type 0} {x : α} (xs : List α) (w : α) (ys : List α) → x ∈ xs ++ ys → x ∈ xs ++ w ∷ ys
+mem_insert [] w ys h = ◌∈◌.tail h
+mem_insert (y ∷ xs) w ys ◌∈◌.head = ◌∈◌.head
+mem_insert (y ∷ xs) w ys (◌∈◌.tail h) = ◌∈◌.tail (mem_insert xs w ys h)
+
+pub Mmu-Evict-subset : {u u' : Mmu} → Mmu.Evict u u' → (w : Walk) → w ∈ u'.tlb → w ∈ u.tlb
+Mmu-Evict-subset (Mmu.Evict.host before after v held) w m = rw held (mem_insert before v after m)
+Mmu-Evict-subset (Mmu.Evict.linear _ _) w m = m
+Mmu-Evict-subset (Mmu.Evict.nested _ _) w m = m
+
+by_mem : {α A : Type 0} {x y : α} {xs : List α} → x ∈ y ∷ xs → (x ≡ y → A) → (x ∈ xs → A) → A
+by_mem ◌∈◌.head f g = f refl
+by_mem (◌∈◌.tail h) f g = g h
+
+of_filterMap : {α β : Type 0} (f : α → Option β) (xs : List α) {y : β}
+    → y ∈ List.filterMap f xs
+    → (x : α) × (x ∈ xs) × (f x ≡ some y)
+of_filterMap f [] h = elim h [ ]
+of_filterMap {α} f (x ∷ xs) {y} h =
+    let later : y ∈ List.filterMap f xs → (z : α) × (z ∈ x ∷ xs) × (f z ≡ some y) =
+      λ inside. let (z, member, e) = of_filterMap f xs inside in (z, ◌∈◌.tail member, e) in
+    by_option (f x) (λ e. later (rw e at h))
+      λ b e. by_mem (rw e at h) (λ same. (x, ◌∈◌.head, cc)) later
+
+abbrev entryOf : Walk → Bits 64 → WalkResult → Option (PAddr × PageLevel)
+entryOf w la (WalkResult.table table) = some (Walk.entryAddress w table la, w.level)
+entryOf w la _ = none
+
+table_of_entry : (w : Walk) (la : Bits 64) (a : PAddr) (level : PageLevel) (f : WalkResult)
+    → entryOf w la f ≡ some (a, level)
+    → (table : PhysFrame) × (f ≡ WalkResult.table table)
+      × (a ≡ Walk.entryAddress w table la)
+      × (level ≡ w.level)
+table_of_entry w la a level (WalkResult.table table) h = (table, refl, cc, cc)
+table_of_entry w la a level _ h = absurd cc
+
+pub Mmu-entries_bare :
+    (cpu : CpuModel) (r : Paging) (u : Mmu) (la : Bits 64) (acc : Access) {a : PAddr}
+    {level : PageLevel}
+    → (a, level) ∈ Mmu.entries cpu r u la acc
+    → r.inGuest ≡ false
+    → (w : Walk) × (w ∈ Tlb.lookup u.tlb r la)
+      × (table : PhysFrame) × (w.result ≡ WalkResult.table table)
+      × (a ≡ Walk.entryAddress w table la)
+      × (level ≡ w.level)
+unfolding Mmu.entries Tlb.entries
+Mmu-entries_bare cpu r u la acc {a} {level} next o =
+    let plain : (a, level) ∈ Tlb.entries u.tlb r la =
+      subst
+        (λ b.
+          (a, level)
+          ∈ (if b then GuestTlb.entries u.guestTlb cpu r la acc else Tlb.entries u.tlb r la))
+        o next in
+    let (w, held, e) = of_filterMap (λ x. entryOf x la x.result) (Tlb.lookup u.tlb r la) plain in
+    let y = table_of_entry w la a level w.result e in (w, held, y.0, y.1, y.2, y.3)
+
+-- The walker touches only page tables.
+
+mem_cons_cases : {α : Type 0} {x y : α} {xs : List α} → x ∈ y ∷ xs → (x ≡ y) ⊎ (x ∈ xs)
+mem_cons_cases ◌∈◌.head = inl refl
+mem_cons_cases (◌∈◌.tail h) = inr h
+
+forall_mem_map : {α β : Type 0} (P : β → Type 0) (f : α → β) (xs : List α)
+    → ((x : α) → x ∈ xs → P (f x))
+    → (y : β) → y ∈ List.map f xs
+    → P y
+forall_mem_map P f [] h y m = elim m [ ]
+forall_mem_map P f (x ∷ xs) h y m = elim (mem_cons_cases m) [
+  | inl e ↦ rw e (h x ◌∈◌.head)
+  | inr z ↦ forall_mem_map P f xs (λ w k. h w (◌∈◌.tail k)) y z
+]
+
+forall_mem_filterMap : {α β : Type 0} (P : β → Type 0) (f : α → Option β) (xs : List α)
+    → ((x : α) (y : β) → f x ≡ some y → P y)
+    → (y : β) → y ∈ List.filterMap f xs
+    → P y
+forall_mem_filterMap P f [] h y m = elim m [ ]
+forall_mem_filterMap P f (x ∷ xs) h y m =
+    by_option (f x) (λ c. forall_mem_filterMap P f xs h y (rw c at m))
+      λ z c. elim (mem_cons_cases (rw c at m)) [
+        | inl e ↦ rw e (h x z c)
+        | inr k ↦ forall_mem_filterMap P f xs h y k
+      ]
+
+unfoldable pub MemEvent-paging : MemEvent → Bool
+MemEvent-paging (walkRead _ _) = true
+MemEvent-paging (walkUpdate _) = true
+MemEvent-paging _ = false
+
+abbrev pub Tabled : Option MemEvent → Type 0
+Tabled e = Option.all MemEvent-paging e ≡ true
+
+moved_table :
+    (f : PAddr → PAddr) (e : MemEvent) → Tabled (some e) → Tabled (some (MemEvent-moved f e))
+unfolding MemEvent-moved MemEvent-paging
+moved_table f (prefetch _) h = h
+moved_table f _ h = h
+
+module _ (g : GuestTlb) (r : Paging) where
+  placed_table : (e : MemEvent) {e' : MemEvent}
+      → e' ∈ GuestTlb.places g r e
+      → Tabled (some e)
+      → Tabled (some e')
+  unfolding GuestTlb.places
+  placed_table e {e'} m h =
+      let x = MemEvent-tableAccess r e in
+      let move = λ (w : NestedWalk) (page : Page). MemEvent-moved (NestedWalk.target w page) e in
+      by_cases (Option.isNone (Paging.nested r))
+        (λ c. elim (mem_cons_cases (rw c at m)) [ inl same ↦ rw same h | inr k ↦ elim k [ ] ])
+        λ c.
+          forall_mem_filterMap (λ y. Tabled (some y))
+            (λ w. Option.map (move w) (NestedWalk.serves w x)) _
+            (λ w y z.
+              by_option (NestedWalk.serves w x) (λ k. absurd (cc (rw k at z)))
+                λ page k. cc (rw k at z, moved_table (NestedWalk.target w page) e h))
+            e' (rw c at m)
+
+  placedOf_table : (needs : List NestedAccess) (e e' : Option MemEvent)
+      → e' ∈ GuestTlb.placesOf g r needs e
+      → Tabled e
+      → Tabled e'
+  unfolding GuestTlb.placesOf
+  placedOf_table needs none e' m h = elim (mem_cons_cases m) [
+    | inl same ↦ rw same
+    | inr k ↦ elim k [ ]
+  ]
+  placedOf_table needs (some e) e' m h =
+      by_cases (List.any needs λ x. x.target.address == (MemEvent-tableAccess r e).address)
+        (λ c. forall_mem_map Tabled some _ (λ y k. placed_table e k h) e' (rw c at m))
+        λ c. let k : e' ∈ [] = rw c at m in elim k [ ]
+
+module _ {p : Profile} {c : CpuModel} {r : Paging} where
+  Translate-table :
+      {isRam : PAddr → Bool} {la : Bits 64} {acc : Access} {t : Tlb} {e : Option MemEvent}
+      {a : Translation} {t' : Tlb}
+      → Tlb.Translate p c isRam r la acc t e a t'
+      → Tabled e
+  unfolding Tlb.read Tlb.markEvent MemEvent-paging
+  Translate-table (Tlb.Translate.unpaged _) = refl
+  Translate-table _ = refl
+
+  Fill-table : {t : Tlb} {e : MemEvent} {t' : Tlb} → Tlb.Fill p c r t e t' → Tabled (some e)
+  unfolding Tlb.read Tlb.markEvent MemEvent-paging
+  Fill-table (Tlb.Fill.extend _ _ _ _ _ _ _) = refl
+  Fill-table _ = refl
+
+  Mark-table : {la : Bits 64} {acc : Access} {t : Tlb} {e : MemEvent} {t' : Tlb}
+      → Tlb.SetDirty p c r la acc t e t'
+      → Tabled (some e)
+  unfolding Tlb.markEvent MemEvent-paging
+  Mark-table (Tlb.SetDirty.dirty _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = refl
+
+  module _ {g : GuestTlb} where
+    Resolve-table :
+        {isRam : PAddr → Bool} {site : GuestUse} {x : GuestAccess} {e : Option MemEvent}
+        {a : Translation}
+        → GuestTlb-Resolve p c isRam r g site x e a
+        → Tabled e
+    unfolding Tlb.read MemEvent-paging
+    Resolve-table (unnested _) = refl
+    Resolve-table _ = refl
+
+    Dirty-table : {x : GuestAccess} {e : MemEvent} {g' : GuestTlb}
+        → GuestTlb-SetNestedDirty p c r g x e g'
+        → Tabled (some e)
+    unfolding Tlb.markEvent MemEvent-paging
+    Dirty-table (GuestTlb-SetNestedDirty.mark _ _ _ _ _ _ _ _ _ _ _) = refl
+    Dirty-table _ = refl
+
+  pub Mmu-Translate-table :
+      {isRam : PAddr → Bool} {t : Mmu} {q : Lookup} {e : Option MemEvent} {a : Translation}
+      {t' : Mmu}
+      → Mmu.Translate p c isRam r t q e a t'
+      → Tabled e
+  unfolding Tlb.read MemEvent-moved MemEvent-paging
+  Mmu-Translate-table (Mmu.Translate.host h _) = Translate-table h
+  Mmu-Translate-table (Mmu.Translate.guest (GuestTlb-Translate.pageFault h m) _) =
+      placedOf_table _ r _ _ _ m (Translate-table h)
+  Mmu-Translate-table (Mmu.Translate.guest (GuestTlb-Translate.nested _ _ h _) _) = Resolve-table h
+  Mmu-Translate-table _ = refl
+
+  pub Mmu-Fill-table : {t : Mmu} {e : MemEvent} {t' : Mmu} → Mmu.Fill p c r t e t' → Tabled (some e)
+  unfolding Tlb.read Tlb.markEvent MemEvent-paging
+  Mmu-Fill-table (Mmu.Fill.host h _) = Fill-table h
+  Mmu-Fill-table (Mmu.Fill.guest (GuestTlb-Fill.guest h m) _) = placed_table _ r _ m (Fill-table h)
+  Mmu-Fill-table (Mmu.Fill.guest (GuestTlb-Fill.tableDirty _ _ _ _ h) _) = Dirty-table h
+  Mmu-Fill-table _ = refl
+
+  pub Mmu-SetDirty-table : {t : Mmu} {e : MemEvent} {q : Lookup} {n : Bool} {t' : Mmu}
+      → Mmu.SetDirty p c r t q n e t'
+      → Tabled (some e)
+  Mmu-SetDirty-table (Mmu.SetDirty.host h _) = Mark-table h
+  Mmu-SetDirty-table (Mmu.SetDirty.guest (GuestTlb-SetDirty.guest h m _) _) =
+      placed_table _ r _ m (Translate-table h)
+  Mmu-SetDirty-table (Mmu.SetDirty.guest (GuestTlb-SetDirty.apart h m) _) =
+      placed_table _ r _ m (Mark-table h)
+  Mmu-SetDirty-table (Mmu.SetDirty.guest (GuestTlb-SetDirty.nested _ _ h) _) = Dirty-table h

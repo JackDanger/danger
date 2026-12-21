@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Starting a thread.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBehavior.Budget use unmappings, usage_after
+from RattleDenotation.Operations use Invocation, spawn
+from RattleDenotation.Platform use spawn_refused
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Simulation use State, after_step
+from RattleInstances.Machine use schedules, spawns
+from RattleIntegers.Integer use negsuc, pos
+from RattleMachine.History use learn
+from RattleMachine.Thread use Caller, Computation, Thread, new_thread
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned
+from RattleThreads.Build use region_in, setting_of, source_in
+from RattleThreads.Kernel use starts_thread, unmaps
+from RattleThreads.Machine use
+    Process, Task, abandoned, absent, answered, asking, asleep, charged, copying, entered,
+    executing, holding, in_kernel, ready, with_task, withdrawn, working
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Forward use IsRecent, no_stretch, starts_with
+from RattleThreads.Proofs.Protocol use Reserve, for_spawn, left_over, no_spare, reserved
+from RattleThreads.Proofs.SharingLaws use Local
+from RattleThreads.Proofs.Steps.Accounts use Affords, balances_with_child, excuses_more, region_of
+from RattleThreads.Proofs.Steps.Invariant use
+    Behaves, Books, Core, Delay, Ghost, IsLiving, IsPoised, IsReady, IsServed, Premises, Slice,
+    WereBuilt, leaving, living, local_of, scene_of, slice_of, unborn, unranked, whole_of
+from RattleThreads.Proofs.Steps.Mir use stays_safe
+from RattleThreads.Proofs.Steps.Moves use
+    GhostLeads, IsAwake, assigned_elsewhere, assigned_here, balances_after_step, behaves_alike,
+    behaves_anew, books_after_step, plain_of, renews, seeing, set_elsewhere, set_here, sets_local,
+    sync_of
+from RattleThreads.Proofs.Steps.Owing use owed_by, owes_less, owes_nothing
+from RattleThreads.Proofs.Steps.Pages use fails_to_spawn
+from RattleThreads.Proofs.Steps.Serving use
+    Answers, Offers, plainly_answered, poised, resumes_from, still_excused
+from RattleThreads.Proofs.Steps.Sleepers use is_awake, no_naps
+from native.List use get_elem?, get_elem?-eq-none, length, length-append, length-set, set
+from std.Bool use Bool, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+at_the_end : (threads : List Thread) (new : Thread)
+    → get_elem? (threads ++ [ new ]) (length threads) ≡ some new
+at_the_end [] _ = refl
+at_the_end (_ ∷ rest) new = at_the_end rest new
+
+off_the_end : (threads : List Thread) (new : Thread) (id : ℕ)
+    → ¬ (id ≡ length threads)
+    → get_elem? (threads ++ [ new ]) id ≡ get_elem? threads id
+off_the_end [] _ zero differs = absurd (differs refl)
+off_the_end [] _ (suc _) _ = refl
+off_the_end (_ ∷ _) _ zero _ = refl
+off_the_end (_ ∷ rest) new (suc id) differs = off_the_end rest new id λ same. differs (ap suc same)
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId)
+    (delay : Delay given.protocol.Rank) (stable : ℕ → Bool) (slice : Slice processor) where
+  has_thread : (task : Task processor)
+      → IsLiving given id delay slice stable task
+      → (thread : Thread) × (slice.thread ≡ some thread)
+  has_thread (ready _) it = (_, it.is_in.thread)
+  has_thread (executing _ _) it = (_, it.is_in.thread)
+  has_thread (in_kernel _ _ entered) it = (_, it.is_in.thread)
+  has_thread (in_kernel _ _ (asleep _)) it = (_, it.5.is_in.thread)
+  has_thread (in_kernel _ _ working) (inl it) = (_, it.2.is_in.thread)
+  has_thread (in_kernel _ _ working) (inr it) = (_, it.2.is_in.thread)
+  has_thread (in_kernel _ _ (holding _)) it = (_, it.2.is_in.thread)
+  has_thread (in_kernel _ _ (asking _)) it = (_, it.is_in.thread)
+  has_thread (in_kernel _ _ (copying _ _)) it = (_, it.is_in.thread)
+  has_thread (in_kernel _ _ (answered _)) it = (_, it.is_in.thread)
+  has_thread (in_kernel _ _ withdrawn) it = (_, it.1.2.is_in.thread)
+  has_thread (in_kernel _ _ abandoned) it = (_, it.1.is_in.thread)
+  has_thread absent never = absurd never
+
+  is_unborn : (task : Task processor)
+      → Behaves given id task delay stable slice
+      → slice.thread ≡ none
+      → ¬ (id ≡ 0) × (slice.frames ≡ []) × (slice.naps ≡ no_naps) × (delay ≡ unranked)
+  is_unborn task (living it) no_thread =
+      let found = has_thread task it in absurd (none-ne-some found.0 (sym no_thread ∙ found.1))
+  is_unborn _ (leaving _ _ found _ _) no_thread = absurd (none-ne-some _ (sym no_thread ∙ found))
+  is_unborn _ (unborn not_main _ no_frames awake _ no_delay) _ =
+      (not_main, no_frames, awake, no_delay)
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) {now : Process processor}
+    {tags : Tags} {delays : ThreadId → Delay given.protocol.Rank} {ghost : Ghost processor}
+    (core : Core given now tags delays ghost) where
+  child_is_new : get_elem? ghost.threads now.task_count ≡ none
+  child_is_new = get_elem?-eq-none ghost.threads (omega core.books.same_count)
+
+  mod _ {asked : ℕ} (invocation : Invocation) (next : Bool → Computation) (callers : List Caller)
+      (found : get_elem? ghost.threads id ≡ some (at_builtin (spawn invocation asked) next callers))
+      (awake : IsAwake given id ghost) where
+    abbrev parents : List Thread
+    parents = set ghost.threads id (resumed (next true) callers)
+
+    abbrev spawned_as : ThreadId → Ghost processor
+    spawned_as child = record ghost {
+      threads = parents ++ [ new_thread invocation ];
+      spares = assigned (assigned ghost.spares id (some no_spare)) now.task_count (some no_spare);
+      world.history = learn child (ghost.world.history.views id) ghost.world.history;
+      used =
+          usage_after given.build.source.config
+            (some (id, at_builtin (spawn invocation asked) next callers)) ghost.used;
+      frames = assigned ghost.frames id (ghost.frames id);
+    }
+
+    abbrev spawned : Ghost processor
+    spawned = spawned_as now.task_count
+
+    child_differs : ¬ (now.task_count ≡ id)
+    child_differs same =
+        none-ne-some _ (sym child_is_new ∙ ap (get_elem? ghost.threads) same ∙ found)
+
+    parents_count : length parents ≡ now.task_count
+    parents_count = length-set ghost.threads id _ ∙ core.books.same_count
+
+    spawn_leads : GhostLeads given id tags true ghost spawned
+    spawn_leads =
+        subst (λ child. GhostLeads given id tags true ghost (spawned_as child))
+          core.books.same_count ([ id ],
+            starts_with
+              (schedules ghost.threads ghost.world id _ found (is_awake id ghost.world awake)
+                (spawns invocation next callers))
+              (λ _ write never. absurd (none-ne-some write never)) no_stretch,
+            grind_qf only tt)
+
+    old_thread : (other : ThreadId)
+        → ¬ (other ≡ now.task_count)
+        → get_elem? spawned.threads other ≡ get_elem? parents other
+    old_thread other differs =
+        off_the_end parents (new_thread invocation) other λ same. differs (same ∙ parents_count)
+
+    child_thread : get_elem? spawned.threads now.task_count ≡ some (new_thread invocation)
+    child_thread =
+        ap (get_elem? spawned.threads) (sym parents_count)
+        ∙ at_the_end parents (new_thread invocation)
+
+    -- The spawn also pays for the unmapping that will end the child.
+    spawned_books : (part : Reserve)
+        → ghost.spares id ≡ some (reserved part)
+        → Books given (suc now.task_count) now.trace (charged now.ledger starts_thread) spawned
+    spawned_books part has_spare =
+        let ledger = charged now.ledger starts_thread in
+        let excused = core.books.few_failures in
+        let affords : Affords given.build.source.config id now.ledger
+            (charged ledger (unmaps part.pages)) ghost.world.trace
+            (at_builtin (spawn invocation asked) next callers) (reserved part) no_spare =
+          record {
+            excused = record { maps = excused.maps; both = excused.both };
+            tries = omega;
+            paid = elim [ unmappings ↦ omega | _ ↦ omega ];
+          } in
+        let parent_spares = assigned ghost.spares id (some no_spare) in
+        let one_more : length spawned.threads ≡ suc (length parents) =
+          omega (length-append parents [ new_thread invocation ]) in
+        let balanced =
+          balances_with_child given.build.source.config
+            (balances_after_step given id core.books (resumed (next true) callers) found has_spare
+              affords)
+            ledger spawned.threads spawned.spares one_more
+            (ap spawned.spares parents_count
+              ∙ assigned_here parent_spares now.task_count (some no_spare))
+            (λ other below.
+              let differs : ¬ (other ≡ now.task_count) =
+                λ same. omega (same, below, parents_count) in
+              (old_thread other differs,
+                assigned_elsewhere parent_spares now.task_count (some no_spare) other differs))
+            (elim [ unmappings ↦ omega | _ ↦ omega ]) in
+        subst (λ trace. Books given (suc now.task_count) trace ledger spawned) core.books.same_trace
+          (books_after_step given id core.books (at_builtin (spawn invocation asked) next callers)
+            spawned.threads spawned.world (suc now.task_count) ledger spawned.spares
+            (stays_safe (source_in given.build) (IsRecent tags) spawn_leads.1 core.books.is_safe)
+            (one_more ∙ ap suc parents_count) (still_excused given id core starts_thread refl)
+            balanced)
+
+  mod _ {registers : processor.Registers}
+      (it : IsPoised given id (delays id) (slice_of ghost id) registers) where
+    pub follows_no_spawn :
+        Offers given id core it starts_thread
+        → (error : ℕ)
+        → Answers given id core it
+            (record now {
+              ledger = record (charged now.ledger starts_thread) {
+                refused_threads = suc now.ledger.refused_threads;
+              };
+            })
+            starts_thread
+            (negsuc error)
+    follows_no_spawn
+          (for_spawn {asked} part invocation next callers is_at in_sync has_spare _ continues _ _)
+          error =
+        let ledger = record (charged now.ledger starts_thread) {
+          refused_threads = suc now.ledger.refused_threads;
+        } in
+        let excused =
+          excuses_more core.books.few_failures ledger (spawn_refused asked) (λ _. omega)
+            λ _. grind_qf only tt in
+        fails_to_spawn given id core it starts_thread (negsuc error) ledger (left_over part)
+          invocation next callers is_at in_sync (ap region_of has_spare) refl
+          (rw has_spare (record {
+            excused = excused;
+            tries = omega;
+            paid = elim [ unmappings ↦ omega | _ ↦ omega ];
+          }))
+          (continues error) refl
+
+    pub follows_spawn :
+        Offers given id core it starts_thread
+        → (first : processor.Registers) (number : ℕ) → now.memory.buffers id ≡ []
+        → given.build.host.kernel.Forks registers first
+        → Answers given id core it
+            (record (with_task now now.task_count (ready first)) {
+              task_count = suc now.task_count;
+              ledger = charged now.ledger starts_thread;
+            })
+            starts_thread
+            (pos (suc number))
+    follows_spawn
+          (for_spawn part invocation next callers is_at in_sync has_spare is_clean _ continues
+            starts)
+          first number drained forks =
+        let inside = poised given id core it in
+        let child = now.task_count in
+        let found = it.is_in.thread ∙ ap some is_at in
+        let middle = spawned invocation next callers found it.awake in
+        let differs = child_differs invocation next callers found it.awake in
+        let books =
+          spawned_books invocation next callers found it.awake part
+            (it.is_in.has_spare ∙ ap some has_spare) in
+        let made =
+          (sync_of given id inside in_sync).on_spawn part (ap region_of has_spare) is_clean
+            drained in
+        let picture = made.5.0 in
+        let newborn : State processor = record {
+          thread = new_thread invocation;
+          memory = made.0;
+          frames = [];
+          touched = [];
+          steps = 0;
+          cpu = record { registers = first; bytes = made.1 };
+          tables = ghost.tables;
+          instructions = 0;
+        } in
+        let parent =
+          after_step processor (setting_of given.build it.region) (seeing given id it.now picture)
+            (resumed (next true) callers) picture.memory in
+        let has_tables : (own : Local processor)
+            → own.tables ≡ ghost.tables
+            → (found : Local processor) → some own ≡ some found
+            → WereBuilt given found.tables =
+          λ own latest found same.
+            subst (WereBuilt given) (sym latest ∙ λ i. (some-injective own found same i).tables)
+              books.tables_built in
+        let one =
+          sets_local given child books tags
+            (some (local_of (region_in given.build part.pages) no_spare newborn)) ghost.tables
+            books.tables_built
+            (has_tables (local_of (region_in given.build part.pages) no_spare newborn) refl) in
+        let two =
+          sets_local given id one.0 tags (some (local_of it.region no_spare parent)) ghost.tables
+            books.tables_built (has_tables (local_of it.region no_spare parent) refl) in
+        let with_child = record middle {
+          locals =
+              assigned ghost.locals child
+                (some (local_of (region_in given.build part.pages) no_spare newborn));
+        } in
+        let later = record middle {
+          locals = assigned with_child.locals id (some (local_of it.region no_spare parent));
+        } in
+        let synced =
+          renews given id core.books it.region no_spare it.now picture
+            (plain_of given id inside).others_update
+            (whole_of (record (scene_of now tags) { count = suc child }) with_child) made.5.1 in
+        let served : IsServed given id unranked (slice_of later id) registers
+            (λ result. result ≡ pos (suc number)) =
+          record {
+            region = it.region;
+            spare = no_spare;
+            now = parent;
+            is_in = record {
+              thread =
+                  old_thread invocation next callers found it.awake id (λ same. differs (sym same))
+                  ∙ set_here ghost.threads id _ parent.thread found;
+              has_spare =
+                  assigned_elsewhere (assigned ghost.spares id (some no_spare)) child
+                    (some no_spare) id (λ same. differs (sym same))
+                  ∙ assigned_here ghost.spares id (some no_spare);
+              own = assigned_here with_child.locals id (some (local_of it.region no_spare parent));
+              frames =
+                  assigned_here ghost.frames id (ghost.frames id)
+                  ∙ ap₂ frames_after (sym is_at) it.is_in.frames;
+            };
+            awake = λ _. it.awake;
+            goes_on = λ result is_result new went.
+                let obeys =
+                  continues number (seeing given id it.now picture) new parent.thread synced
+                    (resumes_from given id core it (
+                      subst (λ it. given.build.host.kernel.Resumes registers it new) is_result
+                        went))
+                    refl in
+                (obeys.0, obeys.1, tt, obeys.2);
+          } in
+        let was =
+          is_unborn given child (delays child) (now.stable child) (slice_of ghost child)
+            (now.tasks child) (core.behaves child) child_is_new in
+        let obeys =
+          starts child newborn was.0
+            (subst (λ old. given.build.host.kernel.Forks old first) (sym it.has_registers) forks)
+            (record { thread = refl; frames = refl; in_sync = made.2; owns_nothing = made.3 })
+            (plain_of given id inside).others_update made.4 in
+        let is_ready : IsReady given child (delays child) (slice_of with_child child) first =
+          record {
+            region = region_in given.build part.pages;
+            spare = no_spare;
+            now = newborn;
+            code = obeys.0;
+            mir = obeys.1;
+            is_in = record {
+              thread = child_thread invocation next callers found it.awake;
+              has_spare =
+                  assigned_here (assigned ghost.spares id (some no_spare)) child (some no_spare);
+              own =
+                  assigned_here ghost.locals child
+                    (some (local_of (region_in given.build part.pages) no_spare newborn));
+              frames = assigned_elsewhere ghost.frames id (ghost.frames id) child differs ∙ was.1;
+            };
+            awake = was.2;
+            has_registers = refl;
+            has_delay = inr was.3;
+            obeys = obeys.2;
+          } in
+        let tasks = assigned now.tasks child (ready first) in
+        let behave : (other : ThreadId)
+            → ¬ (other ≡ id)
+            → Behaves given other (tasks other) (delays other) (now.stable other)
+                (slice_of with_child other) =
+          λ other not_parent.
+            by_equality other child
+              (λ same.
+                subst
+                  (λ it.
+                    Behaves given it (tasks it) (delays it) (now.stable it)
+                      (slice_of with_child it))
+                  (sym same)
+                  (behaves_alike given id child (assigned_here now.tasks child (ready first)) refl
+                    refl refl (living is_ready)))
+              λ not_child.
+                let same : slice_of middle other ≡ slice_of ghost other = λ i.
+                  record (slice_of ghost other) {
+                    thread =
+                        (old_thread invocation next callers found it.awake other not_child
+                            ∙ set_elsewhere ghost.threads id other parent.thread not_parent)
+                          i;
+                    spare =
+                        (assigned_elsewhere (assigned ghost.spares id (some no_spare)) child
+                              (some no_spare) other not_child
+                            ∙ assigned_elsewhere ghost.spares id (some no_spare) other not_parent)
+                          i;
+                    frames =
+                        assigned_elsewhere ghost.frames id (ghost.frames id) other not_parent i;
+                  } in
+                behaves_alike given id other
+                  (assigned_elsewhere now.tasks child (ready first) other not_child) refl refl
+                  (one.1.others other not_child ∙ same) (core.behaves other) in
+        record {
+          later = later;
+          delay = unranked;
+          moved = true;
+          leads = spawn_leads invocation next callers found it.awake;
+          core = record {
+            books = two.0;
+            shared = made.5.1;
+            owes =
+                owes_less core.owes now.mapped now.leaving later.spares
+                  (λ other.
+                    by_equality other child
+                      (λ same. owes_nothing (
+                        ap owed_by (
+                          ap later.spares same
+                          ∙ assigned_here (assigned ghost.spares id (some no_spare)) child
+                              (some no_spare))))
+                      λ not_child.
+                        let older =
+                          assigned_elsewhere (assigned ghost.spares id (some no_spare)) child
+                            (some no_spare) other not_child in
+                        by_equality other id
+                          (λ same. owes_nothing (
+                            ap owed_by (
+                              older
+                              ∙ ap (assigned ghost.spares id (some no_spare)) same
+                              ∙ assigned_here ghost.spares id (some no_spare))))
+                          λ not_parent _ owed.
+                            ap owed_by (
+                              sym (
+                                older
+                                ∙ assigned_elsewhere ghost.spares id (some no_spare) other
+                                    not_parent))
+                            ∙ owed)
+                  λ _ _ _ away. away;
+            behaves =
+                behaves_anew given id tasks delays now.stable later
+                  (in_kernel registers starts_thread (answered (pos (suc number)))) unranked
+                  (living (plainly_answered given id starts_thread (pos (suc number)) refl served))
+                  λ other not_parent.
+                    behaves_alike given id other refl refl refl (two.1.others other not_parent)
+                      (behave other not_parent);
+          };
+          gets_on = inl refl;
+        }

@@ -1,0 +1,196 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- File 1 is the source, and file 2 the target.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.std.specs.System.Files use over, stage_of
+from Rattle.std.specs.System.Fs.Clauses use IsOpen, IsOpenWith
+from Rattle.std.specs.System.Fs.Status use Status, is_directory, status_in
+from Rattle.std.specs.System.Io use bytes_read, bytes_written
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Io.Sessions use Log, history, no_calls, then_call
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- "in" and "out".
+abbrev pub source : List ℕ
+source = [ 105, 110, 0 ]
+
+abbrev pub target : List ℕ
+target = [ 111, 117, 116, 0 ]
+
+abbrev pub is_a : (name : String) → Exchange → Bool
+is_a name call = is_named name call.request.name
+
+abbrev pub moved : (name : String) (bytes : Exchange → List ℕ) → List Exchange → List ℕ
+moved _ _ [] = []
+moved name bytes (call ∷ later) = cond (is_a name call) (bytes call) [] ++ moved name bytes later
+
+abbrev pub all_read : List Exchange → List ℕ
+all_read = moved "read" bytes_read
+
+abbrev pub all_written : List Exchange → List ℕ
+all_written = moved "write" bytes_written
+
+-- An empty read would pass for the end of the file, and a huge one would fail.
+abbrev pub IsBufferSize : ℕ → Type 0
+IsBufferSize size = 0 < size × size ≤ 4096
+
+-- A file's first call is its `openat`.
+abbrev pub HasOpened : List Exchange → Type 0
+HasOpened [] = ⊥
+HasOpened (first ∷ _) =
+    (descriptor : ℕ) × (first.result ≡ pos descriptor) × (is_a "openat" first ≡ true)
+
+-- This creates it if need be, but doesn't empty it.
+abbrev pub OpensTarget : Exchange → Type 0
+OpensTarget = IsOpenWith 0x80141 0x1b6 target
+
+abbrev pub Succeeds : (name : String) → Exchange → Type 0
+Succeeds name call = (is_a name call ≡ true) × (code : ℕ) × (call.result ≡ pos code)
+
+abbrev pub can_copy : (from to : Status) → Bool
+can_copy from to =
+    not (eqb from.device to.device && eqb from.inode to.inode) && not (is_directory from)
+
+-- While some file is mapped, std asks `fstat` of the target after it opens it, and before it resizes or writes it.
+abbrev pub AreLooks : List Exchange → Type 0
+AreLooks [] = Unit {0}
+AreLooks (call ∷ rest) = (is_a "fstat" call ≡ true) × AreLooks rest
+
+-- The target's calls after its open, up to and with the `fstat` that gave this answer, are all `fstat`.
+abbrev pub Gave : (answer : Bool) (from : Exchange) → List Exchange → Type 0
+Gave _ _ [] = ⊥
+Gave answer from (to ∷ rest) =
+    (Succeeds "fstat" to × (can_copy (status_in from) (status_in to) ≡ answer))
+    ⊎ ((is_a "fstat" to ≡ true) × Gave answer from rest)
+
+-- The source's second call is its `fstat`, and the target's first calls after its open are.
+abbrev pub Compared : (answer : Bool) (from to : List Exchange) → Type 0
+Compared answer (_ ∷ from ∷ _) (_ ∷ to) = Succeeds "fstat" from × Gave answer from to
+Compared _ _ _ = ⊥
+
+-- The target's first call after its open and its `fstat`s is an `ftruncate` that succeeded.
+abbrev pub CutAfter : List Exchange → Type 0
+CutAfter [] = ⊥
+CutAfter (call ∷ rest) = Succeeds "ftruncate" call ⊎ ((is_a "fstat" call ≡ true) × CutAfter rest)
+
+abbrev pub WasEmptied : List Exchange → Type 0
+WasEmptied [] = ⊥
+WasEmptied (_ ∷ rest) = CutAfter rest
+
+-- The target has made only its open and `fstat`s.
+abbrev pub Looked : List Exchange → Type 0
+Looked [] = ⊥
+Looked (_ ∷ rest) = AreLooks rest
+
+pub data IsExpected (earlier : Log) (call : Exchange) : (file : ℕ) → Type 0 where
+  opens : IsOpen source call → IsExpected earlier call 1
+  reads :
+      is_a "read" call ≡ true
+      → IsBufferSize (get_or call.request.arguments 1 0)
+      → IsExpected earlier call 1
+  creates : OpensTarget call → HasOpened (history 1 earlier) → IsExpected earlier call 2
+  inspects_source : is_a "fstat" call ≡ true → IsExpected earlier call 1
+  inspects_target : is_a "fstat" call ≡ true → IsExpected earlier call 2
+  empties :
+      is_a "ftruncate" call ≡ true
+      → get_or call.request.arguments 1 1 ≡ 0
+      → Compared true (history 1 earlier) (history 2 earlier)
+      → Looked (history 2 earlier)
+      → IsExpected earlier call 2
+  writes : is_a "write" call ≡ true → WasEmptied (history 2 earlier) → IsExpected earlier call 2
+  closes : (file : ℕ) → is_a "close" call ≡ true → IsExpected earlier call file
+
+abbrev pub AllExpected : Log → Type 0
+AllExpected no_calls = Unit {0}
+AllExpected (then_call earlier file call) = AllExpected earlier × IsExpected earlier call file
+
+-- After every call, what it has written is a prefix of what it has read.
+abbrev pub Copying : Log → Type 0
+Copying log =
+    AllExpected log
+    × (waiting : List ℕ) × (all_written (history 2 log) ++ waiting ≡ all_read (history 1 log))
+
+-- ---- At the end
+
+abbrev pub Includes : List Exchange → (Is : Exchange → Type 0) → Type 0
+Includes calls Is =
+    (earlier : List Exchange) × (call : Exchange) × Is call
+    × (later : List Exchange) × ((earlier ++ [ call ]) ++ later ≡ calls)
+
+abbrev pub EndsWith : List Exchange → (Is : (earlier : List Exchange) → Exchange → Type 0) → Type 0
+EndsWith calls Is =
+    (earlier : List Exchange) × (call : Exchange) × Is earlier call × (earlier ++ [ call ] ≡ calls)
+
+abbrev pub EndsAtEnd : List Exchange → Type 0
+EndsAtEnd calls = EndsWith calls λ _ call. (is_a "read" call ≡ true) × (call.result ≡ pos 0)
+
+-- The source's last call before its close is a read that gave 0.
+abbrev pub HasEnded : Log → Type 0
+HasEnded log = EndsWith (history 1 log) λ earlier _. EndsAtEnd earlier
+
+abbrev pub error_of : Exchange → List ℕ
+error_of call = elim call.result [ pos _ ↦ [] | negsuc error ↦ [ suc error ] ]
+
+abbrev pub errors : (name : String) → List Exchange → List ℕ
+errors name = moved name error_of
+
+-- After a failure, a read can give 0 before the source's end.
+abbrev pub NoneFailed : (from to : List Exchange) → Type 0
+NoneFailed from to = (errors "read" from ≡ []) × (errors "write" to ≡ [])
+
+abbrev pub IsCopied : Log → Type 0
+IsCopied log =
+    HasEnded log
+    × (all_written (history 2 log) ≡ all_read (history 1 log))
+    × WasEmptied (history 2 log)
+    × EndsWith (history 2 log) (λ _. Succeeds "close")
+    × NoneFailed (history 1 log) (history 2 log)
+
+abbrev pub IsFailure : Exchange → Type 0
+IsFailure call = (error : ℕ) × (call.result ≡ negsuc error)
+
+abbrev pub HasFailed : Log → Type 0
+HasFailed log = (file : ℕ) × Includes (history file log) IsFailure
+
+-- The source made no `fstat`.
+abbrev pub Unlooked : List Exchange → Type 0
+Unlooked (_ ∷ second ∷ _) = is_a "fstat" second ≡ false
+Unlooked _ = Unit {0}
+
+-- Why an `fstat` of the target can be std's last call to it before it closed it and failed with ETXTBSY, since the
+-- target was mapped: it followed another `fstat`, as before a resize, or the target was emptied, as before a write, or
+-- it was the target's first call after its open and the source made no `fstat`, as in a checked open.
+abbrev pub MayRefuse : (log : Log) (before : List Exchange) → Type 0
+MayRefuse log before =
+    EndsWith before (λ _ previous. is_a "fstat" previous ≡ true)
+    ⊎ WasEmptied (history 2 log)
+    ⊎ ((length before ≡ 1) × Unlooked (history 1 log))
+
+-- std refused the target with ETXTBSY. Its last calls are an `fstat` that succeeded and its `close`.
+abbrev pub WasRefused : Log → Type 0
+WasRefused log =
+    EndsWith (history 2 log) λ earlier close.
+      (is_a "close" close ≡ true)
+      × EndsWith earlier λ before look. Succeeds "fstat" look × MayRefuse log before
+
+abbrev pub MayGiveUp : Log → Type 0
+MayGiveUp log = HasFailed log ⊎ Compared false (history 1 log) (history 2 log) ⊎ WasRefused log
+
+abbrev pub NoneOpen : Log → Type 0
+NoneOpen log =
+    (index : ℕ) → let calls = history (suc index) log in (stage_of calls ≡ over) ⊎ (calls ≡ [])
+
+abbrev pub Exits : (status : ℕ) → Log → Type 0
+Exits status log =
+    Copying log × NoneOpen log × (((status ≡ 0) × IsCopied log) ⊎ ((status ≡ 1) × MayGiveUp log))

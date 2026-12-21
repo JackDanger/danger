@@ -1,0 +1,199 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `BTreeMap`'s private functions say. No public contract cites these.
+pub mod Balance
+pub mod Edges
+pub mod Gaps
+pub mod Lent
+pub mod Merge
+pub mod Sides
+pub mod Places
+pub mod Raw
+pub mod Readers
+pub mod Rows
+pub mod Spots
+from Prim.Native.Nat use bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering, is_eq
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.std.specs.Collections.BTree use Ascends, BelongsAt, Each, altered, keys, lookup, put
+from Rattle.std.specs.Collections.Nodes.Balance use IsCut, IsEven, Shape, shape
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleOwnership.References use MutValue
+from native.List use drop, length, take
+from std.Bool use cond
+from std.List use List, Sublistᴰ, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Node (K V : Type 0) : Type 0 where
+  -- Its own entries and those below it, in order.
+  pub all : List (K × V)
+  -- How many nodes are below it.
+  pub size : ℕ
+  pub entry_count : ℕ
+  pub below : List Shape
+  -- How many of `all` precede the gap that a `Position` stands for.
+  pub rank : ℕ → ℕ
+
+-- ---- A position's digits
+
+abbrev pub first_digit : ℕ → ℕ
+first_digit position = position / 2 ^ 57
+
+abbrev pub other_digits : ℕ → ℕ
+other_digits position = position % 2 ^ 57 * 64
+
+abbrev pub with_digit : (digits shift digit : ℕ) → ℕ
+with_digit digits shift digit = bit_or digits (digit * 2 ^ shift)
+
+-- ---- A node's entries and children. A child that is missing counts as empty, and an extra one is ignored.
+
+mod _ {K V : Type 0} where
+  abbrev pub in_first : List (Node K V) → List (K × V)
+  in_first [] = []
+  in_first (child ∷ _) = child.all
+
+  abbrev pub in_root : Option (Node K V) → List (K × V)
+  in_root none = []
+  in_root (some root) = root.all
+
+  abbrev pub later : List (Node K V) → List (Node K V)
+  later [] = []
+  later (_ ∷ rest) = rest
+
+  abbrev pub in_order : List (K × V) → List (Node K V) → List (K × V)
+  in_order [] children = in_first children
+  in_order (entry ∷ rest) children = in_first children ++ entry ∷ in_order rest (later children)
+
+  -- The same, with one of its own entries replaced or left out.
+  abbrev pub replacing : (index : ℕ) → Option (K × V) → List (K × V) → List (Node K V) → List (K × V)
+  replacing _ _ [] children = in_first children
+  replacing zero new (_ ∷ rest) children = in_first children ++ put new (in_order rest (later children))
+  replacing (suc index) new (entry ∷ rest) children =
+      in_first children ++ entry ∷ replacing index new rest (later children)
+
+  abbrev pub sizes : List (Node K V) → ℕ
+  sizes [] = 0
+  sizes (child ∷ rest) = 1 + child.size + sizes rest
+
+  -- How many entries are in the first few.
+  abbrev pub in_children : (few : ℕ) → List (Node K V) → ℕ
+  in_children zero _ = 0
+  in_children (suc few) children = length (in_first children) + in_children few (later children)
+
+  abbrev pub rank_in_first : List (Node K V) → (position : ℕ) → ℕ
+  rank_in_first [] _ = 0
+  rank_in_first (child ∷ _) position = child.rank position
+
+  -- The rank of a gap in the child at this index.
+  abbrev pub rank_in : List (K × V) → List (Node K V) → (index position : ℕ) → ℕ
+  rank_in [] children _ position = rank_in_first children position
+  rank_in (_ ∷ _) children zero position = length (take (rank_in_first children position) (in_first children))
+  rank_in (_ ∷ rest) children (suc index) position =
+      length (in_first children) + suc (rank_in rest (later children) index position)
+
+  abbrev pub rank_of : List (K × V) → List (Node K V) → (position : ℕ) → ℕ
+  rank_of entries children position = rank_in entries children (first_digit position) (other_digits position)
+
+  abbrev pub shape_of : Node K V → Shape
+  shape_of it = shape it.entry_count (length it.all) it.below
+
+  abbrev pub node : List (K × V) → List (Node K V) → Node K V
+  node entries children = record {
+    all = in_order entries children;
+    size = sizes children;
+    entry_count = length entries;
+    below = map shape_of children;
+    rank = rank_of entries children;
+  }
+
+  -- An uneven node may have a child that `all` ignores.
+  abbrev pub MayHold : Node K V → K × V → Type 0
+  MayHold it entry = IsEven (shape_of it) → (index : ℕ) × HasAt it.all index entry
+
+  abbrev pub Splits : (old new : Node K V) → Option ((K × V) × Node K V) → Type 0
+  Splits old new none = new.all ≡ old.all
+  Splits old new (some upper) = new.all ++ upper.0 ∷ upper.1.all ≡ old.all
+
+  abbrev pub IsSplit : (most kept : ℕ) (old new : Node K V) → Option ((K × V) × Node K V) → Type 0
+  IsSplit most kept old new none = old.entry_count ≤ most × (new ≡ old)
+  IsSplit most kept old new (some upper) = IsCut most kept (shape_of old) (shape_of new) (shape_of upper.1)
+
+  -- A full node splits, and the entry between its parts goes to its parent's row. Or else nothing changes.
+  abbrev pub Divides : (node : MutValue (Node K V)) (kept : ℕ) (parent : MutValue (List (K × V))) (index : ℕ)
+      → Option (Node K V) → Type 0
+  Divides node _ parent _ none = (node.new ≡ node.old) × (parent.new ≡ parent.old)
+  Divides node kept parent index (some upper) =
+      (middle : K × V) × (node.new.all ++ middle ∷ upper.all ≡ node.old.all)
+      × IsCut 62 kept (shape_of node.old) (shape_of node.new) (shape_of upper)
+      × (parent.new ≡ take index parent.old ++ middle ∷ drop index parent.old)
+
+  abbrev pub IsGap : (cmp : K → K → Ordering) (query : K → Ordering) → Node K V → (position : ℕ) → Type 0
+  IsGap cmp query tree position = Ascends cmp tree.all → BelongsAt query tree.all (tree.rank position)
+
+  -- A gap in the tree is one in the root, after the digits of a `Path`.
+  abbrev pub LeadsTo :
+      (cmp : K → K → Ordering) (query : K → Ordering) (root tree : Node K V) (digits shift : ℕ) → Type 0
+  LeadsTo cmp query root tree digits shift =
+      (low : ℕ) → low < 64 * 2 ^ shift
+      → IsGap cmp query tree (low * 2 ^ (57 - shift))
+      → IsGap cmp query root (bit_or digits low)
+
+-- ---- Lists of entries
+
+mod _ {K V : Type 0} where
+  abbrev pub AreBelow : (query : K → Ordering) → List (K × V) → Type 0
+  AreBelow query = Each λ (it : K × V). query it.0 ≡ Greater
+
+  abbrev pub IsPlace : (query : K → Ordering) → List (K × V) → Result ℕ ℕ → Type 0
+  IsPlace query list (Ok index) =
+      AreBelow query (take index list) × ((it : K × V) × HasAt list index it × (query it.0 ≡ Equal))
+  IsPlace query list (Err index) =
+      AreBelow query (take index list) × ((it : K × V) → HasAt list index it → query it.0 ≡ Less)
+
+  abbrev pub Lends :
+      (old new : List (K × V)) (query : K → Ordering) → Option (MutValue V) → Type 0
+  Lends old new query none = (lookup query old ≡ none) × (new ≡ old)
+  Lends old new query (some value) =
+      (lookup query old ≡ some value.old) × (new ≡ altered query none (some value.new) old)
+
+  -- Entries may have gone, and values may have changed.
+  abbrev pub Thins : (old new : List (K × V)) → Type 0
+  Thins old new = Sublistᴰ (keys new) (keys old)
+
+  abbrev pub lasts_from : (cmp : K → K → Ordering) → K × V → List (K × V) → List (K × V)
+  lasts_from _ first [] = [ first ]
+  lasts_from cmp first (next ∷ rest) =
+      cond (is_eq (cmp first.0 next.0)) (lasts_from cmp next rest) (first ∷ lasts_from cmp next rest)
+
+  -- The last of each run of equal keys.
+  abbrev pub lasts : (cmp : K → K → Ordering) → List (K × V) → List (K × V)
+  lasts _ [] = []
+  lasts cmp (first ∷ rest) = lasts_from cmp first rest
+
+  -- The same, when only the last of the front part may have an equal.
+  abbrev pub lasts_after : (cmp : K → K → Ordering) (front rest : List (K × V)) → List (K × V)
+  lasts_after cmp [] rest = lasts cmp rest
+  lasts_after cmp [ it ] rest = lasts_from cmp it rest
+  lasts_after cmp (first ∷ next ∷ others) rest = first ∷ lasts_after cmp (next ∷ others) rest
+
+  abbrev pub key_of : Option (K × V) → Option K
+  key_of none = none
+  key_of (some entry) = some entry.0
+
+  abbrev pub value_of : Option (K × V) → Option V
+  value_of none = none
+  value_of (some entry) = some entry.1
+
+abbrev pub PopsLast : {A : Type 0} (old new : List A) → Option A → Type 0
+PopsLast old new none = (old ≡ []) × (new ≡ [])
+PopsLast old new (some last) = old ≡ new ++ [ last ]
+
+abbrev pub LosesOne : {A : Type 0} (old new : List A) → A → Type 0
+LosesOne {A} old new lost = (front : List A) × (back : List A) × (old ≡ front ++ lost ∷ back) × (new ≡ front ++ back)
+
+abbrev pub inserted_at : {A : Type 0} → List A → (rank : ℕ) → A → List A
+inserted_at [] _ new = [ new ]
+inserted_at (first ∷ rest) zero new = new ∷ first ∷ rest
+inserted_at (first ∷ rest) (suc rank) new = first ∷ inserted_at rest rank new

@@ -1,0 +1,570 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The builder stays whole around the bodies that `decode` opens and closes.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.specializer.specs.Internal.Building use
+    ArmsExist, CanStore, Does, DoesIf, Exits, IsBlockAt, IsNextArm, IsOpenAt, IsWhole, StaysWhole,
+    arm_count, nothing_stored, row_of, state_of
+from Rattle.specializer.specs.Internal.Decoding use
+    AddsArms, AreAmongScopes, CanDecodeInto, CanExtend, Continues, Extended
+from Rattle.specializer.specs.Internal.Tables use HasFlags, instruction_of, op_of, tables_of
+from Rattle.specializer.specs.Lemmas.Builder.Terms use
+    AreLeft, can_still_store, can_store_own, counted, storages_last
+from Rattle.specializer.specs.Lemmas.Builder.Whole use whole_with_floor
+from Rattle.specializer.specs.Lemmas.Decoding.Extending use
+    AllIn, continues, continues_below, continues_itself, continues_then, continues_with, keeps_op,
+    no_value, one_value, rows_are, stays, then, with_tables
+from Rattle.specializer.specs.Lemmas.Prefixes use is_itself
+from Rattle.specializer.specs.Lemmas.Walk.Steady.Basics use written, written_exists
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.types use
+    builder-Arms as Arms, builder-Stored as Stored, code-Instruction as Instruction, code-Op as Kind
+from Rattle.specializer_passes.specs.Lemmas.Opening use adds_case, adds_end, adds_start
+from Rattle.specializer_passes.specs.Nested use IsNesting, is_final, opens, start_for
+from Rattle.specializer_rules.specs.Building use
+    Scene, State, has_list, is_lasting, is_target, no_index
+use Rattle.specializer_rules.specs.Decoded
+from Rattle.specializer_rules.specs.Finished use operands_in
+from Rattle.specializer_rules.specs.Lemmas.Building.Lasting use begins_itself
+from Rattle.specializer_rules.specs.Lemmas.Building.Listing use
+    op_is_inside, row_end, row_found, row_is
+from Rattle.specializer_rules.specs.Lemmas.Decoding.Branching use keys_are_listed, some_arms
+from Rattle.specializer_rules.specs.Moves use HasArms
+from Rattle.specializer_rules.specs.Open use row
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Options use IfSome, MatchOption
+from RattleLists.Elements use is_below
+from RattleLists.Ends use length_next, same_ends
+from RattleLists.Members use in_front_or_last
+use RattleSpecializer.Code as Theory
+from RattleSpecializer.Code use Op
+from RattleTables.Table use IsIn
+from native.List use length, length-map
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], map, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option as Maybe, none as None, some as Some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The row that was written after `old` starts a body, which has no end yet.
+pub record Opened (targets : List ℕ) (old new : Builder) (kind : Op) : Type 0 where
+  pub continues : Continues old new
+  pub is : (row (state_of new).out (length old.out)).op ≡ kind
+  pub is_open : is_target kind ≡ true → IsOpenAt new (length old.out)
+  pub nests : (scopes : List ℕ)
+      → AreAmongScopes targets scopes
+      → IsNesting (state_of old).out scopes
+      → IsNesting (state_of new).out (length old.out ∷ scopes)
+
+abbrev MayHold : Builder → Stored → Type 0
+MayHold b stored = (stored ≡ b.stored) ⊎ (stored.storage ≡ no_index)
+
+-- It starts or ends a body, and all that it names is there.
+record Marks (b : Builder) (it : Instruction) : Type 0 where
+  has_flags : HasFlags it
+  kind : (opens (op_of it.op) ≡ true) ⊎ (is_final (op_of it.op) ≡ true)
+  no_block_ends : ¬ (op_of it.op ≡ Op.end_block)
+  unlinked : is_target (op_of it.op) ≡ true → it.b ≡ no_index
+  operands : AllIn b (operands_in (tables_of b.store) (instruction_of it))
+  arms : op_of it.op ≡ Op.switch → HasArms (tables_of b.store) it.c it.b
+  returned : op_of it.op ≡ Op.block → it.ty ≡ no_index
+  term : op_of it.op ≡ Op.storage → it.c < length b.terms.nodes
+
+is_not : (op other : Op)
+    → (opens op ≡ true) ⊎ (is_final op ≡ true)
+    → (opens other ≡ false) × (is_final other ≡ false)
+    → ¬ (op ≡ other)
+is_not _ _ (inl is) (never, _) same = false≢true (sym never ∙ sym (ap opens same) ∙ is)
+is_not _ _ (inr is) (_, never) same = false≢true (sym never ∙ sym (ap is_final same) ∙ is)
+
+has_no_list : (op : Op) → (opens op ≡ true) ⊎ (is_final op ≡ true) → has_list op ≡ false
+has_no_list Op.construct kind = absurd (is_not Op.construct Op.construct kind (refl, refl) refl)
+has_no_list Op.call kind = absurd (is_not Op.call Op.call kind (refl, refl) refl)
+has_no_list Op.other kind = absurd (is_not Op.other Op.other kind (refl, refl) refl)
+has_no_list _ _ = refl
+
+mod _ (old : Builder) (it : Instruction) (is_reachable : Bool) (stored : Stored)
+    (held : MayHold old stored) (marks : Marks old it) where
+  abbrev new : Builder
+  new = written old it is_reachable stored
+
+  marked : CanExtend old → Continues old new
+  marked can =
+      continues_with old it is_reachable stored held can
+        (marks.has_flags, (is_not _ Op.exit marks.kind (refl, refl), marks.no_block_ends))
+        marks.unlinked (λ never. absurd (false≢true (sym (has_no_list _ marks.kind) ∙ never)))
+        (record {
+          operands = marks.operands;
+          variable = elim [
+            | inl never ↦ absurd (is_not _ Op.get marks.kind (refl, refl) never)
+            | inr never ↦ absurd (is_not _ Op.set marks.kind (refl, refl) never)
+          ];
+          arms = marks.arms;
+          returned = λ is never. absurd (omega only (marks.returned is, never));
+        },
+          record {
+            of_storage = λ is. omega only (marks.term is, counted old.terms);
+            of_field = λ never. absurd (is_not _ Op.field marks.kind (refl, refl) never);
+          })
+
+  started : {targets : List ℕ}
+      → CanExtend old
+      → opens (op_of it.op) ≡ true
+      → Opened targets old new (op_of it.op)
+  started can starts =
+      let out = (state_of old).out in
+      let rows = rows_are old it is_reachable stored held in
+      let size = length-map old.out instruction_of in
+      let is : (row (state_of new).out (length old.out)).op ≡ op_of it.op =
+        rw (rows, ← size)
+          (ap (λ (x : Theory.Instruction). x.op) (row_end out (instruction_of it))) in
+      record {
+        continues = marked can;
+        is = is;
+        is_open = λ target. record {
+          is_one = ap is_target is ∙ target;
+          not_ended = λ end ends later.
+              let inside = op_is_inside (state_of new).out end λ never. cc only (ends, never) in
+              absurd (
+                omega only
+                  (inside, later, ap length rows, size, length_next out (instruction_of it)));
+        };
+        nests = λ scopes _ nesting.
+            rw (rows, ← size) (adds_start out scopes (instruction_of it) starts nesting);
+      }
+
+  ended : {targets : List ℕ} {first : Builder}
+      → Opened targets first old (start_for (op_of it.op))
+      → (is_final (op_of it.op) ≡ true) × (it.c ≡ length first.out)
+      → Extended targets first new []
+  ended opened (final, start) = record {
+    continues = continues_then opened.continues (marked opened.continues.can);
+    given = no_value new;
+    nests = λ scopes among nesting. rw (rows_are old it is_reachable stored held) (
+        adds_end (state_of old).out scopes (instruction_of it) (final, rw start opened.is)
+          (rw start (opened.nests scopes among nesting)));
+  }
+
+block_or_lasting : (op : Op) → (is_target op ≡ true) ⊎ (is_lasting op ≡ true) ⊎ (opens op ≡ false)
+block_or_lasting Op.block = inl refl
+block_or_lasting Op.end_block = inr (inr refl)
+block_or_lasting Op.exit = inr (inr refl)
+block_or_lasting _ = inr (inl refl)
+
+mod _ {targets : List ℕ} {old middle new : Builder} {kind : Op}
+    (opened : Opened targets old middle kind) (starts : opens kind ≡ true) where
+  still_opened :
+      Continues middle new
+      → ((scopes : List ℕ)
+          → AreAmongScopes targets scopes
+          → IsNesting (state_of middle).out (length old.out ∷ scopes)
+          → IsNesting (state_of new).out (length old.out ∷ scopes))
+      → Opened targets old new kind
+  still_opened step nests = record {
+    continues = continues_then opened.continues step;
+    is = elim (block_or_lasting kind) [
+      | inl target ↦ (step.opens _ (opened.is_open target)).1 ∙ opened.is
+      | inr (inl lasting) ↦
+          keeps_op (state_of middle).out (state_of new).out _ kind step.rows
+            (opened.is, lasting, λ never. false≢true (sym (ap opens never) ∙ starts))
+      | inr (inr never) ↦ absurd (false≢true (sym never ∙ starts))
+    ];
+    is_open = λ target. (step.opens _ (opened.is_open target)).0;
+    nests = λ scopes among nesting. nests scopes among (opened.nests scopes among nesting);
+  }
+
+  pub goes_on :
+      {results : List ℕ} → Extended targets middle new results → Opened targets old new kind
+  goes_on it =
+      still_opened it.continues
+        λ scopes among. it.nests (length old.out ∷ scopes) λ target p. inr (among target p)
+
+  -- The body may exit to its own start too.
+  pub goes_on_inside : {results : List ℕ}
+      → Extended (targets ++ [ length old.out ]) middle new results
+      → Opened targets old new kind
+  goes_on_inside it = still_opened it.continues λ scopes among.
+      it.nests (length old.out ∷ scopes) λ target p.
+        elim (in_front_or_last targets (length old.out) target p) [
+          | inl outer ↦ inr (among target outer)
+          | inr own ↦ inl own
+        ]
+
+pub can_read_inside : {old new : Builder} {kind : Op} {earlier later : List ℕ}
+    → CanDecodeInto old earlier
+    → Opened earlier old new kind × (is_target kind ≡ true)
+    → later ≡ earlier ++ [ length old.out ]
+    → CanDecodeInto new later
+can_read_inside {old} {earlier = earlier} (_, are_open) (opened, target) pushed =
+    (opened.continues.can,
+      λ other p. elim (in_front_or_last earlier (length old.out) other (rw pushed at p)) [
+        | inl outer ↦ (opened.continues.opens other (are_open other outer)).0
+        | inr own ↦ rw own (opened.is_open target)
+      ])
+
+with_floor : {targets : List ℕ} (b : Builder) (floor : ℕ)
+    → CanExtend b
+    → Extended targets b (record b { floor = floor }) []
+with_floor b floor can =
+    let same = continues_itself can in
+    record {
+      continues = record {
+        can = record {
+          whole = (whole_with_floor b can.whole floor).whole;
+          first_list = can.first_list;
+        };
+        still = λ _ p. p;
+        rows = same.rows;
+        opens = same.opens;
+        store = same.store;
+        first_list = refl;
+        count = same.count;
+        terms = same.terms;
+      };
+      given = λ _ never. absurd never;
+      nests = λ _ _ p. p;
+    }
+
+mod _ (targets : List ℕ) (b : Builder) (can : CanExtend b) where
+  pub opens_storage : (out : List Instruction) (ty term : ℕ)
+      → (out ≡ b.out ++ [ row_of Kind.Storage 64 ty 0 0 term ]) × (term < length b.terms.nodes)
+      → Opened targets b (record b { out = out }) Op.storage
+        × Extended [] (record b { out = out }) (record b { out = out }) [ length b.out ]
+  opens_storage _ ty term (is, below) =
+      let it = row_of Kind.Storage 64 ty 0 0 term in
+      let opened =
+        started b it b.is_reachable b.stored (inl refl)
+          (record {
+            has_flags = inl refl;
+            kind = inl refl;
+            no_block_ends = λ never. cc only never;
+            unlinked = λ never. absurd (false≢true never);
+            operands = no_value b;
+            arms = λ never. absurd (cc only never);
+            returned = λ never. absurd (cc only never);
+            term = λ _. below;
+          })
+          {targets = targets} can refl in
+      rw is (opened,
+        stays _ opened.continues.can (
+          one_value (written b it b.is_reachable b.stored)
+            (written_exists b it b.is_reachable b.stored refl)))
+
+  pub opens_block : (new : Builder) (mark : ℕ)
+      → new ≡ record b { out = b.out ++ [ row_of Kind.Block 64 no_index mark no_index 0 ] }
+      → Opened targets b new Op.block
+  opens_block _ mark is = rw is (
+      started b (row_of Kind.Block 64 no_index mark no_index 0) b.is_reachable b.stored (inl refl)
+        (record {
+          has_flags = inl refl;
+          kind = inl refl;
+          no_block_ends = λ never. cc only never;
+          unlinked = λ _. refl;
+          operands = no_value b;
+          arms = λ never. absurd (cc only never);
+          returned = λ _. refl;
+          term = λ never. absurd (cc only never);
+        })
+        can refl)
+
+  pub opens_loop : (new : Builder) (floor : ℕ)
+      → new ≡ record b {
+        out = b.out ++ [ row_of Kind.Loop 64 0 0 no_index 0 ];
+        stored = nothing_stored;
+      }
+      → Opened targets b (record new { floor = floor }) Op.loop
+  opens_loop new floor is =
+      let opened : Opened targets b new Op.loop = rw is (
+        started b (row_of Kind.Loop 64 0 0 no_index 0) b.is_reachable nothing_stored (inr refl)
+          (record {
+            has_flags = inl refl;
+            kind = inl refl;
+            no_block_ends = λ never. cc only never;
+            unlinked = λ _. refl;
+            operands = no_value b;
+            arms = λ never. absurd (cc only never);
+            returned = λ never. absurd (cc only never);
+            term = λ never. absurd (cc only never);
+          })
+          can refl) in
+      goes_on opened refl (with_floor new floor opened.continues.can)
+
+  pub exits : {new : Builder} (target : ℕ)
+      → IsIn target targets × IsOpenAt b target
+      → Exits b new target × StaysWhole b new []
+      → ((scopes : List ℕ)
+          → IsIn target scopes
+          → IsNesting (state_of b).out scopes
+          → IsNesting (state_of new).out scopes)
+      → Extended targets b new []
+  exits target (listed, is_open) (does, whole) nests = record {
+    continues = continues can (whole.whole, (does.at _ can.whole.sound is_open).1);
+    given = whole.given;
+    nests = λ scopes among. nests scopes (among target listed);
+  }
+
+mod _ {targets : List ℕ} {first last : Builder} where
+  pub ends_storage :
+      Opened targets first last Op.storage
+      → Extended targets first
+          (record last {
+            out = last.out ++ [ row_of Kind.EndStorage 16 0 0 0 (length first.out) ];
+          })
+          []
+  ends_storage opened =
+      ended last (row_of Kind.EndStorage 16 0 0 0 (length first.out)) last.is_reachable last.stored
+        (inl refl)
+        (record {
+          has_flags = inl refl;
+          kind = inr refl;
+          no_block_ends = λ never. cc only never;
+          unlinked = λ never. absurd (false≢true never);
+          operands = no_value last;
+          arms = λ never. absurd (cc only never);
+          returned = λ never. absurd (cc only never);
+          term = λ never. absurd (cc only never);
+        })
+        opened (refl, refl)
+
+  pub ends_loop : (floor : ℕ)
+      → Opened targets first last Op.loop
+      → Extended targets first
+          (record last {
+            out = last.out ++ [ row_of Kind.EndLoop 16 0 0 0 (length first.out) ];
+            is_reachable = false;
+            floor = floor;
+          })
+          []
+  ends_loop floor opened =
+      let closed =
+        ended last (row_of Kind.EndLoop 16 0 0 0 (length first.out)) false last.stored (inl refl)
+          (record {
+            has_flags = inl refl;
+            kind = inr refl;
+            no_block_ends = λ never. cc only never;
+            unlinked = λ never. absurd (false≢true never);
+            operands = no_value last;
+            arms = λ never. absurd (cc only never);
+            returned = λ never. absurd (cc only never);
+            term = λ never. absurd (cc only never);
+          })
+          opened (refl, refl) in
+      then closed (with_floor _ floor closed.continues.can)
+
+  pub is_block : Opened targets first last Op.block → IsBlockAt last (length first.out)
+  is_block opened = (opened.is_open refl, opened.is)
+
+  pub ends_block : {new : Builder} {P : Scene → State → State → Type 1}
+      → Opened targets first last Op.block
+      → DoesIf (IsBlockAt last (length first.out)) last new (length first.out) P
+      → StaysWhole last new []
+      → ((outer : List ℕ)
+          → IsNesting (state_of last).out (length first.out ∷ outer)
+          → IsNesting (state_of new).out outer)
+      → Extended targets first new []
+  ends_block opened does whole nests = record {
+    continues =
+        continues_below opened.continues
+          (whole.whole, (does.at _ opened.continues.can.whole.sound (is_block opened)).1)
+          λ _. omega only;
+    given = whole.given;
+    nests = λ scopes among nesting. nests scopes (opened.nests scopes among nesting);
+  }
+
+-- ## Switches
+
+-- So many arms are yet to be opened.
+pub record Forked (targets : List ℕ) (old new : Builder) (arms : Arms) (left : ℕ) : Type 0 where
+  pub opened : Opened targets old new Op.switch
+  pub position : arms.position ≡ length old.out
+  pub exist : ArmsExist new arms
+  pub counted : (arms.count + left ≡ arm_count new arms) × (arm_count new arms < 2 ^ 32)
+
+pub opens_switch :
+    {old b new : Builder} {arms : Arms} {test count first : ℕ} (targets : List ℕ) (left : ℕ)
+    → Extended [] old b [ test ]
+    → HasArms (tables_of b.store) first count × (count < 2 ^ 32) × (left ≡ count)
+    → (new ≡ record b {
+      out = b.out ++ [ row_of Kind.Switch 65 0 test count first ];
+      is_reachable = false;
+    })
+      × (arms ≡ record {
+        position = length b.out;
+        count = 0;
+        mark = length b.trail;
+        before = b.stored;
+        after = None;
+      })
+    → Forked targets b new arms left
+opens_switch {b = b} {test = test} {count} {first} targets _ read (has, small, all_left)
+      (is_new, is_arms) =
+    let it = row_of Kind.Switch 65 0 test count first in
+    let opened =
+      started b it false b.stored (inl refl)
+        (record {
+          has_flags = inl refl;
+          kind = inl refl;
+          no_block_ends = λ never. cc only never;
+          unlinked = λ never. absurd (false≢true never);
+          operands = read.given;
+          arms = λ _. has;
+          returned = λ never. absurd (cc only never);
+          term = λ never. absurd (cc only never);
+        })
+        {targets = targets} read.continues.can refl in
+    let is : (row (map instruction_of (b.out ++ [ it ])) (length b.out)).b ≡ count =
+      rw (map-append instruction_of b.out [ it ], ← (length-map b.out instruction_of))
+        (ap (λ (x : Theory.Instruction). x.b) (row_end (state_of b).out (instruction_of it))) in
+    rw (is_new, is_arms, all_left)
+      (record {
+        opened = opened;
+        position = refl;
+        exist = record {
+          is_switch = opened.is;
+          before = can_store_own _ opened.continues.can.whole.intact;
+          after = tt;
+        };
+        counted = omega only (is, small);
+      })
+
+mod _ {targets : List ℕ} {first b : Builder} {arms : Arms} where
+  pub can_end_arm : {left : ℕ} → Forked targets first b arms left → IsWhole b × ArmsExist b arms
+  can_end_arm forked = (forked.opened.continues.can.whole, forked.exist)
+
+  pub can_open_arm : {left : ℕ}
+      → Forked targets first b arms (suc left)
+      → IsWhole b × ArmsExist b arms × (arms.count < arm_count b arms)
+  can_open_arm forked = (forked.opened.continues.can.whole, forked.exist, omega only forked.counted)
+
+pub cond_has_arms : {b : Builder} → CanExtend b → HasArms (tables_of b.store) 0 2
+cond_has_arms {b} can =
+    let stocked = can.whole.sound.stocked in
+    record {
+      counted = (omega only, λ _. refl);
+      listed = λ index inside.
+          let which : (index ≡ 0) ⊎ (index ≡ 1) = omega only inside in
+          elim which [
+            | inl is ↦ rw is (_, stocked.cond_keys.0,
+                inl (omega only (is_below b.store.keys 0 stocked.cond_keys.1)),
+                λ never. absurd (omega only never))
+            | inr is ↦ rw is (_, stocked.cond_last, inr refl, λ _. refl)
+          ];
+    }
+
+mod _ {b : Builder} (store : Store) (all : Mir.Arms) (can : CanExtend b)
+    (adds : AddsArms b.store store all) where
+  pub with_arms : Extended [] b (record b { store = store }) []
+  with_arms =
+      with_tables store can
+        (rw adds.is (record {
+          instructions = is_itself _;
+          lists = is_itself _;
+          constants = is_itself _;
+          arms = record { more = map _ adds.arms; is = map-append _ b.store.arms adds.arms };
+          keys = record { more = adds.keys; is = refl };
+          others = is_itself _;
+        }))
+        (rw adds.is refl, rw adds.is refl)
+
+  pub switch_has_arms : HasArms (tables_of store) (length b.store.arms) (Decoded.arm_count all)
+  switch_has_arms = record {
+    counted = (some_arms all,
+        λ never. absurd (
+          omega only (never, length-map b.store.arms _,
+            is_below (tables_of b.store).arms 1 can.whole.sound.stocked.cond_last)));
+    listed = λ index.
+        keys_are_listed (tables_of store) all _ index
+          (adds.listed (tables_of store) (begins_itself _));
+  }
+
+mod _ {old new : Builder} (step : Continues old new) where
+  are_left : AreLeft old new
+  are_left = (step.still, storages_last (state_of old) (state_of new) step.rows)
+
+  still_after : (after : Maybe Stored) → IfSome after (CanStore old) → IfSome after (CanStore new)
+  still_after (Some it) can = can_still_store old new it are_left can
+  still_after None _ = tt
+
+  same_switch : (position : ℕ)
+      → (row (state_of old).out position).op ≡ Op.switch
+      → row (state_of new).out position ≡ row (state_of old).out position
+  same_switch position is =
+      let inside = op_is_inside (state_of old).out position λ never. cc only (is, never) in
+      let (later, there, like) =
+        step.rows position _ (row_found _ position inside) (ap is_lasting is) in
+      row_is _ position later there
+      ∙ elim like [ inl same ↦ same | inr (never, _) ↦ absurd (cc only (is, never)) ]
+
+rows_with : (old new : Builder) (it : Instruction)
+    → new.out ≡ old.out ++ [ it ]
+    → (state_of new).out ≡ (state_of old).out ++ [ instruction_of it ]
+rows_with old _ it is = rw is (map-append instruction_of old.out [ it ])
+
+mod _ {targets : List ℕ} {first old new : Builder} {arms : Arms} where
+  pub reads_in_arm : {left : ℕ} {results : List ℕ}
+      → Forked targets first old arms left
+      → Extended targets old new results
+      → Forked targets first new arms left
+  reads_in_arm forked it =
+      let same = same_switch it.continues arms.position forked.exist.is_switch in
+      record {
+        opened = goes_on forked.opened refl it;
+        position = forked.position;
+        exist = record {
+          is_switch = rw same forked.exist.is_switch;
+          before = can_still_store old new arms.before (are_left it.continues) forked.exist.before;
+          after = still_after it.continues arms.after forked.exist.after;
+        };
+        counted = rw same forked.counted;
+      }
+
+  pub opens_arm : {left : ℕ} {P : Scene → State → State → Type 1} (next : Arms)
+      → Forked targets first old arms (suc left)
+      → Does old new P
+      → (StaysWhole old new [] × ArmsExist new next) × IsNextArm arms old next
+      → new.out ≡ old.out ++ [ row_of Kind.Case 80 0 0 0 arms.position ]
+      → Forked targets first new next left
+  opens_arm next forked does ((whole, exist), follows) is =
+      let can = forked.opened.continues.can in
+      let step = continues can (whole.whole, (does.at _ can.whole.sound tt).1) in
+      let same = same_switch step arms.position forked.exist.is_switch in
+      let count : arm_count new next ≡ arm_count old arms = rw (follows.same.0, same) refl in
+      record {
+        opened = still_opened forked.opened refl step λ scopes _ nesting.
+            rw (rows_with old new _ is, ← forked.position)
+              (adds_case (state_of old).out scopes _ (refl, forked.exist.is_switch)
+                (rw forked.position nesting));
+        position = follows.same.0 ∙ forked.position;
+        exist = exist;
+        counted = omega only (forked.counted, follows.count, count);
+      }
+
+  pub ends_switch : {left : ℕ} {P : Scene → State → State → Type 1}
+      → Forked targets first old arms left
+      → Does old new P
+      → StaysWhole old new []
+      → new.out ≡ old.out ++ [ row_of Kind.EndSwitch 16 0 0 0 arms.position ]
+      → Extended targets first new []
+  ends_switch forked does whole is =
+      let can = forked.opened.continues.can in
+      record {
+        continues =
+            continues_then forked.opened.continues
+              (continues can (whole.whole, (does.at _ can.whole.sound tt).1));
+        given = whole.given;
+        nests = λ scopes among nesting. rw (rows_with old new _ is) (
+            adds_end (state_of old).out scopes _ (refl, forked.exist.is_switch)
+              (rw forked.position (forked.opened.nests scopes among nesting)));
+      }
+
+pub popped : (old later targets : List ℕ) (result : Maybe ℕ) (own : ℕ)
+    → old ≡ targets ++ [ own ]
+    → MatchOption result ((old ≡ []) × (later ≡ [])) (λ last. old ≡ later ++ [ last ])
+    → later ≡ targets
+popped _ later targets (Some last) own pushed is =
+    (same_ends later targets last own (sym is ∙ pushed)).0
+popped _ _ targets None own pushed (empty, _) =
+    absurd (omega only (ap length (sym empty ∙ pushed), length_next targets own))

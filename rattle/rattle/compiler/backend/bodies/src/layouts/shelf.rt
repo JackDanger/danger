@@ -1,0 +1,332 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A list of named items, each of which stays in the file until it is asked for.
+
+ghost { from Rattle.base.specs.Text use Bytes };
+ghost { from Rattle.codegen.specs.Formats.UnitNamed use format as format_of_Named };
+ghost { from Rattle.encoding.specs.File use read_all };
+ghost { from Rattle.mir_library.specs.Layouts use ArePlaces, IsPlace, text_at };
+ghost { from RattleLemmas.Options use IfSome };
+
+use base::{ItemId, Snapshot};
+use codegen::Named;
+use encoding::keys::Columns;
+use encoding::{Decoder, Encode, Keys, SharedBytes, Words, unsplice};
+use memo::{Memo, Suits};
+use std::marker::Model;
+
+/// `None` is for bytes that are damaged.
+pub type Found<T> = Option<Named<T>>;
+
+pub trait Load {
+    ghost meaning: { Bytes → Self };
+
+    fn loaded(bytes: &[u8]) -> Self
+        ensures { result ≡ meaning bytes.now };
+}
+
+impl<T: Encode> Load for Option<Named<T>> {
+    ghost meaning = { read_all (format_of_Named T-Encode.format) };
+
+    #[total]
+    fn loaded(bytes: &[u8]) -> Self {
+        encoding::from_payload(bytes).ok()
+    }
+}
+
+/// The ids, and where each item's pieces start and end.
+pub(super) type Directory = (Columns, Words);
+
+/// An end is in the upper half of a word.
+pub(super) const HALF: u64 = 1 << 32;
+
+const CHUNK: usize = 16;
+
+#[derive(Drop)]
+#[keyed_by(Load)]
+pub struct Shelf<T: Load> {
+    file: Listing,
+    /// Each has the cells of `CHUNK` items, once any of them is asked for.
+    chunks: Vec<Memo<Place, Chunk<T>>>,
+    ghost invariant: {
+        (length file.ids.keys < length chunks * 16) × ArePlaces file 0 16 chunks
+    },
+}
+
+#[derive(Drop)]
+struct Listing {
+    ids: Keys,
+    extents: Words,
+    /// Each item's name and MIR, spliced.
+    bytes: SharedBytes,
+    ghost has_extents: {
+        (length extents ≡ length ids.keys) × (length ids.keys < 2 ^ 32)
+    },
+}
+
+/// Where in which file an item is. It has no bytes.
+#[derive(Drop)]
+struct Place {
+    file: Snapshot<Listing>,
+    position: Snapshot<usize>,
+}
+
+type Cell<T: Load> = Memo<Place, Loaded<T>>;
+
+#[derive(Drop)]
+struct Loaded<T> {
+    value: T,
+}
+
+impl<T: Load> Suits<Place> for Loaded<T> {
+    ghost suits = {
+        λ at it. it.value ≡ T-Load.meaning (text_at at.file.value at.position.value)
+    };
+}
+
+#[derive(Drop)]
+#[keyed_by(Load)]
+struct Chunk<T: Load> {
+    cells: Vec<Cell<T>>,
+}
+
+impl<T: Load> Suits<Place> for Chunk<T> {
+    ghost suits = {
+        λ at chunk.
+          (length chunk.cells ≡ 16) × ArePlaces at.file.value at.position.value 1 chunk.cells
+    };
+}
+
+/// An item's name, which is mostly in one piece.
+#[derive(Drop)]
+pub enum Label<'a> {
+    InFile(&'a [u8]),
+    Made(Vec<u8>),
+}
+
+impl Label<'_> {
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Label::InFile(bytes) => bytes,
+            Label::Made(bytes) => bytes,
+        }
+    }
+}
+
+/// One of its items.
+#[keyed_by(Load)]
+pub struct Shelved<'a, T: Load> {
+    shelf: &'a Shelf<T>,
+    index: usize,
+    ghost is_inside: { index < length shelf.now },
+}
+
+/// A derive would bound every parameter.
+impl<'a, T: Load> Drop for Shelved<'a, T> {
+    fn drop(&mut self);
+}
+
+impl<T: Load> Model for Shelf<T> {
+    ghost Value = { List ℕ };
+
+    ghost Shelf = {
+        λ file chunks. file.ids.keys
+    };
+}
+
+impl<T: Load + Drop + Send + Sync> Shelf<T> {
+    pub(super) fn new(directory: Directory, bytes: SharedBytes) -> Option<Self>
+        ensures { IfSome result λ it. it ≡ directory.0.0 }
+    {
+        let (ids, extents) = directory;
+        let ids = Keys::new(ids);
+        if extents.len() != ids.len() || ids.len() > u32::MAX as usize {
+            return None;
+        }
+        let file = Listing {
+            ids,
+            extents,
+            bytes,
+        };
+        let chunks = memos(&file, 0, CHUNK, file.ids.len() / CHUNK + 1);
+        Some(Shelf { file, chunks })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.file.ids.len()
+    }
+
+    #[inline]
+    pub fn id(&self, index: usize) -> ItemId
+        requires { index < length self.now }
+    {
+        ItemId::from_bits(self.file.ids.get(index))
+    }
+
+    /// It is empty if the item is damaged.
+    pub fn label(&self, index: usize) -> Label<'_>
+        requires { index < length self.now }
+    {
+        match self.file.first_piece(index).and_then(name_in) {
+            Some(name) => Label::InFile(name),
+            None => {
+                let text = self.file.text(index);
+                let name = text.get(8..).and_then(name_in);
+                Label::Made(name.unwrap_or(&[]).to_vec())
+            }
+        }
+    }
+
+    #[inline]
+    pub fn at(&self, index: usize) -> Shelved<'_, T>
+        requires { index < length self.now }
+    {
+        Shelved { shelf: self, index }
+    }
+
+    #[inline]
+    pub fn search(&self, id: ItemId) -> Option<Shelved<'_, T>> {
+        let (first, end) = self.file.ids.find(id.to_bits());
+        if first < end {
+            Some(self.at(first))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn add_ids(&self, out: &mut Vec<ItemId>) {
+        for index in 0..self.len() {
+            out.push(self.id(index));
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> &T
+        requires { index < length self.now }
+    {
+        let cell = cell_at(&self.chunks[index / CHUNK], &self.file, index);
+        match cell.get() {
+            Some(found) => &found.value,
+            None => first_use(cell, &self.file, index),
+        }
+    }
+}
+
+impl Listing {
+    /// The item with its id, or nothing if its pieces are damaged.
+    fn text(&self, index: usize) -> Vec<u8>
+        requires { index < length self.now.ids.keys }
+        ensures { result ≡ text_at self.now index }
+    {
+        let (id, extent) = (self.ids.get(index), self.extents.get(index));
+        let (start, end) = ((extent % HALF) as usize, (extent / HALF) as usize);
+        match unsplice(id.to_le_bytes().to_vec(), self.bytes.as_slice(), start, end) {
+            Some(text) => text,
+            None => Vec::new(),
+        }
+    }
+
+    /// The bytes of the first piece, unless that is a copy.
+    fn first_piece(&self, index: usize) -> Option<&[u8]>
+        requires { index < length self.now.ids.keys }
+    {
+        let start = (self.extents.get(index) % HALF) as usize;
+        let (first, rest) = self.bytes.as_slice().get(start..)?.split_first()?;
+        if *first < 128 {
+            rest.get(..*first as usize + 1)
+        } else {
+            None
+        }
+    }
+}
+
+fn name_in(bytes: &[u8]) -> Option<&[u8]> {
+    Decoder::new(bytes).read_short_bytes().ok()
+}
+
+#[inline(always)]
+fn cell_at<'a, T: Load + Drop + Send + Sync>(
+    chunk: &'a Memo<Place, Chunk<T>>,
+    file: &Listing,
+    position: usize,
+) -> &'a Cell<T>
+    requires { IsPlace file.now (position / 16 * 16) chunk.now × (position < 2 ^ 32) }
+    ensures { IsPlace file.now position result.now }
+{
+    let chunk = match chunk.get() {
+        Some(chunk) => chunk,
+        None => first_in(chunk, file, position / CHUNK * CHUNK),
+    };
+    &chunk.cells[position % CHUNK]
+}
+
+#[inline(never)]
+fn first_in<'a, T: Load + Drop + Send + Sync>(
+    chunk: &'a Memo<Place, Chunk<T>>,
+    file: &Listing,
+    first: usize,
+) -> &'a Chunk<T>
+    requires { IsPlace file.now first chunk.now × (first < 2 ^ 32) }
+    ensures {
+        (length result.now.cells ≡ 16) × ArePlaces file.now first 1 result.now.cells
+    }
+{
+    chunk.fill(Chunk {
+        cells: memos(file, first, 1, CHUNK),
+    })
+}
+
+#[inline(never)]
+fn first_use<'a, T: Load + Drop + Send + Sync>(
+    cell: &'a Cell<T>,
+    file: &Listing,
+    position: usize,
+) -> &'a T
+    requires { IsPlace file.now position cell.now × (position < length file.now.ids.keys) }
+{
+    let value = T::loaded(&file.text(position));
+    &cell.fill(Loaded { value }).value
+}
+
+fn memos<T: Suits<Place> + Drop + Sync>(
+    file: &Listing,
+    first: usize,
+    step: usize,
+    count: usize,
+) -> Vec<Memo<Place, T>>
+    requires { first + count * step < 2 ^ 64 }
+    ensures count { length result ≡ count }
+    ensures places { ArePlaces file.now first step result }
+{
+    let (mut memos, mut position) = (Vec::with_capacity(count), first);
+    for _number in 0..count {
+        memos.push(Memo::new(&place(file, position)));
+        position += step;
+    }
+    memos
+}
+
+#[inline]
+fn place(file: &Listing, position: usize) -> Place
+    ensures { IsPlace file.now position result }
+{
+    Place {
+        file: Snapshot::of(file),
+        position: Snapshot::of(&position),
+    }
+}
+
+impl<'a, T: Load + Drop + Send + Sync> Shelved<'a, T> {
+    pub fn label(&self) -> Label<'a> {
+        self.shelf.label(self.index)
+    }
+
+    #[inline]
+    pub(super) fn get(&self) -> &'a T {
+        self.shelf.get(self.index)
+    }
+}

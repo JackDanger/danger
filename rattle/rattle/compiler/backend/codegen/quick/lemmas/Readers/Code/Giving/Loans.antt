@@ -1,0 +1,288 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loans around an instruction that gives a value.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Code.Lending use Plan, lasts, loan_of, loans_at, shadow, source_of
+from Rattle.flat.specs.Internal.Code.Loans use IsInMemory
+from Rattle.flat.specs.Internal.Code.Reading use
+    AreEarlier, Fits, IsReady, MayStay, Source, frame_in, is_made, planned
+from Rattle.flat.specs.Internal.Data use Holds, IsThere, IsWhole, kept_as
+from Rattle.flat.specs.Lemmas.Readers.Code.Folded use step_is_under
+from Rattle.flat.specs.Lemmas.Readers.Code.Lending use
+    IsLent, in_loans, lent_before, lent_is_made, loans_in
+from Rattle.flat.specs.Lemmas.Readers.Lowering.Keeping use same_entry
+from Rattle.flat.specs.Open use IsStart
+from Rattle.flat.specs.Types.FromCodeReader use Reader
+from Rattle.flat.types use
+    data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer, from_code-Owner as Owner
+use Rattle.flat_rules.specs.Reading.Data as Kept
+from Rattle.flat_rules.specs.Reading.Data use Regs
+from Rattle.flat_rules.specs.Reading.Known use Run, locals_in, this
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Reading.Control use Running, as_run, leaving_fewer, then_passes
+from Rattle.o3_rules.specs.Lemmas.Reading.Leaving use stays_inside, until_leaving
+from Rattle.o3_tracking.specs.Known use Scope, lending
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+use Rattle.o3_tracking.specs.Reading.Reader as Tracking
+from Rattle.o3_tracking.specs.Reading.Reader use types
+from Rattle.o3_tracking.specs.Reading.Statements use Passes, leaving, run_reserved
+from Rattle.o3_tracking.specs.Reading.Within use AreUsed
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, AreApartFrom, Loan, Loans, buffer
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Internal.Uses use body_uses, statement_uses
+from RattleDenotation.Denotation use and_then, exiting, normally, returning, run_body
+use RattleLanguage.Bytes as Mir
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use ◌⨾◌
+from RattleLanguage.Value use uninit
+from RattleLists.Cases use by_test
+from RattleLists.Elements use is_below
+from RattleLists.Members use in_back, in_front
+from RattleSpecializer.Code use Op
+from RattleSpecializer.Meaning use CanRun, Frame, Ready, also, at, local_of, variable
+from RattleTables.Table use IsIn
+from RattleTrees.Proofs.Tree use bind_assoc, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Statements
+
+pub used_apart : (it : Tracking.Reader) (first : Syntax.Statement) (rest : Syntax.Body)
+    → AreUsed it (body_uses (first ⨾ rest))
+    → AreUsed it (statement_uses first) × AreUsed it (body_uses rest)
+used_apart _ first rest used =
+    (λ own listed. used own (in_front (statement_uses first) (body_uses rest) own listed),
+      λ own listed. used own (in_back (statement_uses first) (body_uses rest) own listed))
+
+mod _ {it : Tracking.Reader} ⦃laws : Obeys it⦄ ⦃forgets : it.Forgets⦄ {scope : Scope}
+    {targets : List ℕ} (exits : List Loans) where
+  pub passes_plainly : {run : Running} {from to : it.Code} (more between : Loans)
+      → AreAmong between more
+      → Passes it scope [] (λ _. more) run from to
+      → Passes it scope targets (leaving between exits) run from to
+  passes_plainly more between among passes = stays_inside exits between (
+      leaving_fewer (λ _. more)
+        (elim [
+          | normally _ ↦ λ _ _ _. among
+          | exiting _ _ ↦ λ _ _ _ _ never. absurd never
+          | returning _ ↦ λ _ _ _ _ never. absurd never
+        ])
+        passes)
+
+  pub pair_passes :
+      (first second : Syntax.Statement) (rest : Syntax.Body) (between after : Loans)
+      {from middle to : it.Code}
+      → Passes it scope targets
+          (leaving between exits)
+          (λ locals. run_reserved it first locals >>= and_then (run_reserved it second))
+          from middle
+      → Passes it
+          (lending scope between)
+          targets
+          (leaving after exits)
+          (run_body it.context (types it) rest)
+          middle to
+      → Passes it scope targets
+          (leaving after exits)
+          (run_body it.context (types it) (first ⨾ second ⨾ rest))
+          from to
+  pair_passes first second rest between after pair later =
+      let then = and_then (run_body it.context (types it) rest) in
+      let next = and_then (run_reserved it second) in
+      as_run
+        (λ locals.
+          ap (λ own. run_reserved it first locals >>= own)
+            (fun_ext (elim [
+              | normally _ ↦ refl
+              | exiting depth own ↦ sym (pure-bind (exiting depth own) then)
+              | returning value ↦ sym (pure-bind (returning value) then)
+            ]))
+          ∙ sym (bind_assoc (run_reserved it first locals) next then))
+        (then_passes _ _ between (rw (until_leaving between after exits) pair) later)
+
+-- ## Data
+
+pub memory_is_set : (value : Datum) (each : ℕ → ℕ) (pointer : ℕ)
+    → kept_as value.ty.form value.at each ≡ Kept.memory pointer
+    → IsInMemory value
+memory_is_set value each pointer = by value.ty.form refl
+  where
+    by : (form : Form)
+        → value.ty.form ≡ form
+        → kept_as form value.at each ≡ Kept.memory pointer
+        → IsInMemory value
+    by Form.Memory form kept = (form, λ unset. cc only (rw unset at kept))
+    by Form.Words _ kept =
+        by_test (eqb value.at (2 ^ 32 - 1)) (λ unset. absurd (cc only (rw unset at kept)))
+          λ is_set. absurd (cc only (rw is_set at kept))
+    by _ _ kept = absurd (cc only kept)
+
+pub scalar_is_whole :
+    (form : Form) (at size : ℕ) (each : ℕ → ℕ) (image : Mir.Bytes) (kind : Kept.Form) (own i : ℕ)
+    → IsWhole form size image
+    → kept_as form at each ≡ Kept.scalar kind own
+    → i < size
+    → ¬ (image i ≡ uninit)
+scalar_is_whole Form.Words at _ _ _ _ _ _ _ kept =
+    by_test (eqb at (2 ^ 32 - 1)) (λ unset. absurd (cc only (rw unset at kept)))
+      λ is_set. absurd (cc only (rw is_set at kept))
+scalar_is_whole Form.Memory at _ _ _ _ _ _ _ kept =
+    by_test (eqb at (2 ^ 32 - 1)) (λ unset. absurd (cc only (rw unset at kept)))
+      λ is_set. absurd (cc only (rw is_set at kept))
+scalar_is_whole _ _ _ _ _ _ _ i whole _ = whole i
+
+pub held_as_planned :
+    (source : Source) (plan : Plan) (it : Run) (now : MirState) (l : Lowerer) (value : Datum)
+    (address : ℕ) (image : Mir.Bytes) (regs : Regs) (bytes : Bytes)
+    → IsStart l.words plan.words × IsThere l value
+    → Holds it now l value address image regs bytes
+    → Kept.Holds
+        (this it)
+        it.program it.placement now regs bytes
+        (planned source plan value)
+        address value.ty.size image
+held_as_planned source plan it now l value address image regs bytes (starts, there) =
+    by value.ty.form refl
+  where
+    by : (form : Form)
+        → value.ty.form ≡ form
+        → Holds it now l value address image regs bytes
+        → Kept.Holds
+            (this it)
+            it.program it.placement now regs bytes
+            (planned source plan value)
+            address value.ty.size image
+    by Form.Words form holds =
+        by_test (eqb value.at (2 ^ 32 - 1)) (λ unset. rw (form, unset) (rw (form, unset) at holds))
+          λ is_set.
+            let (all, has, each) = rw (form, is_set) at holds in
+            rw (form, is_set) (all,
+                λ index inside.
+                  rw
+                    (same_entry l.words plan.words _ starts
+                      ((rw (form, is_set) at there) index inside).0)
+                    (has index inside),
+                each)
+    by _ form holds = rw form (rw form at holds)
+
+-- ## Loans
+
+pub lent_still : (frame : Frame) (plan : Plan) (before : Ready) (here later value : ℕ)
+    → CanRun frame before here × (here ≤ later)
+    → IsLent frame plan (also here before) later value
+    → (value ≡ here) ⊎ IsLent frame plan before later value
+lent_still frame plan before here later value can lent =
+    elim (lent_before frame plan before here later value can lent) [
+      | inl same ↦ inl same
+      | inr was ↦ inr (record {
+        is_inside = was.is_inside;
+        is_made = was.is_made;
+        user = was.user;
+        user_is_inside = was.user_is_inside;
+        is_needed = was.is_needed;
+        lasts = lent.lasts;
+      })
+    ]
+
+pub only_one_is_new : (frame : Frame) (plan : Plan) (before : Ready) (here later : ℕ)
+    → CanRun frame before here × (here ≤ later)
+    → AreAmong
+        (loans_at frame plan (also here before) later)
+        (loan_of frame plan here ∷ loans_at frame plan before later)
+only_one_is_new frame plan before here later can loan listed =
+    let (value, lent, same) = loans_in frame plan _ later loan listed in
+    elim (lent_still frame plan before here later value can lent) [
+      | inl is_here ↦ inl (rw (same, is_here) refl)
+      | inr was ↦ inr (rw same (in_loans frame plan was))
+    ]
+
+-- Neither the value nor the instruction that puts it somewhere has a loan.
+pub none_is_new : (frame : Frame) (plan : Plan) (before : Ready) (here : ℕ)
+    → CanRun frame before here × CanRun frame (also here before) (suc here)
+    → (lasts frame plan here (suc (suc here)) ≡ false) × (plan.is_made (suc here) ≡ false)
+    → AreAmong
+        (loans_at frame plan (also (suc here) (also here before)) (suc (suc here)))
+        (loans_at frame plan before (suc (suc here)))
+none_is_new frame plan before here (first, second) (ended, unmade) loan listed =
+    let later = suc (suc here) in
+    let (value, lent, same) = loans_in frame plan _ later loan listed in
+    elim (lent_still frame plan _ (suc here) later value (second, omega only) lent) [
+      | inl is_next ↦ absurd (cc only (unmade, rw is_next at lent.is_made))
+      | inr was ↦ elim (lent_still frame plan before here later value (first, omega only) was) [
+        | inl is_here ↦ absurd (cc only (ended, rw is_here at lent.lasts))
+        | inr still ↦ rw same (in_loans frame plan still)
+      ]
+    ]
+
+mod _ {source : Source} {it : Run} {plan : Plan} {r : Reader} {here : ℕ}
+    (ready : IsReady source r here) (fits : Fits source it plan r here) where
+  abbrev frame : Frame
+  frame = frame_in source
+
+  is_real : (value : ℕ)
+      → is_made r value ≡ true
+      → (at frame value).folds ≡ false
+      → local_of frame value < length frame.types
+  is_real value made plain = is_below frame.types _ ((ready.made value made).1.if_local plain).0.1
+
+  -- No place starts from a name that MIR lacks.
+  pub shadow_is_unread : (value position : ℕ) (place : Syntax.Place)
+      → is_made r value ≡ true
+      → it.aims (loan_of frame plan value).local place
+      → ¬ (IsIn (shadow frame position) (locals_in place))
+  shadow_is_unread value position place made aims read =
+      let (other, same, steps) = fits.aims_only _ place aims in
+      by_test (at frame value).folds
+        (λ folds.
+          let equal : other ≡ value = omega only (rw folds at same) in
+          let under =
+            step_is_under ready {fuel = value} _ (omega only, made, folds) refl (rw equal at steps)
+              read in
+          omega only (under.is_it.0, is_real under.value under.was_made.0 under.is_it.1))
+        λ plain. omega only (rw plain at same, is_real value made plain)
+
+  mod _ (before : Ready) (early : AreEarlier before here) (later : ℕ) where
+    pub shadow_is_new : (other : Loan)
+        → IsIn other (loans_at frame plan before later)
+        → ¬ (other.local ≡ shadow frame here)
+    shadow_is_new other listed equal =
+        let (value, lent, same) = loans_in frame plan before later other listed in
+        let (below, made, _) = lent_is_made ready fits before early later value lent in
+        by_test (at frame value).folds (λ folds. omega only (below, rw (same, folds) at equal))
+          λ plain. omega only (is_real value made plain, rw (same, plain) at equal)
+
+    spared_by_set : (value position : ℕ) (owner : Owner)
+        → MayStay source r value owner × (plan.owner value ≡ owner)
+        → (value < position) × (position < later) × (lasts frame plan value later ≡ true)
+        → (at frame position).op ≡ Op.set
+        → ¬ (source_of frame owner ≡ buffer (variable frame (at frame position).c))
+    spared_by_set _ position (Owner.Variable number) ((_, _, _, spared, form), owned)
+          (past, inside, still) is_set same =
+        let equal : number ≡ (at frame position).c = grind_qf only same in
+        cc only (
+          rw (is_set, rw equal at form) at
+            (spared position (past, grind_qf only (inside, rw owned at still))))
+    spared_by_set _ _ _ _ _ _ never = cc only never
+
+    -- What is lent past a write to a variable's room isn't in it.
+    pub apart_from_set : (position : ℕ)
+        → (here ≤ position) × (position < later)
+        → ((at frame position).op ≡ Op.set) × ((at frame position).c < frame.variable_count)
+        → AreApartFrom (loans_at frame plan before later) (variable frame (at frame position).c)
+    apart_from_set position range (is_set, exists) loan listed =
+        let (value, lent, same) = loans_in frame plan before later loan listed in
+        let (below, made, owner) = lent_is_made ready fits before early later value lent in
+        let real = is_below frame.types _ (ready.variables _ exists).1.1 in
+        (λ equal.
+            by_test (at frame value).folds (λ folds. omega only (real, rw (same, folds) at equal))
+              λ plain. grind_qf only (exists, rw (same, plain) at equal),
+          rw (same, owner)
+            (spared_by_set value position _ ((ready.made value made).1.may_stay, owner)
+              (omega only (below, range), range.1, lent.lasts) is_set))

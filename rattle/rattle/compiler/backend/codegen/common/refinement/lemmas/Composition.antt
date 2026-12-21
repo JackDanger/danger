@@ -1,0 +1,159 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Any refinement may go between lowering and the back end.
+
+from Prim.Native.Nat use ℕ
+from Rattle.o3_interface.specs.Boundary use IsAtEntry, entry_words
+from Rattle.o3_interface.specs.Emitted use Emitted
+from Rattle.o3_interface.specs.Frame use
+    CpuOf, Frame, IsPlaced, IsSane, Scene, caller_space, frame_at, processor_of
+from Rattle.o3_interface.specs.Held use Held, IsMonotone, memory_of
+from Rattle.o3_interface.specs.Lowered use
+    Lowered, MayOpen, Soon, beside, leads_now, may_read, mir_of
+from Rattle.o3_refinement.specs.Lemmas.Following use
+    Halves, Planned, Rests, follow, passed_origin, planning
+from Rattle.o3_refinement.specs.Lemmas.Plans use as_plan
+from Rattle.o3_refinement.specs.Lemmas.Rounds use finishes_round
+from Rattle.o3_refinement.specs.Lemmas.Running use
+    area_is_fresh, entry_are_words, free_spills, grants_frame, is_sane, may_write, runs_reach
+from Rattle.wide_run.specs.Run use Bytes, Fresh, Fun, Mem, Refinement, grant
+from RattleFunction.Function use Simulation
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Simulation use Reaches, State
+from std.Bool use true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst, sym, ◌≡◌
+
+mod _ (scene : Scene) (f last : Fun) (Given : Mem → Type 0) (start : State (processor_of scene))
+    (Done : State (processor_of scene) → Type 0) (same_area : scene.area ≡ f.area)
+    (lowered : Lowered scene f start Done) (refines : Refinement Given f last)
+    (source_is_monotone : IsMonotone f) (target_is_monotone : IsMonotone last)
+    (given : (frame : Frame scene) (held : Held) (bytes : Bytes)
+      → IsAtEntry frame
+      → IsPlaced frame
+      → IsSane scene.host.setting bytes
+      → Given (memory_of (caller_space frame) held bytes))
+    (emitted : (cpu : CpuOf scene) → (base : ℕ) × Emitted (frame_at scene cpu base) last) where
+  abbrev halves_at : (entry : CpuOf scene) → Halves scene
+  halves_at entry = record {
+    frame = frame_at scene entry (emitted entry).0;
+    source = f;
+    target = last;
+    Done = Done;
+    points = lowered.points (frame_at scene entry (emitted entry).0);
+    emitted = (emitted entry).1;
+    Given = Given;
+    refines = refines;
+    source_is_monotone = source_is_monotone;
+    target_is_monotone = target_is_monotone;
+  }
+
+  abbrev IsRunning : State (processor_of scene) → Type 0
+  IsRunning now = Done now ⊎ ((entry : CpuOf scene) × Planned (halves_at entry) now)
+
+  -- The prologue aborts, or makes the frame.
+  opens : (now : State (processor_of scene))
+      → lowered.Opens now
+      → MayOpen scene Done now
+      → Soon scene IsRunning now
+  opens now is_open may_open =
+      let it = halves_at now.cpu in
+      let waiting = mir_of scene now in
+      let at_entry : IsAtEntry it.frame = record {
+        is_at = may_open.is_at_entry.is_at;
+        is_called = may_open.is_at_entry.is_called;
+        is_on_stack = may_open.is_at_entry.is_on_stack;
+      } in
+      runs_reach it.frame waiting now.instructions
+        (λ _ cpu count _. elim [
+          | inl overflows ↦
+              reaches_then 0 0 (λ _ _ _ is_done. Reaches.arrives (inl is_done))
+                (may_open.may_overflow cpu count (record { is_at = overflows.is_at })) (omega only)
+                (omega only)
+          | inr (opened, rank, junk, holds) ↦ Reaches.assumes λ valid.
+              let sane = is_sane valid.0 in
+              let opened_at = beside scene waiting cpu count in
+              let words = entry_words it.frame in
+              Reaches.arrives (
+                inr (now.cpu,
+                  as_plan _ _ (Rests it) (
+                    follow it (planning it opened_at)
+                      (lowered.begins now it.frame.base cpu is_open opened valid) cpu count
+                      (record {
+                        start = f.enter it.frame.base words;
+                        first = cpu.bytes;
+                        target = last.enter it.frame.base words junk;
+                        bytes = cpu.bytes;
+                        rank = rank;
+                        is_private = free_spills it.frame waiting may_open.is_free;
+                        leads = λ own. leads_now (inl (own, refl, refl));
+                        holds = holds;
+                        explains = λ more grows.
+                            let caller = memory_of (caller_space it.frame) more cpu.bytes in
+                            refines.onward _ _ _ (
+                              subst
+                                (λ area.
+                                  refines.R (f.enter it.frame.base words)
+                                    (last.enter it.frame.base words junk)
+                                    (grant caller it.frame.base area cpu.bytes))
+                                (sym same_area)
+                                (refines.entry it.frame.base words caller cpu.bytes junk
+                                  (given it.frame more cpu.bytes at_entry opened.is_placed sane)
+                                  (entry_are_words it.frame)
+                                  (subst (λ area. Fresh caller it.frame.base area cpu.bytes)
+                                    same_area
+                                    (area_is_fresh it.frame waiting cpu more at_entry opened
+                                      may_open.is_free sane grows))));
+                      })
+                      (passed_origin it opened_at true now.steps count (omega only) (omega only))
+                      (inl (inl tt)))))
+        ])
+        (it.emitted.opens (may_read scene waiting) (may_write it.frame waiting) at_entry
+          (grants_frame it.frame waiting may_open.is_free))
+
+  simulates : Simulation (processor_of scene) scene.host.setting start Done
+  simulates = record {
+    Invariant = Soon scene IsRunning;
+    at_start =
+        reaches_then 0 0 (λ now _ _ (is_open, may_open). opens now is_open may_open) lowered.opens
+          (omega only) (omega only);
+    is_kept = λ origin soon.
+        reaches_then origin.steps origin.instructions
+          (λ now stepped executed. elim [
+            | inl is_done ↦ Reaches.arrives (inl is_done)
+            | inr (entry, planned) ↦
+                reaches_then 0 0
+                  (λ _ _ _. elim [
+                    | inl is_done ↦ Reaches.arrives (inl is_done)
+                    | inr (moved, inl again) ↦
+                        Reaches.arrives (inr (moved, inl (Reaches.arrives (inr (entry, again)))))
+                    | inr (moved, inr (site, enters, exits)) ↦ Reaches.arrives (
+                        inr (moved,
+                          inr (site, enters,
+                            λ after has_exited.
+                              Reaches.arrives (inr (entry, exits after has_exited)))))
+                  ])
+                  (finishes_round (halves_at entry) (lowered.is_kept (halves_at entry).frame) origin
+                    now stepped executed planned)
+                  (omega only) (omega only)
+          ])
+          soon (omega only) (omega only);
+  }
+
+pub halves_compose :
+    (scene : Scene) (f last : Fun) (Given : Mem → Type 0) (start : State (processor_of scene))
+    (Done : State (processor_of scene) → Type 0)
+    → scene.area ≡ f.area
+    → Lowered scene f start Done
+    → Refinement Given f last
+    → IsMonotone f
+    → IsMonotone last
+    → ((frame : Frame scene) (held : Held) (bytes : Bytes)
+        → IsAtEntry frame
+        → IsPlaced frame
+        → IsSane scene.host.setting bytes
+        → Given (memory_of (caller_space frame) held bytes))
+    → ((cpu : CpuOf scene) → (base : ℕ) × Emitted (frame_at scene cpu base) last)
+    → Simulation (processor_of scene) scene.host.setting start Done
+halves_compose = simulates

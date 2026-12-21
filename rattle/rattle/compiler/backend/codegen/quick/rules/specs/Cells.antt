@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An object's bytes in variables.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State, is_as, value
+from Rattle.flat_ir.specs.Operators use is_wide
+from Rattle.flat_ir.specs.Program use Placement, Program
+from Rattle.flat_ir.specs.Words use Byte, Word, low_part, plain, signs, unless_blank
+from Rattle.flat_rules.specs.Knowing use IsInformed
+from Rattle.flat_stages.specs.Building use IsMore, IsQuiet, IsSound, OnlyAdds, Slides
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- Where each byte is kept.
+pub record Cells : Type 0 where
+  pub size : ℕ
+  pub first : ℕ
+  pub end : ℕ  -- the variables are those from `first` up to here
+  pub variable : (offset : ℕ) → ℕ
+  pub width : (offset : ℕ) → ℕ  -- how many bytes that variable has
+
+abbrev pub byte_of : Cells → (offset : ℕ) → ℕ
+byte_of cells offset = offset % cells.width offset
+
+abbrev pub start_of : Cells → (offset : ℕ) → ℕ
+start_of cells offset = offset - byte_of cells offset
+
+pub record IsLaidOut (cells : Cells) : Type 0 where
+  pub widths : (offset : ℕ) → (cells.width offset ≡ 4) ⊎ (cells.width offset ≡ 8)
+  pub together : (offset other : ℕ)
+      → (start_of cells offset ≤ other) × (other < start_of cells offset + cells.width offset)
+      → (cells.variable other ≡ cells.variable offset) × (cells.width other ≡ cells.width offset)
+  pub apart : (offset other : ℕ)
+      → cells.variable other ≡ cells.variable offset
+      → (start_of cells other ≡ start_of cells offset) × (cells.width other ≡ cells.width offset)
+  pub inside : (offset : ℕ)
+      → offset < cells.size
+      → (cells.first ≤ cells.variable offset) × (cells.variable offset < cells.end)
+
+abbrev pub IsMoreByte : (less more : Byte) → Type 0
+IsMoreByte less more = IsMore (λ _. less) λ _. more
+
+-- `IsMore`, of all the bytes of a vector.
+abbrev pub IsWhole : (less more : Word) → Type 0
+IsWhole less more = (index : ℕ) → index < 16 → IsMoreByte (less index) (more index)
+
+abbrev pub AreIn : Cells → (bytes : ℕ → Byte) → State → Type 0
+AreIn cells bytes now =
+    (offset : ℕ)
+    → offset < cells.size
+    → IsMoreByte (bytes offset) (now.variables (cells.variable offset) (byte_of cells offset))
+
+abbrev pub stored : (bytes : ℕ → Byte) (start width : ℕ) → Word → ℕ → Byte
+stored bytes start width it offset =
+    cond (leb start offset && ltb offset (start + width)) (it (offset - start)) (bytes offset)
+
+-- As a `Load` of a word extends what it finds.
+abbrev pub loaded : (width : ℕ) (is_signed : Bool) → Word → Word
+loaded width is_signed it =
+    unless_blank width it (low_part width it (cond is_signed (signs width it) (plain 0)))
+
+mod _ (program : Program) (placement : Placement) (symbol : ℕ → ℕ) where
+  -- A run has fallen into this position, with nothing under way.
+  pub record IsReady (position : ℕ) (now : State) : Type 0 where
+    pub is_at : now.position ≡ position
+    pub is_quiet : IsQuiet program placement symbol now
+    pub is_sound : IsSound program placement symbol now
+    pub is_informed : IsInformed program placement now
+
+  -- Only the values from here on, these variables and the words that came in have changed.
+  pub record OnlySets (first end : ℕ) (old new : State) : Type 0 where
+    pub adds : OnlyAdds program placement symbol old (record new { variables = old.variables })
+    pub others : (variable : ℕ)
+        → (variable < first) ⊎ (end ≤ variable)
+        → new.variables variable ≡ old.variables variable
+
+  -- The run goes on to a position by itself.
+  abbrev pub GoesTo : (to : ℕ) → State → (After : State → Type 0) → Type 0
+  GoesTo to now After =
+      (later : State) × Slides program placement symbol now later × IsReady to later × After later
+
+  -- `made` extends the bytes, and `given` reads the result.
+  abbrev pub ReadsIn : (from to : ℕ)
+      → Cells
+      → (offset : ℕ) (made : Word → Word) (given : State → Option Word) → Type 0
+  ReadsIn from to cells offset made given =
+      (now : State) (bytes : ℕ → Byte)
+      → IsReady from now
+      → AreIn cells bytes now
+      → GoesTo to now λ later.
+        OnlyAdds program placement symbol now later
+        × (found : Word) × (given later ≡ some found)
+        × IsMore (made λ index. bytes (offset + index)) found
+
+  abbrev pub WritesIn : (from to : ℕ) → Cells → (offset width source : ℕ) → Type 0
+  WritesIn from to cells offset width source =
+      (now : State) (bytes : ℕ → Byte) (less found : Word)
+      → IsReady from now
+      → AreIn cells bytes now
+      → (value program placement now source ≡ some found)
+        × IsMore less found
+        × (is_as program placement false source ≡ false → is_wide width ≡ true)
+      → GoesTo to now λ later.
+        OnlySets cells.first cells.end now later
+        × AreIn cells (stored bytes offset width less) later
+
+  abbrev pub ReadsVectorIn :
+      (from to : ℕ) → Cells → (offset : ℕ) (given : State → Option Word) → Type 0
+  ReadsVectorIn from to cells offset given =
+      (now : State) (bytes : ℕ → Byte)
+      → IsReady from now
+      → AreIn cells bytes now
+      → GoesTo to now λ later.
+        OnlyAdds program placement symbol now later
+        × (found : Word) × (given later ≡ some found)
+        × IsWhole (λ index. bytes (offset + index)) found
+
+  abbrev pub WritesVectorIn : (from to : ℕ) → Cells → (offset source : ℕ) → Type 0
+  WritesVectorIn from to cells offset source =
+      (now : State) (bytes : ℕ → Byte) (less found : Word)
+      → IsReady from now
+      → AreIn cells bytes now
+      → (value program placement now source ≡ some found) × IsWhole less found
+      → GoesTo to now λ later.
+        OnlySets cells.first cells.end now later × AreIn cells (stored bytes offset 16 less) later
+
+  -- Silent steps, which may come while words are on their way.
+  abbrev pub ClearsIn : (from to : ℕ) → Cells → Type 0
+  ClearsIn from to cells =
+      (now : State)
+      → (now.position ≡ from) × (now.gives_up ≡ false)
+      → IsSound program placement symbol now × IsInformed program placement now
+      → (later : State) × Slides program placement symbol now later
+        × (later ≡ record now { position = to; variables = later.variables })
+        × (IsSound program placement symbol later × IsInformed program placement later)
+        × ((variable : ℕ)
+            → (variable < cells.first) ⊎ (cells.end ≤ variable)
+            → later.variables variable ≡ now.variables variable)

@@ -1,0 +1,306 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Macros that a body defines, and calls that write items into one.
+//!
+//! Every item has to be known before any body is checked. So if a body's calls may write one, they are
+//! expanded early, with those in its item's header.
+
+use super::imports::{BlockImport, add_block_crate, add_block_imports};
+use crate::Error;
+use crate::collect::blocks::{covers, parse_hoisted};
+use crate::error::{Outcome, at};
+use base::{ItemId, Name, Span};
+use expansion::{Macro, Writers};
+use syntax::{Body, Call, InnerItem, Input, Item, ItemKind, Path, Scratch, TokenKind};
+
+/// A `macro_rules!` in one of the blocks of the item that is being expanded.
+#[derive(Drop)]
+pub(super) struct Local {
+    name: Name,
+    /// It is in scope from here to the end of its block.
+    start: u32,
+    end: u32,
+    rules: Macro,
+}
+
+/// Offsets count as those of the item's calls do, by which the item starts at `origin`.
+#[derive(Drop)]
+pub(super) struct Locals {
+    root: ItemId,
+    origin: u32,
+    pub(super) all: Vec<Local>,
+    pub(super) imports: Vec<BlockImport>,
+}
+
+impl Locals {
+    pub(super) fn new(root: ItemId, origin: u32) -> Self {
+        Locals {
+            root,
+            origin,
+            all: Vec::new(),
+            imports: Vec::new(),
+        }
+    }
+
+    pub(super) fn add_body(&mut self, body: &Body<'_>, start: u32) -> Outcome<()> {
+        self.add_all(body.items(), &body.block().all_with_items(), start)
+    }
+
+    pub(super) fn add_constants(&mut self, item: Item<'_>) -> Outcome<()> {
+        let items = item.inner_items();
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.add_all(items, &item.blocks_with_items(), 0)
+    }
+
+    fn add_all(&mut self, items: Vec<InnerItem<'_>>, blocks: &[Span], offset: u32) -> Outcome<()> {
+        for item in items {
+            let start = item.span().start();
+            let block = block_around(blocks, start);
+            let shifted = Span::new(offset.saturating_add(block.start()), block.len());
+            self.add(item.written(), offset.saturating_add(start), shifted)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, written: Input<'_>, start: u32, block: Span) -> Outcome<()> {
+        let text = written.as_str();
+        if !text.contains("macro_rules") && !may_be_use(written) && !has_token(written, "extern") {
+            return Ok(());
+        }
+
+        let (file, _) = parse_hoisted(written, start, 0)?;
+        if file.file().items().len() > 1 {
+            return Err((
+                Span::new(start, 0),
+                Error::Syntax(syntax::Error::UnendedItem),
+            ));
+        }
+        let Some(item) = file.file().items().get(0) else {
+            return Ok(());
+        };
+        if let ItemKind::Use(import) = item.kind() {
+            add_block_imports(import, block, &mut self.imports);
+        } else if let ItemKind::ExternCrate { name, alias } = item.kind() {
+            add_block_crate(name, alias.unwrap_or(name), block, &mut self.imports);
+        } else if let ItemKind::MacroRules { name, rules } = item.kind() {
+            let compiled = Macro::local(
+                self.root,
+                rules.input(),
+                start.saturating_sub(self.origin),
+            );
+            self.all.push(Local {
+                name: Name::new(name.as_str()),
+                start,
+                end: block.start().saturating_add(block.len()),
+                rules: at(Span::new(start, 0), compiled.map_err(Error::Macro))?,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn may_be_use(item: Input<'_>) -> bool {
+    match item.kind_after(0) {
+        TokenKind::Pound | TokenKind::Pub => has_token(item, "use"),
+        first => first == TokenKind::Use,
+    }
+}
+
+/// The innermost of the blocks around a position.
+fn block_around(blocks: &[Span], position: u32) -> Span {
+    let mut nearest = Span::new(0, u32::MAX);
+    for &block in blocks {
+        if covers(block, position) && block.len() < nearest.len() {
+            nearest = block;
+        }
+    }
+    nearest
+}
+
+pub(super) fn local_at<'m>(locals: &'m [Local], name: &str, position: u32) -> Option<&'m Macro> {
+    let mut last: Option<&Local> = None;
+    for local in locals {
+        if local.name.as_str() == name
+            && local.start < position
+            && position < local.end
+            && !matches!(last, Some(other) if local.start < other.start)
+        {
+            last = Some(local);
+        }
+    }
+    Some(&last?.rules)
+}
+
+/// The bodies of an item or of its members that have to be expanded early, and where each starts.
+pub(crate) fn early_bodies<'s>(writers: &Writers, item: Item<'s>) -> Vec<(Body<'s>, u32)> {
+    let mut bodies = Vec::new();
+    let members = match item.kind() {
+        ItemKind::Impl(it) => it.members(),
+        ItemKind::Trait(it) => it.members(),
+        _ => {
+            bodies.extend(early_body(writers, item));
+            return bodies;
+        }
+    };
+    for index in 0..members.len() {
+        bodies.extend(early_body(writers, members.element(index)));
+    }
+    bodies
+}
+
+fn early_body<'s>(writers: &Writers, item: Item<'s>) -> Option<(Body<'s>, u32)> {
+    let ItemKind::Function(function) = item.kind() else {
+        return None;
+    };
+    let written = function.body()?;
+    if !may_call(written.as_str()) {
+        return None;
+    }
+
+    // A header's constant may run a `const fn`, so its lines have to be known by then.
+    let asks_early = item.is_const() && writers.may_ask(written.input());
+    if !asks_early && !writers.may_be_in(written.input()) {
+        return None;
+    }
+
+    let body = syntax::parse_body_text(written, &mut Scratch::new()).ok()?;
+    if (asks_early && body.has_calls()) || may_write_items(writers, &body) {
+        Some((body, written.span().start()))
+    } else {
+        None
+    }
+}
+
+/// Whether a bracket or a comment follows a `!`. This is much faster than parsing.
+fn may_call(text: &str) -> bool {
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once('!') {
+        if matches!(after.trim_start().bytes().next(), Some(b'(' | b'[' | b'{' | b'/')) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn may_write_items(writers: &Writers, body: &Body<'_>) -> bool {
+    let calls = body.calls();
+    for call in &calls {
+        if writers.may_write(call.written) && !may_be_from_inner_module(body, call.path) {
+            return true;
+        }
+    }
+    !calls.is_empty() && (defines_writer(writers, body) || renames_writer(writers, body))
+}
+
+/// Such a macro can be found only when the body is checked.
+fn may_be_from_inner_module(body: &Body<'_>, path: Path<'_>) -> bool {
+    let Some(name) = path.as_ident() else {
+        return false;
+    };
+
+    for item in body.items() {
+        if may_be_use(item.written()) && has_token(item.written(), name.as_str()) {
+            return has_module(body);
+        }
+    }
+    false
+}
+
+fn renames_writer(writers: &Writers, body: &Body<'_>) -> bool {
+    for item in body.items() {
+        if may_be_use(item.written()) && writers.is_renamed_in(item.written()) {
+            return !has_module(body);
+        }
+    }
+    false
+}
+
+fn has_module(body: &Body<'_>) -> bool {
+    for item in body.items() {
+        if has_token(item.written(), "mod") {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_token(item: Input<'_>, name: &str) -> bool {
+    let Some(tokens) = item.tokens() else {
+        return false;
+    };
+    tokens.iter().any(|it| it.1.spelling() == name)
+}
+
+fn defines_writer(writers: &Writers, body: &Body<'_>) -> bool {
+    for item in body.items() {
+        if is_writer(writers, item.written()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_writer(writers: &Writers, written: Input<'_>) -> bool {
+    if written.as_str().contains("macro_rules")
+        && let Ok((file, _)) = &parse_hoisted(written, 0, 0)
+        && let Some(item) = file.file().items().get(0)
+        && let ItemKind::MacroRules { rules, .. } = item.kind()
+    {
+        return writers.may_write(rules.input());
+    }
+    false
+}
+
+/// The calls of an item and of these bodies in it, in order, each with the item's text around it.
+pub(super) fn all_calls<'a>(
+    item: Item<'a>,
+    bodies: &'a [(Body<'_>, u32)],
+) -> Option<Vec<Call<'a>>> {
+    if bodies.is_empty() {
+        return Some(item.calls());
+    }
+
+    let (origin, mut placed) = (item.span().start(), Vec::new());
+    place_calls(item.calls(), 0, 0, &mut placed);
+    for (body, start) in bodies {
+        place_calls(
+            body.calls(),
+            start.saturating_sub(origin) as usize,
+            *start,
+            &mut placed,
+        );
+    }
+    placed.sort_by_key(|it| it.0);
+
+    let (input, mut calls, mut end) = (item.written(), Vec::new(), 0);
+    for (start, mut call) in placed {
+        call.before = input.between(end, start)?;
+        end = start.saturating_add(call.written.as_str().len());
+        call.after = input.between(end, input.as_str().len())?;
+        if input.between(start, end)?.as_str() != call.written.as_str() {
+            return None;
+        }
+        calls.push(call);
+    }
+    Some(calls)
+}
+
+/// Adds each call with its offset in the item. Their text starts at `position` there, and their spans
+/// count from `start` in the file.
+fn place_calls<'a>(
+    calls: Vec<Call<'a>>,
+    mut position: usize,
+    start: u32,
+    out: &mut Vec<(usize, Call<'a>)>,
+) {
+    for mut call in calls {
+        call.span = Span::new(call.span.start().saturating_add(start), call.span.len());
+        position = position.saturating_add(call.before.as_str().len());
+        out.push((position, call));
+        position = position.saturating_add(call.written.as_str().len());
+    }
+}

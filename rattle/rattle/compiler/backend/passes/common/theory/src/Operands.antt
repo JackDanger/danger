@@ -1,0 +1,199 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the passes that keep control flow share. Most of it relates two statements that differ only
+-- in their operands, where `R` relates each old operand to its new one.
+
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Context use Context, type_layout
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, BulkOp, Function, FunctionRef, GenericArg, Intrinsic, Local, Mode,
+    Operand, Place, Rvalue, Statement, Ty, UnaryOp, VectorOp, address_of, align_from, align_of, arm,
+    assign, binary, bit_cast, block, bulk, c_function_pointer, call, cast, choose_bits, const_value,
+    construct, copy, deref, element_of, exit, extract, field_of, from_table, function,
+    function_pointer, further, indirect, indirect_c, intrinsic, is_same, known, load, loop, method,
+    mul_add, operand, otherwise, read_constant, rounding_cast, saturating_cast, size_from, size_of,
+    skip, static_pointer, switch, table_part, table_pointer, thread_local_pointer, truncating_cast,
+    unaligned, unary, variant_at, variant_of, vector, with_storage, with_witness, ◌⨾◌
+from RattleMirOptimizer.Vectors use SameVector
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub given : {A B : Type 0} → Option A → (A → List B) → List B
+given (some a) each = each a
+given none _ = []
+
+abbrev pub root_type : Place → Ty
+root_type (deref _ ty) = ty
+root_type (field_of place _ _) = root_type place
+root_type (element_of place _) = root_type place
+root_type (further place _) = root_type place
+root_type (unaligned place) = root_type place
+
+pub data EachBy {A B : Type 0} (R : A → B → Type 0) : List A → List B → Type 0 where
+  both_empty : EachBy R [] []
+  both_next : {a : A} {b : B} {old : List A} {new : List B}
+      → R a b
+      → EachBy R old new
+      → EachBy R (a ∷ old) (b ∷ new)
+
+mod _ (R : Operand → Operand → Type 0) where
+  pub data PlaceBy : Place → Place → Type 0 where
+    in_deref : {a b : Operand} (ty : Ty) → R a b → PlaceBy (deref a ty) (deref b ty)
+    in_field : {p q : Place} (variant index : ℕ)
+        → PlaceBy p q
+        → PlaceBy (field_of p variant index) (field_of q variant index)
+    in_element : {p q : Place} {a b : Operand}
+        → PlaceBy p q
+        → R a b
+        → PlaceBy (element_of p a) (element_of q b)
+    in_further :
+        {p q : Place} {a b : Operand} → PlaceBy p q → R a b → PlaceBy (further p a) (further q b)
+    in_unaligned : {p q : Place} → PlaceBy p q → PlaceBy (unaligned p) (unaligned q)
+
+  pub data ArgumentBy : GenericArg → GenericArg → Type 0 where
+    in_known : (index : ℕ) → ArgumentBy (known index) (known index)
+    in_table : {a b : Operand} → R a b → ArgumentBy (from_table a) (from_table b)
+    in_part :
+        {a b : Operand} (index : ℕ) → R a b → ArgumentBy (table_part a index) (table_part b index)
+
+  pub data CalleeBy : FunctionRef → FunctionRef → Type 0 where
+    in_function : {old new : List GenericArg} (id : ℕ)
+        → EachBy ArgumentBy old new
+        → CalleeBy (function id old) (function id new)
+    in_method : {a b : GenericArg} {old new : List GenericArg} (trait index : ℕ)
+        → ArgumentBy a b
+        → EachBy ArgumentBy old new
+        → CalleeBy (method a trait index old) (method b trait index new)
+    in_indirect : {a b : Operand} → R a b → CalleeBy (indirect a) (indirect b)
+    in_indirect_c : {a b : Operand} → R a b → CalleeBy (indirect_c a) (indirect_c b)
+
+  pub data RvalueBy : Rvalue → Rvalue → Type 0 where
+    in_operand : {a b : Operand} → R a b → RvalueBy (operand a) (operand b)
+    in_unary : {a b : Operand} (operator : UnaryOp) (ty : Ty)
+        → R a b
+        → RvalueBy (unary operator ty a) (unary operator ty b)
+    in_binary : {a a' b b' : Operand} (operator : BinaryOp) (ty : Ty)
+        → R a a'
+        → R b b'
+        → RvalueBy (binary operator ty a b) (binary operator ty a' b')
+    in_mul_add : {a a' b b' c c' : Operand} (mode : Mode) (ty : Ty)
+        → R a a'
+        → R b b'
+        → R c c'
+        → RvalueBy (mul_add mode ty a b c) (mul_add mode ty a' b' c')
+    in_cast : {a b : Operand} (from to : Ty) → R a b → RvalueBy (cast from to a) (cast from to b)
+    in_truncating_cast : {a b : Operand} (from to : Ty)
+        → R a b
+        → RvalueBy (truncating_cast from to a) (truncating_cast from to b)
+    in_saturating_cast : {a b : Operand} (from to : Ty)
+        → R a b
+        → RvalueBy (saturating_cast from to a) (saturating_cast from to b)
+    in_bit_cast :
+        {a b : Operand} (from to : Ty) → R a b → RvalueBy (bit_cast from to a) (bit_cast from to b)
+    in_rounding_cast : {a b : Operand} (mode : Mode) (from to : Ty)
+        → R a b
+        → RvalueBy (rounding_cast mode from to a) (rounding_cast mode from to b)
+    in_choose_bits : {a b : Operand} (format : RattleIeee.Float.Format)
+        → R a b
+        → RvalueBy (choose_bits format a) (choose_bits format b)
+    in_construct : {old new : List Operand} (ty : Ty) (variant : ℕ)
+        → EachBy R old new
+        → RvalueBy (construct ty variant old) (construct ty variant new)
+    in_extract : {a b : Operand} (variant index : ℕ)
+        → R a b
+        → RvalueBy (extract a variant index) (extract b variant index)
+    in_variant_of : {a b : Operand} → R a b → RvalueBy (variant_of a) (variant_of b)
+    in_load : {p q : Place} → PlaceBy p q → RvalueBy (load p) (load q)
+    in_address_of : {p q : Place} → PlaceBy p q → RvalueBy (address_of p) (address_of q)
+    in_variant_at : {p q : Place} → PlaceBy p q → RvalueBy (variant_at p) (variant_at q)
+    in_size_of : (ty : Ty) → RvalueBy (size_of ty) (size_of ty)
+    in_align_of : (ty : Ty) → RvalueBy (align_of ty) (align_of ty)
+    in_size_from : {a b : GenericArg} → ArgumentBy a b → RvalueBy (size_from a) (size_from b)
+    in_align_from : {a b : GenericArg} → ArgumentBy a b → RvalueBy (align_from a) (align_from b)
+    in_const_value : (index : ℕ) → RvalueBy (const_value index) (const_value index)
+    in_is_same : {a a' b b' : GenericArg}
+        → ArgumentBy a a'
+        → ArgumentBy b b'
+        → RvalueBy (is_same a b) (is_same a' b')
+    in_function_pointer : {old new : FunctionRef}
+        → CalleeBy old new
+        → RvalueBy (function_pointer old) (function_pointer new)
+    in_c_function_pointer : (id : ℕ) → RvalueBy (c_function_pointer id) (c_function_pointer id)
+    in_table_pointer : (index : ℕ) → RvalueBy (table_pointer index) (table_pointer index)
+    in_static_pointer : (id : ℕ) → RvalueBy (static_pointer id) (static_pointer id)
+    in_thread_local_pointer :
+        (id : ℕ) → RvalueBy (thread_local_pointer id) (thread_local_pointer id)
+    in_intrinsic : {old new : List Operand} (name : Intrinsic)
+        → EachBy R old new
+        → RvalueBy (intrinsic name old) (intrinsic name new)
+
+  -- The statements that assign a local, as functions of that local.
+  pub data DefinitionBy : (Local → Statement) → (Local → Statement) → Type 0 where
+    in_assign :
+        {old new : Rvalue} → RvalueBy old new → DefinitionBy (λ x. assign x old) λ x. assign x new
+    in_call : {f g : FunctionRef} {old new : List Operand}
+        → CalleeBy f g
+        → EachBy R old new
+        → DefinitionBy (λ x. call x f old) λ x. call x g new
+    in_bulk : {old new : List Operand} (operation : BulkOp)
+        → EachBy R old new
+        → DefinitionBy (λ x. bulk x operation old) λ x. bulk x operation new
+    in_vector : {old new : VectorOp}
+        → SameVector R RvalueBy old new
+        → DefinitionBy (λ x. vector x old) λ x. vector x new
+    in_read_constant : {old new : GenericArg} (trait index : ℕ)
+        → ArgumentBy old new
+        → DefinitionBy (λ x. read_constant x old trait index) λ x. read_constant x new trait index
+
+abbrev pub arm_for : Arms → (bits : ℕ) → Body
+arm_for (arm keys body rest) bits =
+    cond (is_some (RattleLanguage.Options.find (eqb bits) keys)) body (arm_for rest bits)
+arm_for (otherwise body) _ = body
+
+-- Whether the body has an exit to the block or loop around it at this depth.
+abbrev mutual
+  pub leaves : Body → (depth : ℕ) → Bool
+  leaves skip _ = false
+  leaves (first ⨾ rest) depth = statement_leaves first depth || leaves rest depth
+
+  pub statement_leaves : Statement → (depth : ℕ) → Bool
+  statement_leaves (exit own) depth = eqb own depth
+  statement_leaves (block body) depth = leaves body (suc depth)
+  statement_leaves (loop body) depth = leaves body (suc depth)
+  statement_leaves (with_storage _ _ body) depth = leaves body depth
+  statement_leaves (with_witness _ _ _ _ body) depth = leaves body depth
+  statement_leaves (Statement.cond _ on_true on_false) depth =
+      leaves on_true depth || leaves on_false depth
+  statement_leaves (switch _ arms) depth = arms_leave arms depth
+  statement_leaves _ _ = false
+
+  pub arms_leave : Arms → (depth : ℕ) → Bool
+  arms_leave (arm _ body rest) depth = leaves body depth || arms_leave rest depth
+  arms_leave (otherwise body) depth = leaves body depth
+
+-- A branch, which may be left out if all its arms are empty.
+pub data IsCond (test : Operand) (on_true on_false : Body) : Body → Type 0 where
+  written_cond : IsCond test on_true on_false (Statement.cond test on_true on_false ⨾ skip)
+  empty_cond : on_true ≡ skip → on_false ≡ skip → IsCond test on_true on_false skip
+
+pub data IsSwitch (test : Operand) (arms : Arms) : Body → Type 0 where
+  written_switch : IsSwitch test arms (switch test arms ⨾ skip)
+  empty_switch : ((bits : ℕ) → arm_for arms bits ≡ skip) → IsSwitch test arms skip
+
+-- Whether it is a constant, or one of these locals.
+abbrev pub is_among : (types : List Ty) → Operand → Bool
+is_among types (copy x) = ltb x (length types)
+is_among _ _ = true
+
+-- The function with more variables and another body.
+abbrev pub with_body : Function → (more : List Ty) → Body → Function
+with_body f more body = record f { variables = f.variables ++ more; body = body }
+
+abbrev pub have_layouts : Context → List Ty → Bool
+have_layouts context = RattleLanguage.Options.all λ ty. is_some (type_layout context ty)

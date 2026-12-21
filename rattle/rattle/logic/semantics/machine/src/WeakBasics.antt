@@ -1,0 +1,474 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+mod WeakBasics where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, Request, RequestAnswer
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use all
+from RattleMachine.History use
+    Access, AccessId, History, Location, Message, View, collide, conflict, join, record_access,
+    sees_conflicts, view_if
+from RattleMachine.Weak use
+    Extra, coherence_of, gains_fenced, is_real, publishes_fenced, read_by, set_coherence,
+    written_number
+from RattleMachine.Weak use after_request as after_extra
+from RattleMachine.WeakGrowth use learn_grows
+from RattleMachine.WeakSimulation use
+    ListBelow, MessageBelow, Numbered, Within, WorldBelow, both_cons, both_empty, either_true,
+    join_within, or_true_right, true_or, within_itself
+from RattleMachine.World use RequestChoice, World, atomic_answer
+from RattleMemory.Memory use ThreadId
+from RattleMemory.Result use Result, assume, done, impossible, require, undefined, ◌>>=◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both_true true true _ = (refl, refl)
+both_true true false never = absurd (false≢true never)
+both_true false _ never = absurd (false≢true never)
+
+pub and_true : (a b : Bool) → a ≡ true → b ≡ true → a && b ≡ true
+and_true true true _ _ = refl
+and_true false _ never _ = absurd (false≢true never)
+and_true true false _ never = absurd (false≢true never)
+
+pub within_trans : {a b c : View} → Within a b → Within b c → Within a c
+within_trans ab bc access is = bc access (ab access is)
+
+pub join_both : (a b c : View) → Within a c → Within b c → Within (join a b) c
+join_both a b c ac bc access is =
+    elim (either_true (a access) (b access) is) [
+      | inl left ↦ ac access left
+      | inr right ↦ bc access right
+    ]
+
+pub within_left : (a b : View) → Within a (join a b)
+within_left a b access is = true_or (a access) (b access) is
+
+pub within_right : (a b : View) → Within b (join a b)
+within_right a b access is = or_true_right (a access) (b access) is
+
+pub view_if_within : (wanted : Bool) (view big : View)
+    → (wanted ≡ true → Within view big) → Within (view_if wanted view) big
+view_if_within true view big given access is = given refl access is
+view_if_within false _ _ _ _ never = absurd (false≢true never)
+
+pub cond_within : (wanted : Bool) (view big : View)
+    → (wanted ≡ true → Within view big) → Within (cond wanted view (λ _. false)) big
+cond_within true view big given access is = given refl access is
+cond_within false _ _ _ _ never = absurd (false≢true never)
+
+pub equal_within : (a b : View) → a ≡ b → Within a b
+equal_within a b same access is = subst (λ (v : View). v access ≡ true) same is
+
+pub nothing_inside : (big : View) → Within (λ _. false) big
+nothing_inside _ _ never = absurd (false≢true never)
+
+pub eqb_self : (n : ℕ) → eqb n n ≡ true
+eqb_self n = (eqb-eq-true_iff n n).1 refl
+
+pub eqb_apart : (a n : ℕ) → a < n → eqb a n ≡ false
+eqb_apart a n less = (eqb-eq-false_iff a n).1 λ same. omega only (same, less)
+
+pub eqb_same : (a b : ℕ) → eqb a b ≡ true → a ≡ b
+eqb_same a b is = (eqb-eq-true_iff a b).0 is
+
+pub gain_within : (me : ThreadId) (view : View) (views big : ThreadId → View)
+    → Within view (big me)
+    → ((id : ThreadId) → Within (views id) (big id))
+    → (id : ThreadId) → Within (cond (eqb id me) (join view (views id)) (views id)) (big id)
+gain_within me view views big here rest id = by_me (eqb id me) refl
+  where
+    by_me : (b : Bool) → eqb id me ≡ b → Within (cond b (join view (views id)) (views id)) (big id)
+    by_me true is_me =
+        join_both view (views id) (big id)
+          (subst (λ who. Within view (big who)) (sym (eqb_same id me is_me)) here) (rest id)
+    by_me false _ = rest id
+
+pub replace_within : (me : ThreadId) (view : View) (views big : ThreadId → View)
+    → Within view (big me)
+    → ((id : ThreadId) → Within (views id) (big id))
+    → (id : ThreadId) → Within (cond (eqb id me) view (views id)) (big id)
+replace_within me view views big here rest id = by_me (eqb id me) refl
+  where
+    by_me : (b : Bool) → eqb id me ≡ b → Within (cond b view (views id)) (big id)
+    by_me true is_me = subst (λ who. Within view (big who)) (sym (eqb_same id me is_me)) here
+    by_me false _ = rest id
+
+pub learn_both : (me : ThreadId) (small big : View) (smalls bigs : ThreadId → View)
+    → Within small big
+    → ((id : ThreadId) → Within (smalls id) (bigs id))
+    → (id : ThreadId)
+    → Within (cond (eqb id me) (join small (smalls id)) (smalls id))
+        (cond (eqb id me) (join big (bigs id)) (bigs id))
+learn_both me small big smalls bigs inside rest id = by_me (eqb id me)
+  where
+    by_me : (b : Bool)
+        → Within (cond b (join small (smalls id)) (smalls id)) (cond b (join big (bigs id)) (bigs id))
+    by_me true = join_within small (smalls id) big (bigs id) inside (rest id)
+    by_me false = rest id
+
+pub learned_view : (me : ThreadId) (view : View) (views : ThreadId → View)
+    → Within view (cond (eqb me me) (join view (views me)) (views me))
+learned_view me view views access is = rw (eqb_self me) (true_or (view access) (views me access) is)
+
+pub data ResultBelow {A B : Type 0} (R : A → B → Type 0) : Result A → Result B → Type 0 where
+  both_done : {a : A} {b : B} → R a b → ResultBelow R (done a) (done b)
+  weak_faults : {t : Result B} → ResultBelow R undefined t
+  never_today : {w : Result A} → ResultBelow R w impossible
+
+abbrev pub tag : {A : Type 0} → Result A → ℕ
+tag (done _) = 0
+tag undefined = 1
+tag impossible = 2
+
+abbrev pub done_or : {A : Type 0} → A → Result A → A
+done_or _ (done a) = a
+done_or fallback _ = fallback
+
+pub done_injective : {A : Type 0} {a b : A} → done a ≡ done b → a ≡ b
+done_injective {a = a} same = ap (done_or a) same
+
+pub then_below : {A B C D : Type 0} {R : A → B → Type 0} {S : C → D → Type 0}
+    {first_w : Result A} {first_t : Result B} (next_w : A → Result C) (next_t : B → Result D)
+    → ResultBelow R first_w first_t
+    → ((a : A) (b : B) → R a b → ResultBelow S (next_w a) (next_t b))
+    → ResultBelow S (first_w >>= next_w) (first_t >>= next_t)
+then_below _ _ (both_done r) rest = rest _ _ r
+then_below _ _ weak_faults _ = weak_faults
+then_below _ _ never_today _ = never_today
+
+pub then_same : {A C D : Type 0} {S : C → D → Type 0}
+    (first : Result A) (next_w : A → Result C) (next_t : A → Result D)
+    → ((a : A) → ResultBelow S (next_w a) (next_t a))
+    → ResultBelow S (first >>= next_w) (first >>= next_t)
+then_same (done a) _ _ rest = rest a
+then_same undefined _ _ _ = weak_faults
+then_same impossible _ _ _ = never_today
+
+pub then_equal : {A C D : Type 0} {S : C → D → Type 0}
+    (first_w first_t : Result A) (next_w : A → Result C) (next_t : A → Result D)
+    → first_w ≡ first_t
+    → ((a : A) → ResultBelow S (next_w a) (next_t a))
+    → ResultBelow S (first_w >>= next_w) (first_t >>= next_t)
+then_equal {S = S} first_w first_t next_w next_t same rest =
+    subst (λ f. ResultBelow S (f >>= next_w) (first_t >>= next_t)) (sym same)
+      (then_same first_t next_w next_t rest)
+
+pub assume_below : {C D : Type 0} {S : C → D → Type 0}
+    (bw bt : Bool) (next_w : Unit {0} → Result C) (next_t : Unit {0} → Result D)
+    → (bt ≡ true → bw ≡ true)
+    → ResultBelow S (next_w tt) (next_t tt)
+    → ResultBelow S (assume bw >>= next_w) (assume bt >>= next_t)
+assume_below true true _ _ _ rest = rest
+assume_below false true _ _ implied _ = absurd (false≢true (implied refl))
+assume_below _ false _ _ _ _ = never_today
+
+pub require_below : {C D : Type 0} {S : C → D → Type 0}
+    (bw bt : Bool) (next_w : Unit {0} → Result C) (next_t : Unit {0} → Result D)
+    → (bw ≡ true → bt ≡ true)
+    → ResultBelow S (next_w tt) (next_t tt)
+    → ResultBelow S (require bw >>= next_w) (require bt >>= next_t)
+require_below true true _ _ _ rest = rest
+require_below true false _ _ implied _ = absurd (false≢true (implied refl))
+require_below false _ _ _ _ _ = weak_faults
+
+pub weak_faults_when : {A B : Type 0} {R : A → B → Type 0} {w : Result A} {t : Result B}
+    → ResultBelow R w t → t ≡ undefined → w ≡ undefined
+weak_faults_when (both_done _) is = absurd (omega only (ap tag is))
+weak_faults_when weak_faults _ = refl
+weak_faults_when never_today is = absurd (omega only (ap tag is))
+
+pub data WeakAnswer {A B : Type 0} (R : A → B → Type 0) (w : Result A) (b : B) : Type 0 where
+  answers : (a : A) → w ≡ done a → R a b → WeakAnswer R w b
+  faults : w ≡ undefined → WeakAnswer R w b
+
+pub weak_answer : {A B : Type 0} {R : A → B → Type 0} {w : Result A} {t : Result B} {b : B}
+    → ResultBelow R w t → t ≡ done b → WeakAnswer R w b
+weak_answer {R = R} (both_done {a = a} r) is = answers a refl (subst (R a) (done_injective is) r)
+weak_answer weak_faults _ = faults refl
+weak_answer never_today is = absurd (omega only (ap tag is))
+
+pub record HistoryBelow (weak today : History) : Type 0 where
+  pub same_accesses : weak.accesses ≡ today.accesses
+  pub messages_below : (location : Location) → ListBelow (weak.messages location) (today.messages location)
+  pub views_below : (id : ThreadId) → Within (weak.views id) (today.views id)
+  pub fenced_below : Within weak.fenced today.fenced
+  pub woken_below : (address : ℕ) → Within (weak.woken address) (today.woken address)
+
+pub record Alike (weak today : World) : Type 0 where
+  pub same_memory : weak.memory ≡ today.memory
+  pub same_sleepers : weak.sleepers ≡ today.sleepers
+  pub same_trace : weak.trace ≡ today.trace
+  pub history_below : HistoryBelow weak.history today.history
+
+pub record CoherenceBelow (coherence : AccessId → View) (today : History) : Type 0 where
+  pub coherence_below : (location : Location) (age : ℕ) (message : Message)
+      → get_elem? (today.messages location) age ≡ some message
+      → is_real message ≡ true
+      → Within (coherence message.access) message.view
+  pub numbered : Numbered today
+  pub fresh_coherence : (number : AccessId) → length today.accesses ≤ number
+      → (access : AccessId) → coherence number access ≡ false
+
+pub record ExtraBelow (extra : Extra) (today : History) : Type 0 where
+  pub observed_below : (id : ThreadId) → Within (extra.observed id) (today.views id)
+  pub released_below : (id : ThreadId) → Within (extra.released id) (today.views id)
+  pub released_coherence_below : (id : ThreadId) → Within (extra.released_coherence id) (today.views id)
+  pub pending_below : (id : ThreadId) → Within (extra.pending id) (today.views id)
+  pub pending_coherence_below : (id : ThreadId) → Within (extra.pending_coherence id) (today.views id)
+  pub fenced_coherence_below : Within extra.fenced_coherence today.fenced
+  pub coherent : CoherenceBelow extra.coherence today
+
+pub to_world : {extra : Extra} {weak today : World}
+    → Alike weak today → ExtraBelow extra today.history → WorldBelow extra weak today
+to_world alike below = record {
+  same_memory = alike.same_memory;
+  same_sleepers = alike.same_sleepers;
+  same_trace = alike.same_trace;
+  same_accesses = alike.history_below.same_accesses;
+  messages_below = alike.history_below.messages_below;
+  views_below = alike.history_below.views_below;
+  fenced_below = alike.history_below.fenced_below;
+  woken_below = alike.history_below.woken_below;
+  observed_below = below.observed_below;
+  released_below = below.released_below;
+  released_coherence_below = below.released_coherence_below;
+  pending_below = below.pending_below;
+  pending_coherence_below = below.pending_coherence_below;
+  coherence_below = below.coherent.coherence_below;
+  fenced_coherence_below = below.fenced_coherence_below;
+  numbered = below.coherent.numbered;
+  fresh_coherence = below.coherent.fresh_coherence;
+}
+
+pub alike_of : {extra : Extra} {weak today : World} → WorldBelow extra weak today → Alike weak today
+alike_of below = record {
+  same_memory = below.same_memory;
+  same_sleepers = below.same_sleepers;
+  same_trace = below.same_trace;
+  history_below = record {
+    same_accesses = below.same_accesses;
+    messages_below = below.messages_below;
+    views_below = below.views_below;
+    fenced_below = below.fenced_below;
+    woken_below = below.woken_below;
+  };
+}
+
+pub extra_of : {extra : Extra} {weak today : World} → WorldBelow extra weak today
+    → ExtraBelow extra today.history
+extra_of below = record {
+  observed_below = below.observed_below;
+  released_below = below.released_below;
+  released_coherence_below = below.released_coherence_below;
+  pending_below = below.pending_below;
+  pending_coherence_below = below.pending_coherence_below;
+  fenced_coherence_below = below.fenced_coherence_below;
+  coherent = record {
+    coherence_below = below.coherence_below;
+    numbered = below.numbered;
+    fresh_coherence = below.fresh_coherence;
+  };
+}
+
+pub sees_more : (v w : View) → Within v w → (new : Access) (number : ℕ) (accesses : List Access)
+    → sees_conflicts v new number accesses ≡ true → sees_conflicts w new number accesses ≡ true
+sees_more _ _ _ _ _ [] _ = refl
+sees_more v w inside new number (old ∷ rest) sees =
+    let parts = both_true _ _ sees in
+    and_true _ _
+      (elim (either_true (not (conflict old new)) (v number) parts.0) [
+        | inl free ↦ true_or (not (conflict old new)) (w number) free
+        | inr seen ↦ or_true_right (not (conflict old new)) (w number) (inside number seen)
+      ])
+      (sees_more v w inside new (number + 1) rest parts.1)
+
+pub cond_lists : (b : Bool) {xs ys : List Message} → ListBelow xs ys
+    → ListBelow (cond b [] xs) (cond b [] ys)
+cond_lists true _ = both_empty
+cond_lists false below = below
+
+pub cleared_or_kept : (b : Bool) (xs : List Message) → (cond b [] xs ≡ xs) ⊎ (cond b [] xs ≡ [])
+cleared_or_kept true _ = inr refl
+cleared_or_kept false _ = inl refl
+
+pub record Moved (before after : History) : Type 0 where
+  pub grows : (id : ThreadId) → Within (before.views id) (after.views id)
+  pub fenced_grows : Within before.fenced after.fenced
+  pub counted : length before.accesses ≤ length after.accesses
+  pub kept : (location : Location)
+      → (after.messages location ≡ before.messages location) ⊎ (after.messages location ≡ [])
+
+pub record Recorded (me : ThreadId) (before after : History) : Type 0 where
+  pub moved : Moved before after
+  pub sees_own : after.views me (length before.accesses) ≡ true
+  pub one_more : length after.accesses ≡ suc (length before.accesses)
+  pub same_fenced : after.fenced ≡ before.fenced
+  pub same_woken : (address : ℕ) → after.woken address ≡ before.woken address
+
+pub moved_itself : (history : History) → Moved history history
+moved_itself history = record {
+  grows = λ id. within_itself (history.views id);
+  fenced_grows = within_itself history.fenced;
+  counted = omega;
+  kept = λ _. inl refl;
+}
+
+pub kept_twice : (first second third : List Message)
+    → (second ≡ first) ⊎ (second ≡ [])
+    → (third ≡ second) ⊎ (third ≡ [])
+    → (third ≡ first) ⊎ (third ≡ [])
+kept_twice _ _ _ (inl one) (inl two) = inl (two ∙ one)
+kept_twice _ _ _ (inr one) (inl two) = inr (two ∙ one)
+kept_twice _ _ _ _ (inr two) = inr two
+
+pub moved_twice : {a b c : History} → Moved a b → Moved b c → Moved a c
+moved_twice {a} {b} {c} first second = record {
+  grows = λ id. within_trans (first.grows id) (second.grows id);
+  fenced_grows = within_trans first.fenced_grows second.fenced_grows;
+  counted = omega only (first.counted, second.counted);
+  kept = λ location.
+      kept_twice (a.messages location) (b.messages location) (c.messages location)
+        (first.kept location) (second.kept location);
+}
+
+mod _ (me : ThreadId) (new : Access) where
+  pub record_access_below : (weak today : History) → HistoryBelow weak today
+      → ResultBelow (λ (w t : History). HistoryBelow w t × Recorded me today t)
+          (record_access me new weak)
+          (record_access me new today)
+  record_access_below weak today below =
+      let count = length today.accesses in
+      require_below
+        (sees_conflicts (weak.views me) new 0 weak.accesses)
+        (sees_conflicts (today.views me) new 0 today.accesses) _ _
+        (λ sees.
+          sees_more (weak.views me) (today.views me) (below.views_below me) new 0 today.accesses
+            (subst (λ accesses. sees_conflicts (weak.views me) new 0 accesses ≡ true)
+              below.same_accesses sees))
+        (both_done (
+          record {
+            same_accesses = ap (λ accesses. accesses ++ [ new ]) below.same_accesses;
+            messages_below = λ location.
+                cond_lists (new.writes && collide location new.location)
+                  (below.messages_below location);
+            views_below =
+                learn_both me (eqb (length weak.accesses)) (eqb count) weak.views today.views
+                  (equal_within _ _ (ap (λ accesses. eqb (length accesses)) below.same_accesses))
+                  below.views_below;
+            fenced_below = below.fenced_below;
+            woken_below = below.woken_below;
+          },
+          record {
+            moved = record {
+              grows = λ id. learn_grows me id (eqb count) today.views;
+              fenced_grows = within_itself today.fenced;
+              counted = omega only (native.List.length-append today.accesses [ new ]);
+              kept = λ location.
+                  cleared_or_kept (new.writes && collide location new.location)
+                    (today.messages location);
+            };
+            sees_own = learned_view me (eqb count) today.views count (eqb_self count);
+            one_more = omega only (native.List.length-append today.accesses [ new ]);
+            same_fenced = refl;
+            same_woken = λ _. refl;
+          }))
+
+pub numbered_moved : {before after : History} → Moved before after → Numbered before → Numbered after
+numbered_moved {before} {after} moved made location age message found =
+    elim (moved.kept location) [
+      | inl same ↦
+          omega only (
+            made location age message
+              (subst (λ list. get_elem? list age ≡ some message) same found),
+            moved.counted)
+      | inr cleared ↦
+          absurd (none-ne-some message (subst (λ list. get_elem? list age ≡ some message) cleared found))
+    ]
+
+pub coherence_moved : {coherence : AccessId → View} {before after : History}
+    → Moved before after → CoherenceBelow coherence before → CoherenceBelow coherence after
+coherence_moved {coherence} {before} {after} moved below = record {
+  coherence_below = λ location age message found real.
+      elim (moved.kept location) [
+        | inl same ↦
+            below.coherence_below location age message
+              (subst (λ list. get_elem? list age ≡ some message) same found) real
+        | inr cleared ↦
+            absurd (none-ne-some message
+              (subst (λ list. get_elem? list age ≡ some message) cleared found))
+      ];
+  numbered = numbered_moved moved below.numbered;
+  fresh_coherence = λ number late access.
+      below.fresh_coherence number (omega only (moved.counted, late)) access;
+}
+
+pub coherence_unset : {coherence : AccessId → View} {today : History} (view : View)
+    → CoherenceBelow coherence today → CoherenceBelow (set_coherence none view coherence) today
+coherence_unset _ below = record {
+  coherence_below = below.coherence_below;
+  numbered = below.numbered;
+  fresh_coherence = below.fresh_coherence;
+}
+
+pub extra_moved : {extra : Extra} {before after : History}
+    → Moved before after → ExtraBelow extra before → ExtraBelow extra after
+extra_moved moved below = record {
+  observed_below = λ id. within_trans (below.observed_below id) (moved.grows id);
+  released_below = λ id. within_trans (below.released_below id) (moved.grows id);
+  released_coherence_below = λ id. within_trans (below.released_coherence_below id) (moved.grows id);
+  pending_below = λ id. within_trans (below.pending_below id) (moved.grows id);
+  pending_coherence_below = λ id. within_trans (below.pending_coherence_below id) (moved.grows id);
+  fenced_coherence_below = within_trans below.fenced_coherence_below moved.fenced_grows;
+  coherent = coherence_moved moved below.coherent;
+}
+
+pub extra_after_request :
+    (me : ThreadId) (request : Request) (choice : RequestChoice request) (weak : World) (extra : Extra)
+    (before after : History)
+    → ExtraBelow extra before
+    → ((id : ThreadId) → Within (before.views id) (after.views id))
+    → Within before.fenced after.fenced
+    → Within (coherence_of extra (read_by request choice weak)) (after.views me)
+    → (gains_fenced request ≡ true → Within before.fenced (after.views me))
+    → (publishes_fenced request ≡ true → Within (before.views me) after.fenced)
+    → CoherenceBelow (set_coherence (written_number request weak) (extra.observed me) extra.coherence) after
+    → ExtraBelow (after_extra me request choice weak extra) after
+extra_after_request me request choice weak extra before after below grows fenced_grows read gains publishes
+    coherent = record {
+  observed_below =
+      gain_within me
+        (join (coherence_of extra (read_by request choice weak))
+          (view_if (gains_fenced request) extra.fenced_coherence))
+        extra.observed after.views
+        (join_both _ _ _ read
+          (view_if_within (gains_fenced request) extra.fenced_coherence (after.views me)
+            λ gained. within_trans below.fenced_coherence_below (gains gained)))
+        (λ id. within_trans (below.observed_below id) (grows id));
+  released_below = λ id. within_trans (below.released_below id) (grows id);
+  released_coherence_below = λ id. within_trans (below.released_coherence_below id) (grows id);
+  pending_below = λ id. within_trans (below.pending_below id) (grows id);
+  pending_coherence_below = λ id. within_trans (below.pending_coherence_below id) (grows id);
+  fenced_coherence_below =
+      join_both _ _ _
+        (view_if_within (publishes_fenced request) (extra.observed me) after.fenced
+          λ published. within_trans (below.observed_below me) (publishes published))
+        (within_trans below.fenced_coherence_below fenced_grows);
+  coherent = coherent;
+}
+
+abbrev pub Performed : (me : ThreadId) (request : Request) (choice : RequestChoice request) (weak : World)
+    (extra : Extra) → RequestAnswer request × World → RequestAnswer request × World → Type 0
+Performed me request choice weak extra w t =
+    (w.0 ≡ t.0) × Alike w.1 t.1 × ExtraBelow (after_extra me request choice weak extra) t.1.history
+
+abbrev pub RelaxedDone : (o : AtomicOp) → Bytes × (World × Extra) → AtomicAnswer o × World → Type 0
+RelaxedDone o w t = (atomic_answer o w.0 ≡ t.0) × Alike w.1.0 t.1 × ExtraBelow w.1.1 t.1.history
+

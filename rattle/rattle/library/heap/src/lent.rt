@@ -1,0 +1,296 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The empty pages that a heap was lent and keeps, and the counts that pace its lending.
+
+use crate::abandoned;
+use crate::page::Page;
+use crate::queue::{self, Link};
+use crate::segment::{self, lending};
+use crate::size::{MAX_PAGES, MEDIUM_PAGES};
+use core::operations;
+
+/// A blank page keeps its segment mapped, so they lie in no more than this many.
+pub const SEGMENTS: usize = 8;
+
+/// What stays unused for this many sweeps goes back.
+const SWEEPS_PER_ROUND: usize = 16;
+
+pub struct Lent {
+    /// Small pages, how many there are, and the fewest in this round.
+    pub blank: *mut Link,
+    pub blanks: usize,
+    pub fewest: usize,
+    pub sweeps: usize,
+
+    /// How many pages it holds that were lent with no blocks.
+    pub held: usize,
+
+    /// One medium page at most.
+    pub medium: *mut Link,
+
+    /// The segments that the small pages lie in, and how many lie in each.
+    pub segments: [usize; SEGMENTS],
+    pub counts: [usize; SEGMENTS],
+
+    /// How many of the heap's unfilled segments have small pages, and how many larger ones.
+    pub small_unfilled: usize,
+    pub larger_unfilled: usize,
+
+    /// How many pages it has gained.
+    pub gains: usize,
+}
+
+/// Whether it had room. If not, the caller still has the small page.
+pub unsafe fn keep(lent: *mut Lent, page: *mut Page) -> bool
+    requires* { specs.lent lent }
+    requires* { specs.some_blank page 32 }
+    ensures* { specs.lent lent }
+    ensures* { specs.blank_unless result page 32 }
+{
+    unsafe {
+        if !count(lent, operations::addr(segment::of(page as *mut u8))) {
+            (*lent).held = one_less((*lent).held);
+            return false;
+        }
+        (*lent).blanks = sum((*lent).blanks, 1);
+        queue::push(&raw mut (*lent).blank, page as *mut Link);
+        true
+    }
+}
+
+/// Whether one more may lie in the segment at this address.
+unsafe fn count(lent: *mut Lent, address: usize) -> bool
+    requires* { specs.spread lent }
+    ensures* { specs.spread lent }
+{
+    unsafe {
+        let mut free = SEGMENTS;
+        let mut index = 0;
+        while index < SEGMENTS {
+            let count = (*lent).counts[index];
+            if count == 0 {
+                free = index;
+            } else if (*lent).segments[index] == address {
+                (*lent).counts[index] = sum(count, 1);
+                return true;
+            }
+            index += 1;
+        }
+        if free == SEGMENTS {
+            return false;
+        }
+        (*lent).segments[free] = address;
+        (*lent).counts[free] = 1;
+        true
+    }
+}
+
+unsafe fn uncount(lent: *mut Lent, address: usize)
+    requires* { specs.spread lent }
+    ensures* { specs.spread lent }
+{
+    unsafe {
+        let mut index = 0;
+        while index < SEGMENTS {
+            if (*lent).segments[index] == address {
+                (*lent).counts[index] = one_less((*lent).counts[index]);
+            }
+            index += 1;
+        }
+    }
+}
+
+unsafe fn count_all(lent: *mut Lent)
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+{
+    unsafe {
+        let mut link = (*lent).blank;
+        while operations::addr(link) != 0 {
+            let next = (*link).next;
+            count(lent, operations::addr(segment::of(link as *mut u8)));
+            link = next;
+        }
+    }
+}
+
+/// A small page. This is null if there is none.
+pub unsafe fn take(lent: *mut Lent) -> *mut Page
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+    ensures* { specs.maybe_blank result 32 }
+{
+    unsafe {
+        let page = (*lent).blank;
+        if operations::addr(page) == 0 {
+            return page as *mut Page;
+        }
+        queue::remove(&raw mut (*lent).blank, page);
+        let blanks = one_less((*lent).blanks);
+        (*lent).blanks = blanks;
+        (*lent).fewest = least((*lent).fewest, blanks);
+        uncount(lent, operations::addr(segment::of(page as *mut u8)));
+        page as *mut Page
+    }
+}
+
+/// It is lent a small page, and as many more as it holds. This is null if there is none.
+pub unsafe fn borrow(lent: *mut Lent, start: usize) -> *mut Page
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+    ensures* { specs.maybe_blank result 32 }
+{
+    unsafe {
+        let most = least(sum((*lent).held, 1), MAX_PAGES);
+        let gained = abandoned::lend_free(MAX_PAGES, &raw mut (*lent).blank, most, start);
+        (*lent).held = sum((*lent).held, gained);
+        (*lent).blanks = sum((*lent).blanks, gained);
+        count_all(lent);
+        take(lent)
+    }
+}
+
+/// Whether it had room. If not, the caller still has the medium page.
+pub unsafe fn keep_medium(lent: *mut Lent, page: *mut Page) -> bool
+    requires* { specs.lent lent }
+    requires* { specs.some_blank page 4 }
+    ensures* { specs.lent lent }
+    ensures* { specs.blank_unless result page 4 }
+{
+    unsafe {
+        if operations::addr((*lent).medium) != 0 {
+            return false;
+        }
+        queue::push(&raw mut (*lent).medium, page as *mut Link);
+        true
+    }
+}
+
+/// This is null if there is none.
+pub unsafe fn take_medium(lent: *mut Lent) -> *mut Page
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+    ensures* { specs.maybe_blank result 4 }
+{
+    unsafe {
+        let page = (*lent).medium;
+        if operations::addr(page) == 0 {
+            return page as *mut Page;
+        }
+        queue::remove(&raw mut (*lent).medium, page);
+        page as *mut Page
+    }
+}
+
+/// It is lent a medium page. This is null if there is none.
+pub unsafe fn borrow_medium(lent: *mut Lent, start: usize) -> *mut Page
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+    ensures* { specs.maybe_blank result 4 }
+{
+    unsafe {
+        abandoned::lend_free(MEDIUM_PAGES, &raw mut (*lent).medium, 1, start);
+        take_medium(lent)
+    }
+}
+
+/// The medium page, and at most this many small ones.
+pub unsafe fn hand_back(lent: *mut Lent, most: usize)
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+{
+    unsafe {
+        let medium = take_medium(lent);
+        if operations::addr(medium) != 0 {
+            give_up(medium);
+        }
+        let mut left = most;
+        while left > 0 {
+            let page = take(lent);
+            if operations::addr(page) == 0 {
+                return;
+            }
+            (*lent).held = one_less((*lent).held);
+            give_up(page);
+            left -= 1;
+        }
+    }
+}
+
+unsafe fn give_up(page: *mut Page)
+    ghost page_count: { ℕ }
+    requires* { specs.some_blank page page_count }
+{
+    unsafe {
+        let address = operations::addr(segment::of(page as *mut u8));
+        lending::hand_back_blank(page);
+        abandoned::note_free(address);
+    }
+}
+
+pub unsafe fn note_sweep(lent: *mut Lent)
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+{
+    unsafe {
+        let sweeps = sum((*lent).sweeps, 1);
+        if sweeps < SWEEPS_PER_ROUND {
+            (*lent).sweeps = sweeps;
+            return;
+        }
+        (*lent).sweeps = 0;
+        hand_back(lent, (*lent).fewest);
+        (*lent).fewest = (*lent).blanks;
+    }
+}
+
+/// How many it has gained with this one, counted from `first`.
+pub unsafe fn note_gain(lent: *mut Lent, first: usize) -> usize
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+{
+    unsafe {
+        let gains = sum((*lent).gains, 1);
+        (*lent).gains = gains;
+        sum(gains, first)
+    }
+}
+
+pub unsafe fn count_unfilled(lent: *mut Lent, page_count: usize, change: usize)
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+{
+    unsafe {
+        if page_count == MAX_PAGES {
+            (*lent).small_unfilled = sum((*lent).small_unfilled, change);
+        } else {
+            (*lent).larger_unfilled = sum((*lent).larger_unfilled, change);
+        }
+    }
+}
+
+pub unsafe fn has_unfilled(lent: *mut Lent, page_count: usize) -> bool
+    requires* { specs.lent lent }
+    ensures* { specs.lent lent }
+{
+    unsafe {
+        if page_count == MAX_PAGES {
+            (*lent).small_unfilled != 0
+        } else {
+            (*lent).larger_unfilled != 0
+        }
+    }
+}
+
+fn sum(left: usize, right: usize) -> usize {
+    left.wrapping_add(right)
+}
+
+fn one_less(count: usize) -> usize {
+    count.saturating_sub(1)
+}
+
+fn least(left: usize, right: usize) -> usize {
+    if left < right { left } else { right }
+}

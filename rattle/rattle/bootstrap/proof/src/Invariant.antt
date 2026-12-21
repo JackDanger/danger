@@ -1,0 +1,237 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One call of a function, and what holds between its statements.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Instructions use R11, R12, R13, R14, R15, Rbp, Rbx, Rsp
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.assembler.specs.Running use From, Goal, World, the_processor
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, padded
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Denotation use Flow, can_start, context_of, normally, run_statement
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use Encodes, IsPublic, IsWellFormed
+use RattleFunction.Frames as Stack
+from RattleFunction.Function use CallSite, IsOwnEntry, routine_of
+from RattleFunction.Operations use is_readable, is_writable, resumed
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Frame use InFrame, Slots, Start
+from RattleFunction.Simulation use State
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Syntax use Function, Local, Statement, Ty, local_types
+from RattleLanguage.Value use BlockId, Provenance, Value
+use RattleMachine.History
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Block, Memory
+from RattleMini.Frames use Home, Plan, first_home, image_depth, result_depth, temporary_bytes
+from RattleMini.Words use Command
+from RattleMiniProof.Host use Describes, Host, runner_of
+from RattleMiniProof.Machine.Meaning use CanRun, Frame, Rights, after
+from RattleTrees.Tree use ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The plan suits a function whose locals have these types.
+pub record IsPlanFor (context : Context) (types : List Ty) (plan : Plan) : Type 0 where
+  pub has_home : (local : Local) (ty : Ty)
+      → get_elem? types local ≡ some ty
+      → (it : Home) × (plan.home local ≡ some it)
+  pub is_home : (local : Local) (it : Home)
+      → plan.home local ≡ some it
+      → (ty : Ty) × (layout : Layout) × (get_elem? types local ≡ some ty)
+        × (concrete context ty ≡ some it.type)
+        × (layout_of context.declarations it.type ≡ some layout)
+        × (layout.size ≡ it.size)
+        × (first_home + padded it.size ≤ it.depth)
+        × (it.depth ≤ plan.homes_end)
+  pub are_apart : (a b : Local) (first second : Home)
+      → a < b
+      → plan.home a ≡ some first
+      → plan.home b ≡ some second
+      → first.depth + padded second.size ≤ second.depth
+  pub is_ordered :
+      (first_home ≤ plan.homes_end)
+      × (plan.homes_end ≤ plan.limit)
+      × (plan.limit ≤ plan.size)
+      × (plan.size < 2 ^ 30)
+      × (plan.size % 16 ≡ 0)
+
+pub record Activation (linked : Linked) : Type 1 where
+  pub host : Host linked
+  pub f : Function
+  pub context : Context
+  pub plan : Plan
+  pub site : CallSite
+  pub start : State (the_processor (runner_of host))
+  pub is_entry : IsOwnEntry (the_processor (runner_of host)) host.setting site start
+  pub is_valid : IsWellFormed host.setting start.memory start.cpu.bytes
+  pub by_words : site.way ≡ 1
+  pub has_function : host.setting.program.functions site.callee.id ≡ some f
+  pub has_context :
+      context_of host.setting.program.declarations f site.callee.generic_args ≡ some context
+  pub same_declarations : context.declarations ≡ host.setting.program.declarations
+  pub has_started : can_start context f ≡ true
+  pub has_result : concrete context f.result ≡ some site.result_type
+  pub is_planned : IsPlanFor context (local_types f) plan
+  -- What the prologue checked.
+  pub has_room :
+      (core_of host.chip start.cpu).register R15 + plan.size + 8
+      ≤ (core_of host.chip start.cpu).register Rsp
+
+-- MIR's state, apart from the thread itself.
+pub record Heap : Type 0 where
+  pub memory : Memory
+  pub touched : List History.Access
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub entry_core : Core
+  entry_core = core_of this.host.chip this.start.cpu
+
+  abbrev pub frame_pointer : ℕ
+  frame_pointer = entry_core.register Rsp - 8
+
+  abbrev pub stack_pointer : ℕ
+  stack_pointer = frame_pointer - this.plan.size
+
+  abbrev pub the_frame : Frame
+  the_frame = record {
+    pointer = frame_pointer;
+    image = linked.start;
+    thread = entry_core.register R14;
+    places = this.host.places;
+  }
+
+  abbrev pub the_start : Start this.host.setting
+  the_start =
+      let abi = (runner_of this.host).abi in
+      record {
+        top =
+            abi.frame_top this.host.setting (routine_of this.site) this.site.arguments
+              this.start.cpu;
+        is_lent =
+            abi.is_lent this.host.setting (routine_of this.site) this.site.arguments this.start.cpu;
+        memory = this.start.memory;
+        bytes = this.start.cpu.bytes;
+        stack_is_free = this.is_entry.is_call.stack_is_free;
+      }
+
+  abbrev pub Described : Provenance → Type 0
+  Described = Describes linked.start this.host.places
+
+  abbrev pub PublicIn : Memory → Provenance → Type 0
+  PublicIn = IsPublic Described
+
+  abbrev pub encoding_in : Memory → Encoding
+  encoding_in = Encodes Described
+
+  abbrev pub HoldsAt : Memory → (bytes : ℕ → ℕ) (address : ℕ) → Value → Type 0
+  HoldsAt memory bytes address value =
+      Holds this.context.declarations (encoding_in memory) value (bytes_from address bytes)
+
+  abbrev pub is_temporary : (address : ℕ) → Bool
+  is_temporary = in_range (range (stack_pointer - temporary_bytes) temporary_bytes)
+
+  -- What a command may touch.
+  abbrev pub rights_in : Heap → Rights
+  rights_in h = record {
+    may_read = λ address.
+        is_readable this.host.setting h.memory h.touched address && not (is_temporary address);
+    may_write = λ address.
+        is_writable this.host.setting h.memory h.touched address
+        && (not (is_temporary address)
+            && not (in_range (range (frame_pointer - image_depth) 8) address));
+  }
+
+  abbrev pub AgreeOutside : (bytes other : ℕ → ℕ) → Type 0
+  AgreeOutside bytes other =
+      (address : ℕ) → is_temporary address ≡ false → bytes address ≡ other address
+
+  pub record HasRegisters (s : Core) : Type 0 where
+    pub rsp : s.register Rsp ≡ stack_pointer
+    pub rbp : s.register Rbp ≡ frame_pointer
+    pub others :
+        map s.register [ Rbx, R12, R13, R14, R15 ]
+        ≡ map entry_core.register [ Rbx, R12, R13, R14, R15 ]
+
+  -- What the enclosing statements have taken: MIR's blocks, between the homes and `top`.
+  pub record Scope : Type 0 where
+    pub top : ℕ
+    pub blocks : Slots
+    pub frames : List Stack.Frame
+    pub has_top : (this.plan.homes_end ≤ top) × (top ≤ this.plan.limit)
+    pub has_blocks : (id : BlockId) (part : Block)
+        → blocks id ≡ some part
+        → (frame_pointer ≤ part.addresses.start + top)
+          × (end_of part.addresses + this.plan.homes_end ≤ frame_pointer)
+
+  -- All but the values of the locals.
+  pub record IsLaidOut (scope : Scope) (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where
+    pub in_frame : InFrame the_start Described scope.blocks memory bytes
+    pub has_return_address :
+        load 8 (frame_pointer + 8) bytes ≡ load 8 (frame_pointer + 8) this.start.cpu.bytes
+    pub saves_rbp : load 8 frame_pointer bytes ≡ entry_core.register Rbp
+    pub has_image : load 8 (frame_pointer - image_depth) bytes ≡ linked.start
+    pub has_result_address : load 8 (frame_pointer - result_depth) bytes ≡ entry_core.register R11
+
+  pub record HasValue (memory : Memory) (bytes : ℕ → ℕ) (local : Local) (value : Value)
+      : Type 0 where
+    pub type : Ty
+    pub home : Home
+    pub has_type_listed : get_elem? (local_types this.f) local ≡ some type
+    pub is_home : this.plan.home local ≡ some home
+    pub is_typed : has_type this.context value type ≡ true
+    pub holds : HoldsAt memory bytes (frame_pointer - home.depth) value
+
+  pub record IsFrame (scope : Scope) (locals : Locals) (memory : Memory) (bytes : ℕ → ℕ)
+      : Type 0 where
+    pub is_laid_out : IsLaidOut scope memory bytes
+    pub has_values : (local : Local) (value : Value)
+        → locals local ≡ some value
+        → HasValue memory bytes local value
+
+  pub record Ready (scope : Scope) (locals : Locals) (memory : Memory) (s : Core) : Type 0 where
+    pub registers : HasRegisters s
+    pub frame : IsFrame scope locals memory s.bytes
+
+  abbrev pub world_at : List Stack.Frame → Computation → Heap → World (runner_of this.host)
+  world_at frames tree h = record {
+    thread = resumed tree this.site.callers;
+    memory = h.memory;
+    frames = frames;
+    touched = h.touched;
+    tables = tt;
+  }
+
+  -- The goal is reached, with this much left of the function's tree and the code at `pc`.
+  pub record At (goal : Goal (runner_of this.host)) (frames : List Stack.Frame) (tree : Computation)
+      (h : Heap) (pc : ℕ) (s : Core) : Type 0 where
+    pub from : From goal (world_at frames tree h) pc s
+
+  -- MIR has run the statement, and the command is all that is left for the code to do.
+  pub record IsOwed (scope : Scope) (command : Command) (changed : Locals) (h : Heap) (s : Core)
+      : Type 0 where
+    pub registers : HasRegisters s
+    pub has_image : load 8 (frame_pointer - image_depth) s.bytes ≡ linked.start
+    pub can_run : CanRun the_frame (rights_in h) s.bytes command
+    pub gives : (bytes : ℕ → ℕ)
+        → AgreeOutside bytes (after the_frame command s.bytes)
+        → IsFrame scope changed h.memory bytes
+
+  -- The claim about a statement that compiles to a command. It mentions no instruction.
+  abbrev pub IsDoneBy : Scope → Statement → Command → Type 1
+  IsDoneBy scope statement command =
+      (goal : Goal (runner_of this.host)) (locals : Locals) (h : Heap) (pc : ℕ) (s : Core)
+      (rest : Flow → Computation)
+      → Ready scope locals h.memory s
+      → ((changed : Locals) (later : Heap) (t : Core)
+          → IsOwed scope command changed later t
+          → At goal scope.frames (rest (normally changed)) later pc t)
+      → At goal scope.frames
+          (run_statement this.context (local_types this.f) statement locals >>= rest) h pc s

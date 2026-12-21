@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A vector's place is also an array's, which only needs less alignment.
+mod Vectors {𝓁} where
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌
+from RattleAssertions.Assertion {𝓁} use Resources, ◌⊢◌
+from RattleAssertions.Shares use Share
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, has_overlaid_fields, if_small, is_vector, layout_within
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout, array_shape, decode_fields, elements
+from RattleLanguage.Options use bind, only_if, repeat
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations, array_of, simd_of
+from RattleLanguage.Value use Pointer, Value, Values, aggregate
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Values use
+    HasLayout, HasType, HasVariants, IsPlace, Represents, layout_for, type_align, type_size
+from RattleSep.Places.Aggregates use size_limit
+from RattleSep.Places.Alignments use multiple_of_multiple
+from RattleSep.Places.Arrays {𝓁} use array_within
+from RattleSep.Places.Typing use array_variants, has_layout_if, layout_found, layout_is, regular_for
+from RattleSep.Statements.Lanes {𝓁} use are_items, vector_variants
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, ◌⨾◌
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each, give
+from RattleTriples.Memory {𝓁} use Machine, bytes_at
+from native.Bool use leb, leb-eq-true_iff
+from std.Bool use false
+from std.List use [], ◌∷◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub with_type : Concrete → Value → Value
+with_type c (aggregate _ variant values) = aggregate c variant values
+with_type _ other = other
+
+mod _ ⦃D : Declarations⦄ where
+  -- The two types have the same bytes for the same elements.
+  record LieAlike (c d : Concrete) : Type 0 where
+    pub same_size : type_size c ≡ type_size d
+    pub elements_in : Bytes → Option Values
+    pub first : (b : Bytes)
+        → (layout_for c).decode b ≡ bind (elements_in b) λ values. some (aggregate c 0 values)
+    pub second : (b : Bytes)
+        → (layout_for d).decode b ≡ bind (elements_in b) λ values. some (aggregate d 0 values)
+
+  vector_lies : {T : Concrete} {count : ℕ}
+      → HasLayout (simd_of T count)
+      → HasLayout (array_of T count)
+        × (type_align (simd_of T count) ≡ type_size (array_of T count))
+        × LieAlike (simd_of T count) (array_of T count)
+  vector_lies {T} {count} laid =
+      let vector = simd_of T count in
+      let array = array_of T count in
+      let f = layout_within D D.limits.max_type_depth in
+      let aligned = λ (l : Layout). record (array_shape l count) { align = count * l.size } in
+      let lane = bind (only_if (is_vector T count) T) f in
+      let found = bind lane λ l. some (aligned l) in
+      let (shape, is_small, is_layout) =
+        bind_found (bind found (if_small D)) (λ s. some (aggregate_layout D.target vector s))
+          (layout_found laid) in
+      let (own, is_found, passes) = bind_found found (if_small D) is_small in
+      let (small, same_shape) = only_if_found (leb own.size size_limit) own passes in
+      let (inner, is_inner, is_own) = bind_found lane (λ l. some (aligned l)) is_found in
+      let (_, is_lane, has_layout) = bind_found (only_if (is_vector T count) T) f is_inner in
+      let is_aligned = some-injective (aligned inner) own is_own in
+      let of_vector : layout_for vector ≡ aggregate_layout D.target vector (aligned inner) = sym (
+        ap (aggregate_layout D.target vector) (is_aligned ∙ same_shape)
+        ∙ some-injective _ (layout_for vector) is_layout) in
+      let has_array =
+        array_within D.limits.max_type_depth T inner count
+          (ap f (only_if_found (is_vector T count) T is_lane).1 ∙ has_layout)
+          ((leb-eq-true_iff (count * inner.size) size_limit).0
+            (ap (λ (s : Shape). leb s.size size_limit) is_aligned ∙ small)) in
+      let of_array = layout_is array _ has_array in
+      let size : count * inner.size ≡ type_size array = λ j. (sym of_array j).size in
+      (has_layout_if array _ has_array, (λ j. (of_vector j).align) ∙ size,
+        record {
+          same_size = (λ j. (of_vector j).size) ∙ size;
+          elements_in = decode_fields (elements inner 0 count);
+          first = λ b j. (of_vector j).decode b;
+          second = λ b j. (of_array j).decode b;
+        })
+
+  pub as_array_size : {T : Concrete} {count : ℕ}
+      → HasLayout (simd_of T count)
+      → HasLayout (array_of T count) × (type_size (simd_of T count) ≡ type_size (array_of T count))
+  as_array_size laid = let it = vector_lies laid in (it.0, it.2.same_size)
+
+  pub as_array_place : {T : Concrete} {count : ℕ} {p : Pointer}
+      → IsPlace (simd_of T count) p
+      → IsPlace (array_of T count) p
+  as_array_place {T} {count} {p} is =
+      let array = array_of T count in
+      let (laid, is_size, alike) = vector_lies is.has_layout in
+      record {
+        has_layout = laid;
+        valid_target = is.valid_target;
+        aligned =
+            multiple_of_multiple p.address (type_align array) (type_size array)
+              ((regular_for laid).size_aligned is.valid_target)
+              (subst (λ n. p.address % n ≡ 0) is_size is.aligned);
+        not_null = is.not_null;
+        in_space = subst (λ n. p.address + n < address_space D.target) alike.same_size is.in_space;
+      }
+
+  decodes_alike : {c d : Concrete} (b : Bytes) (v : Value)
+      → LieAlike c d
+      → (layout_for c).decode b ≡ some v
+      → (layout_for d).decode b ≡ some (with_type d v)
+  decodes_alike {c} {d} b v alike decodes =
+      let (values, found, is) =
+        bind_found (alike.elements_in b) (λ all. some (aggregate c 0 all))
+          (sym (alike.first b) ∙ decodes) in
+      alike.second b ∙ (λ j. bind (found j) λ all. some (aggregate d 0 all)) ∙ λ j.
+      some (with_type d (some-injective (aggregate c 0 values) v is j))
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ ⦃D : Declarations⦄ {T : Concrete} {count : ℕ} {p : Pointer}
+    (q : Share) (v : Value) where
+  points_alike : {c d : Concrete}
+      → HasVariants c false [ repeat count T ]
+      → HasVariants d false [ repeat count T ]
+      → has_overlaid_fields D c ≡ false
+      → has_overlaid_fields D d ≡ false
+      → LieAlike c d
+      → IsPlace d p
+      → points c q p v ⊢ points d q p (with_type d v)
+  unfolding points
+  points_alike {c} {d} own other flat other_flat alike is = for_each λ b. for_each λ (it : Represents c p v b).
+      let items = are_items own flat it.typed in
+      let represents : Represents d p (with_type d v) b = record {
+        place = is;
+        typed =
+            subst (λ w. HasType d (with_type d w)) items.is (items.retyped d other is.has_layout other_flat);
+        decodes = decodes_alike b v alike it.decodes;
+        are_bytes = it.are_bytes;
+      } in
+      choosing _ b (along (λ n. bytes_at q p n b) alike.same_size ⨾ give represents)
+
+  pub vector_as_array :
+      IsPlace (simd_of T count) p
+      → points (simd_of T count) q p v
+        ⊢ points (array_of T count) q p (with_type (array_of T count) v)
+  vector_as_array is =
+      points_alike (vector_variants T count) (array_variants T count) refl refl (vector_lies is.has_layout).2
+        (as_array_place is)
+
+  pub array_as_vector :
+      IsPlace (simd_of T count) p
+      → points (array_of T count) q p v
+        ⊢ points (simd_of T count) q p (with_type (simd_of T count) v)
+  array_as_vector is =
+      let it = (vector_lies is.has_layout).2 in
+      points_alike (array_variants T count) (vector_variants T count) refl refl
+        (record {
+          same_size = sym it.same_size;
+          elements_in = it.elements_in;
+          first = it.second;
+          second = it.first;
+        })
+        is

@@ -1,0 +1,159 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Rust's two allocator interfaces by layout, which have no contract yet. A program that reaches this gets no
+//! verdict.
+//!
+//! `GlobalAlloc` is what a `#[global_allocator]` in a `.rs` file has. `thin::Allocator` is `allocator-api2`'s
+//! `Allocator`, with a `Block` where Rust has a `NonNull<[u8]>`, since Rattle has no unsized types.
+
+use crate::intrinsics;
+use crate::ptr::NonNull;
+use super::{AllocError, Layout};
+
+/// Rust's interface for the program's allocator. A block's size is never 0 here, since `Global` hands out
+/// empty blocks itself. `alloc` gives null when there is no memory.
+pub unsafe trait GlobalAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8;
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout);
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let block = unsafe { self.alloc(layout) };
+        if !block.is_null() {
+            unsafe { intrinsics::fill_bytes(block, 0, layout.size()) };
+        }
+        block
+    }
+
+    /// Keeps the bytes that fit, and leaves the old block as it was if it gives null.
+    unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        let moved = unsafe { self.alloc(new_layout) };
+        if !moved.is_null() {
+            let kept = if layout.size() < new_size { layout.size() } else { new_size };
+            unsafe { intrinsics::copy_nonoverlapping(moved, block as *const u8, kept) };
+            unsafe { self.dealloc(block, layout) };
+        }
+        moved
+    }
+}
+
+/// A block that an allocator gave: its start and how many bytes it has, which may be more than were asked for.
+/// It stands where Rust has a `NonNull<[u8]>`, and has the methods of that which allocators use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Block {
+    start: NonNull<u8>,
+    len: usize,
+}
+
+impl Block {
+    /// Rust's `NonNull::slice_from_raw_parts`.
+    #[inline]
+    pub const fn from_raw_parts(start: NonNull<u8>, len: usize) -> Block {
+        Block { start, len }
+    }
+
+    /// An empty block at the address `align`, for a layout whose size is 0.
+    #[inline]
+    pub const fn empty(align: usize) -> Block {
+        let start = unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, align)) };
+        Block { start, len: 0 }
+    }
+
+    #[inline]
+    pub const fn as_non_null_ptr(self) -> NonNull<u8> {
+        self.start
+    }
+
+    #[inline]
+    pub const fn as_mut_ptr(self) -> *mut u8 {
+        self.start.as_ptr()
+    }
+
+    #[inline]
+    pub const fn len(self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn cast<T>(self) -> NonNull<T> {
+        self.start.cast()
+    }
+}
+
+/// `allocator-api2`'s `Allocator`. Unlike `GlobalAlloc`, it takes a layout whose size is 0.
+pub unsafe trait Allocator {
+    fn allocate(&self, layout: Layout) -> Result<Block, AllocError>;
+
+    unsafe fn deallocate(&self, start: NonNull<u8>, layout: Layout);
+
+    fn allocate_zeroed(&self, layout: Layout) -> Result<Block, AllocError> {
+        let block = self.allocate(layout)?;
+        unsafe { intrinsics::fill_bytes(block.as_mut_ptr(), 0, block.len()) };
+        Ok(block)
+    }
+
+    unsafe fn grow(&self, start: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<Block, AllocError> {
+        let block = self.allocate(new_layout)?;
+        unsafe { intrinsics::copy_nonoverlapping(block.as_mut_ptr(), start.as_ptr() as *const u8, old_layout.size()) };
+        unsafe { self.deallocate(start, old_layout) };
+        Ok(block)
+    }
+
+    unsafe fn grow_zeroed(&self, start: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<Block, AllocError> {
+        let block = self.allocate_zeroed(new_layout)?;
+        unsafe { intrinsics::copy_nonoverlapping(block.as_mut_ptr(), start.as_ptr() as *const u8, old_layout.size()) };
+        unsafe { self.deallocate(start, old_layout) };
+        Ok(block)
+    }
+
+    unsafe fn shrink(&self, start: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<Block, AllocError> {
+        let block = self.allocate(new_layout)?;
+        unsafe { intrinsics::copy_nonoverlapping(block.as_mut_ptr(), start.as_ptr() as *const u8, new_layout.size()) };
+        unsafe { self.deallocate(start, old_layout) };
+        Ok(block)
+    }
+
+    #[inline]
+    fn by_ref(&self) -> &Self {
+        self
+    }
+}
+
+unsafe impl<A: Allocator> Allocator for &A {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<Block, AllocError> {
+        (**self).allocate(layout)
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, start: NonNull<u8>, layout: Layout) {
+        unsafe { (**self).deallocate(start, layout) }
+    }
+
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<Block, AllocError> {
+        (**self).allocate_zeroed(layout)
+    }
+
+    #[inline]
+    unsafe fn grow(&self, start: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<Block, AllocError> {
+        unsafe { (**self).grow(start, old_layout, new_layout) }
+    }
+
+    #[inline]
+    unsafe fn grow_zeroed(&self, start: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<Block, AllocError> {
+        unsafe { (**self).grow_zeroed(start, old_layout, new_layout) }
+    }
+
+    #[inline]
+    unsafe fn shrink(&self, start: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<Block, AllocError> {
+        unsafe { (**self).shrink(start, old_layout, new_layout) }
+    }
+}

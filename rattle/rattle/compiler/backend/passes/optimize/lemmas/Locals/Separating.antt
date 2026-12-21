@@ -1,0 +1,276 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What separating writes follows the rules of `Propagated`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as MirTy
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Typing use types_pushed
+from Rattle.mir_optimizer.specs.Lemmas.Layouts use laid_at, laid_later, laid_with
+from Rattle.mir_optimizer.specs.Lemmas.Lists use listed_at, mapped_at
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Facts use implies_itself
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Operands use
+    callee_by, each_of_pairs, new_cond_lem, new_switch_lem, place_by, rvalue_by
+from Rattle.mir_optimizer.specs.Lemmas.Vectors use vector_by
+from Rattle.mir_optimizer.specs.Propagating.Separating use
+    AddsCopies, AddsLocals, AddsNoTerm, IsOld, IsPrefix, Outcome, Separated, SeparatedIn, bounding,
+    old_locals, rules_with
+from Rattle.mir_optimizer.specs.Terms use AreLaidOut, IsTypeBelow
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use AreTyped
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    MapsLeaf, Rewrites, RewritesArms, RewritesStatement, maps_abort, maps_assign, maps_bulk,
+    maps_call, maps_exit, maps_label, maps_return, maps_store, maps_unreachable, maps_vector,
+    rewrite_arm, rewrite_block, rewrite_cond, rewrite_leaf, rewrite_loop, rewrite_next,
+    rewrite_nothing, rewrite_otherwise, rewrite_storage, rewrite_switch
+from RattleDenotation.Context use Context
+from RattleLanguage.Options use find, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Place, Rvalue, Statement, Ty, assign, constant, copy, deref,
+    element_of, field_of, further, operand, skip, unaligned, with_storage, ◌⨾◌
+use RattleMirOptimizer.Matching
+from RattleMirOptimizer.Operands use
+    DefinitionBy, arm_for, in_assign, in_bulk, in_call, in_vector, is_among
+from RattleMirOptimizer.Proofs.Lists use found_below
+from RattleMirOptimizer.Propagate use
+    Assigned, Composed, Covers, Ending, Fact, Propagated, Replaced, by_itself, forgetting,
+    from_pointer, in_turn, nothing_left, of_abort, of_block, of_cond, of_definition, of_exit,
+    of_label, of_loop, of_return, of_storage, of_store, of_switch, of_unreachable, stays,
+    then_element, then_field, then_further, then_unaligned, through_fresh, without_key
+from native.Bool use eqb, ltb-eq-true_iff
+from native.List use
+    get_elem?, get_elem? as slice_get, length, length-map, take, take-append_of_le, take-length
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, map, map-append, ◌++◌, ◌∷◌
+from std.Option use none-ne-some, some, some as Some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub own_prefix : {types : List MirTy} → IsPrefix types types
+own_prefix {types} = record { more = []; joined = sym (append-nil types) }
+
+pub prefix_twice : {a b d : List MirTy} → IsPrefix a b → IsPrefix b d → IsPrefix a d
+prefix_twice {a} first second = record {
+  more = first.more ++ second.more;
+  joined =
+      second.joined
+      ∙ ap (λ it. it ++ second.more) first.joined
+      ∙ append_assoc a first.more second.more;
+}
+
+pub in_prefix : {old new : List MirTy}
+    → IsPrefix old new
+    → (x : Local) (ty : Ty) → get_elem? (map ty_of old) x ≡ some ty
+    → get_elem? (map ty_of new) x ≡ some ty
+in_prefix {old} prefix x ty found =
+    ap (λ it. get_elem? (map ty_of it) x) prefix.joined ∙ by_position old x found
+  where
+    by_position : (types : List MirTy) (y : Local)
+        → get_elem? (map ty_of types) y ≡ some ty
+        → get_elem? (map ty_of (types ++ prefix.more)) y ≡ some ty
+    by_position [] _ h = absurd (none-ne-some ty h)
+    by_position (_ ∷ _) zero h = h
+    by_position (_ ∷ rest) (suc y) h = by_position rest y h
+
+pub just_added : (ty : MirTy) (types : List MirTy)
+    → get_elem? (map ty_of (types ++ [ ty ])) (length types) ≡ some (ty_of ty)
+just_added _ [] = refl
+just_added ty (_ ∷ rest) = just_added ty rest
+
+pub either_arm : (P : Body → Body → Type 0) (keys : List ℕ) (bits : ℕ) {a a' b b' : Body}
+    → P a a'
+    → P b b'
+    → P (cond (is_some (find (eqb bits) keys)) a b) (cond (is_some (find (eqb bits) keys)) a' b')
+either_arm P keys bits {a} {a'} {b} {b'} first second =
+    elim (is_some (find (eqb bits) keys)) as (λ it. P (cond it a b) (cond it a' b')) [
+      | true ↦ first
+      | false ↦ second
+    ]
+
+uncomposed : (c : Context) (place : Place) → Composed c [] place place
+uncomposed _ (deref a ty) = from_pointer a ty
+uncomposed c (field_of place variant index) = then_field variant index (uncomposed c place)
+uncomposed c (element_of place a) = then_element a (uncomposed c place)
+uncomposed c (further place a) = then_further a (uncomposed c place)
+uncomposed c (unaligned place) = then_unaligned (uncomposed c place)
+
+pub knows_nothing : {x : Local} {New : Fact → Type 0} → Assigned x New [] []
+knows_nothing = record { each = λ _ _ knows. absurd (none-ne-some _ knows.found) }
+
+mod _ (types : List MirTy) (count : ℕ) (is_count : count ≡ length types) where
+  pub is_replaced : (a b : Operand) → IsOld count a b → Replaced (map ty_of types) [] a b
+  is_replaced a _ (same, bound) =
+      subst (Replaced (map ty_of types) [] a) same (by_itself a (by_cases a bound))
+    where
+      by_cases : (it : Operand)
+          → ((x : Local) → it ≡ copy x → x < count)
+          → is_among (map ty_of types) it ≡ true
+      by_cases (copy x) h =
+          (ltb-eq-true_iff _ _).1 (omega only (h x refl, is_count, length-map types ty_of))
+      by_cases (constant _ _) _ = refl
+
+pub kept_leaf : (w : Outcome) {leaf : Statement} {new : Body}
+    → MapsLeaf (bounding.matching w.0) (bounding.Locals w.0) leaf new
+    → Separated w leaf new
+kept_leaf w mapped c types exits _ is_count covers = by_cases mapped
+  where
+    R : Operand → Operand → Type 0
+    R = Replaced (map ty_of types) []
+
+    each : (a b : Operand) → IsOld w.0.count a b → R a b
+    each = is_replaced types w.0.count is_count
+
+    Goal : Statement → Body → Type 0
+    Goal leaf new =
+        Propagated c (map ty_of types) (map ty_of w.1) exits [] (leaf ⨾ skip) new (some [])
+
+    defines : {old new : Local → Statement} (x y : Local)
+        → x ≡ y
+        → DefinitionBy R old new
+        → Goal (old x) (new y ⨾ skip)
+    defines {old} {new} x _ same definition =
+        subst (λ it. Goal (old x) (new it ⨾ skip)) same (of_definition x definition knows_nothing)
+
+    by_cases : {leaf : Statement} {new : Body}
+        → MapsLeaf (bounding.matching w.0) (bounding.Locals w.0) leaf new
+        → Goal leaf new
+    by_cases (maps_assign {x} {y} local e) = defines x y local.0 (in_assign (rvalue_by _ R each e))
+    by_cases (maps_call {x} {y} local callee operands) =
+        defines x y local.0 (in_call (callee_by _ R each callee) (each_of_pairs each operands))
+    by_cases (maps_vector {x} {y} local works same) =
+        defines x y local.0 (in_vector (vector_by each (λ _ _. rvalue_by _ R each) same works))
+    by_cases (maps_bulk {x} {y} {op} local operands) =
+        defines x y local.0 (in_bulk op (each_of_pairs each operands))
+    by_cases (maps_store {q} place value) =
+        of_store (place_by _ R each place) (uncomposed c q) (each _ _ value)
+    by_cases (maps_return value) = forgetting implies_itself (of_return (each _ _ value)) tt
+    by_cases (maps_exit {levels}) = forgetting implies_itself (of_exit levels (covers levels)) tt
+    by_cases maps_abort = forgetting implies_itself (of_abort _) tt
+    by_cases maps_unreachable = forgetting implies_itself of_unreachable tt
+    by_cases maps_label = of_label _
+
+pub separated_leaf :
+    (w : Outcome) (locals : List MirTy) (target fresh : Local) (ty : MirTy) {e f : Rvalue}
+    → IsPrefix (locals ++ [ ty ]) w.1
+    → slice_get locals target ≡ Some ty
+    → fresh ≡ length locals
+    → target < w.0.count
+    → w.0.count ≤ fresh
+    → Matching.SameRvalue (bounding.matching w.0) e f
+    → Separated w (assign target e) (assign fresh f ⨾ assign target (operand (copy fresh)) ⨾ skip)
+separated_leaf w locals target fresh ty later has_ty is_fresh is_old is_new mapped _ types _ prefix
+      is_count _ =
+    let (own, has_own) =
+      found_below (map ty_of types) target
+        (omega only (is_old, is_count, length-map types ty_of)) in
+    let of_target =
+      in_prefix (prefix_twice {a = locals} (record { more = [ ty ]; joined = refl }) later) target
+        (ty_of ty) (mapped_at ty_of locals target has_ty) in
+    let of_fresh =
+      ap (get_elem? (map ty_of w.1)) is_fresh
+      ∙ in_prefix later (length locals) (ty_of ty) (just_added ty locals) in
+    through_fresh {middle = []} target fresh
+      (rvalue_by _ _ (is_replaced types w.0.count is_count) mapped) (stays _)
+      (omega only (is_new, is_count, length-map types ty_of))
+      (has_own ∙ sym (in_prefix prefix target own has_own) ∙ of_target ∙ sym of_fresh) knows_nothing
+      knows_nothing
+
+abbrev pub no_needs : ℕ → List Ending
+no_needs zero = []
+no_needs (suc depth) = some [] ∷ no_needs depth
+
+needs_nothing : (count depth : ℕ) (wanted : Ending)
+    → get_elem? (no_needs count) depth ≡ some wanted
+    → Covers (some []) wanted
+needs_nothing zero _ wanted found = absurd (none-ne-some wanted found)
+needs_nothing (suc _) zero wanted found =
+    subst (Covers (some [])) (some-injective _ wanted found) implies_itself
+needs_nothing (suc count) (suc depth) wanted found = needs_nothing count depth wanted found
+
+mod _ (c : Context) (types : List MirTy) (w : Outcome) (prefix : IsPrefix types w.1)
+    (is_count : w.0.count ≡ length types) (Leaf : Statement → Body → Type 0)
+    (of_leaf : (old : Statement) (new : Body) → Leaf old new → SeparatedIn c w old new) where
+  abbrev pub IsSeparated : ℕ → (old new : Body) → Type 0
+  IsSeparated depth old new =
+      Propagated c (map ty_of types) (map ty_of w.1) (no_needs depth) [] old new (some [])
+
+  mutual
+    pub separated_body : {depth : ℕ} {old new : Body}
+        → Rewrites (rules_with w Leaf) depth old new
+        → IsSeparated depth old new
+    separated_body rewrite_nothing = nothing_left
+    separated_body (rewrite_next first rest) =
+        in_turn (separated_statement first) (separated_body rest)
+
+    separated_statement : {depth : ℕ} {old : Statement} {new : Body}
+        → RewritesStatement (rules_with w Leaf) depth old new
+        → IsSeparated depth (old ⨾ skip) new
+    separated_statement (rewrite_leaf {depth = count} {s} {written} _ leaf) =
+        of_leaf s written leaf types (no_needs count) prefix is_count (needs_nothing count)
+    separated_statement (rewrite_block inner) = of_block (separated_body inner)
+    separated_statement (rewrite_loop inner) =
+        forgetting implies_itself (of_loop (separated_body inner)) tt
+    separated_statement
+          (rewrite_storage {depth = count} {x} {ty} {old = body} {new = written} kept inner) =
+        subst (IsSeparated count (with_storage x ty body ⨾ skip)) (sym (kept written))
+          (of_storage x ty knows_nothing (separated_body inner))
+    separated_statement (rewrite_cond {a} {b} {new = first} {new' = second} test on_true on_false) =
+        of_cond (is_replaced types w.0.count is_count a b test) (without_key b) (without_key b)
+          (separated_body on_true) (separated_body on_false) (new_cond_lem b first second)
+    separated_statement (rewrite_switch {a} {b} {new = arms} test each) =
+        of_switch (λ _. []) (is_replaced types w.0.count is_count a b test) (λ _. without_key b)
+          (separated_arms each) (new_switch_lem b arms)
+
+    separated_arms : {depth : ℕ} {old new : Arms}
+        → RewritesArms (rules_with w Leaf) depth old new
+        → (bits : ℕ) → IsSeparated depth (arm_for old bits) (arm_for new bits)
+    separated_arms (rewrite_arm {depth = count} {keys} first rest) bits =
+        either_arm (IsSeparated count) keys bits (separated_body first) (separated_arms rest bits)
+    separated_arms (rewrite_otherwise body) _ = separated_body body
+
+pub adds_locals : (c : Context) {old new : List MirTy}
+    → IsPrefix old new
+    → AreLaidOut c new
+    → AddsLocals c old new
+adds_locals c {old} prefix laid = (prefix,
+    laid_later c (map ty_of old) _ (rw (prefix.joined, map-append ty_of old prefix.more) at laid))
+
+pub no_copies : {types : List MirTy} → AddsCopies types types
+no_copies = record { prefix = own_prefix; laid = λ _ laid. laid }
+
+pub copies_local : (types : List MirTy) (x : Local) (ty : MirTy) {last : List MirTy}
+    → slice_get types x ≡ Some ty
+    → AddsCopies (types ++ [ ty ]) last
+    → AddsCopies types last
+copies_local types x ty found later = record {
+  prefix = prefix_twice {a = types} (record { more = [ ty ]; joined = refl }) later.prefix;
+  laid = λ c laid. later.laid c (laid_with c types ty laid (laid_at c types x ty laid found));
+}
+
+pub adds_copies : (c : Context) {old new : List MirTy}
+    → AddsCopies old new
+    → AreLaidOut c old
+    → AddsLocals c old new
+adds_copies c it laid = adds_locals c it.prefix (it.laid c laid)
+
+pub all_are_old : (it : Outcome) → it.0.count ≡ length it.1 → old_locals it ≡ it.1
+all_are_old it all = ap (λ count. take count it.1) all ∙ take-length it.1
+
+pub same_old_locals : (old new : Outcome) (ty : MirTy)
+    → new.0.count ≡ old.0.count
+    → old.0.count ≤ length old.1
+    → new.1 ≡ old.1 ++ [ ty ]
+    → old_locals new ≡ old_locals old
+same_old_locals old _ ty count few pushed =
+    ap₂ take count pushed ∙ take-append_of_le old.0.count old.1 [ ty ] few
+
+pub copies_type : (old new : Outcome) (x : Local) (ty : MirTy)
+    → x < length old.1
+    → slice_get old.1 x ≡ Some ty
+    → new.1 ≡ old.1 ++ [ ty ]
+    → old_locals new ≡ old_locals old
+    → AddsNoTerm old
+    → AddsNoTerm new
+copies_type old _ x ty inside found pushed same before count first =
+    let each = before count (subst (AreTyped count) same first) in
+    types_pushed count old.1 ty pushed
+      (subst (IsTypeBelow count) (listed_at old.1 x ty found) (each x ty inside)) each

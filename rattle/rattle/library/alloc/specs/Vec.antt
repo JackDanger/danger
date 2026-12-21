@@ -1,0 +1,302 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A vector owns its allocator and one of its blocks, which has the elements and then room for more.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.alloc.specs.Heap use allocation
+use Rattle.alloc.types as types
+from Rattle.core.specs.Unsafe.Allocator.Kept use fkept
+from Rattle.core.specs.Unsafe.Allocator.Trait use heap_from, life_of
+from Rattle.core.specs.Unsafe.Allocator.Words use HeapModel, may_free
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Traits.Iterator use Steps, YieldsFirst, YieldsLast
+from Rattle.core.specs.Traits.Iterator.Ending use Remaining
+from Rattle.core.specs.Unsafe.Memory use
+    IsSize, align_of, bytes_at, element, rooms_at, size_of, values_at
+from Rattle.core.specs.Sequences.Slice use AreParts
+pub from Rattle.core.specs.Sequences.Slice use HasAt, reverse, set
+from Rattle.core.specs.Unsafe.Span use IsSpan
+from RattleDescriptions.Calls use ThisCall, panic
+from RattleDescriptions.Mode use Effects
+from RattleGenerated.Prelude.Allowed use runs_out_of_heap
+from RattleLanguage.Target use address_space
+pub from RattleLanguage.Target use address_space
+from RattleLanguage.Types use Concrete, Declarations, instance_of, to_args
+from RattleLanguage.Value use Pointer, Value, aggregate, ptr, to_values
+from RattleOwnership.Builtin use freadable
+from RattleOwnership.Formula use
+    Definition, Formula, fas_free, fbelow, feither, fincluded, fown, fshared, fsome_name, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome, ftruth
+from RattleOwnership.Formula.Forms use Never
+from RattleOwnership.Lifetime use Lifetime, meet
+from RattleOwnership.Model use unlisted
+pub from RattleOwnership.Model use Model, listed
+from RattleOwnership.Name use Name, concrete_of
+from RattleOwnership.References use MutValue, RefValue
+pub from RattleOwnership.References use decode_list
+from RattleOwnership.Slice use fshared_places
+from RattleOwnership.Values use IsPlace, a_usize, field_pointer, first_value, pointer_of, type_size
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+pub from native.List use get_elem?, replicate
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+pub from std.List use reverse
+from std.Logic use Lift, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub All {ℓ} : {A : Type 0} → List A → (A → Type ℓ) → Type ℓ
+All {A} list P = (index : ℕ) (x : A) → HasAt list index x → P x
+
+abbrev pub AllFrom {ℓ} : {A : Type 0} (start : ℕ) → List A → (A → Type ℓ) → Type ℓ
+AllFrom {A} start list P = (index : ℕ) (x : A) → start ≤ index → HasAt list index x → P x
+
+abbrev pub Any {ℓ} : {A : Type 0} → List A → (A → Type ℓ) → Type ℓ
+Any {A} list P = (index : ℕ) × (x : A) × HasAt list index x × P x
+
+-- The same as `swap_remove`, an index at a time.
+abbrev pub SwapRemoves : {A : Type 0} (old : List A) (index : ℕ) (new : List A) → Type 0
+SwapRemoves old index new =
+    (length old ≡ length new + 1)
+    × ((i : ℕ) → i < length new → get_elem? new i ≡ get_elem? old (cond (eqb i index) (length new) i))
+
+-- The last element takes the place of the one at `index`. An empty list has neither, so `x` doesn't matter.
+abbrev pub swap_remove : {A : Type 0} → List A → (index : ℕ) (x : A) → List A
+swap_remove list index x =
+    let last = length list - 1 in take last (set list index (get_or list last x))
+
+mod _ {𝓁} {State A : Type 0} where
+  -- A closure is asked about each element in turn, and these are the ones that it can have kept.
+  abbrev pub Retains : (gives : State → RefValue A → Bool → State → Type 𝓁)
+      → State
+      → List A
+      → (kept : List A) → Type 𝓁
+  Retains _ _ [] kept = Lift {0, 𝓁} (kept ≡ [])
+  Retains gives state (x ∷ rest) kept =
+      (is_kept : Bool) × (next : State) × (later : List A)
+      × gives state (record { now = x }) is_kept next
+      × Retains gives next rest later
+      × (kept ≡ cond is_kept (x ∷ later) later)
+
+  -- Calls of a closure can give these elements in turn.
+  abbrev pub Makes : (gives : State → Unit {0} → A → State → Type 𝓁) → State → List A → Type 𝓁
+  Makes _ _ [] = Unit
+  Makes gives state (x ∷ rest) = (next : State) × gives state tt x next × Makes gives next rest
+
+-- A closure gives this function of what it is lent, and changes nothing.
+abbrev pub Tests {𝓁} : {A : Type 0} (gives : MutValue A → Bool → Type 𝓁) (test : A → Bool) → Type 𝓁
+Tests {A} gives test =
+    (it : MutValue A) (answer : Bool) → gives it answer → (answer ≡ test it.old) × (it.new ≡ it.old)
+
+abbrev pub PopsIf : {A : Type 0} (test : A → Bool) (old : List A) → Option A → (new : List A) → Type 0
+PopsIf {A} test old result new =
+    let end = length old - 1 in
+    (last : A)
+    → HasAt old end last
+    → (result ≡ cond (test last) (some last) none) × (new ≡ cond (test last) (take end old) old)
+
+-- What a contract sees of a `Drain`.
+pub record Draining (A : Type 0) : Type 0 where
+  pub left : List A
+  -- The elements outside its range. Dropping it shows that the vector gets those back.
+  pub others : List A
+  pub vector : MutValue (List A)
+
+abbrev pub Drains {𝓁} : {A : Type 0} → Steps {0} (List A) A → Steps {𝓁} (Draining A) A
+Drains steps before it after =
+    Lift {0, 𝓁} (
+      steps before.left it after.left × (after.others ≡ before.others) × (after.vector ≡ before.vector))
+
+abbrev pub drained_from_first {𝓁} : {A : Type 0} → Remaining (Drains {𝓁} {A = A} YieldsFirst)
+drained_from_first = record {
+  at_most = λ it. length it.left;
+  shrinks = λ before x after step _. let it = step.lower.0 in grind auto;
+}
+
+abbrev pub drained_from_last {𝓁} : {A : Type 0} → Remaining (Drains {𝓁} {A = A} YieldsLast)
+drained_from_last = record {
+  at_most = λ it. length it.left;
+  shrinks = λ before x after step _. let it = step.lower.0 in grind auto;
+}
+
+pub record Spliced (A I : Type 0) : Type 0 where
+  pub left : List A
+  -- Dropping it shows that the vector gets what the replacement gives between these.
+  pub front : List A
+  pub tail : List A
+  pub replacement : I
+  pub vector : MutValue (List A)
+
+mod _ {𝓁} {A I : Type 0} where
+  abbrev pub Splices : Steps {0} (List A) A → Steps {𝓁} (Spliced A I) A
+  Splices steps before it after =
+      Lift {0, 𝓁} (steps before.left it after.left × (after ≡ record before { left = after.left }))
+
+  abbrev pub spliced_from_first : Remaining (Splices YieldsFirst)
+  spliced_from_first = record {
+    at_most = λ it. length it.left;
+    shrinks = λ before x after step _. let it = step.lower.0 in grind auto;
+  }
+
+  abbrev pub spliced_from_last : Remaining (Splices YieldsLast)
+  spliced_from_last = record {
+    at_most = λ it. length it.left;
+    shrinks = λ before x after step _. let it = step.lower.0 in grind auto;
+  }
+
+-- The list has `len` indices into a list of that length.
+abbrev pub AreIndices : (len : ℕ) → List ℕ → Type 0
+AreIndices len list = (length list ≡ len) × All list λ index. index < len
+
+mod _ {𝓁} {A : Type 0} (allocate : A → ℕ → ℕ → Type 𝓁) (free : A → Pointer → ℕ → ℕ → Type 𝓁)
+    (zeroed : A → ℕ → ℕ → Type 𝓁) (grow : A → Pointer → ℕ → ℕ → ℕ → Type 𝓁) where
+  -- A condition of each of an allocator's methods holds of all arguments.
+  abbrev pub Always : Type 𝓁
+  Always =
+      ((a : A) (size align : ℕ) → allocate a size align)
+      × (((a : A) (p : Pointer) (size align : ℕ) → free a p size align)
+          × (((a : A) (size align : ℕ) → zeroed a size align)
+            × (((a : A) (p : Pointer) (size new align : ℕ) → grow a p size new align) × Unit {𝓁})))
+
+mod _ {𝓁} {A : Type 0} (allocate : A → ℕ → ℕ → Effects {𝓁})
+    (free : A → Pointer → ℕ → ℕ → Effects {𝓁}) (zeroed : A → ℕ → ℕ → Effects {𝓁})
+    (grow : A → Pointer → ℕ → ℕ → ℕ → Effects {𝓁}) where
+  -- What one of an allocator's methods may do, at some arguments.
+  abbrev pub by_allocator : Effects {𝓁}
+  by_allocator operation =
+      ((a : A) × ((size : ℕ) × ((align : ℕ) × allocate a size align operation)))
+      ⊎ (((a : A) × ((p : Pointer) × ((size : ℕ) × ((align : ℕ) × free a p size align operation))))
+          ⊎ (((a : A) × ((size : ℕ) × ((align : ℕ) × zeroed a size align operation)))
+              ⊎ (((a : A) × ((p : Pointer) × ((size : ℕ)
+                    × ((new : ℕ) × ((align : ℕ) × grow a p size new align operation)))))
+                  ⊎ Never {𝓁})))
+
+  -- At a panic, these two are just what `#[total]` gives a function whose only bound is the allocator.
+  abbrev pub allocating : Effects {𝓁}
+  allocating operation = by_allocator operation ⊎ Never {𝓁}
+
+  abbrev pub allocating_or_aborting : Effects {𝓁}
+  allocating_or_aborting operation = by_allocator operation ⊎ runs_out_of_heap {𝓁} operation
+
+  -- One of its methods may panic.
+  abbrev pub Sometimes : Type 𝓁
+  Sometimes = by_allocator panic
+
+-- The same in some call. A call under a lock has no generated proof if the clauses name `this-call`.
+abbrev pub InSomeCall {𝓁} : {A : Type 0}
+    → (ThisCall → A → ℕ → ℕ → Effects {𝓁})
+    → (ThisCall → A → Pointer → ℕ → ℕ → Effects {𝓁})
+    → (ThisCall → A → ℕ → ℕ → Effects {𝓁})
+    → (ThisCall → A → Pointer → ℕ → ℕ → ℕ → Effects {𝓁})
+    → Type 𝓁
+InSomeCall allocate free zeroed grow =
+    (call : ThisCall) × Sometimes (allocate call) (free call) (zeroed call) (grow call)
+
+abbrev pub ok_or {𝓁} : (result : Value) → (Pointer → Formula {𝓁}) → Formula {𝓁} → Formula {𝓁}
+ok_or (aggregate _ zero fields) P _ = P (pointer_of (first_value fields))
+ok_or _ _ Q = Q
+
+-- How long a buffer's bytes are lent for.
+abbrev pub life_for : HeapModel → (capacity : ℕ) → Lifetime
+life_for _ zero = []
+life_for h (suc _) = (heap_from h).life
+
+mod _ ⦃D : Declarations⦄ where
+  abbrev pub header_type : Concrete → Concrete
+  header_type c = instance_of types.vec-Header-head.id (to_args [ c ])
+
+  abbrev pub header : (element : Concrete) (buffer : Pointer) (capacity len : ℕ) → Value
+  header c buffer capacity len =
+      aggregate (header_type c) 0 (to_values [ ptr buffer, a_usize capacity, a_usize len ])
+
+  abbrev pub fields : (self : Concrete) (header alloc : Value) → Value
+  fields self header alloc = aggregate self 0 (to_values [ header, alloc ])
+
+  abbrev pub IsCapacity : Concrete → ℕ → Type 0
+  IsCapacity c count = IsSize count × IsSize (count * type_size c)
+
+  abbrev pub IsBuffer {𝓁} : Name {𝓁} → Pointer → (capacity : ℕ) → Type 0
+  IsBuffer T p capacity =
+      IsCapacity (concrete_of T) capacity × IsSpan p (capacity * size_of T) (align_of T)
+
+  abbrev pub Dangles {𝓁} : Name {𝓁} → (address : ℕ) → Type 0
+  Dangles T address = (address % align_of T ≡ 0) × 0 < address × address < address_space D.target
+
+  -- Such a buffer needs no block, and owns nothing. So a static can start with one.
+  abbrev pub HasNoRoom {𝓁} : Name {𝓁} → Pointer → (capacity : ℕ) → Type 0
+  HasNoRoom T p capacity = (capacity ≡ 0) × IsBuffer T p capacity
+
+  abbrev pub allocation_if_any {𝓁} : Name {𝓁} → Pointer → (capacity : ℕ) → Formula {𝓁}
+  allocation_if_any T p capacity =
+      feither (ftruth (HasNoRoom T p capacity)) (allocation T p capacity)
+
+  -- A buffer in a block of `Global`'s, owned outright.
+  abbrev pub contents {𝓁} : Name {𝓁} → (buffer : Pointer) (capacity : ℕ) → List Model → Formula {𝓁}
+  contents T buffer capacity models =
+      let len = length models in
+      fgiven (len ≤ capacity × IsCapacity (concrete_of T) capacity) (
+        values_at T buffer models
+        ⋆ rooms_at T (element T buffer len) (capacity - len)
+        ⋆ allocation_if_any T buffer capacity)
+
+  -- The tuple is a buffer with this vector's elements, their count, and its capacity.
+  abbrev pub parts {𝓁} : Name {𝓁} → (tuple : Value) (vector : Model) → Formula {𝓁}
+  parts T tuple vector =
+      let len = length (unlisted vector) in
+      fsome
+        ((buffer : Pointer) × (capacity : ℕ) × (c : Concrete)
+          × (tuple ≡ aggregate c 0 (to_values [ ptr buffer, a_usize len, a_usize capacity ])))
+        λ z. contents T z.0 z.1 (unlisted vector)
+
+  abbrev pub shared_contents {𝓁} : Name {𝓁} → Lifetime → (buffer : Pointer) → List Model → Formula {𝓁}
+  shared_contents T κ buffer models =
+      fgiven (AreParts T buffer (length models)) (fshared_places T κ buffer models)
+
+  abbrev pub elements {𝓁} : Name {𝓁} → (buffer : Pointer) (capacity : ℕ) → List Model → Formula {𝓁}
+  elements T buffer capacity models =
+      let len = length models in
+      fgiven (len ≤ capacity × IsBuffer T buffer capacity)
+        (values_at T buffer models ⋆ rooms_at T (element T buffer len) (capacity - len))
+
+  -- The elements, in bytes that go back when `life` ends.
+  unfoldable pub elements_in {𝓁} :
+      Lifetime → Name {𝓁} → (buffer : Pointer) (capacity : ℕ) → List Model → Formula {𝓁}
+  elements_in life T buffer capacity models =
+      fsome_name (λ _. Unit {0})
+        λ z. fas_free T z.0 (
+          fbelow z.0 T
+          ⋆ fkept life (λ m. elements z.0 buffer capacity (unlisted m))
+              (bytes_at buffer (capacity * size_of z.0)) (listed models))
+
+  mod _ {𝓁} (heap : Model → HeapModel) (Extra T A : Name {𝓁}) where
+    -- A buffer in a block of the allocator whose model is `alloc`, unless it has no room.
+    abbrev pub buffer : (alloc : Model) → Pointer → (capacity : ℕ) → List Model → Formula {𝓁}
+    buffer alloc p capacity models =
+        let life = life_for (heap alloc) capacity in
+        fincluded (life_of A) life
+        ⋆ elements_in life T p capacity models
+        ⋆ feither (ftruth (capacity ≡ 0))
+            (may_free Extra (heap alloc) p (capacity * size_of T) (align_of T))
+
+  abbrev pub definition {𝓁} :
+      (self : Concrete) (heap : Model → HeapModel) (Extra T A : Name {𝓁}) → Definition {𝓁}
+  definition self heap Extra T A = record {
+    owned = λ m v.
+        fsome
+          ((p : Pointer) × (capacity : ℕ) × Model
+            × (alloc : Value) × (fields self
+                  (header (concrete_of T) p capacity (length (unlisted m))) alloc
+                ≡ v))
+          λ z. fown A z.2 z.3 ⋆ buffer heap Extra T A z.2 z.0 z.1 (unlisted m);
+    lent = λ κ m p.
+        fsome
+          (Pointer × (capacity : ℕ) × Model × length (unlisted m) ≤ capacity × IsPlace self p
+            × IsSize capacity)
+          λ z.
+            freadable (header_type (concrete_of T)) κ p
+              (header (concrete_of T) z.0 z.1 (length (unlisted m)))
+            ⋆ fshared A κ z.2 (field_pointer self 0 1 p)
+            ⋆ shared_contents T (meet κ (life_of A)) z.0 (unlisted m);
+    pinned = none;
+  }

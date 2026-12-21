@@ -1,0 +1,327 @@
+#![dialect(Rust)]
+
+use core::sync::atomic::Ordering;
+use crate::lang::rust::sync::Mutex;
+
+/// Model-only state that `aux` code reads and writes, one step at a time.
+pub struct Aux<T> {
+    state: Mutex<T>,
+}
+
+impl<T> Aux<T> {
+    pub fn new(state: T) -> Aux<T> {
+        Aux { state: Mutex::new(state) }
+    }
+
+    #[partial]
+    pub fn with<R, F: FnOnce(&mut T) -> R>(&self, body: F) -> R {
+        let mut state = self.state.lock().unwrap();
+        body(&mut state)
+    }
+
+    /// `with` for a predicate, which never waits: `None` while a process is inside `aux` code,
+    /// whose state no step boundary shows.
+    #[partial]
+    pub fn peek<R, F: FnOnce(&mut T) -> R>(&self, body: F) -> Option<R> {
+        match self.state.try_lock() {
+            Ok(mut state) => Some(body(&mut state)),
+            Err(_) => None,
+        }
+    }
+}
+
+/// Atomic state holder for standalone TLA+ `spec` exploration: each action executes lock,
+/// guard/successor evaluation, choice, state update, and notification as a single explorer step.
+pub struct SpecCell<T> {
+    state: Mutex<T>,
+    changed: crate::lang::rust::sync::Condvar,
+}
+
+impl<T> SpecCell<T> {
+    pub fn new(state: T) -> SpecCell<T> {
+        SpecCell {
+            state: Mutex::new(state),
+            changed: crate::lang::rust::sync::Condvar::new(),
+        }
+    }
+
+    #[partial]
+    pub fn peek<R, F: FnOnce(&T) -> R>(&self, body: F) -> Option<R> {
+        match self.state.try_lock() {
+            Ok(state) => Some(body(&*state)),
+            Err(_) => None,
+        }
+    }
+
+    #[partial]
+    pub fn step<F: FnMut(&T) -> crate::vec::Vec<T>>(&self, mut action: F) {
+        let mut guard = self.state.lock().unwrap();
+        let mut nexts = action(&*guard);
+        if nexts.is_empty() {
+            let _ = self.changed.wait(guard).unwrap();
+            return;
+        }
+        let pick = if nexts.len() == 1 {
+            0usize
+        } else {
+            crate::danger::choose(0usize..nexts.len())
+        };
+        *guard = nexts.swap_remove(pick);
+        drop(guard);
+        self.changed.notify_all();
+    }
+}
+
+/// Reads shared state for a predicate or `aux` code.
+pub trait Peek {
+    type Value;
+    fn peek(&self) -> Self::Value;
+}
+
+macro_rules! peek_atomics {
+    ($($atomic:ident: $value:ty),*) => {
+        $(
+            impl Peek for core::sync::atomic::$atomic {
+                type Value = $value;
+                fn peek(&self) -> $value {
+                    self.load(Ordering::SeqCst)
+                }
+            }
+        )*
+    };
+}
+
+peek_atomics!(
+    AtomicBool: bool, AtomicU8: u8, AtomicU16: u16, AtomicU32: u32, AtomicU64: u64,
+    AtomicUsize: usize, AtomicI8: i8, AtomicI16: i16, AtomicI32: i32, AtomicI64: i64,
+    AtomicIsize: isize
+);
+
+pub fn peek<T: Peek>(it: &T) -> T::Value {
+    it.peek()
+}
+
+/// A serialized refinement image passed across the explorer's `image` / `judge_images` boundary.
+#[repr(C)]
+pub struct SpecImage {
+    pub ptr: *const u8,
+    pub len: u64,
+}
+
+impl SpecImage {
+    pub fn empty() -> SpecImage {
+        SpecImage { ptr: core::ptr::null(), len: 0 }
+    }
+
+    pub fn from_vec(bytes: alloc::vec::Vec<u8>) -> SpecImage {
+        let ptr = bytes.as_ptr();
+        let len = bytes.len() as u64;
+        core::mem::forget(bytes);
+        SpecImage { ptr, len }
+    }
+}
+
+/// Deterministic byte serialization for TLA+ `spec` state values (including heap collections such
+/// as `BTreeSet`, `BTreeMap`, `Vec`, and `String`), so the explorer compares refinement images by
+/// canonical bytes and decodes them cleanly inside `init` / `next`.
+pub trait SpecCodec: Sized {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>);
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self;
+}
+
+#[inline]
+fn take_bytes<'a>(bytes: &'a [u8], at: &mut usize, count: usize) -> &'a [u8] {
+    let start = *at;
+    let end = start + count;
+    *at = end;
+    &bytes[start..end]
+}
+
+impl SpecCodec for () {
+    fn spec_encode(&self, _out: &mut alloc::vec::Vec<u8>) {}
+    fn spec_decode(_bytes: &[u8], _at: &mut usize) -> Self {}
+}
+
+impl SpecCodec for bool {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        out.push(if *self { 1 } else { 0 });
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        take_bytes(bytes, at, 1)[0] != 0
+    }
+}
+
+macro_rules! codec_ints {
+    ($($ty:ty: $n:expr),*) => {
+        $(
+            impl SpecCodec for $ty {
+                fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+                    out.extend_from_slice(&self.to_le_bytes());
+                }
+                fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+                    let slice = take_bytes(bytes, at, $n);
+                    let mut buf = [0u8; $n];
+                    buf.copy_from_slice(slice);
+                    <$ty>::from_le_bytes(buf)
+                }
+            }
+        )*
+    };
+}
+
+codec_ints!(
+    u8: 1, u16: 2, u32: 4, u64: 8, usize: 8,
+    i8: 1, i16: 2, i32: 4, i64: 8, isize: 8
+);
+
+impl SpecCodec for char {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        (*self as u32).spec_encode(out);
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        char::from_u32(u32::spec_decode(bytes, at)).unwrap_or('\0')
+    }
+}
+
+impl<T: SpecCodec> SpecCodec for Option<T> {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        match self {
+            None => out.push(0),
+            Some(v) => {
+                out.push(1);
+                v.spec_encode(out);
+            }
+        }
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        if take_bytes(bytes, at, 1)[0] == 0 {
+            None
+        } else {
+            Some(T::spec_decode(bytes, at))
+        }
+    }
+}
+
+impl<T: SpecCodec, E: SpecCodec> SpecCodec for Result<T, E> {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        match self {
+            Ok(v) => {
+                out.push(0);
+                v.spec_encode(out);
+            }
+            Err(e) => {
+                out.push(1);
+                e.spec_encode(out);
+            }
+        }
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        if take_bytes(bytes, at, 1)[0] == 0 {
+            Ok(T::spec_decode(bytes, at))
+        } else {
+            Err(E::spec_decode(bytes, at))
+        }
+    }
+}
+
+impl<A: SpecCodec, B: SpecCodec> SpecCodec for (A, B) {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        self.0.spec_encode(out);
+        self.1.spec_encode(out);
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        (A::spec_decode(bytes, at), B::spec_decode(bytes, at))
+    }
+}
+
+impl<A: SpecCodec, B: SpecCodec, C: SpecCodec> SpecCodec for (A, B, C) {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        self.0.spec_encode(out);
+        self.1.spec_encode(out);
+        self.2.spec_encode(out);
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        (
+            A::spec_decode(bytes, at),
+            B::spec_decode(bytes, at),
+            C::spec_decode(bytes, at),
+        )
+    }
+}
+
+impl<T: SpecCodec> SpecCodec for alloc::vec::Vec<T> {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        (self.len() as u64).spec_encode(out);
+        for item in self.iter() {
+            item.spec_encode(out);
+        }
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        let len = u64::spec_decode(bytes, at) as usize;
+        let mut out = alloc::vec::Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(T::spec_decode(bytes, at));
+        }
+        out
+    }
+}
+
+impl SpecCodec for crate::string::String {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        let raw = self.as_bytes();
+        (raw.len() as u64).spec_encode(out);
+        out.extend_from_slice(raw);
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        let len = u64::spec_decode(bytes, at) as usize;
+        let raw = take_bytes(bytes, at, len);
+        let mut v = alloc::vec::Vec::with_capacity(len);
+        v.extend_from_slice(raw);
+        crate::string::String::from_utf8(v).unwrap_or_default()
+    }
+}
+
+impl<K: Ord + SpecCodec> SpecCodec for crate::lang::rust::collections::BTreeSet<K> {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        (self.len() as u64).spec_encode(out);
+        for item in self.iter() {
+            item.spec_encode(out);
+        }
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        let len = u64::spec_decode(bytes, at) as usize;
+        let mut out = crate::lang::rust::collections::BTreeSet::new();
+        for _ in 0..len {
+            out.insert(K::spec_decode(bytes, at));
+        }
+        out
+    }
+}
+
+impl<K: Ord + SpecCodec, V: SpecCodec> SpecCodec for crate::lang::rust::collections::BTreeMap<K, V> {
+    fn spec_encode(&self, out: &mut alloc::vec::Vec<u8>) {
+        (self.len() as u64).spec_encode(out);
+        for (k, v) in self.iter() {
+            k.spec_encode(out);
+            v.spec_encode(out);
+        }
+    }
+    fn spec_decode(bytes: &[u8], at: &mut usize) -> Self {
+        let len = u64::spec_decode(bytes, at) as usize;
+        let mut out = crate::lang::rust::collections::BTreeMap::new();
+        for _ in 0..len {
+            let k = K::spec_decode(bytes, at);
+            let v = V::spec_decode(bytes, at);
+            out.insert(k, v);
+        }
+        out
+    }
+}
+
+pub fn spec_encode<T: SpecCodec>(value: &T, out: &mut alloc::vec::Vec<u8>) {
+    value.spec_encode(out);
+}
+
+pub fn spec_decode<T: SpecCodec>(bytes: &[u8], at: &mut usize) -> T {
+    T::spec_decode(bytes, at)
+}

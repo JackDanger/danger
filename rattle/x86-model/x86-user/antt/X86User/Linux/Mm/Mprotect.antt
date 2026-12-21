@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `mprotect` and `mseal`.
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, Nat, [], addNat, eqBits, eqNat, min, subNat, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌,
+  ◌&&&◌, ◌&&◌, ◌+◌, ◌-◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Errno.{EACCES, EINVAL, ENOMEM, EPERM}
+use X86User.Abi.Flags.{
+  PROT_EXEC, PROT_GROWSDOWN, PROT_GROWSUP, PROT_NONE, PROT_SEM, PROT_WRITE, has, hasFlags,
+}
+use X86User.Linux.Choose.{choose}
+use X86User.Linux.Interface.KernelChoice.{upTo}
+use X86User.Linux.Mm.Allocator.{Allocator, allocateAt, failRefused, grantOrFail}
+use X86User.Linux.Mm.Allocator.AllocResult.{granted, refused}
+use X86User.Linux.Mm.FileMap.{
+  MmState-mayStillRun, MmState-stillMapsIn, State-cannotRun, makeWritable,
+}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{misaligned, pagesFor}
+use X86User.Linux.Mm.Pages.{
+  MmState-allPages, MmState-changeError, MmState-isStack, MmState-rightsAt, MmState-surelyFree,
+  MmState-surelyUnmapped, isProtection, markImmovable, onPages, readWrite, restrictProt, setProt,
+  spareVdso,
+}
+use X86User.Linux.Mm.Stack.{splitStack}
+use X86User.Linux.Monad.{
+  M, demand, drain, fail, failAmong, failIf, getMm, getModifyMm, inAnyOrder, modifyMm, when,
+}
+use X86User.Linux.State
+use X86User.Linux.State.{MmState, PageRange, State, SyscallArgs, UserPage, onMm}
+use X86User.Linux.State.AllocRequest.{modify}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get, request}
+use X86User.Machine.KernelProg.{KernelReq, pure, ◌>>=◌, ◌>>◌}
+
+-- The frame is private, and behind a page of `p` that passes the test.
+unfoldable pub MmState-backsPrivatePage :
+    (x : MmState) (p : PageRange) (test : UserPage → Bool) (frame : Nat) → Bool
+MmState-backsPrivatePage x p test frame =
+    ! MmState-allPages x p (λ y. Option.all (λ m. m.frame != frame || ! test m) y)
+    && ! Table.get x.shared frame
+
+-- Rights are withdrawn first. One by one, threads drop the code from pages that end up not
+-- executable, or private and no longer writable. A file may be mapped meanwhile.
+unfoldable pub changeProtection : (p : PageRange) (prot : U64) → M Unit
+changeProtection p prot = do
+  old ← getModifyMm (restrictProt p prot)
+  demand (! has prot PROT_EXEC || ! List.any (PageRange.toList p) (MmState-mayStillRun old))
+  let closed = MmState-backsPrivatePage old p λ x. x.writable && ! has prot PROT_WRITE
+  when (has prot PROT_WRITE) (makeWritable p λ x. x)
+  let drops : Nat → State → Nat → Nat → Bool = λ j x thread frame.
+      thread == j
+      && (State-cannotRun (onMm (setProt p prot) x) thread frame
+          || MmState-backsPrivatePage x.mm p (λ _. ! has prot PROT_EXEC) frame
+          || closed frame)
+  let threads = State.spaceThreads (← get)
+  inAnyOrder (λ j. request (KernelReq.flushCode (drops j))) threads (List.length threads)
+  if has prot PROT_WRITE then makeWritable p (setProt p prot) else modifyMm (setProt p prot)
+
+-- A failure has changed the pages before some page, the first hole or seal at the latest.
+unfoldable pub mprotectPages :
+    (A : Allocator) (cause : SyscallArgs) (p : PageRange) (prot : U64) → M Unit
+mprotectPages A cause p prot = do
+  spareVdso p
+  drain
+  elim (← allocateAt A (λ _. modify cause p) λ x. x) [
+    | granted _ _ ↦ changeProtection p prot
+    | refused x error ↦ do
+      let last = PageRange.find p λ page. MmState-surelyFree x page || Table.get x.sealed page
+      part ← choose (upTo (p.count - 1))
+      let stop = if Option.isNone error then last else min last (p.first + part)
+      changeProtection (PageRange.span p.first stop) prot
+      failIf (MmState-surelyFree x stop) ENOMEM
+      failRefused (MmState-changeError x (record { first = stop; count = 1 })) [ EPERM, EACCES ]
+          error
+  ]
+
+-- The lowest page that may be in one mapping with this page of the stack.
+unfoldable pub MmState-stackPartFrom : (x : MmState) (page : Nat) → Nat
+MmState-stackPartFrom x page =
+    let alike : Nat → Bool = λ q.
+      Option.isNone (Table.get x.pages q)
+      || (MmState-isStack x q
+          && (MmState-rightsAt x q == MmState-rightsAt x page
+              || ! Table.get x.rightsExact q
+              || ! Table.get x.rightsExact page)) in
+    page
+    + 1
+    - List.length (List.takeWhile (λ k. alike (page - k)) (List.range (page + 1 - x.stack.low)))
+
+-- `PROT_GROWSDOWN` starts where the first mapping in `p` starts, which must be stack. A failure
+-- within one mapping changes nothing. What the stack gains meanwhile changes too.
+unfoldable pub mprotectStack :
+    (A : Allocator) (cause : SyscallArgs) (p : PageRange) (prot : U64) → M Unit
+mprotectStack A cause p prot = do
+  drain
+  x ← getMm
+  let found = PageRange.find p λ page. ! MmState-surelyUnmapped x page
+  demand (found == PageRange.stop p || Option.isSome (Table.get x.pages found))
+  when (found == PageRange.stop p) (failAmong ENOMEM [ EINVAL ])
+  when (! MmState-isStack x found) (failAmong EINVAL [ ENOMEM ])
+  let least = MmState-stackPartFrom x found
+  first ←
+      if found <ᵇ x.stack.seam
+      then pure x.stack.low
+      else do pure (least + (← choose (upTo (found - least))))
+  let q = PageRange.span first (PageRange.stop p)
+  let gained =
+      when (first == x.stack.low) (modifyMm λ y. setProt (PageRange.span y.stack.low first) prot y)
+  if PageRange.stop p ≤ᵇ x.stack.seam
+      then do
+        grantOrFail A (modify cause q) (MmState-changeError x q) [ EPERM, EACCES ] (splitStack q)
+        changeProtection q prot
+        gained
+      else do modifyMm (splitStack q); mprotectPages A cause q prot; gained
+
+-- `PROT_SEM` is ignored, and no mapping grows up.
+unfoldable pub mprotect : (A : Allocator) (cause : SyscallArgs) (a size prot : U64) → M Unit
+mprotect A cause a size prot = do
+  let rights = prot &&& ~~~ (PROT_SEM ||| PROT_GROWSDOWN ||| PROT_GROWSUP)
+  failIf (misaligned a || (has prot PROT_GROWSDOWN && has prot PROT_GROWSUP)) EINVAL
+  when (size != 0 # 64) do
+    failIf (PageRange.wraps (PageRange.of a size)) ENOMEM
+    failIf (! hasFlags rights PROT_NONE (readWrite ||| PROT_EXEC)) EINVAL
+    when (has prot PROT_GROWSUP) (failAmong EINVAL [ ENOMEM ])
+    demand (isProtection rights)
+    if ! has prot PROT_GROWSDOWN
+        then do failIf (a == 0 # 64) ENOMEM; onPages a size λ p. mprotectPages A cause p rights
+        else onPages a size λ p. mprotectStack A cause p rights
+
+unfoldable pub sealPages : (p : PageRange) (x : MmState) → MmState
+sealPages p x =
+    let z = markImmovable p x in record z { sealed = PageRange.cover p (λ _. true) x.sealed }
+
+-- A refusal has sealed the pages before some page.
+unfoldable pub mseal : (A : Allocator) (cause : SyscallArgs) (a size flags : U64) → M Unit
+mseal A cause a size flags = do
+  failIf (flags != 0 # 64) EINVAL
+  onPages a size λ p. do
+    x ← getMm
+    failIf
+        (p.count != pagesFor (Bits.toNat size)
+          || List.any (PageRange.toList p) (MmState-surelyFree x))
+        ENOMEM
+    spareVdso p
+    demand (
+        ! List.any (PageRange.toList p) (λ page. (Table.get x.forkAdvice page).wipeOnFork)
+        && ! List.any x.files λ v. v.segment && MmState-stillMapsIn x p v)
+    elim (← allocateAt A (λ _. modify cause p) (sealPages p)) [
+      | granted _ _ ↦ pure tt
+      | refused _ error ↦ do
+        part ← choose (upTo (p.count - 1))
+        when (Option.isSome error) (modifyMm (sealPages (record { first = p.first; count = part })))
+        fail ENOMEM
+    ]

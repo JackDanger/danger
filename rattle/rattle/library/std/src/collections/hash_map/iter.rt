@@ -1,0 +1,343 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A map's entries, keys and values, in the order of their slots.
+
+use super::lent::Lent;
+use super::{RawMap, Remains};
+use crate::collections::hash_table::{Cursor, HashTable};
+use crate::fmt::{self, Debug, Formatter};
+use crate::slot::Slot;
+use core::iter::FusedIterator;
+use core::marker::Model;
+use core::mem;
+
+#[derive_where(Clone, Drop)]
+pub struct Iter<'a, K, V> {
+    table: &'a HashTable,
+    slots: &'a [Slot<(K, V)>],
+    cursor: Cursor,
+    len: usize,
+
+    ghost are_full: { specs.table.AllAhead table.now cursor (specs.hash_slots.is_full slots.now) },
+    ghost counts: { specs.hash_slots.Picks (specs.table.is_ahead table.now cursor) slots.now len },
+}
+
+/// A contract sees the entries that are left, here and in the iterators below.
+impl<'a, K, V> Model for Iter<'a, K, V> {
+    ghost Value = { List (K × V) };
+    ghost Iter = {
+        λ table slots cursor _. specs.hash_slots.picked (specs.table.is_ahead table.now cursor) slots.now
+    };
+}
+
+pub struct IterMut<'a, K, V> {
+    table: &'a HashTable,
+    entries: Lent<'a, (K, V), K, V>,
+    cursor: Cursor,
+    len: usize,
+
+    ghost are_lent: { specs.table.AllAhead table.now cursor (specs.hash_slots.is_full entries) },
+    ghost counts: { specs.hash_slots.Picks (specs.table.is_ahead table.now cursor) entries len },
+}
+
+impl<'a, K, V> Model for IterMut<'a, K, V> {
+    ghost Value = { specs.iter.Lending (K × V) };
+    ghost IterMut = {
+        λ table entries cursor len.
+          record { rest = specs.hash_slots.loans (specs.table.is_ahead table.now cursor) entries; len = len }
+    };
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] K, #[may_dangle] V> Drop<m> for IterMut<'a, K, V> {
+    ghost dropped = { λ it. Lift {0, m} (it.rest.new ≡ it.rest.old) };
+
+    #[inline]
+    fn drop(&mut self);
+}
+
+pub struct IntoIter<K, V>(pub(super) Remains<(K, V)>);
+
+impl<K, V> Model for IntoIter<K, V> {
+    ghost Value = { List (K × V) };
+    ghost IntoIter = { λ remains. remains };
+}
+
+unsafe impl<#[may_dangle] K: Drop, #[may_dangle] V: Drop> Drop for IntoIter<K, V> {
+    ghost dropped = { λ it. specs.dropping.AllEntries it K-Drop.dropped V-Drop.dropped };
+
+    fn drop(&mut self)
+        total_if {
+            specs.dropping.AllEntries self (K-Drop.drop-total_if this-call) (V-Drop.drop-total_if this-call)
+        }
+        panics_only_if {
+            specs.dropping.AnyPanics self (K-Drop.drop-allows this-call) (V-Drop.drop-allows this-call)
+        }
+        spec defaults {
+            record {
+                ends = λ bounds _ it _. ((bounds.0).0 it.0, (bounds.1.0).0 it.1);
+                panics = λ (_, it, _, cause). elim cause [
+                    | inl key ↦ inl (inl (it.0, key))
+                    | inr value ↦ inr (inl (inl (it.1, value)))
+                ];
+            }
+        }
+    {
+        if mem::needs_drop::<K>() || mem::needs_drop::<V>() {
+            self.0.clear();
+        }
+    }
+}
+
+impl<K, V> RawMap<K, V> {
+    #[inline]
+    pub fn iter(&self) -> Iter<'_, K, V>
+        ensures entries { result ≡ specs.raw.entries self.now }
+        ensures fits { length result < 2 ^ 64 }
+    {
+        Iter { table: &self.table, slots: self.slots.as_slice(), cursor: Cursor::new(&self.table), len: self.table.len() }
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> IterMut<'_, K, V>
+        ensures lends { specs.iter.LendsAll (specs.raw.borrowed self) result }
+        ensures fits { result.len < 2 ^ 64 }
+        ensures keeps { specs.raw.KeepsKeys self.old self.new }
+    {
+        let entries = Lent::new(self.slots.as_mut_slice());
+        IterMut { table: &self.table, entries, cursor: Cursor::new(&self.table), len: self.table.len() }
+    }
+}
+
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    ghost next_gives = { specs.iter.Lifted (specs.iter.YieldsFirstBy λ entry. (entry.0.now, entry.1.now)) };
+    ghost remaining = { specs.remaining.from_first λ entry. (entry.0.now, entry.1.now) };
+
+    #[inline]
+    fn next(&mut self) -> Option<(&'a K, &'a V)> {
+        let Some(slot) = self.cursor.next_of(self.table, self.len) else { return None };
+        self.len -= 1;
+        let (key, value) = self.slots[slot].get();
+        Some((key, value))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+}
+
+impl<'a, K, V> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+
+    ghost next_gives = { specs.iter.Lifted specs.pairs.YieldsFirst };
+    ghost remaining = { specs.pairs.from_first };
+
+    #[inline]
+    fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
+        let Some(slot) = self.cursor.next_of(self.table, self.len) else { return None };
+        self.len -= 1;
+        Some(self.entries.take(slot))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+}
+
+impl<K, V> Iterator for IntoIter<K, V> {
+    type Item = (K, V);
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirst };
+    ghost remaining = { specs.remaining.from_first λ it. it };
+
+    #[inline]
+    fn next(&mut self) -> Option<(K, V)> {
+        self.0.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.0.len, Some(self.0.len))
+    }
+
+    fn count(self) -> usize
+    where
+        Self: Drop,
+    {
+        self.len()
+    }
+}
+
+impl<K, V> FusedIterator for IntoIter<K, V> {}
+
+impl<K, V> ExactSizeIterator for IntoIter<K, V> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<K, V> FusedIterator for Iter<'_, K, V> {}
+
+impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl<K, V> FusedIterator for IterMut<'_, K, V> {}
+
+impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {
+    ghost len_gives = { λ it len. len ≡ length it.rest.old };
+
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl<K: Debug, V: Debug> Debug for Iter<'_, K, V> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+// ---- Keys and values
+
+#[derive_where(Clone, Drop)]
+pub struct Keys<'a, K, V>(pub(super) Iter<'a, K, V>);
+
+#[derive_where(Clone, Drop)]
+pub struct Values<'a, K, V>(pub(super) Iter<'a, K, V>);
+
+pub struct ValuesMut<'a, K, V>(pub(super) IterMut<'a, K, V>);
+
+impl<'a, K, V> Model for Keys<'a, K, V> {
+    ghost Value = { List K };
+    ghost Keys = { λ entries. specs.counted.firsts entries };
+}
+
+impl<'a, K, V> Iterator for Keys<'a, K, V> {
+    type Item = &'a K;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirstRef };
+    ghost remaining = { specs.remaining.from_first λ it. it.now };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a K> {
+        Some(self.0.next()?.0)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+}
+
+impl<K, V> FusedIterator for Keys<'_, K, V> {}
+
+impl<K, V> ExactSizeIterator for Keys<'_, K, V> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<'a, K, V> Model for Values<'a, K, V> {
+    ghost Value = { List V };
+    ghost Values = { λ entries. specs.counted.seconds entries };
+}
+
+impl<'a, K, V> Iterator for Values<'a, K, V> {
+    type Item = &'a V;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirstRef };
+    ghost remaining = { specs.remaining.from_first λ it. it.now };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a V> {
+        Some(self.0.next()?.1)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+}
+
+impl<K, V> FusedIterator for Values<'_, K, V> {}
+
+impl<K, V> ExactSizeIterator for Values<'_, K, V> {
+    ghost len_gives = { λ it len. len ≡ length it };
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<'a, K, V> Model for ValuesMut<'a, K, V> {
+    ghost Value = { specs.iter.Lending V };
+    ghost ValuesMut = { λ entries. record { rest = specs.visiting.values_in entries.rest; len = entries.len } };
+}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] K, #[may_dangle] V> Drop<m> for ValuesMut<'a, K, V> {
+    ghost dropped = { λ it. Lift {0, m} (it.rest.new ≡ it.rest.old) };
+
+    #[inline]
+    fn drop(&mut self);
+}
+
+impl<'a, K, V> Iterator for ValuesMut<'a, K, V> {
+    type Item = &'a mut V;
+
+    ghost next_gives = { specs.iter.Lifted specs.iter.YieldsFirstMut };
+    ghost remaining = { specs.remaining.lent_from_first };
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a mut V> {
+        Some(self.0.next()?.1)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V> FusedIterator for ValuesMut<'_, K, V> {}
+
+impl<K, V> ExactSizeIterator for ValuesMut<'_, K, V> {
+    ghost len_gives = { λ it len. len ≡ length it.rest.old };
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl<K: Debug, V> Debug for Keys<'_, K, V> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<K, V: Debug> Debug for Values<'_, K, V> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}

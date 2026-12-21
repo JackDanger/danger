@@ -1,0 +1,227 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ways into and out of the kernel, which every entry shares.
+
+from Prim.Native.Nat use ℕ, ◌-◌
+from RattleX86Thread.Kernel use AfterRequest, kernel_wp
+from RattleX86Thread.Setup use IsSettled, Outside, Trace, linux
+from X86.Base.Address use Contents
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Init use
+    List, [], eqBits, eqNat, false, id, none, refl, some, true, ~~~◌, ◌#◌, ◌==◌, ◌∈◌, ◌≡◌
+from X86.Proofs.Basics use beq_self, by_cases
+from X86.State.Regs use Gpr, UserRegs, eqGpr
+use X86.Std.BitVec
+use X86User.Abi.Sysno
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Choose use choose
+from X86User.Linux.Exit use State-exitObservable
+from X86User.Linux.Interface use ExitStatus, SigInfo, interface
+from X86User.Linux.Kernel use dispatch, enter, syscall
+use X86User.Linux.Mm.Allocator
+from X86User.Linux.Mm.FileMap use MmState-writesFiles
+from X86User.Linux.Mm.Stack use growingStack, stillHeld, unreachedBuffers
+from X86User.Linux.Mm.Touch use residentSpace, touchingBuffers
+from X86User.Linux.Monad use
+    M, anyBits, askWorld, callNumber, chance, demand, errnoOf, fail, failIf, forM, getMm, isErrno,
+    mapM, modifyState, negErrno, ofWord, onFail, toWord, when
+from X86User.Linux.Return use
+    clobberOnReturn, exitOrDeliver, exitToUser, returnLive, syscallReturn, unlessGroupExit
+from X86User.Linux.Rseq use refreshRseq
+from X86User.Linux.Signal.Pending use
+    State-mustDeliver, State-signalPending, State-unblocked, sigismember
+use X86User.Linux.State
+from X86User.Linux.State use Scope-alone, State
+from X86User.Machine.Entry use clobber
+from X86User.Machine.Interface use U64
+from X86User.Machine.Kernel use KernelEntry
+from X86User.Machine.KernelOps use get, getModifyState, request
+use X86User.Machine.KernelProg
+from X86User.Machine.KernelProg use
+    KernelExit, KernelProg, KernelReq, KernelReq-Ans, KernelReq-ranges
+from X86User.Machine.Pins use KernelReq-pinnedAfter
+from X86User.Machine.UserMachine use Pin
+from X86User.Proofs.Basics use any_eq_false, getLsbD_not
+from X86User.Proofs.Reach use MmState-reached
+from std.Path use ap, fun_ext
+
+-- ## Kernel code
+
+-- Unfolding this runs Linux up to its next request.
+unfoldable pub requests : Unit {0}
+unfolding KernelProg.bind KernelProg.attempt KernelReq-pinnedAfter request choose chance anyBits get
+    getModifyState modifyState askWorld demand when forM mapM fail failIf onFail toWord
+requests = tt
+
+-- Unfolding this computes the number of a call.
+unfoldable pub numbering : Unit {0}
+unfolding Sysno.decode Sysno.number Sysno.numbers Bits.field Bits.slice Bits.zext BitVec.setWidth
+    BitVec.◌>>>◌ BitVec.toNat BitVec.ofNat
+numbering = tt
+
+pub bind_assoc : {A B C : Type 0} (first : M A) (second : A → M B) (third : B → M C)
+    → KernelProg.bind (KernelProg.bind first second) third
+      ≡ KernelProg.bind first λ result. KernelProg.bind (second result) third
+unfolding KernelProg.bind
+bind_assoc (KernelProg.ask asked next) second third =
+    ap (KernelProg.ask asked) (fun_ext λ answer. bind_assoc (next answer) second third)
+bind_assoc _ _ _ = refl
+
+pub decode-callNumber : (user : UserRegs) {number : U64} (call : Sysno)
+    → Table.get user.gpr Gpr.rax ≡ number
+    → Sysno.decode (Bits.field number 0 32) ≡ some call
+    → Sysno.decode (callNumber user) ≡ some call
+unfolding callNumber
+decode-callNumber _ _ rax named = rw rax named
+
+toWord-ofWord : (result : U64) → toWord (ofWord result) ≡ KernelProg.ret result
+unfolding ofWord negErrno errnoOf BitVec.sub BitVec.toNat BitVec.ofNat requests
+toWord-ofWord result =
+    by_cases (isErrno result)
+      (λ failed. rw failed (ap KernelProg.ret (BitVec.ext _ _ (omega (BitVec.toNat_lt result)))))
+      λ fine. rw fine
+
+-- ## A settled state
+
+sigismember-not :
+    (set : U64) (signal : ℕ) → sigismember set signal ≡ true → sigismember (~~~ set) signal ≡ false
+unfolding sigismember Bits.bit
+sigismember-not set signal member = grind_qf (getLsbD_not set (signal - 1), member)
+
+mod _ {state : State} (settled : IsSettled state) where
+  none_unblocked : (signal : SigInfo)
+      → signal ∈ state.pending
+      → sigismember (State-unblocked state 0) signal.signo ≡ false
+  unfolding State-unblocked
+  none_unblocked signal pending =
+      sigismember-not _ signal.signo (settled.blocks_pending signal pending)
+
+  pub IsSettled-no_signal : State-signalPending state 0 ≡ false
+  unfolding State-signalPending
+  IsSettled-no_signal =
+      simp (settled.not_exiting, settled.not_stopped, settled.not_interrupted)
+        (rw (any_eq_false _ state.pending λ it pending. rw (none_unblocked it pending) grind_qf))
+
+  nothing_due : State-mustDeliver state 0 ≡ false
+  unfolding State-mustDeliver
+  nothing_due =
+      simp settled.not_stopped
+        (rw (any_eq_false _ state.pending λ it pending. rw (none_unblocked it pending) grind_qf))
+
+  pub IsSettled-alone : State.alone state ≡ true
+  unfolding State-exitObservable
+  IsSettled-alone = grind_qf settled.exits_unseen
+
+  pub IsSettled-writes_no_files : MmState-writesFiles state.mm ≡ false
+  unfolding State-exitObservable
+  IsSettled-writes_no_files = grind_qf settled.exits_unseen
+
+  pub IsSettled-singleThreaded : State.singleThreaded state ≡ true
+  unfolding State.singleThreaded State.alone
+  IsSettled-singleThreaded = rw settled.one_task (grind_qf IsSettled-alone)
+
+-- ## Rules
+
+AfterRequest_weaken :
+    (world : Outside) (memory : Contents) (pins : List Pin) (state : State) (trace : Trace)
+    (asked : KernelReq interface State) {Old New : KernelReq-Ans asked → State → Trace → Type 0}
+    → ((answer : KernelReq-Ans asked) (after : State) (later : Trace)
+        → Old answer after later
+        → New answer after later)
+    → AfterRequest world memory pins state trace asked Old
+    → AfterRequest world memory pins state trace asked New
+AfterRequest_weaken _ _ _ _ _ (KernelReq.choose _) k old = λ it ok. k _ _ _ (old it ok)
+AfterRequest_weaken _ _ _ _ _ (KernelReq.getModify _) k old = (old.0, k _ _ _ old.1)
+AfterRequest_weaken _ _ _ _ _ (KernelReq.pinLoose _) k old = (old.0, k _ _ _ old.1)
+AfterRequest_weaken _ _ _ _ _ (KernelReq.send _ _) k old = (old.0, k _ _ _ old.1)
+AfterRequest_weaken _ _ _ _ _ (KernelReq.receive _ _ _) k old = (old.0, old.1, old.2, old.3,
+    λ reply after admitted replies.
+      let (steady, rest) = old.4 reply after admitted replies in (steady, k _ _ _ rest))
+AfterRequest_weaken _ _ _ _ _ _ _ old = old
+
+mod _ (world : Outside) (memory : Contents) (Ends : Trace → ExitStatus → Type 0)
+    (Then : UserRegs → State → Trace → Type 0) where
+  abbrev pub Stays : M UserRegs → List Pin → State → Trace → Type 0
+  Stays = kernel_wp world memory Ends Then
+
+  -- An error that is raised and caught comes back as the same word.
+  pub Stays-toWord :
+      (call : M U64) (next : U64 → M UserRegs) (pins : List Pin) (state : State) (trace : Trace)
+      → Stays (KernelProg.bind call next) pins state trace
+      → Stays (KernelProg.bind (toWord (KernelProg.bind call ofWord)) next) pins state trace
+  unfolding requests
+  Stays-toWord (KernelProg.ret result) _ _ _ _ stays = rw (toWord-ofWord result) stays
+  Stays-toWord (KernelProg.exit (KernelExit.fail _)) _ _ _ _ stays = absurd stays
+  Stays-toWord (KernelProg.exit _) _ _ _ _ stays = stays
+  Stays-toWord (KernelProg.ask asked rest) next pins state trace stays =
+      AfterRequest_weaken world memory pins state trace asked
+        (λ answer. Stays-toWord (rest answer) next _) stays
+
+  -- The stack doesn't grow for a buffer that is mapped.
+  without_growing :
+      (asked : KernelReq interface State) (rest : KernelReq-Ans asked → M UserRegs)
+      (pins : List Pin) (state : State) (trace : Trace)
+      → Stays (KernelProg.ask asked λ answer. growingStack [] (rest answer)) pins state trace
+      → Stays (growingStack [] (KernelProg.ask asked rest)) pins state trace
+  unfolding growingStack unreachedBuffers stillHeld KernelReq-ranges getMm requests residentSpace
+      Allocator.any
+  without_growing (KernelReq.pinLoose buffer) _ _ state _ stays =
+      (id, rw (MmState-reached state.mm buffer stays.0) stays)
+  without_growing (KernelReq.peek _) _ _ _ _ stays = absurd stays
+  without_growing (KernelReq.pinRead _) _ _ _ _ stays = absurd stays
+  without_growing (KernelReq.pin _) _ _ _ _ stays = absurd stays
+  without_growing (KernelReq.load _ _) _ _ _ _ stays = absurd stays
+  without_growing (KernelReq.store _ _) _ _ _ _ stays = absurd stays
+  without_growing (KernelReq.rmw _ _) _ _ _ _ stays = absurd stays
+  without_growing _ _ _ _ _ stays = stays
+
+  Stays-growingStack : (code : M UserRegs) (pins : List Pin) (state : State) (trace : Trace)
+      → Stays code pins state trace
+      → Stays (growingStack [] code) pins state trace
+  unfolding growingStack
+  Stays-growingStack (KernelProg.ask asked rest) pins state trace stays =
+      without_growing asked rest pins state trace (
+        AfterRequest_weaken world memory pins state trace asked
+          (λ answer. Stays-growingStack (rest answer) _) stays)
+  Stays-growingStack _ _ _ _ stays = stays
+
+  mod _ (user : UserRegs) (state : State) (trace : Trace) where
+    pub Stays-enter : (entry : KernelEntry)
+        → Stays (enter Allocator.any Scope-alone 0 user entry) [] state trace
+        → Stays (linux.enter 0 user entry) [] state trace
+    unfolding touchingBuffers Allocator.any
+    Stays-enter _ = Stays-growingStack _ [] state trace
+
+    pub Stays-syscall : {number : U64}
+        → Table.get user.gpr Gpr.rax ≡ number
+        → ((args : List U64) → (State.task state 0).seccomp (Bits.field number 0 32) args ≡ none)
+        → (Bits.field number 0 32 == Sysno.number Sysno.restart_syscall) ≡ false
+        → Stays (dispatch Allocator.any Scope-alone 0 user) [] state trace
+        → Stays (linux.enter 0 user KernelEntry.syscall) [] state trace
+    unfolding enter syscall callNumber requests
+    Stays-syscall rax passes is_new stays =
+        Stays-enter KernelEntry.syscall (id, rw (rax, passes, is_new) stays)
+
+  mod _ {state : State} (settled : IsSettled state) (pins : List Pin) (trace : Trace) where
+    pub Stays-exitToUser : (user : UserRegs)
+        → ((junk : Bits 896) → Then (clobber user junk) state trace)
+        → Stays (exitToUser 0 user) pins state trace
+    unfolding exitToUser unlessGroupExit returnLive refreshRseq clobberOnReturn requests
+    Stays-exitToUser _ back = (id,
+        simp settled.not_exiting (simp settled.no_sequences (rw (beq_self (0 # 64)) λ _ _. back _)))
+
+    pub Stays-syscallReturn : (user : UserRegs) (result : U64)
+        → ((junk : Bits 896)
+            → Then
+                (clobber (record user { gpr = Table.set user.gpr Gpr.rax result }) junk)
+                state trace)
+        → Stays (syscallReturn 0 user result) pins state trace
+    unfolding syscallReturn exitOrDeliver refreshRseq requests
+    Stays-syscallReturn _ _ back = (id,
+        rw (settled.no_sequences, beq_self (0 # 64))
+          (simp (settled.not_interrupted, nothing_due settled, settled.none_woken,
+              IsSettled-no_signal settled)
+            (Stays-exitToUser _ back)))

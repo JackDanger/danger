@@ -1,0 +1,286 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The encoder's tables stay in order, and so each relocation lies in the finished code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.base_slices.specs.Lemmas.Items use hold_of
+from Rattle.flat.specs.Internal.Writing.Finished use
+    AreSized, IsShort, before_of, jump_in, no_jump, point_in, relocation_of, resumes, woven
+from Rattle.flat.specs.Internal.Writing.Ordered use
+    Aims, AreAimed, AreEnclosed, AreInOrder, AreReached, AreWithin, FollowAtMost, IsBeside,
+    IsBetween
+from Rattle.flat.specs.Lemmas.Writing.Encoding.Jumping use spelled_size
+from Rattle.flat.specs.Lemmas.Writing.Encoding.Sizes use before_grows
+from Rattle.flat.types use encode-Jump as Jump, encode-Point as Point, encode-Reference as Reference
+from Rattle.object.specs.Code use AreInside, width
+from Rattle.specializer.specs.Internal.Lists use grown
+from RattleLemmas.Lists use slice
+from RattleLemmas.Proofs.Lists.Appending use get_or-append-cons
+from RattleLists.Cases use not_none, same_some
+from RattleLists.Elements use front_or_back, front_or_end, or_is, same_or_set
+from RattleLists.Members use at_in, in_mapped
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_or-append, length, length-append, length-drop,
+    length-take, replicate, set
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## Jumps
+
+pub resumes_within : (jumps : List Jump) (count : ℕ) {bytes labels : ℕ}
+    → AreInOrder jumps count bytes labels
+    → resumes jumps count ≤ bytes
+resumes_within _ zero _ = omega only
+resumes_within _ (suc index) ordered = (ordered index (omega only)).1
+
+pub more_labels : (jumps : List Jump) {count bytes labels more : ℕ}
+    → AreInOrder jumps count bytes labels
+    → labels ≤ more
+    → AreInOrder jumps count bytes more
+more_labels _ ordered grows index inside =
+    let it = ordered index inside in (it.0, it.1, omega only (it.2, grows), it.3)
+
+-- The order doesn't read the sizes of the first jumps.
+pub ordered_alike : (jumps others : List Jump) (count : ℕ) {bytes labels : ℕ}
+    → ((index : ℕ)
+        → index < count
+        → record (jump_in others index) { before = 0 }
+          ≡ record (jump_in jumps index) { before = 0 })
+    → AreInOrder jumps count bytes labels
+    → AreInOrder others count bytes labels
+ordered_alike jumps others count same ordered index inside =
+    rw (resumed index (omega only inside), ap (λ (it : Jump). it.bytes) (same index inside),
+        ap (λ (it : Jump). it.label) (same index inside),
+        ap (λ (it : Jump). it.condition) (same index inside))
+      (ordered index inside)
+  where
+    resumed : (it : ℕ) → it ≤ count → resumes others it ≡ resumes jumps it
+    resumed zero _ = refl
+    resumed (suc earlier) below = ap (λ (it : Jump). it.bytes) (same earlier below)
+
+pub ordered_before : (jumps more : List Jump) {bytes labels : ℕ}
+    → AreInOrder jumps (length jumps) bytes labels
+    → AreInOrder (jumps ++ more) (length jumps) bytes labels
+ordered_before jumps more =
+    ordered_alike jumps (jumps ++ more) _
+      λ index inside. rw (get_or-append jumps more no_jump index inside)
+
+resumes_alike : (jumps more : List Jump) (count : ℕ)
+    → count ≤ length jumps
+    → resumes (jumps ++ more) count ≡ resumes jumps count
+resumes_alike _ _ zero _ = refl
+resumes_alike jumps more (suc index) inside = rw (get_or-append jumps more no_jump index inside)
+
+pub ordered_with : (jumps : List Jump) (last : Jump) {labels more : ℕ}
+    → AreInOrder jumps (length jumps) last.bytes labels
+    → (labels ≤ more) × (last.label < more) × (last.condition ≤ 17)
+    → AreInOrder (jumps ++ [ last ]) (length (jumps ++ [ last ])) last.bytes more
+ordered_with jumps last ordered has_label index inside = elim (dec_lt index (length jumps)) [
+  | yes early ↦
+      let it = ordered_before jumps [ last ] ordered index early in
+      (it.0, it.1, omega only (it.2, has_label), it.3)
+  | no late ↦
+      let is_last : index ≡ length jumps =
+        omega only (inside, late, length-append jumps [ last ]) in
+      rw (is_last, get_or-append-cons jumps last [] no_jump _ refl,
+          resumes_alike jumps _ _ (omega only))
+        (resumes_within jumps _ ordered, omega only, has_label.1, has_label.2)
+]
+
+pub still_starts : (jumps : List Jump) (last : Jump)
+    → before_of jumps 0 ≡ 0
+    → last.before ≡ 0
+    → before_of (jumps ++ [ last ]) 0 ≡ 0
+still_starts [] _ _ starts = starts
+still_starts (_ ∷ _) _ starts _ = starts
+
+-- ## Labels and references
+
+is_copy : {A : Type 0} (count index : ℕ) (value : A) {it : A}
+    → get_elem? (replicate count value) index ≡ some it
+    → value ≡ it
+unfolding replicate
+is_copy zero _ _ never = absurd (not_none never)
+is_copy (suc _) zero _ found = same_some found
+is_copy (suc count) (suc index) value found = is_copy count index value found
+
+abbrev pub HoldsOfEach : (Point → Type 0) → List Point → Type 0
+HoldsOfEach Holds labels =
+    (label : ℕ) (point : Point) → get_elem? labels label ≡ some point → Holds point
+
+mod _ (Holds : Point → Type 0) (labels : List Point) (point : Point) (holds : Holds point)
+    (each : HoldsOfEach Holds labels) where
+  pub each_set : (label : ℕ) → HoldsOfEach Holds (set labels label point)
+  each_set label other it found = elim (same_or_set labels label other point found) [
+    | inl (_, same) ↦ rw (← same) holds
+    | inr (_, old) ↦ each other it old
+  ]
+
+  pub each_grown : (count : ℕ) → HoldsOfEach Holds (grown labels count point)
+  each_grown count other it found = elim (front_or_back labels _ other found) [
+    | inl old ↦ each other it old
+    | inr (index, _, copy) ↦ rw (← is_copy (count - length labels) index point copy) holds
+  ]
+
+  pub each_with : HoldsOfEach Holds (labels ++ [ point ])
+  each_with other it found = elim (front_or_end labels point other found) [
+    | inl old ↦ each other it old
+    | inr (_, same) ↦ rw (← same) holds
+  ]
+
+-- The aim reads only the places and labels of the first jumps.
+pub aimed_alike : (jumps others : List Jump) (labels : List Point) (count : ℕ) {bytes : ℕ}
+    → ((index : ℕ)
+        → index < count
+        → record (jump_in others index) { before = 0 }
+          ≡ record (jump_in jumps index) { before = 0 })
+    → AreAimed jumps labels count bytes
+    → AreAimed others labels count bytes
+aimed_alike _ _ _ _ same aimed index inside =
+    rw (ap (λ (it : Jump). it.bytes) (same index inside),
+        ap (λ (it : Jump). it.label) (same index inside))
+      (aimed index inside)
+
+pub aimed_before : (jumps more : List Jump) (labels : List Point) {bytes : ℕ}
+    → AreAimed jumps labels (length jumps) bytes
+    → AreAimed (jumps ++ more) labels (length jumps) bytes
+aimed_before jumps more labels =
+    aimed_alike jumps (jumps ++ more) labels _
+      λ index inside. rw (get_or-append jumps more no_jump index inside)
+
+-- The last jump comes at the end, and so after its target.
+pub aimed_with : (jumps : List Jump) (last : Jump) (labels : List Point) (to : Point)
+    → AreAimed jumps labels (length jumps) last.bytes
+    → get_elem? labels last.label ≡ some to
+    → (to.jumps ≤ length jumps) × (to.bytes ≤ last.bytes)
+    → AreAimed (jumps ++ [ last ]) labels (length (jumps ++ [ last ])) last.bytes
+aimed_with jumps last labels to aimed found early index inside =
+    elim (dec_lt index (length jumps)) [
+      | yes before ↦ aimed_before jumps [ last ] labels aimed index before
+      | no late ↦
+          let is_last : index ≡ length jumps =
+            omega only (inside, late, length-append jumps [ last ]) in
+          rw (is_last, get_or-append-cons jumps last [] no_jump _ refl,
+              or_is labels last.label (point_in [] 0) found)
+            ((λ never. absurd (omega only (never, early)), λ _. early.1), early.1)
+    ]
+
+pub aimed_again :
+    (jumps : List Jump) (old new : List Point) (label : ℕ) (point : Point) {count bytes : ℕ}
+    → Aims old new label point
+    → AreInOrder jumps count bytes (length old)
+    → ((index : ℕ) → index < count → IsBeside (jump_in jumps index) index point)
+      × (point.bytes ≤ bytes)
+    → AreAimed jumps old count bytes
+    → AreAimed jumps new count bytes
+aimed_again jumps old new label point aims ordered (beside, within) aimed index inside =
+    let own = (jump_in jumps index).label in
+    let has_label = (ordered index inside).2 in
+    elim (ℕ_discrete own label) [
+      | yes same ↦
+          rw (same, or_is new label (point_in [] 0) aims.is_aimed) (beside index inside, within)
+      | no differs ↦
+          let found =
+            aims.others own (differs, has_label)
+            ∙ get_elem?-eq-get_or old (point_in [] 0) has_label in
+          rw (or_is new own (point_in [] 0) found) (aimed index inside)
+    ]
+
+pub used_is_early : (labels : List Point) (label : ℕ) {jumps bytes : ℕ}
+    → FollowAtMost labels jumps × AreReached labels bytes
+    → label < length labels
+    → ¬ ((point_in labels label).bytes ≡ 0xffffffff)
+    → ((point_in labels label).jumps ≤ jumps) × ((point_in labels label).bytes ≤ bytes)
+used_is_early labels label (follow, reached) inside used =
+    let found = get_elem?-eq-get_or labels (point_in [] 0) inside in
+    (follow label _ found, reached label _ found used)
+
+pub within_with : (references : List Reference) (last : Reference) (bytes jumps : ℕ)
+    → AreWithin references bytes jumps
+    → (last.start.bytes + width last.field ≤ bytes) × (last.start.jumps ≤ jumps)
+    → AreWithin (references ++ [ last ]) bytes jumps
+within_with references last _ _ within fits index it found =
+    elim (front_or_end references last index found) [
+      | inl old ↦ within index it old
+      | inr (_, same) ↦ rw (← same) fits
+    ]
+
+-- A jump at the end comes after what lies in the code.
+pub between_with : (jumps : List Jump) (last : Jump) (it : Point) (more : ℕ)
+    → IsBetween jumps it more
+    → (it.bytes + more ≤ last.bytes) × (it.jumps ≤ length jumps)
+    → IsBetween (jumps ++ [ last ]) it more
+between_with jumps last it _ (after, before) (within, early) =
+    (rw (resumes_alike jumps _ it.jumps early) after,
+      λ _. elim (dec_lt it.jumps (length jumps)) [
+        | yes inside ↦ rw (get_or-append jumps [ last ] no_jump it.jumps inside) (before inside)
+        | no late ↦
+            rw (get_or-append-cons jumps last [] no_jump it.jumps (omega only (late, early))) within
+      ])
+
+pub enclosed_with : (references : List Reference) (last : Reference) (jumps : List Jump)
+    → AreEnclosed references jumps
+    → IsBetween jumps last.start (width last.field)
+    → AreEnclosed (references ++ [ last ]) jumps
+enclosed_with references last _ enclosed fits index it found =
+    elim (front_or_end references last index found) [
+      | inl old ↦ enclosed index it old
+      | inr (_, same) ↦ rw (← same) fits
+    ]
+
+-- ## The finished code
+
+pub slice_size : (bytes : List ℕ) (first last : ℕ)
+    → (first ≤ last) × (last ≤ length bytes)
+    → first + length (slice bytes first last) ≡ last
+slice_size bytes first last inside =
+    grind_qf only (inside, length-take (last - first) (drop first bytes), length-drop first bytes)
+
+mod _ (labels : List Point) (bytes : List ℕ) (jumps sized : List Jump) (total : ℕ)
+    (starts : before_of jumps 0 ≡ 0)
+    (ordered : AreInOrder jumps total (length bytes) (length labels))
+    (is_sized : AreSized labels jumps sized total) (is_small : IsShort (length bytes) total) where
+  pub sized_in_order : AreInOrder sized total (length bytes) (length labels)
+  sized_in_order = ordered_alike jumps sized _ (λ index _. is_sized.same_jumps index) ordered
+
+  pub sized_starts : before_of sized 0 ≡ 0
+  sized_starts = is_sized.same_start ∙ starts
+
+  woven_size : (count end : ℕ)
+      → count ≤ total
+      → (resumes sized count ≤ end) × (end ≤ length bytes)
+      → length (woven bytes sized labels count end) ≡ end + before_of sized count
+  unfolding woven
+  woven_size zero end _ inside = omega only (slice_size bytes 0 end inside, sized_starts)
+  woven_size (suc index) end early inside =
+      let own = sized_in_order index early in
+      rw (length-append, length-append)
+        (omega only (woven_size index _ (omega only early) (own.0, own.1),
+          spelled_size labels sized _ _ is_small sized_starts is_sized.each index early,
+          slice_size bytes (jump_in sized index).bytes end inside))
+
+  abbrev finished : List ℕ
+  finished = woven bytes sized labels total (length bytes)
+
+  pub finished_size : length finished ≡ length bytes + before_of sized total
+  finished_size = woven_size _ _ (omega only) (resumes_within sized _ sized_in_order, omega only)
+
+  pub relocations_are_inside : (references : List Reference)
+      → AreWithin references (length bytes) total
+      → AreInside (map (relocation_of sized) references) (length finished)
+  relocations_are_inside references within =
+      hold_of (λ it. it.offset + width it.field ≤ length finished) _
+        λ relocation listed.
+          let (it, is_in, same) = in_mapped (relocation_of sized) references relocation listed in
+          let (index, found) = at_in references is_in in
+          let (fits, early) = within index it found in
+          let count = it.start.jumps in
+          let rest : count + (total - count) ≡ total = omega only early in
+          let grows = rw rest at (
+            before_grows labels sized _ is_small.1 sized_starts is_sized.each count (total - count)
+              (omega only rest)) in
+          rw same (omega only (fits, grows.0, finished_size))

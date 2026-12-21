@@ -1,0 +1,797 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Choosing the witness for a bound.
+
+mod budget;
+mod by_impl;
+mod cause;
+mod deducing;
+mod dyn_calls;
+mod failures;
+mod hidden;
+mod memory;
+pub(crate) mod pending;
+mod rivals;
+mod rounds;
+mod run;
+mod spelling;
+mod trust;
+
+ghost { from Rattle.traits.specs.Assumptions use AssumeTraits, HasAsked, HasFound };
+ghost { from Rattle.types.specs.Closure.Closed use IsClosed, Knows, KnowsOwner };
+ghost { from Rattle.types.specs.Known use AddsNothing, IsIn, IsItem, IsTrait, Keeps };
+ghost { from Rattle.types.specs.Ranges use AddsGoals, HasAll, HasBoth, HasGoal, HasGoals };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from RattleLemmas.Options use OnSome };
+
+use crate::assumed::Assumed;
+use crate::bounds::{as_binding, as_bound, is_fixed, open, open_part};
+use crate::built_in::Rule;
+use crate::families::require_binding;
+use crate::matching::{Fit, match_type};
+use crate::probing::declared_contests;
+use crate::{Impls, Pretense};
+use base::{ItemId, SmallVec};
+pub(crate) use budget::Budget;
+use budget::Stepped;
+pub(crate) use hidden::has_self_again;
+use memory::Recalled;
+use pending::{
+    Finding, Holding, Outcome, Remembered, Search, Solving, Subgoals, Task, Trial,
+    waits_for_unknown,
+};
+pub(crate) use spelling::HIDDEN_HASH;
+pub use trust::{Trust, is_hidden_in};
+use types::proved::Inference;
+use types::{Asker, Goal, Head, Item, ItemKind, Items, Owner, Survey, Ty, UnknownKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Solved,
+    /// It depends on an unknown.
+    Stuck,
+    Failed,
+    /// It is too deep or too large to tell, as when a bound needs ever larger ones. The inference notes this,
+    /// since not every answer can say it.
+    GaveUp,
+}
+
+/// A bound, taken apart. Most have only a `Self`, and are never made into a type.
+#[derive(Clone, Copy)]
+pub(crate) struct Asked {
+    pub(crate) trait_id: ItemId,
+    pub(crate) self_ty: Ty,
+    /// The bound, if there is more to it.
+    pub(crate) whole: Option<Ty>,
+    /// If it has no unknown, the order of its goals can't matter, so they may be solved at once.
+    pub(crate) at_once: Option<Budget>,
+}
+
+impl Asked {
+    pub(crate) fn bound(&self, items: &Items, inference: &mut Inference) -> Ty
+        requires { HasAsked inference.old.table self.now }
+        ensures keeps { Keeps items.now inference.old inference.new }
+        ensures has { Has inference.new.table result }
+    {
+        match self.whole {
+            Some(bound) => bound,
+            None => inference.bound(items, self.trait_id, &[self.self_ty]),
+        }
+    }
+}
+
+/// The outcome of looking for a witness in one place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Found {
+    Witness(Ty),
+    Unsure,
+    Nothing,
+}
+
+/// Solves the goals that arise inside one item.
+#[derive(Drop)]
+pub struct Solver<'a> {
+    items: &'a Items,
+    impls: &'a Impls,
+    item: &'a Item,
+    /// How many other solvers are waiting for this one.
+    nesting: u32,
+    assumed: SmallVec<Assumed>,
+    declared_contests: SmallVec<ItemId>,
+    pretense: Pretense,
+    trust: Trust,
+    /// Without one, it remembers nothing. It gets one once no assumption has an unknown.
+    asker: Option<Asker>,
+    /// How many screenings it is inside, or `u32::MAX` if it may start none.
+    screenings: u32,
+    /// In a screening, the unknowns below this one are in the types that it is about.
+    held: u32,
+    ghost is_closed: { IsClosed items.now },
+    ghost assumes_traits: { AssumeTraits items.now assumed },
+}
+
+impl<'a> Solver<'a> {
+    ghost { from Rattle.traits.specs.Pending use CanSearch, IfNeeds, IsFinding, IsSolving };
+    ghost { from Rattle.traits.specs.Solving use Continues, IsReady };
+
+    /// Assumes the item's bounds and their supertraits. Use the solver only with this `inference`.
+    pub fn new(items: &'a Items, impls: &'a Impls, inference: &mut Inference, item: ItemId) -> Self
+        requires item { IsItem items.now item }
+        requires knows { Knows items.now inference.old.table }
+        ensures keeps { Keeps items.now inference.old inference.new }
+        ensures items { result.items.now ≡ items.now }
+        ensures ready { IsReady result inference.new }
+    {
+        let mut goals = inference.take_goals();
+        let solver = Solver::nested(items, impls, inference, items.known(item), 0, &mut goals);
+        solver.prepared(inference, goals)
+    }
+
+    /// The caller solves the goals, which are for the associated types that the bounds mention. It may
+    /// ignore a failure, which `check_item` reports.
+    fn nested(
+        items: &'a Items,
+        impls: &'a Impls,
+        inference: &mut Inference,
+        item: &'a Item,
+        nesting: u32,
+        goals: &mut Vec<Goal>,
+    ) -> Self
+        requires item { IsIn items.now item.now }
+        requires knows { Knows items.now inference.old.table }
+        ensures keeps { Keeps items.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table goals.old goals.new }
+        ensures items { result.items.now ≡ items.now }
+        ensures ready { IsReady result inference.new }
+    {
+        let assumed = Assumed::in_item(items, inference, item, goals);
+        Solver::assuming(items, impls, item, nesting, assumed)
+    }
+
+    /// It also assumes the bounds of a type or a trait that it takes no witness for.
+    pub(crate) fn for_header(
+        items: &'a Items,
+        impls: &'a Impls,
+        inference: &mut Inference,
+        item: &'a Item,
+    ) -> Self
+        requires item { IsIn items.now item.now }
+        requires knows { Knows items.now inference.old.table }
+        ensures keeps { Keeps items.now inference.old inference.new }
+        ensures items { result.items.now ≡ items.now }
+        ensures ready { IsReady result inference.new }
+    {
+        let mut goals = inference.take_goals();
+        let assumed = Assumed::in_header(items, inference, item, &mut goals);
+        Solver::assuming(items, impls, item, 0, assumed).prepared(inference, goals)
+    }
+
+    /// Solves the goals of its assumptions, after which it may remember answers.
+    fn prepared(mut self, inference: &mut Inference, goals: Vec<Goal>) -> Self
+        requires ready { IsReady self inference.old }
+        requires goals { HasGoals inference.old.table goals }
+        ensures keeps { Continues self inference.old inference.new }
+        ensures items { result.items.now ≡ self.items.now }
+        ensures ready { IsReady result inference.new }
+    {
+        self.solve_fully(inference, goals);
+        if !self.assumes_unknown(inference) {
+            self.asker = Some(inference.new_asker());
+        }
+        self
+    }
+
+    fn assumes_unknown(&self, inference: &Inference) -> bool
+        requires { IsReady self.now inference.now }
+    {
+        for it in self.assumed() {
+            if inference.has_unknown(it.bound()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn assuming(
+        items: &'a Items,
+        impls: &'a Impls,
+        item: &'a Item,
+        nesting: u32,
+        assumed: SmallVec<Assumed>,
+    ) -> Self
+        requires closed { IsClosed items.now }
+        requires traits { AssumeTraits items.now assumed }
+        ensures items { result.items.now ≡ items.now }
+        ensures assumed { result.assumed ≡ assumed }
+    {
+        Solver {
+            items,
+            impls,
+            item,
+            nesting,
+            declared_contests: declared_contests(items, impls, assumed.as_slice()),
+            assumed,
+            pretense: Pretense::Nothing,
+            trust: Trust::in_header(item),
+            asker: None,
+            screenings: 0,
+            held: 0,
+        }
+    }
+
+    /// Solves a goal and those that it leads to. Any of the latter that are stuck go in `more`.
+    pub fn solve(&self, inference: &mut Inference, goal: Goal, more: &mut Vec<Goal>) -> Progress
+        requires ready { IsReady self.now inference.old }
+        requires has { HasGoal inference.old.table goal }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table more.old more.new }
+    {
+        if self.items.limits().search_depth() > 0 && waits_for_unknown(inference, goal) {
+            return Progress::Stuck;
+        }
+        let budget = Budget::new(self.items, inference);
+        let solving = self.solve_within(&budget, inference, goal, more);
+        self.finish_solving(inference, solving, more)
+    }
+
+    /// Whether an assumption suggests values for a stuck bound's unknowns.
+    pub fn invites_guess(&self, inference: &mut Inference, bound: Ty) -> bool
+        requires ready { IsReady self.now inference.old }
+        requires has { Has inference.old.table bound }
+        ensures { Continues self.now inference.old inference.new }
+    {
+        let Some((trait_id, subject)) = as_bound(inference, bound) else {
+            return false;
+        };
+        if self.assumed.is_empty()
+            || self.suggests_nothing(trait_id)
+            || inference.unknown_kind(subject) == Some(UnknownKind::Any)
+        {
+            return false;
+        }
+
+        let mut goals = inference.take_goals();
+        let finding = self.choose_assumed(inference, trait_id, bound, subject, None, &mut goals);
+        let found = self.finish_finding(inference, finding, &mut goals);
+        inference.return_goals(goals);
+        found == Found::Unsure
+    }
+
+    /// What would show an assumption's bound if it weren't assumed.
+    pub(crate) fn other_witness(&self, inference: &mut Inference, bound: Ty) -> Option<Ty>
+        requires ready { IsReady self.now inference.old }
+        requires has { Has inference.old.table bound }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures has { HasAny inference.new.table result }
+    {
+        let (trait_id, subject) = as_bound(inference, bound)?;
+        let asked = Asked {
+            trait_id,
+            self_ty: inference.resolve(subject),
+            whole: Some(bound),
+            at_once: None,
+        };
+        let (head, mut goals) = (inference.head(asked.self_ty), inference.take_goals());
+        let finding = self.find_unassumed(inference, &asked, head, &mut goals);
+        let found = self.finish_finding(inference, finding, &mut goals);
+        match (self.solve_fully(inference, goals), found) {
+            (true, Found::Witness(witness)) => Some(witness),
+            _ => None,
+        }
+    }
+
+    /// The witness that a type with no unknowns implements a trait with no other arguments.
+    pub fn witness(&self, inference: &mut Inference, trait_id: ItemId, self_ty: Ty) -> Option<Ty>
+        requires ready { IsReady self.now inference.old }
+        requires has { Has inference.old.table self_ty }
+        requires is_trait { IsTrait self.now.items.now trait_id }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures has { HasAny inference.new.table result }
+    {
+        let asked = Asked {
+            trait_id,
+            self_ty: inference.resolve(self_ty),
+            whole: None,
+            at_once: Some(Budget::new(self.items, inference).stopping_early(!inference.has_error(
+                self_ty,
+            ))),
+        };
+        let mut goals = inference.take_goals();
+        let finding = self.find(inference, &asked, &mut goals);
+        let found = self.finish_finding(inference, finding, &mut goals);
+        match (self.solve_fully(inference, goals), found) {
+            (true, Found::Witness(witness)) => Some(witness),
+            _ if inference.has_error(self_ty) => Some(inference.leaf(Head::Error)),
+            _ => None,
+        }
+    }
+
+    /// Adds a method's arguments for this `Self`, unless that would take unifying. It gives the first
+    /// parameter whose bound still needs a goal.
+    pub fn method_arguments(
+        &self,
+        inference: &mut Inference,
+        method: &Item,
+        owner: Owner,
+        found: Ty,
+        arguments: &mut SmallVec<Ty>,
+    ) -> Option<usize>
+        requires ready { IsReady self.now inference.old }
+        requires method { IsIn self.now.items.now method.now }
+        requires arguments { HasAll inference.old.table arguments.old }
+        requires has { Has inference.old.table found }
+        requires owner { KnowsOwner self.now.items.now owner }
+        ensures length {
+            OnSome result
+              (length arguments.new ≡ length arguments.old + length method.now.generics.parameters)
+        }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures arguments { HasAll inference.new.table arguments.new }
+    {
+        // A closure's parameter may have a bound lifetime, which the signature mustn't capture.
+        let self_ty = open_part(inference, found);
+
+        let mut matched = SmallVec::new();
+        if let Owner::Impl(id) = owner {
+            let item = self.items.known(id);
+            let ItemKind::Impl(it) = item.kind() else {
+                unreachable!()
+            };
+            let (table, pattern) = (item.own_table(), it.self_ty());
+            if match_type(inference, table, pattern, self_ty, &mut matched) != Fit::Yes {
+                return None;
+            }
+        } else {
+            matched.push((0, self_ty));
+        }
+        if method.generics().parameters().is_empty() {
+            return Some(0);
+        }
+
+        let at_once = if inference.has_unknown(self_ty) {
+            None
+        } else {
+            Some(Budget::new(self.items, inference))
+        };
+        let mut goals = inference.take_goals();
+        let first = self.add_arguments(at_once, inference, method, matched, arguments, &mut goals);
+        inference.return_goals(goals);
+        Some(first)
+    }
+
+    pub(crate) fn attempt_with(
+        &self,
+        pretense: Pretense,
+        inference: &mut Inference,
+        bound: Ty,
+    ) -> Progress
+        requires ready { IsReady self.now inference.old }
+        requires has { Has inference.old.table bound }
+        ensures { Continues self.now inference.old inference.new }
+    {
+        let lenient = self.pretending(pretense, inference);
+        lenient.attempt(inference, bound)
+    }
+
+    pub(crate) fn pretending(&self, pretense: Pretense, inference: &mut Inference) -> Self
+        ensures same { inference.new ≡ inference.old }
+        ensures items { result.items.now ≡ self.now.items.now }
+        ensures assumed { result.assumed ≡ self.now.assumed }
+    {
+        Solver {
+            items: self.items,
+            impls: self.impls,
+            item: self.item,
+            nesting: self.nesting,
+            assumed: SmallVec::from_slice(self.assumed.as_slice()),
+            declared_contests: SmallVec::from_slice(self.declared_contests()),
+            pretense,
+            trust: self.trust,
+            asker: self.another_asker(inference),
+            screenings: self.screenings,
+            held: self.held,
+        }
+    }
+
+    /// Whether some type with this head could implement the trait.
+    pub fn has_candidate(&self, inference: &Inference, trait_id: ItemId, self_ty: Ty) -> bool
+        requires ready { IsReady self.now inference.now }
+        requires has { Has inference.now.table self_ty }
+    {
+        let mut needed = trait_id;
+        loop {
+            if self.has_default_candidate(inference, needed, self_ty)
+                || self.is_overridden(inference, needed, self_ty)
+            {
+                return true;
+            }
+            match self.impls.fallback(needed) {
+                Some(fallback) => needed = fallback.needs(),
+                None => return false,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_default_candidate(
+        &self,
+        inference: &Inference,
+        trait_id: ItemId,
+        self_ty: Ty,
+    ) -> bool
+        requires ready { IsReady self.now inference.now }
+        requires has { Has inference.now.table self_ty }
+    {
+        let head = inference.head(self_ty);
+        head == Head::Error
+            || inference.unknown_kind(self_ty) == Some(UnknownKind::Any)
+            || self.impls.has_for_head(self.items, trait_id, head)
+            || self.impls.has_blanket(self.items, trait_id)
+            || self.may_assume(inference, trait_id, self_ty)
+            || self.may_be_built_in(inference, trait_id, self_ty)
+            || self.may_fit_unsized(inference, trait_id, self_ty, None)
+    }
+
+    /// How many generic parameters its item has.
+    pub fn parameter_count(&self) -> usize {
+        self.item.generics().parameters().len()
+    }
+
+    /// The named impls that the item's module imports.
+    pub fn imported(&self) -> &'a [ItemId] {
+        self.item.generics().imported()
+    }
+
+    pub(crate) fn item(&self) -> &'a Item
+        ensures { result.now ≡ self.now.item.now }
+    {
+        self.item
+    }
+
+    pub(crate) fn nesting(&self) -> u32 {
+        self.nesting
+    }
+
+    pub(crate) fn items(&self) -> &'a Items
+        ensures value { result.now ≡ self.now.items.now }
+        ensures closed { IsClosed result.now }
+    {
+        self.items
+    }
+
+    pub(crate) fn impls(&self) -> &'a Impls {
+        self.impls
+    }
+
+    pub(crate) fn declared_contests(&self) -> &[ItemId] {
+        self.declared_contests.as_slice()
+    }
+
+    pub(crate) fn is_screening(&self) -> bool {
+        self.screenings > 0
+    }
+
+    pub(crate) fn pretense(&self) -> Pretense {
+        self.pretense
+    }
+
+    pub fn assumed_traits(&self) -> Vec<ItemId> {
+        let mut traits = Vec::new();
+        for it in self.assumed() {
+            traits.push(it.trait_id());
+        }
+        traits
+    }
+
+    pub(crate) fn assumed(&self) -> &[Assumed]
+        ensures value { result.now ≡ self.now.assumed }
+        ensures traits { AssumeTraits self.now.items.now result.now }
+    {
+        self.assumed.as_slice()
+    }
+
+    fn solve_all(&self, inference: &mut Inference, goals: Vec<Goal>) -> Progress
+        requires ready { IsReady self.now inference.old }
+        requires goals { HasGoals inference.old.table goals }
+        ensures { Continues self.now inference.old inference.new }
+    {
+        let mut stack = goals;
+        let solving = Subgoals::afresh(self.items, inference, 0).after(
+            Progress::Solved,
+            &mut stack,
+        );
+        let progress = match self.finish_solving(inference, solving, &mut stack) {
+            Progress::Solved if !stack.is_empty() => Progress::Stuck,
+            other => other,
+        };
+        inference.return_goals(stack);
+        progress
+    }
+
+    /// A goal's subgoals go on top of `stack`.
+    fn solve_within(
+        &self,
+        budget: &Budget,
+        inference: &mut Inference,
+        goal: Goal,
+        stack: &mut Vec<Goal>,
+    ) -> Solving<'a>
+        requires ready { IsReady self.now inference.old }
+        requires has { HasGoal inference.old.table goal }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table stack.old stack.new }
+        ensures has {
+            IsSolving self.now inference.new (length stack.old) stack.new result
+        }
+    {
+        // A circle mustn't be what keeps two impls apart.
+        let cuts_circles = !matches!(self.pretense, Pretense::OtherCrates);
+        let inner = match budget.step_to(inference, goal, cuts_circles) {
+            Stepped::To(inner) => inner,
+            Stepped::InCircle => return Outcome::Ready(Progress::Failed),
+            Stepped::GaveUp => return Outcome::Ready(Progress::GaveUp),
+        };
+
+        let remembered = match self.recall_goal(inference, goal) {
+            Recalled::Settled(progress) => return Outcome::Ready(progress),
+            Recalled::Impl(found) => {
+                return self.settle_recalled(inner, inference, goal, found, stack);
+            }
+            Recalled::New => Remembered::Answer(goal),
+            Recalled::Written => Remembered::Bounds(goal),
+            Recalled::Unsuitable => Remembered::Nothing,
+        };
+
+        let subgoals = Subgoals {
+            budget: inner,
+            start: stack.len(),
+            remembered,
+        };
+        let progress = match goal {
+            Goal::Holds { bound, witness } => match self.solve_bound(
+                inner, inference, bound, witness, stack,
+            ) {
+                Outcome::Ready(progress) => progress,
+                Outcome::Needs((holding, search)) => {
+                    return Outcome::Needs(Task::Bound(subgoals, holding, search));
+                }
+            },
+            Goal::Part { witness, index, ty } => match self.solve_part(
+                inference, witness, index, ty, stack,
+            ) {
+                Outcome::Ready(progress) => progress,
+                Outcome::Needs((wanted, unchosen)) => {
+                    return Outcome::Needs(Task::Part(subgoals, wanted, unchosen));
+                }
+            },
+        };
+        subgoals.after(progress, stack)
+    }
+
+    fn solve_bound(
+        &self,
+        budget: Budget,
+        inference: &mut Inference,
+        written: Ty,
+        witness: Ty,
+        next: &mut Vec<Goal>,
+    ) -> Outcome<Progress, (Holding, Search<'a>)>
+        requires ready { IsReady self.now inference.old }
+        requires has { HasBoth inference.old.table written witness }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table next.old next.new }
+        ensures has {
+            IfNeeds result λ (holding, search).
+              HasBoth inference.new.table holding.bound holding.witness
+              × CanSearch self.now inference.new (length next.old) next.new search
+        }
+    {
+        if self.is_held(inference, witness) {
+            return Outcome::Ready(Progress::Stuck);
+        }
+        let at_once = match inference.survey(written, self.items.limits()) {
+            Survey::Known => Some(budget),
+            Survey::HasUnknown => None,
+            Survey::TooLarge => return Outcome::Ready(Progress::GaveUp),
+        };
+
+        let bound = open(inference, written);
+        let holding = Holding { bound, witness };
+        match self.find_or_confirm(at_once, inference, bound, witness, next) {
+            Outcome::Ready(found) => Outcome::Ready(self.settle_bound(
+                inference, holding, found, next,
+            )),
+            Outcome::Needs(search) => Outcome::Needs((holding, search)),
+        }
+    }
+
+    fn settle_bound(
+        &self,
+        inference: &mut Inference,
+        holding: Holding,
+        outcome: Found,
+        next: &mut Vec<Goal>,
+    ) -> Progress
+        requires has { HasBoth inference.old.table holding.bound holding.witness }
+        requires found { HasFound inference.old.table outcome }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table next.old next.new }
+    {
+        let Holding { bound, witness } = holding;
+        let found = match outcome {
+            Found::Witness(found) => found,
+            _ if inference.has_error(bound) => inference.leaf(Head::Error),
+            Found::Unsure => return Progress::Stuck,
+            Found::Nothing => return Progress::Failed,
+        };
+
+        // The search for a header's witnesses ignores what a bound fixes, so that keeps no impls apart.
+        if inference.children(bound).len() > 1 && self.pretense != Pretense::OtherCrates {
+            require_all_fixed(inference, found, bound, next);
+        }
+        progress_if(inference.unify(witness, found) || self.pretense == Pretense::AnyWitness)
+    }
+
+    #[inline]
+    fn find_or_confirm(
+        &self,
+        at_once: Option<Budget>,
+        inference: &mut Inference,
+        bound: Ty,
+        witness: Ty,
+        next: &mut Vec<Goal>,
+    ) -> Finding<'a>
+        requires ready { IsReady self.now inference.old }
+        requires has { HasBoth inference.old.table bound witness }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table next.old next.new }
+        ensures has { IsFinding self.now inference.new next.old next.new result }
+    {
+        let found = match as_bound(inference, bound) {
+            // Assumptions may differ only in lifetimes, so one that a type already names is kept.
+            Some(_) if self.is_assumed_for(inference, witness, bound) => Found::Witness(witness),
+            Some(_) if matches!(inference.head(witness), Head::Impl(_) | Head::Part(_)) => self
+                .confirm(inference, witness, bound, next)
+                .unwrap_or(Found::Nothing),
+            Some((trait_id, subject)) => {
+                let asked = Asked {
+                    trait_id,
+                    self_ty: inference.resolve(subject),
+                    whole: if inference.children(bound).len() > 1 {
+                        Some(bound)
+                    } else {
+                        None
+                    },
+                    at_once,
+                };
+                return self.find(inference, &asked, next);
+            }
+            None => Found::Nothing,
+        };
+        Outcome::Ready(found)
+    }
+
+    /// The witness of `ty: Trait`, if finding it leaves no goal.
+    #[inline]
+    pub(crate) fn find_at_once(
+        &self,
+        at_once: Option<Budget>,
+        inference: &mut Inference,
+        trait_id: ItemId,
+        ty: Ty,
+        next: &mut Vec<Goal>,
+    ) -> Option<Ty>
+        requires ready { IsReady self.now inference.old }
+        requires has { Has inference.old.table ty }
+        requires is_trait { IsTrait self.now.items.now trait_id }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table next.old next.new }
+        ensures has { HasAny inference.new.table result }
+    {
+        let trial = Trial::begin(at_once, inference, trait_id, ty, next)?;
+        if let Some(known) = self.recall_trial(inference, &trial) {
+            return known;
+        }
+        let asked = trial.asked(inference);
+        let finding = self.find(inference, &asked, next);
+        let found = self.finish_finding(inference, finding, next);
+        trial.end(self.asker, inference, found, next)
+    }
+
+    /// An assumption comes first, then an import, a default impl, a rule of the language, and a fallback.
+    fn find(&self, inference: &mut Inference, asked: &Asked, next: &mut Vec<Goal>) -> Finding<'a>
+        requires ready { IsReady self.now inference.old }
+        requires asked { HasAsked inference.old.table asked.now }
+        requires is_trait { IsTrait self.now.items.now asked.now.trait_id }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table next.old next.new }
+        ensures has { IsFinding self.now inference.new next.old next.new result }
+    {
+        if inference.unknown_kind(asked.self_ty) == Some(UnknownKind::Any) {
+            return Outcome::Ready(Found::Unsure);
+        }
+        let head = inference.head(asked.self_ty);
+        match self.find_assumed(inference, asked, head, next) {
+            Outcome::Ready(Found::Nothing) => self.find_unassumed(inference, asked, head, next),
+            assumed => assumed,
+        }
+    }
+
+    /// `head` is that of the bound's `Self`.
+    #[inline]
+    pub(crate) fn find_unassumed(
+        &self,
+        inference: &mut Inference,
+        asked: &Asked,
+        head: Head,
+        next: &mut Vec<Goal>,
+    ) -> Finding<'a>
+        requires ready { IsReady self.now inference.old }
+        requires asked { HasAsked inference.old.table asked.now }
+        requires is_trait { IsTrait self.now.items.now asked.now.trait_id }
+        ensures keeps { Continues self.now inference.old inference.new }
+        ensures goals { AddsGoals inference.new.table next.old next.new }
+        ensures has { IsFinding self.now inference.new next.old next.new result }
+    {
+        if self.pretense == Pretense::OtherCrates {
+            return self.find_in_any_crate(inference, asked, head, next);
+        }
+        if !self.imported().is_empty() {
+            match self.find_imported(inference, asked, next) {
+                Outcome::Ready(Found::Nothing) => {}
+                imported => return imported,
+            }
+        }
+        self.find_default(inference, asked, head, None, next)
+    }
+}
+
+fn require_all_fixed(inference: &mut Inference, witness: Ty, bound: Ty, next: &mut Vec<Goal>)
+    requires { HasBoth inference.old.table witness bound }
+    ensures keeps { AddsNothing inference.old.table inference.new.table }
+    ensures goals { AddsGoals inference.new.table next.old next.new }
+{
+    let parts = SmallVec::from_slice(inference.children(bound));
+    for &part in parts.as_slice() {
+        require_fixed(inference, witness, part, next);
+    }
+}
+
+/// If `fixed` asks for a part, adds the goal that the witness has it.
+fn require_fixed(inference: &mut Inference, witness: Ty, fixed: Ty, next: &mut Vec<Goal>)
+    requires { HasBoth inference.old.table witness fixed }
+    ensures keeps { AddsNothing inference.old.table inference.new.table }
+    ensures goals { AddsGoals inference.new.table next.old next.new }
+{
+    let (mut owner, mut binding) = (witness, fixed);
+    while let Some((index, value)) = as_binding(inference, binding) {
+        if inference.is_generic_binding(binding) {
+            return require_binding(inference, owner, index, binding, next);
+        }
+        if !is_fixed(inference.head(value)) {
+            return next.push(Goal::Part {
+                witness: owner,
+                index,
+                ty: value,
+            });
+        }
+
+        let supertrait = inference.fresh(UnknownKind::Any);
+        next.push(Goal::Part {
+            witness: owner,
+            index,
+            ty: supertrait,
+        });
+        owner = supertrait;
+        binding = value;
+    }
+}
+
+pub(crate) fn progress_if(holds: bool) -> Progress {
+    if holds {
+        Progress::Solved
+    } else {
+        Progress::Failed
+    }
+}

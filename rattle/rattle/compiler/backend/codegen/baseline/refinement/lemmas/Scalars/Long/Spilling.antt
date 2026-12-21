@@ -1,0 +1,502 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operators on 128 bits that take temporaries.
+
+from Prim.Native.Nat use bit_and, bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Machine use Core, set_register
+from Rattle.x64_refinement.specs.Instructions use
+    R10, R11, R8, R9, Rax, Rcx, Rdi, Rdx, Register, Rsi
+from Rattle.x64_refinement.specs.Internal.Frame use Plan
+from Rattle.x64_refinement.specs.Internal.Long use
+    MoveWordBy, NarrowLong, PairBinary, PairUnary, ShiftByRight, four_words, is_signed_operand,
+    widened
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, assuming, go, go_any
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Chains use
+    adding, chained_difference, chained_sum, subtracting
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Exact use
+    carryless_rows, difference_ends, product_ends, product_words, run_on_widened, run_product,
+    run_widen_both, sum_ends
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Multiplying use rows
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Negating use mask_of, negated_if, run_negate_if
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use run_load_long, run_long_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Places use
+    counted_ones, deposited_halves, extracted-lt, extracted_halves, extracted_is_short,
+    from_places-lt, joined_by_or
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Registers use long_width
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use deeper_bound, same_bytes
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Temporaries use
+    gives_long, run_load_widened, run_long_shift, run_narrow_long, run_widen, shifted
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Masks use run_move_by_mask
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use
+    Changes, HasOperand, HasOperands, HasWords, InPair, WithPair, run_sign_of, still_ready
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use fits-floor_div, fits-wrap
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Counts use few_places
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Digits use word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use
+    EndsAt, fill, joined, long, long_ends, natural_ends_in_four, natural_ends_in_two,
+    negative_by_top, same_halves, word, wrapped_halves
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Products use halves_from_bits
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use
+    floor_div, ltb_ℤ, magnitude, modulo, neg_ℤ, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-neg
+from RattleLanguage.Bits use
+    bit_at, carryless_product, count_places, deposited, extracted, rotated_right
+from RattleLanguage.Operators use
+    bitwise, int_binary, int_result, is_shift, rotated, shift, unary_value, wrap
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Value use fits-from_bits
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, Operand, abs, add, bit_deposit, bit_extract, carryless_mul, mul,
+    rotate_left, rotate_right, saturating, shl, shr, strict, sub, wrapping
+from RattleLanguage.Value use Provenance, Value, fits, from_bits, int, width
+from RattleLemmas.Bits use count_low_ones
+from RattleMachine.Thread use Computation
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsExact : BinaryOp → Type 0
+IsExact (add saturating) = Unit
+IsExact (sub saturating) = Unit
+IsExact (mul saturating) = Unit
+IsExact carryless_mul = Unit
+IsExact _ = ⊥
+
+abbrev pub IsByMask : BinaryOp → Type 0
+IsByMask bit_deposit = Unit
+IsByMask bit_extract = Unit
+IsByMask _ = ⊥
+
+-- The value is a 128-bit integer with the words of `n`.
+abbrev IsCutFrom : (signed : Bool) → Value → ℤ → Type 0
+IsCutFrom signed result n =
+    (it : ℤ) × (some (int (long signed) it) ≡ some result)
+    × (fits (long signed) it ≡ true)
+    × HasWords (word n 0) (word n 1) it
+
+cut_in_pair : (Public : Provenance → Type 0) (low high : ℕ) (signed : Bool) (result : Value) (n : ℤ)
+    → IsCutFrom signed result n
+    → HasWords low high n
+    → InPair Public low high result
+cut_in_pair Public low high signed result _ (it, same, does_fit, is_cut) has_words =
+    gives_long Public low high signed it result same does_fit
+      (has_words.0 ∙ is_cut.0, has_words.1 ∙ is_cut.1)
+
+cut_from_bits : (signed : Bool) (result : Value) (bits : ℕ)
+    → bits < 2 ^ 128
+    → some (int (long signed) (from_bits (long signed) bits)) ≡ some result
+    → IsCutFrom signed result (pos bits)
+cut_from_bits signed _ bits is_small same = (from_bits (long signed) bits, same,
+    fits-from_bits (long signed) bits (rw (long_width signed) is_small),
+    omega only (is_small, halves_from_bits signed bits is_small))
+
+long_bitwise : (f : (count x y : ℕ) → ℕ) (signed : Bool) (a b : ℤ) (result : Value)
+    → let bits = f 128 (modulo a (2 ^ 128)) (modulo b (2 ^ 128)) in
+      bits < 2 ^ 128
+      → some (int (long signed) (bitwise (f (width (long signed))) (long signed) a b)) ≡ some result
+      → IsCutFrom signed result (pos bits)
+long_bitwise _ true _ _ result = cut_from_bits true result _
+long_bitwise _ false _ _ result = cut_from_bits false result _
+
+product_is_short : (x y : ℕ) → carryless_product 128 x y < 2 ^ 128
+product_is_short x y =
+    from_places-lt 128
+      λ place. eqb (count_places (place + 1) (λ i. bit_at x i && bit_at y (place - i)) % 2) 1
+
+two_deeper : (depth : ℕ) → depth ≤ widened (widened depth)
+two_deeper depth = omega only (deeper_bound depth 32, deeper_bound (widened depth) 32)
+
+-- ## Shifts
+
+shift_amount : (mode : Mode) (ty : IntTy) (amount : ℤ) (f : ℕ → ℤ) (result : Value)
+    → shift mode ty amount f ≡ some result
+    → some (int ty (f (modulo amount (width ty)))) ≡ some result
+shift_amount wrapping _ _ _ _ same = same
+shift_amount strict ty (pos amount) f result same =
+    by_test (ltb amount (width ty))
+      (λ is_short.
+        ap (λ it. some (int ty (f it))) (mod-eq_of_lt (grind_qf only is_short))
+        ∙ sym (ap (λ it. only_if it (int ty (f amount))) is_short)
+        ∙ same)
+      λ is_long. absurd (cc only (sym (ap (λ it. only_if it (int ty (f amount))) is_long) ∙ same))
+shift_amount _ _ _ _ _ never = absurd (cc only never)
+
+long_amount : (mode : Mode) (signed : Bool) (amount : ℤ) (f : ℕ → ℤ) (result : Value)
+    → shift mode (long signed) amount f ≡ some result
+    → some (int (long signed) (f (modulo amount 128))) ≡ some result
+long_amount mode signed amount f result same =
+    ap (λ it. some (int (long signed) (f (modulo amount it)))) (sym (long_width signed))
+    ∙ shift_amount mode (long signed) amount f result same
+
+long_rotation : (signed : Bool) (a amount : ℤ) (result : Value)
+    → some (rotated (long signed) a amount) ≡ some result
+    → IsCutFrom signed result (pos (rotated_right 128 (modulo a (2 ^ 128)) (modulo amount 128)))
+long_rotation signed a amount result same =
+    let is_set = λ (place : ℕ). bit_at (modulo a (2 ^ 128)) ((place + modulo amount 128) % 128) in
+    cut_from_bits signed result _ (from_places-lt 128 is_set) (
+      ap
+        (λ it. some (
+          int (long signed)
+            (from_bits (long signed) (rotated_right it (modulo a (2 ^ it)) (modulo amount it)))))
+        (sym (long_width signed))
+      ∙ same)
+
+is_shifted : (operator : BinaryOp) (signed : Bool) (a b : ℤ) (result : Value)
+    → is_shift operator ≡ true
+    → fits (long signed) a ≡ true
+    → int_binary operator (long signed) a b ≡ some result
+    → IsCutFrom signed result (shifted operator a (modulo b 128))
+is_shifted (shl mode) signed a b result _ _ applies =
+    let exact = a *ℤ pos (2 ^ modulo b 128) in
+    let (low, high) = wrapped_halves signed exact in
+    (wrap (long signed) exact, long_amount mode signed b _ result applies,
+      fits-wrap (long signed) exact, (sym low, sym high))
+is_shifted (shr mode) signed a b result _ does_fit applies = (floor_div a (2 ^ modulo b 128),
+    long_amount mode signed b _ result applies, fits-floor_div (long signed) a _ does_fit, (refl,
+    refl))
+is_shifted rotate_right signed a b result _ _ applies = long_rotation signed a b result applies
+is_shifted rotate_left signed a b result _ _ applies =
+    subst (λ it. IsCutFrom signed result (pos (rotated_right 128 (modulo a (2 ^ 128)) it)))
+      (modulo-neg 128 (omega only) b) (long_rotation signed a (neg_ℤ b) result applies)
+is_shifted _ _ _ _ _ never _ _ = absurd (cc only never)
+
+low_amount : (b : ℤ) → bit_and (word b 0) 127 ≡ modulo b 128
+low_amount b = bit_and-two-pow-sub-one 7 (word b 0) ∙ by_sign b
+  where
+    by_sign : (it : ℤ) → word it 0 % 2 ^ 7 ≡ modulo it 128
+    by_sign (pos _) = omega only
+    by_sign (negsuc _) = omega only
+
+shifts_by_right :
+    (plan : Plan) (depth : ℕ) (operator : BinaryOp) (signed : Bool) (left right : Operand)
+    (at : Placement) (from to : ℕ)
+    → is_shift operator ≡ true
+    → PairBinary plan depth operator signed left right at from to
+    → ShiftByRight plan depth operator signed at from to
+shifts_by_right _ _ (shl _) _ _ _ _ _ _ _ code = code
+shifts_by_right _ _ (shr _) _ _ _ _ _ _ _ code = code
+shifts_by_right _ _ rotate_left _ _ _ _ _ _ _ code = code
+shifts_by_right _ _ rotate_right _ _ _ _ _ _ _ code = code
+shifts_by_right _ _ _ _ _ _ _ _ _ never _ = absurd (cc only never)
+
+-- ## Magnitudes
+
+is_magnitude : (a : ℤ) → negated_if (ltb_ℤ a (pos 0)) a ≡ pos (magnitude a)
+is_magnitude (pos n) = ap (λ it. negated_if it (pos n)) {y = false} (grind_qf only)
+is_magnitude (negsuc n) = ap (λ it. negated_if it (negsuc n)) {y = true} (grind_qf only)
+
+long_magnitude : (signed : Bool) (a : ℤ)
+    → fits (long signed) a ≡ true
+    → magnitude a ≤ cond signed (2 ^ 127) (2 ^ 128 - 1)
+long_magnitude true (pos _) does_fit = grind_qf only does_fit
+long_magnitude _ (pos _) does_fit = grind_qf only does_fit
+long_magnitude _ (negsuc _) does_fit = grind_qf only does_fit
+
+-- ## Masks
+
+deposited_is_short : (count x mask : ℕ) → deposited count x mask < 2 ^ count
+deposited_is_short count x mask =
+    from_places-lt count λ place. bit_at mask place && bit_at x (count_places place (bit_at mask))
+
+deposit_words : (a b : ℤ)
+    → let rest = modulo a (2 ^ 128) / 2 ^ count_low_ones 64 (word b 0) % 2 ^ 64 in
+      HasWords
+        (deposited 64 (word a 0) (word b 0))
+        (deposited 64 rest (word b 1))
+        (pos (deposited 128 (modulo a (2 ^ 128)) (modulo b (2 ^ 128))))
+deposit_words a b =
+    let rest = modulo a (2 ^ 128) / 2 ^ count_low_ones 64 (word b 0) % 2 ^ 64 in
+    let low = deposited 64 (word a 0) (word b 0) in
+    let split : deposited 128 (modulo a (2 ^ 128)) (modulo b (2 ^ 128))
+        ≡ deposited 64 rest (word b 1) * 2 ^ 64 + low =
+      sym (ap₂ (deposited 128) (joined a) (joined b))
+      ∙ deposited_halves (word b 0) (word b 1) (word-lt (2 ^ 64) (omega only) b 0) (word a 0)
+          (word a 1)
+      ∙ ap₂ (λ x n. deposited 64 (x / 2 ^ n % 2 ^ 64) (word b 1) * 2 ^ 64 + low) (joined a)
+          (sym (counted_ones 64 (word b 0))) in
+    in_words _ _ _ split
+      (deposited_is_short 64 (word a 0) (word b 0), deposited_is_short 64 rest (word b 1))
+  where
+    in_words : (whole high low : ℕ)
+        → whole ≡ high * 2 ^ 64 + low
+        → (low < 2 ^ 64) × (high < 2 ^ 64)
+        → HasWords low high (pos whole)
+    in_words _ _ _ split are_words = omega only (split, are_words)
+
+extract_words : (a b : ℤ)
+    → let upper = extracted 64 (word a 1) (word b 1) * 2 ^ count_low_ones 64 (word b 0) in
+      HasWords
+        (bit_or (upper % 2 ^ 64) (extracted 64 (word a 0) (word b 0)))
+        (upper / 2 ^ 64 % 2 ^ 64)
+        (pos (extracted 128 (modulo a (2 ^ 128)) (modulo b (2 ^ 128))))
+extract_words a b =
+    let high = extracted 64 (word a 1) (word b 1) in
+    let low = extracted 64 (word a 0) (word b 0) in
+    let counted = counted_ones 64 (word b 0) in
+    let split : high * 2 ^ count_low_ones 64 (word b 0) + low
+        ≡ extracted 128 (modulo a (2 ^ 128)) (modulo b (2 ^ 128)) =
+      ap (λ n. high * 2 ^ n + low) counted
+      ∙ sym (
+          extracted_halves (word b 0) (word b 1) (word-lt (2 ^ 64) (omega only) b 0) (word a 0)
+            (word a 1) (word-lt (2 ^ 64) (omega only) a 0))
+      ∙ ap₂ (extracted 128) (joined a) (joined b) in
+    let (first, second) =
+      joined_by_or high low (count_low_ones 64 (word b 0))
+        (subst⁻¹ (λ n. low < 2 ^ n) counted (extracted-lt 64 (word a 0) (word b 0)),
+          extracted_is_short 64 (word a 0) (word b 0)) in
+    (first ∙ ap (λ it. it % 2 ^ 64) split,
+      ap (λ it. it % 2 ^ 64) (second ∙ ap (λ it. it / 2 ^ 64) split))
+
+no_upper_word : (x : ℕ) → x < 2 ^ 64 → 0 ≡ word (pos x) 1
+no_upper_word _ is_word = omega only is_word
+
+few_ones : (x : ℕ) → count_low_ones 64 x < 128
+few_ones x = omega only (counted_ones 64 x, few_places 64 (bit_at x))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  run_move_word_by : (mask target : Register) (deposits : Bool) (x y : ℕ)
+      → MoveWordBy mask deposits target at from to
+      → (s.register Rax ≡ x) × (s.register mask ≡ y)
+      → ((t : Core)
+          → Changes [ Rax, Rcx, Rdx, Rsi, Rdi, R11 ] s t
+          → t.register Rax ≡ cond deposits (deposited 64 x y) (extracted 64 x y)
+          → At aim tree h to (set_register target (t.register Rax) t))
+      → At aim tree h from s
+  run_move_word_by _ _ deposits _ _ code has rest = go code.first tt tt refl (
+      run_move_by_mask at _ deposits code.rest.first λ t changes is_moved.
+        go code.rest.rest tt tt refl (
+          rest t
+            (record {
+              keeps = changes.keeps;
+              others = λ r is_other. changes.others r is_other ∙ grind_qf only is_other;
+            })
+            (is_moved
+              ∙ ap₂ (λ x y. cond deposits (deposited 64 x y) (extracted 64 x y)) has.0 has.1)))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} (signed : Bool) (a : ℤ)
+    (result : Value) where
+  pub run_long_abs : (mode : Mode) (source : Operand)
+      → PairUnary this.plan scope.depth (abs mode) source at from to
+      → HasOperand scope locals h s signed source a
+      → is_signed_operand this.plan source ≡ signed
+      → unary_value (abs mode) (int (long signed) a) ≡ some result
+      → WithPair scope locals h aim tree to result
+      → At aim tree h from s
+  run_long_abs mode source code operand is_signed applies rest = assuming λ well_formed _.
+      let by_sign : (it : Bool)
+          → fits (long it) a ≡ true
+          → unary_value (abs mode) (int (long it) a) ≡ some result
+          → EndsAt true 1 a × (int_result mode (long it) (pos (magnitude a)) ≡ some result) =
+        elim [
+          | true ↦ λ does_fit same. (long_ends true a does_fit, same)
+          | false ↦ λ _ never. absurd (cc only never)
+        ] in
+      let (ends, gives) = by_sign signed operand.does_fit applies in
+      let exact = pos (magnitude a) in
+      let is_small : magnitude a < 2 ^ 128 =
+        grind_qf only (long_magnitude signed a operand.does_fit) in
+      let negative = ltb_ℤ a (pos 0) in
+      run_sign_of at _ Rcx Rdx true code.first λ _.
+        run_negate_if at _ Rax Rdx Rcx negative a code.rest.first tt operand.has_words
+          (ap (fill true) operand.has_words.1 ∙ ap mask_of (sym (negative_by_top true 1 a ends)))
+          λ t changes has_words.
+            let ready =
+              subst⁻¹ (Ready scope scope.bottom locals h.shared) changes.keeps operand.ready in
+            run_widen at _ ready scope.depth (omega only) false exact code.rest.rest.first
+              (subst (HasWords (t.register Rax) (t.register Rdx)) (is_magnitude a) has_words)
+              (natural_ends_in_two _ is_small)
+              λ u spills is_widened.
+                run_narrow_long at to
+                  (still_ready (subst⁻¹ (IsWellFormed _ _) (same_bytes changes) well_formed)
+                    (omega only) spills ready)
+                  scope.depth (omega only) mode signed false exact result
+                  (subst (λ it. NarrowLong (four_words scope.depth) mode it false at _ to) is_signed
+                    code.rest.rest.rest)
+                  is_widened (natural_ends_in_four _ (omega only is_small))
+                  (λ _ _. omega only is_small) gives rest
+
+  mod _ (left right : Operand) (b : ℤ) where
+    pub run_exact : (operator : BinaryOp)
+        → IsExact operator
+        → PairBinary this.plan scope.depth operator signed left right at from to
+        → HasOperands scope locals h s signed left right a (long signed) b
+        → int_binary operator (long signed) a b ≡ some result
+        → WithPair scope locals h aim tree to result
+        → At aim tree h from s
+    run_exact (add saturating) _ code operands applies rest =
+        run_widen_both at _ signed left right operands.first.ready operands.first.is_read
+          operands.is_read _ code.first
+          λ _ _ combines ready has_a has_b.
+            run_on_widened at _ ready scope.depth (omega only) _ adding (a +ℤ b) has_a has_b
+              (omega only) combines (chained_sum a b)
+              λ _ last _ has_sum.
+                run_narrow_long at to last scope.depth (omega only) saturating signed signed
+                  (a +ℤ b) result code.rest has_sum
+                  (sum_ends signed a b operands.first.does_fit operands.does_fit)
+                  (λ is is_not. absurd (cc only (is, is_not))) applies rest
+    run_exact (sub saturating) _ code operands applies rest =
+        run_widen_both at _ signed left right operands.first.ready operands.first.is_read
+          operands.is_read _ code.first
+          λ _ _ combines ready has_a has_b.
+            run_on_widened at _ ready scope.depth (omega only) _ subtracting (a -ℤ b) has_a has_b
+              (omega only) combines (chained_difference a b)
+              λ _ last _ has_difference.
+                run_narrow_long at to last scope.depth (omega only) saturating signed true (a -ℤ b)
+                  result code.rest has_difference
+                  (difference_ends signed a b operands.first.does_fit operands.does_fit)
+                  (λ _ never. absurd (cc only never)) applies rest
+    run_exact (mul saturating) _ code operands applies rest =
+        run_widen_both at _ signed left right operands.first.ready operands.first.is_read
+          operands.is_read _ code.first
+          λ _ _ combines ready has_a has_b.
+            run_product at _ ready scope.depth (omega only) has_a has_b true combines
+              λ _ last has_rows.
+                run_narrow_long at to last _ (two_deeper scope.depth) saturating signed signed
+                  (a *ℤ b) result code.rest
+                  (record {
+                    has_room = has_rows.has_room;
+                    each = λ i is_inside. has_rows.each i is_inside ∙ product_words a b i is_inside;
+                  })
+                  (product_ends signed a b operands.first.does_fit operands.does_fit)
+                  (λ is is_not. absurd (cc only (is, is_not))) applies rest
+    run_exact carryless_mul _ code operands applies rest =
+        let total = pos (rows false (word a) (word b) 2) in
+        let bits = carryless_product 128 (modulo a (2 ^ 128)) (modulo b (2 ^ 128)) in
+        let is_short = product_is_short (modulo a (2 ^ 128)) (modulo b (2 ^ 128)) in
+        run_widen_both at _ signed left right operands.first.ready operands.first.is_read
+          operands.is_read _ code.first
+          λ _ _ combines ready has_a has_b.
+            run_product at _ ready scope.depth (omega only) has_a has_b false combines
+              λ _ last has_rows.
+                run_load_widened at to last _ (two_deeper scope.depth) total code.rest has_rows (
+                  rest _ last (
+                    cut_in_pair _ _ _ signed result (pos bits)
+                      (long_bitwise carryless_product signed a b result is_short applies)
+                      (same_halves total (pos bits)
+                        (carryless_rows a b ∙ sym (mod-eq_of_lt is_short)))))
+    run_exact _ never _ _ _ _ = absurd never
+
+    pub run_by_mask : (operator : BinaryOp)
+        → IsByMask operator
+        → PairBinary this.plan scope.depth operator signed left right at from to
+        → HasOperands scope locals h s signed left right a (long signed) b
+        → int_binary operator (long signed) a b ≡ some result
+        → WithPair scope locals h aim tree to result
+        → At aim tree h from s
+    run_by_mask bit_deposit _ code operands applies rest =
+        let first = operands.first in
+        let bits = modulo a (2 ^ 128) in
+        let is_short = modulo-lt (2 ^ 128) (omega only) a in
+        let shifts = code.rest.rest.rest in
+        let (is_low, is_high) = deposit_words a b in
+        run_move_word_by at _ R8 R10 true _ _ code.first (first.has_words.0, operands.has_words.0)
+          λ t changes has_low.
+            let ready =
+              subst⁻¹ (Ready scope scope.bottom locals h.shared) changes.keeps first.ready in
+            run_load_long at _ ready Rax Rdx left (long signed) a code.rest.first (refl, refl)
+              first.is_read
+              λ _ _. go_any code.rest.rest.first tt tt λ count is_count. assuming λ well_formed _.
+                let counts : count ≡ count_low_ones 64 (word b 0) =
+                  is_count
+                  ∙ ap (count_low_ones 64) (changes.others R8 refl ∙ operands.has_words.0) in
+                run_long_shift at _ ready scope.depth (omega only) (shr strict) false (pos bits)
+                  shifts.first (same_halves a (pos bits) (sym (mod-eq_of_lt is_short)))
+                  (natural_ends_in_two bits is_short) (omega only (counts, few_ones (word b 0)))
+                  λ u spills has_rest.
+                    run_move_word_by at _ R9 Rdx true _ _ shifts.rest.first
+                      (has_rest.0 ∙ ap (λ n. bits / 2 ^ n % 2 ^ 64) counts,
+                        spills.others R9 refl ∙ changes.others R9 refl ∙ operands.has_words.1)
+                      λ v again has_high. go shifts.rest.rest tt tt refl (
+                        rest _
+                          (subst⁻¹ (Ready scope scope.bottom locals h.shared) again.keeps
+                            (still_ready well_formed (omega only) spills ready))
+                          (cut_in_pair _ _ _ signed result
+                            (pos (deposited 128 bits (modulo b (2 ^ 128))))
+                            (long_bitwise deposited signed a b result
+                              (deposited_is_short 128 bits (modulo b (2 ^ 128))) applies)
+                            (again.others R10 refl ∙ spills.others R10 refl ∙ has_low ∙ is_low,
+                              has_high ∙ is_high)))
+    run_by_mask bit_extract _ code operands applies rest =
+        let first = operands.first in
+        let high = extracted 64 (word a 1) (word b 1) in
+        let is_short = extracted_is_short 64 (word a 1) (word b 1) in
+        let counting = code.rest.rest.rest in
+        let shifts = counting.rest.rest in
+        let (is_low, is_high) = extract_words a b in
+        run_move_word_by at _ R8 R10 false _ _ code.first (first.has_words.0, operands.has_words.0)
+          λ t changes has_low.
+            let ready =
+              subst⁻¹ (Ready scope scope.bottom locals h.shared) changes.keeps first.ready in
+            run_long_word at _ ready Rax left true signed a code.rest.first refl first.is_read
+              λ _ _.
+                run_move_word_by at _ R9 Rax false _ _ code.rest.rest.first
+                  (refl, changes.others R9 refl ∙ operands.has_words.1)
+                  λ u again has_high.
+                    let still =
+                      subst⁻¹ (Ready scope scope.bottom locals h.shared) again.keeps ready in
+                    go counting.first tt tt refl (
+                      go_any counting.rest.first tt tt λ count is_count. assuming λ well_formed _.
+                        let counts : count ≡ count_low_ones 64 (word b 0) =
+                          is_count
+                          ∙ ap (count_low_ones 64) (
+                              again.others R8 refl
+                              ∙ changes.others R8 refl
+                              ∙ operands.has_words.0) in
+                        run_long_shift at _ still scope.depth (omega only) (shl strict) false
+                          (pos high) shifts.first
+                          (has_high ∙ sym (mod-eq_of_lt is_short), no_upper_word high is_short)
+                          (natural_ends_in_two high (omega only is_short))
+                          (omega only (counts, few_ones (word b 0)))
+                          λ v spills has_upper. go shifts.rest tt tt refl (
+                            rest _ (still_ready well_formed (omega only) spills still) (
+                              cut_in_pair _ _ _ signed result
+                                (pos (extracted 128 (modulo a (2 ^ 128)) (modulo b (2 ^ 128))))
+                                (long_bitwise extracted signed a b result
+                                  (extracted_is_short 128 (modulo a (2 ^ 128)) (modulo b (2 ^ 128)))
+                                  applies)
+                                (ap₂ bit_or (has_upper.0 ∙ ap (λ n. high * 2 ^ n % 2 ^ 64) counts)
+                                      (spills.others R10 refl ∙ again.others R10 refl ∙ has_low)
+                                    ∙ is_low,
+                                  has_upper.1
+                                    ∙ ap (λ n. high * 2 ^ n / 2 ^ 64 % 2 ^ 64) counts
+                                    ∙ is_high))))
+    run_by_mask _ never _ _ _ _ = absurd never
+
+    pub run_shift : (operator : BinaryOp) (other : IntTy)
+        → is_shift operator ≡ true
+        → PairBinary this.plan scope.depth operator signed left right at from to
+        → HasOperands scope locals h s signed left right a other b
+        → int_binary operator (long signed) a b ≡ some result
+        → WithPair scope locals h aim tree to result
+        → At aim tree h from s
+    run_shift operator other shifts code operands applies rest = assuming λ well_formed _.
+        let parts =
+          shifts_by_right this.plan scope.depth operator signed left right at from to shifts code in
+        let first = operands.first in
+        let is_amount : bit_and (s.register R8) 127 ≡ modulo b 128 =
+          ap (λ it. bit_and it 127) operands.has_words.0 ∙ low_amount b in
+        go parts.first tt tt refl (
+          go parts.rest.first tt tt refl (
+            run_long_shift at to first.ready scope.depth (omega only) operator signed a
+              parts.rest.rest first.has_words (long_ends signed a first.does_fit)
+              (omega only (is_amount, modulo-lt 128 (omega only) b))
+              λ t spills has_words.
+                rest t (still_ready well_formed (omega only) spills first.ready) (
+                  cut_in_pair _ _ _ signed result _
+                    (is_shifted operator signed a b result shifts first.does_fit applies)
+                    (subst
+                      (λ it. HasWords (t.register Rax) (t.register Rdx) (shifted operator a it))
+                      is_amount has_words))))

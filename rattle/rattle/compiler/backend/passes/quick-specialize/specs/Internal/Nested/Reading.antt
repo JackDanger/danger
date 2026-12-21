@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `decode` still owes while it reads a body inside a statement.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.mir.specs.Bodies use Body, arms_with, body_of, statement_of
+from Rattle.mir.specs.Types.BodyStatement use Statement
+from Rattle.specializer.specs.Internal.Building use
+    AddsNoLeaf, AddsOwn, ArmsExist, Does, DoesIf, Forgets, IfSound, IsBlockAt, IsNextArm, IsWhole,
+    StaysWhole, arm_count, held_after, held_of, held_values, row_of, state_of
+from Rattle.specializer.specs.Internal.Decoding use
+    CanDecodeInto, Claim, Extended, HasMarks, SameCounts, Step, covering
+from Rattle.specializer.specs.Internal.Scoping use DropsOrEnds, HoldsJoined
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.DecodeDecoder use Decoder
+from Rattle.specializer.specs.Types.DecodeStatementsReader use Reader
+from Rattle.specializer.types use
+    builder-Arms as Arms, code-Op as Op, decode-statements-Frame as Frame,
+    decode-statements-Open as Open
+from Rattle.specializer_passes.specs.Nested use IsNesting
+from Rattle.specializer_rules.specs.Decoded use ReadsBody, ReadsStatement
+from Rattle.specializer_rules.specs.Moves use ArmOpened, Closed, SwitchClosed, joined
+from Rattle.stack.specs.Machine use Contract, Goes, borrowed
+from Rattle.stack.types use step-Step as Next
+use RattleLanguage.Syntax as Mir
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub Reads : List ℕ → Mir.Statement → Claim
+Reads targets s scene source watched old new =
+    ReadsStatement scene source watched (reverse targets) old new s
+
+abbrev pub ReadsAll : List ℕ → Mir.Body → Claim
+ReadsAll targets body scene source watched old new =
+    ReadsBody scene source watched (reverse targets) old new body
+
+abbrev pub Both : Type 0
+Both = Builder × Decoder
+
+pub record CanRead (now : Both) : Type 1 where
+  pub can : CanDecodeInto now.0 now.1.targets
+  pub marks : HasMarks now.0 now.1
+
+pub record Achieves (old new : Both) (P : Claim) : Type 1 where
+  pub whole : Extended old.1.targets old.0 new.0 []
+  pub targets : new.1.targets ≡ old.1.targets
+  pub counts : SameCounts old.0 new.0 old.1 new.1
+  pub step : Step Unit Unit old.0 new.0 old.1 new.1 P
+
+abbrev pub HasRead : (old : Both) → Statement → (new : Both) → Type 1
+HasRead old s new = Achieves old new (Reads old.1.targets (statement_of s))
+
+abbrev pub HasReadAll : (old : Both) → Body → (new : Both) → Type 1
+HasReadAll old body new = Achieves old new (ReadsAll old.1.targets (body_of body))
+
+-- ## What the builder does at the end of a body
+
+pub record ClosesBlock (old new : Builder) (position : ℕ) : Type 1 where
+  pub whole : StaysWhole old new []
+  pub nests : (outer : List ℕ)
+      → IsNesting (state_of old).out (position ∷ outer)
+      → IsNesting (state_of new).out outer
+  pub does :
+      DoesIf
+        (IsBlockAt old position)
+        old new position
+        λ scene first second. Closed scene first second position
+  pub adds : IfSound old (IsBlockAt old position) (AddsOwn old new [] [])
+  pub no_leaf : IfSound old (IsBlockAt old position) (AddsNoLeaf old new)
+  pub count : length new.variables ≡ length old.variables
+  pub shape : DropsOrEnds old new position
+
+abbrev pub CanOpenArm : Builder → Arms → Type 0
+CanOpenArm b arms = IsWhole b × ArmsExist b arms × (arms.count < arm_count b arms)
+
+pub record OpensArm (old new : Builder) (arms more : Arms) : Type 1 where
+  pub whole : StaysWhole old new [] × ArmsExist new more
+  pub does : Does old new λ scene first second.
+      ArmOpened scene first second arms.position arms.mark arms.count (held_of arms.before)
+  pub forgets : Forgets old new arms.mark
+  pub adds : AddsOwn old new (held_values arms) (held_values more)
+  pub no_leaf : AddsNoLeaf old new
+  pub row : new.out ≡ old.out ++ [ row_of Op.Case 80 0 0 0 arms.position ]
+  pub is_reachable : new.is_reachable ≡ true
+  pub next : IsNextArm arms old more
+  pub stored : new.stored.value ≡ arms.before.value
+
+abbrev pub CanEndArm : Builder → Arms → Type 0
+CanEndArm b arms = IsWhole b × ArmsExist b arms
+
+pub record ClosesSwitch (old new : Builder) (arms : Arms) : Type 1 where
+  pub whole : StaysWhole old new []
+  pub does : Does old new λ scene first second.
+      SwitchClosed scene first second arms.position arms.mark (joined (held_after arms.after) first)
+  pub forgets : Forgets old new arms.mark
+  pub adds : AddsOwn old new (held_values arms) []
+  pub no_leaf : AddsNoLeaf old new
+  pub row : new.out ≡ old.out ++ [ row_of Op.EndSwitch 16 0 0 0 arms.position ]
+  pub stored : HoldsJoined old new arms
+
+-- ## Frames
+
+-- The body can be read, and then `Q` holds.
+abbrev pub ByReading : Mir.Body → (Q : Both → Type 1) → Both → Type 1
+ByReading body Q now =
+    CanRead now × ((new : Both) → Achieves now new (ReadsAll now.1.targets body) → Q new)
+
+abbrev pub ByArm : Mir.Body → (Q : Arms → Both → Type 1) → Arms → Both → Type 1
+ByArm body Q arms now =
+    CanOpenArm now.0 arms
+    × ((new : Builder) (more : Arms)
+        → OpensArm now.0 new arms more
+        → ByReading body (Q more) (new, now.1))
+
+mod _ (Q : Both → Type 1) where
+  abbrev pub ByJoining : Arms → Both → Type 1
+  ByJoining arms now =
+      CanEndArm now.0 arms × ((new : Builder) → ClosesSwitch now.0 new arms → Q (new, now.1))
+
+  abbrev pub ByArms : (left : Mir.Arms) → Arms → Both → Type 1
+  ByArms (Mir.arm _ body rest) = ByArm body (ByArms rest)
+  ByArms (Mir.otherwise body) = ByArm body ByJoining
+
+  abbrev pub ByTheRest : (rest : Body) → Both → Type 1
+  ByTheRest rest now =
+      (now.0.is_reachable ≡ true → ByReading (body_of rest) Q now)
+      × (now.0.is_reachable ≡ false → Q now)
+
+  -- What is left of the statement can be done, and then `Q` holds.
+  abbrev pub ByResuming : Open → Both → Type 1
+  ByResuming Open.Taken now = Q now
+  ByResuming (Open.Storage position) (b, d) =
+      Q (record b { out = b.out ++ [ row_of Op.EndStorage 16 0 0 0 position ] }, d)
+  ByResuming (Open.Block position) (b, d) =
+      (outer : List ℕ) × (d.targets ≡ outer ++ [ position ])
+      × (IsWhole b × IsBlockAt b position)
+      × ((new : Builder) → ClosesBlock b new position → Q (new, record d { targets = outer }))
+  ByResuming (Open.Loop position floor) (b, d) =
+      (outer : List ℕ) × (d.targets ≡ outer ++ [ position ])
+      × ((loops : ℕ)
+          → Q
+              (record b {
+                out = b.out ++ [ row_of Op.EndLoop 16 0 0 0 position ];
+                is_reachable = false;
+                floor = floor;
+              },
+                record d { loops = loops; targets = outer }))
+  ByResuming (Open.Arm arms keyed otherwise) now =
+      ByArms (arms_with body_of keyed otherwise) arms now
+  ByResuming (Open.Covering arms next rest) now = ByArms (covering next rest) arms now
+  ByResuming (Open.LastArm arms) now = ByJoining arms now
+
+-- The statement has been read, or will be once the body has.
+abbrev pub Opens : (old : Both) → Statement → (new : Both) → Option (Body × Open) → Type 1
+Opens old s new None = HasRead old s new
+Opens old s new (Some inside) =
+    ByReading (body_of inside.0) (ByResuming (HasRead old s) inside.1) new
+
+abbrev pub Resumes : Open → (now new : Both) → Option (Body × Open) → Type 1
+Resumes waiting now new inside =
+    (old : Both) (s : Statement) → ByResuming (HasRead old s) waiting now → Opens old s new inside
+
+-- The body that started at `old` has come to a statement, which `rest` follows.
+pub record IsAt (old : Both) (body rest : Body) : Type 1 where
+  pub start : Both
+  pub statement : Statement
+  pub goes_on :
+      (now : Both) → HasRead start statement now → ByTheRest (HasReadAll old body) rest now
+
+abbrev pub reading : Contract {1} Both Body Frame Unit
+reading = record {
+  Pre = λ now _. CanRead now;
+  Post = λ old body new _. HasReadAll old body new;
+  Awaits = λ frame old body middle inner.
+      (it : IsAt old body frame.rest) × Opens it.start it.statement middle
+        (Some (inner, frame.waiting));
+}
+
+abbrev pub GoesOnTo :
+    (now : Both) → Option (Body × Open) → (rest : Body) → Next Body Frame Unit → Type 1
+GoesOnTo now inside rest step =
+    (old : Both) (body : Body) (it : IsAt old body rest)
+    → Opens it.start it.statement now inside
+    → Goes reading old body now step
+
+abbrev pub both : Reader → Both
+both it = (it.b.old, it.d.old)
+
+abbrev pub names : Reader → Builder × Decoder
+names it = (it.b.new, it.d.new)
+
+abbrev pub reader : Contract {1} Reader Body Frame Unit
+reader = borrowed both names reading

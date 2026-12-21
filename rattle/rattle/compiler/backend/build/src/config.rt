@@ -1,0 +1,222 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which stages a build runs. The theorem holds for every choice.
+
+use crate::passes::Pass;
+use codegen::BuildError;
+use mir_optimizer::Budget;
+use specializer::Policy;
+
+const BASELINE_PASSES: &[Pass] = &[Pass::Prune];
+const LAST_PASSES: &[Pass] = &[Pass::Prune, Pass::PruneMethods];
+const O3_PASSES: &[Pass] = &[Pass::Prune, Pass::PruneMethods, Pass::EmptyStatics];
+const WHOLE_PROGRAM_PASSES: &[Pass] = &[
+    Pass::Prune,
+    Pass::PruneMethods,
+    Pass::FoldStatics,
+    Pass::EmptyStatics,
+];
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    passes: &'static [Pass],
+    optimizer: Option<Optimizer>,
+    generator: Generator,
+    /// Whether a dev build offers the library's functions to the optimizing generator.
+    optimizes_library: bool,
+    /// Whether a function declares the copies that it points to, where the start would.
+    uses_copies: bool,
+}
+
+/// The settings of the MIR optimizer.
+#[derive(Clone, Copy)]
+pub struct Optimizer {
+    pub scope: Scope,
+    pub budget: Budget,
+    /// Whether atomic operations become plain ones, if the program starts no thread.
+    pub(crate) removes_atomics: bool,
+    /// Without this, only the passes that clean up after the optimizer run.
+    pub(crate) rewrites: bool,
+    /// Whether it leaves all but the library's plain functions alone.
+    pub(crate) is_for_library: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum Scope {
+    /// All the crates are optimized as one.
+    WholeProgram,
+    /// Each crate is optimized with what it imports.
+    EachCrate,
+}
+
+/// The code generators share one ABI, so the other two leave what they can't compile to `Baseline`.
+#[derive(Clone, Copy)]
+pub enum Generator {
+    Baseline,
+    /// It compiles each function as the specializer finishes it, which is faster than writing MIR.
+    Quick(Policy),
+    Optimizing,
+}
+
+/// What the next try does without.
+#[derive(Clone, Copy)]
+pub enum GivenUp {
+    /// The copies that a `dyn` or a function pointer leads to.
+    ExposedCopies,
+    /// Every copy of generic code.
+    Copies,
+    Specializing,
+    UsedCopies,
+    EmptyStatics,
+    PlainAtomics,
+    Rewrites,
+    /// O3's part in a dev build.
+    OptimizedLibrary,
+}
+
+impl Config {
+    /// Compiles quickly. `fuel` is how many times its size a function may have specialized.
+    pub fn dev(fuel: u32) -> Config {
+        Config {
+            // The specializer reads only what `main` reaches, so there is no need to prune.
+            passes: &[],
+            optimizer: None,
+            generator: Generator::Quick(Policy::with_exposed(fuel)),
+            optimizes_library: false,
+            uses_copies: false,
+        }
+    }
+
+    /// The same, but the library's code runs faster and takes longer to compile.
+    pub fn dev_over_optimized_library(fuel: u32) -> Config {
+        if fuel == 0 {
+            return Config::dev(fuel);
+        }
+        let budget = Budget {
+            // The specializer makes those copies.
+            specializes_pointers: false,
+            ..Budget::large()
+        };
+        Config {
+            passes: LAST_PASSES,
+            optimizer: Some(Optimizer {
+                scope: Scope::WholeProgram,
+                budget,
+                removes_atomics: false,
+                rewrites: true,
+                is_for_library: true,
+            }),
+            optimizes_library: true,
+            ..Config::dev(fuel)
+        }
+    }
+
+    /// Makes the fastest code.
+    pub fn o3(scope: Scope) -> Config {
+        Config {
+            passes: match scope {
+                Scope::WholeProgram => WHOLE_PROGRAM_PASSES,
+                Scope::EachCrate => O3_PASSES,
+            },
+            optimizer: Some(Optimizer {
+                scope,
+                budget: Budget::large(),
+                removes_atomics: true,
+                rewrites: true,
+                is_for_library: false,
+            }),
+            generator: Generator::Optimizing,
+            optimizes_library: false,
+            uses_copies: true,
+        }
+    }
+
+    /// Only the generator that the presets fall back to, for bootstrapping and for testing it.
+    pub fn baseline() -> Config {
+        Config {
+            passes: BASELINE_PASSES,
+            optimizer: None,
+            generator: Generator::Baseline,
+            optimizes_library: false,
+            uses_copies: false,
+        }
+    }
+
+    pub(crate) fn uses_copies(&self) -> bool {
+        self.uses_copies
+    }
+
+    pub(crate) fn passes(&self) -> &'static [Pass] {
+        self.passes
+    }
+
+    /// The same, for a program whose foreign code may start threads.
+    pub fn keeping_atomics(mut self) -> Config {
+        if let Some(optimizer) = &mut self.optimizer {
+            optimizer.removes_atomics = false;
+        }
+        self
+    }
+
+    pub fn optimizer(&self) -> Option<Optimizer> {
+        self.optimizer
+    }
+
+    pub(crate) fn optimizer_mut(&mut self) -> Option<&mut Optimizer> {
+        self.optimizer.as_mut()
+    }
+
+    pub fn generator(&self) -> Generator {
+        self.generator
+    }
+
+    pub fn optimizes_library(&self) -> bool {
+        self.optimizes_library
+    }
+
+    /// For a build that has no worker for the optimizing generator.
+    pub(crate) fn leave_library(&mut self) {
+        if let Generator::Quick(policy) = self.generator {
+            *self = Config::dev(policy.fuel);
+        }
+    }
+
+    /// Turns off the next optimization that may have failed the build, if one is left.
+    pub(crate) fn give_up(&mut self, error: &BuildError) -> Option<GivenUp> {
+        if let Generator::Quick(policy) = &mut self.generator {
+            if self.optimizes_library {
+                *self = Config::dev(policy.fuel);
+                return Some(GivenUp::OptimizedLibrary);
+            }
+            if policy.buys_exposed && policy.fuel > 0 {
+                policy.buys_exposed = false;
+                return Some(GivenUp::ExposedCopies);
+            }
+            *self = Config::baseline();
+            return Some(GivenUp::Specializing);
+        }
+
+        if self.uses_copies && matches!(error, BuildError::UnusableCopy(_)) {
+            self.uses_copies = false;
+            return Some(GivenUp::UsedCopies);
+        }
+        if matches!(error, BuildError::Link(_))
+            && let Some((Pass::EmptyStatics, earlier)) = self.passes.split_last()
+        {
+            self.passes = earlier;
+            return Some(GivenUp::EmptyStatics);
+        }
+        let optimizer = self.optimizer.as_mut()?;
+        if optimizer.removes_atomics {
+            optimizer.removes_atomics = false;
+            return Some(GivenUp::PlainAtomics);
+        }
+        if optimizer.rewrites {
+            optimizer.rewrites = false;
+            self.passes = LAST_PASSES;
+            return Some(GivenUp::Rewrites);
+        }
+        None
+    }
+}

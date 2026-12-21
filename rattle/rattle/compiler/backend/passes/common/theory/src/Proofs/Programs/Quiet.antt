@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- On the machine, a source thread's extra steps only add reads to the history.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleBehavior.Budget use Resource, RuntimeConfig, Usage, usage_after
+from RattleDenotation.Context use gives
+from RattleDenotation.Operations use Request, RequestAnswer, on_memory, on_world, plain
+from RattleDenotation.Platform use Event
+from RattleInstances.Fairness use missed_writes, mover
+from RattleInstances.Machine use
+    Step, StepBy, Steps, first_step, halts, moves, performs, schedules, violates
+from RattleInstances.Program use Program
+from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, find_static, free_stack, load
+from RattleLanguage.Options use bind
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use Access, History, Location, learn, record_access, sees_conflicts
+from RattleMachine.Machine use State, faulted, halted, is_asleep, running
+from RattleMachine.Thread use Thread, at_node
+from RattleMachine.World use RequestChoice, World, perform, perform_plain, plain_access, reads
+from RattleMemory.Memory use
+    Block, Memory, MemoryChoice, block_id, deallocate, find_block, holds_static, is_stack,
+    load_bytes, pointer_into
+from RattleMemory.Result use Result, done, impossible, require, required, undefined, ◌>>=◌, ◌>>◌
+from RattleMirOptimizer.Proofs.Programs.Histories use
+    Agree, Mirrors, both_done, one_longer, skipping, source_reads, with_floor
+from RattleMirOptimizer.Proofs.Programs.Leading use
+    Leads, arrived, faulting, freeing, reading, running_in, silently
+from RattleMirOptimizer.Proofs.Programs.Worlds use with_history
+from RattleMirOptimizer.Proofs.Refinement.Expected use Begins, Expecting
+from RattleMirOptimizer.Proofs.Refinement.Relation use is_optional, meets
+from RattleTrees.Node use fault, op
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, length, set, set-set
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  pub element_of_set : (list : List A) (i : ℕ) (old new : A)
+      → get_elem? list i ≡ some old
+      → get_elem? (set list i new) i ≡ some new
+  element_of_set [] _ old _ never = absurd (none-ne-some old never)
+  element_of_set (_ ∷ _) zero _ _ _ = refl
+  element_of_set (_ ∷ rest) (suc i) old new found = element_of_set rest i old new found
+
+  pub set_unchanged :
+      (list : List A) (i : ℕ) (old : A) → get_elem? list i ≡ some old → list ≡ set list i old
+  set_unchanged [] _ _ _ = refl
+  set_unchanged (first ∷ rest) zero old found =
+      ap (λ it. it ∷ rest) (some-injective first old found)
+  set_unchanged (first ∷ rest) (suc i) old found =
+      ap (λ it. first ∷ it) (set_unchanged rest i old found)
+
+-- The machine can go on, and unless the program is at fault `P` holds.
+abbrev pub Gives : {A : Type 0} → (A → Type 0) → Result A → Type 0
+Gives P (done a) = P a
+Gives _ undefined = Unit
+Gives _ impossible = ⊥
+
+pub possible : {A : Type 0} (r : Result A) → ¬ (r ≡ impossible) → Gives (λ _. Unit {0}) r
+possible impossible never = never refl
+possible _ _ = tt
+
+pub gives_bind : {A B : Type 0} (P : A → Type 0) (Q : B → Type 0) (r : Result A) (f : A → Result B)
+    → Gives P r
+    → ((a : A) → P a → Gives Q (f a))
+    → Gives Q (r >>= f)
+gives_bind _ _ (done a) _ holds next = next a holds
+gives_bind _ _ undefined _ _ _ = tt
+gives_bind _ _ impossible _ never _ = never
+
+pub unless_undefined : {A : Type 0} (P : A → Type 0) (r : Result A)
+    → Gives P r
+    → ¬ (r ≡ undefined)
+    → (a : A) × (r ≡ done a) × P a
+unless_undefined _ (done a) holds _ = (a, refl, holds)
+unless_undefined _ undefined _ never = absurd (never refl)
+unless_undefined _ impossible never _ = absurd never
+
+abbrev pub Later : (e e' : ℕ → ℕ) → Type 0
+Later e e' = (i : ℕ) → e i ≤ e' i
+
+pub record AddsReads (k k' : History) : Type 0 where
+  pub longer : length k.accesses ≤ length k'.accesses
+  pub keeps :
+      (e : ℕ → ℕ) (h : History) → Agree e 0 h k → (e' : ℕ → ℕ) × Later e e' × Agree e' 0 h k'
+
+pub no_reads : (k : History) → AddsReads k k
+no_reads k = record { longer = omega; keeps = λ e _ agree. (e, λ i. omega, agree) }
+
+pub more_reads : {a b c : History} → AddsReads a b → AddsReads b c → AddsReads a c
+more_reads first second = record {
+  longer = omega only (first.longer, second.longer);
+  keeps = λ e h agree.
+      let (e', later, between) = first.keeps e h agree in
+      let (e'', latest, last) = second.keeps e' h between in
+      (e'', λ i. omega only (later i, latest i), last);
+}
+
+one_read : (me : ℕ) (place : Location) (k : History)
+    → Gives
+        (AddsReads k)
+        (record_access me (record { location = place; writes = false; is_atomic = false }) k)
+one_read me place k =
+    let new : Access = record { location = place; writes = false; is_atomic = false } in
+    by_races (sees_conflicts (k.views me) new 0 k.accesses)
+      (learn me (eqb (length k.accesses)) (record k { accesses = k.accesses ++ [ new ] }))
+      (omega only (one_longer k.accesses new)) λ e h agree. source_reads agree me place
+  where
+    agreed : {P : History → History → Type 0} {a b : History} → Mirrors P (done a) (done b) → P a b
+    agreed (both_done _ _ holds) = holds
+
+    by_races : (sees : Bool) (k' : History)
+        → length k.accesses ≤ length k'.accesses
+        → ((e : ℕ → ℕ) (h : History)
+            → Agree e 0 h k
+            → Mirrors (Agree (skipping (length k.accesses) e) 1) (done h) (require sees >> done k'))
+        → Gives (AddsReads k) (require sees >> done k')
+    by_races false _ _ _ = tt
+    by_races true k' longer mirrors = record {
+      longer = longer;
+      keeps = λ e h agree. (skipping (length k.accesses) e, λ i. grind_qf only longer,
+          with_floor (agreed (mirrors e h agree)) 0 (omega only longer));
+    }
+
+abbrev pub OnlyReads : World → World → Type 0
+OnlyReads w after = (after ≡ with_history w after.history) × AddsReads w.history after.history
+
+loads : (memory : Memory) (pointer : Pointer) (size align : ℕ)
+    → Gives (λ _. Unit {0}) (load_bytes memory pointer size align)
+loads memory pointer size align = possible _ grind_qf
+
+frees : (memory : Memory) (pointer : Pointer) (size : ℕ)
+    → Gives (λ _. Unit {0}) (deallocate memory pointer size is_stack)
+frees memory pointer size = possible _ grind_qf
+
+mod _ (target : Target) (me : ℕ) (w : World) where
+  pub optional_reads : (o : MemoryOp)
+      → is_optional (on_memory o) ≡ true
+      → (choice : MemoryChoice o) × Gives
+          (λ (it : MemoryAnswer o × World). OnlyReads w it.1)
+          (perform_plain target me o choice w)
+  optional_reads (load pointer size align) _ = (tt,
+      by_bytes (load_bytes w.memory pointer size align) (loads w.memory pointer size align)
+        (block_id pointer))
+    where
+      by_bytes : (r : Result Bytes)
+          → Gives (λ _. Unit {0}) r
+          → (block : Option ℕ)
+          → Gives
+              (λ (it : Bytes × World). OnlyReads w it.1)
+              do
+                result ← ◌>>=◌ {B = Bytes × Memory} r λ bytes. done (bytes, w.memory)
+                history ←
+                    elim (bind {B = Access} block λ id. some (record {
+                      location = record { block = id; addresses = range pointer.address size };
+                      writes = false;
+                      is_atomic = false;
+                    }))
+                      as (λ _. Result History) [
+                        | some new ↦ record_access me new w.history
+                        | none ↦ done w.history
+                      ]
+                done (result.0, record w { memory = result.1; history = history })
+      by_bytes undefined _ _ = tt
+      by_bytes impossible never _ = never
+      by_bytes (done _) _ none = (refl, no_reads w.history)
+      by_bytes (done bytes) _ (some id) =
+          let place : Location = record { block = id; addresses = range pointer.address size } in
+          gives_bind (AddsReads w.history) (λ (it : Bytes × World). OnlyReads w it.1)
+            (record_access me (record { location = place; writes = false; is_atomic = false })
+              w.history)
+            (λ history. done (bytes, with_history w history)) (one_read me place w.history)
+            λ _ adds. (refl, adds)
+  optional_reads (find_static id) _ = (tt, by_block (find_block (holds_static id) 0 w.memory))
+    where
+      by_block : (found : Option (ℕ × Block))
+          → Gives
+              (λ (it : Pointer × World). OnlyReads w it.1)
+              do
+                result ←
+                    ◌>>=◌ {B = Pointer × Memory}
+                      (required found)
+                      λ it. done (pointer_into it.0 it.1.addresses.start, w.memory)
+                done (result.0, record w { memory = result.1 })
+      by_block none = tt
+      by_block (some _) = (refl, no_reads w.history)
+  optional_reads _ never = absurd (false≢true never)
+
+  pub free_wakes_nobody : (pointer : Pointer) (size : ℕ)
+      → Gives
+          (λ (it : Unit {0} × World). it.1.sleepers ≡ w.sleepers)
+          (perform_plain target me (free_stack pointer size) tt w)
+  free_wakes_nobody pointer size =
+      by_end (deallocate w.memory pointer size is_stack) (frees w.memory pointer size)
+        (plain_access (free_stack pointer size) tt)
+    where
+      by_end : (r : Result Memory)
+          → Gives (λ _. Unit {0}) r
+          → (found : Option Access)
+          → Gives
+              (λ (it : Unit {0} × World). it.1.sleepers ≡ w.sleepers)
+              do
+                result ← ◌>>=◌ {B = Unit {0} × Memory} r λ changed. done (tt, changed)
+                history ← elim found as (λ _. Result History) [
+                  | some new ↦ record_access me new w.history
+                  | none ↦ done w.history
+                ]
+                done (result.0, record w { memory = result.1; history = history })
+      by_end undefined _ _ = tt
+      by_end impossible never _ = never
+      by_end (done _) _ none = refl
+      by_end (done changed) _ (some new) =
+          gives_bind (λ _. Unit {0}) (λ (it : Unit {0} × World). it.1.sleepers ≡ w.sleepers)
+            (record_access me new w.history)
+            (λ history. done (tt, record w { memory = changed; history = history }))
+            (possible _ grind_qf) λ _ _. refl
+
+abbrev pub AnswersAsExpected : Begins → Program → World → Type 0
+AnswersAsExpected begins program w =
+    (me : ℕ) (request : Request) (choice : RequestChoice request)
+    (result : RequestAnswer request × World)
+    → perform program.declarations.target me request choice w ≡ done result
+    → meets (Expecting begins program.declarations program.statics) (inl (on_world request))
+        result.0
+
+-- From this state on the program doesn't fault, and its statics are as it expects.
+pub record NeverFaults (begins : Begins) (program : Program) (state : State) : Type 0 where
+  pub never : (trace : List Event) → ¬ (Steps program state (halted faulted trace))
+  pub expected : (threads : List Thread) (w : World)
+      → Steps program state (running threads w)
+      → AnswersAsExpected begins program w
+
+-- The state has made this many accesses, unless it has halted.
+abbrev pub HasAccesses : ℕ → State → Type 0
+HasAccesses count (running _ world) = count ≤ length world.history.accesses
+HasAccesses _ (halted _ _) = Unit
+
+-- Steps that pass over no write.
+pub data Quiet (program : Program) (config : RuntimeConfig)
+    : State → Usage → State → Usage → Type 0 where
+  still : (a : State) (u : Usage) → Quiet program config a u a u
+  quietly : {a b c : State} {u v : Usage} (step : Step program a b)
+      → missed_writes step ≡ []
+      → ((count : ℕ) → HasAccesses count a → HasAccesses count b)
+      → Quiet program config b (usage_after config (mover step) u) c v
+      → Quiet program config a u c v
+
+mod _ {begins : Begins} {program : Program} where
+  pub safe_after :
+      {a b : State} → Step program a b → NeverFaults begins program a → NeverFaults begins program b
+  safe_after step safe = record {
+    never = λ trace more. safe.never trace (first_step step more);
+    expected = λ threads w more. safe.expected threads w (first_step step more);
+  }
+
+  pub expected_now : {threads : List Thread} {w : World}
+      → NeverFaults begins program (running threads w)
+      → AnswersAsExpected begins program w
+  expected_now {threads} {w} safe = safe.expected threads w (Steps.no_steps _)
+
+  pub never_faults : {a : State} {trace : List Event}
+      → NeverFaults begins program a
+      → ¬ (Step program a (halted faulted trace))
+  never_faults {trace} safe step = safe.never trace (first_step step (Steps.no_steps _))
+
+mod _ {program : Program} {config : RuntimeConfig} where
+  abbrev pub as_steps :
+      {a b : State} {u v : Usage} → Quiet program config a u b v → Steps program a b
+  as_steps (still a _) = Steps.no_steps a
+  as_steps (quietly step _ _ more) = first_step step (as_steps more)
+
+  pub safe_after_quiet : {begins : Begins} {a b : State} {u v : Usage}
+      → Quiet program config a u b v
+      → NeverFaults begins program a
+      → NeverFaults begins program b
+  safe_after_quiet (still _ _) safe = safe
+  safe_after_quiet (quietly step _ _ more) safe = safe_after_quiet more (safe_after step safe)
+
+  pub quiet_trans : {c a b : State} {x u v : Usage}
+      → Quiet program config a u b v
+      → Quiet program config b v c x
+      → Quiet program config a u c x
+  quiet_trans (still _ _) second = second
+  quiet_trans (quietly step sees grows more) second =
+      quietly step sees grows (quiet_trans more second)
+
+-- All that `u` has used, `v` has too.
+pub record Grows (u v : Usage) : Type 0 where
+  pub asked : (resource : Resource) → u resource ≤ v resource
+
+pub own_entry : {A : Type 0} (id me : ℕ) (a b : A) → id ≡ me → a ≡ cond (eqb id me) a b
+own_entry id me a b p = λ i. cond (sym ((eqb-eq-true_iff id me).1 p) i) a b
+
+pub other_entry : {A : Type 0} (id me : ℕ) (a b : A) → ¬ (id ≡ me) → b ≡ cond (eqb id me) a b
+other_entry id me a b p = λ i. cond (sym ((eqb-eq-false_iff id me).1 p) i) a b
+
+mod _ (program : Program) (config : RuntimeConfig) (P : Thread → Type 1) (me : ℕ) where
+  pub record CaughtUp (threads : List Thread) (w : World) (u : Usage) : Type 1 where
+    pub thread : Thread
+    pub history : History
+    pub used : Usage
+    pub holds : P thread
+    pub adds : AddsReads w.history history
+    pub grows : Grows u used
+    pub steps :
+        Quiet program config
+          (running threads w)
+          u
+          (running (set threads me thread) (with_history w history))
+          used
+
+  one_more :
+      (threads : List Thread) (w : World) (u : Usage) (before after : Thread) (k : History)
+      (found : get_elem? threads me ≡ some before) (awake : is_asleep w me ≡ false)
+      (step : StepBy program threads w me before
+        (running (set threads me after) (with_history w k)))
+      → missed_writes (schedules threads w me before found awake step) ≡ []
+      → AddsReads w.history k
+      → CaughtUp
+          (set threads me after)
+          (with_history w k)
+          (usage_after config (some (me, before)) u)
+      → CaughtUp threads w u
+  one_more threads w u before after k found awake step sees adds later = record {
+    thread = later.thread;
+    history = later.history;
+    used = later.used;
+    holds = later.holds;
+    adds = more_reads adds later.adds;
+    grows = record { asked = λ resource. omega only (later.grows.asked resource) };
+    steps =
+        quietly (schedules threads w me before found awake step) sees
+          (λ _ p. omega only (p, adds.longer))
+          (subst
+            (λ it.
+              Quiet program config (running (set threads me after) (with_history w k))
+                (usage_after config (some (me, before)) u)
+                (running it (with_history w later.history)) later.used)
+            (set-set threads me after later.thread) later.steps);
+  }
+
+  pub catches_up : {begins : Begins} {may_arrive : Bool} {thread : Thread}
+      → Leads program P may_arrive thread
+      → (threads : List Thread) (w : World) (u : Usage) → get_elem? threads me ≡ some thread
+      → is_asleep w me ≡ false
+      → NeverFaults begins program (running threads w)
+      → (may_arrive ≡ true) × CaughtUp threads w u
+  catches_up (arrived thread holds) threads w u found _ _ = (refl,
+      record {
+        thread = thread;
+        history = w.history;
+        used = u;
+        holds = holds;
+        adds = no_reads _;
+        grows = record { asked = λ resource. omega only (refl {a = u resource}) };
+        steps =
+            subst (λ it. Quiet program config (running threads w) u (running it w) u)
+              (set_unchanged threads me thread found) (still _ u);
+      })
+  catches_up (faulting callers) threads w _ found awake safe = absurd (
+      never_faults safe
+        (schedules threads w me _ found awake (halts (at_node fault callers) faulted refl)))
+  catches_up (silently {before} {after} move later) threads w u found awake safe =
+      let (arrives, rest) =
+        catches_up later (set threads me after) w (usage_after config (some (me, before)) u)
+          (element_of_set threads me _ after found) awake
+          (safe_after (schedules threads w me before found awake (moves move)) safe) in
+      (arrives,
+        one_more threads w u before after w.history found awake (moves move) refl (no_reads _) rest)
+  catches_up (reading o next callers optional later) threads w u found awake safe =
+      let target = program.declarations.target in
+      let before : Thread = at_node (op (inl (on_memory o)) next) callers in
+      let (choice, gives) = optional_reads target me w o optional in
+      let (result, performed, reads) =
+        unless_undefined (λ (it : MemoryAnswer o × World). OnlyReads w it.1)
+          (perform_plain target me o choice w) gives
+          λ wrong.
+            never_faults safe (
+              schedules threads w me _ found awake
+                (violates (plain o) next callers choice wrong)) in
+      let k = result.1.history in
+      let after = running_in (next result.0) callers in
+      let step : StepBy program threads w me before _ =
+        performs (plain o) next callers choice result.0 (with_history w k) (
+          performed
+          ∙ ap {B = Result (MemoryAnswer o × World)} (λ it. done (result.0, it)) reads.0) in
+      let (arrives, rest) =
+        catches_up (later result.0) (set threads me after) (with_history w k)
+          (usage_after config (some (me, before)) u) (element_of_set threads me _ after found) awake
+          (safe_after (schedules threads w me before found awake step) safe) in
+      (arrives, one_more threads w u before after k found awake step refl reads.1 rest)
+  catches_up (freeing pointer size next callers later) threads w u found awake safe =
+      let o = free_stack pointer size in
+      let target = program.declarations.target in
+      let before : Thread = at_node (op (inl (on_memory o)) next) callers in
+      let (result, performed, still_asleep) =
+        unless_undefined (λ (it : Unit {0} × World). it.1.sleepers ≡ w.sleepers)
+          (perform_plain target me o tt w) (free_wakes_nobody target me w pointer size)
+          λ wrong.
+            never_faults safe
+              (schedules threads w me _ found awake (violates (plain o) next callers tt wrong)) in
+      let after = running_in (next tt) callers in
+      absurd (
+        false≢true
+          (catches_up later (set threads me after) result.1
+            (usage_after config (some (me, before)) u) (element_of_set threads me _ after found)
+            (ap (λ it. is_asleep (record w { sleepers = it }) me) still_asleep ∙ awake)
+            (safe_after
+              (schedules threads w me before found awake
+                (performs (plain o) next callers tt tt result.1 performed))
+              safe)).0)

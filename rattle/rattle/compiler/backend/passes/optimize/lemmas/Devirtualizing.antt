@@ -1,0 +1,283 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A body whose calls were redirected has been devirtualized, and then has lost its empty branches.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.mir_optimizer.specs.Devirtualizing use
+    AreParts, Describes, HasValues, IsMadeDirect, IsNoted, IsPart, IsUnknown, PointerIn, Redirects,
+    RedirectsLeaf, Suits, Widens, WitnessesIn, pointee_of, pointees, pointer_at, redirected_call,
+    redirecting_rules, same_leaf
+from Rattle.mir_optimizer.specs.Lemmas.EmptyBranches use
+    AreTrimmed, IsTrimmed, trimmed_arm, trimmed_block, trimmed_cond, trimmed_leaf, trimmed_loop,
+    trimmed_next, trimmed_otherwise, trimmed_rearranges, trimmed_skip, trimmed_storage,
+    trimmed_switch
+from Rattle.mir_optimizer.specs.Lemmas.TermTables.Terms use has_value
+from Rattle.mir_optimizer.specs.Lemmas.Working use IsStep, by_a_pass, derives_then
+from Rattle.mir_optimizer.specs.Terms use Fits, Known, count_of
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    Everywhere, InEachArm, IsLeaf, Rewrites, RewritesArms, RewritesStatement, Within, new_storage,
+    rewrite_arm, rewrite_block, rewrite_cond, rewrite_leaf, rewrite_loop, rewrite_next,
+    rewrite_nothing, rewrite_otherwise, rewrite_storage, rewrite_switch
+from Rattle.mir_optimizer.specs.Traversal.Writing use new_cond, new_switch
+from Rattle.mir_optimizer.specs.Types.PassesDevirtualizeRedirector use Redirector
+from Rattle.mir_optimizer.specs.Waves.Working use nothing
+from Rattle.mir_optimizer.types use
+    passes-devirtualize-Part as Part, passes-devirtualize-Pointer as Pointer
+from RattleDenotation.Context use Context
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Function, Local, Rvalue, Statement, abort, assign, bulk, call, copy, exit,
+    from_table, function, indirect, known, label, operand, return, skip, store, switch, table_part,
+    table_pointer, unreachable, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete, lookup, part_of
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Quantifiers use All
+from RattleMirOptimizer.Copying use Starts
+from RattleMirOptimizer.Devirtualize use
+    Direct, DirectArgument, DirectArms, DirectCallee, DirectStatement, MayGet, Pointees, a_table,
+    anything, direct_assign, direct_call, direct_next, direct_skip, in_arm, in_block, in_cond,
+    in_loop, in_otherwise, in_storage, in_switch, its_function, its_table, known_function,
+    known_part, known_table, same_callee, same_rvalue, same_statement
+from RattleMirOptimizer.Optimized use by_devirtualizing, by_rearranging
+from native.List use length, set
+from std.Bool use false≢true, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The survey
+
+pub set_holds : (pointers : List Pointer) (x : Local) (new : Pointer) (rvalue : Rvalue)
+    → Describes new rvalue
+    → Describes (pointer_at (set pointers x new) x) rvalue
+set_holds [] _ _ _ _ = tt
+set_holds (_ ∷ _) zero _ _ holds = holds
+set_holds (_ ∷ rest) (suc x) new rvalue holds = set_holds rest x new rvalue holds
+
+pub set_widens : (pointers : List Pointer) (x : Local) {old : Pointer} (new : Pointer)
+    → old ≡ pointer_at pointers x
+    → ((rvalue : Rvalue) → Describes old rvalue → Describes new rvalue)
+    → Widens pointers (set pointers x new)
+set_widens [] _ _ _ _ = λ _ _ holds. holds
+set_widens (first ∷ _) zero {old} _ found covers = elim [
+  | zero ↦ λ rvalue holds. covers rvalue (subst (λ it. Describes it rvalue) (sym found) holds)
+  | suc _ ↦ λ _ holds. holds
+]
+set_widens (_ ∷ rest) (suc x) new found covers = elim [
+  | zero ↦ λ _ holds. holds
+  | suc y ↦ set_widens rest x new found covers y
+]
+
+mod _ {few more : ℕ} (grows : few ≤ more) where
+  pointer_more : (it : Pointer) → PointerIn few it → PointerIn more it
+  pointer_more (Pointer.Table _) h = omega only (h, grows)
+  pointer_more _ _ = tt
+
+  pub pointers_more :
+      (pointers : List Pointer) → All (PointerIn few) pointers → All (PointerIn more) pointers
+  pointers_more _ each = λ index other inside. pointer_more _ (each index other inside)
+
+  pub witnesses_more : (parts : List Part) → WitnessesIn few parts → WitnessesIn more parts
+  witnesses_more _ each = λ index other inside. omega only (each index other inside, grows)
+
+pub both_if_some : {A : Type 0} (it : Option A) {P Q : A → Type 0}
+    → IfSome it P
+    → IfSome it Q
+    → IfSome it λ a. P a × Q a
+both_if_some none _ _ = tt
+both_if_some (some _) first second = (first, second)
+
+no_pointee : (c : Context) (pointer : Pointer)
+    → Describes pointer (operand (copy 0))
+    → pointee_of c pointer ≡ none
+no_pointee _ (Pointer.Table _) never = cc
+no_pointee _ (Pointer.Function _) never = cc
+no_pointee _ _ _ = refl
+
+mod _ (holds : Pointees) (c : Context) (x : Local) where
+  may_get_table : (index : ℕ) (value : Option Concrete)
+      → lookup c.environment index ≡ value
+      → holds x ≡ bind value (λ witness. some (a_table witness))
+      → MayGet holds c x (table_pointer index)
+  may_get_table _ none _ pointee = anything _ pointee
+  may_get_table index (some witness) found pointee = its_table index witness pointee found
+
+  may_get : (rvalue : Rvalue) (pointer : Pointer)
+      → holds x ≡ pointee_of c pointer
+      → Describes pointer rvalue
+      → MayGet holds c x rvalue
+  may_get _ (Pointer.Table index) pointee same =
+      subst (MayGet holds c x) (sym same) (may_get_table index _ refl pointee)
+  may_get _ (Pointer.Function id) pointee same =
+      subst (MayGet holds c x) (sym same) (its_function (function id []) _ pointee refl)
+  may_get rvalue _ pointee _ = anything rvalue pointee
+
+-- ## The calls
+
+mod _ (it : Redirector) (x : Local) where
+  pub redirects_function : (id : ℕ)
+      → pointer_at it.pointers x ≡ Pointer.Function id
+      → Redirects it DirectCallee (indirect (copy x)) (function id [])
+  redirects_function id found c _ =
+      known_function x (function id []) (record { id = id; generic_args = [] })
+        (ap (pointee_of c) found) refl
+
+  pub redirects_witness : (index : ℕ)
+      → pointer_at it.pointers x ≡ Pointer.Table index
+      → index < it.term_count
+      → Redirects it DirectArgument (from_table (copy x)) (known index)
+  redirects_witness index found in_range c values =
+      let (witness, has_value) = values.0 index in_range in
+      known_table x index witness
+        (ap (pointee_of c) found ∙ λ i. bind (has_value i) λ own. some (a_table own)) has_value
+
+  pub redirects_part : (table position index : ℕ)
+      → pointer_at it.pointers x ≡ Pointer.Table table
+      → ((c : Context) → AreParts c it.parts → IsPart c table position index)
+      → table < it.term_count
+      → index < it.term_count
+      → Redirects it DirectArgument (table_part (copy x) position) (known index)
+  redirects_part table position index found is_part has_table in_range c values =
+      let (witness, has_witness) = values.0 table has_table in
+      let (part, has_part) = values.0 index in_range in
+      let depth = c.declarations.limits.max_type_depth in
+      known_part x position index witness part
+        (ap (pointee_of c) found ∙ λ i. bind (has_witness i) λ own. some (a_table own))
+        (sym (λ i. bind (has_witness i) λ own. part_of c.declarations depth own position)
+          ∙ is_part c values.1
+          ∙ has_part)
+        has_part
+
+mod _ (it : Redirector) (c : Context) (values : Suits c it) where
+  abbrev holds : Pointees
+  holds = pointees c it.pointers
+
+  holds_nothing : (x : Local) → IsUnknown it.pointers x → holds x ≡ none
+  holds_nothing x unknown = no_pointee c (pointer_at it.pointers x) (unknown (operand (copy 0)))
+
+  leaf_stays : (depth : ℕ) (leaf : Statement)
+      → IsLeaf depth leaf
+      → IsNoted it.pointers leaf
+      → DirectStatement holds c leaf leaf
+  leaf_stays _ (assign x rvalue) _ noted =
+      direct_assign x (may_get holds c x rvalue (pointer_at it.pointers x) refl noted)
+        (same_rvalue rvalue)
+  leaf_stays _ (call x name arguments) _ noted =
+      direct_call x arguments (holds_nothing x noted) (same_callee name)
+  leaf_stays _ (Statement.vector x _) _ noted =
+      same_statement _ λ i. not (is_some (holds_nothing x noted i))
+  leaf_stays _ (bulk x _ _) _ noted = same_statement _ λ i. not (is_some (holds_nothing x noted i))
+  leaf_stays _ (store _ _) _ _ = same_statement _ refl
+  leaf_stays _ (label _) _ _ = same_statement _ refl
+  leaf_stays _ (return _) _ _ = same_statement _ refl
+  leaf_stays _ (abort _) _ _ = same_statement _ refl
+  leaf_stays _ unreachable _ _ = same_statement _ refl
+  leaf_stays _ (exit _) _ _ = same_statement _ refl
+  leaf_stays _ _ never _ = absurd never
+
+  abbrev ViaStatement : Statement → (written : Body) → Type 0
+  ViaStatement old written =
+      (new : Statement) × DirectStatement holds c old new × IsTrimmed (new ⨾ skip) written
+
+  direct_leaf : (depth : ℕ) {leaf : Statement} {written : Body}
+      → RedirectsLeaf it leaf written
+      → IsLeaf depth leaf
+      → IsNoted it.pointers leaf
+      → ViaStatement leaf written
+  direct_leaf depth (same_leaf {leaf}) is_leaf noted =
+      (leaf, leaf_stays depth leaf is_leaf noted, trimmed_leaf depth leaf is_leaf)
+  direct_leaf depth (redirected_call {x} {new} {arguments} redirects) _ noted =
+      (call x new arguments, direct_call x arguments (holds_nothing x noted) (redirects c values),
+        trimmed_leaf depth (call x new arguments) tt)
+
+  mutual
+    direct_body : {depth : ℕ} {old written : Body}
+        → Rewrites (redirecting_rules it) depth old written
+        → Everywhere (IsNoted it.pointers) old
+        → (new : Body) × Direct holds c old new × IsTrimmed new written
+    direct_body rewrite_nothing _ = (skip, direct_skip, trimmed_skip)
+    direct_body (rewrite_next first rest) noted =
+        let one = direct_statement first noted.0 noted.1 in
+        let others = direct_body rest noted.2 in
+        (_, direct_next one.1 others.1, trimmed_next one.2 others.2)
+
+    direct_statement : {depth : ℕ} {old : Statement} {written : Body}
+        → RewritesStatement (redirecting_rules it) depth old written
+        → IsNoted it.pointers old
+        → Within (IsNoted it.pointers) old
+        → ViaStatement old written
+    direct_statement (rewrite_leaf {depth} is_leaf leaf) noted _ =
+        direct_leaf depth leaf is_leaf noted
+    direct_statement (rewrite_block body) _ inside =
+        let inner = direct_body body inside in (_, in_block inner.1, trimmed_block inner.2)
+    direct_statement (rewrite_loop body) _ inside =
+        let inner = direct_body body inside in (_, in_loop inner.1, trimmed_loop inner.2)
+    direct_statement (rewrite_storage {x} {ty} {new} {kept} stays body) noted inside =
+        let inner = direct_body body inside in
+        (_, in_storage x ty (holds_nothing x noted) inner.1,
+          subst (IsTrimmed (with_storage x ty inner.0 ⨾ skip))
+            (sym ((λ i. new_storage kept (append (stays.0 i) new)) ∙ stays.1 new))
+            (trimmed_storage inner.2 x ty))
+    direct_statement (rewrite_cond {a} {new} {new'} same on_true on_false) _ inside =
+        let yes = direct_body on_true inside.0 in
+        let no = direct_body on_false inside.1 in
+        (_, in_cond a yes.1 no.1,
+          subst (λ test. IsTrimmed (Statement.cond a yes.0 no.0 ⨾ skip) (new_cond test new new'))
+            same (trimmed_cond a yes.2 no.2))
+    direct_statement (rewrite_switch {a} {new} same arms) _ inside =
+        let each = direct_arms arms inside in
+        (_, in_switch a each.1,
+          subst (λ test. IsTrimmed (switch a each.0 ⨾ skip) (new_switch test new)) same
+            (trimmed_switch a each.2))
+
+    direct_arms : {depth : ℕ} {old written : Arms}
+        → RewritesArms (redirecting_rules it) depth old written
+        → InEachArm (IsNoted it.pointers) old
+        → (new : Arms) × DirectArms holds c old new × AreTrimmed new written
+    direct_arms (rewrite_arm {keys} first rest) noted =
+        let one = direct_body first noted.0 in
+        let others = direct_arms rest noted.1 in
+        (_, in_arm keys one.1 others.1, trimmed_arm one.2 keys others.2)
+    direct_arms (rewrite_otherwise body) noted =
+        let inner = direct_body body noted in (_, in_otherwise inner.1, trimmed_otherwise inner.2)
+
+-- ## The function
+
+some_value : (value : Option Concrete) → is_some value ≡ true → (it : Concrete) × (value ≡ some it)
+some_value none never = absurd (false≢true never)
+some_value (some it) _ = (it, refl)
+
+pub has_values : (c : Context) (terms : Known) → Fits c terms → HasValues c (count_of terms)
+has_values c terms fits index below =
+    some_value (lookup c.environment index) (has_value c terms.1 index fits.nodes below)
+
+pub direct_step : (c : Context) (f : Function) (last : Body)
+    → Starts c.declarations f [] c.environment
+    → IsMadeDirect c (length f.parameters) f.body last
+    → IsStep nothing c f (record f { body = last })
+direct_step c f last starts (it, values, parameters, noted, redirected) =
+    let (body, direct, trimmed) = direct_body it c values redirected noted in
+    let first : IsStep nothing c f (record f { body = body }) = by_a_pass starts (
+      by_devirtualizing body (record {
+        holds = pointees c it.pointers;
+        no_parameter = λ x pointee is_held.
+            let is_later : x < length f.parameters → ⊥ = λ below.
+              none-ne-some pointee
+                (sym (holds_nothing it c values x (parameters x below)) ∙ is_held) in
+            omega only is_later;
+        of_body = direct;
+      })) in
+    let second : IsStep nothing c (record f { body = body }) (record f { body = last }) =
+      by_a_pass first.starts (by_rearranging last (trimmed_rearranges trimmed)) in
+    record { starts = second.starts; derives = derives_then first.derives second.derives }
+
+pub stays_noted :
+    {old new : List Pointer} (it : Statement) → Widens old new → IsNoted old it → IsNoted new it
+stays_noted (assign x rvalue) more noted = more x rvalue noted
+stays_noted (call x _ _) more noted = λ rvalue. more x rvalue (noted rvalue)
+stays_noted (Statement.vector x _) more noted = λ rvalue. more x rvalue (noted rvalue)
+stays_noted (bulk x _ _) more noted = λ rvalue. more x rvalue (noted rvalue)
+stays_noted (with_storage x _ _) more noted = λ rvalue. more x rvalue (noted rvalue)
+stays_noted _ _ _ = tt

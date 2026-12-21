@@ -1,0 +1,558 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operations on the lanes of 16 bytes, as Mid's operations on the two words.
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use result
+from Rattle.lanes_theory.specs.Lemmas.Bits use Each-and, Each-or, Each-xor
+from Rattle.machine.specs.Sizes use format, width
+from Rattle.machine.types use Float, Width
+use Rattle.mid.specs.Floats as Mid
+from Rattle.mid.specs.Lanes use on_lanes
+from Rattle.mid.specs.Ops use bin, compare, compare_floats
+from Rattle.mid.types use BinOp, Cond, FloatCond, FloatOp, LaneOp, VectorOp
+from Rattle.wide_run.specs.Run use Floats
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Options use pair_up
+from RattleLemmas.Floats use convert, from_int
+from RattleLemmas.Lanes use
+    Halves, distance_sums, high_word, interleave_low, join_lanes, lanes, lanewise, low_word,
+    map_lanes, ones_if, pack, pair_sums, product_sums, saturate_signed, saturate_unsigned, sign_mask
+from RattleLemmas.Lists use pick
+from RattleLemmas.Proofs.Lanes.Halves use
+    Halves-byte_product_sums, Halves-distance_sums, Halves-interleave_low, Halves-join_lanes,
+    Halves-lanewise, Halves-map_lanes, Halves-pack, Halves-product_sums, lanes-low_word,
+    lanes_of_words, sign_mask_of_halves
+from RattleLemmas.Proofs.Lanes.Joining use lanes-add, lanewise_alike, sign_mask-lt
+from RattleLemmas.Proofs.Numbers use mul-add-div_of_lt, mul-add-mod_of_lt
+from RattleLemmas.Proofs.Widths use
+    divides_half_word as the-divides_half_word, divides_word as the-divides_word
+from RattleLemmas.Widths use bits, w16, w32, w64, w8, width_of
+from RattleLemmas.Words use
+    shift_left, shift_right, shift_right_signed, sign_bit, sign_extend, truncate, twice,
+    wrapping_add, wrapping_sub
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_or-div-two-pow, bit_or-mod-two-pow,
+    bit_xor-div-two-pow, bit_xor-mod-two-pow
+from native.List use get_or
+from native.Nat use mod-eq_of_lt, mod-mod
+from std.Bool use Bool, cond
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub word : Floats → LaneOp → Width → ℕ → ℕ → ℕ
+word = result
+
+abbrev pub upper : ℕ → ℕ
+upper a = a / 2 ^ 64
+
+abbrev pub Wordwise : Floats → LaneOp → Width → (ℕ → ℕ → ℕ) → Type 0
+Wordwise φ op w g =
+    (a b : ℕ)
+    → a < 2 ^ 128
+    → b < 2 ^ 128
+    → Halves (g a b) (word φ op w a b) (word φ op w (upper a) (upper b))
+
+-- g takes the count first
+abbrev pub Shifts : Floats → LaneOp → Width → (ℕ → ℕ → ℕ) → Type 0
+Shifts φ op w g =
+    (a n : ℕ) → n < 2 ^ 64 → Halves (g n a) (word φ op w a n) (word φ op w (upper a) n)
+
+abbrev pub Packs : Floats → LaneOp → Width → (ℕ → ℕ → ℕ) → Type 0
+Packs φ op w g = (a b : ℕ) → Halves (g a b) (word φ op w a (upper a)) (word φ op w b (upper b))
+
+abbrev pub float_width : Float → Width
+float_width Float.F32 = Width.W32
+float_width Float.F64 = Width.W64
+
+-- the lanes of 32 bits of a, in this order
+abbrev pub arranged : List ℕ → ℕ → ℕ
+arranged order a = join_lanes w32 (pick 0 (lanes 16 w32 a) order)
+
+pub cuts : {v x y : ℕ} → Halves v x y → Halves v (truncate w64 x) (truncate w64 y)
+cuts h = record { low = omega h.low; high = omega h.high }
+
+pub small : (w : Width) → bits (width w) ≤ 64
+small Width.W8 = omega
+small Width.W16 = omega
+small Width.W32 = omega
+small Width.W64 = omega
+
+masked : {v x y : ℕ} (b : ℕ)
+    → Halves v x y
+    → Halves (bit_and v b) (bit_and x (low_word b)) (bit_and y (high_word b))
+masked {v} b h = record {
+  low = bit_and-mod-two-pow 64 v b ∙ ap (λ (z : ℕ). bit_and z (low_word b)) h.low;
+  high =
+      ap (λ (z : ℕ). z % 2 ^ 64) (bit_and-div-two-pow 64 v b)
+      ∙ bit_and-mod-two-pow 64 (upper v) (upper b)
+      ∙ ap (λ (z : ℕ). bit_and z (high_word b)) h.high;
+}
+
+one_product : (x y : ℕ)
+    → lanewise 8 w64 (λ u v. truncate w32 u * truncate w32 v) x y
+      ≡ truncate w64 (truncate w32 x * truncate w32 y)
+unfolding lanes join_lanes
+one_product x y =
+    let e : x % 2 ^ 64 % 2 ^ 32 ≡ x % 2 ^ 32 = omega in
+    let f : y % 2 ^ 64 % 2 ^ 32 ≡ y % 2 ^ 32 = omega in rw (e, f) omega
+
+first_lane : (x y i : ℕ)
+    → i < 4
+    → get_or (lanes 8 w32 x ++ lanes 8 w32 y) (i % 2) 0
+      ≡ get_or (lanes 8 w32 x ++ lanes 8 w32 x) i 0
+unfolding lanes
+first_lane x y zero h = refl
+first_lane x y (suc zero) h = refl
+first_lane x y (suc (suc zero)) h = refl
+first_lane x y (suc (suc (suc zero))) h = refl
+first_lane x y (suc (suc (suc (suc i)))) h = absurd omega
+
+second_lane : (x y i : ℕ)
+    → i < 4
+    → get_or (lanes 8 w32 x ++ lanes 8 w32 y) (2 + i % 2) 0
+      ≡ get_or (lanes 8 w32 y ++ lanes 8 w32 y) i 0
+unfolding lanes
+second_lane x y zero h = refl
+second_lane x y (suc zero) h = refl
+second_lane x y (suc (suc zero)) h = refl
+second_lane x y (suc (suc (suc zero))) h = refl
+second_lane x y (suc (suc (suc (suc i)))) h = absurd omega
+
+-- two functions that are equal give the same list
+pub map_same : {f g : ℕ → ℕ} → ((x : ℕ) → f x ≡ g x) → (xs : List ℕ) → map f xs ≡ map g xs
+map_same same [] = refl
+map_same same (x ∷ xs) = ap₂ (λ (y : ℕ) (ys : List ℕ). y ∷ ys) (same x) (map_same same xs)
+
+-- lanes of half a word each, as two words of lanes at twice the width
+two_doubled : (w : Width) (f : ℕ → ℕ) (x y : ℕ)
+    → bits (width w) ≤ 32
+    → Halves
+        (join_lanes (twice (width w)) (map f (lanes 4 (width w) x ++ lanes 4 (width w) y)))
+        (join_lanes (twice (width w)) (map f (lanes 4 (width w) x)))
+        (join_lanes (twice (width w)) (map f (lanes 4 (width w) y)))
+unfolding lanes
+two_doubled Width.W8 f x y h =
+    Halves-join_lanes w16 (map f (lanes 4 w8 x)) (map f (lanes 4 w8 y)) omega refl refl
+two_doubled Width.W16 f x y h =
+    Halves-join_lanes w32 (map f (lanes 4 w16 x)) (map f (lanes 4 w16 y)) omega refl refl
+two_doubled Width.W32 f x y h =
+    Halves-join_lanes w64 (map f (lanes 4 w32 x)) (map f (lanes 4 w32 y)) omega refl refl
+two_doubled Width.W64 f x y h = absurd omega
+
+-- a function of each lane of a word, at twice the width, is the same on each half of the word
+doubled : (w : Width) (f : ℕ → ℕ) (b : ℕ)
+    → bits (width w) ≤ 32
+    → Halves
+        (join_lanes (twice (width w)) (map f (lanes 8 (width w) b)))
+        (join_lanes (twice (width w)) (map f (lanes 4 (width w) (low_word b))))
+        (join_lanes (twice (width w)) (map f (lanes 4 (width w) (low_word b / 2 ^ 32))))
+doubled w f b h =
+    rw (← lanes-low_word (width w) b (small w),
+        lanes-add 4 (width w) (low_word b) 4 (the-divides_half_word (width w) h))
+      (two_doubled w f (low_word b) (low_word b / 2 ^ 32) h)
+
+one_lane : (v : ℕ) → join_lanes w64 [ v ] ≡ truncate w64 v
+unfolding join_lanes
+one_lane v = omega
+
+-- a function of each half of a word, as two words
+each_half : (f : ℕ → ℕ) (b : ℕ)
+    → Halves
+        (join_lanes w64 (map f (lanes 8 w32 b)))
+        (truncate w64 (f (truncate w32 (low_word b))))
+        (truncate w64 (f (truncate w32 (low_word b / 2 ^ 32))))
+unfolding lanes
+each_half f b =
+    let both = doubled Width.W32 f b omega in
+    record {
+      low = both.low ∙ one_lane (f (truncate w32 (low_word b)));
+      high = both.high ∙ one_lane (f (truncate w32 (low_word b / 2 ^ 32)));
+    }
+
+mod _ (φ : Floats) where
+  -- only the low words of the operands count
+  pub word_of_lem : (op : LaneOp) (w : Width) (a b x y : ℕ)
+      → a % 2 ^ 64 ≡ x
+      → b % 2 ^ 64 ≡ y
+      → word φ op w a b ≡ word φ op w x y
+  word_of_lem op w a b x y e f = rw (← e, ← f, mod-mod a (2 ^ 64), mod-mod b (2 ^ 64))
+
+  pub word_second :
+      (op : LaneOp) (w : Width) (a b y : ℕ) → b % 2 ^ 64 ≡ y → word φ op w a b ≡ word φ op w a y
+  word_second op w a b y e = rw (← e, mod-mod b (2 ^ 64))
+
+  -- ---- lane by lane
+  pub applies : (op : BinOp) (w : Width)
+      → Wordwise φ (LaneOp.Each op) w (lanewise 16 (width w) (bin op (width w)))
+  unfolding on_lanes
+  applies op w a b h k = cuts (Halves-lanewise (width w) (bin op (width w)) a b (small w))
+
+  pub tests : (c : Cond) (w : Width)
+      → Wordwise φ
+          (LaneOp.Test c)
+          w
+          (lanewise 16 (width w) λ x y. ones_if (width w) (compare c (width w) x y))
+  unfolding on_lanes
+  tests c w a b h k = cuts (Halves-lanewise (width w) _ a b (small w))
+
+  pub chooses : (c : Cond) (w : Width)
+      → Wordwise φ
+          (LaneOp.Choose c)
+          w
+          (lanewise 16 (width w) λ x y. cond (compare c (width w) x y) x y)
+  unfolding on_lanes
+  chooses c w a b h k = cuts (Halves-lanewise (width w) _ a b (small w))
+
+  pub multiplies :
+      (w : Width) → Wordwise φ (LaneOp.Each BinOp.Mul) w (lanewise 16 (width w) λ x y. x * y)
+  unfolding bin
+  multiplies w a b h k =
+      rw
+        (lanewise_alike 16 (width w) (λ x y. x * y) (bin BinOp.Mul (width w))
+          (λ x y l m. sym (mod-mod (x * y) (2 ^ bits (width w)))) a b)
+        (applies BinOp.Mul w a b h k)
+
+  pub ands : (w : Width) → Wordwise φ (LaneOp.Each BinOp.And) w bit_and
+  ands w a b h k = record {
+    low = bit_and-mod-two-pow 64 a b ∙ sym (Each-and φ w a b);
+    high =
+        ap (λ (n : ℕ). n % 2 ^ 64) (bit_and-div-two-pow 64 a b)
+        ∙ bit_and-mod-two-pow 64 (upper a) (upper b)
+        ∙ sym (Each-and φ w (upper a) (upper b));
+  }
+
+  pub ors : (w : Width) → Wordwise φ (LaneOp.Each BinOp.Or) w bit_or
+  ors w a b h k = record {
+    low = bit_or-mod-two-pow 64 a b ∙ sym (Each-or φ w a b);
+    high =
+        ap (λ (n : ℕ). n % 2 ^ 64) (bit_or-div-two-pow 64 a b)
+        ∙ bit_or-mod-two-pow 64 (upper a) (upper b)
+        ∙ sym (Each-or φ w (upper a) (upper b));
+  }
+
+  pub xors : (w : Width) → Wordwise φ (LaneOp.Each BinOp.Xor) w bit_xor
+  xors w a b h k = record {
+    low = bit_xor-mod-two-pow 64 a b ∙ sym (Each-xor φ w a b);
+    high =
+        ap (λ (n : ℕ). n % 2 ^ 64) (bit_xor-div-two-pow 64 a b)
+        ∙ bit_xor-mod-two-pow 64 (upper a) (upper b)
+        ∙ sym (Each-xor φ w (upper a) (upper b));
+  }
+
+  pub ands_not :
+      (w : Width) → Wordwise φ (LaneOp.Vector VectorOp.AndNot) w λ a b. bit_and (2 ^ 128 - 1 - a) b
+  unfolding on_lanes
+  ands_not w a b h k =
+      let n = 2 ^ 128 - 1 - a in
+      let q = 2 ^ 64 - 1 - a / 2 ^ 64 % 2 ^ 64 in
+      let r = 2 ^ 64 - 1 - a % 2 ^ 64 in
+      let fits : a / 2 ^ 64 % 2 ^ 64 ≡ a / 2 ^ 64 = mod-eq_of_lt omega in
+      let parts : n ≡ q * 2 ^ 64 + r = omega in
+      let low : n % 2 ^ 64 ≡ r = ap (λ (x : ℕ). x % 2 ^ 64) parts ∙ mul-add-mod_of_lt q omega in
+      let high : n / 2 ^ 64 % 2 ^ 64 ≡ q =
+        ap (λ (x : ℕ). x % 2 ^ 64) (ap (λ (x : ℕ). x / 2 ^ 64) parts ∙ mul-add-div_of_lt q omega)
+        ∙ mod-eq_of_lt omega in
+      cuts (record {
+        low = bit_and-mod-two-pow 64 n b ∙ ap (λ (x : ℕ). bit_and x (low_word b)) low;
+        high =
+            ap (λ (x : ℕ). x % 2 ^ 64) (bit_and-div-two-pow 64 n b)
+            ∙ bit_and-mod-two-pow 64 (upper n) (upper b)
+            ∙ ap (λ (x : ℕ). bit_and x (high_word b)) high;
+      })
+
+  pub multiplies_wide : (w : Width)
+      → Wordwise φ
+          (LaneOp.Vector VectorOp.MulWide)
+          w
+          (lanewise 16 w64 λ x y. truncate w32 x * truncate w32 y)
+  unfolding on_lanes
+  multiplies_wide w a b h k =
+      let both = Halves-lanewise w64 (λ u v. truncate w32 u * truncate w32 v) a b omega in
+      record {
+        low = both.low ∙ one_product (low_word a) (low_word b);
+        high = both.high ∙ one_product (high_word a) (high_word b);
+      }
+
+  pub adds_products : (w : Width) → Wordwise φ (LaneOp.Vector VectorOp.MulAdd) w (product_sums 16)
+  unfolding on_lanes
+  adds_products w a b h k = cuts (Halves-product_sums a b)
+
+  pub adds_byte_products : (w : Width)
+      → Wordwise φ (LaneOp.Vector VectorOp.MulAddBytes) w λ a b. join_lanes w16 (
+          map (saturate_signed w16) (
+            map (truncate w32) (
+              pair_sums
+                (pair_up (λ x y. x * sign_extend w8 w32 y) (lanes 16 w8 a) (lanes 16 w8 b)))))
+  unfolding on_lanes
+  adds_byte_products w a b h k = cuts (Halves-byte_product_sums a b)
+
+  pub adds_distances : (w : Width) → Wordwise φ (LaneOp.Vector VectorOp.SumAbs) w (distance_sums 16)
+  unfolding on_lanes
+  adds_distances w a b h k = cuts (Halves-distance_sums a b)
+
+  pub converts : (w : Width)
+      → Wordwise φ
+          (LaneOp.Vector VectorOp.IntToFloat)
+          w
+          λ a b. map_lanes 16 w32 (from_int binary32 w32) b
+  unfolding on_lanes
+  converts w a b h k = cuts (Halves-map_lanes w32 (from_int binary32 w32) b omega)
+
+  pub adds_clamped : (w : Width)
+      → Wordwise φ
+          (LaneOp.Vector VectorOp.AddClamped)
+          w
+          (lanewise 16 (width w) λ x y. min (x + y) (2 ^ bits (width w) - 1))
+  unfolding on_lanes
+  adds_clamped w a b h k = cuts (Halves-lanewise (width w) _ a b (small w))
+
+  pub subtracts_clamped : (w : Width)
+      → Wordwise φ (LaneOp.Vector VectorOp.SubClamped) w (lanewise 16 (width w) λ x y. x - y)
+  unfolding on_lanes
+  subtracts_clamped w a b h k = cuts (Halves-lanewise (width w) _ a b (small w))
+
+  pub adds_clamped_signed : (w : Width)
+      → Wordwise φ (LaneOp.Vector VectorOp.AddClampedSigned) w (
+          lanewise 16 (width w) λ x y. saturate_signed (width w) (
+            wrapping_add
+              (twice (width w))
+              (sign_extend (width w) (twice (width w)) x)
+              (sign_extend (width w) (twice (width w)) y)))
+  unfolding on_lanes
+  adds_clamped_signed w a b h k = cuts (Halves-lanewise (width w) _ a b (small w))
+
+  pub subtracts_clamped_signed : (w : Width)
+      → Wordwise φ (LaneOp.Vector VectorOp.SubClampedSigned) w (
+          lanewise 16 (width w) λ x y. saturate_signed (width w) (
+            wrapping_sub
+              (twice (width w))
+              (sign_extend (width w) (twice (width w)) x)
+              (sign_extend (width w) (twice (width w)) y)))
+  unfolding on_lanes
+  subtracts_clamped_signed w a b h k = cuts (Halves-lanewise (width w) _ a b (small w))
+
+  pub multiplies_high_signed : (w : Width)
+      → Wordwise φ (LaneOp.Vector VectorOp.MulHighSigned) w (
+          lanewise 16 (width w) λ x y.
+            sign_extend (width w) (twice (width w)) x
+            * sign_extend (width w) (twice (width w)) y
+            / 2 ^ bits (width w))
+  unfolding on_lanes
+  multiplies_high_signed w a b h k = cuts (Halves-lanewise (width w) _ a b (small w))
+
+  pub takes_magnitudes : (w : Width)
+      → Wordwise φ (LaneOp.Vector VectorOp.Magnitude) w λ a b.
+        map_lanes 16 (width w) (λ x. cond (sign_bit (width w) x) (2 ^ bits (width w) - x) x) b
+  unfolding on_lanes
+  takes_magnitudes w a b h k = cuts (Halves-map_lanes (width w) _ b (small w))
+
+  -- ---- floats. g is the processor's operation, which agrees with Mid's on patterns of the format.
+  pub computes : (o : FloatOp) (f : Float) (g : ℕ → ℕ → ℕ)
+      → ((x y : ℕ)
+          → x < 2 ^ bits (width_of (format f))
+          → y < 2 ^ bits (width_of (format f))
+          → g x y ≡ Mid.arith φ o (format f) x y)
+      → Wordwise φ (LaneOp.Float o) (float_width f) (lanewise 16 (width_of (format f)) g)
+  unfolding on_lanes
+  computes o Float.F32 g same a b h k =
+      rw
+        (lanewise_alike 16 w32 g (Mid.arith φ o (format Float.F32))
+          (λ x y l m. ap (truncate w32) (same x y l m)) a b)
+        (cuts (Halves-lanewise w32 (Mid.arith φ o (format Float.F32)) a b omega))
+  computes o Float.F64 g same a b h k =
+      rw
+        (lanewise_alike 16 w64 g (Mid.arith φ o (format Float.F64))
+          (λ x y l m. ap (truncate w64) (same x y l m)) a b)
+        (cuts (Halves-lanewise w64 (Mid.arith φ o (format Float.F64)) a b omega))
+
+  pub floats_to_ints : (g : ℕ → ℕ)
+      → ((x : ℕ) → g x ≡ Mid.to_int φ binary32 w32 x)
+      → Wordwise φ (LaneOp.Vector VectorOp.FloatToInt) Width.W32 λ a b. map_lanes 16 w32 g b
+  unfolding on_lanes
+  floats_to_ints g same a b h k =
+      rw (ap (join_lanes w32) (map_same same (lanes 16 w32 b)))
+        (cuts (Halves-map_lanes w32 (Mid.to_int φ binary32 w32) b omega))
+
+  pub compares : (c : FloatCond) (f : Float)
+      → Wordwise φ (LaneOp.FloatTest c) (float_width f) (
+          lanewise 16
+            (width_of (format f))
+            λ x y. ones_if (width_of (format f)) (compare_floats c (format f) x y))
+  unfolding on_lanes
+  compares c Float.F32 a b h k = cuts (Halves-lanewise w32 _ a b omega)
+  compares c Float.F64 a b h k = cuts (Halves-lanewise w64 _ a b omega)
+
+  pub chooses_floats : (g : Bool) (f : Float)
+      → Wordwise φ (LaneOp.FloatChoose g) (float_width f) (
+          lanewise 16
+            (width_of (format f))
+            λ x y. cond (compare_floats FloatCond.Lt (format f) (cond g y x) (cond g x y)) x y)
+  unfolding on_lanes
+  chooses_floats g Float.F32 a b h k = cuts (Halves-lanewise w32 _ a b omega)
+  chooses_floats g Float.F64 a b h k = cuts (Halves-lanewise w64 _ a b omega)
+
+  -- ---- shifts
+  pub Shifts-shl : (w : Width)
+      → Shifts φ
+          (LaneOp.Vector VectorOp.Shl)
+          w
+          λ n. map_lanes 16 (width w) λ x. shift_left (width w) x n
+  unfolding on_lanes
+  Shifts-shl w a n h =
+      rw (mod-eq_of_lt h)
+        (cuts (Halves-map_lanes (width w) (λ x. shift_left (width w) x n) a (small w)))
+
+  pub Shifts-shr : (w : Width)
+      → Shifts φ
+          (LaneOp.Vector VectorOp.Shr)
+          w
+          λ n. map_lanes 16 (width w) λ x. shift_right (width w) x n
+  unfolding on_lanes
+  Shifts-shr w a n h =
+      rw (mod-eq_of_lt h)
+        (cuts (Halves-map_lanes (width w) (λ x. shift_right (width w) x n) a (small w)))
+
+  pub Shifts-sar : (w : Width)
+      → Shifts φ
+          (LaneOp.Vector VectorOp.Sar)
+          w
+          λ n. map_lanes 16 (width w) λ x. shift_right_signed (width w) x n
+  unfolding on_lanes
+  Shifts-sar w a n h =
+      rw (mod-eq_of_lt h)
+        (cuts (Halves-map_lanes (width w) (λ x. shift_right_signed (width w) x n) a (small w)))
+
+  pub shifts_and : (left : Bool) (n : ℕ) (w : Width)
+      → Wordwise φ (LaneOp.ShiftAnd left n) w λ a b.
+        bit_and
+          (map_lanes 16
+            (width w)
+            (λ x. cond left (shift_left (width w) x n) (shift_right (width w) x n))
+            a)
+          b
+  unfolding on_lanes
+  shifts_and left n w a b h k = cuts (masked b (Halves-map_lanes (width w) _ a (small w)))
+
+  -- ---- across the words
+  pub zips : (w : Width)
+      → bits (width w) ≤ 32
+      → (a b : ℕ)
+      → Halves
+          (interleave_low 16 (width w) a b)
+          (word φ (LaneOp.Vector VectorOp.ZipLow) w a b)
+          (word φ (LaneOp.Vector VectorOp.ZipHigh) w a b)
+  unfolding on_lanes
+  zips w h a b = cuts (Halves-interleave_low (width w) a b h)
+
+  pub Packs-unsigned : (w : Width)
+      → bits (width w) ≤ 32
+      → Packs φ (LaneOp.Vector VectorOp.Pack) w (pack 16 (width w) (saturate_unsigned (width w)))
+  unfolding on_lanes
+  Packs-unsigned w h a b = cuts (Halves-pack (width w) (saturate_unsigned (width w)) a b h)
+
+  pub Packs-signed : (w : Width)
+      → bits (width w) ≤ 32
+      → Packs φ
+          (LaneOp.Vector VectorOp.PackSigned)
+          w
+          (pack 16 (width w) (saturate_signed (width w)))
+  unfolding on_lanes
+  Packs-signed w h a b = cuts (Halves-pack (width w) (saturate_signed (width w)) a b h)
+
+  pub picks : (i j k l : ℕ) (w : Width) (a : ℕ)
+      → Halves
+          (arranged [ i, j, k, l ] a)
+          (word φ (LaneOp.Pick i j) w a (upper a))
+          (word φ (LaneOp.Pick k l) w a (upper a))
+  unfolding on_lanes
+  picks i j k l w a =
+      let four = lanes 8 w32 (low_word a) ++ lanes 8 w32 (high_word a) in
+      rw (lanes_of_words w32 a omega)
+        (cuts (Halves-join_lanes w32 (pick 0 four [ i, j ]) (pick 0 four [ k, l ]) omega refl refl))
+
+  -- a choice from a word and itself is a choice from the first of any two, or from the second
+  pub picks_first : (i j : ℕ) (w : Width) (a b : ℕ)
+      → i < 4
+      → j < 4
+      → word φ (LaneOp.Pick (i % 2) (j % 2)) w a b ≡ word φ (LaneOp.Pick i j) w a a
+  unfolding on_lanes
+  picks_first i j w a b p q =
+      ap₂ (λ (x y : ℕ). truncate w64 (join_lanes w32 [ x, y ]))
+        (first_lane (low_word a) (low_word b) i p) (first_lane (low_word a) (low_word b) j q)
+
+  pub picks_second : (i j : ℕ) (w : Width) (a b : ℕ)
+      → i < 4
+      → j < 4
+      → word φ (LaneOp.Pick (2 + i % 2) (2 + j % 2)) w a b ≡ word φ (LaneOp.Pick i j) w b b
+  unfolding on_lanes
+  picks_second i j w a b p q =
+      ap₂ (λ (x y : ℕ). truncate w64 (join_lanes w32 [ x, y ]))
+        (second_lane (low_word a) (low_word b) i p) (second_lane (low_word a) (low_word b) j q)
+
+  -- the word and its mate that one instruction makes of the low word of b
+  pub extends : (w : Width)
+      → bits (width w) ≤ 32
+      → (x y b : ℕ)
+      → Halves
+          (join_lanes
+            (twice (width w))
+            (map (sign_extend (width w) (twice (width w))) (lanes 8 (width w) b)))
+          (word φ (LaneOp.Vector VectorOp.ExtendLow) w x b)
+          (word φ (LaneOp.Vector VectorOp.ExtendHigh) w y b)
+  unfolding on_lanes
+  extends w h x y b = cuts (doubled w _ b h)
+
+  pub spreads : (w : Width) (x y b : ℕ)
+      → Halves
+          (join_lanes (width w) (map (λ _. b) (lanes 16 (width w) 0)))
+          (word φ (LaneOp.Vector VectorOp.SpreadLow) w x b)
+          (word φ (LaneOp.Vector VectorOp.SpreadHigh) w y b)
+  unfolding on_lanes join_lanes lanes
+  spreads Width.W8 x y b = record { low = omega; high = omega }
+  spreads Width.W16 x y b = record { low = omega; high = omega }
+  spreads Width.W32 x y b = record { low = omega; high = omega }
+  spreads Width.W64 x y b = record { low = omega; high = omega }
+
+  pub widens_floats : (w : Width) (x y b : ℕ)
+      → Halves
+          (join_lanes w64 (map (convert binary64) (lanes 8 w32 b)))
+          (word φ (LaneOp.Vector VectorOp.WidenFloatLow) w x b)
+          (word φ (LaneOp.Vector VectorOp.WidenFloatHigh) w y b)
+  unfolding on_lanes
+  widens_floats w x y b = cuts (each_half (convert binary64) b)
+
+  pub ints_to_doubles : (w : Width) (x y b : ℕ)
+      → Halves
+          (join_lanes w64 (map (from_int binary64 w32) (lanes 8 w32 b)))
+          (word φ (LaneOp.Vector VectorOp.IntToDoubleLow) w x b)
+          (word φ (LaneOp.Vector VectorOp.IntToDoubleHigh) w y b)
+  unfolding on_lanes
+  ints_to_doubles w x y b = cuts (each_half (from_int binary64 w32) b)
+
+  -- one word that one instruction makes of both words of t
+  pub narrows_floats : (w : Width) (t : ℕ)
+      → low_word (join_lanes w32 (map (convert binary32) (lanes 16 w64 t)))
+        ≡ word φ (LaneOp.Vector VectorOp.NarrowFloats) w t (upper t)
+  unfolding on_lanes lanes
+  narrows_floats w t = refl
+
+  pub doubles_to_ints : (g : ℕ → ℕ)
+      → ((x : ℕ) → g x ≡ Mid.to_int φ binary64 w32 x)
+      → (w : Width) (t : ℕ)
+      → low_word (join_lanes w32 (map g (lanes 16 w64 t)))
+        ≡ word φ (LaneOp.Vector VectorOp.DoublesToInts) w t (upper t)
+  unfolding on_lanes lanes
+  doubles_to_ints g same w t =
+      ap₂ (λ (x y : ℕ). low_word (join_lanes w32 [ x, y ])) (same (low_word t)) (same (high_word t))
+
+  pub tops : (w : Width) (a : ℕ)
+      → sign_mask 16 (width w) a ≡ word φ (LaneOp.Vector VectorOp.Tops) w a (upper a)
+  unfolding on_lanes
+  tops w a =
+      let few : sign_mask 16 (width w) a % 2 ^ 64 ≡ sign_mask 16 (width w) a =
+        omega (sign_mask-lt 16 (width w) a) in
+      sym few
+      ∙ ap (λ (n : ℕ). n % 2 ^ 64)
+          (sign_mask_of_halves 8 (width w) a (the-divides_word (width w) (small w)))

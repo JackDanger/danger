@@ -1,0 +1,168 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The notation of `Grammar`. In `is f ~ "(" · x ~ ")"`, the tokens are skipped and the value is `f x`.
+-- A choice takes its first branch whose test holds, and nothing backtracks. So an input has one tree.
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from Rattle.base.specs.Text use Text
+from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES
+from Rattle.syntax.specs.Ast use Ast, Sort, to_many
+from Rattle.syntax.specs.Input use Input, group_len, joined, past, take_bytes
+from Rattle.syntax.specs.Lookahead use
+    Test, at, at_block, at_byte, at_list_end, next, next_token, non, spelled, token_len, ◌and◌
+from Rattle.syntax.types use CloseFragment, token-TokenKind as TokenKind
+from RattleLanguage.Options use is_some
+from RattleLemmas.Options use and_then
+from RattleLemmas.Tests use if◌then◌else◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, get_or, none as None, some as Some
+
+-- It reads a value off the start of an input, and gives the rest.
+abbrev pub Reader : Type 0 → Type 0
+Reader A = Input → Option (A × Input)
+
+-- All recursion goes through these, so that `Grammar.within` can count its depth.
+pub record Inner : Type 0 where
+  pub type : Reader (Ast Sort.type)
+  pub trait : Reader (Ast Sort.path)
+  pub alternative : Reader (Ast Sort.pat)
+  pub operand : (lowest : ℕ) (structs : Bool) → Reader (Ast Sort.expr)
+  pub block_like : Reader (Ast Sort.expr)
+  pub else_block : Reader (Ast (Sort.many Sort.statement))
+  pub import : Reader (Ast Sort.import)
+  pub members : Reader (Ast (Sort.many Sort.item))
+
+abbrev pub Rule : Type 0 → Type 0
+Rule A = Inner → Reader A
+
+mod _ {A : Type 0} where
+  abbrev pub is : A → Rule A
+  is value inner input = Some (value, input)
+
+  abbrev pub fail : Rule A
+  fail inner input = None
+
+  abbrev pub when : Test → Rule A → Test × Rule A
+  when test rule = (test, rule)
+
+  abbrev pub with_next : (TokenKind → Rule A) → Rule A
+  with_next rule inner input = rule (next_token input) inner input
+
+infixl 10 ◌>>=◌
+abbrev pub ◌>>=◌ : {A B : Type 0} → Rule A → (A → Rule B) → Rule B
+◌>>=◌ rule more inner input = and_then (λ found. more found.0 inner found.1) (rule inner input)
+
+infixr 5 ◌∣◌
+abbrev pub ◌∣◌ : {A : Type 0} → Test × Rule A → Rule A → Rule A
+◌∣◌ branch otherwise inner input =
+    if branch.0 input then branch.1 inner input else otherwise inner input
+
+infixl 20 ◌·◌
+abbrev pub ◌·◌ : {A B : Type 0} → Rule (A → B) → Rule A → Rule B
+◌·◌ rule part = rule >>= λ f. part >>= λ x. is (f x)
+
+-- This part's value is dropped.
+infixl 20 ◌<·◌
+abbrev pub ◌<·◌ : {A B : Type 0} → Rule A → Rule B → Rule A
+◌<·◌ rule part = rule >>= λ value. part >>= λ _. is value
+
+abbrev pub just : {A : Type 0} → Rule (A → A)
+just = is λ value. value
+
+abbrev pub only_if : Test → Rule Text
+only_if test = when test (is []) ∣ fail
+
+-- Tokens
+
+abbrev pub pieces : (len : Input → ℕ) → Rule Input
+pieces len inner input = Some (take_bytes (len input) input, past (len input) input)
+
+abbrev pub bytes : (len : Input → ℕ) → Rule Text
+bytes len inner input = Some (joined (take_bytes (len input) input), past (len input) input)
+
+abbrev pub any_token : Rule Text
+any_token = bytes token_len
+
+abbrev pub its_kind : Rule TokenKind
+its_kind = with_next is <· any_token
+
+abbrev pub token : Test → Rule Text
+token test = when test any_token ∣ fail
+
+infixl 20 ◌~◌
+abbrev pub ◌~◌ : {A : Type 0} → Rule A → String → Rule A
+◌~◌ rule spelling = rule <· token (next spelling)
+
+-- A branch that starts with this token.
+infix 8 ◌⇒◌
+abbrev pub ◌⇒◌ : {A : Type 0} → String → Rule A → Test × Rule A
+◌⇒◌ spelling rule = when (next spelling) (any_token >>= λ _. rule)
+
+-- One for what a macro's variable stands for, between its brackets.
+abbrev pub fragment : {A : Type 0} (bracket : TokenKind) → Rule A → Test × Rule A
+fragment bracket rule = when (at bracket) (any_token >>= λ _. rule <· token (at CloseFragment))
+
+-- One that starts with this byte, which may be half of a token such as `>>` or `&&`.
+infix 8 ◌⇛◌
+abbrev pub ◌⇛◌ : {A : Type 0} → ℕ → Rule A → Test × Rule A
+◌⇛◌ byte rule = when (at_byte byte) (bytes (λ _. 1) >>= λ _. rule)
+
+-- All from a `{` to its `}`.
+abbrev pub braced : (len : Input → Option ℕ) → Rule Input
+braced len =
+    when (at_block and λ input. is_some (len input)) (pieces λ input. get_or (len input) 0) ∣ fail
+
+-- A part whose length is given by a function, which may fail.
+abbrev pub measured : (len : Input → Option ℕ) → Rule Input
+measured len = when (λ input. is_some (len input)) (pieces λ input. get_or (len input) 0) ∣ fail
+
+-- All from any bracket to the one that closes it.
+abbrev pub group : Rule Input
+group = measured group_len
+
+abbrev pub flag : String → Rule Bool
+flag spelling = spelling ⇒ is true ∣ is false
+
+abbrev pub maybe_token : Test → Rule (Option Text)
+maybe_token test = when test (is Some · any_token) ∣ is None
+
+abbrev pub optional : {s : Sort} → String → Rule (Ast s) → Rule (Ast (Sort.maybe s))
+optional spelling rule = spelling ⇒ is Ast.some · rule ∣ is Ast.none
+
+-- Repetition. Each round reads a byte, so a file ends before `MAX_FILE_BYTES` rounds run out.
+
+unfoldable pub repeat : {A : Type 0} (limit : ℕ) (stop : Test) → Rule A → Rule (List A)
+repeat zero stop rule inner input = None
+repeat (suc limit) stop rule inner input =
+    (when stop (is []) ∣ rule >>= λ first. repeat limit stop rule >>= λ rest. is (first ∷ rest))
+      inner input
+
+unfoldable pub extend : {A : Type 0} (limit : ℕ) (stop : Test) → (A → Rule A) → A → Rule A
+extend zero stop step value inner input = None
+extend (suc limit) stop step value inner input =
+    (when stop (is value) ∣ step value >>= extend limit stop step) inner input
+
+-- While the test holds, each step extends the value, as `+ c` extends `a + b`.
+abbrev pub chain : {A : Type 0} → Test → (step : A → Rule A) → A → Rule A
+chain test = extend MAX_FILE_BYTES (non test)
+
+abbrev pub until : {s : Sort} → Test → Rule (Ast s) → Rule (Ast (Sort.many s))
+until stop rule = is to_many · repeat MAX_FILE_BYTES stop rule
+
+abbrev pub while : {s : Sort} → Test → Rule (Ast s) → Rule (Ast (Sort.many s))
+while test = until (non test)
+
+-- The separator after a list's element. The last element needs none.
+abbrev pub separator : String → (stop : Test) → Rule Text
+separator spelling stop = spelling ⇒ is [] ∣ only_if stop
+
+-- `a, b)` or `a, b,)`
+abbrev pub list : {s : Sort} → Rule (Ast s) → (closer : String) → Rule (Ast (Sort.many s))
+list rule closer =
+    until (at_list_end (spelled closer)) (rule <· separator "," (next closer)) ~ closer
+
+-- The `:: b :: c` of `a :: b :: c`.
+abbrev pub each_after : {s : Sort} → String → Rule (Ast s) → Rule (Ast (Sort.many s))
+each_after spelling rule = while (next spelling) (just <· any_token · rule)

@@ -1,0 +1,664 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How one thread's moves keep the invariant.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Ledger
+from RattleBehavior.Budget use Resource, usage_after
+from RattleDenotation.Operations use Request, RequestAnswer, on_world
+from RattleDenotation.Platform use Event, calls_in
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use at_builtin
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Simulation use
+    HoldsTables, InSync, IsValid, State, Synchronizes, TablesGrow, after_step, synchronizes
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use running
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory, ThreadId
+from RattleThreads.Buffers use Buffered, assigned
+from RattleThreads.Build use Region, setting_of, source_in
+from RattleThreads.Machine use Process, Task, with_task
+from RattleThreads.Proofs.Foresight use Tags
+from RattleThreads.Proofs.Forward use IsRecent, no_stretch
+from RattleThreads.Proofs.Protocol use Spare
+from RattleThreads.Proofs.SharingLaws use
+    IsDefined, Local, OnceRenewed, Picture, PlainLaws, SyncLaws, Whole, renewed, with_local
+from RattleThreads.Proofs.Steps.Accounts use
+    Affords, Balances, Excuses, affords_nothing, in_advance, in_arrears, leftovers, owed_for,
+    still_balances
+from RattleThreads.Proofs.Steps.Invariant use
+    Behaves, Books, Core, Delay, Ghost, IsIn, IsShorter, Premises, Scene, Slice, WereBuilt,
+    local_of, scene_of, slice_of, whole_of, with_bytes
+from RattleThreads.Proofs.Steps.Mir use
+    Does, Leads, StaysSafe, does_lead, leads_then, request_is_defined, stays_safe
+from RattleThreads.Proofs.Steps.Owing use
+    Owes, OwesNoMore, StaysAway, owed_by, owes_less, owes_nothing
+from RattleThreads.Proofs.Steps.Sleepers use is_awake, naps_of, no_naps
+from RattleTrees.Node use ret
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  pub assigned_here :
+      (table : ThreadId → A) (id : ThreadId) (new : A) → assigned table id new id ≡ new
+  assigned_here table id new =
+      ap (λ test. cond test new (table id)) ((eqb-eq-true_iff id id).1 refl)
+
+  pub assigned_elsewhere : (table : ThreadId → A) (id : ThreadId) (new : A) (other : ThreadId)
+      → ¬ (other ≡ id)
+      → assigned table id new other ≡ table other
+  assigned_elsewhere table id new other differs =
+      ap (λ test. cond test new (table other)) ((eqb-eq-false_iff other id).1 differs)
+
+  pub set_here : (list : List A) (id : ℕ) (old new : A)
+      → get_elem? list id ≡ some old
+      → get_elem? (set list id new) id ≡ some new
+  set_here [] _ old _ found = absurd (none-ne-some old found)
+  set_here (_ ∷ _) zero _ _ _ = refl
+  set_here (_ ∷ rest) (suc id) old new found = set_here rest id old new found
+
+  pub set_elsewhere : (list : List A) (id other : ℕ) (new : A)
+      → ¬ (other ≡ id)
+      → get_elem? (set list id new) other ≡ get_elem? list other
+  set_elsewhere [] _ _ _ _ = refl
+  set_elsewhere (_ ∷ _) zero zero _ differs = absurd (differs refl)
+  set_elsewhere (_ ∷ _) zero (suc _) _ _ = refl
+  set_elsewhere (_ ∷ _) (suc _) zero _ _ = refl
+  set_elsewhere (_ ∷ rest) (suc id) (suc other) new differs =
+      set_elsewhere rest id other new λ same. differs (ap suc same)
+
+mod _ {processor : Processor} (given : Premises processor) (id : ThreadId) where
+  abbrev pub GhostLeads : Tags → (moved : Bool) (before after : Ghost processor) → Type 0
+  GhostLeads tags moved before after =
+      Leads (source_in given.build) (IsRecent tags) id moved (running before.threads before.world)
+        before.used (running after.threads after.world) after.used
+
+  -- Only this thread's part changes.
+  pub record Moves (tags : Tags) (moved : Bool) (before after : Ghost processor) : Type 0 where
+    pub leads : GhostLeads tags moved before after
+    pub others : (other : ThreadId) → ¬ (other ≡ id) → slice_of after other ≡ slice_of before other
+    pub owes : OwesNoMore (before.spares id) (after.spares id)
+
+  pub no_moves : (tags : Tags) (ghost : Ghost processor) → Moves tags false ghost ghost
+  no_moves _ _ = record {
+    leads = ([], no_stretch, λ never. never);
+    others = λ _ _. refl;
+    owes = λ _ same. same;
+  }
+
+  pub moves_then : {tags : Tags} {a b : Bool} {first middle last : Ghost processor}
+      → Moves tags a first middle
+      → Moves tags b middle last
+      → Moves tags (a || b) first last
+  moves_then {tags} {a} {b} one two = record {
+    leads = leads_then (source_in given.build) (IsRecent tags) id a b one.leads two.leads;
+    others = λ other differs. two.others other differs ∙ one.others other differs;
+    owes = λ part found. one.owes part (two.owes part found);
+  }
+
+  pub record Inside (scene : Scene) (ghost : Ghost processor) (region : Region) (spare : Spare)
+      (now : State processor) : Type 0 where
+    pub books : Books given scene.count scene.trace scene.ledger ghost
+    pub shared : given.Shared (whole_of scene ghost)
+    pub is_in : IsIn (slice_of ghost id) region spare now
+
+  abbrev pub IsAwake : Ghost processor → Type 0
+  IsAwake ghost = naps_of id ghost.world.sleepers ≡ no_naps
+
+  abbrev pub stepped : Ghost processor → (before after : Thread) → World → Ghost processor
+  stepped ghost before after world = record ghost {
+    threads = set ghost.threads id after;
+    world = world;
+    used = usage_after given.build.source.config (some (id, before)) ghost.used;
+    frames = assigned ghost.frames id (frames_after before (ghost.frames id));
+  }
+
+  mod _ {count : ℕ} {ledger : Ledger} {trace : List Event} {ghost : Ghost processor}
+      (books : Books given count trace ledger ghost) where
+    pub same_calls_of : {new : List Event} → new ≡ ghost.world.trace → calls_in new ≡ trace
+    same_calls_of same = ap calls_in same ∙ books.same_trace
+
+    pub same_refusals_of : {new : List Event} {thread : Thread} {spare : Spare}
+        → new ≡ ghost.world.trace
+        → Affords given.build.source.config id ledger ledger new thread spare spare
+    same_refusals_of same =
+        affords_nothing given.build.source.config
+          (subst (Excuses given.build.source.config ledger) (sym same) books.few_failures)
+
+    pub books_after_step :
+        (before : Thread) (threads : List Thread) (world : World) (new_count : ℕ)
+        (new_ledger : Ledger) (spares : ThreadId → Option Spare)
+        → StaysSafe (source_in given.build) (running threads world)
+        → length threads ≡ new_count
+        → Excuses given.build.source.config new_ledger world.trace
+        → Balances given.build.source.config new_ledger threads
+            (stepped ghost before before world).used
+            spares ghost.kept
+        → Books given new_count
+            (calls_in world.trace)
+            new_ledger
+            (record (stepped ghost before before world) { threads = threads; spares = spares })
+    books_after_step before threads world new_count new_ledger spares safe same_count counted
+          balanced =
+        record {
+          is_safe = safe;
+          same_count = same_count;
+          same_trace = refl;
+          few_failures = counted;
+          balances = balanced;
+          tables_built = books.tables_built;
+          own_tables_built = books.own_tables_built;
+        }
+
+    pub balances_after_step :
+        {before : Thread} {spare new_spare : Spare} {new_ledger : Ledger} {events : List Event}
+        (after : Thread)
+        → get_elem? ghost.threads id ≡ some before
+        → ghost.spares id ≡ some spare
+        → Affords given.build.source.config id ledger new_ledger events before spare new_spare
+        → Balances given.build.source.config new_ledger
+            (set ghost.threads id after)
+            (stepped ghost before after ghost.world).used
+            (assigned ghost.spares id (some new_spare))
+            ghost.kept
+    balances_after_step {before} {spare} {new_spare} {new_ledger} after found had affords =
+        still_balances given.build.source.config books.balances id before (some spare)
+          (some new_spare) new_ledger (set ghost.threads id after)
+          (stepped ghost before after ghost.world).used ghost.kept found had
+          (length-set ghost.threads id after) (λ other. set_elsewhere ghost.threads id other after)
+          (λ resource. omega (affords.paid resource)) omega (omega only affords.tries)
+          books.balances.has_spawned
+
+    pub takes_step :
+        (tags : Tags) {before after : Thread} {world : World} {spare : Spare} (new_spare : Spare)
+        (new_ledger : Ledger)
+        → Does (source_in given.build) (IsRecent tags) id ghost.world before after world
+        → get_elem? ghost.threads id ≡ some before
+        → ghost.spares id ≡ some spare
+        → IsAwake ghost
+        → Affords given.build.source.config id ledger new_ledger world.trace before spare new_spare
+        → let later = record (stepped ghost before after world) {
+          spares = assigned ghost.spares id (some new_spare);
+        } in
+          Books given count (calls_in world.trace) new_ledger later
+          × GhostLeads tags true ghost later
+          × ((other : ThreadId)
+              → ¬ (other ≡ id)
+              → slice_of later other
+                ≡ record (slice_of ghost other) { naps = naps_of other world.sleepers })
+    takes_step tags {before} {after} {world} new_spare new_ledger does found had awake affords =
+        let leads =
+          does_lead (source_in given.build) given.is_x86 ghost.threads ghost.world id
+            (is_awake id ghost.world awake) (IsRecent tags) ghost.used does found in
+        (books_after_step before (set ghost.threads id after) world count new_ledger
+            (assigned ghost.spares id (some new_spare))
+            (stays_safe (source_in given.build) (IsRecent tags) leads.1 books.is_safe)
+            (length-set ghost.threads id after ∙ books.same_count) affords.excused
+            (balances_after_step after found had affords),
+          leads,
+          λ other differs i. record (slice_of ghost other) {
+            thread = set_elsewhere ghost.threads id other after differs i;
+            frames =
+                assigned_elsewhere ghost.frames id (frames_after before (ghost.frames id)) other
+                  differs i;
+            spare = assigned_elsewhere ghost.spares id (some new_spare) other differs i;
+            naps = naps_of other world.sleepers;
+          })
+
+    -- The thread asks for something while its MIR stands still.
+    pub sets_spare :
+        (tags : Tags) {thread : Thread} {spare : Spare} (new_spare : Option Spare) (kept : ℕ → Bool)
+        → get_elem? ghost.threads id ≡ some thread
+        → ghost.spares id ≡ some spare
+        → (new_ledger : Ledger) → Excuses given.build.source.config new_ledger ghost.world.trace
+        → ((resource : Resource)
+            → new_ledger.asked resource
+                + owed_for kept resource
+                + in_arrears id new_spare resource
+                + in_advance given.build.source.config (some thread) (some spare) resource
+              ≤ ledger.asked resource
+                + owed_for ghost.kept resource
+                + in_arrears id (some spare) resource
+                + in_advance given.build.source.config (some thread) new_spare resource)
+        → leftovers new_spare ≤ length ghost.threads - 1
+        → ((index : ℕ) → kept index ≡ true → 1 < length ghost.threads)
+        → owed_by new_spare ≡ none
+        → let after = record ghost { spares = assigned ghost.spares id new_spare; kept = kept } in
+          Books given count trace new_ledger after × Moves tags false ghost after
+    sets_spare tags {thread} {spare} new_spare kept found had new_ledger excused affords few_left
+          has_spawned owes_none =
+        (record {
+          is_safe = books.is_safe;
+          same_count = books.same_count;
+          same_trace = books.same_trace;
+          few_failures = excused;
+          balances =
+              still_balances given.build.source.config books.balances id thread (some spare)
+                new_spare new_ledger ghost.threads ghost.used kept found had refl (λ _ _. refl)
+                (λ resource. omega (affords resource,
+                  ap (λ it. in_advance given.build.source.config it new_spare resource) found))
+                omega (omega only few_left) has_spawned;
+          tables_built = books.tables_built;
+          own_tables_built = books.own_tables_built;
+        },
+          record {
+            leads = ([], no_stretch, λ never. never);
+            others = λ other differs i. record (slice_of ghost other) {
+              spare = assigned_elsewhere ghost.spares id new_spare other differs i;
+            };
+            owes = owes_nothing (ap owed_by (assigned_here ghost.spares id new_spare) ∙ owes_none);
+          })
+
+    pub sets_local : (tags : Tags) (new : Option (Local processor)) (tables : processor.Tables)
+        → WereBuilt given tables
+        → ((own : Local processor) → new ≡ some own → WereBuilt given own.tables)
+        → let after = record ghost { locals = assigned ghost.locals id new; tables = tables } in
+          Books given count trace ledger after × Moves tags false ghost after
+    sets_local tags new tables built own_built =
+        (record {
+          is_safe = books.is_safe;
+          same_count = books.same_count;
+          same_trace = books.same_trace;
+          few_failures = books.few_failures;
+          balances = books.balances;
+          tables_built = built;
+          own_tables_built = λ other own found.
+              by_equality other id
+                (λ same. own_built own (
+                  sym (assigned_here ghost.locals id new)
+                  ∙ ap (assigned ghost.locals id new) (sym same)
+                  ∙ found))
+                λ differs.
+                  books.own_tables_built other own
+                    (sym (assigned_elsewhere ghost.locals id new other differs) ∙ found);
+        },
+          record {
+            leads = ([], no_stretch, λ never. never);
+            others = λ other differs.
+                ap (λ own. record (slice_of ghost other) { own = own })
+                  (assigned_elsewhere ghost.locals id new other differs);
+            owes = λ _ same. same;
+          })
+
+  mod _ {scene : Scene} {ghost : Ghost processor} {region : Region} {spare : Spare}
+      {now : State processor} (inside : Inside scene ghost region spare now) where
+    pub plain_of :
+        PlainLaws given.build given.Shared (whole_of scene ghost) id (local_of region spare now)
+    plain_of =
+        given.laws.plain_laws (whole_of scene ghost) id (local_of region spare now) inside.shared
+          inside.is_in.own
+
+    pub sync_of :
+        InSync processor (setting_of given.build region) now
+        → SyncLaws given.build given.Shared (whole_of scene ghost) id (local_of region spare now)
+    sync_of in_sync =
+        given.laws.sync_laws (whole_of scene ghost) id (local_of region spare now) inside.shared
+          inside.is_in.own in_sync
+
+    pub own_built : WereBuilt given now.tables
+    own_built = inside.books.own_tables_built id (local_of region spare now) inside.is_in.own
+
+    pub valid_of : IsValid processor (setting_of given.build region) now
+    valid_of = (plain_of.is_well_formed, own_built, plain_of.holds_tables)
+
+    pub defined_of :
+        IsAwake ghost
+        → (request : Request) (next : RequestAnswer request → Computation) (callers : List Caller)
+        → now.thread ≡ at_builtin (on_world request) next callers
+        → IsDefined given.build (whole_of scene ghost) id request
+    defined_of awake request next callers is_at =
+        request_is_defined (source_in given.build) given.is_x86 ghost.threads ghost.world id
+          (is_awake id ghost.world awake) inside.books.is_safe request next callers
+          (inside.is_in.thread ∙ ap some is_at)
+
+    -- The code moves, and MIR doesn't.
+    pub changes_local : (real : Buffered) (tags : Tags) (mapped : ℕ → Bool) (bytes : ℕ → ℕ)
+        → let after = record scene { real = real; tags = tags; mapped = mapped } in
+          given.Shared (
+            with_local given.build
+              (whole_of after ghost)
+              id
+              (local_of region spare (with_bytes now bytes)))
+          → (later : Ghost processor) × Moves scene.tags false ghost later
+            × Inside after later region spare (with_bytes now bytes)
+            × (later.world ≡ ghost.world)
+    changes_local real tags mapped bytes shared =
+        let own = local_of region spare (with_bytes now bytes) in
+        let changed =
+          sets_local inside.books scene.tags (some own) ghost.tables inside.books.tables_built
+            λ it same.
+              subst (λ (it : Local processor). WereBuilt given it.tables)
+                (some-injective own it same) own_built in
+        (_, changed.1,
+          record {
+            books = changed.0;
+            shared = shared;
+            is_in = record {
+              thread = inside.is_in.thread;
+              own = assigned_here ghost.locals id (some own);
+              frames = inside.is_in.frames;
+              has_spare = inside.is_in.has_spare;
+            };
+          },
+          refl)
+
+    -- MIR takes a step.
+    pub record Advanced (after : Scene) (world : World) (new_spare : Spare) (next : State processor)
+        : Type 0 where
+      pub later : Ghost processor
+      pub leads : GhostLeads scene.tags true ghost later
+      pub others : (other : ThreadId)
+          → ¬ (other ≡ id)
+          → slice_of later other
+            ≡ record (slice_of ghost other) { naps = naps_of other world.sleepers }
+      pub is_inside : Inside after later region new_spare next
+      pub has_world : later.world ≡ world
+
+    pub advance :
+        IsAwake ghost
+        → (after : Scene) (new_spare : Spare) (next : State processor) {before : Thread}
+          {world : World}
+        → now.thread ≡ before
+        → Does (source_in given.build) (IsRecent scene.tags) id ghost.world before next.thread world
+        → next.frames ≡ frames_after now.thread now.frames
+        → WereBuilt given next.tables
+        → scene.count ≡ after.count
+        → calls_in world.trace ≡ after.trace
+        → Affords given.build.source.config id scene.ledger after.ledger world.trace before spare
+            new_spare
+        → given.Shared (
+            with_local given.build
+              (whole_of after (record ghost { world = world }))
+              id
+              (local_of region new_spare next))
+        → Advanced after world new_spare next
+    advance awake after new_spare next {before} {world} is_at does frames built same_count
+          same_trace counted shared =
+        let found = inside.is_in.thread ∙ ap some is_at in
+        let one =
+          takes_step inside.books scene.tags new_spare after.ledger does found
+            inside.is_in.has_spare awake counted in
+        let middle = record (stepped ghost before next.thread world) {
+          spares = assigned ghost.spares id (some new_spare);
+        } in
+        let own = local_of region new_spare next in
+        let two = sets_local one.0 scene.tags (some own) ghost.tables one.0.tables_built λ it same.
+          subst (λ (it : Local processor). WereBuilt given it.tables) (some-injective own it same)
+            built in
+        let later = record middle { locals = assigned ghost.locals id (some own) } in
+        record {
+          later = later;
+          leads = one.1;
+          others = λ other differs. two.1.others other differs ∙ one.2 other differs;
+          is_inside = record {
+            books =
+                subst (λ it. Books given it after.trace after.ledger later) same_count
+                  (subst (λ it. Books given scene.count it after.ledger later) same_trace two.0);
+            shared = shared;
+            is_in = record {
+              thread = set_here ghost.threads id before next.thread found;
+              own = assigned_here ghost.locals id (some own);
+              frames =
+                  assigned_here ghost.frames id (frames_after before (ghost.frames id))
+                  ∙ ap₂ frames_after (sym is_at) inside.is_in.frames
+                  ∙ sym frames;
+              has_spare = assigned_here ghost.spares id (some new_spare);
+            };
+          };
+          has_world = refl;
+        }
+
+    mod _ {after : Scene} {world : World} {new_spare : Spare} {next : State processor}
+        (advanced : Advanced after world new_spare next)
+        (no_more : OwesNoMore (some spare) (some new_spare)) where
+      pub as_moves :
+          ((other : ThreadId)
+            → ¬ (other ≡ id)
+            → naps_of other world.sleepers ≡ naps_of other ghost.world.sleepers)
+          → Moves scene.tags true ghost advanced.later
+      as_moves same = record {
+        leads = advanced.leads;
+        others = λ other differs.
+            advanced.others other differs
+            ∙ ap (λ naps. record (slice_of ghost other) { naps = naps }) (same other differs);
+        owes = λ part found.
+            ap owed_by inside.is_in.has_spare
+            ∙ no_more part (ap owed_by (sym advanced.is_inside.is_in.has_spare) ∙ found);
+      }
+
+      pub quietly :
+          world.sleepers ≡ ghost.world.sleepers
+          → IsAwake ghost
+          → Moves scene.tags true ghost advanced.later × IsAwake advanced.later
+      quietly same awake = (as_moves λ other _. ap (naps_of other) same,
+          ap (λ (it : World). naps_of id it.sleepers) advanced.has_world
+            ∙ ap (naps_of id) same
+            ∙ awake)
+
+  abbrev pub seeing : (now : State processor) {own : Local processor} {tables : processor.Tables}
+      → Picture given.build id own tables
+      → State processor
+  seeing now {tables} picture = record now {
+    memory = picture.memory;
+    cpu.bytes = picture.bytes;
+    tables = tables;
+    touched = [];
+  }
+
+  mod _ {count : ℕ} {ledger : Ledger} {trace : List Event} {ghost : Ghost processor}
+      (books : Books given count trace ledger ghost) (region : Region) (spare : Spare)
+      (now : State processor)
+      (picture : Picture given.build id (local_of region spare now) ghost.tables)
+      (others : TablesGrow processor (setting_of given.build region) now.tables ghost.tables) where
+    pub sees_picture :
+        IsWellFormed (setting_of given.build region) picture.memory picture.bytes
+        → HoldsTables processor (setting_of given.build region) ghost.tables picture.bytes
+        → Synchronizes processor (setting_of given.build region) now (seeing now picture)
+    sees_picture well_formed holds =
+        synchronizes picture.may_become others picture.agree
+          (well_formed, books.tables_built, holds)
+
+    pub renews : (whole : Whole processor)
+        → given.Shared (with_local given.build whole id (renewed given.build picture))
+        → Synchronizes processor (setting_of given.build region) now (seeing now picture)
+    renews whole shared =
+        let laws =
+          given.laws.plain_laws (with_local given.build whole id (renewed given.build picture)) id
+            (renewed given.build picture) shared (assigned_here whole.locals id _) in
+        sees_picture laws.is_well_formed laws.holds_tables
+
+  mod _ {scene : Scene} {ghost : Ghost processor} {region : Region} {spare : Spare}
+      {now : State processor} (inside : Inside scene ghost region spare now) where
+    -- MIR takes a step, and the thread synchronizes.
+    pub record Renewed (after : Scene) (world : World) (new_spare : Spare) (thread : Thread)
+        (Also : Memory → Type 0) : Type 0 where
+      pub seen : State processor
+      pub synced : Synchronizes processor (setting_of given.build region) now seen
+      pub also : Also seen.memory
+      pub same_registers : seen.cpu.registers ≡ now.cpu.registers
+      pub advanced :
+          Advanced inside after world new_spare
+            (after_step processor (setting_of given.build region) seen thread seen.memory)
+
+    pub advance_renewed :
+        IsAwake ghost
+        → (after : Scene) (new_spare : Spare) (Also : Memory → Type 0) {before thread : Thread}
+          {world : World}
+        → now.thread ≡ before
+        → Does (source_in given.build) (IsRecent scene.tags) id ghost.world before thread world
+        → scene.count ≡ after.count
+        → calls_in world.trace ≡ after.trace
+        → Affords given.build.source.config id scene.ledger after.ledger world.trace before spare
+            new_spare
+        → OnceRenewed given.build given.Shared
+            (whole_of after (record ghost { world = world }))
+            id
+            (local_of region new_spare now)
+            Also
+        → Renewed after world new_spare thread Also
+    advance_renewed awake after new_spare Also {thread} {world} is_at does same_count same_trace
+          counted once =
+        record {
+          seen = seeing now once.0;
+          synced =
+              renews inside.books region new_spare now once.0 (plain_of inside).others_update
+                (whole_of after (record ghost { world = world })) once.1;
+          also = once.2;
+          same_registers = refl;
+          advanced =
+              advance inside awake after new_spare
+                (after_step processor (setting_of given.build region) (seeing now once.0) thread
+                  once.0.memory)
+                is_at does refl inside.books.tables_built same_count same_trace counted once.1;
+        }
+
+  -- What a step of the process leads to, if the process goes on.
+  pub record Followed (tags : Tags) (delays : ThreadId → Delay given.protocol.Rank)
+      (ghost : Ghost processor) (advances : Bool) (after : Process processor) (new_tags : Tags)
+      : Type 0 where
+    pub later : Ghost processor
+    pub delay : Delay given.protocol.Rank
+    pub moved : Bool
+    pub leads : GhostLeads tags moved ghost later
+    pub core : Core given after new_tags (assigned delays id delay) later
+    pub gets_on :
+        (moved ≡ true)
+        ⊎ (¬ (id ≡ 0)
+            × (value : Value) × (get_elem? later.threads id ≡ some (at_node (ret value) []))
+            × IsAwake later)
+        ⊎ IsShorter given delay (delays id)
+        ⊎ ((delay ≡ delays id) × (advances ≡ false))
+
+  pub behaves_alike :
+      (other : ThreadId) {task new_task : Task processor}
+      {delay new_delay : Delay given.protocol.Rank} {stable new_stable : ℕ → Bool}
+      {slice new_slice : Slice processor}
+      → new_task ≡ task
+      → new_delay ≡ delay
+      → new_stable ≡ stable
+      → new_slice ≡ slice
+      → Behaves given other task delay stable slice
+      → Behaves given other new_task new_delay new_stable new_slice
+  behaves_alike _ a b c d holds = rw (a, b, c, d) holds
+
+  pub behaves_anew :
+      (tasks : ThreadId → Task processor) (delays : ThreadId → Delay given.protocol.Rank)
+      (stable : ThreadId → ℕ → Bool) (later : Ghost processor) (task : Task processor)
+      (delay : Delay given.protocol.Rank)
+      → Behaves given id task delay (stable id) (slice_of later id)
+      → ((other : ThreadId)
+          → ¬ (other ≡ id)
+          → Behaves given other (tasks other) (delays other) (stable other) (slice_of later other))
+      → (other : ThreadId)
+      → Behaves given other
+          (assigned tasks id task other)
+          (assigned delays id delay other)
+          (stable other)
+          (slice_of later other)
+  behaves_anew tasks delays stable later task delay mine theirs other =
+      by_equality other id
+        (λ same.
+          subst
+            (λ it.
+              Behaves given it (assigned tasks id task it) (assigned delays id delay it) (stable it)
+                (slice_of later it))
+            (sym same)
+            (behaves_alike id (assigned_here tasks id task) (assigned_here delays id delay) refl
+              refl mine))
+        λ differs.
+          behaves_alike other (assigned_elsewhere tasks id task other differs)
+            (assigned_elsewhere delays id delay other differs) refl refl (theirs other differs)
+
+  mod _ {now : Process processor} {tags : Tags} {delays : ThreadId → Delay given.protocol.Rank}
+      {ghost : Ghost processor} (core : Core given now tags delays ghost) where
+    pub inside_of : {region : Region} {spare : Spare} {state : State processor}
+        → IsIn (slice_of ghost id) region spare state
+        → Inside (scene_of now tags) ghost region spare state
+    inside_of is_in = record { books = core.books; shared = core.shared; is_in = is_in }
+
+    -- Puts the invariant together again once this thread has its new task.
+    pub followed_owing :
+        (advances : Bool) (after : Process processor) (new_tags : Tags) (task : Task processor)
+        (delay : Delay given.protocol.Rank) {moved : Bool} {later : Ghost processor}
+        → GhostLeads tags moved ghost later
+        → ((other : ThreadId) → ¬ (other ≡ id) → slice_of later other ≡ slice_of ghost other)
+        → Books given after.task_count after.trace after.ledger later
+        → given.Shared (whole_of (scene_of after new_tags) later)
+        → ((other : ThreadId)
+            → ¬ (other ≡ id)
+            → (after.tasks other ≡ now.tasks other) × (after.stable other ≡ now.stable other))
+        → Owes after.mapped after.leaving later.spares
+        → Behaves given id task delay (after.stable id) (slice_of later id)
+        → (moved ≡ true)
+          ⊎ (¬ (id ≡ 0)
+              × (value : Value) × (get_elem? later.threads id ≡ some (at_node (ret value) []))
+              × IsAwake later)
+          ⊎ IsShorter given delay (delays id)
+          ⊎ ((delay ≡ delays id) × (advances ≡ false))
+        → Followed tags delays ghost advances (with_task after id task) new_tags
+    followed_owing advances after new_tags task delay {moved} {later} leads others books shared same
+          owes mine gets_on =
+        record {
+          later = later;
+          delay = delay;
+          moved = moved;
+          leads = leads;
+          core = record {
+            books = books;
+            shared = shared;
+            owes = owes;
+            behaves =
+                behaves_anew after.tasks delays after.stable later task delay mine λ other differs.
+                  behaves_alike other (same other differs).0 refl (same other differs).1
+                    (others other differs) (core.behaves other);
+          };
+          gets_on = gets_on;
+        }
+
+    pub still_owes : (mapped leaving : ℕ → Bool) (spares : ThreadId → Option Spare)
+        → ((other : ThreadId) → ¬ (other ≡ id) → spares other ≡ ghost.spares other)
+        → OwesNoMore (ghost.spares id) (spares id)
+        → StaysAway now.mapped now.leaving mapped leaving
+        → Owes mapped leaving spares
+    still_owes mapped leaving spares others mine stays =
+        owes_less core.owes mapped leaving spares
+          (λ other.
+            by_equality other id
+              (λ same. subst (λ it. OwesNoMore (ghost.spares it) (spares it)) (sym same) mine)
+              λ differs _ found. ap owed_by (sym (others other differs)) ∙ found)
+          λ _ address _. stays address
+
+    -- It owes no more pages than it did.
+    pub followed :
+        (advances : Bool) (after : Process processor) (new_tags : Tags) (task : Task processor)
+        (delay : Delay given.protocol.Rank) {moved : Bool} {later : Ghost processor}
+        → Moves tags moved ghost later
+        → Books given after.task_count after.trace after.ledger later
+        → given.Shared (whole_of (scene_of after new_tags) later)
+        → ((other : ThreadId)
+            → ¬ (other ≡ id)
+            → (after.tasks other ≡ now.tasks other) × (after.stable other ≡ now.stable other))
+        → StaysAway now.mapped now.leaving after.mapped after.leaving
+        → Behaves given id task delay (after.stable id) (slice_of later id)
+        → (moved ≡ true)
+          ⊎ (¬ (id ≡ 0)
+              × (value : Value) × (get_elem? later.threads id ≡ some (at_node (ret value) []))
+              × IsAwake later)
+          ⊎ IsShorter given delay (delays id)
+          ⊎ ((delay ≡ delays id) × (advances ≡ false))
+        → Followed tags delays ghost advances (with_task after id task) new_tags
+    followed advances after new_tags task delay {later} moves books shared same stays =
+        followed_owing advances after new_tags task delay moves.leads moves.others books shared same
+          (still_owes after.mapped after.leaving later.spares
+            (λ other differs. ap (λ (it : Slice processor). it.spare) (moves.others other differs))
+            moves.owes stays)

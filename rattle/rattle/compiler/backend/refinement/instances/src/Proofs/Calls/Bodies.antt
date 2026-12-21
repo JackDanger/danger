@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's tree makes only the system calls that its body names.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Bulk use Transfer, bulk_transfer, finally, loading
+from RattleDenotation.Constants use Held, by_static, by_table
+from RattleDenotation.Context use Action, Context
+from RattleDenotation.Denotation use
+    Flow, aborting, and_then, choose_nans, denotation, load_constant, normally, or_fault, reserving,
+    run_action, run_actions, run_arms, run_body, run_fetch, run_rvalue, run_statement, run_transfer
+from RattleDenotation.Expressions use Locals, holds_of, read
+from RattleDenotation.Operations use
+    AtomicOp, Call, Op, Room, atomic, for_frame, for_tables, on_world
+from RattleDenotation.Tables use late_method
+from RattleDenotation.Vectors use Plan, becomes_bytes, plan_for
+from RattleInstances.Calls use arms_call_only, calls_only, statement_calls_only
+from RattleInstances.Proofs.Calls.Actions use
+    AreAllowed, EndsAllowed, IfSome, IsAllowed, bound, of_begin, of_bulk, of_end, of_load, of_plan,
+    of_rvalue, of_store, then_plan
+from RattleInstances.Proofs.Calls.Trees use
+    Keeps, by_bind, by_iterate, by_node, by_pure, may_perform
+from RattleLanguage.Options use bind, is_some, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    AbortKind, Arms, BinaryOp, Body, Function, Rvalue, Statement, Ty, skip, ◌⨾◌
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Value, has_nan
+from RattleTrees.Node use choose, fault, op, ret, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use Tree, pure, trigger, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both _ _ holds = grind_qf only holds
+
+mod _ (may_call : (name : String) → Bool) where
+  mod _ {A : Type 0} where
+    returns : (a : A) → Keeps may_call (pure a)
+    returns = by_pure may_call
+
+    or_faults : (it : Option A) → Keeps may_call (or_fault it)
+    or_faults (some a) = returns a
+    or_faults none = by_node may_call fault tt
+
+    aborts : (kind : AbortKind) → Keeps may_call (aborting {A = A} kind)
+    aborts _ = by_node may_call _ (refl, λ never. absurd never)
+
+    reserves : {next : Tree (Op ⊕ Call) A} (needed : Bool) (room : Room)
+        → Keeps may_call next
+        → Keeps may_call (reserving needed room next)
+    reserves true _ keeps = by_node may_call _ (refl, λ _. keeps)
+    reserves false _ keeps = keeps
+
+    either : {if_so if_not : Tree (Op ⊕ Call) A} (test : Bool)
+        → Keeps may_call if_so
+        → Keeps may_call if_not
+        → Keeps may_call (cond test if_so if_not)
+    either true if_so _ = if_so
+    either false _ if_not = if_not
+
+    mod _ {B : Type 0} where
+      then : (first : Tree (Op ⊕ Call) A) (next : A → Tree (Op ⊕ Call) B)
+          → Keeps may_call first
+          → ((a : A) → Keeps may_call (next a))
+          → Keeps may_call (first >>= next)
+      then _ next = by_bind may_call next
+
+      knowing : (P : A → Type 0) (first : Option A) (next : A → Tree (Op ⊕ Call) B)
+          → IfSome P first
+          → ((a : A) → P a → Keeps may_call (next a))
+          → Keeps may_call (or_fault first >>= next)
+      knowing _ _ next (IfSome.holds {a} known) each =
+          subst⁻¹ (Keeps may_call) (pure-bind a next) (each a known)
+      knowing _ _ next IfSome.is_none _ =
+          subst⁻¹ (Keeps may_call) (fault-bind next) (by_node may_call fault tt)
+
+  triggers : (o : (Op ⊕ Call).Operation)
+      → may_perform may_call o ≡ true
+      → Keeps may_call (trigger {E = Op ⊕ Call} o)
+  triggers _ allowed = by_node may_call _ (allowed, returns)
+
+  acts : (action : Option Action) → IsAllowed may_call action → Keeps may_call (run_action action)
+  acts (some (ret _)) _ = by_node may_call _ tt
+  acts (some fault) _ = by_node may_call _ tt
+  acts (some (choose _ _)) _ = by_node may_call _ λ _. or_faults _
+  acts (some (op _ _)) (IfSome.holds allowed) = by_node may_call _ (allowed, λ _. or_faults _)
+  acts none _ = or_faults none
+
+  fetches : (target : Target) (how : BinaryOp) (action : Option Action)
+      → Keeps may_call (run_fetch target how action)
+  fetches _ _ (some (op (inl (on_world (atomic _ (AtomicOp.update _) _ _))) _)) =
+      search (then, either, triggers, or_faults, returns, by_iterate may_call, refl) depth 10
+  fetches _ _ _ = or_faults none
+
+  evaluates : (target : Target) (it : Rvalue) (action : Option Action)
+      → IsAllowed may_call action
+      → Keeps may_call (run_rvalue target it action)
+  evaluates _ (Mir.intrinsic (Mir.fetch (Mir.add _) _ _) _) action = acts action
+  evaluates _ (Mir.intrinsic (Mir.fetch (Mir.sub _) _ _) _) action = acts action
+  evaluates target (Mir.intrinsic (Mir.fetch how _ _) _) action = λ _. fetches target how action
+  evaluates _ _ action = acts action
+
+  chooses_nans : (value : Option Value) → Keeps may_call (choose_nans value)
+  chooses_nans value =
+      either (holds_of value has_nan) (by_node may_call (choose ω pure) returns) (returns 0)
+
+  transfers : (it : Transfer) → EndsAllowed may_call it → Keeps may_call (run_transfer it)
+  transfers (loading _ _ next) each =
+      by_node may_call _ (refl, λ bytes. transfers (next bytes) (each bytes))
+  transfers (finally action) allowed = acts action allowed
+
+  all_act : (actions : List (Option Action))
+      → AreAllowed may_call actions
+      → Keeps may_call (run_actions actions)
+  all_act [] _ = returns []
+  all_act (first ∷ rest) each =
+      then _ _ (acts first each.0) λ _. then _ _ (all_act rest each.1) λ _. returns _
+
+  loads :
+      (context : Context) (ty : Ty) (held : Held) → Keeps may_call (load_constant context ty held)
+  loads _ _ (by_table _) = returns _
+  loads context ty (by_static _) = search (then, triggers, acts, of_load may_call context ty, refl)
+
+  goes_on : (rest : Locals → Tree (Op ⊕ Call) Flow)
+      → ((locals : Locals) → Keeps may_call (rest locals))
+      → (flow : Flow) → Keeps may_call (and_then rest flow)
+  goes_on _ each (normally locals) = each locals
+  goes_on _ _ flow = returns flow
+
+  mutual
+    runs_statement : (context : Context) (types : List Ty) (it : Statement)
+        → statement_calls_only may_call it ≡ true
+        → (locals : Locals) → Keeps may_call (run_statement context types it locals)
+    runs_statement context _ (Mir.assign _ it) allowed locals = search (then, or_faults,
+        evaluates context.declarations.target it _ (of_rvalue may_call context locals it allowed))
+    runs_statement context _ (Mir.store place source) _ locals = search (then, chooses_nans,
+        returns, λ (nans : ℕ). acts _ (of_store may_call context locals place source nans))
+    runs_statement context types (Mir.vector target it) _ locals =
+        then _ _ (chooses_nans (bind (becomes_bytes it) (read context locals))) λ nans.
+          knowing (λ (plan : Plan). AreAllowed may_call plan.lanes) _ _
+            (then_plan may_call (get_elem? types target) (λ ty. plan_for context locals ty nans it)
+              λ ty. of_plan may_call context locals ty nans it)
+            λ plan each. search (then, all_act plan.lanes each, or_faults)
+    runs_statement context _ (Mir.bulk _ it sources) _ locals =
+        knowing (EndsAllowed may_call) _ _
+          (bound (EndsAllowed may_call) (traverse (read context locals) sources)
+            (bulk_transfer context it) (of_bulk may_call context it))
+          λ transfer allowed. search (then, transfers transfer allowed, or_faults)
+    runs_statement _ _ (Mir.call _ _ _) _ _ =
+        search (then, either, aborts, or_faults, triggers, refl)
+    runs_statement context _ (Mir.read_constant _ _ _ _) _ _ =
+        search (then, either, aborts, or_faults, loads context)
+    runs_statement context types (Mir.with_storage _ ty body) allowed _ =
+        search (then, or_faults, returns, acts, runs_body context types body allowed,
+            of_begin may_call context ty, of_end may_call context ty)
+          depth 10
+    runs_statement _ _ (Mir.with_witness _ _ _ _ body) allowed locals =
+        search (then, or_faults, reserves true, either, aborts, returns,
+            λ (inner : Context) (types : List Ty). runs_body inner types body allowed locals)
+          depth 10
+    runs_statement context types (Statement.cond _ on_true on_false) allowed _ =
+        let each = both (calls_only may_call on_true) (calls_only may_call on_false) allowed in
+        search (then, or_faults, either, runs_body context types on_true each.0,
+          runs_body context types on_false each.1)
+    runs_statement context types (Mir.switch _ arms) allowed _ =
+        search (then, or_faults, runs_arms context types arms allowed)
+    runs_statement context types (Mir.block body) allowed _ =
+        search (then, returns, runs_body context types body allowed)
+    runs_statement context types (Mir.loop body) allowed _ =
+        search (by_iterate may_call, then, returns, runs_body context types body allowed)
+    runs_statement _ _ (Mir.abort kind) _ _ = aborts kind
+    runs_statement _ _ Mir.unreachable _ _ = or_faults none
+    runs_statement _ _ _ _ _ = search (returns, or_faults)
+
+    runs_body : (context : Context) (types : List Ty) (it : Body)
+        → calls_only may_call it ≡ true
+        → (locals : Locals) → Keeps may_call (run_body context types it locals)
+    runs_body _ _ skip _ _ = returns _
+    runs_body context types (first ⨾ rest) allowed locals =
+        let each = both (statement_calls_only may_call first) (calls_only may_call rest) allowed in
+        then _ _
+          (reserves (is_some (late_method first)) for_tables
+            (runs_statement context types first each.0 locals))
+          (goes_on (run_body context types rest) (runs_body context types rest each.1))
+
+    runs_arms : (context : Context) (types : List Ty) (it : Arms)
+        → arms_call_only may_call it ≡ true
+        → (bits : ℕ) (locals : Locals) → Keeps may_call (run_arms context types it bits locals)
+    runs_arms context types (Mir.arm _ body rest) allowed bits locals =
+        let each = both (calls_only may_call body) (arms_call_only may_call rest) allowed in
+        search (either, runs_body context types body each.0 locals,
+          runs_arms context types rest each.1 bits locals)
+    runs_arms context types (Mir.otherwise body) allowed _ locals =
+        runs_body context types body allowed locals
+
+  pub runs_function : (declarations : Declarations) (f : Function)
+      → calls_only may_call f.body ≡ true
+      → (generic_args : List Concrete) (arguments : List Value) (result : Concrete)
+      → Keeps may_call (denotation declarations f generic_args arguments result)
+  runs_function _ f allowed _ _ _ = reserves true for_frame (
+      search (reserves, then, or_faults, either, aborts,
+          λ (context : Context) (types : List Ty). runs_body context types f.body allowed)
+        depth 10)

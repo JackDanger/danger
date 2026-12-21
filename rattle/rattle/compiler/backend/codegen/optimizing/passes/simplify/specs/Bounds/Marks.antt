@@ -1,0 +1,276 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What dead::sweep keeps in its tables: which registers are needed, and by which rows.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use end_of, line_of
+from Rattle.mid.specs.Grown use no_block
+from Rattle.mid.specs.Shape use Below, end_regs, line_reads
+from Rattle.mid.specs.Tags.UnOp use the_tag as un_op_tag
+from Rattle.mid.specs.TheConstants use INSTS, REGS
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg
+from Rattle.mid_func.specs.Filled use Room
+from Rattle.simplify.types use
+    cleanup-dead-Tables as Tables, link-Link as Link, walk-state-Stage as Stage
+from Rattle.simplify_theory.specs.Uses use output
+from RattleLemmas.Tests use Passes
+from native.Bool use eqb
+from native.List use get_or, length, set
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- what has_effect says of an instruction
+abbrev pub effect_of : Inst → Bool
+effect_of (Inst.Store w a v) = true
+effect_of (Inst.Copy d a n apart) = true
+effect_of (Inst.Bulk d a n most) = true
+effect_of (Inst.Call g args results) = true
+effect_of Inst.Nop = false
+effect_of (Inst.Move a b) = false
+effect_of (Inst.Bin a b c d e) = false
+effect_of (Inst.Div a b c d e) = false
+effect_of (Inst.Un a b c d) = eqb (un_op_tag a) 6
+effect_of (Inst.Zext a b c) = false
+effect_of (Inst.Sext a b c d) = false
+effect_of (Inst.AssumeFits a b c) = false
+effect_of (Inst.AssumeIs b c a) = false
+effect_of (Inst.Set a b) = false
+effect_of (Inst.Select a b c d) = false
+effect_of (Inst.Lea a b) = false
+effect_of (Inst.Load a b c) = false
+effect_of (Inst.FloatBin a b c d e) = false
+effect_of (Inst.Three a c d e b) = false
+effect_of (Inst.Block a hi c d e b) = false
+effect_of (Inst.Lanes a b c d e) = false
+effect_of (Inst.Address c b) = false
+effect_of (Inst.FloatNeg a b c) = false
+effect_of (Inst.IntToFloat a b c d) = false
+effect_of (Inst.FloatToInt a b c d) = false
+effect_of (Inst.FloatToFloat a b c) = false
+effect_of (Inst.Havoc a) = false
+
+abbrev pub needed_at : Tables → ℕ → Bool
+needed_at t r = get_or t.needed r false
+
+abbrev pub next_at : Tables → ℕ → Link
+next_at t row = get_or t.next row Link.End
+
+abbrev pub writer_of : Tables → ℕ → Link
+writer_of t r = get_or t.writers r Link.End
+
+abbrev pub queued_at : Tables → ℕ → ℕ
+queued_at t i = (get_or t.queue i (record { id = 0 })).id
+
+abbrev pub trues : List Bool → ℕ
+trues [] = 0
+trues (true ∷ bs) = suc (trues bs)
+trues (false ∷ bs) = trues bs
+
+abbrev pub Sizes : Tables → Type 0
+Sizes t =
+    (length t.needed ≡ REGS)
+    × (length t.writers ≡ REGS)
+    × (length t.next ≡ INSTS)
+    × (length t.queue ≡ REGS)
+    × Room t.regs
+
+abbrev pub Held : Tables → Type 0
+Held t =
+    (length t.needed ≡ REGS)
+    × (length t.writers ≡ REGS)
+    × (length t.next ≡ INSTS)
+    × (length t.queue ≡ REGS)
+    × Room t.regs
+    × (t.nqueued ≤ trues t.needed)
+
+-- each register of the list is needed
+abbrev pub Marked : Tables → List ℕ → Type 0
+Marked t [] = Unit {0}
+Marked t (r ∷ rs) = Passes (needed_at t r) × Marked t rs
+
+abbrev pub Has : List ℕ → ℕ → Type 0
+Has [] r = ⊥
+Has (x ∷ xs) r = (x ≡ r) ⊎ Has xs r
+
+-- From t to t' the registers rs were marked: a register is new only if it is queued, above the rows
+-- that were.
+pub record Grew (t t' : Tables) (rs : List ℕ) : Type 0 where
+  pub held : Held t'
+  pub writers : t'.writers ≡ t.writers
+  pub next : t'.next ≡ t.next
+  pub count : t'.nqueued + trues t.needed ≡ t.nqueued + trues t'.needed
+  pub rising : t.nqueued ≤ t'.nqueued
+  pub rows : (i : ℕ) → i < t.nqueued → queued_at t' i ≡ queued_at t i
+  pub kept : (r : ℕ) → Passes (needed_at t r) → Passes (needed_at t' r)
+  pub new : (r : ℕ)
+      → Passes (needed_at t' r)
+      → Passes (needed_at t r) ⊎ ((i : ℕ) × (i < t'.nqueued) × (queued_at t' i ≡ r))
+  pub from : (i : ℕ) → t.nqueued ≤ i → i < t'.nqueued → Has rs (queued_at t' i)
+  pub marked : Marked t' rs
+
+-- ---- the rows that write a register
+pub data On (t : Tables) : Link → ℕ → Type 0 where
+  here : (r : ℕ) → On t (Link.Row r) r
+  later : (r x : ℕ) → On t (next_at t r) x → On t (Link.Row r) x
+
+-- the link leads up to its end, through rows from n on below m
+pub data Chain (t : Tables) (m : ℕ) : ℕ → Link → Type 0 where
+  ends : (n : ℕ) → Chain t m n Link.End
+  goes : (n r : ℕ) → n ≤ r → r < m → Chain t m (r + 1) (next_at t r) → Chain t m n (Link.Row r)
+
+abbrev pub row_at : Func → ℕ → Inst
+row_at f row = get_or f.insts row Inst.Nop
+
+abbrev pub row_reads : Func → ℕ → List ℕ
+row_reads f row = line_reads (line_of f (row_at f row))
+
+-- what writes r reads only what is needed
+abbrev pub Closed : Func → Tables → ℕ → Type 0
+Closed f t r = (x : ℕ) → On t (writer_of t r) x → Marked t (row_reads f x)
+
+abbrev pub Pending : Tables → ℕ → Type 0
+Pending t r = (i : ℕ) × (i < t.nqueued) × (queued_at t i ≡ r)
+
+-- The lists have rows from n on, and a needed register is queued or is C.
+pub record Work (f : Func) (t : Tables) (n : ℕ) (C : ℕ → Type 0) : Type 0 where
+  pub held : Held t
+  pub chains : (r : ℕ) → r < f.nregs → Chain t f.ninsts n (writer_of t r)
+  pub queue : (i : ℕ) → i < t.nqueued → queued_at t i < f.nregs
+  pub waits : (r : ℕ) → r < f.nregs → Passes (needed_at t r) → Pending t r ⊎ C r
+
+-- of the rows from k on, those with an effect have marked what they read, and so have those
+-- without, or they are listed under what they write
+abbrev pub Rooted : Func → Tables → ℕ → Type 0
+Rooted f t k =
+    (row : ℕ)
+    → k ≤ row
+    → row < f.ninsts
+    → (effect_of (row_at f row) ≡ true → Marked t (row_reads f row))
+      × (effect_of (row_at f row) ≡ false
+          → (d : ℕ) → output (row_at f row) ≡ some d
+          → On t (writer_of t d) row ⊎ Marked t (row_reads f row))
+
+abbrev pub Ended : Func → Tables → ℕ → Type 0
+Ended f t k = (b : ℕ) → b < k → Marked t (end_regs (end_of f (get_or f.blocks b no_block).term))
+
+abbrev pub Fresh : Func → Tables → Type 0
+Fresh f t =
+    (t.nqueued ≡ 0)
+    × ((r : ℕ) → r < f.nregs → needed_at t r ≡ false)
+    × ((r : ℕ) → r < f.nregs → writer_of t r ≡ Link.End)
+
+abbrev pub Nothing : ℕ → Type 0
+Nothing r = ⊥
+
+abbrev pub Roots : Func → Tables → Type 0
+Roots f t = Work f t 0 Nothing × Rooted f t 0 × Ended f t f.nblocks
+
+-- ---- what the sweep does to a row
+abbrev pub with_row : Func → ℕ → Inst → Func
+with_row f row x = record {
+  blocks = f.blocks;
+  nblocks = f.nblocks;
+  insts = set f.insts row x;
+  ninsts = f.ninsts;
+  operands = f.operands;
+  noperands = f.noperands;
+  results = f.results;
+  nresults = f.nresults;
+  cases = f.cases;
+  ncases = f.ncases;
+  classes = f.classes;
+  nregs = f.nregs;
+  params = f.params;
+  area = f.area;
+  full = f.full;
+}
+
+-- an AssumeFits stays in the early stage if its source is needed
+abbrev pub AssumeKept : Tables → Inst → Stage → Type 0
+AssumeKept t (Inst.AssumeFits w d s) Stage.Early = Passes (needed_at t s.id)
+AssumeKept t (Inst.AssumeIs d s w) Stage.Early = ⊥
+AssumeKept t (Inst.AssumeFits w d s) Stage.Last = ⊥
+AssumeKept t (Inst.AssumeIs d s w) Stage.Last = ⊥
+AssumeKept t Inst.Nop stage = ⊥
+AssumeKept t (Inst.Move a b) stage = ⊥
+AssumeKept t (Inst.Bin a b c d e) stage = ⊥
+AssumeKept t (Inst.Div a b c d e) stage = ⊥
+AssumeKept t (Inst.Un a b c d) stage = ⊥
+AssumeKept t (Inst.Zext a b c) stage = ⊥
+AssumeKept t (Inst.Sext a b c d) stage = ⊥
+AssumeKept t (Inst.Set a b) stage = ⊥
+AssumeKept t (Inst.Select a b c d) stage = ⊥
+AssumeKept t (Inst.Lea a b) stage = ⊥
+AssumeKept t (Inst.Load a b c) stage = ⊥
+AssumeKept t (Inst.Store a b c) stage = ⊥
+AssumeKept t (Inst.Copy a b c d) stage = ⊥
+AssumeKept t (Inst.Bulk a b c d) stage = ⊥
+AssumeKept t (Inst.FloatBin a b c d e) stage = ⊥
+AssumeKept t (Inst.Three a c d e b) stage = ⊥
+AssumeKept t (Inst.Block a hi c d e b) stage = ⊥
+AssumeKept t (Inst.Lanes a b c d e) stage = ⊥
+AssumeKept t (Inst.Address c b) stage = ⊥
+AssumeKept t (Inst.FloatNeg a b c) stage = ⊥
+AssumeKept t (Inst.IntToFloat a b c d) stage = ⊥
+AssumeKept t (Inst.FloatToInt a b c d) stage = ⊥
+AssumeKept t (Inst.FloatToFloat a b c) stage = ⊥
+AssumeKept t (Inst.Call a b c) stage = ⊥
+AssumeKept t (Inst.Havoc a) stage = ⊥
+
+-- why drop_if_dead left the row
+abbrev pub Reason : Tables → Inst → Stage → Type 0
+Reason t x stage =
+    (effect_of x ≡ true)
+    ⊎ ((effect_of x ≡ false)
+        × (((d : ℕ) × (output x ≡ some d) × Passes (needed_at t d)) ⊎ AssumeKept t x stage))
+
+abbrev pub Dropped : Tables → Stage → Func → Func → ℕ → Type 0
+Dropped t stage f f' row =
+    ((f' ≡ f) × Reason t (row_at f row) stage)
+    ⊎ ((f' ≡ with_row f row Inst.Nop)
+        × (effect_of (row_at f row) ≡ false)
+        × ((d : ℕ) → output (row_at f row) ≡ some d → needed_at t d ≡ false))
+
+-- each row reads and writes registers of f
+abbrev pub RowsOk : Func → Type 0
+RowsOk f =
+    (row : ℕ)
+    → row < f.ninsts
+    → Below f.nregs (row_reads f row) × ((d : ℕ) → output (row_at f row) ≡ some d → d < f.nregs)
+
+abbrev pub HavocAt : Func → ℕ → Reg → Type 0
+HavocAt f w any = row_at f w ≡ Inst.Havoc any
+
+-- settle_havoc leaves f or turns a havoc to a move of 0
+abbrev pub Settled : Func → Func → Type 0
+Settled f f' =
+    (f' ≡ f)
+    ⊎ ((w : ℕ) × (any : Reg) × (w < INSTS)
+        × (w < f.ninsts)
+        × HavocAt f w any
+        × (f' ≡ with_row f w (Inst.Move any (Operand.Imm 0))))
+
+-- links that the row may follow stay in the table of rows
+abbrev pub Linked : Func → Tables → Type 0
+Linked f t = (r w : ℕ) → r < f.nregs → writer_of t r ≡ Link.Row w → w < f.ninsts
+
+-- the marks are done: no register waits
+abbrev pub Final : Func → Tables → Type 0
+Final f t =
+    Held t
+    × ((r : ℕ) → r < f.nregs → Passes (needed_at t r) → Closed f t r)
+    × Rooted f t 0
+    × Ended f t f.nblocks
+    × Linked f t
+
+-- the rows from first up to k went through the sweep
+pub data Steps (t : Tables) (stage : Stage) (g₀ : Func) : Func → ℕ → ℕ → Type 0 where
+  begins : (first : ℕ) → Steps t stage g₀ g₀ first first
+  steps : (g g₁ g₂ : Func) (first k : ℕ)
+      → Steps t stage g₀ g first k
+      → Dropped t stage g g₁ k
+      → Settled g₁ g₂
+      → Steps t stage g₀ g₂ first (k + 1)

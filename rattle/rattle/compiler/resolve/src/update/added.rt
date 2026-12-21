@@ -1,0 +1,133 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Resolving the items that an edit adds to a file whose other items keep their text.
+
+use crate::collect::Source;
+use crate::names::NAMESPACES;
+use crate::resolver::resolve_file;
+use crate::scope::primitive;
+use crate::update::Contents;
+use crate::update::difference::Place;
+use crate::update::file::{imports_impls, removal_from};
+use crate::{Changes, Definitions, Error, Location};
+use base::{ItemId, Span};
+use pool::Pool;
+use std::collections::HashMap;
+use syntax::{ItemIn, ItemKind};
+
+impl Definitions {
+    /// Like [`Self::update_file`], for an edit that only adds items next to each other. The others may
+    /// have macros and computed constants, since they stay as they are.
+    pub fn add_items<'s>(
+        &mut self,
+        old: Source<'_>,
+        located: &[(ItemId, Span)],
+        new: Source<'s>,
+        pool: &Pool,
+    ) -> Option<(Changes, Vec<Location<'s>>)> {
+        let (start, end) = added_between(old, new)?;
+        let added = new.with_only(start, end);
+        let contents = Contents::of(added)?;
+        if self.is_core()
+            || self.changes_claim(new)
+            || self.depends_on_reach
+            || !self.places.is_empty()
+            || self.depends_on_macros(new)
+            || contents.has_macros(added)
+            || !contents.crate_wide().is_empty()
+            || imports_impls(self, &contents.modules(new.module()))
+            || !self.are_plain_and_new(added)
+        {
+            return None;
+        }
+        let mut locations = moved(old, located, new, start, end)?;
+
+        let (item_count, binding_count) = (self.items().added().len(), self.names().added().len());
+        let found = resolve_file(self, added, pool);
+        let later = removal_from(self, item_count, binding_count).swap(self);
+        locations.append(&mut found?);
+        let mut changes = later.apply(self, Place::File)?;
+        changes.only_adds = true;
+        Some((changes, locations))
+    }
+
+    fn are_plain_and_new(&self, added: Source<'_>) -> bool {
+        for origin in added.items() {
+            if !self.is_plain_and_new(added.module(), origin) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Its name has to be free, so that it displaces no other and the old headers mean the same.
+    fn is_plain_and_new(&self, module: ItemId, origin: ItemIn<'_>) -> bool {
+        let name = match origin.item().kind() {
+            ItemKind::Impl(_) => return true,
+            ItemKind::Function(it) => it.name(),
+            ItemKind::Struct(it) => it.name(),
+            ItemKind::Enum(it) => it.name(),
+            ItemKind::Trait(it) => it.name(),
+            _ => return false,
+        };
+        let (names, name) = (self.names(), name.as_str());
+        name != "str"
+            && primitive(name).is_none()
+            && NAMESPACES
+                .iter()
+                .all(|it| names.first(module, name, *it) == Err(Error::UnknownName))
+    }
+}
+
+/// The positions of the first new item and of the one after the last.
+fn added_between(old: Source<'_>, new: Source<'_>) -> Option<(usize, usize)> {
+    let (before, after) = (old.items(), new.items());
+    let count = after.len().checked_sub(before.len())?;
+    let start = before
+        .iter()
+        .zip(after.iter())
+        .take_while(|(a, b)| a.item().written().as_str() == b.item().written().as_str())
+        .count();
+    let is_rest_same = before
+        .iter()
+        .skip(start)
+        .zip(after.iter().skip(start.saturating_add(count)))
+        .all(|(a, b)| a.item().written().as_str() == b.item().written().as_str());
+    (count > 0 && is_rest_same).then_some((start, start.saturating_add(count)))
+}
+
+/// Where the old items are now.
+fn moved<'s>(
+    old: Source<'_>,
+    located: &[(ItemId, Span)],
+    new: Source<'s>,
+    start: usize,
+    end: usize,
+) -> Option<Vec<Location<'s>>> {
+    let before = Contents::of(old)?;
+    let (first, last) = (
+        Contents::of(new.with_only(0, start))?,
+        Contents::of(new.with_only(end, usize::MAX))?,
+    );
+    let mut by_start = HashMap::new();
+    let functions = first.functions.iter().chain(last.functions.iter());
+    let others = first.others.iter().chain(last.others.iter());
+    let was = before.functions.iter().chain(before.others.iter());
+    for (earlier, later) in was.zip(functions.chain(others)) {
+        by_start.insert(earlier.item.span().start(), later.origin);
+    }
+
+    let mut locations = Vec::with_capacity(located.len());
+    for &(id, span) in located {
+        let origin = *by_start.get(&span.start())?;
+        locations.push(Location {
+            id,
+            file: 0,
+            source: new.module(),
+            item: origin.item(),
+            origin,
+        });
+    }
+    Some(locations)
+}

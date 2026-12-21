@@ -1,0 +1,49 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `msync`, which the world answers within what the pages allow.
+use X86.Base.Table
+use X86.Init.{Bool, eqNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌==◌, ◌|||◌, ◌||◌}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Errno.{EBUSY, EINVAL, ENOMEM}
+use X86User.Abi.Flags.{MS_ASYNC, MS_INVALIDATE, MS_SYNC, has, hasFlags}
+use X86User.Linux.Descriptors.{onReply}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{misaligned}
+use X86User.Linux.Mm.Pages.{MmState-surelyFree, State-clip}
+use X86User.Linux.Monad.{M, errnoOf}
+use X86User.Linux.State
+use X86User.Linux.State.{PageRange, State}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{admitIf, get}
+use X86User.Machine.KernelProg
+use X86User.Machine.KernelProg.{◌>>=◌}
+
+-- The result must fit the state as the call starts or as the reply comes.
+unfoldable pub narrowed : (fits : State → U64 → Bool) (world : M U64) → M U64
+narrowed fits world = do
+  x ← get
+  KernelProg.interpret (onReply λ a y. admitIf (λ r. fits x r || fits y r) a.result y) world
+
+unfoldable pub State-hasHole : (x : State) (p : PageRange) → Bool
+State-hasHole x p =
+    (State-clip x p).count != p.count
+    || PageRange.find p (MmState-surelyFree x.mm) != PageRange.stop p
+
+-- Writing shared files may fail, and other threads may change mappings meanwhile. Otherwise only
+-- bad arguments, `MS_INVALIDATE` (EBUSY) or a hole (ENOMEM) make the call fail.
+unfoldable pub State-msyncFits : (x : State) (a size flags result : U64) → Bool
+State-msyncFits x a size flags result =
+    let p = PageRange.rounded a size in
+    let error = errnoOf result in
+    if misaligned a
+      || ! hasFlags flags (0 # 64) (MS_ASYNC ||| MS_INVALIDATE ||| MS_SYNC)
+      || (has flags MS_ASYNC && has flags MS_SYNC)
+    then error == EINVAL
+    else if PageRange.wraps p then error == ENOMEM
+    else if has flags MS_SYNC && ! State.singleThreaded x then true
+    else if error == 0 then ! State-hasHole x p
+    else (has flags MS_SYNC && List.any x.files λ v. v.shared && ! PageRange.disjoint v.pages p)
+      || (error == EBUSY && has flags MS_INVALIDATE)
+      || (error == ENOMEM
+          && PageRange.find p (λ k. Option.isNone (Table.get x.pages k)) != PageRange.stop p)

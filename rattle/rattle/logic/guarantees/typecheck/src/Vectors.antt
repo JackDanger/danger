@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The types of the operations on vectors. A count may be generic, but only a conversion to or from
+-- an array takes lanes of a generic type.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from RattleLanguage.Options use all, bind, is_some, only_if, traverse
+from RattleLanguage.Syntax use
+    IntTy, Local, Mask, Operand, Rvalue, VectorOp, all_ones_if, bool, each_lane, first_lanes, fold,
+    from_array, gather, get_lane, int, lane_indices, masked_load, masked_store, reinterpret,
+    scatter, set_bits, set_lane, sha256_rounds, sha256_schedule, shuffle, shuffle_by, swizzle,
+    to_array, to_bitmask, to_bools, top_bits, true_lanes, u32, u64, unit, usize, works_on_lanes
+from RattleLanguage.Value use is_signed, width
+from RattleTypeCheck.OpenTerms use
+    Open, Site, Terms, array_of, holds_of, number, same, scalar, simd_of
+from RattleTypeCheck.Rvalues use
+    binary_has, operand_has, operand_type, pointer, rvalue_has, scalar_size
+from RattleTypeCheck.Scalars use goes_into, is_integer, is_pointer
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub as_vector : Open → Option ((lane : Open) × Open)
+as_vector (simd_of (scalar lane) count) = some (scalar lane, count)
+as_vector _ = none
+
+abbrev pub as_number : Open → Option ℕ
+as_number (number count) = some count
+as_number _ = none
+
+-- A generic count that is too large faults.
+abbrev pub may_fit : (count : Open) (most : ℕ) → Bool
+may_fit (number count) most = leb count most
+may_fit _ _ = true
+
+abbrev pub as_array : Open → Option Open
+as_array (simd_of lane count) = some (array_of lane count)
+as_array _ = none
+
+abbrev pub integers : IntTy → (count : ℕ) → Open
+integers ty count = simd_of (scalar (int ty)) (number count)
+
+-- The numbers below `count` fit the lane type. A word holds any count whose vector has a layout.
+abbrev pub has_indices : (lane count : Open) → Bool
+has_indices (scalar (int ty)) count =
+    holds_of (as_number count) λ n. leb n (2 ^ (width ty - cond (is_signed ty) 1 0))
+has_indices lane _ = is_integer lane
+
+abbrev pub is_bool : Open → Bool
+is_bool = same (scalar bool)
+
+-- A type, as one of `count` lanes sees it.
+abbrev pub in_lane : (count : Open) → Open → Option Open
+in_lane count ty = elim (as_vector ty) [ some it ↦ only_if (same it.1 count) it.0 | none ↦ some ty ]
+
+mod _ (site : Site) (terms : Terms) (local_type : Local → Option Open) where
+  abbrev pub has : Operand → Open → Bool
+  has = operand_has site terms local_type
+
+  abbrev pub type_is : Operand → (Open → Bool) → Bool
+  type_is source = holds_of (operand_type site terms local_type source)
+
+  abbrev pub vector_in : Operand → Option ((lane : Open) × Open)
+  vector_in source = bind (operand_type site terms local_type source) as_vector
+
+  abbrev pub has_lanes : Operand → (count : Open) → (Open → Bool) → Bool
+  has_lanes source count test = holds_of (vector_in source) λ it. test it.0 && same it.1 count
+
+  abbrev pub is_mask : Mask → (count : Open) → Bool
+  is_mask (true_lanes source) count = has_lanes source count is_bool
+  is_mask (top_bits source) count = has_lanes source count is_integer
+  is_mask (set_bits source) count = type_is source (elim [
+    | scalar (int ty) ↦ not (is_signed ty) && may_fit count (width ty)
+    | scalar usize ↦ may_fit count 32
+    | _ ↦ false
+  ])
+  is_mask (first_lanes source) _ = type_is source is_integer
+
+  mod _ (lane count : Open) where
+    abbrev pub in_each_lane : Rvalue → (wanted : Open) → Bool
+    in_each_lane rvalue wanted =
+        works_on_lanes rvalue
+        && rvalue_has site terms (λ local. bind (local_type local) (in_lane count)) wanted rvalue
+
+    -- A vector of these lanes, or a scalar for all of them.
+    abbrev pub fills : Operand → Bool
+    fills source = type_is source λ ty. holds_of (in_lane count ty) λ own. goes_into own lane
+
+    abbrev pub source_count : Operand → Option Open
+    source_count source = bind (vector_in source) λ it. only_if (same it.0 lane) it.1
+
+    abbrev pub makes_vector : VectorOp → Bool
+    makes_vector (each_lane rvalue) = in_each_lane rvalue lane
+    makes_vector (all_ones_if test) = is_integer lane && in_each_lane test (scalar bool)
+    makes_vector lane_indices = has_indices lane count
+    makes_vector (VectorOp.select mask a b) = is_mask mask count && fills a && fills b
+    makes_vector (set_lane source index value) =
+        has_lanes source count (same lane) && type_is index is_integer && has value lane
+    makes_vector (shuffle a b indices) = holds_of (bind (source_count a) as_number) λ m.
+        holds_of (bind (source_count b) as_number)
+          λ n. same (number (length indices)) count && all (λ index. ltb index (m + n)) indices
+    makes_vector (shuffle_by a b indices) =
+        is_some (traverse source_count [ a, b ]) && has_lanes indices count is_integer
+    makes_vector (swizzle block_size table indices) =
+        is_integer lane
+        && has_lanes indices count is_integer
+        && holds_of (source_count table) λ entries. elim block_size [
+          | some size ↦ same entries count && holds_of (as_number count) λ n. eqb (n % size) 0
+          | none ↦ true
+        ]
+    makes_vector (to_bools mask) = is_bool lane && is_mask mask count
+    makes_vector (reinterpret source) = holds_of (vector_in source) λ it.
+        holds_of (as_number it.1) λ m.
+          holds_of (as_number count)
+            λ n. eqb (scalar_size site it.0 * m) (scalar_size site lane * n)
+    makes_vector (masked_load mask source fallback) =
+        is_mask mask count && has source pointer && fills fallback
+    makes_vector (gather mask sources fallback) =
+        is_mask mask count && has_lanes sources count is_pointer && fills fallback
+    makes_vector _ = false
+
+  abbrev pub vector_has : VectorOp → (wanted : Open) → Bool
+  vector_has (fold operator start source) wanted =
+      has start wanted
+      && holds_of (vector_in source) λ it. binary_has operator [ wanted, it.0 ] wanted
+  vector_has (get_lane source index) wanted =
+      type_is index is_integer && holds_of (vector_in source) λ it. goes_into it.0 wanted
+  vector_has (to_bitmask mask) wanted =
+      same wanted (scalar (int u64))
+      && holds_of (vector_in mask) λ it. (is_bool it.0 || is_integer it.0) && may_fit it.1 64
+  vector_has (from_array source) wanted = holds_of (as_array wanted) (has source)
+  vector_has (to_array source) wanted = type_is source λ ty. holds_of (as_array ty) (same wanted)
+  vector_has (masked_store mask target source) wanted =
+      same wanted (scalar unit)
+      && has target pointer
+      && holds_of (vector_in source) λ it. is_mask mask it.1
+  vector_has (scatter mask targets source) wanted =
+      same wanted (scalar unit)
+      && holds_of (vector_in source) λ it. is_mask mask it.1 && has_lanes targets it.1 is_pointer
+  vector_has (sha256_rounds state words) wanted =
+      same wanted (integers u32 8) && has state wanted && has words (integers u32 4)
+  vector_has (sha256_schedule words) wanted =
+      same wanted (integers u32 4) && has words (integers u32 16)
+  vector_has operation wanted = holds_of (as_vector wanted) λ it. makes_vector it.0 it.1 operation

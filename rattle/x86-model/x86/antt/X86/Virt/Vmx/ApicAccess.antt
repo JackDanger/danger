@@ -1,0 +1,271 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Accesses to the APIC-access page go to the virtual-APIC page or exit. SDM 3C 32.4.
+use X86.Base.Address.{Bytes-loc, Loc, pageBytes}
+use X86.Base.Bits
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Size
+use X86.Base.Size.{Size32Down-size}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{apicExitsOptional, debugTrapsInexact, repProbesTarget}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, eqBool, eqNat, eqOption, false, max, modNat,
+  mulNat, none, ofDiscrete, some, subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+  ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Guest.GuestNotice.{GuestNotice}
+use X86.Machine.Guest.NestedEntry.{NestedFault-reachesApic}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Exit, Prog}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.Request.{PlatformReq, Req, VirtReq}
+use X86.Machine.Request.Req.{
+  any, choice, fence, load, persist, platform, rmw, store, translate, virt,
+}
+use X86.Sem.Breakpoint.{watchingAccesses}
+use X86.Sem.Sem.{Sem, anyOf, maybe, onFault, pure, raise, when, ◌>>◌}
+use X86.State.Interrupt.{Exception}
+use X86.State.Interrupt.Exception.{pageFault}
+use X86.State.Translation.{
+  Access, Access-isFetch, Access-isShadow, Access-stores, AccessKind, Translation,
+}
+use X86.State.Translation.PageFaultCause.{nested, permissions}
+use X86.State.Translation.Translation.{ok, pageFault}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.VirtualApic.{
+  Virt-ApicUse, Virt-apicWindow, apicId, dfr, divider, eoi, esr, icrHigh, icrLow, isr, ldr, svr,
+  tpr, version, write,
+}
+use X86.Virt.Vmx.Exit.{VmxGuest-apic, VmxGuest-delivers}
+
+unfoldable pub Virt-ApicUse-touch : (x : Virt-ApicUse) (reads : Bool) (loc : Loc) → Virt-ApicUse
+Virt-ApicUse-touch x reads loc =
+    let size = List.foldl (λ n a. max n (a + 1 - (Virt-apicWindow + x.offset))) x.size loc in
+    record x { size = size; reads = x.reads || (reads && x.size == 0 && size != 0) }
+
+-- What the program does in the window, on a path where memory is zero and no page faults.
+-- A fault tells nothing once a value was `guessed`.
+unfoldable pub Prog-apicUse :
+    {α : Type 0} (guessed : Bool) (x : Virt-ApicUse) → Prog α → Option Virt-ApicUse
+Prog-apicUse guessed x (ask (translate la _) k) = Prog-apicUse guessed x (k (ok (Bits.toNat la)))
+Prog-apicUse guessed x (ask (load loc) k) =
+    Prog-apicUse true (Virt-ApicUse-touch x true loc) (k (Bits.ofNat (8 * List.length loc) 0))
+Prog-apicUse guessed x (ask (rmw _ loc _) k) =
+    let locks = x.locks || List.any loc (Virt-apicWindow ≤ᵇ◌) in
+    Prog-apicUse true (record (Virt-ApicUse-touch x true loc) { locks = locks })
+      (k (Bits.ofNat (8 * List.length loc) 0))
+Prog-apicUse guessed x (ask (store _ bytes) k) =
+    Prog-apicUse guessed (Virt-ApicUse-touch x false (Bytes-loc bytes)) (k tt)
+Prog-apicUse guessed x (ask (any _) k) = Prog-apicUse guessed x (k 0)
+Prog-apicUse guessed x (ask (choice _) k) = Prog-apicUse guessed x (k false)
+Prog-apicUse guessed x (ask (platform (PlatformReq.portIn port)) k) =
+    Prog-apicUse guessed x (k (Bits.ofNat (Size.bits (Size32Down-size port.width)) 0))
+Prog-apicUse guessed x (ask (fence _) k) = Prog-apicUse guessed x (k tt)
+Prog-apicUse guessed x (ask (persist _) k) = Prog-apicUse guessed x (k tt)
+Prog-apicUse guessed x (ask (virt (VirtReq.notify _)) k) = Prog-apicUse guessed x (k tt)
+Prog-apicUse guessed x (ret _) = some x
+Prog-apicUse guessed x (exit _) = if guessed && x.size == 0 then none else some x
+Prog-apicUse guessed x _ = if x.size == 0 then none else some x
+
+unfoldable pub Translation-apicOffset : Translation → Option Nat
+Translation-apicOffset (pageFault (nested f)) =
+    if NestedFault-reachesApic f then some (f.target.address % pageBytes) else none
+Translation-apicOffset _ = none
+
+unfoldable pub Exception-reachesApic : Exception → Bool
+Exception-reachesApic (pageFault _ _ cause) =
+    Option.isSome (Translation-apicOffset (pageFault cause))
+Exception-reachesApic _ = false
+
+-- A shadow stack on the controller's page may fault (Intel erratum SPR99).
+unfoldable pub Virt-orSpurious : (e : Exception) → Sem Exception
+Virt-orSpurious e = elim e as (λ _. Sem Exception) [
+  | pageFault la acc _ ↦
+      if Exception-reachesApic e && Access-isShadow acc
+      then anyOf e [ pageFault la acc permissions ]
+      else pure e
+  | _ ↦ pure e
+]
+
+unfoldable pub Exception-asWrite : Exception → Exception
+Exception-asWrite (pageFault la acc (nested f)) =
+    let write = record f.target.access { kind = AccessKind.write } in
+    pageFault la acc (nested (record f { target.access = write }))
+Exception-asWrite e = e
+
+unfoldable pub Choice-isProbe : Choice → Bool
+Choice-isProbe repProbesTarget = true
+Choice-isProbe _ = false
+
+unfoldable pub Req-written : Req → Loc
+Req-written (store _ bytes) = Bytes-loc bytes
+Req-written (rmw _ loc _) = loc
+Req-written _ = []
+
+unfoldable pub Req-touched : Req → Loc
+Req-touched (load loc) = loc
+Req-touched q = Req-written q
+
+-- What an operation has sent to the virtual-APIC page so far.
+pub record Redirected : Type 0 where
+  pub write : Option Virt-ApicUse
+  -- Places whose use was not seen ahead, with the fault that exits.
+  pub unseen : List (Virt-ApicUse × Exception)
+
+unfoldable pub Redirected-add : (s : Redirected) (x : Virt-ApicUse) (e : Exception) → Redirected
+Redirected-add s x e = record {
+  write = if x.writes then some x else s.write;
+  unseen = if x.size == 0 then (x, e) ∷ s.unseen else s.unseen;
+}
+
+unfoldable pub VmxGuest-writableRegisters : List Nat
+VmxGuest-writableRegisters =
+    [ apicId, tpr, eoi, ldr, dfr, svr, esr, divider ]
+    ++ List.map (λ x. icrLow + 16 * x) (List.range 9)
+
+unfoldable pub VmxGuest-readableRegisters : List Nat
+VmxGuest-readableRegisters =
+    version ∷ VmxGuest-writableRegisters ++ List.map (λ x. isr + 16 * x) (List.range 24)
+
+unfoldable pub VmxGuest-offers : (g : VmxGuest) (registers : List Nat) (offset : Nat) → Bool
+VmxGuest-offers g registers offset =
+    offset == tpr
+    || (VmxGuest-delivers g && List.contains [ eoi, icrLow ] offset)
+    || (Vmcs-has g.vmcs VmxControl.apicRegisters && List.contains registers (offset - offset % 16))
+
+-- Either answer. Unlike `anyBool`, the first choice gives `true`.
+unfoldable pub VmxGuest-either : Prog Bool
+VmxGuest-either = Prog.bind (Prog.anyUpTo 1) λ k. ret (k == 0)
+
+-- `numeric` ones use x87, vector, mask or tile registers. SDM 3C 32.4.4.
+pub data VmxGuest-Operation : Type 0 where
+  basic numeric enter other : VmxGuest-Operation
+
+instance abbrev pub eqVmxGuest-Operation : DecidableEq VmxGuest-Operation
+eqVmxGuest-Operation = ofDiscrete hlevel
+
+unfoldable pub VmxGuest-readable : (g : VmxGuest) (x : Virt-ApicUse) → Bool
+VmxGuest-readable g x = ! x.reads || VmxGuest-offers g VmxGuest-readableRegisters x.offset
+
+-- IPI virtualization may let the command register be read (Intel erratum SPR164).
+unfoldable pub VmxGuest-fits : (g : VmxGuest) (x : Virt-ApicUse) → Bool
+VmxGuest-fits g x =
+    let sends = Vmcs-has g.vmcs VmxControl.ipiVirtualization in
+    let leaks = sends && List.contains [ icrLow, icrHigh ] (x.offset - x.offset % 16) in
+    let writable =
+      ! x.writes
+      || VmxGuest-offers g VmxGuest-writableRegisters x.offset
+      || (sends && x.offset == icrLow) in
+    writable && (VmxGuest-readable g x || leaks) && x.offset % 16 + max x.size 1 ≤ᵇ 4
+
+-- A read of the place just written need not exit, and a lock may, against SDM 3C 32.4.
+unfoldable pub VmxGuest-virtualizes :
+    (g : VmxGuest) (kind : VmxGuest-Operation) (doubtful : Bool) (write : Option Virt-ApicUse)
+    (x : Virt-ApicUse)
+    → Prog Bool
+VmxGuest-virtualizes g kind doubtful write x =
+    let sameSize : Virt-ApicUse → Bool = λ y. x.size == y.size || x.size == 0 || y.size == 0 in
+    let usual = VmxGuest-fits g x && Option.all (λ y. x.offset == y.offset && sameSize y) write in
+    let unsure =
+      doubtful || ! VmxGuest-readable g x || x.locks || (! x.writes && Option.isSome write) in
+    if x.size != 0 && ! usual then ret false
+    else if kind == numeric || (usual && unsure) then VmxGuest-either
+    else if x.size != 0 && kind == basic then ret true
+    else Prog.bind (Prog.shows apicExitsOptional) λ b. ret (usual != b)
+
+-- The use that goes to the virtual-APIC page, if this one does. A shadow stack, ENTER's check
+-- of the new top and the delivery of a fault that follows a write may exit.
+unfoldable pub VmxGuest-redirects :
+    {α : Type 0} (g : VmxGuest) (kind : VmxGuest-Operation) (write : Option Virt-ApicUse)
+    (acc : Access) (offset : Nat) (rest : Translation → Prog α)
+    → Prog (Option Virt-ApicUse)
+VmxGuest-redirects g kind write acc offset rest =
+    let idle : Virt-ApicUse = record {
+      offset = offset;
+      size = 0;
+      reads = ! Access-stores acc;
+      writes = Access-stores acc;
+      locks = false;
+    } in
+    let seen = Prog-apicUse false idle (rest (ok (Virt-apicWindow + offset))) in
+    let x = Option.getD seen idle in
+    let doubtful =
+      Option.isNone seen
+      || Access-isShadow acc
+      || (kind == enter && x.size == 0)
+      || Option.isSome g.apicWrite in
+    if Access-isFetch acc
+    then ret none
+    else Prog.bind (VmxGuest-virtualizes g kind doubtful write x)
+        λ b. ret (if b then some x else none)
+
+unfoldable pub VmxGuest-noteWrite : (x : Virt-ApicUse) → Prog Unit
+VmxGuest-noteWrite x = Prog.request (virt (VirtReq.notify (GuestNotice.writesApic x.offset)))
+
+-- An unseen use that turns out not to fit exits now.
+unfoldable pub VmxGuest-beforeRequest : (g : VmxGuest) (s : Redirected) (q : Req) → Prog Unit
+VmxGuest-beforeRequest g s q =
+    let misfit : Virt-ApicUse → Bool = λ x.
+      List.contains (Req-touched q) (VmxGuest-apic g + x.offset)
+      && ! (
+          List.head? (Req-touched q) == some (VmxGuest-apic g + x.offset)
+          && VmxGuest-fits g (record x { size = List.length (Req-touched q) })) in
+    elim (List.find? (λ x. misfit x.0) s.unseen) [
+      | some x ↦ exit (Exit.raise x.1)
+      | none ↦ Prog.forM VmxGuest-noteWrite (
+          List.ofOption (
+            Option.filter (λ x. List.contains (Req-written q) (VmxGuest-apic g + x.offset))
+              s.write))
+    ]
+
+-- ENTER counts as a write to the new top of the stack. A string instruction makes no extra
+-- checks of the element that reaches the page.
+unfoldable pub VmxGuest-redirected :
+    {α : Type 0} (g : VmxGuest) (kind : VmxGuest-Operation) (s : Redirected) → Prog α → Prog α
+VmxGuest-redirected {α} g kind s (ask (translate la acc) k) = ask (translate la acc) λ a.
+    elim a as (λ _. Prog α) [
+      | pageFault cause ↦
+          Prog.bind
+            (Option.getD
+              (Option.map (λ x. VmxGuest-redirects g kind s.write acc x k)
+                (Translation-apicOffset a))
+              (ret none))
+            λ found. elim found [
+              | none ↦ VmxGuest-redirected g kind s (k a)
+              | some x ↦
+                  VmxGuest-redirected g kind (Redirected-add s x (pageFault la acc cause))
+                    (k (ok (VmxGuest-apic g + x.offset)))
+            ]
+      | _ ↦ VmxGuest-redirected g kind s (k a)
+    ]
+VmxGuest-redirected g kind s (ask (choice d) k) =
+    if Choice-isProbe d && g.oneElement
+    then VmxGuest-redirected g kind s (k false)
+    else ask (choice d) λ a. VmxGuest-redirected g kind s (k a)
+VmxGuest-redirected g kind s (ask q k) =
+    Prog.bind (VmxGuest-beforeRequest g s q) λ _. ask q λ a. VmxGuest-redirected g kind s (k a)
+VmxGuest-redirected g kind s (ret a) =
+    Prog.bind
+      (Prog.forM VmxGuest-noteWrite (List.ofOption (Option.filter (λ _. kind == enter) s.write)))
+      λ _. ret a
+VmxGuest-redirected g kind s (exit x) = exit x
+
+-- One operation: an instruction, an element of a string or a delivery.
+unfoldable pub VmxGuest-throughApic :
+    (g : VmxGuest) (kind : VmxGuest-Operation) (m : Sem Unit) → Sem Unit
+VmxGuest-throughApic g kind m = λ c r.
+    if Vmcs-has g.vmcs VmxControl.apicAccesses && Vmcs-has g.vmcs VmxControl.tprShadow
+    then VmxGuest-redirected g kind (record { write = none; unseen = [] })
+        (watchingAccesses debugTrapsInexact m c r)
+    else m c r
+
+-- An exit may report any access of ENTER as a write. SDM 3C 30.2.1.
+unfoldable pub VmxGuest-enterThroughApic : (g : VmxGuest) (m : Sem Unit) → Sem Unit
+VmxGuest-enterThroughApic g m =
+    onFault (VmxGuest-throughApic g enter m)
+      λ e. do when (Exception-reachesApic e) (maybe (raise (Exception-asWrite e))); raise e

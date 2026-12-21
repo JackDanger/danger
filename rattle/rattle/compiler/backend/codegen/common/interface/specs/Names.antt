@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the numbers in a function of Mid or Low stand for.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load, register_number
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Instructions use
+    R12, R13, R14, R15, Rax, Rbp, Rbx, Register, Rsp, Xmm
+from RattleFunction.Processor use Access, reads, updates, writes
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use all
+from native.Bool use eqb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Where a word travels
+
+pub data Place : Type 0 where
+  in_register : Register → Place
+  in_xmm : Xmm → Place
+  on_stack : (index : ℕ) → Place  -- above the return address
+
+abbrev pub word_at : Core → Place → ℕ
+word_at core (in_register r) = core.register r
+word_at core (in_xmm x) = core.xmm x
+word_at core (on_stack index) = load 8 (core.register Rsp + 8 + 8 * index) core.bytes
+
+abbrev pub stack_words : List Place → ℕ
+stack_words [] = 0
+stack_words (on_stack index ∷ rest) = max (index + 1) (stack_words rest)
+stack_words (_ ∷ rest) = stack_words rest
+
+abbrev pub is_register : Register → Place → Bool
+is_register r (in_register other) = eqb (register_number r) (register_number other)
+is_register _ _ = false
+
+-- The word that a call sends in this register.
+abbrev pub word_for : Register → List Place → (words : List ℕ) → Option ℕ
+word_for r (place ∷ places) (word ∷ words) =
+    cond (is_register r place) (some word) (word_for r places words)
+word_for _ _ _ = none
+
+-- ## What a call does
+
+pub data Atomic : Type 0 where
+  atomic_load release_store swap fetch_add compare_swap : Atomic
+
+pub data Action : Type 0 where
+  -- These go to other code, which may return.
+  to_symbol : Symbol → Action
+  to_descriptor : Action  -- the code whose address is the word below what `r10` points at
+  to_pointer : Action  -- the code whose address is in `r10`
+  -- These are written in line. The thread may synchronize at each of them.
+  atomic : Atomic → (size : ℕ) → Action
+  thread_offset barrier : Action
+
+abbrev pub is_jump : Action → Bool
+is_jump (to_symbol _) = true
+is_jump to_descriptor = true
+is_jump to_pointer = true
+is_jump _ = false
+
+-- These go to a function of MIR, which may run out of stack as it starts.
+abbrev pub may_overflow : Action → Bool
+may_overflow (to_symbol (Symbol.Function _)) = true
+may_overflow to_descriptor = true
+may_overflow to_pointer = true
+may_overflow _ = false
+
+-- These end the process, whatever the registers hold.
+abbrev pub is_trap : Action → Bool
+is_trap (to_symbol (Symbol.Runtime Runtime.Panic)) = true
+is_trap (to_symbol (Symbol.Runtime Runtime.Overflow)) = true
+is_trap _ = false
+
+-- An atomic's words are the address and then its operands.
+mod _ (size : ℕ) (words : List ℕ) where
+  abbrev pub access_of : Atomic → Access
+  access_of atomic_load = reads (range (get_or words 0 0) size)
+  access_of release_store = writes (range (get_or words 0 0) size)
+  access_of _ = updates (range (get_or words 0 0) size)
+
+  -- Only the low bytes are written.
+  abbrev pub written : Atomic → (old : ℕ) → ℕ
+  written atomic_load old = old
+  written release_store _ = get_or words 1 0
+  written swap _ = get_or words 1 0
+  written fetch_add old = old + get_or words 1 0
+  written compare_swap old = cond (eqb old (get_or words 1 0 % 256 ^ size)) (get_or words 2 0) old
+
+abbrev pub answer : (words : List ℕ) → Atomic → (old : ℕ) → List ℕ
+answer _ release_store _ = []
+answer _ _ old = [ old ]
+
+-- The places matter only for a jump.
+pub record Callee : Type 0 where
+  pub action : Action
+  pub parameters : List Place
+  pub results : List Place
+  pub leaves : Bool  -- nothing in the caller's area is needed once the call starts
+
+-- Only a function of MIR may have the caller's area.
+abbrev pub gives_up : Callee → Bool
+gives_up callee = elim callee.action [ to_symbol (Symbol.Function _) ↦ callee.leaves | _ ↦ false ]
+
+pub record Names : Type 0 where
+  pub parameters : List Place  -- the function's own
+  pub results : List Place
+  pub callee : ℕ → Callee
+  pub symbol : ℕ → Symbol
+
+-- ## Names that a back end can meet
+
+-- No callee has to keep these.
+abbrev pub is_scratch : Register → Bool
+is_scratch Rbx = false
+is_scratch Rsp = false
+is_scratch Rbp = false
+is_scratch R12 = false
+is_scratch R13 = false
+is_scratch R14 = false
+is_scratch R15 = false
+is_scratch _ = true
+
+abbrev pub can_pass : Place → Bool
+can_pass (in_register Rax) = false
+can_pass (in_register r) = is_scratch r
+can_pass _ = true
+
+abbrev pub can_return : Place → Bool
+can_return (in_register r) = is_scratch r
+can_return (in_xmm _) = true
+can_return (on_stack _) = false
+
+abbrev pub AreDistinct : List Place → Type 0
+AreDistinct places =
+    (i j : ℕ) (place : Place)
+    → get_elem? places i ≡ some place
+    → get_elem? places j ≡ some place
+    → i ≡ j
+
+pub record AreUsable (parameters results : List Place) : Type 0 where
+  pub can_pass : all can_pass parameters ≡ true
+  pub can_return : all can_return results ≡ true
+  pub are_distinct : AreDistinct parameters × AreDistinct results
+
+pub record AreOrderly (names : Names) : Type 0 where
+  pub own : AreUsable names.parameters names.results
+  pub callees : (number : ℕ)
+      → is_jump (names.callee number).action ≡ true
+      → AreUsable (names.callee number).parameters (names.callee number).results
+
+-- Number 0 is left to the back end, for its constants.
+abbrev pub address_of : Names → Linked → (constants : ℕ) → ℕ → ℕ
+address_of _ _ constants zero = constants
+address_of names linked _ (suc number) = linked.address (names.symbol number)

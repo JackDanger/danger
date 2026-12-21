@@ -1,0 +1,758 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Lowers calls, and intrinsics as in `Intrinsics.antt`.
+
+ghost { use Rattle.body.specs.Intrinsics as Intrinsics };
+ghost { use Rattle.body.specs.Lowering as Lower };
+ghost { from Rattle.body.specs.Lowering use ◌≔◌ };
+ghost { use Rattle.body.specs.Meaning as body };
+ghost { from Rattle.body.specs.Ranges use HasPlace };
+ghost { from Rattle.body.specs.Storage use stored };
+ghost { from Rattle.body.specs.Structure use IsStored, ShowsLang };
+ghost { from Rattle.body.specs.Typing use Accepts };
+ghost {
+  from Rattle.lower.specs.Internal.Calling use AreSeen, CanName, IsWitness, NamesMethod, Offers
+};
+ghost { from Rattle.lower.specs.Internal.Causes use LacksIn, StopsCall };
+ghost {
+  from Rattle.lower.specs.Internal.Emitting use
+    AddsArguments, Emits, Expands, Keeps, MayName, Names, OnlyNames, OnlyNotes, SetsArguments, Uses,
+    Writes, call_of_lang, lower_call, reference_to
+};
+ghost { from Rattle.lower.specs.Internal.Erasures.Erasing use HasEntry, IsVisited };
+ghost {
+  from Rattle.lower.specs.Internal.Expanding use
+    AreVisited, DropsBy, IsTypeArgument, allows, atomic_of, operation_of, table_for, value_of
+};
+ghost { from Rattle.lower.specs.Internal.Placing use CanUse };
+ghost { from Rattle.lower.specs.Internal.Ready use IsReady, body_in, lang_in_use, world_in };
+ghost {
+  from Rattle.lower.specs.Internal.Scene use
+    lang, lang as lang_in, number, place as at, tables, typed
+};
+ghost { from Rattle.lower.specs.Known use known_of };
+ghost { from Rattle.lower.specs.Lang use intrinsic_named };
+ghost { from Rattle.lower.specs.Order use uses_of };
+ghost { from Rattle.lower.specs.Refusals use FreesReceiver };
+ghost {
+  from Rattle.mir.specs.Meaning use
+    bulk_op_of, function_ref_of, generic_arg_of, intrinsic_of, operand_of, rvalue_of, ty_of
+};
+ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
+ghost { from Rattle.types.types use lang-LangItem as LangItem };
+ghost { from RattleLanguage.Options use bind };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLemmas.Quantifiers use All, Contains };
+ghost { from RattleLemmas.Results use IfErr, OnOk };
+ghost { from native.List use get_elem? as slice_get };
+ghost { from std.List use map };
+ghost { from std.Option use map as option_map, some };
+
+use super::operators::{binary_named, unary_named};
+use super::vectors::vector_named;
+use super::{Emitter, NOTHING, Work, places, values};
+use crate::Error;
+use crate::checked::{nth, put};
+use crate::erasure::{library_arguments, library_impl};
+use base::ItemId;
+use body::{Callee, Place};
+use mir::{
+    AbortKind, BinaryOp, BulkOp, FunctionRef, GenericArg, Intrinsic, List, Local, Mode, Operand,
+    Ordering, Projection, Rvalue, Statement, SystemCall, WideOp,
+};
+use types::{Head, Implementation, ItemKind, LangItem, Ty};
+
+impl Work {
+    fn note_callee(&mut self, target: Target)
+        ensures { OnlyNotes self.old self.new }
+    {
+        if let Target::Function(id) = target
+            && !self.arguments.is_empty()
+            && !self.generic_callees.contains(&id)
+        {
+            self.generic_callees.push(id);
+        }
+    }
+}
+
+pub(super) fn call(
+    emitter: &mut Emitter<'_, '_, '_>,
+    to: Local,
+    callee: Callee,
+    operands: &[body::Operand],
+) -> Result<(), Error>
+    requires ready { IsReady emitter.old }
+    requires callee { CanName emitter.old callee }
+    requires accepts { Accepts (world_in emitter.old) (body_in emitter.old) callee operands.now }
+    requires operands { All (CanUse emitter.old) operands.now }
+    ensures keeps { OnOk result (Keeps emitter.old emitter.new) }
+    ensures emits {
+        (FreesReceiver
+            (known_of emitter.old.items.now emitter.old.local_items.all.now)
+            emitter.old.function.function.now callee operands.now
+          → MayName emitter.old LangItem.DynFree)
+        → Uses emitter.old (uses_of (stored emitter.old.function.function.now.tables) callee)
+        → Contains emitter.old.function.function.now.tables.callees callee
+        → Emits emitter.old emitter.new result (λ s.
+          lower_call s to
+            (body.callee_of (number s) (tables s) callee)
+            (map (body.operand_of (number s) (tables s)) operands.now))
+    }
+    ensures cause { IfErr result (StopsCall emitter.old callee operands.now) }
+{
+    let (function, temporaries) = (emitter.function, emitter.temporaries);
+    values::gather(emitter, operands);
+
+    let mut frees_box = false;
+    match callee {
+        Callee::Function(id, arguments) => match implementation(emitter, id) {
+            Some(Implementation::Intrinsic(name)) => {
+                return intrinsic(emitter, to, name.as_str(), function.terms(arguments)).ok_or(
+                    Error::UnknownIntrinsic(id),
+                );
+            }
+            Some(Implementation::SystemCall(name)) => {
+                perform(
+                    emitter,
+                    to,
+                    Intrinsic::SystemCall(SystemCall::new(name.as_str().as_bytes())),
+                );
+                return Ok(());
+            }
+            _ => {}
+        },
+        Callee::DynMethod { .. } => {
+            let receiver = nth(&emitter.work.operands, 0);
+            emitter.set(temporaries.cursor, Rvalue::Extract(receiver, 0, 0));
+            emitter.set(temporaries.table, Rvalue::Extract(receiver, 0, 1));
+            put(
+                &mut emitter.work.operands,
+                0,
+                Operand::Copy(temporaries.cursor),
+            );
+            frees_box = places::is_lang_type(
+                emitter,
+                function.operand_type(nth(operands, 0)),
+                LangItem::BoxDyn,
+            );
+        }
+        _ => {}
+    }
+
+    let head = prepare(emitter, callee);
+    emitter.work.note_callee(head);
+    emitter.work.out.push(&Statement::Call(
+        to,
+        with_arguments(head, &emitter.work.arguments),
+        List::new(&emitter.work.operands),
+    ));
+
+    if frees_box {
+        call_lang(
+            emitter,
+            temporaries.unit,
+            LangItem::DynFree,
+            &[
+                Operand::Copy(temporaries.cursor),
+                Operand::Copy(temporaries.table),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn point_to_function(emitter: &mut Emitter<'_, '_, '_>, to: Local, callee: Callee)
+    requires ready { IsReady emitter.old }
+    requires callee { CanName emitter.old callee }
+    requires method { NamesMethod emitter.old callee }
+    ensures keeps { Keeps emitter.old emitter.new }
+    ensures writes {
+        Uses emitter.old (uses_of (stored emitter.old.function.function.now.tables) callee)
+        → Writes emitter.old emitter.new (λ s. some (
+            to ≔ Mir.function_pointer (
+              Lower.function_ref
+                (lang_in s)
+                (typed s)
+                s.convention
+                (body.callee_of (number s) (tables s) callee))))
+    }
+{
+    let head = prepare(emitter, callee);
+    emitter.work.out.push(&Statement::Assign(
+        to,
+        Rvalue::FunctionPointer(with_arguments(head, &emitter.work.arguments)),
+    ));
+}
+
+pub(super) fn call_lang(
+    emitter: &mut Emitter<'_, '_, '_>,
+    to: Local,
+    lang: LangItem,
+    operands: &[Operand],
+) -> Result<(), Error>
+    ensures keeps { OnOk result (Keeps emitter.old emitter.new) }
+    ensures emits {
+        MayName emitter.old lang
+        → Emits emitter.old emitter.new result
+            (λ s. some (call_of_lang s to lang (map operand_of operands.now)))
+    }
+    ensures cause { IfErr result (LacksIn emitter.old lang) }
+{
+    let target = Target::Function(emitter.cx().lang(lang)?);
+    gather_arguments(emitter, &[]);
+    call_with(emitter, to, target, operands);
+    Ok(())
+}
+
+pub(super) fn call_with(
+    emitter: &mut Emitter<'_, '_, '_>,
+    to: Local,
+    target: Target,
+    operands: &[Operand],
+)
+    ensures writes {
+        Writes emitter.old emitter.new (λ _. some (Lower.single (
+            Mir.call to
+              (reference_to target emitter.old.work.arguments)
+              (map operand_of operands.now))))
+    }
+{
+    emitter.work.note_callee(target);
+    emitter.work.out.push(&Statement::Call(
+        to,
+        with_arguments(target, &emitter.work.arguments),
+        List::new(operands),
+    ));
+}
+
+pub(super) fn call_drop(
+    emitter: &mut Emitter<'_, '_, '_>,
+    place: Place,
+    witness: Ty,
+) -> Result<(), Error>
+    requires ready { IsReady emitter.old }
+    requires place { HasPlace (body_in emitter.old) place }
+    requires stored {
+        IsStored (world_in emitter.old) (lang_in_use emitter.old) (body_in emitter.old) place
+    }
+    requires witness { IsWitness emitter.old witness }
+    requires drops {
+        ShowsLang
+          (world_in emitter.old)
+          (lang_in_use emitter.old)
+          (body_in emitter.old)
+          LangItem.Drop 1 witness
+    }
+    ensures keeps { OnOk result (Keeps emitter.old emitter.new) }
+    ensures emits {
+        MayName emitter.old LangItem.Drop
+        → Uses emitter.old [ witness ]
+        → Emits emitter.old emitter.new result (λ s.
+          Lower.call_drop (lang_in s) (typed s) s.convention (at s place) (number s witness))
+    }
+    ensures cause { IfErr result (LacksIn emitter.old LangItem.Drop) }
+{
+    places::point_at(emitter, emitter.temporaries.cursor, place)?;
+    let target = method(emitter, witness, emitter.cx().lang(LangItem::Drop)?, 0);
+    call_with(
+        emitter,
+        emitter.temporaries.unit,
+        target,
+        &[Operand::Copy(emitter.temporaries.cursor)],
+    );
+    Ok(())
+}
+
+/// A call through a known impl goes straight to its function. This gathers that impl's arguments.
+pub(super) fn method(
+    emitter: &mut Emitter<'_, '_, '_>,
+    witness: Ty,
+    trait_id: ItemId,
+    index: u32,
+) -> Target
+    requires ready { IsReady emitter.old }
+    requires witness { IsWitness emitter.old witness }
+    requires offers { Offers emitter.old witness trait_id index }
+    ensures keeps { OnlyNames emitter.old emitter.new }
+    ensures names {
+        Uses emitter.old [ witness ]
+        → Names emitter.old emitter.new result (λ s.
+          Lower.method_ref (lang_in s) (typed s) s.convention (number s witness) trait_id index [])
+    }
+{
+    let table = emitter.function.table();
+    if let Head::Impl(impl_id) = table.head_at(witness)
+        && let Some(id) = emitter.cx().direct_method(impl_id, trait_id, index)
+    {
+        gather_arguments(emitter, table.children_at(witness));
+        return Target::Function(id);
+    }
+    if let Head::BuiltIn(shown) = table.head_at(witness)
+        && let Some(library) = library_impl(&emitter.cx(), table, shown, table.children_at(witness))
+        && let Some(own) = emitter.cx().direct_method(library, trait_id, index)
+    {
+        let arguments = library_arguments(table, table.children_at(witness));
+        gather_arguments(emitter, arguments.as_slice());
+        return Target::Function(own);
+    }
+    emitter.work.arguments.clear();
+    Target::Method(
+        GenericArg::Known(emitter.erasure.term(witness)),
+        trait_id,
+        index,
+    )
+}
+
+fn drop_by(
+    emitter: &mut Emitter<'_, '_, '_>,
+    to: Local,
+    witness: GenericArg,
+    target: Operand,
+) -> Result<(), Error>
+    ensures {
+        DropsBy emitter.old emitter.new result to (generic_arg_of witness) (operand_of target)
+    }
+{
+    let method = FunctionRef::Method(
+        witness,
+        emitter.cx().lang(LangItem::Drop)?,
+        0,
+        List::empty(),
+    );
+    emitter
+        .work
+        .out
+        .push(&Statement::Call(to, method, List::new(&[target])));
+    Ok(())
+}
+
+fn implementation<'a>(emitter: &Emitter<'a, '_, '_>, id: ItemId) -> Option<&'a Implementation>
+    ensures {
+        option_copied result
+        ≡ (known_of emitter.now.items.now emitter.now.local_items.all.now).implementation id
+    }
+{
+    match emitter.items.find(id)?.kind() {
+        ItemKind::Function(signature) => Some(signature.implementation()),
+        _ => None,
+    }
+}
+
+fn gather_arguments(emitter: &mut Emitter<'_, '_, '_>, types: &[Ty])
+    requires { AreSeen emitter.old types.now }
+    ensures sets { SetsArguments emitter.old emitter.new types.now }
+    ensures visited { All (λ ty. HasEntry emitter.old.erasure.now ty IsVisited) types.now }
+{
+    emitter.work.arguments.clear();
+    add_arguments(emitter, types);
+}
+
+fn add_arguments(emitter: &mut Emitter<'_, '_, '_>, types: &[Ty])
+    requires { AreSeen emitter.old types.now }
+    ensures adds { AddsArguments emitter.old emitter.new types.now }
+    ensures visited { All (λ ty. HasEntry emitter.old.erasure.now ty IsVisited) types.now }
+{
+    for &ty in types {
+        if !emitter.erasure.is_marker(ty) {
+            emitter
+                .work
+                .arguments
+                .push(GenericArg::Known(emitter.erasure.term(ty)));
+        }
+    }
+}
+
+/// Also gathers the callee's generic arguments.
+fn prepare(emitter: &mut Emitter<'_, '_, '_>, callee: Callee) -> Target
+    requires ready { IsReady emitter.old }
+    requires callee { CanName emitter.old callee }
+    requires method { NamesMethod emitter.old callee }
+    ensures keeps { OnlyNames emitter.old emitter.new }
+    ensures names {
+        Uses emitter.old (uses_of (stored emitter.old.function.function.now.tables) callee)
+        → Names emitter.old emitter.new result (λ s.
+          Lower.function_ref
+            (lang_in s)
+            (typed s)
+            s.convention
+            (body.callee_of (number s) (tables s) callee))
+    }
+{
+    emitter.work.arguments.clear();
+    let (target, arguments) = match callee {
+        Callee::Function(id, arguments) => (Target::Function(id), arguments),
+        Callee::Method {
+            witness,
+            trait_id,
+            index,
+            arguments,
+        } => (method(emitter, witness, trait_id, index), arguments),
+        Callee::DynMethod {
+            in_part,
+            trait_id,
+            index,
+            arguments,
+        } => {
+            let table = Operand::Copy(emitter.temporaries.table);
+            let witness = match in_part {
+                Some(part) => GenericArg::TablePart(table, part),
+                None => GenericArg::FromTable(table),
+            };
+            (Target::Method(witness, trait_id, index), arguments)
+        }
+        Callee::Indirect(pointer) => return Target::Indirect(emitter.local(pointer)),
+    };
+    let function = emitter.function;
+    add_arguments(emitter, function.terms(arguments));
+    target
+}
+
+/// With the gathered operands.
+pub(super) fn perform(emitter: &mut Emitter<'_, '_, '_>, to: Local, intrinsic: Intrinsic<'_>)
+    ensures {
+        Writes emitter.old emitter.new (λ _. some (
+          to ≔ Mir.intrinsic
+            (intrinsic_of intrinsic)
+            (map operand_of emitter.old.work.operands)))
+    }
+{
+    emitter.work.out.push(&Statement::Assign(
+        to,
+        Rvalue::Intrinsic(intrinsic, List::new(&emitter.work.operands)),
+    ));
+}
+
+fn bulk(emitter: &mut Emitter<'_, '_, '_>, to: Local, op: BulkOp)
+    ensures {
+        Writes emitter.old emitter.new (λ _. some (Lower.single
+            (Mir.bulk to (bulk_op_of op) (map operand_of emitter.old.work.operands))))
+    }
+{
+    let operands = List::new(&emitter.work.operands);
+    emitter.work.out.push(&Statement::Bulk(to, op, operands));
+}
+
+fn intrinsic(emitter: &mut Emitter<'_, '_, '_>, to: Local, name: &str, types: &[Ty]) -> Option<()>
+    requires { AreSeen emitter.old types.now }
+    ensures { Expands emitter.old emitter.new result to name.now types.now }
+{
+    gather_arguments(emitter, types);
+    let type_count = emitter.work.arguments.len();
+    if !takes(name, type_count, emitter.work.operands.len()) {
+        return None;
+    }
+
+    let (ty, other) = (
+        type_argument(emitter, types, 0),
+        type_argument(emitter, types, 1),
+    );
+    let (a, b, c) = (
+        gathered(emitter, 0),
+        gathered(emitter, 1),
+        gathered(emitter, 2),
+    );
+
+    match name {
+        "abort" => emitter
+            .work
+            .out
+            .push(&Statement::Abort(AbortKind::UserAbort)),
+        "heap_overflow" => emitter
+            .work
+            .out
+            .push(&Statement::Abort(AbortKind::HeapOverflow)),
+        "load" => {
+            let source = mir::Place {
+                pointer: a?,
+                ty: ty?,
+                projections: List::empty(),
+            };
+            emitter.set(to, Rvalue::Load(source));
+        }
+        "store" => {
+            let (pointer, ty, value) = (a?, ty?, b?);
+            emitter.work.out.push(&Statement::Store(
+                mir::Place {
+                    pointer,
+                    ty,
+                    projections: List::empty(),
+                },
+                value,
+            ));
+            emitter.set(to, Rvalue::Operand(NOTHING));
+        }
+        "load_unaligned" => {
+            let source = mir::Place {
+                pointer: a?,
+                ty: ty?,
+                projections: List::new(&[Projection::Unaligned]),
+            };
+            emitter.set(to, Rvalue::Load(source));
+        }
+        "store_unaligned" => {
+            let (pointer, ty, value) = (a?, ty?, b?);
+            emitter.work.out.push(&Statement::Store(
+                mir::Place {
+                    pointer,
+                    ty,
+                    projections: List::new(&[Projection::Unaligned]),
+                },
+                value,
+            ));
+            emitter.set(to, Rvalue::Operand(NOTHING));
+        }
+        "transmute" => perform(emitter, to, Intrinsic::Transmute(ty?, other?)),
+        "copy_bytes" => bulk(emitter, to, BulkOp::CopyBytes),
+        "copy_nonoverlapping" => bulk(emitter, to, BulkOp::CopyNonoverlapping),
+        "fill_bytes" => bulk(emitter, to, BulkOp::FillBytes),
+        "compare_bytes" => bulk(emitter, to, BulkOp::CompareBytes),
+        "drop_in_place" => {
+            let (witness, target, cursor) = (argument(emitter, 1)?, a?, emitter.temporaries.cursor);
+            emitter.set(cursor, Rvalue::Operand(target));
+            drop_by(emitter, to, witness, Operand::Copy(cursor)).ok()?;
+        }
+        "drop_from" => {
+            let (witness, target) = (GenericArg::TablePart(a?, 1), b?);
+            drop_by(emitter, to, witness, target).ok()?;
+        }
+        "is_same" => {
+            let (left, right) = (GenericArg::FromTable(a?), GenericArg::FromTable(b?));
+            emitter.set(to, Rvalue::IsSame(left, right));
+        }
+        "table_of" => {
+            let table = table_of(argument(emitter, 1))?;
+            emitter.set(to, table);
+        }
+        _ => match operation_named(name, if type_count == 1 { ty } else { None }, other) {
+            Some(operation) => perform(emitter, to, operation),
+            None => match value_named(name, ty, other, a, b, c) {
+                Some(value) => emitter.set(to, value),
+                None => {
+                    let mut indices = Vec::new();
+                    let operands = emitter.work.operands.as_slice();
+                    let vector = vector_named(name, ty, other, operands, &mut indices)?;
+                    emitter.work.out.push(&Statement::Vector(to, vector));
+                }
+            },
+        },
+    }
+    Some(())
+}
+
+fn gathered(emitter: &Emitter<'_, '_, '_>, index: usize) -> Option<Operand>
+    ensures { result ≡ slice_get emitter.now.work.operands index }
+{
+    emitter.work.operands.get(index).copied()
+}
+
+fn argument(emitter: &Emitter<'_, '_, '_>, index: usize) -> Option<GenericArg>
+    ensures { result ≡ slice_get emitter.now.work.arguments index }
+{
+    emitter.work.arguments.get(index).copied()
+}
+
+/// Markers don't count.
+fn type_argument(emitter: &Emitter<'_, '_, '_>, types: &[Ty], index: usize) -> Option<mir::Ty>
+    requires { AreSeen emitter.now types.now }
+    ensures { AreVisited emitter.now types.now → IsTypeArgument emitter.now types.now index result }
+{
+    let mut earlier = index;
+    for &ty in types {
+        if !emitter.erasure.is_marker(ty) {
+            if earlier == 0 {
+                return Some(emitter.erasure.ty(ty));
+            }
+            earlier -= 1;
+        }
+    }
+    None
+}
+
+/// Whether `expand` allows so many generic arguments and operands. An atomic also needs its one type.
+fn takes(name: &str, types: usize, operands: usize) -> bool
+    ensures { result ≡ allows (intrinsic_named name.now) types operands }
+{
+    match name {
+        "size_of" | "align_of" | "uninit" => types == 1 && operands == 0,
+        "load" | "load_unaligned" | "black_box" => types == 1 && operands == 1,
+        "store" | "store_unaligned" => types == 1 && operands == 2,
+        "mul_add" | "select" => types == 1 && operands == 3,
+        "drop_in_place"
+        | "bit_cast"
+        | "truncating_cast"
+        | "saturating_cast"
+        | "rounding_cast"
+        | "transmute" => types == 2 && operands == 1,
+        "table_of" => types == 2 && operands == 0,
+        "retype" | "choose_bits" | "size_from" | "align_from" => operands == 1,
+        "drop_from" => operands == 2,
+        "is_same" => operands == 2,
+        "copy_bytes" | "copy_nonoverlapping" | "fill_bytes" | "compare_bytes" => operands == 3,
+        _ if unary_named(name).is_some() => types == 1 && operands == 1,
+        _ if binary_named(name).is_some() => types == 1 && operands == 2,
+        _ => true,
+    }
+}
+
+fn table_of<'t>(witness: Option<GenericArg>) -> Option<Rvalue<'t>>
+    ensures { option_map rvalue_of result ≡ table_for (option_map generic_arg_of witness) }
+{
+    match witness {
+        Some(GenericArg::Known(term)) => Some(Rvalue::TablePointer(term)),
+        _ => None,
+    }
+}
+
+/// From the first two type arguments and the first three operands.
+fn value_named<'t>(
+    name: &str,
+    ty: Option<mir::Ty>,
+    other: Option<mir::Ty>,
+    a: Option<Operand>,
+    b: Option<Operand>,
+    c: Option<Operand>,
+) -> Option<Rvalue<'t>>
+    ensures {
+        option_map rvalue_of result
+        ≡ value_of
+            (intrinsic_named name.now)
+            (option_map ty_of ty)
+            (option_map ty_of other)
+            (option_map operand_of a)
+            (option_map operand_of b)
+            (option_map operand_of c)
+    }
+{
+    match name {
+        "size_of" => Some(Rvalue::SizeOf(ty?)),
+        "align_of" => Some(Rvalue::AlignOf(ty?)),
+        "size_from" => Some(Rvalue::SizeFrom(GenericArg::TablePart(a?, 0))),
+        "align_from" => Some(Rvalue::AlignFrom(GenericArg::TablePart(a?, 0))),
+        "retype" => Some(Rvalue::Operand(a?)),
+        "uninit" => Some(Rvalue::Operand(Operand::Constant(ty?, 0))),
+        "forget" => Some(Rvalue::Operand(NOTHING)),
+        "inputs" => Some(Rvalue::StaticPointer(ItemId::input_bounds())),
+        "mul_add" => Some(Rvalue::MulAdd(Mode::Strict, ty?, a?, b?, c?)),
+        "bit_cast" => Some(Rvalue::BitCast(ty?, other?, a?)),
+        "truncating_cast" => Some(Rvalue::TruncatingCast(ty?, other?, a?)),
+        "saturating_cast" => Some(Rvalue::SaturatingCast(ty?, other?, a?)),
+        "rounding_cast" => Some(Rvalue::RoundingCast(Mode::Strict, ty?, other?, a?)),
+        "choose_bits" => match ty? {
+            mir::Ty::MaybeNan(format) => Some(Rvalue::ChooseBits(format, a?)),
+            _ => None,
+        },
+        _ => match binary_named(name) {
+            Some(op) => Some(Rvalue::Binary(op, ty?, a?, b?)),
+            None => Some(Rvalue::Unary(unary_named(name)?, ty?, a?)),
+        },
+    }
+}
+
+/// A callee without its generic arguments.
+#[derive(Clone, Copy)]
+pub(super) enum Target {
+    Function(ItemId),
+    Method(GenericArg, ItemId, u32),
+    Indirect(Local),
+}
+
+fn with_arguments<'t>(target: Target, arguments: &'t [GenericArg]) -> FunctionRef<'t>
+    ensures { function_ref_of result ≡ reference_to target arguments.now }
+{
+    match target {
+        Target::Function(id) => FunctionRef::Function(id, List::new(arguments)),
+        Target::Method(witness, trait_id, index) => FunctionRef::Method(
+            witness,
+            trait_id,
+            index,
+            List::new(arguments),
+        ),
+        Target::Indirect(pointer) => FunctionRef::Indirect(Operand::Copy(pointer)),
+    }
+}
+
+fn operation_named<'t>(
+    name: &str,
+    ty: Option<mir::Ty>,
+    pair: Option<mir::Ty>,
+) -> Option<Intrinsic<'t>>
+    ensures {
+        option_map intrinsic_of result
+        ≡ operation_of (intrinsic_named name.now) (option_map ty_of ty) (option_map ty_of pair)
+    }
+{
+    match name {
+        "select" => Some(Intrinsic::Select(ty?)),
+        "black_box" => Some(Intrinsic::BlackBox(ty?)),
+        "offset" => Some(Intrinsic::Offset),
+        "distance" => Some(Intrinsic::Distance),
+        "spin_loop" => Some(Intrinsic::SpinLoop),
+        "fence" => Some(Intrinsic::Fence),
+        "addr" => Some(Intrinsic::Addr),
+        "with_addr" => Some(Intrinsic::WithAddr),
+        "map_pages" => Some(Intrinsic::MapPages),
+        "unmap_pages" => Some(Intrinsic::UnmapPages),
+        "remap_pages" => Some(Intrinsic::RemapPages),
+        "map_file" => Some(Intrinsic::MapFile),
+        "advise_file" => Some(Intrinsic::AdviseFile),
+        "spawn" => Some(Intrinsic::Spawn),
+        "wait" => Some(Intrinsic::Wait),
+        "wake" => Some(Intrinsic::Wake),
+        "overflowing_add" => Some(Intrinsic::Wide(WideOp::OverflowingAdd, pair?)),
+        "overflowing_sub" => Some(Intrinsic::Wide(WideOp::OverflowingSub, pair?)),
+        "overflowing_mul" => Some(Intrinsic::Wide(WideOp::OverflowingMul, pair?)),
+        "widening_mul" => Some(Intrinsic::Wide(WideOp::WideningMul, pair?)),
+        "widening_carryless_mul" => {
+            Some(Intrinsic::Wide(WideOp::WideningCarrylessMul, pair?))
+        }
+        _ => if_typed(atomic_named(name, ty?)),
+    }
+}
+
+fn if_typed<'t>(found: Option<Intrinsic<'t>>) -> Option<Intrinsic<'t>>
+    ensures { option_map intrinsic_of result ≡ bind (option_map intrinsic_of found) Intrinsics.if_typed }
+{
+    match found {
+        Some(Intrinsic::Fetch(_, _, mir::Ty::RawPointer | mir::Ty::NonNull)) => None,
+        Some(Intrinsic::Fetch(BinaryOp::Add(_), _, mir::Ty::Bool)) => None,
+        _ => found,
+    }
+}
+
+/// MIR's atomics take an integer of up to 64 bits, a pointer or a `bool`, and any crate can pick the type.
+fn has_atomics(ty: mir::Ty) -> bool
+    ensures { result ≡ Intrinsics.has_atomics (ty_of ty) }
+{
+    match ty {
+        mir::Ty::Unit | mir::Ty::Float(_) | mir::Ty::MaybeNan(_) | mir::Ty::Term(_) => false,
+        mir::Ty::Int(mir::IntTy::U128 | mir::IntTy::I128) => false,
+        _ => true,
+    }
+}
+
+fn atomic_named<'t>(name: &str, ty: mir::Ty) -> Option<Intrinsic<'t>>
+    ensures { option_map intrinsic_of result ≡ atomic_of (intrinsic_named name.now) (ty_of ty) }
+{
+    if !has_atomics(ty) {
+        return None;
+    }
+
+    let (operation, ordering) = match name.strip_suffix("_seq_cst") {
+        Some(operation) => (operation, Ordering::SeqCst),
+        None => (name, Ordering::AcquireRelease),
+    };
+
+    match operation {
+        "atomic_load" => Some(Intrinsic::AtomicLoad(ordering, ty)),
+        "atomic_store" => Some(Intrinsic::AtomicStore(ordering, ty)),
+        "swap" => Some(Intrinsic::Swap(ordering, ty)),
+        "compare_exchange" => Some(Intrinsic::CompareExchange(ordering, ty)),
+        "fetch_add" => Some(Intrinsic::Fetch(BinaryOp::Add(Mode::Wrapping), ordering, ty)),
+        "fetch_and" => Some(Intrinsic::Fetch(BinaryOp::BitAnd, ordering, ty)),
+        "fetch_or" => Some(Intrinsic::Fetch(BinaryOp::BitOr, ordering, ty)),
+        "fetch_xor" => Some(Intrinsic::Fetch(BinaryOp::BitXor, ordering, ty)),
+        _ => None,
+    }
+}

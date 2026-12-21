@@ -1,0 +1,247 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a goal sees of an operation on vectors. A vector is the list of its lanes, and each lane
+-- does what `Scalars` says.
+mod Lanes {𝓁} where
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+use RattleIeee.Arithmetic as Arithmetic
+from RattleIeee.Float use Float, Format, binary64, canonicalize
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos, ℤ
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use BinaryOp, IntTy, Operand, Ty, UnaryOp, VectorOp, any_nan, strict
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Value use width
+from RattleOwnership.Model use nil
+from RattleOwnership.Slice.Masks use low_bits, select_lanes
+from RattleOwnership.Values use or_else, plain
+from RattleTypes.Slice.Masks use bitmask
+from RattleTyping.Scalars {𝓁} use
+    Conversion, Partial, Sort, ValueOf, arithmetic, cast_code, comparison, converted, decode_scalar,
+    floats, integers, naturals, on_one, provided, shifted, simply, sort_of, truncating
+from native.List use get_or, length, replicate
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], foldl, map, zip_with, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+-- Each type is that of one lane. A mask's lanes are signed, and a swizzle's are unsigned.
+pub data LaneOp : Type 0 where
+  lanes_from_array lanes_to_array lanes_splat : Ty → LaneOp
+  lanes_unary : UnaryOp → Ty → LaneOp
+  lanes_cast : Conversion → (from to : Ty) → LaneOp
+  lanes_binary lanes_shift lanes_fold : BinaryOp → Ty → LaneOp
+  -- In the mode `any_nan`, where a NaN's bits are unknown.
+  lanes_float_unary : UnaryOp → Ty → LaneOp
+  lanes_float_binary lanes_float_fold : BinaryOp → Ty → LaneOp
+  lanes_mul_add : Ty → LaneOp
+  lanes_compare : BinaryOp → (ty mask : Ty) → LaneOp
+  lanes_to_bitmask : (mask : Ty) → LaneOp
+  lanes_select : (mask ty : Ty) → LaneOp
+  lanes_select_bits : Ty → LaneOp
+  lanes_swizzle : (ty index : Ty) → LaneOp
+  -- From two vectors of `each` lanes.
+  lanes_shuffle : (each : ℕ) (indices : List ℕ) → Ty → LaneOp
+
+abbrev pub lane_code : LaneOp → (operands : ℕ → Operand) → VectorOp
+lane_code (lanes_from_array _) a = Mir.from_array (a 0)
+lane_code (lanes_to_array _) a = Mir.to_array (a 0)
+lane_code (lanes_splat _) a = Mir.each_lane (Mir.operand (a 0))
+lane_code (lanes_unary op ty) a = Mir.each_lane (Mir.unary op ty (a 0))
+lane_code (lanes_cast how from to) a = Mir.each_lane (cast_code how from to (a 0))
+lane_code (lanes_binary op ty) a = Mir.each_lane (Mir.binary op ty (a 0) (a 1))
+lane_code (lanes_shift op ty) a = Mir.each_lane (Mir.binary op ty (a 0) (a 1))
+lane_code (lanes_fold op _) a = Mir.fold op (a 0) (a 1)
+lane_code (lanes_float_unary op ty) a = Mir.each_lane (Mir.unary op ty (a 0))
+lane_code (lanes_float_binary op ty) a = Mir.each_lane (Mir.binary op ty (a 0) (a 1))
+lane_code (lanes_float_fold op _) a = Mir.fold op (a 0) (a 1)
+lane_code (lanes_mul_add ty) a = Mir.each_lane (Mir.mul_add any_nan ty (a 0) (a 1) (a 2))
+lane_code (lanes_compare op ty _) a = Mir.all_ones_if (Mir.binary op ty (a 0) (a 1))
+lane_code (lanes_to_bitmask _) a = Mir.to_bitmask (a 0)
+lane_code (lanes_select _ _) a = VectorOp.select (Mir.top_bits (a 0)) (a 1) (a 2)
+lane_code (lanes_select_bits _) a = VectorOp.select (Mir.set_bits (a 0)) (a 1) (a 2)
+lane_code (lanes_swizzle _ _) a = Mir.swizzle none (a 0) (a 1)
+lane_code (lanes_shuffle _ indices _) a = Mir.shuffle (a 0) (a 1) indices
+
+pub data Packing : Type 0 where
+  by_itself in_vector in_array : Sort → Packing
+  -- A vector with a count of its own.
+  in_vector_of : (count : ℕ) → Sort → Packing
+
+abbrev pub ValueIn : Packing → Type 0
+ValueIn (by_itself s) = ValueOf s
+ValueIn (in_vector s) = List (ValueOf s)
+ValueIn (in_array s) = List (ValueOf s)
+ValueIn (in_vector_of _ s) = List (ValueOf s)
+
+abbrev pub ValuesIn : List Packing → Type 0
+ValuesIn [] = Unit {0}
+ValuesIn (first ∷ rest) = ValueIn first × ValuesIn rest
+
+pub record LaneMeaning : Type 1 where
+  pub operands : List Packing
+  pub result : Packing
+  pub applied : ValuesIn operands → Partial (ValueIn result)
+  -- The part of the result that `applied` fixes.
+  pub seen : ValueIn result → ValueIn result
+
+abbrev pub from_to : (operands : List Packing) (result : Packing)
+    → (ValuesIn operands → Partial (ValueIn result))
+    → LaneMeaning
+from_to operands result f = record {
+  operands = operands;
+  result = result;
+  applied = f;
+  seen = λ x. x;
+}
+
+-- ---- Which operators leave a goal about each lane
+
+abbrev pub binary_can_fail : BinaryOp → Sort → Bool
+binary_can_fail _ (floats ty) = not ty.is_maybe_nan
+binary_can_fail (Mir.add strict) _ = true
+binary_can_fail (Mir.sub strict) _ = true
+binary_can_fail (Mir.mul strict) _ = true
+binary_can_fail (Mir.div _) _ = true
+binary_can_fail (Mir.rem _) _ = true
+binary_can_fail (Mir.shl strict) _ = true
+binary_can_fail (Mir.shr strict) _ = true
+binary_can_fail _ _ = false
+
+abbrev pub unary_can_fail : UnaryOp → Sort → Bool
+unary_can_fail Mir.neg (integers _) = true
+unary_can_fail (Mir.sqrt _) (floats ty) = not ty.is_maybe_nan
+unary_can_fail (Mir.to_whole _ _) (floats ty) = not ty.is_maybe_nan
+unary_can_fail _ _ = false
+
+abbrev pub cast_can_fail : Conversion → (from : Sort) → Bool
+cast_can_fail truncating (floats _) = true
+cast_can_fail truncating _ = false
+cast_can_fail _ _ = true
+
+-- ---- Meanings
+
+abbrev pub int_in : Sort → IntTy
+int_in (naturals t _) = t
+int_in (integers t) = t
+int_in _ = Mir.u8
+
+abbrev pub unsigned_sort : IntTy → Sort
+unsigned_sort t = naturals t (2 ^ width t)
+
+abbrev pub lane_at : (s : Sort) → List (ValueOf s) → (lane : ℕ) → ValueOf s
+lane_at s lanes i = get_or lanes i (decode_scalar s nil)
+
+abbrev pub format_in : Ty → Format
+format_in (Ty.float format) = format
+format_in _ = binary64
+
+abbrev pub on_one_float : Format → UnaryOp → Option (Float → Float)
+on_one_float format (Mir.sqrt any_nan) = some (Arithmetic.sqrt format)
+on_one_float format (Mir.to_whole any_nan way) = some (Arithmetic.to_whole way format)
+on_one_float _ _ = none
+
+abbrev pub on_two_floats : Format → BinaryOp → Option (Float → Float → Float)
+on_two_floats format (Mir.add any_nan) = some (Arithmetic.add format)
+on_two_floats format (Mir.sub any_nan) = some (Arithmetic.sub format)
+on_two_floats format (Mir.mul any_nan) = some (Arithmetic.mul format)
+on_two_floats format (Mir.div any_nan) = some (Arithmetic.div format)
+on_two_floats _ _ = none
+
+abbrev pub fused_lanes : Format → (a b c : List Float) → List Float
+fused_lanes format a b c =
+    zip_with (λ (f : Float → Float) z. f z) (zip_with (Arithmetic.mul_add format) a b) c
+
+abbrev pub signs_of : List ℤ → List Bool
+signs_of = map λ x. ltb_ℤ x (pos 0)
+
+mod _ (count : ℕ) where
+  abbrev pub InEachLane : (can_fail : Bool) → ((lane : ℕ) → Type 0) → Type 0
+  InEachLane can_fail Defined = cond can_fail ((i : ℕ) → i < count → Defined i) (Unit {0})
+
+  abbrev pub mapping :
+      (s to : Sort) (can_fail : Bool) → (ValueOf s → Partial (ValueOf to)) → LaneMeaning
+  mapping s to can_fail f = from_to [ in_vector s ] (in_vector to) λ a.
+      provided (InEachLane can_fail λ i. (f (lane_at s a.0 i)).Defined)
+        (map (λ x. (f x).result) a.0)
+
+  abbrev pub zipping :
+      (s to : Sort) (can_fail : Bool) → (ValueOf s → ValueOf s → Partial (ValueOf to)) → LaneMeaning
+  zipping s to can_fail f = from_to [ in_vector s, in_vector s ] (in_vector to) λ a.
+      provided (InEachLane can_fail λ i. (f (lane_at s a.0 i) (lane_at s a.1.0 i)).Defined)
+        (zip_with (λ x y. (f x y).result) a.0 a.1.0)
+
+  abbrev pub as_mask : Partial Bool → Partial ℤ
+  as_mask it = provided it.Defined (cond it.result (negsuc 0) (pos 0))
+
+  abbrev pub lane_meaning : Target → LaneOp → LaneMeaning
+  lane_meaning target =
+      let sort = sort_of target in
+      let mask_sort = λ (ty : Ty). integers (int_in (sort ty)) in
+      elim [
+        | lanes_from_array ty ↦ from_to [ in_array (sort ty) ] (in_vector (sort ty)) λ a. simply a.0
+        | lanes_to_array ty ↦ from_to [ in_vector (sort ty) ] (in_array (sort ty)) λ a. simply a.0
+        | lanes_splat ty ↦
+            from_to [ by_itself (sort ty) ] (in_vector (sort ty)) λ a. simply (replicate count a.0)
+        | lanes_unary op ty ↦ let s = sort ty in mapping s s (unary_can_fail op s) (on_one op s)
+        | lanes_cast how from to ↦
+            let s = sort from in
+            mapping s (sort to) (cast_can_fail how s) (converted how s (sort to))
+        | lanes_binary op ty ↦
+            let s = sort ty in zipping s s (binary_can_fail op s) (arithmetic op s)
+        | lanes_shift op ty ↦ let s = sort ty in zipping s s (binary_can_fail op s) (shifted op s s)
+        | lanes_fold op ty ↦
+            let s = sort ty in
+            from_to [ by_itself s, in_vector s ] (by_itself s)
+              λ a. simply (foldl (λ x y. (arithmetic op s x y).result) a.0 a.1.0)
+        | lanes_float_unary op ty ↦
+            let it = in_vector (floats (plain (format_in ty))) in
+            let f = or_else (λ x. x) (on_one_float (format_in ty) op) in
+            record (from_to [ it ] it λ a. simply (map f a.0)) { seen = map canonicalize }
+        | lanes_float_binary op ty ↦
+            let it = in_vector (floats (plain (format_in ty))) in
+            let f = or_else (λ x _. x) (on_two_floats (format_in ty) op) in
+            record (from_to [ it, it ] it λ a. simply (zip_with f a.0 a.1.0)) {
+              seen = map canonicalize;
+            }
+        | lanes_float_fold op ty ↦
+            let s = floats (plain (format_in ty)) in
+            let f = or_else (λ x _. x) (on_two_floats (format_in ty) op) in
+            record (from_to [ by_itself s, in_vector s ] (by_itself s)
+              λ a. simply (foldl f a.0 a.1.0)) { seen = canonicalize }
+        | lanes_mul_add ty ↦
+            let it = in_vector (floats (plain (format_in ty))) in
+            let f = fused_lanes (format_in ty) in
+            record (from_to [ it, it, it ] it λ a. simply (f a.0 a.1.0 a.1.1.0)) {
+              seen = map canonicalize;
+            }
+        | lanes_compare op ty mask ↦
+            zipping (sort ty) (mask_sort mask) false λ x y. as_mask (comparison op (sort ty) x y)
+        | lanes_to_bitmask mask ↦
+            from_to [ in_vector (mask_sort mask) ] (by_itself (unsigned_sort Mir.u64))
+              λ a. provided (count ≤ 64) (bitmask (signs_of a.0))
+        | lanes_select mask ty ↦
+            let it = in_vector (sort ty) in
+            from_to [ in_vector (mask_sort mask), it, it ] it
+              λ a. simply (select_lanes (signs_of a.0) a.1.0 a.1.1.0)
+        | lanes_select_bits ty ↦
+            let it = in_vector (sort ty) in
+            from_to [ by_itself (unsigned_sort Mir.u64), it, it ] it
+              λ a. provided (count ≤ 64) (select_lanes (low_bits count a.0) a.1.0 a.1.1.0)
+        | lanes_swizzle ty index ↦
+            let it = in_vector (unsigned_sort (int_in (sort ty))) in
+            from_to [ it, in_vector (unsigned_sort (int_in (sort index))) ] it
+              λ a. simply (map (λ i. get_or a.0 i 0) a.1.0)
+        | lanes_shuffle each indices ty ↦
+            let it = in_vector_of each (sort ty) in
+            from_to [ it, it ] (in_vector_of (length indices) (sort ty))
+              λ a. simply (map (lane_at (sort ty) (a.0 ++ a.1.0)) indices)
+      ]
+
+  -- If no lane is a word, it is the same on every target.
+  abbrev pub on_lanes : (op : LaneOp)
+      → let it = lane_meaning x86_64 op in ValuesIn it.operands → Partial (ValueIn it.result)
+  on_lanes op = (lane_meaning x86_64 op).applied
+
+  abbrev pub seen_of_lanes :
+      (op : LaneOp) → let A = ValueIn (lane_meaning x86_64 op).result in A → A
+  seen_of_lanes op = (lane_meaning x86_64 op).seen

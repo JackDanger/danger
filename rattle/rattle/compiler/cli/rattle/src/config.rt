@@ -1,0 +1,85 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the command line asks of the backend.
+
+use backend::{Config, DEFAULT_FUEL, Generator, Scope};
+use cli::arguments::{Arguments, Level};
+use cli::disk;
+use limits::MAX_LIBRARY_WORKERS;
+use o3_worker::Worker;
+use pool::Pool;
+use profile::Profile;
+use std::sync::Arc;
+
+#[never_panics]
+pub fn of(arguments: &Arguments<'_>) -> Config {
+    match arguments.level() {
+        Level::Baseline => Config::baseline(),
+        Level::Dev => Config::dev(arguments.fuel.unwrap_or(DEFAULT_FUEL)),
+        Level::O3 if arguments.is_whole_program => Config::o3(Scope::WholeProgram),
+        Level::O3 => Config::o3(Scope::EachCrate),
+    }
+}
+
+/// Such a build links no library that is compiled already.
+#[never_panics]
+pub fn of_whole_build(arguments: &Arguments<'_>) -> Config {
+    match arguments.level() {
+        Level::Dev => Config::dev_over_optimized_library(arguments.fuel.unwrap_or(DEFAULT_FUEL)),
+        _ => of(arguments),
+    }
+}
+
+/// Only the optimizing code generator needs any.
+#[never_panics]
+#[unconfined]
+pub fn workers(
+    arguments: &Arguments<'_>,
+    config: Config,
+    pool: &Pool,
+) -> Result<Vec<Worker>, String> {
+    if config.optimizes_library() {
+        return workers_for_library(pool);
+    }
+    let Generator::Optimizing = config.generator() else {
+        return Ok(Vec::new());
+    };
+
+    let count = pool.threads();
+    let mut workers = Worker::several(count);
+    if workers.is_empty() {
+        return Err(String::from(
+            "error: O3 needs 9 GiB of address space for its tables, of which it touches little; \
+             raise the limit on it (ulimit -v), or let the system overcommit memory",
+        ));
+    }
+    if workers.len() < count {
+        disk::note(&format!(
+            "the address space has room for O3's tables on only {} of {count} threads",
+            workers.len()
+        ))?;
+    }
+    if let Some(path) = arguments.profile {
+        let text = String::from_utf8(disk::read(path)?).map_err(|_| disk::damaged(path))?;
+        let profile = Arc::new(Profile::parse(&text));
+        for worker in workers.iter_mut() {
+            worker.follow(Arc::clone(&profile));
+        }
+    }
+    Ok(workers)
+}
+
+/// The build can do without them.
+#[never_panics]
+#[unconfined]
+fn workers_for_library(pool: &Pool) -> Result<Vec<Worker>, String> {
+    let workers = Worker::several(pool.threads().min(MAX_LIBRARY_WORKERS));
+    if workers.is_empty() {
+        disk::note(
+            "the address space has no room for O3's tables, so the library isn't optimized, and the \
+             executable differs from one built with more room",
+        )?;
+    }
+    Ok(workers)
+}

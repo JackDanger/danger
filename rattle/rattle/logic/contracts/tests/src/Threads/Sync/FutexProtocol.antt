@@ -1,0 +1,689 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A three-state futex lock is total, given a credit each time it is taken.
+--
+-- It wakes only after contention, and its waits may read old values. This tests `Blocking.antt` alone,
+-- so the code is a bare tree, the lock guards nothing and its invariant lasts forever.
+mod FutexProtocol {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleAssertions.Assertion {𝓁} use
+    Assertion, Objective, Resources, emp, seen, ◌-∗◌, ◌at◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Derived {𝓁} use Update, never, ◌or◌
+from RattleAssertions.Ghost {𝓁} use Table, variable
+from RattleAssertions.Quantifiers use exists, given, truth
+from RattleAssertions.Shares use half, whole
+from RattleAssertions.Views use ◌⊆◌
+from RattleContractsTests.Support.Effects use MayWait, MayWake
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, atomic, compare_exchange, swap, wait, wake
+from RattleLanguage.Bytes use Bytes, number_bytes, overwrite, range, read_number
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use acquire_release
+from RattleLanguage.Target use Endianness, big_endian, little_endian
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer, no_provenance, uninit
+from RattleMachine.History use Message, View, join
+from RattleMachine.World use atomic_answer, reads, written
+from RattleSep.Derived {𝓁} use anything, seen_twice
+from RattleSep.Ghost {𝓁} use agree, exclusive, rejoin, reset
+from RattleSep.Milestones {𝓁} use credit_below, credit_objective, heard_objective
+from RattleSep.Obtaining use learn
+from RattleSep.Operations.Atomics {𝓁} use Accessor, OpenWord, atomic_rule
+from RattleSep.Operations.Blocking {𝓁} use HasLedger, WaitAccessor, wait_rule, wake_all_rule
+from RattleSep.Operations.Ledger {𝓁} use
+    announce_wake, await_promise, expects_wake, make_promise, obligations_objective,
+    will_wake_objective, will_wake_twice, withdraw_promise
+from RattleSep.Operations.Reasons {𝓁} use excusing, promise_reason, reason_objective
+from RattleSep.Operations.Requests {𝓁} use requesting
+from RattleSep.Script {𝓁} use refute, ◌▸◌
+from RattleSep.State.Messages {𝓁} use
+    AtomicStep, Position, after_writing, is_claimed, messages_after, new_message
+from RattleSep.State.Wait {𝓁} use AreNumbers
+from RattleSep.Triple {𝓁} use
+    bind_rule, doing, every_next, frame, pure_rule, starting, waiting_post, waiting_rule, yielding
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    add_emp, alone, along, applied, assoc, assoc', at_join, at_mono, at_seen, at_split,
+    both_objective, comm, emp_objective, first, forget, from_view, itself, mono, rotate, same,
+    second, to_view, ◌⨾◌
+from RattleSpecs.Proofs.SepDerived {𝓁} use either, on_left, on_right, seen_at
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepObtaining use obtain
+from RattleSpecs.Proofs.SepQuantifiers use choosing, exists_objective, for_each, give
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    basic, begin, by, cases, entailed, exact, finish, framed, from, have, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen
+from RattleSpecs.Proofs.SepTripleStarting use from_each
+from RattleTrees.Tree use iterate, pure, ◌>>=◌ as followed_by
+from RattleTriples.Memory {𝓁} use Machine, obligations, word_at
+from RattleTriples.Milestones {𝓁} use heard
+from RattleTriples.Obligations use Futex, IsBelow, News, Obligation, Patience, no_milestone
+from RattleTriples.Rule {𝓁} use Claim, Code, Logic
+from RattleTriples.State.Book use obligation
+from RattleTriples.State.Ledger {𝓁} use ledger, promise, will_wake
+from RattleTriples.State.Reasons {𝓁} use reason
+from RattleTriples.Triple {𝓁} use Triple
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Word : Type 0 where
+  unlocked locked contended : Word
+
+abbrev number_of : Word → ℕ
+number_of unlocked = 0
+number_of locked = 1
+number_of contended = 2
+
+abbrev word_of : Option ℕ → Word
+word_of (some zero) = unlocked
+word_of (some (suc zero)) = locked
+word_of _ = contended
+
+abbrev bytes_of : ⦃D : Declarations⦄ → Word → Bytes
+bytes_of ⦃D⦄ v = number_bytes D.target.endianness 4 (number_of v) no_provenance
+
+abbrev Reads : ⦃D : Declarations⦄ → Bytes → Word → Type 0
+Reads ⦃D⦄ xs v = read_number D.target.endianness 4 xs ≡ some (number_of v)
+
+read_back : ⦃D : Declarations⦄ (xs : Bytes) (v : Word)
+    → Reads xs v
+    → v ≡ word_of (read_number D.target.endianness 4 xs)
+read_back xs unlocked e = ap word_of (sym e)
+read_back xs locked e = ap word_of (sym e)
+read_back xs contended e = ap word_of (sym e)
+
+stored_in : (order : Endianness) (v : Word)
+    → read_number order 4
+        (overwrite (range 0 4) (number_bytes order 4 (number_of v) no_provenance) λ _. uninit)
+      ≡ some (number_of v)
+stored_in little_endian unlocked = refl
+stored_in little_endian _ = refl
+stored_in big_endian unlocked = refl
+stored_in big_endian _ = refl
+
+stored : ⦃D : Declarations⦄ (v : Word) → Reads (overwrite (range 0 4) (bytes_of v) λ _. uninit) v
+stored ⦃D⦄ = stored_in D.target.endianness
+
+-- ---- The code
+
+mod _ ⦃D : Declarations⦄ (p : Pointer) where
+  abbrev exchange : (o : AtomicOp) → (AtomicAnswer o → Bytes) → Code Word
+  exchange o old =
+      followed_by (requesting (atomic acquire_release o p 4))
+        λ answer. pure (word_of (read_number D.target.endianness 4 (old answer)))
+
+  abbrev swap_in : Word → Code Word
+  swap_in v = exchange (swap (bytes_of v)) λ xs. xs
+
+  abbrev after_swap : Word → Code (Unit {0} ⊎ Unit {0})
+  after_swap unlocked = pure (inr tt)
+  after_swap _ = followed_by (requesting (wait p 2 false)) λ _. pure (inl tt)
+
+  abbrev retry : Unit {0} → Code (Unit {0} ⊎ Unit {0})
+  retry _ = followed_by (swap_in contended) after_swap
+
+  abbrev after_first_try : Word → Code (Unit {0})
+  after_first_try unlocked = pure tt
+  after_first_try _ = iterate retry tt
+
+  -- if word.compare_exchange(0, 1) != 0 { while word.swap(2) != 0 { wait(word, 2) } }
+  abbrev pub lock : Code (Unit {0})
+  lock = followed_by (exchange (compare_exchange 0 (bytes_of locked)) λ xs. xs) after_first_try
+
+  abbrev after_unlock : Word → Code (Unit {0})
+  after_unlock contended = requesting (wake p.address none)
+  after_unlock _ = pure tt
+
+  -- if word.swap(0) == 2 { wake_all(word) }
+  abbrev pub unlock : Code (Unit {0})
+  unlock = followed_by (swap_in unlocked) after_unlock
+
+-- ---- The proof
+
+not_empty : (passed : List Message) (found : Message) (older : List Message)
+    → ¬ (passed ++ found ∷ older ≡ [])
+not_empty [] found older e = let clash : found ∷ older ≡ [] = e in cc
+not_empty (m ∷ rest) found older e = let clash : m ∷ (rest ++ found ∷ older) ≡ [] = e in cc
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ where
+  -- The ghost variable `holder` of `names` says which promise is the holder's.
+  pub record Lock : Type (𝓁 + 2) where
+    pub place : Pointer
+    pub level : ℕ
+    pub credits : ℕ
+    pub start : View
+    pub names : Table ℕ
+    pub holder : ℕ
+
+  mod _ (l : Lock) where
+    abbrev pub futex : Futex
+    futex = record {
+      address = l.place.address;
+      level = l.level;
+      place = 0;
+      sole = none;
+      credits = l.credits;
+    }
+
+    abbrev key : ℕ → Assertion
+    key = variable l.names l.holder (half whole)
+
+    abbrev holding_by : Bool → Assertion
+    holding_by is_awaited = exists λ i. key i ∗ promise (obligation i futex) is_awaited
+
+    abbrev now : Word → Assertion
+    now unlocked = exists λ i. key i ∗ key i
+    -- The holder leaves a credit for whoever first counts on its promise.
+    now locked = holding_by false ∗ credit_below l.credits
+    now contended = holding_by true
+
+    -- A message that ends contention is followed by a wake.
+    abbrev edge : (old new : Word) → Message → Assertion
+    edge contended contended m = emp
+    edge contended _ m = exists λ i. will_wake (obligation i futex) (eqb m.access)
+    edge _ _ m = emp
+
+    abbrev past : Word → List Message → Assertion
+    past v [] = never
+    past v (m ∷ older) =
+        given (Reads m.bytes v)
+          (truth (older ≡ []) or given (m.is_update ≡ true) (exists λ u. edge u v m ∗ past u older))
+
+    abbrev protocol : List Message → Assertion
+    protocol messages = exists λ v. now v ∗ past v messages
+
+    abbrev pub lock_invariant : Assertion
+    lock_invariant =
+        exists λ (z : View × List Message). word_at l.place 4 l.start z.1 at z.0 ∗ protocol z.1
+
+    all_numbers :
+        (v : Word) (messages : List Message) → past v messages ⊢ truth (AreNumbers messages)
+    all_numbers v [] = anything
+    all_numbers v (m ∷ older) = for_each λ e.
+        either (for_each λ last. give (ap is_some e, subst AreNumbers (sym last) tt)) (
+          for_each λ _.
+            for_each
+              λ u. second _ ⨾ all_numbers u older ⨾ for_each λ rest. give (ap is_some e, rest))
+
+    earlier :
+        (v : Word) (m : Message) (passed : List Message) (found : Message) (older : List Message)
+        → past v (m ∷ (passed ++ found ∷ older))
+          ⊢ given (m.is_update ≡ true) (exists λ u. edge u v m ∗ past u (passed ++ found ∷ older))
+    earlier v m passed found older =
+        for_each λ _. either (for_each λ e. absurd (not_empty passed found older e)) itself
+
+    -- Only the latest message can be followed by a write.
+    found_as : (v : Word) (passed : List Message) (found : Message) (older : List Message)
+        → past v (passed ++ found ∷ older)
+          ⊢ truth (
+              (u : Word) × Reads found.bytes u
+              × ((above : Bool)
+                  → is_claimed above passed ≡ false
+                  → (above ≡ false) × ([] ≡ passed) × (v ≡ u)))
+    found_as v [] found older = for_each λ e. forget ⨾ give (v, e, λ above h. (h, refl, refl))
+    found_as v (m ∷ rest) found older =
+        earlier v m rest found older
+        ⨾ for_each λ is_update. for_each λ u.
+          second _
+          ⨾ found_as u rest found older
+          ⨾ for_each λ z.
+            give
+              (z.0, z.1, λ above h. let clash = sym is_update ∙ (z.2 m.is_update h).0 in absurd cc)
+
+    over_edge : (V woken : View) (v : Word) (m : Message)
+        → join V woken m.access ≡ false
+        → edge contended v m ⊢ truth (contended ≡ v) or expects_wake futex woken
+    over_edge V woken contended m unseen = give refl ⨾ on_left _
+    over_edge V woken _ m unseen = for_each λ i.
+        choosing _ i (
+          choosing _ (eqb m.access) (give λ h. let seen_it = h.each m.access grind in grind)
+          ⨾ on_right _)
+        ⨾ on_right _
+
+    stale_contention :
+        (V woken : View) (v : Word) (passed : List Message) (found : Message) (older : List Message)
+        → All (λ (m : Message). join V woken m.access ≡ false) passed
+        → Reads found.bytes contended
+        → past v (passed ++ found ∷ older) ⊢ truth (contended ≡ v) or expects_wake futex woken
+    stale_contention V woken v [] found older unseen two = for_each λ e.
+        forget
+        ⨾ give (read_back found.bytes contended two ∙ sym (read_back found.bytes v e))
+        ⨾ on_left _
+    stale_contention V woken v (m ∷ rest) found older unseen two =
+        earlier v m rest found older
+        ⨾ for_each λ _. for_each λ u. by do
+          from [ "edge", "past" ]
+          cases "past" (stale_contention V woken u rest found older unseen.1 two) do
+            e ← obtain "past" itself
+            exact [ "edge" ] (along (λ x. edge x v m) (sym e) ⨾ over_edge V woken v m unseen.0)
+          exact [ "past" ] (on_right _)
+
+    wake_is_coming :
+        (V woken : View) (messages : List Message) (position : Position (join V woken) messages)
+        → Reads position.found.bytes contended
+        → protocol messages ⊢ expects_wake futex woken
+    wake_is_coming V woken messages position two = for_each λ v. by do
+      from [ "now", "past" ]
+      cases "past"
+          (along (past v) position.parts
+            ⨾ stale_contention V woken v position.passed position.found position.older
+                position.unseen two)
+          do
+            e ← obtain "past" itself
+            i ← obtain "now" (along now (sym e))
+            exact [ "now" ] (choosing _ i (second _ ⨾ on_left _))
+      exact [ "past" ] itself
+
+    abbrev pub holds : (me : ℕ) → List Obligation → Assertion
+    holds me O = exists λ i. key i ∗ obligations me (obligation i futex ∷ O)
+
+    holds_objective : (me : ℕ) (O : List Obligation) → Objective (holds me O)
+    holds_objective me O =
+        exists_objective
+          λ i. both_objective (variable_objective _ _ _ _) (obligations_objective _ _)
+
+    acquiring_it : (me : ℕ) (O : List Obligation)
+        → Update ledger (now unlocked ∗ obligations me O) (holding_by false ∗ holds me O)
+    acquiring_it me O = by do
+      begin [ "keys", "mine" ]
+      _ ← obtain "keys" itself
+      update [ "mine" ] [ "mine" ] (make_promise _ _ futex)
+      i ← obtain "mine" itself
+      have [ "mine" ] [ "mine", "promise" ] itself
+      update [ "keys" ] [ "key", "my key" ] (reset _ _ _ _ i)
+      finish [ "key", "promise", "my key", "mine" ]
+          (assoc' _ _ _ ⨾ mono (choosing _ i itself) (choosing _ i itself))
+
+    counting_on_it : Update ledger (holding_by false ∗ credit_below l.credits) (holding_by true)
+    counting_on_it = by do
+      begin [ "now", "credit" ]
+      i ← obtain "now" itself
+      paid ← obtain "credit" itself
+      have [ "now" ] [ "key", "promise" ] itself
+      update [ "promise", "credit" ] [ "promise" ] (await_promise _ _ paid.0 paid.1)
+      finish [ "key", "promise" ] (choosing _ i itself)
+
+    abbrev outcome : (me : ℕ) → List Obligation → (Lost : Assertion) → Word → Assertion
+    outcome me O Lost unlocked = holds me O
+    outcome me O Lost _ = Lost
+
+    outcome_objective : {Lost : Assertion} (me : ℕ) (O : List Obligation)
+        → Objective Lost
+        → (v : Word) → Objective (outcome me O Lost v)
+    outcome_objective me O lost unlocked = holds_objective me O
+    outcome_objective me O lost _ = lost
+
+    abbrev contender : (me : ℕ) → List Obligation → Assertion
+    contender me O = obligations me O ∗ credit_below l.credits
+
+    contender_objective : (me : ℕ) (O : List Obligation) → Objective (contender me O)
+    contender_objective me O =
+        both_objective (obligations_objective _ _) (exists_objective λ z. credit_objective z.0)
+
+    abbrev returning : (me : ℕ) → List Obligation → News → Assertion
+    returning me O news = heard news ∗ contender me O
+
+    -- A loser's excuse is the holder's promise.
+    abbrev loser : (me : ℕ) → List Obligation → News → Assertion
+    loser me O news = reason news l.level l.credits ∗ contender me O
+
+    losing : (me : ℕ) (O : List Obligation) (news : News)
+        → Update ledger (holding_by true ∗ returning me O news) (holding_by true ∗ loser me O news)
+    losing me O news = by do
+      begin [ "now", "news", "mine", "credit" ]
+      i ← obtain "now" itself
+      have [ "now" ] [ "key", "promise" ] itself
+      update [ "news", "promise" ] [ "promise", "reason" ] (promise_reason _ news refl)
+      have [ "key", "promise" ] [ "now" ] (choosing _ i itself ⨾ same (holding_by true))
+      finish [ "now", "reason", "mine", "credit" ] itself
+
+    swapping_two : (me : ℕ) (O : List Obligation) (news : News) (v : Word)
+        → Update ledger
+            (now v ∗ returning me O news)
+            (holding_by true ∗ outcome me O (loser me O news) v)
+    swapping_two me O news locked = record { it = framed _ counting_on_it } ▸ losing me O news
+    swapping_two me O news contended = losing me O news
+    swapping_two me O news unlocked = by do
+      begin [ "now", "_", "mine", "credit" ]
+      update [ "now", "mine" ] [ "now", "mine" ] (acquiring_it me O)
+      update [ "now", "credit" ] [ "now" ] counting_on_it
+      finish [ "now", "mine" ] itself
+
+    releasing : (me : ℕ) (O : List Obligation) (is_awaited : Bool)
+        → holding_by is_awaited ∗ holds me O
+          ⊢ now unlocked
+            ∗ exists λ i.
+              obligations me (obligation i futex ∷ O) ∗ promise (obligation i futex) is_awaited
+    releasing me O is_awaited = by do
+      from [ "now", "mine" ]
+      j ← obtain "now" itself
+      i ← obtain "mine" itself
+      e ← learn [ "now", "mine" ] (mono (first _) (first _) ⨾ agree _ _ _ _ _ _)
+      have [ "now" ] [ "key", "promise" ]
+          (along (λ k. key k ∗ promise (obligation k futex) is_awaited) e)
+      have [ "mine" ] [ "my key", "mine" ] itself
+      exact [ "key", "my key", "mine", "promise" ]
+          (assoc' _ _ _ ⨾ mono (choosing _ i itself) (choosing _ i itself))
+
+    abbrev released : (me : ℕ) → List Obligation → Word → Assertion
+    released me O contended = exists λ (z : ℕ × View).
+        seen z.1 ∗ obligations me (obligation z.0 futex ∷ O) ∗ will_wake (obligation z.0 futex) z.1
+    released me O _ = obligations me O
+
+    swapping_zero : (me : ℕ) (O : List Obligation) (v : Word) (m : Message)
+        → m.view m.access ≡ true
+        → Update ledger
+            (now v ∗ holds me O)
+            (now unlocked ∗ edge v unlocked m ∗ released me O v at m.view)
+    swapping_zero me O unlocked m has_seen = by do
+      begin [ "now", "mine" ]
+      j ← obtain "now" itself
+      i ← obtain "mine" itself
+      refute [ "now", "mine" ] (mono (rejoin _ _ _ _) (first _) ⨾ exclusive _ _ _ _ _)
+    swapping_zero me O locked m has_seen = by do
+      begin [ "both" ]
+      have [ "both" ] [ "now", "mine" ] (mono (first _) itself ⨾ releasing me O false)
+      i ← obtain "mine" itself
+      update [ "mine" ] [ "mine" ] (withdraw_promise _ _ _)
+      finish [ "now", "mine" ] (mono itself (to_view _ (obligations_objective _ _) ⨾ add_emp))
+    swapping_zero me O contended m has_seen = by do
+      begin [ "both" ]
+      have [ "both" ] [ "now", "mine" ] (releasing me O true)
+      i ← obtain "mine" itself
+      have [ "mine" ] [ "mine", "promise" ] itself
+      update [ "promise" ] [ "due" ] (announce_wake _ (eqb m.access))
+      have [ "due" ] [ "due", "edge" ] (will_wake_twice _ _)
+      let within : eqb m.access ⊆ m.view = record {
+        each = λ k h. let e : k ≡ m.access = grind in ap m.view e ∙ has_seen;
+      }
+      finish [ "now", "edge", "mine", "due" ] (
+          mono itself (
+            mono (choosing _ i itself) (
+              add_emp
+              ⨾ mono (at_seen within)
+                  (to_view _ (both_objective (obligations_objective _ _) (will_wake_objective _ _)))
+              ⨾ at_join _ _ _
+              ⨾ at_mono _ (choosing _ (i, eqb m.access) itself))))
+
+  mod _ ⦃L : Logic⦄ (has : HasLedger) (l : Lock)
+      (kept : L.outer ⊢ lock_invariant l ∗ (lock_invariant l -∗ L.outer)) where
+    abbrev rest_of : Assertion → OpenWord → Assertion
+    rest_of P x =
+        given (x.start ≡ l.start) (protocol l x.messages ∗ (lock_invariant l -∗ L.outer) ∗ P)
+
+    opening : (P : Assertion)
+        → Objective P
+        → (V : View)
+        → L.outer ∗ (seen l.start ∗ P) at V
+          ⊢ exists λ (x : OpenWord).
+            given
+              (x.start ⊆ V × AreNumbers x.messages)
+              (word_at l.place 4 x.start x.messages at x.view ∗ rest_of P x)
+    opening P objective V = by do
+      from [ "outer", "mine" ]
+      have [ "mine" ] [ "seen", "p" ] (at_split _ _ _ ⨾ mono (seen_at _ _) (from_view _ objective))
+      has_seen ← obtain "seen" itself
+      have [ "outer" ] [ "invariant", "outer" ] kept
+      z ← obtain "invariant" itself
+      have [ "invariant" ] [ "word", "protocol" ] itself
+      numbers ← learn [ "protocol" ] (for_each λ v. second _ ⨾ all_numbers l v z.1)
+      exact [ "word", "protocol", "outer", "p" ] (
+          choosing _ (record { start = l.start; view = z.0; messages = z.1 })
+            (choosing _ (has_seen, numbers) (mono itself (give refl))))
+
+    closing : (start U : View) (messages : List Message)
+        → start ≡ l.start
+        → (lock_invariant l -∗ L.outer)
+            ∗ word_at l.place 4 start messages at U
+            ∗ protocol l messages
+          ⊢ L.outer
+    closing start U messages e =
+        mono itself (
+          choosing _ (U, messages) (mono (along (λ V. word_at l.place 4 V messages at U) e) itself))
+        ⨾ applied _
+
+    -- What an operation does when it finds the word u: nothing, or a step of the protocol.
+    abbrev Effect : AtomicOp → Assertion → (Word → Assertion) → Word → Bytes → Type (𝓁 + 1)
+    Effect o P Φ u xs =
+        ((written D.target.endianness o 4 xs ≡ none) × P ⊢ Φ u)
+        ⊎ ((v : Word) × (written D.target.endianness o 4 xs ≡ some (bytes_of v))
+            × ((m : Message)
+                → m.view m.access ≡ true
+                → Update ledger (now l u ∗ P) (now l v ∗ edge l u v m ∗ Φ u at m.view)))
+
+    exchange_rule :
+        {c : Claim} (o : AtomicOp) (old : AtomicAnswer o → Bytes) (P : Assertion)
+        (Φ : Word → Assertion)
+        → Objective P
+        → reads o ≡ true
+        → ((xs : Bytes) → xs ≡ old (atomic_answer o xs))
+        → ((u : Word) (xs : Bytes) → Reads xs u → Effect o P Φ u xs)
+        → Triple c (seen l.start ∗ P) (exchange l.place o old) Φ
+    exchange_rule o old P Φ objective is_update answers effect =
+        let Ψ = λ (answer : AtomicAnswer o).
+          Φ (word_of (read_number D.target.endianness 4 (old answer))) in
+        let accessor : Accessor o l.place 4 (seen l.start ∗ P) (λ _. Ψ) = record {
+          Rest = λ _ x. rest_of P x ∗ L.world;
+          numbers = λ _ _ x.
+              first _ ⨾ for_each λ _. first _ ⨾ for_each λ v. second _ ⨾ all_numbers l v x.messages;
+          opens = λ V. by do
+            begin [ "world", "mine" ]
+            have [ "world" ] [ "world", "outer" ] itself
+            have [ "outer", "mine" ] [ "word" ] (opening P objective V)
+            x ← obtain "word" itself
+            facts ← obtain "word" itself
+            finish [ "word", "world" ] (choosing _ x (choosing _ facts.0 (assoc _ _ _)));
+          closes = λ V x s. by do
+            begin [ "word", "rest", "world" ]
+            update [ "world", "word", "rest" ] [ "all" ] (basic (stepping V x s).it)
+            finish [ "all" ] (assoc' _ _ _);
+        } in
+        bind_rule _ (atomic_rule accessor)
+          λ answer. strengthen (for_each λ _. itself) (pure_rule _ Φ)
+      where
+        stepping : (V : View) (x : OpenWord) (s : AtomicStep o 4 V x.messages)
+            → Update L.world
+                (word_at l.place 4 x.start (messages_after s) at join x.view s.view ∗ rest_of P x)
+                (L.outer
+                  ∗ Φ (word_of (
+                      read_number D.target.endianness 4
+                        (old (atomic_answer o s.position.found.bytes))))
+                    at s.view)
+        stepping V x s = by do
+          begin [ "word", "rest" ]
+          same_start ← obtain "rest" itself
+          have [ "rest" ] [ "protocol", "outer", "p" ] itself
+          v ← obtain "protocol" itself
+          have [ "protocol" ] [ "now", "past" ] itself
+          let found = s.position.found
+          let word =
+              λ (messages : List Message). word_at l.place 4 x.start messages at join x.view s.view
+          z ← learn [ "past" ] (
+              along (past l v) s.position.parts
+              ⨾ found_as l v s.position.passed found s.position.older)
+          let result =
+              along (λ u. Φ u at s.view)
+                (read_back found.bytes z.0 z.1
+                  ∙ ap (λ xs. word_of (read_number D.target.endianness 4 xs)) (answers found.bytes))
+          elim (effect z.0 found.bytes z.1) [
+            | inl nothing ↦ do
+              have [ "word" ] [ "word" ] (along (λ y. word (after_writing s y)) nothing.0)
+              have [ "outer", "word", "now", "past" ] [ "outer" ] (
+                  mono itself (mono itself (choosing _ v itself))
+                  ⨾ closing x.start (join x.view s.view) x.messages same_start)
+              finish [ "outer", "p" ]
+                  (mono itself (to_view _ objective ⨾ at_mono _ nothing.1 ⨾ result))
+            | inr step ↦ do
+              let latest = z.2 false (s.unclaimed (ap is_some step.1))
+              let m = new_message s (bytes_of step.0)
+              let before : List Message = found ∷ s.position.older
+              have [ "word" ] [ "word" ] (
+                  along (λ y. word (after_writing s y)) step.1
+                  ⨾ along (λ y. word (y ++ m ∷ before)) (sym latest.1))
+              have [ "now" ] [ "now" ] (along (now l) latest.2)
+              have [ "past" ] [ "past" ] (
+                  along (past l v) (s.position.parts ∙ ap (λ y. y ++ before) (sym latest.1))
+                  ⨾ along (λ u. past l u before) latest.2)
+              update [ "now", "p" ] [ "now", "edge", "result" ]
+                  (has.steps _ _ (step.2 m s.has_access))
+              have [ "edge", "past" ] [ "past" ] (
+                  choosing _ (stored step.0)
+                    (choosing _ is_update (choosing _ z.0 itself) ⨾ on_right _)
+                  ⨾ same (past l step.0 (m ∷ before)))
+              have [ "outer", "word", "now", "past" ] [ "outer" ] (
+                  mono itself (mono itself (choosing _ step.0 itself))
+                  ⨾ closing x.start (join x.view s.view) (m ∷ before) same_start)
+              finish [ "outer", "result" ] (mono itself result)
+          ]
+
+    quietly : (u v : Word) (P Q : Assertion) (m : Message)
+        → emp ⊢ edge l u v m
+        → Objective Q
+        → Update ledger P (now l v ∗ Q)
+        → Update ledger P (now l v ∗ edge l u v m ∗ Q at m.view)
+    quietly u v P Q m no_wake objective step =
+        step ▸ entailed (mono itself (add_emp ⨾ mono no_wake (to_view _ objective)))
+
+    mod _ (c : Claim) ⦃may_wait : MayWait c.fold⦄ (O : List Obligation)
+        (below : IsBelow l.level O) where
+      abbrev trying : Assertion
+      trying = seen l.start ∗ contender l c.thread O
+
+      abbrev acquired : Unit {0} → Assertion
+      acquired _ = holds l c.thread O
+
+      abbrev waiter : WaitAccessor l.place (seen l.start ∗ emp) emp
+      waiter = record {
+        Rest = λ _. rest_of emp;
+        opens = λ V. entailed (opening emp emp_objective V);
+        closes = λ V W x _. by do
+          begin [ "word", "rest" ]
+          e ← obtain "rest" itself
+          have [ "rest" ] [ "protocol", "outer", "nothing" ] itself
+          have [ "outer", "word", "protocol" ] [ "outer" ]
+              (closing x.start (join x.view W) x.messages e)
+          finish [ "outer", "nothing" ] (mono itself (to_view _ emp_objective));
+      }
+
+      abbrev patience : Patience
+      patience = (no_milestone, l.credits)
+
+      abbrev round_post : News → Unit {0} ⊎ Unit {0} → Assertion
+      round_post =
+          waiting_post {Stage = Unit {0}} c (λ _ _. trying) (λ _ _. ⊥) (λ _. patience) acquired tt
+
+      waits : (news : News) (old : Word)
+          → Triple c
+              (outcome l c.thread O (loser l c.thread O news) old ∗ seen l.start)
+              (after_swap l.place old)
+              (round_post news)
+      waits news unlocked = do starting [ "holds", "_" ]; yielding _ [ "holds" ] itself
+      waits news _ = do
+        starting [ "lost", "seen" ]
+        have [ "lost" ] [ "reason", "mine", "credit" ] itself
+        have [ "seen" ] [ "seen", "copy" ] (seen_twice _ ⨾ mono itself alone)
+        _ ← doing _ [ "copy", "mine" ] "result" (
+            wait_rule waiter 2 ⦃allowed = may_wait _ _ _⦄ has (record { futex = futex l; owes = O })
+              refl below
+              λ V woken x position two.
+                for_each λ _. first _ ⨾ wake_is_coming l V woken x.messages position two)
+        have [ "result" ] [ "_", "mine" ] itself
+        yielding _ [ "reason", "mine", "seen", "credit" ]
+            (excusing _ _ _ patience l.level O below (rotate _ _ _) ⨾ on_right _)
+
+      retries : (news : News) → Triple c (heard news ∗ trying) (retry l.place tt) (round_post news)
+      retries news =
+          strengthen
+            (by do
+              from [ "news", "seen", "mine" ]
+              have [ "seen" ] [ "seen", "copy" ] (seen_twice _)
+              have [ "copy", "news", "mine" ] [ "mine" ] itself
+              exact [ "mine", "seen" ] itself)
+            (bind_rule (after_swap l.place)
+              (frame (seen l.start) (
+                exchange_rule (swap (bytes_of contended)) (λ xs. xs) (returning l c.thread O news)
+                  (outcome l c.thread O (loser l c.thread O news))
+                  (both_objective (heard_objective news) (contender_objective l c.thread O)) refl
+                  (λ _. refl)
+                  λ u xs _. inr (contended, refl,
+                    λ m _.
+                      quietly u contended _ _ m
+                        (elim u as (λ v. emp ⊢ edge l v contended m) [
+                          | unlocked ↦ itself
+                          | locked ↦ itself
+                          | contended ↦ itself
+                        ])
+                        (outcome_objective l c.thread O
+                          (both_objective (reason_objective _ _ _)
+                            (contender_objective l c.thread O))
+                          u)
+                        (swapping_two l c.thread O news u))))
+              (waits news))
+
+      abbrev FirstTry : Word → Bytes → Type (𝓁 + 1)
+      FirstTry =
+          Effect (compare_exchange 0 (bytes_of locked)) (contender l c.thread O)
+            (outcome l c.thread O (contender l c.thread O))
+
+      first_try : (u : Word) (xs : Bytes) → Reads xs u → FirstTry u xs
+      first_try u xs e =
+          by_word u (ap (λ n. bind n λ held. only_if (eqb held 0) (bytes_of locked)) e)
+        where
+          by_word : (v : Word)
+              → written D.target.endianness (compare_exchange 0 (bytes_of locked)) 4 xs
+                ≡ only_if (eqb (number_of v) 0) (bytes_of locked)
+              → FirstTry v xs
+          by_word unlocked writes = inr (locked, writes,
+              λ m _. quietly unlocked locked _ _ m itself (holds_objective l c.thread O) (
+                by do
+                  begin [ "now", "mine", "credit" ]
+                  update [ "now", "mine" ] [ "now", "mine" ] (acquiring_it l c.thread O)
+                  finish [ "now", "credit", "mine" ] (assoc' _ _ _)))
+          by_word _ writes = inl (writes, itself)
+
+      pub lock_rule :
+          Triple c
+            (seen l.start ∗ obligations c.thread O ∗ credit_below l.credits)
+            (lock l.place)
+            acquired
+      lock_rule = strengthen (mono (seen_twice _) itself ⨾ assoc _ _ _ ⨾ comm _ _) (
+          bind_rule (after_first_try l.place)
+            (frame (seen l.start) (
+              exchange_rule (compare_exchange 0 (bytes_of locked)) (λ xs. xs) _
+                (outcome l c.thread O (contender l c.thread O)) (contender_objective l c.thread O)
+                refl (λ _. refl) first_try))
+            goes_on)
+        where
+          goes_on : (old : Word)
+              → Triple c
+                  (outcome l c.thread O (contender l c.thread O) old ∗ seen l.start)
+                  (after_first_try l.place old)
+                  acquired
+          goes_on unlocked = strengthen (first _) (pure_rule tt acquired)
+          goes_on _ = strengthen (comm _ _) (
+              waiting_rule {Stage = Unit {0}} c (λ _ _. trying) (λ _ _. ⊥) (λ _. patience) acquired
+                (retry l.place) (λ _ news _. retries news) tt (every_next λ _ bad. absurd bad) tt)
+
+    pub unlock_rule : {c : Claim} ⦃may_wake : MayWake c.fold⦄ (O : List Obligation)
+        → Triple c (seen l.start ∗ holds l c.thread O) (unlock l.place) λ _. obligations c.thread O
+    unlock_rule {c} ⦃may_wake⦄ O =
+        bind_rule (after_unlock l.place)
+          (exchange_rule (swap (bytes_of unlocked)) (λ xs. xs) _ (released l c.thread O)
+            (holds_objective l c.thread O) refl (λ _. refl)
+            λ u xs _. inr (unlocked, refl, swapping_zero l c.thread O u))
+          wakes
+      where
+        wakes : (old : Word)
+            → Triple c
+                (released l c.thread O old)
+                (after_unlock l.place old)
+                λ _. obligations c.thread O
+        wakes contended =
+            from_each
+              λ z. wake_all_rule has (obligation z.0 (futex l)) ⦃allowed = may_wake _ _⦄ O z.1
+        wakes _ = pure_rule tt λ _. obligations c.thread O

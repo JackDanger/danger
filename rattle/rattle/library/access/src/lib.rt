@@ -1,0 +1,133 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Thread locals that have an initializer and a safe accessor.
+//!
+//! The proof of every accessor is in `specs/`. It names `os`'s contracts, which `os`'s own specs can't.
+
+// For the macro.
+pub use core::mem::forget;
+pub use core::option::Option;
+pub use os::thread_local::{Lent, ThreadLocal, destroy, lend, replace, stage};
+
+/// The macros name this, as a caller's item could hide `bool`.
+pub type Lending<T> = Result<Lent<T>, bool>;
+
+/// Declares thread locals. Each thread runs the initializer when it first uses one, and drops the value when
+/// it ends, as `os::thread_local` says.
+///
+/// ```
+/// thread_local! {
+///     static POOL: Pool = Pool::new();
+///
+///     #[uses(POOL, Global)]
+///     static BUFFER: Vec<u8> = Vec::new();
+/// }
+/// ```
+///
+/// Each name is a constant with the method `replace`. The first call stores its argument, and then runs the
+/// initializer for the value to return.
+///
+/// A macro can't write another crate's contract, so `replace` is total only in a crate marked `#![total]`.
+/// Declare a thread local in such a crate if a destructor uses it. Its own destructor can take a `Mutex` only
+/// at level 0. Each name is also a module, so a path in the type or in `uses` can't start with `super`.
+#[macro_export]
+macro_rules! thread_local {
+    ($(
+        $(#[doc = $doc:literal])*
+        $(#[uses($($($used:ident)::+),+ $(,)?)])?
+        $visibility:vis static $name:ident: $type:ty = $initial:expr
+    );* $(;)?) => {$(
+        $visibility const $name: $name::LocalKey = $name::LocalKey;
+
+        $visibility mod $name {
+            use super::*;
+
+            #[derive(Clone, Copy)]
+            #[uses(SLOT)]
+            pub struct LocalKey;
+
+            #[thread_local$((uses($($($used)::+),+)))?]
+            pub static SLOT: $crate::ThreadLocal<$type>;
+        }
+
+        impl $name::LocalKey {
+            /// Swaps the value for another. It aborts if the destructor has started, which proved code rules out.
+            pub fn replace(self, __new: $type) -> $type {
+                match Self::access($crate::Option::Some(__new)) {
+                    // With `@`, a constant of the caller's that has this name is an error, not a pattern.
+                    $crate::Option::Some(__old @ _) => __old,
+                    // Dropping it would ask this function to meet the conditions of the type's drop.
+                    __none => {
+                        $crate::forget(__none);
+                        $initial
+                    }
+                }
+            }
+
+            // The compiler knows this function by its name.
+            fn access(__value: $crate::Option<$type>) -> $crate::Option<$type> {
+                unsafe {
+                    $crate::replace(
+                        &raw const $name::SLOT,
+                        __value,
+                        $crate::destroy::<$type>,
+                        $crate::stage(&raw const $name::SLOT),
+                    )
+                }
+            }
+        }
+    )*};
+}
+
+/// What a key of `lent_local!` holds.
+pub trait Slot {
+    type Value;
+}
+
+/// The part of `std`'s `thread_local!` that this crate proves. The module reaches the type through `Slot`, whose
+/// impl is beside the macro's call, so a type can use a name that only a block there has.
+#[macro_export]
+macro_rules! lent_local {
+    ($(#[$note:meta])* $visibility:vis mod $name:ident: $type:ty, uses [$($used:tt)+] $($more:tt)*) => {
+        $(#[$note])*
+        $visibility mod $name {
+            use super::*;
+            use $($used)+ as __Used;
+
+            pub(super) struct __Value;
+
+            #[uses(__SLOT)]
+            pub struct __LocalKey;
+
+            #[thread_local(uses(__Used $($more)*))]
+            pub(super) static __SLOT: $crate::ThreadLocal<<__Value as $crate::Slot>::Value>;
+        }
+
+        $(#[$note])*
+        impl $crate::Slot for $name::__Value {
+            type Value = $type;
+        }
+
+        // The compiler knows these functions by their names.
+        $(#[$note])*
+        impl $name::__LocalKey {
+            fn access(__value: $crate::Option<$type>) -> $crate::Option<$type> {
+                unsafe {
+                    $crate::replace(
+                        &raw const $name::__SLOT,
+                        __value,
+                        $crate::destroy::<$type>,
+                        $crate::stage(&raw const $name::__SLOT),
+                    )
+                }
+            }
+
+            #[inline]
+            unsafe fn lend() -> $crate::Lending<$type> {
+                unsafe { $crate::lend(&raw const $name::__SLOT) }
+            }
+        }
+    };
+}

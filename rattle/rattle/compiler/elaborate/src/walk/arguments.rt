@@ -1,0 +1,318 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A call's arguments. A `&mut` that the source left implicit is only reserved in its turn, and
+//! borrowed after the others, so that they can read the place, as in `v.push(v.len())`.
+
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use IsSettled, OwesValues, Settles };
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    CanDeliver, Has, HasCallee, HasExpr, HasReservation, HasReservations, HasValue, IsReady, Keeps
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::op::{Callee, Name, Op, Rvalue, Value};
+use crate::place::{Origin, Place, Step};
+use crate::walk::task::Task;
+use crate::walk::tasks::{Tasks, then};
+use crate::walk::{Delivery, Need, Walk};
+use crate::{Error, Flaw};
+use base::Span;
+use typeck::{Expr, ExprKind};
+use types::{Access, Head, LangItem};
+
+#[derive(Clone, Copy)]
+struct Reservation {
+    place: Place,
+    /// Whether it is what a slice or a `dyn` pointer points to.
+    is_wide: bool,
+    /// Keeps the place reserved while it is in use.
+    holder: Place,
+    argument: Place,
+    /// Of the statement that reserves it.
+    position: usize,
+}
+
+/// What the earlier arguments of a call leave for the later ones.
+#[derive(Drop)]
+pub(crate) struct Arguments {
+    span: Span,
+    reserved: Vec<Reservation>,
+}
+
+impl Arguments {
+    fn new(span: Span) -> Self
+        ensures { result.reserved ≡ [] }
+    {
+        Arguments {
+            span,
+            reserved: Vec::new(),
+        }
+    }
+}
+
+impl<'a> Walk<'a> {
+    pub(crate) fn call_with(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        to: Delivery,
+        callee: Callee,
+        exprs: &'a [Expr],
+    )
+        requires known {
+            IsReady self.old
+            × CanDeliver self.old to
+            × HasCallee self.old callee
+            × All (HasExpr self.old) exprs.now
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let span = self.tree.span(to.expr);
+        then!(self, todo, after self.arguments(todo, Arguments::new(span), exprs), [
+            Task::FinishCall(to, callee, exprs.len())
+        ]);
+    }
+
+    /// The reserved borrows take effect after the last one.
+    pub(crate) fn arguments(&mut self, todo: &mut Tasks<'a>, mut it: Arguments, left: &'a [Expr])
+        requires it { HasReservations self.old it.reserved }
+        requires known { IsReady self.old × All (HasExpr self.old) left.now }
+        requires todo { OwesValues (length left.now) self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        for index in 0..left.len() {
+            let (expr, later) = (left[index], &left[index + 1..]);
+            let value = if let Some(inner) = self.lent_by(expr) {
+                let Some(found) = self.short_path(inner) else {
+                    return then!(self, todo, after self.place(todo, inner, Need::Write), [
+                        Task::Reserve(it, expr, later)
+                    ]);
+                };
+                self.reserve(expr, found, later, &mut it.reserved)
+            } else {
+                let is_last = it.reserved.is_empty() && self.is_used_in_place(expr, later);
+                match self.start_operand(expr, is_last) {
+                    Ok(value) => value,
+                    Err(rest) if later.is_empty() && it.reserved.is_empty() => {
+                        return self.finish_operand(todo, expr, rest);
+                    }
+                    Err(rest) => {
+                        return then!(
+                        self,
+                        todo,
+                        after self.finish_operand(todo, expr, rest),
+                        [Task::Arguments(it, later)]
+                    );
+                    }
+                }
+            };
+            todo.give_value(self, value);
+        }
+
+        for &reservation in &it.reserved {
+            self.activate(it.span, reservation);
+        }
+    }
+
+    pub(crate) fn reserve_and_go_on(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        mut it: Arguments,
+        expr: Expr,
+        found: Place,
+        later: &'a [Expr],
+    )
+        requires it { HasReservations self.old it.reserved }
+        requires found { Has self.old found }
+        requires known {
+            IsReady self.old × HasExpr self.old expr × All (HasExpr self.old) later.now
+        }
+        requires todo { OwesValues (length later.now + 1) self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let value = self.reserve(expr, found, later, &mut it.reserved);
+        todo.give_value(self, value);
+        self.arguments(todo, it, later);
+    }
+
+    /// Reserves a place for as long as `later` runs. The reference is valid once a task has
+    /// finished the `Arguments`.
+    pub(super) fn reserve_during(
+        &mut self,
+        expr: Expr,
+        found: Place,
+        later: Expr,
+    ) -> (Arguments, Value)
+        requires found { Has self.old found }
+        requires known { IsReady self.old × HasExpr self.old expr × HasExpr self.old later }
+        ensures keeps { Keeps self.old self.new }
+        ensures reserved { HasReservations self.new result.0.reserved }
+        ensures has { HasValue self.new result.1 }
+    {
+        let mut it = Arguments::new(self.tree.span(expr));
+
+        // A write through a raw pointer could change where the place is, so then it is borrowed at once.
+        let may_move = matches!(self.lent_by(expr), Some(place) if self.has_raw_pointer(place));
+        let value = [later];
+        let during: &[Expr] = if may_move { &[] } else { &value };
+
+        let reference = self.reserve(expr, found, during, &mut it.reserved);
+        (it, reference)
+    }
+
+    fn lent_by(&self, argument: Expr) -> Option<Expr>
+        requires known { IsReady self.now × HasExpr self.now argument }
+        ensures typed { IfSome result (HasExpr self.now) }
+    {
+        match self.tree.kind(argument) {
+            ExprKind::Reserve(place) => Some(place),
+            ExprKind::Reborrow(pointer)
+                if self.cx.is_exclusive(self.tree.ty(argument))
+                    && !matches!(
+                        self.tree.kind(pointer),
+                        ExprKind::Elements(_) | ExprKind::Subslice(..)
+                    )
+                    && self.cx.lang_of(self.tree.ty(pointer)) != Some(LangItem::BoxDyn) => Some(
+                pointer,
+            ),
+            _ => None,
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        expr: Expr,
+        found: Place,
+        later: &[Expr],
+        reserved: &mut Vec<Reservation>,
+    ) -> Value
+        requires reserved { HasReservations self.old reserved.old }
+        requires known {
+            IsReady self.old
+            × HasExpr self.old expr
+            × Has self.old found
+            × All (HasExpr self.old) later.now
+        }
+        ensures keeps { Keeps self.old self.new }
+        ensures reserved { HasReservations self.new reserved.new }
+        ensures has { HasValue self.new result }
+    {
+        let (ty, span) = (self.tree.ty(expr), self.tree.span(expr));
+        let is_dyn = matches!(
+            self.cx.lang_of(self.ty_of(found)),
+            Some(LangItem::MutDyn | LangItem::PinDyn)
+        );
+        let mut place = self.out_of_element(span, found, is_dyn);
+        let is_wide = self.cx.access(ty).is_none();
+        let borrow = if is_wide {
+            place = self.lent_contents(span, Access::Unique, place);
+            Rvalue::Reborrow(Access::Unique, place)
+        } else {
+            self.borrow(span, Access::Unique, place)
+        };
+        if !self.may_read(later, place)
+            || self.is_behind_raw_pointer(place)
+            || !self.open.draft.is_reachable()
+        {
+            return self.computed(span, ty, borrow);
+        }
+
+        if !self.are_quiet(later) {
+            self.check_bounds(span, place);
+        }
+
+        let (holder, argument) = (self.temporary(span, ty), self.temporary(span, ty));
+        let position = self
+            .open
+            .draft
+            .append(span, Name::None, Op::Reserve(holder, place));
+        reserved.push(Reservation {
+            place,
+            is_wide,
+            holder,
+            argument,
+            position,
+        });
+        Value::Move(argument)
+    }
+
+    /// If an argument changed where the place is, the borrow stays in its turn.
+    fn activate(&mut self, span: Span, it: Reservation)
+        requires it { HasReservation self.old it }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let rvalue = if it.is_wide {
+            Rvalue::Reborrow(Access::Unique, it.place)
+        } else {
+            Rvalue::Borrow(Access::Unique, it.place)
+        };
+        let borrow = Op::Assign(it.argument, rvalue);
+        if self.open.draft.changes_a_pointer_to(it.place, it.position)
+            || self.may_redirect(it.place, it.position)
+        {
+            if !self.open.draft.replace(it.position, borrow) {
+                self.cx.flaw(span, Flaw::UnbalancedDraft);
+            }
+            if self.open.draft.awaits_since(it.position) {
+                self.cx.report(span, Error::AwaitAfterChangedReceiver);
+            }
+        } else {
+            self.push(span, Op::Mention(it.holder));
+            if !it.is_wide {
+                self.note_unpin(span, Access::Unique, it.place);
+            }
+            self.push(span, borrow);
+        }
+    }
+
+    fn are_quiet(&self, exprs: &[Expr]) -> bool
+        requires known { IsReady self.now × All (HasExpr self.now) exprs.now }
+    {
+        for &expr in exprs {
+            if !self.is_quiet(expr) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn may_read(&self, later: &[Expr], place: Place) -> bool
+        requires place { Has self.now place }
+        requires known { IsReady self.now × All (HasExpr self.now) later.now }
+    {
+        let root = self.open.draft.places().root(place);
+        for &expr in later {
+            let is_apart = match self.tree.kind(expr) {
+                ExprKind::Constant(_) => true,
+                ExprKind::Variable(variable) => match self.open.draft.variable(variable) {
+                    Some(other) => self.open.draft.places().root(other) != root,
+                    None => false,
+                },
+                _ => false,
+            };
+            if !is_apart {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn is_behind_raw_pointer(&self, place: Place) -> bool
+        requires place { Has self.now place }
+        requires known { IsReady self.now }
+    {
+        let mut current = place;
+        while let Origin::Inside(parent, step) = self.open.draft.places().origin(current) {
+            if step == Step::Deref
+                && matches!(self.cx.types.head(self.ty_of(parent)), Head::Pointer { .. })
+            {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+}

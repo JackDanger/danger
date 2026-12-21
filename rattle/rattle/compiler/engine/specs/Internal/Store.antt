@@ -1,0 +1,129 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a contract sees of a `Store`, and the `Build` that it stands for.
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
+from Rattle.engine.specs.Build use Build
+from Rattle.engine.specs.Internal.Interner use HasNoRepeats
+from Rattle.engine.specs.Internal.Log use log_end
+from Rattle.engine.specs.Table use Table
+from Rattle.engine.specs.Types.Memo use Memo
+from Rattle.engine.specs.Types.MemoOrigin use Origin
+from Rattle.engine.types use Input, Query
+from RattleLanguage.Options use any
+from RattleLemmas.Options use and_then
+from RattleLemmas.Tests use if◌then◌else◌, ◌==◌
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+pub record Slots (K V : Type 0) : Type 0 where
+  pub keys : List K
+  pub memos : List (Option (Memo V))
+  pub revision : ℕ
+
+-- A log that wasn't recorded counts as having every slot.
+abbrev pub is_logged : Option (List ℕ) → ℕ → Bool
+is_logged None slot = true
+is_logged (Some slots) slot = any (λ other. slot == other) slots
+
+abbrev pub reads_end : Origin → ℕ
+reads_end Input = 0
+reads_end (Query _ log) = log_end log
+
+abbrev pub is_input : Origin → Bool
+is_input Input = true
+is_input (Query _ _) = false
+
+abbrev pub is_current : ℕ → Origin → Bool
+is_current revision Input = true
+is_current revision (Query verified_at _) = verified_at == revision
+
+unfoldable pub memo_in : {V : Type 0} → List (Option (Memo V)) → ℕ → Option (Memo V)
+memo_in memos slot = and_then (λ memo. memo) (get_elem? memos slot)
+
+abbrev pub value_if : {V : Type 0} → (Origin → Bool) → Option (Memo V) → Option V
+value_if test None = None
+value_if test (Some memo) = if test memo.origin then Some memo.value else None
+
+abbrev pub last_revision : ℕ
+last_revision = 0xFFFF_FFFF_FFFF_FFFF
+
+-- An input's memo, dated from the first revision.
+abbrev pub input_only : {V : Type 0} → Option (Memo V) → Option (Memo V)
+input_only None = None
+input_only (Some memo) =
+    if is_input memo.origin then Some (record memo { changed_at = 0 }) else None
+
+mod _ {K V : Type 0} where
+  abbrev pub HasSlot : Slots K V → ℕ → Type 0
+  HasSlot store slot = slot < length store.keys
+
+  abbrev pub HasSlotsOf : Slots K V → Option (List ℕ) → Type 0
+  HasSlotsOf store log = log_end log ≤ length store.keys
+
+  abbrev pub key_at : Slots K V → ℕ → Option K
+  key_at store slot = get_elem? store.keys slot
+
+  abbrev pub memo_at : Slots K V → ℕ → Option (Memo V)
+  memo_at store slot = memo_in store.memos slot
+
+  -- Every slot that a memo says it read exists.
+  abbrev pub HasAllReads : Slots K V → Type 0
+  HasAllReads store =
+      (slot : ℕ) (memo : Memo V)
+      → memo_at store slot ≡ Some memo
+      → reads_end memo.origin ≤ length store.keys
+
+  -- The slot's value, if it belongs to the current revision.
+  abbrev pub value_at : Slots K V → ℕ → Option V
+  value_at store slot = value_if (is_current store.revision) (memo_at store slot)
+
+  abbrev pub IsStale : Slots K V → ℕ → Type 0
+  IsStale store slot = HasSlot store slot × (value_at store slot ≡ None)
+
+  abbrev pub input_at : Slots K V → ℕ → Option V
+  input_at store slot = value_if is_input (memo_at store slot)
+
+  abbrev pub with_entry : K → Option V → Table K V → Table K V
+  with_entry key None table = table
+  with_entry key (Some value) table = (key, value) ∷ table
+
+  -- Each key with the value at its slot, where there is one.
+  unfoldable pub table_of : List K → (ℕ → Option V) → Table K V
+  table_of [] values = []
+  table_of (key ∷ keys) values = with_entry key (values 0) (table_of keys λ slot. values (suc slot))
+
+  abbrev pub build_of : Slots K V → Build K V
+  build_of store = record {
+    inputs = table_of store.keys (input_at store);
+    results = table_of store.keys (value_at store);
+  }
+
+  abbrev pub reads_of : Slots K V → Option (List ℕ) → Table K V
+  reads_of store log =
+      table_of store.keys λ slot. if is_logged log slot then value_at store slot else None
+
+  -- `new` has the memos of `old`, and its keys with at most `key` added.
+  pub record AddsKey (old : Slots K V) (key : K) (new : Slots K V) : Type 0 where
+    pub keys : (new.keys ≡ old.keys) ⊎ (new.keys ≡ old.keys ++ key ∷ [])
+    pub no_repeats : HasNoRepeats new.keys
+    pub memos : (slot : ℕ) → memo_at new slot ≡ memo_at old slot
+    pub revision : new.revision ≡ old.revision
+
+  -- `new` has `memo` at `slot`, and otherwise has the keys and memos of `old`.
+  pub record Replaces (old : Slots K V) (slot : ℕ) (memo : Option (Memo V)) (new : Slots K V)
+      : Type 0 where
+    pub keys : new.keys ≡ old.keys
+    pub at_slot : memo_at new slot ≡ memo
+    pub elsewhere : (other : ℕ) → other ≢ slot → memo_at new other ≡ memo_at old other
+
+  -- `new` has the keys and the inputs of `old`, and no other memo.
+  pub record StartsOver (old new : Slots K V) : Type 0 where
+    pub keys : new.keys ≡ old.keys
+    pub memos : (slot : ℕ) → HasSlot old slot → memo_at new slot ≡ input_only (memo_at old slot)
+    pub others : (slot : ℕ) → length old.keys ≤ slot → memo_at new slot ≡ memo_at old slot
+    pub revision : new.revision ≡ 0

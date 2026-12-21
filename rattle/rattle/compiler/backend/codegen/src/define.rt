@@ -1,0 +1,383 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! One item's definitions in an object. Proved and unproved builds both use these.
+
+ghost {
+  from Rattle.codegen.specs.Internal.Definitions use
+    Adds, DefinesDeclaration, HasBody, HasCode, HasPart, HasStatic, IsRoomFor, own_terms,
+    terms_among
+};
+ghost { from Rattle.mir.specs.Items use static_of };
+ghost { from Rattle.object.specs.Object use symbol_of };
+ghost { from Rattle.x64_linking.specs.Objects use DefinesDescriptor };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::copies::used::Usable;
+use crate::recipe::{define_impl, define_recipe, define_startup, define_tables, define_type};
+use base::ItemId;
+use layout::Layouts;
+use mir::{Function, Generics, List, Static, Term, ThreadLocal};
+use object::{Code, Contents, Data, Declaration, Definition, Pointer, Symbol};
+use std::sync::Arc;
+use x64_backend::{Compiled, Refusal, Signatures};
+
+/// The backend refuses any part of MIR that its proof doesn't cover.
+pub(crate) const PROVED_ONLY: bool = true;
+
+pub const ALL_OF_MIR: bool = false;
+
+/// Buffers that are reused from one item to the next.
+#[derive(Drop)]
+pub struct Scratch {
+    pub(crate) x64: x64_backend::Scratch,
+    pub(crate) recipes: recipes::Scratch,
+    /// What the functions' recipes may use.
+    pub(crate) copies: Arc<Usable>,
+}
+
+impl Scratch {
+    #[never_panics]
+    pub fn new() -> Self {
+        Scratch::with_copies(Arc::new(Usable::none()))
+    }
+
+    #[never_panics]
+    pub fn with_copies(copies: Arc<Usable>) -> Self {
+        Scratch {
+            copies,
+            x64: x64_backend::Scratch::new(),
+            recipes: recipes::Scratch::new(),
+        }
+    }
+}
+
+/// A function with no generic parameters can't use a type that is too large, or nests too deeply.
+#[never_panics]
+pub fn can_compile(function: &Function<'_>, layouts: &Layouts<'_>) -> bool {
+    function.generics.parameter_count > 0 || x64_backend::can_start(function, layouts)
+}
+
+#[never_panics]
+pub fn can_define(
+    declaration: &mir::Declaration<'_>,
+    layouts: &Layouts<'_>,
+    scratch: &Scratch,
+) -> bool {
+    match declaration {
+        mir::Declaration::Static(it) => x64_backend::can_store(it.ty, layouts),
+        _ => true,
+    }
+}
+
+/// For an unproved build. Each definition takes its name and its interface from `declared`.
+#[never_panics]
+pub fn define_function<'a>(
+    declared: &Declaration,
+    id: ItemId,
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a Signatures<'a>,
+    scratch: &mut Scratch,
+    out: &mut Vec<Definition>,
+) -> Result<(), Refusal> {
+    let compiled = x64_backend::compile(
+        id,
+        function,
+        layouts,
+        signatures,
+        ALL_OF_MIR,
+        &mut scratch.x64,
+    )?;
+    define_compiled(declared, id, function, layouts, compiled, scratch, out)
+}
+
+/// Like [`define_function`], for the code of another backend. No theorem relies on this.
+#[never_panics]
+pub fn define_compiled(
+    declared: &Declaration,
+    id: ItemId,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    compiled: Compiled,
+    scratch: &mut Scratch,
+    out: &mut Vec<Definition>,
+) -> Result<(), Refusal> {
+    let Compiled { code, slots } = compiled;
+    let thunk = x64_backend::thunk(id, function, layouts, &slots, &mut scratch.x64)?;
+
+    let generics = &function.generics;
+    define_tables(
+        declared,
+        id,
+        generics,
+        &slots,
+        true,
+        &mut scratch.recipes,
+        out,
+    )?;
+    scratch.x64.recycle(slots);
+    define_entries(declared, id, thunk, code, out);
+    if function.generics.parameter_count == 0 {
+        define_descriptor(declared, id, out);
+    }
+    Ok(())
+}
+
+/// The same, for a function that is only called directly.
+#[never_panics]
+pub fn define_private(
+    declared: &Declaration,
+    id: ItemId,
+    generics: &Generics<'_>,
+    compiled: Compiled,
+    out: &mut Vec<Definition>,
+) -> Result<(), Refusal> {
+    let Compiled { code, slots } = compiled;
+    let mut scratch = recipes::Scratch::new();
+    define_tables(declared, id, generics, &slots, false, &mut scratch, out)?;
+    define(declared, Symbol::Function(id), Contents::Code(code), out);
+    Ok(())
+}
+
+/// What a pointer to the function points to, if it has no generic arguments.
+#[never_panics]
+pub fn define_descriptor(declared: &Declaration, id: ItemId, out: &mut Vec<Definition>)
+    ensures { Adds out.old out.new (λ whole. DefinesDescriptor whole id) }
+{
+    define(
+        declared,
+        Symbol::Descriptors(id),
+        x64_backend::descriptor(id),
+        out,
+    );
+}
+
+#[never_panics]
+fn define_entries(
+    declared: &Declaration,
+    id: ItemId,
+    thunk: Option<(Code, bool)>,
+    body: Code,
+    out: &mut Vec<Definition>,
+)
+    requires { IfSome thunk (λ it. 0 < length it.0.bytes) }
+{
+    match thunk {
+        Some((code, _)) => {
+            define_code(declared, Symbol::Thunk(id), code, out);
+            define(declared, Symbol::Function(id), Contents::Code(body), out);
+        }
+        None => define_shared_entry(declared, id, body, out),
+    }
+}
+
+/// The thunk's symbol is empty and comes just before the body, so the two have one address.
+#[never_panics]
+pub(crate) fn define_shared_entry(
+    declared: &Declaration,
+    id: ItemId,
+    body: Code,
+    out: &mut Vec<Definition>,
+)
+    ensures { Adds out.old out.new (HasBody id None body) }
+{
+    let empty = Contents::Code(empty_code());
+    let label = definition(declared, Symbol::Thunk(id), empty);
+    let entry = definition(declared, Symbol::Function(id), Contents::Code(body));
+    out.push(label);
+    out.push(entry);
+}
+
+#[never_panics]
+fn empty_code() -> Code
+    ensures { length result.bytes ≡ 0 }
+{
+    Code::new(Vec::new(), Vec::new())
+}
+
+/// The type with this id, if it has no parameters.
+#[never_panics]
+pub fn own_term<'a>(id: ItemId) -> Vec<Term<'a>>
+    ensures { result ≡ own_terms id }
+{
+    let mut terms = Vec::with_capacity(1);
+    terms.push(Term::Named(id, List::empty()));
+    terms
+}
+
+/// The terms whose layouts [`define_declaration`] needs. `own` is from [`own_term`].
+#[never_panics]
+pub fn laid_out_terms<'a>(declaration: &mir::Declaration<'a>, own: &'a [Term<'a>]) -> Generics<'a>
+    ensures { result ≡ terms_among own.now declaration.now }
+{
+    match declaration {
+        mir::Declaration::Static(it) => closed(it.terms.clone()),
+        mir::Declaration::ThreadLocal(it) => closed(it.terms.clone()),
+        mir::Declaration::Type(it) => {
+            if it.generics.parameter_count == 0 {
+                closed(List::new(own))
+            } else {
+                closed(List::empty())
+            }
+        }
+        mir::Declaration::Impl(_) => closed(List::empty()),
+    }
+}
+
+#[never_panics]
+fn closed<'a>(terms: List<'a, Term<'a>>) -> Generics<'a>
+    ensures { result ≡ record { parameter_count = 0; terms = terms } }
+{
+    Generics {
+        parameter_count: 0,
+        terms,
+    }
+}
+
+/// Refuses a thread local whose type is too large, and a type or an impl that has no recipe.
+#[never_panics]
+pub fn define_declaration(
+    declared: &Declaration,
+    id: ItemId,
+    declaration: &mir::Declaration<'_>,
+    layouts: &Layouts<'_>,
+    scratch: &mut Scratch,
+    out: &mut Vec<Definition>,
+) -> Result<(), Refusal>
+    ensures {
+        IfOk result
+          λ _. Adds out.old out.new (DefinesDeclaration id layouts.now declaration.now)
+    }
+{
+    let recipes = &mut scratch.recipes;
+    match declaration {
+        mir::Declaration::Type(it) => define_type(declared, id, it, layouts, recipes, out)?,
+        mir::Declaration::Impl(it) => define_impl(declared, id, it, recipes, out)?,
+        mir::Declaration::Static(it) => define_static(declared, it, layouts, out)?,
+        mir::Declaration::ThreadLocal(it) => {
+            let Some(room) = room_for(it, layouts) else {
+                return Err(Refusal::LargeType);
+            };
+            define(declared, Symbol::ThreadLocal(id), room, out);
+        }
+    }
+    Ok(())
+}
+
+/// Before `main`, puts `copy` behind the descriptor of what `description` calls last. Gives the id of
+/// these definitions, to which nothing refers.
+#[never_panics]
+pub fn define_copy(
+    declared: &Declaration,
+    copy: ItemId,
+    description: &Function<'_>,
+    scratch: &mut Scratch,
+    out: &mut Vec<Definition>,
+) -> Result<ItemId, Refusal> {
+    let mut last = None;
+    for statement in description.body.clone() {
+        last = Some(statement);
+    }
+    let Some(mir::Statement::Call(_, mir::FunctionRef::Function(callee, arguments), _)) = last
+    else {
+        return Err(Refusal::IllTyped);
+    };
+
+    let id = object::declaration_of_copy(copy);
+    let recipe = recipes::copy_recipe(&description.generics, callee, arguments, copy)?;
+    let pointer = Pointer::new(0, Symbol::Recipe(id), 0);
+    let marker = Contents::Constant(Data::new(vec![0; 8], vec![pointer], 8));
+
+    define(declared, Symbol::Static(id), marker, out);
+    define_recipe(declared, id, recipe, true, out)?;
+    Ok(id)
+}
+
+#[never_panics]
+fn define_static(
+    declared: &Declaration,
+    item: &Static<'_>,
+    layouts: &Layouts<'_>,
+    out: &mut Vec<Definition>,
+) -> Result<(), Refusal>
+    ensures {
+        IfOk result
+          λ _. Adds out.old out.new (HasStatic (static_of item.now) layouts.now)
+    }
+{
+    let (contents, slots) = x64_backend::compile_static(item, layouts)?;
+    define_startup(declared, item, &slots, contents.pointers(), out)?;
+    define(declared, Symbol::Static(item.id), contents, out);
+    Ok(())
+}
+
+#[never_panics]
+fn room_for(item: &ThreadLocal<'_>, layouts: &Layouts<'_>) -> Option<Contents>
+    ensures { IfSome result (IsRoomFor item.now.ty layouts.now) }
+{
+    let shape = layouts.shape(item.ty)?;
+    let layout = layouts.layout(shape);
+    if !layouts.terms_have_values() {
+        return None;
+    }
+    Some(Contents::ThreadLocal(layout.size(), layout.align()))
+}
+
+#[never_panics]
+pub(crate) fn define_code(
+    declared: &Declaration,
+    symbol: Symbol,
+    code: Code,
+    out: &mut Vec<Definition>,
+)
+    requires { 0 < length code.bytes }
+    ensures { Adds out.old out.new (HasCode symbol code) }
+{
+    define(declared, symbol, Contents::Code(code), out);
+}
+
+#[never_panics]
+pub fn define(declared: &Declaration, symbol: Symbol, contents: Contents, out: &mut Vec<Definition>)
+    ensures { Adds out.old out.new (HasPart (symbol, contents)) }
+{
+    out.push(definition(declared, symbol, contents));
+}
+
+#[never_panics]
+pub(crate) fn definition(declared: &Declaration, symbol: Symbol, contents: Contents) -> Definition
+    ensures symbol { symbol_of result ≡ symbol }
+    ensures contents { result.contents ≡ contents }
+{
+    Definition::new(declared.with_symbol(symbol), contents)
+}
+
+/// [`define_copy`]'s definitions, or none if it refuses, which only leaves the copy unused.
+#[never_panics]
+pub fn declare_copy(
+    copy: &crate::Named<mir::PackedFunction>,
+    room: &mut crate::copies::Room,
+    scratch: &mut Scratch,
+) -> Vec<Definition> {
+    if !room.takes(copy) {
+        return Vec::new();
+    }
+
+    let declared = Declaration::new(
+        Symbol::Function(copy.id()),
+        base::Name::new("_declare_copy"),
+        Vec::new(),
+    );
+    let mut definitions = Vec::new();
+    match define_copy(
+        &declared,
+        copy.id(),
+        &copy.item().get(),
+        scratch,
+        &mut definitions,
+    ) {
+        Ok(_) => definitions,
+        Err(_) => Vec::new(),
+    }
+}

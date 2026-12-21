@@ -1,0 +1,325 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linux pins and fills any list of ranges. They may be empty, and where they overlap the last wins.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Executable use is_at_most_sigpipe
+from Rattle.linux.specs.Lemmas.Follows.Calls use Never, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Guards, Stay, Wp, range_of, stored
+from Rattle.linux.specs.Lemmas.Follows.Group use Mood, calm, dying, is_doomed
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    unchanged, wp_bind, wp_chance, wp_get, wp_pure, wp_request, wp_when
+from Rattle.linux.specs.Lemmas.Follows.Scene use Scene, Sees, Setup
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Ask use part_of
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Gather use buffer_for, gathered
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Perform use
+    is_unshared, none_is_freed, wp_user_start
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Phases use
+    Caller, IsReply, during, filled_is_written, is_copied, task_in
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use length_of_numbers, offset_address
+from Rattle.linux.specs.Observe use numbers
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use from_bits
+from RattleThreads.Buffers use Patch, no_patch
+from RattleThreads.Kernel use filled_with, in_ranges
+from RattleThreads.Machine use abandoned, copying, entered
+from X86.Base.Bits use Byte, ofNat, toNat
+from X86.State.Translation use AccessKind
+use X86.Std.BitVec
+use X86.Std.List
+from X86User.Abi.Errno use EINTR
+from X86User.Abi.Limits use taskSize
+from X86User.Linux.Choose use choose
+use X86User.Linux.External.Marshal
+from X86User.Linux.External.Marshal use
+    Marshalled, OutBuffer, pinData, pinOutputs, replyWhenKilled, scatter, unmarshal
+from X86User.Linux.Interface use KernelChoice, SyscallReply
+from X86User.Linux.Mm.Freed use MmState-freedUnder
+from X86User.Linux.Monad use M, anyBits, forM, havoc, havocAll, negErrno, storeEach, void
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelOps use store
+from X86User.Machine.KernelProg use KernelReq
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub targets_in : List Marshalled → List OutBuffer
+targets_in = List.filterMap λ (it : Marshalled). it.out
+
+abbrev pub AreLow : List Range → Type 0
+AreLow parts = (address : ℕ) → in_ranges parts address ≡ true → address + 4096 < 2 ^ 47
+
+pub record IsInside (filled : List Range) (it : Buffer) : Type 0 where
+  pub writes : it.kind ≡ AccessKind.write
+  pub starts_low : toNat it.start + 4096 ≤ 2 ^ 47
+  pub within :
+      (address : ℕ) → in_range (range_of it) address ≡ true → in_ranges filled address ≡ true
+
+abbrev pub AreInside : (filled : List Range) → List Buffer → Type 0
+AreInside _ [] = Unit {0}
+AreInside filled (first ∷ rest) = IsInside filled first × AreInside filled rest
+
+-- What goes in each range.
+abbrev pub cut : List Buffer → List Byte → List (List ℕ)
+cut [] _ = []
+cut (first ∷ rest) bytes =
+    numbers (List.take first.size bytes) ∷ cut rest (List.drop first.size bytes)
+
+abbrev pub scattered : List Buffer → List Byte → (old : ℕ → ℕ) (address : ℕ) → ℕ
+scattered ranges bytes = filled_with (map range_of ranges) (cut ranges bytes)
+
+abbrev pub all_scattered : List (OutBuffer × List Byte) → (old : ℕ → ℕ) (address : ℕ) → ℕ
+all_scattered [] old = old
+all_scattered (first ∷ rest) old = all_scattered rest (scattered first.0.ranges first.1 old)
+
+takes_no_more : (count : ℕ) (bytes : List Byte) → List.length (List.take count bytes) ≤ count
+takes_no_more (suc count) (_ ∷ rest) = omega only (takes_no_more count rest)
+takes_no_more (suc _) [] = omega
+takes_no_more zero _ = omega
+
+mod _ (setup : Setup) (caller : Caller) where
+  guards_part : {it : Buffer} (start : U64) (size : ℕ)
+      → IsInside caller.wants.filled it
+      → toNat it.start ≤ toNat start
+      → toNat start + size ≤ toNat it.start + it.size
+      → Guards setup (task_in setup caller entered) (buffer_for AccessKind.write start size)
+  guards_part _ _ inside above below = (refl,
+      λ address here. inr (refl,
+        filled_is_written caller.wants address
+          (inside.within address (grind_qf only (above, below, here)))))
+
+  guards_whole : {it : Buffer}
+      → IsInside caller.wants.filled it
+      → Guards setup (task_in setup caller entered) it
+  guards_whole inside = (refl,
+      λ address here.
+        inr (inside.writes, filled_is_written caller.wants address (inside.within address here)))
+
+  abbrev Shows : (seen : Patch) (bytes : ℕ → ℕ) → Type 0
+  Shows seen bytes =
+      (address : ℕ)
+      → in_ranges caller.wants.filled address ≡ true
+      → seen address ≡ some (bytes address)
+
+  shows_store : (start : U64) (bytes : List Byte) (seen : Patch) (old : ℕ → ℕ)
+      → Shows seen old
+      → Shows
+          (stored start bytes seen)
+          (filled_with [ range (toNat start) 0 ] [ numbers bytes ] old)
+  shows_store _ bytes _ _ shows address inside =
+      rw (length_of_numbers bytes, shows address inside) grind_qf
+
+  mod _ (wanted : ℕ → ℕ) (result : U64) (mood : Mood) where
+    abbrev while_copying : (is_drained : Bool) → Patch → Stay setup
+    while_copying = during setup caller (copying wanted (from_bits i64 (toNat result))) mood
+
+    -- This holds whenever the thread knows that its buffers have these bytes.
+    abbrev Given : (bytes : ℕ → ℕ) → (Stay setup → Type 0) → Type 0
+    Given bytes Holds =
+        (is_drained : Bool) (seen : Patch)
+        → Shows seen bytes
+        → Holds (while_copying is_drained seen)
+
+    scatters :
+        {Returns : Unit {0} → Stay setup → Type 0} (ranges : List Buffer) (bytes : List Byte)
+        (old : ℕ → ℕ)
+        → AreInside caller.wants.filled ranges
+        → Given (scattered ranges bytes old) (Returns tt)
+        → Given old (Wp caller.slot Returns Never (scatter bytes ranges))
+    unfolding scatter store
+    scatters [] _ _ _ next is_drained seen shows = wp_pure (next is_drained seen shows)
+    scatters {Returns} (first ∷ rest) bytes old inside next _ seen shows =
+        let own = List.take first.size bytes in
+        wp_bind _ _ (
+          wp_request (KernelReq.store first.start own)
+            (guards_part first.start (List.length own) inside.0 omega
+                (omega only (takes_no_more first.size bytes)),
+              inl refl,
+              scatters {Returns = Returns} rest (List.drop first.size bytes)
+                (scattered [ first ] bytes old) inside.1 next false (stored first.start own seen)
+                (shows_store first.start own seen old shows)))
+
+    inside_both : (front back : List Buffer)
+        → AreInside caller.wants.filled (front ++ back)
+        → AreInside caller.wants.filled front × AreInside caller.wants.filled back
+    inside_both [] _ inside = (tt, inside)
+    inside_both (_ ∷ front) back inside =
+        let later = inside_both front back inside.1 in ((inside.0, later.0), later.1)
+
+    scatters_all :
+        (Returns : Unit {0} → Stay setup → Type 0) (targets : List OutBuffer)
+        (written : List (List Byte)) (old : ℕ → ℕ)
+        → AreInside caller.wants.filled (List.flatMap (λ (it : OutBuffer). it.ranges) targets)
+        → Given (all_scattered (List.zip targets written) old) (Returns tt)
+        → Given old (
+            Wp caller.slot Returns Never (
+              forM
+                (λ (it : OutBuffer × List Byte). scatter it.1 it.0.ranges)
+                (List.zip targets written)))
+    unfolding forM
+    scatters_all Returns (first ∷ rest) (bytes ∷ written) old inside next is_drained seen shows =
+        let parts =
+          inside_both first.ranges (List.flatMap (λ (it : OutBuffer). it.ranges) rest) inside in
+        let later =
+          forM (λ (it : OutBuffer × List Byte). scatter it.1 it.0.ranges) (List.zip rest written) in
+        wp_bind _ _ (
+          scatters {Returns = λ _. Wp caller.slot Returns Never later} first.ranges bytes old
+            parts.0
+            (scatters_all Returns rest written (scattered first.ranges bytes old) parts.1 next)
+            is_drained seen shows)
+    scatters_all _ _ _ _ _ next is_drained seen shows = wp_pure (next is_drained seen shows)
+
+  pub stores_all_then :
+      {Returns : SyscallReply → Stay setup → Type 0} (args : List Marshalled) (given : SyscallReply)
+      (otherwise : M SyscallReply) (mood : Mood) (is_drained : Bool) (old wanted : ℕ → ℕ)
+      → (is_doomed mood ≡ true) ⊎ (mood ≡ calm)
+      → is_at_most_sigpipe given.signal ≡ true
+      → AreInside caller.wants.filled (Marshal.outputs args)
+      → all_scattered (List.zip (targets_in args) given.outputs) old ≡ wanted
+      → ((last : Stay setup)
+          → last.local.mood ≡ mood
+          → IsReply setup caller given last
+          → Returns given last)
+      → Wp caller.slot Returns Never (unmarshal args otherwise (some given)) (
+          during setup caller
+            (copying wanted (from_bits i64 (toNat given.result)))
+            mood is_drained
+            (part_of caller.wants.filled old))
+  unfolding unmarshal Marshal.outputs
+  stores_all_then args given _ mood is_drained old wanted is_usual is_silent inside same next =
+      wp_bind _ _ (
+        scatters_all wanted given.result mood _ (targets_in args) given.outputs old inside
+          (λ drained seen shows. wp_pure (
+            next _ refl (is_silent,
+              is_copied setup caller drained seen mood wanted given.result is_usual
+                λ address here. shows address here ∙ λ i. some (same i address))))
+          is_drained (part_of caller.wants.filled old) λ _ here. rw here)
+
+  pub stores_all :
+      (args : List Marshalled) (given : SyscallReply) (otherwise : M SyscallReply) (mood : Mood)
+      (is_drained : Bool) (old wanted : ℕ → ℕ)
+      → (is_doomed mood ≡ true) ⊎ (mood ≡ calm)
+      → is_at_most_sigpipe given.signal ≡ true
+      → AreInside caller.wants.filled (Marshal.outputs args)
+      → all_scattered (List.zip (targets_in args) given.outputs) old ≡ wanted
+      → Wp caller.slot (IsReply setup caller) Never (unmarshal args otherwise (some given)) (
+          during setup caller
+            (copying wanted (from_bits i64 (toNat given.result)))
+            mood is_drained
+            (part_of caller.wants.filled old))
+  stores_all args given otherwise mood is_drained old wanted is_usual is_silent inside same =
+      stores_all_then args given otherwise mood is_drained old wanted is_usual is_silent inside same
+        λ _ _ it. it
+
+  -- ## A thread that is killed
+
+  abbrev OnceKilled : (Stay setup → Type 0) → Type 0
+  OnceKilled Holds =
+      (is_drained : Bool) (seen : Patch)
+      → Holds (during setup caller abandoned dying is_drained seen)
+
+  mod _ (is_low : AreLow caller.wants.filled) where
+    stores_junk : (Returns : Unit {0} → Stay setup → Type 0) (it : Buffer)
+        → IsInside caller.wants.filled it
+        → OnceKilled (Returns tt)
+        → (left : ℕ) → left ≤ it.size
+        → OnceKilled (Wp caller.slot Returns Never (storeEach (anyBits 8) it.start left))
+    unfolding storeEach anyBits choose store
+    stores_junk _ _ _ next zero _ is_drained seen = wp_pure (next is_drained seen)
+    stores_junk Returns it inside next (suc left) is_short _ _ =
+        let last = toNat it.start + left in
+        let place =
+          offset_address it.start left
+            (omega (is_low last (inside.within last (grind_qf only is_short)))) in
+        wp_bind _ _ (
+          wp_request (KernelReq.choose (KernelChoice.bits 8)) λ junk _. wp_bind _ _ (
+            wp_request (KernelReq.store (BitVec.add it.start (ofNat 64 left)) [ junk ])
+              (guards_part _ 1 inside (omega place) (omega (place, is_short)), inl refl,
+                stores_junk Returns it inside next left (omega is_short) false _)))
+
+    spoils : (Returns : Unit {0} → Stay setup → Type 0) (ranges : List Buffer)
+        → AreInside caller.wants.filled ranges
+        → OnceKilled (Returns tt)
+        → OnceKilled (Wp caller.slot Returns Never (havocAll ranges))
+    unfolding forM havoc
+    spoils _ [] _ next is_drained seen = wp_pure (next is_drained seen)
+    spoils Returns (first ∷ rest) inside next is_drained seen = wp_bind _ _ (
+        stores_junk (λ _. Wp caller.slot Returns Never (havocAll rest)) first inside.0
+          (spoils Returns rest inside.1 next) first.size omega is_drained seen)
+
+    pub is_killed_then :
+        {Returns : SyscallReply → Stay setup → Type 0} (args : List Marshalled) (is_drained : Bool)
+        → AreInside caller.wants.filled (Marshal.outputs args)
+        → let given : SyscallReply = record {
+          result = negErrno EINTR;
+          outputs = [];
+          signal = none;
+        } in
+          ((last : Stay setup)
+            → last.local.mood ≡ dying
+            → IsReply setup caller given last
+            → Returns given last)
+          → Wp caller.slot Returns Never
+              (replyWhenKilled args)
+              (during setup caller abandoned dying is_drained no_patch)
+    unfolding replyWhenKilled
+    is_killed_then args is_drained inside next = wp_bind _ _ (
+        wp_get λ _ sees. wp_bind _ _ (
+          wp_when _ _ (λ never. absurd (false≢true (sym (is_unshared sees) ∙ never)))
+            λ _. wp_bind _ _ (
+              wp_chance _ λ does_write. wp_bind _ _ (
+                wp_when does_write _
+                  (λ _.
+                    spoils _ (Marshal.outputs args) inside
+                      (λ _ _. wp_pure (next _ refl (refl, (refl, inl refl)))) is_drained no_patch)
+                  λ _. wp_pure (next _ refl (refl, (refl, inl refl)))))))
+
+    pub is_killed : (args : List Marshalled) (is_drained : Bool)
+        → AreInside caller.wants.filled (Marshal.outputs args)
+        → Wp caller.slot
+            (IsReply setup caller)
+            Never
+            (replyWhenKilled args)
+            (during setup caller abandoned dying is_drained no_patch)
+    is_killed args is_drained inside = is_killed_then args is_drained inside λ _ _ it. it
+
+  -- ## Before the request
+
+  pins_each : (Returns : Unit {0} → Stay setup → Type 0) (old : ℕ → ℕ) (ranges pins : List Buffer)
+      → AreInside caller.wants.filled ranges
+      → ((more : List Buffer) → Returns tt (gathered setup caller old more))
+      → Wp caller.slot Returns Never
+          (forM (λ it. void (pinData it)) ranges)
+          (gathered setup caller old pins)
+  unfolding void forM pinData taskSize
+  pins_each _ _ [] pins _ next = wp_pure (next pins)
+  pins_each Returns old (first ∷ rest) pins inside next = wp_bind _ _ (
+      wp_bind _ _ (
+        wp_bind _ _ (
+          wp_request (KernelReq.pinLoose first) (guards_whole inside.0,
+            λ _ sees _ _. (_, unchanged {stay = gathered setup caller old (first ∷ pins)} sees,
+              wp_bind _ _ (
+                wp_user_start first (omega only (inside.0).starts_low) (
+                  wp_pure (wp_pure (pins_each Returns old rest (first ∷ pins) inside.1 next)))))))))
+
+  pub pins_all :
+      {Returns : Unit {0} → Stay setup → Type 0} (args : List Marshalled) (old : ℕ → ℕ)
+      (pins : List Buffer)
+      → AreInside caller.wants.filled (Marshal.outputs args)
+      → ((more : List Buffer) → Returns tt (gathered setup caller old more))
+      → Wp caller.slot Returns Never (pinOutputs args) (gathered setup caller old pins)
+  unfolding pinOutputs
+  pins_all {Returns} args old = pins_each Returns old (Marshal.outputs args)
+
+  pub are_intact : {now : Scene setup} (ranges : List Buffer)
+      → AreInside caller.wants.filled ranges
+      → Sees caller.slot (entering setup caller.id (task_in setup caller entered)).local now
+      → List.flatMap (MmState-freedUnder now.kernel.mm) ranges ≡ []
+  are_intact [] _ _ = refl
+  are_intact (first ∷ rest) inside sees =
+      rw (none_is_freed sees first (guards_whole inside.0)) (are_intact rest inside.1 sees)

@@ -1,0 +1,443 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The laws, for the layouts that have no fields.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Bytes use
+    Bytes, digits, from_list, from_offset, number_bytes, read_number, read_provenance, to_list
+from RattleLanguage.Floats use float_size, forget_nan, some_nan
+from RattleLanguage.Layout.Scalars use
+    Layout, Niche, bool_layout, float_layout, if_outside, in_niche, int_layout, is_byte,
+    maybe_nan_layout, maybe_uninit_layout, pattern_bytes, pointer_layout, restricted, scalar_layout,
+    unit_layout
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Copying.Bytes use
+    Offers, all_have_it, byte_refl, digit, low_digits, number_grows, provenance_grows, rewritten
+from RattleLanguage.Proofs.EveryLayout use IsNumber
+from RattleLanguage.Proofs.Information use
+    AreBytes, ByteBelow, BytesBelow, LoadsGrow, ProvenanceBelow, StoresGrow, ValueBelow,
+    bytes_below, fields_below, pointer_below, same_value
+from RattleLanguage.Proofs.Layout use Sound, has_bytes, same_type_found, whole_bytes
+from RattleLanguage.Proofs.Options use Finds, bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits-from_bits, to_bits-from_bits
+from RattleLanguage.Syntax use IntTy, Ty, non_null, raw_pointer
+from RattleLanguage.Target use Endianness, Target, big_endian, little_endian, word_bytes
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Byte, Provenance, Value, Values, aggregate, any_bytes, bool, byte, eqb_Format, float, from_bits,
+    int, maybe_nan, no_provenance, ptr, uninit, unit, width
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Restores : Layout → (nans : ℕ) → Value → Bytes → Type 0
+Restores layout nans value bytes =
+    Finds (layout.encode nans value) λ copy. BytesBelow layout.size copy bytes
+
+-- This says which digits of `nans` matter, so that fields' needs can be combined.
+abbrev pub Restorable : Layout → Value → Bytes → Type 0
+Restorable layout value bytes =
+    (wanted : ℕ → ℕ) × ((nans : ℕ)
+      → Offers nans layout.size wanted
+      → Restores layout nans value bytes)
+
+pub record Laws (layout : Layout) : Type 0 where
+  pub loads : LoadsGrow layout
+  pub stores : StoresGrow layout
+  pub copies : (bytes : Bytes) (value : Value)
+      → AreBytes bytes
+      → layout.decode bytes ≡ some value
+      → Restorable layout value bytes
+
+-- A layout has values of at most one of the three forms that can lose anything.
+pub stores_by_form : (layout : Layout)
+    → ((nans address : ℕ) (p q : Provenance) (bytes : Bytes)
+        → ProvenanceBelow p q
+        → layout.encode nans (ptr (record { address = address; provenance = p })) ≡ some bytes
+        → Finds
+            (layout.encode nans (ptr (record { address = address; provenance = q })))
+            (BytesBelow layout.size bytes))
+    → ((nans : ℕ) (ty : Concrete) (list : List Byte)
+        → layout.encode nans (any_bytes ty list) ≡ none)
+    → ((nans : ℕ) (ty : Concrete) (variant : ℕ) (values : Values)
+        → layout.encode nans (aggregate ty variant values) ≡ none)
+    → (less more : Value) → ValueBelow less more
+    → (nans : ℕ) (bytes : Bytes) → layout.encode nans less ≡ some bytes
+    → Finds (layout.encode nans more) (BytesBelow layout.size bytes)
+stores_by_form _ _ _ _ _ _ (same_value _) _ bytes found = (bytes, found, λ i _. byte_refl (bytes i))
+stores_by_form _ pointers _ _ _ _ (pointer_below address p q below) nans bytes found =
+    pointers nans address p q bytes below found
+stores_by_form _ _ refuses _ _ _ (bytes_below ty size less _ _) nans bytes found =
+    absurd (none-ne-some bytes (sym (refuses nans ty (to_list size less)) ∙ found))
+stores_by_form _ _ _ refuses _ _ (fields_below ty variant less _ _) nans bytes found =
+    absurd (none-ne-some bytes (sym (refuses nans ty variant less) ∙ found))
+
+same_format : (format : Format) → eqb_Format format format ≡ true
+same_format binary32 = refl
+same_format binary64 = refl
+
+old_bits : (format : Format) (nans bits : ℕ)
+    → bits < 256 ^ float_size format
+    → Offers nans (float_size format) (digit bits)
+    → nans % 256 ^ float_size format ≡ bits
+old_bits binary32 nans bits small offers =
+    let (above, same) = low_digits 4 nans bits small offers in omega only (small, same)
+old_bits binary64 nans bits small offers =
+    let (above, same) = low_digits 8 nans bits small offers in omega only (small, same)
+
+digits_below :
+    (i n : ℕ) (p q : Provenance) → ProvenanceBelow p q → ByteBelow (digits n p i) (digits n q i)
+digits_below zero _ _ _ below = (refl, below)
+digits_below (suc i) n p q below = digits_below i (n / 256) p q below
+
+pointer_bytes_below : (order : Endianness) (size n : ℕ) (p q : Provenance)
+    → ProvenanceBelow p q
+    → BytesBelow size (number_bytes order size n p) (number_bytes order size n q)
+pointer_bytes_below little_endian _ n p q below i _ = digits_below i n p q below
+pointer_bytes_below big_endian size n p q below i _ = digits_below (size - 1 - i) n p q below
+
+mod _ (target : Target) where
+  -- A layout that reads one number, and has no use for provenance.
+  number_laws : (layout : Layout) (meaning : ℕ → Option Value)
+      → ((bytes : Bytes)
+          → layout.decode bytes ≡ bind (read_number target.endianness layout.size bytes) meaning)
+      → StoresGrow layout
+      → ((n nans : ℕ) (value : Value)
+          → n < 256 ^ layout.size
+          → Offers nans layout.size (digit n)
+          → meaning n ≡ some value
+          → layout.encode nans value
+            ≡ some (number_bytes target.endianness layout.size n no_provenance))
+      → Laws layout
+  number_laws layout meaning decodes stores encodes = record {
+    loads = λ less more value below found.
+        let (n, is_read, means) =
+          bind_found (read_number target.endianness layout.size less) meaning
+            (sym (decodes less) ∙ found) in
+        (value,
+          decodes more
+            ∙ ap (λ o. bind o meaning)
+                (number_grows target.endianness layout.size less more n below is_read)
+            ∙ means,
+          same_value value);
+    stores = stores;
+    copies = λ bytes value valid found.
+        let (n, is_read, means) =
+          bind_found (read_number target.endianness layout.size bytes) meaning
+            (sym (decodes bytes) ∙ found) in
+        let (small, below) =
+          rewritten target.endianness layout.size bytes n no_provenance valid is_read
+            λ _ _. inl refl in
+        (digit n, λ nans offers. (_, encodes n nans value small offers means, below));
+  }
+
+  bool_encodes : (n : ℕ) (value : Value)
+      → only_if (ltb n 2) (Value.bool (eqb n 1)) ≡ some value
+      → (bool_layout target).encode 0 value
+        ≡ some (number_bytes target.endianness 1 n no_provenance)
+  bool_encodes n value found =
+      let (small, same) = only_if_found (ltb n 2) (Value.bool (eqb n 1)) found in
+      let number : cond (eqb n 1) 1 0 ≡ n = grind_qf only small in
+      ap ((bool_layout target).encode 0) (sym same) ∙ λ i.
+      some (number_bytes target.endianness 1 (number i) no_provenance)
+
+  int_encodes : (ty : IntTy) (n : ℕ)
+      → n < 256 ^ (width ty / 8)
+      → (int_layout target ty).encode 0 (int ty (from_bits ty n))
+        ≡ some (number_bytes target.endianness (width ty / 8) n no_provenance)
+  int_encodes ty n in_bytes =
+      let small = subst⁻¹ (λ limit. n < limit) (whole_bytes target ty) in_bytes in
+      λ i. only_if (eqb_IntTy_refl ty i && fits-from_bits ty n small i) (
+        number_bytes target.endianness (width ty / 8) (to_bits-from_bits ty n small i)
+          no_provenance)
+
+  mod _ (format : Format) (n : ℕ) (small : n < 256 ^ float_size format) where
+    pattern_encodes :
+        pattern_bytes target format n
+        ≡ some (number_bytes target.endianness (float_size format) n no_provenance)
+    pattern_encodes = λ i.
+        only_if ((native.Bool.ltb-eq-true_iff n (256 ^ float_size format)).1 small i)
+          (number_bytes target.endianness (float_size format) n no_provenance)
+
+    in_format : (encoding : Option Bytes) → cond (eqb_Format format format) encoding none ≡ encoding
+    in_format encoding = λ i. cond (same_format format i) encoding none
+
+    maybe_nan_encodes : (nans : ℕ)
+        → Offers nans (float_size format) (digit n)
+        → (b : Bool) → nan_bits format n ≡ b
+        → (maybe_nan_layout target format).encode nans (maybe_nan format (only_if (not b) n))
+          ≡ pattern_bytes target format n
+    maybe_nan_encodes _ _ false number =
+        in_format (cond (nan_bits format n) none (pattern_bytes target format n)) ∙ λ i.
+        cond (number i) none (pattern_bytes target format n)
+    maybe_nan_encodes nans offers true is_nan =
+        let chosen : some_nan format nans ≡ n = rw (old_bits format nans n small offers, is_nan) in
+        in_format (pattern_bytes target format (some_nan format nans))
+        ∙ ap (pattern_bytes target format) chosen
+
+  pointer_laws : (lowest : ℕ) → Laws (pointer_layout target lowest)
+  pointer_laws lowest =
+      let layout = pointer_layout target lowest in
+      let size = word_bytes target in
+      let order = target.endianness in
+      let pointer = λ (bytes : Bytes) (address : ℕ).
+        Value.ptr (record { address = address; provenance = read_provenance size bytes }) in
+      let meaning =
+        λ (bytes : Bytes) (address : ℕ). only_if (leb lowest address) (pointer bytes address) in
+      record {
+        loads = λ less more value below found.
+            let (n, is_read, means) =
+              bind_found (read_number order size less) (meaning less) found in
+            let (high, same) = only_if_found (leb lowest n) (pointer less n) means in
+            (pointer more n,
+              ap (λ o. bind o (meaning more)) (number_grows order size less more n below is_read)
+                ∙ λ i. only_if (high i) (pointer more n),
+              subst (λ v. ValueBelow v (pointer more n)) same
+                (pointer_below n _ _ (
+                  provenance_grows size less more (has_bytes target target.pointer_size).0 below)));
+        stores =
+            stores_by_form layout
+              (λ _ n p q bytes below found.
+                let (passes, same) =
+                  only_if_found (leb lowest n && ltb n (256 ^ size)) (number_bytes order size n p)
+                    found in
+                (number_bytes order size n q, λ i. only_if (passes i) (number_bytes order size n q),
+                  subst (λ it. BytesBelow size it (number_bytes order size n q)) same
+                    (pointer_bytes_below order size n p q below)))
+              (λ _ _ _. refl) λ _ _ _ _. refl;
+        copies = λ bytes value valid found.
+            let (n, is_read, means) =
+              bind_found (read_number order size bytes) (meaning bytes) found in
+            let (high, same) = only_if_found (leb lowest n) (pointer bytes n) means in
+            let copy = number_bytes order size n (read_provenance size bytes) in
+            let (small, below) =
+              rewritten order size bytes n (read_provenance size bytes) valid is_read
+                (all_have_it size bytes) in
+            let low = (native.Bool.ltb-eq-true_iff n (256 ^ size)).1 small in
+            (λ _. 0,
+              λ nans _. (copy,
+                ap (layout.encode nans) (sym same) ∙ λ i. only_if (high i && low i) copy, below));
+      }
+
+  pub scalar_laws :
+      (ty : Ty)
+      → elim (scalar_layout target ty) as (λ _. Type 0) [ some layout ↦ Laws layout | none ↦ Unit ]
+  scalar_laws Ty.unit =
+      let layout = unit_layout in
+      record {
+        loads = λ _ _ value _ found. (value, found, same_value value);
+        stores =
+            stores_by_form layout (λ _ _ _ _ bytes _ never. absurd (none-ne-some bytes never))
+              (λ _ _ _. refl) λ _ _ _ _. refl;
+        copies = λ _ value _ found. (λ _. 0,
+            λ nans _. (λ _. uninit,
+              ap (layout.encode nans) (sym (some-injective {A = Value} unit value found)),
+              λ i never. absurd (omega only never)));
+      }
+  scalar_laws Ty.bool =
+      let layout = bool_layout target in
+      number_laws layout (λ n. only_if (ltb n 2) (bool (eqb n 1))) (λ _. refl)
+        (stores_by_form layout (λ _ _ _ _ bytes _ never. absurd (none-ne-some bytes never))
+          (λ _ _ _. refl) λ _ _ _ _. refl)
+        λ n _ value _ _. bool_encodes n value
+  scalar_laws (Ty.int ty) =
+      let layout = int_layout target ty in
+      number_laws layout (λ n. some (int ty (from_bits ty n))) (λ _. refl)
+        (stores_by_form layout (λ _ _ _ _ bytes _ never. absurd (none-ne-some bytes never))
+          (λ _ _ _. refl) λ _ _ _ _. refl)
+        λ n nans value small offers found.
+          ap (layout.encode nans)
+            (sym (some-injective {A = Value} (int ty (from_bits ty n)) value found))
+          ∙ int_encodes ty n small
+  scalar_laws (Ty.float format) =
+      let layout = float_layout target format in
+      number_laws layout (λ n. some (float format n)) (λ _. refl)
+        (stores_by_form layout (λ _ _ _ _ bytes _ never. absurd (none-ne-some bytes never))
+          (λ _ _ _. refl) λ _ _ _ _. refl)
+        λ n nans value small offers found.
+          ap (layout.encode nans) (sym (some-injective {A = Value} (float format n) value found))
+          ∙ in_format format n small (pattern_bytes target format n)
+          ∙ pattern_encodes format n small
+  scalar_laws (Ty.maybe_nan format) =
+      let layout = maybe_nan_layout target format in
+      number_laws layout (λ n. some (forget_nan format n)) (λ _. refl)
+        (stores_by_form layout (λ _ _ _ _ bytes _ never. absurd (none-ne-some bytes never))
+          (λ _ _ _. refl) λ _ _ _ _. refl)
+        λ n nans value small offers found.
+          ap (layout.encode nans)
+            (sym (some-injective {A = Value} (forget_nan format n) value found))
+          ∙ maybe_nan_encodes format n small nans offers (nan_bits format n) refl
+          ∙ pattern_encodes format n small
+  scalar_laws raw_pointer = pointer_laws 0
+  scalar_laws non_null = pointer_laws 1
+  scalar_laws _ = tt
+
+  outside_found : (gap : Niche) (bytes result : Bytes)
+      → if_outside target gap bytes ≡ some result
+      → (n : ℕ) × (read_number target.endianness gap.bytes.size (from_offset gap.bytes.start bytes)
+          ≡ some n)
+        × (not (in_niche gap n) ≡ true)
+        × (bytes ≡ result)
+  outside_found gap bytes result found =
+      let (n, is_read, passes) =
+        bind_found
+          (read_number target.endianness gap.bytes.size (from_offset gap.bytes.start bytes))
+          (λ m. only_if (not (in_niche gap m)) bytes) found in
+      let (outside, same) = only_if_found (not (in_niche gap n)) bytes passes in
+      (n, is_read, outside, same)
+
+  is_outside : (gap : Niche) (bytes : Bytes) (n : ℕ)
+      → read_number target.endianness gap.bytes.size (from_offset gap.bytes.start bytes) ≡ some n
+      → not (in_niche gap n) ≡ true
+      → if_outside target gap bytes ≡ some bytes
+  is_outside gap bytes n is_read outside =
+      ap (λ o. bind o λ m. only_if (not (in_niche gap m)) bytes) is_read ∙ λ i.
+      only_if (outside i) bytes
+
+  pub restricted_laws : (bounds : ℕ × ℕ) (plain : Layout)
+      → Sound target plain
+      → IsNumber target plain
+      → Laws plain
+      → Laws (restricted target (some bounds) plain)
+  restricted_laws bounds plain sound no_padding laws =
+      let gap = (restricted target (some bounds) plain).niche in
+      let grows = λ (less more : Bytes) (n : ℕ) (below : BytesBelow plain.size less more).
+        number_grows target.endianness plain.size (from_offset 0 less) (from_offset 0 more) n
+          λ i inside. below (0 + i) (omega only inside) in
+      record {
+        loads = λ less more value below found.
+            let (own, checked, decodes) =
+              bind_found (if_outside target gap less) plain.decode found in
+            let (n, is_read, outside, same) = outside_found gap less own checked in
+            let (result, also, above) =
+              laws.loads less more value below (ap plain.decode same ∙ decodes) in
+            (result,
+              ap (λ o. bind o plain.decode)
+                  (is_outside gap more n (grows less more n below is_read) outside)
+                ∙ also,
+              above);
+        stores = λ less more below nans bytes found.
+            let (own, encodes, checked) =
+              bind_found (plain.encode nans less) (if_outside target gap) found in
+            let (n, is_read, outside, same) = outside_found gap own bytes checked in
+            let (result, also, above) = laws.stores less more below nans own encodes in
+            (result,
+              ap (λ o. bind o (if_outside target gap)) also
+                ∙ is_outside gap result n (grows own result n above is_read) outside,
+              subst (λ it. BytesBelow plain.size it result) same above);
+        copies = λ bytes value valid found.
+            let (own, checked, decodes) =
+              bind_found (if_outside target gap bytes) plain.decode found in
+            let (n, is_read, outside, same) = outside_found gap bytes own checked in
+            let (wanted, restores) =
+              laws.copies bytes value valid (ap plain.decode same ∙ decodes) in
+            (wanted,
+              λ nans offers.
+                let (copy, encodes, below) = restores nans offers in
+                let (m, also_read) =
+                  no_padding copy value
+                    (sound.round_trip value nans copy copy encodes λ _ _. refl).0 in
+                let kept = also_read ∙ sym (grows copy bytes m below also_read) ∙ is_read in
+                (copy,
+                  ap (λ o. bind o (if_outside target gap)) encodes
+                    ∙ is_outside gap copy n kept outside,
+                  below));
+      }
+
+-- ---- `maybe_uninit`
+
+listed_length : (size : ℕ) (bytes : Bytes) → length (to_list size bytes) ≡ size
+listed_length zero _ = refl
+listed_length (suc size) bytes = omega only (listed_length size λ i. bytes (suc i))
+
+listed_at :
+    (size : ℕ) (bytes : Bytes) (i : ℕ) → i < size → bytes i ≡ from_list (to_list size bytes) i
+listed_at zero _ i never = absurd omega
+listed_at (suc _) _ zero _ = refl
+listed_at (suc size) bytes (suc i) inside = listed_at size (λ j. bytes (suc j)) i omega
+
+listed_valid : (size : ℕ) (bytes : Bytes) → AreBytes bytes → all is_byte (to_list size bytes) ≡ true
+listed_valid zero _ _ = refl
+listed_valid (suc size) bytes valid =
+    λ j. valid 0 j && listed_valid size (λ i. bytes (suc i)) (λ i. valid (suc i)) j
+
+pub still_a_byte :
+    (less more : Byte) → ByteBelow less more → is_byte less ≡ true → is_byte more ≡ true
+still_a_byte uninit _ valid _ = valid
+still_a_byte (byte _ _) uninit _ _ = refl
+still_a_byte (byte _ _) (byte _ _) below valid = ap (λ n. ltb n 256) (sym below.0) ∙ valid
+
+still_valid : (size : ℕ) (less more : Bytes)
+    → BytesBelow size less more
+    → all is_byte (to_list size less) ≡ true
+    → all is_byte (to_list size more) ≡ true
+still_valid zero _ _ _ _ = refl
+still_valid (suc size) less more below valid =
+    let first = still_a_byte (less 0) (more 0) (below 0 omega) (grind_qf only valid) in
+    let rest =
+      still_valid size (λ i. less (suc i)) (λ i. more (suc i)) (λ i inside. below (suc i) omega)
+        (grind_qf only valid) in
+    λ j. first j && rest j
+
+mod _ (target : Target) (ty : Concrete) (inner : Layout) where
+  list_encodes : (own : Concrete) (size : ℕ) (bytes : Bytes)
+      → own ≡ ty
+      → size ≡ inner.size
+      → all is_byte (to_list size bytes) ≡ true
+      → (maybe_uninit_layout ty inner).encode 0 (any_bytes own (to_list size bytes))
+        ≡ some (from_list (to_list size bytes))
+  list_encodes own size bytes is_own has_size valid =
+      let sized =
+        (native.Bool.eqb-eq-true_iff (length (to_list size bytes)) inner.size).1
+          (listed_length size bytes ∙ has_size) in
+      λ i.
+        cond ((same_type_iff own ty).1 is_own i)
+          (only_if (sized i && valid i) (from_list (to_list size bytes))) none
+
+  lists_grow : (less more : Value)
+      → ValueBelow less more
+      → (nans : ℕ) (bytes : Bytes) → (maybe_uninit_layout ty inner).encode nans less ≡ some bytes
+      → Finds ((maybe_uninit_layout ty inner).encode nans more) (BytesBelow inner.size bytes)
+  lists_grow _ _ (same_value _) _ bytes found = (bytes, found, λ i _. byte_refl (bytes i))
+  lists_grow _ _ (bytes_below own size less more below) _ bytes found =
+      let list = to_list size less in
+      let test = eqb (length list) inner.size && all is_byte list in
+      let (is_own, checked) =
+        same_type_found target own ty (only_if test (from_list list)) bytes found in
+      let (passes, same) = only_if_found test (from_list list) checked in
+      let has_size : size ≡ inner.size = grind_qf only (passes, listed_length size less) in
+      (from_list (to_list size more),
+        list_encodes own size more is_own has_size
+          (still_valid size less more below (grind_qf only passes)),
+        λ i within.
+          let inside : i < size = omega only (within, has_size) in
+          subst (λ it. ByteBelow it (from_list (to_list size more) i))
+            (listed_at size less i inside ∙ λ j. same j i)
+            (subst (ByteBelow (less i)) (listed_at size more i inside) (below i inside)))
+  lists_grow _ _ _ _ bytes never = absurd (none-ne-some bytes never)
+
+  pub maybe_uninit_laws : Laws (maybe_uninit_layout ty inner)
+  maybe_uninit_laws =
+      let read = λ (bytes : Bytes). Value.any_bytes ty (to_list inner.size bytes) in
+      record {
+        loads = λ less more value below found. (read more, refl,
+            subst (λ v. ValueBelow v (read more)) (some-injective (read less) value found)
+              (bytes_below ty inner.size less more below));
+        stores = lists_grow;
+        copies = λ bytes value valid found. (λ _. 0,
+            λ nans _. (from_list (to_list inner.size bytes),
+              ap ((maybe_uninit_layout ty inner).encode nans)
+                  (sym (some-injective (read bytes) value found))
+                ∙ list_encodes ty inner.size bytes refl refl (listed_valid inner.size bytes valid),
+              λ i inside.
+                subst (λ it. ByteBelow it (bytes i)) (listed_at inner.size bytes i inside)
+                  (byte_refl (bytes i))));
+      }

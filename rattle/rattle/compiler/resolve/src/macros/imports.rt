@@ -1,0 +1,252 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The imports that a macro's path may go through.
+
+use crate::collect::blocks::covers;
+use crate::names::imports::Import;
+use crate::names::{ALL_CRATES, Names};
+use base::{ItemId, Name, Span};
+use std::collections::{HashMap, HashSet};
+use syntax::{Ident, ImportKind, Origin};
+
+pub(super) type MacroPath = Vec<(Name, Origin)>;
+
+/// Only these are resolved for a round: the globs, and those that share a name with a module or a macro.
+/// Names are compared by their hashes, which can only keep more.
+pub(super) fn toward_macros<'d, 's>(names: &Names, all: &[&'d Import<'s>]) -> Vec<&'d Import<'s>> {
+    let (mut pending, mut renames) = (
+        names_on_the_way(names, all),
+        HashMap::<ItemId, Vec<ItemId>>::new(),
+    );
+    for &import in all {
+        let (old, new) = (import.last_name(), import.bound_name());
+        if may_name_crate(import) {
+            pending.push(ItemId::root(new));
+        } else if old != new {
+            let mut others = renames.remove(&ItemId::root(old)).unwrap_or(Vec::new());
+            others.push(ItemId::root(new));
+            renames.insert(ItemId::root(old), others);
+        }
+    }
+
+    let mut wanted = HashSet::new();
+    while let Some(name) = pending.pop() {
+        wanted.insert(name);
+        pending.append(&mut renames.remove(&name).unwrap_or(Vec::new()));
+    }
+
+    let mut kept = Vec::new();
+    for &import in all {
+        if import.name.is_none() || wanted.contains(&ItemId::root(import.bound_name())) {
+            kept.push(import);
+        }
+    }
+    kept
+}
+
+/// Only an import with a name looks at these, and only at those that it writes.
+fn names_on_the_way(names: &Names, imports: &[&Import<'_>]) -> Vec<ItemId> {
+    let mut found = vec![ItemId::root("self"), ItemId::root("super")];
+    let mut written = HashSet::new();
+    for import in imports {
+        if import.name.is_some() {
+            written.insert(ItemId::root(import.last_name()));
+            written.insert(ItemId::root(import.bound_name()));
+        }
+    }
+    if !written.is_empty() {
+        for binding in names.modules_and_macros(0) {
+            let name = ItemId::root(binding.name.as_str());
+            if written.contains(&name) {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+fn may_name_crate(import: &Import<'_>) -> bool {
+    match import.path() {
+        [_] => true,
+        [first, _] => first.as_str() == ALL_CRATES,
+        _ => false,
+    }
+}
+
+/// One name or glob of a `use` in a block of the item that is being expanded. That block's module comes
+/// later, so this only gives a guess, which `recheck` tests.
+#[derive(Drop)]
+pub(super) struct BlockImport {
+    block: Span,
+    /// A glob has none.
+    name: Option<Name>,
+    path: MacroPath,
+    /// A `{self}` can't be one.
+    may_be_macro: bool,
+}
+
+impl BlockImport {
+    /// The least goes first: that of an inner block, and then a name before a glob.
+    pub(super) fn precedence(&self) -> (u32, bool) {
+        (self.block.len(), self.name.is_none())
+    }
+
+    /// What a path stands for if its first name is from this import.
+    fn apply(&self, path: &[(Name, Origin)]) -> Option<MacroPath> {
+        let ((first, _), others) = path.split_first()?;
+        let rest = match &self.name {
+            None if !matches!(first.as_str(), "::" | "crate" | "self" | "super") => path,
+            Some(name)
+                if name.as_str() == first.as_str() && (self.may_be_macro || !others.is_empty()) =>
+                others,
+            _ => return None,
+        };
+
+        let mut longer = copy_of(&self.path);
+        longer.append(&mut copy_of(rest));
+        Some(longer)
+    }
+}
+
+fn copy_of(path: &[(Name, Origin)]) -> MacroPath {
+    let mut copy = Vec::new();
+    for (name, origin) in path {
+        copy.push((name.clone(), *origin));
+    }
+    copy
+}
+
+pub(super) fn add_block_imports(
+    written: syntax::Import<'_>,
+    block: Span,
+    out: &mut Vec<BlockImport>,
+) {
+    // Each part that is left comes with the number of names before it.
+    let (mut pending, mut prefix) = (vec![(written, 0usize)], MacroPath::new());
+    while let Some((import, depth)) = pending.pop() {
+        prefix.truncate(depth);
+        match import.kind() {
+            ImportKind::Name { name, alias } => {
+                let may_be_macro = name.as_str() != "self" || prefix.is_empty();
+                if may_be_macro {
+                    prefix.push(segment(name));
+                }
+                let bound = match (alias, prefix.last()) {
+                    (None, Some(last)) => last.0.clone(),
+                    _ => Name::new(alias.unwrap_or(name).as_str()),
+                };
+                out.push(BlockImport {
+                    block,
+                    name: Some(bound),
+                    path: copy_of(&prefix),
+                    may_be_macro,
+                });
+            }
+            ImportKind::Glob => out.push(BlockImport {
+                block,
+                name: None,
+                path: copy_of(&prefix),
+                may_be_macro: true,
+            }),
+            ImportKind::Within { name, rest } => {
+                prefix.push(segment(name));
+                pending.push((rest, prefix.len()));
+            }
+            ImportKind::Group(imports) => {
+                for index in 0..imports.len() {
+                    pending.push((imports.element(index), depth));
+                }
+            }
+        }
+    }
+}
+
+/// For an `extern crate`.
+pub(super) fn add_block_crate(
+    name: Ident<'_>,
+    alias: Ident<'_>,
+    block: Span,
+    out: &mut Vec<BlockImport>,
+) {
+    let path = match name.as_str() {
+        "self" => vec![(Name::new("crate"), name.origin())],
+        _ => vec![(Name::new(ALL_CRATES), name.origin()), segment(name)],
+    };
+    out.push(BlockImport {
+        block,
+        name: Some(Name::new(alias.as_str())),
+        path,
+        may_be_macro: false,
+    });
+}
+
+fn segment(name: Ident<'_>) -> (Name, Origin) {
+    (Name::new(name.as_str()), name.origin())
+}
+
+/// What a path at this position may stand for outside the item, with the likeliest first. The imports
+/// are sorted by precedence.
+pub(super) fn through_blocks(
+    imports: &[BlockImport],
+    position: u32,
+    path: &[(Name, Origin)],
+) -> Vec<MacroPath> {
+    let mut seen = Vec::new();
+    for import in imports {
+        if covers(import.block, position) {
+            seen.push(import);
+        }
+    }
+
+    let mut found = Vec::new();
+    for index in 0..seen.len() {
+        if let Some(longer) = seen[index].apply(path) {
+            let mut others = seen.clone();
+            let block = others.remove(index).block;
+            found.append(&mut chain_from(longer, block, others));
+        }
+    }
+    found
+}
+
+/// An import of this block may go through other imports. Each is used once, so that a cycle ends.
+fn chain_from(
+    mut path: MacroPath,
+    mut block: Span,
+    mut unused: Vec<&BlockImport>,
+) -> Vec<MacroPath> {
+    let mut chain = Vec::new();
+    while let Some((longer, outer)) = take_named(&mut unused, block, &path) {
+        chain.push(std::mem::replace(&mut path, longer));
+        block = outer;
+    }
+
+    let mut through_globs = Vec::new();
+    for import in unused {
+        if import.name.is_none() && import.block.len() >= block.len() {
+            through_globs.extend(import.apply(&path));
+        }
+    }
+    chain.push(path);
+    chain.reverse();
+    chain.append(&mut through_globs);
+    chain
+}
+
+fn take_named(
+    unused: &mut Vec<&BlockImport>,
+    block: Span,
+    path: &[(Name, Origin)],
+) -> Option<(MacroPath, Span)> {
+    for index in 0..unused.len() {
+        let import = *unused.get(index)?;
+        if import.name.is_some()
+            && import.block.len() >= block.len()
+            && let Some(longer) = import.apply(path)
+        {
+            return Some((longer, unused.remove(index).block));
+        }
+    }
+    None
+}

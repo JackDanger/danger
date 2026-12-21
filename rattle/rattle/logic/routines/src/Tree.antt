@@ -1,0 +1,269 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The tree of an `asm fn`'s code. It reads its arguments' bytes, runs the machine and writes them back.
+--
+-- It faults where the code goes wrong, which the author's proof rules out. It chooses the processor's
+-- state, and overflows if that doesn't suit the arguments, which the backend's proof rules out.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleAssembly.Calls use
+    Area, Entry, FRAME_WORDS, Passed, Scalar, address_of, areas_of, low, pointer, registers_at,
+    saved, word, word_at
+from RattleAssembly.Machine use
+    Instruction, Memory, after_label, jump, jump_if, label, perform, read, written
+from RattleAssembly.Operations use step_of, test
+from RattleAssembly.State use
+    Registers, Size, Step, bytes, lane, number, rax, rdx, rsp, size16, size32, size64, size8
+from RattleDenotation.Operations use Call, Op, abort, on_memory
+from RattleLanguage.Bytes use Bytes, digits
+from RattleLanguage.Layout.Scalars use scalar_layout
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Options use all, any, bind, pair_up
+from RattleLanguage.Syntax use
+    IntTy, Ty, i128, i16, i32, i64, i8, stack_overflow, u128, u16, u32, u64, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Byte, Pointer, Value, bits_type, bool, byte, int, no_provenance, ptr, to_bits
+from RattleTrees.Node use choose, fault, op, ω, ◌⊕◌
+from RattleTrees.Tree use Tree, iterate, node, pure, ◌>>=◌
+from native.Bool use all_below, eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+
+-- A reference leads to `count` numbers, and a slice to that many for each element.
+pub data Parameter : Type 0 where
+  by_value : Parameter
+  reference slice : Size → (count : ℕ) (is_writable : Bool) → Parameter
+
+pub record Routine : Type 0 where
+  pub parameters : List Parameter
+  pub code : List Instruction
+
+abbrev pub Code : Type 0 → Type 0
+Code = Tree (Op ⊕ Call)
+
+-- ## Arguments and results
+
+pub record Place : Type 0 where
+  pub start : Pointer
+  pub size : Size
+  pub count : ℕ
+  pub is_writable : Bool
+
+abbrev pub extent : Place → ℕ
+extent it = bytes it.size * it.count
+
+pub data Piece : Type 0 where
+  in_register : Scalar → Piece
+  in_memory : Place → Piece
+
+abbrev pub int_size : IntTy → Option Size
+int_size u8 = some size8
+int_size i8 = some size8
+int_size u16 = some size16
+int_size i16 = some size16
+int_size u32 = some size32
+int_size i32 = some size32
+int_size u64 = some size64
+int_size i64 = some size64
+int_size _ = none
+
+abbrev pub as_scalar : Value → Option Scalar
+as_scalar (bool b) = some (word size8 (cond b 1 0))
+as_scalar (int ty n) = bind (int_size ty) λ size. some (word size (to_bits ty n))
+as_scalar (Value.float format n) =
+    bind (int_size (bits_type format)) λ size. some (Scalar.float size n)
+as_scalar _ = none
+
+abbrev pub place : Pointer → Size → (count : ℕ) (is_writable : Bool) → Piece
+place start size count is_writable =
+    in_memory (record { start = start; size = size; count = count; is_writable = is_writable })
+
+-- A slice is two values: its address and its length.
+abbrev pub pieces_of : List Parameter → List Value → Option (List Piece)
+pieces_of [] [] = some []
+pieces_of (by_value ∷ rest) (it ∷ values) =
+    bind (pieces_of rest values)
+      λ others. bind (as_scalar it) λ own. some (in_register own ∷ others)
+pieces_of (reference size count is_writable ∷ rest) (ptr p ∷ values) =
+    bind (pieces_of rest values) λ others. some (place p size count is_writable ∷ others)
+pieces_of (slice size count is_writable ∷ rest) (ptr p ∷ int u64 length ∷ values) =
+    let n = to_bits u64 length in
+    bind (pieces_of rest values)
+      λ others. some (place p size (n * count) is_writable ∷ in_register (word size64 n) ∷ others)
+pieces_of _ _ = none
+
+abbrev pub places_in : List Piece → List Place
+places_in [] = []
+places_in (in_register _ ∷ rest) = places_in rest
+places_in (in_memory it ∷ rest) = it ∷ places_in rest
+
+abbrev pub result_bits : Ty → Registers → ℕ
+result_bits (Ty.float _) s = s.vector 0 % 2 ^ 64
+result_bits (Ty.maybe_nan _) s = s.vector 0 % 2 ^ 64
+result_bits (Ty.int u128) s = s.general rax + 2 ^ 64 * s.general rdx
+result_bits (Ty.int i128) s = s.general rax + 2 ^ 64 * s.general rdx
+result_bits _ s = s.general rax
+
+abbrev pub result_in : Concrete → Registers → Option Value
+result_in (Concrete.scalar ty) s =
+    bind (scalar_layout x86_64 ty) λ layout. layout.decode (digits (result_bits ty s) no_provenance)
+result_in _ _ = none
+
+-- ## The state at the call
+
+abbrev pub entry_of : (general vectors memory : ℕ) → Entry
+entry_of general vectors memory = record {
+  general = λ r. lane size64 (number r) general;
+  vector = λ index. vectors / 2 ^ (512 * index) % 2 ^ 512;
+  mask = λ index. lane size64 (16 + index) general;
+  memory = λ address. lane size8 address memory;
+}
+
+abbrev pub word_count : List Piece → (before : ℕ) → ℕ
+word_count [] before = before
+word_count (in_register (Scalar.float _ _) ∷ rest) before = word_count rest before
+word_count (_ ∷ rest) before = word_count rest (before + 1)
+
+abbrev pub as_passed : List Piece → List Passed
+as_passed [] = []
+as_passed (in_register it ∷ rest) = Passed.scalar it ∷ as_passed rest
+as_passed (in_memory it ∷ rest) =
+    pointer it.size it.count (λ _. 0) (cond it.is_writable (some λ _. 0) none) ∷ as_passed rest
+
+mod _ (entry : Entry) where
+  abbrev pub passes : List Piece → (words floats : ℕ) → Bool
+  passes [] _ _ = true
+  passes (in_register (word size n) ∷ rest) words floats =
+      eqb (low size (word_at entry words)) n && passes rest (words + 1) floats
+  passes (in_register (Scalar.float size n) ∷ rest) words floats =
+      eqb (lane size 0 (entry.vector floats)) n && passes rest words (floats + 1)
+  passes (in_memory it ∷ rest) words floats =
+      eqb (word_at entry words) it.start.address && passes rest (words + 1) floats
+
+  -- The frame, the return address and the words above it lie apart from every place.
+  abbrev pub has_stack : List Piece → Bool
+  has_stack pieces =
+      let bottom = entry.general rsp - 8 * FRAME_WORDS in
+      let top = entry.general rsp + 8 + 8 * (word_count pieces 0 - 6) in
+      eqb (entry.general rsp % 16) 8
+      && leb (8 * FRAME_WORDS) (entry.general rsp)
+      && ltb top (2 ^ 63)
+      && all
+          (λ (it : Place).
+            eqb (extent it) 0
+            || leb (it.start.address + extent it) bottom
+            || leb top it.start.address)
+          (places_in pieces)
+
+-- ## Running
+
+abbrev pub contains : (address : ℕ) → Area → Bool
+contains address it = leb it.start address && ltb address (address_of it it.count)
+
+pub record Running : Type 0 where
+  pub rest : List Instruction
+  pub registers : Registers
+  pub memory : Memory
+
+mod _ (code : List Instruction) (areas : List Area) where
+  abbrev pub take : Step → Memory → Option (Registers × Memory)
+  take (Step.done s) m = some (s, m)
+  take (Step.only_if holds next) m = cond holds (take next m) none
+  take (Step.load address count next) m =
+      cond (all_below count λ k. any (contains (address + k)) areas)
+        (take (next (read address count m)) m) none
+  take (Step.store address count value next) m =
+      cond
+        (all_below count
+          λ k. any (λ (it : Area). contains (address + k) it && it.is_writable) areas)
+        (take next (written address count value m)) none
+
+  -- One instruction. A `ret` gives `inr`.
+  abbrev pub advance :
+      List Instruction → Registers → Memory → Option (Running ⊎ (Registers × Memory))
+  advance [] _ _ = none
+  advance (Instruction.ret ∷ _) s m = some (inr (s, m))
+  advance (label _ ∷ rest) s m = some (inl (record { rest = rest; registers = s; memory = m }))
+  advance (jump n ∷ _) s m =
+      some (inl (record { rest = after_label n code; registers = s; memory = m }))
+  advance (jump_if c n ∷ rest) s m = bind (test c s.flags) λ is_taken. some (inl
+        (record { rest = cond is_taken (after_label n code) rest; registers = s; memory = m }))
+  advance (perform it ∷ rest) s m =
+      bind (take (step_of it s) m)
+        λ next. some (inl (record { rest = rest; registers = next.0; memory = next.1 }))
+
+abbrev pub or_fault : {A : Type 0} → Option A → Code A
+or_fault (some it) = pure it
+or_fault none = node fault
+
+abbrev pub round : List Instruction → List Area → Running → Code (Running ⊎ (Registers × Memory))
+round code areas now = or_fault (advance code areas now.rest now.registers now.memory)
+
+-- ## The tree
+
+abbrev pub or_overflow : (holds : Bool) → Code Value → Code Value
+or_overflow true next = next
+or_overflow false _ = node (op (inl (abort stack_overflow)) absurd)
+
+abbrev pub agrees : Byte → ℕ → Bool
+agrees (byte own _) n = eqb own n
+agrees _ _ = true
+
+abbrev pub reading : Memory → List Place → Code Value → Code Value
+reading _ [] next = next
+reading m (it ∷ rest) next = node (
+    op (inl (on_memory (load it.start (extent it) 1))) λ found.
+      or_overflow (all_below (extent it) λ k. agrees (found k) (m (it.start.address + k)))
+        (reading m rest next))
+
+abbrev pub bytes_from : Memory → (start : ℕ) → Bytes
+bytes_from m start k = byte (m (start + k) % 256) no_provenance
+
+abbrev pub writing : Memory → List Place → Code Value → Code Value
+writing _ [] next = next
+writing m (it ∷ rest) next =
+    cond it.is_writable
+      (node (
+        op (inl (on_memory (store it.start (extent it) 1 (bytes_from m it.start.address))))
+          λ _. writing m rest next))
+      (writing m rest next)
+
+mod _ (code : List Instruction) (pieces : List Piece) (result : Concrete) (entry : Entry) where
+  abbrev pub leaving : Registers × Memory → Code Value
+  leaving last = writing last.1 (places_in pieces) (
+      or_fault (
+        cond (all (λ same. same) (pair_up eqb (saved last.0) (saved (registers_at entry))))
+          (result_in result last.0) none))
+
+  -- The first writes change no number. They give the code its right to those bytes.
+  abbrev pub from_entry : Code Value
+  from_entry = reading entry.memory (places_in pieces) (
+      writing entry.memory (places_in pieces) (
+        or_overflow (passes entry pieces 0 0 && has_stack entry pieces) (
+          iterate (round code (areas_of entry (as_passed pieces) 0))
+            (record { rest = code; registers = registers_at entry; memory = entry.memory })
+          >>= leaving)))
+
+abbrev pub floats_in : List Piece → ℕ
+floats_in [] = 0
+floats_in (in_register (Scalar.float _ _) ∷ rest) = floats_in rest + 1
+floats_in (_ ∷ rest) = floats_in rest
+
+abbrev pub on_pieces : List Instruction → Concrete → Option (List Piece) → Code Value
+on_pieces _ _ none = node fault
+on_pieces code result (some pieces) =
+    cond (leb (floats_in pieces) 8)
+      (node (
+        choose ω λ general. node (
+          choose ω λ vectors.
+            node (
+              choose ω λ memory. from_entry code pieces result (entry_of general vectors memory)))))
+      (node fault)
+
+abbrev pub tree_of : Routine → (arguments : List Value) (result : Concrete) → Code Value
+tree_of it arguments result = on_pieces it.code result (pieces_of it.parameters arguments)

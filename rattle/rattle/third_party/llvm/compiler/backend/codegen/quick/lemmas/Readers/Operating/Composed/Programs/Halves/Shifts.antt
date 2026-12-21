@@ -1,0 +1,443 @@
+-- ===-- TargetLowering.cpp - Implement the TargetLowering class -----------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- Shifts of two words.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Operating.Halves use AreOperated, Operands, words_of
+from Rattle.flat.specs.Internal.Operating.Halves.Programs use to_left, to_right, turned
+from Rattle.flat.specs.Internal.Operating.Programs use applied, passes
+from Rattle.flat.specs.Lemmas.Readers.Operating.Composed.Programs.Halves.Arithmetic use is_word
+from Rattle.flat.specs.Lemmas.Readers.Operating.Composed.Programs.Halves.Results use
+    GivesBoth, IsLongOf, both_of, by_words, is_long, long_bits
+from Rattle.flat.specs.Lemmas.Readers.Operating.Composed.Programs.Picking use
+    and_is, difference_is, left_is, or_is, right_is, signed_right_is
+from Rattle.flat.specs.Lemmas.Readers.Operating.Composed.Programs.Wide.Products use sign_is
+from Rattle.flat_rules.specs.Lemmas.Rotations use rotated_by_window
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use BinOp
+from Rattle.mir.specs.Meaning use mode_of
+from Rattle.mir.types use operator-BinaryOp as BinaryOp, operator-Mode as Mode
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use
+    FitsWord, shift_right, shift_right-to_word, to_word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use to_bits-wrap
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use fill, joined, long, word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Shifts use
+    floor_twice, funnel_left, funnel_right, word_of_window
+from RattleIntegers.Integer use floor_div, modulo, neg_ℤ, negsuc, pos, ℤ, ◌*ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-mul, modulo-neg
+from RattleLanguage.Bits use rotated_right
+from RattleLanguage.Operators use rotated, shift, wrap
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Proofs.Value use to_bits-from_bits
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value, fits, int, width
+from RattleLists.Cases use by_test
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_and-zero, bit_or-zero, bit_or_comm, digit_laws, eq_of_test_bit-eq,
+    mul-two-pow-bit_or, two-pow-pos, zero-bit_or
+from native.Bool use eqb, ltb
+from native.Nat use
+    div-div-eq-div-mul, div-eq_of_lt, div-le_self, mod-eq_of_lt, mod-mod, mod-mul-mod,
+    mul-div-mul_right, mul-mod-mod, mul_assoc, pow-add, pow-le-pow_right
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Choosing by the count's seventh bit
+
+abbrev half_of : (count : ℕ) → ℕ
+half_of count = applied BinOp.And (applied BinOp.Shr count 6) 1
+
+abbrev if_near : (half x : ℕ) → ℕ
+if_near half x = applied BinOp.And x (applied BinOp.Sub half 1)
+
+abbrev if_far : (half x : ℕ) → ℕ
+if_far half x = applied BinOp.And x (applied BinOp.Sub 0 half)
+
+abbrev near_or_far : (half near far : ℕ) → ℕ
+near_or_far half near far = applied BinOp.Or (if_near half near) (if_far half far)
+
+is_half : (count : ℕ) → half_of count ≡ count % 128 / 64
+is_half count = and_is _ 1 ∙ rw (right_is count 6) (bit_and-two-pow-sub-one 1 _ ∙ omega only)
+
+kept : (x : ℕ) → applied BinOp.And x (2 ^ 64 - 1) ≡ x % 2 ^ 64
+kept x = and_is x (2 ^ 64 - 1) ∙ bit_and-two-pow-sub-one 64 (x % 2 ^ 64) ∙ omega only
+
+dropped : (x : ℕ) → applied BinOp.And x 0 ≡ 0
+dropped x = and_is x 0 ∙ bit_and-zero _
+
+picks_near : (near far : ℕ)
+    → (if_near 0 near % 2 ^ 64 ≡ near % 2 ^ 64) × (near_or_far 0 near far % 2 ^ 64 ≡ near % 2 ^ 64)
+picks_near near far =
+    rw (difference_is 0 1, difference_is 0 0, kept near, dropped far, or_is (near % 2 ^ 64) 0,
+        bit_or-zero _)
+      (omega only)
+
+picks_far : (near far : ℕ)
+    → (if_near 1 near % 2 ^ 64 ≡ 0) × (near_or_far 1 near far % 2 ^ 64 ≡ far % 2 ^ 64)
+picks_far near far =
+    rw (difference_is 1 1, difference_is 0 1, dropped near, kept far, or_is 0 (far % 2 ^ 64),
+        zero-bit_or _)
+      (omega only)
+
+abbrev CanCross : (at_once : Bool) (count : ℕ) → Type 0
+CanCross at_once count = at_once ≡ true → ¬ (count % 64 ≡ 0)
+
+abbrev crossing : BinOp → (at_once : Bool) (x count : ℕ) → ℕ
+crossing operator at_once x count =
+    applied operator (applied operator x (cond at_once 0 1))
+      (applied BinOp.Sub (cond at_once 64 63) count)
+
+amount_of : (ty : Mir.IntTy) (mode : Mode) (b : ℤ) (f : ℕ → ℤ) (value : Value)
+    → width ty ≡ 128
+    → shift (mode_of mode) ty b f ≡ some value
+    → int ty (f (word b 0 % 128)) ≡ value
+amount_of ty Mode.Strict (pos amount) f _ wide gives =
+    let (below, is) = only_if_found _ _ gives in
+    ap (λ it. int ty (f it)) (grind_qf only (below, wide)) ∙ is
+amount_of ty Mode.Wrapping (pos _) f value wide gives =
+    ap (λ it. int ty (f it)) (rw wide (omega only)) ∙ some-injective _ value gives
+amount_of ty Mode.Wrapping (negsuc _) f value wide gives =
+    ap (λ it. int ty (f it)) (rw wide (omega only)) ∙ some-injective _ value gives
+amount_of _ _ _ _ _ _ never = absurd (cc only never)
+
+long_width : (signed : Bool) → width (long signed) ≡ 128
+long_width true = refl
+long_width false = refl
+
+-- ## To the left
+
+crosses_down : (at_once : Bool) (x count : ℕ)
+    → x < 2 ^ 64
+    → CanCross at_once count
+    → crossing BinOp.Shr at_once x count ≡ x / 2 ^ 1 / 2 ^ (64 - 1 - count % 64)
+crosses_down false x count small _ =
+    let rest : applied BinOp.Sub 63 count % 64 ≡ 64 - 1 - count % 64 =
+      omega only (difference_is 63 count) in
+    let once : applied BinOp.Shr x 1 % 2 ^ 64 ≡ x / 2 ^ 1 = omega only (right_is x 1, small) in
+    right_is _ _ ∙ rw (rest, once)
+crosses_down true x count small can =
+    let rest : applied BinOp.Sub 64 count % 64 ≡ 1 + (64 - 1 - count % 64) =
+      omega only (difference_is 64 count, can refl) in
+    let none : applied BinOp.Shr x 0 % 2 ^ 64 ≡ x = omega only (right_is x 0, small) in
+    right_is _ _ ∙ rw (rest, none, pow-add 2 1 _) (sym (div-div-eq-div-mul x _ _))
+
+near_left : (low high amount : ℕ)
+    → amount < 64
+    → (high * 2 ^ 64 + low) * 2 ^ amount % 2 ^ 128
+      ≡ low * 2 ^ amount % 2 ^ 64 + 2 ^ 64 * ((high * 2 ^ 64 + low) / 2 ^ (64 - amount) % 2 ^ 64)
+near_left low high amount short =
+    let both = high * 2 ^ 64 + low in
+    let split : 2 ^ 64 ≡ 2 ^ (64 - amount) * 2 ^ amount =
+      ap (λ it. 2 ^ it) {x = 64} (omega only short) ∙ pow-add 2 (64 - amount) amount in
+    let upper : both * 2 ^ amount / 2 ^ 64 ≡ both / 2 ^ (64 - amount) =
+      ap (λ it. both * 2 ^ amount / it) split ∙ mul-div-mul_right _ _ (two-pow-pos amount) in
+    let spread : both * 2 ^ amount ≡ high * 2 ^ amount * 2 ^ 64 + low * 2 ^ amount =
+      grind_qf only tt in
+    omega only (upper, spread)
+
+far_left : (low high amount : ℕ)
+    → (high * 2 ^ 64 + low) * 2 ^ (64 + amount) % 2 ^ 128 ≡ 2 ^ 64 * (low * 2 ^ amount % 2 ^ 64)
+far_left low high amount =
+    let spread : (high * 2 ^ 64 + low) * (2 ^ 64 * 2 ^ amount)
+        ≡ high * 2 ^ amount * 2 ^ 128 + low * 2 ^ amount * 2 ^ 64 =
+      grind_qf only tt in
+    rw (pow-add 2 64 amount) (omega only spread)
+
+left_words : (at_once : Bool) (low high count other : ℕ)
+    → (low < 2 ^ 64) × (high < 2 ^ 64)
+    → CanCross at_once count
+    → both_of (to_left at_once) [ low, high, count, other ]
+      ≡ (high * 2 ^ 64 + low) * 2 ^ (count % 128) % 2 ^ 128
+left_words at_once low high count _ small can =
+    let amount = count % 64 in
+    let moved = applied BinOp.Shl low count in
+    let near =
+      applied BinOp.Or (applied BinOp.Shl high count) (crossing BinOp.Shr at_once low count) in
+    let is_moved : moved % 2 ^ 64 ≡ low * 2 ^ amount % 2 ^ 64 =
+      rw (left_is low count, mod-eq_of_lt small.0) (omega only) in
+    let carried = low / 2 ^ 1 / 2 ^ (64 - 1 - amount) in
+    let is_small : carried % 2 ^ 64 ≡ carried =
+      omega only (small.0, div-le_self (low / 2 ^ 1) (2 ^ (64 - 1 - amount))) in
+    let is_near : near % 2 ^ 64 ≡ (high * 2 ^ 64 + low) / 2 ^ (64 - amount) % 2 ^ 64 =
+      rw (or_is _ _, crosses_down at_once low count small.0 can, is_small, left_is high count,
+          mod-eq_of_lt small.1, mod-mod _ _, bit_or_comm _ carried)
+        (funnel_left 64 64 high low amount (omega only) (omega only) small.0) in
+    let Goal = λ (half : ℕ).
+      if_near half moved % 2 ^ 64 + 2 ^ 64 * (near_or_far half near moved % 2 ^ 64)
+      ≡ (high * 2 ^ 64 + low) * 2 ^ (count % 128) % 2 ^ 128 in
+    subst⁻¹ Goal (is_half count) (
+      by_test (ltb (count % 128) 64)
+        (λ below.
+          let (half, same) : (count % 128 / 64 ≡ 0) × (count % 128 ≡ amount) =
+            grind_qf only below in
+          rw (half, same, (picks_near moved moved).0, (picks_near near moved).1, is_moved, is_near)
+            (sym (near_left low high amount (omega only))))
+        λ past.
+          let (half, same) : (count % 128 / 64 ≡ 1) × (count % 128 ≡ 64 + amount) =
+            grind_qf only past in
+          rw (half, same, (picks_far moved moved).0, (picks_far near moved).1, is_moved)
+            (omega only (far_left low high amount)))
+
+pub shifts_left : (signed at_once : Bool) (mode : Mode) (it : Operands) (value : Value)
+    → (at_once ≡ true → ¬ (word it.second 0 % 64 ≡ 0))
+    → AreOperated (BinaryOp.Shl mode) signed it value
+    → IsLongOf signed (both_of (to_left at_once) (words_of it)) value
+shifts_left signed at_once mode it value can are =
+    let a = it.first in
+    let amount = word it.second 0 % 128 in
+    let product = a *ℤ pos (2 ^ amount) in
+    is_long signed _ (wrap (long signed) product) value
+      (amount_of (long signed) mode it.second (λ n. wrap (long signed) (a *ℤ pos (2 ^ n))) value
+        (long_width signed) are.gives)
+      (left_words at_once _ _ (word it.second 0) it.high (is_word a 0, is_word a 1) can
+        ∙ rw (joined a) (
+            sym (
+              sym (long_bits signed _)
+              ∙ to_bits-wrap (long signed) product
+              ∙ long_bits signed product
+              ∙ modulo-mul (2 ^ 128) (omega only) a (pos (2 ^ amount))
+              ∙ mul-mod-mod _ (2 ^ amount) (2 ^ 128))))
+
+-- ## To the right
+
+crosses_up : (at_once : Bool) (x count : ℕ)
+    → x < 2 ^ 64
+    → CanCross at_once count
+    → crossing BinOp.Shl at_once x count ≡ x * 2 ^ 1 % 2 ^ 64 * 2 ^ (64 - 1 - count % 64) % 2 ^ 64
+crosses_up false x count small _ =
+    let rest : applied BinOp.Sub 63 count % 64 ≡ 64 - 1 - count % 64 =
+      omega only (difference_is 63 count) in
+    let once : applied BinOp.Shl x 1 % 2 ^ 64 ≡ x * 2 ^ 1 % 2 ^ 64 =
+      omega only (left_is x 1, small) in
+    left_is _ _ ∙ rw (rest, once)
+crosses_up true x count small can =
+    let more = 64 - 1 - count % 64 in
+    let rest : applied BinOp.Sub 64 count % 64 ≡ 1 + more =
+      omega only (difference_is 64 count, can refl) in
+    let none : applied BinOp.Shl x 0 % 2 ^ 64 ≡ x = omega only (left_is x 0, small) in
+    left_is _ _
+    ∙ rw (rest, none, pow-add 2 1 more, ← (mul_assoc x (2 ^ 1) (2 ^ more)))
+        (sym (mod-mul-mod (x * 2 ^ 1) (2 ^ more) (2 ^ 64)))
+
+abbrev funnel : (at_once : Bool) (low high count : ℕ) → ℕ
+funnel at_once low high count =
+    applied BinOp.Or (applied BinOp.Shr low count) (crossing BinOp.Shl at_once high count)
+
+abbrev window : (low high amount : ℕ) → ℕ
+window low high amount = (high * 2 ^ 64 + low) / 2 ^ amount % 2 ^ 64
+
+funnels : (at_once : Bool) (low high count : ℕ)
+    → (low < 2 ^ 64) × (high < 2 ^ 64)
+    → CanCross at_once count
+    → funnel at_once low high count % 2 ^ 64 ≡ window low high (count % 64)
+funnels at_once low high count small can =
+    let amount = count % 64 in
+    let is_small : low / 2 ^ amount % 2 ^ 64 ≡ low / 2 ^ amount =
+      omega only (small.0, div-le_self low (2 ^ amount)) in
+    rw (or_is _ _, crosses_up at_once high count small.1 can, right_is low count,
+        mod-eq_of_lt small.0, is_small, mod-mod _ _)
+      (funnel_right 64 64 high low amount (omega only) (omega only) small.0)
+
+upper_fits :
+    (signed : Bool) (a : ℤ) → fits (long signed) a ≡ true → FitsWord signed (floor_div a (2 ^ 64))
+upper_fits true (pos _) valid = grind_qf only valid
+upper_fits true (negsuc _) valid = grind_qf only valid
+upper_fits false (pos _) valid = grind_qf only valid
+upper_fits false (negsuc _) valid = grind_qf only valid
+
+all_gone : (signed : Bool) (upper : ℤ) (amount : ℕ)
+    → FitsWord signed upper
+    → to_word (floor_div upper (2 ^ (amount + 64))) ≡ fill signed (to_word upper)
+all_gone signed upper amount = by_sign signed upper λ m small. div-eq_of_lt (
+    omega only
+      (small, pow-le-pow_right {n = 2} (omega only) {i = 64} {j = amount + 64} (omega only)))
+  where
+    by_sign : (it : Bool) (n : ℤ)
+        → ((m : ℕ) → m < 2 ^ 64 → m / 2 ^ (amount + 64) ≡ 0)
+        → FitsWord it n
+        → to_word (floor_div n (2 ^ (amount + 64))) ≡ fill it (to_word n)
+    by_sign true (pos m) gone valid = rw (gone m (grind_qf only valid)) (grind_qf only valid)
+    by_sign true (negsuc m) gone valid = rw (gone m (grind_qf only valid)) (grind_qf only valid)
+    by_sign false (pos m) gone valid = rw (gone m (grind_qf only valid))
+    by_sign false (negsuc _) _ never = absurd (grind_qf only never)
+
+right_words : (signed at_once : Bool) (a : ℤ) (count moved filling : ℕ)
+    → fits (long signed) a ≡ true
+    → CanCross at_once count
+    → moved ≡ shift_right signed (word a 1) (count % 64)
+    → filling ≡ fill signed (word a 1)
+    → let near =
+        applied BinOp.Or
+          (applied BinOp.Shr (word a 0) count)
+          (crossing BinOp.Shl at_once (word a 1) count) in
+      near_or_far (half_of count) near moved % 2 ^ 64
+        + 2 ^ 64 * (near_or_far (half_of count) moved filling % 2 ^ 64)
+      ≡ modulo (floor_div a (2 ^ (count % 128))) (2 ^ 128)
+right_words signed at_once a count moved filling valid can is_moved is_filling =
+    let amount = count % 64 in
+    let low = word a 0 in
+    let high = word a 1 in
+    let upper = floor_div a (2 ^ 64) in
+    let near = funnel at_once low high count in
+    let above = floor_div a (2 ^ (64 + amount)) in
+    let is_above : moved % 2 ^ 64 ≡ word above 0 =
+      ap (λ it. it % 2 ^ 64)
+        (is_moved
+          ∙ shift_right-to_word signed upper amount (upper_fits signed a valid)
+          ∙ ap to_word (floor_twice a 64 amount))
+      ∙ mod-eq_of_lt (is_word above 0) in
+    let is_near = funnels at_once low high count (is_word a 0, is_word a 1) can in
+    rw (is_half count) (
+      by_test (ltb (count % 128) 64)
+        (λ below.
+          let (half, same) : (count % 128 / 64 ≡ 0) × (count % 128 ≡ amount) =
+            grind_qf only below in
+          let none : 64 * 0 + amount ≡ amount = omega only in
+          let turned : amount + 64 ≡ 64 + amount = omega only in
+          rw (half, same)
+            (by_words _ _ (floor_div a (2 ^ amount))
+              ((picks_near near moved).1
+                ∙ is_near
+                ∙ sym (word_of_window a 0 amount 0 (omega only))
+                ∙ rw none)
+              ((picks_near moved filling).1
+                ∙ is_above
+                ∙ sym (ap to_word (floor_twice a amount 64 ∙ rw turned)))))
+        λ past.
+          let (half, same) : (count % 128 / 64 ≡ 1) × (count % 128 ≡ 64 + amount) =
+            grind_qf only past in
+          let turned : 64 + amount + 64 ≡ 64 + (amount + 64) = omega only in
+          let gone : word above 1 ≡ filling =
+            ap to_word (floor_twice a (64 + amount) 64 ∙ rw turned (sym (floor_twice a 64 _)))
+            ∙ all_gone signed upper amount (upper_fits signed a valid)
+            ∙ sym is_filling in
+          rw (half, same)
+            (by_words _ _ above ((picks_far near moved).1 ∙ is_above)
+              ((picks_far moved filling).1 ∙ omega only (gone, is_word above 1))))
+
+pub shifts_right : (signed at_once : Bool) (mode : Mode) (it : Operands) (value : Value)
+    → (at_once ≡ true → ¬ (word it.second 0 % 64 ≡ 0))
+    → AreOperated (BinaryOp.Shr mode) signed it value
+    → IsLongOf signed (both_of (to_right at_once signed) (words_of it)) value
+shifts_right signed at_once mode it value can are =
+    is_long signed _ _ value
+      (amount_of (long signed) mode it.second (λ n. floor_div it.first (2 ^ n)) value
+        (long_width signed) are.gives)
+      (by_sign signed are.fit.0)
+  where
+    by_sign : (own : Bool)
+        → fits (long own) it.first ≡ true
+        → both_of (to_right at_once own) (words_of it)
+          ≡ modulo (floor_div it.first (2 ^ (word it.second 0 % 128))) (2 ^ 128)
+    by_sign true valid =
+        right_words true at_once it.first _ _ _ valid can
+          (signed_right_is (word it.first 1) (word it.second 0)
+            ∙ rw (mod-eq_of_lt (is_word it.first 1)))
+          (sign_is _ (is_word it.first 1))
+    by_sign false valid =
+        right_words false at_once it.first _ _ _ valid can
+          (right_is (word it.first 1) (word it.second 0) ∙ rw (mod-eq_of_lt (is_word it.first 1)))
+          refl
+
+-- ## Round
+
+mod _ (low high amount : ℕ) (small : (low < 2 ^ 64) × (high < 2 ^ 64)) (short : amount < 64) where
+  abbrev whole : ℕ
+  whole = high * 2 ^ 64 + low
+
+  turns_near :
+      (whole * 2 ^ 128 + whole) / 2 ^ amount % 2 ^ 128
+      ≡ window high low amount * 2 ^ 64 + window low high amount
+  turns_near =
+      rw (← mul-two-pow-bit_or 128 whole whole (omega only small),
+          ← mul-two-pow-bit_or 64 (window high low amount) (window low high amount) (omega only),
+          ← mul-two-pow-bit_or 64 high low small.0, ← mul-two-pow-bit_or 64 low high small.1,
+          ← mod-eq_of_lt small.0, ← mod-eq_of_lt small.1)
+        (eq_of_test_bit-eq _ _ λ place. simp digit_laws grind_qf)
+
+above_all : (top rest amount : ℕ)
+    → rest < 2 ^ 192
+    → amount < 64
+    → (top * 2 ^ 192 + rest) / 2 ^ amount % 2 ^ 128 ≡ rest / 2 ^ amount % 2 ^ 128
+above_all top rest _ small short =
+    rw (← mul-two-pow-bit_or 192 top rest small)
+      (eq_of_test_bit-eq _ _ λ place. simp digit_laws grind_qf)
+
+turns_far : (low high amount : ℕ)
+    → (low < 2 ^ 64) × (high < 2 ^ 64)
+    → amount < 64
+    → let both = high * 2 ^ 64 + low in
+      (both * 2 ^ 128 + both) / 2 ^ (64 + amount) % 2 ^ 128
+      ≡ window low high amount * 2 ^ 64 + window high low amount
+turns_far low high amount small short =
+    let both = high * 2 ^ 64 + low in
+    let other = low * 2 ^ 64 + high in
+    let rest = (both * 2 ^ 128 + both) / 2 ^ 64 in
+    let split : (other * 2 ^ 128 + other ≡ low * 2 ^ 192 + rest) × (rest < 2 ^ 192) =
+      omega only small in
+    rw (pow-add 2 64 amount, ← div-div-eq-div-mul (both * 2 ^ 128 + both) (2 ^ 64) (2 ^ amount),
+        ← above_all low rest amount split.1 short, ← split.0)
+      (turns_near high low amount (small.1, small.0) short)
+
+is_near : (count : ℕ) → passes 4 (half_of count) 0 ≡ ltb (count % 128) 64
+unfolding compare
+is_near count = rw (is_half count) (grind_qf only)
+
+turned_words : (low high count : ℕ)
+    → (low < 2 ^ 64) × (high < 2 ^ 64)
+    → let first = cond (passes 4 (half_of count) 0) low high in
+      let second = cond (passes 4 (half_of count) 0) high low in
+      funnel false first second count % 2 ^ 64 + 2 ^ 64 * (funnel false second first count % 2 ^ 64)
+      ≡ rotated_right 128 (high * 2 ^ 64 + low) (count % 128)
+turned_words low high count small =
+    let amount = count % 64 in
+    let never : CanCross false count = λ is. absurd (cc only is) in
+    let one = funnels false low high count small never in
+    let other = funnels false high low count (small.1, small.0) never in
+    rw (rotated_by_window 128 (high * 2 ^ 64 + low) (count % 128) (omega only small) (omega only),
+        is_near count)
+      (by_test (ltb (count % 128) 64)
+        (λ below.
+          let same : count % 128 ≡ amount = grind_qf only below in
+          rw (below, same, turns_near low high amount small (omega only)) (omega only (one, other)))
+        λ past.
+          let same : count % 128 ≡ 64 + amount = grind_qf only past in
+          rw (past, same, turns_far low high amount small (omega only)) (omega only (one, other)))
+
+low_bits : (b : ℤ) → modulo b 128 ≡ word b 0 % 128
+low_bits (pos _) = omega only
+low_bits (negsuc _) = omega only
+
+is_turned : (signed : Bool) (a b : ℤ) (number count : ℕ) (value : Value)
+    → some (rotated (long signed) a b) ≡ some value
+    → modulo b 128 ≡ count % 128
+    → number ≡ rotated_right 128 (word a 1 * 2 ^ 64 + word a 0) (count % 128)
+    → number < 2 ^ 128
+    → IsLongOf signed number value
+is_turned true a _ number _ value gives amount same short = (_, sym (some-injective _ value gives),
+    rw (amount, ← joined a, ← same) (sym (to_bits-from_bits Mir.i128 number short)))
+is_turned false a _ number _ value gives amount same short = (_, sym (some-injective _ value gives),
+    rw (amount, ← joined a, ← same) (sym (to_bits-from_bits Mir.u128 number short)))
+
+mod _ (signed : Bool) where
+  pub turns_left : GivesBoth (turned true) BinaryOp.RotateLeft signed
+  turns_left it value are =
+      let count = applied BinOp.Sub 0 (word it.second 0) in
+      is_turned signed it.first (neg_ℤ it.second) _ count value are.gives
+        (omega only (modulo-neg 128 (omega only) it.second, low_bits it.second,
+          difference_is 0 (word it.second 0)))
+        (turned_words _ _ count (is_word it.first 0, is_word it.first 1)) (omega only)
+
+  pub turns_right : GivesBoth (turned false) BinaryOp.RotateRight signed
+  turns_right it value are =
+      is_turned signed it.first it.second _ (word it.second 0) value are.gives (low_bits it.second)
+        (turned_words _ _ (word it.second 0) (is_word it.first 0, is_word it.first 1)) (omega only)

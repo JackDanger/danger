@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the walk knows of two floats of 32 bits that go into one word.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use lane
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Floats use arith as floating
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Addr, LaneOp, Operand, Reg-Type as Reg
+from Rattle.shallow.specs.Levels use Levels
+from Rattle.simplify.specs.Rules.Addressing use AddrLive
+from Rattle.simplify.specs.Walk.Reading use lanes_word
+from Rattle.simplify.specs.Walk.Told use
+    Both, Has, Holding, Live, ToldAt, Valued, WalkOk, operand_word, out_of
+from Rattle.simplify.specs.Walk.Told.Units use WordIs
+from Rattle.simplify.types use
+    walk-lanes-Line as Line, walk-lanes-floats-relaned-packed-Pair as Pair,
+    walk-lanes-floats-relaned-packed-Savings as Savings,
+    walk-lanes-floats-relaned-packed-Twins as Twins,
+    walk-lanes-floats-relaned-packed-Waiting as Waiting, walk-state-Dest as Dest,
+    walk-state-Walk as Walk, walk-tables-value_table-OnFloats as OnFloats
+from Rattle.stack.specs.Machine use Contract
+from Rattle.walk_rules.specs.Lemmas.Addresses use Near
+from Rattle.walk_theory.specs.Facts use Fact, Names, current
+from Rattle.walk_theory.specs.Leaves use Under
+from Rattle.wide_run.specs.Run use Mem
+from RattleIeee.Float use binary32
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleLemmas.Widths use of_ℤ, w32, w64
+from RattleLemmas.Words use truncate
+from std.Bool use Bool
+from std.List use List, ◌∷◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+-- the line whose word has the low lanes of two registers
+abbrev pub pair_line : Reg → Reg → Line
+pair_line a b = record {
+  op = LaneOp.Pick 0 2;
+  w = Width.W32;
+  lhs = Operand.Reg a;
+  rhs = Operand.Reg b;
+}
+
+-- what packed::word leaves: r has the low lanes of a and b, in the memory now
+abbrev pub Packed : Walk → Walk → Reg → Reg → Operand → Type 0
+Packed w w' a b r =
+    Valued w w' Dest.Fresh (Both (Operand.Reg a) (Operand.Reg b)) (lanes_word (pair_line a b)) r
+
+-- a load from the address gave x, and a row says that memory still holds it
+abbrev pub PlaceOf : Walk → Reg → Option Addr → Type 0
+PlaceOf w x Option.none = Unit {0}
+PlaceOf w x (Option.some a) =
+    AddrLive (out_of w) a × WordIs w Width.W32 a (Option.some (Operand.Reg x))
+
+-- a is the float at the address, and b the float just above it
+abbrev pub SideBySide : Walk → Reg → Reg → Option Addr → Type 0
+SideBySide w a b Option.none = Unit {0}
+SideBySide w a b (Option.some at) =
+    (up : Addr) × PlaceOf w a (Option.some at)
+    × PlaceOf w b (Option.some up)
+    × (up.base ≡ at.base)
+    × (up.index ≡ at.index)
+    × Near (of_ℤ w64 up.disp) (of_ℤ w64 at.disp + 4)
+
+-- lane 0 of r is the low lane of a, and lane 1 the low lane of b
+abbrev pub HolderIs : Walk → Reg → Reg → Option Operand → Type 0
+HolderIs w a b Option.none = Unit {0}
+HolderIs w a b (Option.some r) =
+    Live (out_of w) r
+    × ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → Has sc (Operand.Reg a)
+        → Has sc (Operand.Reg b)
+        → Has sc r
+          × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+              → Under (current w.version.nth ∷ fs) area ρ ρ' ε m
+              → (lane Width.W32 (ρ' a.id) 0 ≡ lane Width.W32 (operand ρ' r) 0)
+                × (lane Width.W32 (ρ' b.id) 0 ≡ lane Width.W32 (operand ρ' r) 1)))
+
+-- the low lane of x is what the operation gives on the low lanes of its operands
+abbrev pub LowOp : Walk → Reg → Option OnFloats → Type 0
+LowOp w x Option.none = Unit {0}
+LowOp w x (Option.some y) =
+    Live (out_of w) (Operand.Reg y.lhs)
+    × Live (out_of w) (Operand.Reg y.rhs)
+    × ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → Has sc (Operand.Reg x)
+        → Has sc (Operand.Reg y.lhs)
+          × Has sc (Operand.Reg y.rhs)
+          × ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+              → Under fs area ρ ρ' ε m
+              → truncate w32 (ρ' x.id)
+                ≡ truncate w32 (
+                    floating m.space.floats y.op binary32 (truncate w32 (ρ' y.lhs.id))
+                      (truncate w32 (ρ' y.rhs.id)))))
+
+-- one operation gives the low lanes of a and b
+abbrev pub TwinsOf : Walk → Reg → Reg → Option Twins → Type 0
+TwinsOf w a b Option.none = Unit {0}
+TwinsOf w a b (Option.some t) =
+    (t.low.op ≡ t.high.op) × LowOp w a (Option.some t.low) × LowOp w b (Option.some t.high)
+
+-- a saving is at least what a pick costs, and a word of depth d has fewer than 2 ^ (d + 1) lines to
+-- save
+abbrev pub SavingIs : ℕ → ℤ → Type 0
+SavingIs d r = (pos 0 -ℤ pos 2 ≤ℤ r) × (r <ℤ pos (2 ^ (d + 1)))
+
+abbrev pub PairOk : Walk → Pair → Type 0
+PairOk w it =
+    WalkOk w
+    × Live (out_of w) (Operand.Reg it.low)
+    × Live (out_of w) (Operand.Reg it.high)
+    × (it.depth ≤ 6)
+
+abbrev pub lefts : Twins → ℕ → Pair
+lefts t depth = record { low = t.low.lhs; high = t.high.lhs; depth = depth }
+
+abbrev pub rights : Twins → ℕ → Pair
+rights t depth = record { low = t.low.rhs; high = t.high.rhs; depth = depth }
+
+abbrev pub AwaitsSaving : Waiting ℤ → Walk → (depth : ℕ) → Type 0
+AwaitsSaving (Waiting.ForLeft _ right) w depth = PairOk w right × (right.depth ≡ depth)
+AwaitsSaving (Waiting.ForRight _ left) w depth = SavingIs depth left
+
+abbrev pub counting : Contract {0} Savings Pair (Waiting ℤ) ℤ
+counting = record {
+  Pre = λ it task. PairOk it.w.now task;
+  Post = λ old task new saved. (new ≡ old) × SavingIs task.depth saved;
+  Awaits = λ frame old task middle inner.
+      (middle ≡ old)
+      × (inner.depth ≤ 5)
+      × (task.depth ≡ inner.depth + 1)
+      × AwaitsSaving frame old.w.now inner.depth;
+}
+
+abbrev pub AwaitsWord : Waiting Operand → Twins → Walk → Walk → Pair → Type 0
+AwaitsWord (Waiting.ForLeft op right) t old middle inner =
+    (op ≡ t.low.op)
+    × (middle ≡ old)
+    × (inner ≡ lefts t inner.depth)
+    × (right ≡ rights t right.depth)
+    × (right.depth ≤ 6)
+AwaitsWord (Waiting.ForRight op left) t old middle inner =
+    (op ≡ t.low.op) × Packed old middle t.low.lhs t.high.lhs left × (inner ≡ rights t inner.depth)
+
+abbrev pub packing : Contract {0} Walk Pair (Waiting Operand) Operand
+packing = record {
+  Pre = PairOk;
+  Post = λ old task new word. Packed old new task.low task.high word;
+  Awaits = λ frame old task middle inner.
+      (t : Twins) × TwinsOf old task.low task.high (Option.some t)
+      × AwaitsWord frame t old middle inner;
+}
+
+mod _ {T : Type 0} where
+  abbrev pub level : Waiting T → ℕ
+  level (Waiting.ForLeft _ right) = right.depth + 1
+  level (Waiting.ForRight _ _) = 0
+
+  abbrev pub calls : Waiting T → ℕ
+  calls (Waiting.ForLeft _ _) = 1
+  calls (Waiting.ForRight _ _) = 0
+
+  abbrev pub twin_levels : Levels Pair (Waiting T)
+  twin_levels = record { task = λ it. it.depth; frame = level; calls = calls; width = 2 }
+
+-- what of_halves leaves: the same walk, or an operand that has the word of a register, in the
+-- memory now
+abbrev pub Halved : Walk → Walk → Operand → Option Operand → Type 0
+Halved w w' o Option.none = w' ≡ w
+Halved w w' o (Option.some r) =
+    (held : Reg) × (o ≡ Operand.Reg held) × Valued w w' Dest.Fresh (Holding o) (operand_word o) r

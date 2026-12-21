@@ -1,0 +1,717 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Impls.
+
+pub(super) mod associated;
+
+ghost { from Rattle.resolve.specs.Scopes use Declares, IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Terms use HasTrait, IsBound };
+ghost {
+  from Rattle.types.specs.Closure.Closed use
+    HasItsTraits, HasTraits, KeepsTraits, NamesAnyTrait, ParametersName
+};
+ghost { from Rattle.types.specs.Fits use FitsGenerics };
+ghost { from Rattle.types.specs.Known use AddsNothing };
+ghost { from Rattle.types.specs.Ranges use Grows, HasAll };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::attributes::find;
+use crate::collect::Declared;
+use crate::error::{Outcome, at};
+use crate::headers::opaque::is_opaque;
+use crate::headers::sizes::{check_sized_clauses, check_unsized_impl, unsized_deref, wide_heads};
+use crate::headers::{finish, member_ids, scope_of};
+use crate::names::Namespace;
+use crate::scope::{Elision, Scope, Subject};
+use crate::steps::is_derivable;
+use crate::terms::{TraitBound, intern, intern_bound, trait_arguments};
+use crate::{Definitions, Error, Feature, ImplError, LevelError};
+use associated::with_associated_types;
+use base::{ItemId, Name};
+use limits::TUPLE_WIDTH;
+use syntax::{Ident, ItemKind as Written, Polarity};
+use types::proved::Inference;
+use types::{
+    Generics, Head, Impl, Interner, Item, ItemKind, Items, LangItem, Origin, Parameter, Table, Ty,
+};
+use walk::Preorder;
+
+pub(crate) fn impl_header<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits definitions.now.items) }
+{
+    check_marks(definitions, entry)?;
+
+    // The type may need the bounds, so they go first unless one names `Self`.
+    let outcome = header_in_order(definitions, types, entry, written, false);
+    if matches!(&outcome, Err((_, Error::UnknownName))) {
+        header_in_order(definitions, types, entry, written, true)
+    } else {
+        outcome
+    }
+}
+
+fn check_marks(definitions: &Definitions, entry: &Declared<'_>) -> Outcome<()> {
+    for name in ["derived", "long_tuples"] {
+        if let Some(mark) = find(entry.item.attributes(), name)
+            && !definitions.is_library()
+            && !is_from_derive(mark)
+        {
+            return Err((mark.name().span(), Error::OnlyInLibrary));
+        }
+    }
+    Ok(())
+}
+
+/// `#[derive(Debug)]` marks the impl that it writes, for proofs.
+fn is_from_derive(mark: syntax::Attribute<'_>) -> bool {
+    mark.name().as_str() == "derived"
+        && matches!(mark.name().origin(), syntax::Origin::Crate(root) if root == ItemId::root("std"))
+}
+
+fn header_in_order<'a>(
+    definitions: &'a Definitions,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+    is_self_first: bool,
+) -> Outcome<Item>
+    requires { HasTraits definitions.now.items }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits definitions.now.items) }
+{
+    let mut scope = scope_of(definitions, entry);
+    let self_ty = declare_self(&mut scope, types, entry, written, is_self_first)?;
+
+    let first = match written.name() {
+        Some(name) => Some(first_with_name(&mut scope, entry, written, name)?),
+        None => None,
+    };
+
+    let implements = checked_header(&mut scope, types, entry, written, self_ty, first)?;
+    let unsized_trait = unsized_trait(&mut scope, types, written)?;
+    impl_item(
+        &scope,
+        types,
+        entry,
+        written,
+        self_ty,
+        implements,
+        unsized_trait,
+        first,
+    )
+}
+
+/// Its trait, if it is for `str` or `[T]`, or the trait of the `dyn` that it is for.
+fn unsized_trait<'a>(
+    scope: &mut Scope<'a>,
+    types: &Inference,
+    written: syntax::Impl<'a>,
+) -> Outcome<Option<ItemId>>
+    requires { IsReady scope.old types.now }
+    ensures { Stays scope.old scope.new }
+{
+    match written.trait_path() {
+        Some(path) if scope.has_unsized_self => Ok(Some(scope.trait_named(path)?.id())),
+        _ => Ok(scope.local_trait_of_self(types)),
+    }
+}
+
+fn checked_header<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+    self_ty: Ty,
+    first: Option<ItemId>,
+) -> Outcome<Option<TraitBound>>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table self_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (λ it. IfSome it (IsBound (items_of scope.old) types.new.table)) }
+{
+    let (definitions, span) = (scope.definitions(), written.self_type().span());
+    let (implements, is_at_home, needs_unsafe) = match written.trait_path() {
+        Some(path) => {
+            let bound = implemented(scope, types, written, path, self_ty, first)?;
+            if holds_at_any_levels(scope.items(), bound.trait_id)
+                && !scope.is_at_any_levels(types, self_ty)
+            {
+                return Err((span, Error::Level(LevelError::MarkerAtOneLevel)));
+            }
+            let is_at_home = first.is_some() || mentions_item_of(definitions, types, bound.ty);
+            let lang = scope.items().find(bound.trait_id).and_then(|it| it.lang());
+            let is_foreign = is_opaque(scope.items(), Some(types.head(self_ty)));
+            let is_assumed = is_foreign && lang == Some(LangItem::Drop);
+
+            // An import's text wouldn't show what these say of its values.
+            if is_foreign && matches!(lang, Some(LangItem::Model | LangItem::Owns)) {
+                return Err((span, Error::MisplacedItem));
+            }
+
+            // Only the method's own text says what is assumed.
+            if is_assumed && !has_only_a_function(written) {
+                return Err((span, Error::MisplacedItem));
+            }
+            let needs_unsafe = written.polarity() == Polarity::Positive
+                && (is_assumed || scope.items().present_trait(bound.trait_id).is_unsafe());
+            (
+                whole_bound(scope, types, entry, written, bound)?,
+                is_at_home,
+                needs_unsafe,
+            )
+        }
+        None => (
+            None,
+            is_inherent_at_home(definitions, types.head(self_ty))
+                || scope.local_trait_of_self(types).is_some(),
+            false,
+        ),
+    };
+
+    if !is_at_home {
+        let error = if written.trait_path().is_some() {
+            Error::Impl(ImplError::MisplacedImpl)
+        } else {
+            Error::Impl(ImplError::ForeignInherentImpl)
+        };
+        return Err((span, error));
+    }
+    at(
+        span,
+        check_safety(entry.item.is_unsafe(), needs_unsafe, written),
+    )?;
+    Ok(implements)
+}
+
+fn check_safety(
+    is_unsafe: bool,
+    is_trait_unsafe: bool,
+    written: syntax::Impl<'_>,
+) -> Result<(), Error> {
+    if has_dangling_parameter(written) {
+        if is_unsafe {
+            Ok(())
+        } else {
+            Err(Error::Impl(ImplError::SafeMayDangle))
+        }
+    } else if is_unsafe == is_trait_unsafe {
+        Ok(())
+    } else {
+        Err(Error::Impl(ImplError::WrongSafety))
+    }
+}
+
+/// A macro's call may stand for several members.
+fn has_only_a_function(written: syntax::Impl<'_>) -> bool {
+    let members = written.members();
+    members.len() == 1 && matches!(members.element(0).kind(), Written::Function(_))
+}
+
+fn has_dangling_parameter(written: syntax::Impl<'_>) -> bool {
+    for index in 0..written.generics().len() {
+        if find(written.generics().element(index).attributes(), "may_dangle").is_some() {
+            return written.trait_path().is_some();
+        }
+    }
+    false
+}
+
+/// Gives the type that the impl is for, which `Self` then names.
+fn resolve_self<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+) -> Outcome<Ty>
+    requires { IsReady scope.old types.old }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (Has types.new.table) }
+{
+    scope.declare_elided_afresh();
+    let ty = subject(scope, types, written)?;
+    let self_ty = as_marked(types, entry, ty)?;
+    scope.set_self(types, self_ty);
+    Ok(self_ty)
+}
+
+/// `#[long_tuples]` on an impl for a tuple of `TUPLE_WIDTH + 1` fields makes it serve every longer one too.
+/// Its last field is a type parameter, which stands for the tuple of all the later fields.
+fn as_marked(types: &mut Inference, entry: &Declared<'_>, ty: Ty) -> Outcome<Ty>
+    requires { Has types.old.table ty }
+    ensures keeps { AddsNothing types.old.table types.new.table }
+    ensures has { IfOk result (Has types.new.table) }
+{
+    let Some(mark) = find(entry.item.attributes(), "long_tuples") else {
+        return Ok(ty);
+    };
+    let fields = types.tuple_fields(ty);
+    if types.rest_of_tuple(ty).is_some()
+        && fields.len() == TUPLE_WIDTH + 1
+        && matches!(
+            types.head(fields.as_slice()[TUPLE_WIDTH]),
+            Head::Parameter(_)
+        )
+    {
+        return Ok(types.make(Head::Tuple, &[], fields.as_slice()));
+    }
+    Err((mark.name().span(), Error::MisplacedAttribute))
+}
+
+/// A marker has no witness that could say at which levels it holds. The prover has its own rule for
+/// those that describe a type.
+fn holds_at_any_levels(items: &Items, trait_id: ItemId) -> bool
+    requires { HasTrait items.now trait_id }
+{
+    items.present_trait(trait_id).is_marker()
+        && !matches!(
+            items.present(trait_id).lang(),
+            Some(LangItem::Model | LangItem::Owns)
+        )
+}
+
+/// Declares the parameters, and gives the type that the impl is for.
+fn declare_self<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+    is_self_first: bool,
+) -> Outcome<Ty>
+    requires { IsReady scope.old types.old }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (Has types.new.table) }
+{
+    let has_code = declare_bounds(scope, types, entry, written, is_self_first)?;
+    let self_ty = resolve_self(scope, types, entry, written)?;
+    if has_code {
+        scope.assume_pointers_unconditional(types, self_ty);
+    }
+    Ok(self_ty)
+}
+
+/// Says whether the impl has implicit bounds.
+fn declare_bounds<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+    is_self_first: bool,
+) -> Outcome<bool>
+    requires { IsReady scope.old types.old }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    let span = written.self_type().span();
+    if let Some(path) = written.trait_path() {
+        scope.take_logic_of_trait(path, written.generics(), written.predicates())?;
+    }
+    let bounds = scope.declare(types, written.generics(), Some(written.predicates()))?;
+    if is_self_first {
+        let is_known = resolve_self(scope, types, entry, written).is_ok();
+        scope.awaits_self = !is_known;
+        scope.recover(Elision::Forbidden);
+    }
+    scope.declare_own_types(types, &bounds);
+    let later = scope.assume_most(types, bounds)?;
+    at(span, scope.refuse_drop_bounds())?;
+
+    if scope.awaits_self {
+        at(span, scope.assume_drops(types))?;
+        scope.awaits_self = false;
+        resolve_self(scope, types, entry, written)?;
+    }
+    scope.assume_after_drops(types, span, later)?;
+    at(span, assume_for_code(scope, types, written))
+}
+
+fn assume_for_code<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Impl<'a>,
+) -> Result<bool, Error>
+    requires { IsReady scope.old types.old }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    let has_code = !is_of_auto_trait(scope, written)
+        || !is_for_every_instance(scope, types, written);
+    if has_code {
+        assume_implicit(scope, types, written)?;
+    }
+    Ok(has_code)
+}
+
+fn assume_implicit<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Impl<'a>,
+) -> Result<(), Error>
+    requires { IsReady scope.old types.old }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    scope.assume_drops(types)?;
+    scope.assume_unconditional(types);
+    assume_clones(scope, types, written);
+    Ok(())
+}
+
+/// Any other type may meet its own bounds by an impl that needs an implicit one.
+fn is_for_every_instance<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Impl<'a>,
+) -> bool
+    requires { IsReady scope.old types.old }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    scope.recover(Elision::Always(types::Lifetime::Static));
+    let found = scope.ty(types, written.self_type());
+    scope.recover(Elision::Forbidden);
+    match found {
+        Ok(ty) => are_parameters(types, types.children(ty)),
+        Err(_) => false,
+    }
+}
+
+fn are_parameters(types: &Inference, list: &[Ty]) -> bool
+    requires { HasAll types.now.table list.now }
+{
+    for &ty in list {
+        if !matches!(types.head(ty), Head::Parameter(_)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Such an impl drops and calls nothing, and each type that holds its type would inherit its bounds.
+fn is_of_auto_trait<'a>(scope: &mut Scope<'a>, written: syntax::Impl<'a>) -> bool
+    ensures { Stays scope.old scope.new }
+{
+    let Some(path) = written.trait_path() else {
+        return false;
+    };
+    match scope.trait_named(path) {
+        Ok(item) => matches!(
+            item.lang(),
+            Some(LangItem::Send | LangItem::Sync | LangItem::Unpin)
+        ),
+        Err(_) => false,
+    }
+}
+
+/// For `str`, `[T]` or a `dyn`, this gives the shared reference.
+fn subject<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Impl<'a>,
+) -> Outcome<Ty>
+    requires { IsReady scope.old types.old }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (Has types.new.table) }
+{
+    if let Some(bounds) = scope.bare_dyn(written.self_type()) {
+        if written.trait_path().is_some() {
+            let span = written.self_type().span();
+            return Err((span, Error::Unsupported(Feature::TraitForDyn)));
+        }
+        (scope.has_unsized_self, scope.has_dyn_self) = (true, true);
+        return scope.shared_dyn(types, written.self_type().span(), bounds);
+    }
+    if written.trait_path().is_none() || !scope.is_text_or_slice(written.self_type()) {
+        return scope.ty(types, written.self_type());
+    }
+    scope.has_unsized_self = true;
+    scope.shared_reference(types, written.self_type())
+}
+
+fn implemented<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    written: syntax::Impl<'a>,
+    path: syntax::Path<'a>,
+    self_ty: Ty,
+    first: Option<ItemId>,
+) -> Outcome<TraitBound>
+    requires ready { IsReady scope.old types.old }
+    requires has { Has types.old.table self_ty }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (IsBound (items_of scope.old) types.new.table) }
+{
+    let bound = match scope.trait_bound(types, Subject::Known(self_ty), path, None) {
+        Ok(bound) => bound,
+        Err((span, Error::Unsized)) => {
+            return Err((span, Error::Unsupported(Feature::UnsizedInHeader)));
+        }
+        Err(other) => return Err(other),
+    };
+    if written.polarity() == Polarity::Optional {
+        return Err((path.span(), Error::OptionalBound));
+    }
+    if trait_arguments(types, bound.ty).len() < types.children(bound.ty).len() {
+        return Err((path.span(), Error::WrongArguments));
+    }
+
+    if let Some(id) = first {
+        let own = scope.own_arguments(types);
+        scope.set_own_name(types, id, &own);
+    }
+    Ok(bound)
+}
+
+fn intern_header(
+    _items: &Items,
+    types: &Inference,
+    header: Option<TraitBound>,
+    table: &mut Interner,
+) -> Option<Ty>
+    requires { IfSome header (IsBound _items.now types.now.table) }
+    ensures grows { Grows table.old.table table.new.table }
+    ensures traits { KeepsTraits table.old.table table.new.table }
+    ensures has { HasAny table.new.table result }
+    ensures names { NamesAnyTrait _items.now table.new.table result }
+{
+    Some(intern_bound(types, header?, table))
+}
+
+pub(super) fn finish_impl(
+    items: &Items,
+    entry: &Declared<'_>,
+    table: Interner,
+    generics: Generics,
+    it: Impl,
+) -> Outcome<Item>
+    requires generics { FitsGenerics table.table generics }
+    requires parameters { ParametersName items.now table.table generics.parameters }
+    requires has {
+        Has table.table it.self_ty × HasAny table.table it.implements × (length it.witnesses ≡ 0)
+    }
+    requires names { NamesAnyTrait items.now table.table it.implements }
+    ensures id { IfOk result (λ item. item.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits items.now) }
+{
+    finish(items, entry, table, generics, ItemKind::Impl(it))
+}
+
+/// The bound that the impl is a witness of. One for `str` or `[T]` has none.
+fn whole_bound<'a>(
+    scope: &mut Scope<'a>,
+    types: &mut Inference,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+    plain: TraitBound,
+) -> Outcome<Option<TraitBound>>
+    requires ready { IsReady scope.old types.old }
+    requires plain { IsBound (items_of scope.old) types.old.table plain }
+    ensures keeps { Declares scope.old scope.new types.old types.new }
+    ensures has { IfOk result (λ it. IfSome it (IsBound (items_of scope.old) types.new.table)) }
+{
+    if scope.has_unsized_self {
+        check_unsized_impl(scope.definitions(), written, plain.trait_id)?;
+        return Ok(None);
+    }
+    if let Some(other) = unsized_deref(scope, types, written, plain)? {
+        return Ok(Some(other));
+    }
+    Ok(Some(plain.like(with_associated_types(scope, types, entry, written, plain)?)))
+}
+
+fn is_inherent_at_home(definitions: &Definitions, head: Head) -> bool {
+    match head {
+        Head::Named(id) => definitions.is_local(id),
+        _ => definitions.is_core(),
+    }
+}
+
+fn impl_item<'a>(
+    scope: &Scope<'a>,
+    types: &Inference,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+    self_ty: Ty,
+    implements: Option<TraitBound>,
+    unsized_trait: Option<ItemId>,
+    first: Option<ItemId>,
+) -> Outcome<Item>
+    requires ready { IsReady scope.now types.now }
+    requires has { Has types.now.table self_ty }
+    requires implements { IfSome implements (IsBound (items_of scope.now) types.now.table) }
+    ensures keeps { IfOk result (λ it. it.path.id ≡ entry.now.path.id) }
+    ensures names { IfOk result (HasItsTraits (items_of scope.now)) }
+{
+    let (definitions, span) = (scope.definitions(), written.self_type().span());
+    let origin = origin_of(
+        scope.items(),
+        entry,
+        written,
+        types.head(self_ty),
+        implements,
+    )?;
+    let (mut table, generics) = scope.export(types);
+    check_sized_clauses(written, !generics.maybe_sized().is_empty())?;
+    let wide = match implements {
+        Some(bound) => wide_heads(definitions, types, bound.ty, generics.maybe_sized()),
+        None => Vec::new(),
+    };
+
+    let self_ty = intern(types, self_ty, &mut table);
+    let implements = intern_header(scope.items(), types, implements, &mut table);
+
+    let members = member_ids(entry.path.id(), written.members())?;
+    let mut it = Impl::new(self_ty, implements, members, origin);
+    it.set_unsized(unsized_trait, wide);
+    if let (Some(name), Some(id)) = (written.name(), first) {
+        it.set_name(Name::new(name.as_str()), definitions.namesakes(id).to_vec());
+    }
+
+    let item = finish_impl(scope.items(), entry, table, generics, it)?;
+    if let Some(id) = first
+        && id != item.id()
+        && !are_alike(at(span, scope.item(id))?, &item)
+    {
+        return Err((span, Error::Impl(ImplError::UnlikeNamesake)));
+    }
+    Ok(item)
+}
+
+/// A tuple has no declaration to take a `derive`, so `#[derived]` on an empty impl asks for one.
+fn origin_of(
+    items: &Items,
+    entry: &Declared<'_>,
+    written: syntax::Impl<'_>,
+    head: Head,
+    implements: Option<TraitBound>,
+) -> Outcome<Origin> {
+    let Some(mark) = find(entry.item.attributes(), "derived") else {
+        return Ok(Origin::Written);
+    };
+    if is_from_derive(mark) {
+        return Ok(Origin::Written);
+    }
+    if let Some(bound) = implements
+        && let Some(of) = items.find(bound.trait_id)
+        && is_derivable(of.lang())
+        && head == Head::Tuple
+        && written.members().is_empty()
+    {
+        return Ok(Origin::Derived);
+    }
+    Err((mark.name().span(), Error::MisplacedAttribute))
+}
+
+/// The impl that a name is bound to, if this one may have the name.
+fn first_with_name<'a>(
+    scope: &mut Scope<'a>,
+    entry: &Declared<'a>,
+    written: syntax::Impl<'a>,
+    name: Ident<'a>,
+) -> Outcome<ItemId>
+    ensures { Stays scope.old scope.new }
+{
+    let misplaced = (name.span(), Error::Impl(ImplError::MisplacedImplName));
+    let path = written.trait_path().ok_or(misplaced)?;
+    if written.polarity() != Polarity::Positive {
+        return Err(misplaced);
+    }
+    if !scope.trait_named(path)?.takes_named_impls() {
+        return Err((name.span(), Error::Impl(ImplError::UnnamableImpl)));
+    }
+
+    let binding = scope
+        .definitions()
+        .names()
+        .get(entry.home.module, name.as_str(), Namespace::Types);
+    Ok(binding.ok_or(misplaced)?.target.id())
+}
+
+/// Whether two impls have the same parameters and type. Their bounds may differ, after any that
+/// the type holds.
+fn are_alike(first: &Item, second: &Item) -> bool {
+    let (ItemKind::Impl(a), ItemKind::Impl(b)) = (first.kind(), second.kind()) else {
+        return false;
+    };
+    for (left, right) in first
+        .generics()
+        .parameters()
+        .iter()
+        .zip(second.generics().parameters())
+    {
+        if matches!(left, Parameter::Const(_)) != matches!(right, Parameter::Const(_)) {
+            return false;
+        }
+    }
+
+    first.generics().lifetimes().len() == second.generics().lifetimes().len()
+        && first.generics().written_count() == second.generics().written_count()
+        && first.generics().has_const_types_of(second.generics())
+        && is_same_type(
+            first.own_table(),
+            a.self_ty(),
+            second.own_table(),
+            b.self_ty(),
+        )
+}
+
+fn is_same_type(left: &Table, a: Ty, right: &Table, b: Ty) -> bool
+    requires { Has left.now a × Has right.now b }
+{
+    let mut walk = Preorder::new((a, b));
+    while let Some((this, that)) = walk.next() {
+        let (first, second) = (left.children_at(this), right.children_at(that));
+        if left.head_at(this) != right.head_at(that)
+            || left.lifetimes_at(this) != right.lifetimes_at(that)
+            || left.levels(this) != right.levels(that)
+            || first.len() != second.len()
+        {
+            return false;
+        }
+        walk.enter_pairs(first, second);
+    }
+    true
+}
+
+/// Whether the crate defines one of the types and traits in it.
+fn mentions_item_of(definitions: &Definitions, types: &Inference, ty: Ty) -> bool
+    requires { Has types.now.table ty }
+{
+    let mut walk = Preorder::new(ty);
+    while let Some(part) = walk.next() {
+        if let Head::Named(id) | Head::Bound { trait_id: id, .. } = types.head(part)
+            && definitions.is_local(id)
+        {
+            return true;
+        }
+        walk.enter(types.children(part));
+    }
+    false
+}
+
+/// A marker's impl clones nothing, and its rule couldn't have this bound.
+fn assume_clones<'a>(scope: &mut Scope<'a>, types: &mut Inference, written: syntax::Impl<'a>)
+    requires { IsReady scope.old types.old }
+    ensures { Declares scope.old scope.new types.old types.new }
+{
+    if !is_of_marker(scope, written) {
+        scope.assume_clones(types);
+    }
+}
+
+fn is_of_marker<'a>(scope: &mut Scope<'a>, written: syntax::Impl<'a>) -> bool
+    ensures { Stays scope.old scope.new }
+{
+    let Some(path) = written.trait_path() else {
+        return false;
+    };
+    match scope.trait_named(path) {
+        Ok(item) => matches!(item.kind(), ItemKind::Trait(it) if it.is_marker()),
+        Err(_) => false,
+    }
+}

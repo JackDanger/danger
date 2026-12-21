@@ -1,0 +1,522 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of evaluating a term gives what MIR's evaluation does.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.layout.specs.Lemmas.Terms use from_args-to_args
+from Rattle.specializer.specs.Internal.Terms.Evaluating use
+    AreFound, Extends, IsEntry, IsFound, IsReduced
+from Rattle.specializer.specs.Internal.Terms.Meaning use
+    Gives, Graph, Head, Meant, Scope, as_callee, as_value, bound_by, built, called, closed,
+    combined, has_meaning, is_reduced, is_value, meant, method_by, method_in, of_value, reduced,
+    scope_at, value_in, valued
+from Rattle.specializer.specs.Internal.Terms.Reading use IsListed
+from Rattle.specializer.specs.Internal.Terms.Steps use Covers, Grows, IsNode
+from Rattle.specializer.specs.Internal.Terms.Table use
+    GivesAt, HasKind, IsSpan, IsTable, ReducesAt, Suits, graph_of, head_of, no_index, value_of,
+    within
+from Rattle.specializer.specs.Lemmas.Terms.Growing use
+    head_at, long_graph, same_bound, same_value, still_values
+from Rattle.specializer.specs.Lemmas.Terms.Interning use closed_value, meant_as_built, value_parts
+from Rattle.specializer.specs.Lemmas.Terms.Lists use
+    at_below, at_drop, by_cases, found, in_parts, is_below, long_traversed, mapped_from, not_none,
+    same_at, same_found, same_some, span_same, still_at, take_next, traverse_both, traverse_next,
+    traverse_parts, traversed, traversed_at
+from Rattle.specializer.specs.Lemmas.Terms.Meanings use
+    closed_holds, meant_before, meant_by_parameter, meant_by_values, value_inside, value_means
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use table-Span as Span, terms-Kind as Kind, terms-Node as Node
+from RattleLanguage.Options use all, bind, is_some, traverse, ◌>>=◌
+from RattleLanguage.Types use
+    Concrete, Declarations, apply_witness, from_args, instantiate, part_of, to_args, witness_of
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Proofs.Copying.Pure use deeper
+from native.List use drop, get_elem?, get_elem? as slice_get, length, length-append
+from std.Bool use cond, false, true, true≢false
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+nothing_built : (head : Head) (values : Option (List Concrete))
+    → ¬ (has_meaning head.kind ≡ true)
+    → values >>= built head ≡ none
+nothing_built _ none = λ _. refl
+nothing_built head (some values) =
+    elim head.kind
+      as (λ kind. ¬ (has_meaning kind ≡ true) → built (record head { kind = kind }) values ≡ none) [
+        | Kind.Scalar ↦ λ never. absurd (never refl)
+        | Kind.Const ↦ λ never. absurd (never refl)
+        | Kind.MaybeUninit ↦ λ never. absurd (never refl)
+        | Kind.Array ↦ λ never. absurd (never refl)
+        | Kind.Simd ↦ λ never. absurd (never refl)
+        | Kind.Named ↦ λ never. absurd (never refl)
+        | Kind.Impl ↦ λ never. absurd (never refl)
+        | Kind.Function ↦ λ never. absurd (never refl)
+        | _ ↦ λ _. refl
+      ]
+
+pub weaker :
+    (declarations : Declarations) (graph : Graph) (Fewer More : ℕ → Type 0) (stamp term value : ℕ)
+    → ((depth : ℕ) → Fewer depth → More depth)
+    → GivesAt declarations graph More stamp term value
+    → GivesAt declarations graph Fewer stamp term value
+weaker _ _ _ _ _ _ _ implies gives depth arguments enough =
+    gives depth arguments (implies depth enough)
+
+pub reduces_less :
+    {declarations : Declarations} {graph : Graph} {Fewer More : ℕ → Type 0} {head : Head}
+    {value : ℕ}
+    → ((depth : ℕ) → Fewer depth → More depth)
+    → ReducesAt declarations graph More head value
+    → ReducesAt declarations graph Fewer head value
+reduces_less implies it = record {
+  at = λ depth values enough. it.at depth values (implies depth enough);
+}
+
+-- Only these fields of a head matter once its arguments have values.
+same_combined :
+    (declarations : Declarations) (depth : ℕ) (arguments values : List Concrete) (a b : Head)
+    → (a.kind ≡ b.kind) × (a.payload ≡ b.payload) × (a.item ≡ b.item)
+    → combined (scope_at declarations depth arguments) a values
+      ≡ combined (scope_at declarations depth arguments) b values
+same_combined declarations depth arguments values a _ (kind, payload, item) = λ i.
+    combined (scope_at declarations depth arguments)
+      (record a { kind = kind i; payload = payload i; item = item i }) values
+
+same_built : (values : List Concrete) (a b : Head)
+    → (a.kind ≡ b.kind) × (a.payload ≡ b.payload) × (a.item ≡ b.item)
+    → built a values ≡ built b values
+same_built values a _ (kind, payload, item) =
+    λ i. built (record a { kind = kind i; payload = payload i; item = item i }) values
+
+alike : (terms : Terms) (a b : Node)
+    → a.kind ≡ b.kind
+    → a.payload ≡ b.payload
+    → ((head_of terms a).kind ≡ (head_of terms b).kind)
+      × ((head_of terms a).payload ≡ (head_of terms b).payload)
+      × ((head_of terms a).item ≡ (head_of terms b).item)
+alike _ _ _ kind payload = (kind, payload, rw (kind, payload))
+
+abbrev more_for : (more : List Concrete) → Option Callee → Option Callee
+more_for more found =
+    found >>= λ (it : Callee). some (record it { generic_args = it.generic_args ++ more })
+
+method_with_more :
+    (declarations : Declarations) (witness : Concrete) (index : ℕ) (more : List Concrete)
+    → method_in declarations witness index more
+      ≡ more_for more (method_in declarations witness index [])
+method_with_more declarations (witness_of id arguments) index more =
+    elim (by_cases (declarations.impls id)) [
+      | inl missing ↦ rw missing
+      | inr (impl, first) ↦
+          elim (by_cases (instantiate declarations impl.generics (from_args arguments))) [
+            | inl missing ↦ rw (first, missing)
+            | inr (environment, second) ↦ elim (by_cases (get_elem? impl.methods index)) [
+              | inl missing ↦ rw (first, second, missing)
+              | inr (entry, third) ↦ elim (by_cases (method_by declarations environment entry)) [
+                | inl missing ↦ rw (first, second, third, missing)
+                | inr (own, fourth) ↦ rw (first, second, third, fourth, append-nil own.generic_args)
+              ]
+            ]
+          ]
+    ]
+method_with_more _ _ _ _ = refl
+
+called_is : (found : Option Callee) (other : Option Meant)
+    → called found ≡ other
+    → found ≡ other >>= as_callee
+called_is (some _) _ p = ap (λ it. it >>= as_callee) p
+called_is none _ p = ap (λ it. it >>= as_callee) p
+
+fails_in_front : (f : ℕ → Option Concrete) (front back : List ℕ)
+    → traverse f front ≡ none
+    → traverse f (front ++ back) ≡ none
+fails_in_front f front back missing = elim (by_cases (traverse f (front ++ back))) [
+  | inl never ↦ never
+  | inr (_, there) ↦ absurd (not_none (sym missing ∙ (traverse_parts f front back there).2))
+]
+
+mod _ {declarations : Declarations} (terms : Terms) (table : IsTable declarations terms) where
+  pub closed_gives : (scope : Scope) (term : ℕ) (node : Node)
+      → slice_get terms.nodes term ≡ Some node
+      → node.is_open ≡ false
+      → Gives scope (graph_of terms) term term
+  closed_gives scope term node there is_closed =
+      let graph = graph_of terms in
+      let head = head_of terms node in
+      let at = head_at terms term (found terms.nodes term there) in
+      let formed = table.is_graph.each term head at in
+      record {
+        has_term = is_below graph term at;
+        has_value = is_below graph term at;
+        same = elim (by_cases (meant closed graph term)) [
+          | inr (_, means) ↦ closed_holds scope graph term means ∙ sym means
+          | inl missing ↦
+              meant_as_built table.is_graph term head at scope (formed.is_plain is_closed)
+              ∙ nothing_built head _
+                  (λ kind. true≢false (sym (formed.means is_closed kind) ∙ ap is_some missing))
+              ∙ sym missing
+        ];
+      }
+
+  pub parameter_gives :
+      (depth : ℕ) (arguments : List Concrete) (term stamp value : ℕ) (node own : Node)
+      → slice_get terms.nodes term ≡ Some node
+      → node.kind ≡ Kind.Parameter
+      → slice_get terms.nodes stamp ≡ Some own
+      → get_elem? (head_of terms own).arguments node.payload ≡ some value
+      → bound_by (graph_of terms) stamp ≡ some arguments
+      → Gives (scope_at declarations depth arguments) (graph_of terms) term value
+  parameter_gives depth arguments term stamp value node own there is at listed bound =
+      let graph = graph_of terms in
+      let head = head_at terms term (found terms.nodes term there) in
+      let listing = (head_of terms own).arguments in
+      let values : traverse (value_of terms) listing ≡ some arguments =
+        rw (head_at terms stamp (found terms.nodes stamp at)) at bound in
+      let same : get_elem? arguments node.payload ≡ value_of terms value =
+        traversed_at (value_of terms) listing node.payload values
+        ∙ ap (λ it. bind it (value_of terms)) listed in
+      let inside : node.payload < length arguments =
+        omega only
+          (is_below listing node.payload listed, long_traversed (value_of terms) listing values) in
+      let (it, has) = at_below arguments node.payload inside in
+      let has_value : value_of terms value ≡ some it = sym same ∙ has in
+      record {
+        has_term = is_below graph term head;
+        has_value = value_inside closed graph value has_value;
+        same =
+            meant_by_parameter _ graph term _ table.is_graph head is
+            ∙ ap valued has
+            ∙ sym (value_means _ has_value);
+      }
+
+  -- A closed term of a value kind, as `has_value` finds it.
+  pub has_own_value : (term : ℕ)
+      → (node : Node) × (slice_get terms.nodes term ≡ Some node)
+        × (node.is_open ≡ false)
+        × (is_value node.kind ≡ true)
+      → (value : Concrete) × (value_of terms term ≡ some value)
+  has_own_value term (node, there, is_closed, is) =
+      let (value, _, has, _, _) =
+        closed_value table.is_graph term _ (head_at terms term (found terms.nodes term there))
+          is_closed is in
+      (value, has)
+
+  mod _ (head call value : ℕ) (extends : Extends terms head call value) (own more : Head)
+      (is_own : get_elem? (graph_of terms) head ≡ some own)
+      (is_more : get_elem? (graph_of terms) call ≡ some more) (later : List Concrete)
+      (has_later : traverse (value_of terms) (drop 1 more.arguments) ≡ some later)
+      (plain : (is_reduced own.kind ≡ false) × ¬ (own.kind ≡ Kind.Parameter)) where
+    extended : IsNode terms value own.kind own.payload (own.arguments ++ drop 1 more.arguments)
+    extended =
+        let (a, b, first, second, it) = extends in
+        rw (same_found is_own first, same_found is_more second) it
+
+    extended_inside : value < length (graph_of terms)
+    extended_inside = is_below _ value (head_at terms value extended.is_there)
+
+    extended_means :
+        meant closed (graph_of terms) value
+        ≡ traverse (value_of terms) (own.arguments ++ drop 1 more.arguments) >>= built own
+    extended_means =
+        let (node, at, same) = mapped_from (head_of terms) terms.nodes head is_own in
+        let new = head_of terms extended.node in
+        let (kind, payload, item) =
+          alike terms extended.node node
+            (extended.has_kind ∙ ap (λ (it : Head). it.kind) (sym same))
+            (extended.has_payload ∙ ap (λ (it : Head). it.payload) (sym same)) in
+        meant_as_built table.is_graph value new (head_at terms value extended.is_there) closed
+          (ap is_reduced extended.has_kind ∙ plain.0,
+            λ never. plain.1 (sym extended.has_kind ∙ never))
+        ∙ ap (λ all. traverse (value_of terms) all >>= built new) extended.has_arguments
+        ∙ λ i. traverse (value_of terms) (own.arguments ++ drop 1 more.arguments) >>= λ values.
+            same_built values new own
+              (extended.has_kind, extended.has_payload, item ∙ ap (λ (it : Head). it.item) same) i
+
+    with_later : (values : List Concrete)
+        → traverse (value_of terms) own.arguments ≡ some values
+        → traverse (value_of terms) (own.arguments ++ drop 1 more.arguments)
+          ≡ some (values ++ later)
+    with_later _ there =
+        traverse_both (value_of terms) own.arguments (drop 1 more.arguments) there has_later
+
+    pub applied : (witness : Concrete)
+        → own.kind ≡ Kind.Impl
+        → value_of terms head ≡ some witness
+        → (value < length (graph_of terms))
+          × (valued (apply_witness later witness) ≡ meant closed (graph_of terms) value)
+    applied witness is has =
+        let (values, found_values, made) =
+          value_parts table.is_graph head own is_own (ap is_value is) has in
+        let same : of_value (witness_of own.item (to_args values)) ≡ of_value witness =
+          same_some (rw is at made) in
+        let shape : witness ≡ witness_of own.item (to_args values) = cc only same in
+        (extended_inside,
+          sym (
+            extended_means
+            ∙ ap (λ it. it >>= built own) (with_later values found_values)
+            ∙ rw (is, shape, from_args-to_args values)))
+
+    pub called_with : (method : Option Callee)
+        → own.kind ≡ Kind.Function
+        → called method ≡ meant closed (graph_of terms) head
+        → (value < length (graph_of terms))
+          × (called (more_for later method) ≡ meant closed (graph_of terms) value)
+    called_with method is means =
+        let made = means ∙ meant_as_built table.is_graph head own is_own closed plain in
+        (extended_inside,
+          elim (by_cases (traverse (value_of terms) own.arguments)) [
+            | inl missing ↦
+                rw (called_is method none (made ∙ ap (λ it. it >>= built own) missing)) (
+                  sym (
+                    extended_means
+                    ∙ ap (λ it. it >>= built own)
+                        (fails_in_front (value_of terms) own.arguments (drop 1 more.arguments)
+                          missing)))
+            | inr (values, there) ↦
+                let callee : method ≡ some (record { id = own.item; generic_args = values }) =
+                  called_is method _ (made ∙ ap (λ it. it >>= built own) there) ∙ rw is in
+                rw callee (
+                  sym (
+                    extended_means ∙ ap (λ it. it >>= built own) (with_later values there) ∙ rw is))
+          ])
+
+  -- A call's values start with its witness's.
+  pub witness_first : (arguments : List ℕ) (witness : ℕ) (values : List Concrete)
+      → get_elem? arguments 0 ≡ some witness
+      → traverse (value_of terms) arguments ≡ some values
+      → (own : Concrete) × (later : List Concrete) × (values ≡ own ∷ later)
+        × (value_of terms witness ≡ some own)
+        × (traverse (value_of terms) (drop 1 arguments) ≡ some later)
+  witness_first [] _ _ never _ = absurd (not_none never)
+  witness_first (first ∷ rest) _ _ is there =
+      let (own, later, has, others, all) = traversed (value_of terms) first rest there in
+      (own, later, all, ap (value_of terms) (sym (same_some is)) ∙ has, others)
+
+  mod _ (depth call witness value : ℕ) (head : Head)
+      (there : get_elem? (graph_of terms) call ≡ some head)
+      (first : get_elem? head.arguments 0 ≡ some witness)
+      (is_impl : HasKind (graph_of terms) witness λ it. it ≡ Kind.Impl) where
+    pub part_reduces :
+        head.kind ≡ Kind.Part
+        → depth ≤ terms.meter.deepest
+        → IsEntry declarations terms (depth + 1) witness Kind.Part head.payload value
+        → IsReduced declarations terms depth call value
+    part_reduces is shallow entry = (head, there,
+        record {
+          at = λ nesting values enough found_values.
+              let (own, later, all, has, _) =
+                witness_first head.arguments witness values first found_values in
+              let (inside, part, _) =
+                entry own (nesting - 1) is_impl has
+                  (λ never. absurd (omega only never), λ _. omega only (shallow, enough)) in
+              let same : nesting ≡ nesting - 1 + 1 = omega only (shallow, enough) in
+              (inside,
+                (rw (all, is) (ap (λ it. valued (part_of declarations it own head.payload)) same))
+                  ∙ part refl);
+        })
+
+    pub apply_reduces :
+        head.kind ≡ Kind.Apply
+        → Extends terms witness call value
+        → IsReduced declarations terms depth call value
+    apply_reduces is extends = (head, there,
+        record {
+          at = λ nesting values _ found_values.
+              let (own, later, all, has, others) =
+                witness_first head.arguments witness values first found_values in
+              let (impl, at, kind) = is_impl in
+              let (inside, same) =
+                applied witness call value extends impl head at there later others
+                  (ap is_reduced kind, λ never. absurd (cc only (kind, never))) own kind has in
+              (inside, rw (all, is) same);
+        })
+
+    pub method_reduces : (method : ℕ)
+        → head.kind ≡ Kind.Method
+        → HasKind (graph_of terms) method (λ it. it ≡ Kind.Function)
+        → ((own : Concrete)
+            → value_of terms witness ≡ some own
+            → called (method_in declarations own head.payload [])
+              ≡ meant closed (graph_of terms) method)
+        → Extends terms method call value
+        → IsReduced declarations terms depth call value
+    method_reduces method is (function, at, kind) entry extends = (head, there,
+        record {
+          at = λ nesting values _ found_values.
+              let (own, later, all, has, others) =
+                witness_first head.arguments witness values first found_values in
+              let (inside, same) =
+                called_with method call value extends function head at there later others
+                  (ap is_reduced kind, λ never. absurd (cc only (kind, never))) _ kind
+                  (entry own has) in
+              (inside,
+                (rw (all, is) (ap called (method_with_more declarations own head.payload later)))
+                  ∙ same);
+        })
+
+  mod _ (IsEnough : ℕ → Type 0) (stamp term made : ℕ) (node : Node) (pushed : List ℕ)
+      (values : List Concrete) (there : get_elem? terms.nodes term ≡ some node)
+      (other : ¬ (node.kind ≡ Kind.Parameter))
+      (is_made : IsNode terms made node.kind node.payload pushed)
+      (have_values : traverse (value_of terms) pushed ≡ some values)
+      (same : (depth : ℕ) (arguments : List Concrete)
+        → IsEnough depth
+        → Suits declarations (graph_of terms) stamp depth
+        → bound_by (graph_of terms) stamp ≡ some arguments
+        → traverse
+            (value_in (scope_at declarations depth arguments) (graph_of terms))
+            (head_of terms node).arguments
+          ≡ some values) where
+    means_combined : (depth : ℕ) (arguments : List Concrete)
+        → IsEnough depth
+        → Suits declarations (graph_of terms) stamp depth
+        → bound_by (graph_of terms) stamp ≡ some arguments
+        → meant (scope_at declarations depth arguments) (graph_of terms) term
+          ≡ combined (scope_at declarations depth arguments) (head_of terms is_made.node) values
+    means_combined depth arguments enough suits bound =
+        let scope = scope_at declarations depth arguments in
+        meant_by_values scope _ term _ table.is_graph (head_at terms term there) other
+        ∙ ap (λ it. it >>= combined scope (head_of terms node))
+            (same depth arguments enough suits bound)
+        ∙ same_combined declarations depth arguments values (head_of terms node)
+            (head_of terms is_made.node)
+            (alike terms node is_made.node (sym is_made.has_kind) (sym is_made.has_payload))
+
+    made_values : traverse (value_of terms) (head_of terms is_made.node).arguments ≡ some values
+    made_values = ap (traverse (value_of terms)) is_made.has_arguments ∙ have_values
+
+    pub built_gives :
+        is_reduced node.kind ≡ false
+        → GivesAt declarations (graph_of terms) IsEnough stamp term made
+    built_gives plain depth arguments enough suits bound =
+        let head = head_of terms is_made.node in
+        let at = head_at terms made is_made.is_there in
+        let not_reduced : is_reduced head.kind ≡ false = ap is_reduced is_made.has_kind ∙ plain in
+        record {
+          has_term = is_below _ term (head_at terms term there);
+          has_value = is_below _ made at;
+          same =
+              means_combined depth arguments enough suits bound
+              ∙ ap (λ test. cond test (reduced declarations depth head values) (built head values))
+                  not_reduced
+              ∙ sym (
+                  meant_as_built table.is_graph made head at closed
+                    (not_reduced, λ never. other (sym is_made.has_kind ∙ never))
+                  ∙ ap (λ it. it >>= built head) made_values);
+        }
+
+    pub reduced_gives : (value : ℕ)
+        → is_reduced node.kind ≡ true
+        → (head : Head) × (get_elem? (graph_of terms) made ≡ some head)
+          × ReducesAt declarations (graph_of terms) IsEnough head value
+        → GivesAt declarations (graph_of terms) IsEnough stamp term value
+    reduced_gives value is (own, at, reduces) depth arguments enough suits bound =
+        let head = head_of terms is_made.node in
+        let (inside, result) =
+          (subst (λ it. ReducesAt declarations (graph_of terms) IsEnough it value)
+              (same_found at (head_at terms made is_made.is_there)) reduces).at
+            depth values enough made_values in
+        record {
+          has_term = is_below _ term (head_at terms term there);
+          has_value = inside;
+          same =
+              means_combined depth arguments enough suits bound
+              ∙ ap (λ test. cond test (reduced declarations depth head values) (built head values))
+                  (ap is_reduced is_made.has_kind ∙ is)
+              ∙ result;
+        }
+
+mod _ {declarations : Declarations} {old new : Terms} (grows : Grows old new) where
+  -- What `push_values` found holds as the table grows.
+  pub found_later :
+      {before : List ℕ} {stamp depth : ℕ} {span : Span}
+      (it : AreFound declarations before old stamp depth span)
+      → IsTable declarations old
+      → stamp < length old.nodes
+      → IsSpan span old.arguments
+      → (nesting : ℕ) (arguments : List Concrete) → Covers old.meter depth nesting
+      → Suits declarations (graph_of new) stamp nesting
+      → bound_by (graph_of new) stamp ≡ some arguments
+      → traverse
+          (value_in (scope_at declarations nesting arguments) (graph_of new))
+          (within new.arguments span)
+        ≡ some it.values
+  found_later {stamp} {span} it table listed inside nesting arguments covers suits bound =
+      let stamped : stamp < length (graph_of old) = omega only (listed, long_graph old) in
+      rw (span_same span grows.arguments inside) (
+        still_values grows.graph _ _ (
+          it.same nesting arguments inside covers
+            (λ head there. suits head (still_at stamp grows.graph there))
+            (sym (same_bound grows.graph table.is_graph stamp stamped) ∙ bound)))
+
+  -- One more value has been pushed.
+  pub found_next :
+      {before : List ℕ} {stamp depth : ℕ} (span : Span) (index argument value : ℕ) (last : Terms)
+      → AreFound declarations before old stamp depth (record { start = span.start; len = index })
+      → IsTable declarations old × IsTable declarations new
+      → stamp < length old.nodes
+      → (index < span.len) × (slice_get old.arguments (span.start + index) ≡ Some argument)
+      → old.meter.deepest ≤ new.meter.deepest
+      → IsFound declarations new stamp depth argument value
+      → ¬ (value ≡ no_index) × (own : Concrete) × (value_of new value ≡ some own)
+      → last ≡ record new { pending = old.pending ++ [ value ] }
+      → AreFound declarations before last stamp depth
+          (record { start = span.start; len = index + 1 })
+  found_next {before} span index argument value _ it (was, table) listed (inside, read) deeper gives
+        (is_found, own, has) is =
+      rw is (record {
+        pushed = it.pushed ++ [ value ];
+        pending = rw it.pending (append_assoc before it.pushed [ value ]);
+        long = omega only (it.long, length-append it.pushed [ value ]);
+        are_found = λ term is_in. elim (in_parts it.pushed [ value ] term is_in) [
+          | inl earlier ↦ it.are_found term earlier
+          | inr (inl same) ↦ rw same is_found
+          | inr (inr never) ↦ absurd never
+        ];
+        values = it.values ++ [ own ];
+        have_values =
+            traverse_next (value_of new) it.pushed value
+              (still_values grows.graph closed it.pushed it.have_values) has;
+        same = λ nesting arguments (fits, small) covers suits bound.
+            let scope = scope_at declarations nesting arguments in
+            let place : span.start + index ≡ (span.start + index) = omega only small in
+            let there = found old.arguments _ (ap (slice_get old.arguments) place ∙ read) in
+            let next =
+              take_next (drop span.start new.arguments) index
+                (at_drop new.arguments span.start index ∙ still_at _ grows.arguments there) in
+            let earlier =
+              found_later it was listed
+                (omega only (is_below old.arguments _ there), omega only small) nesting arguments
+                (covers.0, λ positive. omega only (deeper, covers.1 positive)) suits bound in
+            let means = (gives nesting arguments covers suits bound).same in
+            rw next (
+              traverse_next (value_in scope (graph_of new)) _ argument earlier
+                (ap (λ found. found >>= as_value) means ∙ has));
+      })
+
+  pub entry_is :
+      IsTable declarations old
+      → IsTable declarations new
+      → (witness : ℕ) (kind : Kind) (index entry value depth : ℕ)
+      → IsListed declarations old witness kind index entry
+      → IsFound declarations new witness depth entry value
+      → IsEntry declarations new depth witness kind index value
+  entry_is was table witness kind index entry value depth listed gives own nesting is_impl has
+        covers =
+      let (head, there, is) = is_impl in
+      let (arguments, bound, _) =
+        value_parts table.is_graph witness head there (ap is_value is) has in
+      let is_bound : bound_by (graph_of new) witness ≡ some arguments = rw there bound in
+      let it =
+        gives nesting arguments covers
+          (λ other at never. absurd (cc only (same_found at there, is, never))) is_bound in
+      let (inside, has_entry, earlier) = listed in
+      let (part, method) =
+        earlier head own arguments nesting (sym (same_at witness grows.graph inside) ∙ there) is
+          (sym (same_value grows.graph closed witness inside) ∙ has)
+          (sym (same_bound grows.graph was.is_graph witness inside) ∙ is_bound) in
+      let same = sym (meant_before _ entry grows.graph has_entry) ∙ it.same in
+      (it.has_value, λ p. sym (part p) ∙ same, λ p q. sym (method p q) ∙ same)

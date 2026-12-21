@@ -1,0 +1,198 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Shuffles and swizzles.
+
+from Prim.Native.Nat use min, suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement, ◌▹◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register
+from Rattle.x64_refinement.specs.Instructions use Rcx
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanewise use OnVector, lane_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use IndexInLane, Pick, PickAll, Swizzle
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, along, at_address, the_context
+from Rattle.x64_refinement.specs.Lemmas.Changes use IsInside
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
+    giving, if_available, if_found, no_action
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Buffers use Buffer, word_order
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Building use
+    AreOwn, FillsBuffer, IsBuilding, ignores_index, keeps_lane, next_action
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Fetching use AtLane, Yields
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Looping use run_next_lane
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Picking use
+    entries_of, run_index_in_lane, run_pick, run_swizzle
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Reading use lane_read, seen_vector
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Types use VectorType, size_bounds
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_word
+from RattleDenotation.Context use Action, gives
+from RattleDenotation.Denotation use Flow, run_action
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Vectors use as_index, as_vector
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Local, Operand, Ty, constant, copy
+from RattleLanguage.Types use same_type, scalar
+from RattleLanguage.Value use Value, int
+from RattleMachine.Thread use Computation
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length
+from native.Nat use zero-add
+from std.Bool use cond, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) (locals : Locals) where
+  abbrev pub picked : (first second : Operand) (index : Option ℕ) → Option Action
+  picked first second index = bind (bind (read (the_context this) locals first) as_vector) λ a.
+      bind (bind (read (the_context this) locals second) as_vector) λ b. bind index λ chosen.
+        cond (same_type (scalar a.lane_type) (scalar b.lane_type))
+          (bind (get_elem? (a.values ++ b.values) chosen) gives) none
+
+  abbrev pub zero_of : Ty → Option Value
+  zero_of ty = elim ty as (λ _. Option Value) [ Ty.int own ↦ some (int own (pos 0)) | _ ↦ none ]
+
+  abbrev pub looked_up :
+      (block : Option ℕ) (table indices : Operand) (count lane : ℕ) → Option Action
+  looked_up block table indices count lane =
+      bind (bind (read (the_context this) locals table) as_vector) λ it.
+        bind (bind (lane_read this locals count lane indices) as_index) λ index.
+          bind (zero_of it.lane_type) λ nothing.
+            bind (entries_of count lane block it.values)
+              λ entries. gives (get_or entries index nothing)
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (locals : Locals) (from to : ℕ) where
+  picks : (first second : Operand) (index : Option ℕ) (middle : ℕ)
+      → Pick this.plan first second at middle to
+      → ((chosen : ℕ) (tree : Computation) (h : Heap) (s : Core)
+          → index ≡ some chosen
+          → Ready scope scope.bottom locals h.shared (kept s)
+          → ((t : Core)
+              → Ready scope scope.bottom locals h.shared (kept t)
+              → t.register Rcx ≡ min chosen (2 ^ 64 - 1)
+              → At aim tree h middle t)
+          → At aim tree h from s)
+      → Yields aim scope locals from to (picked this locals first second index)
+  picks first second index _ code loads h s next ready rest =
+      if_found next (bind (read (the_context this) locals first) as_vector) _ λ a is_a.
+        if_found next (bind (read (the_context this) locals second) as_vector) _ λ b is_b.
+          if_found next index _ λ chosen is_chosen.
+            if_available next (same_type (scalar a.lane_type) (scalar b.lane_type)) _ (
+              if_found next (get_elem? (a.values ++ b.values) chosen) gives λ value is_there.
+                giving next value (
+                  loads chosen _ h s is_chosen ready λ t still has_index.
+                    run_pick at to still first second a b chosen value code is_a is_b is_there
+                      has_index λ u now holds. rest value h u now λ _ _. holds))
+
+  mod _ (loop count lane : ℕ) (here : AtLane aim scope locals loop count lane) where
+    pub shuffle_by_yields : (first second indices : Operand)
+        → (IndexInLane this.plan loop indices ▹ Pick this.plan first second) at from to
+        → Yields aim scope locals from to (
+            picked this locals first second
+              (bind (lane_read this locals count lane indices) as_index))
+    shuffle_by_yields first second indices code =
+        picks first second _ code.middle code.rest λ chosen _ _ _ is_chosen ready.
+          run_index_in_lane at code.middle here ready indices chosen code.first is_chosen
+
+    pub swizzle_yields : (block : Option ℕ) (table indices : Operand)
+        → (IndexInLane this.plan loop indices
+              ▹ OnVector this.plan table (Swizzle this.plan loop block))
+            at from to
+        → Yields aim scope locals from to (looked_up this locals block table indices count lane)
+    swizzle_yields _ (constant _ _) _ never = absurd never.rest
+    swizzle_yields block (copy table) indices code = λ h s next ready rest.
+        if_found next (bind (locals table) as_vector) _ λ vector is_vector.
+          if_found next (bind (lane_read this locals count lane indices) as_index) _
+            λ index is_index.
+              let (it, are_lanes, _) =
+                seen_vector ready.frame table vector code.rest.fact is_vector in
+              let Looks = λ (ty : Ty).
+                At aim
+                  (run_action (
+                      bind (zero_of this locals ty) λ nothing.
+                        bind (entries_of count lane block vector.values)
+                          λ entries. gives (get_or entries index nothing))
+                    >>= next)
+                  h from s in
+              elim vector.lane_type as Looks [
+                | Ty.int own ↦
+                    if_found next (entries_of count lane block vector.values) _
+                      λ entries are_entries. giving next _ (
+                        run_index_in_lane at code.middle here ready indices index code.first
+                          is_index
+                          λ t still has_index.
+                            run_swizzle at to here still it block entries index own code.rest.code
+                              (rw are_lanes at are_entries) has_index
+                              λ u now holds. rest _ h u now λ _ _. holds)
+                | _ ↦ no_action next
+              ]
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (locals : Locals) {target : Local} (it : VectorType this target) (lends : this.lends ≡ true)
+    (are_own : AreOwn this locals) (is_running : IsInside this aim.frames)
+    (rest : Flow → Computation) (first second : Operand) (indices : List ℕ) (to : ℕ) where
+  abbrev pub shuffling : (lane : ℕ) → Option Action
+  shuffling lane =
+      picked this locals first second
+        (cond (eqb (length indices) it.count) (get_elem? indices lane) none)
+
+  abbrev IsAt : Buffer scope it → (lane : ℕ) → Computation → Heap → Core → Type 0
+  IsAt = IsBuilding at aim scope locals it lends are_own is_running shuffling rest
+
+  picks_rest : (buffer : Buffer scope it) (left : List ℕ) (lane from : ℕ)
+      → PickAll this.plan scope.depth (lane_repr this.plan target) first second left at from to
+      → (lane + length left ≡ it.count) × (eqb (length indices) it.count ≡ true)
+      → ((i : ℕ) → get_elem? indices (lane + i) ≡ get_elem? left i)
+      → (tree : Computation) (h : Heap) (s : Core) → IsAt buffer lane tree h s
+      → ((later : Computation) (after : Heap) (t : Core)
+          → IsAt buffer it.count later after t
+          → At aim later after to t)
+      → At aim tree h from s
+  picks_rest buffer [] lane _ is_empty counted _ tree h s is_at finishes =
+      let is_last : lane ≡ it.count = omega only counted.0 in
+      at_address is_empty (finishes tree h s (subst (λ n. IsAt buffer n tree h s) is_last is_at))
+  picks_rest buffer (index ∷ others) lane from code counted are_left tree h s is_at finishes =
+      let is_inside : lane < it.count = omega only counted.0 in
+      let here : lane + 0 ≡ lane = omega only in
+      let is_index : get_elem? indices lane ≡ some index = rw here at (are_left 0) in
+      let after_pick = code.rest.rest in
+      keeps_lane at aim scope locals it lends are_own is_running shuffling rest buffer lane from
+        code.rest.middle after_pick.middle tree h s
+        (λ _ _ _.
+          picks at aim _ locals from code.rest.middle first second _ code.middle code.rest.first
+            λ chosen _ _ t is_chosen ready next.
+              let same : index ≡ chosen = cc only (sym is_index ∙ rw counted.1 at is_chosen) in
+              run_load_word at code.middle Rcx index code.first.code (omega only code.first.fact)
+                (next (set_register Rcx index t) ready (omega only (same, code.first.fact))))
+        after_pick.first is_inside is_at
+        λ later after t ready counts built.
+          run_next_lane at _ ready it.count lane after_pick.rest.first
+            (omega only (word_order buffer)) counts (omega only (is_inside, size_bounds it))
+            λ u still moved _ wrote.
+              picks_rest buffer others (lane + 1) _ after_pick.rest.rest
+                (omega only counted.0, counted.1)
+                (λ i.
+                  let same : lane + 1 + i ≡ lane + suc i = omega only in rw same (are_left (suc i)))
+                later after u (still, moved,
+                  ignores_index at aim scope locals it lends are_own is_running shuffling rest
+                    buffer (lane + 1) later after t.bytes u.bytes wrote built)
+                finishes
+
+  pub shuffle_fills : (from : ℕ)
+      → PickAll this.plan scope.depth (lane_repr this.plan target) first second indices at from to
+      → FillsBuffer at aim scope locals it lends are_own is_running shuffling rest from to
+  shuffle_fills from code buffer tree h s is_at finishes =
+      by_test (eqb (length indices) it.count)
+        (λ is_count.
+          picks_rest buffer indices 0 from code (grind_qf only is_count, is_count)
+            (λ i. rw (zero-add i)) tree h s is_at finishes)
+        λ differs.
+          along (is_at.2.is_left ∙ next_action it.count shuffling 0 _ it.is_laid_out.has_lanes) (
+            if_found _ (bind (read (the_context this) locals first) as_vector) _ λ _ _.
+              if_found _ (bind (read (the_context this) locals second) as_vector) _
+                λ _ _. rw differs (no_action _))

@@ -1,0 +1,488 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tests of an item against the items that it mentions.
+
+ghost { from Rattle.base.specs.Item use child_id };
+ghost { from Rattle.types.specs.Closure.Closed use HasItsTypes };
+ghost { from Rattle.types.specs.Families use is_family };
+ghost { from Rattle.types.specs.Internal.Viewing use seen };
+ghost { from Rattle.types.specs.Items use name_of };
+ghost {
+  from Rattle.types.specs.Checks.Kinds use
+    Extends, FitsItsTrait, GivesPart, HasItsParts, Implements, IsA, IsClause, IsHiddenImpl,
+    IsInsideImpl, IsKindedItem, IsListedFamily, IsPart, IsScope, Overrides, asked_at, is_promise,
+    part_shows, shows
+};
+ghost { from Rattle.types.specs.Closure.Mentions use outliving, parts_of, witness_of };
+ghost { from Rattle.types.specs.Table use Has, HasAny };
+ghost { from Rattle.types.types use item-ItemKind as ItemKind };
+ghost { from RattleLanguage.Options use find };
+ghost { from RattleLemmas.Options use IfSome, IsSome, IsSomeAnd };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as slice_get };
+
+use super::scopes::In;
+use super::view::{View, asked_at, lifetime_count, parameter_count, parts_of, trait_in};
+use crate::{Definition, Head, Impl, Item, ItemKind, Outlives, Part, Sort, Table, Trait, Ty};
+use base::ItemId;
+
+pub fn is_kinded(view: View<'_>, item: &Item) -> bool
+    ensures { IsTrue result ↔ IsKindedItem (seen view) item.now }
+{
+    In::new(view, item.table(), item.generics()).is_scope() && is_kinded_in_scope(view, item)
+}
+
+#[inline(always)]
+pub(super) fn is_kinded_in_scope(view: View<'_>, item: &Item) -> bool
+    requires { IsScope (seen view) item.now.table item.now.generics }
+    ensures { IsTrue result ↔ IsKindedItem (seen view) item.now }
+{
+    item.has_its_types()
+        && In::new(view, item.table(), item.generics()).asks_plainly(parameter_count(
+            item,
+        ).saturating_sub(1))
+        && has_its_parts(view, item)
+}
+
+fn has_its_parts(view: View<'_>, item: &Item) -> bool
+    requires { HasItsTypes item.now }
+    ensures { IsTrue result ↔ HasItsParts (seen view) item.now item.now.kind }
+{
+    match item.kind() {
+        ItemKind::Type(it) => has_its_counts(view, item, it),
+        ItemKind::Trait(it) => declares(view, item, it),
+        ItemKind::Impl(it) => match it.implements() {
+            Some(header) => implements(view, item, it, header),
+            None => true,
+        },
+        ItemKind::Function(it) => !item.table().children_at(it.ty()).is_empty(),
+        _ => true,
+    }
+}
+
+fn has_its_counts(view: View<'_>, item: &Item, it: &Definition) -> bool
+    requires { item.now.kind ≡ ItemKind.«Type» it.now }
+    ensures { IsTrue result ↔ HasItsParts (seen view) item.now item.now.kind }
+{
+    let count = lifetime_count(item) + parameter_count(item);
+    if it.variances().len() as u64 != count || it.drop_uses().len() as u64 != count {
+        return false;
+    }
+    if matches!(it.tag(), Some(tag) if tag.is_wide()) {
+        return false;
+    }
+    for (_, conditions) in it.markers() {
+        if !are_below(conditions.as_slice(), parameter_count(item)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_below(conditions: &[(u32, ItemId)], count: u64) -> bool
+    ensures { IsTrue result ↔ All (λ it. it.0 < count) conditions.now }
+{
+    for it in conditions {
+        if !((it.0 as u64) < count) {
+            return false;
+        }
+    }
+    true
+}
+
+fn declares(view: View<'_>, item: &Item, it: &Trait) -> bool
+    requires { HasItsTypes item.now × (item.now.kind ≡ ItemKind.Trait it.now) }
+    ensures { IsTrue result ↔ HasItsParts (seen view) item.now item.now.kind }
+{
+    let count = item.generics().parameters().len();
+    count >= 2
+        && matches!(asked_at(item, count - 1), Some(id) if id == item.id())
+        && (item.generics().inherited() != 0 || asks_nothing(item, count - 1))
+        && (item.generics().inherited() == 0 || is_listed_family(view, item))
+        && are_parts(view, item, it.parts())
+        && are_methods(view, item, it.methods())
+        && all_extend(view, item, it.constants())
+}
+
+fn is_listed_family(view: View<'_>, family: &Item) -> bool
+    requires { 0 < family.now.generics.inherited }
+    ensures { IsTrue result ↔ IsListedFamily (seen view) family.now }
+{
+    if let Some(id) = asked_at(family, family.generics().inherited() as usize - 1)
+        && let Some(outer) = view.find(id)
+    {
+        return lists(parts_of(outer), family.id());
+    }
+    false
+}
+
+fn lists(parts: &[Part], family: ItemId) -> bool
+    ensures { IsTrue result ↔ IsSome (find (is_family family) parts.now) }
+{
+    for it in parts {
+        if is_family(it, family) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_family(part: &Part, family: ItemId) -> bool
+    ensures { result ≡ is_family family part.now }
+{
+    matches!(*part, Part::Family(own) if own == family)
+}
+
+fn asks_nothing(item: &Item, count: usize) -> bool
+    ensures { IsTrue result ↔ ((index : ℕ) → index < count → asked_at item.now index ≡ None) }
+{
+    for index in 0..count {
+        if asked_at(item, index).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_parts(view: View<'_>, item: &Item, parts: &[Part]) -> bool
+    requires { All (λ it. HasAny item.now.table (witness_of it)) parts.now }
+    ensures { IsTrue result ↔ All (IsPart (seen view) item.now) parts.now }
+{
+    for it in parts {
+        if !is_part(view, item, it) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_part(view: View<'_>, item: &Item, part: &Part) -> bool
+    requires { HasAny item.now.table (witness_of part.now) }
+    ensures { IsTrue result ↔ IsPart (seen view) item.now part.now }
+{
+    let at = In::new(view, item.table(), item.generics());
+    match *part {
+        Part::Type(_) => true,
+        Part::Witness(bound) => at.is_bound(bound) && at.is_of_plain(bound),
+        Part::Family(id) => matches!(
+            view.find_a(Sort::Trait, id),
+            Some(family) if extends(view, item, family)
+                && parameter_count(item) < parameter_count(family)
+                && are_clauses(view, family)
+        ),
+    }
+}
+
+fn are_clauses(view: View<'_>, family: &Item) -> bool
+    ensures {
+        IsTrue result ↔ All (IsClause (seen view) family.now) family.now.generics.outlives
+    }
+{
+    let table = family.own_table();
+    for it in family.generics().outlives() {
+        if !is_clause(view, family, table, *it) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_clause<'a>(view: View<'a>, family: &'a Item, table: &'a Table, bound: Outlives) -> bool
+    requires { (table.now ≡ family.now.table) × HasAny table.now (outliving bound) }
+    ensures { IsTrue result ↔ IsClause (seen view) family.now bound }
+{
+    let Outlives::Type(ty, _) = bound else {
+        return true;
+    };
+    let at = In::new(view, table, family.generics());
+    is_promise(family, ty) || at.uses_below(parameter_count(family).saturating_sub(1), ty)
+}
+
+fn is_promise(family: &Item, ty: Ty) -> bool
+    requires { Has family.now.table ty }
+    ensures { result ≡ is_promise family.now ty }
+{
+    let &[witness] = family.table().children_at(ty) else {
+        return false;
+    };
+    matches!(
+        family.table().head_at(witness),
+        Head::Parameter(index) if index as u64 + 1 == parameter_count(family)
+    )
+}
+
+fn are_methods(view: View<'_>, item: &Item, methods: &[ItemId]) -> bool
+    ensures {
+        IsTrue result
+        ↔ All
+            (λ id. IsA (seen view) types.closed-Sort.Function id (Extends (seen view) item.now))
+            methods.now
+    }
+{
+    for it in methods {
+        if !matches!(view.find_a(Sort::Function, *it), Some(method) if extends(view, item, method))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_extend(view: View<'_>, item: &Item, ids: &[ItemId]) -> bool
+    ensures {
+        IsTrue result
+        ↔ All (λ id. IsSomeAnd ((seen view) id) (Extends (seen view) item.now)) ids.now
+    }
+{
+    for it in ids {
+        if !matches!(view.find(*it), Some(inner) if extends(view, item, inner)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn extends(view: View<'_>, outer: &Item, inner: &Item) -> bool
+    ensures { IsTrue result ↔ Extends (seen view) outer.now inner.now }
+{
+    let count = parameter_count(outer);
+    lifetime_count(outer) <= lifetime_count(inner)
+        && inner.generics().inherited() as u64 == count
+        && count <= parameter_count(inner)
+        && ask_alike(inner, 0, outer, 0, count)
+}
+
+/// Whether `count` parameters ask for the same traits, from these two on.
+pub(super) fn ask_alike(left: &Item, from: u64, right: &Item, start: u64, count: u64) -> bool
+    requires { (from ≤ 4294967295) × (start ≤ 4294967295) × (count ≤ 4294967295) }
+    ensures {
+        IsTrue result ↔ (
+          (index : ℕ)
+          → index < count
+          → asked_at left.now (from + index) ≡ asked_at right.now (start + index))
+    }
+{
+    for index in 0..count {
+        if !are_same(
+            asked_at(left, (from + index) as usize),
+            asked_at(right, (start + index) as usize),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_same(left: Option<ItemId>, right: Option<ItemId>) -> bool
+    ensures { IsTrue result ↔ left ≡ right }
+{
+    match (left, right) {
+        (Some(left), Some(right)) => left == right,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+// Impls
+
+fn implements(view: View<'_>, item: &Item, it: &Impl, header: Ty) -> bool
+    requires kind { HasItsTypes item.now × (item.now.kind ≡ ItemKind.Impl it.now) }
+    requires has { Has item.now.table header }
+    ensures { IsTrue result ↔ Implements (seen view) item.now header }
+{
+    if In::new(view, item.table(), item.generics()).is_bound(header)
+        && let Some(id) = trait_in(item.table(), header)
+        && let Some(declared) = view.find(id)
+    {
+        return gives_parts(view, item, it, declared)
+            & show_parts(view, item, id, it.witnesses())
+            & is_inside_impl(view, item, header, declared);
+    }
+    false
+}
+
+fn gives_parts(view: View<'_>, item: &Item, it: &Impl, declared: &Item) -> bool
+    requires { item.now.kind ≡ ItemKind.Impl it.now }
+    ensures {
+        IsTrue result ↔ (
+          (index : ℕ) (part : _)
+          → slice_get (parts_of declared.now.kind) index ≡ Some part
+          → GivesPart (seen view) item.now declared.now index part)
+    }
+{
+    let parts = parts_of(declared);
+    for index in 0..parts.len() {
+        if !gives_part(view, item, it, declared, index, &parts[index]) {
+            return false;
+        }
+    }
+    true
+}
+
+fn gives_part(
+    view: View<'_>,
+    item: &Item,
+    it: &Impl,
+    declared: &Item,
+    index: usize,
+    part: &Part,
+) -> bool
+    requires { item.now.kind ≡ ItemKind.Impl it.now }
+    ensures { IsTrue result ↔ GivesPart (seen view) item.now declared.now index part.now }
+{
+    match *part {
+        Part::Type(_) => true,
+        Part::Witness(_) => has_witness_for(it.witnesses(), index),
+        Part::Family(id) => {
+            let Some(family) = view.find(id) else {
+                return false;
+            };
+            let inside = item.id().child(family.name());
+            !matches!(view.impl_shows(inside), Some(shown) if shown == id)
+                || matches!(
+                    view.find_a(Sort::Impl, inside),
+                    Some(hidden) if is_hidden_impl(view, item, declared, family, hidden)
+                )
+        }
+    }
+}
+
+fn has_witness_for(witnesses: &[(u32, Ty)], index: usize) -> bool
+    ensures { IsTrue result ↔ IsSome (find (λ it. eqb it.0 index) witnesses.now) }
+{
+    for it in witnesses {
+        if it.0 as usize == index {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_hidden_impl(
+    view: View<'_>,
+    outer: &Item,
+    declared: &Item,
+    family: &Item,
+    hidden: &Item,
+) -> bool
+    ensures {
+        IsTrue result ↔ IsHiddenImpl (seen view) outer.now declared.now family.now hidden.now
+    }
+{
+    let (count, inherited) = (parameter_count(hidden), parameter_count(outer));
+    lifetime_count(hidden) + lifetime_count(declared)
+        == lifetime_count(outer) + lifetime_count(family)
+        && count + parameter_count(declared) + 1 == inherited + parameter_count(family)
+        && ask_alike(hidden, 0, outer, 0, inherited)
+        && ask_alike(
+            hidden,
+            inherited,
+            family,
+            parameter_count(declared),
+            count.saturating_sub(inherited),
+        )
+}
+
+/// It asks nothing unless the trait is a family.
+fn is_inside_impl(view: View<'_>, hidden: &Item, header: Ty, family: &Item) -> bool
+    requires { Has hidden.now.table header }
+    ensures {
+        IsTrue result ↔ (
+          0 < family.now.generics.inherited
+          → IsInsideImpl (seen view) hidden.now header family.now)
+    }
+{
+    let Some(own) = family.generics().inherited().checked_sub(1) else {
+        return true;
+    };
+    let table = hidden.table();
+    if let Some(witness) = table.children_at(header).get(own as usize)
+        && let Head::Impl(id) = table.head_at(*witness)
+    {
+        return id.child(family.name()) == hidden.id();
+    }
+    false
+}
+
+fn show_parts(view: View<'_>, item: &Item, id: ItemId, witnesses: &[(u32, Ty)]) -> bool
+    requires { All (λ it. Has item.now.table it.1) witnesses.now }
+    ensures {
+        IsTrue result
+        ↔ All
+            (λ it.
+              IsSomeAnd (part_shows (seen view) id it.0) λ wanted.
+                shows (seen view) item.now.table item.now.generics it.1 ≡ Some wanted)
+            witnesses.now
+    }
+{
+    let at = In::new(view, item.table(), item.generics());
+    for it in witnesses {
+        if !matches!(view.part_shows(id, it.0), Some(wanted) if at.shows_this(it.1, wanted)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether each member has the generics of the trait's method with its name.
+pub fn fits_its_trait(view: View<'_>, item: &Item) -> bool
+    ensures { IsTrue result ↔ FitsItsTrait (seen view) item.now }
+{
+    if let Some(id) = view.impl_shows(item.id())
+        && let ItemKind::Impl(it) = item.kind()
+    {
+        return all_fit(view, item, id, it.members());
+    }
+    true
+}
+
+fn all_fit(view: View<'_>, item: &Item, trait_id: ItemId, members: &[ItemId]) -> bool
+    ensures {
+        IsTrue result
+        ↔ All
+            (λ own. IsSomeAnd ((seen view) own) λ member.
+              IfSome
+                ((seen view) (child_id trait_id (name_of member)))
+                (Overrides (seen view) item.now member))
+            members.now
+    }
+{
+    for it in members {
+        if !fits(view, item, trait_id, *it) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fits(view: View<'_>, item: &Item, trait_id: ItemId, own: ItemId) -> bool
+    ensures {
+        IsTrue result
+        ↔ IsSomeAnd ((seen view) own) λ member.
+          IfSome
+            ((seen view) (child_id trait_id (name_of member)))
+            (Overrides (seen view) item.now member)
+    }
+{
+    let Some(member) = view.find(own) else {
+        return false;
+    };
+    match view.find(trait_id.child(member.name())) {
+        Some(declared) => overrides(view, item, member, declared),
+        None => true,
+    }
+}
+
+fn overrides(view: View<'_>, item: &Item, member: &Item, declared: &Item) -> bool
+    ensures { IsTrue result ↔ Overrides (seen view) item.now member.now declared.now }
+{
+    let (own, other) = (
+        member.generics().inherited() as u64,
+        declared.generics().inherited() as u64,
+    );
+    extends(view, item, member)
+        && parameter_count(member) + other == parameter_count(declared) + own
+        && ask_alike(member, own, declared, other, parameter_count(member) - own)
+}

@@ -1,0 +1,426 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `Terms` keeps true.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Internal.Forming use IsFrom
+from Rattle.layout.specs.Internal.Functions use Denotes, Finds, IsRightIn
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.types use concrete-Concrete as Handles-Concrete
+from Rattle.limits.specs.TheConstants use MAX_EVALUATION_DEPTH
+from Rattle.mir.specs.Meaning use term_of
+pub from Rattle.specializer.specs.Internal.Terms.Ids use IsInside, IsPlaced, IsSpan, no_index
+from Rattle.specializer.specs.Internal.Terms.Meaning use
+    AreIn, Gives, Graph, Head, Mean, as_callee, bound_by, called, closed, has_meaning, has_record,
+    is_reduced, is_wrapper, meant, method_by, names_item, nothing, reduced, scalars, scope_at,
+    terms_at, value_in, valued
+from Rattle.specializer.specs.Internal.Terms.Offsets use HasOffset
+from Rattle.specializer.specs.Internal.Terms.Plain use Fits
+from Rattle.specializer.specs.Library use Lends
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.specs.Types.TermsFieldsLaidFound use Found
+from Rattle.specializer.specs.Types.TermsFieldsShapes use Shapes
+from Rattle.specializer.specs.Types.TermsOutput use Output
+from Rattle.specializer.types use
+    table-Span as Span, terms-Kind as Kind, terms-Node as Node, terms-Recipe as Recipe,
+    terms-fields-Bound as Bound, terms-fields-Shape as Shape, terms-fields-laid-Laid as Laid,
+    terms-fields-laid-Placed as Placed
+from Rattle.std_lemmas.specs.Maps use get
+from RattleLanguage.Options use all, is_some, traverse, ◌>>=◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, Declarations, Environment, concrete_type, lookup
+from RattleLanguage.Value use Callee
+from RattleLemmas.Options use IfSome
+from RattleSpecializer.Code use indices
+from RattleTables.Table use IsIn
+from native.Bool use eqb, eqb as nat_eq
+from native.List use drop, get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as Written-Option, none, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub within : {A : Type 0} → List A → Span → List A
+within items span = take span.len (drop span.start items)
+
+abbrev pub head_in : (arguments items : List ℕ) → Node → Head
+head_in arguments items node = record {
+  kind = node.kind;
+  payload = node.payload;
+  item = cond (names_item node.kind) (get_or items node.payload 0) 0;
+  arguments = within arguments node.arguments;
+  is_open = node.is_open;
+}
+
+mod _ (terms : Terms) where
+  abbrev pub head_of : Node → Head
+  head_of = head_in terms.arguments terms.items
+
+  abbrev pub graph_of : Graph
+  graph_of = map head_of terms.nodes
+
+  abbrev pub value_of : (term : ℕ) → Option Concrete
+  value_of = value_in closed graph_of
+
+  abbrev pub function_of : (term : ℕ) → Option Callee
+  function_of term = meant closed graph_of term >>= as_callee
+
+  -- A copy, or shared code, stands for the function that is its first argument.
+  abbrev pub callee_of : (term : ℕ) → Option Callee
+  callee_of term = get_elem? graph_of term >>= λ (head : Head).
+      cond (is_wrapper head.kind) (get_elem? head.arguments 0 >>= function_of) (function_of term)
+
+  abbrev pub HasRecord : (term : ℕ) → Type 0
+  HasRecord term =
+      (node : Node) × (get_elem? terms.nodes term ≡ some node)
+      × (has_record node.kind ≡ true)
+      × ¬ (node.memo ≡ no_index)
+
+  -- A call only names a callee that has a record.
+  abbrev pub recorded_callee : (term : ℕ) → Option Callee
+  recorded_callee term = get_elem? terms.nodes term >>= λ (node : Node).
+      cond (has_record node.kind) (cond (eqb node.memo no_index) none (callee_of term)) none
+
+-- ## The graph
+
+pub record IsFormed (graph : Graph) (term : ℕ) (head : Head) : Type 0 where
+  pub follows : (argument : ℕ) → IsIn argument head.arguments → argument < term
+  pub is_plain :
+      head.is_open ≡ false → (is_reduced head.kind ≡ false) × ¬ (head.kind ≡ Kind.Parameter)
+  pub means :
+      head.is_open ≡ false → has_meaning head.kind ≡ true → is_some (meant closed graph term) ≡ true
+  pub is_unbound : head.is_open ≡ true → meant closed graph term ≡ none
+
+pub record IsGraph (graph : Graph) : Type 0 where
+  pub each : (term : ℕ) (head : Head) → get_elem? graph term ≡ some head → IsFormed graph term head
+  pub has_scalars : (term : ℕ)
+      → term < length scalars
+      → get_elem? graph term
+        ≡ some (record {
+          kind = Kind.Scalar;
+          payload = term;
+          item = 0;
+          arguments = [];
+          is_open = false;
+        })
+  pub has_nothing :
+      get_elem? graph nothing
+      ≡ some (record { kind = Kind.Array; payload = 0; item = 0; arguments = []; is_open = true })
+
+abbrev pub HasKind : Graph → (term : ℕ) → (Kind → Type 0) → Type 0
+HasKind graph term P = (head : Head) × (get_elem? graph term ≡ some head) × P head.kind
+
+-- A function or a method evaluates to a function.
+abbrev pub KeepsSort : Graph → (term value : ℕ) → Type 0
+KeepsSort graph term value =
+    HasKind graph term (λ kind. (kind ≡ Kind.Function) ⊎ (kind ≡ Kind.Method))
+    → HasKind graph value λ kind. kind ≡ Kind.Function
+
+abbrev pub IsClosedFunction : Graph → (term : ℕ) → Type 0
+IsClosedFunction graph term =
+    (head : Head) × (get_elem? graph term ≡ some head)
+    × (head.kind ≡ Kind.Function)
+    × (head.is_open ≡ false)
+
+abbrev pub AreClosedFunctions : Graph → List ℕ → Type 0
+AreClosedFunctions graph terms = (term : ℕ) → IsIn term terms → IsClosedFunction graph term
+
+-- Each function among them has a record.
+abbrev pub AreFiled : Terms → List ℕ → Type 0
+AreFiled terms values =
+    (value : ℕ)
+    → IsIn value values
+    → HasKind (graph_of terms) value (λ kind. kind ≡ Kind.Function)
+    → HasRecord terms value
+
+abbrev pub HasBound : Graph → (term : ℕ) → Type 0
+HasBound graph term = is_some (bound_by graph term) ≡ true
+
+-- A function that evaluating gives has its arguments.
+abbrev pub IsGiven : Graph → (value : ℕ) → Type 0
+IsGiven graph value =
+    (value < length graph)
+    × (HasKind graph value (λ kind. kind ≡ Kind.Function) → HasBound graph value)
+
+-- ## Shapes
+
+pub record HasShape (shapes : Shapes) (term : ℕ) : Type 0 where
+  pub number : ℕ
+  pub shape : Shape
+  pub is_numbered : get_elem? shapes.numbers term ≡ some (Some number)
+  pub is_there : get_elem? shapes.all number ≡ some shape
+
+-- All the types that it holds by value have been looked into.
+abbrev pub IsBounded : Graph → Shapes → (term : ℕ) → Type 0
+IsBounded graph shapes term =
+    HasKind graph term (λ kind. kind ≡ Kind.Scalar)
+    ⊎ ((it : HasShape shapes term) × ¬ (it.shape.bound.height ≡ no_index))
+
+abbrev pub AreNumbered : Shapes → Type 0
+AreNumbered shapes =
+    (term number : ℕ)
+    → get_elem? shapes.numbers term ≡ some (Some number)
+    → (shape : Shape) × (get_elem? shapes.all number ≡ some shape) × (shape.owner ≡ term)
+
+abbrev pub FitsIf : Declarations → Graph → (term : ℕ) → Bound → Type 0
+FitsIf declarations graph term bound =
+    ¬ (bound.height ≡ no_index)
+    → ¬ (bound.room ≡ no_index)
+    → (ty : Concrete) → value_in closed graph term ≡ some ty
+    → Fits declarations bound.height bound.room ty
+
+abbrev pub holds_first : Kind → Bool
+holds_first Kind.MaybeUninit = true
+holds_first Kind.Array = true
+holds_first Kind.Simd = true
+holds_first _ = false
+
+-- ## What is remembered
+
+-- What is recalled for an instance holds at MIR's own depth only.
+abbrev pub Suits : Declarations → Graph → (stamp depth : ℕ) → Type 0
+Suits declarations graph stamp depth =
+    (head : Head)
+    → get_elem? graph stamp ≡ some head
+    → head.kind ≡ Kind.Function
+    → depth ≡ declarations.limits.max_type_depth
+
+mod _ (declarations : Declarations) (graph : Graph) where
+  abbrev pub GivesAt : (IsEnough : ℕ → Type 0) (stamp term value : ℕ) → Type 0
+  GivesAt IsEnough stamp term value =
+      (depth : ℕ) (arguments : List Concrete)
+      → IsEnough depth
+      → Suits declarations graph stamp depth
+      → bound_by graph stamp ≡ some arguments
+      → Gives (scope_at declarations depth arguments) graph term value
+
+  pub record ReducesAt (IsEnough : ℕ → Type 0) (head : Head) (value : ℕ) : Type 0 where
+    pub at : (depth : ℕ) (values : List Concrete)
+        → IsEnough depth
+        → traverse (value_in closed graph) head.arguments ≡ some values
+        → (value < length graph)
+          × (reduced declarations depth head values ≡ meant closed graph value)
+
+  pub record Remembers (term : ℕ) (node : Node) (head : Head) : Type 0 where
+    pub value :
+        ¬ (node.stamp ≡ no_index)
+        → (node.stamp < length graph)
+          × (node.value_effort.height < MAX_EVALUATION_DEPTH)
+          × GivesAt (λ depth. node.value_effort.height < depth) node.stamp term node.value
+          × (KeepsSort graph term node.value × IsGiven graph node.value)
+    pub reduces :
+        is_reduced node.kind ≡ true
+        → ¬ (node.memo ≡ no_index)
+        → (node.memo_effort.height < MAX_EVALUATION_DEPTH)
+          × ReducesAt (λ depth. node.memo_effort.height < depth) head node.memo
+          × (KeepsSort graph term node.memo × (HasBound graph term → IsGiven graph node.memo))
+
+  mod _ (arguments : List ℕ) where
+    pub record IsImplRecipe (id : ℕ) (recipe : Recipe) : Type 0 where
+      pub impl : Mir.Impl
+      pub is_declared : declarations.impls id ≡ some impl
+      pub count : recipe.parameter_count ≡ impl.generics.parameter_count
+      pub are_inside : IsSpan recipe.first arguments × IsSpan recipe.second arguments
+      pub parts : (depth : ℕ) (values : List Concrete)
+          → length values ≡ recipe.parameter_count
+          → Mean (scope_at declarations depth values) graph (within arguments recipe.first) (
+              map
+                (λ index. valued (lookup (terms_at declarations depth impl.generics values) index))
+                impl.parts)
+      pub methods : (depth : ℕ) (values : List Concrete)
+          → length values ≡ recipe.parameter_count
+          → Mean (scope_at declarations depth values) graph (within arguments recipe.second) (
+              map
+                (λ entry.
+                  called (
+                    method_by declarations
+                      (terms_at declarations depth impl.generics values)
+                      entry))
+                impl.methods)
+
+    abbrev pub AreVariants :
+        (generics : Mir.Generics) (values : List Concrete) → List Span → List (List Mir.Ty) → Type 0
+    AreVariants generics values spans variants =
+        let environment =
+          terms_at declarations declarations.limits.max_type_depth generics values in
+        (length spans ≡ length variants)
+        × ((index : ℕ) (span : Span) (fields : List Mir.Ty)
+            → get_elem? spans index ≡ some span
+            → get_elem? variants index ≡ some fields
+            → IsSpan span arguments
+              × Mean (scope_at declarations declarations.limits.max_type_depth values) graph
+                  (within arguments span)
+                  (map (λ ty. valued (concrete_type declarations.target environment ty)) fields))
+
+    mod _ (variants : List Span) where
+      -- The spans of its variants are `own`, in `variants`, and lie within `whole`.
+      pub record IsTypeRecipe (id count : ℕ) (own whole : Span) : Type 0 where
+        pub definition : Mir.TypeDefinition
+        pub is_declared : declarations.types id ≡ some definition
+        pub has_count : count ≡ definition.generics.parameter_count
+        pub is_inside : IsSpan own variants
+        pub has_length : own.len ≡ length definition.variants
+        pub whole_is_inside : IsSpan whole arguments × AreIn graph (within arguments whole)
+        pub are_parts : (span : Span)
+            → IsIn span (within variants own)
+            → (whole.start ≤ span.start) × (span.start + span.len ≤ whole.start + whole.len)
+        pub fields : (values : List Concrete)
+            → length values ≡ count
+            → AreVariants definition.generics values (within variants own) definition.variants
+
+      abbrev pub IsRecipe : (id : ℕ) → Recipe → Type 0
+      IsRecipe id recipe =
+          (recipe.is_type ≡ false → IsImplRecipe id recipe)
+          × (recipe.is_type ≡ true
+              → IsTypeRecipe id recipe.parameter_count recipe.first recipe.second)
+          × (recipe.is_plain ≡ true
+              → (definition : Mir.TypeDefinition) → declarations.types id ≡ some definition
+              → definition.repr ≡ Mir.default_repr)
+
+      pub record HasFields (shape : Shape) : Type 0 where
+        pub head : Head
+        pub has_head : get_elem? graph shape.owner ≡ some head
+        pub is_named : head.kind ≡ Kind.Named
+        pub recipe : IsTypeRecipe head.item (length head.arguments) shape.variants shape.declared
+        pub is_inside : IsSpan shape.fields arguments × (shape.fields.len ≡ shape.declared.len)
+        pub are_in : AreIn graph (within arguments shape.fields)
+        pub are_found :
+            (field : ℕ) → IsIn field (within arguments shape.fields) → ¬ (field ≡ no_index)
+        pub evaluated : (values : List Concrete)
+            → bound_by graph shape.owner ≡ some values
+            → (types : List Concrete) × (traverse
+                  (value_in (scope_at declarations declarations.limits.max_type_depth values) graph)
+                  (within arguments shape.declared)
+                ≡ some types)
+              × (traverse (value_in closed graph) (within arguments shape.fields) ≡ some types)
+
+      pub record IsComplete (shapes : Shapes) (shape : Shape) (head : Head) : Type 0 where
+        pub fields :
+            head.kind ≡ Kind.Named
+            → HasFields shape
+              × ((field : ℕ)
+                  → IsIn field (within arguments shape.fields)
+                  → IsBounded graph shapes field)
+        pub first : (inner : ℕ)
+            → holds_first head.kind ≡ true
+            → get_elem? head.arguments 0 ≡ some inner
+            → IsBounded graph shapes inner
+
+      pub record IsShape (shapes : Shapes) (layouts : Layouts) (shape : Shape) : Type 0 where
+        pub head : Head
+        pub has_owner : get_elem? graph shape.owner ≡ some head
+        pub fields : (shape.variants.len ≡ 0) ⊎ HasFields shape
+        pub is_complete : ¬ (shape.bound.height ≡ no_index) → IsComplete shapes shape head
+        pub handle : IfSome shape.handle λ it.
+            (ty : Concrete) × (value_in closed graph shape.owner ≡ some ty)
+            × Denotes layouts declarations it ty
+        pub fits : FitsIf declarations graph shape.owner shape.bound
+
+-- ## Handles
+
+pub record IsHandle (declarations : Declarations) (graph : Graph) (layouts : Layouts) (term : ℕ)
+    (handle : Handles-Concrete) : Type 0 where
+  pub value : Concrete
+  pub has_value : value_in closed graph term ≡ some value
+  pub denotes : Denotes layouts declarations handle value
+  pub is_from : IsFrom layouts handle
+
+abbrev pub AreHandles :
+    Declarations → Graph → Layouts → List (Written-Option Handles-Concrete) → Type 0
+AreHandles declarations graph layouts handles =
+    (term : ℕ) (handle : Handles-Concrete)
+    → get_elem? handles term ≡ some (Some handle)
+    → IsHandle declarations graph layouts term handle
+
+pub record IsLaid (declarations : Declarations) (graph : Graph) (layouts : Layouts) (it : Laid)
+    : Type 0 where
+  pub value : Concrete
+  pub has_value : value_in closed graph it.ty ≡ some value
+  pub handle : Handles-Concrete
+  pub denotes : Denotes layouts declarations handle value
+  pub finds : Finds layouts handle it.id
+
+pub record IsOffset (declarations : Declarations) (graph : Graph) (it : Placed) : Type 0 where
+  pub value : Concrete
+  pub has_value : value_in closed graph it.ty ≡ some value
+  pub has_offset : HasOffset declarations value it.variant it.index it.offset
+
+abbrev pub EachFound : {A : Type 0} → (A → Type 0) → List (Written-Option A) → Type 0
+EachFound {A} P all = (number : ℕ) (it : A) → get_elem? all number ≡ some (Some it) → P it
+
+abbrev pub AreLaid : Declarations → Graph → Layouts → Found → Type 0
+AreLaid declarations graph layouts all =
+    EachFound (IsLaid declarations graph layouts) all.shapes
+    × EachFound (IsOffset declarations graph) all.fields
+
+-- ## The output
+
+abbrev pub output_values : Declarations → Output → Environment
+output_values declarations output =
+    terms_at declarations declarations.limits.max_type_depth
+      (record { parameter_count = 0; terms = map term_of output.terms }) []
+
+pub record IsWritten (declarations : Declarations) (graph : Graph) (output : Output)
+    (term index : ℕ) : Type 0 where
+  pub value : Concrete
+  pub has_value : value_in closed graph term ≡ some value
+  pub is_there : lookup (output_values declarations output) index ≡ some value
+
+pub record IsOutput (declarations : Declarations) (graph : Graph) (output : Output) : Type 0 where
+  pub have_values : all is_some (output_values declarations output) ≡ true
+  pub each : (term index : ℕ)
+      → get_elem? output.indices term ≡ some index
+      → ¬ (index ≡ no_index)
+      → IsWritten declarations graph output term index
+
+abbrev pub AreListed : Output → Type 0
+AreListed output =
+    (term index : ℕ)
+    → get_elem? output.indices term ≡ some index
+    → ¬ (index ≡ no_index)
+    → IsIn term output.written
+
+-- No item has two numbers.
+abbrev pub FindsItems : Terms → Type 0
+FindsItems terms =
+    (id item : ℕ)
+    → get_elem? terms.items item ≡ some id
+    → get nat_eq terms.item_numbers id ≡ Some item
+
+-- ## The table
+
+pub record IsTable (declarations : Declarations) (terms : Terms) : Type 0 where
+  pub lists : Lends terms.noted.library declarations
+  pub are_placed : (node : Node) → IsIn node terms.nodes → IsPlaced terms.arguments terms.items node
+  pub is_graph : IsGraph (graph_of terms)
+  pub remembers : (term : ℕ) (node : Node)
+      → get_elem? terms.nodes term ≡ some node
+      → Remembers declarations (graph_of terms) term node (head_of terms node)
+  pub recipes : (item : ℕ) (recipe : Recipe)
+      → get_elem? terms.recipes item ≡ some (Some recipe)
+      → (item < length terms.items)
+        × IsRecipe declarations
+            (graph_of terms)
+            terms.arguments terms.variants
+            (get_or terms.items item 0)
+            recipe
+  pub numbers : (id item : ℕ)
+      → get nat_eq terms.item_numbers id ≡ Some item
+      → get_elem? terms.items item ≡ some id
+  pub finds : FindsItems terms
+  pub are_numbered : AreNumbered terms.shapes
+  pub shapes : (shape : Shape)
+      → IsIn shape terms.shapes.all
+      → IsShape declarations
+          (graph_of terms)
+          terms.arguments terms.variants terms.shapes terms.layouts shape
+  pub can_load : IsRightIn terms.layouts declarations
+  pub handles : AreHandles declarations (graph_of terms) terms.layouts terms.handles
+  pub laid : AreLaid declarations (graph_of terms) terms.layouts terms.laid
+  pub output : AreListed terms.output
+
+abbrev pub HasNoCallee : Terms → Type 0
+HasNoCallee terms =
+    (term : ℕ) (node : Node) → get_elem? terms.nodes term ≡ some node → has_record node.kind ≡ false

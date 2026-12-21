@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How reads and writes compose.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Internal.Parser use
+    Bytes, Parser, Raw, Reads, Writes, byte, counted_bytes, empty_raw, four_bytes, items, list,
+    one_of, raw, raw_after, return, take_bytes, u32, u32_after, u64, variant, ◌>>=◌
+from Rattle.mir.specs.Internal.Shape use has_u32, u32_shrinks
+from RattleLemmas.Digits use from_le_bytes, to_le_bytes
+from RattleLemmas.Proofs.Digits use
+    from_le_bytes-to_le_bytes, from_le_bytes-to_le_bytes as from_le_bytes-to_le_bytes_8
+from RattleLemmas.Tests use IsTrue
+from RattleLemmas.Widths use w32, w32 as the-w32, w64, w64 as the-w64
+from native.Bool use eqb
+from native.List use drop, length, take
+from std.Bool use cond
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌≡◌
+
+pub take-length : (xs ys : Bytes) → take (length xs) (xs ++ ys) ≡ xs
+take-length [] ys = refl
+take-length (x ∷ xs) ys = ap (x ∷◌) (take-length xs ys)
+
+pub drop-length : (xs ys : Bytes) → drop (length xs) (xs ++ ys) ≡ ys
+drop-length [] ys = refl
+drop-length (x ∷ xs) ys = drop-length xs ys
+
+pub byte-drop : (input : Bytes) → (byte.run input).1 ≡ drop 1 input
+unfolding byte
+byte-drop [] = refl
+byte-drop (_ ∷ _) = refl
+
+pub u32_takes_a_byte :
+    (input : Bytes) → IsTrue (has_u32 input) → length (u32.run input).1 < length input
+unfolding has_u32
+u32_takes_a_byte [] never = absurd (grind_qf only never)
+u32_takes_a_byte (first ∷ rest) _ = omega (u32_shrinks first rest)
+
+parts_fit : (n : ℕ) (bytes : Bytes) → length (take n bytes) + length (drop n bytes) ≤ length bytes
+parts_fit zero _ = omega
+parts_fit (suc _) [] = omega
+parts_fit (suc n) (_ ∷ rest) = omega (parts_fit n rest)
+
+pub counted_is_inside : (input : Bytes)
+    → length (counted_bytes.run input).0 + length (counted_bytes.run input).1 ≤ length input
+unfolding counted_bytes take_bytes ◌>>=◌
+counted_is_inside input =
+    let (count, rest) = four_bytes.run input in
+    omega (four_bytes.shrinks input, parts_fit count rest)
+
+pub Writes-take_bytes : (bytes : Bytes) {old new : Bytes}
+    → new ≡ old ++ bytes
+    → Writes (take_bytes (length bytes)) bytes old new
+unfolding take_bytes
+Writes-take_bytes bytes appends = record {
+  written = bytes;
+  appends = appends;
+  reads_back = λ rest. rw (take-length, drop-length);
+}
+
+pub Writes-byte : (value : ℕ) {old new : Bytes} → new ≡ old ++ [ value ] → Writes byte value old new
+unfolding byte
+Writes-byte value appends = record {
+  written = [ value ];
+  appends = appends;
+  reads_back = λ _. refl;
+}
+
+mod _ {A : Type 0} {old new : Bytes} where
+  unfolding return ◌>>=◌ one_of
+
+  pub Writes-return : {a b : A} → old ≡ new → a ≡ b → Writes (return a) b old new
+  Writes-return unchanged same = record {
+    written = [];
+    appends = rw (append-nil, unchanged);
+    reads_back = λ _. rw same;
+  }
+
+  pub Writes-bind :
+      {B : Type 0} {first : Parser B} (next : B → Parser A) {a : A} {b : B} {middle : Bytes}
+      → Writes first b old middle
+      → Writes (next b) a middle new
+      → Writes (first >>= next) a old new
+  Writes-bind next x y = record {
+    written = x.written ++ y.written;
+    appends = cc (x.appends, y.appends, append_assoc old x.written y.written);
+    reads_back = λ rest. rw (append_assoc, x.reads_back (y.written ++ rest)) (y.reads_back rest);
+  }
+
+  pub Writes-one_of :
+      (first : Parser A) (others : List (Parser A)) {a : A} {tag : ℕ} {middle : Bytes}
+      → Writes byte tag old middle
+      → Writes (variant tag 1 first others) a middle new
+      → Writes (one_of first others) a old new
+  Writes-one_of first others x y = Writes-bind (λ tag. variant tag 1 first others) x y
+
+pub Writes-same : {A : Type 0} {parser : Parser A} {a : A} (b : A) {old new : Bytes}
+    → Writes parser a old new
+    → a ≡ b
+    → Writes parser b old new
+Writes-same _ writes same = rw (← same) writes
+
+pub ruleset writing = (Writes-return, Writes-bind, Writes-one_of, sym)
+
+-- Unfolding this lets a read be proved by computation.
+unfoldable pub reading : Unit {0}
+unfolding return ◌>>=◌ one_of
+reading = tt
+
+pub Writes-four_bytes : (n : ℕ) {old new : Bytes}
+    → n < 2 ^ 32
+    → new ≡ old ++ to_le_bytes w32 n
+    → Writes four_bytes n old new
+unfolding four_bytes
+Writes-four_bytes n fits appends =
+    Writes-bind (λ bytes. return (from_le_bytes w32 bytes))
+      (Writes-take_bytes (to_le_bytes w32 n) appends)
+      (Writes-return refl (from_le_bytes-to_le_bytes the-w32 n fits))
+
+pub u32_after-small : (n : ℕ) → n < 255 → u32_after n ≡ return n
+u32_after-small n small = grind
+
+pub Writes-u32-small :
+    (n : ℕ) {old new : Bytes} → n < 255 → Writes byte n old new → Writes u32 n old new
+unfolding u32
+Writes-u32-small n {old} {new} small writes =
+    let rest : Writes (u32_after n) n new new =
+      rw (u32_after-small n small) (Writes-return refl refl) in
+    Writes-bind u32_after writes rest
+
+pub Writes-u32-long : (n : ℕ) {old middle new : Bytes}
+    → n < 2 ^ 32
+    → Writes byte 255 old middle
+    → new ≡ middle ++ to_le_bytes w32 n
+    → Writes u32 n old new
+unfolding u32
+Writes-u32-long n fits marks appends =
+    Writes-bind u32_after marks (Writes-four_bytes n fits appends)
+
+pub Writes-u64 :
+    (n : ℕ) {old new : Bytes} → n < 2 ^ 64 → new ≡ old ++ to_le_bytes w64 n → Writes u64 n old new
+unfolding u64
+Writes-u64 n fits appends =
+    Writes-bind (λ bytes. return (from_le_bytes w64 bytes))
+      (Writes-take_bytes (to_le_bytes w64 n) appends)
+      (Writes-return refl (from_le_bytes-to_le_bytes_8 the-w64 n fits))
+
+pub Writes-counted_bytes : (bytes : Bytes) {old new : Bytes}
+    → length bytes < 2 ^ 32
+    → new ≡ (old ++ to_le_bytes w32 (length bytes)) ++ bytes
+    → Writes counted_bytes bytes old new
+unfolding counted_bytes
+Writes-counted_bytes bytes fits appends =
+    Writes-bind take_bytes (Writes-four_bytes (length bytes) fits refl)
+      (Writes-take_bytes bytes appends)
+
+pub Writes-raw : (packed : Raw) {old middle new : Bytes}
+    → Writes u32 (suc packed.count) old middle
+    → Writes counted_bytes packed.bytes middle new
+    → Writes raw packed old new
+unfolding raw
+Writes-raw packed {old} {middle} {new} count bytes =
+    let rest : Writes (raw_after (suc packed.count)) packed middle new = search writing in
+    Writes-bind raw_after count rest
+
+pub Writes-raw-empty : {old new : Bytes} → Writes byte 0 old new → Writes raw empty_raw old new
+unfolding raw
+Writes-raw-empty writes =
+    Writes-bind raw_after (Writes-u32-small 0 omega writes) (Writes-return refl refl)
+
+pub is_nil : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
+is_nil [] _ = refl
+is_nil (first ∷ rest) empty =
+    let impossible : 1 ≡ 0 = omega in ap (λ n. cond (eqb n 0) [] (first ∷ rest)) impossible
+
+pub is_empty_raw : (packed : Raw) → packed.count ≡ 0 → length packed.bytes ≡ 0 → packed ≡ empty_raw
+is_empty_raw packed none empty =
+    let whole : (count : ℕ) (bytes : Bytes) → Raw =
+      λ count bytes. record { count = count; bytes = bytes } in
+    let same : whole packed.count packed.bytes ≡ empty_raw = rw (none, is_nil packed.bytes empty) in
+    same
+
+pub Writes-list : {A : Type 0} (element : Parser A) {packed : Raw} {xs : List A} {old new : Bytes}
+    → Writes raw packed old new
+    → items element packed ≡ xs
+    → Writes (list element) xs old new
+unfolding list
+Writes-list element writes same = search writing

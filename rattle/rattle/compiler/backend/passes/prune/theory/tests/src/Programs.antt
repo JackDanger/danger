@@ -1,0 +1,204 @@
+-- A program that reaches functions in every way, and what passes make of it.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, all_code, link
+from RattleLanguage.Options use without
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Body, Function, FunctionRef, Impl, Rvalue, Statement, Static, Term, ThreadLocal, Ty,
+    TypeDefinition, default_repr, u8, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use scalar
+from RattleLinux.SystemCalls use linux_calls
+from RattleMirOptimizerTests.Returning use some_config, usual_limits
+from RattlePruning.Pruned use starting_at
+from native.Bool use eqb
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+
+abbrev pub byte_type : Ty
+byte_type = Ty.int u8
+
+abbrev pub linked : CrateCode → Program
+linked code = link x86_64 usual_limits linux_calls [ code ]
+
+abbrev pub usual : CrateCode → Source
+usual code = starting_at some_config (linked code) 0 (scalar byte_type)
+
+abbrev pub function_with : (count : ℕ) → List Term → (variables : List Ty) → Body → Function
+function_with count terms variables body = record {
+  generics = record { parameter_count = count; terms = terms };
+  parameters = [];
+  result = byte_type;
+  variables = variables;
+  body = body;
+}
+
+abbrev pub giving : ℕ → Function
+giving n = function_with 0 [] [] (Mir.return (Mir.constant byte_type n) ⨾ Mir.skip)
+
+abbrev pub forwarding : (count : ℕ) → FunctionRef → Function
+forwarding count callee =
+    function_with count [] [ byte_type ]
+      (Statement.call 0 callee [] ⨾ Mir.return (Mir.copy 0) ⨾ Mir.skip)
+
+abbrev pub add_part : Statement
+add_part = Mir.assign 0 (Mir.binary (Mir.add Mir.wrapping) byte_type (Mir.copy 0) (Mir.copy 1))
+
+abbrev pub adding : FunctionRef → Body → Body
+adding callee rest = Statement.call 1 callee [] ⨾ add_part ⨾ rest
+
+abbrev pub by_pointer : Body
+by_pointer =
+    Mir.assign 2 (Mir.function_pointer (Mir.function 4 []))
+    ⨾ adding (Mir.indirect (Mir.copy 2))
+        (adding (Mir.function 5 [ Mir.known 0 ]) (Mir.return (Mir.copy 0) ⨾ Mir.skip))
+
+abbrev pub by_loading : Body
+by_loading =
+    Mir.assign 2 (Rvalue.load (Mir.deref (Mir.copy 2) Mir.non_null))
+    ⨾ adding (Mir.indirect (Mir.copy 2)) by_pointer
+
+abbrev pub by_static : Body
+by_static = Mir.assign 2 (Mir.static_pointer 40) ⨾ by_loading
+
+abbrev pub by_table : Body
+by_table =
+    Mir.assign 2 (Mir.table_pointer 0)
+    ⨾ adding (Mir.method (Mir.from_table (Mir.copy 2)) 5 1 []) by_static
+
+-- It returns 7, the sum of a field, two methods, two function pointers and a generic function.
+abbrev pub main : Function
+main =
+    function_with 0 [ Mir.impl_term 10 [] ] [ byte_type, byte_type, Mir.non_null, Mir.named 20 ] (
+      Mir.assign 3 (Mir.construct (Mir.named 20) 0 [ Mir.constant byte_type 1 ])
+      ⨾ Mir.assign 0 (Mir.extract (Mir.copy 3) 0 0)
+      ⨾ adding (Mir.method (Mir.known 0) 5 0 []) by_table)
+
+-- Nothing calls it. It names what else is dropped.
+abbrev pub dead : Function
+dead = function_with 0 [ Mir.impl_term 11 [] ] [ byte_type, Mir.non_null, Mir.named 21 ] (
+    Mir.assign 1 (Mir.thread_local_pointer 30)
+    ⨾ Mir.assign 1 (Mir.static_pointer 41)
+    ⨾ Statement.call 0 (Mir.method (Mir.known 0) 5 0 []) []
+    ⨾ Mir.return (Mir.copy 0)
+    ⨾ Mir.skip)
+
+abbrev pub with_methods : List (ℕ × List ℕ) → Impl
+with_methods methods = record {
+  trait = 5;
+  generics = record { parameter_count = 0; terms = [] };
+  parts = [];
+  constants = [];
+  methods = methods;
+}
+
+abbrev pub one_byte : TypeDefinition
+one_byte = record {
+  generics = record { parameter_count = 0; terms = [] };
+  variants = [ [ byte_type ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev pub pointing_to : (id function : ℕ) → Static
+pointing_to id function = record {
+  id = id;
+  terms = [];
+  type = Mir.non_null;
+  initial = Mir.function_constant function [];
+  writable = false;
+}
+
+abbrev pub local_byte : ThreadLocal
+local_byte = record { terms = []; type = byte_type }
+
+abbrev pub called : List (ℕ × Function)
+called = [
+  (0, main),
+  (1, giving 1),
+  (2, giving 2),
+  (3, giving 1),
+  (4, giving 1),
+  (5, forwarding 1 (Mir.method (Mir.known 0) 5 0 [])),
+]
+
+-- What the pass keeps. Function 6 is a method that nothing calls, and 8 is in a static that nothing reads.
+abbrev pub kept : CrateCode
+kept = record {
+  types = [ (20, one_byte) ];
+  impls = [ (10, with_methods [ (1, []), (2, []), (6, []) ]) ];
+  functions = called ++ [ (6, giving 6), (8, giving 8) ];
+  statics = [ pointing_to 40 3, pointing_to 41 8 ];
+  thread_locals = [];
+}
+
+abbrev pub whole : CrateCode
+whole = record kept {
+  types = kept.types ++ [ (21, one_byte) ];
+  impls = kept.impls ++ [ (11, with_methods [ (7, []), (7, []), (7, []) ]) ];
+  functions = kept.functions ++ [ (7, giving 7), (9, dead) ];
+  thread_locals = [ (30, local_byte) ];
+}
+
+-- ## Wrong passes
+
+abbrev pub without_function : ℕ → CrateCode
+without_function id = record kept {
+  functions = without (λ (it : ℕ × Function). eqb it.0 id) kept.functions;
+}
+
+abbrev pub without_impls : CrateCode
+without_impls = record kept { impls = [] }
+
+abbrev pub without_types : CrateCode
+without_types = record kept { types = [] }
+
+abbrev pub with_main : Body → CrateCode
+with_main body = record kept { functions = (0, function_with 0 [] [] body) ∷ kept.functions }
+
+abbrev pub aborting : CrateCode
+aborting = with_main (Mir.abort Mir.user_abort ⨾ Mir.skip)
+
+abbrev pub spinning : CrateCode
+spinning = with_main (Mir.loop Mir.skip ⨾ Mir.skip)
+
+abbrev pub with_dead_main : CrateCode
+with_dead_main = record kept { functions = kept.functions ++ [ (0, dead) ] }
+
+abbrev pub with_broken_method : CrateCode
+with_broken_method = record kept {
+  functions = called ++ [ (6, forwarding 0 (Mir.function 99 [])), (8, giving 8) ];
+}
+
+-- ## A program of functions only
+
+abbrev pub small_kept : List (ℕ × Function)
+small_kept = [ (0, forwarding 0 (Mir.function 1 [])), (1, giving 7) ]
+
+abbrev pub small : List (ℕ × Function)
+small = small_kept ++ [ (2, forwarding 0 (Mir.function 2 [])) ]
+
+-- ## A program that needs a static only for its addresses
+
+-- It faults if it is given nearly every address.
+abbrev pub greedy : Function
+greedy = function_with 0 [] [ Mir.raw_pointer, Ty.bool ] (
+    Mir.assign 0 (Mir.intrinsic Mir.map_pages [ Mir.constant Mir.usize (2 ^ 64 - 8192) ])
+    ⨾ Mir.assign 1 (Mir.binary Mir.eq Mir.raw_pointer (Mir.copy 0) (Mir.constant Mir.raw_pointer 0))
+    ⨾ Statement.cond (Mir.copy 1) (Mir.return (Mir.constant byte_type 7) ⨾ Mir.skip)
+        (Mir.unreachable ⨾ Mir.skip)
+    ⨾ Mir.skip)
+
+abbrev pub two_pages : Static
+two_pages =
+    let ty = Mir.maybe_uninit (Mir.array byte_type 8192) in
+    record { id = 40; terms = []; type = ty; initial = Mir.scalar_constant ty 0; writable = false }
+
+abbrev pub without_static : CrateCode
+without_static = record (all_code []) { functions = [ (0, greedy) ] }
+
+abbrev pub with_static : CrateCode
+with_static = record without_static { statics = [ two_pages ] }

@@ -1,0 +1,570 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Where the frame stands and where the stack has been checked, and the check of such a plan.
+
+ghost { use Rattle.o3_emission.specs.Rewritten as spec };
+ghost { from Rattle.o3_emission.specs.Stances use flows as spec_flows };
+ghost {
+  from Rattle.o3_emit.specs.Planned use
+    FitsHere, Follows, IsPlanned, IsSound, Loads, MayCall, MayOperate, MayPop, MayPush, MaySwitch,
+    NeverReturnsTo, StacksWell, Stores, closes_at, is_clearing as spec_is_clearing,
+    is_closing as spec_is_closing, is_exit, label_at, mark_at, need_of, stance_of
+};
+ghost { from Rattle.o3_graph.specs.Meaning use action_of, callee_of };
+ghost { from Rattle.x64_layout_theory.specs.Laid use Each };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsFalse, IsTrue };
+ghost { from native.List use get_elem? as get_elem__ };
+ghost { from std.Option use some };
+
+use crate::convention::row;
+use crate::shift::{RED_ZONE, can_shift, names_rsp};
+use ids::{FnId, Label};
+use low_func::regs::Locs;
+use machine::{Size, Width};
+use o3_graph::{Graph, Target};
+use object::{Runtime, Symbol};
+use x64::{AluOp, Coding, Imm, Inst, Mem, Op, RSP, Rm};
+use x64_asm::Item;
+
+/// The stack has room below its limit for the runtime. A function may use this much before it
+/// checks.
+pub const UNCHECKED_SIZE: u32 = 3072;
+
+/// What a call needs of the stack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// It is written in line.
+    Nothing,
+    /// It ends the process.
+    Trap,
+    /// A function, which may find too little stack as it starts.
+    Function,
+    /// A routine, which counts on the room below the limit.
+    Routine,
+}
+
+/// Where the stack pointer is.
+#[derive(Clone, Copy)]
+pub enum Stance {
+    /// Below the frame.
+    Framed,
+    /// Where it was at the entry.
+    Bare,
+    Either,
+    /// This far above its place below the frame, in a run of pushes or pops.
+    Stacking { is_popping: bool, height: u32 },
+}
+
+/// What holds on each way to an item.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    pub stance: Stance,
+    pub is_checked: bool,
+}
+
+/// The marks of a label's item and of the next.
+#[derive(Clone, Copy)]
+pub struct Marks {
+    pub here: Mark,
+    pub next: Mark,
+}
+
+#[derive(Drop)]
+pub struct Plan {
+    /// The function checks the stack as it starts.
+    pub is_checked: bool,
+    /// By item. The items after these are framed.
+    pub marks: Vec<Mark>,
+    /// By label.
+    pub labels: Vec<Marks>,
+}
+
+/// What the frame holds below the registers' cells.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub size: u32,
+    pub outgoing: u32,
+    pub area: u32,
+}
+
+impl Plan {
+    pub fn mark(&self, item: usize) -> Mark
+        ensures { result ≡ mark_at self.now item }
+    {
+        match self.marks.get(item) {
+            Some(mark) => *mark,
+            None => Mark {
+                stance: Stance::Framed,
+                is_checked: self.is_checked,
+            },
+        }
+    }
+
+    fn label(&self, label: Label) -> Option<Marks>
+        ensures { IfSome result λ it. it ≡ label_at self.now label.id }
+    {
+        self.labels.get(label.id as usize).copied()
+    }
+}
+
+fn need_for(target: Target) -> Need
+    ensures { result ≡ need_of (action_of target) }
+{
+    match target {
+        Target::Symbol(Symbol::Runtime(Runtime::Panic | Runtime::Overflow)) => Need::Trap,
+        Target::Symbol(Symbol::Function(_)) | Target::Descriptor | Target::Code => Need::Function,
+        Target::Symbol(_) => Need::Routine,
+        _ => Need::Nothing,
+    }
+}
+
+pub fn need(graph: &Graph, id: FnId) -> Need
+    ensures { result ≡ need_of (callee_of graph.now id.id).action }
+{
+    match row(graph, id) {
+        Some(callee) => need_for(callee.target),
+        None => Need::Nothing,
+    }
+}
+
+/// Whether the first item takes the whole of a small frame. A larger one is checked before it is
+/// taken, so that `rsp` stays within a page of the limit, where a signal's handler would write.
+pub fn takes_frame(items: &[Item], size: u32) -> bool
+    ensures { IsTrue result → spec.TakesFrame items.now size }
+{
+    let Some(
+        Item::Inst {
+            inst: Inst::Op {
+                coding: Coding::Plain,
+                op: Op::AluImm {
+                    op: AluOp::Sub,
+                    dst: Rm::Reg { reg },
+                    imm: Imm::I64 { value },
+                },
+            },
+        },
+    ) = items.first()
+    else {
+        return false;
+    };
+    size <= UNCHECKED_SIZE && reg.n == RSP.n && *value > 0 && *value as i64 + 8 == size as i64
+}
+
+pub fn raises_rsp(op: Op) -> bool
+    ensures { result ≡ spec.raises_rsp op }
+{
+    match op {
+        Op::AluImm {
+            op: AluOp::Add,
+            dst: Rm::Reg { reg },
+            ..
+        } => reg.n == RSP.n,
+        _ => false,
+    }
+}
+
+fn comes_back(graph: &Graph, item: &Item) -> bool
+    ensures { IsFalse result → NeverReturnsTo graph.now item.now }
+{
+    match item {
+        Item::Call { callee } | Item::CallVia { callee } => {
+            matches!(need(graph, *callee), Need::Function | Need::Routine)
+        }
+        _ => false,
+    }
+}
+
+/// The frame stands throughout, and a function that calls checks as it starts.
+pub fn prompt(graph: &Graph, items: &[Item], frame: Frame) -> Plan
+    requires { Each spec.SparesReserved items.now }
+    ensures { IsPlanned graph.now items.now frame result }
+{
+    let mut is_checked = frame.size > UNCHECKED_SIZE;
+    for item in items {
+        is_checked = is_checked || comes_back(graph, item);
+    }
+    Plan {
+        is_checked,
+        marks: Vec::new(),
+        labels: Vec::new(),
+    }
+}
+
+fn flows(from: Stance, to: Stance) -> bool
+    ensures { result ≡ spec_flows (stance_of from) (stance_of to) }
+{
+    match (from, to) {
+        (Stance::Stacking { .. }, _) => false,
+        (_, Stance::Either) | (Stance::Framed, Stance::Framed) | (Stance::Bare, Stance::Bare) => {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn follows(from: Mark, to: Mark) -> bool
+    ensures { IsTrue result → Follows from to }
+{
+    flows(from.stance, to.stance) && (from.is_checked || !to.is_checked)
+}
+
+fn is_same(first: Mark, second: Mark) -> bool
+    ensures { IsTrue result → first ≡ second }
+{
+    let same_stance = matches!(
+        (first.stance, second.stance),
+        (Stance::Framed, Stance::Framed)
+            | (Stance::Bare, Stance::Bare)
+            | (Stance::Either, Stance::Either)
+    );
+    same_stance && first.is_checked == second.is_checked
+}
+
+fn may_switch(from: Stance, to: Stance, size: u32) -> bool
+    ensures { IsTrue result → MaySwitch size from to }
+{
+    match (from, to) {
+        (Stance::Framed, Stance::Bare) => size <= RED_ZONE + 8,
+        (Stance::Bare, Stance::Framed) => true,
+        _ => flows(from, to),
+    }
+}
+
+fn reaches(plan: &Plan, from: Mark, to: Label) -> bool
+    ensures { IsTrue result → Follows from (label_at plan.now to.id).here }
+{
+    match plan.label(to) {
+        Some(marks) => follows(from, marks.here),
+        None => false,
+    }
+}
+
+fn may_call(need: Need, here: Mark, next: Mark, size: u32) -> bool
+    ensures { IsTrue result → MayCall size need here next }
+{
+    let is_framed = matches!(here.stance, Stance::Framed);
+    match need {
+        Need::Nothing => follows(here, next),
+        Need::Trap => true,
+        Need::Function => is_framed && may_switch(here.stance, next.stance, size),
+        Need::Routine => is_framed && here.is_checked && may_switch(here.stance, next.stance, size),
+    }
+}
+
+fn closes(op: Op, size: u32) -> bool
+    ensures { IsTrue result → spec.Closes size op }
+{
+    match op {
+        Op::AluImm {
+            op: AluOp::Add,
+            dst: Rm::Reg { reg },
+            imm: Imm::I64 { value },
+        } => reg.n == RSP.n && value > 0 && value as i64 + 8 == size as i64,
+        _ => false,
+    }
+}
+
+fn leaves(item: &Item) -> bool
+    ensures { result ≡ is_exit (some item.now) }
+{
+    matches!(item, Item::Inst { inst: Inst::Ret } | Item::Tail { .. })
+}
+
+fn exits(items: &[Item], index: usize) -> bool
+    ensures { IsTrue result → is_exit (get_elem__ items.now index) ≡ true }
+{
+    index < items.len() && leaves(&items[index])
+}
+
+fn unmakes(item: &Item) -> bool
+    ensures { result ≡ spec_is_closing (some item.now) }
+{
+    match item {
+        Item::Inst {
+            inst: Inst::Op { op, .. },
+        } => raises_rsp(*op),
+        _ => false,
+    }
+}
+
+fn is_closing(items: &[Item], index: usize) -> bool
+    ensures { IsTrue result → spec_is_closing (get_elem__ items.now index) ≡ true }
+{
+    index < items.len() && unmakes(&items[index])
+}
+
+fn clears(item: &Item) -> bool
+    ensures { result ≡ spec_is_clearing (some item.now) }
+{
+    matches!(
+        item,
+        Item::Inst {
+            inst: Inst::Vzeroupper
+        }
+    )
+}
+
+fn is_clearing(items: &[Item], index: usize) -> bool
+    ensures { IsTrue result → spec_is_clearing (get_elem__ items.now index) ≡ true }
+{
+    index < items.len() && clears(&items[index])
+}
+
+/// Whether the code unmakes the frame here, perhaps after it clears the upper halves.
+fn closes_from(items: &[Item], index: usize) -> bool
+    requires { index < 2 ^ 63 + 1 }
+    ensures { IsTrue result → closes_at items.now index }
+{
+    if is_closing(items, index) {
+        return true;
+    }
+    is_clearing(items, index) && is_closing(items, index + 1)
+}
+
+/// How far above the stack pointer the operation loads a whole register from.
+pub fn loaded_from(op: Op) -> Option<u32>
+    ensures { IfSome result λ distance. Loads op distance × distance < 2 ^ 31 }
+{
+    match op {
+        Op::Mov {
+            s: Size::S64,
+            dst,
+            src: Rm::Mem {
+                mem: Mem::Base { base, disp },
+            },
+        } if base.n == RSP.n && dst.n != RSP.n && disp >= 0 => Some(disp as u32),
+        _ => None,
+    }
+}
+
+pub fn stored_to(op: Op) -> Option<u32>
+    ensures { IfSome result λ distance. Stores op distance × distance < 2 ^ 31 }
+{
+    match op {
+        Op::Store {
+            w: Width::W64,
+            dst: Mem::Base { base, disp },
+            src,
+        } if base.n == RSP.n && src.n != RSP.n && disp >= 0 => Some(disp as u32),
+        _ => None,
+    }
+}
+
+fn may_pop(items: &[Item], index: usize, distance: u32, here: Mark, next: Mark, size: u32) -> bool
+    requires { index < 2 ^ 63 × distance < 2 ^ 31 }
+    ensures { IsTrue result → MayPop size distance here next (closes_at items.now (index + 1)) }
+{
+    if next.is_checked && !here.is_checked {
+        return false;
+    }
+    match next.stance {
+        Stance::Stacking {
+            is_popping: true,
+            height,
+        } => height == distance + 8,
+        Stance::Bare => distance + 16 == size && closes_from(items, index + 1),
+        _ => false,
+    }
+}
+
+fn may_push(op: Op, from: u32, here: Mark, next: Mark) -> bool
+    ensures { IsTrue result → MayPush op from here next }
+{
+    let Some(distance) = stored_to(op) else {
+        return false;
+    };
+    if distance + 8 != from || (next.is_checked && !here.is_checked) {
+        return false;
+    }
+    match next.stance {
+        Stance::Stacking {
+            is_popping: false,
+            height,
+        } => height == distance,
+        Stance::Framed => true,
+        _ => false,
+    }
+}
+
+fn may_operate(
+    items: &[Item],
+    index: usize,
+    op: Op,
+    here: Mark,
+    next: Mark,
+    size: u32,
+    named: &mut Locs,
+) -> bool
+    requires { (8 < size × size < 2 ^ 31) × index < 2 ^ 63 }
+    ensures {
+        IsTrue result
+        → MayOperate size op here.stance here next
+            (is_exit (get_elem__ items.now (index + 1)))
+            (closes_at items.now (index + 1))
+    }
+{
+    match here.stance {
+        Stance::Framed => {
+            if follows(here, next) {
+                return true;
+            }
+            match loaded_from(op) {
+                Some(distance) => may_pop(items, index, distance, here, next, size),
+                None => false,
+            }
+        }
+        Stance::Either => !names_rsp(op, named) && follows(here, next),
+        Stance::Bare => {
+            if raises_rsp(op) {
+                closes(op, size) && (here.is_checked || !next.is_checked) && exits(items, index + 1)
+            } else if follows(here, next) {
+                can_shift(op, size - 8, named)
+            } else {
+                may_push(op, size - 8, here, next)
+            }
+        }
+        Stance::Stacking {
+            is_popping: true,
+            height,
+        } => match loaded_from(op) {
+            Some(distance) if distance == height => {
+                may_pop(items, index, distance, here, next, size)
+            }
+            _ => false,
+        },
+        Stance::Stacking {
+            is_popping: false,
+            height,
+        } => may_push(op, height, here, next),
+    }
+}
+
+fn fits(
+    graph: &Graph,
+    items: &[Item],
+    plan: &Plan,
+    index: usize,
+    item: &Item,
+    size: u32,
+    named: &mut Locs,
+) -> bool
+    requires { (8 < size × size < 2 ^ 31) × index < 2 ^ 63 }
+    ensures { IsTrue result → FitsHere graph.now items.now plan.now size index item.now }
+{
+    let here = plan.mark(index);
+    let next = plan.mark(index + 1);
+    match *item {
+        Item::Here { label } => match plan.label(label) {
+            Some(marks) => {
+                is_same(marks.here, here)
+                    && is_same(marks.next, next)
+                    && may_switch(here.stance, next.stance, size)
+                    && (here.is_checked || !next.is_checked)
+            }
+            None => false,
+        },
+        Item::Jmp { to } => reaches(plan, here, to),
+        Item::Jcc { to, .. } => reaches(plan, here, to) && follows(here, next),
+        Item::AddrOf { label, .. } => reaches(plan, here, label) && follows(here, next),
+        Item::Entry { table, to } => match plan.label(table) {
+            Some(marks) => follows(marks.here, marks.next) && reaches(plan, marks.here, to),
+            None => false,
+        },
+        Item::Call { callee } | Item::CallVia { callee } => {
+            may_call(need(graph, callee), here, next, size)
+        }
+        Item::Tail { .. } => true,
+        Item::Address { .. } => follows(here, next),
+        Item::Inst { inst } => match inst {
+            Inst::Op { op, .. } => may_operate(items, index, op, here, next, size, named),
+            Inst::Ret | Inst::JmpTo { .. } | Inst::Ud2 => true,
+            Inst::Push { .. } | Inst::Pop { .. } => false,
+            _ => follows(here, next),
+        },
+    }
+}
+
+/// A trap pushes below the return address, which has to be no part of the area.
+pub fn may_wait(items: &[Item], frame: Frame) -> bool
+    ensures { IsTrue result → IsSound items.now frame }
+{
+    let used = 8 * frame.outgoing as u64 + frame.area as u64;
+    frame.size <= UNCHECKED_SIZE && takes_frame(items, frame.size) && used + 16 <= frame.size as u64
+}
+
+/// Only operations stand in a run of pushes or pops.
+fn stacks_well(item: &Item, stance: Stance, size: u32) -> bool
+    ensures { IsTrue result → StacksWell size stance (some item.now) }
+{
+    match (stance, item) {
+        (
+            Stance::Stacking { height, .. },
+            Item::Inst {
+                inst: Inst::Op { .. },
+            },
+        ) => (height as u64) + 8 < size as u64,
+        (Stance::Stacking { .. }, _) => false,
+        _ => true,
+    }
+}
+
+fn stacks_well_at(items: &[Item], index: usize, stance: Stance, size: u32) -> bool
+    ensures { IsTrue result → StacksWell size stance (get_elem__ items.now index) }
+{
+    if index < items.len() {
+        stacks_well(&items[index], stance, size)
+    } else {
+        !matches!(stance, Stance::Stacking { .. })
+    }
+}
+
+fn all_stack_well(items: &[Item], plan: &Plan, size: u32) -> bool
+    ensures {
+        IsTrue result
+        → (i : ℕ) → StacksWell size (mark_at plan.now i).stance (get_elem__ items.now i)
+    }
+{
+    for index in 0..plan.marks.len() {
+        if !stacks_well_at(items, index, plan.mark(index).stance, size) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the function may make its frame, check the stack, push and pop as the plan has it.
+pub fn is_right(graph: &Graph, items: &[Item], frame: Frame, plan: &Plan) -> bool
+    requires is_sound { IsSound items.now frame }
+    requires is_short { length items.now < 2 ^ 30 }
+    ensures { IsTrue result → IsPlanned graph.now items.now frame plan.now }
+{
+    let first = plan.mark(0);
+    let second = plan.mark(1);
+    if !matches!(first.stance, Stance::Framed) || first.is_checked != plan.is_checked {
+        return false;
+    }
+    if matches!(second.stance, Stance::Stacking { .. }) || (second.is_checked && !plan.is_checked) {
+        return false;
+    }
+    if !all_stack_well(items, plan, frame.size) {
+        return false;
+    }
+
+    let mut named = Locs::new();
+    for index in 1..items.len() {
+        if !fits(
+            graph,
+            items,
+            plan,
+            index,
+            &items[index],
+            frame.size,
+            &mut named,
+        ) {
+            return false;
+        }
+    }
+    true
+}

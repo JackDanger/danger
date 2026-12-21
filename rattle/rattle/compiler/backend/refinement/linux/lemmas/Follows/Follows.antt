@@ -1,0 +1,350 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A weakest precondition for kernel code: each of its steps is some steps of the middle machine.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from Rattle.linux.specs.Executable use MayReply, Subscription, has_sent
+from Rattle.linux.specs.Lemmas.Follows.Group use Blocks, calm, listing, may_spawn
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use Opens, in_window
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    AsksToEnd, Knows, Local, Moves, Scene, Sees, Setup, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Signals.Subscribed use IsSubscribed
+from Rattle.linux.specs.Lemmas.Follows.Space use Reservations, layout_of
+from Rattle.linux.specs.Lemmas.Follows.Table use Counts, KeepsTable, clear
+from Rattle.linux.specs.Observe use
+    LinuxEvent, asks_for_thread, is_ordinary, numbers, request_of, sizes_stack
+from Rattle.x86_processor.specs.Instruction use IsOrdinary, registers_of
+from RattleDenotation.Platform use SystemRequest
+from RattleFunction.Processor use Processor
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use Holds, Patch, assigned, no_patch, seen_by
+from RattleThreads.Kernel use Transfer, bytes_in, in_lent, request_for, transfers
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    Task, abandoned, asking, copying, holding, in_kernel, ready, withdrawn, word_at
+from RattleThreads.Runs use is_being_filled, is_pinned, is_stuck, is_waiting_on
+from X86.Base.Bits use Bits, Byte, toNat
+from X86.Init use ◌∈◌
+from X86.State.Regs use UserRegs
+from X86.State.Translation use AccessKind
+use X86.Std.List
+from X86User.Abi.Errno use EAGAIN
+from X86User.Linux.Interface use ExitStatus, Notice, Request, Request-Reply, interface
+from X86User.Linux.Monad use M
+from X86User.Linux.State use KernelTask, State
+from X86User.Machine.AddressSpace use Buffer, Buffer-forStore
+use X86User.Machine.Interface
+from X86User.Machine.Interface use OrError, U64
+from X86User.Machine.KernelProg use KernelExit, KernelReq, KernelReq-Ans, ThreadEnd, ask, exit, ret
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- A thread in the kernel.
+pub record Stay (setup : Setup) : Type 0 where
+  pub local : Local setup
+  pub pins : List Buffer
+  pub may_have_stored : Bool
+  pub is_returning : Bool  -- only in the step that leaves the kernel
+
+-- Leaving the kernel drops the pins.
+abbrev pub at_return : {setup : Setup} → Stay setup → Stay setup
+at_return stay = record stay { pins = []; is_returning = true }
+
+abbrev pub range_of : Buffer → Range
+range_of buffer = range (toNat buffer.start) buffer.size
+
+-- No other thread writes this byte: the task has it pinned, or it is read-only.
+abbrev pub is_steady : (setup : Setup) → Task (processor_of setup) → (address : ℕ) → Bool
+is_steady setup task address =
+    is_pinned task address
+    || setup.loading.is_loaded address && not (setup.loading.is_writable address)
+
+-- The middle machine keeps other threads away from the buffer.
+abbrev pub Guards : (setup : Setup) → Task (processor_of setup) → Buffer → Type 0
+Guards setup task buffer =
+    (sleeps_on task ≡ none)
+    × ((address : ℕ)
+        → in_range (range_of buffer) address ≡ true
+        → ((buffer.kind ≡ AccessKind.read) × (is_steady setup task address ≡ true))
+          ⊎ ((buffer.kind ≡ AccessKind.write) × (is_being_filled task address ≡ true)))
+
+abbrev pub stored : U64 → List Byte → Patch → Patch
+stored start bytes old address =
+    cond (in_range (range (toNat start) (length bytes)) address)
+      (some (get_or (numbers bytes) (address - toNat start) 0)) (old address)
+
+abbrev pub is_storing : {processor : Processor} → Task processor → Bool
+is_storing (in_kernel _ _ (copying _ _)) = true
+is_storing (in_kernel _ _ abandoned) = true
+is_storing (in_kernel _ _ withdrawn) = true
+is_storing _ = false
+
+pub data StoresIn {processor : Processor} : Task processor → (area : ℕ → Bool) → Type 0 where
+  any_buffer :
+      {task : Task processor} → is_storing task ≡ true → StoresIn task (is_being_filled task)
+  lent_stack : {registers : processor.Registers} {it : Transfer} {sent : List (List ℕ)}
+      → StoresIn (in_kernel registers (transfers it) (holding sent)) (in_lent it.lent)
+
+-- Only the first store of a stay is sure to keep to its buffer. A later one may write the bytes of
+-- an earlier one again.
+abbrev pub MayStore : {setup : Setup} → Stay setup → Buffer → Type 0
+MayStore stay buffer =
+    (is_storing stay.local.task ≡ true)
+    ⊎ ((stay.may_have_stored ≡ false)
+        × (area : ℕ → Bool) × StoresIn stay.local.task area
+        × ((address : ℕ) → in_range (range_of buffer) address ≡ true → area address ≡ true))
+
+abbrev pub asked_by : {processor : Processor} → Task processor → Option SystemRequest
+asked_by (in_kernel _ (transfers it) (asking sent)) = some (request_for it sent)
+asked_by _ = none
+
+-- A thread can be held up by one of MIR's calls only once it has made the request.
+abbrev pub IsPending : {processor : Processor}
+    → Task processor
+    → (is_over : State → Bool) (asked : Request)
+      (admit : Request-Reply asked → State → Option State)
+    → Type 0
+IsPending task is_over (Request.syscall call args _) _ =
+    sizes_stack call args ≡ false
+    → (kernel : State) → is_over kernel ≡ false
+    → asked_by task ≡ some (request_of call args)
+IsPending _ _ Request.threadId admit =
+    (kernel : State) → admit (OrError.error EAGAIN) kernel ≡ some kernel
+IsPending _ _ _ _ = Unit
+
+-- What holds of a reply, once the world has given it.
+abbrev pub WasGiven : Subscription → (asked : Request) → Request-Reply asked → Type 0
+WasGiven world Request.threadId (OrError.ok _) = may_spawn world ≡ true
+WasGiven _ asked found = MayReply asked found
+
+abbrev pub newborn : {setup : Setup} → ThreadId → UserRegs → Local setup
+newborn id registers = record {
+  id = id;
+  task = ready (registers_of registers);
+  mood = calm;
+  reserved = none;
+  duty = clear;
+  is_drained = false;
+  seen = no_patch;
+}
+
+abbrev pub is_farewell : LinuxEvent → Bool
+is_farewell (Interface.notice _ (Notice.answered _ _)) = false
+is_farewell (Interface.notice _ (Notice.sigprocmask _ _)) = false
+is_farewell event = is_ordinary event && not (asks_for_thread event)
+
+abbrev pub with_notice : (slot : ℕ) → List LinuxEvent → Option Notice → List LinuxEvent
+with_notice slot events (some it) = events ++ [ Interface.notice slot it ]
+with_notice _ events none = events
+
+abbrev pub IsFinal : {setup : Setup} → Scene setup → ExitStatus → Type 0
+IsFinal now status =
+    has_sent now.world now.kernel.pid (some status) ≡ false → AsksToEnd now.process.tasks status
+
+-- What holds once the world has heard of a change of mask.
+abbrev pub HasHeardBlock : {setup : Setup} → Scene setup → Type 0
+HasHeardBlock now = (now.world.has_blocked_late ≡ true) ⊎ (now.process.task_count ≡ 1)
+
+mod _ {setup : Setup} (slot : ℕ) where
+  -- This holds in any scene that the thread may find.
+  abbrev pub Always : Stay setup → (Scene setup → Type 0) → Type 0
+  Always stay Holds = (now : Scene setup) → Sees slot stay.local now → Holds now
+
+  -- The kernel's state and trace become these, and the middle machine follows.
+  pub record Becomes (stay : Stay setup) (now : Scene setup) (kernel : State)
+      (events : List LinuxEvent) (local : Local setup) : Type 0 where
+    pub process : Middle.Process (processor_of setup)
+    pub reserved : Reservations
+    pub moves :
+        Moves slot now
+          (record now { kernel = kernel; events = events; process = process; reserved = reserved })
+    pub knows :
+        Knows slot local
+          (record now { kernel = kernel; events = events; process = process; reserved = reserved })
+    pub same_count : now.process.task_count ≡ process.task_count
+    pub table :
+        Counts setup.inherited slot now.kernel.current kernel.current now.process.trace
+          process.trace stay.local.duty local.duty
+    pub guards : (buffer : Buffer)
+        → buffer ∈ stay.pins
+        → Guards setup stay.local.task buffer
+        → Guards setup local.task buffer
+    pub opens : Opens setup.loading (layout_of now.kernel) (layout_of kernel) (in_window local.task)
+    pub keeps_window :
+        stay.is_returning ≡ false
+        → (address : ℕ) → in_window stay.local.task address ≡ true
+        → in_window local.task address ≡ true
+
+  abbrev pub Then :
+      Stay setup → Scene setup → State → List LinuxEvent → (Stay setup → Type 0) → Type 0
+  Then stay now kernel events Next =
+      (local : Local setup) × Becomes stay now kernel events local
+      × Next (record stay { local = local })
+
+  -- The world learns nothing false from these events.
+  abbrev pub Tells : Scene setup → List LinuxEvent → (task_count : ℕ) → Type 0
+  Tells now events task_count =
+      IsSubscribed setup.subscription now.events now.kernel.tasks now.process.task_count
+      → IsSubscribed setup.subscription events now.kernel.tasks task_count
+
+  -- A thread starts in the slot `new`.
+  pub record Spawns (now : Scene setup) (kernel : State) (events : List LinuxEvent) (new : ℕ)
+      (child : UserRegs) (local : Local setup) : Type 0 where
+    pub later : Scene setup
+    pub has_kernel : later.kernel ≡ kernel
+    pub has_events : later.events ≡ events
+    pub has_seats : later.seats ≡ assigned now.seats new (some now.process.task_count)
+    pub one_more : suc now.process.task_count ≡ later.process.task_count
+    pub moves : Moves slot now later
+    pub knows : Knows slot local later
+    pub child_knows : Knows new (newborn now.process.task_count child) later
+    pub child_is_ordinary : IsOrdinary child
+    pub table : KeepsTable now.kernel.current later.kernel.current
+    pub same_trace : later.process.trace ≡ now.process.trace
+    pub same_duties : later.duties ≡ now.duties
+    pub same_world : later.world ≡ now.world
+    pub is_clear : local.duty ≡ clear
+    pub is_not_ending : now.kernel.groupExit ≡ none
+    pub same_pages : later.kernel.pages ≡ now.kernel.pages
+    pub tells : Tells now events later.process.task_count
+
+  pub record Leaves (now : Scene setup) (kernel : State) (events : List LinuxEvent) : Type 0 where
+    pub process : Middle.Process (processor_of setup)
+    pub same_count : now.process.task_count ≡ process.task_count
+    pub table : KeepsTable now.kernel.current kernel.current
+    pub same_trace : process.trace ≡ now.process.trace
+    pub tells : Tells now events now.process.task_count
+    pub same_pages : kernel.pages ≡ now.kernel.pages
+    pub moves : Moves slot now (record now {
+      kernel = kernel;
+      events = events;
+      process = process;
+      seats = assigned now.seats slot none;
+    })
+
+  abbrev pub Ends : Local setup → Scene setup → ThreadEnd interface State → Type 0
+  Ends local now last =
+      (last.status ≡ none
+        → now.process.memory.buffers local.id ≡ []
+        → Leaves now last.state (with_notice slot now.events last.notice))
+      × ((status : ExitStatus)
+          → last.status ≡ some status
+          → (List.all (with_notice slot [] last.notice) is_farewell ≡ true) × IsFinal now status)
+
+  abbrev pub Asks :
+      Stay setup
+      → (asked : KernelReq interface State) → (KernelReq-Ans asked → Stay setup → Type 0)
+      → Type 0
+  Asks stay (KernelReq.choose choice) Next =
+      (it : interface.Answer choice) → interface.allows choice it ≡ true → Next it stay
+  Asks stay (KernelReq.getModify f) Next =
+      Always stay λ now. Then stay now (f now.kernel) now.events (Next now.kernel)
+  Asks stay (KernelReq.scanNonzero f) Next =
+      Always stay λ now. (used : ℕ → Bool) → Then stay now (f used now.kernel) now.events (Next tt)
+  Asks stay (KernelReq.pinRead buffer) Next =
+      Guards setup stay.local.task buffer
+      × Always stay λ now.
+        (bytes : List Byte)
+        → numbers bytes
+          ≡ bytes_in (seen_by now.process.memory stay.local.id) (toNat buffer.start) buffer.size
+        → Then (record stay { pins = buffer ∷ stay.pins }) now now.kernel now.events (Next bytes)
+  Asks stay (KernelReq.peek buffer) Next = Always stay λ now.
+      Guards setup stay.local.task buffer
+      × ((found : Option (List Byte))
+          → ((bytes : List Byte)
+              → found ≡ some bytes
+              → numbers bytes
+                ≡ bytes_in (seen_by now.process.memory stay.local.id) (toNat buffer.start)
+                    buffer.size)
+          → Then stay now now.kernel now.events (Next (found, now.kernel)))
+  Asks stay (KernelReq.pin buffer) Next =
+      Guards setup stay.local.task buffer × Next tt (record stay { pins = buffer ∷ stay.pins })
+  Asks stay (KernelReq.pinLoose buffer) Next =
+      Guards setup stay.local.task buffer
+      × Always stay λ now.
+        (bytes : List Byte)
+        → (buffer.kind ≡ AccessKind.read
+            → numbers bytes
+              ≡ bytes_in (seen_by now.process.memory stay.local.id) (toNat buffer.start)
+                  buffer.size)
+        → Then (record stay { pins = buffer ∷ stay.pins }) now now.kernel now.events (Next bytes)
+  Asks stay (KernelReq.unpin kept) Next =
+      Next tt (record stay { pins = List.filter kept stay.pins })
+  Asks stay (KernelReq.load address f) Next =
+      (stay.local.is_drained ≡ true)
+      × (is_waiting_on stay.local.task ≡ in_range (range (toNat address) 4))
+      × Always stay λ now.
+        (found : Bits 32)
+        → toNat found ≡ word_at now.process.memory.ram (toNat address)
+        → Then stay now (f found now.kernel) now.events (Next found)
+  Asks stay (KernelReq.store address bytes) Next =
+      Guards setup stay.local.task (Buffer-forStore address bytes)
+      × MayStore stay (Buffer-forStore address bytes)
+      × Next tt (record stay {
+        local.seen = stored address bytes stay.local.seen;
+        local.is_drained = false;
+        may_have_stored = true;
+      })
+  Asks stay KernelReq.drain Next = Next tt (record stay { local.is_drained = true })
+  Asks stay (KernelReq.block is_over) Next = Always stay λ now.
+      (is_over now.kernel ≡ false
+        → (now.kernel.groupExit ≡ none) × (is_stuck (now.process.tasks stay.local.id) ≡ true))
+      × (is_over now.kernel ≡ true → Then stay now now.kernel now.events (Next tt))
+  Asks stay (KernelReq.spawn told admit child hold) Next =
+      (stay.local.is_drained ≡ true)
+      × (stay.pins ≡ [])
+      × (hold ≡ none)
+      × Next false stay
+      × Always stay λ now.
+        (new : ℕ) (kernel : State)
+        → new ≡ now.process.task_count
+        → now.seats new ≡ none
+        → admit new now.kernel ≡ some kernel
+        → (local : Local setup) × Spawns now kernel
+            (now.events ++ [ Interface.notice slot (told new) ]) new child local
+          × ((address : ℕ) → in_window stay.local.task address ≡ false)
+          × Next true (record stay { local = local })
+  Asks stay (KernelReq.notify (Notice.sigprocmask how set)) Next = Always stay λ now.
+      ((it : KernelTask) × (listing now.kernel.tasks slot ≡ some it) × Blocks set it)
+      × (HasHeardBlock now
+          → Then stay now now.kernel
+              (now.events ++ [ Interface.notice slot (Notice.sigprocmask how set) ]) (Next tt))
+  Asks stay (KernelReq.notify it) Next =
+      Always stay
+        λ now. Then stay now now.kernel (now.events ++ [ Interface.notice slot it ]) (Next tt)
+  Asks stay (KernelReq.send it f) Next =
+      Always stay
+        λ now. Then stay now (f now.kernel) (now.events ++ [ Interface.request slot it ]) (Next tt)
+  Asks stay (KernelReq.receive it admit is_over) Next =
+      IsPending stay.local.task is_over it admit
+      × Always stay λ now.
+        (is_over now.kernel ≡ false → now.kernel.groupExit ≡ none)
+        × (is_over now.kernel ≡ true → Then stay now now.kernel now.events (Next none))
+        × ((found : Request-Reply it) (after : State)
+            → admit found now.kernel ≡ some after
+            → WasGiven now.world it found
+            → Then stay now after (now.events ++ [ Interface.reply slot it found ])
+                (Next (some found)))
+  Asks _ _ _ = ⊥
+
+  abbrev pub Folds :
+      {A : Type 0} (Returns : A → Stay setup → Type 0) (Fails : ℕ → Stay setup → Type 0)
+      → M A
+      → Stay setup
+      → Type 0
+  Folds Returns _ (ret it) stay = Returns it stay
+  Folds _ Fails (exit (KernelExit.fail error)) stay = Fails error stay
+  Folds _ _ (exit KernelExit.unmodelled) _ = ⊥
+  Folds _ _ (exit (KernelExit.thread last)) stay =
+      Always stay λ now. Ends stay.local now (last now.kernel)
+  Folds Returns Fails (ask asked next) stay = Asks stay asked λ it. Folds Returns Fails (next it)
+
+  pub record Wp {A : Type 0} (Returns : A → Stay setup → Type 0) (Fails : ℕ → Stay setup → Type 0)
+      (program : M A) (stay : Stay setup) : Type 0 where
+    pub holds : Folds Returns Fails program stay

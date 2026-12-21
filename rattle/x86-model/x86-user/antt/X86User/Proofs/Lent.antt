@@ -1,0 +1,340 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Buffers, and bytes pinned to the kernel or outside the space.
+use X86.Base.Address.{
+  Bytes, Bytes-loc, Contents, Contents-holds, Contents-write, Loc, Loc-Value, Loc-change, Loc-place,
+  PAddr, byteAfter, overlap,
+}
+use X86.Base.Bits.{Byte}
+use X86.Base.Table
+use X86.Config.Profile.{Profile}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], eqBits, eqList, eqNat, false, mulNat, none, refl, true,
+  !◌, if◌then◌else◌, ◌&&◌, ◌++◌, ◌==◌, ◌||◌, ◌↔◌, ◌∈◌, ◌∷◌, ◌≡◌,
+}
+use X86.Machine.Memory
+use X86.Machine.Memory.{Agent, Memory, RmwKind, forwardsWhole}
+use X86.Machine.Memory.Agent.{processor}
+use X86.Machine.Memory.MemEvent.{load, rmw}
+use X86.Machine.Processor.{Isa}
+use X86.Machine.Request.{Req}
+use X86.Proofs.Basics.{and_right, beq_self, by_cases, eq_of_beq, filter_nil}
+use X86.Proofs.Bytes.{Contents-holds_place, Loc-oldBytes_change, Loc-place_loc}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{AccessKind, eqAccessKind}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Machine.AddressSpace.{
+  AddressSpace, Buffer, Buffer-accessible, Buffer-addresses, Buffer-loc,
+}
+use X86User.Machine.Interface.{Event, Interface}
+use X86User.Machine.Kernel.{Kernel}
+use X86User.Machine.KernelProg.{KernelProg, KernelReq}
+use X86User.Machine.Pins.{
+  Buffer-pin, Pin-intact, Pin-isLooseInput, Thread-contest, Thread-contested, Thread-pinned,
+  Thread-pinnedForWrite, UserMachine-accepts, UserMachine-disturbed, UserMachine-input,
+  UserMachine-pinnedForWrite, dropLoc, underLoose,
+}
+use X86User.Machine.Step.{Activity, Step, UserAnswer, UserMachine-copyingTo}
+use X86User.Machine.UserConfig.{UserConfig}
+use X86User.Machine.UserMachine
+use X86User.Machine.UserMachine.{Pin, Thread, Thread-isRunning, Threads, Threads-get, UserMachine}
+use X86User.Proofs.Basics.{
+  all_of_forall, all_of_mem, any_eq_false, any_of_mem, contains_of_mem, forall_mem_map,
+  length_filterMap_of_all, length_map, length_range', mem_filter, mem_filter_of_mem, mem_flatMap,
+  mem_flatMap_of_mem, mem_map_of_mem, mem_of_any, mem_of_contains, mem_right, not_contains,
+}
+use X86User.Proofs.Threads.{
+  Threads-get_map, Threads-get_set_other, Threads-get_set_same, Threads-mem_flatMap,
+}
+use std.Bool.{false≢true}
+use std.List.{append-nil}
+use std.Path.{ap, sym, ◌∙◌}
+
+pub overlap_eq_false : (l m : Loc) → overlap l m ≡ false ↔ ((a : PAddr) → a ∈ l → ¬ (a ∈ m))
+unfolding overlap
+overlap_eq_false l m =
+    (λ h a x y. false≢true (sym h ∙ any_of_mem (List.contains m) x (contains_of_mem y)),
+      λ h. any_eq_false (List.contains m) l λ a x. not_contains m a (h a x))
+
+pub of_overlap : (l m : Loc) → overlap l m ≡ true → (a : PAddr) × (a ∈ l) × (a ∈ m)
+unfolding overlap
+of_overlap l m h = let (a, x, y) = mem_of_any (List.contains m) l h in (a, x, mem_of_contains m a y)
+
+pub Contents-holds_iff : (t : Contents) (bytes : Bytes)
+    → Contents-holds t bytes ≡ true ↔ ((x : PAddr × Byte) → x ∈ bytes → Table.get t x.0 ≡ x.1)
+unfolding Contents-holds
+Contents-holds_iff t bytes = (λ h x m. eq_of_beq _ _ (all_of_mem (λ y. Table.get t y.0 == y.1) m h),
+    λ h. all_of_forall _ bytes λ x m. rw (h x m) (beq_self x.1))
+
+abbrev forwards : List Bytes → Loc → Bool
+forwards q loc =
+    Option.all (λ x. List.all loc (List.contains (Bytes-loc x)))
+      (List.find? (λ x. overlap loc (Bytes-loc x)) q)
+
+forwards_nil : (q : List Bytes) → forwards q [] ≡ true
+unfolding overlap
+forwards_nil [] = refl
+forwards_nil (_ ∷ q) = forwards_nil q
+
+forwards_fewer : (loc few : Loc)
+    → ((a : PAddr) → a ∈ few → a ∈ loc)
+    → (q : List Bytes) → forwards q loc ≡ true
+    → forwards q few ≡ true
+forwards_fewer loc few within [] whole = refl
+forwards_fewer loc [] within (x ∷ q) whole = forwards_nil (x ∷ q)
+forwards_fewer loc (a ∷ few) within (x ∷ q) whole =
+    by_cases (overlap loc (Bytes-loc x))
+      (λ e.
+        let covers : (b : PAddr) → b ∈ a ∷ few → List.contains (Bytes-loc x) b ≡ true =
+          λ b m. all_of_mem _ (within b m) (rw e at whole) in
+        let meets : overlap (a ∷ few) (Bytes-loc x) ≡ true =
+          unfold overlap in rw (covers a ◌∈◌.head) in
+        rw meets (all_of_forall _ (a ∷ few) covers))
+      λ e.
+        let apart =
+          (overlap_eq_false (a ∷ few) _).1 λ b m. (overlap_eq_false loc _).0 e b (within b m) in
+        rw apart (forwards_fewer loc (a ∷ few) within q (rw e at whole))
+
+pub Memory-Serve-fewer :
+    {π : Type 0} ⦃eqπ : DecidableEq π⦄ {p : Profile} {m : Memory π} {i : Agent π} {bytes : Bytes}
+    {m' : Memory π}
+    → Memory.Serve p m i (load bytes) m'
+    → (few : Bytes) → ((x : PAddr × Byte) → x ∈ few → x ∈ bytes)
+    → Memory.Serve p m i (load few) m'
+unfolding Memory.canLoad forwardsWhole Contents-holds
+Memory-Serve-fewer {m} {i} (Memory.Serve.load bytes ready current) few within =
+    let inside : (a : PAddr) → a ∈ Bytes-loc few → a ∈ Bytes-loc bytes =
+      unfold Bytes-loc in forall_mem_map _ _ few λ x e. mem_map_of_mem _ (within x e) in
+    let whole = forwards_fewer _ _ inside (List.reverse (Memory.pending m i)) in
+    Memory.Serve.load few (grind_qf (ready, whole))
+      (all_of_forall _ few λ x e. all_of_mem _ (within x e) current)
+
+pub Buffer-size_loc : (x : Buffer) (space : AddressSpace)
+    → Buffer-accessible x space ≡ true
+    → List.length (Buffer-loc x space) ≡ x.size
+unfolding Buffer-accessible Buffer-loc Buffer-addresses
+Buffer-size_loc x space granted =
+    length_filterMap_of_all _ granted ∙ length_map _ _ ∙ length_range' _ x.size
+
+pub Buffer-pin_intact : (x : Buffer) (space : AddressSpace)
+    → Buffer-accessible x space ≡ true
+    → Pin-intact (Buffer-pin x space) space ≡ true
+unfolding Buffer-pin Pin-intact
+Buffer-pin_intact x space granted = rw granted (beq_self (Buffer-loc x space))
+
+abbrev pub UserMachine-Pins :
+    {I : Interface} {κ : Type 0} (s : UserMachine I κ) (a : PAddr) → Type 0
+UserMachine-Pins s a =
+    (i : Nat) × (loan : Pin) × (loan ∈ Thread-pinned (Threads-get s.threads i))
+    × (loan.buffer.kind ≡ AccessKind.write)
+    × (a ∈ loan.loc)
+
+pub mem_without : (loc : Loc) (bytes : Bytes) (x : PAddr × Byte)
+    → x ∈ dropLoc loc bytes
+    → (x ∈ bytes) × ¬ (x.0 ∈ loc)
+unfolding dropLoc
+mem_without loc bytes x m =
+    let (inside, free) = mem_filter _ bytes m in
+    (inside, λ there. false≢true (rw (contains_of_mem there) at free))
+
+pub without_mem : (loc : Loc) (bytes : Bytes) (x : PAddr × Byte)
+    → x ∈ bytes
+    → ¬ (x.0 ∈ loc)
+    → x ∈ dropLoc loc bytes
+unfolding dropLoc
+without_mem loc bytes x m free = mem_filter_of_mem _ m (rw (not_contains loc x.0 free))
+
+pub addr_of_place :
+    (loc : Loc) (v : Loc-Value loc) (x : PAddr × Byte) → x ∈ Loc-place loc v → x.0 ∈ loc
+addr_of_place loc v x m =
+    let inside : x.0 ∈ Bytes-loc (Loc-place loc v) = unfold Bytes-loc in mem_map_of_mem _ m in
+    rw (Loc-place_loc loc v) at inside
+
+module _ {I : Interface} {κ : Type 0} (s : UserMachine I κ) where
+  pub UserMachine-mem_lent : (a : PAddr) → a ∈ UserMachine-pinnedForWrite s ↔ UserMachine-Pins s a
+  unfolding UserMachine-pinnedForWrite Thread-pinnedForWrite Thread-pinned
+  UserMachine-mem_lent a =
+      let each = Threads-mem_flatMap Thread-pinnedForWrite refl a s.threads in
+      (λ m.
+          let (i, there) = each.0 m in
+          let (loan, kept, inside) = mem_flatMap (λ (x : Pin). x.loc) _ there in
+          let (held, write) = mem_filter (λ (x : Pin). x.buffer.kind == AccessKind.write) _ kept in
+          (i, loan, held, eq_of_beq _ _ write, inside),
+        λ (i, loan, held, write, inside).
+          each.1 (i, mem_flatMap_of_mem _ (mem_filter_of_mem _ held (rw write)) inside))
+
+module _ {I : Interface} {κ : Type 0} (K : Kernel I κ) (s : UserMachine I κ) where
+  pub UserAnswer-exact :
+      {h : UserConfig} {i : Nat} {r : Regs} {loc : Loc} {v : Loc-Value loc} {m : Memory Nat}
+      → UserMachine.Serves h s i (load (Loc-place loc v)) m
+      → UserAnswer h K s i r (Req.load loc) v r m
+  UserAnswer-exact served =
+      UserAnswer.load [] (λ _ m. elim m [ ])
+        (Memory-Serve-fewer served _ λ x e. (mem_without [] _ x e).0)
+
+module _ {I : Interface} {κ : Type 0} (h : UserConfig) (s : UserMachine I κ) (i : Nat)
+    (loc : Loc) where
+  pub UserMachine-Serves-found : {who : RmwKind} (old new : Loc-Value loc) {m : Memory Nat}
+      → UserMachine.Serves h s i (rmw who (Loc-change loc old new)) m
+      → Contents-holds s.mem.contents (Loc-place loc old) ≡ true
+  UserMachine-Serves-found old new (Memory.Serve.rmw _ _ _ current) =
+      rw (Loc-oldBytes_change loc old new) at current
+
+  pub UserAnswer-update :
+      {K : Kernel I κ} {r : Regs} {who : RmwKind} {m : Memory Nat}
+      (f : Loc-Value loc → Loc-Value loc) (old : Loc-Value loc)
+      → UserMachine.Serves h s i (rmw who (Loc-change loc old (f old))) m
+      → UserAnswer h K s i r (Req.rmw who loc f) old r m
+  UserAnswer-update f old served = UserAnswer.rmw old served (
+      (Contents-holds_iff _ _).1 λ x e.
+        (Contents-holds_iff _ _).0 (UserMachine-Serves-found old (f old) served) x
+          (mem_without (UserMachine-pinnedForWrite s) (Loc-place loc old) x e).0)
+
+  -- An update that meets no pinned byte gets what memory holds.
+  pub UserMachine-Serves-exact : {who : RmwKind} {m : Memory Nat} (old new v : Loc-Value loc)
+      → UserMachine.Serves h s i (rmw who (Loc-change loc old new)) m
+      → Contents-holds s.mem.contents (dropLoc (UserMachine-pinnedForWrite s) (Loc-place loc v))
+        ≡ true
+      → ((a : PAddr) → a ∈ loc → ¬ (UserMachine-Pins s a))
+      → v ≡ old
+  UserMachine-Serves-exact old new v served known free =
+      let holds = (Contents-holds_iff _ (Loc-place loc v)).1 λ x e.
+        (Contents-holds_iff _ _).0 known x (
+          without_mem _ _ x e
+            λ p. free x.0 (addr_of_place loc v x e) ((UserMachine-mem_lent s x.0).0 p)) in
+      (Contents-holds_place _ loc refl v).0 holds
+      ∙ sym ((Contents-holds_place _ loc refl old).0 (UserMachine-Serves-found old new served))
+
+module _ {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : Nat) (loc : Loc)
+    (whole parts : Bytes) (fills : UserMachine-copyingTo s i loc whole parts ≡ true) where
+  abbrev test : PAddr → Bool
+  test a =
+      let old = Table.get (Memory.view s.mem (processor i)) a in
+      List.contains (Thread-pinnedForWrite (Threads-get s.threads i)) a
+      && List.contains loc a
+      && (byteAfter a old parts == byteAfter a old whole
+          || (List.contains (Thread-contested (Threads-get s.threads i)) a
+              && ! List.contains (Bytes-loc parts) a))
+
+  pub fills_at : (a : PAddr)
+      → a ∈ Bytes-loc whole ++ Bytes-loc parts
+      → let old = Table.get (Memory.view s.mem (processor i)) a in
+        (a ∈ Thread-pinnedForWrite (Threads-get s.threads i))
+        × (a ∈ loc)
+        × (Thread-contested (Threads-get s.threads i) ≡ []
+            → byteAfter a old parts ≡ byteAfter a old whole)
+  unfolding UserMachine-copyingTo
+  fills_at a inside =
+      let here = all_of_mem test inside fills in
+      (mem_of_contains _ a (grind_qf here), mem_of_contains _ a (grind_qf here),
+        λ calm. eq_of_beq _ _ (grind_qf (rw calm at here)))
+
+  pub UserMachine-fills_within : (a : PAddr)
+      → a ∈ Bytes-loc parts
+      → ((loan : Pin) × (loan ∈ Thread-pinned (Threads-get s.threads i))
+          × (loan.buffer.kind ≡ AccessKind.write)
+          × (a ∈ loan.loc))
+        × (a ∈ loc)
+  unfolding Thread-pinnedForWrite
+  UserMachine-fills_within a inside =
+      let (lent, within, _) = fills_at a (mem_right _ inside) in
+      let (loan, kept, there) = mem_flatMap (λ (x : Pin). x.loc) _ lent in
+      let (held, write) = mem_filter (λ (x : Pin). x.buffer.kind == AccessKind.write) _ kept in
+      ((loan, held, eq_of_beq _ _ write, there), within)
+
+module _ {I : Interface} {κ : Type 0} (s : UserMachine I κ) (i : Nat) where
+  pub UserMachine-input_one : (junk : Bytes) (x : Buffer) (loc : Loc)
+      → ((a : PAddr) → ¬ (UserMachine-Pins (UserMachine.setThread s i Thread.absent) a))
+      → UserMachine-input s i junk [ record { buffer = x; loc = loc; loose = true } ] ≡ (
+          if x.kind == AccessKind.read
+          then List.map (Table.get (UserMachine.memView s i)) loc
+          else [])
+  unfolding UserMachine-input Pin-isLooseInput Contents-write
+  UserMachine-input_one junk x loc free =
+      let held = UserMachine-pinnedForWrite (UserMachine.setThread s i Thread.absent) in
+      let clean =
+        filter_nil (λ (y : PAddr × Byte). List.contains held y.0) junk
+          λ y _. not_contains _ y.0 λ m. free y.0 ((UserMachine-mem_lent _ y.0).0 m) in
+      by_cases (x.kind == AccessKind.read) (λ e. rw (clean, e, append-nil loc)) λ e. rw (clean, e)
+
+  pub UserMachine-input_length : (junk : Bytes) (x : Buffer) (loc : Loc)
+      → List.length (UserMachine-input s i junk [ record { buffer = x; loc = loc; loose = true } ])
+        ≡ (if x.kind == AccessKind.read then List.length loc else 0)
+  unfolding UserMachine-input Pin-isLooseInput
+  UserMachine-input_length junk x loc =
+      by_cases (x.kind == AccessKind.read) (λ e. rw (e, append-nil loc) (length_map _ loc))
+        λ e. rw e
+
+  pub UserMachine-undisturbed :
+      Thread-contested (Threads-get s.threads i) ≡ [] → UserMachine-disturbed s i ≡ none
+  unfolding UserMachine-disturbed
+  UserMachine-undisturbed calm = go _ refl
+    where
+      go : (x : Thread I κ) → Threads-get s.threads i ≡ x → UserMachine-disturbed s i ≡ none
+      go (Thread.inKernel _ (KernelProg.ask (KernelReq.receive _ _ _) _)) now = rw (calm, now)
+      go _ now = rw now
+
+module _ {I : Interface} {κ : Type 0} where
+  pub UserMachine-next_of_accepts : (K : Kernel I κ) (s : UserMachine I κ) (a : I.Act)
+      → UserMachine-accepts K s a ≡ true
+      → (x : κ) × (x ∈ (K.effectOf s.kernel a).next)
+  unfolding UserMachine-accepts
+  UserMachine-next_of_accepts K s a ok = go _ (and_right _ _ ok)
+    where
+      go : (l : List κ) → (! List.isEmpty l) ≡ true → (x : κ) × (x ∈ l)
+      go [] some = absurd cc
+      go (x ∷ _) some = (x, ◌∈◌.head)
+
+  pub Thread-contest_nil : (t : Thread I κ) → Thread-contest [] t ≡ t
+  unfolding Thread-contest underLoose
+  Thread-contest_nil (Thread.inKernel _ _) = refl
+  Thread-contest_nil _ = refl
+
+  pub Thread-contest_unpinned : (loc : Loc) (t : Thread I κ)
+      → Thread-pinned t ≡ []
+      → (Thread-contest loc t ≡ t) × (Thread-contested t ≡ [])
+  unfolding Thread-contest Thread-contested Thread-pinned underLoose
+  Thread-contest_unpinned loc (Thread.inKernel pins rest) empty =
+      (ap (λ x. Thread.inKernel (record pins { contested = x ++ pins.contested }) rest)
+          (filter_nil _ loc λ _ _. rw empty),
+        filter_nil _ pins.contested λ _ _. rw empty)
+  Thread-contest_unpinned loc _ empty = (refl, refl)
+
+  pub Thread-contest_running :
+      (loc : Loc) (t : Thread I κ) → Thread-isRunning (Thread-contest loc t) ≡ Thread-isRunning t
+  unfolding Thread-contest Thread-isRunning
+  Thread-contest_running loc (Thread.inKernel _ _) = refl
+  Thread-contest_running loc _ = refl
+
+  pub Threads-get_contest : (t : Threads I κ) (loc : Loc) (j : Nat)
+      → Threads-get (List.map (Thread-contest loc) t) j ≡ Thread-contest loc (Threads-get t j)
+  unfolding Thread-contest
+  Threads-get_contest t loc j = Threads-get_map _ refl t j
+
+  pub Thread-contest_absent :
+      (loc : Loc) (t : Thread I κ) → Thread-contest loc t ≡ Thread.absent ↔ t ≡ Thread.absent
+  unfolding Thread-contest
+  Thread-contest_absent loc (Thread.inKernel _ _) = (λ e. absurd cc, λ e. absurd cc)
+  Thread-contest_absent loc _ = (λ e. e, λ e. e)
+
+module _ {I : Interface} {κ : Type 0} {isa : Isa} {h : UserConfig} {K : Kernel I κ}
+    {s : UserMachine I κ} where
+  pub Step-threads : {e : Option (Event I)} {t : UserMachine I κ}
+      → Step isa h K s (Activity.background, e) t
+      → (j : Nat)
+      → (loc : Loc) × (Threads-get t.threads j ≡ Thread-contest loc (Threads-get s.threads j))
+  unfolding UserMachine.setThread
+  Step-threads (Step.user _ x) j = elim x [ ]
+  Step-threads (Step.act _ _ _ _) j = (_, Threads-get_contest _ _ j)
+  Step-threads (Step.contest {i} a _ _) j =
+      by_cases (j == i) (λ e. ([ a ], rw (eq_of_beq j i e) (Threads-get_set_same s.threads i _)))
+        λ e. ([], Threads-get_set_other s.threads i j _ e ∙ sym (Thread-contest_nil _))
+  Step-threads Step.stutter j = ([], sym (Thread-contest_nil _))
+  Step-threads _ j = ([], sym (Thread-contest_nil _))
+
+  pub Step-absent : {e : Option (Event I)} {t : UserMachine I κ}
+      → Step isa h K s (Activity.background, e) t
+      → (j : Nat)
+      → Threads-get t.threads j ≡ Thread.absent ↔ Threads-get s.threads j ≡ Thread.absent
+  Step-absent step j = let (loc, e) = Step-threads step j in rw e (Thread-contest_absent loc _)

@@ -1,0 +1,268 @@
+-- ===-- TargetLowering.cpp - Implement the TargetLowering class -----------===//
+--
+-- Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-- See https://llvm.org/LICENSE.txt for license information.
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+--
+-- ===----------------------------------------------------------------------===//
+-- Modified by Anthropic, 2026-12-14
+
+-- A word of 64 bits becomes a float of 64 bits by its halves.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Floats use arith
+from Rattle.mid.specs.Lanes use on_lanes
+from Rattle.mid.specs.Lemmas.Floats use arith_word
+from Rattle.mid.types use FloatOp, LaneOp, VectorOp
+from Rattle.wide_run.specs.Run use Floats
+from RattleFloats.Support.Scale use round_same
+from RattleIeee.Arithmetic use add, sub, sum
+from RattleIeee.Bits use hid, of_bits, of_fields, ones, to_bits, top
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, Format, binary64, down, fin, is_nan, neg, up
+from RattleIeee.Round use round
+from RattleLemmas.Floats use from_int
+from RattleLemmas.Lanes use join_lanes, lanes
+from RattleLemmas.Proofs.Floats use NotNan_of_add
+from RattleLemmas.Proofs.Widths use to_ℤ-pos
+from RattleLemmas.Widths use w32, w64
+from RattleLemmas.Words use truncate
+from RattleSep.Proofs.Ieee.Exact use HasValue, odd_sign, round_exact
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleSep.Proofs.Ieee.Nan use is_nan-round, is_nan-round as round_no_nan
+from native.Bits use two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt
+from native.Nat use le_of_mul-le-mul_right, mod-eq_of_lt, mul-pos
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+by_order : {Goal : Type 0} (a b : ℕ) → (a ≤ b → Goal) → (b < a → Goal) → Goal
+by_order a b at_most greater = elim (dec_lt b a) [
+  | yes less ↦ greater less
+  | no other ↦ at_most omega
+]
+
+-- Sums of values that are counted in steps of `1 / c`.
+mod _ (f : Format) (c : ℕ) (is_positive : 0 < c) where
+  same_signs : (s : Bool) (a b d : ℕ) → sum f s a s b d ≡ round f s (a + b) d
+  unfolding sum
+  same_signs true _ _ _ = refl
+  same_signs false _ _ _ = refl
+
+  add_values : (x y : Float) (s : Bool) (a b : ℕ)
+      → HasValue x s a c
+      → HasValue y s b c
+      → add f x y ≡ round f s (a + b) c
+  unfolding add
+  add_values (fin t m e) (fin u n d) s a b (x_sign, x_is) (y_sign, y_is) =
+      ap (λ it. sum f it (m * up e * down d) u (n * up d * down e) (down e * down d)) x_sign
+      ∙ ap (λ it. sum f s (m * up e * down d) it (n * up d * down e) (down e * down d)) y_sign
+      ∙ same_signs s _ _ _
+      ∙ round_same f s _ _ (a + b) c (mul-pos (down_pos e) (down_pos d)) is_positive
+          (omega only (ap (λ k. k * down d) x_is, ap (λ k. k * down e) y_is))
+  add_values (fin _ _ _) _ _ _ _ _ has = absurd has
+  add_values _ _ _ _ _ has _ = absurd has
+
+  other_signs : (a b d : ℕ) → b ≤ a → sum f false a true b d ≡ round f false (a - b) d
+  unfolding sum
+  other_signs a b d at_most =
+      let not_less : ltb a b ≡ false = grind_qf only at_most in
+      ap (λ test. cond test (round f true (b - a) d) (round f false (a - b) d)) not_less
+
+  sub_values : (x y : Float) (a b : ℕ)
+      → HasValue x false (a + b) c
+      → HasValue y false b c
+      → sub f x y ≡ round f false a c
+  unfolding sub add neg
+  sub_values (fin t m e) (fin u n d) a b (x_sign, x_is) (y_sign, y_is) =
+      let left = m * up e * down d in
+      let right = n * up d * down e in
+      let differ : left * c ≡ right * c + a * (down e * down d) =
+        omega only (ap (λ k. k * down d) x_is, ap (λ k. k * down e) y_is) in
+      let at_most : right ≤ left = le_of_mul-le-mul_right (omega only differ) is_positive in
+      ap (λ it. sum f it left (not u) right (down e * down d)) x_sign
+      ∙ ap (λ it. sum f false left (not it) right (down e * down d)) y_sign
+      ∙ other_signs left right _ at_most
+      ∙ round_same f false _ _ a c (mul-pos (down_pos e) (down_pos d)) is_positive
+          (scaled left right (left - right) _ (omega only at_most) differ)
+    where
+      scaled : (left right rest product : ℕ)
+          → left ≡ right + rest
+          → left * c ≡ right * c + product
+          → rest * c ≡ product
+      scaled left right rest product parts differ = omega only (ap (λ k. k * c) parts, differ)
+  sub_values (fin _ _ _) _ _ _ _ has = absurd has
+  sub_values _ _ _ _ has _ = absurd has
+
+-- How many of the format's smallest steps make 1.
+abbrev unit : ℕ
+unit = 2 ^ 1074
+
+has_unit : 0 < unit
+has_unit = two-pow-pos 1074
+
+normal_value : (exponent fraction : ℕ)
+    → (exponent < 2046) × (fraction < 2 ^ 52)
+    → HasValue
+        (of_bits binary64 (suc exponent * 2 ^ 52 + fraction))
+        false
+        ((2 ^ 52 + fraction) * 2 ^ exponent)
+        unit
+unfolding of_bits of_fields
+normal_value exponent fraction bounds =
+    let word = suc exponent * 2 ^ 52 + fraction in
+    let is_positive : leb (top binary64) word ≡ false = grind_qf only bounds in
+    let has_exponent : word % top binary64 / hid binary64 ≡ suc exponent = omega only bounds in
+    let has_fraction : word % hid binary64 ≡ fraction = omega only bounds in
+    let is_finite : eqb (suc exponent) (ones binary64) ≡ false = grind_qf only bounds in
+    rw (is_positive, has_exponent, has_fraction, is_finite)
+      (odd_sign 53 false (2 ^ 52 + fraction) exponent 1074)
+
+revalued : (x : Float) (a b : ℕ) → a ≡ b → HasValue x false a unit → HasValue x false b unit
+revalued x _ _ same = subst (λ n. HasValue x false n unit) same
+
+add_negative : (x y : Float) (rest b : ℕ)
+    → HasValue x false (rest + b) unit
+    → HasValue y true b unit
+    → add binary64 x y ≡ round binary64 false rest unit
+unfolding sub neg
+add_negative x (fin true n d) rest b has_x has_y =
+    sub_values binary64 unit has_unit x (fin false n d) rest b has_x (refl, has_y.1)
+add_negative _ (fin false _ _) _ _ _ has_y = absurd (cc only has_y.0)
+add_negative _ _ _ _ _ has_y = absurd has_y
+
+sub_larger : (x y : Float) (a rest : ℕ)
+    → 0 < rest
+    → HasValue x false a unit
+    → HasValue y false (a + rest) unit
+    → sub binary64 x y ≡ round binary64 true rest unit
+unfolding sub add neg sum
+sub_larger (fin false m e) (fin false n d) a rest is_positive has_x has_y =
+    let left = m * up e * down d in
+    let right = n * up d * down e in
+    let both = mul-pos (down_pos e) (down_pos d) in
+    let differ : right * unit ≡ left * unit + rest * (down e * down d) =
+      omega only (ap (λ k. k * down d) has_x.1, ap (λ k. k * down e) has_y.1) in
+    let is_less : left < right = omega only (differ, mul-pos is_positive both) in
+    let test : ltb left right ≡ true = grind_qf only is_less in
+    ap
+      (λ b.
+        cond b (round binary64 true (right - left) (down e * down d))
+          (round binary64 false (left - right) (down e * down d)))
+      test
+    ∙ round_same binary64 true (right - left) (down e * down d) rest unit both has_unit
+        (omega only (differ, is_less))
+sub_larger (fin false _ _) (fin true _ _) _ _ _ _ has_y = absurd (cc only has_y.0)
+sub_larger (fin false _ _) _ _ _ _ _ has_y = absurd has_y
+sub_larger (fin true _ _) _ _ _ _ has_x _ = absurd (cc only has_x.0)
+sub_larger _ _ _ _ _ has_x _ = absurd has_x
+
+mod _ (high low : ℕ) (are_halves : (high < 2 ^ 32) × (low < 2 ^ 32)) where
+  abbrev upper : Float
+  upper = of_bits binary64 (1107 * 2 ^ 52 + high)
+
+  abbrev lower : Float
+  lower = of_bits binary64 (1075 * 2 ^ 52 + low)
+
+  abbrev powers : Float
+  powers = of_bits binary64 (1107 * 2 ^ 52 + 2 ^ 20)
+
+  pub joins :
+      add binary64 lower (sub binary64 upper powers) ≡ round binary64 false (high * 2 ^ 32 + low) 1
+  joins =
+      let has_upper = normal_value 1106 high (omega only are_halves) in
+      let has_lower = normal_value 1074 low (omega only are_halves) in
+      let has_powers = normal_value 1106 (2 ^ 20) (omega only) in
+      by_order (2 ^ 20) high
+        (λ at_least.
+          let steps = (high - 2 ^ 20) * 2 ^ 1106 in
+          ap (add binary64 lower) (
+            sub_values binary64 unit has_unit upper powers steps ((2 ^ 52 + 2 ^ 20) * 2 ^ 1106)
+              (revalued upper _ _ (omega only at_least) has_upper) has_powers)
+          ∙ add_values binary64 unit has_unit lower (round binary64 false steps unit) false _ steps
+              has_lower
+              (round_exact binary64 false steps unit (high - 2 ^ 20) 1106 has_unit
+                (omega only are_halves) (omega only are_halves) refl)
+          ∙ round_same binary64 false ((2 ^ 52 + low) * 2 ^ 1074 + steps) unit (high * 2 ^ 32 + low)
+              1 has_unit (omega only) (omega only at_least))
+        λ is_less.
+          let steps = (2 ^ 20 - high) * 2 ^ 1106 in
+          ap (add binary64 lower) (
+            sub_larger upper powers ((2 ^ 52 + high) * 2 ^ 1106) steps (omega only is_less)
+              has_upper
+              (revalued powers ((2 ^ 52 + 2 ^ 20) * 2 ^ 1106) ((2 ^ 52 + high) * 2 ^ 1106 + steps)
+                (omega only is_less) has_powers))
+          ∙ add_negative lower (round binary64 true steps unit) ((high * 2 ^ 32 + low) * unit) steps
+              (revalued lower _ _ (omega only is_less) has_lower)
+              (round_exact binary64 true steps unit (2 ^ 20 - high) 1106 has_unit (omega only)
+                (omega only) refl)
+          ∙ round_same binary64 false ((high * 2 ^ 32 + low) * unit) unit (high * 2 ^ 32 + low) 1
+              has_unit (omega only) (omega only)
+
+mod _ (φ : Floats) where
+  -- A half of the word, below its half of the exponents of 2 ^ 52 and 2 ^ 84.
+  abbrev pub part : VectorOp → ℕ → ℕ
+  part op x =
+      truncate w64
+        (on_lanes φ (LaneOp.Vector op) w32 (truncate w64 x) (truncate w64 0x4530_0000_4330_0000))
+
+  parts_are : (x : ℕ)
+      → x < 2 ^ 64
+      → (part VectorOp.ZipLow x ≡ 1075 * 2 ^ 52 + x % 2 ^ 32)
+        × (part VectorOp.ZipHigh x ≡ 1107 * 2 ^ 52 + x / 2 ^ 32)
+  unfolding on_lanes join_lanes lanes
+  parts_are x is_word = omega only is_word
+
+  sums_to : (a b : ℕ) (r : Float)
+      → add binary64 (of_bits binary64 a) (of_bits binary64 b) ≡ r
+      → is_nan r ≡ false
+      → arith φ FloatOp.Add binary64 a b ≡ to_bits binary64 r
+  unfolding arith
+  sums_to a b r is_sum is_number = rw (is_sum, is_number) refl
+
+  converts :
+      (x : ℕ) → x < 2 ^ 63 → from_int binary64 w64 x ≡ to_bits binary64 (round binary64 false x 1)
+  unfolding from_int of_int
+  converts x small = rw (to_ℤ-pos w64 x small) refl
+
+  abbrev pub lowered : ℕ → ℕ
+  lowered upper = arith φ FloatOp.Sub binary64 upper (truncate w64 0x4530_0000_0010_0000)
+
+  -- With no top bit, the word reads the same as a signed one.
+  pub parts_convert : (x : ℕ)
+      → x < 2 ^ 63
+      → arith φ FloatOp.Add binary64
+          (part VectorOp.ZipLow x)
+          (truncate w64 (lowered (part VectorOp.ZipHigh x)))
+        ≡ from_int binary64 w64 (truncate w64 x)
+  parts_convert x small =
+      let high = x / 2 ^ 32 in
+      let low = x % 2 ^ 32 in
+      let (is_low, is_high) = parts_are x (omega only small) in
+      let is_powers : truncate w64 0x4530_0000_0010_0000 ≡ 1107 * 2 ^ 52 + 2 ^ 20 = omega in
+      let whole : high * 2 ^ 32 + low ≡ x = omega only in
+      let sum_is = joins high low (omega only small) in
+      let rest = arith φ FloatOp.Sub binary64 (1107 * 2 ^ 52 + high) (1107 * 2 ^ 52 + 2 ^ 20) in
+      let (stands, fits) =
+        arith_word φ FloatOp.Sub binary64 (1107 * 2 ^ 52 + high) (1107 * 2 ^ 52 + 2 ^ 20) in
+      let difference =
+        sub binary64 (of_bits binary64 (1107 * 2 ^ 52 + high))
+          (of_bits binary64 (1107 * 2 ^ 52 + 2 ^ 20)) in
+      let not_nan =
+        (NotNan_of_add binary64 (of_bits binary64 (1075 * 2 ^ 52 + low)) difference
+          (rw sum_is (rw (round_no_nan binary64 false (high * 2 ^ 32 + low) 1) tt))).1 in
+      let is_number : is_nan difference ≡ false = grind_qf only not_nan in
+      ap₂ (λ a b. arith φ FloatOp.Add binary64 a (truncate w64 (lowered b))) is_low is_high
+      ∙ ap
+          (λ it.
+            arith φ FloatOp.Add binary64 (1075 * 2 ^ 52 + low)
+              (truncate w64 (arith φ FloatOp.Sub binary64 (1107 * 2 ^ 52 + high) it)))
+          is_powers
+      ∙ ap (arith φ FloatOp.Add binary64 (1075 * 2 ^ 52 + low)) (mod-eq_of_lt fits)
+      ∙ sums_to _ rest (round binary64 false x 1)
+          (ap (add binary64 (of_bits binary64 (1075 * 2 ^ 52 + low))) (stands.number is_number)
+            ∙ sum_is
+            ∙ ap (λ n. round binary64 false n 1) whole)
+          (is_nan-round binary64 false x 1)
+      ∙ sym (converts x small)
+      ∙ ap (from_int binary64 w64) (sym (mod-eq_of_lt (omega only small)))

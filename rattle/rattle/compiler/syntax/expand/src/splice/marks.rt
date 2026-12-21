@@ -1,0 +1,142 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finding the contracts and marks that a macro may not take or write.
+
+use crate::token::Tokens;
+use crate::{Error, Macro, docs};
+use syntax::{Input, Nonterminal, Piece, TokenBuf, TokenKind};
+
+/// A macro could lose or move a contract in its arguments. Those needn't parse. In a `.rs` file a
+/// function's header has no clauses, so a word such as `spec` is only a name.
+pub(super) fn has_contract(arguments: &Tokens, is_rs: bool) -> bool {
+    let mut is_in_header = false;
+
+    // A header may go on after braces, as after an array's length or another clause.
+    let mut resumes: Vec<usize> = Vec::new();
+    for index in 0..arguments.len() {
+        if resumes.last().copied() == Some(index) {
+            resumes.pop();
+            is_in_header = true;
+        }
+
+        match arguments.spelling(index) {
+            "ensures" | "ghost" | "requires" if arguments.is(index, TokenKind::Identifier) => {}
+            "ensures" | "ghost" | "panics_only_if" | "requires" | "total_if" => return true,
+            "always" | "canceled" | "spec"
+                if is_in_header
+                    && !takes_name(arguments.spelling(index.saturating_sub(1)))
+                    && starts_clause(arguments, docs::next_token(arguments, index)) => {
+                return true;
+            }
+            "for" if is_in_header && next_word(arguments, index).starts_with("\"") => return true,
+            "prove" if next_word(arguments, index) == "!" => return true,
+            "#" if starts_mark(arguments, docs::next_token(arguments, index)) => return true,
+            "fn" => is_in_header = !is_rs,
+            "{" if is_in_header => {
+                resumes.push(arguments.at(index).after);
+                is_in_header = false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn next_word(arguments: &Tokens, index: usize) -> &str {
+    arguments.spelling(docs::next_token(arguments, index))
+}
+
+/// Whether a clause's label or text starts here.
+fn starts_clause(arguments: &Tokens, index: usize) -> bool {
+    arguments.spelling(index) == "{" || arguments.is(index, TokenKind::Identifier)
+}
+
+/// The index follows a `#`.
+fn starts_mark(arguments: &Tokens, mut index: usize) -> bool {
+    if arguments.spelling(index) == "!" {
+        index = docs::next_token(arguments, index);
+    }
+    arguments.spelling(index) == "[" && is_mark(next_word(arguments, index))
+}
+
+/// No clause can follow one of these words.
+fn takes_name(word: &str) -> bool {
+    matches!(
+        word,
+        "enum" | "for" | "if" | "impl" | "in" | "match" | "mod" | "struct" | "trait" | "while"
+    )
+}
+
+fn is_mark(attribute: &str) -> bool {
+    matches!(attribute, "never_panics" | "total")
+}
+
+/// Whether the macro may pass on a `#[partial]` that starts its arguments. They can't have a function,
+/// since the mark could then move to one that reads as total. A macro that a macro wrote could hold one.
+pub(super) fn is_partial_call(
+    called: &Macro,
+    position: Nonterminal,
+    arguments: Input<'_>,
+) -> Result<bool, Error> {
+    if position != Nonterminal::Items {
+        return Ok(false);
+    }
+    for index in 0..called.tokens.len() {
+        if called.tokens.origin(index).mark() != 0 {
+            return Ok(false);
+        }
+    }
+
+    let tokens = Tokens::of(arguments)?;
+    for index in 0..tokens.len() {
+        if tokens.spelling(index) == "fn" {
+            return Ok(false);
+        }
+    }
+    Ok(is_partial_at(&tokens, 0))
+}
+
+/// This looks into calls too, since one in a module that a macro wrote would pass for the source's.
+pub(super) fn has_partial(written: Input<'_>) -> Result<bool, Error> {
+    if !written.as_str().contains('#') || !written.as_str().contains("partial") {
+        return Ok(false);
+    }
+
+    let tokens = Tokens::of(written)?;
+    for index in 0..tokens.len() {
+        if is_partial_at(&tokens, index) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_partial_at(tokens: &Tokens, index: usize) -> bool {
+    tokens.spelling(index) == "#"
+        && tokens.spelling(index.saturating_add(1)) == "["
+        && tokens.spelling(index.saturating_add(2)) == "partial"
+}
+
+/// Those are the items in functions' bodies.
+pub(super) fn has_contract_in_inner_item(piece: &Piece<'_>) -> bool {
+    let mut pending = Vec::new();
+    copy_items(piece, &mut pending);
+    while let Some(tokens) = pending.pop() {
+        if let Ok(item) = &syntax::parse_piece(Nonterminal::Items, tokens.input()) {
+            if item.has_contract(false) {
+                return true;
+            }
+            copy_items(item, &mut pending);
+        }
+    }
+    false
+}
+
+fn copy_items(piece: &Piece<'_>, items: &mut Vec<TokenBuf>) {
+    for input in piece.items_in_bodies() {
+        let mut copy = TokenBuf::new();
+        copy.append(input);
+        items.push(copy);
+    }
+}

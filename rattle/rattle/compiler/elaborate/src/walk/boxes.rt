@@ -1,0 +1,308 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Moving fields out of a box, which a library type can't offer by itself.
+//!
+//! The first such move empties the box into a hidden variable. That stands for `*boxed` wherever the
+//! move has surely run, and what is left of it is dropped when the box would have been,
+//! or is assigned.
+
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use IsSettled, OwesPlace, Settles };
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    Has, HasAny, HasExpr, HasTy, HasValue, HasVariable, IsReady, Keeps, scope_count
+};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::Error;
+use crate::draft::{Ending, ScopeId};
+use crate::op::{Op, Value};
+use crate::place::{Local, Place, Step, Use};
+use crate::walk::task::Task;
+use crate::walk::tasks::{Tasks, then};
+use crate::walk::{Need, Walk, unnamed};
+use base::Span;
+use typeck::{Expr, ExprKind, Variable};
+use types::{Access, Head, LangItem, Ty};
+
+impl<'a> Walk<'a> {
+    /// The place of a value whose fields are about to be used.
+    pub(crate) fn place_for_fields(&mut self, todo: &mut Tasks<'a>, expr: Expr, need: Need)
+        requires known { IsReady self.old × HasExpr self.old expr }
+        requires todo { OwesPlace self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        if need == Need::Move
+            && let ExprKind::OverloadedDeref(boxed) = self.tree.kind(expr)
+            && let Some(variable) = self.owner_of_full_box(expr, boxed)
+        {
+            return then!(
+                self,
+                todo,
+                [
+                    Task::PlaceForFields(boxed, Need::Move),
+                    Task::EmptyBox(expr, boxed, variable),
+                    Task::Place(expr, need),
+                ]
+            );
+        }
+        self.place(todo, expr, need);
+    }
+
+    /// The variable that a box is in, unless other code runs on the way or it has been emptied.
+    fn owner_of_full_box(&mut self, content: Expr, boxed: Expr) -> Option<Variable>
+        requires known { IsReady self.old × HasExpr self.old content × HasExpr self.old boxed }
+        ensures has { IfSome result (HasVariable self.new) }
+        ensures keeps { Keeps self.old self.new }
+    {
+        if self.first_box(content).is_none() || self.content_of(boxed).is_some() {
+            return None;
+        }
+        self.tree.root_of(boxed)
+    }
+
+    /// Where a box's value is, if the box has surely been emptied.
+    pub(crate) fn content_of(&mut self, boxed: Expr) -> Option<Place>
+        requires known { IsReady self.old × HasExpr self.old boxed }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasAny self.new result }
+    {
+        if !self.open.draft.has_emptied() {
+            return None;
+        }
+        let (variable, steps) = self.steps_to(boxed)?;
+        let mut place = self.mention(variable, self.tree.span(boxed).start());
+        for &step in steps.iter().rev() {
+            place = self.follow_step(place, step)?;
+        }
+        self.open.draft.content_behind(place)
+    }
+
+    /// The fields and boxes on the way from a variable, with the last one first.
+    fn steps_to(&self, expr: Expr) -> Option<(Variable, Vec<Expr>)>
+        requires known { HasExpr self.now expr }
+        ensures {
+            IfSome result (λ it. HasVariable self.now it.0 × All (HasExpr self.now) (it.1))
+        }
+    {
+        let (mut steps, mut current) = (Vec::new(), expr);
+        while let ExprKind::Field(base, _) | ExprKind::OverloadedDeref(base) = self
+            .tree
+            .kind(current)
+        {
+            steps.push(current);
+            current = base;
+        }
+        match self.tree.kind(current) {
+            ExprKind::Variable(variable) => Some((variable, steps)),
+            _ => None,
+        }
+    }
+
+    fn follow_step(&mut self, whole: Place, step: Expr) -> Option<Place>
+        requires known { IsReady self.old × HasExpr self.old step }
+        requires whole { Has self.old whole }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasAny self.new result }
+    {
+        match self.tree.kind(step) {
+            ExprKind::Field(_, index) => Some(self.field(whole, 0, index, self.tree.ty(step))),
+            _ => self.open.draft.content_behind(whole),
+        }
+    }
+
+    pub(crate) fn empty_box(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        expr: Expr,
+        boxed: Expr,
+        variable: Variable,
+        place: Place,
+    )
+        requires place { Has self.old place }
+        requires known {
+            IsReady self.old
+            × HasExpr self.old expr
+            × HasExpr self.old boxed
+            × HasVariable self.old variable
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let span = self.tree.span(expr);
+        let scope = self
+            .open
+            .draft
+            .releaser_of(self.open.draft.places().root(place));
+        let content = self.declare_content(scope, expr, variable);
+        then!(
+            self,
+            todo,
+            after self.call_method(todo, span, content, LangItem::DerefMove, boxed, None),
+            [Task::NoteEmptied(place, content, scope)]
+        );
+    }
+
+    pub(crate) fn close_boxes_in(&mut self, place: Place)
+        requires place { Has self.old place }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if self.open.draft.has_opened() {
+            let root = self.open.draft.places().root(place);
+            self.open.draft.close_boxes(Ending::Assigned(root));
+        }
+    }
+
+    pub(crate) fn close_if_overwritten(&mut self, boxed: Place)
+        requires place { Has self.old boxed }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(start) = self.open.draft.take_unchecked(boxed)
+            && self.may_overwrite(boxed, start)
+        {
+            self.close_boxes_in(boxed);
+        }
+    }
+
+    /// The place of a box, if only fields and references lead to it from a variable.
+    pub(crate) fn box_place(&mut self, boxed: Expr) -> Option<Place>
+        requires known { IsReady self.old × HasExpr self.old boxed }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasAny self.new result }
+    {
+        let (variable, steps) = self.plain_steps_to(boxed)?;
+        self.cx.witness(LangItem::DerefMove, self.tree.ty(boxed))?;
+        let mut place = self.find_variable(variable, self.tree.span(boxed).start());
+        for &step in steps.iter().rev() {
+            place = self.follow_plain_step(place, step);
+        }
+        Some(place)
+    }
+
+    /// With the last one first.
+    fn plain_steps_to(&self, expr: Expr) -> Option<(Variable, Vec<Expr>)>
+        requires known { IsReady self.now × HasExpr self.now expr }
+        ensures {
+            IfSome result (λ it. HasVariable self.now it.0 × All (HasExpr self.now) (it.1))
+        }
+    {
+        let (mut steps, mut current) = (Vec::new(), expr);
+        while let ExprKind::Field(base, _) | ExprKind::Deref(base) = self.tree.kind(current) {
+            if matches!(self.cx.types.head(self.tree.ty(base)), Head::Pointer { .. }) {
+                return None;
+            }
+            steps.push(current);
+            current = base;
+        }
+        match self.tree.kind(current) {
+            ExprKind::Variable(variable) => Some((variable, steps)),
+            _ => None,
+        }
+    }
+
+    fn follow_plain_step(&mut self, whole: Place, step: Expr) -> Place
+        requires known { IsReady self.old × HasExpr self.old step }
+        requires whole { Has self.old whole }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        match self.tree.kind(step) {
+            ExprKind::Field(_, index) => self.field(whole, 0, index, self.tree.ty(step)),
+            _ => self.step(whole, Step::Deref, self.tree.ty(step)),
+        }
+    }
+
+    /// A box's value is borrowed mutably once, for all of its fields that are then used.
+    pub(crate) fn open_box(&mut self, todo: &mut Tasks<'a>, expr: Expr, boxed: Expr, place: Place)
+        requires place { Has self.old place }
+        requires known { IsReady self.old × HasExpr self.old expr × HasExpr self.old boxed }
+        requires todo { OwesPlace self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (ty, span) = (self.tree.ty(expr), self.tree.span(expr));
+        let reference = self.cx.types.reference(Access::Unique, ty);
+        let scope = self.open.draft.scope_of_temporary(expr);
+        let holder = self.temporary_in(scope, span, reference);
+        then!(
+            self,
+            todo,
+            after self.call_method(todo, span, holder, LangItem::DerefMut, boxed, None),
+            [Task::Opened(place, holder, scope, ty)]
+        );
+    }
+
+    /// Gives the place of the box's value.
+    pub(crate) fn note_opened(
+        &mut self,
+        boxed: Place,
+        holder: Place,
+        scope: ScopeId,
+        ty: Ty,
+    ) -> Place
+        requires places { Has self.old boxed × Has self.old holder }
+        requires scope { scope < scope_count self.old }
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        if self.open.is_async {
+            self.release_later(scope, holder);
+        }
+        let content = self.step(holder, Step::Deref, ty);
+        self.open.draft.note_opened(boxed, content, scope);
+        content
+    }
+
+    /// Whether a raw pointer may replace this box.
+    pub(crate) fn may_change_unseen(&self, boxed: Expr) -> bool
+        requires known { HasExpr self.now boxed }
+    {
+        matches!(self.tree.root_of(boxed), Some(variable) if self.tree.is_addressed(variable))
+    }
+
+    fn declare_content(&mut self, scope: ScopeId, expr: Expr, variable: Variable) -> Place
+        requires known { IsReady self.old × HasExpr self.old expr × HasVariable self.old variable }
+        requires scope { scope < scope_count self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let span = self.tree.span(expr);
+        if self.tree.is_addressed(variable) {
+            self.cx.report(span, Error::EmptiesAddressedBox);
+        }
+        let local = Local {
+            is_mutable: self.local_for(variable).0.is_mutable,
+            ..unnamed(span)
+        };
+        self.open.draft.declare(scope, local, self.tree.ty(expr))
+    }
+
+    /// Assigns over a value that may need a drop. A box in it stands for itself again.
+    pub(crate) fn replace(&mut self, span: Span, place: Place, value: Value)
+        requires known { IsReady self.old }
+        requires place { Has self.old place }
+        requires value { HasValue self.old value }
+        ensures { Keeps self.old self.new }
+    {
+        if self.replace_unwinding(span, place, value) {
+            return;
+        }
+        self.push(span, Op::Store(place, value));
+        if !self.open.draft.places().is(place, Use::HoldsEmptied) {
+            return;
+        }
+
+        let root = self.open.draft.places().root(place);
+        if self.open.draft.loops_over_content(root) {
+            self.cx.report(span, Error::PartialMoveOutOfBox);
+        }
+        if let Some(content) = self.open.draft.content_of(place) {
+            self.push(span, Op::Release(content));
+        }
+        self.open.draft.forget_emptied(Ending::Assigned(root));
+    }
+}

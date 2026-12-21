@@ -1,0 +1,357 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The regions of a type that has parts.
+
+ghost { from Rattle.borrowck.specs.Ids.Tables use Grows, HasEvidence };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Machine use Leads };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Outcomes use some_regions };
+ghost { from Rattle.borrowck.specs.Internal.Terms.Types use IsCompound, Reads };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome, OnNone, OnSome };
+
+use crate::context::{Scope, homes};
+use crate::ids::EvidenceId;
+use crate::regions::terms::{
+    Frame, Next, OnEvidence, OnRegions, Task, Term, Value, is_for_machine,
+};
+use crate::regions::{Regions, Relations, Shortcuts};
+use crate::witnesses::evidence::known_evidence;
+use crate::witnesses::values::{is_unread, ready_value};
+use stack::{Stack, Step};
+use types::{Head, Table, Ty};
+use walk::Preorder;
+
+pub fn read_regions<'a>(relations: &mut Relations, scope: &Scope<'a>, term: Term<'a>) -> Next<'a>
+    requires { Reads scope.now relations.old.tables term }
+    ensures { Leads scope.now (some_regions relations.old.tables) relations.new.tables result }
+{
+    if let Some(regions) = relations.leaf_regions(scope, &term) {
+        return Step::Done(Value::Regions(regions));
+    }
+    if let Some((whole, index)) = known_whole(relations, scope, &term) {
+        let value = ready_value(relations, scope, whole, index);
+        return Step::Done(Value::Regions(value));
+    }
+    if let Head::Part(index) = scope.head(term.home, term.ty) {
+        let taken = homes::lifetimes(term.home, term.ty, &term.instance);
+        let ty = homes::parts(term.home, term.ty, &term.instance)[0];
+        return Step::Call(
+            Task::EvidenceAt(Term { ty, ..term }, taken),
+            Frame::Evidence(OnEvidence::Projected(index)),
+        );
+    }
+    Compound::new(relations, scope, &term).read_parts(relations, scope)
+}
+
+/// Like [`read_regions`] without the machine, which is faster. It gives `None` if a witness has to
+/// be read.
+#[inline(never)]
+pub fn plain_regions(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    term: &Term<'_>,
+) -> Option<Regions>
+    requires { Reads scope.now relations.old.tables term.now }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IfSome result λ it. it.end ≤ relations.new.tables.regions }
+    ensures kept { OnNone result (relations.new.tables ≡ relations.old.tables) }
+{
+    if let Some(regions) = reference_to_leaf(relations, scope, term) {
+        return Some(regions);
+    }
+    if needs_witness(relations, scope, term) {
+        return None;
+    }
+    if let Some(regions) = known_part(relations, scope, term) {
+        return Some(regions);
+    }
+    let mut whole = Compound::new(relations, scope, term);
+    if whole.read_leaves(relations, scope).is_none() {
+        return Some(whole.found);
+    }
+    Some(nested_regions(relations, scope, whole))
+}
+
+/// The usual case, where nothing is noted.
+#[inline(always)]
+fn reference_to_leaf(
+    relations: &mut Relations,
+    scope: &Scope<'_>,
+    term: &Term<'_>,
+) -> Option<Regions>
+    requires { Reads scope.now relations.old.tables term.now }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IfSome result λ it. it.end ≤ relations.new.tables.regions }
+    ensures kept { OnNone result (relations.new.tables ≡ relations.old.tables) }
+{
+    let Term { home, ty, instance } = *term;
+    let head = scope.head(home, ty);
+    if !matches!(head, Head::Reference(_))
+        || instance.is_header
+        || !instance.binder.is_empty()
+        || relations.unheld.is_tracked
+    {
+        return None;
+    }
+    let (parts, inside) = (homes::parts(home, ty, &instance), instance.under(head));
+    let pointee = Term {
+        home,
+        ty: parts[0],
+        instance: inside,
+    };
+    let behind = relations.leaf_regions(scope, &pointee)?;
+    let lifetimes = relations.lifetimes(homes::lifetimes(home, ty, &instance), &inside);
+    Some(relations.concat(lifetimes, behind))
+}
+
+#[inline(never)]
+fn nested_regions(relations: &mut Relations, scope: &Scope<'_>, mut at: Compound<'_>) -> Regions
+    requires { IsCompound scope.now relations.old.tables at }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { result.end ≤ relations.new.tables.regions }
+{
+    let mut outer = Stack::new();
+    'parts: loop {
+        if let Some(part) = at.read_leaves(relations, scope) {
+            let mut inner = Compound::new(relations, scope, &part);
+            if inner.read_leaves(relations, scope).is_some() {
+                outer.push(at);
+                at = inner;
+            } else {
+                at.add_part(relations, scope, inner.found);
+            }
+            continue;
+        }
+        let found = at.found;
+        let Some(whole) = outer.pop() else {
+            return found;
+        };
+        at = whole;
+        at.add_part(relations, scope, found);
+    }
+}
+
+/// For an associated type, the evidence that it is taken from and its index, if its value is at hand.
+#[inline]
+fn known_whole(
+    relations: &Relations,
+    scope: &Scope<'_>,
+    term: &Term<'_>,
+) -> Option<(EvidenceId, u32)>
+    requires { Reads scope.now relations.now.tables term.now }
+    ensures { IfSome result λ it. HasEvidence relations.now.tables it.0 }
+{
+    let Head::Part(index) = scope.head(term.home, term.ty) else {
+        return None;
+    };
+    if !homes::lifetimes(term.home, term.ty, &term.instance).is_empty() {
+        return None;
+    }
+    let ty = homes::parts(term.home, term.ty, &term.instance)[0];
+    let whole = known_evidence(relations, scope, &Term { ty, ..*term })?;
+    if is_unread(relations, scope, whole, index) {
+        return None;
+    }
+    Some((whole, index))
+}
+
+#[inline]
+fn known_part(relations: &mut Relations, scope: &Scope<'_>, term: &Term<'_>) -> Option<Regions>
+    requires { Reads scope.now relations.old.tables term.now }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IfSome result λ it. it.end ≤ relations.new.tables.regions }
+    ensures kept { OnNone result (relations.new.tables ≡ relations.old.tables) }
+{
+    let (whole, index) = known_whole(relations, scope, term)?;
+    Some(ready_value(relations, scope, whole, index))
+}
+
+/// Those of a type with no parts to read, or of such an associated type.
+#[inline(always)]
+fn ready_regions(relations: &mut Relations, scope: &Scope<'_>, term: &Term<'_>) -> Option<Regions>
+    requires { Reads scope.now relations.old.tables term.now }
+    ensures grows { Grows relations.old.tables relations.new.tables }
+    ensures valid { IfSome result λ it. it.end ≤ relations.new.tables.regions }
+    ensures kept { OnNone result (relations.new.tables ≡ relations.old.tables) }
+{
+    match relations.leaf_regions(scope, term) {
+        Some(regions) => Some(regions),
+        None => known_part(relations, scope, term),
+    }
+}
+
+/// Whether an associated type in it is taken from a witness that has yet to be read.
+#[inline(always)]
+fn needs_witness(relations: &Relations, scope: &Scope<'_>, term: &Term<'_>) -> bool
+    requires { Reads scope.now relations.now.tables term.now }
+{
+    let table = term.home.table;
+    for &part in table.children_at(term.ty) {
+        if !table.children_at(part).is_empty() {
+            return nested_needs_witness(relations, scope, term);
+        }
+    }
+    matches!(table.head_at(term.ty), Head::Part(_)) && known_whole(relations, scope, term).is_none()
+}
+
+fn nested_needs_witness(relations: &Relations, scope: &Scope<'_>, term: &Term<'_>) -> bool
+    requires { Reads scope.now relations.now.tables term.now }
+{
+    let mut walk = Preorder::new(term.ty);
+    while let Some(ty) = walk.next() {
+        match term.home.table.head_at(ty) {
+            Head::Part(_) if known_whole(relations, scope, &Term { ty, ..*term }).is_none() => {
+                return true;
+            }
+            Head::Part(_) | Head::Impl(_) | Head::BuiltIn(_) | Head::DynTable => {}
+            _ => walk.enter(homes::parts(term.home, ty, &term.instance)),
+        }
+    }
+    false
+}
+
+#[inline(always)]
+pub fn needs_machine(table: &Table, ty: Ty) -> bool
+    requires { Has table.now ty }
+{
+    for &part in table.children_at(ty) {
+        if !table.children_at(part).is_empty() || is_for_machine(table.head_at(part)) {
+            return nested_needs_machine(table, ty);
+        }
+    }
+    is_for_machine(table.head_at(ty))
+}
+
+fn nested_needs_machine(table: &Table, ty: Ty) -> bool
+    requires { Has table.now ty }
+{
+    let mut walk = Preorder::new(ty);
+    while let Some(part) = walk.next() {
+        match table.head_at(part) {
+            head if is_for_machine(head) => return true,
+            Head::Impl(_) | Head::BuiltIn(_) | Head::DynTable => {}
+            _ => walk.enter(table.children_at(part)),
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+pub struct Compound<'a> {
+    whole: Term<'a>,
+    lifetimes: Regions,
+    /// Its lifetimes, and the regions of the parts before the next.
+    found: Regions,
+    next: usize,
+}
+
+impl<'a> Compound<'a> {
+    #[inline(always)]
+    fn new(relations: &mut Relations, scope: &Scope<'_>, whole: &Term<'a>) -> Self
+        requires { Reads scope.now relations.old.tables whole.now }
+        ensures grows { Grows relations.old.tables relations.new.tables }
+        ensures state { IsCompound scope.now relations.new.tables result }
+    {
+        let Term { home, ty, instance } = *whole;
+        let head = scope.head(home, ty);
+        let lifetimes = relations.lifetimes(
+            homes::lifetimes(home, ty, &instance),
+            &instance.under(head),
+        );
+        let compound = Compound {
+            whole: *whole,
+            lifetimes,
+            found: relations.before_part(scope, whole, 0, lifetimes),
+            next: 0,
+        };
+        if compound.is_opened() {
+            relations.note_lifetime_bounds(scope, head, lifetimes);
+        }
+        compound
+    }
+
+    #[inline]
+    fn is_opened(&self) -> bool {
+        let instance = &self.whole.instance;
+        (instance.is_header || !instance.binder.is_empty()) && !self.lifetimes.is_empty()
+    }
+
+    #[inline]
+    fn read_parts(mut self, relations: &mut Relations, scope: &Scope<'a>) -> Next<'a>
+        requires { IsCompound scope.now relations.old.tables self }
+        ensures { Leads scope.now (some_regions relations.old.tables) relations.new.tables result }
+    {
+        match self.read_leaves(relations, scope) {
+            Some(part) => Step::Call(Task::Regions(part), Frame::Regions(OnRegions::Part(self))),
+            None => Step::Done(Value::Regions(self.found)),
+        }
+    }
+
+    pub fn after_part(
+        mut self,
+        relations: &mut Relations,
+        scope: &Scope<'a>,
+        part: Regions,
+    ) -> Next<'a>
+        requires state { IsCompound scope.now relations.old.tables self }
+        requires next { self.next + 1 < 2 ^ 64 }
+        requires part { part.end ≤ relations.old.tables.regions }
+        ensures { Leads scope.now (some_regions relations.old.tables) relations.new.tables result }
+    {
+        self.add_part(relations, scope, part);
+        self.read_parts(relations, scope)
+    }
+
+    /// Adds the parts that `ready_regions` can read, and gives the first that it can't.
+    #[inline(always)]
+    fn read_leaves(&mut self, relations: &mut Relations, scope: &Scope<'_>) -> Option<Term<'a>>
+        requires { IsCompound scope.now relations.old.tables self.old }
+        ensures grows { Grows relations.old.tables relations.new.tables }
+        ensures state { IsCompound scope.now relations.new.tables self.new }
+        ensures part { IfSome result (Reads scope.now relations.new.tables) }
+        ensures next { OnSome result (self.new.next + 1 < 2 ^ 64) }
+    {
+        let Term { home, ty, instance } = self.whole;
+        let (parts, inside) = (
+            homes::parts(home, ty, &instance),
+            instance.under(scope.head(home, ty)),
+        );
+        'leaves: while self.next < parts.len() {
+            let part = Term {
+                home,
+                ty: parts[self.next],
+                instance: inside,
+            };
+            let Some(more) = ready_regions(relations, scope, &part) else {
+                return Some(part);
+            };
+            self.add_part(relations, scope, more);
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn add_part(&mut self, relations: &mut Relations, scope: &Scope<'_>, part: Regions)
+        requires state { IsCompound scope.now relations.old.tables self.old }
+        requires next { self.old.next + 1 < 2 ^ 64 }
+        requires part { part.end ≤ relations.old.tables.regions }
+        ensures grows { Grows relations.old.tables relations.new.tables }
+        ensures state { IsCompound scope.now relations.new.tables self.new }
+    {
+        if self.is_opened() {
+            let head = scope.head(self.whole.home, self.whole.ty);
+            let may_chain = self.whole.instance.binder.is_empty()
+                && !matches!(relations.shortcuts, Shortcuts::Forbidden);
+            relations.note_part_bounds(scope, head, self.lifetimes, self.next, part, may_chain);
+        }
+        if self.whole.instance.is_header && !part.is_empty() {
+            let head = scope.head(self.whole.home, self.whole.ty);
+            relations.note_static_part(scope, head, self.next, part);
+        }
+        let added = relations.as_part(scope, &self.whole, self.next, part);
+        let found = relations.concat(self.found, added);
+        self.next += 1;
+        self.found = relations.before_part(scope, &self.whole, self.next, found);
+    }
+}

@@ -1,0 +1,260 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The wording of errors.
+
+mod compile;
+
+use base::Name;
+use codegen::{BuildError, Refusal};
+pub use compile::{compile_error, error_about};
+use driver::LoadError;
+use limits::CompilationConfig;
+use object::Symbol;
+
+pub fn limits(limits: CompilationConfig) -> String {
+    format!("`--max-type-depth {}`", limits.max_type_depth())
+}
+
+pub fn load_error(path: &str, error: &LoadError) -> String {
+    match error {
+        LoadError::Io(error) => format!("can't read {path}: {error}"),
+        LoadError::NotUtf8 => format!("{path} isn't UTF-8"),
+        LoadError::RepeatedId => format!(
+            "the module in {path} is declared twice, or its path has the same hash as another's"
+        ),
+        LoadError::TwoFiles =>
+            format!("the module in {path} has a second file, which ends in `.rs`; remove one"),
+        LoadError::PathOutside => format!(
+            "a `#[path]` in {path} isn't a plain string, or leaves the folder of the crate's root"
+        ),
+        LoadError::PathToContracts =>
+            format!("a `#[path]` can't lead to a `.rt` file, such as {path}"),
+        LoadError::CyclicPath => format!("a `#[path]` leads to {path} from inside it"),
+        LoadError::TooManyFiles => format!(
+            "the crate has more than {} modules with files, at {path}",
+            limits::MAX_MODULE_FILES
+        ),
+        LoadError::TooLarge => format!("{path} has more than {} bytes", limits::MAX_FILE_BYTES),
+    }
+}
+
+pub fn version_error(error: &link_versions::Error) -> String {
+    use link_versions::Error;
+
+    match error {
+        Error::Stale(krate, dependency) => format!(
+            "`{}` was compiled against another version of `{}`",
+            krate.as_str(),
+            dependency.as_str()
+        ),
+        Error::Missing(krate, dependency) => format!(
+            "`{}` depends on `{}`, whose object is missing",
+            krate.as_str(),
+            dependency.as_str()
+        ),
+        Error::SameName(krate) =>
+            format!("two crates are named `{}`, so rename one", krate.as_str()),
+    }
+}
+
+pub fn collision(first: &Name, second: &Name) -> String {
+    format!(
+        "`{}` and `{}` have the same hash, so rename one",
+        first.as_str(),
+        second.as_str()
+    )
+}
+
+/// The end of a message about a missing definition, which names the item or its caller.
+pub fn allocator_advice(name: &str) -> &'static str {
+    if name.starts_with("global::extern-") || name.starts_with("alloc::alloc::") {
+        "; the program has no allocator, which it gets by depending on `std` directly or from `#[global_allocator]`"
+    } else {
+        ""
+    }
+}
+
+pub fn undefined(name: &str) -> String {
+    format!("no object defines `{name}`{}", allocator_advice(name))
+}
+
+pub fn link_error(error: &link::Error, main: &str) -> String {
+    use link::Error;
+
+    match error {
+        Error::Undefined(name) | Error::Stale(name) if name.as_str() == main => no_main(main),
+        Error::Duplicate(name) if name.as_str().starts_with("global::extern-") => String::from(
+            "two crates set the allocator, as each does that has a `main` or a `#[global_allocator]`",
+        ),
+        Error::Duplicate(name) => format!("`{}` is defined twice", name.as_str()),
+        Error::Collision(first, second) => collision(first, second),
+        Error::Undefined(name) => undefined(name.as_str()),
+        Error::Stale(name) => format!(
+            "`{}` has changed since a crate that uses it was compiled",
+            name.as_str()
+        ),
+        Error::UnknownTarget(name, symbol) => format!(
+            "`{}` refers to {symbol:?}, which its object doesn't declare",
+            name.as_str()
+        ),
+        Error::BadAlignment(name) =>
+            format!("the alignment of `{}` isn't a power of two", name.as_str()),
+        Error::Malformed(name) => format!("`{}` is malformed in its object", name.as_str()),
+        Error::NoStart => String::from("no object defines where the program starts"),
+        Error::TooLarge => format!(
+            "the program, its `--table-space` and the padding that aligns its statics don't fit in the {} GiB of memory that an executable may use",
+            limits::MAX_IMAGE_BYTES >> 30
+        ),
+        Error::NamesTooLong => format!(
+            "the names of the program's items have to take fewer than {} bytes",
+            limits::MAX_NAME_BYTES
+        ),
+        Error::TooFar(name) => format!(
+            "`{}` has too much code for a program of 2 GiB or more, so split it up; if it is small, its object is damaged",
+            name.as_str()
+        ),
+    }
+}
+
+pub fn needs_image(function: &str) -> String {
+    format!("the program calls foreign code through `{function}`, so it needs an `--image`")
+}
+
+pub fn adapter_error(error: &adapters::Error) -> String {
+    format!(
+        "a value that `{}` passes to or from foreign code is too large",
+        error.0.as_str()
+    )
+}
+
+pub fn export_error(error: &hosted::ExportError) -> String {
+    use hosted::ExportError;
+
+    match error {
+        ExportError::Repeated(name) => format!("two functions are exported as `{}`", name.as_str()),
+        ExportError::Reserved(name) => format!(
+            "the runtime needs the name `{}`, so no function can be exported as that",
+            name.as_str()
+        ),
+    }
+}
+
+pub fn image_error(path: &str, error: &hosted::Error) -> String {
+    use hosted::Error;
+
+    match error {
+        Error::Malformed => format!("{path} isn't a valid ELF executable for x86-64"),
+        Error::NoImports => format!(
+            "{path} wasn't linked with the `imports` step's output, or already holds a program"
+        ),
+        Error::Lacks(name) => format!(
+            "{path} lacks `{}`, so link it again with this program's imports",
+            name.as_str()
+        ),
+        Error::NotExported(name) => format!(
+            "{path} expects an export `{}`, so link it again with this program's imports",
+            name.as_str()
+        ),
+        Error::OtherMain => format!(
+            "exactly one of the crate and the foreign code in {path} must have a `main`, so link it again with this program's imports"
+        ),
+        Error::TooLarge => format!("{path} takes more than {} bytes", limits::MAX_IMAGE_BYTES),
+        Error::MayBeUnloaded => format!(
+            "{path} is a shared object that has to stay loaded, so link it again with `-z nodelete`"
+        ),
+    }
+}
+
+pub fn build_error(error: &BuildError, main: &str) -> String {
+    match error {
+        BuildError::Missing(id) => format!(
+            "no codegen interface declares the item {:016x}",
+            id.to_bits()
+        ),
+        BuildError::SameId(id) => format!("two items have the id {:016x}", id.to_bits()),
+        BuildError::OtherId(name) => format!(
+            "the static `{}` is listed under another id than its own",
+            name.as_str()
+        ),
+        BuildError::TypeTooLarge(name) => format!(
+            "`{}` uses a type that is too large, or nests too deeply",
+            name.as_str()
+        ),
+        BuildError::NoMain => format!("the linked program doesn't start at `fn {main}() -> u8`"),
+        BuildError::TableInStatic(name) => format!(
+            "`{}` holds a `dyn` or a generic function, which a library's static can't",
+            name.as_str()
+        ),
+        BuildError::Refused(name, refusal) => format!(
+            "`{}` can't be compiled: {}",
+            name.as_str(),
+            refused(*refusal)
+        ),
+        BuildError::Unproved(name) =>
+            format!("no proved backend can compile `{}` yet", name.as_str()),
+        BuildError::LeftOut(name) => format!(
+            "the program needs a part of `{}` that was left out",
+            name.as_str()
+        ),
+        BuildError::UnprovedLocal => String::from(
+            "the linked program has a thread local or a static that no theorem covers",
+        ),
+        BuildError::StaleRewrite(id) => format!(
+            "the optimizer read another version of the item {:016x}",
+            id.to_bits()
+        ),
+        BuildError::UnusableCopy(id) => format!(
+            "some code leads to the specialized copy {:016x}, which this link can't check",
+            id.to_bits()
+        ),
+        BuildError::Link(link::Error::UnknownTarget(name, Symbol::Function(_))) => format!(
+            "`{}` calls a function that no object defines, and a proved program has no foreign code{}",
+            name.as_str(),
+            allocator_advice(name.as_str())
+        ),
+        BuildError::Link(error) => link_error(error, main),
+        BuildError::ForeignStackTooLarge => String::from(
+            "`--foreign-stack` has to be less than 2 GiB",
+        ),
+        BuildError::OtherLimits => String::from(
+            "an input was built with another `--max-type-depth` than this step was given",
+        ),
+        BuildError::OtherReserve => String::from(
+            "compiler bug: the runtime's sizes don't match the stack room that its routines need; please report it",
+        ),
+
+        BuildError::NotCompiled(name) => format!("no object has the code of `{}`", name.as_str()),
+        BuildError::OtherMir(name) => format!(
+            "`{}` was compiled from other MIR than was proved",
+            name.as_str()
+        ),
+        BuildError::StaleDeclaration(name) => format!(
+            "an object relies on a definition of `{}` that the proved program doesn't have",
+            name.as_str()
+        ),
+        BuildError::StaleConvention(name) =>
+            format!("the objects disagree on how `{}` is called", name.as_str()),
+    }
+}
+
+fn refused(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::IllTyped => "its MIR is ill typed",
+        Refusal::MissingSignature => "the signature of a generic function that it calls is missing",
+        Refusal::Unproved => "the backend's proof doesn't cover it yet",
+        Refusal::Unsupported => "the backend has no code for a part of it yet",
+        Refusal::LargeFrame => "its stack frame is too large",
+        Refusal::LargeType => "it uses a type that is too large, or nests too deeply",
+        Refusal::LargeCode => "its code is too large",
+        Refusal::LargeStatic => "it is too large for a static",
+        Refusal::LargeTable => "it has too many generic arguments, types or methods",
+        Refusal::BadRepr => "its tag, alignment, range, order or discriminants aren't valid",
+        Refusal::LargeRecipe | Refusal::TooManyMembers =>
+            "it has too many generic parameters, calls, types, fields or variants: an item has room for a few thousand",
+    }
+}
+
+pub fn no_main(main: &str) -> String {
+    format!("`{main}` must be defined in the crate's root, with no parameters and no `async`")
+}

@@ -1,0 +1,420 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the operators on scalars compute.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Adding use Has, extracted, ideal, the_float, the_word
+from Rattle.flat.specs.Internal.Fine use IsSide, IsWide
+from Rattle.flat.specs.Internal.Types use IsType, is_float, is_scalar, is_signed as has_sign
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, data-Datum as Datum, data-Form as Form, data-Lowerer as Lowerer,
+    data-Type as Data-Type
+from Rattle.flat_ir.specs.Meaning use State
+from Rattle.flat_ir.specs.Operators use alu_of, is_wide, is_width, width_of, words_test, x86_floats
+from Rattle.flat_ir.specs.Program use Placement, Program, is_among
+from Rattle.flat_ir.specs.Words use low_part, number_in, plain, unknown
+from Rattle.flat_ir.types use Kind
+from Rattle.flat_stages.specs.Building use Extends, Reading, Yields, result_of, the_value_as
+from Rattle.machine.types use Float
+from Rattle.mid.specs.Ops use bin, div, un
+from Rattle.mid.types use BinOp, DivOp, UnOp
+from Rattle.mir.specs.Meaning use binary_op_of, unary_op_of
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-UnaryOp as UnaryOp
+use Rattle.o3_tracking.specs.Floats
+from Rattle.o3_tracking.specs.Numbers use provenance_of
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Scalar, a_bool, a_float, an_int, repr_of_scalar, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Value.WholePart use HasWholePart
+from Rattle.x64_refinement.specs.Internal.Value.Words use Represents, scalar_of
+from RattleIeee.Bits use of_bits
+from RattleIntegers.Integer use pos
+from RattleLanguage.Floats use float_size
+from RattleLanguage.Operators use
+    binary_value, cast_value, constant_value, reinterpreted_value, rounded_value, saturated_value,
+    truncated_value, unary_value
+from RattleLanguage.Options use all, only_if, ◌>>=◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value, is_signed, no_provenance, width
+from RattleLemmas.Widths use of_bool, w64
+from RattleLemmas.Words use sign_extend
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Types
+
+abbrev pub is_bool : Form → Bool
+is_bool Form.Bool = true
+is_bool _ = false
+
+abbrev pub is_large : Data-Type → Bool
+is_large ty = elim ty.form [ Form.Unsigned ↦ eqb ty.size 8 | _ ↦ false ]
+
+abbrev pub type_for : Scalar → Data-Type
+type_for a_bool = record { form = Form.Bool; size = 1 }
+type_for (an_int ty) = record {
+  form = cond (is_signed ty) Form.Signed Form.Unsigned;
+  size = width ty / 8;
+}
+type_for (a_float format) = record { form = Form.Float; size = float_size format }
+
+abbrev pub IsTypeOf : Data-Type → Value → Type 0
+IsTypeOf ty value = (kind : Scalar) × (scalar_of value ≡ some kind) × (ty ≡ type_for kind)
+
+abbrev pub IsNew : Data-Type → Value → Type 0
+IsNew ty value = IsTypeOf ty value × (provenance_of value ≡ no_provenance)
+
+abbrev pub StandsFor : Data-Type → Mir.Ty → Type 0
+StandsFor ty own = (kind : Scalar) × (repr_of_scalar own ≡ scalar_repr kind) × (ty ≡ type_for kind)
+
+-- A float's bits, or any other scalar extended to 64 bits.
+abbrev pub IsWordOf : ℕ → Value → Type 0
+IsWordOf = Represents λ _. Unit
+
+-- ## Facts
+
+-- The low bytes of a value are those of a number.
+pub record Fact : Type 0 where
+  pub is_float : Bool
+  pub value : ℕ
+  pub width : ℕ
+  pub number : ℕ
+
+abbrev pub word_is : (value number : ℕ) → Fact
+word_is value number = record { is_float = false; value = value; width = 8; number = number }
+
+abbrev pub float_is : (width value number : ℕ) → Fact
+float_is width value number = record {
+  is_float = true;
+  value = value;
+  width = width;
+  number = number;
+}
+
+abbrev pub fact_for : Value → (value number : ℕ) → Fact
+fact_for (Value.float format _) = float_is (float_size format)
+fact_for (Value.maybe_nan format _) = float_is (float_size format)
+fact_for _ = word_is
+
+abbrev pub subject : Fact → Reading
+subject fact = the_value_as fact.is_float fact.value
+
+abbrev pub is_number : ℕ → Option ℕ → Bool
+is_number n (some m) = eqb m n
+is_number _ none = false
+
+unfoldable pub holds : Program → Placement → (symbol : ℕ → ℕ) → State → Fact → Bool
+holds program placement symbol now fact =
+    ltb fact.value now.position
+    && is_number (fact.number % 256 ^ fact.width)
+        (subject fact program placement symbol now >>= number_in fact.width)
+
+abbrev pub provided : List Fact → Fact → Reading
+provided facts fact program placement symbol now =
+    only_if (all (holds program placement symbol now) facts)
+      (low_part fact.width (plain fact.number) unknown)
+
+-- If the facts hold before the new operations, one more holds after them.
+pub record Reaches (old new : Builder) (facts : List Fact) (fact : Fact) : Type 0 where
+  pub yields : Yields (program_of old) (program_of new) (subject fact) (provided facts fact)
+
+pub record Grows (old new : Builder) (result : ℕ) : Type 0 where
+  pub keeps : new ≡ record old { ops = new.ops }
+  pub extends : Extends (program_of old) (program_of new)
+  pub has : Has new result
+
+pub record Calculates (old new : Lowerer) (result : ℕ) (Claim : Type 0) : Type 0 where
+  pub keeps : new ≡ record old { b = new.b; is_supported = new.is_supported }
+  pub grows : Grows old.b new.b result
+  pub was_supported : new.is_supported ≡ true → old.is_supported ≡ true
+  pub claim : new.is_supported ≡ true → Claim
+
+abbrev pub IsReady : Lowerer → Datum → Type 0
+IsReady l it = is_scalar it.ty.form ≡ true → Has l.b it.at
+
+pub record IsOperand (b : Builder) (ty : Data-Type) (at : ℕ) : Type 0 where
+  pub is_type : IsType ty
+  pub is_scalar : is_scalar ty.form ≡ true
+  pub side : IsSide b (is_float ty.form) at
+
+abbrev pub MayBeOperand : Builder → Datum → Type 0
+MayBeOperand b it = is_scalar it.ty.form ≡ true → IsOperand b it.ty it.at
+
+abbrev pub IsWordType : Data-Type → Type 0
+IsWordType ty = IsType ty × (is_scalar ty.form ≡ true) × (is_float ty.form ≡ false)
+
+abbrev pub IsArithmetic : (code width : ℕ) → Type 0
+IsArithmetic code width = (is_among [ 0x58, 0x59, 0x5C, 0x5E ] code ≡ true) × IsWide width
+
+abbrev pub answer_type : (is_test : Bool) → Data-Type → Data-Type
+answer_type is_test ty = cond is_test (type_for a_bool) ty
+
+abbrev pub ordering_type : Data-Type
+ordering_type = type_for (an_int Mir.i8)
+
+-- ## On numbers
+
+mod _ (ty : Data-Type) where
+  abbrev pub widened : ℕ → ℕ
+  widened n =
+      cond (has_sign ty.form) (sign_extend (width_of ty.size) w64 (n % 256 ^ ty.size))
+        (n % 256 ^ ty.size)
+
+  abbrev pub span : ℕ
+  span = cond (leb ty.size 4 && not (has_sign ty.form)) 4 8
+
+  abbrev pub tested : ℕ
+  tested = cond (leb ty.size 4) 4 8
+
+  abbrev pub all_bits : ℕ
+  all_bits = 256 ^ cond (has_sign ty.form) 8 (min ty.size 8) - 1
+
+  abbrev pub in_mode : Mode → ℕ → Option ℕ
+  in_mode Mode.Strict n = some n
+  in_mode Mode.Wrapping n = some (widened n)
+  in_mode _ _ = none
+
+abbrev pub condition_of : BinaryOp → (is_signed : Bool) → ℕ
+condition_of BinaryOp.Eq _ = 4
+condition_of BinaryOp.Ne _ = 5
+condition_of BinaryOp.Lt signed = cond signed 12 2
+condition_of BinaryOp.Ge signed = cond signed 13 3
+condition_of BinaryOp.Gt signed = cond signed 15 7
+condition_of BinaryOp.Le signed = cond signed 14 6
+condition_of _ _ = 16
+
+mod _ (width x y : ℕ) where
+  abbrev pub combined : BinOp → ℕ
+  combined operator = bin operator (width_of width) (x % 256 ^ width) (y % 256 ^ width)
+
+  abbrev pub shifted : BinOp → ℕ
+  shifted operator = bin operator (width_of width) (x % 256 ^ width) (y % 256)
+
+  abbrev pub divided : DivOp → Option ℕ
+  divided operator = only_if (ltb x (256 ^ width) && ltb y (256 ^ width)) tt >>= λ _.
+      div operator (width_of width) x y
+
+  abbrev pub compared : (condition : ℕ) → Option ℕ
+  compared condition =
+      words_test condition (width_of width) (x % 256 ^ width) (y % 256 ^ width) >>= λ answer.
+      some (of_bool answer)
+
+mod _ (ty : Data-Type) (x y : ℕ) where
+  abbrev pub on_words : BinaryOp → Option ℕ
+  on_words (BinaryOp.Add mode) = in_mode ty mode (combined (span ty) x y BinOp.Add)
+  on_words (BinaryOp.Sub mode) = in_mode ty mode (combined (span ty) x y BinOp.Sub)
+  on_words (BinaryOp.Mul mode) = in_mode ty mode (combined (span ty) x y BinOp.Mul)
+  on_words (BinaryOp.Shl _) = some (widened ty (shifted (span ty) x y BinOp.Shl))
+  on_words (BinaryOp.Shr _) =
+      some (shifted (span ty) x y (cond (has_sign ty.form) BinOp.Sar BinOp.Shr))
+  on_words (BinaryOp.Div _) =
+      divided (span ty) x y (cond (has_sign ty.form) DivOp.SignedDiv DivOp.Div)
+  on_words (BinaryOp.Rem _) =
+      divided (span ty) x y (cond (has_sign ty.form) DivOp.SignedRem DivOp.Rem)
+  on_words BinaryOp.BitAnd = some (combined (span ty) x y BinOp.And)
+  on_words BinaryOp.BitOr = some (combined (span ty) x y BinOp.Or)
+  on_words BinaryOp.BitXor = some (combined (span ty) x y BinOp.Xor)
+  on_words operator = compared (tested ty) x y (condition_of operator (has_sign ty.form))
+
+abbrev pub wraps_at_most : Mode → Bool
+wraps_at_most Mode.Strict = true
+wraps_at_most Mode.Wrapping = true
+wraps_at_most _ = false
+
+-- The code declines the others.
+abbrev pub is_covered : BinaryOp → Bool
+is_covered (BinaryOp.Add mode) = wraps_at_most mode
+is_covered (BinaryOp.Sub mode) = wraps_at_most mode
+is_covered (BinaryOp.Mul mode) = wraps_at_most mode
+is_covered (BinaryOp.Shl Mode.Strict) = true
+is_covered (BinaryOp.Shr Mode.Strict) = true
+is_covered (BinaryOp.Div Mode.Strict) = true
+is_covered (BinaryOp.Rem Mode.Strict) = true
+is_covered BinaryOp.BitAnd = true
+is_covered BinaryOp.BitOr = true
+is_covered BinaryOp.BitXor = true
+is_covered operator = ltb (condition_of operator false) 16
+
+abbrev pub bytes_of : Float → ℕ
+bytes_of Float.F32 = 4
+bytes_of Float.F64 = 8
+
+abbrev pub sign_bit : (width : ℕ) → ℕ
+sign_bit width = cond (eqb width 4) (2 ^ 31) (2 ^ 63)
+
+abbrev pub two_to_the_63 : (width : ℕ) → ℕ
+two_to_the_63 width = cond (eqb width 8) 0x43E0_0000_0000_0000 0x5F00_0000
+
+abbrev pub is_comparison : BinaryOp → Bool
+is_comparison operator = ltb (condition_of operator false) 16
+
+abbrev pub is_test : UnaryOp → Bool
+is_test UnaryOp.IsNan = true
+is_test _ = false
+
+-- It gives a float.
+abbrev pub is_arithmetic : BinaryOp → Bool
+is_arithmetic (BinaryOp.Add _) = true
+is_arithmetic (BinaryOp.Sub _) = true
+is_arithmetic (BinaryOp.Mul _) = true
+is_arithmetic (BinaryOp.Div _) = true
+is_arithmetic (BinaryOp.Min _) = true
+is_arithmetic (BinaryOp.Max _) = true
+is_arithmetic BinaryOp.CopySign = true
+is_arithmetic _ = false
+
+abbrev pub on_floats : Float → BinaryOp → (x y : ℕ) → ℕ
+on_floats f BinaryOp.CopySign x y = Floats.copy_sign f x f y
+on_floats f operator x y = Floats.operate x86_floats f operator x y
+
+mod _ (old new : Builder) (result : ℕ) where
+  abbrev pub Widens : Data-Type → (word : ℕ) → Type 0
+  Widens ty word =
+      let width = min ty.size 8 in
+      let Finds = Yields (program_of old) (program_of new) in
+      (is_scalar ty.form ≡ true)
+      × (is_float ty.form ≡ false
+          → Finds (the_word result) (extracted word 0 width (has_sign ty.form)))
+      × (is_float ty.form ≡ true
+          → Finds (the_float result) (result_of (ideal Kind.ToFloat width 0 word 0 0))
+            × Finds (the_float result) (the_float word))
+
+  abbrev pub Counts : UnOp → (width value : ℕ) → Type 0
+  Counts operator width value =
+      (x : ℕ)
+      → is_width width ≡ true
+      → Reaches old new [ word_is value x ]
+          (word_is result (un operator (width_of width) (x % 256 ^ width)))
+
+  abbrev pub IsInMode : Data-Type → Mode → (value : ℕ) → Type 0
+  IsInMode ty mode value =
+      (wraps_at_most mode ≡ true)
+      × ((is_width ty.size ≡ true) × (is_float ty.form ≡ false)
+          → (n z : ℕ) → in_mode ty mode n ≡ some z
+          → Reaches old new [ word_is value n ] (word_is result z))
+
+  abbrev pub OnWords : Data-Type → BinaryOp → (left right : ℕ) → Type 0
+  OnWords ty operator left right =
+      (is_width ty.size ≡ true) × (is_float ty.form ≡ false)
+      → (is_covered operator ≡ true)
+        × ((x y z : ℕ)
+            → on_words ty x y operator ≡ some z
+            → Reaches old new [ word_is left x, word_is right y ] (word_is result z))
+
+  abbrev pub OnFloats : BinaryOp → (width left right : ℕ) → Type 0
+  OnFloats operator width left right =
+      (is_arithmetic operator ≡ false → condition_of operator false < 16)
+      × ((f : Float) (x y : ℕ)
+          → width ≡ bytes_of f
+          → (x < 256 ^ width) × (y < 256 ^ width)
+          → Reaches old new [ float_is width left x, float_is width right y ] (
+              cond (is_arithmetic operator) (float_is width) word_is result
+                (on_floats f operator x y)))
+
+  abbrev pub OnBits : (code width value bits : ℕ) → Type 0
+  OnBits code width value bits =
+      (operator : BinOp) (x : ℕ)
+      → (alu_of code ≡ some operator) × (is_wide width ≡ true)
+      → Reaches old new [ float_is width value x ]
+          (float_is width result (combined 8 (x % 256 ^ width) bits operator))
+
+  abbrev pub OnFloat : UnaryOp → (width value : ℕ) → Type 0
+  OnFloat operator width value =
+      (f : Float) (x : ℕ)
+      → ¬ (operator ≡ UnaryOp.Not)
+      → width ≡ bytes_of f
+      → x < 256 ^ width
+      → Reaches old new [ float_is width value x ] (
+          cond (is_test operator) word_is (float_is width) result
+            (Floats.apply x86_floats f operator x))
+
+  abbrev pub FromLarge : (width value : ℕ) → Type 0
+  FromLarge width value =
+      (f : Float) (x : ℕ)
+      → width ≡ bytes_of f
+      → x < 2 ^ 64
+      → Reaches old new [ word_is value x ]
+          (float_is width result (Floats.u64_to_float x86_floats f x))
+
+  abbrev pub ToLarge : (width value : ℕ) → Type 0
+  ToLarge width value =
+      (f : Float) (x n : ℕ)
+      → width ≡ bytes_of f
+      → (x < 256 ^ width) × (n < 2 ^ 64)
+      → HasWholePart (of_bits (Floats.format_for f) x) (pos n)
+      → Reaches old new [ float_is width value x ] (word_is result n)
+
+  -- ## On values
+
+  pub record IsGiven (facts : List Fact) (value : Value) : Type 0 where
+    pub word : ℕ
+    pub is_word : IsWordOf word value
+    pub reaches : Reaches old new facts (fact_for value result word)
+
+  abbrev pub Gives : List Fact → Option Value → Type 0
+  Gives facts found = (value : Value) → found ≡ some value → IsGiven facts value
+
+  abbrev pub GivesNew : Data-Type → List Fact → Option Value → Type 0
+  GivesNew ty facts found =
+      (value : Value) → found ≡ some value → IsNew ty value × IsGiven facts value
+
+  abbrev pub IsBinaryAs : Data-Type → BinaryOp → (first second : Datum) → Type 0
+  IsBinaryAs ty operator first second =
+      (a b : Value) (x y : ℕ)
+      → IsTypeOf first.ty a
+      → IsWordOf x a × IsWordOf y b
+      → GivesNew ty [ fact_for a first.at x, fact_for b second.at y ]
+          (binary_value (binary_op_of operator) a b)
+
+  abbrev pub IsBinary : BinaryOp → (first second : Datum) → Type 0
+  IsBinary operator first second =
+      IsBinaryAs (answer_type (is_comparison operator) first.ty) operator first second
+
+  abbrev pub OnOne : (from : Data-Type) (value : ℕ) (meaning : Value → Option Value) → Type 0
+  OnOne from value meaning =
+      (a : Value) (x : ℕ)
+      → IsTypeOf from a
+      → IsWordOf x a
+      → Gives [ fact_for a value x ] (meaning a)
+
+  abbrev pub IsUnary : UnaryOp → Data-Type → (value : ℕ) → Type 0
+  IsUnary operator ty value =
+      (a : Value) (x : ℕ)
+      → IsTypeOf ty a
+      → IsWordOf x a
+      → GivesNew (answer_type (is_test operator) ty) [ fact_for a value x ]
+          (unary_value (unary_op_of operator) a)
+
+  abbrev pub Casts :
+      (from to : Data-Type) (value : ℕ) (meaning : Mir.Ty → Value → Option Value) → Type 0
+  Casts from to value meaning = (own : Mir.Ty) → StandsFor to own → OnOne from value (meaning own)
+
+  abbrev pub Truncates : (from to : Data-Type) (value : ℕ) → Type 0
+  Truncates from to value = Casts from to value truncated_value
+
+  abbrev pub Saturates : (from to : Data-Type) (value : ℕ) → Type 0
+  Saturates from to value = Casts from to value saturated_value
+
+  abbrev pub Reinterprets : (from to : Data-Type) (value : ℕ) → Type 0
+  Reinterprets from to value = Casts from to value reinterpreted_value
+
+  pub record Converts (from to : Data-Type) (value : ℕ) : Type 0 where
+    pub exactly : Casts from to value cast_value
+    pub rounding : (mode : Mir.Mode) → Casts from to value (rounded_value mode)
+    pub from_float : is_float from.form ≡ true → Truncates from to value
+    pub among_words :
+        (is_float from.form ≡ false) × (is_float to.form ≡ false) → (new ≡ old) × (result ≡ value)
+
+  -- The constant's own bits, even in a NaN.
+  abbrev pub IsLiteral : Data-Type → (bits : ℕ) → Type 0
+  IsLiteral ty bits =
+      (own : Mir.Ty) (value : Value)
+      → StandsFor ty own
+      → constant_value own bits ≡ some value
+      → IsWordOf (widened ty bits) value
+        × Reaches old new [] (fact_for value result (widened ty bits))

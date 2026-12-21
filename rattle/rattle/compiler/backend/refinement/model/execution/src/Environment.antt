@@ -1,0 +1,192 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What stays the same during one attempt at an instruction, and the weakest precondition there.
+--
+-- An attempt may fail even if the program is right, since Linux can page its memory out. The
+-- instruction then runs again, so a fault has to leave a state from which that is safe.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Memory use Permission, can_fetch, can_read, can_write
+from RattleX86Execution.Trees use Space, TreeWp, saving_wp
+from RattleX86Execution.User use IsUserState, user_access, with_flags, with_raised
+from X86.Base.Address use Contents, Loc, PAddr
+from X86.Base.Bits use Bits, toNat
+use X86.Base.Table
+from X86.Config.Config use CpuModel
+from X86.Init use Bool, List, [], false, true, ◌∷◌, ◌≡◌
+use X86.Insn.ExecUnit
+from X86.Insn.ExecUnit use ExecUnit
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem
+from X86.State.Control use Flag, Flags-set
+from X86.State.Interrupt use Exception
+from X86.State.Mxcsr use FloatExceptions
+from X86.State.Regs use Regs
+from X86.State.Translation use AccessKind, PageFaultCause, Translation
+from X86.Std.List use map, range'
+
+abbrev pub permits : AccessKind → Permission → Bool
+permits AccessKind.read permission = can_read permission
+permits AccessKind.write permission = can_write permission
+permits AccessKind.execute permission = can_fetch permission
+permits _ _ = false
+
+unfoldable pub to_physical : (frame_of : ℕ → ℕ) (address : ℕ) → PAddr
+to_physical frame_of address = frame_of (address / 4096) * 4096 + address % 4096
+
+-- A permitted access finds its place, unless the page is out. Nothing is known of other accesses.
+abbrev pub IsRightTranslation :
+    (place : PAddr) (IsPermitted MayPage : Type 0) → Translation → Type 0
+IsRightTranslation place IsPermitted _ (Translation.ok found) = IsPermitted → found ≡ place
+IsRightTranslation _ IsPermitted MayPage (Translation.pageFault _) = IsPermitted → MayPage
+IsRightTranslation _ _ _ Translation.unmodelled = ⊥
+
+-- The processor, the thread's memory and what Linux may do to it.
+pub record Environment : Type 1 where
+  pub cpu : CpuModel
+  -- The registers as the attempt begins.
+  pub start : Regs
+  pub is_user : IsUserState start
+  -- Virtual memory. It keeps 64 bytes from either end, so that a vector's address doesn't wrap.
+  pub permissions : ℕ → Permission
+  pub frame_of : ℕ → ℕ
+  pub in_user_space :
+      (address : ℕ) → can_read (permissions address) ≡ true → 64 ≤ address × address < 2 ^ 47 - 64
+  pub no_aliases : (written other : ℕ)
+      → can_write (permissions written) ≡ true
+      → can_read (permissions other) ≡ true
+      → to_physical frame_of written ≡ to_physical frame_of other
+      → written ≡ other
+  -- Whether a page may be out, and what has to hold of memory if the attempt finds one.
+  pub MayPage : Type 0
+  pub AtFault : Contents → Type 0
+  -- The machine agrees with all that.
+  pub space : Space
+  pub translates : (address : Bits 64) (kind : AccessKind) (found : Translation)
+      → space.Translates address (user_access kind) found
+      → let at = toNat address in
+        IsRightTranslation
+          (to_physical frame_of at)
+          (permits kind (permissions at) ≡ true)
+          MayPage found
+  pub translatable : (address : Bits 64) (kind : AccessKind)
+      → Segmentation.canonical start address ≡ true
+      → permits kind (permissions (toNat address)) ≡ true
+      → space.MayTranslate address kind
+  pub readable : (address : ℕ)
+      → can_read (permissions address) ≡ true
+      → space.IsReadable (to_physical frame_of address)
+  pub writable : (address : ℕ)
+      → can_write (permissions address) ≡ true
+      → space.IsWritable (to_physical frame_of address)
+  pub executable : (address : ℕ)
+      → can_fetch (permissions address) ≡ true
+      → space.IsExecutable (to_physical frame_of address)
+
+-- The part that the model's actions read.
+abbrev pub context_of : Environment → Sem.Env
+context_of env = record { cpu = env.cpu; start = env.start }
+
+abbrev pub with_AtFault : Environment → (Contents → Type 0) → Environment
+with_AtFault env AtFault = record env { AtFault = AtFault }
+
+-- ## Memory
+
+abbrev pub place_of : Environment → (address : ℕ) → PAddr
+place_of env = to_physical env.frame_of
+
+unfoldable pub places_of : Environment → (address size : ℕ) → Loc
+places_of env address size = map (place_of env) (range' address size)
+
+abbrev pub IsMapped : Environment → (address : ℕ) → Type 0
+IsMapped env address = can_read (env.permissions address) ≡ true
+
+pub record Permits (env : Environment) (kind : AccessKind) (first size : ℕ) : Type 0 where
+  pub out : (address : ℕ)
+      → first ≤ address
+      → address < first + size
+      → permits kind (env.permissions address) ≡ true
+
+-- Physical memory has these bytes at the mapped addresses.
+pub record HasBytes (env : Environment) (bytes : ℕ → ℕ) (memory : Contents) : Type 0 where
+  pub out : (address : ℕ)
+      → IsMapped env address
+      → toNat (Table.get memory (place_of env address)) ≡ bytes address
+
+pub record AgreesOutside (env : Environment) (is_written : ℕ → Bool) (old new : Contents)
+    : Type 0 where
+  pub out : (address : ℕ)
+      → IsMapped env address
+      → is_written address ≡ false
+      → Table.get new (place_of env address) ≡ Table.get old (place_of env address)
+
+-- ## Faults
+
+-- The only exception that an attempt may raise.
+pub data IsPaging (env : Environment) (memory : Contents) : Exception → Type 0 where
+  paged_out : {address : Bits 64} {kind : AccessKind} {cause : PageFaultCause}
+      → permits kind (env.permissions (toNat address)) ≡ true
+      → env.AtFault memory
+      → IsPaging env memory (Exception.pageFault address (user_access kind) cause)
+
+-- It is safe to find a page out now.
+pub record CanPage (env : Environment) (memory : Contents) : Type 0 where
+  pub out : env.MayPage → env.AtFault memory
+
+-- That is so even after a float operation has set its sticky flags.
+pub record CanFault (env : Environment) (memory : Contents) : Type 0 where
+  pub can_page : CanPage env memory
+  pub can_raise : (raised : Regs → FloatExceptions)
+      → env.space.IsHarmless λ saved. with_raised saved (raised saved)
+
+-- And after any stores to these addresses.
+pub record CanFaultAfterStores (env : Environment) (is_written : ℕ → Bool) (memory : Contents)
+    : Type 0 where
+  pub out : (new : Contents) → AgreesOutside env is_written memory new → CanFault env new
+
+-- ## Weakest preconditions
+
+abbrev pub Post : Type 0 → Type 1
+Post A = A → Regs → Contents → Type 0
+
+-- Each run of the action ends in `Then`, or safely finds a page out.
+pub record Wp (env : Environment) {A : Type 0} (action : Sem A) (regs : Regs) (memory : Contents)
+    (Then : Post A) : Type 0 where
+  pub out :
+      TreeWp env.space
+        (λ fault last. IsPaging env last fault)
+        (action (context_of env) regs)
+        memory
+        λ result. Then result.0 result.1
+
+-- The same for an action that saves registers on purpose, and may end in `Faults`.
+pub record SavingWp (env : Environment) (Faults : Exception → Regs → Contents → Type 0) {A : Type 0}
+    (action : Sem A) (saved regs : Regs) (memory : Contents)
+    (Then : A → (saved regs : Regs) → Contents → Type 0) : Type 0 where
+  pub out :
+      saving_wp env.space Faults
+        (λ result last. Then result.0 last result.1)
+        (action (context_of env) regs)
+        saved memory
+
+-- Here `Wp` implies `SavingWp`, since it admits no change to the saved registers.
+abbrev pub OnlyPages :
+    Environment → (Faults : Exception → Regs → Contents → Type 0) (saved : Regs) → Type 0
+OnlyPages env Faults saved =
+    ((change : Regs → Regs) → ¬ env.space.IsHarmless change)
+    × ((fault : Exception) (memory : Contents)
+        → IsPaging env memory fault
+        → Faults fault saved memory)
+
+-- The check that the unit is turned on passes.
+abbrev pub CanEnter : Environment → Regs → Contents → ExecUnit → Type 1
+CanEnter env regs memory unit =
+    (Then : Post Unit) → Then tt regs memory → Wp env (ExecUnit.enter unit) regs memory Then
+
+-- The fact holds for any values of these flags.
+abbrev pub ForAnyFlags : List Flag → Regs → (Regs → Type 0) → Type 0
+ForAnyFlags [] regs Fact = Fact regs
+ForAnyFlags (flag ∷ rest) regs Fact =
+    (value : Bool) → ForAnyFlags rest (with_flags regs (Flags-set regs.flags value flag)) Fact

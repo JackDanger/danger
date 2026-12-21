@@ -1,0 +1,320 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Finding a scope's table.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Running use already, run_load_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load, set_register
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi, Rdx, Rsi
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, repr_of_shape, tables_home
+from Rattle.x64_refinement.specs.Internal.Generic use entering_scope, is_flat
+from Rattle.x64_refinement.specs.Internal.Instance use IsTableOf, home_at
+from Rattle.x64_refinement.specs.Internal.Uses use body_uses
+from Rattle.x64_refinement.specs.Internal.Witness use FindScopeTable, SuitsScope, scope_plan
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayBuild, Shared, assuming, frame_base, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use AreNamed, IsInside
+from Rattle.x64_refinement.specs.Lemmas.Control.Inner use same_layout
+from Rattle.x64_refinement.specs.Lemmas.Control.Witness use IsScopeTable, is_longer, joins_in_turn
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, bounds, is_open, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Tables.Arguments use points_to_table
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use
+    own_table_of, reads_at, run_load_known, same_declarations
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use
+    allows_building, both_true, can_call_from, seeing, serve, served_ready
+from Rattle.x64_refinement.specs.Lemmas.Tables.Terms use keeps_type
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Denotation use can_enter, can_start, of_trait, with_terms
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, as_witness, read_generic
+from RattleFunction.Operations use IsOverflowing, resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    Body, Operand, Term, TraitId, Ty, from_table, function, generic, local_types
+from RattleLanguage.Types use Concrete, Declarations, from_args, instantiate, witness_of
+from RattleMachine.Thread use Computation
+from RattleTables.Prepared use Serves, address_of
+use RattleTables.Proofs.Lists as TableLists
+from RattleTables.Queries use scope_query
+from RattleTables.Requests use Home, Needs, has_layouts, in_argument, in_slot
+from RattleTables.Stored use Tables
+from RattleTables.Table use IsIn, Item, Table, globals, scope_table
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+of_trait_is_same : (declarations : Declarations) (trait : TraitId) (found witness : Concrete)
+    → of_trait declarations trait found ≡ some witness
+    → found ≡ witness
+of_trait_is_same declarations trait (witness_of id arguments) _ is_found =
+    let (impl, _, in_impl) = bind_found (declarations.impls id) _ is_found in
+    let (_, _, is_same) =
+      bind_found (instantiate declarations impl.generics (from_args arguments)) _ in_impl in
+    (only_if_found (eqb impl.trait trait) (witness_of id arguments) is_same).1
+of_trait_is_same _ _ _ _ never = absurd (cc only never)
+
+mod _ {linked : Linked} (this : Activation linked) (own : Plan) (terms : List Term)
+    (variables : List Ty) (body : Body) (witness : Concrete) {id : ℕ}
+    (suits : SuitsScope this.plan (scope_plan this.plan own terms variables body) id terms) where
+  abbrev inside : Context
+  inside = with_terms (the_context this) witness terms
+
+  abbrev has_layout : Ty → Bool
+  has_layout ty = is_some (type_layout inside ty)
+
+  abbrev inner_types : List Ty
+  inner_types = this.plan.f.parameters ++ (this.plan.f.variables ++ variables)
+
+  same_entry :
+      can_enter inside inner_types ≡ can_enter inside (local_types this.plan.f ++ variables)
+  same_entry =
+      ap (can_enter inside) (joins_in_turn this.plan.f.parameters this.plan.f.variables variables)
+
+  -- The runtime aborts only if MIR does.
+  cannot_enter :
+      can_start (the_context this) this.plan.f ≡ true
+      → all is_some inside.environment
+          && has_layouts this.host.linking.executable.program.declarations inside.environment
+              own.needs.required
+        ≡ false
+      → can_enter inside inner_types ≡ false
+  cannot_enter was_started fails =
+      by_test (can_enter inside inner_types)
+        (λ can.
+          let (have_values, have_layouts) = both_true (all is_some inside.environment) _ can in
+          let had_result : is_some (type_layout (the_context this) this.plan.f.result) ≡ true =
+            grind_qf only was_started in
+          let has_result =
+            ap is_some (
+              same_layout this inside.environment (is_longer this own terms variables body witness)
+                this.plan.f.result had_result)
+            ∙ had_result in
+          let holds : has_layouts (the_declarations this) inside.environment own.needs.required
+              ≡ true =
+            TableLists.holds_of_all _ own.needs.required λ index term found.
+              elim (suits.only_locals term (TableLists.is_in_at _ index found)) [
+                | inl is_result ↦ ap has_layout is_result ∙ has_result
+                | inr is_local ↦
+                    let (place, is_at) = TableLists.index_of inner_types (generic term) is_local in
+                    TableLists.holds_at has_layout inner_types have_layouts place is_at
+              ] in
+          let wrong : false ≡ true =
+            sym fails
+            ∙ (λ i.
+                have_values i
+                && has_layouts (same_declarations this i) inside.environment own.needs.required)
+            ∙ holds in
+          absurd (cc only wrong))
+        λ cannot. cannot
+
+  is_table_of : (enclosing : Table)
+      → IsTableOf this.host.linking.executable this.plan.nest.item this.environment enclosing
+      → IsTableOf this.host.linking.executable own.nest.item inside.environment
+          (scope_table id witness enclosing)
+  is_table_of enclosing outer =
+      let has_needs = (this.has_scopes.are_linked id own.needs suits.is_listed).0 in
+      record {
+        is_item = ap some (sym suits.is_inner.0);
+        is_nested =
+            (ap (λ (found : Option Needs). bind found λ it. it.within) has_needs
+                ∙ suits.has_header.0
+                ∙ sym outer.is_item,
+              outer.is_nested);
+        has_environment =
+            (λ i. bind (has_needs i) λ (it : Needs). bind (outer.has_environment i) λ environment.
+              some
+                (with_terms
+                  (record { declarations = same_declarations this i; environment = environment })
+                  witness it.generics.terms).environment)
+            ∙ ap (λ it. some (with_terms (the_context this) witness it).environment)
+                suits.has_header.1;
+      }
+
+  mod _ (shared : Shared) (address : ℕ) (enclosing : Table)
+      (serves : Serves this.host.linking.executable shared.tables.view inside.environment address
+        (scope_table id witness enclosing)
+        own.needs) where
+    has_a_layout : (ty : Ty) → IsIn ty inner_types → is_flat ty ≡ true → has_layout ty ≡ true
+    has_a_layout (generic term) is_local _ =
+        elim (TableLists.inspect (this.plan.shapes.shape (generic term))) [
+          | inl is_open ↦
+              let (index, is_at) = TableLists.index_of own.needs.required term (
+                suits.requires_open (generic term) term (inr is_local)
+                  (ap (repr_of_shape this.plan.shapes term) is_open)) in
+              TableLists.holds_at (λ it. has_layout (generic it)) own.needs.required
+                (ap (λ it. has_layouts it inside.environment own.needs.required)
+                    (sym (same_declarations this))
+                  ∙ serves.required)
+                index is_at
+          | inr (shape, has_shape) ↦
+              let (type, is_type, describes) =
+                this.has_shapes.shape (generic term) shape has_shape in
+              ap (λ found. is_some (bind found (layout_of (the_declarations this))))
+                (keeps_type (the_declarations this).target inside.environment this.environment
+                  (is_longer this own terms variables body witness) (generic term) type is_type)
+              ∙ ap is_some (this.has_shapes.layout shape type describes).1
+        ]
+    has_a_layout (Ty.array _ _) _ never = absurd (cc only never)
+    has_a_layout (Ty.simd _ _) _ never = absurd (cc only never)
+    has_a_layout (Ty.named _) _ never = absurd (cc only never)
+    has_a_layout (Ty.maybe_uninit _) _ never = absurd (cc only never)
+    has_a_layout _ _ _ = refl
+
+    is_scope_table :
+        AreNamed this (body_uses body)
+        → shared.tables.view.table_at address ≡ some (scope_table id witness enclosing)
+        → IsTableOf this.host.linking.executable this.plan.nest.item this.environment enclosing
+        → IsScopeTable this own terms variables body witness shared address
+    is_scope_table are_named is_at outer =
+        let have_values : all is_some inside.environment ≡ true =
+          TableLists.holds_of_all is_some inside.environment λ index _ found.
+            sym (ap (λ (it : Option (Option Concrete)). is_some (bind it λ one. one)) found)
+            ∙ serves.has_values index (omega only suits.has_header.2)
+                (TableLists.is_inside inside.environment index found) in
+        record {
+          may_enter =
+              sym same_entry
+              ∙ ap (λ b. b && all has_layout inner_types) have_values
+              ∙ TableLists.holds_of_all has_layout inner_types λ index ty found.
+                let is_local = TableLists.is_in_at inner_types index found in
+                has_a_layout ty is_local (suits.are_flat ty is_local);
+          has_pointer = λ function local is_used.
+              this.is_part.has_pointer function local (are_named.each _ is_used);
+          has_scopes = record {
+            are_linked = this.has_scopes.are_linked;
+            if_plain = λ it. absurd (cc only (it.0, suits.is_inner.1));
+          };
+          is_instance = record {
+            unless_plain =
+                λ _. (scope_table id witness enclosing, is_at, is_table_of enclosing outer);
+            laid_out = λ term ty which.
+                serves.laid_out term
+                  (elim which [
+                    | inl is_required ↦ is_required
+                    | inr is_open ↦ suits.requires_open (generic term) term is_open.0 is_open.1
+                  ])
+                  ty;
+            asked = λ home request is_asked.
+                let (n, is_filled, answers) = serves.asked home request is_asked in
+                let same : (it : Home)
+                    → home_at own address it
+                      ≡ address_of (scope_table id witness enclosing) address it =
+                  elim [
+                    | in_argument _ ↦ omega only
+                    | in_slot index ↦
+                        ap (λ b. cond b (address + 8 * index) (address - (16 + 8 * index)))
+                          suits.is_inner.1
+                        ∙ omega only
+                  ] in
+                let by_plan : (it : Home)
+                    → home_at (scope_plan this.plan own terms variables body) address it
+                      ≡ home_at own address it =
+                  elim [ in_argument _ ↦ refl | in_slot _ ↦ refl ] in
+                (n, ap shared.tables.view.word (by_plan home ∙ same home) ∙ is_filled, answers);
+          };
+        }
+
+-- MIR waits to reserve the scope's tables, and will abort if it can't enter.
+pub run_find_scope_table :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals}
+    → Ready scope scope.bottom locals h.shared (kept s)
+    → (own : Plan) (terms : List Term) (variables : List Ty) (body : Body) (table : Operand)
+      (witness : Concrete)
+    → FindScopeTable this.plan
+        (scope_plan this.plan own terms variables body)
+        terms table at from to
+    → AreNamed this (body_uses body)
+    → IsInside this aim.frames
+    → MayBuild h
+    → (trait : TraitId)
+    → bind
+        (read_generic (the_context this) locals (from_table table))
+        (of_trait (the_declarations this) trait)
+      ≡ some witness
+    → (can_enter
+            (with_terms (the_context this) witness terms)
+            (local_types this.plan.f ++ variables)
+          ≡ false
+        → IsOverflowing (resumed tree this.site.callers))
+    → ((tables : Tables) (t : Core)
+        → Ready scope scope.bottom locals (seeing tables h).shared (kept t)
+        → IsScopeTable this own terms variables body witness
+            (seeing tables h).shared
+            (t.register Rax)
+        → At aim tree (seeing tables h) to t)
+    → At aim tree h from s
+run_find_scope_table at {this} {aim} {h} {from} to {s} {scope} ready own terms variables body table
+      witness it are_named is_running may_build trait is_witness may_abort rest =
+    assuming {aim = aim} {h = h} {pc = from} {s = s} λ well_formed _.
+      let executable = this.host.linking.executable in
+      let suits = it.suits in
+      let code = it.code in
+      let frame = own_table_of h s ready well_formed in
+      let word = load 8 (frame_base this - 8) s.bytes in
+      let (has_needs, has_recipe) = this.has_scopes.are_linked it.id own.needs suits.is_listed in
+      let outside : (enclosing : Table) × IsTableOf executable this.plan.nest.item this.environment
+            enclosing
+          × (((item : Item) × (enclosing ≡ globals item))
+              ⊎ (h.shared.tables.view.table_at word ≡ some enclosing)) =
+        elim suits.has_outer [
+          | inl is_plain ↦ (globals this.plan.nest.item, this.has_scopes.if_plain is_plain,
+              inl (this.plan.nest.item, refl))
+          | inr (is_generic, has_table) ↦
+              let found = (frame.is_instance has_table).unless_plain is_generic in
+              (found.0, found.2, inr found.1)
+        ] in
+      let inner = is_table_of this own terms variables body witness suits outside.0 outside.1 in
+      let environment = (with_terms (the_context this) witness terms).environment in
+      let (opened, is_read, is_same) =
+        bind_found (read_generic (the_context this) _ (from_table table)) _ is_witness in
+      let (value, has_value, is_table) =
+        bind_found (Expressions.read (the_context this) _ table) as_witness (
+          is_read
+          ∙ ap some (of_trait_is_same (the_declarations this) trait opened witness is_same)) in
+      run_load_scalar at _ ready Rdx table value code.first has_value λ vtable represents.
+        let first = set_register Rdx vtable s in
+        run_load_known first word code.rest.first
+          (reads_at this h first tables_home (frame_base this - 8) _
+            (omega only (frame.has_rbp, bounds this)) frame.can_read refl)
+          (record {
+            from =
+                run_load_address code.rest.rest.first
+                  (serve at {aim = aim} to
+                    (set_register Rdi (at.image.address (Symbol.Recipe it.id))
+                      (set_register Rsi word first))
+                    (can_call_from h ready well_formed) true
+                    (scope_query it.id witness outside.0 own.needs environment) entering_scope
+                    (λ _. none) code.rest.rest.rest refl is_running
+                    (allows_building this _ h may_build) (λ _ _ wrong. absurd (cc only wrong))
+                    (record {
+                      may_run_out = refl;
+                      is_nested = inner.is_nested;
+                      has_recipe = has_recipe;
+                      has_needs = has_needs;
+                      has_environment = inner.has_environment;
+                      may_abort = λ fails. already (inl (may_abort (
+                            sym (same_entry this own terms variables body witness suits)
+                            ∙ cannot_enter this own terms variables body witness suits
+                                scope.places.has_started fails)));
+                    },
+                      (points_to_table this h.shared vtable value witness represents
+                        is_table).own.is_vtable,
+                      outside.2)
+                    λ tables t served answer. rest tables t (served_ready served ready) (
+                      is_scope_table this own terms variables body witness suits
+                        (seeing tables h).shared (t.register Rax) outside.0
+                        (answer.1 own.needs environment has_needs inner.has_environment) are_named
+                        answer.0 outside.1)).from;
+          })

@@ -1,0 +1,376 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that finds, loads and stores a tag, and what it reads from the table.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, meaning, operand, test
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use
+    Addr, BinOp, Cond, Inst, Operand as Word, Reg-Type as Reg, Term, Test-Type as Test
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Bits use load_inside
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Shapes.Tags use
+    Decodes, Measures, has_tag, size_in
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Shapes.Variants use HasShape
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Shapes.Words use
+    HasBits, HasWord, has_field_count, has_flags, has_tag_size, table_or_none
+from Rattle.o3_rules.specs.Lemmas.Following use learning
+from Rattle.o3_tracking.specs.Builtins.Finding use executable
+from Rattle.o3_tracking.specs.Known use Run
+from Rattle.o3_tracking.specs.Shared.Tags use plain_size, tag_words
+from Rattle.o3_tracking.specs.Statements use At, Facts
+from Rattle.to_mid.specs.Internal.Branches use AreKept
+from Rattle.to_mid.specs.Internal.Code use Binds, EndsWith, Instructions, SkipsUnless, Writes
+from Rattle.to_mid.specs.Internal.Gathering use StoresWord
+from Rattle.to_mid.specs.Internal.Moves use AddressesIn, CanRead, LoadsBits, LoadsWord
+from Rattle.to_mid.specs.Internal.Shared.Tables.Places use Cache, IsSeen, declared
+from Rattle.to_mid.specs.Internal.Shared.Tables.Tags use
+    CanReadAt, FindsSize, FindsTag, FindsWords, IsTagged, LoadsIf, StoresIf, bits_at, size_at,
+    steps_at, tag_at, words_at
+from Rattle.to_mid.specs.Internal.Temporaries use
+    ComputesWhen, Gives, World, address_at, count, is_earlier, is_earlier_address
+from Rattle.to_mid.specs.Internal.Words use bytes_in, truncate, whole
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use
+    always, always_in, then_when, when_less, when_of_in
+from Rattle.to_mid.specs.Lemmas.Moving.Branching use
+    leaves_after, reckons_by_computing, reckons_by_setting, reckons_less, reckons_then,
+    reckons_writing, skips_over
+from Rattle.to_mid.specs.Lemmas.Moving.Gathering use Loads
+from Rattle.to_mid.specs.Lemmas.Moving.Reading use may_load
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use kept_word
+from Rattle.to_mid.specs.Lemmas.Moving.Values use kept_address
+from Rattle.to_mid.types use builder-Builder as Builder
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from Rattle.x64_refinement.specs.Internal.Shapes use tag_bytes
+from RattleIntegers.Integer use negsuc, ℤ
+from RattleLanguage.Types use Concrete
+from RattleMachine.Thread use Computation
+from RattleTables.Format use info_at
+from RattleTables.Reads use AreTables
+from RattleTables.Table use or_zero, slot_at
+from RattleTables.View use Represents, View
+from native.Bool use eqb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What the table shows
+
+abbrev pub ReadsAs : World → (pointer : ℕ) (offset : ℤ) (size n : ℕ) → Type 0
+ReadsAs world pointer offset size n =
+    CanReadAt world pointer offset size × (bits_at world pointer offset size ≡ n)
+
+mod _ {cache : Cache} {world : World} (seen : IsSeen cache world) where
+  pub reads_word : (pointer n : ℕ) (offset : ℤ)
+      → HasWord cache.view pointer offset n
+      → ReadsAs world pointer offset 8 n
+  reads_word _ n _ has = let it = seen.word _ n has in (it.can_read, it.has_word)
+
+  pub reads_bits : {pointer size n : ℕ} {offset : ℤ}
+      → AreBytes world.memory.at
+      → HasBits cache.view pointer offset size n
+      → ReadsAs world pointer offset size n
+  reads_bits {size = size} are_bytes it =
+      let whole_word = seen.word it.at it.word it.is_filled in
+      rw it.is_inside.0 ((omega only (whole_word.can_read.0, it.is_inside.1),
+          λ i small.
+            let place : it.at + it.skip + i ≡ it.at + (it.skip + i) = omega only in
+            rw place (whole_word.can_read.1 (it.skip + i) (omega only (small, it.is_inside.1)))),
+        load_inside world.memory.at are_bytes 8 it.skip size it.at it.is_inside.1
+          ∙ rw whole_word.has_word (sym it.is_digit))
+
+pub record CanReadWords (world : World) (words : ℕ) : Type 0 where
+  pub first : CanReadAt world words (negsuc 47) 8
+  pub lowest : CanReadAt world words (negsuc 55) 2
+  pub count : CanReadAt world words (negsuc 53) 2
+  pub other : CanReadAt world words (negsuc 51) 2
+
+abbrev pub HasWords : (size : ℕ) → Type 0
+HasWords size = 0 < size × size ≤ 8
+
+pub record CanReadTag (world : World) (table : ℕ) : Type 0 where
+  pub size : CanReadAt world table (negsuc 14) 1 × CanReadAt world table (negsuc 12) 1
+  pub fields : CanReadAt world table (negsuc 9) 2
+  pub offset : CanReadAt world table (negsuc 23) 8
+  pub words : HasWords (size_at world table) → CanReadWords world (words_at world table)
+
+abbrev pub DecodesAt : Cache → Concrete → World → (words : ℕ) → Type 0
+DecodesAt cache ty world words =
+    Decodes (declared cache) ty (bits_at world words (negsuc 47) 8)
+      (bits_at world words (negsuc 55) 2) (bits_at world words (negsuc 53) 2)
+      (bits_at world words (negsuc 51) 2)
+
+-- The size that the code will compute, which decides the way that it takes.
+abbrev pub known_size : View → (table : ℕ) → ℕ
+known_size view table = size_in (or_zero (view.word (slot_at table info_at)))
+
+pub record ShowsTag (cache : Cache) (ty : Concrete) (world : World) (table : ℕ) : Type 0 where
+  pub can_read : CanReadTag world table
+  pub is_known : size_at world table ≡ known_size cache.view table
+  pub measures :
+      Measures (declared cache) ty (size_at world table) (bits_at world table (negsuc 23) 8)
+  pub decodes : HasWords (size_at world table) → DecodesAt cache ty world (words_at world table)
+
+pub shows_tag :
+    {cache : Cache} {pointer table : Word} {start : ℕ} {ty : Concrete} {world : World} {regs : Regs}
+    → IsTagged cache pointer table start ty world regs
+    → HasShape (declared cache) ty
+    → ShowsTag cache ty world (operand regs table)
+shows_tag {cache} {table = table} {ty = ty} {world} {regs} it shape =
+    let at = operand regs table in
+    let tables = it.is_seen.are_tables in
+    let laid_out = it.is_at.is_laid_out in
+    let tag = has_tag tables laid_out shape in
+    let size = reads_bits it.is_seen it.are_bytes (has_tag_size tables laid_out) in
+    let flags = reads_bits it.is_seen it.are_bytes (has_flags tables laid_out) in
+    let fields = reads_bits it.is_seen it.are_bytes (has_field_count tables laid_out) in
+    let offset = reads_word it.is_seen at _ (negsuc 23) tag.has_offset in
+    let is_size : size_at world at ≡ size_in laid_out.1.info = ap₂ plain_size size.1 flags.1 in
+    let at_words : HasWords (size_at world at)
+        → CanReadWords world (words_at world at) × DecodesAt cache ty world (words_at world at) =
+      λ has.
+        let words = tag.has_words (omega only (has, is_size)) in
+        let first = reads_word it.is_seen _ _ (negsuc 47) words.has_first in
+        let lowest = reads_bits it.is_seen it.are_bytes words.has_lowest in
+        let total = reads_bits it.is_seen it.are_bytes words.has_count in
+        let other = reads_bits it.is_seen it.are_bytes words.has_other in
+        subst⁻¹ (λ start. CanReadWords world start × DecodesAt cache ty world start)
+          (ap (tag_words at) fields.1)
+          (record { first = first.0; lowest = lowest.0; count = total.0; other = other.0 },
+            rw (first.1, lowest.1, total.1, other.1) words.decodes) in
+    record {
+      can_read = record {
+        size = (size.0, flags.0);
+        fields = fields.0;
+        offset = offset.0;
+        words = λ has. (at_words has).0;
+      };
+      is_known = is_size ∙ ap (λ found. size_in (or_zero found)) (sym laid_out.1.words.1);
+      measures = rw (is_size, offset.1) tag.measures;
+      decodes = λ has. (at_words has).1;
+    }
+
+pub size_is_word : (world : World) (table : ℕ) → size_at world table < 2 ^ 64
+unfolding bin
+size_is_word _ _ = omega only
+
+-- The code for these is in line.
+abbrev pub is_common : (size : ℕ) → Bool
+is_common size = eqb size 4 || eqb size 8 || eqb size 1
+
+pub is_placed : {cache : Cache} {ty : Concrete} {world : World} {table : ℕ} (start : ℕ)
+    → ShowsTag cache ty world table
+    → let place = tag_bytes (declared cache) ty in
+      (0 < place.size → start + place.start < 2 ^ 64)
+      → is_common (size_at world table) ≡ true
+      → (size_at world table ≡ place.size)
+        × 0 < place.size
+        × (tag_at world table (start % 2 ^ 64) ≡ start + place.start)
+is_placed {cache} {ty} _ shown low common =
+    let is_size = shown.measures.if_plain (grind_qf only common) in
+    let has_bytes : 0 < (tag_bytes (declared cache) ty).size = grind_qf only (common, is_size) in
+    (is_size, has_bytes, omega only (shown.measures.is_start has_bytes, low has_bytes))
+
+-- A type has one table, so the proof may choose its way by it before Mid moves.
+pub learning_table :
+    {it : Run} {points : Points (meaning it.graph)} {tree : Computation} {now : MirState}
+    {code : Code} {Holds : Facts} (word : Word) (ty : Concrete)
+    → AreTables (executable it) now.tables.view
+    → ((regs : Regs) (bytes : Bytes)
+        → Holds regs bytes
+        → Represents now.tables.view (operand regs word) ty)
+    → ((table : ℕ)
+        → ((regs : Regs) (bytes : Bytes) → Holds regs bytes → operand regs word ≡ table)
+        → At it points tree now code Holds)
+    → At it points tree now code Holds
+learning_table _ ty tables shown at = elim (table_or_none tables ty) [
+  | inl (table, is_table) ↦
+      at table λ regs bytes holds. tables.is_unique _ table ty (shown regs bytes holds) is_table
+  | inr missing ↦
+      learning false (λ regs bytes holds. absurd (missing _ (shown regs bytes holds)))
+        λ never. absurd (cc only never)
+]
+
+-- ## Straight lines
+
+pub loading_bits : {old new : Builder} (width : Width) (pointer : Word) (offset : ℤ) (result : Word)
+    → LoadsBits old new width pointer offset result
+    → ComputesWhen old new
+        (λ world regs. CanReadAt world (operand regs pointer) offset (bytes_in width))
+        λ world regs.
+          operand regs result ≡ bits_at world (operand regs pointer) offset (bytes_in width)
+loading_bits _ _ _ _ loads =
+    when_less _ _ (when_of_in _ _ loads) (λ world regs. may_load world regs _ _) λ _ _ same. same
+
+pub finds_size : {a b c d e : Builder} (table size flags explicit result : Word)
+    → LoadsBits a b Width.W8 table (negsuc 14) size
+    → LoadsBits b c Width.W8 table (negsuc 12) flags
+    → Gives c d explicit (λ regs. whole BinOp.And (operand regs flags) 8)
+    → Gives d e result (λ regs. whole BinOp.Add (operand regs size) (operand regs explicit))
+    → FindsSize a e table result
+finds_size table size flags _ result loads_size loads_flags masks adds =
+    then_when _ _ (loading_bits Width.W8 table (negsuc 14) size loads_size)
+      (then_when _
+        (λ world regs.
+          operand regs result
+          ≡ plain_size (operand regs size) (bits_at world (operand regs table) (negsuc 12) 1))
+        (loading_bits Width.W8 table (negsuc 12) flags loads_flags)
+        (then_when (λ _ _. Unit)
+          (λ _ regs. operand regs result ≡ plain_size (operand regs size) (operand regs flags))
+          (always _ masks) (always _ adds) (λ _ _ _. (tt, λ _. tt))
+          λ _ regs masked added. added ∙ ap (whole BinOp.Add (operand regs size)) masked)
+        (λ _ _ can. (can, λ _. tt))
+        λ _ regs loaded added. added ∙ ap (plain_size (operand regs size)) loaded)
+      (λ _ _ can. (can.0, λ _. can.1))
+      λ world regs loaded added.
+        added ∙ ap (λ n. plain_size n (bits_at world (operand regs table) (negsuc 12) 1)) loaded
+
+pub finds_words : {a b c d : Builder} (table fields depth result : Word)
+    → LoadsBits a b Width.W16 table (negsuc 9) fields
+    → Gives b c depth (λ regs. whole BinOp.Shl (operand regs fields) 3)
+    → Gives c d result (λ regs. whole BinOp.Sub (operand regs table) (operand regs depth))
+    → FindsWords a d table result
+finds_words table fields _ result loads shifts subtracts =
+    then_when _ _ (loading_bits Width.W16 table (negsuc 9) fields loads)
+      (then_when (λ _ _. Unit)
+        (λ _ regs. operand regs result ≡ tag_words (operand regs table) (operand regs fields))
+        (always _ shifts) (always _ subtracts) (λ _ _ _. (tt, λ _. tt))
+        λ _ regs shifted less. less ∙ ap (whole BinOp.Sub (operand regs table)) shifted)
+      (λ _ _ can. (can, λ _. tt))
+      λ _ regs loaded found. found ∙ ap (tag_words (operand regs table)) loaded
+
+pub finds_tag : {a b c d : Builder} (table pointer offset : Word) (start result : Addr)
+    → LoadsWord a b table (negsuc 23) offset
+    → AddressesIn b c start (λ _ regs. operand regs pointer)
+    → AddressesIn c d result (λ world regs. address_at world regs start + operand regs offset * 1)
+    → FindsTag a d table pointer result
+finds_tag table pointer offset _ result loads points adds =
+    then_when _ _ (loading_bits Width.W64 table (negsuc 23) offset loads)
+      (then_when (λ _ _. Unit)
+        (λ world regs.
+          address_at world regs result ≡ (operand regs pointer + operand regs offset) % 2 ^ 64)
+        (always_in _ points) (always_in _ adds) (λ _ _ _. (tt, λ _. tt))
+        λ _ _ first second. omega only (first, second))
+      (λ _ _ can. (can, λ _. tt))
+      λ _ regs loaded found. found ∙ ap (λ n. (operand regs pointer + n) % 2 ^ 64) loaded
+
+-- ## One width
+
+abbrev pub is_equal : Word → ℕ → Test
+is_equal word n = Test.Int Cond.Eq Width.W64 word (Word.Imm n)
+
+pub tests_equal : (regs : Regs) (word : Word) (n : ℕ)
+    → (operand regs word < 2 ^ 64) × n < 2 ^ 64
+    → (test regs (is_equal word n) ≡ true → operand regs word ≡ n)
+      × (test regs (is_equal word n) ≡ false → ¬ (operand regs word ≡ n))
+unfolding compare
+tests_equal _ _ _ small =
+    (λ holds. grind_qf only (holds, small), λ fails same. grind_qf only (fails, same, small))
+
+is_short : (width : Width) → bytes_in width < 2 ^ 64
+is_short Width.W8 = omega
+is_short _ = omega
+
+pub loads_if :
+    {a b c d e f g h i : Builder} (width : Width) (size words tag first difference wrapped : Word)
+    (address : Addr) (steps : Reg) (loaded other : Label)
+    → (is_earlier_address (count a) address ≡ true) × (is_earlier (count a) words ≡ true)
+    → Writes a b (SkipsUnless (is_equal size (bytes_in width)) other)
+    → Loads b c (bytes_in width) address tag
+    → LoadsWord c d words (negsuc 47) first
+    → Gives d e difference (λ regs. whole BinOp.Sub (operand regs tag) (operand regs first))
+    → Gives e f wrapped (λ regs. truncate width (operand regs difference))
+    → Writes f g (Instructions [ Inst.Move steps wrapped ])
+    → Writes g h (EndsWith (Term.Jump loaded))
+    → Writes h i (Binds other)
+    → LoadsIf a i width size address words steps loaded
+loads_if {a} {b} {f = f} width size words tag first _ wrapped address steps _ _ early skips loads
+      loads_first subtracts wraps sets jumps binds =
+    let own = λ (register : ℕ). eqb register steps.id in
+    let Can = λ (world : World) (regs : Regs).
+      CanRead world (address_at world regs address) (bytes_in width)
+      × CanReadAt world (operand regs words) (negsuc 47) 8 in
+    let found = λ (world : World) (regs : Regs).
+      steps_at world width (address_at world regs address) (operand regs words) in
+    let computes : ComputesWhen b f Can λ world regs. operand regs wrapped ≡ found world regs =
+      then_when _ _ (when_of_in _ _ loads)
+        (then_when _
+          (λ world regs.
+            operand regs wrapped
+            ≡ truncate width (
+                whole BinOp.Sub (operand regs tag)
+                  (bits_at world (operand regs words) (negsuc 47) 8)))
+          (loading_bits Width.W64 words (negsuc 47) first loads_first)
+          (then_when (λ _ _. Unit)
+            (λ _ regs.
+              operand regs wrapped
+              ≡ truncate width (whole BinOp.Sub (operand regs tag) (operand regs first)))
+            (always _ subtracts) (always _ wraps) (λ _ _ _. (tt, λ _. tt))
+            λ _ _ less cut. cut ∙ ap (truncate width) less)
+          (λ _ _ can. (can, λ _. tt))
+          λ _ regs is_first cut.
+            cut ∙ ap (λ n. truncate width (whole BinOp.Sub (operand regs tag) n)) is_first)
+        (λ world regs can. (may_load world regs _ _ can.0, λ _. can.1))
+        λ world regs is_tag cut.
+          cut
+          ∙ ap
+              (λ n.
+                truncate width
+                  (whole BinOp.Sub n (bits_at world (operand regs words) (negsuc 47) 8)))
+              is_tag in
+    let same : (world : World) (regs last : Regs)
+        → AreKept b f (λ _. false) regs last
+        → (address_at world last address ≡ address_at world regs address)
+          × (operand last words ≡ operand regs words) =
+      λ world regs last kept.
+        let each = λ (register : ℕ) (below : register < count a).
+          kept.each register (inl (omega only (below, skips.grows))) refl in
+        (kept_address (count a) world.area regs last address early.0 each,
+          kept_word (count a) regs last words early.1 each) in
+    let reads =
+      reckons_less _ Can (λ world regs last. operand last wrapped ≡ found world regs)
+        (reckons_by_computing (λ _. false) computes)
+        λ world regs can.
+          (λ last kept _. rw ((same world regs last kept).0, (same world regs last kept).1) can,
+            λ last kept gave.
+              gave
+              ∙ ap₂ (steps_at world width) (same world regs last kept).0
+                  (same world regs last kept).1) in
+    let moves =
+      reckons_then (λ world regs new_regs. new_regs steps.id ≡ found world regs)
+        (reckons_writing own reads λ _ _ _. refl)
+        (reckons_by_setting own steps wrapped sets grind_qf)
+        λ _ _ _ _ _ is_found. (tt, λ _ _ set. set.0 ∙ is_found) in
+    skips_over _ _ skips (leaves_after moves jumps) binds λ _ regs (small, can).
+      let tested = tests_equal regs size (bytes_in width) (small, is_short width) in
+      (λ holds. record {
+        needs = can (tested.0 holds);
+        may = λ _ never. never;
+        stays = λ _ _ never. absurd never;
+        leaves = λ _ _ _ (unchanged, gave). (unchanged, (tested.0 holds, gave));
+      },
+        λ fails. (refl, tested.1 fails))
+
+pub stores_if :
+    {a b c d e : Builder} (width : Width) (size tag : Word) (address : Addr) (done other : Label)
+    → Writes a b (SkipsUnless (is_equal size (bytes_in width)) other)
+    → StoresWord b c width address tag
+    → Writes c d (EndsWith (Term.Jump done))
+    → Writes d e (Binds other)
+    → StoresIf a e width size address tag done
+stores_if width size _ _ _ _ skips stores jumps binds =
+    skips_over _ _ skips (leaves_after {writes = λ _. false} stores.1 jumps) binds
+      λ _ regs (small, can).
+        let tested = tests_equal regs size (bytes_in width) (small, is_short width) in
+        (λ holds. record {
+          needs = can (tested.0 holds);
+          may = λ _ inside. (tested.0 holds, inside);
+          stays = λ _ _ never. absurd never;
+          leaves = λ _ _ _ gave. (tested.0 holds, gave);
+        },
+          λ fails. (refl, tested.1 fails))

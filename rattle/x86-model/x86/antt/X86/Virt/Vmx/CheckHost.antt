@@ -1,0 +1,102 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Checks on the host's state, and the error that a failed entry reports. SDM 3C 29.2.
+use X86.Base.Bits
+use X86.Config.Choice.Choice.{entryTrimsTpr, exitControlsNarrow, sizesAreHostState}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Vmx.{Vmcs}
+use X86.Init.{
+  Bool, Nat, Option, [], addNat, eqBits, eqBool, eqNat, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌,
+  ◌&&&◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.Masks.{everyBit, high32}
+use X86.Sem.Fault.{stuckUnless}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{Sem, cpu, pure, regs, showsIf, whenShownIf, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Cr4-ofBits, Efer-known}
+use X86.State.Regs.{Regs, Seg, Seg-all}
+use X86.State.Vmcs
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.Std.List
+use X86.Virt.ControlMemory.{Virt-storePhysical}
+use X86.Virt.Vmx.Check.{
+  EntryCheck-anyFailure, EntryRules, EntryRules-hold, Vmcs-canonical, Vmcs-controlRegsValid,
+  Vmcs-fits, Vmcs-loadable, Vmcs-usesOnly,
+}
+use X86.Virt.Vmx.CheckControls.{
+  Vmcs-controlRules, Vmcs-hasVirtualTpr, Vmcs-injectionRules, Vmcs-msrListRules,
+  Vmcs-thresholdReached,
+}
+use X86.Virt.Vmx.Format.{
+  Vmcs-hostSelector, Vmcs-virtualTpr, VmxError-invalidControls, VmxError-invalidHost,
+}
+use X86.Virt.Vmx.Swap.{VmcsRegister-loadedAtExit}
+
+-- Canonical in the paging mode that an exit enters. SDM 3A 4.5.2.
+unfoldable pub Vmcs-hostRipFits : (v : Vmcs) (r : Regs) → Bool
+Vmcs-hostRipFits v r =
+    Segmentation.canonical (record r { cr4 = Cr4-ofBits (Vmcs.get v Vmcs.hostCr4) })
+      (Vmcs.get v Vmcs.hostRip)
+
+unfoldable pub Vmcs-hostRules : (v : Vmcs) (c : CpuModel) (r : Regs) → EntryRules
+Vmcs-hostRules v c r =
+    let long = Vmcs-has v VmxControl.host64 in
+    let cr4 = Cr4-ofBits (Vmcs.get v Vmcs.hostCr4) in
+    let efer = Efer-known (Vmcs.get v Vmcs.hostEfer) in
+    [
+      (true, [ Vmcs-controlRegsValid v c everyBit Vmcs.hostCr0 Vmcs.hostCr3 Vmcs.hostCr4,
+            List.all [ Vmcs.hostSysenterEsp, Vmcs.hostSysenterEip, Vmcs.hostFsBase, Vmcs.hostGsBase,
+                Vmcs.hostTrBase, Vmcs.hostGdtrBase, Vmcs.hostIdtrBase ]
+              (Vmcs-canonical v c),
+            List.all (Vmcs.hostTrSelector ∷ List.map Vmcs-hostSelector Seg-all)
+              λ f. Bits.field (Vmcs.get v f) 0 3 == 0,
+            Vmcs.get v (Vmcs-hostSelector Seg.cs) != 0 # 64,
+            Vmcs.get v Vmcs.hostTrSelector != 0 # 64 ]),
+      (Vmcs-has v VmxControl.loadHostEfer, [ efer.lma == long, efer.lme == long ]),
+      (long, [ cr4.pae, Vmcs-hostRipFits v r ]),
+      (! long, [ Vmcs.get v (Vmcs-hostSelector Seg.ss) != 0 # 64, ! cr4.pcide, ! cr4.fred,
+            Vmcs-fits v 32 Vmcs.hostRip ]),
+      (Vmcs-has v VmxControl.loadHostCet && long, [ Vmcs-canonical v c Vmcs.hostSsp ]),
+      (Vmcs-has v VmxControl.loadHostCet && ! long,
+          [ Vmcs-fits v 32 Vmcs.hostCet, Vmcs-fits v 32 Vmcs.hostSsp ]),
+    ]
+
+unfoldable pub Vmcs-sizesAgree : (v : Vmcs) (r : Regs) → Bool
+Vmcs-sizesAgree v r =
+    Vmcs-has v VmxControl.host64 == r.efer.lma && (r.efer.lma || ! Vmcs-has v VmxControl.guest64)
+
+-- The error number of a check that fails.
+unfoldable pub Vmcs-entryError : (v : Vmcs) (left : Option Vmcs) → Sem (Option Nat)
+Vmcs-entryError v left = do
+  c ← cpu
+  r ← regs
+  stuckUnless (Vmcs-usesOnly v c (VmxControl.modelled ++ VmxControl.checkedOnly))
+  whenShownIf entryTrimsTpr (Vmcs-hasVirtualTpr v c)
+      (Virt-storePhysical (Vmcs-virtualTpr v + 1) (0 # 24))
+  sizesAreHost ← showsIf sizesAreHostState (! Vmcs-sizesAgree v r)
+  let low =
+      Vmcs.set v Vmcs.secondaryExitControls (Vmcs.get v Vmcs.secondaryExitControls &&& ~~~ high32)
+  narrow ← showsIf exitControlsNarrow (! Vmcs-fits v 32 Vmcs.secondaryExitControls)
+  let checked = if narrow then low else v
+  EntryCheck-anyFailure [
+    record {
+      number = VmxError-invalidControls;
+      passes = pure (EntryRules-hold
+            (Vmcs-controlRules checked c ++ Vmcs-msrListRules v c ++ Vmcs-injectionRules v c));
+    },
+    record { number = VmxError-invalidControls; passes = Vmcs-thresholdReached v c left },
+    record {
+      number = if sizesAreHost then VmxError-invalidHost else VmxError-invalidControls;
+      passes = pure (Vmcs-sizesAgree v r);
+    },
+    record {
+      number = VmxError-invalidHost;
+      passes = pure (EntryRules-hold (Vmcs-hostRules v c r));
+    },
+    record {
+      number = VmxError-invalidHost;
+      passes = Vmcs-loadable v c left VmcsRegister-loadedAtExit;
+    },
+  ]

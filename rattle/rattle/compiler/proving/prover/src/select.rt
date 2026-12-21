@@ -1,0 +1,770 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which of a crate's MIR its theorem is about. The verdict refuses a program that needs any other.
+
+use crate::closures::inferring::BodyLevels;
+use crate::code::{antt_name, name_in_contracts, own_declaration};
+use crate::headers::Headers;
+use crate::headers::unsupported::is_of_a_trait;
+use crate::theorem::named::without_callees;
+use crate::theorem::words::Words;
+use crate::{Contracts, Error, Theorem};
+use antt::{File, Location};
+use base::{ItemId, Name};
+use codegen::{Named, Unit};
+use elaborate::Elaborated;
+use goals::{Callee, Declared, Offer, Plan, Planned, PointerMethod, Use};
+use mir::{Declaration, PackedDeclaration, PackedFunction};
+use statements::is_opaque;
+use std::collections::{BTreeMap, BTreeSet};
+use types::{ItemKind, Items, Owner};
+
+/// Which functions to prove. Those that they use are proved too.
+#[derive(Clone, Copy)]
+pub struct Selection<'a> {
+    /// If there are any, a function's name has to start with one.
+    pub only: &'a [&'a str],
+    /// Modules to leave out, like `env` or `os-unproved`.
+    pub unproved: &'a [&'a str],
+    /// Whether each verdict takes only the items that its program reaches.
+    pub is_sliced: bool,
+    /// Without it, an `asm fn` that needs AVX-512 keeps its reference.
+    pub uses_avx512: bool,
+    /// Whether the theorem is thrown away, so that what only it needs may be left out.
+    pub is_trial: bool,
+    /// Whether a trial leaves what the chosen functions use unproved.
+    pub skips_callees: bool,
+    /// Whether a trial has the records of all the contracts steps below.
+    pub has_records: bool,
+}
+
+impl Selection<'_> {
+    /// `written` is the path of its source, which differs if it defines another crate's function.
+    #[never_panics]
+    pub(crate) fn has(self, path: &Name, written: &Name) -> bool {
+        let function = antt_name(path);
+        (self.only.is_empty() || self.only.iter().any(|it| function.starts_with(*it)))
+            && !self.leaves_out(written)
+    }
+
+    /// Whether a function that isn't selected may go without its generated proof.
+    #[never_panics]
+    pub(crate) fn skips_proofs(self) -> bool {
+        self.is_trial && !self.only.is_empty()
+    }
+
+    #[never_panics]
+    pub(crate) fn leaves_out(self, path: &Name) -> bool {
+        self.unproved.iter().any(|it| is_in(path, it))
+    }
+
+    /// All of them, except that an unsupported item in an unproved module may go without a statement.
+    /// Once nothing else is wrong, it refuses each item outside those modules that needs such an item.
+    #[never_panics]
+    pub(crate) fn statement_errors(
+        self,
+        headers: &Headers,
+        all: &[(ItemId, Location, statements::Error)],
+    ) -> Vec<Error> {
+        let (items, mut errors) = (headers.definitions.items(), Vec::new());
+        for (id, location, error) in all {
+            if !is_left_out(headers, *id, *error) {
+                errors.push(Error::Statement(*location, *error));
+            } else if !self.excuses(items, *id) {
+                errors.push(match self.unreported_cause(headers, *id) {
+                    Some(cause) => needs_unsupported(items, *location, cause),
+                    None => Error::Statement(*location, *error),
+                });
+            }
+        }
+        if !errors.is_empty() {
+            return errors;
+        }
+
+        // A type's derived impls are where it is.
+        let mut reported = BTreeSet::new();
+        for id in headers.unsupported.ids() {
+            if let Some(location) = headers.locations.get(&id)
+                && let Some(cause) = headers.unsupported.cause_of(id)
+                && !self.excuses(items, id)
+                && reported.insert((location.file(), location.span().start()))
+            {
+                errors.push(needs_unsupported(items, *location, cause));
+            }
+        }
+        errors
+    }
+
+    /// An unsupported item that this one's header needs, and that has no error of its own here.
+    #[never_panics]
+    fn unreported_cause(self, headers: &Headers, id: ItemId) -> Option<ItemId> {
+        let items = headers.definitions.items();
+        let cause = headers.unsupported.cause_in(items.find(id)?.table())?;
+        if headers.locations.contains_key(&cause) && !self.excuses(items, cause) {
+            return None;
+        }
+        Some(cause)
+    }
+
+    #[never_panics]
+    fn excuses(self, items: &Items, id: ItemId) -> bool {
+        items.is_derived_twin(id) || self.leaves_out(&path_of(items, id))
+    }
+
+    /// An error for each prefix that no function has, each empty module, and each module that is another item too.
+    #[never_panics]
+    pub(crate) fn find_unmatched(self, plan: &Plan<'_>, whole: &Unit, errors: &mut Vec<Error>) {
+        let all = plan.functions();
+        for prefix in self.only {
+            if !all.values().any(|it| it.name().starts_with(*prefix)) {
+                errors.push(Error::NoSuchFunction(Name::new(prefix)));
+            }
+        }
+        for module in self.unproved {
+            let mut id = ItemId::root(plan.krate());
+            for name in module.split("-") {
+                id = id.child(name);
+            }
+
+            // A function's closures and inner items would have paths in a module of its name.
+            if module.contains(':') || plan.items().find(id).is_some() {
+                errors.push(Error::NotOnlyAModule(Name::new(module)));
+            }
+            if !whole
+                .functions()
+                .iter()
+                .any(|it| is_in(&written_at(plan, it), module))
+                && !shared_methods(plan)
+                    .iter()
+                    .any(|it| is_in(it.name(), module))
+                && !has_an_item(plan, module)
+            {
+                errors.push(Error::NoSuchFunction(Name::new(&format!("{module}-"))));
+            }
+        }
+    }
+}
+
+#[never_panics]
+fn has_an_item(plan: &Plan<'_>, module: &str) -> bool {
+    for item in plan.items().added() {
+        if item.krate() == plan.krate() && is_in(&Name::new(item.path().as_str()), module) {
+            return true;
+        }
+    }
+    false
+}
+
+#[never_panics]
+fn written_at<T>(plan: &Plan<'_>, it: &Named<T>) -> Name {
+    let written = plan.written_as(it.id());
+    match plan.items().find(written) {
+        Some(item) if written != it.id() => Name::new(item.path().as_str()),
+        _ => it.name().clone(),
+    }
+}
+
+/// It takes a path like `std::fs::read`, since an item beside `fs` may have a name that starts with `fs-`.
+#[never_panics]
+fn is_in(path: &Name, module: &str) -> bool {
+    let prefix = format!("{}::", module.replace("-", "::"));
+    matches!(path.as_str().split_once("::"), Some((_, below)) if below.starts_with(prefix.as_str()))
+}
+
+/// Whether the error is only that proofs don't support the item, and no statement cites it.
+#[never_panics]
+pub fn is_left_out(headers: &Headers, id: ItemId, error: statements::Error) -> bool {
+    matches!(error, statements::Error::Unsupported(_))
+        && (headers.unsupported.has(id) || is_lone_constant(headers.definitions.items(), id))
+}
+
+/// A constant is stated last, so it can still be left out only if no trait or impl cites it.
+#[never_panics]
+fn is_lone_constant(items: &Items, id: ItemId) -> bool {
+    let Some(item) = items.find(id) else {
+        return false;
+    };
+    match item.constant() {
+        Some((Owner::Module, _)) => true,
+        Some((Owner::Impl(owner), _)) => !is_of_a_trait(items, owner),
+        _ => false,
+    }
+}
+
+#[never_panics]
+fn path_of(items: &Items, id: ItemId) -> Name {
+    match items.find(id) {
+        Some(item) => Name::new(item.path().as_str()),
+        None => Name::new("?"),
+    }
+}
+
+#[never_panics]
+fn needs_unsupported(items: &Items, location: Location, cause: ItemId) -> Error {
+    let text = format!(
+        "this needs `{}`, which proofs don't support yet",
+        path_of(items, cause).as_str()
+    );
+    Error::NoRule(location, text)
+}
+
+/// One of the crate's functions that has a goal.
+#[derive(Clone, Copy)]
+pub struct Provable<'p, 'a> {
+    pub function: &'p Planned,
+    pub callee: Callee<'a>,
+    /// The generator can prove this goal, and one about IO that comes after it.
+    pub first_offer: Offer,
+}
+
+impl<'p, 'a> Provable<'p, 'a> {
+    #[never_panics]
+    fn find(plan: &'p Plan<'a>, id: ItemId) -> Option<Self> {
+        let (function, callee) = (plan.functions().get(&id)?, plan.callee(id)?);
+        let first_offer = *callee.offers().first()?;
+        Some(Provable {
+            function,
+            callee,
+            first_offer,
+        })
+    }
+}
+
+#[derive(Drop)]
+pub struct Selected<'p, 'a> {
+    pub mir: Unit,
+
+    // These four are those of `mir`, in its order. The methods that have no MIR come last.
+    pub functions: Vec<Provable<'p, 'a>>,
+    pub pointer_methods: Vec<(&'p Planned, PointerMethod)>,
+    pub statics: Vec<Declared>,
+    pub thread_locals: Vec<Declared>,
+
+    /// The crate's other items, each with whether it is a function.
+    pub left_out: Vec<Named<bool>>,
+}
+
+impl<'p, 'a> Selected<'p, 'a> {
+    #[never_panics]
+    pub fn none() -> Self {
+        Selected {
+            mir: Unit::new(Vec::new(), Vec::new()),
+            functions: Vec::new(),
+            pointer_methods: Vec::new(),
+            statics: Vec::new(),
+            thread_locals: Vec::new(),
+            left_out: Vec::new(),
+        }
+    }
+
+    #[never_panics]
+    pub fn ids(&self) -> BTreeSet<ItemId> {
+        let mut ids: BTreeSet<ItemId> = BTreeSet::from_iter(self.mir.ids().into_iter());
+        ids.extend(self.functions.iter().map(|it| it.function.id()));
+        ids
+    }
+
+    /// The ids of its functions, and of the items that they are written as.
+    #[never_panics]
+    pub fn written_functions(&self, plan: &Plan<'_>) -> BTreeSet<ItemId> {
+        let mut ids = BTreeSet::new();
+        for it in &self.functions {
+            ids.insert(it.function.id());
+            ids.insert(plan.written_as(it.function.id()));
+            ids.insert(it.callee.item().id());
+        }
+        ids
+    }
+
+    /// Those of its items that have one of these ids.
+    #[never_panics]
+    pub fn only(&self, ids: &BTreeSet<ItemId>) -> Self {
+        let mut kept = Selected {
+            mir: Unit::new(
+                among(self.mir.functions(), ids),
+                among(self.mir.declarations(), ids),
+            ),
+            functions: self.functions.clone(),
+            pointer_methods: self.pointer_methods.clone(),
+            statics: self.statics.clone(),
+            thread_locals: self.thread_locals.clone(),
+            left_out: Vec::new(),
+        };
+        kept.functions.retain(|it| ids.contains(&it.function.id()));
+        kept.pointer_methods.retain(|it| ids.contains(&it.0.id()));
+        kept.statics.retain(|it| ids.contains(&it.id()));
+        kept.thread_locals.retain(|it| ids.contains(&it.id()));
+        kept
+    }
+
+    /// As if only this function were selected.
+    #[never_panics]
+    pub fn function_alone(plan: &'p Plan<'a>, it: &Named<PackedFunction>) -> Self {
+        Selected {
+            mir: Unit::new(vec![it.clone()], Vec::new()),
+            functions: if_provable(plan, it.id()),
+            pointer_methods: if_pointer_method(plan, it.id()),
+            statics: Vec::new(),
+            thread_locals: Vec::new(),
+            left_out: Vec::new(),
+        }
+    }
+
+    /// The same for a method that has no MIR.
+    #[never_panics]
+    pub fn method_alone(it: Provable<'p, 'a>) -> Self {
+        let mut alone = Selected::none();
+        alone.functions.push(it);
+        alone
+    }
+
+    #[never_panics]
+    pub fn declaration_alone(&self, it: &Named<PackedDeclaration>) -> Self {
+        Selected {
+            mir: Unit::new(Vec::new(), vec![it.clone()]),
+            functions: Vec::new(),
+            pointer_methods: Vec::new(),
+            statics: with_id(&self.statics, it.id()),
+            thread_locals: with_id(&self.thread_locals, it.id()),
+            left_out: Vec::new(),
+        }
+    }
+}
+
+#[never_panics]
+fn if_provable<'p, 'a>(plan: &'p Plan<'a>, id: ItemId) -> Vec<Provable<'p, 'a>> {
+    let Some(function) = Provable::find(plan, id) else {
+        return Vec::new();
+    };
+    vec![function]
+}
+
+#[never_panics]
+fn if_pointer_method<'p>(plan: &'p Plan<'_>, id: ItemId) -> Vec<(&'p Planned, PointerMethod)> {
+    let mut found = Vec::new();
+    if Provable::find(plan, id).is_none()
+        && let Some(function) = plan.function(id)
+        && let Some(method) = plan.pointer_method(id)
+    {
+        found.push((function, method));
+    }
+    found
+}
+
+#[never_panics]
+fn with_id(all: &[Declared], id: ItemId) -> Vec<Declared> {
+    let mut found = Vec::new();
+    for it in all {
+        if it.id() == id {
+            found.push(it.clone());
+        }
+    }
+    found
+}
+
+#[never_panics]
+pub fn among<T: Clone + Drop>(all: &[Named<T>], kept: &BTreeSet<ItemId>) -> Vec<Named<T>> {
+    let mut found = Vec::new();
+    for it in all {
+        if kept.contains(&it.id()) {
+            found.push(it.clone());
+        }
+    }
+    found
+}
+
+/// Fails with the refusals so far, and else if a selected function uses what can't be stated.
+#[never_panics]
+pub fn select_usable<'p, 'a>(
+    plan: &'p Plan<'a>,
+    headers: &Headers,
+    contracts: &[Contracts],
+    whole: &Unit,
+    selection: Selection<'_>,
+    mut refused: Vec<Error>,
+    bodies: &[Elaborated],
+    leveled: &mut [BodyLevels],
+) -> Result<Selected<'p, 'a>, Vec<Error>> {
+    selection.find_unmatched(plan, whole, &mut refused);
+    if !refused.is_empty() {
+        return Err(refused);
+    }
+
+    let mut selected = select(plan, contracts, whole, selection, &Words::none());
+    let mut unusable = find_unsupported(plan, headers, bodies, &selected);
+    unusable.append(&mut find_uncallable(plan, headers, &selected.mir));
+    unusable.append(&mut find_undeclared(plan, &selected));
+    unusable.append(&mut find_unleveled(plan, bodies, leveled, &selected));
+    if !unusable.is_empty() {
+        return Err(unusable);
+    }
+    if selection.skips_callees {
+        selected = without_callees(plan, &selected, bodies, selection.only);
+    }
+    Ok(selected)
+}
+
+/// All the author's files are checked, so what they name is stated even if `only` skips it.
+#[never_panics]
+pub fn words_to_state(selection: Selection<'_>, invariants: &[File], proofs: &[File]) -> Words {
+    let mut words = Words::none();
+    if !selection.only.is_empty() {
+        words.add(invariants);
+        words.add(proofs);
+    }
+    words
+}
+
+/// With no `only`, this is all but the unproved modules, the functions that have no contract, such as
+/// a tuple's drop, the private constants and read-only statics that nothing uses, and the impls that name
+/// any of those. Otherwise it is the chosen ones with all that they use, and every type.
+///
+/// It also chooses each item that one of `words` is about.
+#[never_panics]
+pub fn select<'p, 'a>(
+    plan: &'p Plan<'a>,
+    contracts: &[Contracts],
+    whole: &Unit,
+    selection: Selection<'_>,
+    words: &Words,
+) -> Selected<'p, 'a> {
+    let reached = reached_from(plan, whole, selection, words);
+    let (mut functions, mut declarations, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
+
+    let (mut provable, mut statics, mut thread_locals) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut built_in, mut pointer_methods) = (Vec::new(), Vec::new());
+    for it in whole.functions() {
+        if reached.contains(&it.id())
+            && let Some(function) = Provable::find(plan, it.id())
+        {
+            functions.push(it.clone());
+            provable.push(function);
+        } else if reached.contains(&it.id())
+            && let Some(function) = plan.function(it.id())
+            && let Some(method) = plan.pointer_method(it.id())
+        {
+            built_in.push(it.clone());
+            pointer_methods.push((function, method));
+        } else {
+            left_out.push(Named::new(it.id(), it.name().clone(), true));
+        }
+    }
+    functions.append(&mut built_in);
+    for it in shared_methods(plan) {
+        match Provable::find(plan, it.id()) {
+            Some(method) if reached.contains(&it.id()) => provable.push(method),
+            _ => left_out.push(it),
+        }
+    }
+
+    let shown = shown_statics(contracts);
+    for it in whole.declarations() {
+        let name = antt_name(it.name());
+        let is_chosen = selection.only.is_empty() && !selection.leaves_out(&written_at(plan, it))
+            || words.are_about(&name);
+        let is_kept = match it.item().get() {
+            _ if plan.is_too_large(it.id()) => false,
+            _ if plan.is_unstated(it.id()) && plan.items().is_derived_twin(it.id()) => false,
+            _ if reached.contains(&it.id()) => true,
+            Declaration::Type(_) => is_chosen || !is_opaque(plan.items(), it.id()),
+            Declaration::Impl(implementation) => {
+                let mut named = Vec::new();
+                goals::cited_by_impl(plan.items(), it.id(), implementation, &mut named);
+                is_chosen
+                    && named.iter().all(|id| {
+                        reached.contains(id)
+                            || shown.contains(id)
+                            || !plan.has_function(*id) && plan.read_only(*id).is_none()
+                    })
+            }
+            Declaration::Static(_) if plan.lends(it.id()) => is_chosen,
+            Declaration::Static(_) if plan.in_tables.contains(&it.id()) => is_chosen,
+            Declaration::Static(_) if plan.has_cells(it.id()) => words.are_about(&name),
+            Declaration::Static(_) if plan.read_only(it.id()).is_some() => {
+                is_chosen && name_in_contracts(plan.krate(), contracts, it).is_some()
+            }
+            _ => is_chosen,
+        };
+
+        if is_kept {
+            declarations.push(it.clone());
+            match it.item().get() {
+                Declaration::Static(_) => {
+                    statics.push(own_declaration(plan.krate(), contracts, it))
+                }
+                Declaration::ThreadLocal(_) => {
+                    thread_locals.push(own_declaration(plan.krate(), contracts, it))
+                }
+                Declaration::Type(_) | Declaration::Impl(_) => {}
+            }
+        } else {
+            left_out.push(Named::new(it.id(), it.name().clone(), false));
+        }
+    }
+    Selected {
+        mir: Unit::new(functions, declarations),
+        functions: provable,
+        pointer_methods,
+        statics,
+        thread_locals,
+        left_out,
+    }
+}
+
+/// The crate's methods that have only their traits' defaults for code.
+#[never_panics]
+fn shared_methods(plan: &Plan<'_>) -> Vec<Named<bool>> {
+    let mut all = Vec::new();
+    for id in plan.functions().keys() {
+        if plan.items().shared_default(*id).is_some()
+            && let Some(item) = plan.items().find(*id)
+        {
+            all.push(Named::new(*id, Name::new(item.path().as_str()), true));
+        }
+    }
+    all
+}
+
+/// An error for each function that is to be proved, and whose body names an unsupported item.
+#[never_panics]
+fn find_unsupported(
+    plan: &Plan<'_>,
+    headers: &Headers,
+    bodies: &[Elaborated],
+    selected: &Selected<'_, '_>,
+) -> Vec<Error> {
+    let (mut proved, mut errors) = (BTreeSet::new(), Vec::new());
+    for it in &selected.functions {
+        proved.insert(plan.written_as(it.function.id()));
+    }
+    for elaborated in bodies {
+        for (id, body) in elaborated.bodies() {
+            if proved.contains(id)
+                && let Some(cause) = headers.unsupported.cause_in(body.function().table())
+                && let Some(location) = headers.locations.get(id)
+            {
+                errors.push(needs_unsupported(plan.items(), *location, cause));
+            }
+        }
+    }
+    errors
+}
+
+/// The errors of each function that is to be proved, and has no levels.
+#[never_panics]
+fn find_unleveled(
+    plan: &Plan<'_>,
+    bodies: &[Elaborated],
+    leveled: &mut [BodyLevels],
+    selected: &Selected<'_, '_>,
+) -> Vec<Error> {
+    let mut errors = Vec::new();
+    for (elaborated, levels) in bodies.iter().zip(leveled.iter_mut()) {
+        if !levels.errors.is_empty()
+            && elaborated.bodies().iter().any(|body| {
+                selected
+                    .functions
+                    .iter()
+                    .any(|it| plan.written_as(it.function.id()) == body.0)
+            })
+        {
+            errors.append(&mut levels.errors);
+        }
+    }
+    errors
+}
+
+/// An error for each function that has a tuple or `!`, where there is no `core` to declare it.
+#[never_panics]
+fn find_undeclared(plan: &Plan<'_>, selected: &Selected<'_, '_>) -> Vec<Error> {
+    let mut errors = Vec::new();
+    for it in &selected.functions {
+        let function = it.function;
+        if function.uses().iter().any(|it| is_undeclared(plan, *it)) {
+            errors.push(Error::NeedsCore(Name::new(function.name())));
+        }
+    }
+    errors
+}
+
+#[never_panics]
+fn is_undeclared(plan: &Plan<'_>, it: Use) -> bool {
+    matches!(it, Use::Ownership(_))
+        && plan.items().find(it.id()).is_none()
+        && !plan.is_declared(it.id())
+}
+
+/// An error for each item that some theorem's MIR names, and that its own crate's theorem left out. It only
+/// words what antt would refuse.
+#[never_panics]
+pub fn find_missing(theorems: &[Theorem], main_crate: &str) -> Vec<Error> {
+    let (mut needed, mut linked_whole) = (BTreeSet::new(), BTreeMap::new());
+    for theorem in theorems {
+        for id in named_in(&theorem.mir) {
+            if theorem.is_sliced || theorem.krate.as_str() == main_crate {
+                needed.insert(id);
+            } else {
+                linked_whole.insert(id, &theorem.krate);
+            }
+        }
+    }
+
+    let mut errors = Vec::new();
+    for theorem in theorems {
+        for it in theorem.left_out.as_slice() {
+            if crate::link::routines::is_routine(theorem, it.id()) {
+                continue;
+            }
+            if needed.contains(&it.id()) {
+                errors.push(Error::NotProved(it.name().clone(), None));
+            } else if let Some(user) = linked_whole.get(&it.id()) {
+                errors.push(Error::NotProved(it.name().clone(), Some((*user).clone())));
+            }
+        }
+    }
+    errors
+}
+
+#[never_panics]
+fn named_in(mir: &Unit) -> Vec<ItemId> {
+    let mut named = Vec::new();
+    for it in mir.functions() {
+        goals::in_function(it.item().get(), &mut named);
+    }
+    for it in mir.declarations() {
+        if let Declaration::Impl(implementation) = it.item().get() {
+            goals::in_impl(implementation, &mut named);
+        }
+    }
+    named
+}
+
+/// An error for each constant that this MIR calls, and each function with no contract that it names.
+#[never_panics]
+fn find_uncallable(plan: &Plan<'_>, headers: &Headers, mir: &Unit) -> Vec<Error> {
+    let mut named = Vec::new();
+    for it in mir.functions() {
+        goals::in_function(it.item().get(), &mut named);
+    }
+
+    let named: BTreeSet<ItemId> = BTreeSet::from_iter(named.into_iter());
+    let mut errors = Vec::new();
+    for id in &named {
+        let Some(item) = plan.items().find(*id) else {
+            continue;
+        };
+        let path = item.path().as_str();
+        match item.kind() {
+            ItemKind::Const(_) => errors.push(Error::ComputedConstant(Name::new(path))),
+            ItemKind::Function(_) if plan.is_unstated(*id) => {
+                errors.push(Error::NoContract(Name::new(path)))
+            }
+            ItemKind::Function(_) if plan.callee(*id).is_some_and(|it| it.lacks_requires()) => {
+                let place = declaration_or_user(plan, headers, mir, *id);
+                errors.push(Error::NoRequires(place, Name::new(path)))
+            }
+            _ => {}
+        }
+    }
+    errors
+}
+
+/// Where this crate declares the item, or else one of its functions that names it.
+#[never_panics]
+fn declaration_or_user(
+    plan: &Plan<'_>,
+    headers: &Headers,
+    mir: &Unit,
+    id: ItemId,
+) -> Option<Location> {
+    if let Some(location) = headers.locations.get(&id) {
+        return Some(*location);
+    }
+
+    for function in mir.functions() {
+        let mut named = Vec::new();
+        goals::in_function(function.item().get(), &mut named);
+        if named.contains(&id)
+            && let Some(location) = headers.locations.get(&plan.written_as(function.id()))
+        {
+            return Some(*location);
+        }
+    }
+    None
+}
+
+/// No crate above a program can use the twins that it derives.
+#[never_panics]
+fn waits_for_use(plan: &Plan<'_>, id: ItemId) -> bool {
+    let items = plan.items();
+    is_private_constant(plan, id)
+        || items.is_derived_twin(id)
+            && items
+                .find_child(ItemId::root(plan.krate()), "main")
+                .is_some()
+}
+
+#[never_panics]
+fn is_private_constant(plan: &Plan<'_>, id: ItemId) -> bool {
+    plan.private_constants.contains(&id)
+        || matches!(plan.items().find(id), Some(item) if item.constant().is_some() && !item.is_public())
+}
+
+/// A crate's theorem has each static that its contracts show.
+#[never_panics]
+fn shown_statics(contracts: &[Contracts]) -> BTreeSet<ItemId> {
+    let mut shown = BTreeSet::new();
+    for it in contracts {
+        for declared in &crate::constants::values::statics_in(it.declarations()) {
+            shown.insert(declared.id());
+        }
+    }
+    shown
+}
+
+#[never_panics]
+fn reached_from(
+    plan: &Plan<'_>,
+    whole: &Unit,
+    selection: Selection<'_>,
+    words: &Words,
+) -> BTreeSet<ItemId> {
+    let (mut all, mut pending) = (shared_methods(plan), Vec::new());
+    for it in whole.functions() {
+        all.push(Named::new(it.id(), it.name().clone(), true));
+    }
+    for it in &all {
+        let Some(function) = plan.functions().get(&it.id()) else {
+            continue;
+        };
+        let is_root = selection.has(it.name(), &written_at(plan, it))
+            && (!selection.only.is_empty() || !waits_for_use(plan, function.id()))
+            || words.are_about(function.name());
+        let has_goal = Provable::find(plan, function.id()).is_some()
+            || plan.pointer_method(function.id()).is_some();
+        if is_root && has_goal {
+            pending.push(function.id());
+        }
+    }
+
+    let mut reached = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if reached.insert(id)
+            && let Some(function) = plan.functions().get(&id)
+        {
+            for it in function.uses() {
+                pending.push(it.id());
+            }
+            pending.append(&mut plan.linked_beside(function));
+
+            // An `async fn` is proved together with its future's methods.
+            for method in proof_terms::future_methods(plan.items(), id) {
+                if plan.has_function(method) {
+                    pending.push(method);
+                }
+            }
+        }
+    }
+    reached
+}

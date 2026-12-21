@@ -1,0 +1,214 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The types and impls that no source declares, written in MIR.
+
+from Rattle.body.specs.Lowering use single, ◌+++◌, ◌≔◌
+from Rattle.limits.specs.TheConstants use TUPLE_WIDTH
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Local, constant, copy, deref, generic, known, non_null, unit, usize
+from RattleReference.Encoding.Numbering use
+    arrays, closures, never_type, objects, pointers, sizes_at, tuples
+from RattleReference.Names.Items use Id
+from RattleReference.Names.Queries use call_traits
+from RattleReference.Prelude use
+    Bool, List, String, [], count_from, false, flat_map, get_or, length, map, nested, numbered,
+    spells, text, ℕ, if◌then◌else◌, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌∷◌
+from RattleReference.Types use inner_count
+
+pub data Definition : Type 0 where
+  of_type : Id → Mir.TypeDefinition → Definition
+  of_impl : Id → Mir.Impl → Definition
+  of_code : Id → Mir.Function → Definition
+  of_static : Mir.Static → Definition
+  of_thread_local : Id → Mir.ThreadLocal → Definition
+
+abbrev generics : (parameter_count : ℕ) → List Mir.Term → Mir.Generics
+generics count terms = record { parameter_count = count; terms = terms }
+
+abbrev sequence : List Mir.Body → Mir.Body
+sequence [] = Mir.skip
+sequence (first ∷ rest) = first +++ sequence rest
+
+abbrev variants_from : (first : ℕ) (sizes : List ℕ) → List (List Mir.Ty)
+variants_from _ [] = []
+variants_from first (size ∷ rest) =
+    map generic (count_from first size) ∷ variants_from (first + size) rest
+
+abbrev pub data_type : Id → Mir.Repr → (variant_sizes : List ℕ) (hides_niche : Bool) → Definition
+data_type id repr sizes hides_niche =
+    let variants = variants_from 0 sizes in
+    of_type id (record {
+      generics = generics (length (flat_map (λ it. it) variants)) [];
+      variants = variants;
+      repr = repr;
+      hides_niche = hides_niche;
+    })
+
+-- The impl and its methods have the same generic parameters.
+abbrev pub impl_by :
+    (type trait : Id) → Mir.Generics → (parts : List ℕ) → List Mir.Function → List Definition
+impl_by type trait own parts functions =
+    let id = nested type trait in
+    of_impl id (record {
+      trait = trait;
+      generics = own;
+      parts = parts;
+      constants = [];
+      methods = map (λ it. (nested id it.0, count_from 0 own.parameter_count)) (numbered functions);
+    })
+    ∷ map (λ it. of_code (nested id it.0) it.1) (numbered functions)
+
+-- `fn uninit<Room>() -> Room`, which lowering doesn't know as an intrinsic.
+abbrev pub uninitialized : Mir.Function
+uninitialized = record {
+  generics = generics 1 [];
+  parameters = [];
+  result = generic 0;
+  variables = [ non_null, generic 0 ];
+  body =
+      single (Mir.with_storage 0 (generic 0) (1 ≔ Mir.load (deref (copy 0) (generic 0))))
+      +++ single (Mir.return (copy 1));
+}
+
+-- A method's first local points to `self`. For an `Fn` trait, its inputs and output come next.
+abbrev self : Mir.Operand
+self = copy 0
+
+abbrev inputs : Mir.Operand
+inputs = copy 1
+
+abbrev output : Local
+output = 2
+
+mod _ (lang : String → Id) where
+  abbrev call_method : (trait : String) (witness destination : ℕ) → List Mir.Operand → Mir.Body
+  call_method trait witness destination operands =
+      single (Mir.call destination (Mir.method (known witness) (lang trait) 0 []) operands)
+
+  abbrev drop_impl :
+      (type : Id) → Mir.Generics → (variables : List Mir.Ty) → Mir.Body → List Definition
+  drop_impl type own variables body =
+      let drop : Mir.Function = record {
+        generics = own;
+        parameters = [ non_null ];
+        result = unit;
+        variables = variables;
+        body = body +++ single (Mir.return (constant unit 0));
+      } in
+      impl_by type (lang "drop") own [] [ drop ]
+
+  -- Its first two generic parameters are the tuple of inputs and the output.
+  abbrev call_impl : (type : Id) (trait : String)
+      → Mir.Generics
+      → (receiver : Mir.Ty) (variables : List Mir.Ty) → Mir.Body
+      → List Definition
+  call_impl type trait own receiver variables body =
+      let Inputs : ℕ = 0 in
+      let Output : ℕ = 1 in
+      let call : Mir.Function = record {
+        generics = own;
+        parameters = [ receiver, generic Inputs ];
+        result = generic Output;
+        variables = generic Output ∷ variables;
+        body = body +++ single (Mir.return (copy output));
+      } in
+      impl_by type (lang trait) own [ Output ] [ call ]
+
+  -- `impl<A, B, ..> Drop for (A, B, ..) where A: Drop, B: Drop, ..`
+  abbrev tuple_drop : ℕ → List Definition
+  tuple_drop size =
+      let Self = 2 * size in
+      let field : Local = 1 in
+      let ignored : Local = 2 in
+      let drop_field = λ (index : ℕ).
+        field ≔ Mir.address_of (Mir.field_of (deref self (generic Self)) 0 index)
+        +++ call_method "drop" (size + index) ignored [ copy field ] in
+      drop_impl (nested tuples size)
+        (generics (2 * size) [ Mir.named_term (nested tuples size) (count_from 0 size) ])
+        [ non_null, unit ] (sequence (map drop_field (count_from 0 size)))
+
+  -- `impl<T, const N: usize> Drop for [T; N] where T: Drop`
+  abbrev array_drop : List Definition
+  array_drop =
+      let T : ℕ = 0 in
+      let N : ℕ = 1 in
+      let T_drop : ℕ = 2 in
+      let index : Local = 1 in
+      let count : Local = 2 in
+      let is_done : Local = 3 in
+      let element : Local = 4 in
+      let ignored : Local = 5 in
+      let step =
+        is_done ≔ Mir.binary Mir.eq usize (copy index) (copy count)
+        +++ single
+            (Mir.Statement.cond (copy is_done) (single (Mir.return (constant unit 0))) Mir.skip)
+        +++ element ≔ Mir.address_of (Mir.further (deref self (generic T)) (copy index))
+        +++ call_method "drop" T_drop ignored [ copy element ]
+        +++ index ≔ Mir.binary (Mir.add Mir.strict) usize (copy index) (constant usize 1) in
+      drop_impl arrays (generics 3 []) [ usize, usize, Mir.bool, non_null, unit ] (
+        index ≔ Mir.operand (constant usize 0)
+        +++ count ≔ Mir.const_value N
+        +++ single (Mir.loop step))
+
+  -- `impl<Inputs, Output, A, B, ..> Fn<Inputs> for fn(A, B, ..) -> Output`, where `Inputs` is
+  -- `(A, B, ..)`. Its inner tuples are the last parameters. `FnMut` and `FnOnce` are the same.
+  abbrev pointer_call : (size : ℕ) (trait : String) → List Definition
+  pointer_call size trait =
+      let A : ℕ = 2 in
+      let pointer : Local = 3 in
+      let unpacked : List Local = count_from 4 size in
+      let inner : List Local = count_from (4 + size) (inner_count size) in
+      let tuple = λ (depth : ℕ). get_or (inputs ∷ map copy inner) depth inputs in
+      let types = size + inner_count size in
+      call_impl (nested pointers size) trait (generics (A + types) []) non_null
+        (non_null ∷ map generic (count_from A types))
+        (pointer ≔ (
+            if spells trait (text "fn_once")
+            then Mir.operand self
+            else Mir.load (deref self non_null))
+          +++ sequence (
+              map (λ (depth, local). local ≔ Mir.extract (tuple depth) 0 TUPLE_WIDTH)
+                (numbered inner))
+          +++ sequence (
+              map
+                (λ (index, local).
+                  local ≔ Mir.extract (tuple (index / TUPLE_WIDTH)) 0 (index % TUPLE_WIDTH))
+                (numbered unpacked))
+          +++ single (Mir.call output (Mir.indirect (copy pointer)) (map copy unpacked)))
+
+  -- `impl<Inputs, Output> FnOnce<Inputs> for F where F: FnMut<Inputs>, F: Drop`, for a closure `F`.
+  abbrev call_and_drop : List Definition
+  call_and_drop =
+      let F_fn_mut : ℕ = 2 in
+      let F_drop : ℕ = 3 in
+      let F : ℕ = 4 in
+      let ignored : Local = 3 in
+      let address : Local = 4 in
+      call_impl closures "fn_once" (generics 5 []) (generic F) [ unit, non_null ] (
+        single (
+          Mir.with_storage address (generic F) (
+            single (Mir.store (deref (copy address) (generic F)) self)
+            +++ call_method "fn_mut" F_fn_mut output [ copy address, inputs ]
+            +++ call_method "drop" F_drop ignored [ copy address ])))
+
+  -- A `dyn`'s table, whose parts are just its arguments.
+  abbrev dyn_table : (size : ℕ) → Definition
+  dyn_table size = of_impl (nested objects size) (record {
+    trait = nested objects size;
+    generics = generics size [];
+    parts = count_from 0 size;
+    constants = [];
+    methods = [];
+  })
+
+  -- There are some of every size, so this has only those that the id may name.
+  abbrev pub built_ins_at : Id → List Definition
+  built_ins_at id =
+      let of_size = λ (size : ℕ).
+        [ data_type (nested tuples size) Mir.default_repr [ size ] false, dyn_table size ]
+        ++ tuple_drop size
+        ++ flat_map (pointer_call size) call_traits in
+      data_type never_type Mir.default_repr [] false ∷ array_drop
+      ++ call_and_drop
+      ++ flat_map of_size (sizes_at id)

@@ -1,0 +1,255 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A derivation, with a handle in place of each id.
+
+use super::{Function, Place, Point, Variable};
+use borrowck::LocalLifetime;
+use derivation::{Atoms, Projection, State};
+
+#[derive(Drop)]
+pub(crate) struct Derivation<'a> {
+    steps: Vec<Step<'a>>,
+}
+
+impl<'a> Derivation<'a> {
+    /// `None` if it mentions something that the function doesn't have.
+    pub(crate) fn new(of: Function<'a>, derivation: &'a derivation::Derivation) -> Option<Self> {
+        let mut steps = Vec::new();
+        for step in derivation.steps() {
+            steps.push(Step {
+                rule: Rule::new(of, step.rule())?,
+                point: point(of, step.point())?,
+                name: step.name(),
+            });
+        }
+        Some(Derivation { steps })
+    }
+
+    pub(crate) fn steps(&self) -> &[Step<'a>] {
+        self.steps.as_slice()
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Step<'a> {
+    rule: Rule<'a>,
+    point: Point<'a>,
+    name: Option<&'a str>,
+}
+
+impl<'a> Step<'a> {
+    pub(crate) fn rule(&self) -> &Rule<'a> {
+        &self.rule
+    }
+
+    pub(crate) fn point(&self) -> Point<'a> {
+        self.point
+    }
+
+    pub(crate) fn name(&self) -> Option<&'a str> {
+        self.name
+    }
+}
+
+/// It leaves out what no proof reads.
+#[derive(Drop)]
+pub(crate) enum Rule<'a> {
+    Read(&'a [Atoms]),
+    Take(&'a [Atoms]),
+    Write(&'a [Atoms]),
+    Borrow {
+        local: Option<LocalLifetime>,
+        lifetimes: &'a [Atoms],
+        is_like_move: bool,
+    },
+    Compute(&'a [Atoms]),
+    Call(&'a [Atoms], &'a [Atoms]),
+    Drop,
+    SkipDrop,
+    Unpack,
+    Replace,
+    Prove,
+    /// A branch, a switch or a block, with the join at its end if control gets there.
+    Fork(Option<Join<'a>>),
+    Loop(Join<'a>),
+    Await(&'a [Atoms]),
+    Cancel,
+    Arm,
+    Close,
+    Exit,
+    Return,
+    Unreachable,
+    BeginLifetime(LocalLifetime),
+    EndLifetime(LocalLifetime),
+    Discard(Variable<'a>),
+    DiscardPart(Place<'a>),
+    KeepPastScope(Variable<'a>),
+    Release(Variable<'a>),
+    Pin(Variable<'a>),
+    ShowExists(Projection),
+    RestoreInvariant(Place<'a>),
+    Shorten(Variable<'a>, &'a [Atoms]),
+    GiveToCaller(LocalLifetime),
+    ByHand(Option<Join<'a>>),
+}
+
+impl<'a> Rule<'a> {
+    fn new(of: Function<'a>, rule: &'a derivation::Rule) -> Option<Self> {
+        Some(match rule {
+            derivation::Rule::Read(lifetimes) => Rule::Read(lifetimes.as_slice()),
+            derivation::Rule::Take(lifetimes) => Rule::Take(lifetimes.as_slice()),
+            derivation::Rule::Write(lifetimes) => Rule::Write(lifetimes.as_slice()),
+            derivation::Rule::Borrow {
+                local,
+                lifetimes,
+                is_like_move,
+            } => Rule::Borrow {
+                local: *local,
+                lifetimes: lifetimes.as_slice(),
+                is_like_move: *is_like_move,
+            },
+            derivation::Rule::Compute(lifetimes) => Rule::Compute(lifetimes.as_slice()),
+            derivation::Rule::Call(chosen, lifetimes) => {
+                Rule::Call(chosen.as_slice(), lifetimes.as_slice())
+            }
+            derivation::Rule::Drop(_) => Rule::Drop,
+            derivation::Rule::SkipDrop => Rule::SkipDrop,
+            derivation::Rule::Unpack => Rule::Unpack,
+            derivation::Rule::Replace => Rule::Replace,
+            derivation::Rule::Prove => Rule::Prove,
+            derivation::Rule::Branch(end) => Rule::fork(of, end)?,
+            derivation::Rule::Switch(end) => Rule::fork(of, end)?,
+            derivation::Rule::Block(end) => Rule::fork(of, end)?,
+            derivation::Rule::Loop(head, _) => Rule::Loop(Join::new(of, head)?),
+            derivation::Rule::Await(_, lifetimes) => Rule::Await(lifetimes.as_slice()),
+            derivation::Rule::Cancel => Rule::Cancel,
+            derivation::Rule::Arm(_) => Rule::Arm,
+            derivation::Rule::Close => Rule::Close,
+            derivation::Rule::Exit => Rule::Exit,
+            derivation::Rule::Return => Rule::Return,
+            derivation::Rule::Unreachable => Rule::Unreachable,
+            derivation::Rule::BeginLifetime(local) => Rule::BeginLifetime(*local),
+            derivation::Rule::EndLifetime(local) => Rule::EndLifetime(*local),
+            derivation::Rule::Discard(it) => Rule::Discard(variable(of, *it)?),
+            derivation::Rule::DiscardPart(it) => Rule::DiscardPart(place(of, *it)?),
+            derivation::Rule::KeepPastScope(it) => Rule::KeepPastScope(variable(of, *it)?),
+            derivation::Rule::Release(it, _) => Rule::Release(variable(of, *it)?),
+            derivation::Rule::Pin(it) => Rule::Pin(variable(of, *it)?),
+            derivation::Rule::ShowExists(_, projection) => Rule::ShowExists(*projection),
+            derivation::Rule::RestoreInvariant(it) => Rule::RestoreInvariant(place(of, *it)?),
+            derivation::Rule::Shorten(it, lifetimes) => Rule::Shorten(
+                variable(of, *it)?,
+                lifetimes.as_slice(),
+            ),
+            derivation::Rule::GiveToCaller(local) => Rule::GiveToCaller(*local),
+            derivation::Rule::ByHand(_, None) => Rule::ByHand(None),
+            derivation::Rule::ByHand(_, Some(after)) => Rule::ByHand(Some(Join::new(of, after)?)),
+        })
+    }
+
+    fn fork(of: Function<'a>, end: &'a Option<Box<derivation::Join>>) -> Option<Self> {
+        match end {
+            Some(join) => Some(Rule::Fork(Some(Join::new(of, join)?))),
+            None => Some(Rule::Fork(None)),
+        }
+    }
+
+    /// Where the ways through its statement's bodies meet.
+    pub(crate) fn join(&self) -> Option<&Join<'a>> {
+        match self {
+            Rule::Fork(Some(end)) => Some(end),
+            Rule::Loop(head) => Some(head),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Part<'a> {
+    pub(crate) variable: Variable<'a>,
+    pub(crate) place: Place<'a>,
+    pub(crate) is_elements: bool,
+}
+
+impl<'a> Part<'a> {
+    fn new(of: Function<'a>, part: derivation::Part) -> Option<Self> {
+        Some(Part {
+            variable: variable(of, part.variable)?,
+            place: place(of, part.place)?,
+            is_elements: part.is_elements,
+        })
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Join<'a> {
+    join: &'a derivation::Join,
+    may_be: Vec<(Part<'a>, State)>,
+    changed: Vec<Part<'a>>,
+}
+
+impl<'a> Join<'a> {
+    fn new(of: Function<'a>, join: &'a derivation::Join) -> Option<Self> {
+        let (mut may_be, mut changed) = (Vec::new(), Vec::new());
+        for (part, state) in join.may_be() {
+            may_be.push((Part::new(of, *part)?, *state));
+        }
+        for part in join.changed() {
+            changed.push(Part::new(of, *part)?);
+        }
+        Some(Join {
+            join,
+            may_be,
+            changed,
+        })
+    }
+
+    pub(crate) fn alive(&self) -> &'a [LocalLifetime] {
+        self.join.alive()
+    }
+
+    pub(crate) fn has(&self, variable: Variable<'a>) -> bool {
+        self.join.has(variable.get())
+    }
+
+    pub(crate) fn has_value(&self, variable: Variable<'a>) -> bool {
+        self.join.has_value(variable.get())
+    }
+
+    pub(crate) fn lifetime(&self, variable: Variable<'a>, position: usize) -> Option<&'a Atoms> {
+        self.join.lifetime(variable.get(), position)
+    }
+
+    pub(crate) fn may_be(&self) -> &[(Part<'a>, State)] {
+        self.may_be.as_slice()
+    }
+
+    pub(crate) fn changed(&self) -> &[Part<'a>] {
+        self.changed.as_slice()
+    }
+}
+
+fn point<'a>(of: Function<'a>, point: body::Point) -> Option<Point<'a>> {
+    if point.index() < of.ranged().on_cancel().end().index() {
+        Some(Point::new(of, point))
+    } else {
+        None
+    }
+}
+
+fn variable<'a>(of: Function<'a>, variable: body::Variable) -> Option<Variable<'a>> {
+    if variable.index() < of.ranged().variable_count() {
+        Some(Variable::new(of, variable))
+    } else {
+        None
+    }
+}
+
+fn place<'a>(of: Function<'a>, place: body::Place) -> Option<Place<'a>> {
+    if place.index() < of.ranged().places().len() {
+        Some(Place::new(of, place))
+    } else {
+        None
+    }
+}

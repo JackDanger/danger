@@ -1,0 +1,159 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! A panic aborts, so nothing here catches one. These items let code that expects unwinding compile,
+//! and it behaves as it would with unwinding turned off.
+
+mod hook;
+mod location;
+
+pub use hook::{PanicHookInfo, set_hook, take_hook};
+pub use location::Location;
+pub(crate) use hook::report;
+use core::any::Any;
+use core::ops::{Deref, DerefMut};
+use crate::boxed::Box;
+use crate::fmt::{self, Debug, Formatter};
+use crate::string::String;
+
+/// Every type has it, since nothing sees a value after a panic.
+pub trait UnwindSafe {}
+
+impl<T> UnwindSafe for T {}
+
+/// The same, for what a reference points to.
+pub trait RefUnwindSafe {}
+
+impl<T> RefUnwindSafe for T {}
+
+#[derive(Default, Drop)]
+pub struct AssertUnwindSafe<T>(pub T);
+
+impl<T> Deref for AssertUnwindSafe<T> {
+    type Target = T;
+
+    ghost deref_gives = { λ it target. target ≡ it.field-0 };
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for AssertUnwindSafe<T> {
+    ghost deref_mut_gives = { λ it target. target ≡ it.field-0 };
+
+    ghost writes_back = { λ _ value after. after ≡ record { field-0 = value } };
+
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T: Debug> Debug for AssertUnwindSafe<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AssertUnwindSafe").field(&self.0).finish()
+    }
+}
+
+impl<R, F: FnOnce() -> R> FnOnce<()> for AssertUnwindSafe<F> {
+    type Output = R;
+
+    ghost pre = { λ it. F-FnOnce.pre it.field-0 };
+
+    ghost post = { λ it. F-FnOnce.post it.field-0 };
+
+    fn call_once(self, _: ()) -> R {
+        (self.0)()
+    }
+}
+
+/// It returns only if `f` does.
+#[cfg(panic = "abort")]
+pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(f: F) -> Result<R, Box<dyn Any + Drop + Send>>
+    requires { F-FnOnce.pre f tt }
+    ensures { (value : R) × (result ≡ Ok value) × F-FnOnce.post f tt value }
+{
+    Ok(f())
+}
+
+/// `Err` holds the payload of a panic that unwound out of `f`.
+#[cfg(panic = "unwind")]
+#[partial]
+#[unconfined]
+pub fn catch_unwind<F: FnOnce() -> R + UnwindSafe + Drop, R: Drop>(f: F) -> Result<R, Box<dyn Any + Drop + Send>> {
+    let mut result = None;
+    let filling = Filling { f, result: &mut result };
+    if core::panicking::unwind::attempt(filling) {
+        return Err(crate::object::unproved::payloads::from_parts(core::panicking::unwind::caught()));
+    }
+    match result {
+        Some(value) => Ok(value),
+        None => Err(Box::new(())),
+    }
+}
+
+/// Calls `f`, and keeps what it returns. It is a struct and not a closure so that its frame holds
+/// nothing once `f` is called.
+#[cfg(panic = "unwind")]
+struct Filling<'a, F: Drop, R: Drop> {
+    f: F,
+    result: &'a mut Option<R>,
+}
+
+#[cfg(panic = "unwind")]
+impl<'a, F: FnOnce() -> R + Drop, R: Drop> FnOnce<()> for Filling<'a, F, R> {
+    type Output = ();
+
+    fn call_once(self, _: ()) {
+        let Filling { f, result } = self;
+        *result = Some(f());
+    }
+}
+
+/// Ends the program, without the hook or a message.
+#[cfg(panic = "abort")]
+#[partial]
+#[unconfined]
+pub fn resume_unwind(_payload: Box<dyn Any + Drop + Send>) -> !
+    ensures { ⊥ }
+{
+    crate::rt::end_in_panic()
+}
+
+/// Unwinds with this payload, without the hook or a message.
+#[cfg(panic = "unwind")]
+#[partial]
+#[unconfined]
+pub fn resume_unwind(payload: Box<dyn Any + Drop + Send>) -> !
+    ensures { ⊥ }
+{
+    crate::rt::unwind_with(payload)
+}
+
+#[cfg(panic = "abort")]
+#[partial]
+#[unconfined]
+#[track_caller]
+pub fn panic_any<M: Any + Drop + Send>(message: M) -> !
+    ensures { ⊥ }
+{
+    let payload: &(dyn Any + Drop + Send) = &message;
+    let text = payload.downcast_ref::<String>().map(|text| text.as_str());
+    report(payload, text, *Location::caller());
+    crate::rt::end_in_panic()
+}
+
+#[cfg(panic = "unwind")]
+#[partial]
+#[unconfined]
+#[track_caller]
+pub fn panic_any<M: Any + Drop + Send>(message: M) -> !
+    ensures { ⊥ }
+{
+    let payload: &(dyn Any + Drop + Send) = &message;
+    let text = payload.downcast_ref::<String>().map(|text| text.as_str());
+    report(payload, text, *Location::caller());
+    crate::rt::unwind_with(Box::new(message))
+}

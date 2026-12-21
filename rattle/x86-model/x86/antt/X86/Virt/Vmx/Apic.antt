@@ -1,0 +1,225 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Virtual interrupts. Each operation returns the guest's new state. SDM 3C 32.1, 32.2, 32.4.3.2
+-- and 32.6.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Config.Choice.{Choice}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, divNat, eqBits, eqNat, false, modNat, mulNat, some, subNat, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+++◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌,
+  ◌^^^◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.System.UintrInstr.{Upid-notify, Upid-wantsNotification}
+use X86.Machine.Memory.{Fence}
+use X86.Msr.ApicMsr.{processorPriority}
+use X86.Msr.Masks.{CpuModel-aligned}
+use X86.Sem.Access.{fence}
+use X86.Sem.Registers.{writeEoi}
+use X86.Sem.Sem.{Sem, anyOf, cpu, par, parAll, pure, shows, void, when, ◌>>=◌, ◌>>◌}
+use X86.State.Apic.{VectorSet-highest, legalVector, priorityClass}
+use X86.State.Vmcs
+use X86.State.Vmcs.{
+  eoiExitBitmaps, guestInterruptStatus, lastPidPointer, pidPointerTable, postedDescriptor,
+  tprThreshold,
+}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has}
+use X86.State.VmxExit
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.ControlMemory.{
+  Virt-checkLeases, Virt-lease, Virt-loadPhysical, Virt-misusedIf, Virt-occupy, Virt-release,
+  Virt-updatePhysical,
+}
+use X86.Virt.VirtualApic
+use X86.Virt.VirtualApic.{eoi, icrHigh, icrLow, irr, isr, ppr, tpr}
+use X86.Virt.Vmx.Exit.{VmxGuest-apic, VmxGuest-delivers}
+
+-- RVI and SVI: the highest virtual interrupts requested and in service.
+unfoldable pub VmxGuest-rvi : (g : VmxGuest) → Bits 8
+VmxGuest-rvi g = Bits.slice (Vmcs.get g.vmcs guestInterruptStatus) 0 8
+
+unfoldable pub VmxGuest-svi : (g : VmxGuest) → Bits 8
+VmxGuest-svi g = Bits.slice (Vmcs.get g.vmcs guestInterruptStatus) 8 8
+
+unfoldable pub VmxGuest-withStatus : (g : VmxGuest) (rvi svi : Bits 8) → VmxGuest
+VmxGuest-withStatus g rvi svi = record g {
+  vmcs = Vmcs.set g.vmcs guestInterruptStatus (Bits.zext 64 (svi +++ rvi));
+}
+
+-- An exit is due after the instruction.
+unfoldable pub VmxGuest-owing : (g : VmxGuest) (code info : Nat) → VmxGuest
+VmxGuest-owing g code info = record g {
+  trapExit = some (VmxExit.qualified code (Bits.ofNat 64 info));
+}
+
+-- Besides TPR and PPR, the registers that software must leave alone while the guest runs.
+-- SDM 3C 32.1.1.
+unfoldable pub VmxGuest-ownedRegisters : (g : VmxGuest) → List Nat
+VmxGuest-ownedRegisters g =
+    let sets : List Nat =
+      List.flatMap (λ first. List.map (λ x. first + 16 * x) (List.range 8)) [ isr, irr ] in
+    (if VmxGuest-delivers g then eoi ∷ sets else [])
+    ++ (if VmxGuest-delivers g || Vmcs-has g.vmcs VmxControl.ipiVirtualization
+        then [ icrLow, icrHigh ]
+        else [])
+
+unfoldable pub VmxGuest-leaseApic : (g : VmxGuest) → Sem Unit
+VmxGuest-leaseApic g = do
+  Virt-lease (VmxGuest-apic g + (← anyOf tpr (VmxGuest-ownedRegisters g))) 4
+  when (VmxGuest-delivers g) do
+    if (← shows Choice.virtualPprInPage)
+        then Virt-occupy (VmxGuest-apic g + ppr) 4
+        else Virt-lease (VmxGuest-apic g + ppr) 4
+
+-- The processor's own change to the page.
+unfoldable pub VmxGuest-changingApic : (g : VmxGuest) (m : Sem VmxGuest) → Sem VmxGuest
+VmxGuest-changingApic g m = do
+  Virt-checkLeases
+  Virt-release [ VmxGuest-apic g ]
+  next ← m
+  VmxGuest-leaseApic g
+  pure next
+
+unfoldable pub VmxGuest-highest : (g : VmxGuest) (first : Nat) → Sem (Bits 8)
+VmxGuest-highest g first = do
+  pure (Option.getD (VectorSet-highest (← VirtualApic.vectors (VmxGuest-apic g) first)) (0 # 8))
+
+unfoldable pub VmxGuest-virtualizePpr : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-virtualizePpr g = do
+  let task = Bits.zext 8 (← VirtualApic.read (VmxGuest-apic g) tpr)
+  pure (record g { priority = processorPriority task (priorityClass (VmxGuest-svi g)) })
+
+unfoldable pub VmxGuest-evaluate : (g : VmxGuest) → VmxGuest
+VmxGuest-evaluate g =
+    let above = Bits.field g.priority 4 4 <ᵇ Bits.field (VmxGuest-rvi g) 4 4 in
+    record g { recognized = above && ! Vmcs-has g.vmcs VmxControl.interruptWindow }
+
+unfoldable pub VmxGuest-virtualizeTpr : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-virtualizeTpr g = do
+  if VmxGuest-delivers g
+      then do pure (VmxGuest-evaluate (← VmxGuest-virtualizePpr g))
+      else do
+        if Bits.field (← VirtualApic.read (VmxGuest-apic g) tpr) 4 4
+              <ᵇ Bits.field (Vmcs.get g.vmcs tprThreshold) 0 4
+            then pure (VmxGuest-owing g VmxExit.tprThreshold 0)
+            else pure g
+
+unfoldable pub VmxGuest-endService : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-endService g = do
+  VirtualApic.assignOwned (VmxGuest-apic g) isr (VmxGuest-svi g) false
+  VmxGuest-virtualizePpr (VmxGuest-withStatus g (VmxGuest-rvi g) (← VmxGuest-highest g isr))
+
+unfoldable pub VmxGuest-virtualizeEoi : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-virtualizeEoi g = do
+  let vector = Bits.toNat (VmxGuest-svi g)
+  next ← VmxGuest-endService g
+  if Bits.bit (Vmcs.get g.vmcs (eoiExitBitmaps + 2 * (vector / 64))) (vector % 64)
+      then pure (VmxGuest-owing next VmxExit.virtualizedEoi vector)
+      else pure (VmxGuest-evaluate next)
+
+unfoldable pub VmxGuest-request : (g : VmxGuest) (vector : Bits 8) → VmxGuest
+VmxGuest-request g vector =
+    if Bits.ult (VmxGuest-rvi g) vector then VmxGuest-withStatus g vector (VmxGuest-svi g) else g
+
+unfoldable pub VmxGuest-virtualizeSelfIpi : (g : VmxGuest) (vector : Bits 8) → Sem VmxGuest
+VmxGuest-virtualizeSelfIpi g vector = do
+  VirtualApic.assignOwned (VmxGuest-apic g) irr vector true
+  pure (VmxGuest-evaluate (VmxGuest-request g vector))
+
+-- After its 256 requests, a descriptor is laid out like that for user interrupts.
+unfoldable pub VmxGuest-post : (descriptor : PAddr) (vector : Nat) → Sem Unit
+VmxGuest-post descriptor vector = do
+  void (
+      Virt-updatePhysical (descriptor + 8 * (vector / 64))
+        λ (x : Bits 64). Bits.setBit x (vector % 64) true)
+  let idle : Bits 64 → Bool = λ x. Upid-wantsNotification (Bits.zext 128 x)
+  old ← Virt-updatePhysical (descriptor + 32) λ x. x ||| Bits.ofBool 64 (idle x)
+  when (idle old) (Upid-notify (Bits.zext 128 old))
+
+-- A valid entry that sets any of bits 1 to 5 is not modelled: SDM 3C 32.1.6.2 gives an exit, but
+-- chips need not. The request `waits` for older stores or not.
+unfoldable pub VmxGuest-virtualizeIpi :
+    (g : VmxGuest) (waits : Bool) (vector : Bits 8) (target : Nat) → Sem VmxGuest
+VmxGuest-virtualizeIpi g waits vector target = do
+  let refused = VmxGuest-owing g VmxExit.apicWrite icrLow
+  if ! legalVector vector || Bits.toNat (Vmcs.get g.vmcs lastPidPointer) <ᵇ target
+      then pure refused
+      else do
+        entry ← Virt-loadPhysical 64 (Bits.toNat (Vmcs.get g.vmcs pidPointerTable) + 8 * target)
+        Virt-misusedIf (Bits.bit entry 0 && Bits.field entry 1 5 != 0)
+        if ! CpuModel-aligned (← cpu) 6 (entry ^^^ 1 # 64) then pure refused else do
+          when waits (fence Fence.drain)
+          VmxGuest-post (Bits.toNat entry - 1) (Bits.toNat vector)
+          pure g
+
+-- Only a fixed, edge-triggered command with a physical destination is sent on.
+unfoldable pub VmxGuest-sendToOther :
+    (g : VmxGuest) (waits : Bool) (low : Bits 32) (target : Nat) → Sem VmxGuest
+VmxGuest-sendToOther g waits low target =
+    if Vmcs-has g.vmcs VmxControl.ipiVirtualization && low &&& ~~~ 0x40FF # 32 == 0 # 32
+    then VmxGuest-virtualizeIpi g waits (Bits.slice low 0 8) target
+    else pure (VmxGuest-owing g VmxExit.apicWrite icrLow)
+
+-- Like a write to the real register, a command to others comes after older stores. The table may
+-- be read before non-temporal ones.
+unfoldable pub VmxGuest-sendIcr : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-sendIcr g = do
+  low ← VirtualApic.read (VmxGuest-apic g) icrLow
+  if VmxGuest-delivers g && low &&& ~~~ 0x48FF # 32 == 0x40000 # 32 && Bits.field low 4 4 != 0
+      then VmxGuest-virtualizeSelfIpi g (Bits.slice low 0 8)
+      else do
+        when (Vmcs-has g.vmcs VmxControl.ipiVirtualization)
+            (VirtualApic.awaitWrite (VmxGuest-apic g) icrLow)
+        VmxGuest-sendToOther g true low
+            (Bits.field (← VirtualApic.read (VmxGuest-apic g) icrHigh) 24 8)
+
+unfoldable pub VmxGuest-keepBits : (g : VmxGuest) (register : Nat) (bits : Bits 32) → Sem Unit
+VmxGuest-keepBits g register bits = do
+  VirtualApic.write (VmxGuest-apic g) register
+      ((← VirtualApic.read (VmxGuest-apic g) register) &&& bits)
+
+-- The effect of a write through the APIC-access page.
+unfoldable pub VmxGuest-emulateWrite : (g : VmxGuest) (offset : Nat) → Sem VmxGuest
+VmxGuest-emulateWrite g offset = do
+  if offset == tpr then do VmxGuest-keepBits g tpr (0xFF # 32); VmxGuest-virtualizeTpr g
+   else if offset == eoi && VmxGuest-delivers g
+      then do VirtualApic.write (VmxGuest-apic g) eoi (0 # 32); VmxGuest-virtualizeEoi g
+      else if offset == icrLow then VmxGuest-sendIcr g
+      else if offset / 4 == icrHigh / 4
+      then do VmxGuest-keepBits g icrHigh (0xFF000000 # 32); pure g
+      else pure (VmxGuest-owing g VmxExit.apicWrite offset)
+
+-- The request may be cleared first, though SDM 3C 32.2.2 has it last.
+unfoldable pub VmxGuest-takeRequested : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-takeRequested g = do
+  void (
+      par (VirtualApic.assignOwned (VmxGuest-apic g) irr (VmxGuest-rvi g) false)
+        (VirtualApic.assignOwned (VmxGuest-apic g) isr (VmxGuest-rvi g) true))
+  pure (record (VmxGuest-withStatus g (← VmxGuest-highest g irr) (VmxGuest-rvi g)) {
+    recognized = false;
+    priority = priorityClass (VmxGuest-rvi g) +++ 0 # 4;
+  })
+
+-- Requests are taken in groups of 32.
+unfoldable pub VmxGuest-takePosted : (g : VmxGuest) → Sem VmxGuest
+VmxGuest-takePosted g = do
+  let descriptor = Bits.toNat (Vmcs.get g.vmcs postedDescriptor)
+  void (Virt-updatePhysical (descriptor + 32) λ (x : Bits 64). Bits.setBit x 0 false)
+  writeEoi
+  words ← parAll (
+      List.map
+        (λ k. do
+          x ← Virt-updatePhysical (descriptor + 4 * k) λ _. 0 # 32
+          VirtualApic.write (VmxGuest-apic g) (irr + 16 * k)
+              ((← VirtualApic.read (VmxGuest-apic g) (irr + 16 * k)) ||| x)
+          pure (Bits.zext 256 x <<< (32 * k)))
+        (List.range 8))
+  pure (VmxGuest-evaluate (
+        VmxGuest-request g
+          (Option.getD (VectorSet-highest (List.foldl ◌|||◌ (0 # 256) words)) (0 # 8))))

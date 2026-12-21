@@ -1,0 +1,351 @@
+-- Modified by Anthropic, 2026-12-21
+-- Modified by Jack Danger for Danger, 2026
+
+-- How a shape is chosen. These rules pick tags and niches, but fields lie in the order that the
+-- type gives.
+
+from Prim.Native.Nat use max, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleIntegers.Integer use modulo, negative_part, pos, positive_part, ℤ
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Layout.Scalars use Niche, moved_niche, niche, no_niche
+from RattleLanguage.Options use all, any, bind, find, only_if, traverse, without
+from RattleLanguage.Syntax use Form, IntTy, Repr, c_payloads, overlaid, rust
+from RattleLanguage.Target use Target, int_align
+from RattleLanguage.Value use width
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub largest : {A : Type 0} → (A → ℕ) → List A → ℕ
+largest f [] = 0
+largest f (first ∷ rest) = max (f first) (largest f rest)
+
+-- The last item with the highest score.
+abbrev pub last_best : {A : Type 0} (score : A → ℕ) → List A → Option A
+last_best _ [] = none
+last_best score (first ∷ rest) = elim (last_best score rest) [
+  | some later ↦ some (cond (ltb (score later) (score first)) first later)
+  | none ↦ some first
+]
+
+abbrev pub smallest : {A : Type 0} → (A → ℕ) → (at_most : ℕ) → List A → ℕ
+smallest _ at_most [] = at_most
+smallest f at_most (first ∷ rest) = min (f first) (smallest f at_most rest)
+
+-- ---- Fields
+
+-- All that the rules know of a type.
+pub record Extent : Type 0 where
+  pub size : ℕ
+  pub align : ℕ
+  pub inhabited : Bool
+  pub niche : Niche
+
+pub record Slot : Type 0 where
+  pub offset : ℕ
+  pub extent : Extent
+
+abbrev pub round_up : (n align : ℕ) → ℕ
+round_up n align = n + (align - n % align) % align
+
+-- A field of a packed type is aligned to no more than the packing.
+abbrev pub capped : (pack : Option ℕ) → Extent → Extent
+capped none extent = extent
+capped (some most) extent = record extent { align = min extent.align (max 1 most) }
+
+abbrev pub place_fields : (start : ℕ) → List Extent → List Slot
+place_fields start [] = []
+place_fields start (extent ∷ rest) =
+    let offset = round_up start extent.align in
+    record { offset = offset; extent = extent } ∷ place_fields (offset + extent.size) rest
+
+abbrev pub fields_end : List Slot → ℕ
+fields_end = largest λ (field : Slot). field.offset + field.extent.size
+
+-- Where field `number` is, if these fields lie in this order from `start` on.
+abbrev pub offset_in : List Extent → (number start : ℕ) (order : List ℕ) → ℕ
+offset_in _ _ start [] = start
+offset_in extents number start (next ∷ rest) = elim (get_elem? extents next) [
+  | some extent ↦
+      let offset = round_up start extent.align in
+      cond (eqb next number) offset (offset_in extents number (offset + extent.size) rest)
+  | none ↦ start
+]
+
+abbrev pub at_offsets : ((number : ℕ) → ℕ) → List Extent → List Slot
+at_offsets _ [] = []
+at_offsets offset (extent ∷ rest) =
+    record { offset = offset 0; extent = extent } ∷ at_offsets (λ number. offset (suc number)) rest
+
+abbrev pub place_in_order : (order : List ℕ) (start : ℕ) → List Extent → List Slot
+place_in_order [] start extents = place_fields start extents
+place_in_order order start extents =
+    at_offsets (λ number. offset_in extents number start order) extents
+
+-- The largest niche. Of equals it is the first in memory, unless the last has more room before it
+-- than the first has after it.
+abbrev pub best_niche : (size : ℕ) → List Niche → Niche
+best_niche size niches =
+    let most = largest (λ (gap : Niche). gap.numbers.size) niches in
+    let equals = without (λ (gap : Niche). ltb gap.numbers.size (max 1 most)) niches in
+    elim (last_best (λ (gap : Niche). size - gap.bytes.start) equals) [
+      | some first ↦ elim (last_best (λ (gap : Niche). gap.bytes.start) equals) [
+        | some last ↦
+            cond (ltb 0 first.bytes.start && ltb (size - end_of first.bytes) last.bytes.start) last
+              first
+        | none ↦ first
+      ]
+      | none ↦ no_niche
+    ]
+
+-- A variant, with the size, alignment and niche that it would have as a struct.
+pub record Case : Type 0 where
+  pub index : ℕ
+  pub discriminant : ℤ
+  pub order : List ℕ
+  pub extents : List Extent
+  pub size : ℕ
+  pub align : ℕ
+  pub niche : Niche
+
+abbrev pub case_of : Repr → (index : ℕ) → List Extent → Case
+case_of repr index extents =
+    let order = get_or repr.orders index [] in
+    let fields = place_in_order order 0 extents in
+    let align = max (max 1 repr.align) (largest (λ (extent : Extent). extent.align) extents) in
+    let size = round_up (fields_end fields) align in
+    record {
+      index = index;
+      discriminant = get_or repr.discriminants index (pos index);
+      order = order;
+      extents = extents;
+      size = size;
+      align = align;
+      niche =
+          best_niche size
+            (map (λ (field : Slot). moved_niche field.offset field.extent.niche) fields);
+    }
+
+abbrev pub cases_from : Repr → (index : ℕ) → List (List Extent) → List Case
+cases_from _ _ [] = []
+cases_from repr index (first ∷ rest) = case_of repr index first ∷ cases_from repr (index + 1) rest
+
+abbrev pub in_memory : Case → List Extent
+in_memory case = elim (traverse (get_elem? case.extents) case.order) [
+  | some (first ∷ rest) ↦ first ∷ rest
+  | _ ↦ case.extents
+]
+
+abbrev pub has_no_values : Case → Bool
+has_no_values case = any (λ (extent : Extent). not extent.inhabited) case.extents
+
+abbrev pub takes_no_room : Extent → Bool
+takes_no_room extent = eqb extent.size 0 && eqb extent.align 1
+
+-- A variant with no values still needs its room, since a program may write some of its fields.
+abbrev pub present : List Case → List Case
+present = without λ (case : Case). has_no_values case && all takes_no_room case.extents
+
+-- ---- Tags
+
+abbrev pub fits_in : (size : ℕ) → List ℤ → Bool
+fits_in size numbers =
+    let below_zero = largest negative_part numbers in
+    let limit = cond (eqb below_zero 0) (256 ^ size) (256 ^ size / 2) in
+    leb below_zero limit && ltb (largest positive_part numbers) limit
+
+-- The longest run of numbers that has none of these. Of equals it is the one after the greatest,
+-- and otherwise the lowest.
+abbrev pub longest_gap : (count : ℕ) → List ℕ → Range
+longest_gap count used =
+    let steps = λ (from to : ℕ). (to + count - from - 1) % count in
+    let free_after = λ (n : ℕ). smallest (steps n) count used in
+    let greatest = largest (λ n. n) used in
+    elim (last_best (λ (it : ℕ × ℕ). it.1 * count + steps it.0 greatest)
+      (map {B = ℕ × ℕ} (λ n. (n, free_after n)) used)) [
+        | some (n, free) ↦ range ((n + 1) % count) free
+        | none ↦ range 1 (count - 1)
+      ]
+
+-- Whether to take tags from a niche's end and not from its start. This keeps them near zero.
+abbrev pub takes_the_end : Niche → (wanted : ℕ) → Bool
+takes_the_end gap wanted =
+    let count = 256 ^ gap.bytes.size in
+    let first_valid = end_of gap.numbers % count in
+    let last_valid = (gap.numbers.start + count - 1) % count in
+    let from_zero = λ (n : ℕ). min (n % count) (count - n % count) in
+    let is_like_bool = eqb first_valid 0 && eqb last_valid 1 in
+    cond (eqb wanted 1 && not is_like_bool)
+      (leb (from_zero (end_of gap.numbers - 1)) (from_zero gap.numbers.start))
+      (leb first_valid last_valid
+        && cond (ltb (first_valid + last_valid) count) (leb wanted first_valid)
+            (ltb count (last_valid + wanted)))
+
+-- ---- The three ways to lay out variants
+
+pub record Plan : Type 0 where
+  pub size : ℕ
+  pub align : ℕ
+  pub start : Case → ℕ  -- where its fields begin
+  pub tag : Range
+  pub tag_of : Case → Option ℕ
+  pub untagged : Option ℕ
+  pub niche : Niche
+
+mod _ (target : Target) (cases : List Case) where
+  abbrev pub cases_align : ℕ
+  cases_align = max 1 (largest (λ (case : Case). case.align) cases)
+
+  -- At most one variant is present, as in a struct.
+  abbrev pub with_no_tag : Plan
+  with_no_tag =
+      let only = get_elem? (present cases) 0 in
+      record {
+        size = round_up (largest (λ (case : Case). case.size) cases) cases_align;
+        align = cases_align;
+        start = λ _. 0;
+        tag = range 0 0;
+        tag_of = λ _. none;
+        untagged = bind only λ case. some case.index;
+        niche = elim only [ some case ↦ case.niche | none ↦ no_niche ];
+      }
+
+  abbrev pub discriminants : List ℤ
+  discriminants = map (λ (case : Case). case.discriminant) (without has_no_values cases)
+
+  -- The fewest bytes that hold the discriminants, widened over any padding that would follow.
+  -- It stops at 8, so that code that builds a layout at run time needs only words.
+  abbrev pub tag_size : ℕ
+  tag_size =
+      let first_field =
+        λ (case : Case). find (λ (extent : Extent). not (takes_no_room extent)) (in_memory case) in
+      let room =
+        smallest (λ case. elim (first_field case) [ some extent ↦ extent.align | none ↦ 32 ]) 32
+          cases in
+      let narrowest =
+        smallest (λ size. size) 8
+          (without (λ size. not (fits_in size discriminants)) [ 1, 2, 4 ]) in
+      cond (leb room 16 && eqb (int_align target room) room) (max narrowest (min room 8)) narrowest
+
+  abbrev pub with_tag_in_front : (size : ℕ) → Plan
+  with_tag_in_front size =
+      let align = max (int_align target size) cases_align in
+      let number = λ (discriminant : ℤ). modulo discriminant (256 ^ size) in
+      let last_byte =
+        largest (λ (case : Case). fields_end (place_in_order case.order size case.extents)) cases in
+      record {
+        size = round_up (max size last_byte) align;
+        align = align;
+        start = λ _. size;
+        tag = range 0 size;
+        tag_of = λ case. only_if (not (has_no_values case)) (number case.discriminant);
+        untagged = none;
+        niche = niche (range 0 size) (longest_gap (256 ^ size) (map number discriminants));
+      }
+
+  -- The tag is in the largest variant's niche, and every other variant goes before or after it.
+  abbrev pub with_tag_in_niche : Option Plan
+  with_tag_in_niche = bind (last_best (λ (case : Case). case.size) cases) λ host.
+      let gap = host.niche in
+      let is_host = λ (case : Case). eqb case.index host.index in
+      let guests = map (λ (case : Case). case.index) (without is_host (present cases)) in
+      let lowest = smallest (λ n. n) (length cases) guests in
+      let indices = range lowest (largest (λ n. n) guests + 1 - lowest) in
+      let left = gap.numbers.size - indices.size in
+      let at_end = takes_the_end gap indices.size in
+      let first_tag = gap.numbers.start + cond at_end left 0 in
+      let size = round_up host.size cases_align in
+      let start = λ (case : Case).
+        cond (is_host case || leb case.size gap.bytes.start) 0
+          (round_up (end_of gap.bytes) case.align) in
+      only_if
+        (leb indices.size gap.numbers.size
+          && all (λ (case : Case). leb (start case + case.size) size) cases)
+        (record {
+          size = size;
+          align = cases_align;
+          start = start;
+          tag = gap.bytes;
+          tag_of = λ case.
+              only_if (in_range indices case.index && not (is_host case))
+                ((first_tag + case.index - lowest) % 256 ^ gap.bytes.size);
+          untagged = some host.index;
+          niche = niche gap.bytes (range (gap.numbers.start + cond at_end 0 indices.size) left);
+        })
+
+  -- As C's `struct { tag; union { variants } }`: every variant starts at one offset after the tag.
+  abbrev pub with_payloads_after : (size : ℕ) → Plan
+  with_payloads_after size =
+      let plain = with_tag_in_front size in
+      let start = round_up size cases_align in
+      let last_byte =
+        largest (λ (case : Case). fields_end (place_in_order case.order start case.extents)) cases in
+      record plain {
+        size = round_up (max start last_byte) plain.align;
+        start = λ _. start;
+      }
+
+  -- A union's variants all start at 0. Every byte may be uninitialized, so it has no niche.
+  abbrev pub overlaid_plan : Plan
+  overlaid_plan = record {
+    size = round_up (largest (λ (case : Case). case.size) cases) cases_align;
+    align = cases_align;
+    start = λ _. 0;
+    tag = range 0 0;
+    tag_of = λ _. none;
+    untagged = none;
+    niche = no_niche;
+  }
+
+  -- The smaller plan, or else the one that leaves the larger niche.
+  abbrev pub best_plan : Plan
+  best_plan =
+      let plain = with_tag_in_front tag_size in
+      let is_better = λ (other : Plan).
+        ltb other.size plain.size
+        || eqb other.size plain.size && ltb plain.niche.numbers.size other.niche.numbers.size in
+      cond (leb (length (present cases)) 1) with_no_tag
+        (elim with_tag_in_niche [ some other ↦ cond (is_better other) other plain | none ↦ plain ])
+
+pub record Arrangement : Type 0 where
+  pub extent : Extent
+  pub offsets : List (List ℕ)  -- by variant, and then by field number
+  pub tag : Range
+  pub tags : List (Option ℕ)
+  pub untagged : Option ℕ
+
+abbrev pub arrangement_of : Target → Repr → (variants : List (List Extent)) → Arrangement
+arrangement_of target repr variants =
+    let cases = cases_from repr 0 (map (map (capped repr.pack)) variants) in
+    let tag_size = λ (ty : IntTy). width ty / 8 in
+    let plan : Plan = elim repr.form [
+      | rust ↦ elim repr.tag [
+        | some ty ↦ with_tag_in_front target cases (tag_size ty)
+        | none ↦ best_plan target cases
+      ]
+      | c_payloads ↦ elim repr.tag [
+        | some ty ↦ with_payloads_after target cases (tag_size ty)
+        | none ↦ with_payloads_after target cases 4
+      ]
+      | overlaid ↦ overlaid_plan target cases
+    ] in
+    let offsets = λ (case : Case).
+      map (λ (field : Slot). field.offset)
+        (place_in_order case.order (plan.start case) case.extents) in
+    record {
+      extent = record {
+        size = plan.size;
+        align = plan.align;
+        inhabited = elim repr.form [
+          | overlaid ↦ true
+          | _ ↦ not (all has_no_values cases)
+        ];
+        niche = plan.niche;
+      };
+      offsets = map offsets cases;
+      tag = plan.tag;
+      tags = map plan.tag_of cases;
+      untagged = plan.untagged;
+    }

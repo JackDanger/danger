@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What acts of the world do.
+use X86.Base.Address.{Bytes, pageBytes}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqBits, eqBool, eqNat, false, modNat, mulNat, none,
+  some, true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Translation.{AccessKind}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Flags.{hasFlags}
+use X86User.Abi.Signal.{SIGBUS, SIGSEGV, Signo, validSigno}
+use X86User.Linux.External.SignalRecords.{State-mayTake, noteTaken}
+use X86User.Linux.Interface.{SigInfo, TaskView, WorldAction, eqTaskView}
+use X86User.Linux.Interface.WorldAction.{
+  dropPick, dropWakes, expire, fileAccess, findPages, forgetFds, growStack, lateEnd, pagingError,
+  signal, spuriousWake, take, truncate, unmodelled, wakeOrder,
+}
+use X86User.Linux.Mm.FileMap
+use X86User.Linux.Mm.FileMap.{Frames-pageCacheFrame, State-allFiles, setFilePageStates}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.PageRange.{inBytes, pageOf, pagesFor}
+use X86User.Linux.Mm.Pages.{
+  MainStack-pages, MmState-mustFault, MmState-surelyUnmapped, PageState-settled, UserPage-rights,
+  mappingOf,
+}
+use X86User.Linux.Mm.Stack.{extendStack}
+use X86User.Linux.Signal.Pending.{
+  State-nextSignal, State-signalPending, blockable, dequeueSignal, forceSignal, isFor, postExternal,
+  setSigpending, setTimer, siginfoBytes, sigset, unpick,
+}
+use X86User.Linux.State
+use X86User.Linux.State.{
+  KernelTask, MainStack-whole, MmState, OpenFiles-lose, PageRange, State, ThreadGroup-dying,
+  eqPageState, onEachVm, onMm, onPid, onProcessOf, switchTo,
+}
+use X86User.Linux.State.PageState.{lost, normal, pastEnd}
+use X86User.Machine.Interface.{U64}
+
+-- Bytes of a file, in the frames of their pages.
+unfoldable pub inFrames : (frames : (source : Nat) → List Nat) (bytes : Bytes) → Bytes
+inFrames frames bytes =
+    List.flatMap
+      (λ y.
+        List.map (λ frame. (frame * pageBytes + y.0 % pageBytes, y.1)) (frames (y.0 / pageBytes)))
+      bytes
+
+unfoldable pub actionReads : WorldAction → State → Bytes
+actionReads (fileAccess file old _) x =
+    inFrames (λ source. List.ofOption (Frames-pageCacheFrame x.frames file source)) old
+actionReads _ _ = []
+
+unfoldable pub State-view : (x : State) (i : Nat) (asked : U64) (signo : Signo) → TaskView
+State-view x i asked signo =
+    let queue = λ (shared : Bool). blockable (
+      asked
+      &&& sigset (
+          List.map (λ (g : SigInfo). g.signo)
+            (List.filter (λ g. isFor (State.task x i).tid g && g.processDirected == shared)
+              x.pending))) in
+    record {
+      blocked = (State.task x i).blocked;
+      asked = asked;
+      own = queue false;
+      shared = queue true;
+      taken = Option.map siginfoBytes (
+          Option.filter (λ (g : SigInfo). g.signo == signo)
+            (State-nextSignal x i (blockable (sigset [ signo ]))));
+    }
+
+-- In a dying process only the mask counts.
+unfoldable pub State-shows : (x : State) (i : Nat) (signo : Signo) (found : TaskView) → Bool
+State-shows x i signo found =
+    List.any x.tasks (λ (t : KernelTask). t.thread == i)
+    && found.blocked == (State.task x i).blocked
+    && (ThreadGroup-dying x.group || found == State-view x i found.asked signo)
+
+-- Linux may have the page mapped with these rights, or free.
+unfoldable pub MmState-mayHave : (x : MmState) (prot : Option U64) (page : Nat) → Bool
+MmState-mayHave x prot page = elim (Table.get x.pages page) [
+  | none ↦ elim prot [
+    | none ↦ true
+    | some _ ↦
+        ! MmState-surelyUnmapped x page && ! MmState-mustFault x AccessKind.read (inBytes page)
+  ]
+  | some m ↦ elim prot [
+    | none ↦ false
+    | some given ↦
+        let found = UserPage-rights (mappingOf given 0 normal) in
+        if Table.get x.rightsExact page
+        then UserPage-rights m == found
+        else hasFlags (UserPage-rights m) (0 # 64) found
+  ]
+]
+
+-- Linux may have one such mapping at `p`, or a gap. A stack that is `whole` is one mapping.
+unfoldable pub MmState-mayShow : (x : MmState) (p : PageRange) (prot : Option U64) → Bool
+MmState-mayShow x p prot =
+    let s = x.stack in
+    List.all (PageRange.toList p) (MmState-mayHave x prot)
+    && (Option.isNone prot
+        || ! MainStack-whole s
+        || PageRange.disjoint p (MainStack-pages s)
+        || (p.first == s.low && PageRange.stop p == s.top))
+
+unfoldable pub actionFinds : WorldAction → State → Bool
+actionFinds (dropWakes id calm) x =
+    Option.all
+      (λ (y : State). calm != List.any y.tasks λ (t : KernelTask). State-signalPending y t.thread)
+      (State.focus x (State.spaces x) λ y. y.pid == id)
+actionFinds (take i found signo) x =
+    Option.all (State-shows (switchTo i x) i signo) found
+    && (signo == 0 || State-mayTake (switchTo i x) i)
+actionFinds (pagingError _ signo _ _) _ = List.contains [ SIGBUS, SIGSEGV ] signo
+actionFinds (findPages i a size prot) x =
+    Option.all (λ (y : State). MmState-mayShow y.mm (PageRange.of a size) prot)
+      (State.focus x (State.spaces x) λ y. List.contains y.threads i)
+actionFinds (wakeOrder _ threads) _ = List.all threads λ j. List.countP (λ k. k == j) threads == 1
+actionFinds _ _ = true
+
+unfoldable pub actionWrites : WorldAction → State → Bytes
+actionWrites (fileAccess file _ new) x =
+    let followers = x.pageCache ++ List.filter (λ v. FileMap.tracksFile v) (State-allFiles x) in
+    inFrames (λ source. List.filterMap (λ v. FileMap.frameOf v file source) followers) new
+actionWrites _ _ = []
+
+-- An act with a number that is no signal does nothing.
+unfoldable pub ifSignal : (signo : Signo) (f : State → State) (x : State) → State
+ifSignal signo f x = if validSigno signo then f x else x
+
+-- A page is promised no more if it is cut off, or is written and may be a copy.
+unfoldable pub applyAction : WorldAction → (atOnce : Bool) → State → State
+applyAction (signal id g) atOnce = onPid id (ifSignal g.signo (postExternal g atOnce))
+applyAction (WorldAction.setTimer id timer state) _ = onPid id (setTimer timer state)
+applyAction (expire id timer state g) atOnce =
+    onPid id (ifSignal g.signo λ x. postExternal g atOnce (setTimer timer state x))
+applyAction (dropPick id) _ = onPid id unpick
+applyAction (dropWakes id calm) _ =
+    onPid id λ x. record x { spuriouslyWoken = if calm then [] else x.spuriouslyWoken }
+applyAction (take i _ signo) _ =
+    let set = blockable (sigset [ signo ]) in
+    onProcessOf i
+      (ifSignal signo λ x. noteTaken i (State-nextSignal x i set) (dequeueSignal i set x))
+applyAction (spuriousWake i) atOnce = onProcessOf i λ x.
+    let woken = record x { spuriouslyWoken = i ∷ x.spuriouslyWoken } in
+    if atOnce then woken else setSigpending i woken
+applyAction (wakeOrder id threads) _ = onPid id λ x. record x { wakeFirst = threads }
+applyAction (lateEnd id) _ = onPid id λ x. record x { endsLate = true }
+applyAction (forgetFds id) _ =
+    onPid id
+      λ x. record x { lowestFds = false; fdLimit = none; openFiles = OpenFiles-lose x.openFiles }
+applyAction (pagingError i signo code detail) _ = onProcessOf i (forceSignal i signo code detail)
+applyAction (growStack i a) _ = onProcessOf i (onMm (extendStack (pageOf a)))
+applyAction (findPages _ _ _ _) _ = λ x. x
+applyAction unmodelled _ = λ x. x
+applyAction (fileAccess file _ new) _ = onEachVm (
+    setFilePageStates (λ v. v.file == file && ! FileMap.tracksFile v)
+      λ _ source old.
+        if PageState-settled old == normal && List.any new (λ y. y.0 / pageBytes == source)
+        then lost
+        else old)
+applyAction (truncate file size) _ = onEachVm (
+    setFilePageStates (λ v. v.file == file)
+      λ v source old.
+        if pagesFor size ≤ᵇ source then pastEnd
+        else if old != pastEnd then old
+        else if FileMap.tracksFile v then normal
+        else lost)
+
+-- The values of `atOnce`: a signal may take effect as it arrives, and a wake may be over.
+unfoldable pub WorldAction-timings : WorldAction → List Bool
+WorldAction-timings (signal _ _) = [ false, true ]
+WorldAction-timings (expire _ _ _ _) = [ false, true ]
+WorldAction-timings (spuriousWake _) = [ false, true ]
+WorldAction-timings _ = [ false ]
+
+unfoldable pub actionNext : (a : WorldAction) (x : State) → List State
+actionNext a x =
+    if actionFinds a x
+    then List.map (λ atOnce. applyAction a atOnce x) (WorldAction-timings a)
+    else []

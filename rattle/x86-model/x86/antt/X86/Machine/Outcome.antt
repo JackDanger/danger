@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Where a run has got to. `(x86 cfg).EndsIn s t .halted` says that some run from `s` reaches `t`,
+-- where every processor has stopped, nothing under way can wake one, and no shootdown or
+-- processor's store is pending. Even if devices then stay idle, accessed flags may be set, a store
+-- that a device buffered may reach memory, and a processor may write memory that it leases or find
+-- it changed.
+use X86.Base.Lts
+use X86.Base.Lts.{Lts}
+use X86.Base.Table
+use X86.Init.{
+  Bool, DecidableEq, Fin, Nat, [], false, ofDiscrete, true, !◌, if◌then◌else◌, ◌&&◌, ◌==◌, ◌||◌,
+  ◌∷◌, ◌≡◌, ◌≢◌,
+}
+use X86.Machine.Accept.{
+  Accepted, Regs-diverts, Regs-masks, Regs-takes, Regs-takesInterrupts, Regs-takesNmi,
+}
+use X86.Machine.ApicRules.{Apic-deliverable, Apic-raced, Timer-silent}
+use X86.Machine.Guest.Arrival
+use X86.Machine.Guest.Arrival.{Route, eqRoute}
+use X86.Machine.Guest.Arrival.Arrival.{init, interrupt, sipi}
+use X86.Machine.Guest.Route.{Regs-route}
+use X86.Machine.Machine.{Machine, X86Machine}
+use X86.Machine.Memory
+use X86.Machine.Memory.{Agent}
+use X86.Machine.Processor.{Processor, Status, Status-accepts}
+use X86.Machine.Prog.{Exit, Prog, Stop, Unmodelled}
+use X86.State.Apic.{ApicSignal, PreemptionTimer, Trigger, eqPreemptionTimer, legalVector}
+use X86.State.Apic.ApicSignal.{fixed, timer}
+use X86.State.Interrupt.{Interrupt}
+use X86.Std.List
+use X86.Std.Option
+
+pub data Outcome : Type 0 where
+  -- A processor has not stopped or may wake, or its store or a shootdown is pending. A timer or a
+  -- message on its way counts even if held off by its priority or an illegal vector.
+  running : Outcome
+  -- Every processor has stopped, and only a device could wake one.
+  halted : Outcome
+  -- As `halted`, and some processor stopped on a fault it could not deliver.
+  shutdown : Outcome
+  -- Some processor has left what the model covers.
+  stuck : (reason : Unmodelled) → Outcome
+
+instance abbrev pub eqOutcome : DecidableEq Outcome
+eqOutcome = ofDiscrete hlevel
+
+-- An INIT, or an event for guest mode, can be taken.
+unfoldable pub Processor-initOrDivertedReady : (c : Processor) → Bool
+Processor-initOrDivertedReady c =
+    (Regs-takes c.regs c.apic init && c.apic.initPending)
+    || List.any Arrival.all
+        λ x. Status-accepts c.status (Accepted.diverted x) && Regs-diverts c.regs c.apic x
+
+-- An NMI, INIT or event for guest mode can be taken.
+unfoldable pub Processor-nmiOrInitReady : (c : Processor) → Bool
+Processor-nmiOrInitReady c =
+    (Regs-takesNmi c.regs c.apic && c.apic.nmiPending) || Processor-initOrDivertedReady c
+
+unfoldable pub Processor-interruptReady : (c : Processor) → Bool
+Processor-interruptReady c =
+    Regs-takesInterrupts c.regs c.apic
+    && (Option.isSome c.apic.extIntPending
+        || Apic-raced c.apic
+        || Option.any (λ v. ! Regs-masks c.regs v) (Apic-deliverable c.apic))
+
+-- A wait may end at any time, so a waiting processor counts as running.
+unfoldable pub Processor-outcome : (c : Processor) → Outcome
+Processor-outcome c = elim c.status [
+  | Status.running _ (Prog.exit (Exit.stuck reason)) ↦ stuck reason
+  | Status.running _ _ ↦ running
+  | Status.ready ↦ running
+  | Status.stopped (Stop.waiting _) ↦ running
+  | Status.stopped Stop.halted ↦
+      if Processor-nmiOrInitReady c || Processor-interruptReady c then running else halted
+  | Status.stopped Stop.shutdown ↦ if Processor-nmiOrInitReady c then running else shutdown
+  | Status.stopped Stop.waitForSipi ↦
+      if Processor-initOrDivertedReady c
+        || (Regs-takes c.regs c.apic sipi && Option.isSome c.apic.sipiVector)
+      then running
+      else halted
+]
+
+-- The outcome of two parts of a machine together.
+unfoldable pub join : Outcome → Outcome → Outcome
+join (stuck reason) _ = stuck reason
+join _ (stuck reason) = stuck reason
+join running _ = running
+join _ running = running
+join shutdown _ = shutdown
+join _ shutdown = shutdown
+join halted halted = halted
+
+-- The signal would not wake a stopped processor. The error for an illegal vector might.
+-- `ignoresTimer` covers what an expiry requests.
+unfoldable pub Processor-ignores : (c : Processor) → ApicSignal → Bool
+Processor-ignores c (fixed vector _) =
+    legalVector vector
+    && ! (
+        Status-accepts c.status (Accepted.deliver (Interrupt.external vector))
+        && (Regs-takesInterrupts c.regs c.apic
+            || Regs-route c.regs c.apic.preemptionTimer interrupt == Route.divert))
+Processor-ignores c timer = true
+Processor-ignores c _ = false
+
+unfoldable pub Processor-ignoresTimer : (c : Processor) → Bool
+Processor-ignoresTimer c =
+    (Timer-silent c.apic.timer || Processor-ignores c (fixed c.apic.timer.vector Trigger.edge))
+    && Option.all (λ vector. Processor-ignores c (fixed vector Trigger.edge)) c.apic.timerPending
+    && List.contains [ PreemptionTimer.stopped, PreemptionTimer.expired ] c.apic.preemptionTimer
+
+-- Messages and timers are ignored, and no shootdown or processor's store is pending.
+unfoldable pub Machine-quiescent : {n : Nat} (s : X86Machine n) → Bool
+Machine-quiescent {n} s =
+    List.all s.platform.inFlight (λ x. Processor-ignores (Table.get s.processors x.0) x.1)
+    && List.isEmpty s.platform.shootdowns
+    && List.all (List.finRange n) λ i.
+      Memory.drained s.mem (Agent.processor i) && Processor-ignoresTimer (Table.get s.processors i)
+
+unfoldable pub Machine-outcome : {n : Nat} (s : X86Machine n) → Outcome
+Machine-outcome {n} s =
+    List.foldr (λ i rest. join (Processor-outcome (Table.get s.processors i)) rest)
+      (if Machine-quiescent s then halted else running) (List.finRange n)
+
+abbrev pub Lts-EndsIn :
+    {n : Nat} {L : Type 0} (S : Lts L (X86Machine n)) (s t : X86Machine n) (o : Outcome) → Type 0
+Lts-EndsIn S s t o = Lts.Reachable S s t × (Machine-outcome t ≡ o)
+
+-- No processor is stuck.
+abbrev pub Machine-NotStuck : {n : Nat} {Mem : Type 0} (s : Machine n Mem) → Type 0
+Machine-NotStuck {n} s =
+    (i : Fin n) (reason : Unmodelled) → Processor-outcome (Table.get s.processors i) ≢ stuck reason
+
+-- The machine never leaves what the model covers. It may still shut down.
+abbrev pub Lts-Defined :
+    {n : Nat} {L Mem : Type 0} (S : Lts L (Machine n Mem)) (s : Machine n Mem) → Type 0
+Lts-Defined S s = Lts.Always S s Machine-NotStuck

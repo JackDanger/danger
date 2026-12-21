@@ -1,0 +1,318 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading one lane of an operand.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Is, Placement, ◌▹◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register, wrap
+from Rattle.x64_refinement.specs.Convention use bytes_from, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Mem, Mov, Rax, Rcx, Rdx, Register, Rsi
+from Rattle.x64_refinement.specs.Internal.Codegen use is_scalar, local_address, operand_repr
+from Rattle.x64_refinement.specs.Internal.Frame use Repr, is_signed_long, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanes use IsVector
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanewise use
+    FindLane, LaneOf, LoadLane, LoadPlain, OnVector, index_at, is_plain, lane_repr, lanes_depth,
+    log_size
+from Rattle.x64_refinement.specs.Internal.Long use is_long_operand
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, HoldsIn, Shared, assuming, frame_base, go, the_context,
+    the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Copies use run_put_address
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Bytes use
+    IsNear, holds_of_word, run_load_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use
+    holds_lane, later_is_higher, whole_size
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Types use
+    IsHeld, IsLaneValue, VectorType, held_as_vector, is_held, lane_value_size, log_is_small,
+    vector_is_housed, vector_type
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Words use HasWord, InRegisters
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsOwn, Kept, Ready, Scope, bounds, in_range_of, kept, kept_for, local_place
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, place_has_room, place_is_own, repr_of_operand, run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Places.Buffers use run_find_local
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Operands use
+    holds_long, long_operand, run_load_long
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Pairs use by_choice
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use word
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use run_load_known
+from Rattle.x64_refinement.specs.Lemmas.Values use cond_found, holds_moves, value_size
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Vectors use Vector, as_vector, lane_of
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Local, Operand, constant, copy
+from RattleLanguage.Value use Value, aggregate, from_values
+from RattleLists.Cases use either_true
+from RattleLists.Elements use is_below
+from RattleMachine.Thread use Computation
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use cond, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked) (locals : Locals) where
+  abbrev pub lane_read : (count lane : ℕ) → Operand → Option Value
+  lane_read count lane source =
+      bind (Expressions.read (the_context this) locals source) (lane_of count lane)
+
+  -- A local that is a vector, with its value.
+  pub record Seen (local : Local) : Type 0 where
+    pub type : VectorType this local
+    pub whole : Value
+    pub is_read : locals local ≡ some whole
+    pub held : IsHeld type whole
+
+abbrev pub lanes_seen :
+    {linked : Linked} {this : Activation linked} {locals : Locals} {local : Local}
+    → Seen this locals local
+    → List Value
+lanes_seen it = from_values it.held.values
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {shared : Shared} {bytes : ℕ → ℕ} (frame : IsFrame scope locals shared bytes) where
+  pub seen : (local : Local) (whole : Value)
+      → IsVector this.plan local
+      → locals local ≡ some whole
+      → (it : Seen this locals local) × (it.whole ≡ whole)
+  seen local whole is_vector is_read =
+      let type = vector_type this scope.places local is_vector in
+      (record {
+        type = type;
+        whole = whole;
+        is_read = is_read;
+        held = is_held type whole (frame.has_values local whole is_read).can_hold.is_typed;
+      },
+        refl)
+
+  -- What MIR reads as a vector is the local's lanes.
+  pub seen_vector : (local : Local) (vector : Vector)
+      → IsVector this.plan local
+      → bind (locals local) as_vector ≡ some vector
+      → (it : Seen this locals local) × (vector.values ≡ lanes_seen it)
+        × (vector.lane_type ≡ it.type.lane)
+  seen_vector local vector is_vector found =
+      let (whole, is_read, is_it) = bind_found (locals local) as_vector found in
+      let (it, same) = seen local whole is_vector is_read in
+      let both = sym (held_as_vector it.type it.whole it.held) ∙ ap as_vector same ∙ is_it in
+      (it, cc only both, cc only both)
+
+  pub seen_lane : (local : Local) (count lane : ℕ) (value : Value)
+      → IsVector this.plan local
+      → lane_read this locals count lane (copy local) ≡ some value
+      → (it : Seen this locals local) × (get_elem? (lanes_seen it) lane ≡ some value)
+        × (it.type.count ≡ count)
+  seen_lane local count lane value is_vector found =
+      let (whole, is_read, is_lane) = bind_found (locals local) (lane_of count lane) found in
+      let (it, same) = seen local whole is_vector is_read in
+      let values = lanes_seen it in
+      let picks : cond (eqb (length values) count) (get_elem? values lane) none ≡ some value =
+        rw (← same, it.held.is_vector) at is_lane in
+      let (is_count, is_there) = cond_found (eqb (length values) count) _ picks in
+      (it, is_there, grind_qf only (is_count, it.held.is_counted))
+
+  plain_by_repr : (repr : Repr) (value : Value)
+      → is_scalar repr ≡ true
+      → HasRepr this repr value
+      → as_vector value ≡ none
+  plain_by_repr (scalar_repr _) (aggregate _ _ _) _ never = absurd (cc only never)
+  plain_by_repr (scalar_repr _) _ _ _ = refl
+  plain_by_repr _ _ never _ = absurd (cc only never)
+
+  pub plain_lane : (source : Operand) (count lane : ℕ) (value : Value)
+      → is_plain this.plan source ≡ true
+      → Expressions.read (the_context this) locals source ≡ some value
+      → lane_of count lane value ≡ some value
+  plain_lane source count lane value is is_read =
+      let is_no_vector : as_vector value ≡ none = elim (either_true _ _ is) [
+        | inl short ↦ plain_by_repr _ value short (repr_of_operand frame source value is_read)
+        | inr wide ↦ ap as_vector (long_operand frame source value is_read wide).1
+      ] in
+      rw is_no_vector
+
+  pub plain_read : (source : Operand) (count lane : ℕ) (value : Value)
+      → is_plain this.plan source ≡ true
+      → lane_read this locals count lane source ≡ some value
+      → Expressions.read (the_context this) locals source ≡ some value
+  plain_read source count lane value is found =
+      let (whole, is_read, is_lane) =
+        bind_found (Expressions.read (the_context this) locals source) (lane_of count lane) found in
+      is_read ∙ sym (plain_lane source count lane whole is is_read) ∙ is_lane
+
+  mod _ {local : Local} (it : Seen this locals local) (index : ℕ) (value : Value)
+      (is_there : get_elem? (lanes_seen it) index ≡ some value) where
+    abbrev pub lane_address : ℕ
+    lane_address = (local_place scope local).start + index * it.type.layout.size
+
+    pub lane_bounds :
+        (lane_address + it.type.layout.size ≤ end_of (local_place scope local))
+        × (end_of (local_place scope local) + 16 ≤ frame_base this)
+        × (scope.places.bottom ≤ lane_address)
+    lane_bounds =
+        let has_size : value_size (the_declarations this) it.whole
+            ≡ it.type.count * it.type.layout.size =
+          ap (value_size (the_declarations this)) it.held.is_vector
+          ∙ whole_size it.type.is_laid_out in
+        let is_inside : index < it.type.count =
+          omega only (is_below (lanes_seen it) index is_there, it.held.is_counted) in
+        omega only (has_size, later_is_higher index it.type.count it.type.layout.size is_inside,
+          place_has_room frame local it.whole (frame.has_values local it.whole it.is_read).can_hold
+            (vector_is_housed this scope.places local it.type.is_vector))
+
+    pub lane_is_typed : IsLaneValue it.type value
+    lane_is_typed = it.held.are_typed index value is_there
+
+    pub lane_is_held : HoldsIn this shared value (bytes_from lane_address bytes)
+    lane_is_held =
+        let start = (local_place scope local).start in
+        let has = frame.has_values local it.whole it.is_read in
+        let whole =
+          subst (λ own. HoldsIn this shared own (bytes_from start bytes)) it.held.is_vector
+            (has.holds (
+              kept_for scope local _ has.can_hold
+                (vector_is_housed this scope.places local it.type.is_vector)
+                λ _ never. cc only (rw it.held.is_vector at never))) in
+        holds_moves _ (holds_lane it.type.is_laid_out it.held.values _ index value whole is_there)
+          λ i _.
+            let same : lane_address + i ≡ start + (index * it.type.layout.size + i) = omega only in
+            ap bytes same
+
+    pub lane_is_own :
+        (a : ℕ) → (lane_address ≤ a) × (a < lane_address + it.type.layout.size) → IsOwn scope a
+    lane_is_own a inside =
+        place_is_own frame local a
+          (in_range_of (local_place scope local) a (omega only (inside, lane_bounds)))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} {rsp : ℕ}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  pub run_load_lane_number : (loop lane : ℕ) (r : Register)
+      → Is (Mov r (Mem (index_at loop))) at from to
+      → HasWord scope (lanes_depth loop) lane
+      → At aim tree h to (set_register r lane s)
+      → At aim tree h from s
+  run_load_lane_number _ lane _ code has_lane rest =
+      assuming
+        λ well_formed _. run_load_known s lane code (has_lane locals h s rsp ready well_formed) rest
+
+  pub run_load_plain : (source : Operand) (value : Value)
+      → LoadPlain this.plan source at from to
+      → Expressions.read (the_context this) locals source ≡ some value
+      → ((t : Core) → IsNear s t → InRegisters this h.shared t value → At aim tree h to t)
+      → At aim tree h from s
+  run_load_plain source value code is_read rest =
+      by_choice (is_long_operand this.plan source) _ _ at from to code
+        (λ is loads.
+          let signed = is_signed_long this.plan.shapes (operand_repr this.plan source) in
+          let (n, same) = long_operand ready.frame source value is_read is in
+          run_load_long at to ready Rax Rdx source _ n loads (refl, refl) (is_read ∙ ap some same)
+            λ flags facts. assuming λ _ words.
+              rest _ (record { keeps = refl; keeps_rdi = refl })
+                (subst⁻¹
+                  (λ own. HoldsIn this h.shared own (word_bytes (word n 0 + 2 ^ 64 * word n 1)))
+                  same
+                  ((holds_long this h.shared signed n (word n 0) (word n 1)
+                      (words.register Rax, words.register Rdx)).1
+                    (facts.0, (refl, refl)))))
+        λ _ loads. run_load_scalar at to ready Rax source value loads is_read λ low represents.
+          rest _ (record { keeps = refl; keeps_rdi = refl })
+            (holds_of_word this h.shared value low (s.register Rdx) represents)
+
+  mod _ {local : Local} (it : Seen this locals local) (index : ℕ) (value : Value)
+      (is_there : get_elem? (lanes_seen it) index ≡ some value)
+      (is_index : s.register Rcx ≡ index) where
+    pub run_find_lane :
+        FindLane this.plan local at from to
+        → ((t : Core)
+            → IsNear s t
+            → t.register Rsi ≡ lane_address ready.frame it index value is_there
+            → At aim tree h to t)
+        → At aim tree h from s
+    run_find_lane code rest =
+        let log = log_size (lane_repr this.plan local) in
+        let start = (local_place scope local).start in
+        let offset = index * it.type.layout.size in
+        let limits = lane_bounds ready.frame it index value is_there & bounds this in
+        let is_log : log % 64 ≡ log = omega only (log_is_small (lane_repr this.plan local)) in
+        let is_offset : wrap (s.register Rcx * 2 ^ (log % 64)) ≡ offset =
+          rw (is_log, is_index, ← it.type.has_size) (omega only limits) in
+        run_find_local at code.middle ready Rsi local code.first (λ same. cc only same)
+          λ junk _ is_start.
+            run_put_address at _ Rsi (local_address this.plan Rsi local) code.rest.first (
+              go code.rest.rest.first tt tt refl (
+                go code.rest.rest.rest tt tt refl (
+                  rest _ (record { keeps = refl; keeps_rdi = refl })
+                    (rw (is_start, is_offset) (omega only limits)))))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} {rsp : ℕ}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  pub run_load_lane : {local : Local} (it : Seen this locals local) (index : ℕ) (value : Value)
+      → get_elem? (lanes_seen it) index ≡ some value
+      → s.register Rcx ≡ index
+      → LoadLane this.plan local at from to
+      → ((t : Core) → IsNear s t → InRegisters this h.shared t value → At aim tree h to t)
+      → At aim tree h from s
+  run_load_lane {local} it index value is_there is_index code rest = assuming λ well_formed _.
+      let address = lane_address ready.frame it index value is_there in
+      let typed = lane_is_typed ready.frame it index value is_there in
+      let has_size = it.type.has_size in
+      run_find_lane at _ ready it index value is_there is_index code.first λ t near is_at.
+        run_load_bytes at to address (lane_repr this.plan local) value code.rest
+          (is_at, omega only (lane_bounds ready.frame it index value is_there, bounds this))
+          (can_read_private this h address _ λ a low high.
+            is_unreachable ready.frame well_formed a (
+              inl (
+                lane_is_own ready.frame it index value is_there a
+                  (low, omega only (high, has_size)))))
+          (omega only (lane_value_size it.type value typed, has_size))
+          (subst⁻¹ (λ (k : Kept). HoldsIn this h.shared value (bytes_from address k.bytes))
+            near.keeps (lane_is_held ready.frame it index value is_there))
+          λ u later holds.
+            rest u
+              (record {
+                keeps = later.keeps ∙ near.keeps;
+                keeps_rdi = later.keeps_rdi ∙ near.keeps_rdi;
+              })
+              holds
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this} {locals : Locals} {rsp : ℕ}
+    (ready : Ready scope rsp locals h.shared (kept s)) where
+  pub run_lane_of : (loop count lane : ℕ) (source : Operand) (value : Value)
+      → LaneOf this.plan loop source at from to
+      → HasWord scope (lanes_depth loop) lane
+      → lane_read this locals count lane source ≡ some value
+      → ((t : Core) → IsNear s t → InRegisters this h.shared t value → At aim tree h to t)
+      → At aim tree h from s
+  run_lane_of loop count lane source value code has_lane is_read rest =
+      by_choice (is_plain this.plan source) _ _ at from to code
+        (λ is loads.
+          run_load_plain at to ready source value loads
+            (plain_read ready.frame source count lane value is is_read) rest)
+        λ _. of_vector source is_read
+    where
+      of_vector : (own : Operand)
+          → lane_read this locals count lane own ≡ some value
+          → OnVector this.plan own
+              (λ local. Is (Mov Rcx (Mem (index_at loop))) ▹ LoadLane this.plan local)
+              at from to
+          → At aim tree h from s
+      of_vector (constant _ _) _ never = absurd never
+      of_vector (copy local) found loads =
+          let (it, is_there, _) = seen_lane ready.frame local count lane value loads.fact found in
+          run_load_lane_number at _ ready loop lane Rcx loads.code.first has_lane (
+            run_load_lane at to {s = set_register Rcx lane s} ready it lane value is_there refl
+              loads.code.rest
+              λ t near holds.
+                rest t (record { keeps = near.keeps; keeps_rdi = near.keeps_rdi }) holds)

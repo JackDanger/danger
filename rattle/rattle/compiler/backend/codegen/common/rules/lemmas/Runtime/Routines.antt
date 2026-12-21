@@ -1,0 +1,345 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calling a routine of the runtime that leaves MIR where it is.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use From, Goal, World, from_state, same_address
+from Rattle.assembler.specs.Machine use Core
+from Rattle.o3_interface.specs.Boundary use IsReadyFor, destination, return_address
+from Rattle.o3_interface.specs.Frame use core, is_spill, processor_of, top
+from Rattle.o3_interface.specs.Lowered use
+    GoesOn, IsFrom, MirState, Points, Soon, beside, may_read, mir_of
+from Rattle.o3_interface.specs.Names use
+    Callee, in_register, is_jump, is_trap, may_overflow, stack_words, to_symbol, word_at
+from Rattle.o3_refinement.specs.Lemmas.Traps use never_stops
+from Rattle.o3_rules.specs.Lemmas.Calls use are_words, has_jumped, is_after, word_found
+from Rattle.o3_rules.specs.Lemmas.Machine.Passing use block_is_shown, passed
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use still_stands
+from Rattle.o3_tracking.specs.Activation use
+    Activation, Agrees, Ends, Goes, IsLaidOut, Passed, Stands, setting
+pub from Rattle.o3_tracking.specs.Builtins.Waiting use
+    IsAnswered, IsRoutine, IsRuntime, IsSentTo, IsSentToTable, IsWaiting, KeepsBlocks, Resumes,
+    ResumesWith, waiting
+from Rattle.o3_tracking.specs.Tracks use Halts
+from Rattle.o3_tracking.specs.Words use word_in
+from Rattle.object.types use symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use AreWords, Bytes, Junk, call
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from Rattle.x64_refinement.specs.Instructions use Register, Rsp
+from Rattle.x64_refinement.specs.Internal.Generic use TableRoutine, routine_number
+from Rattle.x64_refinement.specs.Internal.TableRuntime use
+    HasCalled, IsBack, KeepsBytes, routine_address
+from Rattle.x64_refinement.specs.Lemmas.Activation use runner_of, updates_extend
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_private
+from RattleFunction.Proofs.Blocks use any_at, by_test
+from RattleFunction.Proofs.Frame use Slots, grows_reflexive
+from RattleFunction.Simulation use HoldsTables, Reaches, State, TablesGrow
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any
+from RattleTables.Stored use Tables
+from native.List use get_or, length, length-map
+from std.Bool use Bool, false, false≢true, or-false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub taken_is_shown : (this : Activation) {slots : Slots} {now : MirState}
+    → IsLaidOut this slots now
+    → (address : ℕ) → any (has_byte address) now.memory ≡ true
+    → is_spill this.frame address ≡ false
+taken_is_shown this laid_out address taken =
+    grind_qf only (taken, laid_out.spills_are_private address)
+
+pub still_waiting :
+    (now : MirState) (tables : Tables) (steps : ℕ) → IsWaiting now (waiting now tables steps)
+still_waiting _ _ _ = record { thread = refl; memory = refl; frames = refl; touched = refl }
+
+words_in_registers : (it : Core) (registers : List Register)
+    → map (word_at it) (map in_register registers) ≡ map it.register registers
+words_in_registers _ [] = refl
+words_in_registers it (first ∷ rest) =
+    ap (λ more. it.register first ∷ more) (words_in_registers it rest)
+
+none_on_stack : (registers : List Register) → stack_words (map in_register registers) ≡ 0
+none_on_stack [] = refl
+none_on_stack (_ ∷ rest) = none_on_stack rest
+
+same_count : (registers : List Register) → length (map in_register registers) ≡ length registers
+same_count [] = refl
+same_count (_ ∷ rest) = omega only (same_count rest)
+
+mod _ (callee : Callee) (routine : Runtime) (takes gives : List Register)
+    (row : IsRuntime callee routine takes gives) where
+  pub is_sent_exactly :
+      (words : List ℕ) → length words ≡ length takes → IsSentTo callee routine words takes words
+  is_sent_exactly _ counted = record {
+    action = row.0;
+    has_no_stack = ap stack_words row.1 ∙ none_on_stack takes;
+    count = counted ∙ sym (same_count takes) ∙ ap length (sym row.1);
+    has_words = λ entry has.
+        sym (words_in_registers entry takes) ∙ ap (map (word_at entry)) (sym row.1) ∙ has;
+  }
+
+  pub is_answered_exactly :
+      (results answers : List ℕ) → IsAnswered callee results gives answers → results ≡ answers
+  is_answered_exactly _ _ (back, are_results, are_answers) =
+      are_results ∙ ap (map (word_at back)) row.2 ∙ words_in_registers back gives ∙ sym are_answers
+
+pub answer_found : (callee : Callee) (results : List ℕ) (register : Register) (answer word : ℕ)
+    → IsAnswered callee results [ register ] [ answer ]
+    → word_in callee.results results (in_register register) ≡ some word
+    → word ≡ answer
+answer_found callee _ register _ word (back, are_results, are_answers) found =
+    sym (word_found back callee.results (in_register register) word (rw are_results at found))
+    ∙ sym (ap (λ all. get_or all 0 0) are_answers)
+
+pub answers_count : (callee : Callee) (results answers : List ℕ) (gives : List Register)
+    → IsAnswered callee results gives answers
+    → length results ≡ length callee.results
+answers_count callee _ _ _ (back, are_results, _) =
+    ap length are_results ∙ length-map callee.results (word_at back)
+
+-- Only the tables and the code's own bytes have changed.
+pub passed_by_tables :
+    (this : Activation) {slots : Slots} {now : MirState} {bytes : Bytes} (old new : Bytes)
+    (tables : Tables) (steps : ℕ)
+    → IsLaidOut this slots now
+    → Agrees this now bytes
+    → ((address : ℕ) → is_spill this.frame address ≡ false → old address ≡ bytes address)
+    → IsWellFormed (setting this) now.memory old
+    → IsWellFormed (setting this) now.memory new
+    → HoldsTables (processor_of this.scene) (setting this) tables new
+    → TablesGrow (processor_of this.scene) (setting this) now.tables tables
+    → ((address : ℕ) → any (has_byte address) now.memory ≡ true → new address ≡ old address)
+    → ((address : ℕ)
+        → is_private (setting this) now.memory address ≡ true
+        → is_spill this.frame address ≡ false
+        → new address ≡ old address)
+    → Passed this slots (λ _. false) now bytes (waiting now tables steps) new
+passed_by_tables this {now} old new tables steps laid_out agrees shows before after holds grown
+      same_blocks same_private =
+    let later = waiting now tables steps in
+    passed this laid_out agrees old shows later new
+      (λ address. std.Bool.not (is_spill this.frame address)) (λ _. false) before after holds
+      (record {
+        same_addresses = (grows_reflexive {setting = setting this}).keeps;
+        same_stack_blocks = λ _. refl;
+        same_private_bytes =
+            λ address kept hidden. same_private address hidden (grind_qf only kept);
+      })
+      grown
+      (λ id block address found has.
+        subst⁻¹ (Stands this later (block.contents address))
+          (same_blocks address (any_at (has_byte address) now.memory id block found has)
+            ∙ shows address (block_is_shown this laid_out id block address found has))
+          (still_stands this now later grows_reflexive
+            (updates_extend this.scene.host now.tables tables grown).0 _ _
+            (agrees.agree id block address found has)))
+      refl (λ _ _ shown _. ap std.Bool.not shown) λ _ never. absurd (false≢true never)
+
+mod _ (this : Activation) (points : Points this.mid) (mir : Bool) (now : MirState) (bytes : Bytes)
+    (slots : Slots) (number : ℕ) (words : List ℕ) (next : List ℕ → Junk → this.mid.S) where
+  abbrev pub world : Tables → World (runner_of this.scene.host)
+  world tables = record {
+    thread = now.thread;
+    memory = now.memory;
+    frames = now.frames;
+    touched = now.touched;
+    tables = tables;
+  }
+
+  -- At the routine's first instruction.
+  pub record IsEntered (takes : List Register) (given : List ℕ) (s : Core) : Type 0 where
+    pub is_called : HasCalled (setting this) now.memory (return_address s) s
+    pub has_words : map s.register takes ≡ given
+    pub shows :
+        (address : ℕ) → is_spill this.frame address ≡ false → s.bytes address ≡ bytes address
+    pub well_formed : IsWellFormed (setting this) now.memory s.bytes
+    pub is_below : (address : ℕ)
+        → in_range (setting this).stack address ≡ true
+        → is_spill this.frame address ≡ false
+        → s.register Rsp + 8 ≤ address
+    pub is_under :
+        (s.register Rsp + 8 ≤ top this.frame)
+        × (0 < this.scene.area → s.register Rsp + 8 ≤ this.frame.base)
+
+  mod _ (routine : Runtime) (takes gives : List Register) (given : List ℕ) where
+    abbrev pub Runs : (Out : MirState → List ℕ → Bytes → Type 0) → Type 1
+    Runs Out =
+        (goal : Goal (runner_of this.scene.host)) (s : Core)
+        → IsEntered takes given s
+        → ((tables : Tables) (t : Core)
+            → IsBack s t
+            → ((address : ℕ)
+                → s.register Rsp ≤ address
+                → is_spill this.frame address ≡ true
+                → t.bytes address ≡ s.bytes address)
+            → ((steps : ℕ)
+                → IsWellFormed (setting this) now.memory t.bytes
+                → HoldsTables (processor_of this.scene) (setting this) tables t.bytes
+                → Out (waiting now tables steps) (map t.register gives) t.bytes)
+            → From goal (world tables) (return_address s) t)
+        → From goal (world now.tables) (this.scene.linked.address (Symbol.Runtime routine)) s
+
+    pub by_routine : (Out : MirState → List ℕ → Bytes → Type 0)
+        → is_trap (to_symbol (Symbol.Runtime routine)) ≡ false
+        → IsSentTo (this.scene.names.callee number) routine words takes given
+        → IsLaidOut this slots now
+        → Runs Out
+        → ((later : MirState) (results answers : List ℕ) (new : Bytes)
+            → AreWords results
+            → IsAnswered (this.scene.names.callee number) results gives answers
+            → Out later answers new
+            → Goes this points mir true later (IsFrom (next results) new))
+        → Ends this points mir now bytes (call number words next)
+    by_routine Out returns sent laid_out runs rest =
+        let callee = this.scene.names.callee number in
+        let is_action = sent.action in
+        let jumps : is_jump callee.action ≡ true = ap is_jump is_action in
+        let Back : List ℕ → State (processor_of this.scene) → Type 0 = λ results later.
+          AreWords results
+          × ((answers : List ℕ) × IsAnswered callee results gives answers
+              × Out (mir_of this.scene later) answers later.cpu.bytes) in
+        Halts.calls false (λ ready. ready ≡ now) Back (λ _. sent.count)
+          (λ _ _ _. Reaches.arrives (refl, (refl, laid_out.spills_are_private,
+            subst⁻¹
+              (λ action. IsReadyFor this.frame callee words action (may_read this.scene now) bytes)
+              is_action tt)))
+          (λ _ cpu count same at_call.
+            subst⁻¹
+              (λ ready.
+                Soon this.scene (GoesOn this.frame number words Back ready cpu false)
+                  (beside this.scene ready cpu count))
+              same
+              (Reaches.assumes λ valid.
+                let jumped = has_jumped this callee words callee.action bytes cpu jumps at_call.1 in
+                let s = core this.scene cpu in
+                let goal : Goal (runner_of this.scene.host) = record {
+                  Holds = GoesOn this.frame number words Back now cpu false;
+                  steps = 0;
+                  instructions = 0;
+                } in
+                let no_words = sent.has_no_stack in
+                let called = jumped.is_called in
+                let below : s.register Rsp + 8 ≤ top this.frame =
+                  omega only (jumped.is_below.0, no_words) in
+                let under : 0 < this.scene.area → s.register Rsp + 8 ≤ this.frame.base = λ has_area.
+                  omega only (jumped.is_below.1 has_area (rw is_action refl), no_words) in
+                let is_below : (address : ℕ)
+                    → in_range (setting this).stack address ≡ true
+                    → is_spill this.frame address ≡ false
+                    → s.register Rsp + 8 ≤ address =
+                  λ address on_stack shown.
+                    by_test (in_range (range this.frame.base this.scene.area) address)
+                      (λ in_area.
+                        let has_area : 0 < this.scene.area = grind_qf only in_area in
+                        grind_qf only (in_area, under has_area))
+                      λ outside. grind_qf only (outside, on_stack, shown, below) in
+                from_state goal (beside this.scene now cpu count) (omega only) (
+                  same_address
+                    (sym (
+                      jumped.is_at
+                      ∙ ap (λ action. destination this.frame callee words action bytes) is_action))
+                    (runs goal s
+                      (record {
+                        is_called = record {
+                          has_room = omega only (called.has_limit, called.is_above_limit, below,
+                              this.is_at_entry.is_on_stack);
+                          is_free = λ address low high.
+                              let on_stack : in_range (setting this).stack address ≡ true =
+                                grind_qf only (low, high, below, this.is_at_entry.is_on_stack) in
+                              by_test (is_spill this.frame address)
+                                (laid_out.spills_are_private address)
+                                λ shown.
+                                  absurd (omega only (is_below address on_stack shown, high));
+                          goes_back = (refl, called.can_return);
+                        };
+                        has_words = sent.has_words s jumped.has_words;
+                        shows = at_call.0;
+                        well_formed = valid.0;
+                        is_below = is_below;
+                        is_under = (below, under);
+                      })
+                      λ tables t is_back keeps out. record {
+                        reaches = λ registers steps _ shown _. Reaches.assumes λ still.
+                            let after = record cpu { registers = registers; bytes = t.bytes } in
+                            let results = map (word_at (core this.scene after)) callee.results in
+                            let answered : IsAnswered callee results gives (map t.register gives) =
+                              (core this.scene after, refl,
+                                sym (ap (λ (all : Register → ℕ). map all gives) shown.register)) in
+                            Reaches.arrives (
+                              inl (λ never. absurd (false≢true never), (results,
+                                are_words this after callee.results,
+                                is_after this callee words callee.action cpu after results jumps
+                                  (record {
+                                    is_back = record {
+                                      is_at = shown.is_at;
+                                      has_popped =
+                                          ap (λ (all : Register → ℕ). all Rsp) shown.register
+                                          ∙ is_back.0;
+                                      keeps_registers =
+                                          ap (λ (all : Register → ℕ). map all callee_saved)
+                                            shown.register
+                                          ∙ is_back.1;
+                                    };
+                                    has_results = refl;
+                                    keeps_frame = λ address above spilled.
+                                        keeps address (omega only above) spilled;
+                                  }),
+                                laid_out.spills_are_private, (are_words this after callee.results,
+                                (map t.register gives, answered, out steps still.0 still.2)))));
+                      }))))
+          (λ _ _ _ _ stopped.
+            absurd
+              (never_stops stopped (ap may_overflow is_action) (ap is_trap is_action ∙ returns)))
+          λ results later (small, (answers, answered, out)).
+            subst⁻¹
+              (λ moved.
+                Goes this points moved true (mir_of this.scene later)
+                  (IsFrom (next results) later.cpu.bytes))
+              (or-false mir)
+              (rest (mir_of this.scene later) results answers later.cpu.bytes small answered out)
+
+  -- The routine leaves MIR's memory and the caller's stack as they were.
+  pub by_keeping_routine :
+      (routine : TableRoutine) (takes gives : List Register) (given : List ℕ)
+      (Gives : Tables → List ℕ → Type 0)
+      → IsSentToTable (this.scene.names.callee number) routine words takes given
+      → IsLaidOut this slots now
+      → Agrees this now bytes
+      → ((goal : Goal (runner_of this.scene.host)) (s : Core)
+          → IsEntered takes given s
+          → ((tables : Tables) (t : Core)
+              → Gives tables (map t.register gives)
+              → TablesGrow (processor_of this.scene) (setting this) now.tables tables
+              → IsBack s t
+              → KeepsBytes (setting this) now.memory s t
+              → From goal (world tables) (return_address s) t)
+          → From goal (world now.tables) (routine_address this.scene.linked routine) s)
+      → ResumesWith this points mir now bytes slots number words next gives Gives
+      → Ends this points mir now bytes (call number words next)
+  by_keeping_routine routine takes gives sent Gives is_sent laid_out agrees runs rest =
+      by_routine (Runtime.Table (routine_number routine)) takes gives sent
+        (λ later results new.
+          IsWaiting now later
+          × Gives later.tables results
+          × Passed this slots (λ _. false) now bytes later new
+          × KeepsBlocks now bytes new)
+        refl is_sent laid_out
+        (λ goal s entered finish. runs goal s entered λ tables t given grown is_back keeps.
+          finish tables t is_back
+            (λ address above spilled. keeps address (inl (above, grind_qf only spilled)))
+            λ steps well_formed holds. (still_waiting now tables steps, given,
+              passed_by_tables this s.bytes t.bytes tables steps laid_out agrees entered.shows
+                entered.well_formed well_formed holds grown
+                (λ address taken. keeps address (inr taken))
+                λ address hidden shown.
+                  let above = entered.is_below address (grind_qf only hidden) shown in
+                  keeps address (inl (omega only above, grind_qf only hidden)),
+              λ address taken.
+                keeps address (inr taken)
+                ∙ entered.shows address (taken_is_shown this laid_out address taken)))
+        λ later results answers new small answered (waits, given, has_passed, keeps).
+          rest later results new waits (answers, answered, given) small has_passed keeps

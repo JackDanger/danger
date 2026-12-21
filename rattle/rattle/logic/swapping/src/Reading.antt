@@ -1,0 +1,240 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How numbers lie in the machine's memory, and in MIR's bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleAssembly.Body use
+    Kind, Value, array, count_of, default, field, has_parts, last_field, number_at, size_of
+from RattleAssembly.Calls use Area, Holds, address_of, area
+from RattleAssembly.Machine use Memory, read
+from RattleAssembly.Proofs.Lanes use joined-add, joined-cong, joined-one
+from RattleAssembly.State use Size, bits, bytes, joined, size16, size32, size64, size8
+from RattleLanguage.Bytes use Bytes, byte_number, digits, read_digits
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.Options use bind
+from RattleLanguage.Value use Byte, byte, no_provenance, uninit
+from RattleOwnership.Values use or_else
+from RattleSep.Proofs.Ieee.Numbers use digits_div, digits_mod
+from native.List use get_or
+from native.Nat use mod-lt
+from std.Bool use cond, false, true
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Alike : (start size : ℕ) (m other : Memory) → Type 0
+Alike start size m other = (a : ℕ) → start ≤ a → a < start + size → m a % 256 ≡ other a % 256
+
+pub read-zero : (a : ℕ) (m : Memory) → read a 0 m ≡ 0
+unfolding joined
+read-zero _ _ = refl
+
+pub read-suc : (a n : ℕ) (m : Memory) → read a (suc n) m ≡ m a % 256 + 256 * read (a + 1) n m
+read-suc a n m =
+    let count = ap (λ size. read a size m) {x = suc n} {y = 1 + n} omega in
+    let parts = joined-add size8 1 n λ k. m (a + k) in
+    let one = joined-one size8 λ k. m (a + k) in
+    let here = ap m {x = a + 0} {y = a} omega in
+    let later = joined-cong size8 n (λ k. m (a + (1 + k))) (λ k. m (a + 1 + k)) λ _ _. ap m omega in
+    omega only (count, parts, one, here, later)
+
+pub read_alike : (n a : ℕ) (m other : Memory) → Alike a n m other → read a n m ≡ read a n other
+read_alike zero a m other _ = read-zero a m ∙ sym (read-zero a other)
+read_alike (suc n) a m other same =
+    let later = read_alike n (a + 1) m other λ b low high. same b omega omega in
+    omega only (read-suc a n m, read-suc a n other, later, same a omega omega)
+
+-- ## MIR's bytes
+
+abbrev pub Spelled : (size : ℕ) → Bytes → (start : ℕ) → Memory → Type 0
+Spelled size xs start m = (k : ℕ) → k < size → byte_number (xs k) ≡ some (m (start + k) % 256)
+
+pub spelled_digits : (n : ℕ) (xs : Bytes) (a : ℕ) (m : Memory)
+    → Spelled n xs a m
+    → read_digits n xs ≡ some (read a n m)
+spelled_digits zero _ a m _ = ap some (sym (read-zero a m))
+spelled_digits (suc n) xs a m each =
+    let at = λ (b : ℕ). Option.some (m b % 256) in
+    let here : byte_number (xs 0) ≡ at a = each 0 omega ∙ ap at {x = a + 0} omega in
+    let later =
+      spelled_digits n (λ i. xs (suc i)) (a + 1) m
+        λ k less. each (suc k) omega ∙ ap at {x = a + suc k} {y = a + 1 + k} omega in
+    (λ i. bind (here i) λ x. bind (later i) λ y. some (x + 256 * y))
+    ∙ ap some (sym (read-suc a n m))
+
+abbrev pub memory_of : Bytes → (start : ℕ) → Memory
+memory_of xs start a = or_else 0 (byte_number (xs (a - start)))
+
+is_number : (x : Byte) {next : ℕ → Option ℕ} {n : ℕ}
+    → is_byte x ≡ true
+    → bind (byte_number x) next ≡ some n
+    → (byte_number x ≡ some (or_else 0 (byte_number x) % 256)) × (own : ℕ) × (next own ≡ some n)
+is_number uninit {n} _ clash = absurd (none-ne-some n clash)
+is_number (byte own _) small goes = (ap some (grind only small), own, goes)
+
+pub bound : {A B : Type 0} (option : Option A) (next : A → Option B) {last : B}
+    → bind option next ≡ some last
+    → (it : A) × (option ≡ some it) × (next it ≡ some last)
+bound none _ {last} clash = absurd (none-ne-some last clash)
+bound (some it) _ goes = (it, refl, goes)
+
+are_numbers : (n : ℕ) (xs : Bytes) {x : ℕ}
+    → ((i : ℕ) → is_byte (xs i) ≡ true)
+    → read_digits n xs ≡ some x
+    → (k : ℕ) → k < n
+    → byte_number (xs k) ≡ some (or_else 0 (byte_number (xs k)) % 256)
+are_numbers zero _ _ _ _ less = absurd (omega only less)
+are_numbers (suc _) xs small reads zero _ = (is_number (xs 0) (small 0) reads).0
+are_numbers (suc n) xs small reads (suc k) less =
+    let rest = bound (read_digits n λ i. xs (suc i)) _ (is_number (xs 0) (small 0) reads).2 in
+    are_numbers n (λ i. xs (suc i)) (λ i. small (suc i)) rest.1 k (omega only less)
+
+pub digits_spelled : (n : ℕ) (xs : Bytes) (start : ℕ) {x : ℕ}
+    → ((i : ℕ) → is_byte (xs i) ≡ true)
+    → read_digits n xs ≡ some x
+    → Spelled n xs start (memory_of xs start)
+digits_spelled n xs start small reads k less =
+    are_numbers n xs small reads k less
+    ∙ ap (λ i. Option.some (or_else 0 (byte_number (xs i)) % 256)) {x = k} {y = start + k - start}
+        omega
+
+pub low_digits : (size : Size) (n : ℕ)
+    → read_digits (bytes size) (digits n no_provenance) ≡ some (n % 2 ^ bits size)
+low_digits size8 _ = ap some omega
+low_digits size16 _ = ap some omega
+low_digits size32 _ = ap some omega
+low_digits size64 _ = ap some omega
+
+-- ## Values
+
+abbrev pub extent_of : Kind → ℕ
+extent_of kind = bytes (size_of kind) * count_of kind
+
+abbrev pub Lies : (kind : Kind) → Value kind → (start : ℕ) → Memory → Type 0
+Lies kind it start m = Holds (area start (size_of kind) (count_of kind) false) m (number_at kind it)
+
+pub is_within : (size : Size) {index count : ℕ}
+    → index < count
+    → bytes size * index + bytes size ≤ bytes size * count
+is_within size8 less = omega only less
+is_within size16 less = omega only less
+is_within size32 less = omega only less
+is_within size64 less = omega only less
+
+pub bytes-add : (size : Size) (a b : ℕ) → bytes size * (a + b) ≡ bytes size * a + bytes size * b
+bytes-add size8 _ _ = omega
+bytes-add size16 _ _ = omega
+bytes-add size32 _ _ = omega
+bytes-add size64 _ _ = omega
+
+pub holds_alike : (it : Area) {m other : Memory} {numbers : ℕ → ℕ}
+    → Alike it.start (bytes it.size * it.count) m other
+    → Holds it m numbers
+    → Holds it other numbers
+holds_alike it {m} {other} same holds index less =
+    let within = is_within it.size less in
+    sym (
+      read_alike (bytes it.size) (address_of it index) m other
+        λ a low high. same a (omega only low) (omega only (high, within)))
+    ∙ holds index less
+
+pub count_of-array : (kind : Kind) (n : ℕ) → count_of (array kind n) ≡ n * count_of kind
+count_of-array (array _ _) _ = refl
+count_of-array (field _ _) _ = refl
+count_of-array (last_field _) _ = refl
+count_of-array _ _ = omega
+
+count_of-suc :
+    (kind : Kind) (n : ℕ) → count_of (array kind (suc n)) ≡ count_of kind + count_of (array kind n)
+count_of-suc kind n = grind only (count_of-array kind (suc n), count_of-array kind n)
+
+pub extent_of-zero : (kind : Kind) → extent_of (array kind 0) ≡ 0
+extent_of-zero kind =
+    ap (λ n. bytes (size_of kind) * n) {y = 0} (count_of-array kind 0 ∙ omega) ∙ omega
+
+pub extent_of-suc : (kind : Kind) (n : ℕ)
+    → extent_of (array kind (suc n)) ≡ extent_of kind + extent_of (array kind n)
+extent_of-suc kind n =
+    ap (λ count. bytes (size_of kind) * count) (count_of-suc kind n) ∙ bytes-add (size_of kind) _ _
+
+pub extent_of-array : (kind : Kind) (n : ℕ) → extent_of (array kind n) ≡ n * extent_of kind
+extent_of-array kind n = ap (λ count. bytes (size_of kind) * count) (count_of-array kind n) ∙ grind
+
+pub number_at-array : (kind : Kind) (all : List (Value kind)) (j r : ℕ)
+    → r < count_of kind
+    → number_at (array kind 0) all (j * count_of kind + r)
+      ≡ number_at kind (get_or all j (default kind)) r
+number_at-array kind all j r less =
+    let i = j * count_of kind + r in
+    let index : cond (has_parts kind) (i / count_of kind) i ≡ i / count_of kind =
+      elim kind as (λ k. cond (has_parts k) (i / count_of k) i ≡ i / count_of k) [
+        | array _ _ ↦ refl
+        | field _ _ ↦ refl
+        | last_field _ ↦ refl
+        | _ ↦ omega
+      ] in
+    let same = index ∙ digits_div j less in
+    λ t. number_at kind (get_or all (same t) (default kind)) (digits_mod j less t)
+
+mod _ (kind : Kind) (n : ℕ) (it : Value kind) (rest : List (Value kind)) (start : ℕ)
+    (m : Memory) where
+  abbrev in_all : ℕ → ℕ
+  in_all = number_at (array kind 0) (it ∷ rest)
+
+  abbrev read_at : (address : ℕ) → ℕ
+  read_at address = read address (bytes (size_of kind)) m
+
+  in_first : (i : ℕ) → i < count_of kind → in_all i ≡ number_at kind it i
+  in_first i less =
+      ap in_all {y = 0 * count_of kind + i} omega ∙ number_at-array kind (it ∷ rest) 0 i less
+
+  in_rest : (i : ℕ)
+      → i < count_of (array kind n)
+      → in_all (count_of kind + i) ≡ number_at (array kind 0) rest i
+  in_rest i less =
+      let c = count_of kind in
+      let some_room : 0 < c =
+        (elim c as (λ k. i < n * k → 0 < k) [
+          | zero ↦ λ clash. omega only clash
+          | suc _ ↦ λ _. omega
+        ])
+          (subst (λ k. i < k) (count_of-array kind n) less) in
+      let parts : i / c * c + i % c ≡ i = grind in
+      let more : c + i ≡ suc (i / c) * c + i % c = grind only parts in
+      ap in_all more
+      ∙ number_at-array kind (it ∷ rest) (suc (i / c)) (i % c) (mod-lt i some_room)
+      ∙ sym (number_at-array kind rest (i / c) (i % c) (mod-lt i some_room))
+      ∙ ap (number_at (array kind 0) rest) parts
+
+  further : (i : ℕ)
+      → read_at (start + bytes (size_of kind) * (count_of kind + i))
+        ≡ read_at (start + extent_of kind + bytes (size_of kind) * i)
+  further i = ap read_at (omega only (bytes-add (size_of kind) (count_of kind) i))
+
+  pub lie_together :
+      Lies kind it start m
+      → Lies (array kind n) rest (start + extent_of kind) m
+      → Lies (array kind (suc n)) (it ∷ rest) start m
+  lie_together here later i less =
+      let c = count_of kind in
+      let cases : (i < c) ⊎ (c ≤ i) = omega in
+      elim cases [
+        | inl early ↦ here i early ∙ sym (in_first i early)
+        | inr late ↦
+            let within : i - c < count_of (array kind n) =
+              omega only (less, late, count_of-suc kind n) in
+            subst (λ k. read_at (start + bytes (size_of kind) * k) ≡ in_all k) {x = c + (i - c)}
+              {y = i} (omega only late)
+              (further (i - c) ∙ later (i - c) within ∙ sym (in_rest (i - c) within))
+      ]
+
+  pub lie_apart :
+      Lies (array kind (suc n)) (it ∷ rest) start m
+      → Lies kind it start m × Lies (array kind n) rest (start + extent_of kind) m
+  lie_apart both = (λ i less. both i (omega only (less, count_of-suc kind n)) ∙ in_first i less,
+      λ i less.
+        sym (further i)
+        ∙ both (count_of kind + i) (omega only (less, count_of-suc kind n))
+        ∙ in_rest i less)

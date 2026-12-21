@@ -1,0 +1,355 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program with atomics never faults.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from RattleBehavior.Behavior use IsSafe
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use Flow, and_then, normally, returned_value, run_body
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, end_storage
+from RattleDenotation.Intrinsics use fetched
+from RattleDenotation.Operations use
+    AtomicOp, Request, RequestAnswer, atomic as atomically, compare_exchange, plain, swap, update
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use
+    Bytes, from_offset, in_range, number_bytes, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load, store
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Body, add, copy, return, seq_cst, skip, store, u8, with_storage, wrapping, ◌⨾◌
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use Byte, Pointer, Value, byte, int, no_provenance, ptr, uninit
+from RattleMachine.World use RequestChoice, World, atomic_answer, may_write, needs_a_number, written
+from RattleMachineTests.Run use ScriptCaller, ScriptThread
+from RattleMachineTests.Script use
+    Script, Scripted, exactly, ret_script, scripted_action, scripted_body, scripted_or_fault,
+    then_script
+from RattleMemory.Memory use Block, load_bytes, new_block, pointer_into, stack, store_bytes
+from RattleMemory.Result use Result, done
+from RattleMemory.ThreadLocals use cleanup
+from RattleOneThread.Proofs.Alone use starts_alone
+from RattleOneThread.Proofs.Simple use
+    Either, Like, any_is_simple, both_done, both_impossible, ruled_out, simple
+use RattleOneThreadTests.Programs
+from RattleOneThreadTests.Programs use
+    atomic, atomic_updates, checking, exchanging, fetching, old_types
+from RattlePruningTests.Exploring use
+    AfterRequest, ExploredFrom, Explores, Then, by_silence, by_step, first_world, safe_by_exploring
+from RattlePruningTests.Programs use byte_type, linked, usual
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+by_test : {P : Type 0} (test : Bool) → (test ≡ true → P) → (test ≡ false → P) → P
+by_test true on_true _ = on_true refl
+by_test false _ on_false = on_false refl
+
+then_simple : {A : Type 0} (P : A × World → Type 0) (r s : Result (A × World))
+    → Either x86_64 r s
+    → Then s (λ it. (world : World) → Like world it.1 → P (it.0, world))
+    → Then r P
+then_simple P _ _ (inl (both_done a _ (same, like))) next =
+    subst (λ it. P (it, a.1)) (sym same) (next a.1 like)
+then_simple _ _ _ (inl both_impossible) _ = tt
+then_simple _ _ _ (inr (ruled_out _)) _ = tt
+then_simple _ _ _ _ never = absurd never
+
+-- With one thread, a request does what it does to a world with no history.
+alone :
+    (request : Request) (world bare : World) (answer : RequestAnswer request) (later : World)
+    (P : RequestAnswer request × World → Type 0)
+    → Like world bare
+    → ((choice : RequestChoice request) → simple x86_64 request choice bare ≡ done (answer, later))
+    → (choice : RequestChoice request) → ((next : World) → Like next later → P (answer, next))
+    → AfterRequest request choice world P
+alone request world _ _ _ P like does choice next = record {
+  holds = then_simple P _ _ (any_is_simple x86_64 request choice world like.1) (
+      subst (λ it. Then it λ own. (other : World) → Like other own.1 → P (own.0, other))
+        (sym (ap (simple x86_64 request choice) like.0 ∙ does choice)) next);
+}
+
+awake : (world bare : World) → Like world bare → world.sleepers ≡ bare.sleepers
+awake _ _ like = λ i. (like.0 i).sleepers
+
+abbrev number : ℕ → Byte
+number n = byte n no_provenance
+
+abbrev context : Context
+context = record { declarations = (linked atomic).declarations; environment = [] }
+
+abbrev bytes_of : ℕ → Bytes
+bytes_of n = number_bytes little_endian 1 n no_provenance
+
+abbrev adding : Bytes → Bytes
+adding old =
+    let layout = int_layout x86_64 u8 in
+    elim (bind (bind (layout.decode old) λ it. fetched context (add wrapping) it (int u8 (pos 4)))
+      (layout.encode 0)) [ some new ↦ new | none ↦ λ _. uninit ]
+
+abbrev one : Byte → Bytes
+one held = overwrite (range 0 1) (λ _. held) λ _. uninit
+
+mod _ (a : ℕ) where
+  abbrev at : Pointer
+  at = pointer_into 0 a
+
+  abbrev holding : Byte → Block
+  holding held = new_block stack (range a 1) (overwrite (range a 1) (λ _. held) λ _. uninit)
+
+  abbrev cell : Byte → World
+  cell held = first_world [ holding held ]
+
+  abbrev freed : World
+  freed = first_world [ record (holding (number 7)) { live = false } ]
+
+  aligned : eqb (a % 1) 0 ≡ true
+  aligned = grind_qf
+
+  from : leb a a ≡ true
+  from = grind_qf
+
+  to : leb (a + 1) (a + 1) ≡ true
+  to = grind_qf
+
+  is_fresh : new_block stack (range a 1) (λ _. uninit) ≡ holding uninit
+  is_fresh = ap (new_block stack (range a 1)) (
+      fun_ext λ address.
+        by_test (in_range (range a 1) address) (λ inside. rw inside) λ outside. rw outside)
+
+  loads : (held : Byte) → load_bytes [ holding held ] at 1 1 ≡ done (one held)
+  loads held =
+      let same : overwrite (range 0 1) (from_offset a (holding held).contents) (λ _. uninit)
+          ≡ one held =
+        fun_ext λ i.
+          by_test (in_range (range 0 1) i)
+            (λ inside.
+              let here : in_range (range a 1) (a + (i - 0)) ≡ true = grind_qf only inside in
+              rw (inside, here))
+            λ outside. rw outside in
+      rw (aligned, from, to) (ap done same)
+
+  stores : (held : Byte) (bytes : Bytes)
+      → store_bytes [ holding held ] at 1 1 bytes ≡ done [ holding (bytes 0) ]
+  stores held bytes =
+      let same : overwrite (range a 1) bytes (holding held).contents
+          ≡ (holding (bytes 0)).contents =
+        fun_ext λ address.
+          by_test (in_range (range a 1) address)
+            (λ inside. let first : address - a ≡ 0 = grind_qf only inside in rw (inside, first))
+            λ outside. rw outside in
+      rw (aligned, from, to) (ap (λ it. done [ new_block stack (range a 1) it ]) same)
+
+  storing : (held : Byte) (bytes : Bytes)
+      → simple x86_64 (plain (store at 1 1 bytes)) tt (cell held) ≡ done (tt, cell (bytes 0))
+  storing held bytes = rw (stores held bytes)
+
+  loading :
+      simple x86_64 (plain (load at 1 1)) tt (cell (number 7))
+      ≡ done (one (number 7), cell (number 7))
+  loading = rw (loads (number 7))
+
+  freeing : simple x86_64 (plain (free_stack at 1)) tt (cell (number 7)) ≡ done (tt, freed)
+  freeing = rw (from, to)
+
+  failing :
+      simple x86_64
+        (atomically seq_cst
+          (compare_exchange 9 (number_bytes little_endian 1 0 no_provenance))
+          at 1)
+        0
+        (cell (number 6))
+      ≡ done (one (number 6), cell (number 6))
+  failing = rw (loads (number 6), stores (number 6) (one (number 6)))
+
+  updating : (n : ℕ) (o : AtomicOp) (result : Byte)
+      → may_write o ≡ true
+      → bind (written little_endian o 1 (one (number n))) (λ new. some (new 0)) ≡ some result
+      → simple x86_64 (atomically seq_cst o at 1) 0 (cell (number n))
+        ≡ done (atomic_answer o (one (number n)), cell result)
+  updating n o result writes changes =
+      let (new, is_new, same) =
+        bind_found (written little_endian o 1 (one (number n))) (λ it. some (it 0)) changes in
+      let is_number : not (needs_a_number o)
+            || is_some (read_number little_endian 1 (one (number n)))
+          ≡ true =
+        by_test (needs_a_number o) (λ it. rw it) λ it. rw it in
+      rw (loads (number n), is_number, writes, stores (number n) (one (number n)), is_new,
+        stores (number n) new, some-injective (new 0) result same)
+
+  no_locals : (world : World)
+      → Like world freed
+      → (id : ℕ) → bind (get_elem? world.memory id) (cleanup 0 id) ≡ none
+  no_locals _ like id =
+      (λ i. bind (get_elem? (like.0 i).memory id) (cleanup 0 id))
+      ∙ elim id as (λ it. bind (get_elem? freed.memory it) (cleanup 0 it) ≡ none) [
+        | zero ↦ refl
+        | suc _ ↦ refl
+      ]
+
+  -- The rest of the storage's body, and then whatever follows it.
+  mod _ (k3 k2 : Flow → Script Flow) (k1 : Flow → Script Value) (callers : List ScriptCaller)
+      (finish : (locals : Locals) (world : World)
+        → locals 1 ≡ some (int u8 (pos 7))
+        → Like world (cell (number 7))
+        → Explores atomic 90
+            (then_script (then_script (k3 (normally locals)) k2) k1, callers)
+            world) where
+    abbrev running : Body → Locals → ScriptThread
+    running rest locals =
+        (then_script
+            (then_script (then_script (scripted_body context old_types rest locals).script k3) k2)
+            k1,
+          callers)
+
+    from_check : (locals : Locals) (world : World)
+        → locals 0 ≡ some (ptr at)
+        → Like world (cell (number 7))
+        → Explores atomic 91 (running checking locals) world
+    from_check locals w0 has like0 = rw has (
+        by_step atomic 0 90 λ choice.
+          alone _ w0 _ (one (number 7)) (cell (number 7)) _ like0 (λ _. loading) choice
+            λ w1 like1. (awake w1 _ like1, finish _ w1 refl like1))
+
+    from_exchange : (locals : Locals) (world : World)
+        → locals 0 ≡ some (ptr at)
+        → Like world (cell (number 6))
+        → Explores atomic 92 (running (exchanging 6 7 ⨾ checking) locals) world
+    from_exchange locals w0 has like0 = rw has (
+        by_step atomic 0 91 λ choice.
+          alone _ w0 _ (one (number 6)) (cell (number 7)) _ like0
+            (λ _. updating 6 (compare_exchange 6 (bytes_of 7)) (number 7) refl refl) choice
+            λ w1 like1. (awake w1 _ like1,
+              from_check (Expressions.update locals 1 (int u8 (pos 6))) w1 has like1))
+
+    from_failure : (locals : Locals) (world : World)
+        → locals 0 ≡ some (ptr at)
+        → Like world (cell (number 6))
+        → Explores atomic 93 (running (exchanging 9 0 ⨾ exchanging 6 7 ⨾ checking) locals) world
+    from_failure locals w0 has like0 = rw has (
+        by_step atomic 0 92 λ choice.
+          alone _ w0 _ (one (number 6)) (cell (number 6)) _ like0 (λ _. failing) choice
+            λ w1 like1. (awake w1 _ like1,
+              from_exchange (Expressions.update locals 1 (int u8 (pos 6))) w1 has like1))
+
+    from_fetch : (locals : Locals) (world : World)
+        → locals 0 ≡ some (ptr at)
+        → Like world (cell (number 2))
+        → Explores atomic 94
+            (running (fetching ⨾ exchanging 9 0 ⨾ exchanging 6 7 ⨾ checking) locals)
+            world
+    from_fetch locals w0 has like0 = rw has (
+        by_step atomic 0 93 λ choice.
+          alone _ w0 _ (one (number 2)) (cell (number 6)) _ like0
+            (λ _. updating 2 (update adding) (number 6) refl refl) choice
+            λ w1 like1. (awake w1 _ like1,
+              from_failure (Expressions.update locals 1 (int u8 (pos 2))) w1 has like1))
+
+    from_swap : (locals : Locals) (world : World)
+        → locals 0 ≡ some (ptr at)
+        → Like world (cell (number 1))
+        → Explores atomic 95 (running atomic_updates locals) world
+    from_swap locals w0 has like0 = rw has (
+        by_step atomic 0 94 λ choice.
+          alone _ w0 _ (one (number 1)) (cell (number 2)) _ like0
+            (λ _. updating 1 (swap (bytes_of 2)) (number 2) refl refl) choice
+            λ w1 like1. (awake w1 _ like1,
+              from_fetch (Expressions.update locals 1 (int u8 (pos 1))) w1 has like1))
+
+    from_store : (locals : Locals) (world : World)
+        → locals 0 ≡ some (ptr at)
+        → Like world (cell uninit)
+        → Explores atomic 96
+            (running (store Programs.cell (Programs.number 1) ⨾ atomic_updates) locals)
+            world
+    from_store locals w0 has like0 = rw has (
+        by_step atomic 0 95 λ choice.
+          alone _ w0 _ tt (cell (number 1)) _ like0
+            (λ _. storing uninit (number_bytes little_endian 1 1 no_provenance)) choice
+            λ w1 like1. (awake w1 _ like1, from_swap locals w1 has like1))
+
+  abbrev freeing_then : Flow → Script Flow
+  freeing_then flow =
+      then_script (scripted_action (end_storage context byte_type (ptr at))).script
+        λ _. ret_script flow
+
+  abbrev returning_then : Flow → Script Flow
+  returning_then flow =
+      let rest = return (copy 1) ⨾ skip in
+      (elim flow as (λ it. Scripted (and_then (run_body context old_types rest) it)) [
+        | normally middle ↦ scripted_body context old_types rest middle
+        | other ↦ exactly (ret_script other)
+      ]).script
+
+  abbrev leaving : Flow → Script Value
+  leaving flow = (scripted_or_fault (returned_value context byte_type flow)).script
+
+  finishes : (locals : Locals) (world : World)
+      → locals 1 ≡ some (int u8 (pos 7))
+      → Like world (cell (number 7))
+      → Explores atomic 90
+          (then_script (then_script (freeing_then (normally locals)) returning_then) leaving,
+            [ ret_script ])
+          world
+  finishes _ world has like = by_step atomic 0 89 λ choice.
+      alone _ world _ tt freed _ like (λ _. freeing) choice
+        λ last now.
+          (awake last freed now, rw has (by_step atomic 1 87 ((7, refl), no_locals last now)))
+
+-- The body is a variable, so that nothing runs it here.
+enters : (body : Body)
+    → ((a : ℕ) (world : World)
+        → Like world (cell a uninit)
+        → Explores atomic 96
+            (then_script
+                (then_script
+                  (then_script
+                    (scripted_body context old_types body
+                      (Expressions.update (get_elem? []) 0 (ptr (at a)))).script
+                    (freeing_then a))
+                  (returning_then a))
+                (leaving a),
+              [ ret_script ])
+            world)
+    → Explores atomic 97
+        (then_script
+            (scripted_body context old_types
+              (with_storage 0 byte_type body ⨾ return (copy 1) ⨾ skip)
+              (get_elem? [])).script
+            (leaving 0),
+          [ ret_script ])
+        (first_world [])
+enters _ inner = by_step atomic 0 96 λ a. record {
+  holds =
+      then_simple _ _ _
+        (any_is_simple x86_64 (plain (allocate_stack 1 1)) a (first_world [])
+          (starts_alone []).solo)
+        (by_test (ltb 0 a && eqb (a % 1) 0)
+          (λ placed.
+            by_test (ltb (a + 1) (2 ^ 64))
+              (λ inside.
+                let fits : leb 1 a && ltb a (2 ^ 64) ≡ true = grind_qf only (placed, inside) in
+                rw (placed, inside)
+                  λ w0 fresh.
+                    let like0 : Like w0 (cell a uninit) =
+                      (fresh.0 ∙ ap (λ it. first_world [ it ]) (is_fresh a), fresh.1) in
+                    (awake w0 _ like0, rw fits (inner a w0 like0)))
+              λ outside. rw (placed, outside) tt)
+          λ misplaced. rw misplaced tt);
+}
+
+explored : ExploredFrom atomic 99 []
+explored = by_silence atomic 2 97 (
+    enters (store Programs.cell (Programs.number 1) ⨾ atomic_updates) λ a world.
+      from_store a (freeing_then a) (returning_then a) (leaving a) [ ret_script ] (finishes a)
+        (Expressions.update (get_elem? []) 0 (ptr (at a))) world refl)
+
+pub atomic_is_safe : IsSafe (usual atomic)
+atomic_is_safe = safe_by_exploring atomic 99 λ _. explored

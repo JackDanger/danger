@@ -1,0 +1,144 @@
+// Modified by Anthropic, 2026-12-14
+
+use crate::cell::UnsafeCell;
+use crate::intrinsics;
+use crate::marker::{Owns, Unconditional};
+use crate::mem;
+
+/// A cell that is written at most once through a `&`. A contract sees nothing of it.
+pub struct OnceCell<T> {
+    slot: UnsafeCell<Option<T>>,
+}
+
+unsafe impl<T> Owns for OnceCell<T> {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost agrees = { true };
+    ghost definition = { specs.once_cell.definition Self-mir T-name };
+}
+
+unsafe impl<T: Send> Send for OnceCell<T> {}
+
+impl<T> OnceCell<T> {
+    pub const fn new() -> OnceCell<T> {
+        OnceCell::holding(None)
+    }
+
+    pub(super) const fn holding(slot: Option<T>) -> OnceCell<T> {
+        OnceCell {
+            slot: UnsafeCell(slot),
+        }
+    }
+
+    pub fn get(&self) -> Option<&T> {
+        if let Some(Some(value)) = self.filled() {
+            return Some(value);
+        }
+        None
+    }
+
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        self.slot_mut().as_mut()
+    }
+
+    pub fn take(&mut self) -> Option<T> {
+        mem::replace(self, OnceCell::new()).into_inner()
+    }
+
+    /// The value comes back if the cell is full.
+    pub fn set(&self, value: T) -> Result<(), T>
+        ensures { (result ≡ Ok tt) ⊎ (result ≡ Err value) }
+    {
+        match self.try_fill(value).1 {
+            None => Ok(()),
+            Some(value) => Err(value),
+        }
+    }
+
+    /// Gives the cell's value. If it was full, `value` comes back too.
+    pub fn try_insert(&self, value: T) -> Result<&T, (&T, T)>
+        ensures { elim result [ Ok _ ↦ ⊤ | Err refused ↦ refused.1 ≡ value ] }
+    {
+        let (slot, refused) = self.try_fill(value);
+        let Some(held) = slot else { unreachable!() };
+        match refused {
+            None => Ok(held),
+            Some(value) => Err((held, value)),
+        }
+    }
+
+    /// Gives the cell's value. If it was full, `value` is dropped.
+    pub fn get_or_insert(&self, value: T) -> &T
+    where
+        T: Drop,
+    {
+        match self.try_insert(value) {
+            Ok(held) => held,
+            Err((held, _)) => held,
+        }
+    }
+
+    /// It panics if `init` fills the cell itself.
+    pub fn get_or_init<F: FnOnce() -> T + Unconditional + Drop>(&self, init: F) -> &T
+        total_if { F-FnOnce.call_once-total_if this-call init tt × F-Drop.drop-total_if this-call init }
+        panics_only_if { ⊤ }
+    {
+        match self.get() {
+            Some(value) => value,
+            None => self.fill(init()),
+        }
+    }
+
+    fn slot_mut(&mut self) -> &mut Option<T> {
+        unsafe { &mut *(&raw mut self.slot as *mut Option<T>) }
+    }
+
+    fn filled(&self) -> Option<&Option<T>> {
+        let slot = &raw const self.slot as *const Option<T>;
+        unsafe {
+            if let None = *slot {
+                return None;
+            }
+            Some(&*slot)
+        }
+    }
+
+    /// Gives the slot, which is now full. The value comes back if it already was.
+    fn try_fill(&self, value: T) -> (&Option<T>, Option<T>)
+        ensures { ((held : T) × (result.0.now ≡ Some held)) × ((result.1 ≡ None) ⊎ (result.1 ≡ Some value)) }
+    {
+        let slot = &raw const self.slot as *mut Option<T>;
+        unsafe {
+            if let None = *slot {
+                intrinsics::store(slot, Some(value));
+                (&*slot, None)
+            } else {
+                (&*slot, Some(value))
+            }
+        }
+    }
+
+    pub(super) fn fill(&self, value: T) -> &T
+        panics_only_if { ⊤ }
+    {
+        match self.try_insert(value) {
+            Ok(held) => held,
+            Err(_refused) => abort(),
+        }
+    }
+
+    pub fn into_inner(self) -> Option<T> {
+        let OnceCell { slot } = self;
+        let UnsafeCell(value) = slot;
+        value
+    }
+}
+
+unsafe impl<#[may_dangle] T: Drop> Drop for OnceCell<T> {
+    fn drop(&mut self);
+
+    #[inline]
+    const fn drops_nothing() -> bool {
+        T::drops_nothing()
+    }
+}

@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- What the checks of a VM entry share. No modelled state is in system management mode, in SEAM
+-- or tracing. SDM 3C 29.2 and 29.3.1.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config.{CpuModel, CpuModel-asReported, CpuModel-canonical, CpuModel-modelLeaf}
+use X86.Config.Feature
+use X86.Config.Vmx.{Vmcs}
+use X86.Init.{
+  Bool, List, Nat, Option, [], eqBits, eqNat, false, id, none, some, subNat, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌++◌, ◌-◌, ◌==◌, ◌>>>◌, ◌^^^◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.System.DebugReg
+use X86.Msr.CetMsr
+use X86.Msr.DebugMsr
+use X86.Msr.FredMsr
+use X86.Msr.IntelMsr
+use X86.Msr.IntelMsr.{CpuModel-counterVersion}
+use X86.Msr.Masks.{CpuModel-aligned, CpuModel-bitsFor, bitsAt, everyBit}
+use X86.Msr.MsrRule
+use X86.Msr.MsrSwitch
+use X86.Msr.PagingMsr
+use X86.Msr.PagingMsr.{Efer-implemented}
+use X86.Msr.PlatformMsr
+use X86.Msr.VmxSupport
+use X86.Msr.VmxSupport.{AllowedBits-admits, Default1Field-all}
+use X86.Sem.Fault.{gpIf, mayGpIf, orStuck}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Sem, anyUpTo, onFault, pure, showsIf, when, ◌>>=◌, ◌>>◌}
+use X86.State.Control.{Cr0-ofBits, Cr4-ofBits, Efer-known}
+use X86.State.Vmcs
+use X86.State.VmxControl.{Vmcs-counts, VmxControl}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Vmx.Swap.{Vmcs-select, VmcsRegister, VmcsRegister-Places, loadableBits}
+use X86.Virt.Vmx.Swap.VmcsRegister.{cet, debugCtl, dr7, efer, fred, pat, pkrs, platform, ssp, uinv}
+
+-- Where the first part holds, so must all the rest.
+abbrev pub EntryRules : Type 0
+EntryRules = List (Bool × List Bool)
+
+unfoldable pub EntryRules-results : (rules : EntryRules) → List Bool
+EntryRules-results rules = List.flatMap (λ x. List.map (λ y. ! x.0 || y) x.1) rules
+
+unfoldable pub EntryRules-hold : (rules : EntryRules) → Bool
+EntryRules-hold rules = List.all (EntryRules-results rules) id
+
+unfoldable pub EntryRules-noWorseThan : (now before : EntryRules) → Bool
+EntryRules-noWorseThan now before =
+    List.length now == List.length before
+    && List.all (List.zip (EntryRules-results now) (EntryRules-results before)) λ x. x.0 || ! x.1
+
+-- A check, and the number that reports its failure.
+pub record EntryCheck : Type 0 where
+  pub number : Nat
+  pub passes : Sem Bool
+
+unfoldable pub EntryCheck-firstFailure : List EntryCheck → Sem (Option Nat)
+EntryCheck-firstFailure [] = pure none
+EntryCheck-firstFailure (x ∷ rest) = do
+  if (← x.passes) then EntryCheck-firstFailure rest else pure (some x.number)
+
+unfoldable pub EntryCheck-anyFailure : (checks : List EntryCheck) → Sem (Option Nat)
+EntryCheck-anyFailure checks = do
+  k ← anyUpTo (List.length checks - 1)
+  EntryCheck-firstFailure (List.drop k checks ++ List.take k checks)
+
+-- The bits of DEBUGCTL for branch messages and for freezing counters. SDM 4 Table 2-2.
+unfoldable pub tracingBits : (c : CpuModel) → Sem (Bits 64)
+tracingBits c = do
+  let freezes = Bits.bit (CpuModel-modelLeaf c).ecx 15 && 1 <ᵇ CpuModel-counterVersion c
+  inSmm ← PlatformMsr.freezesInSmm
+  let stores = if Bits.bit (CpuModel-modelLeaf c).edx 21 then bitsAt [ 6, 7, 8, 9, 10 ] else 0 # 64
+  pure (stores ||| Bits.ofFlags 64 [ (11, freezes), (12, freezes), (14, inSmm) ])
+
+-- May fault if IA32_MISC_ENABLE has turned off what `v` turns on.
+unfoldable pub VmcsRegister-checkSwitch : (v : Bits 64) → VmcsRegister → Sem Unit
+VmcsRegister-checkSwitch v efer =
+    when (Efer-known v).nxe do mayGpIf (← MsrSwitch.applies MsrSwitch.noExecuteOff)
+VmcsRegister-checkSwitch v _ = pure tt
+
+-- Faults if the register cannot hold `v`.
+unfoldable pub VmcsRegister-admit : (c : CpuModel) (v : Bits 64) → VmcsRegister → Sem Unit
+VmcsRegister-admit c v dr7 = DebugReg.checkUpperDr7 v
+VmcsRegister-admit c v pkrs = gpIf (v >>> 32 != 0 # 64)
+VmcsRegister-admit c v debugCtl = do
+  MsrRule.admit (DebugMsr.debugCtlRule (CpuModel-asReported c)) (v &&& ~~~ (← tracingBits c))
+VmcsRegister-admit c v pat = gpIf (! PagingMsr.validPat v)
+VmcsRegister-admit c v efer = do
+  MsrRule.admit (MsrRule.control (Efer-implemented (CpuModel-asReported c)) (Efer-implemented c)) v
+  VmcsRegister-checkSwitch v efer
+VmcsRegister-admit c v ssp = gpIf (Bits.field v 0 2 != 0)
+VmcsRegister-admit c v uinv = gpIf (v >>> 8 != 0 # 64)
+VmcsRegister-admit c v (cet reg) = CetMsr.admit c v reg
+VmcsRegister-admit c v (fred reg) = gpIf (! FredMsr.valid c v reg)
+VmcsRegister-admit c v (platform index) = do
+  rule ← orStuck (← PlatformMsr.described (Bits.ofNat 32 index))
+  let bits : Bits 64 × Bits 64 =
+      Option.getD (List.lookup index (← loadableBits c)) (0 # 64, ~~~ rule.reserved)
+  MsrRule.admit (MsrRule.control (rule.writable ||| bits.0) bits.1) v
+  when (index == IntelMsr.bndcfgs && ! CpuModel-canonical c v) do
+    gpIf (! (← showsIf Choice.boundsBaseUnchecked (CpuModel-canonical c (Bits.sshiftRight v 1))))
+
+unfoldable pub Vmcs-agrees : (v : Vmcs) (fields : List Nat) (w : Vmcs) → Bool
+Vmcs-agrees v fields w = List.all fields λ f. Vmcs.get v f == Vmcs.get w f
+
+-- What was loaded or saved before is accepted again, unless IA32_MISC_ENABLE now forbids it.
+unfoldable pub Vmcs-loadable :
+    (v : Vmcs) (c : CpuModel) (left : Option Vmcs) (rows : List (VmxControl × VmcsRegister-Places))
+    → Sem Bool
+Vmcs-loadable v c left rows =
+    let known : Nat → Bool = λ f.
+      Option.any (λ w. Vmcs-agrees v [ f ] w && Option.isSome (List.lookup f (Vmcs-select w rows)))
+        left in
+    onFault
+      (do
+        Sem.forM
+            (λ x.
+              if known x.0
+              then VmcsRegister-checkSwitch (Vmcs.get v x.0) x.1
+              else VmcsRegister-admit c (Vmcs.get v x.0) x.1)
+            (Vmcs-select v rows)
+        pure true)
+      λ _. pure false
+
+unfoldable pub Vmcs-fits : (v : Vmcs) (bits field : Nat) → Bool
+Vmcs-fits v bits field = Vmcs.get v field >>> bits == 0 # 64
+
+unfoldable pub Vmcs-canonical : (v : Vmcs) (c : CpuModel) (field : Nat) → Bool
+Vmcs-canonical v c field = CpuModel-canonical c (Vmcs.get v field)
+
+-- NW and CD are not loaded. Bits 61 and 62 of CR3 turn on address masking (LAM).
+unfoldable pub Vmcs-controlRegsValid :
+    (v : Vmcs) (c : CpuModel) (checked : Bits 64) (cr0 cr3 cr4 : Nat) → Bool
+Vmcs-controlRegsValid v c checked cr0 cr3 cr4 =
+    AllowedBits-admits (VmxSupport.cr0 c.vmx) (checked &&& ~~~ bitsAt [ 29, 30 ]) (Vmcs.get v cr0)
+    && AllowedBits-admits (VmxSupport.cr4 c.vmx) everyBit (Vmcs.get v cr4)
+    && (! (Cr4-ofBits (Vmcs.get v cr4)).cet || (Cr0-ofBits (Vmcs.get v cr0)).wp)
+    && CpuModel-aligned c 0
+        (Vmcs.get v cr3 &&& ~~~ CpuModel-bitsFor c [ (61, Feature.lam), (62, Feature.lam) ])
+
+-- Every control that is allowed to differ from its default and does so is in `known`.
+-- SDM 3D A.2.
+unfoldable pub Vmcs-usesOnly : (v : Vmcs) (c : CpuModel) (known : List VmxControl) → Bool
+Vmcs-usesOnly v c known = List.all (VmxSupport.controls c.vmx) λ x.
+    let usual =
+      Option.getD
+        (Option.map (λ y. y.default1) (List.find? (λ y. y.field == x.0) Default1Field-all))
+        (0 # 64) in
+    let named = bitsAt (List.map (λ y. y.bit) (List.filter (λ y. y.field == x.0) known)) in
+    ! Vmcs-counts v x.0
+    || Bits.subsetOf ((Vmcs.get v x.0 ^^^ usual) &&& x.1.allowed &&& ~~~ x.1.required) named

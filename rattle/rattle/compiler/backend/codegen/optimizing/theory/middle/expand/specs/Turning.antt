@@ -1,0 +1,134 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A block that is a loop and only copies or fills, an element a turn.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Graph use Code, Line, branch, plain
+from Rattle.mid.specs.Meaning use Regs, address, operand
+from Rattle.mid.types use
+    Addr, Base, BinOp, Cond, Index, Inst, Operand, Reg-Type as Reg, Test-Type as Test
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Widths use bytes
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ◌≡◌
+
+pub data Source : Type 0 where
+  loaded : Addr → Reg → Source
+  byte : Operand → Source
+  again : Addr → Reg → Source
+
+pub record Loop : Type 0 where
+  pub head : ℕ
+  pub phi : Reg
+  pub at : Reg
+  pub sum : Reg
+  pub end : Operand
+  pub w : Width
+  pub to : Addr
+  pub source : Source
+  pub exit : ℕ
+
+abbrev pub swapped : Reg → Reg → Reg → Reg
+swapped r old new = cond (eqb r.id old.id) new r
+
+abbrev pub base_renamed : Base → Reg → Reg → Base
+base_renamed (Base.Reg r) old new = Base.Reg (swapped r old new)
+base_renamed Base.Area old new = Base.Area
+
+abbrev pub index_renamed : Index → Reg → Reg → Index
+index_renamed (Index.Scaled r k) old new = Index.Scaled (swapped r old new) k
+index_renamed Index.None old new = Index.None
+
+abbrev pub renamed : Addr → Reg → Reg → Addr
+renamed a old new = record {
+  base = base_renamed a.base old new;
+  index = index_renamed a.index old new;
+  disp = a.disp;
+}
+
+abbrev pub NotLoaded : Source → ℕ → Type 0
+NotLoaded (loaded from d) r = r ≢ d.id
+NotLoaded (byte v) r = Unit {0}
+NotLoaded (again from d) r = r ≢ d.id
+
+-- each byte of the element is the operand's lowest
+abbrev pub OneByte : Width → Operand → Type 0
+OneByte w v =
+    (ρ : Regs) (k : ℕ) → k < bytes (width w) → operand ρ v / 256 ^ k % 256 ≡ operand ρ v % 256
+
+mod _ (l : Loop) where
+  abbrev pub size : ℕ
+  size = bytes (width l.w)
+
+  abbrev pub counts : List Line
+  counts = [ plain (Inst.Bin BinOp.Add Size.S64 l.sum (Operand.Reg l.at) (Operand.Imm 1)),
+      plain (Inst.Move l.phi (Operand.Reg l.sum)) ]
+
+  abbrev pub moves : Source → List Line
+  moves (loaded from d) =
+      plain (Inst.Load l.w d from) ∷ plain (Inst.Store l.w l.to (Operand.Reg d)) ∷ counts
+  moves (byte v) = plain (Inst.Store l.w l.to v) ∷ counts
+  moves (again from d) =
+      plain (Inst.Load l.w d from) ∷ plain (Inst.Store l.w l.to (Operand.Reg d)) ∷ counts
+
+  abbrev pub repeats : Test
+  repeats = Test.Int Cond.Ult Width.W64 (Operand.Reg l.sum) l.end
+
+  -- the block
+  abbrev pub turn : Code
+  turn = (plain (Inst.Move l.at (Operand.Reg l.phi)) ∷ moves l.source, branch repeats l.head l.exit)
+
+  -- no turn writes the register
+  abbrev pub Kept : ℕ → Type 0
+  Kept r = (r ≢ l.at.id) × (r ≢ l.sum.id) × (r ≢ l.phi.id) × NotLoaded l.source r
+
+  abbrev pub Same : Regs → Regs → Type 0
+  Same ρ₀ ρ = (r : ℕ) → Kept r → ρ r ≡ ρ₀ r
+
+  -- the address at the first turn
+  abbrev pub first : ℕ → Regs → Addr → ℕ
+  first area ρ₀ a = address area ρ₀ (renamed a l.at l.phi)
+
+  -- each turn's address is one element past the last one's
+  abbrev pub Steps : Addr → Type 0
+  Steps a =
+      (area : ℕ) (ρ₀ ρ : Regs) (j : ℕ)
+      → Same ρ₀ ρ
+      → ρ l.at.id % 2 ^ 64 ≡ ρ₀ l.phi.id % 2 ^ 64 + j
+      → address area ρ a ≡ (first area ρ₀ a + j * size) % 2 ^ 64
+
+  abbrev pub StepsAt : Base → Index → Type 0
+  StepsAt b i = (d : ℤ) → Steps (record { base = b; index = i; disp = d })
+
+  abbrev pub Fixed : Operand → Type 0
+  Fixed a = (ρ₀ ρ : Regs) → Same ρ₀ ρ → operand ρ a ≡ operand ρ₀ a
+
+  abbrev pub KeptBase : Base → Type 0
+  KeptBase (Base.Reg r) = Kept r.id
+  KeptBase Base.Area = Unit {0}
+
+  abbrev pub KeptIndex : Index → Type 0
+  KeptIndex (Index.Scaled r k) = Kept r.id
+  KeptIndex Index.None = Unit {0}
+
+  abbrev pub Sourced : Source → Type 0
+  Sourced (loaded from d) = Steps from × (d.id ≢ l.at.id) × (d.id ≢ l.phi.id) × (d.id ≢ l.sum.id)
+  Sourced (byte v) = Fixed v × OneByte l.w v
+  Sourced (again from d) =
+      (KeptBase from.base × KeptIndex from.index × (l.w ≡ Width.W8))
+      × (d.id ≢ l.at.id)
+      × (d.id ≢ l.phi.id)
+      × (d.id ≢ l.sum.id)
+
+  pub record Sound : Type 0 where
+    pub source : Sourced l.source
+    pub to : Steps l.to
+    pub end : Fixed l.end
+    pub at_phi : l.at.id ≢ l.phi.id
+    pub at_sum : l.at.id ≢ l.sum.id
+    pub phi-sum : l.phi.id ≢ l.sum.id

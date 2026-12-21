@@ -1,0 +1,165 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Shows an error in its source.
+
+use crate::messages;
+use base::{ItemId, SourceFile, Span, checked};
+use driver::{Diagnostic, Session};
+use syntax::TokenKind;
+
+pub fn errors(session: &Session, errors: &[Diagnostic]) -> String {
+    let mut report = String::new();
+    for found in errors.iter().take(limits::MAX_PRINTED_ERRORS) {
+        report.push_str(&error(session, found));
+    }
+    with_count(&report, errors.len())
+}
+
+/// An error in what a macro wrote is shown there, and then at each call that led to it.
+fn error(session: &Session, found: &Diagnostic) -> String {
+    let mut text = format!(
+        "error: {}\n",
+        messages::error_about(found.error(), found.name())
+    );
+    let mut note = None;
+    for &(module, span) in found.in_macros() {
+        text.push_str(&excerpt_in(session, module, span, note));
+        note = Some("in the macro call");
+    }
+    text.push_str(&excerpt_in(session, found.module(), found.span(), note));
+
+    text.push_str(&note_at(session, found, found.error().borrow(), "the borrow is"));
+    text.push_str(&note_at(session, found, found.error().earlier_move(), "the move is"));
+    if !found.imports().is_empty() {
+        text.push_str(&format!("note: you may mean `{}`\n", found.imports().join("` or `")));
+    }
+    if let Some(value) = found.error().lost()
+        && value.start() != found.span().start()
+    {
+        text.push_str(&excerpt_in(session, found.module(), value, Some("the value is")));
+    }
+    text.push('\n');
+    text
+}
+
+/// It is empty if the span overlaps the error's own.
+fn note_at(session: &Session, found: &Diagnostic, span: Option<Span>, words: &str) -> String {
+    match span {
+        Some(other) if are_apart(other, found.span()) => excerpt_in(
+            session,
+            found.module(),
+            other,
+            Some(words),
+        ),
+        _ => String::new(),
+    }
+}
+
+fn are_apart(this: Span, that: Span) -> bool {
+    this.start().saturating_add(this.len()) <= that.start()
+        || that.start().saturating_add(that.len()) <= this.start()
+}
+
+fn excerpt_in(session: &Session, id: ItemId, span: Span, note: Option<&str>) -> String {
+    match session.modules().iter().find(|it| it.id() == id) {
+        Some(module) => {
+            let (source, shown) = module.shown(span);
+            excerpt(module.path(), source, shown, note)
+        }
+        None => String::new(),
+    }
+}
+
+pub fn with_count(report: &str, count: usize) -> String {
+    let noun = if count == 1 { "error" } else { "errors" };
+    format!("{report}found {count} {noun}")
+}
+
+/// An empty span at an item's start stands for that item, which its header shows best.
+pub fn diagnostic(path: &str, source: &SourceFile, span: Span, message: &str) -> String {
+    let shown = match source.as_str().as_bytes().get(span.start() as usize..) {
+        Some(item) if span.len() == 0 => Span::new(
+            span.start()
+                .saturating_add(checked::to_u32(attributes_len(item))),
+            0,
+        ),
+        _ => span,
+    };
+    format!("error: {message}\n{}\n", excerpt(path, source, shown, None))
+}
+
+/// The length of the attributes that the text starts with, up to the next token.
+fn attributes_len(text: &[u8]) -> usize {
+    let (mut len, mut depth) = (0usize, 0usize);
+    while let Some(rest) = text.get(len..)
+        && (depth > 0 || rest.starts_with(b"#["))
+    {
+        let (kind, size) = match depth {
+            0 => (TokenKind::OpenBracket, "#[".len()),
+            _ => syntax::first_token(rest),
+        };
+        match kind {
+            TokenKind::OpenBracket => depth = depth.saturating_add(1),
+            TokenKind::CloseBracket => depth = depth.saturating_sub(1),
+            TokenKind::End => return 0,
+            _ => {}
+        }
+        let trivia = syntax::trivia_len(rest.get(size..).unwrap_or(&[]));
+        len = len.saturating_add(size).saturating_add(trivia);
+    }
+    len
+}
+
+/// Where a span is, and its first line, underlined. Only an error's own place has an arrow.
+fn excerpt(path: &str, source: &SourceFile, span: Span, note: Option<&str>) -> String {
+    let line = source.line(0, span);
+    let column = source.column(0, span);
+    let text = printable(
+        source
+            .as_str()
+            .lines()
+            .nth(line.saturating_sub(1))
+            .unwrap_or(""),
+    );
+
+    let margin = " ".repeat(line.to_string().len());
+    let lead = match note {
+        Some(words) => format!("note: {words} at"),
+        None => format!("{margin}-->"),
+    };
+    let underline = underline(&text, column, span.len());
+    format!(
+        "{lead} {path}:{line}:{column}\n\
+         {margin} |\n\
+         {line} | {text}\n\
+         {margin} | {underline}\n"
+    )
+}
+
+/// A terminal would act on a control character, so each becomes a space of as many bytes.
+pub fn printable(line: &str) -> String {
+    let mut text = String::with_capacity(line.len());
+    for it in line.chars() {
+        text.push(match it as u32 {
+            0..=0x1f | 0x7f => ' ',
+            0x80..=0x9f => '\u{a0}',
+            _ => it,
+        });
+    }
+    text
+}
+
+/// It covers this many bytes of a line, or the rest of it.
+fn underline(line: &str, column: usize, bytes: u32) -> String {
+    let indent = column.saturating_sub(1);
+    let (mut width, mut covered) = (0usize, 0usize);
+    for it in line.chars().skip(indent) {
+        if covered < bytes as usize {
+            covered = covered.saturating_add(it.len_utf8());
+            width = width.saturating_add(1);
+        }
+    }
+    format!("{}{}", " ".repeat(indent), "^".repeat(width.max(1)))
+}

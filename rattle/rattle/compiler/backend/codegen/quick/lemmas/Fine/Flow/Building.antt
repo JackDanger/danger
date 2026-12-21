@@ -1,0 +1,350 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The flow under each change of the builder's tables.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Flow use
+    Flow, Flows, FlowsIn, IsJump, MayJump, Running, closing, entering, opening, written
+from Rattle.flat.specs.Internal.Shape use has_label
+from Rattle.flat.specs.Lemmas.Fine.Flow.Adding use
+    Appends, Thins, bound_is_inside, closes_unused, is_jump, jump_is_inside, opens_unnamed, reopens,
+    same_open, thins_flow
+from Rattle.flat.specs.Lemmas.Fine.Flow.Control use
+    enters_loop, jumps_flow, leaves_loop, places_label
+from Rattle.flat.specs.Open use marker, unaimed
+from Rattle.flat.types use builder-Target as Target
+from Rattle.flat_ir.specs.Program use is_jump_to, nothing
+from Rattle.flat_ir.types use Kind, Op
+from RattleLists.Cases use by_test
+from RattleLists.Elements use or_is
+from RattleLists.Ends use length_next
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use
+    get_elem?, get_or, get_or-append, get_or-replicate, get_or-set-ne, get_or-set_same, length,
+    length-replicate, length-set, replicate, set
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+appended : (ops : List Op) (op : Op) (at : ℕ)
+    → get_or (ops ++ [ op ]) at nothing ≡ cond (eqb at (length ops)) op (get_or ops at nothing)
+appended [] _ zero = refl
+appended [] _ (suc at) = let apart : eqb (suc at) 0 ≡ false = grind_qf only in rw apart refl
+appended (_ ∷ rest) _ zero =
+    let apart : eqb 0 (suc (length rest)) ≡ false = grind_qf only in rw apart refl
+appended (_ ∷ rest) op (suc at) =
+    let same : eqb (suc at) (suc (length rest)) ≡ eqb at (length rest) = grind_qf only in
+    rw same (appended rest op at)
+
+appends : (ops : List Op) (targets : List Target) (op : Op) (it : Target)
+    → op.c < length targets
+    → Appends (written ops targets) (written (ops ++ [ op ]) (set targets op.c it)) op
+appends ops targets op it exists = record {
+  ops = appended ops op;
+  sizes = (length_next ops op, length-set targets op.c it);
+  exists = exists;
+  targets = λ label other.
+      rw (get_or-set-ne targets op.c label it unaimed λ same. other (sym same)) (refl, refl);
+}
+
+appends_only : (ops : List Op) (targets : List Target) (op : Op)
+    → op.c < length targets
+    → Appends (written ops targets) (written (ops ++ [ op ]) targets) op
+appends_only ops _ op exists = record {
+  ops = appended ops op;
+  sizes = (length_next ops op, refl);
+  exists = exists;
+  targets = λ _ _. (refl, refl);
+}
+
+mod _ (ops : List Op) (targets : List Target) (flow : Flow) where
+  pub pushes_plain : (op : Op)
+      → has_label op.kind ≡ false
+      → Flows ops targets flow
+      → Flows (ops ++ [ op ]) targets flow
+  unfolding Flows
+  pushes_plain op plain was =
+      let early : (at : ℕ) → at < length ops → eqb at (length ops) ≡ false =
+        λ _ inside. grind_qf only inside in
+      thins_flow {old = written ops targets} {new = written (ops ++ [ op ]) targets}
+        (record {
+          were_there = λ at named.
+              by_test (eqb at (length ops))
+                (λ last. absurd (cc only (plain, rw (appended ops op at, last) at named)))
+                λ other. rw (appended ops op at, other) refl;
+          stay = λ at named _. rw (appended ops op at, early at (was.are_inside at named).0) refl;
+          sizes = omega only (length_next ops op);
+          targets = λ _ _. (refl, refl);
+        })
+        flow was
+
+  drops_jump : (at : ℕ) (op : Op)
+      → (get_or ops at nothing ≡ op) × (op.kind ≡ Kind.Jump) × (at < length ops)
+      → Thins
+          (written ops targets)
+          (written (set ops at (record op { kind = Kind.Nothing })) targets)
+  drops_jump at op (found, kind, inside) =
+      let dropped = record op { kind = Kind.Nothing } in
+      record {
+        were_there = λ other named.
+            by_test (eqb at other)
+              (λ own.
+                let same : other ≡ at = grind_qf only own in
+                absurd
+                  (cc only (rw (same, get_or-set_same ops at dropped nothing inside) at named)))
+              λ apart. get_or-set-ne ops at other dropped nothing (grind_qf only apart);
+        stay = λ other _ stays.
+            get_or-set-ne ops at other dropped nothing
+              λ same. cc only (rw (← same, found, kind) at stays);
+        sizes = omega only (length-set ops at dropped);
+        targets = λ _ _. (refl, refl);
+      }
+
+  pub adds_label :
+      Flows ops targets flow
+      → Flows ops (targets ++ [ unaimed ]) flow
+        × ((is_unused : Bool)
+            → Flows ops
+                (targets ++ [ unaimed ])
+                (opening (length targets) (length ops) is_unused flow))
+  unfolding Flows
+  adds_label was =
+      let label = length targets in
+      let now =
+        thins_flow {old = written ops targets} {new = written ops (targets ++ [ unaimed ])}
+          (record {
+            were_there = λ _ _. refl;
+            stay = λ _ _ _. refl;
+            sizes = omega only (length_next targets unaimed);
+            targets = λ other inside.
+                rw (get_or-append targets [ unaimed ] unaimed other inside) (refl, refl);
+          })
+          flow was in
+      (now,
+        λ is_unused.
+          opens_unnamed label is_unused (omega only (length_next targets unaimed),
+              rw (last targets) refl, rw (last targets) refl)
+            (λ at is_it. omega only (jump_is_inside was label at is_it),
+              λ at bound. omega only (bound_is_inside was label at bound))
+            now)
+    where
+      last : (list : List Target) → get_or (list ++ [ unaimed ]) (length list) unaimed ≡ unaimed
+      last [] = refl
+      last (_ ∷ rest) = last rest
+
+  pub aims : (op : Op) (old new : Target)
+      → is_jump_to op.c op ≡ true
+      → (get_elem? targets op.c ≡ some old) × (op.c < length targets)
+      → (new.jumps ≡ (old.jumps + 1) % 2 ^ 32) × (suc (length ops) < 2 ^ 32)
+      → new.first ≤ length ops
+      → MayJump flow op.c
+      → Flows ops targets flow
+      → Flows (ops ++ [ op ]) (set targets op.c new) flow
+  unfolding Flows
+  aims op old new is_jump (found, exists) counted aimed may was =
+      jumps_flow (appends ops targets op new exists) was is_jump may
+        (rw (get_or-set_same targets op.c new unaimed exists, or_is targets op.c unaimed found)
+          λ few. omega only (few, counted))
+        (rw (get_or-set_same targets op.c new unaimed exists) (omega only (aimed, counted.1)))
+
+  pub enters : (label : ℕ) (it : Target)
+      → (label < length targets) × (it.first < 2 ^ 32 - 1)
+      → (flow.is_open label ≡ true) × ((from : ℕ) → ¬ IsJump (written ops targets) label from)
+      → Flows ops targets flow
+      → Flows
+          (ops ++ [ marker Kind.Loop label ])
+          (set targets label it)
+          (entering label (length ops) flow)
+  unfolding Flows
+  enters label it (exists, aimed) (is_open, unused) was =
+      enters_loop was (appends ops targets (marker Kind.Loop label) it exists)
+        (rw (get_or-set_same targets label it unaimed exists) aimed) is_open unused
+
+  pub leaves : (label start : ℕ) (outer : List Running)
+      → label < length targets
+      → flow.loops ≡ record { label = label; start = start } ∷ outer
+      → Flows ops targets flow
+      → Flows (ops ++ [ marker Kind.EndLoop label ]) targets (record flow { loops = outer })
+  unfolding Flows
+  leaves label start outer exists top was =
+      leaves_loop was start outer (appends_only ops targets (marker Kind.EndLoop label) exists) refl
+        top
+
+  mod _ (label : ℕ) (is_open : flow.is_open label ≡ true) where
+    abbrev AreInside : List Op → Type 0
+    AreInside code =
+        (it : Running) (from : ℕ)
+        → IsIn it flow.loops
+        → IsJump (written code targets) label from
+        → it.start < from
+
+    pub places :
+        AreInside ops
+        → Flows ops targets flow
+        → Flows (ops ++ [ marker Kind.Label label ]) targets (closing label flow)
+    unfolding Flows
+    places inside was =
+        places_label was
+          (appends_only ops targets (marker Kind.Label label) (was.are_open label is_open).exists)
+          refl is_open inside
+
+    pub is_ignored : (it : Target) (at : ℕ)
+        → get_elem? targets label ≡ some it
+        → flow.is_unused label ≡ true
+        → Flows ops targets flow
+        → (it.jumps ≡ 0) × ¬ IsJump (written ops targets) label at
+    unfolding Flows
+    is_ignored _ at found unused was =
+        let own = was.are_open label is_open in
+        let none = (own.if_unused unused).1 in
+        (rw (or_is targets label unaimed found) at none,
+          λ is_it. omega only (none, (own.counts at is_it).1))
+
+    pub places_nothing : (it : Target)
+        → (get_elem? targets label ≡ some it) × (it.jumps ≡ 0)
+        → Flows ops targets flow
+        → Flows ops targets (closing label flow)
+    unfolding Flows
+    places_nothing it (found, none) was =
+        closes_unused label
+          (λ from is_it.
+            let counted = ((was.are_open label is_open).counts from is_it).1 in
+            omega only (none, rw (or_is targets label unaimed found) at counted))
+          was
+
+    mod _ (at : ℕ) (op : Op)
+        (last : (get_or ops at nothing ≡ op) × (op.kind ≡ Kind.Jump) × (at < length ops)) where
+      abbrev dropped : List Op
+      dropped = set ops at (record op { kind = Kind.Nothing })
+
+      was_jump : (from : ℕ)
+          → IsJump (written dropped targets) label from
+          → ¬ (from ≡ at) × IsJump (written ops targets) label from
+      was_jump from is_it =
+          let apart : ¬ (from ≡ at) =
+            λ same. cc only (rw (same, get_or-set_same ops at _ nothing last.2) at is_it) in
+          (apart, rw (get_or-set-ne ops at from _ nothing λ same. apart (sym same)) at is_it)
+
+      pub drops :
+          AreInside ops → Flows ops targets flow → Flows dropped targets flow × AreInside dropped
+      unfolding Flows
+      drops inside was = (thins_flow (drops_jump at op last) flow was,
+          λ it from listed is_it. inside it from listed (was_jump from is_it).1)
+
+      pub drops_only : (it : Target)
+          → (get_elem? targets label ≡ some it) × (it.jumps ≡ 1) × (op.c ≡ label)
+          → Flows ops targets flow
+          → Flows dropped targets (closing label flow)
+      unfolding Flows
+      drops_only it (found, one, names) was =
+          let is_jump : IsJump (written ops targets) label at =
+            rw (last.0, last.1, names) (grind_qf only) in
+          let only = ((was.are_open label is_open).counts at is_jump).2 in
+          closes_unused label
+            (λ from is_it.
+              let (apart, early) = was_jump from is_it in
+              apart (only (rw (or_is targets label unaimed found) one) from early))
+            (thins_flow (drops_jump at op last) flow was)
+
+  -- ## What a caller may know
+
+  pub forgets : (label : ℕ)
+      → ((from : ℕ) → ¬ IsJump (written ops targets) label from)
+      → Flows ops targets flow
+      → Flows ops targets (closing label flow)
+  unfolding Flows
+  forgets = closes_unused
+
+  pub flows_in : Flows ops targets flow → FlowsIn (written ops targets) flow
+  unfolding Flows
+  flows_in was = was
+
+  pub starts_before :
+      Flows ops targets flow → (it : Running) → IsIn it flow.loops → it.start < length ops
+  unfolding Flows
+  starts_before was it listed =
+      (bound_is_inside was it.label it.start (inr (was.are_running it listed).0)).0
+
+  pub jumps_are_late : (label from : ℕ)
+      → Flows ops targets flow
+      → flow.is_open label ≡ true
+      → IsJump (written ops targets) label from
+      → (flow.since label ≤ from) × (from < length ops)
+  unfolding Flows
+  jumps_are_late label from was is_open is_it =
+      (((was.are_open label is_open).counts from is_it).0, (jump_is_inside was label from is_it).0)
+
+  pub open_exists :
+      (label : ℕ) → Flows ops targets flow → flow.is_open label ≡ true → label < length targets
+  unfolding Flows
+  open_exists label was is_open = (was.are_open label is_open).exists
+
+  -- The same labels are open.
+  pub same_flow : (now : Flow)
+      → now.loops ≡ flow.loops
+      → ((label : ℕ)
+          → label < length targets
+          → (now.is_open label ≡ flow.is_open label)
+            × (flow.is_open label ≡ true
+                → (now.since label ≡ flow.since label)
+                  × (now.is_unused label ≡ true → flow.is_unused label ≡ true)))
+      → ((label : ℕ) → now.is_open label ≡ true → label < length targets)
+      → Flows ops targets flow
+      → Flows ops targets now
+  unfolding Flows
+  same_flow now loops same exist was = rw (ap (λ list. record now { loops = list }) loops) (
+      reopens was now.is_open now.since now.is_unused
+        (λ label is_open.
+          let (opened, since) = same label (exist label is_open) in
+          let was_open = sym opened ∙ is_open in
+          same_open label (since was_open).0 (since was_open).1 (was.are_open label was_open))
+        λ label _ _ is_open. (same label (was.are_open label is_open).exists).0 ∙ is_open)
+
+pub begins : (first : Op) (labels : ℕ) (flow : Flow)
+    → has_label first.kind ≡ false
+    → flow.loops ≡ []
+    → ((label : ℕ) → flow.is_open label ≡ true → (label < labels) × (flow.since label ≡ 0))
+    → Flows [ first ] (replicate labels unaimed) flow
+unfolding Flows
+begins first labels flow plain no_loops opened = pushes_plain [] _ flow first plain (
+    is_empty (replicate labels unaimed) λ label is_open.
+      let (exists, since) = opened label is_open in
+      (rw (length-replicate labels unaimed) exists, since,
+        get_or-replicate unaimed unaimed labels exists))
+  where
+    is_empty : (targets : List Target)
+        → ((label : ℕ)
+            → flow.is_open label ≡ true
+            → (label < length targets)
+              × (flow.since label ≡ 0)
+              × (get_or targets label unaimed ≡ unaimed))
+        → Flows [] targets flow
+    is_empty _ each = record {
+      are_inside = λ _ never. absurd (cc only never);
+      are_open = λ label is_open.
+          let (exists, since, none) = each label is_open in
+          record {
+            exists = exists;
+            is_free = λ _. elim [ inl never ↦ cc only never | inr never ↦ cc only never ];
+            is_past = omega only since;
+            is_few = rw none (omega only);
+            if_unused = λ _. rw none (refl, refl);
+            counts = λ _ never. absurd (cc only never);
+          };
+      binds_once =
+          λ _ _ _. elim [ inl never ↦ absurd (cc only never) | inr never ↦ absurd (cc only never) ];
+      will_land = λ _ _ never. absurd (cc only never);
+      go_forward = λ _ _ _ never. absurd (cc only never);
+      stay_inside = λ _ _ _ never. absurd (cc only never);
+      one_way_in = λ _ _ _ _ _ never. absurd (cc only never);
+      are_running = rw no_loops λ _ never. absurd never;
+      are_aimed = rw no_loops λ _ never. absurd never;
+      are_nested = rw no_loops tt;
+      will_end = λ _ _ never. absurd (cc only never);
+      ends_once = λ _ _ never. absurd (cc only never);
+      nest = λ _ _ _ _ _ _ never. absurd (cc only never);
+    }

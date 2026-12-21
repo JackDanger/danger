@@ -1,0 +1,590 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The operators on words give the words of MIR's results. They agree with those of `compiler/backend/codegen/baseline`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use
+    is_negative, magnitude, negate, negate_if, signed_div, signed_rem, wrap
+from Rattle.assembler_theory.specs.Lemmas.Words use sar-eq
+from Rattle.flat.specs.Internal.Scalars use
+    IsWordOf, combined, compared, condition_of, divided, fact_for, in_mode, is_comparison,
+    is_covered, on_words, shifted, span, tested, type_for, word_is, wraps_at_most
+use Rattle.flat.specs.Internal.Types
+from Rattle.flat.specs.Lemmas.Readers.Operating.Sizes use
+    IsHalf, IsIn, IsShort, Sizes, Spans, extended, fits_span, is_in, is_short, short, sizes, whole
+from Rattle.flat_ir.specs.Operators use width_of
+from Rattle.mid.specs.Ops use bin, compare, div
+from Rattle.mid.types use BinOp, DivOp
+from Rattle.mir.specs.Meaning use binary_op_of, mode_of
+from Rattle.mir.types use operator-BinaryOp as BinaryOp, operator-Mode as Mode
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use unless_none, when_true
+from Rattle.o3_tracking.specs.Numbers use UnlessNone, provenance_of
+from Rattle.x64_refinement.specs.Internal.Codegen use has_sign
+from Rattle.x64_refinement.specs.Internal.Frame use Scalar, a_bool, a_float, an_int
+from Rattle.x64_refinement.specs.Internal.Number.Scalar use IsCompiled, may_wrap
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use
+    CanDivide, quotient, remainder, shift_right
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use
+    CanApply, IsWordKind, binary_agrees, binary_word, extend_when, operator_word
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    IsWordSized, cond_found, int_is_scalar, represents_word, scalar_of, scalar_of_int
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use
+    eqb_ℤ, modulo, neg_ℤ, negsuc, negsuc as IntN-negsuc, pos, pos as IntN-pos, ℤ, ℤ as IntN-ℤ,
+    ◌%ℤ◌ as rem_z, ◌/ℤ◌ as quot_z
+use RattleLanguage.Operators as Mir
+from RattleLanguage.Operators use binary_value, exact, int_binary, is_shift
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+use RattleLanguage.Syntax
+from RattleLanguage.Value use Value, eqb_IntTy, fits, no_provenance, width
+from RattleLemmas.Integers use extent
+from RattleLemmas.Widths use of_ℤ, to_ℤ, w128, w64
+from RattleLemmas.Words use divide, divide_signed, sign_extend
+from native.Bool use eqb, ltb
+from native.Nat use div-le_of_le-mul, div-le_self, mod-eq_of_lt, mod-le, mod-mul-mod, mul-mod
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## On numbers
+
+abbrev IsWide : ℕ → Type 0
+IsWide bytes = (bytes ≡ 4) ⊎ (bytes ≡ 8)
+
+wide_span : {kind : Scalar} {signed : Bool} {computed compared : ℕ}
+    → Spans kind signed computed compared
+    → IsWide computed
+wide_span (short widths _) = inl widths.1
+wide_span (extended widths _) = inr widths.1
+wide_span (whole widths) = inr widths.0
+
+mod _ (bytes x y : ℕ) (words : (x < 2 ^ 64) × (y < 2 ^ 64)) where
+  unfolding bin
+
+  sum : IsWide bytes → combined bytes x y BinOp.Add ≡ wrap (x + y + 0) % 256 ^ bytes
+  sum (inl four) = rw four (omega only)
+  sum (inr eight) = rw eight (omega only)
+
+  difference : IsWide bytes → combined bytes x y BinOp.Sub ≡ wrap (x + negate (y + 0)) % 256 ^ bytes
+  difference (inl four) = rw four (omega only words)
+  difference (inr eight) = rw eight (omega only words)
+
+  product : IsWide bytes → combined bytes x y BinOp.Mul ≡ wrap (x * y) % 256 ^ bytes
+  product (inl four) = rw four (omega only (mul-mod x y (2 ^ 32)))
+  product (inr eight) = rw eight (omega only (mul-mod x y (2 ^ 64)))
+
+  mod _ (few : y < 8 * bytes) where
+    raised : IsWide bytes → shifted bytes x y BinOp.Shl ≡ wrap (x * 2 ^ (y % 64)) % 256 ^ bytes
+    raised (inl four) =
+        let count : y % 256 % 32 ≡ y % 64 = omega only (few, four) in
+        rw four (rw count (omega only (mod-mul-mod x (2 ^ (y % 64)) (2 ^ 32))))
+    raised (inr eight) =
+        let count : y % 256 % 64 ≡ y % 64 = omega only in
+        rw eight (rw count (omega only (mod-mul-mod x (2 ^ (y % 64)) (2 ^ 64))))
+
+    lowered : IsWide bytes → x < 256 ^ bytes → shifted bytes x y BinOp.Shr ≡ x / 2 ^ (y % 64)
+    lowered (inl four) fits =
+        let count : y % 256 % 32 ≡ y % 64 = omega only (few, four) in
+        rw (mod-eq_of_lt fits, four) (rw count)
+    lowered (inr eight) fits =
+        let count : y % 256 % 64 ≡ y % 64 = omega only in rw (mod-eq_of_lt fits, eight) (rw count)
+
+  lowered_with_sign : shifted 8 x y BinOp.Sar ≡ shift_right true x (y % 64)
+  lowered_with_sign =
+      let count : y % 256 % 64 ≡ y % 64 = omega only in
+      rw (mod-eq_of_lt words.0, count) (sar-eq x (y % 64))
+
+  mod _ (fit : (x < 256 ^ bytes) × (y < 256 ^ bytes)) where
+    is_inside : ltb x (256 ^ bytes) && ltb y (256 ^ bytes) ≡ true
+    is_inside = grind_qf only fit
+
+    divides :
+        IsWide bytes
+        → ¬ (y ≡ 0)
+        → (divided bytes x y DivOp.Div ≡ some (x / y))
+          × (divided bytes x y DivOp.Rem ≡ some (x % y))
+    unfolding div divide
+    divides (inl four) is_some =
+        rw is_inside (rw four (grind_qf only (is_some, rw four at fit.0, div-le_self x y)))
+    divides (inr eight) is_some =
+        rw is_inside (rw eight (grind_qf only (is_some, words, div-le_self x y)))
+
+-- These follow the assembler's proof that its signed division is x86's.
+negated : (n : ℕ)
+    → n ≤ 2 ^ 63
+    → (of_ℤ w64 (neg_ℤ (IntN-pos n)) ≡ negate n) × (extent (neg_ℤ (IntN-pos n)) < 2 ^ 63)
+negated zero _ = (refl, omega)
+negated (suc n) is_small = omega
+
+abbrev is_below_zero : IntN-ℤ → Bool
+is_below_zero (IntN-pos _) = false
+is_below_zero (IntN-negsuc _) = true
+
+abbrev size_of : IntN-ℤ → ℕ
+size_of (IntN-pos n) = n
+size_of (IntN-negsuc n) = suc n
+
+small_quotient : (a b : ℕ) → a ≤ 2 ^ 63 → 0 < b → (a ≡ 2 ^ 63 → ¬ (b ≡ 1)) → a / b < 2 ^ 63
+small_quotient a b is_small is_some no_overflow =
+    by_test (eqb b 1) (λ is_one. grind_qf (div-le_self a b))
+      λ is_more.
+        omega (div-le_of_le-mul b {m = a} {n = 2 ^ 62} (grind_qf only (is_more, is_some, is_small)))
+
+by_signs : (x y : IntN-ℤ)
+    → (extent x < 2 ^ 63) × (extent y < 2 ^ 63)
+    → (x ≡ IntN-negsuc (2 ^ 63 - 1) → ¬ (y ≡ IntN-negsuc 0))
+    → (extent (quot_z x y) < 2 ^ 63)
+      × (of_ℤ w64 (quot_z x y)
+          ≡ negate_if (is_below_zero x) (negate_if (is_below_zero y) (size_of x / size_of y)))
+      × (of_ℤ w64 (rem_z x y) ≡ negate_if (is_below_zero x) (size_of x % size_of y))
+by_signs (IntN-pos a) (IntN-pos b) fit _ = (omega (div-le_self a b), refl, refl)
+by_signs (IntN-pos a) (IntN-negsuc b) fit _ =
+    let q = negated (a / suc b) (omega (div-le_self a (suc b))) in (q.1, q.0, refl)
+by_signs (IntN-negsuc a) (IntN-pos b) fit _ =
+    let q = negated (suc a / b) (omega (div-le_self (suc a) b)) in
+    (q.1, q.0, (negated (suc a % b) (omega (mod-le (suc a) b))).0)
+by_signs (IntN-negsuc a) (IntN-negsuc b) fit no_overflow =
+    let is_small = small_quotient (suc a) (suc b) omega omega grind_qf in
+    (is_small, omega only is_small, (negated (suc a % suc b) (omega (mod-le (suc a) (suc b)))).0)
+
+as_signed : (a : ℕ)
+    → a < 2 ^ 64
+    → ((is_below_zero (to_ℤ w64 a) ≡ is_negative a) × (size_of (to_ℤ w64 a) ≡ magnitude a))
+      × (extent (to_ℤ w64 a) < 2 ^ 63)
+      × (to_ℤ w128 (sign_extend w64 w128 a) ≡ to_ℤ w64 a)
+as_signed a is_word = grind_qf
+
+divides_with_sign : (x y : ℕ)
+    → (x < 2 ^ 64) × (y < 2 ^ 64)
+    → CanDivide true x y
+    → divide_signed w64 (sign_extend w64 w128 x) y ≡ some (signed_div x y, signed_rem x y)
+unfolding divide_signed signed_div signed_rem
+divides_with_sign x y words can =
+    let (left, left_fits, wider) = as_signed x words.0 in
+    let (right, right_fits, _) = as_signed y words.1 in
+    let found =
+      by_signs (to_ℤ w64 x) (to_ℤ w64 y) (left_fits, right_fits)
+        (grind_qf only (words, can.1 refl)) in
+    let passes : ltb 0 y && ltb (extent (quot_z (to_ℤ w64 x) (to_ℤ w64 y))) (2 ^ 63) ≡ true =
+      both (omega only can.0) found.0 in
+    rw (wider, passes, found.1, found.2, left.0, left.1, right.0, right.1)
+  where
+    both : {m n p q : ℕ} → m < n → p < q → ltb m n && ltb p q ≡ true
+    both first second = grind_qf only (first, second)
+
+abbrev Compares : (bytes : ℕ) (signed : Bool) (x y : ℕ) → Type 0
+Compares bytes signed x y =
+    (operator : BinaryOp)
+    → condition_of operator false < 16
+    → compared bytes x y (condition_of operator signed)
+      ≡ some (operator_word signed x y (binary_op_of operator))
+
+by_condition : (P : BinaryOp → Type 0)
+    → (P BinaryOp.Eq × P BinaryOp.Ne × P BinaryOp.Lt)
+      × (P BinaryOp.Le × P BinaryOp.Gt × P BinaryOp.Ge)
+    → (operator : BinaryOp) → condition_of operator false < 16
+    → P operator
+by_condition _ each BinaryOp.Eq _ = each.0.0
+by_condition _ each BinaryOp.Ne _ = each.0.1
+by_condition _ each BinaryOp.Lt _ = each.0.2
+by_condition _ each BinaryOp.Le _ = each.1.0
+by_condition _ each BinaryOp.Gt _ = each.1.1
+by_condition _ each BinaryOp.Ge _ = each.1.2
+by_condition _ _ _ never = absurd (omega only never)
+
+mod _ (x y : ℕ) where
+  unfolding compare
+
+  compares_short : (x < 2 ^ 32) × (y < 2 ^ 32) → Compares 4 false x y
+  compares_short small = by_condition _ ((ap some (grind_qf only small),
+        ap some (grind_qf only small), ap some (grind_qf only small)),
+      (ap some (grind_qf only small), ap some (grind_qf only small), ap some (grind_qf only small)))
+
+  compares_halves : IsHalf x × IsHalf y → Compares 4 true x y
+  compares_halves small = by_condition _ ((ap some (grind_qf only small),
+        ap some (grind_qf only small), ap some (grind_qf only small)),
+      (ap some (grind_qf only small), ap some (grind_qf only small), ap some (grind_qf only small)))
+
+  compares_words : (signed : Bool) → (x < 2 ^ 64) × (y < 2 ^ 64) → Compares 8 signed x y
+  compares_words true small = by_condition _ ((ap some (grind_qf only small),
+        ap some (grind_qf only small), ap some (grind_qf only small)),
+      (ap some (grind_qf only small), ap some (grind_qf only small), ap some (grind_qf only small)))
+  compares_words false small = by_condition _ ((ap some (grind_qf only small),
+        ap some (grind_qf only small), ap some (grind_qf only small)),
+      (ap some (grind_qf only small), ap some (grind_qf only small), ap some (grind_qf only small)))
+
+-- What MIR asks of the operands, and says of the result.
+record Sides (kind : Scalar) (operator : BinaryOp) (x y : ℕ) : Type 0 where
+  left : IsIn kind x
+  is_word : y < 2 ^ 64
+  right : is_shift (binary_op_of operator) ≡ false → IsIn kind y
+  count : is_shift (binary_op_of operator) ≡ true → y < 8 * (type_for kind).size
+  result :
+      condition_of operator false ≡ 16 → IsIn kind (binary_word kind x y (binary_op_of operator))
+  applies : CanApply (has_sign kind) x y (binary_op_of operator)
+
+mod _ (kind : Scalar) (is_so : IsShort kind) (x y : ℕ) where
+  abbrev bytes : ℕ
+  bytes = span (type_for kind)
+
+  size : Sizes kind
+  size = sizes kind is_so
+
+  wide : IsWide bytes
+  wide = wide_span size.spans
+
+  in_either_mode : (mode : Mode) (n : ℕ)
+      → let wraps = may_wrap (Syntax.add (mode_of mode)) in
+        wraps_at_most mode ≡ true
+        → IsIn kind (extend_when wraps kind (wrap n))
+        → in_mode (type_for kind) mode (wrap n % 256 ^ bytes)
+          ≡ some (extend_when wraps kind (wrap n))
+  in_either_mode Mode.Strict n _ it = ap some (mod-eq_of_lt (fits_span kind _ is_so it))
+  in_either_mode Mode.Wrapping n _ _ =
+      ap some (size.reads_low (wrap n) ∙ size.widens (wrap n) (omega only))
+  in_either_mode _ _ never _ = absurd (cc only never)
+
+  both_fit : IsIn kind x → IsIn kind y → (x < 256 ^ bytes) × (y < 256 ^ bytes)
+  both_fit left right = (fits_span kind x is_so left, fits_span kind y is_so right)
+
+  bitwise : (operator : BinOp) (f : ℕ → ℕ → ℕ)
+      → ((a b : ℕ) → bin operator (width_of bytes) a b ≡ f a b)
+      → IsIn kind x × IsIn kind y
+      → some (combined bytes x y operator) ≡ some (f x y)
+  bitwise _ _ same (left, right) =
+      let fit = both_fit left right in rw (mod-eq_of_lt fit.0, mod-eq_of_lt fit.1, same x y)
+
+  dividing :
+      IsIn kind x × IsIn kind y
+      → (signed : Bool) → has_sign kind ≡ signed
+      → CanDivide signed x y
+      → (divided bytes x y (cond signed DivOp.SignedDiv DivOp.Div) ≡ some (quotient signed x y))
+        × (divided bytes x y (cond signed DivOp.SignedRem DivOp.Rem) ≡ some (remainder signed x y))
+  unfolding div
+  dividing (left, right) false _ can =
+      divides bytes x y (left.is_word, right.is_word) (both_fit left right) wide can.0
+  dividing (left, right) true signed can =
+      let words : (x < 2 ^ 64) × (y < 2 ^ 64) = (left.is_word, right.is_word) in
+      let inside = is_inside 8 x y words words in
+      let found = divides_with_sign x y words can in
+      let both : (divided 8 x y DivOp.SignedDiv ≡ some (signed_div x y))
+          × (divided 8 x y DivOp.SignedRem ≡ some (signed_rem x y)) =
+        (rw (inside, found), rw (inside, found)) in
+      rw (signed_span signed) both
+    where
+      signed_span : has_sign kind ≡ true → bytes ≡ 8
+      signed_span signed = rw (size.sign, signed) (grind_qf only)
+
+  comparing :
+      IsIn kind x × IsIn kind y
+      → (operator : BinaryOp) → condition_of operator false < 16
+      → compared
+          (tested (type_for kind))
+          x y
+          (condition_of operator (Types.is_signed (type_for kind).form))
+        ≡ some (operator_word (has_sign kind) x y (binary_op_of operator))
+  comparing (left, right) = rw size.sign (elim size.spans [
+    | short widths small ↦
+        rw (widths.0, widths.2) (compares_short x y (small x left, small y right))
+    | extended widths small ↦
+        rw (widths.0, widths.2) (compares_halves x y (small x left, small y right))
+    | whole widths ↦ rw widths.1 (compares_words x y _ (left.is_word, right.is_word))
+  ])
+
+  shifting_down :
+      IsIn kind x
+      → (y < 2 ^ 64) × (y < 8 * bytes)
+      → (signed : Bool) → has_sign kind ≡ signed
+      → shifted bytes x y (cond signed BinOp.Sar BinOp.Shr) ≡ shift_right signed x (y % 64)
+  shifting_down left (is_word, few) false _ =
+      lowered bytes x y (left.is_word, is_word) few wide (fits_span kind x is_so left)
+  shifting_down left (is_word, _) true signed =
+      let eight : bytes ≡ 8 = rw (size.sign, signed) (grind_qf only) in
+      rw eight (lowered_with_sign 8 x y (left.is_word, is_word))
+
+  same_word : (operator : BinaryOp)
+      → is_covered operator ≡ true
+      → Sides kind operator x y
+      → on_words (type_for kind) x y operator ≡ some (binary_word kind x y (binary_op_of operator))
+  unfolding bin
+  same_word (BinaryOp.Add mode) covered it =
+      ap (in_mode _ mode) (sum bytes x y (it.left.is_word, it.is_word) wide)
+      ∙ in_either_mode mode _ covered (it.result refl)
+  same_word (BinaryOp.Sub Mode.Strict) covered it =
+      ap some (difference bytes x y (it.left.is_word, it.is_word) wide)
+      ∙ in_either_mode Mode.Strict _ covered (it.result refl)
+  same_word (BinaryOp.Sub Mode.Wrapping) covered it =
+      ap (in_mode _ Mode.Wrapping) (difference bytes x y (it.left.is_word, it.is_word) wide)
+      ∙ in_either_mode Mode.Wrapping _ covered (it.result refl)
+  same_word (BinaryOp.Mul Mode.Strict) covered it =
+      ap some (product bytes x y (it.left.is_word, it.is_word) wide)
+      ∙ in_either_mode Mode.Strict _ covered (it.result refl)
+  same_word (BinaryOp.Mul Mode.Wrapping) covered it =
+      ap (in_mode _ Mode.Wrapping) (product bytes x y (it.left.is_word, it.is_word) wide)
+      ∙ in_either_mode Mode.Wrapping _ covered (it.result refl)
+  same_word (BinaryOp.Shl Mode.Strict) _ it =
+      ap (in_mode _ Mode.Wrapping) (
+        raised bytes x y (it.left.is_word, it.is_word) (omega only (it.count refl, size.is_within))
+          wide)
+      ∙ in_either_mode Mode.Wrapping _ refl (it.result refl)
+  same_word (BinaryOp.Shr Mode.Strict) _ it = ap some (
+      ap (λ signed. shifted bytes x y (cond signed BinOp.Sar BinOp.Shr)) size.sign
+      ∙ shifting_down it.left (it.is_word, omega only (it.count refl, size.is_within)) _ refl)
+  same_word (BinaryOp.Div Mode.Strict) _ it =
+      ap (λ signed. divided bytes x y (cond signed DivOp.SignedDiv DivOp.Div)) size.sign
+      ∙ (dividing (it.left, it.right refl) _ refl it.applies).0
+  same_word (BinaryOp.Rem Mode.Strict) _ it =
+      ap (λ signed. divided bytes x y (cond signed DivOp.SignedRem DivOp.Rem)) size.sign
+      ∙ (dividing (it.left, it.right refl) _ refl it.applies).1
+  same_word BinaryOp.BitAnd _ it = bitwise BinOp.And _ (λ _ _. refl) (it.left, it.right refl)
+  same_word BinaryOp.BitOr _ it = bitwise BinOp.Or _ (λ _ _. refl) (it.left, it.right refl)
+  same_word BinaryOp.BitXor _ it = bitwise BinOp.Xor _ (λ _ _. refl) (it.left, it.right refl)
+  same_word BinaryOp.Eq _ it = comparing (it.left, it.right refl) BinaryOp.Eq (omega only)
+  same_word BinaryOp.Ne _ it = comparing (it.left, it.right refl) BinaryOp.Ne (omega only)
+  same_word BinaryOp.Lt _ it = comparing (it.left, it.right refl) BinaryOp.Lt (omega only)
+  same_word BinaryOp.Le _ it = comparing (it.left, it.right refl) BinaryOp.Le (omega only)
+  same_word BinaryOp.Gt _ it = comparing (it.left, it.right refl) BinaryOp.Gt (omega only)
+  same_word BinaryOp.Ge _ it = comparing (it.left, it.right refl) BinaryOp.Ge (omega only)
+  same_word _ never _ = absurd (cc only never)
+
+-- ## On values
+
+is_compiled :
+    (operator : BinaryOp) → is_covered operator ≡ true → IsCompiled (binary_op_of operator)
+is_compiled (BinaryOp.Add Mode.Strict) _ = tt
+is_compiled (BinaryOp.Sub Mode.Strict) _ = tt
+is_compiled (BinaryOp.Mul Mode.Strict) _ = tt
+is_compiled (BinaryOp.Add Mode.Wrapping) _ = tt
+is_compiled (BinaryOp.Sub Mode.Wrapping) _ = tt
+is_compiled (BinaryOp.Mul Mode.Wrapping) _ = tt
+is_compiled (BinaryOp.Shl Mode.Strict) _ = tt
+is_compiled (BinaryOp.Shr Mode.Strict) _ = tt
+is_compiled (BinaryOp.Div Mode.Strict) _ = tt
+is_compiled (BinaryOp.Rem Mode.Strict) _ = tt
+is_compiled BinaryOp.BitAnd _ = tt
+is_compiled BinaryOp.BitOr _ = tt
+is_compiled BinaryOp.BitXor _ = tt
+is_compiled BinaryOp.Eq _ = tt
+is_compiled BinaryOp.Ne _ = tt
+is_compiled BinaryOp.Lt _ = tt
+is_compiled BinaryOp.Le _ = tt
+is_compiled BinaryOp.Gt _ = tt
+is_compiled BinaryOp.Ge _ = tt
+is_compiled _ never = absurd (cc only never)
+
+abbrev pub result_kind : BinaryOp → Scalar → Scalar
+result_kind operator kind = cond (is_comparison operator) a_bool kind
+
+abbrev pub IsPlain : Scalar → Value → Type 0
+IsPlain kind value = (scalar_of value ≡ some kind) × (provenance_of value ≡ no_provenance)
+
+-- The kinds of the second operand and of the result.
+record Kinds (kind : Scalar) (operator : BinaryOp) (b : Value) (y : ℕ) (value : Value)
+    : Type 0 where
+  right : is_shift (binary_op_of operator) ≡ false → scalar_of b ≡ some kind
+  count : is_shift (binary_op_of operator) ≡ true → y < 8 * (type_for kind).size
+  result : IsPlain (result_kind operator kind) value
+  is_word : fact_for b ≡ word_is
+
+mod _ (ty : Syntax.IntTy) (sized : IsWordSized ty) where
+  abbrev IsAlike : Value → Type 0
+  IsAlike = IsPlain (an_int ty)
+
+  alike : (n : ℤ) → IsAlike (Value.int ty n)
+  alike n = (int_is_scalar ty n sized, refl)
+
+  exact_kind : (n : ℤ) → UnlessNone IsAlike (exact ty n)
+  exact_kind n = when_true (UnlessNone IsAlike) tt (fits ty n) _ λ _. alike n
+
+  quotient_kind : (a b : ℤ) → UnlessNone IsAlike (Mir.quotient Syntax.strict ty a b)
+  quotient_kind a b =
+      by_test (eqb_ℤ b (pos 0)) (λ is_zero. rw is_zero tt) λ other. rw other (exact_kind _)
+
+  abbrev IsCount : ℤ → Value → Type 0
+  IsCount b _ = modulo b (2 ^ 64) < 8 * (width ty / 8)
+
+  is_count : (b : ℤ) (f : ℕ → ℤ) → UnlessNone (IsCount b) (Mir.shift Syntax.strict ty b f)
+  is_count (negsuc _) _ = tt
+  is_count (pos n) f =
+      when_true (UnlessNone (IsCount (pos n))) tt (ltb n (width ty)) _ λ few. grind_qf only few
+
+  shift_count : (operator : BinaryOp) (a b : ℤ)
+      → is_covered operator ≡ true
+      → is_shift (binary_op_of operator) ≡ true
+      → UnlessNone (IsCount b) (int_binary (binary_op_of operator) ty a b)
+  shift_count (BinaryOp.Shl Mode.Strict) _ b _ _ = is_count b _
+  shift_count (BinaryOp.Shr Mode.Strict) _ b _ _ = is_count b _
+  shift_count _ _ _ covered shifts = absurd (cc only (covered, shifts))
+
+  int_kind : (operator : BinaryOp) (a b : ℤ)
+      → is_covered operator ≡ true
+      → UnlessNone
+          (IsPlain (result_kind operator (an_int ty)))
+          (int_binary (binary_op_of operator) ty a b)
+  int_kind (BinaryOp.Add Mode.Strict) _ _ _ = exact_kind _
+  int_kind (BinaryOp.Sub Mode.Strict) _ _ _ = exact_kind _
+  int_kind (BinaryOp.Mul Mode.Strict) _ _ _ = exact_kind _
+  int_kind (BinaryOp.Add Mode.Wrapping) _ _ _ = alike _
+  int_kind (BinaryOp.Sub Mode.Wrapping) _ _ _ = alike _
+  int_kind (BinaryOp.Mul Mode.Wrapping) _ _ _ = alike _
+  int_kind (BinaryOp.Div Mode.Strict) a b _ = quotient_kind a b
+  int_kind (BinaryOp.Rem Mode.Strict) a b _ =
+      unless_none (UnlessNone IsAlike) tt (Mir.quotient Syntax.strict ty a b) _ λ _ _. alike _
+  int_kind BinaryOp.BitAnd _ _ _ = alike _
+  int_kind BinaryOp.BitOr _ _ _ = alike _
+  int_kind BinaryOp.BitXor _ _ _ = alike _
+  int_kind (BinaryOp.Shl Mode.Strict) _ (negsuc _) _ = tt
+  int_kind (BinaryOp.Shr Mode.Strict) _ (negsuc _) _ = tt
+  int_kind (BinaryOp.Shl Mode.Strict) _ (pos n) _ =
+      when_true (UnlessNone IsAlike) tt (ltb n (width ty)) _ λ _. alike _
+  int_kind (BinaryOp.Shr Mode.Strict) _ (pos n) _ =
+      when_true (UnlessNone IsAlike) tt (ltb n (width ty)) _ λ _. alike _
+  int_kind BinaryOp.Eq _ _ _ = (refl, refl)
+  int_kind BinaryOp.Ne _ _ _ = (refl, refl)
+  int_kind BinaryOp.Lt _ _ _ = (refl, refl)
+  int_kind BinaryOp.Le _ _ _ = (refl, refl)
+  int_kind BinaryOp.Gt _ _ _ = (refl, refl)
+  int_kind BinaryOp.Ge _ _ _ = (refl, refl)
+  int_kind _ _ _ never = absurd (cc only never)
+
+abbrev pub Differ : Value → Value → Type 0
+Differ (Value.int _ _) (Value.int _ _) = ⊥
+Differ (Value.bool _) (Value.bool _) = ⊥
+Differ (Value.ptr _) (Value.ptr _) = ⊥
+Differ (Value.float _ _) _ = ⊥
+Differ (Value.maybe_nan _ _) _ = ⊥
+Differ _ _ = Unit
+
+pub no_result :
+    (a b : Value) (operator : Syntax.BinaryOp) → Differ a b → binary_value operator a b ≡ none
+no_result (Value.int _ _) (Value.int _ _) _ never = absurd never
+no_result (Value.bool _) (Value.bool _) _ never = absurd never
+no_result (Value.ptr _) (Value.ptr _) _ never = absurd never
+no_result (Value.float _ _) _ _ never = absurd never
+no_result (Value.maybe_nan _ _) _ _ never = absurd never
+no_result _ (Value.float _ _) Syntax.copy_sign _ = refl
+no_result _ _ Syntax.copy_sign _ = refl
+no_result _ _ _ _ = refl
+
+bool_kind : (operator : BinaryOp) (a b : Bool)
+    → UnlessNone
+        (λ value. IsPlain a_bool value × (is_shift (binary_op_of operator) ≡ false))
+        (binary_value (binary_op_of operator) (Value.bool a) (Value.bool b))
+bool_kind BinaryOp.BitAnd _ _ = ((refl, refl), refl)
+bool_kind BinaryOp.BitOr _ _ = ((refl, refl), refl)
+bool_kind BinaryOp.BitXor _ _ = ((refl, refl), refl)
+bool_kind BinaryOp.BitNand _ _ = ((refl, refl), refl)
+bool_kind BinaryOp.Eq _ _ = ((refl, refl), refl)
+bool_kind BinaryOp.Ne _ _ = ((refl, refl), refl)
+bool_kind BinaryOp.Lt _ _ = ((refl, refl), refl)
+bool_kind BinaryOp.Le _ _ = ((refl, refl), refl)
+bool_kind BinaryOp.Gt _ _ = ((refl, refl), refl)
+bool_kind BinaryOp.Ge _ _ = ((refl, refl), refl)
+bool_kind _ _ _ = tt
+
+address_kind : (operator : BinaryOp) (a b : ℤ)
+    → is_covered operator ≡ true
+    → UnlessNone
+        (λ value.
+          IsPlain (result_kind operator (an_int Syntax.u64)) value
+          × (is_shift (binary_op_of operator) ≡ false))
+        (Mir.comparison (binary_op_of operator) a b)
+address_kind BinaryOp.Eq _ _ _ = ((refl, refl), refl)
+address_kind BinaryOp.Ne _ _ _ = ((refl, refl), refl)
+address_kind BinaryOp.Lt _ _ _ = ((refl, refl), refl)
+address_kind BinaryOp.Le _ _ _ = ((refl, refl), refl)
+address_kind BinaryOp.Gt _ _ _ = ((refl, refl), refl)
+address_kind BinaryOp.Ge _ _ _ = ((refl, refl), refl)
+address_kind BinaryOp.ThreeWay _ _ never = absurd (cc only never)
+address_kind _ _ _ _ = tt
+
+kinds : (a b value : Value) (operator : BinaryOp) (kind : Scalar) (y : ℕ)
+    → is_covered operator ≡ true
+    → (scalar_of a ≡ some kind) × IsWordKind kind
+    → IsWordOf y b
+    → binary_value (binary_op_of operator) a b ≡ some value
+    → Kinds kind operator b y value
+kinds (Value.int ty m) (Value.int other n) value operator kind y covered is_kind is_b found =
+    let (sized, same) = scalar_of_int ty m kind is_kind.0 in
+    let (passes, computed) =
+      cond_found (is_shift (binary_op_of operator) || eqb_IntTy ty other) _ found in
+    rw (← same) (record {
+      right = λ plainly.
+          rw (← eq_of_eqb_IntTy ty other (rw plainly at passes)) (int_is_scalar ty n sized);
+      count =
+          λ shifts. rw is_b.1 (rw computed at (shift_count ty sized operator m n covered shifts));
+      result = rw computed at (int_kind ty sized operator m n covered);
+      is_word = refl;
+    })
+kinds (Value.bool m) (Value.bool n) value operator kind y _ is_kind _ found =
+    let same : kind ≡ a_bool = cc only is_kind.0 in
+    let (own, plainly) = rw found at (bool_kind operator m n) in
+    rw same (record {
+      right = λ _. refl;
+      count = λ shifts. absurd (cc only (shifts, plainly));
+      result = (own.0 ∙ grind_qf only, own.1);
+      is_word = refl;
+    })
+kinds (Value.ptr m) (Value.ptr n) value operator kind y covered is_kind _ found =
+    let same : kind ≡ an_int Syntax.u64 = cc only is_kind.0 in
+    let (own, plainly) =
+      rw found at (address_kind operator (pos m.address) (pos n.address) covered) in
+    rw same (record {
+      right = λ _. refl;
+      count = λ shifts. absurd (cc only (shifts, plainly));
+      result = own;
+      is_word = refl;
+    })
+kinds (Value.float format _) _ _ _ kind _ _ is_kind _ _ =
+    let own : kind ≡ a_float format = cc only is_kind.0 in absurd (subst IsWordKind own is_kind.1)
+kinds (Value.maybe_nan format _) _ _ _ kind _ _ is_kind _ _ =
+    let own : kind ≡ a_float format = cc only is_kind.0 in absurd (subst IsWordKind own is_kind.1)
+kinds a b _ operator _ _ _ _ _ found =
+    absurd (cc only (sym (no_result a b (binary_op_of operator) tt) ∙ found))
+
+pub no_float : (value : Value) (kind : Scalar)
+    → scalar_of value ≡ some kind
+    → IsWordKind kind
+    → fact_for value ≡ word_is
+no_float (Value.float format _) kind is_kind is_word =
+    let own : kind ≡ a_float format = cc only is_kind in absurd (subst IsWordKind own is_word)
+no_float (Value.maybe_nan format _) kind is_kind is_word =
+    let own : kind ≡ a_float format = cc only is_kind in absurd (subst IsWordKind own is_word)
+no_float _ _ _ _ = refl
+
+pub record OnWords (kind : Scalar) (operator : BinaryOp) (b value : Value) (x y : ℕ) : Type 0 where
+  pub word : ℕ
+  pub is_computed : on_words (type_for kind) x y operator ≡ some word
+  pub is_word : IsWordOf word value
+  pub is_plain : IsPlain (result_kind operator kind) value
+  pub are_words : (fact_for b ≡ word_is) × (fact_for value ≡ word_is)
+
+pub words_agree : (operator : BinaryOp) (kind : Scalar) (a b value : Value) (x y : ℕ)
+    → is_covered operator ≡ true
+    → (scalar_of a ≡ some kind) × IsWordKind kind
+    → IsWordOf x a × IsWordOf y b
+    → binary_value (binary_op_of operator) a b ≡ some value
+    → OnWords kind operator b value x y
+words_agree operator kind a b value x y covered (is_kind, is_word) (is_a, is_b) found =
+    let (applies, represents) = rw found at (
+      binary_agrees (λ _. Unit) a b (binary_op_of operator) kind x y (is_compiled operator covered)
+        is_kind is_word is_a is_b) in
+    let own = kinds a b value operator kind y covered (is_kind, is_word) is_b found in
+    record {
+      word = binary_word kind x y (binary_op_of operator);
+      is_computed = same_word kind (is_short kind a is_kind is_word) x y operator covered (record {
+        left = is_in a kind x is_kind is_word is_a;
+        is_word = represents_word _ y b is_b;
+        right = λ plainly. is_in b kind y (own.right plainly) is_word is_b;
+        count = own.count;
+        result = λ other. is_in value kind _ (rw other at own.result.0) is_word represents;
+        applies = applies;
+      });
+      is_word = represents;
+      is_plain = own.result;
+      are_words = (own.is_word,
+          no_float value _ own.result.0
+            (by_test (is_comparison operator) (λ tests. rw tests tt) λ other. rw other is_word));
+    }

@@ -1,0 +1,619 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An `async fn`.
+//!
+//! Its crate picks the future's type, and the members of that type's impls. So one claim is about the function
+//! and the future's methods together: there is a pick at which each has the contract that its header means.
+//!
+//! An impl's description mentions what its methods return. So those picks are definitions, which any item may cite.
+//! A returned `impl Trait` may show any future, so its crate makes definitions for that one too.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+use crate::Error;
+use crate::claims::has_contract;
+use crate::clauses::Clauses;
+use crate::generics::{Generics, meet, passed_name, whole_name};
+use crate::namesakes::check_result_name;
+use crate::terms::{
+    call, fields, generated, lambdas, lets, library, list, name_of, record, variable, word,
+};
+use crate::values::{Arguments, Node, Region, Value, Values};
+use crate::writing::{Draft, description, draft};
+use antt::Term;
+use base::{ItemPath, Name, checked};
+use types::{
+    DataRef, FAMILY_TYPE, FamilyRef, FunctionRef, FutureRef, HeadRef, ImplRef, ItemRef, KindRef,
+    OpaqueRef, Origin, OwnerRef, ParameterRef, PartRef, TraitImplRef,
+};
+use walk::Preorder;
+
+const FUTURE_MEMBERS: [&str; 5] = [
+    "reaches",
+    "poll-total_if",
+    "poll-allows",
+    "finish-total_if",
+    "finish-allows",
+];
+
+const DROP_MEMBERS: [&str; 3] = ["dropped", "drop-total_if", "drop-allows"];
+
+/// The index of `Output` among the parts of `Future`.
+const OUTPUT: usize = 1;
+
+/// It reaches the `Output` of an `Fn`.
+const LONGEST_PATH: usize = 4;
+
+/// Whether an item is a future's type, one of those impls, or a method of one.
+pub fn is_of_future(item: ItemRef<'_>) -> bool {
+    match item.kind() {
+        KindRef::Type(it) => matches!(it.get().origin(), Origin::Coroutine(_)),
+        KindRef::Impl(it) => is_impl_of_future(it),
+        KindRef::Function(it) =>
+            matches!(it.owner(), OwnerRef::Impl(owner) if is_impl_of_future(owner)),
+        _ => false,
+    }
+}
+
+/// For a future's type, its impls and their methods.
+pub fn async_function_of<'a>(item: ItemRef<'a>) -> Option<FunctionRef<'a>> {
+    let origin = match item.kind() {
+        KindRef::Type(it) => it.get().origin(),
+        KindRef::Impl(it) => it.get().origin(),
+        KindRef::Function(it) if let OwnerRef::Impl(owner) = it.owner() => owner.get().origin(),
+        _ => return None,
+    };
+    let Origin::Coroutine(id) = origin else {
+        return None;
+    };
+    match item.items().find(id)?.kind() {
+        KindRef::Function(function) if is_of_future(item) => Some(function),
+        _ => None,
+    }
+}
+
+/// Whether a future is that of an `async` block in `outer`, or of a method of it. A function in its body, or in a
+/// module of its name, is under its path too, but has generics of its own.
+fn inherits_generics(future: ItemRef<'_>, outer: ItemRef<'_>) -> bool {
+    let Some(below) = future.path().as_str().strip_prefix(outer.path().as_str()) else {
+        return false;
+    };
+    match outer.kind() {
+        KindRef::Function(_) => below.starts_with("::closure-"),
+        _ => below.starts_with("::") && !below.contains("::block-"),
+    }
+}
+
+fn is_impl_of_future(it: ImplRef<'_>) -> bool {
+    match it.get().origin() {
+        Origin::Coroutine(_) => {
+            it.item().name() == "impl-Future" || it.item().name() == "impl-Drop"
+        }
+        _ => false,
+    }
+}
+
+/// The name and the type of each part of a pick: the type itself, and then each impl's members.
+pub fn parts_of_pick<'a>(opaque: OpaqueRef<'a>) -> Result<Vec<(&'a str, Term)>, Error>
+    panics_only_if { AnttMayPanic }
+{
+    let mut parts = vec![(
+        "the-future",
+        Generics::new(opaque.ty.item(), &[])?
+            .into_function(word("Opaque"), word("large"))
+            .0,
+    )];
+    for found in &opaque.impls() {
+        parts.push((found.implementation.item().name(), type_of_members(*found)?));
+    }
+    Ok(parts)
+}
+
+pub fn type_of_members(it: TraitImplRef<'_>) -> Result<Term, Error>
+    panics_only_if { AnttMayPanic }
+{
+    let mut generics = Generics::new(it.implementation.item(), &[])?;
+    let members = Term::project(generics.of_implemented_trait(it, "")?, "Members");
+    Ok(generics.into_function(members, word("large")).0)
+}
+
+/// What a claim calls a part that it binds. An `impl Future` parameter has the impl's own name.
+pub fn bound_name(part: &str) -> &str {
+    match part {
+        "impl-Future" => "the-impl-Future",
+        "impl-Drop" => "the-impl-Drop",
+        _ => part,
+    }
+}
+
+/// The definition that has one part of a pick. `type` is a keyword, so no item has this name.
+pub fn pick_name(opaque: ItemRef<'_>, part: &str) -> String {
+    format!("{}-type-{part}", name_of(opaque.get()))
+}
+
+/// The same for a future that a real type shows, which may be another crate's.
+pub fn shown_name(future: ItemRef<'_>, part: &str) -> String {
+    format!("{}-of-{}", pick_name(future, part), future.krate())
+}
+
+/// `⦃X-Hidden⦄ → ty`, for each type with such definitions that an item depends on.
+pub fn for_any_results(item: ItemRef<'_>, mut ty: Term) -> Term {
+    for future in defined_futures(item) {
+        ty = for_any_hidden(future.item(), ty);
+    }
+    ty
+}
+
+/// Those types, and the futures that they give.
+pub fn defined_futures<'a>(item: ItemRef<'a>) -> Vec<DataRef<'a>> {
+    let (own, mut pending, mut found) = (own_future(item), item.impl_results(), Vec::new());
+    pending.append(&mut item.futures());
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(future) = pending.pop() {
+        if seen.insert(future.id())
+            && let Some(it) = own_future(future.item())
+        {
+            pending.append(&mut it.polls.implementation.item().futures());
+            if future.is_impl_result() || !own.is_some_and(|it| it.ty.id() == future.id()) {
+                found.push(future);
+            }
+        }
+    }
+    found
+}
+
+/// Of an `async fn`, or of one of its future's items.
+fn own_future<'a>(item: ItemRef<'a>) -> Option<FutureRef<'a>> {
+    match item.kind() {
+        KindRef::Function(it) if it.get().is_async() => it.future(),
+        _ => async_function_of(item)?.future(),
+    }
+}
+
+pub fn for_any_hidden(opaque: ItemRef<'_>, ty: Term) -> Term {
+    let hidden = generated(opaque, &["contracts"], "Hidden");
+    Term::InstancePi(Name::new(""), Box::new(hidden), Box::new(ty))
+}
+
+/// A record of the pick, unless it has definitions, and then of a claim for each function.
+pub fn describe_async<'a>(clauses: &Clauses<'a>, opaque: OpaqueRef<'a>) -> Result<Term, Error>
+    panics_only_if { AnttMayPanic }
+{
+    let written = clauses.written;
+    let (future, impls) = (opaque.ty.item(), opaque.impls());
+
+    clauses.allow_only(&[
+        "requires",
+        "ensures",
+        "canceled",
+        "total_if",
+        "panics_only_if",
+    ])?;
+    if impls.len() == 1 && clauses.has(&["canceled"]) {
+        return Err(Error::NoPlace);
+    }
+
+    let mut contracts = vec![("call", has_contract(written, clauses.function)?)];
+    for it in &impls {
+        for function in it.implementation.methods() {
+            let mut method = written;
+            method.item = function.item();
+            contracts.push((
+                method.item.get().path().as_str(),
+                has_contract(method, function)?,
+            ));
+        }
+    }
+    let contracts = ("contracts", Term::RecordType(fields(contracts)));
+    if opaque.ty.is_impl_result() {
+        return Ok(Term::Telescope(fields(vec![contracts])));
+    }
+
+    let mut parts = Vec::new();
+    for (name, ty) in parts_of_pick(opaque)? {
+        parts.push((bound_name(name), ty));
+    }
+    parts.push(contracts);
+    Ok(for_any_hidden(future, Term::Telescope(fields(parts))))
+}
+
+/// Binds the lifetimes of a pick's type variables. It takes them as a list, since another
+/// item cites it with a different number, which only its name depends on.
+pub fn taking_lives(
+    item: ItemRef<'_>,
+    lives: &[String],
+    mut ty: Term,
+    mut body: Term,
+) -> (Term, Term) {
+    if !is_of_future(item) {
+        for life in lives.iter().rev() {
+            let name = format!("{life}-region");
+            ty = Term::pi(&name, word("Region"), ty);
+            body = Term::lambda(&name, body);
+        }
+        return (ty, body);
+    }
+
+    let mut index = 0u64;
+    for life in lives {
+        let name = format!("{life}-region");
+        ty = Term::let_in(&name, life_at(index), ty);
+        body = Term::let_in(&name, life_at(index), body);
+        index = index.saturating_add(1);
+    }
+    let lists = ItemPath::root("std").child("List");
+    let regions = Term::global(&lists, "List").apply(word("Region"));
+    (
+        Term::pi("these-lives", regions, ty),
+        Term::lambda("these-lives", body),
+    )
+}
+
+/// A future that a real type shows is given one more lifetime for each of its parameters, and then for each of
+/// their nearer associated types. A path is a parameter's index, and then those of parts.
+pub fn life_paths(item: ItemRef<'_>) -> Vec<Vec<u32>> {
+    let (mut paths, mut bounds) = (Vec::new(), Vec::new());
+    for parameter in item.parameters() {
+        let path = vec![checked::to_u32(paths.len())];
+        if let ParameterRef::Witness(bound) = parameter {
+            bounds.push((path.clone(), bound.of));
+        }
+        paths.push(path);
+    }
+
+    while let Some((start, of)) = bounds.pop() {
+        for (index, part) in of.parts().into_iter().enumerate().skip(1) {
+            let mut path = start.clone();
+            path.push(checked::to_u32(index));
+            match part {
+                PartRef::Witness(bound) if path.len() < LONGEST_PATH => {
+                    bounds.push((path, bound.of))
+                }
+                PartRef::Witness(_) | PartRef::Family(_) => {}
+                _ => paths.push(path),
+            }
+        }
+    }
+    paths
+}
+
+/// The generic associated types that take only lifetimes, of an item's bounds and their nearer parts.
+pub fn family_paths(item: ItemRef<'_>) -> Vec<Vec<u32>> {
+    let (mut paths, mut bounds, mut position) = (Vec::new(), Vec::new(), 0u32);
+    for parameter in item.parameters() {
+        if let ParameterRef::Witness(bound) = parameter {
+            bounds.push((vec![position], bound.of));
+        }
+        position = position.saturating_add(1);
+    }
+
+    while let Some((start, of)) = bounds.pop() {
+        for (index, &part) in of.parts().iter().enumerate().skip(1) {
+            let mut path = start.clone();
+            path.push(checked::to_u32(index));
+            match part {
+                PartRef::Witness(bound) if path.len() < LONGEST_PATH => {
+                    bounds.push((path, bound.of))
+                }
+                PartRef::Family(_)
+                    if of
+                        .family(checked::to_u32(index))
+                        .is_some_and(takes_lifetimes) => {
+                    path.push(FAMILY_TYPE);
+                    paths.push(path);
+                }
+                _ => {}
+            }
+        }
+    }
+    paths
+}
+
+fn takes_lifetimes(family: FamilyRef<'_>) -> bool {
+    let it = family.get();
+    it.has_type() && it.type_count() == 0 && it.lifetime_count() > 0
+}
+
+fn add_new(regions: &[Region], all: &mut Vec<Region>) {
+    for region in regions {
+        if *region != Region::Static && !all.contains(region) {
+            all.push(region.clone());
+        }
+    }
+}
+
+fn life_at(index: u64) -> Term {
+    call(
+        Term::global(&ItemPath::root("native").child("List"), "get_or"),
+        vec![variable("these-lives"), Term::Number(index), word("static")],
+    )
+}
+
+/// The type that an item is, or is an impl for, if its pick has definitions.
+fn impl_result_of<'a>(item: ItemRef<'a>) -> Option<ItemRef<'a>> {
+    let opaque = match item.kind() {
+        KindRef::Type(it) => it,
+        KindRef::Impl(it) if let HeadRef::Named(ty) = it.self_ty().head_ref() => ty,
+        _ => return None,
+    };
+    if opaque.is_impl_result() {
+        Some(opaque.item())
+    } else {
+        None
+    }
+}
+
+pub fn has_definitions(item: ItemRef<'_>) -> bool {
+    impl_result_of(item).is_some()
+}
+
+/// Binds an item's generics as a pick does.
+pub fn over_generics(item: ItemRef<'_>, body: Term) -> Result<Term, Error> {
+    Ok(
+        Generics::new(item, &[])?
+            .into_function(word("Large"), body)
+            .1,
+    )
+}
+
+/// A clause calls the members of a returned `impl Trait` `result-Trait`.
+pub fn with_result_members<'a>(
+    generics: &mut Generics<'a>,
+    clauses: &Clauses<'a>,
+    own: &Arguments<'a>,
+) -> Result<Term, Error> {
+    if !clauses.ensures_mention("result-") {
+        return Ok(clauses.triple());
+    }
+
+    let (mut returned, mut traits, mut names) = (Vec::new(), Vec::new(), Vec::new());
+    for real in clauses.function.returned_witnesses() {
+        let witness = generics.values.evaluate(real, own)?;
+        let of = generics.values.trait_of(&witness).ok_or(Error::NoPlace)?;
+        returned.push((of, witness));
+        traits.push(of);
+    }
+
+    for (of, witness) in &returned {
+        let name = format!("result-{}", of.item().name());
+        if !of.get().is_marker() && clauses.ensures_mention(&name) {
+            check_result_name(*of, &traits)?;
+            names.push((name, generics.values.members(witness)?));
+        }
+    }
+    Ok(lets(names, clauses.triple()))
+}
+
+/// What the call ensures, given its bounds' methods.
+pub fn promises<'a>(
+    generics: &mut Generics<'a>,
+    clauses: &Clauses<'a>,
+    future: FutureRef<'a>,
+) -> Result<Term, Error> {
+    let witness = generics.own_impl(future.polls.implementation);
+    let output = generics.values.part(&witness, OUTPUT)?;
+
+    let guarantee = |kind: &str| match clauses.written_guarantee(kind) {
+        Some(claim) => word("written").apply(lambdas(&["_", "this-call"], claim)),
+        None => clauses.by_marks(kind, &[], word("nil")),
+    };
+    let all = call(
+        word("async_clauses"),
+        vec![
+            Term::project(generics.values.describe(&output)?, "Value"),
+            variable("these-bounds"),
+            Term::lambda("result", clauses.raised("ensures")),
+            clauses.raised("canceled"),
+            guarantee("total_if"),
+            guarantee("allows"),
+        ],
+    );
+
+    let drop = match &future.drops {
+        Some(it) => word("some").apply(some_members(generics, it.implementation, &DROP_MEMBERS)?),
+        None => word("none"),
+    };
+    let polls = some_members(generics, future.polls.implementation, &FUTURE_MEMBERS)?;
+
+    let kept = call(
+        word("KeepsClauses"),
+        vec![variable("this-future"), all, polls, drop],
+    );
+    Ok(Term::lambda(
+        "these-bounds",
+        lambdas(&clauses.parameters, Term::lambda("this-future", kept)),
+    ))
+}
+
+fn some_members<'a>(
+    generics: &mut Generics<'a>,
+    implementation: ImplRef<'a>,
+    names: &[&str],
+) -> Result<Term, Error> {
+    let witness = generics.own_impl(implementation);
+    let mut members = Vec::new();
+    for name in names {
+        members.push((
+            *name,
+            Term::project(generics.values.members(&witness)?, name),
+        ));
+    }
+    Ok(record(members))
+}
+
+impl<'a> Values<'a> {
+    pub fn draft_future_type(&mut self, item: ItemRef<'a>, arguments: &Arguments<'a>) -> Draft<'a> {
+        let mut regions = arguments.describe_regions();
+        if self.shown_future(item).is_some() {
+            regions.append(&mut self.lives_by_path(item, arguments));
+        }
+        draft(word("opaque_type"))
+            .apply(self.draft_picked("the-future", item, arguments))
+            .apply(list(regions))
+    }
+
+    /// A pick is given no lifetime parameters, so that it is the same in a call and in each method.
+    pub fn draft_picked(
+        &mut self,
+        name: &str,
+        item: ItemRef<'a>,
+        arguments: &Arguments<'a>,
+    ) -> Draft<'a> {
+        let anywhere = Arguments {
+            inner: 0,
+            taken: Vec::new(),
+            regions: vec![Region::Static; item.generics().lifetimes().len()],
+            values: arguments.values.clone(),
+            levels: arguments.levels.clone(),
+        };
+        let mut picked = match impl_result_of(item) {
+            Some(result) => {
+                let definition = Term::global(&library(result.krate()), &pick_name(result, name));
+                self.draft_definition(definition, item, &anywhere)
+            }
+            None => self.draft_other_pick(name, item, &anywhere),
+        };
+
+        // A type that a bound fixes may mention them too.
+        for region in &arguments.regions {
+            if let Region::Named(lifetime) = region {
+                picked = draft(word("static")).let_in(&format!("{lifetime}-region"), picked);
+            }
+        }
+        picked
+    }
+
+    fn draft_definition(
+        &mut self,
+        mut pick: Term,
+        item: ItemRef<'a>,
+        arguments: &Arguments<'a>,
+    ) -> Draft<'a> {
+        let mut given = Vec::new();
+        for path in &family_paths(item) {
+            let Some(ty) = self.at_path(path, arguments) else {
+                return Draft::Written(Err(Error::NotDescribedYet));
+            };
+            match ty.as_added() {
+                Node::Type(name) if self.wholes.contains(&whole_name(name)) => {
+                    pick = pick.apply(variable(&passed_name(name)));
+                }
+                _ => {
+                    let name = format!("this-family-{}", given.len());
+                    pick = pick.apply(variable(&name));
+                    given.push((name, ty));
+                }
+            }
+        }
+
+        let lives = list(self.each_life());
+        let mut picked = self.pass_with_choices(pick.apply(lives), item, arguments);
+        for (name, ty) in &given {
+            // antt checks that MIR's type doesn't depend on the lifetimes.
+            picked = draft(word("given_by_impl"))
+                .apply(description(ty))
+                .apply(lambdas(&["_", "_"], word("refl")))
+                .let_in(name, picked);
+        }
+        picked
+    }
+
+    pub fn at_path(&mut self, path: &[u32], arguments: &Arguments<'a>) -> Option<Value<'a>> {
+        let (first, rest) = path.split_first()?;
+        let mut value = arguments.values.get(*first as usize)?.clone();
+        for index in rest {
+            value = self.part(&value, *index as usize).ok()?;
+        }
+        Some(value)
+    }
+
+    /// The future that an item belongs to, if the described item has that from a real type.
+    fn shown_future(&self, item: ItemRef<'a>) -> Option<DataRef<'a>> {
+        let future = own_future(item)?.ty;
+        let is_own = own_future(self.described).is_some_and(|it| it.ty.id() == future.id());
+        if is_own || future.is_impl_result() {
+            return None;
+        }
+        Some(future)
+    }
+
+    /// How long the type at each of [`life_paths`] lives.
+    fn lives_by_path(&mut self, item: ItemRef<'a>, arguments: &Arguments<'a>) -> Vec<Term> {
+        let mut lives = Vec::new();
+        for path in &life_paths(item) {
+            let regions = match self.type_at(path, arguments) {
+                Some(ty) => self.outliving(&ty),
+                None => Vec::new(),
+            };
+            lives.push(meet(regions));
+        }
+        lives
+    }
+
+    /// A witness stands for its `Self`.
+    fn type_at(&mut self, path: &[u32], arguments: &Arguments<'a>) -> Option<Value<'a>> {
+        let value = self.at_path(path, arguments)?;
+        match self.trait_of(&value) {
+            Some(_) => self.part(&value, 0).ok(),
+            None => Some(value),
+        }
+    }
+
+    /// A type's lifetimes, and then those of its variables.
+    fn outliving(&self, whole: &Value<'a>) -> Vec<Region> {
+        let (mut regions, mut lives, mut walk) = (Vec::new(), Vec::new(), Preorder::new(whole));
+        while let Some(ty) = walk.next() {
+            match ty.as_added() {
+                Node::Type(name) => lives.push(format!("{name}-lives")),
+                Node::Built(HeadRef::Impl(_), _) => {}
+                Node::Built(_, arguments) => {
+                    add_new(&arguments.regions, &mut regions);
+                    walk.enter_refs(&arguments.values);
+                }
+                _ => {}
+            }
+        }
+
+        for life in &self.lives {
+            if lives.contains(life) {
+                regions.push(Region::Named(life.clone()));
+            }
+        }
+        regions
+    }
+
+    fn each_life(&self) -> Vec<Term> {
+        let mut regions = Vec::new();
+        for life in &self.lives {
+            regions.push(variable(&format!("{life}-region")));
+        }
+        regions
+    }
+
+    /// A pick that the claim binds, or one that a real type shows.
+    fn draft_other_pick(
+        &mut self,
+        name: &str,
+        item: ItemRef<'a>,
+        arguments: &Arguments<'a>,
+    ) -> Draft<'a> {
+        let (mut pick, mut has_same_generics) = (variable(bound_name(name)), true);
+        let described = self.described;
+        if let Some(future) = self.shown_future(item) {
+            let definition = shown_name(future.item(), name);
+            pick = Term::global(&library(described.krate()), &definition);
+            has_same_generics = inherits_generics(item, described);
+        }
+
+        for whole in self.wholes.iter().filter(|_| has_same_generics) {
+            pick = pick.apply(variable(whole));
+        }
+        let pick = pick.apply(list(self.each_life()));
+        let mut picked = self.pass_with_choices(pick, item, arguments);
+        for law in self.laws.iter().filter(|_| has_same_generics) {
+            picked = picked.apply(variable(law));
+        }
+        picked
+    }
+}

@@ -1,0 +1,187 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ways in which a goal may hold. Start at `candidates`, at the end, which ranks them.
+
+from Rattle.body.specs.Types use Access
+from RattleReference.Names.Items use
+    Impl, Item, attribute, held_fuel, impls_to_try, is_lang, item, lang, rigid_code
+from RattleReference.Names.Queries use
+    auto_traits, call_traits, contents_of, header_of, impls_for, is_among, is_fallback,
+    is_for_fn_ptr, lang_bound, markers, structural_traits, trait_of
+from RattleReference.Prelude use
+    Bool, List, String, [], any, distinct, done, false, filter, filter_map, find, for_each,
+    is_empty, is_some, map, modify, none, not, numbered, only_if, pure, require, skip, some, suc,
+    true, try_map, undecided, when, without, ℕ, if◌then◌else◌, ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌,
+    ◌∷◌
+from RattleReference.Traits.Environments use
+    Fact, ParamEnv, Witness, as_facts, built_in, by_impl, given, subject, with_supertraits
+from RattleReference.Traits.Unification use Infer, fresh, resolve, unify
+from RattleReference.Types use
+    Bound, Head, Ty, any_type, array_ty, closure_ty, coroutine_ty, equation, fold, function_ty,
+    has_head, has_parameter, head, implements, leaf, node, of_char, of_dyn, of_equation, of_hidden,
+    of_named, of_never, of_number, of_parameter, of_projection, of_scalar, of_trait, of_unknown,
+    part, parts, pointer_ty, reference_ty, same, shape, substitute, tuple_ty, unit
+
+-- It unifies with the goal, and demands whatever else it needs.
+abbrev pub Candidate : Type 0
+Candidate = Infer Witness
+
+abbrev pub postpone : Bound → Infer Unit
+postpone bound = do
+  goal ← resolve bound
+  modify λ it. record it { pending = it.pending ++ [ goal ] }
+
+abbrev mentions_self : Ty → Bool
+mentions_self =
+    fold λ top below. elim top [ of_hidden ↦ true | of_dyn ↦ false | _ ↦ any (λ it. it) below ]
+
+mod _ (env : ParamEnv) where
+  -- Two values of one `dyn` type mustn't pass each other their hidden types.
+  abbrev check_dyn : List Bound → Infer Unit
+  check_dyn listed = do
+    for_each (← with_supertraits env.items (held_fuel env.items) (as_facts given listed)) λ fact.
+        when (any mentions_self (skip 1 (parts fact.bound)))
+          (undecided "a dyn's bound mentions Self")
+
+  -- Replaces each projection with an unknown, which `solve_pending` will solve.
+  abbrev pub normalize : Ty → Infer Ty
+  normalize = fold λ top below. do
+    let τ = shape top (← try_map below λ it. it)
+    elim top [
+      | of_projection _ ↦
+          if has_head of_hidden (subject τ)
+          then pure τ
+          else do value ← fresh any_type; postpone (equation τ value); pure value
+      | of_dyn ↦ check_dyn (parts τ) >> pure τ
+      | _ ↦ pure τ
+    ]
+
+  abbrev pub normalize_bound : Bound → Infer Bound
+  normalize_bound bound = if not (has_head of_equation bound) then normalize bound else do
+    let projection = shape (head (part bound 0)) (← try_map (parts (part bound 0)) normalize)
+    pure (equation projection (← normalize (part bound 1)))
+
+  abbrev pub demand : Bound → Infer Unit
+  demand bound = normalize_bound bound >>= postpone
+
+mod _ (env : ParamEnv) (goal : Bound) where
+  abbrev self : Ty
+  self = subject goal
+
+  abbrev trait : Item
+  trait = trait_of env.items goal
+
+  abbrev if_these_do : List Ty → Infer Unit
+  if_these_do list = for_each list λ τ. demand env (implements trait.id [ τ ])
+
+  abbrev if_contents_do : Infer Unit
+  if_contents_do = if_these_do (contents_of env.items self)
+
+  abbrev taking : (parameters : Ty) → Infer Unit
+  taking parameters = unify goal (implements trait.id [ self, parameters ])
+
+  abbrev provided : Bool → Infer Unit
+  provided condition = require condition "a bound doesn't hold"
+
+  -- Each row has some traits, and what `self` needs in order to implement them.
+  abbrev built_in_impls : List (List String × Infer Unit)
+  built_in_impls = elim self [
+    | leaf (of_scalar _) ↦ [ (markers, done) ]
+    | leaf (of_unknown _ _) ↦ [ (markers, done) ]  -- a number
+    | leaf of_char ↦ [ (markers, done) ]
+    | leaf of_never ↦ [ (markers, done) ]
+    | function_ty true _ _ ↦ [ ("fn_ptr" ∷ markers, done) ]
+    | function_ty false parameters _ ↦
+        [ ("fn_ptr" ∷ markers, done), (call_traits, taking parameters) ]
+    | pointer_ty _ _ ↦ [ ([ "copy", "unpin" ], done) ]
+    | reference_ty Access.shared pointee ↦ [
+      ([ "copy", "unpin" ], done),
+      ([ "send", "sync" ], demand env (lang_bound env.items "sync" [ pointee ])),
+    ]
+    | reference_ty _ pointee ↦
+        [ ([ "drop", "unpin" ], done), ([ "send", "sync" ], if_these_do [ pointee ]) ]
+    | tuple_ty _ ↦ [ (structural_traits, if_contents_do) ]
+    | array_ty _ _ ↦ [ (structural_traits, if_contents_do) ]
+    | closure_ty id parameters _ _ ↦ elim (find (λ it. it.id == id) env.closures) [
+      | some closure ↦ [
+        (structural_traits, if_these_do closure.holds),
+        (call_traits, provided (any (trait.id ==◌) closure.traits) >> taking parameters),
+      ]
+      -- `Tables.check_markers` asks again, once the captures are known.
+      | none ↦ [ (structural_traits, done), (call_traits, taking parameters) ]
+    ]
+    | coroutine_ty id _ _ ↦
+        let is_linear = is_some (attribute (item env.items id) "linear") in
+        [
+          ([ "future" ], done),
+          ([ "drop" ], provided (not is_linear) >> if_contents_do),
+          ([ "send", "sync" ], undecided "whether a future is Send or Sync"),
+        ]
+    | node (of_named id) _ ↦
+        let type = item env.items id in
+        if not (is_empty (impls_for env.items trait.id self)) then []
+        else if is_lang "phantom_data" type then [ (auto_traits, if_these_do (parts self)) ]
+        else if is_lang "unsafe_cell" type || type.is_extern
+        then [ ([ "send", "unpin" ], if_contents_do) ]
+        else [ (auto_traits, if_contents_do) ]
+    | node of_dyn _ ↦
+        let drop : Head = of_trait (lang env.items "drop") in
+        [ ([ "dyn_drop" ], provided (any (has_head drop) (parts self))) ]
+    | _ ↦ []
+  ]
+
+  -- These rules clone only by copying. `Tables.check_markers` refuses the rest.
+  abbrev from_built_in : List Candidate
+  from_built_in =
+      let copying : Witness = by_impl (lang env.items "clone_for_copy") [ self ] in
+      let why : Witness = if is_lang "clone" trait then copying else built_in in
+      filter_map (λ row. only_if (is_among row.0 trait) (row.1 >> pure why))
+        (([ "unconditional" ], done) ∷ built_in_impls)
+
+  abbrev pub from_facts : List Fact → List Candidate
+  from_facts facts =
+      map (λ it. unify goal it.bound >> pure it.witness)
+        (distinct (λ a b. same a.bound b.bound) facts)
+
+  -- The compiler picks the other arguments of `Spelled`'s impl: a number for the type, the type's own
+  -- arguments, and its name. For a type that has arguments they stay unknown here, so the program is refused.
+  abbrev spell : (arguments : List Ty) → Infer Unit
+  spell (_ ∷ number ∷ rest) = elim self [
+    -- In a valid program, only that impl itself asks this of a parameter that has no such bound.
+    | leaf (of_parameter _) ↦ when env.is_known_valid (
+        for_each (numbered (number ∷ rest))
+          λ (it : ℕ × Ty). unify it.1 (leaf (of_parameter (suc it.0))))
+    | _ ↦
+        when (is_empty (parts self) && not (rigid_code self == 0))
+          (unify number (leaf (of_number (rigid_code self))) >> for_each rest (unify unit))
+  ]
+  spell _ = done
+
+  abbrev from_impl : Item × Impl → Candidate
+  from_impl (owner, impl) = do
+    provided (not impl.is_negative)
+    arguments ← try_map owner.generics.parameters λ _. fresh any_type
+    when (is_lang "spelled" trait) (spell arguments)
+    unify goal (← normalize env (substitute arguments (header_of impl)))
+    for_each owner.generics.bounds λ bound. demand env (substitute arguments bound)
+    pure (by_impl owner.id arguments)
+
+  abbrev is_fn_ptr : Bool
+  is_fn_ptr = elim self [
+    | function_ty _ _ _ ↦ true
+    | _ ↦ any (λ it. same it.bound (lang_bound env.items "fn_ptr" [ self ])) env.assumptions
+  ]
+
+  -- In order of rank.
+  abbrev pub candidates : (declared : List Fact) → List (List Candidate)
+  candidates declared =
+      let impls =
+        without (λ it. is_for_fn_ptr it.0 && not is_fn_ptr)
+          (impls_to_try env.items trait.id self) in
+      if env.is_known_valid && is_among [ "send", "sync" ] trait
+      then [ [ pure built_in ] ]
+      else [ from_facts (filter (λ it. has_parameter it.bound) env.assumptions),
+          from_facts declared, map from_impl (without (λ it. is_fallback it.0) impls),
+          from_built_in, map from_impl (filter (λ it. is_fallback it.0) impls),
+          from_facts (without (λ it. has_parameter it.bound) env.assumptions) ]

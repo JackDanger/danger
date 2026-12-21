@@ -1,0 +1,297 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a line comes to: the code that jumps::body wrote for it does what the line does.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.abi_theory.specs.Signed use places_at
+from Rattle.ids.types use Signatures
+from Rattle.machine.types use Reg, Size, Vreg
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_x64_low.specs.Low use Graph, LowInst
+from Rattle.x64.types use Mem-Type as Mem, Op-Type as Op, Rm, Xm
+from Rattle.x64_asm.types use Code
+from Rattle.x64_layout.specs.Fits use row_at
+from Rattle.x64_layout.specs.View use
+    Emitted, LocFits, MovedCode, Real_move, at_span, move_of, place_of
+from Rattle.x64_layout.types use frame-Frame as Frame, lower_inst-Place as Place
+from Rattle.x64_layout_theory.specs.Agrees use Apart, Layout
+from Rattle.x64_layout_theory.specs.Frames use OpFits, RmFits, XmFits
+from Rattle.x64_layout_theory.specs.Laid use Sends, rsp_reg
+from Rattle.x64_layout_theory.specs.Lemmas.Building use
+    Does-Address, Does-Move, Does-havoc, Does-nop, Does-op_at, Does-stays, does_call,
+    does_call_bare, does_in_line, read_cell, read_real, read_vector, read_xm_real
+from Rattle.x64_layout_theory.specs.Lemmas.Moving use PlacedMove, placed_Moves
+from Rattle.x64_layout_theory.specs.Lemmas.Reaching use same_of
+from Rattle.x64_layout_theory.specs.Lemmas.Reaching.Places use NoRsp, RoomRm, RoomXm
+from Rattle.x64_layout_theory.specs.Lemmas.Reaching.Sparing use OpRoom, Spared
+from Rattle.x64_layout_theory.specs.Running use Does
+from RattleIntegers.Integer use pos, ℤ
+from RattleLemmas.Proofs.Tests use Passes-leb, le_of_Passes-leb
+from RattleLemmas.Widths use of_ℤ, w64
+from native.Bool use leb
+from std.Bool use Bool, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- a location names a place of the frame
+abbrev pub LocIn : Layout → Loc → Type 0
+LocIn F (Loc.Gpr r) = RoomRm F (Rm.Reg r)
+LocIn F (Loc.Xmm x) = RoomXm F (Xm.Xmm x)
+LocIn F (Loc.In k) = k < F.incoming
+LocIn F (Loc.Out k) = k < F.outgoing
+
+abbrev pub Spares : Loc → Type 0
+Spares (Loc.Gpr r) = NoRsp (Rm.Reg r)
+Spares (Loc.Xmm x) = Unit {0}
+Spares (Loc.In k) = Unit {0}
+Spares (Loc.Out k) = Unit {0}
+
+-- a register is a register, or a cell of the frame
+abbrev pub GprSide : Frame → Reg → Type 0
+GprSide fr r =
+    ((r.n < 32) × (place_of fr (Loc.Gpr r) ≡ Place.Gpr r))
+    ⊎ ((z : ℤ) × (32 ≤ r.n)
+        × (place_of fr (Loc.Gpr r) ≡ Place.Word (Mem.Base rsp_reg z))
+        × (of_ℤ w64 z ≡ fr.cells + 8 * (r.n - 32)))
+
+abbrev pub XmmSide : Frame → Vreg → Type 0
+XmmSide fr x =
+    ((x.n < 32) × (place_of fr (Loc.Xmm x) ≡ Place.Xmm x))
+    ⊎ ((z : ℤ) × (32 ≤ x.n)
+        × (place_of fr (Loc.Xmm x) ≡ Place.Vector (Mem.Base rsp_reg z))
+        × (of_ℤ w64 z ≡ fr.vectors + fr.span * (x.n - 32)))
+
+pub gpr_side : (fr : Frame) (r : Reg) → RmFits fr.cells (Rm.Reg r) → GprSide fr r
+gpr_side fr r fits = by (leb 32 r.n) refl
+  where
+    by : (t : Bool) → leb 32 r.n ≡ t → GprSide fr r
+    by true t =
+        let h : 32 ≤ r.n = le_of_Passes-leb 32 r.n (rw t tt) in
+        let small = fits h in
+        inr (pos (fr.cells + 8 * (r.n - 32)), h, rw (read_cell fr.cells r h) refl, omega)
+    by false t =
+        let no_cell : ¬ (32 ≤ r.n) = λ g. rw t at (Passes-leb 32 r.n g) in
+        let h : r.n < 32 = omega no_cell in inl (h, rw (read_real fr.cells r h) refl)
+
+pub xmm_side : (fr : Frame) (x : Vreg) → XmFits fr.vectors fr.span (Xm.Xmm x) → XmmSide fr x
+xmm_side fr x fits = by (leb 32 x.n) refl
+  where
+    by : (t : Bool) → leb 32 x.n ≡ t → XmmSide fr x
+    by true t =
+        let h : 32 ≤ x.n = le_of_Passes-leb 32 x.n (rw t tt) in
+        let small = fits h in
+        inr (pos (fr.vectors + fr.span * (x.n - 32)), h,
+          rw (read_vector fr.vectors fr.span x h) refl, omega)
+    by false t =
+        let no_cell : ¬ (32 ≤ x.n) = λ g. rw t at (Passes-leb 32 x.n g) in
+        let h : x.n < 32 = omega no_cell in inl (h, rw (read_xm_real fr.vectors fr.span x h) refl)
+
+abbrev moved_op : Option Op → Op
+moved_op (Option.some o) = o
+moved_op Option.none = Op.Cdq Size.S32
+
+impossible : (o : Op) → Option.none ≡ Option.some o → ⊥
+impossible o e = subst Real_move (sym e) tt
+
+same_op : {o o' : Op} → Option.some o ≡ Option.some o' → o ≡ o'
+same_op e = ap moved_op e
+
+mod _ (F : Layout) (fr : Frame) (apart : Apart F) (cells : F.cells ≡ fr.cells)
+    (vectors : F.vectors ≡ fr.vectors) (span : F.span ≡ fr.span) (top : F.top ≡ fr.top) where
+  gpr_gpr : (a b : Reg) (o : Op)
+      → RoomRm F (Rm.Reg a)
+      → RoomRm F (Rm.Reg b)
+      → NoRsp (Rm.Reg a)
+      → GprSide fr a
+      → GprSide fr b
+      → move_of (place_of fr (Loc.Gpr a)) (place_of fr (Loc.Gpr b)) ≡ Option.some o
+      → PlacedMove F (Loc.Gpr a) (Loc.Gpr b) (at_span fr.span o)
+  gpr_gpr a b o ra rb sp (inl (ha, ea)) (inl (hb, eb)) e =
+      rw (← same_op (rw (ea, eb) at e)) (PlacedMove.regs (ha, sp) hb)
+  gpr_gpr a b o ra rb sp (inl (ha, ea)) (inr (z, hb, eb, vz)) e =
+      rw (← same_op (rw (ea, eb) at e)) (
+        PlacedMove.from_cell {d = a} {s = b} {k = b.n - 32} {z = z} (ha, sp) omega omega
+          (rw cells vz))
+  gpr_gpr a b o ra rb sp (inr (z, ha, ea, vz)) (inl (hb, eb)) e =
+      rw (← same_op (rw (ea, eb) at e))
+        (PlacedMove.to_cell {d = a} {s = b} {k = a.n - 32} {z = z} hb omega omega (rw cells vz))
+  gpr_gpr a b o ra rb sp (inr (z, ha, ea, vz)) (inr (y, hb, eb, vy)) e =
+      absurd (impossible o (rw (ea, eb) at e))
+
+  xmm_xmm : (a b : Vreg) (o : Op)
+      → RoomXm F (Xm.Xmm a)
+      → RoomXm F (Xm.Xmm b)
+      → XmmSide fr a
+      → XmmSide fr b
+      → move_of (place_of fr (Loc.Xmm a)) (place_of fr (Loc.Xmm b)) ≡ Option.some o
+      → PlacedMove F (Loc.Xmm a) (Loc.Xmm b) (at_span fr.span o)
+  xmm_xmm a b o ra rb (inl (ha, ea)) (inl (hb, eb)) e =
+      rw (← same_op (rw (ea, eb) at e)) (elim apart.span [
+        | inl six ↦ rw (sym span ∙ six) (PlacedMove.vecs ha hb six)
+        | inr big ↦ rw (sym span ∙ big) (PlacedMove.all_vecs ha hb big)
+      ])
+  xmm_xmm a b o ra rb (inl (ha, ea)) (inr (z, hb, eb, vz)) e =
+      rw (← same_op (rw (ea, eb) at e)) (elim apart.span [
+        | inl six ↦ rw (sym span ∙ six) (
+            PlacedMove.from_vector {d = a} {s = b} {k = b.n - 32} {z = z} ha omega omega six
+              (rw (vectors, span) vz))
+        | inr big ↦ rw (sym span ∙ big) (
+            PlacedMove.from_all {d = a} {s = b} {k = b.n - 32} {z = z} ha omega omega big
+              (rw (vectors, span) vz))
+      ])
+  xmm_xmm a b o ra rb (inr (z, ha, ea, vz)) (inl (hb, eb)) e =
+      rw (← same_op (rw (ea, eb) at e)) (elim apart.span [
+        | inl six ↦ rw (sym span ∙ six) (
+            PlacedMove.to_vector {d = a} {s = b} {k = a.n - 32} {z = z} hb omega omega six
+              (rw (vectors, span) vz))
+        | inr big ↦ rw (sym span ∙ big) (
+            PlacedMove.to_all {d = a} {s = b} {k = a.n - 32} {z = z} hb omega omega big
+              (rw (vectors, span) vz))
+      ])
+  xmm_xmm a b o ra rb (inr (z, ha, ea, vz)) (inr (y, hb, eb, vy)) e =
+      absurd (impossible o (rw (ea, eb) at e))
+
+  gpr_xmm : (a : Reg) (b : Vreg) (o : Op)
+      → GprSide fr a
+      → XmmSide fr b
+      → move_of (place_of fr (Loc.Gpr a)) (place_of fr (Loc.Xmm b)) ≡ Option.some o
+      → ⊥
+  gpr_xmm a b o (inl (ha, ea)) (inl (hb, eb)) e = impossible o (rw (ea, eb) at e)
+  gpr_xmm a b o (inl (ha, ea)) (inr (z, hb, eb, vz)) e = impossible o (rw (ea, eb) at e)
+  gpr_xmm a b o (inr (y, ha, ea, vy)) (inl (hb, eb)) e = impossible o (rw (ea, eb) at e)
+  gpr_xmm a b o (inr (y, ha, ea, vy)) (inr (z, hb, eb, vz)) e = impossible o (rw (ea, eb) at e)
+
+  xmm_gpr : (a : Vreg) (b : Reg) (o : Op)
+      → XmmSide fr a
+      → GprSide fr b
+      → move_of (place_of fr (Loc.Xmm a)) (place_of fr (Loc.Gpr b)) ≡ Option.some o
+      → ⊥
+  xmm_gpr a b o (inl (ha, ea)) (inl (hb, eb)) e = impossible o (rw (ea, eb) at e)
+  xmm_gpr a b o (inl (ha, ea)) (inr (z, hb, eb, vz)) e = impossible o (rw (ea, eb) at e)
+  xmm_gpr a b o (inr (y, ha, ea, vy)) (inl (hb, eb)) e = impossible o (rw (ea, eb) at e)
+  xmm_gpr a b o (inr (y, ha, ea, vy)) (inr (z, hb, eb, vz)) e = impossible o (rw (ea, eb) at e)
+
+  pub Moves-of : (d s : Loc) (o : Op)
+      → LocIn F d
+      → LocIn F s
+      → LocFits fr d
+      → LocFits fr s
+      → Spares d
+      → move_of (place_of fr d) (place_of fr s) ≡ Option.some o
+      → PlacedMove F d s (at_span fr.span o)
+  Moves-of (Loc.Gpr a) (Loc.Gpr b) o ra rb fa fb sp e =
+      gpr_gpr a b o ra rb sp (gpr_side fr a fa) (gpr_side fr b fb) e
+  Moves-of (Loc.Xmm a) (Loc.Xmm b) o ra rb fa fb sp e =
+      xmm_xmm a b o ra rb (xmm_side fr a fa) (xmm_side fr b fb) e
+  Moves-of (Loc.Gpr a) (Loc.Xmm b) o ra rb fa fb sp e =
+      absurd (gpr_xmm a b o (gpr_side fr a fa) (xmm_side fr b fb) e)
+  Moves-of (Loc.Xmm a) (Loc.Gpr b) o ra rb fa fb sp e =
+      absurd (xmm_gpr a b o (xmm_side fr a fa) (gpr_side fr b fb) e)
+  Moves-of (Loc.Gpr a) (Loc.In k) o ra rb fa fb sp e = by (gpr_side fr a fa)
+    where
+      by : GprSide fr a → PlacedMove F (Loc.Gpr a) (Loc.In k) (at_span fr.span o)
+      by (inl (ha, ea)) =
+          rw (← same_op (rw ea at e))
+            (PlacedMove.from_in {z = pos (fr.top + 8 + 8 * k)} (ha, sp) rb (rw top omega))
+      by (inr (z, ha, ea, vz)) = absurd (impossible o (rw ea at e))
+  Moves-of (Loc.Gpr a) (Loc.Out k) o ra rb fa fb sp e = by (gpr_side fr a fa)
+    where
+      by : GprSide fr a → PlacedMove F (Loc.Gpr a) (Loc.Out k) (at_span fr.span o)
+      by (inl (ha, ea)) =
+          rw (← same_op (rw ea at e)) (PlacedMove.from_out {z = pos (8 * k)} (ha, sp) rb omega)
+      by (inr (z, ha, ea, vz)) = absurd (impossible o (rw ea at e))
+  Moves-of (Loc.In k) (Loc.Gpr b) o ra rb fa fb sp e = by (gpr_side fr b fb)
+    where
+      by : GprSide fr b → PlacedMove F (Loc.In k) (Loc.Gpr b) (at_span fr.span o)
+      by (inl (hb, eb)) =
+          rw (← same_op (rw eb at e))
+            (PlacedMove.to_in {z = pos (fr.top + 8 + 8 * k)} hb ra (rw top omega))
+      by (inr (z, hb, eb, vz)) = absurd (impossible o (rw eb at e))
+  Moves-of (Loc.Out k) (Loc.Gpr b) o ra rb fa fb sp e = by (gpr_side fr b fb)
+    where
+      by : GprSide fr b → PlacedMove F (Loc.Out k) (Loc.Gpr b) (at_span fr.span o)
+      by (inl (hb, eb)) =
+          rw (← same_op (rw eb at e)) (PlacedMove.to_out {z = pos (8 * k)} hb ra omega)
+      by (inr (z, hb, eb, vz)) = absurd (impossible o (rw eb at e))
+  Moves-of (Loc.Xmm a) (Loc.In k) o ra rb fa fb sp e = by (xmm_side fr a fa)
+    where
+      by : XmmSide fr a → PlacedMove F (Loc.Xmm a) (Loc.In k) (at_span fr.span o)
+      by (inl (ha, ea)) = absurd (impossible o (rw ea at e))
+      by (inr (z, ha, ea, vz)) = absurd (impossible o (rw ea at e))
+  Moves-of (Loc.Xmm a) (Loc.Out k) o ra rb fa fb sp e = by (xmm_side fr a fa)
+    where
+      by : XmmSide fr a → PlacedMove F (Loc.Xmm a) (Loc.Out k) (at_span fr.span o)
+      by (inl (ha, ea)) = absurd (impossible o (rw ea at e))
+      by (inr (z, ha, ea, vz)) = absurd (impossible o (rw ea at e))
+  Moves-of (Loc.In k) (Loc.Xmm b) o ra rb fa fb sp e = by (xmm_side fr b fb)
+    where
+      by : XmmSide fr b → PlacedMove F (Loc.In k) (Loc.Xmm b) (at_span fr.span o)
+      by (inl (hb, eb)) = absurd (impossible o (rw eb at e))
+      by (inr (z, hb, eb, vz)) = absurd (impossible o (rw eb at e))
+  Moves-of (Loc.Out k) (Loc.Xmm b) o ra rb fa fb sp e = by (xmm_side fr b fb)
+    where
+      by : XmmSide fr b → PlacedMove F (Loc.Out k) (Loc.Xmm b) (at_span fr.span o)
+      by (inl (hb, eb)) = absurd (impossible o (rw eb at e))
+      by (inr (z, hb, eb, vz)) = absurd (impossible o (rw eb at e))
+  Moves-of (Loc.In j) (Loc.In k) o ra rb fa fb sp e = absurd (impossible o e)
+  Moves-of (Loc.In j) (Loc.Out k) o ra rb fa fb sp e = absurd (impossible o e)
+  Moves-of (Loc.Out j) (Loc.In k) o ra rb fa fb sp e = absurd (impossible o e)
+  Moves-of (Loc.Out j) (Loc.Out k) o ra rb fa fb sp e = absurd (impossible o e)
+
+-- what a line asks of the frame
+abbrev pub LineOk : (ℕ → Places) → Frame → Layout → LowInst → Type 0
+LineOk π fr F Inst.Nop = Unit {0}
+LineOk π fr F (Inst.Havoc d) = Unit {0}
+LineOk π fr F (Inst.Address d at) = ¬ (d.n ≡ 4)
+LineOk π fr F (Inst.Op o) = OpRoom F o × OpFits F.cells F.vectors F.span o × Spared F o
+LineOk π fr F (Inst.Move d s) =
+    LocIn F d
+    × LocIn F s
+    × LocFits fr d
+    × LocFits fr s
+    × Spares d
+    × ((d ≡ s) ⊎ Real_move (move_of (place_of fr d) (place_of fr s)))
+LineOk π fr F (Inst.Call g) = Sends F (π g.id)
+
+mod _ (π : ℕ → Places) (L : Graph) (F : Layout) (n : ℕ) (sigs : Signatures)
+    (tells : (g : ℕ) → places_at sigs g ≡ π g)
+    (stays : (g : ℕ) → (row_at sigs g).in_line ≡ (π g).in_line) (fr : Frame) (apart : Apart F)
+    (cells : F.cells ≡ fr.cells) (vectors : F.vectors ≡ fr.vectors) (span : F.span ≡ fr.span)
+    (top : F.top ≡ fr.top) where
+  moved_Does : (c c' : Code) (d s : Loc) (m : Option Op)
+      → move_of (place_of fr d) (place_of fr s) ≡ m
+      → MovedCode fr c c' m
+      → LocIn F d
+      → LocIn F s
+      → LocFits fr d
+      → LocFits fr s
+      → Spares d
+      → ((d ≡ s) ⊎ Real_move m)
+      → Does π L F n c c' (Inst.Move d s)
+  moved_Does c c' d s (Option.some o) e w rd rs fd fs sp ok =
+      Does-Move π L F n c c' d s (at_span fr.span o) w
+        (placed_Moves apart (Moves-of F fr apart cells vectors span top d s o rd rs fd fs sp e))
+  moved_Does c c' d s Option.none e w rd rs fd fs sp (inl one) =
+      rw (w, one) (Does-stays π L F n c s)
+  moved_Does c c' d s Option.none e w rd rs fd fs sp (inr none) = absurd none
+
+  pub line_Does :
+      (c c' : Code) (x : LowInst) → LineOk π fr F x → Emitted sigs fr c c' x → Does π L F n c c' x
+  line_Does c c' Inst.Nop ok e = rw e (Does-nop π L F n c)
+  line_Does c c' (Inst.Havoc d) ok e = rw e (Does-havoc π L F n c d)
+  line_Does c c' (Inst.Address d at) ok e = Does-Address π L F n c c' d at e ok
+  line_Does c c' (Inst.Op o) ok e = Does-op_at π L F n c c' o _ e λ k h.
+      rw (← cells, ← vectors, ← span)
+        (same_of F apart k o ok.0 ok.1 ok.2 (rw (← cells, ← vectors, ← span) at h))
+  line_Does c c' (Inst.Call g) ok (inl (inl (jumps, (b, clear, via, e)))) =
+      does_call π L F n c b c' g via (sym (stays g.id) ∙ jumps) clear e ok
+  line_Does c c' (Inst.Call g) ok (inl (inr e)) =
+      does_call_bare π L F n c c' g (sym (stays g.id) ∙ e.0) e.1 ok
+  line_Does c c' (Inst.Call g) ok (inr e) =
+      does_in_line π L F n c c' g e.0 (rw (← tells g.id) e.1) (rw (← tells g.id) e.2) e.3 ok
+  line_Does c c' (Inst.Move d s) ok (inl w) = rw (w.1, w.0) (Does-stays π L F n c s)
+  line_Does c c' (Inst.Move d s) ok (inr w) =
+      moved_Does c c' d s (move_of (place_of fr d) (place_of fr s)) refl w ok.0 ok.1 ok.2 ok.3 ok.4
+        ok.5

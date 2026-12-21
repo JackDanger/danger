@@ -1,0 +1,291 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A statement with no body computes a value from what it reads, and then may assign it.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Bulk use bulk_transfer
+from RattleDenotation.Constants use constant_of
+from RattleDenotation.Context use Action, Context, concrete
+from RattleDenotation.Denotation use
+    Flow, aborting, choose_nans, finish_with, load_constant, normally, or_fault, run_action,
+    run_actions, run_rvalue, run_statement, run_transfer
+from RattleDenotation.Expressions use
+    Locals, callee_too_deep, evaluate, part_too_deep, read, read_callee, read_generic, store_action
+from RattleDenotation.Operations use Call, Op, call
+from RattleDenotation.Vectors use as_all_ones, becomes_bytes, build, lane_of, plan_for
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Syntax use
+    Local, Operand, Rvalue, Statement, Ty, VectorOp, all_ones_if, assign, bulk, call, constant,
+    copy, each_lane, first_lanes, fold, from_array, gather, get_lane, lane_indices, masked_load,
+    masked_store, read_constant, reinterpret, scatter, set_bits, set_lane, sha256_rounds,
+    sha256_schedule, shuffle, shuffle_by, store, swizzle, to_array, to_bitmask, to_bools, top_bits,
+    true_lanes, type_overflow, vector, works_on_lanes
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value
+from RattleMirOptimizer.Promote.Reads use
+    callee_operands, operands_of, place_operands, table_operands, vector_operands
+from RattleMirOptimizer.Proofs.Promote.Reads use
+    ReadAlike, all_alike, both_alike, callee_alike, place_alike, rvalue_alike, table_alike
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleTrees.Node use fault, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, pure-bind
+from RattleTrees.Tree use node, pure, trigger, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub is_leaf : Statement → Bool
+is_leaf (assign _ _) = true
+is_leaf (store _ _) = true
+is_leaf (vector _ _) = true
+is_leaf (bulk _ _ _) = true
+is_leaf (call _ _ _) = true
+is_leaf (read_constant _ _ _ _) = true
+is_leaf _ = false
+
+abbrev pub assigned : Statement → Option Local
+assigned (assign x _) = some x
+assigned (vector x _) = some x
+assigned (bulk x _ _) = some x
+assigned (call x _ _) = some x
+assigned (read_constant x _ _ _) = some x
+assigned _ = none
+
+abbrev pub reads_of : Statement → List Operand
+reads_of (assign _ e) = operands_of e
+reads_of (store place source) = source ∷ place_operands place
+reads_of (vector _ operation) = vector_operands operation
+reads_of (bulk _ _ sources) = sources
+reads_of (call _ callee arguments) = callee_operands callee ++ arguments
+reads_of (read_constant _ witness _ _) = table_operands witness
+reads_of _ = []
+
+mod _ (context : Context) where
+  abbrev run_vector : Option Ty → VectorOp → Locals → Code Value
+  run_vector ty operation locals = do
+    nans ← choose_nans (bind (becomes_bytes operation) (read context locals))
+    plan ← or_fault (bind ty λ own. plan_for context locals own nans operation)
+    lanes ← run_actions plan.lanes
+    pure (plan.result lanes)
+
+  -- Given the type of the local that it assigns.
+  abbrev pub value_of : Option Ty → Statement → Locals → Code Value
+  value_of _ (assign _ e) locals =
+      run_rvalue context.declarations.target e (evaluate context locals e)
+  value_of _ (store place source) locals = choose_nans (read context locals source) >>= λ nans.
+      run_action (store_action context locals place source nans)
+  value_of ty (vector _ operation) locals = do
+    nans ← choose_nans (bind (becomes_bytes operation) (read context locals))
+    plan ← or_fault (bind ty λ own. plan_for context locals own nans operation)
+    lanes ← run_actions plan.lanes
+    pure (plan.result lanes)
+  value_of _ (bulk _ operation sources) locals =
+      or_fault (bind (traverse (read context locals) sources) (bulk_transfer context operation))
+      >>= run_transfer
+  value_of ty (call _ name arguments) locals = do
+    callee ←
+        cond (callee_too_deep context locals name) (aborting type_overflow)
+          (or_fault (read_callee context locals name))
+    values ← or_fault (traverse (read context locals) arguments)
+    result ← or_fault (bind ty (concrete context))
+    trigger {E = Op ⊕ Call} (inr (call callee values result))
+  value_of ty (read_constant _ source trait index) locals = do
+    witness ←
+        cond (part_too_deep context locals source) (aborting type_overflow)
+          (or_fault (read_generic context locals source))
+    held ← or_fault (constant_of context.declarations witness trait index)
+    own ← or_fault ty
+    load_constant context own held
+  value_of _ _ _ = node fault
+
+  abbrev pub ending : List Ty → Option Local → Locals → Value → Code Flow
+  ending types (some x) locals value = finish_with context types locals x value
+  ending _ none locals _ = pure (normally locals)
+
+then_both : {A B C : Type 0} (t : Code A) (f : A → Code B) (k : B → Code C) (g : A → Code C)
+    → ((a : A) → g a ≡ (f a >>= k))
+    → (t >>= g) ≡ (t >>= f >>= k)
+then_both t f k g same = ap (λ (it : _ → Code _). t >>= it) (fun_ext same) ∙ sym (bind_assoc t f k)
+
+pub leaf_runs : (context : Context) (types : List Ty) (it : Statement) (locals : Locals)
+    → is_leaf it ≡ true
+    → run_statement context types it locals ≡ (
+        value_of context (bind (assigned it) (get_elem? types)) it locals
+        >>= ending context types (assigned it) locals)
+leaf_runs _ _ (assign _ _) _ _ = refl
+leaf_runs context _ (store place source) locals _ =
+    then_both (choose_nans (read context locals source))
+      (λ nans. run_action (store_action context locals place source nans))
+      (λ _. pure (normally locals)) _ λ _. refl
+leaf_runs context types (bulk x _ _) locals _ =
+    then_both _ run_transfer (finish_with context types locals x) _ λ _. refl
+leaf_runs context types (vector x _) locals _ =
+    let k = finish_with context types locals x in
+    then_both _ _ k _ λ _. then_both _ _ k _ λ plan.
+      then_both _ (λ lanes. pure (plan.result lanes)) k _
+        λ lanes. sym (pure-bind (plan.result lanes) k)
+leaf_runs context types (call x _ _) locals _ =
+    let k = finish_with context types locals x in
+    then_both _ _ k _ λ _. then_both _ _ k _ λ _. then_both _ _ k _ λ _. refl
+leaf_runs context types (read_constant x _ _ _) locals _ =
+    let k = finish_with context types locals x in
+    then_both _ _ k _ λ _. then_both _ _ k _ λ _. then_both _ _ k _ λ _. refl
+leaf_runs _ _ _ _ never = absurd (false≢true never)
+
+abbrev three : (a b c : Option Value) → Locals
+three a _ _ zero = a
+three _ b _ (suc zero) = b
+three _ _ c _ = c
+
+mod _ (context : Context) (new old : Locals) (ty : Option Ty) where
+  in_a_lane : (count lane : ℕ) (sources : List Operand)
+      → ReadAlike context new old sources
+      → ReadAlike context
+          (λ x. bind (new x) (lane_of count lane))
+          (λ x. bind (old x) (lane_of count lane))
+          sources
+  in_a_lane _ _ [] _ = tt
+  in_a_lane count lane (copy _ ∷ rest) same =
+      (ap (λ it. bind it (lane_of count lane)) same.0, in_a_lane count lane rest same.1)
+  in_a_lane count lane (constant _ _ ∷ rest) same = (refl, in_a_lane count lane rest same.1)
+
+  lanes_alike : (e : Rvalue)
+      → ReadAlike context new old (operands_of e)
+      → (count lane : ℕ)
+      → cond (works_on_lanes e) (evaluate context (λ x. bind (new x) (lane_of count lane)) e) none
+        ≡ cond (works_on_lanes e) (evaluate context (λ x. bind (old x) (lane_of count lane)) e) none
+  lanes_alike e same count lane =
+      ap (λ (it : Option Action). cond (works_on_lanes e) it none)
+        (rvalue_alike context _ _ e (in_a_lane count lane (operands_of e) same))
+
+  vector_alike : (operation : VectorOp)
+      → ReadAlike context new old (vector_operands operation)
+      → run_vector context ty operation new ≡ run_vector context ty operation old
+  vector_alike (each_lane e) same = λ i. pure 0 >>= λ nans.
+      or_fault
+        (bind ty λ own. build context old own nans λ _ count lane. lanes_alike e same count lane i)
+      >>= λ plan. run_actions plan.lanes >>= λ lanes. pure (plan.result lanes)
+  vector_alike (all_ones_if e) same = λ i. pure 0 >>= λ nans.
+      or_fault (
+        bind ty λ own.
+          build context old own nans
+            λ lane_type count lane. bind (lanes_alike e same count lane i) (as_all_ones lane_type))
+      >>= λ plan. run_actions plan.lanes >>= λ lanes. pure (plan.result lanes)
+  vector_alike lane_indices _ = refl
+  vector_alike (fold o _ _) same =
+      λ i. run_vector context ty (fold o (copy 0) (copy 1)) (three (same.0 i) (same.1.0 i) none)
+  vector_alike (get_lane _ _) same =
+      λ i. run_vector context ty (get_lane (copy 0) (copy 1)) (three (same.0 i) (same.1.0 i) none)
+  vector_alike (set_lane _ _ _) same = λ i.
+      run_vector context ty (set_lane (copy 0) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (shuffle_by _ _ _) same = λ i.
+      run_vector context ty (shuffle_by (copy 0) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (swizzle o _ _) same =
+      λ i. run_vector context ty (swizzle o (copy 0) (copy 1)) (three (same.0 i) (same.1.0 i) none)
+  vector_alike (to_bitmask _) same =
+      λ i. run_vector context ty (to_bitmask (copy 0)) (three (same.0 i) none none)
+  vector_alike (from_array _) same =
+      λ i. run_vector context ty (from_array (copy 0)) (three (same.0 i) none none)
+  vector_alike (to_array _) same =
+      λ i. run_vector context ty (to_array (copy 0)) (three (same.0 i) none none)
+  vector_alike (reinterpret _) same =
+      λ i. run_vector context ty (reinterpret (copy 0)) (three (same.0 i) none none)
+  vector_alike (sha256_rounds _ _) same = λ i.
+      run_vector context ty (sha256_rounds (copy 0) (copy 1)) (three (same.0 i) (same.1.0 i) none)
+  vector_alike (sha256_schedule _) same =
+      λ i. run_vector context ty (sha256_schedule (copy 0)) (three (same.0 i) none none)
+  vector_alike (shuffle _ _ o) same =
+      λ i. run_vector context ty (shuffle (copy 0) (copy 1) o) (three (same.0 i) (same.1.0 i) none)
+  vector_alike (VectorOp.select (true_lanes _) _ _) same = λ i.
+      run_vector context ty (VectorOp.select (true_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (masked_load (true_lanes _) _ _) same = λ i.
+      run_vector context ty (masked_load (true_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (gather (true_lanes _) _ _) same = λ i.
+      run_vector context ty (gather (true_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (masked_store (true_lanes _) _ _) same = λ i.
+      run_vector context ty (masked_store (true_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (scatter (true_lanes _) _ _) same = λ i.
+      run_vector context ty (scatter (true_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (to_bools (true_lanes _)) same =
+      λ i. run_vector context ty (to_bools (true_lanes (copy 0))) (three (same.0 i) none none)
+  vector_alike (VectorOp.select (top_bits _) _ _) same = λ i.
+      run_vector context ty (VectorOp.select (top_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (masked_load (top_bits _) _ _) same = λ i.
+      run_vector context ty (masked_load (top_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (gather (top_bits _) _ _) same = λ i.
+      run_vector context ty (gather (top_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (masked_store (top_bits _) _ _) same = λ i.
+      run_vector context ty (masked_store (top_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (scatter (top_bits _) _ _) same = λ i.
+      run_vector context ty (scatter (top_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (to_bools (top_bits _)) same =
+      λ i. run_vector context ty (to_bools (top_bits (copy 0))) (three (same.0 i) none none)
+  vector_alike (VectorOp.select (set_bits _) _ _) same = λ i.
+      run_vector context ty (VectorOp.select (set_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (masked_load (set_bits _) _ _) same = λ i.
+      run_vector context ty (masked_load (set_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (gather (set_bits _) _ _) same = λ i.
+      run_vector context ty (gather (set_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (masked_store (set_bits _) _ _) same = λ i.
+      run_vector context ty (masked_store (set_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (scatter (set_bits _) _ _) same = λ i.
+      run_vector context ty (scatter (set_bits (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (to_bools (set_bits _)) same =
+      λ i. run_vector context ty (to_bools (set_bits (copy 0))) (three (same.0 i) none none)
+  vector_alike (VectorOp.select (first_lanes _) _ _) same = λ i.
+      run_vector context ty (VectorOp.select (first_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (masked_load (first_lanes _) _ _) same = λ i.
+      run_vector context ty (masked_load (first_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (gather (first_lanes _) _ _) same = λ i.
+      run_vector context ty (gather (first_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (masked_store (first_lanes _) _ _) same = λ i.
+      run_vector context ty (masked_store (first_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (scatter (first_lanes _) _ _) same = λ i.
+      run_vector context ty (scatter (first_lanes (copy 0)) (copy 1) (copy 2))
+        (three (same.0 i) (same.1.0 i) (same.1.1.0 i))
+  vector_alike (to_bools (first_lanes _)) same =
+      λ i. run_vector context ty (to_bools (first_lanes (copy 0))) (three (same.0 i) none none)
+
+  pub value_alike : (it : Statement)
+      → ReadAlike context new old (reads_of it)
+      → value_of context ty it new ≡ value_of context ty it old
+  value_alike (assign _ e) same =
+      ap (run_rvalue context.declarations.target e) (rvalue_alike context new old e same)
+  value_alike (store place source) same =
+      let places = λ (next : Pointer → Concrete → Option Action).
+        place_alike context new old place next same.1 in
+      simp (same.0, places)
+  value_alike (vector _ operation) same = vector_alike operation same
+  value_alike (bulk _ _ sources) same = rw (all_alike context new old sources same)
+  value_alike (call _ name sources) same =
+      let both = both_alike context new old (callee_operands name) sources same in
+      let callees = callee_alike context new old name both.0 in
+      rw (all_alike context new old sources both.1, callees.0, callees.1)
+  value_alike (read_constant _ source _ _) same =
+      let both = table_alike context new old source same in rw (both.0, both.1)
+  value_alike _ _ = refl

@@ -1,0 +1,553 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the functions of `pack.rt` keep true, and what each one writes.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body, append, body_of
+from Rattle.mir.specs.Meaning use generic_arg_of, operand_of, project, ty_of
+from Rattle.mir.types use
+    rvalue-GenericArg as GenericArg, rvalue-Operand as Operand, rvalue-Projection as Projection,
+    ty-Ty as Ty
+from Rattle.specializer.specs.Inside use IsInside, IsReadable
+from Rattle.specializer.specs.Internal.Core use Core, Rest, completed, core, is_owed_in, reading_in
+from Rattle.specializer.specs.Internal.Graph use Changes, Holds
+from Rattle.specializer.specs.Internal.Homes use
+    IsFrameOf, IsLegible, IsListed, IsRowAt, folds_of, scan_of, usage_at, variables_of,
+    with_parameters
+from Rattle.specializer.specs.Internal.Leaves use as_mention
+from Rattle.specializer.specs.Internal.Tables use code_of, instruction_of, op_of, tables_of
+from Rattle.specializer.specs.Internal.Terms.Meaning use scalars
+from Rattle.specializer.specs.Internal.Terms.Steps use HasValue, IsBefore, IsWrittenType, Writes
+from Rattle.specializer.specs.Internal.Terms.Table use
+    IsOutput, IsSpan, IsTable, graph_of, output_values, value_of, within
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.PackHomes use Homes as Own-Homes
+from Rattle.specializer.specs.Types.PackPacker use Packer
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, code-Constant as Constant, code-Instruction as Instruction,
+    pack-homes-Usage as Usage, table-Span as Span
+use Rattle.specializer_passes.specs.Packing as New
+from Rattle.specializer_passes.specs.Packing use
+    AreLives, Homes, IsShared, Packing, gives_value, is_access, new_context, no_home
+from Rattle.specializer_passes.specs.Scanning use IsFound
+use Rattle.specializer_passes.specs.Scopes
+from RattleDenotation.Context use concrete
+from RattleDenotation.Program use Program
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use is_some, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, Declarations
+use RattleSpecializer.Code as Theory
+from RattleSpecializer.Code use
+    Extends, Op, Reading, blank, by_instance, is_address, listing_of, slice
+use RattleSpecializer.Meaning as Old
+from RattleSpecializer.Meaning use Each, Frame, HasType, IsCodeOf, Rewrites, at, variable
+from RattleTables.Table use IsIn
+from native.List use get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, reverse, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as Maybe, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+-- ## Operands and exits
+
+pub data IsOperandFor (store : Store) (values : List Usage) (value : ℕ) : Operand → Type 0 where
+  at_home :
+      value < 2 ^ 31 → IsOperandFor store values value (Operand.Copy (usage_at values value).home)
+  a_constant : (own : Constant) (ty : Ty)
+      → 2 ^ 31 ≤ value
+      → (value - 2 ^ 31 < length store.constants
+          → get_elem? store.constants (value - 2 ^ 31) ≡ some own)
+      → (own.ty < 20 → get_elem? scalars own.ty ≡ some (ty_of ty))
+      → IsOperandFor store values value (Operand.Constant ty own.bits)
+
+abbrev pub AreOperandsFor : Store → List Usage → Span → List Operand → Type 0
+AreOperandsFor store values list operands =
+    list.start + list.len < 2 ^ 32
+    → Each (IsOperandFor store values) (slice store.lists list.start list.len) operands
+
+-- Innermost first.
+abbrev pub AreBefore : (position : ℕ) (targets : List ℕ) → Type 0
+AreBefore _ [] = Unit
+AreBefore position (inner ∷ outer) = (inner < position) × AreBefore inner outer
+
+abbrev pub IsDepthOf : (scopes : List ℕ) (target depth : ℕ) → Type 0
+IsDepthOf scopes target depth =
+    (position other : ℕ)
+    → AreBefore position (reverse scopes)
+    → get_elem? (reverse scopes) other ≡ some target
+    → depth ≡ other
+
+-- ## The state
+
+pub record State : Type 0 where
+  pub terms : Terms
+  pub graph : Graph
+  pub values : List Usage
+  pub locals : List Ty
+
+abbrev pub state : Terms → Graph → List Usage → List Ty → State
+state terms graph values locals = record {
+  terms = terms;
+  graph = graph;
+  values = values;
+  locals = locals;
+}
+
+abbrev pub state_of : Terms → Graph → Packer → State
+state_of terms graph p = state terms graph p.homes.values p.locals
+
+abbrev pub reading_at : Core → Reading
+reading_at it = completed (reading_in it)
+
+pub record IsKept (old new : Core) : Type 0 where
+  pub writes : Writes old.terms new.terms
+  pub reading : Extends (reading_at old) (reading_at new)
+
+pub record Keeps (old new : State) : Type 1 where
+  pub changes : Changes old.terms new.terms old.graph new.graph IsKept
+
+-- Homes that have been read before `here` stay, as do those that have been given.
+pub record Lasts (here : ℕ) (old new : State) : Type 0 where
+  pub output : IsBefore old.terms.output.terms new.terms.output.terms
+  pub locals : IsBefore old.locals new.locals
+  pub folds :
+      (value : ℕ) → (usage_at new.values value).is_folded ≡ (usage_at old.values value).is_folded
+  pub homes : (value : ℕ)
+      → (value < here) ⊎ ¬ ((usage_at old.values value).home ≡ no_home)
+      → (usage_at new.values value).home ≡ (usage_at old.values value).home
+
+pub record Job (store : Store) (code : Code) : Type 0 where
+  pub rest : Rest
+  pub program : Program
+  pub frame : Frame
+  pub last : ℕ → ℕ
+  pub has_store : rest.store ≡ store
+  pub has_program : frame.context.declarations ≡ program.declarations
+  pub is_frame : IsFrameOf store code frame
+  pub is_closed : frame.reading.is_open ≡ false
+  pub pointer : Old.IsType frame 4 Mir.raw_pointer
+  pub variables : (number term : ℕ)
+      → get_elem? (variables_of store code) number ≡ some term
+      → HasType frame (variable frame number) term
+
+-- How far locals have been given, and callees named.
+pub record Mark : Type 0 where
+  pub housed : ℕ
+  pub named : ℕ
+
+abbrev pub mark : (housed named : ℕ) → Mark
+mark housed named = record { housed = housed; named = named }
+
+mod _ {store : Store} {code : Code} (job : Job store code) (it : State) where
+  abbrev declarations : Declarations
+  declarations = job.frame.context.declarations
+
+  abbrev pub core_at : Core
+  core_at = core job.rest it.terms it.graph
+
+  abbrev pub homes_at : Homes
+  homes_at = record {
+    home = λ value. (usage_at it.values value).home;
+    folds = λ value. (usage_at it.values value).is_folded;
+    last = job.last;
+  }
+
+  abbrev pub packing_at : Packing
+  packing_at = record {
+    old = job.frame;
+    variables = variables_of store code;
+    homes = homes_at;
+    terms = output_values declarations it.terms.output;
+    types = map ty_of it.locals;
+  }
+
+  abbrev pub HasLocal : (local term : ℕ) → Type 0
+  HasLocal local term =
+      (ty : Ty) × (get_elem? it.locals local ≡ some ty)
+      × IsWrittenType declarations (graph_of it.terms) it.terms.output term (ty_of ty)
+
+  abbrev pub IsLaidOut : Ty → Type 0
+  IsLaidOut ty =
+      (term : ℕ) × (own : Concrete) × IsWrittenType declarations (graph_of it.terms) it.terms.output
+        term (ty_of ty)
+      × (job.frame.reading.value term ≡ some own)
+      × (is_some (layout_of declarations own) ≡ true)
+
+  pub record IsOwn (value : ℕ) : Type 0 where
+    pub gives : gives_value (at job.frame value).op ≡ true
+    pub is_local : homes_at.home value < length it.locals
+    pub no_variable :
+        (homes_at.home value < code.parameter_count)
+        ⊎ (code.parameter_count + code.variables.len ≤ homes_at.home value)
+    pub after_others : (other : ℕ)
+        → homes_at.home other ≡ homes_at.home value
+        → other < value
+        → job.last other < value
+
+  -- It is the last value so far in a local of this type.
+  pub record Lends (value term : ℕ) : Type 0 where
+    pub own : IsOwn value
+    pub has_type : HasLocal (homes_at.home value) term
+    pub is_latest : (other : ℕ) → homes_at.home other ≡ homes_at.home value → other ≤ value
+
+  -- All that holds from when the output is cleared.
+  pub record IsWriting : Type 1 where
+    pub holds : Holds core_at job.program
+    pub output : IsOutput declarations (graph_of it.terms) it.terms.output
+    pub reads : Extends job.frame.reading (reading_at core_at)
+
+  pub record IsUnderWay (now : Mark) : Type 1 where
+    pub writing : IsWriting
+    pub count : length it.values ≡ code.instructions.len
+    pub lives : AreLives job.frame (variables_of store code) homes_at
+    pub each : (value : ℕ)
+        → (homes_at.home value ≡ no_home)
+          ⊎ (IsShared job.frame (variables_of store code) homes_at value
+              ⊎ ((value < now.housed) × IsOwn value))
+    pub lasts : (value : ℕ) → job.last value ≤ (usage_at it.values value).last
+    pub lenders : (value : ℕ)
+        → let term = (usage_at it.values value).lends in
+          (term ≡ no_home) ⊎ ((value < now.housed) × Lends value term)
+    pub parameters : (index : ℕ)
+        → index < code.parameter_count
+        → (homes_at.home index ≡ index) × HasLocal index (at job.frame index).ty
+    pub variables : (number term : ℕ)
+        → get_elem? (variables_of store code) number ≡ some term
+        → HasLocal (code.parameter_count + number) term
+    pub has_room :
+        (code.parameter_count + code.variables.len ≤ length it.locals)
+        × (length it.locals ≤ no_home)
+    pub are_laid_out : (index : ℕ) (ty : Ty) → get_elem? it.locals index ≡ some ty → IsLaidOut ty
+    pub owes : (position id : ℕ)
+        → position < now.named
+        → (at job.frame position).op ≡ Op.call
+        → job.frame.reading.name (at job.frame position).c ≡ some (by_instance id)
+        → is_owed_in core_at (at job.frame position).c ≡ true
+
+-- What is written means this, however the packing goes on.
+pub record Goes (store : Store) (code : Code) (before after : Mark) (old new : State)
+    (Premise : Frame → Type 0) (Result : Packing → Type 0) : Type 1 where
+  pub keeps : Keeps old new
+  pub at : (job : Job store code)
+      → IsUnderWay job old before
+      → Premise job.frame
+      → IsUnderWay job new after
+        × (before.housed ≤ after.housed)
+        × Lasts before.housed old new
+        × ((final : State) → Lasts after.housed new final → Result (packing_at job final))
+
+-- For a function that sees only the terms.
+abbrev pub GoesOnTerms :
+    Store
+    → Code
+    → (values : List Usage) (terms later : Terms) → (Frame → Type 0)
+    → ((here : ℕ) → Packing → Type 0)
+    → Type 1
+GoesOnTerms store code values terms later Premise Result =
+    (graph : Graph) (locals : List Ty) (here : ℕ) (now : Mark)
+    → Goes store code now now (state terms graph values locals) (state later graph values locals)
+        (λ it. (here ≤ now.housed) × Premise it) (Result here)
+
+-- ## Types and places
+
+abbrev pub Means : Frame → (term : ℕ) → Type 0
+Means it term = is_some (it.reading.value term) ≡ true
+
+abbrev pub IsLaid : Frame → (term : ℕ) → Type 0
+IsLaid it term = (ty : Mir.Ty) × Old.IsType it term ty
+
+abbrev pub GivesLocal :
+    (terms later : Terms) (values more : List Usage) (locals all : List Ty) (value term local : ℕ)
+    → Type 1
+GivesLocal terms later values more locals all value term local =
+    (store : Store) (code : Code) (graph : Graph) (named : ℕ)
+    → Goes store code (mark value named) (mark (suc value) named) (state terms graph values locals)
+        (state later graph more all) (λ it. IsLaid it term × (gives_value (at it value).op ≡ true))
+        λ it. (local ≡ it.homes.home value) × New.HasHome it value (it.old.reading.value term)
+
+abbrev pub TellsFolded : List Usage → (value : ℕ) → Bool → Type 0
+TellsFolded values value true =
+    (value < 2 ^ 31) × (value < length values) × ((usage_at values value).is_folded ≡ true)
+TellsFolded values value false = value < 2 ^ 31 → (usage_at values value).is_folded ≡ false
+
+abbrev pub IsStepFor : Store → List Usage → Instruction → Op → Maybe Projection → Type 0
+IsStepFor _ _ row Op.field step = step ≡ Some (Projection.Field (row.b / 2 ^ 16) (row.b % 2 ^ 16))
+IsStepFor store values row Op.element step =
+    (index : Operand) × IsOperandFor store values row.b index
+    × (step ≡ Some (Projection.Element index))
+IsStepFor store values row Op.further step =
+    (count : Operand) × IsOperandFor store values row.b count
+    × (step ≡ Some (Projection.Further count))
+IsStepFor _ _ _ _ step = step ≡ None
+
+abbrev pub HasBase : Frame → Instruction → Type 0
+HasBase it row = (place : Mir.Place) × Old.PointsTo it row.a row.c place
+
+abbrev pub HasPlace : Frame → Instruction → Type 0
+HasPlace it row =
+    HasBase it row × (is_address (op_of row.op) ≡ true → is_some (it.reading.value row.ty) ≡ true)
+
+abbrev pub IsPlace : Packing → (here : ℕ) → Instruction → Mir.Place → Type 0
+IsPlace it here row place =
+    cond (is_address (op_of row.op)) (New.Steps it here (instruction_of row) place)
+      (New.PointsTo it here row.a row.c place)
+
+abbrev pub WritesPlace :
+    (old new : List Projection) → Instruction → Operand × Ty → (here : ℕ) → Packing → Type 0
+WritesPlace old new row root here it =
+    (is_some (concrete (new_context it) (ty_of root.1)) ≡ true)
+    × (old ≡ [] → IsPlace it here row (project (Mir.deref (operand_of root.0) (ty_of root.1)) new))
+
+-- ## Statements and bodies
+
+pub record Stays (old new : Packer) : Type 0 where
+  pub packing : new.packing ≡ old.packing
+  pub scopes : new.scopes ≡ old.scopes
+  pub folds : folds_of new.homes.values ≡ folds_of old.homes.values
+
+abbrev pub IsInBody : Frame → (position : ℕ) → Instruction → (Op → Type 0) → Type 0
+IsInBody it position row Is =
+    IsRowAt it position row × (it.parameter_count ≤ position) × Is (op_of row.op)
+
+mod _ (store : Store) (terms later : Terms) (g after : Graph) (old new : Packer) where
+  abbrev pub GoesOn : (before after : Mark) → (Frame → Type 0) → (Packing → Type 0) → Type 1
+  GoesOn before now =
+      Goes store old.packing before now (state_of terms g old) (state_of later after new)
+
+  abbrev pub Adds : (Mir.Body → Type 0) → Type 0
+  Adds Is =
+      (first : Mir.Body) × (body_of new.writer.body ≡ append (body_of old.writer.body) first)
+      × Is first
+
+  abbrev pub WritesRow : Instruction → (own : ℕ) → (Frame → Op → Type 0) → Type 1
+  WritesRow row own Is =
+      GoesOn (mark own own) (mark (suc own) (suc own))
+        (λ it. IsInBody it own row (Is it) × AreBefore own (reverse old.scopes))
+        λ it. Adds (New.Packs it own (reverse old.scopes) (op_of row.op))
+
+  abbrev pub WritesBody : (from next : ℕ) → Body → Type 1
+  WritesBody from next body =
+      GoesOn (mark from from) (mark next next)
+        (λ it. (it.parameter_count ≤ from) × AreBefore from (reverse old.scopes))
+        λ it.
+          (end : ℕ) × New.Writes it (reverse old.scopes) from end (body_of body)
+          × New.IsAfter it end next
+          × (from ≤ end)
+          × (end ≤ next)
+
+  -- `from` is where its first body starts.
+  abbrev pub WritesCompound : Instruction → (own from next : ℕ) → (Op → Type 0) → Type 1
+  WritesCompound row own from next Is =
+      GoesOn (mark own own) (mark next next)
+        (λ it. IsInBody it own row Is × AreBefore own (reverse old.scopes) × (from ≡ suc own))
+        λ it.
+          (own < next)
+          × Adds λ first.
+            (s : Mir.Statement) × (first ≡ Mir.seq s Mir.skip)
+            × New.WritesOne it (reverse old.scopes) own next s
+
+-- ## What is left
+
+abbrev pub WritesHeader :
+    Store → Code → (terms later : Terms) (old new : Own-Homes) (locals all : List Ty) → Type 1
+WritesHeader store code terms later old new locals all =
+    (graph : Graph)
+    → let (before, after) : State × State =
+        (state terms graph old.values locals, state later graph new.values all) in
+      Keeps before after
+      × ((job : Job store code)
+          → IsWriting job before
+          → length old.values ≡ code.instructions.len
+          → IsFound job.frame (variables_of store code) 0 job.last (scan_of old)
+          → IsUnderWay job after (mark code.parameter_count code.parameter_count))
+
+-- Its locals, which are written before the homes are found.
+abbrev pub WritesLocals : Store → Code → (terms later : Terms) (locals all : List Ty) → Type 1
+WritesLocals store code terms later locals all =
+    (old new : Own-Homes)
+    → new.values ≡ with_parameters old.values code.parameter_count
+    → WritesHeader store code terms later old new locals all
+
+abbrev pub arguments_at : Terms → Span → Option (List Concrete)
+arguments_at terms span = traverse (value_of terms) (within terms.arguments span)
+
+abbrev pub AreArguments : Terms → Span → Type 0
+AreArguments terms span =
+    0 < span.len → IsSpan span terms.arguments × (is_some (arguments_at terms span) ≡ true)
+
+-- The first `count` of them.
+abbrev pub WritesArguments : (terms later : Terms) → Span → (count : ℕ) → List GenericArg → Type 1
+WritesArguments terms later span count written =
+    (store : Store) (code : Code) (values : List Usage)
+    → GoesOnTerms store code values terms later (λ _. AreArguments terms span)
+        λ here it.
+          (arguments : List Concrete)
+          → arguments_at terms span ≡ some arguments
+          → Each (New.IsArgument it here) (take count arguments) (map generic_arg_of written)
+
+-- The last `count` of them.
+abbrev pub StacksTerms :
+    Store → (terms later : Terms) → Span → (count : ℕ) (are_terms : Bool) → List (Ty × ℕ) → Type 1
+StacksTerms store terms later list count are_terms stacked =
+    let listed = slice store.lists list.start list.len in
+    (g : Graph) (code : Code) (values : List Usage) (locals : List Ty) (here : ℕ) (now : Mark)
+    → Goes store code now now (state terms g values locals) (state later g values locals)
+        (λ it. (list.start + list.len < 2 ^ 32) × ((term : ℕ) → IsIn term listed → Means it term))
+        λ it.
+          Each (New.IsMention it here) (slice store.lists (list.start + (list.len - count)) count)
+            (map (as_mention are_terms) (reverse stacked))
+
+mod _ (store : Store) (terms later : Terms) (g after : Graph) (old new : Packer) where
+  abbrev pub WritesCall : Instruction → (target : ℕ) → Type 1
+  WritesCall row target =
+      (own : ℕ)
+      → GoesOn store terms later g after old new (mark (suc own) own) (mark (suc own) (suc own))
+          (λ it. IsInBody it own row λ op. op ≡ Op.call)
+          λ it. Adds store terms later g after old new λ first.
+            (name : Mir.FunctionRef) × (arguments : List Mir.Operand) × New.Names it own name
+            × New.AreOperands it own row.a row.b arguments
+            × (first ≡ Mir.seq (Mir.call target name arguments) Mir.skip)
+
+-- The kinds of rows that functions of their own write.
+abbrev pub is_listed : Op → Bool
+is_listed Op.construct = true
+is_listed Op.call = true
+is_listed Op.addr = true
+is_listed Op.with_addr = true
+is_listed _ = false
+
+abbrev pub is_plain : Op → Bool
+is_plain Op.literal = true
+is_plain Op.size_of = true
+is_plain Op.align_of = true
+is_plain Op.const_value = true
+is_plain (Op.unary _) = true
+is_plain (Op.binary _) = true
+is_plain Op.cast = true
+is_plain Op.truncating_cast = true
+is_plain Op.extract = true
+is_plain Op.variant_of = true
+is_plain _ = false
+
+abbrev pub PacksFunction :
+    Store → (terms later : Terms) (g after : Graph) → Code → Mir.Function → Type 1
+PacksFunction store terms later g after code packed =
+    (rest : Rest) (program : Program) (f : Mir.Function)
+    → let (old, new) : Core × Core = (core rest terms g, core rest later after) in
+      rest.store ≡ store
+      → Holds old program
+      → IsCodeOf (tables_of store) (reading_at old) (code_of code) program.declarations f
+      → Rewrites program f packed
+        × ((call : Theory.Instruction) (id : ℕ)
+            → IsIn call (listing_of (tables_of store) (code_of code))
+            → call.op ≡ Op.call
+            → (reading_at old).name call.c ≡ some (by_instance id)
+            → is_owed_in new call.c ≡ true)
+
+-- ## What the look-ups need
+
+pub record CanPack (store : Store) (terms : Terms) (graph : Graph) (code : Code) : Type 1 where
+  pub rest : Rest
+  pub program : Program
+  pub f : Mir.Function
+  pub has_store : rest.store ≡ store
+  pub holds : Holds (core rest terms graph) program
+  pub is_code :
+      IsCodeOf
+        (tables_of store)
+        (reading_at (core rest terms graph))
+        (code_of code)
+        program.declarations f
+  pub readable : IsReadable store code
+
+-- The code has a meaning in some frame of which `P` holds.
+pub record IsSet (store : Store) (code : Code) (terms : Terms) (graph : Graph) (folds : List Bool)
+    (P : Frame → Type 0) : Type 1 where
+  pub job : Job store code
+  pub legible : IsLegible store code
+  pub holds : Holds (core job.rest terms graph) job.program
+  pub reads : Extends job.frame.reading (reading_at (core job.rest terms graph))
+  pub count : length folds ≡ code.instructions.len
+  pub folded : (value : ℕ)
+      → is_address (at job.frame value).op ≡ true
+      → (at job.frame value).folds ≡ true
+      → get_or folds value false ≡ true
+  pub addresses :
+      (value : ℕ) → get_or folds value false ≡ true → is_address (at job.frame value).op ≡ true
+  pub premise : P job.frame
+
+abbrev pub IsSetOnTerms : Store → Code → Terms → List Usage → (Frame → Type 0) → Type 1
+IsSetOnTerms store code terms values P =
+    (graph : Graph) × IsSet store code terms graph (folds_of values) P
+
+pub record IsAtRow (store : Store) (code : Code) (own : ℕ) (row : Instruction) (it : Frame)
+    : Type 0 where
+  pub is : IsRowAt it own row
+  pub in_body : it.parameter_count ≤ own
+  pub inside : IsInside store code own row
+
+abbrev pub IsAccessIn : Store → Code → Instruction → Type 0
+IsAccessIn store code row =
+    (position : ℕ) × IsInside store code position row × (is_access (op_of row.op) ≡ true)
+
+-- Writing terms leaves what they mean.
+pub record MeansAlike (old new : Terms) : Type 0 where
+  pub table : (declarations : Declarations) → IsTable declarations old → IsTable declarations new
+  pub graph : graph_of new ≡ graph_of old
+
+abbrev pub CanWriteAll : Terms → List ℕ → Type 0
+CanWriteAll terms all =
+    (declarations : Declarations) × IsTable declarations terms
+    × ((term : ℕ) → IsIn term all → HasValue terms term)
+
+abbrev pub CanWriteListed : Store → Terms → (start count : ℕ) → Type 0
+CanWriteListed store terms start count =
+    IsListed store start count × CanWriteAll terms (slice store.lists start count)
+
+abbrev pub CanWriteArguments : Terms → Span → Type 0
+CanWriteArguments terms span =
+    0 < span.len → IsSpan span terms.arguments × CanWriteAll terms (within terms.arguments span)
+
+pub record CanWriteHeader (store : Store) (code : Code) (terms : Terms) : Type 0 where
+  pub legible : IsLegible store code
+  pub declarations : Declarations
+  pub table : IsTable declarations terms
+  pub parameters : (index : ℕ)
+      → index < code.parameter_count
+      → HasValue terms (get_or (listing_of (tables_of store) (code_of code)) index blank).ty
+  pub variables : (term : ℕ) → IsIn term (variables_of store code) → HasValue terms term
+
+mod _ (store : Store) (terms : Terms) (p : Packer) where
+  abbrev pub CanWriteIn : Graph → (Frame → Type 0) → Type 1
+  CanWriteIn g = IsSet store p.packing terms g (folds_of p.homes.values)
+
+  abbrev pub CanWriteAt : Graph → Instruction → (own : ℕ) → Type 1
+  CanWriteAt g row own = CanWriteIn g (IsAtRow store p.packing own row)
+
+  abbrev pub CanWriteRow : Instruction → (own : ℕ) → Type 1
+  CanWriteRow row own = (g : Graph) × CanWriteAt g row own
+
+-- How the rows nest, within the scopes that are open.
+mod _ (store : Store) (p : Packer) where
+  abbrev rows : Theory.Listing
+  rows = listing_of (tables_of store) (code_of p.packing)
+
+  abbrev pub IsBodyTo : (from end : ℕ) → Type 0
+  IsBodyTo = Scopes.IsBody rows (reverse p.scopes)
+
+  abbrev pub IsClosedAt : (from end : ℕ) → Type 0
+  IsClosedAt = Scopes.IsClosed rows (reverse p.scopes)
+
+  abbrev pub IsPast : (end next : ℕ) → Type 0
+  IsPast = Scopes.IsPast rows
+
+  abbrev pub IsOneTo : (here next : ℕ) → Type 0
+  IsOneTo = Scopes.IsOne rows (reverse p.scopes)
+
+  abbrev pub AreArmsTo : (count from next : ℕ) → Type 0
+  AreArmsTo = Scopes.AreArms rows (reverse p.scopes)

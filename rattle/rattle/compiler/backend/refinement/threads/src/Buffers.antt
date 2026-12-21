@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory with a store buffer for each thread, as in x86-TSO, and what an instruction does to it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
+from RattleFunction.Processor use Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Values for some addresses.
+abbrev pub Patch : Type 0
+Patch = (address : ℕ) → Option ℕ
+
+abbrev pub no_patch : Patch
+no_patch _ = none
+
+abbrev pub patched : Patch → (old : ℕ → ℕ) (address : ℕ) → ℕ
+patched patch old address = elim (patch address) [ some n ↦ n | none ↦ old address ]
+
+abbrev pub Holds : (bytes : ℕ → ℕ) → Patch → Type 0
+Holds bytes patch = (address n : ℕ) → patch address ≡ some n → bytes address ≡ n
+
+abbrev pub IsWithin : Patch → (area : ℕ → Bool) → Type 0
+IsWithin patch area = (address : ℕ) → is_some (patch address) ≡ true → area address ≡ true
+
+abbrev pub Covers : Patch → Range → Type 0
+Covers patch part = (address : ℕ) → is_some (patch address) ≡ in_range part address
+
+pub record Store : Type 0 where
+  pub patch : Patch
+  pub is_unordered : Bool  -- whether it may pass older stores, as a string instruction's can
+
+pub record Buffered : Type 0 where
+  pub ram : (address : ℕ) → ℕ
+  pub buffers : ThreadId → List Store  -- oldest first
+
+abbrev pub assigned : {A : Type 0} → (ThreadId → A) → ThreadId → A → ThreadId → A
+assigned table id new other = cond (eqb other id) new (table other)
+
+abbrev pub through : List Store → (ram : ℕ → ℕ) (address : ℕ) → ℕ
+through [] ram = ram
+through (oldest ∷ rest) ram = through rest (patched oldest.patch ram)
+
+abbrev pub seen_by : Buffered → ThreadId → (address : ℕ) → ℕ
+seen_by memory id = through (memory.buffers id) memory.ram
+
+-- What was at `old` is now at the start of `new`, and the rest of both is blank.
+abbrev pub after_move : {A : Type 0} (old new : Range) (blank : A) → (ℕ → A) → (address : ℕ) → A
+after_move old new blank table address =
+    cond (in_range new address)
+      (cond (ltb (address - new.start) old.size) (table (old.start + (address - new.start))) blank)
+      (cond (in_range old address) blank (table address))
+
+abbrev pub moved_store : (old new : Range) → Store → Store
+moved_store old new it = record it { patch = after_move old new none it.patch }
+
+-- A buffered store has a physical address, so it moves with its page.
+abbrev pub moved_memory : (old new : Range) → Buffered → Buffered
+moved_memory old new memory = record {
+  ram = after_move old new 0 memory.ram;
+  buffers = λ id. map (moved_store old new) (memory.buffers id);
+}
+
+-- One access, or any piece of one.
+pub data Action : Type 0 where
+  loads : Patch → Action
+  stores : Store → Action
+  locks : (old new : Patch) → Action
+
+abbrev pub read_by : Action → Patch
+read_by (loads old) = old
+read_by (stores _) = no_patch
+read_by (locks old _) = old
+
+abbrev pub written_by : Action → Patch
+written_by (loads _) = no_patch
+written_by (stores it) = it.patch
+written_by (locks _ new) = new
+
+abbrev pub IsLocked : Action → Type 0
+IsLocked (locks _ _) = Unit
+IsLocked _ = ⊥
+
+pub record CanAct (memory : Buffered) (id : ThreadId) (action : Action) : Type 0 where
+  pub finds : Holds (seen_by memory id) (read_by action)
+  pub writes_bytes : (address n : ℕ) → written_by action address ≡ some n → n < 256
+  pub is_drained : IsLocked action → memory.buffers id ≡ []
+
+abbrev pub after_action : Buffered → ThreadId → Action → Buffered
+after_action memory _ (loads _) = memory
+after_action memory id (stores it) = record memory {
+  buffers = assigned memory.buffers id (memory.buffers id ++ [ it ]);
+}
+after_action memory _ (locks _ new) = record memory { ram = patched new memory.ram }
+
+abbrev pub Permits : Rights → Action → Type 0
+Permits (plain readable writable) action =
+    IsWithin (read_by action) readable × IsWithin (written_by action) writable
+Permits (atomic (reads part)) (loads old) = Covers old part
+Permits (atomic (writes part)) (stores it) = Covers it.patch part × (it.is_unordered ≡ false)
+Permits (atomic (updates part)) (locks old new) = Covers old part × Covers new part
+Permits (atomic _) _ = ⊥
+
+abbrev pub IsPlain : Rights → Type 0
+IsPlain (plain _ _) = Unit
+IsPlain (atomic _) = ⊥
+
+abbrev pub lets_write : Rights → (address : ℕ) → Bool
+lets_write (plain _ writable) = writable
+lets_write (atomic (reads _)) = λ _. false
+lets_write (atomic (writes part)) = in_range part
+lets_write (atomic (updates part)) = in_range part
+
+abbrev pub lets_read : Rights → (address : ℕ) → Bool
+lets_read (plain readable _) = readable
+lets_read (atomic (reads part)) = in_range part
+lets_read (atomic (writes _)) = λ _. false
+lets_read (atomic (updates part)) = in_range part
+
+-- An instruction's actions so far, latest first.
+abbrev pub Log : Type 0
+Log = List Action
+
+abbrev pub replayed : Log → (start : ℕ → ℕ) (address : ℕ) → ℕ
+replayed [] start = start
+replayed (latest ∷ earlier) start = patched (written_by latest) (replayed earlier start)
+
+-- The instruction has read what it would have if it had run alone on these bytes.
+abbrev pub Replays : Log → (start : ℕ → ℕ) → Type 0
+Replays [] _ = Unit
+Replays (latest ∷ earlier) start =
+    Holds (replayed earlier start) (read_by latest) × Replays earlier start

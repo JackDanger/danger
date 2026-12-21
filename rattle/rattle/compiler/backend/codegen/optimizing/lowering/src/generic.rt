@@ -1,0 +1,689 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds and reads tables, for `dyn`, function pointers and calls of shared generic code.
+
+ghost { from Rattle.mir.specs.Meaning use function_ref_of, generic_arg_of, operand_of, rvalue_of };
+ghost {
+  from Rattle.mir.types use
+    rvalue-FunctionRef as FunctionRef_variants_, rvalue-GenericArg as GenericArg
+};
+ghost { from Rattle.o3_tracking.specs.Builtins.Finding use is_zero };
+ghost { from Rattle.recipes.specs.Slots use Asks, is_plain, slot_count };
+ghost { from Rattle.to_mid.specs.Internal.Asking use AreMore };
+ghost {
+  from Rattle.to_mid.specs.Internal.Builtins.Finding use
+    AreInScope, AreMeasuresOf, AsksLayout, CallsInLine, CallsTables, Evaluated, FillsGlobals,
+    FillsSlots, FindsAlign, FindsDescriptor, FindsMethod, FindsNothing, FindsSite, FindsSlot,
+    FindsTable, FindsTerm, FindsThreadLocal, FindsWitness, ListsTables, LoadsLowest, LoadsSlot,
+    ReadsPointer, ReadsSlot, SetsOwnTable, StopsAt, StoresTables, TakesSymbol, TakesTable,
+    TrustsLayout, is_table_value
+};
+ghost {
+  from Rattle.to_mid.specs.Internal.Existing use
+    Calls, CallsFor, Has, HasAddress, HasRegister, HasTest, HasWords, IsSet as IsSet_, IsSound,
+    Knows, Makes, Stays, depth_of, greatest, named_by, named_by_argument, named_by_callee,
+    named_by_rvalue
+};
+ghost { from Rattle.to_mid.specs.Internal.Locals use in_area };
+ghost { from Rattle.to_mid.specs.Internal.Moves use LoadsBits, LoadsPower };
+ghost { from RattleIntegers.Integer use negsuc };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfErr, IfOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleTables.Requests use Request };
+ghost { from std.List use map };
+
+use crate::builder::{Builder, Word, number, test, word};
+use crate::call::words;
+use crate::function::Lowering;
+use crate::place::address;
+use crate::{Declined, statement};
+use base::ItemId;
+use ids::{Atomic, Class};
+use layout::Layouts;
+use limits::MAX_TERMS;
+use machine::Width;
+use mid::{Addr, Base, BinOp, Cond, Index, Reg, Test};
+use mir::{AbortKind, FunctionRef, GenericArg, Generics, List, Operand, Rvalue, TermIndex, Ty};
+use o3_graph::Target;
+use object::Symbol;
+use tables::{
+    ALIGN_LOG, CODE, CONST_VALUE, Error, FIRST_METHOD, FIRST_PART, Routine, SIZE, Slots, WITNESS,
+};
+
+/// A word of the cache is zero until it is filled.
+fn is_unfilled(slot: Word) -> Test
+    ensures { result ≡ is_zero slot }
+{
+    test(Cond::Eq, Width::W64, slot, number(0))
+}
+
+/// Another thread may be filling the word.
+pub(crate) fn read_cache<level l>(out: &mut Builder, pointer: Word, offset: i32) -> Word
+where
+    l >= 1,
+    logic l
+    requires { Has out.old pointer × IsSound out.old }
+    ensures value { ReadsSlot out.old out.new pointer offset result }
+    ensures exists { CallsFor out.old out.new result }
+{
+    let reg = out.register(Class::Int, pointer);
+    let place = Addr {
+        base: Base::Reg { reg },
+        index: Index::None,
+        disp: offset,
+    };
+    let address = address::pointer(out, place);
+    words::call_with_words(out, Target::Atomic(Atomic::Load), &[address])
+}
+
+pub(crate) fn call_routine<level l>(out: &mut Builder, routine: Routine, words: &[Word]) -> Word
+where
+    l >= 1,
+    logic l
+    requires { HasWords out.old words.now × IsSound out.old }
+    ensures value { CallsTables out.old out.new routine words.now result }
+    ensures line { CallsInLine out.old out.new routine words.now result }
+    ensures exists { CallsFor out.old out.new result }
+{
+    words::call_with_words(out, Target::Symbol(routine.symbol()), words)
+}
+
+/// MIR has no value for something that is too large or too deep.
+pub(crate) fn overflow_if<level l>(out: &mut Builder, is_missing: Test)
+where
+    l >= 1,
+    logic l
+    requires { IsSound out.old × HasTest out.old is_missing }
+    ensures value { StopsAt out.old out.new is_missing }
+    ensures exists { Calls out.old out.new }
+{
+    let done = out.skip_unless(is_missing);
+    statement::trap(out, AbortKind::TypeOverflow);
+    out.bind(done);
+}
+
+/// A plain function's slots are globals.
+pub(crate) fn find_own_table<level l>(pass: &mut Lowering<'_>, id: ItemId)
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old }
+    ensures unused { pass.old.table ≡ None → pass.new ≡ pass.old }
+    ensures keeps { (pass.new.table ≡ pass.old.table) × AreMore pass.old.slots pass.new.slots }
+    ensures used {
+        (table : _)
+        → pass.old.table ≡ Some table
+        → (0 < slot_count pass.new.slots)
+          × (is_plain pass.old.slots ≡ true → SetsOwnTable pass.old.out pass.new.out id table)
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    let Some(table) = pass.table else { return };
+    pass.slots.reserve_ready();
+    let globals = symbol_address(&mut pass.out, Symbol::Shortcut(id));
+    fill_slots(pass, id, globals);
+    pass.out.set(table, globals);
+}
+
+/// Slot 0 is filled last, so it says whether the rest are.
+pub(crate) fn fill_slots<level l>(pass: &mut Lowering<'_>, id: ItemId, table: Word)
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Has pass.old.out table }
+    ensures value { FillsSlots pass.old.out pass.new.out pass.old.slots id table }
+    ensures plain { FillsGlobals pass.old.out pass.new.out pass.old.slots id table }
+    ensures keeps { pass.new ≡ record pass.old { out = pass.new.out } }
+    ensures exists { Stays pass.old pass.new }
+{
+    if !pass.slots.has_steps() {
+        return;
+    }
+    let ready = read_cache(&mut pass.out, table, pass.slots.ready());
+    let done = pass.out.skip_unless(is_unfilled(ready));
+    let recipe = symbol_address(&mut pass.out, Symbol::Recipe(id));
+    call_routine(&mut pass.out, Routine::Start, &[recipe, table]);
+    pass.out.bind(done);
+}
+
+pub(crate) fn own_table(pass: &mut Lowering<'_>) -> Reg
+    requires { IsSet_ pass.old }
+    ensures value { TakesTable pass.old pass.new result }
+    ensures exists { Stays pass.old pass.new × HasRegister pass.new.out result }
+{
+    if let Some(table) = pass.table {
+        return table;
+    }
+    let table = pass.out.fresh(Class::Int);
+    pass.table = Some(table);
+    table
+}
+
+/// The slot is filled already.
+pub(crate) fn load_slot<level l>(out: &mut Builder, table: Word, offset: i32) -> Word
+where
+    l >= 1,
+    logic l
+    requires { Has out.old table }
+    ensures value { LoadsSlot out.old out.new table offset result }
+    ensures exists { Makes out.old out.new result }
+{
+    out.load_word(table, offset)
+}
+
+/// Reads the slot that a request gave.
+pub(crate) fn own_slot<level l>(pass: &mut Lowering<'_>, slot: Result<i32, Error>) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old }
+    ensures value {
+        (request : Request)
+        → IfOk slot (Asks pass.old.slots request)
+        → FindsSlot pass.old pass.new result request
+    }
+    ensures refused { IfErr slot λ _. FindsNothing pass.old pass.new result }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    match slot {
+        Ok(offset) => {
+            let table = own_table(pass);
+            load_slot(&mut pass.out, word(table), offset)
+        }
+        Err(error) => give_up(pass, reason_for(error)),
+    }
+}
+
+fn symbol_address<level l>(out: &mut Builder, symbol: Symbol) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSound out.old }
+    ensures value { TakesSymbol out.old out.new symbol result }
+    ensures exists { Makes out.old out.new result }
+{
+    out.address_of(symbol)
+}
+
+fn give_up<level l>(pass: &mut Lowering<'_>, reason: Declined) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old }
+    ensures value { FindsNothing pass.old pass.new result }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    pass.out.decline(reason);
+    number(0)
+}
+
+/// A pointer to a table or a function.
+pub(crate) fn pointer_in<level l>(pass: &mut Lowering<'_>, operand: Operand) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (named_by operand) }
+    ensures value { ReadsPointer pass.old pass.new result (operand_of operand) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    pass.word(operand)
+}
+
+/// A local's type is laid out already, so its own table will do.
+pub(crate) fn layout_slot(slots: &mut Slots, term: TermIndex) -> Result<i32, Error>
+    ensures more { AreMore slots.old slots.new }
+    ensures asks { IfOk result (AsksLayout slots.new term) }
+{
+    if slots.is_required(term) {
+        slots.term(term)
+    } else {
+        slots.layout(term)
+    }
+}
+
+pub(crate) fn term_table<level l>(pass: &mut Lowering<'_>, term: TermIndex) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old }
+    ensures value { FindsTerm pass.old pass.new result term }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    let slot = pass.slots.term(term);
+    own_slot(pass, slot)
+}
+
+/// A generic function's descriptor.
+pub(crate) fn site<level l>(
+    pass: &mut Lowering<'_>,
+    id: ItemId,
+    arguments: List<'_, GenericArg>,
+) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old }
+    ensures value { FindsSite pass.old pass.new result id (map generic_arg_of arguments) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    let slot = pass.slots.callee(id, arguments);
+    own_slot(pass, slot)
+}
+
+pub(crate) fn reason_for(error: Error) -> Declined {
+    match error {
+        Error::TooManyTerms
+        | Error::TooManySites
+        | Error::TooLarge
+        | Error::TooManyMembers
+        | Error::NoLayout => Declined::TooLarge,
+        Error::TermOutOfScope
+        | Error::TableArgument
+        | Error::Inconsistent
+        | Error::UnsupportedRepr
+        | Error::MisplacedRange
+        | Error::BadOrder
+        | Error::RepeatedDiscriminant => Declined::IllTyped,
+    }
+}
+
+fn part_offset(index: u32) -> i32
+    requires { index < 2 ^ 24 }
+    ensures { result ≡ pos (32 + 8 * index) }
+{
+    FIRST_PART + 8 * index as i32
+}
+
+fn method_offset(index: u32) -> i32
+    requires { index < 2 ^ 24 }
+    ensures { result ≡ negsuc (7 + 8 * index) }
+{
+    FIRST_METHOD - 8 * index as i32
+}
+
+/// A type that is laid out, or a vtable.
+fn part_of<level l>(pass: &mut Lowering<'_>, vtable: Operand, index: u32) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (named_by vtable) }
+    ensures value { FindsTable pass.old pass.new result (Mir.table_part (operand_of vtable) index) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    if index >= MAX_TERMS {
+        return give_up(pass, Declined::IllTyped);
+    }
+    let whole = pointer_in(pass, vtable);
+    let part = read_cache(&mut pass.out, whole, part_offset(index));
+    overflow_if(&mut pass.out, is_unfilled(part));
+    part
+}
+
+fn vtable_of<level l>(pass: &mut Lowering<'_>, witness: GenericArg) -> Word
+where
+    l >= 1,
+    logic l
+    requires exist { IsSet_ pass.old × Knows pass.old (named_by_argument witness) }
+    requires given { (term : _) → ¬ (witness ≡ GenericArg.Known term) }
+    ensures value { FindsTable pass.old pass.new result (generic_arg_of witness) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    match witness {
+        GenericArg::Known(_) => unreachable!(),
+        GenericArg::FromTable(operand) => pointer_in(pass, operand),
+        GenericArg::TablePart(operand, index) => part_of(pass, operand, index),
+    }
+}
+
+fn witness_of<level l>(pass: &mut Lowering<'_>, argument: GenericArg) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (named_by_argument argument) }
+    ensures value { FindsWitness pass.old pass.new result (generic_arg_of argument) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    if let GenericArg::Known(term) = argument {
+        return term_table(pass, term);
+    }
+    let vtable = vtable_of(pass, argument);
+    load_slot(&mut pass.out, vtable, WITNESS)
+}
+
+/// MIR faults here if the type has no layout, so there is no test.
+fn measured<level l>(pass: &mut Lowering<'_>, ty: GenericArg) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (named_by_argument ty) }
+    ensures value { TrustsLayout pass.old pass.new result (generic_arg_of ty) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    match ty {
+        GenericArg::Known(term) => {
+            let slot = layout_slot(&mut pass.slots, term);
+            own_slot(pass, slot)
+        }
+        GenericArg::FromTable(_) => give_up(pass, Declined::IllTyped),
+        GenericArg::TablePart(operand, index) => part_of(pass, operand, index),
+    }
+}
+
+/// Reads part of a word that is filled.
+pub(crate) fn load_bits<level l>(out: &mut Builder, width: Width, table: Word, offset: i32) -> Word
+where
+    l >= 1,
+    logic l
+    requires { Has out.old table }
+    ensures bits { LoadsBits out.old out.new width table offset result }
+    ensures lowest { LoadsLowest out.old out.new width table offset result }
+    ensures exists { Makes out.old out.new result }
+{
+    let mut address = address::at(out, table);
+    address.disp = offset;
+    out.load(Class::Int, width, address)
+}
+
+pub(crate) fn align_in<level l>(out: &mut Builder, table: Word) -> Word
+where
+    l >= 1,
+    logic l
+    requires { Has out.old table }
+    ensures value { FindsAlign out.old out.new table result }
+    ensures bits { LoadsPower out.old out.new table (negsuc 15) result }
+    ensures exists { Makes out.old out.new result }
+{
+    let log = load_bits(out, Width::W8, table, ALIGN_LOG);
+    out.whole(BinOp::Shl, number(1), log)
+}
+
+pub(crate) fn descriptor<level l>(pass: &mut Lowering<'_>, function: FunctionRef<'_>) -> Word
+where
+    l >= 1,
+    logic l
+    requires exist { IsSet_ pass.old × Knows pass.old (named_by_callee function) }
+    requires given { (pointer : _) → ¬ (function ≡ FunctionRef_variants_.IndirectC pointer) }
+    ensures value { FindsDescriptor pass.old pass.new result (function_ref_of function) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    match function {
+        FunctionRef::Function(id, arguments) => {
+            if arguments.len() > 0 {
+                return site(pass, id, arguments);
+            }
+            let code = symbol_address(&mut pass.out, Symbol::Descriptors(id));
+            pass.out.whole(BinOp::Add, code, number(-CODE as u64))
+        }
+        FunctionRef::Method(witness, _, index, arguments) => {
+            method(pass, witness, index, arguments)
+        }
+        FunctionRef::Indirect(pointer) => pointer_in(pass, pointer),
+        FunctionRef::IndirectC(_) => unreachable!(),
+    }
+}
+
+fn method<level l>(
+    pass: &mut Lowering<'_>,
+    witness: GenericArg,
+    index: u32,
+    arguments: List<'_, GenericArg>,
+) -> Word
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (named_by_argument witness)
+        × Knows pass.old (greatest named_by_argument arguments)
+    }
+    ensures value {
+        FindsMethod pass.old pass.new result
+          (generic_arg_of witness)
+          index
+          (map generic_arg_of arguments)
+    }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    if index >= MAX_TERMS {
+        return give_up(pass, Declined::IllTyped);
+    }
+    if let GenericArg::Known(term) = witness {
+        return known_method(pass, term, index, arguments);
+    }
+
+    let vtable = vtable_of(pass, witness);
+    let count = arguments.len() as u64;
+    if count == 0 {
+        return load_slot(&mut pass.out, vtable, method_offset(index));
+    }
+    let list = list_tables(pass, arguments);
+    call_routine(
+        &mut pass.out,
+        Routine::Method,
+        &[vtable, number(index as u64), list, number(count)],
+    )
+}
+
+fn known_method<level l>(
+    pass: &mut Lowering<'_>,
+    witness: TermIndex,
+    index: u32,
+    arguments: List<'_, GenericArg>,
+) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old }
+    ensures value {
+        FindsMethod pass.old pass.new result
+          (Mir.known witness)
+          index
+          (map generic_arg_of arguments)
+    }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    if !are_in_scope(pass.generics, arguments.clone()) {
+        return give_up(pass, Declined::IllTyped);
+    }
+    let slot = pass.slots.method(witness, index, arguments);
+    own_slot(pass, slot)
+}
+
+fn list_tables<level l>(pass: &mut Lowering<'_>, arguments: List<'_, GenericArg>) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (greatest named_by_argument arguments) }
+    ensures value { ListsTables pass.old pass.new result (map generic_arg_of arguments) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    let count = arguments.len();
+    if count > MAX_TERMS as usize {
+        return give_up(pass, Declined::ManyOpen);
+    }
+
+    let start = pass.out.allocate(8 * count as u64);
+    store_tables(pass, start, arguments);
+    address::pointer(&mut pass.out, start)
+}
+
+fn store_tables<level l>(pass: &mut Lowering<'_>, start: Addr, mut arguments: List<'_, GenericArg>)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × HasAddress pass.old.out start
+        × Knows pass.old (greatest named_by_argument arguments)
+        × (depth_of start + 8 * length arguments < 2 ^ 31)
+    }
+    ensures value { StoresTables pass.old pass.new start (map generic_arg_of arguments) }
+    ensures exists { Stays pass.old pass.new }
+{
+    let mut next = start;
+    while let Some(argument) = arguments.next() {
+        match argument {
+            GenericArg::Known(term) if is_in_scope(pass.generics, term) => {
+                let table = term_table(pass, term);
+                pass.out.store(Width::W64, next, table);
+                next = word_after(next);
+            }
+            _ => {
+                pass.out.declined = Some(Declined::Generic);
+                return;
+            }
+        }
+    }
+}
+
+pub(crate) fn is_in_scope(generics: &Generics<'_>, term: TermIndex) -> bool
+    ensures { IsTrue result → term < generics.now.parameter_count + length generics.now.terms }
+{
+    let count = generics.parameter_count;
+    term < count || ((term - count) as usize) < generics.terms.len()
+}
+
+fn are_in_scope(generics: &Generics<'_>, mut arguments: List<'_, GenericArg>) -> bool
+    ensures { IsTrue result → AreInScope generics.now (map generic_arg_of arguments) }
+{
+    while let Some(argument) = arguments.next() {
+        if !matches!(argument, GenericArg::Known(term) if is_in_scope(generics, term)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn word_after(address: Addr) -> Addr
+    requires { depth_of address + 8 < 2 ^ 31 }
+    ensures value { (offset : ℕ) → address ≡ in_area offset → result ≡ in_area (offset + 8) }
+    ensures same { (result.base ≡ address.base) × (result.index ≡ address.index) }
+    ensures near { depth_of result ≤ depth_of address + 8 }
+{
+    Addr {
+        base: address.base,
+        index: address.index,
+        disp: address.disp + 8,
+    }
+}
+
+/// The expressions that may read a table, or that name a symbol.
+pub(crate) fn table_value<level l>(pass: &mut Lowering<'_>, rvalue: Rvalue<'_>) -> Word
+where
+    l >= 1,
+    logic l
+    requires exist { IsSet_ pass.old × Knows pass.old (named_by_rvalue rvalue) }
+    requires kind { is_table_value rvalue ≡ true }
+    ensures value { Evaluated pass.old pass.new result (rvalue_of rvalue) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    match rvalue {
+        Rvalue::SizeFrom(ty) => size_from(pass, ty),
+        Rvalue::AlignFrom(ty) => align_from(pass, ty),
+        Rvalue::ConstValue(term) => const_value(pass, term),
+        Rvalue::IsSame(left, right) => is_same(pass, left, right),
+        Rvalue::FunctionPointer(FunctionRef::IndirectC(_)) => give_up(pass, Declined::IllTyped),
+        Rvalue::FunctionPointer(function) => descriptor(pass, function),
+        Rvalue::CFunctionPointer(id) => symbol_address(&mut pass.out, Symbol::Function(id)),
+        Rvalue::TablePointer(term) => {
+            let slot = pass.slots.vtable(term);
+            own_slot(pass, slot)
+        }
+        Rvalue::StaticPointer(id) => symbol_address(&mut pass.out, Symbol::Static(id)),
+        Rvalue::ThreadLocalPointer(id) => thread_local(&mut pass.out, id),
+        _ => unreachable!(),
+    }
+}
+
+/// The size and the alignment of a type that needs no table for them.
+fn known_measures(layouts: &Layouts<'_>, ty: GenericArg) -> Option<(u64, u64)>
+    ensures { IfSome result λ it. AreMeasuresOf layouts.now (generic_arg_of ty) it.0 it.1 }
+{
+    let GenericArg::Known(term) = ty else {
+        return None;
+    };
+    let layout = layouts.layout(layouts.shape(Ty::Term(term))?);
+    Some((layout.size(), layout.align()))
+}
+
+fn size_from<level l>(pass: &mut Lowering<'_>, ty: GenericArg) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (named_by_argument ty) }
+    ensures value { Evaluated pass.old pass.new result (Mir.size_from (generic_arg_of ty)) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    if let Some((size, _)) = known_measures(pass.layouts, ty) {
+        return number(size);
+    }
+    let table = measured(pass, ty);
+    load_slot(&mut pass.out, table, SIZE)
+}
+
+fn align_from<level l>(pass: &mut Lowering<'_>, ty: GenericArg) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old × Knows pass.old (named_by_argument ty) }
+    ensures value { Evaluated pass.old pass.new result (Mir.align_from (generic_arg_of ty)) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    if let Some((_, align)) = known_measures(pass.layouts, ty) {
+        return number(align);
+    }
+    let table = measured(pass, ty);
+    align_in(&mut pass.out, table)
+}
+
+fn const_value<level l>(pass: &mut Lowering<'_>, term: TermIndex) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSet_ pass.old }
+    ensures value { Evaluated pass.old pass.new result (Mir.const_value term) }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    if let Some(value) = mir::constant_of(pass.generics, term) {
+        return number(value);
+    }
+    let table = term_table(pass, term);
+    load_slot(&mut pass.out, table, CONST_VALUE)
+}
+
+/// Tables are interned, so this compares their addresses.
+fn is_same<level l>(pass: &mut Lowering<'_>, left: GenericArg, right: GenericArg) -> Word
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (named_by_argument left)
+        × Knows pass.old (named_by_argument right)
+    }
+    ensures value {
+        Evaluated pass.old pass.new result
+          (Mir.is_same (generic_arg_of left) (generic_arg_of right))
+    }
+    ensures exists { Stays pass.old pass.new × Has pass.new.out result }
+{
+    let first = witness_of(pass, left);
+    let second = witness_of(pass, right);
+    pass.out.flag(test(Cond::Eq, Width::W64, first, second))
+}
+
+fn thread_local<level l>(out: &mut Builder, id: ItemId) -> Word
+where
+    l >= 1,
+    logic l
+    requires { IsSound out.old }
+    ensures value { FindsThreadLocal out.old out.new id result }
+    ensures exists { CallsFor out.old out.new result }
+{
+    let offset = words::call_with_words(out, Target::ThreadOffset, &[]);
+    let in_main = symbol_address(out, Symbol::ThreadLocal(id));
+    out.whole(BinOp::Add, in_main, offset)
+}

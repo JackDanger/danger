@@ -1,0 +1,316 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a crate's contracts or theorem were made from, so that a later step can tell when they are out of date.
+//!
+//! This catches accidents, and not forgery.
+
+use crate::sources::Sources;
+use base::{IdVec, Name};
+use cli::arguments::Arguments;
+use cli::disk::Summed;
+use cli::steps;
+use driver::Session;
+use encoding::stored_checksum;
+use pool::Pool;
+use std::collections::HashMap;
+
+type Checksums = IdVec<(), (Name, u64)>;
+
+type Pair = (Checksums, Checksums);
+
+pub type StoredInputs = ((Pair, Pair), (Pair, IdVec<(), Name>));
+
+/// A step that is `--untracked` records nothing of its own.
+#[derive(Drop)]
+pub struct Inputs {
+    /// These two are by path.
+    files: Checksums,
+    /// A proof also rests on those of the contracts that it read.
+    antt_files: Checksums,
+    /// The files that were written beside contracts, by their extensions.
+    beside: Checksums,
+    /// The paths at which a file would make the crate fail to load.
+    missing: IdVec<(), Name>,
+    /// This and the next two are by crate.
+    options: Checksums,
+    read_interfaces: Checksums,
+    /// What the crate's source gives. Only a theorem has them.
+    own_interfaces: Checksums,
+    /// The files that this step read. It isn't stored.
+    by_path: HashMap<String, u64>,
+}
+
+impl Inputs {
+    /// The crate's own files and options, and its dependencies' interfaces. The checksums are of what the
+    /// step read, since a file may have changed by now.
+    #[never_panics]
+    pub fn new(
+        arguments: &Arguments<'_>,
+        session: &Session,
+        interfaces: &[Summed],
+        sources: &Sources<'_>,
+    ) -> Result<Self, String> {
+        let mut inputs = Inputs {
+            files: Checksums::new(),
+            antt_files: Checksums::new(),
+            beside: Checksums::new(),
+            missing: IdVec::new(),
+            options: Checksums::new(),
+            read_interfaces: Checksums::new(),
+            own_interfaces: Checksums::new(),
+            by_path: HashMap::new(),
+        };
+        if arguments.is_untracked {
+            return Ok(inputs);
+        }
+
+        let krate = arguments.crate_name;
+        inputs
+            .options
+            .push((Name::new(krate), options_of(arguments, krate)));
+
+        inputs.add_session(session, interfaces)?;
+        for (path, text) in sources.antt_files() {
+            let sum = checksum(text.as_bytes());
+            inputs.is_new(path, sum)?;
+            inputs.antt_files.push((Name::new(path), sum));
+        }
+        for module in session.modules().iter().skip(1) {
+            for path in &module.rival_paths() {
+                inputs.missing.push(Name::new(path));
+            }
+        }
+        for it in interfaces {
+            inputs
+                .read_interfaces
+                .push((it.krate.clone(), it.of_contents));
+        }
+        Ok(inputs)
+    }
+
+    #[never_panics]
+    fn add_session(&mut self, session: &Session, interfaces: &[Summed]) -> Result<(), String> {
+        // A file's own condition may have left it out, so each one counts.
+        for module in session.modules() {
+            self.add_file(module.path(), checksum(module.text_as_read().as_bytes()))?;
+            for (path, text) in module.included_paths().iter().zip(module.included_texts()) {
+                self.add_file(path, checksum(text.as_bytes()))?;
+            }
+        }
+        for it in interfaces {
+            self.add_file(&it.path, it.of_file)?;
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    fn add_file(&mut self, path: &str, sum: u64) -> Result<(), String> {
+        if self.is_new(path, sum)? {
+            self.files.push((Name::new(path), sum));
+        }
+        Ok(())
+    }
+
+    /// Fails if an earlier read of the file gave something else.
+    #[never_panics]
+    fn is_new(&mut self, path: &str, sum: u64) -> Result<bool, String> {
+        match self.by_path.insert(String::from(path), sum) {
+            Some(earlier) if earlier == sum => Ok(false),
+            Some(_) => Err(format!("error: {path} changed while this step ran")),
+            None => Ok(true),
+        }
+    }
+
+    #[never_panics]
+    pub fn add_antt_files(&mut self, other: &Inputs) {
+        for (path, sum) in other.antt_files.as_slice() {
+            if !has(&self.antt_files, path, *sum) {
+                self.antt_files.push((path.clone(), *sum));
+            }
+        }
+    }
+
+    #[never_panics]
+    pub fn add_beside(&mut self, arguments: &Arguments<'_>, extension: &str, contents: &[u8]) {
+        if !arguments.is_untracked {
+            self.beside.push((Name::new(extension), checksum(contents)));
+        }
+    }
+
+    /// Whether this may be the file that was written beside these contracts.
+    #[never_panics]
+    pub fn had_beside(&self, extension: &str, contents: &[u8]) -> bool {
+        self.beside.is_empty() || has(&self.beside, &Name::new(extension), checksum(contents))
+    }
+
+    /// An interface doesn't list its sources, so this makes both again for a verdict to compare.
+    #[never_panics]
+    #[unconfined]
+    pub fn add_own_interfaces(
+        &mut self,
+        arguments: &Arguments<'_>,
+        pool: &Pool,
+    ) -> Result<(), String> {
+        if arguments.is_untracked {
+            return Ok(());
+        }
+
+        // A session that is resolved for proofs has no interface.
+        let (mut session, interfaces) = steps::open_summed(arguments, pool)?;
+        let (interface, layouts) = steps::both_interfaces(&mut session, pool)?;
+        self.add_session(&session, &interfaces)?;
+
+        let krate = Name::new(arguments.crate_name);
+        let (types, code) = (
+            steps::file_of_interface(&interface)?,
+            steps::file_of_layouts(arguments, &layouts),
+        );
+        self.own_interfaces
+            .push((krate.clone(), stored_checksum(&types)));
+        self.own_interfaces.push((krate, stored_checksum(&code)));
+        Ok(())
+    }
+
+    /// Fails if a file has changed, or if this step has other options for the crate. `proof` is the path
+    /// of the file that these were stored in.
+    #[never_panics]
+    #[unconfined]
+    pub fn check(&self, proof: &str, arguments: &Arguments<'_>) -> Result<(), String> {
+        let (files, antt_files) = (self.files.as_slice(), self.antt_files.as_slice());
+        for (path, recorded) in files.iter().chain(antt_files) {
+            let path = path.as_str();
+            if !matches!(std::fs::read(path), Ok(bytes) if checksum(&bytes) == *recorded) {
+                return Err(format!(
+                    "error: {proof} is out of date, since {path} has changed or can't be read"
+                ));
+            }
+        }
+
+        for path in self.missing.as_slice() {
+            let path = path.as_str();
+            if std::fs::metadata(path).is_ok_and(|it| it.is_file()) {
+                return Err(format!(
+                    "error: {proof} is out of date, since {path} is a second file for its module"
+                ));
+            }
+        }
+
+        for (krate, recorded) in self.options.as_slice() {
+            let krate = krate.as_str();
+            if options_of(arguments, krate) != *recorded {
+                return Err(format!(
+                    "error: {proof} was made with another `--feature`, `--no-debug-assertions`, `--edition` or `--env` for `{krate}` than this step has"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails if a theorem read an interface that its dependency's proved source doesn't give.
+    #[never_panics]
+    pub fn check_interfaces(&self, proof: &str, theorems: &[Inputs]) -> Result<(), String> {
+        for (krate, read) in self.read_interfaces.as_slice() {
+            for other in theorems {
+                let own = &other.own_interfaces;
+                if own.as_slice().iter().any(|it| it.0 == *krate) && !has(own, krate, *read) {
+                    return Err(format!(
+                        "error: {proof} read an interface of `{}` that doesn't match that crate's theorem\n    make both from the same source, with the same options and `--codegen-interface`s",
+                        krate.as_str()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[never_panics]
+    pub fn into_stored(self) -> StoredInputs {
+        let Inputs {
+            files,
+            antt_files,
+            beside,
+            missing,
+            options,
+            read_interfaces,
+            own_interfaces,
+            ..
+        } = self;
+        let by_crate = (read_interfaces, own_interfaces);
+        (
+            ((files, options), by_crate),
+            ((antt_files, beside), missing),
+        )
+    }
+
+    #[never_panics]
+    pub fn from_stored(stored: StoredInputs) -> Self {
+        let (((files, options), by_crate), ((antt_files, beside), missing)) = stored;
+        let (read_interfaces, own_interfaces) = by_crate;
+        Inputs {
+            files,
+            antt_files,
+            beside,
+            missing,
+            options,
+            read_interfaces,
+            own_interfaces,
+            by_path: HashMap::new(),
+        }
+    }
+}
+
+#[never_panics]
+fn has(all: &Checksums, name: &Name, sum: u64) -> bool {
+    all.as_slice().iter().any(|it| it.1 == sum && it.0 == *name)
+}
+
+/// The checksum of the options that change what a crate's source means, in whichever order they come.
+#[never_panics]
+fn options_of(arguments: &Arguments<'_>, krate: &str) -> u64 {
+    let (mut features, mut variables) = (
+        arguments.features_of(krate),
+        arguments.variables_of(krate),
+    );
+    features.sort();
+    features.dedup();
+    variables.sort_by(|a, b| a.0.cmp(&b.0));
+    let (mut options, mut valued_options) = arguments.options_of(krate);
+    options.sort();
+    options.dedup();
+    valued_options.sort();
+    valued_options.dedup();
+    let mut aliases = arguments.aliases_of(krate);
+    aliases.sort();
+    aliases.dedup();
+
+    let mut words = format!("{}", arguments.has_debug_assertions(krate));
+    for name in &features {
+        words.push_str(&format!("\0--feature {name}"));
+    }
+    if let Some(year) = arguments.edition_of(krate) {
+        words.push_str(&format!("\0--edition {year}"));
+    }
+    if arguments.unwinds {
+        words.push_str("\0--panic unwind");
+    }
+    for (name, value) in &variables {
+        words.push_str(&format!("\0--env {name}={value}"));
+    }
+    for name in &options {
+        words.push_str(&format!("\0--cfg {name}"));
+    }
+    for (name, value) in &valued_options {
+        words.push_str(&format!("\0--cfg {name}=\"{value}\""));
+    }
+    for (alias, name) in &aliases {
+        words.push_str(&format!("\0--extern {alias}={name}"));
+    }
+    checksum(words.as_bytes())
+}
+
+#[never_panics]
+fn checksum(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(encoding::checksum_of(bytes))
+}

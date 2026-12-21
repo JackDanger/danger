@@ -1,0 +1,689 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- `SubsetMonotone`. A machine with more instructions takes the same steps until the smaller one is
+-- stuck.
+use X86.Base.Address.{Bytes, PAddr}
+use X86.Base.Bits.{Byte}
+use X86.Base.Lts
+use X86.Base.Lts.{Lts}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Config.Config.{Config, CpuModel}
+use X86.Config.Profile.{Profile}
+use X86.Cycle.{InstrSet, cycleWith, cycleWithin}
+use X86.Decode.Parser.{Parser}
+use X86.Fetch.{fetch, within}
+use X86.Init.{
+  Bool, Fin, List, Nat, Option, [], eqFin, false, inl, inr, mulNat, none, refl, some, suc, true,
+  zero, if◌then◌else◌, ◌&&◌, ◌++◌, ◌==◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌,
+}
+use X86.Isa.{EntryPoint-run, isaWithin}
+use X86.Machine.Accept.{Accepted}
+use X86.Machine.ApicRules.{Timer-silent}
+use X86.Machine.Fair.{
+  Fair, Processor-CanAccept, Processor-MostUrgentIs, Status-atRest, Status-runnable,
+}
+use X86.Machine.Guest.Arrival.{eqRoute}
+use X86.Machine.Guest.SvmRoute.{SvmGuest-interruptDue, SvmGuest-nmiDue}
+use X86.Machine.Guest.VmxRoute.{VmxGuest-takesInterruptWindow}
+use X86.Machine.Label.{Label, Lts-closed}
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory
+use X86.Machine.Memory.{Agent, MemEvent, Memory, MemorySystem}
+use X86.Machine.Outcome
+use X86.Machine.Outcome.{
+  Lts-Defined, Machine-outcome, Machine-quiescent, Outcome, Processor-ignores,
+  Processor-ignoresTimer, Processor-outcome,
+}
+use X86.Machine.Platform.{PendingShootdown}
+use X86.Machine.Processor
+use X86.Machine.Processor.{
+  EntryPoint, Isa, Processor, ProcessorEvent, Status, Status-accepts, Status-asking,
+}
+use X86.Machine.Prog
+use X86.Machine.Prog.{Exit, Prog, Stop, Unmodelled}
+use X86.Machine.Request.{Req, Req-Ans, VirtReq}
+use X86.Machine.Shootdown.{
+  Machine-ShootdownOrdered, Machine-shootdown, Machine-splitShootdown, Processor-bystander,
+  Processor-skippedUnder,
+}
+use X86.Machine.Shootdown.Machine-ShootdownOrdered.{drained, skipped}
+use X86.Machine.Step.{Machine-Serve, Machine-Step, Processor-Answer, Processor-Step, machine}
+use X86.Machine.Step.Machine-Serve.{alone, memory, platform, receive}
+use X86.Machine.Step.Machine-Step.{
+  device, deviceInterrupt, memory, shootdown, skipShootdown, splitShootdown, tick, timer,
+}
+use X86.Machine.Step.Processor-Answer.{
+  any, changeTlb, choice, fence, load, persist, platform, readApic, rmw, store, translate,
+  translatePhysical, virt, writeApic,
+}
+use X86.Machine.Step.Processor-Step.{
+  answerEarly, commit, evict, interrupt, lease, lose, prefetch, raise, readAhead, receive, resume,
+  setDirty, start, stop, wake, walk,
+}
+use X86.Machine.Timers.{Machine-timerStep}
+use X86.Machine.Wake.{Processor-wakeDue, Status-isWaiting}
+use X86.Proofs.Bare.{useLease_none}
+use X86.Proofs.Basics.{add_one, by_cases, eq_of_beq, get_set_other, get_set_same}
+use X86.Proofs.Reachable.{Reachable-head}
+use X86.Sem.Sem
+use X86.Sem.Sem.{Env, Sem, lift, ◌>>=◌}
+use X86.State.Apic.{ApicMessage, ApicSignal, PreemptionTimer, TimerKind, Trigger, eqPreemptionTimer}
+use X86.State.Apic.ApicSignal.{fixed}
+use X86.State.Mode.{Regs-runsPlainly}
+use X86.State.Regs.{Regs}
+use X86.State.SvmState.{SvmGuest}
+use X86.State.Virt
+use X86.State.Virt.{VirtMode}
+use X86.State.VmxState.{VmxGuest}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Instr.{Instr}
+use X86.Theory.EqUpToRest.{Machine-EqUpToRest, Processor-EqUpToRest}
+use X86.Theory.Theorems
+use X86.Virt.Common.{Virt-ExitContext}
+use X86.Virt.Cycle.{Virt-afresh, Virt-asGuest, Virt-cycleWithin}
+use X86.Virt.Supervise.{Virt-boundary, Virt-byGuest, Virt-started, Virt-supervise, Virt-supervised}
+use X86.Virt.Svm.Event.{SvmGuest-boundary}
+use X86.Virt.Vmx.Boundary.{VmxGuest-boundary}
+use std.Bool.{false≢true}
+use std.Path.{ap, subst, sym}
+
+-- The first tree is the second with some subtrees replaced by `stuck`.
+pub data Prog-Below {α : Type 0} : Prog α → Prog α → Type 0 where
+  done : (a : α) → Prog-Below (Prog.ret a) (Prog.ret a)
+  exit : (x : Exit) → Prog-Below (Prog.exit x) (Prog.exit x)
+  stuck : (gap : Unmodelled) (u : Prog α) → Prog-Below (Prog.exit (Exit.stuck gap)) u
+  ask : (q : Req) {j k : Req-Ans q → Prog α} (rest : (a : Req-Ans q) → Prog-Below (j a) (k a))
+      → Prog-Below (Prog.ask q j) (Prog.ask q k)
+
+pub Prog-refl : {α : Type 0} (t : Prog α) → Prog-Below t t
+Prog-refl (Prog.ret a) = done a
+Prog-refl (Prog.exit x) = exit x
+Prog-refl (Prog.ask q k) = ask q λ a. Prog-refl (k a)
+
+Prog-bind : {α β : Type 0} {t u : Prog α}
+    → Prog-Below t u
+    → (f g : α → Prog β) → ((a : α) → Prog-Below (f a) (g a))
+    → Prog-Below (Prog.bind t f) (Prog.bind u g)
+unfolding Prog.bind
+Prog-bind (done a) f g next = next a
+Prog-bind (exit x) f g next = exit x
+Prog-bind (stuck gap u) f g next = stuck gap _
+Prog-bind (ask q rest) f g next = ask q λ a. Prog-bind (rest a) f g next
+
+pub record Sem-Below {α : Type 0} (x y : Sem α) : Type 0 where
+  pub at : (c : Env) (r : Regs) → Prog-Below (x c r) (y c r)
+
+Sem-refl : {α : Type 0} {x : Sem α} → Sem-Below x x
+Sem-refl = record { at = λ c r. Prog-refl _ }
+
+Sem-bind : {α β : Type 0} {x y : Sem α} {f g : α → Sem β}
+    → Sem-Below x y
+    → ((a : α) → Sem-Below (f a) (g a))
+    → Sem-Below (◌>>=◌ x f) (◌>>=◌ y g)
+unfolding ◌>>=◌
+Sem-bind h next = record { at = λ c r. Prog-bind (h.at c r) _ _ λ z. (next z.0).at c z.1 }
+
+within_below : {α : Type 0} (a b : Bool)
+    → (a ≡ true → b ≡ true)
+    → (m : Sem α) → Sem-Below (within a m) (within b m)
+unfolding within Sem.stuck lift Prog.bind
+within_below false b h m = record { at = λ c r. stuck _ _ }
+within_below true b h m = rw (h refl) Sem-refl
+
+when_below : {x y : Sem Unit} → Sem-Below x y → (b : Bool) → Sem-Below (Sem.when b x) (Sem.when b y)
+unfolding Sem.when
+when_below h false = Sem-refl
+when_below h true = h
+
+fetch_below : (small large : List Byte → Option Instr → Bool)
+    → ((bytes : List Byte) (i : Option Instr) → small bytes i ≡ true → large bytes i ≡ true)
+    → (seen : List Byte) (held : Bytes) (p : Parser Instr)
+    → Sem-Below (fetch small seen held p) (fetch large seen held p)
+unfolding fetch Sem.unlessShown Sem.whenShown
+fetch_below small large sub seen held (Parser.ret i) = within_below _ _ (sub seen (some i)) _
+fetch_below small large sub seen held Parser.invalid = within_below _ _ (sub seen none) _
+fetch_below small large sub seen held (Parser.mayReject _ rest) =
+    Sem-bind (Sem-bind Sem-refl λ b. when_below (within_below _ _ (sub seen none) _) _)
+      λ _. fetch_below small large sub seen held rest
+fetch_below small large sub seen held (Parser.reserved _ rest) =
+    Sem-bind (Sem-bind Sem-refl (when_below (within_below _ _ (sub seen none) _)))
+      λ _. fetch_below small large sub seen held rest
+fetch_below small large sub seen held Parser.tooLong = within_below _ _ (sub seen none) _
+fetch_below small large sub seen held (Parser.next k) =
+    Sem-bind Sem-refl (elim [
+      | none ↦ Sem-refl
+      | some x ↦ fetch_below small large sub (seen ++ [ x.0 ]) x.1 (k x.0)
+    ])
+fetch_below small large sub seen held _ = Sem-refl
+
+cycleWith_below : (run : Regs → Option Instr → Sem Unit) (small large : InstrSet)
+    → ((r : Regs) (bytes : List Byte) (i : Option Instr)
+        → small r bytes i ≡ true
+        → large r bytes i ≡ true)
+    → Sem-Below (cycleWith run small) (cycleWith run large)
+unfolding cycleWith
+cycleWith_below run small large sub = Sem-bind Sem-refl λ r. Sem-bind Sem-refl λ _.
+    Sem-bind Sem-refl λ _. Sem-bind (fetch_below (small r) (large r) (sub r) _ _ _) λ _. Sem-refl
+
+pub cycleWithin_below : (small large : InstrSet)
+    → ((r : Regs) (bytes : List Byte) (i : Option Instr)
+        → small r bytes i ≡ true
+        → large r bytes i ≡ true)
+    → Sem-Below (cycleWithin small) (cycleWithin large)
+unfolding cycleWithin
+cycleWithin_below = cycleWith_below _
+
+else_below : {y z : Sem Unit} (b : Bool) (x : Sem Unit)
+    → Sem-Below y z
+    → Sem-Below (if b then x else y) (if b then x else z)
+else_below true x h = Sem-refl
+else_below false x h = h
+
+run_below : {x y : Sem Unit}
+    → Sem-Below x y
+    → (c : CpuModel) (r : Regs) → Prog-Below (Sem.run x c r) (Sem.run y c r)
+unfolding Sem.run
+run_below h c r = Prog-bind (h.at _ _) _ _ λ _. Prog-refl _
+
+supervise_below : {t u : Prog Regs}
+    → Prog-Below t u
+    → (during : Virt-ExitContext) → Sem-Below (Virt-supervise during t) (Virt-supervise during u)
+unfolding Virt-supervise lift Prog.bind
+supervise_below (done _) during = Sem-refl
+supervise_below (exit _) during = Sem-refl
+supervise_below (stuck _ _) during = record { at = λ c r. stuck _ _ }
+supervise_below (ask _ rest) during =
+    Sem-bind Sem-refl λ _. Sem-bind Sem-refl λ a. Sem-bind Sem-refl λ _. supervise_below (rest a) _
+
+supervised_below : {x y : Sem Unit} (s : Option Stop)
+    → Sem-Below x y
+    → Sem-Below (Virt-supervised s x) (Virt-supervised s y)
+unfolding Virt-supervised
+supervised_below s h =
+    Sem-bind Sem-refl
+      λ _. Sem-bind Sem-refl λ c. Sem-bind Sem-refl λ r. supervise_below (run_below h c r) _
+
+svm_below : {x y : Sem Unit}
+    → Sem-Below x y
+    → (g : SvmGuest) → Sem-Below (SvmGuest-boundary g none x) (SvmGuest-boundary g none y)
+unfolding SvmGuest-boundary
+svm_below h g = Sem-bind Sem-refl λ r. else_below g.owesEvent _ (
+    else_below (SvmGuest-nmiDue g r) _
+      (else_below (SvmGuest-interruptDue g r) _ (Sem-bind Sem-refl λ _. h)))
+
+vmx_below : {x y : Sem Unit}
+    → Sem-Below x y
+    → (g : VmxGuest) → Sem-Below (VmxGuest-boundary g none x) (VmxGuest-boundary g none y)
+unfolding VmxGuest-boundary
+vmx_below h g = else_below g.injecting _ (
+    Sem-bind Sem-refl λ r.
+      Sem-bind Sem-refl
+        λ _. Sem-bind Sem-refl λ _. else_below (VmxGuest-takesInterruptWindow g r) _ h)
+
+boundary_below : {x y : Sem Unit}
+    → Sem-Below x y
+    → (c : Env) (r : Regs) (o : VirtMode) → r.virt.mode ≡ o
+    → Prog-Below (Virt-boundary none x c r) (Virt-boundary none y c r)
+unfolding Virt-boundary Virt-byGuest Sem.regs ◌>>=◌ Prog.bind
+boundary_below h c r (VirtMode.vmxGuest g) e = simp e ((vmx_below h g).at c r)
+boundary_below h c r (VirtMode.svmGuest g) e = simp e ((svm_below h g).at c r)
+boundary_below h c r _ e = simp e (h.at c r)
+
+pub record Isa-Below (small large : Isa) : Type 0 where
+  pub at : (c : CpuModel) (r : Regs) (entry : EntryPoint)
+      → Prog-Below (small c r entry) (large c r entry)
+
+lift_below : {t u : Prog Regs} → Prog-Below t u → Sem-Below (lift t) (lift u)
+unfolding lift
+lift_below h = record { at = λ c r. Prog-bind h _ _ λ _. Prog-refl _ }
+
+afresh_below : {x y : Sem Unit} → Sem-Below x y → Sem-Below (Virt-afresh x) (Virt-afresh y)
+unfolding Virt-afresh
+afresh_below h =
+    Sem-bind Sem-refl
+      λ c. Sem-bind Sem-refl λ r. Sem-bind (lift_below (run_below h c r)) λ _. Sem-refl
+
+entry_below : {x y : Sem Unit}
+    → Sem-Below x y
+    → (e : EntryPoint) → Sem-Below (EntryPoint-run x e) (EntryPoint-run y e)
+unfolding EntryPoint-run
+entry_below h EntryPoint.instruction = h
+entry_below h (EntryPoint.accepted Accepted.init _) = Sem-refl
+entry_below h _ = Sem-refl
+
+guest_below : {x y : Sem Unit}
+    → Sem-Below x y
+    → (e : EntryPoint)
+    → Sem-Below (Virt-asGuest (EntryPoint-run x) e) (Virt-asGuest (EntryPoint-run y) e)
+unfolding EntryPoint-run Virt-asGuest Virt-started
+guest_below h EntryPoint.instruction =
+    Sem-bind Sem-refl
+      λ _. supervised_below _ (record { at = λ c r. boundary_below (afresh_below h) c r _ refl })
+guest_below h (EntryPoint.accepted Accepted.init _) = Sem-refl
+guest_below h _ = Sem-refl
+
+pub isaWithin_below : (small large : InstrSet)
+    → ((r : Regs) (bytes : List Byte) (i : Option Instr)
+        → small r bytes i ≡ true
+        → large r bytes i ≡ true)
+    → Isa-Below (isaWithin small) (isaWithin large)
+unfolding isaWithin Virt-cycleWithin
+isaWithin_below small large sub =
+    let cycle : Sem-Below (Virt-cycleWithin small) (Virt-cycleWithin large) =
+      Sem-bind Sem-refl λ _. cycleWith_below _ small large sub in
+    record {
+      at = λ c r e.
+          by_cases (Regs-runsPlainly r)
+            (λ t. rw t (run_below (entry_below (cycleWithin_below small large sub) e) c r))
+            λ t.
+              by_cases (Virt.inGuest r.virt) (λ g. rw (t, g) (run_below (guest_below cycle e) c _))
+                λ g. rw (t, g) (run_below (entry_below cycle e) c _);
+    }
+
+pub data Status-Below : Status → Status → Type 0 where
+  same : (s : Status) → Status-Below s s
+  running : {x : EntryPoint} {t u : Prog Regs} (rest : Prog-Below t u)
+      → Status-Below (Status.running x t) (Status.running x u)
+
+abbrev Halts : Status → Type 0
+Halts s =
+    (gap : Unmodelled) × (x : EntryPoint) × (s ≡ Status.running x (Prog.exit (Exit.stuck gap)))
+
+-- The first status begins as the second does.
+abbrev Follows : Status → Status → Type 0
+Follows s (Status.running x (Prog.ask q k)) =
+    (j : Req-Ans q → Prog Regs) × (s ≡ Status.running x (Prog.ask q j))
+    × ((a : Req-Ans q) → Prog-Below (j a) (k a))
+Follows s u = s ≡ u
+
+ExitStatus-cases : {s u : Status} → Status-Below s u → Halts s ⊎ Follows s u
+ExitStatus-cases (same (Status.running _ (Prog.ask q k))) = inr (k, refl, λ a. Prog-refl (k a))
+ExitStatus-cases (same _) = inr refl
+ExitStatus-cases (running (stuck gap _)) = inl (gap, _, refl)
+ExitStatus-cases (running (ask q rest)) = inr (_, refl, rest)
+ExitStatus-cases (running _) = inr refl
+
+ExitStatus-follows : {s u v : Status} → Status-Below s u → ¬ Halts s → u ≡ v → Follows s v
+ExitStatus-follows {s} b live eq = elim (ExitStatus-cases b) [
+  | inl z ↦ absurd (live z)
+  | inr x ↦ subst (Follows s) eq x
+]
+
+idle_below : {s u : Status} → Status-Below s u → (e : Accepted) → Status-accepts u e ≡ true → s ≡ u
+unfolding Status-accepts
+idle_below (same _) e h = refl
+idle_below (running _) e h = absurd cc
+
+asking_below : {s u : Status} → Status-Below s u → Status-asking u ≡ false → Status-asking s ≡ false
+unfolding Status-asking
+asking_below (running (stuck _ _)) h = refl
+asking_below (running _) h = h
+asking_below (same _) h = h
+
+abbrev withStatus : Processor → Status → Processor
+withStatus c s = record c { status = s }
+
+leases_below : (c : Processor) {s u : Status}
+    → Status-Below s u
+    → (e : MemEvent) (c' : Processor) → Processor.useLease (withStatus c u) e ≡ some c'
+    → s ≡ u
+unfolding Processor.leases
+leases_below c (same _) e c' h = refl
+leases_below c (running {x} {u} _) e c' h =
+    absurd (cc (useLease_none (withStatus c (Status.running x u)) refl e))
+
+abbrev Processor-Below : (d c : Processor) → Type 0
+Processor-Below d c = (s : Status) × (withStatus c s ≡ d) × Status-Below s c.status
+
+pub IntRegs-refl : (c : Processor) → Processor-Below c c
+IntRegs-refl c = (c.status, refl, same _)
+
+abbrev pub Live : Outcome → Type 0
+Live o = (gap : Unmodelled) → o ≢ Outcome.stuck gap
+
+live_tree : (c : Processor) → Live (Processor-outcome c) → ¬ Halts c.status
+unfolding Processor-outcome
+live_tree c live z = live z.0 (rw z.2)
+
+abbrev Agrees : (d c : Processor) → Type 0
+Agrees d c =
+    Processor-EqUpToRest d c
+    × (Processor-outcome d ≡ Processor-outcome c)
+    × (Status-runnable d.status ≡ Status-runnable c.status)
+    × (Status-atRest d.status ≡ Status-atRest c.status)
+
+ExitStatus-alike : (c : Processor) {s u : Status}
+    → Status-Below s u
+    → Live (Processor-outcome (withStatus c s))
+    → Agrees (withStatus c s) (withStatus c u)
+unfolding Processor-outcome Status-runnable Status-atRest
+ExitStatus-alike c {s} (running (stuck gap _)) live =
+    absurd (live_tree (withStatus c s) live (gap, _, refl))
+ExitStatus-alike c (running (ask _ _)) live = (Processor-EqUpToRest.running refl, refl, refl, refl)
+ExitStatus-alike c _ live = (Processor-EqUpToRest.same, refl, refl, refl)
+
+IntRegs-alike : (d c : Processor) → Processor-Below d c → Live (Processor-outcome d) → Agrees d c
+IntRegs-alike d c b live = subst (λ x. Agrees x c) b.1 (ExitStatus-alike c b.2 (rw b.1 live))
+
+alike_canTake : {d c : Processor}
+    → Processor-EqUpToRest d c
+    → (e : Accepted) → Processor-CanAccept d e ↔ Processor-CanAccept c e
+unfolding Status-accepts
+alike_canTake Processor-EqUpToRest.same e = (λ h. h, λ h. h)
+alike_canTake (Processor-EqUpToRest.running busy) e =
+    (λ h. absurd (false≢true (rw busy at h.0)), λ h. absurd (false≢true h.0))
+
+alike_awaits : {d c : Processor}
+    → Processor-EqUpToRest d c
+    → (d.regs ≡ c.regs)
+      × (Status-isWaiting d.status ≡ Status-isWaiting c.status)
+      × (Processor-wakeDue d ≡ Processor-wakeDue c)
+unfolding Status-isWaiting Processor-wakeDue
+alike_awaits Processor-EqUpToRest.same = (refl, refl, refl)
+alike_awaits (Processor-EqUpToRest.running busy) = (refl, rw busy, rw busy)
+
+alike_ignores : {d c : Processor}
+    → Processor-EqUpToRest d c
+    → (m : ApicSignal) → Processor-ignores d m ≡ Processor-ignores c m
+unfolding Processor-ignores Status-accepts
+alike_ignores (Processor-EqUpToRest.running busy) (fixed _ _) = rw busy
+alike_ignores _ _ = refl
+
+module _ {p : Profile} {processor : CpuModel} {ram : PAddr → Bool} where
+  Answer-status : {c : Processor} {q : Req} {a : Req-Ans q} {e : ProcessorEvent} {c' : Processor}
+      → Processor-Answer p processor ram c q a e c'
+      → (s : Status) → Processor-Answer p processor ram (withStatus c s) q a e (withStatus c' s)
+  unfolding Processor.changeTlb Processor.answerVirt
+  Answer-status (any h) s = any h
+  Answer-status (choice h) s = choice h
+  Answer-status (translate h) s = translate h
+  Answer-status (translatePhysical h) s = translatePhysical h
+  Answer-status Processor-Answer.fetch s = Processor-Answer.fetch
+  Answer-status load s = load
+  Answer-status store s = store
+  Answer-status rmw s = rmw
+  Answer-status fence s = fence
+  Answer-status persist s = persist
+  Answer-status changeTlb s = changeTlb
+  Answer-status readApic s = readApic
+  Answer-status writeApic s = writeApic
+  Answer-status platform s = platform
+  Answer-status (virt {q = VirtReq.unflushed}) s = virt
+  Answer-status virt s = virt
+
+  Core-step : {small large : Isa}
+      → Isa-Below small large
+      → {c : Processor} {e : ProcessorEvent} {c' : Processor}
+      → Processor-Step large p processor ram c e c'
+      → (s : Status) → Status-Below s c.status
+      → ¬ Halts s
+      → (d' : Processor) × Processor-Step small p processor ram (withStatus c s) e d'
+        × Processor-Below d' c'
+  unfolding Processor.enter
+  Core-step isas (start h) s b live =
+      (_, start (ExitStatus-follows b live h), (_, refl, running (isas.at _ _ _)))
+  Core-step isas (Processor-Step.answer {a} h answer) s b live =
+      let x = ExitStatus-follows b live h in
+      (_, Processor-Step.answer x.1 (Answer-status answer s), (_, refl, running (x.2 a)))
+  Core-step isas (commit h) s b live = (_, commit (ExitStatus-follows b live h), IntRegs-refl _)
+  Core-step isas (stop h) s b live = (_, stop (ExitStatus-follows b live h), IntRegs-refl _)
+  Core-step isas (resume h) s b live = (_, resume (ExitStatus-follows b live h), IntRegs-refl _)
+  Core-step isas (wake h) s b live = (_, wake (ExitStatus-follows b live h), IntRegs-refl _)
+  Core-step isas (raise h) s b live =
+      (_, raise (ExitStatus-follows b live h), (_, refl, running (isas.at _ _ _)))
+  Core-step isas (interrupt h accepted) s b live =
+      rw (idle_below b _ h) (_, interrupt h accepted, (_, refl, running (isas.at _ _ _)))
+  Core-step isas receive s b live = (_, receive, (s, refl, b))
+  Core-step isas (lose x y) s b live = (_, lose x y, (s, refl, b))
+  Core-step isas (walk h) s b live = (_, walk h, (s, refl, b))
+  Core-step isas (setDirty h a g) s b live =
+      (_, setDirty (ExitStatus-follows b live h).1 a g, (s, refl, b))
+  Core-step isas (readAhead allowed h a) s b live =
+      (_, readAhead allowed (ExitStatus-follows b live h).1 a, (s, refl, b))
+  Core-step isas (answerEarly {a} h held answer) s b live =
+      let x = ExitStatus-follows b live h in
+      (_, answerEarly x.1 held answer, (_, refl, running (x.2 a)))
+  Core-step isas (evict h) s b live = (_, evict h, (s, refl, b))
+  Core-step isas (prefetch h x) s b live = (_, prefetch h x, (s, refl, b))
+  Core-step isas {c} (lease h) s b live = rw (leases_below c b _ _ h) (_, lease h, IntRegs-refl _)
+
+abbrev AllBelow : {n : Nat} (x y : Table (Fin n) Processor) → Type 0
+AllBelow {n} x y = (i : Fin n) → Processor-Below (Table.get x i) (Table.get y i)
+
+abbrev AllLive : {n : Nat} (x : Table (Fin n) Processor) → Type 0
+AllLive {n} x = (i : Fin n) → Live (Processor-outcome (Table.get x i))
+
+AllBelow-set : {n : Nat} (x y : Table (Fin n) Processor) (d c : Processor)
+    → AllBelow x y
+    → Processor-Below d c
+    → (i : Fin n) → AllBelow (Table.set x i d) (Table.set y i c)
+AllBelow-set x y d c h b i j =
+    by_cases (j == i) (λ t. rw (eq_of_beq j i t, get_set_same x i d, get_set_same y i c) b)
+      λ t. rw (get_set_other x i j d t, get_set_other y i j c t) (h j)
+
+module _ {n : Nat} where
+  abbrev withCores : X86Machine n → Table (Fin n) Processor → X86Machine n
+  withCores s x = record s { processors = x }
+
+  abbrev Machine-Below : (t s : X86Machine n) → Type 0
+  Machine-Below t s = (x : Table (Fin n) Processor) × (withCores s x ≡ t) × AllBelow x s.processors
+
+  pulse_below : (s : X86Machine n) (x : Table (Fin n) Processor)
+      → AllBelow x s.processors
+      → (i : Fin n) (w : TimerKind)
+      → Machine-Below (Machine-timerStep (withCores s x) i w) (Machine-timerStep s i w)
+  unfolding Machine-timerStep
+  pulse_below s x b i w =
+      rw (sym (b i).1) (_, refl, AllBelow-set x s.processors _ _ b ((b i).0, refl, (b i).2) i)
+
+  flush_below : (s : X86Machine n) (x : Table (Fin n) Processor)
+      → AllBelow x s.processors
+      → (y : PendingShootdown n) (rest : List (PendingShootdown n))
+      → Machine-Below (Machine-shootdown (withCores s x) y rest) (Machine-shootdown s y rest)
+  unfolding Machine-shootdown Processor.changeTlb
+  flush_below s x b y rest =
+      let z = b y.target in
+      rw (sym z.1) (_, refl, AllBelow-set x s.processors _ _ b (z.0, refl, z.2) y.target)
+
+  split_below : (s : X86Machine n) (x : Table (Fin n) Processor)
+      → AllBelow x s.processors
+      → (y : PendingShootdown n) (rest : List (PendingShootdown n))
+      → Machine-Below
+          (Machine-splitShootdown (withCores s x) y rest)
+          (Machine-splitShootdown s y rest)
+  unfolding Machine-splitShootdown
+  split_below s x b y rest =
+      let z = b y.target in
+      rw (sym z.1) (_, refl, AllBelow-set x s.processors _ _ b (z.0, refl, z.2) y.target)
+
+  module _ {cfg : Config n} {M : MemorySystem (Fin n) (Memory (Fin n))} where
+    Serve-cores : {s : X86Machine n} {i : Fin n} {e : ProcessorEvent} {s' : X86Machine n}
+        → Machine-Serve cfg M s i e s'
+        → (x : Table (Fin n) Processor) → Machine-Serve cfg M (withCores s x) i e (withCores s' x)
+    Serve-cores (alone h) x = alone h
+    Serve-cores (memory a h) x = memory a h
+    Serve-cores (platform h) x = platform h
+    Serve-cores (receive u v h z) x = receive u v h z
+
+    Waited-cores : {s : X86Machine n} {y : PendingShootdown n} {i : Fin n}
+        → Machine-ShootdownOrdered cfg M s y i
+        → (x : Table (Fin n) Processor) → Machine-ShootdownOrdered cfg M (withCores s x) y i
+    Waited-cores (drained a) x = drained a
+    Waited-cores (skipped a) x = skipped a
+
+    Machine-step : {small large : Isa}
+        → Isa-Below small large
+        → {s : X86Machine n} {l : Label n} {s' : X86Machine n} → Machine-Step large cfg M s l s'
+        → (x : Table (Fin n) Processor) → AllBelow x s.processors
+        → AllLive x
+        → (t' : X86Machine n) × Machine-Step small cfg M (withCores s x) l t' × Machine-Below t' s'
+    unfolding Processor-bystander Processor-skippedUnder
+    Machine-step isas {s} (Machine-Step.processor {i} h served) x b live =
+        let z =
+          Core-step isas h (b i).0 (b i).2
+            (live_tree (withStatus (Table.get s.processors i) (b i).0) (rw (b i).1 (live i))) in
+        (_, Machine-Step.processor (rw (sym (b i).1) z.1) (Serve-cores served x), (_, refl,
+          AllBelow-set x s.processors z.0 _ b z.2 i))
+    Machine-step isas (memory h) x b live = (_, memory h, (x, refl, b))
+    Machine-step isas (device h) x b live = (_, device h, (x, refl, b))
+    Machine-step isas deviceInterrupt x b live = (_, deviceInterrupt, (x, refl, b))
+    Machine-step isas tick x b live = (_, tick, (x, refl, b))
+    Machine-step isas {s} (timer {i}) x b live = (_, timer, pulse_below s x b i _)
+    Machine-step isas {s} (shootdown before after {x = y} {m} sent retired u v code) x b live = (_,
+        shootdown before after sent (rw (sym (b y.target).1) (asking_below (b y.target).2 retired))
+          (Waited-cores u x) (Waited-cores v x) code,
+        flush_below (record s { mem = m }) x b y _)
+    Machine-step cycles (skipShootdown before after {x = y} sent a aside u) x b live = (_,
+        skipShootdown before after sent (rw (sym (b y.target).1) a) (rw (sym (b y.target).1) aside)
+          (Waited-cores u x),
+        (x, refl, b))
+    Machine-step cycles {s} (splitShootdown before after {x = y} sent a first u) x b live =
+        (_, splitShootdown before after sent a first (Waited-cores u x), split_below s x b y _)
+
+module _ {α : Type 0} (f : α → Outcome) (z : Outcome) where
+  abbrev pub together : List α → Outcome
+  together = List.foldr (λ i rest. Outcome.join (f i) rest) z
+
+module _ {n : Nat} (s : X86Machine n) where
+  Defined-live : (S : Lts (Label n) (X86Machine n)) → Lts-Defined S s → AllLive s.processors
+  Defined-live S safe = safe s Lts.Reachable.start
+
+  Machine-alike : (x : Table (Fin n) Processor)
+      → AllBelow x s.processors
+      → AllLive x
+      → Machine-EqUpToRest (withCores s x) s
+  unfolding Machine-outcome Machine-quiescent Processor-ignoresTimer
+  Machine-alike x b live =
+      let each = λ (i : Fin n). IntRegs-alike _ _ (b i) (live i) in
+      let apic : (i : Fin n) → (Table.get x i).apic ≡ (Table.get s.processors i).apic =
+        λ i. ap (λ c. c.apic) (sym (b i).1) in
+      record {
+        processors = λ i. (each i).0;
+        mem = refl;
+        platform = refl;
+        outcome = λ r.
+            together (λ i. (each i).1 r)
+              (if List.all s.platform.inFlight (λ y. alike_ignores (each y.0).0 y.1 r)
+                  && List.isEmpty s.platform.shootdowns
+                  && List.all (List.finRange n) (λ i.
+                    Memory.drained s.mem (Agent.processor i)
+                    && ((Timer-silent (apic i r).timer
+                          || alike_ignores (each i).0 (fixed (apic i r).timer.vector Trigger.edge)
+                              r)
+                        && Option.all (λ v. alike_ignores (each i).0 (fixed v Trigger.edge) r)
+                            (apic i r).timerPending
+                        && List.contains [ PreemptionTimer.stopped, PreemptionTimer.expired ]
+                            (apic i r).preemptionTimer))
+                then Outcome.halted
+                else Outcome.running)
+              (List.finRange n);
+      }
+
+-- The smaller machine, with these processors, keeps up with the larger one in state `s`.
+pub record Follower {n : Nat} (S : Lts (Label n) (X86Machine n)) (s : X86Machine n) : Type 0 where
+  pub cores : Table (Fin n) Processor
+  pub below : AllBelow cores s.processors
+  pub safe : Lts-Defined S (withCores s cores)
+
+pub Follower-alike :
+    {n : Nat} {S : Lts (Label n) (X86Machine n)} {s : X86Machine n} (f : Follower S s)
+    → Machine-EqUpToRest (withCores s f.cores) s
+Follower-alike {s} f = Machine-alike s f.cores f.below (Defined-live (withCores s f.cores) _ f.safe)
+
+module _ {n : Nat} {small large : Isa} (isas : Isa-Below small large) (cfg : Config n)
+    (interrupts : ApicMessage → Bool) where
+  abbrev S : Lts (Label n) (X86Machine n)
+  S = Lts-closed (machine small cfg) interrupts
+
+  abbrev T : Lts (Label n) (X86Machine n)
+  T = Lts-closed (machine large cfg) interrupts
+
+  pub Follower-step : {s : X86Machine n} {l : Label n} {t : X86Machine n}
+      → T s l t
+      → (f : Follower S s) → (g : Follower S t) × S (withCores s f.cores) l (withCores t g.cores)
+  Follower-step {s} {l} h f =
+      let z = Machine-step isas h.0 f.cores f.below (Defined-live (withCores s f.cores) _ f.safe) in
+      let taken = subst (machine small cfg (withCores s f.cores) l) (sym z.2.1) z.1 in
+      (record {
+        cores = z.2.0;
+        below = z.2.2;
+        safe = λ u r. f.safe u (Reachable-head l (taken, h.1) r);
+      },
+        (taken, h.1))
+
+  module _ (r : Lts.Run T) (safe : Lts-Defined S (r.state 0)) where
+    step_suc : (t : Nat) → T (r.state t) (r.label t) (r.state (suc t))
+    step_suc t = rw (← add_one t) (r.step t)
+
+    abbrev follower : (t : Nat) → Follower S (r.state t)
+    follower zero = record {
+      cores = (r.state 0).processors;
+      below = λ i. IntRegs-refl _;
+      safe = safe;
+    }
+    follower (suc t) = (Follower-step (step_suc t) (follower t)).0
+
+    abbrev followed : Lts.Run S
+    followed = record {
+      state = λ t. withCores (r.state t) (follower t).cores;
+      label = r.label;
+      step = λ t. rw (add_one t) (Follower-step (step_suc t) (follower t)).1;
+    }
+
+    agrees : (t : Nat) (i : Fin n)
+        → Agrees (Table.get (follower t).cores i) (Table.get (r.state t).processors i)
+    agrees t i =
+        IntRegs-alike _ _ ((follower t).below i)
+          (Defined-live (followed.state t) _ (follower t).safe i)
+
+    urgent : (u : Nat) (i : Fin n) (kind : Accepted → Bool)
+        → Processor-MostUrgentIs (Table.get (follower u).cores i) kind
+        → Processor-MostUrgentIs (Table.get (r.state u).processors i) kind
+    urgent u i kind ((e, next), only) =
+        let iff = alike_canTake (agrees u i).0 in
+        ((e, ((iff e).0 next.0, λ y z. next.1 y ((iff y).1 z))),
+          λ z o. only z ((iff z).1 o.0, λ y w. o.1 y ((iff y).0 w)))
+
+    followed_fair : Fair r.state r.label → Fair followed.state followed.label
+    followed_fair fair = record {
+      executes = λ i t. let (u, tu, h) = fair.executes i t in (u, tu, rw (agrees u i).2 h);
+      drains = fair.drains;
+      receives = fair.receives;
+      shootdowns = fair.shootdowns;
+      ticks = fair.ticks;
+      timers = fair.timers;
+      wakesOnStore = λ t i x.
+          let (u, tu, h) = fair.wakesOnStore t i (x.0, x.1, x.2, x.3,
+            λ v tv vt. rw (← (alike_awaits (agrees v i).0).0) (x.4 v tv vt), x.5, x.6, x.7, x.8,
+            x.9, x.10) in
+          (u, tu, rw (alike_awaits (agrees u i).0).1 h);
+      wakesOnInterrupt = λ i t.
+          let (u, tu, h) = fair.wakesOnInterrupt i t in
+          (u, tu, rw (alike_awaits (agrees u i).0).2 h);
+      interrupts = λ i kind t.
+          let (u, tu, h) = fair.interrupts i kind t in
+          let iff = alike_canTake (agrees u i).0 in
+          (u, tu,
+            elim h [
+              | inl x ↦ inl (rw (agrees u i).3 x.0, λ y. x.1 (urgent u i kind y))
+              | inr (x, ranked, can, taken) ↦ inr (x, ranked, (iff x).1 can, taken)
+            ]);
+    }
+
+pub Isa-follow :
+    {n : Nat} {small large : Isa} (isas : Isa-Below small large) (cfg : Config n)
+    (interrupts : ApicMessage → Bool) (r : Lts.Run (Lts-closed (machine large cfg) interrupts))
+    → Lts-Defined (Lts-closed (machine small cfg) interrupts) (r.state 0)
+    → (q : Lts.Run (Lts-closed (machine small cfg) interrupts)) × (q.state 0 ≡ r.state 0)
+      × (q.label ≡ r.label)
+      × ((t : Nat) → Machine-EqUpToRest (q.state t) (r.state t))
+      × (Fair r.state r.label → Fair q.state q.label)
+Isa-follow isas cfg interrupts r safe = (followed isas cfg interrupts r safe, refl, refl,
+    λ t. Follower-alike (follower isas cfg interrupts r safe t),
+    followed_fair isas cfg interrupts r safe)
+
+pub subsetMonotone : Theorems.SubsetMonotone
+subsetMonotone n small large cfg interrupts r sub safe =
+    Isa-follow (isaWithin_below small large sub) cfg interrupts r safe

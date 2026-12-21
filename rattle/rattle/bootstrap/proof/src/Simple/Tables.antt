@@ -1,0 +1,284 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What tables tell, and pointers to functions and tables.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use Goal
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, bit
+from Rattle.x64_refinement.specs.Lemmas.Values use eq_of_same_type
+from RattleDenotation.Context use Action, usize_value
+from RattleDenotation.Denotation use run_action
+from RattleDenotation.Expressions use
+    Locals, any_pointer, impl_of, nonzero_addresses, pointer_to, read_any, read_generic,
+    read_pointee, unless_too_deep
+use RattleFunction.Frames as Stack
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use FunctionRef, GenericArg, Local, TermIndex
+from RattleLanguage.Target use address_space, unsigned_word, x86_64
+from RattleLanguage.Types use Concrete, compare_concrete, lookup, same_type
+from RattleLanguage.Value use Provenance, Value, int, ptr, to_function, to_table
+from RattleMachine.Thread use Computation
+from RattleMini.Frames use Home
+from RattleMini.Item use table_item
+from RattleMini.Numbers use Number, of_word
+from RattleMini.Objects use set
+from RattleMini.Operands use callee_pointer, table
+from RattleMini.Simple use evaluate
+from RattleMini.Words use Command, Word, binary, is_equal
+from RattleMiniProof.Activation.Assigning use
+    Poised, WritesHome, can_write_home, home_is, object_of, scene_at
+from RattleMiniProof.Activation.Changes use home_address, home_facts
+from RattleMiniProof.Activation.Trees use along, giving, if_found, picking
+from RattleMiniProof.Arithmetic use GivesValue
+from RattleMiniProof.Host use HasWord, IsAt, runner_of
+from RattleMiniProof.Invariant use
+    Activation, At, Described, Heap, PublicIn, Scope, encoding_in, rights_in
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value as value_of
+from RattleMiniProof.Machine.Scene use Gives, Is, Scene
+from RattleMiniProof.Objects.Claims use Writes
+from RattleMiniProof.Objects.Scalars use HasPublicProvenance, number_of, scalar_has_size, set_writes
+from RattleMiniProof.Operands.Callees use pointer_found, reads_word, table_found, tables
+from RattleMiniProof.Scalars use scalar_size
+from RattleMiniProof.Simple.Claims use Evaluates
+from RattleTrees.Node use Choice
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+same_as_itself : (a : Concrete) → same_type a a ≡ true
+same_as_itself a = by_decision (compare_concrete a a)
+  where
+    by_decision : (decision : Dec (a ≡ a))
+        → (elim decision as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ]) ≡ true
+    by_decision (yes _) = refl
+    by_decision (no differs) = absurd (differs refl)
+
+word_gives : (scene : Scene) (size : ℕ) (word : Word) (n bits : ℕ)
+    → size ≤ 8
+    → Is scene word n
+    → (n + 2 ^ 64 * 0) % 256 ^ size ≡ bits % 256 ^ size
+    → Gives scene size (of_word word) bits
+unfolding value_of
+word_gives _ size _ _ _ is_short it same = record {
+  low = it.can_compute;
+  high = λ is_long. absurd (omega only (is_short, is_long));
+  has_bits = ap (λ n. (n + 2 ^ 64 * 0) % 256 ^ size) it.has_value ∙ same;
+}
+
+are_equal : (scene : Scene) (a b : Word) (x y : ℕ)
+    → Is scene a x
+    → Is scene b y
+    → Is scene (binary is_equal a b) (bit (eqb x y))
+unfolding CanCompute value_of
+are_equal _ _ _ _ _ first second = record {
+  can_compute = (first.can_compute, second.can_compute, tt);
+  has_value = λ i. bit (eqb (first.has_value i) (second.has_value i));
+}
+
+mod _ {linked : Linked} {this : Activation linked} where
+  pub on_x86 : this.context.declarations.target ≡ x86_64
+  on_x86 =
+      ap (λ (it : RattleLanguage.Types.Declarations). it.target) this.same_declarations
+      ∙ this.host.is_for_x86
+
+  pub sets_home :
+      {scope : Scope this} {locals : Locals} {h : Heap} {s : Core}
+      (now : Poised this scope locals h s) (target : Local) (home : Home) (result : Number)
+      (command : Command) (value : Value) (n : ℤ)
+      → this.plan.home target ≡ some home
+      → set (object_of home) result ≡ some command
+      → number_of value ≡ some n
+      → HasPublicProvenance (PublicIn this h.memory) value
+      → GivesValue (scene_at now) result value
+      → WritesHome now command home value
+  sets_home {h} {s} now target home result command value n is_home found is_number is_public given
+        is_of =
+      let facts = home_facts this target home is_home in
+      let same : scalar_size value ≡ home.size = some-injective _ _ (
+        sym (
+          scalar_has_size this.context.declarations on_x86 (Described this) h.memory value home.type
+            n is_number is_of)
+        ∙ facts.has_size) in
+      subst
+        (λ size.
+          Writes this.context.declarations (encoding_in this h.memory) (scene_at now) command
+            (home_address this home) size value)
+        same
+        (set_writes this.context.declarations on_x86 (Described this) h.memory (scene_at now)
+          (object_of home) result command (home_address this home) value n found is_of is_number
+          is_public (home_is this h s.bytes now.well_formed.has_bytes home facts)
+          (subst⁻¹ (AllIn (rights_in this h).may_write (home_address this home)) same
+            (can_write_home now home facts))
+          given)
+
+  usize_gives : (scene : Scene) (word : Word) (n : ℕ)
+      → Is scene word n
+      → GivesValue scene (of_word word) (usize_value this.context n)
+  usize_gives scene word n it =
+      subst⁻¹ (λ target. GivesValue scene (of_word word) (int (unsigned_word target) (pos n)))
+        on_x86 (word_gives scene 8 word n _ omega it omega)
+
+  mod _ {goal : Goal (runner_of this.host)} {frames : List Stack.Frame} {h : Heap} {pc : ℕ}
+      {s : Core} (next : Value → Computation) where
+    if_shallow : (test : Bool) (action : Option Action)
+        → test ≡ false
+        → At this goal frames (run_action action >>= next) h pc s
+        → At this goal frames (run_action (unless_too_deep test action) >>= next) h pc s
+    if_shallow _ action is_shallow =
+        along (ap (λ b. run_action (unless_too_deep b action) >>= next) is_shallow)
+
+    pointing : (provenance : ℕ → Provenance) (locals : Locals) (address : ℕ)
+        → 0 < address × address < 2 ^ 47
+        → At this goal frames
+            (next (ptr (record { address = address; provenance = provenance address })))
+            h pc s
+        → At this goal frames
+            (run_action (any_pointer this.context locals provenance) >>= next)
+            h pc s
+    pointing provenance _ address bounds rest =
+        let arity = nonzero_addresses this.context.declarations.target in
+        let choice : Choice arity = (address - 1,
+          subst⁻¹ (λ target. address - 1 < suc (address_space target - 2)) on_x86
+            (omega only bounds)) in
+        let is_chosen : address - 1 + 1 ≡ address = omega only bounds in
+        picking next arity (λ it. some (pointer_to provenance it.0)) choice
+          λ _ same.
+            along
+              (ap next (sym (some-injective _ _ same))
+                ∙ ap (λ a. next (ptr (record { address = a; provenance = provenance a })))
+                    is_chosen)
+              rest
+
+  is_placed : {item : RattleMini.Item.Item} {address : ℕ}
+      → IsAt linked.start this.host.places item address
+      → 0 < address × address + 8 < 2 ^ 47
+  is_placed is_at =
+      omega only (is_at.2, this.host.is_not_null, this.host.places_fit _ is_at.0 is_at.1)
+
+  any_found : (locals : Locals) (source : GenericArg) (witness : Concrete)
+      → read_any this.context locals source ≡ some witness
+      → read_generic this.context locals source ≡ some witness
+  any_found locals source witness found =
+      let (own, is_read, rest) = bind_found (read_generic this.context locals source) _ found in
+      let (impl, _, last) = bind_found (impl_of this.context.declarations own) _ rest in
+      is_read ∙ ap some (only_if_found _ own last).1
+
+mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) where
+  pub evaluates_size_from : (of : GenericArg) → Evaluates this scope (Mir.size_from of)
+  unfolding evaluate
+  evaluates_size_from of target home command is_home found goal locals h pc s next now rest =
+      let (word, has_word, is_set) =
+        bind_found (table this.context this.plan this.host.places of) _ found in
+      let (is_shallow, located) = table_found now of word has_word in
+      if_shallow next _ _ is_shallow (
+        if_found next _ _ λ layout has.
+          let (ty, is_read, has_layout) =
+            bind_found (read_generic this.context locals of) (layout_of this.context.declarations)
+              has in
+          let (address, is_at, is_word) = located ty is_read in
+          let held = ((tables now).layout ty address layout is_at has_layout).0 in
+          giving next _ (
+            rest _ h s now (
+              sets_home now target home _ command _ _ is_home is_set refl tt (
+                usize_gives {this = this} (scene_at now) _ layout.size (
+                  reads_word now word address 0 layout.size is_word
+                    (subst (λ a. HasWord this.host.setting.image a layout.size) omega held))))))
+
+  pub evaluates_align_from : (of : GenericArg) → Evaluates this scope (Mir.align_from of)
+  unfolding evaluate
+  evaluates_align_from of target home command is_home found goal locals h pc s next now rest =
+      let (word, has_word, is_set) =
+        bind_found (table this.context this.plan this.host.places of) _ found in
+      let (is_shallow, located) = table_found now of word has_word in
+      if_shallow next _ _ is_shallow (
+        if_found next _ _ λ layout has.
+          let (ty, is_read, has_layout) =
+            bind_found (read_generic this.context locals of) (layout_of this.context.declarations)
+              has in
+          let (address, is_at, is_word) = located ty is_read in
+          giving next _ (
+            rest _ h s now (
+              sets_home now target home _ command _ _ is_home is_set refl tt (
+                usize_gives {this = this} (scene_at now) _ layout.align (
+                  reads_word now word address 8 layout.align is_word
+                    ((tables now).layout ty address layout is_at has_layout).1)))))
+
+  pub evaluates_is_same : (a b : GenericArg) → Evaluates this scope (Mir.is_same a b)
+  unfolding evaluate
+  evaluates_is_same a b target home command is_home found goal locals h pc s next now rest =
+      let (first, has_first, later) =
+        bind_found (table this.context this.plan this.host.places a) _ found in
+      let (second, has_second, is_set) =
+        bind_found (table this.context this.plan this.host.places b) _ later in
+      let (a_is_shallow, a_located) = table_found now a first has_first in
+      let (b_is_shallow, b_located) = table_found now b second has_second in
+      if_shallow next _ _ a_is_shallow (
+        if_found next (read_any this.context locals a) _ λ x has_x.
+          if_shallow next _ _ b_is_shallow (
+            if_found next (read_any this.context locals b) _ λ y has_y.
+              let (here, x_at, x_is) = a_located x (any_found {this = this} locals a x has_x) in
+              let (there, y_at, y_is) = b_located y (any_found {this = this} locals b y has_y) in
+              let same : eqb here there ≡ same_type x y =
+                by_test (same_type x y)
+                  (λ equal.
+                    let offsets = some-injective _ _ (
+                      sym x_at.1
+                      ∙ ap (λ it. this.host.places (table_item it)) (eq_of_same_type x y equal)
+                      ∙ y_at.1) in
+                    let test : eqb here there ≡ true = grind_qf only (offsets, x_at.2, y_at.2) in
+                    test ∙ sym equal)
+                  λ differ.
+                    by_test (eqb here there)
+                      (λ test.
+                        let together : there ≡ here = grind_qf only test in
+                        let equal = (tables now).differ x y here x_at (
+                          subst (IsAt linked.start this.host.places (table_item y)) together
+                            y_at) in
+                        absurd (cc only (differ, ap (same_type x) (sym equal) ∙ same_as_itself x)))
+                      λ test. test ∙ sym differ in
+              giving next _ (
+                rest _ h s now (
+                  sets_home now target home _ command _ _ is_home is_set refl tt (
+                    word_gives (scene_at now) 1 _ _ _ omega
+                      (are_equal (scene_at now) first second here there x_is y_is)
+                      (rw same omega))))))
+
+  pub evaluates_function_pointer :
+      (name : FunctionRef) → Evaluates this scope (Mir.function_pointer name)
+  unfolding evaluate
+  evaluates_function_pointer name target home command is_home found goal locals h pc s next now
+        rest =
+      let (word, has_word, is_set) =
+        bind_found (callee_pointer this.context this.plan this.host.places name) _ found in
+      let (is_shallow, located) = pointer_found now name word has_word in
+      if_shallow next _ _ is_shallow (
+        if_found next (read_pointee this.context locals name) _ λ callee is_read.
+          let (origin, described, is_word) = located callee is_read in
+          pointing next (λ it. to_function it callee) locals origin
+            (omega only (described.2, is_placed {this = this} described.1))
+            (rest _ h s now (
+              sets_home now target home _ command _ _ is_home is_set refl described
+                (word_gives (scene_at now) 8 word origin origin omega is_word omega))))
+
+  pub evaluates_table_pointer : (term : TermIndex) → Evaluates this scope (Mir.table_pointer term)
+  unfolding evaluate
+  evaluates_table_pointer term target home command is_home found goal locals h pc s next now rest =
+      let (word, has_word, is_set) =
+        bind_found (table this.context this.plan this.host.places (Mir.known term)) _ found in
+      if_found next (lookup this.context.environment term) _ λ witness is_read.
+        let (origin, is_at, is_word) =
+          (table_found now (Mir.known term) word has_word).1 witness is_read in
+        pointing next (λ it. to_table it witness) locals origin
+          (omega only (is_placed {this = this} is_at))
+          (rest _ h s now (
+            sets_home now target home _ command _ _ is_home is_set refl is_at
+              (word_gives (scene_at now) 8 word origin origin omega is_word omega)))

@@ -1,0 +1,251 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What holds of a builder while it works, and what each of its functions adds.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.flat.specs.Aware use
+    Follows, Held, IsAimed, IsAware, IsChange, IsEnd, IsJumpAt, IsKnowledge, IsLogged, IsOpen,
+    IsOpenAs, IsStart, IsTarget, KeepsFloats, count
+from Rattle.flat.specs.Internal.Fine use AreFine, Joins, Makes, MayFollow, Refines
+from Rattle.flat.specs.Internal.Shape use AreRooms
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, builder-Change as Change, builder-Knowledge as Knowledge,
+    builder-Target as Target
+from Rattle.flat_ir.specs.Meaning use is_as
+from Rattle.flat_ir.specs.Program use
+    IsShaped, Placement, Program, is_jump_to, is_label, is_static, kind_at, nothing, op_at, target
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Knowing use IsKnown, IsNeverSet
+from Rattle.flat_stages.specs.Building use Begins, HasValue, falls_through
+from Rattle.object.types use symbol-Symbol as Symbol
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub marker : Kind → (c : ℕ) → Op
+marker kind c = record nothing { kind = kind; c = c }
+
+abbrev pub unknown : (is_float : Bool) → Knowledge
+unknown is_float = record {
+  value = 0;
+  since = 0;
+  changed = 0;
+  is_float = is_float;
+  number = 2 ^ 32 - 1;
+}
+
+abbrev pub unaimed : Target
+unaimed = record { first = 2 ^ 32 - 1; jumps = 0 }
+
+-- The tables count a jump to the label.
+abbrev pub IsAimedAt : Builder → (label : ℕ) → Type 0
+IsAimedAt b label = (it : Target) × (get_elem? b.targets label ≡ some it) × 0 < it.jumps
+
+abbrev pub IsSmall : Builder → Type 0
+IsSmall b =
+    ((count b < 2 ^ 31) × (length b.objects < 2 ^ 31) × (b.stack_parameters < 2 ^ 28))
+    × (length b.variables < 2 ^ 31)
+    × (length b.targets < 2 ^ 31)
+
+-- ## Contracts
+
+-- The tables record nothing of these.
+abbrev pub is_plain : Kind → Bool
+is_plain Kind.Get = false
+is_plain Kind.Set = false
+is_plain Kind.Label = false
+is_plain Kind.Loop = false
+is_plain Kind.EndLoop = false
+is_plain Kind.Jump = false
+is_plain Kind.Branch = false
+is_plain _ = true
+
+-- An operation that comes next may put this value in the variable.
+pub record Suits (b : Builder) (variable value : ℕ) : Type 0 where
+  pub has : HasValue (program_of b) value
+  pub side : (whole : Program) (placement : Placement)
+      → IsShaped whole
+      → Begins (program_of b) whole
+      → is_as whole placement (whole.is_float variable) value ≡ true
+
+pub record AreValues (b : Builder) : Type 0 where
+  pub has_any : 0 < count b
+  pub known : (variable : ℕ) (it : Knowledge)
+      → get_elem? b.variables variable ≡ some it
+      → Suits b variable it.value
+  pub logged :
+      (index : ℕ) (it : Change) → get_elem? b.changes index ≡ some it → Suits b it.variable it.value
+
+pub record Builds (old new : Builder) (Promise Claim : Program → Type 0) : Type 0 where
+  pub follows : Follows old new
+  pub values : AreValues old → AreValues new
+  pub back : (whole : Program) → IsEnd new whole → IsEnd old whole
+  pub on : (whole : Program)
+      → IsEnd new whole
+      → IsOpen old whole
+      → Promise whole
+      → IsOpen new whole × Claim whole
+
+mod _ (old new : Builder) where
+  abbrev pub Pushes : List Op → Type 0
+  Pushes ops = new.ops ≡ old.ops ++ ops
+
+  pub record KeepsHeader : Type 0 where
+    pub objects : new.objects ≡ old.objects
+    pub symbols : new.symbols ≡ old.symbols
+    pub numbers : (new.scope ≡ old.scope) × (new.stack_parameters ≡ old.stack_parameters)
+    pub counts :
+        (length new.variables ≡ length old.variables) × (length new.targets ≡ length old.targets)
+
+  abbrev pub get_op : (variable : ℕ) → Op
+  get_op variable = record nothing {
+    kind = Kind.Get;
+    class = cond ((program_of old).is_float variable) 16 8;
+    c = variable;
+  }
+
+  -- No later loop sets the variable.
+  abbrev pub IsFinal : (variable : ℕ) (is_final : Bool) → Program → Type 0
+  IsFinal variable is_final whole = is_final ≡ true → IsNeverSet whole variable (count new)
+
+  abbrev pub MayChange : (variable : ℕ) (is_final : Bool) → Program → Type 0
+  MayChange variable is_final whole =
+      (variable < length old.variables) × IsFinal variable is_final whole
+
+  pub record Gets (variable result : ℕ) (is_final : Bool) : Type 0 where
+    pub header : KeepsHeader
+    pub same_reach : new.is_reached ≡ old.is_reached
+    pub pushes : Pushes [] ⊎ (Pushes [ get_op variable ] × (result ≡ count old))
+    pub suits : AreValues old → Suits new variable result
+    pub fine :
+        AreFine old
+        → variable < length old.variables
+        → Makes old new ((program_of old).is_float variable) result
+    pub builds :
+        Builds old new
+          (MayChange variable is_final)
+          λ whole. IsKnown whole variable result (count new)
+
+  pub record Adds (op : Op) (Promise : Program → Type 0) : Type 0 where
+    pub header : KeepsHeader
+    pub pushes : Pushes [ op ]
+    pub fine : AreFine old → MayFollow old op → Refines old new
+    pub builds : Builds old new Promise λ _. Unit
+
+  abbrev pub Sets : (variable value : ℕ) (is_final : Bool) → Type 0
+  Sets variable value is_final =
+      Adds (record (marker Kind.Set variable) { a = value }) (MayChange variable is_final)
+      × (new.is_reached ≡ old.is_reached)
+
+  abbrev pub HasLabel : (label : ℕ) → Program → Type 0
+  HasLabel label _ = label < length old.targets
+
+  abbrev pub StartsLoop : (label : ℕ) → Type 0
+  StartsLoop label = Adds (marker Kind.Loop label) (HasLabel label) × (new.is_reached ≡ true)
+
+  abbrev pub EndsLoop : (label : ℕ) → Type 0
+  EndsLoop label = Adds (marker Kind.EndLoop label) (λ _. Unit) × (new.is_reached ≡ old.is_reached)
+
+  abbrev pub Aims : Op → Type 0
+  Aims op = is_jump_to op.c op ≡ true → Adds op (HasLabel op.c) × (new.is_reached ≡ old.is_reached)
+
+  abbrev pub Jumps : (label : ℕ) → Type 0
+  Jumps label =
+      ((old.is_reached ≡ false) × (new ≡ old))
+      ⊎ ((old.is_reached ≡ true)
+          × (new.is_reached ≡ false)
+          × Adds (marker Kind.Jump label) (HasLabel label))
+
+  abbrev pub Stops : Op → Type 0
+  Stops op =
+      (falls_through op ≡ false) × ¬ (op.kind ≡ Kind.Jump)
+      → Adds op (λ _. Unit) × (new.is_reached ≡ false)
+
+  pub record AddsVariable (is_float : Bool) (result : ℕ) : Type 0 where
+    pub is_next : result ≡ length old.variables
+    pub adds : new.variables ≡ old.variables ++ [ unknown is_float ]
+    pub keeps : new ≡ record old { variables = new.variables }
+    pub fits : length new.variables < 2 ^ 32
+
+  pub record AddsLabel (result : ℕ) : Type 0 where
+    pub is_next : result ≡ length old.targets
+    pub adds : new.targets ≡ old.targets ++ [ unaimed ]
+    pub keeps : new ≡ record old { targets = new.targets }
+
+  pub record AddsSymbol (symbol : Symbol) (result : ℕ) : Type 0 where
+    pub is_next : result ≡ length old.symbols
+    pub adds : new.symbols ≡ old.symbols ++ [ symbol ]
+    pub keeps : new ≡ record old { symbols = new.symbols }
+
+  pub record AddsObject (size align result : ℕ) : Type 0 where
+    pub is_next : (result ≡ count old) × (new.scope ≡ length old.objects)
+    pub is_small : new.scope < 2 ^ 32
+    pub adds :
+        new.objects ≡ old.objects ++ [ record { size = size; align = align; outer = old.scope } ]
+    pub pushes : Pushes [ record (marker Kind.Frame new.scope) { x = 1 } ]
+    pub keeps : new ≡ record old { ops = new.ops; objects = new.objects; scope = new.scope }
+
+-- Nothing is built yet.
+pub record IsBegun (b : Builder) : Type 0 where
+  pub ops : b.ops ≡ [ record nothing { kind = Kind.Constant; class = 0 } ]
+  pub is_reached : b.is_reached ≡ true
+  pub is_open : (whole : Program) → IsOpen b whole
+  pub values : AreValues b
+  pub fine : AreRooms (program_of b) → AreFine b
+
+pub record Restarts (old new : Builder) : Type 0 where
+  pub header : KeepsHeader old new
+  pub floats : (program_of new).is_float ≡ (program_of old).is_float
+  pub is_begun : IsBegun new
+
+-- No operation so far has anything to do.
+pub record IsClear (b : Builder) : Type 0 where
+  pub are_static :
+      (position : ℕ) → position < count b → is_static (kind_at (program_of b) position) ≡ true
+  pub is_reached : b.is_reached ≡ true
+  pub is_open : (whole : Program) → IsEnd b whole → IsOpen b whole
+  pub values : AreValues b
+  pub fine : AreFine b
+  pub has_nothing : (b.variables ≡ []) × (b.targets ≡ []) × (b.objects ≡ []) × (b.symbols ≡ [])
+  pub numbers : (b.scope ≡ 2 ^ 32 - 1) × (b.stack_parameters ≡ 0)
+
+-- A run that takes this jump goes on at `to`. The jump is left out if that comes next.
+abbrev pub Reaches : Program → (label from to : ℕ) → Type 0
+Reaches whole label from to =
+    ((at : ℕ) × (is_jump_to label (op_at whole from) ≡ true)
+      × (target whole from label ≡ some at)
+      × (to ≡ suc at))
+    ⊎ ((kind_at whole from ≡ Kind.Nothing)
+        × ((to ≡ suc from) ⊎ ((to ≡ suc (suc from)) × (kind_at whole (suc from) ≡ Kind.Label))))
+
+pub record BindsHere (old new : Builder) (label : ℕ) : Type 0 where
+  pub header : KeepsHeader old new
+  pub stays_reached : old.is_reached ≡ true → new.is_reached ≡ true
+  pub fine : AreFine old → Joins old new label
+  pub keeps : (position : ℕ) (op : Op)
+      → get_elem? old.ops position ≡ some op
+      → (get_elem? new.ops position ≡ some op) ⊎ (is_jump_to label op ≡ true)
+  pub changes : (position : ℕ) (op : Op)
+      → get_elem? old.ops position ≡ some op
+      → (get_elem? new.ops position ≡ some op)
+        ⊎ ((is_jump_to label op ≡ true)
+            × (get_elem? new.ops position ≡ some (record op { kind = Kind.Nothing })))
+  pub adds :
+      (count new ≡ count old)
+      ⊎ ((count new ≡ suc (count old))
+          × (get_elem? new.ops (count old) ≡ some (marker Kind.Label label)))
+  pub label_is_reached : ¬ (count new ≡ count old) → new.is_reached ≡ true
+  pub builds :
+      Builds old new
+        (λ _. Unit)
+        λ whole.
+          ((count new ≡ count old)
+            ⊎ ((count new ≡ suc (count old)) × (is_label label (op_at whole (count old)) ≡ true)))
+          × ((from : ℕ)
+              → is_jump_to label (op_at (program_of old) from) ≡ true
+              → (new.is_reached ≡ true) × Reaches whole label from (count new))

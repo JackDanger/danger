@@ -1,0 +1,203 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Programs use linear (virtual) addresses. Translation maps one to a physical address or
+-- refuses with a page fault. Processors cache translations until told to invalidate them.
+use X86.Base.Address.{PAddr}
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Size.{Size32Up}
+use X86.Init.{
+  Bool, DecidableEq, List, Option, eqBits, none, ofDiscrete, some, true, ◌!=◌, ◌#◌, ◌==◌, ◌||◌,
+}
+use X86.State.GuestSpace.{GuestUse}
+use X86.Std.BitVec
+use X86.Std.Nat
+
+-- ## Accesses
+
+pub data AccessKind : Type 0 where
+  read write execute shadowRead shadowWrite : AccessKind
+
+instance abbrev pub eqAccessKind : DecidableEq AccessKind
+eqAccessKind = ofDiscrete hlevel
+
+pub data Privilege : Type 0 where
+  user : Privilege
+  -- With the AC flag set, CR4.SMAP does not keep its data accesses from user pages.
+  supervisor : (ac : Bool) → Privilege
+  -- A supervisor access the processor makes for itself, such as to a descriptor table.
+  implicit : Privilege
+
+instance abbrev pub eqPrivilege : DecidableEq Privilege
+eqPrivilege = ofDiscrete hlevel
+
+pub record Access : Type 0 where
+  pub kind : AccessKind
+  pub privilege : Privilege
+  -- The width at which the addresses of its bytes wrap.
+  pub width : Size32Up
+
+instance abbrev pub eqAccess : DecidableEq Access
+eqAccess = ofDiscrete hlevel
+
+-- An ordinary write needs a dirty page. A shadow-stack page is dirty already.
+unfoldable pub Access-needsDirty : (a : Access) → Bool
+Access-needsDirty a = a.kind == write
+
+unfoldable pub Access-isFetch : (a : Access) → Bool
+Access-isFetch a = a.kind == execute
+
+unfoldable pub Access-isShadow : (a : Access) → Bool
+Access-isShadow a = a.kind == shadowRead || a.kind == shadowWrite
+
+unfoldable pub Access-stores : (a : Access) → Bool
+Access-stores a = a.kind == write || a.kind == shadowWrite
+
+unfoldable pub Access-isUser : (a : Access) → Bool
+Access-isUser a = a.privilege == user
+
+-- An address to translate.
+pub data Lookup : Type 0 where
+  linear : (la : Bits 64) (acc : Access) → Lookup
+  physical : (a : PAddr) (kind : AccessKind) → Lookup
+
+unfoldable pub Lookup-linear? : Lookup → Option (Bits 64 × Access)
+Lookup-linear? (linear la acc) = some (la, acc)
+Lookup-linear? (physical _ _) = none
+
+-- ## Faults in the host's tables for a guest
+
+-- Why a guest-physical address is used.
+pub data GuestAccessKind : Type 0 where
+  -- It is the translation of a linear address, whose page has these permissions in the guest.
+  page : (user writable executable : Bool) → GuestAccessKind
+  -- As `page`, in a large page and with no second table.
+  largePage : GuestAccessKind
+  -- It holds an entry of the guest's page tables.
+  table : GuestAccessKind
+  -- No linear address is involved.
+  direct : GuestAccessKind
+
+instance abbrev pub eqGuestAccessKind : DecidableEq GuestAccessKind
+eqGuestAccessKind = ofDiscrete hlevel
+
+pub record GuestAccess : Type 0 where
+  pub address : PAddr
+  pub access : Access
+  pub purpose : GuestAccessKind
+  -- The memory type that the guest asks for, as a PAT value.
+  pub type : Byte
+
+instance abbrev pub eqGuestAccess : DecidableEq GuestAccess
+eqGuestAccess = ofDiscrete (hlevel (BitVec.discreteBits, Nat.discreteNat))
+
+pub data NestedFaultCause : Type 0 where
+  notPresent misconfigured permissions : NestedFaultCause
+  -- A flag must be set, and the log of dirty pages is full.
+  logFull : NestedFaultCause
+  -- A misplaced table, or a misplaced or unflushed controller page: stuck.
+  misplaced : NestedFaultCause
+  -- The access is allowed, but is to the page of the guest's interrupt controller.
+  apicPage : NestedFaultCause
+  -- The instruction has used up the time that the host allows.
+  timedOut : NestedFaultCause
+
+instance abbrev pub eqNestedFaultCause : DecidableEq NestedFaultCause
+eqNestedFaultCause = ofDiscrete hlevel
+
+-- A refusal by the second page table. SDM 3C 30.2.1, APM 2 15.25.6.
+pub record NestedFault : Type 0 where
+  pub target : GuestAccess
+  pub cause : NestedFaultCause
+  -- What every entry read allows. `user` is Intel's right to execute user pages.
+  pub readable : Bool
+  pub writable : Bool
+  pub executable : Bool
+  pub user : Bool
+  -- The page is marked for the kernel's shadow stacks.
+  pub shadow : Bool
+  -- Bit 63 of the last entry read, if any.
+  pub suppressVe : Option Bool
+
+instance abbrev pub eqNestedFault : DecidableEq NestedFault
+eqNestedFault = ofDiscrete (hlevel (BitVec.discreteBits, Nat.discreteNat))
+
+-- ## Answers to a translation
+
+pub data PageFaultCause : Type 0 where
+  notPresent reservedBit permissions protectionKey notEnclave : PageFaultCause
+  -- By the host's tables for a guest. It unwinds like a page fault and then exits.
+  nested : (fault : NestedFault) → PageFaultCause
+
+instance abbrev pub eqPageFaultCause : DecidableEq PageFaultCause
+eqPageFaultCause = ofDiscrete (hlevel (BitVec.discreteBits, Nat.discreteNat))
+
+pub data Translation : Type 0 where
+  ok : (a : PAddr) → Translation
+  pageFault : (cause : PageFaultCause) → Translation
+  unmodelled : Translation
+
+-- ## Invalidation
+
+-- A set of ASIDs, or on Intel VPIDs. The host has 0.
+pub data Asids : Type 0 where
+  all allButZero : Asids
+  only : (asid : Bits 32) → Asids
+
+instance abbrev pub eqAsids : DecidableEq Asids
+eqAsids = ofDiscrete (hlevel BitVec.discreteBits)
+
+unfoldable pub Asids-has : (asid : Bits 32) → Asids → Bool
+Asids-has asid all = true
+Asids-has asid allButZero = asid != 0 # 32
+Asids-has asid (only x) = x == asid
+
+-- What a flush does to a guest that has a second page table.
+pub data NestedReach : Type 0 where
+  nothing guestTables bothTables : NestedReach
+
+instance abbrev pub eqNestedReach : DecidableEq NestedReach
+eqNestedReach = ofDiscrete hlevel
+
+-- What to drop in address spaces chosen by ASID. `none` matches everything.
+pub record TlbFlush : Type 0 where
+  -- Addresses whose pages go, and addresses whose cached tables go.
+  pub pages : Option (List (Bits 64))
+  pub tables : Option (List (Bits 64))
+  pub pcid : Option (Bits 12)
+  pub globals : Bool
+  -- Whether 4 MiB pages go.
+  pub widePages : Bool
+  pub asids : Asids
+  pub nested : NestedReach
+
+instance abbrev pub eqTlbFlush : DecidableEq TlbFlush
+eqTlbFlush = ofDiscrete (hlevel BitVec.discreteBits)
+
+-- A change to the cached translations.
+pub data TlbOp : Type 0 where
+  -- One address of the current context (address space), even if its page is global.
+  invlpg : (la : Bits 64) → TlbOp
+  -- One address of a context, unless its page is global.
+  invpcidAddress : (pcid : Bits 12) (la : Bits 64) → TlbOp
+  -- One context, except global pages.
+  invpcidContext : (pcid : Bits 12) → TlbOp
+  flush : (f : TlbFlush) → TlbOp
+  dropAllButGlobal : TlbOp
+  dropAll : TlbOp
+  -- Lookups that failed, or that used an entry not yet marked accessed.
+  dropFailedWalks : TlbOp
+  -- Copies of the top entries of PAE paging, which the operations above keep.
+  dropPdptes : TlbOp
+  -- Adds copies of the top entries, as they were loaded.
+  addPdptes : (top : List (Bits 64)) → TlbOp
+  -- Adds copies that follow the new EFER.NXE and PAT register.
+  newControls : TlbOp
+  -- What a page fault drops when it is raised.
+  faulted : (la : Bits 64) (acc : Access) → TlbOp
+  -- All that came from one EPT root, or from any.
+  invept : (root : Option PAddr) → TlbOp
+  -- A guest starts to run: `dropFailedWalks` and `dropPdptes`. Its other walks then follow the
+  -- controls and the APIC page that it enters with.
+  vmEntry : TlbOp
+  -- What is held does not refuse this use again.
+  settle : (site : GuestUse) → TlbOp

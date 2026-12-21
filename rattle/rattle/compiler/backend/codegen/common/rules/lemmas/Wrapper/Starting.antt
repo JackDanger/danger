@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call of a shared function, which finds out from its table whether it can start.
+
+from Rattle.o3_interface.specs.Frame use Scene, processor_of
+from Rattle.o3_interface.specs.Names use AreOrderly
+from Rattle.o3_rules.specs.Lemmas.Function.Functions use BeginsWith, Suits, unwrapped_is_tracked
+from Rattle.o3_rules.specs.Lemmas.Machine.Entering use
+    IsTyped, after_prologue, checking, runs_when_typed
+from Rattle.o3_tracking.specs.Tracks use Tracked
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.wide_run.specs.Run use Fun
+from Rattle.x64_refinement.specs.Lemmas.Activation use EndsCall, StartsCall
+from Rattle.x64_refinement.specs.Lemmas.Calls.Uncallable use counts_agree
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Start use cannot_start, goes_on-typed
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    aborting, can_start, check_result, context_of, goes_on, or_fault, returned_value, run_body,
+    run_function
+from RattleFunction.Function use CallSite
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use State
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use Function, local_types, type_overflow
+from RattleLanguage.Types use Declarations, Environment, instantiate
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use node, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub context_for : Declarations → Environment → Context
+context_for declarations environment = record {
+  declarations = declarations;
+  environment = environment;
+}
+
+mod _ (declarations : Declarations) (f : Function) (site : CallSite) where
+  pub record MayStart : Type 0 where
+    pub environment : Environment
+    pub has_context :
+        context_of declarations f site.callee.generic_args
+        ≡ some (context_for declarations environment)
+    pub if_unable :
+        can_start (context_for declarations environment) f ≡ false
+        → after_prologue declarations f site ≡ aborting type_overflow
+    pub if_able :
+        can_start (context_for declarations environment) f ≡ true
+        → (check_result (context_for declarations environment) f site.result_type ≡ some tt)
+          × (have_types (context_for declarations environment) site.arguments f.parameters ≡ true)
+
+  abbrev pub typed_once_started : (it : MayStart)
+      → can_start (context_for declarations it.environment) f ≡ true
+      → IsTyped declarations f site
+  typed_once_started it can = record {
+    context = context_for declarations it.environment;
+    has_context = it.has_context;
+    checks = (it.if_able can).0;
+    are_typed = (it.if_able can).1;
+    runs =
+        runs_when_typed declarations f site _ it.has_context can (it.if_able can).0
+          (it.if_able can).1;
+  }
+
+  mod _ (environment : Environment)
+      (has_context : context_of declarations f site.callee.generic_args
+        ≡ some (context_for declarations environment)) where
+    abbrev context : Context
+    context = context_for declarations environment
+
+    abbrev running : Bool → Computation
+    running is_going =
+        cond is_going
+          (or_fault (check_result context f site.result_type) >>= λ _.
+            run_function context f site.arguments)
+          (aborting type_overflow)
+
+    checks_first :
+        after_prologue declarations f site
+        ≡ running (goes_on context f site.arguments site.result_type)
+    checks_first =
+        ap (λ it. or_fault it >>= checking declarations f site) has_context ∙ pure-bind context _
+
+    by_result :
+        goes_on context f site.arguments site.result_type ≡ true
+        → (found : Option (Unit {0})) → check_result context f site.result_type ≡ found
+        → MayStart ⊎ (after_prologue declarations f site ≡ node fault)
+    by_result goes none checks = inr (
+        checks_first
+        ∙ ap running goes
+        ∙ ap (λ it. or_fault it >>= λ _. run_function context f site.arguments) checks
+        ∙ fault-bind _)
+    by_result goes (some _) checks =
+        let with_test = λ (b : Bool). or_fault (only_if b (get_elem? site.arguments)) >>= λ locals.
+        run_body context (local_types f) f.body locals >>= λ flow.
+        or_fault (returned_value context f.result flow) in
+        by_test (have_types context site.arguments f.parameters)
+          (λ are_typed.
+            let can =
+              sym (goes_on-typed context f site.arguments site.result_type checks are_typed)
+              ∙ goes in
+            inl (record {
+              environment = environment;
+              has_context = has_context;
+              if_unable = λ cannot. absurd (cc only (can, cannot));
+              if_able = λ _. (checks, are_typed);
+            }))
+          λ are_not. inr (
+            checks_first
+            ∙ ap running goes
+            ∙ ap (λ it. or_fault it >>= λ _. run_function context f site.arguments) checks
+            ∙ pure-bind _ _
+            ∙ ap with_test are_not
+            ∙ fault-bind _)
+
+    in_context : MayStart ⊎ (after_prologue declarations f site ≡ node fault)
+    in_context =
+        by_test (goes_on context f site.arguments site.result_type) (λ goes. by_result goes _ refl)
+          λ stops.
+            let cannot = cannot_start context f site.arguments site.result_type stops in
+            inl (record {
+              environment = environment;
+              has_context = has_context;
+              if_unable = λ _. checks_first ∙ ap running stops;
+              if_able = λ can. absurd (cc only (can, cannot));
+            })
+
+  pub may_start_or_faults : MayStart ⊎ (after_prologue declarations f site ≡ node fault)
+  may_start_or_faults = by_environment _ refl
+    where
+      by_environment : (found : Option Environment)
+          → instantiate declarations f.generics site.callee.generic_args ≡ found
+          → MayStart ⊎ (after_prologue declarations f site ≡ node fault)
+      by_environment (some environment) found =
+          in_context environment
+            (ap (λ it. bind {B = Context} it λ own. some (context_for declarations own)) found)
+      by_environment none found = inr (
+          ap
+            (λ it.
+              or_fault (bind {B = Context} it λ own. some (context_for declarations own))
+              >>= checking declarations f site)
+            found
+          ∙ fault-bind _)
+
+-- A shared function that sets nothing aside has no wrapper.
+pub shared_is_tracked :
+    (scene : Scene) (f : Function) (mid : Fun) (site : CallSite)
+    (start : State (processor_of scene)) (starts : StartsCall scene.host site start)
+    → let declarations = scene.host.setting.program.declarations in
+      scene.host.setting.program.functions site.callee.id ≡ some f
+      → site.way ≡ 0
+      → scene.entry ≡ scene.linked.address (Symbol.Function site.callee.id)
+      → AreOrderly scene.names
+      → (MayStart declarations f site → Suits scene f mid site start starts)
+      → BeginsWith scene f mid site start starts
+          (MayStart declarations f site)
+          (λ _. after_prologue declarations f site)
+      → Tracked scene mid start (EndsCall scene.host f site start)
+shared_is_tracked scene f mid site start starts has_function is_direct has_entry are_orderly =
+    unwrapped_is_tracked scene f mid site start starts _ _ has_function is_direct has_entry
+      are_orderly (may_start_or_faults scene.host.setting.program.declarations f site) (λ _. refl)
+      λ may. counts_agree scene.host.setting.program site.callee f has_function may.has_context

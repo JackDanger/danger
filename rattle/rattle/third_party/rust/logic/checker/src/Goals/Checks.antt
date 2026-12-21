@@ -1,0 +1,489 @@
+-- Modified by Anthropic, 2026-12-14
+
+-- What a checked operator's tests show: why it panics, or else that it is defined and didn't wrap.
+--
+-- A cause is the operator's `panics_only_if` in core. For a word it is stated by the target, as a range is.
+mod Checks {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use
+    difference, eqb_ℤ, ltb_ℤ, neg_ℤ, negative_part, negsuc, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌,
+    ◌/ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Proofs.Integer use
+    eq_of_parts, integers, negative_part-difference, negative_part-negative,
+    positive_part-difference, positive_part-negative
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Proofs.Value use fits-from_bits, fits_iff, from_bits-to_bits, to_bits-lt
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use IntTy, Ty
+from RattleLanguage.Target use
+    PointerSize, Target, address_space, bits32, bits64, signed_word, unsigned_word
+from RattleLanguage.Value use fits, from_bits, max_value, min_value, to_bits, width
+from RattleTyping.Proofs.Integers {𝓁} use fits_if, fits_in, not_is
+from RattleTyping.Proofs.Loans {𝓁} use each_of
+from RattleTyping.Scalars {𝓁} use CanDivide, FitsIn, Sort, on_one, sort_of
+from native.Bool use
+    eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb,
+    ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use div-le_self, div-lt_self, mod-eq_of_lt
+from std.Bool use Bool, beq, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Not : Type 0 → Type 0
+Not A = ¬ A
+
+abbrev pub FitsBits : (bits : ℕ) → ℤ → Type 0
+FitsBits bits n = negsuc (2 ^ (bits - 1) - 1) ≤ℤ n × n ≤ℤ pos (2 ^ (bits - 1) - 1)
+
+abbrev pub with_size : Target → PointerSize → Target
+with_size target size = record target { pointer_size = size }
+
+pub by_size : (P : Target → Type 0) (target : Target)
+    → P (with_size target bits32)
+    → P (with_size target bits64)
+    → P target
+by_size P target narrow wide = elim target.pointer_size as (λ size. P (with_size target size)) [
+  | bits32 ↦ narrow
+  | bits64 ↦ wide
+]
+
+-- ---- Widths
+
+-- A signed type that has every number of so many bits.
+abbrev has_bits : (bits : ℕ) → IntTy → Bool
+has_bits bits t =
+    let most = 2 ^ (bits - 1) - 1 in
+    leb (suc most) (negative_part (min_value t)) && leb most (positive_part (max_value t))
+
+fits_more :
+    (bits : ℕ) (t : IntTy) (n : ℤ) → has_bits bits t ≡ true → FitsBits bits n → fits t n ≡ true
+fits_more bits t n has within =
+    let most = 2 ^ (bits - 1) - 1 in
+    let least = negative_part (min_value t) in
+    let greatest = positive_part (max_value t) in
+    let both = each_of (leb (suc most) least) (leb most greatest) has in
+    let low = (leb-eq-true_iff (suc most) least).0 both.0 in
+    let high = (leb-eq-true_iff most greatest).0 both.1 in
+    let above = within.0.by_parts in
+    let below = within.1.by_parts in (fits_iff t n).1 (omega integers, omega integers)
+
+abbrev pub limit_of : Target → Ty → ℕ
+limit_of _ (Ty.int t) = 2 ^ width t
+limit_of target _ = address_space target
+
+-- Of the same width.
+abbrev pub signed_type : Target → Ty → IntTy
+signed_type _ (Ty.int Mir.u8) = Mir.i8
+signed_type _ (Ty.int Mir.u16) = Mir.i16
+signed_type _ (Ty.int Mir.u32) = Mir.i32
+signed_type _ (Ty.int Mir.u64) = Mir.i64
+signed_type _ (Ty.int Mir.u128) = Mir.i128
+signed_type _ (Ty.int t) = t
+signed_type target _ = signed_word target
+
+has_its_width :
+    (target : Target) (t : IntTy) → has_bits (width t) (signed_type target (Ty.int t)) ≡ true
+has_its_width _ Mir.u8 = refl
+has_its_width _ _ = refl
+
+abbrev pub FitsType : Target → Ty → ℤ → Type 0
+FitsType _ (Ty.int t) n = FitsBits (width t) n
+FitsType target _ n = FitsIn (signed_word target) n
+
+fits_type : (target : Target) (ty : Ty) (n : ℤ)
+    → FitsType target ty n
+    → fits (signed_type target ty) n ≡ true
+fits_type target (Ty.int t) n =
+    fits_more (width t) (signed_type target (Ty.int t)) n (has_its_width target t)
+fits_type target _ n = fits_if (signed_word target) n
+
+-- ---- Sums and differences
+
+mod _ (target : Target) (ty : Ty) (x y : ℕ) where
+  pub sum_cause : ltb (limit_of target ty - 1 - y) x ≡ true → limit_of target ty ≤ x + y
+  sum_cause e =
+      let limit = limit_of target ty in let over = (ltb-eq-true_iff (limit - 1 - y) x).0 e in omega
+
+  pub checked_adds :
+      y < limit_of target ty
+      → ltb (limit_of target ty - 1 - y) x ≡ false
+      → x + y < limit_of target ty
+  checked_adds in_range e =
+      let within = (ltb-eq-false_iff (limit_of target ty - 1 - y) x).0 e in omega
+
+-- A number that fits doesn't wrap. So a test that tells it from its wrapped form shows an overflow.
+by_wrapping : (target : Target) (ty : Ty) (n : ℤ) (test : ℤ → Bool)
+    → test n ≡ false
+    → test (wrap (signed_type target ty) n) ≡ true
+    → ¬ FitsType target ty n
+by_wrapping target ty n test exactly wrapped within =
+    let t = signed_type target ty in
+    let same = from_bits-to_bits t n (fits_type target ty n within) in
+    false≢true (sym exactly ∙ sym (ap test same) ∙ wrapped)
+
+agree_if : (a b : Bool) → (a ≡ true → b ≡ true) → (b ≡ true → a ≡ true) → not (beq a b) ≡ false
+agree_if true true _ _ = refl
+agree_if false false _ _ = refl
+agree_if true false forth _ = sym (forth refl)
+agree_if false true _ back = sym (back refl)
+
+same_order : (a b c d : ℕ) → a + d ≡ b + c → not (beq (ltb a b) (ltb c d)) ≡ false
+same_order a b c d same =
+    agree_if (ltb a b) (ltb c d)
+      (λ e. let less = (ltb-eq-true_iff a b).0 e in (ltb-eq-true_iff c d).1 omega)
+      λ e. let less = (ltb-eq-true_iff c d).0 e in (ltb-eq-true_iff a b).1 omega
+
+mod _ (target : Target) (ty : Ty) (x y : ℤ) where
+  pub signed_sum_cause :
+      not (beq (ltb_ℤ (wrap (signed_type target ty) (x +ℤ y)) x) (ltb_ℤ y (pos 0))) ≡ true
+      → ¬ FitsType target ty (x +ℤ y)
+  signed_sum_cause =
+      by_wrapping target ty (x +ℤ y) (λ n. not (beq (ltb_ℤ n x) (ltb_ℤ y (pos 0))))
+        (same_order (positive_part (x +ℤ y) + negative_part x)
+          (positive_part x + negative_part (x +ℤ y)) (positive_part y + 0) (0 + negative_part y)
+          (omega integers))
+
+  pub signed_difference_cause :
+      not (beq (ltb_ℤ x (wrap (signed_type target ty) (x -ℤ y))) (ltb_ℤ y (pos 0))) ≡ true
+      → ¬ FitsType target ty (x -ℤ y)
+  signed_difference_cause =
+      by_wrapping target ty (x -ℤ y) (λ n. not (beq (ltb_ℤ x n) (ltb_ℤ y (pos 0))))
+        (same_order (positive_part x + negative_part (x -ℤ y))
+          (positive_part (x -ℤ y) + negative_part x) (positive_part y + 0) (0 + negative_part y)
+          (omega integers))
+
+-- ---- Products
+
+pub product_cause : (target : Target) (ty : Ty) (x y : ℕ)
+    → leb (limit_of target ty) (x * y) ≡ true
+    → limit_of target ty ≤ x * y
+product_cause target ty x y = (leb-eq-true_iff (limit_of target ty) (x * y)).0
+
+pub signed_product_cause : (target : Target) (ty : Ty) (x y : ℤ)
+    → not (fits (signed_type target ty) (x *ℤ y)) ≡ true
+    → ¬ FitsType target ty (x *ℤ y)
+signed_product_cause target ty x y e within =
+    let t = signed_type target ty in
+    let small = fits_type target ty (x *ℤ y) within in false≢true (sym (ap not small) ∙ e)
+
+-- ---- Division
+
+pub divisor_is_positive : (y : ℕ) → eqb y 0 ≡ false → 0 < y
+divisor_is_positive y e = let differs = (eqb-eq-false_iff y 0).0 e in omega
+
+abbrev pub is_minus_one : IntTy → ℤ → Bool
+is_minus_one t y = eqb_ℤ (on_one Mir.UnaryOp.not (Sort.integers t) y).result (pos 0)
+
+abbrev pub is_least : IntTy → ℤ → Bool
+is_least t x = ltb_ℤ x (wrap t (x -ℤ pos 1))
+
+abbrev IsSigned : IntTy → Type 0
+IsSigned t =
+    let half = suc (positive_part (max_value t)) in
+    (negative_part (min_value t) ≡ half)
+    × (2 ^ width t ≡ 2 * half)
+    × (is_least t (negsuc (positive_part (max_value t))) ≡ true)
+
+nonzero_if : (y : ℤ) → eqb_ℤ y (pos 0) ≡ false → ¬ (y ≡ pos 0)
+nonzero_if y e is_zero = false≢true (sym e ∙ ap (λ it. eqb_ℤ it (pos 0)) is_zero)
+
+mod _ (t : IntTy) (signed : IsSigned t) where
+  abbrev most : ℕ
+  most = positive_part (max_value t)
+
+  abbrev Bounded : ℤ → Type 0
+  Bounded x = negative_part x ≤ suc most × positive_part x ≤ most
+
+  bounds_of : (x : ℤ) → fits t x ≡ true → Bounded x
+  bounds_of x e = let (low, high) = (fits_iff t x).0 e in let least = signed.0 in (omega, high)
+
+  fits_within : (x : ℤ) → Bounded x → fits t x ≡ true
+  fits_within x (low, high) = let least = signed.0 in (fits_iff t x).1 (omega, high)
+
+  no_bits : (is_small : Bool) (bits size : ℕ)
+      → bits < size
+      → eqb_ℤ (cond is_small (pos bits) (difference bits size)) (pos 0) ≡ true
+      → bits ≡ 0
+  no_bits true bits _ _ e = let same = (eqb-eq-true_iff (bits + 0) 0).0 e in omega
+  no_bits false bits size below e =
+      let it = difference bits size in
+      let same = (eqb-eq-true_iff (positive_part it + 0) (0 + negative_part it)).0 e in
+      omega (positive_part-difference, negative_part-difference)
+
+  only_minus_one : (y : ℤ) → Bounded y → is_minus_one t y ≡ true → y ≡ negsuc 0
+  only_minus_one (pos n) (_, high) e =
+      let size = signed.1 in
+      let bits = 2 ^ width t - 1 - to_bits t (pos n) in
+      let same : n % 2 ^ width t ≡ n = mod-eq_of_lt omega in
+      let is_zero = no_bits (fits t (pos bits)) bits (2 ^ width t) omega e in absurd omega
+  only_minus_one (negsuc n) (low, _) e =
+      let size = signed.1 in
+      let bits = 2 ^ width t - 1 - to_bits t (negsuc n) in
+      let same : n % 2 ^ width t ≡ n = mod-eq_of_lt omega in
+      let is_zero = no_bits (fits t (pos bits)) bits (2 ^ width t) omega e in ap negsuc omega
+
+  finds_minus_one : is_minus_one t (negsuc 0) ≡ true
+  finds_minus_one =
+      let size = signed.1 in
+      let same : 0 % 2 ^ width t ≡ 0 = mod-eq_of_lt omega in
+      let is_zero : 2 ^ width t - 1 - to_bits t (negsuc 0) ≡ 0 = omega in
+      ap (λ bits. eqb_ℤ (from_bits t bits) (pos 0)) is_zero
+      ∙ ap (λ b. eqb_ℤ (cond b (pos 0) (difference 0 (2 ^ width t))) (pos 0))
+          (fits_within (pos 0) (omega, omega))
+
+  above_least : (x : ℤ) → Bounded x → is_least t x ≡ false → negative_part x ≤ most
+  above_least (pos _) _ _ = omega
+  above_least (negsuc n) (low, _) e =
+      let differs : ¬ (n ≡ most) =
+        λ same. false≢true (sym e ∙ ap (λ it. is_least t (negsuc it)) same ∙ signed.2) in
+      omega
+
+  only_least : (x : ℤ) → Bounded x → Bounded (pos 0 -ℤ x) → ¬ (is_least t x ≡ true)
+  only_least x (_, high) (_, low) e =
+      let before = x -ℤ pos 1 in
+      let same = from_bits-to_bits t before (fits_within before (omega integers, omega integers)) in
+      let less =
+        (ltb-eq-true_iff (positive_part x + negative_part before)
+            (positive_part before + negative_part x)).0
+          (sym (ap (ltb_ℤ x) same) ∙ e) in
+      omega integers
+
+  quotient_is_bounded :
+      (x y : ℤ) → Bounded x → (y ≡ negsuc 0 → negative_part x ≤ most) → Bounded (x /ℤ y)
+  quotient_is_bounded (pos m) (pos n) (_, high) _ = let less = div-le_self m n in (omega, omega)
+  quotient_is_bounded (pos m) (negsuc n) (_, high) _ =
+      let less = div-le_self m (suc n) in
+      (omega negative_part-negative, omega positive_part-negative)
+  quotient_is_bounded (negsuc m) (pos n) (low, _) _ =
+      let less = div-le_self (suc m) n in
+      (omega negative_part-negative, omega positive_part-negative)
+  quotient_is_bounded (negsuc _) (negsuc zero) _ if_one = let small = if_one refl in (omega, omega)
+  quotient_is_bounded (negsuc m) (negsuc (suc n)) (low, _) _ =
+      let less : suc m / suc (suc n) < suc m = div-lt_self omega omega in (omega, omega)
+
+  divides_unless : (x y : ℤ)
+      → FitsIn t x
+      → ¬ (y ≡ pos 0)
+      → (y ≡ negsuc 0 → is_least t x ≡ false)
+      → CanDivide t x y
+  divides_unless x y in_range nonzero if_one =
+      let small : y ≡ negsuc 0 → negative_part x ≤ most =
+        λ e. above_least x (bounds_of x (fits_if t x in_range)) (if_one e) in
+      let bounded = quotient_is_bounded x y (bounds_of x (fits_if t x in_range)) small in
+      (nonzero, fits_in t (x /ℤ y) (fits_within (x /ℤ y) bounded))
+
+over_minus_one : (x : ℤ) → x /ℤ negsuc 0 ≡ pos 0 -ℤ x
+over_minus_one (pos m) = eq_of_parts _ _ (omega integers)
+over_minus_one (negsuc m) = ap pos omega
+
+type_is_signed : (target : Target) (ty : Ty) → IsSigned (signed_type target ty)
+type_is_signed _ (Ty.int Mir.u8) = (refl, refl, refl)
+type_is_signed _ (Ty.int _) = (refl, refl, refl)
+type_is_signed target _ =
+    by_size (λ it. IsSigned (signed_word it)) target (refl, refl, refl) (refl, refl, refl)
+
+mod _ (target : Target) (ty : Ty) (x y : ℤ) where
+  abbrev t : IntTy
+  t = signed_type target ty
+
+  pub quotient_cause :
+      FitsIn t x
+      → FitsIn t y
+      → (is_minus_one t y && is_least t x) ≡ true
+      → ¬ FitsType target ty (x /ℤ y)
+  quotient_cause first second e within =
+      let signed = type_is_signed target ty in
+      let both = each_of (is_minus_one t y) (is_least t x) e in
+      let is_one = only_minus_one t signed y (bounds_of t signed y (fits_if t y second)) both.0 in
+      let negates = ap (λ it. x /ℤ it) is_one ∙ over_minus_one x in
+      let small = sym (ap (fits t) negates) ∙ fits_type target ty (x /ℤ y) within in
+      only_least t signed x (bounds_of t signed x (fits_if t x first))
+        (bounds_of t signed (pos 0 -ℤ x) small) both.1
+
+  pub checked_divides :
+      FitsIn t x
+      → FitsIn t y
+      → eqb_ℤ y (pos 0) ≡ false
+      → (is_minus_one t y && is_least t x) ≡ false
+      → CanDivide t x y
+  checked_divides in_range _ nonzero e =
+      let signed = type_is_signed target ty in
+      divides_unless t signed x y in_range (nonzero_if y nonzero) λ is_one.
+        ap (λ b. b && is_least t x) (sym (ap (is_minus_one t) is_one ∙ finds_minus_one t signed))
+        ∙ e
+
+  pub literal_divides :
+      FitsIn t x → (eqb_ℤ y (pos 0) || eqb_ℤ y (negsuc 0)) ≡ false → CanDivide t x y
+  literal_divides in_range e =
+      let is_either = λ (it : ℤ). eqb_ℤ it (pos 0) || eqb_ℤ it (negsuc 0) in
+      divides_unless t (type_is_signed target ty) x y in_range
+        (λ is_zero. false≢true (sym e ∙ ap is_either is_zero))
+        λ is_one. absurd (false≢true (sym e ∙ ap is_either is_one))
+
+-- ---- Results that might have wrapped
+
+pub checked_multiplies : (target : Target) (ty : Ty) (x y : ℕ)
+    → leb (limit_of target ty) (x * y) ≡ false
+    → (x * y < limit_of target ty) × (x * y % limit_of target ty ≡ x * y)
+checked_multiplies target ty x y e =
+    let below = (leb-eq-false_iff (limit_of target ty) (x * y)).0 e in (below, mod-eq_of_lt below)
+
+abbrev pub IsUnwrapped : IntTy → ℤ → Type 0
+IsUnwrapped t n = FitsIn t n × (wrap t n ≡ n)
+
+unwrapped_if : (t : IntTy) (n : ℤ) → fits t n ≡ true → IsUnwrapped t n
+unwrapped_if t n e = (fits_in t n e, from_bits-to_bits t n e)
+
+pub checked_signed_multiplies : (target : Target) (ty : Ty) (x y : ℤ)
+    → not (fits (signed_type target ty) (x *ℤ y)) ≡ false
+    → IsUnwrapped (signed_type target ty) (x *ℤ y)
+checked_signed_multiplies target ty x y e =
+    let t = signed_type target ty in unwrapped_if t (x *ℤ y) (not_is (fits t (x *ℤ y)) false e)
+
+-- They are equal, or `size` apart.
+abbrev AreNear : (size : ℕ) → ℤ → ℤ → Type 0
+AreNear size m n =
+    let left = positive_part m + negative_part n in
+    let right = positive_part n + negative_part m in
+    (left ≡ right) ⊎ (left + size ≡ right) ⊎ (left ≡ right + size)
+
+reads_bits : (is_small : Bool) (bits size : ℕ)
+    → let it = cond is_small (pos bits) (difference bits size) in
+      (positive_part it ≡ bits + negative_part it)
+      ⊎ (positive_part it + size ≡ bits + negative_part it)
+reads_bits true _ _ = inl omega
+reads_bits false _ _ = inr (omega (positive_part-difference, negative_part-difference))
+
+wraps_once : (t : IntTy) (n : ℤ)
+    → positive_part n < 2 ^ width t
+    → negative_part n ≤ 2 ^ width t
+    → AreNear (2 ^ width t) (wrap t n) n
+wraps_once t (pos n) high _ =
+    let bits = to_bits t (pos n) in
+    let same : n % 2 ^ width t ≡ n = mod-eq_of_lt high in
+    let read = reads_bits (fits t (pos bits)) bits (2 ^ width t) in omega
+wraps_once t (negsuc n) _ low =
+    let bits = to_bits t (negsuc n) in
+    let same : n % 2 ^ width t ≡ n = mod-eq_of_lt omega in
+    let read = reads_bits (fits t (pos bits)) bits (2 ^ width t) in omega
+
+same_answer :
+    (a b : Bool) → not (beq a b) ≡ false → ((a ≡ true) × (b ≡ true)) ⊎ ((a ≡ false) × (b ≡ false))
+same_answer true true _ = inl (refl, refl)
+same_answer false false _ = inr (refl, refl)
+same_answer true false e = inr (e, refl)
+same_answer false true e = inr (refl, e)
+
+both_or_neither : (a b c d : ℕ)
+    → not (beq (ltb a b) (ltb c d)) ≡ false
+    → ((a < b) × (c < d)) ⊎ ((b ≤ a) × (d ≤ c))
+both_or_neither a b c d e = elim (same_answer (ltb a b) (ltb c d) e) [
+  | inl both ↦ inl ((ltb-eq-true_iff a b).0 both.0, (ltb-eq-true_iff c d).0 both.1)
+  | inr both ↦ inr ((ltb-eq-false_iff a b).0 both.0, (ltb-eq-false_iff c d).0 both.1)
+]
+
+mod _ (t : IntTy) (signed : IsSigned t) (x y : ℤ) (first : FitsIn t x) (second : FitsIn t y) where
+  bounded : (n : ℤ) → Bounded t signed x × Bounded t signed y × Bounded t signed (wrap t n)
+  bounded n = (bounds_of t signed x (fits_if t x first), bounds_of t signed y (fits_if t y second),
+      bounds_of t signed (wrap t n) (fits-from_bits t (to_bits t n) (to_bits-lt t n)))
+
+  sum_fits :
+      not (beq (ltb_ℤ (wrap t (x +ℤ y)) x) (ltb_ℤ y (pos 0))) ≡ false → fits t (x +ℤ y) ≡ true
+  sum_fits e =
+      let size = signed.1 in
+      let (left, right, result) = bounded (x +ℤ y) in
+      let near = wraps_once t (x +ℤ y) (omega integers) (omega integers) in
+      let it = wrap t (x +ℤ y) in
+      let order =
+        both_or_neither (positive_part it + negative_part x) (positive_part x + negative_part it)
+          (positive_part y + 0) (0 + negative_part y) e in
+      fits_within t signed (x +ℤ y) (omega integers, omega integers)
+
+  difference_fits :
+      not (beq (ltb_ℤ x (wrap t (x -ℤ y))) (ltb_ℤ y (pos 0))) ≡ false → fits t (x -ℤ y) ≡ true
+  difference_fits e =
+      let size = signed.1 in
+      let (left, right, result) = bounded (x -ℤ y) in
+      let near = wraps_once t (x -ℤ y) (omega integers) (omega integers) in
+      let it = wrap t (x -ℤ y) in
+      let order =
+        both_or_neither (positive_part x + negative_part it) (positive_part it + negative_part x)
+          (positive_part y + 0) (0 + negative_part y) e in
+      fits_within t signed (x -ℤ y) (omega integers, omega integers)
+
+mod _ (target : Target) (ty : Ty) (x y : ℤ) where
+  pub checked_signed_adds :
+      let t = signed_type target ty in
+      FitsIn t x
+      → FitsIn t y
+      → not (beq (ltb_ℤ (wrap t (x +ℤ y)) x) (ltb_ℤ y (pos 0))) ≡ false
+      → IsUnwrapped t (x +ℤ y)
+  checked_signed_adds first second e =
+      let t = signed_type target ty in
+      unwrapped_if t (x +ℤ y) (sum_fits t (type_is_signed target ty) x y first second e)
+
+  pub checked_signed_subtracts :
+      let t = signed_type target ty in
+      FitsIn t x
+      → FitsIn t y
+      → not (beq (ltb_ℤ x (wrap t (x -ℤ y))) (ltb_ℤ y (pos 0))) ≡ false
+      → IsUnwrapped t (x -ℤ y)
+  checked_signed_subtracts first second e =
+      let t = signed_type target ty in
+      unwrapped_if t (x -ℤ y) (difference_fits t (type_is_signed target ty) x y first second e)
+
+pub checked_negates : (target : Target) (ty : Ty) (x : ℤ)
+    → let t = signed_type target ty in
+      FitsIn t x
+      → not (beq (ltb_ℤ (pos 0) (wrap t (pos 0 -ℤ x))) (ltb_ℤ x (pos 0))) ≡ false
+      → FitsIn t (neg_ℤ x) × (wrap t (pos 0 -ℤ x) ≡ neg_ℤ x)
+checked_negates target ty x in_range e =
+    let t = signed_type target ty in
+    let has_zero = fits_in t (pos 0) ((fits_iff t (pos 0)).1 (omega, omega)) in
+    let (fitting, exact) = checked_signed_subtracts target ty (pos 0) x has_zero in_range e in
+    let same : pos 0 -ℤ x ≡ neg_ℤ x = eq_of_parts _ _ (omega integers) in
+    (fits_in t (neg_ℤ x) (sym (ap (fits t) same) ∙ fits_if t (pos 0 -ℤ x) fitting), exact ∙ same)
+
+-- ---- Shifts
+
+abbrev pub least_width : Ty → ℕ
+least_width (Ty.int t) = width t
+least_width _ = 32
+
+-- As the code finds it. A word's is how many zeros 0 starts with.
+abbrev pub counted_width : Target → Ty → ℕ
+counted_width _ (Ty.int t) = width t
+counted_width target _ = (on_one Mir.leading_zeros (sort_of target Ty.usize) 0).result
+
+abbrev pub real_width : Target → Ty → ℕ
+real_width _ (Ty.int t) = width t
+real_width target Ty.isize = width (signed_word target)
+real_width target _ = width (unsigned_word target)
+
+abbrev IsWidth : Ty → Target → Type 0
+IsWidth ty target =
+    (counted_width target ty ≡ real_width target ty)
+    × (leb (least_width ty) (real_width target ty) ≡ true)
+
+is_width : (target : Target) (ty : Ty) → IsWidth ty target
+is_width _ (Ty.int t) = (refl, (leb-eq-true_iff (width t) (width t)).1 omega)
+is_width target Ty.isize = by_size (IsWidth Ty.isize) target (refl, refl) (refl, refl)
+is_width target _ = by_size (IsWidth Ty.usize) target (refl, refl) (refl, refl)
+
+mod _ (target : Target) (ty : Ty) (n : ℕ) where
+  pub shift_cause : leb (counted_width target ty) n ≡ true → real_width target ty ≤ n
+  shift_cause e =
+      (leb-eq-true_iff (real_width target ty) n).0
+        (sym (ap (λ it. leb it n) (is_width target ty).0) ∙ e)
+
+  pub checked_shifts : leb (counted_width target ty) n ≡ false → n < real_width target ty
+  checked_shifts e =
+      (leb-eq-false_iff (real_width target ty) n).0
+        (sym (ap (λ it. leb it n) (is_width target ty).0) ∙ e)
+
+  pub literal_shifts : ltb n (least_width ty) ≡ true → n < real_width target ty
+  literal_shifts e =
+      let below = (ltb-eq-true_iff n (least_width ty)).0 e in
+      let least =
+        (leb-eq-true_iff (least_width ty) (real_width target ty)).0 (is_width target ty).1 in
+      omega

@@ -1,0 +1,226 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Executable versions of the paging rules for guests.
+use X86.Base.Address.{PAddr}
+use X86.Config.Choice.Choice.{
+  earlyWalkFault, nestedFaultKeepsPage, refusingEntryMarked, spuriousPageFault,
+}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Profile}
+use X86.Exec.Paging.{
+  FillOracle, Tlb-fill, Tlb-setDirty, Tlb-translate, TranslateOracle, WalkResult-page?,
+  WalkResult-table?, guardThen,
+}
+use X86.Exec.Paging.TranslateOracle.{
+  cached, fault, largeApic, logFull, markRefused, noWalk, outsideRam, placed, setDirty, wideTable,
+}
+use X86.Init.{Bool, Nat, Option, false, none, some, true, !◌, ◌&&◌, ◌||◌}
+use X86.Machine.Guest.GuestPaging.{
+  GuestTlb-allowedBut, GuestTlb-largeOnApic, GuestTlb-marksBeyond, GuestTlb-unnestedAddress,
+}
+use X86.Machine.Guest.GuestTlb
+use X86.Machine.Guest.GuestTlb.{GuestTlb}
+use X86.Machine.Guest.GuestWalk.{
+  GuestAccess-ofTable, Lookup-site, MemEvent-moved, Translation-isPageFault,
+  Translation-reachesPage,
+}
+use X86.Machine.Guest.NestedEntry.{
+  GuestAccessKind-isTable, NestedOwner-setAccessed, NestedOwner-setDirty, PhysFrame-holdsNested,
+}
+use X86.Machine.Guest.NestedWalk
+use X86.Machine.Guest.NestedWalk.{NestedWalk}
+use X86.Machine.Memory.{MemEvent}
+use X86.Machine.PageEntry.{PageEntry}
+use X86.Machine.Tlb
+use X86.Machine.Walk
+use X86.Machine.Walk.{WalkResult, writeBackType}
+use X86.State.GuestSpace.{GuestUse, eqGuestUse}
+use X86.State.Paging.{Paging}
+use X86.State.Translation.{
+  Access-isFetch, Access-stores, GuestAccess, Lookup, Lookup-linear?, NestedFaultCause, Translation,
+}
+use X86.State.Translation.NestedFaultCause.{apicPage, logFull, misplaced}
+use X86.Std.List
+use X86.Std.Option
+use X86.Std.Option.{pure, ◌>>=◌}
+
+pub data DirtyOracle : Type 0 where
+  mark : (table : Nat) → DirtyOracle
+  apart : (old table : Nat) → DirtyOracle
+
+pub data GuestFillOracle : Type 0 where
+  guest : (first : FillOracle) (place : Nat) → GuestFillOracle
+  extend : (table : Nat) (a : PAddr) → GuestFillOracle
+  setAccessed : (table : Nat) (a : PAddr) → GuestFillOracle
+  tableDirty : (q : Lookup) (need : Nat) (dirty : DirtyOracle) → GuestFillOracle
+
+pub data GuestDirtyOracle : Type 0 where
+  guest : (first : TranslateOracle) (place : Nat) → GuestDirtyOracle
+  apart : (old table place : Nat) → GuestDirtyOracle
+  nested : (need : Nat) (dirty : DirtyOracle) → GuestDirtyOracle
+
+unfoldable pub GuestDirtyOracle-isNested : GuestDirtyOracle → Bool
+GuestDirtyOracle-isNested (nested _ _) = true
+GuestDirtyOracle-isNested _ = false
+
+unfoldable pub GuestTlb-unwalked :
+    (isRam : PAddr → Bool) (r : Paging) (x : GuestAccess) → Option NestedWalk → Option Translation
+GuestTlb-unwalked isRam r x none = some (GuestTlb-unnestedAddress isRam r x)
+GuestTlb-unwalked isRam r x (some root) =
+    guardThen (! NestedWalk.covers root x.address) (NestedWalk.beyond x)
+
+unfoldable pub GuestTlb-consult :
+    (p : Profile) (isRam : PAddr → Bool) (r : Paging) (site : GuestUse) (x : GuestAccess)
+    (w : NestedWalk)
+    → Option Translation
+GuestTlb-consult p isRam r site x w = match (NestedWalk.faultCause w x site) w.result
+  where
+    match : Option NestedFaultCause → WalkResult → Option Translation
+    match (some cause) _ =
+        guardThen
+          ((NestedWalk.failed w && site.code)
+            || (! NestedWalk.failed w && Profile.allows p spuriousPageFault))
+          (NestedWalk.fault w x cause)
+    match none (WalkResult.table table) =
+        guardThen (! PhysFrame-holdsNested table isRam r) (NestedWalk.fault w x misplaced)
+    match none _ = Option.bind (NestedWalk.serves w x) λ page.
+        guardThen (! List.contains w.settled site || Profile.allows p nestedFaultKeepsPage)
+          (NestedWalk.address w page isRam r x)
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (g : GuestTlb)
+    (e : PageEntry) (site : GuestUse) (x : GuestAccess) where
+  unfoldable pub GuestTlb-resolve : TranslateOracle → Option (Option MemEvent × Translation)
+  GuestTlb-resolve noWalk = do pure (none, (← GuestTlb-unwalked isRam r x (NestedWalk.root r)))
+  GuestTlb-resolve (cached k) = do
+    w ← List.get? (GuestTlb.lookup g r x.address) k
+    pure (none, (← GuestTlb-consult p isRam r site x w))
+  GuestTlb-resolve (fault k) = do
+    w ← List.get? (GuestTlb.lookup g r x.address) k
+    table ← WalkResult-table? w.result
+    cause ← GuestTlb.faultCause g r (NestedWalk.next w cpu r x.address e) x site
+    pure (some (Tlb.read (! site.code) (NestedWalk.entry w table x.address) e),
+        NestedWalk.fault (NestedWalk.next w cpu r x.address e) x cause)
+  GuestTlb-resolve (logFull k) = do
+    w ← List.get? (GuestTlb.lookup g r x.address) k
+    guardThen (GuestTlb.logFull g r && NestedWalk.lacksFlag w x)
+        (none, NestedWalk.fault w x logFull)
+  GuestTlb-resolve largeApic =
+      guardThen (GuestTlb-largeOnApic r g x) (none, GuestTlb-allowedBut x apicPage)
+  GuestTlb-resolve wideTable =
+      guardThen (GuestTlb-marksBeyond r g site x) (none, Translation.unmodelled)
+  GuestTlb-resolve (setDirty _) = none
+  GuestTlb-resolve (outsideRam _ _) = none
+  GuestTlb-resolve (placed _ _) = none
+  GuestTlb-resolve (TranslateOracle.nested _ _) = none
+  GuestTlb-resolve (markRefused _ _) = none
+
+unfoldable pub GuestTlb-translate :
+    (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) (r : Paging) (g : GuestTlb)
+    (e : PageEntry) (q : Lookup)
+    → TranslateOracle
+    → Option (Option MemEvent × Translation × GuestTlb)
+GuestTlb-translate p cpu isRam r g e q (placed first k) = do
+  x ← Lookup-linear? q
+  y ← Tlb-translate p cpu isRam r x.0 x.1 (GuestTlb.walks g r) e first
+  m ← List.get? (GuestTlb.placesOf g r (GuestTlb.nestedAccesses g cpu r q) y.0) k
+  guardThen (Translation-isPageFault y.1) (m, y.1, GuestTlb.setWalks g r y.2)
+GuestTlb-translate p cpu isRam r g e q (TranslateOracle.nested j second) = do
+  x ← List.get? (GuestTlb.nestedAccesses g cpu r q) j
+  y ← GuestTlb-resolve p cpu isRam r g e (Lookup-site q r x.target.address) x.target second
+  guardThen (x.final || ! Translation-reachesPage y.1) (y.0, y.1, g)
+GuestTlb-translate p cpu isRam r g e q (markRefused j k) = do
+  x ← Lookup-linear? q
+  w ← List.get? (Tlb.lookup (GuestTlb.walks g r) r x.0) j
+  table ← WalkResult-table? w.result
+  let a = Walk.entryAddress w table x.0
+  v ← List.get? (GuestTlb.lookup g r a) k
+  page ← NestedWalk.serves v (GuestAccess-ofTable r a false writeBackType)
+  cause ← NestedWalk.faultCause v (GuestAccess-ofTable r a true writeBackType) (Lookup-site q r a)
+  guardThen (GuestTlb.mustWrite g cpu r x.0 x.1 w e)
+      (some (
+          MemEvent-moved (NestedWalk.target v page)
+            (Tlb.read (! Access-isFetch x.1) (Walk.entry w table x.0) e)),
+        NestedWalk.fault v (GuestAccess-ofTable r a true writeBackType) cause, g)
+GuestTlb-translate p cpu isRam r g e q noWalk = none
+GuestTlb-translate p cpu isRam r g e q (cached _) = none
+GuestTlb-translate p cpu isRam r g e q (setDirty _) = none
+GuestTlb-translate p cpu isRam r g e q (fault _) = none
+GuestTlb-translate p cpu isRam r g e q (outsideRam _ _) = none
+GuestTlb-translate p cpu isRam r g e q (logFull _) = none
+GuestTlb-translate p cpu isRam r g e q largeApic = none
+GuestTlb-translate p cpu isRam r g e q wideTable = none
+
+unfoldable pub GuestTlb-setNestedDirty :
+    (p : Profile) (cpu : CpuModel) (r : Paging) (g : GuestTlb) (e : PageEntry) (x : GuestAccess)
+    → DirtyOracle
+    → Option (MemEvent × GuestTlb)
+GuestTlb-setNestedDirty p cpu r g e x (mark k) = do
+  w ← List.get? (GuestTlb.lookup g r x.address) k
+  table ← WalkResult-table? w.result
+  page ← WalkResult-page? (NestedWalk.next w cpu r x.address e).result
+  guardThen
+      (GuestTlb.marksBelow g r w
+        && Access-stores x.access
+        && ! page.dirty
+        && NestedWalk.setsDirty (NestedWalk.next w cpu r x.address e) x)
+      (Tlb.markEvent (NestedWalk.entry w table x.address) e λ y. NestedOwner-setDirty y w.owner,
+        GuestTlb.add (GuestTlb.logging g r x page)
+          (NestedWalk.dirtied (NestedWalk.next w cpu r x.address e) page))
+GuestTlb-setNestedDirty p cpu r g e x (apart j k) = do
+  old ← List.get? (GuestTlb.lookup g r x.address) j
+  page ← WalkResult-page? old.result
+  w ← List.get? (GuestTlb.lookup g r x.address) k
+  table ← WalkResult-table? w.result
+  now ← WalkResult-page? (NestedWalk.next w cpu r x.address e).result
+  guardThen
+      (Profile.allows p refusingEntryMarked
+        && NestedWalk.allows old x
+        && ! (page.dirty && old.permissions.accessed)
+        && GuestTlb.marksBelow g r w
+        && Access-stores x.access)
+      (Tlb.markEvent (NestedWalk.entry w table x.address) e λ y. NestedOwner-setDirty y w.owner,
+        GuestTlb.logging g r x now)
+
+unfoldable pub GuestTlb-fill :
+    (p : Profile) (cpu : CpuModel) (r : Paging) (g : GuestTlb) (e : PageEntry)
+    → GuestFillOracle
+    → Option (MemEvent × GuestTlb)
+GuestTlb-fill p cpu r g e (guest first k) = do
+  y ← Tlb-fill p cpu r (GuestTlb.walks g r) e first
+  pure ((← List.get? (GuestTlb.places g r y.0) k), GuestTlb.setWalks g r y.1)
+GuestTlb-fill p cpu r g e (extend k a) = do
+  w ← List.get? (GuestTlb.lookup g r a) k
+  table ← WalkResult-table? w.result
+  guardThen (! NestedWalk.failed (NestedWalk.next w cpu r a e) || Profile.allows p earlyWalkFault)
+      (Tlb.read false (NestedWalk.entry w table a) e, GuestTlb.add g (NestedWalk.next w cpu r a e))
+GuestTlb-fill p cpu r g e (setAccessed k a) = do
+  w ← List.get? (GuestTlb.lookup g r a) k
+  table ← WalkResult-table? w.result
+  guardThen
+      (! NestedWalk.failed (NestedWalk.next w cpu r a e)
+        && GuestTlb.accessesBelow g r w
+        && ! (NestedWalk.next w cpu r a e).permissions.accessed)
+      (Tlb.markEvent (NestedWalk.entry w table a) e λ x. NestedOwner-setAccessed x w.owner,
+        GuestTlb.add g (NestedWalk.accessed (NestedWalk.next w cpu r a e)))
+GuestTlb-fill p cpu r g e (tableDirty q j k) = do
+  x ← List.get? (GuestTlb.uses g cpu r q) j
+  y ← GuestTlb-setNestedDirty p cpu r g e x k
+  guardThen (GuestAccessKind-isTable x.purpose) y
+
+unfoldable pub GuestTlb-setDirty :
+    (p : Profile) (cpu : CpuModel) (r : Paging) (g : GuestTlb) (e : PageEntry) (q : Lookup)
+    → GuestDirtyOracle
+    → Option (MemEvent × GuestTlb)
+GuestTlb-setDirty p cpu r g e q (guest first k) = do
+  x ← Lookup-linear? q
+  y ← Tlb-translate p cpu (λ _. true) r x.0 x.1 (GuestTlb.walks g r) e first
+  m ← List.get? (GuestTlb.places g r (← y.0)) k
+  guardThen (! Translation-isPageFault y.1) (m, GuestTlb.setWalks g r y.2)
+GuestTlb-setDirty p cpu r g e q (apart i j k) = do
+  x ← Lookup-linear? q
+  y ← Tlb-setDirty p cpu r x.0 x.1 (GuestTlb.walks g r) e i j
+  pure ((← List.get? (GuestTlb.places g r y.0) k), GuestTlb.setWalks g r y.1)
+GuestTlb-setDirty p cpu r g e q (nested j k) = do
+  GuestTlb-setNestedDirty p cpu r g e (← List.get? (GuestTlb.uses g cpu r q) j) k

@@ -1,0 +1,181 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a backend has asked for, and where each answer is.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Meaning use term_of
+from Rattle.mir.specs.Types.TyTerm use Term as mir_term-Term
+from Rattle.mir.types use rvalue-GenericArg as GenericArg, ty-Term as mir_term-Term-variants
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.recipes.specs.Types.SlotsAsk use Ask
+from Rattle.recipes.specs.Types.SlotsWants use Wants
+from Rattle.recipes.types use slots-Owner as Owner, slots-Wanted as Wanted
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Syntax use Generics
+from RattleTables.Requests use
+    FieldPath, Home, Needs, Request, callee_request, constant_request, field_request, in_argument,
+    in_slot, method_request, offset_request, term_request, vtable_request
+from RattleTables.Table use IsIn, Item, function_item, scope_item
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub request_for : Wanted → (arguments : List ℕ) → FieldPath → Option Request
+request_for Wanted.Nothing _ _ = none
+request_for (Wanted.Term term) _ _ = some (term_request term)
+request_for (Wanted.Offset term) _ path = some (offset_request term path)
+request_for (Wanted.Field term) _ path = some (field_request term path)
+request_for (Wanted.Callee id) arguments _ = some (callee_request id arguments)
+request_for (Wanted.Method witness index) more _ = some (method_request witness index more)
+request_for (Wanted.Vtable witness) _ _ = some (vtable_request witness)
+request_for (Wanted.Constant witness index) _ _ = some (constant_request witness index)
+
+abbrev pub request_of : Ask → Option Request
+request_of it = request_for it.wanted it.arguments.items it.path
+
+abbrev pub is_risky : mir_term-Term → Bool
+is_risky (mir_term-Term-variants.Part _ _) = true
+is_risky (mir_term-Term-variants.Apply _ _) = true
+is_risky (mir_term-Term-variants.Array _ _) = true
+is_risky (mir_term-Term-variants.Simd _ _) = true
+is_risky _ = false
+
+abbrev pub as_known : List ℕ → List GenericArg
+as_known = map λ term. GenericArg.Known term
+
+unfoldable pub in_arguments : (count : ℕ) → List (Home × Request)
+in_arguments zero = []
+in_arguments (suc index) = (in_argument index, term_request index) ∷ in_arguments index
+
+unfoldable pub in_slots : (first : ℕ) → List (Option Request) → List (Home × Request)
+in_slots _ [] = []
+in_slots index (none ∷ rest) = in_slots (suc index) rest
+in_slots index (some it ∷ rest) = (in_slot index, it) ∷ in_slots (suc index) rest
+
+-- ## One table
+
+unfoldable pub asked_by : Wants → List (Home × Request)
+asked_by it = in_arguments it.parameter_count ++ in_slots 0 (map request_of it.asks)
+
+abbrev pub slot_count_of : Wants → ℕ
+slot_count_of it = max (length it.asks) (cond (it.must_start || ltb 0 (length it.required)) 1 0)
+
+abbrev pub is_function : Owner → Bool
+is_function Owner.Function = true
+is_function _ = false
+
+abbrev pub counts_up : Wants → Bool
+counts_up it = is_function it.owner && eqb it.parameter_count 0
+
+abbrev pub item_for : (function : ℕ) → Owner → Item
+item_for function Owner.Function = function_item function
+item_for _ (Owner.Scope id) = scope_item id
+
+abbrev pub scope_needs : (function : ℕ) → Wants → Needs
+scope_needs function it = record {
+  generics = record { parameter_count = 0; terms = map term_of it.terms };
+  within = some (item_for function it.within);
+  asked = asked_by it;
+  required = it.required;
+  first_checked = 0;
+  slot_count = slot_count_of it;
+}
+
+-- ## For a backend
+
+abbrev pub asked : Slots → List (Home × Request)
+asked slots = asked_by slots.own
+
+abbrev pub required : Slots → List ℕ
+required slots = slots.own.required
+
+abbrev pub slot_count : Slots → ℕ
+slot_count slots = slot_count_of slots.own
+
+abbrev pub is_plain : Slots → Bool
+is_plain slots = counts_up slots.own
+
+abbrev pub needs_for : Generics → Slots → Needs
+needs_for generics slots = record {
+  generics = generics;
+  within = none;
+  asked = asked slots;
+  required = required slots;
+  first_checked = cond (eqb generics.parameter_count 0) (length generics.terms) 0;
+  slot_count = slot_count slots;
+}
+
+abbrev pub index_of : Home → ℕ
+index_of (in_argument index) = index
+index_of (in_slot index) = index
+
+abbrev pub offset_of : (counts_up : Bool) → Home → ℤ
+offset_of _ (in_argument index) = pos (24 + 8 * index)
+offset_of up (in_slot index) = cond up (pos (8 * index)) (negsuc (15 + 8 * index))
+
+abbrev pub Asks : Slots → Request → (offset : ℤ) → Type 0
+Asks slots request offset =
+    (home : Home) × IsIn {A = Home × Request} (home, request) (asked slots)
+    × (offset ≡ offset_of (is_plain slots) home)
+    × index_of home < 2 ^ 24
+
+abbrev pub AsksWith : Slots → List GenericArg → (List ℕ → Request) → (offset : ℤ) → Type 0
+AsksWith slots arguments request offset =
+    (terms : List ℕ) × (arguments ≡ as_known terms) × Asks slots (request terms) offset
+
+abbrev pub HasSlot : Slots → Option Request → (index : ℕ) → Type 0
+HasSlot slots (some request) index =
+    IsIn {A = Home × Request} (in_slot index, request) (asked slots) × index < slot_count slots
+HasSlot _ none _ = Unit
+
+abbrev pub AsksIfAny : Slots → Option Request → (offset : ℤ) → Type 0
+AsksIfAny slots (some request) offset = Asks slots request offset
+AsksIfAny _ none _ = Unit
+
+pub record HasAt (asks : List Ask) (index : ℕ) (request : Option Request) : Type 0 where
+  pub it : Ask
+  pub is_there : get_elem? asks index ≡ some it
+  pub is_same : request_of it ≡ request
+
+abbrev pub AddsOnly : (term : ℕ) (old new : List ℕ) → Type 0
+AddsOnly term old new = (new ≡ old) ⊎ (new ≡ old ++ [ term ])
+
+abbrev pub IsScopeId : Slots → (index id : ℕ) → Type 0
+IsScopeId slots index id =
+    (it : Wants) × (get_elem? slots.scopes index ≡ some it) × (it.owner ≡ Owner.Scope id)
+
+abbrev pub IsEmpty : Slots → Type 0
+IsEmpty it = (it.own.asks ≡ []) × (it.own.required ≡ []) × (it.scopes ≡ [])
+
+abbrev pub IsFresh : Slots → (parameter_count : ℕ) → Type 0
+IsFresh it count =
+    IsEmpty it
+    × (it.own.owner ≡ Owner.Function)
+    × (it.own.parameter_count ≡ count)
+    × (count ≡ 0 → it.own.must_start ≡ false)
+
+abbrev pub IsFreshScope : (it outer : Slots) (id : ℕ) → List mir_term-Term → Type 0
+IsFreshScope it outer id terms =
+    IsEmpty it
+    × (it.own.owner ≡ Owner.Scope id)
+    × (it.own.within ≡ outer.own.owner)
+    × (it.own.terms ≡ terms)
+    × (it.own.parameter_count ≡ 0)
+    × (it.own.must_start ≡ true)
+
+-- `lemmas/Asking.antt` shows that it is reflexive and transitive, and keeps `Asks`.
+pub record Grows (old new : Slots) : Type 0 where
+  pub same :
+      (new.own.owner ≡ old.own.owner)
+      × (new.own.within ≡ old.own.within)
+      × (new.own.terms ≡ old.own.terms)
+      × (new.own.parameter_count ≡ old.own.parameter_count)
+  pub scopes : new.scopes ≡ old.scopes
+  pub asked : (it : Home × Request) → IsIn it (asked_by old.own) → IsIn it (asked_by new.own)
+  pub required : (term : ℕ) → IsIn term old.own.required → IsIn term new.own.required
+  pub slot_count : slot_count_of old.own ≤ slot_count_of new.own

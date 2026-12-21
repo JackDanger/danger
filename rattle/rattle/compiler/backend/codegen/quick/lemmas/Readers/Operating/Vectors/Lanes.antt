@@ -1,0 +1,444 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the processor's operations on vectors leave in each lane.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Operating.Long use
+    any_order, blended, chosen, flip, in_order, long, on, spread
+from Rattle.flat.specs.Lemmas.Writing.Effects.Vectors use lanes_exist
+from Rattle.flat_ir.specs.Operators use is_width, lane_of, whole_of, width_of
+from Rattle.flat_ir.specs.Program use has_lanes
+from Rattle.lanes_theory.specs.Lane use lane
+from Rattle.lanes_theory.specs.Lemmas.Bits use
+    biased, blend, lane_and, lane_or, lane_xor, negative, not_is_xor
+from Rattle.lanes_theory.specs.Lemmas.Each use get_zip3
+from Rattle.lanes_theory.specs.Lemmas.Words use lane-joined, lane-lt, past
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Ops use compare
+from Rattle.mid.types use Cond
+from Rattle.o3_lanes.specs.Lanes use top_bits
+from Rattle.o3_lanes.specs.Lemmas.Numbers use
+    lane-each, lane-lanewise, lanes_at, length-lanes, signs-top_bits, top_bits-lt
+from Rattle.o3_tracking.specs.Operations use less
+from Rattle.x64.specs.Packed use whole_val
+from Rattle.x64.specs.Shuffles use signs_val
+from Rattle.x64.types use vector-PackedOp as PackedOp, vector-Whole as Whole
+from Rattle.x64_select_theory.specs.Lemmas.Rules.PackedTops use pack_tops
+from Rattle.x64_theory.specs.Lemmas.Packed use
+    and_law, and_not_law, eq_law, gt_law, max_unsigned_law, or_law, packed-lt, xor_law
+from Rattle.x64_theory.specs.Lemmas.Shuffles use broadcast_law, signs_law
+from RattleLanguage.Options use pair_up
+from RattleLemmas.Integers use ltb_by_signs
+from RattleLemmas.Lanes use join_lanes, lanes, lanewise, lanewise3, map_lanes, ones_if, sign_mask
+from RattleLemmas.Proofs.Lanes.Joining use lanewise-lt, lanewise3-lt, map_lanes-lt
+from RattleLemmas.Widths use bits, bytes, to_ℤ, w16, w64, w8
+from RattleLemmas.Words use sign_bit, truncate
+from RattleLists.Cases use by_test
+from X86.Syntax.Operand use Length
+from native.Bits use bit_and-le_right, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, ltb
+from native.Nat use
+    div-add-mod', div-lt_iff_lt-mul, div-one, mod-eq_of_lt, mod-lt, pow-le-pow_right, pow-suc,
+    pow-zero
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Option use none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+pub long-lt : (n : ℕ) → long n < 2 ^ 128
+long-lt n = mod-lt n (omega only)
+
+pub on-lt : (code size x y : ℕ) → on code size x y < 2 ^ 128
+on-lt code size x y =
+    elim (whole_of code size)
+      as (λ found. (elim found [ some by ↦ long (whole_val by x y) | none ↦ 0 ]) < 2 ^ 128) [
+        | some _ ↦ long-lt _
+        | none ↦ omega only
+      ]
+
+pub has_whole :
+    (code size : ℕ) → has_lanes code size ≡ true → (by : Whole) × (whole_of code size ≡ some by)
+has_whole = lanes_exist
+
+all_ones : spread 8 (2 ^ 64 - 1) ≡ 2 ^ 128 - 1
+unfolding join_lanes lanes
+all_ones = rw (broadcast_law Length.v128 (width_of 8) (2 ^ 64 - 1))
+
+pub no_ones : spread 8 0 ≡ 0
+unfolding join_lanes lanes
+no_ones = rw (broadcast_law Length.v128 (width_of 8) 0)
+
+mod _ (w : Width) where
+  abbrev most : ℕ
+  most = 2 ^ bits (width w) - 1
+
+  filled :
+      (2 ^ 128 - 1 ≡ map_lanes 16 (width w) (λ _. most) 0) × (0 ≡ map_lanes 16 (width w) (λ _. 0) 0)
+  unfolding join_lanes lanes
+  filled =
+      elim w
+        as (λ u.
+          (2 ^ 128 - 1 ≡ map_lanes 16 (width u) (λ _. 2 ^ bits (width u) - 1) 0)
+          × (0 ≡ map_lanes 16 (width u) (λ _. 0) 0)) [
+            | Width.W8 ↦ (refl, refl)
+            | Width.W16 ↦ (refl, refl)
+            | Width.W32 ↦ (refl, refl)
+            | Width.W64 ↦ (refl, refl)
+          ]
+
+  uncut : (n : ℕ) → n < 2 ^ bits (width w) → truncate (width w) n ≡ n
+  uncut _ small = mod-eq_of_lt small
+
+  mask-lt : (test : Bool) → ones_if (width w) test < 2 ^ bits (width w)
+  mask-lt true = omega only (lane-lt w 0 0)
+  mask-lt false = omega only (lane-lt w 0 0)
+
+  unmasked : (test : Bool) → most - ones_if (width w) test ≡ ones_if (width w) (not test)
+  unmasked true = omega only
+  unmasked false = omega only
+
+  mod _ (index : ℕ) (inside : index < 16 / bytes (width w)) where
+    by_law : (f : ℕ → ℕ → ℕ) (x y n : ℕ)
+        → n ≡ lanewise 16 (width w) f x y
+        → lane w (long n) index ≡ truncate (width w) (f (lane w x index) (lane w y index))
+    by_law f x y _ law =
+        rw (law, mod-eq_of_lt (lanewise-lt 16 (width w) f x y))
+          (lane-lanewise 16 w f x y index inside)
+
+    by_law_of_three : (f : ℕ → ℕ → ℕ → ℕ) (x y z n : ℕ)
+        → n ≡ lanewise3 16 (width w) f x y z
+        → lane w (long n) index
+          ≡ truncate (width w) (f (lane w x index) (lane w y index) (lane w z index))
+    by_law_of_three f x y z _ law =
+        let xs = lanes 16 (width w) x in
+        let ys = lanes 16 (width w) y in
+        let zs = lanes 16 (width w) z in
+        let many = length-lanes 16 w in
+        rw (law, mod-eq_of_lt (lanewise3-lt 16 (width w) f x y z))
+          (lane-joined w (pair_up (λ g c. g c) (pair_up f xs ys) zs) index
+            ∙ ap (truncate (width w)) (
+                get_zip3 f xs ys zs index (rw (many x) inside) (many x ∙ sym (many y))
+                  (many x ∙ sym (many z))
+                ∙ rw (lanes_at 16 w x index inside, lanes_at 16 w y index inside,
+                    lanes_at 16 w z index inside)))
+
+    by_test_law : (test : ℕ → ℕ → Bool) (x y n : ℕ)
+        → n ≡ lanewise 16 (width w) (λ a b. ones_if (width w) (test a b)) x y
+        → lane w (long n) index ≡ ones_if (width w) (test (lane w x index) (lane w y index))
+    by_test_law test x y n law = by_law _ x y n law ∙ uncut _ (mask-lt _)
+
+    of_ones : lane w (2 ^ 128 - 1) index ≡ most
+    of_ones =
+        ap (λ n. lane w n index) filled.0
+        ∙ lane-each 16 w (λ _. most) 0 index inside
+        ∙ uncut most (mask-lt true)
+
+    of_zero : lane w 0 index ≡ 0
+    of_zero =
+        ap (λ n. lane w n index) filled.1
+        ∙ lane-each 16 w (λ _. 0) 0 index inside
+        ∙ uncut 0 (mask-lt false)
+
+    of_rest : (x : ℕ) → lane w (bit_xor x (2 ^ 128 - 1)) index ≡ most - lane w x index
+    of_rest x =
+        lane_xor w x _ index
+        ∙ ap (bit_xor (lane w x index)) of_ones
+        ∙ sym (not_is_xor _ _ (lane-lt w x index))
+
+mod _ (x y : ℕ) (x_is_long : x < 2 ^ 128) (y_is_long : y < 2 ^ 128) where
+  ands : (size : ℕ) → on 13 size x y ≡ bit_and x y
+  ands _ =
+      rw (and_law x y x_is_long y_is_long)
+        (mod-eq_of_lt (omega only (bit_and-le_right x y, y_is_long)))
+
+  ands_not : (size : ℕ) → on 14 size x y ≡ bit_and (bit_xor x (2 ^ 128 - 1)) y
+  ands_not _ =
+      rw (and_not_law x y x_is_long y_is_long, not_is_xor 128 x x_is_long)
+        (mod-eq_of_lt (omega only (bit_and-le_right (bit_xor x (2 ^ 128 - 1)) y, y_is_long)))
+
+  ors : (size : ℕ) → on 15 size x y ≡ bit_or x y
+  ors _ =
+      rw (or_law x y x_is_long y_is_long)
+        (mod-eq_of_lt (bit_or-lt-two-pow 128 x y x_is_long y_is_long))
+
+  xors : (size : ℕ) → on 16 size x y ≡ bit_xor x y
+  xors _ =
+      rw (xor_law x y x_is_long y_is_long)
+        (mod-eq_of_lt (bit_xor-lt-two-pow 128 x y x_is_long y_is_long))
+
+flips : (x : ℕ) → x < 2 ^ 128 → flip x ≡ bit_xor x (2 ^ 128 - 1)
+flips x is_long = rw all_ones (xors x (2 ^ 128 - 1) is_long (omega only) 8)
+
+own_sign : (w : Width) (test : Bool) → sign_bit (width w) (ones_if (width w) test) ≡ test
+own_sign Width.W8 true = refl
+own_sign Width.W16 true = refl
+own_sign Width.W32 true = refl
+own_sign Width.W64 true = refl
+own_sign Width.W8 false = refl
+own_sign Width.W16 false = refl
+own_sign Width.W32 false = refl
+own_sign Width.W64 false = refl
+
+digits_agree : (p : ℕ)
+    → 0 < p
+    → (n a b : ℕ) → a < p ^ n × b < p ^ n
+    → ((i : ℕ) → i < n → a / p ^ i % p ≡ b / p ^ i % p)
+    → a ≡ b
+digits_agree p _ zero _ _ small _ = omega only (small, pow-zero p)
+digits_agree p positive (suc n) a b small same =
+    let low : a % p ≡ b % p = rw (pow-zero p, div-one a, div-one b) at (same 0 (omega only)) in
+    let fewer : (x : ℕ) → x < p ^ suc n → x / p < p ^ n =
+      λ x below. (div-lt_iff_lt-mul positive).1 (rw (pow-suc p n) at below) in
+    let high =
+      digits_agree p positive n (a / p) (b / p) (fewer a small.0, fewer b small.1)
+        λ i inside. rw (past a p i, past b p i) (same (suc i) (omega only inside)) in
+    sym (div-add-mod' a p) ∙ rw (high, low) (div-add-mod' b p)
+
+lanes_agree : (w : Width) (a b : ℕ)
+    → a < 2 ^ 128 × b < 2 ^ 128
+    → ((index : ℕ) → index < 16 / bytes (width w) → lane w a index ≡ lane w b index)
+    → a ≡ b
+unfolding lane
+lanes_agree Width.W8 = digits_agree (2 ^ 8) (omega only) 16
+lanes_agree Width.W16 = digits_agree (2 ^ 16) (omega only) 8
+lanes_agree Width.W32 = digits_agree (2 ^ 32) (omega only) 4
+lanes_agree Width.W64 = digits_agree (2 ^ 64) (omega only) 2
+
+mod _ (size : ℕ) (sized : is_width size ≡ true) where
+  abbrev w : Width
+  w = lane_of size
+
+  same : (bytes (width w) ≡ size) × (width_of size ≡ width w)
+  same =
+      by_test (eqb size 1) (λ one. rw one (grind_qf only one, refl))
+        λ not_one.
+          by_test (eqb size 2) (λ two. rw (not_one, two) (grind_qf only two, refl))
+            λ not_two.
+              by_test (eqb size 4) (λ four. rw (not_one, not_two, four) (grind_qf only four, refl))
+                λ not_four.
+                  rw (not_one, not_two, not_four)
+                    (grind_qf only (sized, not_one, not_two, not_four), refl)
+
+  pub takes_signs :
+      (x : ℕ) → signs_val Length.v128 (width_of size) x ≡ top_bits w (16 / size) (lane w x)
+  takes_signs x =
+      rw same.1 (signs_law Length.v128 (width w) x ∙ signs-top_bits 16 w x)
+      ∙ ap (λ n. top_bits w (16 / n) (lane w x)) same.0
+
+  pub signs_are_few : (x : ℕ) → signs_val Length.v128 (width_of size) x < 256 ^ 2
+  signs_are_few x =
+      let few : 16 / size ≤ 16 = grind_qf only sized in
+      rw (takes_signs x) (
+        omega only
+          (top_bits-lt w (16 / size) (lane w x), pow-le-pow_right {n = 2} (omega only) few))
+
+  mod _ (index : ℕ) (inside : index < 16 / size) where
+    within : index < 16 / bytes (width w)
+    within = rw same.0 inside
+
+    abbrev at : ℕ → ℕ
+    at x = lane w x index
+
+    pub in_lane : (f : ℕ → ℕ → ℕ) (x y n : ℕ)
+        → n ≡ lanewise 16 (width w) f x y
+        → at (long n) ≡ truncate (width w) (f (at x) (at y))
+    in_lane = by_law w index within
+
+    pub in_lane_of_three : (f : ℕ → ℕ → ℕ → ℕ) (x y z n : ℕ)
+        → n ≡ lanewise3 16 (width w) f x y z
+        → at (long n) ≡ truncate (width w) (f (at x) (at y) (at z))
+    in_lane_of_three = by_law_of_three w index within
+
+    pub spreads : (n : ℕ) → n < 2 ^ bits (width w) → at (spread size n) ≡ n
+    spreads n small =
+        rw (same.1, broadcast_law Length.v128 (width w) n)
+          (ap at (mod-eq_of_lt (map_lanes-lt 16 (width w) (λ _. n) 0))
+            ∙ lane-each 16 w (λ _. n) 0 index within
+            ∙ uncut w n small)
+
+    mod _ (x y : ℕ) (x_is_long : x < 2 ^ 128) (y_is_long : y < 2 ^ 128) where
+      as_cut : {n m : ℕ} → at n ≡ m → at n ≡ truncate (width w) m
+      as_cut {n} same = sym (uncut w _ (lane-lt w n index)) ∙ ap (truncate (width w)) same
+
+      pub both : at (on 13 size x y) ≡ truncate (width w) (bit_and (at x) (at y))
+      both = as_cut (ap at (ands x y x_is_long y_is_long size) ∙ lane_and w x y index)
+
+      pub either : at (on 15 size x y) ≡ truncate (width w) (bit_or (at x) (at y))
+      either = as_cut (ap at (ors x y x_is_long y_is_long size) ∙ lane_or w x y index)
+
+      pub just_one : at (on 16 size x y) ≡ truncate (width w) (bit_xor (at x) (at y))
+      just_one = as_cut (ap at (xors x y x_is_long y_is_long size) ∙ lane_xor w x y index)
+
+    pub flipped : (x : ℕ) → x < 2 ^ 128 → at (flip x) ≡ 2 ^ bits (width w) - 1 - at x
+    flipped x is_long = ap at (flips x is_long) ∙ of_rest w index within x
+
+    flipped_test : (n : ℕ) (test : Bool)
+        → at (long n) ≡ ones_if (width w) test
+        → at (flip (long n)) ≡ ones_if (width w) (not test)
+    flipped_test n test is = flipped (long n) (long-lt n) ∙ rw is (unmasked w test)
+
+    mod _ (x y : ℕ) where
+      pub equal : at (on 3 size x y) ≡ ones_if (width w) (eqb (at x) (at y))
+      equal = by_test_law w index within eqb x y _ (eq_law w x y)
+
+      pub unequal : at (flip (on 3 size x y)) ≡ ones_if (width w) (not (eqb (at x) (at y)))
+      unequal = flipped_test _ _ equal
+
+      greater :
+          at (on 4 size x y)
+          ≡ ones_if (width w) (ltb_by_signs (to_ℤ (width w) (at y)) (to_ℤ (width w) (at x)))
+      greater =
+          by_test_law w index within (λ a b. ltb_by_signs (to_ℤ (width w) b) (to_ℤ (width w) a)) x y
+            _ (gt_law w x y)
+
+      larger : at (on 8 size x y) ≡ cond (ltb (at y) (at x)) (at x) (at y)
+      larger =
+          in_lane _ x y _ (max_unsigned_law w x y)
+          ∙ uncut w _ (grind_qf only (lane-lt w x index, lane-lt w y index))
+
+    pub above : (signed : Bool) (x y : ℕ)
+        → at (in_order signed true size x y)
+          ≡ ones_if (width w) (compare (less signed) (width w) (at y) (at x))
+    unfolding compare
+    above true x y = greater x y
+    above false x y =
+        flipped_test _ _ (equal (on 8 size x y) y)
+        ∙ ap (ones_if (width w)) (rw (larger x y) grind_qf)
+
+    not_below : (signed : Bool) (x y : ℕ)
+        → at (in_order signed false size x y)
+          ≡ ones_if (width w) (compare (cond signed Cond.Sle Cond.Ule) (width w) (at y) (at x))
+    unfolding compare
+    not_below true x y = flipped_test _ _ (greater y x) ∙ ap (ones_if (width w)) grind_qf
+    not_below false x y =
+        equal (on 8 size x y) x ∙ ap (ones_if (width w)) (rw (larger x y) grind_qf)
+
+    pub picks : (mask : ℕ)
+        → at (on 4 size (spread 8 0) mask) ≡ ones_if (width w) (sign_bit (width w) (at mask))
+    unfolding compare
+    picks mask =
+        greater (spread 8 0) mask
+        ∙ ap (ones_if (width w))
+            (rw (no_ones, of_zero w index within) (negative w (at mask) (lane-lt w mask index)))
+
+    pub blends : (test : Bool) (p x y : ℕ)
+        → p < 2 ^ 128 × (x < 2 ^ 128 × y < 2 ^ 128)
+        → at p ≡ ones_if (width w) test
+        → at (blended p x y) ≡ cond test (at x) (at y)
+    blends test p x y (p_is_long, (x_is_long, y_is_long)) is_mask =
+        ap at (ors _ _ (long-lt _) (long-lt _) 8)
+        ∙ lane_or w _ _ index
+        ∙ ap₂ bit_or
+            (ap at (ands p x p_is_long x_is_long 8)
+              ∙ lane_and w p x index
+              ∙ ap (λ n. bit_and n (at x)) is_mask)
+            (ap at (ands_not p y p_is_long y_is_long 8)
+              ∙ lane_and w _ y index
+              ∙ ap (λ n. bit_and n (at y))
+                  (of_rest w index within p ∙ ap (λ n. 2 ^ bits (width w) - 1 - n) is_mask))
+        ∙ blend (width w) test (at x) (at y) (lane-lt w x index) (lane-lt w y index)
+
+    pub selects : (mask x y : ℕ)
+        → x < 2 ^ 128 × y < 2 ^ 128
+        → at (chosen size mask x y) ≡ cond (sign_bit (width w) (at mask)) (at x) (at y)
+    selects mask x y small = blends _ _ x y (long-lt _, small) (picks mask)
+
+    abbrev pub IsFilled : (mask : ℕ) → Type 0
+    IsFilled mask = (test : Bool) × (at mask ≡ ones_if (width w) test)
+
+    pub fills_equal : (x y : ℕ) → IsFilled (on 3 size x y)
+    fills_equal x y = (_, equal x y)
+
+    pub fills_greater : (x y : ℕ) → IsFilled (on 4 size x y)
+    fills_greater x y = (_, greater x y)
+
+    pub fills_by : (test : ℕ → ℕ → Bool) (x y n : ℕ)
+        → n ≡ lanewise 16 (width w) (λ a b. ones_if (width w) (test a b)) x y
+        → at (long n) ≡ ones_if (width w) (test (at x) (at y))
+    fills_by = by_test_law w index within
+
+    refills : (mask : ℕ) → IsFilled mask → at (on 4 size (spread 8 0) mask) ≡ at mask
+    refills mask (test, is) = picks mask ∙ rw (is, own_sign w test)
+
+  pub agree : (a b : ℕ)
+      → a < 2 ^ 128 × b < 2 ^ 128
+      → ((index : ℕ) → index < 16 / size → lane w a index ≡ lane w b index)
+      → a ≡ b
+  agree a b small each = lanes_agree w a b small (rw same.0 each)
+
+  pub stays_filled : (mask : ℕ)
+      → mask < 2 ^ 128
+      → ((index : ℕ) (inside : index < 16 / size) → IsFilled index inside mask)
+      → on 4 size (spread 8 0) mask ≡ mask
+  stays_filled mask is_long each = agree _ mask (long-lt _, is_long)
+    λ index inside. refills index inside mask (each index inside)
+
+mod _ (index : ℕ) (inside : index < 2) where
+  abbrev word : ℕ → ℕ
+  word x = lane Width.W64 x index
+
+  abbrev turned : ℕ → ℕ
+  turned x = on 16 8 x (spread 8 (2 ^ 63))
+
+  has_other_top : (x : ℕ) → x < 2 ^ 128 → word (turned x) ≡ bit_xor (word x) (2 ^ 63)
+  has_other_top x is_long =
+      ap word (xors x _ is_long (long-lt _) 8)
+      ∙ lane_xor Width.W64 x _ index
+      ∙ ap (bit_xor (word x)) (spreads 8 refl index inside (2 ^ 63) (omega only))
+
+  mod _ (x y : ℕ) (small : x < 2 ^ 128 × y < 2 ^ 128) where
+    word_above :
+        word (in_order true true 8 (turned x) (turned y))
+        ≡ ones_if w64 (compare Cond.Ult w64 (word y) (word x))
+    unfolding compare
+    word_above =
+        above 8 refl index inside true (turned x) (turned y)
+        ∙ ap (ones_if w64) (
+            rw (has_other_top x small.0, has_other_top y small.1)
+              (biased Width.W64 _ _ (lane-lt Width.W64 x index) (lane-lt Width.W64 y index)))
+
+    word_not_below :
+        word (in_order true false 8 (turned x) (turned y))
+        ≡ ones_if w64 (compare Cond.Ule w64 (word y) (word x))
+    unfolding compare
+    word_not_below =
+        not_below 8 refl index inside true (turned x) (turned y)
+        ∙ ap (ones_if w64) (
+            rw (has_other_top x small.0, has_other_top y small.1)
+              (grind_qf only
+                (biased Width.W64 _ _ (lane-lt Width.W64 y index) (lane-lt Width.W64 x index))))
+
+mod _ (size : ℕ) (sized : is_width size ≡ true) (index : ℕ) (inside : index < 16 / size)
+    (signed : Bool) (x y : ℕ) (small : x < 2 ^ 128 × y < 2 ^ 128) where
+  abbrev IsTested : (is_strict : Bool) → Cond → Type 0
+  IsTested is_strict test =
+      let v = lane_of size in
+      lane v (any_order signed is_strict size x y) index
+      ≡ ones_if (width v) (compare test (width v) (lane v y index) (lane v x index))
+
+  pub above_at_any : IsTested true (less signed)
+  above_at_any =
+      by_test (signed || not (eqb size 8))
+        (λ plain. rw plain (above size sized index inside signed x y))
+        λ wide.
+          let (unsigned, eight) : (signed ≡ false) × (size ≡ 8) = grind_qf only wide in
+          rw (wide, unsigned, eight) (word_above index (rw eight at inside) x y small)
+
+  pub not_below_at_any : IsTested false (cond signed Cond.Sle Cond.Ule)
+  not_below_at_any =
+      by_test (signed || not (eqb size 8))
+        (λ plain. rw plain (not_below size sized index inside signed x y))
+        λ wide.
+          let (unsigned, eight) : (signed ≡ false) × (size ≡ 8) = grind_qf only wide in
+          rw (wide, unsigned, eight) (word_not_below index (rw eight at inside) x y small)
+
+pub pack_keeps_signs : (x : ℕ)
+    → signs_val Length.v128 (width_of 1) (on 22 2 x (spread 8 0))
+      ≡ signs_val Length.v128 (width_of 2) x
+unfolding lanes
+pack_keeps_signs x =
+    let none_set : sign_mask 16 w16 0 ≡ 0 = refl in
+    rw (no_ones, mod-eq_of_lt (packed-lt PackedOp.Packsswb x 0), signs_law Length.v128 w8 _,
+        signs_law Length.v128 w16 x)
+      (pack_tops x 0 ∙ rw none_set (omega only))

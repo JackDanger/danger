@@ -1,0 +1,393 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The emitter's tables, as the setup has them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use Writes
+from Rattle.flat.specs.Internal.Writing.Emitting use
+    AreArrivals, AreDepartures, AreDue, Chose, Did, Extends, Given, IsGiven, IsGivenIn, IsHomeOf,
+    IsNext, IsPlaceOf, IsShort, home_of, none_came, none_goes, one_came, one_goes, setup_of,
+    start_of
+from Rattle.flat.specs.Swept use count, keep_from, kept, life_at, swept
+from Rattle.flat.specs.Types.EmitEmitter use Emitter
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.specs.Written use Adds, Binds, Jumps, is_used, line_for
+from Rattle.flat.types use
+    allocate-Allocator as Allocator, builder-Builder as Builder, emit-Place as Place,
+    encode-Encoder as Encoder
+from Rattle.flat_ir.specs.Lemmas.Positions use is_inside, listed_at, op_found
+from Rattle.flat_ir.specs.Program use IsOperand, is_jump_to, is_silent, nothing, op_at
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Internal.Selected use IsChosen, is_straight
+from Rattle.flat_machine.specs.Internal.Shows use Setup, Waiting, settled
+from Rattle.flat_machine.specs.Lines use Line, here
+from Rattle.flat_machine.specs.Live use Item, defines, returns_here, uses, value, variable
+from RattleLanguage.Options use all
+from RattleLists.Cases use by_test
+from RattleLists.Members use in_back, in_parts
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?, get_elem? as slice_get, get_or, get_or-eq_default, length
+from std.Bool use false, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some as Some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- ## Operations
+
+mod _ (b : Builder) (s : Sweeper) where
+  kept_at : (ops : List Op) (start index : ℕ) (op : Op)
+      → get_elem? ops index ≡ some op
+      → get_or (keep_from b s start ops) index nothing ≡ kept b s (start + index) op
+  kept_at [] _ _ _ never = absurd (cc only never)
+  kept_at (first ∷ _) start zero op found =
+      let same : first ≡ op = cc only found in
+      let here_too : start ≡ start + 0 = omega only in rw (same, ← here_too) refl
+  kept_at (_ ∷ rest) start (suc index) op found =
+      let later : suc start + index ≡ start + suc index = omega only in
+      kept_at rest (suc start) index op found ∙ ap (λ at. kept b s at op) later
+
+  as_long : (ops : List Op) (start : ℕ) → length (keep_from b s start ops) ≡ length ops
+  as_long [] _ = refl
+  as_long (_ ∷ rest) start = omega only (as_long rest (suc start))
+
+  pub swept_count : length (swept b s).ops ≡ length b.ops
+  swept_count = as_long b.ops 0
+
+  pub swept_at : (position : ℕ) (op : Op)
+      → get_elem? b.ops position ≡ some op
+      → op_at (swept b s) position ≡ kept b s position op
+  swept_at position op found =
+      let same : 0 + position ≡ position = omega only in
+      kept_at b.ops 0 position op found ∙ ap (λ at. kept b s at op) same
+
+  pub is_kept_or_gone : (position : ℕ) (op : Op)
+      → let own = kept b s position op in
+        (own ≡ nothing)
+        ⊎ (own.kind ≡ op.kind)
+          × (own.class ≡ op.class)
+          × (own.a ≡ op.a)
+          × ((op.kind ≡ Kind.Set) ⊎ (own.d ≡ op.d))
+          × ((op.kind ≡ Kind.Set) ⊎ (op.kind ≡ Kind.Get) ⊎ (own.c ≡ op.c))
+          × ((op.kind ≡ Kind.Set) ⊎ (op.kind ≡ Kind.Get) ⊎ (op.kind ≡ Kind.Frame) ⊎ (own ≡ op))
+  is_kept_or_gone position op = let life = life_at b s position in grind_qf only
+
+  pub loud_is_kept : (position : ℕ) (op : Op)
+      → get_elem? b.ops position ≡ some op
+      → let own = op_at (swept b s) position in
+        is_silent own ≡ false
+        → (own.kind ≡ op.kind) × ((op.kind ≡ Kind.Set) ⊎ (op.kind ≡ Kind.Get) ⊎ (own ≡ op))
+  loud_is_kept position op found loud =
+      let same = swept_at position op found in
+      elim (is_kept_or_gone position op) [
+        | inl gone ↦ absurd (cc only (rw (same, gone) at loud))
+        | inr (kind, _, _, _, _, rest) ↦ (rw same kind,
+            elim rest [
+              | inl is ↦ inl is
+              | inr (inl is) ↦ inr (inl is)
+              | inr (inr (inl is)) ↦
+                  let still = rw same at loud in absurd (grind_qf only (still, kind, is))
+              | inr (inr (inr whole)) ↦ inr (inr (same ∙ whole))
+            ])
+      ]
+
+mod _ {b : Builder} {s : Sweeper} {a : Allocator} (given : Given b s a) where
+  abbrev it : Setup
+  it = setup_of given
+
+  -- An operand is as the builder has it.
+  pub operand_is_kept : (position index : ℕ)
+      → IsOperand it.program position index
+      → let own = op_at it.program index in
+        let op = op_at (program_of b) index in
+        (own.kind ≡ op.kind)
+        × (own.class ≡ op.class)
+        × (own.d ≡ op.d)
+        × ((op.kind ≡ Kind.Get) ⊎ (own.c ≡ op.c))
+  operand_is_kept _ index (_, is_value) =
+      let inside = is_inside it.program index (grind_qf only is_value) in
+      let found = listed_at (program_of b) index (omega only (inside, swept_count b s)) in
+      let same = swept_at b s index _ found in
+      let cases = is_kept_or_gone b s index (op_at (program_of b) index) in
+      let kinds = rw same at is_value in rw same (grind_qf only (cases, kinds))
+
+  abbrev pub index_of : Item → ℕ
+  index_of (value index) = index
+  index_of (variable number) = count b s + number
+
+  pub home_is : (position : ℕ) (item : Item)
+      → it.homes.is_live position item
+          || defines it.program position item
+          || uses it.program position item
+        ≡ true
+      → IsHomeOf it item (home_of b s (index_of item))
+  home_is position (value index) occurs =
+      rw given.is_placed.has_lives (given.is_placed.has_homes position (value index) occurs)
+  home_is position (variable number) occurs =
+      let past =
+        get_or-eq_default (swept b s).ops nothing {n = count b s + number}
+          (omega only (swept_count b s)) in
+      let alone : (life_at b s (count b s + number)).shared ≡ 0 =
+        elim (given.is_placed.has_tables.only_values_share (count b s + number)) [
+          | inl alone ↦ alone
+          | inr (gives, _) ↦ absurd (cc only (rw past at gives))
+        ] in
+      rw (given.is_placed.has_lives, alone)
+        (given.is_placed.has_homes position (variable number) occurs)
+
+pub still_given : {b other_b : Builder} {s other_s : Sweeper} {a other_a : Allocator}
+    → (other_b ≡ b) × (other_s ≡ s) × (other_a ≡ a)
+    → (given : Given b s a)
+    → (other : Given other_b other_s other_a) × (setup_of other ≡ setup_of given)
+still_given (same_b, same_s, same_a) given = rw (same_b, same_s, same_a) (given, refl)
+
+mod _ {old : Emitter} {given : IsGiven old} {position call : ℕ} {op : Op}
+    (next : IsNext old given position op call) where
+  pub has_kind : (op_at (setup_of given).program position).kind ≡ op.kind
+  has_kind = (loud_is_kept old.b.now old.s.now position op next.is_at.1 next.has_code).0
+
+  pub is_same :
+      ¬ (op.kind ≡ Kind.Set) → ¬ (op.kind ≡ Kind.Get) → op_at (setup_of given).program position ≡ op
+  is_same no_set no_get =
+      elim (loud_is_kept old.b.now old.s.now position op next.is_at.1 next.has_code).1 [
+        | inl is ↦ absurd (no_set is)
+        | inr (inl is) ↦ absurd (no_get is)
+        | inr (inr same) ↦ same
+      ]
+
+  pub is_given_in : (first second : Place)
+      → op_at (setup_of given).program position ≡ op
+      → IsPlaceOf (setup_of given) op.a first
+      → IsPlaceOf (setup_of given) op.b second
+      → IsGivenIn (setup_of given).program old.b.now op first second
+  is_given_in _ _ same has_first has_second =
+      let shaped = given.is_shaped in
+      let program = (setup_of given).program in
+      let (left, right, _) = rw same at (shaped.operands_come_first position next.is_at.0) in
+      record {
+        is_given = record {
+          is_valid = rw (← same) (shaped.are_valid position next.is_at.0);
+          has_true_class = rw (← same) (shaped.classes_are_true position);
+          has_right_sides = rw (← same) (shaped.sides_are_right position);
+          any_is_zero = op_found program 0 _ shaped.starts_with_any;
+          has_first = has_first.0;
+          has_second = has_second.0;
+        };
+        symbols = refl;
+        classes = ((operand_is_kept given position op.a left).1,
+            (operand_is_kept given position op.b right).1);
+        byte_meets_constant = rw same at (shaped.bytes_meet_constants position);
+      }
+
+pub any_is_placed : (it : Setup) → IsPlaceOf it 0 (Place.Constant 0)
+any_is_placed it =
+    rw (op_found it.program 0 _ it.is_shaped.starts_with_any)
+      ((refl, refl, omega only, omega only), tt)
+
+-- ## Moves
+
+mod _ (it : Setup) (position : ℕ) where
+  -- Only these come after a word that goes out.
+  pub none_depart : (moves : List (ℕ × Place))
+      → let op = op_at it.program position in
+        AreDepartures it position moves
+        → is_silent op ≡ false
+        → ¬ IsIn op.kind [ Kind.Outgoing, Kind.Call, Kind.Return ]
+        → moves ≡ []
+  none_depart _ none_goes _ _ = refl
+  none_depart _ (one_goes {index = index} _ _ (earlier, kind, between) _) loud other =
+      let (to, later, up_to, ends) = it.is_shaped.words_go_last index kind in
+      let inside = up_to position earlier in
+      let passed = between to later in absurd (grind_qf only (inside, passed, ends, loud, other))
+
+  pub still_due : (call : ℕ) (moves : List (ℕ × Place))
+      → is_silent (op_at it.program position) ≡ true
+      → AreDue it call position moves
+      → AreDue it call (suc position) moves
+  still_due _ _ silent (inl (is_home, departures)) = inl (is_home, later _ departures)
+    where
+      later : (own : List (ℕ × Place))
+          → AreDepartures it position own
+          → AreDepartures it (suc position) own
+      later _ none_goes = none_goes
+      later _ (one_goes from rest (earlier, kind, between) place) =
+          one_goes from rest (omega only earlier, kind,
+              λ at above below.
+                let before = between at above in grind_qf only (before, below, silent))
+            place
+  still_due call _ silent (inr (is_out, (earlier, between), is_call, arrivals)) = inr (is_out,
+      (omega only earlier,
+        λ at above below. let before = between at above in grind_qf only (before, below, silent)),
+      is_call, later _ arrivals)
+    where
+      later : (own : List (ℕ × Place))
+          → AreArrivals it (start_of it call) position own
+          → AreArrivals it (start_of it call) (suc position) own
+      later _ none_came = none_came
+      later _ (one_came to from rest (above, below, kind) home place) =
+          one_came to from rest (above, omega only below, kind) home place
+
+-- ## Lines
+
+pub straight_binds_none :
+    (lines : List Line) → all is_straight lines ≡ true → (label : ℕ) → ¬ IsIn (here label) lines
+straight_binds_none [] _ _ never = never
+straight_binds_none (first ∷ _) straight label (inl same) =
+    let is_first : is_straight first ≡ true = grind_qf only straight in
+    cc only (rw (← same) at is_first)
+straight_binds_none (_ ∷ rest) straight label (inr later) =
+    straight_binds_none rest (grind_qf only straight) label later
+
+pub added_extends :
+    {old new : Encoder} {lines : List Line} → Adds old new lines → Extends old new lines
+added_extends adds = record {
+  grows = omega only adds.grows;
+  still_used = λ label _ used. rw adds.labels used;
+  entered = λ label _ found. absurd (adds.enters_none label found);
+  labels = λ label _ _ _. ap (λ labels. get_elem? labels label) adds.labels;
+  wrote = λ labels before _. adds.wrote labels before;
+}
+
+pub chose_straight :
+    (it : Setup) (position : ℕ) {before after : Waiting} {old new : Encoder}
+    {Do : List Line → Type 0}
+    → Writes old new Do
+    → ((label : ℕ) → is_jump_to label (op_at it.program position) ≡ false)
+    → ((lines : List Line)
+        → all is_straight lines ≡ true
+        → Do lines
+        → IsChosen it position (op_at it.program position) before lines after)
+    → Chose it position before old new after
+chose_straight _ _ writes stays chosen = record {
+  lines = writes.lines;
+  extends = added_extends writes.adds;
+  binds_none = straight_binds_none writes.lines writes.are_straight;
+  is_chosen = chosen writes.lines writes.are_straight writes.does;
+  uses = λ label jumps. absurd (cc only (jumps, stays label));
+}
+
+pub extends_then : {old middle new : Encoder} {first second : List Line}
+    → Extends old middle first
+    → Extends middle new second
+    → ((label : ℕ) → ¬ IsIn (here label) first)
+    → Extends old new (first ++ second)
+extends_then {middle = middle} {first = first} {second} early late none_first = record {
+  grows = omega only (early.grows, late.grows);
+  still_used = λ label short used.
+      late.still_used label short (early.still_used label (omega only (short, late.grows)) used);
+  entered = λ label short found. elim (in_parts first second _ found) [
+    | inl front ↦
+        late.still_used label short (early.entered label (omega only (short, late.grows)) front)
+    | inr back ↦ late.entered label short back
+  ];
+  labels = λ label short unbound used.
+      let shorter : IsShort middle = omega only (short, late.grows) in
+      late.labels label short (λ bound. unbound (in_back first second _ bound))
+        (early.still_used label shorter used)
+      ∙ early.labels label shorter (none_first label) used;
+  wrote = λ labels before agree wrote. rw (← append_assoc before first second) (
+      late.wrote labels (before ++ first)
+        (λ label bound. agree label (in_back first second _ bound))
+        (early.wrote labels before (λ label bound. absurd (none_first label bound)) wrote));
+}
+
+pub jump_extends : {old new : Encoder} {condition label : ℕ}
+    → Jumps old new condition label
+    → Extends old new [ line_for condition label ]
+jump_extends {label = label} jumps = record {
+  grows = rw jumps.bytes omega;
+  still_used = λ other _ used. rw (jumps.labels other used) used;
+  entered = λ other _ found. let same : other ≡ label = grind_qf only found in rw same jumps.uses;
+  labels = λ other _ _ used. jumps.labels other used;
+  wrote = λ labels before _. jumps.wrote labels before;
+}
+
+pub bind_extends :
+    {old new : Encoder} {label : ℕ} → Binds old new label → Extends old new [ here label ]
+bind_extends {label = label} binds = record {
+  grows = rw binds.bytes omega;
+  still_used = λ other short used.
+      by_test (eqb other label)
+        (λ is.
+          let same : other ≡ label = grind_qf only is in
+          rw same (binds.uses (rw binds.bytes at short)))
+        λ differs. rw (binds.labels other (grind_qf only differs, used)) used;
+  entered = λ _ _ found. absurd (grind_qf only found);
+  labels = λ other _ unbound used. binds.labels other (λ same. unbound (inl (ap here same)), used);
+  wrote = λ labels before agree. binds.wrote labels before (agree label (inl refl));
+}
+
+-- The last lines aren't straight.
+pub chose_ending :
+    (it : Setup) (position : ℕ) {before after : Waiting} {old middle new : Encoder}
+    {Do : List Line → Type 0} {last : List Line}
+    → Writes old middle Do
+    → Extends middle new last
+    → ((label : ℕ) → ¬ IsIn (here label) last)
+    → ((label : ℕ) → is_jump_to label (op_at it.program position) ≡ true → is_used new label ≡ true)
+    → ((lines : List Line)
+        → all is_straight lines ≡ true
+        → Do lines
+        → IsChosen it position (op_at it.program position) before (lines ++ last) after)
+    → Chose it position before old new after
+chose_ending _ _ {last = last} writes extends none_last uses chosen =
+    let none_first = straight_binds_none writes.lines writes.are_straight in
+    record {
+      lines = writes.lines ++ last;
+      extends = extends_then (added_extends writes.adds) extends none_first;
+      binds_none = λ label bound. elim (in_parts writes.lines last _ bound) [
+        | inl early ↦ none_first label early
+        | inr late ↦ none_last label late
+      ];
+      is_chosen = chosen writes.lines writes.are_straight writes.does;
+      uses = uses;
+    }
+
+-- ## Operations that have no part in a call
+
+mod _ {old : Emitter} {given : IsGiven old} {position call : ℕ} {op : Op}
+    (next : IsNext old given position op call)
+    (alone : ¬ IsIn op.kind [ Kind.Incoming, Kind.Outgoing, Kind.Call, Kind.Return ]) where
+  pub nothing_waits : (call ≡ 0) × (old.moves.old ≡ [])
+  nothing_waits = elim next.has_caught_up [
+    | inr (_, kind) ↦ absurd (alone (inl kind))
+    | inl (is_home, _) ↦ elim next.are_due [
+      | inr (is_out, _, _, _) ↦ absurd (is_out is_home)
+      | inl (_, departures) ↦ (is_home,
+          none_depart (setup_of given) position _ departures next.has_code
+            (rw (has_kind next) λ is. alone (inr is)))
+    ]
+  ]
+
+  pub did_alone : (new : Emitter)
+      → new.moves.old ≡ old.moves.old
+      → Chose (setup_of given) position settled old.out.old new.out.old settled
+      → Did old new (setup_of given) position call
+  did_alone _ same chose =
+      let (is_home, no_moves) = nothing_waits in
+      let kind = has_kind next in
+      let stays : returns_here (op_at (setup_of given).program position) ≡ false =
+        grind_qf only (kind, alone) in
+      record {
+        chose = rw (stays, is_home, same, no_moves) chose;
+        are_due = rw (stays, is_home, same, no_moves) (inl (refl, none_goes));
+        leaves_none = λ _ _. same ∙ no_moves;
+      }
+
+-- ## Tables
+
+pub is_found : (b : Builder) (position : ℕ) (op : Op)
+    → position < length b.ops
+    → op ≡ op_at (program_of b) position
+    → get_elem? b.ops position ≡ some op
+is_found b position _ inside same = rw same (listed_at (program_of b) position inside)
+
+pub is_entry : {A : Type 0} (list : List A) (index : ℕ) (other : A) {entry : A}
+    → slice_get list index ≡ Some entry
+    → get_or list index other ≡ entry
+is_entry [] _ _ never = absurd (cc only never)
+is_entry (_ ∷ _) zero _ found = cc only found
+is_entry (_ ∷ rest) (suc index) other found = is_entry rest index other found

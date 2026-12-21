@@ -1,0 +1,416 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What operands, callees and places mean. See the first half of `Expressions.antt`.
+
+ghost {
+  from Rattle.interpreter.specs.Holding use
+    AllFit, AllOwned, CanCall, Fits, Gives, Grows, Owns, Suits
+};
+ghost { from Rattle.layout.specs.Interpreting use Known };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+
+use crate::denotation::context::{Context, Evaluator, or_abort, or_fault};
+use crate::language::casts::constant_value;
+use crate::language::integer::Integer;
+use crate::language::value::{Callee, Pointer, Value};
+use crate::outcome::{Fault, Outcome, require};
+use base::ItemId;
+use layout::{Concrete, View};
+use mir::{
+    Declaration, FunctionRef, GenericArg, Impl, IntTy, List, Operand, Place, Projection, Ty,
+};
+
+/// A place, once it has been evaluated.
+#[derive(Clone, Copy)]
+pub(crate) struct TypedPointer {
+    pub(crate) pointer: Pointer,
+    pub(crate) ty: Concrete,
+    is_unaligned: bool,
+}
+
+impl TypedPointer {
+    pub(crate) fn new(pointer: Pointer, ty: Concrete) -> Self
+        ensures { result.ty ≡ ty }
+    {
+        TypedPointer {
+            pointer,
+            ty,
+            is_unaligned: false,
+        }
+    }
+
+    /// The alignment that an access through this place needs, given its type's.
+    pub(crate) fn needed_align(self, align: u64) -> u64 {
+        if self.is_unaligned { 1 } else { align }
+    }
+}
+
+fn read_known<level l>(
+    context: &Context,
+    arguments: &List<'_, GenericArg>,
+) -> Result<Vec<Concrete>, Outcome>
+    logic l
+    ensures { (known : Known) → (Suits {l}) known context.now → IfOk result ((AllOwned {l}) known) }
+{
+    let mut known = Vec::with_capacity(arguments.len());
+    for argument in arguments.clone() {
+        let GenericArg::Known(index) = argument else {
+            return Err(Outcome::Faulted(Fault::InvalidGenericArgument));
+        };
+        known.push(context.lookup(index)?);
+    }
+    Ok(known)
+}
+
+impl<'a> Evaluator<'a> {
+    /// A constant of a `maybe_uninit` type is uninitialized.
+    pub(crate) fn scalar_value<level l>(
+        &mut self,
+        ty: Concrete,
+        bits: u128,
+    ) -> Result<Value, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types ty }
+        ensures { (Gives {l}) self.old.types self.new.types (Fits {l}) result }
+    {
+        match self.types.view(ty) {
+            View::Scalar(scalar) => Ok(constant_value(scalar, bits).ok_or(Fault::InvalidConstant)?),
+            View::MaybeUninit(_) if bits == 0 => {
+                or_fault(self.types.layout(ty), Fault::InvalidConstant)?;
+                Ok(Value::AnyBytes(ty, Vec::new()))
+            }
+            _ => Err(Outcome::Faulted(Fault::InvalidConstant)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read<level l>(
+        &mut self,
+        context: &Context,
+        source: Operand,
+    ) -> Result<Value, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { (Gives {l}) self.old.types self.new.types (Fits {l}) result }
+    {
+        match source {
+            Operand::Copy(local) => match context.lane {
+                Some(lane) => Ok(self.lane_of(lane, context.local(local)?.copy())?),
+                None => Ok(context.local(local)?.copy()),
+            },
+            Operand::Constant(ty, bits) => self.scalar_value(context.concrete(ty)?, bits as u128),
+            Operand::WideConstant(ty, bits) => self.scalar_value(context.concrete(ty)?, bits),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_as<level l>(
+        &mut self,
+        context: &Context,
+        ty: Ty,
+        source: Operand,
+    ) -> Result<Value, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { (Gives {l}) self.old.types self.new.types (Fits {l}) result }
+    {
+        let value = self.read(context, source)?;
+        self.check_type(&value, context.concrete(ty)?)?;
+        Ok(value)
+    }
+
+    pub(crate) fn read_all<level l>(
+        &mut self,
+        context: &Context,
+        sources: &List<'_, Operand>,
+    ) -> Result<Vec<Value>, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { (Gives {l}) self.old.types self.new.types (AllFit {l}) result }
+    {
+        let mut values = Vec::with_capacity(sources.len());
+        for source in sources.clone() {
+            values.push(self.read(context, source)?);
+        }
+        Ok(values)
+    }
+
+    pub(crate) fn read_pointer<level l>(
+        &mut self,
+        context: &Context,
+        source: Operand,
+    ) -> Result<Pointer, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { OnOk result ((Grows {l}) self.old.types self.new.types) }
+    {
+        Ok(self.read(context, source)?.as_pointer()?)
+    }
+
+    fn read_table<level l>(
+        &mut self,
+        context: &Context,
+        source: Operand,
+    ) -> Result<Concrete, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { (Gives {l}) self.old.types self.new.types (Owns {l}) result }
+    {
+        let pointer = self.read_pointer(context, source)?;
+        Ok(self.types.as_witness(pointer)?)
+    }
+
+    pub(crate) fn impl_of<level l>(&self, witness: Concrete) -> Result<Impl<'a>, Fault>
+        logic l
+        requires { (Owns {l}) self.now.types witness }
+    {
+        let View::Witness(id) = self.types.view(witness) else {
+            return Err(Fault::InvalidGenericArgument);
+        };
+        match self.types.declaration(id) {
+            Some(Declaration::Impl(found)) => Ok(found),
+            _ => Err(Fault::UnknownItem(id)),
+        }
+    }
+
+    /// A part or a method that a witness declares may be too deep to have a value. Safe code can
+    /// build such a witness, so using one aborts.
+    fn part_of<level l>(&mut self, witness: Concrete, index: u32) -> Result<Concrete, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types witness }
+        ensures { (Gives {l}) self.old.types self.new.types (Owns {l}) result }
+    {
+        let found = self.impl_of(witness)?;
+        require(
+            (index as usize) < found.parts.len(),
+            Fault::InvalidGenericArgument,
+        )?;
+        or_abort(self.types.part(witness, index))
+    }
+
+    fn method_of<level l>(
+        &mut self,
+        witness: Concrete,
+        trait_id: ItemId,
+        index: u32,
+    ) -> Result<Callee, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types witness }
+        ensures { (Gives {l}) self.old.types self.new.types (CanCall {l}) result }
+    {
+        let count = or_fault(
+            self.types.argument_count(witness),
+            Fault::InvalidGenericArgument,
+        )?;
+        let found = self.impl_of(witness)?;
+        let is_whole = count == found.generics.parameter_count as usize;
+        require(
+            is_whole && found.trait_id == trait_id && (index as usize) < found.methods.len(),
+            Fault::UnknownMethod,
+        )?;
+
+        let (id, generic_args) = or_abort(self.types.method(witness, trait_id, index))?;
+        Ok(Callee { id, generic_args })
+    }
+
+    /// A table's witness, which has to be of this trait and have all of its arguments.
+    pub(crate) fn read_witness<level l>(
+        &mut self,
+        context: &Context,
+        table: Operand,
+        trait_id: ItemId,
+    ) -> Result<Concrete, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { (Gives {l}) self.old.types self.new.types (Owns {l}) result }
+    {
+        let witness = self.read_table(context, table)?;
+        let count = or_fault(
+            self.types.argument_count(witness),
+            Fault::InvalidGenericArgument,
+        )?;
+        let found = self.impl_of(witness)?;
+        let is_whole = count == found.generics.parameter_count as usize;
+        require(
+            is_whole && found.trait_id == trait_id,
+            Fault::InvalidGenericArgument,
+        )?;
+        Ok(witness)
+    }
+
+    pub(crate) fn read_generic<level l>(
+        &mut self,
+        context: &Context,
+        argument: GenericArg,
+    ) -> Result<Concrete, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { (Gives {l}) self.old.types self.new.types (Owns {l}) result }
+    {
+        match argument {
+            GenericArg::Known(index) => context.lookup(index),
+            GenericArg::FromTable(source) => self.read_table(context, source),
+            GenericArg::TablePart(source, index) => {
+                let witness = self.read_table(context, source)?;
+                self.part_of(witness, index)
+            }
+        }
+    }
+
+    /// A witness of `Any`.
+    pub(crate) fn read_any<level l>(
+        &mut self,
+        context: &Context,
+        argument: GenericArg,
+    ) -> Result<Concrete, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { (Gives {l}) self.old.types self.new.types (Owns {l}) result }
+    {
+        let witness = self.read_generic(context, argument)?;
+        let found = self.impl_of(witness)?;
+        require(
+            Some(found.trait_id) == self.program.any_trait(),
+            Fault::InvalidGenericArgument,
+        )?;
+        Ok(witness)
+    }
+
+    pub(crate) fn read_callee<level l>(
+        &mut self,
+        context: &Context,
+        target: &FunctionRef<'_>,
+    ) -> Result<Callee, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { (Gives {l}) self.old.types self.new.types (CanCall {l}) result }
+    {
+        match target {
+            FunctionRef::Function(id, arguments) => Ok(Callee {
+                id: *id,
+                generic_args: read_known(context, arguments)?,
+            }),
+            FunctionRef::Method(source, trait_id, index, arguments) => {
+                let witness = self.read_generic(context, *source)?;
+                let mut callee = self.method_of(witness, *trait_id, *index)?;
+                callee
+                    .generic_args
+                    .extend_from_slice(&read_known(context, arguments)?);
+                Ok(callee)
+            }
+            FunctionRef::Indirect(source) => {
+                let pointer = self.read_pointer(context, *source)?;
+                Ok(self.types.as_callee(pointer)?)
+            }
+            FunctionRef::IndirectC(source) => {
+                let pointer = self.read_pointer(context, *source)?;
+                Ok(self.types.as_c_callee(pointer)?)
+            }
+        }
+    }
+
+    /// Naming a field reads nothing, not even the enum's tag.
+    fn field_of<level l>(
+        &mut self,
+        place: TypedPointer,
+        variant: u32,
+        index: u64,
+    ) -> Result<TypedPointer, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types place.ty }
+        ensures { (Gives {l}) self.old.types self.new.types (λ known it. (Owns {l}) known it.ty) result }
+    {
+        self.layout(place.ty)?;
+        self.check_has_shape(place.ty)?;
+        let (offset, ty) = self
+            .types
+            .field(place.ty, variant, index)
+            .ok_or(Fault::IndexOutOfRange)?;
+        Ok(TypedPointer {
+            pointer: place.pointer.offset_by(offset)?,
+            ty,
+            ..place
+        })
+    }
+
+    fn element_of<level l>(
+        &mut self,
+        place: TypedPointer,
+        index: &Value,
+    ) -> Result<TypedPointer, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types place.ty }
+        ensures { (Gives {l}) self.old.types self.new.types (λ known it. (Owns {l}) known it.ty) result }
+    {
+        require(
+            matches!(self.types.view(place.ty), View::Array(..) | View::Simd(..)),
+            Fault::WrongType,
+        )?;
+        self.field_of(place, 0, index.as_usize()?)
+    }
+
+    fn further<level l>(
+        &mut self,
+        place: TypedPointer,
+        count: &Value,
+    ) -> Result<TypedPointer, Outcome>
+        logic l
+        requires { (Owns {l}) self.old.types place.ty }
+        ensures { (Gives {l}) self.old.types self.new.types (λ known it. (Owns {l}) known it.ty) result }
+    {
+        let &Value::Int(IntTy::U64 | IntTy::I64, count) = count else {
+            return Err(Outcome::Faulted(Fault::WrongType));
+        };
+        let size = Integer::natural(self.layout(place.ty)?.size());
+        Ok(TypedPointer {
+            pointer: place.pointer.moved_by(count.mul(size)),
+            ..place
+        })
+    }
+
+    fn project<level l>(
+        &mut self,
+        context: &Context,
+        place: TypedPointer,
+        projection: Projection,
+    ) -> Result<TypedPointer, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now × (Owns {l}) self.old.types place.ty }
+        ensures { (Gives {l}) self.old.types self.new.types (λ known it. (Owns {l}) known it.ty) result }
+    {
+        match projection {
+            Projection::Field(variant, index) => self.field_of(place, variant, index as u64),
+            Projection::Element(source) => {
+                let index = self.read(context, source)?;
+                self.element_of(place, &index)
+            }
+            Projection::Further(source) => {
+                let count = self.read(context, source)?;
+                self.further(place, &count)
+            }
+            Projection::Unaligned => Ok(TypedPointer {
+                is_unaligned: true,
+                ..place
+            }),
+        }
+    }
+
+    pub(crate) fn read_place<level l>(
+        &mut self,
+        context: &Context,
+        place: &Place<'_>,
+    ) -> Result<TypedPointer, Outcome>
+        logic l
+        requires { (Suits {l}) self.old.types context.now }
+        ensures { (Gives {l}) self.old.types self.new.types (λ known it. (Owns {l}) known it.ty) result }
+    {
+        let pointer = self.read_pointer(context, place.pointer)?;
+        let mut found = TypedPointer::new(pointer, context.concrete(place.ty)?);
+        for projection in place.projections.clone() {
+            found = self.project(context, found, projection)?;
+        }
+        Ok(found)
+    }
+}

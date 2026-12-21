@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a static's initializer is folded, on the typed body.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from Rattle.body.specs.Erasure use LangItems, erase, erase_arguments, term_index
+from Rattle.body.specs.Moves use same_place
+from Rattle.body.specs.Syntax use
+    Function, Operand, Rvalue, Statement, Variable, assign, borrow, borrow_static, call, cast,
+    constant, construct, copy, deref, drop, function, home_of, in_local, move, note, operand, read,
+    reborrow, repeat, return, root_of, scope, take, to_pointer, to_slice, to_table, type_of,
+    variable, write
+from Rattle.body.specs.Types use Ty
+from Rattle.lower.specs.Statics use Constructors, IsConstructor
+from RattleLanguage.Options use any, bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Constant, Constants, aggregate_constant, function_constant, next_constant, no_constants,
+    repeat_constant, scalar_constant, static_constant, table_constant
+from RattleLemmas.Quantifiers use All
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What each variable holds.
+abbrev pub Held : Type 0
+Held = List (Option Constant)
+
+abbrev pub held_by : Held → Variable → Option Constant
+held_by held x = bind (get_elem? held x) λ it. it
+
+abbrev pub after_use : Held → Operand → Held
+after_use held (move x) = set held x none
+after_use held _ = held
+
+abbrev pub emptied : Held → List Variable → Held
+emptied held [] = held
+emptied held (x ∷ rest) = emptied (set held x none) rest
+
+abbrev pub two : Constant → Constant → Constants
+two first second = next_constant first (next_constant second no_constants)
+
+mod _ (terms : List Mir.Term) where
+  abbrev pub IsNumber : Mir.TermIndex → ℕ → Type 0
+  IsNumber index n = get_elem? terms index ≡ some (Mir.const_term n)
+
+  abbrev pub HasLength : Mir.Ty → ℕ → Type 0
+  HasLength (Mir.generic index) n =
+      (element count : Mir.TermIndex) × (get_elem? terms index
+        ≡ some (Mir.array_term element count))
+      × IsNumber count n
+  HasLength _ _ = ⊥
+
+-- `terms` has one for each generic parameter too.
+mod _ (lang : LangItems) (library : Constructors) (f : Function) (terms : List Mir.Term) where
+  abbrev pub mir_ty : Ty → Mir.Ty
+  mir_ty = erase lang f.table
+
+  abbrev pub value_of : Held → Operand → Option Constant
+  value_of held (copy x) = held_by held x
+  value_of held (move x) = held_by held x
+  value_of _ (constant ty bits) = some (scalar_constant (mir_ty ty) bits)
+
+  abbrev pub Takes : Held → List Operand → Constants → (later : Held) → Type 0
+  Takes held [] fields later = (fields ≡ no_constants) × (later ≡ held)
+  Takes held (first ∷ rest) fields later =
+      (it : Constant) × (others : Constants) × (value_of held first ≡ some it)
+      × Takes (after_use held first) rest others later
+      × (fields ≡ next_constant it others)
+
+  -- Of those that move nothing.
+  abbrev pub Gives : Held → Ty → Rvalue → Constant → Type 0
+  Gives held _ (read (variable x)) it = held_by held x ≡ some it
+  Gives held _ (borrow _ (deref (variable x) _)) it = held_by held x ≡ some it
+  Gives _ ty (cast (constant _ bits)) it =
+      (mir_ty ty ≡ Mir.raw_pointer) × (it ≡ scalar_constant Mir.raw_pointer bits)
+  Gives _ _ (to_table witness _) it = it ≡ table_constant (term_index lang f.table witness)
+  Gives _ _ (to_pointer (function id arguments)) it =
+      it ≡ function_constant id (erase_arguments lang f.table arguments)
+  Gives _ _ (borrow_static id) it = it ≡ static_constant id 0
+  Gives held ty (reborrow (variable x)) it =
+      (own : Mir.Ty) × (first : Constant) × (second : Constant) × (home_of f x ≡ some in_local)
+      × (held_by held x ≡ some (aggregate_constant own 0 (two first second)))
+      × (it ≡ aggregate_constant (mir_ty ty) 0 (two first second))
+  Gives held ty (to_slice start count) it =
+      (first : Constant) × (n : ℕ) × (value_of held start ≡ some first)
+      × IsNumber terms (term_index lang f.table count) n
+      × (it ≡ aggregate_constant (mir_ty ty) 0 (two first (scalar_constant Mir.usize n)))
+  Gives _ _ _ _ = ⊥
+
+  abbrev pub Constructs : Held → Ty → (variant : ℕ) → List Operand → Constant → Held → Type 0
+  Constructs held ty variant operands it later =
+      (fields : Constants) × Takes held operands fields later
+      × (it ≡ aggregate_constant (mir_ty ty) variant fields)
+
+  -- An empty array leaves its operand alone.
+  abbrev pub Repeats : Held → Ty → Operand → Constant → (later : Held) → Type 0
+  Repeats held ty element it later =
+      (n : ℕ) × HasLength terms (mir_ty ty) n
+      × (((n ≡ 0) × (it ≡ aggregate_constant (mir_ty ty) 0 no_constants) × (later ≡ held))
+          ⊎ ((each : Constant) × (value_of held element ≡ some each)
+              × (it ≡ repeat_constant (mir_ty ty) n each)
+              × (later ≡ after_use held element)))
+
+  abbrev pub Evaluates : Held → Ty → Rvalue → Constant → (later : Held) → Type 0
+  Evaluates held _ (operand a) it later = (value_of held a ≡ some it) × (later ≡ after_use held a)
+  Evaluates held _ (take (variable x)) it later =
+      (held_by held x ≡ some it) × (later ≡ set held x none)
+  Evaluates held ty (construct variant operands) it later =
+      Constructs held ty variant operands it later
+  Evaluates held ty (repeat element _) it later = Repeats held ty element it later
+  Evaluates held ty other it later = Gives held ty other it × (later ≡ held)
+
+  pub record Assigns (held : Held) (x : Variable) (value : Rvalue) (later : Held) : Type 0 where
+    pub ty : Ty
+    pub has_type : type_of f (variable x) ≡ some ty
+    pub it : Constant
+    pub between : Held
+    pub evaluates : Evaluates held ty value it between
+    pub holds : later ≡ set between x (some it)
+
+  -- A scope's body follows it among the statements.
+  abbrev pub Steps : Held → Statement → (later : Held) → Type 0
+  Steps held (assign x value) later = Assigns held x value later
+  Steps held (write (variable x) value) later = Assigns held x (operand value) later
+  Steps held (call x callee operands) later =
+      IsConstructor lang library f x callee × Assigns held x (construct 0 operands) later
+  Steps held (scope xs _) later = later ≡ emptied held xs
+  Steps held (drop place _) later =
+      (any (same_place place) f.flagged ≡ true)
+      × (held_by held (root_of place) ≡ none)
+      × (later ≡ held)
+  Steps held (note _) later = later ≡ held
+  Steps _ _ _ = ⊥
+
+  abbrev pub Returns : Held → Statement → Constant → Type 0
+  Returns held (return value) it = value_of held value ≡ some it
+  Returns _ _ _ = ⊥
+
+  abbrev pub Folds : Held → List Statement → Constant → Type 0
+  Folds _ [] _ = ⊥
+  Folds held (first ∷ rest) it =
+      Returns held first it ⊎ ((later : Held) × Steps held first later × Folds later rest it)
+
+-- ## Naming no generic parameter
+
+mod _ (count : ℕ) where
+  abbrev pub IsPast : Mir.Ty → Type 0
+  IsPast (Mir.generic index) = count ≤ index
+  IsPast (Mir.array element _) = IsPast element
+  IsPast (Mir.simd lane _) = IsPast lane
+  IsPast (Mir.maybe_uninit inner) = IsPast inner
+  IsPast _ = Unit
+
+  abbrev pub ArePast : List Mir.TermIndex → Type 0
+  ArePast = All λ index. count ≤ index
+
+  abbrev pub IsClosedTerm : Mir.Term → Type 0
+  IsClosedTerm (Mir.type_term ty) = IsPast ty
+  IsClosedTerm (Mir.named_term _ indices) = ArePast indices
+  IsClosedTerm (Mir.impl_term _ indices) = ArePast indices
+  IsClosedTerm (Mir.const_term _) = Unit
+  IsClosedTerm (Mir.array_term element length) = (count ≤ element) × (count ≤ length)
+  IsClosedTerm (Mir.simd_term lane lanes) = (count ≤ lane) × (count ≤ lanes)
+  IsClosedTerm (Mir.part_term witness _) = count ≤ witness
+  IsClosedTerm (Mir.apply_term witness indices) = (count ≤ witness) × ArePast indices
+
+  abbrev mutual
+    pub IsClosed : Constant → Type 0
+    IsClosed (scalar_constant ty _) = IsPast ty
+    IsClosed (aggregate_constant ty _ fields) = IsPast ty × AreClosed fields
+    IsClosed (repeat_constant ty _ element) = IsPast ty × IsClosed element
+    IsClosed (function_constant _ indices) = ArePast indices
+    IsClosed (table_constant witness) = count ≤ witness
+    IsClosed (static_constant _ _) = Unit
+
+    pub AreClosed : Constants → Type 0
+    AreClosed no_constants = Unit
+    AreClosed (next_constant first rest) = IsClosed first × AreClosed rest

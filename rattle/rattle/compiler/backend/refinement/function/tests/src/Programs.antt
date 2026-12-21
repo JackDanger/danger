@@ -1,0 +1,366 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The functions that are hardest for a backend in a program with threads, IO and floats.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleDenotation.Intrinsics use as_callee
+from RattleDenotation.Operations use
+    Call, Op, atomic, atomic_store, call, on_memory, on_world, spawn, swap, system_call
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleFunction.Function use Implements
+from RattleFunction.Operations use calls_system, number, spawns
+from RattleFunction.Processor use Setting, spawn, system_call
+from RattleFunction.Proofs.Blocks use store_writes
+from RattleFunction.Proofs.Frame use stays_public
+from RattleFunction.Proofs.Moves use may_follow_shared, public_is_shared
+from RattleFunctionTests.Calls use calls_function, calls_routine
+from RattleFunctionTests.Goes use
+    Activation, FromTop, HasTree, IsLinked, IsPlacedAt, implements, reads_number
+from RattleFunctionTests.Rules use
+    after_store, branches, by_store, by_swap, finishes, given_well_formed, is_undefined,
+    loaded_encodes, loads, may_load, may_store, moves_by, opens, repeats, runs, stays_shared,
+    stores, unrolls, writes_atomically
+from RattleFunctionTests.Toy use
+    Instruction, PointsToCode, any_nan, call_address, call_register, constant, exchange, integer,
+    jump, jump_if_zero, move, no_arguments, nothing, one, r0, r1, r2, read_memory, reference,
+    return, three, toy, two, word_of, write_memory
+from RattleFunctionTests.Trees use
+    by_cases_on, does, if_some, integer_word, invokes, store_byte, takes_one, takes_two, unit_type,
+    when_some, with_no_slots, with_tree
+from RattleIeee.Float use binary64
+from RattleInstances.Thread use chooses
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use
+    Bytes, byte_provenance, digits, read_digits, read_provenance, same_provenance
+from RattleLanguage.Floats use some_nan
+from RattleLanguage.MemoryOp use load, store
+from RattleLanguage.Proofs.Floats use nans_are_choices
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use acquire_release, u64
+from RattleLanguage.Value use
+    Byte, Callee, Pointer, Provenance, Value, bool, byte, maybe_nan, no_provenance, ptr,
+    same_callee, to_function, unit
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use Node, choose, fault, op, ret, ω, ◌⊕◌
+from RattleTrees.Tree use generate, node, pure
+from native.Bool use all_below, eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Attempt : Type 0 where
+  retry succeeded broken : Attempt
+
+-- while held.swap(1) != 0 {}
+abbrev after_swap : Option ℕ → Attempt
+after_swap (some zero) = succeeded
+after_swap (some (suc _)) = retry
+after_swap none = broken
+
+abbrev locking : Pointer → Attempt → Node (Op ⊕ Call) Value Attempt
+locking held retry =
+    op (inl (on_world (atomic acquire_release (swap (digits 1 no_provenance)) held 4)))
+      λ old. after_swap (read_digits 4 old)
+locking _ succeeded = ret unit
+locking _ broken = fault
+
+abbrev lock : Value → Computation
+lock (ptr held) = generate (locking held) retry
+lock _ = node fault
+
+abbrev lock_code : List Instruction
+lock_code = [ constant r1 1, exchange 4 r0 r1, jump_if_zero r1 4, jump 0, return ]
+
+-- *value = 1; held.store(0, Release)
+abbrev pub unlock : Value → Value → Computation
+unlock (ptr value) (ptr held) = store_byte value 1 (
+    does (on_world (atomic acquire_release (atomic_store (digits 0 no_provenance)) held 4))
+      λ _. pure unit)
+unlock _ _ = node fault
+
+abbrev unlock_code : List Instruction
+unlock_code = [ constant r2 1, write_memory 1 r0 r2, constant r2 0, write_memory 4 r1 r2, return ]
+
+-- while write(buffer, 1) == 0 {}
+abbrev after_write : ℤ → Attempt
+after_write (pos zero) = retry
+after_write _ = succeeded
+
+abbrev writing : Pointer → Attempt → Node (Op ⊕ Call) Value Attempt
+writing buffer retry = op (inl (system_call "write" [ ptr buffer, number u64 1 ])) after_write
+writing _ succeeded = ret unit
+writing _ broken = fault
+
+abbrev write_all : Value → Computation
+write_all (ptr buffer) = generate (writing buffer) retry
+write_all _ = node fault
+
+abbrev write_code : List Instruction
+write_code =
+    [ move r2 r0, constant r1 1, call_address 60, jump_if_zero r0 5, return, move r0 r2, jump 0 ]
+
+abbrev starting : Pointer → Callee → Computation
+starting argument callee =
+    does (spawn (call callee [ ptr argument ] unit_type) 4096) λ started. pure (bool started)
+
+abbrev start_thread : Value → Value → Computation
+start_thread (ptr entry) (ptr argument) = if_some (as_callee (ptr entry)) (starting argument)
+start_thread _ _ = node fault
+
+abbrev spawn_code : List Instruction
+spawn_code = [ constant r2 4096, call_address 70, return ]
+
+-- (*task)()
+abbrev calling_loaded : Bytes → (target : ℕ) → Computation
+calling_loaded loaded target =
+    if_some (as_callee (ptr (record { address = target; provenance = read_provenance 8 loaded })))
+      λ callee. invokes callee [] pure
+
+abbrev run_task : Value → Computation
+run_task (ptr task) =
+    does (on_memory (load task 8 8))
+      λ loaded. if_some (read_digits 8 loaded) (calling_loaded loaded)
+run_task _ = node fault
+
+abbrev task_code : List Instruction
+task_code = [ read_memory 8 r0 r2, call_register r2, return ]
+
+-- As in MIR's `store`, the NaN gets its bits from a choice.
+abbrev store_nan : Value → Value → Computation
+store_nan (ptr place) (maybe_nan _ none) = node (
+    choose ω λ nans.
+      does (on_memory (store place 8 8 (digits (some_nan binary64 nans) no_provenance)))
+        λ _. pure unit)
+store_nan _ _ = node fault
+
+abbrev nan_code : List Instruction
+nan_code = [ write_memory 8 r0 r1, return ]
+
+callee_found : (pointer : Pointer) (callee : Callee)
+    → as_callee (ptr pointer) ≡ some callee
+    → pointer.provenance ≡ to_function pointer.address callee
+callee_found record { address = address; provenance = to_function origin own } callee found =
+    let (same_address, same_callee) = only_if_found (eqb address origin) own found in
+    ap₂ to_function (sym ((eqb-eq-true_iff address origin).0 same_address)) same_callee
+callee_found _ callee never = absurd (none-ne-some callee never)
+
+loaded_is_public :
+    (Describes : Provenance → Type 0) (memory : Memory) (test : Bool) (first : Byte) (actual : ℕ)
+    → Encodes Describes memory first actual
+    → IsPublic Describes memory (cond test (byte_provenance first) no_provenance)
+loaded_is_public _ _ true (byte _ _) _ encodes = encodes.1
+loaded_is_public _ _ _ _ _ _ = tt
+
+mod _ {setting : Setting} where
+  locks : (it : Activation lock_code setting 0 (takes_one lock)) → FromTop it
+  locks it _ _ _ _ memory _ _ (one (reference held is_public)) keeps =
+      unrolls (locking held) retry (
+        runs tt (
+          writes_atomically 1 by_swap keeps
+            (public_is_shared (PointsToCode setting.image) memory held is_public.1) omega refl
+            (λ _. (refl, refl))
+            λ old _ _ _ reads_old grown kept.
+              by_cases_on (read_digits 4 old) (λ found. generate (locking held) (after_swap found))
+                (elim [
+                  | none ↦ λ _. unrolls (locking held) broken is_undefined
+                  | some zero ↦ λ was_free.
+                      branches r1 4 refl true (ap (λ n. eqb n 0) (reads_old 0 was_free)) (
+                        unrolls (locking held) succeeded
+                          (runs tt (finishes held.address kept (λ _. refl) nothing (refl, refl))))
+                  | some (suc n) ↦ λ was_held.
+                      branches r1 4 refl false (grind_qf only (reads_old (suc n) was_held)) (
+                        runs tt (
+                          repeats {it = it} {arguments = [ ptr held ]} refl
+                            (one (
+                              reference held (refl,
+                                stays_public (PointsToCode setting.image) grown held.provenance
+                                  is_public.1)))
+                            kept))
+                ])))
+  locks _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+  unlocks : (it : Activation unlock_code setting 0 (takes_two unlock)) → FromTop it
+  unlocks it _ _ _ _ memory touched _
+        (two (reference value value_is_public) (reference held held_is_public)) keeps =
+      let is_shared =
+        public_is_shared (PointsToCode setting.image) memory value value_is_public.1 in
+      opens (
+        given_well_formed λ well_formed.
+          stores (may_follow_shared setting memory value is_shared) λ stored is_stored.
+            let (kept, grown, has) =
+              after_store it keeps well_formed value 1 1 1 stored is_shared omega is_stored in
+            let (id, _, points, _) =
+              store_writes memory value 1 1 (digits 1 no_provenance) stored omega is_stored in
+            runs tt (
+              runs
+                (λ i less. may_store setting stored touched value 1 id points.0 i less (has i less))
+                (runs tt (
+                  opens (
+                    writes_atomically 0 by_store kept
+                      (stays_shared grown held (
+                        public_is_shared (PointsToCode setting.image) memory held held_is_public.1))
+                      omega refl (λ _. (refl, refl))
+                      λ _ _ _ _ _ _ released. opens (
+                        runs tt
+                          (finishes value.address released (λ _. refl) nothing (refl, refl))))))))
+  unlocks _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+  writes_all :
+      setting.image.entry (system_call "write") ≡ some 60
+      → (it : Activation write_code setting 0 (takes_one write_all)) → FromTop it
+  writes_all has_write it _ _ _ _ _ _ _ (one (reference buffer is_public)) keeps =
+      unrolls (writing buffer) retry (
+        runs tt (
+          runs tt (
+            runs tt (
+              calls_routine
+                (with_no_slots keeps (two (reference buffer is_public) (integer {ty = u64} (pos 1)))
+                  (refl, omega))
+                calls_system has_write
+                λ answer word after _ represents grown kept _.
+                  by_cases_on answer (λ count. generate (writing buffer) (after_write count))
+                    (elim [
+                      | pos zero ↦ λ same.
+                          branches r0 5 refl true
+                            (ap (λ n. eqb n 0) (integer_word represents ∙ ap word_of same))
+                            (runs tt (
+                              runs tt (
+                                repeats {it = it} {arguments = [ ptr buffer ]} refl
+                                  (one (
+                                    reference buffer (refl,
+                                      stays_public (PointsToCode setting.image) grown
+                                        buffer.provenance is_public.1)))
+                                  kept)))
+                      | pos (suc n) ↦ λ same.
+                          branches r0 5 refl false
+                            (grind_qf only (integer_word represents ∙ ap word_of same))
+                            (unrolls (writing buffer) succeeded
+                              (runs tt (finishes word kept (λ _. refl) nothing (refl, refl))))
+                      | negsuc n ↦ λ same.
+                          branches r0 5 refl false
+                            (grind_qf only (integer_word represents ∙ ap word_of same))
+                            (unrolls (writing buffer) succeeded
+                              (runs tt (finishes word kept (λ _. refl) nothing (refl, refl))))
+                    ])))))
+  writes_all _ _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+  starts_thread :
+      setting.image.entry spawn ≡ some 70
+      → (it : Activation spawn_code setting 0 (takes_two start_thread)) → FromTop it
+  starts_thread has_spawn it _ _ _ _ memory _ _
+        (two (reference entry entry_is_public) (reference argument is_public)) keeps =
+      when_some (as_callee (ptr entry)) (starting argument) λ callee found.
+        let to_code : Pointer = record {
+          address = entry.address;
+          provenance = to_function entry.address callee;
+        } in
+        let is_code =
+          subst (IsPublic (PointsToCode setting.image) memory) (callee_found entry callee found)
+            entry_is_public.1 in
+        opens (
+          runs tt (
+            runs tt (
+              calls_routine
+                (with_no_slots keeps
+                  (three (reference to_code (refl, is_code)) (reference argument is_public)
+                    (integer {ty = u64} (pos 4096)))
+                  (refl, omega))
+                (spawns {asked = 4096}) has_spawn
+                λ _ word _ _ represents _ kept _.
+                  opens (runs tt (finishes word kept (λ _. refl) represents (refl, refl))))))
+  starts_thread _ _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+  runs_task : (it : Activation task_code setting 0 (takes_one run_task)) → FromTop it
+  runs_task it _ _ _ _ memory touched bytes (one (reference task is_public)) keeps =
+      let is_shared = public_is_shared (PointsToCode setting.image) memory task is_public.1 in
+      opens (
+        loads (may_follow_shared setting memory task is_shared) λ loaded is_loaded.
+          when_some (read_digits 8 loaded) (calling_loaded loaded) λ target is_number.
+            let pointer : Pointer = record {
+              address = target;
+              provenance = read_provenance 8 loaded;
+            } in
+            let encodes =
+              loaded_encodes (PointsToCode setting.image) memory bytes task 8 8 loaded keeps.agree
+                is_shared is_loaded in
+            let same_address =
+              reads_number (PointsToCode setting.image) memory 8 target loaded
+                (λ i. bytes (task.address + i)) encodes is_number in
+            when_some (as_callee (ptr pointer)) (λ callee. invokes callee [] pure)
+              λ callee found.
+                let is_code =
+                  subst (IsPublic (PointsToCode setting.image) memory)
+                    (callee_found pointer callee found)
+                    (loaded_is_public (PointsToCode setting.image) memory
+                      (all_below 8 λ i.
+                        same_provenance (byte_provenance (loaded i)) (byte_provenance (loaded 0)))
+                      (loaded 0) (bytes (task.address + 0)) (encodes 0 omega)) in
+                runs (may_load setting memory touched task 8 8 loaded is_shared is_loaded) (
+                  runs tt (
+                    opens (
+                      calls_function (with_no_slots keeps no_arguments (refl, omega))
+                        (is_code unit_type ∙ ap some (sym same_address))
+                        λ _ _ word _ _ represents _ kept _.
+                          opens
+                            (runs tt (finishes word kept (λ _. refl) represents (refl, refl)))))))
+  runs_task _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+  stores_nan : (it : Activation nan_code setting 0 (takes_two store_nan)) → FromTop it
+  stores_nan it _ _ _ _ memory touched _
+        (two (reference place is_public) (any_nan bits fits is_nan)) keeps =
+      let is_shared = public_is_shared (PointsToCode setting.image) memory place is_public.1 in
+      opens (
+        moves_by (chooses ω _ _ bits) (
+          with_tree
+            (ap
+              (λ chosen.
+                does (on_memory (store place 8 8 (digits chosen no_provenance))) λ _. pure unit)
+              (sym (nans_are_choices binary64 bits fits is_nan)))
+            (opens (
+              given_well_formed λ well_formed.
+                stores (may_follow_shared setting memory place is_shared) λ stored is_stored.
+                  let (kept, _, has) =
+                    after_store it keeps well_formed place 8 8 bits stored is_shared omega
+                      is_stored in
+                  let (id, _, points, _) =
+                    store_writes memory place 8 8 (digits bits no_provenance) stored omega
+                      is_stored in
+                  runs
+                    (λ i less.
+                      may_store setting stored touched place 8 id points.0 i less (has i less))
+                    (opens
+                      (runs tt (finishes place.address kept (λ _. refl) nothing (refl, refl))))))))
+  stores_nan _ _ _ _ _ _ _ _ _ _ = opens is_undefined
+
+mod _ {setting : Setting} (is_linked : IsLinked setting) (is_placed : IsPlacedAt setting 0 0) where
+  pub a_spin_lock : HasTree setting 0 (takes_one lock) → Implements (toy lock_code) setting 0
+  a_spin_lock has_tree = implements (takes_one lock) is_linked is_placed has_tree locks
+
+  pub an_unlock : HasTree setting 0 (takes_two unlock) → Implements (toy unlock_code) setting 0
+  an_unlock has_tree = implements (takes_two unlock) is_linked is_placed has_tree unlocks
+
+  pub a_write_loop :
+      HasTree setting 0 (takes_one write_all)
+      → setting.image.entry (system_call "write") ≡ some 60
+      → Implements (toy write_code) setting 0
+  a_write_loop has_tree has_write =
+      implements (takes_one write_all) is_linked is_placed has_tree (writes_all has_write)
+
+  pub a_spawn :
+      HasTree setting 0 (takes_two start_thread)
+      → setting.image.entry spawn ≡ some 70
+      → Implements (toy spawn_code) setting 0
+  a_spawn has_tree has_spawn =
+      implements (takes_two start_thread) is_linked is_placed has_tree (starts_thread has_spawn)
+
+  pub a_call_through_memory :
+      HasTree setting 0 (takes_one run_task) → Implements (toy task_code) setting 0
+  a_call_through_memory has_tree =
+      implements (takes_one run_task) is_linked is_placed has_tree runs_task
+
+  pub a_stored_nan : HasTree setting 0 (takes_two store_nan) → Implements (toy nan_code) setting 0
+  a_stored_nan has_tree = implements (takes_two store_nan) is_linked is_placed has_tree stores_nan

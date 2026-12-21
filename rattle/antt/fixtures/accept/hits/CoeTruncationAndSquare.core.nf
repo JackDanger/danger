@@ -1,0 +1,1 @@
+λ F x y. λ (i : 𝕀). hcom 1 0 (Trunc (F 1)) [i = 0 ↦ y'. coe y' 1 (z. Trunc (F z)) (coe 0 y' (z. Trunc (F z)) x) | i = 1 ↦ y'. coe y' 1 (z. Trunc (F z)) (coe 0 y' (z. Trunc (F z)) y)] (squash (F 1) (coe 0 1 (z. Trunc (F z)) x) (coe 0 1 (z. Trunc (F z)) y) i)

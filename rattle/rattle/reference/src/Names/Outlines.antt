@@ -1,0 +1,205 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a path or a declaration says, before any name in it is looked up.
+
+from Rattle.body.specs.Types use Access
+use Rattle.syntax.specs.Ast as Syntax
+from Rattle.syntax.specs.Ast use Ast, Sort, name_path
+from RattleReference.Macros.Hygiene use unmarked
+from RattleReference.Names.Items use Form, Generic, Item, bare, braced, positional
+from RattleReference.Prelude use
+    Bool, List, Option, Result, Text, [], any, false, flat_map, invalid, is_empty, length, list_of,
+    map, maybe_of, none, not, pure, require, same_text, skip, some, spells, text, true,
+    try_flat_map, try_map, undecided, unwrap_or, without, if◌then◌else◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌,
+    ◌||◌, ◌∷◌
+
+pub record Segment : Type 0 where
+  pub name : Text
+  pub arguments : List (Ast Sort.argument)  -- types, constants and levels
+  pub equations : List (Text × Ast Sort.type)
+
+abbrev pub bare_segment : Text → Segment
+bare_segment name = record { name = name; arguments = []; equations = [] }
+
+abbrev pub is_bare : Segment → Bool
+is_bare it = is_empty it.arguments && is_empty it.equations
+
+abbrev pub no_arguments : Segment → Result Unit
+no_arguments it = require (is_bare it) "too many generic arguments"
+
+abbrev with_arguments : Text → List (Ast Sort.argument) → Segment
+with_arguments name [] = bare_segment name
+with_arguments name (first ∷ rest) =
+    let later = with_arguments name rest in
+    elim first [
+      | Ast.lifetime_argument _ ↦ later
+      | Ast.associated_type member type ↦ record later {
+        equations = (member, type) ∷ later.equations;
+      }
+      | other ↦ record later { arguments = other ∷ later.arguments }
+    ]
+
+abbrev pub or_unit : Ast (Sort.maybe Sort.type) → Ast Sort.type
+or_unit output = unwrap_or (maybe_of output) (Ast.tuple_type Ast.nil)
+
+-- `Fn(A, B) -> C` is `Fn<(A, B), Output = C>`.
+abbrev arrow_segment : Text → Ast (Sort.many Sort.type) → Ast (Sort.maybe Sort.type) → Segment
+arrow_segment name inputs output = record {
+  name = name;
+  arguments = [ Ast.type_argument (Ast.tuple_type inputs) ];
+  equations = [ (text "Output", or_unit output) ];
+}
+
+abbrev pub segment_of : Ast Sort.segment → Segment
+segment_of (Ast.plain_segment name arguments) = with_arguments (unmarked name) (list_of arguments)
+segment_of (Ast.fn_segment name inputs output) = arrow_segment name inputs output
+segment_of (Ast.level_fn_segment name _ inputs output) = arrow_segment name inputs output
+segment_of Ast.malformed = bare_segment []
+
+abbrev pub unqualified : Ast Sort.path → List Segment
+unqualified (Ast.plain_path segments) = map segment_of (list_of segments)
+unqualified _ = []
+
+pub data Start : Type 0 where
+  from_here : Start
+  from_type : Ast Sort.type → Start  -- `<T>::`
+  from_trait : Ast Sort.type → Ast Sort.path → Start  -- `<T as Trait>::`
+
+abbrev pub Path : Type 0
+Path = Start × List Segment
+
+abbrev pub path_of : Ast Sort.path → Path
+path_of (Ast.qualified_path type trait segments) = elim (maybe_of trait) [
+  | some path ↦ (from_trait type path, map segment_of (list_of segments))
+  | none ↦ (from_type type, map segment_of (list_of segments))
+]
+path_of other = (from_here, unqualified other)
+
+-- The name that is a whole path.
+abbrev pub lone : Ast Sort.path → Option Text
+lone (Ast.plain_path (Ast.cons (Ast.plain_segment name Ast.nil) Ast.nil)) = some name
+lone _ = none
+
+abbrev pub is_just : (name : Text) → Ast Sort.path → Bool
+is_just name path = elim (lone path) [ some other ↦ same_text name (unmarked other) | none ↦ false ]
+
+-- A level means nothing in MIR.
+abbrev pub terms_of : (here : Item) → Segment → List (Ast Sort.argument)
+terms_of here segment = without is_level segment.arguments
+  where
+    is_level : Ast Sort.argument → Bool
+    is_level (Ast.type_argument (Ast.named_type path)) =
+        any (λ level. is_just level path) here.generics.levels
+    is_level _ = false
+
+-- Its name, generics and `where` clauses. A trait's supertraits are bounds on `Self`.
+abbrev pub heading :
+    Ast Sort.declaration → Text × List (Ast Sort.generic) × List (Ast Sort.predicate)
+heading = elim [
+  | Ast.function_item _ name generics _ _ clauses _ _ ↦ (name, list_of generics, list_of clauses)
+  | Ast.struct_item name generics clauses _ ↦ (name, list_of generics, list_of clauses)
+  | Ast.enum_item name generics clauses _ ↦ (name, list_of generics, list_of clauses)
+  | Ast.trait_item name generics supertraits clauses _ ↦
+      let self = Ast.type_parameter Ast.nil (text "Self") supertraits Ast.none in
+      (name, self ∷ list_of generics, list_of clauses)
+  | Ast.impl_item generics _ _ _ _ clauses _ ↦ ([], list_of generics, list_of clauses)
+  | Ast.type_alias name generics _ _ _ _ ↦ (name, list_of generics, [])
+  | Ast.const_item name _ _ ↦ (name, [], [])
+  | Ast.static_item _ name _ _ ↦ (name, [], [])
+  | Ast.macro_rules name _ ↦ (name, [], [])
+  | Ast.module_item name _ ↦ (name, [], [])
+  | _ ↦ ([], [], [])
+]
+
+abbrev pub parameters_of : Ast Sort.declaration → List Generic
+parameters_of syntax = flat_map parameter (heading syntax).1
+  where
+    parameter : Ast Sort.generic → List Generic
+    parameter (Ast.type_parameter _ name _ default) =
+        [ record { name = name; is_const = false; default = maybe_of default } ]
+    parameter (Ast.const_parameter _ name _ _) =
+        [ record { name = name; is_const = true; default = none } ]
+    parameter _ = []
+
+abbrev pub levels_of : Ast Sort.declaration → List Text
+levels_of syntax =
+    flat_map (elim [ Ast.level_parameter _ name ↦ [ unmarked name ] | _ ↦ [] ]) (heading syntax).1
+
+-- The same as `terms_of`, where the target is known. Its levels come first, all or none. A number
+-- or `_` is one unless it could be meant for a parameter.
+abbrev pub terms_for :
+    (here target : Item) (needed : List Generic) → Segment → List (Ast Sort.argument)
+terms_for here target needed segment =
+    let count = length (levels_of target.syntax) in
+    let has_levels : Bool = elim segment.arguments [
+      | Ast.type_argument _ ∷ _ ↦
+          not (length (terms_of here segment) == length segment.arguments)
+      | _ ↦ not (any (λ (it : Generic). it.is_const) needed)
+    ] in
+    if has_levels || length segment.arguments == count + length needed
+    then skip count segment.arguments
+    else segment.arguments
+
+abbrev is_bound : Ast Sort.argument → Bool
+is_bound (Ast.associated_bound _ _) = true
+is_bound _ = false
+
+abbrev has_inner_bound : Ast Sort.path → Bool
+has_inner_bound path = any (λ it. any is_bound it.arguments) (unqualified path)
+
+abbrev pub traits_of : Ast (Sort.many Sort.bound) → Result (List (Ast Sort.path))
+traits_of bounds = try_flat_map (list_of bounds) (elim [
+  | Ast.lifetime_bound _ ↦ pure []
+  | Ast.trait_bound false _ path ↦
+      if has_inner_bound path then undecided "a bound on an associated type" else pure [ path ]
+  | _ ↦ invalid "no bound is optional"
+])
+
+abbrev pub Bounded : Type 0
+Bounded = Ast Sort.type × Ast (Sort.many Sort.bound)
+
+abbrev pub written_bounds : Ast Sort.declaration → List Bounded
+written_bounds syntax = flat_map inline (heading syntax).1 ++ flat_map clause (heading syntax).2
+  where
+    inline : Ast Sort.generic → List Bounded
+    inline (Ast.type_parameter _ name bounds _) = [ (Ast.named_type (name_path name), bounds) ]
+    inline _ = []
+
+    clause : Ast Sort.predicate → List Bounded
+    clause (Ast.bounded _ (Ast.type_argument type) bounds) = [ (type, bounds) ]
+    clause _ = []
+
+-- The traits that an item writes for a type parameter or `Self`. An impl's own is one of `Self`'s.
+abbrev pub traits_on : (subject : Text) → Ast Sort.declaration → Result (List (Ast Sort.path))
+traits_on subject syntax = elim syntax [
+  | Ast.impl_item _ _ (Ast.some trait) _ _ _ _ ↦
+      if spells "Self" subject then pure [ trait ] else in_bounds
+  | _ ↦ in_bounds
+]
+  where
+    if_on_subject : Bounded → Result (List (Ast Sort.path))
+    if_on_subject (Ast.named_type path, bounds) =
+        if is_just subject path then traits_of bounds else pure []
+    if_on_subject _ = pure []
+
+    in_bounds : Result (List (Ast Sort.path))
+    in_bounds = try_flat_map (written_bounds syntax) if_on_subject
+
+abbrev pub fields_of : Ast Sort.fields → Form × List (Ast Sort.field_def)
+fields_of (Ast.tuple_fields fields) = (positional, list_of fields)
+fields_of (Ast.named_fields fields) = (braced, list_of fields)
+fields_of _ = (bare, [])
+
+abbrev pub written_variants : Ast Sort.declaration → Result (List (Text × Ast Sort.fields))
+written_variants (Ast.enum_item _ _ _ variants) = try_map (list_of variants) (elim [
+  | Ast.variant_named _ name fields _ ↦ pure (name, fields)
+  | _ ↦ invalid "a syntax error"
+])
+written_variants _ = pure []
+
+abbrev pub access_of : Syntax.Access → Result Access
+access_of record { is_pinned = false; is_mutable = false } = pure Access.shared
+access_of record { is_pinned = false; is_mutable = true } = pure Access.unique
+access_of record { is_pinned = true; is_mutable = true } = pure Access.pinned
+access_of _ = invalid "&pin needs mut"

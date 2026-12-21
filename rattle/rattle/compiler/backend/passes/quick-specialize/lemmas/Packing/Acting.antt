@@ -1,0 +1,411 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The other rows that have no body.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌≤◌
+from Rattle.mir.specs.Bodies use Body, append
+from Rattle.mir.specs.Meaning use operand_of, project, ty_of
+from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Projection as Projection, ty-Ty as Ty
+from Rattle.specializer.specs.Internal.Homes use IsRowAt, usage_at
+from Rattle.specializer.specs.Internal.Packing use
+    AreBefore, GivesLocal, Goes, GoesOnTerms, HasPlace, IsDepthOf, IsLaid, IsOperandFor, IsUnderWay,
+    Job, Lasts, State, WritesPlace, mark, packing_at, state
+from Rattle.specializer.specs.Internal.Tables use instruction_of, names_place, op_of
+from Rattle.specializer.specs.Internal.Terms.Steps use Steps
+from Rattle.specializer.specs.Lemmas.Packing.Going use keeps_then, never, passes, so, stays, then
+from Rattle.specializer.specs.Lemmas.Packing.Places use address_has_place, plain_address
+from Rattle.specializer.specs.Lemmas.Packing.Typing use is_operand
+from Rattle.specializer.specs.Lemmas.Packing.Values use IsHere, Part, acts_here, value_row
+from Rattle.specializer.specs.Lemmas.Sweep.Rows use Flags, flags_tell
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, code-Instruction as Instruction, code-Op as Own-Op, pack-homes-Usage as Usage
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases
+use Rattle.specializer_passes.specs.Packing as New
+from Rattle.specializer_passes.specs.Packing use Packing, gives_value, is_access
+use RattleLanguage.Syntax as Mir
+from RattleLists.Elements use or_is
+use RattleSpecializer.Code as Theory
+from RattleSpecializer.Code use Op, is_address
+use RattleSpecializer.Meaning as Old
+from RattleSpecializer.Meaning use Frame, at, variable
+from native.Bool use eqb
+from native.List use set
+from std.Bool use false, false≢true, true, true≢false
+from std.List use List, [], reverse
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub append_nothing : (body : Mir.Body) → body ≡ append body Mir.skip
+append_nothing Mir.skip = refl
+append_nothing (Mir.seq first rest) = ap (Mir.seq first) (append_nothing rest)
+
+pub only_address : (op : Own-Op)
+    → ¬ (op ≡ Own-Op.Load) × ¬ (op ≡ Own-Op.VariantAt) × ¬ (op ≡ Own-Op.Store)
+    → is_access (op_of op) ≡ true
+    → is_address (op_of op) ≡ true
+only_address Own-Op.Load never _ = absurd (never.0 refl)
+only_address Own-Op.VariantAt never _ = absurd (never.1 refl)
+only_address Own-Op.Store never _ = absurd (never.2 refl)
+only_address _ _ access = access
+
+abbrev pub Adds : (before after : Mir.Body) → Mir.Statement → Type 0
+Adds before after it = after ≡ append before (Mir.seq it Mir.skip)
+
+mod _ (store : Store) (code : Code) (row : Instruction) (own : ℕ) (targets : List ℕ)
+    (before after : Mir.Body) where
+  abbrev pub Row : (old new : State) (Is : Type 0) → Type 1
+  Row old new Is =
+      Goes store code (mark own own) (mark (suc own) (suc own)) old new
+        (λ it. (IsRowAt it own row × (it.parameter_count ≤ own) × Is) × AreBefore own targets)
+        λ it.
+          (first : Mir.Body) × (after ≡ append before first)
+          × New.Packs it own targets (op_of row.op) first
+
+  pub of_kind : {old new : State} {Is Was : Type 0} → Row old new Was → (Is → Was) → Row old new Is
+  of_kind it kind =
+      so it (λ _ _ ((is, inside, p), around). ((is, inside, kind p), around)) λ _ _ _ _ _ r. r
+
+  -- From what the row's operation packs to.
+  pub as_row : {old new : State} {Is : Type 0} (op : Op) (first : Mir.Body)
+      → (Is → op_of row.op ≡ op)
+      → after ≡ append before first
+      → Goes store code
+          (mark own own)
+          (mark (suc own) (suc own))
+          old new
+          (λ it. IsHere store code row own op it × AreBefore own targets)
+          (λ it. New.Packs it own targets op first)
+      → Row old new Is
+  as_row _ first kind added it =
+      so it (λ _ _ ((is, inside, p), around). ((is, inside, kind p), around))
+        λ job _ ((_, _, p), _) final _ packs. (first, added,
+          subst (λ o. New.Packs (packing_at job final) own targets o first) (sym (kind p)) packs)
+
+  abbrev pub At : Op → Frame → Type 0
+  At op it = IsHere store code row own op it × AreBefore own targets
+
+  pub ends_row : {old new : State} {R : Packing → Type 0} (op : Op) (housed : ℕ)
+      → ¬ (op ≡ Op.call)
+      → housed ≤ suc own
+      → Goes store code (mark own own) (mark housed own) old new (At op) R
+      → Goes store code (mark own own) (mark (suc own) (suc own)) old new (At op) R
+  ends_row {new} op housed no_call order it =
+      let last : Goes store code (mark housed own) (mark (suc own) (suc own)) new new (At op)
+          λ _. Unit =
+        passes housed own λ _ (here, _). (order,
+          λ p. no_call (sym (ap (λ (i : Theory.Instruction). i.op) here.0.is ∙ here.2) ∙ p)) in
+      so (then it last λ _ _ p _. p) (λ _ _ p. p) λ _ _ _ _ _ r. r.0
+
+  pub still_row : {it : State} {Is : Type 0} (op : Op) (first : Mir.Body)
+      → op_of row.op ≡ op
+      → ¬ (op ≡ Op.call)
+      → after ≡ append before first
+      → ((job : Job store code)
+          → IsUnderWay job it (mark own own)
+          → IsHere store code row own op job.frame × AreBefore own targets
+          → (final : State) → Lasts own it final
+          → New.Packs (packing_at job final) own targets op first)
+      → Row it it Is
+  still_row op first kind no_call added packs =
+      as_row op first (λ _. kind) added (ends_row op own no_call omega (stays packs))
+
+  is_variable : (job : Job store code) (number : ℕ)
+      → code.parameter_count + number ≡ variable job.frame number
+  is_variable job _ = omega job.is_frame.counts.0
+
+  folded : (op : Op) (packing : Packing)
+      → is_address op ≡ true
+      → packing.homes.folds own ≡ true
+      → New.Packs packing own targets op Mir.skip
+  folded Op.field _ _ folds = inl (folds, refl)
+  folded Op.element _ _ folds = inl (folds, refl)
+  folded Op.further _ _ folds = inl (folds, refl)
+  folded _ _ p _ = absurd (false≢true p)
+
+  addresses : (op : Op) (it : Packing) (first : Mir.Body)
+      → is_address op ≡ true
+      → New.Addresses it own first
+      → New.Packs it own targets op first
+  addresses Op.field _ _ _ found = found
+  addresses Op.element _ _ _ found = found
+  addresses Op.further _ _ _ found = found
+  addresses _ _ _ p _ = absurd (false≢true p)
+
+  gives_address : (op : Op) → is_address op ≡ true → gives_value op ≡ true
+  gives_address Op.field _ = refl
+  gives_address Op.element _ = refl
+  gives_address Op.further _ = refl
+  gives_address _ p = absurd (false≢true p)
+
+  mod _ {it : State} {Is : Type 0} where
+    pub exit_row : (scopes : List ℕ) (depth : ℕ)
+        → targets ≡ reverse scopes
+        → op_of row.op ≡ Op.exit
+        → IsDepthOf scopes row.c depth
+        → Adds before after (Mir.exit depth)
+        → Row it it Is
+    exit_row _ _ same kind is_depth added =
+        still_row Op.exit _ kind (λ p. cc only p) added
+          λ _ _ (here, around) _ _ other found.
+            rw (is_depth own other (rw (← same) around) (rw (same, here.0.is) at found))
+
+    pub return_row : (a : Operand)
+        → op_of row.op ≡ Op.return
+        → IsOperandFor store it.values row.a a
+        → Adds before after (Mir.return (operand_of a))
+        → Row it it Is
+    return_row _ kind read added =
+        still_row Op.return _ kind (λ p. cc only p) added
+          λ job way (here, _) final lasts.
+            (_, rw here.0.is (is_operand job way final lasts own omega read), refl)
+
+    pub set_row : (a : Operand) (first : Mir.Body)
+        → op_of row.op ≡ Op.set
+        → IsOperandFor store it.values row.a a
+        → let x = code.parameter_count + row.c in
+          ((operand_of a ≡ Mir.copy x) × (first ≡ Mir.skip))
+            ⊎ (¬ (operand_of a ≡ Mir.copy x)
+                × (first ≡ Mir.seq (Mir.assign x (Mir.operand (operand_of a))) Mir.skip))
+          → after ≡ append before first
+          → Row it it Is
+    set_row a first kind read how added =
+        still_row Op.set first kind (λ p. cc only p) added
+          λ job way (here, _) final lasts.
+            let x = is_variable job row.c in
+            (operand_of a, rw here.0.is (is_operand job way final lasts own omega read),
+              rw (here.0.is, ← x) how)
+
+    pub folded_row : (usage : Usage)
+        → ¬ (op_of row.op ≡ Op.call)
+        → usage ≡ usage_at it.values own
+        → usage.is_folded ≡ true
+        → after ≡ before
+        → Row it it Is
+    folded_row _ no_call found folds same =
+        still_row _ Mir.skip refl no_call (same ∙ append_nothing _) λ job way (here, _) final lasts.
+          let is_folded = ap (λ (u : Usage). u.is_folded) (sym found) ∙ folds in
+          folded _ (packing_at job final) (rw here.0.is at (way.lives.is_address own is_folded))
+            (lasts.folds own ∙ is_folded)
+
+  pub get_row :
+      {terms later : Terms} {graph : Graph} {values more : List Usage} {locals all : List Ty}
+      {Is : Type 0} (target : ℕ) (first : Mir.Body)
+      → op_of row.op ≡ Op.get
+      → GivesLocal terms later values more locals all own row.ty target
+      → let x = code.parameter_count + row.c in
+        ((target ≡ x) × (first ≡ Mir.skip))
+          ⊎ (¬ (target ≡ x)
+              × (first ≡ Mir.seq (Mir.assign target (Mir.operand (Mir.copy x))) Mir.skip))
+        → after ≡ append before first
+        → Row (state terms graph values locals) (state later graph more all) Is
+  get_row {later} {graph} {more} {all} target first kind local how added =
+      let x = code.parameter_count + row.c in
+      let named : Part store code row own (state later graph more all) (state later graph more all)
+          (λ it. (e : Mir.Rvalue) × Old.Computes it (instruction_of row) Op.get e)
+          λ it. x ≡ variable it.old row.c =
+        stays λ job _ _ _ _. is_variable job row.c in
+      as_row Op.get first (λ _. kind) added
+        (so
+          (value_row store code row own Op.get refl target (Mir.operand (Mir.copy x)) local named
+            λ _ is same. rw (is, same))
+          (λ _ _ p. p.0)
+          λ job _ _ _ _ (home, (e, copies, housed, made)).
+            let is_x : x ≡ variable job.frame (at job.frame own).c = cc only (copies, made) in
+            elim how [
+              | inl (same, empty) ↦ inl (sym home ∙ same ∙ is_x, housed.0, empty)
+              | inr (differs, added_one) ↦
+                  inr (λ p. differs (home ∙ p ∙ sym is_x), (e, copies, housed, added_one ∙ made))
+            ])
+
+  -- ## Places
+
+  mod _ {terms later : Terms} (graph : Graph) {values : List Usage} (locals : List Ty)
+      (steps : List Projection) (root : Operand × Ty)
+      (usage : (usage_at values own).is_folded ≡ false)
+      (placed : GoesOnTerms store code values terms later
+        (λ it. HasPlace it row)
+        (WritesPlace [] steps row root)) where
+    abbrev place : Mir.Place
+    place = project (Mir.deref (operand_of root.0) (ty_of root.1)) steps
+
+    abbrev Placed : Op → (Packing → Type 0) → Type 1
+    Placed op =
+        Goes store code (mark own own) (mark own own) (state terms graph values locals)
+          (state later graph values locals)
+          λ it. IsHere store code row own op it × AreBefore own targets
+
+    points : (op : Op)
+        → is_address op ≡ false
+        → ((job : Job store code)
+            → IsHere store code row own op job.frame
+            → (base : Mir.Place) × Old.PointsTo job.frame row.a row.c base)
+        → Placed op λ it. New.PointsTo it own row.a row.c place
+    points _ other base =
+        so (placed graph locals own _)
+          (λ job _ (here, _). (omega, (base job here,
+            λ p. absurd (true≢false (sym p ∙ ap is_address here.2 ∙ other)))))
+          λ _ _ (here, _) _ _ (_, found). rw (here.2, other) at (found refl)
+
+    pub store_row : {Is : Type 0} (a : Operand)
+        → op_of row.op ≡ Op.store
+        → IsOperandFor store values row.b a
+        → Adds before after (Mir.store (Old.aligned_as (eqb row.ty 0) place) (operand_of a))
+        → Row (state terms graph values locals) (state later graph values locals) Is
+    store_row _ kind read added =
+        let first = points Op.store refl λ job here.
+          let (_, (base, _, _, found, _)) = acts_here store code row own job Op.store here refl in
+          (base, rw here.0.is at found) in
+        as_row Op.store _ (λ _. kind) added
+          (so (ends_row Op.store own (λ p. cc only p) omega first) (λ _ _ p. p)
+            λ job way (here, _) final lasts found.
+              rw here.0.is (_, _, found, is_operand job way final lasts own omega read, refl))
+
+    mod _ {last : Terms} {more : List Usage} {all : List Ty} (target : ℕ) where
+      then_local : {R : Packing → Type 0} (op : Op) (term : ℕ)
+          → ¬ (op ≡ Op.call)
+          → Placed op R
+          → GivesLocal later last values more locals all own term target
+          → ((job : Job store code)
+              → IsUnderWay job (state later graph values locals) (mark own own)
+              → IsHere store code row own op job.frame
+              → IsLaid job.frame term × (gives_value (at job.frame own).op ≡ true))
+          → Goes store code
+              (mark own own)
+              (mark (suc own) (suc own))
+              (state terms graph values locals)
+              (state last graph more all)
+              (At op)
+              λ it.
+                R it
+                × ((target ≡ it.homes.home own) × New.HasHome it own (it.old.reading.value term))
+      then_local op _ no_call first local laid =
+          ends_row op (suc own) no_call omega
+            (then first (local store code graph own) λ job way (here, _) _. laid job way here)
+
+      no_row : {Is : Type 0} (term : ℕ)
+          → GivesLocal later last values more locals all own term target
+          → (Flags row → ¬ Is)
+          → Row (state terms graph values locals) (state last graph more all) Is
+      no_row _ local wrong =
+          never
+            (keeps_then (placed graph locals own (mark own own)).keeps
+              (local store code graph own).keeps)
+            λ _ _ ((is, _, p), _). wrong (flags_tell row is.has_flags) p
+
+      loads : {Is : Type 0} (op : Op) (make : Mir.Place → Mir.Rvalue)
+          → ((op ≡ Op.load) × (make ≡ Mir.load)) ⊎ ((op ≡ Op.variant_at) × (make ≡ Mir.variant_at))
+          → op_of row.op ≡ op
+          → GivesLocal later last values more locals all own row.ty target
+          → Adds before after (Mir.assign target (make place))
+          → Row (state terms graph values locals) (state last graph more all) Is
+      loads _ _ (inl (is_op, is_make)) is_kind local appends =
+          let kind = is_kind ∙ is_op in
+          let act = λ (job : Job store code) (here : IsHere store code row own Op.load job.frame).
+            (acts_here store code row own job Op.load here refl).1 in
+          as_row Op.load _ (λ _. kind) (rw is_make at appends)
+            (so
+              (then_local Op.load row.ty (λ p. cc only p)
+                (points Op.load refl λ job here.
+                  let (_, _, (base, found, _), _) = act job here in (base, rw here.0.is at found))
+                local
+                λ job _ here.
+                  let (_, _, _, (ty, _, laid)) = act job here in
+                  ((ty, rw here.0.is at laid), rw (here.0.is, kind)))
+              (λ _ _ p. p)
+              λ _ _ (here, _) _ _ (found, (home, housed)).
+                rw here.0.is (_, (_, found, refl), housed, rw home))
+      loads _ _ (inr (is_op, is_make)) is_kind local appends =
+          let kind = is_kind ∙ is_op in
+          let act =
+            λ (job : Job store code) (here : IsHere store code row own Op.variant_at job.frame).
+              (acts_here store code row own job Op.variant_at here refl).1 in
+          as_row Op.variant_at _ (λ _. kind) (rw is_make at appends)
+            (so
+              (then_local Op.variant_at row.ty (λ p. cc only p)
+                (points Op.variant_at refl λ job here.
+                  let (_, _, (base, found, _), _) = act job here in (base, rw here.0.is at found))
+                local
+                λ job _ here.
+                  let (_, _, _, (ty, _, laid)) = act job here in
+                  ((ty, rw here.0.is at laid), rw (here.0.is, kind)))
+              (λ _ _ p. p)
+              λ _ _ (here, _) _ _ (found, (home, housed)).
+                rw here.0.is (_, (_, found, refl), housed, rw home))
+
+      takes_address : {Is : Type 0}
+          → (Is → is_address (op_of row.op) ≡ true)
+          → GivesLocal later last values more locals all own 4 target
+          → Adds before after (Mir.assign target (Mir.address_of place))
+          → Row (state terms graph values locals) (state last graph more all) Is
+      takes_address kind local appends =
+          by_cases (is_address (op_of row.op))
+            (λ address.
+              let op = op_of row.op in
+              let no_call : ¬ (op ≡ Op.call) = λ p. false≢true (sym (ap is_address p) ∙ address) in
+              let first : Placed op λ it. New.Steps it own (instruction_of row) place =
+                so (placed graph locals own _)
+                  (λ job way (here, _).
+                    let is_address_here : is_address (at job.frame own).op ≡ true =
+                      rw here.0.is address in
+                    let plain : (at job.frame own).folds ≡ false =
+                      by_cases (at job.frame own).folds
+                        (λ p.
+                          absurd (true≢false (sym (way.lives.folds own is_address_here p) ∙ usage)))
+                        λ p. p in
+                    (omega,
+                      address_has_place job own here.0
+                        (plain_address job own is_address_here plain)))
+                  λ _ _ _ _ _ (_, found). rw address at (found refl) in
+              as_row op _ (λ _. refl) appends
+                (so
+                  (then_local op 4 no_call first local λ job _ here.
+                    ((Mir.raw_pointer, job.pointer), rw here.0.is (gives_address op address)))
+                  (λ _ _ p. p)
+                  λ job _ (here, _) final lasts (found, (home, housed)).
+                    let (_, value, is, _, _) = job.pointer in
+                    addresses op (packing_at job final) _ address (
+                      inr (lasts.folds own ∙ usage, place, rw here.0.is found,
+                        subst (New.HasHome (packing_at job final) own) (value ∙ sym is) housed,
+                        rw home))))
+            λ other. no_row 4 local λ _ p. true≢false (sym (kind p) ∙ other)
+
+      -- The local is a pointer if the row gives an address.
+      mod _ (term : ℕ)
+          (chosen : ((names_place row ≡ true) × (term ≡ 4))
+            ⊎ ((names_place row ≡ false) × (term ≡ row.ty)))
+          (local : GivesLocal later last values more locals all own term target) where
+        typed_as : {other : ℕ}
+            → term ≡ other
+            → GivesLocal later last values more locals all own other target
+        typed_as same =
+            subst (λ it. GivesLocal later last values more locals all own it target) same local
+
+        pub load_row : {Is : Type 0} (op : Op) (make : Mir.Place → Mir.Rvalue)
+            → ((op ≡ Op.load) × (make ≡ Mir.load))
+              ⊎ ((op ≡ Op.variant_at) × (make ≡ Mir.variant_at))
+            → op_of row.op ≡ op
+            → Adds before after (Mir.assign target (make place))
+            → Row (state terms graph values locals) (state last graph more all) Is
+        load_row op make which kind appends = elim chosen [
+          | inr (_, same) ↦ loads op make which kind (typed_as same) appends
+          | inl (flag, _) ↦ no_row term local λ flags _.
+              let address = ap is_address (sym kind) ∙ sym flags.address ∙ flag in
+              elim which [
+                | inl (is, _) ↦ false≢true (rw is at address)
+                | inr (is, _) ↦ false≢true (rw is at address)
+              ]
+        ]
+
+        pub address_row : {Is : Type 0}
+            → (Is → is_address (op_of row.op) ≡ true)
+            → Adds before after (Mir.assign target (Mir.address_of place))
+            → Row (state terms graph values locals) (state last graph more all) Is
+        address_row kind appends = elim chosen [
+          | inl (_, same) ↦ takes_address kind (typed_as same) appends
+          | inr (flag, _) ↦
+              no_row term local λ flags p. true≢false (sym (kind p) ∙ sym flags.address ∙ flag)
+        ]

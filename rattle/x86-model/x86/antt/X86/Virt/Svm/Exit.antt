@@ -1,0 +1,331 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- #VMEXIT. APM 2 15.6 to 15.8 and 15.14.3, APM 3 VMRUN.
+use X86.Base.Address.{PAddr, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Config.Choice.Choice.{
+  avicFree, exitLosesUpperHalves, exitReadsDescriptors, refusedVmrunKeepsCopy, refusedVmrunSaves,
+  shutdownLosesGuest, svmEffectsFree, svmReportsFree, vmrunChecksPdptes,
+}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature.{busLockThreshold, decodeAssists, lbrStack, nrips, vnmi}
+use X86.Delivery.EventKind.{EventKind, Interrupt-byInstruction, Interrupt-kind, eqEventKind}
+use X86.Delivery.EventKind.EventKind.{hardwareException, nmi, softwareInterrupt}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqBits, eqBool, eqNat, eqOption, eqPair, false,
+  mulNat, none, some, subNat, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
+  ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌^^^◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.System.DebugReg
+use X86.Insn.System.DebugReg.{DebugReg}
+use X86.Insn.Xsave.Area.{dropAny}
+use X86.Machine.Guest.SvmRoute.{SvmGuest-requested}
+use X86.Machine.Memory.{Fence}
+use X86.Msr.AmdMsr
+use X86.Msr.Masks.{bitsAt, bitsBelow, everyBit, high32}
+use X86.Msr.PlatformMsr
+use X86.Sem.Access.{discardPrefetch, fence}
+use X86.Sem.Breakpoint.{singleStepTrap}
+use X86.Sem.Fault.{gpIf}
+use X86.Sem.Registers.{usuallyKeepUpperHalves}
+use X86.Sem.SegmentLoad.{loadData, loadSegment, loadStack, mayDropUpperRsp, setSegment}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBits, cpu, maybe, modifyRegs, onFault, persist, pure, regs, shows, showsIf, startRegs,
+  when, whenShown, whenShownIf, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Efer-known}
+use X86.State.Debug.{Dr7-ofBits}
+use X86.State.Interrupt.{Exception, Interrupt}
+use X86.State.Mode.{Regs-in64BitMode, Regs-paging, Regs-stepsInstructions}
+use X86.State.Paging
+use X86.State.Regs
+use X86.State.Regs.{InterruptShadow, eqInterruptShadow}
+use X86.State.Regs.Seg.{cs, ds, es, ss}
+use X86.State.Segment
+use X86.State.SvmExit
+use X86.State.SvmExit.{SvmExit}
+use X86.State.SvmState.{SvmGuest, Vmcb}
+use X86.State.Virt.{VirtMode}
+use X86.State.Vmcb
+use X86.State.Vmcb.{
+  attrib, avicEnable, base, busLocks, eventInj, exitCode, exitInfo1, exitInfo2, exitIntInfo,
+  instructionBytes, intControl, interruptShadow, limit, nextRip, pmlBase, pmlIndex, vIrq,
+  vNmiEnable, vNmiMask, vmgexitCpl, vmgexitRax, word,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86.Virt.Common.{
+  ActivityState, EventWord, EventWord-hasErrorCode, EventWord-isOneOf, Virt-ExitContext,
+  Virt-eventWord, Virt-resume, Virt-setVirt,
+}
+use X86.Virt.ControlMemory.{Virt-checkLeases, Virt-misusedIf, Virt-storePhysical}
+use X86.Virt.Rights.{Virt-rights}
+use X86.Virt.Space.{Virt-closeLog, Virt-leaveLongModeUnless, Virt-leaveSpace}
+use X86.Virt.Svm.Slot.{
+  Vmcb-Slot, Vmcb-fill, Vmcb-injected, Vmcb-pack, Vmcb-savedSegment, Vmcb-scrambled,
+  Vmcb-storeSlots, Vmcb-unobserved, Vmcb-usual, Vmcb-words,
+}
+use X86.Virt.Svm.Swap.{
+  Vmcb-branchStackSlots, Vmcb-exchanged, Vmcb-hasBadPdpte, Vmcb-restore, Vmcb-restoreBranches,
+  Vmcb-restoreSpeculation, Vmcb-slotsIf,
+}
+
+-- INT1, INT3 and INTO count as exceptions.
+unfoldable pub SvmGuest-reportedKind : (e : Interrupt) → EventKind
+SvmGuest-reportedKind e =
+    if Interrupt-byInstruction e && Interrupt-kind e != softwareInterrupt
+    then hardwareException
+    else Interrupt-kind e
+
+unfoldable pub SvmGuest-beganInjecting : Sem Bool
+SvmGuest-beganInjecting = do
+  elim (← startRegs).virt.mode [ VirtMode.svmGuest x ↦ pure x.owesEvent | _ ↦ pure false ]
+
+-- An injected event is usually reported as it was written.
+unfoldable pub SvmGuest-interrupted : (g : SvmGuest) (during : Virt-ExitContext) → Sem EventWord
+SvmGuest-interrupted g during = elim during.event [
+  | some x ↦ do
+    let copied = (← SvmGuest-beganInjecting) && ! (← shows svmReportsFree)
+    (word : EventWord) ← Virt-eventWord (SvmGuest-reportedKind x.0) x.0
+    let unused = if EventWord-hasErrorCode word then 0 # 64 else high32
+    if copied
+        then pure (Vmcb-injected g.vmcb)
+        else Vmcb-usual (word &&& ~~~ unused) (unused ||| bitsBelow 19 <<< 12)
+  | none ↦ Vmcb-usual (0 # 64) (~~~ bitsAt [ 31 ])
+]
+
+unfoldable pub SvmGuest-leftShadow : Sem Bool
+SvmGuest-leftShadow = do
+  pure (
+      (← startRegs).interruptShadow != InterruptShadow.none
+      && (← regs).interruptShadow == InterruptShadow.none)
+
+-- The shadow comes back as the delay after STI.
+unfoldable pub SvmGuest-regainShadow : Sem Unit
+SvmGuest-regainShadow = persist λ r. record r { interruptShadow = InterruptShadow.sti }
+
+-- The shadow lasts until an event in it has been delivered.
+unfoldable pub SvmGuest-keepInterruptShadow : (during : Virt-ExitContext) → Sem Unit
+SvmGuest-keepInterruptShadow during = do
+  when (Option.isSome during.event && (← SvmGuest-leftShadow)) SvmGuest-regainShadow
+
+-- The count, the bytes, and unusually anything after them.
+unfoldable pub SvmGuest-codeSlots : (bytes : List Byte) → Sem (List Vmcb-Slot)
+SvmGuest-codeSlots bytes = do
+  spare ←
+      if (← shows svmReportsFree)
+      then do pure (Bits.toBytes (← anyBits 120))
+      else pure []
+  let all = Bits.ofNat 8 (List.length bytes) ∷ bytes ++ List.drop (List.length bytes) spare
+  pure (
+      List.map
+        (λ x. record { offset = instructionBytes + x.1; bytes = 1; value = Bits.zext 64 x.0 })
+        (List.zipIdx all))
+
+-- An undefined value and `reserved` bits are usually clear.
+unfoldable pub SvmGuest-orZero : (x : Option (Bits 64)) (reserved : Bits 64) → Sem (Bits 64)
+SvmGuest-orZero x reserved =
+    let free = if Option.isSome x then reserved else everyBit in
+    if free == 0 # 64
+    then pure (Option.getD x (0 # 64))
+    else Vmcb-usual (Option.getD x (0 # 64)) free
+
+-- The bits of EXITINFO1 and EXITINFO2 that carry nothing. LMSW, SMSW and CLTS name no register.
+-- APM 2 15.8.1, 15.10.2, 15.14.1 and 15.29.9.
+unfoldable pub SvmGuest-reservedInfo : (x : SvmExit) → Bits 64 × Bits 64
+SvmGuest-reservedInfo x =
+    let unnamed : Bits 64 × Bits 64 =
+      (if Option.any Bits.msb x.info1 then 0 # 64 else 15 # 64, 0 # 64) in
+    Option.getD
+      (List.lookup x.code [
+        (SvmExit.crRead 0, unnamed),
+        (SvmExit.crWrite 0, unnamed),
+        (SvmExit.cr0Selective, unnamed),
+        (SvmExit.ioio, (high32 ||| bitsAt [ 1, 13, 14, 15 ], 0 # 64)),
+        (SvmExit.taskSwitch, (~~~ bitsBelow 16, high32 &&& ~~~ bitsAt [ 36, 38, 44, 48 ])),
+        (SvmExit.incompleteIpi, (0 # 64, 0xFFFFF000 # 64)),
+        (SvmExit.noAcceleration, (~~~ 0x100000FF0 # 64, ~~~ bitsBelow 8)),
+      ])
+      (0 # 64, 0 # 64)
+
+unfoldable pub SvmGuest-report : (x : SvmExit) (event : EventWord) → Sem (List Vmcb-Slot)
+SvmGuest-report x event = do
+  c ← cpu
+  pure (
+      Vmcb-words [
+        (exitCode, Bits.ofNat 64 x.code),
+        (exitInfo1, (← SvmGuest-orZero x.info1 (SvmGuest-reservedInfo x).0)),
+        (exitInfo2, (← SvmGuest-orZero x.info2 (SvmGuest-reservedInfo x).1)),
+        (exitIntInfo, event),
+      ]
+      ++ Vmcb-slotsIf (CpuModel-has c nrips)
+          (Vmcb-words [ (nextRip, Option.getD x.nextRip (0 # 64)) ])
+      ++ Vmcb-slotsIf (CpuModel-has c decodeAssists) (← SvmGuest-codeSlots x.bytes))
+
+-- Two fields for encrypted guests may be cleared.
+unfoldable pub SvmGuest-cleared : (g : SvmGuest) → Sem (List Vmcb-Slot)
+SvmGuest-cleared g =
+    let fields : List Vmcb-Slot = [
+      record { offset = vmgexitRax; bytes = 8; value = 0 # 64 },
+      record { offset = vmgexitCpl; bytes = 1; value = 0 # 64 },
+    ] in
+    dropAny (λ _. true) (List.filter (λ x. Vmcb-fill g.vmcb [ x ] != g.vmcb) fields)
+
+-- The control of the stack of branch records gains no reserved bit.
+unfoldable pub SvmGuest-branchStack : (g : SvmGuest) → Sem (List Vmcb-Slot)
+SvmGuest-branchStack g = do
+  c ← cpu
+  let kept = Bits.setBit (Vmcb.word g.vmcb Vmcb.Save-debugExtnCtl) 6 true
+  records ← Vmcb-scrambled (Vmcb-slotsIf (Vmcb.swapsBranches g.vmcb) (Vmcb-branchStackSlots c))
+  pure (
+      List.map
+        (λ x.
+          if CpuModel-has c lbrStack && x.offset == Vmcb.Save-debugExtnCtl
+          then record { offset = x.offset; bytes = 8; value = x.value &&& kept }
+          else x)
+        records)
+
+-- Unusually CS keeps more of its attributes or has any A, AVL and G, and the interrupt mask of
+-- encrypted guests is set.
+unfoldable pub SvmGuest-openBits : (x : Vmcb-Slot) → Sem Vmcb-Slot
+SvmGuest-openBits x = do
+  let code = (Vmcb-pack (Virt-rights (← regs).cs) ^^^ x.value) ||| bitsAt [ 0, 8, 11 ]
+  let bits : Option (Bits 64) =
+      List.lookup x.offset [ (attrib Vmcb.Save-cs, code), (interruptShadow, 2 # 64) ]
+  pure (record x { value = (← Option.getD (Option.map (Vmcb-usual x.value) bits) (pure x.value)) })
+
+-- The guest's state as an exit saves it. A virtual NMI whose delivery is cut short does not mask
+-- the next. An unchanged field need not be written, nor the base and limit of 64-bit code.
+unfoldable pub SvmGuest-guestState : (g : SvmGuest) (event : EventWord) → Sem (List Vmcb-Slot)
+SvmGuest-guestState g event = do
+  let idle = ! CpuModel-has (← cpu) vnmi || (← shows svmReportsFree)
+  let unmasks = Vmcb.flag g.vmcb vNmiEnable || ! idle
+  let cutNmi = EventWord-isOneOf event [ nmi ] && unmasks
+  let request = SvmGuest-requested g != (← showsIf avicFree (Vmcb.flag g.vmcb avicEnable))
+  let masked = Vmcb.flag g.vmcb vNmiMask && ! cutNmi
+  let pending = Bits.setBit (Bits.setBit (Vmcb.word g.vmcb intControl) vNmiMask masked) vIrq request
+  let shadow = Bits.ofBool 64 ((← regs).interruptShadow != InterruptShadow.none)
+  records ← SvmGuest-branchStack g
+  Sem.forM (λ seg. do setSegment seg (← Vmcb-savedSegment seg)) [ es, ss, ds ]
+  let all : List Vmcb-Slot =
+      record { offset = intControl; bytes = 2; value = pending }
+      ∷ record { offset = interruptShadow; bytes = 1; value = shadow }
+      ∷ (← Vmcb-exchanged g.vmcb)
+  let unused = if Regs-in64BitMode (← regs) then [ limit Vmcb.Save-cs, base Vmcb.Save-cs ] else []
+  written ←
+      dropAny (λ x. List.contains g.adjusted (x.offset, x.value) || List.contains unused x.offset)
+        all
+  pure ((← Sem.mapM Vmcb-unobserved (← Sem.mapM SvmGuest-openBits written)) ++ records)
+
+unfoldable pub SvmGuest-spentControls : (g : SvmGuest) → Sem (List Vmcb-Slot)
+SvmGuest-spentControls g = do
+  pure (
+      record { offset = eventInj; bytes = 8; value = 0 # 64 }
+      ∷ Vmcb-slotsIf (CpuModel-has (← cpu) busLockThreshold)
+          [ record { offset = busLocks; bytes = 2; value = Vmcb.word g.vmcb busLocks } ])
+
+unfoldable pub SvmGuest-savedState :
+    (g : SvmGuest) (code : Nat) (event : EventWord) → Sem (List Vmcb-Slot)
+SvmGuest-savedState g code event = do
+  state ← SvmGuest-guestState g event
+  let lost : Sem (List Vmcb-Slot) = do
+    pure ((← Vmcb-scrambled state) ++ (← SvmGuest-spentControls g))
+  if (← showsIf shutdownLosesGuest (code == SvmExit.shutdown))
+      then do
+        maybe do
+          Virt-storePhysical (g.address + Vmcb.Save-start)
+              (← anyBits (8 * (pageBytes - Vmcb.Save-start)))
+        lost
+      else if code != SvmExit.invalid then do pure (state ++ (← SvmGuest-spentControls g))
+      else do if (← shows refusedVmrunSaves) then lost else pure []
+
+unfoldable pub SvmGuest-reloadSegments : Sem Unit
+SvmGuest-reloadSegments = do
+  r ← regs
+  setSegment cs (← loadSegment r.cs.selector false Segment.isCode Exception.segmentNotPresent)
+  setSegment ss (← loadStack r.ss.selector)
+  Sem.forM (λ seg. do setSegment seg (← loadData seg (Regs.segment r seg).selector)) [ ds, es ]
+
+-- A fault here shuts the processor down.
+unfoldable pub SvmGuest-checkHost : Sem Unit
+SvmGuest-checkHost = do
+  r ← regs
+  whenShownIf vmrunChecksPdptes (Paging.usesPae (Regs-paging r))
+      do gpIf (← Vmcb-hasBadPdpte (Regs-paging r))
+  whenShown exitReadsDescriptors SvmGuest-reloadSegments
+
+-- Breakpoints are disabled. APM 2 15.6.
+unfoldable pub SvmGuest-loadHost : (g : SvmGuest) → Sem Unit
+SvmGuest-loadHost g = do
+  Virt-leaveLongModeUnless (Efer-known (Vmcb.word g.host Vmcb.Save-efer)).lma
+  c ← cpu
+  let r = Vmcb-restore g.vmcb g.host c (← regs)
+  status ← anyBits 64
+  rest ← if (← shows svmEffectsFree) then anyBits 64 else pure (0 # 64)
+  let control = Dr7-ofBits (rest &&& ~~~ (bitsBelow 8 ||| bitsAt [ 11, 13 ]))
+  modifyRegs λ _. record r {
+    debug = DebugReg.assign c status (record r.debug { dr7 = control }) DebugReg.dr6;
+  }
+  Vmcb-restoreSpeculation g.host
+  when (Vmcb.swapsBranches g.vmcb) (Vmcb-restoreBranches g.host)
+
+-- After a shutdown the copy holds any guest state. A refusal that saved no state (`idle`) may
+-- keep an older copy.
+unfoldable pub SvmGuest-cache :
+    (g : SvmGuest) (code : Nat) (idle : Bool) (slots : List Vmcb-Slot) → Sem Unit
+SvmGuest-cache g code idle slots = do
+  let saved = Vmcb-fill g.vmcb slots
+  copy ←
+      if code != SvmExit.shutdown
+      then pure saved
+      else do pure (saved ^^^ (← anyBits 16384) <<< (8 * Vmcb.Save-start))
+  stale ← showsIf refusedVmrunKeepsCopy idle
+  let other : PAddr × Vmcb → Bool =
+      λ x. x.0 != g.address || Vmcb.guestAsid x.1 != Vmcb.guestAsid copy
+  when (! stale)
+      (Virt-setVirt λ s. record s { vmcbCache = (g.address, copy) ∷ List.filter other s.vmcbCache })
+
+unfoldable pub SvmGuest-logged : (g : SvmGuest) (code : Nat) → Sem (List Vmcb-Slot)
+SvmGuest-logged g code = do
+  if ! Vmcb.logs g.vmcb || code == SvmExit.invalid then pure [] else do
+    pure [
+      record {
+        offset = pmlIndex;
+        bytes = 2;
+        value = (← Virt-closeLog (Vmcb.word g.vmcb pmlBase) (Vmcb.logIndex g.vmcb));
+      },
+    ]
+
+-- To the host VMRUN is one instruction, so a single-step trap follows the exit, perhaps also if
+-- only branches are stepped. The exit serializes (APM 2 7.5.1), and the guest's stores land before
+-- its ASID is given up.
+unfoldable pub SvmGuest-exit :
+    {α : Type 0} (g : SvmGuest) (x : SvmExit) (during : Virt-ExitContext) → Sem α
+SvmGuest-exit g x during = do
+  Virt-checkLeases
+  Virt-misusedIf ((← PlatformMsr.setting AmdMsr.vmHsavePa) != some (Bits.ofNat 64 g.saveArea))
+  event ← SvmGuest-interrupted g during
+  SvmGuest-keepInterruptShadow during
+  when (! Regs-in64BitMode (← regs)) (usuallyKeepUpperHalves exitLosesUpperHalves)
+  mayDropUpperRsp
+  log ← SvmGuest-logged g x.code
+  state ← SvmGuest-savedState g x.code event
+  let slots = log ++ state ++ (← SvmGuest-report x event) ++ (← SvmGuest-cleared g)
+  Vmcb-storeSlots g.address slots
+  SvmGuest-loadHost g
+  Virt-setVirt λ s. record s {
+    mode = VirtMode.bare;
+    gif = false;
+    leases = List.filter (λ y. y.start / pageBytes == g.saveArea / pageBytes) s.leases;
+  }
+  SvmGuest-cache g x.code (List.isEmpty state) slots
+  fence Fence.drain
+  Virt-leaveSpace none
+  discardPrefetch
+  onFault SvmGuest-checkHost λ _. Virt-resume ActivityState.shutdown
+  when (Regs-stepsInstructions (← regs)) singleStepTrap
+  when (← regs).systemFlags.tf (maybe singleStepTrap)
+  Virt-resume ActivityState.active

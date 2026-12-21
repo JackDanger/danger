@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The byte ranges that `pieces.rt` finds in a type.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Internal.Functions use IsCurrent, StandsFor, answers_of
+from Rattle.layout.specs.Shape use at_field, offsets_in
+from Rattle.layout.specs.Soundness use AreSound
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.o3_tracking.specs.Padding use IsHeld
+from Rattle.to_mid.specs.Internal.Code use IsStart
+from Rattle.to_mid.specs.Internal.Existing use greatest, largest_in_registers
+from Rattle.to_mid.types use place-pieces-Cursor as Cursor, place-pieces-Leaf as Leaf
+from Rattle.x64_refinement.specs.Internal.Shapes use field_at
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use any, is_some, is_some as is_found
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, Environment
+from native.List use get_elem?, length
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Option use some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub in_leaves : List Leaf → (i : ℕ) → Bool
+in_leaves leaves i = any (λ (it : Leaf). in_range (range it.offset it.size) i) leaves
+
+abbrev pub Span : List Leaf → (start size : ℕ) → Type 0
+Span leaves start size = (i : ℕ) → start ≤ i → i < start + size → in_leaves leaves i ≡ true
+
+abbrev pub AddsWords : (old new : List Leaf) (start size : ℕ) → Type 0
+AddsWords old new start size = IsStart old new × (start + size < 2 ^ 32 → Span new start size)
+
+abbrev pub size_of : Layouts → ShapeId → ℕ
+size_of layouts shape = ((answers_of layouts).layout shape).size
+
+-- At this offset, the type ends within a local that is in registers.
+abbrev pub IsNear : Layouts → ShapeId → (offset : ℕ) → Type 0
+IsNear layouts shape offset = offset + size_of layouts shape ≤ largest_in_registers
+
+-- A claim about each type that the shape stands for.
+abbrev pub ForTypes : Layouts → ShapeId → (Claim : Declarations → Concrete → Type 0) → Type 0
+ForTypes layouts shape Claim =
+    (program : Declarations) (environment : Environment) (ty : Concrete)
+    → program.target ≡ x86_64
+    → AreSound (answers_of layouts) program environment (StandsFor layouts program)
+    → StandsFor layouts program shape ty
+    → Claim program ty
+
+mod _ (layouts : Layouts) (shape : ShapeId) (offset : ℕ) (leaves : List Leaf) where
+  -- The search stops once it has too many leaves.
+  abbrev pub IfSearched : (Claim : Declarations → Concrete → Type 0) → Type 0
+  IfSearched Claim =
+      length leaves ≤ 256 → IsNear layouts shape offset → ForTypes layouts shape Claim
+
+  abbrev pub HoldWhole : Type 0
+  HoldWhole = IfSearched λ program ty. IsHeld program (in_leaves leaves) ty offset
+
+  abbrev pub HoldField : (variant index : ℕ) → Type 0
+  HoldField variant index = IfSearched λ program ty.
+      (start : ℕ) (own : Concrete)
+      → field_at program ty variant index ≡ some (start, own)
+      → IsHeld program (in_leaves leaves) own (offset + start)
+
+  abbrev pub HoldVariant : (variant : ℕ) → Type 0
+  HoldVariant variant = (index : ℕ) → HoldField variant index
+
+abbrev pub HasVariant : Shape → (variant : ℕ) → Type 0
+HasVariant shape variant = variant < length (offsets_in shape.parts)
+
+abbrev pub HasField : Shape → (variant index : ℕ) → Type 0
+HasField shape variant index = is_some (at_field (offsets_in shape.parts) variant index) ≡ true
+
+abbrev pub StartsAt : Shape → (variant index start : ℕ) → Type 0
+StartsAt shape variant index start = at_field (offsets_in shape.parts) variant index ≡ some start
+
+-- A claim about the fields that the layouts list for a shape.
+abbrev pub ForFields : Layouts → ShapeId → (Claim : Shape → Type 0) → Type 0
+ForFields layouts shape Claim =
+    (fields : Shape) → Some fields ≡ (answers_of layouts).get shape → Claim fields
+
+mod _ (layouts : Layouts) where
+  abbrev pub IsOpen : Cursor → Type 0
+  IsOpen at =
+      IsNear layouts at.shape at.offset
+      × IsCurrent layouts at.shape
+      × (is_found ((answers_of layouts).get at.shape) ≡ true)
+
+  abbrev pub AreOpen : List Cursor → Type 0
+  AreOpen [] = Unit
+  AreOpen (at ∷ outer) = IsOpen at × AreOpen outer
+
+  -- The leaves hold the field at the cursor and every later one.
+  abbrev pub HoldFrom : Cursor → List Leaf → Type 0
+  HoldFrom at leaves = ForFields layouts at.shape λ fields.
+      (variant index : ℕ)
+      → HasVariant fields variant
+      → (at.variant ≤ variant) × (variant ≡ at.variant → at.index ≤ index)
+      → HoldField layouts at.shape at.offset leaves variant index
+
+  abbrev pub HoldFromAll : List Cursor → List Leaf → Type 0
+  HoldFromAll [] _ = Unit
+  HoldFromAll (at ∷ outer) leaves = HoldFrom at leaves × HoldFromAll outer leaves
+
+  -- Longer leaves that hold what `new` has left meet the claim, and hold what `old` has left.
+  abbrev pub Defers : List Leaf → (old new : List Cursor) (Claim : List Leaf → Type 0) → Type 0
+  Defers leaves old new Claim =
+      (last : List Leaf)
+      → IsStart leaves last
+      → HoldFromAll new last
+      → Claim last × HoldFromAll old last
+
+-- What ends before every field that starts later also ends before `next`.
+abbrev pub IsNextField : Shape → (variant after size next : ℕ) → Type 0
+IsNextField shape variant after size next =
+    ((after ≤ next) × (next ≤ size))
+    × ((bound : ℕ)
+        → bound ≤ size
+        → ((index start : ℕ)
+            → at_field (offsets_in shape.parts) variant index ≡ some start
+            → after < start
+            → bound ≤ start)
+        → bound ≤ next)
+
+abbrev pub AreInOrder : List Leaf → Type 0
+AreInOrder leaves =
+    ((i : ℕ) (it : Leaf) → get_elem? leaves i ≡ some it → it.size ≤ 8)
+    × ((i j : ℕ) (a b : Leaf)
+        → get_elem? leaves i ≡ some a
+        → get_elem? leaves j ≡ some b
+        → i < j
+        → a.offset + a.size ≤ b.offset)
+
+-- Zero if it fits a register, and starts near enough for a sum not to overflow.
+abbrev pub excess : Leaf → ℕ
+excess leaf = (leaf.size - 8) + (leaf.offset - 2 * largest_in_registers)
+
+abbrev pub AreNear : List Leaf → Type 0
+AreNear leaves = greatest excess leaves ≡ 0
+
+abbrev pub Partitions : Layouts → ShapeId → (size : ℕ) → List Leaf → Type 0
+Partitions layouts shape size leaves =
+    AreInOrder leaves
+    × (size ≡ ((answers_of layouts).layout shape).size
+        → size ≤ largest_in_registers
+        → ForTypes layouts shape λ program ty. IsHeld program (in_leaves leaves) ty 0)

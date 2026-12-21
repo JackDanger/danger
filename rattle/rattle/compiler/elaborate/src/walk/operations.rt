@@ -1,0 +1,650 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Checked operators and indices, and lossy casts.
+//!
+//! Under those settings, none has a precondition. `emit::arithmetic` writes an operator's check in
+//! place. One on 128 bits and a float's `%` call their trait's method, since an optimizing backend
+//! would decline a function that held them. A wrapping `+`, `-` or `*` on 128 bits is written in
+//! place, as the `wrapping_add` or `wrapping_sub` intrinsic or the low half of `overflowing_mul`,
+//! which the backend takes.
+//!
+//! | Source | On | Becomes |
+//! |---|---|---|
+//! | `a << b`, `>>` | Integers | `a << (b as u64)` |
+//! | The same | A 128-bit `b` | `a << shift_amount(b as u128)` |
+//! | `-a` | Integers of up to 64 bits | `0 - a` |
+//! | `a as T` | Integers and `char` | `truncating_cast(a)` or `rounding_cast(a)` |
+//! | `a as T` | Floats | `FloatCast::<T>::cast(a)` |
+//! | The same | In a constant or a static | `saturating_cast(a)` or `rounding_cast(a)` |
+//! | `a[i]` | Arrays and slices | `check_bound(i, a.len())`, and then the element in place |
+
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use IsSettled, Settles };
+ghost { from Rattle.elaborate.specs.Internal.Typing use HasLang };
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    CanDeliver, Has, HasAll, HasAnyTy, HasCallee, HasExpr, HasRvalue, HasTy, HasTys, HasValue,
+    HasValues, IsReady, Keeps
+};
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::Error;
+use crate::drops::would_recur;
+use crate::op::{Callee, Name, Number, Op, Operator, Rvalue, Value};
+use crate::place::{Origin, Place, Step, Use};
+use crate::walk::effects::Effect;
+use crate::walk::task::Task;
+use crate::walk::tasks::{Tasks, then};
+use crate::walk::{Delivery, Need, Walk};
+use base::{ItemId, SmallVec, Span};
+use typeck::{BinaryOp, Expr, ExprKind, UnaryOp};
+use types::{Access, Head, IntTy, LangItem, Scalar, Ty};
+
+/// A call whose arguments have been evaluated.
+pub(crate) type Call = (Callee, SmallVec<Value>);
+
+/// Of `RefSlice` and `MutSlice`.
+const LENGTH_FIELD: u32 = 1;
+
+impl<'a> Walk<'a> {
+    /// What is computed while compiling is never checked, since an overflow there is refused.
+    #[inline]
+    pub(crate) fn checks_at_run_time(&self) -> bool
+        requires known { IsReady self.now }
+    {
+        self.tree.settings().checked_operations && self.is_run_time
+    }
+
+    /// Whether this is the whole value of a written `drop`.
+    pub(crate) fn is_being_dropped(&self, place: Place) -> bool
+        requires place { Has self.now place }
+        requires known { IsReady self.now }
+    {
+        would_recur(&self.cx, &self.open.draft, place)
+    }
+
+    /// The trait of an operator that gives this scalar, if it is checked.
+    #[inline]
+    pub(crate) fn checked_operator(&self, op: BinaryOp, ty: Ty) -> Option<LangItem>
+        requires known { IsReady self.now × HasTy self.now ty }
+    {
+        if !self.tree.settings().checked_operations
+            || matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor)
+        {
+            return None;
+        }
+        let lang = op.traits()?.0;
+        if self.is_run_time {
+            return Some(lang);
+        }
+
+        // A float's operator never aborts, but may give a NaN, whose bits can differ from run to run.
+        let is_on_floats = matches!(self.in_place(lang, ty)?.on, Number::Float(_));
+        if is_on_floats && self.cx.is_computed_once() {
+            Some(lang)
+        } else {
+            None
+        }
+    }
+
+    /// That trait's operator, unless it has to be called on this type.
+    pub(crate) fn in_place(&self, lang: LangItem, ty: Ty) -> Option<Operator>
+        requires known { IsReady self.now × HasTy self.now ty }
+    {
+        let op = match lang {
+            LangItem::Add => body::BinaryOp::Add,
+            LangItem::Sub | LangItem::Neg => body::BinaryOp::Sub,
+            LangItem::Mul => body::BinaryOp::Mul,
+            LangItem::Div => body::BinaryOp::Div,
+            LangItem::Rem => body::BinaryOp::Rem,
+            LangItem::Shl => body::BinaryOp::Shl,
+            LangItem::Shr => body::BinaryOp::Shr,
+            _ => return None,
+        };
+        let on = match self.cx.types.head(ty) {
+            Head::Scalar(Scalar::Int(int)) => Number::Int(int),
+            Head::Scalar(Scalar::Float(float)) => Number::Float(float),
+            _ => return None,
+        };
+        let wraps = self.tree.settings().wrapping_overflow && self.is_run_time;
+        if is_called(op, on, wraps) {
+            None
+        } else {
+            Some(Operator { lang, op, on, wraps })
+        }
+    }
+
+    pub(crate) fn checked_rvalue(
+        &mut self,
+        span: Span,
+        operator: Operator,
+        left: Value,
+        mut right: (Ty, Value),
+    ) -> Rvalue
+        requires left { HasValue self.old left }
+        requires right { HasValue self.old right.1 }
+        requires known { IsReady self.old × HasTy self.old right.0 }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasRvalue self.new result }
+    {
+        if matches!(operator.op, body::BinaryOp::Shl | body::BinaryOp::Shr)
+            && let Some(amount) = self.shift_amount(span, right.0, right.1, operator.wraps)
+        {
+            right = amount;
+        }
+        self.used(left);
+        self.used(right.1);
+        Rvalue::Checked(operator, left, right.1)
+    }
+
+    /// Whether an operator or a cast may be sugar for a call.
+    #[inline]
+    pub(crate) fn may_call_library(&self) -> bool {
+        self.tree.settings().checked_operations || self.tree.settings().lossy_casts
+    }
+
+    /// Evaluates an expression that may be sugar for a call.
+    pub(crate) fn call_or_rvalue(&mut self, todo: &mut Tasks<'a>, to: Delivery)
+        requires known { IsReady self.old × CanDeliver self.old to }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (ty, span) = (self.tree.ty(to.expr), self.tree.span(to.expr));
+        match self.tree.kind(to.expr) {
+            ExprKind::Binary(op, left, right) if let Some(lang) = self.checked_operator(op, ty) => {
+                let is_last = self.is_used_in_place(left, &[right]);
+                if !is_last && self.is_lent(left) {
+                    return then!(
+                        self,
+                        todo,
+                        [
+                            Task::Place(left, Need::Read),
+                            Task::CopyLent(self.tree.span(left)),
+                            Task::LastOperand(right),
+                            Task::EndLoan(span),
+                            Task::CheckedBinary(to, lang, self.tree.ty(right)),
+                        ]
+                    );
+                }
+                then!(self, todo, after self.operand_or_last(todo, left, is_last), [
+                    Task::LastOperand(right),
+                    Task::CheckedBinary(to, lang, self.tree.ty(right)),
+                ]);
+            }
+            ExprKind::Unary(UnaryOp::Neg, operand)
+                if matches!(self.cx.types.head(ty), Head::Scalar(Scalar::Int(_)))
+                    && self.checks_at_run_time() => {
+                if self.in_place(LangItem::Neg, ty).is_some() {
+                    return then!(
+                        self,
+                        todo,
+                        [
+                            Task::Give(Value::Constant(ty, 0)),
+                            Task::LastOperand(operand),
+                            Task::CheckedBinary(to, LangItem::Neg, ty),
+                        ]
+                    );
+                }
+                let callee = self.library_method(span, LangItem::Neg, ty, None, ty);
+                self.call_on(todo, to, callee, operand);
+            }
+            ExprKind::Cast(operand) if self.tree.settings().lossy_casts => {
+                let callee = self.cast_callee(span, self.tree.ty(operand), ty);
+                self.call_on(todo, to, callee, operand);
+            }
+            _ => self.rvalue(todo, to),
+        }
+    }
+
+    /// With no callee, the operation is built in.
+    fn call_on(&mut self, todo: &mut Tasks<'a>, to: Delivery, callee: Option<Callee>, operand: Expr)
+        requires callee { IfSome callee (HasCallee self.old) }
+        requires known { IsReady self.old × CanDeliver self.old to × HasExpr self.old operand }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match callee {
+            Some(it) => then!(self, todo, after self.last_operand(todo, operand), [
+                Task::FinishCall(to, it, 1)
+            ]),
+            None => self.rvalue(todo, to),
+        }
+    }
+
+    pub(crate) fn checked_binary(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        to: Delivery,
+        lang: LangItem,
+        left: Value,
+        right: (Ty, Value),
+    )
+        requires left { HasValue self.old left }
+        requires right { HasValue self.old right.1 }
+        requires known { IsReady self.old × CanDeliver self.old to × HasTy self.old right.0 }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let (ty, span) = (self.tree.ty(to.expr), self.tree.span(to.expr));
+        if let Some(operator) = self.in_place(lang, ty) {
+            let rvalue = self.checked_rvalue(span, operator, left, right);
+            return self.deliver(to, rvalue);
+        }
+        match self.operator_call(span, lang, (ty, left), right) {
+            Some((callee, values)) => self.finish_call(to, callee, values.as_slice()),
+            None => self.rvalue(todo, to),
+        }
+    }
+
+    /// Each operand comes with its type.
+    pub(crate) fn operator_call(
+        &mut self,
+        span: Span,
+        lang: LangItem,
+        left: (Ty, Value),
+        mut right: (Ty, Value),
+    ) -> Option<Call>
+        requires left { HasValue self.old left.1 }
+        requires right { HasValue self.old right.1 }
+        requires known { IsReady self.old × HasTy self.old left.0 × HasTy self.old right.0 }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (λ it. HasCallee self.new it.0 × HasValues self.new it.1) }
+    {
+        if matches!(lang, LangItem::Shl | LangItem::Shr) {
+            right = self.shift_amount(span, right.0, right.1, false)?;
+        }
+        let callee = self.library_method(span, lang, left.0, Some(right.0), left.0)?;
+        Some((callee, SmallVec::from_slice(&[left.1, right.1])))
+    }
+
+    /// As a `u64`, a negative amount is too large, so it still panics. A checked shift saturates a
+    /// 128-bit amount, so that it stays out of range. A wrapping one keeps only the amount's low 64
+    /// bits, which hold every bit the width's mask keeps, as Rust's release builds do.
+    fn shift_amount(&mut self, span: Span, ty: Ty, amount: Value, wraps: bool) -> Option<(Ty, Value)>
+        requires amount { HasValue self.old amount }
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (λ it. HasValue self.new it.1) }
+        ensures typed { IfSome result (λ it. HasTy self.new it.0) }
+    {
+        let wide = self.cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U64)));
+        if let Value::Constant(_, bits) = amount {
+            return Some((wide, Value::Constant(wide, bits)));
+        }
+
+        let is_long =
+            matches!(self.cx.types.head(ty), Head::Scalar(Scalar::Int(int)) if int.is_wide());
+        if is_long && wraps {
+            let callee = self.library_function(span, LangItem::TruncatingCast, &[ty, wide])?;
+            let low = self.call_into_temporary(span, wide, callee, &[amount]);
+            return Some((wide, Value::Move(low)));
+        }
+        let unsigned = if is_long {
+            self.cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U128)))
+        } else {
+            wide
+        };
+        let callee = self.library_function(span, LangItem::TruncatingCast, &[ty, unsigned])?;
+        let widened = self.call_into_temporary(span, unsigned, callee, &[amount]);
+        if !is_long {
+            return Some((wide, Value::Move(widened)));
+        }
+
+        let callee = self.library_function(span, LangItem::ShiftAmount, &[])?;
+        let narrowed = self.call_into_temporary(span, wide, callee, &[Value::Move(widened)]);
+        Some((wide, Value::Move(narrowed)))
+    }
+
+    fn cast_callee(&mut self, span: Span, from: Ty, to: Ty) -> Option<Callee>
+        requires known { IsReady self.old × HasTy self.old from × HasTy self.old to }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (HasCallee self.new) }
+    {
+        let (Head::Scalar(source), Head::Scalar(target)) = (
+            self.cx.types.head(from),
+            self.cx.types.head(to),
+        ) else {
+            return None;
+        };
+        match (source, target) {
+            (Scalar::Int(_) | Scalar::Char, Scalar::Int(_) | Scalar::Char) => self.library_function(
+                span,
+                LangItem::TruncatingCast,
+                &[from, to],
+            ),
+            (Scalar::Float(_), _) if self.is_run_time => self.library_method(
+                span,
+                LangItem::FloatCast,
+                from,
+                Some(to),
+                to,
+            ),
+            // A constant can't run `FloatCast`. Computing it refuses a cast that gives a NaN.
+            (Scalar::Int(_) | Scalar::Float(_), Scalar::Float(_)) => self.library_function(
+                span,
+                LangItem::RoundingCast,
+                &[from, to],
+            ),
+            (Scalar::Float(_), Scalar::Int(_)) => self.library_function(
+                span,
+                LangItem::SaturatingCast,
+                &[from, to],
+            ),
+            _ => None,
+        }
+    }
+
+    /// Of an enum whose discriminants are consecutive, or are its bytes, in their type.
+    pub(crate) fn deliver_discriminant(&mut self, to: Delivery, operand: Expr, value: Value)
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × CanDeliver self.old to × HasExpr self.old operand }
+        ensures { Keeps self.old self.new }
+    {
+        let (span, tag) = (self.tree.span(to.expr), self.tree.ty(to.expr));
+        let ty = self.tree.ty(operand);
+        if let Some(int) = self.cx.bare_tag(ty) {
+            return self.deliver_raw_tag(to, ty, int, value);
+        }
+        let Some(first) = self.cx.first_discriminant(ty) else {
+            return self.cx.wrong_shape();
+        };
+
+        let position = Rvalue::Cast(self.take_position(self.tree.span(operand), ty, value));
+        if first == 0 {
+            return self.deliver(to, position);
+        }
+        let offset = self.computed(span, tag, position);
+        let sum = Rvalue::Binary(body::BinaryOp::Add, offset, Value::Constant(tag, first));
+        self.deliver(to, sum);
+    }
+
+    fn deliver_raw_tag(&mut self, to: Delivery, ty: Ty, int: IntTy, value: Value)
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × CanDeliver self.old to × HasTy self.old ty }
+        ensures { Keeps self.old self.new }
+    {
+        let span = self.tree.span(to.expr);
+        let stored = self.cx.types.leaf(Head::Scalar(Scalar::Int(int)));
+        let Some(callee) = self.library_function(span, LangItem::RawTag, &[ty, stored]) else {
+            return;
+        };
+        let tag = Value::Move(self.call_into_temporary(span, stored, callee, &[value]));
+        self.used(tag);
+        if stored == self.tree.ty(to.expr) {
+            self.deliver(to, Rvalue::Value(tag));
+        } else {
+            self.deliver(to, Rvalue::Cast(tag));
+        }
+    }
+
+    /// Uses up an enum with no fields, and gives the position of its variant.
+    fn take_position(&mut self, span: Span, ty: Ty, value: Value) -> Value
+        requires value { HasValue self.old value }
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasValue self.new result }
+    {
+        let held = self.temporary(span, ty);
+        self.assign(span, held, Rvalue::Value(value));
+
+        let number = self.cx.types.leaf(Head::Scalar(Scalar::Int(IntTy::U32)));
+        let position = self.computed(span, number, Rvalue::VariantOf(held));
+        if self.cx.is_linear(ty) {
+            self.unpack_any_but(span, held, &[]);
+        } else {
+            self.push(span, Op::Release(held));
+        }
+        position
+    }
+
+    /// Checks an element's index now, and borrows nothing.
+    pub(crate) fn check_index(&mut self, span: Span, element: Place)
+        requires element { Has self.old element }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        let Origin::Inside(whole, Step::Element(position)) = self
+            .open
+            .draft
+            .places()
+            .origin(element)
+        else {
+            return;
+        };
+        self.open.draft.mark(element, Use::InBounds);
+
+        let length = self.length_of(span, whole);
+        if self.checks_at_run_time() {
+            return self.call_check(span, Value::Copy(position), length);
+        }
+        let holds = self.temporary(span, self.cx.types.boolean());
+        self.assign(
+            span,
+            holds,
+            Rvalue::Binary(body::BinaryOp::Lt, Value::Copy(position), length),
+        );
+        self.open
+            .draft
+            .open(span, Name::None, Op::Branch(Value::Move(holds)));
+        self.open.draft.otherwise(span);
+        self.push(span, Op::Unreachable);
+        self.open.draft.close(span);
+    }
+
+    fn call_check(&mut self, span: Span, index: Value, length: Value)
+        requires values { HasValue self.old index × HasValue self.old length }
+        requires known { IsReady self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if let Some(callee) = self.library_function(span, LangItem::CheckedIndex, &[]) {
+            let result = self.temporary(span, self.cx.types.unit());
+            self.push_call(span, result, callee, &[index, length]);
+        }
+    }
+
+    /// A const argument is passed as a `usize`, which holds the bits of any other type.
+    pub(crate) fn const_parameter(&mut self, to: Delivery, argument: Ty)
+        requires known { IsReady self.old × CanDeliver self.old to × HasTy self.old argument }
+        ensures { Keeps self.old self.new }
+    {
+        let (ty, span) = (self.tree.ty(to.expr), self.tree.span(to.expr));
+        if self.cx.types.head(ty) == Head::Scalar(Scalar::Int(IntTy::Usize)) {
+            return self.deliver(to, Rvalue::ConstParameter(argument));
+        }
+
+        let word = self.cx.types.index();
+        let bits = self.temporary(span, word);
+        self.assign(span, bits, Rvalue::ConstParameter(argument));
+        self.deliver_bits(to, word, Value::Move(bits));
+    }
+
+    fn deliver_bits(&mut self, to: Delivery, word: Ty, bits: Value)
+        requires bits { HasValue self.old bits }
+        requires known { IsReady self.old × CanDeliver self.old to × HasTy self.old word }
+        ensures { Keeps self.old self.new }
+    {
+        let (ty, span) = (self.tree.ty(to.expr), self.tree.span(to.expr));
+        if self.cx.types.head(ty) == Head::Scalar(Scalar::Bool) {
+            let zero = Value::Constant(word, 0);
+            return self.deliver(to, Rvalue::Binary(body::BinaryOp::Ne, bits, zero));
+        }
+        if let Some(cast) = self.library_function(span, LangItem::TruncatingCast, &[word, ty]) {
+            self.finish_call(to, cast, &[bits]);
+        }
+    }
+
+    /// Of an array, or of what a slice points to.
+    pub(crate) fn length_of(&mut self, span: Span, whole: Place) -> Value
+        requires whole { Has self.old whole }
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { HasValue self.new result }
+    {
+        let (ty, word) = (self.ty_of(whole), self.cx.types.index());
+        if self.cx.types.head(ty) != Head::Array
+            && let Origin::Inside(slice, _) = self.open.draft.places().origin(whole)
+        {
+            return Value::Copy(self.step(slice, Step::Field(LENGTH_FIELD), word));
+        }
+        let argument = self.cx.types.child(ty, 1);
+        if let Head::Number(known) = self.cx.types.head(argument) {
+            return Value::Constant(word, known);
+        }
+        let length = self.temporary(span, word);
+        self.assign(span, length, Rvalue::ConstParameter(argument));
+        Value::Move(length)
+    }
+
+    /// A proof forgets a slice's length once its elements may have been written, so an index that runs
+    /// code is followed by the checks of the slices before it.
+    pub(crate) fn check_rows_again(&mut self, span: Span, whole: Place, index: Expr)
+        requires whole { Has self.old whole }
+        requires known { IsReady self.old × HasExpr self.old index }
+        ensures { Keeps self.old self.new }
+    {
+        let rows = self.slice_elements(whole);
+        if rows.is_empty() || self.effect_of(index) == Effect::Reads {
+            return;
+        }
+        for back in (0..rows.len()).rev() {
+            self.check_index(span, rows[back]);
+        }
+    }
+
+    /// Those on the way to a place, with the nearest first.
+    fn slice_elements(&self, place: Place) -> Vec<Place>
+        requires place { Has self.now place }
+        requires known { IsReady self.now }
+        ensures { HasAll self.now result }
+    {
+        let (mut rows, mut current) = (Vec::new(), place);
+        while let Origin::Inside(parent, step) = self.open.draft.places().origin(current) {
+            let is_array = self.cx.types.head(self.ty_of(parent)) == Head::Array;
+            if matches!(step, Step::Element(_)) && !is_array {
+                rows.push(current);
+            }
+            current = parent;
+        }
+        rows
+    }
+
+    /// A proof can't lend several parts of an element, or a `dyn` in one, so the Rust dialect borrows it first.
+    pub(crate) fn out_of_element(&mut self, span: Span, place: Place, is_needed: bool) -> Place
+        requires place { Has self.old place }
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        if !is_needed || !self.checks_at_run_time() || !self.is_in_element(place) {
+            return place;
+        }
+        // Behind the new reference, a pinned slice would be a plain one.
+        if self.is_in_pin_ref(place) {
+            return place;
+        }
+        let ty = self.ty_of(place);
+        let reference = self.cx.types.reference(Access::Unique, ty);
+        let borrow = self.borrow(span, Access::Unique, place);
+        self.behind(span, reference, borrow, ty)
+    }
+
+    fn is_in_element(&self, place: Place) -> bool
+        requires { Has self.now place }
+    {
+        let mut current = place;
+        while let Origin::Inside(parent, step) = self.open.draft.places().origin(current) {
+            if let Step::Element(_) = step {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    pub(crate) fn library_item(&mut self, span: Span, lang: LangItem) -> Option<ItemId>
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures typed { IfSome result (HasLang self.new.cx.types lang) }
+    {
+        let found = self.cx.types.lang(lang);
+        if found.is_none() {
+            self.cx.report(span, Error::LibraryLacksDialect);
+        }
+        found
+    }
+
+    pub(crate) fn library_function(
+        &mut self,
+        span: Span,
+        lang: LangItem,
+        types: &[Ty],
+    ) -> Option<Callee>
+        requires known { IsReady self.old × HasTys self.old types.now }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (HasCallee self.new) }
+    {
+        Some(Callee::Item(self.library_item(span, lang)?, self.type_list(types)))
+    }
+
+    fn library_method(
+        &mut self,
+        span: Span,
+        lang: LangItem,
+        self_ty: Ty,
+        other: Option<Ty>,
+        output: Ty,
+    ) -> Option<Callee>
+        requires known {
+            IsReady self.old
+            × HasTy self.old self_ty
+            × HasAnyTy self.old other
+            × HasTy self.old output
+        }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { IfSome result (HasCallee self.new) }
+    {
+        let trait_id = self.library_item(span, lang)?;
+
+        // `a += b` calls `Add` here, which the type checker doesn't know.
+        if self.cx.types.has_imports()
+            && let Some(&witness) = self
+                .cx
+                .method(span, trait_id, self_ty, other)?
+                .1
+                .as_slice()
+                .last()
+            && self.cx.types.has_named_impl(witness)
+        {
+            self.cx.report(span, Error::ImportedOperator);
+            return None;
+        }
+        Some(self.find_method(span, lang, self_ty, other, output)?.1)
+    }
+
+    pub(crate) fn call_into_temporary(
+        &mut self,
+        span: Span,
+        ty: Ty,
+        callee: Callee,
+        arguments: &[Value],
+    ) -> Place
+        requires callee { HasCallee self.old callee }
+        requires arguments { HasValues self.old arguments.now }
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let result = self.temporary(span, ty);
+        self.push_call(span, result, callee, arguments);
+        self.pending(result);
+        result
+    }
+}
+
+fn is_called(op: body::BinaryOp, on: Number, wraps: bool) -> bool {
+    match on {
+        Number::Int(int) => int.is_wide() && !(wraps && matches!(op, body::BinaryOp::Add | body::BinaryOp::Sub | body::BinaryOp::Mul)),
+        Number::Float(_) => matches!(op, body::BinaryOp::Rem),
+    }
+}

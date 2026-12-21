@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a segment's owner has of it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Unsafe.Memory use bytes_at
+from Rattle.heap.specs.Basics use below, has_flag, has_size, room_for, word_lent
+from Rattle.heap.specs.Layout use
+    Padding, Page, PageType, Segment, SegmentType, header_of, inside, page_field, page_header,
+    segment_field
+from Rattle.heap.specs.Pages use
+    backs, blank, delayed_block, freed_block, lent_back, mapped, owner, segment_share
+from Rattle.heap.specs.Queue use unlinked
+from Rattle.heap.specs.Sizes use IsBlockSize, header, tail
+from Rattle.heap.specs.Stack use Block
+from Rattle.heap.specs.Vacant use surroundings
+from RattleAssertions.Shares use whole
+from RattleLanguage.Types use Declarations, array_of
+from RattleLanguage.Value use Pointer
+from RattleOwnership.Atom use has_remainder
+from RattleOwnership.Formula use Formula, fatom, fdead, ◌⋆◌
+from RattleOwnership.Formula.Binders use fsome
+from RattleOwnership.Values use bool_type, type_size, usize_type
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub from Rattle.heap.specs.Pages use Status, empty_page, held, page_in, parked, queued, unused
+
+abbrev pub is_used : Status → Bool
+is_used unused = false
+is_used _ = true
+
+abbrev pub is_held : Status → Bool
+is_held queued = true
+is_held _ = false
+
+abbrev pub used_below : ℕ → (ℕ → Status) → ℕ
+used_below zero _ = 0
+used_below (suc n) status = cond (is_used (status n)) 1 0 + used_below n status
+
+pub record Entry : Type 0 where
+  pub segment : Segment
+  pub status : ℕ → Status
+
+abbrev pub used_pages : Entry → ℕ
+used_pages e = used_below e.segment.page_count e.status
+
+abbrev pub with_status : Entry → ℕ → Status → Entry
+with_status e j x = record e { status = λ k. cond (eqb k j) x (e.status k) }
+
+-- Any page of it can hold blocks of this size.
+abbrev pub CanHold : Segment → (block_size : ℕ) → Type 0
+CanHold s size =
+    IsBlockSize size × header + size + tail ≤ s.page_size × s.page_size ≤ 8191 * size
+
+abbrev pub unmapped {𝓁} : Segment → Formula {𝓁}
+unmapped s = fdead [ s.atom ]
+
+-- What a stack holds.
+pub data Stacked : Type 0 where
+  delayed_blocks abandoned_segments : Stacked
+  freed_blocks : Page → Stacked
+
+mod _ {𝓁} ⦃D : Declarations⦄ where
+  abbrev pub slot : Segment → ℕ → Status → Formula {𝓁}
+  slot s j x =
+      has_flag (page_field s j 14) (is_used x) ⋆ has_flag (page_field s j 17) (is_held x) ⋆ held s j x
+
+  -- All that unmapping needs and nothing else uses.
+  unfoldable pub backing : Segment → Formula {𝓁}
+  backing s =
+      surroundings s
+      ⋆ bytes_at (inside s (type_size SegmentType)) (header - type_size SegmentType)
+      ⋆ room_for bool_type (segment_field s 11)
+      ⋆ room_for Padding (segment_field s 8)
+      ⋆ fatom (has_remainder (array_of PageType 32) whole (segment_field s 9) 0)
+      ⋆ word_lent s.atom usize_type (segment_field s 7) (owner (mapped s))
+      ⋆ below 32 λ j.
+        cond (ltb j s.page_count)
+          (fatom (has_remainder PageType whole (page_header s j) 0) ⋆ lent_back s j)
+          (room_for PageType (page_header s j))
+
+  -- It has neither of the segment's links.
+  abbrev pub segment : Entry → Formula {𝓁}
+  segment e =
+      let s = e.segment in
+      backs s
+      ⋆ has_size whole (segment_field s 5) (used_pages e)
+      ⋆ has_size whole (segment_field s 4) s.page_count
+      ⋆ has_size whole (segment_field s 3) s.page_size
+      ⋆ segment_share s s.page_count
+      ⋆ backing s
+      ⋆ below s.page_count λ j. slot s j (e.status j)
+
+  abbrev pub unstacked : Segment → Formula {𝓁}
+  unstacked s = room_for Block (segment_field s 1)
+
+  abbrev pub loose : Entry → Formula {𝓁}
+  loose e = segment e ⋆ unstacked e.segment ⋆ unlinked (header_of e.segment)
+
+  abbrev pub new_segment : Pointer → (page_size page_count : ℕ) → Formula {𝓁}
+  new_segment p size count =
+      fsome ((s : Segment) × (p ≡ header_of s) × (s.page_size ≡ size) × (s.page_count ≡ count))
+        λ z. loose (record { segment = z.0; status = λ _. unused })
+
+  abbrev pub page_taken : Entry → Pointer → Formula {𝓁}
+  page_taken e p =
+      fsome
+        ((j : ℕ) × j < e.segment.page_count × (e.status j ≡ unused) × (p ≡ page_header e.segment j))
+        λ z. segment (with_status e z.0 queued) ⋆ unlinked p ⋆ blank e.segment z.0
+
+  abbrev pub abandoned : Pointer → Formula {𝓁}
+  abandoned p =
+      fsome ((e : Entry) × (p ≡ segment_field e.segment 1))
+        λ z. segment z.0 ⋆ unlinked (header_of z.0.segment)
+
+  abbrev pub entry : Stacked → Pointer → Formula {𝓁}
+  entry delayed_blocks = delayed_block
+  entry abandoned_segments = abandoned
+  entry (freed_blocks P) = freed_block P

@@ -1,0 +1,266 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a thread can own of the machine. Each assertion has plain data for its arguments, so a stored
+-- formula can name it. `State.antt` ties them to the machine's state.
+
+mod Memory {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from Prim.Native.String use String
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, seen, ◌∗◌
+from RattleAssertions.Derived {𝓁} use ◌or◌
+from RattleAssertions.Ghost {𝓁} use Registry, Table, each_below, variable
+from RattleAssertions.Quantifiers use exists, given, truth
+from RattleAssertions.Shares use Piece, Share, half, whole
+from RattleAssertions.Views use ◌⊆◌
+from RattleDenotation.Platform use Event, Exchange, SystemCall, SystemRequest, replied, requested
+from RattleGuarantees.Calls use calls_of
+from RattleLanguage.Bytes use Bytes, Range, range
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Value use BlockId, Byte, Pointer
+from RattleMachine.History use History, Location, Message, View
+from RattleMemory.Memory use BlockKind, ThreadId, block_id
+from RattleTriples.Fold use Fold
+from RattleTriples.Locations use covers, located, offset_by
+from RattleTriples.Obligations use Futex, Milestone, Obligation, Stage
+from RattleTriples.Outside use Ending, FreesReports, Outside, exited, is_of
+from RattleTriples.Permissions use Permissions
+from RattleTriples.State.Messages use WordHistory, WordShape, first_message, latest_of
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+mod _ ⦃R : Resources⦄ where
+  -- The cells of a table that belong to a location's bytes.
+  unfoldable pub over : {X : Type 0} → Table X → Location → (ℕ → ℕ → Piece X) → Assertion
+  over T l r = T.owns λ b a k. cond (covers l b a) (r a k) none
+
+-- A block's kind and addresses outlast it.
+pub data BlockState : Type 0 where
+  unmade : BlockState
+  in_use freed : BlockKind × Range → BlockState
+
+-- One of a thread's thread locals.
+pub record ThreadLocal : Type 0 where
+  pub id : StaticId
+  pub pointer : Pointer
+  pub size : ℕ
+
+-- What a thread's parent left with the ledger in its name.
+pub data Stake : Type 0 where
+  vacant released : Stake
+  held : Share → Stake
+
+-- What a thread left with the machine when it went to sleep.
+pub record Sleep : Type 0 where
+  pub futex : Futex
+  pub owes : List Obligation
+
+-- Some system calls, and the sequences that they may form as they complete.
+pub record Protocol : Type (𝓁 + 1) where
+  pub covers : SystemRequest → Bool
+  pub Allowed : List Exchange → Type 𝓁
+
+-- The machine's ghost state, and what is claimed of one run. Every proof is for any of these.
+pub record Machine ⦃R : Resources⦄ : Type (𝓁 + 2) where
+  -- By block and address. Cell 0 has a byte's value, and the others are the right to write it.
+  pub bytes : Table (Option Byte)
+  -- By block, address and access: whether that access needed the whole byte.
+  pub accesses : Table Bool
+  -- Histories that the machine has had.
+  pub snapshots : Registry (Lift {0, 𝓁 + 1} History)
+  -- By block.
+  pub blocks : Table BlockState
+  pub exposures : Table Bool
+  -- The rest are named by a thread, an address or a number of their own.
+  pub locals : Table (List ThreadLocal)
+  pub log : Table (List Event)
+  pub owed : Table (List Obligation)
+  pub setbacks : Table Bool
+  pub addresses : Table (Unit {0})
+  pub promises : Table (Option (Futex × Stage))
+  pub sleeps : Table (Option (Sleep × Bool))
+  -- The futex that each thread counts on, and what each address's wakers had seen.
+  pub waits : Table (Option ((ThreadId → Option Futex) × (ℕ → View)))
+  pub credits : Table (Option Milestone)
+  -- The right to end the scope of a block of stack whose storage has already ended.
+  pub retired : Registry (Lift {0, 𝓁 + 1} Obligation)
+  pub horizons : Table Bool
+  pub running : Table (Unit {0})
+  pub stakes : Table Stake
+  pub receipts : Table (Unit {0})
+  pub closing : Table Bool
+  -- Where the loader put each static.
+  pub static_pointer : StaticId → Option Pointer
+  pub system_calls : (name : String) → Option SystemCall
+  -- `main`'s fold. A triple reads whether it may abort, before a report.
+  pub fold : Fold
+  -- The calls that any code may make. They aren't logged.
+  pub is_free : SystemRequest → Bool
+  -- What the log may be.
+  pub Allowed : List Event → Type 𝓁
+  pub outside : Outside
+  -- How the program may return or exit.
+  pub Final : Ending → List Exchange → Type 𝓁
+  -- Whether `main` has to show that every thread it leaves behind is bound to end.
+  pub joins_all : Bool
+  -- Whether the ledger has every share from the start, so that `main` has none.
+  pub retires_main : Bool
+
+-- The program claims nothing that such code could break.
+pub record Granted ⦃R : Resources⦄ ⦃M : Machine⦄ (p : Permissions) : Type 𝓁 where
+  pub exits : p.exits ≡ true → (status : ℕ) (calls : List Exchange) → M.Final (exited status) calls
+  pub calls : (call : SystemRequest) → p.calls call ≡ true → M.is_free call ≡ true
+  pub detaches : p.detaches ≡ true → M.joins_all ≡ false
+
+-- The protocol's calls are logged, and the program allows whatever it does.
+pub record IsClaimed ⦃R : Resources⦄ ⦃M : Machine⦄ (P : Protocol) : Type 𝓁 where
+  pub is_logged : (call : SystemRequest) → P.covers call ≡ true → M.is_free call ≡ false
+  pub may_ask : (events : List Event) (thread : ThreadId) (call : SystemRequest)
+      → P.covers call ≡ true
+      → M.Allowed events
+      → M.Allowed (events ++ [ requested thread call ])
+  pub may_hear : (events : List Event) (thread : ThreadId) (call : Exchange)
+      → P.covers call.request ≡ true
+      → P.Allowed (calls_of events ++ [ call ])
+      → M.Allowed events
+      → M.Allowed (events ++ [ replied thread call ])
+
+-- The machine has the other half of the value.
+abbrev pub value_piece : Share → Byte → ℕ → Piece (Option Byte)
+value_piece q x zero = some (half q, some x)
+value_piece q x (suc _) = some (q, none)
+
+abbrev pub unseen_pieces : Share → View → ℕ → ℕ → Piece Bool
+unseen_pieces q V _ k = cond (V k) none (some (q, false))
+
+mod _ ⦃R : Resources⦄ ⦃M : Machine⦄ where
+  -- ---- Memory
+
+  abbrev pub values_at : Share → Location → (contents : (address : ℕ) → Byte) → Assertion
+  values_at q l contents = over M.bytes l λ a. value_piece q (contents a)
+
+  -- Each access leaves a piece of its cells with the machine. So V has every write to l, and every
+  -- read too if the share is whole.
+  abbrev pub untouched : Share → Location → View → Assertion
+  untouched q l V = over M.accesses l (unseen_pieces q V)
+
+  -- A share of some bytes, whose thread has seen every access that it could race with.
+  unfoldable pub span_at : Share → Location → (contents : (address : ℕ) → Byte) → Assertion
+  span_at q l contents = values_at q l contents ∗ exists λ V. untouched q l V ∗ seen V
+
+  -- A share of an address, whichever block is there.
+  unfoldable pub address_at : Share → (address : ℕ) → Assertion
+  address_at q address = exists (variable M.addresses address q)
+
+  unfoldable pub byte_at : Share → Pointer → Byte → Assertion
+  byte_at q p x = exists λ (z : (id : BlockId) × (block_id p ≡ some id)).
+      span_at q (located z.0 p.address 1) (λ _. x) ∗ address_at q p.address
+
+  unfoldable pub bytes_at : Share → Pointer → (size : ℕ) → Bytes → Assertion
+  bytes_at q p size xs = each_below size λ i. byte_at q (offset_by p i) (xs i)
+
+  -- The right to free the block that starts at p.
+  unfoldable pub allocation : BlockKind → Pointer → (size : ℕ) → Assertion
+  allocation kind p size = exists λ (z : (id : BlockId) × (block_id p ≡ some id)).
+      variable M.blocks z.0 (half whole) (in_use (kind, range p.address size))
+
+  -- The block that p points into has been exposed.
+  unfoldable pub exposed : Pointer → Assertion
+  exposed p =
+      exists
+        λ (z : Share × (id : BlockId) × (block_id p ≡ some id)). variable M.exposures z.1 z.0 true
+
+  abbrev pub static_at : StaticId → Pointer → Assertion
+  static_at id p = truth (M.static_pointer id ≡ some p)
+
+  -- The machine has had this history.
+  unfoldable pub snapshot : History → Assertion
+  snapshot h = exists λ i. M.snapshots.entry i (record { lower = h })
+
+  -- The whole of some bytes, as an atomic. It has its messages since it became one, latest first.
+  -- A thread can use it once it has seen `start`, even if the word is at a later view.
+  unfoldable pub word_at : Pointer → (size : ℕ) (start : View) → List Message → Assertion
+  word_at p size start messages = exists λ (z : WordShape p size (latest_of messages).bytes × View).
+      let l = located z.0.block p.address size in
+      values_at whole l (λ a. (latest_of messages).bytes (a - p.address))
+      ∗ untouched whole l z.1
+      ∗ seen z.1
+      ∗ (truth ((xs : Bytes) × (messages ≡ [ first_message size xs ]) × z.1 ⊆ start)
+          or exists λ h. given (WordHistory h l start z.1 messages) (snapshot h))
+
+  -- Every later fence acquires V.
+  unfoldable pub fenced : View → Assertion
+  fenced V = exists λ (h : History). given (V ⊆ h.fenced) (snapshot h)
+
+  -- ---- System calls
+
+  -- The requests and replies so far, less the free ones. The machine has the other half.
+  unfoldable pub logged : List Event → Assertion
+  logged = variable M.log 0 (half whole)
+
+  -- The log, read as its completed calls, and the right to add any call that the protocol allows.
+  unfoldable pub trace : Protocol → List Exchange → Assertion
+  trace P calls =
+      exists
+        λ (z : (events : List Event) × (calls_of events ≡ calls)
+            × IsClaimed P
+            × (all (is_of P.covers) events ≡ true)).
+          logged z.0
+
+  -- ---- Threads
+
+  abbrev pub local_allocation : ThreadId → ThreadLocal → Assertion
+  local_allocation me l = allocation (BlockKind.thread_local l.id me) l.pointer l.size
+
+  abbrev pub beside_allocations : ThreadId → List ThreadLocal → Assertion → Assertion
+  beside_allocations me [] P = P
+  beside_allocations me (l ∷ rest) P = local_allocation me l ∗ beside_allocations me rest P
+
+  -- All the thread locals that this thread has made, with the right to free each.
+  unfoldable pub thread_locals : ThreadId → List ThreadLocal → Assertion
+  thread_locals me locals = beside_allocations me locals (variable M.locals me (half whole) locals)
+
+  -- All the wake-ups that this thread owes.
+  unfoldable pub obligations : ThreadId → List Obligation → Assertion
+  obligations me = variable M.owed me (half whole)
+
+  abbrev pub thread_start : ThreadId → Assertion
+  thread_start me = obligations me [] ∗ thread_locals me []
+
+  -- A share of the right to start a thread that may never end. It is free if the program may detach.
+  unfoldable pub running : Share → Assertion
+  running q = cond M.joins_all (variable M.running 0 q tt) emp
+
+  -- Whoever has a share is in a program that may detach, so nobody has to give one back.
+  abbrev pub SharesAreFree : Type 0
+  SharesAreFree = (M.joins_all ≡ false) ⊎ (M.retires_main ≡ true)
+
+  abbrev pub ReportsAreFree : Type 0
+  ReportsAreFree = M.fold.may_abort ≡ true → FreesReports M.outside M.is_free
+
+  unfoldable pub has_stake : ThreadId → Stake → Assertion
+  has_stake t = variable M.stakes t (half whole)
+
+  -- The right to take p back out of the ledger, once t is bound to end.
+  abbrev pub deposit : ThreadId → Share → Assertion
+  deposit t p = has_stake t (held p)
+
+  -- No share is left in t's name. This can be copied.
+  unfoldable pub has_retired : ThreadId → Assertion
+  has_retired t = exists λ q. variable M.stakes t q released
+
+  -- The ledger's receipt for a new thread, which the machine takes.
+  unfoldable pub enrolled : ThreadId → Assertion
+  enrolled t = variable M.receipts t whole tt
+
+  -- The ledger has every share. This can be copied.
+  unfoldable pub all_joined : Assertion
+  all_joined = exists λ q. variable M.closing 0 q true
+
+  -- The run has at most n setbacks left. A loop that tries again after one has this for its measure.
+  unfoldable pub setbacks_at_most : ℕ → Assertion
+  setbacks_at_most n = exists λ q. variable M.setbacks n q true

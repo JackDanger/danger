@@ -1,0 +1,141 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! How long a line takes, in cycles of a wide processor, and which operands count as folded into
+//! the line that reads them. This is a heuristic.
+
+ghost { from Rattle.simplify.specs.Kept use Good };
+ghost { from Rattle.simplify.specs.Walk.Reading use Associates };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use crate::walk::chains::arrivals::Arrivals;
+use machine::Size;
+use mid::{BinOp, Func, Inst, Operand, ThreeOp, UnOp};
+use support::word;
+
+/// The operation of a chain.
+#[derive(Clone, Copy)]
+pub struct Link {
+    pub op: BinOp,
+    pub s: Size,
+}
+
+/// How the line that made an operand joins the link that reads it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fold {
+    No,
+    Number,
+    /// At no cost in time, as a short shift under a sum.
+    Quick,
+}
+
+pub fn associates(op: BinOp) -> bool
+    ensures { T result → Associates op }
+{
+    match op {
+        BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor => true,
+        _ => false,
+    }
+}
+
+pub fn latency(inst: Inst) -> u32 {
+    match inst {
+        Inst::AssumeFits { .. } | Inst::AssumeIs { .. } => 0,
+        Inst::Set { .. } | Inst::Select { .. } => 2,
+        Inst::Bin {
+            op: BinOp::Mul | BinOp::Deposit | BinOp::Extract,
+            ..
+        }
+        | Inst::FloatBin { .. }
+        | Inst::IntToFloat { .. }
+        | Inst::FloatToInt { .. }
+        | Inst::FloatToFloat { .. }
+        | Inst::Lanes { .. } => 3,
+        Inst::Bin {
+            op: BinOp::MulHigh | BinOp::MulHighSigned,
+            ..
+        }
+        | Inst::Load { .. } => 4,
+        Inst::Bin {
+            op: BinOp::ClmulLow | BinOp::ClmulHigh,
+            ..
+        } => 8,
+        Inst::Div { .. }
+        | Inst::Three {
+            op: ThreeOp::Divide { .. },
+            ..
+        } => 12,
+        _ => 1,
+    }
+}
+
+/// A line carries a number below this, or its negation.
+const NUMBER_LIMIT: u64 = 1 << 31;
+
+/// A sum shifts its operand left by this much.
+const MAX_QUICK_SHIFT: u64 = 3;
+
+fn fold_of_number(link: Link, bits: u64) -> Fold {
+    let w = word::width_of(link.s);
+    if word::low(w, bits) < NUMBER_LIMIT || word::low(w, word::neg(bits)) < NUMBER_LIMIT {
+        Fold::Number
+    } else {
+        Fold::No
+    }
+}
+
+impl Arrivals {
+    pub fn fold(&self, f: &Func, link: Link, operand: Operand) -> Fold
+        requires { Good f.now }
+    {
+        if let Operand::Imm { bits } = operand {
+            return fold_of_number(link, bits);
+        }
+        match self.sole_writer(f, operand) {
+            Inst::Bin {
+                op: BinOp::Shl,
+                rhs: Operand::Imm { bits },
+                ..
+            } if link.op == BinOp::Add && bits <= MAX_QUICK_SHIFT => Fold::Quick,
+            Inst::Un { op: UnOp::Not, .. } if link.op == BinOp::And => Fold::Quick,
+            _ => Fold::No,
+        }
+    }
+
+    /// When a link can start on the operand.
+    pub fn arrival(&self, f: &Func, link: Link, operand: Operand) -> u32
+        requires { Good f.now }
+    {
+        let time = self.time_of(operand);
+        match self.fold(f, link, operand) {
+            Fold::No | Fold::Number => time,
+            Fold::Quick => time.saturating_sub(1),
+        }
+    }
+
+    /// When the link is done that takes the operand, if its other side is there at `from`.
+    pub fn time_after(&self, f: &Func, link: Link, from: u32, operand: Operand) -> u32
+        requires { Good f.now }
+    {
+        let start = from.max(self.floor).max(self.arrival(f, link, operand));
+        start.saturating_add(1)
+    }
+
+    pub fn time_of_pair(&self, f: &Func, link: Link, a: Operand, b: Operand) -> u32
+        requires { Good f.now }
+    {
+        if self.fold(f, link, b) != Fold::No {
+            self.time_after(f, link, self.time_of(a), b)
+        } else {
+            self.time_after(f, link, self.time_of(b), a)
+        }
+    }
+
+    /// A link takes in one operand's line at most.
+    pub fn both_fold(&self, f: &Func, link: Link, a: Operand, b: Operand) -> bool
+        requires { Good f.now }
+    {
+        self.fold(f, link, a) != Fold::No && self.fold(f, link, b) != Fold::No
+    }
+}

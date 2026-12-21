@@ -1,0 +1,435 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Float instructions.
+
+pub mod RoundTrip
+pub mod Theory
+pub mod Values
+pub mod Steps
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Instructions use
+    Double, Instruction, Precision, Rax, Single, ToXmm, Xmm, Xmm0, Xmm1
+from Rattle.assembler.specs.Lemmas.Running use From, Goal, assume_words, same_address
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, float_in, float_part, format_of, set_register, set_xmm
+from Rattle.x64_refinement.specs.Convention use Holds, type_of, word_bytes
+from Rattle.x64_refinement.specs.Internal.Frame use a_float
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    Represents, eq_of_eqb_Format, holds_of_represents, own_layout, represents_of_holds, scalar_of
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use Flow, finish_with, run_action
+from RattleDenotation.Expressions use Locals, cast_by, gives_in, read, read_as, with_bits
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleIeee.Bits use nan_bits, of_bits
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, Format, binary32, binary64, inf
+from RattleLanguage.Floats use
+    FloatTy, as_float, as_float_type, common_type, float_result, is_pattern, some_nan
+from RattleLanguage.Operators use binary_mode, binary_value, float_binary, rounded_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Floats use nans_are_choices
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    BinaryOp, Local, Mode, Operand, Rvalue, Ty, any_nan, assign, binary, copy_sign, i128,
+    local_types, rounding_cast, u128
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Provenance, Value, bool, eqb_Format, float, int, maybe_nan, ptr
+from RattleMachine.Thread use Computation, Thread
+from RattleMemory.Memory use Memory
+from RattleMini.Code use Code, assemble, emit, ◌++◌
+from RattleMini.Frames use Home
+from RattleMini.Statements.Calls use as_word, keep_result, put
+from RattleMini.Statements.Floats use conversion, float_code, in_xmm, instructions, precision_of
+from RattleMiniProof.Activation.Trees use giving, if_found, no_action, picking, regrouped, world_on
+from RattleMiniProof.Control.Claims use GoesOn, IsAt, IsRunBy
+from RattleMiniProof.Control.Floats.Steps use Leaves, runs_conversion, runs_operator
+from RattleMiniProof.Control.Floats.Values use
+    IsFloatOperand, float_operand, float_type, represents_result, seen
+from RattleMiniProof.Control.Passing use FitsWord, keeps_result, puts_word
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use Activation, At, Described, Heap, IsFrame, PublicIn, Ready, Scope
+from RattleMiniProof.Machine.Commands.Steps use saved
+from RattleMiniProof.Machine.Placed use first_of, past, past-join, rest_of
+from RattleMiniProof.Machine.X64.Steps use step
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Typing use is_of_type
+from RattleTrees.Node use ω
+from RattleTrees.Tree use ◌>>=◌
+from std.Bool use Bool, false, not, true, ◌||◌
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev IsFloat : Precision → Value → Type 0
+IsFloat p value = scalar_of value ≡ some (a_float (format_of p))
+
+float_by_type : (declarations : Declarations) (ty : Concrete) (value : Value) (p : Precision)
+    → IsOf declarations value ty
+    → precision_of ty ≡ some p
+    → IsFloat p value
+float_by_type _ (scalar (Ty.float binary32)) (float binary32 _) _ _ found =
+    rw (← some-injective _ _ found)
+float_by_type _ (scalar (Ty.float binary64)) (float binary64 _) _ _ found =
+    rw (← some-injective _ _ found)
+float_by_type _ (scalar (Ty.float binary32)) _ _ never _ = absurd (cc only never)
+float_by_type _ (scalar (Ty.float binary64)) _ _ never _ = absurd (cc only never)
+float_by_type _ (scalar (Ty.maybe_nan binary32)) (maybe_nan binary32 _) _ _ found =
+    rw (← some-injective _ _ found)
+float_by_type _ (scalar (Ty.maybe_nan binary64)) (maybe_nan binary64 _) _ _ found =
+    rw (← some-injective _ _ found)
+float_by_type _ (scalar (Ty.maybe_nan binary32)) (maybe_nan binary64 none) _ never _ =
+    absurd (cc only never)
+float_by_type _ (scalar (Ty.maybe_nan binary64)) (maybe_nan binary32 none) _ never _ =
+    absurd (cc only never)
+float_by_type _ (scalar (Ty.maybe_nan binary32)) _ _ never _ = absurd (cc only never)
+float_by_type _ (scalar (Ty.maybe_nan binary64)) _ _ never _ = absurd (cc only never)
+float_by_type _ _ _ _ _ never = absurd (cc only never)
+
+fits_word : (Public : Provenance → Type 0) (word : ℕ) (value : Value)
+    → Represents Public word value
+    → FitsWord value
+fits_word _ _ (int u128 _) it = absurd it.2
+fits_word _ _ (int i128 _) it = absurd it.2
+fits_word _ _ (int _ _) _ = refl
+fits_word _ _ (bool _) _ = refl
+fits_word _ _ (float _ _) _ = refl
+fits_word _ _ (maybe_nan _ _) _ = refl
+fits_word _ _ (ptr _) _ = refl
+fits_word _ _ _ never = absurd never
+
+operand_in : (declarations : Declarations)
+    → declarations.target ≡ x86_64
+    → (Describes : Provenance → Type 0) (memory : Memory) (p : Precision) (word : ℕ) (value : Value)
+    → IsFloat p value
+    → word < 2 ^ 64
+    → Holds declarations (Encodes Describes memory) value (word_bytes word)
+    → (forgets : Bool) × IsFloatOperand (float_part p word) value (format_of p) forgets
+operand_in declarations is_for_x86 Describes memory Single word value is_float is_word holds =
+    float_operand (IsPublic Describes memory) _ value binary32
+      (represents_of_holds declarations is_for_x86 Describes memory word value _ is_float is_word
+        holds)
+      is_float
+operand_in declarations is_for_x86 Describes memory Double word value is_float is_word holds =
+    float_operand (IsPublic Describes memory) _ value binary64
+      (represents_of_holds declarations is_for_x86 Describes memory word value _ is_float is_word
+        holds)
+      is_float
+
+abbrev on_floats : BinaryOp → (a b : Value) → Option Value
+on_floats op a b = bind (as_float a) λ left.
+    bind (as_float b)
+      λ right. bind (common_type left.0 right.0) λ ty. float_binary op ty left.1 right.1
+
+are_floats : (p : Precision) (op : BinaryOp) (a b : Value) (code : List Instruction)
+    → instructions op p ≡ some code
+    → IsFloat p a
+    → binary_value op a b ≡ on_floats op a b
+are_floats _ copy_sign _ _ _ never _ = absurd (cc only never)
+are_floats _ _ (float _ _) _ _ _ _ = refl
+are_floats _ _ (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ _ (int u128 _) _ _ _ never = absurd (cc only never)
+are_floats _ _ (int i128 _) _ _ _ never = absurd (cc only never)
+are_floats _ _ _ _ _ _ never = absurd (cc only never)
+
+has_format : (p : Precision) (b : Value) (it : FloatTy × Float)
+    → as_float b ≡ some it
+    → eqb_Format (format_of p) it.0.format ≡ true
+    → IsFloat p b
+has_format p (float format _) it found same =
+    ap (λ f. some (a_float f))
+      (sym (eq_of_eqb_Format _ _ (rw (← some-injective _ it found) at same)))
+has_format p (maybe_nan format _) it found same =
+    ap (λ f. some (a_float f))
+      (sym (eq_of_eqb_Format _ _ (rw (← some-injective _ it found) at same)))
+has_format _ _ _ never _ = absurd (cc only never)
+
+same_format : (format : Format) → eqb_Format format format ≡ true
+same_format binary32 = refl
+same_format binary64 = refl
+
+rounding_ignores : (format : Format) (forgets : Bool) (x : Float)
+    → rounded format (seen forgets x) ≡ rounded format x
+rounding_ignores _ true (inf _) = refl
+rounding_ignores _ _ _ = refl
+
+abbrev forgets_nan : Concrete → Bool
+forgets_nan (scalar (Ty.maybe_nan _)) = true
+forgets_nan _ = false
+
+abbrev rounds_to : Mode → Concrete → Value → Option Value
+rounds_to mode to value = elim to [ scalar ty ↦ rounded_value mode ty value | _ ↦ none ]
+
+rounds_value : (mode : Mode) (ty : Ty) (value result : Value) (it : FloatTy × Float)
+    → as_float value ≡ some it
+    → rounded_value mode ty value ≡ some result
+    → bind (as_float_type ty) (λ own. float_result mode own (rounded own.format it.1)) ≡ some result
+rounds_value any_nan (Ty.maybe_nan _) _ _ _ _ never = absurd (cc only never)
+rounds_value mode ty (float _ _) result it found gives =
+    subst
+      (λ (x : FloatTy × Float).
+        bind (as_float_type ty) (λ own. float_result mode own (rounded own.format x.1))
+        ≡ some result)
+      (some-injective _ it found) gives
+rounds_value mode ty (maybe_nan _ _) result it found gives =
+    subst
+      (λ (x : FloatTy × Float).
+        bind (as_float_type ty) (λ own. float_result mode own (rounded own.format x.1))
+        ≡ some result)
+      (some-injective _ it found) gives
+rounds_value _ _ _ _ _ never _ = absurd (cc only never)
+
+rounds_float :
+    (mode : Mode) (to : Concrete) (new : Precision) (value result : Value) (it : FloatTy × Float)
+    → precision_of to ≡ some new
+    → as_float value ≡ some it
+    → rounds_to mode to value ≡ some result
+    → float_result mode (float_type (format_of new) (forgets_nan to)) (rounded (format_of new) it.1)
+      ≡ some result
+rounds_float mode (scalar (Ty.float binary32)) _ value result it found is_float gives =
+    rw (← some-injective _ _ found) (rounds_value mode _ value result it is_float gives)
+rounds_float mode (scalar (Ty.float binary64)) _ value result it found is_float gives =
+    rw (← some-injective _ _ found) (rounds_value mode _ value result it is_float gives)
+rounds_float mode (scalar (Ty.maybe_nan binary32)) _ value result it found is_float gives =
+    rw (← some-injective _ _ found) (rounds_value mode _ value result it is_float gives)
+rounds_float mode (scalar (Ty.maybe_nan binary64)) _ value result it found is_float gives =
+    rw (← some-injective _ _ found) (rounds_value mode _ value result it is_float gives)
+rounds_float _ _ _ _ _ _ never _ _ = absurd (cc only never)
+
+has_no_bits : (b : Bool) (word : ℕ) → none ≡ only_if (not b) word → b ≡ true
+has_no_bits true _ _ = refl
+has_no_bits false _ never = absurd (cc only never)
+
+still_ready :
+    {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {memory : Memory} {s t : Core}
+    → Ready this scope locals memory s
+    → saved t ≡ saved s
+    → t.bytes ≡ s.bytes
+    → Ready this scope locals memory t
+still_ready {this} {scope} {locals} {memory} ready same bytes = record {
+  registers = record {
+    rsp = cc only (same, ready.registers.rsp);
+    rbp = cc only (same, ready.registers.rbp);
+    others = cc only (same, ready.registers.others);
+  };
+  frame = subst⁻¹ (IsFrame this scope locals memory) bytes ready.frame;
+}
+
+mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {scope : Scope this} {locals : Locals} {h : Heap} (target : Local) (home : Home)
+    (rest : Flow → Computation) (is_home : this.plan.home target ≡ some home) where
+  abbrev assigning : Value → Computation
+  assigning value = finish_with this.context (local_types this.f) locals target value >>= rest
+
+  is_for_x86 : this.context.declarations.target ≡ x86_64
+  is_for_x86 = ap (λ (it : Declarations). it.target) this.same_declarations ∙ this.host.is_for_x86
+
+  mod _ {from : ℕ} {s : Core} (code : IsAt this (keep_result home) from)
+      (ready : Ready this scope locals h.memory s)
+      (goes_on : GoesOn this goal scope (past (keep_result home) from) rest) where
+    keeps : (value : Value)
+        → Represents (PublicIn this h.memory) (s.register Rax) value
+        → At this goal scope.frames (assigning value) h from s
+    keeps value represents =
+        keeps_result target home value rest is_home code ready
+          (holds_of_represents this.context.declarations is_for_x86 (Described this) h.memory _
+            value represents)
+          (fits_word _ _ value represents) goes_on
+
+    gives_bits : (value : Value)
+        → Represents (PublicIn this h.memory) (s.register Rax) value
+        → At this goal scope.frames (run_action (with_bits value) >>= assigning) h from s
+    gives_bits (maybe_nan format (some bits)) (is_small, is_bits) =
+        let same = (only_if_found (not (nan_bits format (s.register Rax))) _ (sym is_bits)).1 in
+        giving assigning (float format bits)
+          (keeps (float format bits) (subst (λ n. is_pattern format n ≡ true) same is_small, same))
+    gives_bits (maybe_nan format none) (is_small, is_none) =
+        let word = s.register Rax in
+        let same = nans_are_choices format word is_small (has_no_bits _ word is_none) in
+        picking assigning ω (λ choice. some (float format (some_nan format choice))) word
+          λ value is_value. keeps value (
+            subst (Represents (PublicIn this h.memory) word) (some-injective _ value is_value)
+              (subst⁻¹ (λ n. is_pattern format n ≡ true) same is_small, sym same))
+    gives_bits _ _ = no_action assigning
+
+    gives_result : (mode : Mode) (value : Value)
+        → Represents (PublicIn this h.memory) (s.register Rax) value
+        → At this goal scope.frames (run_action (gives_in mode value) >>= assigning) h from s
+    gives_result any_nan value represents = gives_bits value represents
+    gives_result _ value represents = giving assigning value (keeps value represents)
+
+  loads :
+      {thread : Thread} {from : ℕ} {s : Core} (x : Xmm) (a : Operand) (code : Code) (p : Precision)
+      (value : Value)
+      → in_xmm this.context this.plan x a ≡ some code
+      → read this.context locals a ≡ some value
+      → IsFloat p value
+      → IsAt this code from
+      → Ready this scope locals h.memory s
+      → ((word : ℕ) (forgets : Bool)
+          → IsFloatOperand (float_part p word) value (format_of p) forgets
+          → From goal
+              (world_on this scope.frames thread h)
+              (past code from)
+              (set_xmm x word (set_register Rax word s)))
+      → From goal (world_on this scope.frames thread h) from s
+  unfolding in_xmm
+  loads {thread} {from} {s} x a code p value is_code reads is_float at ready then =
+      let (it, is_word, same) = bind_found (as_word this.context this.plan a) _ is_code in
+      let is_it = some-injective _ code same in
+      let whole = subst⁻¹ (λ own. IsAt this own from) is_it at in
+      puts_word Rax a it value is_word reads (first_of whole) ready.registers.rbp ready.frame
+        λ word holds. assume_words λ words.
+          let (forgets, operand) =
+            operand_in this.context.declarations is_for_x86 (Described this) h.memory p word value
+              is_float (words.register Rax) holds in
+          step (ToXmm x Rax) (rest_of whole) tt tt refl (
+            same_address (sym (ap (λ own. past own from) is_it) ∙ past-join _ _ from)
+              (then word forgets operand))
+
+  finishes : {from : ℕ} {s t : Core} (listed : List Instruction) (mode : Mode) (result : Value)
+      → IsAt this (assemble listed ++ keep_result home) from
+      → GoesOn this goal scope (past (assemble listed ++ keep_result home) from) rest
+      → Ready this scope locals h.memory s
+      → Leaves (λ word. Represents (PublicIn this h.memory) word result) s t
+      → At this goal scope.frames
+          (run_action (gives_in mode result) >>= assigning)
+          h
+          (past (assemble listed) from)
+          t
+  finishes {from} listed mode result code goes_on ready (same, bytes, represents) =
+      gives_result (rest_of code) (still_ready ready same bytes)
+        (subst (λ to. GoesOn this goal scope to rest) (past-join _ _ from) goes_on) mode result
+        represents
+
+typed :
+    {linked : Linked} (this : Activation linked) (locals : Locals) (ty : Ty) (a : Operand)
+    (value : Value) (p : Precision)
+    → read_as this.context locals ty a ≡ some value
+    → bind (concrete this.context ty) precision_of ≡ some p
+    → (read this.context locals a ≡ some value) × IsFloat p value
+typed this locals ty a value p reads has_precision =
+    let (found, is_read, is_typed) = bind_found (read this.context locals a) _ reads in
+    let (has, same) = only_if_found (has_type this.context found ty) found is_typed in
+    let (own, is_own, is_p) = bind_found (concrete this.context ty) precision_of has_precision in
+    (is_read ∙ ap some same,
+      subst (IsFloat p) same (
+        float_by_type this.context.declarations own found p
+          (is_of_type this.context found ty own is_own has) is_p))
+
+mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (target : Local)
+    (home : Home) (is_home : this.plan.home target ≡ some home) where
+  binary_runs :
+      (op : BinaryOp) (ty : Ty) (a b : Operand) (p : Precision) (listed : List Instruction)
+      (first second : Code)
+      → bind (concrete this.context ty) precision_of ≡ some p
+      → instructions op p ≡ some listed
+      → in_xmm this.context this.plan Xmm0 a ≡ some first
+      → in_xmm this.context this.plan Xmm1 b ≡ some second
+      → IsRunBy this scope
+          (assign target (binary op ty a b))
+          (first ++ second ++ assemble listed ++ keep_result home)
+  binary_runs op ty a b p listed first second has_precision is_listed is_first is_second goal locals
+        h from s rest code ready goes_on =
+      let next =
+        assigning {goal = goal} {scope = scope} {locals = locals} {h = h} target home rest
+          is_home in
+      regrouped _ _ rest (
+        if_found next (read_as this.context locals ty a) _ λ x has_x.
+          if_found next (read this.context locals b) _ λ y has_y.
+            if_found next (binary_value op x y) _ λ result gives. record {
+              from =
+                  let (reads, is_float) = typed this locals ty a x p has_x has_precision in
+                  let applies = sym (are_floats p op x y listed is_listed is_float) ∙ gives in
+                  loads target home rest is_home Xmm0 a first p x is_first reads is_float
+                    (first_of code) ready
+                    λ u c left.
+                      let on_right = rw left.reads_as at applies in
+                      let (right, is_right, in_common) = bind_found (as_float y) _ on_right in
+                      let (_, is_common, _) = bind_found _ _ in_common in
+                      let s₁ = set_xmm Xmm0 u (set_register Rax u s) in
+                      let ready₁ = still_ready {t = s₁} ready refl refl in
+                      loads target home rest is_home Xmm1 b second p y is_second has_y
+                        (has_format p y right is_right (only_if_found _ _ is_common).0)
+                        (first_of (rest_of code)) ready₁
+                        λ v d other.
+                          let s₂ = set_xmm Xmm1 v (set_register Rax v s₁) in
+                          let tail = rest_of (rest_of code) in
+                          runs_operator p s₂ (PublicIn this h.memory) (c || d) c d result op listed
+                            is_listed (rw (other.reads_as, same_format (format_of p)) at on_right)
+                            (first_of tail)
+                            λ t leaves.
+                              (finishes target home rest is_home listed (binary_mode op) result tail
+                                (subst (λ to. GoesOn this goal scope to rest)
+                                  (past-join _ _ from ∙ past-join _ _ _) goes_on)
+                                (still_ready {t = s₂} ready refl refl) leaves).from;
+            })
+
+  cast_runs :
+      (mode : Mode) (old new : Ty) (a : Operand) (p q : Precision) (listed : List Instruction)
+      (first : Code)
+      → bind (concrete this.context old) precision_of ≡ some p
+      → bind (concrete this.context new) precision_of ≡ some q
+      → conversion p q ≡ some listed
+      → in_xmm this.context this.plan Xmm0 a ≡ some first
+      → IsRunBy this scope
+          (assign target (rounding_cast mode old new a))
+          (first ++ assemble listed ++ keep_result home)
+  cast_runs mode old new a p q listed first has_old has_new is_listed is_first goal locals h from s
+        rest code ready goes_on =
+      let next =
+        assigning {goal = goal} {scope = scope} {locals = locals} {h = h} target home rest
+          is_home in
+      regrouped _ _ rest (
+        if_found next (cast_by this.context locals (rounded_value mode) old new a) _ λ result gives.
+          record {
+            from =
+                let (x, has_x, casts) = bind_found (read_as this.context locals old a) _ gives in
+                let (reads, is_float) = typed this locals old a x p has_x has_old in
+                let (own, is_own, is_q) =
+                  bind_found (concrete this.context new) precision_of has_new in
+                loads target home rest is_home Xmm0 a first p x is_first reads is_float
+                  (first_of code) ready
+                  λ u c left.
+                    let s₁ = set_xmm Xmm0 u (set_register Rax u s) in
+                    let rounds =
+                      rounds_float mode own q x result _ is_q left.reads_as (rw is_own at casts) in
+                    runs_conversion p q s₁ listed left.is_small is_listed (first_of (rest_of code))
+                      λ t (same, bytes, has).
+                        (finishes target home rest is_home listed mode result (rest_of code)
+                          (subst (λ to. GoesOn this goal scope to rest) (past-join _ _ from)
+                            goes_on)
+                          (still_ready {t = s₁} ready refl refl) (same, bytes,
+                            represents_result (PublicIn this h.memory) (format_of q) _ _ mode
+                              (forgets_nan own) result has
+                              (rw (rounding_ignores (format_of q) c _) at rounds))).from;
+          })
+
+pub float_runs :
+    {linked : Linked} (this : Activation linked) (scope : Scope this) (target : Local) (home : Home)
+    (rvalue : Rvalue) (code : Code)
+    → this.plan.home target ≡ some home
+    → float_code this.context this.plan rvalue home ≡ some code
+    → IsRunBy this scope (assign target rvalue) code
+unfolding float_code
+float_runs this scope target home (binary op ty a b) code is_home found =
+    let (listed, is_listed, more) = bind_found _ _ found in
+    let (p, has_precision, has_code) = bind_found _ (instructions op) is_listed in
+    let (first, is_first, later) = bind_found (in_xmm this.context this.plan Xmm0 a) _ more in
+    let (second, is_second, same) = bind_found (in_xmm this.context this.plan Xmm1 b) _ later in
+    subst (IsRunBy this scope (assign target (binary op ty a b))) (some-injective _ code same) (
+      binary_runs this scope target home is_home op ty a b p listed first second has_precision
+        has_code is_first is_second)
+float_runs this scope target home (rounding_cast mode old new a) code is_home found =
+    let (p, has_old, more) = bind_found _ _ found in
+    let (listed, is_listed, later) = bind_found _ _ more in
+    let (q, has_new, has_code) = bind_found _ (conversion p) is_listed in
+    let (first, is_first, same) = bind_found (in_xmm this.context this.plan Xmm0 a) _ later in
+    subst (IsRunBy this scope (assign target (rounding_cast mode old new a)))
+      (some-injective _ code same)
+      (cast_runs this scope target home is_home mode old new a p q listed first has_old has_new
+        has_code is_first)
+float_runs _ _ _ _ _ _ _ never = absurd (cc only never)

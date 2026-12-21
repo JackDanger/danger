@@ -1,0 +1,109 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for a file to print a text, on the model of x86 and Linux.
+
+use X86.Base.Bits
+from X86.Base.Bits use Byte
+from X86.Init use
+    Bool, List, Nat, Option, [], eqBits, false, none, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌==◌,
+    ◌||◌, ◌∈◌, ◌∷◌, ◌≡◌
+from X86.Isa use x86Isa
+use X86.Std.List
+from X86User.Abi.Elf use File, File-ofList
+from X86User.Abi.Signal use Signo
+use X86User.Abi.Sysno
+from X86User.Abi.Sysno use Sysno
+from X86User.Correct use Correct
+from X86User.Linux.Execve.Loaded use Launch, Launch-valid
+from X86User.Linux.Host use Host
+from X86User.Linux.Interface use Arg, Request, interface
+pub from X86User.Linux.Interface use ExitStatus
+use X86User.Linux.Mm.Allocator
+from X86User.Linux.Monad use isErrno
+use X86User.Linux.Settings
+from X86User.Linux.State use Scope-alone, SeccompFilter
+from X86User.Machine.Interface use Event, U64
+from X86User.Machine.World use World
+
+-- The filter lets the call through, whatever its arguments.
+abbrev pub Passes : SeccompFilter → Sysno → Type 0
+Passes filter call = (args : List U64) → filter (Sysno.number call) args ≡ none
+
+-- A `write` of at least one byte.
+unfoldable pub writes : (fd : U64) → Request → Bool
+writes fd (Request.syscall Sysno.write (Arg.value file ∷ Arg.input (_ ∷ _) ∷ _) _) = file == fd
+writes _ _ = false
+
+unfoldable pub is_write : (fd : U64) → Event interface → Bool
+is_write fd (Event.request _ q) = writes fd q
+is_write fd (Event.reply _ q _) = writes fd q
+is_write _ _ = false
+
+-- A call returns zero or an error.
+unfoldable pub moved_nothing : Event interface → Bool
+moved_nothing (Event.reply _ (Request.syscall _ _ _) a) = a.result == 0 # 64 || isErrno a.result
+moved_nothing _ = false
+
+unfoldable pub raised_signal : Event interface → Option Signo
+raised_signal (Event.reply _ (Request.syscall _ _ _) a) = a.signal
+raised_signal _ = none
+
+-- The bytes that a reply says were taken from a buffer.
+unfoldable pub bytes_written : (fd : U64) → Event interface → List Byte
+bytes_written fd
+      (Event.reply _ (Request.syscall Sysno.write (Arg.value file ∷ Arg.input contents ∷ _) _) a) =
+    if file == fd && ! isErrno a.result then List.take (Bits.toNat a.result) contents else []
+bytes_written _ _ = []
+
+abbrev pub Trace : Type 0
+Trace = List (Event interface)
+
+unfoldable pub output : (fd : U64) → Trace → List Byte
+output fd trace = List.flatMap (bytes_written fd) trace
+
+abbrev pub as_bytes : List Nat → List Byte
+as_bytes = List.map (Bits.ofNat 8)
+
+unfoldable pub file : (bytes : List Nat) → File
+file bytes = File-ofList (as_bytes bytes)
+
+-- Each write to standard output gets a reply, which takes at least one byte and raises no signal.
+-- The world never acts by itself, and covers no other call.
+abbrev pub writes_succeed : World interface (Unit {0})
+writes_succeed = record {
+  Initial = λ _ w. w ≡ tt;
+  input = λ w _. w;
+  describes = λ _ _. writes (1 # 64);
+  Replies = λ _ i q a _.
+      writes (1 # 64) q ≡ true
+      → (moved_nothing (Event.reply i q a) ≡ false) × (raised_signal (Event.reply i q a) ≡ none);
+  willReply = λ _ _. writes (1 # 64);
+  Samples = λ w _ _ _ w'. w' ≡ w;
+  Moves = λ _ _ _ _. ⊥;
+  willMove = λ _ _. false;
+}
+
+-- The trace has only writes to standard output, of this text.
+abbrev pub Wrote : (text : List Nat) → Trace → Type 0
+Wrote text trace =
+    (List.all trace (is_write (1 # 64)) ≡ true) × (output (1 # 64) trace ≡ as_bytes text)
+
+abbrev pub exited : Nat → ExitStatus
+exited status = ExitStatus.exited (Bits.ofNat 8 status)
+
+-- What is assumed of Linux, and of how the program is started.
+pub record Ready (host : Host) (launch : Launch) : Type 0 where
+  pub settings_valid : Settings.valid host.settings ≡ true
+  pub launch_valid : Launch-valid launch ≡ true
+  pub may_write : Passes launch.seccomp Sysno.write
+  pub may_exit : Passes launch.seccomp Sysno.exit_group
+  pub output_open : 1 ∈ launch.descriptors
+
+-- If writes succeed, every fair run prints the text, does nothing else and exits with zero.
+abbrev pub Prints : (executable text : List Nat) → Type 0
+Prints executable text =
+    (host : Host) (launch : Launch)
+    → Ready host launch
+    → Correct x86Isa host Allocator.any Scope-alone writes_succeed (file executable) launch
+        λ _ trace status. Wrote text trace × (status ≡ exited 0)

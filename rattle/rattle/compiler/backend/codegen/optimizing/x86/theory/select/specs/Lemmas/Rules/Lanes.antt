@@ -1,0 +1,711 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each instruction on lanes leaves in the two words of a vector register, as Mid's operations
+-- on words.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use lane
+from Rattle.lanes_theory.specs.Lemmas.Bits use is_false, is_true
+from Rattle.lanes_theory.specs.Lemmas.Choosing use at_least_word
+from Rattle.lanes_theory.specs.Lemmas.Folds.Sums use tops_lt
+from Rattle.lanes_theory.specs.Lemmas.Lookups.Looking use
+    in_table, named, named_low, named_top, past_table
+from Rattle.lanes_theory.specs.Lemmas.Lookups.Picking use four_lanes, lane-Pick
+from Rattle.lanes_theory.specs.Lemmas.Multiplying.Long use half, long_is, long_op
+from Rattle.machine.specs.Sizes use format, size, width
+from Rattle.machine.types use Float, Reg, Size, Vreg, Width
+use Rattle.mid.specs.Floats as Mid
+from Rattle.mid.specs.Lanes use on_lanes
+from Rattle.mid.specs.Ops use bin, compare, compare_floats
+from Rattle.mid.types use BinOp, Cond, FloatCond, FloatOp, LaneOp, VectorOp
+use Rattle.selected.specs.Lemmas.Lanes as Shared
+from Rattle.selected.specs.Lemmas.Lanes use
+    Packs-signed, applies, arranged, chooses, cuts, float_width, tests, upper
+from Rattle.selected.specs.Lemmas.Lookups use Reads, Tables, table_at
+from Rattle.x64.specs.Bitwise use shift_val
+from Rattle.x64.specs.Floats use float_lane, float_lanes
+from Rattle.x64.specs.Meaning use exec_op, meaning
+from Rattle.x64.specs.Mixes use mixed
+from Rattle.x64.specs.Packed use lane_val, packed_val, shift_by, whole_val
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Vectors use longer
+from Rattle.x64.types use
+    Op-Type as Op, ShiftOp, Xm, vector-FloatLaneOp as FloatLaneOp, vector-LaneOp as XLaneOp,
+    vector-Long as Long, vector-Mix as Mix, vector-PackedOp as PackedOp, vector-Whole as Whole
+from Rattle.x64_select_theory.specs.Choices use choices
+from Rattle.x64_select_theory.specs.Lemmas.Choices use arith_is, truncated_is
+from Rattle.x64_theory.specs.Lemmas.FloatLanes use float_lanes_is
+from Rattle.x64_theory.specs.Lemmas.Floats use float_lane_is, on_lane
+use Rattle.x64_theory.specs.Lemmas.Packed as P
+from Rattle.x64_theory.specs.Lemmas.Shifts use shift_sar, shift_shl, shift_shr
+use Rattle.x64_theory.specs.Lemmas.Shuffles as H
+from RattleIeee.Float use binary32, binary64
+from RattleLanguage.Options use pair_up
+from RattleLemmas.Digits use to_digits
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Lanes use
+    Halves, high_word, join_lanes, lanes, lanewise, low_word, map_lanes, pack, sign_mask
+from RattleLemmas.Lists use pick
+from RattleLemmas.Processor use get_whole, set_gpr, set_vec, set_whole
+from RattleLemmas.Proofs.Lanes.Halves use
+    Halves-interleave_low-w64, Halves-join_lanes, lanes_of_words, sign_mask_of_halves
+from RattleLemmas.Proofs.Lanes.Joining use join_lanes-lanes, length-lanes, map_lanes-lt
+from RattleLemmas.Proofs.Tests use Passes-ltb, Passes-not-ltb
+from RattleLemmas.Proofs.Widths use
+    divides_vector as the-divides_vector, divides_word as the-divides_word
+from RattleLemmas.Widths use Width as S-Width, bits, bytes, w32, w64, w8, width_of
+from RattleLemmas.Words use sign_extend, truncate
+from RattleX86Floats.Results use truncated
+from native.Bits use mul-two-pow-bit_or, two-pow-pos
+from native.Bool use ltb
+from native.Decide use dec_lt
+from native.List use get_or
+from native.Nat use mod-eq_of_lt, mod-mod, mul-le-mul, mul-suc, mul_comm, pow-le-pow_right
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- the rows
+
+abbrev pub float_val : FloatLaneOp → Float → ℕ → ℕ → ℕ
+float_val o f = float_lanes 16 o (format f)
+
+abbrev pub shifted_by : ShiftOp → Width → ℕ → ℕ → ℕ
+shifted_by o w n = map_lanes 16 (width w) λ x. shift_val o (width w) x n
+
+abbrev pub shuffle : ℕ → ℕ → ℕ
+shuffle n = arranged (to_digits 4 4 n)
+
+-- the operation puts in d what g makes of f and x
+abbrev pub Replaces : Op → Vreg → Vreg → Vreg → (ℕ → ℕ → ℕ) → Type 0
+Replaces o d f x g = (c : Core) → exec_op o c ≡ some (set_vec c d.n (g (c.vec f.n) (c.vec x.n)))
+
+pub exec_Whole :
+    (by : Whole) (d f x : Vreg) → Replaces (Op.Vector by d f (Xm.Xmm x)) d f x (whole_val by)
+unfolding meaning perform
+exec_Whole by d f x c = refl
+
+pub exec_fused_lanes : (t : Mix) (d x y : Vreg) (c : Core)
+    → exec_op (Op.MixLanes t d x (Xm.Xmm y)) c
+      ≡ some (set_vec c d.n (mixed 16 t (c.vec x.n) (c.vec y.n) (c.vec d.n)))
+unfolding meaning perform
+exec_fused_lanes t d x y c = refl
+
+pub exec_Shift : (o : ShiftOp) (w : Width) (d x : Vreg) (n : ℕ) (c : Core)
+    → exec_op (Op.ShiftLanes o w d x n) c ≡ some (set_vec c d.n (shifted_by o w n (c.vec x.n)))
+unfolding meaning perform
+exec_Shift o w d x n c = refl
+
+capped_lane :
+    (o : ShiftOp) (w : S-Width) (x n : ℕ) → o ≢ ShiftOp.Rol → shift_by o w x n ≡ shift_val o w x n
+capped_lane ShiftOp.Rol w x n e = absurd (e refl)
+capped_lane ShiftOp.Shl w x n e = P.shift_by_val ShiftOp.Shl w x n
+capped_lane ShiftOp.Shr w x n e = P.shift_by_val ShiftOp.Shr w x n
+capped_lane ShiftOp.Sar w x n e = P.shift_by_val ShiftOp.Sar w x n
+
+map_digits : (f g : ℕ → ℕ) (p m a : ℕ)
+    → 0 < p
+    → ((x : ℕ) → x < p → f x ≡ g x)
+    → map f (to_digits p m a) ≡ map g (to_digits p m a)
+map_digits f g p zero a pos e = refl
+map_digits f g p (suc m) a pos e =
+    ap₂ (λ (x : ℕ) (xs : List ℕ). x ∷ xs) (e (a % p) omega) (map_digits f g p m (a / p) pos e)
+
+pub each_congr : (n : ℕ) (w : S-Width) (f g : ℕ → ℕ) (a : ℕ)
+    → ((x : ℕ) → x < 2 ^ bits w → f x ≡ g x)
+    → map_lanes n w f a ≡ map_lanes n w g a
+unfolding lanes
+each_congr n w f g a e =
+    ap (join_lanes w) (map_digits f g (2 ^ bits w) (n / bytes w) a (two-pow-pos (bits w)) e)
+
+zip_digits : (f g : ℕ → ℕ → ℕ) (p m a b : ℕ)
+    → 0 < p
+    → ((x y : ℕ) → x < p → f x y ≡ g x y)
+    → pair_up f (to_digits p m a) (to_digits p m b) ≡ pair_up g (to_digits p m a) (to_digits p m b)
+zip_digits f g p zero a b pos e = refl
+zip_digits f g p (suc m) a b pos e =
+    ap₂ (λ (x : ℕ) (xs : List ℕ). x ∷ xs) (e (a % p) (b % p) omega)
+      (zip_digits f g p m (a / p) (b / p) pos e)
+
+pub lanewise_congr : (n : ℕ) (w : S-Width) (f g : ℕ → ℕ → ℕ) (a b : ℕ)
+    → ((x y : ℕ) → x < 2 ^ bits w → f x y ≡ g x y)
+    → lanewise n w f a b ≡ lanewise n w g a b
+unfolding lanes
+lanewise_congr n w f g a b e =
+    ap (join_lanes w) (zip_digits f g (2 ^ bits w) (n / bytes w) a b (two-pow-pos (bits w)) e)
+
+-- a shift of all lanes by a register is that by the low 64 bits
+pub shift_all_is : (o : ShiftOp) (w : Width) (a b : ℕ)
+    → o ≢ ShiftOp.Rol
+    → whole_val (Whole.ShiftAll o w) a b ≡ shifted_by o w (b % 2 ^ 64) a
+shift_all_is o w a b e =
+    each_congr 16 (width w) _ _ a λ x h. capped_lane o (width w) x (b % 2 ^ 64) e
+
+pub exec_shuffle : (d x : Vreg) (n : ℕ) (c : Core)
+    → exec_op (Op.Pshufd d x n) c ≡ some (set_vec c d.n (shuffle n (c.vec x.n)))
+unfolding meaning perform
+exec_shuffle d x n c = rw H.pshufd_law
+
+pub exec_insert : (d x y : Vreg) (c : Core)
+    → c.vec y.n < 2 ^ 128
+    → exec_op (Op.Long (Long.Insert d x y true)) c
+      ≡ some (set_whole c d.n (get_whole c x.n 32 % 2 ^ 128 + 2 ^ 128 * c.vec y.n))
+unfolding meaning perform longer
+exec_insert d x y c h = rw (H.insert_long_law true (get_whole c x.n 32) (c.vec y.n) omega h)
+
+pub exec_long_signs : (w : Width) (d : Reg) (x : Vreg) (c : Core)
+    → exec_op (Op.Long (Long.Signs w d x)) c
+      ≡ some (set_gpr c d.n (sign_mask 32 (width w) (get_whole c x.n 32)))
+unfolding meaning perform longer
+exec_long_signs w d x c = rw H.signs_law
+
+pub exec_signs : (w : Width) (d : Reg) (x : Vreg) (c : Core)
+    → exec_op (Op.Signs w d x) c ≡ some (set_gpr c d.n (sign_mask 16 (width w) (c.vec x.n)))
+unfolding meaning perform
+exec_signs w d x c = rw H.signs_law
+
+-- ---- what a row does, in Mid's words
+
+abbrev pub word : LaneOp → Width → ℕ → ℕ → ℕ
+word = Shared.word choices
+
+abbrev pub Wordwise : LaneOp → Width → (ℕ → ℕ → ℕ) → Type 0
+Wordwise = Shared.Wordwise choices
+
+abbrev pub Shifts : LaneOp → Width → ShiftOp → Type 0
+Shifts op w o = Shared.Shifts choices op w (shifted_by o w)
+
+abbrev pub Packs : LaneOp → Width → PackedOp → Type 0
+Packs op w o = Shared.Packs choices op w (packed_val o)
+
+pub adds : (w : Width) → Wordwise (LaneOp.Each BinOp.Add) w (lane_val XLaneOp.Add (width w))
+unfolding bin
+adds w a b = rw (P.add_law w a b) (applies choices BinOp.Add w a b)
+
+pub subtracts : (w : Width) → Wordwise (LaneOp.Each BinOp.Sub) w (lane_val XLaneOp.Sub (width w))
+unfolding bin
+subtracts w a b = rw (P.sub_law w a b) (applies choices BinOp.Sub w a b)
+
+pub equals : (w : Width) → Wordwise (LaneOp.Test Cond.Eq) w (lane_val XLaneOp.Eq (width w))
+unfolding compare
+equals w a b = rw (P.eq_law w a b) (tests choices Cond.Eq w a b)
+
+pub exceeds : (w : Width) → Wordwise (LaneOp.Test Cond.Sgt) w (lane_val XLaneOp.Gt (width w))
+unfolding compare
+exceeds w a b = rw (P.gt_law w a b) (tests choices Cond.Sgt w a b)
+
+pub multiplies : (w : Width) → Wordwise (LaneOp.Each BinOp.Mul) w (lane_val XLaneOp.Mul (width w))
+multiplies w a b = rw (P.mul_law w a b) (Shared.multiplies choices w a b)
+
+pub multiplies_high : Wordwise (LaneOp.Each BinOp.MulHigh) Width.W16 (packed_val PackedOp.Pmulhuw)
+unfolding bin
+multiplies_high a b = rw (P.pmulhuw_law a b) (applies choices BinOp.MulHigh Width.W16 a b)
+
+pub ands : (w : Width) → Wordwise (LaneOp.Each BinOp.And) w (packed_val PackedOp.Andps)
+ands w a b p q = rw (P.and_law a b p q) (Shared.ands choices w a b p q)
+
+pub ors : (w : Width) → Wordwise (LaneOp.Each BinOp.Or) w (packed_val PackedOp.Orps)
+ors w a b p q = rw (P.or_law a b p q) (Shared.ors choices w a b p q)
+
+pub xors : (w : Width) → Wordwise (LaneOp.Each BinOp.Xor) w (packed_val PackedOp.Xorps)
+xors w a b p q = rw (P.xor_law a b p q) (Shared.xors choices w a b p q)
+
+pub ands_not : (w : Width) → Wordwise (LaneOp.Vector VectorOp.AndNot) w (packed_val PackedOp.Andnps)
+ands_not w a b p q = rw (P.and_not_law a b p q) (Shared.ands_not choices w a b p q)
+
+pub multiplies_wide :
+    (w : Width) → Wordwise (LaneOp.Vector VectorOp.MulWide) w (packed_val PackedOp.Pmuludq)
+multiplies_wide w a b = rw (P.pmuludq_law a b) (Shared.multiplies_wide choices w a b)
+
+pub adds_products :
+    (w : Width) → Wordwise (LaneOp.Vector VectorOp.MulAdd) w (packed_val PackedOp.Pmaddwd)
+adds_products w a b = rw (P.pmaddwd_law a b) (Shared.adds_products choices w a b)
+
+pub adds_byte_products :
+    (w : Width) → Wordwise (LaneOp.Vector VectorOp.MulAddBytes) w (packed_val PackedOp.Pmaddubsw)
+adds_byte_products w a b = rw (P.pmaddubsw_law a b) (Shared.adds_byte_products choices w a b)
+
+pub adds_distances :
+    (w : Width) → Wordwise (LaneOp.Vector VectorOp.SumAbs) w (packed_val PackedOp.Psadbw)
+adds_distances w a b = rw (P.psadbw_law a b) (Shared.adds_distances choices w a b)
+
+pub converts :
+    (w : Width) → Wordwise (LaneOp.Vector VectorOp.IntToFloat) w (packed_val PackedOp.Cvtdq2ps)
+converts w a b = rw (P.cvtdq2ps_law a b) (Shared.converts choices w a b)
+
+pub adds_clamped : (w : Width)
+    → Wordwise (LaneOp.Vector VectorOp.AddClamped) w (lane_val XLaneOp.AddClamped (width w))
+adds_clamped w a b = rw (P.add_clamped_law w a b) (Shared.adds_clamped choices w a b)
+
+pub subtracts_clamped : (w : Width)
+    → Wordwise (LaneOp.Vector VectorOp.SubClamped) w (lane_val XLaneOp.SubClamped (width w))
+subtracts_clamped w a b = rw (P.sub_clamped_law w a b) (Shared.subtracts_clamped choices w a b)
+
+pub adds_clamped_signed : (w : Width)
+    → Wordwise
+        (LaneOp.Vector VectorOp.AddClampedSigned)
+        w
+        (lane_val XLaneOp.AddClampedSigned (width w))
+adds_clamped_signed w a b =
+    rw (P.add_clamped_signed_law w a b) (Shared.adds_clamped_signed choices w a b)
+
+pub subtracts_clamped_signed : (w : Width)
+    → Wordwise
+        (LaneOp.Vector VectorOp.SubClampedSigned)
+        w
+        (lane_val XLaneOp.SubClampedSigned (width w))
+subtracts_clamped_signed w a b =
+    rw (P.sub_clamped_signed_law w a b) (Shared.subtracts_clamped_signed choices w a b)
+
+pub multiplies_high_signed :
+    Wordwise (LaneOp.Vector VectorOp.MulHighSigned) Width.W16 (packed_val PackedOp.Pmulhw)
+multiplies_high_signed a b =
+    rw (P.pmulhw_law a b) (Shared.multiplies_high_signed choices Width.W16 a b)
+
+pub takes_magnitudes : (w : Width)
+    → Wordwise (LaneOp.Vector VectorOp.Magnitude) w (lane_val XLaneOp.Magnitude (width w))
+takes_magnitudes w a b = rw (P.magnitude_law w a b) (Shared.takes_magnitudes choices w a b)
+
+pub floats_to_ints :
+    Wordwise (LaneOp.Vector VectorOp.FloatToInt) Width.W32 (packed_val PackedOp.Cvttps2dq)
+floats_to_ints a b =
+    rw (P.cvttps2dq_law a b)
+      (Shared.floats_to_ints choices (truncated binary32 w32) (truncated_is binary32 w32) a b)
+
+pub chooses_least :
+    (w : Width) → Wordwise (LaneOp.Choose Cond.Ult) w (lane_val XLaneOp.MinUnsigned (width w))
+unfolding compare
+chooses_least w a b = rw (P.min_unsigned_law w a b) (chooses choices Cond.Ult w a b)
+
+pub chooses_most :
+    (w : Width) → Wordwise (LaneOp.Choose Cond.Ugt) w (lane_val XLaneOp.MaxUnsigned (width w))
+unfolding compare
+chooses_most w a b = rw (P.max_unsigned_law w a b) (chooses choices Cond.Ugt w a b)
+
+pub at_least : (w : Width)
+    → Wordwise
+        (LaneOp.Test Cond.Uge)
+        w
+        λ a b. lane_val XLaneOp.Eq (width w) (lane_val XLaneOp.MaxUnsigned (width w) a b) a
+at_least w a b h k =
+    let m = lane_val XLaneOp.MaxUnsigned (width w) a b in
+    let most = chooses_most w a b h k in
+    let same = equals w m a (P.lane-lt XLaneOp.MaxUnsigned (width w) a b) h in
+    record {
+      low = same.low ∙ at_least_word choices w a b m most.low;
+      high = same.high ∙ at_least_word choices w (upper a) (upper b) (upper m) most.high;
+    }
+
+pub chooses_lowest :
+    (w : Width) → Wordwise (LaneOp.Choose Cond.Slt) w (lane_val XLaneOp.MinSigned (width w))
+unfolding compare
+chooses_lowest w a b = rw (P.min_signed_law w a b) (chooses choices Cond.Slt w a b)
+
+pub chooses_highest :
+    (w : Width) → Wordwise (LaneOp.Choose Cond.Sgt) w (lane_val XLaneOp.MaxSigned (width w))
+unfolding compare
+chooses_highest w a b = rw (P.max_signed_law w a b) (chooses choices Cond.Sgt w a b)
+
+-- ---- floats
+
+abbrev pub arithmetic : FloatOp → FloatLaneOp
+arithmetic FloatOp.Add = FloatLaneOp.Add
+arithmetic FloatOp.Sub = FloatLaneOp.Sub
+arithmetic FloatOp.Mul = FloatLaneOp.Mul
+arithmetic FloatOp.Div = FloatLaneOp.Div
+arithmetic (FloatOp.Of u) = FloatLaneOp.Of u
+
+abbrev pub comparison : FloatCond → FloatLaneOp
+comparison FloatCond.Eq = FloatLaneOp.Eq
+comparison FloatCond.Ne = FloatLaneOp.Ne
+comparison FloatCond.Lt = FloatLaneOp.Lt
+comparison FloatCond.Le = FloatLaneOp.Le
+
+same_arithmetic : (o : FloatOp) (f : Float) (x y : ℕ)
+    → x < 2 ^ bits (width_of (format f))
+    → y < 2 ^ bits (width_of (format f))
+    → float_lane (arithmetic o) (format f) x y ≡ Mid.arith choices o (format f) x y
+same_arithmetic FloatOp.Add f = arith_is FloatOp.Add (format f)
+same_arithmetic FloatOp.Sub f = arith_is FloatOp.Sub (format f)
+same_arithmetic FloatOp.Mul f = arith_is FloatOp.Mul (format f)
+same_arithmetic FloatOp.Div f = arith_is FloatOp.Div (format f)
+same_arithmetic (FloatOp.Of u) f = arith_is (FloatOp.Of u) (format f)
+
+pub computes : (o : FloatOp) (f : Float)
+    → Wordwise (LaneOp.Float o) (float_width f) (float_val (arithmetic o) f)
+computes o f a b = rw (float_lanes_is 16 (arithmetic o) (format f) a b refl) (
+    Shared.computes choices o f (on_lane (arithmetic o) (format f))
+      (λ x y p q.
+        sym (float_lane_is (arithmetic o) (format f) x y p q) ∙ same_arithmetic o f x y p q)
+      a b)
+
+pub compares : (c : FloatCond) (f : Float)
+    → Wordwise (LaneOp.FloatTest c) (float_width f) (float_val (comparison c) f)
+unfolding on_lane compare_floats
+compares FloatCond.Eq f a b =
+    rw (float_lanes_is 16 FloatLaneOp.Eq (format f) a b refl)
+      (Shared.compares choices FloatCond.Eq f a b)
+compares FloatCond.Ne f a b =
+    rw (float_lanes_is 16 FloatLaneOp.Ne (format f) a b refl)
+      (Shared.compares choices FloatCond.Ne f a b)
+compares FloatCond.Lt f a b =
+    rw (float_lanes_is 16 FloatLaneOp.Lt (format f) a b refl)
+      (Shared.compares choices FloatCond.Lt f a b)
+compares FloatCond.Le f a b =
+    rw (float_lanes_is 16 FloatLaneOp.Le (format f) a b refl)
+      (Shared.compares choices FloatCond.Le f a b)
+
+abbrev pub chooser : Bool → FloatLaneOp
+chooser true = FloatLaneOp.Max
+chooser false = FloatLaneOp.Min
+
+pub chooses_floats : (g : Bool) (f : Float)
+    → Wordwise (LaneOp.FloatChoose g) (float_width f) (float_val (chooser g) f)
+unfolding on_lane compare_floats
+chooses_floats true f a b =
+    rw (float_lanes_is 16 (chooser true) (format f) a b refl)
+      (Shared.chooses_floats choices true f a b)
+chooses_floats false f a b =
+    rw (float_lanes_is 16 (chooser false) (format f) a b refl)
+      (Shared.chooses_floats choices false f a b)
+
+-- ---- shifts
+
+pub Shifts-shl : (w : Width) → Shifts (LaneOp.Vector VectorOp.Shl) w ShiftOp.Shl
+Shifts-shl w a n =
+    rw (each_congr 16 (width w) _ _ a λ x h. shift_shl (width w) x h n)
+      (Shared.Shifts-shl choices w a n)
+
+pub Shifts-shr : (w : Width) → Shifts (LaneOp.Vector VectorOp.Shr) w ShiftOp.Shr
+Shifts-shr w a n =
+    rw (each_congr 16 (width w) _ _ a λ x h. shift_shr (width w) x h n)
+      (Shared.Shifts-shr choices w a n)
+
+pub Shifts-sar : (w : Width) → Shifts (LaneOp.Vector VectorOp.Sar) w ShiftOp.Sar
+Shifts-sar w a n =
+    rw (each_congr 16 (width w) _ _ a λ x h. shift_sar (width w) x h n)
+      (Shared.Shifts-sar choices w a n)
+
+abbrev pub direction : Bool → ShiftOp
+direction true = ShiftOp.Shl
+direction false = ShiftOp.Shr
+
+pub shifts_and : (left : Bool) (n : ℕ) (w : Width)
+    → Wordwise
+        (LaneOp.ShiftAnd left n)
+        w
+        λ a b. packed_val PackedOp.Andps (shifted_by (direction left) w n a) b
+shifts_and true n w a b p q =
+    rw (P.and_law _ b (map_lanes-lt 16 (width w) _ a) q,
+        each_congr 16 (width w) _ _ a λ x h. shift_shl (width w) x h n)
+      (Shared.shifts_and choices true n w a b p q)
+shifts_and false n w a b p q =
+    rw (P.and_law _ b (map_lanes-lt 16 (width w) _ a) q,
+        each_congr 16 (width w) _ _ a λ x h. shift_shr (width w) x h n)
+      (Shared.shifts_and choices false n w a b p q)
+
+-- ---- across the words
+
+pub zips : (w : Width)
+    → bits (width w) ≤ 32
+    → (a b : ℕ)
+    → Halves
+        (lane_val XLaneOp.UnpackLow (width w) a b)
+        (word (LaneOp.Vector VectorOp.ZipLow) w a b)
+        (word (LaneOp.Vector VectorOp.ZipHigh) w a b)
+zips w h a b = rw (P.unpack_low_law w a b) (Shared.zips choices w h a b)
+
+pub zips_high : (w : Width) (a b : ℕ)
+    → lane_val XLaneOp.UnpackHigh (width w) a b
+      ≡ lane_val XLaneOp.UnpackLow (width w) (upper a) (upper b)
+zips_high w a b = P.unpack_high_law w a b ∙ sym (P.unpack_low_law w (upper a) (upper b))
+
+pub side_by_side : (a b : ℕ) → Halves (lane_val XLaneOp.UnpackLow w64 a b) (low_word a) (low_word b)
+side_by_side a b = rw (P.unpack_low_law Width.W64 a b) (Halves-interleave_low-w64 a b)
+
+pub Packs-unsigned : Packs (LaneOp.Vector VectorOp.Pack) Width.W8 PackedOp.Packuswb
+Packs-unsigned a b = rw (P.packuswb_law a b) (Shared.Packs-unsigned choices Width.W8 omega a b)
+
+pub Packs-words : Packs (LaneOp.Vector VectorOp.Pack) Width.W16 PackedOp.Packusdw
+Packs-words a b = rw (P.packusdw_law a b) (Shared.Packs-unsigned choices Width.W16 omega a b)
+
+pub Packs-bytes : Packs (LaneOp.Vector VectorOp.PackSigned) Width.W8 PackedOp.Packsswb
+Packs-bytes a b = rw (P.packsswb_law a b) (Packs-signed choices Width.W8 omega a b)
+
+pub Packs-halves : Packs (LaneOp.Vector VectorOp.PackSigned) Width.W16 PackedOp.Packssdw
+Packs-halves a b = rw (P.packssdw_law a b) (Packs-signed choices Width.W16 omega a b)
+
+-- the instruction makes of the low word of b the results of low and of high, which read that word
+-- alone
+abbrev pub Extends : LaneOp → LaneOp → Width → Whole → Type 0
+Extends low high w by = (a b x y : ℕ) → Halves (whole_val by a b) (word low w x b) (word high w y b)
+
+pub extends : (w : Width)
+    → bits (width w) ≤ 32
+    → Extends
+        (LaneOp.Vector VectorOp.ExtendLow)
+        (LaneOp.Vector VectorOp.ExtendHigh)
+        w
+        (Whole.Lanes XLaneOp.Extend w)
+extends w h a b x y = rw (P.extend_law w a b) (Shared.extends choices w h x y b)
+
+pub widens_floats : (w : Width)
+    → Extends
+        (LaneOp.Vector VectorOp.WidenFloatLow)
+        (LaneOp.Vector VectorOp.WidenFloatHigh)
+        w
+        (Whole.Packed PackedOp.Cvtps2pd)
+widens_floats w a b x y = rw (P.cvtps2pd_law a b) (Shared.widens_floats choices w x y b)
+
+pub ints_to_doubles : (w : Width)
+    → Extends
+        (LaneOp.Vector VectorOp.IntToDoubleLow)
+        (LaneOp.Vector VectorOp.IntToDoubleHigh)
+        w
+        (Whole.Packed PackedOp.Cvtdq2pd)
+ints_to_doubles w a b x y = rw (P.cvtdq2pd_law a b) (Shared.ints_to_doubles choices w x y b)
+
+pub spreads : (w : Width)
+    → Extends
+        (LaneOp.Vector VectorOp.SpreadLow)
+        (LaneOp.Vector VectorOp.SpreadHigh)
+        w
+        (Whole.Spread w)
+spreads w a b x y = rw H.broadcast_law (Shared.spreads choices w x y b)
+
+-- the instruction makes one word of both words of its second operand
+abbrev pub Shortens : LaneOp → Width → PackedOp → Type 0
+Shortens op w o = (a t : ℕ) → low_word (packed_val o a t) ≡ word op w t (upper t)
+
+pub narrows_floats :
+    (w : Width) → Shortens (LaneOp.Vector VectorOp.NarrowFloats) w PackedOp.Cvtpd2ps
+narrows_floats w a t = rw (P.cvtpd2ps_law a t) (Shared.narrows_floats choices w t)
+
+pub doubles_to_ints :
+    (w : Width) → Shortens (LaneOp.Vector VectorOp.DoublesToInts) w PackedOp.Cvttpd2dq
+doubles_to_ints w a t =
+    rw (P.cvttpd2dq_law a t)
+      (Shared.doubles_to_ints choices (truncated binary64 w32) (truncated_is binary64 w32) w t)
+
+abbrev picked : ℕ → ℕ → ℕ → ℕ
+picked n x y = join_lanes w32 (pick 0 (lanes 8 w32 x ++ lanes 8 w32 y) (to_digits 4 4 n))
+
+as_picked : (n a : ℕ) → shuffle n a ≡ picked n (low_word a) (high_word a)
+as_picked n a =
+    ap (λ (l : List ℕ). join_lanes w32 (pick 0 l (to_digits 4 4 n))) (lanes_of_words w32 a omega)
+
+low_halves : (x y : ℕ) → join_lanes w32 (x % 2 ^ 32 ∷ y % 2 ^ 32 ∷ []) ≡ pack 8 w32 (λ v. v) x y
+unfolding lanes join_lanes
+low_halves x y =
+    let e : x % 2 ^ 64 % 2 ^ 32 ≡ x % 2 ^ 32 % 2 ^ 32 = omega in
+    let f : y % 2 ^ 64 % 2 ^ 32 ≡ y % 2 ^ 32 % 2 ^ 32 = omega in rw (e, f)
+
+picked_halves : (x y : ℕ) → low_word (picked 0x08 x y) ≡ truncate w64 (pack 8 w32 (λ v. v) x y)
+unfolding lanes
+picked_halves x y =
+    let both =
+      Halves-join_lanes w32 (x % 2 ^ 32 ∷ y % 2 ^ 32 ∷ []) (x % 2 ^ 32 ∷ x % 2 ^ 32 ∷ []) omega refl
+        refl in
+    (cuts both).low ∙ ap (truncate w64) (low_halves x y)
+
+pub narrows :
+    (a : ℕ) → low_word (shuffle 0x08 a) ≡ word (LaneOp.Vector VectorOp.Narrow) Width.W32 a (upper a)
+unfolding on_lanes
+narrows a = ap low_word (as_picked 0x08 a) ∙ picked_halves (low_word a) (high_word a)
+
+pub picks : (i j k l : ℕ) (w : Width) (a : ℕ)
+    → i < 4
+    → j < 4
+    → k < 4
+    → l < 4
+    → Halves
+        (shuffle (i + 4 * j + 16 * k + 64 * l) a)
+        (word (LaneOp.Pick i j) w a (upper a))
+        (word (LaneOp.Pick k l) w a (upper a))
+picks i j k l w a p q r s =
+    let n = i + 4 * j + 16 * k + 64 * l in
+    let d₁ : n / 4 ≡ j + 4 * k + 16 * l = omega in
+    let d₂ : (j + 4 * k + 16 * l) / 4 ≡ k + 4 * l = omega in
+    let d₃ : (k + 4 * l) / 4 ≡ l = omega in
+    let e₀ : n % 4 ≡ i = omega in
+    let e₁ : (j + 4 * k + 16 * l) % 4 ≡ j = omega in
+    let e₂ : (k + 4 * l) % 4 ≡ k = omega in
+    let order : to_digits 4 4 n ≡ i ∷ j ∷ k ∷ l ∷ [] =
+      rw (d₁, d₂, d₃, e₀, e₁, e₂, mod-eq_of_lt s) in
+    let is = ap (λ (o : List ℕ). arranged o a) order in
+    let both = Shared.picks choices i j k l w a in
+    record { low = ap low_word is ∙ both.low; high = ap high_word is ∙ both.high }
+
+twice : (x : ℕ) → Halves (join_lanes w32 (lanes 8 w32 x ++ lanes 8 w32 x)) (low_word x) (low_word x)
+twice x =
+    let both =
+      Halves-join_lanes w32 (lanes 8 w32 x) (lanes 8 w32 x) omega (length-lanes 8 w32 x)
+        (length-lanes 8 w32 x) in
+    let same = join_lanes-lanes 8 w32 x (the-divides_word w32 omega) in
+    record { low = both.low ∙ same; high = both.high ∙ same }
+
+picked_low : (x y : ℕ) → picked 0x44 x y ≡ join_lanes w32 (lanes 8 w32 x ++ lanes 8 w32 x)
+unfolding lanes
+picked_low x y = refl
+
+picked_high : (x y : ℕ) → picked 0xee x y ≡ join_lanes w32 (lanes 8 w32 y ++ lanes 8 w32 y)
+unfolding lanes
+picked_high x y = refl
+
+pub low_twice : (a : ℕ) → Halves (shuffle 0x44 a) (low_word a) (low_word a)
+low_twice a =
+    let e = as_picked 0x44 a ∙ picked_low (low_word a) (high_word a) in
+    let both = twice (low_word a) in
+    record {
+      low = ap low_word e ∙ both.low ∙ mod-mod a (2 ^ 64);
+      high = ap high_word e ∙ both.high ∙ mod-mod a (2 ^ 64);
+    }
+
+pub high_down : (a : ℕ) → low_word (shuffle 0xee a) ≡ high_word a
+high_down a =
+    ap low_word (as_picked 0xee a ∙ picked_high (low_word a) (high_word a))
+    ∙ (twice (high_word a)).low
+    ∙ mod-mod (upper a) (2 ^ 64)
+
+-- `pshufb` reads a table by an index's low four bits, and gives 0 from 128 up
+pshufb_Tables : (t : ℕ) → Tables t λ i. cond (ltb i 128) (get_or (lanes 16 w8 t) (i % 16) 0) 0
+pshufb_Tables t n small = elim (dec_lt n 128) [
+  | yes l ↦
+      let is : ltb n 128 ≡ true = is_true (ltb n 128) (Passes-ltb n 128 l) in
+      let place : named n ≡ n % 16 = named_low n l in
+      ap (λ (b : Bool). truncate w8 (cond b (get_or (lanes 16 w8 t) (n % 16) 0) 0)) is
+      ∙ table_at t (n % 16) omega
+      ∙ ap (in_table (low_word t) (high_word t)) (sym place)
+  | no f ↦
+      let is : ltb n 128 ≡ false = is_false (ltb n 128) (Passes-not-ltb n 128 omega) in
+      let same : named n ≡ n = named_top n omega in
+      let big : 16 ≤ named n = rw same omega in
+      ap (λ (b : Bool). truncate w8 (cond b (get_or (lanes 16 w8 t) (n % 16) 0) 0)) is
+      ∙ sym (past_table (low_word t) (high_word t) (named n) big)
+]
+
+pub looks_up : Reads (packed_val PackedOp.Pshufb)
+looks_up t = (_, pshufb_Tables t, P.pshufb_law t)
+
+-- ---- the top bits of two registers, in one register of 256 bits
+cut_fits : (s : Size) (x : ℕ) → x < 2 ^ 32 → truncate (size s) x ≡ x
+cut_fits Size.S32 x l = mod-eq_of_lt l
+cut_fits Size.S64 x l = mod-eq_of_lt omega
+
+count_fits : (s : Size) (k : ℕ) → k < 32 → k % bits (size s) ≡ k
+count_fits Size.S32 k l = omega
+count_fits Size.S64 k l = omega
+
+pair_count : (w : Width) → 16 / bytes (width w) ≤ 16
+pair_count Width.W8 = omega
+pair_count Width.W16 = omega
+pair_count Width.W32 = omega
+pair_count Width.W64 = omega
+
+-- a number shifted past k bits of another, at any size and with no bit lost
+appended_bits : (s s' : Size) (k a b : ℕ)
+    → k ≤ 16
+    → a < 2 ^ k
+    → b < 2 ^ k
+    → bin BinOp.Or
+        (size s)
+        (truncate (size s) (bin BinOp.Shl (size s') (truncate (size s') a) (truncate (size s') k)))
+        (truncate (size s) b)
+      ≡ b + 2 ^ k * a
+unfolding bin
+appended_bits s s' k a b few small small' =
+    let H = 2 ^ k in
+    let room : H ≤ 2 ^ 16 = pow-le-pow_right {n = 2} omega few in
+    let up : suc a ≤ 2 ^ 16 = omega in
+    let wide_a : H * suc a ≤ 2 ^ 16 * 2 ^ 16 = mul-le-mul room up in
+    let one : 0 < H = two-pow-pos k in
+    let turned = mul_comm a H in
+    let fits : a * H < 2 ^ 32 = omega (wide_a, mul-suc H a) in
+    let sa : a < 2 ^ 32 = omega in
+    let sb : b < 2 ^ 32 = omega in
+    let sk : k < 2 ^ 32 = omega in
+    rw (cut_fits s' a sa, cut_fits s' k sk, count_fits s' k omega, cut_fits s' (a * H) fits,
+        cut_fits s (a * H) fits, cut_fits s b sb)
+      (mul-two-pow-bit_or k a b small' ∙ omega)
+
+-- the top bits of a register's two words
+abbrev pub tops_of_word : Width → ℕ → ℕ
+tops_of_word w a = word (LaneOp.Vector VectorOp.Tops) w a (upper a)
+
+pub whole_tops : (s s' : Size) (w : Width) (k x y : ℕ)
+    → k ≡ 16 / bytes (width w)
+    → x < 2 ^ 128
+    → y < 2 ^ 128
+    → sign_mask 32 (width w) (x + 2 ^ 128 * y)
+      ≡ bin BinOp.Or
+          (size s)
+          (truncate (size s) (
+            bin BinOp.Shl (size s') (truncate (size s') (tops_of_word w y)) (truncate (size s') k)))
+          (truncate (size s) (tops_of_word w x))
+whole_tops s s' w k x y count small small' =
+    let v = x + 2 ^ 128 * y in
+    let low : v % 2 ^ 128 ≡ x = omega in
+    let top : v / 2 ^ 128 ≡ y = omega in
+    let high : v / 2 ^ 128 % 2 ^ 128 ≡ y = ap (λ (n : ℕ). n % 2 ^ 128) top ∙ mod-eq_of_lt small' in
+    let top_x : tops_of_word w x < 2 ^ k = rw count (tops_lt choices w x (upper x)) in
+    let top_y : tops_of_word w y < 2 ^ k = rw count (tops_lt choices w y (upper y)) in
+    sign_mask_of_halves 16 (width w) v (the-divides_vector (width w))
+    ∙ rw (low, high, Shared.tops choices w x, Shared.tops choices w y, ← count)
+        (sym (appended_bits s s' k _ _ (rw count (pair_count w)) top_y top_x))
+
+-- ---- whole products of signed lanes of 32 bits
+products_halves : (t u : ℕ)
+    → Halves
+        (packed_val PackedOp.Pmuldq t u)
+        (join_lanes w64 (
+          sign_extend w32 w64 (truncate w32 (low_word t))
+            * sign_extend w32 w64 (truncate w32 (low_word u))
+          ∷ []))
+        (join_lanes w64 (
+          sign_extend w32 w64 (truncate w32 (high_word t))
+            * sign_extend w32 w64 (truncate w32 (high_word u))
+          ∷ []))
+unfolding lanes
+products_halves t u = rw (P.pmuldq_law t u) (Halves-join_lanes w64 _ _ omega refl refl)
+
+products_of : (t u x y x' y' : ℕ)
+    → truncate w32 (low_word t) ≡ x
+    → truncate w32 (low_word u) ≡ y
+    → truncate w32 (high_word t) ≡ x'
+    → truncate w32 (high_word u) ≡ y'
+    → Halves
+        (packed_val PackedOp.Pmuldq t u)
+        (join_lanes w64 (sign_extend w32 w64 x * sign_extend w32 w64 y ∷ []))
+        (join_lanes w64 (sign_extend w32 w64 x' * sign_extend w32 w64 y' ∷ []))
+products_of t u x y x' y' a b c d = rw (← a, ← b, ← c, ← d) (products_halves t u)
+
+-- the lanes of a word that `Pick` repeats
+first_lane : (t a : ℕ)
+    → low_word t ≡ word (LaneOp.Pick 0 0) Width.W32 a a
+    → truncate w32 (low_word t) ≡ half false a % 2 ^ 32
+unfolding lane
+first_lane t a e =
+    let picked = (lane-Pick choices 0 0 Width.W32 a a).0 ∙ (four_lanes a a).0 in rw e (omega picked)
+
+second_lane : (t a : ℕ)
+    → high_word t ≡ word (LaneOp.Pick 1 1) Width.W32 a a
+    → truncate w32 (high_word t) ≡ half true a % 2 ^ 32
+unfolding lane
+second_lane t a e =
+    let picked = (lane-Pick choices 1 1 Width.W32 a a).0 ∙ (four_lanes a a).1 in rw e (omega picked)
+
+pub long_words : (a b t u : ℕ)
+    → Halves t (word (LaneOp.Pick 0 0) Width.W32 a a) (word (LaneOp.Pick 1 1) Width.W32 a a)
+    → Halves u (word (LaneOp.Pick 0 0) Width.W32 b b) (word (LaneOp.Pick 1 1) Width.W32 b b)
+    → Halves
+        (packed_val PackedOp.Pmuldq t u)
+        (word (long_op false) Width.W32 a b)
+        (word (long_op true) Width.W32 a b)
+unfolding lanes
+long_words a b t u p q =
+    rw (long_is choices false Width.W32 a b, long_is choices true Width.W32 a b)
+      (cuts (
+        products_of t u _ _ _ _ (first_lane t a p.low) (first_lane u b q.low)
+          (second_lane t a p.high) (second_lane u b q.high)))

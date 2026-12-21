@@ -1,0 +1,530 @@
+-- Copyright (c) 2016 Intel Corporation
+-- Copyright (c) 2019 Intel Corporation
+-- Copyright (c) 2020 Intel Corporation
+-- Copyright (c) 2021 Intel Corporation
+-- Copyright (c) 2022 Intel Corporation
+-- Copyright (c) 2023 Intel Corporation
+-- Copyright (c) 2024 Intel Corporation
+--
+--   Licensed under the Apache License, Version 2.0 (the "License");
+--   you may not use this file except in compliance with the License.
+--   You may obtain a copy of the License at
+--
+--       http://www.apache.org/licenses/LICENSE-2.0
+--
+--   Unless required by applicable law or agreed to in writing, software
+--   distributed under the License is distributed on an "AS IS" BASIS,
+--   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+--   See the License for the specific language governing permissions and
+--   limitations under the License.
+-- Modified by Anthropic, 2026-12-13
+-- Mirrors the Lean file of the same name.
+-- One-byte opcodes. SDM 2D Table A-2.
+--
+-- Modified from the data files of Intel XED, Copyright (c) 2016-2024 Intel Corporation (NOTICE).
+use X86.Base.Size.{Size16Up-bits, Size16Up-size, eqSize16Up}
+use X86.Base.Size.Size.{b8}
+use X86.Base.Size.Size16Up.{b16, b64}
+use X86.Base.Size.Size32Down.{b16, b32}
+use X86.Config.Choice.{Choice}
+use X86.Config.Feature
+use X86.Config.Feature.{rtm}
+use X86.Decode.DecodeM.{
+  addressSize, branchOpSize, dataSeg, head, mem, moffs, opSize, opSizeOrByte, pure, require,
+  stackOpSize, ◌>>=◌, ◌>>◌,
+}
+use X86.Decode.Field.{
+  byteImm, cond, fullImm, imm, imm8, opSize16or32, opcodeReg, reg, regGpr, regMem16, regSource, rm,
+  rmOperands, rmSource, rmwDest, rmwOperands, signedFor, signedImm8, unsigned,
+}
+use X86.Decode.GeneralField.{
+  exchanged, farConstant, halfOf, loadableSeg, portSize, rep, segReg, times, tracking,
+}
+use X86.Decode.Head.MandatoryPrefix.{np, pF2, pF3}
+use X86.Decode.Line.{Line, op, ops, reserved}
+use X86.Decode.Line.WBit.{w0, w1}
+use X86.Decode.Line.When.{
+  amd, digit, has, intel, mandatory, memory, modrm, noRep, noRex2, not64, only64, register, rex2,
+  rexB, w,
+}
+use X86.Init.{List, [], none, some, !◌, if◌then◌else◌, ◌#◌, ◌++◌, ◌==◌, ◌∷◌}
+use X86.State.Regs.Gpr.{rax}
+use X86.State.Regs.Seg.{cs, ds, es, ss}
+use X86.Syntax.General.{CacheInstr, FarPointer, Sign}
+use X86.Syntax.General.Adjusted.{difference, sum}
+use X86.Syntax.General.AluOp.{add, and, or, sub, xor}
+use X86.Syntax.General.Arithmetic.{
+  aad, aam, alu, asciiAdjust, cmp, decimalAdjust, div, imulImm, mul, not, test, unary, withCarry,
+}
+use X86.Syntax.General.Branch.{call, callIndirect, jcc, jmp, jmpIndirect, jmpabs, jrcxz, loop, ret}
+use X86.Syntax.General.CarryOp.{adc, sbb}
+use X86.Syntax.General.Direction.{left, right}
+use X86.Syntax.General.Exchange.{xchg}
+use X86.Syntax.General.FarInstr.{bound, callFar, int, int1, int3, into, iret, jmpFar, retFar}
+use X86.Syntax.General.FlagEffect.{set}
+use X86.Syntax.General.FlagInstr.{clc, cld, cli, cmc, lahf, popf, pushf, sahf, salc, stc, std, sti}
+use X86.Syntax.General.LoopOp.{loop, loope, loopne}
+use X86.Syntax.General.Move.{cwd, extend, lea, mov, nop, ud2, xlat}
+use X86.Syntax.General.PortInstr.{inPort, ins, outPort, outs}
+use X86.Syntax.General.SegmentInstr.{arpl, loadFar, movFromSeg, movToSeg, popSeg, pushSeg}
+use X86.Syntax.General.Shift.{carryRotate, shift}
+use X86.Syntax.General.ShiftOp.{rol, ror, sar, shl, shr}
+use X86.Syntax.General.StackInstr.{enter, leave, pop, popa, push, pusha}
+use X86.Syntax.General.StringOp.{cmps, lods, movs, scas, stos}
+use X86.Syntax.General.UnaryOp.{dec, inc, neg}
+use X86.Syntax.Instr.Instr.{
+  arithmetic, branch, cache, exchange, far, flag, move, port, privileged, segment, shift, stack,
+  string, tsx, x87,
+}
+use X86.Syntax.Operand.{RegImm, RegMem, RegMemImm, RmwDest, RmwOperands, ShiftCount, TwoOperands}
+use X86.Syntax.Operand.LoadableSeg.{ds, es, ss}
+use X86.Syntax.Operand.Ndd.{inPlace}
+use X86.Syntax.Operand.Reg.{low}
+use X86.Syntax.System.{Privileged, TsxInstr}
+use X86.Syntax.X87Instr.{X87Instr}
+
+unfoldable pub row0x : List Line
+row0x = [
+  ops 0x00 2 [] do  -- ADD
+    pure (arithmetic (alu add (← opSizeOrByte) (inPlace (← rmwOperands regSource)) set)),
+  ops 0x02 2 [] do  -- ADD
+    pure (arithmetic
+          (alu add (← opSizeOrByte) (inPlace (RmwOperands.reg (← reg) (← rmSource))) set)),
+  ops 0x04 2 [] do  -- ADD
+    sz ← opSizeOrByte
+    pure (arithmetic
+          (alu add sz (inPlace (RmwOperands.reg (low rax) (RegMemImm.imm (← imm sz)))) set)),
+  op 0x06 [ not64 ] do pure (segment (pushSeg (← stackOpSize) es)),  -- PUSH
+  op 0x07 [ not64 ] do pure (segment (popSeg (← stackOpSize) es)),  -- POP
+  ops 0x08 2 [] do  -- OR
+    pure (arithmetic (alu or (← opSizeOrByte) (inPlace (← rmwOperands regSource)) set)),
+  ops 0x0A 2 [] do  -- OR
+    pure (arithmetic
+          (alu or (← opSizeOrByte) (inPlace (RmwOperands.reg (← reg) (← rmSource))) set)),
+  ops 0x0C 2 [] do  -- OR
+    sz ← opSizeOrByte
+    pure (arithmetic
+          (alu or sz (inPlace (RmwOperands.reg (low rax) (RegMemImm.imm (← imm sz)))) set)),
+  op 0x0E [ not64 ] do pure (segment (pushSeg (← stackOpSize) cs)),  -- PUSH
+]
+
+unfoldable pub row1x : List Line
+row1x = [
+  ops 0x10 2 [] do  -- ADC
+    pure (arithmetic (withCarry adc (← opSizeOrByte) (inPlace (← rmwOperands regSource)))),
+  ops 0x12 2 [] do  -- ADC
+    pure (arithmetic
+          (withCarry adc (← opSizeOrByte) (inPlace (RmwOperands.reg (← reg) (← rmSource))))),
+  ops 0x14 2 [] do  -- ADC
+    sz ← opSizeOrByte
+    pure (arithmetic
+          (withCarry adc sz (inPlace (RmwOperands.reg (low rax) (RegMemImm.imm (← imm sz)))))),
+  op 0x16 [ not64 ] do pure (segment (pushSeg (← stackOpSize) ss)),  -- PUSH
+  op 0x17 [ not64 ] do pure (segment (popSeg (← stackOpSize) ss)),  -- POP
+  ops 0x18 2 [] do  -- SBB
+    pure (arithmetic (withCarry sbb (← opSizeOrByte) (inPlace (← rmwOperands regSource)))),
+  ops 0x1A 2 [] do  -- SBB
+    pure (arithmetic
+          (withCarry sbb (← opSizeOrByte) (inPlace (RmwOperands.reg (← reg) (← rmSource))))),
+  ops 0x1C 2 [] do  -- SBB
+    sz ← opSizeOrByte
+    pure (arithmetic
+          (withCarry sbb sz (inPlace (RmwOperands.reg (low rax) (RegMemImm.imm (← imm sz)))))),
+  op 0x1E [ not64 ] do pure (segment (pushSeg (← stackOpSize) ds)),  -- PUSH
+  op 0x1F [ not64 ] do pure (segment (popSeg (← stackOpSize) ds)),  -- POP
+]
+
+unfoldable pub row2x : List Line
+row2x = [
+  ops 0x20 2 [] do  -- AND
+    pure (arithmetic (alu and (← opSizeOrByte) (inPlace (← rmwOperands regSource)) set)),
+  ops 0x22 2 [] do  -- AND
+    pure (arithmetic
+          (alu and (← opSizeOrByte) (inPlace (RmwOperands.reg (← reg) (← rmSource))) set)),
+  ops 0x24 2 [] do  -- AND
+    sz ← opSizeOrByte
+    pure (arithmetic
+          (alu and sz (inPlace (RmwOperands.reg (low rax) (RegMemImm.imm (← imm sz)))) set)),
+  op 0x27 [ not64 ] (pure (arithmetic (decimalAdjust sum))),  -- DAA
+  ops 0x28 2 [] do  -- SUB
+    pure (arithmetic (alu sub (← opSizeOrByte) (inPlace (← rmwOperands regSource)) set)),
+  ops 0x2A 2 [] do  -- SUB
+    pure (arithmetic
+          (alu sub (← opSizeOrByte) (inPlace (RmwOperands.reg (← reg) (← rmSource))) set)),
+  ops 0x2C 2 [] do  -- SUB
+    sz ← opSizeOrByte
+    pure (arithmetic
+          (alu sub sz (inPlace (RmwOperands.reg (low rax) (RegMemImm.imm (← imm sz)))) set)),
+  op 0x2F [ not64 ] (pure (arithmetic (decimalAdjust difference))),  -- DAS
+]
+
+unfoldable pub row3x : List Line
+row3x = [
+  ops 0x30 2 [] do  -- XOR
+    pure (arithmetic (alu xor (← opSizeOrByte) (inPlace (← rmwOperands regSource)) set)),
+  ops 0x32 2 [] do  -- XOR
+    pure (arithmetic
+          (alu xor (← opSizeOrByte) (inPlace (RmwOperands.reg (← reg) (← rmSource))) set)),
+  ops 0x34 2 [] do  -- XOR
+    sz ← opSizeOrByte
+    pure (arithmetic
+          (alu xor sz (inPlace (RmwOperands.reg (low rax) (RegMemImm.imm (← imm sz)))) set)),
+  op 0x37 [ not64 ] (pure (arithmetic (asciiAdjust sum))),  -- AAA
+  ops 0x38 2 [] do pure (arithmetic (cmp (← opSizeOrByte) (← rmOperands regSource))),  -- CMP
+  ops 0x3A 2 [] do  -- CMP
+    pure (arithmetic (cmp (← opSizeOrByte) (TwoOperands.reg (← reg) (← rmSource)))),
+  ops 0x3C 2 [] do  -- CMP
+    sz ← opSizeOrByte
+    pure (arithmetic (cmp sz (TwoOperands.reg (low rax) (RegMemImm.imm (← imm sz))))),
+  op 0x3F [ not64 ] (pure (arithmetic (asciiAdjust difference))),  -- AAS
+]
+
+unfoldable pub row4x : List Line
+row4x = [
+  ops 0x40 8 [ not64 ] do  -- INC
+    pure (arithmetic
+          (unary inc (Size16Up-size (← opSize)) (inPlace (RmwDest.reg (← opcodeReg))) set)),
+  ops 0x48 8 [ not64 ] do  -- DEC
+    pure (arithmetic
+          (unary dec (Size16Up-size (← opSize)) (inPlace (RmwDest.reg (← opcodeReg))) set)),
+]
+
+unfoldable pub row5x : List Line
+row5x = [
+  ops 0x50 8 [] do pure (stack (push (← stackOpSize) (RegMemImm.reg (← opcodeReg)))),  -- PUSH
+  ops 0x58 8 [] do pure (stack (pop (← stackOpSize) (RegMem.reg (← opcodeReg)))),  -- POP
+]
+
+unfoldable pub row6x : List Line
+row6x = [
+  op 0x60 [ not64 ] do pure (stack (pusha (← opSize16or32))),  -- PUSHA
+  op 0x61 [ not64 ] do pure (stack (popa (← opSize16or32))),  -- POPA
+  op 0x62 [ not64 ] do pure (far (bound (← opSize16or32) (← regGpr) (← mem))),  -- BOUND
+  op 0x63 [ only64, w w1 ] do  -- MOVSXD
+    pure (move (extend Sign.signed b64 (← regGpr) b32 (← rm))),
+  op 0x63 [ only64, w w0, register ] do  -- MOVSXD
+    sz ← opSize
+    pure (move (extend Sign.signed sz (← regGpr) (if sz == b16 then b16 else b32) (← rm))),
+  op 0x63 [ intel, only64, w w0, memory ] do  -- MOVSXD
+    sz ← opSize
+    pure (move (extend Sign.signed sz (← regGpr) (if sz == b16 then b16 else b32) (← rm))),
+  -- From memory AMD reads 32 bits at every operand size.
+  op 0x63 [ amd, only64, w w0, memory ] do  -- MOVSXD
+    pure (move (extend Sign.signed (← opSize) (← regGpr) b32 (← rm))),
+  op 0x63 [ not64 ] do pure (segment (arpl (← rm) (← regGpr))),  -- ARPL
+  op 0x68 [] do  -- PUSH
+    sz ← stackOpSize
+    pure (stack (push sz (RegMemImm.imm (← imm (Size16Up-size sz))))),
+  op 0x69 [] do  -- IMUL
+    sz ← opSize
+    pure (arithmetic (imulImm sz (← regGpr) (← rm) (← imm (Size16Up-size sz)) set)),
+  op 0x6A [] do  -- PUSH
+    sz ← stackOpSize
+    pure (stack (push sz (RegMemImm.imm (← signedImm8 (Size16Up-size sz))))),
+  op 0x6B [] do  -- IMUL
+    sz ← opSize
+    pure (arithmetic (imulImm sz (← regGpr) (← rm) (← signedImm8 (Size16Up-size sz)) set)),
+  ops 0x6C 2 [] do pure (port (ins (← portSize) (← addressSize) (← times))),  -- INS
+  ops 0x6E 2 [] do  -- OUTS
+    pure (port (outs (← portSize) (← dataSeg) (← addressSize) (← times))),
+]
+
+unfoldable pub row7x : List Line
+row7x = [
+  ops 0x70 16 [] do pure (branch (jcc (← cond) (← branchOpSize) (← signedFor b8))),  -- Jcc
+]
+
+unfoldable pub row8x : List Line
+row8x = [
+  ops 0x80 2 [ digit 0 ] do  -- ADD
+    pure (arithmetic (alu add (← opSizeOrByte) (inPlace (← rmwOperands fullImm)) set)),
+  ops 0x80 2 [ digit 1 ] do  -- OR
+    pure (arithmetic (alu or (← opSizeOrByte) (inPlace (← rmwOperands fullImm)) set)),
+  ops 0x80 2 [ digit 2 ] do  -- ADC
+    pure (arithmetic (withCarry adc (← opSizeOrByte) (inPlace (← rmwOperands fullImm)))),
+  ops 0x80 2 [ digit 3 ] do  -- SBB
+    pure (arithmetic (withCarry sbb (← opSizeOrByte) (inPlace (← rmwOperands fullImm)))),
+  ops 0x80 2 [ digit 4 ] do  -- AND
+    pure (arithmetic (alu and (← opSizeOrByte) (inPlace (← rmwOperands fullImm)) set)),
+  ops 0x80 2 [ digit 5 ] do  -- SUB
+    pure (arithmetic (alu sub (← opSizeOrByte) (inPlace (← rmwOperands fullImm)) set)),
+  ops 0x80 2 [ digit 6 ] do  -- XOR
+    pure (arithmetic (alu xor (← opSizeOrByte) (inPlace (← rmwOperands fullImm)) set)),
+  ops 0x80 2 [ digit 7 ] do  -- CMP
+    pure (arithmetic (cmp (← opSizeOrByte) (← rmOperands fullImm))),
+  op 0x82 [ digit 0, not64 ] do  -- ADD
+    pure (arithmetic (alu add b8 (inPlace (← rmwOperands fullImm)) set)),
+  op 0x82 [ digit 1, not64 ] do  -- OR
+    pure (arithmetic (alu or b8 (inPlace (← rmwOperands fullImm)) set)),
+  op 0x82 [ digit 2, not64 ] do  -- ADC
+    pure (arithmetic (withCarry adc b8 (inPlace (← rmwOperands fullImm)))),
+  op 0x82 [ digit 3, not64 ] do  -- SBB
+    pure (arithmetic (withCarry sbb b8 (inPlace (← rmwOperands fullImm)))),
+  op 0x82 [ digit 4, not64 ] do  -- AND
+    pure (arithmetic (alu and b8 (inPlace (← rmwOperands fullImm)) set)),
+  op 0x82 [ digit 5, not64 ] do  -- SUB
+    pure (arithmetic (alu sub b8 (inPlace (← rmwOperands fullImm)) set)),
+  op 0x82 [ digit 6, not64 ] do  -- XOR
+    pure (arithmetic (alu xor b8 (inPlace (← rmwOperands fullImm)) set)),
+  op 0x82 [ digit 7, not64 ] do pure (arithmetic (cmp b8 (← rmOperands fullImm))),  -- CMP
+  op 0x83 [ digit 0 ] do  -- ADD
+    pure (arithmetic (alu add (Size16Up-size (← opSize)) (inPlace (← rmwOperands byteImm)) set)),
+  op 0x83 [ digit 1 ] do  -- OR
+    pure (arithmetic (alu or (Size16Up-size (← opSize)) (inPlace (← rmwOperands byteImm)) set)),
+  op 0x83 [ digit 2 ] do  -- ADC
+    pure (arithmetic (withCarry adc (Size16Up-size (← opSize)) (inPlace (← rmwOperands byteImm)))),
+  op 0x83 [ digit 3 ] do  -- SBB
+    pure (arithmetic (withCarry sbb (Size16Up-size (← opSize)) (inPlace (← rmwOperands byteImm)))),
+  op 0x83 [ digit 4 ] do  -- AND
+    pure (arithmetic (alu and (Size16Up-size (← opSize)) (inPlace (← rmwOperands byteImm)) set)),
+  op 0x83 [ digit 5 ] do  -- SUB
+    pure (arithmetic (alu sub (Size16Up-size (← opSize)) (inPlace (← rmwOperands byteImm)) set)),
+  op 0x83 [ digit 6 ] do  -- XOR
+    pure (arithmetic (alu xor (Size16Up-size (← opSize)) (inPlace (← rmwOperands byteImm)) set)),
+  op 0x83 [ digit 7 ] do  -- CMP
+    pure (arithmetic (cmp (Size16Up-size (← opSize)) (← rmOperands byteImm))),
+  ops 0x84 2 [] do pure (arithmetic (test (← opSizeOrByte) (← rm) (← regSource))),  -- TEST
+  ops 0x86 2 [] do pure (exchange (xchg (← opSizeOrByte) (← exchanged) (← reg))),  -- XCHG
+  ops 0x88 2 [] do pure (move (mov (← opSizeOrByte) (← rmOperands regSource))),  -- MOV
+  ops 0x8A 2 [] do  -- MOV
+    pure (move (mov (← opSizeOrByte) (TwoOperands.reg (← reg) (← rmSource)))),
+  op 0x8C [] do pure (segment (movFromSeg (← regMem16) (← segReg))),  -- MOV
+  op 0x8D [] do pure (move (lea (← opSize) (← regGpr) (← mem))),  -- LEA
+  op 0x8E [] do pure (segment (movToSeg (← loadableSeg) (← rm))),  -- MOV
+  op 0x8F [ digit 0 ] do pure (stack (pop (← stackOpSize) (← rm))),  -- POP
+]
+
+-- On Intel F3 90 is PAUSE even with REX.B.
+unfoldable pub row9x : List Line
+row9x = [
+  reserved Choice.pauseWithRexInvalid (
+      op 0x90 [ amd, mandatory pF3, rexB ] do  -- XCHG
+        pure (exchange (xchg (Size16Up-size (← opSize)) (RegMem.reg (← opcodeReg)) (low rax)))),
+  op 0x90 [ noRep, rexB ] do  -- XCHG
+    pure (exchange (xchg (Size16Up-size (← opSize)) (RegMem.reg (← opcodeReg)) (low rax))),
+  op 0x90 [ mandatory pF2, rexB ] do  -- XCHG
+    pure (exchange (xchg (Size16Up-size (← opSize)) (RegMem.reg (← opcodeReg)) (low rax))),
+  reserved Choice.pauseWithRexInvalid
+      (op 0x90 [ mandatory pF3, rexB ] (pure (cache CacheInstr.pause))),
+  -- PAUSE
+  op 0x90 [ mandatory pF3 ] (pure (cache CacheInstr.pause)),  -- PAUSE
+  op 0x90 [] (pure (move nop)),  -- NOP
+  ops 0x91 7 [] do  -- XCHG
+    pure (exchange (xchg (Size16Up-size (← opSize)) (RegMem.reg (← opcodeReg)) (low rax))),
+  op 0x98 [] do  -- CBW CWDE CDQE
+    sz ← opSize
+    pure (move (extend Sign.signed sz rax (halfOf sz) (RegMem.reg (low rax)))),
+  op 0x99 [] do pure (move (cwd (← opSize))),  -- CWD CDQ CQO
+  op 0x9A [ not64 ] do  -- CALL
+    sz ← opSize
+    pure (far (callFar sz (← farConstant (Size16Up-size sz)))),
+  op 0x9B [] (pure (x87 X87Instr.fwait)),  -- FWAIT
+  op 0x9C [] do pure (flag (pushf (← stackOpSize))),  -- PUSHF
+  op 0x9D [] do pure (flag (popf (← stackOpSize))),  -- POPF
+  -- Only 64-bit mode needs the feature.
+  op 0x9E [ has Feature.lahf ] (pure (flag sahf)),  -- SAHF
+  op 0x9E [ not64 ] (pure (flag sahf)),  -- SAHF
+  op 0x9F [ has Feature.lahf ] (pure (flag lahf)),  -- LAHF
+  op 0x9F [ not64 ] (pure (flag lahf)),  -- LAHF
+]
+
+unfoldable pub rowAx : List Line
+rowAx = [
+  ops 0xA0 2 [ noRex2 ] do  -- MOV
+    pure (move (mov (← opSizeOrByte) (TwoOperands.reg (low rax) (RegMemImm.mem (← moffs))))),
+  op 0xA1 [ mandatory np, rex2, w w0 ] do  -- JMPABS
+    require (! (← head).prefix67)
+    pure (branch (jmpabs (← unsigned 64))),
+  ops 0xA2 2 [] do  -- MOV
+    pure (move (mov (← opSizeOrByte) (TwoOperands.mem (← moffs) (RegImm.reg (low rax))))),
+  ops 0xA4 2 [] do  -- MOVS
+    pure (string (record {
+      op = movs (← dataSeg) (← times);
+      size = (← opSizeOrByte);
+      addressSize = (← addressSize);
+    })),
+  ops 0xA6 2 [] do  -- CMPS
+    pure (string (record {
+      op = cmps (← dataSeg) (← rep);
+      size = (← opSizeOrByte);
+      addressSize = (← addressSize);
+    })),
+  ops 0xA8 2 [] do  -- TEST
+    sz ← opSizeOrByte
+    pure (arithmetic (test sz (RegMem.reg (low rax)) (RegImm.imm (← imm sz)))),
+  -- STOS
+  ops 0xAA 2 [] do
+    pure (string
+          (record { op = stos (← times); size = (← opSizeOrByte); addressSize = (← addressSize) })),
+  ops 0xAC 2 [] do  -- LODS
+    pure (string (record {
+      op = lods (← dataSeg) (← times);
+      size = (← opSizeOrByte);
+      addressSize = (← addressSize);
+    })),
+  -- SCAS
+  ops 0xAE 2 [] do
+    pure (string
+          (record { op = scas (← rep); size = (← opSizeOrByte); addressSize = (← addressSize) })),
+]
+
+unfoldable pub rowBx : List Line
+rowBx = [
+  ops 0xB0 8 [] do  -- MOV
+    pure (move (mov b8 (TwoOperands.reg (← opcodeReg) (RegMemImm.imm (← unsigned 8))))),
+  ops 0xB8 8 [] do  -- MOV
+    sz ← opSize
+    pure (move (
+          mov (Size16Up-size sz)
+            (TwoOperands.reg (← opcodeReg) (RegMemImm.imm (← unsigned (Size16Up-bits sz)))))),
+]
+
+unfoldable pub rowCx : List Line
+rowCx = [
+  ops 0xC0 2 [ digit 0 ] do  -- ROL
+    pure (shift (shift rol (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (← imm8)) set)),
+  ops 0xC0 2 [ digit 1 ] do  -- ROR
+    pure (shift (shift ror (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (← imm8)) set)),
+  ops 0xC0 2 [ digit 2 ] do  -- RCL
+    pure (shift (carryRotate left (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (← imm8)))),
+  ops 0xC0 2 [ digit 3 ] do  -- RCR
+    pure (shift (carryRotate right (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (← imm8)))),
+  ops 0xC0 2 [ digit 4 ] do  -- SHL
+    pure (shift (shift shl (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (← imm8)) set)),
+  ops 0xC0 2 [ digit 5 ] do  -- SHR
+    pure (shift (shift shr (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (← imm8)) set)),
+  ops 0xC0 2 [ digit 6 ] do  -- SHL
+    pure (shift (shift shl (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (← imm8)) set)),
+  ops 0xC0 2 [ digit 7 ] do  -- SAR
+    pure (shift (shift sar (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (← imm8)) set)),
+  op 0xC2 [] do pure (branch (ret (← branchOpSize) (← unsigned 16))),  -- RET
+  op 0xC3 [] do pure (branch (ret (← branchOpSize) (0 # 16))),  -- RET
+  op 0xC4 [ not64 ] do pure (segment (loadFar (← opSize) es (← regGpr) (← mem))),  -- LES
+  op 0xC5 [ not64 ] do pure (segment (loadFar (← opSize) ds (← regGpr) (← mem))),  -- LDS
+  ops 0xC6 2 [ digit 0 ] do pure (move (mov (← opSizeOrByte) (← rmOperands fullImm))),  -- MOV
+  op 0xC6 [ modrm 0xF8, has rtm ] do pure (tsx (TsxInstr.xabort (← imm8))),  -- XABORT
+  op 0xC7 [ modrm 0xF8, has rtm ] do  -- XBEGIN
+    pure (tsx (TsxInstr.xbegin (← signedFor (Size16Up-size (← opSize))))),
+  op 0xC8 [] do pure (stack (enter (← stackOpSize) (← unsigned 16) (← imm8))),  -- ENTER
+  op 0xC9 [] do pure (stack (leave (← stackOpSize))),  -- LEAVE
+  op 0xCA [] do pure (far (retFar (← opSize) (← unsigned 16))),  -- RET
+  op 0xCB [] do pure (far (retFar (← opSize) (0 # 16))),  -- RET
+  op 0xCC [] (pure (far int3)),  -- INT3
+  op 0xCD [] do pure (far (int (← imm8))),  -- INT
+  op 0xCE [ not64 ] (pure (far into)),  -- INTO
+  op 0xCF [] do pure (far (iret (← opSize))),  -- IRET
+]
+
+unfoldable pub rowDx : List Line
+rowDx = [
+  ops 0xD0 2 [ digit 0 ] do  -- ROL
+    pure (shift (shift rol (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (1 # 8)) set)),
+  ops 0xD0 2 [ digit 1 ] do  -- ROR
+    pure (shift (shift ror (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (1 # 8)) set)),
+  ops 0xD0 2 [ digit 2 ] do  -- RCL
+    pure (shift (carryRotate left (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (1 # 8)))),
+  ops 0xD0 2 [ digit 3 ] do  -- RCR
+    pure (shift (carryRotate right (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (1 # 8)))),
+  ops 0xD0 2 [ digit 4 ] do  -- SHL
+    pure (shift (shift shl (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (1 # 8)) set)),
+  ops 0xD0 2 [ digit 5 ] do  -- SHR
+    pure (shift (shift shr (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (1 # 8)) set)),
+  ops 0xD0 2 [ digit 6 ] do  -- SHL
+    pure (shift (shift shl (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (1 # 8)) set)),
+  ops 0xD0 2 [ digit 7 ] do  -- SAR
+    pure (shift (shift sar (← opSizeOrByte) (inPlace (← rm)) (ShiftCount.imm (1 # 8)) set)),
+  ops 0xD2 2 [ digit 0 ] do  -- ROL
+    pure (shift (shift rol (← opSizeOrByte) (inPlace (← rm)) ShiftCount.cl set)),
+  ops 0xD2 2 [ digit 1 ] do  -- ROR
+    pure (shift (shift ror (← opSizeOrByte) (inPlace (← rm)) ShiftCount.cl set)),
+  ops 0xD2 2 [ digit 2 ] do  -- RCL
+    pure (shift (carryRotate left (← opSizeOrByte) (inPlace (← rm)) ShiftCount.cl)),
+  ops 0xD2 2 [ digit 3 ] do  -- RCR
+    pure (shift (carryRotate right (← opSizeOrByte) (inPlace (← rm)) ShiftCount.cl)),
+  ops 0xD2 2 [ digit 4 ] do  -- SHL
+    pure (shift (shift shl (← opSizeOrByte) (inPlace (← rm)) ShiftCount.cl set)),
+  ops 0xD2 2 [ digit 5 ] do  -- SHR
+    pure (shift (shift shr (← opSizeOrByte) (inPlace (← rm)) ShiftCount.cl set)),
+  ops 0xD2 2 [ digit 6 ] do  -- SHL
+    pure (shift (shift shl (← opSizeOrByte) (inPlace (← rm)) ShiftCount.cl set)),
+  ops 0xD2 2 [ digit 7 ] do  -- SAR
+    pure (shift (shift sar (← opSizeOrByte) (inPlace (← rm)) ShiftCount.cl set)),
+  op 0xD4 [ not64 ] do pure (arithmetic (aam (← imm8))),  -- AAM
+  op 0xD5 [ not64 ] do pure (arithmetic (aad (← imm8))),  -- AAD
+  op 0xD6 [ only64 ] (pure (move ud2)),  -- UDB
+  op 0xD6 [ not64 ] (pure (flag salc)),  -- SALC
+  op 0xD7 [] do pure (move (xlat (← dataSeg) (← addressSize))),  -- XLAT
+]
+
+-- On AMD F3 makes E0 LOOPE, and F2 makes E1 LOOPNE.
+unfoldable pub rowEx : List Line
+rowEx = [
+  op 0xE0 [ amd, mandatory pF3 ]
+      do pure (branch (loop loope (← addressSize) (← branchOpSize) (← signedFor b8))),
+  op 0xE0 [] do  -- LOOPNE
+    pure (branch (loop loopne (← addressSize) (← branchOpSize) (← signedFor b8))),
+  op 0xE1 [ amd, mandatory pF2 ]
+      do pure (branch (loop loopne (← addressSize) (← branchOpSize) (← signedFor b8))),
+  op 0xE1 [] do  -- LOOPE
+    pure (branch (loop loope (← addressSize) (← branchOpSize) (← signedFor b8))),
+  op 0xE2 [] do  -- LOOP
+    pure (branch (loop loop (← addressSize) (← branchOpSize) (← signedFor b8))),
+  op 0xE3 [] do  -- JRCXZ JCXZ JECXZ
+    pure (branch (jrcxz (← addressSize) (← branchOpSize) (← signedFor b8))),
+  ops 0xE4 2 [] do pure (port (inPort (← portSize) (some (← imm8)))),  -- IN
+  ops 0xE6 2 [] do pure (port (outPort (← portSize) (some (← imm8)))),  -- OUT
+  op 0xE8 [] do  -- CALL
+    sz ← branchOpSize
+    pure (branch (call sz (← signedFor (Size16Up-size sz)))),
+  op 0xE9 [] do  -- JMP
+    sz ← branchOpSize
+    pure (branch (jmp sz (← signedFor (Size16Up-size sz)))),
+  op 0xEA [ not64 ] do  -- JMP
+    sz ← opSize
+    pure (far (jmpFar sz (← farConstant (Size16Up-size sz)))),
+  op 0xEB [] do pure (branch (jmp (← branchOpSize) (← signedFor b8))),  -- JMP
+  ops 0xEC 2 [] do pure (port (inPort (← portSize) none)),  -- IN
+  ops 0xEE 2 [] do pure (port (outPort (← portSize) none)),  -- OUT
+]
+
+unfoldable pub rowFx : List Line
+rowFx = [
+  op 0xF1 [] (pure (far int1)),  -- INT1
+  op 0xF4 [] (pure (privileged Privileged.hlt)),  -- HLT
+  op 0xF5 [] (pure (flag cmc)),  -- CMC
+  ops 0xF6 2 [ digit 0 ] do pure (arithmetic (test (← opSizeOrByte) (← rm) (← fullImm))),  -- TEST
+  ops 0xF6 2 [ digit 1 ] do pure (arithmetic (test (← opSizeOrByte) (← rm) (← fullImm))),  -- TEST
+  ops 0xF6 2 [ digit 2 ] do  -- NOT
+    pure (arithmetic (not (← opSizeOrByte) (inPlace (← rmwDest)))),
+  ops 0xF6 2 [ digit 3 ] do  -- NEG
+    pure (arithmetic (unary neg (← opSizeOrByte) (inPlace (← rmwDest)) set)),
+  ops 0xF6 2 [ digit 4 ] do  -- MUL
+    pure (arithmetic (mul Sign.unsigned (← opSizeOrByte) (← rm) set)),
+  ops 0xF6 2 [ digit 5 ] do  -- IMUL
+    pure (arithmetic (mul Sign.signed (← opSizeOrByte) (← rm) set)),
+  ops 0xF6 2 [ digit 6 ] do  -- DIV
+    pure (arithmetic (div Sign.unsigned (← opSizeOrByte) (← rm) set)),
+  ops 0xF6 2 [ digit 7 ] do  -- IDIV
+    pure (arithmetic (div Sign.signed (← opSizeOrByte) (← rm) set)),
+  op 0xF8 [] (pure (flag clc)),  -- CLC
+  op 0xF9 [] (pure (flag stc)),  -- STC
+  op 0xFA [] (pure (flag cli)),  -- CLI
+  op 0xFB [] (pure (flag sti)),  -- STI
+  op 0xFC [] (pure (flag cld)),  -- CLD
+  op 0xFD [] (pure (flag std)),  -- STD
+  ops 0xFE 2 [ digit 0 ] do  -- INC
+    pure (arithmetic (unary inc (← opSizeOrByte) (inPlace (← rmwDest)) set)),
+  ops 0xFE 2 [ digit 1 ] do  -- DEC
+    pure (arithmetic (unary dec (← opSizeOrByte) (inPlace (← rmwDest)) set)),
+  op 0xFF [ digit 2 ] do  -- CALL
+    pure (branch (callIndirect (← tracking) (← branchOpSize) (← rm))),
+  op 0xFF [ digit 3 ] do pure (far (callFar (← opSize) (FarPointer.mem (← mem)))),  -- CALL
+  op 0xFF [ digit 4 ] do pure (branch (jmpIndirect (← tracking) (← branchOpSize) (← rm))),  -- JMP
+  op 0xFF [ digit 5 ] do pure (far (jmpFar (← opSize) (FarPointer.mem (← mem)))),  -- JMP
+  op 0xFF [ digit 6 ] do pure (stack (push (← stackOpSize) (← rmSource))),  -- PUSH
+]
+
+unfoldable pub oneByteLines : List Line
+oneByteLines =
+    row0x ++ row1x ++ row2x ++ row3x ++ row4x ++ row5x ++ row6x ++ row7x ++ row8x ++ row9x ++ rowAx
+    ++ rowBx ++ rowCx ++ rowDx ++ rowEx ++ rowFx

@@ -1,0 +1,366 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A compiled static has MIR's initial bytes, which is what the linker's `IsEmitted` asks for.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use IsValidWorld, Runner, World, may_read, symbol_is_low
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use load
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Internal.Frame use Shapes
+from Rattle.x64_refinement.specs.Internal.Statics use
+    AreUnique, CompiledStatic, Holder, IsCompiledStatic, IsConstantDescriptor, IsSlotFor,
+    WritesConstant, holder_for, nothing_written, tables_in
+from Rattle.x64_refinement.specs.Internal.Thunk use is_named
+from Rattle.x64_refinement.specs.Internal.Uses use function_constants
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use digits_of_load, load_of_digits
+from Rattle.x64_refinement.specs.Lemmas.Places.Leaves use from_some
+from Rattle.x64_refinement.specs.Lemmas.Statics.Tables use
+    AreAsked, address_among, address_is_found, constant_adds, descriptor_has_key, has_table, key_of,
+    listed_is_asked, some_table, with_key, without_tables
+from Rattle.x64_refinement.specs.Lemmas.Statics.Values use ReferencesAreRight, writes_value
+from Rattle.x64_refinement.specs.Lemmas.Statics.Writing use
+    Filler, filled_byte, filled_is_final, final_byte, same_at_once
+from Rattle.x64_refinement.specs.Linking use Linking
+from RattleDenotation.Context use Context, has_type, type_layout
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use Encodes, block_is, is_real
+from RattleFunction.Processor use Image
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use FunctionId, Static, StaticId
+from RattleLanguage.Target use address_space, x86_64
+from RattleLanguage.Types use Concrete, Environment, lookup
+from RattleLanguage.Value use BlockId, Callee, Provenance, Value, to_function, uninit
+from RattleLists.Cases use of_cond
+from RattleMachine.Statics use Placement as StaticPlacement, position_of, value_of_constant
+from RattleMemory.Memory use BlockKind, Memory, new_block
+from RattleTables.Executable use Executable
+use RattleTables.Prepared
+from RattleTables.Proofs.Lists use value_in
+from RattleTables.Reads use AreTables
+from RattleTables.Requests use Request, in_slot
+from RattleTables.Table use IsIn, Table, globals, or_zero, startup_item, vtable
+from RattleTables.View use View
+from native.Bool use eqb
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Blocks
+
+position_is_listed : (id : StaticId) (items : List Static) (position : BlockId)
+    → position_of id items ≡ some position
+    → position < length items
+position_is_listed _ [] _ never = absurd (cc only never)
+position_is_listed id (first ∷ rest) position found =
+    of_cond (λ it. it ≡ some position → position < suc (length rest)) (eqb first.id id) (some 0)
+      (bind (position_of id rest) λ later. some (later + 1))
+      (λ _ same. from_some (λ it. it < suc (length rest)) same (omega only))
+      (λ _ further.
+        let (later, is_later, same) =
+          bind_found (position_of id rest) (λ it. some (it + 1)) further in
+        from_some (λ it. it < suc (length rest)) same
+          (omega only (position_is_listed id rest later is_later)))
+      found
+
+real_blocks : (count : ℕ)
+    → (memory : Memory) × ((id : BlockId) → id < count → block_is is_real memory id ≡ true)
+real_blocks zero = ([], λ _ inside. absurd (omega only inside))
+real_blocks (suc count) =
+    (new_block (BlockKind.static 0) (range 1 0) (λ _. uninit) ∷ (real_blocks count).0,
+      elim [ zero ↦ λ _. refl | suc id ↦ λ inside. (real_blocks count).1 id (omega only inside) ])
+
+-- ## MIR's choices
+
+mod _ (linked : Linked) (program : Program) (compiled : StaticId → CompiledStatic)
+    (view : View) where
+  abbrev pub slot_word : StaticId → (addend : ℕ) → ℕ
+  slot_word id addend = or_zero (view.word (linked.address (Symbol.Shortcut id) + addend))
+
+  abbrev pub filler_for : StaticId → Filler
+  filler_for id = record { address = linked.address; word = slot_word id }
+
+  abbrev pub initial_byte : StaticId → (offset : ℕ) → ℕ
+  initial_byte id = final_byte (filler_for id) (compiled id).written
+
+  abbrev choice_at :
+      (origin : ℕ) → Prim.Native.Nat.Fin (suc (address_space program.declarations.target - 2))
+  choice_at origin = (min (origin - 1) (address_space program.declarations.target - 2), omega)
+
+  abbrev pub table_address : StaticId → Table → ℕ
+  table_address id table = address_among view (slot_word id) table (compiled id).needs.slot_count
+
+  abbrev pub function_address : StaticId → FunctionId → List Concrete → ℕ
+  function_address _ function [] = linked.address (Symbol.Descriptors function) + 8
+  function_address id function (first ∷ rest) =
+      table_address id (Table.descriptor (record { id = function; generic_args = first ∷ rest }))
+
+  abbrev pub placement_for : StaticPlacement program.declarations.target
+  placement_for = record {
+    of_static = λ id. linked.address (Symbol.Static id);
+    of_nans = λ id. load ((compiled id).shapes.size (compiled id).shape) 0 (initial_byte id);
+    of_function = λ id callee. choice_at (function_address id callee.id callee.generic_args);
+    of_table = λ id witness. choice_at (table_address id (vtable witness));
+  }
+
+  abbrev pub IsServed : Executable → Static → Type 0
+  IsServed executable item =
+      Prepared.Serves executable view (compiled item.id).environment
+        (linked.address (Symbol.Shortcut item.id)) (globals (startup_item item.id))
+        (compiled item.id).needs
+
+  slot_answers : (executable : Executable) (item : Static) {request : Request} {addend : ℕ}
+      → IsServed executable item
+      → IsSlotFor (holder_for item (compiled item.id).needs) request addend
+      → (view.word (linked.address (Symbol.Shortcut item.id) + addend)
+          ≡ some (slot_word item.id addend))
+        × Prepared.Answers executable view
+            (compiled item.id).environment
+            (slot_word item.id addend)
+            request
+  slot_answers executable item {request} serves it =
+      let (n, is_filled, answers) = serves.asked (in_slot it.slot) request it.is_asked in
+      let has_word =
+        ap (λ addend. view.word (linked.address (Symbol.Shortcut item.id) + addend)) it.is_offset
+        ∙ is_filled in
+      subst⁻¹
+        (λ found.
+          (found ≡ some (or_zero found))
+          × Prepared.Answers executable view (compiled item.id).environment (or_zero found) request)
+        has_word (refl, answers)
+
+  mod _ (item : Static)
+      (is_compiled : IsCompiledStatic program.declarations item (compiled item.id)) where
+    -- Each reference to a `Shortcut` is to one of the static's own slots.
+    pub references_are_asked :
+        AreAsked (holder_for item (compiled item.id).needs) (compiled item.id).written.references
+    references_are_asked =
+        (constant_adds (holder_for item (compiled item.id).needs) (compiled item.id).shapes
+            item.initial 0 nothing_written (compiled item.id).written is_compiled.wrote).are_asked
+          tt
+
+    mod _ (it : ℕ × ℕ) (is_listed : IsIn it (tables_in (compiled item.id).written)) where
+      pub table_is_asked :
+          (request : Request) × IsSlotFor (holder_for item (compiled item.id).needs) request it.1
+      table_is_asked =
+          elim (listed_is_asked (holder_for item (compiled item.id).needs) it
+            (compiled item.id).written.references [] references_are_asked is_listed) [
+              | inl never ↦ absurd never
+              | inr asked ↦ asked
+            ]
+
+      pub slot_is_inside : it.1 + 8 ≤ 8 * (compiled item.id).needs.slot_count
+      slot_is_inside = omega only (table_is_asked.1.is_inside, table_is_asked.1.is_offset)
+
+      pub slot_is_filled : (executable : Executable)
+          → IsServed executable item
+          → view.word (linked.address (Symbol.Shortcut item.id) + it.1)
+            ≡ some (slot_word item.id it.1)
+      slot_is_filled executable serves = (slot_answers executable item serves table_is_asked.1).0
+
+  mod _ (linking : Linking) (image : Image) (is_for_x86 : program.declarations.target ≡ x86_64)
+      (item : Static) (is_compiled : IsCompiledStatic program.declarations item (compiled item.id))
+      (has_tables : (it : ℕ × ℕ)
+        → IsIn it (tables_in (compiled item.id).written)
+        → AreTables linking.executable view × AreUnique view × IsServed linking.executable item)
+      (has_descriptor : (id : FunctionId)
+        → IsIn (id, []) (function_constants item.initial)
+        → IsConstantDescriptor linked image
+            (linked.address (Symbol.Descriptors id))
+            (record { id = id; generic_args = [] })
+          × linking.IsConstant (
+              to_function
+                (linked.address (Symbol.Descriptors id) + 8)
+                (record { id = id; generic_args = [] }))) where
+    abbrev shapes : Shapes
+    shapes = (compiled item.id).shapes
+
+    abbrev environment : Environment
+    environment = (compiled item.id).environment
+
+    abbrev Described : Provenance → Type 0
+    Described = Prepared.Describes linking.executable view linking.IsConstant
+
+    is_chosen : (chosen origin : ℕ)
+        → chosen ≡ origin
+        → (0 < origin) × (origin < 2 ^ 47)
+        → (choice_at chosen).0 + 1 ≡ origin
+    is_chosen chosen origin same is_mapped =
+        let space : address_space program.declarations.target ≡ 2 ^ 64 =
+          ap address_space is_for_x86 in
+        omega only (same, is_mapped, space)
+
+    mod _ (are_tables : AreTables linking.executable view) (unique : AreUnique view) where
+      table_is_chosen : (table : Table) {request : Request} {addend : ℕ}
+          → IsSlotFor (holder_for item (compiled item.id).needs) request addend
+          → with_key (key_of (some table)) ≡ some table
+          → view.table_at (slot_word item.id addend) ≡ some table
+          → (choice_at (table_address item.id table)).0 + 1 ≡ slot_word item.id addend
+      table_is_chosen table it has_key is_at =
+          let same = ap (slot_word item.id) (sym it.is_offset) in
+          let placed = are_tables.tables _ table is_at in
+          is_chosen _ _
+            (address_is_found view (slot_word item.id) table _ it.slot it.is_inside unique has_key
+                (ap view.table_at same ∙ is_at)
+              ∙ same)
+            (omega only (placed.0, placed.1))
+
+    abbrev AreRight : Holder → Type 0
+    AreRight holder =
+        ReferencesAreRight (filler_for item.id) program placement_for item shapes holder environment
+          Described
+
+    right_without_tables : AreRight without_tables
+    right_without_tables = record {
+      static_is_there = λ _. refl;
+      function_is_there = λ id is_named.
+          let (it, is_constant) = has_descriptor id is_named in
+          (is_chosen _ _ refl (omega only it.is_mapped), inr is_constant);
+      vtable_is_there = λ _ _ _ it _. absurd it.is_asked;
+      instance_is_there = λ _ _ _ _ _ it _. absurd it.is_asked;
+    }
+
+    right_with_tables :
+        AreTables linking.executable view × AreUnique view × IsServed linking.executable item
+        → AreRight (holder_for item (compiled item.id).needs)
+    right_with_tables (are_tables, unique, serves) = record {
+      static_is_there = right_without_tables.static_is_there;
+      function_is_there = right_without_tables.function_is_there;
+      vtable_is_there = λ _ _ witness it is_witness.
+          let is_dyn = (slot_answers linking.executable item serves it).1 witness is_witness in
+          (table_is_chosen are_tables unique (vtable witness) it refl is_dyn.own.is_vtable, is_dyn);
+      instance_is_there = λ id first rest addend values it are_values.
+          let (one, _, more) = bind_found (lookup environment first) _ are_values in
+          let (others, _, is_all) = bind_found (traverse (lookup environment) rest) _ more in
+          let callee : Callee = record { id = id; generic_args = values } in
+          let is_at = (slot_answers linking.executable item serves it).1 values are_values in
+          let is_generic : function_address item.id id values
+              ≡ table_address item.id (Table.descriptor callee) =
+            from_some
+              (λ all.
+                function_address item.id id all
+                ≡ table_address item.id (Table.descriptor (record { id = id; generic_args = all })))
+              is_all refl in
+          (ap (λ n. (choice_at n).0 + 1) is_generic
+              ∙ table_is_chosen are_tables unique (Table.descriptor callee) it
+                  (descriptor_has_key callee) is_at,
+            inl (inl is_at));
+    }
+
+    -- A static with no table isn't started, though it may have slots.
+    references_are_right :
+        (holder : Holder) × AreRight holder
+        × WritesConstant shapes holder item.initial 0 nothing_written (compiled item.id).written
+    references_are_right =
+        let written = (compiled item.id).written in
+        let holder = holder_for item (compiled item.id).needs in
+        by_test (has_table written.references)
+          (λ has.
+            let it = some_table written.references [] has in
+            (holder, right_with_tables (has_tables it.0 it.1), is_compiled.wrote))
+          λ lacks. (without_tables, right_without_tables,
+            ((constant_adds holder shapes item.initial 0 nothing_written written
+                is_compiled.wrote).if_none
+              lacks).1)
+
+    -- MIR has no initial memory if a static is ill typed, so that is a premise.
+    pub static_is_encoded : (value : Value)
+        → let it = compiled item.id in
+          let context : Context = record {
+            declarations = program.declarations;
+            environment = it.environment;
+          } in
+          value_of_constant program placement_for item.id context item.initial ≡ some value
+          → has_type context value item.type ≡ true
+          → (layout : Layout) × (bytes : Bytes) × (type_layout context item.type ≡ some layout)
+            × ((layout.size ≡ it.shapes.size it.shape) × (layout.align ≡ it.shapes.align it.shape))
+            × (bind
+                  (value_of_constant program placement_for item.id context item.initial)
+                  (layout.encode (placement_for.of_nans item.id))
+                ≡ some bytes)
+            × ((memory : Memory) (i : ℕ)
+                → ((id : BlockId) → id < length program.statics → block_is is_real memory id ≡ true)
+                → i < layout.size
+                → Encodes
+                    (Prepared.Describes linking.executable view linking.IsConstant)
+                    memory
+                    (bytes i)
+                    (filled_byte linked.address (slot_word item.id) it.written i))
+    static_is_encoded value is_value is_typed =
+        let it = compiled item.id in
+        let nans = placement_for.of_nans item.id in
+        let (ty, is_type, describes) =
+          is_compiled.has_shapes.shape item.type it.shape is_compiled.has_shape in
+        let (layout, has_layout, has_size, has_align) =
+          is_compiled.has_shapes.layout it.shape ty describes in
+        let is_layout =
+          ap (λ found. bind found (layout_of program.declarations)) is_type ∙ has_layout in
+        let (first, encodes) = value_in (layout.encode 0 value) (
+          ap (λ (found : Option Layout). is_some (bind found λ own. own.encode 0 value))
+            (sym is_layout)
+          ∙ is_typed) in
+        let from_start : (i : ℕ) → initial_byte item.id i ≡ initial_byte item.id (0 + i) =
+          λ i. let same : i ≡ 0 + i = omega only in ap (initial_byte item.id) same in
+        let in_memory =
+          λ (memory : Memory)
+              (are_real : (id : BlockId)
+                → id < length program.statics
+                → block_is is_real memory id ≡ true).
+            (writes_value (filler_for item.id) program placement_for item shapes
+                references_are_right.0 environment Described is_for_x86 is_compiled.HasShape
+                is_compiled.has_shapes references_are_right.1 memory
+                (λ id position found.
+                  are_real position (position_is_listed id program.statics position found))
+                item.initial 0 nothing_written it.written value references_are_right.2 is_value
+                (λ _ listed. listed) ty layout 0 first has_layout encodes
+                λ i _. same_at_once (filler_for item.id) nothing_written i).1
+              nans
+              λ i inside.
+                digits_of_load (it.shapes.size it.shape) (initial_byte item.id) (λ _ _. omega only)
+                  i (omega only (inside, has_size))
+                ∙ from_start i in
+        let (bytes, has_bytes, _) =
+          in_memory (real_blocks (length program.statics)).0
+            (real_blocks (length program.statics)).1 in
+        (layout, bytes, is_layout, (has_size, has_align),
+          ap (λ found. bind found (layout.encode nans)) is_value ∙ has_bytes,
+          λ memory i are_real inside.
+            let (own, has_own, each) = in_memory memory are_real in
+            subst⁻¹ (Encodes Described memory (bytes i))
+              (filled_is_final (filler_for item.id) it.written i ∙ from_start i)
+              (from_some
+                (λ (them : Bytes). Encodes Described memory (them i) (initial_byte item.id (0 + i)))
+                (sym has_own ∙ has_bytes) (each i inside)))
+
+-- This is `HasTableRuntime.has_constant`, if `IsConstant` holds of no other function pointer.
+pub reads_constant_descriptor :
+    {linked : Linked} {runner : Runner linked} (linking : Linking) (w : World runner)
+    (bytes : ℕ → ℕ) (origin : ℕ) (callee : Callee)
+    → IsValidWorld w bytes
+    → IsConstantDescriptor linked runner.setting.image (origin - 8) callee
+    → (callee.generic_args ≡ [])
+      × ((8 < origin) × (origin < 2 ^ 47))
+      × (load 8 (origin - 8) bytes ≡ linked.address (Symbol.Thunk callee.id))
+      × ((address : ℕ)
+          → origin - 8 ≤ address
+          → address < origin - 8 + 8
+          → may_read w address ≡ true)
+reads_constant_descriptor {linked} {runner} _ w bytes origin callee valid descriptor =
+    let start = origin - 8 in
+    (descriptor.is_plain, omega only descriptor.is_mapped,
+      load_of_digits 8 _ start bytes (omega only (symbol_is_low linked (Symbol.Thunk callee.id)))
+        λ i inside. sym (valid.well_formed.has_image (start + i) _ (descriptor.has_thunk i inside)),
+      λ address is_above is_below.
+        let same : address ≡ start + (address - start) = omega only is_above in
+        let is_there : is_some (runner.setting.image.bytes address) ≡ true = ap is_some (
+          ap runner.setting.image.bytes same
+          ∙ descriptor.has_thunk (address - start) (omega only is_below)) in
+        grind_qf only is_there)

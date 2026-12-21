@@ -1,0 +1,526 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `pack.rt` writes for each instruction, once each value has a local.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_rules.specs.Finished use operands_in
+from Rattle.specializer_rules.specs.Source use ActsBy, closes, opens
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Coroutine use append
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionRef, GenericArg, Local, Operand, Place, Rvalue, Statement, Ty, skip, ◌⨾◌
+from RattleLanguage.Types use Concrete, Environment, lookup
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Copying use local_type
+from RattleSpecializer.Code use
+    Constant, Instruction, Listing, Op, Other, Span, Store, blank, by_instance, by_itself,
+    constant_at, is_address, reads_b, slice
+from RattleSpecializer.Leaves use Mention, Parts, leaf_parts, of_term, of_type, target_of
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use
+    Closes, Each, Frame, HasType, at, local_of, operands_of, stored_to, variable
+from RattleTables.Table use IsIn
+from native.List use drop, get_elem?, get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub no_home : ℕ
+no_home = 2 ^ 32 - 1
+
+-- Its `a` is the address of a place.
+abbrev pub is_access : Op → Bool
+is_access Op.load = true
+is_access Op.variant_at = true
+is_access Op.store = true
+is_access op = is_address op
+
+-- It is given a local, unless it folds.
+abbrev pub gives_value : Op → Bool
+gives_value Op.nothing = false
+gives_value Op.set = false
+gives_value Op.store = false
+gives_value Op.end_storage = false
+gives_value Op.block = false
+gives_value Op.end_block = false
+gives_value Op.loop = false
+gives_value Op.end_loop = false
+gives_value Op.switch = false
+gives_value Op.case = false
+gives_value Op.end_switch = false
+gives_value Op.exit = false
+gives_value Op.return = false
+gives_value (Op.abort _) = false
+gives_value Op.unreachable = false
+gives_value _ = true
+
+-- ## Loops
+
+abbrev pub is_level : Op → Bool
+is_level Op.loop = false
+is_level Op.end_loop = false
+is_level _ = true
+
+abbrev pub loops_before : Instruction → (position : ℕ) → List (ℕ × ℕ) → List (ℕ × ℕ)
+loops_before i position later = elim i.op [
+  | Op.end_loop ↦ (i.c, position) ∷ later
+  | Op.loop ↦ drop 1 later
+  | _ ↦ later
+]
+
+-- The starts and ends of the loops around the point that has `count` instructions after it,
+-- innermost first.
+abbrev pub loops_from_end : Listing → (count : ℕ) → List (ℕ × ℕ)
+loops_from_end _ zero = []
+loops_from_end listing (suc count) =
+    let position = length listing - suc count in
+    loops_before (get_or listing position blank) position (loops_from_end listing count)
+
+abbrev pub loops_at : Listing → (position : ℕ) → List (ℕ × ℕ)
+loops_at listing position = loops_from_end listing (length listing - position)
+
+abbrev pub AreAround : (position : ℕ) → List (ℕ × ℕ) → Type 0
+AreAround _ [] = Unit
+AreAround position (inner ∷ outer) = (inner.0 < position) × AreAround inner.0 outer
+
+pub record AreNested (listing : Listing) : Type 0 where
+  pub around :
+      (position : ℕ) → position ≤ length listing → AreAround position (loops_at listing position)
+  pub starts : (position : ℕ)
+      → (get_or listing position blank).op ≡ Op.loop
+      → (end : ℕ) × (get_elem? (loops_at listing (suc position)) 0 ≡ some (position, end))
+
+-- ## Rows
+
+-- What a listing with a meaning has at each position after its parameters.
+abbrev pub IsRowBy : Frame → (here : ℕ) → Op → Type 0
+IsRowBy it here Op.storage =
+    (ty : Ty) × Meaning.IsType it (at it here).c ty × HasType it (local_of it here) (at it here).ty
+IsRowBy it here Op.switch =
+    ((at it (suc here)).op ≡ Op.case)
+    × (0 < (at it here).c → (at it here).c + (at it here).b ≤ length it.store.arms)
+    × ((a : Operand) × Meaning.IsOperand it (at it here).a a)
+IsRowBy it here Op.return = (a : Operand) × Meaning.IsOperand it (at it here).a a
+IsRowBy _ _ Op.nothing = Unit
+IsRowBy _ _ Op.end_storage = Unit
+IsRowBy _ _ Op.block = Unit
+IsRowBy _ _ Op.end_block = Unit
+IsRowBy _ _ Op.loop = Unit
+IsRowBy _ _ Op.end_loop = Unit
+IsRowBy _ _ Op.case = Unit
+IsRowBy _ _ Op.end_switch = Unit
+IsRowBy _ _ Op.exit = Unit
+IsRowBy _ _ (Op.abort _) = Unit
+IsRowBy _ _ Op.unreachable = Unit
+IsRowBy it here op =
+    ((is_address op ≡ true) × ((at it here).folds ≡ true))
+    ⊎ (((at it here).folds ≡ false) × (s : Statement) × ActsBy it here s op)
+
+pub record AreRows (it : Frame) : Type 0 where
+  pub parameters : (position : ℕ)
+      → position < it.parameter_count
+      → ((at it position).op ≡ Op.parameter) × HasType it position (at it position).ty
+  pub each :
+      (position : ℕ) → it.parameter_count ≤ position → IsRowBy it position (at it position).op
+  pub loops : AreNested it.listing
+
+-- ## Homes
+
+pub record Homes : Type 0 where
+  pub home : (value : ℕ) → ℕ
+  pub folds : (value : ℕ) → Bool
+  pub last : (value : ℕ) → ℕ  -- it isn't read after this position
+
+mod _ (it : Frame) where
+  -- The value is read, but not as the address of a place that has the type which it reaches.
+  pub data Reads (position value : ℕ) : Type 0 where
+    as_value :
+        is_access (at it position).op ≡ false
+        → IsIn value (operands_of it (at it position))
+        → Reads position value
+    as_second :
+        reads_b (at it position).op ≡ true → value ≡ (at it position).b → Reads position value
+    as_other_type :
+        is_access (at it position).op ≡ true
+        → value ≡ (at it position).a
+        → ¬ ((at it value).ty ≡ (at it position).c)
+        → Reads position value
+
+  -- The next instruction moves the value into the variable.
+  abbrev pub IsSetNext : (value number : ℕ) → Type 0
+  IsSetNext value number =
+      ((at it (suc value)).op ≡ Op.set)
+      × ((at it (suc value)).c ≡ number)
+      × ((at it (suc value)).a ≡ value)
+      × value < 2 ^ 31
+
+  abbrev pub MayShare : (variables : List ℕ) (value number : ℕ) → Op → Type 0
+  MayShare _ value number Op.get = (at it value).c ≡ number
+  MayShare _ _ _ Op.parameter = ⊥
+  MayShare _ _ _ Op.storage = ⊥
+  MayShare variables value number Op.call =
+      IsSetNext value number × (get_elem? variables number ≡ some (at it value).ty)
+  MayShare variables value number Op.other =
+      IsSetNext value number × (get_elem? variables number ≡ some (at it value).ty)
+  MayShare _ value number _ = IsSetNext value number
+
+mod _ (it : Frame) (variables : List ℕ) (homes : Homes) where
+  pub record Shares (value number : ℕ) : Type 0 where
+    pub may : MayShare it variables value number (at it value).op
+    pub until_set : (position : ℕ)
+        → value < position
+        → (at it position).op ≡ Op.set
+        → (at it position).c ≡ number
+        → (homes.last value < position) ⊎ ((position ≡ suc value) × ¬ ((at it value).op ≡ Op.get))
+
+  -- What `find_homes` finds out, but for the homes.
+  pub record AreLives : Type 0 where
+    pub folds : (value : ℕ)
+        → is_address (at it value).op ≡ true
+        → (at it value).folds ≡ true
+        → homes.folds value ≡ true
+    pub is_address : (value : ℕ) → homes.folds value ≡ true → is_address (at it value).op ≡ true
+    pub used : (position value : ℕ)
+        → IsIn value (operands_of it (at it position))
+        → value < position
+        → value < 2 ^ 31
+        → (homes.folds position ≡ false → position ≤ homes.last value)
+          × (homes.folds position ≡ true → homes.last position ≤ homes.last value)
+    pub read : (position value : ℕ)
+        → Reads it position value
+        → value < position
+        → value < 2 ^ 31
+        → (at it value).folds ≡ false
+        → homes.folds value ≡ false
+    pub loops : (start end value : ℕ)
+        → (at it start).op ≡ Op.loop
+        → Closes it Op.end_loop start end
+        → value < start
+        → start < homes.last value
+        → end ≤ homes.last value
+
+  abbrev pub IsShared : (value : ℕ) → Type 0
+  IsShared value =
+      (number : ℕ) × (number < it.variable_count)
+      × (homes.home value ≡ variable it number)
+      × Shares value number
+
+  -- Earlier values may have had its local, but they aren't read again.
+  pub record IsOwn (value : ℕ) : Type 0 where
+    pub gives : gives_value (at it value).op ≡ true
+    pub no_variable :
+        (number : ℕ) → number < it.variable_count → ¬ (homes.home value ≡ variable it number)
+    pub after_others :
+        (other : ℕ) → homes.home other ≡ homes.home value → other < value → homes.last other < value
+
+  pub record AreHomes : Type 0 where
+    pub lives : AreLives
+    pub parameters : (value : ℕ) → value < it.parameter_count → homes.home value ≡ value
+    pub each : (value : ℕ) → (homes.home value ≡ no_home) ⊎ (IsShared value ⊎ IsOwn value)
+
+-- The row names the value's local.
+abbrev pub NamesLocal : Store → Instruction → (value : ℕ) → Type 0
+NamesLocal store row value =
+    ((is_access row.op ≡ false) × IsIn value (operands_in store row))
+    ⊎ ((reads_b row.op ≡ true) × (value ≡ row.b))
+
+-- What is read from a local isn't folded.
+pub record AreUnfolded (store : Store) (listing : Listing) (folds : (value : ℕ) → Bool)
+    : Type 0 where
+  pub operands : (position value : ℕ)
+      → let row = get_or listing position blank in
+        is_address row.op ≡ false
+        → NamesLocal store row value
+        → value < 2 ^ 31
+        → folds value ≡ false
+  pub indices : (position : ℕ)
+      → let row = get_or listing position blank in
+        reads_b row.op ≡ true
+        → row.b < 2 ^ 31
+        → (get_or listing row.b blank).folds ≡ false
+        → folds row.b ≡ false
+
+-- ## The new function
+
+pub record Packing : Type 0 where
+  pub old : Frame
+  pub variables : List ℕ  -- their types
+  pub homes : Homes
+  pub terms : Environment
+  pub types : List Ty
+
+mod _ (it : Packing) where
+  abbrev pub new_context : Context
+  new_context = record { declarations = it.old.context.declarations; environment = it.terms }
+
+  pub record IsType (term : ℕ) (ty : Ty) : Type 0 where
+    pub is :
+        (own : Concrete) → it.old.reading.value term ≡ some own → concrete new_context ty ≡ some own
+
+  pub record IsTerm (term index : ℕ) : Type 0 where
+    pub is :
+        (own : Concrete) → it.old.reading.value term ≡ some own → lookup it.terms index ≡ some own
+
+  mod _ (here : ℕ) where
+    -- Code that never runs may name later values.
+    pub data IsOperand (value : ℕ) : Operand → Type 0 where
+      of_home : {local : Local}
+          → value < 2 ^ 31
+          → (value < here → it.homes.folds value ≡ false → local ≡ it.homes.home value)
+          → IsOperand value (Mir.copy local)
+      of_constant : (own : Constant) (ty : Ty)
+          → constant_at it.old.store value ≡ some own
+          → IsType own.ty ty
+          → IsOperand value (Mir.constant ty own.bits)
+      of_nothing : {any : Operand}
+          → 2 ^ 31 ≤ value
+          → constant_at it.old.store value ≡ none
+          → IsOperand value any
+
+    abbrev pub AreOperands : (start count : ℕ) → List Operand → Type 0
+    AreOperands start count = Each IsOperand (slice it.old.store.lists start count)
+
+    mutual
+      pub data PointsTo : (value term : ℕ) → Place → Type 0 where
+        by_pointer : {value term : ℕ} {pointer : Operand} {ty : Ty}
+            → (value < 2 ^ 31 → it.homes.folds value ≡ false)
+            → IsOperand value pointer
+            → IsType term ty
+            → PointsTo value term (Mir.deref pointer ty)
+        by_folding : {value term : ℕ} {place : Place}
+            → value < 2 ^ 31
+            → it.homes.folds value ≡ true
+            → Steps (at it.old value) place
+            → PointsTo value term place
+
+      pub data Steps : Instruction → Place → Type 0 where
+        to_field : {step : Instruction} {place : Place}
+            → step.op ≡ Op.field
+            → PointsTo step.a step.c place
+            → Steps step (Mir.field_of place (step.b / 2 ^ 16) (step.b % 2 ^ 16))
+        to_element : {step : Instruction} {place : Place} {index : Operand}
+            → step.op ≡ Op.element
+            → PointsTo step.a step.c place
+            → IsOperand step.b index
+            → Steps step (Mir.element_of place index)
+        to_further : {step : Instruction} {place : Place} {count : Operand}
+            → step.op ≡ Op.further
+            → PointsTo step.a step.c place
+            → IsOperand step.b count
+            → Steps step (Mir.further place count)
+
+    abbrev i : Instruction
+    i = at it.old here
+
+    abbrev home : Local
+    home = it.homes.home here
+
+    abbrev pub OfOne : (Ty → Operand → Rvalue) → Rvalue → Type 0
+    OfOne make e = (ty : Ty) × (a : Operand) × IsType i.c ty × IsOperand i.a a × (e ≡ make ty a)
+
+    abbrev pub OfCast : (Ty → Ty → Operand → Rvalue) → Rvalue → Type 0
+    OfCast make e = (to : Ty) × IsType i.ty to × OfOne (λ from. make from to) e
+
+    abbrev pub OfOperand : (Operand → Rvalue) → Rvalue → Type 0
+    OfOperand make e = (a : Operand) × IsOperand i.a a × (e ≡ make a)
+
+    abbrev pub OfType : (Ty → Rvalue) → Rvalue → Type 0
+    OfType make e = (ty : Ty) × IsType i.c ty × (e ≡ make ty)
+
+    abbrev pub OfPlace : (Place → Rvalue) → Rvalue → Type 0
+    OfPlace make e = (place : Place) × PointsTo i.a i.c place × (e ≡ make place)
+
+    abbrev pub Computes : Op → Rvalue → Type 0
+    Computes Op.literal e =
+        (ty : Ty) × IsType i.ty ty
+        × ((low high : Constant)
+            → constant_at it.old.store i.a ≡ some low
+            → constant_at it.old.store i.b ≡ some high
+            → e ≡ Mir.operand (Mir.constant ty (low.bits + 2 ^ 64 * high.bits)))
+    Computes Op.size_of e = OfType Mir.size_of e
+    Computes Op.align_of e = OfType Mir.align_of e
+    Computes Op.const_value e = (index : ℕ) × IsTerm i.c index × (e ≡ Mir.const_value index)
+    Computes Op.get e = e ≡ Mir.operand (Mir.copy (variable it.old i.c))
+    Computes (Op.unary op) e = OfOne (Mir.unary op) e
+    Computes (Op.binary op) e =
+        (b : Operand) × IsOperand i.b b × OfOne (λ ty a. Mir.binary op ty a b) e
+    Computes Op.cast e = OfCast Mir.cast e
+    Computes Op.truncating_cast e = OfCast Mir.truncating_cast e
+    Computes Op.addr e = OfOperand (λ a. Mir.intrinsic Mir.addr [ a ]) e
+    Computes Op.with_addr e =
+        (b : Operand) × IsOperand i.b b × OfOperand (λ a. Mir.intrinsic Mir.with_addr [ a, b ]) e
+    Computes Op.construct e =
+        (ty : Ty) × (fields : List Operand) × IsType i.ty ty
+        × AreOperands i.a i.b fields
+        × (e ≡ Mir.construct ty i.c fields)
+    Computes Op.extract e = OfOperand (λ a. Mir.extract a (i.b / 2 ^ 16) (i.b % 2 ^ 16)) e
+    Computes Op.variant_of e = OfOperand Mir.variant_of e
+    Computes Op.load e = OfPlace Mir.load e
+    Computes Op.variant_at e = OfPlace Mir.variant_at e
+    Computes _ _ = Unit
+
+    abbrev pub IsArgument : Concrete → GenericArg → Type 0
+    IsArgument own (Mir.known index) = lookup it.terms index ≡ some own
+    IsArgument _ _ = ⊥
+
+    pub record Names (name : FunctionRef) : Type 0 where
+      pub an_instance :
+          (id : ℕ) → it.old.reading.name i.c ≡ some (by_instance id) → name ≡ Mir.function id []
+      pub the_function : (callee : Callee)
+          → it.old.reading.callee i.c ≡ some callee
+          → it.old.reading.name i.c ≡ some by_itself
+          → (arguments : List GenericArg) × (name ≡ Mir.function callee.id arguments)
+            × Each IsArgument callee.generic_args arguments
+
+    abbrev pub IsMention : (term : ℕ) → Mention → Type 0
+    IsMention term (of_type ty) = IsType term ty
+    IsMention term (of_term index) = IsTerm term index
+
+    pub record Copies (source : Other) (new : Statement) : Type 0 where
+      pub old_parts : Parts Statement
+      pub new_parts : Parts Statement
+      pub are_parts :
+          (leaf_parts source.statement ≡ some old_parts) × (leaf_parts new ≡ some new_parts)
+      pub same_form : new_parts.left ≡ old_parts.left
+      pub operands : AreOperands i.a i.b new_parts.operands
+      pub mentions :
+          Each IsMention (slice it.old.store.lists (i.a + i.b) source.term_count) new_parts.mentions
+      pub target : target_of new ≡ home
+
+    -- The value has a variable's local, or one of this type.
+    abbrev pub HasHome : Option Concrete → Type 0
+    HasHome own =
+        ¬ (home ≡ no_home)
+        × (IsShared it.old it.variables it.homes here
+            ⊎ (local_type new_context it.types home ≡ own))
+
+    abbrev pub Assigns : Op → Body → Type 0
+    Assigns op new =
+        (e : Rvalue) × Computes op e
+        × HasHome (it.old.reading.value i.ty)
+        × (new ≡ (Mir.assign home e ⨾ skip))
+
+    abbrev pub Addresses : Body → Type 0
+    Addresses new =
+        ((it.homes.folds here ≡ true) × (new ≡ skip))
+        ⊎ ((it.homes.folds here ≡ false)
+            × (place : Place) × Steps i place
+            × HasHome (concrete new_context Mir.raw_pointer)
+            × (new ≡ (Mir.assign home (Mir.address_of place) ⨾ skip)))
+
+    -- `targets` are the positions of the blocks and loops around it.
+    abbrev pub Packs : (targets : List ℕ) → Op → Body → Type 0
+    Packs _ Op.nothing new = new ≡ skip
+    Packs _ Op.get new =
+        ((home ≡ variable it.old i.c) × ¬ (home ≡ no_home) × (new ≡ skip))
+        ⊎ (¬ (home ≡ variable it.old i.c) × Assigns Op.get new)
+    Packs _ Op.set new =
+        (a : Operand) × IsOperand i.a a
+        × (((a ≡ Mir.copy (variable it.old i.c)) × (new ≡ skip))
+            ⊎ (¬ (a ≡ Mir.copy (variable it.old i.c))
+                × (new ≡ (Mir.assign (variable it.old i.c) (Mir.operand a) ⨾ skip))))
+    Packs _ Op.field new = Addresses new
+    Packs _ Op.element new = Addresses new
+    Packs _ Op.further new = Addresses new
+    Packs _ Op.store new =
+        (place : Place) × (b : Operand) × PointsTo i.a i.c place
+        × IsOperand i.b b
+        × (new ≡ (Mir.store (stored_to i place) b ⨾ skip))
+    Packs _ Op.call new =
+        (name : FunctionRef) × (arguments : List Operand) × Names name
+        × AreOperands i.a i.b arguments
+        × HasHome (it.old.reading.value i.ty)
+        × (new ≡ (Mir.call home name arguments ⨾ skip))
+    Packs _ Op.other new =
+        (source : Other)
+        → get_elem? it.old.store.others i.c ≡ some source
+        → (made : Statement) × Copies source made
+          × HasHome (it.old.reading.value i.ty)
+          × (new ≡ (made ⨾ skip))
+    Packs targets Op.exit new =
+        (depth : ℕ) → get_elem? targets depth ≡ some i.c → new ≡ (Mir.exit depth ⨾ skip)
+    Packs _ Op.return new = (a : Operand) × IsOperand i.a a × (new ≡ (Mir.return a ⨾ skip))
+    Packs _ (Op.abort kind) new = new ≡ (Mir.abort kind ⨾ skip)
+    Packs _ Op.unreachable new = new ≡ (Mir.unreachable ⨾ skip)
+    Packs _ op new = Assigns op new
+
+  abbrev pub IsOver : (position : ℕ) → Type 0
+  IsOver position = (closes (at it.old position).op ≡ true) ⊎ (length it.old.listing ≤ position)
+
+  -- Where writing goes on after a body that ends here.
+  abbrev pub IsAfter : (end next : ℕ) → Type 0
+  IsAfter end next = end < length it.old.listing → next ≡ suc end
+
+  mutual
+    -- The body that starts at `from` and ends just before `to`.
+    pub data Writes : (targets : List ℕ) (from to : ℕ) → Body → Type 0 where
+      ends : {targets : List ℕ} {here : ℕ} → IsOver here → Writes targets here here skip
+      acts : {targets : List ℕ} {here to : ℕ} {rest : Body} (first : Body)
+          → (closes (at it.old here).op ≡ false) × (opens (at it.old here).op ≡ false)
+          → here < length it.old.listing
+          → Packs here targets (at it.old here).op first
+          → Writes targets (suc here) to rest
+          → Writes targets here to (append first rest)
+      goes_on : {targets : List ℕ} {here next to : ℕ} {first : Statement} {rest : Body}
+          → WritesOne targets here next first
+          → Writes targets next to rest
+          → Writes targets here to (first ⨾ rest)
+
+    pub data WritesOne : (targets : List ℕ) (here next : ℕ) → Statement → Type 0 where
+      allocates : {targets : List ℕ} {here end next : ℕ} {ty : Ty} {body : Body}
+          → (at it.old here).op ≡ Op.storage
+          → IsType (at it.old here).c ty
+          → HasHome here (it.old.reading.value (at it.old here).ty)
+          → Writes targets (suc here) end body
+          → IsAfter end next
+          → WritesOne targets here next (Mir.with_storage (it.homes.home here) ty body)
+      encloses : {targets : List ℕ} {here end next : ℕ} {body : Body}
+          → (at it.old here).op ≡ Op.block
+          → Writes (here ∷ targets) (suc here) end body
+          → IsAfter end next
+          → WritesOne targets here next (Mir.block body)
+      repeats : {targets : List ℕ} {here end next : ℕ} {body : Body}
+          → (at it.old here).op ≡ Op.loop
+          → Writes (here ∷ targets) (suc here) end body
+          → IsAfter end next
+          → WritesOne targets here next (Mir.loop body)
+      tests :
+          {targets : List ℕ} {here middle second end next : ℕ} {a : Operand}
+          {on_true on_false : Body}
+          → ((at it.old here).op ≡ Op.switch) × ((at it.old here).c ≡ 0)
+          → IsOperand here (at it.old here).a a
+          → Writes targets (suc (suc here)) middle on_true
+          → IsAfter middle second
+          → Writes targets second end on_false
+          → IsAfter end next
+          → WritesOne targets here next (Statement.cond a on_true on_false)
+      switches : {targets : List ℕ} {here next : ℕ} {a : Operand} {arms : Arms}
+          → ((at it.old here).op ≡ Op.switch) × (0 < (at it.old here).c)
+          → IsOperand here (at it.old here).a a
+          → WritesArms targets
+              (at it.old here).c
+              ((at it.old here).b - 1)
+              (suc (suc here))
+              next arms
+          → WritesOne targets here next (Mir.switch a arms)
+
+    -- `count` arms with keys, and then the last one.
+    pub data WritesArms : (targets : List ℕ) (first count from next : ℕ) → Arms → Type 0 where
+      last_arm : {targets : List ℕ} {first from end next : ℕ} {body : Body}
+          → Writes targets from end body
+          → IsAfter end next
+          → WritesArms targets first 0 from next (Mir.otherwise body)
+      next_arm :
+          {targets keys : List ℕ} {first count from end later next : ℕ} {body : Body} {rest : Arms}
+          → ((span : Span)
+              → get_elem? it.old.store.arms first ≡ some span
+              → span.start + span.len ≤ length it.old.store.keys
+              → keys ≡ slice it.old.store.keys span.start span.len)
+          → Writes targets from end body
+          → IsAfter end later
+          → WritesArms targets (suc first) count later next rest
+          → WritesArms targets first (suc count) from next (Mir.arm keys body rest)

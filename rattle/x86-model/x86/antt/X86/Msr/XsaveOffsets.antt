@@ -1,0 +1,99 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Where each state component lies in a save area. Components are numbered, and a 64-bit word
+-- is a set of them. Components 0 and 1 share the first 512 bytes, a 64-byte header follows, and
+-- CPUID describes the rest. SDM 1 13.2 and 13.4, APM 2 11.5.3.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Config.Config.{CpuModel}
+use X86.Init.{
+  Bool, List, Nat, addNat, divNat, eqNat, false, max, mulNat, subNat, true, if◌then◌else◌, ◌!=◌,
+  ◌#◌, ◌&&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌||◌,
+}
+use X86.Std.List
+
+unfoldable pub saveLeaf : Nat
+saveLeaf = 0xD
+
+unfoldable pub mxcsrStart : Nat
+mxcsrStart = 24
+
+unfoldable pub headerStart : Nat
+headerStart = 512
+
+unfoldable pub headerEnd : Nat
+headerEnd = 576
+
+unfoldable pub CpuModel-componentSize : (c : CpuModel) (i : Nat) → Nat
+CpuModel-componentSize c i = Bits.toNat (c.cpuid saveLeaf i).eax
+
+-- The bits of XCR0 that may be set.
+unfoldable pub CpuModel-reportedComponents : (c : CpuModel) → Bits 64
+CpuModel-reportedComponents c = (c.cpuid saveLeaf 0).edx +++ (c.cpuid saveLeaf 0).eax
+
+-- Leaves out any that a hypervisor lists but gives no size.
+unfoldable pub CpuModel-userComponents : (c : CpuModel) → Bits 64
+CpuModel-userComponents c =
+    CpuModel-reportedComponents c
+    &&& Bits.ofFlags 64
+        (List.map (λ i. (i, i <ᵇ 2 || CpuModel-componentSize c i != 0)) (List.range 63))
+
+unfoldable pub CpuModel-supervisorComponents : (c : CpuModel) → Bits 64
+CpuModel-supervisorComponents c = (c.cpuid saveLeaf 1).edx +++ (c.cpuid saveLeaf 1).ecx
+
+-- Those that XFD can disable.
+unfoldable pub CpuModel-disableable : (c : CpuModel) → Bits 64
+CpuModel-disableable c =
+    Bits.ofFlags 64 (List.map (λ i. (i, Bits.bit (c.cpuid saveLeaf i).ecx 2)) (List.range' 2 61))
+
+-- The set with component 18 alone.
+unfoldable pub tileDataOnly : Bits 64
+tileDataOnly = 1 # 64 <<< 18
+
+-- Where component `i` starts if packed at or after `free`.
+unfoldable pub CpuModel-packAt : (c : CpuModel) (i free : Nat) → Nat
+CpuModel-packAt c i free =
+    if Bits.bit (c.cpuid saveLeaf i).ecx 1 then (free + 63) / 64 * 64 else free
+
+pub data XsaveFormat : Type 0 where
+  standard : XsaveFormat
+  -- Only the `present` components take room.
+  compacted : (present : Bits 64) → XsaveFormat
+
+unfoldable pub XsaveFormat-isCompacted : XsaveFormat → Bool
+XsaveFormat-isCompacted standard = false
+XsaveFormat-isCompacted (compacted _) = true
+
+-- The second word of the header.
+unfoldable pub XsaveFormat-toBits : XsaveFormat → Bits 64
+XsaveFormat-toBits standard = 0 # 64
+XsaveFormat-toBits (compacted present) = Bits.setBit present 63 true
+
+unfoldable pub XsaveFormat-ofBits : (x : Bits 64) → XsaveFormat
+XsaveFormat-ofBits x = if Bits.msb x then compacted (Bits.setBit x 63 false) else standard
+
+-- The members of `set` below `bound` that lie after the header.
+unfoldable pub XsaveFormat-extended : (set : Bits 64) (bound : Nat) → List Nat
+XsaveFormat-extended set bound = List.filter (Bits.bit set) (List.range' 2 (bound - 2))
+
+unfoldable pub XsaveFormat-extendedOffset : (c : CpuModel) (i : Nat) → XsaveFormat → Nat
+XsaveFormat-extendedOffset c i standard = Bits.toNat (c.cpuid saveLeaf i).ebx
+XsaveFormat-extendedOffset c i (compacted present) = CpuModel-packAt c i (
+    List.foldl (λ free j. CpuModel-packAt c j free + CpuModel-componentSize c j) headerEnd
+      (XsaveFormat-extended present i))
+
+unfoldable pub XsaveFormat-offset : (l : XsaveFormat) (c : CpuModel) (i : Nat) → Nat
+XsaveFormat-offset l c i = if i <ᵇ 2 then 0 else XsaveFormat-extendedOffset c i l
+
+unfoldable pub XsaveFormat-holds : (i : Nat) → XsaveFormat → Bool
+XsaveFormat-holds i standard = true
+XsaveFormat-holds i (compacted present) = Bits.bit present i
+
+-- The length of the area up to the last of `set` that it holds.
+unfoldable pub XsaveFormat-extent : (l : XsaveFormat) (c : CpuModel) (set : Bits 64) → Nat
+XsaveFormat-extent l c set =
+    let held = List.filter (λ i. XsaveFormat-holds i l) (XsaveFormat-extended set 63) in
+    List.foldl max headerEnd
+      (List.map (λ i. XsaveFormat-offset l c i + CpuModel-componentSize c i) held)

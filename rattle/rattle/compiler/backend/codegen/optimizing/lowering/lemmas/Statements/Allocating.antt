@@ -1,0 +1,487 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Storage in the area, which lasts until its statement ends.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+use Rattle.mid.specs.Meaning as Mid
+from Rattle.mid.specs.Meaning use Regs, effect, operand
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, Inst, Operand as Word
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.o3_interface.specs.Frame use top
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Images.Typing use image_size
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use image_of_number, image_of_typed
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use typed_size
+from Rattle.o3_rules.specs.Lemmas.Values.Putting use IsDue, given_nothing, shows_once_put
+from Rattle.o3_rules.specs.Lemmas.Writing use home_is_not_scratch
+from Rattle.o3_tracking.specs.Activation use setting as setting_of
+from Rattle.o3_tracking.specs.Homes use in_pieces
+from Rattle.o3_tracking.specs.Known use
+    IsSettled, Known, Opens, Run, Scope, base, is_home_of, size_in, size_of
+from Rattle.to_mid.specs.Internal.Aggregates use Aligns, raised, slack_for
+from Rattle.to_mid.specs.Internal.Code use Instructions, Writes
+from Rattle.to_mid.specs.Internal.Locals use LaysOut, in_area
+from Rattle.to_mid.specs.Internal.Moves use Moves, Nowhere
+from Rattle.to_mid.specs.Internal.Operands use Allocates, PointsTo
+from Rattle.to_mid.specs.Internal.Statements use
+    Achieves, Emits, IsReady, Setting, register_of, scope_of
+from Rattle.to_mid.specs.Internal.Temporaries use GivesIn, address_at
+from Rattle.to_mid.specs.Internal.Words.Pairs use on_words
+from Rattle.to_mid.specs.Lemmas.Building.Bridging use extends, fits_earlier, only_piece, still_ready
+from Rattle.to_mid.specs.Lemmas.Building.Sequencing use Claim, conclude
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use always_in
+from Rattle.to_mid.specs.Lemmas.Building.Writing use whole_start
+from Rattle.to_mid.specs.Lemmas.Calls.Results use base_is_low
+from Rattle.to_mid.specs.Lemmas.Moving.Putting use
+    Putting, after_computing, can_put_after, puts_achieve
+from Rattle.to_mid.specs.Lemmas.Moving.Rules use advances_then, computing_advances, moves_once
+from Rattle.to_mid.types use Declined, builder-Builder as Builder, function-Lowering as Lowering
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use concrete
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Proofs.Sizes use AlignsByPowers, layout_is_sized, power_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use word_bytes
+use RattleLanguage.Value as Values
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from native.Bits use
+    bit_not, bit_not_of_lt, eq_of_test_bit-eq, test_bit, test_bit-bit_and, test_bit-bit_not,
+    test_bit-div-two-pow, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-two-pow-sub-one,
+    two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, leb
+from native.Nat use div-add-mod, mod-lt, mul-mod_left, mul_comm
+from std.Bool use cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Rounding up
+
+clears_low_bits : (word log : ℕ)
+    → word < 2 ^ 64
+    → log ≤ 62
+    → on_words BinOp.And word (2 ^ 64 - 1 - (2 ^ log - 1)) ≡ word / 2 ^ log * 2 ^ log
+unfolding bin
+clears_low_bits word log small few =
+    let low = 2 ^ log - 1 in
+    let is_short : low < 2 ^ 64 = omega only (two-pow-le-two-pow log 62 few) in
+    let mask : (2 ^ 64 - 1 - low) % 2 ^ 64 ≡ bit_not 64 low =
+      omega only (bit_not_of_lt 64 low is_short) in
+    let whole : word % 2 ^ 64 ≡ word = omega only small in
+    rw mask (
+      eq_of_test_bit-eq _ _ λ i.
+        let within = ap (λ it. test_bit it i) (sym whole) ∙ test_bit-mod-two-pow 64 word i in
+        rw (test_bit-bit_and, whole, test_bit-bit_not, test_bit-two-pow-sub-one,
+            test_bit-mul-two-pow, test_bit-div-two-pow)
+          (by_test (leb log i)
+            (λ above.
+              let same : log + (i - log) ≡ i = grind_qf only above in
+              rw same (grind_qf only (above, within)))
+            λ below. grind_qf only below))
+
+abbrev aligned : (address size align : ℕ) → ℕ
+aligned address size align =
+    cond (eqb (slack_for size align) 0) address ((address + (align - 1)) / align * align)
+
+mod _ (address size log : ℕ) (few : log ≤ 62) where
+  is_slack : eqb (slack_for size (2 ^ log)) 0 ≡ false → slack_for size (2 ^ log) ≡ 2 ^ log - 1
+  is_slack loose = grind_qf only loose
+
+  is_near :
+      (address ≤ aligned address size (2 ^ log))
+      × (aligned address size (2 ^ log) ≤ address + slack_for size (2 ^ log))
+  is_near =
+      let raised_address = address + (2 ^ log - 1) in
+      let parts = div-add-mod raised_address (2 ^ log) in
+      let rest = mod-lt raised_address (two-pow-pos log) in
+      let turned = mul_comm (2 ^ log) (raised_address / 2 ^ log) in
+      by_test (eqb (slack_for size (2 ^ log)) 0) (λ exact. rw exact (omega only))
+        λ loose. rw (loose, is_slack loose) (omega only (parts, rest, turned))
+
+  is_aligned :
+      (address % 8 ≡ 0) × (16 ≤ size → address % 16 ≡ 0)
+      → aligned address size (2 ^ log) % 2 ^ log ≡ 0
+  is_aligned multiple =
+      by_test (eqb (slack_for size (2 ^ log)) 0)
+        (λ exact. rw exact (divides log (grind_qf only exact)))
+        λ loose. rw loose (mul-mod_left _ (2 ^ log))
+    where
+      divides : (own : ℕ) → (2 ^ own ≤ 8) ⊎ ((16 ≤ size) × (2 ^ own ≤ 16)) → address % 2 ^ own ≡ 0
+      divides zero _ = omega only
+      divides (suc zero) _ = omega only multiple
+      divides (suc (suc zero)) _ = omega only multiple
+      divides (suc (suc (suc zero))) _ = omega only multiple
+      divides (suc (suc (suc (suc zero)))) small =
+          let large : 16 ≤ size = omega only small in omega only (multiple.1 large)
+      divides (suc (suc (suc (suc (suc more))))) small =
+          absurd (omega only (small, two-pow-le-two-pow 5 (suc (suc (suc (suc (suc more))))) omega))
+
+  is_raised :
+      address < 2 ^ 47 → raised address (slack_for size (2 ^ log)) ≡ aligned address size (2 ^ log)
+  unfolding bin
+  is_raised low =
+      by_test (eqb (slack_for size (2 ^ log)) 0) (λ exact. rw exact refl)
+        λ loose.
+          let slack = 2 ^ log - 1 in
+          let bound = two-pow-le-two-pow log 62 few in
+          let sum : on_words BinOp.Add address slack ≡ address + slack = omega only (low, bound) in
+          rw (loose, is_slack loose, sum)
+            (clears_low_bits (address + slack) log (omega only (low, bound)) few)
+
+-- ## The code
+
+pub after_laying_out : (old new : Lowering) (laid : Builder) {Written : Claim}
+    → IsReady old
+    → LaysOut old.out laid
+    → Achieves (record old { out = laid }) new Written
+    → Achieves old new λ it graph from to.
+      ((laid.declined ≡ None) × (laid.depth ≤ graph.area)) × Written it graph from to
+after_laying_out old _ laid ready lays_out achieves = record {
+  advances = advances_then lays_out.advances achieves.advances;
+  keeps = record {
+    same_targets = achieves.keeps.same_targets;
+    same_owned = achieves.keeps.same_owned;
+    same_course = achieves.keeps.same_course;
+    same_fixed = achieves.keeps.same_fixed;
+    is_ready = achieves.keeps.is_ready;
+  };
+  back = λ graph to before.
+      let (from, earlier, rest) = achieves.back graph to before in
+      (from, lays_out.back graph from earlier,
+        λ it fits.
+          let (fits_laid, written) = rest it fits in
+          (fits_earlier old (record old { out = laid }) ready refl (extends lays_out.advances) it
+              graph fits_laid,
+            ((earlier.others.is_accepted, earlier.others.depth), written)));
+}
+
+sets_register : {old new : Builder} (register : ℕ) (word : Word)
+    → Writes old new (Instructions [ Inst.Move (register_of register) word ])
+    → Moves old new
+        (λ _ other. eqb other register)
+        Nowhere
+        (λ _ _. Unit)
+        λ _ regs new_regs _. new_regs register ≡ operand regs word
+unfolding effect
+sets_register register word written =
+    moves_once (Inst.Move (register_of register) word) _ _ _ _ written (λ _. refl)
+      λ _ regs are_bytes _.
+        (record {
+          registers = λ other _ differs. update_other regs register _ other (grind_qf only differs);
+          memory = λ _. inl refl;
+          are_bytes = are_bytes;
+        },
+          update_same regs register _)
+
+pub declines_storage : (old new : Lowering) (pointer : ℕ) (ty : Mir.Ty)
+    → new ≡ record old { out.declined = Some Declined.TooLarge }
+    → Allocates old new pointer ty
+declines_storage old _ pointer ty is_new =
+    subst⁻¹ (λ last. Allocates old last pointer ty) is_new
+      λ ready _. (refl,
+        record {
+          advances = record { registers = omega only; pieces = whole_start _; depth = omega only };
+          keeps = record {
+            same_targets = refl;
+            same_owned = refl;
+            same_course = refl;
+            same_fixed = refl;
+            is_ready =
+                still_ready old _ ready refl
+                  (record { registers = omega only; pieces = whole_start _ });
+          };
+          back = λ _ _ before. absurd (cc only before.others.is_accepted);
+        })
+
+opens_area :
+    (it : Run) (outer : Scope) (depth pointer : ℕ) (ty : Mir.Ty) (start size : ℕ) (known : Known)
+    (now : MirState) (any_bytes : Bytes)
+    → (outer.owned pointer ≡ none) × (it.plan.cedes pointer ≡ none)
+    → (base it + outer.depth ≤ start) × (start + size ≤ base it + depth)
+    → (outer.depth < depth) × (depth ≤ it.call.scene.area)
+    → IsSettled it outer known now
+    → IsWellFormed (setting_of it.call) now.memory any_bytes
+    → Opens it outer
+        (record outer {
+          depth = depth;
+          owned = λ local. cond (eqb pointer local) (some ty) (outer.owned local);
+        })
+        pointer ty
+        (range start size)
+opens_area it outer depth pointer ty start size known now _ (is_free, plain) inside deeper settled
+      valid =
+    let placed = it.call.is_placed.is_inside in
+    let on_stack : in_range (setting_of it.call).stack (base it) ≡ true =
+      grind_qf only (placed, it.call.is_at_entry.is_on_stack) in
+    let mapped = valid.is_mapped (base it) (grind_qf only on_stack) in
+    let at_top = base_is_low it now valid in
+    record {
+      was_free = is_free;
+      same_loans = refl;
+      takes_no_spot = plain;
+      given_is_laid_out = settled.given_is_laid_out;
+      owned = λ local.
+          by_test (eqb pointer local) (λ same. inr (grind_qf only same, rw same refl))
+            λ differs. inl (rw differs refl);
+      has_depth = omega only deeper;
+      grows = λ _. elim [
+        | inl low ↦ inl (omega only (low, deeper))
+        | inr (inl high) ↦ inr (inl high)
+        | inr (inr hidden) ↦ inr (inr (omega only (hidden, deeper)))
+      ];
+      is_real = λ _. omega only (mapped.0, inside);
+      is_taken = inl (omega only (inside, deeper));
+      is_in_frame = inl (omega only deeper, grind_qf only (inside, deeper));
+      is_new = λ _. elim [
+        | inl low ↦ grind_qf only (low, inside)
+        | inr (inl high) ↦ grind_qf only (high.0, inside, deeper, placed)
+        | inr (inr hidden) ↦ grind_qf only (hidden.0, inside, deeper, placed, at_top)
+      ];
+      is_apart = λ address within.
+          let lies : (start ≤ address) × (address < start + size) = grind_qf only within in
+          (λ local.
+              by_test (is_home_of it local address)
+                (λ is_home. absurd (
+                  home_is_not_scratch it outer valid settled _ local address refl is_home
+                    (omega only (lies, inside, deeper))))
+                λ is_not. is_not,
+            by_kept address _ refl (omega only (lies, inside, deeper, placed)),
+            λ is_result. omega only ((settled.is_placed.result_is_above address is_result).0, lies,
+              inside, deeper, placed));
+    }
+  where
+    by_kept : (address : ℕ) (found : std.Option.Option ℕ)
+        → it.kept address ≡ found
+        → address < top it.call.frame
+        → it.kept address ≡ none
+    by_kept _ none nothing _ = nothing
+    by_kept address (some n) is_kept below =
+        absurd (omega only (below, (settled.is_placed.kept_is_above address n is_kept).0))
+
+area_address : (area offset : ℕ) (regs : Regs)
+    → area + offset < 2 ^ 47
+    → Mid.address area regs (in_area offset) ≡ area + offset
+unfolding Mid.address
+area_address _ _ _ low = omega only low
+
+-- The pointer's register gets an address in the area.
+pub points_into_area : (old new : Lowering) (middle : Builder) (pointer offset : ℕ) (word : Word)
+    → GivesIn old.out middle word
+        (λ _ _. true)
+        (λ world regs. address_at world regs (in_area offset))
+    → Emits
+        (record old { out = middle })
+        new
+        (Instructions [ Inst.Move (register_of pointer) word ])
+    → IsReady old
+    → Achieves old new λ it _ from to. (scope : Scope)
+        → it.plan.is_open pointer ≡ false
+        → (scope.depth ≤ old.out.depth) × (offset ≤ it.call.scene.area)
+        → PointsTo it scope pointer (base it + offset) from to × Unit {1}
+points_into_area old new middle pointer offset word gives (same, written) ready =
+    let moves = after_computing (always_in _ gives) (sets_register pointer word written) in
+    conclude _
+      (puts_achieve old new pointer moves (Putting old new pointer moves) ready same
+        λ _ _ _ _ _ _ putting. putting)
+      λ it _ _ _ fits putting scope closed (deep, inside).
+        (λ known now given written_type any_bytes is_at public settled valid (exists, typed).
+            let start = base it + offset in
+            let value = Values.ptr given in
+            let due : IsDue it scope pointer known now value = record {
+              is_settled = settled;
+              any_bytes = any_bytes;
+              is_valid = valid;
+              ty = written_type;
+              exists = exists;
+              is_typed = typed;
+            } in
+            let last = base it + it.call.scene.area in
+            let on_stack : in_range (setting_of it.call).stack last ≡ true =
+              grind_qf only (it.call.is_placed.is_inside, it.call.is_at_entry.is_on_stack) in
+            let mapped = (valid.is_mapped last (grind_qf only on_stack)).1 in
+            let low : start < 2 ^ 47 = omega only (mapped, inside) in
+            let (other, is_other, _, _, _) = image_of_typed it.context value written_type typed in
+            let (image, is_image, spells) =
+              image_of_number it.context.declarations (is_for_x86 it) start value other is_other
+                (omega only (is_at, low)) in
+            let word_size : value_size it.context.declarations value ≡ 8 =
+              rw (is_for_x86 it) refl in
+            let eight : size_of it pointer ≡ 8 =
+              ap (size_in it.context) exists
+              ∙ sym (typed_size it.context written_type value typed)
+              ∙ word_size in
+            let home : it.plan.home pointer
+                ≡ in_pieces [ record { offset = 0; size = 8; register = pointer } ] =
+              fits.has_words pointer written_type value closed exists typed
+                (tt, λ never. cc only never)
+              ∙ rw eight refl in
+            (image, is_image,
+              given_nothing it now (
+                shows_once_put it scope pointer value image closed fits.are_covered due is_image (
+                  putting scope known now value _ _ deep due
+                    (λ _ _ unused. grind_qf only (rw home at unused))
+                    λ regs bytes _ _. can_put_after old.out middle _ regs λ later (_, has_word).
+                      record {
+                        needs = tt;
+                        may = λ _ never. absurd never;
+                        meets = λ _ _ _ never. never;
+                        keeps = λ _ _ _ _ _ _ never. absurd never;
+                        gives = λ new_regs _ is_set.
+                            let is_start : new_regs pointer ≡ start =
+                              is_set
+                              ∙ has_word
+                              ∙ rw (area_address (base it) offset later low) (omega only low) in
+                            (rw (home, is_start) (omega only low, tt),
+                              λ i found within is_there.
+                                let small : i < 8 = omega only (within, eight) in
+                                let is_byte = some-injective _ found (
+                                  sym (only_piece 8 pointer new_regs i small)
+                                  ∙ rw home at is_there) in
+                                rw
+                                  (spells.each i (
+                                      omega only (small, word_size,
+                                        image_size it.context.declarations is_other)),
+                                    ← is_byte, is_start)
+                                  (refl, public (omega only low)));
+                      }))),
+          tt)
+
+pub allocates_storage :
+    (old new : Lowering) (middle : Builder) (pointer : ℕ) (ty : Ty) (shape : ShapeId)
+    (size align : ℕ) (word : Word)
+    → (answers_of old.layouts.now).shape ty ≡ Some shape
+    → (size ≡ ((answers_of old.layouts.now).layout shape).size)
+      × (align ≡ ((answers_of old.layouts.now).layout shape).align)
+    → Aligns old.out middle size align word
+    → Emits
+        (record old { out = middle })
+        new
+        (Instructions [ Inst.Move (register_of pointer) word ])
+    → Allocates old new pointer (ty_of ty)
+allocates_storage old new middle pointer ty shape size align word has_shape extent aligns
+      (same, written) ready is_free =
+    let laid = record old { out = aligns.laid } in
+    let computes = always_in _ aligns.computes in
+    let moves = after_computing computes (sets_register pointer word written) in
+    let level : new.out.depth ≡ aligns.laid.depth =
+      written.keeps.1 ∙ (computing_advances computes).1 in
+    let is_ready = still_ready old laid ready refl (extends aligns.lays_out.advances) in
+    (same,
+      conclude _
+        (after_laying_out old new aligns.laid ready aligns.lays_out (
+          puts_achieve laid new pointer moves (Putting laid new pointer moves) is_ready same
+            λ _ _ _ _ _ _ putting. putting))
+        λ it graph from to fits ((accepted, within), putting) admits (_, _, plain).
+          let reserved = aligns.is_reserved accepted in
+          let (own, is_own, stands) = fits.is_sound.shape ty shape has_shape in
+          let (layout, has_layout, measured) = fits.is_sound.layout shape own stands in
+          let has_size : layout.size ≡ size =
+            ap (λ (found : Extent). found.size) measured ∙ sym extent.0 in
+          let powers : AlignsByPowers it.context.declarations.target =
+            rw (is_for_x86 it)
+              (record { pointers = power_found 62 8 refl; integers = power_found 62 16 refl }) in
+          let (log, bound, is_power) =
+            (layout_is_sized it.context.declarations powers own layout has_layout).align in
+          let bits : 8 * word_bytes it.context.declarations.target - 2 ≡ 62 =
+            rw (is_for_x86 it) refl in
+          let few : log ≤ 62 = omega only (bound, bits) in
+          let is_align : align ≡ 2 ^ log =
+            extent.1 ∙ sym (ap (λ (found : Extent). found.align) measured) ∙ is_power in
+          let first = base it + reserved.start in
+          let start = aligned first size (2 ^ log) in
+          let near = is_near first size log few in
+          let area = fits.has_graph.has_area in
+          let total = rw is_align at aligns.has_total in
+          let ends : start + size ≤ base it + aligns.laid.depth =
+            omega only (near, total, reserved.is_below, aligns.is_short accepted) in
+          let deeper : (old.out.depth < new.out.depth) × (new.out.depth ≤ it.call.scene.area) =
+            omega only (level, total.0, reserved.is_above, reserved.is_below, within, area) in
+          let at_sixteen = it.call.is_placed.is_aligned (omega only deeper) in
+          let is_concrete : concrete it.context (ty_of ty) ≡ some own = rw (is_for_x86 it) is_own in
+          (tt, layout, start, rw is_concrete has_layout, λ never. absurd (cc only never),
+            subst⁻¹ (λ power. start % power ≡ 0) is_power
+              (is_aligned first size log few (omega only (at_sixteen, reserved.is_aligned.0),
+                λ large.
+                  omega only (at_sixteen, reserved.is_aligned.1 (omega only (large, total))))),
+            λ known now any_bytes settled valid.
+              rw (ap (λ (own : Setting). own.course.given) same,
+                  ap (λ (own : Setting). own.course.loans) same)
+                (opens_area it (scope_of old) new.out.depth pointer (ty_of ty) start layout.size
+                  known now any_bytes (is_free, plain)
+                  (omega only (near, reserved.is_above, ends, level, has_size)) deeper settled
+                  valid),
+            λ known now given written_type any_bytes is_at public settled valid (exists, typed).
+              let value = Values.ptr given in
+              let closed : it.plan.is_open pointer ≡ false = grind_qf only admits.is_closed in
+              let due : IsDue it (scope_of new) pointer known now value = record {
+                is_settled = settled;
+                any_bytes = any_bytes;
+                is_valid = valid;
+                ty = written_type;
+                exists = exists;
+                is_typed = typed;
+              } in
+              let last = base it + it.call.scene.area in
+              let on_stack : in_range (setting_of it.call).stack last ≡ true =
+                grind_qf only (it.call.is_placed.is_inside, it.call.is_at_entry.is_on_stack) in
+              let mapped = (valid.is_mapped last (grind_qf only on_stack)).1 in
+              let low : (first < 2 ^ 47) × (start < 2 ^ 47) =
+                omega only (mapped, near, ends, level, deeper) in
+              let (other, is_other, _, _, _) = image_of_typed it.context value written_type typed in
+              let (image, is_image, spells) =
+                image_of_number it.context.declarations (is_for_x86 it) start value other is_other
+                  (omega only (is_at, low)) in
+              let word_size : value_size it.context.declarations value ≡ 8 =
+                rw (is_for_x86 it) refl in
+              let eight : size_of it pointer ≡ 8 =
+                ap (size_in it.context) exists
+                ∙ sym (typed_size it.context written_type value typed)
+                ∙ word_size in
+              let home : it.plan.home pointer
+                  ≡ in_pieces [ record { offset = 0; size = 8; register = pointer } ] =
+                fits.has_words pointer written_type value closed exists typed
+                  (tt, λ never. cc only never)
+                ∙ rw eight refl in
+              (image, is_image,
+                given_nothing it now (
+                  shows_once_put it (scope_of new) pointer value image closed fits.are_covered due
+                    is_image
+                    (putting (scope_of new) known now value _ _ (omega only level) due
+                      (λ _ _ unused. grind_qf only (rw home at unused))
+                      λ regs bytes _ _.
+                        can_put_after aligns.laid middle _ regs λ last (_, has_word). record {
+                          needs = tt;
+                          may = λ _ never. absurd never;
+                          meets = λ _ _ _ never. never;
+                          keeps = λ _ _ _ _ _ _ never. absurd never;
+                          gives = λ new_regs _ is_set.
+                              let is_start : new_regs pointer ≡ start =
+                                is_set
+                                ∙ has_word
+                                ∙ rw (reserved.is_at, is_align,
+                                      area_address (base it) reserved.start last low.0)
+                                    (is_raised first size log few low.0) in
+                              (rw (home, is_start) (omega only low, tt),
+                                λ i found inside is_there.
+                                  let within : i < 8 = omega only (inside, eight) in
+                                  let is_byte = some-injective _ found (
+                                    sym (only_piece 8 pointer new_regs i within)
+                                    ∙ rw home at is_there) in
+                                  rw
+                                    (spells.each i (
+                                        omega only (within, word_size,
+                                          image_size it.context.declarations is_other)),
+                                      ← is_byte, is_start)
+                                    (refl, public (omega only low)));
+                        })))))

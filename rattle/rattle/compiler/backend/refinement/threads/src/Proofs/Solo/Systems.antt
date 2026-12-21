@@ -1,0 +1,284 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A system call as part of a plan, and the plan for any routine.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use exited
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, system_call
+from RattleDenotation.Platform use Buffer, Footprint, SystemCall, SystemRequest, requested
+from RattleFunction.Operations use
+    IsRoutine, IsShared, calls_system, calls_system_with_six, maps, remaps, resumed, routine_result,
+    spawns, unmaps, waits, wakes
+from RattleFunction.Processor use Processor, Routine
+from RattleFunction.Simulation use IsCall, State, the_cache
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value, int
+from RattleMachine.Thread use Caller, Computation
+from RattleMachine.World use World, start_call
+from RattleMemory.Memory use Memory, ThreadId, load_bytes
+from RattleMemory.Result use Result, done
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Kernel use
+    Service, ends_process, finds_transfer, maps, remaps, unmaps, waits, wakes
+from RattleThreads.Proofs.Lending use MayLend
+from RattleThreads.Proofs.Protocol use
+    AreShared, HasFootprint, HasList, HasNoFootprint, for_exit, for_transfer, may_transfer,
+    miscalls, mispasses, same_sent, transfer_with
+from RattleThreads.Proofs.Sharing.Recorded use done_injective
+from RattleThreads.Proofs.Solo.Inside use
+    InStub, after_lending, at_the_call, giving, top, until_request
+from RattleThreads.Proofs.Solo.Lists use built_or_loaded, is_still_sent, is_stored, still_stored
+from RattleThreads.Proofs.Solo.Plans use Given, at_last, is_undefined, known_in
+from RattleThreads.Proofs.Solo.Routines use
+    CallPlan, GoesOnAtOnce, IsCallOf, map_plan, remap_plan, spawn_plan, unmap_plan, wait_plan,
+    wake_plan
+from RattleThreads.Proofs.Solo.Stretches use free_is_private
+from RattleThreads.Stubs use
+    AllShared, DoesNamed, DoesRow, IsStored, Loads, encoding_in, loads_of, transfer_of
+from std.Bool use Bool, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+all_are_shared :
+    (memory : Memory) (buffers : List Buffer) → AllShared memory buffers → AreShared memory buffers
+all_are_shared _ [] _ = tt
+all_are_shared memory (first ∷ rest) each =
+    (each 0 first refl, all_are_shared memory rest λ i. each (suc i))
+
+exit_stops :
+    (id : ThreadId) (row : SystemCall) (name : String) (operands : List Value) (code : ℕ)
+    (memory : Memory) (world : World) (header listed : Bytes)
+    → loads_of row operands header
+      ≡ (record { start = null; size = 0 }, record { start = null; size = 0 })
+    → row.accepts [] ≡ true
+    → HasList memory (row.header operands) header
+    → HasList memory (row.list header operands) listed
+    → row.footprint header listed operands
+      ≡ some (record { arguments = [ code ]; sent = []; filled = [] })
+    → let request : SystemRequest = record { name = name; arguments = [ code ]; sent = [] } in
+      start_call x86_64 id (some row) name operands (λ _. 0) world
+      ≡ done (record { row = row; request = request; filled = [] },
+          record world { trace = world.trace ++ [ requested id request ] })
+exit_stops _ row _ operands _ memory _ _ _ no_loads accepts has_header has_list found =
+    let loading = λ (it : Buffer). load_bytes memory it.start it.size 1 in
+    let no_header = ap (λ (it : Loads). it.0) no_loads in
+    let no_list = ap (λ (it : Loads). it.1) no_loads in
+    let first = done_injective (ap loading (sym no_header) ∙ has_header) in
+    let second = done_injective (ap loading (sym no_list) ∙ has_list) in
+    rw (no_header, ap (λ header. row.list header operands) first ∙ no_list,
+      ap₂ (λ header listed. row.footprint header listed operands) first second ∙ found, accepts)
+
+if_done : {A Goal : Type 0} (result : Result A)
+    → (((it : A) → ¬ (result ≡ done it)) → Goal)
+    → ((it : A) → result ≡ done it → Goal)
+    → Goal
+if_done (done it) _ then = then it refl
+if_done _ otherwise _ = otherwise λ _ never. cc only never
+
+pub by_option : {A Goal : Type 0} (option : Option A)
+    → (option ≡ none → Goal)
+    → ((a : A) → option ≡ some a → Goal)
+    → Goal
+by_option none missing _ = missing refl
+by_option (some a) _ found = found a refl
+
+mod _ {processor : Processor} {build : Build processor} (given : Given build) (id : ThreadId)
+    (region : Region) (routine : Routine) (arguments : List Value) (start : State processor)
+    (is_call : IsCall processor (setting_of build region) routine arguments start) where
+  mod _ (mir code : Bool) (m n : ℕ) (callers : List Caller) where
+    abbrev Goal : Type 0
+    Goal = CallPlan given id region routine arguments start is_call mir code m n callers
+
+    mod _ (name : String) (operands : List Value) (next : ℤ → Computation)
+        (it : IsCallOf given id region routine arguments start is_call mir code m n callers
+          (system_call name operands)
+          next) where
+      stored_in : {bytes : ℕ → ℕ}
+          → InStub given id region routine arguments start is_call start.memory bytes start.tables
+          → (list : Buffer) (listed : Bytes) → IsShared start.memory list.start
+          → HasList start.memory list listed
+          → IsStored (encoding_in build (known_in build start)) bytes list listed
+      stored_in {bytes} inside =
+          is_stored ((the_cache processor (setting_of build region)).Describes start.tables)
+            start.memory bytes inside.agree
+
+      row_plan : (row : SystemCall) (footprint : Footprint)
+          → build.source.program.system_calls name ≡ some row
+          → (found : HasFootprint start.memory row operands footprint)
+          → DoesRow build region
+              (known_in build start)
+              routine arguments start.cpu name row
+              (loads_of row operands found.0)
+              found.0 found.1 footprint
+          → Goal
+      row_plan row _ has_row has_footprint (inl (no_list, (can_stop, status, is_bare, does))) =
+          let service : Service = ends_process (exited (status % 256)) in
+          until_request given id region routine arguments start is_call service (λ _. Unit)
+            start.cpu m n (at_the_call given id region routine arguments start is_call) does
+            λ _ _ _ _ _ requests _. at_last (some service) requests λ _.
+              for_exit name operands next callers status it.0
+                (record {
+                  row = row;
+                  request = record { name = name; arguments = [ status ]; sent = [] };
+                  filled = [];
+                })
+                (grind_qf only can_stop) refl
+                λ world.
+                  ap (λ found. start_call x86_64 id found name operands (λ _. 0) world) has_row
+                  ∙ exit_stops id row name operands status start.memory world has_footprint.0
+                      has_footprint.1 no_list (grind_qf only can_stop) (has_footprint.2).1
+                      (has_footprint.3).1 (has_footprint.4 ∙ ap some is_bare)
+      row_plan row footprint has_row has_footprint
+            (inr (can_return, sent, filled, lent, is_scratch, built, contents, is_own, find, finds,
+              does)) =
+          let service : Service = finds_transfer find in
+          let loads = loads_of row operands has_footprint.0 in
+          let transfer = transfer_of name footprint in
+          until_request given id region routine arguments start is_call service _ start.cpu m n
+            (at_the_call given id region routine arguments start is_call) does
+            λ cpu k _ inside well_formed requests results. at_last (some service) requests λ _.
+              let may_lend : MayLend (setting_of build region) start.memory lent =
+                λ address is_lent.
+                  free_is_private (setting_of build region)
+                    (top given id region routine arguments start is_call) start.memory cpu.bytes
+                    well_formed is_call.stack_is_free address (is_scratch address is_lent) in
+              (transfer_with built loads lent name footprint,
+                for_transfer
+                  (may_transfer name operands next callers row footprint lent built it.0
+                    inside.agree has_row has_footprint
+                    (all_are_shared start.memory footprint.sent sent)
+                    (all_are_shared start.memory footprint.filled filled) can_return may_lend
+                    (λ address is_built.
+                      (free_is_private (setting_of build region)
+                          (top given id region routine arguments start is_call) start.memory
+                          cpu.bytes well_formed is_call.stack_is_free address
+                          (is_own address is_built).0,
+                        (is_own address is_built).1))
+                    (λ bytes result same is_small.
+                      giving given id region routine arguments start is_call
+                        (record cpu { bytes = bytes }) m k
+                        (after_lending given id region routine arguments start is_call lent
+                          cpu.bytes bytes is_scratch may_lend same inside)
+                        well_formed result (int i64 result) _ (λ _. tt)
+                        (λ after is_resumed kept.
+                          results.2 result is_small after is_resumed λ address is_left.
+                            kept address (grind_qf only is_left)
+                            ∙ same address (grind_qf only is_left))
+                        (it.2 result))
+                    find requests
+                    λ accepted bytes same.
+                      let either = built_or_loaded loads transfer built in
+                      let stored =
+                        still_stored loads transfer (encoding_in build (known_in build start))
+                          cpu.bytes bytes has_footprint.0 has_footprint.1
+                          (λ address is_sent.
+                            same address (grind_qf only (either address, is_sent)))
+                          (stored_in inside loads.0 has_footprint.0 (has_footprint.2).0
+                            (has_footprint.2).1)
+                          (stored_in inside loads.1 has_footprint.1 (has_footprint.3).0
+                            (has_footprint.3).1) in
+                      finds bytes
+                        (λ address is_built.
+                          same address (grind_qf only (either address, is_built))
+                          ∙ results.0 address is_built)
+                        stored.0 stored.1
+                        (ap row.accepts (
+                            same_sent bytes cpu.bytes transfer.sent λ address is_sent.
+                              same address (is_still_sent loads transfer built address is_sent))
+                          ∙ accepted))
+                  results.1)
+
+      linked_plan :
+          DoesNamed build region (known_in build start) routine arguments start.cpu name operands
+          → Goal
+      linked_plan does_named =
+          by_option (build.source.program.system_calls name)
+            (λ missing. is_undefined λ _. miscalls name operands next callers it.0 λ _. missing)
+            λ row has_row.
+              let first = row.header operands in
+              let (is_shared, with_header) = does_named row has_row in
+              let Fails = HasNoFootprint start.memory row operands in
+              let fails : ((header : Bytes) → HasList start.memory first header → Fails header)
+                  → Goal =
+                λ missing. is_undefined λ _.
+                  mispasses name operands next callers row it.0
+                    (at_the_call given id region routine arguments start is_call).agree has_row
+                    is_shared missing in
+              if_done (load_bytes start.memory first.start first.size 1)
+                (λ never. fails λ header has_header. absurd (never header has_header))
+                λ header has_header.
+                  let list = row.list header operands in
+                  let (also_shared, does) =
+                    with_header header
+                      (stored_in (at_the_call given id region routine arguments start is_call) first
+                        header is_shared has_header)
+                      λ is_empty. done_injective (
+                        sym has_header
+                        ∙ ap (λ (own : Buffer). load_bytes start.memory own.start own.size 1)
+                            is_empty) in
+                  let fails_later : Fails header → Goal = λ missing.
+                    fails λ _ also. subst Fails (done_injective (sym has_header ∙ also)) missing in
+                  if_done (load_bytes start.memory list.start list.size 1)
+                    (λ never.
+                      fails_later (also_shared, λ listed has_list. absurd (never listed has_list)))
+                    λ listed has_list.
+                      by_option (row.footprint header listed operands)
+                        (λ missing. fails_later (also_shared,
+                          λ _ also.
+                            ap (λ bytes. row.footprint header bytes operands)
+                              (done_injective (sym also ∙ has_list))
+                            ∙ missing))
+                        λ footprint found.
+                          row_plan row footprint has_row (header, listed, (is_shared, has_header),
+                              (also_shared, has_list), found)
+                            (does listed footprint
+                              (stored_in
+                                (at_the_call given id region routine arguments start is_call) list
+                                listed also_shared has_list)
+                              found)
+
+      system_plan : Goal
+      system_plan = elim it.1 [
+        | inl does ↦ linked_plan does
+        | inr never ↦
+            is_undefined
+              λ _. miscalls name operands next callers it.0 λ reached. absurd (never reached)
+      ]
+
+    pub routine_plan : {o : Builtin} {named : Routine} {values : List Value}
+        → IsRoutine o named values
+        → (next : BuiltinAnswer o → Computation)
+        → IsCallOf given id region routine arguments start is_call mir code m n callers o next
+        → ((answer : BuiltinAnswer o)
+            → GoesOnAtOnce given id region routine arguments start is_call mir code m n callers
+                (resumed (next answer) callers)
+                (routine_result o answer))
+        → Goal
+    routine_plan (maps {size}) next it _ =
+        map_plan given id region routine arguments start is_call mir code m n callers size next it
+    routine_plan (unmaps {pointer} {size}) next it at_once =
+        unmap_plan given id region routine arguments start is_call mir code m n callers pointer size
+          next it (at_once tt)
+    routine_plan (remaps {pointer} {size} {new_size}) next it at_once =
+        remap_plan given id region routine arguments start is_call mir code m n callers pointer size
+          new_size next it (at_once none)
+    routine_plan (spawns {asked}) next it _ =
+        spawn_plan given id region routine arguments start is_call mir code m n callers _ asked next
+          it
+    routine_plan (waits {pointer} {expected} {has_timeout}) next it _ =
+        wait_plan given id region routine arguments start is_call mir code m n callers pointer
+          expected has_timeout next it
+    routine_plan (wakes {address} {count}) next it _ =
+        wake_plan given id region routine arguments start is_call mir code m n callers address count
+          next it
+    routine_plan (calls_system {name} {operands}) next it _ = system_plan name operands next it
+    routine_plan (calls_system_with_six {name} {operands}) next it _ =
+        system_plan name operands next it

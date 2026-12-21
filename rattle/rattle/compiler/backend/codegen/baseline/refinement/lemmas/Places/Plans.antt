@@ -1,0 +1,138 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The little that is needed of how the semantics picks a struct's or an enum's shape.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleLanguage.Bytes use is_inside
+from RattleLanguage.Layout use Layout, extent_of
+use RattleLanguage.Layout.Rules
+from RattleLanguage.Options use bind, pair_up, without
+from RattleLanguage.Proofs.Options use All
+use RattleLanguage.Syntax
+from RattleLanguage.Target use Target
+from RattleLanguage.Value use width
+from RattleLists.Cases use either_way
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub IsAmong : (count : ℕ) → Option ℕ → Type 0
+IsAmong count (some variant) = variant < count
+IsAmong _ none = Unit
+
+mod _ {A : Type 0} (P : A → Type 0) where
+  abbrev IfFound : Option A → Type 0
+  IfFound (some a) = P a
+  IfFound none = Unit
+
+all_without : {A : Type 0} (P : A → Type 0) (drops : A → Bool) (list : List A)
+    → All P list
+    → All P (without drops list)
+all_without _ _ [] _ = tt
+all_without P drops (first ∷ rest) (holds, others) =
+    let later = all_without P drops rest others in
+    either_way (All P) (drops first) (without drops rest) (first ∷ without drops rest) later
+      (holds, later)
+
+best_is_one : {A : Type 0} (P : A → Type 0) (score : A → ℕ) (list : List A)
+    → All P list
+    → IfFound P (Rules.last_best score list)
+best_is_one _ _ [] _ = tt
+best_is_one {A} P score (first ∷ rest) (holds, others) =
+    after (Rules.last_best score rest) (best_is_one P score rest others)
+  where
+    after : (best : Option A)
+        → IfFound P best
+        → IfFound P (elim best [
+          | some later ↦ some (cond (ltb (score later) (score first)) first later)
+          | none ↦ some first
+        ])
+    after (some later) is_one =
+        either_way P (ltb (score later) (score first)) first later holds is_one
+    after none _ = holds
+
+cases_are_counted : (repr : Syntax.Repr) (count first : ℕ) (variants : List (List Rules.Extent))
+    → first + length variants ≤ count
+    → All (λ (it : Rules.Case). it.index < count) (Rules.cases_from repr first variants)
+cases_are_counted _ _ _ [] _ = tt
+cases_are_counted repr count first (_ ∷ rest) is_inside =
+    (omega only is_inside, cases_are_counted repr count (first + 1) rest (omega only is_inside))
+
+mod _ (target : Target) (count : ℕ) (cases : List Rules.Case)
+    (are_counted : All (λ (it : Rules.Case). it.index < count) cases) where
+  abbrev Counts : Rules.Plan → Type 0
+  Counts it = IsAmong count it.untagged
+
+  first_is_counted : (list : List Rules.Case)
+      → All (λ (it : Rules.Case). it.index < count) list
+      → IsAmong count (bind (get_elem? list 0) λ (it : Rules.Case). some it.index)
+  first_is_counted [] _ = tt
+  first_is_counted (_ ∷ _) holds = holds.0
+
+  with_host : (found : Option Rules.Case) (f : Rules.Case → Option Rules.Plan)
+      → IfFound (λ (it : Rules.Case). it.index < count) found
+      → ((host : Rules.Case) → host.index < count → IfFound Counts (f host))
+      → IfFound Counts (bind found f)
+  with_host none _ _ _ = tt
+  with_host (some host) _ is_counted holds = holds host is_counted
+
+  best_plan_counts : Counts (Rules.best_plan target cases)
+  best_plan_counts =
+      either_way Counts (leb (length (Rules.present cases)) 1) (Rules.with_no_tag target cases) _
+        (first_is_counted (Rules.present cases) (all_without _ _ cases are_counted))
+        (by_niche (Rules.with_tag_in_niche target cases) (
+          with_host (Rules.last_best (λ (it : Rules.Case). it.size) cases) _
+            (best_is_one _ _ cases are_counted)
+            λ _ is_counted. either_way (IfFound Counts) _ (some _) none is_counted tt))
+    where
+      by_niche : (found : Option Rules.Plan)
+          → IfFound Counts found
+          → let front = Rules.with_tag_in_front target cases (Rules.tag_size target cases) in
+            Counts (elim found [
+              | some other ↦
+                  cond
+                    (ltb other.size front.size
+                      || eqb other.size front.size
+                        && ltb front.niche.numbers.size other.niche.numbers.size)
+                    other front
+              | none ↦ front
+            ])
+      by_niche (some other) holds =
+          let front = Rules.with_tag_in_front target cases (Rules.tag_size target cases) in
+          either_way Counts
+            (ltb other.size front.size
+              || eqb other.size front.size && ltb front.niche.numbers.size other.niche.numbers.size)
+            other front holds tt
+      by_niche none _ = tt
+
+pub untagged_is_counted :
+    (target : Target) (repr : Syntax.Repr) (variants : List (List Rules.Extent))
+    → IsAmong (length variants) (Rules.arrangement_of target repr variants).untagged
+untagged_is_counted target repr variants =
+    let cases = Rules.cases_from repr 0 variants in
+    elim repr.tag
+      as (λ own.
+        let it : Rules.Plan = elim own [
+          | some ty ↦ Rules.with_tag_in_front target cases (width ty / 8)
+          | none ↦ Rules.best_plan target cases
+        ] in
+        IsAmong (length variants) it.untagged) [
+          | some _ ↦ tt
+          | none ↦
+              best_plan_counts target (length variants) cases
+                (cases_are_counted repr (length variants) 0 variants (omega only))
+        ]
+
+-- There is one case for each variant.
+pub same_counts :
+    {A B C : Type 0} (repr : Syntax.Repr) (f : Rules.Case → A) (g : Rules.Case → B)
+    (join : A → List Layout → C) (first : ℕ) (layouts : List (List Layout))
+    → let cases = Rules.cases_from repr first (map (map extent_of) layouts) in
+      (length (pair_up join (map f cases) layouts) ≡ length (map g cases))
+      × (length (map g cases) ≡ length (map (map extent_of) layouts))
+same_counts _ _ _ _ _ [] = (refl, refl)
+same_counts repr f g join first (_ ∷ rest) = omega only (same_counts repr f g join (first + 1) rest)

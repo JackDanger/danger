@@ -1,0 +1,316 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- The rules for making and freeing blocks of stack and of pages.
+mod Allocation {𝓁} where
+from Prim.Native.Nat use ℕ, ◌%◌
+from RattleAssertions.Assertion {𝓁} use Assertion, Resources, emp, ◌at◌, ◌∗◌
+from RattleAssertions.Derived {𝓁} use Update
+from RattleAssertions.Ghost {𝓁} use variable
+from RattleAssertions.Quantifiers use given
+from RattleAssertions.Shares use half, whole
+from RattleDenotation.Operations use on_memory, on_world, plain, remap_pages
+from RattleDenotation.Platform use map_refused
+from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.MemoryOp use allocate_stack, free_stack, load, map_pages, store, unmap_pages
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use BlockId, Byte, Pointer, byte, no_provenance, uninit
+from RattleMachine.World use World, perform, perform_plain
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, ThreadId, allocate, block_id, is_stack, new_block, pages, stack
+from RattleMemory.Result use
+    Result, assumed, done, impossible, require, undefined, ◌>>=◌ as and_with, ◌>>◌ as and_next
+from RattleSep.Obtaining use learn
+from RattleSep.Operations.Requests {𝓁} use by_state, requesting
+from RattleSep.Script {𝓁} use ◌▸◌
+from RattleSep.State.Accessing {𝓁} use trimmed
+from RattleSep.State.Allocating {𝓁} use
+    heap_allocate, heap_free, heap_unmap, heap_unmap_part, heap_writable_pages
+pub from RattleSep.State.Allocating {𝓁} use ArePages, Placed
+from RattleSep.State.Interpretation {𝓁} use state_ignores
+from RattleSep.State.Steps {𝓁} use
+    Runs, beside, by_heap, defined_by_heap, ends_with, goes_on, heap_load, heap_step, heap_store,
+    reply_by_heap, runs_from_each
+from RattleSpecs.Proofs.SepAssertion {𝓁} use
+    along, at_join, at_mono, at_split, comm, first, forget, from_view, itself, mono, to_view, ◌⨾◌
+from RattleSpecs.Proofs.SepGhost {𝓁} use variable_objective
+from RattleSpecs.Proofs.SepQuantifiers use choosing, for_each_beside, give, there_is
+from RattleSpecs.Proofs.SepScript {𝓁} use
+    begin, by, entailed, finish, have, update, ◌>>=◌, ◌>>◌
+from RattleSpecs.Proofs.SepTriple {𝓁} use strengthen, weaken
+from RattleSpecs.Proofs.SepTripleStarting use from_each
+from RattleTriples.Fold use Allows
+from RattleTriples.Memory {𝓁} use Machine, allocation, bytes_at, freed, in_use
+from RattleTriples.Rule {𝓁} use Claim, Logic
+from RattleTriples.State {𝓁} use heap_state, machine_state
+from RattleTriples.Triple {𝓁} use Triple
+from std.List use [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+as_it_is : (r : Result (Pointer × Memory)) → r ≡ and_with r λ made. done (made.0, made.1)
+as_it_is (done _) = refl
+as_it_is undefined = refl
+as_it_is impossible = refl
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  abbrev pub new_allocation : BlockKind → (size align : ℕ) → Byte → Pointer → Assertion
+  new_allocation kind size align x p =
+      given (Placed p size align) (bytes_at whole p size (λ _. x) ∗ allocation kind p size)
+
+  pub allocate_stack_rule : {c : Claim} (size align : ℕ)
+      → Triple c emp
+          (requesting (plain (allocate_stack size align)))
+          (new_allocation stack size align uninit)
+  allocate_stack_rule {c} size align = by_heap (plain (allocate_stack size align)) _ λ w address.
+      entailed (first _)
+      ▸ heap_allocate c.thread w (allocate_stack size align) address
+          (new_allocation stack size align uninit) (λ p. p) stack (range address size) align uninit
+          refl
+          (as_it_is
+            (allocate D.target (new_block stack (range address size) λ _. uninit) align w.memory))
+          (λ _. refl) (λ _. refl) λ p placed. give placed
+
+  -- The operating system may refuse.
+  abbrev pub mapped : (size : ℕ) → Option Pointer → Assertion
+  mapped size none = emp
+  mapped size (some p) = new_allocation pages size D.target.page_size (byte 0 no_provenance) p
+
+  maps : (me : ThreadId) (w : World) (size address : ℕ)
+      → Update emp (heap_state w.memory w.history ∗ emp at w.history.views me) (
+          heap_step me w
+            (mapped size)
+            (perform D.target me (plain (map_pages size)) (some address) w))
+  maps me w size address =
+      entailed (first _)
+      ▸ heap_allocate me w (map_pages size) (some address) (mapped size) some pages
+          (range address size) D.target.page_size (byte 0 no_provenance) refl refl (λ _. refl)
+          (λ _. refl) λ p placed. give placed
+
+  pub map_pages_rule : {c : Claim} (size : ℕ) ⦃allowed : Allows c.fold (on_memory (map_pages size))⦄
+      → Triple c emp (requesting (plain (map_pages size))) (mapped size)
+  unfolding machine_state
+  map_pages_rule {c} size =
+      by_state (plain (map_pages size)) (mapped size)
+        (λ w n. elim [
+          | none ↦ forget ⨾ give λ clash. cc only clash
+          | some address ↦
+              defined_by_heap c.thread _ (plain (map_pages size)) (mapped size) w (some address)
+                (maps c.thread w size address) n
+        ])
+        λ w n r. replies w n r.answer r.after r.choice r.performed
+    where
+      replies : (w : World) (n : ℕ) (answer : Option Pointer) (after : World) (choice : Option ℕ)
+          → perform D.target c.thread (plain (map_pages size)) choice w ≡ done (answer, after)
+          → Update emp
+              (machine_state w n ∗ emp at w.history.views c.thread)
+              (machine_state after n ∗ mapped size answer at after.history.views c.thread)
+      replies w n answer after (some address) performed =
+          reply_by_heap c.thread _ (plain (map_pages size)) (mapped size) w (some address)
+            (maps c.thread w size address) answer after n performed
+      replies w n answer after none performed =
+          let refused : World = record w { trace = w.trace ++ [ map_refused size ] } in
+          let both : ◌≡◌ {A = Option Pointer × World} (none, refused) (answer, after) =
+            cc only performed in
+          entailed (
+            mono (state_ignores (map_refused size) w n refl) itself
+            ⨾ along
+                (λ (it : Option Pointer × World).
+                  machine_state it.1 n ∗ mapped size it.0 at it.1.history.views c.thread)
+                both)
+
+  abbrev described_as :
+      BlockKind → (p : Pointer) (size : ℕ) → ((b : BlockId) × (block_id p ≡ some b)) → Assertion
+  described_as kind p size z =
+      variable M.blocks z.0 (half whole) (in_use (kind, range p.address size))
+
+  abbrev freed_as :
+      BlockKind → (p : Pointer) (size : ℕ) → ((b : BlockId) × (block_id p ≡ some b)) → Assertion
+  freed_as kind p size z = variable M.blocks z.0 (half whole) (freed (kind, range p.address size))
+
+  pub free_stack_rule : {c : Claim} (p : Pointer) (size : ℕ) (xs : Bytes)
+      → Triple c
+          (bytes_at whole p size xs ∗ allocation stack p size)
+          (requesting (plain (free_stack p size)))
+          λ _. emp
+  unfolding allocation
+  free_stack_rule {c} p size xs =
+      strengthen (comm _ _ ⨾ for_each_beside _ _ λ z. comm _ _ ⨾ choosing _ z itself) (
+        from_each {Φ = λ z. bytes_at whole p size xs ∗ described_as stack p size z} λ z.
+          weaken
+            (by_heap (plain (free_stack p size)) (λ _. freed_as stack p size z)
+              λ w _.
+                entailed (
+                  mono itself
+                    (at_split _ _ _ ⨾ mono itself (from_view _ (variable_objective _ _ _ _))))
+                ▸ heap_free c.thread w (free_stack p size) tt tt stack is_stack z.0 p size xs z.1
+                    refl refl refl refl)
+            λ _. forget)
+
+  pub unmap_pages_rule :
+      {c : Claim} (p : Pointer) (size : ℕ)
+      ⦃allowed : Allows c.fold (on_memory (unmap_pages p size))⦄ (xs : Bytes)
+      → p.address % D.target.page_size ≡ 0
+      → Triple c
+          (bytes_at whole p size xs ∗ allocation pages p size)
+          (requesting (plain (unmap_pages p size)))
+          λ _. emp
+  unfolding allocation
+  unmap_pages_rule {c} p size xs aligned =
+      strengthen (comm _ _ ⨾ for_each_beside _ _ λ z. comm _ _ ⨾ choosing _ z itself) (
+        from_each {Φ = λ z. bytes_at whole p size xs ∗ described_as pages p size z} λ z.
+          weaken
+            (by_heap (plain (unmap_pages p size)) (λ _. freed_as pages p size z)
+              λ w _.
+                entailed (
+                  mono itself
+                    (at_split _ _ _ ⨾ mono itself (from_view _ (variable_objective _ _ _ _))))
+                ▸ heap_unmap c.thread w z.0 p size xs z.1 aligned)
+            λ _. forget)
+
+  -- The owner keeps the right to unmap the other pages, by this rule again.
+  pub unmap_part_rule :
+      {c : Claim} (base : Pointer) (total : ℕ) (p : Pointer) (size : ℕ)
+      ⦃allowed : Allows c.fold (on_memory (unmap_pages p size))⦄ (xs : Bytes)
+      → block_id p ≡ block_id base
+      → ArePages (range p.address size) (range base.address total)
+      → Triple c
+          (bytes_at whole p size xs ∗ allocation pages base total)
+          (requesting (plain (unmap_pages p size)))
+          λ _. allocation pages base total
+  unfolding allocation
+  unmap_part_rule {c} base total p size xs same_block part =
+      strengthen (comm _ _ ⨾ for_each_beside _ _ λ z. comm _ _ ⨾ choosing _ z itself) (
+        from_each {Φ = λ z. bytes_at whole p size xs ∗ described_as pages base total z} λ z.
+          weaken
+            (by_heap (plain (unmap_pages p size)) (λ _. described_as pages base total z)
+              λ w _.
+                entailed (
+                  mono itself
+                    (at_split _ _ _ ⨾ mono itself (from_view _ (variable_objective _ _ _ _))))
+                ▸ heap_unmap_part c.thread w z.0 (range base.address total) p size xs
+                    (same_block ∙ z.1) part)
+            λ _. choosing _ z itself)
+
+  -- A refusal changes nothing. Otherwise the bytes past `size` are uninitialized.
+  abbrev pub remapped : Pointer → (size new_size : ℕ) → Bytes → Option Pointer → Assertion
+  remapped p size _ xs none = bytes_at whole p size xs ∗ allocation pages p size
+  remapped _ size new_size xs (some moved) =
+      given (Placed moved new_size D.target.page_size)
+        (bytes_at whole moved new_size (trimmed size xs) ∗ allocation pages moved new_size)
+
+  mod _ (me : ThreadId) (p : Pointer) (size new_size address : ℕ) (xs : Bytes) where
+    abbrev Post : Option Pointer → Assertion
+    Post = remapped p size new_size xs
+
+    abbrev storing : Bytes → Option Pointer × World → Result (Option Pointer × World)
+    storing bytes it = and_with (assumed it.0) λ moved.
+        and_with (perform_plain D.target me (store moved new_size 1 bytes) tt it.1)
+          λ stored. done (some moved, stored.1)
+
+    abbrev mapping : Bytes → Unit {0} × World → Result (Option Pointer × World)
+    mapping bytes it =
+        and_with (perform_plain D.target me (map_pages new_size) (some address) it.1)
+          (storing bytes)
+
+    abbrev unmapping : Bytes × World → Result (Option Pointer × World)
+    unmapping it = and_with (perform_plain D.target me (unmap_pages p size) tt it.1) (mapping it.0)
+
+    then_stores : (it : Option Pointer × World)
+        → Runs me it.1 (mapped new_size it.0) Post (storing (trimmed size xs) it)
+    then_stores (none, _) = entailed forget
+    then_stores (some moved, w) =
+        let o = store moved new_size 1 (trimmed size xs) in
+        let zeros : Bytes = λ _. byte 0 no_provenance in
+        let holds = bytes_at whole moved new_size in
+        let token = allocation pages moved new_size in
+        runs_from_each me w (λ (_ : Placed moved new_size D.target.page_size). holds zeros ∗ token)
+          Post (storing (trimmed size xs) (some moved, w)) itself
+          λ placed.
+            beside me w o tt (holds zeros) token (λ _. holds (trimmed size xs))
+              (heap_store me w moved new_size 1 zeros (trimmed size xs) omega)
+            ▸ goes_on me w (λ _. holds (trimmed size xs) ∗ token) Post
+                (perform_plain D.target me o tt w) (λ stored. done (some moved, stored.1))
+                λ stored. ends_with me stored.1 Post (some moved) (give placed)
+
+    then_maps :
+        (P : Assertion) (it : Unit {0} × World) → Runs me it.1 P Post (mapping (trimmed size xs) it)
+    then_maps _ (_, w) =
+        entailed (mono itself (at_mono _ forget))
+        ▸ maps me w new_size address
+        ▸ goes_on me w (mapped new_size) Post
+            (perform_plain D.target me (map_pages new_size) (some address) w)
+            (storing (trimmed size xs)) then_stores
+
+    remaps : (z : (b : BlockId) × (block_id p ≡ some b)) (w : World)
+        → p.address % D.target.page_size ≡ 0
+        → Runs me w
+            (bytes_at whole p size xs ∗ described_as pages p size z)
+            Post
+            (perform D.target me (remap_pages p size new_size) (some address) w)
+    remaps z w aligned =
+        let bytes = bytes_at whole p size xs in
+        let token = described_as pages p size z in
+        let Loaded = λ (ys : Bytes). given (trimmed size xs ≡ ys) bytes in
+        by do
+          begin [ "heap", "both" ]
+          have [ "both" ] [ "bytes", "token" ] (
+              at_split _ _ _ ⨾ mono itself (from_view _ (variable_objective _ _ _ _)))
+          ready ← learn [ "heap", "bytes", "token" ] (heap_writable_pages me w z.0 p size xs z.1)
+          have [ "bytes", "token" ] [ "both" ] (
+              mono itself (to_view _ (variable_objective _ _ _ _)) ⨾ at_join _ _ _)
+          update [ "heap", "both" ] [ "done" ] (
+              beside me w (load p size 1) tt bytes token Loaded
+                (heap_load me w whole p size 1 xs omega)
+              ▸ goes_on me w (λ ys. Loaded ys ∗ token) Post
+                  (perform_plain D.target me (load p size 1) tt w) unmapping
+                  λ it.
+                    let Each = λ (_ : trimmed size xs ≡ it.0). bytes ∗ token in
+                    runs_from_each me it.1 Each Post (unmapping it)
+                      (for_each_beside _ _ (there_is Each))
+                      λ same.
+                        entailed (
+                          mono itself
+                            (at_split _ _ _
+                              ⨾ mono itself (from_view _ (variable_objective _ _ _ _))))
+                        ▸ heap_unmap me it.1 z.0 p size xs z.1 aligned
+                        ▸ goes_on me it.1 (λ _. freed_as pages p size z) Post
+                            (perform_plain D.target me (unmap_pages p size) tt it.1)
+                            (mapping (trimmed size xs)) (then_maps (freed_as pages p size z))
+                        ▸ entailed (
+                            along (λ ys. heap_step me it.1 Post (unmapping (ys, it.1))) same))
+          finish [ "done" ] (
+              along (heap_step me w Post) (
+                sym (
+                  ap
+                      (λ r.
+                        and_with r λ (found : BlockId × Block).
+                          and_next (require found.1.writable)
+                            (and_with (perform_plain D.target me (load p size 1) tt w) unmapping))
+                      ready.1
+                    ∙ ap
+                        (λ t.
+                          and_next (require t)
+                            (and_with (perform_plain D.target me (load p size 1) tt w) unmapping))
+                        ready.2)))
+
+  pub remap_pages_rule :
+      {c : Claim} (p : Pointer) (size new_size : ℕ)
+      ⦃allowed : Allows c.fold (on_world (remap_pages p size new_size))⦄ (xs : Bytes)
+      → p.address % D.target.page_size ≡ 0
+      → Triple c
+          (bytes_at whole p size xs ∗ allocation pages p size)
+          (requesting (remap_pages p size new_size))
+          (remapped p size new_size xs)
+  unfolding allocation
+  remap_pages_rule {c} p size new_size xs aligned =
+      let Φ = remapped p size new_size xs in
+      by_heap (remap_pages p size new_size) Φ λ w. elim [
+        | none ↦ ends_with c.thread w Φ none itself
+        | some address ↦
+            runs_from_each c.thread w (λ z. bytes_at whole p size xs ∗ described_as pages p size z)
+              Φ (perform D.target c.thread (remap_pages p size new_size) (some address) w)
+              (comm _ _ ⨾ for_each_beside _ _ λ z. comm _ _ ⨾ choosing _ z itself)
+              λ z. remaps c.thread p size new_size address xs z w aligned
+      ]

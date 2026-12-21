@@ -1,0 +1,497 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a crate or a module says of itself, and the settings that follow from that.
+//!
+//! ```text
+//! #![edition = "2026"]         // only in a crate's root
+//! #![targets("x86_64-linux")]  // likewise
+//! #![dialect(Rust)]            // in any module
+//! ```
+
+ghost {
+  from Rattle.resolve.specs.Formats.CollectOptionsBuildTarget use format as format_of_BuildTarget
+};
+
+use crate::attributes::{find, string_in};
+use crate::collect::Source;
+use crate::error::Outcome;
+use crate::names::Names;
+use crate::{Definitions, Error, Interface};
+use base::{ItemId, Span};
+use encoding::{DecodeError, DecodeErrorKind, Decoder, Encode, Encoder};
+use expansion::{Conditions, Configuration, Tests};
+use std::collections::HashMap;
+use syntax::{Attribute, ExprKind, File, ItemKind};
+use types::Settings;
+
+/// A version of the language. It isn't in a crate's interface, so crates of any editions work together.
+#[derive(Clone, Copy)]
+pub(crate) enum Edition {
+    /// A crate that names no edition has this one, whichever are added later.
+    Year2026,
+}
+
+impl Edition {
+    fn named(name: &str) -> Option<Edition> {
+        match name {
+            "2026" => Some(Edition::Year2026),
+            _ => None,
+        }
+    }
+
+    fn settings(self) -> Settings {
+        match self {
+            Edition::Year2026 => Settings::all_off(),
+        }
+    }
+
+    /// The edition fixes these, so a new compiler never makes an old crate claim another target.
+    fn default_targets(self) -> Vec<BuildTarget> {
+        match self {
+            Edition::Year2026 => vec![BuildTarget::X64Linux],
+        }
+    }
+}
+
+/// Changes to the edition's settings, for a module and those inside it that pick none of their own.
+#[derive(Clone, Copy)]
+pub(crate) enum Dialect {
+    Rattle,
+    Rust,
+}
+
+impl Dialect {
+    fn named(name: &str) -> Option<Dialect> {
+        match name {
+            "Rattle" => Some(Dialect::Rattle),
+            "Rust" => Some(Dialect::Rust),
+            _ => None,
+        }
+    }
+
+    fn settings(self, edition: Edition) -> Settings {
+        let mut settings = edition.settings();
+        match self {
+            Dialect::Rattle => {}
+            Dialect::Rust => {
+                settings.implicit_drop = true;
+                settings.implicit_unconditional = true;
+                settings.implicit_alias_bounds = true;
+                settings.implicit_twins = true;
+                settings.checked_operations = true;
+                settings.lossy_casts = true;
+                settings.constants_as_methods = true;
+                settings.unsized_syntax = true;
+                settings.loose_comparisons = true;
+                settings.private_in_interfaces = true;
+                settings.resetting_patterns = true;
+                settings.unconfined_by_default = true;
+                settings.mutable_statics = true;
+                settings.target_features = true;
+                settings.legacy_const_generics = true;
+            }
+        }
+        settings
+    }
+}
+
+/// How a source file's name ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Extension {
+    Rt,
+    /// It picks `dialect(Rust)`, for that file alone.
+    Rs,
+    Dg,
+}
+
+impl Extension {
+    /// Only a file that can't have a contract can leave out more than its tests.
+    pub fn conditions(self, configuration: &Configuration) -> Conditions<'_> {
+        Conditions {
+            configuration,
+            allows_any: self != Extension::Rt,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct CrateSettings {
+    edition: Edition,
+    /// Those of each module that picks a dialect.
+    by_module: HashMap<ItemId, Settings>,
+    /// That of each module that has a file.
+    extensions: HashMap<ItemId, Extension>,
+    pub(crate) configuration: Configuration,
+}
+
+impl CrateSettings {
+    pub(crate) fn new(edition: Edition) -> Self {
+        CrateSettings {
+            edition,
+            by_module: HashMap::new(),
+            extensions: HashMap::new(),
+            configuration: Configuration::without_features(Tests::Erased),
+        }
+    }
+
+    pub(crate) fn pick(&mut self, module: ItemId, dialect: Dialect) {
+        self.by_module
+            .insert(module, dialect.settings(self.edition));
+    }
+
+    /// Checked operators wrap in a crate without debug assertions, as Rust's do.
+    pub(crate) fn of(&self, names: &Names, module: ItemId) -> Settings {
+        let mut settings = self.declared(names, module);
+        settings.wrapping_overflow = settings.checked_operations && !self.configuration.has_debug_assertions;
+        settings
+    }
+
+    fn declared(&self, names: &Names, module: ItemId) -> Settings {
+        let mut next = Some(module);
+        while !self.by_module.is_empty()
+            && let Some(current) = next
+        {
+            if let Some(&own) = self.by_module.get(&current) {
+                return own;
+            }
+            next = names.parent(current);
+        }
+        self.edition.settings()
+    }
+
+    pub(crate) fn conditions_in(&self, names: &Names, module: ItemId) -> Conditions<'_> {
+        let extension = match self.extensions.get(&module) {
+            Some(&own) => own,
+            None => declared_in(names, &self.extensions, module).unwrap_or(Extension::Rt),
+        };
+        extension.conditions(&self.configuration)
+    }
+
+    pub(crate) fn is_same(&self, other: &CrateSettings) -> bool {
+        self.edition.settings() == other.edition.settings()
+            && self.by_module == other.by_module
+            && self.configuration.has_debug_assertions == other.configuration.has_debug_assertions
+            && self.configuration.unwinds == other.configuration.unwinds
+    }
+}
+
+/// A processor and an operating system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BuildTarget {
+    X64Linux,
+}
+
+impl BuildTarget {
+    fn named(name: &str) -> Option<BuildTarget> {
+        match name {
+            "x86_64-linux" => Some(BuildTarget::X64Linux),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildTarget::X64Linux => "x86_64-linux",
+        }
+    }
+}
+
+impl Definitions {
+    /// Reads what only a crate's root can say. Dialects are found with the modules' items.
+    pub(crate) fn read_options(
+        &mut self,
+        root: &File<'_>,
+        build_unwinds: bool,
+        dependencies: &[Interface],
+    ) -> Outcome<()> {
+        // Its two forms say different things.
+        only_attribute(root, "total")?;
+        let edition = edition_of(root)?;
+        self.settings = CrateSettings::new(edition);
+        self.main = main_of(root);
+        self.targets = targets(root, edition, dependencies)?;
+        self.written_panic = written_panic(root);
+        self.unwinds = unwinds(root, build_unwinds, dependencies)?;
+        Ok(())
+    }
+
+    pub(crate) fn pick_dialect(&mut self, module: ItemId, dialect: Dialect) {
+        self.settings.pick(module, dialect);
+        let is_loose = dialect.settings(self.settings.edition).loose_comparisons;
+        self.names_mut().set_loose(module, is_loose);
+    }
+
+    /// Below a `.rs` root, `core` and `alloc` are both names for `std`, which has all that they should have.
+    /// A dependency that the build gives another name, as Cargo's `package =` does, has that name too.
+    pub(crate) fn read_libraries(&mut self, root: &Source<'_>) {
+        let names = self.names_mut();
+        if root.extension() != Extension::Rt
+            && let Some(std) = names.dependency("std")
+        {
+            names.add_crate_alias("core", std);
+            names.add_crate_alias("alloc", std);
+        }
+        if let Some(configuration) = root.configuration() {
+            for (alias, name) in &configuration.aliases {
+                if let Some(krate) = names.dependency(name.as_str()) {
+                    names.add_crate_alias(alias.as_str(), krate);
+                }
+            }
+        }
+    }
+
+    /// Picks the dialects that files' names imply, once the modules and their attributes are known.
+    pub(crate) fn read_extensions(&mut self, sources: &[Source<'_>]) {
+        let mut files = HashMap::with_capacity(sources.len());
+        for source in sources {
+            // An inline module may have the path of a file that is left out.
+            if !source.is_left_out {
+                files.insert(source.module(), source.extension());
+            }
+        }
+
+        let are_late = matches!(
+            sources.first().and_then(|it| it.configuration()),
+            Some(it) if it.has_late_temporaries()
+        );
+        for (&module, &extension) in files.iter() {
+            if extension != Extension::Rt {
+                self.pick_dialect(module, Dialect::Rust);
+                if let Some(settings) = self.settings.by_module.get_mut(&module) {
+                    settings.late_temporaries = are_late;
+                }
+            } else if declared_in(self.names(), &files, module) == Some(Extension::Rs)
+                && !self.settings.by_module.contains_key(&module)
+            {
+                self.pick_dialect(module, Dialect::Rattle);
+            }
+        }
+
+        self.settings.extensions = files;
+        if let Some(root) = sources.first()
+            && let Some(configuration) = root.configuration()
+        {
+            self.settings.configuration = configuration.clone();
+        }
+    }
+
+    /// Whether an edit to one file changes what `main` claims. That can change the prelude, and `main`'s code.
+    pub(crate) fn changes_claim(&self, new: Source<'_>) -> bool {
+        new.module() == self.names().root()
+            && (main_of(new.file()) != self.main
+                || written_panic(new.file()) != self.written_panic)
+    }
+}
+
+/// The extension of the file that has a module's `mod`.
+fn declared_in(
+    names: &Names,
+    files: &HashMap<ItemId, Extension>,
+    mut module: ItemId,
+) -> Option<Extension> {
+    loop {
+        module = names.parent(module)?;
+        if let Some(&extension) = files.get(&module) {
+            return Some(extension);
+        }
+    }
+}
+
+fn edition_of(root: &File<'_>) -> Outcome<Edition> {
+    match only_attribute(root, "edition")? {
+        Some(attribute) => written_edition(attribute),
+        None => Ok(Edition::Year2026),
+    }
+}
+
+/// What a crate's root says of its `main`.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Main {
+    /// There is none, or a macro writes it.
+    Absent,
+    /// It makes a claim, so its crate is never unconfined by default.
+    HasClause,
+    NeverPanics,
+    Unconfined,
+    Unmarked,
+}
+
+fn main_of(root: &File<'_>) -> Main {
+    let items = root.items();
+    for index in 0..items.len() {
+        let item = items.element(index);
+        if let ItemKind::Function(it) = item.kind()
+            && it.name().as_str() == "main"
+        {
+            return if !it.clauses().is_empty() {
+                Main::HasClause
+            } else if never_panics(root, item) {
+                Main::NeverPanics
+            } else if is_marked(item, "unconfined") {
+                Main::Unconfined
+            } else {
+                Main::Unmarked
+            };
+        }
+    }
+    Main::Absent
+}
+
+fn never_panics(root: &File<'_>, function: syntax::Item<'_>) -> bool {
+    is_marked(function, "total")
+        || is_marked(function, "never_panics")
+        || crate_is_total(root) && !is_marked(function, "partial")
+        || crate_is_marked(root, "never_panics")
+}
+
+fn is_marked(item: syntax::Item<'_>, mark: &str) -> bool {
+    find(item.attributes(), mark).is_some()
+}
+
+fn crate_is_marked(root: &File<'_>, mark: &str) -> bool {
+    !matches!(only_attribute(root, mark), Ok(None))
+}
+
+/// With an argument, the mark isn't on `main`.
+fn crate_is_total(root: &File<'_>) -> bool {
+    matches!(only_attribute(root, "total"), Ok(Some(mark)) if mark.arguments().is_empty())
+}
+
+/// The targets that a crate supports, in a fixed order. Each of its dependencies has to support them too.
+fn targets(
+    root: &File<'_>,
+    edition: Edition,
+    dependencies: &[Interface],
+) -> Outcome<Vec<BuildTarget>> {
+    let (span, targets) = match only_attribute(root, "targets")? {
+        Some(attribute) => (attribute.name().span(), written_targets(attribute)?),
+        None => (Span::new(0, 0), edition.default_targets()),
+    };
+
+    for dependency in dependencies {
+        for target in &targets {
+            if !dependency.targets().contains(target) {
+                return Err((span, Error::DependencyLacksTarget(*target)));
+            }
+        }
+    }
+    Ok(targets)
+}
+
+pub(crate) fn is_option(attribute: Attribute<'_>) -> bool {
+    matches!(attribute.name().as_str(), "edition" | "targets" | "panic")
+}
+
+/// Whether the crate asks that a panic unwind through its frames, which no crate does unless
+/// it says so.
+fn unwinds(root: &File<'_>, build_unwinds: bool, dependencies: &[Interface]) -> Outcome<bool> {
+    if dependencies.iter().any(|it| it.unwinds() != build_unwinds) {
+        return Err((Span::new(0, 0), Error::DependencyPanicDiffers));
+    }
+    let Some(attribute) = only_attribute(root, "panic")? else {
+        return Ok(false);
+    };
+    let asks_to_unwind = written_mode(attribute)?;
+    if asks_to_unwind && !build_unwinds {
+        return Err((attribute.name().span(), Error::UnwindsInAbortBuild));
+    }
+    Ok(asks_to_unwind)
+}
+
+fn written_panic(root: &File<'_>) -> Option<bool> {
+    let attribute = only_attribute(root, "panic").ok()??;
+    written_mode(attribute).ok()
+}
+
+fn written_mode(attribute: Attribute<'_>) -> Outcome<bool> {
+    if attribute.value().is_none()
+        && attribute.arguments().len() == 1
+        && let ExprKind::Path(path) = attribute.arguments().element(0).kind()
+        && let Some(name) = path.as_ident()
+    {
+        match name.as_str() {
+            "unwind" => return Ok(true),
+            "abort" => return Ok(false),
+            _ => {}
+        }
+    }
+    Err((attribute.name().span(), Error::MalformedAttribute))
+}
+
+fn only_attribute<'s>(root: &'s File<'_>, name: &str) -> Outcome<Option<Attribute<'s>>> {
+    let mut found = None;
+    let items = root.items();
+    for index in 0..items.len() {
+        if let ItemKind::InnerAttribute(attribute) = items.element(index).kind()
+            && attribute.name().as_str() == name
+        {
+            if found.is_some() {
+                return Err((attribute.name().span(), Error::RepeatedAttribute));
+            }
+            found = Some(attribute);
+        }
+    }
+    Ok(found)
+}
+
+fn written_edition(attribute: Attribute<'_>) -> Outcome<Edition> {
+    let malformed = (attribute.name().span(), Error::MalformedAttribute);
+    let value = attribute.value().ok_or(malformed)?;
+    if !attribute.arguments().is_empty() {
+        return Err(malformed);
+    }
+    Edition::named(string_in(value).ok_or(malformed)?).ok_or((value.span(), Error::UnknownEdition))
+}
+
+pub(crate) fn written_dialect(attribute: Attribute<'_>) -> Outcome<Dialect> {
+    if attribute.arguments().len() == 1
+        && let ExprKind::Path(path) = attribute.arguments().element(0).kind()
+        && let Some(name) = path.as_ident()
+        && let Some(dialect) = Dialect::named(name.as_str())
+    {
+        return Ok(dialect);
+    }
+    Err((attribute.name().span(), Error::MalformedAttribute))
+}
+
+fn written_targets(attribute: Attribute<'_>) -> Outcome<Vec<BuildTarget>> {
+    let malformed = (attribute.name().span(), Error::MalformedAttribute);
+    if attribute.value().is_some() {
+        return Err(malformed);
+    }
+
+    let mut targets = Vec::new();
+    for index in 0..attribute.arguments().len() {
+        let value = attribute.arguments().element(index);
+        let target = BuildTarget::named(string_in(value).ok_or(malformed)?).ok_or((
+            value.span(),
+            Error::UnknownTarget,
+        ))?;
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets.sort();
+    Ok(targets)
+}
+
+impl Encode for BuildTarget {
+    ghost format = { format_of_BuildTarget };
+
+    #[total]
+    fn encode(&self, out: &mut Encoder) {
+        match self {
+            BuildTarget::X64Linux => 0u8.encode(out),
+        }
+    }
+
+    #[total]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match u8::decode(input)? {
+            0 => Ok(BuildTarget::X64Linux),
+            _ => Err(input.error(DecodeErrorKind::InvalidValue)),
+        }
+    }
+}

@@ -1,0 +1,456 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Method calls.
+
+mod arguments;
+mod boxing;
+mod missing;
+mod objects;
+mod opening;
+mod pinned;
+mod pointers;
+mod probing;
+mod search;
+mod upcasts;
+
+ghost { from Rattle.typeck.specs.Forms use Continues, HasSite };
+ghost {
+  from Rattle.typeck.specs.Ids use
+    Builds, Grows, HasAnyTy, HasError, HasExpr, HasMethod, HasOperand, HasPick, HasTy, HasTys
+};
+ghost { from Rattle.types.specs.Known use AreEnough };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfErr, IfOk };
+
+use super::Checker;
+use super::calls::Site;
+use super::derefs::Derefs;
+use super::slices::{Operand, Unsized};
+use super::steps::{Rest, Step, done};
+use crate::context::Context;
+use crate::{Callee, Error, Expr, ExprKind, Feature};
+use base::{SmallVec, Span};
+pub(super) use pointers::dyn_form;
+use pointers::holder_of;
+use resolve::Method;
+use types::{Access, Head, Item, LangItem, Owner, Ty};
+
+/// A method, with the receiver as it takes it.
+#[derive(Clone, Copy)]
+struct Pick<'src> {
+    method: Method<'src>,
+    self_ty: Ty,
+    receiver: Expr,
+}
+
+/// A method and its `Self`.
+pub(super) type Probe<'src> = Result<Option<(Method<'src>, Ty)>, resolve::Error>;
+
+type Search<'src> = Result<Option<Pick<'src>>, resolve::Error>;
+
+impl<'src> Checker<'src> {
+    #[inline]
+    pub(super) fn receiver(
+        &mut self,
+        site: Site<'src>,
+        source: syntax::Expr<'src>,
+        method: syntax::Segment<'src>,
+    ) -> Step
+        requires { HasSite self.old.cx site }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        match self.leaf(source, None) {
+            Some(value) => self.method_call(site, source, method, Operand::sized(value)),
+            None => self.maybe_unsized(
+                source,
+                None,
+                Unsized::Any,
+                Rest::Receiver(site, source, method),
+            ),
+        }
+    }
+
+    /// `source` is the receiver as it is written.
+    pub(super) fn method_call(
+        &mut self,
+        site: Site<'src>,
+        source: syntax::Expr<'src>,
+        method: syntax::Segment<'src>,
+        receiver: Operand,
+    ) -> Step
+        requires { HasSite self.old.cx site × HasOperand self.old.cx receiver }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        let (mut place, mut is_unsized) = (receiver.expr, receiver.is_unsized);
+        let (written_ty, name_span) = (self.cx.ty(place), self.at(method.name().span()));
+
+        let name = method.name().as_str();
+        let is_crowded = self.cx.scope().is_crowded(name);
+        let mut in_scope = self.methods_if(!is_crowded, name);
+        self.lookup_result = self.telling_head(site.expected);
+        let mut derefs = Derefs::new();
+        loop {
+            let ty = self.cx.ty(place);
+            if self.head(ty) == Head::Error
+                || self.cx.unknown_kind(ty) == Some(types::UnknownKind::Any)
+            {
+                break;
+            }
+
+            if is_crowded {
+                in_scope = self.methods_for(ty, is_unsized, name);
+            }
+            let search = self.look_up(place, is_unsized, name, in_scope.as_slice());
+            if let Some(own) = self.pin_method(ty, name)
+                && !matches!(search, Ok(Some((pick, _))) if self.comes_before(pick, own))
+            {
+                return done(self.call_pin_method(site, own, place));
+            }
+
+            match search {
+                Ok(Some((pick, _))) if self.is_ambiguous_self_call(source, pick.method) => {
+                    return done(self.reject(name_span, Error::AmbiguousSelfCall));
+                }
+                Ok(Some((pick, _))) if self.turns_on_a_reading(pick, in_scope.as_slice()) => {
+                    return done(self.reject(name_span, Error::Unsupported(Feature::TwoWitnesses)));
+                }
+                Ok(Some((found, is_in_doubt))) => {
+                    let pick = self.on_pointer(found);
+                    return self.call_picked(
+                        Site {
+                            is_in_doubt,
+                            ..site
+                        },
+                        pick,
+                        method,
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => return done(self.reject_type(name_span, ty, error)),
+            }
+
+            if let Some(next) = self.next_deref(&mut derefs, place) {
+                place = next;
+            } else if !is_unsized
+                && let Some(target) = self.unsized_target(place)
+            {
+                place = target;
+                is_unsized = true;
+            } else {
+                break;
+            }
+        }
+        if is_crowded {
+            in_scope = self.cx.trait_methods(name);
+        }
+        done(self.reject_method(
+            name_span,
+            name,
+            written_ty,
+            self.cx.ty(place),
+            in_scope.as_slice(),
+        ))
+    }
+
+    #[inline]
+    fn methods_if(&mut self, are_needed: bool, name: &str) -> SmallVec<Method<'src>>
+        ensures { (self.new.cx ≡ self.old.cx) × All (HasMethod self.new.cx) result }
+    {
+        if are_needed {
+            self.cx.trait_methods(name)
+        } else {
+            SmallVec::new()
+        }
+    }
+
+    /// A step tries only this type and references to it, unless it is the library's or may be opened.
+    #[cold]
+    fn methods_for(&mut self, ty: Ty, is_unsized: bool, name: &str) -> SmallVec<Method<'src>>
+        requires { HasTy self.old.cx ty }
+        ensures { (self.new.cx ≡ self.old.cx) × All (HasMethod self.new.cx) result }
+    {
+        let mut pointee = ty;
+        while let Some((_, inner)) = self.cx.as_reference(pointee) {
+            pointee = inner;
+        }
+        let head = self.cx.head(pointee);
+        let is_plain = match head {
+            Head::Named(id) =>
+                matches!(self.cx.items().find(id), Some(item) if !item.is_in_library()),
+            other => matches!(other, Head::Scalar(_) | Head::Parameter(_)),
+        };
+        if is_plain && !is_unsized && self.cx.hidden_span().is_none() {
+            self.cx.likely_methods(name, head)
+        } else {
+            self.cx.trait_methods(name)
+        }
+    }
+
+    /// The method that takes this place, and whether a guess might have led to another.
+    #[inline]
+    fn look_up(
+        &mut self,
+        place: Expr,
+        is_unsized: bool,
+        name: &str,
+        in_scope: &[Method<'src>],
+    ) -> Result<Option<(Pick<'src>, bool)>, Error>
+        requires { HasExpr self.old.cx place × All (HasMethod self.old.cx) in_scope.now }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfOk result (λ found. IfSome found (λ it. HasPick self.new.cx it.0))
+            × IfErr result (HasError self.new.cx)
+        }
+    {
+        let ty = self.cx.ty(place);
+        if self.refers_to_open_type(ty) {
+            return Err(Error::AnnotationNeeded);
+        }
+        if self.cx.hides_a_value(ty) {
+            return Err(Error::Unsupported(Feature::TwoWitnesses));
+        }
+
+        let found = if is_unsized {
+            self.search_unsized(place, name, in_scope)
+        } else {
+            self.search_to_call(place, name, in_scope)
+        };
+        let doubt = self.lookup_doubt.take();
+        if matches!(doubt, Some(Feature::ComplexBound)) {
+            return Err(Error::Unsupported(Feature::ComplexBound));
+        }
+
+        match found {
+            Ok(Some(pick)) => Ok(Some((pick, doubt.is_some()))),
+            Ok(None) => Ok(None),
+            Err(error) => Err(Error::Unresolved(error)),
+        }
+    }
+
+    /// Such a type's inherent methods aren't known yet, and they come before any trait's.
+    fn refers_to_open_type(&mut self, ty: Ty) -> bool
+        requires { HasTy self.old.cx ty }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Some((pointee, _)) = self.referent(ty) else {
+            return false;
+        };
+        matches!(self.head(pointee), Head::Unknown(_))
+            && self.cx.unknown_kind(pointee) == Some(types::UnknownKind::Any)
+    }
+
+    /// Whether the receiver's type may have another reading, under which an inherent method and a
+    /// blanket impl's would change places.
+    fn turns_on_a_reading(&self, pick: Pick<'src>, in_scope: &[Method<'src>]) -> bool
+        requires { HasPick self.now.cx pick }
+    {
+        let is_inherent = matches!(pick.method.signature.owner(), Owner::Impl(_));
+        if !is_inherent && !matches!(self.cx.head(pick.self_ty), Head::Part(_)) {
+            return false;
+        }
+        for method in in_scope {
+            if !method.item.is_in_library()
+                && let Some(trait_id) = method.signature.owner().enclosing_trait()
+                && self.cx.blanket_meets_two_readings(trait_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The `dyn` that a type points to.
+    pub(super) fn dyn_of(&self, ty: Ty) -> Option<Ty>
+        requires { HasTy self.now.cx ty }
+        ensures { HasAnyTy self.now.cx result }
+    {
+        let (LangItem::RefDyn | LangItem::MutDyn | LangItem::PinDyn | LangItem::BoxDyn, object) =
+            self.cx.as_wide(ty)?
+        else {
+            return None;
+        };
+        if self.cx.head(object) == Head::Dyn {
+            Some(object)
+        } else {
+            None
+        }
+    }
+
+    /// What a reference or a `dyn` reference points to.
+    fn referent(&self, ty: Ty) -> Option<(Ty, Access)>
+        requires { HasTy self.now.cx ty }
+        ensures { IfSome result (λ it. HasTy self.now.cx it.0) }
+    {
+        if let Some((access, pointee)) = self.cx.as_reference(ty) {
+            return Some((pointee, access));
+        }
+        let object = self.dyn_of(ty)?;
+        match self.lang_of(ty)? {
+            LangItem::RefDyn => Some((object, Access::Shared)),
+            LangItem::MutDyn => Some((object, Access::Unique)),
+            LangItem::PinDyn => Some((object, Access::Pinned)),
+            _ => None,
+        }
+    }
+
+    /// Passes a place by value. A unique reference is reborrowed, so that it stays usable.
+    fn pass(&mut self, place: Expr) -> Expr
+        requires { HasExpr self.old.cx place }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let ty = self.cx.ty(place);
+        match (self.cx.as_reference(ty), self.lang_of(ty)) {
+            (Some((access @ (Access::Unique | Access::Pinned), target)), _) => {
+                let pointee = self.pointee(place, target);
+                self.autoref(access, pointee)
+            }
+            (_, Some(LangItem::MutSlice | LangItem::MutDyn)) => self
+                .cx
+                .add(ExprKind::Reborrow(place), ty, self.cx.span(place)),
+            (_, Some(LangItem::PinDyn)) => self.repin(place, ty),
+            _ => place,
+        }
+    }
+
+    pub(super) fn autoref(&mut self, access: Access, place: Expr) -> Expr
+        requires { HasExpr self.old.cx place }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        let reference = self.borrow(access, place);
+        if access == Access::Unique {
+            self.cx.set_kind(reference, ExprKind::Reserve(place));
+        }
+        reference
+    }
+
+    /// The library has no `Deref` or `DerefMut` for a reference, so those calls are built in.
+    fn derefs_a_reference(&self, site: Site<'src>, pick: Pick<'src>) -> Option<(Access, Ty)>
+        requires { HasPick self.now.cx pick }
+        ensures { IfSome result (λ it. HasTy self.now.cx it.1) }
+    {
+        let (own, target) = self.cx.as_reference(pick.self_ty)?;
+        if site.arguments.len() > 0 || !matches!(own, Access::Shared | Access::Unique) {
+            None
+        } else if is_of_trait(&self.cx, pick.method, LangItem::Deref) {
+            Some((Access::Shared, target))
+        } else if own == Access::Unique && is_of_trait(&self.cx, pick.method, LangItem::DerefMut) {
+            Some((Access::Unique, target))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn called(&mut self, span: Span, value: Expr) -> Expr
+        requires { HasExpr self.old.cx value }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
+        self.cx
+            .add(ExprKind::Called(value), self.cx.ty(value), span)
+    }
+
+    fn call_picked(
+        &mut self,
+        mut site: Site<'src>,
+        pick: Pick<'src>,
+        written: syntax::Segment<'src>,
+    ) -> Step
+        requires { HasSite self.old.cx site × HasPick self.old.cx pick }
+        ensures { Continues self.old.cx self.new.cx result }
+    {
+        if let Some((access, target)) = self.derefs_a_reference(site, pick) {
+            let reference = self.pointee(pick.receiver, pick.self_ty);
+            let place = self.pointee(reference, target);
+            let lent = self.borrow(access, place);
+            return done(self.called(site.span, lent));
+        }
+
+        let (span, method, owner) = (site.span, pick.method.item, pick.method.signature.owner());
+        if let Owner::Trait(trait_id, _) | Owner::Final(trait_id) = owner
+            && (self.cx.lang(LangItem::Drop) == Some(trait_id)
+                || matches!(self.cx.head(pick.self_ty), Head::Dyn))
+        {
+            return self.call_through_dyn(site, pick, trait_id, written);
+        }
+
+        let mut types = SmallVec::new();
+        let matched = self
+            .cx
+            .method_arguments(method, owner, pick.self_ty, &mut types);
+        if matched.is_none() {
+            types = self.cx.fresh_arguments(method);
+        }
+        site.written = self.written_arguments(method, written, types.as_slice());
+        if matched.is_none() {
+            self.expect_own_impl(span, pick, types.as_slice());
+        }
+        self.follow_bound_of_receiver(site, pick, types.as_slice());
+
+        // Lookup compared only a pointer's first argument.
+        let fitted = match holder_of(&self.cx, pick.method) {
+            Some(_) => None,
+            None => Some(pick.receiver),
+        };
+        let mut signature = SmallVec::new();
+        self.cx
+            .require_bounds_from(method, matched.unwrap_or(0), types.as_slice());
+        // In a chain of calls, only the name shows which one has the bound.
+        self.cx.defer(self.at(written.name().span()));
+        self.add_signature(
+            span,
+            method,
+            pick.method.signature.ty(),
+            types.as_slice(),
+            fitted,
+            &mut signature,
+        );
+        if fitted.is_none() {
+            let declared = self.cx.type_at(signature.as_slice(), 1);
+            self.expect(span, self.cx.ty(pick.receiver), declared);
+        }
+        let callee = Callee::Item(method.id(), self.add_instance(method, types.as_slice()));
+        self.apply(site, callee, signature.as_slice(), Some(pick.receiver))
+    }
+
+    fn expect_own_impl(&mut self, span: Span, pick: Pick<'src>, types: &[Ty])
+        requires {
+            HasPick self.old.cx pick
+            × HasTys self.old.cx types.now
+            × AreEnough pick.method.item.now types.now
+        }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if let Some((item, declared)) = self.cx.owning_impl(pick.method.item) {
+            let self_ty = self.instantiate(span, item, declared.self_ty(), types);
+            self.expect(span, pick.self_ty, self_ty);
+        }
+    }
+
+    /// A parameter's method comes from its bound. With any other `Self`, an operand could decide first.
+    fn follow_bound_of_receiver(&mut self, site: Site<'src>, pick: Pick<'src>, types: &[Ty])
+        requires { HasPick self.old.cx pick × HasTys self.old.cx types.now }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let (Owner::Trait(trait_id, _) | Owner::Final(trait_id)) = pick.method.signature.owner()
+        else {
+            return;
+        };
+        if matches!(self.cx.head(pick.self_ty), Head::Parameter(_)) {
+            self.follow_bound(trait_id, types);
+        } else if site.arguments.len() == 0 {
+            self.follow_sole_bound(pick.method.item, types);
+        } else {
+            self.deduce_arguments(trait_id, types);
+        }
+    }
+}
+
+fn is_of_trait(cx: &Context, method: Method, lang: LangItem) -> bool {
+    matches!(method.signature.owner(), Owner::Trait(id, _) if cx.lang(lang) == Some(id))
+}
+
+/// How many of a method's parameters are its trait's or its impl's.
+fn inherited_count(method: &Item) -> usize {
+    method.generics().inherited() as usize
+}

@@ -1,0 +1,650 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Showing that a program has a fair run that never ends, by a schedule that repeats.
+--
+-- It serves programs whose only memory is one static `u32`, which they use atomically. Every
+-- access reads the latest write, and a sleeper's turn wakes it. Their only output is
+-- an empty write from null.
+pub mod Control
+pub mod Word
+pub mod Moments
+pub mod Unreturned
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleContractsTests.Support.CallNames use are_same
+from RattleContractsTests.Support.Endless.Control use
+    Activation, IfSome, IsRoot, binding, enters, entry_of, if_some_then, next_is_root, node_at,
+    prepend, tree_at
+from RattleContractsTests.Support.Endless.Moments use
+    are_equal, callers_of, is_null, is_the_word, null_pointer, thread_of, threads_of
+pub from RattleContractsTests.Support.Endless.Moments use
+    Moment, Suspended, Task, active, after_waking, empty_write, if_equal, if_null, if_the_word,
+    in_a_write, moment, moved, only_sleepers, step_of, tick, ticks, turn_of, unstarted,
+    wake_or_turn, whole_turn, woken
+from RattleContractsTests.Support.Endless.Word use
+    Holds, after_read, asleep, atomic_step, is_defined_on, memory_with, the_word, wait_step,
+    with_sleepers, word_after, word_in, world_of
+from RattleContractsTests.Support.Files use AboutWrites, usual_writes
+from RattleDenotation.Denotation use normally
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use
+    Call, Invocation, Op, atomic, await_reply, call, on_world, plain, reserve, spawn, system_call,
+    wait, wake
+from RattleDenotation.Platform use Exchange, SystemCall, replied, requested
+from RattleDenotation.Program use Program, enter
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Options use bind, only_if, without
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use acquire_release, local_types
+from RattleLanguage.Target use PointerSize, bits32, bits64, signed_word, x86_64
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, fits, int, no_provenance, ptr, to_block, uninit
+from RattleMachine.Fairness use HasTurn, access_count, missed_writes, mover
+from RattleMachine.History use empty_history, learn
+from RattleMachine.Machine use
+    Starts, Step, StepBy, awaken, calls_platform, has_ended, is_asleep, is_blocked, moves, performs,
+    running, schedules, spawns, wakes_up
+from RattleMachine.Proofs.Fairness use EndlessRun, as_run
+from RattleMachine.Proofs.Messages use NoneBelow
+from RattleMachine.Proofs.Progress use by_option
+from RattleMachine.Thread use Caller, Thread, at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.World use Sleeper, World, atomic_answer, left_asleep, reads, start_call
+from RattleMachineTests.Linux use linux, same_name
+from RattleMachineTests.Run use first_memory, placement
+from RattleMachineTests.Script use no_scripts, ret_script
+from RattleMemory.Memory use Memory, ThreadId, pointer_into, static
+from RattleMemory.Result use Result, assume, done, ◌>>=◌ as and_with
+from RattleSep.Conclusion use FairQuietRun, Guarantee, Guarantees, may_hang, own_setback, sets_back
+from RattleSep.Proofs.OrdinaryRuns use own_misses, scheduled_misses
+from RattleTrees.Tree use Node, choose, fin, map_children, op, pure, ret, root, ◌⊕◌
+from RattleTriples.Fold use may_deadlock
+from RattleTriples.Outside use Outside
+from native.Bool use eqb, leb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A write, if the platform has one, is the toy Linux's. The equation is `refl`.
+abbrev pub IsOrdinary : Program → Outside → Type 0
+IsOrdinary program outside =
+    let writes = program.system_calls "write" in
+    ◌≡◌ {A = AboutWrites} (writes, outside.may_hang, outside.sets_back)
+      (elim writes [
+        | some _ ↦ usual_writes outside
+        | none ↦ (none, outside.may_hang, outside.sets_back)
+      ])
+
+map-set : (tasks : List Task) (me : ThreadId) (t : Task) (more : List Task)
+    → set (map thread_of tasks) me (thread_of t) ++ map thread_of more
+      ≡ map thread_of (set tasks me t ++ more)
+map-set [] me t more = refl
+map-set (_ ∷ rest) zero t more = ap (λ (l : List Thread). thread_of t ∷ l) (appended rest)
+  where
+    appended : (l : List Task) → map thread_of l ++ map thread_of more ≡ map thread_of (l ++ more)
+    appended [] = refl
+    appended (x ∷ l) = ap (λ (k : List Thread). thread_of x ∷ k) (appended l)
+map-set (x ∷ rest) (suc me) t more =
+    ap (λ (l : List Thread). thread_of x ∷ l) (map-set rest me t more)
+
+map-set_only : (tasks : List Task) (me : ThreadId) (t : Task)
+    → set (map thread_of tasks) me (thread_of t) ≡ map thread_of (set tasks me t)
+map-set_only [] me t = refl
+map-set_only (_ ∷ rest) zero t = refl
+map-set_only (x ∷ rest) (suc me) t =
+    ap (λ (l : List Thread). thread_of x ∷ l) (map-set_only rest me t)
+
+map-get : (tasks : List Task) (me : ThreadId)
+    → get_elem? (map thread_of tasks) me ≡ bind (get_elem? tasks me) λ t. some (thread_of t)
+map-get [] me = refl
+map-get (_ ∷ rest) zero = refl
+map-get (_ ∷ rest) (suc me) = map-get rest me
+
+when_true :
+    {A : Type 0} (P : A → Type 0) (b : Bool) (a : A) → (b ≡ true → P a) → IfSome P (only_if b a)
+when_true _ true _ holds = holds refl
+when_true _ false _ _ = tt
+
+abbrev can_run : Outside → World → ThreadId → Option Thread → Bool
+can_run outside w t found = elim found [
+  | some thread ↦
+      not (cond (is_asleep w t) (is_blocked w t) (may_hang outside thread || has_ended t thread))
+  | none ↦ false
+]
+
+abbrev pub takes_turn : List ThreadId → ThreadId → Bool
+takes_turn [] t = false
+takes_turn (me ∷ rest) t = eqb me t || takes_turn rest t
+
+abbrev pub all_take_turns : List ThreadId → (count : ℕ) → Bool
+all_take_turns schedule zero = true
+all_take_turns schedule (suc t) = takes_turn schedule t && all_take_turns schedule t
+
+each_takes_turn : (schedule : List ThreadId) (count t : ℕ)
+    → all_take_turns schedule count ≡ true
+    → t < count
+    → takes_turn schedule t ≡ true
+each_takes_turn schedule zero t h less = absurd omega
+each_takes_turn schedule (suc n) t h less = elim (ℕ_discrete t n) [
+  | yes e ↦ ap (takes_turn schedule) e ∙ grind
+  | no differ ↦ each_takes_turn schedule n t grind omega
+]
+
+mod _ (program : Program) (outside : Outside) (ordinary : IsOrdinary program outside)
+    (count : ℕ) where
+  as_on_linux : (row : SystemCall)
+      → program.system_calls "write" ≡ some row
+      → ◌≡◌ {A = AboutWrites}
+          (program.system_calls "write", outside.may_hang, outside.sets_back)
+          (usual_writes outside)
+  as_on_linux row listed =
+      ordinary
+      ∙ ap {B = AboutWrites}
+          (λ (writes : Option SystemCall). elim writes [
+            | some _ ↦ usual_writes outside
+            | none ↦ (none, outside.may_hang, outside.sets_back)
+          ])
+          listed
+
+  zero_fits : (size : PointerSize)
+      → fits (signed_word (record x86_64 { pointer_size = size })) (pos 0) ≡ true
+  zero_fits bits32 = refl
+  zero_fits bits64 = refl
+
+  mod _ (me : ThreadId) (now : Moment) where
+    abbrev GoesTo : Thread → (held : Bytes) → List Sleeper → List Thread → Type 0
+    GoesTo thread held sleepers threads =
+        (h : Holds now.held now.sleepers)
+        → (next : Holds held sleepers) × (it : StepBy program (threads_of now) (world_of h) me
+            thread (running threads (world_of next)))
+          × (own_misses it ≡ [])
+          × (own_setback outside it ≡ false)
+          × ((may_hang outside thread || has_ended me thread) ≡ false)
+
+    abbrev Goes : Thread → (later : Moment) → Type 0
+    Goes thread later = GoesTo thread later.held later.sleepers (threads_of later)
+
+    in_place :
+        {sleepers : List Sleeper} (thread : Thread) (a : Activation) (callers : List Suspended)
+        (held : Bytes)
+        → GoesTo thread held sleepers (set (threads_of now) me (thread_of (active a callers)))
+        → Goes thread (moment (set now.tasks me (active a callers)) held sleepers)
+    in_place {sleepers} thread a callers held =
+        subst (GoesTo thread held sleepers) (map-set_only now.tasks me (active a callers))
+
+    calling : (i : Invocation) (next : Caller) (below : List Caller) (callers : List Suspended)
+        → next ∷ below ≡ callers_of callers
+        → IfSome
+            (Goes (at_node (op (inr i) next) below))
+            (bind (entry_of program i) λ a. some (moved program me now a callers))
+    calling i next below callers same =
+        let thread = at_node (op (inr i) next) below in
+        binding (Goes thread) (entry_of program i) (λ a. some (moved program me now a callers))
+          λ a found.
+            let is = subst (IfSome λ b. tree_at b ≡ enter program i) found (enters program i) in
+            in_place thread a callers now.held (
+              subst (λ t. GoesTo thread now.held now.sleepers (set (threads_of now) me t))
+                {x = at_node (root (enter program i)) (next ∷ below)}
+                {y = thread_of (active a callers)} (λ j. at_node (root (sym is j)) (same j))
+                λ h. (h, moves (calls i next below), refl, refl, refl))
+
+    abbrev about_to : Node (Op ⊕ Call) Value Activation → List Suspended → Thread
+    about_to n callers = at_node (map_children tree_at n) (callers_of callers)
+
+    step_goes : (n : Node (Op ⊕ Call) Value Activation) (callers : List Suspended)
+        → IfSome (Goes (about_to n callers)) (step_of program me now callers n)
+    step_goes (choose (fin n) next) callers =
+        in_place _ (next (0, native.Nat.zero-lt-suc n)) callers now.held
+          λ h. (h, moves (chooses (fin n) (λ x. tree_at (next x)) _ _), refl, refl, refl)
+    step_goes (ret v) (caller ∷ rest) =
+        in_place _ (caller v) rest now.held
+          λ h. (h, moves (returns v (λ x. tree_at (caller x)) _), refl, refl, refl)
+    step_goes (op (inr i) next) callers =
+        calling i (λ x. tree_at (next x)) (callers_of callers) (next ∷ callers) refl
+    step_goes (op (inl (reserve room)) next) callers =
+        in_place _ (next tt) callers now.held
+          λ h. (h, moves (reserves room (λ x. tree_at (next x)) _), refl, refl, refl)
+    step_goes (op (inl (spawn i size)) next) callers =
+        subst (GoesTo (about_to (op (inl (spawn i size)) next) callers) now.held now.sleepers)
+          (map-set now.tasks me (active (next true) callers) [ unstarted i ])
+          λ h.
+            (record h { history = learn (length (threads_of now)) (h.history.views me) h.history },
+              spawns i (λ x. tree_at (next x)) _, refl, refl, refl)
+    step_goes (op (inl (on_world (plain (find_static zero)))) next) callers =
+        in_place _ (next the_word) callers now.held λ h. (h,
+          performs (plain (find_static 0)) (λ x. tree_at (next x)) _ tt the_word _ refl, refl, refl,
+          refl)
+    step_goes (op (inl (on_world (atomic acquire_release o p size))) next) callers =
+        let At = λ (q : Pointer) (n : ℕ).
+          Goes (about_to (op (inl (on_world (atomic acquire_release o q n))) next) callers) in
+        let later =
+          moment (moved program me now (next (atomic_answer o now.held)) callers).tasks
+            (word_after program.declarations.target.endianness o now.held) now.sleepers in
+        let ok = is_defined_on program.declarations.target.endianness o now.held in
+        binding (At p size) (if_the_word p) (λ _. bind (if_equal 4 size) λ _. only_if ok later)
+          λ a word.
+            binding (At p size) (if_equal 4 size) (λ _. only_if ok later)
+              λ b sized. when_true (At p size) ok later λ defined.
+                subst (λ (z : Pointer × ℕ). At z.0 z.1 later) {x = (the_word, 4)} {y = (p, size)}
+                  (λ i. (is_the_word p.address p.provenance word i, are_equal 4 size sized i))
+                  (in_place _ (next (atomic_answer o now.held)) callers
+                    (word_after program.declarations.target.endianness o now.held)
+                    λ h.
+                      let (after, e) = atomic_step h me program.declarations.target o defined in
+                      (after,
+                        performs (atomic acquire_release o the_word 4) (λ x. tree_at (next x)) _ 0 _
+                          _ e,
+                        refl, refl, refl))
+    step_goes (op (inl (on_world (wait p expected false))) next) callers =
+        let At = λ (q : Pointer).
+          Goes (about_to (op (inl (on_world (wait q expected false))) next) callers) in
+        let after = λ (n : ℕ). cond (eqb n expected) (asleep me ∷ now.sleepers) now.sleepers in
+        let later =
+          λ (n : ℕ). moment (moved program me now (next tt) callers).tasks now.held (after n) in
+        binding (At p) (if_the_word p)
+          (λ _.
+            bind (read_number program.declarations.target.endianness 4 now.held)
+              λ n. some (later n))
+          λ a word.
+            binding (At p) (read_number program.declarations.target.endianness 4 now.held)
+              (λ n. some (later n))
+              λ n is.
+                subst (λ q. At q (later n)) (is_the_word p.address p.provenance word)
+                  (in_place {sleepers = after n} _ (next tt) callers now.held λ h.
+                    (with_sleepers (after n) (after_read h me false),
+                      performs (wait the_word expected false) (λ x. tree_at (next x)) _ 0 _ _
+                        (wait_step h me program.declarations.target expected n is),
+                      refl, refl, refl))
+    step_goes (op (inl (on_world (wake address n))) next) callers =
+        let after = after_waking address n now.sleepers in
+        in_place {sleepers = after} _ (next tt) callers now.held λ h.
+          (with_sleepers {held = now.held} {before = now.sleepers} after
+              (record h { history = RattleMachine.History.after_wake me address h.history }),
+            performs (wake address n) (λ x. tree_at (next x)) _ (λ _. 0) tt _ refl, refl, refl,
+            refl)
+    step_goes (op (inl (system_call name [ int a (pos file), ptr p, int b (pos zero) ])) next)
+          callers =
+        let Calling = λ (own : String) (q : Pointer). Goes (
+          about_to (op (inl (system_call own [ int a (pos file), ptr q, int b (pos 0) ])) next)
+            callers) in
+        let At = Calling "write" in
+        let task = in_a_write file next callers in
+        let later = record now { tasks = set now.tasks me task } in
+        let writing = bind (program.system_calls "write") λ _. bind (if_null p) λ _. some later in
+        let operands : List Value = [ int a (pos file), ptr null_pointer, int b (pos 0) ] in
+        binding (Calling name p) (only_if (same_name "write" name) name) (λ _. writing)
+          λ _ named.
+            subst (λ own. IfSome (Calling own p) writing)
+              (are_same "write" name (only_if_found (same_name "write" name) name named).0)
+              (binding (At p) (program.system_calls "write") (λ _. bind (if_null p) λ _. some later)
+                λ row listed.
+                  binding (At p) (if_null p) (λ _. some later)
+                    λ _ found.
+                      let on_linux = as_on_linux row listed in
+                      subst (λ q. At q later) (is_null p.address p.provenance found)
+                        (subst
+                          (GoesTo (about_to (op (inl (system_call "write" operands)) next) callers)
+                            now.held now.sleepers)
+                          (map-set_only now.tasks me task)
+                          λ h.
+                            let after = record h {
+                              trace = h.trace ++ [ requested me (empty_write file).request ];
+                            } in
+                            (after,
+                              calls_platform "write" operands (λ x. tree_at (next x)) _ (λ _. 0)
+                                (empty_write file) (world_of after)
+                                (ap
+                                  (λ (it : AboutWrites).
+                                    start_call program.declarations.target me it.0 "write" operands
+                                      (λ _. 0) (world_of h))
+                                  on_linux),
+                              refl, refl, refl)))
+    step_goes _ _ = tt
+
+    turn_goes : (task : Task) → IfSome (Goes (thread_of task)) (turn_of program me now task)
+    turn_goes (unstarted i) = calling i pure [] [] refl
+    turn_goes (in_a_write file next callers) =
+        let thread = thread_of (in_a_write file next callers) in
+        let call : Exchange = record {
+          request = (empty_write file).request;
+          received = [];
+          result = pos 0;
+        } in
+        binding (Goes thread) (program.system_calls "write")
+          (λ _. some (moved program me now (next (pos 0)) callers))
+          λ row listed.
+            let on_linux = as_on_linux row listed in
+            in_place thread (next (pos 0)) callers now.held λ h.
+              let after = record h { trace = h.trace ++ [ replied me call ] } in
+              (after,
+                performs (await_reply (empty_write file)) (λ x. tree_at (next x)) _ ([], pos 0)
+                  (pos 0) (world_of after)
+                  (ap {B = Result (ℤ × World)}
+                    (λ holds. and_with (assume (holds && true)) λ _. done (pos 0, world_of after))
+                    (zero_fits program.declarations.target.pointer_size)),
+                refl, ap (λ (it : AboutWrites). it.2 call) on_linux,
+                ap (λ (it : AboutWrites). it.1 call.request || false) on_linux)
+    turn_goes (active a callers) =
+        binding (Goes (thread_of (active a callers))) (node_at a) (step_of program me now callers)
+          λ n found.
+            subst
+              (λ r.
+                IfSome (Goes (at_node r (callers_of callers))) (step_of program me now callers n))
+              (subst (IfSome (IsRoot (tree_at a))) found
+                (next_is_root a.context a.function 100 a.script a.frames))
+              (step_goes n callers)
+
+  -- One step of the machine, which is thread `me`'s unless it is blocked.
+  abbrev Takes : ThreadId → Thread → (now later : Moment) → Type 0
+  Takes me thread now later =
+      (h : Holds now.held now.sleepers)
+      → (next : Holds later.held later.sleepers) × (it : Step program
+          (running (threads_of now) (world_of h)) (running (threads_of later) (world_of next)))
+        × (can_run outside (world_of h) me (some thread) ≡ true → mover it ≡ some (me, thread))
+        × (missed_writes it ≡ [])
+        × (sets_back outside it ≡ false)
+        × (is_asleep (world_of h) me ≡ false
+            → (may_hang outside thread || has_ended me thread) ≡ false)
+
+  whole_turn_goes : (me : ThreadId) (now : Moment) (task : Task)
+      → get_elem? (threads_of now) me ≡ some (thread_of task)
+      → (asleep blocked : Bool) → is_asleep (only_sleepers now.sleepers) me ≡ asleep
+      → is_blocked (only_sleepers now.sleepers) me ≡ blocked
+      → IfSome (Takes me (thread_of task) now) (wake_or_turn program me now asleep blocked task)
+  whole_turn_goes me now task found false _ awake _ =
+      if_some_then (Goes me now (thread_of task)) (Takes me (thread_of task) now)
+        (turn_of program me now task)
+        (λ later goes h.
+          let it = goes h in
+          (it.0, schedules _ (world_of h) me _ found awake it.1, λ _. refl,
+            scheduled_misses found awake it.1 ∙ it.2, it.3, λ _. it.4))
+        (turn_goes me now task)
+  whole_turn_goes me now task _ true true asleep blocked = λ h.
+      (with_sleepers (woken program me now).sleepers h, wakes_up _ (world_of h) me asleep,
+        λ runnable. absurd (std.Bool.false≢true (
+            sym (λ i. not (
+              cond (asleep i) (blocked i)
+                (may_hang outside (thread_of task) || has_ended me (thread_of task))))
+            ∙ runnable)),
+        refl, refl, λ awake. absurd (std.Bool.false≢true (sym awake ∙ asleep)))
+  whole_turn_goes _ _ _ _ true false _ _ = tt
+
+  abbrev Ticks : ThreadId → (now later : Moment) → Type 0
+  Ticks me now later =
+      length (threads_of now) ≤ count
+      × (thread : Thread) × (get_elem? (threads_of now) me ≡ some thread)
+      × Takes me thread now later
+
+  tick_goes : (me : ThreadId) (now : Moment) → IfSome (Ticks me now) (tick program count me now)
+  tick_goes me now =
+      let next = bind (get_elem? now.tasks me) (whole_turn program me now) in
+      let fit = leb (length (threads_of now)) count in
+      (elim fit as (λ b. fit ≡ b → IfSome (Ticks me now) (bind (only_if b (tt {0})) λ _. next)) [
+        | false ↦ λ _. tt
+        | true ↦ λ few.
+            binding (Ticks me now) (get_elem? now.tasks me) (whole_turn program me now)
+              λ task found.
+                let present : get_elem? (threads_of now) me ≡ some (thread_of task) =
+                  map-get now.tasks me ∙ λ i. bind (found i) λ t. some (thread_of t) in
+                if_some_then (Takes me (thread_of task) now) (Ticks me now)
+                  (whole_turn program me now task)
+                  (λ later takes. (grind only few, thread_of task, present, takes))
+                  (whole_turn_goes me now task present _ _ refl refl)
+      ])
+        refl
+
+  mod _ {X : Type 0} (top : X → Moment) (next : X → X) (starter : ThreadId) (others : List ThreadId)
+      (repeats : (x : X)
+        → ticks program count (starter ∷ others) (top x) ≡ some (top (next x))) where
+    -- Some way through the schedule.
+    record Stage : Type 0 where
+      me : ThreadId
+      rest : List ThreadId
+      now : Moment
+      holds : Holds now.held now.sleepers
+      goal : X
+      arrives : ticks program count (me ∷ rest) now ≡ some (top goal)
+
+    first_tick : (s : Stage) (o : Option Moment)
+        → IfSome (Ticks s.me s.now) o
+        → bind o (ticks program count s.rest) ≡ some (top s.goal)
+        → (later : Moment) × (ticks program count s.rest later ≡ some (top s.goal))
+          × Ticks s.me s.now later
+          × (o ≡ some later)
+    first_tick s none h e = absurd (subst (IfSome λ _. ⊥) e tt)
+    first_tick s (some later) h e = (later, e, h, refl)
+
+    taken : (s : Stage)
+        → (later : Moment) × (ticks program count s.rest later ≡ some (top s.goal))
+          × Ticks s.me s.now later
+          × (tick program count s.me s.now ≡ some later)
+    taken s = first_tick s (tick program count s.me s.now) (tick_goes s.me s.now) s.arrives
+
+    abbrev refill : List ThreadId → ThreadId × List ThreadId
+    refill [] = (starter, others)
+    refill (me ∷ rest) = (me, rest)
+
+    refilled : (rest : List ThreadId) (now : Moment) (x : X)
+        → ticks program count rest now ≡ some (top x)
+        → (y : X) × (ticks program count ((refill rest).0 ∷ (refill rest).1) now ≡ some (top y))
+    refilled [] now x e = (next x,
+        ap (λ (o : Option Moment). bind o (ticks program count (starter ∷ others))) e ∙ repeats x)
+    refilled (_ ∷ _) now x e = (x, e)
+
+    abbrev stage_at : (rest : List ThreadId) (now : Moment)
+        → Holds now.held now.sleepers
+        → (x : X) → ticks program count rest now ≡ some (top x)
+        → Stage
+    stage_at rest now holds x e = record {
+      me = (refill rest).0;
+      rest = (refill rest).1;
+      now = now;
+      holds = holds;
+      goal = (refilled rest now x e).0;
+      arrives = (refilled rest now x e).1;
+    }
+
+    abbrev advance : Stage → Stage
+    advance s = stage_at s.rest (taken s).0 ((taken s).2.3 s.holds).0 s.goal (taken s).1
+
+    mod _ (start : Stage) where
+      abbrev stage : (time : ℕ) → Stage
+      stage zero = start
+      stage (suc k) = advance (stage k)
+
+      abbrev endless : EndlessRun program
+      endless = record {
+        threads = λ k. threads_of (stage k).now;
+        world = λ k. world_of (stage k).holds;
+        step = λ k. ((taken (stage k)).2.3 (stage k).holds).1;
+      }
+
+      abbrev GetsTurn : ThreadId → (time : ℕ) → Type 0
+      GetsTurn t k = (j : ℕ) × k ≤ j × ((stage j).me ≡ t)
+
+      sooner : (t k : ℕ) → GetsTurn t (suc k) → GetsTurn t k
+      sooner t k (j, later, is) = (j, omega, is)
+
+      this_round : (t : ThreadId) (rest : List ThreadId) (k : ℕ)
+          → (stage k).rest ≡ rest
+          → (me : ThreadId) → (stage k).me ≡ me
+          → takes_turn (me ∷ rest) t ≡ true
+          → GetsTurn t k
+      this_round t [] k e me is h = let found : me ≡ t = grind in (k, omega, is ∙ found)
+      this_round t (other ∷ rest) k e me is h = elim (ℕ_discrete me t) [
+        | yes found ↦ (k, omega, is ∙ found)
+        | no differ ↦
+            sooner t k (
+              this_round t rest (suc k) (λ i. (refill (e i)).1) other (λ i. (refill (e i)).0) grind)
+      ]
+
+      next_round : (t : ThreadId)
+          → takes_turn (starter ∷ others) t ≡ true
+          → (rest : List ThreadId) (k : ℕ) → (stage k).rest ≡ rest
+          → GetsTurn t k
+      next_round t h [] k e =
+          sooner t k
+            (this_round t others (suc k) (λ i. (refill (e i)).1) starter (λ i. (refill (e i)).0) h)
+      next_round t h (_ ∷ rest) k e = sooner t k (next_round t h rest (suc k) λ i. (refill (e i)).1)
+
+      goes_on :
+          all_take_turns (starter ∷ others) count ≡ true
+          → (it : FairQuietRun program outside
+              (running (threads_of start.now) (world_of start.holds)))
+            × (as_run endless ≡ it.run)
+      goes_on everyone =
+          let facts = λ (k : ℕ). (taken (stage k)).2.3 (stage k).holds in
+          (record {
+            run = as_run endless;
+            endless = λ k. (endless.threads k, endless.world k, refl);
+            starts = refl;
+            quiet = (λ _. 0, λ k. ap (λ b. cond b 1 0) (sym (facts k).4));
+            fair = record {
+              to_threads = λ t k. elim (dec_lt t count) [
+                | yes inside ↦
+                    let (j, later, is) =
+                      next_round t (each_takes_turn (starter ∷ others) count t everyone inside) _ k
+                        refl in
+                    (j, later,
+                      subst (λ u. HasTurn (may_hang outside) (as_run endless) u j) is
+                        λ runnable. (_,
+                          (facts j).2 (
+                            ap (can_run outside (endless.world j) (stage j).me)
+                              (sym (taken (stage j)).2.2)
+                            ∙ runnable)))
+                | no absent ↦ (k, omega,
+                    λ runnable.
+                      by_option (get_elem? (endless.threads k) t)
+                        (λ e. absurd (std.Bool.false≢true
+                            (ap (can_run outside (endless.world k) t) (sym e) ∙ runnable)))
+                        λ thread found.
+                          let inside =
+                            RattleLanguage.Proofs.Options.index_in_bounds (threads_of (stage k).now)
+                              t thread found in
+                          let few = (taken (stage k)).2.0 in absurd omega)
+              ];
+              to_writes = λ now. (0,
+                  λ j _.
+                    subst (NoneBelow (access_count ((as_run endless).state now))) (sym (facts j).3)
+                      refl);
+            };
+          },
+            refl)
+
+abbrev pub loaded : Program → Result Memory
+loaded program = first_memory program (no_scripts program)
+
+abbrev pub first_contents : Program → Bytes
+first_contents program = elim (loaded program) [ done (it ∷ _) ↦ it.contents | _ ↦ λ _. uninit ]
+
+abbrev pub first_moment : Program → (main : Invocation) → Moment
+first_moment program main = moment [ unstarted main ] (word_in (first_contents program)) []
+
+abbrev pub moment_after : Program → (count : ℕ) → List ThreadId → Moment → Moment
+moment_after program count schedule now = elim (ticks program count schedule now) [
+  | some later ↦ later
+  | none ↦ now
+]
+
+-- antt can't compute that a function's locals past its last stay empty, so a cycle is run for any.
+abbrev pub beyond : (n : ℕ) → Locals → Locals
+beyond zero l = l
+beyond (suc n) l = beyond n λ x. l (suc x)
+
+abbrev pub ending_with : (n : ℕ) → Locals → (tail : Locals) → Locals
+ending_with zero l tail = tail
+ending_with (suc n) l tail = prepend (l 0) (ending_with n (λ x. l (suc x)) tail)
+
+abbrev pub tail_of : Task → Locals
+tail_of (active a _) = elim a.script [
+  | ret_script (normally l) ↦ beyond (length (local_types a.function)) l
+  | _ ↦ λ _. none
+]
+tail_of _ = λ _. none
+
+abbrev pub with_tail : Locals → Task → Task
+with_tail tail (active a callers) = elim a.script [
+  | ret_script (normally l) ↦
+      active
+        (record a {
+          script = ret_script (normally (ending_with (length (local_types a.function)) l tail));
+        })
+        callers
+  | _ ↦ active a callers
+]
+with_tail _ task = task
+
+abbrev pub with_tails : (ThreadId → Locals) → List Task → List Task
+with_tails tails [] = []
+with_tails tails (task ∷ rest) = with_tail (tails 0) task ∷ with_tails (λ t. tails (suc t)) rest
+
+abbrev pub tails_of : Moment → ThreadId → Locals
+tails_of now t = elim (get_elem? now.tasks t) [ some task ↦ tail_of task | none ↦ λ _. none ]
+
+abbrev pub like : Moment → (ThreadId → Locals) → Moment
+like now tails = moment (with_tails tails now.tasks) now.held now.sleepers
+
+-- After `lead_in` each thread has just gone round its loop, and `cycle` brings the program back
+-- there. A turn is one call, return, choice or operation, and going round a loop is a choice. Every
+-- equation is `refl`.
+pub record Lasso (program : Program) (main : Invocation) : Type 0 where
+  pub count : ℕ
+  pub lead_in : List ThreadId
+  pub cycle : ThreadId × List ThreadId
+  pub arrives :
+      let top = moment_after program count lead_in (first_moment program main) in
+      ticks program count lead_in (first_moment program main) ≡ some (like top (tails_of top))
+  pub repeats :
+      let top = moment_after program count lead_in (first_moment program main) in
+      (tails : ThreadId → Locals)
+      → ticks program count (cycle.0 ∷ cycle.1) (like top tails)
+        ≡ some
+            (like top (tails_of (moment_after program count (cycle.0 ∷ cycle.1) (like top tails))))
+  pub checks :
+      ◌≡◌ {A = Bool × Result Memory}
+        (all_take_turns (cycle.0 ∷ cycle.1) count, loaded program)
+        (true, done (memory_with (first_contents program)))
+
+lasso_runs : {program : Program} {main : Invocation} (it : Lasso program main) (outside : Outside)
+    → IsOrdinary program outside
+    → (initial : RattleMachine.Machine.State) × Starts program main initial
+      × FairQuietRun program outside initial
+lasso_runs {program} {main} it outside ordinary =
+    let held = word_in (first_contents program) in
+    let holds : Holds held [] = record {
+      contents = first_contents program;
+      history = empty_history;
+      latest = record { access = 0; bytes = held; view = λ _. false; is_update = false };
+      older = [];
+      trace = [];
+      harmless = λ _ _ _. refl;
+      messages = refl;
+      bytes = refl;
+    } in
+    let top = moment_after program it.count it.lead_in (first_moment program main) in
+    let initial = running [ new_thread main ] (world_of holds) in
+    let starts : Starts program main initial = (placement program (no_scripts program),
+      λ i. RattleMachine.Machine.start main (it.checks i).1) in
+    let next = λ (tails : ThreadId → Locals).
+      tails_of (moment_after program it.count (it.cycle.0 ∷ it.cycle.1) (like top tails)) in
+    let run =
+      goes_on program outside ordinary it.count (like top) next it.cycle.0 it.cycle.1 it.repeats
+        (stage_at program outside ordinary it.count (like top) next it.cycle.0 it.cycle.1 it.repeats
+          it.lead_in (first_moment program main) holds (tails_of top) it.arrives)
+        λ i. (it.checks i).0 in
+    (initial, starts, run.0)
+
+pub never_ends {κ} : {program : Program} {main : Invocation}
+    → Lasso program main
+    → (g : Guarantee {κ}) → IsOrdinary program g.outside
+    → may_deadlock g.fold ≡ false
+    → ¬ (Guarantees program main g)
+never_ends it g ordinary careful kept =
+    let (initial, starts, run) = lasso_runs it g.outside ordinary in
+    (kept initial starts).ends_fairly careful run

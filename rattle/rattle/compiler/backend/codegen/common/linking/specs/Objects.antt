@@ -1,0 +1,193 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the backend's definitions have to hold. None of it mentions where they are loaded.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Assembler use Fragment, Meets
+from Rattle.assembler.specs.Loaded use IsLoaded, Linked
+from Rattle.base.specs.Item use item_id
+from Rattle.o3_interface.specs.Compiled use RunsDirectly, X86, host_of
+from Rattle.object.specs.Code use Code
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol,
+    symbol-Symbol as Symbols
+use Rattle.table_linking.specs.Objects as Tables
+pub from Rattle.table_linking.specs.Objects use Defines
+from Rattle.tables.specs.Object use DefinesRuntime
+from Rattle.x64_backend.specs.Compiled use HaveShapes
+from Rattle.x64_refinement.specs.Convention use Signature
+from Rattle.x64_refinement.specs.Host use HasOwnSymbols
+from Rattle.x64_refinement.specs.Internal.Frame use Plan
+from Rattle.x64_refinement.specs.Internal.Memory.Routines use
+    CompareRoutine, CopyRoutine, FillRoutine, RemainderRoutine
+from Rattle.x64_refinement.specs.Internal.Planned use IsPlanFor
+from Rattle.x64_refinement.specs.Internal.Startup use AlwaysFills, IsLikeMain, StartupCode
+from Rattle.x64_refinement.specs.Internal.Statement use FunctionCode
+from Rattle.x64_refinement.specs.Internal.StaticDefinitions use IsDescriptor
+from Rattle.x64_refinement.specs.Internal.Thunk use ThunkCode, WaysAgree
+from Rattle.x64_refinement.specs.Internal.Uses use body_uses, function_constants
+use RattleBehavior.Behavior
+from RattleBehavior.Locals use layout_of_local
+from RattleDenotation.Program use Program
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Function, FunctionId, FunctionRef, Local, Static, StaticId, ThreadLocal, assign,
+    function_pointer
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations
+from RattleLemmas.Text use codes
+from RattleLinux.SystemCalls use linux_calls
+from RattleTables.Requests use Needs
+from RattleTables.Table use IsIn, function_item, scope_item, startup_item
+from native.List use length
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub system_call_id : (name : String) → ℕ
+system_call_id name = item_id [ codes name ]
+
+abbrev pub AreAdjacent : (first second : Definition) → List Definition → Type 0
+AreAdjacent first second (a ∷ b ∷ rest) =
+    ((a ≡ first) × (b ≡ second)) ⊎ AreAdjacent first second (b ∷ rest)
+AreAdjacent _ _ _ = ⊥
+
+mod _ (definitions : List Definition) where
+  -- It takes some room, so no other code has its address.
+  pub record DefinesCode (symbol : Symbol) : Type 0 where
+    pub code : Code
+    pub is_defined : Defines definitions symbol (Kinds.Code code)
+    pub has_bytes : 0 < length code.bytes
+
+  -- Empty code gets the address of the code that follows it.
+  pub record DefinesLabel (symbol : Symbol) (next : Definition) : Type 0 where
+    pub it : Definition
+    pub code : Code
+    pub comes_before : AreAdjacent it next definitions
+    pub has_symbol : symbol_of it ≡ symbol
+    pub is_empty : (it.contents ≡ Kinds.Code code) × (length code.bytes ≡ 0)
+
+  abbrev pub DefinesRoutine : Runtime → Fragment → Type 0
+  DefinesRoutine name fragment =
+      (code : Code) × Defines definitions (Symbols.Runtime name) (Kinds.Code code)
+      × Meets code fragment
+
+  pub record DefinesDescriptor (id : FunctionId) : Type 0 where
+    pub contents : Contents
+    pub is_defined : Defines definitions (Symbols.Descriptors id) contents
+    pub is_descriptor : IsDescriptor contents id
+
+abbrev pub HoldsLocals : Declarations → List Definition → Type 0
+HoldsLocals declarations definitions =
+    (id : StaticId) (item : ThreadLocal)
+    → declarations.thread_locals id ≡ some item
+    → (layout : Layout) × (layout_of_local declarations id ≡ some layout)
+      × Defines definitions (Symbols.ThreadLocal id) (Kinds.ThreadLocal layout.size layout.align)
+
+-- The driver's choices.
+pub record Choices : Type 0 where
+  pub declared : FunctionId → Signature
+  pub tables : Tables.Choices
+
+-- What the thunk needs of a function that isn't generic.
+abbrev pub HasShapes : Plan → Type 0
+HasShapes plan =
+    plan.f.generics.parameter_count ≡ 0 → HaveShapes plan.shapes (plan.f.result ∷ plan.f.parameters)
+
+mod _ (program : Program) (choices : Choices) (definitions : List Definition) where
+  pub record RunsWhenLinked (id : FunctionId) (plan : Plan) (code : Code) : Type 1 where
+    pub runs : (linked : Linked) (x86 : X86 linked)
+        → x86.setting.program ≡ program
+        → x86.linking.declared ≡ choices.declared
+        → x86.linking.system_call_id ≡ system_call_id
+        → x86.linking.executable.needs (function_item id) ≡ some plan.needs
+        → (plan.instantiates ≡ true → HasOwnSymbols (host_of x86) id plan.f)
+        → IsLoaded linked (linked.address (Symbols.Function id)) code
+        → RunsDirectly (host_of x86) id plan.f
+
+mod _ (program : Program) (choices : Choices) (definitions : List Definition) where
+  abbrev pub HasOwnTables : FunctionId → Plan → Type 0
+  HasOwnTables id plan =
+      (choices.tables.has_recipe (function_item id) ≡ true)
+      × (plan.f.generics.parameter_count ≡ 0 → choices.tables.has_globals (function_item id) ≡ true)
+
+  -- `main`'s thunk makes the copies' descriptors.
+  pub record HoldsStartup (main : FunctionId) (plan : Plan) : Type 0 where
+    pub it : DefinesCode definitions (Symbols.Thunk main)
+    pub meets : Meets it.code (StartupCode main choices.tables.startup)
+    pub is_like_main : IsLikeMain program.declarations plan.f
+    pub fills : (id : ℕ)
+        → IsIn id choices.tables.startup
+        → (needs : Needs) × (choices.tables.needs (startup_item id) ≡ some needs)
+          × AlwaysFills program.declarations needs
+
+  -- What a descriptor leads to.
+  pub record HoldsThunk (id : FunctionId) (plan : Plan) (body : Definition) : Type 0 where
+    pub instantiates : Bool
+    pub code :
+        (((it : DefinesCode definitions (Symbols.Thunk id)) × Meets it.code
+              (ThunkCode plan id instantiates))
+          ⊎ (DefinesLabel definitions (Symbols.Thunk id) body × WaysAgree plan))
+        ⊎ HoldsStartup id plan
+
+  pub record HoldsFunction (id : FunctionId) : Type 1 where
+    pub plan : Plan
+    pub is_planned : IsPlanFor program choices.declared system_call_id id plan
+    pub has_needs : choices.tables.needs (function_item id) ≡ some plan.needs
+    pub is_outermost : plan.nest.item ≡ function_item id
+    pub has_scopes : (scope : ℕ) (needs : Needs)
+        → plan.nest.scopes scope ≡ some needs
+        → (choices.tables.needs (scope_item scope) ≡ some needs)
+          × (choices.tables.has_recipe (scope_item scope) ≡ true)
+    pub body : DefinesCode definitions (Symbols.Function id)
+    -- The one-pass backend wrote it, or the optimizing one.
+    pub runs :
+        Meets body.code (FunctionCode plan id)
+        ⊎ ((choices.tables.has_thunk id ≡ true
+              → HasShapes plan ⊎ IsLikeMain program.declarations plan.f)
+            × RunsWhenLinked program choices definitions id plan body.code)
+    pub has_tables : 0 < plan.needs.slot_count → HasOwnTables id plan
+    pub thunk : choices.tables.has_thunk id ≡ true → HoldsThunk id plan body.is_defined.it
+
+  -- All but the statics.
+  pub record HoldsCode : Type 1 where
+    pub function : (id : FunctionId) → is_some (program.functions id) ≡ true → HoldsFunction id
+    pub tables : Tables.HoldsTables program choices.tables definitions
+    pub needs_fit : (id : FunctionId) (needs : Needs)
+        → choices.tables.needs (function_item id) ≡ some needs
+        → (f : Function) × (program.functions id ≡ some f) × (needs.generics ≡ f.generics)
+    pub descriptor : (id : FunctionId)
+        → choices.tables.has_descriptor id ≡ true
+        → DefinesDescriptor definitions id
+    pub thread_local : HoldsLocals program.declarations definitions
+    pub copy_routine : DefinesRoutine definitions Runtime.Copy CopyRoutine
+    pub fill_routine : DefinesRoutine definitions Runtime.Fill FillRoutine
+    pub compare_routine : DefinesRoutine definitions Runtime.Compare CompareRoutine
+    pub remainder_routine : DefinesRoutine definitions Runtime.Remainder RemainderRoutine
+    pub table_runtime :
+        (own : List Definition) × DefinesRuntime program.declarations.limits own
+        × ((it : Definition) → IsIn it own → IsIn it definitions)
+    pub has_named : (caller id : FunctionId) (f : Function) (local : Local)
+        → program.functions caller ≡ some f
+        → IsIn (assign local (function_pointer (FunctionRef.function id []))) (body_uses f.body)
+        → choices.tables.has_descriptor id ≡ true
+    pub statics_name : (item : Static) (id : FunctionId)
+        → IsIn item program.statics
+        → IsIn (id, []) (function_constants item.initial)
+        → choices.tables.has_descriptor id ≡ true
+    pub thunks_have_code : (id : FunctionId)
+        → choices.tables.has_thunk id ≡ true
+        → is_some (program.functions id) ≡ true
+
+-- What the backend asks of the program.
+pub record FitsBackend (source : Behavior.Source) : Type 0 where
+  pub is_for_x86 : source.program.declarations.target ≡ x86_64
+  pub depth_fits : source.program.declarations.limits.max_type_depth < 2 ^ 32
+  pub has_calls : source.program.system_calls ≡ linux_calls

@@ -1,0 +1,126 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The runtime's assembly, as the assembler's instructions.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Assembler use
+    Binds, Fragment, Is, Label as Bound, Nothing, RefersToLabel, RefersToSymbol, ◌▹◌
+from Rattle.assembler.types use
+    Above, AboveOrEqual, Add, Alu, And, Below, Bits16, Bits64, Call, Cmov, Cmp, Div, Equal, Imm,
+    Imul, Jump, JumpIf, Lea, Load, LoadAddress, Locked, Mem, Mov, MovAbs, NotEqual, R10, R11, R8,
+    R9, Rax, Rcx, Rdi, Rdx, Reg, Ret, Rsi, Rsp, ShiftImm, Shr, Store, Sub,
+    instruction-Address as Address, instruction-Condition as Condition,
+    instruction-Instruction as Instruction, instruction-LockedOp as LockedOp,
+    instruction-Register as Physical, instruction-Source as Operand
+from Rattle.object.types use Overflow, Runtime, Settings, Table
+from Rattle.table_listings.types use
+    Bind, Emit, Fail, FindOverflow, FindSettings, Goto, Limit, Line as Listed, LoadLimit, Refer
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Limits use CompilationConfig
+from RattleTableAssembly.Assembly use
+    Arithmetic, Code, Label, Line, Offset, Register, Source, add, arithmetic, call_procedure,
+    compare_swap, divide, down, emit, immediate, jump, jump_to_abort, jump_unless, keep_larger,
+    keep_low, label, load_built_in, load_cache, load_cache_size, load_entry, load_limit,
+    load_overflow, load_shared, load_target, mask, memory_at, move, move_large, multiply, nothing,
+    out_of_room, register, ret, scramble, shift_right, store, subtract, up, ◌▸◌
+from RattleTableAssembly.Listings use number_of
+from RattleTableRuntime.Language use Comparison, at_most, below, equal, type_depth, unequal
+from native.List use get_or
+from std.List use List, [], ◌∷◌
+
+abbrev pub physical : Register → Physical
+physical number = get_or [ Rsp, R11, Rax, Rdx, Rcx, Rsi, Rdi, R8, R9, R10 ] number Rax
+
+abbrev pub signed : Offset → ℤ
+signed (up n) = pos n
+signed (down n) = negsuc (n - 1)
+
+abbrev pub address_at : Register → Offset → Address
+address_at base offset = record { base = physical base; offset = signed offset }
+
+abbrev pub operand_of : Source → Operand
+operand_of (register from) = Reg (physical from)
+operand_of (memory_at base offset) = Mem (address_at base offset)
+operand_of (immediate n) = Imm (pos n)
+
+abbrev pub arithmetic_of : Arithmetic → Physical → Operand → Instruction
+arithmetic_of add to from = Alu Add to from
+arithmetic_of subtract to from = Alu Sub to from
+arithmetic_of mask to from = Alu And to from
+arithmetic_of multiply to from = Imul to from
+
+abbrev pub opposite : Comparison → Condition
+opposite equal = NotEqual
+opposite unequal = Equal
+opposite below = AboveOrEqual
+opposite at_most = Above
+
+abbrev pub expanded : Line → List Listed
+expanded (move to from) = [ Emit (Mov (physical to) (operand_of from)) ]
+expanded (move_large to n) = [ Emit (MovAbs (physical to) n) ]
+expanded (store base offset from) = [ Emit (Store Bits64 (address_at base offset) (physical from)) ]
+expanded (arithmetic operator to from) =
+    [ Emit (arithmetic_of operator (physical to) (operand_of from)) ]
+expanded (shift_right to bits) = [ Emit (ShiftImm Shr (physical to) bits) ]
+expanded (keep_low to bits) = [ Emit (Alu And (physical to) (Imm (pos (2 ^ bits - 1)))) ]
+expanded (divide by) = [ Emit (Mov Rdx (Imm (pos 0))), Emit (Div (physical by)) ]
+expanded (keep_larger to from) = [ Emit (Alu Cmp (physical to) (Reg (physical from))),
+    Emit (Cmov Below (physical to) (physical from)) ]
+expanded (scramble to) =
+    [ Emit (MovAbs Rax 0x9E3779B97F4A7C15), Emit (Imul (physical to) (Reg Rax)) ]
+expanded (load_entry to offset) = [ Emit (Load (physical to) Bits16 (address_at to offset)) ]
+expanded (load_target to offset) = [ Emit (Lea (physical to) (address_at to offset)),
+    Emit (Alu Add (physical to) (Mem (address_at to (up 0)))) ]
+expanded (load_built_in to) = [ Refer (LoadAddress (physical to)) 253 ]
+expanded (load_overflow to) = [ FindOverflow (physical to) ]
+expanded (load_cache to) =
+    [ FindSettings (physical to), Emit (Mov (physical to) (Mem (address_at to (up 0)))) ]
+expanded (load_cache_size to) =
+    [ FindSettings (physical to), Emit (Mov (physical to) (Mem (address_at to (up 8)))) ]
+expanded (load_limit to type_depth) = [ LoadLimit (physical to) Limit.TypeDepth ]
+expanded (load_shared to offset) = [ Emit (Mov (physical to) (Mem (address_at to offset))) ]
+expanded (compare_swap base offset from) =
+    [ Emit (Locked LockedOp.CompareSwap Bits64 (address_at base offset) (physical from)) ]
+expanded (jump_unless comparison left right to) =
+    [ Emit (Alu Cmp (physical left) (operand_of right)), Goto (JumpIf (opposite comparison)) to ]
+expanded (jump to) = [ Goto Jump to ]
+expanded (label name) = [ Bind name ]
+expanded (call_procedure name) = [ Refer Call (number_of name) ]
+expanded ret = [ Emit Ret ]
+expanded jump_to_abort = [ Fail ]
+expanded out_of_room = [ Fail ]
+
+abbrev pub before : List Listed → List Listed → List Listed
+before [] rest = rest
+before (first ∷ others) rest = first ∷ before others rest
+
+abbrev pub listed : Code → (rest : List Listed) → List Listed
+listed nothing rest = rest
+listed (emit line) rest = before (expanded line) rest
+listed (first ▸ second) rest = listed first (listed second rest)
+
+-- ## In memory
+
+abbrev pub limit_value : CompilationConfig → Limit → ℕ
+limit_value limits Limit.TypeDepth = limits.max_type_depth
+
+-- `bound` gives the assembler's label for each of a listing's.
+mod _ (limits : CompilationConfig) (bound : Label → Bound) where
+  abbrev pub IsListed : Listed → Fragment
+  IsListed (Emit instruction) = Is instruction
+  IsListed (Refer op index) = RefersToSymbol op (Runtime (Table index))
+  IsListed (FindSettings to) = RefersToSymbol (LoadAddress to) (Runtime Settings)
+  IsListed (LoadLimit to which) = Is (MovAbs to (limit_value limits which))
+  IsListed (FindOverflow to) = RefersToSymbol (LoadAddress to) (Runtime Overflow)
+  IsListed Fail = RefersToSymbol Jump (Runtime Overflow)
+  IsListed (Goto op name) = RefersToLabel op (bound name)
+  IsListed (Bind name) = Binds (bound name)
+
+  abbrev pub AreListed : List Listed → Fragment
+  AreListed [] = Nothing
+  AreListed (first ∷ rest) = IsListed first ▹ AreListed rest
+
+abbrev pub IsListing : CompilationConfig → List Listed → Fragment
+IsListing limits lines at from to =
+    (bound : Label → Bound) × AreListed limits bound lines at from to

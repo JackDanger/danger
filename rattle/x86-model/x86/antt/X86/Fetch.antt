@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Feeding the decoder from memory, and how invalid bytes fault.
+use X86.Base.Address.{Bytes, Bytes-loc}
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Config.Choice.Choice.{
+  endbranchBeforeLength, evexReadAsBound, invalidLengthFree, overlongFetchesNext, overlongFetchesOn,
+  taggedPrefixesCount,
+}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature
+use X86.Decode.Extent.{Parser-step, invalidLength}
+use X86.Decode.Head.{Dialect, maxLength}
+use X86.Decode.Parser.{Parser}
+use X86.Decode.Parser.Parser.{invalid, mayReject, next, reserved, ret, unmodelled}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, addNat, eqBits, eqList, eqNat, false, min, none, some,
+  subNat, suc, true, zero, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Machine.Prog.{Unmodelled}
+use X86.Sem.Access.{fetchCode, locateCode}
+use X86.Sem.ControlFlow.{checkEndbranch}
+use X86.Sem.Fault.{gp, ud}
+use X86.Sem.Physical
+use X86.Sem.Sem.{
+  Sem, anyBool, cpu, maybe, modifyRegs, pure, raise, regs, shows, showsIf, stuck, unlessShown, void,
+  when, whenShown, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Interrupt.{Exception}
+use X86.State.Mode.{Regs-in64BitMode, Regs-mode}
+use X86.State.Regs.{Regs}
+use X86.Std.List
+use X86.Syntax.Instr.{Instr}
+
+-- Move RIP past the next byte. The answer has it, and the bytes fetched so far from its aligned 8
+-- bytes, latest first. They are read at once, and the answer is `none` if those in `held` have
+-- changed. APM 2 7.6.1.
+unfoldable pub nextByte : (held : Bytes) → Sem (Option (Byte × Bytes))
+nextByte held = do
+  a ← locateCode (← regs).rip
+  let block : Bytes = if Physical.aligned a 8 then [] else held
+  bytes ← fetchCode (a ∷ Bytes-loc block)
+  modifyRegs λ r. record r { rip = r.rip + 1 # 64 }
+  let b = List.headD bytes (0 # 8)
+  pure (if List.drop 1 bytes == List.map (λ x. x.1) block then some (b, (a, b) ∷ block) else none)
+
+-- ## Bytes that are not an instruction
+
+-- #UD, after the fault for a missing ENDBR. #NM has the same priority. SDM 3A 7.9, Intel erratum
+-- GNR83.
+unfoldable pub rejectOpcode : {α : Type 0} → Sem α
+rejectOpcode = do
+  checkEndbranch
+  when ((← regs).cr0.ts || (← regs).cr0.em) (maybe (raise Exception.deviceNotAvailable))
+  ud
+
+-- As `rejectOpcode` without #NM, for UD0, UD1 and reserved fields.
+unfoldable pub undefinedOpcode : Sem Unit
+undefinedOpcode = do checkEndbranch; ud
+
+unfoldable pub fetchAhead : (left : Nat) → Sem Unit
+fetchAhead zero = pure tt
+fetchAhead (suc left) = maybe do void (nextByte []); fetchAhead left
+
+-- Up to 32 bytes in all may be fetched, and fault first. SDM 3A 7.9; Intel erratum SPR60.
+unfoldable pub tooLong : {α : Type 0} → Sem α
+tooLong = do
+  if (← shows overlongFetchesOn)
+      then fetchAhead (32 - maxLength)
+      else whenShown overlongFetchesNext (void (nextByte []))
+  whenShown endbranchBeforeLength checkEndbranch
+  gp
+
+unfoldable pub mayBePrefix : (b : Byte) → Bool
+mayBePrefix b =
+    Bits.field b 4 4 == 4
+    || List.contains [ 0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3 ]
+        (Bits.toNat b)
+
+-- No instruction that starts this way is longer: prefixes, 3 bytes of escape and opcode (5 with
+-- VEX, EVEX or XOP), ModRM, SIB and two 4-byte constants. SDM 2A 2.1, APM 3 1.1, APX 3.1.2.
+unfoldable pub longestLength : (seen : List Byte) → Nat
+longestLength seen =
+    let prefixes = List.length (List.takeWhile mayBePrefix seen) in
+    let vector =
+      List.contains [ 0x62, 0x8F, 0xC4 ] (Bits.toNat (List.getD seen prefixes (0 # 8))) in
+    prefixes + (if vector then 5 else 3) + 10
+
+unfoldable pub rejectWithin : {α : Type 0} (mayOverrun : Bool) (left : Nat) → Sem α
+rejectWithin mayOverrun zero = do when mayOverrun (maybe tooLong); rejectOpcode
+rejectWithin mayOverrun (suc left) = do
+  elim (← anyBool) [
+    | false ↦ rejectOpcode
+    | true ↦ do void (nextByte []); rejectWithin mayOverrun left
+  ]
+
+-- The length of invalid bytes is not defined, so fetching may go on and fault first.
+unfoldable pub rejectAny : {α : Type 0} (seen : List Byte) → Sem α
+rejectAny seen =
+    let longest = longestLength seen in
+    rejectWithin (maxLength <ᵇ longest) (min longest maxLength - List.length seen)
+
+-- Fetch what the parser wants, where it knows the length.
+unfoldable pub rejectAfter : {α : Type 0} (seen : List Byte) → Parser Unit → Sem α
+rejectAfter seen (ret _) = rejectOpcode
+rejectAfter seen Parser.tooLong = tooLong
+rejectAfter seen (next k) = do
+  elim (← nextByte []) [ none ↦ rejectOpcode | some x ↦ rejectAfter (seen ++ [ x.0 ]) (k x.0) ]
+rejectAfter seen invalid = rejectAny seen
+rejectAfter seen unmodelled = rejectAny seen
+rejectAfter seen (mayReject _ _) = rejectAny seen
+rejectAfter seen (reserved _ _) = rejectAny seen
+
+unfoldable pub reject : {α : Type 0} (seen : List Byte) → Sem α
+reject seen = do
+  let d : Dialect = record {
+    cpu = (← cpu);
+    mode = Regs-mode (← regs);
+    apxEnabled = false;
+    allSegments = false;
+  }
+  if (← shows invalidLengthFree) then rejectAny seen else do
+    asBound ← showsIf evexReadAsBound (! CpuModel-has d.cpu Feature.avx512f)
+    rejectAfter seen (List.foldl Parser-step (invalidLength d asBound) seen)
+
+-- ## Fetching an instruction
+
+-- With AMD's address tags on, more segment prefixes may count. APM 2 2.5.2, AMD erratum 1453.
+unfoldable pub dialectOf : (r : Regs) → Sem Dialect
+dialectOf r = do
+  allSegments ← if r.efer.uaie && Regs-in64BitMode r then shows taggedPrefixesCount else pure false
+  pure (record {
+    cpu = (← cpu);
+    mode = Regs-mode r;
+    apxEnabled = r.cr4.osxsave && r.xcr0.apx;
+    allSegments = allSegments;
+  })
+
+unfoldable pub within : {α : Type 0} (allowed : Bool) (m : Sem α) → Sem α
+within allowed m = if allowed then m else stuck Unmodelled.instruction
+
+-- Feed the parser bytes, advancing the instruction pointer past each. `none` if the code
+-- changed meanwhile.
+unfoldable pub fetch : (allowed : List Byte → Option Instr → Bool) (seen : List Byte) (held : Bytes)
+    → Parser Instr
+    → Sem (Option Instr)
+fetch allowed seen held (ret i) = within (allowed seen (some i)) (pure (some i))
+fetch allowed seen held unmodelled = stuck Unmodelled.instruction
+fetch allowed seen held Parser.tooLong = within (allowed seen none) tooLong
+fetch allowed seen held invalid = within (allowed seen none) (reject seen)
+fetch allowed seen held (mayReject d rest) = do
+  unlessShown d (within (allowed seen none) (reject seen))
+  fetch allowed seen held rest
+fetch allowed seen held (reserved d rest) = do
+  whenShown d (within (allowed seen none) undefinedOpcode)
+  fetch allowed seen held rest
+fetch allowed seen held (next k) = do
+  elim (← nextByte held) [ none ↦ pure none | some x ↦ fetch allowed (seen ++ [ x.0 ]) x.1 (k x.0) ]

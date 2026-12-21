@@ -1,0 +1,231 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where each value and variable is kept, and how the frame is laid out.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Program use
+    AreBetween, IsPlacement, Placement, Program, is_among, is_silent, is_static, mentions, op_at
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Live use
+    IsLiveness, Item, defines, is_float, is_last, may_jump, may_wait, returns_here, uses, value,
+    variable
+from RattleLanguage.Options use any
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Items that share a life hold the same word whenever both are live.
+pub record Homes : Type 0 where
+  pub is_live : (position : ℕ) → Item → Bool
+  pub life : Item → ℕ
+  pub register : (life : ℕ) → Option ℕ
+  pub slot : (life : ℕ) → Option ℕ  -- bytes above `rsp`
+  pub source : (life : ℕ) → Option ℕ  -- its slot, or where it is saved before a call
+  pub is_reloaded : (call life : ℕ) → Bool
+
+pub record Layout : Type 0 where
+  pub saved : List ℕ  -- the registers that the prologue pushes, in order
+  pub is_framed : Bool
+  pub checks_late : Bool  -- the stack is tested before each call, and not at the start
+  pub size : ℕ  -- below the saved registers
+  pub stack_slots : ℕ
+  pub first : ℕ  -- where the area starts
+  pub may_turn : Bool  -- tests at loops' heads are written again
+
+abbrev pub is_kept : (register : ℕ) → Bool
+is_kept = is_among [ 3, 5, 12, 13 ]
+
+abbrev pub may_hold : (is_float : Bool) (register : ℕ) → Bool
+may_hold true register = leb 16 register && ltb register 30
+may_hold false register = is_kept register || is_among [ 1, 2, 6, 7, 8, 9, 10 ] register
+
+abbrev pub overwrites_rdx : Op → Bool
+overwrites_rdx op = elim op.kind [
+  | Kind.Divide ↦ true
+  | Kind.MultiplyHigh ↦ true
+  | Kind.DivideLong ↦ true
+  | _ ↦ false
+]
+
+abbrev pub is_incoming : Op → Bool
+is_incoming op = elim op.kind [ Kind.Incoming ↦ true | _ ↦ false ]
+
+abbrev pub is_outgoing : Op → Bool
+is_outgoing op = elim op.kind [ Kind.Outgoing ↦ true | _ ↦ false ]
+
+mod _ (program : Program) (homes : Homes) where
+  -- The operation copies a word between two items with one home, so it has nothing to do.
+  abbrev pub stays : (position : ℕ) → Bool
+  stays position =
+      let op = op_at program position in
+      elim op.kind [
+        | Kind.Get ↦ eqb (homes.life (value position)) (homes.life (variable op.c))
+        | Kind.Set ↦
+            not (is_static (op_at program op.a).kind)
+            && eqb (homes.life (value op.a)) (homes.life (variable op.c))
+        | _ ↦ false
+      ]
+
+  -- Writing this life's home doesn't disturb the item.
+  abbrev pub Spares : (life : ℕ) → Item → Type 0
+  Spares life it =
+      ¬ (homes.life it ≡ life)
+      × ((register : ℕ)
+          → homes.register life ≡ some register
+          → ¬ (homes.register (homes.life it) ≡ some register))
+
+  -- It has to outlast the operation.
+  abbrev pub Outlasts : (position : ℕ) → Item → Type 0
+  Outlasts position it =
+      (homes.is_live position it && homes.is_live (suc position) it ≡ true)
+      × (defines program position it ≡ false)
+
+  abbrev pub Occurs : Item → Type 0
+  Occurs it =
+      (position : ℕ) × (homes.is_live position it
+          || defines program position it
+          || uses program position it
+        ≡ true)
+
+  -- Only the words that came in lie between the call, or the start, and this position.
+  abbrev pub IsJustAfter : (call position : ℕ) → Type 0
+  IsJustAfter call position =
+      (call < position)
+      × ((between : ℕ)
+          → call < between
+          → between < position
+          → let op = op_at program between in is_silent op || is_incoming op ≡ true)
+
+  -- The life's word is needed at the call, after it, or for a word that has yet to go out.
+  abbrev pub IsWantedAt : (call life : ℕ) → Type 0
+  IsWantedAt call life =
+      (homes.is_reloaded call life ≡ true)
+      ⊎ ((it : Item) × (homes.life it ≡ life)
+          × ((homes.is_live call it ≡ true)
+              ⊎ ((index : ℕ) × (index < call)
+                  × (uses program index it ≡ true)
+                  × AreBetween program Kind.Outgoing index call)))
+
+  mod _ (layout : Layout) (placement : Placement) where
+    pub record HasHome (it : Item) : Type 0 where
+      pub exists : ¬ ((homes.register (homes.life it) ≡ none) × (homes.slot (homes.life it) ≡ none))
+      pub is_framed :
+          (offset : ℕ) → homes.slot (homes.life it) ≡ some offset → layout.is_framed ≡ true
+
+    pub record AreHomes : Type 0 where
+      pub is_liveness : IsLiveness program homes.is_live
+      pub have_homes : (position : ℕ) (it : Item)
+          → homes.is_live position it || uses program position it ≡ true
+          → HasHome it
+      pub registers : (it : Item) (register : ℕ)
+          → Occurs it
+          → homes.register (homes.life it) ≡ some register
+          → (may_hold (is_float program it) register ≡ true)
+            × (is_kept register ≡ true → is_among layout.saved register ≡ true)
+      pub slots : (life offset : ℕ)
+          → homes.slot life ≡ some offset
+          → (8 * layout.stack_slots ≤ offset) × (offset + 8 ≤ layout.first) × (offset % 8 ≡ 0)
+      pub wide_slots : (it : Item) (offset : ℕ)
+          → Occurs it
+          → is_float program it ≡ true
+          → homes.slot (homes.life it) ≡ some offset
+          → (offset + 16 ≤ layout.first) × ((other : ℕ) → ¬ (homes.slot other ≡ some (offset + 8)))
+      pub sources : (life offset : ℕ)
+          → homes.source life ≡ some offset
+          → (8 * layout.stack_slots ≤ offset) × (offset + 8 ≤ layout.first) × (offset % 8 ≡ 0)
+      pub writes_are_apart : (position offset : ℕ) (new it : Item)
+          → defines program position new ≡ true
+          → homes.is_live position it || uses program position it ≡ true
+          → homes.source (homes.life new) ≡ some offset
+          → homes.source (homes.life it) ≡ some offset
+          → homes.life new ≡ homes.life it
+      pub saves_are_apart : (call life other offset : ℕ)
+          → homes.is_reloaded call life ≡ true
+          → IsWantedAt call other
+          → homes.source life ≡ some offset
+          → homes.source other ≡ some offset
+          → life ≡ other
+      pub slots_are_sources :
+          (life offset : ℕ) → homes.slot life ≡ some offset → homes.source life ≡ some offset
+      pub wide_sources : (it : Item) (offset : ℕ)
+          → Occurs it
+          → is_float program it ≡ true
+          → homes.source (homes.life it) ≡ some offset
+          → (homes.slot (homes.life it) ≡ some offset)
+            × ((other : ℕ) → ¬ (homes.source other ≡ some (offset + 8)))
+      pub writes_spare : (position : ℕ) (new it : Item)
+          → defines program position new ≡ true
+          → stays position ≡ false
+          → Outlasts position it
+          → Spares (homes.life new) it
+      pub divisions_spare : (position : ℕ) (it : Item)
+          → overwrites_rdx (op_at program position) ≡ true
+          → Outlasts position it
+          → ¬ (homes.register (homes.life it) ≡ some 2)
+      pub calls_spare : (position register : ℕ) (it : Item)
+          → (returns_here (op_at program position) ≡ true) × (is_last program position ≡ false)
+          → Outlasts position it
+          → homes.register (homes.life it) ≡ some register
+          → (is_kept register ≡ true) ⊎ (homes.is_reloaded position (homes.life it) ≡ true)
+      pub reloads_spare : (call life position : ℕ) (it : Item)
+          → returns_here (op_at program call) ≡ true
+          → homes.is_reloaded call life ≡ true
+          → IsJustAfter call position
+          → homes.is_live position it ≡ true
+          → Spares life it
+            ⊎ ((homes.life it ≡ life) × ((index : ℕ) → it ≡ value index → index < call))
+      -- The words that come in are moved together.
+      pub arrivals_spare : (call index position : ℕ) (it : Item)
+          → (call < index) × (index < position) × IsJustAfter call position
+          → is_incoming (op_at program index) ≡ true
+          → (homes.is_live position it ≡ true)
+            ⊎ ((it ≡ value position) × (is_incoming (op_at program position) ≡ true))
+          → (it ≡ value index) ⊎ Spares (homes.life (value index)) it
+      pub arrivals_are_new : (call index : ℕ)
+          → call < index
+          → is_incoming (op_at program index) ≡ true
+          → ¬ (homes.is_reloaded call (homes.life (value index)) ≡ true)
+      pub reloads_have_slots : (call life : ℕ)
+          → homes.is_reloaded call life ≡ true
+          → (offset : ℕ) × (homes.source life ≡ some offset)
+            × (layout.is_framed ≡ true)
+            × (it : Item) × Occurs it
+            × (homes.life it ≡ life)
+
+    pub record IsLaidOut : Type 0 where
+      pub is_placement : IsPlacement program.objects placement
+      pub hides_unused : (object : ℕ) → placement.is_hidden object ≡ not (mentions program object)
+      pub may_call : placement.may_call ≡ any returns_here program.ops
+      pub saves_kept :
+          (register : ℕ) → is_among layout.saved register ≡ true → is_kept register ≡ true
+      pub saves_once : length layout.saved ≤ 4
+      pub has_slots : (position : ℕ)
+          → let op = op_at program position in
+            is_outgoing op && eqb op.x 32 ≡ true → op.d < layout.stack_slots
+      pub holds_area :
+          (8 * layout.stack_slots ≤ layout.first)
+          × (layout.first + placement.area ≤ layout.size)
+          × (0 < placement.area → layout.first % 16 ≡ 0)
+      pub is_small :
+          layout.size + 8 * length layout.saved + 8 + 8 * program.stack_parameters < 2 ^ 31
+      pub is_aligned :
+          cond layout.is_framed
+            (eqb ((layout.size + 8 * length layout.saved + 8) % 16) 0)
+            (eqb layout.size 0)
+          ≡ true
+      pub frames_calls : (position : ℕ)
+          → returns_here (op_at program position) ≡ true
+          → may_jump program position ≡ false
+          → layout.is_framed ≡ true
+      pub waits :
+          layout.checks_late ≡ true
+          → layout.size ≤ 3072 × ((position : ℕ) → may_wait program position ≡ true)
+
+    pub record IsAllocated : Type 0 where
+      pub are_homes : AreHomes
+      pub is_laid_out : IsLaidOut

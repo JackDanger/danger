@@ -1,0 +1,172 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One call's tree against another's, from any arguments.
+
+from Prim.Native.Nat use ◌-◌
+from RattleDenotation.Denotation use or_fault, reserving
+from RattleDenotation.Operations use Call, Invocation, Op, Room, for_frame, for_tables, reserve
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, aggregate, to_values
+from RattleMirOptimizer.Proofs.Hiding.Confined use
+    CallsAreConfined, Confined, KeepsArguments, StaysIn, confined_bind, refines_hides
+from RattleMirOptimizer.Proofs.Hiding.Known use value_within, values_within
+from RattleMirOptimizer.Proofs.Hiding.Laws use by_one_step, hides_at, hides_fault, hides_weaken
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    EntersHiding, Hides, IsWithin, Known, KnowsCall, KnowsValue, KnowsValues, SameKnown,
+    both_perform, no_secrets, recalling, source_performs
+from RattleMirOptimizer.Proofs.Hiding.Transitivity use Composes, hides_trans
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Same, Setting
+from RattleTrees.Node use fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node, trigger-bind
+from RattleTrees.Tree use node, pure, root, trigger, ◌>>=◌
+from std.Bool use Bool, false, false≢true, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub record Replaces (setting : Setting) (arguments : List Value) (target source : Code Value)
+    : Type 1 where
+  pub from : (known : Known)
+      → KnowsValues known (to_values arguments)
+      → Hides setting SameKnown (no_secrets known) target source
+
+abbrev pub ConfinedFrom : List Value → Code Value → Type 1
+ConfinedFrom arguments code =
+    (known : Known) → KnowsValues known (to_values arguments) → Confined KnowsValue known code
+
+still_known : (arguments : List Value) (known more : Known)
+    → IsWithin known more
+    → KnowsValues known (to_values arguments)
+    → KnowsValues more (to_values arguments)
+still_known arguments known more within =
+    value_within known more within (aggregate (scalar Ty.unit) 0 (to_values arguments))
+
+mod _ {setting : Setting} {arguments : List Value} where
+  -- The same, once more blocks may be named.
+  later : {t s : Code Value} (known : Known)
+      → Replaces setting arguments t s
+      → KnowsValues known (to_values arguments)
+      → (it : (more : Known) × IsWithin known more) → Hides setting SameKnown (no_secrets it.0) t s
+  later known given h (more, within) = given.from more (still_known arguments known more within h)
+
+  pub source_is : {t s s' : Code Value}
+      → s ≡ s'
+      → Replaces setting arguments t s'
+      → Replaces setting arguments t s
+  source_is p it = record { from = λ known h. hides_at refl p (it.from known h) }
+
+  pub target_is : {t t' s : Code Value}
+      → t ≡ t'
+      → Replaces setting arguments t' s
+      → Replaces setting arguments t s
+  target_is p it = record { from = λ known h. hides_at p refl (it.from known h) }
+
+  pub faulty : {t : Code Value} → Replaces setting arguments t (node fault)
+  faulty = record { from = λ _ _. hides_fault }
+
+  pub by_refining : {t s : Code Value}
+      → CallsAreConfined setting.enters
+      → KeepsArguments setting
+      → ConfinedFrom arguments s
+      → Refines setting Same t s
+      → Replaces setting arguments t s
+  by_refining calls keeps confined it = record {
+    from = λ known h.
+        hides_weaken
+          (λ now _ _ (same, knows, _, _). (same, subst (KnowsValue now.known) (sym same) knows))
+          (refines_hides (no_secrets known) calls keeps it (confined known h));
+  }
+
+  pub in_turn : {first : Setting} {t m s : Code Value}
+      → Composes first setting
+      → Replaces first arguments t m
+      → Replaces setting arguments m s
+      → Replaces setting arguments t s
+  in_turn composes outer inner = record {
+    from = λ known h.
+        let fresh = recalling none known in
+        hides_trans composes
+          (outer.from fresh (values_within known fresh (λ _ p. p) (to_values arguments) h))
+          (inner.from known h);
+  }
+
+  pub both_frames : {t s : Code Value}
+      → Replaces setting arguments t s
+      → Replaces setting arguments (reserving true for_frame t) (reserving true for_frame s)
+  both_frames {t} {s} it = record {
+    from = λ known h. by_one_step (later known it h) (root-node _) (root-node _) λ _ next _.
+        both_perform _ (inl (reserve for_frame)) (λ _. t) (λ _. s) tt
+          λ more _ grows _. next (more, grows.keeps);
+  }
+
+  pub drop_tables : (needed : Bool) {t s : Code Value}
+      → Replaces setting arguments t s
+      → Replaces setting arguments t (reserving needed for_tables s)
+  drop_tables false it = it
+  drop_tables true {s} it = record {
+    from = λ known h. by_one_step (later known it h) refl (root-node _) λ _ _ keeps.
+        source_performs _ _ (reserve for_tables) (λ _. s) refl tt
+          λ more _ grows _. keeps (more, grows.keeps);
+  }
+
+  pub fewer_tables : (is_new is_old : Bool) {t s : Code Value}
+      → (is_new ≡ true → is_old ≡ true)
+      → Replaces setting arguments t s
+      → Replaces setting arguments (reserving is_new for_tables t) (reserving is_old for_tables s)
+  fewer_tables false is_old _ it = drop_tables is_old it
+  fewer_tables true false never _ = absurd (false≢true (never refl))
+  fewer_tables true true {t} {s} _ it = record {
+    from = λ known h. by_one_step (later known it h) (root-node _) (root-node _) λ _ next _.
+        both_perform _ (inl (reserve for_tables)) (λ _. t) (λ _. s) tt
+          λ more _ grows _. next (more, grows.keeps);
+  }
+
+  -- A function may build tables where its source only has a frame.
+  pub any_tables : (new old : Invocation) (is_new is_old : Bool) {t s : Code Value}
+      → ((known : Known) → KnowsCall known new → KnowsValues known (to_values arguments))
+      → Replaces setting arguments t s
+      → EntersHiding setting new old
+          (reserving true for_frame (reserving is_new for_tables t))
+          (reserving true for_frame (reserving is_old for_tables s))
+  any_tables _ _ false is_old has it =
+      inl λ known knows. (both_frames (drop_tables is_old it)).from known (has known knows.0)
+  any_tables _ _ true is_old {t} {s} has it =
+      inr
+        (record {
+          rest = t;
+          own = reserving is_old for_tables s;
+          target_is = refl;
+          source_is = refl;
+        },
+          λ known knows. (drop_tables is_old it).from known (has known knows.0))
+
+  pub after_check : (check : Option (Unit {0})) {t s : Code Value}
+      → Replaces setting arguments t s
+      → Replaces setting arguments (or_fault check >>= λ _. t) (or_fault check >>= λ _. s)
+  after_check none {s} _ = source_is (fault-bind λ _. s) faulty
+  after_check (some _) {t} {s} it =
+      target_is (pure-bind tt λ _. t) (source_is (pure-bind tt λ _. s) it)
+
+mod _ (arguments : List Value) where
+  pub confined_reserving : (needed : Bool) (room : Room) (code : Code Value)
+      → ConfinedFrom arguments code
+      → ConfinedFrom arguments (reserving needed room code)
+  confined_reserving false _ _ it = it
+  confined_reserving true room code it = λ known h.
+      let Asked = λ (_ : Known) (_ : Unit {0}). Unit {0} in
+      let Holds = λ (_ : Known) (t : Code (Unit {0})).
+        (root t ≡ op (inl (reserve room)) pure) ⊎ (root t ≡ ret tt) in
+      let asks : Confined Asked known (trigger (inl (reserve room))) = record {
+        Holds = Holds;
+        start = inl (root-node _);
+        stays = λ now _. elim [
+          | inl p ↦ subst (StaysIn Asked Holds now) (sym p) (tt, λ _ _ _ _. inr (root-node _))
+          | inr p ↦ subst (StaysIn Asked Holds now) (sym p) tt
+        ];
+      } in
+      subst (Confined KnowsValue known)
+        (trigger-bind {E = Op ⊕ Call} (inl (reserve room)) λ _. code)
+        (confined_bind asks λ more _ within _. it more (still_known arguments known more within h))

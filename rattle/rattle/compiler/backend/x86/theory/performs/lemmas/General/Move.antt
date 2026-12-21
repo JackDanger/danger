@@ -1,0 +1,271 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Moves, extensions, lea, cdq, bswap, setcc and cmov.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.parts.specs.Spells use RealMem, RealRm
+from Rattle.parts.specs.Table use FitImm
+from Rattle.x64.specs.Instr use constant, op_instr
+from Rattle.x64.specs.Meaning use meaning, unary
+use Rattle.x64.specs.Operand as O
+from Rattle.x64.specs.Operand use si, sn, ss, sz
+from Rattle.x64.specs.Places use imm_val, imm_width, narrow, put, rm, to_rm
+from Rattle.x64.specs.State use Core
+from Rattle.x64.specs.Values use extend_val, holds, spread_val, swap_val
+from Rattle.x64.types use Coding, Cond, Imm, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, UnaryOp
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use
+    Acts, Sized, W-wide, Whole, bits_of, by_option, bytes_of, low_of, place, sized_i, sized_n,
+    sized_s, sized_w, tmem, whole_s, word_of
+from Rattle.x64_theory.specs.Lemmas.Conds use holds-Known
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use address_of, gives, gpr, to_gpr, to_mem
+from RattleLemmas.Processor use store
+from RattleLemmas.Proofs.Instructions.Running use
+    move_ran, reading0_ran, reading1_ran, reading2_ran, wrote_one
+from RattleLemmas.Proofs.Memory use store_bytes_same_byte
+from RattleLemmas.Proofs.Tests use le_of_leb
+from RattleLemmas.Widths use Width as Wd, bytes, of_bool, w32, w64, w8
+from RattleLemmas.Words use low_part
+from RattleLists.Cases use by_test, not_none, same_some
+from RattleX86Arithmetic.Proofs.Addition use toNat-ofBool-eq-of_bool
+from RattleX86Execution.Proofs.Representation use Represents_gpr_fits, Represents_of_some
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-if, Wp-pure, Wp-regs, Wp-shows
+from RattleX86Instructions.Proofs.Addresses use
+    Represents-IsAddress, Wp-effectiveAddress, Wp-writeMem
+from RattleX86Instructions.Proofs.Operands use Represents-read_fits, Wp-read, Wp-write
+from RattleX86Instructions.Proofs.Registers use
+    IsRegister-ofNumber, IsRegister-rax, IsRegister-rdx, Wp-readGpr
+from RattleX86Words.Proofs.Widths use toNat-zext_at_width
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt, toNat-zext_wider
+from X86.Arith.Scalar use Sign-extend
+from X86.Base.Bits use Bits, ofNat, sext, sshiftRight, toNat, zext
+use X86.Base.Size as Z
+use X86.Insn.General.Arithmetic
+use X86.Insn.General.BitOps
+use X86.Insn.General.CacheInstr
+use X86.Insn.General.Exchange
+use X86.Insn.General.Move
+use X86.Insn.General.PortInstr
+use X86.Insn.General.SegmentInstr
+use X86.Insn.General.Shift
+use X86.Insn.Instr
+from X86.Insn.ReadWrite use
+    Ndd-left, Ndd-write, RegImm-read, RegMem-read, RegMem-write, RegMemImm-read, TwoOperands-left,
+    TwoOperands-readRight, readReg, writeReg
+use X86.Insn.System.FarInstr
+use X86.Insn.System.FlagInstr
+use X86.Insn.System.SystemInstr
+from X86.Std.BitVec use toNat_ofNat
+from native.Bool use leb
+from std.Bool use cond
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub Row : Op → Type 1
+Row op = Acts (meaning op) (Instr.exec (op_instr Coding.Plain op))
+
+pub source_read : (s : Z.Size) (p : Rm) → RegMemImm-read (O.source {s = s} p) ≡ RegMem-read (O.rm p)
+unfolding RegMemImm-read RegMem-read
+source_read s (Rm.Reg r) = refl
+source_read s (Rm.Mem m) = refl
+
+rows : Unit {0}
+unfolding meaning Instr.exec Move.run Arithmetic.run Shift.run Exchange.run BitOps.run FlagInstr.run
+    TwoOperands-left TwoOperands-readRight
+rows = tt
+
+pub mov : (s : Size) (d : Reg) (p : Rm) → d.n < 16 → RealRm p → Row (Op.Mov s d p)
+unfolding rows
+mov s d p hd hp E on c pc r m e h fr x =
+    let t = place (sized_s s) p hp in
+    move_ran (rm (size s) p) (to_gpr d.n) (low_part (size s)) c x λ a y z.
+      rw (source_read (ss s) p) (
+        Wp-bind (
+          Wp-read h fr t y
+            unfold RegMem-write writeReg in
+              W-wide (ss s) (whole_s s) h (IsRegister-ofNumber hd) _
+                (low_of (sized_s s) a (Represents-read_fits h t y)) z))
+
+const_at : (s : Z.Size) (d : Reg) (v : ℕ)
+    → Whole s
+    → d.n < 16
+    → toNat (ofNat (Z.bits s) v) ≡ v % 2 ^ 64
+    → Acts (meaning (Op.Const d v)) (Instr.exec (constant s d v))
+unfolding rows RegMemImm-read RegMem-write writeReg
+const_at s d v u hd q E on c pc r m e h fr x =
+    Wp-bind
+      (Wp-pure _ (W-wide s u h (IsRegister-ofNumber hd) _ q (reading0_ran [ to_gpr d.n ] _ c x)))
+
+pub const : (d : Reg) (v : ℕ) → d.n < 16 → Row (Op.Const d v)
+const d v hd =
+    by_test (leb v 0xffff_ffff)
+      (λ q.
+        rw q
+          (const_at Z.Size.b32 d v (λ a b. refl) hd (toNat_ofNat 32 v ∙ omega (le_of_leb _ _ q))))
+      λ q. rw q (const_at Z.Size.b64 d v (λ a b. refl) hd (toNat_ofNat 64 v))
+
+pub store_reg : (w : Width) (a : Mem) (g : Reg) → g.n < 16 → RealMem a → Row (Op.Store w a g)
+unfolding rows RegImm-read readReg
+store_reg w a g hg ha E on c pc r m e h fr x =
+    move_ran (gpr g.n) (to_mem a (bytes (width w))) (low_part (width w)) c x λ v y z. Wp-bind (
+      Wp-readGpr (sz w) h (IsRegister-ofNumber hg) refl (
+        Wp-writeMem (sz w) h fr (Represents-IsAddress h (tmem a ha)) (bytes_of (sized_w w)) _
+          (rw (low_of (sized_w w) _ (Represents_gpr_fits h g.n hg), same_some y) z) λ _ k. k))
+
+store_imm_val : (i : Imm)
+    → FitImm i
+    → (c : Core) (a : ℕ)
+    → store c (bytes (imm_width i)) a (toNat (O.imm i))
+      ≡ store c (bytes (imm_width i)) a (imm_val i)
+store_imm_val (Imm.I8 n) h c a =
+    rw (toNat_ofNat 8 n, store_bytes_same_byte c.mem a (n % 2 ^ 8) n omega)
+store_imm_val (Imm.I64 z) h c a = ap (store c 8 a) (toNat_ofNat 64 _)
+store_imm_val (Imm.I16 n) h c a = ap (store c 2 a) (toNat-ofNat_of_lt 16 n h)
+store_imm_val (Imm.I32 n) h c a = ap (store c 4 a) (toNat-ofNat_of_lt 32 n h)
+
+pub store_imm : (a : Mem) (i : Imm) → FitImm i → RealMem a → Row (Op.StoreImm a i)
+unfolding rows RegImm-read
+store_imm a i hi ha E on c pc r m e h fr x =
+    let p = to_mem a (bytes (imm_width i)) in
+    Wp-bind (
+      Wp-pure _ (
+        Wp-writeMem (si i) h fr (Represents-IsAddress h (tmem a ha)) (bytes_of (sized_i i)) _
+          (store_imm_val i hi c _ ∙ wrote_one c.gpr p (imm_val i) [] c (reading0_ran [ p ] _ c x))
+          λ _ k. k))
+
+zext_of : (n : Narrow) (x : Bits (Z.bits (Z.Size32Down-size (sn n)))) → toNat (zext 32 x) ≡ toNat x
+zext_of Narrow.N8 x = toNat-zext_wider 32 x omega
+zext_of Narrow.N16 x = toNat-zext_wider 32 x omega
+
+pub movzx : (n : Narrow) (d : Reg) (p : Rm) → d.n < 16 → RealRm p → Row (Op.Movzx n d p)
+unfolding rows Sign-extend
+movzx n d p hd hp E on c pc r m e h fr x =
+    let t = place (sized_n n) p hp in
+    move_ran (rm (narrow n) p) (to_gpr d.n) (low_part (narrow n)) c x λ a y z. Wp-bind (
+      Wp-read h fr t y (
+        W-wide Z.Size.b32 (λ _ _. refl) h (IsRegister-ofNumber hd) _
+          (zext_of n _ ∙ low_of (sized_n n) a (Represents-read_fits h t y)) z))
+
+extend_at : {s t : Z.Size} {w v : Wd}
+    → Sized s w
+    → Sized t v
+    → (a : ℕ) → toNat (sext (Z.bits t) (ofNat (Z.bits s) a)) ≡ extend_val w v a
+unfolding extend_val
+extend_at y z a = rw (bits_of y, bits_of z)
+
+extend_of : {s t : Z.Size} {w v : Wd}
+    → Sized s w
+    → Sized t v
+    → (a : ℕ) → toNat (sext (Z.bits t) (ofNat (Z.bits s) a)) ≡ extend_val w v (low_part w a)
+extend_of y z a = rw (← word_of y a) (extend_at y z _)
+
+pub movsx :
+    (n : Narrow) (s : Size) (d : Reg) (p : Rm) → d.n < 16 → RealRm p → Row (Op.Movsx n s d p)
+unfolding rows Sign-extend
+movsx n s d p hd hp E on c pc r m e h fr x = move_ran (rm (narrow n) p) (to_gpr d.n) _ c x λ a y z.
+    Wp-bind (
+      Wp-read h fr (place (sized_n n) p hp) y (
+        W-wide (ss s) (whole_s s) h (IsRegister-ofNumber hd) _ (extend_of (sized_n n) (sized_s s) a)
+          z))
+
+pub movsxd : (d : Reg) (p : Rm) → d.n < 16 → RealRm p → Row (Op.Movsxd d p)
+unfolding rows Sign-extend
+movsxd d p hd hp E on c pc r m e h fr x =
+    move_ran (rm w32 p) (to_gpr d.n) (λ a. extend_val w32 w64 (low_part w32 a)) c x
+      λ a y z. Wp-bind (
+        Wp-read h fr (place Sized.s32 p hp) y (
+          W-wide Z.Size.b64 (λ _ _. refl) h (IsRegister-ofNumber hd) _
+            (extend_of Sized.s32 Sized.s64 a) z))
+
+pub lea : (s : Size) (d : Reg) (a : Mem) → d.n < 16 → RealMem a → Row (Op.Lea s d a)
+unfolding rows
+lea s d a hd ha E on c pc r m e h fr x =
+    move_ran (address_of a) (to_gpr d.n) (low_part (size s)) c x λ v y z. Wp-bind (
+      Wp-effectiveAddress _ (
+        W-wide (ss s) (whole_s s) h (IsRegister-ofNumber hd) _
+          (toNat-zext_at_width (size s) (bits_of (sized_s s)) _
+            ∙ ap (low_part (size s)) ((tmem a ha).offset r c.gpr h.gpr ∙ same_some y))
+          z))
+
+pub prefetch : (a : Mem) → Row (Op.Prefetch a)
+unfolding rows CacheInstr.run SystemInstr.run FlagInstr.run SegmentInstr.run FarInstr.run
+    PortInstr.run
+prefetch a E on c pc r m e h fr x =
+    reading1_ran (address_of a) [] (λ v f. some ([], f)) c x
+      λ v y z. Wp-pure tt (Represents_of_some z h)
+
+spread_of : {s : Z.Size} {w : Wd}
+    → Sized s w
+    → (a : ℕ) → toNat (sshiftRight (ofNat (Z.bits s) a) (Z.bits s)) ≡ spread_val w (low_part w a)
+unfolding spread_val
+spread_of z a = rw (← word_of z a, bits_of z)
+
+pub cdq : (s : Size) → Row (Op.Cdq s)
+unfolding rows
+cdq s E on c pc r m e h fr x =
+    move_ran (gpr 0) (to_gpr 2) (λ a. spread_val (size s) (low_part (size s) a)) c x
+      λ a y z. Wp-bind (
+        Wp-readGpr (ss s) h IsRegister-rax (same_some y)
+          (W-wide (ss s) (whole_s s) h IsRegister-rdx _ (spread_of (sized_s s) a) z))
+
+pub bswap32 : (d : Reg) → d.n < 16 → Row (Op.Unary UnaryOp.Swap Width.W32 (Rm.Reg d))
+unfolding rows swap_val
+bswap32 d hd E on c pc r m e h fr x =
+    reading1_ran (gpr d.n) [ to_gpr d.n ] (unary UnaryOp.Swap w32) c x λ a y z. Wp-bind (
+      Wp-readGpr Z.Size.b32 h (IsRegister-ofNumber hd) (same_some y)
+        (W-wide Z.Size.b32 (λ _ _. refl) h (IsRegister-ofNumber hd) _ refl z))
+
+pub bswap64 : (d : Reg) → d.n < 16 → Row (Op.Unary UnaryOp.Swap Width.W64 (Rm.Reg d))
+unfolding rows swap_val
+bswap64 d hd E on c pc r m e h fr x =
+    reading1_ran (gpr d.n) [ to_gpr d.n ] (unary UnaryOp.Swap w64) c x λ a y z. Wp-bind (
+      Wp-readGpr Z.Size.b64 h (IsRegister-ofNumber hd) (same_some y)
+        (W-wide Z.Size.b64 (λ _ _. refl) h (IsRegister-ofNumber hd) _ refl z))
+
+pub set : (k : Cond) (p : Rm) → RealRm p → Row (Op.Set k p)
+unfolding rows
+set k p hp E on c pc r m e h fr x =
+    reading1_ran (rm w8 p) [ to_rm w8 p ] (λ a f. holds k f >>= λ t. gives (put w8 a (of_bool t)) f)
+      c x
+      λ a y z.
+        by_option (holds k c.flags) (λ i. absurd (not_none (rw i at z)))
+          λ t i. Wp-bind (Wp-regs (
+              Wp-write h fr (place Sized.s8 p hp) _ y
+                (rw (holds-Known k h.flags i, toNat-ofBool-eq-of_bool w8 t)
+                  (wrote_one c.gpr (to_rm w8 p) (put w8 a (of_bool t)) [] c (rw i at z)))
+                λ _ _ l _. l))
+
+pub cmov : (k : Cond) (s : Size) (d : Reg) (p : Rm) → d.n < 16 → RealRm p → Row (Op.Cmov k s d p)
+unfolding rows Ndd-left Ndd-write
+cmov k s d p hd hp E on c pc r m e h fr x =
+    let l = place (sized_s s) p hp in
+    let old = low_of (sized_s s) _ (Represents_gpr_fits h d.n hd) in
+    reading2_ran (gpr d.n) (rm (size s) p) [ to_gpr d.n ]
+      (λ a b f. holds k f >>= λ t. gives (low_part (size s) (cond t b a)) f) c x
+      λ a b y o z.
+        by_option (holds k c.flags) (λ i. absurd (not_none (rw i at z)))
+          λ t i. Wp-bind (Wp-regs (
+              by_test t
+                (λ n. rw (holds-Known k h.flags i ∙ n) (
+                  Wp-bind (
+                    Wp-pure _ (
+                      Wp-bind (
+                        Wp-readGpr (ss s) h (IsRegister-ofNumber hd) refl (
+                          Wp-bind (
+                            Wp-read h fr l o (
+                              W-wide (ss s) (whole_s s) h (IsRegister-ofNumber hd) _
+                                (low_of (sized_s s) b (Represents-read_fits h l o))
+                                (rw (i, n) at z)))))))))
+                λ n.
+                  let kept =
+                    W-wide (ss s) (whole_s s) h (IsRegister-ofNumber hd) _ old
+                      (rw (i, n, ← same_some y) at z) in
+                  rw (holds-Known k h.flags i ∙ n) (
+                    Wp-bind (
+                      Wp-shows _ λ skip. Wp-bind (
+                        Wp-readGpr (ss s) h (IsRegister-ofNumber hd) refl (
+                          Wp-bind
+                            (Wp-if skip (λ _. Wp-pure _ kept) λ _. Wp-read h fr l o kept)))))))

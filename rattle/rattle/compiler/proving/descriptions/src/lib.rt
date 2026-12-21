@@ -1,0 +1,207 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes each item's header in antt, much as its source has it. This is trusted.
+//!
+//! ```text
+//! pub fn best<T: Score>(x: &T) -> u8 ensures { result ≡ T-Score.value x.now }
+//!
+//! for_type true λ T-type. for_bound true (record { bound = Score T-type; .. }) λ T-Score-witness T-Score.
+//!   function (record {
+//!     signature = record { parameters = [ shared (of_call 0) T-type ]; result = unsigned u8; .. };
+//!     triple = record { ensures = λ _ this-call x result. result ≡ T-Score.value x.now; .. };
+//!     total_if = spec-total_if ..; ..
+//!   })
+//! ```
+//!
+//! `logic/generated`'s `Source` says what those words mean. `compiler/proving/statements` makes the contracts that
+//! proofs use, and antt checks that each is what its description means.
+//!
+//! A function that parses with antt says `panics_only_if { AnttMayPanic }`, since antt may abort.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod assembly;
+mod built_in;
+mod claims;
+mod clauses;
+mod code;
+mod contents;
+mod data;
+mod functions;
+mod futures;
+mod generics;
+mod implicit;
+mod modules;
+mod named;
+mod namesakes;
+mod outlives;
+mod positions;
+mod terms;
+mod traits;
+mod values;
+mod witnesses;
+mod writing;
+
+use antt::{Import, Location, Snippet, Term};
+pub use assembly::{AsmFunction, AsmType, assembly_library, state_assembly, struct_part};
+use base::{ItemId, ItemPath, Name, Span};
+pub use claims::{Claim, Definition, Described, Kind, Pick, describe_crate};
+pub use clauses::misread::type_after;
+pub use data::rings::InRing;
+pub use functions::variables_of;
+pub use futures::{bound_name, family_paths, has_definitions, life_paths, over_generics};
+pub use generics::rules::rules_of;
+use limits::Limit;
+pub use modules::{module_for_clauses, module_of_claims, module_of_definitions};
+pub use positions::{fields_as_written, terms_around, texts_of};
+use std::collections::{BTreeMap, BTreeSet};
+pub use terms::{library, name_of, word};
+use types::ItemRef;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Two things would have one name in a clause.
+    AmbiguousName,
+    /// A clause, a mark or a ghost member has no place in the description.
+    NoPlace,
+    NotDescribedYet,
+    AtSearchLimit,
+    Reached(Limit),
+    /// See `clauses/misread.rt` for these two.
+    LastValueTooEarly,
+    SingleTuple,
+    SignedParameter,
+    /// See `clauses/triples.rt`.
+    MoreThanTriple,
+    /// See `code.rt`.
+    FamilyMembersInDyn,
+    /// See `namesakes.rt`.
+    Namesakes,
+    /// See `positions.rt` for these four.
+    MisplacedBinder,
+    /// In a model's function.
+    MisplacedField,
+    /// In a use of that type's variant.
+    MisplacedFieldOf(ItemId, usize),
+    PrivateFieldFirst,
+}
+
+impl From<Limit> for Error {
+    fn from(limit: Limit) -> Error {
+        Error::Reached(limit)
+    }
+}
+
+/// One item, with its source.
+#[derive(Clone, Copy)]
+pub struct Written<'a> {
+    pub item: ItemRef<'a>,
+    pub syntax: syntax::Item<'a>,
+    pub file: u32,
+    /// The crate's `#![total]` and `#![never_panics]`, and what its dialect implies.
+    pub crate_is_total: bool,
+    pub crate_never_panics: bool,
+    pub crate_is_unconfined: bool,
+    /// The ghost members that the crate's `specs/Impls.antt` gives.
+    pub specified: &'a BTreeSet<Name>,
+    pub choices: &'a Choices,
+    /// Those of the whole crate.
+    pub imports: &'a [Import],
+}
+
+/// These aren't trusted. Only `alive` changes what a header means, by a condition that `main` always meets.
+#[derive(Drop)]
+pub struct Choices {
+    /// The lifetimes that a caller picks for each call, and not along with the types.
+    pub late_lifetimes: BTreeMap<ItemId, Vec<usize>>,
+    /// The others, and the types, that it doesn't assume to last through the call, by name. Nothing checks
+    /// these against `#[may_dangle]`, since a function with a proof only promises more by them.
+    pub dangling_lifetimes: BTreeMap<ItemId, Vec<String>>,
+    /// The bounds whose methods it doesn't assume, by name.
+    pub idle_bounds: BTreeMap<ItemId, Vec<String>>,
+    /// The module that has an enum's constructors.
+    pub constructors: BTreeMap<ItemId, ItemPath>,
+    /// The ghost members of each trait that the crate implements. antt refuses a wrong list.
+    pub ghosts: BTreeMap<ItemId, Vec<Name>>,
+    /// Those of them that have no default. No proof can give another, whatever this says.
+    pub required: BTreeMap<ItemId, Vec<Name>>,
+    /// The variables that a trait's record of members takes, or an impl's derived or owed members, or a
+    /// type's kept invariants. Each comes with its fields, if it is a bound.
+    pub derived: BTreeMap<ItemId, Vec<(String, Vec<String>)>>,
+    /// The derived drops that end and panic as their fields do, each with whether it keeps its marks too.
+    pub by_fields: BTreeMap<ItemId, bool>,
+    /// The members that a method's default body has at their defaults. Its trait is in `ghosts` too. An impl
+    /// that inherits the body still has to meet the whole clause, at its own members.
+    pub relied_defaults: BTreeMap<ItemId, Vec<Name>>,
+    /// The functions whose contracts other crates can cite.
+    pub exported: BTreeSet<ItemId>,
+    /// The types whose values are their whole models. Any type may be one, as equal models have equal fields.
+    pub unseen: BTreeSet<ItemId>,
+    /// The thread locals that a total call needs alive. A longer list only keeps destructors from calling it.
+    pub alive: BTreeMap<ItemId, Vec<types::FullName>>,
+    /// The word for each function's allowance, if it has one. That does add to what it promises, but
+    /// only for a function that is proved. Nothing checks it against the crate's table.
+    pub allowances: BTreeMap<ItemId, Name>,
+    /// The recursive types whose values are data types.
+    pub rings: BTreeMap<ItemId, InRing>,
+    /// Those, and the types with a model that recur through another. Other crates need this list.
+    pub in_rings: BTreeSet<ItemId>,
+}
+
+impl<'a> Written<'a> {
+    pub fn location(&self) -> Location {
+        Location::new(self.file, Span::new(self.syntax.span().start(), 0))
+    }
+
+    /// Its first line is at column 0 wherever it is in the file, so it means what its text alone does.
+    fn snippet(&self, text: syntax::Term<'_>) -> Term {
+        self.seeing_constants(text.as_str(), self.snippet_over_types(text))
+    }
+
+    /// The same, where no const parameter is in scope.
+    fn snippet_over_types(&self, text: syntax::Term<'_>) -> Term {
+        let snippet = Snippet::new(text.as_str(), 0, Location::new(self.file, text.span()));
+        Term::Snippet(snippet.naming_level(self.level()))
+    }
+
+    fn seeing_constants(&self, text: &str, snippet: Term) -> Term {
+        drafts::seeing_constants(self.item.get().generics(), text, snippet)
+    }
+
+    fn level(&self) -> Option<&'a str> {
+        self.item.get().generics().level().map(|it| it.as_str())
+    }
+
+    fn has_mark(&self, name: &str) -> bool {
+        has_attribute(self.syntax.attributes(), name)
+    }
+
+    /// A foreign function claims only what is written on it.
+    fn inherits(&self) -> bool {
+        !self.item.get().is_foreign_function()
+    }
+
+    fn is_total(&self) -> bool {
+        self.has_mark("total")
+            || self.inherits() && self.crate_is_total && !self.has_mark("partial")
+    }
+
+    /// An inherited method gets each mark on its own, so it may end and yet panic.
+    fn never_panics(&self) -> bool {
+        let items = self.item.items().get();
+        self.is_total() && items.inherited_default(self.item.id()).is_none()
+            || self.inherits() && self.crate_never_panics
+            || self.has_mark("never_panics")
+    }
+}
+
+fn has_attribute<'a>(attributes: syntax::List<'a, syntax::Attribute<'a>>, name: &str) -> bool {
+    for index in 0..attributes.len() {
+        if attributes.element(index).name().as_str() == name {
+            return true;
+        }
+    }
+    false
+}

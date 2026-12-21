@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- System instructions that user code may be allowed to run, and RSM. No modelled state has tracing
+-- or system management mode.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Base.Size.{Size16Up-bits, Size16Up-size, Size32Up, Size32Up-size, bits as Size-bits}
+use X86.Base.Size.Size.{b32, b64}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.Choice.Choice.{rdpruSetsFlags, rsmChecksLevel, smswFreesUpperHalf, wrpkruKeepsBuffer}
+use X86.Config.Config.{
+  CpuModel, CpuModel-addressLeaf, CpuModel-asReported, CpuModel-has, CpuModel-reports,
+}
+use X86.Config.Feature
+use X86.Config.Feature.{cacheCounters, hypervisor, northbridgeCounters, perfctrCore}
+use X86.Config.Quirk.{CpuModel-hasQuirk}
+use X86.Config.Quirk.Quirk.{amdRegisters, failedRdrandUndefined}
+use X86.Init.{
+  Bool, Nat, Option, [], addBits, addNat, eqBits, eqNat, false, min, none, some, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌+◌, ◌==◌, ◌>>>◌, ◌||◌,
+}
+use X86.Insn.General.SegmentInstr.{RegMem16-write, RegMem16-writeSelector}
+use X86.Insn.ReadWrite.{RegImm-read, RegMem-read, readGpr, storeInTwo, writeEdxEax, writeGpr}
+use X86.Insn.System.Cpuid.{cpuidLeaf}
+use X86.Machine.Memory.{Fence}
+use X86.Machine.Request.{PlatformReq}
+use X86.Msr.IntelMsr
+use X86.Msr.IntelMsr.{CpuModel-hidesCounters, CpuModel-listsIntelCounter}
+use X86.Msr.Msr
+use X86.Msr.MsrRule
+use X86.Msr.MsrSwitch
+use X86.Msr.PlatformMsr
+use X86.Msr.TscMsr
+use X86.Msr.TscMsr.{TscMsr}
+use X86.Sem.Access.{fence, load, locateLinear, serialize}
+use X86.Sem.Fault.{gp, gpIf, mayGpIf, requireCpl0, requireTsc, ud, udIf, udIn8086Mode}
+use X86.Sem.Registers.{gpr, setGpr, setOnlyFlag}
+use X86.Sem.Sem.{
+  Sem, anyBits, anyBool, askPlatform, cpu, maybe, modifyRegs, onFault, pure, quirk, raise, regs,
+  showsIf, undefinedResult, unlessShown, void, when, whenShown, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Control.{Cr0-toBits, Flag}
+use X86.State.Interrupt.{Exception-isNestedPageFault}
+use X86.State.Mode.{Regs-addressWidth, Regs-in64BitMode, Regs-inUserMode}
+use X86.State.Regs
+use X86.State.Regs.Gpr.{rax, rbx, rcx, rdx}
+use X86.State.Segment.{TableRegister, ring0}
+use X86.State.Translation.{AccessKind, Privilege}
+use X86.Std.Option
+use X86.Syntax.Operand.{Address, RegImm}
+use X86.Syntax.System.{RandomOp, SystemInstr}
+use X86.Syntax.System.SystemInstr.{
+  cpuid, ptwrite, random, rdpid, rdpkru, rdpmc, rdpru, rdtsc, rdtscp, rsm, sgdt, sidt, sldt, smsw,
+  str, urdmsr, uwrmsr, wrpkru,
+}
+
+-- Six core counters, four northbridge, six cache, then the other northbridge ones. APM 3 RDPMC.
+unfoldable pub CpuModel-hasAmdCounter : (c : CpuModel) (i : Nat) → Bool
+CpuModel-hasAmdCounter c i =
+    if i <ᵇ 6 then i <ᵇ 4 || CpuModel-has c perfctrCore
+    else if i <ᵇ 16 then CpuModel-has c (if i <ᵇ 10 then northbridgeCounters else cacheCounters)
+    else i <ᵇ 12 + min 16 (Bits.field (c.cpuid 0x80000022 0).ebx 10 6)
+
+unfoldable pub readTsc : Sem Unit
+readTsc = do writeEdxEax (← TscMsr.read TscMsr.tsc)
+
+-- For user code the MSR that lists Intel's metrics is not consulted.
+unfoldable pub listsMetrics : (index : Bits 32) → Sem Bool
+listsMetrics index = do
+  if index != 0x20000000 # 32 || Regs-inUserMode (← regs)
+      then pure false
+      else PlatformMsr.hasMetrics
+
+-- CPUID does not list Intel's metrics, kind 2000H, or say which of AMD's counters are hidden or
+-- withheld by a hypervisor.
+unfoldable pub checkCounter : (index : Bits 32) → Sem Unit
+checkCounter index = do
+  c ← cpu
+  let amd = CpuModel-hasQuirk c amdRegisters
+  let kind = Bits.field index 16 16
+  listed ←
+      if amd
+      then pure (
+          CpuModel-hasAmdCounter (CpuModel-asReported c) (Bits.toNat index)
+          && ! CpuModel-has c hypervisor)
+      else do
+        pure (CpuModel-listsIntelCounter c kind (Bits.field index 0 16) || (← listsMetrics index))
+  let mayExist = if amd then CpuModel-hasAmdCounter c (Bits.toNat index) else kind == 0x2000
+  if CpuModel-hidesCounters c || mayExist then mayGpIf (! listed) else gpIf (! listed)
+
+unfoldable pub readCounter : (index : Bits 32) → Sem (Bits 64)
+readCounter index = do
+  checkCounter index
+  c ← cpu
+  let kind = Bits.field index 16 16
+  if CpuModel-hasQuirk c amdRegisters || ! CpuModel-listsIntelCounter c kind (Bits.field index 0 16)
+      then anyBits 64
+      else MsrRule.observe (IntelMsr.counterRule c kind) none
+
+unfoldable pub RandomOp-result : (n : Nat) → RandomOp → Option (Bits 64) → Sem (Bits n)
+RandomOp-result n _ (some v) = pure (Bits.zext n v)
+RandomOp-result n RandomOp.rdrand none = do
+  if (← quirk failedRdrandUndefined)
+      then do pure ((← undefinedResult ChipResult.failedRandom n) [])
+      else pure (0 # n)
+RandomOp-result n RandomOp.rdseed none = pure (0 # n)
+
+-- CR4.UMIP hides system registers from user code.
+unfoldable pub checkUmip : Sem Unit
+checkUmip = do when (← regs).cr4.umip requireCpl0
+
+-- The checks of SLDT and STR.
+unfoldable pub selectorVisible : Sem Unit
+selectorVisible = do udIn8086Mode; checkUmip
+
+unfoldable pub machineStatusWord : Sem (Bits 64)
+machineStatusWord = do
+  r ← regs
+  if (← showsIf smswFreesUpperHalf (! Regs-in64BitMode r))
+      then do pure (Bits.splice (Cr0-toBits r.cr0) 16 (← anyBits 16))
+      else pure (Cr0-toBits r.cr0)
+
+unfoldable pub writeTableRegister : (a : Address) (t : TableRegister) → Sem Unit
+writeTableRegister a t = do
+  storeInTwo false a t.limit
+      (Bits.zext (Size-bits (Size32Up-size (Regs-addressWidth (← regs)))) t.base)
+
+unfoldable pub userMsrIndex : (index : RegImm b64) → Sem (Bits 64)
+userMsrIndex index = do udIf (! Regs.userMsrsEnabled (← regs)); RegImm-read index
+
+-- The bitmap has one bit for reading each of the first 4000H registers, then one for writing.
+-- A fault on the bitmap may become #GP, since the register may be checked first.
+unfoldable pub grantedMsr : (index : Bits 64) (writes : Bool) → Sem (Bits 32)
+grantedMsr index writes = do
+  gpIf (index >>> 14 != 0 # 64)
+  r ← regs
+  let la = (r.userMsrCtl &&& ~~~ 1 # 64) + (Bits.setBit index 14 writes >>> 3)
+  loc ←
+      onFault
+        (locateLinear r la 1
+          (record { kind = AccessKind.read; privilege = Privilege.implicit; width = Size32Up.b64 })
+          gp)
+        λ e. do mayGpIf (! Exception-isNestedPageFault e); raise e
+  gpIf (! Bits.bit (← load 8 loc) (Bits.field index 0 3))
+  pure (Bits.zext 32 index)
+
+unfoldable pub userMsr : (index : RegImm b64) (writes : Bool) → Sem (Bits 32)
+userMsr index writes = do grantedMsr (← userMsrIndex index) writes
+
+unfoldable pub requireUserWritable : (index : Bits 32) → Sem Unit
+requireUserWritable index = gpIf (Bits.toNat index != IntelMsr.uarchMiscCtl)
+
+-- A hypervisor that emulates UMIP cannot stop SMSW.
+abbrev pub requireSmsw : Sem Unit
+requireSmsw = do if CpuModel-has (← cpu) hypervisor then maybe checkUmip else checkUmip
+
+-- VMware may show user code its clocks as counters from 10000H.
+unfoldable pub requirePmc : Sem Unit
+requirePmc = do
+  let clock = CpuModel-has (← cpu) hypervisor && (← readGpr b32 rcx) >>> 2 == 0x4000 # 32
+  when (! (← regs).cr4.pce) (if clock then maybe requireCpl0 else requireCpl0)
+
+unfoldable pub run : SystemInstr → Sem Unit
+run cpuid = do
+  when ((← regs).cpl != ring0) do gpIf (← MsrSwitch.anyApplies MsrSwitch.kernelOnlyCpuid)
+  x ← cpuidLeaf (Bits.toNat (← readGpr b32 rax)) (Bits.toNat (← readGpr b32 rcx))
+  serialize
+  writeGpr b32 rax x.eax
+  writeGpr b32 rbx x.ebx
+  writeGpr b32 rcx x.ecx
+  writeGpr b32 rdx x.edx
+run rdtsc = do requireTsc; readTsc
+run rdtscp = do requireTsc; fence Fence.lfence; readTsc; writeGpr b32 rcx (← regs).tscAux
+run rdpmc = do requirePmc; writeEdxEax (← readCounter (← readGpr b32 rcx))
+run rdpru = do
+  r ← regs
+  udIf (r.cr4.tsd && r.cpl != ring0)
+  c ← cpu
+  let beyond =
+      CpuModel-reports c Feature.rdpru
+      && Bits.ult ((CpuModel-addressLeaf c).edx >>> 16) (← readGpr b32 rcx)
+  writeEdxEax (← if beyond then pure (0 # 64) else anyBits 64)
+  whenShown rdpruSetsFlags do setOnlyFlag Flag.cf (← anyBool)
+run rdpkru = do
+  udIf (! (← regs).cr4.pke)
+  gpIf ((← readGpr b32 rcx) != 0 # 32)
+  writeEdxEax (Bits.zext 64 (← regs).pkru)
+run wrpkru = do
+  udIf (! (← regs).cr4.pke)
+  gpIf ((← readGpr b32 rcx) != 0 # 32 || (← readGpr b32 rdx) != 0 # 32)
+  v ← readGpr b32 rax
+  modifyRegs λ r. record r { pkru = v }
+  unlessShown wrpkruKeepsBuffer (fence Fence.drain)
+run (rdpid dst) = do writeGpr b32 dst (← regs).tscAux
+run (random op size dst) = do  -- RDRAND RDSEED
+  draw ← askPlatform PlatformReq.random
+  writeGpr (Size16Up-size size) dst (← RandomOp-result (Size16Up-bits size) op draw)
+  setOnlyFlag Flag.cf (Option.isSome draw)
+run (smsw dst) = do requireSmsw; RegMem16-write (← machineStatusWord) dst
+run (sgdt _ a) = do checkUmip; writeTableRegister a (← regs).gdtr
+run (sidt _ a) = do checkUmip; writeTableRegister a (← regs).idtr
+run (sldt dst) = do selectorVisible; RegMem16-writeSelector dst (← regs).ldtr.selector
+run (str dst) = do selectorVisible; RegMem16-writeSelector dst (← regs).tr.selector
+run (urdmsr dst index) = do setGpr dst (← Msr.read (Msr.ofIndex (← userMsr index false)))
+run (uwrmsr index src) = do
+  n ← userMsr index true
+  requireUserWritable n
+  Msr.write (Msr.ofIndex n) (← gpr src)
+run (ptwrite _ src) = void (RegMem-read src)
+run rsm = do whenShown rsmChecksLevel requireCpl0; ud

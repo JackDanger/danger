@@ -1,0 +1,498 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writing out what exits release.
+//!
+//! An exit gets its own copy of its tail, and so its own goals, unless the copies would add up to
+//! many drops. Such a tail is written once, at the end of its scope, and exits jump into it:
+//!
+//! ```text
+//! 'done: {
+//!     'a: {
+//!         'b: {
+//!             a = f(); if p { result = 1; break 'a }
+//!             b = g(); if q { result = 2; break 'b }
+//!             release b; release a; break 'done
+//!         }
+//!         release b
+//!         break 'a
+//!     }
+//!     release a
+//!     return result
+//! }
+//! ```
+//!
+//! What is full at only some of those exits then gets a flag, as at any other join.
+
+ghost { from Rattle.elaborate.specs.Internal.Drafting use Edits, HasAny, HasOp, HasValue, IsWhole };
+ghost { from Rattle.elaborate.specs.Internal.Ends use op_terms, ty_end, value_terms };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::draft::balance::{Mark, mark};
+use crate::draft::rewriting::Rewrite;
+use crate::draft::tails::{Tail, TailId};
+use crate::draft::{Draft, Kind, Level, NO_TARGET, ScopeId, kind_of};
+use crate::op::{Name, Op, Rvalue, Value};
+use crate::place::{Place, Use};
+use crate::walk::end_of;
+use base::Span;
+use base::checked::to_u32;
+use limits::MAX_REPEATED_DROPS;
+use types::Ty;
+
+/// The cost of a release that drops nothing, but ends a variable's loans.
+pub(crate) const NOTE_COST: u64 = 1;
+
+pub(crate) const DROP_COST: u64 = 16;
+
+/// How one tail is used.
+#[derive(Clone, Copy)]
+struct Usage {
+    /// The first tail from here on whose release costs anything.
+    start: Option<TailId>,
+    /// With that of the rest.
+    cost: u64,
+    /// How many exits pass it.
+    exits: u64,
+    /// How many exits and shared tails lead to it without passing another of those.
+    ways: u64,
+    /// The block that it is written after, while that is open.
+    block: Option<usize>,
+}
+
+const UNUSED: Usage = Usage {
+    start: None,
+    cost: 0,
+    exits: 0,
+    ways: 0,
+    block: None,
+};
+
+#[derive(Clone, Copy)]
+enum Role {
+    Drafted(Kind),
+    /// The block that takes a scope's own end past its shared tails.
+    Done,
+    Before(TailId),
+}
+
+/// A statement that isn't closed yet.
+#[derive(Clone, Copy)]
+struct Open {
+    role: Role,
+    /// How many blocks and loops are open inside it, itself included.
+    targets: u32,
+    /// Whether an earlier arm or an exit reaches its end.
+    is_left: bool,
+}
+
+#[derive(Drop)]
+pub(crate) struct Sharing {
+    usages: Vec<Usage>,
+    /// Each tail with its scope and whether it is waiting. In this order it comes after its rest.
+    order: Vec<(ScopeId, bool, TailId)>,
+    /// Those whose blocks are yet to be opened. The next is last.
+    shared: Vec<(ScopeId, TailId)>,
+    around: Vec<Open>,
+    /// Where each of the draft's own open statements is among those.
+    drafted: Vec<usize>,
+    is_reachable: bool,
+    /// The block that the next exit goes to instead.
+    detour: Option<usize>,
+    /// The memory of the last draft's old statements.
+    spare: Vec<(Op, Span, Name)>,
+}
+
+impl Sharing {
+    pub fn new() -> Self {
+        Sharing {
+            usages: Vec::new(),
+            order: Vec::new(),
+            shared: Vec::new(),
+            around: Vec::new(),
+            drafted: Vec::new(),
+            is_reachable: true,
+            detour: None,
+            spare: Vec::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.usages.clear();
+        self.order.clear();
+        self.shared.clear();
+        self.around.clear();
+        self.drafted.clear();
+        self.is_reachable = true;
+        self.detour = None;
+    }
+
+    pub fn next_tail(&self) -> TailId {
+        self.usages.len()
+    }
+
+    /// With the cost of its own release.
+    pub fn add_tail(&mut self, it: Tail, cost: u64) {
+        let id = self.next_tail();
+        self.order.push((it.scope, it.is_waiting, id));
+        self.usages.push(Usage {
+            start: if cost > 0 { Some(id) } else { None },
+            cost,
+            exits: it.exits,
+            ways: it.exits,
+            block: None,
+        });
+    }
+
+    /// Replaces each `Leave`. It gives the variable that returns leave their value in, if any do.
+    pub fn rewrite(&mut self, draft: &mut Draft) -> Option<Place>
+        requires { IsWhole draft.old }
+        ensures { Edits draft.old draft.new × HasAny draft.new result }
+    {
+        self.order.sort_unstable();
+        self.add_up_costs(draft);
+        self.choose_shared(draft);
+
+        let kept = self.result_variable(draft);
+        let spare = std::mem::replace(&mut self.spare, Vec::new());
+        let mut out = Rewrite::new(draft, kept, spare);
+        if self.shared.is_empty() {
+            self.write_unshared(&mut out);
+        } else {
+            self.write_all(&mut out);
+        }
+        let ops = out.finish()?;
+        self.spare = draft.set_ops(ops);
+        kept
+    }
+
+    fn result_variable(&self, draft: &mut Draft) -> Option<Place>
+        ensures { Edits draft.old draft.new × HasAny draft.new result }
+    {
+        if !self.shares_a_return(draft) {
+            return None;
+        }
+        let (span, ty) = first_result(draft)?;
+        let variable = draft.add_temporary(span, ty);
+        draft.mark(variable, Use::Written);
+        draft.mark(variable, Use::Moved);
+        Some(variable)
+    }
+
+    fn shares_a_return(&self, draft: &Draft) -> bool {
+        for &(_, id) in &self.shared {
+            if matches!(draft.tail(id), Some(it) if it.target == 0) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Choosing
+
+    fn usage(&self, id: Option<TailId>) -> Usage {
+        match id {
+            Some(index) if index < self.usages.len() => self.usages[index],
+            _ => UNUSED,
+        }
+    }
+
+    fn add_up_costs(&mut self, draft: &Draft) {
+        for index in 0..self.order.len() {
+            self.add_cost_of_rest(draft, index);
+        }
+    }
+
+    fn add_cost_of_rest(&mut self, draft: &Draft, index: usize) -> Option<()> {
+        let (_, _, id) = *self.order.get(index)?;
+        let rest = self.usage(draft.tail(id)?.rest);
+        let it = self.usages.get_mut(id)?;
+        it.start = it.start.or(rest.start);
+        it.cost = it.cost.saturating_add(rest.cost);
+        Some(())
+    }
+
+    fn choose_shared(&mut self, draft: &Draft) {
+        while let Some((scope, _, id)) = self.order.pop() {
+            let mut it = self.usage(Some(id));
+            let repeated = it.exits.saturating_sub(1).saturating_mul(it.cost);
+            if it.start == Some(id) && it.ways > 1 && repeated / DROP_COST > MAX_REPEATED_DROPS {
+                self.shared.push((scope, id));
+                it.ways = 1;
+            }
+            self.pass_on(draft, id, it);
+        }
+    }
+
+    fn pass_on(&mut self, draft: &Draft, id: TailId, it: Usage) -> Option<()> {
+        let rest = self.usages.get_mut(draft.tail(id)?.rest?)?;
+        rest.exits = rest.exits.saturating_add(it.exits);
+        rest.ways = rest.ways.saturating_add(it.ways);
+        Some(())
+    }
+
+    // Writing
+
+    /// With no new block, each other statement stays as it is.
+    fn write_unshared(&mut self, out: &mut Rewrite<'_>)
+        ensures { out.new ≡ out.old }
+    {
+        for position in 0..out.draft().op_count() {
+            match out.draft().op(position) {
+                Some((Op::Leave(first), span, _)) => self.release(out, span, first),
+                Some((op, span, name)) => out.push(op, span, name),
+                None => {}
+            }
+        }
+    }
+
+    fn write_all(&mut self, out: &mut Rewrite<'_>)
+        ensures { out.new ≡ out.old }
+    {
+        let Some((_, mut last, _)) = out.draft().op(0) else {
+            return;
+        };
+        let outermost = out.draft().outermost_scope();
+        self.enter(Role::Drafted(Kind::Scope));
+        self.open_blocks(out, last, outermost);
+        for position in 0..out.draft().op_count() {
+            if let Some((op, span, name)) = out.draft().op(position) {
+                self.follow(out, op, span, name);
+                last = span;
+            }
+        }
+        self.close_blocks(out, last);
+    }
+
+    #[inline(always)]
+    fn follow(&mut self, out: &mut Rewrite<'_>, op: Op, span: Span, name: Name)
+        requires { HasOp out.old op × (op_terms op ≤ out.old.terms) }
+        ensures { out.new ≡ out.old }
+    {
+        match op {
+            Op::Leave(first) => self.release(out, span, first),
+            Op::Exit(level, _) => self.exit_drafted(out, span, level.index()),
+            Op::Return(value) => self.write_return(out, span, value),
+            Op::Scope(scope) => {
+                self.copy(out, op, span, name);
+                self.open_blocks(out, span, scope);
+            }
+            Op::Close(_) => {
+                self.close_blocks(out, span);
+                self.close(out, span);
+            }
+            _ => self.copy(out, op, span, name),
+        }
+    }
+
+    fn write_return(&mut self, out: &mut Rewrite<'_>, span: Span, value: Value)
+        requires { HasValue out.old value × (value_terms value ≤ out.old.terms) }
+        ensures { out.new ≡ out.old }
+    {
+        if self.detour.is_some()
+            && let Some(variable) = out.kept()
+        {
+            out.push(Op::Assign(variable, Rvalue::Value(value)), span, Name::None);
+            return self.exit_drafted(out, span, 0);
+        }
+        self.copy(out, Op::Return(value), span, Name::None);
+    }
+
+    #[inline(always)]
+    fn copy(&mut self, out: &mut Rewrite<'_>, op: Op, span: Span, name: Name)
+        requires { HasOp out.old op × (op_terms op ≤ out.old.terms) }
+        ensures { out.new ≡ out.old }
+    {
+        out.push(op, span, name);
+        self.pass(op);
+    }
+
+    #[inline(always)]
+    fn pass(&mut self, op: Op) {
+        if let Mark::Opens(_) = mark(op) {
+            self.enter(Role::Drafted(kind_of(&op)));
+        }
+        match op {
+            Op::Arm(_) => {
+                self.leave(self.around.len().saturating_sub(1));
+                self.is_reachable = true;
+            }
+            Op::Switch(_) | Op::Return(_) | Op::Unreachable => self.is_reachable = false,
+            _ => {}
+        }
+    }
+
+    /// Writes a tail's releases, up to the first that is shared.
+    fn release(&mut self, out: &mut Rewrite<'_>, span: Span, first: TailId)
+        ensures { out.new ≡ out.old }
+    {
+        let mut next = Some(first);
+        while let Some(id) = self.usage(next).start
+            && let Some(it) = out.draft().tail(id)
+        {
+            self.detour = self.usage(Some(id)).block;
+            if self.detour.is_some() {
+                return;
+            }
+            out.push(Op::Release(it.place), span, Name::None);
+            next = it.rest;
+        }
+    }
+
+    fn exit_drafted(&mut self, out: &mut Rewrite<'_>, span: Span, depth: usize)
+        ensures { out.new ≡ out.old }
+    {
+        let target = self.drafted.get(depth).copied();
+        if let Some(level) = self.detour.take().or(target) {
+            self.exit(out, span, level);
+        }
+    }
+
+    fn exit(&mut self, out: &mut Rewrite<'_>, span: Span, level: usize)
+        ensures { out.new ≡ out.old }
+    {
+        let between = self.targets().saturating_sub(self.leave(level));
+        out.push(Op::Exit(Level(to_u32(level)), between), span, Name::None);
+        self.is_reachable = false;
+    }
+
+    fn open_blocks(&mut self, out: &mut Rewrite<'_>, span: Span, scope: ScopeId)
+        ensures { out.new ≡ out.old }
+    {
+        if self.next_shared_in(scope).is_some() {
+            out.push(Op::Block, span, Name::None);
+            self.enter(Role::Done);
+        }
+        while let Some(id) = self.next_shared_in(scope) {
+            self.shared.pop();
+            self.set_block(id, Some(self.around.len()));
+            out.push(Op::Block, span, Name::None);
+            self.enter(Role::Before(id));
+        }
+    }
+
+    /// Writes the shared tails of the scope that ends here.
+    fn close_blocks(&mut self, out: &mut Rewrite<'_>, span: Span)
+        ensures { out.new ≡ out.old }
+    {
+        let done = self.drafted.last().copied().unwrap_or(0).saturating_add(1);
+        if self.around.len() <= done {
+            return;
+        }
+        if self.is_reachable {
+            self.exit(out, span, done);
+        }
+        while let Some(Role::Before(id)) = self.close(out, span) {
+            self.write_shared(out, end_of(span), id);
+        }
+    }
+
+    fn write_shared(&mut self, out: &mut Rewrite<'_>, span: Span, id: TailId)
+        ensures { out.new ≡ out.old }
+    {
+        let Some(it) = out.draft().tail(id) else {
+            return;
+        };
+        self.set_block(id, None);
+        self.release(out, span, id);
+        if it.target > 0 || self.detour.is_some() {
+            self.exit_drafted(out, span, it.target);
+        } else if let Some(variable) = out.kept() {
+            self.copy(out, Op::Return(Value::Move(variable)), span, Name::None);
+        }
+    }
+
+    fn close(&mut self, out: &mut Rewrite<'_>, span: Span) -> Option<Role>
+        ensures { out.new ≡ out.old }
+    {
+        let role = self.end()?;
+        let level = match role {
+            Role::Drafted(Kind::Scope) => NO_TARGET,
+            _ => Level(to_u32(self.around.len())),
+        };
+        out.push(Op::Close(level), span, Name::None);
+        Some(role)
+    }
+
+    // Open statements
+
+    fn enter(&mut self, role: Role) {
+        let mut targets = self.targets();
+        if let Role::Drafted(_) = role {
+            self.drafted.push(self.around.len());
+        }
+        if !matches!(
+            role,
+            Role::Drafted(Kind::Scope | Kind::Choice | Kind::Cancel)
+        ) {
+            targets = targets.saturating_add(1);
+        }
+        self.around.push(Open {
+            role,
+            targets,
+            is_left: false,
+        });
+    }
+
+    fn end(&mut self) -> Option<Role> {
+        let it = self.around.pop()?;
+        if let Role::Drafted(_) = it.role {
+            self.drafted.pop();
+        }
+        self.is_reachable = match it.role {
+            Role::Drafted(Kind::Loop) => false,
+            Role::Drafted(Kind::Cancel) => true,
+            _ => self.is_reachable || it.is_left,
+        };
+        Some(it.role)
+    }
+
+    /// Gives that statement's `targets`.
+    fn leave(&mut self, level: usize) -> u32 {
+        let Some(it) = self.around.get_mut(level) else {
+            return 0;
+        };
+        it.is_left |= self.is_reachable;
+        it.targets
+    }
+
+    fn targets(&self) -> u32 {
+        match self.around.last() {
+            Some(it) => it.targets,
+            None => 0,
+        }
+    }
+
+    fn next_shared_in(&self, scope: ScopeId) -> Option<TailId> {
+        let (its_scope, id) = *self.shared.last()?;
+        if its_scope == scope { Some(id) } else { None }
+    }
+
+    fn set_block(&mut self, id: TailId, block: Option<usize>) {
+        if let Some(it) = self.usages.get_mut(id) {
+            it.block = block;
+        }
+    }
+}
+
+/// Every return gives a value of the same type.
+fn first_result(draft: &Draft) -> Option<(Span, Ty)>
+    ensures { IfSome result (λ it. ty_end it.1 ≤ draft.now.terms) }
+{
+    for position in 0..draft.op_count() {
+        if let Some((Op::Return(value), span, _)) = draft.op(position) {
+            return Some((span, type_of(draft, value)));
+        }
+    }
+    None
+}
+
+fn type_of(draft: &Draft, value: Value) -> Ty
+    requires { HasValue draft.now value × (value_terms value ≤ draft.now.terms) }
+    ensures { ty_end result ≤ draft.now.terms }
+{
+    match value {
+        Value::Copy(place) | Value::Move(place) => draft.places().ty(place),
+        Value::Constant(ty, _) => ty,
+    }
+}

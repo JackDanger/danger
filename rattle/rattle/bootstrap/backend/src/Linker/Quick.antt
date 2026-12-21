@@ -1,0 +1,73 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lays out functions a word at a time, with no list of their bytes.
+
+from Prim.Native.Nat use Ordering, compare, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.link.types use Text
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use contents-Contents as Kinds
+from RattleLanguage.Options use bind
+from RattleMini.Code use Code, both, bytes_in, merged, of_size, size_of
+from RattleMini.Item use Item
+from RattleMini.Linker.Directory use Entry, Hints
+from RattleMini.Linker.Slots use is_fine, is_from_runtime, named, slot_for
+from RattleMini.Symbols use symbol_at
+from native.Bool use eqb
+from std.Bool use false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- The low bytes of a number, and then whole words.
+pub record Stream : Type 0 where
+  pub size : ℕ
+  pub number : ℕ
+  pub words : List ℕ
+
+unfoldable pub words_of : (count n : ℕ) (rest : List ℕ) → List ℕ
+words_of zero _ rest = rest
+words_of (suc count) n rest =
+    (n % 0x1_0000_0000_0000_0000) ∷ words_of count (n / 0x1_0000_0000_0000_0000) rest
+
+unfoldable pub flush : Stream → Stream
+flush it =
+    let left = it.size % 8 in
+    let unit = 256 ^ left in
+    record {
+      size = left;
+      number = it.number % unit;
+      words = words_of (it.size / 8) (it.number / unit) it.words;
+    }
+
+unfoldable pub flush_if_long : Stream → Stream
+flush_if_long it = elim (compare it.size 64) [ Ordering.lt ↦ it | _ ↦ flush it ]
+
+unfoldable pub code_before : Code → Stream → Stream
+code_before (of_size size (bytes_in n)) rest =
+    flush_if_long (record rest { size = size + rest.size; number = merged size n rest.number })
+code_before (of_size _ (both first second)) rest = code_before first (code_before second rest)
+code_before _ rest = rest
+
+unfoldable pub padded_words : Code → (padding : ℕ) (later : List ℕ) → Option (List ℕ)
+padded_words code padding later =
+    let all = flush (code_before code (record { size = padding; number = 0; words = later })) in
+    elim all.size [ zero ↦ some all.words | suc _ ↦ none ]
+
+abbrev pub without_bytes : Entry → Definition
+without_bytes at =
+    named (symbol_at at.item at.offset) (Kinds.Code (record { bytes = []; relocations = [] }))
+
+-- `code_for` gives only valid code.
+mod _ (hints : Hints) (code_for : Item → (offset : ℕ) → Option Code) where
+  unfoldable pub lay_code : (end cursor : ℕ) → List Entry → Option (List ℕ)
+  lay_code end cursor [] = elim (eqb cursor end) [ true ↦ some [] | false ↦ none ]
+  lay_code end cursor (first ∷ rest) = bind (code_for first.item first.offset) λ code.
+      let size = size_of code in
+      let next = cursor + slot_for size 1 in
+      elim (not (is_from_runtime first.item)
+        && (eqb first.offset cursor
+            && is_fine hints Text cursor size first (without_bytes first))) [
+              | true ↦
+                  bind (lay_code end next rest) (padded_words code (next - (first.offset + size)))
+              | false ↦ none
+            ]
